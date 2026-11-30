@@ -2112,8 +2112,16 @@ __global__ void NAME(                                                           
             _Pragma("unroll")                                                  \
             for (int rr = 0; rr < rpw / rat; ++rr) {                          \
                 int row = r0 + rr * rat + krow;                                \
-                if (row < gqa) {                                               \
-                    bool live = (j0 + kcol < end);                             \
+                /* The branch is on the warp's first row of this group, which */\
+                /* every lane agrees on; `row < gqa` is not. At 8 * WPO = 16 a */\
+                /* warp covers two rows, and with an odd `gqa` one is a real */\
+                /* head and the other is not: half the warp then entered the */\
+                /* full-mask shuffles below without the other half, which */   \
+                /* never returns. A dead row's lanes take the shuffles on */   \
+                /* -inf and store nothing. */                                  \
+                if (r0 + rr * rat < gqa) {                                     \
+                    bool real = row < gqa;                                     \
+                    bool live = real && (j0 + kcol < end);                     \
                     float sv = live ? s_sh[row * kt + kcol] : neg_inf();       \
                     float tmax = sv;                                           \
                     for (int off = kt >> 1; off > 0; off >>= 1) {              \
@@ -2127,11 +2135,13 @@ __global__ void NAME(                                                           
                     for (int off = kt >> 1; off > 0; off >>= 1) {              \
                         lsum += __shfl_xor_sync(0xffffffff, lsum, off, kt);    \
                     }                                                          \
-                    s_sh[row * kt + kcol] = e;                                 \
-                    if (kcol == 0) {                                           \
-                        m_sh[row] = nm;                                        \
-                        l_sh[row] = l_sh[row] * corr + lsum;                   \
-                        corr_sh[row] = corr;                                   \
+                    if (real) {                                                \
+                        s_sh[row * kt + kcol] = e;                             \
+                        if (kcol == 0) {                                       \
+                            m_sh[row] = nm;                                    \
+                            l_sh[row] = l_sh[row] * corr + lsum;               \
+                            corr_sh[row] = corr;                               \
+                        }                                                      \
                     }                                                          \
                 }                                                              \
             }                                                                  \

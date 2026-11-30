@@ -674,6 +674,88 @@ fn device_decode_matches_the_reference_over_a_deep_window() {
     }
 }
 
+/// The tensor-core decode kernel where a KV head has an odd number of query
+/// heads.
+///
+/// At two warps a block (`wpo = 2`) a warp's softmax covers two of the eight
+/// head rows at once, sixteen lanes each. With three or five real heads a
+/// warp holds a real row beside a dead one, and the kernel used to branch
+/// its full-mask shuffles on the row: half a warp waited in them for the
+/// other half and the launch never returned. That is how it was found — the
+/// DSpark drafter's 24 query heads on 8, the first time its full-attention
+/// layer read more than `DECODE_MMA_DEPTH_THRESHOLD` keys. Every model
+/// before it had four or eight heads a KV head, which fill whole warps.
+///
+/// Forced at both occupancy widths over ragged and nearly empty slices, and
+/// once at the default dispatch past the threshold, where nothing forces it.
+/// A regression here does not fail: it hangs.
+#[test]
+fn tensor_core_decode_matches_the_reference_with_an_odd_number_of_heads_a_kv_head() {
+    let Some(ctx) = setup() else { return };
+    let stream = ctx.default_stream();
+    // (query heads, KV heads, head_dim): three and five a KV head at 128,
+    // and three at this file's usual 256. (One a KV head never reaches this
+    // kernel: a single row then takes the scalar path.)
+    for (q_heads, kv_heads, head_dim) in [(24usize, 8usize, 128usize), (10, 2, 128), (6, 2, 256)] {
+        let cases: &[(&str, usize)] = if (q_heads, kv_heads) == (24, 8) {
+            &[
+                ("mma wpo=2", 4097),
+                ("mma wpo=2", 61),
+                ("mma wpo=4", 4097),
+                ("auto", 16_640),
+            ]
+        } else {
+            &[("mma wpo=2", 4097), ("mma wpo=2", 61), ("mma wpo=4", 4097)]
+        };
+        for &(lever, n_keys) in cases {
+            let kernels =
+                AttentionKernels::new(&ctx, q_heads, kv_heads, head_dim).expect("compiles");
+            match lever {
+                "mma wpo=2" => kernels.set_decode_mma_wpo(2),
+                "mma wpo=4" => kernels.set_decode_mma_wpo(4),
+                _ => {}
+            }
+            let key_offset = n_keys - 1;
+            let mut rng = Xorshift64Star::new(0x0DD_6A00 ^ (n_keys * q_heads) as u64);
+            let q_row: Vec<f32> = rng.vec_f32(q_heads * head_dim, -1.0, 1.0);
+            let k = as_cached(&rng.vec_f32(n_keys * kv_heads * head_dim, -1.0, 1.0));
+            let v = as_cached(&rng.vec_f32(n_keys * kv_heads * head_dim, -1.0, 1.0));
+
+            let device = run_device(
+                &stream, &kernels, &q_row, &k, &v, 1, n_keys, key_offset, q_heads, head_dim,
+            );
+
+            let mut worst_abs = 0.0f32;
+            for h in 0..q_heads {
+                let kvh =
+                    kv_head_for_query_head(h as u32, q_heads as u32, kv_heads as u32) as usize;
+                let k_h = head_rows(&k, n_keys, kv_heads, head_dim, kvh);
+                let v_h = head_rows(&v, n_keys, kv_heads, head_dim, kvh);
+                let reference = llmcuda_kernels::attention::attention_decode(
+                    &q_row[h * head_dim..(h + 1) * head_dim],
+                    &k_h,
+                    &v_h,
+                );
+                let candidate = &device[h * head_dim..(h + 1) * head_dim];
+                assert!(
+                    candidate.iter().all(|x| x.is_finite()),
+                    "{q_heads}/{kv_heads}x{head_dim} {lever}: head {h} at {n_keys} keys is not finite",
+                );
+                // The absolute gate only. This kernel rounds the softmax
+                // weights to binary16 before `P V`, about 5e-6 absolute over
+                // 4,097 keys whatever the element, and with two KV heads an
+                // output element of 1.5e-3 is ordinary: the relative figure
+                // says nothing the absolute one has not.
+                worst_abs = worst_abs.max(compare(candidate, &reference).max_abs_error);
+                assert_matches(candidate, &reference, &GATE);
+            }
+            println!(
+                "decode {q_heads}/{kv_heads}x{head_dim} ({lever}) over {n_keys} keys: max_abs={worst_abs:.3e}"
+            );
+        }
+    }
+}
+
 // --------------------------------------------------------------------------
 // (d) The causal mask, tested directly and structurally.
 // --------------------------------------------------------------------------

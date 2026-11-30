@@ -51,11 +51,18 @@ pub enum GgmlType {
     /// "K-quant" 6-bit: per-256-element superblock, no separate min (6-bit
     /// values are signed), one fp16 superblock scale.
     Q6K = 14,
+    /// IQ2_S, 2.5625 bits a weight: per 256-element superblock one fp16
+    /// scale, a 10-bit codebook index and eight sign bits per group of
+    /// eight, and a 4-bit scale per sixteen (ggml's `block_iq2_s`).
+    Iq2S = 22,
     /// Brain float 16: truncated fp32 mantissa. Block size 1.
     Bf16 = 30,
     /// NVFP4: 64-element blocks of 4-bit E2M1 values, with one unsigned
     /// E4M3 scale byte per 16-element sub-block (ggml's `block_nvfp4`).
     Nvfp4 = 40,
+    /// Q2_0: 64-element blocks of 2-bit codes `-1, 0, 1, 2` times one fp16
+    /// scale (ggml's `block_q2_0`).
+    Q2_0 = 42,
 }
 
 impl GgmlType {
@@ -64,8 +71,8 @@ impl GgmlType {
         match self {
             Self::F32 | Self::F16 | Self::Bf16 => 1,
             Self::Q4_0 | Self::Q8_0 => 32,
-            Self::Q4K | Self::Q5K | Self::Q6K => 256,
-            Self::Nvfp4 => 64,
+            Self::Q4K | Self::Q5K | Self::Q6K | Self::Iq2S => 256,
+            Self::Nvfp4 | Self::Q2_0 => 64,
         }
     }
 
@@ -80,7 +87,9 @@ impl GgmlType {
             Self::Q4K => 144,
             Self::Q5K => 176,
             Self::Q6K => 210,
+            Self::Iq2S => 82,
             Self::Nvfp4 => 36,
+            Self::Q2_0 => 18,
         }
     }
 
@@ -94,8 +103,10 @@ impl GgmlType {
             Self::Q4K => "q4_K",
             Self::Q5K => "q5_K",
             Self::Q6K => "q6_K",
+            Self::Iq2S => "iq2_s",
             Self::Bf16 => "bf16",
             Self::Nvfp4 => "nvfp4",
+            Self::Q2_0 => "q2_0",
         }
     }
 
@@ -131,8 +142,10 @@ impl TryFrom<i32> for GgmlType {
             12 => Ok(Self::Q4K),
             13 => Ok(Self::Q5K),
             14 => Ok(Self::Q6K),
+            22 => Ok(Self::Iq2S),
             30 => Ok(Self::Bf16),
             40 => Ok(Self::Nvfp4),
+            42 => Ok(Self::Q2_0),
             other => Err(GgufError::UnsupportedGgmlType(other)),
         }
     }

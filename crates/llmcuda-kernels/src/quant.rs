@@ -1126,6 +1126,175 @@ pub fn dequantize_row_nvfp4(bytes: &[u8]) -> Result<Vec<f32>, BlockSizeError> {
     Ok(out)
 }
 
+/// Bytes in one IQ2_S superblock: the scale, 32 index bytes, 32 sign
+/// bytes, 8 bytes of index high bits and 8 of sub-block scales.
+pub const BLOCK_IQ2_S_BYTES: usize = 2 + QK_K / 4 + QK_K / 16;
+
+/// One IQ2_S superblock as the integer codes and scales it stores: the
+/// signed codebook magnitudes (±8, ±25, ±43) and, per sixteen elements,
+/// `d * (2 * ls + 1) / 8` with `ls` the 4-bit sub-block scale. An element is
+/// the product of the two.
+///
+/// Ported from `dequantize_row_iq2_s` in llama.cpp's
+/// `ggml/src/ggml-quants.c`, whose `d * (0.5 + ls) * 0.25` is the same
+/// scale: group `l` of a 32-element sub-block indexes the codebook with its
+/// byte of `qs` and bits `2l, 2l + 1` of the sub-block's `qh` byte, takes
+/// its signs from the byte 32 further on, and groups 0–1 read the low
+/// nibble of the scale byte, 2–3 the high one.
+pub fn iq2_s_codes(block: &[u8; BLOCK_IQ2_S_BYTES]) -> ([i8; QK_K], [f32; QK_K / 16]) {
+    let d = f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32();
+    let (qs, signs) = block[2..2 + QK_K / 4].split_at(QK_K / 8);
+    let qh = &block[2 + QK_K / 4..][..QK_K / 32];
+    let scales = &block[2 + QK_K / 4 + QK_K / 32..];
+    let mut codes = [0i8; QK_K];
+    let mut steps = [0.0f32; QK_K / 16];
+    for ib32 in 0..QK_K / 32 {
+        for half in 0..2 {
+            let ls = (scales[ib32] >> (4 * half)) & 0xF;
+            steps[ib32 * 2 + half] = d * f32::from(2 * ls + 1) * 0.125;
+        }
+        for l in 0..4 {
+            let group = ib32 * 4 + l;
+            let index = usize::from(qs[group]) | (usize::from(qh[ib32] >> (2 * l)) & 3) << 8;
+            let grid = crate::iq2s_grid::IQ2S_GRID[index].to_le_bytes();
+            for j in 0..8 {
+                let magnitude = grid[j] as i8;
+                codes[group * 8 + j] = if signs[group] >> j & 1 == 1 {
+                    -magnitude
+                } else {
+                    magnitude
+                };
+            }
+        }
+    }
+    (codes, steps)
+}
+
+fn whole_blocks(bytes: &[u8], block: usize, format: &'static str) -> Result<(), BlockSizeError> {
+    if bytes.len().is_multiple_of(block) {
+        Ok(())
+    } else {
+        Err(BlockSizeError {
+            format,
+            expected: block,
+            found: bytes.len() % block,
+        })
+    }
+}
+
+/// Dequantize a whole IQ2_S row, in fp32 as llama.cpp does.
+pub fn dequantize_row_iq2_s(bytes: &[u8]) -> Result<Vec<f32>, BlockSizeError> {
+    whole_blocks(bytes, BLOCK_IQ2_S_BYTES, "iq2_s row")?;
+    let mut out = Vec::with_capacity(bytes.len() / BLOCK_IQ2_S_BYTES * QK_K);
+    for block in bytes.as_chunks::<BLOCK_IQ2_S_BYTES>().0 {
+        let (codes, steps) = iq2_s_codes(block);
+        out.extend(
+            codes
+                .iter()
+                .enumerate()
+                .map(|(i, &c)| f32::from(c) * steps[i / 16]),
+        );
+    }
+    Ok(out)
+}
+
+/// A whole IQ2_S row as the binary16 values the tensor-core GEMMs stage:
+/// each sub-block scale is rounded to binary16 first and the product with
+/// the code rounded again, the two roundings the kernels perform.
+pub fn half_row_iq2_s(bytes: &[u8]) -> Result<Vec<f32>, BlockSizeError> {
+    whole_blocks(bytes, BLOCK_IQ2_S_BYTES, "iq2_s row")?;
+    let mut out = Vec::with_capacity(bytes.len() / BLOCK_IQ2_S_BYTES * QK_K);
+    for block in bytes.as_chunks::<BLOCK_IQ2_S_BYTES>().0 {
+        let (codes, steps) = iq2_s_codes(block);
+        out.extend(codes.iter().enumerate().map(|(i, &c)| {
+            let step = f16::from_f32(steps[i / 16]).to_f32();
+            f16::from_f32(f32::from(c) * step).to_f32()
+        }));
+    }
+    Ok(out)
+}
+
+/// Elements in one Q2_0 block.
+pub const QK2_0: usize = 64;
+/// Bytes in one Q2_0 block: the scale, then two bits an element.
+pub const BLOCK_Q2_0_BYTES: usize = 2 + QK2_0 / 4;
+
+/// Dequantize a whole Q2_0 row: element `j` is bits `2 (j % 4)` of byte
+/// `j / 4`, and codes 0 to 3 are -1, 0, 1 and 2 times the block's scale.
+/// Every value is a binary16 (a doubling at most), so this is also what
+/// the GEMMs stage.
+///
+/// Ported from `dequantize_row_q2_0` in llama.cpp's
+/// `ggml/src/ggml-quants.c`.
+pub fn dequantize_row_q2_0(bytes: &[u8]) -> Result<Vec<f32>, BlockSizeError> {
+    whole_blocks(bytes, BLOCK_Q2_0_BYTES, "q2_0 row")?;
+    let mut out = Vec::with_capacity(bytes.len() / BLOCK_Q2_0_BYTES * QK2_0);
+    for block in bytes.as_chunks::<BLOCK_Q2_0_BYTES>().0 {
+        let d = f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32();
+        out.extend((0..QK2_0).map(|j| {
+            let q = (block[2 + j / 4] >> (2 * (j % 4))) & 3;
+            (f32::from(q) - 1.0) * d
+        }));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod low_bit_tests {
+    use super::*;
+
+    #[test]
+    fn iq2_s_reads_index_high_bits_signs_and_nibble_scales() {
+        let mut block = [0u8; BLOCK_IQ2_S_BYTES];
+        block[..2].copy_from_slice(&f16::from_f32(2.0).to_bits().to_le_bytes());
+        // Group 5 (sub-block 1, l = 1): index 0x2A7, signs on elements 0 and 6.
+        block[2 + 5] = 0xA7;
+        block[2 + 32 + 5] = 0b0100_0001;
+        block[2 + 64 + 1] = 0b10 << 2;
+        // Sub-block 1: low nibble 3 for elements 32..48, high 9 for 48..64.
+        block[2 + 64 + 8 + 1] = 0x93;
+        let row = dequantize_row_iq2_s(&block).unwrap();
+        let grid = crate::iq2s_grid::IQ2S_GRID[0x2A7].to_le_bytes();
+        let step = 2.0 * (0.5 + 3.0) * 0.25;
+        for j in 0..8 {
+            let sign = if j == 0 || j == 6 { -1.0 } else { 1.0 };
+            assert_eq!(row[40 + j], sign * step * f32::from(grid[j]), "element {j}");
+        }
+        // Untouched groups read codebook entry 0 at their own scale.
+        assert_eq!(row[0], 2.0 * 0.5 * 0.25 * 8.0);
+        assert_eq!(row[48], 2.0 * 9.5 * 0.25 * 8.0);
+        assert!(dequantize_row_iq2_s(&block[1..]).is_err());
+    }
+
+    #[test]
+    fn iq2_s_staged_values_are_binary16_within_an_ulp_of_the_row() {
+        let mut block = [0u8; BLOCK_IQ2_S_BYTES];
+        for (i, b) in block.iter_mut().enumerate() {
+            *b = (i * 37 + 11) as u8;
+        }
+        block[..2].copy_from_slice(&f16::from_f32(0.0123).to_bits().to_le_bytes());
+        let exact = dequantize_row_iq2_s(&block).unwrap();
+        let staged = half_row_iq2_s(&block).unwrap();
+        for (e, s) in exact.iter().zip(&staged) {
+            assert_eq!(f16::from_f32(*s).to_f32(), *s);
+            assert!((e - s).abs() <= e.abs() * 2f32.powi(-10), "{e} against {s}");
+        }
+    }
+
+    #[test]
+    fn q2_0_codes_are_minus_one_to_two_low_bits_first() {
+        let mut block = [0u8; BLOCK_Q2_0_BYTES];
+        block[..2].copy_from_slice(&f16::from_f32(-0.75).to_bits().to_le_bytes());
+        block[2] = 0b11_10_01_00;
+        block[2 + 15] = 0b00_00_00_11;
+        let row = dequantize_row_q2_0(&block).unwrap();
+        assert_eq!(row[..4], [0.75, 0.0, -0.75, -1.5]);
+        assert_eq!(row[60], -1.5);
+        assert_eq!(row[4], 0.75);
+        assert!(dequantize_row_q2_0(&block[..17]).is_err());
+    }
+}
+
 #[cfg(test)]
 mod row_tests {
     use super::*;

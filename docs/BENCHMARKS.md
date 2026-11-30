@@ -1625,11 +1625,13 @@ layer by under 2%.
 
 A step that verifies drafts runs the drafter and one more row of the model
 for every drafted token. On the 16 GiB serving shape, one sequence after a
-short prompt, a plain step is 14.1 ms; the drafter is 4.5 ms and 0.6 a
-token, and a verified row 3.8 (steps of one, three and seven drafts: 23.1,
-32.0 and 48.5 ms, the drafter's 5.1, 6.3 and 8.6 inside them; one run
-each). One draft therefore costs about 0.65 of a plain step, and pays only
-where the model keeps it two times in three; seven cost 2.4 plain steps.
+short prompt, a plain step is 14.0–14.1 ms; the drafter is 4.5 ms and 0.6
+a token, and a verified row 3.9 (steps of one, three and seven drafts:
+23.0–23.3, 31.8–32.1 and 49.8–50.3 ms, the drafter's 5.1–5.2, 6.4–6.5 and
+8.9–9.0 inside them; three runs each, a build that always drafts the
+configured length). One draft therefore costs about 0.65 of a plain step,
+and pays only where the model keeps it two times in three; seven cost 2.6
+plain steps.
 The policy charges 0.30 of a step for the drafter and 0.35 a token, a
 little more for a long block than it measured.
 

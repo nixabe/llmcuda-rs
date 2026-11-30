@@ -80,8 +80,8 @@ impl DraftPolicy {
     /// token of it (a row the model verifies, and the drafter's own cost
     /// of a slot). Measured on this model's serving shape, one sequence
     /// after a short prompt (docs/BENCHMARKS.md): a plain step is 14.1 ms,
-    /// the drafter 4.5 ms and 0.6 a token, a verified row 3.8 — 0.32 of a
-    /// step and 0.31 a token. A long block is charged a little more than
+    /// the drafter 4.5 ms and 0.6 a token, a verified row 3.9 — 0.32 of a
+    /// step and 0.32 a token. A long block is charged a little more than
     /// that.
     const DRAFT: f32 = 0.30;
     const ROW: f32 = 0.35;

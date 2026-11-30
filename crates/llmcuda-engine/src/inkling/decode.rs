@@ -355,6 +355,8 @@ pub struct InklingDecode {
     partial: CudaSlice<f32>,
     x_mix: CudaSlice<f32>,
     final_norm: CudaSlice<f32>,
+    /// `[taps][rows][n]`: what `InklingModel::keep_features` asked for.
+    features: Option<CudaSlice<f32>>,
     final_h: CudaSlice<u16>,
     head_logits: CudaSlice<f32>,
     /// Present on a step built for windows ([`Self::with_windows`]).
@@ -461,6 +463,10 @@ impl InklingDecode {
             partial: f(rows * topk * n)?,
             x_mix: f(rows * n)?,
             final_norm: f(rows * n)?,
+            features: match model.feature_taps.len() {
+                0 => None,
+                taps => Some(f(taps * rows * n)?),
+            },
             final_h: hf(rows * n)?,
             head_logits: f(rows * c.vocab_size as usize)?,
             windows: if windows {
@@ -517,6 +523,13 @@ impl InklingDecode {
     /// The final normalized hidden states of the last step, `[rows][n]`.
     pub fn hidden(&self) -> &CudaSlice<f32> {
         &self.final_norm
+    }
+
+    /// The hidden states of the last step the model was told to keep
+    /// (`InklingModel::keep_features`), `[taps][rows][n]`, a row a step
+    /// row.
+    pub fn features(&self) -> Option<&CudaSlice<f32>> {
+        self.features.as_ref()
     }
 
     /// The logits [`Self::logits`] last computed, `[rows][vocab]`.
@@ -1085,12 +1098,17 @@ impl InklingDecode {
         let layers = c.num_layers as usize;
         let (start, end) = (kc.loop_start as usize, kc.loop_end as usize);
         let mut live = 0usize;
+        let mut visit = 0usize;
         for layer in 0..start {
+            model.keep_feature(stream, visit, &self.h, self.features.as_mut())?;
+            visit += 1;
             self.layer(stream, layer, layer, &mut live, false)?;
         }
         stream.memcpy_dtod(&self.h, &mut self.prelude)?;
         let prelude_live = live;
         for layer in start..end {
+            model.keep_feature(stream, visit, &self.h, self.features.as_mut())?;
+            visit += 1;
             self.layer(stream, layer, layer, &mut live, false)?;
         }
         for pass in 1..kc.loop_count as usize {
@@ -1117,6 +1135,8 @@ impl InklingDecode {
                     .looped
                     .as_ref()
                     .ok_or_else(|| bad("a looped layer has no controllers"))?;
+                model.keep_feature(stream, visit, &self.h, self.features.as_mut())?;
+                visit += 1;
                 model.kernels.mix(
                     stream,
                     &self.bank,
@@ -1132,6 +1152,8 @@ impl InklingDecode {
             }
         }
         for layer in end..layers {
+            model.keep_feature(stream, visit, &self.h, self.features.as_mut())?;
+            visit += 1;
             self.layer(stream, layer, layer, &mut live, false)?;
         }
 
@@ -1158,6 +1180,7 @@ impl InklingDecode {
             n,
             eps,
         )?;
+        model.keep_feature(stream, visit, &self.final_norm, self.features.as_mut())?;
         self.mark(stream, "output mix and norm")?;
         Ok(())
     }

@@ -339,6 +339,18 @@ fn serve(
     prompts: &[Vec<i32>],
     tokens: usize,
 ) -> Served {
+    serve_with(model, speculation, None, drafts, prompts, tokens)
+}
+
+/// [`serve`], with the trained drafter `Speculation::DFlash` needs.
+fn serve_with(
+    model: &ModelConfig,
+    speculation: Speculation,
+    drafter: Option<std::path::PathBuf>,
+    drafts: u32,
+    prompts: &[Vec<i32>],
+    tokens: usize,
+) -> Served {
     use llmcuda_engine::worker::{Worker, WorkerId};
     let cache = CacheConfig::with_defaults(model.clone()).expect("cache configuration");
     let block = cache.attention_block_size();
@@ -364,6 +376,7 @@ fn serve(
             model.clone(),
             ServingConfig {
                 speculation,
+                dflash_gguf: drafter,
                 snapshot_slots: SnapshotArenaSize::NONE,
                 ..ServingConfig::new(256)
             },
@@ -484,6 +497,79 @@ fn speculation_emits_the_tokens_plain_decoding_does() {
             spec.steps <= plain.steps,
             "{name} took more steps than plain decoding"
         );
+    }
+}
+
+/// The same two requests with the trained DSpark drafter: its drafts are
+/// proposals the model verifies row by row, so the tokens are plain
+/// decoding's whatever it proposes, and it has to have had some kept. Once
+/// with the drafter's full-attention layer keeping every position and once
+/// bounded to fewer than the prompts are long, which changes what is
+/// drafted and must change nothing that is emitted.
+#[test]
+fn a_trained_drafter_emits_the_tokens_plain_decoding_does() {
+    let Some((file, _)) = inkling_common::model_and_golden() else {
+        return;
+    };
+    let drafter = std::env::var_os("LLMCUDA_DSPARK").map_or_else(
+        || {
+            std::path::PathBuf::from(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../models/Inkling-2-Mini-GGUF/dspark-Inkling-2-Mini-Q8_0.gguf"
+            ))
+        },
+        std::path::PathBuf::from,
+    );
+    if !drafter.exists() {
+        println!("SKIPPED: no DSpark drafter at {}", drafter.display());
+        return;
+    }
+    if !driver_available() {
+        println!("SKIPPED: no CUDA driver present");
+        return;
+    }
+    let model = ModelConfig::from_gguf(&file).expect("the configuration reads");
+    drop(file);
+    const TOKENS: usize = 48;
+    let cycle = [791i32, 1131, 1721, 2217];
+    let periodic: Vec<i32> = cycle.iter().copied().cycle().take(96).collect();
+    let random: Vec<i32> = (0..40usize)
+        .map(|i| ((i * 7919 + 4321) % (model.vocab_size as usize - 1000)) as i32)
+        .collect();
+    let prompts = vec![periodic, random];
+
+    let plain = serve(&model, Speculation::None, 0, &prompts, TOKENS);
+    let mut bounded = model.clone();
+    bounded
+        .inkling
+        .as_mut()
+        .expect("an inkling2_loop model")
+        .draft_context = 24;
+    for (name, config) in [("every position", &model), ("24 positions", &bounded)] {
+        let spec = serve_with(
+            config,
+            Speculation::DFlash,
+            Some(drafter.clone()),
+            7,
+            &prompts,
+            TOKENS,
+        );
+        println!(
+            "dspark keeping {name}: {} steps ({} plain), {} of them emitting more than one token",
+            spec.steps, plain.steps, spec.multi_token_steps
+        );
+        for (request, (got, want)) in spec.outputs.iter().zip(&plain.outputs).enumerate() {
+            assert_eq!(
+                got[..TOKENS],
+                want[..TOKENS],
+                "the drafter keeping {name} changed request {request}'s tokens"
+            );
+        }
+        assert!(
+            spec.multi_token_steps > 0,
+            "the drafter keeping {name} had nothing kept"
+        );
+        assert!(spec.steps <= plain.steps);
     }
 }
 

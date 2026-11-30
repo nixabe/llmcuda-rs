@@ -171,6 +171,20 @@ struct Args {
     #[arg(long, env = "LLMCUDA_HOST_EMBEDDINGS")]
     host_embeddings: bool,
 
+    /// inkling2_loop with --spec-type spec-dflash only: positions of
+    /// context the drafter's full-attention layer keeps for a sequence
+    /// (also -cd). 0, the default, keeps every position: 4 KiB each, 1 GiB
+    /// at 262,144. Fewer truncates what that one layer of the drafter
+    /// sees, which can only change how many drafted tokens are accepted,
+    /// never what is generated.
+    #[arg(
+        long,
+        alias = "cd",
+        env = "LLMCUDA_CTX_SIZE_DRAFT",
+        default_value_t = 0
+    )]
+    ctx_size_draft: u32,
+
     /// Widest prefill pass in tokens (also -pc). Passes stop at every
     /// snapshot retention boundary, so above the retention interval only a
     /// decision model uses the extra width
@@ -757,10 +771,18 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     };
-    if is_inkling && matches!(speculation, Speculation::Mtp | Speculation::DFlash) {
+    if is_inkling && matches!(speculation, Speculation::Mtp) {
         error!(
-            "speculation      FAIL — inkling2_loop has no trained drafter; the n-gram types \
-             work (--spec-type ngram, ngram-simple, ngram-mod, ngram-map-k, ngram-map-k4v)"
+            "speculation      FAIL — inkling2_loop has no MTP head; its trained drafter is \
+             DSpark (--spec-type spec-dflash --spec-dflash <dspark.gguf>), and the n-gram \
+             types work (--spec-type ngram, ngram-simple, ngram-mod, ngram-map-k, ngram-map-k4v)"
+        );
+        return std::process::ExitCode::FAILURE;
+    }
+    if args.ctx_size_draft > 0 && !(is_inkling && matches!(speculation, Speculation::DFlash)) {
+        error!(
+            "speculation      FAIL — --ctx-size-draft bounds the DSpark drafter of an \
+             inkling2_loop model (--spec-type spec-dflash); nothing here reads it"
         );
         return std::process::ExitCode::FAILURE;
     }
@@ -832,6 +854,7 @@ fn main() -> std::process::ExitCode {
             .unwrap_or(u32::MAX)
             .clamp(1, k.serving_pass_rows);
         k.host_embeddings = args.host_embeddings;
+        k.draft_context = args.ctx_size_draft;
     } else if args.host_embeddings {
         error!(
             "model            FAIL — --host-embeddings is implemented for inkling2_loop only; \

@@ -23,10 +23,11 @@ use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use llmcuda_gguf::GgufFile;
 use llmcuda_grammar::ToolConstraint;
 use llmcuda_kernels::inkling_vision::{InklingVisionWeights, PreprocessedInklingImage};
-use llmcuda_model::{InklingConfig, InklingVisionConfig, ModelConfig};
+use llmcuda_model::{DSparkConfig, InklingConfig, InklingVisionConfig, ModelConfig};
 use llmcuda_sched::request::{BatchDescription, NewRequest, RequestId};
 use smallvec::SmallVec;
 
+use super::dspark::{DSpark, DSparkContext};
 use super::vision::InklingVisionForward;
 use super::{
     GivenRows, InklingDecode, InklingModel, InklingPass, InklingRunError, InklingState, Segment,
@@ -41,6 +42,117 @@ use llmcuda_sched::spec::{SelfSpecFactory, SelfSpeculator};
 impl From<InklingRunError> for RuntimeError {
     fn from(error: InklingRunError) -> Self {
         Self::Inkling(error.0)
+    }
+}
+
+/// What a trained drafter's blocks have been worth on one sequence, and so
+/// how long a block to ask it for next.
+///
+/// A step that verifies drafts costs more than a plain one whether or not
+/// the model keeps them: the drafter's pass, and a row of the model for
+/// every drafted token. This drafter has no confidence head to cut a block
+/// short by (its file says so, `dflash.has_confidence_head`), so the
+/// sequence's own record stands in: how often the first draft is kept, and
+/// each later one given those before it. The block asked for is the length
+/// with the most expected tokens for its cost, which is no block at all
+/// where the model keeps too few — then one draft every few steps keeps
+/// the record current, since text changes.
+struct DraftPolicy {
+    /// `kept[j]`: how often draft `j` has been kept when every draft
+    /// before it was, as a running average.
+    kept: [f32; Self::LONGEST],
+    /// Steps since the last block, while none is worth asking for.
+    idle: u32,
+    /// The block to ask for because the last one was kept whole, or zero.
+    run: usize,
+}
+
+impl DraftPolicy {
+    /// The longest block the record covers.
+    const LONGEST: usize = 16;
+    /// Where the record starts: high enough that a new sequence drafts.
+    const PRIOR: f32 = 0.75;
+    /// The weight of the newest block in the record.
+    const RATE: f32 = 0.2;
+    /// With no block worth asking for, how often one draft is tried anyway.
+    const PROBE_EVERY: u32 = 8;
+    /// What a block costs in plain steps: the drafter's pass, and each
+    /// token of it (a row the model verifies, and the drafter's own cost
+    /// of a slot). Measured on this model's serving shape, one sequence
+    /// after a short prompt (docs/BENCHMARKS.md): a plain step is 14.1 ms,
+    /// the drafter 4.5 ms and 0.6 a token, a verified row 3.8 — 0.32 of a
+    /// step and 0.31 a token. A long block is charged a little more than
+    /// that.
+    const DRAFT: f32 = 0.30;
+    const ROW: f32 = 0.35;
+
+    fn new() -> Self {
+        Self {
+            kept: [Self::PRIOR; Self::LONGEST],
+            idle: 0,
+            run: 0,
+        }
+    }
+
+    /// Tokens a step is expected to emit with a block of `n`, for what it
+    /// costs in plain steps.
+    fn worth(&self, n: usize) -> f32 {
+        let mut tokens = 1.0;
+        let mut run = 1.0;
+        for kept in &self.kept[..n] {
+            run *= kept;
+            tokens += run;
+        }
+        tokens / (1.0 + Self::DRAFT + Self::ROW * n as f32)
+    }
+
+    /// The block to ask for this step: between `n_min` and `n_max` tokens,
+    /// or none.
+    ///
+    /// The record's best length, or longer when the last block was kept
+    /// whole: text is predictable in stretches, and inside one the record
+    /// — an average over the stretches and what lies between them —
+    /// undersells a long block. Measured on a prompt whose drafts were
+    /// four-fifths kept, the record alone settled near blocks of four and
+    /// 98 tok/s where whole blocks reached 108.
+    fn choose(&mut self, n_min: usize, n_max: usize) -> usize {
+        let n_max = n_max.min(Self::LONGEST);
+        let n_min = n_min.max(1);
+        // A plain step is one token for one step.
+        let mut best = (1.0f32, 0usize);
+        for n in n_min..=n_max {
+            let worth = self.worth(n);
+            if worth > best.0 {
+                best = (worth, n);
+            }
+        }
+        if self.run >= n_min && self.run > best.1 {
+            best.1 = self.run.min(n_max);
+        }
+        if best.1 > 0 || n_min > n_max {
+            self.idle = 0;
+            return best.1;
+        }
+        self.idle += 1;
+        if self.idle < Self::PROBE_EVERY {
+            return 0;
+        }
+        self.idle = 0;
+        n_min
+    }
+
+    /// The model kept `kept` of a block of `drafted`.
+    fn observe(&mut self, drafted: usize, kept: usize) {
+        let drafted = drafted.min(Self::LONGEST);
+        self.run = if kept >= drafted { 2 * drafted + 1 } else { 0 };
+        for (j, average) in self.kept[..drafted].iter_mut().enumerate() {
+            if j > kept {
+                // Never verified: draft `kept` was the one rejected.
+                break;
+            }
+            let outcome = if j < kept { 1.0 } else { 0.0 };
+            *average += Self::RATE * (outcome - *average);
+        }
     }
 }
 
@@ -68,6 +180,17 @@ struct Sequence {
     /// Proposes tokens from what this sequence has seen, when the server
     /// speculates.
     spec: Option<SelfSpeculator>,
+    /// The trained drafter's picture of this sequence, when the server
+    /// drafts with one.
+    dspark: Option<DSparkContext>,
+    /// What the trained drafter's blocks have been worth on this sequence.
+    policy: DraftPolicy,
+    /// Decode steps taken, tokens drafted for them and drafts kept.
+    steps: u32,
+    drafted: u32,
+    accepted: u32,
+    /// Seconds the drafter took for this sequence, its passes waited for.
+    draft_seconds: f64,
     /// The tokens drafted for the step in flight.
     draft: Vec<i32>,
     /// The prompt's image spans, in order: first position, rows, and the
@@ -78,6 +201,21 @@ struct Sequence {
 }
 
 impl Sequence {
+    /// What drafting did for this sequence, as it leaves.
+    fn log_drafts(&self, id: RequestId) {
+        if self.drafted > 0 {
+            tracing::debug!(
+                "request {id:?}: {} tokens in {} steps, {} of {} drafted tokens kept, \
+                 {:.1} ms a step drafting",
+                self.emitted,
+                self.steps,
+                self.accepted,
+                self.drafted,
+                1e3 * self.draft_seconds / f64::from(self.steps.max(1)),
+            );
+        }
+    }
+
     /// Whether a snapshot is due at the position the state has reached.
     fn at_boundary(&self, interval: usize) -> bool {
         let position = self.state.position();
@@ -179,6 +317,10 @@ pub(crate) struct InklingRuntime {
     retention_interval: usize,
     /// Present when the server speculates with an n-gram drafter.
     spec: Option<SelfSpecFactory>,
+    /// Present when the server speculates with a trained DSpark drafter,
+    /// and the tokens it drafts a step.
+    dspark: Option<DSpark>,
+    dspark_drafts: usize,
     /// The fewest tokens worth drafting.
     draft_n_min: usize,
     /// Rows of each sequence in a step of windows, and how many it keeps.
@@ -211,13 +353,28 @@ impl InklingRuntime {
                 maximum: super::decode::MAX_DECODE_ROWS,
             });
         }
-        // The n-gram drafters need nothing of the model. The trained ones
-        // are Qwen's: an MTP head in the file, a DFlash drafter beside it.
-        if runtime.mtp_drafts > 0 || runtime.dflash.is_some() {
-            return Err(refuse("a trained drafter; the n-gram drafters work"));
+        // The n-gram drafters need nothing of the model. Of the trained
+        // ones the MTP head is Qwen's; the drafter beside the model is a
+        // DSpark one, which reads hidden states the model has to keep.
+        if runtime.mtp_drafts > 0 {
+            return Err(refuse("an MTP head; the n-gram and DSpark drafters work"));
         }
+        let drafter = match &runtime.dflash {
+            Some(serving) => {
+                let file = GgufFile::open(&serving.gguf)?;
+                let shape = DSparkConfig::from_gguf(&file, &config)
+                    .map_err(|e| RuntimeError::Inkling(format!("drafter: {e}")))?;
+                let drafts = serving.drafts.min(shape.max_draft_tokens() as usize);
+                Some((file, shape, drafts))
+            }
+            None => None,
+        };
         let spec = runtime.spec.map(SelfSpecFactory::new);
-        let drafts = spec.as_ref().map_or(0, SelfSpecFactory::max_draft_tokens);
+        let dspark_drafts = drafter.as_ref().map_or(0, |(_, _, drafts)| *drafts);
+        let drafts = spec
+            .as_ref()
+            .map_or(0, SelfSpecFactory::max_draft_tokens)
+            .max(dspark_drafts);
         // The sliding layers' rings are sized for passes this wide; the
         // pager counted them at that size.
         let max_pass_rows = runtime
@@ -246,6 +403,9 @@ impl InklingRuntime {
         model.set_kv_cache(config.kv_cache)?;
         if config.inkling.is_some_and(|k| k.host_embeddings) {
             model.keep_embeddings_on_host(&file)?;
+        }
+        if let Some((_, shape, _)) = &drafter {
+            model.keep_features(&shape.target_layers)?;
         }
         let after_weights = used(&ctx)?;
         let model = Arc::new(model);
@@ -298,6 +458,29 @@ impl InklingRuntime {
             mib(after_decode - after_passes),
             mib(at_start),
         );
+        let dspark = match &drafter {
+            Some((file, _, _)) => {
+                let full_keep = config
+                    .inkling
+                    .map(|k| k.draft_context as usize)
+                    .filter(|keep| *keep > 0);
+                let dspark = DSpark::load(
+                    &ctx,
+                    &stream,
+                    file,
+                    &model,
+                    max_pass_rows.max(super::decode::MAX_DECODE_ROWS),
+                    full_keep,
+                )?;
+                tracing::info!(
+                    "device {device_ordinal} DSpark drafter: up to {dspark_drafts} tokens a step, \
+                     weights and scratch {:.0} MiB",
+                    mib(used(&ctx)? - after_decode),
+                );
+                Some(dspark)
+            }
+            None => None,
+        };
 
         let vision = match runtime.mmproj.as_deref() {
             Some(path) => {
@@ -358,6 +541,8 @@ impl InklingRuntime {
             arena,
             retention_interval,
             spec,
+            dspark,
+            dspark_drafts,
             draft_n_min: runtime.draft_n_min,
             window_lens: Vec::with_capacity(widest),
             window_keep: Vec::with_capacity(widest),
@@ -402,7 +587,14 @@ impl InklingRuntime {
         let drafts = self
             .spec
             .as_ref()
-            .map_or(0, SelfSpecFactory::max_draft_tokens);
+            .map_or(0, SelfSpecFactory::max_draft_tokens)
+            .max(self.dspark_drafts);
+        let dspark = match &self.dspark {
+            Some(dspark) => {
+                Some(dspark.new_context(&self.stream, req.full_seq_len() as usize + drafts)?)
+            }
+            None => None,
+        };
         let state = InklingState::bounded(
             &self.stream,
             &self.model,
@@ -426,6 +618,12 @@ impl InklingRuntime {
                 retention_disabled: false,
                 first_from_snapshot: false,
                 spec: self.spec.as_ref().map(SelfSpecFactory::new_speculator),
+                dspark,
+                policy: DraftPolicy::new(),
+                steps: 0,
+                drafted: 0,
+                accepted: 0,
+                draft_seconds: 0.0,
                 draft: Vec::with_capacity(drafts),
                 images: spans,
                 image_rows,
@@ -513,6 +711,11 @@ impl InklingRuntime {
         }
         seq.prefilled = prefix;
         seq.last_snapshot_position = prefix;
+        // A snapshot restores the model's state, not the drafter's: its
+        // context starts over here and grows with what this sequence runs.
+        if let Some(context) = seq.dspark.as_mut() {
+            context.restart(prefix);
+        }
         if let Some(spec) = seq.spec.as_mut() {
             spec.observe_all(&seq.prompt[..prefix]);
         }
@@ -525,7 +728,11 @@ impl InklingRuntime {
     }
 
     pub(crate) fn remove(&mut self, id: RequestId) -> bool {
-        self.sequences.remove(&id).is_some()
+        let Some(seq) = self.sequences.remove(&id) else {
+            return false;
+        };
+        seq.log_drafts(id);
+        true
     }
 
     /// Copy one row of logits to the host and let the sequence choose.
@@ -574,20 +781,48 @@ impl InklingRuntime {
     /// before its next retention boundary (a window may land on one, never
     /// cross it), and dropped when shorter than `draft_n_min`. Then the
     /// longest drafts give up tokens until the step's rows fit.
-    fn draft(&mut self) -> bool {
+    fn draft(&mut self) -> Result<bool, RuntimeError> {
         let widest = self.decode.len();
         let mut rows = self.stepping.len();
         for (_, seq) in &mut self.stepping {
             seq.draft.clear();
-            let Some(spec) = seq.spec.as_mut() else {
-                continue;
-            };
-            spec.propose_into(&mut seq.draft);
             let mut room = (seq.max_output - seq.emitted).saturating_sub(1) as usize;
             if self.retention_interval > 0 && !seq.retention_disabled {
                 let position = seq.state.position();
                 let to_boundary = self.retention_interval - position % self.retention_interval;
                 room = room.min(to_boundary - 1);
+            }
+            if let Some(spec) = seq.spec.as_mut() {
+                spec.propose_into(&mut seq.draft);
+            } else if let (Some(dspark), Some(context)) =
+                (self.dspark.as_mut(), seq.dspark.as_mut())
+            {
+                let wanted = seq
+                    .policy
+                    .choose(self.draft_n_min, self.dspark_drafts)
+                    .min(room);
+                if wanted > 0 && wanted >= self.draft_n_min {
+                    // The draft reads its tokens back, so this is the
+                    // drafter's whole time and not its enqueueing.
+                    let started = std::time::Instant::now();
+                    dspark.draft(
+                        &self.stream,
+                        &self.model,
+                        context,
+                        seq.next_token.expect("a stepping sequence has a token"),
+                        wanted,
+                        seq.state.position(),
+                        &mut seq.draft,
+                    )?;
+                    seq.draft_seconds += started.elapsed().as_secs_f64();
+                    tracing::trace!(
+                        "draft after position {}: {:?}",
+                        seq.state.position(),
+                        seq.draft
+                    );
+                }
+            } else {
+                continue;
             }
             seq.draft.truncate(room);
             if seq.draft.len() < self.draft_n_min {
@@ -605,7 +840,7 @@ impl InklingRuntime {
             longest.pop();
             rows -= 1;
         }
-        rows > self.stepping.len()
+        Ok(rows > self.stepping.len())
     }
 
     /// One step over `self.stepping` with at least one draft: every
@@ -672,6 +907,12 @@ impl InklingRuntime {
             {
                 spec.accept(kept - 1);
             }
+            seq.steps += 1;
+            seq.drafted += seq.draft.len() as u32;
+            seq.accepted += kept as u32 - 1;
+            if seq.dspark.is_some() && !seq.draft.is_empty() {
+                seq.policy.observe(seq.draft.len(), kept - 1);
+            }
             self.window_keep.push(kept);
             row += len;
         }
@@ -682,6 +923,30 @@ impl InklingRuntime {
                 .map(|(_, s)| &mut s.state)
                 .collect();
             decode.commit(&self.stream, &mut states, &self.window_keep)?;
+        }
+        // The rows each sequence kept are context now.
+        if let (Some(dspark), Some(planes)) = (self.dspark.as_mut(), decode.features()) {
+            let mut row = 0;
+            for (((_, seq), kept), len) in self
+                .stepping
+                .iter_mut()
+                .zip(&self.window_keep)
+                .zip(&self.window_lens)
+            {
+                if let Some(context) = seq.dspark.as_mut() {
+                    dspark.inject(
+                        &self.stream,
+                        &self.model,
+                        planes,
+                        rows,
+                        row,
+                        *kept,
+                        context,
+                        seq.state.position() - kept,
+                    )?;
+                }
+                row += len;
+            }
         }
         let mut at = 0;
         for ((id, seq), kept) in self.stepping.iter_mut().zip(&self.window_keep) {
@@ -725,7 +990,7 @@ impl InklingRuntime {
                 maximum: self.decode.len(),
             });
         }
-        if self.draft() {
+        if self.draft()? {
             return self.step_windows(generated, stopped, retained);
         }
         let decode = &mut self.decode[width - 1];
@@ -737,8 +1002,25 @@ impl InklingRuntime {
                 .collect();
             decode.step(&self.stream, &mut states, &self.step_tokens)?;
         }
+        if let (Some(dspark), Some(planes)) = (self.dspark.as_mut(), decode.features()) {
+            for (row, (_, seq)) in self.stepping.iter_mut().enumerate() {
+                if let Some(context) = seq.dspark.as_mut() {
+                    dspark.inject(
+                        &self.stream,
+                        &self.model,
+                        planes,
+                        width,
+                        row,
+                        1,
+                        context,
+                        seq.state.position() - 1,
+                    )?;
+                }
+            }
+        }
         decode.logits(&self.stream)?;
         for (row, (id, seq)) in self.stepping.iter_mut().enumerate() {
+            seq.steps += 1;
             let token = Self::choose_from(
                 &self.stream,
                 decode.head_logits(),
@@ -865,6 +1147,20 @@ impl InklingRuntime {
                         &given,
                         None,
                     )?;
+                    if let (Some(dspark), Some(context), Some(planes)) =
+                        (self.dspark.as_mut(), seq.dspark.as_mut(), pass.features())
+                    {
+                        dspark.inject(
+                            &self.stream,
+                            &self.model,
+                            planes,
+                            rows,
+                            0,
+                            rows,
+                            context,
+                            seq.prefilled,
+                        )?;
+                    }
                 }
                 if let Some(spec) = seq.spec.as_mut() {
                     spec.observe_all(&seq.prompt[seq.prefilled..seq.prefilled + rows]);
@@ -925,7 +1221,9 @@ impl InklingRuntime {
             })
             .collect();
         for id in &completed {
-            self.sequences.remove(id);
+            if let Some(seq) = self.sequences.remove(id) {
+                seq.log_drafts(*id);
+            }
         }
         Ok(RuntimeStep {
             scheduled,
@@ -935,5 +1233,126 @@ impl InklingRuntime {
             retained,
             decisions: SmallVec::new(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DraftPolicy;
+
+    #[test]
+    fn a_new_sequence_drafts_and_a_kept_record_asks_for_the_whole_block() {
+        let mut policy = DraftPolicy::new();
+        let first = policy.choose(0, 7);
+        assert!(first >= 1, "the prior is worth a block");
+        for _ in 0..40 {
+            let n = policy.choose(0, 7);
+            assert!(n >= 1);
+            policy.observe(n, n);
+        }
+        assert_eq!(policy.choose(0, 7), 7);
+        // Never more than the drafter's block, and never fewer than asked.
+        assert_eq!(policy.choose(0, 3), 3);
+        assert_eq!(policy.choose(5, 7), 7);
+    }
+
+    #[test]
+    fn a_rejected_record_stops_drafting_but_for_a_probe() {
+        let mut policy = DraftPolicy::new();
+        let mut drafted = Vec::new();
+        for _ in 0..64 {
+            let n = policy.choose(0, 7);
+            drafted.push(n);
+            if n > 0 {
+                policy.observe(n, 0);
+            }
+        }
+        // Blocks until the record says otherwise, then one draft in every
+        // `PROBE_EVERY` steps.
+        assert!(drafted[0] >= 1);
+        let tail = &drafted[32..];
+        assert_eq!(
+            tail.iter().filter(|n| **n > 0).count(),
+            tail.len() / DraftPolicy::PROBE_EVERY as usize
+        );
+        assert!(tail.iter().all(|n| *n <= 1));
+        // And a record that turns comes back.
+        for _ in 0..200 {
+            let n = policy.choose(0, 7);
+            if n > 0 {
+                policy.observe(n, n);
+            }
+        }
+        assert_eq!(policy.choose(0, 7), 7);
+    }
+
+    #[test]
+    fn a_block_is_cut_where_the_record_falls_off() {
+        // The first two drafts kept nine times in ten, the third never.
+        let mut policy = DraftPolicy::new();
+        let mut asked = Vec::new();
+        for step in 0..300 {
+            let n = policy.choose(0, 7);
+            asked.push(n);
+            if n > 0 {
+                let kept = if step % 10 == 0 { 0 } else { n.min(2) };
+                policy.observe(n, kept);
+            }
+        }
+        // A block of two kept whole is followed by one of five, which is
+        // cut at two; the record's own choice is two.
+        let tail = &asked[200..];
+        assert!(tail.iter().all(|n| *n == 2 || *n == 5), "{tail:?}");
+        assert!(tail.contains(&2) && tail.contains(&5));
+        policy.run = 0;
+        assert_eq!(policy.choose(0, 7), 2);
+    }
+
+    #[test]
+    fn a_block_kept_whole_is_followed_by_a_longer_one() {
+        let mut policy = DraftPolicy::new();
+        // A record that says one draft is not worth a step...
+        for _ in 0..40 {
+            policy.observe(1, 0);
+        }
+        assert_eq!(policy.choose(0, 7), 0);
+        // ...and a probe that was kept: three next, then seven.
+        policy.observe(1, 1);
+        assert_eq!(policy.choose(0, 7), 3);
+        policy.observe(3, 3);
+        assert_eq!(policy.choose(0, 7), 7);
+        // A block cut short ends the run.
+        policy.observe(7, 2);
+        assert!(policy.choose(0, 7) < 7);
+    }
+
+    #[test]
+    fn a_floor_above_what_is_worth_asking_for_asks_for_nothing() {
+        // First drafts kept half the time: one draft is not worth its
+        // step, and six are worth less.
+        let mut policy = DraftPolicy::new();
+        for step in 0..200 {
+            let n = policy.choose(0, 7);
+            if n > 0 {
+                policy.observe(n, step % 2);
+            }
+        }
+        // Nothing but the probes, and those honour the floor.
+        let asked: Vec<usize> = (0..4 * DraftPolicy::PROBE_EVERY)
+            .map(|_| policy.choose(6, 7))
+            .filter(|n| *n > 0)
+            .collect();
+        assert_eq!(asked, [6; 4]);
+    }
+
+    #[test]
+    fn what_was_not_verified_is_not_recorded() {
+        let mut policy = DraftPolicy::new();
+        policy.observe(5, 2);
+        assert!(policy.kept[0] > DraftPolicy::PRIOR);
+        assert!(policy.kept[1] > DraftPolicy::PRIOR);
+        assert!(policy.kept[2] < DraftPolicy::PRIOR);
+        assert_eq!(policy.kept[3], DraftPolicy::PRIOR);
+        assert_eq!(policy.kept[4], DraftPolicy::PRIOR);
     }
 }

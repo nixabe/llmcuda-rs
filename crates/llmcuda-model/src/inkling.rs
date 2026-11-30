@@ -80,6 +80,10 @@ pub struct InklingConfig {
     /// Whether a server keeps the token embedding table in host memory
     /// rather than on the device. Off in a file's configuration.
     pub host_embeddings: bool,
+    /// Positions the full-attention layers of a DSpark drafter keep for a
+    /// sequence when a server drafts with one, or zero for every position.
+    /// Zero in a file's configuration.
+    pub draft_context: u32,
 }
 
 impl InklingConfig {
@@ -298,6 +302,7 @@ pub(crate) fn load(file: &GgufFile) -> Result<ModelConfig, ConfigLoadError> {
         softcap_bits: softcap.to_bits(),
         serving_pass_rows: InklingConfig::SERVING_PASS_ROWS,
         host_embeddings: false,
+        draft_context: 0,
     };
     let native_context = int("context_length")?;
     let config = ModelConfig {
@@ -375,6 +380,7 @@ mod tests {
             softcap_bits: 30.0f32.to_bits(),
             serving_pass_rows: InklingConfig::SERVING_PASS_ROWS,
             host_embeddings: false,
+            draft_context: 0,
         }
     }
 

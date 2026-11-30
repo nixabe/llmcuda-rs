@@ -36,6 +36,7 @@ use llmcuda_model::{InklingConfig, ModelConfig};
 use crate::viewslice::subslice;
 
 mod decode;
+pub mod dspark;
 pub(crate) mod serve;
 mod snapshot;
 pub mod vision;
@@ -267,6 +268,10 @@ pub struct InklingModel {
     weight_bytes: usize,
     /// Whether the full-attention applications keep q8_0 caches.
     kv_q8: bool,
+    /// Hidden states every pass and step keeps for a drafter: the residual
+    /// stream entering these layer visits, and for the index one past the
+    /// last visit the output norm's result. Empty for none.
+    feature_taps: Vec<u32>,
 }
 
 /// The token embedding table, as stored (Q8_0 or bf16 rows).
@@ -656,6 +661,7 @@ impl InklingModel {
             head: l.matrix("output.weight", config.vocab_size as usize, n)?,
             weight_bytes: l.bytes,
             kv_q8: false,
+            feature_taps: Vec::new(),
             layers,
             kernels: InklingKernels::new(ctx)?,
             hg: HgemmKernels::new(ctx)?,
@@ -668,6 +674,47 @@ impl InklingModel {
         };
         stream.synchronize()?;
         Ok(model)
+    }
+
+    /// Keep, in every pass and step built after this, the hidden states a
+    /// drafter reads: the residual stream entering each of these layer
+    /// visits (a looped layer is a visit a pass), or for the index one past
+    /// the last visit the output norm's result. They are the planes of
+    /// [`InklingPass::features`], in this order.
+    pub fn keep_features(&mut self, taps: &[u32]) -> Res {
+        let visits = self.slots() as u32;
+        if taps.iter().any(|tap| *tap > visits) {
+            return Err(bad(format!(
+                "a hidden-state tap past the model's {visits} layer visits"
+            )));
+        }
+        self.feature_taps = taps.to_vec();
+        Ok(())
+    }
+
+    /// Copy `h`, `[rows][n]`, into every feature plane tapping `visit`.
+    fn keep_feature(
+        &self,
+        stream: &Arc<CudaStream>,
+        visit: usize,
+        h: &CudaSlice<f32>,
+        features: Option<&mut CudaSlice<f32>>,
+    ) -> Res {
+        let Some(features) = features else {
+            return Ok(());
+        };
+        let plane = h.len();
+        for (i, _) in self
+            .feature_taps
+            .iter()
+            .enumerate()
+            .filter(|(_, tap)| **tap as usize == visit)
+        {
+            // SAFETY: plane `i` of the `[taps][rows][n]` buffer.
+            let mut dst = unsafe { subslice(stream, features, i * plane, plane) };
+            stream.memcpy_dtod(h, &mut *dst)?;
+        }
+        Ok(())
     }
 
     /// The configuration the file declared.
@@ -1076,6 +1123,8 @@ pub struct InklingPass {
     moe: CudaSlice<f32>,
     ffn_out: CudaSlice<f32>,
     final_norm: CudaSlice<f32>,
+    /// `[taps][rows][n]`: what `InklingModel::keep_features` asked for.
+    features: Option<CudaSlice<f32>>,
     final_h: CudaSlice<u16>,
     head_logits: CudaSlice<f32>,
 }
@@ -1251,6 +1300,10 @@ impl InklingPass {
             moe: f(rows * n)?,
             ffn_out: f(rows * n)?,
             final_norm: f(rows * n)?,
+            features: match model.feature_taps.len() {
+                0 => None,
+                taps => Some(f(taps * rows * n)?),
+            },
             final_h: hf(rows * n)?,
             head_logits: f(logit_rows.min(rows) * c.vocab_size as usize)?,
         })
@@ -1296,6 +1349,12 @@ impl InklingPass {
     /// The final normalized hidden states of the last pass, `[rows][n]`.
     pub fn hidden(&self) -> &CudaSlice<f32> {
         &self.final_norm
+    }
+
+    /// The hidden states of the last pass the model was told to keep
+    /// (`InklingModel::keep_features`), `[taps][rows][n]`.
+    pub fn features(&self) -> Option<&CudaSlice<f32>> {
+        self.features.as_ref()
     }
 
     /// The logits [`Self::logits`] last computed, `[rows][vocab]`.
@@ -2071,6 +2130,7 @@ impl InklingPass {
         let (start, end) = (kc.loop_start as usize, kc.loop_end as usize);
         self.mark(stream, "embed")?;
         let mut live = 0usize;
+        let mut visit = 0usize;
         let mut emit = |pass: &Self, slot: usize| -> Res {
             if let Some(t) = tap.as_mut() {
                 t(slot, stream.clone_dtoh(&pass.h)?);
@@ -2078,6 +2138,8 @@ impl InklingPass {
             Ok(())
         };
         for layer in 0..start {
+            model.keep_feature(stream, visit, &self.h, self.features.as_mut())?;
+            visit += 1;
             self.layer(stream, segments, layer, layer, &mut live, false)?;
             emit(self, layer)?;
         }
@@ -2111,6 +2173,8 @@ impl InklingPass {
                         .looped
                         .as_ref()
                         .ok_or_else(|| bad("a looped layer has no controllers"))?;
+                    model.keep_feature(stream, visit, &self.h, self.features.as_mut())?;
+                    visit += 1;
                     model.kernels.mix(
                         stream,
                         &self.bank,
@@ -2126,12 +2190,16 @@ impl InklingPass {
                 }
             } else {
                 for layer in start..end {
+                    model.keep_feature(stream, visit, &self.h, self.features.as_mut())?;
+                    visit += 1;
                     self.layer(stream, segments, layer, layer, &mut live, false)?;
                     emit(self, layer)?;
                 }
             }
         }
         for layer in end..layers {
+            model.keep_feature(stream, visit, &self.h, self.features.as_mut())?;
+            visit += 1;
             self.layer(stream, segments, layer, layer, &mut live, false)?;
             emit(self, layer)?;
         }
@@ -2159,6 +2227,7 @@ impl InklingPass {
             n,
             eps,
         )?;
+        model.keep_feature(stream, visit, &self.final_norm, self.features.as_mut())?;
         for seg in segments.iter_mut() {
             seg.state.position += seg.rows;
         }

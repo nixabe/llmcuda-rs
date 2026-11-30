@@ -642,18 +642,24 @@ fn model_config_for(
         llmcuda_gguf::GgufFile::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let config = ModelConfig::from_gguf(&file).map_err(|e| format!("{}: {e}", path.display()))?;
     // `inkling2_loop` has its own loader and no entry in the serving schema.
-    // Its resident size is the file's tensors plus the decode-shaped copies
-    // of each layer's attention projections: measured 3.1% over the file on
-    // UD-Q4_K_XL and 4.6% on UD-Q8_K_XL, budgeted at 6%.
+    // Its resident size is the file's tensors and what the loader lays out
+    // again for the decode kernels. With Q8_0 projections those are views
+    // of one copy: measured 1.4% over the file, budgeted at 2%. With bf16
+    // projections (UD-Q8_K_XL) the decode-shaped copies are separate:
+    // measured 4.6%, budgeted at 6%.
     if config.inkling.is_some() {
         let on_disk = std::fs::metadata(path)
             .map_err(|e| format!("{}: {e}", path.display()))?
             .len();
+        let shared = file
+            .tensor("blk.0.attn_q.weight")
+            .is_some_and(|t| t.ggml_type == llmcuda_gguf::GgmlType::Q8_0);
+        let over = if shared { 2 } else { 6 };
         return Ok((
             config,
             file.get_str("general.name").map(str::to_owned),
             false,
-            on_disk + on_disk * 6 / 100,
+            on_disk + on_disk * over / 100,
         ));
     }
     let mtp_available = config.mtp_available(&file);
@@ -680,6 +686,81 @@ fn model_config_for(
         mtp_available,
         weights_bytes,
     ))
+}
+
+/// What an `inkling2_loop` worker holds besides its weights and caches,
+/// where the generic budget has unmeasured allowances.
+struct InklingBudget {
+    /// Prebuilt prefill passes and decode steps.
+    scratch: u64,
+    /// The driver's context and the kernels' modules.
+    context: u64,
+    /// The embedding table, when it stays on the host.
+    host_embeddings: u64,
+    /// A DSpark drafter's weights and every slot's context caches.
+    drafter: u64,
+}
+
+impl InklingBudget {
+    fn apply(&self, vram: &mut budget::VramBudget) {
+        vram.compute_buffer_bytes = self.scratch + self.drafter;
+        vram.cuda_context_overhead_bytes = self.context;
+        vram.weights_bytes = vram.weights_bytes.saturating_sub(self.host_embeddings);
+    }
+}
+
+/// Measured on a Quadro RTX 8000 with the driver's own free-memory count
+/// (docs/MODEL.md, "Fitting 256K positions in 16 GiB"), each rounded up:
+/// a bare context with every kernel module loaded is 168 MiB; the prefill
+/// passes take 172 MiB and a further 1 MiB a row of the widest (428 MiB at
+/// 256 rows, 684 at 512, 2,124 at 2,048); a decode step takes 20 MiB, and
+/// there is one a batch width, or eight when a drafter makes steps of
+/// windows. A drafter is its file and, a slot, its context caches.
+fn inkling_budget(
+    args: &Args,
+    model: &ModelConfig,
+    k: llmcuda_model::InklingConfig,
+    drafting: bool,
+) -> Result<InklingBudget, String> {
+    const MIB: u64 = 1 << 20;
+    let slots = u64::from(args.slots_per_worker.max(1));
+    let pass_rows = u64::from(k.serving_pass_rows);
+    let steps = if drafting || !matches!(args.spec_type, SpecType::None) {
+        8
+    } else {
+        slots
+    };
+    let host_embeddings = if k.host_embeddings {
+        let file = llmcuda_gguf::GgufFile::open(&args.model)
+            .map_err(|e| format!("{}: {e}", args.model.display()))?;
+        file.tensor_bytes("token_embd.weight")
+            .map_or(0, |bytes| bytes.len() as u64)
+    } else {
+        0
+    };
+    let drafter = match (&args.spec_dflash, drafting) {
+        (Some(path), true) => {
+            let file = llmcuda_gguf::GgufFile::open(path)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            let shape = llmcuda_model::DSparkConfig::from_gguf(&file, model)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            let on_disk = std::fs::metadata(path)
+                .map_err(|e| format!("{}: {e}", path.display()))?
+                .len();
+            let positions = (args.total_context / args.slots_per_worker.max(1)) as usize;
+            let full_keep = (k.draft_context > 0).then_some(k.draft_context as usize);
+            // The widest injection: a prefill pass, or a step of windows.
+            let max_rows = (pass_rows as usize).max(8);
+            on_disk + slots * shape.context_bytes(positions, max_rows, full_keep)
+        }
+        _ => 0,
+    };
+    Ok(InklingBudget {
+        scratch: (172 + pass_rows + 20 * steps) * MIB,
+        context: 192 * MIB,
+        host_embeddings,
+        drafter,
+    })
 }
 
 fn main() -> std::process::ExitCode {
@@ -1075,12 +1156,21 @@ fn main() -> std::process::ExitCode {
     );
 
     // 5. VRAM budget, against this card's measured memory.
-    let vram = budget::vram_budget(
+    let mut vram = budget::vram_budget(
         &model,
         u64::from(args.total_context),
         args.slots_per_worker,
         weights_bytes,
     );
+    if let Some(k) = model.inkling {
+        match inkling_budget(&args, &model, k, matches!(speculation, Speculation::DFlash)) {
+            Ok(budget) => budget.apply(&mut vram),
+            Err(e) => {
+                error!("vram             FAIL — {e}");
+                return std::process::ExitCode::FAILURE;
+            }
+        }
+    }
     let usable = devices[0].total_memory;
     let headroom = vram.headroom_bytes(usable);
     info!(

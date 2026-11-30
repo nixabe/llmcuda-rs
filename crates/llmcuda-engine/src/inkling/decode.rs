@@ -57,6 +57,9 @@ type ControlF32 = [CudaSlice<f32>; 3];
 pub(super) struct DecodeLayer {
     q8: Option<PackQ8>,
     bf16: Option<PackBf16>,
+    /// Per projection, in the order of the `PACK_*` indices: whether it is
+    /// in the bf16 pack, and its first row there.
+    placed: Vec<(bool, usize)>,
     offsets: ProjOffsets,
     /// `[1 or 3][n]`.
     norms: CudaSlice<f32>,
@@ -65,7 +68,48 @@ pub(super) struct DecodeLayer {
     ctrl_ffn: Option<ControlF32>,
 }
 
+/// A projection's index in a pack: the field order of `ProjOffsets`.
+pub(super) const PACK_Q: usize = 0;
+pub(super) const PACK_REL: usize = 1;
+pub(super) const PACK_SINK: usize = 2;
+pub(super) const PACK_GATE: usize = 3;
+pub(super) const PACK_K: usize = 4;
+pub(super) const PACK_V: usize = 5;
+pub(super) const PACK_K_TAPS: usize = 6;
+pub(super) const PACK_V_TAPS: usize = 7;
+
 impl DecodeLayer {
+    /// Projection `index`'s `rows` rows of the Q8_0 pack as a matrix of
+    /// their own — views, valid while this pack lives — or `None` when the
+    /// projection is not in that pack.
+    pub(super) fn q8_rows(
+        &self,
+        stream: &Arc<CudaStream>,
+        index: usize,
+        rows: usize,
+        n: usize,
+    ) -> Option<Dense> {
+        let (is_bf16, row) = *self.placed.get(index)?;
+        let pack = self.q8.as_ref().filter(|_| !is_bf16)?;
+        if row + rows > pack.rows {
+            return None;
+        }
+        // SAFETY: the rows are inside the pack (checked above, and a pack
+        // holds `rows * n` codes and a scale per 32), and the layer that
+        // holds the result holds the pack.
+        Some(unsafe {
+            Dense::Q8 {
+                q: super::Buf::View(subslice(stream, &pack.q, row * n, rows * n)),
+                scales: super::Buf::View(subslice(
+                    stream,
+                    &pack.scales,
+                    row * n / 32,
+                    rows * n / 32,
+                )),
+            }
+        })
+    }
+
     pub(super) fn load(l: &mut Loader<'_>, layer: u32, config: &ModelConfig) -> Res<Self> {
         let k = config.inkling.expect("an inkling2_loop configuration");
         let n = config.hidden_size as usize;
@@ -225,6 +269,7 @@ impl DecodeLayer {
         Ok(Self {
             q8,
             bf16,
+            placed,
             offsets,
             norms: l.stream.clone_htod(&norms)?,
             ctrl_qkv,
@@ -243,21 +288,7 @@ fn control(c: &ControlF32, rank: usize) -> ControlWeights<'_> {
 }
 
 fn stack_of(e: &super::Experts) -> (HalfWeight<'_>, Option<&CudaSlice<f32>>) {
-    match &e.w {
-        ExpertStack::Nvfp4 {
-            bytes,
-            scales,
-            partner,
-        } => (
-            HalfWeight::Nvfp4 {
-                bytes,
-                scale: 1.0,
-                partner: *partner,
-            },
-            scales.as_ref(),
-        ),
-        ExpertStack::Dense(dense) => (dense_half(dense), None),
-    }
+    e.half()
 }
 
 fn dense_half(d: &Dense) -> HalfWeight<'_> {
@@ -280,12 +311,24 @@ pub struct InklingDecode {
     profile: Option<super::Profile>,
     route_log: Option<Vec<i32>>,
     d_tokens: CudaSlice<i32>,
+    /// Host room for a step's embedding rows.
+    host_embd: Vec<f32>,
     d_pos: CudaSlice<i32>,
     /// `[slots][rows][6]` device addresses, rebuilt each step.
     ptrs: CudaSlice<u64>,
     host_ptrs: Vec<u64>,
+    /// The same table for the kernel that writes keys and values, with a
+    /// q8_0 slot's cache entries naming the row's place in `k_stage` and
+    /// `v_stage` instead: the rows are written there in binary16 and
+    /// quantized into the cache from there.
+    ptrs_w: CudaSlice<u64>,
+    host_ptrs_w: Vec<u64>,
+    k_stage: CudaSlice<u16>,
+    v_stage: CudaSlice<u16>,
     /// Each slot's ring rows this step, the same for every sequence in it.
     rings: Vec<Option<usize>>,
+    /// Whether each slot's caches are q8_0 this step, likewise.
+    q8: Vec<bool>,
     host_pos: Vec<i32>,
     embedded: CudaSlice<f32>,
     h: CudaSlice<f32>,
@@ -383,10 +426,16 @@ impl InklingDecode {
             profile: None,
             route_log: None,
             d_tokens: stream.alloc_zeros::<i32>(rows)?,
+            host_embd: Vec::with_capacity(if model.embeds_on_host() { rows * n } else { 0 }),
             d_pos: stream.alloc_zeros::<i32>(rows)?,
             ptrs: stream.alloc_zeros::<u64>(slots * rows * DEC_ROW_POINTERS)?,
             host_ptrs: vec![0; slots * rows * DEC_ROW_POINTERS],
+            ptrs_w: stream.alloc_zeros::<u64>(slots * rows * DEC_ROW_POINTERS)?,
+            host_ptrs_w: vec![0; slots * rows * DEC_ROW_POINTERS],
+            k_stage: stream.alloc_zeros::<u16>(rows * model.kv_width())?,
+            v_stage: stream.alloc_zeros::<u16>(rows * model.kv_width())?,
             rings: vec![None; slots],
+            q8: vec![false; slots],
             host_pos: vec![0; rows],
             embedded: f(rows * n)?,
             h: f(rows * n)?,
@@ -612,10 +661,22 @@ impl InklingDecode {
         }
 
         self.mark(stream, "projection packs")?;
+        // A q8_0 slot's rows are written in binary16 to the stage - row 0
+        // of the place each row's write entry names, hence the one-row
+        // "ring" - and quantized into the cache from there.
+        let q8 = self.q8[slot];
+        let ptrs_w = unsafe {
+            subslice(
+                stream,
+                if q8 { &self.ptrs_w } else { &self.ptrs },
+                slot * rows * DEC_ROW_POINTERS,
+                rows * DEC_ROW_POINTERS,
+            )
+        };
         model.dec.kv(
             stream,
             &self.proj,
-            &ptrs,
+            &ptrs_w,
             &self.d_pos,
             &layer.k_conv,
             &layer.v_conv,
@@ -625,10 +686,17 @@ impl InklingDecode {
             taps,
             f32::from_bits(kc.qk_clip_bits),
             eps,
-            self.rings[slot],
+            if q8 { Some(1) } else { self.rings[slot] },
             Self::window(self.windows.as_ref(), stream, slot, rows, model.kv_width()).as_ref(),
             rows,
         )?;
+        if q8 {
+            for (which, stage) in [&self.k_stage, &self.v_stage].into_iter().enumerate() {
+                model
+                    .dec
+                    .kv_q8(stream, stage, &ptrs, &self.d_pos, which, kv_heads, rows)?;
+            }
+        }
         self.mark(stream, "keys and values")?;
         let (window, extent) = if layer.sliding {
             (kc.sliding_window as usize, kc.sliding_window as usize)
@@ -662,6 +730,7 @@ impl InklingDecode {
             }),
             self.rings[slot],
             rows,
+            q8,
         )?;
         self.mark(stream, "attention")?;
         let whole = layer.o.rows.next_multiple_of(DG_BLOCK_ROWS);
@@ -930,6 +999,7 @@ impl InklingDecode {
             return Err(bad("a token id is outside the vocabulary"));
         }
         let slots = model.slots();
+        let kv_width = model.kv_width();
         let mut row = 0;
         for (index, state) in states.iter().enumerate() {
             let len = lens.map_or(1, |lens| lens[index]);
@@ -951,9 +1021,10 @@ impl InklingDecode {
                     // where a position lives.
                     if row == 0 {
                         self.rings[slot] = s.ring;
-                    } else if self.rings[slot] != s.ring {
+                        self.q8[slot] = s.q8;
+                    } else if self.rings[slot] != s.ring || self.q8[slot] != s.q8 {
                         return Err(bad(
-                            "sequences in one step were built with different ring caches",
+                            "sequences in one step were built with different caches",
                         ));
                     }
                     let at = (slot * rows + row) * DEC_ROW_POINTERS;
@@ -963,6 +1034,13 @@ impl InklingDecode {
                     self.host_ptrs[at + 3] = s.v_carry.device_ptr(stream).0;
                     self.host_ptrs[at + 4] = s.attn_carry.device_ptr(stream).0;
                     self.host_ptrs[at + 5] = s.ffn_carry.device_ptr(stream).0;
+                    if s.q8 {
+                        let stage = (row * kv_width * size_of::<u16>()) as u64;
+                        self.host_ptrs_w[at] = self.k_stage.device_ptr(stream).0 + stage;
+                        self.host_ptrs_w[at + 1] = self.v_stage.device_ptr(stream).0 + stage;
+                        self.host_ptrs_w[at + 2..at + 6]
+                            .copy_from_slice(&self.host_ptrs[at + 2..at + 6]);
+                    }
                 }
                 row += 1;
             }
@@ -980,16 +1058,17 @@ impl InklingDecode {
             p.restart(stream)?;
         }
         stream.memcpy_htod(&self.host_ptrs, &mut self.ptrs)?;
+        if self.q8.iter().any(|q| *q) {
+            stream.memcpy_htod(&self.host_ptrs_w, &mut self.ptrs_w)?;
+        }
         stream.memcpy_htod(&self.host_pos, &mut self.d_pos)?;
         stream.memcpy_htod(tokens, &mut self.d_tokens)?;
-        model.kernels.embed(
+        model.embed(
             stream,
-            &model.tok_embd,
+            tokens,
             &self.d_tokens,
             &mut self.embedded,
-            n,
-            rows,
-            model.embd_bf16,
+            &mut self.host_embd,
         )?;
         let eps = f32::from_bits(kc.rms_eps_bits);
         model.ops.rms_norm(

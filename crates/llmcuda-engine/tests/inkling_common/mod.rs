@@ -87,6 +87,8 @@ fn widen(ty: GgmlType, bytes: &[u8]) -> Vec<f32> {
         GgmlType::Bf16 => quant::dequantize_row_bf16(bytes),
         GgmlType::Q8_0 => quant::dequantize_row_q8_0(bytes).expect("whole q8_0 blocks"),
         GgmlType::Nvfp4 => quant::dequantize_row_nvfp4(bytes).expect("whole nvfp4 blocks"),
+        GgmlType::Iq2S => quant::dequantize_row_iq2_s(bytes).expect("whole iq2_s blocks"),
+        GgmlType::Q2_0 => quant::dequantize_row_q2_0(bytes).expect("whole q2_0 blocks"),
         other => panic!("the Inkling reference does not read {}", other.name()),
     }
 }

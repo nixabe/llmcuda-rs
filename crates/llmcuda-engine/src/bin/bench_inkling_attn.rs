@@ -179,6 +179,7 @@ fn run(args: &[String]) -> Result<()> {
                         log,
                         None,
                         rows,
+                        false,
                     )?;
                     Ok(())
                 })?;

@@ -165,14 +165,14 @@ fn prefill_attention_matches_an_f64_oracle_on_both_kernels() {
                 kernels
                     .attn_fused(
                         &stream, &d_q, kc, vc, &d_r, &d_sink, &d_bias, &mut out, &d_pos, window,
-                        extent, heads, kv_heads, tokens, ring,
+                        extent, heads, kv_heads, tokens, ring, false,
                     )
                     .unwrap();
             } else {
                 kernels
                     .attn(
                         &stream, &d_q, kc, vc, &d_table, &mut out, &d_pos, window, extent, heads,
-                        kv_heads, dim, tokens, ring,
+                        kv_heads, dim, tokens, ring, false,
                     )
                     .unwrap();
             }

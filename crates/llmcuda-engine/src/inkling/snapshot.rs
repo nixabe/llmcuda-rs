@@ -136,6 +136,9 @@ impl InklingState {
                     }
                 } else {
                     let prefix = full.next().ok_or(StateError::SnapshotShape)?;
+                    // A q8_0 slot's rows are narrower; the snapshot holds
+                    // them as the cache does.
+                    let kv = slot.width;
                     let elements = (position - start) * kv;
                     for (cache, host) in [(&slot.k, &mut prefix.k), (&slot.v, &mut prefix.v)] {
                         if elements > host.len() {
@@ -184,6 +187,7 @@ impl InklingState {
                         continue;
                     }
                     let prefix = full.next().ok_or(StateError::SnapshotShape)?;
+                    let kv = slot.width;
                     let elements = (end - start) * kv;
                     for (cache, host) in [(&mut slot.k, &prefix.k), (&mut slot.v, &prefix.v)] {
                         if elements > host.len() || end * kv > cache.len() {

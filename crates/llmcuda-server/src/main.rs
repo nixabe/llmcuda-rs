@@ -165,6 +165,12 @@ struct Args {
     )]
     cache_type_v: KvCacheType,
 
+    /// inkling2_loop only: keep the token embedding table in host memory
+    /// instead of on the device (0.46 GiB of VRAM for a Q8_0 table). A step
+    /// reads one row a token, widened on the host to the same values
+    #[arg(long, env = "LLMCUDA_HOST_EMBEDDINGS")]
+    host_embeddings: bool,
+
     /// Widest prefill pass in tokens (also -pc). Passes stop at every
     /// snapshot retention boundary, so above the retention interval only a
     /// decision model uses the extra width
@@ -819,11 +825,34 @@ fn main() -> std::process::ExitCode {
         k: args.cache_type_k,
         v: args.cache_type_v,
     };
-    if model.kv_cache.is_quantized() && !is_k2 {
+    // An inkling2_loop sequence's ring caches are sized by the widest pass,
+    // and the pager counts them at that size.
+    if let Some(k) = model.inkling.as_mut() {
+        k.serving_pass_rows = u32::try_from(args.prefill_chunk)
+            .unwrap_or(u32::MAX)
+            .clamp(1, k.serving_pass_rows);
+        k.host_embeddings = args.host_embeddings;
+    } else if args.host_embeddings {
+        error!(
+            "model            FAIL — --host-embeddings is implemented for inkling2_loop only; \
+             {} keeps its embedding table on the device",
+            model.architecture
+        );
+        return std::process::ExitCode::FAILURE;
+    }
+    if model.kv_cache.is_quantized() && !is_k2 && model.inkling.is_none() {
         error!(
             "cache            FAIL — --cache-type-k {} --cache-type-v {}: a q8_0 KV cache is \
-             implemented for k2-horizon only; {} reads its cache as f16",
+             implemented for k2-horizon and inkling2_loop only; {} reads its cache as f16",
             args.cache_type_k, args.cache_type_v, model.architecture
+        );
+        return std::process::ExitCode::FAILURE;
+    }
+    if model.inkling.is_some() && args.cache_type_k != args.cache_type_v {
+        error!(
+            "cache            FAIL — --cache-type-k {} --cache-type-v {}: inkling2_loop takes \
+             the two together, both f16 or both q8_0",
+            args.cache_type_k, args.cache_type_v
         );
         return std::process::ExitCode::FAILURE;
     }

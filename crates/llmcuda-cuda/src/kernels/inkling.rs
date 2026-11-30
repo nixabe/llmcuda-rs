@@ -61,14 +61,14 @@ impl From<DriverError> for InklingError {
     }
 }
 
-fn need(what: &'static str, got: usize, need: usize) -> Result<(), InklingError> {
+pub(super) fn need(what: &'static str, got: usize, need: usize) -> Result<(), InklingError> {
     if got < need {
         return Err(InklingError::Length { what, need, got });
     }
     Ok(())
 }
 
-fn cfg(grid: (usize, usize, usize), block: u32, shared: u32) -> LaunchConfig {
+pub(super) fn cfg(grid: (usize, usize, usize), block: u32, shared: u32) -> LaunchConfig {
     LaunchConfig {
         grid_dim: (grid.0 as u32, grid.1 as u32, grid.2 as u32),
         block_dim: (block, 1, 1),
@@ -85,7 +85,7 @@ const REDUCE_SHARED: u32 = 8 * 4;
 /// [`INK_TILE`]-slot tiles with the sentinel `pairs`; `owners[tile]` is the
 /// expert a tile belongs to, or negative. `slot_of[pair]` is where the pair
 /// landed. The capacity is the natural tile count plus one padded run per
-/// expert, so no routing can overflow it.
+/// expert that can hold a pair, so no routing can overflow it.
 pub struct InkDispatch {
     counts: CudaSlice<i32>,
     starts: CudaSlice<i32>,
@@ -109,7 +109,10 @@ impl InkDispatch {
         if tokens == 0 || topk == 0 || experts == 0 || experts > 128 || topk > experts {
             return Err(InklingError::Shape("dispatch needs 1..=128 experts"));
         }
-        let capacity = (tokens * topk).div_ceil(INK_TILE) + experts;
+        // An expert's run is padded to a whole tile only if it has a pair,
+        // and no more experts have one than there are pairs.
+        let pairs = tokens * topk;
+        let capacity = pairs.div_ceil(INK_TILE) + experts.min(pairs);
         Ok(Self {
             counts: stream.alloc_zeros::<i32>(experts * 128)?,
             starts: stream.alloc_zeros::<i32>(experts)?,
@@ -161,6 +164,8 @@ pub struct InklingKernels {
     rel_table: CudaFunction,
     attn: CudaFunction,
     attn_mma: CudaFunction,
+    attn_mma_q8: CudaFunction,
+    kv_q8: CudaFunction,
     linear_tiled: CudaFunction,
     reference: core::sync::atomic::AtomicBool,
     gather_half: CudaFunction,
@@ -182,6 +187,8 @@ impl InklingKernels {
         )?;
         Ok(Self {
             attn_mma: mma.load_function("ink_attn_mma")?,
+            attn_mma_q8: mma.load_function("ink_attn_mma_q8")?,
+            kv_q8: mma.load_function("ink_kv_q8_rows")?,
             linear_tiled: mma.load_function("ink_linear_tiled")?,
             reference: core::sync::atomic::AtomicBool::new(false),
             embed: m.load_function("ink_embed")?,
@@ -539,11 +546,13 @@ impl InklingKernels {
         dim: usize,
         tokens: usize,
         ring: Option<usize>,
+        q8: bool,
     ) -> Result<(), InklingError> {
         if dim > 128 || !heads.is_multiple_of(kv_heads) {
             return Err(InklingError::Shape("attention head geometry"));
         }
         let mask = row_mask(ring)?;
+        self.check_q8(q8, dim, kv_heads)?;
         need("attn q", q.len(), tokens * heads * dim)?;
         need("attn out", out.len(), tokens * heads * dim)?;
         need("attn table", table.len(), tokens * heads * (extent + 1))?;
@@ -552,7 +561,11 @@ impl InklingKernels {
         let scale = 1.0 / (dim as f32).sqrt();
         if dim == 128 && !self.reference.load(core::sync::atomic::Ordering::Relaxed) {
             let (hd, n) = (heads as i32, tokens as i32);
-            let mut b = stream.launch_builder(&self.attn_mma);
+            let mut b = stream.launch_builder(if q8 {
+                &self.attn_mma_q8
+            } else {
+                &self.attn_mma
+            });
             let null = 0u64;
             b.arg(q)
                 .arg(k_cache)
@@ -595,6 +608,61 @@ impl InklingKernels {
         Ok(())
     }
 
+    /// A q8_0 cache is read by the tensor-core kernel alone, and its rows
+    /// must be whole 16-byte runs.
+    fn check_q8(&self, q8: bool, dim: usize, kv_heads: usize) -> Result<(), InklingError> {
+        if q8
+            && (dim != 128
+                || !kv_heads.is_multiple_of(2)
+                || self.reference.load(core::sync::atomic::Ordering::Relaxed))
+        {
+            return Err(InklingError::Shape(
+                "a q8_0 cache needs head_dim 128, an even number of key-value heads and the tensor-core attention",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Quantize `rows` rows of binary16 keys or values, from row `src_row`
+    /// of `src` (`[rows][kv_heads * 128]`), into q8_0 cache rows of `dst`
+    /// from row `dst_row` on: per 32-element block `d = amax / 127` and
+    /// `q = round(x / d)`, llama.cpp's `quantize_row_q8_0_ref`. A cache row
+    /// is [`kv_q8_row_bytes`] bytes, held in `dst` as binary16-sized units.
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_q8_rows(
+        &self,
+        stream: &Arc<CudaStream>,
+        src: &CudaSlice<u16>,
+        src_row: usize,
+        dst: &mut CudaSlice<u16>,
+        dst_row: usize,
+        rows: usize,
+        kv_heads: usize,
+    ) -> Result<(), InklingError> {
+        use cudarc::driver::{DevicePtr, DevicePtrMut};
+        let (width, row_units) = (kv_heads * 128, kv_q8_row_bytes(kv_heads) / 2);
+        need("kv q8 src", src.len(), (src_row + rows) * width)?;
+        need("kv q8 dst", dst.len(), (dst_row + rows) * row_units)?;
+        if rows == 0 {
+            return Ok(());
+        }
+        let src_ptr = src.device_ptr(stream).0 + (src_row * width * 2) as u64;
+        let dst_ptr = dst.device_ptr_mut(stream).0 + (dst_row * row_units * 2) as u64;
+        let (null, n, kv, which) = (0u64, rows as i32, kv_heads as i32, 0i32);
+        let mut b = stream.launch_builder(&self.kv_q8);
+        b.arg(&src_ptr)
+            .arg(&dst_ptr)
+            .arg(&null)
+            .arg(&null)
+            .arg(&n)
+            .arg(&kv)
+            .arg(&which);
+        // SAFETY: both ranges were length-checked above; the grid masks
+        // every block past `rows`.
+        unsafe { b.launch(cfg(((rows * kv_heads * 4).div_ceil(128), 1, 1), 128, 0)) }?;
+        Ok(())
+    }
+
     /// Whether [`Self::attn_fused`] serves this geometry: the tensor-core
     /// kernel with the bias computed in it, in place of
     /// [`Self::rel_table`] and [`Self::attn`].
@@ -624,12 +692,14 @@ impl InklingKernels {
         kv_heads: usize,
         tokens: usize,
         ring: Option<usize>,
+        q8: bool,
     ) -> Result<(), InklingError> {
         let dim = 128;
         if !heads.is_multiple_of(kv_heads) {
             return Err(InklingError::Shape("attention head geometry"));
         }
         let mask = row_mask(ring)?;
+        self.check_q8(q8, dim, kv_heads)?;
         need("attn q", q.len(), tokens * heads * dim)?;
         need("attn out", out.len(), tokens * heads * dim)?;
         need("attn r", r.len(), tokens * heads * 16)?;
@@ -645,7 +715,11 @@ impl InklingKernels {
         );
         let scale = 1.0 / (dim as f32).sqrt();
         let null = 0u64;
-        let mut b = stream.launch_builder(&self.attn_mma);
+        let mut b = stream.launch_builder(if q8 {
+            &self.attn_mma_q8
+        } else {
+            &self.attn_mma
+        });
         b.arg(q)
             .arg(k_cache)
             .arg(v_cache)
@@ -847,6 +921,104 @@ __device__ __forceinline__ void am_split2(float lo, float hi, unsigned& H, unsig
     L = (unsigned)rl | ((unsigned)rh << 16);
 }
 
+// Four int8 to two fp16 pairs times one fp16 scale (both halves of `s2`):
+// hg_dequant4 of the fp16 GEMM, the one rounding the correctly rounded fp16
+// of q * d.
+__device__ __forceinline__ void am_q8x4(unsigned q, unsigned s2, unsigned& lo, unsigned& hi) {
+    q ^= 0x80808080u;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(lo) : "r"(q), "r"(0x64646464u), "r"(0x5150u));
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(hi) : "r"(q), "r"(0x64646464u), "r"(0x5352u));
+    asm("sub.rn.f16x2 %0, %0, %1;" : "+r"(lo) : "r"(0x64806480u));
+    asm("sub.rn.f16x2 %0, %0, %1;" : "+r"(hi) : "r"(0x64806480u));
+    asm("mul.rn.f16x2 %0, %0, %1;" : "+r"(lo) : "r"(s2));
+    asm("mul.rn.f16x2 %0, %0, %1;" : "+r"(hi) : "r"(s2));
+}
+
+// A q8_0 cache row is `kv_heads * 136` bytes: every head's 128 int8, then
+// every head's four fp16 scales, one a 32-element block (the Q8_0 block).
+//
+// Dims [32t, 32t + 32) of head `kv` of row `row` - one block - as the
+// sixteen fp16 pairs the binary16 cache holds there.
+__device__ __forceinline__ void am_keys_q8(const void* cache, long long row, int kv_heads,
+                                           int kv, int t, uint4& k0, uint4& k1, uint4& k2,
+                                           uint4& k3) {
+    const unsigned char* base = (const unsigned char*)cache + row * (kv_heads * 136);
+    const uint4* qp = (const uint4*)(base + kv * 128 + 32 * t);
+    const uint4 a = qp[0], b = qp[1];
+    unsigned s = *(const unsigned short*)(base + kv_heads * 128 + (kv * 4 + t) * 2);
+    s |= s << 16;
+    am_q8x4(a.x, s, k0.x, k0.y);
+    am_q8x4(a.y, s, k0.z, k0.w);
+    am_q8x4(a.z, s, k1.x, k1.y);
+    am_q8x4(a.w, s, k1.z, k1.w);
+    am_q8x4(b.x, s, k2.x, k2.y);
+    am_q8x4(b.y, s, k2.z, k2.w);
+    am_q8x4(b.z, s, k3.x, k3.y);
+    am_q8x4(b.w, s, k3.z, k3.w);
+}
+
+// Dims [16g, 16g + 16) of head `kv` of row `row` as eight fp16 pairs.
+__device__ __forceinline__ void am_vals_q8(const void* cache, long long row, int kv_heads,
+                                           int kv, int g, unsigned* w) {
+    const unsigned char* base = (const unsigned char*)cache + row * (kv_heads * 136);
+    const uint4 a = *(const uint4*)(base + kv * 128 + 16 * g);
+    unsigned s = *(const unsigned short*)(base + kv_heads * 128 + (kv * 4 + (g >> 1)) * 2);
+    s |= s << 16;
+    am_q8x4(a.x, s, w[0], w[1]);
+    am_q8x4(a.y, s, w[2], w[3]);
+    am_q8x4(a.z, s, w[4], w[5]);
+    am_q8x4(a.w, s, w[6], w[7]);
+}
+
+// Rows of binary16 keys or values (`[rows][kv_heads * 128]`) quantized into
+// q8_0 cache rows: per 32-element block d = amax / 127 and q = round(x / d),
+// llama.cpp's quantize_row_q8_0_ref. Row `r` goes to `dst + r * row bytes`,
+// or with `ptrs` to position `pos[r]` of the cache `ptrs[r * 6 + which]`
+// names (a decode step's rows, each in its own sequence).
+//
+// One thread a block. grid: ceil(rows * kv_heads * 4 / 128), 128 threads.
+extern "C" __global__ void __launch_bounds__(128) ink_kv_q8_rows(
+    const unsigned short* __restrict__ src, unsigned char* __restrict__ dst,
+    const unsigned long long* __restrict__ ptrs, const int* __restrict__ pos,
+    int rows, int kv_heads, int which
+) {
+    const int blocks = kv_heads * 4;
+    const int idx = blockIdx.x * 128 + threadIdx.x;
+    const int row = idx / blocks, b = idx - row * blocks;
+    if (row >= rows) return;
+    const unsigned short* x = src + (long long)row * kv_heads * 128 + b * 32;
+    float v[32];
+    float amax = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        asm("cvt.f32.f16 %0, %1;" : "=f"(v[i]) : "h"(x[i]));
+        amax = fmaxf(amax, fabsf(v[i]));
+    }
+    const float d = amax / 127.0f;
+    const float id = d != 0.0f ? 1.0f / d : 0.0f;
+    unsigned char* out = ptrs
+        ? (unsigned char*)ptrs[row * 6 + which] + (long long)pos[row] * (kv_heads * 136)
+        : dst + (long long)row * (kv_heads * 136);
+    unsigned w[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        unsigned word = 0u;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int q = (int)roundf(v[i * 4 + j] * id);
+            word |= ((unsigned)q & 0xFFu) << (8 * j);
+        }
+        w[i] = word;
+    }
+    *(uint4*)(out + b * 32) = make_uint4(w[0], w[1], w[2], w[3]);
+    *(uint4*)(out + b * 32 + 16) = make_uint4(w[4], w[5], w[6], w[7]);
+    unsigned short dh;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(dh) : "f"(d));
+    *(unsigned short*)(out + blocks * 32 + b * 2) = dh;
+}
+
+}  // extern "C"
+
 // inkling2_loop attention for sixteen consecutive query rows of one head, on
 // the tensor cores: p_j = exp(s_j) / (1 + sum exp(s)),
 // s_j = q . k_j * scale + bias(p - j) - sink, over cache rows j <= p (and
@@ -882,7 +1054,12 @@ __device__ __forceinline__ void am_split2(float lo, float hi, unsigned& H, unsig
 //
 // The scalar kernel computes each score as a 128-step dot in one thread:
 // 6.7 ms a layer at 512 rows.
-extern "C" __global__ void __launch_bounds__(32) ink_attn_mma(
+//
+// Q8: the caches are q8_0 rows (see am_keys_q8) and every key and value is
+// converted to the binary16 of q * d as it is loaded; the arithmetic from
+// there is the binary16 cache's.
+template <bool Q8>
+__device__ __forceinline__ void ink_attn_mma_impl(
     const float* __restrict__ q, const unsigned short* __restrict__ k_cache,
     const unsigned short* __restrict__ v_cache, const float* __restrict__ table,
     const float* __restrict__ r, const float* __restrict__ sink,
@@ -962,12 +1139,16 @@ extern "C" __global__ void __launch_bounds__(32) ink_attn_mma(
         // only the load may be conditional.
         uint4 k0 = make_uint4(0, 0, 0, 0), k1 = k0, k2 = k0, k3 = k0;
         if (jk <= p_last) {
-            const uint4* kp =
-                (const uint4*)(k_cache + (long long)(jk & mask) * stride + kv * 128 + 32 * t);
-            k0 = kp[0];
-            k1 = kp[1];
-            k2 = kp[2];
-            k3 = kp[3];
+            if (Q8) {
+                am_keys_q8(k_cache, (long long)(jk & mask), kv_heads, kv, t, k0, k1, k2, k3);
+            } else {
+                const uint4* kp = (const uint4*)(k_cache + (long long)(jk & mask) * stride +
+                                                 kv * 128 + 32 * t);
+                k0 = kp[0];
+                k1 = kp[1];
+                k2 = kp[2];
+                k3 = kp[3];
+            }
         }
         const unsigned kw[16] = {k0.x, k0.y, k0.z, k0.w, k1.x, k1.y, k1.z, k1.w,
                                  k2.x, k2.y, k2.z, k2.w, k3.x, k3.y, k3.z, k3.w};
@@ -1040,6 +1221,11 @@ extern "C" __global__ void __launch_bounds__(32) ink_attn_mma(
             wa[i] = 0u;
             wb[i] = 0u;
         }
+        if (Q8) {
+            if (jv <= p_last) am_vals_q8(v_cache, (long long)(jv & mask), kv_heads, kv, g, wa);
+            if (jv + 1 <= p_last)
+                am_vals_q8(v_cache, (long long)((jv + 1) & mask), kv_heads, kv, g, wb);
+        } else {
         if (jv <= p_last) {
             const uint4* vp =
                 (const uint4*)(v_cache + (long long)(jv & mask) * stride + kv * 128 + 16 * g);
@@ -1053,6 +1239,7 @@ extern "C" __global__ void __launch_bounds__(32) ink_attn_mma(
             const uint4 v0 = vp[0], v1 = vp[1];
             wb[0] = v0.x; wb[1] = v0.y; wb[2] = v0.z; wb[3] = v0.w;
             wb[4] = v1.x; wb[5] = v1.y; wb[6] = v1.z; wb[7] = v1.w;
+        }
         }
 #pragma unroll
         for (int m = 0; m < 16; ++m) {
@@ -1109,7 +1296,10 @@ extern "C" __global__ void __launch_bounds__(32) ink_attn_mma(
 // head_dim is 128, sixteen relative features, at most eight heads a group.
 //
 // grid: (kv_heads, rows, Z), a multiple of 32 threads.
-extern "C" __global__ void __launch_bounds__(128) ink_dec_attn_mma(
+//
+// Q8: q8_0 caches, as ink_attn_mma_impl.
+template <bool Q8>
+__device__ __forceinline__ void ink_dec_attn_mma_impl(
     const float* __restrict__ proj, const unsigned long long* __restrict__ ptrs,
     const int* __restrict__ pos, const float* __restrict__ q_clip,
     const float* __restrict__ rel_clip, const float* __restrict__ rel_bias,
@@ -1205,12 +1395,16 @@ extern "C" __global__ void __launch_bounds__(128) ink_dec_attn_mma(
         const int jk = j0 + g;
         uint4 k0 = make_uint4(0, 0, 0, 0), k1 = k0, k2 = k0, k3 = k0;
         if (jk <= last) {
-            const uint4* kp =
-                (const uint4*)(k_cache + (long long)(jk & mask) * stride + kv * 128 + 32 * t);
-            k0 = kp[0];
-            k1 = kp[1];
-            k2 = kp[2];
-            k3 = kp[3];
+            if (Q8) {
+                am_keys_q8(k_cache, (long long)(jk & mask), kv_heads, kv, t, k0, k1, k2, k3);
+            } else {
+                const uint4* kp = (const uint4*)(k_cache + (long long)(jk & mask) * stride +
+                                                 kv * 128 + 32 * t);
+                k0 = kp[0];
+                k1 = kp[1];
+                k2 = kp[2];
+                k3 = kp[3];
+            }
         }
         const unsigned kw[16] = {k0.x, k0.y, k0.z, k0.w, k1.x, k1.y, k1.z, k1.w,
                                  k2.x, k2.y, k2.z, k2.w, k3.x, k3.y, k3.z, k3.w};
@@ -1263,6 +1457,11 @@ extern "C" __global__ void __launch_bounds__(128) ink_dec_attn_mma(
             wa[i] = 0u;
             wb[i] = 0u;
         }
+        if (Q8) {
+            if (jv <= last) am_vals_q8(v_cache, (long long)(jv & mask), kv_heads, kv, g, wa);
+            if (jv + 1 <= last)
+                am_vals_q8(v_cache, (long long)((jv + 1) & mask), kv_heads, kv, g, wb);
+        } else {
         if (jv <= last) {
             const uint4* vp =
                 (const uint4*)(v_cache + (long long)(jv & mask) * stride + kv * 128 + 16 * g);
@@ -1276,6 +1475,7 @@ extern "C" __global__ void __launch_bounds__(128) ink_dec_attn_mma(
             const uint4 v0 = vp[0], v1 = vp[1];
             wb[0] = v0.x; wb[1] = v0.y; wb[2] = v0.z; wb[3] = v0.w;
             wb[4] = v1.x; wb[5] = v1.y; wb[6] = v1.z; wb[7] = v1.w;
+        }
         }
 #pragma unroll
         for (int m = 0; m < 16; ++m) {
@@ -1301,6 +1501,38 @@ extern "C" __global__ void __launch_bounds__(128) ink_dec_attn_mma(
         }
     }
 }
+
+#define INK_ATTN_ENTRY(NAME, Q8)                                                          \
+    extern "C" __global__ void __launch_bounds__(32) NAME(                                \
+        const float* __restrict__ q, const unsigned short* __restrict__ k_cache,          \
+        const unsigned short* __restrict__ v_cache, const float* __restrict__ table,      \
+        const float* __restrict__ r, const float* __restrict__ sink,                      \
+        const float* __restrict__ rel_bias, float* __restrict__ out,                      \
+        const int* __restrict__ pos, int window, int extent, int heads, int kv_heads,     \
+        int tokens, float scale, int mask) {                                              \
+        ink_attn_mma_impl<Q8>(q, k_cache, v_cache, table, r, sink, rel_bias, out, pos,    \
+                              window, extent, heads, kv_heads, tokens, scale, mask);      \
+    }
+INK_ATTN_ENTRY(ink_attn_mma, false)
+INK_ATTN_ENTRY(ink_attn_mma_q8, true)
+
+#define INK_DEC_ATTN_ENTRY(NAME, Q8)                                                      \
+    extern "C" __global__ void __launch_bounds__(128) NAME(                               \
+        const float* __restrict__ proj, const unsigned long long* __restrict__ ptrs,      \
+        const int* __restrict__ pos, const float* __restrict__ q_clip,                    \
+        const float* __restrict__ rel_clip, const float* __restrict__ rel_bias,           \
+        float* __restrict__ part, int ldo, int q_off, int rel_off, int sink_off,          \
+        int heads, int kv_heads, int window, int extent, float qk_clip, float rel_bound,  \
+        float alpha, float floor_at, int mask, int min_keys) {                            \
+        ink_dec_attn_mma_impl<Q8>(proj, ptrs, pos, q_clip, rel_clip, rel_bias, part, ldo, \
+                                  q_off, rel_off, sink_off, heads, kv_heads, window,      \
+                                  extent, qk_clip, rel_bound, alpha, floor_at, mask,      \
+                                  min_keys);                                              \
+    }
+INK_DEC_ATTN_ENTRY(ink_dec_attn_mma, false)
+INK_DEC_ATTN_ENTRY(ink_dec_attn_mma_q8, true)
+
+extern "C" {
 
 // The partials of `ink_dec_attn_mma` joined, as `ink_dec_attn_merge` joins
 // them - the sink (weight one at logit zero), the normalization, the
@@ -1473,6 +1705,35 @@ __device__ __forceinline__ void dg_nv4(unsigned* h, unsigned d, unsigned sc) {
     }
 }
 
+// Four sign bits to four byte masks, and four magnitudes negated under
+// them; one byte of Q2_0 to four int8. As hg_signs4, hg_neg4 and hg_q2x4 in
+// the fp16 GEMM.
+__device__ __forceinline__ unsigned dg_signs4(unsigned s) {
+    return (((s & 15u) * 0x00204081u) & 0x01010101u) * 0xFFu;
+}
+__device__ __forceinline__ unsigned dg_neg4(unsigned g, unsigned m) {
+    return (g ^ m) + (m & 0x01010101u);
+}
+__device__ __forceinline__ unsigned dg_q2x4(unsigned b) {
+    unsigned x = b & 0xFFu;
+    x = (x | (x << 12)) & 0x000F000Fu;
+    x = (x | (x << 6)) & 0x03030303u;
+    return ((x | 0x80808080u) - 0x01010101u) ^ 0x80808080u;
+}
+
+// Sixteen int8 to eight fp16 pairs times one fp16 scale.
+__device__ __forceinline__ void dg_q8x16(unsigned* h, uint4 q, unsigned sc) {
+    sc |= sc << 16;
+    h[0] = dg_q8x2(q.x, sc);
+    h[1] = dg_q8x2(q.x >> 16, sc);
+    h[2] = dg_q8x2(q.y, sc);
+    h[3] = dg_q8x2(q.y >> 16, sc);
+    h[4] = dg_q8x2(q.z, sc);
+    h[5] = dg_q8x2(q.z >> 16, sc);
+    h[6] = dg_q8x2(q.w, sc);
+    h[7] = dg_q8x2(q.w >> 16, sc);
+}
+
 __device__ __forceinline__ float dg_situ(float gate, float up, float beta, float lb) {
     const float act = beta * tanhf(gate / beta) / (1.0f + expf(-gate));
     return act * (lb > 0.0f ? lb * tanhf(up / lb) : up);
@@ -1506,6 +1767,12 @@ __device__ __forceinline__ float dg_situ(float gate, float up, float beta, float
 //   must be laid out the same way (pair p of a sub-block holds elements p
 //   and p + 8), which the kernels that write them do when asked. dg_nv4
 //   turns four bytes into four fp16 pairs in registers.
+// FMT 3: IQ2_S, tile-major (iq2s_tile_major), `ws` the codebook. A lane's
+//   sixteen elements of a row are two codebook entries, signed, times the
+//   sub-block's fp16 step: the Q8_0 arithmetic from there, in natural k
+//   order.
+// FMT 4: Q2_0, tile-major (q2_0_tile_major): four code bytes a lane and
+//   row, spread to int8, times the block's fp16 scale.
 //
 // MODE 0, dense: columns are rows 0..ntok of the activation plane that
 //   weight rows [0, b1), [b1, b2), [b2, ..) read (planes 0, 1, 2, `K`
@@ -1540,7 +1807,7 @@ __device__ __forceinline__ void dg_gemm(
         const int pair = blockIdx.y;
         const int e = ids[pair];
         w += (long long)e * wstride;
-        ws += (long long)e * wsstride;
+        if (FMT == 0) ws += (long long)e * wsstride;
         if (escale) alpha *= escale[e];
         if (g == 0) xcol = x + (long long)(pair / topk) * K;
         if (MODE == 1) {
@@ -1592,19 +1859,41 @@ __device__ __forceinline__ void dg_gemm(
             unsigned* h = a[hb];
 #pragma unroll
             for (int i = 0; i < 8; ++i) h[i] = 0u;
-            if (ok) {
+            if (FMT == 3) {
+                // Whole tiles, so both rows exist.
+                const unsigned char* sp =
+                    w + ((long long)blockIdx.x * (K >> 8) + (ch >> 2)) * 1312;
+                const int cin = ch & 3;
+                const unsigned v = *(const unsigned*)(sp + cin * 256 + lane * 8 + hb * 4);
+                const unsigned meta = sp[1024 + cin * 64 + lane * 2 + hb];
+                const unsigned short d = *(const unsigned short*)(sp + 1280 + (g * 2 + hb) * 2);
+                const unsigned long long* grid = (const unsigned long long*)ws;
+                const unsigned long long g0 = grid[(v & 0xFFu) | ((meta & 0x30u) << 4)];
+                const unsigned long long g1 = grid[((v >> 8) & 0xFFu) | ((meta & 0xC0u) << 2)];
+                uint4 q;
+                q.x = dg_neg4((unsigned)g0, dg_signs4(v >> 16));
+                q.y = dg_neg4((unsigned)(g0 >> 32), dg_signs4(v >> 20));
+                q.z = dg_neg4((unsigned)g1, dg_signs4(v >> 24));
+                q.w = dg_neg4((unsigned)(g1 >> 32), dg_signs4(v >> 28));
+                float df;
+                asm("cvt.f32.f16 %0, %1;" : "=f"(df) : "h"(d));
+                const float step = df * (float)(2u * (meta & 15u) + 1u) * 0.125f;
+                unsigned short sh;
+                asm("cvt.rn.f16.f32 %0, %1;" : "=h"(sh) : "f"(step));
+                dg_q8x16(h, q, sh);
+            } else if (FMT == 4) {
+                const unsigned char* tb = w + ((long long)blockIdx.x * chunks + ch) * 288;
+                const unsigned v = *(const unsigned*)(tb + lane * 8 + hb * 4);
+                uint4 q;
+                q.x = dg_q2x4(v);
+                q.y = dg_q2x4(v >> 8);
+                q.z = dg_q2x4(v >> 16);
+                q.w = dg_q2x4(v >> 24);
+                dg_q8x16(h, q, *(const unsigned short*)(tb + 256 + (g * 2 + hb) * 2));
+            } else if (ok) {
                 if (FMT == 0) {
                     const uint4 q = *(const uint4*)(w + (long long)row * K + ch * 64 + t * 16);
-                    unsigned sc = ws[(long long)row * kblocks + ch * 2 + (t >> 1)];
-                    sc |= sc << 16;
-                    h[0] = dg_q8x2(q.x, sc);
-                    h[1] = dg_q8x2(q.x >> 16, sc);
-                    h[2] = dg_q8x2(q.y, sc);
-                    h[3] = dg_q8x2(q.y >> 16, sc);
-                    h[4] = dg_q8x2(q.z, sc);
-                    h[5] = dg_q8x2(q.z >> 16, sc);
-                    h[6] = dg_q8x2(q.w, sc);
-                    h[7] = dg_q8x2(q.w >> 16, sc);
+                    dg_q8x16(h, q, ws[(long long)row * kblocks + ch * 2 + (t >> 1)]);
                 } else {
                     const uint4* p = (const uint4*)(w + ((long long)row * K + ch * 64 + t * 16) * 2);
                     const uint4 v0 = p[0], v1 = p[1];
@@ -1702,6 +1991,10 @@ DG_ENTRY(dg_nv_gate_up, 2, 1)
 DG_ENTRY(dg_q8_down, 0, 2)
 DG_ENTRY(dg_bf16_down, 1, 2)
 DG_ENTRY(dg_nv_down, 2, 2)
+DG_ENTRY(dg_iq2s_gate_up, 3, 1)
+DG_ENTRY(dg_q2_gate_up, 4, 1)
+DG_ENTRY(dg_iq2s_down, 3, 2)
+DG_ENTRY(dg_q2_down, 4, 2)
 "#;
 
 use super::hgemm::HalfWeight;
@@ -1718,8 +2011,8 @@ use super::hgemm::HalfWeight;
 /// [`InklingKernels`]'s decode kernels do on request.
 pub struct DecodeGemm {
     dense: [CudaFunction; 2],
-    gate_up: [CudaFunction; 3],
-    down: [CudaFunction; 3],
+    gate_up: [CudaFunction; 5],
+    down: [CudaFunction; 5],
 }
 
 /// Where the format-specific operands go: `(format, w bytes?, alpha, wscale,
@@ -1735,6 +2028,20 @@ fn dg_format(w: &HalfWeight<'_>, rows: usize, k: usize) -> (usize, f32, f32, i64
             0,
         ),
         HalfWeight::Nvfp4 { scale, .. } => (2, *scale, 1.0, (rows * k / 64 * 36) as i64, 0),
+        HalfWeight::Iq2S { scale, .. } => (
+            3,
+            *scale,
+            1.0,
+            (rows * k / 256 * super::hgemm::IQ2S_BLOCK_BYTES) as i64,
+            0,
+        ),
+        HalfWeight::Q2_0 { scale, .. } => (
+            4,
+            *scale,
+            1.0,
+            (rows * k / 64 * super::hgemm::Q2_0_BLOCK_BYTES) as i64,
+            0,
+        ),
     }
 }
 
@@ -1753,11 +2060,15 @@ impl DecodeGemm {
                 m.load_function("dg_q8_gate_up")?,
                 m.load_function("dg_bf16_gate_up")?,
                 m.load_function("dg_nv_gate_up")?,
+                m.load_function("dg_iq2s_gate_up")?,
+                m.load_function("dg_q2_gate_up")?,
             ],
             down: [
                 m.load_function("dg_q8_down")?,
                 m.load_function("dg_bf16_down")?,
                 m.load_function("dg_nv_down")?,
+                m.load_function("dg_iq2s_down")?,
+                m.load_function("dg_q2_down")?,
             ],
         })
     }
@@ -1785,8 +2096,12 @@ impl DecodeGemm {
         let mut b = stream.launch_builder(func);
         match w {
             HalfWeight::Q8_0 { q, scales } => b.arg(q).arg(scales),
-            // Only the Q8_0 entry points read `ws`.
-            HalfWeight::Bf16 { bytes, .. } | HalfWeight::Nvfp4 { bytes, .. } => b.arg(bytes).arg(x),
+            // The IQ2_S entry points read the codebook there.
+            HalfWeight::Iq2S { bytes, grid, .. } => b.arg(bytes).arg(grid),
+            // No other entry point reads `ws`.
+            HalfWeight::Bf16 { bytes, .. }
+            | HalfWeight::Nvfp4 { bytes, .. }
+            | HalfWeight::Q2_0 { bytes, .. } => b.arg(bytes).arg(x),
         };
         b.arg(x).arg(&out);
         match ids {
@@ -1865,8 +2180,10 @@ impl DecodeGemm {
                 need("dg q8 scales", scales.len(), rows * k / 32)?;
             }
             HalfWeight::Bf16 { bytes, .. } => need("dg bf16 weights", bytes.len(), rows * k * 2)?,
-            HalfWeight::Nvfp4 { .. } => {
-                return Err(InklingError::Shape("no dense NVFP4 decode GEMM"));
+            HalfWeight::Nvfp4 { .. } | HalfWeight::Iq2S { .. } | HalfWeight::Q2_0 { .. } => {
+                return Err(InklingError::Shape(
+                    "no dense decode GEMM for a tile-major format",
+                ));
             }
         }
         let (ptr, _guard) = out.device_ptr_mut(stream);
@@ -2034,8 +2351,54 @@ impl DecodeGemm {
                     stack * rows * k / 64 * 36,
                 )
             }
+            HalfWeight::Iq2S {
+                bytes,
+                grid,
+                partner: packed,
+                ..
+            } => {
+                if !k.is_multiple_of(256)
+                    || *packed != partner
+                    || !super::hgemm::nv4_tiles_fit(rows, partner)
+                {
+                    return Err(InklingError::Shape(
+                        "the decode GEMM reads IQ2_S tile-major, in whole tiles of its own pairing",
+                    ));
+                }
+                need("iq2_s codebook", grid.len(), 1024)?;
+                need(
+                    "dg expert iq2_s weights",
+                    bytes.len(),
+                    stack * rows * k / 256 * super::hgemm::IQ2S_BLOCK_BYTES,
+                )
+            }
+            HalfWeight::Q2_0 {
+                bytes,
+                partner: packed,
+                ..
+            } => {
+                if !k.is_multiple_of(64)
+                    || *packed != partner
+                    || !super::hgemm::nv4_tiles_fit(rows, partner)
+                {
+                    return Err(InklingError::Shape(
+                        "the decode GEMM reads Q2_0 tile-major, in whole tiles of its own pairing",
+                    ));
+                }
+                need(
+                    "dg expert q2_0 weights",
+                    bytes.len(),
+                    stack * rows * k / 64 * super::hgemm::Q2_0_BLOCK_BYTES,
+                )
+            }
         }
     }
+}
+
+/// Bytes of one q8_0 cache row: every key-value head's 128 int8, then its
+/// four binary16 block scales.
+pub const fn kv_q8_row_bytes(kv_heads: usize) -> usize {
+    kv_heads * 136
 }
 
 /// Per-row state pointers a decode kernel takes: key cache, value cache,
@@ -2075,6 +2438,8 @@ pub struct InklingDecodeKernels {
     kv: CudaFunction,
     attn: CudaFunction,
     attn_mma: CudaFunction,
+    attn_mma_q8: CudaFunction,
+    kv_q8: CudaFunction,
     attn_merge_live: CudaFunction,
     attn_mode: core::sync::atomic::AtomicU8,
     attn_merge: CudaFunction,
@@ -2155,6 +2520,8 @@ impl InklingDecodeKernels {
         )?;
         Ok(Self {
             attn_mma: mma.load_function("ink_dec_attn_mma")?,
+            attn_mma_q8: mma.load_function("ink_dec_attn_mma_q8")?,
+            kv_q8: mma.load_function("ink_kv_q8_rows")?,
             attn_merge_live: mma.load_function("ink_dec_attn_merge_live")?,
             attn_mode: core::sync::atomic::AtomicU8::new(DecodeAttention::Mma as u8),
             inputs: m.load_function("ink_dec_inputs")?,
@@ -2442,6 +2809,42 @@ impl InklingDecodeKernels {
         Ok(())
     }
 
+    /// Quantize a step's binary16 keys (`which` 0) or values (1), row `r` of
+    /// `src` (`[rows][kv_heads * 128]`), into position `pos[r]` of the q8_0
+    /// cache the row's pointer table entry names. See
+    /// [`InklingKernels::kv_q8_rows`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_q8(
+        &self,
+        stream: &Arc<CudaStream>,
+        src: &CudaSlice<u16>,
+        ptrs: &CudaSlice<u64>,
+        pos: &CudaSlice<i32>,
+        which: usize,
+        kv_heads: usize,
+        rows: usize,
+    ) -> Result<(), InklingError> {
+        need("dec kv q8 src", src.len(), rows * kv_heads * 128)?;
+        need("dec kv q8 ptrs", ptrs.len(), rows * DEC_ROW_POINTERS)?;
+        need("dec kv q8 pos", pos.len(), rows)?;
+        if which > 1 {
+            return Err(InklingError::Shape("keys are 0 and values 1"));
+        }
+        let (null, n, kv, which) = (0u64, rows as i32, kv_heads as i32, which as i32);
+        let mut b = stream.launch_builder(&self.kv_q8);
+        b.arg(src)
+            .arg(&null)
+            .arg(ptrs)
+            .arg(pos)
+            .arg(&n)
+            .arg(&kv)
+            .arg(&which);
+        // SAFETY: lengths checked; the pointer table is the caller's promise
+        // that each row's cache is live and holds its position.
+        unsafe { b.launch(cfg(((rows * kv_heads * 4).div_ceil(128), 1, 1), 128, 0)) }?;
+        Ok(())
+    }
+
     /// Choose the decode attention kernel. For A/B measurement and tests.
     pub fn use_decode_attention(&self, which: DecodeAttention) {
         self.attn_mode
@@ -2475,6 +2878,7 @@ impl InklingDecodeKernels {
         log: Option<(f32, f32)>,
         ring: Option<usize>,
         rows: usize,
+        q8: bool,
     ) -> Result<(), InklingError> {
         let mask = row_mask(ring)?;
         if dim > 128 || !dim.is_multiple_of(4) || n_rel > 32 || !heads.is_multiple_of(kv_heads) {
@@ -2493,6 +2897,11 @@ impl InklingDecodeKernels {
             && heads / kv_heads <= 8
             && (mode == DecodeAttention::Mma as u8
                 || (mode == DecodeAttention::MmaFull as u8 && window == 0));
+        if q8 && (!mma || !kv_heads.is_multiple_of(2)) {
+            return Err(InklingError::Shape(
+                "a q8_0 cache is read by the tensor-core decode attention alone",
+            ));
+        }
         // Scalar: a block a 256-position chunk of a sliding window; a full
         // layer's span has no bound, so its blocks take every eighth chunk
         // each. Tensor cores: a warp a span of the keys.
@@ -2513,7 +2922,11 @@ impl InklingDecodeKernels {
         let (alpha, floor) = log.unwrap_or((-1.0, 1.0));
         if mma {
             let h = heads as i32;
-            let mut b = stream.launch_builder(&self.attn_mma);
+            let mut b = stream.launch_builder(if q8 {
+                &self.attn_mma_q8
+            } else {
+                &self.attn_mma
+            });
             b.arg(proj)
                 .arg(ptrs)
                 .arg(pos)

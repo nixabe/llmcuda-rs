@@ -778,8 +778,10 @@ impl ModelConfig {
     pub const fn gdn_state_bytes_per_sequence(&self) -> u64 {
         match &self.inkling {
             Some(k) => {
+                // The rings are binary16 whatever `kv_cache` says: a q8_0
+                // cache is for the slots that grow.
                 let row = self.attention.kv_heads as u64 * self.attention.head_dim as u64;
-                (self.kv_cache.k.row_bytes(row) + self.kv_cache.v.row_bytes(row))
+                2 * KvCacheType::F16.row_bytes(row)
                     * k.ring_rows() as u64
                     * k.sliding_slots(self.num_layers) as u64
             }

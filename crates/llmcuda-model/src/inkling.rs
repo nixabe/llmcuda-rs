@@ -72,6 +72,14 @@ pub struct InklingConfig {
     pub log_scale_alpha_bits: u32,
     /// Bits of the final logit soft cap; zero disables it.
     pub softcap_bits: u32,
+    /// The widest prefill pass a served sequence's ring caches leave room
+    /// for, in rows: at most [`Self::SERVING_PASS_ROWS`], which a file's
+    /// configuration starts at, and less when the server is asked for a
+    /// narrower prefill chunk. See [`Self::ring_rows`].
+    pub serving_pass_rows: u32,
+    /// Whether a server keeps the token embedding table in host memory
+    /// rather than on the device. Off in a file's configuration.
+    pub host_embeddings: bool,
 }
 
 impl InklingConfig {
@@ -85,15 +93,16 @@ impl InklingConfig {
         layers + (self.loop_count - 1) * (self.loop_end - self.loop_start)
     }
 
-    /// The widest pass a served sequence's ring caches leave room for, in
-    /// rows. A sliding layer reads its window back from each row and a pass
-    /// appends before it attends, so the ring is the window plus this,
-    /// rounded up to a power of two.
+    /// The widest pass any server builds, in rows.
     pub const SERVING_PASS_ROWS: u32 = 2048;
 
-    /// Rows of a sliding slot's ring cache at [`Self::SERVING_PASS_ROWS`].
+    /// Rows of a sliding slot's ring cache when served. A sliding layer
+    /// reads its window back from each row and a pass appends before it
+    /// attends, so the ring is the window plus the widest pass
+    /// ([`Self::serving_pass_rows`]), rounded up to a power of two: 4,096
+    /// rows at passes of 2,048, 2,048 at passes of 1,024 or fewer.
     pub const fn ring_rows(&self) -> u32 {
-        (self.sliding_window + Self::SERVING_PASS_ROWS).next_power_of_two()
+        (self.sliding_window + self.serving_pass_rows).next_power_of_two()
     }
 
     /// Cache slots whose layer attends over a sliding window: their keys
@@ -287,6 +296,8 @@ pub(crate) fn load(file: &GgufFile) -> Result<ModelConfig, ConfigLoadError> {
         log_scale_floor: int("attention.log_scale_floor")?,
         log_scale_alpha_bits: float("attention.log_scale_alpha", true)?.to_bits(),
         softcap_bits: softcap.to_bits(),
+        serving_pass_rows: InklingConfig::SERVING_PASS_ROWS,
+        host_embeddings: false,
     };
     let native_context = int("context_length")?;
     let config = ModelConfig {
@@ -362,6 +373,8 @@ mod tests {
             log_scale_floor: 8192,
             log_scale_alpha_bits: 0.1f32.to_bits(),
             softcap_bits: 30.0f32.to_bits(),
+            serving_pass_rows: InklingConfig::SERVING_PASS_ROWS,
+            host_embeddings: false,
         }
     }
 
@@ -386,6 +399,15 @@ mod tests {
         assert_eq!(k.ring_rows(), 4096);
         assert!(k.ring_rows() >= k.sliding_window + InklingConfig::SERVING_PASS_ROWS);
         assert!(k.ring_rows().is_power_of_two());
+        // A narrower prefill chunk halves it, and no further: the window
+        // alone is 1,024 rows.
+        for (pass, ring) in [(1024, 2048), (256, 2048), (1, 2048)] {
+            let narrow = InklingConfig {
+                serving_pass_rows: pass,
+                ..k
+            };
+            assert_eq!(narrow.ring_rows(), ring);
+        }
     }
 
     /// The cache's two groups for this model: 32 KiB a token for the eight

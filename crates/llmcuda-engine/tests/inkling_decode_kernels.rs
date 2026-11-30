@@ -47,6 +47,32 @@ fn from_half(x: &[u16]) -> Vec<f32> {
 }
 
 /// Largest absolute difference and `1 - cosine`.
+/// Binary16 cache rows (`[rows][kv_heads * 128]`) as q8_0 cache rows —
+/// every head's 128 codes, then its four block scales — quantized by the
+/// CPU reference, and the binary16 values a reader converts them to.
+fn q8_rows(cache: &[u16], kv_heads: usize) -> (Vec<u8>, Vec<u16>) {
+    use llmcuda_kernels::quant::quantize_q8_0;
+    let width = kv_heads * 128;
+    let mut bytes = Vec::with_capacity(cache.len() / width * kv_heads * 136);
+    let mut staged = Vec::with_capacity(cache.len());
+    for row in cache.chunks_exact(width) {
+        let mut scales = Vec::with_capacity(kv_heads * 8);
+        for block in row.as_chunks::<32>().0 {
+            let x: [f32; 32] = core::array::from_fn(|i| half::f16::from_bits(block[i]).to_f32());
+            let q = quantize_q8_0(&x);
+            bytes.extend(q.qs.iter().map(|v| *v as u8));
+            scales.extend_from_slice(&q.d.to_bits().to_le_bytes());
+            let d = q.d.to_f32();
+            staged.extend(
+                q.qs.iter()
+                    .map(|v| half::f16::from_f32(f32::from(*v) * d).to_bits()),
+            );
+        }
+        bytes.extend_from_slice(&scales);
+    }
+    (bytes, staged)
+}
+
 fn distance(got: &[f32], want: &[f64]) -> (f64, f64) {
     let (mut worst, mut dot, mut gg, mut ww) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
     for (g, w) in got.iter().zip(want) {
@@ -269,10 +295,72 @@ fn decode_attention_matches_an_f64_oracle_past_the_window_and_the_chunk() {
                     log,
                     ring,
                     rows,
+                    false,
                 )
                 .unwrap();
             let got = from_half(&stream.clone_dtoh(&out).unwrap());
             drop(device_caches);
+            // q8_0 caches: the tensor-core kernel over quantized rows gives
+            // the bits it gives over binary16 rows holding f16(q * d), which
+            // is what it converts each code to. Rings stay binary16 in the
+            // engine, so the plain layout only.
+            if mode == DecodeAttention::Mma && ring.is_none() {
+                let mut run = |q8: bool| -> Vec<u16> {
+                    let mut held = Vec::new();
+                    let mut ptrs = vec![0u64; rows * DEC_ROW_POINTERS];
+                    for (t, (k, v)) in caches.iter().enumerate() {
+                        for (which, cache) in [k, v].into_iter().enumerate() {
+                            let (bytes, staged) = q8_rows(cache, kv_heads);
+                            let dev = if q8 {
+                                stream.clone_htod(&bytes).unwrap()
+                            } else {
+                                let raw: Vec<u8> =
+                                    staged.iter().flat_map(|h| h.to_le_bytes()).collect();
+                                stream.clone_htod(&raw).unwrap()
+                            };
+                            ptrs[t * DEC_ROW_POINTERS + which] = dev.device_ptr(&stream).0;
+                            held.push(dev);
+                        }
+                    }
+                    let d_ptrs = stream.clone_htod(&ptrs).unwrap();
+                    let mut out = stream.alloc_zeros::<u16>(rows * heads * dim).unwrap();
+                    kernels
+                        .attn(
+                            &stream,
+                            &d_proj,
+                            &d_ptrs,
+                            &d_pos,
+                            &d_q_clip,
+                            &d_rel_clip,
+                            &d_rel_bias,
+                            &mut part,
+                            &mut out,
+                            o,
+                            heads,
+                            kv_heads,
+                            dim,
+                            n_rel,
+                            window,
+                            extent,
+                            qk_clip,
+                            rel_bound,
+                            log,
+                            ring,
+                            rows,
+                            q8,
+                        )
+                        .unwrap();
+                    let bits = stream.clone_dtoh(&out).unwrap();
+                    drop(held);
+                    bits
+                };
+                let (quantized, dequantized) = (run(true), run(false));
+                assert!(
+                    quantized == dequantized,
+                    "q8_0 caches at {positions:?} differ from binary16 caches of the same values"
+                );
+                assert!(quantized.iter().any(|h| *h != 0));
+            }
             let (worst, one_minus_cos) = distance(&got, &want);
             println!(
                 "decode attention {mode:?} positions {positions:?} window {window} extent {extent} log {log:?} ring {ring:?}: max_abs {worst:.3e} 1-cos {one_minus_cos:.3e}"
@@ -879,5 +967,135 @@ fn decode_feed_forward_glue_matches_the_reference_step_by_step() {
         // Half an ulp of binary16 in [4, 8), as above.
         assert!(worst.2 < 2.2e-3, "binary16 row {}", worst.2);
         assert!(worst.3 < 2e-5, "layer output {}", worst.3);
+    }
+}
+
+/// The q8_0 cache writers against the CPU port of llama.cpp's
+/// `quantize_row_q8_0_ref`, byte for byte — the prefill one over a run of
+/// rows, the decode one a row a sequence at its own position — and the
+/// prefill attention over q8_0 caches against itself over binary16 caches
+/// holding `f16(q * d)`, bit for bit.
+#[test]
+fn q8_caches_hold_the_reference_bytes_and_read_as_their_binary16_values() {
+    use llmcuda_cuda::kernels::inkling::{InklingKernels, kv_q8_row_bytes};
+    let Some(ctx) = device() else { return };
+    let stream = ctx.default_stream();
+    let prefill = InklingKernels::new(&ctx).expect("kernels load");
+    let decode = InklingDecodeKernels::new(&ctx).expect("kernels load");
+    let (heads, kv_heads, dim) = (6usize, 2usize, 128usize);
+    let (width, row_bytes) = (kv_heads * dim, kv_q8_row_bytes(kv_heads));
+    let mut rng = Xorshift64Star::new(0x9a8);
+
+    // Rows with a zero block, a block of one large value and ordinary ones.
+    let rows = 37usize;
+    let mut plain = rng.vec_f32(rows * width, -3.0, 3.0);
+    plain[width..width + 32].fill(0.0);
+    plain[2 * width + 40] = 900.0;
+    let cache = to_half(&plain);
+    let (want_bytes, staged) = q8_rows(&cache, kv_heads);
+    let src = stream.clone_htod(&cache).unwrap();
+    let as_bytes =
+        |units: &[u16]| -> Vec<u8> { units.iter().flat_map(|h| h.to_le_bytes()).collect() };
+
+    // Prefill: rows 5.. of the source into rows 3.. of a longer cache.
+    let mut dst = stream
+        .alloc_zeros::<u16>((rows + 3) * row_bytes / 2)
+        .unwrap();
+    prefill
+        .kv_q8_rows(&stream, &src, 5, &mut dst, 3, rows - 5, kv_heads)
+        .unwrap();
+    let got = as_bytes(&stream.clone_dtoh(&dst).unwrap());
+    assert!(got[..3 * row_bytes].iter().all(|b| *b == 0));
+    assert!(
+        got[3 * row_bytes..(rows - 2) * row_bytes] == want_bytes[5 * row_bytes..],
+        "the prefill q8_0 writer differs from quantize_row_q8_0_ref"
+    );
+    assert!(got[(rows - 2) * row_bytes..].iter().all(|b| *b == 0));
+
+    // Decode: three source rows, each to its own cache at its own position.
+    let positions = [4i32, 0, 9];
+    let targets: Vec<CudaSlice<u16>> = (0..3)
+        .map(|_| stream.alloc_zeros::<u16>(10 * row_bytes / 2).unwrap())
+        .collect();
+    for which in 0..2 {
+        let mut ptrs = vec![0u64; 3 * DEC_ROW_POINTERS];
+        for (t, target) in targets.iter().enumerate() {
+            ptrs[t * DEC_ROW_POINTERS + which] = target.device_ptr(&stream).0;
+        }
+        let d_ptrs = stream.clone_htod(&ptrs).unwrap();
+        let d_pos = stream.clone_htod(&positions).unwrap();
+        let first = 7 + which;
+        let three = stream
+            .clone_htod(&cache[first * width..(first + 3) * width])
+            .unwrap();
+        decode
+            .kv_q8(&stream, &three, &d_ptrs, &d_pos, which, kv_heads, 3)
+            .unwrap();
+        for (t, target) in targets.iter().enumerate() {
+            let got = as_bytes(&stream.clone_dtoh(target).unwrap());
+            let at = positions[t] as usize * row_bytes;
+            assert!(
+                got[at..at + row_bytes] == want_bytes[(first + t) * row_bytes..][..row_bytes],
+                "the decode q8_0 writer differs from quantize_row_q8_0_ref"
+            );
+        }
+    }
+
+    // Prefill attention, full and sliding, 21 rows from position 16.
+    let (tokens, first, extent) = (21usize, 16usize, 24usize);
+    assert!(first + tokens <= rows);
+    let q = stream
+        .clone_htod(&rng.vec_f32(tokens * heads * dim, -1.0, 1.0))
+        .unwrap();
+    let r = stream
+        .clone_htod(&rng.vec_f32(tokens * heads * 16, -1.0, 1.0))
+        .unwrap();
+    let sink = stream
+        .clone_htod(&rng.vec_f32(tokens * heads, -0.5, 0.5))
+        .unwrap();
+    let rel_bias = stream
+        .clone_htod(&rng.vec_f32(extent * 16, -0.4, 0.4))
+        .unwrap();
+    let pos = stream.clone_htod(&[first as i32]).unwrap();
+    let (v_bytes, v_staged) = q8_rows(&to_half(&rng.vec_f32(rows * width, -1.0, 1.0)), kv_heads);
+    let units = |bytes: &[u8]| -> Vec<u16> {
+        bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| u16::from_le_bytes(*b))
+            .collect()
+    };
+    for window in [0usize, 10] {
+        let run = |q8: bool| -> Vec<u32> {
+            let (k, v) = if q8 {
+                (units(&want_bytes), units(&v_bytes))
+            } else {
+                (staged.clone(), v_staged.clone())
+            };
+            let (k, v) = (
+                stream.clone_htod(&k).unwrap(),
+                stream.clone_htod(&v).unwrap(),
+            );
+            let mut out = stream.alloc_zeros::<f32>(tokens * heads * dim).unwrap();
+            prefill
+                .attn_fused(
+                    &stream, &q, &k, &v, &r, &sink, &rel_bias, &mut out, &pos, window, extent,
+                    heads, kv_heads, tokens, None, q8,
+                )
+                .unwrap();
+            stream
+                .clone_dtoh(&out)
+                .unwrap()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect()
+        };
+        let (quantized, dequantized) = (run(true), run(false));
+        assert!(
+            quantized == dequantized,
+            "window {window}: q8_0 caches differ from binary16 caches of the same values"
+        );
+        assert!(quantized.iter().any(|b| *b != 0));
     }
 }

@@ -22,9 +22,10 @@ use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream, DriverError};
 use llmcuda_cuda::kernels::hgemm::{
-    HalfWeight, HgemmError, HgemmKernels, bf16_half_exponent, nv4_tile_major, nv4_tiles_fit,
+    HalfWeight, HgemmError, HgemmKernels, IQ2S_BLOCK_BYTES, Q2_0_BLOCK_BYTES, bf16_half_exponent,
+    iq2s_tile_major, nv4_tile_major, nv4_tiles_fit, q2_0_tile_major,
 };
-use llmcuda_cuda::kernels::inkling::{InkDispatch, InklingError, InklingKernels};
+use llmcuda_cuda::kernels::inkling::{InkDispatch, InklingError, InklingKernels, kv_q8_row_bytes};
 use llmcuda_cuda::kernels::k2::K2Kernels;
 use llmcuda_cuda::kernels::layer_ops::{GateShape, LayerOpsError, LayerOpsKernels};
 use llmcuda_cuda::kernels::mma::{MmaError, MmaKernels};
@@ -77,16 +78,28 @@ fn bad(what: impl Into<String>) -> InklingRunError {
 
 type Res<T = ()> = Result<T, InklingRunError>;
 
+/// A device buffer a weight reads: its own, or rows of one the same layer
+/// owns (its decode pack), which it must not outlive.
+enum Buf<T> {
+    Own(CudaSlice<T>),
+    View(ManuallyDrop<CudaSlice<T>>),
+}
+
+impl<T> core::ops::Deref for Buf<T> {
+    type Target = CudaSlice<T>;
+
+    fn deref(&self) -> &CudaSlice<T> {
+        match self {
+            Buf::Own(slice) => slice,
+            Buf::View(view) => view,
+        }
+    }
+}
+
 /// A matrix `[rows][k]` in a format the fp16 GEMM contracts.
 enum Dense {
-    Q8 {
-        q: CudaSlice<i8>,
-        scales: CudaSlice<u16>,
-    },
-    Bf16 {
-        bytes: CudaSlice<u8>,
-        exponent: i32,
-    },
+    Q8 { q: Buf<i8>, scales: Buf<u16> },
+    Bf16 { bytes: CudaSlice<u8>, exponent: i32 },
 }
 
 struct Matrix {
@@ -95,15 +108,21 @@ struct Matrix {
     k: usize,
 }
 
-impl Matrix {
+impl Dense {
     fn half(&self) -> HalfWeight<'_> {
-        match &self.w {
+        match self {
             Dense::Q8 { q, scales } => HalfWeight::Q8_0 { q, scales },
             Dense::Bf16 { bytes, exponent } => HalfWeight::Bf16 {
                 bytes,
                 exponent: *exponent,
             },
         }
+    }
+}
+
+impl Matrix {
+    fn half(&self) -> HalfWeight<'_> {
+        self.w.half()
     }
 }
 
@@ -115,6 +134,19 @@ enum ExpertStack {
         scales: Option<CudaSlice<f32>>,
         partner: usize,
     },
+    /// Tile-major (`iq2s_tile_major`); `grid` is the format's codebook.
+    Iq2S {
+        bytes: CudaSlice<u8>,
+        grid: Arc<CudaSlice<u64>>,
+        scales: Option<CudaSlice<f32>>,
+        partner: usize,
+    },
+    /// Tile-major (`q2_0_tile_major`).
+    Q2 {
+        bytes: CudaSlice<u8>,
+        scales: Option<CudaSlice<f32>>,
+        partner: usize,
+    },
     Dense(Dense),
 }
 
@@ -122,6 +154,53 @@ struct Experts {
     w: ExpertStack,
     rows: usize,
     k: usize,
+}
+
+impl Experts {
+    /// The stack as a GEMM operand, and its per-expert scales.
+    fn half(&self) -> (HalfWeight<'_>, Option<&CudaSlice<f32>>) {
+        match &self.w {
+            ExpertStack::Nvfp4 {
+                bytes,
+                scales,
+                partner,
+            } => (
+                HalfWeight::Nvfp4 {
+                    bytes,
+                    scale: 1.0,
+                    partner: *partner,
+                },
+                scales.as_ref(),
+            ),
+            ExpertStack::Iq2S {
+                bytes,
+                grid,
+                scales,
+                partner,
+            } => (
+                HalfWeight::Iq2S {
+                    bytes,
+                    grid,
+                    scale: 1.0,
+                    partner: *partner,
+                },
+                scales.as_ref(),
+            ),
+            ExpertStack::Q2 {
+                bytes,
+                scales,
+                partner,
+            } => (
+                HalfWeight::Q2_0 {
+                    bytes,
+                    scale: 1.0,
+                    partner: *partner,
+                },
+                scales.as_ref(),
+            ),
+            ExpertStack::Dense(d) => (d.half(), None),
+        }
+    }
 }
 
 struct Controller {
@@ -179,13 +258,22 @@ pub struct InklingModel {
     dg: llmcuda_cuda::kernels::inkling::DecodeGemm,
     dec: llmcuda_cuda::kernels::inkling::InklingDecodeKernels,
     layers: Vec<Layer>,
-    tok_embd: CudaSlice<u8>,
+    tok_embd: Embedding,
     embd_bf16: bool,
     tok_norm: CudaSlice<f32>,
     out_norm: CudaSlice<f32>,
     out_query: CudaSlice<f32>,
     head: Matrix,
     weight_bytes: usize,
+    /// Whether the full-attention applications keep q8_0 caches.
+    kv_q8: bool,
+}
+
+/// The token embedding table, as stored (Q8_0 or bf16 rows).
+enum Embedding {
+    Device(CudaSlice<u8>),
+    /// On the host: rows are widened there and uploaded a step at a time.
+    Host(Vec<u8>),
 }
 
 struct Loader<'a> {
@@ -195,6 +283,8 @@ struct Loader<'a> {
     bytes: usize,
     /// Host staging for a repacked expert stack, reused across tensors.
     repack: Vec<u8>,
+    /// The IQ2_S codebook, uploaded with the first stack that needs it.
+    iq2s_grid: Option<Arc<CudaSlice<u64>>>,
 }
 
 impl<'a> Loader<'a> {
@@ -265,7 +355,10 @@ impl<'a> Loader<'a> {
                     .repack_q8_0_half(self.stream, &src, &mut q, &mut scales, elements)?;
                 self.stream.synchronize()?;
                 self.bytes += elements + elements / 16;
-                Ok(Dense::Q8 { q, scales })
+                Ok(Dense::Q8 {
+                    q: Buf::Own(q),
+                    scales: Buf::Own(scales),
+                })
             }
             GgmlType::Bf16 => {
                 let bytes = &bytes[..elements * 2];
@@ -328,16 +421,29 @@ impl<'a> Loader<'a> {
                 "{name}: {n} elements, expected {experts} x {rows} x {k}"
             )));
         }
-        let w = if ty == GgmlType::Nvfp4 {
+        // (elements a block, bytes a block, the tile-major repack)
+        type Repack = fn(&[u8], &mut [u8], usize, usize, usize);
+        let tiled: Option<(usize, usize, Repack)> = match ty {
+            GgmlType::Nvfp4 => Some((64, 36, nv4_tile_major)),
+            GgmlType::Iq2S => Some((256, IQ2S_BLOCK_BYTES, iq2s_tile_major)),
+            GgmlType::Q2_0 => Some((64, Q2_0_BLOCK_BYTES, q2_0_tile_major)),
+            _ => None,
+        };
+        let w = if let Some((block, block_bytes, repack)) = tiled {
             self.bytes += bytes.len();
-            if !k.is_multiple_of(64) || !nv4_tiles_fit(rows, partner) {
+            if !k.is_multiple_of(block) || !nv4_tiles_fit(rows, partner) {
                 return Err(bad(format!(
-                    "{name}: {rows} x {k} is not whole NVFP4 tiles"
+                    "{name}: {rows} x {k} is not whole {} tiles",
+                    ty.name()
                 )));
             }
-            let per = rows * k / 64 * 36;
+            let per = rows * k / block * block_bytes;
             if bytes.len() != experts * per {
-                return Err(bad(format!("{name}: {} bytes of NVFP4", bytes.len())));
+                return Err(bad(format!(
+                    "{name}: {} bytes of {}",
+                    bytes.len(),
+                    ty.name()
+                )));
             }
             self.repack.clear();
             self.repack.resize(bytes.len(), 0);
@@ -347,15 +453,43 @@ impl<'a> Loader<'a> {
                 for (src, dst) in bytes.chunks(share).zip(self.repack.chunks_mut(share)) {
                     scope.spawn(move || {
                         for (src, dst) in src.chunks_exact(per).zip(dst.chunks_exact_mut(per)) {
-                            nv4_tile_major(src, dst, rows, k, partner);
+                            repack(src, dst, rows, k, partner);
                         }
                     });
                 }
             });
-            ExpertStack::Nvfp4 {
-                bytes: self.stream.clone_htod(&self.repack)?,
-                scales: self.optional_floats(&name.replace(".weight", ".scale"), experts)?,
-                partner,
+            let bytes = self.stream.clone_htod(&self.repack)?;
+            let scales = self.optional_floats(&name.replace(".weight", ".scale"), experts)?;
+            match ty {
+                GgmlType::Nvfp4 => ExpertStack::Nvfp4 {
+                    bytes,
+                    scales,
+                    partner,
+                },
+                GgmlType::Iq2S => {
+                    let grid = match &self.iq2s_grid {
+                        Some(grid) => grid.clone(),
+                        None => {
+                            let grid = Arc::new(
+                                self.stream
+                                    .clone_htod(&llmcuda_kernels::iq2s_grid::IQ2S_GRID[..])?,
+                            );
+                            self.iq2s_grid = Some(grid.clone());
+                            grid
+                        }
+                    };
+                    ExpertStack::Iq2S {
+                        bytes,
+                        grid,
+                        scales,
+                        partner,
+                    }
+                }
+                _ => ExpertStack::Q2 {
+                    bytes,
+                    scales,
+                    partner,
+                },
             }
         } else {
             ExpertStack::Dense(self.dense_from(name, ty, bytes, n)?)
@@ -387,6 +521,7 @@ impl InklingModel {
             mma: MmaKernels::new(ctx)?,
             bytes: 0,
             repack: Vec::new(),
+            iq2s_grid: None,
         };
 
         let mut layers = Vec::with_capacity(config.num_layers as usize);
@@ -424,25 +559,49 @@ impl InklingModel {
             } else {
                 None
             };
+            // The decode pack first: a projection it holds as Q8_0 is the
+            // same codes and scales the prefill GEMM reads, so prefill reads
+            // those rows instead of keeping a copy (0.6 GiB over the model).
+            let pack = decode::DecodeLayer::load(&mut l, i, &config)?;
+            let mut projection = |index: usize, tensor: &str, rows: usize| -> Res<Matrix> {
+                match pack.q8_rows(stream, index, rows, n) {
+                    Some(w) => Ok(Matrix { w, rows, k: n }),
+                    None => l.matrix(&name(tensor), rows, n),
+                }
+            };
+            let q = projection(decode::PACK_Q, "attn_q.weight", heads * dim)?;
+            let rel = projection(decode::PACK_REL, "attn_rel.weight", heads * n_rel)?;
+            let sink = projection(decode::PACK_SINK, "attn_sink_proj.weight", heads)?;
+            let gate = projection(decode::PACK_GATE, "attn_gate.weight", heads * dim)?;
+            let key = projection(decode::PACK_K, "attn_k.weight", kv_heads * dim)?;
+            let value = projection(decode::PACK_V, "attn_v.weight", kv_heads * dim)?;
+            let (k_conv_proj, v_conv_proj) = if sliding {
+                (None, None)
+            } else {
+                (
+                    Some(projection(
+                        decode::PACK_K_TAPS,
+                        "attn_k_conv_proj.weight",
+                        kv_heads * taps,
+                    )?),
+                    Some(projection(
+                        decode::PACK_V_TAPS,
+                        "attn_v_conv_proj.weight",
+                        kv_heads * taps,
+                    )?),
+                )
+            };
             layers.push(Layer {
                 sliding,
-                q: l.matrix(&name("attn_q.weight"), heads * dim, n)?,
-                k: l.matrix(&name("attn_k.weight"), kv_heads * dim, n)?,
-                v: l.matrix(&name("attn_v.weight"), kv_heads * dim, n)?,
+                q,
+                k: key,
+                v: value,
                 o: l.matrix(&name("attn_output.weight"), n, heads * dim)?,
-                gate: l.matrix(&name("attn_gate.weight"), heads * dim, n)?,
-                rel: l.matrix(&name("attn_rel.weight"), heads * n_rel, n)?,
-                sink: l.matrix(&name("attn_sink_proj.weight"), heads, n)?,
-                k_conv_proj: if sliding {
-                    None
-                } else {
-                    Some(l.matrix(&name("attn_k_conv_proj.weight"), kv_heads * taps, n)?)
-                },
-                v_conv_proj: if sliding {
-                    None
-                } else {
-                    Some(l.matrix(&name("attn_v_conv_proj.weight"), kv_heads * taps, n)?)
-                },
+                gate,
+                rel,
+                sink,
+                k_conv_proj,
+                v_conv_proj,
                 norms,
                 q_clip: l.floats(&name("attn_q_clip.weight"), heads * dim)?,
                 rel_clip: l.floats(&name("attn_rel_clip.weight"), heads * n_rel)?,
@@ -469,7 +628,7 @@ impl InklingModel {
                 gate_up: l.experts(&name("ffn_gate_up_exps.weight"), experts, 2 * ff, n, ff)?,
                 down: l.experts(&name("ffn_down_exps.weight"), experts, n, ff, 8)?,
                 looped,
-                decode: decode::DecodeLayer::load(&mut l, i, &config)?,
+                decode: pack,
             });
         }
 
@@ -485,7 +644,7 @@ impl InklingModel {
             }
         };
         l.bytes += bytes.len();
-        let tok_embd = stream.clone_htod(bytes)?;
+        let tok_embd = Embedding::Device(stream.clone_htod(bytes)?);
         let model = Self {
             tok_embd,
             embd_bf16,
@@ -496,6 +655,7 @@ impl InklingModel {
             // token.
             head: l.matrix("output.weight", config.vocab_size as usize, n)?,
             weight_bytes: l.bytes,
+            kv_q8: false,
             layers,
             kernels: InklingKernels::new(ctx)?,
             hg: HgemmKernels::new(ctx)?,
@@ -532,6 +692,105 @@ impl InklingModel {
         self.weight_bytes
     }
 
+    /// Choose the cache format of sequences built from here on. A q8_0
+    /// cache holds the keys and values of the applications that attend over
+    /// everything as Q8_0 blocks, 17/32 the bytes, and needs both halves
+    /// q8_0; the sliding applications' rings stay binary16 either way.
+    pub fn set_kv_cache(&mut self, kv: llmcuda_model::KvCacheTypes) -> Res {
+        use llmcuda_model::KvCacheType::{F16, Q8_0};
+        self.kv_q8 = match (kv.k, kv.v) {
+            (F16, F16) => false,
+            (Q8_0, Q8_0) => true,
+            _ => {
+                return Err(bad(
+                    "inkling2_loop takes --cache-type-k and --cache-type-v together: both f16 or both q8_0",
+                ));
+            }
+        };
+        self.config.kv_cache = kv;
+        Ok(())
+    }
+
+    /// Keep the token embedding table in host memory instead of on the
+    /// device: `file` is the file this model was loaded from.
+    ///
+    /// A step reads one row of it a token, so the table (0.46 GiB as Q8_0,
+    /// 0.86 as bf16) earns nothing by being resident; its rows are widened
+    /// on the host — the same `q * d`, or the same bf16 bits — and uploaded
+    /// with the step. The values are the device table's exactly.
+    pub fn keep_embeddings_on_host(&mut self, file: &GgufFile) -> Res {
+        let bytes = file
+            .tensor_bytes("token_embd.weight")
+            .ok_or_else(|| bad("token_embd.weight has no data"))?;
+        let held = match &self.tok_embd {
+            Embedding::Device(table) => table.len(),
+            Embedding::Host(table) => table.len(),
+        };
+        if bytes.len() != held {
+            return Err(bad("not the file this model was loaded from"));
+        }
+        if matches!(self.tok_embd, Embedding::Device(_)) {
+            self.weight_bytes -= held;
+        }
+        self.tok_embd = Embedding::Host(bytes.to_vec());
+        Ok(())
+    }
+
+    /// Whether [`Self::keep_embeddings_on_host`] is in effect.
+    pub fn embeds_on_host(&self) -> bool {
+        matches!(self.tok_embd, Embedding::Host(_))
+    }
+
+    /// The embedding rows of `tokens` as fp32 in `out` (`[tokens][n]`,
+    /// exactly). `ids` already holds the tokens on the device; `scratch`
+    /// is host room for the rows when the table lives there.
+    fn embed(
+        &self,
+        stream: &Arc<CudaStream>,
+        tokens: &[i32],
+        ids: &CudaSlice<i32>,
+        out: &mut CudaSlice<f32>,
+        scratch: &mut Vec<f32>,
+    ) -> Res {
+        let n = self.config.hidden_size as usize;
+        match &self.tok_embd {
+            Embedding::Device(table) => {
+                self.kernels
+                    .embed(stream, table, ids, out, n, tokens.len(), self.embd_bf16)?;
+            }
+            Embedding::Host(table) => {
+                // Sized when the scratch was built; no allocation here.
+                scratch.clear();
+                let row_bytes = if self.embd_bf16 { n * 2 } else { n / 32 * 34 };
+                for &token in tokens {
+                    let row = &table[token as usize * row_bytes..][..row_bytes];
+                    if self.embd_bf16 {
+                        scratch.extend(
+                            row.as_chunks::<2>()
+                                .0
+                                .iter()
+                                .map(|b| f32::from_bits(u32::from(u16::from_le_bytes(*b)) << 16)),
+                        );
+                    } else {
+                        for block in row.as_chunks::<34>().0 {
+                            let d = half::f16::from_bits(u16::from_le_bytes([block[0], block[1]]))
+                                .to_f32();
+                            scratch.extend(block[2..].iter().map(|q| f32::from(*q as i8) * d));
+                        }
+                    }
+                }
+                stream.memcpy_htod(scratch.as_slice(), out)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether sequences keep q8_0 caches for the full-attention
+    /// applications.
+    pub fn kv_q8(&self) -> bool {
+        self.kv_q8
+    }
+
     fn slots(&self) -> usize {
         self.k.slots(self.config.num_layers) as usize
     }
@@ -546,6 +805,11 @@ struct SlotState {
     /// Rows of `k` and `v` when they are a ring: position `j` at row
     /// `j % ring`. `None` when they hold every position.
     ring: Option<usize>,
+    /// Whether `k` and `v` are q8_0 rows rather than binary16 ones.
+    q8: bool,
+    /// Binary16-sized units a cache row takes: the key-value width, or
+    /// half a q8_0 row's bytes.
+    width: usize,
     k: CudaSlice<u16>,
     v: CudaSlice<u16>,
     k_carry: CudaSlice<f32>,
@@ -615,10 +879,18 @@ impl InklingState {
                 .filter(|_| sliding)
                 .map(|pass| (model.k.sliding_window as usize + pass).next_power_of_two());
             let rows = ring.unwrap_or(capacity);
+            let q8 = model.kv_q8 && !sliding;
+            let width = if q8 {
+                kv_q8_row_bytes(model.config.attention.kv_heads as usize) / 2
+            } else {
+                kv
+            };
             slots.push(SlotState {
                 ring,
-                k: stream.alloc_zeros::<u16>(rows * kv)?,
-                v: stream.alloc_zeros::<u16>(rows * kv)?,
+                q8,
+                width,
+                k: stream.alloc_zeros::<u16>(rows * width)?,
+                v: stream.alloc_zeros::<u16>(rows * width)?,
                 k_carry: stream.alloc_zeros::<f32>(kv * carry)?,
                 v_carry: stream.alloc_zeros::<f32>(kv * carry)?,
                 attn_carry: stream.alloc_zeros::<f32>(n * carry)?,
@@ -729,12 +1001,28 @@ impl Profile {
     }
 }
 
+/// A pass's expert-sorted scratch, a row a dispatch slot.
+struct MoeScratch {
+    /// Slots it holds.
+    slots: usize,
+    /// The gathered activations, binary16.
+    xs: CudaSlice<u16>,
+    /// The merged gate/up projection, and once SiTU has read it the down
+    /// projection: the two are the same width and never live together.
+    outputs: CudaSlice<f32>,
+    /// SiTU's output, binary16.
+    hidden_h: CudaSlice<u16>,
+}
+
 /// Scratch for passes of exactly `rows` rows.
 pub struct InklingPass {
     model: Arc<InklingModel>,
     rows: usize,
     profile: Option<Profile>,
     d_tokens: CudaSlice<i32>,
+    /// Host room for a pass's embedding rows; see
+    /// [`InklingModel::keep_embeddings_on_host`].
+    host_embd: Vec<f32>,
     h: CudaSlice<f32>,
     input: CudaSlice<f32>,
     prelude: CudaSlice<f32>,
@@ -756,6 +1044,9 @@ pub struct InklingPass {
     v_raw: CudaSlice<f32>,
     k: CudaSlice<f32>,
     v: CudaSlice<f32>,
+    /// A pass's keys or values rounded to binary16, on their way into a
+    /// q8_0 cache.
+    kv_stage: CudaSlice<u16>,
     r: CudaSlice<f32>,
     sink: CudaSlice<f32>,
     k_taps: CudaSlice<f32>,
@@ -780,10 +1071,8 @@ pub struct InklingPass {
     /// Expert ids of every routing since [`Self::log_routes`], for tests.
     route_log: Option<Vec<i32>>,
     dispatch: InkDispatch,
-    xs: CudaSlice<u16>,
-    gate_up: CudaSlice<f32>,
-    hidden_h: CudaSlice<u16>,
-    y: CudaSlice<f32>,
+    /// The expert-sorted scratch, this pass's own or a wider pass's.
+    moe_scratch: Arc<std::sync::Mutex<MoeScratch>>,
     moe: CudaSlice<f32>,
     ffn_out: CudaSlice<f32>,
     final_norm: CudaSlice<f32>,
@@ -843,6 +1132,35 @@ impl InklingPass {
         rows: usize,
         logit_rows: usize,
     ) -> Res<Self> {
+        Self::build(model, stream, rows, logit_rows, None)
+    }
+
+    /// [`Self::with_logit_rows`], reading and writing the expert-sorted
+    /// scratch of `wider` instead of allocating its own.
+    ///
+    /// That scratch — the gathered activations and the experts' outputs, a
+    /// row a dispatch slot — is the bulk of a pass, and a dispatch has a
+    /// padded tile for every expert a pair can reach, so a one-row pass
+    /// needs nine tiles of it and the twelve widths a server prebuilds held
+    /// more of it than a sequence's cache. Passes that never run at once
+    /// can share one: nothing in it outlives a layer application.
+    pub fn sharing_scratch(
+        model: &Arc<InklingModel>,
+        stream: &Arc<CudaStream>,
+        rows: usize,
+        logit_rows: usize,
+        wider: &InklingPass,
+    ) -> Res<Self> {
+        Self::build(model, stream, rows, logit_rows, Some(&wider.moe_scratch))
+    }
+
+    fn build(
+        model: &Arc<InklingModel>,
+        stream: &Arc<CudaStream>,
+        rows: usize,
+        logit_rows: usize,
+        shared: Option<&Arc<std::sync::Mutex<MoeScratch>>>,
+    ) -> Res<Self> {
         let c = &model.config;
         // Several kernels take a block a row on a grid axis that ends at
         // 65535.
@@ -871,6 +1189,7 @@ impl InklingPass {
             rows,
             profile: None,
             d_tokens: stream.alloc_zeros::<i32>(rows)?,
+            host_embd: Vec::with_capacity(if model.embeds_on_host() { rows * n } else { 0 }),
             h: f(rows * n)?,
             input: f(rows * n)?,
             prelude: f(rows * n)?,
@@ -891,6 +1210,7 @@ impl InklingPass {
             v_raw: f(rows * kv)?,
             k: f(rows * kv)?,
             v: f(rows * kv)?,
+            kv_stage: hf(if model.kv_q8 { rows * kv } else { 0 })?,
             r: f(rows * heads * k.relative_length as usize)?,
             sink: f(rows * heads)?,
             k_taps: f(rows * taps)?,
@@ -911,10 +1231,22 @@ impl InklingPass {
             ids: stream.alloc_zeros::<i32>(rows * topk)?,
             route_weights: f(rows * topk)?,
             route_log: None,
-            xs: hf(slots * n)?,
-            gate_up: f(slots * 2 * ff)?,
-            hidden_h: hf(slots * ff)?,
-            y: f(slots * n)?,
+            moe_scratch: match shared {
+                Some(scratch) => {
+                    if scratch.lock().expect("scratch lock").slots < slots {
+                        return Err(bad(
+                            "a pass sharing expert scratch must not be wider than the pass that owns it",
+                        ));
+                    }
+                    scratch.clone()
+                }
+                None => Arc::new(std::sync::Mutex::new(MoeScratch {
+                    slots,
+                    xs: hf(slots * n)?,
+                    outputs: f(slots * (2 * ff).max(n))?,
+                    hidden_h: hf(slots * ff)?,
+                })),
+            },
             dispatch,
             moe: f(rows * n)?,
             ffn_out: f(rows * n)?,
@@ -1004,28 +1336,7 @@ impl InklingPass {
         out: &mut CudaSlice<f32>,
         experts: usize,
     ) -> Res {
-        let (w, scales) = match &e.w {
-            ExpertStack::Nvfp4 {
-                bytes,
-                scales,
-                partner,
-            } => (
-                HalfWeight::Nvfp4 {
-                    bytes,
-                    scale: 1.0,
-                    partner: *partner,
-                },
-                scales.as_ref(),
-            ),
-            ExpertStack::Dense(Dense::Q8 { q, scales }) => (HalfWeight::Q8_0 { q, scales }, None),
-            ExpertStack::Dense(Dense::Bf16 { bytes, exponent }) => (
-                HalfWeight::Bf16 {
-                    bytes,
-                    exponent: *exponent,
-                },
-                None,
-            ),
-        };
+        let (w, scales) = e.half();
         model.hg.gemm_grouped(
             stream,
             w,
@@ -1395,12 +1706,28 @@ impl InklingPass {
                 if count == 0 {
                     continue;
                 }
-                let kview = unsafe { rows_of(stream, &self.k, src0, count, kv) };
-                let mut dst = unsafe { rows_of(stream, &st.k, dst0, count, kv) };
-                model.hg.to_half(stream, &kview, &mut dst, count * kv)?;
-                let vview = unsafe { rows_of(stream, &self.v, src0, count, kv) };
-                let mut dst = unsafe { rows_of(stream, &st.v, dst0, count, kv) };
-                model.hg.to_half(stream, &vview, &mut dst, count * kv)?;
+                for (from, cache) in [(&self.k, &mut st.k), (&self.v, &mut st.v)] {
+                    let view = unsafe { rows_of(stream, from, src0, count, kv) };
+                    if st.q8 {
+                        // Round to binary16 as the binary16 cache would
+                        // hold the rows, then quantize those.
+                        model
+                            .hg
+                            .to_half(stream, &view, &mut self.kv_stage, count * kv)?;
+                        model.kernels.kv_q8_rows(
+                            stream,
+                            &self.kv_stage,
+                            0,
+                            cache,
+                            dst0,
+                            count,
+                            kv_heads,
+                        )?;
+                    } else {
+                        let mut dst = unsafe { rows_of(stream, cache, dst0, count, kv) };
+                        model.hg.to_half(stream, &view, &mut dst, count * kv)?;
+                    }
+                }
             }
             let qv = unsafe { rows_of(stream, &self.q, row0, r, heads * dim) };
             let mut out = unsafe { rows_of(stream, &self.attended, row0, r, heads * dim) };
@@ -1423,6 +1750,7 @@ impl InklingPass {
                     kv_heads,
                     r,
                     st.ring,
+                    st.q8,
                 )?;
             } else {
                 let table = self.table.as_ref().expect("filled above");
@@ -1442,6 +1770,7 @@ impl InklingPass {
                     dim,
                     r,
                     st.ring,
+                    st.q8,
                 )?;
             }
             row0 += r;
@@ -1581,25 +1910,33 @@ impl InklingPass {
         model
             .kernels
             .dispatch(stream, &self.ids, &mut self.dispatch)?;
+        let scratch = self.moe_scratch.clone();
+        let mut scratch = scratch.lock().expect("scratch lock");
+        let MoeScratch {
+            xs,
+            outputs,
+            hidden_h,
+            ..
+        } = &mut *scratch;
         model
             .kernels
-            .gather_half(stream, &self.x, &mut self.dispatch, &mut self.xs, n)?;
+            .gather_half(stream, &self.x, &mut self.dispatch, xs, n)?;
         self.mark(stream, "dispatch, gather")?;
         Self::gemm_experts(
             &model,
             stream,
             &layer.gate_up,
             &self.dispatch,
-            &self.xs,
-            &mut self.gate_up,
+            xs,
+            outputs,
             experts,
         )?;
         self.mark(stream, "expert gate/up")?;
         model.kernels.situ_half(
             stream,
-            &self.gate_up,
+            outputs,
             &self.dispatch,
-            &mut self.hidden_h,
+            hidden_h,
             ff,
             f32::from_bits(kc.situ_beta_bits),
             f32::from_bits(kc.situ_linear_beta_bits),
@@ -1609,14 +1946,14 @@ impl InklingPass {
             stream,
             &layer.down,
             &self.dispatch,
-            &self.hidden_h,
-            &mut self.y,
+            hidden_h,
+            outputs,
             experts,
         )?;
         self.mark(stream, "situ, expert down")?;
         model.kernels.moe_combine(
             stream,
-            &self.y,
+            outputs,
             &self.route_weights,
             &self.dispatch,
             &mut self.moe,
@@ -1704,14 +2041,12 @@ impl InklingPass {
             p.restart(stream)?;
         }
         stream.memcpy_htod(tokens, &mut self.d_tokens)?;
-        model.kernels.embed(
+        model.embed(
             stream,
-            &model.tok_embd,
+            tokens,
             &self.d_tokens,
             &mut self.input,
-            n,
-            rows,
-            model.embd_bf16,
+            &mut self.host_embd,
         )?;
         let eps = f32::from_bits(kc.rms_eps_bits);
         model.ops.rms_norm(

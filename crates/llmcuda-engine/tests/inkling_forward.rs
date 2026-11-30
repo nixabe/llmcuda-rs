@@ -28,6 +28,26 @@ const L_OUT_COSINE: f32 = 0.995;
 const LOGIT_COSINE: f32 = 0.999;
 const LOGIT_MAX_ABS: f32 = 1.0;
 
+/// The model with the cache format `LLMCUDA_CACHE_TYPE_K` / `_V` name
+/// (binary16 unset) and, with `LLMCUDA_HOST_EMBEDDINGS` set, its embedding
+/// table on the host, so every check here also runs that way.
+fn load_model(
+    ctx: &Arc<CudaContext>,
+    stream: &Arc<CudaStream>,
+    file: &llmcuda_gguf::GgufFile,
+) -> InklingModel {
+    let mut model = InklingModel::load(ctx, stream, file).expect("the model loads");
+    let kv = llmcuda_model::KvCacheTypes::from_env().expect("cache types parse");
+    model
+        .set_kv_cache(kv)
+        .expect("a cache format the model takes");
+    // And with the embedding table on the host, which changes no value.
+    if std::env::var_os("LLMCUDA_HOST_EMBEDDINGS").is_some() {
+        model.keep_embeddings_on_host(file).expect("the same file");
+    }
+    model
+}
+
 fn argmax(x: &[f32]) -> usize {
     x.iter()
         .enumerate()
@@ -91,7 +111,7 @@ fn device_forward_matches_llama_cpp_and_its_own_chunkings() {
     }
     let ctx = CudaContext::new(0).expect("device 0");
     let stream = ctx.default_stream();
-    let model = Arc::new(InklingModel::load(&ctx, &stream, &file).expect("the model loads"));
+    let model = Arc::new(load_model(&ctx, &stream, &file));
     model.use_reference_kernels(std::env::var_os("LLMCUDA_INK_REFERENCE").is_some());
     println!(
         "weights resident: {:.2} GiB",
@@ -330,13 +350,22 @@ fn device_forward_matches_llama_cpp_and_its_own_chunkings() {
         argmax(&decoded_logits)
     );
     assert_eq!(argmax(&decoded_logits), argmax(want));
+    // Over q8_0 caches the two paths' keys and values, 1e-7 apart before
+    // quantization, can land a code apart after it, and the router's
+    // near-ties flip on less: measured 0.99882 with four of twelve
+    // positions routed differently, where the prefill path read 0.99964
+    // against the same capture. llama.cpp cannot quantize this model's
+    // cache at all (no flash-attention path), so the capture is binary16.
+    let floor = if model.kv_q8() { 0.998 } else { LOGIT_COSINE };
     assert!(
-        r.cosine_similarity > LOGIT_COSINE,
+        r.cosine_similarity > floor,
         "decode logit cosine {}",
         r.cosine_similarity
     );
+    // Likewise: 1.06 measured over q8_0 caches.
+    let ceiling = if model.kv_q8() { 1.5 } else { LOGIT_MAX_ABS };
     assert!(
-        r.max_abs_error < LOGIT_MAX_ABS,
+        r.max_abs_error < ceiling,
         "decode logit max-abs {}",
         r.max_abs_error
     );
@@ -391,7 +420,7 @@ fn bounded_sliding_caches_change_no_bits() {
     }
     let ctx = CudaContext::new(0).expect("device 0");
     let stream = ctx.default_stream();
-    let model = Arc::new(InklingModel::load(&ctx, &stream, &file).expect("the model loads"));
+    let model = Arc::new(load_model(&ctx, &stream, &file));
     let n = model.config().hidden_size as usize;
     let vocab = model.config().vocab_size as u64;
 
@@ -509,7 +538,7 @@ fn a_step_of_windows_is_the_same_bits_as_a_step_a_token() {
     }
     let ctx = CudaContext::new(0).expect("device 0");
     let stream = ctx.default_stream();
-    let model = Arc::new(InklingModel::load(&ctx, &stream, &file).expect("the model loads"));
+    let model = Arc::new(load_model(&ctx, &stream, &file));
     let n = model.config().hidden_size as usize;
     let vocab = model.config().vocab_size as u64;
     let mut seed = 0x1234_5678_9abc_def1u64;

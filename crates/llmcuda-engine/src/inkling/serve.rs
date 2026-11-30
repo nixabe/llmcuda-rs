@@ -223,11 +223,32 @@ impl InklingRuntime {
         let max_pass_rows = runtime
             .prefill_chunk
             .min(InklingConfig::SERVING_PASS_ROWS as usize);
+        if let Some(k) = &config.inkling
+            && (k.serving_pass_rows as usize) < max_pass_rows
+        {
+            return Err(refuse(
+                "prefill passes wider than the ring caches the pager counted",
+            ));
+        }
 
         let ctx = CudaContext::new(device_ordinal)?;
         let stream = ctx.default_stream();
+        // What the driver says each stage of the build took, its own
+        // rounding and context included.
+        let used = |ctx: &Arc<CudaContext>| -> Result<u64, RuntimeError> {
+            let (free, total) = llmcuda_cuda::memory_info(ctx)?;
+            Ok(total - free)
+        };
+        let mib = |bytes: u64| bytes as f64 / (1u64 << 20) as f64;
+        let at_start = used(&ctx)?;
         let file = GgufFile::open(model_path)?;
-        let model = Arc::new(InklingModel::load(&ctx, &stream, &file)?);
+        let mut model = InklingModel::load(&ctx, &stream, &file)?;
+        model.set_kv_cache(config.kv_cache)?;
+        if config.inkling.is_some_and(|k| k.host_embeddings) {
+            model.keep_embeddings_on_host(&file)?;
+        }
+        let after_weights = used(&ctx)?;
+        let model = Arc::new(model);
         let vocab = config.vocab_size;
 
         let mut passes = Vec::new();
@@ -236,15 +257,20 @@ impl InklingRuntime {
             width /= 2;
         }
         loop {
-            passes.push((
-                width,
-                InklingPass::with_logit_rows(&model, &stream, width, 1)?,
-            ));
+            // Widest first: the narrower passes use its expert scratch.
+            let pass = match passes.first() {
+                Some((_, widest)) => {
+                    InklingPass::sharing_scratch(&model, &stream, width, 1, widest)?
+                }
+                None => InklingPass::with_logit_rows(&model, &stream, width, 1)?,
+            };
+            passes.push((width, pass));
             if width == 1 {
                 break;
             }
             width /= 2;
         }
+        let after_passes = used(&ctx)?;
         // Without drafts a step is a row a sequence. With them it is up to
         // as many rows as the step holds, whoever they belong to.
         let widest = if drafts > 0 {
@@ -260,6 +286,18 @@ impl InklingRuntime {
                 InklingDecode::new(&model, &stream, width)?
             });
         }
+        let after_decode = used(&ctx)?;
+        tracing::info!(
+            "device {device_ordinal} resident: weights {:.0} MiB, {} prefill passes up to {} rows \
+             {:.0} MiB, {} decode steps {:.0} MiB ({:.0} MiB in use before them)",
+            mib(after_weights - at_start),
+            passes.len(),
+            max_pass_rows,
+            mib(after_passes - after_weights),
+            decode.len(),
+            mib(after_decode - after_passes),
+            mib(at_start),
+        );
 
         let vision = match runtime.mmproj.as_deref() {
             Some(path) => {

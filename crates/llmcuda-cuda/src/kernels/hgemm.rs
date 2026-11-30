@@ -141,6 +141,33 @@ __device__ __forceinline__ void hg_fp4x4(unsigned q, unsigned s2, unsigned& l0, 
     asm("mul.rn.f16x2 %0, %0, %1;" : "+r"(h1) : "r"(s2));
 }
 
+// Four sign bits to four byte masks, 0xFF where the bit is set.
+__device__ __forceinline__ unsigned hg_signs4(unsigned s) {
+    return (((s & 15u) * 0x00204081u) & 0x01010101u) * 0xFFu;
+}
+
+// Four magnitudes in 1..127, negated where their mask byte is 0xFF: two's
+// complement a byte at a time, and no byte carries because none is zero.
+__device__ __forceinline__ unsigned hg_neg4(unsigned g, unsigned m) {
+    return (g ^ m) + (m & 0x01010101u);
+}
+
+// One byte of Q2_0 (four 2-bit codes, low bits first) to four int8: the
+// codes spread a byte apart, less one.
+__device__ __forceinline__ unsigned hg_q2x4(unsigned b) {
+    unsigned x = b & 0xFFu;
+    x = (x | (x << 12)) & 0x000F000Fu;
+    x = (x | (x << 6)) & 0x03030303u;
+    return ((x | 0x80808080u) - 0x01010101u) ^ 0x80808080u;
+}
+
+__device__ __forceinline__ float hg_half_to_float(unsigned bits) {
+    float f;
+    const unsigned short h = (unsigned short)bits;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h));
+    return f;
+}
+
 // A 16-byte (and a 2-byte) read-only load that asks L2 to fetch the whole
 // 128-byte line. A stage reads 32 bytes of a Q8_0 weight row and 64 of an
 // activation row, so without the hint each stage opens a fresh DRAM sector
@@ -179,7 +206,10 @@ __device__ __forceinline__ int hg_sw(int r, int c) { return r * HG_BK + ((c ^ ((
 // documentation. FMT 0 is the split Q8_0 layout (`w` int8 [N][K], `ws` fp16
 // [N][K/32]); FMT 1 is bf16 [N][K], converted as `w * wscale`; FMT 2 is NVFP4
 // as ggml stores it, rows of K/64 36-byte blocks (K a multiple of 64), with
-// any per-matrix scale left to `alpha`. WN is the warp
+// any per-matrix scale left to `alpha`. FMT 3 is IQ2_S and FMT 4 Q2_0, both
+// tile-major (`iq2s_tile_major`, `q2_0_tile_major`): each becomes sixteen
+// int8 and one fp16 scale a thread and is staged as Q8_0 is. For IQ2_S `ws`
+// is the codebook, 1,024 entries of eight magnitude bytes. WN is the warp
 // tile's weight rows (64 or 32); a block is 2 x 4 warps, 128 tokens by 4 * WN
 // rows. K must be a multiple of 32; M and N are masked.
 //
@@ -232,7 +262,7 @@ __device__ __forceinline__ void hg_gemm(
         const int owner = owners[m0 / HG_BM];
         if (owner < 0) return;
         w += (long long)owner * wstride;
-        ws += (long long)owner * wsstride;
+        if (FMT == 0) ws += (long long)owner * wsstride;
         if (escale) alpha *= escale[owner];
     }
     const int wm = (warp >> 2) * 64, wn = (warp & 3) * WN;
@@ -308,6 +338,48 @@ __device__ __forceinline__ void hg_gemm(
                         rw[i].y = q.y;
                         rs[i] = tb[512 + rec * 2 + hb];
                     }
+                } else if (FMT == 3 || FMT == 4) {
+                    // Tile-major, as NVFP4 above: `wsstride` is the row
+                    // distance between tile partners.
+                    const int sb = ((k0 >> 4) & 3) + w_sub;
+                    const int nvp = (int)wsstride;
+                    const int hb = nvp == 8 ? (n >> 3) & 1 : (n >= nvp);
+                    const int r = nvp == 8 ? n : n - hb * nvp;
+                    const int tile = nvp == 8 ? n >> 4 : r >> 3;
+                    const int rec = (r & 7) * 4 + sb;
+                    if (FMT == 3) {
+                        const unsigned char* sp =
+                            w + ((long long)tile * (K >> 8) + (k0 >> 8)) * 1312;
+                        const int cin = (k0 >> 6) & 3;
+                        const unsigned v = *(const unsigned*)(sp + cin * 256 + rec * 8 + hb * 4);
+                        const unsigned meta = sp[1024 + cin * 64 + rec * 2 + hb];
+                        const unsigned d =
+                            *(const unsigned short*)(sp + 1280 + ((r & 7) * 2 + hb) * 2);
+                        const unsigned long long* grid = (const unsigned long long*)ws;
+                        const unsigned long long g0 = grid[(v & 0xFFu) | ((meta & 0x30u) << 4)];
+                        const unsigned long long g1 =
+                            grid[((v >> 8) & 0xFFu) | ((meta & 0xC0u) << 2)];
+                        rw[i].x = hg_neg4((unsigned)g0, hg_signs4(v >> 16));
+                        rw[i].y = hg_neg4((unsigned)(g0 >> 32), hg_signs4(v >> 20));
+                        rw[i].z = hg_neg4((unsigned)g1, hg_signs4(v >> 24));
+                        rw[i].w = hg_neg4((unsigned)(g1 >> 32), hg_signs4(v >> 28));
+                        // d * (2 ls + 1) / 8 is exact in fp32; its fp16 is
+                        // the first of the format's two roundings.
+                        const float step =
+                            hg_half_to_float(d) * (float)(2u * (meta & 15u) + 1u) * 0.125f;
+                        unsigned short sh;
+                        asm("cvt.rn.f16.f32 %0, %1;" : "=h"(sh) : "f"(step));
+                        rs[i] = sh;
+                    } else {
+                        const unsigned char* tb =
+                            w + ((long long)tile * (K >> 6) + (k0 >> 6)) * 288;
+                        const unsigned v = *(const unsigned*)(tb + rec * 8 + hb * 4);
+                        rw[i].x = hg_q2x4(v);
+                        rw[i].y = hg_q2x4(v >> 8);
+                        rw[i].z = hg_q2x4(v >> 16);
+                        rw[i].w = hg_q2x4(v >> 24);
+                        rs[i] = *(const unsigned short*)(tb + 256 + ((r & 7) * 2 + hb) * 2);
+                    }
                 } else {
                     rw[i] = hg_ldg16(w + ((long long)n * K + k0 + w_sub * 8) * 2);
                 }
@@ -320,9 +392,9 @@ __device__ __forceinline__ void hg_gemm(
 #pragma unroll
         for (int i = 0; i < WREP; ++i) {
             const int r = w_row + i * WSTEP;
-            if (FMT == 0) {
+            if (FMT == 0 || FMT == 3 || FMT == 4) {
                 unsigned sc = rs[i];
-                if (scale8) {
+                if (FMT == 0 && scale8) {
                     const int q = (kb >> 1) & 3;
                     const unsigned wd = q == 0 ? rsv[i].x : q == 1 ? rsv[i].y : q == 2 ? rsv[i].z : rsv[i].w;
                     sc = (wd >> ((kb & 1) * 16)) & 0xffffu;
@@ -469,6 +541,10 @@ HG_ENTRY_G(hg_bf16_g256, 1, 64, 1)
 HG_ENTRY_G(hg_bf16_g128, 1, 32, 2)
 HG_ENTRY_G(hg_nv_g256, 2, 64, 1)
 HG_ENTRY_G(hg_nv_g128, 2, 32, 2)
+HG_ENTRY_G(hg_iq2s_g256, 3, 64, 1)
+HG_ENTRY_G(hg_iq2s_g128, 3, 32, 2)
+HG_ENTRY_G(hg_q2_g256, 4, 64, 1)
+HG_ENTRY_G(hg_q2_g128, 4, 32, 2)
 "#;
 
 /// Errors from the weight-only GEMM.
@@ -490,6 +566,8 @@ pub enum HgemmError {
     Stride { ldo: usize, n: usize },
     /// cuBLASLt refused a call of the library path ([`HgemmKernels::enable_library`]).
     Library(cudarc::cublaslt::result::CublasError),
+    /// A weight format this launch has no kernel for.
+    Unsupported(&'static str),
 }
 
 impl core::fmt::Display for HgemmError {
@@ -505,6 +583,7 @@ impl core::fmt::Display for HgemmError {
                 write!(f, "{what}: need {need} elements, buffer has {got}")
             }
             Self::Stride { ldo, n } => write!(f, "output stride {ldo} for {n} columns"),
+            Self::Unsupported(what) => write!(f, "{what}"),
         }
     }
 }
@@ -574,6 +653,114 @@ pub enum HalfWeight<'a> {
         scale: f32,
         partner: usize,
     },
+    /// IQ2_S `[N][K]`, tile-major ([`iq2s_tile_major`]) with partners
+    /// `partner` rows apart; `grid` is the format's codebook, 1,024 entries
+    /// of eight magnitude bytes. Staged as `fp16(code * fp16(step))`, the
+    /// step being the sub-block's `d * (2 ls + 1) / 8`. Grouped and decode
+    /// launches only.
+    Iq2S {
+        bytes: &'a CudaSlice<u8>,
+        grid: &'a CudaSlice<u64>,
+        scale: f32,
+        partner: usize,
+    },
+    /// Q2_0 `[N][K]`, tile-major ([`q2_0_tile_major`]) with partners
+    /// `partner` rows apart; the staged weights are the stored values
+    /// exactly. Grouped and decode launches only.
+    Q2_0 {
+        bytes: &'a CudaSlice<u8>,
+        scale: f32,
+        partner: usize,
+    },
+}
+
+/// Bytes of one IQ2_S superblock (256 elements).
+pub const IQ2S_BLOCK_BYTES: usize = 82;
+/// Bytes of one Q2_0 block (64 elements).
+pub const Q2_0_BLOCK_BYTES: usize = 18;
+
+/// The row of slot `(g, hb)` of tile `tile`: eight rows and, `partner` rows
+/// on, their partners.
+fn tile_row(tile: usize, g: usize, hb: usize, partner: usize) -> usize {
+    if partner == 8 {
+        tile * 16 + hb * 8 + g
+    } else {
+        tile * 8 + g + hb * partner
+    }
+}
+
+/// One IQ2_S matrix `[rows][k]`, as ggml stores it, repacked tile-major
+/// into `dst` (the same length), for the lanes of the tensor-core GEMMs.
+///
+/// A tile is sixteen rows, as in [`nv4_tile_major`], and a lane `g * 4 + t`
+/// owns elements `[16 t, 16 t + 16)` of each 64-element chunk of row `g`
+/// and of its partner. For each 256-element superblock of a tile, 1,312
+/// bytes: per chunk, thirty-two 8-byte records — the lane's two index
+/// bytes and two sign bytes for row `g`, then the same for the partner —
+/// then per chunk thirty-two 2-byte records, one byte a row, holding the
+/// lane's 4-bit sub-block scale low and its two groups' index high bits
+/// above it; then the sixteen superblock scales, `g * 2 + hb`.
+pub fn iq2s_tile_major(src: &[u8], dst: &mut [u8], rows: usize, k: usize, partner: usize) {
+    let blocks = k / 256;
+    assert!(k.is_multiple_of(256) && nv4_tiles_fit(rows, partner));
+    assert_eq!(src.len(), rows * blocks * IQ2S_BLOCK_BYTES);
+    assert_eq!(dst.len(), src.len());
+    for (tile, out) in dst.chunks_exact_mut(blocks * 1312).enumerate() {
+        for (b, out) in out.as_chunks_mut::<1312>().0.iter_mut().enumerate() {
+            for g in 0..8 {
+                for hb in 0..2 {
+                    let row = tile_row(tile, g, hb, partner);
+                    let blk = &src[(row * blocks + b) * IQ2S_BLOCK_BYTES..][..IQ2S_BLOCK_BYTES];
+                    let (qs, signs) = blk[2..66].split_at(32);
+                    let (qh, scales) = blk[66..].split_at(8);
+                    out[1280 + (g * 2 + hb) * 2..][..2].copy_from_slice(&blk[..2]);
+                    for c in 0..4 {
+                        for t in 0..4 {
+                            let lane = g * 4 + t;
+                            let ib32 = c * 2 + t / 2;
+                            let l = (t & 1) * 2;
+                            let group = ib32 * 4 + l;
+                            out[c * 256 + lane * 8 + hb * 4..][..4].copy_from_slice(&[
+                                qs[group],
+                                qs[group + 1],
+                                signs[group],
+                                signs[group + 1],
+                            ]);
+                            let nibble = (scales[ib32] >> (4 * (t & 1))) & 0xF;
+                            let high = (qh[ib32] >> (2 * l)) & 0xF;
+                            out[1024 + c * 64 + lane * 2 + hb] = nibble | high << 4;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One Q2_0 matrix `[rows][k]`, as ggml stores it, repacked tile-major into
+/// `dst` (the same length). For each 64-element chunk of a tile, 288 bytes:
+/// thirty-two 8-byte records, lane `g * 4 + t`'s four code bytes of row `g`
+/// and then of its partner, and the sixteen block scales, `g * 2 + hb`.
+pub fn q2_0_tile_major(src: &[u8], dst: &mut [u8], rows: usize, k: usize, partner: usize) {
+    let chunks = k / 64;
+    assert!(k.is_multiple_of(64) && nv4_tiles_fit(rows, partner));
+    assert_eq!(src.len(), rows * chunks * Q2_0_BLOCK_BYTES);
+    assert_eq!(dst.len(), src.len());
+    for (tile, out) in dst.chunks_exact_mut(chunks * 288).enumerate() {
+        for (c, out) in out.as_chunks_mut::<288>().0.iter_mut().enumerate() {
+            for g in 0..8 {
+                for hb in 0..2 {
+                    let row = tile_row(tile, g, hb, partner);
+                    let blk = &src[(row * chunks + c) * Q2_0_BLOCK_BYTES..][..Q2_0_BLOCK_BYTES];
+                    out[256 + (g * 2 + hb) * 2..][..2].copy_from_slice(&blk[..2]);
+                    for t in 0..4 {
+                        out[(g * 4 + t) * 8 + hb * 4..][..4]
+                            .copy_from_slice(&blk[2 + t * 4..][..4]);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Whether `rows` rows cut into whole sixteen-row tiles of partners
@@ -639,8 +826,8 @@ pub struct HgemmKernels {
     bf16_128: CudaFunction,
     nv_256: CudaFunction,
     nv_128: CudaFunction,
-    /// Grouped entries, `[format][wide]`: Q8_0, bf16, NVFP4.
-    grouped: [[CudaFunction; 2]; 3],
+    /// Grouped entries, `[format][wide]`: Q8_0, bf16, NVFP4, IQ2_S, Q2_0.
+    grouped: [[CudaFunction; 2]; 5],
     to_half: CudaFunction,
     reduce: CudaFunction,
     q8_to_half_w: CudaFunction,
@@ -749,6 +936,14 @@ impl HgemmKernels {
                 [
                     module.load_function("hg_nv_g128")?,
                     module.load_function("hg_nv_g256")?,
+                ],
+                [
+                    module.load_function("hg_iq2s_g128")?,
+                    module.load_function("hg_iq2s_g256")?,
+                ],
+                [
+                    module.load_function("hg_q2_g128")?,
+                    module.load_function("hg_q2_g256")?,
                 ],
             ],
             to_half: rust.load_function("hg_to_half")?,
@@ -1164,6 +1359,11 @@ impl HgemmKernels {
                 }
                 need("gemm nvfp4 weights", bytes.len(), n_rows * k / 64 * 36)?
             }
+            HalfWeight::Iq2S { .. } | HalfWeight::Q2_0 { .. } => {
+                return Err(HgemmError::Unsupported(
+                    "IQ2_S and Q2_0 weights are contracted by the grouped and decode GEMMs only",
+                ));
+            }
         }
         if tokens == 0 || n_rows == 0 {
             return Ok(());
@@ -1200,6 +1400,9 @@ impl HgemmKernels {
             (HalfWeight::Bf16 { exponent, .. }, false) => (&self.bf16_128, exponent),
             (HalfWeight::Nvfp4 { .. }, true) => (&self.nv_256, 0),
             (HalfWeight::Nvfp4 { .. }, false) => (&self.nv_128, 0),
+            (HalfWeight::Iq2S { .. } | HalfWeight::Q2_0 { .. }, _) => {
+                unreachable!("rejected above")
+            }
         };
         let cfg = LaunchConfig {
             grid_dim: (n_rows.div_ceil(bn) as u32, m_tiles as u32, splits as u32),
@@ -1225,9 +1428,10 @@ impl HgemmKernels {
                 HalfWeight::Q8_0 { q, scales } => b.arg(q).arg(scales),
                 // The bf16 entry points never read `ws`; any device pointer
                 // will do.
-                HalfWeight::Bf16 { bytes, .. } | HalfWeight::Nvfp4 { bytes, .. } => {
-                    b.arg(bytes).arg(x)
-                }
+                HalfWeight::Bf16 { bytes, .. }
+                | HalfWeight::Nvfp4 { bytes, .. }
+                | HalfWeight::Iq2S { bytes, .. }
+                | HalfWeight::Q2_0 { bytes, .. } => b.arg(bytes).arg(x),
             };
             b.arg(x).arg(&mut *out);
             // Unsplit launches never touch `part`; any device pointer will do.
@@ -1339,6 +1543,32 @@ impl HgemmKernels {
                 // entries read a scale stride.
                 (2, 0, scale, per, partner)
             }
+            HalfWeight::Iq2S {
+                bytes,
+                grid,
+                scale,
+                partner,
+            } => {
+                if !k.is_multiple_of(256) || !nv4_tiles_fit(n_rows, partner) {
+                    return Err(HgemmError::RaggedContraction { k });
+                }
+                let per = n_rows * k / 256 * IQ2S_BLOCK_BYTES;
+                need("grouped gemm iq2_s weights", bytes.len(), stack * per)?;
+                need("iq2_s codebook", grid.len(), 1024)?;
+                (3, 0, scale, per, partner)
+            }
+            HalfWeight::Q2_0 {
+                bytes,
+                scale,
+                partner,
+            } => {
+                if !k.is_multiple_of(64) || !nv4_tiles_fit(n_rows, partner) {
+                    return Err(HgemmError::RaggedContraction { k });
+                }
+                let per = n_rows * k / 64 * Q2_0_BLOCK_BYTES;
+                need("grouped gemm q2_0 weights", bytes.len(), stack * per)?;
+                (4, 0, scale, per, partner)
+            }
         };
         if tiles == 0 || n_rows == 0 {
             return Ok(());
@@ -1357,8 +1587,12 @@ impl HgemmKernels {
         let mut b = stream.launch_builder(&self.grouped[format][usize::from(wide)]);
         match w {
             HalfWeight::Q8_0 { q, scales } => b.arg(q).arg(scales),
-            // Only the Q8_0 entry points read `ws`.
-            HalfWeight::Bf16 { bytes, .. } | HalfWeight::Nvfp4 { bytes, .. } => b.arg(bytes).arg(x),
+            // The IQ2_S entry points read the codebook there.
+            HalfWeight::Iq2S { bytes, grid, .. } => b.arg(bytes).arg(grid),
+            // No other entry point reads `ws`.
+            HalfWeight::Bf16 { bytes, .. }
+            | HalfWeight::Nvfp4 { bytes, .. }
+            | HalfWeight::Q2_0 { bytes, .. } => b.arg(bytes).arg(x),
         };
         b.arg(x).arg(&mut *out).arg(owners);
         match scales {

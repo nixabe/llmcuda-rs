@@ -308,14 +308,6 @@ impl DSpark {
         let half_len = (max_rows * n).max(block * widest).max(2 * rank + 2 * n);
         let attn =
             AttentionKernels::new(ctx, heads, kv_heads, dim).map_err(|e| bad(e.to_string()))?;
-        // The per-key decode kernel at every depth. Past 16,384 keys the
-        // generic dispatch would switch to its tensor-core decode kernel,
-        // which has only ever been run at the Qwen models' head layouts:
-        // at this drafter's 24 query heads on 8 it did not return (a full
-        // layer over 20,987 positions, the process's device thread spinning
-        // for minutes). Until that kernel is fixed and gated at this
-        // geometry the drafter does not use it.
-        attn.disable_decode_mma();
         Ok(Self {
             kernels: DSparkKernels::new(ctx)?,
             attn,

@@ -460,9 +460,11 @@ drafter.
 **Run once at length, by hand:** a 254,087-token prompt and 256 generated
 tokens through the server in the 16 GiB configuration, with the drafter.
 It was this run that found the generic decode attention's tensor-core
-kernel not returning at the drafter's head layout past 16,384 keys; the
-drafter does not use that kernel, and `inkling_dspark` now crosses that
-depth.
+kernel not returning at the drafter's head layout past 16,384 keys: with
+three query heads a KV head, half a warp entered its softmax's full-mask
+shuffles without the other half. `attention_differential` now runs that
+kernel at three and five heads a KV head, forced and at the default
+dispatch past the depth switch, and `inkling_dspark` crosses that depth.
 
 ## Serving acceptance status
 

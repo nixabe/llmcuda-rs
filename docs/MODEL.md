@@ -926,10 +926,7 @@ and drafts from what it runs after that. Sampling is greedy inside the
 block (llama.cpp can draw the block at the request's temperature and
 verify by rejection; here a draft is kept only where the model's own draw
 equals it). `--spec-draft-p-min` is ignored: there is no confidence to
-compare. The generic decode attention's tensor-core kernel is not used at
-this drafter's head layout — see the note in
-`crates/llmcuda-engine/src/inkling/dspark.rs` — so the full layer runs the
-per-key kernel at every depth.
+compare.
 
 ## What exists, and what does not
 

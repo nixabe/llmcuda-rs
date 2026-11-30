@@ -254,8 +254,10 @@ fn a_cache_that_slid_drafts_what_one_that_did_not_drafts() {
     let mut rng = Xorshift64Star::new(0x05ba_4c10);
     let vocab = model.config().vocab_size;
     // Long enough that the full-attention layer reads more keys than the
-    // generic decode attention's depth switch (16,384): a drafter left on
-    // that dispatch does not come back from its first draft here.
+    // generic decode attention's depth switch (16,384), past which it runs
+    // the tensor-core kernel: that kernel once did not return at this
+    // drafter's three query heads a KV head (`attention_differential` has
+    // the kernel's own test).
     let length = 16 * window + 1500;
     let tokens: Vec<i32> = (0..length)
         .map(|_| rng.next_u32_below(vocab) as i32)

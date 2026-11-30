@@ -617,8 +617,8 @@ server process's own, from the driver.
 | | plain | with DSpark |
 | :--- | ---: | ---: |
 | device memory, 254,087-token prompt + 256 generated | 14,822 MiB | 15,624 MiB |
-| prefill, 254,087 tokens (time to first token) | 582.5 s, 436 tok/s | 582.3 s |
-| decode after 254,087 | 39.0 tok/s | 38.0 tok/s |
+| prefill, 254,087 tokens (time to first token) | 580.3 s, 438 tok/s | 582.0 s |
+| decode after 254,087 | 39.2 tok/s | 38.4 tok/s |
 
 One run each at depth; a run is ten minutes. Preflight's budget for the
 drafter configuration at a full 262,144 is 15.41 GiB.
@@ -628,18 +628,16 @@ range over three interleaved server pairs, and what the drafter had kept:
 
 | prompt | plain | with DSpark | kept / drafted |
 | :--- | ---: | ---: | ---: |
-| a history-book opening, 30 tokens | 61.5–70.5 | 67.5–67.9 | 86 / 211 |
-| a `quicksort` signature, 19 tokens | 61.9–71.1 | 112.9–114.2 | 321 / 429 |
-| wikitext, 2,015 tokens | 68.9–69.3 | 70.1–70.3 | 154 / 328 |
-| Rust source, 1,298 tokens | 68.3–68.9 | 92.7–103.0 | 309 / 431 |
+| a history-book opening, 30 tokens | 70.5–71.6 | 65.8–68.1 | 86 / 211 |
+| a `quicksort` signature, 19 tokens | 69.3–71.5 | 105.5–114.8 | 321 / 429 |
+| wikitext, 2,015 tokens | 67.4–70.0 | 67.7–71.0 | 154 / 328 |
+| Rust source, 1,298 tokens | 67.2–69.7 | 103.2–103.3 | 309 / 431 |
 
-The low ends of the first two plain cells are one pair's run (61.5 and
-61.9); those cells read 68.0–71.1 in the other two pairs and 70.2–71.1 in
-the six plain runs of two earlier batches, so the drafter is **about 4%
-slower than plain on that prose prompt**, level on wikitext, and 35% to
-60% faster on code. The drafter's own time is a sequence's whole drafting divided by its
-steps: 1.7 ms on the history prompt, where it mostly stands down, to 8.0
-on the `quicksort` one. Why the block length follows the sequence is in
+Pair by pair the drafter is **5% to 7% slower than plain on that prose
+prompt**, level on wikitext (within 2.5% either way), and 48% to 65%
+faster on code. The drafter's own time is a sequence's whole drafting divided by its
+steps: 1.6–1.7 ms on the history prompt, where it mostly stands down, to
+7.9–8.1 on the `quicksort` one. Why the block length follows the sequence is in
 WHY ("`inkling2_loop` DSpark: a block is paid for whether or not it is
 kept").
 

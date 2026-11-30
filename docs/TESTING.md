@@ -381,6 +381,14 @@ applies to it except the kernels it shares (`hgemm`).
 | `llmcuda-engine/tests/inkling_decode_kernels.rs` | Each fused decode kernel against a host oracle at shapes the capture never reaches: attention — the scalar kernel and the tensor-core one — past the sliding window, over caches longer than one 256-key scan chunk and 40,000 positions deep, with the position scale on and a bias table shorter than the reach, a window that starts off a multiple of eight keys, rows at different depths in one launch; keys and values fed a row at a time through the carried convolution with static and input-dependent taps; attention inputs in all five layer shapes (no, one or three mixing queries, with and without loop controllers); the feed-forward glue over three steps — residual with and without a new block, mix, controller, norm in both layouts, routing (ids exact), and the layer tail | a device |
 | `llmcuda-engine/tests/inkling_serve.rs` | Requests placed through `Engine::place_tokens` on this architecture's runtime: the first token comes with the last prompt row and is llama.cpp's argmax for the capture prompt; two copies of a prompt served with a stranger of another length generate the same tokens, and the same again served alone; every request stops at its output cap and frees its place; a sampling seed is one sequence of tokens and another seed another. **Prefix resume**: five prompts run cold on an engine with no snapshot arena, then on one that retains — a prompt sharing 2,100 tokens with an earlier one resumes at 2,048, a 2,048-token prompt resumes whole (nothing prefilled, first token from the snapshot), and a prompt extended by its own first eight generated tokens resumes from the snapshot its decode left; every token equals the cold run's. **Speculation**: a periodic prompt and a structureless one served together with each of the five n-gram drafters and without — the same 48 tokens a request, and for each drafter steps that emit more than one token. **Images**: a prompt ending in an image span served with two pictures — the same picture gives the same tokens, the other gives others, and a text request beside it is undisturbed (needs the projector) | a device, the model and its capture |
 | `llmcuda-server` `tokenizer` tests (`inkling_*`) | The `inkling2` pre-tokenizer yields llama.cpp's ids on the capture prompt | the model; SKIPS without it |
+| `llmcuda-kernels` `quant` unit tests (`low_bit_tests`) | IQ2_S and Q2_0 dequantization against hand-built blocks: codebook index and sign layout, the sub-block step, the binary16 rounding `half_row_iq2_s` applies | nothing |
+| `llmcuda-engine/tests/low_bit_gemm_differential.rs` | The tensor-core GEMMs over IQ2_S and Q2_0 expert stacks — the grouped prefill launch under both tile pairings and block widths with per-expert scales and unowned tiles, the decode gate/up and down launches — against an f64 oracle multiplying the operands the kernels round to; random bytes, so every codebook index, sign pattern and scale nibble occurs | a device |
+| `llmcuda-engine/tests/inkling_decode_kernels.rs` (`q8_*`) | A q8_0 cache holds llama.cpp's `quantize_row_q8_0_ref` bytes for the rows written, and decode attention over it is bit-identical to attention over a binary16 cache holding those values | a device |
+| `llmcuda-engine/tests/dspark_kernels_differential.rs` | The DSpark drafter's own kernels against `llmcuda_kernels::dspark`: the tap mix over any row range (refused past the planes), the recurrent head's input assembly (exact), its gate step, and the biased soft-capped pick — a real vocabulary's width, winners at both ends, ties and cap-saturated sums to the lowest id | a device |
+| `llmcuda-engine/tests/inkling_dspark.rs` | **Taps**: the four hidden states a pass keeps for the drafter are llama.cpp's capture of cache slots 4, 28 and 46 and `result_norm` (cosine ≥ 0.995), and are not the slot either side of each (0.83–0.94); a decode step keeps the same of its row. **Context caches**: over 17,900 random tokens, a drafter whose sliding buffers have moved drafts exactly what one whose buffers never move drafts, at six positions either side of every buffer filling and of 16,384 keys, and so does one whose full-attention layer is bounded past the sequence; bounded below it, the drafts before the bound is reached are unchanged | a device, the model, its capture and the drafter (`LLMCUDA_DSPARK`); SKIPS without them |
+| `llmcuda-engine/tests/inkling_serve.rs` (`a_trained_drafter_*`) | Two requests served together with the DSpark drafter — its full-attention layer keeping every position, and bounded to fewer positions than the prompts hold — generate the tokens plain decoding generates, in steps that emit more than one | a device, the model, its capture and the drafter; SKIPS without them |
+| `llmcuda-engine` `inkling::serve` unit tests | The draft-length policy: a new sequence drafts; an all-kept record asks for the whole block and an all-rejected one for nothing but one probe in eight steps; a block is cut where the record falls off; drafts never verified are not recorded | nothing |
+| `llmcuda-model` `dspark` unit tests | The drafter's cache sizing: a sliding layer's buffer whatever the sequence, the full layer whole or bounded, and the bytes of both at 262,144 positions | nothing |
 
 `LLMCUDA_INKLING_MODEL` and `LLMCUDA_INKLING_GOLDEN` select the file and its
 capture (defaults: `models/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL.gguf`
@@ -414,6 +422,47 @@ their first 200–420 characters and then continue differently — equally
 sensible text, three of them reaching the same answer. That is the routing
 near-tie again, compounding over a few dozen greedy steps; neither server
 is the reference for where the other one turns.
+
+**The requantized file, the same way.** `Inkling-2-Mini-LV-IQ2_S.gguf`
+(MODEL.md, "Fitting 256K positions in 16 GiB") has its own capture; through
+`inkling_forward` the logits read cosine 0.99978 and max-abs 0.37 against
+llama.cpp with a binary16 cache and 0.99983 / 0.39 with a q8_0 cache and
+the embedding table on the host, the same argmax, every chunking
+bit-identical. The decode path differs from llama.cpp no more than the
+prefill path does. With a q8_0 cache the decode-path floors are 0.998 and
+1.5 rather than 0.999 and 1.0: on the intermediate file one more router
+near-tie flips. Agreement with llama.cpp on one file says nothing about
+what that file costs against a larger one; the `inkling_quality` binary
+measures that, and MODEL.md has its table.
+
+**DSpark against llama.cpp, by hand, once.** There is no capture of a
+drafter: llama.cpp drives it from `common/speculative.cpp`, outside what
+`tools/oracle/capture` hooks. What was compared is behaviour, against
+llama.cpp PR 32218 (`9f57b4453`) serving the same target and drafter files
+(`--spec-type draft-dspark --spec-draft-n-max 7`), greedy, 200 tokens, with
+this engine at a fixed block of seven:
+
+| Prompt | llama.cpp kept / drafted | llmcuda-rs kept / drafted |
+| --- | ---: | ---: |
+| a history-book opening (prose) | 102 / 678 | 108 / 619 |
+| a `quicksort` signature (code) | 161 / 259 | 159 / 275 |
+
+The first block after the prose prompt, where both drafters hold the same
+context and the same committed token, begins with the same three tokens
+(` was`, ` founded`, ` in`; this engine asked for three there, llama.cpp
+for seven). After that the two generate different text within a few dozen
+tokens (the routing near-ties above), so the counts are not expected to be
+equal; a drafter read wrongly keeps almost nothing. That is the evidence that the
+checkpoint is read as llama.cpp reads it — the tap test above pins the
+part of it a capture can — and it is not a tensor-level comparison of the
+drafter.
+
+**Run once at length, by hand:** a 254,087-token prompt and 256 generated
+tokens through the server in the 16 GiB configuration, with the drafter.
+It was this run that found the generic decode attention's tensor-core
+kernel not returning at the drafter's head layout past 16,384 keys; the
+drafter does not use that kernel, and `inkling_dspark` now crosses that
+depth.
 
 ## Serving acceptance status
 

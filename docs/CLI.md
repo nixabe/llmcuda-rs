@@ -65,9 +65,10 @@ opt-in Responses loop.
 | `-tb, --token-budget <N>` | — | `4096`; a decision model: slots × prefill chunk | Per-step token budget for the scheduler. Must exceed `block_size + max_concurrent_decodes`; see below. A decision model serves no decodes, so its default holds every slot's whole prompt in one step. |
 | `-s, --slots-per-worker <N>` | — | `3` | Concurrent request slots per worker. The default matches the llama.cpp baseline's `-np 3` (see [DEVELOPMENT.md](DEVELOPMENT.md)). |
 | `-c, --total-context <N>` | — | `393216` | Total context tokens across all slots, used to size the KV pool and the VRAM budget. The default matches the baseline's `-c 393216`. |
-| `-ctk, --cache-type-k <TYPE>` | `LLMCUDA_CACHE_TYPE_K` | `f16` | KV cache format for keys: `f16`, or `q8_0` — llama.cpp's `block_q8_0` arithmetic (32 int8 codes sharing one binary16 scale), 17/32 of `f16`'s bytes. `q8_0` is implemented for `k2-horizon` only and refused at preflight for any other architecture. The VRAM budget, the attention page size and prefix-snapshot sizes all follow it; preflight prints the resulting bytes per token. What it costs in model output and speed is measured in [BENCHMARKS.md](BENCHMARKS.md#kv-cache-q8_0-is-capacity-not-a-default). |
+| `-ctk, --cache-type-k <TYPE>` | `LLMCUDA_CACHE_TYPE_K` | `f16` | KV cache format for keys: `f16`, or `q8_0` — llama.cpp's `block_q8_0` arithmetic (32 int8 codes sharing one binary16 scale), 17/32 of `f16`'s bytes. `q8_0` is implemented for `k2-horizon` and for `inkling2_loop` (whose full-attention caches take it, both halves together) and refused at preflight for any other architecture. The VRAM budget, the attention page size and prefix-snapshot sizes all follow it; preflight prints the resulting bytes per token. What it costs in model output and speed is measured in [BENCHMARKS.md](BENCHMARKS.md#kv-cache-q8_0-is-capacity-not-a-default). |
 | `-ctv, --cache-type-v <TYPE>` | `LLMCUDA_CACHE_TYPE_V` | `f16` | The same for values, chosen independently of keys. |
 | `-pc, --prefill-chunk <N>` | — | `4096` | Widest prefill pass, in tokens. A pass never straddles a snapshot retention boundary, so outside a decision model a value above the retention interval (2048) changes nothing and builds no wider pass; preflight says so. A decision model runs each prompt whole and uses the full width. |
+| `--host-embeddings` | `LLMCUDA_HOST_EMBEDDINGS` | off | `inkling2_loop` only: keep the token embedding table in host memory instead of on the device (0.46 GiB for a Q8_0 table). A step reads one row a token, widened on the host to the same values. Refused for other architectures. |
 | `--prefill-slice <N>` | — | the GDN retention interval (2048); a decision model: the prefill chunk | Most prefill tokens one session is granted per step, so several sessions share a step; `0` gives the whole step to one session. A decision model keeps no snapshots, so nothing stops its pass at the retention interval. |
 | `--decision-max-tokens <N>` | — | `16384` | Decision models only: the longest `/v1/systemone` prompt. A longer one is truncated to fit, as the model's reference encoder does; the decision head's workspace is sized for this many positions. |
 | `--cache-ram <SIZE\|full>` | `LLMCUDA_CACHE_RAM` | full coverage, capped at a quarter of host `MemAvailable` | Host RAM the prefix cache may pin for retained snapshots, across all workers. See below. |
@@ -92,6 +93,7 @@ opt-in Responses loop.
 | `--spec-draft-p-min <P>` | — | `0` | `draft-mtp`/`spec-dflash`: stop drafting at the first token whose probability under the drafter's own head falls below this; `0` disables the gate. |
 | `--spec-draft-p-split <P>` | — | `0.1` | Accepted for llama.cpp flag compatibility; no current speculative decoder uses a split probability (llama.cpp's ignore it too). |
 | `--spec-dflash <PATH>` | `LLMCUDA_DFLASH` | — | `spec-dflash`: the trained drafter GGUF. Required by that type. |
+| `-cd, --ctx-size-draft <N>` | `LLMCUDA_CTX_SIZE_DRAFT` | `0` | `inkling2_loop` with `spec-dflash` only: positions of context the DSpark drafter's full-attention layer keeps for a sequence; `0` keeps every position (4 KiB each, 1 GiB at 262,144). Fewer truncates what that one drafter layer sees, which changes how many drafts are accepted and never what is generated. |
 | `--watermark <F>` | — | `0.01` | Fraction of the KV pool held back as admission headroom, in `[0, 1)`. Raise it if admission thrashes under load. |
 
 ### Serving defaults
@@ -210,7 +212,7 @@ weight-read pass. It ships as `none`.
 | `ngram-map-k` | llama.cpp's key-n-gram map, drafting from the newest key match | works; see below |
 | `ngram-map-k4v` | as `ngram-map-k`, but tracking four continuations per key and drafting only a dominant one | works; see below |
 | `draft-mtp` | the model's own multi-token-prediction head | works; see below |
-| `spec-dflash` | a trained DFlash drafter (separate GGUF, `--spec-dflash`) | works; see below |
+| `spec-dflash` | a trained block drafter in a separate GGUF (`--spec-dflash`): DFlash for `qwen35moe`, DSpark for `inkling2_loop` | works; see below |
 
 Whatever the type, **the output is the same**. A drafted token is accepted
 only if it equals the token the target model itself chose there — its argmax
@@ -438,6 +440,27 @@ nearly free, and it is the thing to know before reaching for
 `--spec-draft-n-max`. See
 [BENCHMARKS.md](BENCHMARKS.md#speculative-decode-exact-arithmetic-before-acceptance)
 for the method and the full table.
+
+**On `inkling2_loop` the drafter is DSpark** — the same flags, another
+checkpoint (`dspark-Inkling-2-Mini-Q8_0.gguf`) and another reading of it:
+three layers, per-layer context projections of the model's hidden states,
+learned mask rows, and a recurrent Markov head over the drafted tokens.
+[MODEL.md](MODEL.md#dspark) describes it.
+
+```sh
+llmcuda -m Inkling-2-Mini-UD-Q4_K_XL.gguf --spec-type spec-dflash \
+  --spec-dflash dspark-Inkling-2-Mini-Q8_0.gguf --spec-draft-n-max 7
+```
+
+- `--spec-draft-n-max` is the most it drafts a step (7 for the shipped
+  checkpoint; a larger ask is cut to that). The block actually asked for
+  follows what the sequence has been accepting, down to none.
+- Its sliding layers' caches are short buffers; its full-attention layer
+  keeps 4 KiB a position unless `--ctx-size-draft` bounds it, so unlike
+  the Qwen drafter it runs at long context.
+- `--spec-draft-p-min` is ignored (the checkpoint has no confidence head),
+  and a sequence resumed from a prefix snapshot starts with an empty
+  drafter context.
 
 ## Validation happens at preflight, not at first request
 

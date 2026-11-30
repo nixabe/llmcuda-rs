@@ -717,10 +717,12 @@ rather than the llama.cpp fit-and-pad the chat path uses.
 [`unsloth/Inkling-2-Mini-GGUF`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF),
 `general.architecture = inkling2_loop`, in `UD-Q4_K_XL` and `UD-Q8_K_XL` (the
 repository's root files, which are byte-identical to its
-`Mainline_Support/` copies). It has its own forward and its own device
-runtime behind the same scheduler, pager and HTTP surface as the other
-models, and serves text chat. What it does not do yet is listed at the end
-of this section.
+`Mainline_Support/` copies), and in a requantized file made here that serves
+262,144 positions in under 16 GiB
+([below](#fitting-256k-positions-in-16-gib)). It has its own forward and its
+own device runtime behind the same scheduler, pager and HTTP surface as the
+other models, and serves text chat. What it does not do yet is listed at the
+end of this section.
 
 ## Structure
 
@@ -749,14 +751,185 @@ keys and their validation follow llama.cpp's `inkling2.cpp` and
 
 | File | Dense matrices | Experts | Resident |
 | --- | --- | --- | ---: |
-| `UD-Q4_K_XL` | Q8_0 | NVFP4 in layers 0–19, Q8_0 in 20–23 | 16.9 GiB |
+| `UD-Q4_K_XL` | Q8_0 | NVFP4 in layers 0–19, Q8_0 in 20–23 | 16.7 GiB |
 | `UD-Q8_K_XL` | bf16 | NVFP4 in layers 0–19, bf16 in 20–23 | 22.3 GiB |
 
 NVFP4 (GGML type 40) is 64 elements in 36 bytes: four unsigned-E4M3 scale
 bytes, one a 16-element sub-block, then 32 bytes of E2M1 nibbles, where byte
 `j` of a sub-block holds element `j` low and element `j + 8` high. A tensor
-may carry a per-expert `.scale` beside it. Nothing is requantized: every
-format is contracted from its stored bytes, converted to binary16 exactly.
+may carry a per-expert `.scale` beside it. Nothing is requantized at load:
+every format is contracted from its stored bytes, converted to binary16
+exactly.
+
+Two more expert formats are read, for files smaller than the shipped ones:
+
+| Format | GGML type | Block | Bits a weight | A value is |
+| --- | ---: | --- | ---: | --- |
+| IQ2_S | 22 | 256 elements in 82 bytes | 2.5625 | a binary16 block scale `d`, times `(2 ls + 1) / 8` for a 4-bit `ls` a 32-element sub-block, times one of 8, 25 or 43 from a 1,024-entry codebook of 8-element groups, times a sign |
+| Q2_0 | 42 | 64 elements in 18 bytes | 2.25 | a binary16 block scale times a code of -1, 0, 1 or 2 |
+
+Both are turned, on the device, into sixteen int8 codes and one binary16
+scale a thread and contracted through the Q8_0 arithmetic. For IQ2_S the
+scale is the sub-block step rounded to binary16, so the contract is
+`half(code * half(d (2 ls + 1) / 8))` — `quant::half_row_iq2_s`, what the
+differential test's oracle multiplies; a Q2_0 value is exact in binary16.
+The codebook is llama.cpp's `iq2s_grid` (`ggml-common.h`). A down expert's
+rows are 1,152 long, which no 256-element format divides: IQ2_S serves
+gate/up only, and below NVFP4 the down experts have Q2_0.
+
+## Fitting 256K positions in 16 GiB
+
+One sequence of 262,144 positions with the DSpark drafter, measured on a
+Quadro RTX 8000 as the server process's own device memory: **15,624 MiB**
+with a 254,087-token prompt and 256 generated tokens (14,822 without the
+drafter). The cache is reserved for a request's whole length at admission,
+so a full 262,144 is 130 MiB more. Five things make it fit; each is a
+switch, and the arithmetic of each is below.
+
+```sh
+llmcuda -m Inkling-2-Mini-LV-IQ2_S.gguf -s 1 -c 262144 \
+  --cache-type-k q8_0 --cache-type-v q8_0 \
+  --host-embeddings --prefill-chunk 256 \
+  --spec-type spec-dflash --spec-dflash dspark-Inkling-2-Mini-Q8_0.gguf \
+  --spec-draft-n-max 7 --ctx-size-draft 32768
+```
+
+| What | f16 cache, shipped `UD-Q4_K_XL` | As above |
+| --- | ---: | ---: |
+| Weights | 16.7 GiB | 9.4 GiB, the 0.46 GiB embedding table on the host |
+| Full-attention cache, 262,144 positions | 8.0 GiB (32 KiB a token) | 4.25 GiB (17 KiB a token) |
+| Sliding rings | 640 MiB (passes of 2,048) | 320 MiB (passes of 256) |
+| Prefill passes and a decode step | 1.9 GiB | 0.44 GiB |
+| DSpark: weights, context, and steps of eight rows to verify in | — | 0.78 GiB |
+| The driver's context and kernel modules | 0.16 GiB | 0.16 GiB |
+| **Total at 262,144 positions** | 27.4 GiB | **15.4 GiB** |
+
+**The file.** Every dense matrix Q8_0 (as `UD-Q4_K_XL` has them), gate/up
+experts IQ2_S, down experts Q2_0 on layers 0–4, 6, 12–14 and 21–23 and NVFP4
+on the rest: 10.44 GB. It is made in two steps from `UD-Q8_K_XL` and the
+repository's `imatrix_unsloth.gguf_file`:
+
+```sh
+llama-quantize --allow-requantize --imatrix imatrix_unsloth.gguf_file \
+  --tensor-type "ffn_gate_up_exps=iq2_s" --tensor-type "ffn_down_exps=nvfp4" \
+  --token-embedding-type q8_0 --output-tensor-type q8_0 \
+  Inkling-2-Mini-UD-Q8_K_XL.gguf stage.gguf Q8_0 12
+uv run --with numpy tools/requant/inkling_low_vram.py \
+  --stage stage.gguf --source Inkling-2-Mini-UD-Q8_K_XL.gguf \
+  --imatrix imatrix_unsloth.gguf_file \
+  --q2-layers 0,1,2,3,4,6,12,13,14,21,22,23 --out Inkling-2-Mini-LV-IQ2_S.gguf
+```
+
+The second step exists because llama.cpp's Q2_0 quantizer takes a block's
+scale from its largest magnitude, which rounds most of a bell-shaped block
+to zero. The script picks each block's scale by weighted least squares
+over both signs (the code set is lopsided) under the importance matrix's
+column weights: a weighted relative error of 0.33–0.35 a layer where the
+max-abs scale gives 0.72. It reads the best copy of each tensor at hand —
+the shipped NVFP4, or bf16 for layers 20–23 — and copies everything else
+from the stage file byte for byte.
+
+What the smaller file costs, against `UD-Q8_K_XL` with a binary16 cache
+over the first 2,048 positions of wikitext-2's test split
+(`inkling_quality`, the measurement `llama-perplexity --kl-divergence`
+makes, through this engine's prefill):
+
+| File and cache | Perplexity | Mean KLD | Top-1 agreement |
+| --- | ---: | ---: | ---: |
+| `UD-Q8_K_XL`, f16 (the reference) | 4.958 | — | — |
+| `UD-Q4_K_XL`, f16 | 4.968 | 0.0015 | 98.7% |
+| IQ2_S gate/up, NVFP4 down, f16 | 5.160 | 0.0365 | 91.9% |
+| the same, q8_0 cache | 5.163 | 0.0370 | 92.1% |
+| the file above (Q2_0 down on twelve layers), f16 | 5.303 | 0.0544 | 90.4% |
+| the same, q8_0 cache | 5.283 | 0.0532 | 90.2% |
+
+That is one text and 2,048 positions: enough to rank these, not to quote a
+third digit. It is the cost of two-bit experts — of the order the model's
+repository reports for its own two-bit files (a KLD of 0.06 to 0.07,
+measured there on other text) — and it is not small: `UD-Q4_K_XL` is the
+file to serve wherever 17 GiB of weights fit. The q8_0 cache costs nothing
+this measurement can see.
+
+**The cache** (`--cache-type-k q8_0 --cache-type-v q8_0`). The eight
+full-attention applications keep llama.cpp's `block_q8_0` rows — 32 int8
+codes and a binary16 scale, `d = amax / 127`, `q = round(x / d)` — for all
+eight KV heads of a position: 136 bytes a head, 17 KiB a token against 32.
+A reader converts a code to `half(q * d)` and contracts as it does a
+binary16 cache. The sliding applications' rings stay binary16: they are
+fixed-size and short. Both halves are q8_0 or neither is.
+
+**Passes** (`--prefill-chunk 256`). A ring holds the window and the widest
+pass, rounded up to a power of two, so passes of at most 256 rows halve
+the rings; and every prebuilt pass's buffers scale with its width, with
+the expert scratch shared across widths. Narrow passes cost prefill speed
+where the weights dominate and nothing where attention does.
+
+**Embeddings** (`--host-embeddings`). The 200K-row table is read a row a
+token; kept in host memory and widened there to the same values, it is 469
+MiB the device does not hold.
+
+**The drafter** is DSpark, below. Its full-attention layer would keep 4 KiB
+a position — 1 GiB at 262,144 — and `--ctx-size-draft 32768` bounds it to
+the most recent 32,768.
+
+A 254,087-token prompt took about ten minutes to prefill in this
+configuration; the eight full-attention applications read the whole cache
+for every row.
+
+## DSpark
+
+`dspark-Inkling-2-Mini-Q8_0.gguf` (the model repository's
+`Mainline_Support/`) is a trained drafter for this model:
+`general.architecture = dflash` with a Markov head. `--spec-type spec-dflash
+--spec-dflash <file>` serves it; the Qwen DFlash drafter and this one are
+told apart by their files.
+
+| Property | Value |
+| --- | --- |
+| Layers | 3 dense blocks, hidden 2304, SwiGLU 9216, 24 Q / 8 KV heads of 128, rotary base 1e6 |
+| Windows | layers 0 and 2 sliding, 1,025; layer 1 over everything |
+| Context | no token ever enters: each layer mixes four of the model's hidden states (`ctx_mix`), normalizes, and projects keys and values of its own (`attn_k_ctx`, `attn_v_ctx`) |
+| Taps | the residual stream entering layer *visits* 5, 23 and 41 — the model's layers 5, 11 on its second trip through the loop and 17 on its third — and the output norm's result |
+| Block | the last token's normalized embedding and up to seven learned mask rows, attended non-causally; every row reads the window of the first |
+| Head | the model's own output head, then a rank-256 recurrent head: a gated state over the tokens drafted so far, the drafter's hidden row and a mix of the taps at the last position, biasing the logits; soft cap 30 |
+| Size | 0.47 GiB resident (Q8_0 projections, bf16 Markov matrices) |
+
+Every pass and step of the model keeps the four tapped hidden states of its
+rows (`InklingModel::keep_features`); `DSpark::inject` turns the rows a
+sequence commits into drafter context, and `DSpark::draft` proposes a
+block. The model then verifies the block in one step of windows, as it
+does an n-gram draft: what is emitted is what plain decoding emits, and a
+draft only decides how many rows of a step are kept. The reading of the
+checkpoint is llama.cpp's (PR 32218: `src/models/dflash.cpp`,
+`src/models/dspark.cpp`, `common/speculative.cpp`), and against that build
+on the same two files the acceptance is the same
+([TESTING.md](TESTING.md#the-looped-architecture-inkling2_loop)).
+
+**Context windows.** A sliding layer's block reads 1,024 positions behind
+it, so its cache is a short buffer that slides along the sequence (8 MiB).
+The full layer reads everything it is given; bounded
+(`--ctx-size-draft N`), it keeps the most recent `N` positions and a
+margin. Bounding it changes what that layer sees past `N` positions and so
+how many drafts are accepted, never what is generated.
+
+**How long a block.** A step that verifies drafts costs more whether or not
+they are kept, and this drafter has no confidence head to stop a block by.
+Each sequence keeps a record instead — how often the first draft was kept,
+and each later one given those before it — and asks for the length with
+the most expected tokens for its cost, up to `--spec-draft-n-max`; where
+that is no block at all it tries one draft in every eight steps. Numbers
+are in [BENCHMARKS.md](BENCHMARKS.md#inkling-2-mini-inkling2_loop).
+
+**What it does not do.** A sequence resumed from a prefix snapshot starts
+with an empty drafter context — a snapshot holds the model's state only —
+and drafts from what it runs after that. Sampling is greedy inside the
+block (llama.cpp can draw the block at the request's temperature and
+verify by rejection; here a draft is kept only where the model's own draw
+equals it). `--spec-draft-p-min` is ignored: there is no confidence to
+compare. The generic decode attention's tensor-core kernel is not used at
+this drafter's head layout — see the note in
+`crates/llmcuda-engine/src/inkling/dspark.rs` — so the full layer runs the
+per-key kernel at every depth.
 
 ## What exists, and what does not
 
@@ -767,7 +940,9 @@ format is contracted from its stored bytes, converted to binary16 exactly.
   [TESTING.md](TESTING.md#the-looped-architecture-inkling2_loop).
 - **Tokenizer**: the server's tokenizer reads the `inkling2` pre-tokenizer
   and matches llama.cpp on the capture prompt.
-- **Cache**: keys and values are binary16, 4,096 bytes a position for each
+- **Cache**: keys and values are binary16 (or, for the full-attention
+  applications, q8_0: [above](#fitting-256k-positions-in-16-gib)), 4,096
+  bytes a position for each
   of the 48 applications. `InklingState::new` keeps every position for all
   of them, 196 KiB a token. `InklingState::bounded` gives the 40 sliding
   applications a ring instead — the next power of two above the window plus
@@ -807,8 +982,9 @@ format is contracted from its stored bytes, converted to binary16 exactly.
   slot's convolution carries (196 MiB). Rows are stored by position, so a
   resume does not depend on the ring size of the sequence that left it.
 - **Speculation**: the five n-gram drafters (`--spec-type ngram`,
-  `ngram-simple`, `ngram-mod`, `ngram-map-k`, `ngram-map-k4v`); the
-  trained drafters are Qwen's and are refused. A sequence's next token and
+  `ngram-simple`, `ngram-mod`, `ngram-map-k`, `ngram-map-k4v`) and the
+  trained [DSpark](#dspark) drafter (`spec-dflash`); there is no MTP head.
+  A sequence's next token and
   its drafts are verified as consecutive positions in one *decode* step,
   which computes each row as a step of its own would, to the bit, so what
   is accepted is what plain decoding emits. A step holds eight rows:

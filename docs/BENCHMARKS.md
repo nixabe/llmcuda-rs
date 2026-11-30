@@ -515,7 +515,7 @@ start and is dropped. The engine prefills in passes of 2,048 rows a
 sequence, the widest a server builds.
 
 Three interleaved pairs, tok/s as the range over them (decode is the
-aggregate over the N sequences). `Inkling-2-Mini-UD-Q4_K_XL.gguf` (16.9 GiB
+aggregate over the N sequences). `Inkling-2-Mini-UD-Q4_K_XL.gguf` (16.7 GiB
 resident):
 
 | cell | llmcuda-rs | llama.cpp | margin |
@@ -604,6 +604,59 @@ but the experts is nearly the same and the experts are a third: they are
 what a second and third sequence cost. The expert contractions run at
 477–533 GB/s of stored weights against the card's 672, the Q8_0
 projection pack at 485.
+
+### One sequence of 262,144 positions in 16 GiB
+
+A different measurement from the tables above: the **server**, one slot,
+streamed `/v1/completions`, greedy, on the requantized two-bit file with a
+q8_0 cache, passes of 256 rows, the embedding table on the host and the
+DSpark drafter ([MODEL.md](MODEL.md#fitting-256k-positions-in-16-gib) has
+the command, the recipe and what the file costs in output). Memory is the
+server process's own, from the driver.
+
+| | plain | with DSpark |
+| :--- | ---: | ---: |
+| device memory, 254,087-token prompt + 256 generated | 14,822 MiB | 15,624 MiB |
+| prefill, 254,087 tokens (time to first token) | 582.5 s, 436 tok/s | 582.3 s |
+| decode after 254,087 | 39.0 tok/s | 38.0 tok/s |
+
+One run each at depth; a run is ten minutes. Preflight's budget for the
+drafter configuration at a full 262,144 is 15.41 GiB.
+
+Decode after short prompts, 400 tokens, tok/s after the first token as the
+range over three interleaved server pairs, and what the drafter had kept:
+
+| prompt | plain | with DSpark | kept / drafted |
+| :--- | ---: | ---: | ---: |
+| a history-book opening, 30 tokens | 61.5–70.5 | 67.5–67.9 | 86 / 211 |
+| a `quicksort` signature, 19 tokens | 61.9–71.1 | 112.9–114.2 | 321 / 429 |
+| wikitext, 2,015 tokens | 68.9–69.3 | 70.1–70.3 | 154 / 328 |
+| Rust source, 1,298 tokens | 68.3–68.9 | 92.7–103.0 | 309 / 431 |
+
+The low ends of the first two plain cells are one pair's run (61.5 and
+61.9); those cells read 68.0–71.1 in the other two pairs and 70.2–71.1 in
+the six plain runs of two earlier batches, so the drafter is **about 4%
+slower than plain on that prose prompt**, level on wikitext, and 35% to
+60% faster on code. The drafter's own time is a sequence's whole drafting divided by its
+steps: 1.7 ms on the history prompt, where it mostly stands down, to 8.0
+on the `quicksort` one. Why the block length follows the sequence is in
+WHY ("`inkling2_loop` DSpark: a block is paid for whether or not it is
+kept").
+
+What this does not say:
+
+- **Nothing here is against llama.cpp.** Its PR build serves the same two
+  files, but its CUDA backend has no fast path for IQ2_S and Q2_0 experts
+  (6.8 and 22.7 tok/s on the first two prompts, beside other work on the
+  card), so a ratio would measure that. Only its acceptance counts were
+  compared ([TESTING.md](TESTING.md#the-looped-architecture-inkling2_loop)).
+- **Four prompts and one long text.** Acceptance is a property of the
+  text; these bracket it, they do not average it.
+- **The drafter's full-attention layer was bounded to 32,768 positions** at
+  depth (`--ctx-size-draft`), which is what fits. What keeping all 254K
+  would have accepted was not measured.
+- **Greedy only.** A sampled request keeps a draft only where the model's
+  own draw equals it; how often that is was not measured.
 
 ## Serving concurrent sessions
 
@@ -1570,6 +1623,35 @@ arithmetic removed 591–593, the kernel 579–581: 95.5% of what the card
 reads. Span count (32 to 128) and warps a block (1 to 4) move the full
 layer by under 2%.
 
+## `inkling2_loop` DSpark: a block is paid for whether or not it is kept
+
+A step that verifies drafts runs the drafter and one more row of the model
+for every drafted token. On the 16 GiB serving shape, one sequence after a
+short prompt, a plain step is 14.1 ms; the drafter is 4.5 ms and 0.6 a
+token, and a verified row 3.8 (steps of one, three and seven drafts: 23.1,
+32.0 and 48.5 ms, the drafter's 5.1, 6.3 and 8.6 inside them; one run
+each). One draft therefore costs about 0.65 of a plain step, and pays only
+where the model keeps it two times in three; seven cost 2.4 plain steps.
+The policy charges 0.30 of a step for the drafter and 0.35 a token, a
+little more for a long block than it measured.
+
+This drafter has no confidence head (`dflash.has_confidence_head` is
+false), so nothing in a block says where to stop. What a sequence has is
+its own record: how often the first draft was kept, and each later one
+given those before it (a running average, weight 0.2 on the newest block).
+The block asked for is the length with the most expected tokens for that
+cost, which is none where the first draft is kept about half the time —
+then one draft in every eight steps keeps the record current. Two things
+the record cannot see are added to it. A position no block has reached is
+taken at 0.75. And a block kept whole is followed by one of twice its
+length and one more, whatever the record says: text is predictable in
+stretches, and an average over the stretches and what lies between them
+undersells a long block inside one.
+
+The cost ratios hold at depth. After 254,087 positions a plain step is
+25.6 ms and a verified row about 7, the same quarter of a step, because
+the eight full-attention applications read the whole cache for every row.
+
 # WHY NOT
 
 Everything below was built or derived far enough to measure, and rejected. It is recorded so it is not re-attempted; several have been proposed twice.
@@ -1585,6 +1667,10 @@ Each row gives the decisive measurement and why it lost.
 | `inkling2_loop` NVFP4 decode loads shared across a lane group by warp shuffle: lanes `t` 0 and 2 load 16 bytes for two sub-blocks, lane 1 the four scales, three shuffles hand them round | `bench_inkling_dg`, three interleaved pairs, on a split data/scale layout: gate/up **65.6–65.7 us** and down 34.1, against 65.5–65.7 and 35.1–35.2 as stored — three loads a row-chunk in place of twelve bought nothing, where the same split layout with one 8-byte and one 1-byte load a lane read 59.3 and 31.1. A shuffle costs what the load it replaces does. The tile-major records (WHY) are 44.8 and 25.0. |
 | `inkling2_loop` decode attention leaving values unread where the probabilities are zero: a probability under 2^-25 of the span's running maximum is zero in both binary16 parts, so eight keys that are that for all three heads contribute nothing and their value rows (half the bytes) need not be loaded — exact | Decode after 126,976 positions at N=3, attention stage by CUDA events: **23.5 ms** a step with the skip against 23.1 without, and 23.5 again with the running maximum started at the sink's logit so that keys far under the sink qualify too. It never fires: on these caches (the bench's pseudo-random prompt) no eight consecutive keys sit 17 logits under their span's maximum for every head. Not measured on real text. |
 | `inkling2_loop` decode attention with a step's key and value loads issued a step ahead (none of them depends on the step before), so the bus works under the MMAs — bit-identical | `bench_inkling_attn 126976`, a full layer: **2.70–2.72 ms** at three rows against 2.69, 960 us at one row against 978. The kernel already reads at 95.5% of a bare coalesced read (606 GB/s) and at 98% of itself with the arithmetic removed; there is no stall for the earlier loads to hide. The one-row gain is 0.15 ms of a 21.7 ms step, under what a model run resolves. Not shipped. |
+| `inkling2_loop` DSpark with every block the configured seven tokens | One run each, 200 tokens: a 30-token history-book opening **4.92 s** against **3.3** plain — 91 steps, 108 of 619 drafted tokens kept, every one of them a verified row — and a `quicksort` signature **2.35 s** against **3.15**. Prose is kept too rarely to carry a block; code is not. |
+| The same asking for `2 kept + 1` tokens after each block | Three interleaved server pairs, 400 tokens streamed: the history prompt **62.0–62.2 tok/s** against **70.6–71.1** plain, 2K of wikitext **64.9–65.0** against **69.0–69.5**, the `quicksort` prompt **108.1–108.5** against 70.6–70.8, 1.3K of Rust **101.2–101.6** against 64.6–69.3. Still a loss wherever the first draft is kept about half the time: one draft is two thirds of a step. |
+| The same with a rest after rejected blocks (none after the first, then 1, 3, 7, 15 plain steps) | **65.0** on the history prompt, **64.7** on wikitext, code unchanged (one run each). A rest only follows a block rejected whole, and the loss is in the blocks after a kept draft: half-kept, they still verify every row. |
+| The record alone choosing the block, without the longer block after one kept whole | Prose **68.0–68.5** (the best measured) but the `quicksort` prompt **97.1–97.5** where blocks of seven reach 108–114: its drafts were 83% kept, the record settled near blocks of four, and never tried the positions past them. Starting the record at 0.9 instead of 0.75 did not move it (**97.5–99.1**): the positions were reached and the average still undersold them. |
 | `inkling2_loop` depth mix in one pass, forty running sums in a local array | The mix-and-norm stage **28 → 40 us** a launch (CUDA events, N=1 decode). The array lives in local memory, and a pass a sum over 2,304 elements was never the cost: a row's block is one SM, and that is the bound. |
 | A contiguous span of the row per thread in the `inkling2_loop` per-row kernels | Controller stage **42 → 60 us**. Every `blockDim`-th element is already coalesced across a warp; a contiguous span per thread makes each warp load touch 32 lines. |
 | Scaling the routed down projection once per 32-element block | `moe_expert_down_mma` converts and scales its int32 pair after every `m8n8k16`, though a Q8_0 scale and an activation scale both span two; accumulating both steps first halves the `I2F`s, as `mma_q8_0_proj_split` and llama.cpp's `mmq` do. `bench_moe_mma` at 8,192 tokens: 22.7 and 21.3 ms against 22.3, inside the bench's own spread. Model, six pairs (GPU 0, one sequence): **1.001–1.004×** at 2,048 tokens, **1.004–1.008×** at 6,138, with last-token logits moving 1.52 and 0.24 max-abs on the synthetic prompt (argmax unchanged), and `int8_forward`'s cosine against the fp32 path 0.999733 against 0.999809 with per-step scaling. Scored against llama.cpp's last-token logits on real text it is `1 − cos` 8.90e-4 against 8.14e-4 at 2,048 tokens and 1.69e-3 against 1.82e-3 at 512: nearer once, farther once. Under 1% for a rounding change nothing shows to be the more accurate one; the kernel is not bound by this loop. Not shipped. |

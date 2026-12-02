@@ -1,0 +1,12 @@
+[package]
+name = "llmcuda-backend"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "The device backend contract: device, stream, allocation, kernel launch, graph capture, library GEMM"
+
+[dependencies]
+half.workspace = true

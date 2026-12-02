@@ -7,6 +7,7 @@ members = [
     "crates/llmcuda-sched",
     "crates/llmcuda-kernels",
     "crates/llmcuda-log",
+    "crates/llmcuda-backend",
     "crates/llmcuda-cuda",
     "crates/llmcuda-trt",
     "crates/llmcuda-grammar",
@@ -30,6 +31,7 @@ llmcuda-cache = { path = "crates/llmcuda-cache" }
 llmcuda-sched = { path = "crates/llmcuda-sched" }
 llmcuda-kernels = { path = "crates/llmcuda-kernels" }
 llmcuda-log = { path = "crates/llmcuda-log" }
+llmcuda-backend = { path = "crates/llmcuda-backend" }
 llmcuda-cuda = { path = "crates/llmcuda-cuda" }
 llmcuda-trt = { path = "crates/llmcuda-trt" }
 llmcuda-grammar = { path = "crates/llmcuda-grammar" }

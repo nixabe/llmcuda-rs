@@ -76,7 +76,7 @@ scheduling, the boundary is wrong.
 llmcuda-gguf ──> llmcuda-model ──┬──> llmcuda-cache ──┐
                            ├──> llmcuda-sched ──┼──> llmcuda-engine ──> llmcuda-server
                            └──> llmcuda-kernels ┘
-              llmcuda-cuda ───────────────────────┘
+llmcuda-backend ──> llmcuda-cuda ───────────────────┘
 ```
 
 | Crate | Owns | Deliberately does not know |
@@ -86,10 +86,18 @@ llmcuda-gguf ──> llmcuda-model ──┬──> llmcuda-cache ──┐
 | `llmcuda-cache` | Two-group pager, radix prefix tree | Scheduling policy |
 | `llmcuda-sched` | Chunked prefill, admission, preemption | Device memory |
 | `llmcuda-kernels` | CPU reference kernels, differential harness | CUDA |
-| `llmcuda-cuda` | Driver API, NVRTC, graphs, capability gate | Layers and experts |
+| `llmcuda-backend` | The device contract: device, stream, allocation, kernel launch, graph capture, library GEMM; conformance checks | Any driver |
+| `llmcuda-cuda` | Driver API, NVRTC, graphs, capability gate; the contract's CUDA implementation | Layers and experts |
 | `llmcuda-engine` | Worker lifecycle, router, orchestration | HTTP |
 | `llmcuda-server` | HTTP surface, admission queue | Everything below the engine |
 | `llmcuda-log` | `tracing` setup, `--log-level` parsing, output format | Every other crate |
+
+`llmcuda-backend` states what the engine asks of a device without naming the
+driver that answers, and `llmcuda-cuda`'s `backend::Cuda` implements it with
+the handle types the kernel sets already use. The kernel sets and the engine
+still call the driver wrapper directly; the contract is checked by
+`llmcuda_backend::conformance`, which `llmcuda-cuda` runs on the device in
+`tests/backend_conformance.rs`.
 
 `llmcuda-log` sits outside the dependency chain above: it is a leaf that anything
 may depend on and that depends on nothing in the workspace.

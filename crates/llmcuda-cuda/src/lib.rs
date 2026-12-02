@@ -5,6 +5,16 @@
 //! graph capture. It holds no model knowledge — it does not know what a layer
 //! or an expert is, and it should stay that way.
 //!
+//! ## The backend contract
+//!
+//! What the engine needs from a device — open it, order work on a stream,
+//! own memory, launch kernels, capture a graph, call a library GEMM — is
+//! stated in `llmcuda-backend` without reference to this driver, and
+//! [`backend::Cuda`] is this crate's answer to it. The kernel sets in
+//! [`kernels`] predate the contract and still call the driver wrapper
+//! directly; the two interoperate because `Cuda`'s handles *are* the
+//! wrapper's types.
+//!
 //! ## Toolchain
 //!
 //! The engine uses **cudarc + NVRTC**, with CUDA C++ kernel sources compiled at
@@ -24,11 +34,13 @@
 //! test run on a GPU-less machine as validation of device work.
 
 pub mod arena;
+pub mod backend;
 pub mod device;
 pub mod kernels;
 pub mod spike;
 
 pub use arena::{ALIGNMENT, Allocation, ArenaError, DeviceArena, memory_info};
+pub use backend::{Cuda, CudaError, CudaGemmPlan, CudaLaunch};
 pub use device::{
     ComputeCapability, DeviceInfo, GateFailure, MIN_COMPUTE_CAPABILITY, check_gate,
     driver_available, probe_all,

@@ -121,7 +121,8 @@ it runs.
 | `llmcuda-sched` | Chunked prefill, decode priority, admission control | `llmcuda-model`, `llmcuda-cache` |
 | `llmcuda-kernels` | CPU reference kernels, differential harness | `llmcuda-gguf`, `llmcuda-model` |
 | `llmcuda-grammar` | Tool-call grammar, vocabulary mask for constrained decoding | — |
-| `llmcuda-cuda` | Driver API, streams, graphs, device probe | — |
+| `llmcuda-backend` | The device backend contract (device, stream, alloc, kernel launch, graph capture, library GEMM) and its conformance checks | — |
+| `llmcuda-cuda` | Driver API, streams, graphs, device probe; the CUDA implementation of the backend contract | `llmcuda-backend` |
 | `llmcuda-engine` | Worker, cache-aware router, orchestration | all of the above |
 | `llmcuda-server` | HTTP surface, admission queue | `llmcuda-engine` |
 | `llmcuda-log` | `tracing` setup, `--log-level`, output format | — |

@@ -1,0 +1,50 @@
+[package]
+name = "llmcuda-engine-hip"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "llmcuda-engine's source built against the HIP backend: the inkling2_loop engine on AMD GPUs"
+
+# This package has no source of its own. It is `llmcuda-engine`'s, compiled a
+# second time with the HIP crate linked under the name the source calls its
+# device backend by. A Cargo feature cannot rename a dependency, which is why
+# this is a package and not a feature of that one; `llmcuda-engine`'s `hip`
+# feature is how a build asks for it.
+[lib]
+path = "../llmcuda-engine/src/lib.rs"
+
+[features]
+default = ["device"]
+# The inkling2_loop engine and the orchestration around a device runtime: the
+# part of the source that needs nothing but the kernel sets this backend has.
+device = []
+# Named by the source and never on here: the Qwen-family engine and
+# inkling2_loop's image input need kernel sets the HIP backend does not have,
+# and the rest select dependencies this package does not link.
+qwen = []
+inkling-vision = []
+cuda = []
+cuda-deps = []
+hip = []
+tensorrt = []
+
+[dependencies]
+tracing.workspace = true
+llmcuda-log.workspace = true
+llmcuda-model.workspace = true
+llmcuda-gguf.workspace = true
+llmcuda-backend.workspace = true
+# The backend, under the name the engine's source imports its backend by.
+# The source's other name for it, `cudarc`, is declared in its `lib.rs`.
+llmcuda-cuda = { package = "llmcuda-hip", path = "../llmcuda-hip" }
+llmcuda-cache.workspace = true
+llmcuda-sched.workspace = true
+llmcuda-kernels.workspace = true
+llmcuda-grammar.workspace = true
+parking_lot.workspace = true
+rustc-hash.workspace = true
+half.workspace = true
+smallvec = "1"

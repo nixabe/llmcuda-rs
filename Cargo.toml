@@ -13,6 +13,7 @@ members = [
     "crates/llmcuda-trt",
     "crates/llmcuda-grammar",
     "crates/llmcuda-engine",
+    "crates/llmcuda-engine-hip",
     "crates/llmcuda-server",
     "crates/llmcuda-mcp",
 ]

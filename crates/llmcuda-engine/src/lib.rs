@@ -49,6 +49,13 @@
 //!   an error. Its tower runs on the vision kernel set and reports through
 //!   [`vision`]'s error type, so it brings [`vision`] with it.
 
+// The device-backed source names its backend twice: the backend crate, and
+// the driver wrapper whose handle types it holds. A build that links another
+// backend under the first name (`llmcuda-engine-hip`) takes the second from
+// it too.
+#[cfg(all(feature = "device", not(feature = "cuda-deps")))]
+extern crate llmcuda_cuda as cudarc;
+
 pub mod backends;
 #[cfg(feature = "qwen")]
 pub mod block;

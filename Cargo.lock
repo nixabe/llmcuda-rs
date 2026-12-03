@@ -1271,6 +1271,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "llmcuda-engine-hip"
+version = "0.1.0"
+dependencies = [
+ "half",
+ "llmcuda-backend",
+ "llmcuda-cache",
+ "llmcuda-gguf",
+ "llmcuda-grammar",
+ "llmcuda-hip",
+ "llmcuda-kernels",
+ "llmcuda-log",
+ "llmcuda-model",
+ "llmcuda-sched",
+ "parking_lot",
+ "rustc-hash",
+ "smallvec",
+ "tracing",
+]
+
+[[package]]
 name = "llmcuda-gguf"
 version = "0.1.0"
 dependencies = [

@@ -65,9 +65,21 @@ pub use device::{
 // those paths to exist here: the backend marker at the root and the handle
 // types under `driver`. Nothing else should use them.
 #[doc(hidden)]
+pub use backend::HipHostBuffer as CudaHostBuffer;
+#[doc(hidden)]
 pub use dev as driver;
 #[doc(hidden)]
 pub use dev::Cuda;
+
+/// Free and total device memory in bytes, as the runtime reports them.
+///
+/// Under the CUDA crate's name and signature: the engine sizes its caches
+/// from what is free after the weights are resident.
+pub fn memory_info(device: &std::sync::Arc<HipDevice>) -> Result<(u64, u64), HipError> {
+    use llmcuda_backend::Backend;
+    let info = Hip::memory_info(device)?;
+    Ok((info.free, info.total))
+}
 
 /// The HIP runtime's version as the one number it reports, if it loaded.
 pub fn runtime_version_number() -> Option<u32> {

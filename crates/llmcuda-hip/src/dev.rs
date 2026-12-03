@@ -22,6 +22,7 @@ pub type CudaStream = crate::backend::HipStream;
 pub type CudaSlice<T> = crate::backend::HipBuffer<T>;
 pub type CudaFunction = crate::backend::HipKernel;
 pub type CudaModule = crate::backend::HipModule;
+pub type CudaEvent = crate::backend::HipEvent;
 pub type DriverError = crate::backend::HipError;
 
 /// The kernel source a launcher compiles. A launcher carries CUDA C++ built

@@ -266,9 +266,9 @@ Three mechanisms, each chosen so that CUDA's source is the source:
 | Forward against the CPU reference | All 48 layer applications, the final state and the logits within the floors the CUDA device is held to; same argmax (`inkling_device_reference`) |
 | Serving | `llmcuda-hip -s 1 -c 200704 --cache-type-k q8_0 --cache-type-v q8_0 --host-embeddings --prefill-chunk 256` loads and answers; a 185,060-token prompt was prefilled and a fact from its first line recalled |
 | Determinism | Greedy output identical across repeats, across a resumed prefix, and between prefill chunks of 256 and 96, on three prompts |
-| Memory | The server's own dedicated memory by the OS counter, at 200,704 positions configured and 400-token requests: 10.54 GiB loaded and idle, 10.90 after a first request; 11.54 with the drafter and 11.73 with the vision tower, each after requests. A sequence's caches are allocated at admission for its own length, so a long one adds 17 KiB a position to that (3.25 GiB at 200,704). Preflight budgets 13.65 GiB (14.41 with the drafter); the figure after a request plus a full-length sequence is 14.15 by arithmetic, half a GiB more, and has not been measured. The budget's terms were calibrated on CUDA and do not count this runtime's own overhead |
+| Memory | The server's own dedicated memory by the OS counter, at 200,704 positions configured and 400-token requests: 10.35 GiB loaded and idle, 10.72 after a first request. With the drafter 11.54 and with the vision tower 11.73, each after requests and each measured before the 32-slot dispatch tiles that took 0.19 GiB off the plain figures. A sequence's caches are allocated at admission for its own length, so a long one adds 17 KiB a position to that (3.25 GiB at 200,704). Preflight budgets 13.65 GiB (14.41 with the drafter); the figure after a request plus a full-length sequence is 13.97 by arithmetic and has not been measured. The budget's terms were calibrated on CUDA and do not count this runtime's own overhead |
 | Speed, decode | Through the server, 400 tokens after a short prompt, three prompts: 78.3–78.7 tok/s plain; 73.1 (prose), 98.6 and 96.4 (code) with the drafter. `bench_inkling 2048 64 1`: 12.99–13.01 ms a step over three runs |
-| Speed, prefill | `bench_inkling 4096 8 1`, tok/s by `--prefill-chunk`: 744 at 128, 1,110 at 256, 1,463 at 512, 1,792 at 1,024, 1,834 at 2,048. A pass's scratch grows with the chunk, about 0.4 MiB a row |
+| Speed, prefill | `bench_inkling 4096 8 1`, tok/s by `--prefill-chunk`: 912 at 128, 1,281 at 256, 1,541 at 512, 1,795 at 1,024, 1,819 at 2,048. A pass's scratch grows with the chunk, about 0.4 MiB a row |
 | Drafter | `--spec-type spec-dflash --spec-dflash dspark-Inkling-2-Mini-Q8_0.gguf --spec-draft-n-max 7 --ctx-size-draft 32768`: output identical to plain decoding on three prompts of 400 tokens. Its kernels pass `attention_decode_differential` and `dspark_kernels_differential`; `inkling_dspark`'s sliding-cache case passes over 17,900 positions, on both sides of the generic decode attention's 16,384-key switch |
 | Image input | `--mmproj mmproj-F16.gguf` (`unsloth/Inkling-2-Mini-GGUF`): the device tower against the CPU reference at three image sizes, cosine 0.99999 (`inkling_vision`); through the server, two generated pictures (a red disc on blue, the digits "7 3 9") answered correctly and identically on repeat |
 
@@ -324,6 +324,13 @@ not from the roofline.
   this model.
 - **Constant tables in a kernel source load and work**, 256 KiB of one
   included.
+- **A dispatch's padding is a tile an expert, so a small pass wants a
+  small tile.** At the CUDA block's 128 slots a 256-row pass is 2,048
+  pairs in 18,432 slots, and the expert scratch and the grouped GEMM's
+  work are by the slot. A second block of four waves over 32 tokens is
+  used up to 64 pairs an expert (`dev::dispatch_tile`): 190 MiB less and
+  1,112 → 1,281 tok/s at 256 rows, level at 1,024, and 4% slower at 2,048,
+  where a wide tile's waves contract twice the tokens for one unpack.
 
 Measured and not kept:
 

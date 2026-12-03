@@ -876,26 +876,27 @@ A 254,087-token prompt took about ten minutes to prefill in this
 configuration; the eight full-attention applications read the whole cache
 for every row.
 
-**Not done.** Two rows of that table could be smaller and are not, on
-either backend. Both are deferred, not rejected:
+**Not done.** Two rows of that table could be smaller. Both are deferred,
+not rejected:
 
-- **The sliding rings as q8_0.** The 40 sliding applications' rings are
-  binary16 whatever `--cache-type-k` says: 320 MiB a sequence at passes of
-  256, and 17/32 of that as q8_0 rows, about 150 MiB less. Prefill already
-  takes a slot's ring and its format together. What is missing: the decode
-  step's q8_0 quantize kernel writes a row at its position, not at its
-  position in a ring; no kernel test reads a q8_0 ring; the pager counts a
-  sequence's rings at binary16 (`gdn_state_bytes_per_sequence`); and what
-  quantizing the window a row reads most does to the output has not been
-  measured.
-- **Narrower dispatch tiles.** A dispatch pads each expert's run to a whole
-  tile of the grouped GEMM's 128 slots, and the expert scratch is by the
-  slot: a 256-row pass is 2,048 pairs in 18,432 slots, 283 MiB. At 32-slot
-  tiles it is 6,144 slots, about 190 MiB less. The dispatch, gather, SiTU
-  and combine kernels take the tile as an argument already; the grouped
-  GEMM's block does not, on CUDA. A 32-token block was written for HIP and
-  gives the rows of 128-slot tiles bit for bit, with prefill at 1,281 tok/s
-  against 1,112 at 256 rows and level by 1,024; it is not merged.
+- **The sliding rings as q8_0**, on either backend. The 40 sliding
+  applications' rings are binary16 whatever `--cache-type-k` says: 320 MiB
+  a sequence at passes of 256, and 17/32 of that as q8_0 rows, about 150
+  MiB less. Prefill already takes a slot's ring and its format together.
+  What is missing: the decode step's q8_0 quantize kernel writes a row at
+  its position, not at its position in a ring; no kernel test reads a q8_0
+  ring; the pager counts a sequence's rings at binary16
+  (`gdn_state_bytes_per_sequence`); and what quantizing the window a row
+  reads most does to the output has not been measured.
+- **Narrower dispatch tiles, on CUDA.** A dispatch pads each expert's run
+  to a whole tile, and the expert scratch is by the slot: at the grouped
+  GEMM's 128 slots a 256-row pass is 2,048 pairs in 18,432 slots, 283 MiB;
+  at 32-slot tiles it is 6,144 slots, about 190 MiB less. The tile is the
+  dispatch's own and the backend's to choose (`dev::dispatch_tile`), and
+  the dispatch, gather, SiTU and combine kernels take it as an argument.
+  HIP has a grouped GEMM block for 32-token tiles and uses it up to 64
+  pairs an expert ([TOOLCHAIN.md](TOOLCHAIN.md#hip-the-amd-backend)); the
+  CUDA block is 128 tokens and nothing else, so CUDA's rows above stand.
 
 ## DSpark
 

@@ -146,6 +146,15 @@ fn run(args: &[String]) -> Result<()> {
             }
             Cuda::synchronize(&stream)?;
             let t_tg = t1.elapsed().as_secs_f64();
+            if std::env::var_os("LLMCUDA_BENCH_CHECKSUM").is_some() {
+                // The last step's logits, hashed by their bits: a change
+                // that must not move a bit is held to this, before and after.
+                let logits = Cuda::download(&stream, decode.head_logits())?;
+                let sum = logits.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, v| {
+                    (h ^ u64::from(v.to_bits())).wrapping_mul(0x0100_0000_01b3)
+                });
+                info!("checksum of the last step's logits: {sum:016x}");
+            }
             info!(
                 "{} PP {pp} (chunk {chunk}) TG {tg} N {n}: prefill {:.3} s {:.1} tok/s | decode {:.3} s {:.2} tok/s ({:.2} ms/step)",
                 if round == 0 { "warm-up" } else { "measured" },

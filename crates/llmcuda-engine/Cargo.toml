@@ -298,6 +298,10 @@ name = "inkling_dspark"
 required-features = ["cuda"]
 
 [[test]]
+name = "inkling_device_reference"
+required-features = ["cuda"]
+
+[[test]]
 name = "inkling_forward"
 required-features = ["cuda"]
 

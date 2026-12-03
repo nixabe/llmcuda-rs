@@ -172,7 +172,8 @@ struct Fonts {
 
 static FONTS: OnceLock<Fonts> = OnceLock::new();
 
-// The preferred faces where installed, else the nearest the platform has.
+/// The preferred faces where installed, else the nearest the platform has
+/// (see `STYLE.md`).
 const SANS: &[&str] = &[
     "Mona Sans",
     "Segoe UI Variable Text",

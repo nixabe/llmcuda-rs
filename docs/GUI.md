@@ -60,6 +60,10 @@ double-click to maximise are Windows' own. On macOS the traffic lights stay
 and the header leaves room for them; on Linux the window manager keeps its
 decorations and the header is the window's first row.
 
+The look and the rules behind it (colours, type sizes, spacing, which
+control to use when) are in
+[crates/llmcuda-gui/STYLE.md](../crates/llmcuda-gui/STYLE.md).
+
 The pages have no opening banner and no footer: each begins with its
 content, rounded cards centred on a quiet background, and scrolls with a
 scrollbar at the window's right edge that can be dragged or clicked (GPUI

@@ -19,6 +19,7 @@ mod app;
 mod console;
 mod engine;
 mod form;
+mod icon;
 mod models;
 mod monitor;
 mod schema;

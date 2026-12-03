@@ -110,33 +110,10 @@ mod imp {
         }
     }
 
-    /// A 32×32 mark drawn here rather than shipped as a file: a rounded
-    /// accent square with a lighter bar across it.
+    /// The mark from `icon.rs`, at 32×32.
     fn icon() -> Icon {
         const N: u32 = 32;
-        let mut rgba = Vec::with_capacity((N * N * 4) as usize);
-        for y in 0..N {
-            for x in 0..N {
-                let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-                // Signed distance to a rounded square inset by 2 px.
-                let (cx, cy, half, radius) = (16.0f32, 16.0f32, 14.0f32, 6.0f32);
-                let qx = (fx - cx).abs() - (half - radius);
-                let qy = (fy - cy).abs() - (half - radius);
-                let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt()
-                    + qx.max(qy).min(0.0)
-                    - radius;
-                let alpha = (0.5 - outside).clamp(0.0, 1.0);
-                let bar = (9.0..23.0).contains(&fx) && (14.0..18.0).contains(&fy);
-                let stem = (9.0..13.0).contains(&fx) && (8.0..24.0).contains(&fy);
-                let (r, g, b) = if bar || stem {
-                    (0xe6, 0xee, 0xff)
-                } else {
-                    (0x4a, 0x82, 0xe6)
-                };
-                rgba.extend_from_slice(&[r, g, b, (alpha * 255.0) as u8]);
-            }
-        }
-        Icon::from_rgba(rgba, N, N).expect("a 32x32 RGBA buffer is a valid icon")
+        Icon::from_rgba(crate::icon::rgba(N), N, N).expect("a 32x32 RGBA buffer is a valid icon")
     }
 }
 

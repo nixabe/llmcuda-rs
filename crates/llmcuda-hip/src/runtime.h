@@ -214,6 +214,23 @@ __device__ __forceinline__ unsigned int max(unsigned int a, unsigned int b) { re
 __device__ __forceinline__ long long min(long long a, long long b) { return a < b ? a : b; }
 __device__ __forceinline__ long long max(long long a, long long b) { return a > b ? a : b; }
 
+// ---- small vectors ----------------------------------------------------------
+
+// Four 32-bit words loaded and stored as one 16-byte access: the type a
+// kernel names to make a wave read a row as a single coalesced run.
+struct __attribute__((aligned(16))) uint4 {
+  unsigned int x, y, z, w;
+};
+__device__ __forceinline__ uint4 make_uint4(unsigned int x, unsigned int y, unsigned int z,
+                                            unsigned int w) {
+  uint4 v;
+  v.x = x;
+  v.y = y;
+  v.z = z;
+  v.w = w;
+  return v;
+}
+
 // ---- binary16 ---------------------------------------------------------------
 
 // A binary16 value as its bits, to fp32 (exact) and back (round to nearest

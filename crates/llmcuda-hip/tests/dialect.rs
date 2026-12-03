@@ -271,6 +271,34 @@ where
     Some(Hip::download(&stream, &out).expect("download"))
 }
 
+/// `uint4` is sixteen bytes read as one aligned access, its fields in
+/// address order, and `make_uint4` fills them in the order it is given.
+#[test]
+fn a_uint4_is_four_words_in_address_order() {
+    const SOURCE: &str = r#"
+extern "C" __global__ void words(const unsigned int* in, unsigned int* out) {
+    unsigned int i = threadIdx.x;
+    uint4 v = ((const uint4*)in)[i];
+    uint4 made = make_uint4(v.w, v.z, v.y, v.x);
+    unsigned int* o = out + 6u * i;
+    o[0] = v.x; o[1] = v.y; o[2] = v.z; o[3] = v.w;
+    o[4] = made.x - made.w;
+    o[5] = (unsigned int)sizeof(uint4) + 100u * (unsigned int)alignof(uint4);
+}
+"#;
+    const THREADS: usize = 32;
+    let input: Vec<u32> = (0..4 * THREADS as u32).map(|i| 7 + 3 * i).collect();
+    let Some(got) = run::<u32, u32>(SOURCE, "words", &input, 6 * THREADS, THREADS as u32) else {
+        return;
+    };
+    for i in 0..THREADS {
+        let w = &input[4 * i..4 * i + 4];
+        assert_eq!(&got[6 * i..6 * i + 4], w, "fields of vector {i}");
+        assert_eq!(got[6 * i + 4], w[3] - w[0], "make_uint4, vector {i}");
+        assert_eq!(got[6 * i + 5], 16 + 100 * 16, "size and alignment");
+    }
+}
+
 /// A product is fused into a sum where a kernel says `fmaf` and nowhere
 /// else: the rule the engine's Rust kernels are built under, and what a
 /// kernel rendered from them depends on to agree with them to the bit.

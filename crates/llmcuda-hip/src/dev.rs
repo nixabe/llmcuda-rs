@@ -60,3 +60,19 @@ pub fn kernel(
         other => other,
     }
 }
+
+/// Waves a block of the decode GEMM splits a contraction of `k` elements
+/// over (`kernels::inkling::DecodeGemm`): two, whatever `k`.
+///
+/// The kernel here issues the loads of several chunks before it contracts
+/// the first, so a wave is not bound by the latency of a chunk's loads the
+/// way the CUDA kernel's warp is, and what is left to trade is a block's
+/// fixed work against the waves in flight. Measured in the model on a
+/// Radeon RX 9070 (Inkling-2-Mini-LV-IQ2_S, `bench_inkling 2048 64 1`,
+/// three interleaved rounds, milliseconds a step): 13.22 at two waves,
+/// 13.33 at four, 13.52 at six, 13.59 at the CUDA rule's eight and four,
+/// 13.67 at three, 14.23 at one.
+#[inline(always)]
+pub fn decode_gemm_warps(_k: u32) -> u32 {
+    2
+}

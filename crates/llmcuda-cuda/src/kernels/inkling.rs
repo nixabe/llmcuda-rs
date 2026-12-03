@@ -2140,13 +2140,10 @@ impl DecodeGemm {
             .arg(&wscale)
             .arg(&beta)
             .arg(&lb);
+        // How many warps share a block's contraction is the backend's to
+        // say: what it trades is a property of the device.
+        let warps = crate::dev::decode_gemm_warps(k as u32);
         // SAFETY: every caller length-checks its operands against the grid.
-        // About four and a half 64-element chunks a warp: fewer and the
-        // block's fixed work (its barrier, the partial sums) shows, more and
-        // a warp is bound by the latency of its own loads. Measured on the
-        // down projection, K 1,152: 308 GB/s at eight warps, 339 at four,
-        // 292 at two; K 2,304 is best at eight (bench_inkling_dg).
-        let warps = ((k as u32 / 64 * 2 + 4) / 9).clamp(1, 8);
         unsafe { b.launch(cfg((grid.0, grid.1, 1), 32 * warps, 0)) }?;
         Ok(())
     }

@@ -42,3 +42,16 @@ pub fn kernel(
 ) -> Result<CudaFunction, DriverError> {
     <Cuda as llmcuda_backend::Backend>::kernel(module, entry)
 }
+
+/// Warps a block of the decode GEMM splits a contraction of `k` elements
+/// over (`kernels::inkling::DecodeGemm`).
+///
+/// About four and a half 64-element chunks a warp: fewer and the block's
+/// fixed work (its barrier, the partial sums) shows, more and a warp is
+/// bound by the latency of its own loads. Measured on the down projection,
+/// K 1,152: 308 GB/s at eight warps, 339 at four, 292 at two; K 2,304 is
+/// best at eight (bench_inkling_dg).
+#[inline(always)]
+pub fn decode_gemm_warps(k: u32) -> u32 {
+    ((k / 64 * 2 + 4) / 9).clamp(1, 8)
+}

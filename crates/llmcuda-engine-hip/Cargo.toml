@@ -11,8 +11,8 @@ description = "llmcuda-engine's source built against the HIP backend: the inklin
 # This package has no source of its own. It is `llmcuda-engine`'s, compiled a
 # second time with the HIP crate linked under the name the source calls its
 # device backend by. A Cargo feature cannot rename a dependency, which is why
-# this is a package and not a feature of that one; `llmcuda-engine`'s `hip`
-# feature is how a build asks for it.
+# this is a package and not a feature of that one. `llmcuda-server-hip` is
+# what links it.
 [lib]
 path = "../llmcuda-engine/src/lib.rs"
 

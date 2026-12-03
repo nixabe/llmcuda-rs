@@ -612,6 +612,7 @@ fn gate_mtp(args: &mut Args, available: bool) {
 /// `dec.blk.*` and `token_types` tensor, dequantized to f32 at load. Its
 /// workspace scales with `--decision-max-tokens` and is reported when the
 /// head is bound. Zero for a model without a head.
+#[cfg(feature = "qwen")]
 fn decision_head_bytes(file: &llmcuda_gguf::GgufFile, config: &ModelConfig) -> u64 {
     if config.decision.is_none() {
         return 0;
@@ -662,19 +663,44 @@ fn model_config_for(
             on_disk + on_disk * over / 100,
         ));
     }
-    let mtp_available = config.mtp_available(&file);
+    qwen_model_config(path, &file, config)
+}
+
+/// [`model_config_for`] for every architecture but `inkling2_loop`, in a
+/// build without the engine that serves them.
+#[cfg(not(feature = "qwen"))]
+fn qwen_model_config(
+    path: &std::path::Path,
+    _file: &llmcuda_gguf::GgufFile,
+    config: ModelConfig,
+) -> Result<(ModelConfig, Option<String>, bool, u64), String> {
+    Err(format!(
+        "{}: this build of the server serves inkling2_loop only, and the model is `{}`",
+        path.display(),
+        config.architecture
+    ))
+}
+
+/// [`model_config_for`] for every architecture but `inkling2_loop`.
+#[cfg(feature = "qwen")]
+fn qwen_model_config(
+    path: &std::path::Path,
+    file: &llmcuda_gguf::GgufFile,
+    config: ModelConfig,
+) -> Result<(ModelConfig, Option<String>, bool, u64), String> {
+    let mtp_available = config.mtp_available(file);
     // Resident weights from the file's own tensor directory: a single
     // constant per architecture would over-reserve a small file and
     // under-reserve a larger one.
     let schema = llmcuda_model::WeightSchema::new(&config);
     let directory = schema
-        .resolve(&file)
+        .resolve(file)
         .map_err(|e| format!("{}: {e:?}", path.display()))?;
     let weights_bytes = if config.k2.is_some() {
         llmcuda_engine::DeviceWeights::k2_required_bytes(&directory)
     } else {
         llmcuda_engine::DeviceWeights::required_bytes(&directory)
-    } + decision_head_bytes(&file, &config);
+    } + decision_head_bytes(file, &config);
     Ok((
         config,
         // The file's own name, for `/v1/models`. `ModelConfig::name` is the

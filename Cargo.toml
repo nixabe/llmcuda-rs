@@ -15,6 +15,26 @@ members = [
     "crates/llmcuda-engine",
     "crates/llmcuda-engine-hip",
     "crates/llmcuda-server",
+    "crates/llmcuda-server-hip",
+    "crates/llmcuda-mcp",
+]
+# What a bare `cargo build` or `cargo test` covers: every member but the two
+# that are another member's source rebuilt for the HIP backend. A build asks
+# for those by name (`-p llmcuda-server-hip`) or with `--workspace`.
+default-members = [
+    "crates/llmcuda-gguf",
+    "crates/llmcuda-model",
+    "crates/llmcuda-cache",
+    "crates/llmcuda-sched",
+    "crates/llmcuda-kernels",
+    "crates/llmcuda-log",
+    "crates/llmcuda-backend",
+    "crates/llmcuda-cuda",
+    "crates/llmcuda-hip",
+    "crates/llmcuda-trt",
+    "crates/llmcuda-grammar",
+    "crates/llmcuda-engine",
+    "crates/llmcuda-server",
     "crates/llmcuda-mcp",
 ]
 

@@ -28,6 +28,7 @@ default = ["cuda"]
 # The device backends, forwarded to the engine, where they are described.
 # Independent: either, both or neither.
 cuda = [
+    "qwen",
     "dep:llmcuda-engine",
     "llmcuda-engine/cuda",
     "dep:llmcuda-cuda",
@@ -52,9 +53,15 @@ cuda = [
     "dep:clap",
     "dep:tokenizers",
 ]
-# Adds the HIP backend to the engine the server links. The server does not
-# serve from it — see the engine's `hip` feature — and since only the `cuda`
-# binaries link the engine at all, on its own this selects nothing.
+# What only the Qwen-family engine has, which the server's source asks for
+# by this name: `llmcuda-server-hip` builds the same source without it.
+qwen = []
+# Adds the HIP backend to the engine the `cuda` binaries link, for its device
+# inventory. It does not make them serve from it: the server on HIP is this
+# crate's source built as the package `llmcuda-server-hip`, because serving
+# from another backend means linking another engine, which a feature cannot
+# select. Since only the `cuda` binaries link the engine at all, on its own
+# this selects nothing.
 hip = ["llmcuda-engine?/hip"]
 
 [dependencies]

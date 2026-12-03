@@ -46,8 +46,10 @@ qwen = ["device"]
 # inkling2_loop's image input, which needs the vision kernels and, through
 # them, the vendor BLAS.
 inkling-vision = ["device"]
-# The HIP backend for AMD GPUs. Today it brings the backend itself and its
-# device inventory; nothing serves from it yet. See docs/TOOLCHAIN.md.
+# The HIP backend for AMD GPUs, for `backends`' device inventory. The engine
+# on HIP is not this feature: it is this crate's source built as the package
+# `llmcuda-engine-hip`, with the HIP crate linked under the backend's name.
+# See docs/TOOLCHAIN.md.
 hip = ["dep:llmcuda-hip"]
 # The optional TensorRT backend and its benches; off by default. See
 # crates/llmcuda-trt for what it needs at build and run time.

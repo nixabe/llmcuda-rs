@@ -1,0 +1,54 @@
+[package]
+name = "llmcuda-server-hip"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "The llmcuda server's source built against the HIP engine: inkling2_loop served from AMD GPUs"
+
+# Like `llmcuda-engine-hip`, this package has no source of its own: its
+# binary is the `llmcuda` server's `main.rs`, compiled with the HIP engine
+# and backend linked under the names that source imports. A Cargo feature
+# cannot rename a dependency, which is why the HIP server is a package beside
+# `llmcuda-server` rather than a feature of it.
+[[bin]]
+name = "llmcuda-hip"
+path = "../llmcuda-server/src/main.rs"
+
+[features]
+# Named by the source and never on here: what the Qwen-family engine alone
+# has, which `llmcuda-engine-hip` does not build.
+qwen = []
+
+[dependencies]
+llmcuda-mcp.workspace = true
+# The server's backend-free library: the agent loop and the tool sandbox.
+llmcuda-server = { path = "../llmcuda-server", default-features = false }
+tokio-util = { version = "0.7", features = ["rt"] }
+tracing.workspace = true
+llmcuda-log.workspace = true
+llmcuda-model.workspace = true
+llmcuda-cache.workspace = true
+llmcuda-sched.workspace = true
+llmcuda-engine = { package = "llmcuda-engine-hip", path = "../llmcuda-engine-hip" }
+llmcuda-grammar.workspace = true
+minijinja = { version = "2", features = ["json", "preserve_order"] }
+llmcuda-cuda = { package = "llmcuda-hip", path = "../llmcuda-hip" }
+llmcuda-backend.workspace = true
+llmcuda-gguf.workspace = true
+llmcuda-kernels.workspace = true
+rustc-hash.workspace = true
+async-stream = "0.3"
+axum = "0.8"
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+clap.workspace = true
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync", "time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokenizers = "0.22"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

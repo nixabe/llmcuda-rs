@@ -1411,6 +1411,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "llmcuda-server-hip"
+version = "0.1.0"
+dependencies = [
+ "async-stream",
+ "axum",
+ "base64 0.22.1",
+ "clap",
+ "image",
+ "llmcuda-backend",
+ "llmcuda-cache",
+ "llmcuda-engine-hip",
+ "llmcuda-gguf",
+ "llmcuda-grammar",
+ "llmcuda-hip",
+ "llmcuda-kernels",
+ "llmcuda-log",
+ "llmcuda-mcp",
+ "llmcuda-model",
+ "llmcuda-sched",
+ "llmcuda-server",
+ "minijinja",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+ "tokenizers",
+ "tokio",
+ "tokio-util",
+ "tower",
+ "tracing",
+]
+
+[[package]]
 name = "llmcuda-trt"
 version = "0.1.0"
 dependencies = [

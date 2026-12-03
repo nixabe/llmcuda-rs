@@ -194,7 +194,9 @@ fn run() -> Result<()> {
     // The two-bit formats of the low-VRAM file, tile-major as the loader
     // leaves them: IQ2_S gate/up (1,312 bytes a tile's superblock, the last
     // 32 its sixteen binary16 scales) and Q2_0 down (288 bytes a tile's
-    // chunk, the last 32 its scales). Random codes, small finite scales.
+    // chunk, the last 32 its scales). Random codes, small finite scales,
+    // and the format's own codebook: which of its entries a kernel reads is
+    // part of what it costs.
     let small = 0x2C00u16.to_le_bytes();
     let mut gu = noise(experts * (2 * ff / 16) * (n / 256) * 1312, 4);
     for block in gu.as_chunks_mut::<1312>().0 {
@@ -209,13 +211,7 @@ fn run() -> Result<()> {
         }
     }
     let (d_gu, d_dn) = (Cuda::upload(&stream, &gu)?, Cuda::upload(&stream, &dn)?);
-    let codebook: Vec<u64> = noise(1024 * 8, 6)
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .map(|b| u64::from_le_bytes(*b) & 0x3f3f_3f3f_3f3f_3f3f)
-        .collect();
-    let d_grid = Cuda::upload(&stream, &codebook)?;
+    let d_grid = Cuda::upload(&stream, &llmcuda_kernels::iq2s_grid::IQ2S_GRID[..])?;
     let us = time(&ctx, &stream, |launch| {
         dg.gate_up(
             &stream,

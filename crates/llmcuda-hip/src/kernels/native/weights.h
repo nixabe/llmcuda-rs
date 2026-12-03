@@ -72,6 +72,50 @@ __device__ __forceinline__ wm_v8h hg_q2x8(unsigned two_bytes, _Float16 d) {
   return __builtin_bit_cast(wm_v8h, u) * d;
 }
 
+// Two sign-and-magnitude bytes (magnitude in bits 0..6, sign in bit 7) to
+// the binary16 of the two values: what IQ2_S's codebook bytes are once
+// their sign bits are merged in. A table for the reason `hg_q2_unit` is
+// one: converting eight int8 a lane is some twenty instructions, and a
+// codebook has three magnitudes, so the entries a model touches are a few
+// dozen of the 65,536.
+struct hg_sm_table {
+  unsigned v[65536];
+};
+constexpr unsigned hg_sm_half(unsigned b) {
+  const unsigned m = b & 127u;
+  if (m == 0u) return 0u;
+  unsigned e = 0;
+  while ((m >> (e + 1)) != 0u) ++e;
+  return ((b & 128u) << 8) | ((15u + e) << 10) | ((m << (10u - e)) & 0x3FFu);
+}
+constexpr hg_sm_table hg_sm_make() {
+  unsigned one[256] = {};
+  for (unsigned b = 0; b < 256; ++b) one[b] = hg_sm_half(b);
+  hg_sm_table t{};
+  for (unsigned i = 0; i < 65536; ++i) t.v[i] = one[i & 255u] | (one[i >> 8] << 16);
+  return t;
+}
+static const hg_sm_table hg_sm_pair = hg_sm_make();
+
+// Four sign bits to bit 7 of four bytes.
+__device__ __forceinline__ unsigned hg_signs4_bit7(unsigned s) {
+  return (((s & 15u) * 0x00204081u) & 0x01010101u) << 7;
+}
+
+// Eight IQ2_S weights: a codebook entry's eight magnitudes (1..127), their
+// eight sign bits, and the sub-block's step. Each product is rounded once,
+// as `wm_scale_i8` of the negated magnitudes rounds it.
+__device__ __forceinline__ wm_v8h hg_iq2s_x8(unsigned long long g, unsigned signs, _Float16 step) {
+  const unsigned lo = (unsigned)g | hg_signs4_bit7(signs);
+  const unsigned hi = (unsigned)(g >> 32) | hg_signs4_bit7(signs >> 4);
+  unsigned u[4];
+  u[0] = hg_sm_pair.v[lo & 0xFFFFu];
+  u[1] = hg_sm_pair.v[lo >> 16];
+  u[2] = hg_sm_pair.v[hi & 0xFFFFu];
+  u[3] = hg_sm_pair.v[hi >> 16];
+  return __builtin_bit_cast(wm_v8h, u) * step;
+}
+
 __device__ __forceinline__ wm_v8i8 hg_i8x8(unsigned lo, unsigned hi) {
   const unsigned long long both = (unsigned long long)lo | ((unsigned long long)hi << 32);
   return __builtin_bit_cast(wm_v8i8, both);
@@ -306,11 +350,8 @@ __device__ __forceinline__ void hg_unpack32(
       // the format's two roundings.
       const unsigned short step = __llmcuda_f2h(scale * (float)(2u * (meta & 15u) + 1u));
       for (int half = 0; half < 2; ++half) {
-        const unsigned long long gg = g[sb * 2 + half];
-        const unsigned signs = vv >> (16 + 8 * half);
-        const wm_v8i8 q = hg_i8x8(hg_neg4((unsigned)gg, hg_signs4(signs)),
-                                  hg_neg4((unsigned)(gg >> 32), hg_signs4(signs >> 4)));
-        out[sb * 2 + half] = wm_scale_i8(q, step);
+        out[sb * 2 + half] = hg_iq2s_x8(g[sb * 2 + half], vv >> (16 + 8 * half),
+                                        __builtin_bit_cast(_Float16, step));
       }
     }
     return;

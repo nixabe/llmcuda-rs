@@ -173,7 +173,7 @@ fn run(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn main() {
+pub fn main() {
     let args = llmcuda_log::init_from_args();
     if let Err(e) = run(&args) {
         error!("{e}");

@@ -49,3 +49,18 @@ parking_lot.workspace = true
 rustc-hash.workspace = true
 half.workspace = true
 smallvec = "1"
+
+# The engine's inkling2_loop benches, built against this backend. Each is a
+# few lines here that name the crates the engine's own file imports.
+
+[[bin]]
+name = "bench_inkling"
+path = "bin/bench_inkling.rs"
+
+[[bin]]
+name = "bench_inkling_attn"
+path = "bin/bench_inkling_attn.rs"
+
+[[bin]]
+name = "bench_inkling_dg"
+path = "bin/bench_inkling_dg.rs"

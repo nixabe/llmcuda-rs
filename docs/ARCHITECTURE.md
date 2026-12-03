@@ -89,7 +89,7 @@ llmcuda-backend ─┬> llmcuda-cuda ──────────────�
 | `llmcuda-kernels` | CPU reference kernels, differential harness | CUDA |
 | `llmcuda-backend` | The device contract: device, stream, allocation, kernel launch, graph capture, library GEMM; conformance checks | Any driver |
 | `llmcuda-cuda` | Driver API, NVRTC, graphs, capability gate; the contract's CUDA implementation | Layers and experts |
-| `llmcuda-hip` | HIP runtime, comgr compilation, the kernel dialect header; the contract's HIP implementation | Layers and experts — and, so far, kernels |
+| `llmcuda-hip` | HIP runtime, comgr compilation, the kernel dialect header; the contract's HIP implementation; the `inkling2_loop` kernel sets | Layers and experts |
 | `llmcuda-engine` | Worker lifecycle, router, orchestration | HTTP |
 | `llmcuda-server` | HTTP surface, admission queue | Everything below the engine |
 | `llmcuda-log` | `tracing` setup, `--log-level` parsing, output format | Every other crate |
@@ -107,12 +107,19 @@ A second implementation, `llmcuda-hip`'s `Hip`, answers the same contract
 with AMD's HIP runtime and runs the same conformance checks. Which backends a
 build holds is a feature each of `llmcuda-engine` and `llmcuda-server` —
 `cuda`, on by default, and `hip` — and the two are independent: either, both
-or neither. They are not yet alternatives. The kernel sets and the engine
-call the contract on `Cuda` by name, so `cuda` is the feature that gates the
-engine itself and `hip` adds a backend nothing serves from;
+or neither. The `hip` feature adds the backend's device inventory only:
 `llmcuda_engine::backends`, which lists every compiled-in backend's devices,
-is the only engine code written against `B: Backend`. What closing that gap
-takes is in [TOOLCHAIN.md](TOOLCHAIN.md#hip-the-amd-backend).
+is the engine code written against `B: Backend`.
+
+The engine itself reaches a second backend another way. Its kernel sets and
+orchestration name the backend's types, so `llmcuda-hip` supplies types of
+the same names (`llmcuda_hip::dev`) and compiles the CUDA crate's launcher
+files against them, with its own kernels behind them; and
+`llmcuda-engine-hip` and `llmcuda-server-hip` are the engine's and the
+server's source built with that crate linked in the CUDA crate's place. A
+feature cannot do this — it cannot rename a dependency — which is why they
+are packages. Only `inkling2_loop` is served that way; what is and is not
+there is in [TOOLCHAIN.md](TOOLCHAIN.md#hip-the-amd-backend).
 
 Four things still talk to the driver directly, each because it is about the
 driver rather than through it: the toolchain spike (`llmcuda-cuda::spike`),

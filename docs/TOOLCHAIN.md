@@ -162,11 +162,12 @@ non-zero; the test skips with a printed message.
 
 ## HIP: the AMD backend
 
-`llmcuda-hip` answers the backend contract with AMD's HIP runtime, behind the
-`hip` feature of `llmcuda-engine` and `llmcuda-server`. **It is a bring-up.**
-The contract and its conformance checks pass on one card; no kernel set has
-been ported, and nothing serves a model from it. Everything above this
-section is about CUDA and is unchanged by it.
+`llmcuda-hip` answers the backend contract with AMD's HIP runtime. **One
+model is served from it, on one card:** `inkling2_loop` (Inkling 2 Mini) on a
+Radeon RX 9070, text only and without a drafter. The Qwen architectures, the
+vision towers and the DSpark/DFlash drafters have no kernels here. Nothing
+on it has been tuned or benchmarked. Everything above this section is about
+CUDA and is unchanged by it.
 
 ### What it needs
 
@@ -226,29 +227,67 @@ the slice by the time it returns; a capture that recorded nothing yields a
 graph with no nodes rather than none; and the default stream refuses capture
 with an error.
 
-### What running the engine here takes
+### How the engine is built for it
 
-None of this is done, and the order is not settled.
+Three mechanisms, each chosen so that CUDA's source is the source:
 
-- **The kernel sets name `Cuda`.** They and the engine call the contract, but
-  on one concrete type. Serving from a second backend means making them
-  generic over `B: Backend` or giving the second backend its own; the
-  engine's `backends` module is the only code generic today.
-- **The kernels are not portable by recompiling.** They use inline PTX
-  (about seventy `asm` blocks), tensor-core `mma` and `__half` conversions,
-  none of which the dialect header can supply. Whether this architecture has
-  a counterpart to the tensor-core paths is an open question, not a finding.
-- **No library GEMM.** rocBLAS and hipBLASLt ship with the SDK, not the
-  driver, so `Hip` has no `Gemm` impl and the paths that call cuBLASLt have
-  nothing to call.
-- **The target model does not fit this card.** `Qwen3.6-35B-A3B` at the
-  target file's quantization is 29.6 GiB of weights
-  (`cargo run -p llmcuda-model --example budget`) against 16 GiB. What is
-  served on a 16 GiB card is a decision that precedes any kernel work.
+- **Launchers are compiled twice.** A kernel set's launcher — argument list,
+  grid, shape checks — imports its backend and handle types from
+  `crate::dev`. In `llmcuda-cuda` that module re-exports the CUDA types; in
+  `llmcuda-hip` it aliases the same names to HIP's, and the launcher files
+  are included by path. What a launcher *loads* is each backend's own.
+- **Kernels are this backend's.** The engine's Rust device kernels, which
+  CUDA launches from precompiled PTX, are C++ renderings here
+  (`src/kernels/ported/`), statement for statement and compiled with
+  contraction off so a fused multiply-add happens only where the Rust says
+  `mul_add`. The tensor-core kernels have counterparts written on the wave
+  matrix multiply (`src/kernels/native/`, `wmma.h` for the measured operand
+  layout): the fp16 GEMM, the decode GEMM and Inkling's attention. A set
+  with no counterpart compiles to an `#error` that says so.
+- **The engine and server are packages, not features.** Serving from another
+  backend means linking another engine under the names the source imports,
+  and a Cargo feature cannot rename a dependency. `llmcuda-engine-hip` and
+  `llmcuda-server-hip` have no source: they are `llmcuda-engine`'s and
+  `llmcuda-server`'s, built with `llmcuda-hip` linked in the CUDA crate's
+  place and without the `qwen` and `inkling-vision` features. The `hip`
+  *feature* of the CUDA engine and server is only the device inventory.
+
+### What was run on the model
+
+`Inkling-2-Mini-LV-IQ2_S.gguf` (10.44 GB; the low-VRAM recipe of
+`tools/requant/inkling_low_vram.py`), on the machine above.
+
+| | |
+| --- | --- |
+| Kernel differentials | The engine's own test files for the layer ops, fp16 GEMM, low-bit expert GEMMs, Inkling attention and decode glue pass on the card |
+| Forward against the CPU reference | All 48 layer applications, the final state and the logits within the floors the CUDA device is held to; same argmax (`inkling_device_reference`) |
+| Serving | `llmcuda-hip -s 1 -c 200704 --cache-type-k q8_0 --cache-type-v q8_0 --host-embeddings --prefill-chunk 256` loads and answers; a 185,060-token prompt was prefilled and a fact from its first line recalled |
+| Determinism | Greedy output identical across repeats, across a resumed prefix, and between prefill chunks of 256 and 96, on three prompts |
+| Memory | 13.65 GiB budgeted of 15.92 GiB at 200,704 positions; 13.2–13.5 GiB dedicated in use, by the OS counter, during the runs above |
+
+What that does not cover: the llama.cpp comparison (`inkling_forward`,
+`inkling_serve` skip here, there being no capture for this file), so the
+bit-exact chunking and prefix-resume assertions in them have not run on
+HIP; more than one slot; and any timing. The native kernels are first
+versions — direct global loads in the GEMMs, values gathered an element at
+a time in attention, a planner tuned for 72 SMs — and which bound each is
+under on `gfx1201` is unmeasured.
+
+### What is not here
+
+- **The drafter.** `--spec-type spec-dflash` needs the DSpark glue kernels
+  and the Qwen-family attention kernel set; neither is ported, so decode is
+  one token a step.
+- **Image input.** The vision tower's kernels and the library GEMM they
+  use: rocBLAS and hipBLASLt ship with the SDK, not the driver, so `Hip`
+  has no `Gemm` impl.
+- **The Qwen architectures.** Gated DeltaNet, the MoE dispatch and the int8
+  GEMMs are not ported, and `Qwen3.6-35B-A3B` at the target file's
+  quantization is 29.6 GiB of weights against this card's 16.
+  `llmcuda-hip` refuses any model that is not `inkling2_loop` at preflight.
 - **Every bound has to be re-established.** The WHY and WHY NOT lists in
-  [BENCHMARKS.md](BENCHMARKS.md) were measured on sm_75. Which bound a
-  kernel is under on `gfx1201` — and so which of those entries carry over —
-  is unmeasured for every one of them.
+  [BENCHMARKS.md](BENCHMARKS.md) were measured on sm_75. Which of those
+  entries carry over to `gfx1201` is unmeasured for every one of them.
 
 ### What this does not settle
 
@@ -267,9 +306,11 @@ None of this is done, and the order is not settled.
 ### Reproducing
 
 ```sh
-cargo test --release -p llmcuda-hip                                  # conformance and dialect, on device 0
+cargo test --release -p llmcuda-hip                                  # conformance, dialect and kernel differentials, on device 0
 cargo run --release -p llmcuda-hip --bin hip_probe                   # inventory and the streaming ceiling
 cargo run --release -p llmcuda-engine --bin backends --features hip  # every backend in the build, through the contract
+cargo build --release -p llmcuda-server-hip                          # the server: target/release/llmcuda-hip
+LLMCUDA_INKLING_MODEL=<file> cargo test --release -p llmcuda-engine-hip --test inkling_device_reference
 ```
 
 On a host with no HIP runtime the tests skip with a printed message and

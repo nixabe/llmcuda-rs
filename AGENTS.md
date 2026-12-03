@@ -123,9 +123,11 @@ it runs.
 | `llmcuda-grammar` | Tool-call grammar, vocabulary mask for constrained decoding | — |
 | `llmcuda-backend` | The device backend contract (device, stream, alloc, kernel launch, graph capture, library GEMM) and its conformance checks | — |
 | `llmcuda-cuda` | Driver API, streams, graphs, device probe; the CUDA implementation of the backend contract | `llmcuda-backend` |
-| `llmcuda-hip` | HIP runtime, comgr compilation, kernel dialect header; the HIP implementation of the backend contract | `llmcuda-backend` |
+| `llmcuda-hip` | HIP runtime, comgr compilation, kernel dialect header; the HIP implementation of the backend contract, and the `inkling2_loop` kernel sets on it | `llmcuda-backend` |
 | `llmcuda-engine` | Worker, cache-aware router, orchestration | all of the above |
+| `llmcuda-engine-hip` | No source: `llmcuda-engine`'s, built against `llmcuda-hip` | as the engine, `llmcuda-hip` for `llmcuda-cuda` |
 | `llmcuda-server` | HTTP surface, admission queue | `llmcuda-engine` |
+| `llmcuda-server-hip` | No source: `llmcuda-server`'s `main.rs`, built against `llmcuda-engine-hip`; the `llmcuda-hip` binary | `llmcuda-engine-hip`, `llmcuda-server` (library) |
 | `llmcuda-log` | `tracing` setup, `--log-level`, output format | — |
 
 Dependencies point one way only. If you need `llmcuda-cache` to know something
@@ -140,14 +142,26 @@ by default, and `hip`. They are independent — either, both or neither.
 - **`cuda` is the engine.** The kernel sets and the engine call the contract
   on `Cuda` by name, so the feature gates all of it. Nothing about the RTX
   8000 target changes.
-- **`hip` is a bring-up.** `llmcuda-hip` passes the contract's conformance on
-  one Radeon RX 9070 and holds no kernels; nothing serves from it. Its status,
-  what was measured, and what a port takes are in
-  [docs/TOOLCHAIN.md](docs/TOOLCHAIN.md#hip-the-amd-backend). Do not describe
-  the engine as running on AMD hardware. A change that helps HIP at CUDA's
-  expense is a regression.
+- **`hip` is the device inventory, not an engine.** A feature cannot rename
+  a dependency, so the engine on HIP is two packages with no source of their
+  own, `llmcuda-engine-hip` and `llmcuda-server-hip`, which compile the
+  engine's and the server's source with `llmcuda-hip` linked under the CUDA
+  crate's name. They are outside `default-members`: build them with `-p` or
+  `--workspace`.
+- **What runs on HIP is narrow, and say so exactly.** `inkling2_loop`, text
+  only, no drafter, on one Radeon RX 9070, untuned and unbenchmarked. No
+  Qwen architecture runs there. Status and what was verified are in
+  [docs/TOOLCHAIN.md](docs/TOOLCHAIN.md#hip-the-amd-backend). A change that
+  helps HIP at CUDA's expense is a regression.
+- **A launcher under `llmcuda-cuda/src/kernels` may be compiled twice.** The
+  ones `llmcuda-hip` includes by path take their backend and handle types
+  from `crate::dev` and their source through `crate::dev::source`. Keep it
+  that way when editing one, and build `-p llmcuda-hip` after: a CUDA-only
+  type in such a file breaks the other backend silently. The engine's
+  source is likewise built without the `qwen` and `inkling-vision` features
+  by `llmcuda-engine-hip`.
 - **A change to either manifest, or to what the engine's `lib.rs` exports,
-  must be clean under all four combinations**, not just the default — the
+  must be clean under all four combinations and in the HIP packages**, not just the default — the
   gating is attributes and `required-features`, and it rots silently:
 
   ```
@@ -155,6 +169,7 @@ by default, and `hip`. They are independent — either, both or neither.
   cargo clippy -p llmcuda-engine -p llmcuda-server --all-targets --features hip
   cargo clippy -p llmcuda-engine -p llmcuda-server --all-targets --no-default-features --features hip
   cargo clippy -p llmcuda-engine -p llmcuda-server --all-targets --no-default-features
+  cargo clippy -p llmcuda-engine-hip -p llmcuda-server-hip --all-targets
   ```
 
   A new engine integration test starts with `#![cfg(feature = "cuda")]`; a

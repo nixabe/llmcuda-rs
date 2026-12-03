@@ -92,13 +92,17 @@ docker compose up --build                               # container: models moun
 
 Device backends are features of `llmcuda-engine` and `llmcuda-server`:
 `cuda`, on by default, and `hip` for AMD GPUs. They are independent, so
-`--features hip` builds both. **`hip` is a bring-up** — the backend passes
-its conformance checks on a Radeon RX 9070, and no model is served from it;
+`--features hip` builds both. That feature is HIP's device inventory. The
+engine on HIP is a package of its own, `llmcuda-server-hip`, which builds
+the same server source against the HIP backend as `llmcuda-hip`. **It
+serves one model on one card** — `inkling2_loop` (Inkling 2 Mini) on a
+Radeon RX 9070, text only, no drafter, untuned — and no Qwen architecture;
 see [docs/TOOLCHAIN.md](docs/TOOLCHAIN.md#hip-the-amd-backend).
 
 ```sh
 cargo run --release -p llmcuda-engine --bin backends --features hip   # every backend in the build and its devices
 cargo run --release -p llmcuda-hip --bin hip_probe                    # HIP inventory and the card's measured streaming rate
+cargo run --release -p llmcuda-server-hip -- --model path/to/inkling.gguf   # the server on HIP
 ```
 
 The workspace builds and tests without a GPU; that is what CI runs. Tests

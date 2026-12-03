@@ -22,8 +22,9 @@ cargo run -p llmcuda-cuda --bin probe
 
 The HIP backend for AMD GPUs (`llmcuda-hip`, the `hip` feature) is found the
 same way — by loading the display driver's `amdhip64` and `amd_comgr` at
-runtime, with no SDK — and has its own probe. It is a bring-up that serves
-nothing yet; `docs/TOOLCHAIN.md` has its status.
+runtime, with no SDK — and has its own probe. One model is served from it,
+on one card, by a server built as its own package (`-p llmcuda-server-hip`);
+`docs/TOOLCHAIN.md` has its status and what was verified.
 
 ```sh
 cargo run -p llmcuda-hip --bin hip_probe

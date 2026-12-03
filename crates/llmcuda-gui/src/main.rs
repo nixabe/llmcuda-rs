@@ -23,15 +23,16 @@ mod icon;
 mod models;
 mod monitor;
 mod schema;
+mod scrollbar;
 mod settings;
 mod text_input;
 mod theme;
+mod title_bar;
 mod tray;
 mod widgets;
 
 use gpui::{
-    App, AppContext, Bounds, Entity, Global, TitlebarOptions, WindowBounds, WindowHandle,
-    WindowOptions, px, size,
+    App, AppContext, Bounds, Entity, Global, WindowBounds, WindowHandle, WindowOptions, px, size,
 };
 use gpui_platform::application;
 
@@ -58,6 +59,8 @@ fn main() {
         cx.bind_keys(console::key_bindings());
 
         let settings = Settings::load();
+        theme::init(cx);
+        theme::set_dark(settings.dark_theme);
         let engine = cx.new(Engine::new);
         let monitor = cx.new(Monitor::new);
         let workspace = cx.new(|cx| Workspace::new(settings, engine, monitor, cx));
@@ -134,10 +137,9 @@ fn show_window(cx: &mut App) {
         .open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("llmcuda".into()),
-                    ..Default::default()
-                }),
+                titlebar: Some(title_bar::options()),
+                // The title bar's controls need about this much.
+                window_min_size: Some(size(px(1080.), px(600.))),
                 app_id: Some("llmcuda-gui".into()),
                 ..Default::default()
             },

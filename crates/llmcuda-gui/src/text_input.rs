@@ -595,7 +595,7 @@ impl Element for TextElement {
         let style = window.text_style();
 
         let (display_text, text_color) = if input.content.is_empty() {
-            (input.placeholder.clone(), theme::faint().into())
+            (input.placeholder.clone(), theme::ink_faint().into())
         } else {
             (input.display_text(), style.color)
         };
@@ -666,7 +666,7 @@ impl Element for TextElement {
                         point(left + cursor_x, bounds.top()),
                         size(px(1.5), bounds.bottom() - bounds.top()),
                     ),
-                    theme::accent(),
+                    theme::ink(),
                 )),
             )
         } else {
@@ -763,20 +763,25 @@ impl Render for TextInput {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .h(px(28.))
-            .px_2()
+            .h(px(theme::CONTROL_HEIGHT))
+            .px_3()
             .items_center()
             .overflow_hidden()
-            .rounded_md()
+            .w_full()
+            .rounded(px(theme::CONTROL_RADIUS))
             .border_1()
             .border_color(if focused {
                 theme::accent()
             } else {
-                theme::border()
+                theme::hairline()
             })
-            .bg(theme::input_bg())
-            .text_sm()
-            .text_color(theme::text())
+            .when(!focused, |input| {
+                input.hover(|style| style.border_color(theme::hairline_strong()))
+            })
+            .bg(theme::sunken())
+            .font_family(theme::mono())
+            .text_size(px(theme::TEXT_SM))
+            .text_color(theme::ink_body())
             .child(TextElement { input: cx.entity() })
     }
 }

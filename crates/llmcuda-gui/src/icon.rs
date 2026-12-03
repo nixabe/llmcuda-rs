@@ -1,9 +1,10 @@
 //! The llmcuda mark, drawn in code rather than shipped as an image: a
 //! rounded blue tile with a lighter stem and bar across it.
 //!
-//! One drawing serves the tray icon and the `.exe`'s icon (`build.rs`
-//! includes this file and writes an `.ico` from it, which the window and
-//! the taskbar show).
+//! One drawing serves three places: the tray icon, the `.exe`'s icon
+//! (`build.rs` includes this file and writes an `.ico` from it, which the
+//! window and the taskbar show), and the mark in the title bar, which
+//! draws the same shapes from [`TILE`], [`STEM`] and [`BAR`].
 
 /// The tile's colour and the glyph's, as RGB.
 pub const BLUE: [u8; 3] = [0x4a, 0x82, 0xe6];

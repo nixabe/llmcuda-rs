@@ -11,56 +11,195 @@ use clap::builder::ArgAction;
 use llmcuda_server::cli::Args;
 use std::path::PathBuf;
 
-/// Where a field sits on the launch page.
+/// Where a field sits on the launch page. The first four are shown open;
+/// the rest are behind "Advanced settings".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Section {
     Model,
-    Vision,
     Speculative,
     Server,
-    Memory,
     Generation,
+    Memory,
+    Drafting,
+    Templates,
+    Integrations,
     Other,
 }
 
 impl Section {
-    pub const ALL: [Section; 7] = [
+    /// Shown open, in this order.
+    pub const ESSENTIAL: [Section; 4] = [
         Section::Model,
-        Section::Vision,
         Section::Speculative,
         Section::Server,
-        Section::Memory,
         Section::Generation,
+    ];
+    /// Behind "Advanced settings", in this order.
+    pub const ADVANCED: [Section; 5] = [
+        Section::Memory,
+        Section::Drafting,
+        Section::Templates,
+        Section::Integrations,
         Section::Other,
     ];
 
     pub fn title(self) -> &'static str {
         match self {
             Section::Model => "Model",
-            Section::Vision => "Vision",
             Section::Speculative => "Speculative decoding",
             Section::Server => "Server",
-            Section::Memory => "Context, cache and scheduling",
             Section::Generation => "Generation defaults",
+            Section::Memory => "Memory and scheduling",
+            Section::Drafting => "Drafter tuning",
+            Section::Templates => "Prompt templates",
+            Section::Integrations => "Integrations",
             Section::Other => "Other",
         }
     }
 
-    fn of(id: &str) -> Section {
-        match id {
-            "model" | "alias" | "host_embeddings" | "decision_max_tokens" => Section::Model,
-            "mmproj" | "image_max_tokens" => Section::Vision,
-            "host" | "port" | "api_key" | "mcp_servers_config" => Section::Server,
-            "token_budget" | "slots_per_worker" | "total_context" | "prefill_chunk"
-            | "prefill_slice" | "cache_ram" | "cache_type_k" | "cache_type_v" | "watermark" => {
-                Section::Memory
+    pub fn description(self) -> &'static str {
+        match self {
+            Section::Model => {
+                "The weights to serve, an optional vision projector, and the context they get: \
+                 the total is shared by every slot, and the K/V cache types decide how many \
+                 bytes each position costs."
             }
-            "max_tokens" | "no_reasoning" | "jinja" | "no_jinja" | "temperature" | "top_p"
-            | "min_p" | "top_k" => Section::Generation,
-            _ if id.starts_with("spec_") || id == "ctx_size_draft" => Section::Speculative,
-            _ => Section::Other,
+            Section::Speculative => {
+                "A decoder that drafts tokens for the model to check. It changes how fast \
+                 tokens come, never which tokens."
+            }
+            Section::Server => "Where the HTTP API listens, and who may call it.",
+            Section::Generation => {
+                "Applied to requests that do not set their own. Requests that set a value \
+                 keep it."
+            }
+            Section::Memory => {
+                "Host RAM for the prefix cache, and how prefill is cut into steps. The \
+                 defaults are sized from the machine at startup."
+            }
+            Section::Drafting => "Finer settings of the chosen decoder.",
+            Section::Templates => "How chat messages become a prompt.",
+            Section::Integrations => "Endpoints beyond chat completions.",
+            Section::Other => "Flags the GUI has not placed yet, as the server defines them.",
         }
     }
+
+    pub fn advanced(self) -> bool {
+        Section::ADVANCED.contains(&self)
+    }
+
+    /// The section a field belongs to, and its place there: listed fields
+    /// in the order listed, the rest after them in declaration order.
+    fn place(id: &str) -> (Section, usize) {
+        const PLACED: &[(Section, &[&str])] = &[
+            (
+                Section::Model,
+                &[
+                    "model",
+                    "mmproj",
+                    "alias",
+                    "total_context",
+                    "slots_per_worker",
+                    "cache_type_k",
+                    "cache_type_v",
+                    "host_embeddings",
+                ],
+            ),
+            (
+                Section::Speculative,
+                &[
+                    "spec_type",
+                    "spec_dflash",
+                    "ctx_size_draft",
+                    "spec_draft_n_max",
+                ],
+            ),
+            (Section::Server, &["host", "port", "api_key"]),
+            (
+                Section::Generation,
+                &[
+                    "max_tokens",
+                    "temperature",
+                    "top_p",
+                    "top_k",
+                    "min_p",
+                    "no_reasoning",
+                ],
+            ),
+            (
+                Section::Memory,
+                &[
+                    "cache_ram",
+                    "token_budget",
+                    "prefill_chunk",
+                    "prefill_slice",
+                    "watermark",
+                    "image_max_tokens",
+                    "decision_max_tokens",
+                ],
+            ),
+            (Section::Templates, &["jinja", "no_jinja"]),
+            (Section::Integrations, &["mcp_servers_config"]),
+        ];
+        for (section, ids) in PLACED {
+            if let Some(rank) = ids.iter().position(|placed| *placed == id) {
+                return (*section, rank);
+            }
+        }
+        if id.starts_with("spec_") {
+            (Section::Drafting, usize::MAX)
+        } else {
+            (Section::Other, usize::MAX)
+        }
+    }
+}
+
+/// What a field is called on the page, above its flag.
+fn label(id: &str, long: &str) -> String {
+    let known = match id {
+        "model" => "Model file",
+        "mmproj" => "Vision projector",
+        "alias" => "Served model name",
+        "total_context" => "Context size",
+        "slots_per_worker" => "Slots per worker",
+        "cache_type_k" => "K cache type",
+        "cache_type_v" => "V cache type",
+        "host_embeddings" => "Embeddings in host memory",
+        "spec_type" => "Decoder",
+        "spec_dflash" => "Drafter file",
+        "ctx_size_draft" => "Drafter context",
+        "spec_draft_n_max" => "Draft tokens per step",
+        "host" => "Listen address",
+        "port" => "Port",
+        "api_key" => "API key",
+        "max_tokens" => "Max output tokens",
+        "temperature" => "Temperature",
+        "top_p" => "Top-p",
+        "top_k" => "Top-k",
+        "min_p" => "Min-p",
+        "no_reasoning" => "Answer without reasoning",
+        "cache_ram" => "Prefix cache RAM",
+        "token_budget" => "Token budget per step",
+        "prefill_chunk" => "Prefill chunk",
+        "prefill_slice" => "Prefill slice",
+        "watermark" => "Admission headroom",
+        "image_max_tokens" => "Tokens per image",
+        "decision_max_tokens" => "Decision prompt length",
+        "jinja" => "Model's chat template",
+        "no_jinja" => "Built-in ChatML",
+        "mcp_servers_config" => "MCP servers",
+        _ => "",
+    };
+    if !known.is_empty() {
+        return known.to_owned();
+    }
+    // `spec-ngram-min` reads "Ngram min".
+    let words = long.strip_prefix("spec-").unwrap_or(long).replace('-', " ");
+    let mut chars = words.chars();
+    chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -79,6 +218,8 @@ pub struct Field {
     pub id: String,
     /// The long flag without its dashes.
     pub long: String,
+    /// What the page calls it.
+    pub label: String,
     pub help: String,
     pub default: Option<String>,
     pub env: Option<String>,
@@ -87,6 +228,8 @@ pub struct Field {
     pub secret: bool,
     pub kind: Kind,
     pub section: Section,
+    /// Its place within the section.
+    rank: usize,
 }
 
 impl Field {
@@ -124,10 +267,18 @@ impl Field {
     }
 }
 
-/// Every field of the server's command line, in declaration order.
+/// Every field of the server's command line, in page order: by section,
+/// then by place in it, then as declared.
 pub fn fields() -> Vec<Field> {
     let command = Args::command();
-    command
+    let order = |section: Section| {
+        Section::ESSENTIAL
+            .iter()
+            .chain(Section::ADVANCED.iter())
+            .position(|s| *s == section)
+            .unwrap_or(usize::MAX)
+    };
+    let mut fields: Vec<Field> = command
         .get_arguments()
         .filter(|arg| !matches!(arg.get_action(), ArgAction::Help | ArgAction::Version))
         .filter(|arg| !arg.is_hide_set())
@@ -162,8 +313,11 @@ pub fn fields() -> Vec<Field> {
                     Kind::Choice(choices)
                 }
             };
+            let (section, rank) = Section::place(&id);
             Some(Field {
-                section: Section::of(&id),
+                section,
+                rank,
+                label: label(&id, &long),
                 env: arg
                     .get_env()
                     .map(|name| name.to_string_lossy().into_owned()),
@@ -175,7 +329,10 @@ pub fn fields() -> Vec<Field> {
                 kind,
             })
         })
-        .collect()
+        .collect();
+    // Stable: fields a section does not list keep their declaration order.
+    fields.sort_by_key(|field| (order(field.section), field.rank));
+    fields
 }
 
 /// The `--log-level` values. The flag is stripped by `llmcuda_log` before
@@ -255,13 +412,55 @@ mod tests {
         assert!(!get("spec_ngram_min").applies("ngram-simple"));
         assert!(get("port").applies("none"));
         // Every speculative field but the type itself is tied to a type.
-        for field in fields.iter().filter(|f| f.section == Section::Speculative) {
+        for field in fields
+            .iter()
+            .filter(|f| matches!(f.section, Section::Speculative | Section::Drafting))
+        {
             assert!(
                 field.id == "spec_type" || field.spec_types().is_some(),
                 "{} is not tied to a spec type",
                 field.id
             );
         }
+    }
+
+    #[test]
+    fn general_settings_sit_with_the_model_and_tuning_is_advanced() {
+        let fields = fields();
+        let get = |id: &str| fields.iter().find(|f| f.id == id).unwrap();
+        for id in [
+            "model",
+            "mmproj",
+            "total_context",
+            "slots_per_worker",
+            "cache_type_k",
+        ] {
+            assert_eq!(get(id).section, Section::Model, "{id}");
+        }
+        for id in ["cache_ram", "prefill_chunk", "token_budget", "watermark"] {
+            assert!(get(id).section.advanced(), "{id}");
+        }
+        assert!(get("spec_ngram_min").section.advanced());
+        assert!(!get("spec_dflash").section.advanced());
+        assert_eq!(get("total_context").label, "Context size");
+        assert_eq!(get("spec_ngram_min").label, "Ngram min");
+        // The model section opens with the model, in the listed order.
+        let model: Vec<&str> = fields
+            .iter()
+            .filter(|f| f.section == Section::Model)
+            .map(|f| f.id.as_str())
+            .collect();
+        assert_eq!(&model[..4], ["model", "mmproj", "alias", "total_context"]);
+        // Nothing is left in "Other" today; a new flag would land there.
+        assert!(
+            fields.iter().all(|f| f.section != Section::Other),
+            "{:?}",
+            fields
+                .iter()
+                .filter(|f| f.section == Section::Other)
+                .map(|f| &f.id)
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]

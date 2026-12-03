@@ -22,6 +22,7 @@ use std::collections::VecDeque;
 use std::ops::Range;
 
 use crate::engine::{Engine, Level, LogLine};
+use crate::scrollbar;
 use crate::theme;
 use crate::widgets::{self, Tone};
 
@@ -61,6 +62,7 @@ struct Spot {
 pub struct Console {
     engine: Entity<Engine>,
     scroll: UniformListScrollHandle,
+    drag: scrollbar::Drag,
     /// Keep the newest line in view.
     pub follow: bool,
     /// Lines ever printed when the view last scrolled, to scroll only on news.
@@ -79,6 +81,7 @@ impl Console {
         Self {
             engine,
             scroll: UniformListScrollHandle::new(),
+            drag: scrollbar::Drag::default(),
             follow,
             seen: 0,
             anchor: None,
@@ -294,11 +297,11 @@ impl Render for Console {
                         let line = engine.lines().get(index)?;
                         let number = evicted + index;
                         let color = match line.level {
-                            Level::Info => theme::text(),
-                            Level::Debug => theme::muted(),
+                            Level::Info => theme::ink_body(),
+                            Level::Debug => theme::ink_muted(),
                             Level::Warn => theme::amber(),
                             Level::Error => theme::red(),
-                            Level::Gui => theme::accent(),
+                            Level::Gui => theme::link(),
                         };
                         let selected = selection.and_then(|(start, end)| {
                             if number < start.line || number > end.line {
@@ -323,14 +326,14 @@ impl Render for Console {
                         Some(
                             div()
                                 .flex()
-                                .gap_3()
-                                .px_3()
+                                .gap_4()
+                                .px(px(20.))
                                 .h(px(ROW_HEIGHT))
                                 .child(
                                     div()
                                         .w(px(52.))
                                         .flex_none()
-                                        .text_color(theme::faint())
+                                        .text_color(theme::ink_faint())
                                         .child(format!("{:>6}", number + 1)),
                                 )
                                 .child(LineText {
@@ -348,9 +351,18 @@ impl Render for Console {
             }),
         )
         .track_scroll(&self.scroll)
-        .flex_1()
+        .size_full()
         .font_family(theme::mono())
-        .text_xs();
+        .text_size(px(theme::TEXT_XS));
+        let list = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .child(list)
+            .child(scrollbar::overlay(
+                &self.scroll.0.borrow().base_handle,
+                &self.drag,
+            ));
 
         div()
             .key_context(CONTEXT)
@@ -363,27 +375,37 @@ impl Render for Console {
             .child(
                 div()
                     .flex()
+                    .flex_none()
                     .items_center()
-                    .gap_3()
-                    .px_4()
-                    .py_2()
+                    .gap_4()
+                    .px(px(20.))
+                    .py(px(12.))
                     .border_b_1()
-                    .border_color(theme::border())
+                    .border_color(theme::hairline_soft())
                     .child(
-                        widgets::checkbox("follow", self.follow, "Follow output").on_click(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(widgets::title("Server output"))
+                            .child(
+                                div()
+                                    .text_size(px(theme::TEXT_SM))
+                                    .text_color(theme::ink_muted())
+                                    .child(format!(
+                                        "{count} {}",
+                                        if count == 1 { "line" } else { "lines" }
+                                    )),
+                            ),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        widgets::toggle("follow", self.follow, "Follow output").on_click(
                             cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.follow = !this.follow;
                                 this.seen = 0;
                                 cx.notify();
                             }),
                         ),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme::muted())
-                            .child(format!("{count} lines")),
                     )
                     .child(
                         widgets::button(
@@ -417,13 +439,14 @@ impl Render for Console {
                     .flex()
                     .flex_col()
                     .py_2()
-                    .bg(theme::input_bg())
+                    .bg(theme::sunken())
                     .when(count == 0, |area| {
                         area.child(
                             div()
-                                .p_4()
-                                .text_sm()
-                                .text_color(theme::faint())
+                                .px(px(20.))
+                                .py_4()
+                                .text_size(px(theme::TEXT_SM))
+                                .text_color(theme::ink_muted())
                                 .child("The server's output appears here once it starts."),
                         )
                     })

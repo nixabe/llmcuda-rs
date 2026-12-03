@@ -53,6 +53,8 @@ pub struct Settings {
     pub close_to_tray: bool,
     /// Keep the console scrolled to its newest line.
     pub follow_console: bool,
+    /// The black palette rather than the white one.
+    pub dark_theme: bool,
 }
 
 impl Default for Settings {
@@ -67,6 +69,7 @@ impl Default for Settings {
             log_level: "info".to_owned(),
             close_to_tray: true,
             follow_console: true,
+            dark_theme: true,
         }
     }
 }

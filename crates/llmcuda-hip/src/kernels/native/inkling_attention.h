@@ -419,6 +419,126 @@ INK_ATTN_ENTRY(ink_attn_mma_q8, true)
 INK_DEC_ATTN_ENTRY(ink_dec_attn_mma, false)
 INK_DEC_ATTN_ENTRY(ink_dec_attn_mma_q8, true)
 
+// `ink_dec_attn_mma` for a full-attention layer, several rows of one
+// sequence in one walk: a verify window's rows read the same cache, and a
+// group of three heads leaves thirteen of a walk's sixteen queries idle.
+// A pack's queries are its rows' heads, row-major; each keeps its own
+// position, bias and scale, and the scan masks each by its own position.
+//
+// The partials are those `ink_dec_attn_mma` writes for each row on its
+// own, to the bit: the host packs only rows whose spans it would cut the
+// same (`full_span_keys`), a span reaches the furthest row's position, and
+// a key past a row's position scores nothing for it and adds zeros to its
+// sums. A row a span starts past is not written, as there.
+//
+// packs: [first row, rows] a pack, consecutive rows of one sequence.
+// grid: (kv_heads, packs, Z), a multiple of 32 threads.
+template <bool Q8>
+__device__ __forceinline__ void ink_dec_attn_mma_packed_impl(
+    const float* __restrict__ proj, const unsigned long long* __restrict__ ptrs,
+    const int* __restrict__ pos, const int* __restrict__ packs,
+    const float* __restrict__ q_clip, const float* __restrict__ rel_clip,
+    const float* __restrict__ rel_bias, float* __restrict__ part, int ldo, int q_off,
+    int rel_off, int sink_off, int heads, int kv_heads, int extent, float qk_clip,
+    float rel_bound, float alpha, float floor_at, int mask, int min_keys) {
+  const int lane = threadIdx.x & 31;
+  const int line = wm_line(lane), half = wm_half(lane);
+  const int waves = blockDim.x >> 5;
+  const int z = blockIdx.z * waves + (threadIdx.x >> 5), nz = gridDim.z * waves;
+  const int kv = blockIdx.x;
+  const int group = heads / kv_heads;
+  const int row0 = packs[2 * blockIdx.y], count = packs[2 * blockIdx.y + 1];
+  const int queries = count * group;
+
+  // The furthest row's span, which is every row's.
+  const int far = pos[row0 + count - 1];
+  int len = (far + 1 + nz - 1) / nz;
+  len = (max(len, min_keys) + 7) & ~7;
+  const long long first_ll = (long long)z * len;
+  if (first_ll > far) return;
+  const int first = (int)first_ll;
+  const int last = min(far, first + len - 1);
+
+  // This line's query: a lane past the pack's prepares its first and
+  // scores nothing with it, as a row's own walk does past its group.
+  const int mine = line < queries ? line : 0;
+  const int row = row0 + mine / group;
+  const int h = kv * group + mine % group;
+  const int p = pos[row];
+  const float* prow = proj + (long long)row * ldo;
+  const float tau =
+      alpha >= 0.0f ? 1.0f + alpha * logf(fmaxf((float)(p + 1) / floor_at, 1.0f)) : 1.0f;
+
+  am_cache cache;
+  cache.keys = (const void*)ptrs[row0 * 6];
+  cache.values = (const void*)ptrs[row0 * 6 + 1];
+  cache.kv_heads = kv_heads;
+  cache.kv = kv;
+  cache.mask = mask;
+
+  am_query query;
+  query.ok = line < queries && first <= p;
+  query.p = p;
+  query.lo = 0;
+  query.table = nullptr;
+  const float* qp = prow + q_off + h * 128;
+  const float* qc = q_clip + h * 128;
+  float ss = 0.0f;
+  for (int blk = 0; blk < 4; ++blk) {
+    wm_v8f a[4], b[4];
+    __builtin_memcpy(a, qp + 32 * blk, 128);
+    __builtin_memcpy(b, qc + 32 * blk, 128);
+    for (int s = 0; s < 4; ++s) {
+      const wm_v8f v = a[s] * b[s];
+      for (int e = 0; e < 8; ++e) ss = fmaf(v[e], v[e], ss);
+      if ((blk >> 1) == half) query.x[(blk & 1) * 4 + s] = v;
+    }
+  }
+  float rr[16], rc[16];
+  __builtin_memcpy(rr, prow + rel_off + h * 16, 64);
+  __builtin_memcpy(rc, rel_clip + h * 16, 64);
+  float rs = 0.0f;
+  for (int i = 0; i < 16; ++i) {
+    query.rf[i] = rr[i] * rc[i];
+    rs = fmaf(query.rf[i], query.rf[i], rs);
+  }
+  const float qf = fminf(qk_clip / (sqrtf(ss) + 1e-6f), 1.0f) * tau;
+  const float rfac = fminf(rel_bound / (sqrtf(rs) + 1e-6f), 1.0f) * tau;
+  for (int i = 0; i < 16; ++i) query.rf[i] *= rfac;
+  for (int d = 0; d < 8; ++d) {
+    for (int e = 0; e < 8; ++e) query.x[d][e] = query.ok ? query.x[d][e] * qf : 0.0f;
+  }
+  query.sink = prow[sink_off + h];
+
+  wm_v8f acc[8];
+  for (int d = 0; d < 8; ++d)
+    for (int e = 0; e < 8; ++e) acc[d][e] = 0.0f;
+  float top = AM_LOWEST, total = 0.0f;
+  // The bias is computed for a run of keys when a query is near enough to
+  // it, and the nearest is the pack's first row.
+  am_scan<Q8, true>(cache, query, rel_bias, false, pos[row0], extent, 0.08838834764831845f,
+                    first, last, top, total, acc);
+
+  // acc[d][e]: dims 8 line + d of query 8 half + e.
+  for (int e = 0; e < 8; ++e) {
+    const int qn = 8 * half + e;
+    if (qn >= queries) break;
+    const int qrow = row0 + qn / group;
+    if (first > pos[qrow]) continue;
+    float* base = part + (((long long)qrow * heads + kv * group + qn % group) * nz + z) * 130;
+    for (int d = 0; d < 8; ++d) base[2 + 8 * line + d] = acc[d][e];
+  }
+  if (half == 0 && query.ok) {
+    float* base = part + (((long long)row * heads + h) * nz + z) * 130;
+    base[0] = top;
+    base[1] = total;
+  }
+}
+
+#define INK_DEC_ATTN_PACKED_ENTRY(NAME, Q8)                                                    extern "C" __global__ void NAME(                                                                 const float* __restrict__ proj, const unsigned long long* __restrict__ ptrs,                 const int* __restrict__ pos, const int* __restrict__ packs,                                  const float* __restrict__ q_clip, const float* __restrict__ rel_clip,                        const float* __restrict__ rel_bias, float* __restrict__ part, int ldo, int q_off,            int rel_off, int sink_off, int heads, int kv_heads, int extent, float qk_clip,               float rel_bound, float alpha, float floor_at, int mask, int min_keys) {                    ink_dec_attn_mma_packed_impl<Q8>(proj, ptrs, pos, packs, q_clip, rel_clip, rel_bias,                                          part, ldo, q_off, rel_off, sink_off, heads, kv_heads,                                        extent, qk_clip, rel_bound, alpha, floor_at, mask,                                           min_keys);                                                }
+INK_DEC_ATTN_PACKED_ENTRY(ink_dec_attn_mma_packed, false)
+INK_DEC_ATTN_PACKED_ENTRY(ink_dec_attn_mma_packed_q8, true)
+
 // Rows of binary16 keys or values (`[rows][kv_heads * 128]`) quantized into
 // q8_0 cache rows: per 32-element block d = amax / 127 and q = round(x / d),
 // llama.cpp's quantize_row_q8_0_ref. Row `r` goes to `dst + r * row bytes`,

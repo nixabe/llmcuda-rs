@@ -531,7 +531,8 @@ fn bounded_sliding_caches_change_no_bits() {
 /// unequal windows in one step; and an ordinary step after all of it.
 #[test]
 fn a_step_of_windows_is_the_same_bits_as_a_step_a_token() {
-    let Some((file, _)) = inkling_common::model_and_golden() else {
+    // The model alone: nothing here is compared with the capture.
+    let Some(file) = inkling_common::model() else {
         return;
     };
     if !driver_available() {

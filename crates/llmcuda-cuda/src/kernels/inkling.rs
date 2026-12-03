@@ -2530,6 +2530,9 @@ pub struct InklingDecodeKernels {
     attn: CudaFunction,
     attn_mma: CudaFunction,
     attn_mma_q8: CudaFunction,
+    /// The tensor-core decode attention over packs of a sequence's rows,
+    /// binary16 and q8_0, where the backend's source has it.
+    attn_packed: Option<(CudaFunction, CudaFunction)>,
     kv_q8: CudaFunction,
     attn_merge_live: CudaFunction,
     attn_mode: core::sync::atomic::AtomicU8,
@@ -2616,6 +2619,9 @@ impl InklingDecodeKernels {
         Ok(Self {
             attn_mma: Cuda::kernel(&mma, "ink_dec_attn_mma")?,
             attn_mma_q8: Cuda::kernel(&mma, "ink_dec_attn_mma_q8")?,
+            attn_packed: Cuda::kernel(&mma, "ink_dec_attn_mma_packed")
+                .ok()
+                .zip(Cuda::kernel(&mma, "ink_dec_attn_mma_packed_q8").ok()),
             kv_q8: Cuda::kernel(&mma, "ink_kv_q8_rows")?,
             attn_merge_live: Cuda::kernel(&mma, "ink_dec_attn_merge_live")?,
             attn_mode: core::sync::atomic::AtomicU8::new(DecodeAttention::Mma as u8),
@@ -2946,9 +2952,40 @@ impl InklingDecodeKernels {
             .store(which as u8, core::sync::atomic::Ordering::Relaxed);
     }
 
+    /// How many consecutive rows of one sequence a full-attention layer's
+    /// decode attention can walk its cache for once: one, unless this
+    /// backend has the packed kernel and the shape is the tensor cores'.
+    pub fn rows_a_pack(&self, heads: usize, kv_heads: usize, dim: usize, n_rel: usize) -> usize {
+        let mode = self.attn_mode.load(core::sync::atomic::Ordering::Relaxed);
+        let group = heads / kv_heads.max(1);
+        if self.attn_packed.is_none()
+            || dim != 128
+            || n_rel != 16
+            || group == 0
+            || group > 8
+            || mode == DecodeAttention::Scalar as u8
+        {
+            return 1;
+        }
+        16 / group
+    }
+
+    /// The keys a span of a full-attention layer's decode attention holds
+    /// for a row at `position`. Rows pack together only where this agrees,
+    /// so that a pack's partials are each row's own.
+    pub fn full_span_keys(position: usize) -> usize {
+        let len = (position + 1).div_ceil(DEC_ATTN_PARTS);
+        len.max(DEC_ATTN_FULL_MIN_KEYS as usize).next_multiple_of(8)
+    }
+
     /// Attention of every row over its cache, clips and output gate
     /// included; `out` is binary16 `[rows][heads][dim]`. `log` is the
     /// logarithmic position scale of a full-attention layer.
+    ///
+    /// `packs`, `[first row, rows]` a pack and how many, groups
+    /// consecutive rows of one sequence whose [`Self::full_span_keys`]
+    /// agree, at most [`Self::rows_a_pack`] a pack: on a full-attention
+    /// layer each pack's cache is walked once. Elsewhere it is ignored.
     #[allow(clippy::too_many_arguments)]
     pub fn attn(
         &self,
@@ -2974,6 +3011,7 @@ impl InklingDecodeKernels {
         ring: Option<usize>,
         rows: usize,
         q8: bool,
+        packs: Option<(&CudaSlice<i32>, usize)>,
     ) -> Result<(), InklingError> {
         let mask = row_mask(ring)?;
         if dim > 128 || !dim.is_multiple_of(4) || n_rel > 32 || !heads.is_multiple_of(kv_heads) {
@@ -3015,7 +3053,47 @@ impl InklingDecodeKernels {
             extent as i32,
         );
         let (alpha, floor) = log.unwrap_or((-1.0, 1.0));
-        if mma {
+        let packed = match (packs, &self.attn_packed) {
+            (Some((table, count)), Some(kernels))
+                if mma
+                    && window == 0
+                    && count < rows
+                    && self.rows_a_pack(heads, kv_heads, dim, n_rel) > 1 =>
+            {
+                need("dec attn packs", table.len(), 2 * count)?;
+                Some((table, count, if q8 { &kernels.1 } else { &kernels.0 }))
+            }
+            _ => None,
+        };
+        if let Some((table, count, kernel)) = packed {
+            let h = heads as i32;
+            let mut b = Cuda::launch(stream, kernel);
+            b.arg(proj)
+                .arg(ptrs)
+                .arg(pos)
+                .arg(table)
+                .arg(q_clip)
+                .arg(rel_clip)
+                .arg(rel_bias)
+                .arg(&mut *part)
+                .arg(&o.ldo)
+                .arg(&o.q)
+                .arg(&o.rel)
+                .arg(&o.sink)
+                .arg(&h)
+                .arg(&kv)
+                .arg(&e)
+                .arg(&qk_clip)
+                .arg(&rel_bound)
+                .arg(&alpha)
+                .arg(&floor)
+                .arg(&mask)
+                .arg(&min_keys);
+            // SAFETY: lengths checked; the packs name rows of the step, each
+            // pack's of one sequence; a warp a partial of a pack.
+            unsafe { b.launch(cfg((kv_heads, count, nz), 32, 0)) }?;
+        }
+        if mma && packed.is_none() {
             let h = heads as i32;
             let mut b = Cuda::launch(
                 stream,
@@ -3049,6 +3127,8 @@ impl InklingDecodeKernels {
             // SAFETY: lengths checked; caches reached through the pointer
             // table; a warp a partial, `nz` of them a (head, row).
             unsafe { b.launch(cfg((kv_heads, rows, nz), 32, 0)) }?;
+        }
+        if mma {
             let nz = nz as i32;
             let mut b = Cuda::launch(stream, &self.attn_merge_live);
             b.arg(&*part)

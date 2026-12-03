@@ -334,6 +334,10 @@ pub struct InklingDecode {
     /// Whether each slot's caches are q8_0 this step, likewise.
     q8: Vec<bool>,
     host_pos: Vec<i32>,
+    /// `[first row, rows]` a pack of a sequence's rows that a full layer's
+    /// attention walks its cache for once; empty when no row shares.
+    host_packs: Vec<i32>,
+    packs: super::Buf<i32>,
     embedded: super::Buf<f32>,
     h: super::Buf<f32>,
     prelude: super::Buf<f32>,
@@ -470,6 +474,8 @@ impl InklingDecode {
             rings: vec![None; slots],
             q8: vec![false; slots],
             host_pos: vec![0; rows],
+            host_packs: Vec::with_capacity(2 * rows),
+            packs: int(2 * rows)?,
             embedded: f(rows * n)?,
             h: f(rows * n)?,
             prelude: f(rows * n)?,
@@ -778,6 +784,7 @@ impl InklingDecode {
             self.rings[slot],
             rows,
             q8,
+            (!self.host_packs.is_empty()).then(|| (&*self.packs, self.host_packs.len() / 2)),
         )?;
         self.mark(stream, "attention")?;
         let whole = layer.o.rows.next_multiple_of(DG_BLOCK_ROWS);
@@ -1095,6 +1102,40 @@ impl InklingDecode {
             }
         }
         debug_assert_eq!(self.host_ptrs.len(), slots * rows * DEC_ROW_POINTERS);
+        // A window's rows read one cache: a full layer walks it once for
+        // as many of them as a walk has queries to spare.
+        self.host_packs.clear();
+        let attention = &c.attention;
+        let cap = model.dec.rows_a_pack(
+            attention.q_heads as usize,
+            attention.kv_heads as usize,
+            attention.head_dim as usize,
+            model.k.relative_length as usize,
+        );
+        if let Some(lens) = lens.filter(|lens| cap > 1 && lens.iter().any(|len| *len > 1)) {
+            let mut row = 0;
+            for (state, &len) in states.iter().zip(lens) {
+                let mut at = 0;
+                while at < len {
+                    let keys = llmcuda_cuda::kernels::inkling::InklingDecodeKernels::full_span_keys(
+                        state.position + at,
+                    );
+                    let mut count = 1;
+                    while at + count < len
+                        && count < cap
+                        && llmcuda_cuda::kernels::inkling::InklingDecodeKernels::full_span_keys(
+                            state.position + at + count,
+                        ) == keys
+                    {
+                        count += 1;
+                    }
+                    self.host_packs.extend([(row + at) as i32, count as i32]);
+                    at += count;
+                }
+                row += len;
+            }
+            Cuda::copy_from_host(stream, &self.host_packs, &mut self.packs, 0)?;
+        }
         if let Some(w) = self.windows.as_mut() {
             // Marks the step in flight as one of windows for `layer`.
             w.lens.clear();

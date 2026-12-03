@@ -298,6 +298,7 @@ fn decode_attention_matches_an_f64_oracle_past_the_window_and_the_chunk() {
                     ring,
                     rows,
                     false,
+                    None,
                 )
                 .unwrap();
             let got = from_half(&Cuda::download(&stream, &out).unwrap());
@@ -350,6 +351,7 @@ fn decode_attention_matches_an_f64_oracle_past_the_window_and_the_chunk() {
                             ring,
                             rows,
                             q8,
+                            None,
                         )
                         .unwrap();
                     let bits = Cuda::download(&stream, &out).unwrap();
@@ -1086,5 +1088,156 @@ fn q8_caches_hold_the_reference_bytes_and_read_as_their_binary16_values() {
             "window {window}: q8_0 caches differ from binary16 caches of the same values"
         );
         assert!(quantized.iter().any(|b| *b != 0));
+    }
+}
+
+/// A verify window's rows packed into one walk of their cache are each
+/// row's own walk to the bit: binary16 and q8_0 caches, one span and many,
+/// a row a span starts past, and a window across a change in the span
+/// length, where the packs must break.
+#[test]
+fn packed_window_rows_are_each_rows_own_bits() {
+    let Some(ctx) = device() else { return };
+    let stream = Cuda::default_stream(&ctx);
+    let kernels = InklingDecodeKernels::new(&ctx).unwrap();
+    let (heads, kv_heads, dim, n_rel) = (24usize, 8usize, 128usize, 16usize);
+    let cap = kernels.rows_a_pack(heads, kv_heads, dim, n_rel);
+    if cap == 1 {
+        println!("SKIPPED: this backend has no packed decode attention");
+        return;
+    }
+    let mut rng = Xorshift64Star::new(0x5eed_0f9a_c6d1);
+    let mut unit = move || rng.next_f32();
+    let o = ProjOffsets {
+        ldo: (2 * heads * dim + heads * n_rel + heads) as i32,
+        q: 0,
+        rel: (heads * dim) as i32,
+        sink: (heads * dim + heads * n_rel) as i32,
+        gate: (heads * dim + heads * n_rel + heads) as i32,
+        k: 0,
+        v: 0,
+        k_taps: -1,
+        v_taps: -1,
+    };
+    let q_clip = vec![1.0f32; heads * dim];
+    let rel_clip = vec![1.0f32; heads * n_rel];
+    let rel_bias: Vec<f32> = (0..1024 * n_rel).map(|_| unit() * 0.2 - 0.1).collect();
+    let (d_q_clip, d_rel_clip, d_rel_bias) = (
+        Cuda::upload(&stream, &q_clip).unwrap(),
+        Cuda::upload(&stream, &rel_clip).unwrap(),
+        Cuda::upload(&stream, &rel_bias).unwrap(),
+    );
+    // First positions of eight-row windows: one span; several, with the
+    // last row opening a span the others start before; and across 16,384,
+    // where a span grows from 128 keys to 136.
+    for first in [3usize, 5117, 16380] {
+        let rows = 8;
+        let depth = first + rows;
+        let cache: Vec<f32> = (0..depth * kv_heads * dim)
+            .map(|_| unit() * 2.0 - 1.0)
+            .collect();
+        let values: Vec<f32> = (0..depth * kv_heads * dim)
+            .map(|_| unit() * 2.0 - 1.0)
+            .collect();
+        let (k16, v16) = (to_half(&cache), to_half(&values));
+        let proj: Vec<f32> = (0..rows * o.ldo as usize)
+            .map(|_| unit() * 2.0 - 1.0)
+            .collect();
+        let d_proj = Cuda::upload(&stream, &proj).unwrap();
+        let positions: Vec<i32> = (0..rows).map(|t| (first + t) as i32).collect();
+        let d_pos = Cuda::upload(&stream, &positions).unwrap();
+        let mut packs: Vec<i32> = Vec::new();
+        let mut at = 0;
+        while at < rows {
+            let keys = InklingDecodeKernels::full_span_keys(first + at);
+            let mut count = 1;
+            while at + count < rows
+                && count < cap
+                && InklingDecodeKernels::full_span_keys(first + at + count) == keys
+            {
+                count += 1;
+            }
+            packs.extend([at as i32, count as i32]);
+            at += count;
+        }
+        let d_packs = Cuda::upload(&stream, &packs).unwrap();
+        for q8 in [false, true] {
+            let (k_bytes, v_bytes): (Vec<u8>, Vec<u8>) = if q8 {
+                (q8_rows(&k16, kv_heads).0, q8_rows(&v16, kv_heads).0)
+            } else {
+                (
+                    k16.iter().flat_map(|h| h.to_le_bytes()).collect(),
+                    v16.iter().flat_map(|h| h.to_le_bytes()).collect(),
+                )
+            };
+            let (dk, dv) = (
+                Cuda::upload(&stream, &k_bytes).unwrap(),
+                Cuda::upload(&stream, &v_bytes).unwrap(),
+            );
+            let mut ptrs = vec![0u64; rows * DEC_ROW_POINTERS];
+            for t in 0..rows {
+                ptrs[t * DEC_ROW_POINTERS] = Cuda::address(&dk, &stream).raw();
+                ptrs[t * DEC_ROW_POINTERS + 1] = Cuda::address(&dv, &stream).raw();
+            }
+            let d_ptrs = Cuda::upload(&stream, &ptrs).unwrap();
+            let mut part =
+                Cuda::alloc_zeros::<f32>(&stream, rows * heads * DEC_ATTN_PARTS * (dim + 2))
+                    .unwrap();
+            let mut run = |packed: bool| -> (Vec<u16>, Vec<f32>) {
+                Cuda::zero(&stream, &mut part).unwrap();
+                let mut out = Cuda::alloc_zeros::<u16>(&stream, rows * heads * dim).unwrap();
+                kernels
+                    .attn(
+                        &stream,
+                        &d_proj,
+                        &d_ptrs,
+                        &d_pos,
+                        &d_q_clip,
+                        &d_rel_clip,
+                        &d_rel_bias,
+                        &mut part,
+                        &mut out,
+                        o,
+                        heads,
+                        kv_heads,
+                        dim,
+                        n_rel,
+                        0,
+                        1024,
+                        22.627,
+                        8.0,
+                        Some((0.1, 8192.0)),
+                        None,
+                        rows,
+                        q8,
+                        packed.then_some((&d_packs, packs.len() / 2)),
+                    )
+                    .unwrap();
+                let o = Cuda::download(&stream, &out).unwrap();
+                let pt = Cuda::download(&stream, &part).unwrap();
+                (o, pt)
+            };
+            let (alone, pa) = run(false);
+            let (packed, pb) = run(true);
+            // Every partial the merge reads, and the ones it does not,
+            // which both leave zero.
+            let partials = pa
+                .iter()
+                .zip(&pb)
+                .filter(|(x, y)| x.to_bits() != y.to_bits())
+                .count();
+            assert_eq!(
+                partials, 0,
+                "rows from {first}, q8 {q8}: {partials} partials differ"
+            );
+            let differ = alone.iter().zip(&packed).filter(|(a, b)| a != b).count();
+            assert_eq!(
+                differ,
+                0,
+                "rows from {first}, q8 {q8}, packs {packs:?}: {differ} of {} outputs differ",
+                alone.len()
+            );
+            println!("rows {first}..{depth} q8 {q8} packs {packs:?}: bit-identical");
+        }
     }
 }

@@ -148,9 +148,9 @@ by default, and `hip`. They are independent — either, both or neither.
   engine's and the server's source with `llmcuda-hip` linked under the CUDA
   crate's name. They are outside `default-members`: build them with `-p` or
   `--workspace`.
-- **What runs on HIP is narrow, and say so exactly.** `inkling2_loop`, text
-  only, no drafter, on one Radeon RX 9070, untuned and unbenchmarked. No
-  Qwen architecture runs there. Status and what was verified are in
+- **What runs on HIP is narrow, and say so exactly.** `inkling2_loop` with
+  its DSpark drafter and its vision tower, on one Radeon RX 9070. No Qwen
+  architecture runs there. Status and what was verified are in
   [docs/TOOLCHAIN.md](docs/TOOLCHAIN.md#hip-the-amd-backend). A change that
   helps HIP at CUDA's expense is a regression.
 - **A launcher under `llmcuda-cuda/src/kernels` may be compiled twice.** The
@@ -158,8 +158,8 @@ by default, and `hip`. They are independent — either, both or neither.
   from `crate::dev` and their source through `crate::dev::source`. Keep it
   that way when editing one, and build `-p llmcuda-hip` after: a CUDA-only
   type in such a file breaks the other backend silently. The engine's
-  source is likewise built without the `qwen` and `inkling-vision` features
-  by `llmcuda-engine-hip`.
+  source is likewise built without the `qwen` feature by
+  `llmcuda-engine-hip`.
 - **A change to either manifest, or to what the engine's `lib.rs` exports,
   must be clean under all four combinations and in the HIP packages**, not just the default — the
   gating is attributes and `required-features`, and it rots silently:

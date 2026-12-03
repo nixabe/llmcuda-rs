@@ -96,7 +96,7 @@ Device backends are features of `llmcuda-engine` and `llmcuda-server`:
 engine on HIP is a package of its own, `llmcuda-server-hip`, which builds
 the same server source against the HIP backend as `llmcuda-hip`. **It
 serves one model on one card** — `inkling2_loop` (Inkling 2 Mini) on a
-Radeon RX 9070, text only, no drafter, untuned — and no Qwen architecture;
+Radeon RX 9070, with its drafter and image input — and no Qwen architecture;
 see [docs/TOOLCHAIN.md](docs/TOOLCHAIN.md#hip-the-amd-backend).
 
 ```sh

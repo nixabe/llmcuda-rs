@@ -164,10 +164,9 @@ non-zero; the test skips with a printed message.
 
 `llmcuda-hip` answers the backend contract with AMD's HIP runtime. **One
 model is served from it, on one card:** `inkling2_loop` (Inkling 2 Mini) on a
-Radeon RX 9070, text only and without a drafter. The Qwen architectures, the
-vision towers and the DSpark/DFlash drafters have no kernels here. Nothing
-on it has been tuned or benchmarked. Everything above this section is about
-CUDA and is unchanged by it.
+Radeon RX 9070, with its DSpark drafter (`--spec-type spec-dflash`) and its
+vision tower (`--mmproj`). The Qwen architectures have no kernels here.
+Everything above this section is about CUDA and is unchanged by it.
 
 ### What it needs
 
@@ -242,15 +241,19 @@ Three mechanisms, each chosen so that CUDA's source is the source:
   contraction off so a fused multiply-add happens only where the Rust says
   `mul_add`. The tensor-core kernels have counterparts written on the wave
   matrix multiply (`src/kernels/native/`, `wmma.h` for the measured operand
-  layout): the fp16 GEMM, the decode GEMM and Inkling's attention. A set
-  with no counterpart compiles to an `#error` that says so.
+  layout): the fp16 GEMM, the decode GEMM, Inkling's attention, the decode
+  half of the generic attention set and the vision tower's f16 GEMMs (which
+  CUDA hands to cuBLASLt). A set with no counterpart compiles to an `#error`
+  that says so; a set here in part loads the entries it lacks as kernels
+  whose launch fails by name (`dev::kernel`). A set whose CUDA source is
+  plain dialect — the DSpark glue — is compiled as the launcher carries it.
 - **The engine and server are packages, not features.** Serving from another
   backend means linking another engine under the names the source imports,
   and a Cargo feature cannot rename a dependency. `llmcuda-engine-hip` and
   `llmcuda-server-hip` have no source: they are `llmcuda-engine`'s and
   `llmcuda-server`'s, built with `llmcuda-hip` linked in the CUDA crate's
-  place and without the `qwen` and `inkling-vision` features. The `hip`
-  *feature* of the CUDA engine and server is only the device inventory.
+  place and without the `qwen` feature. The `hip` *feature* of the CUDA
+  engine and server is only the device inventory.
 
 ### What was run on the model
 
@@ -264,23 +267,27 @@ Three mechanisms, each chosen so that CUDA's source is the source:
 | Serving | `llmcuda-hip -s 1 -c 200704 --cache-type-k q8_0 --cache-type-v q8_0 --host-embeddings --prefill-chunk 256` loads and answers; a 185,060-token prompt was prefilled and a fact from its first line recalled |
 | Determinism | Greedy output identical across repeats, across a resumed prefix, and between prefill chunks of 256 and 96, on three prompts |
 | Memory | 13.65 GiB budgeted of 15.92 GiB at 200,704 positions; 13.2–13.5 GiB dedicated in use, by the OS counter, during the runs above |
+| Drafter | `--spec-type spec-dflash --spec-dflash dspark-Inkling-2-Mini-Q8_0.gguf --spec-draft-n-max 7 --ctx-size-draft 32768`: output identical to plain decoding on three prompts of 400 tokens. Its kernels pass `attention_decode_differential` and `dspark_kernels_differential`; `inkling_dspark`'s sliding-cache case passes over 17,900 positions, on both sides of the generic decode attention's 16,384-key switch |
+| Image input | `--mmproj mmproj-F16.gguf` (`unsloth/Inkling-2-Mini-GGUF`): the device tower against the CPU reference at three image sizes, cosine 0.99999 (`inkling_vision`); through the server, two generated pictures (a red disc on blue, the digits "7 3 9") answered correctly and identically on repeat |
 
 What that does not cover: the llama.cpp comparison (`inkling_forward`,
-`inkling_serve` skip here, there being no capture for this file), so the
-bit-exact chunking and prefix-resume assertions in them have not run on
-HIP; more than one slot; and any timing. The native kernels are first
-versions — direct global loads in the GEMMs, values gathered an element at
-a time in attention, a planner tuned for 72 SMs — and which bound each is
-under on `gfx1201` is unmeasured.
+`inkling_serve` and `inkling_dspark`'s tap test skip here, there being no
+capture for this file), so the bit-exact chunking and prefix-resume
+assertions in them have not run on HIP, nor has the drafter's acceptance
+been compared with llama.cpp's; more than one slot; and image quality
+beyond two pictures. The native kernels are first versions — direct global
+loads in the GEMMs, values gathered an element at a time in attention, a
+planner tuned for 72 SMs — and which bound each is under on `gfx1201` is
+unmeasured.
 
 ### What is not here
 
-- **The drafter.** `--spec-type spec-dflash` needs the DSpark glue kernels
-  and the Qwen-family attention kernel set; neither is ported, so decode is
-  one token a step.
-- **Image input.** The vision tower's kernels and the library GEMM they
-  use: rocBLAS and hipBLASLt ship with the SDK, not the driver, so `Hip`
-  has no `Gemm` impl.
+- **A library GEMM.** rocBLAS and hipBLASLt ship with the SDK, not the
+  driver, so `Hip` has no `Gemm` impl. The one place the engine served here
+  uses one on CUDA, the vision tower, has a kernel of this backend's own.
+- **The generic attention set's prefill half.** Only its one-row (decode)
+  entry points exist, which is all the drafter calls. A prefill call fails
+  naming the kernel.
 - **The Qwen architectures.** Gated DeltaNet, the MoE dispatch and the int8
   GEMMs are not ported, and `Qwen3.6-35B-A3B` at the target file's
   quantization is 29.6 GiB of weights against this card's 16.

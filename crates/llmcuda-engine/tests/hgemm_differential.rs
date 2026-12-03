@@ -350,6 +350,101 @@ fn half_gemm_matches_its_rounding_contract() {
 
 /// The grouped launch: each 128-token tile against the matrix its owner
 /// names, scaled by that owner's factor; unowned tiles untouched.
+/// `gemm_grouped_packed` says which slots of a tile hold a row. The rows of
+/// filled slots have to be what `gemm_grouped` gives them, bit for bit,
+/// whatever a backend does about the empty ones; a tile nobody owns stays
+/// as it was.
+#[test]
+fn a_packed_grouped_gemm_gives_filled_slots_what_the_unpacked_one_does() {
+    let Some(ctx) = device() else { return };
+    let stream = Cuda::default_stream(&ctx);
+    let mma = Q8Repack::new(&ctx).expect("the Q8_0 repack loads");
+    let hg = HgemmKernels::new(&ctx).expect("fp16 GEMM kernels compile");
+    let (stack, rows, k) = (4usize, 130usize, 192usize);
+    // A full tile, one nobody owns, and tiles filled to under a sub-tile,
+    // exactly half, one past half, and not at all.
+    let owners: Vec<i32> = vec![1, -1, 2, 0, 1, 3];
+    let filled = [128usize, 0, 5, 64, 65, 0];
+    let tiles = owners.len();
+    let tokens = tiles * 128;
+    const EMPTY: i32 = 9999;
+    let slots: Vec<i32> = (0..tokens)
+        .map(|m| {
+            if m % 128 < filled[m / 128] {
+                m as i32
+            } else {
+                EMPTY
+            }
+        })
+        .collect();
+    let d_owners = Cuda::upload(&stream, &owners).unwrap();
+    let d_slots = Cuda::upload(&stream, &slots).unwrap();
+    let mut rng = Xorshift64Star::new(0x9ac4ed);
+    let x = rng.vec_f32(tokens * k, -3.0, 3.0);
+    let xd = Cuda::upload(&stream, &x).unwrap();
+    let mut xh = Cuda::alloc_zeros::<u16>(&stream, tokens * k).unwrap();
+    hg.to_half(&stream, &xd, &mut xh, tokens * k).unwrap();
+    let (bytes, _) = q8_0_weights(stack * rows, k, 97);
+    let src = Cuda::upload(&stream, &bytes).unwrap();
+    let mut wq = Cuda::alloc_zeros::<i8>(&stream, stack * rows * k).unwrap();
+    let mut ws = Cuda::alloc_zeros::<u16>(&stream, stack * rows * k / 32).unwrap();
+    mma.repack_q8_0_half(&stream, &src, &mut wq, &mut ws, stack * rows * k)
+        .unwrap();
+    for wide in [false, true] {
+        let prior = rng.vec_f32(tokens * rows, -1.0, 1.0);
+        let weight = || HalfWeight::Q8_0 {
+            q: &wq,
+            scales: &ws,
+        };
+        let mut plain = Cuda::upload(&stream, &prior).unwrap();
+        hg.gemm_grouped(
+            &stream,
+            weight(),
+            stack,
+            &d_owners,
+            None,
+            &xh,
+            &mut plain,
+            rows,
+            k,
+            wide,
+        )
+        .unwrap();
+        let mut packed = Cuda::upload(&stream, &prior).unwrap();
+        hg.gemm_grouped_packed(
+            &stream,
+            weight(),
+            stack,
+            &d_owners,
+            &d_slots,
+            EMPTY,
+            None,
+            &xh,
+            &mut packed,
+            rows,
+            k,
+            wide,
+        )
+        .unwrap();
+        let plain = Cuda::download(&stream, &plain).unwrap();
+        let packed = Cuda::download(&stream, &packed).unwrap();
+        for (m, &slot) in slots.iter().enumerate() {
+            let (tile, row) = (m / 128, m * rows..(m + 1) * rows);
+            if owners[tile] < 0 {
+                assert!(
+                    packed[row.clone()] == prior[row],
+                    "slot {m} of a tile nobody owns was written (wide {wide})"
+                );
+            } else if slot != EMPTY {
+                assert!(
+                    packed[row.clone()] == plain[row.clone()] && plain[row.clone()] != prior[row],
+                    "filled slot {m} differs from the unpacked launch (wide {wide})"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn grouped_gemm_contracts_each_tile_with_its_owner() {
     let Some(ctx) = device() else { return };

@@ -138,9 +138,15 @@ impl InkDispatch {
         &self.owners
     }
 
-    /// Pair ids by slot.
+    /// Pair ids by slot, [`Self::pairs`] where a slot holds none: an
+    /// expert's run is its pairs, then that mark to the end of a tile.
     pub fn sorted(&self) -> &CudaSlice<i32> {
         &self.sorted
+    }
+
+    /// Pairs a routing has, which is also what marks an empty slot.
+    pub fn pairs(&self) -> usize {
+        self.tokens * self.topk
     }
 
     /// Slot by pair id.

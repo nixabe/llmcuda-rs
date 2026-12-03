@@ -1425,11 +1425,13 @@ impl InklingPass {
         experts: usize,
     ) -> Res {
         let (w, scales) = e.half();
-        model.hg.gemm_grouped(
+        model.hg.gemm_grouped_packed(
             stream,
             w,
             experts,
             d.owners(),
+            d.sorted(),
+            d.pairs() as i32,
             scales,
             x,
             out,

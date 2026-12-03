@@ -55,3 +55,9 @@ pub fn kernel(
 pub fn decode_gemm_warps(k: u32) -> u32 {
     ((k / 64 * 2 + 4) / 9).clamp(1, 8)
 }
+
+/// Whether this backend's grouped GEMM entry points take the slot table of
+/// `kernels::hgemm::HgemmKernels::gemm_grouped_packed` as two more
+/// arguments. Not here: the CUDA kernels contract every slot of an owned
+/// tile, and are launched with the arguments they always had.
+pub const GROUPED_GEMM_TAKES_SLOTS: bool = false;

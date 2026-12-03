@@ -76,3 +76,9 @@ pub fn kernel(
 pub fn decode_gemm_warps(_k: u32) -> u32 {
     2
 }
+
+/// Whether this backend's grouped GEMM entry points take the slot table of
+/// `kernels::hgemm::HgemmKernels::gemm_grouped_packed` as two more
+/// arguments. Here they do: a wave whose 64 slots are all empty returns
+/// before it unpacks a weight (`native/hgemm.h`).
+pub const GROUPED_GEMM_TAKES_SLOTS: bool = true;

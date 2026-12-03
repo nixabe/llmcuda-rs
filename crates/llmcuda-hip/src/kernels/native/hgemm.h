@@ -10,7 +10,10 @@
 // block is 128 tokens by BN weight rows (256 threads, eight waves as 2 x 4),
 // walked in column groups of four token tiles; `gridDim.z` splits the
 // contraction into fp32 partials; a grouped entry contracts each token tile
-// with the matrix its owner names.
+// with the matrix its owner names, and takes two arguments the CUDA entry
+// does not (`dev::GROUPED_GEMM_TAKES_SLOTS`): `slots`, null or a table of
+// what each token slot holds, and the value `empty` that marks one holding
+// nothing.
 //
 // What differs from the CUDA kernel is inside a block. A wave owns 64
 // tokens by WN rows and reads its operands straight from global memory: a
@@ -31,7 +34,8 @@ __device__ __forceinline__ void hg_gemm(
     const unsigned short* __restrict__ x, float* __restrict__ out, float* __restrict__ part,
     int M, int N, int K, int ldo, int accumulate, float alpha, float wscale, int kps,
     const int* __restrict__ owners = nullptr, const float* __restrict__ escale = nullptr,
-    long long wstride = 0, long long wsstride = 0) {
+    long long wstride = 0, long long wsstride = 0, const int* __restrict__ slots = nullptr,
+    int empty = 0) {
   constexpr int BN = 4 * WN;
   constexpr int MT = 4;        // 16-token tiles a wave owns
   constexpr int NT = WN / 16;  // 16-row tiles a wave owns
@@ -65,6 +69,11 @@ __device__ __forceinline__ void hg_gemm(
 
   const int line = wm_line(lane), half = wm_half(lane);
   const int mw = m0 + (wave >> 2) * 64, nw = n0 + (wave & 3) * WN;
+  // A tile is filled from the front, so a wave whose first slot is empty
+  // has no row to contract: it returns before it unpacks a weight, and the
+  // rows of its slots stay as they were. A dispatch of a small pass leaves
+  // most tiles with under 64 pairs, and half a block's waves go this way.
+  if (G && slots && slots[mw] == empty) return;
 
   wm_v8f acc[MT][NT];
   for (int i = 0; i < MT; ++i)
@@ -124,9 +133,10 @@ __device__ __forceinline__ void hg_gemm(
       const unsigned char* __restrict__ w, const unsigned short* __restrict__ ws,            \
       const unsigned short* __restrict__ x, float* __restrict__ out,                         \
       const int* __restrict__ owners, const float* __restrict__ escale, long long wstride,   \
-      long long wsstride, int M, int N, int K, float alpha, float wscale) {                  \
+      long long wsstride, int M, int N, int K, float alpha, float wscale,                    \
+      const int* __restrict__ slots, int empty) {                                            \
     hg_gemm<FMT, WN, true>(w, ws, x, out, out, M, N, K, N, 0, alpha, wscale, K >> 5, owners, \
-                           escale, wstride, wsstride);                                       \
+                           escale, wstride, wsstride, slots, empty);                         \
   }
 
 HG_ENTRY(hg_q8_256, 0, 64)

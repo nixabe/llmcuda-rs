@@ -1262,6 +1262,68 @@ impl HgemmKernels {
         k: usize,
         wide: bool,
     ) -> Result<(), HgemmError> {
+        self.grouped(
+            stream, w, stack, owners, None, scales, x, out, n_rows, k, wide,
+        )
+    }
+
+    /// [`Self::gemm_grouped`] for tiles filled from the front, as a dispatch
+    /// leaves them: `slots[m]` is `empty` where slot `m` of `x` holds no
+    /// row, and within a tile no filled slot follows an empty one.
+    ///
+    /// The rows of filled slots are what [`Self::gemm_grouped`] gives them,
+    /// bit for bit. The rows of empty slots are the backend's: it may
+    /// contract them like any other, from whatever `x` holds there, or
+    /// leave them as they were. A tile of a small pass is mostly empty
+    /// (sixteen pairs an expert at 256 rows of eight over 128 experts), and
+    /// a backend that can skip what holds nothing does half the work.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_grouped_packed(
+        &self,
+        stream: &Arc<CudaStream>,
+        w: HalfWeight<'_>,
+        stack: usize,
+        owners: &CudaSlice<i32>,
+        slots: &CudaSlice<i32>,
+        empty: i32,
+        scales: Option<&CudaSlice<f32>>,
+        x: &CudaSlice<u16>,
+        out: &mut CudaSlice<f32>,
+        n_rows: usize,
+        k: usize,
+        wide: bool,
+    ) -> Result<(), HgemmError> {
+        need("grouped gemm slots", slots.len(), owners.len() * HGEMM_BM)?;
+        self.grouped(
+            stream,
+            w,
+            stack,
+            owners,
+            Some((slots, empty)),
+            scales,
+            x,
+            out,
+            n_rows,
+            k,
+            wide,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn grouped(
+        &self,
+        stream: &Arc<CudaStream>,
+        w: HalfWeight<'_>,
+        stack: usize,
+        owners: &CudaSlice<i32>,
+        slots: Option<(&CudaSlice<i32>, i32)>,
+        scales: Option<&CudaSlice<f32>>,
+        x: &CudaSlice<u16>,
+        out: &mut CudaSlice<f32>,
+        n_rows: usize,
+        k: usize,
+        wide: bool,
+    ) -> Result<(), HgemmError> {
         if !k.is_multiple_of(HGEMM_BK) {
             return Err(HgemmError::RaggedContraction { k });
         }
@@ -1367,6 +1429,16 @@ impl HgemmKernels {
             .arg(&k_i)
             .arg(&alpha)
             .arg(&wscale);
+        // Two more arguments where the backend's kernels have them: the
+        // slot table and its empty mark, or null for every slot filled.
+        let empty = slots.map_or(0, |(_, empty)| empty);
+        if crate::dev::GROUPED_GEMM_TAKES_SLOTS {
+            match slots {
+                Some((table, _)) => b.arg(table),
+                None => b.arg(&null),
+            };
+            b.arg(&empty);
+        }
         // SAFETY: the stack was length-checked for every owner below `stack`
         // (the caller's routing names no other), `x` and `out` for every
         // tile, and the kernel masks columns past `n_rows`.

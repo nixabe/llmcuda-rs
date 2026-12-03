@@ -106,8 +106,9 @@ fn a_host_slice_is_read_before_the_copy_returns() {
     );
 }
 
-/// An upload of at most 128 bytes travels as the arguments of a kernel
-/// launch rather than as a copy (`inline_upload` in the backend). Whatever
+/// An upload of at most 16 KiB travels as the arguments of kernel launches
+/// rather than as a copy (`inline_upload` in the backend): up to 128 bytes
+/// as sixteen scalars, past that in pieces of 3 KiB. Whatever
 /// its size, element type and offset, it has to land where a copy would
 /// have put it, leave its neighbours alone, take its place in the stream's
 /// order, and have read the slice by the time it returns.
@@ -116,8 +117,11 @@ fn a_small_upload_lands_where_a_copy_would_at_every_size_on_either_side_of_the_s
     let Some((_device, stream, _exclusive)) = open() else {
         return;
     };
-    const LEN: usize = 400;
-    for size in [1usize, 2, 3, 7, 8, 9, 63, 64, 65, 127, 128, 129, 200] {
+    const LEN: usize = 17 << 10;
+    for size in [
+        1usize, 2, 3, 7, 8, 9, 63, 64, 65, 127, 128, 129, 200, 3071, 3072, 3073, 6145, 9216, 16383,
+        16384, 16385,
+    ] {
         for offset in [0usize, 1, 5, LEN - size] {
             let mut on_device = Hip::upload(&stream, &[0xEEu8; LEN]).expect("upload");
             let mut host: Vec<u8> = (0..size).map(|i| (i * 7 + size) as u8).collect();

@@ -184,8 +184,25 @@ impl Scheduler {
             return false;
         };
         let needed_blocks = self.attention_blocks_needed(candidate.full_seq_len());
-        let watermark = self.config.watermark_blocks(self.total_attention_blocks);
-        self.free_attention_blocks >= needed_blocks + watermark
+        self.free_attention_blocks >= needed_blocks + self.admission_watermark()
+    }
+
+    /// The blocks an admission must leave free: the watermark while other
+    /// sequences run, and none into an idle pool.
+    ///
+    /// The watermark is headroom for the sequences already running; with
+    /// none, it protects nothing. Held into an idle pool it made a request
+    /// that [`Self::admit`] accepts — one that needs no more blocks than
+    /// exist — wait forever whenever it needed more than all of them less
+    /// the watermark: a request for most of a one-slot context, or any
+    /// request [`Self::per_slot_token_ceiling`] capped, sat queued with no
+    /// error (784 blocks, a 7-block watermark, a request for 782).
+    fn admission_watermark(&self) -> u32 {
+        if self.running.is_empty() {
+            0
+        } else {
+            self.config.watermark_blocks(self.total_attention_blocks)
+        }
     }
 
     /// Whether [`Self::admit`] would accept this request, without enqueueing
@@ -509,8 +526,7 @@ impl Scheduler {
                 break;
             };
             let needed_blocks = self.attention_blocks_needed(candidate.full_seq_len());
-            let watermark = self.config.watermark_blocks(self.total_attention_blocks);
-            if self.free_attention_blocks < needed_blocks + watermark {
+            if self.free_attention_blocks < needed_blocks + self.admission_watermark() {
                 // Not enough headroom to admit without breaching the
                 // watermark reserve. Leave it queued for a later step
                 // rather than thrash by admitting anyway.
@@ -893,6 +909,23 @@ mod tests {
             "chunking the first request stops further scheduling"
         );
         assert!(s.is_waiting(RequestId(2)));
+    }
+
+    #[test]
+    fn a_request_for_the_whole_pool_starts_in_an_idle_one_regression() {
+        // block_size 256, 4 total blocks, watermark 25% (one block). A
+        // request for all four is feasible (`admit` takes it), and with
+        // nothing running it must start: it used to wait for a fifth block.
+        let config = SchedulerConfig::new(1024, 256, 4, 0.25, 0).unwrap();
+        let mut s = Scheduler::new(config, 4);
+        s.admit(req(1, 512, 512)).unwrap();
+        let batch = s.step();
+        assert_eq!(batch.prefills.len(), 1, "the idle pool admits it");
+        assert_eq!(s.free_attention_blocks(), 0);
+
+        // With it running, the watermark holds again for the next one.
+        s.admit(req(2, 256, 0)).unwrap();
+        assert!(s.step().prefills.iter().all(|p| p.id != RequestId(2)));
     }
 
     #[test]

@@ -16,10 +16,22 @@
 // on an ordinary step.
 //
 // `block_max_256` and `block_sum_256` are inkling.rs's.
+//
+// One thing here is not the Rust's statement order: where a loop reads a
+// run of elements and folds them into a sum, or reads, computes and stores
+// element by element, the loads of several iterations are issued before the
+// arithmetic that consumes them (`DEC_AHEAD` at a time). A wave waits for a
+// load only when it first uses the value, so loads issued together overlap
+// their latencies, and these kernels are a block a row: that latency is
+// their bound. The arithmetic, its order and its fusing are unchanged, so
+// the results are the same bits. Every pointer a kernel is handed names a
+// buffer of its own, which is what makes reading ahead of a store sound.
 
 // The most states a row's mix blends.
 static constexpr u64 DEC_MIX_STATES = 8;
 static constexpr f32 DEC_LOWEST = -3.0e38f;
+// Iterations whose loads are issued together.
+static constexpr i32 DEC_AHEAD = 8;
 
 // Slot of a row's pointer table.
 static constexpr u64 P_K_CACHE = 0;
@@ -98,6 +110,30 @@ __device__ __forceinline__ void mix_row(
     f32 d2 = 0.0f;
     f32 d3 = 0.0f;
     u64 i = (u64)lane;
+    while (i + 32 * (u64)(DEC_AHEAD - 1) < nn) {
+      f32 v[DEC_AHEAD], q0[DEC_AHEAD], q1[DEC_AHEAD], q2[DEC_AHEAD], q3[DEC_AHEAD];
+      for (i32 b = 0; b < DEC_AHEAD; b += 1) {
+        v[b] = src[i + 32 * (u64)b];
+        q0[b] = queries[i + 32 * (u64)b];
+        q1[b] = n_queries > 1 ? queries[nn + i + 32 * (u64)b] : 0.0f;
+        q2[b] = n_queries > 2 ? queries[2 * nn + i + 32 * (u64)b] : 0.0f;
+        q3[b] = n_queries > 3 ? queries[3 * nn + i + 32 * (u64)b] : 0.0f;
+      }
+      for (i32 b = 0; b < DEC_AHEAD; b += 1) {
+        sq = fmaf(v[b], v[b], sq);
+        d0 = fmaf(v[b], q0[b], d0);
+        if (n_queries > 1) {
+          d1 = fmaf(v[b], q1[b], d1);
+        }
+        if (n_queries > 2) {
+          d2 = fmaf(v[b], q2[b], d2);
+        }
+        if (n_queries > 3) {
+          d3 = fmaf(v[b], q3[b], d3);
+        }
+      }
+      i += 32 * (u64)DEC_AHEAD;
+    }
     while (i < nn) {
       f32 v = src[i];
       sq = fmaf(v, v, sq);
@@ -165,17 +201,13 @@ __device__ __forceinline__ void mix_row(
     f32* dst = out + ((u64)((i64)q * out_plane) + base);
     i32 i = tid;
     while (i < n) {
+      f32 vs[DEC_MIX_STATES];
+      for (i32 s = 0; s < total; s += 1) {
+        vs[s] = s < states ? stack[(u64)((i64)s * plane) + base + (u64)i] : cur[base + (u64)i];
+      }
       f32 acc = 0.0f;
-      i32 s = 0;
-      while (s < total) {
-        f32 v;
-        if (s < states) {
-          v = stack[(u64)((i64)s * plane) + base + (u64)i];
-        } else {
-          v = cur[base + (u64)i];
-        }
-        acc = fmaf(COEF[(u64)q * DEC_MIX_STATES + (u64)s], v, acc);
-        s += 1;
+      for (i32 s = 0; s < total; s += 1) {
+        acc = fmaf(COEF[(u64)q * DEC_MIX_STATES + (u64)s], vs[s], acc);
       }
       dst[(u64)i] = acc;
       i += step;
@@ -193,6 +225,12 @@ __device__ __forceinline__ void norm_row(
   i32 step = (i32)blockDim.x;
   f32 partial = 0.0f;
   i32 i = tid;
+  while (i + (DEC_AHEAD - 1) * step < n) {
+    f32 v[DEC_AHEAD];
+    for (i32 b = 0; b < DEC_AHEAD; b += 1) v[b] = x[(u64)(i + b * step)];
+    for (i32 b = 0; b < DEC_AHEAD; b += 1) partial = fmaf(v[b], v[b], partial);
+    i += DEC_AHEAD * step;
+  }
   while (i < n) {
     f32 v = x[(u64)i];
     partial = fmaf(v, v, partial);
@@ -200,6 +238,21 @@ __device__ __forceinline__ void norm_row(
   }
   f32 inv = 1.0f / sqrtf(block_reduce_sum(partial) / (f32)n + eps);
   i = tid;
+  while (i + (DEC_AHEAD - 1) * step < n) {
+    f32 xv[DEC_AHEAD];
+    f32 wv[DEC_AHEAD];
+    for (i32 b = 0; b < DEC_AHEAD; b += 1) {
+      xv[b] = x[(u64)(i + b * step)];
+      wv[b] = weight[(u64)(i + b * step)];
+    }
+    for (i32 b = 0; b < DEC_AHEAD; b += 1) {
+      u64 e = (u64)(i + b * step);
+      f32 v = xv[b] * inv * wv[b];
+      x[e] = v;
+      out[nv != 0 ? byte_order(e) : e] = f2h(v);
+    }
+    i += DEC_AHEAD * step;
+  }
   while (i < n) {
     f32 v = x[(u64)i] * inv * weight[(u64)i];
     x[(u64)i] = v;
@@ -223,6 +276,19 @@ __device__ __forceinline__ void pair_inv(const f32* x, const f32* msg, f32* inv,
   f32 sq = 0.0f;
   f32 mq = 0.0f;
   i32 i = tid;
+  while (i + (DEC_AHEAD - 1) * step < n) {
+    f32 av[DEC_AHEAD];
+    f32 bv[DEC_AHEAD];
+    for (i32 b = 0; b < DEC_AHEAD; b += 1) {
+      av[b] = x[(u64)(i + b * step)];
+      bv[b] = msg[(u64)(i + b * step)];
+    }
+    for (i32 b = 0; b < DEC_AHEAD; b += 1) {
+      sq = fmaf(av[b], av[b], sq);
+      mq = fmaf(bv[b], bv[b], mq);
+    }
+    i += DEC_AHEAD * step;
+  }
   while (i < n) {
     f32 a = x[(u64)i];
     f32 b = msg[(u64)i];
@@ -321,6 +387,25 @@ extern "C" __global__ void ink_dec_gate(
   // side of the [x, msg] seam.
   f32 acc = 0.0f;
   i32 i = 2 * tid;
+  while (i + 2 * (DEC_AHEAD - 1) * step < 2 * n) {
+    f32 v0[DEC_AHEAD], v1[DEC_AHEAD], r0[DEC_AHEAD], r1[DEC_AHEAD], sc[DEC_AHEAD];
+    for (i32 b = 0; b < DEC_AHEAD; b += 1) {
+      i32 e = i + 2 * b * step;
+      if (e < n) {
+        pair(x + (at + (u64)e), &v0[b], &v1[b]);
+        sc[b] = inv_x;
+      } else {
+        pair(msg + (at + (u64)(e - n)), &v0[b], &v1[b]);
+        sc[b] = inv_m;
+      }
+      pair(row + (u64)e, &r0[b], &r1[b]);
+    }
+    for (i32 b = 0; b < DEC_AHEAD; b += 1) {
+      acc = fmaf(r0[b], v0[b] * sc[b], acc);
+      acc = fmaf(r1[b], v1[b] * sc[b], acc);
+    }
+    i += 2 * DEC_AHEAD * step;
+  }
   while (i < 2 * n) {
     f32 v0;
     f32 v1;
@@ -372,6 +457,26 @@ extern "C" __global__ void ink_dec_ctrl(
     f32 g = 0.0f;
     f32 f = 0.0f;
     u64 k = 0;
+    // The row and the message are read here, ahead of the gate products.
+    u64 at = (j * rows + t) * nu + i;
+    f32 a = x[at];
+    f32 m = msg[at];
+    while ((ru & 1) == 0 && k + 2 * (u64)DEC_AHEAD <= ru) {
+      f32 g0[DEC_AHEAD], g1[DEC_AHEAD], f0[DEC_AHEAD], f1[DEC_AHEAD];
+      for (i32 b = 0; b < DEC_AHEAD; b += 1) {
+        pair(gr + k + 2 * (u64)b, &g0[b], &g1[b]);
+        pair(fr + k + 2 * (u64)b, &f0[b], &f1[b]);
+      }
+      for (i32 b = 0; b < DEC_AHEAD; b += 1) {
+        f32 a0 = GATE[k + 2 * (u64)b];
+        f32 a1 = GATE[k + 2 * (u64)b + 1];
+        g = fmaf(g0[b], a0, g);
+        f = fmaf(f0[b], a0, f);
+        g = fmaf(g1[b], a1, g);
+        f = fmaf(f1[b], a1, f);
+      }
+      k += 2 * (u64)DEC_AHEAD;
+    }
     while ((ru & 1) == 0 && k + 1 < ru) {
       f32 g0;
       f32 g1;
@@ -391,9 +496,7 @@ extern "C" __global__ void ink_dec_ctrl(
       g = fmaf(gr[k], GATE[k], g);
       f = fmaf(fr[k], GATE[k], f);
     }
-    u64 at = (j * rows + t) * nu + i;
-    f32 a = x[at];
-    x[at] = a - tanhf(f) * a + tanhf(g) * msg[at];
+    x[at] = a - tanhf(f) * a + tanhf(g) * m;
   }
 }
 

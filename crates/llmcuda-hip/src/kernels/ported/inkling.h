@@ -56,6 +56,8 @@ extern "C" __global__ void ink_mix(
   // The most states blended and the most queries answered.
   const u64 MIX_STATES = 8;
   const u64 MIX_QUERIES = 4;
+  // Iterations whose loads are issued together.
+  const i32 MIX_AHEAD = 8;
   __shared__ f32 INV[MIX_STATES];
   __shared__ f32 COEF[MIX_STATES * MIX_QUERIES];
   i32 tid = (i32)threadIdx.x;
@@ -65,7 +67,15 @@ extern "C" __global__ void ink_mix(
   for (i32 s = 0; s < states; s += 1) {
     const f32* row = stack + (u64)((i64)s * plane + t * (i64)n);
     f32 partial = 0.0f;
-    for (i32 i = tid; i < n; i += step) {
+    i32 i = tid;
+    // Loads a batch ahead of the sum they feed, as in inkling_decode.h.
+    while (i + (MIX_AHEAD - 1) * step < n) {
+      f32 v[MIX_AHEAD];
+      for (i32 b = 0; b < MIX_AHEAD; b += 1) v[b] = row[i + b * step];
+      for (i32 b = 0; b < MIX_AHEAD; b += 1) partial = fmaf(v[b], v[b], partial);
+      i += MIX_AHEAD * step;
+    }
+    for (; i < n; i += step) {
       f32 v = row[i];
       partial = fmaf(v, v, partial);
     }
@@ -80,7 +90,17 @@ extern "C" __global__ void ink_mix(
     for (i32 s = 0; s < states; s += 1) {
       const f32* row = stack + (u64)((i64)s * plane + t * (i64)n);
       f32 partial = 0.0f;
-      for (i32 i = tid; i < n; i += step) {
+      i32 i = tid;
+      while (i + (MIX_AHEAD - 1) * step < n) {
+        f32 v[MIX_AHEAD], qv[MIX_AHEAD];
+        for (i32 b = 0; b < MIX_AHEAD; b += 1) {
+          v[b] = row[i + b * step];
+          qv[b] = query[i + b * step];
+        }
+        for (i32 b = 0; b < MIX_AHEAD; b += 1) partial = fmaf(v[b], qv[b], partial);
+        i += MIX_AHEAD * step;
+      }
+      for (; i < n; i += step) {
         partial = fmaf(row[i], query[i], partial);
       }
       f32 total = block_reduce_sum(partial);
@@ -116,10 +136,13 @@ extern "C" __global__ void ink_mix(
   for (i32 q = 0; q < n_queries; q += 1) {
     f32* dst = out + (u64)((i64)q * plane + t * (i64)n);
     for (i32 i = tid; i < n; i += step) {
+      f32 vs[MIX_STATES];
+      for (i32 s = 0; s < states; s += 1) {
+        vs[s] = stack[(u64)((i64)s * plane + t * (i64)n + (i64)i)];
+      }
       f32 acc = 0.0f;
       for (i32 s = 0; s < states; s += 1) {
-        f32 v = stack[(u64)((i64)s * plane + t * (i64)n + (i64)i)];
-        acc = fmaf(COEF[(u64)q * MIX_STATES + (u64)s], v, acc);
+        acc = fmaf(COEF[(u64)q * MIX_STATES + (u64)s], vs[s], acc);
       }
       dst[i] = acc;
     }

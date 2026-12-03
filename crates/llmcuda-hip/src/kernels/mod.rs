@@ -16,8 +16,12 @@
 //! `inkling2_loop` runs on. That is [`layer_ops`], the fp16 GEMM ([`hgemm`],
 //! without its vendor-library path), [`inkling`], the expert router
 //! ([`k2_route`]) and the Q8_0 split ([`q8_repack`]). The Qwen kernel sets
-//! — Gated DeltaNet, the MoE dispatch, the int8 GEMMs — are not here, and
-//! neither is the vision tower's.
+//! — Gated DeltaNet, the MoE dispatch, the int8 GEMMs — are not here.
+//!
+//! The vision tower's set ([`vision`]) is: its elementwise and row kernels
+//! are ported like the rest, and its three binary16 GEMMs, which the CUDA
+//! backend hands to cuBLASLt, are a kernel of this backend's own
+//! (`native/vision_gemm.h`).
 //!
 //! The `inkling2_loop` drafter adds two more. [`dspark`] is its glue, whose
 //! CUDA source is plain dialect and compiles here unchanged
@@ -61,6 +65,11 @@ pub mod layer_ops;
 #[allow(rustdoc::broken_intra_doc_links)]
 #[path = "../../../llmcuda-cuda/src/kernels/q8_repack.rs"]
 pub mod q8_repack;
+// Its documentation links to neighbours it has in the CUDA crate.
+#[allow(rustdoc::broken_intra_doc_links)]
+#[path = "../../../llmcuda-cuda/src/kernels/vision.rs"]
+pub mod vision;
+mod vision_gemm;
 
 /// The Rust source the ported kernels render, carried for the tests that
 /// check a launch contract against a kernel's source — the same text the
@@ -73,6 +82,7 @@ pub const RUST_KERNELS_SRC: &str = concat!(
     include_str!("../../../../device-kernels/src/inkling.rs"),
     include_str!("../../../../device-kernels/src/inkling_decode.rs"),
     include_str!("../../../../device-kernels/src/k2.rs"),
+    include_str!("../../../../device-kernels/src/vision.rs"),
 );
 
 /// The text of one function of [`RUST_KERNELS_SRC`], from its `fn` line to
@@ -105,6 +115,7 @@ const PORTED_SRC: &str = concat!(
     include_str!("ported/inkling.h"),
     include_str!("ported/inkling_decode.h"),
     include_str!("ported/k2_dispatch.h"),
+    include_str!("ported/vision.h"),
 );
 
 /// Lanes of a warp the ported kernels are written for.
@@ -143,6 +154,13 @@ const DECODE_GEMM_SRC: &str = concat!(
     include_str!("native/wmma.h"),
     include_str!("native/weights.h"),
     include_str!("native/decode_gemm.h"),
+);
+
+/// The vision tower's binary16 GEMMs on the wave matrix multiply, which
+/// [`vision_gemm`] launches where the CUDA backend calls its vendor library.
+const VISION_GEMM_SRC: &str = concat!(
+    include_str!("native/wmma.h"),
+    include_str!("native/vision_gemm.h"),
 );
 
 /// The decode half of the generic attention set: flash decoding with a

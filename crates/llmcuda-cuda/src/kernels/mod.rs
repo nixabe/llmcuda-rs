@@ -31,6 +31,7 @@ pub mod mma;
 pub mod moe;
 pub mod q8_repack;
 pub mod vision;
+mod vision_gemm;
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};

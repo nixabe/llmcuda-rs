@@ -82,3 +82,33 @@ pub fn decode_gemm_warps(_k: u32) -> u32 {
 /// arguments. Here they do: a wave whose 64 slots are all empty returns
 /// before it unpacks a weight (`native/hgemm.h`).
 pub const GROUPED_GEMM_TAKES_SLOTS: bool = true;
+
+/// Token slots a tile of a grouped GEMM may hold on this backend
+/// (`kernels::hgemm::HgemmKernels::gemm_grouped_packed`): the CUDA block's
+/// 128, as eight waves, or 32 as four (`native/hgemm.h`).
+pub const GROUPED_TILES: &[usize] = &[32, 128];
+
+/// Threads of a grouped GEMM block whose tiles hold `tile` slots.
+#[inline(always)]
+pub fn grouped_block_threads(tile: usize) -> u32 {
+    if tile == 32 { 128 } else { 256 }
+}
+
+/// Slots a tile of a dispatch of `pairs` (token, expert) pairs over
+/// `experts` experts holds (`kernels::inkling::InkDispatch`): 32 up to 64
+/// pairs an expert, the GEMM block's 128 past that.
+///
+/// A dispatch pads each expert's run to a whole tile, so a pass of 256 rows
+/// of eight, sixteen pairs an expert, is 2,048 pairs in 18,432 slots of
+/// 128-slot tiles and in 6,144 of 32-slot ones; the expert scratch is by
+/// the slot, and so is the grouped GEMM's work. Past 64 pairs an expert a
+/// wide tile's waves contract twice the tokens for one unpack of the
+/// weights, which is worth more. Prefill on a Radeon RX 9070
+/// (Inkling-2-Mini-LV-IQ2_S, `bench_inkling 4096 8 1`, tok/s, 128-slot
+/// tiles then 32): 742 and 912 at passes of 128 rows, 1,112 and 1,281 at
+/// 256, 1,466 and 1,541 at 512, 1,785 and 1,795 at 1,024, 1,819 and 1,750
+/// at 2,048.
+#[inline(always)]
+pub fn dispatch_tile(pairs: usize, experts: usize) -> usize {
+    if pairs <= 64 * experts { 32 } else { 128 }
+}

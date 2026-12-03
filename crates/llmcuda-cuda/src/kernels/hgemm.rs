@@ -47,6 +47,10 @@ use std::sync::Arc;
 
 /// Tokens per block tile.
 pub const HGEMM_BM: usize = 128;
+
+/// Token slots a tile of [`HgemmKernels::gemm_grouped_packed`] may hold on
+/// this backend. [`HGEMM_BM`] is always one of them.
+pub const GROUPED_TILES: &[usize] = crate::dev::GROUPED_TILES;
 /// Contraction elements per stage; also the Q8_0 block, so one scale a row.
 pub const HGEMM_BK: usize = 32;
 
@@ -1271,6 +1275,10 @@ impl HgemmKernels {
     /// leaves them: `slots[m]` is `empty` where slot `m` of `x` holds no
     /// row, and within a tile no filled slot follows an empty one.
     ///
+    /// A tile holds `slots.len() / owners.len()` slots, which has to be one
+    /// of [`GROUPED_TILES`]: [`HGEMM_BM`] on every backend, and whatever
+    /// narrower tile a backend has a block for.
+    ///
     /// The rows of filled slots are what [`Self::gemm_grouped`] gives them,
     /// bit for bit. The rows of empty slots are the backend's: it may
     /// contract them like any other, from whatever `x` holds there, or
@@ -1293,7 +1301,6 @@ impl HgemmKernels {
         k: usize,
         wide: bool,
     ) -> Result<(), HgemmError> {
-        need("grouped gemm slots", slots.len(), owners.len() * HGEMM_BM)?;
         self.grouped(
             stream,
             w,
@@ -1328,7 +1335,19 @@ impl HgemmKernels {
             return Err(HgemmError::RaggedContraction { k });
         }
         let tiles = owners.len();
-        let tokens = tiles * HGEMM_BM;
+        let tile = match slots {
+            Some((table, _)) if tiles > 0 => {
+                let tile = table.len() / tiles;
+                if table.len() != tiles * tile || !GROUPED_TILES.contains(&tile) {
+                    return Err(HgemmError::Unsupported(
+                        "a grouped GEMM tile of a size this backend has no block for",
+                    ));
+                }
+                tile
+            }
+            _ => HGEMM_BM,
+        };
+        let tokens = tiles * tile;
         need("grouped gemm x", x.len(), tokens * k)?;
         need("grouped gemm out", out.len(), tokens * n_rows)?;
         if let Some(s) = scales {
@@ -1399,7 +1418,7 @@ impl HgemmKernels {
         let bn = if wide { 256 } else { 128 };
         let cfg = LaunchDims {
             grid_dim: (n_rows.div_ceil(bn) as u32, tiles as u32, 1),
-            block_dim: (256, 1, 1),
+            block_dim: (crate::dev::grouped_block_threads(tile), 1, 1),
             shared_mem_bytes: 0,
         };
         let (m_i, n_i, k_i) = (tokens as i32, n_rows as i32, k as i32);

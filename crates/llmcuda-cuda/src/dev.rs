@@ -61,3 +61,22 @@ pub fn decode_gemm_warps(k: u32) -> u32 {
 /// arguments. Not here: the CUDA kernels contract every slot of an owned
 /// tile, and are launched with the arguments they always had.
 pub const GROUPED_GEMM_TAKES_SLOTS: bool = false;
+
+/// Token slots a tile of a grouped GEMM may hold on this backend
+/// (`kernels::hgemm::HgemmKernels::gemm_grouped_packed`): the block's 128
+/// and nothing else.
+pub const GROUPED_TILES: &[usize] = &[128];
+
+/// Threads of a grouped GEMM block whose tiles hold `tile` slots.
+#[inline(always)]
+pub fn grouped_block_threads(_tile: usize) -> u32 {
+    256
+}
+
+/// Slots a tile of a dispatch of `pairs` (token, expert) pairs over
+/// `experts` experts holds (`kernels::inkling::InkDispatch`): on this
+/// backend, always the GEMM block's.
+#[inline(always)]
+pub fn dispatch_tile(_pairs: usize, _experts: usize) -> usize {
+    128
+}

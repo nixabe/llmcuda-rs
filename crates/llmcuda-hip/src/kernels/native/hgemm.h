@@ -13,7 +13,9 @@
 // with the matrix its owner names, and takes two arguments the CUDA entry
 // does not (`dev::GROUPED_GEMM_TAKES_SLOTS`): `slots`, null or a table of
 // what each token slot holds, and the value `empty` that marks one holding
-// nothing.
+// nothing. A grouped launch of 128 threads is of 32-token tiles
+// (`dev::GROUPED_TILES`): four waves, each the tile's 32 tokens by BN / 4
+// rows.
 //
 // What differs from the CUDA kernel is inside a block. A wave owns 64
 // tokens by WN rows and reads its operands straight from global memory: a
@@ -28,7 +30,7 @@
 #define HG_BM 128
 #define HG_GROUP 4
 
-template <int FMT, int WN, bool G>
+template <int FMT, int WN, bool G, int TILE = HG_BM>
 __device__ __forceinline__ void hg_gemm(
     const unsigned char* __restrict__ w, const unsigned short* __restrict__ ws,
     const unsigned short* __restrict__ x, float* __restrict__ out, float* __restrict__ part,
@@ -37,7 +39,9 @@ __device__ __forceinline__ void hg_gemm(
     long long wstride = 0, long long wsstride = 0, const int* __restrict__ slots = nullptr,
     int empty = 0) {
   constexpr int BN = 4 * WN;
-  constexpr int MT = 4;        // 16-token tiles a wave owns
+  // 16-token tiles a wave owns: a block's waves are 2 x 4 over 128 tokens,
+  // or 1 x 4 over a grouped launch's 32.
+  constexpr int MT = TILE == HG_BM ? 4 : TILE / 16;
   constexpr int NT = WN / 16;  // 16-row tiles a wave owns
 
   const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
@@ -51,14 +55,14 @@ __device__ __forceinline__ void hg_gemm(
     const int first = (lin / per) * HG_GROUP;
     const int gs = min(HG_GROUP, mt - first);
     const int r = lin % per;
-    m0 = (first + r % gs) * HG_BM;
+    m0 = (first + r % gs) * TILE;
     n0 = (r / gs) * BN;
   }
   // For the low-bit formats the scale-stride argument is not a stride: it
   // is the row distance between tile partners, zero for NVFP4 as stored.
   const int partner = FMT >= 2 ? (int)wsstride : 0;
   if (G) {
-    const int owner = owners[m0 / HG_BM];
+    const int owner = owners[m0 / TILE];
     if (owner < 0) return;
     w += (long long)owner * wstride;
     if (FMT == 0) ws += (long long)owner * wsstride;
@@ -135,8 +139,13 @@ __device__ __forceinline__ void hg_gemm(
       const int* __restrict__ owners, const float* __restrict__ escale, long long wstride,   \
       long long wsstride, int M, int N, int K, float alpha, float wscale,                    \
       const int* __restrict__ slots, int empty) {                                            \
-    hg_gemm<FMT, WN, true>(w, ws, x, out, out, M, N, K, N, 0, alpha, wscale, K >> 5, owners, \
-                           escale, wstride, wsstride, slots, empty);                         \
+    if (blockDim.x == 256) {                                                                 \
+      hg_gemm<FMT, WN, true>(w, ws, x, out, out, M, N, K, N, 0, alpha, wscale, K >> 5,       \
+                             owners, escale, wstride, wsstride, slots, empty);               \
+    } else {                                                                                 \
+      hg_gemm<FMT, WN, true, 32>(w, ws, x, out, out, M, N, K, N, 0, alpha, wscale, K >> 5,   \
+                                 owners, escale, wstride, wsstride, slots, empty);           \
+    }                                                                                        \
   }
 
 HG_ENTRY(hg_q8_256, 0, 64)

@@ -80,10 +80,14 @@ const REDUCE_SHARED: u32 = 8 * 4;
 /// Device-side grouping of `(token, expert)` pairs into expert-owned tiles.
 ///
 /// `sorted` lists pair ids by expert, each expert's run padded to whole
-/// [`INK_TILE`]-slot tiles with the sentinel `pairs`; `owners[tile]` is the
-/// expert a tile belongs to, or negative. `slot_of[pair]` is where the pair
-/// landed. The capacity is the natural tile count plus one padded run per
-/// expert that can hold a pair, so no routing can overflow it.
+/// tiles with the sentinel `pairs`; `owners[tile]` is the expert a tile
+/// belongs to, or negative. `slot_of[pair]` is where the pair landed. The
+/// capacity is the natural tile count plus one padded run per expert that
+/// can hold a pair, so no routing can overflow it.
+///
+/// A tile is [`Self::tile`] slots: [`INK_TILE`], or fewer where the backend
+/// has a grouped GEMM block for fewer and the pass is small enough that
+/// the padding, a tile an expert, would be most of the slots.
 pub struct InkDispatch {
     counts: CudaSlice<i32>,
     starts: CudaSlice<i32>,
@@ -93,6 +97,7 @@ pub struct InkDispatch {
     tokens: usize,
     topk: usize,
     experts: usize,
+    tile: usize,
 }
 
 impl InkDispatch {
@@ -110,17 +115,29 @@ impl InkDispatch {
         // An expert's run is padded to a whole tile only if it has a pair,
         // and no more experts have one than there are pairs.
         let pairs = tokens * topk;
-        let capacity = pairs.div_ceil(INK_TILE) + experts.min(pairs);
+        let tile = crate::dev::dispatch_tile(pairs, experts);
+        if !super::hgemm::GROUPED_TILES.contains(&tile) {
+            return Err(InklingError::Shape(
+                "a dispatch tile the grouped GEMM has no block for",
+            ));
+        }
+        let capacity = pairs.div_ceil(tile) + experts.min(pairs);
         Ok(Self {
             counts: Cuda::alloc_zeros::<i32>(stream, experts * 128)?,
             starts: Cuda::alloc_zeros::<i32>(stream, experts)?,
-            sorted: Cuda::alloc_zeros::<i32>(stream, capacity * INK_TILE)?,
+            sorted: Cuda::alloc_zeros::<i32>(stream, capacity * tile)?,
             owners: Cuda::alloc_zeros::<i32>(stream, capacity)?,
             slot_of: Cuda::alloc_zeros::<i32>(stream, tokens * topk)?,
             tokens,
             topk,
             experts,
+            tile,
         })
+    }
+
+    /// Slots a tile holds.
+    pub fn tile(&self) -> usize {
+        self.tile
     }
 
     /// Tiles the launch grids cover.
@@ -128,7 +145,7 @@ impl InkDispatch {
         self.owners.len()
     }
 
-    /// Slots: `tiles * INK_TILE`.
+    /// Slots: `tiles * tile`.
     pub fn slots(&self) -> usize {
         self.sorted.len()
     }
@@ -765,7 +782,7 @@ impl InklingKernels {
     ) -> Result<(), InklingError> {
         need("dispatch ids", ids.len(), d.tokens * d.topk)?;
         let pairs = (d.tokens * d.topk) as i32;
-        let (experts, capacity, tile) = (d.experts as i32, d.owners.len() as i32, INK_TILE as i32);
+        let (experts, capacity, tile) = (d.experts as i32, d.owners.len() as i32, d.tile as i32);
         let per_expert = cfg((d.experts, 1, 1), 128, 0);
         // SAFETY: one block an expert with disjoint counts and padded runs;
         // the capacity includes one padded run per expert.
@@ -807,7 +824,7 @@ impl InklingKernels {
         need("gather x", x.len(), d.tokens * n)?;
         need("gather xs", xs.len(), d.slots() * n)?;
         let (n_i, topk) = (n as i32, d.topk as i32);
-        let (pairs, tile) = ((d.tokens * d.topk) as i32, INK_TILE as i32);
+        let (pairs, tile) = ((d.tokens * d.topk) as i32, d.tile as i32);
         let grid = cfg((d.slots(), n.div_ceil(256), 1), 256, 0);
         let mut b = Cuda::launch(stream, &self.gather_half);
         b.arg(x)
@@ -840,7 +857,7 @@ impl InklingKernels {
     ) -> Result<(), InklingError> {
         need("situ gate_up", gate_up.len(), d.slots() * 2 * width)?;
         need("situ out", out.len(), d.slots() * width)?;
-        let (w, tile) = (width as i32, INK_TILE as i32);
+        let (w, tile) = (width as i32, d.tile as i32);
         let mut b = Cuda::launch(stream, &self.situ_half);
         b.arg(gate_up)
             .arg(&d.owners)

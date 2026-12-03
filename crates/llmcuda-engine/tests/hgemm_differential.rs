@@ -350,27 +350,36 @@ fn half_gemm_matches_its_rounding_contract() {
 
 /// The grouped launch: each 128-token tile against the matrix its owner
 /// names, scaled by that owner's factor; unowned tiles untouched.
-/// `gemm_grouped_packed` says which slots of a tile hold a row. The rows of
-/// filled slots have to be what `gemm_grouped` gives them, bit for bit,
-/// whatever a backend does about the empty ones; a tile nobody owns stays
-/// as it was.
+/// `gemm_grouped_packed` says which slots of a tile hold a row, and by the
+/// table's length how many slots a tile is. The rows of filled slots have
+/// to be what `gemm_grouped` gives the same rows as slots of 128-slot
+/// tiles, bit for bit, whatever a backend does about the empty ones and
+/// whichever of its tile sizes is used; a tile nobody owns stays as it
+/// was.
 #[test]
 fn a_packed_grouped_gemm_gives_filled_slots_what_the_unpacked_one_does() {
+    for &tile in llmcuda_cuda::kernels::hgemm::GROUPED_TILES {
+        packed_against_unpacked(tile);
+    }
+}
+
+fn packed_against_unpacked(tile: usize) {
     let Some(ctx) = device() else { return };
     let stream = Cuda::default_stream(&ctx);
     let mma = Q8Repack::new(&ctx).expect("the Q8_0 repack loads");
     let hg = HgemmKernels::new(&ctx).expect("fp16 GEMM kernels compile");
     let (stack, rows, k) = (4usize, 130usize, 192usize);
     // A full tile, one nobody owns, and tiles filled to under a sub-tile,
-    // exactly half, one past half, and not at all.
-    let owners: Vec<i32> = vec![1, -1, 2, 0, 1, 3];
-    let filled = [128usize, 0, 5, 64, 65, 0];
+    // exactly half, one past half, and not at all. Eight tiles of 32 are
+    // two of 128, which is what the unpacked launch takes.
+    let owners: Vec<i32> = vec![1, -1, 2, 0, 1, 3, 2, 2];
+    let filled = [tile, 0, 5, tile / 2, tile / 2 + 1, 0, 1, tile - 1];
     let tiles = owners.len();
-    let tokens = tiles * 128;
+    let tokens = tiles * tile;
     const EMPTY: i32 = 9999;
     let slots: Vec<i32> = (0..tokens)
         .map(|m| {
-            if m % 128 < filled[m / 128] {
+            if m % tile < filled[m / tile] {
                 m as i32
             } else {
                 EMPTY
@@ -396,14 +405,27 @@ fn a_packed_grouped_gemm_gives_filled_slots_what_the_unpacked_one_does() {
             q: &wq,
             scales: &ws,
         };
-        let mut plain = Cuda::upload(&stream, &prior).unwrap();
+        // The reference: the same rows as slots of 128-slot tiles, one
+        // owner a tile, which the unpacked launch contracts whole. A tile
+        // of the reference holds one tile of the packed launch at its
+        // front and rows nobody compares after it.
+        let wide_tokens = tiles * 128;
+        let mut wide_x = vec![0.0f32; wide_tokens * k];
+        for t in 0..tiles {
+            wide_x[t * 128 * k..][..tile * k].copy_from_slice(&x[t * tile * k..][..tile * k]);
+        }
+        let wxd = Cuda::upload(&stream, &wide_x).unwrap();
+        let mut wxh = Cuda::alloc_zeros::<u16>(&stream, wide_tokens * k).unwrap();
+        hg.to_half(&stream, &wxd, &mut wxh, wide_tokens * k)
+            .unwrap();
+        let mut plain = Cuda::alloc_zeros::<f32>(&stream, wide_tokens * rows).unwrap();
         hg.gemm_grouped(
             &stream,
             weight(),
             stack,
             &d_owners,
             None,
-            &xh,
+            &wxh,
             &mut plain,
             rows,
             k,
@@ -429,16 +451,17 @@ fn a_packed_grouped_gemm_gives_filled_slots_what_the_unpacked_one_does() {
         let plain = Cuda::download(&stream, &plain).unwrap();
         let packed = Cuda::download(&stream, &packed).unwrap();
         for (m, &slot) in slots.iter().enumerate() {
-            let (tile, row) = (m / 128, m * rows..(m + 1) * rows);
-            if owners[tile] < 0 {
+            let (t, row) = (m / tile, m * rows..(m + 1) * rows);
+            let want = (t * 128 + m % tile) * rows..(t * 128 + m % tile + 1) * rows;
+            if owners[t] < 0 {
                 assert!(
                     packed[row.clone()] == prior[row],
-                    "slot {m} of a tile nobody owns was written (wide {wide})"
+                    "slot {m} of a tile nobody owns was written (tile {tile}, wide {wide})"
                 );
             } else if slot != EMPTY {
                 assert!(
-                    packed[row.clone()] == plain[row.clone()] && plain[row.clone()] != prior[row],
-                    "filled slot {m} differs from the unpacked launch (wide {wide})"
+                    packed[row.clone()] == plain[want] && packed[row.clone()] != prior[row],
+                    "filled slot {m} differs from the unpacked launch (tile {tile}, wide {wide})"
                 );
             }
         }

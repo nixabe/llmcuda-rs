@@ -63,7 +63,11 @@ that is killed when the GUI exits, however it exits; on Linux it receives
   right field, and for a drafter also selects `--spec-type spec-dflash`.
 - **Console** — the server's output, colour-coded by level, with the GUI's
   own lines (the command, the exit status) in blue. Keeps the last 100,000
-  lines.
+  lines. Text selects as in a terminal: drag across lines, double-click for
+  a run of non-blank characters (a path, a URL), triple-click for a line,
+  shift-click to extend; Ctrl+C (⌘C) copies and Ctrl+A (⌘A) selects
+  everything kept. Line numbers are left out of a selection. Following
+  pauses while a drag is in progress.
 - **Monitor** — per GPU: utilisation and memory with two minutes of history,
   and where the source has them, temperature, power, clocks, fan, and the
   memory the engine process holds. For the engine: status, PID, uptime,
@@ -121,7 +125,7 @@ status bar.
 
 Since then the form has been filled in by hand and a launch has reached
 serving, with status, PID, uptime and the model name from `/v1/models` in
-the header. Not yet exercised: the Monitor page, hiding to and
+the header. Not yet exercised: the Monitor page, selecting in the Console, hiding to and
 restoring from the tray. The Linux and macOS paths (amdgpu sysfs, the SNI
 tray, `PR_SET_PDEATHSIG`) are selected by `cfg` and have not been compiled
 or run; NVML has not been run against a live NVIDIA driver.

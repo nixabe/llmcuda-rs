@@ -3,12 +3,12 @@
 
 use gpui::{
     AnyElement, App, ClickEvent, Context, ElementId, Entity, FocusHandle, PathPromptOptions,
-    ScrollStrategy, SharedString, Subscription, UniformListScrollHandle, Window, div, prelude::*,
-    px, uniform_list,
+    SharedString, Subscription, Window, div, prelude::*, px,
 };
 use std::path::PathBuf;
 
-use crate::engine::{self, Engine, Level, Status};
+use crate::console::Console;
+use crate::engine::{self, Engine, Status};
 use crate::form::{self, FormChanged, LaunchForm};
 use crate::models::{self, ModelFile, Role};
 use crate::monitor::{self, GpuSample, Monitor, Target};
@@ -49,9 +49,7 @@ pub struct Workspace {
     models: Vec<ModelFile>,
     scanning: bool,
     scanned: Option<PathBuf>,
-    console_scroll: UniformListScrollHandle,
-    follow: bool,
-    console_seen: usize,
+    console: Entity<Console>,
     /// Why the last start was refused.
     notice: Option<String>,
     /// The next window close is a hide, whatever `close_to_tray` says.
@@ -116,6 +114,7 @@ impl Workspace {
             }),
         ];
         let follow = settings.follow_console;
+        let console = cx.new(|cx| Console::new(engine.clone(), follow, cx));
         let mut workspace = Self {
             page: Page::Launch,
             settings,
@@ -126,9 +125,7 @@ impl Workspace {
             models: Vec::new(),
             scanning: false,
             scanned: None,
-            console_scroll: UniformListScrollHandle::new(),
-            follow,
-            console_seen: 0,
+            console,
             notice: None,
             hide_requested: false,
             focus_handle: cx.focus_handle(),
@@ -150,7 +147,7 @@ impl Workspace {
     pub fn save(&mut self, cx: &App) {
         self.form.read(cx).store(&mut self.settings, cx);
         self.settings.models_dir = self.models_dir.read(cx).text().trim().to_owned();
-        self.settings.follow_console = self.follow;
+        self.settings.follow_console = self.console.read(cx).follow;
         self.settings.save();
     }
 
@@ -162,7 +159,8 @@ impl Workspace {
                 self.engine
                     .update(cx, |engine, cx| engine.start(launch, cx));
                 self.page = Page::Console;
-                self.follow = true;
+                self.console
+                    .update(cx, |console, cx| console.follow_output(cx));
             }
             Err(error) => {
                 self.notice = Some(error);
@@ -184,7 +182,8 @@ impl Workspace {
                 self.engine
                     .update(cx, |engine, cx| engine.restart(launch, cx));
                 self.page = Page::Console;
-                self.follow = true;
+                self.console
+                    .update(cx, |console, cx| console.follow_output(cx));
             }
             Err(error) => {
                 self.notice = Some(error);
@@ -662,121 +661,6 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn render_console(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let engine = self.engine.read(cx);
-        let count = engine.lines().len();
-        let seen = engine.evicted() + count;
-        if self.follow && seen != self.console_seen && count > 0 {
-            self.console_scroll
-                .scroll_to_item(count - 1, ScrollStrategy::Bottom);
-        }
-        self.console_seen = seen;
-        let evicted = engine.evicted();
-        let list = uniform_list(
-            "console",
-            count,
-            cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
-                let engine = this.engine.read(cx);
-                range
-                    .filter_map(|index| {
-                        let line = engine.lines().get(index)?;
-                        let color = match line.level {
-                            Level::Info => theme::text(),
-                            Level::Debug => theme::muted(),
-                            Level::Warn => theme::amber(),
-                            Level::Error => theme::red(),
-                            Level::Gui => theme::accent(),
-                        };
-                        Some(
-                            div()
-                                .flex()
-                                .gap_3()
-                                .px_3()
-                                .h(px(18.))
-                                .whitespace_nowrap()
-                                .child(
-                                    div()
-                                        .w(px(52.))
-                                        .flex_none()
-                                        .text_color(theme::faint())
-                                        .child(format!("{:>6}", evicted + index + 1)),
-                                )
-                                .child(div().text_color(color).child(line.text.clone())),
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            }),
-        )
-        .track_scroll(&self.console_scroll)
-        .flex_1()
-        .font_family(theme::mono())
-        .text_xs();
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .px_4()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(theme::border())
-                    .child(
-                        widgets::checkbox("follow", self.follow, "Follow output").on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.follow = !this.follow;
-                                this.console_seen = 0;
-                                cx.notify();
-                            }),
-                        ),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme::muted())
-                            .child(format!("{count} lines")),
-                    )
-                    .child(
-                        widgets::button("copy-log", "Copy all", Tone::Secondary, count > 0)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                let text = this.engine.read(cx).log_text();
-                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-                            })),
-                    )
-                    .child(
-                        widgets::button("clear-log", "Clear", Tone::Secondary, count > 0).on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.engine.update(cx, |engine, cx| engine.clear_log(cx));
-                            }),
-                        ),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .py_2()
-                    .bg(theme::input_bg())
-                    .when(count == 0, |area| {
-                        area.child(
-                            div()
-                                .p_4()
-                                .text_sm()
-                                .text_color(theme::faint())
-                                .child("The server's output appears here once it starts."),
-                        )
-                    })
-                    .when(count > 0, |area| area.child(list)),
-            )
-            .into_any_element()
-    }
-
     fn render_gpu_card(&self, index: usize, gpu: &GpuSample, cx: &App) -> AnyElement {
         let monitor = self.monitor.read(cx);
         let history = monitor.history(index);
@@ -1074,7 +958,7 @@ impl Render for Workspace {
         let page = match self.page {
             Page::Launch => self.render_launch(cx),
             Page::Models => self.render_models(cx),
-            Page::Console => self.render_console(cx),
+            Page::Console => self.console.clone().into_any_element(),
             Page::Monitor => self.render_monitor(cx),
         };
         div()

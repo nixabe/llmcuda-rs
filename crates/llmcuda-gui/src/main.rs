@@ -16,6 +16,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod console;
 mod engine;
 mod form;
 mod models;
@@ -53,6 +54,7 @@ fn main() {
 
     application().run(|cx: &mut App| {
         cx.bind_keys(text_input::key_bindings());
+        cx.bind_keys(console::key_bindings());
 
         let settings = Settings::load();
         let engine = cx.new(Engine::new);

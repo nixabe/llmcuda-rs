@@ -497,8 +497,13 @@ impl InklingRuntime {
                     .max_image_patches
                     .next_multiple_of(tower.merge_factor() as usize)
                     .max(tower.merge_factor() as usize);
+                let build = if config.inkling.is_some_and(|k| k.vision_on_demand) {
+                    InklingVisionForward::on_demand
+                } else {
+                    InklingVisionForward::new
+                };
                 Some(
-                    InklingVisionForward::new(&ctx, stream.clone(), &tower, &weights, patches)
+                    build(&ctx, stream.clone(), &tower, &weights, patches)
                         .map_err(|e| failed(e.to_string()))?,
                 )
             }
@@ -682,6 +687,7 @@ impl InklingRuntime {
             row += tokens;
         }
         Cuda::synchronize(&self.stream)?;
+        vision.release();
         Ok((spans, Some(rows)))
     }
 

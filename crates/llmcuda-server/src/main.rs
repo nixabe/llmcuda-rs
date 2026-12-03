@@ -719,6 +719,13 @@ fn main() -> std::process::ExitCode {
             .clamp(1, k.serving_pass_rows);
         k.host_embeddings = args.host_embeddings;
         k.draft_context = args.ctx_size_draft;
+        k.vision_on_demand = args.mmproj_on_demand;
+    } else if args.mmproj_on_demand {
+        error!(
+            "model            FAIL — --mmproj-on-demand is implemented for inkling2_loop only;              {} keeps its vision tower on the device",
+            model.architecture
+        );
+        return std::process::ExitCode::FAILURE;
     } else if args.host_embeddings {
         error!(
             "model            FAIL — --host-embeddings is implemented for inkling2_loop only; \

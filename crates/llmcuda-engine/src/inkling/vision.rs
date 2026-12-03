@@ -23,7 +23,11 @@
 //!   accumulate straight onto the residual.
 //!
 //! One instance per worker, every buffer allocated at construction for
-//! `max_patches`; encoding allocates nothing on the device.
+//! `max_patches`; encoding allocates nothing on the device. Built with
+//! [`InklingVisionForward::on_demand`] instead, the tower keeps its weights
+//! converted in host memory and its device buffers only from an encode to
+//! the next [`InklingVisionForward::release`]: about a gigabyte of device
+//! memory, at 4,096 patches, that is not held between images.
 
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
@@ -41,40 +45,37 @@ use llmcuda_model::InklingVisionConfig;
 
 use crate::vision::VisionForwardError;
 
-struct Block {
-    ln1_w: CudaSlice<f16>,
-    ln1_b: CudaSlice<f16>,
-    qkv_w: CudaSlice<f16>,
-    qkv_b: CudaSlice<f16>,
-    out_w: CudaSlice<f16>,
-    out_b: CudaSlice<f16>,
-    ln2_w: CudaSlice<f16>,
-    ln2_b: CudaSlice<f16>,
-    up_w: CudaSlice<f16>,
-    up_b: CudaSlice<f16>,
-    down_w: CudaSlice<f16>,
-    down_b: CudaSlice<f16>,
+/// A transformer block's tensors, `T` a host vector or a device buffer.
+struct Block<T> {
+    ln1_w: T,
+    ln1_b: T,
+    qkv_w: T,
+    qkv_b: T,
+    out_w: T,
+    out_b: T,
+    ln2_w: T,
+    ln2_b: T,
+    up_w: T,
+    up_b: T,
+    down_w: T,
+    down_b: T,
 }
 
-/// The tower resident on one device.
-pub struct InklingVisionForward {
-    kernels: VisionKernels,
-    stream: Arc<CudaStream>,
-    cfg: InklingVisionConfig,
-    max_patches: usize,
-    head_chunk: usize,
+/// Every weight the device reads, as binary16 in the order and layout it
+/// reads them: on the host, or uploaded.
+struct Weights<T> {
+    patch_embed: T,
+    pre_ln_w: T,
+    pre_ln_b: T,
+    blocks: Vec<Block<T>>,
+    mm1_w: T,
+    mm2_w: T,
+}
 
-    patch_embed: CudaSlice<f16>,
-    pre_ln_w: CudaSlice<f16>,
-    pre_ln_b: CudaSlice<f16>,
-    blocks: Vec<Block>,
-    mm1_w: CudaSlice<f16>,
-    mm2_w: CudaSlice<f16>,
-    /// The learned position grid, resized per image on the host.
-    pos_embed_host: Vec<f32>,
-    /// The class token's row: its embedding plus its position embedding.
-    class_row: Vec<f16>,
-
+/// What the tower holds on the device: its weights and the activations of
+/// an image of up to `max_patches` patches.
+struct Device {
+    w: Weights<CudaSlice<f16>>,
     patches_in: CudaSlice<f16>,
     embedded: CudaSlice<f16>,
     x: CudaSlice<f16>,
@@ -88,6 +89,25 @@ pub struct InklingVisionForward {
     merged_mid: CudaSlice<f16>,
     out_f16: CudaSlice<f16>,
     out_f32: CudaSlice<f32>,
+}
+
+/// The tower on one device: resident, or on demand.
+pub struct InklingVisionForward {
+    kernels: VisionKernels,
+    stream: Arc<CudaStream>,
+    cfg: InklingVisionConfig,
+    max_patches: usize,
+    head_chunk: usize,
+
+    /// The weights on the host, kept only by a tower on demand.
+    host: Option<Weights<Vec<f16>>>,
+    /// Everything on the device: always present for a resident tower; for
+    /// one on demand, from an encode to the next release.
+    device: Option<Device>,
+    /// The learned position grid, resized per image on the host.
+    pos_embed_host: Vec<f32>,
+    /// The class token's row: its embedding plus its position embedding.
+    class_row: Vec<f16>,
 
     stage_f16: Vec<f16>,
     stage_pos: Vec<i32>,
@@ -109,6 +129,22 @@ impl InklingVisionForward {
     /// Upload `weights` and allocate for images of up to `max_patches`
     /// patches (`max_patches / 4` output rows).
     pub fn new(
+        ctx: &Arc<CudaContext>,
+        stream: Arc<CudaStream>,
+        cfg: &InklingVisionConfig,
+        weights: &InklingVisionWeights,
+        max_patches: usize,
+    ) -> Result<Self, VisionForwardError> {
+        let mut tower = Self::on_demand(ctx, stream, cfg, weights, max_patches)?;
+        tower.device = Some(tower.upload()?);
+        tower.host = None;
+        Ok(tower)
+    }
+
+    /// [`Self::new`], but nothing is uploaded or allocated on the device
+    /// until an image is encoded, and [`Self::release`] gives all of it
+    /// back. The weights are kept on the host, converted.
+    pub fn on_demand(
         ctx: &Arc<CudaContext>,
         stream: Arc<CudaStream>,
         cfg: &InklingVisionConfig,
@@ -143,9 +179,7 @@ impl InklingVisionForward {
         check("pos_embed", weights.pos_embed.len(), edge * edge * hidden)?;
 
         let kernels = VisionKernels::new(ctx, stream.clone())?;
-        let up = |v: Vec<f16>| -> Result<CudaSlice<f16>, VisionForwardError> {
-            Ok(Cuda::upload(&stream, &v)?)
-        };
+        let up = |v: Vec<f16>| -> Result<Vec<f16>, VisionForwardError> { Ok(v) };
         let plain = |v: &[f32]| half(v.iter().copied());
         // Rows of a projection scaled per output channel.
         let scaled = |w: &[f32], scale: &[f32], n_in: usize| {
@@ -199,16 +233,17 @@ impl InklingVisionForward {
             })
             .collect::<Result<Vec<_>, VisionForwardError>>()?;
 
-        let rows = max_patches + 1;
         let head_chunk = heads.min(4);
-        let max_tokens = max_patches / merge;
         Ok(Self {
-            patch_embed: up(plain(&weights.patch_embed))?,
-            pre_ln_w: up(plain(&weights.pre_ln_w))?,
-            pre_ln_b: up(plain(&weights.pre_ln_b))?,
-            blocks,
-            mm1_w: up(plain(&weights.mm1_w))?,
-            mm2_w: up(plain(&weights.mm2_w))?,
+            host: Some(Weights {
+                patch_embed: plain(&weights.patch_embed),
+                pre_ln_w: plain(&weights.pre_ln_w),
+                pre_ln_b: plain(&weights.pre_ln_b),
+                blocks,
+                mm1_w: plain(&weights.mm1_w),
+                mm2_w: plain(&weights.mm2_w),
+            }),
+            device: None,
             pos_embed_host: weights.pos_embed.clone(),
             class_row: half(
                 weights
@@ -217,27 +252,83 @@ impl InklingVisionForward {
                     .zip(&weights.class_pos_embed)
                     .map(|(a, b)| a + b),
             ),
-            patches_in: Cuda::alloc_zeros(&stream, max_patches * patch_len)?,
-            embedded: Cuda::alloc_zeros(&stream, rows * hidden)?,
-            x: Cuda::alloc_zeros(&stream, rows * hidden)?,
-            normed: Cuda::alloc_zeros(&stream, rows * hidden)?,
-            qkv: Cuda::alloc_zeros(&stream, rows * 3 * hidden)?,
-            attn: Cuda::alloc_zeros(&stream, rows * hidden)?,
-            ffn: Cuda::alloc_zeros(&stream, rows * ffn)?,
-            scores: Cuda::alloc_zeros(&stream, head_chunk * rows * rows)?,
-            pos_embed_img: Cuda::alloc_zeros(&stream, max_patches * hidden)?,
-            positions: Cuda::alloc_zeros(&stream, 2 * rows)?,
-            merged_mid: Cuda::alloc_zeros(&stream, max_tokens * merged)?,
-            out_f16: Cuda::alloc_zeros(&stream, max_tokens * proj)?,
-            out_f32: Cuda::alloc_zeros(&stream, max_tokens * proj)?,
             stage_f16: Vec::with_capacity(max_patches * patch_len.max(hidden)),
-            stage_pos: Vec::with_capacity(2 * rows),
+            stage_pos: Vec::with_capacity(2 * (max_patches + 1)),
             kernels,
             stream,
             cfg: *cfg,
             max_patches,
             head_chunk,
         })
+    }
+
+    /// Everything the device holds, from the weights on the host.
+    fn upload(&self) -> Result<Device, VisionForwardError> {
+        let host = self.host.as_ref().expect("the weights are on the host");
+        let stream = &self.stream;
+        let up = |v: &Vec<f16>| -> Result<CudaSlice<f16>, VisionForwardError> {
+            Ok(Cuda::upload(stream, v)?)
+        };
+        let cfg = &self.cfg;
+        let hidden = cfg.hidden_size as usize;
+        let ffn = cfg.ffn_size as usize;
+        let patch_len = cfg.patch_elems() as usize;
+        let merged = cfg.merger_input_dim() as usize;
+        let proj = cfg.projection_dim as usize;
+        let max_patches = self.max_patches;
+        let rows = max_patches + 1;
+        let max_tokens = max_patches / cfg.merge_factor() as usize;
+        let blocks = host
+            .blocks
+            .iter()
+            .map(|b| {
+                Ok(Block {
+                    ln1_w: up(&b.ln1_w)?,
+                    ln1_b: up(&b.ln1_b)?,
+                    qkv_w: up(&b.qkv_w)?,
+                    qkv_b: up(&b.qkv_b)?,
+                    out_w: up(&b.out_w)?,
+                    out_b: up(&b.out_b)?,
+                    ln2_w: up(&b.ln2_w)?,
+                    ln2_b: up(&b.ln2_b)?,
+                    up_w: up(&b.up_w)?,
+                    up_b: up(&b.up_b)?,
+                    down_w: up(&b.down_w)?,
+                    down_b: up(&b.down_b)?,
+                })
+            })
+            .collect::<Result<Vec<_>, VisionForwardError>>()?;
+        Ok(Device {
+            w: Weights {
+                patch_embed: up(&host.patch_embed)?,
+                pre_ln_w: up(&host.pre_ln_w)?,
+                pre_ln_b: up(&host.pre_ln_b)?,
+                blocks,
+                mm1_w: up(&host.mm1_w)?,
+                mm2_w: up(&host.mm2_w)?,
+            },
+            patches_in: Cuda::alloc_zeros(stream, max_patches * patch_len)?,
+            embedded: Cuda::alloc_zeros(stream, rows * hidden)?,
+            x: Cuda::alloc_zeros(stream, rows * hidden)?,
+            normed: Cuda::alloc_zeros(stream, rows * hidden)?,
+            qkv: Cuda::alloc_zeros(stream, rows * 3 * hidden)?,
+            attn: Cuda::alloc_zeros(stream, rows * hidden)?,
+            ffn: Cuda::alloc_zeros(stream, rows * ffn)?,
+            scores: Cuda::alloc_zeros(stream, self.head_chunk * rows * rows)?,
+            pos_embed_img: Cuda::alloc_zeros(stream, max_patches * hidden)?,
+            positions: Cuda::alloc_zeros(stream, 2 * rows)?,
+            merged_mid: Cuda::alloc_zeros(stream, max_tokens * merged)?,
+            out_f16: Cuda::alloc_zeros(stream, max_tokens * proj)?,
+            out_f32: Cuda::alloc_zeros(stream, max_tokens * proj)?,
+        })
+    }
+
+    /// For a tower on demand, give back everything it holds on the device;
+    /// the next encode uploads it again. A resident tower keeps it.
+    pub fn release(&mut self) {
+        if self.host.is_some() {
+            self.device = None;
+        }
     }
 
     /// The tower's configuration.
@@ -275,109 +366,113 @@ impl InklingVisionForward {
             gw.is_multiple_of(2) && gh.is_multiple_of(2),
             "whole 2x2 cells"
         );
-        let stream = &self.stream;
+        if self.device.is_none() {
+            self.device = Some(self.upload()?);
+        }
+        let Self {
+            kernels,
+            stream,
+            device,
+            stage_f16,
+            stage_pos,
+            pos_embed_host,
+            class_row,
+            head_chunk,
+            ..
+        } = self;
+        let d = device.as_mut().expect("uploaded above");
         let rows = patches + 1;
 
         // Per-image inputs in cell order: pixels, the resized position
         // grid, and each row's (x + 1, y + 1); the class token sits last,
         // at (0, 0).
         let cell = |raster: usize| cell_order_index(raster as u32 % gw, raster as u32 / gw, gw);
-        self.stage_f16.clear();
-        self.stage_f16.resize(patches * patch_len, f16::ZERO);
+        stage_f16.clear();
+        stage_f16.resize(patches * patch_len, f16::ZERO);
         for (raster, patch) in image.patches.chunks_exact(patch_len).enumerate() {
             let at = cell(raster) * patch_len;
-            for (to, v) in self.stage_f16[at..at + patch_len].iter_mut().zip(patch) {
+            for (to, v) in stage_f16[at..at + patch_len].iter_mut().zip(patch) {
                 *to = f16::from_f32(*v);
             }
         }
-        Cuda::copy_from_host(stream, &self.stage_f16, &mut self.patches_in, 0)?;
+        Cuda::copy_from_host(stream, stage_f16, &mut d.patches_in, 0)?;
         let pos = resized_position_embedding(
-            &self.pos_embed_host,
+            pos_embed_host,
             hidden,
             cfg.pos_grid_edge() as usize,
             gw,
             gh,
         );
-        self.stage_f16.clear();
-        self.stage_f16.resize(patches * hidden, f16::ZERO);
+        stage_f16.clear();
+        stage_f16.resize(patches * hidden, f16::ZERO);
         for (raster, row) in pos.chunks_exact(hidden).enumerate() {
             let at = cell(raster) * hidden;
-            for (to, v) in self.stage_f16[at..at + hidden].iter_mut().zip(row) {
+            for (to, v) in stage_f16[at..at + hidden].iter_mut().zip(row) {
                 *to = f16::from_f32(*v);
             }
         }
-        Cuda::copy_from_host(stream, &self.stage_f16, &mut self.pos_embed_img, 0)?;
-        self.stage_pos.clear();
-        self.stage_pos.resize(2 * rows, 0);
+        Cuda::copy_from_host(stream, stage_f16, &mut d.pos_embed_img, 0)?;
+        stage_pos.clear();
+        stage_pos.resize(2 * rows, 0);
         for raster in 0..patches {
             let at = cell(raster);
-            self.stage_pos[2 * at] = (raster as u32 % gw) as i32 + 1;
-            self.stage_pos[2 * at + 1] = (raster as u32 / gw) as i32 + 1;
+            stage_pos[2 * at] = (raster as u32 % gw) as i32 + 1;
+            stage_pos[2 * at + 1] = (raster as u32 / gw) as i32 + 1;
         }
-        Cuda::copy_from_host(stream, &self.stage_pos, &mut self.positions, 0)?;
+        Cuda::copy_from_host(stream, stage_pos, &mut d.positions, 0)?;
 
         // Patch embedding (no bias) plus position embedding; the class row.
-        self.kernels.proj(
-            &self.patches_in,
-            &self.patch_embed,
+        kernels.proj(
+            &d.patches_in,
+            &d.w.patch_embed,
             None,
-            &mut self.embedded,
+            &mut d.embedded,
             patches,
             patch_len,
             hidden,
             0.0,
         )?;
-        self.kernels.add_assign(
-            stream,
-            &mut self.embedded,
-            &self.pos_embed_img,
-            patches * hidden,
-        )?;
-        assert_eq!(self.class_row.len(), (rows - patches) * hidden);
-        Cuda::copy_from_host(
-            stream,
-            &self.class_row,
-            &mut self.embedded,
-            patches * hidden,
-        )?;
+        kernels.add_assign(stream, &mut d.embedded, &d.pos_embed_img, patches * hidden)?;
+        assert_eq!(class_row.len(), (rows - patches) * hidden);
+        Cuda::copy_from_host(stream, class_row, &mut d.embedded, patches * hidden)?;
         // The residual stream starts from the pre-norm's output.
-        self.kernels.layer_norm(
+        kernels.layer_norm(
             stream,
-            &self.embedded,
-            &mut self.x,
-            &self.pre_ln_w,
-            &self.pre_ln_b,
+            &d.embedded,
+            &mut d.x,
+            &d.w.pre_ln_w,
+            &d.w.pre_ln_b,
             rows,
             hidden,
             cfg.ln_eps,
         )?;
 
         let scale = 1.0 / (d_head as f32).sqrt();
-        for blk in &self.blocks {
-            self.kernels.layer_norm(
+        for blk in &d.w.blocks {
+            kernels.layer_norm(
                 stream,
-                &self.x,
-                &mut self.normed,
+                &d.x,
+                &mut d.normed,
                 &blk.ln1_w,
                 &blk.ln1_b,
                 rows,
                 hidden,
                 cfg.ln_eps,
             )?;
-            self.kernels.proj(
-                &self.normed,
+            kernels.proj(
+                &d.normed,
                 &blk.qkv_w,
                 Some(&blk.qkv_b),
-                &mut self.qkv,
+                &mut d.qkv,
                 rows,
                 hidden,
                 3 * hidden,
                 0.0,
             )?;
-            self.kernels.rope_qk(
+            kernels.rope_qk(
                 stream,
-                &mut self.qkv,
-                &self.positions,
+                &mut d.qkv,
+                &d.positions,
                 rows,
                 hidden,
                 d_head,
@@ -385,25 +480,24 @@ impl InklingVisionForward {
             )?;
             let mut h0 = 0usize;
             while h0 < heads {
-                let chunk = self.head_chunk.min(heads - h0);
-                self.kernels.attn_scores(
-                    &self.qkv,
+                let chunk = (*head_chunk).min(heads - h0);
+                kernels.attn_scores(
+                    &d.qkv,
                     h0 * d_head,
                     hidden + h0 * d_head,
-                    &mut self.scores,
+                    &mut d.scores,
                     rows,
                     3 * hidden,
                     d_head,
                     chunk,
                     scale,
                 )?;
-                self.kernels
-                    .softmax_rows(stream, &mut self.scores, chunk * rows, rows)?;
-                self.kernels.attn_output(
-                    &self.scores,
-                    &self.qkv,
+                kernels.softmax_rows(stream, &mut d.scores, chunk * rows, rows)?;
+                kernels.attn_output(
+                    &d.scores,
+                    &d.qkv,
                     2 * hidden + h0 * d_head,
-                    &mut self.attn,
+                    &mut d.attn,
                     h0 * d_head,
                     rows,
                     3 * hidden,
@@ -414,42 +508,42 @@ impl InklingVisionForward {
                 h0 += chunk;
             }
             // Output projection, layer scale folded in, onto the residual.
-            self.kernels.proj(
-                &self.attn,
+            kernels.proj(
+                &d.attn,
                 &blk.out_w,
                 Some(&blk.out_b),
-                &mut self.x,
+                &mut d.x,
                 rows,
                 hidden,
                 hidden,
                 1.0,
             )?;
-            self.kernels.layer_norm(
+            kernels.layer_norm(
                 stream,
-                &self.x,
-                &mut self.normed,
+                &d.x,
+                &mut d.normed,
                 &blk.ln2_w,
                 &blk.ln2_b,
                 rows,
                 hidden,
                 cfg.ln_eps,
             )?;
-            self.kernels.proj(
-                &self.normed,
+            kernels.proj(
+                &d.normed,
                 &blk.up_w,
                 Some(&blk.up_b),
-                &mut self.ffn,
+                &mut d.ffn,
                 rows,
                 hidden,
                 ffn,
                 0.0,
             )?;
-            self.kernels.gelu_erf(stream, &mut self.ffn, rows * ffn)?;
-            self.kernels.proj(
-                &self.ffn,
+            kernels.gelu_erf(stream, &mut d.ffn, rows * ffn)?;
+            kernels.proj(
+                &d.ffn,
                 &blk.down_w,
                 Some(&blk.down_b),
-                &mut self.x,
+                &mut d.x,
                 rows,
                 ffn,
                 hidden,
@@ -463,32 +557,30 @@ impl InklingVisionForward {
         let merged = cfg.merger_input_dim() as usize;
         let proj = cfg.projection_dim as usize;
         let tokens = patches / merge;
-        self.kernels.proj(
-            &self.x,
-            &self.mm1_w,
+        kernels.proj(
+            &d.x,
+            &d.w.mm1_w,
             None,
-            &mut self.merged_mid,
+            &mut d.merged_mid,
             tokens,
             merged,
             merged,
             0.0,
         )?;
-        self.kernels
-            .gelu_erf(stream, &mut self.merged_mid, tokens * merged)?;
-        self.kernels.proj(
-            &self.merged_mid,
-            &self.mm2_w,
+        kernels.gelu_erf(stream, &mut d.merged_mid, tokens * merged)?;
+        kernels.proj(
+            &d.merged_mid,
+            &d.w.mm2_w,
             None,
-            &mut self.out_f16,
+            &mut d.out_f16,
             tokens,
             merged,
             proj,
             0.0,
         )?;
-        self.kernels
-            .to_f32(stream, &self.out_f16, &mut self.out_f32, tokens * proj)?;
+        kernels.to_f32(stream, &d.out_f16, &mut d.out_f32, tokens * proj)?;
         Cuda::synchronize(stream)?;
-        Ok(&self.out_f32)
+        Ok(&d.out_f32)
     }
 
     /// [`Self::encode`], read back to the host.

@@ -103,3 +103,47 @@ fn device_tower_matches_the_reference_on_the_real_projector() {
         );
     }
 }
+
+/// A tower on demand holds nothing on the device until it encodes and
+/// gives it all back on release, and what it encodes is the resident
+/// tower's rows to the bit: before a release, after one, and twice over.
+#[test]
+fn a_tower_on_demand_encodes_what_a_resident_one_does() {
+    let Some(file) = mmproj() else {
+        return;
+    };
+    if !driver_available() {
+        println!("SKIPPED: no CUDA driver present");
+        return;
+    }
+    let cfg = InklingVisionConfig::inkling2_mini();
+    let weights = InklingVisionWeights::from_gguf(&file, &cfg).expect("the weights load");
+    let ctx = Cuda::open(0).expect("device 0");
+    let stream = Cuda::default_stream(&ctx);
+    let mut resident = InklingVisionForward::new(&ctx, stream.clone(), &cfg, &weights, 1024)
+        .expect("the tower builds");
+    let mut lazy = InklingVisionForward::on_demand(&ctx, stream, &cfg, &weights, 1024)
+        .expect("the tower builds");
+    for (width, height, seed) in [(333u32, 207u32, 1u32), (64, 48, 2)] {
+        let rgb = image(width, height, seed);
+        let pre = preprocess(&cfg, &rgb, width, height, cfg.max_image_tokens)
+            .expect("the image preprocesses");
+        let want = resident
+            .encode_to_host(&pre)
+            .expect("the resident tower encodes");
+        for round in 0..2 {
+            let got = lazy
+                .encode_to_host(&pre)
+                .expect("the tower on demand encodes");
+            assert!(
+                got.iter()
+                    .zip(&want)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "{width}x{height}, round {round}: not the resident tower's bits"
+            );
+            lazy.release();
+        }
+        // A release of a resident tower changes nothing.
+        resident.release();
+    }
+}

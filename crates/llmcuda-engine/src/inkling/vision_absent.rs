@@ -42,6 +42,22 @@ impl InklingVisionForward {
         Err(InklingVisionAbsent)
     }
 
+    /// Refuse, as [`Self::new`] does.
+    pub fn on_demand(
+        _ctx: &Arc<CudaContext>,
+        _stream: Arc<CudaStream>,
+        _cfg: &InklingVisionConfig,
+        _weights: &InklingVisionWeights,
+        _max_patches: usize,
+    ) -> Result<Self, InklingVisionAbsent> {
+        Err(InklingVisionAbsent)
+    }
+
+    /// Nothing to give back.
+    pub fn release(&mut self) {
+        match *self {}
+    }
+
     /// The tower's configuration.
     pub fn config(&self) -> &InklingVisionConfig {
         match *self {}

@@ -84,6 +84,10 @@ pub struct InklingConfig {
     /// sequence when a server drafts with one, or zero for every position.
     /// Zero in a file's configuration.
     pub draft_context: u32,
+    /// Whether a server's vision tower holds its device memory only while
+    /// it encodes an image, rather than for the server's life. Off in a
+    /// file's configuration.
+    pub vision_on_demand: bool,
 }
 
 impl InklingConfig {
@@ -303,6 +307,7 @@ pub(crate) fn load(file: &GgufFile) -> Result<ModelConfig, ConfigLoadError> {
         serving_pass_rows: InklingConfig::SERVING_PASS_ROWS,
         host_embeddings: false,
         draft_context: 0,
+        vision_on_demand: false,
     };
     let native_context = int("context_length")?;
     let config = ModelConfig {
@@ -381,6 +386,7 @@ mod tests {
             serving_pass_rows: InklingConfig::SERVING_PASS_ROWS,
             host_embeddings: false,
             draft_context: 0,
+            vision_on_demand: false,
         }
     }
 

@@ -67,6 +67,15 @@ pub struct Args {
     #[arg(long, env = "LLMCUDA_DFLASH")]
     pub spec_dflash: Option<PathBuf>,
 
+    /// inkling2_loop only: hold the vision tower's device memory only while
+    /// a request's images are encoded, not between them. Its weights stay
+    /// in host memory, converted, and are uploaded for each request that
+    /// carries an image (0.6 GB). What it gives back is the tower's
+    /// weights and the activations `--image-max-tokens` sizes: about 1 GiB
+    /// at the default 1,024 tokens
+    #[arg(long, env = "LLMCUDA_MMPROJ_ON_DEMAND")]
+    pub mmproj_on_demand: bool,
+
     /// Most language-model tokens one image may occupy; larger images are
     /// resized down to fit
     #[arg(long, default_value_t = 1024)]

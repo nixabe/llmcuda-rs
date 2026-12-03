@@ -42,6 +42,8 @@ pub const EVENT_BLOCKING_SYNC: c_uint = 0x1;
 pub const EVENT_DISABLE_TIMING: c_uint = 0x2;
 
 pub const HOST_MALLOC_DEFAULT: c_uint = 0x0;
+/// `hipHostMallocMapped`: the device may read the allocation in place.
+pub const HOST_MALLOC_MAPPED: c_uint = 0x2;
 
 /// `hipFuncAttributeMaxDynamicSharedMemorySize`.
 pub const FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_MEMORY_SIZE: c_int = 8;
@@ -206,6 +208,7 @@ library! {
         fn hipFree(*mut c_void) -> HipStatus;
         fn hipHostMalloc(*mut *mut c_void, usize, c_uint) -> HipStatus;
         fn hipHostFree(*mut c_void) -> HipStatus;
+        fn hipHostGetDevicePointer(*mut *mut c_void, *mut c_void, c_uint) -> HipStatus;
         fn hipMemcpyAsync(*mut c_void, *const c_void, usize, c_int, RawStream) -> HipStatus;
         fn hipMemsetAsync(*mut c_void, c_int, usize, RawStream) -> HipStatus;
 

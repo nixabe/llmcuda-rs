@@ -236,10 +236,14 @@ pub struct HipBuffer<T> {
     /// on hot paths and never dropped, so it must not hold a reference.
     home: Option<Arc<HipStream>>,
     /// The bytes of a slab the buffer is carved from ([`crate::slab`]), or
-    /// zero for an allocation of the runtime's own.
+    /// zero for an allocation of the runtime's own, or [`HOST_RESIDENT`].
     carved: usize,
     marker: PhantomData<T>,
 }
+
+/// [`HipBuffer::carved`] of a buffer in mapped host memory
+/// ([`Backend::upload_host_resident`]), whose address is the host's own.
+const HOST_RESIDENT: usize = usize::MAX;
 
 impl<T> core::fmt::Debug for HipBuffer<T> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -343,6 +347,12 @@ impl<T> Drop for HipBuffer<T> {
         }
         let api = self.device.api;
         let _ = self.device.make_current();
+        if self.carved == HOST_RESIDENT {
+            // SAFETY: allocated by `hipHostMalloc` at this address, freed
+            // once; the runtime waits for work still reading it.
+            unsafe { (api.hipHostFree)(self.address as *mut c_void) };
+            return;
+        }
         if self.carved == 0 {
             // SAFETY: allocated by `hipMalloc`, freed once. The runtime
             // waits for work still using the memory before releasing it.
@@ -718,6 +728,49 @@ impl Backend for Hip {
             device,
             home: Some(stream.clone()),
             carved,
+            marker: PhantomData,
+        })
+    }
+
+    fn upload_host_resident<T: Element>(
+        stream: &Arc<HipStream>,
+        src: &[T],
+    ) -> Result<HipBuffer<T>, HipError> {
+        let device = stream.device;
+        device.make_current()?;
+        let bytes = byte_count::<T>(src.len());
+        if bytes == 0 {
+            return Self::upload(stream, src);
+        }
+        let api = device.api;
+        let mut host: *mut c_void = core::ptr::null_mut();
+        // SAFETY: the out-pointer is to a live pointer.
+        check("hipHostMalloc", unsafe {
+            (api.hipHostMalloc)(&mut host, bytes, sys::HOST_MALLOC_MAPPED)
+        })?;
+        let mut address: *mut c_void = core::ptr::null_mut();
+        // SAFETY: `host` is a live mapped allocation.
+        let mapped = check("hipHostGetDevicePointer", unsafe {
+            (api.hipHostGetDevicePointer)(&mut address, host, 0)
+        });
+        // The buffer frees its address as the host's: a device address of
+        // its own is served from the device instead.
+        if mapped.is_err() || address != host {
+            // SAFETY: allocated above, freed once, never shared.
+            unsafe { (api.hipHostFree)(host) };
+            return Self::upload(stream, src);
+        }
+        // SAFETY: `host` is `bytes` long, new, and nothing else refers to
+        // it; `src` is `bytes` long.
+        unsafe {
+            core::ptr::copy_nonoverlapping(src.as_ptr().cast::<u8>(), host.cast::<u8>(), bytes)
+        };
+        Ok(HipBuffer {
+            address: host as u64,
+            len: src.len(),
+            device,
+            home: Some(stream.clone()),
+            carved: HOST_RESIDENT,
             marker: PhantomData,
         })
     }

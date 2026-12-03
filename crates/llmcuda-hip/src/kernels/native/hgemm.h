@@ -71,17 +71,19 @@ __device__ __forceinline__ void hg_gemm(
     for (int j = 0; j < NT; ++j)
       for (int e = 0; e < 8; ++e) acc[i][j][e] = 0.0f;
 
+  // A lane past the last token or the last weight row reads the last one's
+  // operand: what it accumulates is never stored (the epilogue masks it),
+  // and a load a lane might skip is a load the wave waits for apart from
+  // the step's others.
+  const unsigned short* xr[MT];
+  int nr[NT];
+  for (int i = 0; i < MT; ++i) xr[i] = x + (long long)min(mw + i * 16 + line, M - 1) * K;
+  for (int j = 0; j < NT; ++j) nr[j] = min(nw + j * 16 + line, N - 1);
   for (int k16 = kb0 * 32; k16 < kb1 * 32; k16 += 16) {
     const int k = k16 + half * 8;
     wm_v8h a[MT], b[NT];
-    for (int i = 0; i < MT; ++i) {
-      const int m = mw + i * 16 + line;
-      a[i] = m < M ? wm_load_h8(x + (long long)m * K + k) : wm_zero_h8();
-    }
-    for (int j = 0; j < NT; ++j) {
-      const int n = nw + j * 16 + line;
-      b[j] = n < N ? hg_weights<FMT>(w, ws, n, k, K, wscale, partner) : wm_zero_h8();
-    }
+    for (int i = 0; i < MT; ++i) a[i] = wm_load_h8(xr[i] + k);
+    for (int j = 0; j < NT; ++j) b[j] = hg_weights<FMT>(w, ws, nr[j], k, K, wscale, partner);
     for (int i = 0; i < MT; ++i)
       for (int j = 0; j < NT; ++j) acc[i][j] = wm_mma(a[i], b[j], acc[i][j]);
   }

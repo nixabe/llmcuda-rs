@@ -17,15 +17,16 @@ description = "llmcuda-engine's source built against the HIP backend: the inklin
 path = "../llmcuda-engine/src/lib.rs"
 
 [features]
-default = ["device"]
+default = ["device", "inkling-vision"]
 # The inkling2_loop engine and the orchestration around a device runtime: the
 # part of the source that needs nothing but the kernel sets this backend has.
 device = []
-# Named by the source and never on here: the Qwen-family engine and
-# inkling2_loop's image input need kernel sets the HIP backend does not have,
-# and the rest select dependencies this package does not link.
+# inkling2_loop's image input: the vision tower, on the vision kernel set.
+inkling-vision = ["device"]
+# Named by the source and never on here: the Qwen-family engine needs
+# kernel sets the HIP backend does not have, and the rest select
+# dependencies this package does not link.
 qwen = []
-inkling-vision = []
 cuda = []
 cuda-deps = []
 hip = []

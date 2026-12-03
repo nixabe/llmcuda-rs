@@ -43,8 +43,8 @@ device = []
 # and its blocks, MTP, DFlash, the Qwen vision tower, the weights arena,
 # decision models, K2.
 qwen = ["device"]
-# inkling2_loop's image input, which needs the vision kernels and, through
-# them, the vendor BLAS.
+# inkling2_loop's image input, which needs the vision kernel set (and with
+# it, on CUDA, the vendor BLAS).
 inkling-vision = ["device"]
 # The HIP backend for AMD GPUs, for `backends`' device inventory. The engine
 # on HIP is not this feature: it is this crate's source built as the package

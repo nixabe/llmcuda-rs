@@ -269,6 +269,9 @@ pub struct InklingModel {
     tok_norm: CudaSlice<f32>,
     out_norm: CudaSlice<f32>,
     out_query: CudaSlice<f32>,
+    /// Every looped layer's `msg_query`, in layer order: `[loop layers][4][n]`,
+    /// for a decode step to mix a pass's messages in one launch.
+    loop_msg_queries: CudaSlice<f32>,
     head: Matrix,
     weight_bytes: usize,
     /// Whether the full-attention applications keep q8_0 caches.
@@ -556,6 +559,7 @@ impl InklingModel {
         };
 
         let mut layers = Vec::with_capacity(config.num_layers as usize);
+        let mut loop_msg_queries = Vec::new();
         for i in 0..config.num_layers {
             let name = |s: &str| format!("blk.{i}.{s}");
             let sliding = k.is_sliding(i);
@@ -583,8 +587,11 @@ impl InklingModel {
                         forget: l.matrix(&part("forget"), n, rank)?,
                     });
                 }
+                let msg_query = l.host_floats(&name("loop_msg_query.weight"), 4 * n)?;
+                loop_msg_queries.extend_from_slice(&msg_query);
+                l.bytes += msg_query.len() * 4;
                 Some(LoopLayer {
-                    msg_query: l.floats(&name("loop_msg_query.weight"), 4 * n)?,
+                    msg_query: Cuda::upload(stream, &msg_query)?,
                     ctrl: ctrl.try_into().ok().expect("four controllers"),
                 })
             } else {
@@ -686,6 +693,10 @@ impl InklingModel {
             tok_norm: l.floats("token_embd_norm.weight", n)?,
             out_norm: l.floats("output_norm.weight", n)?,
             out_query: l.floats("output_res_query.weight", n)?,
+            loop_msg_queries: {
+                l.bytes += loop_msg_queries.len() * 4;
+                Cuda::upload(stream, &loop_msg_queries)?
+            },
             // Only the real vocabulary's rows: the padded tail is never a
             // token.
             head: l.matrix("output.weight", config.vocab_size as usize, n)?,

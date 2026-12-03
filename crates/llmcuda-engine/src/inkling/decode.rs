@@ -446,7 +446,7 @@ impl InklingDecode {
             prelude: f(rows * n)?,
             blocks: f(block_states * rows * n)?,
             bank: f(bank_states * rows * n)?,
-            messages: f(4 * rows * n)?,
+            messages: f((k.loop_end - k.loop_start) as usize * 4 * rows * n)?,
             work: f(3 * rows * n)?,
             inputs_h: hf(3 * rows * n)?,
             proj: f(rows * ldo)?,
@@ -546,7 +546,7 @@ impl InklingDecode {
         slot: usize,
         layer_index: usize,
         live: &mut usize,
-        with_messages: bool,
+        messages: Option<usize>,
     ) -> Res {
         let model = self.model.clone();
         let layer = &model.layers[layer_index];
@@ -577,7 +577,10 @@ impl InklingDecode {
                 rows * DEC_ROW_POINTERS,
             )
         };
-        let (ctrl_qkv, ctrl_ffn) = if with_messages {
+        // This layer's loop messages, `[4][rows][n]` of the pass's set.
+        let msgs = messages
+            .map(|g| unsafe { subslice(stream, &self.messages, g * 4 * rows * n, 4 * rows * n) });
+        let (ctrl_qkv, ctrl_ffn) = if msgs.is_some() {
             let missing = || bad("messages outside the loop");
             (
                 Some(d.ctrl_qkv.as_ref().ok_or_else(missing)?),
@@ -595,7 +598,7 @@ impl InklingDecode {
                 .attn_query
                 .as_ref()
                 .map(|q| (q, if layer.sliding { 1 } else { 3 })),
-            ctrl_qkv.map(|_| &self.messages),
+            ctrl_qkv.and(msgs.as_deref()),
             &d.norms,
             &mut self.work,
             &mut self.inputs_h,
@@ -610,7 +613,7 @@ impl InklingDecode {
             model.dec.control(
                 stream,
                 &mut self.work,
-                &self.messages,
+                msgs.as_deref().expect("messages with the controllers"),
                 control(w, rank),
                 &d.norms,
                 &mut self.inputs_h,
@@ -767,8 +770,9 @@ impl InklingDecode {
         let opens = (layer_index as u32).is_multiple_of(kc.res_block);
         let gate_up_nv = matches!(layer.gate_up.w, ExpertStack::Nvfp4 { .. });
         let down_nv = matches!(layer.down.w, ExpertStack::Nvfp4 { .. });
-        let msg =
-            ctrl_ffn.map(|_| unsafe { subslice(stream, &self.messages, 3 * rows * n, rows * n) });
+        let msg = ctrl_ffn
+            .and(msgs.as_deref())
+            .map(|m| unsafe { subslice(stream, m, 3 * rows * n, rows * n) });
         model.dec.ffn_in(
             stream,
             &self.o_raw,
@@ -1105,14 +1109,14 @@ impl InklingDecode {
         for layer in 0..start {
             model.keep_feature(stream, visit, &self.h, self.features.as_mut())?;
             visit += 1;
-            self.layer(stream, layer, layer, &mut live, false)?;
+            self.layer(stream, layer, layer, &mut live, None)?;
         }
         Cuda::copy_all(stream, &self.h, &mut self.prelude)?;
         let prelude_live = live;
         for layer in start..end {
             model.keep_feature(stream, visit, &self.h, self.features.as_mut())?;
             visit += 1;
-            self.layer(stream, layer, layer, &mut live, false)?;
+            self.layer(stream, layer, layer, &mut live, None)?;
         }
         for pass in 1..kc.loop_count as usize {
             let banked = live - prelude_live - 1;
@@ -1132,32 +1136,31 @@ impl InklingDecode {
             }
             Cuda::copy_all(stream, &self.prelude, &mut self.h)?;
             live = prelude_live;
+            // The bank is the pass's whole input, so every layer's messages
+            // are known before the first of them runs: one launch.
+            model.kernels.mix_groups(
+                stream,
+                &self.bank,
+                &model.loop_msg_queries,
+                &mut self.messages,
+                n,
+                banked + 1,
+                4,
+                rows,
+                end - start,
+            )?;
+            self.mark(stream, "loop messages")?;
             for layer in start..end {
                 let slot = layers + (pass - 1) * (end - start) + (layer - start);
-                let lp = model.layers[layer]
-                    .looped
-                    .as_ref()
-                    .ok_or_else(|| bad("a looped layer has no controllers"))?;
                 model.keep_feature(stream, visit, &self.h, self.features.as_mut())?;
                 visit += 1;
-                model.kernels.mix(
-                    stream,
-                    &self.bank,
-                    &lp.msg_query,
-                    &mut self.messages,
-                    n,
-                    banked + 1,
-                    4,
-                    rows,
-                )?;
-                self.mark(stream, "loop messages")?;
-                self.layer(stream, slot, layer, &mut live, true)?;
+                self.layer(stream, slot, layer, &mut live, Some(layer - start))?;
             }
         }
         for layer in end..layers {
             model.keep_feature(stream, visit, &self.h, self.features.as_mut())?;
             visit += 1;
-            self.layer(stream, layer, layer, &mut live, false)?;
+            self.layer(stream, layer, layer, &mut live, None)?;
         }
 
         {

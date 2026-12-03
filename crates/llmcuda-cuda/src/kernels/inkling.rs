@@ -177,6 +177,10 @@ pub struct InklingKernels {
     embed: CudaFunction,
     linear: CudaFunction,
     mix: CudaFunction,
+    /// `ink_mix` over several sets of queries in one launch, where the
+    /// backend has it (HIP); [`Self::mix_groups`] launches `mix` once a set
+    /// where it does not.
+    mix_groups: Option<CudaFunction>,
     ctrl_pair: CudaFunction,
     ctrl_apply: CudaFunction,
     conv: CudaFunction,
@@ -220,6 +224,7 @@ impl InklingKernels {
             embed: Cuda::kernel(&m, "ink_embed")?,
             linear: Cuda::kernel(&m, "ink_linear")?,
             mix: Cuda::kernel(&m, "ink_mix")?,
+            mix_groups: Cuda::kernel(&m, "ink_mix_groups").ok(),
             ctrl_pair: Cuda::kernel(&m, "ink_ctrl_pair")?,
             ctrl_apply: Cuda::kernel(&m, "ink_ctrl_apply")?,
             conv: Cuda::kernel(&m, "ink_conv")?,
@@ -332,6 +337,66 @@ impl InklingKernels {
         // SAFETY: lengths checked; 256 threads and one f32 of dynamic shared
         // memory per warp, as the reductions require.
         unsafe { b.launch(cfg((tokens, 1, 1), 256, REDUCE_SHARED)) }?;
+        Ok(())
+    }
+
+    /// [`Self::mix`] for `groups` sets of queries over one stack: `queries`
+    /// is `[groups][n_queries][n]` and `out` `[groups][n_queries][tokens][n]`,
+    /// each group what `mix` makes of its own queries.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mix_groups(
+        &self,
+        stream: &Arc<CudaStream>,
+        stack: &CudaSlice<f32>,
+        queries: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        n: usize,
+        states: usize,
+        n_queries: usize,
+        tokens: usize,
+        groups: usize,
+    ) -> Result<(), InklingError> {
+        if states == 0 || states > MIX_MAX_STATES || n_queries == 0 || n_queries > MIX_MAX_QUERIES {
+            return Err(InklingError::Shape(
+                "mix takes 1..=8 states and 1..=4 queries",
+            ));
+        }
+        need("mix stack", stack.len(), states * tokens * n)?;
+        need("mix queries", queries.len(), groups * n_queries * n)?;
+        need("mix out", out.len(), groups * n_queries * tokens * n)?;
+        let Some(kernel) = &self.mix_groups else {
+            let (q_len, o_len) = (n_queries * n, n_queries * tokens * n);
+            for g in 0..groups {
+                let q_at = Cuda::address(queries, stream).element::<f32>(g * q_len);
+                let o_at = Cuda::address(out, stream).element::<f32>(g * o_len);
+                // SAFETY: both ranges are inside their buffers (checked
+                // above); the views are never dropped, so never freed, and
+                // do not outlive this call.
+                let (q, mut o) = unsafe {
+                    (
+                        core::mem::ManuallyDrop::new(Cuda::borrow_address::<f32>(
+                            stream, q_at, q_len,
+                        )),
+                        core::mem::ManuallyDrop::new(Cuda::borrow_address::<f32>(
+                            stream, o_at, o_len,
+                        )),
+                    )
+                };
+                self.mix(stream, stack, &q, &mut o, n, states, n_queries, tokens)?;
+            }
+            return Ok(());
+        };
+        let (n_i, s, q, t) = (n as i32, states as i32, n_queries as i32, tokens as i32);
+        let mut b = Cuda::launch(stream, kernel);
+        b.arg(stack)
+            .arg(queries)
+            .arg(&mut *out)
+            .arg(&n_i)
+            .arg(&s)
+            .arg(&q)
+            .arg(&t);
+        // SAFETY: lengths checked; as `mix`, a block row a group.
+        unsafe { b.launch(cfg((tokens, groups, 1), 256, REDUCE_SHARED)) }?;
         Ok(())
     }
 

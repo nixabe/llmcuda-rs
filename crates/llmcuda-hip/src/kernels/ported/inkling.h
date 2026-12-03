@@ -50,7 +50,32 @@ extern "C" __global__ void ink_linear(
 // `stack` is `[states][tokens][n]`, `queries` `[queries][n]`, `out`
 // `[queries][tokens][n]`; states <= 8 and queries <= 4. grid: (tokens), 256
 // threads, dynamic shared memory of one f32 per warp.
+__device__ __forceinline__ void ink_mix_body(
+    const f32* stack, const f32* queries, f32* out, i32 n, i32 states, i32 n_queries,
+    i32 tokens);
 extern "C" __global__ void ink_mix(
+    const f32* stack, const f32* queries, f32* out, i32 n, i32 states, i32 n_queries,
+    i32 tokens) {
+  ink_mix_body(stack, queries, out, n, states, n_queries, tokens);
+}
+
+// `ink_mix` for several sets of queries over the same stack at once: group
+// `blockIdx.y` reads queries `[group][queries][n]` and writes out
+// `[group][queries][tokens][n]`, each block exactly as `ink_mix`'s. This
+// backend's own entry, with no Rust counterpart: a decode step's loop
+// messages are a mix of one bank for each of a pass's layers, and a launch
+// of `ink_mix` at a handful of rows is a handful of blocks on an idle card.
+// grid: (tokens, groups), as `ink_mix` otherwise.
+extern "C" __global__ void ink_mix_groups(
+    const f32* stack, const f32* queries, f32* out, i32 n, i32 states, i32 n_queries,
+    i32 tokens) {
+  const i64 group = (i64)blockIdx.y;
+  ink_mix_body(stack, queries + group * (i64)n_queries * (i64)n,
+               out + group * (i64)n_queries * (i64)tokens * (i64)n, n, states, n_queries,
+               tokens);
+}
+
+__device__ __forceinline__ void ink_mix_body(
     const f32* stack, const f32* queries, f32* out, i32 n, i32 states, i32 n_queries,
     i32 tokens) {
   // The most states blended and the most queries answered.

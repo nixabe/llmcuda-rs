@@ -55,7 +55,9 @@ pub use backend::{
     Hip, HipBuffer, HipDevice, HipError, HipEvent, HipGraph, HipHostBuffer, HipImage, HipKernel,
     HipLaunch, HipModule, HipStream,
 };
-pub use device::{DeviceInfo, probe_all, runtime_available, runtime_unavailable_reason};
+pub use device::{
+    DeviceInfo, GateFailure, check_gate, probe_all, runtime_available, runtime_unavailable_reason,
+};
 
 // The engine's kernel-level tests are written against the CUDA crate's
 // paths. They are run against this backend by naming this crate

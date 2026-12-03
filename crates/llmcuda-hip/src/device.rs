@@ -90,6 +90,19 @@ impl DeviceInfo {
         true
     }
 
+    /// What a preflight says of a fleet of this device beside its name. No
+    /// bandwidth: the runtime's memory clock is not one (see
+    /// [`Self::memory_clock_khz`]), and a measured figure is `hip_probe`'s
+    /// to give.
+    pub fn fleet_summary(&self) -> String {
+        format!(
+            "{}, {:.1} GiB, {}-lane waves each",
+            self.arch,
+            self.total_memory as f64 / (1u64 << 30) as f64,
+            self.warp_size
+        )
+    }
+
     /// Read the properties of an opened device.
     pub fn probe(device: &HipDevice) -> Result<Self, HipError> {
         // SAFETY: the struct is plain integers, arrays and two pointers the
@@ -119,6 +132,64 @@ impl DeviceInfo {
     }
 }
 
+/// Lanes of a wavefront the kernels are written for.
+pub const WAVE_LANES: u32 = 32;
+
+/// Reasons a set of devices is unsuitable for the kernels this crate holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GateFailure {
+    /// The runtime exposes no device.
+    NoDevices,
+    /// A device's wavefront is not the width the kernels reduce across.
+    Wavefront { ordinal: usize, lanes: u32 },
+    /// Devices differ in architecture. Kernels are compiled for one, and the
+    /// wave matrix multiply's operand layout was measured on one.
+    Heterogeneous { found: Vec<String> },
+}
+
+impl core::fmt::Display for GateFailure {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::NoDevices => write!(f, "no HIP devices visible"),
+            Self::Wavefront { ordinal, lanes } => write!(
+                f,
+                "device {ordinal} has {lanes}-lane wavefronts; the kernels are written for {WAVE_LANES}"
+            ),
+            Self::Heterogeneous { found } => {
+                write!(
+                    f,
+                    "mixed architectures across devices: {}",
+                    found.join(", ")
+                )
+            }
+        }
+    }
+}
+
+impl core::error::Error for GateFailure {}
+
+/// Check that a device set is one the kernels this crate holds can run on.
+pub fn check_gate(devices: &[DeviceInfo]) -> Result<(), GateFailure> {
+    if devices.is_empty() {
+        return Err(GateFailure::NoDevices);
+    }
+    for d in devices {
+        if d.warp_size != WAVE_LANES {
+            return Err(GateFailure::Wavefront {
+                ordinal: d.ordinal,
+                lanes: d.warp_size,
+            });
+        }
+    }
+    let mut found: Vec<String> = devices.iter().map(|d| d.arch.clone()).collect();
+    found.sort();
+    found.dedup();
+    if found.len() > 1 {
+        return Err(GateFailure::Heterogeneous { found });
+    }
+    Ok(())
+}
+
 /// Every device the runtime exposes, in ordinal order.
 pub fn probe_all() -> Result<Vec<DeviceInfo>, HipError> {
     use llmcuda_backend::Backend;
@@ -144,6 +215,48 @@ mod tests {
         field[10] = b'x' as c_char;
         assert_eq!(text(&field), "gfx1201");
         assert_eq!(text(&[0 as c_char; 4]), "");
+    }
+
+    fn device(ordinal: usize, arch: &str, lanes: u32) -> DeviceInfo {
+        DeviceInfo {
+            ordinal,
+            name: "a card".into(),
+            arch: arch.into(),
+            total_memory: 17_095_983_104,
+            compute_units: 28,
+            warp_size: lanes,
+            max_threads_per_block: 1024,
+            max_shared_memory_per_block: 65_536,
+            l2_cache_bytes: 8 << 20,
+            memory_clock_khz: 1_259_000,
+            memory_bus_width_bits: 256,
+            integrated: false,
+        }
+    }
+
+    #[test]
+    fn the_gate_takes_one_architecture_of_32_lane_waves() {
+        assert_eq!(check_gate(&[]), Err(GateFailure::NoDevices));
+        assert_eq!(check_gate(&[device(0, "gfx1201", 32)]), Ok(()));
+        assert_eq!(
+            check_gate(&[device(0, "gfx1201", 32), device(1, "gfx1201", 64)]),
+            Err(GateFailure::Wavefront {
+                ordinal: 1,
+                lanes: 64
+            })
+        );
+        assert_eq!(
+            check_gate(&[device(0, "gfx1201", 32), device(1, "gfx1100", 32)]),
+            Err(GateFailure::Heterogeneous {
+                found: vec!["gfx1100".into(), "gfx1201".into()]
+            })
+        );
+    }
+
+    #[test]
+    fn the_summary_names_no_bandwidth() {
+        let line = device(0, "gfx1201", 32).fleet_summary();
+        assert_eq!(line, "gfx1201, 15.9 GiB, 32-lane waves each");
     }
 
     #[test]

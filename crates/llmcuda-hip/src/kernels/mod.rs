@@ -16,8 +16,13 @@
 //! `inkling2_loop` runs on. That is [`layer_ops`], the fp16 GEMM ([`hgemm`],
 //! without its vendor-library path), [`inkling`], the expert router
 //! ([`k2_route`]) and the Q8_0 split ([`q8_repack`]). The Qwen kernel sets
-//! — Gated DeltaNet, the MoE dispatch, the int8 GEMMs, its attention —
-//! are not here, and neither are the vision tower's or the drafter's.
+//! — Gated DeltaNet, the MoE dispatch, the int8 GEMMs — are not here, and
+//! neither is the vision tower's.
+//!
+//! Two launchers are here for their types alone: [`attention`] and
+//! [`dspark`], which the engine's `inkling2_loop` drafter is written
+//! against. This backend has no kernels for either, so constructing one
+//! fails ([`NO_SOURCE`]) and the drafter cannot be enabled.
 
 use std::sync::Arc;
 
@@ -25,6 +30,14 @@ use llmcuda_backend::Backend;
 
 use crate::backend::{Hip, HipDevice, HipError, HipModule};
 
+// Its documentation links to neighbours it has in the CUDA crate.
+#[allow(rustdoc::broken_intra_doc_links)]
+#[path = "../../../llmcuda-cuda/src/kernels/attention.rs"]
+pub mod attention;
+// Its documentation links to neighbours it has in the CUDA crate.
+#[allow(rustdoc::broken_intra_doc_links)]
+#[path = "../../../llmcuda-cuda/src/kernels/dspark.rs"]
+pub mod dspark;
 // Its documentation links to neighbours it has in the CUDA crate.
 #[allow(rustdoc::broken_intra_doc_links)]
 #[path = "../../../llmcuda-cuda/src/kernels/hgemm.rs"]
@@ -91,7 +104,7 @@ const PORTED_SRC: &str = concat!(
 );
 
 /// Lanes of a warp the ported kernels are written for.
-const WARP: u32 = 32;
+const WARP: u32 = crate::device::WAVE_LANES;
 
 /// The ported kernels compiled for and loaded on `ctx`'s device.
 ///
@@ -127,6 +140,10 @@ const DECODE_GEMM_SRC: &str = concat!(
     include_str!("native/weights.h"),
     include_str!("native/decode_gemm.h"),
 );
+
+/// What a launcher compiles when this backend has no kernels for its set.
+pub const NO_SOURCE: &str =
+    "#error \"the HIP backend has no kernels for this kernel set: it is not ported\"\n";
 
 /// This backend's source for a kernel set a shared launcher compiles: the
 /// kernels under `native/`, written for this backend to the contract of the

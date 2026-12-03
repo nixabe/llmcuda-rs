@@ -61,11 +61,9 @@
 //! Where the time actually goes, and the levers that were tried and rejected
 //! on this kernel family, are in `docs/BENCHMARKS.md`.
 
-use crate::backend::Cuda;
+use crate::dev::{Cuda, CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError};
 use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
 use std::sync::Arc;
-
-use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError};
 
 /// Offset of query head `head`'s slice within one token's packed
 /// `attn_q.weight` row.
@@ -2986,14 +2984,15 @@ impl AttentionKernels {
                 what: "a q8_0 cache needs head_dim 128 and four query heads per KV head",
             });
         }
+        let attention_src = crate::dev::source("attention", ATTENTION_SRC);
         let source = if kv.is_quantized() {
             std::borrow::Cow::Owned(format!(
-                "#define KV_KQ8 {}\n#define KV_VQ8 {}\n{ATTENTION_SRC}",
+                "#define KV_KQ8 {}\n#define KV_VQ8 {}\n{attention_src}",
                 u8::from(kv.k == KvFormat::Q8_0),
                 u8::from(kv.v == KvFormat::Q8_0),
             ))
         } else {
-            std::borrow::Cow::Borrowed(ATTENTION_SRC)
+            std::borrow::Cow::Borrowed(attention_src)
         };
         let ptx = Cuda::compile(ctx, &source, "attention").map_err(AttentionError::Compile)?;
         let module = Cuda::load(ctx, &ptx)?;

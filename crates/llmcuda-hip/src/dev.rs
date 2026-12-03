@@ -28,11 +28,11 @@ pub type DriverError = crate::backend::HipError;
 /// on inline PTX and tensor-core instructions, which mean nothing here, so
 /// `cuda` is ignored and this backend's own source for `set` is returned.
 ///
-/// # Panics
-/// If `set` is a kernel set this backend has no source for. Which sets it
-/// has is fixed at build time — the launchers this crate compiles — so an
-/// unknown one is a missing port, not a condition to handle.
+/// For a set this backend has no kernels for, what is returned is a source
+/// that does not compile and says why. A launcher this crate compiles for
+/// its types but cannot serve then fails where it would have failed on a
+/// compiler error, with the reason in the compiler's text, and no launcher
+/// needs to know that a backend may lack it.
 pub fn source(set: &'static str, _cuda: &'static str) -> &'static str {
-    crate::kernels::source_for(set)
-        .unwrap_or_else(|| panic!("the HIP backend has no kernel source for `{set}`"))
+    crate::kernels::source_for(set).unwrap_or(crate::kernels::NO_SOURCE)
 }

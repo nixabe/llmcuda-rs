@@ -1148,11 +1148,10 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::FAILURE;
     }
     info!(
-        "devices          {} × {} (compute {}, {:.0} GB/s each)",
+        "devices          {} × {} ({})",
         devices.len(),
         devices[0].name,
-        devices[0].compute_capability,
-        devices[0].peak_bandwidth_gb_s()
+        devices[0].fleet_summary()
     );
 
     // 5. VRAM budget, against this card's measured memory.

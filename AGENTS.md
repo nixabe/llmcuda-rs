@@ -123,6 +123,7 @@ it runs.
 | `llmcuda-grammar` | Tool-call grammar, vocabulary mask for constrained decoding | — |
 | `llmcuda-backend` | The device backend contract (device, stream, alloc, kernel launch, graph capture, library GEMM) and its conformance checks | — |
 | `llmcuda-cuda` | Driver API, streams, graphs, device probe; the CUDA implementation of the backend contract | `llmcuda-backend` |
+| `llmcuda-hip` | HIP runtime, comgr compilation, kernel dialect header; the HIP implementation of the backend contract | `llmcuda-backend` |
 | `llmcuda-engine` | Worker, cache-aware router, orchestration | all of the above |
 | `llmcuda-server` | HTTP surface, admission queue | `llmcuda-engine` |
 | `llmcuda-log` | `tracing` setup, `--log-level`, output format | — |
@@ -130,6 +131,37 @@ it runs.
 Dependencies point one way only. If you need `llmcuda-cache` to know something
 about scheduling, the abstraction is wrong — fix the boundary, do not add the
 edge.
+
+### Device backends are features
+
+`llmcuda-engine` and `llmcuda-server` take one feature a backend: `cuda`, on
+by default, and `hip`. They are independent — either, both or neither.
+
+- **`cuda` is the engine.** The kernel sets and the engine call the contract
+  on `Cuda` by name, so the feature gates all of it. Nothing about the RTX
+  8000 target changes.
+- **`hip` is a bring-up.** `llmcuda-hip` passes the contract's conformance on
+  one Radeon RX 9070 and holds no kernels; nothing serves from it. Its status,
+  what was measured, and what a port takes are in
+  [docs/TOOLCHAIN.md](docs/TOOLCHAIN.md#hip-the-amd-backend). Do not describe
+  the engine as running on AMD hardware. A change that helps HIP at CUDA's
+  expense is a regression.
+- **A change to either manifest, or to what the engine's `lib.rs` exports,
+  must be clean under all four combinations**, not just the default — the
+  gating is attributes and `required-features`, and it rots silently:
+
+  ```
+  cargo clippy -p llmcuda-engine -p llmcuda-server --all-targets
+  cargo clippy -p llmcuda-engine -p llmcuda-server --all-targets --features hip
+  cargo clippy -p llmcuda-engine -p llmcuda-server --all-targets --no-default-features --features hip
+  cargo clippy -p llmcuda-engine -p llmcuda-server --all-targets --no-default-features
+  ```
+
+  A new engine integration test starts with `#![cfg(feature = "cuda")]`; a
+  new engine or server binary that drives the engine gets a `[[bin]]` entry
+  with `required-features = ["cuda"]`.
+- **Code that can be written against `B: Backend` should be.** That is how
+  the gap closes; `llmcuda_engine::backends` is the first of it.
 
 ## Where the answers live
 

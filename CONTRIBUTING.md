@@ -20,6 +20,15 @@ Check what the host offers:
 cargo run -p llmcuda-cuda --bin probe
 ```
 
+The HIP backend for AMD GPUs (`llmcuda-hip`, the `hip` feature) is found the
+same way — by loading the display driver's `amdhip64` and `amd_comgr` at
+runtime, with no SDK — and has its own probe. It is a bring-up that serves
+nothing yet; `docs/TOOLCHAIN.md` has its status.
+
+```sh
+cargo run -p llmcuda-hip --bin hip_probe
+```
+
 Tests requiring a device or the model file skip when they are absent, and they
 say so. A skipped test is not a passing test — do not read a green run on a
 GPU-less machine as validation of kernel work.

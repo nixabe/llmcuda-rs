@@ -159,3 +159,118 @@ cargo test -p llmcuda-cuda               # same checks as tests
 Exits non-zero if the fleet fails the capability gate or a check that ran did
 not pass. On a host with no CUDA driver, the binary reports that and exits
 non-zero; the test skips with a printed message.
+
+## HIP: the AMD backend
+
+`llmcuda-hip` answers the backend contract with AMD's HIP runtime, behind the
+`hip` feature of `llmcuda-engine` and `llmcuda-server`. **It is a bring-up.**
+The contract and its conformance checks pass on one card; no kernel set has
+been ported, and nothing serves a model from it. Everything above this
+section is about CUDA and is unchanged by it.
+
+### What it needs
+
+Two libraries, found when first used and neither needed to build: the HIP
+runtime (`amdhip64`) and the code object manager (`amd_comgr`). The Radeon
+display driver installs both. No HIP SDK is required — which decided how
+kernels are compiled.
+
+### The compiler is comgr, not hiprtc
+
+HIP's counterpart to NVRTC is `hiprtc`. The driver does not ship it; it ships
+only with the SDK. But `hiprtc` is a wrapper: it adds a header of HIP's
+spellings to the caller's source and hands both to comgr, which holds the
+actual compiler — clang with the AMDGPU backend — and the device libraries.
+`llmcuda_hip::comgr` is that wrapper done directly: the same two comgr
+actions (source to relocatable, relocatable to executable) with the same
+options, taken from `hipamd/src/hiprtc/hiprtcInternal.cpp` and
+`hipamd/src/hip_comgr_helper.cpp` at ROCm 7.1.
+
+What `hiprtc` embeds and this cannot borrow is the header. HIP's headers are
+SDK files, so the crate carries its own, `crates/llmcuda-hip/src/runtime.h`,
+force-included ahead of every kernel. It is the kernel dialect on this
+backend: `__global__` and the other attributes, `blockIdx` / `threadIdx` /
+`blockDim` / `gridDim`, `__syncthreads`, `warpSize`, and the `_sync` wave
+shuffles, each over the builtin HIP's own header uses. It holds what has been
+run on a device (`tests/dialect.rs`), not everything CUDA accepts.
+
+Declarations are for HIP 7.x and comgr 3.x and other majors are refused
+rather than tried: comgr renumbered its language enum between 2 and 3, so a
+library that exports the right names is not known to mean the same thing by
+them.
+
+### What was measured
+
+One machine: Radeon RX 9070 (`gfx1201`, 16 GiB), Windows 11, driver
+32.0.32029.2010, comgr 3.5, release build.
+
+| | |
+| --- | --- |
+| Conformance | Every `conformance` check but the library GEMM's — device, buffers, kernel launch, events, graph capture — and eight tests of the backend's own pass; 12 consecutive runs without a failure |
+| Dialect | Every coordinate axis, a shared-memory reduction across `__syncthreads`, and each wave shuffle match a host computation |
+| Wavefront | 32 lanes — the width the CUDA kernels' reductions are written for |
+| Compile | About 0.1 s for the conformance kernels |
+| Streaming read | 594–615 GB/s over ten grids, sd 1.9–3.4%, no grid distinguishable from another; the pin rate is 640 GB/s (256-bit at 20 Gbit/s) |
+
+The streaming figure is `hip_probe`'s: a coalesced 16-byte read over 4 GiB,
+timed with device events — the calibration kernel `bench_dense_ffn` uses on
+a CUDA card. It is what a bandwidth-bound kernel on this card is read
+against, and it has to be measured: `Backend::describe` returns no peak
+bandwidth here, because the runtime's memory-clock figure (1259 MHz on a
+256-bit bus) comes to 81 GB/s by the arithmetic that is right for an NVIDIA
+card's.
+
+Three things the runtime does that the contract had to be held against, each
+with a test: a nominally asynchronous copy from an ordinary slice has read
+the slice by the time it returns; a capture that recorded nothing yields a
+graph with no nodes rather than none; and the default stream refuses capture
+with an error.
+
+### What running the engine here takes
+
+None of this is done, and the order is not settled.
+
+- **The kernel sets name `Cuda`.** They and the engine call the contract, but
+  on one concrete type. Serving from a second backend means making them
+  generic over `B: Backend` or giving the second backend its own; the
+  engine's `backends` module is the only code generic today.
+- **The kernels are not portable by recompiling.** They use inline PTX
+  (about seventy `asm` blocks), tensor-core `mma` and `__half` conversions,
+  none of which the dialect header can supply. Whether this architecture has
+  a counterpart to the tensor-core paths is an open question, not a finding.
+- **No library GEMM.** rocBLAS and hipBLASLt ship with the SDK, not the
+  driver, so `Hip` has no `Gemm` impl and the paths that call cuBLASLt have
+  nothing to call.
+- **The target model does not fit this card.** `Qwen3.6-35B-A3B` at the
+  target file's quantization is 29.6 GiB of weights
+  (`cargo run -p llmcuda-model --example budget`) against 16 GiB. What is
+  served on a 16 GiB card is a decision that precedes any kernel work.
+- **Every bound has to be re-established.** The WHY and WHY NOT lists in
+  [BENCHMARKS.md](BENCHMARKS.md) were measured on sm_75. Which bound a
+  kernel is under on `gfx1201` — and so which of those entries carry over —
+  is unmeasured for every one of them.
+
+### What this does not settle
+
+- **Linux.** Library names for it are declared and were never loaded.
+- **More than one device, or a 64-lane wavefront.** One card was available.
+  That a call taking a stream needs no current device is read from the
+  runtime's source, not measured.
+- **Graph replay.** Capture and replay are correct; what a replay costs
+  against the launches it replaces is unmeasured.
+- **Workgroup-processor mode.** Kernels are compiled for the mode the
+  runtime runs by default, as `hiprtc` does; `-mcumode` was not compared.
+- **`long`.** Integer widths follow the host ABI, so `long` is 32 bits when
+  the engine runs on Windows. Kernel parameter lists are written in `int`
+  and `long long`.
+
+### Reproducing
+
+```sh
+cargo test --release -p llmcuda-hip                                  # conformance and dialect, on device 0
+cargo run --release -p llmcuda-hip --bin hip_probe                   # inventory and the streaming ceiling
+cargo run --release -p llmcuda-engine --bin backends --features hip  # every backend in the build, through the contract
+```
+
+On a host with no HIP runtime the tests skip with a printed message and
+`hip_probe` exits non-zero.

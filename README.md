@@ -90,6 +90,17 @@ cargo run --release -p llmcuda-server -- --model path/to/model.gguf   # serves o
 docker compose up --build                               # container: models mounted, images enabled
 ```
 
+Device backends are features of `llmcuda-engine` and `llmcuda-server`:
+`cuda`, on by default, and `hip` for AMD GPUs. They are independent, so
+`--features hip` builds both. **`hip` is a bring-up** — the backend passes
+its conformance checks on a Radeon RX 9070, and no model is served from it;
+see [docs/TOOLCHAIN.md](docs/TOOLCHAIN.md#hip-the-amd-backend).
+
+```sh
+cargo run --release -p llmcuda-engine --bin backends --features hip   # every backend in the build and its devices
+cargo run --release -p llmcuda-hip --bin hip_probe                    # HIP inventory and the card's measured streaming rate
+```
+
 The workspace builds and tests without a GPU; that is what CI runs. Tests
 that need the real model read `$LLMCUDA_MODEL`. Every binary takes
 `--log-level info | debug | trace`. Options are documented in

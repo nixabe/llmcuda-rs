@@ -106,6 +106,59 @@ fn a_host_slice_is_read_before_the_copy_returns() {
     );
 }
 
+/// An upload of at most 128 bytes travels as the arguments of a kernel
+/// launch rather than as a copy (`inline_upload` in the backend). Whatever
+/// its size, element type and offset, it has to land where a copy would
+/// have put it, leave its neighbours alone, take its place in the stream's
+/// order, and have read the slice by the time it returns.
+#[test]
+fn a_small_upload_lands_where_a_copy_would_at_every_size_on_either_side_of_the_switch() {
+    let Some((_device, stream, _exclusive)) = open() else {
+        return;
+    };
+    const LEN: usize = 400;
+    for size in [1usize, 2, 3, 7, 8, 9, 63, 64, 65, 127, 128, 129, 200] {
+        for offset in [0usize, 1, 5, LEN - size] {
+            let mut on_device = Hip::upload(&stream, &[0xEEu8; LEN]).expect("upload");
+            let mut host: Vec<u8> = (0..size).map(|i| (i * 7 + size) as u8).collect();
+            let want = host.clone();
+            Hip::copy_from_host(&stream, &host, &mut on_device, offset).expect("copy");
+            host.fill(0);
+            let back = Hip::download(&stream, &on_device).expect("download");
+            assert_eq!(
+                &back[offset..offset + size],
+                &want[..],
+                "{size} bytes at {offset}"
+            );
+            assert!(
+                back[..offset]
+                    .iter()
+                    .chain(&back[offset + size..])
+                    .all(|&b| b == 0xEE),
+                "{size} bytes at {offset} wrote outside their range"
+            );
+        }
+    }
+
+    // Wider elements, and the stream's order: the second write of the same
+    // elements is the one that stays, and a device copy queued after an
+    // upload reads what was uploaded.
+    let mut words = Hip::alloc_zeros::<u64>(&stream, 16).expect("alloc");
+    Hip::copy_from_host(&stream, &[u64::MAX; 16], &mut words, 0).expect("copy");
+    let fresh: Vec<u64> = (0..16).map(|i| 0x0102_0304_0506_0708 * (i + 1)).collect();
+    Hip::copy_from_host(&stream, &fresh, &mut words, 0).expect("copy");
+    let mut copy = Hip::alloc_zeros::<u64>(&stream, 16).expect("alloc");
+    Hip::copy_all(&stream, &words, &mut copy).expect("device copy");
+    assert_eq!(Hip::download(&stream, &copy).expect("download"), fresh);
+
+    let mut floats = Hip::alloc_zeros::<f32>(&stream, 8).expect("alloc");
+    Hip::copy_from_host(&stream, &[1.5f32, -2.25, 3.0], &mut floats, 4).expect("copy");
+    assert_eq!(
+        Hip::download(&stream, &floats).expect("download"),
+        [0.0, 0.0, 0.0, 0.0, 1.5, -2.25, 3.0, 0.0]
+    );
+}
+
 #[test]
 fn empty_buffers_are_buffers() {
     let Some((device, stream, _exclusive)) = open() else {

@@ -122,6 +122,120 @@ fn run() -> Result<(), HipError> {
             median(synced),
         );
     }
+
+    // A step also uploads a few small host buffers. What one costs alone,
+    // and what it costs when a kernel was queued just before it.
+    let mut small = Hip::alloc_zeros::<u64>(&stream, 8)?;
+    let mut x = Hip::alloc_zeros::<f32>(&stream, 32)?;
+    let host = [7u64; 8];
+    let dims = LaunchDims {
+        grid_dim: (1, 1, 1),
+        block_dim: (32, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let (mut alone, mut after_launch) = (Vec::new(), Vec::new());
+    for _ in 0..reps {
+        let t = Instant::now();
+        for _ in 0..launches {
+            Hip::copy_from_host(&stream, &host, &mut small, 0)?;
+        }
+        Hip::synchronize(&stream)?;
+        alone.push(t.elapsed().as_secs_f64() * 1e6 / launches as f64);
+        let t = Instant::now();
+        for _ in 0..launches {
+            let mut launch = Hip::launch(&stream, &kernel);
+            launch.arg(&mut x).arg(&32i32);
+            // SAFETY: one thread an element of a buffer of 32 elements.
+            unsafe { launch.launch(dims) }?;
+            drop(launch);
+            Hip::copy_from_host(&stream, &host, &mut small, 0)?;
+        }
+        Hip::synchronize(&stream)?;
+        after_launch.push(t.elapsed().as_secs_f64() * 1e6 / launches as f64);
+    }
+    // The same bytes from page-locked memory, which the runtime may read
+    // after the call returns.
+    // SAFETY: zeroed u64s are valid, and the buffer outlives the stream's
+    // use of it: the stream is synchronized before it drops.
+    let mut pinned = unsafe { Hip::alloc_host::<u64>(&device, 8) }?;
+    Hip::host_slice_mut(&mut pinned)?.copy_from_slice(&host);
+    let mut from_pinned = Vec::new();
+    for _ in 0..reps {
+        let t = Instant::now();
+        for _ in 0..launches {
+            Hip::copy_from_pinned(&stream, &pinned, 0, &mut small, 0, 8)?;
+        }
+        Hip::synchronize(&stream)?;
+        from_pinned.push(t.elapsed().as_secs_f64() * 1e6 / launches as f64);
+    }
+    // Device to device, and a zero fill: 2,304 floats, a row of the model.
+    let row_a = Hip::alloc_zeros::<f32>(&stream, 2304)?;
+    let mut row_b = Hip::alloc_zeros::<f32>(&stream, 2304)?;
+    let (mut copies, mut zeros) = (Vec::new(), Vec::new());
+    for _ in 0..reps {
+        let t = Instant::now();
+        for _ in 0..launches {
+            Hip::copy_all(&stream, &row_a, &mut row_b)?;
+        }
+        Hip::synchronize(&stream)?;
+        copies.push(t.elapsed().as_secs_f64() * 1e6 / launches as f64);
+        let t = Instant::now();
+        for _ in 0..launches {
+            Hip::zero(&stream, &mut row_b)?;
+        }
+        Hip::synchronize(&stream)?;
+        zeros.push(t.elapsed().as_secs_f64() * 1e6 / launches as f64);
+    }
+    // A row from the host: what a step with its embedding table kept on the
+    // host uploads.
+    let host_row = vec![1.0f32; 2304];
+    let mut row_up = Vec::new();
+    for _ in 0..reps {
+        let t = Instant::now();
+        for _ in 0..launches {
+            Hip::copy_from_host(&stream, &host_row, &mut row_b, 0)?;
+        }
+        Hip::synchronize(&stream)?;
+        row_up.push(t.elapsed().as_secs_f64() * 1e6 / launches as f64);
+    }
+    // How a decode step opens: the stream idle, four small uploads, a row
+    // from the host and a kernel, then (much later, in a step) a wait.
+    let mut ids = Hip::alloc_zeros::<i32>(&stream, 1)?;
+    let mut opening = Vec::new();
+    for _ in 0..reps {
+        let t = Instant::now();
+        for i in 0..launches {
+            Hip::copy_from_host(&stream, &host, &mut small, 0)?;
+            Hip::copy_from_host(&stream, &host, &mut small, 0)?;
+            Hip::copy_from_host(&stream, &[i as i32], &mut ids, 0)?;
+            Hip::copy_from_host(&stream, &[i as i32], &mut ids, 0)?;
+            Hip::copy_from_host(&stream, &host_row, &mut row_b, 0)?;
+            let mut launch = Hip::launch(&stream, &kernel);
+            launch.arg(&mut x).arg(&32i32);
+            // SAFETY: one thread an element of a buffer of 32 elements.
+            unsafe { launch.launch(dims) }?;
+            drop(launch);
+            Hip::synchronize(&stream)?;
+        }
+        opening.push(t.elapsed().as_secs_f64() * 1e6 / launches as f64);
+    }
+    info!("");
+    info!(
+        "  a step's opening (four small uploads, a row, a launch, a wait): {:.2} us",
+        median(opening)
+    );
+    info!(
+        "  9 KiB device to device: {:.2} us; zeroed: {:.2} us; uploaded: {:.2} us",
+        median(copies),
+        median(zeros),
+        median(row_up)
+    );
+    info!(
+        "  a 64-byte upload: {:.2} us alone, {:.2} us with a launch queued before it,          {:.2} us from page-locked memory",
+        median(alone),
+        median(after_launch),
+        median(from_pinned)
+    );
     Ok(())
 }
 

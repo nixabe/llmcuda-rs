@@ -15,7 +15,8 @@
 use core::ffi::{c_int, c_uint, c_void};
 use core::marker::PhantomData;
 use std::ffi::CString;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use llmcuda_backend::{
     Backend, CaptureScope, DeviceAddress, DeviceDescription, Element, EventKind, GraphCapture,
@@ -183,6 +184,9 @@ pub struct HipStream {
     device: HipDevice,
     /// Null for the device's default stream, which the runtime owns.
     raw: sys::RawStream,
+    /// Whether a capture is open on this stream, during which a small
+    /// upload must stay a copy the graph records (see `inline_upload`).
+    capturing: AtomicBool,
 }
 
 // SAFETY: a stream handle may be used from any thread; the runtime
@@ -612,6 +616,7 @@ impl Backend for Hip {
             context: device.clone(),
             device: **device,
             raw: core::ptr::null_mut(),
+            capturing: AtomicBool::new(false),
         })
     }
 
@@ -626,6 +631,7 @@ impl Backend for Hip {
             context: device.clone(),
             device: **device,
             raw,
+            capturing: AtomicBool::new(false),
         }))
     }
 
@@ -727,6 +733,11 @@ impl Backend for Hip {
         in_range("copy_from_host", dst_offset, src.len(), dst.len);
         if src.is_empty() {
             return Ok(());
+        }
+        if size_of_val(src) <= INLINE_UPLOAD_BYTES
+            && let Some(done) = inline_upload(stream, src, dst.at(dst_offset))
+        {
+            return done;
         }
         let raw = stream.submit()?;
         // SAFETY: the range was checked against the buffer above. `src` is
@@ -1103,6 +1114,109 @@ impl Backend for Hip {
     }
 }
 
+/// The most bytes an upload may be to travel as the arguments of a kernel.
+const INLINE_UPLOAD_BYTES: usize = 128;
+
+/// Writes the first `n` bytes of sixteen words to `dst`, a thread a byte.
+const INLINE_UPLOAD_SRC: &str = r#"
+extern "C" __global__ void llmcuda_inline_upload(
+    unsigned char* dst, int n,
+    unsigned long long w0, unsigned long long w1, unsigned long long w2, unsigned long long w3,
+    unsigned long long w4, unsigned long long w5, unsigned long long w6, unsigned long long w7,
+    unsigned long long w8, unsigned long long w9, unsigned long long w10, unsigned long long w11,
+    unsigned long long w12, unsigned long long w13, unsigned long long w14,
+    unsigned long long w15) {
+  const unsigned long long w[16] = {w0, w1, w2,  w3,  w4,  w5,  w6,  w7,
+                                    w8, w9, w10, w11, w12, w13, w14, w15};
+  const int i = threadIdx.x;
+  if (i < n) dst[i] = (unsigned char)(w[i >> 3] >> (8 * (i & 7)));
+}
+"#;
+
+/// The upload kernel of each device, by ordinal; `None` where it could not
+/// be built, and uploads there stay copies.
+static INLINE_UPLOAD: [OnceLock<Option<HipKernel>>; 16] = [const { OnceLock::new() }; 16];
+
+/// On unless `LLMCUDA_HIP_INLINE_UPLOAD=0`, which keeps every upload a
+/// copy, for A/B.
+static INLINE_UPLOAD_ON: OnceLock<bool> = OnceLock::new();
+
+/// A small upload as a kernel launch whose arguments are the bytes.
+///
+/// A copy from the host costs this runtime a wait for the stream however
+/// few bytes it moves: about 50 us from an ordinary slice and 20 from
+/// page-locked memory, measured on a Radeon RX 9070 (`hip_launch`), where a
+/// queued kernel launch costs 1.5. A decode step uploads a handful of
+/// pointers, positions and token ids, and each of those was such a wait.
+/// Kernel arguments are read when the launch is submitted, so the slice has
+/// been read by the time this returns, as the contract asks, and the write
+/// takes its place in the stream's order.
+///
+/// `None` when the upload has to be a copy after all: a capture is open on
+/// the stream (a graph would replay the bytes recorded, where a recorded
+/// copy reads its source again), or the device has no upload kernel.
+fn inline_upload<T: Element>(
+    stream: &Arc<HipStream>,
+    src: &[T],
+    dst: *mut c_void,
+) -> Option<Result<(), HipError>> {
+    if stream.capturing.load(Ordering::Relaxed)
+        || !*INLINE_UPLOAD_ON
+            .get_or_init(|| std::env::var("LLMCUDA_HIP_INLINE_UPLOAD").as_deref() != Ok("0"))
+    {
+        return None;
+    }
+    let kernel = INLINE_UPLOAD
+        .get(usize::try_from(stream.device.ordinal).ok()?)?
+        .get_or_init(|| {
+            let image = Hip::compile(&stream.context, INLINE_UPLOAD_SRC, "inline_upload").ok()?;
+            let module = Hip::load(&stream.context, &image).ok()?;
+            Hip::kernel(&module, "llmcuda_inline_upload").ok()
+        })
+        .as_ref()?;
+    let bytes = size_of_val(src);
+    let mut words = [0u64; INLINE_UPLOAD_BYTES / 8];
+    // SAFETY: an `Element` is plain data with no padding, `bytes` of it are
+    // readable at `src`, and `words` holds at least that many bytes.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            src.as_ptr().cast::<u8>(),
+            words.as_mut_ptr().cast::<u8>(),
+            bytes,
+        );
+    }
+    let address = dst as u64;
+    let count = bytes as c_int;
+    let mut args: [*mut c_void; 2 + INLINE_UPLOAD_BYTES / 8] = [core::ptr::null_mut(); 18];
+    args[0] = core::ptr::from_ref(&address).cast_mut().cast();
+    args[1] = core::ptr::from_ref(&count).cast_mut().cast();
+    for (arg, word) in args[2..].iter_mut().zip(&words) {
+        *arg = core::ptr::from_ref(word).cast_mut().cast();
+    }
+    let raw = match stream.submit() {
+        Ok(raw) => raw,
+        Err(e) => return Some(Err(e)),
+    };
+    // SAFETY: eighteen pointers to live values of the kernel's parameter
+    // types, read before the call returns; the kernel writes `bytes` bytes
+    // at `dst`, which the caller checked are inside the buffer.
+    Some(check("hipModuleLaunchKernel", unsafe {
+        (stream.api().hipModuleLaunchKernel)(
+            kernel.raw,
+            1,
+            1,
+            1,
+            INLINE_UPLOAD_BYTES as c_uint,
+            1,
+            1,
+            0,
+            raw,
+            args.as_mut_ptr(),
+            core::ptr::null_mut(),
+        )
+    }))
+}
+
 /// Arguments held without allocating, for any kernel this engine has.
 const INLINE_ARGS: usize = 32;
 
@@ -1266,12 +1380,15 @@ impl GraphCapture for Hip {
         // SAFETY: the handle is live, or null for the default stream.
         check("hipStreamBeginCapture", unsafe {
             (stream.api().hipStreamBeginCapture)(raw, mode)
-        })
+        })?;
+        stream.capturing.store(true, Ordering::Relaxed);
+        Ok(())
     }
 
     fn end_capture(stream: &Arc<HipStream>) -> Result<Option<HipGraph>, HipError> {
         let api = stream.api();
         let raw = stream.submit()?;
+        stream.capturing.store(false, Ordering::Relaxed);
         let mut graph: sys::RawGraph = core::ptr::null_mut();
         // SAFETY: the handle is live and the out-pointer is to a live
         // handle.

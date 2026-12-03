@@ -99,7 +99,7 @@
 //! one.
 
 use llmcuda_backend::{Backend, EventKind};
-use llmcuda_cuda::{Cuda, CudaHostBuffer};
+use llmcuda_cuda::Cuda;
 use std::mem::ManuallyDrop;
 use std::sync::{Arc, Mutex};
 
@@ -119,6 +119,7 @@ use llmcuda_gguf::{GgmlType, GgufFile};
 use llmcuda_model::config::{KvCacheType, ModelConfig};
 use llmcuda_model::weights::{Directory, Role};
 
+use crate::state::HostKvPrefix;
 use crate::weights::DeviceWeights;
 
 /// Something went wrong building or running a Gated Attention block.
@@ -401,13 +402,6 @@ pub fn kv_formats(config: &ModelConfig) -> KvFormats {
         k: format(config.kv_cache.k),
         v: format(config.kv_cache.v),
     }
-}
-
-/// Capacity for one attention layer's retention-interval delta. A snapshot
-/// can use a shorter prefix; its start and position determine the live length.
-pub(crate) struct HostKvPrefix {
-    pub k: CudaHostBuffer<u16>,
-    pub v: CudaHostBuffer<u16>,
 }
 
 impl KvCache {

@@ -40,6 +40,10 @@ mod decode;
 pub mod dspark;
 pub(crate) mod serve;
 mod snapshot;
+#[cfg(feature = "inkling-vision")]
+pub mod vision;
+#[cfg(not(feature = "inkling-vision"))]
+#[path = "vision_absent.rs"]
 pub mod vision;
 
 pub use decode::InklingDecode;

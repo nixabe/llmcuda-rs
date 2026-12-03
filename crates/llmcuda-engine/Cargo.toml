@@ -12,13 +12,18 @@ default = ["cuda"]
 # The device backends, one feature each. They are independent: either, both
 # or neither may be on, and `backends::probe` reports whichever were built.
 #
-# `cuda` is the engine as it stands — the workers, the forward pass, every
-# kernel set — because all of that is written against the CUDA backend by
-# name. Without it this crate is its host-only parts and `backends`.
-cuda = [
+# `cuda` is the CUDA backend and everything the engine can do on it — the
+# workers, the forward pass, every kernel set — because all of that is
+# written against the CUDA backend by name. Without it this crate is its
+# host-only parts and `backends`.
+cuda = ["cuda-deps", "device", "qwen", "inkling-vision"]
+# The crates the device-backed engine links. Apart from `cuda` only so the
+# split below can be checked: `--no-default-features --features
+# cuda-deps,device` is the inkling2_loop engine alone, on CUDA types.
+cuda-deps = [
     "dep:llmcuda-cuda",
     "dep:cudarc",
-    # Used by nothing but the code this feature gates.
+    # Used by nothing but the code `device` gates.
     "dep:llmcuda-model",
     "dep:llmcuda-gguf",
     "dep:llmcuda-cache",
@@ -28,6 +33,19 @@ cuda = [
     "dep:half",
     "dep:smallvec",
 ]
+# What needs a device backend linked under the names `llmcuda_cuda` and
+# `cudarc`, and of its kernel sets only inkling2_loop's: the inkling2_loop
+# engine and the orchestration around a device runtime. It names no
+# dependency, so a package that links another backend under those names can
+# turn it on by itself.
+device = []
+# What needs kernel sets beyond inkling2_loop's: the Qwen-family forward pass
+# and its blocks, MTP, DFlash, the Qwen vision tower, the weights arena,
+# decision models, K2.
+qwen = ["device"]
+# inkling2_loop's image input, which needs the vision kernels and, through
+# them, the vendor BLAS.
+inkling-vision = ["device"]
 # The HIP backend for AMD GPUs. Today it brings the backend itself and its
 # device inventory; nothing serves from it yet. See docs/TOOLCHAIN.md.
 hip = ["dep:llmcuda-hip"]

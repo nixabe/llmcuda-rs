@@ -49,22 +49,29 @@
 
 use llmcuda_backend::Backend;
 use llmcuda_cuda::{Cuda, CudaHostBuffer};
+#[cfg(feature = "qwen")]
 use std::mem::ManuallyDrop;
 use std::sync::{Arc, Mutex};
 
-use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
+use cudarc::driver::CudaContext;
+#[cfg(feature = "qwen")]
+use cudarc::driver::{CudaSlice, CudaStream};
 
 use llmcuda_model::config::ModelConfig;
 
-use crate::block::attention::{AttentionBlockError, HostKvPrefix, KvCache};
+#[cfg(feature = "qwen")]
+use crate::block::attention::{AttentionBlockError, KvCache};
+#[cfg(feature = "qwen")]
 use crate::block::gdn::{GdnBlock, GdnBlockError, GdnState};
 
 /// Something went wrong allocating or resetting sequence state.
 #[derive(Debug)]
 pub enum StateError {
     /// A Gated DeltaNet state could not be allocated or cleared.
+    #[cfg(feature = "qwen")]
     Gdn(GdnBlockError),
     /// A key/value cache could not be allocated.
+    #[cfg(feature = "qwen")]
     Attention(AttentionBlockError),
     /// The driver rejected a clear.
     Driver(cudarc::driver::DriverError),
@@ -80,7 +87,9 @@ pub enum StateError {
 impl std::fmt::Display for StateError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            #[cfg(feature = "qwen")]
             Self::Gdn(e) => write!(f, "Gated DeltaNet state: {e}"),
+            #[cfg(feature = "qwen")]
             Self::Attention(e) => write!(f, "key/value cache: {e}"),
             Self::Driver(e) => write!(f, "CUDA driver error: {e}"),
             Self::SnapshotShape => write!(f, "prefix snapshot does not match sequence geometry"),
@@ -94,12 +103,14 @@ impl std::fmt::Display for StateError {
 
 impl std::error::Error for StateError {}
 
+#[cfg(feature = "qwen")]
 impl From<GdnBlockError> for StateError {
     fn from(e: GdnBlockError) -> Self {
         Self::Gdn(e)
     }
 }
 
+#[cfg(feature = "qwen")]
 impl From<AttentionBlockError> for StateError {
     fn from(e: AttentionBlockError) -> Self {
         Self::Attention(e)
@@ -114,6 +125,7 @@ impl From<cudarc::driver::DriverError> for StateError {
 
 /// One sequence's carried state: 30 recurrent states, 10 key/value caches, and
 /// the position they are all filled to.
+#[cfg(feature = "qwen")]
 pub struct SequenceState {
     gdn: Vec<GdnState>,
     kv: Vec<KvCache>,
@@ -161,6 +173,13 @@ pub struct SequenceState {
 pub(crate) struct HostGdnState {
     pub(crate) conv: CudaHostBuffer<f32>,
     pub(crate) recurrent: CudaHostBuffer<f32>,
+}
+
+/// Capacity for one attention layer's retention-interval delta. A snapshot
+/// can use a shorter prefix; its start and position determine the live length.
+pub(crate) struct HostKvPrefix {
+    pub k: CudaHostBuffer<u16>,
+    pub v: CudaHostBuffer<u16>,
 }
 
 /// One retention interval of attention key/value rows, every layer.
@@ -487,26 +506,36 @@ impl SnapshotLayout {
                 recurrent_elements: k.sliding_window as usize * kv,
             };
         }
-        let attention_layers = (0..config.num_layers)
-            .filter(|&layer| {
-                config.layer_kind(layer) == llmcuda_model::config::LayerKind::GatedAttention
-            })
-            .count();
-        let gdn_layers = config.num_layers as usize - attention_layers;
-        let kv_dim = config.attention.kv_heads as usize * config.attention.head_dim as usize;
-        let formats = crate::block::attention::kv_formats(config);
-        let conv_dim = (2 * config.gdn.qk_heads as usize + config.gdn.value_heads as usize)
-            * config.gdn.head_dim as usize;
-        Self {
-            attention_layers,
-            positions: retention_interval,
-            k_row: formats.k.row_words(kv_dim),
-            v_row: formats.v.row_words(kv_dim),
-            gdn_layers,
-            conv_elements: conv_dim * (config.gdn.conv_kernel as usize - 1),
-            recurrent_elements: config.gdn.value_heads as usize
-                * config.gdn.head_dim as usize
-                * config.gdn.head_dim as usize,
+        // The cache formats of any other model are its attention block's to
+        // say, and a build without that block serves no such model.
+        #[cfg(not(feature = "qwen"))]
+        panic!(
+            "this build of the engine serves inkling2_loop only: no snapshot layout for `{}`",
+            config.architecture
+        );
+        #[cfg(feature = "qwen")]
+        {
+            let attention_layers = (0..config.num_layers)
+                .filter(|&layer| {
+                    config.layer_kind(layer) == llmcuda_model::config::LayerKind::GatedAttention
+                })
+                .count();
+            let gdn_layers = config.num_layers as usize - attention_layers;
+            let kv_dim = config.attention.kv_heads as usize * config.attention.head_dim as usize;
+            let formats = crate::block::attention::kv_formats(config);
+            let conv_dim = (2 * config.gdn.qk_heads as usize + config.gdn.value_heads as usize)
+                * config.gdn.head_dim as usize;
+            Self {
+                attention_layers,
+                positions: retention_interval,
+                k_row: formats.k.row_words(kv_dim),
+                v_row: formats.v.row_words(kv_dim),
+                gdn_layers,
+                conv_elements: conv_dim * (config.gdn.conv_kernel as usize - 1),
+                recurrent_elements: config.gdn.value_heads as usize
+                    * config.gdn.head_dim as usize
+                    * config.gdn.head_dim as usize,
+            }
         }
     }
 
@@ -672,11 +701,13 @@ impl SnapshotArena {
     }
 
     /// Pinned bytes of one attention interval.
+    #[cfg(feature = "qwen")]
     pub(crate) fn bytes_per_interval(&self) -> usize {
         self.layout.attention_bytes()
     }
 
     /// Pinned bytes of one recurrent state.
+    #[cfg(feature = "qwen")]
     pub(crate) fn bytes_per_state(&self) -> usize {
         self.layout.gdn_bytes()
     }
@@ -878,6 +909,7 @@ impl Drop for ResumeHold {
     }
 }
 
+#[cfg(feature = "qwen")]
 impl SequenceState {
     /// Allocate state for one sequence of up to `max_seq` positions.
     ///
@@ -1163,6 +1195,7 @@ impl SequenceState {
 mod snapshot_tests {
     use super::*;
 
+    #[cfg(feature = "qwen")]
     #[test]
     fn default_retention_slot_keeps_natural_groups_separate() {
         let layout = SnapshotLayout::new(&ModelConfig::qwen3_6_35b_a3b(), 2048);
@@ -1171,6 +1204,7 @@ mod snapshot_tests {
         assert_eq!(layout.attention_bytes() + layout.gdn_bytes(), 107_806_720);
     }
 
+    #[cfg(feature = "qwen")]
     #[test]
     fn q8_kv_snapshots_shrink_with_the_cache() {
         use llmcuda_model::{KvCacheType, KvCacheTypes};
@@ -1189,6 +1223,7 @@ mod snapshot_tests {
         assert_eq!(snapshot_bytes_per_interval(&q8, 2048), 48 * 2048 * 2 * 1088);
     }
 
+    #[cfg(feature = "qwen")]
     #[test]
     fn a_budget_buys_states_for_its_sequences_and_intervals_with_the_rest() {
         let config = ModelConfig::qwen3_6_35b_a3b();

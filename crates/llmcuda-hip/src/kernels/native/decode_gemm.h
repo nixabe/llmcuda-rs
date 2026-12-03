@@ -50,7 +50,7 @@ __device__ __forceinline__ wm_v8f dg_chunks(
     hg_fetch32<FMT>(w, ws, row, k0, K, at, raw[i]);
     __builtin_memcpy(b[i], xcol + k0, 64);
   }
-  unsigned long long g[N][4];
+  hg_gath32 g[N];
   for (int i = 0; i < N; ++i) hg_gather32<FMT>(ws, raw[i], at, g[i]);
   for (int i = 0; i < N; ++i) {
     wm_v8h a[4];

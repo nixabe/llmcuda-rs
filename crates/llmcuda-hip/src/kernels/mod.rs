@@ -139,6 +139,7 @@ pub fn load_rust_kernels(ctx: &Arc<HipDevice>) -> Result<Arc<HipModule>, HipErro
 /// The fp16 GEMM on the wave matrix multiply.
 const HGEMM_SRC: &str = concat!(
     include_str!("native/wmma.h"),
+    include_str!("native/iq2s_grid.h"),
     include_str!("native/weights.h"),
     include_str!("native/hgemm.h"),
 );
@@ -152,6 +153,7 @@ const INKLING_ATTENTION_SRC: &str = concat!(
 /// The decode-shaped fp16 GEMM on the wave matrix multiply.
 const DECODE_GEMM_SRC: &str = concat!(
     include_str!("native/wmma.h"),
+    include_str!("native/iq2s_grid.h"),
     include_str!("native/weights.h"),
     include_str!("native/decode_gemm.h"),
 );

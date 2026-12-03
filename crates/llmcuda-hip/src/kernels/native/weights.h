@@ -72,15 +72,8 @@ __device__ __forceinline__ wm_v8h hg_q2x8(unsigned two_bytes, _Float16 d) {
   return __builtin_bit_cast(wm_v8h, u) * d;
 }
 
-// Two sign-and-magnitude bytes (magnitude in bits 0..6, sign in bit 7) to
-// the binary16 of the two values: what IQ2_S's codebook bytes are once
-// their sign bits are merged in. A table for the reason `hg_q2_unit` is
-// one: converting eight int8 a lane is some twenty instructions, and a
-// codebook has three magnitudes, so the entries a model touches are a few
-// dozen of the 65,536.
-struct hg_sm_table {
-  unsigned v[65536];
-};
+// A sign-and-magnitude byte (magnitude in bits 0..6, sign in bit 7) as
+// the binary16 of its value, exactly.
 constexpr unsigned hg_sm_half(unsigned b) {
   const unsigned m = b & 127u;
   if (m == 0u) return 0u;
@@ -88,33 +81,45 @@ constexpr unsigned hg_sm_half(unsigned b) {
   while ((m >> (e + 1)) != 0u) ++e;
   return ((b & 128u) << 8) | ((15u + e) << 10) | ((m << (10u - e)) & 0x3FFu);
 }
-constexpr hg_sm_table hg_sm_make() {
-  unsigned one[256] = {};
-  for (unsigned b = 0; b < 256; ++b) one[b] = hg_sm_half(b);
-  hg_sm_table t{};
-  for (unsigned i = 0; i < 65536; ++i) t.v[i] = one[i & 255u] | (one[i >> 8] << 16);
+typedef unsigned hg_u32x4 __attribute__((ext_vector_type(4)));
+
+// The IQ2_S codebook (iq2s_grid.h) as binary16: entry i's eight
+// magnitudes, element j in half j, and with `hg_sign_masks` an entry's
+// signed values are two 16-byte loads and an exclusive or. The decode GEMM
+// read the codebook's bytes and converted each pair of signed bytes through
+// a 65,536-entry table: five dependent loads for eight weights, and 49.3 us
+// for a token's gate/up against 44.8 this way (bench_inkling_dg).
+struct hg_iq2s_half_table {
+  hg_u32x4 v[1024];
+};
+constexpr hg_iq2s_half_table hg_iq2s_half_make() {
+  hg_iq2s_half_table t{};
+  for (int i = 0; i < 1024; ++i) {
+    for (int p = 0; p < 4; ++p) {
+      const unsigned lo = (unsigned)(hg_iq2s_grid[i] >> (16 * p)) & 0xFFu;
+      const unsigned hi = (unsigned)(hg_iq2s_grid[i] >> (16 * p + 8)) & 0xFFu;
+      t.v[i][p] = hg_sm_half(lo) | (hg_sm_half(hi) << 16);
+    }
+  }
   return t;
 }
-static const hg_sm_table hg_sm_pair = hg_sm_make();
+static const hg_iq2s_half_table hg_iq2s_half = hg_iq2s_half_make();
 
-// Four sign bits to bit 7 of four bytes.
-__device__ __forceinline__ unsigned hg_signs4_bit7(unsigned s) {
-  return (((s & 15u) * 0x00204081u) & 0x01010101u) << 7;
+// Eight sign bits to the binary16 sign bits of eight values: bit j of the
+// byte to bit 15 of half j.
+struct hg_sign_table {
+  hg_u32x4 v[256];
+};
+constexpr hg_sign_table hg_sign_make() {
+  hg_sign_table t{};
+  for (unsigned b = 0; b < 256; ++b) {
+    for (int p = 0; p < 4; ++p) {
+      t.v[b][p] = (((b >> (2 * p)) & 1u) << 15) | (((b >> (2 * p + 1)) & 1u) << 31);
+    }
+  }
+  return t;
 }
-
-// Eight IQ2_S weights: a codebook entry's eight magnitudes (1..127), their
-// eight sign bits, and the sub-block's step. Each product is rounded once,
-// as `wm_scale_i8` of the negated magnitudes rounds it.
-__device__ __forceinline__ wm_v8h hg_iq2s_x8(unsigned long long g, unsigned signs, _Float16 step) {
-  const unsigned lo = (unsigned)g | hg_signs4_bit7(signs);
-  const unsigned hi = (unsigned)(g >> 32) | hg_signs4_bit7(signs >> 4);
-  unsigned u[4];
-  u[0] = hg_sm_pair.v[lo & 0xFFFFu];
-  u[1] = hg_sm_pair.v[lo >> 16];
-  u[2] = hg_sm_pair.v[hi & 0xFFFFu];
-  u[3] = hg_sm_pair.v[hi >> 16];
-  return __builtin_bit_cast(wm_v8h, u) * step;
-}
+static const hg_sign_table hg_sign_masks = hg_sign_make();
 
 __device__ __forceinline__ wm_v8i8 hg_i8x8(unsigned lo, unsigned hi) {
   const unsigned long long both = (unsigned long long)lo | ((unsigned long long)hi << 32);
@@ -306,27 +311,33 @@ __device__ __forceinline__ unsigned hg_iq2s_index(unsigned vv, unsigned meta, in
                    : ((vv >> 8) & 0xFFu) | ((meta & 0xC0u) << 2);
 }
 
+// What `hg_gather32` loads for a lane's 32 IQ2_S elements: per group of
+// eight, the codebook entry's magnitudes as binary16 and the sign bits as
+// masks over them.
+struct hg_gath32 {
+  hg_u32x4 mag[4], sign[4];
+};
+
+// `ws`, IQ2_S's codebook as stored, is the prefill GEMM's; this reads the
+// binary16 copy compiled in.
 template <int FMT>
 __device__ __forceinline__ void hg_gather32(
-    const unsigned short* ws, const hg_raw32& r, hg_tile_row at, unsigned long long g[4]) {
+    const unsigned short* ws, const hg_raw32& r, hg_tile_row at, hg_gath32& g) {
   if (FMT != 3) return;
+  (void)ws;
   for (int sb = 0; sb < 2; ++sb) {
     const unsigned vv = hg_record(r, sb, at.hb);
     const unsigned meta = (r.m >> (8 * (sb * 2 + at.hb))) & 0xFFu;
     for (int half = 0; half < 2; ++half) {
-      // `ws` is the codebook: 1,024 entries of eight magnitude bytes.
-      __builtin_memcpy(&g[sb * 2 + half],
-                       (const unsigned char*)ws +
-                           (unsigned long long)hg_iq2s_index(vv, meta, half) * 8,
-                       8);
+      g.mag[sb * 2 + half] = hg_iq2s_half.v[hg_iq2s_index(vv, meta, half)];
+      g.sign[sb * 2 + half] = hg_sign_masks.v[(vv >> (16 + 8 * half)) & 0xFFu];
     }
   }
 }
 
 template <int FMT>
 __device__ __forceinline__ void hg_unpack32(
-    const hg_raw32& r, const unsigned long long g[4], float wscale, hg_tile_row at,
-    wm_v8h out[4]) {
+    const hg_raw32& r, const hg_gath32& g, float wscale, hg_tile_row at, wm_v8h out[4]) {
   if (FMT == 0) {
     // One Q8_0 block: 32 codes and their scale.
     for (int s = 0; s < 4; ++s) out[s] = wm_scale_i8(__builtin_bit_cast(wm_v8i8, r.q[s]), r.d);
@@ -350,8 +361,11 @@ __device__ __forceinline__ void hg_unpack32(
       // the format's two roundings.
       const unsigned short step = __llmcuda_f2h(scale * (float)(2u * (meta & 15u) + 1u));
       for (int half = 0; half < 2; ++half) {
-        out[sb * 2 + half] = hg_iq2s_x8(g[sb * 2 + half], vv >> (16 + 8 * half),
-                                        __builtin_bit_cast(_Float16, step));
+        // A magnitude and its sign are exact in binary16, and the product
+        // with the step is rounded once: `half(code * step)`, as
+        // `hg_weights` rounds it.
+        const hg_u32x4 v = g.mag[sb * 2 + half] ^ g.sign[sb * 2 + half];
+        out[sb * 2 + half] = __builtin_bit_cast(wm_v8h, v) * __builtin_bit_cast(_Float16, step);
       }
     }
     return;

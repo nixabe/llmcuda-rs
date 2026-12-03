@@ -10,8 +10,9 @@ cargo run -p llmcuda-server -- [OPTIONS]
 ```
 
 `--help` prints the full list with defaults; `--version` prints the crate
-version. This document explains what the options mean and why their defaults
-are what they are.
+version. The definition lives in `llmcuda_server::cli`, which is also what
+`llmcuda-gui` builds its launch form from ([GUI.md](GUI.md)). This document
+explains what the options mean and why their defaults are what they are.
 
 The container image takes the same arguments — its entrypoint *is* this
 binary, and `command:` in `docker-compose.yml` is the argument list. See

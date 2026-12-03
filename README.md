@@ -130,6 +130,7 @@ container in [docs/DOCKER.md](docs/DOCKER.md).
 | [docs/API.md](docs/API.md) | HTTP endpoints, streaming, authentication |
 | [docs/CLI.md](docs/CLI.md) | Server command-line options |
 | [docs/DOCKER.md](docs/DOCKER.md) | Running the container image |
+| [docs/GUI.md](docs/GUI.md) | The desktop launcher and monitor |
 | [docs/MCP.md](docs/MCP.md) | Calling tools on configured MCP servers |
 | [docs/SANDBOX.md](docs/SANDBOX.md) | Sandboxed tool calls for Rust harnesses |
 | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | Environment, reference checkouts, the llama.cpp baseline |

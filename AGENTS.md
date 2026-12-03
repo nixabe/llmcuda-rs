@@ -129,6 +129,7 @@ it runs.
 | `llmcuda-server` | HTTP surface, admission queue; its command line (`cli`, feature `cli`) for programs that launch it | `llmcuda-engine` |
 | `llmcuda-server-hip` | No source: `llmcuda-server`'s `main.rs`, built against `llmcuda-engine-hip`; the `llmcuda-hip` binary | `llmcuda-engine-hip`, `llmcuda-server` (library) |
 | `llmcuda-log` | `tracing` setup, `--log-level`, output format | — |
+| `llmcuda-gui` | Desktop launcher and monitor (GPUI): runs the server binary as a child process, form built from `llmcuda_server::cli`. Outside `default-members` | `llmcuda-server` (library, `cli` only), `llmcuda-gguf`, `llmcuda-model` |
 
 Dependencies point one way only. If you need `llmcuda-cache` to know something
 about scheduling, the abstraction is wrong — fix the boundary, do not add the

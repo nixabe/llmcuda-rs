@@ -1,0 +1,58 @@
+[package]
+name = "llmcuda-gui"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Desktop launcher and monitor for the llmcuda server, drawn with GPUI"
+
+# Outside `default-members`, like the HIP packages: GPUI is a large git
+# dependency with platform prerequisites of its own (the Windows SDK's
+# `fxc.exe` for a release build; X11/Wayland headers on Linux), and
+# nothing else in the workspace needs it. Build it by name:
+# `cargo build -p llmcuda-gui --release`.
+[[bin]]
+name = "llmcuda-gui"
+path = "src/main.rs"
+
+[features]
+default = ["tray"]
+# A notification-area icon: the window can be hidden to it while the engine
+# keeps serving. Off, closing the window quits.
+tray = ["dep:tray-icon"]
+
+[dependencies]
+# GPUI from Zed's repository, pinned: crates.io's `gpui` trails it by months
+# and its API moves between snapshots. Bump `rev` for both together.
+gpui = { git = "https://github.com/zed-industries/zed", rev = "971f1868e3adc136f29a993e2f2a740bc6eee93e" }
+gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "971f1868e3adc136f29a993e2f2a740bc6eee93e", features = ["font-kit", "wayland", "x11"] }
+# The server's command line, without its engine: the form is built from it.
+llmcuda-server = { path = "../llmcuda-server", default-features = false, features = ["cli"] }
+llmcuda-gguf.workspace = true
+llmcuda-model.workspace = true
+llmcuda-log.workspace = true
+clap.workspace = true
+tracing.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+async-channel = "2.5"
+unicode-segmentation = "1.12"
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
+nvml-wrapper = "0.13"
+# On Linux the StatusNotifierItem (KSNI) backend, which serves its D-Bus
+# object from a worker thread: GPUI runs no GTK loop for AppIndicator to use.
+tray-icon = { version = "0.28", optional = true, default-features = false, features = ["ksni"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dxgi",
+    "Win32_System_JobObjects",
+    "Win32_System_Performance",
+    "Win32_System_Threading",
+] }

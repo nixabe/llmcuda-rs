@@ -1,6 +1,7 @@
 //! The decode GEMM alone at Inkling 2 Mini's shapes, CUDA-event timed over
 //! random weights: the attention projection pack (Q8_0), and the expert
-//! gate/up and down projections (NVFP4) for one token's eight experts.
+//! gate/up and down projections for one token's eight experts, as NVFP4
+//! and as the low-VRAM file's IQ2_S and Q2_0.
 //! Prints microseconds a launch and the weight bytes streamed per second.
 use llmcuda_backend::{Backend, EventKind};
 use llmcuda_cuda::Cuda;
@@ -18,20 +19,29 @@ fn time(
     stream: &Arc<CudaStream>,
     mut f: impl FnMut() -> Result<()>,
 ) -> Result<f64> {
+    // The median of seven batches, after enough launches that the card has
+    // left its idle clock: one batch read 20% apart from the next on a
+    // Radeon RX 9070.
     const REPS: usize = 200;
-    for _ in 0..10 {
+    const BATCHES: usize = 7;
+    for _ in 0..2 * REPS {
         f()?;
     }
     Cuda::synchronize(stream)?;
     let start = Cuda::new_event(ctx, EventKind::Timing)?;
     let end = Cuda::new_event(ctx, EventKind::Timing)?;
-    Cuda::record_event(&start, stream)?;
-    for _ in 0..REPS {
-        f()?;
+    let mut batches = [0.0f64; BATCHES];
+    for batch in &mut batches {
+        Cuda::record_event(&start, stream)?;
+        for _ in 0..REPS {
+            f()?;
+        }
+        Cuda::record_event(&end, stream)?;
+        Cuda::synchronize_event(&end)?;
+        *batch = f64::from(Cuda::elapsed_ms(&start, &end)?) * 1e3 / REPS as f64;
     }
-    Cuda::record_event(&end, stream)?;
-    Cuda::synchronize_event(&end)?;
-    Ok(f64::from(Cuda::elapsed_ms(&start, &end)?) * 1e3 / REPS as f64)
+    batches.sort_by(f64::total_cmp);
+    Ok(batches[BATCHES / 2])
 }
 
 fn run() -> Result<()> {
@@ -158,6 +168,86 @@ fn run() -> Result<()> {
     let bytes = (topk * n * ff) as f64 * 0.5625;
     info!(
         "down nvfp4, {topk} experts:    {us:8.1} us, {:6.1} GB/s",
+        bytes / us / 1e3
+    );
+
+    // The two-bit formats of the low-VRAM file, tile-major as the loader
+    // leaves them: IQ2_S gate/up (1,312 bytes a tile's superblock, the last
+    // 32 its sixteen binary16 scales) and Q2_0 down (288 bytes a tile's
+    // chunk, the last 32 its scales). Random codes, small finite scales.
+    let small = 0x2C00u16.to_le_bytes();
+    let mut gu = noise(experts * (2 * ff / 16) * (n / 256) * 1312, 4);
+    for block in gu.as_chunks_mut::<1312>().0 {
+        for scale in block[1280..].as_chunks_mut::<2>().0 {
+            *scale = small;
+        }
+    }
+    let mut dn = noise(experts * (n / 16) * (ff / 64) * 288, 5);
+    for block in dn.as_chunks_mut::<288>().0 {
+        for scale in block[256..].as_chunks_mut::<2>().0 {
+            *scale = small;
+        }
+    }
+    let (d_gu, d_dn) = (Cuda::upload(&stream, &gu)?, Cuda::upload(&stream, &dn)?);
+    let codebook: Vec<u64> = noise(1024 * 8, 6)
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|b| u64::from_le_bytes(*b) & 0x3f3f_3f3f_3f3f_3f3f)
+        .collect();
+    let d_grid = Cuda::upload(&stream, &codebook)?;
+    let us = time(&ctx, &stream, || {
+        dg.gate_up(
+            &stream,
+            HalfWeight::Iq2S {
+                bytes: &d_gu,
+                grid: &d_grid,
+                scale: 1.0,
+                partner: ff,
+            },
+            experts,
+            &d_ids,
+            Some(&scales),
+            &x,
+            &mut hidden,
+            2 * ff,
+            n,
+            topk,
+            topk,
+            false,
+            4.0,
+            25.0,
+        )?;
+        Ok(())
+    })?;
+    let bytes = (topk * 2 * ff * n) as f64 * 1312.0 / 4096.0;
+    info!(
+        "gate/up iq2_s, {topk} experts: {us:8.1} us, {:6.1} GB/s",
+        bytes / us / 1e3
+    );
+    let us = time(&ctx, &stream, || {
+        dg.down(
+            &stream,
+            HalfWeight::Q2_0 {
+                bytes: &d_dn,
+                scale: 1.0,
+                partner: 8,
+            },
+            experts,
+            &d_ids,
+            Some(&scales),
+            &hidden,
+            &d_w,
+            &mut out,
+            n,
+            ff,
+            topk,
+        )?;
+        Ok(())
+    })?;
+    let bytes = (topk * n * ff) as f64 * 288.0 / 1024.0;
+    info!(
+        "down q2_0, {topk} experts:     {us:8.1} us, {:6.1} GB/s",
         bytes / us / 1e3
     );
     Ok(())

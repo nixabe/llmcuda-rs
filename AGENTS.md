@@ -126,7 +126,7 @@ it runs.
 | `llmcuda-hip` | HIP runtime, comgr compilation, kernel dialect header; the HIP implementation of the backend contract, and the `inkling2_loop` kernel sets on it | `llmcuda-backend` |
 | `llmcuda-engine` | Worker, cache-aware router, orchestration | all of the above |
 | `llmcuda-engine-hip` | No source: `llmcuda-engine`'s, built against `llmcuda-hip` | as the engine, `llmcuda-hip` for `llmcuda-cuda` |
-| `llmcuda-server` | HTTP surface, admission queue | `llmcuda-engine` |
+| `llmcuda-server` | HTTP surface, admission queue; its command line (`cli`, feature `cli`) for programs that launch it | `llmcuda-engine` |
 | `llmcuda-server-hip` | No source: `llmcuda-server`'s `main.rs`, built against `llmcuda-engine-hip`; the `llmcuda-hip` binary | `llmcuda-engine-hip`, `llmcuda-server` (library) |
 | `llmcuda-log` | `tracing` setup, `--log-level`, output format | — |
 

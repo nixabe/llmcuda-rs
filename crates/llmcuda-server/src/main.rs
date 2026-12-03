@@ -19,10 +19,9 @@
 //! `docs/CLI.md`.
 
 mod http;
-mod size;
 mod tokenizer;
 
-use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum};
+use clap::{CommandFactory, FromArgMatches};
 use llmcuda_cache::config::CacheConfig;
 use llmcuda_cuda::{check_gate, device};
 use llmcuda_engine::{
@@ -30,37 +29,15 @@ use llmcuda_engine::{
     Speculation, snapshot_bytes_per_interval, snapshot_bytes_per_state,
 };
 use llmcuda_model::budget;
-use llmcuda_model::{KvCacheType, KvCacheTypes, ModelConfig, verify};
+use llmcuda_model::{KvCacheTypes, ModelConfig, verify};
 use llmcuda_sched::config::SchedulerConfig;
+use llmcuda_server::cli::{Args, SpecType};
+use llmcuda_server::size;
 use std::ffi::{OsStr, OsString};
-use std::path::PathBuf;
 use tracing::{error, info, warn};
 
-const DEFAULT_MODEL_PATH: &str = "models/Qwen3.6-35B-A3B-GGUF/Qwen3.6-35B-A3B-UD-Q6_K_XL.gguf";
 /// `--token-budget` when it is not given, for every model but a decision one.
 const DEFAULT_TOKEN_BUDGET: u32 = 4096;
-
-/// Which speculative decoder to run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum SpecType {
-    /// One token per decode step.
-    None,
-    /// Suffix lookup over the sequence's own prompt and output.
-    Ngram,
-    /// llama.cpp's ngram-simple: backward scan for a fixed-length tail.
-    NgramSimple,
-    /// llama.cpp's ngram-mod: worker-shared n-gram-to-next-token table.
-    NgramMod,
-    /// llama.cpp's ngram-map-k: key-n-gram map, drafts the newest match.
-    NgramMapK,
-    /// llama.cpp's ngram-map-k4v: as ngram-map-k, tracking up to four
-    /// continuations per key and drafting only a dominant one.
-    NgramMapK4v,
-    /// The model's own multi-token-prediction head.
-    DraftMtp,
-    /// A trained DFlash drafter (block in-fill; needs --spec-dflash).
-    SpecDflash,
-}
 
 /// Fraction of the host's *available* memory the prefix cache may claim when
 /// no `--cache-ram` is given: a quarter. The arena is page-locked, so it does
@@ -80,287 +57,6 @@ fn host_available_bytes() -> Option<u64> {
         let kib: u64 = rest.split_whitespace().next()?.parse().ok()?;
         Some(kib * 1024)
     })
-}
-
-/// `--help` addendum for the flag clap never sees (see [`Args`] docs).
-fn log_flag_help() -> String {
-    format!("Logging:\n{}", llmcuda_log::FLAG_HELP)
-}
-
-/// Three-worker CUDA inference engine for Qwen3.6-35B-A3B.
-//
-// `--log-level` is absent on purpose: `llmcuda_log::init_from_args` strips it
-// from the argument list before clap runs, so every binary in the workspace
-// parses it identically. It is appended to `--help` via `log_flag_help`.
-#[derive(Parser)]
-#[command(
-    name = "llmcuda",
-    version,
-    no_binary_name = true,
-    after_help = log_flag_help(),
-)]
-struct Args {
-    /// Path to the GGUF model file
-    #[arg(short, long, env = "LLMCUDA_MODEL", default_value = DEFAULT_MODEL_PATH)]
-    model: PathBuf,
-
-    /// Path to the multimodal projector GGUF (the `mmproj-*.gguf` shipped
-    /// beside the model); enables image input
-    #[arg(long, env = "LLMCUDA_MMPROJ")]
-    mmproj: Option<PathBuf>,
-
-    /// Path to the DFlash drafter GGUF; required by --spec-type spec-dflash
-    #[arg(long, env = "LLMCUDA_DFLASH")]
-    spec_dflash: Option<PathBuf>,
-
-    /// Most language-model tokens one image may occupy; larger images are
-    /// resized down to fit
-    #[arg(long, default_value_t = 1024)]
-    image_max_tokens: u32,
-
-    /// Decision models only: the longest `/v1/systemone` prompt, in tokens.
-    /// A longer state is truncated to fit, as the model's reference encoder
-    /// does; the decision head's workspace is sized for this many positions.
-    #[arg(long, default_value_t = 16_384)]
-    decision_max_tokens: u32,
-
-    /// Host the HTTP server binds
-    #[arg(long, env = "LLMCUDA_HOST", default_value = "127.0.0.1")]
-    host: String,
-
-    /// Port the HTTP server binds
-    #[arg(long, env = "LLMCUDA_PORT", default_value_t = 8000)]
-    port: u16,
-
-    /// Per-step token budget (also -tb); must exceed block_size +
-    /// max_concurrent_decodes. Defaults to 4096, or for a decision model to
-    /// slots-per-worker x prefill chunk
-    #[arg(long)]
-    token_budget: Option<u32>,
-
-    /// Concurrent slots per worker, matching the llama.cpp baseline's -np 3
-    #[arg(short, long, default_value_t = 3)]
-    slots_per_worker: u32,
-
-    /// Total context across slots, matching the baseline's -c 393216
-    #[arg(short = 'c', long, default_value_t = 393_216)]
-    total_context: u32,
-
-    /// KV cache format for keys (also -ctk): f16, or q8_0 at 17/32 the
-    /// bytes. q8_0 is implemented for k2-horizon only
-    #[arg(
-        long,
-        env = "LLMCUDA_CACHE_TYPE_K",
-        default_value = "f16",
-        value_parser = kv_cache_type_parser()
-    )]
-    cache_type_k: KvCacheType,
-
-    /// KV cache format for values (also -ctv), chosen independently of keys
-    #[arg(
-        long,
-        env = "LLMCUDA_CACHE_TYPE_V",
-        default_value = "f16",
-        value_parser = kv_cache_type_parser()
-    )]
-    cache_type_v: KvCacheType,
-
-    /// inkling2_loop only: keep the token embedding table in host memory
-    /// instead of on the device (0.46 GiB of VRAM for a Q8_0 table). A step
-    /// reads one row a token, widened on the host to the same values
-    #[arg(long, env = "LLMCUDA_HOST_EMBEDDINGS")]
-    host_embeddings: bool,
-
-    /// inkling2_loop with --spec-type spec-dflash only: positions of
-    /// context the drafter's full-attention layer keeps for a sequence
-    /// (also -cd). 0, the default, keeps every position: 4 KiB each, 1 GiB
-    /// at 262,144. Fewer truncates what that one layer of the drafter
-    /// sees, which can only change how many drafted tokens are accepted,
-    /// never what is generated.
-    #[arg(
-        long,
-        alias = "cd",
-        env = "LLMCUDA_CTX_SIZE_DRAFT",
-        default_value_t = 0
-    )]
-    ctx_size_draft: u32,
-
-    /// Widest prefill pass in tokens (also -pc). Passes stop at every
-    /// snapshot retention boundary, so above the retention interval only a
-    /// decision model uses the extra width
-    #[arg(long, default_value_t = 4096)]
-    prefill_chunk: usize,
-
-    /// Most prefill tokens one session may be granted per step, so several
-    /// sessions share a step instead of queueing behind the first; 0 gives
-    /// the whole step to one session. Defaults to the snapshot retention
-    /// interval, which is the widest pass the engine can issue — or for a
-    /// decision model, which keeps no snapshots, to the prefill chunk.
-    #[arg(long)]
-    prefill_slice: Option<u32>,
-
-    /// Host RAM for the prefix cache's pinned snapshots, across all workers
-    /// (e.g. 8GiB); `full` sizes it so every slot can restore anywhere in its
-    /// context; 0 disables snapshot retention and prefix sharing
-    #[arg(long, env = "LLMCUDA_CACHE_RAM", value_parser = size::parse_bytes)]
-    cache_ram: Option<u64>,
-
-    /// Speculative decoder to run
-    #[arg(long, value_enum, default_value_t = SpecType::None)]
-    spec_type: SpecType,
-
-    /// draft-mtp/spec-dflash: maximum tokens the drafter proposes per step
-    #[arg(long, default_value_t = llmcuda_sched::config::DEFAULT_DRAFT_TOKENS_PER_STEP)]
-    spec_draft_n_max: u32,
-
-    /// Drop any draft that comes out shorter than this (0 keeps every draft)
-    #[arg(long, default_value_t = 0)]
-    spec_draft_n_min: u32,
-
-    /// draft-mtp/spec-dflash: stop drafting at the first token whose
-    /// probability under the drafter's own head falls below this (0 disables)
-    #[arg(long, default_value_t = 0.0)]
-    spec_draft_p_min: f32,
-
-    /// Accepted for llama.cpp flag compatibility; no current speculative
-    /// decoder uses a split probability (llama.cpp's ignore it too)
-    #[arg(long, default_value_t = 0.1)]
-    spec_draft_p_split: f32,
-
-    /// ngram: maximum tokens proposed from a suffix match per step
-    #[arg(long, default_value_t = llmcuda_sched::config::DEFAULT_DRAFT_TOKENS_PER_STEP)]
-    spec_ngram_n_max: u32,
-
-    /// ngram: shortest suffix worth matching on
-    #[arg(long, default_value_t = 2)]
-    spec_ngram_min: usize,
-
-    /// ngram: longest suffix matched before giving up
-    #[arg(long, default_value_t = 4)]
-    spec_ngram_max: usize,
-
-    /// ngram-simple: ngram size N, length of the lookup n-gram
-    #[arg(long, default_value_t = 12)]
-    spec_ngram_simple_size_n: u32,
-
-    /// ngram-simple: ngram size M, length of the draft m-gram
-    #[arg(long, default_value_t = 48)]
-    spec_ngram_simple_size_m: u32,
-
-    /// Accepted for llama.cpp flag compatibility; ngram-simple keeps no
-    /// hit statistics (llama.cpp's ignores it too)
-    #[arg(long, default_value_t = 1)]
-    spec_ngram_simple_min_hits: u32,
-
-    /// ngram-mod: lookup n-gram length
-    #[arg(long, default_value_t = 24)]
-    spec_ngram_mod_n_match: u32,
-
-    /// ngram-mod: minimum number of ngram tokens to draft; a chain that
-    /// breaks earlier is dropped
-    #[arg(long, default_value_t = 48)]
-    spec_ngram_mod_n_min: u32,
-
-    /// ngram-mod: maximum number of ngram tokens to draft per step
-    #[arg(long, default_value_t = 64)]
-    spec_ngram_mod_n_max: u32,
-
-    /// ngram-map-k: ngram size N, length of the lookup n-gram
-    #[arg(long, default_value_t = 12)]
-    spec_ngram_map_k_size_n: u32,
-
-    /// ngram-map-k: ngram size M, length of the draft m-gram
-    #[arg(long, default_value_t = 48)]
-    spec_ngram_map_k_size_m: u32,
-
-    /// ngram-map-k: minimum hits at ngram lookup for a draft; kept for
-    /// llama.cpp flag parity (its key-only draft path ignores it too)
-    #[arg(long, default_value_t = 1)]
-    spec_ngram_map_k_min_hits: u32,
-
-    /// ngram-map-k4v: ngram size N, length of the lookup n-gram
-    #[arg(long, default_value_t = 12)]
-    spec_ngram_map_k4v_size_n: u32,
-
-    /// ngram-map-k4v: ngram size M, length of the draft m-gram
-    #[arg(long, default_value_t = 48)]
-    spec_ngram_map_k4v_size_m: u32,
-
-    /// ngram-map-k4v: minimum hits at ngram lookup for a draft
-    #[arg(long, default_value_t = 1)]
-    spec_ngram_map_k4v_min_hits: u32,
-
-    /// Fraction of the KV pool held back as admission headroom, in [0, 1)
-    #[arg(long, default_value_t = llmcuda_sched::config::DEFAULT_WATERMARK_FRACTION)]
-    watermark: f64,
-
-    /// API key callers must present; with none set, every caller is accepted
-    #[arg(long, env = "LLMCUDA_API_KEY", hide_env_values = true)]
-    api_key: Option<String>,
-
-    /// Administrator MCP server configuration; enables session/tool endpoints
-    #[arg(long)]
-    mcp_servers_config: Option<std::path::PathBuf>,
-
-    /// Model name reported by /v1/models and echoed in responses; defaults
-    /// to the GGUF's own `general.name`
-    #[arg(short, long, env = "LLMCUDA_SERVED_MODEL_NAME")]
-    alias: Option<String>,
-
-    /// Output token limit for requests that do not set one
-    #[arg(long, default_value_t = 16)]
-    max_tokens: u32,
-
-    /// Answer without extended thinking unless a request asks for it
-    #[arg(long)]
-    no_reasoning: bool,
-
-    /// Render prompts with the model's own `tokenizer.chat_template` (the
-    /// default; asking for it explicitly also makes a model that has no
-    /// template a startup failure rather than a fallback)
-    #[arg(long, overrides_with = "no_jinja")]
-    jinja: bool,
-
-    /// Render prompts with this server's hand-written ChatML instead
-    #[arg(long, overrides_with = "jinja", env = "LLMCUDA_NO_JINJA")]
-    no_jinja: bool,
-
-    /// Sampling temperature for requests that do not set one; 0 is greedy
-    #[arg(
-        long,
-        visible_alias = "temp",
-        env = "LLMCUDA_TEMP",
-        default_value_t = 1.0
-    )]
-    temperature: f32,
-
-    /// Nucleus cutoff for requests that do not set one; 1 disables it
-    #[arg(
-        long,
-        visible_alias = "top_p",
-        env = "LLMCUDA_TOP_P",
-        default_value_t = 1.0
-    )]
-    top_p: f32,
-
-    /// Keep only tokens at least this likely relative to the most likely
-    /// token, for requests that do not set it; 0 disables it
-    #[arg(
-        long,
-        visible_alias = "min_p",
-        env = "LLMCUDA_MIN_P",
-        default_value_t = 0.0
-    )]
-    min_p: f32,
-
-    /// Keep only this many top candidate tokens for requests that do not set it; 0 disables it
-    #[arg(
-        long,
-        visible_alias = "top_k",
-        env = "LLMCUDA_TOP_K",
-        default_value_t = 0
-    )]
-    top_k: u32,
 }
 
 /// Parse the command line, reading an empty `LLMCUDA_*` variable as unset.
@@ -420,13 +116,6 @@ fn expand_two_letter_shorts(args: Vec<String>) -> Vec<String> {
             arg
         })
         .collect()
-}
-
-/// `--cache-type-k`/`-v` values, listed in `--help` by their llama.cpp names.
-fn kv_cache_type_parser() -> impl clap::builder::TypedValueParser<Value = KvCacheType> {
-    use clap::builder::TypedValueParser as _;
-    clap::builder::PossibleValuesParser::new(KvCacheType::ALL.map(KvCacheType::name))
-        .map(|name| name.parse::<KvCacheType>().expect("listed by name"))
 }
 
 /// llama.cpp's range for every `--spec-ngram-*` size argument.
@@ -1470,6 +1159,7 @@ fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
 
     fn args(spec: SpecType) -> Args {
         Args::parse_from([

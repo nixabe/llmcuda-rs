@@ -24,8 +24,9 @@ qwen = []
 
 [dependencies]
 llmcuda-mcp.workspace = true
-# The server's backend-free library: the agent loop and the tool sandbox.
-llmcuda-server = { path = "../llmcuda-server", default-features = false }
+# The server's backend-free library: the agent loop, the tool sandbox and
+# the command line.
+llmcuda-server = { path = "../llmcuda-server", default-features = false, features = ["cli"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 tracing.workspace = true
 llmcuda-log.workspace = true

@@ -28,6 +28,7 @@ default = ["cuda"]
 # The device backends, forwarded to the engine, where they are described.
 # Independent: either, both or neither.
 cuda = [
+    "cli",
     "qwen",
     "dep:llmcuda-engine",
     "llmcuda-engine/cuda",
@@ -53,6 +54,9 @@ cuda = [
     "dep:clap",
     "dep:tokenizers",
 ]
+# The command line (`cli::Args`) and byte-size parsing, without the engine:
+# what `llmcuda-gui` builds its form from. Light crates only.
+cli = ["dep:clap", "dep:llmcuda-log", "dep:llmcuda-model", "dep:llmcuda-sched"]
 # What only the Qwen-family engine has, which the server's source asks for
 # by this name: `llmcuda-server-hip` builds the same source without it.
 qwen = []

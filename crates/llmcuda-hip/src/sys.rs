@@ -362,12 +362,37 @@ const COMGR_NAMES: &[&str] = &["amd_comgr_3.dll"];
 #[cfg(not(windows))]
 const COMGR_NAMES: &[&str] = &["libamd_comgr.so.3", "libamd_comgr.so"];
 
+/// The most memory, in MB, the Windows runtime keeps of what was freed.
+pub const RESOURCE_CACHE_MB: u32 = 64;
+
+/// Bound what the runtime keeps of freed device memory, unless the user
+/// already has (`GPU_RESOURCE_CACHE_SIZE`, in MB).
+///
+/// The Windows runtime keeps freed allocations for reuse, and by default
+/// nearly all of them: on a Radeon RX 9070, `hipFree` of 1,204 MiB in 71
+/// allocations gave 64 MiB back to the system, at 64 MB of cache 921. A
+/// server that frees a long sequence's caches or a vision tower's buffers
+/// would otherwise hold its high-water mark of device memory for its life,
+/// on a card the desktop shares. The runtime reads the variable when it
+/// initializes, so this runs before the library is loaded. The Linux
+/// runtime has no such cache and is left alone.
+fn bound_the_resource_cache() {
+    #[cfg(windows)]
+    if std::env::var_os("GPU_RESOURCE_CACHE_SIZE").is_none() {
+        // SAFETY: on Windows the environment is the system's, and setting
+        // a variable is sound with other threads running (`set_var`'s
+        // documentation).
+        unsafe { std::env::set_var("GPU_RESOURCE_CACHE_SIZE", RESOURCE_CACHE_MB.to_string()) };
+    }
+}
+
 /// The HIP runtime, loaded and initialized on first use.
 ///
 /// `Err` is why it is not there, and is permanent for the process.
 pub fn hip() -> Result<&'static Hip, &'static str> {
     static HIP: OnceLock<Result<Hip, String>> = OnceLock::new();
     HIP.get_or_init(|| {
+        bound_the_resource_cache();
         let api = Hip::bind(open("LLMCUDA_HIP_LIBRARY", HIP_NAMES)?)?;
         // SAFETY: `hipInit` takes flags, of which zero is the only one
         // defined, and may be called more than once.

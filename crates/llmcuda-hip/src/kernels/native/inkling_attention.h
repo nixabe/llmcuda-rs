@@ -28,7 +28,9 @@
 //   values  O[query 16][dim 16] += P V, eight times for the 128 dims. The
 //           score product's layout is the A operand's, so the probabilities
 //           go in where they are, as hi + lo. A lane of the B operand is
-//           one dim of eight keys, read an element at a time.
+//           one dim of eight keys; which sixteen dims a product takes is
+//           free, and product d takes dims 8 line + d, so that what a lane
+//           reads of a value row across the eight is one 8-dim run.
 //
 // A q8_0 cache row is `kv_heads * 136` bytes: every head's 128 int8, then
 // every head's four binary16 scales, one a 32-element block. Each key and
@@ -51,47 +53,50 @@ struct am_cache {
   int kv_heads, kv, mask;
 };
 
-// Dims [dim, dim + 8) of the key at position `j`, as binary16.
+// Dims [64 half, 64 half + 64) of the key at position `j`, as the eight
+// operands of a score: one run of the row as stored.
 template <bool Q8>
-__device__ __forceinline__ wm_v8h am_key(const am_cache& c, int j, int dim) {
+__device__ __forceinline__ void am_keys64(const am_cache& c, int j, int half, wm_v8h out[8]) {
   const long long row = j & c.mask;
   if (Q8) {
     const unsigned char* base = (const unsigned char*)c.keys + row * (c.kv_heads * 136);
-    wm_v8i8 q;
-    __builtin_memcpy(&q, base + c.kv * 128 + dim, 8);
-    unsigned short d;
-    __builtin_memcpy(&d, base + c.kv_heads * 128 + (c.kv * 4 + (dim >> 5)) * 2, 2);
-    return wm_scale_i8(q, d);
+    wm_v8i8 q[8];
+    __builtin_memcpy(q, base + c.kv * 128 + 64 * half, 64);
+    unsigned short d[2];
+    __builtin_memcpy(d, base + c.kv_heads * 128 + (c.kv * 4 + 2 * half) * 2, 4);
+    for (int s = 0; s < 8; ++s) out[s] = wm_scale_i8(q[s], d[s >> 2]);
+    return;
   }
-  return wm_load_h8((const unsigned short*)c.keys + row * ((long long)c.kv_heads * 128) +
-                    c.kv * 128 + dim);
+  __builtin_memcpy(out,
+                   (const unsigned short*)c.keys + row * ((long long)c.kv_heads * 128) +
+                       c.kv * 128 + 64 * half,
+                   128);
 }
 
-// Dim `dim` of the value at position `j`, as binary16.
+// Dims [8 line, 8 line + 8) of the value at position `j`, as binary16.
 template <bool Q8>
-__device__ __forceinline__ _Float16 am_value(const am_cache& c, int j, int dim) {
+__device__ __forceinline__ wm_v8h am_values8(const am_cache& c, int j, int line) {
   const long long row = j & c.mask;
   if (Q8) {
     const unsigned char* base = (const unsigned char*)c.values + row * (c.kv_heads * 136);
+    wm_v8i8 q;
+    __builtin_memcpy(&q, base + c.kv * 128 + 8 * line, 8);
     unsigned short d;
-    __builtin_memcpy(&d, base + c.kv_heads * 128 + (c.kv * 4 + (dim >> 5)) * 2, 2);
-    return (_Float16)(signed char)base[c.kv * 128 + dim] * __builtin_bit_cast(_Float16, d);
+    __builtin_memcpy(&d, base + c.kv_heads * 128 + (c.kv * 4 + (line >> 2)) * 2, 2);
+    return wm_scale_i8(q, d);
   }
-  return __builtin_bit_cast(
-      _Float16,
-      ((const unsigned short*)c.values)[row * ((long long)c.kv_heads * 128) + c.kv * 128 + dim]);
+  return wm_load_h8((const unsigned short*)c.values + row * ((long long)c.kv_heads * 128) +
+                    c.kv * 128 + 8 * line);
 }
 
 // One query, as the two lanes that hold its halves see it.
 struct am_query {
-  bool ok;          // the query exists
-  int p;            // its position: it sees keys j <= p
-  int lo;           // and j >= lo
-  const float* q;   // its 128 dims, before `qf`
-  const float* qc;  // an elementwise factor on them, or null
-  float qf;         // a scalar factor on them
-  float rf[16];     // its relative features
-  const float* table;  // its bias by distance, the sink subtracted; or null
+  bool ok;      // the query exists
+  int p;        // its position: it sees keys j <= p
+  int lo;       // and j >= lo
+  wm_v8f x[8];  // this lane's 64 of its dims, [64 half, 64 half + 64)
+  float rf[16]; // its relative features
+  const float* table;  // its bias by distance, the sink subtracted
   float sink;
 };
 
@@ -99,47 +104,66 @@ struct am_query {
 // multiple of eight. On return `top` is the running maximum logit (it
 // starts where the caller put it), `total` this query's sum of exp(logit -
 // top) (both lanes of a query hold the whole of it) and `acc[d][e]` the
-// same sum times dim 16 d + line of the values, for query 8 half + e.
+// same sum times dim 8 line + d of the values, for query 8 half + e.
+//
+// Nothing a lane loads is behind a test of its own: a wave waits for a load
+// where it first uses the value, so a load a lane might skip is a load the
+// wave waits for alone. A lane with no key, value or query of its own reads
+// a neighbour's and discards it. What is conditional is wave-uniform:
+// `tabled` (the bias is a lookup, in `query.table`), and whether any query
+// of the wave is within `extent` of the step's keys (`p_near` is the
+// smallest position among them).
 template <bool Q8, bool DEC>
 __device__ __forceinline__ void am_scan(
     const am_cache& cache, const am_query& query, const float* __restrict__ rel_bias,
-    int extent, float scale, int first, int last, float& top, float& total, wm_v8f acc[8]) {
+    bool tabled, int p_near, int extent, float scale, int first, int last, float& top,
+    float& total, wm_v8f acc[8]) {
   const int lane = threadIdx.x & 31;
   const int line = wm_line(lane), half = wm_half(lane);
 
-  // The query as the B operand, hi and lo, packed two binary16 a register.
-  am_v4u qh[8], ql[8];
-  for (int d = 0; d < 8; ++d) {
-    wm_v8f v;
-    for (int e = 0; e < 8; ++e) {
-      const int dim = 64 * half + 8 * d + e;
-      float x = 0.0f;
-      if (query.ok) {
-        x = query.q[dim];
-        if (query.qc) x *= query.qc[dim];
-        x *= query.qf;
-      }
-      v[e] = x;
-    }
-    wm_v8h hi, lo;
-    am_split(v, hi, lo);
-    qh[d] = __builtin_bit_cast(am_v4u, hi);
-    ql[d] = __builtin_bit_cast(am_v4u, lo);
-  }
+  // The query as the B operand, hi and lo.
+  wm_v8h qh[8], ql[8];
+  for (int d = 0; d < 8; ++d) am_split(query.x[d], qh[d], ql[d]);
 
   for (int j0 = first; j0 <= last; j0 += 16) {
-    // Scores. A lane past the last key contracts zeros.
-    wm_v8f c;
-    for (int e = 0; e < 8; ++e) c[e] = 0.0f;
+    // This lane's key, in one run.
     wm_v8h keys[8];
     const int jk = j0 + line;
-    for (int d = 0; d < 8; ++d) {
-      keys[d] = jk <= last ? am_key<Q8>(cache, jk, 64 * half + 8 * d) : wm_zero_h8();
+    am_keys64<Q8>(cache, min(jk, last), half, keys);
+    float bias[8];
+    for (int e = 0; e < 8; ++e) bias[e] = 0.0f;
+    if (tabled) {
+      for (int e = 0; e < 8; ++e) {
+        const int dist = query.p - (j0 + 8 * half + e);
+        bias[e] = query.table[min(max(dist, 0), extent)];
+      }
+    } else if (p_near - (j0 + 15) < extent) {
+      for (int e = 0; e < 8; ++e) {
+        const int dist = query.p - (j0 + 8 * half + e);
+        float br[16];
+        __builtin_memcpy(br, rel_bias + (long long)min(max(dist, 0), extent - 1) * 16, 64);
+        float b = 0.0f;
+        for (int f = 0; f < 16; ++f) b = fmaf(br[f], query.rf[f], b);
+        bias[e] = dist < extent ? b : 0.0f;
+      }
     }
-    // The low parts first: the small terms into the accumulator before the
-    // large ones.
-    for (int d = 0; d < 8; ++d) c = wm_mma(keys[d], __builtin_bit_cast(wm_v8h, ql[d]), c);
-    for (int d = 0; d < 8; ++d) c = wm_mma(keys[d], __builtin_bit_cast(wm_v8h, qh[d]), c);
+
+    // Scores. A lane past the last key contracts zeros. The low parts
+    // first: the small terms into the accumulator before the large ones.
+    wm_v8f c;
+    for (int e = 0; e < 8; ++e) c[e] = 0.0f;
+    if (jk > last) {
+      for (int d = 0; d < 8; ++d) keys[d] = wm_zero_h8();
+    }
+    for (int d = 0; d < 8; ++d) c = wm_mma(keys[d], ql[d], c);
+    for (int d = 0; d < 8; ++d) c = wm_mma(keys[d], qh[d], c);
+
+    // Its eight dims of each of the step's eight values, issued together
+    // and ahead of the softmax, which is arithmetic enough to cover them.
+    wm_v8h vals[8];
+    for (int e = 0; e < 8; ++e) {
+      vals[e] = am_values8<Q8>(cache, min(j0 + 8 * half + e, last), line);
+    }
 
     // c[e]: this lane's query against key j0 + 8 half + e.
     wm_v8f s;
@@ -147,20 +171,9 @@ __device__ __forceinline__ void am_scan(
     for (int e = 0; e < 8; ++e) {
       const int j = j0 + 8 * half + e;
       const bool live = query.ok && j <= query.p && j >= query.lo && j <= last;
-      float bias = 0.0f;
-      if (live) {
-        const int dist = query.p - j;
-        if (query.table) {
-          bias = query.table[min(dist, extent)];
-        } else {
-          if (dist < extent) {
-            const float* br = rel_bias + (long long)dist * 16;
-            for (int f = 0; f < 16; ++f) bias = fmaf(br[f], query.rf[f], bias);
-          }
-          if (!DEC) bias -= query.sink;
-        }
-      }
-      float v = c[e] * scale + bias;
+      float b = bias[e];
+      if (!tabled && !DEC) b -= query.sink;
+      float v = c[e] * scale + b;
       if (DEC) v -= query.sink;
       s[e] = live ? v : AM_LOWEST;
       x = fmaxf(x, s[e]);
@@ -182,12 +195,13 @@ __device__ __forceinline__ void am_scan(
     for (int e = 0; e < 8; ++e) fv[e] = __shfl_sync(0xffffffffu, f, 8 * half + e);
     wm_v8h ph, pl;
     am_split(p, ph, pl);
+    for (int e = 0; e < 8; ++e) {
+      if (j0 + 8 * half + e > last) vals[e] = wm_zero_h8();
+    }
     for (int d = 0; d < 8; ++d) {
+      // Dim 8 line + d of the eight keys.
       wm_v8h v;
-      for (int e = 0; e < 8; ++e) {
-        const int j = j0 + 8 * half + e;
-        v[e] = j <= last ? am_value<Q8>(cache, j, 16 * d + line) : (_Float16)0.0f;
-      }
+      for (int e = 0; e < 8; ++e) v[e] = vals[e][d];
       acc[d] = acc[d] * fv;
       acc[d] = wm_mma(pl, v, acc[d]);
       acc[d] = wm_mma(ph, v, acc[d]);
@@ -228,20 +242,21 @@ __device__ __forceinline__ void ink_attn_mma_impl(
   cache.kv = h / (heads / kv_heads);
   cache.mask = mask;
 
+  // A lane past the last row reads the last row's query, and scores
+  // nothing with it.
   am_query query;
   const int row = r0 + line;
-  const long long at = (long long)row * heads + h;
+  const long long at = (long long)min(row, tokens - 1) * heads + h;
   query.ok = row < tokens;
   query.p = p0 + row;
   query.lo = window > 0 ? query.p - window + 1 : 0;
-  query.q = q + at * 128;
-  query.qc = nullptr;
-  query.qf = 1.0f;
-  query.table = table ? table + at * (extent + 1) : nullptr;
+  __builtin_memcpy(query.x, q + at * 128 + 64 * half, 256);
+  const bool tabled = table != nullptr;
+  query.table = table + at * (extent + 1);
   query.sink = 0.0f;
   for (int i = 0; i < 16; ++i) query.rf[i] = 0.0f;
-  if (!table && query.ok) {
-    for (int i = 0; i < 16; ++i) query.rf[i] = r[at * 16 + i];
+  if (!tabled) {
+    __builtin_memcpy(query.rf, r + at * 16, 64);
     query.sink = sink[at];
   }
 
@@ -252,15 +267,16 @@ __device__ __forceinline__ void ink_attn_mma_impl(
   float top = 0.0f, total = half == 0 ? 1.0f : 0.0f;
   int first = (window > 0 && p_first + 1 > window) ? p_first + 1 - window : 0;
   first &= ~7;
-  am_scan<Q8, false>(cache, query, rel_bias, extent, scale, first, p_last, top, total, acc);
+  am_scan<Q8, false>(cache, query, rel_bias, tabled, p_first, extent, scale, first, p_last, top,
+                     total, acc);
 
   const float inv = 1.0f / total;
   for (int e = 0; e < 8; ++e) {
     const int qrow = r0 + 8 * half + e;
     const float iq = __shfl_sync(0xffffffffu, inv, 8 * half + e);
     if (qrow >= tokens) continue;
-    float* o = out + ((long long)qrow * heads + h) * 128 + line;
-    for (int d = 0; d < 8; ++d) o[16 * d] = acc[d][e] * iq;
+    float* o = out + ((long long)qrow * heads + h) * 128 + 8 * line;
+    for (int d = 0; d < 8; ++d) o[d] = acc[d][e] * iq;
   }
 }
 
@@ -297,20 +313,13 @@ __device__ __forceinline__ void ink_dec_attn_mma_impl(
   int len = (p + 1 - lo8 + nz - 1) / nz;
   len = (max(len, min_keys) + 7) & ~7;
   const long long first_ll = (long long)lo8 + (long long)z * len;
-  // An accumulator lane holds dim `16 d + line` of heads `8 half + e`.
+  // An accumulator lane holds dims [8 line, 8 line + 8) of heads
+  // `8 half + e`.
   float* base = part + (((long long)row * heads + kv * group) * nz + z) * 130;
   const long long per_head = (long long)nz * 130;
-  if (first_ll > p) {
-    if (half == 0) {
-      for (int e = 0; e < group; ++e)
-        for (int d = 0; d < 8; ++d) base[e * per_head + 2 + 16 * d + line] = 0.0f;
-      if (line < group) {
-        base[line * per_head] = AM_LOWEST;
-        base[line * per_head + 1] = 0.0f;
-      }
-    }
-    return;
-  }
+  // A span past the row's position holds no key, and the merge, which
+  // counts the spans that do from the same arithmetic, does not read it.
+  if (first_ll > p) return;
   const int first = (int)first_ll;
   const int last = min(p, first + len - 1);
 
@@ -325,45 +334,55 @@ __device__ __forceinline__ void ink_dec_attn_mma_impl(
   cache.kv = kv;
   cache.mask = mask;
 
+  // The clipped query. A lane with no head of its own (the group has fewer
+  // than sixteen) prepares the group's first and scores nothing with it.
+  // The norm is over all 128 dims in order, thirty-two at a time; the
+  // lane's own 64 are kept as they pass.
   am_query query;
-  const int h = kv * group + line;
+  const int h = kv * group + (line < group ? line : 0);
   query.ok = line < group;
   query.p = p;
   query.lo = lo;
-  query.q = prow + q_off + h * 128;
-  query.qc = q_clip + h * 128;
-  query.qf = 1.0f;
   query.table = nullptr;
-  query.sink = 0.0f;
-  for (int i = 0; i < 16; ++i) query.rf[i] = 0.0f;
-  if (query.ok) {
-    float ss = 0.0f, rs = 0.0f;
-    for (int i = 0; i < 128; ++i) {
-      const float v = query.q[i] * query.qc[i];
-      ss = fmaf(v, v, ss);
+  const float* qp = prow + q_off + h * 128;
+  const float* qc = q_clip + h * 128;
+  float ss = 0.0f;
+  for (int blk = 0; blk < 4; ++blk) {
+    wm_v8f a[4], b[4];
+    __builtin_memcpy(a, qp + 32 * blk, 128);
+    __builtin_memcpy(b, qc + 32 * blk, 128);
+    for (int s = 0; s < 4; ++s) {
+      const wm_v8f v = a[s] * b[s];
+      for (int e = 0; e < 8; ++e) ss = fmaf(v[e], v[e], ss);
+      if ((blk >> 1) == half) query.x[(blk & 1) * 4 + s] = v;
     }
-    const float* rr = prow + rel_off + h * 16;
-    const float* rc = rel_clip + h * 16;
-    for (int i = 0; i < 16; ++i) {
-      query.rf[i] = rr[i] * rc[i];
-      rs = fmaf(query.rf[i], query.rf[i], rs);
-    }
-    query.qf = fminf(qk_clip / (sqrtf(ss) + 1e-6f), 1.0f) * tau;
-    const float rfac = fminf(rel_bound / (sqrtf(rs) + 1e-6f), 1.0f) * tau;
-    for (int i = 0; i < 16; ++i) query.rf[i] *= rfac;
-    query.sink = prow[sink_off + h];
   }
+  float rr[16], rc[16];
+  __builtin_memcpy(rr, prow + rel_off + h * 16, 64);
+  __builtin_memcpy(rc, rel_clip + h * 16, 64);
+  float rs = 0.0f;
+  for (int i = 0; i < 16; ++i) {
+    query.rf[i] = rr[i] * rc[i];
+    rs = fmaf(query.rf[i], query.rf[i], rs);
+  }
+  const float qf = fminf(qk_clip / (sqrtf(ss) + 1e-6f), 1.0f) * tau;
+  const float rfac = fminf(rel_bound / (sqrtf(rs) + 1e-6f), 1.0f) * tau;
+  for (int i = 0; i < 16; ++i) query.rf[i] *= rfac;
+  for (int d = 0; d < 8; ++d) {
+    for (int e = 0; e < 8; ++e) query.x[d][e] = query.ok ? query.x[d][e] * qf : 0.0f;
+  }
+  query.sink = prow[sink_off + h];
 
   wm_v8f acc[8];
   for (int d = 0; d < 8; ++d)
     for (int e = 0; e < 8; ++e) acc[d][e] = 0.0f;
   float top = AM_LOWEST, total = 0.0f;
-  am_scan<Q8, true>(cache, query, rel_bias, extent, 0.08838834764831845f, first, last, top,
-                    total, acc);
+  am_scan<Q8, true>(cache, query, rel_bias, false, p, extent, 0.08838834764831845f, first, last,
+                    top, total, acc);
 
   if (half == 0) {
     for (int e = 0; e < group; ++e)
-      for (int d = 0; d < 8; ++d) base[e * per_head + 2 + 16 * d + line] = acc[d][e];
+      for (int d = 0; d < 8; ++d) base[e * per_head + 2 + 8 * line + d] = acc[d][e];
     if (line < group) {
       base[line * per_head] = top;
       base[line * per_head + 1] = total;

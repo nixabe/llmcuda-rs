@@ -16,9 +16,6 @@
 //! first token reads the cache), one ragged against every block size, and
 //! the 512 the scan's own differential test uses.
 
-// The engine these tests drive is the `cuda` feature.
-#![cfg(feature = "cuda")]
-
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use std::sync::Arc;

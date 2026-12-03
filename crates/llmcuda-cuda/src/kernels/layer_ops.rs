@@ -51,11 +51,9 @@
 //! ([`RUST_KERNELS_PTX`](super::RUST_KERNELS_PTX)). The source is
 //! [`RUST_KERNELS_SRC`](super::RUST_KERNELS_SRC).
 
-use crate::backend::Cuda;
+use crate::dev::{Cuda, CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError};
 use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
 use std::sync::Arc;
-
-use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError};
 
 /// Widest convolution the launchers will service.
 ///

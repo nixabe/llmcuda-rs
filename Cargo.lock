@@ -1295,7 +1295,10 @@ dependencies = [
  "half",
  "libloading",
  "llmcuda-backend",
+ "llmcuda-gguf",
+ "llmcuda-kernels",
  "llmcuda-log",
+ "llmcuda-model",
  "smallvec",
  "tracing",
 ]

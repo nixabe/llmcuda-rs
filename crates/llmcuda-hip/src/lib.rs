@@ -39,7 +39,9 @@
 
 pub mod backend;
 pub mod comgr;
+pub mod dev;
 pub mod device;
+pub mod kernels;
 mod sys;
 
 pub use backend::{
@@ -47,6 +49,16 @@ pub use backend::{
     HipLaunch, HipModule, HipStream,
 };
 pub use device::{DeviceInfo, probe_all, runtime_available, runtime_unavailable_reason};
+
+// The engine's kernel-level tests are written against the CUDA crate's
+// paths. They are run against this backend by naming this crate
+// `llmcuda_cuda` and `cudarc` in a test (`extern crate ... as`), which needs
+// those paths to exist here: the backend marker at the root and the handle
+// types under `driver`. Nothing else should use them.
+#[doc(hidden)]
+pub use dev as driver;
+#[doc(hidden)]
+pub use dev::Cuda;
 
 /// The HIP runtime's version as the one number it reports, if it loaded.
 pub fn runtime_version_number() -> Option<u32> {

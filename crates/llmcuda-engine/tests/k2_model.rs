@@ -1,10 +1,6 @@
 //! Real K2 weights: oracle logits, chunking, decode, batching and graph replay.
 //! Set LLMCUDA_K2_MODEL and optionally LLMCUDA_K2_GOLDEN (tools/oracle/capture.cpp).
 //! LLMCUDA_CACHE_TYPE_K / LLMCUDA_CACHE_TYPE_V select the KV cache formats.
-
-// The engine these tests drive is the `cuda` feature.
-#![cfg(feature = "cuda")]
-
 #[path = "golden.rs"]
 mod golden;
 

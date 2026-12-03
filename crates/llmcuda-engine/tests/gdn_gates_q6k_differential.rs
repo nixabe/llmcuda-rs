@@ -33,9 +33,6 @@
 //! SKIPS — reporting that it skipped — without a driver, a supported device,
 //! or the model file, exactly as `gdn_proj_differential.rs` does.
 
-// The engine these tests drive is the `cuda` feature.
-#![cfg(feature = "cuda")]
-
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use std::path::PathBuf;

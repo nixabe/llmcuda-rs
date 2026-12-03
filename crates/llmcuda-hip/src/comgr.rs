@@ -116,6 +116,9 @@ fn compile_options() -> Vec<String> {
             // force-included header and nothing else.
             "-nogpuinc",
             "-fdeclspec",
+            // A product fuses into a sum where a kernel says `fmaf` and
+            // nowhere else; see the arithmetic section of the header.
+            "-ffp-contract=off",
             "-include",
             RUNTIME_HEADER_NAME,
         ]

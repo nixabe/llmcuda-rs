@@ -39,9 +39,6 @@
 //!
 //! SKIPS — reporting that it skipped — without a driver or a supported device.
 
-// The engine these tests drive is the `cuda` feature.
-#![cfg(feature = "cuda")]
-
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use std::sync::Arc;

@@ -27,9 +27,6 @@
 //! synthetic score by 6.2e-3 and failed, and a wrong layout, transposed
 //! weight, dropped bias or mis-indexed span moves scores by O(0.1).
 
-// The engine these tests drive is the `cuda` feature.
-#![cfg(feature = "cuda")]
-
 use llmcuda_backend::{Backend, EventKind};
 use llmcuda_cuda::Cuda;
 use std::sync::Arc;

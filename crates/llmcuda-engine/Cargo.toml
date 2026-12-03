@@ -151,3 +151,212 @@ required-features = ["cuda"]
 [[bin]]
 name = "bench_trt_gemm"
 required-features = ["tensorrt"]
+
+# Every integration test drives the CUDA engine. The requirement is here
+# rather than in an attribute at the top of each file so that a test's source
+# stays free of the backend it is built for: the kernel-level ones are also
+# compiled against the HIP backend, from `crates/llmcuda-hip/tests`.
+
+[[test]]
+name = "attention_block"
+required-features = ["cuda"]
+
+[[test]]
+name = "attention_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "batch_decode"
+required-features = ["cuda"]
+
+[[test]]
+name = "batch_prefill"
+required-features = ["cuda"]
+
+[[test]]
+name = "batch_verify"
+required-features = ["cuda"]
+
+[[test]]
+name = "decision_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "decode"
+required-features = ["cuda"]
+
+[[test]]
+name = "dense_ffn_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "dequant_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "device_weights"
+required-features = ["cuda"]
+
+[[test]]
+name = "dspark_kernels_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "forward_pass"
+required-features = ["cuda"]
+
+[[test]]
+name = "gdn_block"
+required-features = ["cuda"]
+
+[[test]]
+name = "gdn_chunked_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "gdn_conv_silu_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "gdn_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "gdn_gates_q6k_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "gdn_prelude_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "gdn_proj_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "gdn_proj_formats_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "gdn_tail_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "gdn_verify_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "golden"
+required-features = ["cuda"]
+
+[[test]]
+name = "graph_decode"
+required-features = ["cuda"]
+
+[[test]]
+name = "hgemm_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "imrope_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "inkling_attention"
+required-features = ["cuda"]
+
+[[test]]
+name = "inkling_decode_kernels"
+required-features = ["cuda"]
+
+[[test]]
+name = "inkling_dspark"
+required-features = ["cuda"]
+
+[[test]]
+name = "inkling_forward"
+required-features = ["cuda"]
+
+[[test]]
+name = "inkling_reference"
+required-features = ["cuda"]
+
+[[test]]
+name = "inkling_serve"
+required-features = ["cuda"]
+
+[[test]]
+name = "inkling_vision"
+required-features = ["cuda"]
+
+[[test]]
+name = "int8_forward"
+required-features = ["cuda"]
+
+[[test]]
+name = "k2_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "k2_model"
+required-features = ["cuda"]
+
+[[test]]
+name = "kv_q8_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "layer_ops_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "lm_head_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "lm_head_formats_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "low_bit_gemm_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "mma_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "moe_block"
+required-features = ["cuda"]
+
+[[test]]
+name = "moe_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "moe_fused_shared_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "moe_quant_formats_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "mtp_block_smoke"
+required-features = ["cuda"]
+
+[[test]]
+name = "prefix_pass"
+required-features = ["cuda"]
+
+[[test]]
+name = "serving_speculative_identity"
+required-features = ["cuda"]
+
+[[test]]
+name = "speculative_identity"
+required-features = ["cuda"]
+
+[[test]]
+name = "vision_differential"
+required-features = ["cuda"]

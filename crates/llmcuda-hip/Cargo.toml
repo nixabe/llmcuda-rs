@@ -17,3 +17,10 @@ llmcuda-backend.workspace = true
 # a build with this crate in it needs no AMD software installed.
 libloading = "0.9"
 smallvec = "1"
+
+[dev-dependencies]
+# The CPU references the kernel differential tests compare against. Those
+# tests are llmcuda-engine's own files, compiled here against this backend.
+llmcuda-kernels.workspace = true
+llmcuda-model.workspace = true
+llmcuda-gguf.workspace = true

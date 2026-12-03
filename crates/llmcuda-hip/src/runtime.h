@@ -133,4 +133,78 @@ __device__ __forceinline__ T __shfl_xor_sync(unsigned int, T var, int lane_mask,
   return __llmcuda_read_lane(var, index >= ((self + width) & ~(width - 1)) ? self : index);
 }
 
+// ---- arithmetic ---------------------------------------------------------------
+
+// Kernels are compiled with implicit multiply-add fusion off: a product is
+// fused into a sum where the source says `fmaf` and nowhere else. That is
+// the rule the engine's Rust kernels are built under, and it is what lets a
+// kernel here be compared bit for bit with one there. The CUDA spellings
+// for "do not fuse this" are therefore plain operators.
+
+__device__ __forceinline__ float fmaf(float a, float b, float c) { return __builtin_fmaf(a, b, c); }
+__device__ __forceinline__ double fma(double a, double b, double c) { return __builtin_fma(a, b, c); }
+__device__ __forceinline__ float __fmul_rn(float a, float b) { return a * b; }
+__device__ __forceinline__ float __fadd_rn(float a, float b) { return a + b; }
+__device__ __forceinline__ float __fsub_rn(float a, float b) { return a - b; }
+__device__ __forceinline__ float __fmaf_rn(float a, float b, float c) { return __builtin_fmaf(a, b, c); }
+
+// Correctly rounded by the instruction or by the compiler's fix-up of it.
+__device__ __forceinline__ float sqrtf(float x) { return __builtin_sqrtf(x); }
+__device__ __forceinline__ double sqrt(double x) { return __builtin_sqrt(x); }
+__device__ __forceinline__ float fabsf(float x) { return __builtin_fabsf(x); }
+__device__ __forceinline__ double fabs(double x) { return __builtin_fabs(x); }
+__device__ __forceinline__ float fmaxf(float a, float b) { return __builtin_fmaxf(a, b); }
+__device__ __forceinline__ float fminf(float a, float b) { return __builtin_fminf(a, b); }
+__device__ __forceinline__ float floorf(float x) { return __builtin_floorf(x); }
+__device__ __forceinline__ float ceilf(float x) { return __builtin_ceilf(x); }
+__device__ __forceinline__ float truncf(float x) { return __builtin_truncf(x); }
+// Halfway cases away from zero.
+__device__ __forceinline__ float roundf(float x) { return __builtin_roundf(x); }
+// Halfway cases to even.
+__device__ __forceinline__ float rintf(float x) { return __builtin_rintf(x); }
+
+// The transcendentals are the device library's, as HIP's own headers have
+// them. They agree with a host libm to about an ulp, not to the bit.
+extern "C" {
+__device__ __attribute__((const)) float __ocml_exp_f32(float);
+__device__ __attribute__((const)) float __ocml_exp2_f32(float);
+__device__ __attribute__((const)) float __ocml_log_f32(float);
+__device__ __attribute__((const)) float __ocml_log2_f32(float);
+__device__ __attribute__((const)) float __ocml_log1p_f32(float);
+__device__ __attribute__((const)) float __ocml_tanh_f32(float);
+__device__ __attribute__((const)) float __ocml_pow_f32(float, float);
+__device__ __attribute__((const)) float __ocml_sin_f32(float);
+__device__ __attribute__((const)) float __ocml_cos_f32(float);
+__device__ __attribute__((const)) double __ocml_exp_f64(double);
+__device__ __attribute__((const)) double __ocml_log_f64(double);
+__device__ __attribute__((const)) double __ocml_pow_f64(double, double);
+__device__ __attribute__((const)) double __ocml_sin_f64(double);
+__device__ __attribute__((const)) double __ocml_cos_f64(double);
+}
+__device__ __forceinline__ float expf(float x) { return __ocml_exp_f32(x); }
+__device__ __forceinline__ float exp2f(float x) { return __ocml_exp2_f32(x); }
+__device__ __forceinline__ float logf(float x) { return __ocml_log_f32(x); }
+__device__ __forceinline__ float log2f(float x) { return __ocml_log2_f32(x); }
+__device__ __forceinline__ float log1pf(float x) { return __ocml_log1p_f32(x); }
+__device__ __forceinline__ float tanhf(float x) { return __ocml_tanh_f32(x); }
+__device__ __forceinline__ float powf(float x, float y) { return __ocml_pow_f32(x, y); }
+__device__ __forceinline__ float sinf(float x) { return __ocml_sin_f32(x); }
+__device__ __forceinline__ float cosf(float x) { return __ocml_cos_f32(x); }
+__device__ __forceinline__ double exp(double x) { return __ocml_exp_f64(x); }
+__device__ __forceinline__ double log(double x) { return __ocml_log_f64(x); }
+__device__ __forceinline__ double pow(double x, double y) { return __ocml_pow_f64(x, y); }
+__device__ __forceinline__ double sin(double x) { return __ocml_sin_f64(x); }
+__device__ __forceinline__ double cos(double x) { return __ocml_cos_f64(x); }
+
+// ---- binary16 ---------------------------------------------------------------
+
+// A binary16 value as its bits, to fp32 (exact) and back (round to nearest
+// even): the two conversions CUDA kernels reach by inline assembly.
+__device__ __forceinline__ float __llmcuda_h2f(unsigned short bits) {
+  return (float)__builtin_bit_cast(_Float16, bits);
+}
+__device__ __forceinline__ unsigned short __llmcuda_f2h(float f) {
+  return __builtin_bit_cast(unsigned short, (_Float16)f);
+}
+
 #endif  // LLMCUDA_HIP_RUNTIME_H

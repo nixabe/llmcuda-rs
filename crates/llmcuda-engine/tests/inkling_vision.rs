@@ -10,9 +10,6 @@
 //! Needs a device and the projector (`LLMCUDA_INKLING_MMPROJ`, default
 //! `models/Inkling-2-Mini-GGUF/mmproj-F16.gguf`); SKIPS without either.
 
-// The engine these tests drive is the `cuda` feature.
-#![cfg(feature = "cuda")]
-
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use std::path::PathBuf;

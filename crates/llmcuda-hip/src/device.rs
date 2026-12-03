@@ -13,6 +13,13 @@ pub fn runtime_available() -> bool {
     sys::hip().is_ok()
 }
 
+/// [`runtime_available`] under the CUDA crate's name, for the tests that
+/// are compiled against either backend.
+#[doc(hidden)]
+pub fn driver_available() -> bool {
+    runtime_available()
+}
+
 /// Why the runtime is not available, if it is not.
 pub fn runtime_unavailable_reason() -> Option<&'static str> {
     sys::hip().err()
@@ -68,6 +75,21 @@ fn unsigned(value: c_int) -> u32 {
 }
 
 impl DeviceInfo {
+    /// [`Self::probe`] under the CUDA crate's name and signature, for the
+    /// tests that are compiled against either backend.
+    #[doc(hidden)]
+    pub fn from_context(_ordinal: usize, device: &HipDevice) -> Result<Self, HipError> {
+        Self::probe(device)
+    }
+
+    /// Whether the device meets the engine's minimum. Every device this
+    /// backend opens does; the CUDA crate's gate is about a compute
+    /// capability that has no counterpart here.
+    #[doc(hidden)]
+    pub fn is_supported(&self) -> bool {
+        true
+    }
+
     /// Read the properties of an opened device.
     pub fn probe(device: &HipDevice) -> Result<Self, HipError> {
         // SAFETY: the struct is plain integers, arrays and two pointers the
@@ -102,7 +124,10 @@ pub fn probe_all() -> Result<Vec<DeviceInfo>, HipError> {
     use llmcuda_backend::Backend;
 
     (0..crate::Hip::device_count()?)
-        .map(|ordinal| DeviceInfo::probe(&crate::Hip::open(ordinal)?))
+        .map(|ordinal| {
+            let device = crate::Hip::open(ordinal)?;
+            DeviceInfo::probe(&device)
+        })
         .collect()
 }
 

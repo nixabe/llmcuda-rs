@@ -44,8 +44,6 @@
 //! ~55 MiB of captured activations and is deliberately not committed; see
 //! `docs/ORACLE.md` for the one command that regenerates it.
 
-// The engine these tests drive is the `cuda` feature.
-#![cfg(feature = "cuda")]
 #![allow(dead_code)]
 
 use std::path::PathBuf;

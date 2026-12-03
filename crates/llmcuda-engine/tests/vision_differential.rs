@@ -18,9 +18,6 @@
 //! SKIPS without a driver, an sm_75 device, or (for the real-weights case)
 //! the mmproj file.
 
-// The engine these tests drive is the `cuda` feature.
-#![cfg(feature = "cuda")]
-
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use std::path::PathBuf;

@@ -1,0 +1,38 @@
+//! The device types the shared kernel launchers are written against, on
+//! this backend.
+//!
+//! The launchers under [`crate::kernels`] are not this crate's source. They
+//! are `llmcuda-cuda`'s launcher files, compiled a second time here: each
+//! imports its backend and its handle types from `crate::dev`, and in this
+//! crate `crate::dev` is this module, where the names those files use are
+//! aliases for the HIP backend's types. So a launcher's argument list, its
+//! grid and its shape checks are one piece of source that both backends
+//! run, and what a launcher *loads* is each backend's own: see [`source`]
+//! and [`crate::kernels::load_rust_kernels`].
+//!
+//! The names say `Cuda` because the launchers were written for that backend
+//! first and renaming every use in them is a change this crate cannot test
+//! on CUDA hardware. Read them as "the device backend" and "its slice".
+
+pub use crate::backend::Hip as Cuda;
+
+/// The device handle a launcher takes behind an `Arc`.
+pub type CudaContext = crate::backend::HipDevice;
+pub type CudaStream = crate::backend::HipStream;
+pub type CudaSlice<T> = crate::backend::HipBuffer<T>;
+pub type CudaFunction = crate::backend::HipKernel;
+pub type CudaModule = crate::backend::HipModule;
+pub type DriverError = crate::backend::HipError;
+
+/// The kernel source a launcher compiles. A launcher carries CUDA C++ built
+/// on inline PTX and tensor-core instructions, which mean nothing here, so
+/// `cuda` is ignored and this backend's own source for `set` is returned.
+///
+/// # Panics
+/// If `set` is a kernel set this backend has no source for. Which sets it
+/// has is fixed at build time — the launchers this crate compiles — so an
+/// unknown one is a missing port, not a condition to handle.
+pub fn source(set: &'static str, _cuda: &'static str) -> &'static str {
+    crate::kernels::source_for(set)
+        .unwrap_or_else(|| panic!("the HIP backend has no kernel source for `{set}`"))
+}

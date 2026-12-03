@@ -72,9 +72,6 @@
 //! SKIPS — reporting that it skipped — without a driver, a supported device,
 //! the model file, or the golden capture.
 
-// The engine these tests drive is the `cuda` feature.
-#![cfg(feature = "cuda")]
-
 #[path = "golden.rs"]
 mod golden;
 

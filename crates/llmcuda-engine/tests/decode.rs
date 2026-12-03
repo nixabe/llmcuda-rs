@@ -47,9 +47,6 @@
 //! the expected answer because a prompt with a known answer makes a failure
 //! legible, not because the capture is read.
 
-// The engine these tests drive is the `cuda` feature.
-#![cfg(feature = "cuda")]
-
 #[path = "golden.rs"]
 mod golden;
 

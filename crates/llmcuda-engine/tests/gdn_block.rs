@@ -69,8 +69,6 @@
 //! SKIPS — reporting that it skipped — without a driver, a supported device,
 //! the golden capture, or the model file.
 
-// The engine these tests drive is the `cuda` feature.
-#![cfg(feature = "cuda")]
 #![allow(clippy::too_many_arguments)]
 
 use llmcuda_backend::Backend;

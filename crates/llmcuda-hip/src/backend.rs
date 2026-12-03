@@ -41,6 +41,9 @@ pub struct Hip;
 pub enum HipError {
     /// The runtime could not be loaded or initialized; the text is why.
     Unavailable(&'static str),
+    /// The kernels this crate carries could not be built for the device;
+    /// the text is the compiler's, or why they were not compiled at all.
+    Kernels(String),
     /// A runtime call returned a status other than success.
     Call {
         /// The call, by its HIP name.
@@ -72,6 +75,7 @@ impl core::fmt::Display for HipError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Unavailable(why) => write!(f, "the HIP runtime is not available: {why}"),
+            Self::Kernels(why) => write!(f, "the HIP kernels did not build: {why}"),
             Self::Call { call, status } => match Self::status_name(*status) {
                 Some(name) => write!(f, "{call}: {name} ({status})"),
                 None => write!(f, "{call}: status {status}"),
@@ -115,8 +119,10 @@ fn byte_count<T>(len: usize) -> usize {
 /// An opened HIP device.
 ///
 /// The runtime owns the device's context for the life of the process, so
-/// this is the runtime and an ordinal: copying it is cloning it, and there
-/// is nothing to release.
+/// this is the runtime and an ordinal, and there is nothing to release. The
+/// backend hands it out behind an `Arc` all the same: code written against
+/// one backend's device handle is compiled against the other's, and both
+/// are shared pointers to a context.
 #[derive(Clone, Copy)]
 pub struct HipDevice {
     api: &'static sys::Hip,
@@ -165,6 +171,9 @@ impl core::fmt::Debug for HipDevice {
 
 /// An ordered queue of work on one device.
 pub struct HipStream {
+    /// The handle [`Backend::stream_device`] lends out.
+    context: Arc<HipDevice>,
+    /// The same device by value, for the paths that only need to name it.
     device: HipDevice,
     /// Null for the device's default stream, which the runtime owns.
     raw: sys::RawStream,
@@ -211,7 +220,72 @@ pub struct HipBuffer<T> {
     address: u64,
     len: usize,
     device: HipDevice,
+    /// The stream the buffer was allocated on, which is where a clone of it
+    /// is ordered. `None` for a handle that borrows an address: it is made
+    /// on hot paths and never dropped, so it must not hold a reference.
+    home: Option<Arc<HipStream>>,
     marker: PhantomData<T>,
+}
+
+/// A new allocation holding a copy of the buffer, complete on return.
+///
+/// The copy is ordered on the stream the buffer was allocated on, after
+/// whatever that stream has still to write to it, and that stream is waited
+/// for. A borrowed handle has no such stream: the whole device is waited
+/// for instead, which the contract forbids while a stream is capturing.
+///
+/// Here because the driver wrapper the launchers and their tests were
+/// written against clones a slice this way.
+///
+/// # Panics
+/// If the runtime refuses the allocation or the copy.
+impl<T> Clone for HipBuffer<T> {
+    fn clone(&self) -> Self {
+        let api = self.device.api;
+        let bytes = self.len * size_of::<T>();
+        let run = || -> Result<Self, HipError> {
+            self.device.make_current()?;
+            let raw = match &self.home {
+                Some(stream) => stream.raw,
+                None => {
+                    // SAFETY: takes nothing; waits on the current device.
+                    check("hipDeviceSynchronize", unsafe {
+                        (api.hipDeviceSynchronize)()
+                    })?;
+                    core::ptr::null_mut()
+                }
+            };
+            let mut ptr: *mut c_void = core::ptr::null_mut();
+            // SAFETY: the out-pointer is to a live pointer.
+            check("hipMalloc", unsafe { (api.hipMalloc)(&mut ptr, bytes) })?;
+            let copy = Self {
+                address: ptr as u64,
+                len: self.len,
+                device: self.device,
+                home: self.home.clone(),
+                marker: PhantomData,
+            };
+            if bytes > 0 {
+                // SAFETY: both allocations are `bytes` long and live.
+                check("hipMemcpyAsync", unsafe {
+                    (api.hipMemcpyAsync)(
+                        ptr,
+                        self.address as *const c_void,
+                        bytes,
+                        sys::MEMCPY_DEVICE_TO_DEVICE,
+                        raw,
+                    )
+                })?;
+                // SAFETY: the handle is live, or null for the default
+                // stream of the device made current above.
+                check("hipStreamSynchronize", unsafe {
+                    (api.hipStreamSynchronize)(raw)
+                })?;
+            }
+            Ok(copy)
+        };
+        run().unwrap_or_else(|e| panic!("cloning a {}-element device buffer: {e}", self.len))
+    }
 }
 
 // SAFETY: a device address and a length; the memory behind it is touched
@@ -411,7 +485,7 @@ impl Backend for Hip {
 
     type Error = HipError;
     type CompileError = String;
-    type Device = HipDevice;
+    type Device = Arc<HipDevice>;
     type Stream = Arc<HipStream>;
     type Buffer<T: Element> = HipBuffer<T>;
     type HostBuffer<T: Element> = HipHostBuffer<T>;
@@ -435,7 +509,7 @@ impl Backend for Hip {
         Ok(usize::try_from(count).unwrap_or(0))
     }
 
-    fn open(ordinal: usize) -> Result<HipDevice, HipError> {
+    fn open(ordinal: usize) -> Result<Arc<HipDevice>, HipError> {
         let api = runtime()?;
         if ordinal >= Self::device_count()? {
             return Err(HipError::Call {
@@ -449,10 +523,10 @@ impl Backend for Hip {
         };
         // Brings the device's context up now rather than at first use.
         device.make_current()?;
-        Ok(device)
+        Ok(Arc::new(device))
     }
 
-    fn describe(device: &HipDevice) -> Result<DeviceDescription, HipError> {
+    fn describe(device: &Arc<HipDevice>) -> Result<DeviceDescription, HipError> {
         let info = DeviceInfo::probe(device)?;
         Ok(DeviceDescription {
             ordinal: info.ordinal,
@@ -470,7 +544,7 @@ impl Backend for Hip {
         })
     }
 
-    fn memory_info(device: &HipDevice) -> Result<MemoryInfo, HipError> {
+    fn memory_info(device: &Arc<HipDevice>) -> Result<MemoryInfo, HipError> {
         device.make_current()?;
         let (mut free, mut total) = (0usize, 0usize);
         // SAFETY: both out-pointers are to live `size_t`s.
@@ -483,7 +557,7 @@ impl Backend for Hip {
         })
     }
 
-    fn synchronize_device(device: &HipDevice) -> Result<(), HipError> {
+    fn synchronize_device(device: &Arc<HipDevice>) -> Result<(), HipError> {
         device.make_current()?;
         // SAFETY: takes nothing; waits on the current device.
         check("hipDeviceSynchronize", unsafe {
@@ -491,14 +565,15 @@ impl Backend for Hip {
         })
     }
 
-    fn default_stream(device: &HipDevice) -> Arc<HipStream> {
+    fn default_stream(device: &Arc<HipDevice>) -> Arc<HipStream> {
         Arc::new(HipStream {
-            device: *device,
+            context: device.clone(),
+            device: **device,
             raw: core::ptr::null_mut(),
         })
     }
 
-    fn new_stream(device: &HipDevice) -> Result<Arc<HipStream>, HipError> {
+    fn new_stream(device: &Arc<HipDevice>) -> Result<Arc<HipStream>, HipError> {
         device.make_current()?;
         let mut raw: sys::RawStream = core::ptr::null_mut();
         // SAFETY: the out-pointer is to a live handle.
@@ -506,14 +581,15 @@ impl Backend for Hip {
             (device.api.hipStreamCreate)(&mut raw)
         })?;
         Ok(Arc::new(HipStream {
-            device: *device,
+            context: device.clone(),
+            device: **device,
             raw,
         }))
     }
 
     #[inline(always)]
-    fn stream_device(stream: &Arc<HipStream>) -> &HipDevice {
-        &stream.device
+    fn stream_device(stream: &Arc<HipStream>) -> &Arc<HipDevice> {
+        &stream.context
     }
 
     #[inline(always)]
@@ -542,6 +618,7 @@ impl Backend for Hip {
             address: ptr as u64,
             len,
             device,
+            home: Some(stream.clone()),
             marker: PhantomData,
         })
     }
@@ -568,6 +645,7 @@ impl Backend for Hip {
             address: address.raw(),
             len,
             device: stream.device,
+            home: None,
             marker: PhantomData,
         })
     }
@@ -686,7 +764,7 @@ impl Backend for Hip {
     }
 
     unsafe fn alloc_host<T: Element>(
-        device: &HipDevice,
+        device: &Arc<HipDevice>,
         len: usize,
     ) -> Result<HipHostBuffer<T>, HipError> {
         let bytes = byte_count::<T>(len);
@@ -846,7 +924,7 @@ impl Backend for Hip {
         dst.order_after(stream, raw)
     }
 
-    fn compile(device: &HipDevice, source: &str, name: &str) -> Result<HipImage, String> {
+    fn compile(device: &Arc<HipDevice>, source: &str, name: &str) -> Result<HipImage, String> {
         // A code object is for one architecture, so the device's own enters
         // into both the compile and the cache key.
         let arch = DeviceInfo::probe(device)
@@ -865,7 +943,7 @@ impl Backend for Hip {
         })
     }
 
-    fn load(device: &HipDevice, image: &HipImage) -> Result<Arc<HipModule>, HipError> {
+    fn load(device: &Arc<HipDevice>, image: &HipImage) -> Result<Arc<HipModule>, HipError> {
         device.make_current()?;
         let mut raw: sys::RawModule = core::ptr::null_mut();
         // SAFETY: the image was produced by the compiler or checked by
@@ -875,7 +953,7 @@ impl Backend for Hip {
             (device.api.hipModuleLoadData)(&mut raw, image.bytes.as_ptr().cast::<c_void>())
         })?;
         Ok(Arc::new(HipModule {
-            device: *device,
+            device: **device,
             raw,
             _image: image.clone(),
         }))
@@ -923,7 +1001,7 @@ impl Backend for Hip {
         }
     }
 
-    fn new_event(device: &HipDevice, kind: EventKind) -> Result<HipEvent, HipError> {
+    fn new_event(device: &Arc<HipDevice>, kind: EventKind) -> Result<HipEvent, HipError> {
         HipEvent::new(
             device,
             match kind {

@@ -1,9 +1,6 @@
 //! Equal-chunk N=3 prefill must agree with three independent serial passes,
 //! including across a carried chunk boundary.
 
-// The engine these tests drive is the `cuda` feature.
-#![cfg(feature = "cuda")]
-
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use std::path::PathBuf;

@@ -102,6 +102,18 @@ impl<T> core::ops::Deref for Buf<T> {
     }
 }
 
+impl<T: llmcuda_backend::Element> Buf<T> {
+    /// Move the buffer out of `slot`, leaving a one-element view of it
+    /// there until it is put back: a borrow of one field around a call
+    /// that takes `&mut self`, without allocating a placeholder.
+    fn take_out(stream: &Arc<CudaStream>, slot: &mut Buf<T>) -> Buf<T> {
+        // SAFETY: one element of the buffer, which the caller puts back
+        // before anything reads the slot.
+        let stand_in = Buf::View(unsafe { subslice(stream, slot, 0, 1) });
+        std::mem::replace(slot, stand_in)
+    }
+}
+
 impl<T> core::ops::DerefMut for Buf<T> {
     fn deref_mut(&mut self) -> &mut CudaSlice<T> {
         match self {
@@ -1722,10 +1734,7 @@ impl InklingPass {
             let norm = &layer.norms[j.min(layer.norms.len() - 1)];
             if let Some(lp) = looped {
                 let msg = unsafe { subslice(stream, &self.messages, j * plane, plane) };
-                let mut out = std::mem::replace(
-                    &mut self.controlled[j],
-                    Buf::Own(Cuda::alloc_zeros(stream, 1)?),
-                );
+                let mut out = Buf::take_out(stream, &mut self.controlled[j]);
                 let r = self.control(stream, &lp.ctrl[j], &source, &msg, &mut out);
                 self.controlled[j] = out;
                 r?;
@@ -2091,9 +2100,8 @@ impl InklingPass {
         )?;
         if let Some(lp) = looped {
             let msg = unsafe { subslice(stream, &self.messages, 3 * plane, plane) };
-            let mix = std::mem::replace(&mut self.x_mix, Buf::Own(Cuda::alloc_zeros(stream, 1)?));
-            let mut out =
-                std::mem::replace(&mut self.x_ctrl, Buf::Own(Cuda::alloc_zeros(stream, 1)?));
+            let mix = Buf::take_out(stream, &mut self.x_mix);
+            let mut out = Buf::take_out(stream, &mut self.x_ctrl);
             let r = self.control(stream, &lp.ctrl[3], &mix, &msg, &mut out);
             self.x_mix = mix;
             self.x_ctrl = out;

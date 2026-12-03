@@ -42,12 +42,13 @@ fn run(args: &[String]) -> Result<()> {
     let ctx = Cuda::open(0)?;
     let stream = Cuda::default_stream(&ctx);
     let started = Instant::now();
-    let mut model = InklingModel::load(&ctx, &stream, &file)?;
+    let mut model = if std::env::var_os("LLMCUDA_HOST_EMBEDDINGS").is_some() {
+        InklingModel::load_embeddings_on_host(&ctx, &stream, &file)?
+    } else {
+        InklingModel::load(&ctx, &stream, &file)?
+    };
     // `LLMCUDA_CACHE_TYPE_K` / `_V`, as the server's flags.
     model.set_kv_cache(llmcuda_model::KvCacheTypes::from_env()?)?;
-    if std::env::var_os("LLMCUDA_HOST_EMBEDDINGS").is_some() {
-        model.keep_embeddings_on_host(&file)?;
-    }
     let model = Arc::new(model);
     info!(
         "loaded {:.2} GiB in {:.1} s",

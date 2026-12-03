@@ -401,11 +401,12 @@ impl InklingRuntime {
         let mib = |bytes: u64| bytes as f64 / (1u64 << 20) as f64;
         let at_start = used(&ctx)?;
         let file = GgufFile::open(model_path)?;
-        let mut model = InklingModel::load(&ctx, &stream, &file)?;
+        let mut model = if config.inkling.is_some_and(|k| k.host_embeddings) {
+            InklingModel::load_embeddings_on_host(&ctx, &stream, &file)?
+        } else {
+            InklingModel::load(&ctx, &stream, &file)?
+        };
         model.set_kv_cache(config.kv_cache)?;
-        if config.inkling.is_some_and(|k| k.host_embeddings) {
-            model.keep_embeddings_on_host(&file)?;
-        }
         if let Some((_, shape, _)) = &drafter {
             model.keep_features(&shape.target_layers)?;
         }

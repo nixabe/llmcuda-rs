@@ -511,6 +511,27 @@ impl<'a> Loader<'a> {
 impl InklingModel {
     /// Upload the model in `file`.
     pub fn load(ctx: &Arc<CudaContext>, stream: &Arc<CudaStream>, file: &GgufFile) -> Res<Self> {
+        Self::load_with(ctx, stream, file, false)
+    }
+
+    /// [`Self::load`] followed by [`Self::keep_embeddings_on_host`], without
+    /// the table ever being on the device: loading it there to drop it is
+    /// 0.46 GiB (0.86 as bf16) the device has to have free at the peak of
+    /// the load and has no use for after.
+    pub fn load_embeddings_on_host(
+        ctx: &Arc<CudaContext>,
+        stream: &Arc<CudaStream>,
+        file: &GgufFile,
+    ) -> Res<Self> {
+        Self::load_with(ctx, stream, file, true)
+    }
+
+    fn load_with(
+        ctx: &Arc<CudaContext>,
+        stream: &Arc<CudaStream>,
+        file: &GgufFile,
+        embeddings_on_host: bool,
+    ) -> Res<Self> {
         let config = ModelConfig::from_gguf(file).map_err(|e| bad(e.to_string()))?;
         let k = config
             .inkling
@@ -653,8 +674,12 @@ impl InklingModel {
                 )));
             }
         };
-        l.bytes += bytes.len();
-        let tok_embd = Embedding::Device(Cuda::upload(stream, bytes)?);
+        let tok_embd = if embeddings_on_host {
+            Embedding::Host(bytes.to_vec())
+        } else {
+            l.bytes += bytes.len();
+            Embedding::Device(Cuda::upload(stream, bytes)?)
+        };
         let model = Self {
             tok_embd,
             embd_bf16,

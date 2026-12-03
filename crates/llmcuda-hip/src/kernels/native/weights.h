@@ -159,3 +159,101 @@ __device__ __forceinline__ wm_v8h hg_nv4_positions(
   }
   return v * __builtin_bit_cast(_Float16, (unsigned short)hg_ue4m3(tb[512 + rec * 2 + at.hb]));
 }
+
+// Thirty-two consecutive elements of row `n` of a tile-major low-bit stack,
+// from element `k` (a multiple of 32), as four operands of eight: what a
+// lane of the decode GEMM contracts of one 64-element chunk.
+//
+// The same values as four calls of `hg_weights` (of `hg_nv4_positions` for
+// NVFP4, which is walked in byte order), with nothing conditional between
+// the loads: a wave waits for a load when it first uses the value, so
+// loads issued together overlap their latencies and loads issued a step at
+// a time do not. For the low-bit formats the 32 elements are two
+// sub-blocks whose records are adjacent in the tile, so each of the
+// format's fields is one load for both.
+template <int FMT>
+__device__ __forceinline__ void hg_weights32(
+    const unsigned char* w, const unsigned short* ws, int n, int k, int K, float wscale,
+    int partner, wm_v8h out[4]) {
+  if (FMT == 0) {
+    // One Q8_0 block: 32 codes and their scale.
+    wm_v8i8 q[4];
+    __builtin_memcpy(q, w + (long long)n * K + k, 32);
+    const unsigned scale = ws[(long long)n * (K >> 5) + (k >> 5)];
+    for (int s = 0; s < 4; ++s) out[s] = wm_scale_i8(q[s], scale);
+    return;
+  }
+  if (FMT == 1) {
+    wm_v8u16 b[4];
+    __builtin_memcpy(b, w + ((long long)n * K + k) * 2, 64);
+    for (int s = 0; s < 4; ++s) {
+      const wm_v8u32 bits = __builtin_convertvector(b[s], wm_v8u32) << 16;
+      out[s] = __builtin_convertvector(__builtin_bit_cast(wm_v8f, bits) * wscale, wm_v8h);
+    }
+    return;
+  }
+  const hg_tile_row at = hg_locate(n, partner);
+  // The first of the two sub-blocks' records.
+  const int rec = at.g * 4 + ((k >> 4) & 2);
+  if (FMT == 3) {
+    const unsigned char* sp = w + ((long long)at.tile * (K >> 8) + (k >> 8)) * 1312;
+    const int cin = (k >> 6) & 3;
+    // Two records of [row | partner], four bytes each.
+    unsigned v[4];
+    __builtin_memcpy(v, sp + cin * 256 + rec * 8, 16);
+    unsigned char m[4];
+    __builtin_memcpy(m, sp + 1024 + cin * 64 + rec * 2, 4);
+    unsigned short d;
+    __builtin_memcpy(&d, sp + 1280 + (at.g * 2 + at.hb) * 2, 2);
+    const float scale = __llmcuda_h2f(d) * 0.125f;
+    for (int sb = 0; sb < 2; ++sb) {
+      const unsigned vv = v[sb * 2 + at.hb];
+      const unsigned meta = m[sb * 2 + at.hb];
+      const unsigned short step = __llmcuda_f2h(scale * (float)(2u * (meta & 15u) + 1u));
+      for (int half = 0; half < 2; ++half) {
+        const unsigned index = half == 0 ? (vv & 0xFFu) | ((meta & 0x30u) << 4)
+                                         : ((vv >> 8) & 0xFFu) | ((meta & 0xC0u) << 2);
+        unsigned long long g;
+        __builtin_memcpy(&g, (const unsigned char*)ws + (unsigned long long)index * 8, 8);
+        const unsigned signs = vv >> (16 + 8 * half);
+        const wm_v8i8 q = hg_i8x8(hg_neg4((unsigned)g, hg_signs4(signs)),
+                                  hg_neg4((unsigned)(g >> 32), hg_signs4(signs >> 4)));
+        out[sb * 2 + half] = wm_scale_i8(q, step);
+      }
+    }
+    return;
+  }
+  if (FMT == 4) {
+    const unsigned char* tb = w + ((long long)at.tile * (K >> 6) + (k >> 6)) * 288;
+    unsigned v[4];
+    __builtin_memcpy(v, tb + rec * 8, 16);
+    unsigned short d;
+    __builtin_memcpy(&d, tb + 256 + (at.g * 2 + at.hb) * 2, 2);
+    for (int sb = 0; sb < 2; ++sb) {
+      const unsigned vv = v[sb * 2 + at.hb];
+      out[sb * 2] = wm_scale_i8(hg_i8x8(hg_q2x4(vv), hg_q2x4(vv >> 8)), d);
+      out[sb * 2 + 1] = wm_scale_i8(hg_i8x8(hg_q2x4(vv >> 16), hg_q2x4(vv >> 24)), d);
+    }
+    return;
+  }
+  // NVFP4, in byte order: a sub-block's eight bytes are its sixteen
+  // positions, low nibble first.
+  const unsigned char* tb = w + ((long long)at.tile * (K >> 6) + (k >> 6)) * 576;
+  unsigned short sc;
+  __builtin_memcpy(&sc, tb + 512 + rec * 2 + at.hb, 2);
+  for (int sb = 0; sb < 2; ++sb) {
+    unsigned long long q;
+    __builtin_memcpy(&q, tb + (rec + sb) * 16 + at.hb * 8, 8);
+    // The two sub-blocks' scale bytes are two apart: [row, partner] each.
+    const unsigned scale_byte = sb == 0 ? (sc & 0xFFu) : tb[512 + (rec + 1) * 2 + at.hb];
+    const _Float16 scale = __builtin_bit_cast(_Float16, (unsigned short)hg_ue4m3(scale_byte));
+    for (int half = 0; half < 2; ++half) {
+      wm_v8h o;
+      for (int e = 0; e < 8; ++e) {
+        o[e] = __builtin_bit_cast(
+            _Float16, (unsigned short)hg_fp4((unsigned)(q >> (32 * half + 4 * e)) & 15u));
+      }
+      out[sb * 2 + half] = o * scale;
+    }
+  }
+}

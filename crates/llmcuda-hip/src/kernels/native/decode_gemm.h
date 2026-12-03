@@ -50,27 +50,33 @@ __device__ __forceinline__ void dg_gemm(
   const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
   const int line = wm_line(lane), half = wm_half(lane);
 
-  // This lane's weight row, and its activation column if it has one.
-  const unsigned short* xcol = nullptr;
+  // This lane's weight row and its activation column. A lane with no
+  // column of its own reads the block's first: what it accumulates is a
+  // column of the product nobody stores, and reading the same activations
+  // as a neighbour costs no traffic, where a branch around the load would
+  // put a wait between one step's loads and the next's.
+  const unsigned short* xcol;
   int row;
   if (MODE == 0) {
     const int r0 = blockIdx.x * 16;
     row = r0 + line;
     const int p = (r0 >= b1) + (r0 >= b2);
-    if (line < ntok) xcol = x + p * plane + (long long)line * K;
+    xcol = x + p * plane + (long long)(line < ntok ? line : 0) * K;
   } else {
     const int pair = blockIdx.y;
     const int e = ids[pair];
     w += (long long)e * wstride;
     if (FMT == 0) ws += (long long)e * wsstride;
     if (escale) alpha *= escale[e];
-    if (line == 0) xcol = x + (long long)(pair / topk) * K;
+    xcol = x + (long long)(pair / topk) * K;
     // Gate and up rows alternate, so that a lane's eight outputs are four
     // gate values each beside its up value.
     row = MODE == 1 ? blockIdx.x * 8 + (line >> 1) + (line & 1) * (rows / 2)
                     : blockIdx.x * 16 + line;
   }
-  const bool live = row < rows;
+  // A row past the end reads the last row's weights, for the same reason;
+  // the epilogue stores nothing for it.
+  if (row >= rows) row = rows - 1;
   const int partner = MODE == 1 ? rows / 2 : 8;
 
   wm_v8f c;
@@ -80,17 +86,13 @@ __device__ __forceinline__ void dg_gemm(
   const int share = (chunks + nw - 1) / nw;
   const int ch0 = wave * share, ch1 = min(ch0 + share, chunks);
   for (int ch = ch0; ch < ch1; ++ch) {
-    for (int s = 0; s < 4; ++s) {
-      const int k = ch * 64 + half * 32 + s * 8;
-      wm_v8h a = wm_zero_h8();
-      if (FMT == 2) {
-        a = hg_nv4_positions(w, row, k, K, partner);
-      } else if (FMT >= 3 || live) {
-        a = hg_weights<FMT>(w, ws, row, k, K, wscale, partner);
-      }
-      const wm_v8h b = xcol ? wm_load_h8(xcol + k) : wm_zero_h8();
-      c = wm_mma(a, b, c);
-    }
+    // This lane's 32 elements of the chunk, as four operands a side: every
+    // load behind them is issued before the first is contracted.
+    const int k0 = ch * 64 + half * 32;
+    wm_v8h a[4], b[4];
+    hg_weights32<FMT>(w, ws, row, k0, K, wscale, partner, a);
+    __builtin_memcpy(b, xcol + k0, 64);
+    for (int s = 0; s < 4; ++s) c = wm_mma(a[s], b[s], c);
   }
 
   // Partials, summed by the first wave in wave order.

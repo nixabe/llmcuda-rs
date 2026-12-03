@@ -50,6 +50,7 @@ const DEFAULT_CACHE_RAM_SHARE: u64 = 4;
 /// Deliberately `MemAvailable` rather than `MemFree`: the page cache holding
 /// the weights is reclaimable and should not read as unavailable, while the
 /// arena that would displace it should not read as free.
+#[cfg(not(windows))]
 fn host_available_bytes() -> Option<u64> {
     let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
     meminfo.lines().find_map(|line| {
@@ -57,6 +58,73 @@ fn host_available_bytes() -> Option<u64> {
         let kib: u64 = rest.split_whitespace().next()?.parse().ok()?;
         Some(kib * 1024)
     })
+}
+
+/// Available physical memory from `GlobalMemoryStatusEx`, in bytes.
+///
+/// Windows' counterpart of `MemAvailable`: free pages plus the standby list,
+/// which is where the page cache holding the weights lives.
+#[cfg(windows)]
+fn host_available_bytes() -> Option<u64> {
+    /// `MEMORYSTATUSEX`.
+    #[repr(C)]
+    #[derive(Default)]
+    struct MemoryStatus {
+        length: u32,
+        memory_load: u32,
+        total_phys: u64,
+        avail_phys: u64,
+        total_page_file: u64,
+        avail_page_file: u64,
+        total_virtual: u64,
+        avail_virtual: u64,
+        avail_extended_virtual: u64,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(buffer: *mut MemoryStatus) -> i32;
+    }
+    let mut status = MemoryStatus {
+        length: size_of::<MemoryStatus>() as u32,
+        ..MemoryStatus::default()
+    };
+    // SAFETY: `status` is a `MEMORYSTATUSEX` with `dwLength` set, which is
+    // all the call requires; it writes only within that struct.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) } != 0;
+    ok.then_some(status.avail_phys)
+}
+
+/// The arena when no `--cache-ram` is given: full coverage, bounded by a
+/// share of what the host can spare, and never fewer bytes than
+/// [`DEFAULT_SNAPSHOT_SLOTS_PER_WORKER`] pairs of an interval and a state per
+/// worker — which is also what it gets when the host's memory cannot be read.
+///
+/// The floor is a byte count split as an explicit budget is, not 24 of each.
+/// One state per interval is right where a state is the smaller half (a
+/// `qwen35moe` state is 62.8 MiB against a 40 MiB interval), but an
+/// `inkling2_loop` state is 195.7 MiB against 64: 24 of each spent three
+/// quarters of the floor on states one slot never uses and covered 49,152
+/// positions, where the same bytes split eight states to the rest cover
+/// about 147,000. For three slots of `qwen35moe` the two are identical.
+fn default_arena(
+    available: Option<u64>,
+    workers: u64,
+    sequences: usize,
+    bytes_per_interval: usize,
+    bytes_per_state: usize,
+    full_coverage: SnapshotArenaSize,
+) -> SnapshotArenaSize {
+    let floor = SnapshotArenaSize::dense(DEFAULT_SNAPSHOT_SLOTS_PER_WORKER)
+        .bytes(bytes_per_interval, bytes_per_state)
+        * workers;
+    let budget = available.map_or(floor, |bytes| (bytes / DEFAULT_CACHE_RAM_SHARE).max(floor));
+    SnapshotArenaSize::for_budget(
+        budget / workers,
+        sequences,
+        bytes_per_interval,
+        bytes_per_state,
+    )
+    .at_most(full_coverage)
 }
 
 /// Parse the command line, reading an empty `LLMCUDA_*` variable as unset.
@@ -970,17 +1038,14 @@ fn main() -> std::process::ExitCode {
         // spare. A fixed 24 covers only 16K per slot, which is under a single
         // agent turn at this context; scaling with the configuration is what
         // makes the shipped `-c 405504 -s 3` work rather than silently miss.
-        None => {
-            let floor = SnapshotArenaSize::dense(DEFAULT_SNAPSHOT_SLOTS_PER_WORKER);
-            let affordable = host_available_bytes()
-                .map(|available| for_budget(available / DEFAULT_CACHE_RAM_SHARE))
-                .unwrap_or(floor);
-            if affordable.intervals < floor.intervals {
-                floor
-            } else {
-                affordable
-            }
-        }
+        None => default_arena(
+            host_available_bytes(),
+            workers,
+            sequences,
+            bytes_per_interval,
+            bytes_per_state,
+            full_coverage,
+        ),
     };
     let cache_ram = arena.bytes(bytes_per_interval, bytes_per_state) * workers;
     info!(
@@ -1160,6 +1225,43 @@ fn main() -> std::process::ExitCode {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    const MIB: usize = 1024 * 1024;
+
+    #[test]
+    fn the_default_arena_floor_is_split_like_a_budget() {
+        // inkling2_loop at one slot of 200,000: a state is three intervals.
+        let (interval, state) = (64 * MIB, 205_165_568);
+        let full = SnapshotArenaSize::covering(98, 1);
+        let floor_bytes =
+            SnapshotArenaSize::dense(DEFAULT_SNAPSHOT_SLOTS_PER_WORKER).bytes(interval, state);
+        for available in [None, Some(floor_bytes)] {
+            let arena = default_arena(available, 1, 1, interval, state, full);
+            assert_eq!(arena.states, 8);
+            assert_eq!(arena.intervals, 72);
+            assert!(arena.bytes(interval, state) <= floor_bytes);
+        }
+        // Enough to spare: full coverage, and no more.
+        let arena = default_arena(Some(64 << 30), 1, 1, interval, state, full);
+        assert_eq!(arena, full);
+    }
+
+    #[test]
+    fn the_default_arena_floor_is_unchanged_for_three_qwen_slots() {
+        let (interval, state) = (40 * MIB, 65_863_680);
+        let full = SnapshotArenaSize::covering(198, 3);
+        let arena = default_arena(None, 3, 3, interval, state, full);
+        assert_eq!(
+            arena,
+            SnapshotArenaSize::dense(DEFAULT_SNAPSHOT_SLOTS_PER_WORKER)
+        );
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn host_memory_is_read() {
+        assert!(host_available_bytes().is_some_and(|bytes| bytes > 0));
+    }
 
     fn args(spec: SpecType) -> Args {
         Args::parse_from([

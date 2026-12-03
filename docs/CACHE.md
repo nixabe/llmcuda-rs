@@ -259,8 +259,9 @@ the two natural geometries in separate pools: 40 MiB of attention KV per
 
 `--cache-ram` sets the budget across all workers, and preflight prints the
 intervals and states it bought; see [CLI.md](CLI.md#--cache-ram). Without it
-a worker's arena covers its whole context, capped at a quarter of host
-`MemAvailable` and floored at 24 intervals with a state each (2.41 GiB).
+a worker's arena covers its whole context, capped at a quarter of the
+host's available memory and floored at the bytes of 24 intervals with a
+state each (2.41 GiB), split as an explicit budget is.
 
 A snapshot holds its interval for as long as it or any child snapshot remains
 reachable. If every interval is retained, or every state is held, the request

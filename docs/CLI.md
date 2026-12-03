@@ -72,7 +72,7 @@ opt-in Responses loop.
 | `--host-embeddings` | `LLMCUDA_HOST_EMBEDDINGS` | off | `inkling2_loop` only: keep the token embedding table in host memory instead of on the device (0.46 GiB for a Q8_0 table). A step reads one row a token, widened on the host to the same values. Refused for other architectures. |
 | `--prefill-slice <N>` | — | the GDN retention interval (2048); a decision model: the prefill chunk | Most prefill tokens one session is granted per step, so several sessions share a step; `0` gives the whole step to one session. A decision model keeps no snapshots, so nothing stops its pass at the retention interval. |
 | `--decision-max-tokens <N>` | — | `16384` | Decision models only: the longest `/v1/systemone` prompt. A longer one is truncated to fit, as the model's reference encoder does; the decision head's workspace is sized for this many positions. |
-| `--cache-ram <SIZE\|full>` | `LLMCUDA_CACHE_RAM` | full coverage, capped at a quarter of host `MemAvailable` | Host RAM the prefix cache may pin for retained snapshots, across all workers. See below. |
+| `--cache-ram <SIZE\|full>` | `LLMCUDA_CACHE_RAM` | full coverage, capped at a quarter of the host's available memory | Host RAM the prefix cache may pin for retained snapshots, across all workers. See below. |
 | `--spec-type <TYPE>` | — | `none` | Speculative decoder: `none`, `ngram`, `ngram-simple`, `ngram-mod`, `ngram-map-k`, `ngram-map-k4v`, `draft-mtp`, or `spec-dflash`. See below. |
 | `--spec-ngram-n-max <N>` | — | `3` | `ngram`: most tokens proposed from one suffix match. |
 | `--spec-ngram-min <N>` | — | `2` | `ngram`: shortest suffix worth matching on. |
@@ -135,8 +135,13 @@ means the same thing) sizes the arena from the serving configuration instead
 of a byte budget: `--slots-per-worker` slots, each needing one attention
 interval per retention interval of its share of `--total-context`, plus eight
 recurrent states per slot. That is what the
-default computes as well, capped at a quarter of the host's `MemAvailable`
-so the arena cannot displace the page cache the weights are read through.
+default computes as well, capped at a quarter of the host's available
+memory (`MemAvailable` on Linux, available physical memory on Windows) so
+the arena cannot displace the page cache the weights are read through. The
+default never goes below the bytes of 24 intervals and 24 states a worker,
+which is also what it takes when it cannot read the host's memory; those
+bytes are split as an explicit size is, so a model whose state outweighs an
+interval spends them on intervals.
 
 **Size this generously.** The arena does not degrade gracefully when it is
 too small: publishing yields rather than evicts, so a worker that cannot hold

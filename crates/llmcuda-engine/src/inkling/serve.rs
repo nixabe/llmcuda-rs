@@ -414,25 +414,23 @@ impl InklingRuntime {
         let model = Arc::new(model);
         let vocab = config.vocab_size;
 
-        let mut passes = Vec::new();
+        // Every power of two up to the chunk, widest first, in one arena:
+        // only one runs at a time, and each piece's features and logits
+        // are read before the next piece runs.
+        let mut widths = Vec::new();
         let mut width = max_pass_rows.next_power_of_two();
         if width > max_pass_rows {
             width /= 2;
         }
-        loop {
-            // Widest first: the narrower passes use its expert scratch.
-            let pass = match passes.first() {
-                Some((_, widest)) => {
-                    InklingPass::sharing_scratch(&model, &stream, width, 1, widest)?
-                }
-                None => InklingPass::with_logit_rows(&model, &stream, width, 1)?,
-            };
-            passes.push((width, pass));
-            if width == 1 {
-                break;
-            }
+        while width > 0 {
+            widths.push(width);
             width /= 2;
         }
+        let passes: Vec<(usize, InklingPass)> = widths
+            .iter()
+            .copied()
+            .zip(InklingPass::family(&model, &stream, &widths, 1)?)
+            .collect();
         let after_passes = used(&ctx)?;
         // Without drafts a step is a row a sequence. With them it is up to
         // as many rows as the step holds, whoever they belong to.
@@ -441,14 +439,10 @@ impl InklingRuntime {
         } else {
             runtime.max_batch
         };
-        let mut decode = Vec::with_capacity(widest);
-        for width in 1..=widest {
-            decode.push(if drafts > 0 {
-                InklingDecode::with_windows(&model, &stream, width)?
-            } else {
-                InklingDecode::new(&model, &stream, width)?
-            });
-        }
+        // One arena likewise: a step's logits and features are read, and a
+        // windowed one committed, before the next step runs.
+        let mut decode = InklingDecode::family(&model, &stream, widest, drafts > 0)?;
+        decode.reverse();
         let after_decode = used(&ctx)?;
         tracing::info!(
             "device {device_ordinal} resident: weights {:.0} MiB, {} prefill passes up to {} rows \

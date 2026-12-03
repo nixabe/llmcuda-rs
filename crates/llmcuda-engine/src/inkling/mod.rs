@@ -102,6 +102,121 @@ impl<T> core::ops::Deref for Buf<T> {
     }
 }
 
+impl<T> core::ops::DerefMut for Buf<T> {
+    fn deref_mut(&mut self) -> &mut CudaSlice<T> {
+        match self {
+            Buf::Own(slice) => slice,
+            Buf::View(view) => view,
+        }
+    }
+}
+
+/// Device memory a family of passes takes its buffers from: passes of
+/// different widths that never run at once.
+///
+/// A server prebuilds a prefill pass at every power of two up to its chunk,
+/// and a decode step at every width up to its widest. Each had its own
+/// activations, though only one of them runs at a time and what it writes
+/// is read before another runs; the narrower ones together held as much
+/// again as the widest. A family carves every member's buffers from one
+/// allocation, sized for the widest member, from its start.
+///
+/// A member's buffers do not start zeroed: they hold what the last member
+/// to run left there. Nothing a pass reads is left from an earlier run of
+/// its own either, so this is no new condition.
+pub struct Arena {
+    memory: CudaSlice<u8>,
+}
+
+/// Where a pass's buffers come from, as it is built.
+enum Carve<'a> {
+    /// Each buffer its own allocation.
+    Own,
+    /// Count the bytes the pass would carve, handing out one-element
+    /// placeholders.
+    Tally(usize),
+    /// Views into `arena`, the next from byte `at`.
+    From { arena: &'a Arc<Arena>, at: usize },
+}
+
+/// Carved buffers start at multiples of this many bytes.
+const CARVE_ALIGN: usize = 256;
+
+impl Carve<'_> {
+    /// The arena a member must hold to keep its views alive, if any.
+    fn arena(&self) -> Option<Arc<Arena>> {
+        match self {
+            Carve::From { arena, .. } => Some(Arc::clone(arena)),
+            _ => None,
+        }
+    }
+
+    /// `len` elements of `T`, zeroed when they are an allocation of their
+    /// own. An empty buffer is one element long.
+    fn take<T: llmcuda_backend::Element>(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        len: usize,
+    ) -> Res<Buf<T>> {
+        let len = len.max(1);
+        let bytes = len * size_of::<T>();
+        Ok(match self {
+            Carve::Own => Buf::Own(Cuda::alloc_zeros::<T>(stream, len)?),
+            Carve::Tally(total) => {
+                *total = total.next_multiple_of(CARVE_ALIGN) + bytes;
+                Buf::Own(Cuda::alloc_zeros::<T>(stream, 1)?)
+            }
+            Carve::From { arena, at } => {
+                let start = at.next_multiple_of(CARVE_ALIGN);
+                if start + bytes > arena.memory.len() {
+                    return Err(bad(
+                        "a pass carving from an arena must not be wider than the pass it was sized for",
+                    ));
+                }
+                *at = start + bytes;
+                let address = Cuda::address(&arena.memory, stream).byte_add(start);
+                // SAFETY: `[start, start + bytes)` is inside the arena's
+                // allocation, checked above, and the pass holding the view
+                // holds the arena too, so the view cannot outlive it.
+                Buf::View(unsafe { Cuda::borrow_address::<T>(stream, address, len) })
+            }
+        })
+    }
+}
+
+/// Build a family of passes in one arena, widest first: `build` makes the
+/// member of a width from a carve and the widest member, if there is one
+/// yet. It is called once more beforehand, for the widest with a tally, to
+/// size the arena.
+fn family<P>(
+    stream: &Arc<CudaStream>,
+    widths: &[usize],
+    mut build: impl FnMut(usize, &mut Carve<'_>, Option<&P>) -> Res<P>,
+) -> Res<Vec<P>> {
+    let widest = *widths.first().ok_or_else(|| bad("a family of no passes"))?;
+    if widths.windows(2).any(|w| w[1] > w[0]) {
+        return Err(bad("a family is built widest first"));
+    }
+    let mut tally = Carve::Tally(0);
+    drop(build(widest, &mut tally, None)?);
+    let Carve::Tally(bytes) = tally else {
+        unreachable!("a tally stays a tally")
+    };
+    let arena = Arc::new(Arena {
+        memory: Cuda::alloc_zeros::<u8>(stream, bytes.max(1))?,
+    });
+    let mut members: Vec<P> = Vec::with_capacity(widths.len());
+    for &width in widths {
+        let mut carve = Carve::From {
+            arena: &arena,
+            at: 0,
+        };
+        let member = build(width, &mut carve, members.first())?;
+        members.push(member);
+    }
+    Ok(members)
+}
+
 /// A matrix `[rows][k]` in a format the fp16 GEMM contracts.
 enum Dense {
     Q8 { q: Buf<i8>, scales: Buf<u16> },
@@ -1093,80 +1208,82 @@ struct MoeScratch {
     /// Slots it holds.
     slots: usize,
     /// The gathered activations, binary16.
-    xs: CudaSlice<u16>,
+    xs: Buf<u16>,
     /// The merged gate/up projection, and once SiTU has read it the down
     /// projection: the two are the same width and never live together.
-    outputs: CudaSlice<f32>,
+    outputs: Buf<f32>,
     /// SiTU's output, binary16.
-    hidden_h: CudaSlice<u16>,
+    hidden_h: Buf<u16>,
 }
 
 /// Scratch for passes of exactly `rows` rows.
 pub struct InklingPass {
     model: Arc<InklingModel>,
+    /// The memory its buffers are carved from, when they are.
+    _arena: Option<Arc<Arena>>,
     rows: usize,
     profile: Option<Profile>,
-    d_tokens: CudaSlice<i32>,
+    d_tokens: Buf<i32>,
     /// Host room for a pass's embedding rows; see
     /// [`InklingModel::keep_embeddings_on_host`].
     host_embd: Vec<f32>,
-    h: CudaSlice<f32>,
-    input: CudaSlice<f32>,
-    prelude: CudaSlice<f32>,
+    h: Buf<f32>,
+    input: Buf<f32>,
+    prelude: Buf<f32>,
     /// `[states][rows][n]`: the residual blocks, then the current state.
-    blocks: CudaSlice<f32>,
-    bank: CudaSlice<f32>,
-    mixed: CudaSlice<f32>,
-    messages: CudaSlice<f32>,
-    controlled: [CudaSlice<f32>; 3],
-    normed: [CudaSlice<f32>; 3],
-    normed_h: [CudaSlice<u16>; 3],
-    pair_h: CudaSlice<u16>,
-    ctrl_gate: CudaSlice<f32>,
-    ctrl_gate_h: CudaSlice<u16>,
-    gain: CudaSlice<f32>,
-    forget: CudaSlice<f32>,
-    q: CudaSlice<f32>,
-    k_raw: CudaSlice<f32>,
-    v_raw: CudaSlice<f32>,
-    k: CudaSlice<f32>,
-    v: CudaSlice<f32>,
+    blocks: Buf<f32>,
+    bank: Buf<f32>,
+    mixed: Buf<f32>,
+    messages: Buf<f32>,
+    controlled: [Buf<f32>; 3],
+    normed: [Buf<f32>; 3],
+    normed_h: [Buf<u16>; 3],
+    pair_h: Buf<u16>,
+    ctrl_gate: Buf<f32>,
+    ctrl_gate_h: Buf<u16>,
+    gain: Buf<f32>,
+    forget: Buf<f32>,
+    q: Buf<f32>,
+    k_raw: Buf<f32>,
+    v_raw: Buf<f32>,
+    k: Buf<f32>,
+    v: Buf<f32>,
     /// A pass's keys or values rounded to binary16, on their way into a
     /// q8_0 cache.
-    kv_stage: CudaSlice<u16>,
-    r: CudaSlice<f32>,
-    sink: CudaSlice<f32>,
-    k_taps: CudaSlice<f32>,
-    v_taps: CudaSlice<f32>,
+    kv_stage: Buf<u16>,
+    r: Buf<f32>,
+    sink: Buf<f32>,
+    k_taps: Buf<f32>,
+    v_taps: Buf<f32>,
     /// The reference path's bias table, allocated the first time that
     /// path runs: `rows * heads * (extent + 1)` floats nothing else needs.
     table: Option<CudaSlice<f32>>,
-    attended: CudaSlice<f32>,
-    gate: CudaSlice<f32>,
-    gate_sig: CudaSlice<f32>,
-    gated: CudaSlice<f32>,
-    gated_h: CudaSlice<u16>,
-    o_raw: CudaSlice<f32>,
-    attn_out: CudaSlice<f32>,
-    ffn_inp: CudaSlice<f32>,
-    x_mix: CudaSlice<f32>,
-    x_ctrl: CudaSlice<f32>,
-    x: CudaSlice<f32>,
-    logits: CudaSlice<f32>,
-    ids: CudaSlice<i32>,
-    route_weights: CudaSlice<f32>,
+    attended: Buf<f32>,
+    gate: Buf<f32>,
+    gate_sig: Buf<f32>,
+    gated: Buf<f32>,
+    gated_h: Buf<u16>,
+    o_raw: Buf<f32>,
+    attn_out: Buf<f32>,
+    ffn_inp: Buf<f32>,
+    x_mix: Buf<f32>,
+    x_ctrl: Buf<f32>,
+    x: Buf<f32>,
+    logits: Buf<f32>,
+    ids: Buf<i32>,
+    route_weights: Buf<f32>,
     /// Expert ids of every routing since [`Self::log_routes`], for tests.
     route_log: Option<Vec<i32>>,
     dispatch: InkDispatch,
     /// The expert-sorted scratch, this pass's own or a wider pass's.
     moe_scratch: Arc<std::sync::Mutex<MoeScratch>>,
-    moe: CudaSlice<f32>,
-    ffn_out: CudaSlice<f32>,
-    final_norm: CudaSlice<f32>,
+    moe: Buf<f32>,
+    ffn_out: Buf<f32>,
+    final_norm: Buf<f32>,
     /// `[taps][rows][n]`: what `InklingModel::keep_features` asked for.
-    features: Option<CudaSlice<f32>>,
-    final_h: CudaSlice<u16>,
-    head_logits: CudaSlice<f32>,
+    features: Option<Buf<f32>>,
+    final_h: Buf<u16>,
+    head_logits: Buf<f32>,
 }
 
 /// A run of consecutive positions of one sequence within a pass.
@@ -1221,26 +1338,38 @@ impl InklingPass {
         rows: usize,
         logit_rows: usize,
     ) -> Res<Self> {
-        Self::build(model, stream, rows, logit_rows, None)
+        Self::build(model, stream, rows, logit_rows, None, &mut Carve::Own)
     }
 
-    /// [`Self::with_logit_rows`], reading and writing the expert-sorted
-    /// scratch of `wider` instead of allocating its own.
+    /// Passes of each of `widths`, widest first, that run one at a time:
+    /// every buffer of each is carved from one [`Arena`] sized for the
+    /// widest, and the narrower read and write the widest's expert
+    /// scratch.
     ///
     /// That scratch — the gathered activations and the experts' outputs, a
     /// row a dispatch slot — is the bulk of a pass, and a dispatch has a
     /// padded tile for every expert a pair can reach, so a one-row pass
-    /// needs nine tiles of it and the twelve widths a server prebuilds held
-    /// more of it than a sequence's cache. Passes that never run at once
-    /// can share one: nothing in it outlives a layer application.
-    pub fn sharing_scratch(
+    /// needs nine tiles of it. Nothing in it outlives a layer application.
+    ///
+    /// What a pass writes — its hidden states, features and logits — is
+    /// overwritten by the next pass of the family to run, of whatever
+    /// width, so it must be read before then. A server's prefill does.
+    pub fn family(
         model: &Arc<InklingModel>,
         stream: &Arc<CudaStream>,
-        rows: usize,
+        widths: &[usize],
         logit_rows: usize,
-        wider: &InklingPass,
-    ) -> Res<Self> {
-        Self::build(model, stream, rows, logit_rows, Some(&wider.moe_scratch))
+    ) -> Res<Vec<Self>> {
+        family(stream, widths, |rows, carve, widest: Option<&Self>| {
+            Self::build(
+                model,
+                stream,
+                rows,
+                logit_rows,
+                widest.map(|w| &w.moe_scratch),
+                carve,
+            )
+        })
     }
 
     fn build(
@@ -1249,6 +1378,7 @@ impl InklingPass {
         rows: usize,
         logit_rows: usize,
         shared: Option<&Arc<std::sync::Mutex<MoeScratch>>>,
+        carve: &mut Carve<'_>,
     ) -> Res<Self> {
         let c = &model.config;
         // Several kernels take a block a row on a grid axis that ends at
@@ -1270,14 +1400,18 @@ impl InklingPass {
         let bank_states = ((k.loop_end - k.loop_start) / k.res_block) as usize;
         let dispatch = InkDispatch::new(stream, rows, topk, experts)?;
         let slots = dispatch.slots();
-        let f = |len: usize| Cuda::alloc_zeros::<f32>(stream, len.max(1));
-        let hf = |len: usize| Cuda::alloc_zeros::<u16>(stream, len.max(1));
+        let arena = carve.arena();
+        let carve = std::cell::RefCell::new(carve);
+        let f = |len: usize| carve.borrow_mut().take::<f32>(stream, len);
+        let hf = |len: usize| carve.borrow_mut().take::<u16>(stream, len);
+        let int = |len: usize| carve.borrow_mut().take::<i32>(stream, len);
         let taps = model.config.attention.kv_heads as usize * k.conv_taps as usize;
         Ok(Self {
             model: model.clone(),
+            _arena: arena,
             rows,
             profile: None,
-            d_tokens: Cuda::alloc_zeros::<i32>(stream, rows)?,
+            d_tokens: int(rows)?,
             host_embd: Vec::with_capacity(if model.embeds_on_host() { rows * n } else { 0 }),
             h: f(rows * n)?,
             input: f(rows * n)?,
@@ -1317,7 +1451,7 @@ impl InklingPass {
             x_ctrl: f(rows * n)?,
             x: f(rows * n)?,
             logits: f(rows * experts)?,
-            ids: Cuda::alloc_zeros::<i32>(stream, rows * topk)?,
+            ids: int(rows * topk)?,
             route_weights: f(rows * topk)?,
             route_log: None,
             moe_scratch: match shared {
@@ -1394,7 +1528,7 @@ impl InklingPass {
     /// The hidden states of the last pass the model was told to keep
     /// (`InklingModel::keep_features`), `[taps][rows][n]`.
     pub fn features(&self) -> Option<&CudaSlice<f32>> {
-        self.features.as_ref()
+        self.features.as_deref()
     }
 
     /// The logits [`Self::logits`] last computed, `[rows][vocab]`.
@@ -1588,8 +1722,10 @@ impl InklingPass {
             let norm = &layer.norms[j.min(layer.norms.len() - 1)];
             if let Some(lp) = looped {
                 let msg = unsafe { subslice(stream, &self.messages, j * plane, plane) };
-                let mut out =
-                    std::mem::replace(&mut self.controlled[j], Cuda::alloc_zeros(stream, 1)?);
+                let mut out = std::mem::replace(
+                    &mut self.controlled[j],
+                    Buf::Own(Cuda::alloc_zeros(stream, 1)?),
+                );
                 let r = self.control(stream, &lp.ctrl[j], &source, &msg, &mut out);
                 self.controlled[j] = out;
                 r?;
@@ -1955,8 +2091,9 @@ impl InklingPass {
         )?;
         if let Some(lp) = looped {
             let msg = unsafe { subslice(stream, &self.messages, 3 * plane, plane) };
-            let mix = std::mem::replace(&mut self.x_mix, Cuda::alloc_zeros(stream, 1)?);
-            let mut out = std::mem::replace(&mut self.x_ctrl, Cuda::alloc_zeros(stream, 1)?);
+            let mix = std::mem::replace(&mut self.x_mix, Buf::Own(Cuda::alloc_zeros(stream, 1)?));
+            let mut out =
+                std::mem::replace(&mut self.x_ctrl, Buf::Own(Cuda::alloc_zeros(stream, 1)?));
             let r = self.control(stream, &lp.ctrl[3], &mix, &msg, &mut out);
             self.x_mix = mix;
             self.x_ctrl = out;
@@ -2194,7 +2331,7 @@ impl InklingPass {
             Ok(())
         };
         for layer in 0..start {
-            model.keep_feature(stream, visit, &self.h, self.features.as_mut())?;
+            model.keep_feature(stream, visit, &self.h, self.features.as_deref_mut())?;
             visit += 1;
             self.layer(stream, segments, layer, layer, &mut live, false)?;
             emit(self, layer)?;
@@ -2229,7 +2366,7 @@ impl InklingPass {
                         .looped
                         .as_ref()
                         .ok_or_else(|| bad("a looped layer has no controllers"))?;
-                    model.keep_feature(stream, visit, &self.h, self.features.as_mut())?;
+                    model.keep_feature(stream, visit, &self.h, self.features.as_deref_mut())?;
                     visit += 1;
                     model.kernels.mix(
                         stream,
@@ -2246,7 +2383,7 @@ impl InklingPass {
                 }
             } else {
                 for layer in start..end {
-                    model.keep_feature(stream, visit, &self.h, self.features.as_mut())?;
+                    model.keep_feature(stream, visit, &self.h, self.features.as_deref_mut())?;
                     visit += 1;
                     self.layer(stream, segments, layer, layer, &mut live, false)?;
                     emit(self, layer)?;
@@ -2254,7 +2391,7 @@ impl InklingPass {
             }
         }
         for layer in end..layers {
-            model.keep_feature(stream, visit, &self.h, self.features.as_mut())?;
+            model.keep_feature(stream, visit, &self.h, self.features.as_deref_mut())?;
             visit += 1;
             self.layer(stream, segments, layer, layer, &mut live, false)?;
             emit(self, layer)?;
@@ -2283,7 +2420,12 @@ impl InklingPass {
             n,
             eps,
         )?;
-        model.keep_feature(stream, visit, &self.final_norm, self.features.as_mut())?;
+        model.keep_feature(
+            stream,
+            visit,
+            &self.final_norm,
+            self.features.as_deref_mut(),
+        )?;
         for seg in segments.iter_mut() {
             seg.state.position += seg.rows;
         }

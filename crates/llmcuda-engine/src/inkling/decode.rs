@@ -309,58 +309,60 @@ pub(crate) const MAX_DECODE_ROWS: usize = DG_MAX_ROWS;
 /// Scratch for decode steps of exactly `rows` sequences.
 pub struct InklingDecode {
     model: Arc<InklingModel>,
+    /// The memory its buffers are carved from, when they are.
+    _arena: Option<Arc<super::Arena>>,
     rows: usize,
     profile: Option<super::Profile>,
     route_log: Option<Vec<i32>>,
-    d_tokens: CudaSlice<i32>,
+    d_tokens: super::Buf<i32>,
     /// Host room for a step's embedding rows.
     host_embd: Vec<f32>,
-    d_pos: CudaSlice<i32>,
+    d_pos: super::Buf<i32>,
     /// `[slots][rows][6]` device addresses, rebuilt each step.
-    ptrs: CudaSlice<u64>,
+    ptrs: super::Buf<u64>,
     host_ptrs: Vec<u64>,
     /// The same table for the kernel that writes keys and values, with a
     /// q8_0 slot's cache entries naming the row's place in `k_stage` and
     /// `v_stage` instead: the rows are written there in binary16 and
     /// quantized into the cache from there.
-    ptrs_w: CudaSlice<u64>,
+    ptrs_w: super::Buf<u64>,
     host_ptrs_w: Vec<u64>,
-    k_stage: CudaSlice<u16>,
-    v_stage: CudaSlice<u16>,
+    k_stage: super::Buf<u16>,
+    v_stage: super::Buf<u16>,
     /// Each slot's ring rows this step, the same for every sequence in it.
     rings: Vec<Option<usize>>,
     /// Whether each slot's caches are q8_0 this step, likewise.
     q8: Vec<bool>,
     host_pos: Vec<i32>,
-    embedded: CudaSlice<f32>,
-    h: CudaSlice<f32>,
-    prelude: CudaSlice<f32>,
-    blocks: CudaSlice<f32>,
-    bank: CudaSlice<f32>,
-    messages: CudaSlice<f32>,
-    work: CudaSlice<f32>,
-    inputs_h: CudaSlice<u16>,
-    proj: CudaSlice<f32>,
-    gated_h: CudaSlice<u16>,
+    embedded: super::Buf<f32>,
+    h: super::Buf<f32>,
+    prelude: super::Buf<f32>,
+    blocks: super::Buf<f32>,
+    bank: super::Buf<f32>,
+    messages: super::Buf<f32>,
+    work: super::Buf<f32>,
+    inputs_h: super::Buf<u16>,
+    proj: super::Buf<f32>,
+    gated_h: super::Buf<u16>,
     /// Decode attention's partials, `[rows][heads][parts][dim + 2]`.
-    attn_part: CudaSlice<f32>,
-    o_raw: CudaSlice<f32>,
-    ffn_inp: CudaSlice<f32>,
-    x_work: CudaSlice<f32>,
-    inv: CudaSlice<f32>,
-    gate: CudaSlice<f32>,
-    route_logits: CudaSlice<f32>,
-    x_h: CudaSlice<u16>,
-    ids: CudaSlice<i32>,
-    route_weights: CudaSlice<f32>,
-    hidden_h: CudaSlice<u16>,
-    partial: CudaSlice<f32>,
-    x_mix: CudaSlice<f32>,
-    final_norm: CudaSlice<f32>,
+    attn_part: super::Buf<f32>,
+    o_raw: super::Buf<f32>,
+    ffn_inp: super::Buf<f32>,
+    x_work: super::Buf<f32>,
+    inv: super::Buf<f32>,
+    gate: super::Buf<f32>,
+    route_logits: super::Buf<f32>,
+    x_h: super::Buf<u16>,
+    ids: super::Buf<i32>,
+    route_weights: super::Buf<f32>,
+    hidden_h: super::Buf<u16>,
+    partial: super::Buf<f32>,
+    x_mix: super::Buf<f32>,
+    final_norm: super::Buf<f32>,
     /// `[taps][rows][n]`: what `InklingModel::keep_features` asked for.
-    features: Option<CudaSlice<f32>>,
-    final_h: CudaSlice<u16>,
-    head_logits: CudaSlice<f32>,
+    features: Option<super::Buf<f32>>,
+    final_h: super::Buf<u16>,
+    head_logits: super::Buf<f32>,
     /// Present on a step built for windows ([`Self::with_windows`]).
     windows: Option<Windows>,
 }
@@ -369,12 +371,12 @@ pub struct InklingDecode {
 struct Windows {
     /// `[rows]`: rows before each that are the same sequence's.
     host_offsets: Vec<i32>,
-    offsets: CudaSlice<i32>,
+    offsets: super::Buf<i32>,
     /// Every slot's saved convolution inputs, `[slots][rows][width]`.
-    save: CudaSlice<f32>,
+    save: super::Buf<f32>,
     width: usize,
     host_keep: Vec<i32>,
-    keep: CudaSlice<i32>,
+    keep: super::Buf<i32>,
     /// Rows of each sequence in the step in flight; empty when none is.
     lens: Vec<usize>,
 }
@@ -382,7 +384,7 @@ struct Windows {
 impl InklingDecode {
     /// Allocate for steps of exactly `rows` sequences.
     pub fn new(model: &Arc<InklingModel>, stream: &Arc<CudaStream>, rows: usize) -> Res<Self> {
-        Self::build(model, stream, rows, false)
+        Self::build(model, stream, rows, false, &mut super::Carve::Own)
     }
 
     /// Allocate for steps of exactly `rows` rows that may be several
@@ -392,7 +394,28 @@ impl InklingDecode {
         stream: &Arc<CudaStream>,
         rows: usize,
     ) -> Res<Self> {
-        Self::build(model, stream, rows, true)
+        Self::build(model, stream, rows, true, &mut super::Carve::Own)
+    }
+
+    /// Steps of every width from `widest` down to one, `[widest - w]` the
+    /// one of `w` rows, that run one at a time: every buffer of each is
+    /// carved from one [`super::Arena`] sized for the widest. `windows` as
+    /// [`Self::with_windows`].
+    ///
+    /// What a step writes — its logits and features, and with windows the
+    /// convolution inputs [`Self::commit`] reads — is overwritten by the
+    /// next step of the family to run, of whatever width, so it must be
+    /// read, and a windowed step committed, before then. A server does.
+    pub fn family(
+        model: &Arc<InklingModel>,
+        stream: &Arc<CudaStream>,
+        widest: usize,
+        windows: bool,
+    ) -> Res<Vec<Self>> {
+        let widths: Vec<usize> = (1..=widest).rev().collect();
+        super::family(stream, &widths, |rows, carve, _: Option<&Self>| {
+            Self::build(model, stream, rows, windows, carve)
+        })
     }
 
     fn build(
@@ -400,6 +423,7 @@ impl InklingDecode {
         stream: &Arc<CudaStream>,
         rows: usize,
         windows: bool,
+        carve: &mut super::Carve<'_>,
     ) -> Res<Self> {
         if rows == 0 || rows > DG_MAX_ROWS {
             return Err(bad(format!("a decode step takes 1..={DG_MAX_ROWS} rows")));
@@ -422,22 +446,27 @@ impl InklingDecode {
             .max()
             .unwrap_or(0);
         let slots = model.slots();
-        let f = |len: usize| Cuda::alloc_zeros::<f32>(stream, len.max(1));
-        let hf = |len: usize| Cuda::alloc_zeros::<u16>(stream, len.max(1));
+        let arena = carve.arena();
+        let carve = std::cell::RefCell::new(carve);
+        let f = |len: usize| carve.borrow_mut().take::<f32>(stream, len);
+        let hf = |len: usize| carve.borrow_mut().take::<u16>(stream, len);
+        let int = |len: usize| carve.borrow_mut().take::<i32>(stream, len);
+        let ptr = |len: usize| carve.borrow_mut().take::<u64>(stream, len);
         Ok(Self {
             model: model.clone(),
+            _arena: arena,
             rows,
             profile: None,
             route_log: None,
-            d_tokens: Cuda::alloc_zeros::<i32>(stream, rows)?,
+            d_tokens: int(rows)?,
             host_embd: Vec::with_capacity(if model.embeds_on_host() { rows * n } else { 0 }),
-            d_pos: Cuda::alloc_zeros::<i32>(stream, rows)?,
-            ptrs: Cuda::alloc_zeros::<u64>(stream, slots * rows * DEC_ROW_POINTERS)?,
+            d_pos: int(rows)?,
+            ptrs: ptr(slots * rows * DEC_ROW_POINTERS)?,
             host_ptrs: vec![0; slots * rows * DEC_ROW_POINTERS],
-            ptrs_w: Cuda::alloc_zeros::<u64>(stream, slots * rows * DEC_ROW_POINTERS)?,
+            ptrs_w: ptr(slots * rows * DEC_ROW_POINTERS)?,
             host_ptrs_w: vec![0; slots * rows * DEC_ROW_POINTERS],
-            k_stage: Cuda::alloc_zeros::<u16>(stream, rows * model.kv_width())?,
-            v_stage: Cuda::alloc_zeros::<u16>(stream, rows * model.kv_width())?,
+            k_stage: hf(rows * model.kv_width())?,
+            v_stage: hf(rows * model.kv_width())?,
             rings: vec![None; slots],
             q8: vec![false; slots],
             host_pos: vec![0; rows],
@@ -459,7 +488,7 @@ impl InklingDecode {
             gate: f(rows * 3 * k.gate_rank as usize)?,
             route_logits: f(rows * moe.num_experts as usize)?,
             x_h: hf(rows * n)?,
-            ids: Cuda::alloc_zeros::<i32>(stream, rows * topk)?,
+            ids: int(rows * topk)?,
             route_weights: f(rows * topk)?,
             hidden_h: hf(rows * topk * ff)?,
             partial: f(rows * topk * n)?,
@@ -475,11 +504,11 @@ impl InklingDecode {
                 let width = 2 * (model.kv_width() + n);
                 Some(Windows {
                     host_offsets: vec![0; rows],
-                    offsets: Cuda::alloc_zeros::<i32>(stream, rows)?,
+                    offsets: int(rows)?,
                     save: f(slots * rows * width)?,
                     width,
                     host_keep: vec![0; rows],
-                    keep: Cuda::alloc_zeros::<i32>(stream, rows)?,
+                    keep: int(rows)?,
                     lens: Vec::with_capacity(rows),
                 })
             } else {
@@ -531,7 +560,7 @@ impl InklingDecode {
     /// (`InklingModel::keep_features`), `[taps][rows][n]`, a row a step
     /// row.
     pub fn features(&self) -> Option<&CudaSlice<f32>> {
-        self.features.as_ref()
+        self.features.as_deref()
     }
 
     /// The logits [`Self::logits`] last computed, `[rows][vocab]`.
@@ -1107,14 +1136,14 @@ impl InklingDecode {
         let mut live = 0usize;
         let mut visit = 0usize;
         for layer in 0..start {
-            model.keep_feature(stream, visit, &self.h, self.features.as_mut())?;
+            model.keep_feature(stream, visit, &self.h, self.features.as_deref_mut())?;
             visit += 1;
             self.layer(stream, layer, layer, &mut live, None)?;
         }
         Cuda::copy_all(stream, &self.h, &mut self.prelude)?;
         let prelude_live = live;
         for layer in start..end {
-            model.keep_feature(stream, visit, &self.h, self.features.as_mut())?;
+            model.keep_feature(stream, visit, &self.h, self.features.as_deref_mut())?;
             visit += 1;
             self.layer(stream, layer, layer, &mut live, None)?;
         }
@@ -1152,13 +1181,13 @@ impl InklingDecode {
             self.mark(stream, "loop messages")?;
             for layer in start..end {
                 let slot = layers + (pass - 1) * (end - start) + (layer - start);
-                model.keep_feature(stream, visit, &self.h, self.features.as_mut())?;
+                model.keep_feature(stream, visit, &self.h, self.features.as_deref_mut())?;
                 visit += 1;
                 self.layer(stream, slot, layer, &mut live, Some(layer - start))?;
             }
         }
         for layer in end..layers {
-            model.keep_feature(stream, visit, &self.h, self.features.as_mut())?;
+            model.keep_feature(stream, visit, &self.h, self.features.as_deref_mut())?;
             visit += 1;
             self.layer(stream, layer, layer, &mut live, None)?;
         }
@@ -1186,7 +1215,12 @@ impl InklingDecode {
             n,
             eps,
         )?;
-        model.keep_feature(stream, visit, &self.final_norm, self.features.as_mut())?;
+        model.keep_feature(
+            stream,
+            visit,
+            &self.final_norm,
+            self.features.as_deref_mut(),
+        )?;
         self.mark(stream, "output mix and norm")?;
         Ok(())
     }

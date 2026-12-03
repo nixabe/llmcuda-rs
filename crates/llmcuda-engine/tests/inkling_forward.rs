@@ -638,3 +638,104 @@ fn a_step_of_windows_is_the_same_bits_as_a_step_a_token() {
         "windows of 4, 4 after keeping 2, and 1 beside 3: every row bit-identical to a step a token"
     );
 }
+
+/// Passes and steps built as a family share one arena, so a member starts
+/// from whatever the last one to run left there. Run interleaved, widths
+/// dirtying each other's memory between a sequence's pieces, they must be
+/// the bits of passes and steps with buffers of their own.
+#[test]
+fn a_family_sharing_one_arena_is_the_same_bits_as_buffers_of_their_own() {
+    let Some(file) = inkling_common::model() else {
+        return;
+    };
+    if !driver_available() {
+        println!("SKIPPED: no CUDA driver present");
+        return;
+    }
+    let ctx = Cuda::open(0).expect("device 0");
+    let stream = Cuda::default_stream(&ctx);
+    let model = Arc::new(load_model(&ctx, &stream, &file));
+    let n = model.config().hidden_size as usize;
+    let vocab = model.config().vocab_size as u64;
+    let mut seed = 0x0fed_cba9_8765_4321u64;
+    let tokens: Vec<i32> = (0..24)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % vocab) as i32
+        })
+        .collect();
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+
+    // Prefill: 8 + 2 + 1 + 1 rows, against the same cuts of a family of
+    // [8, 4, 2, 1] with another sequence's 4 and 8 between.
+    let want = last_hidden(&stream, &model, &tokens[..12], &[8, 2, 1, 1]);
+    let mut family = InklingPass::family(&model, &stream, &[8, 4, 2, 1], 1).expect("family");
+    let mut a = InklingState::new(&stream, &model, 64).expect("state");
+    let mut b = InklingState::new(&stream, &model, 64).expect("state");
+    let mut run = |member: usize, state: &mut InklingState, from: usize, rows: usize| {
+        family[member]
+            .run(
+                &stream,
+                &mut [Segment { state, rows }],
+                &tokens[from..from + rows],
+                None,
+            )
+            .expect("the pass runs");
+        Cuda::download(&stream, family[member].hidden()).expect("read back")
+    };
+    run(0, &mut a, 0, 8);
+    run(1, &mut b, 12, 4);
+    run(2, &mut a, 8, 2);
+    run(0, &mut b, 16, 8);
+    run(3, &mut a, 10, 1);
+    let got = run(3, &mut a, 11, 1);
+    assert_eq!(
+        bits(&got[..n]),
+        bits(&want),
+        "prefill, interleaved in an arena"
+    );
+
+    // Decode: a step a token on its own buffers, against the family's
+    // one-row step with windows of three and two between.
+    let state = || InklingState::bounded(&stream, &model, 64, 8).expect("state");
+    let mut alone = state();
+    let mut one = InklingDecode::new(&model, &stream, 1).expect("decode");
+    let want: Vec<Vec<f32>> = tokens[..6]
+        .iter()
+        .map(|t| {
+            one.step(&stream, &mut [&mut alone], &[*t]).expect("step");
+            Cuda::download(&stream, one.hidden()).expect("read back")
+        })
+        .collect();
+    let mut steps = InklingDecode::family(&model, &stream, 4, true).expect("family");
+    assert_eq!(steps.len(), 4);
+    let (mut a, mut c) = (state(), state());
+    for (position, token) in tokens[..6].iter().enumerate() {
+        steps[3]
+            .step(&stream, &mut [&mut a], &[*token])
+            .expect("step");
+        let got = Cuda::download(&stream, steps[3].hidden()).expect("read back");
+        assert_eq!(
+            bits(&got),
+            bits(&want[position]),
+            "decode position {position}, interleaved in an arena"
+        );
+        // Another sequence's window between, kept in part.
+        let width = 3 - position % 2;
+        let from = 12 + position;
+        steps[4 - width]
+            .step_windows(
+                &stream,
+                &mut [&mut c],
+                &[width],
+                &tokens[from..from + width],
+            )
+            .expect("window");
+        steps[4 - width]
+            .commit(&stream, &mut [&mut c], &[1])
+            .expect("commit");
+    }
+    println!("prefill and decode families: every row bit-identical to buffers of their own");
+}

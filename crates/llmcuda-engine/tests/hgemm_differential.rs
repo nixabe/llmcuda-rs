@@ -19,6 +19,8 @@
 //!
 //! SKIPS — reporting that it skipped — without a driver or a supported device.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, CudaStream};
@@ -36,7 +38,7 @@ fn device() -> Option<Arc<CudaContext>> {
         println!("SKIPPED: no CUDA driver present");
         return None;
     }
-    let ctx = match CudaContext::new(0) {
+    let ctx = match Cuda::open(0) {
         Ok(c) => c,
         Err(e) => {
             println!("SKIPPED: could not create a context on device 0: {e}");
@@ -148,20 +150,19 @@ fn run_case(
     let mut rng = Xorshift64Star::new(seed ^ 0x5eed);
     let x = rng.vec_f32(tokens * k, -3.0, 3.0);
     let prior: Vec<f32> = rng.vec_f32(tokens * ldo, -1.0, 1.0);
-    let xd = stream.clone_htod(&x).unwrap();
-    let mut xh = stream.alloc_zeros::<u16>(tokens * k).unwrap();
+    let xd = Cuda::upload(stream, &x).unwrap();
+    let mut xh = Cuda::alloc_zeros::<u16>(stream, tokens * k).unwrap();
     hg.to_half(stream, &xd, &mut xh, tokens * k).unwrap();
-    let mut out = stream.clone_htod(&prior).unwrap();
-    let mut workspace = stream
-        .alloc_zeros::<f32>((plan.splits * tokens * rows).max(1))
-        .unwrap();
+    let mut out = Cuda::upload(stream, &prior).unwrap();
+    let mut workspace =
+        Cuda::alloc_zeros::<f32>(stream, (plan.splits * tokens * rows).max(1)).unwrap();
 
     let deq = match format {
         Format::Q8_0 => {
             let (bytes, deq) = q8_0_weights(rows, k, seed);
-            let src = stream.clone_htod(&bytes).unwrap();
-            let mut wq = stream.alloc_zeros::<i8>(rows * k).unwrap();
-            let mut ws = stream.alloc_zeros::<u16>(rows * k / 32).unwrap();
+            let src = Cuda::upload(stream, &bytes).unwrap();
+            let mut wq = Cuda::alloc_zeros::<i8>(stream, rows * k).unwrap();
+            let mut ws = Cuda::alloc_zeros::<u16>(stream, rows * k / 32).unwrap();
             mma.repack_q8_0_half(stream, &src, &mut wq, &mut ws, rows * k)
                 .unwrap();
             let w = HalfWeight::Q8_0 {
@@ -195,7 +196,7 @@ fn run_case(
                 .iter()
                 .map(|&v| round_through_f16(v * scale) / scale)
                 .collect();
-            let dev = stream.clone_htod(&bytes).unwrap();
+            let dev = Cuda::upload(stream, &bytes).unwrap();
             let w = HalfWeight::Bf16 {
                 bytes: &dev,
                 exponent,
@@ -221,7 +222,7 @@ fn run_case(
             // multiplies the fp32 sum.
             let (bytes, vals) = nvfp4_weights(rows, k, seed);
             assert!(vals.iter().all(|v| round_through_f16(*v) == *v));
-            let dev = stream.clone_htod(&bytes).unwrap();
+            let dev = Cuda::upload(stream, &bytes).unwrap();
             let w = HalfWeight::Nvfp4 {
                 bytes: &dev,
                 scale: NVFP4_SCALE,
@@ -244,7 +245,7 @@ fn run_case(
             vals.iter().map(|v| v * NVFP4_SCALE).collect()
         }
     };
-    let got = stream.clone_dtoh(&out).unwrap();
+    let got = Cuda::download(stream, &out).unwrap();
 
     let mut want = prior.clone();
     let mut magnitude = 0.0f64;
@@ -303,7 +304,7 @@ fn run_case(
 #[test]
 fn half_gemm_matches_its_rounding_contract() {
     let Some(ctx) = device() else { return };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let mma = MmaKernels::new(&ctx).expect("int8 kernels compile");
     let hg = HgemmKernels::new(&ctx).expect("fp16 GEMM kernels compile");
     let shapes = [
@@ -352,7 +353,7 @@ fn half_gemm_matches_its_rounding_contract() {
 #[test]
 fn grouped_gemm_contracts_each_tile_with_its_owner() {
     let Some(ctx) = device() else { return };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let mma = MmaKernels::new(&ctx).expect("int8 kernels compile");
     let hg = HgemmKernels::new(&ctx).expect("fp16 GEMM kernels compile");
     let (stack, rows, k) = (5usize, 130usize, 192usize);
@@ -360,12 +361,12 @@ fn grouped_gemm_contracts_each_tile_with_its_owner() {
     let tiles = owners.len();
     let tokens = tiles * 128;
     let factors: Vec<f32> = (0..stack).map(|e| 0.25 + e as f32 * 0.31).collect();
-    let d_owners = stream.clone_htod(&owners).unwrap();
-    let d_factors = stream.clone_htod(&factors).unwrap();
+    let d_owners = Cuda::upload(&stream, &owners).unwrap();
+    let d_factors = Cuda::upload(&stream, &factors).unwrap();
     let mut rng = Xorshift64Star::new(0xface);
     let x = rng.vec_f32(tokens * k, -3.0, 3.0);
-    let xd = stream.clone_htod(&x).unwrap();
-    let mut xh = stream.alloc_zeros::<u16>(tokens * k).unwrap();
+    let xd = Cuda::upload(&stream, &x).unwrap();
+    let mut xh = Cuda::alloc_zeros::<u16>(&stream, tokens * k).unwrap();
     hg.to_half(&stream, &xd, &mut xh, tokens * k).unwrap();
     for (name, format) in [
         ("q8_0", Format::Q8_0),
@@ -374,15 +375,15 @@ fn grouped_gemm_contracts_each_tile_with_its_owner() {
     ] {
         for wide in [false, true] {
             let prior = rng.vec_f32(tokens * rows, -1.0, 1.0);
-            let mut out = stream.clone_htod(&prior).unwrap();
+            let mut out = Cuda::upload(&stream, &prior).unwrap();
             // What each output is compared with: the staged weight, and the
             // factor the launch applies on top.
             let (deq, scaled) = match format {
                 Format::Q8_0 => {
                     let (bytes, deq) = q8_0_weights(stack * rows, k, 91);
-                    let src = stream.clone_htod(&bytes).unwrap();
-                    let mut wq = stream.alloc_zeros::<i8>(stack * rows * k).unwrap();
-                    let mut ws = stream.alloc_zeros::<u16>(stack * rows * k / 32).unwrap();
+                    let src = Cuda::upload(&stream, &bytes).unwrap();
+                    let mut wq = Cuda::alloc_zeros::<i8>(&stream, stack * rows * k).unwrap();
+                    let mut ws = Cuda::alloc_zeros::<u16>(&stream, stack * rows * k / 32).unwrap();
                     mma.repack_q8_0_half(&stream, &src, &mut wq, &mut ws, stack * rows * k)
                         .unwrap();
                     let w = HalfWeight::Q8_0 {
@@ -399,7 +400,7 @@ fn grouped_gemm_contracts_each_tile_with_its_owner() {
                     let (bytes, vals) = bf16_weights(stack * rows, k, 92);
                     let exponent = bf16_half_exponent(&bytes);
                     let scale = 2f32.powi(exponent);
-                    let dev = stream.clone_htod(&bytes).unwrap();
+                    let dev = Cuda::upload(&stream, &bytes).unwrap();
                     let w = HalfWeight::Bf16 {
                         bytes: &dev,
                         exponent,
@@ -416,7 +417,7 @@ fn grouped_gemm_contracts_each_tile_with_its_owner() {
                 }
                 Format::Nvfp4 => {
                     let (bytes, vals) = nvfp4_weights(stack * rows, k, 93);
-                    let dev = stream.clone_htod(&bytes).unwrap();
+                    let dev = Cuda::upload(&stream, &bytes).unwrap();
                     let w = HalfWeight::Nvfp4 {
                         bytes: &dev,
                         scale: 1.0,
@@ -443,8 +444,8 @@ fn grouped_gemm_contracts_each_tile_with_its_owner() {
                     let per = rows * k / 64 * 36;
                     let seed = rng.vec_f32(tokens * rows, -1.0, 1.0);
                     let run = |bytes: &[u8], partner: usize| {
-                        let dev = stream.clone_htod(bytes).unwrap();
-                        let mut out = stream.clone_htod(&seed).unwrap();
+                        let dev = Cuda::upload(&stream, bytes).unwrap();
+                        let mut out = Cuda::upload(&stream, &seed).unwrap();
                         hg.gemm_grouped(
                             &stream,
                             HalfWeight::Nvfp4 {
@@ -462,7 +463,7 @@ fn grouped_gemm_contracts_each_tile_with_its_owner() {
                             wide,
                         )
                         .unwrap();
-                        stream.clone_dtoh(&out).unwrap()
+                        Cuda::download(&stream, &out).unwrap()
                     };
                     let stored = run(&bytes, 0);
                     assert!(stored.iter().zip(&seed).any(|(a, b)| a != b));
@@ -484,7 +485,7 @@ fn grouped_gemm_contracts_each_tile_with_its_owner() {
                     (vals, true)
                 }
             };
-            let got = stream.clone_dtoh(&out).unwrap();
+            let got = Cuda::download(&stream, &out).unwrap();
             let mut worst = 0.0f64;
             let mut bound = 0.0f64;
             for (tile, &owner) in owners.iter().enumerate() {
@@ -541,14 +542,14 @@ fn situ(gate: f64, up: f64, beta: f64, lb: f64) -> f64 {
 fn decode_gemm_matches_its_rounding_contract() {
     use llmcuda_cuda::kernels::inkling::DecodeGemm;
     let Some(ctx) = device() else { return };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let mma = MmaKernels::new(&ctx).expect("int8 kernels compile");
     let hg = HgemmKernels::new(&ctx).expect("fp16 GEMM kernels compile");
     let dg = DecodeGemm::new(&ctx).expect("decode GEMM compiles");
     let mut rng = Xorshift64Star::new(0xdec0de);
     let half = |x: &[f32]| {
-        let d = stream.clone_htod(x).unwrap();
-        let mut h = stream.alloc_zeros::<u16>(x.len()).unwrap();
+        let d = Cuda::upload(&stream, x).unwrap();
+        let mut h = Cuda::alloc_zeros::<u16>(&stream, x.len()).unwrap();
         hg.to_half(&stream, &d, &mut h, x.len()).unwrap();
         h
     };
@@ -569,9 +570,9 @@ fn decode_gemm_matches_its_rounding_contract() {
         match format {
             Format::Q8_0 => {
                 let (bytes, deq) = q8_0_weights(n, k, seed);
-                let src = stream.clone_htod(&bytes).unwrap();
-                let mut wq = stream.alloc_zeros::<i8>(n * k).unwrap();
-                let mut ws = stream.alloc_zeros::<u16>(n * k / 32).unwrap();
+                let src = Cuda::upload(&stream, &bytes).unwrap();
+                let mut wq = Cuda::alloc_zeros::<i8>(&stream, n * k).unwrap();
+                let mut ws = Cuda::alloc_zeros::<u16>(&stream, n * k / 32).unwrap();
                 mma.repack_q8_0_half(&stream, &src, &mut wq, &mut ws, n * k)
                     .unwrap();
                 Staged {
@@ -588,7 +589,7 @@ fn decode_gemm_matches_its_rounding_contract() {
                 let scale = 2f32.powi(exponent);
                 Staged {
                     q: None,
-                    bytes: Some(stream.clone_htod(&bytes).unwrap()),
+                    bytes: Some(Cuda::upload(&stream, &bytes).unwrap()),
                     exponent,
                     partner: 0,
                     deq: vals
@@ -601,7 +602,7 @@ fn decode_gemm_matches_its_rounding_contract() {
                 let (bytes, vals) = nvfp4_weights(n, k, seed);
                 Staged {
                     q: None,
-                    bytes: Some(stream.clone_htod(&bytes).unwrap()),
+                    bytes: Some(Cuda::upload(&stream, &bytes).unwrap()),
                     exponent: 0,
                     deq: vals,
                     partner: 0,
@@ -641,7 +642,7 @@ fn decode_gemm_matches_its_rounding_contract() {
             let x = rng.vec_f32(3 * plane_rows * k, -3.0, 3.0);
             let xh = half(&x);
             let prior = rng.vec_f32(tokens * ldo, -1.0, 1.0);
-            let mut out = stream.clone_htod(&prior).unwrap();
+            let mut out = Cuda::upload(&stream, &prior).unwrap();
             dg.dense(
                 &stream,
                 operand(&format, &w),
@@ -656,7 +657,7 @@ fn decode_gemm_matches_its_rounding_contract() {
                 64,
             )
             .unwrap();
-            let got = stream.clone_dtoh(&out).unwrap();
+            let got = Cuda::download(&stream, &out).unwrap();
             let (mut worst, mut bound) = (0.0f64, 0.0f64);
             for t in 0..tokens {
                 for r in 0..ldo {
@@ -688,9 +689,9 @@ fn decode_gemm_matches_its_rounding_contract() {
     let factors: Vec<f32> = (0..stack).map(|e| 0.2 + e as f32 * 0.17).collect();
     let pair_w: Vec<f32> = (0..pairs).map(|p| 0.5 + p as f32 * 0.4).collect();
     let (d_ids, d_factors, d_pair_w) = (
-        stream.clone_htod(&ids).unwrap(),
-        stream.clone_htod(&factors).unwrap(),
-        stream.clone_htod(&pair_w).unwrap(),
+        Cuda::upload(&stream, &ids).unwrap(),
+        Cuda::upload(&stream, &factors).unwrap(),
+        Cuda::upload(&stream, &pair_w).unwrap(),
     );
     let (beta, lb) = (4.0f32, 25.0f32);
     for (name, format) in [
@@ -706,13 +707,13 @@ fn decode_gemm_matches_its_rounding_contract() {
         if nv {
             for (staged, rows, k, partner) in [(&mut gate_up, 2 * ff, n, ff), (&mut down, n, ff, 8)]
             {
-                let stored = stream.clone_dtoh(staged.bytes.as_ref().unwrap()).unwrap();
+                let stored = Cuda::download(&stream, staged.bytes.as_ref().unwrap()).unwrap();
                 let per = rows * k / 64 * 36;
                 let mut packed = vec![0u8; stored.len()];
                 for (src, dst) in stored.chunks_exact(per).zip(packed.chunks_exact_mut(per)) {
                     nv4_tile_major(src, dst, rows, k, partner);
                 }
-                staged.bytes = Some(stream.clone_htod(&packed).unwrap());
+                staged.bytes = Some(Cuda::upload(&stream, &packed).unwrap());
                 staged.partner = partner;
             }
         }
@@ -720,7 +721,7 @@ fn decode_gemm_matches_its_rounding_contract() {
         // Small activations keep the gates off SiTU's flat ends.
         let x = rng.vec_f32(tokens * n, -0.3, 0.3);
         let xh = half(&if nv { byte_order(&x) } else { x.clone() });
-        let mut hidden = stream.alloc_zeros::<u16>(pairs * ff).unwrap();
+        let mut hidden = Cuda::alloc_zeros::<u16>(&stream, pairs * ff).unwrap();
         dg.gate_up(
             &stream,
             operand(&format, &gate_up),
@@ -738,8 +739,7 @@ fn decode_gemm_matches_its_rounding_contract() {
             lb,
         )
         .unwrap();
-        let got: Vec<f32> = stream
-            .clone_dtoh(&hidden)
+        let got: Vec<f32> = Cuda::download(&stream, &hidden)
             .unwrap()
             .iter()
             .map(|h| half::f16::from_bits(*h).to_f32())
@@ -779,7 +779,7 @@ fn decode_gemm_matches_its_rounding_contract() {
         } else {
             want_hidden.clone()
         });
-        let mut out = stream.alloc_zeros::<f32>(pairs * n).unwrap();
+        let mut out = Cuda::alloc_zeros::<f32>(&stream, pairs * n).unwrap();
         dg.down(
             &stream,
             operand(&format, &down),
@@ -794,7 +794,7 @@ fn decode_gemm_matches_its_rounding_contract() {
             pairs,
         )
         .unwrap();
-        let got = stream.clone_dtoh(&out).unwrap();
+        let got = Cuda::download(&stream, &out).unwrap();
         let (mut worst, mut bound) = (0.0f64, 0.0f64);
         for (pair, &e) in ids.iter().enumerate() {
             let e = e as usize;
@@ -863,7 +863,7 @@ fn the_bf16_exponent_keeps_the_max_under_fp16s_top_binade() {
 #[test]
 fn the_library_path_meets_the_same_rounding_contract() {
     let Some(ctx) = device() else { return };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let mma = MmaKernels::new(&ctx).expect("int8 kernels compile");
     for chunk in [0usize, 100] {
         let mut hg = HgemmKernels::new(&ctx).expect("fp16 GEMM kernels compile");
@@ -880,25 +880,25 @@ fn the_library_path_meets_the_same_rounding_contract() {
             let seed = 900 + case as u64;
             let mut rng = Xorshift64Star::new(seed ^ 0x5eed);
             let x = rng.vec_f32(tokens * k, -3.0, 3.0);
-            let xd = stream.clone_htod(&x).unwrap();
-            let mut xh = stream.alloc_zeros::<u16>(tokens * k).unwrap();
+            let xd = Cuda::upload(&stream, &x).unwrap();
+            let mut xh = Cuda::alloc_zeros::<u16>(&stream, tokens * k).unwrap();
             hg.to_half(&stream, &xd, &mut xh, tokens * k).unwrap();
             let (bytes, deq) = q8_0_weights(rows, k, seed);
-            let src = stream.clone_htod(&bytes).unwrap();
-            let mut wq = stream.alloc_zeros::<i8>(rows * k).unwrap();
-            let mut ws = stream.alloc_zeros::<u16>(rows * k / 32).unwrap();
+            let src = Cuda::upload(&stream, &bytes).unwrap();
+            let mut wq = Cuda::alloc_zeros::<i8>(&stream, rows * k).unwrap();
+            let mut ws = Cuda::alloc_zeros::<u16>(&stream, rows * k / 32).unwrap();
             mma.repack_q8_0_half(&stream, &src, &mut wq, &mut ws, rows * k)
                 .unwrap();
             let w = HalfWeight::Q8_0 {
                 q: &wq,
                 scales: &ws,
             };
-            let mut out = stream.alloc_zeros::<f32>(tokens * rows).unwrap();
+            let mut out = Cuda::alloc_zeros::<f32>(&stream, tokens * rows).unwrap();
             hg.gemm(
                 &stream, w, &xh, &mut out, None, tokens, rows, k, rows, false,
             )
             .unwrap();
-            let got = stream.clone_dtoh(&out).unwrap();
+            let got = Cuda::download(&stream, &out).unwrap();
             expected_bytes += rows * k * 2;
             assert_eq!(
                 hg.library_resident_bytes(),
@@ -931,10 +931,10 @@ fn the_library_path_meets_the_same_rounding_contract() {
 
             // The accumulate form is not the library's; it must still run,
             // through the engine's kernel, and add to what is there.
-            let mut acc = stream.clone_htod(&got).unwrap();
+            let mut acc = Cuda::upload(&stream, &got).unwrap();
             hg.gemm(&stream, w, &xh, &mut acc, None, tokens, rows, k, rows, true)
                 .unwrap();
-            let doubled = stream.clone_dtoh(&acc).unwrap();
+            let doubled = Cuda::download(&stream, &acc).unwrap();
             for (d, g) in doubled.iter().zip(&got) {
                 assert!(
                     (f64::from(*d) - 2.0 * f64::from(*g)).abs() <= 2.0 * bound,

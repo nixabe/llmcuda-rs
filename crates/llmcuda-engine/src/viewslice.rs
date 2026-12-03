@@ -35,7 +35,9 @@
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
 
-use cudarc::driver::{CudaSlice, CudaStream, DevicePtr};
+use cudarc::driver::{CudaSlice, CudaStream};
+use llmcuda_backend::{Backend, Element};
+use llmcuda_cuda::Cuda;
 
 /// A view of `[offset, offset + len)` elements of `base`, usable anywhere a
 /// kernel wrapper wants `&CudaSlice<T>` or `&mut CudaSlice<T>`.
@@ -47,7 +49,7 @@ use cudarc::driver::{CudaSlice, CudaStream, DevicePtr};
 ///
 /// `offset + len` must be at most `base.len()`, and the view must not outlive
 /// `base`.
-pub(crate) unsafe fn subslice<T>(
+pub(crate) unsafe fn subslice<T: Element>(
     stream: &Arc<CudaStream>,
     base: &CudaSlice<T>,
     offset: usize,
@@ -59,12 +61,11 @@ pub(crate) unsafe fn subslice<T>(
         offset + len,
         base.len(),
     );
-    let (ptr, _sync) = base.device_ptr(stream);
-    let byte_offset = (offset * size_of::<T>()) as u64;
-    // SAFETY: the caller guarantees `offset + len <= base.len()`, so
-    // `[ptr + byte_offset, ptr + byte_offset + len * size_of::<T>())` is
-    // inside `base`'s own allocation. The result is immediately sealed in a
+    let at = Cuda::address(base, stream).element::<T>(offset);
+    // SAFETY: the caller guarantees `offset + len <= base.len()`, so the
+    // `len` elements at `at` are inside `base`'s own allocation, and that
+    // the view does not outlive `base`. The handle comes back sealed in a
     // `ManuallyDrop`, so dropping it never asks the driver to free a pointer
     // into the middle of (or the whole of) `base`'s allocation.
-    ManuallyDrop::new(unsafe { stream.upgrade_device_ptr::<T>(ptr + byte_offset, len) })
+    unsafe { Cuda::borrow_address::<T>(stream, at, len) }
 }

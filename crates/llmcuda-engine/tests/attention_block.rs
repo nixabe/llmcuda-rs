@@ -70,6 +70,8 @@
 #[path = "golden.rs"]
 mod golden;
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -368,7 +370,7 @@ fn setup() -> Option<(Arc<CudaContext>, GgufFile, golden::Golden)> {
         println!("SKIPPED: no CUDA driver present");
         return None;
     }
-    let ctx = match CudaContext::new(0) {
+    let ctx = match Cuda::open(0) {
         Ok(c) => c,
         Err(e) => {
             println!("SKIPPED: could not create a context on device 0: {e}");
@@ -896,8 +898,8 @@ fn host_chain(
 }
 
 fn read(stream: &Arc<CudaStream>, buf: &CudaSlice<f32>) -> Vec<f32> {
-    let v = stream.clone_dtoh(buf).expect("device read-back");
-    stream.synchronize().expect("sync");
+    let v = Cuda::download(stream, buf).expect("device read-back");
+    Cuda::synchronize(stream).expect("sync");
     v
 }
 
@@ -915,7 +917,7 @@ fn the_gated_attention_block_reproduces_every_captured_intermediate_of_blocks_3_
     let q_dim = q_heads * head_dim;
     let kv_dim = kv_heads * head_dim;
     let tokens = g.n_tokens();
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
 
     // ---- 0. The two hyperparameters that are in the file and not in
     //         ModelConfig, and the IMRoPE reduction. -----------------------
@@ -1033,18 +1035,14 @@ fn the_gated_attention_block_reproduces_every_captured_intermediate_of_blocks_3_
             AttnScratch::new(&stream, &config, tokens).expect("attention scratch allocates");
         assert_eq!(scratch.tokens(), tokens);
 
-        let d_in = stream
-            .clone_htod(block_in.as_slice())
-            .expect("upload input");
-        let mut d_out = stream
-            .alloc_zeros::<f32>(tokens * hidden)
-            .expect("alloc output");
+        let d_in = Cuda::upload(&stream, block_in.as_slice()).expect("upload input");
+        let mut d_out = Cuda::alloc_zeros::<f32>(&stream, tokens * hidden).expect("alloc output");
         // A cache sized to this window and written from position 0 makes the
         // pass a cold prefill, which is what the capture recorded.
         let mut cache = KvCache::new(&stream, &config, tokens).expect("kv cache allocates");
         // The position is a device scalar, so a cold prefill has to say so
         // in device memory rather than by passing a host zero.
-        let positions = stream.alloc_zeros::<i32>(1).expect("alloc position");
+        let positions = Cuda::alloc_zeros::<i32>(&stream, 1).expect("alloc position");
         block
             .forward(
                 &stream,
@@ -1057,7 +1055,7 @@ fn the_gated_attention_block_reproduces_every_captured_intermediate_of_blocks_3_
                 &mut d_out,
             )
             .expect("block forward launches");
-        stream.synchronize().expect("sync after forward");
+        Cuda::synchronize(&stream).expect("sync after forward");
 
         // ---- 3. The host chain over the same input. ------------------
         let host = host_chain(&hw, &config, &block_in, eps, theta);

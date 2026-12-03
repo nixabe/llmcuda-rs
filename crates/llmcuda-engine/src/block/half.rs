@@ -10,6 +10,8 @@
 //! Whether a model takes this path is decided once, at construction:
 //! [`enabled_for`] reads the model's FFN kind and `LLMCUDA_HALF_GEMM`.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
@@ -55,7 +57,7 @@ impl HalfStage {
     pub fn new(ctx: &Arc<CudaContext>) -> Result<Self, HgemmError> {
         let mut kernels = HgemmKernels::new(ctx)?;
         if HgemmKernels::library_requested() {
-            kernels.enable_library(&ctx.default_stream(), library_chunk())?;
+            kernels.enable_library(&Cuda::default_stream(ctx), library_chunk())?;
         }
         Ok(Self {
             kernels,
@@ -76,11 +78,11 @@ impl HalfStage {
     ) -> Result<(), HgemmError> {
         let x = max_tokens * k;
         if self.x.as_ref().is_none_or(|b| b.len() < x) {
-            self.x = Some(stream.alloc_zeros::<u16>(x)?);
+            self.x = Some(Cuda::alloc_zeros::<u16>(stream, x)?);
         }
         let ws = self.kernels.workspace_elems(max_tokens, n_rows, k);
         if ws > 0 && self.workspace.as_ref().is_none_or(|b| b.len() < ws) {
-            self.workspace = Some(stream.alloc_zeros::<f32>(ws)?);
+            self.workspace = Some(Cuda::alloc_zeros::<f32>(stream, ws)?);
         }
         Ok(())
     }

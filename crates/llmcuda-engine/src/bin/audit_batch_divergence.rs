@@ -22,10 +22,12 @@
 //! overrides the prefill length (default 2048), `LLMCUDA_STEPS` overrides
 //! the number of decode steps compared (default 3).
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
+use cudarc::driver::{CudaSlice, CudaStream};
 use std::sync::Arc;
 use tracing::{error, info, warn};
 
@@ -87,8 +89,8 @@ fn synthetic_prompt(seq: usize, len: usize, vocab: usize) -> Vec<i32> {
 }
 
 fn dtoh(stream: &Arc<CudaStream>, buf: &CudaSlice<f32>) -> Vec<f32> {
-    let v = stream.clone_dtoh(buf).expect("device read-back");
-    stream.synchronize().expect("sync");
+    let v = Cuda::download(stream, buf).expect("device read-back");
+    Cuda::synchronize(stream).expect("sync");
     v
 }
 
@@ -132,7 +134,7 @@ fn main() -> ExitCode {
         error!("No CUDA driver reachable on this host.");
         return ExitCode::FAILURE;
     }
-    let ctx = match CudaContext::new(0) {
+    let ctx = match Cuda::open(0) {
         Ok(c) => c,
         Err(e) => {
             error!("Could not create a context on device 0: {e}");
@@ -156,7 +158,7 @@ fn main() -> ExitCode {
     let context = env_usize("LLMCUDA_CONTEXT", 2048);
     let steps = env_usize("LLMCUDA_STEPS", 3);
 
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let file = GgufFile::open(&path).expect("valid GGUF v3");
     let config = ModelConfig::from_gguf(&file).expect("a supported architecture");
     let (free_at_start, total) = memory_info(&ctx).expect("memory info");

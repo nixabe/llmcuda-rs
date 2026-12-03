@@ -18,6 +18,8 @@
 //! SKIPS without a driver, an sm_75 device, or (for the real-weights case)
 //! the mmproj file.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -39,7 +41,7 @@ fn setup() -> Option<Arc<CudaContext>> {
         println!("SKIPPED: no CUDA driver present");
         return None;
     }
-    let ctx = match CudaContext::new(0) {
+    let ctx = match Cuda::open(0) {
         Ok(ctx) => ctx,
         Err(e) => {
             println!("SKIPPED: could not create a context on device 0: {e}");
@@ -147,7 +149,7 @@ fn gradient_image(cfg: &VisionConfig) -> PreprocessedImage {
 #[test]
 fn device_tower_matches_the_reference_at_a_synthetic_geometry() {
     let Some(ctx) = setup() else { return };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let cfg = tiny_cfg();
     let weights = tiny_weights(&cfg, 11);
     let mut fwd =
@@ -193,7 +195,7 @@ fn device_tower_matches_the_reference_on_the_real_mmproj() {
     let cfg = file_cfg(&file);
     let weights = load_vision_weights(&file, &cfg).expect("mmproj loads");
 
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let mut fwd =
         VisionForward::new(&ctx, stream, &cfg, &weights, 256).expect("device tower builds");
     let image = gradient_image(&cfg);
@@ -301,7 +303,7 @@ fn q8_0_mmproj_tracks_its_f16_export() {
     let Some(ctx) = setup() else { return };
     let image = gradient_image(&cfg);
     let encode_with = |w: &VisionWeights| {
-        VisionForward::new(&ctx, ctx.default_stream(), &cfg, w, 256)
+        VisionForward::new(&ctx, Cuda::default_stream(&ctx), &cfg, w, 256)
             .expect("device tower builds")
             .encode_to_host(&image)
             .expect("device encode")

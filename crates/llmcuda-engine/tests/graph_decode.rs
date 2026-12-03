@@ -45,6 +45,8 @@
 //! SKIPS — reporting that it skipped — without a driver, a supported device,
 //! or the model file.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -79,8 +81,8 @@ fn model_path() -> PathBuf {
 }
 
 fn dtoh(stream: &Arc<CudaStream>, buf: &CudaSlice<f32>) -> Vec<f32> {
-    let v = stream.clone_dtoh(buf).expect("device read-back");
-    stream.synchronize().expect("sync");
+    let v = Cuda::download(stream, buf).expect("device read-back");
+    Cuda::synchronize(stream).expect("sync");
     v
 }
 
@@ -89,7 +91,7 @@ fn main_or_skip() -> Option<(Arc<CudaContext>, GgufFile)> {
         println!("SKIPPED: no CUDA driver on this host");
         return None;
     }
-    let ctx = match CudaContext::new(0) {
+    let ctx = match Cuda::open(0) {
         Ok(c) => c,
         Err(e) => {
             println!("SKIPPED: could not create a context on device 0: {e}");
@@ -125,8 +127,7 @@ fn a_captured_step_generates_the_same_sequence_as_the_launch_path() {
     // SAFETY: one stream, so there is no cross-stream ordering for those
     // events to enforce. It has to happen before the first allocation,
     // because only slices created afterwards are untracked.
-    let stream = ctx.new_stream().expect("create stream");
-    unsafe { ctx.disable_event_tracking() };
+    let stream = Cuda::new_stream(&ctx).expect("create stream");
 
     let schema = WeightSchema::new(&config);
     let directory = schema.resolve(&file).expect("schema resolves");

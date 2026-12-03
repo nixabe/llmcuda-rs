@@ -10,9 +10,11 @@
 //! position, not by cache row: the sequence that resumes may hold rings of
 //! another size, or none.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::sync::Arc;
 
-use cudarc::driver::{CudaSlice, CudaStream, HostSlice, PinnedHostSlice};
+use cudarc::driver::{CudaSlice, CudaStream};
 
 use super::{InklingModel, InklingState};
 use crate::state::{SequenceSnapshot, SnapshotArena, StateError};
@@ -40,38 +42,8 @@ fn runs(
     })
 }
 
-/// The binary16 words a pinned f32 buffer is used as.
-///
-/// # Safety
-/// As [`PinnedHostSlice::stream_synced_mut_slice`]; the returned slice is
-/// twice the length and the same bytes.
-unsafe fn words_mut<'a>(
-    host: &'a mut PinnedHostSlice<f32>,
-    stream: &'a Arc<CudaStream>,
-) -> (&'a mut [u16], impl Drop + 'a) {
-    // SAFETY: the caller's; f32 is aligned for u16 and every bit pattern
-    // of either is valid.
-    let (floats, record) = unsafe { host.stream_synced_mut_slice(stream) };
-    let words = unsafe {
-        std::slice::from_raw_parts_mut(floats.as_mut_ptr().cast::<u16>(), floats.len() * 2)
-    };
-    (words, record)
-}
-
-/// As [`words_mut`], to read.
-///
-/// # Safety
-/// As [`PinnedHostSlice::stream_synced_slice`].
-unsafe fn words<'a>(
-    host: &'a PinnedHostSlice<f32>,
-    stream: &'a Arc<CudaStream>,
-) -> (&'a [u16], impl Drop + 'a) {
-    // SAFETY: as `words_mut`.
-    let (floats, record) = unsafe { host.stream_synced_slice(stream) };
-    let words =
-        unsafe { std::slice::from_raw_parts(floats.as_ptr().cast::<u16>(), floats.len() * 2) };
-    (words, record)
-}
+/// Bytes of one binary16 word of a cache row.
+const WORD: usize = size_of::<u16>();
 
 impl InklingState {
     /// The carries of one slot, in the order a snapshot stores them.
@@ -105,33 +77,37 @@ impl InklingState {
             let mut full = intervals.iter_mut();
             for (index, (slot, host)) in self.slots.iter().zip(states.iter_mut()).enumerate() {
                 let carries = Self::carries(slot);
-                if host.conv.len() != carries.iter().map(|c| c.len()).sum::<usize>() {
+                if Cuda::host_len(&host.conv) != carries.iter().map(|c| c.len()).sum::<usize>() {
                     return Err(StateError::SnapshotShape);
                 }
-                {
-                    // SAFETY: used on this stream only; the guard outlives
-                    // the enqueue of every copy into the buffer.
-                    let (conv, _record) = unsafe { host.conv.stream_synced_mut_slice(stream) };
-                    let mut at = 0;
-                    for carry in carries {
-                        stream.memcpy_dtoh(carry, &mut conv[at..at + carry.len()])?;
-                        at += carry.len();
-                    }
+                let mut at = 0;
+                for carry in carries {
+                    Cuda::copy_to_pinned(stream, carry, 0, &mut host.conv, at, carry.len())?;
+                    at += carry.len();
                 }
                 if model.k.is_sliding(model.k.slot_layer(layers, index as u32)) {
-                    if host.recurrent.len() != window * kv {
+                    if Cuda::host_len(&host.recurrent) != window * kv {
                         return Err(StateError::SnapshotShape);
                     }
                     let first = position.saturating_sub(window);
-                    // SAFETY: as above.
-                    let (rows, _record) = unsafe { words_mut(&mut host.recurrent, stream) };
+                    // The f32 buffer is used as binary16 words: twice the
+                    // length, the same bytes.
                     for (half, cache) in [&slot.k, &slot.v].into_iter().enumerate() {
+                        let rows = Cuda::address(cache, stream);
                         for (row, at, len) in runs(slot.ring, first, position) {
+                            assert!((row + len) * kv <= cache.len());
                             let to = (half * window + at - first) * kv;
-                            stream.memcpy_dtoh(
-                                &cache.slice(row * kv..(row + len) * kv),
-                                &mut rows[to..to + len * kv],
-                            )?;
+                            // SAFETY: the run was just checked to lie inside
+                            // `cache`, which outlives this stream's work.
+                            unsafe {
+                                Cuda::copy_to_pinned_raw(
+                                    stream,
+                                    rows.element::<u16>(row * kv),
+                                    &mut host.recurrent,
+                                    to * WORD,
+                                    len * kv * WORD,
+                                )
+                            }?;
                         }
                     }
                 } else {
@@ -141,22 +117,17 @@ impl InklingState {
                     let kv = slot.width;
                     let elements = (position - start) * kv;
                     for (cache, host) in [(&slot.k, &mut prefix.k), (&slot.v, &mut prefix.v)] {
-                        if elements > host.len() {
+                        if elements > Cuda::host_len(&*host) {
                             return Err(StateError::SnapshotShape);
                         }
-                        // SAFETY: as above.
-                        let (rows, _record) = unsafe { host.stream_synced_mut_slice(stream) };
-                        stream.memcpy_dtoh(
-                            &cache.slice(start * kv..start * kv + elements),
-                            &mut rows[..elements],
-                        )?;
+                        Cuda::copy_to_pinned(stream, cache, start * kv, host, 0, elements)?;
                     }
                 }
             }
             if full.next().is_some() {
                 return Err(StateError::SnapshotShape);
             }
-            stream.synchronize()?;
+            Cuda::synchronize(stream)?;
             Ok(())
         })
     }
@@ -190,16 +161,12 @@ impl InklingState {
                     let kv = slot.width;
                     let elements = (end - start) * kv;
                     for (cache, host) in [(&mut slot.k, &prefix.k), (&mut slot.v, &prefix.v)] {
-                        if elements > host.len() || end * kv > cache.len() {
+                        if elements > Cuda::host_len(host) || end * kv > cache.len() {
                             return Err(StateError::SnapshotShape);
                         }
-                        // SAFETY: capture initialized this prefix; the
-                        // pinned event orders the read after it.
-                        let (rows, _record) = unsafe { host.stream_synced_slice(stream) };
-                        stream.memcpy_htod(
-                            &rows[..elements],
-                            &mut cache.slice_mut(start * kv..start * kv + elements),
-                        )?;
+                        // Capture initialized this prefix; the host buffer
+                        // orders the read after it.
+                        Cuda::copy_from_pinned(stream, host, 0, cache, start * kv, elements)?;
                     }
                 }
                 if full.next().is_some() {
@@ -213,44 +180,47 @@ impl InklingState {
                     return Err(StateError::SnapshotShape);
                 }
                 for (index, (slot, host)) in slots.iter_mut().zip(states).enumerate() {
-                    {
-                        // SAFETY: as above.
-                        let (conv, _record) = unsafe { host.conv.stream_synced_slice(stream) };
-                        let mut at = 0;
-                        for carry in [
-                            &mut slot.k_carry,
-                            &mut slot.v_carry,
-                            &mut slot.attn_carry,
-                            &mut slot.ffn_carry,
-                        ] {
-                            if at + carry.len() > conv.len() {
-                                return Err(StateError::SnapshotShape);
-                            }
-                            stream.memcpy_htod(&conv[at..at + carry.len()], carry)?;
-                            at += carry.len();
+                    let mut at = 0;
+                    for carry in [
+                        &mut slot.k_carry,
+                        &mut slot.v_carry,
+                        &mut slot.attn_carry,
+                        &mut slot.ffn_carry,
+                    ] {
+                        let len = carry.len();
+                        if at + len > Cuda::host_len(&host.conv) {
+                            return Err(StateError::SnapshotShape);
                         }
+                        Cuda::copy_from_pinned(stream, &host.conv, at, carry, 0, len)?;
+                        at += len;
                     }
                     if !sliding(index) {
                         continue;
                     }
-                    if host.recurrent.len() != window * kv {
+                    if Cuda::host_len(&host.recurrent) != window * kv {
                         return Err(StateError::SnapshotShape);
                     }
                     let first = position.saturating_sub(window);
-                    // SAFETY: as above.
-                    let (rows, _record) = unsafe { words(&host.recurrent, stream) };
                     let ring = slot.ring;
                     for (half, cache) in [&mut slot.k, &mut slot.v].into_iter().enumerate() {
+                        let rows = Cuda::address(cache, stream);
                         for (row, at, len) in runs(ring, first, position) {
+                            assert!((row + len) * kv <= cache.len());
                             let from = (half * window + at - first) * kv;
-                            stream.memcpy_htod(
-                                &rows[from..from + len * kv],
-                                &mut cache.slice_mut(row * kv..(row + len) * kv),
-                            )?;
+                            // SAFETY: as in `snapshot`, for the destination.
+                            unsafe {
+                                Cuda::copy_from_pinned_raw(
+                                    stream,
+                                    &host.recurrent,
+                                    from * WORD,
+                                    rows.element::<u16>(row * kv),
+                                    len * kv * WORD,
+                                )
+                            }?;
                         }
                     }
                 }
-                stream.synchronize()?;
+                Cuda::synchronize(stream)?;
                 Ok(())
             },
         )?;

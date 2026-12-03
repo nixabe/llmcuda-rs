@@ -11,6 +11,8 @@
 //! plants rows of exact zeros, where the quantizer's scale takes its `1.0`
 //! branch, and rows large enough to saturate the SiLU.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::sync::Arc;
 
 use cudarc::driver::CudaContext;
@@ -25,7 +27,7 @@ fn setup() -> Option<Arc<CudaContext>> {
         println!("SKIPPED: no CUDA driver present");
         return None;
     }
-    let ctx = match CudaContext::new(0) {
+    let ctx = match Cuda::open(0) {
         Ok(c) => c,
         Err(e) => {
             println!("SKIPPED: could not create a context on device 0: {e}");
@@ -41,7 +43,7 @@ fn setup() -> Option<Arc<CudaContext>> {
 }
 
 fn run_case(ctx: &Arc<CudaContext>, seed: u64, tokens: usize, plant: bool) {
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(ctx);
     let g = ModelConfig::qwen3_6_35b_a3b().gdn;
     let (head_dim, value_heads) = (g.head_dim as usize, g.value_heads as usize);
     let value_dim = head_dim * value_heads;
@@ -67,13 +69,13 @@ fn run_case(ctx: &Arc<CudaContext>, seed: u64, tokens: usize, plant: bool) {
         z[3 * head_dim..4 * head_dim].fill(-80.0);
     }
     let weight = rng.vec_f32(head_dim, 0.5, 1.5);
-    let d_core = stream.clone_htod(&core).expect("upload core");
-    let d_z = stream.clone_htod(&z).expect("upload z");
-    let d_w = stream.clone_htod(&weight).expect("upload weight");
+    let d_core = Cuda::upload(&stream, &core).expect("upload core");
+    let d_z = Cuda::upload(&stream, &z).expect("upload z");
+    let d_w = Cuda::upload(&stream, &weight).expect("upload weight");
 
     // The two launches.
-    let mut normed = stream.alloc_zeros::<f32>(n).expect("normed");
-    let mut out = stream.alloc_zeros::<f32>(n).expect("out");
+    let mut normed = Cuda::alloc_zeros::<f32>(&stream, n).expect("normed");
+    let mut out = Cuda::alloc_zeros::<f32>(&stream, n).expect("out");
     layer_ops
         .rms_norm_swiglu(
             &stream,
@@ -87,18 +89,16 @@ fn run_case(ctx: &Arc<CudaContext>, seed: u64, tokens: usize, plant: bool) {
             eps,
         )
         .expect("norm and swiglu");
-    let mut q_ref = stream.alloc_zeros::<i8>(n).expect("q");
-    let mut s_ref = stream.alloc_zeros::<f32>(n / 32).expect("scales");
+    let mut q_ref = Cuda::alloc_zeros::<i8>(&stream, n).expect("q");
+    let mut s_ref = Cuda::alloc_zeros::<f32>(&stream, n / 32).expect("scales");
     mma.quantize_rows(&stream, &out, &mut q_ref, &mut s_ref, tokens, value_dim)
         .expect("quantize");
 
     // The one launch, into buffers longer than it fills and pre-poisoned, so
     // an element it skips or a write past the end shows.
     let pad = 64usize;
-    let mut q = stream.clone_htod(&vec![0x55i8; n + pad]).expect("q fused");
-    let mut sc = stream
-        .clone_htod(&vec![-7.0f32; n / 32 + pad])
-        .expect("scales fused");
+    let mut q = Cuda::upload(&stream, &vec![0x55i8; n + pad]).expect("q fused");
+    let mut sc = Cuda::upload(&stream, &vec![-7.0f32; n / 32 + pad]).expect("scales fused");
     let fused = layer_ops
         .rms_norm_swiglu_quantize(
             &stream, &d_core, &d_w, &d_z, &mut q, &mut sc, rows, head_dim, eps,
@@ -106,11 +106,11 @@ fn run_case(ctx: &Arc<CudaContext>, seed: u64, tokens: usize, plant: bool) {
         .expect("fused launch");
     assert!(fused, "head_dim {head_dim} is a whole number of 32-blocks");
 
-    let q_ref = stream.clone_dtoh(&q_ref).expect("read q");
-    let s_ref = stream.clone_dtoh(&s_ref).expect("read scales");
-    let q = stream.clone_dtoh(&q).expect("read q fused");
-    let sc = stream.clone_dtoh(&sc).expect("read scales fused");
-    stream.synchronize().expect("sync");
+    let q_ref = Cuda::download(&stream, &q_ref).expect("read q");
+    let s_ref = Cuda::download(&stream, &s_ref).expect("read scales");
+    let q = Cuda::download(&stream, &q).expect("read q fused");
+    let sc = Cuda::download(&stream, &sc).expect("read scales fused");
+    Cuda::synchronize(&stream).expect("sync");
 
     let q_wrong = q[..n].iter().zip(&q_ref).filter(|(a, b)| a != b).count();
     let s_wrong = sc[..n / 32]
@@ -163,12 +163,12 @@ fn zero_rows_and_saturated_gates_quantize_to_the_same_bits() {
 #[test]
 fn a_width_that_is_not_whole_blocks_is_declined_not_launched() {
     let Some(ctx) = setup() else { return };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let layer_ops = LayerOpsKernels::new(&ctx).expect("layer ops compile");
-    let x = stream.alloc_zeros::<f32>(48).expect("x");
-    let w = stream.alloc_zeros::<f32>(48).expect("w");
-    let mut q = stream.alloc_zeros::<i8>(48).expect("q");
-    let mut sc = stream.alloc_zeros::<f32>(2).expect("scales");
+    let x = Cuda::alloc_zeros::<f32>(&stream, 48).expect("x");
+    let w = Cuda::alloc_zeros::<f32>(&stream, 48).expect("w");
+    let mut q = Cuda::alloc_zeros::<i8>(&stream, 48).expect("q");
+    let mut sc = Cuda::alloc_zeros::<f32>(&stream, 2).expect("scales");
     let launched = layer_ops
         .rms_norm_swiglu_quantize(&stream, &x, &w, &x, &mut q, &mut sc, 1, 48, 1e-6)
         .expect("declines cleanly");

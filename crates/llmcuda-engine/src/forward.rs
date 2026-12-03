@@ -84,16 +84,17 @@
 //! over 40 blocks, and `tests/forward_pass.rs` reports it as a curve rather
 //! than a number.
 
+use llmcuda_backend::{
+    Backend, CaptureScope, EventKind, GraphCapture, KernelLaunch, LaunchDims, PushArg,
+};
+use llmcuda_cuda::{Cuda, CudaHostBuffer};
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
 
 use smallvec::SmallVec;
 
-use cudarc::driver::sys;
-use cudarc::driver::sys::CUevent_flags;
 use cudarc::driver::{
     CudaContext, CudaEvent, CudaFunction, CudaGraph, CudaSlice, CudaStream, DriverError,
-    LaunchConfig, PinnedHostSlice, PushKernelArg,
 };
 
 use llmcuda_cuda::kernels::attention::AttentionError;
@@ -130,7 +131,7 @@ use crate::state::{SequenceState, StateError};
 /// Allocated once, when the runtime is built, and reused for every row.
 #[derive(Default)]
 pub struct HostLogits {
-    row: Option<PinnedHostSlice<f32>>,
+    row: Option<CudaHostBuffer<f32>>,
 }
 
 impl HostLogits {
@@ -139,7 +140,7 @@ impl HostLogits {
         // SAFETY: only ever read after a device copy has filled every
         // element — `Self::row` hands the buffer to that copy and nothing
         // else writes or reads it first.
-        let row = unsafe { stream.context().alloc_pinned::<f32>(vocab)? };
+        let row = unsafe { Cuda::alloc_host::<f32>(Cuda::stream_device(stream), vocab)? };
         Ok(Self { row: Some(row) })
     }
 
@@ -150,8 +151,12 @@ impl HostLogits {
         &mut self,
         stream: &Arc<CudaStream>,
         vocab: usize,
-    ) -> Result<&mut PinnedHostSlice<f32>, DriverError> {
-        if self.row.as_ref().is_none_or(|row| row.len() != vocab) {
+    ) -> Result<&mut CudaHostBuffer<f32>, DriverError> {
+        if self
+            .row
+            .as_ref()
+            .is_none_or(|row| Cuda::host_len(row) != vocab)
+        {
             *self = Self::new(stream, vocab)?;
         }
         Ok(self.row.as_mut().expect("allocated above"))
@@ -160,7 +165,7 @@ impl HostLogits {
     /// The row last copied in; empty before the first copy.
     pub fn as_mut_slice(&mut self) -> Result<&mut [f32], DriverError> {
         match self.row.as_mut() {
-            Some(row) => row.as_mut_slice(),
+            Some(row) => Cuda::host_slice_mut(row),
             None => Ok(&mut []),
         }
     }
@@ -695,7 +700,7 @@ impl StageProfile {
             // The default flag keeps timing enabled; `new_event(None)` would
             // create the event with `CU_EVENT_DISABLE_TIMING` and
             // `elapsed_ms` would then fail.
-            events.push(ctx.new_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?);
+            events.push(Cuda::new_event(ctx, EventKind::Timing)?);
         }
         Ok(Self {
             events,
@@ -708,14 +713,14 @@ impl StageProfile {
     fn begin(&mut self, stream: &Arc<CudaStream>) -> Result<(), ForwardError> {
         self.stages.clear();
         self.cursor = 0;
-        self.events[0].record(stream)?;
+        Cuda::record_event(&self.events[0], stream)?;
         self.cursor = 1;
         Ok(())
     }
 
     /// Close the span named `stage` at the stream's current position.
     fn mark(&mut self, stream: &Arc<CudaStream>, stage: Stage) -> Result<(), ForwardError> {
-        self.events[self.cursor].record(stream)?;
+        Cuda::record_event(&self.events[self.cursor], stream)?;
         self.cursor += 1;
         self.stages.push(stage);
         Ok(())
@@ -728,7 +733,7 @@ impl StageProfile {
     pub fn spans(&self) -> Result<Vec<(Stage, f64)>, ForwardError> {
         let mut out = Vec::with_capacity(self.stages.len());
         for (i, &stage) in self.stages.iter().enumerate() {
-            let ms = self.events[i].elapsed_ms(&self.events[i + 1])?;
+            let ms = Cuda::elapsed_ms(&self.events[i], &self.events[i + 1])?;
             out.push((stage, ms as f64));
         }
         Ok(out)
@@ -1016,11 +1021,9 @@ impl Forward {
             .get_f32(&rope_key)
             .ok_or(ForwardError::MissingMetadata { key: rope_key })?;
 
-        let rust = ctx.load_module(cudarc::nvrtc::Ptx::from_src(
-            llmcuda_cuda::kernels::RUST_KERNELS_PTX,
-        ))?;
-        let embed_q8_0 = rust.load_function("embed_q8_0")?;
-        let embed_quant = rust.load_function("fwd_embed_quant")?;
+        let rust = llmcuda_cuda::kernels::load_rust_kernels(ctx)?;
+        let embed_q8_0 = Cuda::kernel(&rust, "embed_q8_0")?;
+        let embed_quant = Cuda::kernel(&rust, "fwd_embed_quant")?;
 
         let layer_ops = LayerOpsKernels::new(ctx)?;
 
@@ -1274,7 +1277,7 @@ impl Forward {
         } else {
             0
         };
-        stream.synchronize()?;
+        Cuda::synchronize(stream)?;
         let (free_after, _) = llmcuda_cuda::arena::memory_info(ctx)?;
 
         Ok(Self {
@@ -1301,16 +1304,16 @@ impl Forward {
             gdn_weights,
             gdn_int8,
             moe_weights,
-            d_tokens: stream.alloc_zeros::<i32>(tokens)?,
-            hidden_state: stream.alloc_zeros::<f32>(tokens * hidden)?,
-            mixer_out: stream.alloc_zeros::<f32>(tokens * hidden)?,
-            ffn_out: stream.alloc_zeros::<f32>(tokens * hidden)?,
-            final_norm: stream.alloc_zeros::<f32>(tokens * hidden)?,
-            last_hidden: stream.alloc_zeros::<f32>(hidden)?,
-            logits: stream.alloc_zeros::<f32>(vocab)?,
-            argmax_values: stream.alloc_zeros::<f32>(ARGMAX_BLOCKS)?,
-            argmax_indices: stream.alloc_zeros::<i32>(ARGMAX_BLOCKS)?,
-            argmax_out: stream.alloc_zeros::<i32>(1)?,
+            d_tokens: Cuda::alloc_zeros::<i32>(stream, tokens)?,
+            hidden_state: Cuda::alloc_zeros::<f32>(stream, tokens * hidden)?,
+            mixer_out: Cuda::alloc_zeros::<f32>(stream, tokens * hidden)?,
+            ffn_out: Cuda::alloc_zeros::<f32>(stream, tokens * hidden)?,
+            final_norm: Cuda::alloc_zeros::<f32>(stream, tokens * hidden)?,
+            last_hidden: Cuda::alloc_zeros::<f32>(stream, hidden)?,
+            logits: Cuda::alloc_zeros::<f32>(stream, vocab)?,
+            argmax_values: Cuda::alloc_zeros::<f32>(stream, ARGMAX_BLOCKS)?,
+            argmax_indices: Cuda::alloc_zeros::<i32>(stream, ARGMAX_BLOCKS)?,
+            argmax_out: Cuda::alloc_zeros::<i32>(stream, 1)?,
             profile: None,
             batch_lm_head: None,
             batch_logits: None,
@@ -1319,7 +1322,7 @@ impl Forward {
             batch_argmax_out: None,
             batch_positions: None,
             batch_positions_host: Vec::new(),
-            d_mrope: stream.alloc_zeros::<i32>(3 * tokens)?,
+            d_mrope: Cuda::alloc_zeros::<i32>(stream, 3 * tokens)?,
             mrope_active: false,
             image_stage: None,
             staged_rows: SmallVec::new(),
@@ -1450,8 +1453,8 @@ impl Forward {
     /// Synchronizes: an autoregressive step is not finished until the host
     /// knows what to feed back in.
     fn read_sampled(&self, stream: &Arc<CudaStream>) -> Result<i32, ForwardError> {
-        let host = stream.clone_dtoh(&self.argmax_out)?;
-        stream.synchronize()?;
+        let host = Cuda::download(stream, &self.argmax_out)?;
+        Cuda::synchronize(stream)?;
         Ok(host[0])
     }
 
@@ -1466,8 +1469,15 @@ impl Forward {
         stream: &Arc<CudaStream>,
         host: &mut HostLogits,
     ) -> Result<(), ForwardError> {
-        stream.memcpy_dtoh(&self.logits, host.row(stream, self.vocab)?)?;
-        stream.synchronize()?;
+        Cuda::copy_to_pinned(
+            stream,
+            &self.logits,
+            0,
+            host.row(stream, self.vocab)?,
+            0,
+            self.vocab,
+        )?;
+        Cuda::synchronize(stream)?;
         Ok(())
     }
 
@@ -1499,9 +1509,15 @@ impl Forward {
         // SAFETY: `row < self.tokens` and `batch_logits` is
         // `self.tokens * vocab` elements, allocated by `enable_batch_decode`,
         // so the view is in bounds and outlived by the buffer.
-        let view = unsafe { crate::viewslice::subslice(stream, logits, row * vocab, vocab) };
-        stream.memcpy_dtoh(&*view, host.row(stream, vocab)?)?;
-        stream.synchronize()?;
+        Cuda::copy_to_pinned(
+            stream,
+            logits,
+            row * vocab,
+            host.row(stream, vocab)?,
+            0,
+            vocab,
+        )?;
+        Cuda::synchronize(stream)?;
         Ok(())
     }
 
@@ -1566,24 +1582,17 @@ impl Forward {
         // Global mode lets unrelated CUDA work in either sibling thread
         // invalidate this stream's capture; thread-local mode scopes that
         // restriction to the worker that owns this context and stream.
-        stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+        Cuda::begin_capture(stream, CaptureScope::ThreadLocal)?;
         // Whatever happens, the capture has to be closed before the error is
         // returned, or the stream stays in capture mode and every later launch
         // on it fails.
         let recorded = self
             .body(stream, state, &mut |_, _, _| {})
             .and_then(|()| self.launch_argmax(stream));
-        // The only flag the driver accepts here without a stream parameter.
-        // It concerns memory nodes the graph owns, and this graph allocates
-        // nothing, so it is inert. `UPLOAD` and `USE_NODE_PRIORITY` were both
-        // tried and both return `CUDA_ERROR_INVALID_VALUE` through
-        // `cuGraphInstantiateWithFlags`.
-        let graph = stream.end_capture(
-            sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
-        );
+        let graph = Cuda::end_capture(stream);
         recorded?;
         let graph = graph?.ok_or(ForwardError::EmptyCapture)?;
-        graph.upload()?;
+        Cuda::prepare_graph(&graph)?;
         Ok(StepGraph { graph })
     }
 
@@ -1616,7 +1625,7 @@ impl Forward {
             });
         }
         self.publish_inputs(stream, state, token_ids)?;
-        graph.graph.launch()?;
+        Cuda::launch_graph(&graph.graph)?;
         let id = self.read_sampled(stream)?;
         state.advance(self.tokens);
         Ok(id)
@@ -1722,11 +1731,11 @@ impl Forward {
                 max_tokens: tokens,
             },
         )?);
-        self.batch_logits = Some(stream.alloc_zeros::<f32>(tokens * self.vocab)?);
-        self.batch_argmax_values = Some(stream.alloc_zeros::<f32>(tokens * ARGMAX_BLOCKS)?);
-        self.batch_argmax_indices = Some(stream.alloc_zeros::<i32>(tokens * ARGMAX_BLOCKS)?);
-        self.batch_argmax_out = Some(stream.alloc_zeros::<i32>(tokens)?);
-        self.batch_positions = Some(stream.alloc_zeros::<i32>(2 * tokens)?);
+        self.batch_logits = Some(Cuda::alloc_zeros::<f32>(stream, tokens * self.vocab)?);
+        self.batch_argmax_values = Some(Cuda::alloc_zeros::<f32>(stream, tokens * ARGMAX_BLOCKS)?);
+        self.batch_argmax_indices = Some(Cuda::alloc_zeros::<i32>(stream, tokens * ARGMAX_BLOCKS)?);
+        self.batch_argmax_out = Some(Cuda::alloc_zeros::<i32>(stream, tokens)?);
+        self.batch_positions = Some(Cuda::alloc_zeros::<i32>(stream, 2 * tokens)?);
         self.batch_positions_host = vec![0i32; 2 * tokens];
         self.batch_zero_tokens = vec![0i32; tokens];
         let concurrent_attention = std::env::var_os("LLMCUDA_SERIAL_BATCH_ATTENTION").is_none();
@@ -1738,12 +1747,12 @@ impl Forward {
         let mut secondary = Vec::with_capacity(lanes);
         let mut joins = Vec::with_capacity(tokens.saturating_sub(1));
         for _ in 0..lanes {
-            secondary.push(ctx.new_stream()?);
-            joins.push(ctx.new_event(None)?);
+            secondary.push(Cuda::new_stream(ctx)?);
+            joins.push(Cuda::new_event(ctx, EventKind::Marker)?);
         }
         self.batch_attention = Some(BatchAttentionStreams {
             secondary,
-            fork: ctx.new_event(None)?,
+            fork: Cuda::new_event(ctx, EventKind::Marker)?,
             joins,
         });
         Ok(())
@@ -1788,11 +1797,13 @@ impl Forward {
                 max_tokens: sequences,
             },
         )?);
-        self.batch_logits = Some(stream.alloc_zeros::<f32>(sequences * self.vocab)?);
-        self.batch_argmax_values = Some(stream.alloc_zeros::<f32>(sequences * ARGMAX_BLOCKS)?);
-        self.batch_argmax_indices = Some(stream.alloc_zeros::<i32>(sequences * ARGMAX_BLOCKS)?);
-        self.batch_argmax_out = Some(stream.alloc_zeros::<i32>(sequences)?);
-        self.batch_positions = Some(stream.alloc_zeros::<i32>(2 * sequences)?);
+        self.batch_logits = Some(Cuda::alloc_zeros::<f32>(stream, sequences * self.vocab)?);
+        self.batch_argmax_values =
+            Some(Cuda::alloc_zeros::<f32>(stream, sequences * ARGMAX_BLOCKS)?);
+        self.batch_argmax_indices =
+            Some(Cuda::alloc_zeros::<i32>(stream, sequences * ARGMAX_BLOCKS)?);
+        self.batch_argmax_out = Some(Cuda::alloc_zeros::<i32>(stream, sequences)?);
+        self.batch_positions = Some(Cuda::alloc_zeros::<i32>(stream, 2 * sequences)?);
         self.batch_positions_host = vec![0i32; 2 * sequences];
         self.batch_zero_tokens = vec![0i32; self.tokens];
         Ok(())
@@ -1907,7 +1918,7 @@ impl Forward {
             return Err(ForwardError::BatchPrefillNotEnabled);
         }
 
-        stream.memcpy_htod(token_ids, &mut self.d_tokens)?;
+        Cuda::copy_from_host(stream, token_ids, &mut self.d_tokens, 0)?;
         self.moe.publish_tokens(stream, self.tokens)?;
         for state in states.iter_mut() {
             state
@@ -2006,7 +2017,7 @@ impl Forward {
             let mut destination = unsafe {
                 crate::viewslice::subslice(stream, &self.mixer_out, seq * self.hidden, self.hidden)
             };
-            stream.memcpy_dtod(&*source, &mut *destination)?;
+            Cuda::copy_all(stream, &*source, &mut *destination)?;
         }
         let lm_head = self.batch_lm_head.as_ref().expect("checked above");
         let last_rows =
@@ -2123,7 +2134,7 @@ impl Forward {
         // ids and every sequence's position before it starts, or the copies
         // that publish them would be recorded into the graph, and a copy
         // from pageable host memory cannot be.
-        stream.memcpy_htod(&self.batch_zero_tokens, &mut self.d_tokens)?;
+        Cuda::copy_from_host(stream, &self.batch_zero_tokens, &mut self.d_tokens, 0)?;
         self.moe.publish_tokens(stream, n)?;
         for (dst, state) in self
             .batch_positions_host
@@ -2136,11 +2147,13 @@ impl Forward {
             dst[0] = pos;
             dst[1] = pos + state.rope_delta();
         }
-        stream.memcpy_htod(
+        Cuda::copy_from_host(
+            stream,
             &self.batch_positions_host,
             self.batch_positions
                 .as_mut()
                 .expect("enabled batch decode has positions"),
+            0,
         )?;
         // Each worker owns its stream on a dedicated OS thread, and all three
         // workers may lazily capture a new batch width at the same time.
@@ -2159,14 +2172,12 @@ impl Forward {
             block.set_decode_mma_blocks(batch_blocks);
         }
         // Global capture mode makes those independent contexts interfere.
-        stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+        Cuda::begin_capture(stream, CaptureScope::ThreadLocal)?;
         let recorded = self.body_batch_decode(stream, states, &mut |_, _, _| {});
-        let graph = stream.end_capture(
-            sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
-        );
+        let graph = Cuda::end_capture(stream);
         recorded?;
         let graph = graph?.ok_or(ForwardError::EmptyCapture)?;
-        graph.upload()?;
+        Cuda::prepare_graph(&graph)?;
         Ok(BatchStepGraph { graph })
     }
 
@@ -2217,7 +2228,7 @@ impl Forward {
             }
         }
         self.publish_batch_inputs(stream, states, token_ids)?;
-        graph.graph.launch()?;
+        Cuda::launch_graph(&graph.graph)?;
         if output.capacity() < n {
             return Err(ForwardError::BatchWidth {
                 expected: n,
@@ -2302,7 +2313,7 @@ impl Forward {
         token_ids: &[i32],
     ) -> Result<(), ForwardError> {
         let n = self.tokens;
-        stream.memcpy_htod(token_ids, &mut self.d_tokens)?;
+        Cuda::copy_from_host(stream, token_ids, &mut self.d_tokens, 0)?;
         self.moe.publish_tokens(stream, n)?;
         for (dst, state) in self
             .batch_positions_host
@@ -2319,7 +2330,7 @@ impl Forward {
             .batch_positions
             .as_mut()
             .expect("checked by the caller");
-        stream.memcpy_htod(&self.batch_positions_host, positions)?;
+        Cuda::copy_from_host(stream, &self.batch_positions_host, positions, 0)?;
         Ok(())
     }
 
@@ -2544,12 +2555,13 @@ impl Forward {
     /// not finished until the host knows what to feed back in for every
     /// sequence.
     fn read_batch_sampled(&self, stream: &Arc<CudaStream>) -> Result<Vec<i32>, ForwardError> {
-        let host = stream.clone_dtoh(
+        let host = Cuda::download(
+            stream,
             self.batch_argmax_out
                 .as_ref()
                 .expect("checked by the caller"),
         )?;
-        stream.synchronize()?;
+        Cuda::synchronize(stream)?;
         Ok(host)
     }
 
@@ -2609,13 +2621,15 @@ impl Forward {
         stream: &Arc<CudaStream>,
         host: &mut [i32],
     ) -> Result<(), ForwardError> {
-        stream.memcpy_dtoh(
+        Cuda::copy_to_host(
+            stream,
             self.batch_argmax_out
                 .as_ref()
                 .expect("checked by the caller"),
+            0,
             host,
         )?;
-        stream.synchronize()?;
+        Cuda::synchronize(stream)?;
         Ok(())
     }
 
@@ -3021,7 +3035,7 @@ impl Forward {
 
         // The publish half, as `run_batch_prefill`: token ids once, every
         // sequence's position from its own device scalar.
-        stream.memcpy_htod(token_ids, &mut self.d_tokens)?;
+        Cuda::copy_from_host(stream, token_ids, &mut self.d_tokens, 0)?;
         self.moe.publish_tokens(stream, self.tokens)?;
         for state in states.iter_mut() {
             state
@@ -3420,7 +3434,7 @@ impl Forward {
                 got: triples.len(),
             });
         }
-        stream.memcpy_htod(triples, &mut self.d_mrope)?;
+        Cuda::copy_from_host(stream, triples, &mut self.d_mrope, 0)?;
         self.mrope_active = true;
         Ok(())
     }
@@ -3437,7 +3451,7 @@ impl Forward {
     /// error, never a lazy allocation.
     pub fn enable_image_injection(&mut self, stream: &Arc<CudaStream>) -> Result<(), ForwardError> {
         if self.image_stage.is_none() {
-            self.image_stage = Some(stream.alloc_zeros::<f32>(self.tokens * self.hidden)?);
+            self.image_stage = Some(Cuda::alloc_zeros::<f32>(stream, self.tokens * self.hidden)?);
         }
         Ok(())
     }
@@ -3475,7 +3489,7 @@ impl Forward {
         let src_view = unsafe { crate::viewslice::subslice(stream, src, src_row * h, n_rows * h) };
         let mut dst_view =
             unsafe { crate::viewslice::subslice(stream, stage, self.stage_used * h, n_rows * h) };
-        stream.memcpy_dtod(&*src_view, &mut *dst_view)?;
+        Cuda::copy_all(stream, &*src_view, &mut *dst_view)?;
         self.staged_rows.push((dst_token, self.stage_used, n_rows));
         self.stage_used += n_rows;
         Ok(())
@@ -3500,7 +3514,7 @@ impl Forward {
         state: &mut SequenceState,
         token_ids: &[i32],
     ) -> Result<(), ForwardError> {
-        stream.memcpy_htod(token_ids, &mut self.d_tokens)?;
+        Cuda::copy_from_host(stream, token_ids, &mut self.d_tokens, 0)?;
         state
             .publish_position(stream)
             .map_err(ForwardError::State)?;
@@ -3548,7 +3562,7 @@ impl Forward {
                         n_rows * h,
                     )
                 };
-                stream.memcpy_dtod(&*src, &mut *dst)?;
+                Cuda::copy_all(stream, &*src, &mut *dst)?;
             }
         }
         self.mark(stream, Stage::Embed)?;
@@ -3688,8 +3702,14 @@ impl Forward {
         //    head's full read of the output matrix is skipped there.
         if self.config.decision.is_none() {
             let last = (self.active - 1) * self.hidden;
-            let row = self.final_norm.slice(last..last + self.hidden);
-            stream.memcpy_dtod(&row, &mut self.last_hidden)?;
+            Cuda::copy(
+                stream,
+                &self.final_norm,
+                last,
+                &mut self.last_hidden,
+                0,
+                self.hidden,
+            )?;
             self.lm_head.forward(
                 stream,
                 HeadTensor {
@@ -3728,14 +3748,14 @@ impl Forward {
 
     /// `get_rows(token_embd.weight, ids)` into the residual stream.
     fn embed(&mut self, stream: &Arc<CudaStream>) -> Result<(), ForwardError> {
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: (self.active as u32, 1, 1),
             block_dim: (EMBED_THREADS, 1, 1),
             shared_mem_bytes: 0,
         };
         let hidden_i32 = self.hidden as i32;
         let tokens_i32 = self.active as i32;
-        let mut builder = stream.launch_builder(&self.embed_fn);
+        let mut builder = Cuda::launch(stream, &self.embed_fn);
         builder
             .arg(&*self.w_token_embd)
             .arg(&self.d_tokens)
@@ -3847,7 +3867,7 @@ fn repack_gdn_layer(
                 let bytes = file
                     .tensor_bytes(&entry.spec.name)
                     .ok_or(ForwardError::MissingWeight { role, layer })?;
-                let transient = stream.clone_htod(bytes)?;
+                let transient = Cuda::upload(stream, bytes)?;
                 Ok(gdn.repack_projection(stream, role, &transient, fmt)?)
             }
         }
@@ -4152,7 +4172,7 @@ mod tests {
             println!("SKIPPED: no CUDA driver present");
             return;
         }
-        let Ok(ctx) = CudaContext::new(0) else {
+        let Ok(ctx) = Cuda::open(0) else {
             println!("SKIPPED: could not create a context on device 0");
             return;
         };
@@ -4172,21 +4192,15 @@ mod tests {
             })
             .collect();
 
-        let module = ctx
-            .load_module(cudarc::nvrtc::Ptx::from_src(
-                llmcuda_cuda::kernels::RUST_KERNELS_PTX,
-            ))
-            .expect("load module");
-        let f = module
-            .load_function("fwd_embed_quant")
-            .expect("the fallback gather entry point");
-        let stream = ctx.default_stream();
+        let module = llmcuda_cuda::kernels::load_rust_kernels(&ctx).expect("load module");
+        let f = Cuda::kernel(&module, "fwd_embed_quant").expect("the fallback gather entry point");
+        let stream = Cuda::default_stream(&ctx);
 
         // Ids out of order and with a repeat, so a kernel that ignored `ids`
         // and walked the table sequentially cannot pass.
         let ids: Vec<i32> = vec![3, 0, 15, 7, 7];
         let tokens = ids.len();
-        let d_ids = stream.clone_htod(ids.as_slice()).expect("upload ids");
+        let d_ids = Cuda::upload(&stream, ids.as_slice()).expect("upload ids");
 
         // (name, format code, packer) for every format the gather claims.
         type Packer = fn(&[[f32; HIDDEN]]) -> (Vec<u8>, Vec<f32>);
@@ -4251,18 +4265,17 @@ mod tests {
             let (table, reference) = pack(&rows);
             assert_eq!(reference.len(), VOCAB * HIDDEN, "{name}: reference length");
 
-            let d_table = stream.clone_htod(table.as_slice()).expect("upload table");
-            let mut d_out = stream
-                .alloc_zeros::<f32>(tokens * HIDDEN)
-                .expect("allocate output");
+            let d_table = Cuda::upload(&stream, table.as_slice()).expect("upload table");
+            let mut d_out =
+                Cuda::alloc_zeros::<f32>(&stream, tokens * HIDDEN).expect("allocate output");
 
             let (hidden_i32, tokens_i32) = (HIDDEN as i32, tokens as i32);
-            let cfg = LaunchConfig {
+            let cfg = LaunchDims {
                 grid_dim: (tokens as u32, 1, 1),
                 block_dim: (EMBED_THREADS, 1, 1),
                 shared_mem_bytes: 0,
             };
-            let mut builder = stream.launch_builder(&f);
+            let mut builder = Cuda::launch(&stream, &f);
             builder
                 .arg(&d_table)
                 .arg(&d_ids)
@@ -4275,7 +4288,7 @@ mod tests {
             // `VOCAB * HIDDEN` elements in the format `code` names, as the
             // length assertion above checks.
             unsafe { builder.launch(cfg) }.expect("launch the fallback gather");
-            let got = stream.clone_dtoh(&d_out).expect("copy back");
+            let got = Cuda::download(&stream, &d_out).expect("copy back");
 
             for (t, &id) in ids.iter().enumerate() {
                 let want = &reference[id as usize * HIDDEN..(id as usize + 1) * HIDDEN];

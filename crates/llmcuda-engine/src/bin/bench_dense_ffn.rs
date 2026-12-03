@@ -37,13 +37,14 @@
 //! `LLMCUDA_FFN_REPS` the repetitions, `LLMCUDA_FFN_N` the comma-separated
 //! token counts.
 
+use llmcuda_backend::{Backend, EventKind, KernelLaunch, LaunchDims, PushArg};
+use llmcuda_cuda::Cuda;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
-use cudarc::driver::sys::CUevent_flags;
-use cudarc::driver::{CudaContext, CudaStream, PushKernelArg};
+use cudarc::driver::{CudaContext, CudaStream};
 use tracing::{error, info, warn};
 
 use llmcuda_cuda::device::{DeviceInfo, driver_available};
@@ -150,32 +151,32 @@ fn time_reps<F>(
 where
     F: FnMut() -> Result<(), Box<dyn std::error::Error>>,
 {
-    let start = ctx.new_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
-    let stop = ctx.new_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
+    let start = Cuda::new_event(ctx, EventKind::Timing)?;
+    let stop = Cuda::new_event(ctx, EventKind::Timing)?;
     let t0 = Instant::now();
     while t0.elapsed().as_millis() < WARMUP_MS {
         body()?;
-        stream.synchronize()?;
+        Cuda::synchronize(stream)?;
     }
     let mut out = Vec::with_capacity(reps);
     for _ in 0..reps {
-        start.record(stream)?;
+        Cuda::record_event(&start, stream)?;
         body()?;
-        stop.record(stream)?;
-        stream.synchronize()?;
-        out.push(f64::from(start.elapsed_ms(&stop)?));
+        Cuda::record_event(&stop, stream)?;
+        Cuda::synchronize(stream)?;
+        out.push(f64::from(Cuda::elapsed_ms(&start, &stop)?));
     }
     Ok(out)
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let ctx = CudaContext::new(0)?;
+    let ctx = Cuda::open(0)?;
     let info = DeviceInfo::from_context(0, &ctx)?;
     if !info.is_supported() {
         warn!("SKIPPED: device 0 is below the sm_75 minimum");
         return Ok(());
     }
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
 
     let path = std::env::var_os("LLMCUDA_MODEL")
         .map(PathBuf::from)
@@ -247,20 +248,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     // The ceiling first, so every row below can be read against it.
     {
-        let ptx = llmcuda_cuda::kernels::compile(CALIBRATE_SRC, "dense_ffn_calibrate")?;
-        let module = ctx.load_module(ptx)?;
-        let f = module.load_function("stream_read_u4")?;
+        let ptx = Cuda::compile(&ctx, CALIBRATE_SRC, "dense_ffn_calibrate")?;
+        let module = Cuda::load(&ctx, &ptx)?;
+        let f = Cuda::kernel(&module, "stream_read_u4")?;
         let n_vec = resident / 16;
-        let src = stream.alloc_zeros::<u8>(n_vec * 16)?;
-        let mut sink = stream.alloc_zeros::<f32>(1)?;
-        let cfg = cudarc::driver::LaunchConfig {
+        let src = Cuda::alloc_zeros::<u8>(&stream, n_vec * 16)?;
+        let mut sink = Cuda::alloc_zeros::<f32>(&stream, 1)?;
+        let cfg = LaunchDims {
             grid_dim: (72 * 8, 1, 1),
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };
         let n = n_vec as i64;
         let samples = time_reps(&ctx, &stream, reps, || {
-            let mut b = stream.launch_builder(&f);
+            let mut b = Cuda::launch(&stream, &f);
             b.arg(&src).arg(&n).arg(&mut sink);
             // SAFETY: a grid-stride loop bounded by `n_vec`, over a buffer of
             // exactly `n_vec` 16-byte vectors; `sink` is never written.
@@ -292,9 +293,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let eps = 1e-6;
         let mut block = DenseFfnBlock::new(&ctx, &stream, geometry, eps, true)?;
         let n = geometry.max_tokens * geometry.hidden;
-        let residual = stream.alloc_zeros::<f32>(n)?;
-        let mut ffn_out = stream.alloc_zeros::<f32>(n)?;
-        let mut l_out = stream.alloc_zeros::<f32>(n)?;
+        let residual = Cuda::alloc_zeros::<f32>(&stream, n)?;
+        let mut ffn_out = Cuda::alloc_zeros::<f32>(&stream, n)?;
+        let mut l_out = Cuda::alloc_zeros::<f32>(&stream, n)?;
         // A realistic activation magnitude: a normed row is unit-ish, and a
         // buffer of zeros would let the int8 activation quantizer pick a
         // degenerate scale.
@@ -303,7 +304,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             .collect::<Vec<_>>();
         let residual = {
             let mut r = residual;
-            stream.memcpy_htod(&host, &mut r)?;
+            Cuda::copy_from_host(&stream, &host, &mut r, 0)?;
             r
         };
 

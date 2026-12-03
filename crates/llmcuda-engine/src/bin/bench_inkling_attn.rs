@@ -6,11 +6,11 @@
 //! bare coalesced read of the same caches streams.
 //!
 //! `bench_inkling_attn <depth> <rows>`.
+use llmcuda_backend::{Backend, EventKind, KernelLaunch, LaunchDims, PushArg};
+use llmcuda_cuda::Cuda;
 use std::sync::Arc;
 
-use cudarc::driver::{
-    CudaContext, CudaSlice, CudaStream, DevicePtr, PushKernelArg, sys::CUevent_flags,
-};
+use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use llmcuda_cuda::kernels::inkling::{
     DEC_ATTN_PARTS, DEC_ROW_POINTERS, DecodeAttention, InklingDecodeKernels, ProjOffsets,
 };
@@ -47,23 +47,23 @@ fn time(
     for _ in 0..3 {
         f()?;
     }
-    stream.synchronize()?;
-    let start = ctx.new_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
-    let end = ctx.new_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
-    start.record(stream)?;
+    Cuda::synchronize(stream)?;
+    let start = Cuda::new_event(ctx, EventKind::Timing)?;
+    let end = Cuda::new_event(ctx, EventKind::Timing)?;
+    Cuda::record_event(&start, stream)?;
     for _ in 0..reps {
         f()?;
     }
-    end.record(stream)?;
-    end.synchronize()?;
-    Ok(f64::from(start.elapsed_ms(&end)?) * 1e3 / reps as f64)
+    Cuda::record_event(&end, stream)?;
+    Cuda::synchronize_event(&end)?;
+    Ok(f64::from(Cuda::elapsed_ms(&start, &end)?) * 1e3 / reps as f64)
 }
 
 fn run(args: &[String]) -> Result<()> {
     let depth: usize = args.first().map_or(Ok(126_976), |s| s.parse())?;
     let rows: usize = args.get(1).map_or(Ok(3), |s| s.parse())?;
-    let ctx = CudaContext::new(0)?;
-    let stream = ctx.default_stream();
+    let ctx = Cuda::open(0)?;
+    let stream = Cuda::default_stream(&ctx);
     let kernels = InklingDecodeKernels::new(&ctx)?;
     let (heads, kv_heads, dim, n_rel) = (24usize, 8usize, 128usize, 16usize);
     let mut seed = 0x9E37_79B9_7F4A_7C15u64;
@@ -102,36 +102,36 @@ fn run(args: &[String]) -> Result<()> {
     let mut ptrs = vec![0u64; rows * DEC_ROW_POINTERS];
     for t in 0..rows {
         for which in 0..2 {
-            let cache = stream.clone_htod(&plane)?;
-            ptrs[t * DEC_ROW_POINTERS + which] = cache.device_ptr(&stream).0;
+            let cache = Cuda::upload(&stream, &plane)?;
+            ptrs[t * DEC_ROW_POINTERS + which] = Cuda::address(&cache, &stream).raw();
             caches.push(cache);
         }
     }
-    let (d_proj, d_ptrs) = (stream.clone_htod(&proj)?, stream.clone_htod(&ptrs)?);
-    let d_pos = stream.clone_htod(&vec![depth as i32 - 1; rows])?;
+    let (d_proj, d_ptrs) = (Cuda::upload(&stream, &proj)?, Cuda::upload(&stream, &ptrs)?);
+    let d_pos = Cuda::upload(&stream, &vec![depth as i32 - 1; rows])?;
     let (d_q_clip, d_rel_clip, d_rel_bias) = (
-        stream.clone_htod(&q_clip)?,
-        stream.clone_htod(&rel_clip)?,
-        stream.clone_htod(&rel_bias)?,
+        Cuda::upload(&stream, &q_clip)?,
+        Cuda::upload(&stream, &rel_clip)?,
+        Cuda::upload(&stream, &rel_bias)?,
     );
-    let mut out = stream.alloc_zeros::<u16>(rows * heads * dim)?;
-    let mut part = stream.alloc_zeros::<f32>(rows * heads * DEC_ATTN_PARTS * (dim + 2))?;
+    let mut out = Cuda::alloc_zeros::<u16>(&stream, rows * heads * dim)?;
+    let mut part = Cuda::alloc_zeros::<f32>(&stream, rows * heads * DEC_ATTN_PARTS * (dim + 2))?;
     {
-        let module = ctx.load_module(llmcuda_cuda::kernels::compile(
-            CALIBRATE_SRC,
-            "inkling attention calibrate",
-        )?)?;
-        let f = module.load_function("stream_read_u4")?;
+        let module = Cuda::load(
+            &ctx,
+            &Cuda::compile(&ctx, CALIBRATE_SRC, "inkling attention calibrate")?,
+        )?;
+        let f = Cuda::kernel(&module, "stream_read_u4")?;
         let n = (plane.len() / 8) as i64;
-        let mut sink = stream.alloc_zeros::<f32>(1)?;
-        let cfg = cudarc::driver::LaunchConfig {
+        let mut sink = Cuda::alloc_zeros::<f32>(&stream, 1)?;
+        let cfg = LaunchDims {
             grid_dim: (72 * 8, 1, 1),
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };
         let us = time(&ctx, &stream, 20, || {
             for cache in &caches {
-                let mut b = stream.launch_builder(&f);
+                let mut b = Cuda::launch(&stream, &f);
                 b.arg(cache).arg(&n).arg(&mut sink);
                 // SAFETY: a grid-stride loop bounded by `n` 16-byte vectors
                 // of a cache that long; `sink` is never written.

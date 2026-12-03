@@ -33,6 +33,8 @@
 //! SKIPS — reporting that it skipped — without a driver, a supported device,
 //! or the model file, exactly as `gdn_proj_differential.rs` does.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -64,7 +66,7 @@ fn setup() -> Option<(Arc<CudaContext>, GgufFile, ModelConfig)> {
         println!("SKIPPED: no CUDA driver present");
         return None;
     }
-    let ctx = match CudaContext::new(0) {
+    let ctx = match Cuda::open(0) {
         Ok(c) => c,
         Err(e) => {
             println!("SKIPPED: could not create a context on device 0: {e}");
@@ -90,8 +92,8 @@ fn setup() -> Option<(Arc<CudaContext>, GgufFile, ModelConfig)> {
 }
 
 fn dtoh(stream: &Arc<CudaStream>, buf: &CudaSlice<f32>) -> Vec<f32> {
-    let v = stream.clone_dtoh(buf).expect("device read-back");
-    stream.synchronize().expect("sync");
+    let v = Cuda::download(stream, buf).expect("device read-back");
+    Cuda::synchronize(stream).expect("sync");
     v
 }
 
@@ -141,11 +143,11 @@ fn run_gates(
     tokens: usize,
 ) -> Gates {
     let n = tokens * heads;
-    let mut alpha = stream.alloc_zeros::<f32>(n).expect("alpha allocates");
-    let mut beta_raw = stream.alloc_zeros::<f32>(n).expect("beta_raw allocates");
-    let mut a_softplus = stream.alloc_zeros::<f32>(n).expect("a_softplus allocates");
-    let mut log_decay = stream.alloc_zeros::<f32>(n).expect("log_decay allocates");
-    let mut beta = stream.alloc_zeros::<f32>(n).expect("beta allocates");
+    let mut alpha = Cuda::alloc_zeros::<f32>(stream, n).expect("alpha allocates");
+    let mut beta_raw = Cuda::alloc_zeros::<f32>(stream, n).expect("beta_raw allocates");
+    let mut a_softplus = Cuda::alloc_zeros::<f32>(stream, n).expect("a_softplus allocates");
+    let mut log_decay = Cuda::alloc_zeros::<f32>(stream, n).expect("log_decay allocates");
+    let mut beta = Cuda::alloc_zeros::<f32>(stream, n).expect("beta allocates");
     block
         .alpha_beta_gates(
             stream,
@@ -201,7 +203,7 @@ fn the_q6_k_gate_kernel_matches_the_f32_one_on_the_values_it_encodes() {
     let Some((ctx, file, config)) = setup() else {
         return;
     };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let schema = WeightSchema::new(&config);
     let directory = schema.resolve(&file).expect("schema resolves");
     let geometry = GdnGeometry::from_config(&config, 8, 1e-6);
@@ -227,10 +229,13 @@ fn the_q6_k_gate_kernel_matches_the_f32_one_on_the_values_it_encodes() {
     let (packed_beta, ref_beta) = requantize(&dtoh(&stream, beta_f32));
     assert_eq!(ref_alpha.len(), hidden * heads);
 
-    let w_q6k_alpha = GateProjection::Q6K(stream.clone_htod(&packed_alpha).expect("upload alpha"));
-    let w_q6k_beta = GateProjection::Q6K(stream.clone_htod(&packed_beta).expect("upload beta"));
-    let w_f32_alpha = GateProjection::F32(stream.clone_htod(&ref_alpha).expect("upload alpha f32"));
-    let w_f32_beta = GateProjection::F32(stream.clone_htod(&ref_beta).expect("upload beta f32"));
+    let w_q6k_alpha =
+        GateProjection::Q6K(Cuda::upload(&stream, &packed_alpha).expect("upload alpha"));
+    let w_q6k_beta = GateProjection::Q6K(Cuda::upload(&stream, &packed_beta).expect("upload beta"));
+    let w_f32_alpha =
+        GateProjection::F32(Cuda::upload(&stream, &ref_alpha).expect("upload alpha f32"));
+    let w_f32_beta =
+        GateProjection::F32(Cuda::upload(&stream, &ref_beta).expect("upload beta f32"));
 
     let dt_bias = weights.dt_bias;
     let a = weights.a;
@@ -256,7 +261,7 @@ fn the_q6_k_gate_kernel_matches_the_f32_one_on_the_values_it_encodes() {
     for tokens in [1usize, 2, 7, 8, 9, 17] {
         let mut rng = Xorshift64Star::new(0x_6A11_E500 ^ tokens as u64);
         let x_host = rng.vec_f32(tokens * hidden, -1.0, 1.0);
-        let x = stream.clone_htod(&x_host).expect("upload x");
+        let x = Cuda::upload(&stream, &x_host).expect("upload x");
 
         let candidate = run_gates(
             &block,
@@ -293,7 +298,7 @@ fn a_mixed_format_gate_pair_is_rejected() {
     let Some((ctx, file, config)) = setup() else {
         return;
     };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let schema = WeightSchema::new(&config);
     let directory = schema.resolve(&file).expect("schema resolves");
     let geometry = GdnGeometry::from_config(&config, 8, 1e-6);
@@ -305,17 +310,17 @@ fn a_mixed_format_gate_pair_is_rejected() {
         panic!("this fixture stores the gates f32");
     };
     let (packed_alpha, _) = requantize(&dtoh(&stream, alpha_f32));
-    let w_q6k = GateProjection::Q6K(stream.clone_htod(&packed_alpha).expect("upload alpha"));
+    let w_q6k = GateProjection::Q6K(Cuda::upload(&stream, &packed_alpha).expect("upload alpha"));
 
     let hidden = geometry.hidden;
     let heads = geometry.value_heads;
     let n = heads;
-    let x = stream.alloc_zeros::<f32>(hidden).expect("x allocates");
-    let mut alpha = stream.alloc_zeros::<f32>(n).expect("alpha allocates");
-    let mut beta_raw = stream.alloc_zeros::<f32>(n).expect("beta_raw allocates");
-    let mut a_softplus = stream.alloc_zeros::<f32>(n).expect("a_softplus allocates");
-    let mut log_decay = stream.alloc_zeros::<f32>(n).expect("log_decay allocates");
-    let mut beta = stream.alloc_zeros::<f32>(n).expect("beta allocates");
+    let x = Cuda::alloc_zeros::<f32>(&stream, hidden).expect("x allocates");
+    let mut alpha = Cuda::alloc_zeros::<f32>(&stream, n).expect("alpha allocates");
+    let mut beta_raw = Cuda::alloc_zeros::<f32>(&stream, n).expect("beta_raw allocates");
+    let mut a_softplus = Cuda::alloc_zeros::<f32>(&stream, n).expect("a_softplus allocates");
+    let mut log_decay = Cuda::alloc_zeros::<f32>(&stream, n).expect("log_decay allocates");
+    let mut beta = Cuda::alloc_zeros::<f32>(&stream, n).expect("beta allocates");
 
     // Q6_K alpha against the file's own f32 beta.
     let err = block

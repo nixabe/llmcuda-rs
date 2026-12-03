@@ -19,6 +19,7 @@ llmcuda-log.workspace = true
 llmcuda-model.workspace = true
 llmcuda-gguf.workspace = true
 llmcuda-cuda.workspace = true
+llmcuda-backend.workspace = true
 cudarc = { version = "0.19.9", features = ["driver", "nvrtc", "fallback-dynamic-loading", "cuda-12040"] }
 llmcuda-cache.workspace = true
 llmcuda-sched.workspace = true

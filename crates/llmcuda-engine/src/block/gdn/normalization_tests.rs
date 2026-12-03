@@ -1,6 +1,8 @@
 //! Exact fusion checks and composed CPU references for normalized gates.
 
 use super::*;
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 
 #[test]
 fn normalized_gate_consumer_matches_separate_kernels_and_cpu_references() {
@@ -14,7 +16,7 @@ fn normalized_gate_consumer_matches_separate_kernels_and_cpu_references() {
         println!("SKIPPED: no CUDA driver present");
         return;
     }
-    let ctx = match CudaContext::new(0) {
+    let ctx = match Cuda::open(0) {
         Ok(ctx) => ctx,
         Err(error) => {
             println!("SKIPPED: could not create CUDA context: {error}");
@@ -25,7 +27,7 @@ fn normalized_gate_consumer_matches_separate_kernels_and_cpu_references() {
         println!("SKIPPED: device is below sm_75");
         return;
     }
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let g = GdnGeometry::from_config(&ModelConfig::qwen3_6_35b_a3b(), 4, 1e-6);
     let block = GdnBlock::new(&ctx, g).unwrap();
     let mut rng = Xorshift64Star::new(0x_92EA_2026);
@@ -37,15 +39,15 @@ fn normalized_gate_consumer_matches_separate_kernels_and_cpu_references() {
     bias[1] = -30.0;
     let decay = rng.vec_f32(g.value_heads, -4.0, -0.1);
     let w = GdnLayerWeights {
-        input_norm: stream.clone_htod(&norm_weight).unwrap(),
+        input_norm: Cuda::upload(&stream, &norm_weight).unwrap(),
         qkv: None,
         gate: None,
-        conv1d: stream.alloc_zeros(g.conv_kernel * g.conv_dim()).unwrap(),
-        alpha: GateProjection::F32(stream.clone_htod(&wa).unwrap()),
-        beta: GateProjection::F32(stream.clone_htod(&wb).unwrap()),
-        dt_bias: stream.clone_htod(&bias).unwrap(),
-        a: stream.clone_htod(&decay).unwrap(),
-        ssm_norm: stream.alloc_zeros(g.head_dim).unwrap(),
+        conv1d: Cuda::alloc_zeros(&stream, g.conv_kernel * g.conv_dim()).unwrap(),
+        alpha: GateProjection::F32(Cuda::upload(&stream, &wa).unwrap()),
+        beta: GateProjection::F32(Cuda::upload(&stream, &wb).unwrap()),
+        dt_bias: Cuda::upload(&stream, &bias).unwrap(),
+        a: Cuda::upload(&stream, &decay).unwrap(),
+        ssm_norm: Cuda::alloc_zeros(&stream, g.head_dim).unwrap(),
         out: None,
         qkv_fmt: ProjQuant::Q8_0,
         gate_fmt: ProjQuant::Q8_0,
@@ -71,7 +73,7 @@ fn normalized_gate_consumer_matches_separate_kernels_and_cpu_references() {
         if tokens > 1 {
             input[g.hidden..2 * g.hidden].fill(0.0);
         }
-        let hidden = stream.clone_htod(&input).unwrap();
+        let hidden = Cuda::upload(&stream, &input).unwrap();
         let mut separate = Scratch::new(&stream, &g, tokens).unwrap();
         let mut fused = Scratch::new(&stream, &g, tokens).unwrap();
         let run_gates = |s: &mut Scratch| {
@@ -138,9 +140,9 @@ fn normalized_gate_consumer_matches_separate_kernels_and_cpu_references() {
         .into_iter()
         .enumerate()
         {
-            let a = stream.clone_dtoh(a).unwrap();
-            let b = stream.clone_dtoh(b).unwrap();
-            stream.synchronize().unwrap();
+            let a = Cuda::download(&stream, a).unwrap();
+            let b = Cuda::download(&stream, b).unwrap();
+            Cuda::synchronize(&stream).unwrap();
             for (index, (av, bv)) in a.iter().zip(&b).enumerate() {
                 assert_eq!(
                     av.to_bits(),

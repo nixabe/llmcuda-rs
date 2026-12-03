@@ -27,6 +27,8 @@
 //! synthetic score by 6.2e-3 and failed, and a wrong layout, transposed
 //! weight, dropped bias or mis-indexed span moves scores by O(0.1).
 
+use llmcuda_backend::{Backend, EventKind};
+use llmcuda_cuda::Cuda;
 use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
@@ -564,8 +566,8 @@ fn device() -> Option<(Arc<CudaContext>, Arc<CudaStream>)> {
     if !driver_available() {
         return None;
     }
-    let ctx = CudaContext::new(0).ok()?;
-    let stream = ctx.default_stream();
+    let ctx = Cuda::open(0).ok()?;
+    let stream = Cuda::default_stream(&ctx);
     Some((ctx, stream))
 }
 
@@ -626,13 +628,13 @@ fn synthetic_head_matches_the_scalar_reference() {
     for (fmt, case) in runs {
         let lm_bytes = fmt.encode(&table);
         let row_bytes = lm_bytes.len() / VOCAB;
-        let lm_dev: CudaSlice<u8> = stream.clone_htod(&lm_bytes).unwrap();
+        let lm_dev: CudaSlice<u8> = Cuda::upload(&stream, &lm_bytes).unwrap();
         let p = case.positions;
         let tokens: Vec<i32> = (0..p)
             .map(|_| rng.next_u32_below(VOCAB as u32) as i32)
             .collect();
         let hidden = hidden_states(&mut rng, p, HIDDEN, &gain);
-        let hidden_dev = stream.clone_htod(&hidden).unwrap();
+        let hidden_dev = Cuda::upload(&stream, &hidden).unwrap();
 
         let want = joint_schema_head(
             &host,
@@ -702,11 +704,10 @@ fn requests_outside_the_limits_are_refused() {
         max_options: 3,
     };
     let mut head = DecisionHead::from_weights(&ctx, &stream, &host, limits).unwrap();
-    let lm: CudaSlice<u8> = stream
-        .clone_htod(&Fmt::Q8_0.encode(&vec![0.01; VOCAB * HIDDEN]))
-        .unwrap();
+    let lm: CudaSlice<u8> =
+        Cuda::upload(&stream, &Fmt::Q8_0.encode(&vec![0.01; VOCAB * HIDDEN])).unwrap();
     let lm_head = HeadTensor::q8_0(&lm);
-    let hidden = stream.clone_htod(&vec![0.5f32; 32 * HIDDEN]).unwrap();
+    let hidden = Cuda::upload(&stream, &vec![0.5f32; 32 * HIDDEN]).unwrap();
     let tokens = [1i32; 32];
     let qs = [q(QuestionType::Choice, 0, 2)];
     let os = [o(0, 2, 4)];
@@ -811,7 +812,7 @@ fn real_head_matches_the_scalar_reference() {
     let vocab = info.dims[1] as usize;
     let out_bytes = file.tensor_bytes("output.weight").unwrap();
     let row_bytes = out_bytes.len() / vocab;
-    let lm_dev: CudaSlice<u8> = stream.clone_htod(out_bytes).unwrap();
+    let lm_dev: CudaSlice<u8> = Cuda::upload(&stream, out_bytes).unwrap();
     let gain = file
         .tensor_bytes("output_norm.weight")
         .map(dequantize_row_f32)
@@ -883,7 +884,7 @@ fn real_head_matches_the_scalar_reference() {
             .map(|_| rng.next_u32_below(vocab as u32) as i32)
             .collect();
         let hidden = hidden_states(&mut rng, p, hidden_size, &gain);
-        let hidden_dev = stream.clone_htod(&hidden).unwrap();
+        let hidden_dev = Cuda::upload(&stream, &hidden).unwrap();
         let started = std::time::Instant::now();
         let want = joint_schema_head(&host, &hidden, &tokens, &questions, &options, decode_row);
         println!(
@@ -937,20 +938,15 @@ fn real_head_matches_the_scalar_reference() {
         let tokens: Vec<i32> = (0..p)
             .map(|_| rng.next_u32_below(vocab as u32) as i32)
             .collect();
-        let hidden = stream
-            .clone_htod(&hidden_states(&mut rng, p, hidden_size, &gain))
-            .unwrap();
+        let hidden =
+            Cuda::upload(&stream, &hidden_states(&mut rng, p, hidden_size, &gain)).unwrap();
         let questions = vec![q(Noul, 0, 12), q(Choice, 40, 61), q(Score, 120, 133)];
         let options = options.clone();
         let mut times = Vec::new();
         for i in 0..6 {
-            let start = ctx
-                .new_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))
-                .unwrap();
-            let end = ctx
-                .new_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))
-                .unwrap();
-            start.record(&stream).unwrap();
+            let start = Cuda::new_event(&ctx, EventKind::Timing).unwrap();
+            let end = Cuda::new_event(&ctx, EventKind::Timing).unwrap();
+            Cuda::record_event(&start, &stream).unwrap();
             head.forward(
                 &stream,
                 &hidden,
@@ -965,8 +961,8 @@ fn real_head_matches_the_scalar_reference() {
                 &mut scores,
             )
             .unwrap();
-            end.record(&stream).unwrap();
-            let ms = start.elapsed_ms(&end).unwrap();
+            Cuda::record_event(&end, &stream).unwrap();
+            let ms = Cuda::elapsed_ms(&start, &end).unwrap();
             if i > 0 {
                 times.push(ms);
             }

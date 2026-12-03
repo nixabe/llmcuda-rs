@@ -75,6 +75,8 @@
 #[path = "golden.rs"]
 mod golden;
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -225,7 +227,7 @@ fn device() -> Option<Arc<CudaContext>> {
         println!("SKIPPED: no CUDA driver present");
         return None;
     }
-    let ctx = match CudaContext::new(0) {
+    let ctx = match Cuda::open(0) {
         Ok(c) => c,
         Err(e) => {
             println!("SKIPPED: could not create a context on device 0: {e}");
@@ -315,7 +317,7 @@ fn run_block_on(
 
     let t0 = Instant::now();
     let w = MoeLayerWeights::upload(stream, file, directory, layer, &geom).expect("upload weights");
-    stream.synchronize().expect("sync");
+    Cuda::synchronize(stream).expect("sync");
     let upload = t0.elapsed();
 
     // The block's input is llama.cpp's own post-mixer residual, so nothing
@@ -327,34 +329,28 @@ fn run_block_on(
     );
     let mut residual = residual_ref.f32_data.clone();
     residual.resize(geom.max_tokens * geom.hidden, 0.0);
-    let d_residual = stream.clone_htod(&residual).expect("upload residual");
+    let d_residual = Cuda::upload(stream, &residual).expect("upload residual");
 
-    let mut d_ffn = stream
-        .alloc_zeros::<f32>(geom.max_tokens * geom.hidden)
-        .expect("ffn_out allocates");
-    let mut d_lout = stream
-        .alloc_zeros::<f32>(geom.max_tokens * geom.hidden)
-        .expect("l_out allocates");
+    let mut d_ffn =
+        Cuda::alloc_zeros::<f32>(stream, geom.max_tokens * geom.hidden).expect("ffn_out allocates");
+    let mut d_lout =
+        Cuda::alloc_zeros::<f32>(stream, geom.max_tokens * geom.hidden).expect("l_out allocates");
 
     let t1 = Instant::now();
     block
         .forward(stream, &w, &d_residual, n_tokens, &mut d_ffn, &mut d_lout)
         .expect("moe block forward");
-    stream.synchronize().expect("sync");
+    Cuda::synchronize(stream).expect("sync");
     let compute = t1.elapsed();
 
     let run = BlockRun {
-        normed: stream.clone_dtoh(block.normed()).expect("normed back"),
-        routed: stream.clone_dtoh(block.routed()).expect("routed back"),
-        shexp_ungated: stream
-            .clone_dtoh(block.shared_ungated())
-            .expect("shared back"),
-        gate: stream.clone_dtoh(block.shared_gate()).expect("gate back"),
-        router_logits: stream
-            .clone_dtoh(block.router_logits())
-            .expect("logits back"),
-        ffn_out: stream.clone_dtoh(&d_ffn).expect("ffn_out back"),
-        l_out: stream.clone_dtoh(&d_lout).expect("l_out back"),
+        normed: Cuda::download(stream, block.normed()).expect("normed back"),
+        routed: Cuda::download(stream, block.routed()).expect("routed back"),
+        shexp_ungated: Cuda::download(stream, block.shared_ungated()).expect("shared back"),
+        gate: Cuda::download(stream, block.shared_gate()).expect("gate back"),
+        router_logits: Cuda::download(stream, block.router_logits()).expect("logits back"),
+        ffn_out: Cuda::download(stream, &d_ffn).expect("ffn_out back"),
+        l_out: Cuda::download(stream, &d_lout).expect("l_out back"),
         quants: w.expert_quants(),
         shared_quants: w.shared_quants(),
         router_types: w.router_types(),
@@ -362,7 +358,7 @@ fn run_block_on(
         upload,
         compute,
     };
-    stream.synchronize().expect("sync");
+    Cuda::synchronize(stream).expect("sync");
     run
 }
 
@@ -455,7 +451,7 @@ fn the_mtp_blocks_bf16_routers_load_and_run_but_nothing_here_verifies_their_numb
     let config = ModelConfig::qwen3_6_35b_a3b();
     let schema = WeightSchema::with_mtp(&config);
     let directory = schema.resolve(&file).expect("schema resolves");
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
 
     let mtp = config.num_layers;
     let (router_ty, gate_ty) = (
@@ -553,7 +549,7 @@ fn the_moe_block_matches_llama_cpp_at_every_captured_waypoint() {
     let config = ModelConfig::qwen3_6_35b_a3b();
     let schema = WeightSchema::new(&config);
     let directory = schema.resolve(&file).expect("schema resolves");
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
 
     let geom = MoeBlock::geometry_for(&config, BLOCK_SIZE, MAX_TOKENS).expect("the routed model");
     let eps = MoeBlock::eps_from(&config, &file);
@@ -725,7 +721,7 @@ fn the_shared_experts_gate_recovered_from_the_golden_is_a_per_token_sigmoid() {
     let config = ModelConfig::qwen3_6_35b_a3b();
     let schema = WeightSchema::new(&config);
     let directory = schema.resolve(&file).expect("schema resolves");
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
 
     let geom = MoeBlock::geometry_for(&config, BLOCK_SIZE, MAX_TOKENS).expect("the routed model");
     let eps = MoeBlock::eps_from(&config, &file);
@@ -901,7 +897,7 @@ fn the_routed_path_agrees_with_the_cpu_reference_which_separates_routing_from_th
     let config = ModelConfig::qwen3_6_35b_a3b();
     let schema = WeightSchema::new(&config);
     let directory = schema.resolve(&file).expect("schema resolves");
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
 
     let geom = MoeBlock::geometry_for(&config, BLOCK_SIZE, MAX_TOKENS).expect("the routed model");
     let eps = MoeBlock::eps_from(&config, &file);

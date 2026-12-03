@@ -19,10 +19,12 @@
 //! `LLMCUDA_BENCH_SEQS` (default 3) and `LLMCUDA_BENCH_TOKENS` (default
 //! 2046) set the batch and the tokens per sequence.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use cudarc::driver::{CudaContext, CudaSlice};
+use cudarc::driver::CudaSlice;
 use llmcuda_cuda::device::{DeviceInfo, driver_available};
 use llmcuda_cuda::kernels::gdn_chunked::GdnChunkedKernels;
 use llmcuda_engine::block::gdn::{GdnBlock, GdnGeometry};
@@ -73,13 +75,13 @@ fn env_usize(name: &str, default: usize) -> usize {
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let ctx = CudaContext::new(0)?;
+    let ctx = Cuda::open(0)?;
     let info = DeviceInfo::from_context(0, &ctx)?;
     if !info.is_supported() {
         warn!("SKIPPED: device 0 is below the sm_75 minimum");
         return Ok(());
     }
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let g = ModelConfig::qwen3_6_35b_a3b().gdn;
     let head_dim = g.head_dim as usize;
     let value_heads = g.value_heads as usize;
@@ -101,15 +103,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut rng = Rng(0x5EED_6D17_2026);
     let mut gen_vec =
         |n: usize, lo: f32, hi: f32| -> Vec<f32> { (0..n).map(|_| rng.f32(lo, hi)).collect() };
-    let d_q = stream.clone_htod(&gen_vec(total * qk_heads * head_dim, -1.0, 1.0))?;
-    let d_k = stream.clone_htod(&gen_vec(total * qk_heads * head_dim, -1.0, 1.0))?;
-    let d_v = stream.clone_htod(&gen_vec(total * value_heads * head_dim, -1.0, 1.0))?;
-    let d_g = stream.clone_htod(&gen_vec(total * value_heads, -0.2, 0.0))?;
-    let d_b = stream.clone_htod(&gen_vec(total * value_heads, 0.0, 1.0))?;
+    let d_q = Cuda::upload(&stream, &gen_vec(total * qk_heads * head_dim, -1.0, 1.0))?;
+    let d_k = Cuda::upload(&stream, &gen_vec(total * qk_heads * head_dim, -1.0, 1.0))?;
+    let d_v = Cuda::upload(&stream, &gen_vec(total * value_heads * head_dim, -1.0, 1.0))?;
+    let d_g = Cuda::upload(&stream, &gen_vec(total * value_heads, -0.2, 0.0))?;
+    let d_b = Cuda::upload(&stream, &gen_vec(total * value_heads, 0.0, 1.0))?;
     let state0 = gen_vec(value_heads * head_dim * head_dim, -0.1, 0.1);
-    let mut d_out = stream.alloc_zeros::<f32>(total * value_heads * head_dim)?;
+    let mut d_out = Cuda::alloc_zeros::<f32>(&stream, total * value_heads * head_dim)?;
     let mut states: Vec<CudaSlice<f32>> = (0..seqs)
-        .map(|_| stream.clone_htod(&state0))
+        .map(|_| Cuda::upload(&stream, &state0))
         .collect::<Result<_, _>>()?;
 
     // One launch of the batched scan from the same initial states.
@@ -119,10 +121,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
      -> Result<(), Box<dyn std::error::Error>> {
         let ptrs: Vec<u64> = states
             .iter_mut()
-            .map(|s| {
-                use cudarc::driver::DevicePtrMut;
-                s.device_ptr_mut(&stream).0
-            })
+            .map(|s| Cuda::address(s, &stream).raw())
             .collect();
         // SAFETY: every pointer is a live, distinct
         // `[value_heads][head_dim][head_dim]` state held mutably for the
@@ -150,13 +149,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     for fold in [false, true] {
         kernels.set_scan_fold(fold);
         for s in states.iter_mut() {
-            stream.memcpy_htod(&state0, s)?;
+            Cuda::copy_from_host(&stream, &state0, s, 0)?;
         }
         launch(&kernels, &mut states, &mut d_out)?;
-        stream.synchronize()?;
-        let out = stream.clone_dtoh(&d_out)?;
-        let state = stream.clone_dtoh(&states[seqs - 1])?;
-        stream.synchronize()?;
+        Cuda::synchronize(&stream)?;
+        let out = Cuda::download(&stream, &d_out)?;
+        let state = Cuda::download(&stream, &states[seqs - 1])?;
+        Cuda::synchronize(&stream)?;
         match &reference {
             None => reference = Some((out, state)),
             Some((ref_out, ref_state)) => {
@@ -194,12 +193,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             for _ in 0..WARMUP {
                 launch(&kernels, &mut states, &mut d_out)?;
             }
-            stream.synchronize()?;
+            Cuda::synchronize(&stream)?;
             let t0 = Instant::now();
             for _ in 0..REPS {
                 launch(&kernels, &mut states, &mut d_out)?;
             }
-            stream.synchronize()?;
+            Cuda::synchronize(&stream)?;
             ms[arm].push(t0.elapsed().as_secs_f64() * 1e3 / REPS as f64);
         }
     }
@@ -222,42 +221,41 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let conv_dim = geometry.conv_dim();
     let conv_kernel = geometry.conv_kernel;
     let seq_conv = tokens * conv_dim;
-    let d_x = stream.clone_htod(&gen_vec(total * conv_dim, -2.0, 2.0))?;
-    let d_w = stream.clone_htod(&gen_vec(conv_dim * conv_kernel, -0.5, 0.5))?;
+    let d_x = Cuda::upload(&stream, &gen_vec(total * conv_dim, -2.0, 2.0))?;
+    let d_w = Cuda::upload(&stream, &gen_vec(conv_dim * conv_kernel, -0.5, 0.5))?;
     let mut caches: Vec<CudaSlice<f32>> = (0..seqs)
-        .map(|_| stream.alloc_zeros::<f32>(geometry.conv_state_len()))
+        .map(|_| Cuda::alloc_zeros::<f32>(&stream, geometry.conv_state_len()))
         .collect::<Result<_, _>>()?;
     let xs: Vec<CudaSlice<f32>> = (0..seqs)
         .map(|seq| {
-            let mut own = stream.alloc_zeros::<f32>(seq_conv)?;
-            stream.memcpy_dtod(&d_x.slice(seq * seq_conv..(seq + 1) * seq_conv), &mut own)?;
+            let mut own = Cuda::alloc_zeros::<f32>(&stream, seq_conv)?;
+            Cuda::copy(&stream, &d_x, seq * seq_conv, &mut own, 0, seq_conv)?;
             Ok::<_, cudarc::driver::DriverError>(own)
         })
         .collect::<Result<_, _>>()?;
     let mut conv_raw: Vec<CudaSlice<f32>> = (0..seqs)
-        .map(|_| stream.alloc_zeros::<f32>(seq_conv))
+        .map(|_| Cuda::alloc_zeros::<f32>(&stream, seq_conv))
         .collect::<Result<_, _>>()?;
     // The pass convolves every sequence into one flattened buffer, which the
     // SiLU then reads. Here each sequence convolves into its own buffer and
     // the SiLU reads a flattened one of the same size holding other values:
     // the same launches over the same bytes, which is all the timing needs.
-    let conv_all = stream.clone_htod(&gen_vec(total * conv_dim, -2.0, 2.0))?;
-    let mut silu = stream.alloc_zeros::<f32>(total * conv_dim)?;
-    let mut q = stream.alloc_zeros::<f32>(total * geometry.key_dim())?;
-    let mut k = stream.alloc_zeros::<f32>(total * geometry.key_dim())?;
-    let mut v = stream.alloc_zeros::<f32>(total * geometry.value_dim())?;
+    let conv_all = Cuda::upload(&stream, &gen_vec(total * conv_dim, -2.0, 2.0))?;
+    let mut silu = Cuda::alloc_zeros::<f32>(&stream, total * conv_dim)?;
+    let mut q = Cuda::alloc_zeros::<f32>(&stream, total * geometry.key_dim())?;
+    let mut k = Cuda::alloc_zeros::<f32>(&stream, total * geometry.key_dim())?;
+    let mut v = Cuda::alloc_zeros::<f32>(&stream, total * geometry.value_dim())?;
     kernels.set_scan_fold(true);
 
     let mut whole = |fused: bool| -> Result<(), Box<dyn std::error::Error>> {
-        use cudarc::driver::DevicePtrMut;
         let state_ptrs: Vec<u64> = states
             .iter_mut()
-            .map(|s| s.device_ptr_mut(&stream).0)
+            .map(|s| Cuda::address(s, &stream).raw())
             .collect();
         if fused {
             let cache_ptrs: Vec<u64> = caches
                 .iter_mut()
-                .map(|c| c.device_ptr_mut(&stream).0)
+                .map(|c| Cuda::address(c, &stream).raw())
                 .collect();
             // SAFETY: live, distinct states and caches of the geometry's
             // lengths, held for the call; buffers allocated above at
@@ -327,12 +325,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             for _ in 0..WARMUP {
                 whole(arm == 1)?;
             }
-            stream.synchronize()?;
+            Cuda::synchronize(&stream)?;
             let t0 = Instant::now();
             for _ in 0..REPS {
                 whole(arm == 1)?;
             }
-            stream.synchronize()?;
+            Cuda::synchronize(&stream)?;
             ms[arm].push(t0.elapsed().as_secs_f64() * 1e3 / REPS as f64);
         }
     }

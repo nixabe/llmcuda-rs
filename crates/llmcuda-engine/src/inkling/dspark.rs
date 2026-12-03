@@ -32,6 +32,8 @@
 //! positions when the caller asks, which truncates what that layer sees
 //! and nothing else.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
@@ -101,7 +103,7 @@ impl Window {
                 // SAFETY: both ranges are inside the buffer and disjoint.
                 let src = unsafe { subslice(stream, buf, (shift + moved) * kv, piece * kv) };
                 let mut dst = unsafe { subslice(stream, buf, moved * kv, piece * kv) };
-                stream.memcpy_dtod(&*src, &mut *dst)?;
+                Cuda::copy_all(stream, &*src, &mut *dst)?;
             }
             moved += piece;
         }
@@ -294,7 +296,7 @@ impl DSpark {
                 .map(|b| u16::from_le_bytes(*b))
                 .collect();
             l.bytes += elements * 2;
-            stream.clone_htod(&words)?
+            Cuda::upload(stream, &words)?
         };
         let mask_rows = {
             let (_, _, elements) = l.info("mask_embd.weight")?;
@@ -303,7 +305,7 @@ impl DSpark {
             }
             elements / n
         };
-        let f = |len: usize| stream.alloc_zeros::<f32>(len);
+        let f = |len: usize| Cuda::alloc_zeros::<f32>(stream, len);
         let widest = n.max(qd).max(ffn);
         let half_len = (max_rows * n).max(block * widest).max(2 * rank + 2 * n);
         let attn =
@@ -317,7 +319,7 @@ impl DSpark {
             mask_embd: l.floats("mask_embd.weight", mask_rows * n)?,
             mixes: {
                 l.bytes += mixes.len() * 4;
-                stream.clone_htod(&mixes)?
+                Cuda::upload(stream, &mixes)?
             },
             markov_ctx_norm: l.floats("markov_ctx_norm.weight", n)?,
             w1,
@@ -338,8 +340,8 @@ impl DSpark {
             ctx_k_normed: f(max_rows * kv)?,
             ctx_k_roped: f(max_rows * kv)?,
             ctx_v: f(max_rows * kv)?,
-            half: stream.alloc_zeros::<u16>(half_len)?,
-            d_id: stream.alloc_zeros::<i32>(1)?,
+            half: Cuda::alloc_zeros::<u16>(stream, half_len)?,
+            d_id: Cuda::alloc_zeros::<i32>(stream, 1)?,
             anchor: f(n)?,
             host_embd: Vec::with_capacity(n),
             x: f(block * n)?,
@@ -362,8 +364,8 @@ impl DSpark {
             projected: f(3 * rank)?,
             markov: f(rank)?,
             bias: f(vocab)?,
-            picks: stream.alloc_zeros::<i32>(block)?,
-            positions: stream.alloc_zeros::<i32>(1 + 2 * config.num_layers as usize)?,
+            picks: Cuda::alloc_zeros::<i32>(stream, block)?,
+            positions: Cuda::alloc_zeros::<i32>(stream, 1 + 2 * config.num_layers as usize)?,
             host_positions: vec![0; 1 + 2 * config.num_layers as usize],
             host_picks: vec![0; block],
             config,
@@ -397,8 +399,8 @@ impl DSpark {
                 .config
                 .cache_shape(l, capacity, self.max_rows, self.full_keep);
             layers.push(Window {
-                k: stream.alloc_zeros::<u16>(cap * kv)?,
-                v: stream.alloc_zeros::<u16>(cap * kv)?,
+                k: Cuda::alloc_zeros::<u16>(stream, cap * kv)?,
+                v: Cuda::alloc_zeros::<u16>(stream, cap * kv)?,
                 cap,
                 keep,
                 base: 0,
@@ -407,7 +409,7 @@ impl DSpark {
         }
         Ok(DSparkContext {
             layers,
-            f_rnn: stream.alloc_zeros::<f32>(self.config.hidden_size as usize)?,
+            f_rnn: Cuda::alloc_zeros::<f32>(stream, self.config.hidden_size as usize)?,
             start: 0,
             end: 0,
         })
@@ -454,7 +456,7 @@ impl DSpark {
             w.make_room(stream, pos, rows, kv)?;
             self.host_positions[1 + l] = (pos - w.base) as i32;
         }
-        stream.memcpy_htod(&self.host_positions, &mut self.positions)?;
+        Cuda::copy_from_host(stream, &self.host_positions, &mut self.positions, 0)?;
         // SAFETY (every view below): a prefix or an element range of a
         // buffer this struct owns, sized at construction for `max_rows`.
         let at = unsafe { subslice(stream, &self.positions, 0, 1) };
@@ -612,13 +614,13 @@ impl DSpark {
             self.host_positions[1 + l] = (position - w.base) as i32;
             self.host_positions[1 + layers + l] = (end - 1 - start) as i32;
         }
-        stream.memcpy_htod(&self.host_positions, &mut self.positions)?;
+        Cuda::copy_from_host(stream, &self.host_positions, &mut self.positions, 0)?;
         // SAFETY (every view below): a prefix, a row or an element of a
         // buffer this struct owns, sized at construction for a whole block.
         let at = unsafe { subslice(stream, &self.positions, 0, 1) };
 
         // The committed token's normalized embedding, then the mask rows.
-        stream.memcpy_htod(&[id_last], &mut self.d_id)?;
+        Cuda::copy_from_host(stream, &[id_last], &mut self.d_id, 0)?;
         model.embed(
             stream,
             &[id_last],
@@ -633,7 +635,7 @@ impl DSpark {
                 .rms_norm(stream, &self.anchor, &self.tok_norm, &mut first, 1, n, eps)?;
             let masks = unsafe { subslice(stream, &self.mask_embd, 0, n_draft * n) };
             let mut rest = unsafe { subslice(stream, &self.x, n, n_draft * n) };
-            stream.memcpy_dtod(&*masks, &mut *rest)?;
+            Cuda::copy_all(stream, &*masks, &mut *rest)?;
         }
 
         for (l, layer) in self.layers.iter().enumerate() {
@@ -780,10 +782,10 @@ impl DSpark {
 
         // The Markov head along the block: each slot's logits biased by a
         // state the tokens before it moved, and its token the largest.
-        stream.memset_zeros(&mut self.state)?;
+        Cuda::zero(stream, &mut self.state)?;
         {
             let mut first = unsafe { subslice(stream, &self.picks, 0, 1) };
-            stream.memcpy_htod(&[id_last], &mut *first)?;
+            Cuda::copy_from_host(stream, &[id_last], &mut *first, 0)?;
         }
         for i in 1..=n_draft {
             let prev = unsafe { subslice(stream, &self.picks, i - 1, 1) };
@@ -834,8 +836,8 @@ impl DSpark {
                 &mut pick,
             )?;
         }
-        stream.memcpy_dtoh(&self.picks, &mut self.host_picks)?;
-        stream.synchronize()?;
+        Cuda::copy_to_host(stream, &self.picks, 0, &mut self.host_picks)?;
+        Cuda::synchronize(stream)?;
         out.extend_from_slice(&self.host_picks[1..=n_draft]);
         Ok(())
     }

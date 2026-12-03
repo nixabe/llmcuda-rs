@@ -22,10 +22,12 @@
 //! prompt-sized buffers are the memory (`[positions][width]`) and one layer's
 //! K/V (`[positions][2 * width]`).
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::cell::Cell;
 use std::sync::Arc;
 
-use cudarc::driver::{CudaContext, CudaSlice, CudaStream, DevicePtr};
+use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use llmcuda_cuda::kernels::decision::{
     Attention as AttnLaunch, DecisionKernelError, DecisionKernels, Gemm, RowFormat, RowNorm,
     Scratch,
@@ -122,16 +124,16 @@ struct Buf {
 
 impl Buf {
     fn upload(al: &Alloc<'_>, data: &[f32]) -> Result<Self, DecisionHeadError> {
-        let slice = al.stream.clone_htod(data)?;
+        let slice = Cuda::upload(al.stream, data)?;
         al.add(4 * slice.len());
-        let ptr = slice.device_ptr(al.stream).0;
+        let ptr = Cuda::address(&slice, al.stream).raw();
         Ok(Self { slice, ptr })
     }
 
     fn zeros(al: &Alloc<'_>, len: usize) -> Result<Self, DecisionHeadError> {
-        let slice = al.stream.alloc_zeros::<f32>(len.max(1))?;
+        let slice = Cuda::alloc_zeros::<f32>(al.stream, len.max(1))?;
         al.add(4 * slice.len());
-        let ptr = slice.device_ptr(al.stream).0;
+        let ptr = Cuda::address(&slice, al.stream).raw();
         Ok(Self { slice, ptr })
     }
 }
@@ -431,12 +433,12 @@ impl DecisionHead {
         } = limits;
         let rows = nq.max(no);
         let meta_len = meta_len(limits);
-        let meta = stream.alloc_zeros::<i32>(meta_len)?;
+        let meta = Cuda::alloc_zeros::<i32>(stream, meta_len)?;
         al.add(4 * meta_len);
-        let meta_ptr = meta.device_ptr(stream).0;
-        let scores = stream.alloc_zeros::<f32>(no)?;
+        let meta_ptr = Cuda::address(&meta, stream).raw();
+        let scores = Cuda::alloc_zeros::<f32>(stream, no)?;
         al.add(4 * no);
-        let scores_ptr = scores.device_ptr(stream).0;
+        let scores_ptr = Cuda::address(&scores, stream).raw();
         let attn_capacity =
             DecisionKernels::attention_scratch(ATTN_SPLIT_ROWS, w.heads, head_dim, 1);
         let ws = Workspace {
@@ -642,14 +644,11 @@ impl DecisionHead {
         let fmt = self.validate(hidden, positions, tokens, questions, options, &lm_head)?;
         self.stage(positions, tokens, questions, options);
         let used = meta_tokens_at(self.limits) + positions;
-        {
-            let mut dst = self.ws.meta.slice_mut(0..used);
-            stream.memcpy_htod(&self.meta_host[..used], &mut dst)?;
-        }
-        // The guards record their read events when dropped, after the head
-        // is queued, so a later writer on another stream orders after it.
-        let (hidden_ptr, hidden_read) = hidden.device_ptr(stream);
-        let (table_ptr, table_read) = lm_head.bytes.device_ptr(stream);
+        Cuda::copy_from_host(stream, &self.meta_host[..used], &mut self.ws.meta, 0)?;
+        // Both are read on `stream` only; a writer on another stream is the
+        // caller's to order after this head.
+        let hidden_ptr = Cuda::address(hidden, stream).raw();
+        let table_ptr = Cuda::address(lm_head.bytes, stream).raw();
         self.run(
             stream,
             hidden_ptr,
@@ -659,10 +658,9 @@ impl DecisionHead {
             questions.len(),
             options.len(),
         )?;
-        drop((hidden_read, table_read));
         let no = options.len();
-        stream.memcpy_dtoh(&self.ws.scores.slice(0..no), &mut self.scores_host[..no])?;
-        stream.synchronize()?;
+        Cuda::copy_to_host(stream, &self.ws.scores, 0, &mut self.scores_host[..no])?;
+        Cuda::synchronize(stream)?;
         scores.extend_from_slice(&self.scores_host[..no]);
         Ok(())
     }
@@ -683,9 +681,8 @@ impl DecisionHead {
         }
         let n = positions * self.width;
         let mut out = vec![0.0; n];
-        let view = self.ws.memory.slice.slice(0..n);
-        stream.memcpy_dtoh(&view, &mut out)?;
-        stream.synchronize()?;
+        Cuda::copy_to_host(stream, &self.ws.memory.slice, 0, &mut out)?;
+        Cuda::synchronize(stream)?;
         Ok(out)
     }
 

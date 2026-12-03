@@ -67,13 +67,11 @@
 //! [`super::dequant`] — NVRTC has no include path, so `<cuda_fp16.h>` is
 //! unreachable.
 
+use crate::backend::Cuda;
+use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
 use std::sync::Arc;
 
-use cudarc::driver::{
-    CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError, LaunchConfig, PushKernelArg,
-};
-
-use super::compile;
+use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError};
 
 /// Elements per Q8_0 block, and serialized bytes per block.
 ///
@@ -1393,9 +1391,9 @@ impl LmHeadKernels {
             return Err(bad("vocabulary exceeds the grid.x limit"));
         }
 
-        let ptx = compile(LM_HEAD_SRC, "lm_head").map_err(LmHeadError::Compile)?;
-        let module = ctx.load_module(ptx)?;
-        let rust = ctx.load_module(cudarc::nvrtc::Ptx::from_src(super::RUST_KERNELS_PTX))?;
+        let ptx = Cuda::compile(ctx, LM_HEAD_SRC, "lm_head").map_err(LmHeadError::Compile)?;
+        let module = Cuda::load(ctx, &ptx)?;
+        let rust = super::load_rust_kernels(ctx)?;
         // The row tile only serves whole groups of RT adjacent rows; a vocab
         // that is not a multiple of RT would leave the last group partially
         // live, which the kernel does not guard. The real 248,320-entry head
@@ -1407,91 +1405,91 @@ impl LmHeadKernels {
                 } else {
                     "lm_head_gemv_b3r2"
                 };
-                Some((module.load_function(name)?, rt))
+                Some((Cuda::kernel(&module, name)?, rt))
             }
             _ => None,
         };
         let bf16_b3_row_tile = match &b3_row_tile {
-            Some((_, 4)) => Some(module.load_function("lm_head_bf16_b3r4")?),
-            Some((_, _)) => Some(module.load_function("lm_head_bf16_b3r2")?),
+            Some((_, 4)) => Some(Cuda::kernel(&module, "lm_head_bf16_b3r4")?),
+            Some((_, _)) => Some(Cuda::kernel(&module, "lm_head_bf16_b3r2")?),
             None => None,
         };
         Ok(Self {
             tiles: [
-                module.load_function("lm_head_gemv_b1")?,
-                module.load_function("lm_head_gemv_b2")?,
-                module.load_function("lm_head_gemv_b3")?,
-                module.load_function("lm_head_gemv_b4")?,
-                module.load_function("lm_head_gemv_b5")?,
-                module.load_function("lm_head_gemv_b6")?,
-                module.load_function("lm_head_gemv_b7")?,
-                module.load_function("lm_head_gemv_b8")?,
+                Cuda::kernel(&module, "lm_head_gemv_b1")?,
+                Cuda::kernel(&module, "lm_head_gemv_b2")?,
+                Cuda::kernel(&module, "lm_head_gemv_b3")?,
+                Cuda::kernel(&module, "lm_head_gemv_b4")?,
+                Cuda::kernel(&module, "lm_head_gemv_b5")?,
+                Cuda::kernel(&module, "lm_head_gemv_b6")?,
+                Cuda::kernel(&module, "lm_head_gemv_b7")?,
+                Cuda::kernel(&module, "lm_head_gemv_b8")?,
             ],
             bf16_tiles: [
-                module.load_function("lm_head_bf16_b1")?,
-                module.load_function("lm_head_bf16_b2")?,
-                module.load_function("lm_head_bf16_b3")?,
-                module.load_function("lm_head_bf16_b4")?,
-                module.load_function("lm_head_bf16_b5")?,
-                module.load_function("lm_head_bf16_b6")?,
-                module.load_function("lm_head_bf16_b7")?,
-                module.load_function("lm_head_bf16_b8")?,
+                Cuda::kernel(&module, "lm_head_bf16_b1")?,
+                Cuda::kernel(&module, "lm_head_bf16_b2")?,
+                Cuda::kernel(&module, "lm_head_bf16_b3")?,
+                Cuda::kernel(&module, "lm_head_bf16_b4")?,
+                Cuda::kernel(&module, "lm_head_bf16_b5")?,
+                Cuda::kernel(&module, "lm_head_bf16_b6")?,
+                Cuda::kernel(&module, "lm_head_bf16_b7")?,
+                Cuda::kernel(&module, "lm_head_bf16_b8")?,
             ],
             q6_k_tiles: [
-                module.load_function("lm_head_q6_k_b1")?,
-                module.load_function("lm_head_q6_k_b2")?,
-                module.load_function("lm_head_q6_k_b3")?,
-                module.load_function("lm_head_q6_k_b4")?,
-                module.load_function("lm_head_q6_k_b5")?,
-                module.load_function("lm_head_q6_k_b6")?,
-                module.load_function("lm_head_q6_k_b7")?,
-                module.load_function("lm_head_q6_k_b8")?,
+                Cuda::kernel(&module, "lm_head_q6_k_b1")?,
+                Cuda::kernel(&module, "lm_head_q6_k_b2")?,
+                Cuda::kernel(&module, "lm_head_q6_k_b3")?,
+                Cuda::kernel(&module, "lm_head_q6_k_b4")?,
+                Cuda::kernel(&module, "lm_head_q6_k_b5")?,
+                Cuda::kernel(&module, "lm_head_q6_k_b6")?,
+                Cuda::kernel(&module, "lm_head_q6_k_b7")?,
+                Cuda::kernel(&module, "lm_head_q6_k_b8")?,
             ],
             f16_tiles: [
-                module.load_function("lm_head_f16_b1")?,
-                module.load_function("lm_head_f16_b2")?,
-                module.load_function("lm_head_f16_b3")?,
-                module.load_function("lm_head_f16_b4")?,
-                module.load_function("lm_head_f16_b5")?,
-                module.load_function("lm_head_f16_b6")?,
-                module.load_function("lm_head_f16_b7")?,
-                module.load_function("lm_head_f16_b8")?,
+                Cuda::kernel(&module, "lm_head_f16_b1")?,
+                Cuda::kernel(&module, "lm_head_f16_b2")?,
+                Cuda::kernel(&module, "lm_head_f16_b3")?,
+                Cuda::kernel(&module, "lm_head_f16_b4")?,
+                Cuda::kernel(&module, "lm_head_f16_b5")?,
+                Cuda::kernel(&module, "lm_head_f16_b6")?,
+                Cuda::kernel(&module, "lm_head_f16_b7")?,
+                Cuda::kernel(&module, "lm_head_f16_b8")?,
             ],
             q4_0_tiles: [
-                module.load_function("lm_head_q4_0_b1")?,
-                module.load_function("lm_head_q4_0_b2")?,
-                module.load_function("lm_head_q4_0_b3")?,
-                module.load_function("lm_head_q4_0_b4")?,
-                module.load_function("lm_head_q4_0_b5")?,
-                module.load_function("lm_head_q4_0_b6")?,
-                module.load_function("lm_head_q4_0_b7")?,
-                module.load_function("lm_head_q4_0_b8")?,
+                Cuda::kernel(&module, "lm_head_q4_0_b1")?,
+                Cuda::kernel(&module, "lm_head_q4_0_b2")?,
+                Cuda::kernel(&module, "lm_head_q4_0_b3")?,
+                Cuda::kernel(&module, "lm_head_q4_0_b4")?,
+                Cuda::kernel(&module, "lm_head_q4_0_b5")?,
+                Cuda::kernel(&module, "lm_head_q4_0_b6")?,
+                Cuda::kernel(&module, "lm_head_q4_0_b7")?,
+                Cuda::kernel(&module, "lm_head_q4_0_b8")?,
             ],
             q4_k_tiles: [
-                module.load_function("lm_head_q4_k_b1")?,
-                module.load_function("lm_head_q4_k_b2")?,
-                module.load_function("lm_head_q4_k_b3")?,
-                module.load_function("lm_head_q4_k_b4")?,
-                module.load_function("lm_head_q4_k_b5")?,
-                module.load_function("lm_head_q4_k_b6")?,
-                module.load_function("lm_head_q4_k_b7")?,
-                module.load_function("lm_head_q4_k_b8")?,
+                Cuda::kernel(&module, "lm_head_q4_k_b1")?,
+                Cuda::kernel(&module, "lm_head_q4_k_b2")?,
+                Cuda::kernel(&module, "lm_head_q4_k_b3")?,
+                Cuda::kernel(&module, "lm_head_q4_k_b4")?,
+                Cuda::kernel(&module, "lm_head_q4_k_b5")?,
+                Cuda::kernel(&module, "lm_head_q4_k_b6")?,
+                Cuda::kernel(&module, "lm_head_q4_k_b7")?,
+                Cuda::kernel(&module, "lm_head_q4_k_b8")?,
             ],
             q5_k_tiles: [
-                module.load_function("lm_head_q5_k_b1")?,
-                module.load_function("lm_head_q5_k_b2")?,
-                module.load_function("lm_head_q5_k_b3")?,
-                module.load_function("lm_head_q5_k_b4")?,
-                module.load_function("lm_head_q5_k_b5")?,
-                module.load_function("lm_head_q5_k_b6")?,
-                module.load_function("lm_head_q5_k_b7")?,
-                module.load_function("lm_head_q5_k_b8")?,
+                Cuda::kernel(&module, "lm_head_q5_k_b1")?,
+                Cuda::kernel(&module, "lm_head_q5_k_b2")?,
+                Cuda::kernel(&module, "lm_head_q5_k_b3")?,
+                Cuda::kernel(&module, "lm_head_q5_k_b4")?,
+                Cuda::kernel(&module, "lm_head_q5_k_b5")?,
+                Cuda::kernel(&module, "lm_head_q5_k_b6")?,
+                Cuda::kernel(&module, "lm_head_q5_k_b7")?,
+                Cuda::kernel(&module, "lm_head_q5_k_b8")?,
             ],
             bf16_b3_row_tile,
             b3_row_tile,
-            argmax_partial: rust.load_function("argmax_partial")?,
-            argmax_final: rust.load_function("argmax_final")?,
-            argmax_prob: rust.load_function("argmax_prob")?,
+            argmax_partial: Cuda::kernel(&rust, "argmax_partial")?,
+            argmax_final: Cuda::kernel(&rust, "argmax_final")?,
+            argmax_prob: Cuda::kernel(&rust, "argmax_prob")?,
             geometry,
         })
     }
@@ -1642,7 +1640,7 @@ impl LmHeadKernels {
 
         let hidden_dim = g.hidden as i32;
         let vocab = g.vocab as i32;
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: (g.vocab.div_ceil(WARPS_PER_BLOCK as usize) as u32, 1, 1),
             block_dim: (WARP, WARPS_PER_BLOCK, 1),
             // One staging buffer per warp. 4,352 B, well under the 48 KiB a
@@ -1669,7 +1667,7 @@ impl LmHeadKernels {
             let cfg = if staged {
                 cfg
             } else {
-                LaunchConfig {
+                LaunchDims {
                     shared_mem_bytes: 0,
                     ..cfg
                 }
@@ -1683,7 +1681,7 @@ impl LmHeadKernels {
             let (func, cfg) = match row_tiled {
                 Some((f, rt)) => {
                     let rows_per_block = WARPS_PER_BLOCK as usize * rt;
-                    let rt_cfg = LaunchConfig {
+                    let rt_cfg = LaunchDims {
                         grid_dim: (g.vocab.div_ceil(rows_per_block) as u32, 1, 1),
                         block_dim: (WARP, WARPS_PER_BLOCK, 1),
                         shared_mem_bytes: if staged {
@@ -1729,7 +1727,7 @@ impl LmHeadKernels {
                     HeadFormat::Q5K => (&self.q5_k_tiles[tile - 1], cfg),
                 },
             };
-            let mut builder = stream.launch_builder(func);
+            let mut builder = Cuda::launch(stream, func);
             builder
                 .arg(weight.bytes)
                 .arg(hidden_states)
@@ -1788,12 +1786,12 @@ impl LmHeadKernels {
         // is no lower bound left to apply.
         let blocks = n.div_ceil(ARGMAX_THREADS as usize).min(ARGMAX_BLOCKS);
         let n_i32 = n as i32;
-        let one = LaunchConfig {
+        let one = LaunchDims {
             grid_dim: (blocks as u32, 1, 1),
             block_dim: (ARGMAX_THREADS, 1, 1),
             shared_mem_bytes: 0,
         };
-        let mut builder = stream.launch_builder(&self.argmax_partial);
+        let mut builder = Cuda::launch(stream, &self.argmax_partial);
         builder
             .arg(values)
             .arg(&n_i32)
@@ -1805,12 +1803,12 @@ impl LmHeadKernels {
         unsafe { builder.launch(one) }?;
 
         let blocks_i32 = blocks as i32;
-        let two = LaunchConfig {
+        let two = LaunchDims {
             grid_dim: (1, 1, 1),
             block_dim: (ARGMAX_THREADS, 1, 1),
             shared_mem_bytes: 0,
         };
-        let mut builder = stream.launch_builder(&self.argmax_final);
+        let mut builder = Cuda::launch(stream, &self.argmax_final);
         builder
             .arg(&*partial_values)
             .arg(&*partial_indices)
@@ -1843,12 +1841,12 @@ impl LmHeadKernels {
         }
         check_len("argmax_prob output", 1, out.len())?;
         let n_i32 = n as i32;
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: (1, 1, 1),
             block_dim: (ARGMAX_THREADS, 1, 1),
             shared_mem_bytes: 0,
         };
-        let mut builder = stream.launch_builder(&self.argmax_prob);
+        let mut builder = Cuda::launch(stream, &self.argmax_prob);
         builder.arg(values).arg(&n_i32).arg(&mut *out);
         // SAFETY: both grid-stride loops are bounded by `n`, checked against
         // `values.len()`, and the write is the single `f32` checked above.

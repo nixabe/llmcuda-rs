@@ -1,6 +1,8 @@
 //! Equal-chunk N=3 prefill must agree with three independent serial passes,
 //! including across a carried chunk boundary.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -32,7 +34,7 @@ fn setup() -> Option<(Arc<CudaContext>, GgufFile)> {
         println!("SKIPPED: no CUDA driver present");
         return None;
     }
-    let ctx = match CudaContext::new(0) {
+    let ctx = match Cuda::open(0) {
         Ok(ctx) => ctx,
         Err(error) => {
             println!("SKIPPED: could not create a context on device 0: {error}");
@@ -81,8 +83,8 @@ fn prompt(sequence: usize, vocab: usize) -> Vec<i32> {
 }
 
 fn read(stream: &Arc<CudaStream>, data: &cudarc::driver::CudaSlice<f32>) -> Vec<f32> {
-    let host = stream.clone_dtoh(data).expect("device read-back");
-    stream.synchronize().expect("read-back completes");
+    let host = Cuda::download(stream, data).expect("device read-back");
+    Cuda::synchronize(stream).expect("read-back completes");
     host
 }
 
@@ -111,7 +113,7 @@ fn n3_full_prompt_flattened_prefill_matches_serial_at_2046_rows_per_sequence() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(2046);
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let config = ModelConfig::qwen3_6_35b_a3b();
     let schema = WeightSchema::new(&config);
     let directory = schema.resolve(&file).expect("schema resolves");
@@ -236,7 +238,7 @@ fn audit_where_the_wide_flattened_prefill_first_diverges() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(512);
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let config = ModelConfig::qwen3_6_35b_a3b();
     let schema = WeightSchema::new(&config);
     let directory = schema.resolve(&file).expect("schema resolves");
@@ -274,8 +276,8 @@ fn audit_where_the_wide_flattened_prefill_first_diverges() {
     )> = Vec::new();
     serial
         .run_with_stage_waypoints(&stream, &mut serial_state, &prompt, |layer, stage, buf| {
-            let host = stream.clone_dtoh(buf).expect("waypoint read");
-            stream.synchronize().expect("sync");
+            let host = Cuda::download(&stream, buf).expect("waypoint read");
+            Cuda::synchronize(&stream).expect("sync");
             reference.push((layer, stage, host[..wide_chunk * hidden].to_vec()));
         })
         .expect("serial waypoint run");
@@ -296,8 +298,8 @@ fn audit_where_the_wide_flattened_prefill_first_diverges() {
             &mut batch_states,
             &flattened,
             |layer, stage, buf| {
-                let host = stream.clone_dtoh(buf).expect("waypoint read");
-                stream.synchronize().expect("sync");
+                let host = Cuda::download(&stream, buf).expect("waypoint read");
+                Cuda::synchronize(&stream).expect("sync");
                 let (ref_layer, ref_stage, ref_rows) = &reference[cursor];
                 assert_eq!((*ref_layer, *ref_stage), (layer, stage), "waypoint order");
                 let mut per_seq = [0.0f32; N];
@@ -334,7 +336,7 @@ fn n3_batch_prefill_matches_serial_across_a_carried_chunk() {
     let Some((ctx, file)) = setup() else {
         return;
     };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let config = ModelConfig::qwen3_6_35b_a3b();
     let schema = WeightSchema::new(&config);
     let directory = schema.resolve(&file).expect("schema resolves");

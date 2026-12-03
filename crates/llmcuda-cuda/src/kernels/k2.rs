@@ -1,13 +1,10 @@
 //! K2-Horizon operations, following IFM's llama.cpp `src/models/k2-horizon.cpp`.
 //! Routing bias affects selection only; original sigmoid scores are normalized
 //! with ggml's 2^-14 floor, then scaled. Grids and buffers are fixed per shape.
-use super::{
-    compile,
-    moe::{ExpertQuant, MoeError},
-};
-use cudarc::driver::{
-    CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
-};
+use super::moe::{ExpertQuant, MoeError};
+use crate::backend::Cuda;
+use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream};
+use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
 use std::sync::Arc;
 
 pub(crate) const K2_ROUTED_TILE: usize = 64;
@@ -271,11 +268,11 @@ impl K2Dispatch {
         }
         let capacity = (tokens * topk).div_ceil(tile) + experts;
         Ok(Self {
-            counts: stream.alloc_zeros::<i32>(experts * 128)?,
-            starts: stream.alloc_zeros::<i32>(experts)?,
-            direct: stream.alloc_zeros::<i32>(tokens * topk)?,
-            sorted: stream.alloc_zeros::<i32>(capacity * tile)?,
-            owners: stream.alloc_zeros::<i32>(capacity)?,
+            counts: Cuda::alloc_zeros::<i32>(stream, experts * 128)?,
+            starts: Cuda::alloc_zeros::<i32>(stream, experts)?,
+            direct: Cuda::alloc_zeros::<i32>(stream, tokens * topk)?,
+            sorted: Cuda::alloc_zeros::<i32>(stream, capacity * tile)?,
+            owners: Cuda::alloc_zeros::<i32>(stream, capacity)?,
             tokens,
             topk,
             experts,
@@ -312,26 +309,28 @@ pub(crate) fn source() -> String {
 impl K2Kernels {
     /// Reuse the existing, tested quant unpackers; compile only their helpers.
     pub fn new(ctx: &Arc<CudaContext>) -> Result<Self, MoeError> {
-        let module =
-            ctx.load_module(compile(&source(), "k2_horizon").map_err(MoeError::Compile)?)?;
-        let rust = ctx.load_module(cudarc::nvrtc::Ptx::from_src(super::RUST_KERNELS_PTX))?;
+        let module = Cuda::load(
+            ctx,
+            &Cuda::compile(ctx, &source(), "k2_horizon").map_err(MoeError::Compile)?,
+        )?;
+        let rust = super::load_rust_kernels(ctx)?;
         Ok(Self {
-            norm: rust.load_function("k2_norm")?,
-            route: module.load_function("k2_route")?,
-            project: module.load_function("k2_project")?,
+            norm: Cuda::kernel(&rust, "k2_norm")?,
+            route: Cuda::kernel(&module, "k2_route")?,
+            project: Cuda::kernel(&module, "k2_project")?,
             project_tiles: [
-                module.load_function("k2_project_b4")?,
-                module.load_function("k2_project_b8")?,
+                Cuda::kernel(&module, "k2_project_b4")?,
+                Cuda::kernel(&module, "k2_project_b8")?,
             ],
-            dispatch: module.load_function("k2_dispatch")?,
-            dispatch_count: rust.load_function("k2_dispatch_count")?,
-            dispatch_prefix: rust.load_function("k2_dispatch_prefix")?,
-            dispatch_gather: rust.load_function("k2_dispatch_gather")?,
-            project_grouped: module.load_function("k2_project_grouped")?,
-            values: rust.load_function("k2_values")?,
-            combine: rust.load_function("k2_combine")?,
-            combine_residual: rust.load_function("k2_combine_residual")?,
-            gate: rust.load_function("k2_gate")?,
+            dispatch: Cuda::kernel(&module, "k2_dispatch")?,
+            dispatch_count: Cuda::kernel(&rust, "k2_dispatch_count")?,
+            dispatch_prefix: Cuda::kernel(&rust, "k2_dispatch_prefix")?,
+            dispatch_gather: Cuda::kernel(&rust, "k2_dispatch_gather")?,
+            project_grouped: Cuda::kernel(&module, "k2_project_grouped")?,
+            values: Cuda::kernel(&rust, "k2_values")?,
+            combine: Cuda::kernel(&rust, "k2_combine")?,
+            combine_residual: Cuda::kernel(&rust, "k2_combine_residual")?,
+            gate: Cuda::kernel(&rust, "k2_gate")?,
         })
     }
     /// Normalize contiguous groups with a full-width learned weight vector.
@@ -359,15 +358,14 @@ impl K2Kernels {
                 found: groups,
             });
         }
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: ((x.len() / width * groups) as u32, 1, 1),
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };
         let (width, groups) = (width as i32, groups as i32);
         unsafe {
-            stream
-                .launch_builder(&self.norm)
+            Cuda::launch(stream, &self.norm)
                 .arg(x)
                 .arg(w)
                 .arg(y)
@@ -406,15 +404,14 @@ impl K2Kernels {
         let tokens = logits.len() / experts;
         check("K2 route ids", tokens * topk, ids.len())?;
         check("K2 route weights", tokens * topk, weights.len())?;
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: (tokens as u32, 1, 1),
             block_dim: (128, 1, 1),
             shared_mem_bytes: 0,
         };
         let (experts, topk) = (experts as i32, topk as i32);
         unsafe {
-            stream
-                .launch_builder(&self.route)
+            Cuda::launch(stream, &self.route)
                 .arg(logits)
                 .arg(bias)
                 .arg(ids)
@@ -519,7 +516,7 @@ impl K2Kernels {
             // Four row warps per block; the eight-token tile gives each warp
             // four rows.
             let per_block = if tile == 8 { 16 } else { 4 };
-            let cfg = LaunchConfig {
+            let cfg = LaunchDims {
                 grid_dim: (
                     (rows as u32).div_ceil(per_block),
                     tokens.div_ceil(tile) as u32,
@@ -531,8 +528,7 @@ impl K2Kernels {
             let (inner, rows, tokens) = (inner as i32, rows as i32, tokens as i32);
             let f = &self.project_tiles[usize::from(tile == 8)];
             unsafe {
-                stream
-                    .launch_builder(f)
+                Cuda::launch(stream, f)
                     .arg(w)
                     .arg(&code)
                     .arg(x)
@@ -546,14 +542,13 @@ impl K2Kernels {
         }
         let (inner, rows, topk, routed) =
             (inner as i32, rows as i32, topk as i32, i32::from(routed));
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: ((rows as u32).div_ceil(4), tokens as u32 * topk as u32, 1),
             block_dim: (32, 4, 1),
             shared_mem_bytes: 0,
         };
         unsafe {
-            stream
-                .launch_builder(&self.project)
+            Cuda::launch(stream, &self.project)
                 .arg(w)
                 .arg(&code)
                 .arg(x)
@@ -614,8 +609,7 @@ impl K2Kernels {
             quant_code(quant),
         );
         unsafe {
-            stream
-                .launch_builder(&self.dispatch)
+            Cuda::launch(stream, &self.dispatch)
                 .arg(ids)
                 .arg(&mut dispatch.sorted)
                 .arg(&mut dispatch.owners)
@@ -624,13 +618,12 @@ impl K2Kernels {
                 .arg(&experts)
                 .arg(&capacity)
                 .arg(&tile)
-                .launch(LaunchConfig {
+                .launch(LaunchDims {
                     grid_dim: (1, 1, 1),
                     block_dim: (128, 1, 1),
                     shared_mem_bytes: 0,
                 })?;
-            stream
-                .launch_builder(&self.project_grouped)
+            Cuda::launch(stream, &self.project_grouped)
                 .arg(w)
                 .arg(&code)
                 .arg(x)
@@ -641,7 +634,7 @@ impl K2Kernels {
                 .arg(&rows)
                 .arg(&tokens)
                 .arg(&topk)
-                .launch(LaunchConfig {
+                .launch(LaunchDims {
                     grid_dim: ((rows as u32).div_ceil(4), capacity as u32, 1),
                     block_dim: (32, 4, 1),
                     shared_mem_bytes: 0,
@@ -664,7 +657,7 @@ impl K2Kernels {
             });
         };
         check("K2 BLAS dispatch ids", d.tokens * d.topk, ids.len())?;
-        stream.memcpy_dtod(ids, &mut d.direct)?;
+        Cuda::copy_all(stream, ids, &mut d.direct)?;
         // Small shapes read direct ids and never consume padded runs.
         if d.tokens < 8 {
             return Ok(());
@@ -676,31 +669,28 @@ impl K2Kernels {
         // SAFETY: one fixed block per expert, disjoint count and padded runs;
         // the prefix is device-resident and capacity includes expert padding.
         unsafe {
-            let cfg = LaunchConfig {
+            let cfg = LaunchDims {
                 grid_dim: (d.experts as u32, 1, 1),
                 block_dim: (128, 1, 1),
                 shared_mem_bytes: 0,
             };
-            stream
-                .launch_builder(&self.dispatch_count)
+            Cuda::launch(stream, &self.dispatch_count)
                 .arg(ids)
                 .arg(&mut d.counts)
                 .arg(&pairs)
                 .launch(cfg)?;
-            stream
-                .launch_builder(&self.dispatch_prefix)
+            Cuda::launch(stream, &self.dispatch_prefix)
                 .arg(&d.counts)
                 .arg(&mut d.starts)
                 .arg(&mut d.owners)
                 .arg(&experts)
                 .arg(&capacity)
                 .arg(&tile)
-                .launch(LaunchConfig {
+                .launch(LaunchDims {
                     grid_dim: (1, 1, 1),
                     ..cfg
                 })?;
-            stream
-                .launch_builder(&self.dispatch_gather)
+            Cuda::launch(stream, &self.dispatch_gather)
                 .arg(ids)
                 .arg(&d.counts)
                 .arg(&d.starts)
@@ -735,14 +725,13 @@ impl K2Kernels {
         let (rows, topk) = (rows as i32, topk as i32);
         // SAFETY: output, partial and route-weight checks bound every access.
         unsafe {
-            stream
-                .launch_builder(&self.combine)
+            Cuda::launch(stream, &self.combine)
                 .arg(p)
                 .arg(weights)
                 .arg(out)
                 .arg(&rows)
                 .arg(&topk)
-                .launch(LaunchConfig {
+                .launch(LaunchDims {
                     grid_dim: ((rows as u32).div_ceil(256), tokens as u32, 1),
                     block_dim: (256, 1, 1),
                     shared_mem_bytes: 0,
@@ -782,8 +771,7 @@ impl K2Kernels {
         let (rows, topk) = (rows as i32, topk as i32);
         // SAFETY: every buffer was checked against the output geometry.
         unsafe {
-            stream
-                .launch_builder(&self.combine_residual)
+            Cuda::launch(stream, &self.combine_residual)
                 .arg(p)
                 .arg(weights)
                 .arg(shared)
@@ -792,7 +780,7 @@ impl K2Kernels {
                 .arg(out)
                 .arg(&rows)
                 .arg(&topk)
-                .launch(LaunchConfig {
+                .launch(LaunchDims {
                     grid_dim: ((rows as u32).div_ceil(256), tokens as u32, 1),
                     block_dim: (256, 1, 1),
                     shared_mem_bytes: 0,
@@ -821,15 +809,14 @@ impl K2Kernels {
         check("K2 values output", tokens * rows, out.len())?;
         check("K2 values projections", tokens * topk * rows, p.len())?;
         check("K2 values weights", tokens * topk, weights.len())?;
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: ((rows as u32).div_ceil(256), tokens as u32, 1),
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };
         let (rows, topk) = (rows as i32, topk as i32);
         unsafe {
-            stream
-                .launch_builder(&self.values)
+            Cuda::launch(stream, &self.values)
                 .arg(p)
                 .arg(weights)
                 .arg(out)
@@ -850,14 +837,13 @@ impl K2Kernels {
         check("K2 gate", x.len(), gate.len())?;
         check("K2 gate output", x.len(), out.len())?;
         let n = x.len() as i64;
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: ((n as u32).div_ceil(256), 1, 1),
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };
         unsafe {
-            stream
-                .launch_builder(&self.gate)
+            Cuda::launch(stream, &self.gate)
                 .arg(x)
                 .arg(gate)
                 .arg(out)

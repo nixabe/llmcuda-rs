@@ -25,6 +25,8 @@
 mod tokenizer;
 
 use cudarc::driver::{CudaContext, CudaStream};
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use llmcuda_engine::{
     DeviceWeights,
     forward::{Forward, arena_holds_model_entry},
@@ -67,7 +69,7 @@ fn teacher_force(
     let mut state = pass.new_state(stream, tokens.len())?;
     for (position, &token) in tokens.iter().enumerate() {
         pass.run(stream, &mut state, &[token], |_, _| {})?;
-        each(position, &stream.clone_dtoh(pass.logits())?);
+        each(position, &Cuda::download(stream, pass.logits())?);
     }
     Ok(())
 }
@@ -124,10 +126,8 @@ fn run() -> Result<()> {
     }
     let scored = tokens.len() - 1;
 
-    let ctx = CudaContext::new(0)?;
-    // SAFETY: every upload, pass and readback uses this one stream.
-    unsafe { ctx.disable_event_tracking() };
-    let stream = ctx.new_stream()?;
+    let ctx = Cuda::open(0)?;
+    let stream = Cuda::new_stream(&ctx)?;
     let file = GgufFile::open(&model_path)?;
     let base = ModelConfig::from_gguf(&file)?;
     let vocab = base.vocab_size as usize;

@@ -20,9 +20,11 @@
 //! Each format combination runs: both halves q8_0, and each half alone, since
 //! the halves are compiled and addressed independently.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::sync::Arc;
 
-use cudarc::driver::{CudaContext, DevicePtr};
+use cudarc::driver::CudaContext;
 use llmcuda_cuda::device::{DeviceInfo, driver_available};
 use llmcuda_cuda::kernels::attention::{AttentionKernels, AttnDecodeScratch, KvFormat, KvFormats};
 use llmcuda_cuda::kernels::k2_rope::K2Rope;
@@ -65,7 +67,7 @@ fn setup() -> Option<Arc<CudaContext>> {
         println!("SKIPPED: no CUDA driver present");
         return None;
     }
-    let ctx = match CudaContext::new(0) {
+    let ctx = match Cuda::open(0) {
         Ok(c) => c,
         Err(e) => {
             println!("SKIPPED: could not create a context on device 0: {e}");
@@ -174,7 +176,7 @@ fn reader_rows(rng: &mut Xorshift64Star, rows: usize) -> Vec<f32> {
 #[test]
 fn q8_append_writes_the_cpu_quantizers_bytes() {
     let Some(ctx) = setup() else { return };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let mut rng = Xorshift64Star::new(0x5138_0001);
     for formats in QUANTIZED {
         let kernels =
@@ -182,18 +184,16 @@ fn q8_append_writes_the_cpu_quantizers_bytes() {
         let (tokens, position, max_keys) = (5, 3, 11);
         let key = awkward_rows(&mut rng, tokens);
         let value = awkward_rows(&mut rng, tokens);
-        let mut kc = stream
-            .alloc_zeros::<u16>(max_keys * formats.k.row_words(ROW))
-            .unwrap();
-        let mut vc = stream
-            .alloc_zeros::<u16>(max_keys * formats.v.row_words(ROW))
-            .unwrap();
-        let dp = stream.clone_htod(&[position as i32]).unwrap();
+        let mut kc =
+            Cuda::alloc_zeros::<u16>(&stream, max_keys * formats.k.row_words(ROW)).unwrap();
+        let mut vc =
+            Cuda::alloc_zeros::<u16>(&stream, max_keys * formats.v.row_words(ROW)).unwrap();
+        let dp = Cuda::upload(&stream, &[position as i32]).unwrap();
         kernels
             .append_kv(
                 &stream,
-                &stream.clone_htod(&key).unwrap(),
-                &stream.clone_htod(&value).unwrap(),
+                &Cuda::upload(&stream, &key).unwrap(),
+                &Cuda::upload(&stream, &value).unwrap(),
                 &mut kc,
                 &mut vc,
                 tokens,
@@ -210,7 +210,7 @@ fn q8_append_writes_the_cpu_quantizers_bytes() {
             expected[position * words..(position + tokens) * words]
                 .copy_from_slice(&store(format, source).words);
             assert_eq!(
-                stream.clone_dtoh(device).unwrap(),
+                Cuda::download(&stream, device).unwrap(),
                 expected,
                 "{half} half, K={} V={}",
                 formats.k.name(),
@@ -223,7 +223,7 @@ fn q8_append_writes_the_cpu_quantizers_bytes() {
 #[test]
 fn batched_rotary_append_writes_the_same_q8_rows_as_the_separate_append() {
     let Some(ctx) = setup() else { return };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     // K2's own rotary geometry: all 128 dimensions rotated, four query heads
     // per KV head (the q8_0 kernel set requires the ratio).
     let (qh, kh, theta) = (4, 1, 1_000_000f32);
@@ -234,9 +234,9 @@ fn batched_rotary_append_writes_the_same_q8_rows_as_the_separate_append() {
             let positions: Vec<i32> = (0..n).map(|i| [0, 37, 8192, 524_280][i % 4]).collect();
             let dp: Vec<_> = positions
                 .iter()
-                .map(|&p| stream.clone_htod(&[p]).unwrap())
+                .map(|&p| Cuda::upload(&stream, &[p]).unwrap())
                 .collect();
-            let pointers: Vec<_> = dp.iter().map(|p| p.device_ptr(&stream).0).collect();
+            let pointers: Vec<_> = dp.iter().map(|p| Cuda::address(p, &stream).raw()).collect();
             let mut rope = K2Rope::with_kv_formats(&ctx, &stream, n, HD, HD, formats).unwrap();
             // SAFETY: every scalar is owned in dp through all launches.
             unsafe { rope.prepare_raw(&stream, &pointers, 1, 0, theta) }.unwrap();
@@ -248,34 +248,35 @@ fn batched_rotary_append_writes_the_same_q8_rows_as_the_separate_append() {
                 .map(|i| (i as f32 * 0.013).sin() * 3.0)
                 .collect();
             let (dq, dk, dv) = (
-                stream.clone_htod(&query).unwrap(),
-                stream.clone_htod(&key).unwrap(),
-                stream.clone_htod(&value).unwrap(),
+                Cuda::upload(&stream, &query).unwrap(),
+                Cuda::upload(&stream, &key).unwrap(),
+                Cuda::upload(&stream, &value).unwrap(),
             );
-            let mut qr = stream.alloc_zeros::<f32>(query.len()).unwrap();
-            let mut kr = stream.alloc_zeros::<f32>(key.len()).unwrap();
+            let mut qr = Cuda::alloc_zeros::<f32>(&stream, query.len()).unwrap();
+            let mut kr = Cuda::alloc_zeros::<f32>(&stream, key.len()).unwrap();
             rope.apply(&stream, &dk, &mut kr, kh, 0).unwrap();
-            let roped_key = stream.clone_dtoh(&kr).unwrap();
+            let roped_key = Cuda::download(&stream, &kr).unwrap();
             let append_at: Vec<_> = (0..n)
-                .map(|i| stream.clone_htod(&[(i + 3) as i32]).unwrap())
+                .map(|i| Cuda::upload(&stream, &[(i + 3) as i32]).unwrap())
                 .collect();
-            let append_ptrs: Vec<_> = append_at.iter().map(|p| p.device_ptr(&stream).0).collect();
+            let append_ptrs: Vec<_> = append_at
+                .iter()
+                .map(|p| Cuda::address(p, &stream).raw())
+                .collect();
             let mut kc: Vec<_> = (0..n)
-                .map(|_| {
-                    stream
-                        .alloc_zeros::<u16>(16 * formats.k.row_words(row))
-                        .unwrap()
-                })
+                .map(|_| Cuda::alloc_zeros::<u16>(&stream, 16 * formats.k.row_words(row)).unwrap())
                 .collect();
             let mut vc: Vec<_> = (0..n)
-                .map(|_| {
-                    stream
-                        .alloc_zeros::<u16>(16 * formats.v.row_words(row))
-                        .unwrap()
-                })
+                .map(|_| Cuda::alloc_zeros::<u16>(&stream, 16 * formats.v.row_words(row)).unwrap())
                 .collect();
-            let kcs: Vec<_> = kc.iter_mut().map(|p| p.device_ptr(&stream).0).collect();
-            let vcs: Vec<_> = vc.iter_mut().map(|p| p.device_ptr(&stream).0).collect();
+            let kcs: Vec<_> = kc
+                .iter_mut()
+                .map(|p| Cuda::address(p, &stream).raw())
+                .collect();
+            let vcs: Vec<_> = vc
+                .iter_mut()
+                .map(|p| Cuda::address(p, &stream).raw())
+                .collect();
             // SAFETY: all scalar and cache slots are live and distinct, and
             // each cache covers positions 3..=10 in this rope's formats.
             unsafe {
@@ -295,8 +296,7 @@ fn batched_rotary_append_writes_the_same_q8_rows_as_the_separate_append() {
             }
             .unwrap();
             assert!(
-                stream
-                    .clone_dtoh(&kr)
+                Cuda::download(&stream, &kr)
                     .unwrap()
                     .iter()
                     .zip(&roped_key)
@@ -304,19 +304,15 @@ fn batched_rotary_append_writes_the_same_q8_rows_as_the_separate_append() {
                 "batched rotary changed the rotated key"
             );
             for i in 0..n {
-                let mut kref = stream
-                    .alloc_zeros::<u16>(16 * formats.k.row_words(row))
-                    .unwrap();
-                let mut vref = stream
-                    .alloc_zeros::<u16>(16 * formats.v.row_words(row))
-                    .unwrap();
+                let mut kref =
+                    Cuda::alloc_zeros::<u16>(&stream, 16 * formats.k.row_words(row)).unwrap();
+                let mut vref =
+                    Cuda::alloc_zeros::<u16>(&stream, 16 * formats.v.row_words(row)).unwrap();
                 direct
                     .append_kv(
                         &stream,
-                        &stream
-                            .clone_htod(&roped_key[i * row..(i + 1) * row])
-                            .unwrap(),
-                        &stream.clone_htod(&value[i * row..(i + 1) * row]).unwrap(),
+                        &Cuda::upload(&stream, &roped_key[i * row..(i + 1) * row]).unwrap(),
+                        &Cuda::upload(&stream, &value[i * row..(i + 1) * row]).unwrap(),
                         &mut kref,
                         &mut vref,
                         1,
@@ -325,15 +321,15 @@ fn batched_rotary_append_writes_the_same_q8_rows_as_the_separate_append() {
                     )
                     .unwrap();
                 assert_eq!(
-                    stream.clone_dtoh(&kc[i]).unwrap(),
-                    stream.clone_dtoh(&kref).unwrap(),
+                    Cuda::download(&stream, &kc[i]).unwrap(),
+                    Cuda::download(&stream, &kref).unwrap(),
                     "key rows, sequence {i} of {n}, K={} V={}",
                     formats.k.name(),
                     formats.v.name()
                 );
                 assert_eq!(
-                    stream.clone_dtoh(&vc[i]).unwrap(),
-                    stream.clone_dtoh(&vref).unwrap(),
+                    Cuda::download(&stream, &vc[i]).unwrap(),
+                    Cuda::download(&stream, &vref).unwrap(),
                     "value rows, sequence {i} of {n}, K={} V={}",
                     formats.k.name(),
                     formats.v.name()
@@ -353,7 +349,7 @@ fn head_rows(flat: &[f32], rows: usize, heads: usize, head: usize) -> Vec<Vec<f3
 #[test]
 fn k2_q8_attention_matches_cpu_on_the_values_the_cache_holds() {
     let Some(ctx) = setup() else { return };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     for formats in QUANTIZED {
         let kernels =
             AttentionKernels::with_kv_formats(&ctx, HEADS, KV_HEADS, HD, formats).unwrap();
@@ -374,15 +370,17 @@ fn k2_q8_attention_matches_cpu_on_the_values_the_cache_holds() {
             let q = rng.vec_f32(keys * HEADS * HD, -1.0, 1.0);
             let k = store(formats.k, &reader_rows(&mut rng, keys));
             let v = store(formats.v, &reader_rows(&mut rng, keys));
-            let dq = stream
-                .clone_htod(&q[offset * HEADS * HD..(offset + queries) * HEADS * HD])
-                .unwrap();
+            let dq = Cuda::upload(
+                &stream,
+                &q[offset * HEADS * HD..(offset + queries) * HEADS * HD],
+            )
+            .unwrap();
             let (dk, dv) = (
-                stream.clone_htod(&k.words).unwrap(),
-                stream.clone_htod(&v.words).unwrap(),
+                Cuda::upload(&stream, &k.words).unwrap(),
+                Cuda::upload(&stream, &v.words).unwrap(),
             );
-            let dp = stream.clone_htod(&[offset as i32]).unwrap();
-            let mut out = stream.alloc_zeros::<f32>(queries * HEADS * HD).unwrap();
+            let dp = Cuda::upload(&stream, &[offset as i32]).unwrap();
+            let mut out = Cuda::alloc_zeros::<f32>(&stream, queries * HEADS * HD).unwrap();
             let mut dec = AttnDecodeScratch::new(&stream, HEADS, HD).unwrap();
             for lever in [0, 2, 4] {
                 if queries > 1 && lever != 0 {
@@ -407,7 +405,7 @@ fn k2_q8_attention_matches_cpu_on_the_values_the_cache_holds() {
                         &dp,
                     )
                     .unwrap();
-                let device = stream.clone_dtoh(&out).unwrap();
+                let device = Cuda::download(&stream, &out).unwrap();
                 let mut worst = 0.0f32;
                 for h in 0..HEADS {
                     let reference = causal_attention_streaming(
@@ -443,7 +441,7 @@ fn k2_q8_attention_matches_cpu_on_the_values_the_cache_holds() {
 #[test]
 fn k2_q8_batch_decode_keeps_serial_arithmetic() {
     let Some(ctx) = setup() else { return };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     for formats in QUANTIZED {
         let kernels =
             AttentionKernels::with_kv_formats(&ctx, HEADS, KV_HEADS, HD, formats).unwrap();
@@ -456,16 +454,16 @@ fn k2_q8_batch_decode_keeps_serial_arithmetic() {
             kernels.disable_decode_mma();
             let n = positions.len();
             let queries = rng.vec_f32(n * HEADS * HD, -1.0, 1.0);
-            let dq = stream.clone_htod(&queries).unwrap();
+            let dq = Cuda::upload(&stream, &queries).unwrap();
             let (mut dk, mut dv, mut dp, mut expected, mut serial) =
                 (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
             for (i, &position) in positions.iter().enumerate() {
                 let keys = position + 7;
                 let k = store(formats.k, &reader_rows(&mut rng, keys));
                 let v = store(formats.v, &reader_rows(&mut rng, keys));
-                dk.push(stream.clone_htod(&k.words).unwrap());
-                dv.push(stream.clone_htod(&v.words).unwrap());
-                dp.push(stream.clone_htod(&[position as i32]).unwrap());
+                dk.push(Cuda::upload(&stream, &k.words).unwrap());
+                dv.push(Cuda::upload(&stream, &v.words).unwrap());
+                dp.push(Cuda::upload(&stream, &[position as i32]).unwrap());
                 let q = &queries[i * HEADS * HD..(i + 1) * HEADS * HD];
                 for h in 0..HEADS {
                     expected.extend(attention_decode(
@@ -474,13 +472,13 @@ fn k2_q8_batch_decode_keeps_serial_arithmetic() {
                         &head_rows(&v.seen, keys, KV_HEADS, h / 4)[..=position],
                     ));
                 }
-                let mut output = stream.alloc_zeros::<f32>(HEADS * HD).unwrap();
+                let mut output = Cuda::alloc_zeros::<f32>(&stream, HEADS * HD).unwrap();
                 let mut dec = AttnDecodeScratch::new(&stream, HEADS, HD).unwrap();
                 kernels
                     .forward_k2(
                         &stream,
                         &mut dec,
-                        &stream.clone_htod(q).unwrap(),
+                        &Cuda::upload(&stream, q).unwrap(),
                         &dk[i],
                         &dv[i],
                         &mut output,
@@ -490,24 +488,24 @@ fn k2_q8_batch_decode_keeps_serial_arithmetic() {
                         &dp[i],
                     )
                     .unwrap();
-                serial.extend(stream.clone_dtoh(&output).unwrap());
+                serial.extend(Cuda::download(&stream, &output).unwrap());
             }
             let ptrs = |slots: &Vec<cudarc::driver::CudaSlice<u16>>| {
                 slots
                     .iter()
-                    .map(|x| x.device_ptr(&stream).0)
+                    .map(|x| Cuda::address(x, &stream).raw())
                     .collect::<Vec<_>>()
             };
-            let p: Vec<_> = dp.iter().map(|x| x.device_ptr(&stream).0).collect();
+            let p: Vec<_> = dp.iter().map(|x| Cuda::address(x, &stream).raw()).collect();
             let (k, v) = (ptrs(&dk), ptrs(&dv));
-            let mut output = stream.alloc_zeros::<f32>(n * HEADS * HD).unwrap();
+            let mut output = Cuda::alloc_zeros::<f32>(&stream, n * HEADS * HD).unwrap();
             let mut dec = AttnDecodeScratch::new_batch(&stream, HEADS, HD, n).unwrap();
             // SAFETY: distinct caches hold every visible position and seven
             // future keys in this kernel set's formats; all allocations live
             // through the readback.
             unsafe { kernels.decode_batch_k2_raw(&stream, &mut dec, &dq, &mut output, &p, &k, &v) }
                 .unwrap();
-            let actual = stream.clone_dtoh(&output).unwrap();
+            let actual = Cuda::download(&stream, &output).unwrap();
             assert_matches(&actual, &expected, &GATE);
             assert!(
                 actual
@@ -520,14 +518,13 @@ fn k2_q8_batch_decode_keeps_serial_arithmetic() {
                 kernels.set_decode_mma_wpo(wpo);
                 let mut serial_mma = Vec::new();
                 for (i, &position) in positions.iter().enumerate() {
-                    let mut single_out = stream.alloc_zeros::<f32>(HEADS * HD).unwrap();
+                    let mut single_out = Cuda::alloc_zeros::<f32>(&stream, HEADS * HD).unwrap();
                     let mut single_dec = AttnDecodeScratch::new(&stream, HEADS, HD).unwrap();
                     kernels
                         .forward_k2(
                             &stream,
                             &mut single_dec,
-                            &stream
-                                .clone_htod(&queries[i * HEADS * HD..(i + 1) * HEADS * HD])
+                            &Cuda::upload(&stream, &queries[i * HEADS * HD..(i + 1) * HEADS * HD])
                                 .unwrap(),
                             &dk[i],
                             &dv[i],
@@ -538,7 +535,7 @@ fn k2_q8_batch_decode_keeps_serial_arithmetic() {
                             &dp[i],
                         )
                         .unwrap();
-                    serial_mma.extend(stream.clone_dtoh(&single_out).unwrap());
+                    serial_mma.extend(Cuda::download(&stream, &single_out).unwrap());
                 }
                 // SAFETY: the independent cache slots remain live and initialized.
                 unsafe {
@@ -554,7 +551,7 @@ fn k2_q8_batch_decode_keeps_serial_arithmetic() {
                     )
                 }
                 .unwrap();
-                let actual = stream.clone_dtoh(&output).unwrap();
+                let actual = Cuda::download(&stream, &output).unwrap();
                 assert_matches(&actual, &expected, &GATE);
                 assert!(
                     actual
@@ -574,16 +571,16 @@ fn q8_kernel_sets_refuse_what_they_cannot_read() {
     let q8 = QUANTIZED[0];
     // Qwen3.6's attention geometry: head_dim 256, eight query heads per KV head.
     assert!(AttentionKernels::with_kv_formats(&ctx, 16, 2, 256, q8).is_err());
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let kernels = AttentionKernels::with_kv_formats(&ctx, HEADS, KV_HEADS, HD, q8).unwrap();
     let words = q8.k.row_words(ROW);
     let (dk, dv) = (
-        stream.alloc_zeros::<u16>(8 * words).unwrap(),
-        stream.alloc_zeros::<u16>(8 * words).unwrap(),
+        Cuda::alloc_zeros::<u16>(&stream, 8 * words).unwrap(),
+        Cuda::alloc_zeros::<u16>(&stream, 8 * words).unwrap(),
     );
-    let dq = stream.alloc_zeros::<f32>(HEADS * HD).unwrap();
-    let dp = stream.clone_htod(&[0i32]).unwrap();
-    let mut out = stream.alloc_zeros::<f32>(HEADS * HD).unwrap();
+    let dq = Cuda::alloc_zeros::<f32>(&stream, HEADS * HD).unwrap();
+    let dp = Cuda::upload(&stream, &[0i32]).unwrap();
+    let mut out = Cuda::alloc_zeros::<f32>(&stream, HEADS * HD).unwrap();
     let mut dec = AttnDecodeScratch::new(&stream, HEADS, HD).unwrap();
     // The single-tile oracle kernel reads binary16 only.
     kernels.use_k2_single_tile_prefill(true);
@@ -594,7 +591,7 @@ fn q8_kernel_sets_refuse_what_they_cannot_read() {
     );
     kernels.use_k2_single_tile_prefill(false);
     // A binary16-sized check would pass a buffer too short for these rows.
-    let short = stream.alloc_zeros::<u16>(7 * words).unwrap();
+    let short = Cuda::alloc_zeros::<u16>(&stream, 7 * words).unwrap();
     assert!(
         kernels
             .forward_k2(&stream, &mut dec, &dq, &short, &dv, &mut out, 1, 8, 1, &dp)

@@ -17,6 +17,8 @@
 //! This module holds no model knowledge — it does not know what a layer or an
 //! expert is. See `llmcuda_engine::weights` for what puts tensors into it.
 
+use crate::backend::Cuda;
+use llmcuda_backend::Backend;
 use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream, DriverError};
@@ -122,7 +124,7 @@ impl DeviceArena {
         // SAFETY: the contents are uninitialised, which is sound for `u8` —
         // it has no invalid bit patterns. Reading before writing yields
         // arbitrary bytes, not undefined behaviour.
-        let slab = unsafe { stream.alloc::<u8>(capacity) }?;
+        let slab = unsafe { Cuda::alloc_uninit::<u8>(stream, capacity) }?;
         Ok(Self {
             slab,
             used: 0,
@@ -186,8 +188,7 @@ impl DeviceArena {
                 provided: bytes.len(),
             });
         }
-        let mut view = self.slab.slice_mut(alloc.range());
-        stream.memcpy_htod(bytes, &mut view)?;
+        Cuda::copy_from_host(stream, bytes, &mut self.slab, alloc.offset)?;
         Ok(())
     }
 
@@ -200,10 +201,9 @@ impl DeviceArena {
         stream: &Arc<CudaStream>,
         alloc: &Allocation,
     ) -> Result<Vec<u8>, ArenaError> {
-        let view = self.slab.slice(alloc.range());
         let mut out = vec![0u8; alloc.len];
-        stream.memcpy_dtoh(&view, out.as_mut_slice())?;
-        stream.synchronize()?;
+        Cuda::copy_to_host(stream, &self.slab, alloc.offset, &mut out)?;
+        Cuda::synchronize(stream)?;
         Ok(out)
     }
 

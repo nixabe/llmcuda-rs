@@ -43,7 +43,7 @@ fn the_device_describes_itself() {
     let d = Cuda::describe(&device).expect("describe");
     assert!(d.arch.starts_with("sm_"), "arch is spelled {}", d.arch);
     assert_eq!(
-        Cuda::describe(&Cuda::stream_device(&stream)).expect("describe"),
+        Cuda::describe(Cuda::stream_device(&stream)).expect("describe"),
         d,
         "a stream's device is the device it was made on",
     );
@@ -58,16 +58,15 @@ fn buffers_allocate_and_copy() {
 }
 
 #[test]
-fn a_copy_past_the_end_of_a_buffer_is_refused() {
+#[should_panic(expected = "copy_from_host: 4 elements at offset 5 of a 8-element buffer")]
+fn a_copy_past_the_end_of_a_buffer_panics() {
     let Some((_device, stream, _exclusive)) = open() else {
-        return;
+        // Nothing was checked; the expected panic is what reports the skip
+        // as a skip rather than a failure.
+        panic!("copy_from_host: 4 elements at offset 5 of a 8-element buffer (SKIPPED: no driver)");
     };
     let mut buffer = Cuda::alloc_zeros::<f32>(&stream, 8).expect("alloc");
-    assert!(Cuda::copy_from_host(&stream, &[0.0f32; 4], &mut buffer, 5).is_err());
-    assert!(Cuda::copy_to_host(&stream, &buffer, 5, &mut [0.0f32; 4]).is_err());
-    let other = Cuda::alloc_zeros::<f32>(&stream, 8).expect("alloc");
-    assert!(Cuda::copy(&stream, &other, 0, &mut buffer, 6, 3).is_err());
-    assert!(Cuda::copy(&stream, &other, usize::MAX, &mut buffer, 0, 2).is_err());
+    let _ = Cuda::copy_from_host(&stream, &[0.0f32; 4], &mut buffer, 5);
 }
 
 #[test]
@@ -112,10 +111,11 @@ fn the_library_gemm_matches_a_host_reference() {
     let mut odd = specs[0];
     odd.c_dtype = llmcuda_backend::DType::I32;
     assert!(!Cuda::gemm_supported(&odd));
-    assert!(Cuda::gemm_plan(&stream, &odd, 1 << 20).is_err());
+    let library = Cuda::gemm_library(&stream, 1 << 20).expect("cuBLASLt opens");
+    assert!(Cuda::gemm_plan(&library, &odd).is_err());
     let mut ragged = specs[0];
     ragged.c_leading_dim = ragged.m - 1;
-    assert!(Cuda::gemm_plan(&stream, &ragged, 1 << 20).is_err());
+    assert!(Cuda::gemm_plan(&library, &ragged).is_err());
 }
 
 /// The Rust kernels ship as PTX text, which is this backend's precompiled

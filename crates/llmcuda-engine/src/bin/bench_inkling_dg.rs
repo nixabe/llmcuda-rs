@@ -2,9 +2,11 @@
 //! random weights: the attention projection pack (Q8_0), and the expert
 //! gate/up and down projections (NVFP4) for one token's eight experts.
 //! Prints microseconds a launch and the weight bytes streamed per second.
+use llmcuda_backend::{Backend, EventKind};
+use llmcuda_cuda::Cuda;
 use std::sync::Arc;
 
-use cudarc::driver::{CudaContext, CudaStream, sys::CUevent_flags};
+use cudarc::driver::{CudaContext, CudaStream};
 use llmcuda_cuda::kernels::hgemm::HalfWeight;
 use llmcuda_cuda::kernels::inkling::DecodeGemm;
 use tracing::{error, info};
@@ -20,21 +22,21 @@ fn time(
     for _ in 0..10 {
         f()?;
     }
-    stream.synchronize()?;
-    let start = ctx.new_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
-    let end = ctx.new_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
-    start.record(stream)?;
+    Cuda::synchronize(stream)?;
+    let start = Cuda::new_event(ctx, EventKind::Timing)?;
+    let end = Cuda::new_event(ctx, EventKind::Timing)?;
+    Cuda::record_event(&start, stream)?;
     for _ in 0..REPS {
         f()?;
     }
-    end.record(stream)?;
-    end.synchronize()?;
-    Ok(f64::from(start.elapsed_ms(&end)?) * 1e3 / REPS as f64)
+    Cuda::record_event(&end, stream)?;
+    Cuda::synchronize_event(&end)?;
+    Ok(f64::from(Cuda::elapsed_ms(&start, &end)?) * 1e3 / REPS as f64)
 }
 
 fn run() -> Result<()> {
-    let ctx = CudaContext::new(0)?;
-    let stream = ctx.default_stream();
+    let ctx = Cuda::open(0)?;
+    let stream = Cuda::default_stream(&ctx);
     let dg = DecodeGemm::new(&ctx)?;
     let noise = |n: usize, seed: u64| -> Vec<u8> {
         let mut s = seed | 1;
@@ -53,11 +55,11 @@ fn run() -> Result<()> {
     // The projection pack: 8608 rows of split Q8_0.
     let rows = 8608usize;
     let q: Vec<i8> = noise(rows * n, 1).into_iter().map(|b| b as i8).collect();
-    let d_q = stream.clone_htod(&q)?;
-    let d_s = stream.clone_htod(&vec![0x2000u16; rows * n / 32])?;
+    let d_q = Cuda::upload(&stream, &q)?;
+    let d_s = Cuda::upload(&stream, &vec![0x2000u16; rows * n / 32])?;
     for tokens in [1usize, 3, 8] {
-        let x = stream.clone_htod(&vec![half_one; 3 * tokens * n])?;
-        let mut out = stream.alloc_zeros::<f32>(tokens * rows)?;
+        let x = Cuda::upload(&stream, &vec![half_one; 3 * tokens * n])?;
+        let mut out = Cuda::alloc_zeros::<f32>(&stream, tokens * rows)?;
         let us = time(&ctx, &stream, || {
             dg.dense(
                 &stream,
@@ -88,9 +90,9 @@ fn run() -> Result<()> {
     let ids: Vec<i32> = (0..topk as i32)
         .map(|j| (j * 17 + 3) % experts as i32)
         .collect();
-    let d_ids = stream.clone_htod(&ids)?;
-    let d_w = stream.clone_htod(&vec![1.0f32; topk])?;
-    let scales = stream.clone_htod(&vec![1.0f32; experts])?;
+    let d_ids = Cuda::upload(&stream, &ids)?;
+    let d_w = Cuda::upload(&stream, &vec![1.0f32; topk])?;
+    let scales = Cuda::upload(&stream, &vec![1.0f32; experts])?;
     // Valid scale bytes: keep the top bit clear and away from 0x7F.
     let mut gu = noise(experts * 2 * ff * n / 64 * 36, 2);
     let mut dn = noise(experts * n * ff / 64 * 36, 3);
@@ -101,9 +103,9 @@ fn run() -> Result<()> {
             }
         }
     }
-    let (d_gu, d_dn) = (stream.clone_htod(&gu)?, stream.clone_htod(&dn)?);
-    let x = stream.clone_htod(&vec![half_one; n])?;
-    let mut hidden = stream.alloc_zeros::<u16>(topk * ff)?;
+    let (d_gu, d_dn) = (Cuda::upload(&stream, &gu)?, Cuda::upload(&stream, &dn)?);
+    let x = Cuda::upload(&stream, &vec![half_one; n])?;
+    let mut hidden = Cuda::alloc_zeros::<u16>(&stream, topk * ff)?;
     let us = time(&ctx, &stream, || {
         dg.gate_up(
             &stream,
@@ -132,7 +134,7 @@ fn run() -> Result<()> {
         "gate/up nvfp4, {topk} experts: {us:8.1} us, {:6.1} GB/s",
         bytes / us / 1e3
     );
-    let mut out = stream.alloc_zeros::<f32>(topk * n)?;
+    let mut out = Cuda::alloc_zeros::<f32>(&stream, topk * n)?;
     let us = time(&ctx, &stream, || {
         dg.down(
             &stream,

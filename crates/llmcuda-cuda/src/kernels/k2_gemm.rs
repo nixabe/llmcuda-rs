@@ -17,13 +17,12 @@
 //! including Q6's paired 16-value subscales. Fixed dispatch runs preserve flat
 //! route indices, so grouping never changes the reduction order.
 use super::{
-    compile,
     k2::K2Dispatch,
     moe::{ExpertQuant, MoeError},
 };
-use cudarc::driver::{
-    CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
-};
+use crate::backend::Cuda;
+use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream};
+use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
 use std::sync::Arc;
 
 /// Resident bytes per 256-value Q4_K record and row: codes, half d/dmin and
@@ -1118,19 +1117,25 @@ impl K2Gemm {
             .split("// The GEMM prologue, with the format")
             .next()
             .unwrap();
-        let module = ctx.load_module(
-            compile(
+        let module = Cuda::load(
+            ctx,
+            &Cuda::compile(
+                ctx,
                 &format!("{}{prologue}\n{REPACK_SRC}", record_defines()),
                 "k2_repack",
             )
             .map_err(MoeError::Compile)?,
         )?;
-        let f = module.load_function(if quant == ExpertQuant::Q4K {
-            "k2_repack_q4"
-        } else {
-            "k2_repack_q6"
-        })?;
-        let mut out = stream.alloc_zeros::<u8>(Self::weight_bytes(quant, inner, rows, experts))?;
+        let f = Cuda::kernel(
+            &module,
+            if quant == ExpertQuant::Q4K {
+                "k2_repack_q4"
+            } else {
+                "k2_repack_q6"
+            },
+        )?;
+        let mut out =
+            Cuda::alloc_zeros::<u8>(stream, Self::weight_bytes(quant, inner, rows, experts))?;
         // Dense and expert records both interleave each word across four rows.
         let ir = 4i32;
         let (elems, inner, rows) = (elems as i64, inner as i32, rows as i32);
@@ -1138,15 +1143,14 @@ impl K2Gemm {
         // destination record is Q4/Q6_RECORD_BYTES and header writers are
         // disjoint.
         unsafe {
-            stream
-                .launch_builder(&f)
+            Cuda::launch(stream, &f)
                 .arg(src)
                 .arg(&mut out)
                 .arg(&elems)
                 .arg(&inner)
                 .arg(&rows)
                 .arg(&ir)
-                .launch(LaunchConfig {
+                .launch(LaunchDims {
                     grid_dim: ((elems as u64).div_ceil(4 * 256) as u32, 1, 1),
                     block_dim: (256, 1, 1),
                     shared_mem_bytes: 0,
@@ -1219,41 +1223,41 @@ impl K2Gemm {
         let dense_tokens = tokens.min(4);
         let input = tokens * topk * max_inner;
         let tensor = tokens >= 8 && activation_bits == 16;
-        let ptx = compile(&format!("{}#define K2_DENSE_TOKENS {dense_tokens}\n#define K2_ROUTED_GEMV_ROWS {routed_gemv_rows}\n#define K2_ACTIVATION_BITS {activation_bits}\n#define K2_ROUTED_TILE {route_tile}\n{prologue}\n{SRC}", record_defines()), "k2_gemm").map_err(MoeError::Compile)?;
-        let module = ctx.load_module(ptx)?;
+        let ptx = Cuda::compile(ctx, &format!("{}#define K2_DENSE_TOKENS {dense_tokens}\n#define K2_ROUTED_GEMV_ROWS {routed_gemv_rows}\n#define K2_ACTIVATION_BITS {activation_bits}\n#define K2_ROUTED_TILE {route_tile}\n{prologue}\n{SRC}", record_defines()), "k2_gemm").map_err(MoeError::Compile)?;
+        let module = Cuda::load(ctx, &ptx)?;
         Ok(Self {
             workspace: NEXT_WORKSPACE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             prepared: None,
             activation_bits,
             routed_gemv_rows,
-            hidden_q4: module.load_function("k2_gemm_hidden_q4")?,
-            hidden_dense_q4: module.load_function("k2_gemm_hidden_dense_q4")?,
+            hidden_q4: Cuda::kernel(&module, "k2_gemm_hidden_q4")?,
+            hidden_dense_q4: Cuda::kernel(&module, "k2_gemm_hidden_dense_q4")?,
             functions: [
-                module.load_function("k2_gemm_q4")?,
-                module.load_function("k2_gemm_q6")?,
+                Cuda::kernel(&module, "k2_gemm_q4")?,
+                Cuda::kernel(&module, "k2_gemm_q6")?,
             ],
             dense: [
-                module.load_function("k2_gemm_dense_q4")?,
-                module.load_function("k2_gemm_dense_q6")?,
+                Cuda::kernel(&module, "k2_gemm_dense_q4")?,
+                Cuda::kernel(&module, "k2_gemm_dense_q6")?,
             ],
             gemv: [
-                module.load_function("k2_gemv_q4")?,
-                module.load_function("k2_gemv_q6")?,
+                Cuda::kernel(&module, "k2_gemv_q4")?,
+                Cuda::kernel(&module, "k2_gemv_q6")?,
             ],
             gemv_dense: [
-                module.load_function("k2_gemv_dense_q4")?,
-                module.load_function("k2_gemv_dense_q6")?,
+                Cuda::kernel(&module, "k2_gemv_dense_q4")?,
+                Cuda::kernel(&module, "k2_gemv_dense_q6")?,
             ],
             gemv16: [
-                module.load_function("k2_gemv16_q4")?,
-                module.load_function("k2_gemv16_q6")?,
+                Cuda::kernel(&module, "k2_gemv16_q4")?,
+                Cuda::kernel(&module, "k2_gemv16_q6")?,
             ],
             gemv16_dense: [
-                module.load_function("k2_gemv16_dense_q4")?,
-                module.load_function("k2_gemv16_dense_q6")?,
+                Cuda::kernel(&module, "k2_gemv16_dense_q4")?,
+                Cuda::kernel(&module, "k2_gemv16_dense_q6")?,
             ],
-            quantize: module.load_function("k2_quantize")?,
-            quantize16: module.load_function("k2_quantize16")?,
+            quantize: Cuda::kernel(&module, "k2_quantize")?,
+            quantize16: Cuda::kernel(&module, "k2_quantize16")?,
             mmq16: [
                 mmq16_function(&module, "k2_mmq16_q4", ExpertQuant::Q4K)?,
                 mmq16_function(&module, "k2_mmq16_q6", ExpertQuant::Q6K)?,
@@ -1264,18 +1268,21 @@ impl K2Gemm {
             ],
             // Sixteen-bit prefill reads only fragment-ordered activations;
             // decode and the 8/12-bit experiments read the separate planes.
-            mq: stream.alloc_zeros::<u32>(if tensor { input / 2 } else { 4 })?,
-            mm: stream.alloc_zeros::<f32>(if tensor { input / 16 } else { 2 })?,
-            q: stream.alloc_zeros::<i8>(if tensor { 32 } else { input })?,
-            ql: stream.alloc_zeros::<i8>(if tensor { 32 } else { input })?,
-            nibbles: stream.alloc_zeros::<u32>(if tokens >= 8 && activation_bits == 12 {
-                input / 2
-            } else {
-                16
-            })?,
-            sl: stream.alloc_zeros::<f32>(if tensor { 1 } else { input / 32 })?,
-            scales: stream.alloc_zeros::<f32>(if tensor { 1 } else { input / 32 })?,
-            sums: stream.alloc_zeros::<f32>(if tensor { 1 } else { input / 32 })?,
+            mq: Cuda::alloc_zeros::<u32>(stream, if tensor { input / 2 } else { 4 })?,
+            mm: Cuda::alloc_zeros::<f32>(stream, if tensor { input / 16 } else { 2 })?,
+            q: Cuda::alloc_zeros::<i8>(stream, if tensor { 32 } else { input })?,
+            ql: Cuda::alloc_zeros::<i8>(stream, if tensor { 32 } else { input })?,
+            nibbles: Cuda::alloc_zeros::<u32>(
+                stream,
+                if tokens >= 8 && activation_bits == 12 {
+                    input / 2
+                } else {
+                    16
+                },
+            )?,
+            sl: Cuda::alloc_zeros::<f32>(stream, if tensor { 1 } else { input / 32 })?,
+            scales: Cuda::alloc_zeros::<f32>(stream, if tensor { 1 } else { input / 32 })?,
+            sums: Cuda::alloc_zeros::<f32>(stream, if tensor { 1 } else { input / 32 })?,
             tokens,
             input_rows: tokens * topk,
             capacity: (tokens * topk).div_ceil(route_tile) + experts,
@@ -1356,8 +1363,7 @@ impl K2Gemm {
             // SAFETY: all arenas cover the checked token and inner dimensions;
             // `up`, when present, was checked to match `x`.
             unsafe {
-                stream
-                    .launch_builder(&self.quantize16)
+                Cuda::launch(stream, &self.quantize16)
                     .arg(x)
                     .arg(up.unwrap_or(x))
                     .arg(&gated)
@@ -1370,7 +1376,7 @@ impl K2Gemm {
                     .arg(&mut self.sums)
                     .arg(&mut self.mq)
                     .arg(&mut self.mm)
-                    .launch(LaunchConfig {
+                    .launch(LaunchDims {
                         grid_dim: ((count as u32).div_ceil(16), 1, 1),
                         block_dim: (128, 1, 1),
                         shared_mem_bytes: 0,
@@ -1382,8 +1388,7 @@ impl K2Gemm {
         // SAFETY: all arenas cover the checked token and inner dimensions;
         // `up`, when present, was checked to match `x`.
         unsafe {
-            stream
-                .launch_builder(&self.quantize)
+            Cuda::launch(stream, &self.quantize)
                 .arg(x)
                 .arg(&mut self.q)
                 .arg(&mut self.ql)
@@ -1399,7 +1404,7 @@ impl K2Gemm {
                 .arg(&mma_layout)
                 .arg(up.unwrap_or(x))
                 .arg(&gated)
-                .launch(LaunchConfig {
+                .launch(LaunchDims {
                     grid_dim: ((count as u32).div_ceil(4), 1, 1),
                     block_dim: (128, 1, 1),
                     shared_mem_bytes: 0,
@@ -1562,7 +1567,7 @@ impl K2Gemm {
             } else {
                 &self.functions[usize::from(quant == ExpertQuant::Q6K)]
             };
-            let mut b = stream.launch_builder(f);
+            let mut b = Cuda::launch(stream, f);
             b.arg(w)
                 .arg(&self.q)
                 .arg(&self.ql)
@@ -1587,7 +1592,7 @@ impl K2Gemm {
                 .arg(&topk)
                 .arg(&mode)
                 .arg(&self.nibbles)
-                .launch(LaunchConfig {
+                .launch(LaunchDims {
                     grid_dim: (
                         (rows as u32).div_ceil(if small {
                             if d.is_none() {
@@ -1673,7 +1678,7 @@ impl K2Gemm {
         // SAFETY: geometry was checked by the caller; quads past `rows` and
         // pairs past the live width are masked, and dense ignores route ids.
         unsafe {
-            let mut b = stream.launch_builder(f);
+            let mut b = Cuda::launch(stream, f);
             b.arg(w)
                 .arg(&self.q)
                 .arg(&self.ql)
@@ -1691,7 +1696,7 @@ impl K2Gemm {
                 .arg(&topk)
                 .arg(&mode)
                 .arg(&rq_arg)
-                .launch(LaunchConfig {
+                .launch(LaunchDims {
                     grid_dim: (quads.div_ceil(rq * WARPS), (pairs as u32).div_ceil(nt), 1),
                     block_dim: (32 * WARPS, 1, 1),
                     shared_mem_bytes: WARPS * rq * groups * nt * 4,
@@ -1796,7 +1801,7 @@ impl K2Gemm {
         // dispatch slots and dense tails are masked inside the kernel. Absent
         // matrices pass the first weights, whose blocks never select them.
         unsafe {
-            let mut b = stream.launch_builder(f);
+            let mut b = Cuda::launch(stream, f);
             b.arg(t0.w).arg(&self.mq).arg(&self.mm);
             if let Some(d) = d {
                 b.arg(&d.sorted).arg(&d.owners);
@@ -1830,7 +1835,7 @@ impl K2Gemm {
                     });
                 }
             }
-            b.launch(LaunchConfig {
+            b.launch(LaunchDims {
                 grid_dim: (blocks, batches as u32, 1),
                 block_dim: (256, 1, 1),
                 shared_mem_bytes: mmq16_shared_bytes(quant),
@@ -1853,11 +1858,8 @@ fn mmq16_function(
     name: &str,
     quant: ExpertQuant,
 ) -> Result<CudaFunction, MoeError> {
-    let f = module.load_function(name)?;
-    f.set_attribute(
-        cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-        mmq16_shared_bytes(quant) as i32,
-    )?;
+    let f = Cuda::kernel(module, name)?;
+    Cuda::reserve_dynamic_shared_memory(&f, mmq16_shared_bytes(quant))?;
     Ok(f)
 }
 fn gcd(a: u32, b: u32) -> u32 {

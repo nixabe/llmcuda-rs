@@ -50,6 +50,8 @@
 //! SKIPS — reporting that it skipped — without a driver, a supported device,
 //! or the model file.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -150,7 +152,7 @@ fn device() -> Option<(Arc<CudaContext>, DeviceInfo)> {
         println!("SKIPPED: no CUDA driver present");
         return None;
     }
-    let ctx = match CudaContext::new(0) {
+    let ctx = match Cuda::open(0) {
         Ok(c) => c,
         Err(e) => {
             println!("SKIPPED: could not create a context on device 0: {e}");
@@ -276,8 +278,8 @@ fn hidden_states(g: &LmHeadGeometry, seed: u64, tokens: usize) -> (Vec<Vec<f32>>
 /// dominant cost of this test file and worth saying out loud.
 fn upload_head(stream: &Arc<CudaStream>, bytes: &[u8]) -> CudaSlice<u8> {
     let t = Instant::now();
-    let d = stream.clone_htod(bytes).expect("upload output.weight");
-    stream.synchronize().expect("sync");
+    let d = Cuda::upload(stream, bytes).expect("upload output.weight");
+    Cuda::synchronize(stream).expect("sync");
     let secs = t.elapsed().as_secs_f64();
     println!(
         "uploaded {:.1} MiB of Q8_0 LM head in {:.2?} ({:.1} GB/s over PCIe)",
@@ -341,7 +343,7 @@ fn device_lm_head_matches_the_scalar_reference_over_the_whole_vocabulary() {
         return;
     };
     let g = geometry();
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let kernels = LmHeadKernels::new(&ctx, g).expect("kernels must compile for sm_75");
 
     println!(
@@ -367,16 +369,15 @@ fn device_lm_head_matches_the_scalar_reference_over_the_whole_vocabulary() {
 
     let (live, flat) = hidden_states(&g, SINGLE_SEED, 1);
     assert_carries_signal("hidden state", &live[0]);
-    let d_hidden = stream.clone_htod(&flat).expect("upload hidden");
-    let mut d_logits = stream
-        .alloc_zeros::<f32>(g.max_tokens * g.vocab)
-        .expect("logits allocate");
+    let d_hidden = Cuda::upload(&stream, &flat).expect("upload hidden");
+    let mut d_logits =
+        Cuda::alloc_zeros::<f32>(&stream, g.max_tokens * g.vocab).expect("logits allocate");
 
     kernels
         .forward(&stream, weight, &d_hidden, 1, &mut d_logits)
         .expect("lm head forward");
-    let full = stream.clone_dtoh(&d_logits).expect("logits back");
-    stream.synchronize().expect("sync");
+    let full = Cuda::download(&stream, &d_logits).expect("logits back");
+    Cuda::synchronize(&stream).expect("sync");
     let device_logits = &full[..g.vocab];
 
     // --- bandwidth --------------------------------------------------------
@@ -385,14 +386,14 @@ fn device_lm_head_matches_the_scalar_reference_over_the_whole_vocabulary() {
             .forward(&stream, weight, &d_hidden, 1, &mut d_logits)
             .expect("warmup");
     }
-    stream.synchronize().expect("sync");
+    Cuda::synchronize(&stream).expect("sync");
     let t = Instant::now();
     for _ in 0..ITERS {
         kernels
             .forward(&stream, weight, &d_hidden, 1, &mut d_logits)
             .expect("timed");
     }
-    stream.synchronize().expect("sync");
+    Cuda::synchronize(&stream).expect("sync");
     let per_call = t.elapsed().as_secs_f64() / ITERS as f64;
     let achieved = g.weight_bytes() as f64 / per_call / 1.0e9;
     let peak = info.peak_bandwidth_gb_s();
@@ -453,7 +454,7 @@ fn a_batch_of_tokens_matches_the_reference_and_costs_one_pass_over_the_weights()
         return;
     };
     let g = geometry();
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let kernels = LmHeadKernels::new(&ctx, g).expect("compiles");
 
     let bytes = lm_head_bytes(&file, &g);
@@ -462,10 +463,9 @@ fn a_batch_of_tokens_matches_the_reference_and_costs_one_pass_over_the_weights()
 
     let (live, flat) = hidden_states(&g, BATCH_SEED, BATCH);
     assert_carries_signal("hidden states", &live.concat());
-    let d_hidden = stream.clone_htod(&flat).expect("upload hidden");
-    let mut d_logits = stream
-        .alloc_zeros::<f32>(g.max_tokens * g.vocab)
-        .expect("logits allocate");
+    let d_hidden = Cuda::upload(&stream, &flat).expect("upload hidden");
+    let mut d_logits =
+        Cuda::alloc_zeros::<f32>(&stream, g.max_tokens * g.vocab).expect("logits allocate");
 
     // A compile error rather than a test failure if BATCH ever grows past
     // what one pass over the weights can serve — the assertion below about
@@ -481,8 +481,8 @@ fn a_batch_of_tokens_matches_the_reference_and_costs_one_pass_over_the_weights()
     kernels
         .forward(&stream, weight, &d_hidden, BATCH, &mut d_logits)
         .expect("lm head forward");
-    let full = stream.clone_dtoh(&d_logits).expect("logits back");
-    stream.synchronize().expect("sync");
+    let full = Cuda::download(&stream, &d_logits).expect("logits back");
+    Cuda::synchronize(&stream).expect("sync");
 
     // --- host reference for every token, whole vocabulary ------------------
     let t = Instant::now();
@@ -536,15 +536,14 @@ fn a_batch_of_tokens_matches_the_reference_and_costs_one_pass_over_the_weights()
     for t in 0..BATCH {
         let mut one = live[t].clone();
         one.resize(g.max_tokens * g.hidden, 0.0);
-        let d_one = stream.clone_htod(&one).expect("upload single");
-        let mut d_single = stream
-            .alloc_zeros::<f32>(g.max_tokens * g.vocab)
-            .expect("logits allocate");
+        let d_one = Cuda::upload(&stream, &one).expect("upload single");
+        let mut d_single =
+            Cuda::alloc_zeros::<f32>(&stream, g.max_tokens * g.vocab).expect("logits allocate");
         kernels
             .forward(&stream, weight, &d_one, 1, &mut d_single)
             .expect("single-token forward");
-        let single = stream.clone_dtoh(&d_single).expect("back");
-        stream.synchronize().expect("sync");
+        let single = Cuda::download(&stream, &d_single).expect("back");
+        Cuda::synchronize(&stream).expect("sync");
         assert_eq!(
             &single[..g.vocab],
             &full[t * g.vocab..(t + 1) * g.vocab],
@@ -565,14 +564,14 @@ fn a_batch_of_tokens_matches_the_reference_and_costs_one_pass_over_the_weights()
                 .forward(&stream, weight, &d_hidden, tokens, &mut d_logits)
                 .expect("warmup");
         }
-        stream.synchronize().expect("sync");
+        Cuda::synchronize(&stream).expect("sync");
         let t = Instant::now();
         for _ in 0..ITERS {
             kernels
                 .forward(&stream, weight, &d_hidden, tokens, &mut d_logits)
                 .expect("timed");
         }
-        stream.synchronize().expect("sync");
+        Cuda::synchronize(&stream).expect("sync");
         t.elapsed().as_secs_f64() / ITERS as f64
     };
 
@@ -632,7 +631,7 @@ fn the_row_tiled_three_token_paths_are_bit_identical_to_the_untiled_kernel() {
         return;
     };
     let g = geometry();
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let untiled = LmHeadKernels::with_row_tile(&ctx, g, None).expect("compiles untiled");
     let rt2 = LmHeadKernels::with_row_tile(&ctx, g, Some(2)).expect("compiles rt2");
     let rt4 = LmHeadKernels::with_row_tile(&ctx, g, Some(4)).expect("compiles rt4");
@@ -644,17 +643,16 @@ fn the_row_tiled_three_token_paths_are_bit_identical_to_the_untiled_kernel() {
     const TOKENS: usize = 3;
     let (live, flat) = hidden_states(&g, BATCH_SEED ^ 0x33, TOKENS);
     assert_carries_signal("hidden states", &live.concat());
-    let d_hidden = stream.clone_htod(&flat).expect("upload hidden");
+    let d_hidden = Cuda::upload(&stream, &flat).expect("upload hidden");
 
     let run = |kernels: &LmHeadKernels, label: &str| -> Vec<f32> {
-        let mut d_logits = stream
-            .alloc_zeros::<f32>(g.max_tokens * g.vocab)
-            .expect("logits allocate");
+        let mut d_logits =
+            Cuda::alloc_zeros::<f32>(&stream, g.max_tokens * g.vocab).expect("logits allocate");
         kernels
             .forward(&stream, weight, &d_hidden, TOKENS, &mut d_logits)
             .expect(label);
-        let full = stream.clone_dtoh(&d_logits).expect("logits back");
-        stream.synchronize().expect("sync");
+        let full = Cuda::download(&stream, &d_logits).expect("logits back");
+        Cuda::synchronize(&stream).expect("sync");
         assert!(
             full[TOKENS * g.vocab..].iter().all(|&v| v == 0.0),
             "{label}: wrote past the {TOKENS} live tokens",
@@ -682,15 +680,14 @@ fn the_row_tiled_three_token_paths_are_bit_identical_to_the_untiled_kernel() {
     for t in 0..TOKENS {
         let mut one = live[t].clone();
         one.resize(g.max_tokens * g.hidden, 0.0);
-        let d_one = stream.clone_htod(&one).expect("upload single");
-        let mut d_single = stream
-            .alloc_zeros::<f32>(g.max_tokens * g.vocab)
-            .expect("logits allocate");
+        let d_one = Cuda::upload(&stream, &one).expect("upload single");
+        let mut d_single =
+            Cuda::alloc_zeros::<f32>(&stream, g.max_tokens * g.vocab).expect("logits allocate");
         untiled
             .forward(&stream, weight, &d_one, 1, &mut d_single)
             .expect("single-token forward");
-        let single = stream.clone_dtoh(&d_single).expect("back");
-        stream.synchronize().expect("sync");
+        let single = Cuda::download(&stream, &d_single).expect("back");
+        Cuda::synchronize(&stream).expect("sync");
         assert_eq!(
             &single[..g.vocab],
             &base[t * g.vocab..(t + 1) * g.vocab],
@@ -701,22 +698,21 @@ fn the_row_tiled_three_token_paths_are_bit_identical_to_the_untiled_kernel() {
     // Informal timing so the retained tile's win is visible where the gate
     // runs. It is not a whole-pass measurement.
     let time = |kernels: &LmHeadKernels, label: &str| {
-        let mut d_logits = stream
-            .alloc_zeros::<f32>(g.max_tokens * g.vocab)
-            .expect("logits allocate");
+        let mut d_logits =
+            Cuda::alloc_zeros::<f32>(&stream, g.max_tokens * g.vocab).expect("logits allocate");
         for _ in 0..WARMUP {
             kernels
                 .forward(&stream, weight, &d_hidden, TOKENS, &mut d_logits)
                 .expect("warmup");
         }
-        stream.synchronize().expect("sync");
+        Cuda::synchronize(&stream).expect("sync");
         let t = Instant::now();
         for _ in 0..ITERS {
             kernels
                 .forward(&stream, weight, &d_hidden, TOKENS, &mut d_logits)
                 .expect("timed");
         }
-        stream.synchronize().expect("sync");
+        Cuda::synchronize(&stream).expect("sync");
         let per_call = t.elapsed().as_secs_f64() / ITERS as f64;
         println!("{label}: {:.3} ms/call at 3 tokens", per_call * 1.0e3);
         per_call
@@ -768,7 +764,7 @@ fn the_device_argmax_agrees_with_the_scalar_reference() {
         return;
     };
     let g = geometry();
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let kernels = LmHeadKernels::new(&ctx, g).expect("compiles");
 
     let mut rng = Xorshift64Star::new(0x5EED_A46E_A700_0001);
@@ -805,17 +801,17 @@ fn the_device_argmax_agrees_with_the_scalar_reference() {
     infs[g.vocab / 2] = f32::INFINITY;
     cases.push(("with infinities".into(), infs));
 
-    let mut pv = stream.alloc_zeros::<f32>(ARGMAX_BLOCKS).expect("alloc pv");
-    let mut pi = stream.alloc_zeros::<i32>(ARGMAX_BLOCKS).expect("alloc pi");
-    let mut out = stream.alloc_zeros::<i32>(1).expect("alloc out");
+    let mut pv = Cuda::alloc_zeros::<f32>(&stream, ARGMAX_BLOCKS).expect("alloc pv");
+    let mut pi = Cuda::alloc_zeros::<i32>(&stream, ARGMAX_BLOCKS).expect("alloc pi");
+    let mut out = Cuda::alloc_zeros::<i32>(&stream, 1).expect("alloc out");
 
     for (label, values) in &cases {
-        let d = stream.clone_htod(values).expect("upload");
+        let d = Cuda::upload(&stream, values).expect("upload");
         kernels
             .argmax(&stream, &d, values.len(), &mut pv, &mut pi, &mut out)
             .expect("argmax launches");
-        let got = stream.clone_dtoh(&out).expect("read back")[0];
-        stream.synchronize().expect("sync");
+        let got = Cuda::download(&stream, &out).expect("read back")[0];
+        Cuda::synchronize(&stream).expect("sync");
         let want = argmax(values) as i32;
         assert_eq!(
             got,

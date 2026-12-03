@@ -20,10 +20,11 @@
 //!
 //! `LLMCUDA_BENCH_WIDTHS` overrides the comma-separated token counts.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use cudarc::driver::CudaContext;
 use llmcuda_cuda::device::{DeviceInfo, driver_available};
 use llmcuda_engine::block::moe::{DEFAULT_RMS_EPS, MoeBlock};
 use llmcuda_model::config::ModelConfig;
@@ -79,13 +80,13 @@ fn widths() -> Vec<usize> {
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let ctx = CudaContext::new(0)?;
+    let ctx = Cuda::open(0)?;
     let info = DeviceInfo::from_context(0, &ctx)?;
     if !info.is_supported() {
         warn!("SKIPPED: device 0 is below the sm_75 minimum");
         return Ok(());
     }
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let config = ModelConfig::qwen3_6_35b_a3b();
     let hidden = config.hidden_size as usize;
 
@@ -114,8 +115,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             .map(|_| rng.f32(-0.05, 0.05))
             .collect();
         let x: Vec<f32> = (0..tokens * hidden).map(|_| rng.f32(-4.0, 4.0)).collect();
-        let d_w = stream.clone_htod(&w)?;
-        let d_x = stream.clone_htod(&x)?;
+        let d_w = Cuda::upload(&stream, &w)?;
+        let d_x = Cuda::upload(&stream, &x)?;
 
         // 0 is the register-tiled kernel, 1 the one-warp GEMM, 2 the
         // eight-warp one.
@@ -129,12 +130,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             for _ in 0..WARMUP {
                 block.route_logits(&stream, &d_w, &d_x)?;
             }
-            stream.synchronize()?;
+            Cuda::synchronize(&stream)?;
             let t0 = Instant::now();
             for _ in 0..REPS {
                 block.route_logits(&stream, &d_w, &d_x)?;
             }
-            stream.synchronize()?;
+            Cuda::synchronize(&stream)?;
             Ok(t0.elapsed().as_secs_f64() * 1e3 / REPS as f64)
         };
 
@@ -153,9 +154,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         for full in [usize::MAX, 0] {
             block.set_router_wide_min_tokens(0, full);
             block.route_logits(&stream, &d_w, &d_x)?;
-            stream.synchronize()?;
-            let logits = stream.clone_dtoh(block.router_logits())?;
-            stream.synchronize()?;
+            Cuda::synchronize(&stream)?;
+            let logits = Cuda::download(&stream, block.router_logits())?;
+            Cuda::synchronize(&stream)?;
             for sample in 0..256 {
                 let t = (rng.next() as usize) % tokens;
                 let e = if sample < 8 {

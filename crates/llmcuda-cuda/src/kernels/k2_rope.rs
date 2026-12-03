@@ -5,9 +5,9 @@ use super::{
     attention::{KvFormat, KvFormats},
     moe::MoeError,
 };
-use cudarc::driver::{
-    CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
-};
+use crate::backend::Cuda;
+use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream};
+use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
 use std::sync::Arc;
 /// Fixed coefficients for one physical token shape, refreshed on the device
 /// at layer zero, including on each graph replay.
@@ -65,19 +65,22 @@ impl K2Rope {
                 found: dim,
             });
         }
-        let rust = ctx.load_module(cudarc::nvrtc::Ptx::from_src(super::RUST_KERNELS_PTX))?;
+        let rust = super::load_rust_kernels(ctx)?;
         Ok(Self {
-            prepare: rust.load_function("k2_rotary_prepare")?,
-            apply: rust.load_function("k2_rotary_apply")?,
+            prepare: Cuda::kernel(&rust, "k2_rotary_prepare")?,
+            apply: Cuda::kernel(&rust, "k2_rotary_apply")?,
             // The fp16 cache and the quantized one are separate entry
             // points; the quantized one takes the formats as arguments.
-            append: rust.load_function(if kv.is_quantized() {
-                "k2_rotary_append_kv8"
-            } else {
-                "k2_rotary_append"
-            })?,
+            append: Cuda::kernel(
+                &rust,
+                if kv.is_quantized() {
+                    "k2_rotary_append_kv8"
+                } else {
+                    "k2_rotary_append"
+                },
+            )?,
             kv,
-            coefficients: stream.alloc_zeros(tokens * rope_dim)?,
+            coefficients: Cuda::alloc_zeros(stream, tokens * rope_dim)?,
             tokens,
             dim,
             rope_dim,
@@ -111,7 +114,7 @@ impl K2Rope {
         let mut p = [positions[0]; 8];
         p[..positions.len()].copy_from_slice(positions);
         let (chunk_i, rd, off) = (chunk as i32, self.rope_dim as i32, offset as i32);
-        let mut launch = stream.launch_builder(&self.prepare);
+        let mut launch = Cuda::launch(stream, &self.prepare);
         launch
             .arg(&mut self.coefficients)
             .arg(&chunk_i)
@@ -123,7 +126,7 @@ impl K2Rope {
         }
         // SAFETY: caller owns live position slots; checked output token range.
         unsafe {
-            launch.launch(LaunchConfig {
+            launch.launch(LaunchDims {
                 grid_dim: ((chunk as u32).div_ceil(8), positions.len() as u32, 1),
                 block_dim: ((self.rope_dim / 2) as u32, 8, 1),
                 shared_mem_bytes: 0,
@@ -164,8 +167,7 @@ impl K2Rope {
         );
         // SAFETY: input/output and coefficient ranges have been checked.
         unsafe {
-            stream
-                .launch_builder(&self.apply)
+            Cuda::launch(stream, &self.apply)
                 .arg(input)
                 .arg(out)
                 .arg(&self.coefficients)
@@ -174,7 +176,7 @@ impl K2Rope {
                 .arg(&rd)
                 .arg(&off)
                 .arg(&t)
-                .launch(LaunchConfig {
+                .launch(LaunchDims {
                     grid_dim: ((tokens as u32).div_ceil(8), heads as u32, 1),
                     block_dim: (self.dim as u32, 1, 1),
                     shared_mem_bytes: 0,
@@ -225,7 +227,7 @@ impl K2Rope {
         };
         let (ap, kc, vc) = (fill(positions), fill(keys), fill(values));
         let (qh_i, kh_i, d, rd) = (qh as i32, kh as i32, self.dim as i32, self.rope_dim as i32);
-        let mut launch = stream.launch_builder(&self.append);
+        let mut launch = Cuda::launch(stream, &self.append);
         launch
             .arg(q)
             .arg(qr)
@@ -246,7 +248,7 @@ impl K2Rope {
         }
         // SAFETY: checked input shapes; caller guarantees live independent caches.
         unsafe {
-            launch.launch(LaunchConfig {
+            launch.launch(LaunchDims {
                 grid_dim: ((qh + kh) as u32, n as u32, 1),
                 block_dim: (self.dim as u32, 1, 1),
                 shared_mem_bytes: 0,

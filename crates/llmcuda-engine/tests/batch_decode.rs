@@ -43,6 +43,8 @@
 //! SKIPS — reporting that it skipped — without a driver, a supported device,
 //! or the model file, exactly as `decode.rs` does.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -109,7 +111,7 @@ fn device() -> Option<Arc<CudaContext>> {
         println!("SKIPPED: no CUDA driver present");
         return None;
     }
-    let ctx = match CudaContext::new(0) {
+    let ctx = match Cuda::open(0) {
         Ok(c) => c,
         Err(e) => {
             println!("SKIPPED: could not create a context on device 0: {e}");
@@ -138,8 +140,8 @@ fn setup() -> Option<(Arc<CudaContext>, GgufFile)> {
 }
 
 fn dtoh(stream: &Arc<CudaStream>, buf: &CudaSlice<f32>) -> Vec<f32> {
-    let v = stream.clone_dtoh(buf).expect("device read-back");
-    stream.synchronize().expect("sync");
+    let v = Cuda::download(stream, buf).expect("device read-back");
+    Cuda::synchronize(stream).expect("sync");
     v
 }
 
@@ -183,7 +185,7 @@ fn batched_decode_agrees_with_independent_single_stream_decodes() {
     };
 
     let config = ModelConfig::qwen3_6_35b_a3b();
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let (free_at_start, total) = memory_info(&ctx).expect("memory info");
 
     let schema = WeightSchema::new(&config);
@@ -340,7 +342,7 @@ fn identical_prompts_in_one_batch_produce_bit_identical_rows() {
     };
 
     let config = ModelConfig::qwen3_6_35b_a3b();
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
 
     let schema = WeightSchema::new(&config);
     let directory = schema.resolve(&file).expect("schema resolves");
@@ -449,8 +451,7 @@ fn a_captured_batch_step_generates_the_same_sequence_as_the_launch_path() {
     let config = ModelConfig::qwen3_6_35b_a3b();
     // Capture is rejected on the legacy default stream, so this test needs a
     // created one -- see `graph_decode.rs`'s identical reasoning.
-    let stream = ctx.new_stream().expect("create stream");
-    unsafe { ctx.disable_event_tracking() };
+    let stream = Cuda::new_stream(&ctx).expect("create stream");
 
     let schema = WeightSchema::new(&config);
     let directory = schema.resolve(&file).expect("schema resolves");

@@ -17,6 +17,8 @@
 //! (exact for NVFP4 and for bf16 in range), with fp32 accumulation. The
 //! router's logits alone stay fp32 end to end, as llama.cpp keeps them.
 
+use llmcuda_backend::{Backend, EventKind};
+use llmcuda_cuda::Cuda;
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
 
@@ -334,7 +336,7 @@ impl<'a> Loader<'a> {
     fn floats(&mut self, name: &str, elements: usize) -> Res<CudaSlice<f32>> {
         let values = self.host_floats(name, elements)?;
         self.bytes += values.len() * 4;
-        Ok(self.stream.clone_htod(&values)?)
+        Ok(Cuda::upload(self.stream, &values)?)
     }
 
     fn optional_floats(&mut self, name: &str, elements: usize) -> Res<Option<CudaSlice<f32>>> {
@@ -353,12 +355,12 @@ impl<'a> Loader<'a> {
     ) -> Res<Dense> {
         match ty {
             GgmlType::Q8_0 => {
-                let src = self.stream.clone_htod(&bytes[..elements / 32 * 34])?;
-                let mut q = self.stream.alloc_zeros::<i8>(elements)?;
-                let mut scales = self.stream.alloc_zeros::<u16>(elements / 32)?;
+                let src = Cuda::upload(self.stream, &bytes[..elements / 32 * 34])?;
+                let mut q = Cuda::alloc_zeros::<i8>(self.stream, elements)?;
+                let mut scales = Cuda::alloc_zeros::<u16>(self.stream, elements / 32)?;
                 self.mma
                     .repack_q8_0_half(self.stream, &src, &mut q, &mut scales, elements)?;
-                self.stream.synchronize()?;
+                Cuda::synchronize(self.stream)?;
                 self.bytes += elements + elements / 16;
                 Ok(Dense::Q8 {
                     q: Buf::Own(q),
@@ -370,7 +372,7 @@ impl<'a> Loader<'a> {
                 self.bytes += bytes.len();
                 Ok(Dense::Bf16 {
                     exponent: bf16_half_exponent(bytes),
-                    bytes: self.stream.clone_htod(bytes)?,
+                    bytes: Cuda::upload(self.stream, bytes)?,
                 })
             }
             // Stored fp32, contracted as bf16: round to nearest even. The
@@ -386,7 +388,7 @@ impl<'a> Loader<'a> {
                 self.bytes += out.len();
                 Ok(Dense::Bf16 {
                     exponent: bf16_half_exponent(&out),
-                    bytes: self.stream.clone_htod(&out)?,
+                    bytes: Cuda::upload(self.stream, &out)?,
                 })
             }
             other => Err(bad(format!(
@@ -463,7 +465,7 @@ impl<'a> Loader<'a> {
                     });
                 }
             });
-            let bytes = self.stream.clone_htod(&self.repack)?;
+            let bytes = Cuda::upload(self.stream, &self.repack)?;
             let scales = self.optional_floats(&name.replace(".weight", ".scale"), experts)?;
             match ty {
                 GgmlType::Nvfp4 => ExpertStack::Nvfp4 {
@@ -475,10 +477,10 @@ impl<'a> Loader<'a> {
                     let grid = match &self.iq2s_grid {
                         Some(grid) => grid.clone(),
                         None => {
-                            let grid = Arc::new(
-                                self.stream
-                                    .clone_htod(&llmcuda_kernels::iq2s_grid::IQ2S_GRID[..])?,
-                            );
+                            let grid = Arc::new(Cuda::upload(
+                                self.stream,
+                                &llmcuda_kernels::iq2s_grid::IQ2S_GRID[..],
+                            )?);
                             self.iq2s_grid = Some(grid.clone());
                             grid
                         }
@@ -628,7 +630,7 @@ impl InklingModel {
                 router: l.floats(&name("ffn_gate_inp.weight"), experts * n)?,
                 route_bias: match l.optional_floats(&name("exp_probs_b.bias"), experts)? {
                     Some(b) => b,
-                    None => stream.alloc_zeros::<f32>(experts)?,
+                    None => Cuda::alloc_zeros::<f32>(stream, experts)?,
                 },
                 gate_up: l.experts(&name("ffn_gate_up_exps.weight"), experts, 2 * ff, n, ff)?,
                 down: l.experts(&name("ffn_down_exps.weight"), experts, n, ff, 8)?,
@@ -649,7 +651,7 @@ impl InklingModel {
             }
         };
         l.bytes += bytes.len();
-        let tok_embd = Embedding::Device(stream.clone_htod(bytes)?);
+        let tok_embd = Embedding::Device(Cuda::upload(stream, bytes)?);
         let model = Self {
             tok_embd,
             embd_bf16,
@@ -672,7 +674,7 @@ impl InklingModel {
             config,
             k,
         };
-        stream.synchronize()?;
+        Cuda::synchronize(stream)?;
         Ok(model)
     }
 
@@ -712,7 +714,7 @@ impl InklingModel {
         {
             // SAFETY: plane `i` of the `[taps][rows][n]` buffer.
             let mut dst = unsafe { subslice(stream, features, i * plane, plane) };
-            stream.memcpy_dtod(h, &mut *dst)?;
+            Cuda::copy_all(stream, h, &mut *dst)?;
         }
         Ok(())
     }
@@ -826,7 +828,7 @@ impl InklingModel {
                         }
                     }
                 }
-                stream.memcpy_htod(scratch.as_slice(), out)?;
+                Cuda::copy_from_host(stream, scratch.as_slice(), out, 0)?;
             }
         }
         Ok(())
@@ -936,12 +938,12 @@ impl InklingState {
                 ring,
                 q8,
                 width,
-                k: stream.alloc_zeros::<u16>(rows * width)?,
-                v: stream.alloc_zeros::<u16>(rows * width)?,
-                k_carry: stream.alloc_zeros::<f32>(kv * carry)?,
-                v_carry: stream.alloc_zeros::<f32>(kv * carry)?,
-                attn_carry: stream.alloc_zeros::<f32>(n * carry)?,
-                ffn_carry: stream.alloc_zeros::<f32>(n * carry)?,
+                k: Cuda::alloc_zeros::<u16>(stream, rows * width)?,
+                v: Cuda::alloc_zeros::<u16>(stream, rows * width)?,
+                k_carry: Cuda::alloc_zeros::<f32>(stream, kv * carry)?,
+                v_carry: Cuda::alloc_zeros::<f32>(stream, kv * carry)?,
+                attn_carry: Cuda::alloc_zeros::<f32>(stream, n * carry)?,
+                ffn_carry: Cuda::alloc_zeros::<f32>(stream, n * carry)?,
             });
         }
         Ok(Self {
@@ -949,7 +951,7 @@ impl InklingState {
             position: 0,
             capacity,
             max_pass_rows: max_pass_rows.unwrap_or(usize::MAX),
-            d_position: stream.alloc_zeros::<i32>(1)?,
+            d_position: Cuda::alloc_zeros::<i32>(stream, 1)?,
         })
     }
 
@@ -973,7 +975,7 @@ impl InklingState {
                 &mut s.attn_carry,
                 &mut s.ffn_carry,
             ] {
-                stream.memset_zeros(c)?;
+                Cuda::zero(stream, c)?;
             }
         }
         self.position = 0;
@@ -1006,13 +1008,12 @@ impl Profile {
     fn record(&mut self, stream: &Arc<CudaStream>, closes: Option<&'static str>) -> Res {
         let at = self.closes.len();
         if at == self.events.len() {
-            self.events.push(
-                stream
-                    .context()
-                    .new_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?,
-            );
+            self.events.push(Cuda::new_event(
+                Cuda::stream_device(stream),
+                EventKind::Timing,
+            )?);
         }
-        self.events[at].record(stream)?;
+        Cuda::record_event(&self.events[at], stream)?;
         self.closes.push(closes);
         Ok(())
     }
@@ -1031,13 +1032,13 @@ impl Profile {
     /// Wait for the recorded events and add their intervals to the stages.
     fn resolve(&mut self) -> Res {
         if let Some(last) = self.closes.len().checked_sub(1) {
-            self.events[last].synchronize()?;
+            Cuda::synchronize_event(&self.events[last])?;
         }
         for at in 1..self.closes.len() {
             let Some(stage) = self.closes[at] else {
                 continue;
             };
-            let dt = f64::from(self.events[at - 1].elapsed_ms(&self.events[at])?) * 1e-3;
+            let dt = f64::from(Cuda::elapsed_ms(&self.events[at - 1], &self.events[at])?) * 1e-3;
             match self.stages.iter_mut().find(|(name, _)| *name == stage) {
                 Some((_, total)) => *total += dt,
                 None => self.stages.push((stage, dt)),
@@ -1142,7 +1143,7 @@ pub struct Segment<'a> {
 /// # Safety
 /// As [`subslice`]: the range is inside `base` and the view does not outlive
 /// it.
-unsafe fn rows_of<T>(
+unsafe fn rows_of<T: llmcuda_backend::Element>(
     stream: &Arc<CudaStream>,
     base: &CudaSlice<T>,
     row0: usize,
@@ -1230,14 +1231,14 @@ impl InklingPass {
         let bank_states = ((k.loop_end - k.loop_start) / k.res_block) as usize;
         let dispatch = InkDispatch::new(stream, rows, topk, experts)?;
         let slots = dispatch.slots();
-        let f = |len: usize| stream.alloc_zeros::<f32>(len.max(1));
-        let hf = |len: usize| stream.alloc_zeros::<u16>(len.max(1));
+        let f = |len: usize| Cuda::alloc_zeros::<f32>(stream, len.max(1));
+        let hf = |len: usize| Cuda::alloc_zeros::<u16>(stream, len.max(1));
         let taps = model.config.attention.kv_heads as usize * k.conv_taps as usize;
         Ok(Self {
             model: model.clone(),
             rows,
             profile: None,
-            d_tokens: stream.alloc_zeros::<i32>(rows)?,
+            d_tokens: Cuda::alloc_zeros::<i32>(stream, rows)?,
             host_embd: Vec::with_capacity(if model.embeds_on_host() { rows * n } else { 0 }),
             h: f(rows * n)?,
             input: f(rows * n)?,
@@ -1277,7 +1278,7 @@ impl InklingPass {
             x_ctrl: f(rows * n)?,
             x: f(rows * n)?,
             logits: f(rows * experts)?,
-            ids: stream.alloc_zeros::<i32>(rows * topk)?,
+            ids: Cuda::alloc_zeros::<i32>(stream, rows * topk)?,
             route_weights: f(rows * topk)?,
             route_log: None,
             moe_scratch: match shared {
@@ -1513,10 +1514,10 @@ impl InklingPass {
 
         // The layer input joins the stack as the current state; if this
         // layer opens a block it simply stays there.
-        stream.memcpy_dtod(&self.h, &mut self.input)?;
+        Cuda::copy_all(stream, &self.h, &mut self.input)?;
         {
             let mut top = unsafe { subslice(stream, &self.blocks, *blocks_live * plane, plane) };
-            stream.memcpy_dtod(&self.h, &mut *top)?;
+            Cuda::copy_all(stream, &self.h, &mut *top)?;
         }
 
         // Attention inputs: how many distinct ones, and where they come from.
@@ -1546,7 +1547,8 @@ impl InklingPass {
             let norm = &layer.norms[j.min(layer.norms.len() - 1)];
             if let Some(lp) = looped {
                 let msg = unsafe { subslice(stream, &self.messages, j * plane, plane) };
-                let mut out = std::mem::replace(&mut self.controlled[j], stream.alloc_zeros(1)?);
+                let mut out =
+                    std::mem::replace(&mut self.controlled[j], Cuda::alloc_zeros(stream, 1)?);
                 let r = self.control(stream, &lp.ctrl[j], &source, &msg, &mut out);
                 self.controlled[j] = out;
                 r?;
@@ -1733,7 +1735,10 @@ impl InklingPass {
             if self.table.is_none() {
                 // Sized for the widest layer: sliding and full layers differ.
                 let widest = kc.sliding_window.max(kc.relative_extent) as usize;
-                self.table = Some(stream.alloc_zeros::<f32>(self.rows * heads * (widest + 1))?);
+                self.table = Some(Cuda::alloc_zeros::<f32>(
+                    stream,
+                    self.rows * heads * (widest + 1),
+                )?);
             }
             model.kernels.rel_table(
                 stream,
@@ -1880,7 +1885,7 @@ impl InklingPass {
         // before it joins the mixed blocks (it is already on the stack).
         if (layer_index as u32).is_multiple_of(kc.res_block) {
             *blocks_live += 1;
-            stream.memcpy_dtod(&self.attn_out, &mut self.ffn_inp)?;
+            Cuda::copy_all(stream, &self.attn_out, &mut self.ffn_inp)?;
         } else {
             model.ops.add(
                 stream,
@@ -1895,7 +1900,7 @@ impl InklingPass {
         // Feed-forward: mix, control, norm, route, experts, convolve.
         {
             let mut top = unsafe { subslice(stream, &self.blocks, *blocks_live * plane, plane) };
-            stream.memcpy_dtod(&self.ffn_inp, &mut *top)?;
+            Cuda::copy_all(stream, &self.ffn_inp, &mut *top)?;
         }
         model.kernels.mix(
             stream,
@@ -1909,8 +1914,8 @@ impl InklingPass {
         )?;
         if let Some(lp) = looped {
             let msg = unsafe { subslice(stream, &self.messages, 3 * plane, plane) };
-            let mix = std::mem::replace(&mut self.x_mix, stream.alloc_zeros(1)?);
-            let mut out = std::mem::replace(&mut self.x_ctrl, stream.alloc_zeros(1)?);
+            let mix = std::mem::replace(&mut self.x_mix, Cuda::alloc_zeros(stream, 1)?);
+            let mut out = std::mem::replace(&mut self.x_ctrl, Cuda::alloc_zeros(stream, 1)?);
             let r = self.control(stream, &lp.ctrl[3], &mix, &msg, &mut out);
             self.x_mix = mix;
             self.x_ctrl = out;
@@ -1963,7 +1968,7 @@ impl InklingPass {
         )?;
         self.mark(stream, "router logits, route")?;
         if let Some(log) = self.route_log.as_mut() {
-            let ids = stream.clone_dtoh(&self.ids)?;
+            let ids = Cuda::download(stream, &self.ids)?;
             log.extend_from_slice(&ids[..rows * topk]);
         }
         model
@@ -2091,7 +2096,12 @@ impl InklingPass {
                     seg.rows, seg.state.max_pass_rows
                 )));
             }
-            stream.memcpy_htod(&[seg.state.position as i32], &mut seg.state.d_position)?;
+            Cuda::copy_from_host(
+                stream,
+                &[seg.state.position as i32],
+                &mut seg.state.d_position,
+                0,
+            )?;
         }
         if tokens.iter().any(|t| *t < 0 || *t as u32 >= c.vocab_size) {
             return Err(bad("a token id is outside the vocabulary"));
@@ -2099,7 +2109,7 @@ impl InklingPass {
         if let Some(p) = self.profile.as_mut() {
             p.restart(stream)?;
         }
-        stream.memcpy_htod(tokens, &mut self.d_tokens)?;
+        Cuda::copy_from_host(stream, tokens, &mut self.d_tokens, 0)?;
         model.embed(
             stream,
             tokens,
@@ -2121,9 +2131,14 @@ impl InklingPass {
             if g.at + g.rows > rows || (g.first + g.rows) * n > g.from.len() {
                 return Err(bad("given rows fall outside the pass or their source"));
             }
-            let src = g.from.slice(g.first * n..(g.first + g.rows) * n);
-            let mut dst = self.h.slice_mut(g.at * n..(g.at + g.rows) * n);
-            stream.memcpy_dtod(&src, &mut dst)?;
+            Cuda::copy(
+                stream,
+                g.from,
+                g.first * n,
+                &mut self.h,
+                g.at * n,
+                g.rows * n,
+            )?;
         }
 
         let layers = c.num_layers as usize;
@@ -2133,7 +2148,7 @@ impl InklingPass {
         let mut visit = 0usize;
         let mut emit = |pass: &Self, slot: usize| -> Res {
             if let Some(t) = tap.as_mut() {
-                t(slot, stream.clone_dtoh(&pass.h)?);
+                t(slot, Cuda::download(stream, &pass.h)?);
             }
             Ok(())
         };
@@ -2144,7 +2159,7 @@ impl InklingPass {
             emit(self, layer)?;
         }
         // Every pass starts from the prelude output.
-        stream.memcpy_dtod(&self.h, &mut self.prelude)?;
+        Cuda::copy_all(stream, &self.h, &mut self.prelude)?;
         let prelude_live = live;
         for pass in 0..kc.loop_count as usize {
             if pass > 0 {
@@ -2161,11 +2176,11 @@ impl InklingPass {
                         )
                     };
                     let mut dst = unsafe { subslice(stream, &self.bank, 0, banked * plane) };
-                    stream.memcpy_dtod(&*src, &mut *dst)?;
+                    Cuda::copy_all(stream, &*src, &mut *dst)?;
                     let mut out = unsafe { subslice(stream, &self.bank, banked * plane, plane) };
-                    stream.memcpy_dtod(&self.h, &mut *out)?;
+                    Cuda::copy_all(stream, &self.h, &mut *out)?;
                 }
-                stream.memcpy_dtod(&self.prelude, &mut self.h)?;
+                Cuda::copy_all(stream, &self.prelude, &mut self.h)?;
                 live = prelude_live;
                 for layer in start..end {
                     let slot = layers + (pass - 1) * (end - start) + (layer - start);
@@ -2206,7 +2221,7 @@ impl InklingPass {
 
         {
             let mut top = unsafe { subslice(stream, &self.blocks, live * plane, plane) };
-            stream.memcpy_dtod(&self.h, &mut *top)?;
+            Cuda::copy_all(stream, &self.h, &mut *top)?;
         }
         model.kernels.mix(
             stream,

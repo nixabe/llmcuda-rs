@@ -40,11 +40,12 @@
 //! widths (`n + 1 ≤ 16` rows) the per-row launches are noise next to the
 //! target's verify pass.
 
+use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
+use llmcuda_cuda::Cuda;
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
 
-use cudarc::driver::PushKernelArg;
-use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError, LaunchConfig};
+use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError};
 
 use llmcuda_cuda::kernels::attention::{AttentionError, AttentionKernels, AttnDecodeScratch};
 use llmcuda_cuda::kernels::layer_ops::{LayerOpsError, LayerOpsKernels};
@@ -183,7 +184,7 @@ pub fn load_dflash_weights(
         }
         let raw = file.tensor_bytes(&spec.name).expect("resolve checked");
         *bytes += raw.len();
-        Ok(stream.clone_htod(raw)?)
+        Ok(Cuda::upload(stream, raw)?)
     };
     let f32t = |stream: &Arc<CudaStream>, bytes: &mut usize, role, layer| {
         let spec = schema.find(role, layer).expect("schema covers its roles");
@@ -202,7 +203,7 @@ pub fn load_dflash_weights(
             .iter()
             .map(|c| f32::from_le_bytes(*c))
             .collect();
-        Ok::<_, DFlashError>(stream.clone_htod(&host)?)
+        Ok::<_, DFlashError>(Cuda::upload(stream, &host)?)
     };
 
     use DFlashRole::*;
@@ -387,11 +388,9 @@ impl DFlashForward {
         let w_token_embd = alias(Role::TokenEmbedding)?;
         let w_lm_head = alias(Role::LmHead)?;
 
-        let rust = ctx.load_module(cudarc::nvrtc::Ptx::from_src(
-            llmcuda_cuda::kernels::RUST_KERNELS_PTX,
-        ))?;
-        let embed_fn = rust.load_function("embed_q8_0")?;
-        let tap_fn = rust.load_function("dflash_tap")?;
+        let rust = llmcuda_cuda::kernels::load_rust_kernels(ctx)?;
+        let embed_fn = Cuda::kernel(&rust, "embed_q8_0")?;
+        let tap_fn = Cuda::kernel(&rust, "dflash_tap")?;
         let taps = config.target_layers.len();
 
         Ok(Self {
@@ -410,35 +409,35 @@ impl DFlashForward {
             w_lm_head,
             embed_fn,
             tap_fn,
-            aux: stream.alloc_zeros::<f32>((big + aux_slack_rows) * taps * hidden)?,
-            ctx_g: stream.alloc_zeros::<f32>(big * hidden)?,
-            ctx_g_normed: stream.alloc_zeros::<f32>(big * hidden)?,
-            ctx_k: stream.alloc_zeros::<f32>(big * kv_dim)?,
-            ctx_k_normed: stream.alloc_zeros::<f32>(big * kv_dim)?,
-            ctx_k_roped: stream.alloc_zeros::<f32>(big * kv_dim)?,
-            ctx_v: stream.alloc_zeros::<f32>(big * kv_dim)?,
+            aux: Cuda::alloc_zeros::<f32>(stream, (big + aux_slack_rows) * taps * hidden)?,
+            ctx_g: Cuda::alloc_zeros::<f32>(stream, big * hidden)?,
+            ctx_g_normed: Cuda::alloc_zeros::<f32>(stream, big * hidden)?,
+            ctx_k: Cuda::alloc_zeros::<f32>(stream, big * kv_dim)?,
+            ctx_k_normed: Cuda::alloc_zeros::<f32>(stream, big * kv_dim)?,
+            ctx_k_roped: Cuda::alloc_zeros::<f32>(stream, big * kv_dim)?,
+            ctx_v: Cuda::alloc_zeros::<f32>(stream, big * kv_dim)?,
             q_tokens,
-            d_tokens: stream.alloc_zeros::<i32>(q_tokens)?,
-            x: stream.alloc_zeros::<f32>(q_tokens * hidden)?,
-            normed: stream.alloc_zeros::<f32>(q_tokens * hidden)?,
-            q_buf: stream.alloc_zeros::<f32>(q_tokens * q_dim)?,
-            q_normed: stream.alloc_zeros::<f32>(q_tokens * q_dim)?,
-            q_roped: stream.alloc_zeros::<f32>(q_tokens * q_dim)?,
-            k_buf: stream.alloc_zeros::<f32>(q_tokens * kv_dim)?,
-            k_normed: stream.alloc_zeros::<f32>(q_tokens * kv_dim)?,
-            k_roped: stream.alloc_zeros::<f32>(q_tokens * kv_dim)?,
-            v_buf: stream.alloc_zeros::<f32>(q_tokens * kv_dim)?,
-            attn_out: stream.alloc_zeros::<f32>(q_tokens * q_dim)?,
-            proj_out: stream.alloc_zeros::<f32>(q_tokens * hidden)?,
-            gate: stream.alloc_zeros::<f32>(q_tokens * ffn)?,
-            up: stream.alloc_zeros::<f32>(q_tokens * ffn)?,
-            act: stream.alloc_zeros::<f32>(q_tokens * ffn)?,
-            logits: stream.alloc_zeros::<f32>(q_tokens * vocab)?,
-            argmax_values: stream.alloc_zeros::<f32>(q_tokens * ARGMAX_BLOCKS)?,
-            argmax_indices: stream.alloc_zeros::<i32>(q_tokens * ARGMAX_BLOCKS)?,
-            argmax_out: stream.alloc_zeros::<i32>(q_tokens)?,
-            argmax_probs: stream.alloc_zeros::<f32>(q_tokens)?,
-            positions: stream.alloc_zeros::<i32>(2 + q_tokens)?,
+            d_tokens: Cuda::alloc_zeros::<i32>(stream, q_tokens)?,
+            x: Cuda::alloc_zeros::<f32>(stream, q_tokens * hidden)?,
+            normed: Cuda::alloc_zeros::<f32>(stream, q_tokens * hidden)?,
+            q_buf: Cuda::alloc_zeros::<f32>(stream, q_tokens * q_dim)?,
+            q_normed: Cuda::alloc_zeros::<f32>(stream, q_tokens * q_dim)?,
+            q_roped: Cuda::alloc_zeros::<f32>(stream, q_tokens * q_dim)?,
+            k_buf: Cuda::alloc_zeros::<f32>(stream, q_tokens * kv_dim)?,
+            k_normed: Cuda::alloc_zeros::<f32>(stream, q_tokens * kv_dim)?,
+            k_roped: Cuda::alloc_zeros::<f32>(stream, q_tokens * kv_dim)?,
+            v_buf: Cuda::alloc_zeros::<f32>(stream, q_tokens * kv_dim)?,
+            attn_out: Cuda::alloc_zeros::<f32>(stream, q_tokens * q_dim)?,
+            proj_out: Cuda::alloc_zeros::<f32>(stream, q_tokens * hidden)?,
+            gate: Cuda::alloc_zeros::<f32>(stream, q_tokens * ffn)?,
+            up: Cuda::alloc_zeros::<f32>(stream, q_tokens * ffn)?,
+            act: Cuda::alloc_zeros::<f32>(stream, q_tokens * ffn)?,
+            logits: Cuda::alloc_zeros::<f32>(stream, q_tokens * vocab)?,
+            argmax_values: Cuda::alloc_zeros::<f32>(stream, q_tokens * ARGMAX_BLOCKS)?,
+            argmax_indices: Cuda::alloc_zeros::<i32>(stream, q_tokens * ARGMAX_BLOCKS)?,
+            argmax_out: Cuda::alloc_zeros::<i32>(stream, q_tokens)?,
+            argmax_probs: Cuda::alloc_zeros::<f32>(stream, q_tokens)?,
+            positions: Cuda::alloc_zeros::<i32>(stream, 2 + q_tokens)?,
             pos_host: vec![0; 2 + q_tokens],
             config,
             weights,
@@ -487,7 +486,7 @@ impl DFlashForward {
             });
         }
         debug_assert!(rows > 0);
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: (rows as u32, 1, 1),
             block_dim: (EMBED_THREADS, 1, 1),
             shared_mem_bytes: 0,
@@ -496,7 +495,7 @@ impl DFlashForward {
         let taps_i = taps as i32;
         let tap_i = tap as i32;
         let rows_i = rows as i32;
-        let mut builder = stream.launch_builder(&self.tap_fn);
+        let mut builder = Cuda::launch(stream, &self.tap_fn);
         builder
             .arg(src)
             .arg(&mut self.aux)
@@ -581,7 +580,7 @@ impl DFlashForward {
             )?;
         }
 
-        stream.memcpy_htod(&[start as i32], &mut self.positions)?;
+        Cuda::copy_from_host(stream, &[start as i32], &mut self.positions, 0)?;
         let pos0 = unsafe { subslice(stream, &self.positions, 0, 1) };
 
         for l in 0..self.weights.layers.len() {
@@ -689,25 +688,22 @@ impl DFlashForward {
         }
         // Full (non-sliding) layers share one deepest-key scalar at base 0.
         self.pos_host[1 + t] = (end - 1) as i32;
-        {
-            let mut dst = self.positions.slice_mut(0..2 + t);
-            stream.memcpy_htod(&self.pos_host[..2 + t], &mut dst)?;
-        }
+        Cuda::copy_from_host(stream, &self.pos_host[..2 + t], &mut self.positions, 0)?;
         let pos0 = unsafe { subslice(stream, &self.positions, 0, 1) };
 
         // Token rows: [id_last, MASK × n].
         let mut ids = vec![self.config.mask_token_id as i32; t];
         ids[0] = id_last;
-        stream.memcpy_htod(&ids, &mut self.d_tokens)?;
+        Cuda::copy_from_host(stream, &ids, &mut self.d_tokens, 0)?;
         {
-            let cfg = LaunchConfig {
+            let cfg = LaunchDims {
                 grid_dim: (t as u32, 1, 1),
                 block_dim: (EMBED_THREADS, 1, 1),
                 shared_mem_bytes: 0,
             };
             let hidden_i = hidden as i32;
             let t_i = t as i32;
-            let mut builder = stream.launch_builder(&self.embed_fn);
+            let mut builder = Cuda::launch(stream, &self.embed_fn);
             builder
                 .arg(&*self.w_token_embd)
                 .arg(&self.d_tokens)
@@ -976,16 +972,16 @@ impl DFlashForward {
                 self.lm_head.argmax_prob(stream, &row, vocab, &mut prob)?;
             }
         }
-        let host = stream.clone_dtoh(&self.argmax_out)?;
+        let host = Cuda::download(stream, &self.argmax_out)?;
         let mut ids = host[..n].to_vec();
         if p_min > 0.0 {
-            let probs = stream.clone_dtoh(&self.argmax_probs)?;
-            stream.synchronize()?;
+            let probs = Cuda::download(stream, &self.argmax_probs)?;
+            Cuda::synchronize(stream)?;
             if let Some(cut) = probs[..n].iter().position(|&p| p < p_min) {
                 ids.truncate(cut);
             }
         } else {
-            stream.synchronize()?;
+            Cuda::synchronize(stream)?;
         }
         Ok(ids)
     }

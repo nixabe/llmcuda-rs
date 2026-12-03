@@ -15,6 +15,8 @@
 //! passes — and any cut of a prompt into passes is the same bits
 //! (`inkling_forward.rs`). Decode steps are prebuilt at every width.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -388,8 +390,8 @@ impl InklingRuntime {
             ));
         }
 
-        let ctx = CudaContext::new(device_ordinal)?;
-        let stream = ctx.default_stream();
+        let ctx = Cuda::open(device_ordinal)?;
+        let stream = Cuda::default_stream(&ctx);
         // What the driver says each stage of the build took, its own
         // rounding and context included.
         let used = |ctx: &Arc<CudaContext>| -> Result<u64, RuntimeError> {
@@ -651,7 +653,7 @@ impl InklingRuntime {
         let merge = vision.config().spatial_merge;
         let hidden = vision.config().projection_dim as usize;
         let total: usize = images.iter().map(|i| i.placement.tokens()).sum();
-        let rows = self.stream.alloc_zeros::<f32>(total * hidden)?;
+        let rows = Cuda::alloc_zeros::<f32>(&self.stream, total * hidden)?;
         let mut row = 0usize;
         for image in images {
             let (mh, mw) = (image.image.grid_h / merge, image.image.grid_w / merge);
@@ -674,11 +676,11 @@ impl InklingRuntime {
             // SAFETY: both views lie inside their buffers.
             let src = unsafe { subslice(&self.stream, out, 0, tokens * hidden) };
             let mut dst = unsafe { subslice(&self.stream, &rows, row * hidden, tokens * hidden) };
-            self.stream.memcpy_dtod(&*src, &mut *dst)?;
+            Cuda::copy_all(&self.stream, &*src, &mut *dst)?;
             spans.push((image.placement.start, tokens, row));
             row += tokens;
         }
-        self.stream.synchronize()?;
+        Cuda::synchronize(&self.stream)?;
         Ok((spans, Some(rows)))
     }
 
@@ -747,7 +749,7 @@ impl InklingRuntime {
         let vocab = host.len();
         // SAFETY: the row lies inside `logits`, which outlives the view.
         let view = unsafe { subslice(stream, logits, row * vocab, vocab) };
-        stream.memcpy_dtoh(&*view, host)?;
+        Cuda::copy_to_host(stream, &*view, 0, host)?;
         Ok(seq.choose(host, scratch))
     }
 
@@ -1192,7 +1194,7 @@ impl InklingRuntime {
                     let vocab = self.host_logits.len();
                     // SAFETY: the first row of the pass's logits.
                     let view = unsafe { subslice(&self.stream, pass.head_logits(), 0, vocab) };
-                    self.stream.memcpy_dtoh(&*view, &mut self.host_logits)?;
+                    Cuda::copy_to_host(&self.stream, &*view, 0, &mut self.host_logits)?;
                     (crate::runtime::argmax(&self.host_logits), true)
                 };
                 if boundary

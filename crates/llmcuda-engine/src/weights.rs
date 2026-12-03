@@ -21,6 +21,8 @@
 //! - [`DeviceWeights::verify`] reads tensors back and compares them byte for
 //!   byte against the mapping.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
@@ -28,7 +30,7 @@ use std::ops::Deref;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cudarc::driver::{CudaContext, CudaSlice, CudaStream, DevicePtr, DriverError, result, sys};
+use cudarc::driver::{CudaContext, CudaSlice, CudaStream, DriverError, result, sys};
 use llmcuda_cuda::arena::{ALIGNMENT, Allocation, ArenaError, DeviceArena, memory_info};
 use llmcuda_gguf::{GgmlType, GgufFile};
 use llmcuda_model::weights::{Directory, Role};
@@ -295,7 +297,7 @@ impl HostSlab {
 impl Drop for HostSlab {
     fn drop(&mut self) {
         // A kernel may still be reading it; the driver frees it either way.
-        let _ = self.ctx.synchronize();
+        let _ = Cuda::synchronize_device(&self.ctx);
         // SAFETY: allocated by `malloc_host` in `new` and freed only here.
         let _ = unsafe { result::free_host(self.host.cast()) };
     }
@@ -541,7 +543,7 @@ impl DeviceWeights {
         // Every upload is asynchronous with respect to the host. Without this
         // the elapsed time measures enqueue cost, not transfer cost, and the
         // memory reading below races the copies.
-        stream.synchronize()?;
+        Cuda::synchronize(stream)?;
         let elapsed = started.elapsed();
         let (free_after, _) = memory_info(ctx)?;
 
@@ -667,7 +669,7 @@ impl DeviceWeights {
     ) -> ResidentTensor<'_, T> {
         let base = match (&self.host, placement.on_host) {
             (Some(slab), true) => slab.device,
-            _ => self.arena.slab().device_ptr(stream).0,
+            _ => Cuda::address(self.arena.slab(), stream).raw(),
         };
         let ptr = base + placement.alloc.offset as u64;
         // SAFETY: the caller guarantees the range and the element type; the

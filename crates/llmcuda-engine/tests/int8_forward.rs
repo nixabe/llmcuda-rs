@@ -27,6 +27,8 @@
 //! SKIPS — reporting that it skipped — without a driver, a supported device,
 //! or the model file. It needs no golden capture: the comparison is internal.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -68,7 +70,7 @@ fn device() -> Option<Arc<CudaContext>> {
         println!("SKIPPED: no CUDA driver present");
         return None;
     }
-    let ctx = match CudaContext::new(0) {
+    let ctx = match Cuda::open(0) {
         Ok(c) => c,
         Err(e) => {
             println!("SKIPPED: could not create a context on device 0: {e}");
@@ -85,8 +87,8 @@ fn device() -> Option<Arc<CudaContext>> {
 }
 
 fn dtoh(stream: &Arc<CudaStream>, buf: &CudaSlice<f32>) -> Vec<f32> {
-    let v = stream.clone_dtoh(buf).expect("device read-back");
-    stream.synchronize().expect("sync");
+    let v = Cuda::download(stream, buf).expect("device read-back");
+    Cuda::synchronize(stream).expect("sync");
     v
 }
 
@@ -141,7 +143,7 @@ fn integer_tensor_cores_agree_with_the_fp32_path_on_the_real_model() {
     }
     let file = GgufFile::open(&path).expect("valid GGUF v3");
     let config = ModelConfig::qwen3_6_35b_a3b();
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
 
     let schema = WeightSchema::new(&config);
     let directory = schema.resolve(&file).expect("schema resolves");

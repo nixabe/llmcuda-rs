@@ -160,9 +160,9 @@ impl DeviceAddress {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LaunchDims {
     /// Blocks along each axis.
-    pub grid: (u32, u32, u32),
+    pub grid_dim: (u32, u32, u32),
     /// Threads a block along each axis.
-    pub block: (u32, u32, u32),
+    pub block_dim: (u32, u32, u32),
     /// Dynamic shared memory a block, in bytes.
     pub shared_mem_bytes: u32,
 }
@@ -171,8 +171,8 @@ impl LaunchDims {
     /// A one-dimensional grid with no dynamic shared memory.
     pub const fn linear(blocks: u32, threads: u32) -> Self {
         Self {
-            grid: (blocks, 1, 1),
-            block: (threads, 1, 1),
+            grid_dim: (blocks, 1, 1),
+            block_dim: (threads, 1, 1),
             shared_mem_bytes: 0,
         }
     }

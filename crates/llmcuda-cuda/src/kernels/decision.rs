@@ -33,13 +33,11 @@
 //! addresses sub-ranges of it (the K and V halves of one projection, the
 //! lexical half of the option inputs) on every call.
 
+use crate::backend::Cuda;
+use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
 use std::sync::Arc;
 
-use cudarc::driver::{
-    CudaContext, CudaFunction, CudaStream, DriverError, LaunchConfig, PushKernelArg,
-};
-
-use super::compile;
+use cudarc::driver::{CudaContext, CudaFunction, CudaStream, DriverError};
 
 /// The NVRTC translation unit.
 pub const DECISION_SRC: &str = r#"
@@ -611,16 +609,13 @@ fn i32_of(v: usize, what: &str) -> Result<i32, DecisionKernelError> {
 impl DecisionKernels {
     /// Compile the head's kernels for `ctx`.
     pub fn new(ctx: &Arc<CudaContext>) -> Result<Self, DecisionKernelError> {
-        let ptx = compile(DECISION_SRC, "decision_head").map_err(DecisionKernelError::Compile)?;
-        let module = ctx.load_module(ptx)?;
-        let f = |name: &str| module.load_function(name);
-        let rust = ctx.load_module(cudarc::nvrtc::Ptx::from_src(super::RUST_KERNELS_PTX))?;
-        let r = |name: &str| rust.load_function(name);
-        let sm_count = ctx
-            .attribute(
-                cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
-            )?
-            .max(1) as usize;
+        let ptx = Cuda::compile(ctx, DECISION_SRC, "decision_head")
+            .map_err(DecisionKernelError::Compile)?;
+        let module = Cuda::load(ctx, &ptx)?;
+        let f = |name: &str| Cuda::kernel(&module, name);
+        let rust = super::load_rust_kernels(ctx)?;
+        let r = |name: &str| Cuda::kernel(&rust, name);
+        let sm_count = Cuda::describe(ctx)?.compute_units.max(1) as usize;
         Ok(Self {
             layer_norm: r("dec_layer_norm")?,
             gemm_128: f("dec_gemm_128")?,
@@ -687,8 +682,7 @@ impl DecisionKernels {
         let (ldx, ldy) = (ldx as i64, ldy as i64);
         // SAFETY: the caller guarantees the pointers cover the shape.
         unsafe {
-            stream
-                .launch_builder(&self.layer_norm)
+            Cuda::launch(stream, &self.layer_norm)
                 .arg(&x)
                 .arg(&ldx)
                 .arg(&rows_i)
@@ -699,7 +693,7 @@ impl DecisionKernels {
                 .arg(&stats)
                 .arg(&y)
                 .arg(&ldy)
-                .launch(LaunchConfig {
+                .launch(LaunchDims {
                     grid_dim: (rows as u32, 1, 1),
                     block_dim: (ROW_THREADS, 1, 1),
                     shared_mem_bytes: 0,
@@ -761,7 +755,7 @@ impl DecisionKernels {
             (g.y, g.ldy as i64, g.bias, flags)
         };
         let func = if large { &self.gemm_128 } else { &self.gemm_64 };
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: (
                 g.n.div_ceil(bn) as u32,
                 g.m.div_ceil(bm) as u32,
@@ -774,8 +768,7 @@ impl DecisionKernels {
         // split partials need `splits * M * N <= scratch.capacity`, which
         // `fit` enforces.
         unsafe {
-            stream
-                .launch_builder(func)
+            Cuda::launch(stream, func)
                 .arg(&g.x)
                 .arg(&ldx)
                 .arg(&g.w)
@@ -799,8 +792,7 @@ impl DecisionKernels {
             let ldy = g.ldy as i64;
             // SAFETY: as above; the partials were just written.
             unsafe {
-                stream
-                    .launch_builder(&self.splitk_reduce)
+                Cuda::launch(stream, &self.splitk_reduce)
                     .arg(&scratch.ptr)
                     .arg(&splits_i)
                     .arg(&m)
@@ -809,7 +801,7 @@ impl DecisionKernels {
                     .arg(&g.y)
                     .arg(&ldy)
                     .arg(&flags)
-                    .launch(LaunchConfig {
+                    .launch(LaunchDims {
                         grid_dim: (grid_1d(total, 256).min(4096), 1, 1),
                         block_dim: (256, 1, 1),
                         shared_mem_bytes: 0,
@@ -874,8 +866,7 @@ impl DecisionKernels {
         // SAFETY: the caller guarantees the operands; `fit` bounds the
         // partials by the scratch capacity.
         unsafe {
-            stream
-                .launch_builder(func)
+            Cuda::launch(stream, func)
                 .arg(&a.q)
                 .arg(&ldq)
                 .arg(&a.k)
@@ -890,7 +881,7 @@ impl DecisionKernels {
                 .arg(&heads)
                 .arg(&chunk_i)
                 .arg(&scale)
-                .launch(LaunchConfig {
+                .launch(LaunchDims {
                     grid_dim: (qtiles as u32, a.heads as u32, splits as u32),
                     block_dim: (128, 1, 1),
                     shared_mem_bytes: 0,
@@ -900,8 +891,7 @@ impl DecisionKernels {
             let (splits_i, dh) = (splits as i32, a.head_dim as i32);
             // SAFETY: the partials were just written for this shape.
             unsafe {
-                stream
-                    .launch_builder(&self.attention_combine)
+                Cuda::launch(stream, &self.attention_combine)
                     .arg(&scratch.ptr)
                     .arg(&splits_i)
                     .arg(&nq)
@@ -909,7 +899,7 @@ impl DecisionKernels {
                     .arg(&dh)
                     .arg(&a.o)
                     .arg(&ldo)
-                    .launch(LaunchConfig {
+                    .launch(LaunchDims {
                         grid_dim: (a.nq as u32, a.heads as u32, 1),
                         block_dim: (a.head_dim as u32, 1, 1),
                         shared_mem_bytes: 0,
@@ -950,8 +940,7 @@ impl DecisionKernels {
         let (ldx, ldo) = (ldx as i64, ldo as i64);
         // SAFETY: the caller guarantees the operands.
         unsafe {
-            stream
-                .launch_builder(&self.span_mean)
+            Cuda::launch(stream, &self.span_mean)
                 .arg(&x)
                 .arg(&ldx)
                 .arg(&cols_i)
@@ -963,7 +952,7 @@ impl DecisionKernels {
                 .arg(&n_i)
                 .arg(&out)
                 .arg(&ldo)
-                .launch(LaunchConfig {
+                .launch(LaunchDims {
                     grid_dim: (grid_1d(cols, ROW_THREADS), nspans as u32, 1),
                     block_dim: (ROW_THREADS, 1, 1),
                     shared_mem_bytes: 0,
@@ -1008,8 +997,7 @@ impl DecisionKernels {
         let ldo = ldo as i64;
         // SAFETY: the caller guarantees the operands.
         unsafe {
-            stream
-                .launch_builder(&self.lexical)
+            Cuda::launch(stream, &self.lexical)
                 .arg(&table)
                 .arg(&fmt_i)
                 .arg(&row_bytes)
@@ -1020,7 +1008,7 @@ impl DecisionKernels {
                 .arg(&n_i)
                 .arg(&out)
                 .arg(&ldo)
-                .launch(LaunchConfig {
+                .launch(LaunchDims {
                     grid_dim: (grid_1d(cols, ROW_THREADS), nspans as u32, 1),
                     block_dim: (ROW_THREADS, 1, 1),
                     shared_mem_bytes: 0,
@@ -1058,8 +1046,7 @@ impl DecisionKernels {
         let (ldy, lds) = (ldy as i64, lds as i64);
         // SAFETY: the caller guarantees the operands.
         unsafe {
-            stream
-                .launch_builder(&self.add_owner_rows)
+            Cuda::launch(stream, &self.add_owner_rows)
                 .arg(&y)
                 .arg(&ldy)
                 .arg(&src)
@@ -1068,7 +1055,7 @@ impl DecisionKernels {
                 .arg(&stride_i)
                 .arg(&n_i)
                 .arg(&cols_i)
-                .launch(LaunchConfig {
+                .launch(LaunchDims {
                     grid_dim: (grid_1d(cols, ROW_THREADS), n as u32, 1),
                     block_dim: (ROW_THREADS, 1, 1),
                     shared_mem_bytes: 0,
@@ -1119,8 +1106,7 @@ impl DecisionKernels {
         let smem = u32::try_from(width * 4).map_err(|_| shape("width".into()))?;
         // SAFETY: the caller guarantees the operands.
         unsafe {
-            stream
-                .launch_builder(&self.question_fields)
+            Cuda::launch(stream, &self.question_fields)
                 .arg(&opts)
                 .arg(&ldo)
                 .arg(&n_i)
@@ -1140,7 +1126,7 @@ impl DecisionKernels {
                 .arg(&ldf)
                 .arg(&w_i)
                 .arg(&scale)
-                .launch(LaunchConfig {
+                .launch(LaunchDims {
                     grid_dim: (nq as u32, 1, 1),
                     block_dim: (ROW_THREADS, 1, 1),
                     shared_mem_bytes: smem,
@@ -1194,8 +1180,7 @@ impl DecisionKernels {
         );
         // SAFETY: the caller guarantees the operands.
         unsafe {
-            stream
-                .launch_builder(&self.features)
+            Cuda::launch(stream, &self.features)
                 .arg(&fieldn)
                 .arg(&ldf)
                 .arg(&optn)
@@ -1213,7 +1198,7 @@ impl DecisionKernels {
                 .arg(&feat)
                 .arg(&ldfeat)
                 .arg(&aux)
-                .launch(LaunchConfig {
+                .launch(LaunchDims {
                     grid_dim: (n_opts as u32, 1, 1),
                     block_dim: (ROW_THREADS, 1, 1),
                     shared_mem_bytes: 0,
@@ -1249,8 +1234,7 @@ impl DecisionKernels {
         let [prior, joint, gate] = scales;
         // SAFETY: the caller guarantees the operands.
         unsafe {
-            stream
-                .launch_builder(&self.final_scores)
+            Cuda::launch(stream, &self.final_scores)
                 .arg(&h)
                 .arg(&ldh)
                 .arg(&n_i)
@@ -1262,7 +1246,7 @@ impl DecisionKernels {
                 .arg(&joint)
                 .arg(&gate)
                 .arg(&scores)
-                .launch(LaunchConfig {
+                .launch(LaunchDims {
                     grid_dim: (grid_1d(n_opts * 32, ROW_THREADS), 1, 1),
                     block_dim: (ROW_THREADS, 1, 1),
                     shared_mem_bytes: 0,

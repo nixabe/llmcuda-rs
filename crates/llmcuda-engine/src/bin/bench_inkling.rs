@@ -12,10 +12,11 @@
 //! `LLMCUDA_PROFILE=1` adds a
 //! per-stage breakdown, synchronizing at every stage boundary; its totals
 //! are not the throughput.
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::sync::Arc;
 use std::time::Instant;
 
-use cudarc::driver::CudaContext;
 use llmcuda_engine::inkling::{InklingDecode, InklingModel, InklingPass, InklingState, Segment};
 use tracing::{error, info};
 
@@ -38,8 +39,8 @@ fn run(args: &[String]) -> Result<()> {
         .min(pp);
     let path = std::env::var("LLMCUDA_MODEL")?;
     let file = llmcuda_gguf::GgufFile::open(&path)?;
-    let ctx = CudaContext::new(0)?;
-    let stream = ctx.default_stream();
+    let ctx = Cuda::open(0)?;
+    let stream = Cuda::default_stream(&ctx);
     let started = Instant::now();
     let mut model = InklingModel::load(&ctx, &stream, &file)?;
     // `LLMCUDA_CACHE_TYPE_K` / `_V`, as the server's flags.
@@ -118,7 +119,7 @@ fn run(args: &[String]) -> Result<()> {
             for s in &mut states {
                 s.reset(&stream)?;
             }
-            stream.synchronize()?;
+            Cuda::synchronize(&stream)?;
             let t0 = Instant::now();
             let mut at = 0;
             for &index in &plan {
@@ -133,7 +134,7 @@ fn run(args: &[String]) -> Result<()> {
                 pass.run(&stream, &mut segments, &tokens, None)?;
                 at += *rows;
             }
-            stream.synchronize()?;
+            Cuda::synchronize(&stream)?;
             let t_pp = t0.elapsed().as_secs_f64();
             let t1 = Instant::now();
             for step in 0..tg {
@@ -142,7 +143,7 @@ fn run(args: &[String]) -> Result<()> {
                 decode.step(&stream, &mut refs, &tokens)?;
                 decode.logits(&stream)?;
             }
-            stream.synchronize()?;
+            Cuda::synchronize(&stream)?;
             let t_tg = t1.elapsed().as_secs_f64();
             info!(
                 "{} PP {pp} (chunk {chunk}) TG {tg} N {n}: prefill {:.3} s {:.1} tok/s | decode {:.3} s {:.2} tok/s ({:.2} ms/step)",

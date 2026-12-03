@@ -4,6 +4,8 @@
 //! by routing tests. [`crate::worker::Worker::bind_device`] installs one of
 //! these after admission/cache geometry has been validated.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
@@ -941,12 +943,11 @@ impl DeviceRuntime {
         }
         let prefill_chunk =
             widest_prefill_pass(prefill_chunk, retention_interval, config.decision.is_some());
-        let ctx = CudaContext::new(device_ordinal)?;
-        let stream = ctx.new_stream()?;
-        // SAFETY: this runtime owns the context's serving stream and all
-        // allocations. CUDA graph capture cannot coexist with cudarc's
-        // per-allocation event tracking; disable it before the first upload.
-        unsafe { ctx.disable_event_tracking() };
+        // An opened device orders work by stream submission and nothing
+        // else, which graph capture needs: an ordering event the backend
+        // inserted for itself would be recorded into the graph.
+        let ctx = Cuda::open(device_ordinal)?;
+        let stream = Cuda::new_stream(&ctx)?;
 
         let snapshot_arena =
             SnapshotArena::new(&ctx, &config, retention_interval.max(1), snapshot_slots)?;
@@ -1187,8 +1188,8 @@ impl DeviceRuntime {
             );
             Some(MtpRuntime {
                 shapes,
-                h: stream.alloc_zeros::<f32>(max_shape * hidden)?,
-                positions: stream.alloc_zeros::<i32>(max_batch)?,
+                h: Cuda::alloc_zeros::<f32>(&stream, max_shape * hidden)?,
+                positions: Cuda::alloc_zeros::<i32>(&stream, max_batch)?,
                 pos_host: vec![0; max_batch],
                 drafts: mtp_drafts,
                 hidden,
@@ -1417,7 +1418,7 @@ impl DeviceRuntime {
                     req.full_seq_len() as usize + rt.drafts,
                 )
                 .map_err(|e| RuntimeError::Mtp(MtpBlockError::Attention(e)))?,
-                pending_h: self.stream.alloc_zeros::<f32>(rt.hidden)?,
+                pending_h: Cuda::alloc_zeros::<f32>(&self.stream, rt.hidden)?,
             }),
             _ => None,
         };
@@ -1486,7 +1487,7 @@ impl DeviceRuntime {
         spans
             .validate(prompt.len())
             .map_err(RuntimeError::Decision)?;
-        let hidden = self.stream.alloc_zeros::<f32>(prompt.len() * self.hidden)?;
+        let hidden = Cuda::alloc_zeros::<f32>(&self.stream, prompt.len() * self.hidden)?;
         self.admit(req, prompt, images, SamplingParams::GREEDY, None)?;
         let seq = self
             .sequences
@@ -1518,10 +1519,8 @@ impl DeviceRuntime {
         let merge = vision.config().spatial_merge;
         let hidden = vision.config().projection_dim as usize;
         let total: usize = images.iter().map(|i| i.placement.tokens()).sum();
-        let embeds = self
-            .stream
-            .alloc_zeros::<f32>(total * hidden)
-            .map_err(RuntimeError::Driver)?;
+        let embeds =
+            Cuda::alloc_zeros::<f32>(&self.stream, total * hidden).map_err(RuntimeError::Driver)?;
         let mut row = 0usize;
         for img in images {
             let (mh, mw) = (img.image.grid_h / merge, img.image.grid_w / merge);
@@ -1540,9 +1539,7 @@ impl DeviceRuntime {
             let src = unsafe { crate::viewslice::subslice(&self.stream, out, 0, n) };
             let mut dst =
                 unsafe { crate::viewslice::subslice(&self.stream, &embeds, row * hidden, n) };
-            self.stream
-                .memcpy_dtod(&*src, &mut *dst)
-                .map_err(RuntimeError::Driver)?;
+            Cuda::copy_all(&self.stream, &*src, &mut *dst).map_err(RuntimeError::Driver)?;
             row += img.placement.tokens();
         }
         Ok(Some(embeds))
@@ -2021,8 +2018,7 @@ impl DeviceRuntime {
         // Seed the chain with each participant's pending target hidden row.
         for (r, &i) in parts.iter().enumerate() {
             let sm = owned[i].1.mtp.as_ref().expect("participant has a head");
-            let mut dst = h.slice_mut(r * hidden..(r + 1) * hidden);
-            stream.memcpy_dtod(&sm.pending_h, &mut dst)?;
+            Cuda::copy(&stream, &sm.pending_h, 0, h, r * hidden, hidden)?;
         }
         let mut toks: SmallVec<[i32; 3]> = parts
             .iter()
@@ -2045,10 +2041,7 @@ impl DeviceRuntime {
             for (r, &b) in base.iter().enumerate() {
                 pos_host[r] = (b + j) as i32;
             }
-            {
-                let mut dst = positions.slice_mut(0..w);
-                stream.memcpy_htod(&pos_host[..w], &mut dst)?;
-            }
+            Cuda::copy_from_host(&stream, &pos_host[..w], positions, 0)?;
             let pos_offsets: SmallVec<[usize; 3]> = base.iter().map(|&b| b + j).collect();
             // SAFETY: `r < w <= max_batch`, the length `positions` was
             // allocated with; `w * hidden` is within `h`'s largest-shape
@@ -2105,8 +2098,7 @@ impl DeviceRuntime {
                 break;
             }
             if j + 1 < drafts {
-                let mut dst = h.slice_mut(0..w * hidden);
-                stream.memcpy_dtod(block.h_nextn(), &mut dst)?;
+                Cuda::copy_all(&stream, block.h_nextn(), h)?;
             }
         }
         Ok(())
@@ -2353,8 +2345,14 @@ impl DeviceRuntime {
                     .hidden;
                 let pass = self.verify[width].as_ref().expect("checked above");
                 let row = (s * window + emit.len() - 1) * hidden;
-                let src = pass.final_norm().slice(row..row + hidden);
-                if let Err(error) = stream.memcpy_dtod(&src, &mut sm.pending_h) {
+                if let Err(error) = Cuda::copy(
+                    &stream,
+                    pass.final_norm(),
+                    row,
+                    &mut sm.pending_h,
+                    0,
+                    hidden,
+                ) {
                     result = Err(error.into());
                     seq.state = Some(state);
                     continue;
@@ -2584,24 +2582,23 @@ impl DeviceRuntime {
             width,
         );
         let fnorm = pass.final_norm();
-        {
-            let mut dst = h.slice_mut(0..hidden);
-            stream.memcpy_dtod(&sm.pending_h, &mut dst)?;
-        }
+        Cuda::copy(stream, &sm.pending_h, 0, h, 0, hidden)?;
         if width > 1 {
-            let src = fnorm.slice(0..(width - 1) * hidden);
-            let mut dst = h.slice_mut(hidden..width * hidden);
-            stream.memcpy_dtod(&src, &mut dst)?;
+            Cuda::copy(stream, fnorm, 0, h, hidden, (width - 1) * hidden)?;
         }
-        {
-            let src = fnorm.slice((width - 1) * hidden..width * hidden);
-            stream.memcpy_dtod(&src, &mut sm.pending_h)?;
-        }
+        Cuda::copy(
+            stream,
+            fnorm,
+            (width - 1) * hidden,
+            &mut sm.pending_h,
+            0,
+            hidden,
+        )?;
         // SAFETY: element 0 of `positions` (len `max_batch >= 1`) and the
         // first `width * hidden` elements of `h` (sized for the largest
         // shape) — both in bounds by construction.
         let mut pos0 = unsafe { crate::viewslice::subslice(stream, positions, 0, 1) };
-        stream.memcpy_htod(&[start as i32], &mut *pos0)?;
+        Cuda::copy_from_host(stream, &[start as i32], &mut *pos0, 0)?;
         let h_view = unsafe { crate::viewslice::subslice(stream, h, 0, width * hidden) };
         let index = shapes
             .iter()
@@ -2752,11 +2749,14 @@ impl DeviceRuntime {
                 let hidden = self.hidden;
                 let rows = width * hidden;
                 let stream = Arc::clone(&self.stream);
-                let src = self.prefill_pass(pass_width).final_norm().slice(0..rows);
-                let mut dst = decision
-                    .hidden
-                    .slice_mut(position * hidden..position * hidden + rows);
-                stream.memcpy_dtod(&src, &mut dst)?;
+                Cuda::copy(
+                    &stream,
+                    self.prefill_pass(pass_width).final_norm(),
+                    0,
+                    &mut decision.hidden,
+                    position * hidden,
+                    rows,
+                )?;
             }
             // Draft-head catch-up rides each chunk: the target's hidden
             // states for exactly these positions are sitting in the pass's

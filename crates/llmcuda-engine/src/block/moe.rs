@@ -89,12 +89,11 @@
 //! keeps a test able to walk several layers without the model ever being
 //! resident, since one layer is ~725 MiB against the model's 29.65 GiB.
 
+use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
+use llmcuda_cuda::Cuda;
 use std::sync::Arc;
 
-use cudarc::driver::{
-    CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError, LaunchConfig, PushKernelArg,
-};
-use llmcuda_cuda::kernels::compile;
+use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError};
 use llmcuda_cuda::kernels::layer_ops::{LayerOpsError, LayerOpsKernels};
 use llmcuda_cuda::kernels::moe::{
     ExpertQuant, MoeBuffers, MoeError, MoeGeometry, MoeKernels, QuantTensor, SharedExpertInt8,
@@ -827,9 +826,9 @@ impl MoeLayerWeights {
         let (sdown_bytes, shared_down_quant) =
             quantized_tensor(file, directory, Role::MoeSharedDown, layer, one_expert)?;
 
-        let shared_gate = stream.clone_htod(&*to_device_layout(shared_gate_quant, sgate_bytes))?;
-        let shared_up = stream.clone_htod(&*to_device_layout(shared_up_quant, sup_bytes))?;
-        let shared_down = stream.clone_htod(&*to_device_layout(shared_down_quant, sdown_bytes))?;
+        let shared_gate = Cuda::upload(stream, &to_device_layout(shared_gate_quant, sgate_bytes))?;
+        let shared_up = Cuda::upload(stream, &to_device_layout(shared_up_quant, sup_bytes))?;
+        let shared_down = Cuda::upload(stream, &to_device_layout(shared_down_quant, sdown_bytes))?;
         // Repacked here, at upload, rather than lazily on the first pass:
         // `AGENTS.md` rule 6 forbids allocating mid-forward, and a lazy repack
         // would also poison the first timed repetition of every benchmark.
@@ -839,7 +838,7 @@ impl MoeLayerWeights {
                 .all(|q| *q == ExpertQuant::Q8_0)
         {
             SharedExpertInt8::repack(
-                stream.context(),
+                Cuda::stream_device(stream),
                 stream,
                 QuantTensor {
                     bytes: &shared_gate,
@@ -862,17 +861,17 @@ impl MoeLayerWeights {
 
         Ok(Self {
             layer,
-            post_norm: stream.clone_htod(&post_norm)?,
-            router: stream.clone_htod(&router)?,
+            post_norm: Cuda::upload(stream, &post_norm)?,
+            router: Cuda::upload(stream, &router)?,
             // Re-strided on the way in: the kernels index superblocks by
             // `ExpertQuant::block_bytes`, which is not what the file uses.
-            gate_exps: stream.clone_htod(&*to_device_layout(gate_quant, gate_bytes))?,
-            up_exps: stream.clone_htod(&*to_device_layout(up_quant, up_bytes))?,
-            down_exps: stream.clone_htod(&*to_device_layout(down_quant, down_bytes))?,
+            gate_exps: Cuda::upload(stream, &to_device_layout(gate_quant, gate_bytes))?,
+            up_exps: Cuda::upload(stream, &to_device_layout(up_quant, up_bytes))?,
+            down_exps: Cuda::upload(stream, &to_device_layout(down_quant, down_bytes))?,
             gate_quant,
             up_quant,
             down_quant,
-            shared_gate_inp: stream.clone_htod(&shared_gate_inp)?,
+            shared_gate_inp: Cuda::upload(stream, &shared_gate_inp)?,
             shared_gate,
             shared_up,
             shared_down,
@@ -1087,34 +1086,32 @@ impl MoeBlock {
     ) -> Result<Self, MoeBlockError> {
         let moe = MoeKernels::new(ctx, geometry)?;
         let layer_ops = LayerOpsKernels::new(ctx)?;
-        let ptx = compile(GLUE_SRC, "moe_block").map_err(MoeBlockError::Compile)?;
-        let module = ctx.load_module(ptx)?;
-        let rust = ctx.load_module(cudarc::nvrtc::Ptx::from_src(
-            llmcuda_cuda::kernels::RUST_KERNELS_PTX,
-        ))?;
+        let ptx = Cuda::compile(ctx, GLUE_SRC, "moe_block").map_err(MoeBlockError::Compile)?;
+        let module = Cuda::load(ctx, &ptx)?;
+        let rust = llmcuda_cuda::kernels::load_rust_kernels(ctx)?;
         let buffers = moe.buffers(stream)?;
 
         let n = geometry.max_tokens * geometry.hidden;
         Ok(Self {
-            router_logits_fn: module.load_function("moe_block_router_logits")?,
-            router_logits_t3_fn: module.load_function("moe_block_router_logits_t3")?,
-            router_logits_t1_fn: module.load_function("moe_block_router_logits_t1")?,
+            router_logits_fn: Cuda::kernel(&module, "moe_block_router_logits")?,
+            router_logits_t3_fn: Cuda::kernel(&module, "moe_block_router_logits_t3")?,
+            router_logits_t1_fn: Cuda::kernel(&module, "moe_block_router_logits_t1")?,
             router_logits_wide_fn: [
-                module.load_function("moe_block_router_logits_wide")?,
-                module.load_function("moe_block_router_logits_wide_w8")?,
+                Cuda::kernel(&module, "moe_block_router_logits_wide")?,
+                Cuda::kernel(&module, "moe_block_router_logits_wide_w8")?,
             ],
             router_wide_min_tokens: router_wide_min_tokens_from_env(),
             router_wide_full_min_tokens: ROUTER_WIDE_FULL_MIN_TOKENS,
-            combine_fn: rust.load_function("moe_block_gate_and_combine")?,
+            combine_fn: Cuda::kernel(&rust, "moe_block_gate_and_combine")?,
             combine_row_min_tokens: combine_row_min_tokens_from_env(),
             moe,
             layer_ops,
             buffers,
-            normed: stream.alloc_zeros::<f32>(n)?,
-            logits: stream.alloc_zeros::<f32>(geometry.max_tokens * geometry.num_experts)?,
-            routed: stream.alloc_zeros::<f32>(n)?,
-            shexp: stream.alloc_zeros::<f32>(n)?,
-            gate: stream.alloc_zeros::<f32>(geometry.max_tokens)?,
+            normed: Cuda::alloc_zeros::<f32>(stream, n)?,
+            logits: Cuda::alloc_zeros::<f32>(stream, geometry.max_tokens * geometry.num_experts)?,
+            routed: Cuda::alloc_zeros::<f32>(stream, n)?,
+            shexp: Cuda::alloc_zeros::<f32>(stream, n)?,
+            gate: Cuda::alloc_zeros::<f32>(stream, geometry.max_tokens)?,
             geometry,
             eps,
         })
@@ -1237,7 +1234,7 @@ impl MoeBlock {
         };
         let (f, cfg) = if wide {
             let warps = self.router_wide_warps();
-            let cfg = LaunchConfig {
+            let cfg = LaunchDims {
                 grid_dim: (
                     g.num_experts as u32 / (ROUTER_WIDE_ET * warps),
                     (g.max_tokens as u32).div_ceil(ROUTER_WIDE_TT),
@@ -1251,7 +1248,7 @@ impl MoeBlock {
             let f = &self.router_logits_wide_fn[usize::from(warps != 1)];
             (f, cfg)
         } else {
-            let cfg = LaunchConfig {
+            let cfg = LaunchDims {
                 grid_dim: (
                     (g.num_experts as u32).div_ceil(ROUTER_ET),
                     (g.max_tokens as u32).div_ceil(tt),
@@ -1272,7 +1269,7 @@ impl MoeBlock {
             };
             (f, cfg)
         };
-        let mut builder = stream.launch_builder(f);
+        let mut builder = Cuda::launch(stream, f);
         builder
             .arg(router)
             .arg(x.unwrap_or(&self.normed))
@@ -1537,14 +1534,14 @@ impl MoeBlock {
         } else {
             (g.hidden as u32).div_ceil(COMBINE_THREADS)
         };
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: (g.max_tokens as u32, row_blocks, 1),
             block_dim: (COMBINE_THREADS, 1, 1),
             shared_mem_bytes: ((COMBINE_THREADS as usize).div_ceil(32) * size_of::<f32>()) as u32,
         };
         let top_k_i32 = g.experts_per_token as i32;
         let hidden_i32 = g.hidden as i32;
-        let mut builder = stream.launch_builder(&self.combine_fn);
+        let mut builder = Cuda::launch(stream, &self.combine_fn);
         builder
             .arg(&w.shared_gate_inp)
             .arg(&self.normed)

@@ -5,7 +5,9 @@ use super::{
     attention::{AttentionBlockError, AttnScratch, KvCache, RopeSource},
     moe::{MoeBlockError, dense_tensor, quantized_tensor},
 };
-use cudarc::driver::{CudaContext, CudaSlice, CudaStream, DevicePtr};
+use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::{
     attention::{AttentionKernels, AttnDecodeScratch, STEP_SLOTS},
     k2::{K2Dispatch, K2Kernels},
@@ -34,19 +36,18 @@ fn with_unpooled_upload<T>(
     f: impl FnOnce(&CudaSlice<u8>) -> Result<T, MoeBlockError>,
 ) -> Result<T, MoeBlockError> {
     use cudarc::driver::result::{free_sync, malloc_sync};
-    stream.context().bind_to_thread()?;
+    Cuda::stream_device(stream).bind_to_thread()?;
     // SAFETY: a fresh allocation of exactly `host.len()` bytes, every one of
     // which the copy below writes before anything reads it.
     let ptr = unsafe { malloc_sync(host.len().max(1)) }?;
     // SAFETY: `ptr` holds `host.len()` bytes, and `leak` below takes it back
     // before the slice's drop could release it into the pool.
     let mut source = unsafe { stream.upgrade_device_ptr::<u8>(ptr, host.len()) };
-    let result = stream
-        .memcpy_htod(host, &mut source)
+    let result = Cuda::copy_from_host(stream, host, &mut source, 0)
         .map_err(MoeBlockError::from)
         .and_then(|()| f(&source));
     // `f` enqueues reads of `source`; they must finish before it is freed.
-    let synced = stream.synchronize();
+    let synced = Cuda::synchronize(stream);
     let ptr = source.leak();
     // SAFETY: allocated by `malloc_sync` above, no longer referenced by any
     // pending work after the synchronize.
@@ -85,13 +86,13 @@ impl Projection {
                     name: entry.spec.name.clone(),
                 }
             })?;
-            (stream.clone_htod(src)?, None)
+            (Cuda::upload(stream, src)?, None)
         } else {
             let (src, q) = quantized_tensor(file, directory, role, layer, elems)?;
             let host = to_device_layout(q, src);
             let packed = with_unpooled_upload(stream, &host, |source| {
                 Ok(K2Gemm::repack(
-                    stream.context(),
+                    Cuda::stream_device(stream),
                     stream,
                     source,
                     q,
@@ -239,7 +240,7 @@ fn vector(
     n: usize,
 ) -> Result<CudaSlice<f32>, MoeBlockError> {
     let (v, _) = dense_tensor(file, d, role, layer, n)?;
-    Ok(stream.clone_htod(&v)?)
+    Ok(Cuda::upload(stream, &v)?)
 }
 
 pub(crate) struct K2ValueScratch {
@@ -263,7 +264,7 @@ impl K2ValueScratch {
         let rows = (c.attention.kv_heads * c.attention.head_dim) as usize;
         Ok(Self {
             rotary: K2Rope::with_kv_formats(
-                stream.context(),
+                Cuda::stream_device(stream),
                 stream,
                 t,
                 c.attention.head_dim as usize,
@@ -282,7 +283,7 @@ impl K2ValueScratch {
                 None
             },
             gemm: K2Gemm::new(
-                stream.context(),
+                Cuda::stream_device(stream),
                 stream,
                 t,
                 top,
@@ -297,10 +298,10 @@ impl K2ValueScratch {
                 (c.hidden_size as usize)
                     .max(c.attention.q_heads as usize * c.attention.head_dim as usize),
             )?,
-            logits: stream.alloc_zeros::<f32>(t * k.value_experts as usize)?,
-            ids: stream.alloc_zeros::<i32>(t * top)?,
-            weights: stream.alloc_zeros::<f32>(t * top)?,
-            projections: stream.alloc_zeros::<f32>(t * top * rows)?,
+            logits: Cuda::alloc_zeros::<f32>(stream, t * k.value_experts as usize)?,
+            ids: Cuda::alloc_zeros::<i32>(stream, t * top)?,
+            weights: Cuda::alloc_zeros::<f32>(stream, t * top)?,
+            projections: Cuda::alloc_zeros::<f32>(stream, t * top * rows)?,
         })
     }
 }
@@ -623,7 +624,7 @@ impl K2AttentionBlock {
                     actual: rope.len(),
                 });
             }
-            let pointer = rope.device_ptr(stream).0;
+            let pointer = Cuda::address(rope, stream).raw();
             // SAFETY: the checked scalar remains live on this pass's stream.
             unsafe {
                 sc.k2.as_mut().unwrap().rotary.prepare_raw(
@@ -754,7 +755,7 @@ impl K2AttentionBlock {
                             actual: position.len(),
                         });
                     }
-                    pointers[i] = position.device_ptr(stream).0;
+                    pointers[i] = Cuda::address(position, stream).raw();
                 }
                 // SAFETY: checked scalar slots are live through this launch.
                 unsafe {
@@ -780,9 +781,9 @@ impl K2AttentionBlock {
                         actual: positions[i].len().max(rope[i].len()),
                     });
                 }
-                ap[i] = positions[i].device_ptr(stream).0;
-                kc[i] = caches[i].k.device_ptr(stream).0;
-                vc[i] = caches[i].v.device_ptr(stream).0;
+                ap[i] = Cuda::address(positions[i], stream).raw();
+                kc[i] = Cuda::address(&caches[i].k, stream).raw();
+                vc[i] = Cuda::address(&caches[i].v, stream).raw();
             }
             // SAFETY: checked cache capacity and distinct sequence caches are
             // borrowed exclusively above; the slots are live for this launch.
@@ -1031,8 +1032,8 @@ impl K2FfnBlock {
         Ok(Self {
             ops: K2Kernels::new(ctx)?,
             geometry: g,
-            ids: stream.alloc_zeros::<i32>(g.max_tokens * g.experts_per_token)?,
-            weights: stream.alloc_zeros::<f32>(g.max_tokens * g.experts_per_token)?,
+            ids: Cuda::alloc_zeros::<i32>(stream, g.max_tokens * g.experts_per_token)?,
+            weights: Cuda::alloc_zeros::<f32>(stream, g.max_tokens * g.experts_per_token)?,
             gemm: K2FfnGemmScratch {
                 dispatch: K2Dispatch::new_gemm(
                     stream,
@@ -1062,25 +1063,31 @@ impl K2FfnBlock {
                     g.hidden.max(dense),
                     16,
                 )?,
-                gate: stream
-                    .alloc_zeros::<f32>(g.max_tokens * g.experts_per_token * g.intermediate)?,
-                up: stream
-                    .alloc_zeros::<f32>(g.max_tokens * g.experts_per_token * g.intermediate)?,
-                shared_gate: stream.alloc_zeros::<f32>(g.max_tokens * g.intermediate)?,
-                shared_up: stream.alloc_zeros::<f32>(g.max_tokens * g.intermediate)?,
-                shared_inter: stream.alloc_zeros::<f32>(g.max_tokens * g.intermediate)?,
-                partial: stream
-                    .alloc_zeros::<f32>(g.max_tokens * g.experts_per_token * g.hidden)?,
+                gate: Cuda::alloc_zeros::<f32>(
+                    stream,
+                    g.max_tokens * g.experts_per_token * g.intermediate,
+                )?,
+                up: Cuda::alloc_zeros::<f32>(
+                    stream,
+                    g.max_tokens * g.experts_per_token * g.intermediate,
+                )?,
+                shared_gate: Cuda::alloc_zeros::<f32>(stream, g.max_tokens * g.intermediate)?,
+                shared_up: Cuda::alloc_zeros::<f32>(stream, g.max_tokens * g.intermediate)?,
+                shared_inter: Cuda::alloc_zeros::<f32>(stream, g.max_tokens * g.intermediate)?,
+                partial: Cuda::alloc_zeros::<f32>(
+                    stream,
+                    g.max_tokens * g.experts_per_token * g.hidden,
+                )?,
             },
             layer_ops: LayerOpsKernels::new(ctx)?,
             config: c.clone(),
             eps,
-            normed: stream.alloc_zeros::<f32>(g.max_tokens * g.hidden)?,
-            logits: stream.alloc_zeros::<f32>(g.max_tokens * g.num_experts)?,
-            shared: stream.alloc_zeros::<f32>(g.max_tokens * g.hidden)?,
-            dense_gate: stream.alloc_zeros::<f32>(g.max_tokens * dense)?,
-            dense_up: stream.alloc_zeros::<f32>(g.max_tokens * dense)?,
-            dense_inter: stream.alloc_zeros::<f32>(g.max_tokens * dense)?,
+            normed: Cuda::alloc_zeros::<f32>(stream, g.max_tokens * g.hidden)?,
+            logits: Cuda::alloc_zeros::<f32>(stream, g.max_tokens * g.num_experts)?,
+            shared: Cuda::alloc_zeros::<f32>(stream, g.max_tokens * g.hidden)?,
+            dense_gate: Cuda::alloc_zeros::<f32>(stream, g.max_tokens * dense)?,
+            dense_up: Cuda::alloc_zeros::<f32>(stream, g.max_tokens * dense)?,
+            dense_inter: Cuda::alloc_zeros::<f32>(stream, g.max_tokens * dense)?,
         })
     }
     pub fn geometry(&self) -> MoeGeometry {

@@ -51,12 +51,11 @@
 //! instead, which allocates the shared path and leaves the routed tables
 //! zero-length so a stray routed launch fails rather than dispatching nothing.
 
+use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
+use llmcuda_cuda::Cuda;
 use std::sync::Arc;
 
-use cudarc::driver::{
-    CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
-};
-use llmcuda_cuda::kernels::compile;
+use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream};
 use llmcuda_cuda::kernels::hgemm::{HalfWeight, HgemmError, HgemmKernels};
 use llmcuda_cuda::kernels::layer_ops::LayerOpsKernels;
 use llmcuda_cuda::kernels::moe::{
@@ -577,9 +576,9 @@ impl DenseFfnLayerWeights {
         let (down_bytes, down_quant) =
             quantized_tensor(file, directory, Role::FfnDown, layer, one_matrix)?;
 
-        let gate = stream.clone_htod(&*to_device_layout(gate_quant, gate_bytes))?;
-        let up = stream.clone_htod(&*to_device_layout(up_quant, up_bytes))?;
-        let down = stream.clone_htod(&*to_device_layout(down_quant, down_bytes))?;
+        let gate = Cuda::upload(stream, &to_device_layout(gate_quant, gate_bytes))?;
+        let up = Cuda::upload(stream, &to_device_layout(up_quant, up_bytes))?;
+        let down = Cuda::upload(stream, &to_device_layout(down_quant, down_bytes))?;
 
         // At upload, not lazily on the first pass: AGENTS.md rule 6 forbids
         // allocating mid-forward, and a lazy repack would also poison the
@@ -594,7 +593,7 @@ impl DenseFfnLayerWeights {
             .all(|q| *q == ExpertQuant::Q8_0);
         let repacked = if repack_int8 && all_q8_0 {
             SharedExpertInt8::repack(
-                stream.context(),
+                Cuda::stream_device(stream),
                 stream,
                 QuantTensor {
                     bytes: &gate,
@@ -632,7 +631,7 @@ impl DenseFfnLayerWeights {
 
         Ok(Self {
             layer,
-            post_norm: stream.clone_htod(&post_norm)?,
+            post_norm: Cuda::upload(stream, &post_norm)?,
             matrices,
         })
     }
@@ -877,11 +876,10 @@ impl DenseFfnBlock {
     ) -> Result<Self, MoeBlockError> {
         let moe = MoeKernels::new(ctx, geometry)?;
         let layer_ops = LayerOpsKernels::new(ctx)?;
-        let ptx = compile(GLUE_SRC, "dense_ffn_block").map_err(MoeBlockError::Compile)?;
-        let module = ctx.load_module(ptx)?;
-        let rust = ctx.load_module(cudarc::nvrtc::Ptx::from_src(
-            llmcuda_cuda::kernels::RUST_KERNELS_PTX,
-        ))?;
+        let ptx =
+            Cuda::compile(ctx, GLUE_SRC, "dense_ffn_block").map_err(MoeBlockError::Compile)?;
+        let module = Cuda::load(ctx, &ptx)?;
+        let rust = llmcuda_cuda::kernels::load_rust_kernels(ctx)?;
         // Exactly one of the two int8 paths is provisioned, by width. The
         // GEMV's scratch is small enough to be unconditional; the tensor-core
         // staging arrays are not.
@@ -900,17 +898,17 @@ impl DenseFfnBlock {
                 .max(kernels.workspace_elems(t, h, i));
             Some(Box::new(HalfGemm {
                 workspace: if ws > 0 {
-                    Some(stream.alloc_zeros::<f32>(ws)?)
+                    Some(Cuda::alloc_zeros::<f32>(stream, ws)?)
                 } else {
                     None
                 },
                 kernels,
-                rms_norm_narrow: rust.load_function("dense_rms_norm_narrow")?,
-                swiglu_narrow: rust.load_function("dense_swiglu_narrow")?,
-                gate_out: stream.alloc_zeros::<f32>(n)?,
-                up_out: stream.alloc_zeros::<f32>(n)?,
-                normed_h: stream.alloc_zeros::<u16>(geometry.max_tokens * geometry.hidden)?,
-                activated_h: stream.alloc_zeros::<u16>(n)?,
+                rms_norm_narrow: Cuda::kernel(&rust, "dense_rms_norm_narrow")?,
+                swiglu_narrow: Cuda::kernel(&rust, "dense_swiglu_narrow")?,
+                gate_out: Cuda::alloc_zeros::<f32>(stream, n)?,
+                up_out: Cuda::alloc_zeros::<f32>(stream, n)?,
+                normed_h: Cuda::alloc_zeros::<u16>(stream, geometry.max_tokens * geometry.hidden)?,
+                activated_h: Cuda::alloc_zeros::<u16>(stream, n)?,
             }))
         } else {
             None
@@ -921,28 +919,30 @@ impl DenseFfnBlock {
             let (tile_tokens, rows_per_warp) = split_entry_for(geometry.max_tokens);
             let tokens = geometry.max_tokens;
             Some(SplitGemv {
-                tile: module
-                    .load_function(&format!("dense_proj_split_t{tile_tokens}_r{rows_per_warp}"))?,
+                tile: Cuda::kernel(
+                    &module,
+                    &format!("dense_proj_split_t{tile_tokens}_r{rows_per_warp}"),
+                )?,
                 rows_per_warp,
-                rms_norm_narrow: rust.load_function("dense_rms_norm_narrow")?,
-                swiglu_narrow: rust.load_function("dense_swiglu_narrow")?,
-                gate_out: stream.alloc_zeros::<f32>(n)?,
-                up_out: stream.alloc_zeros::<f32>(n)?,
-                normed_h: stream.alloc_zeros::<u16>(tokens * geometry.hidden)?,
-                activated_h: stream.alloc_zeros::<u16>(n)?,
-                pad_f32: stream.alloc_zeros::<f32>(1)?,
-                pad_f32_out: stream.alloc_zeros::<f32>(1)?,
+                rms_norm_narrow: Cuda::kernel(&rust, "dense_rms_norm_narrow")?,
+                swiglu_narrow: Cuda::kernel(&rust, "dense_swiglu_narrow")?,
+                gate_out: Cuda::alloc_zeros::<f32>(stream, n)?,
+                up_out: Cuda::alloc_zeros::<f32>(stream, n)?,
+                normed_h: Cuda::alloc_zeros::<u16>(stream, tokens * geometry.hidden)?,
+                activated_h: Cuda::alloc_zeros::<u16>(stream, n)?,
+                pad_f32: Cuda::alloc_zeros::<f32>(stream, 1)?,
+                pad_f32_out: Cuda::alloc_zeros::<f32>(stream, 1)?,
             })
         } else {
             None
         };
 
         Ok(Self {
-            add_residual_fn: rust.load_function("dense_ffn_add_residual")?,
+            add_residual_fn: Cuda::kernel(&rust, "dense_ffn_add_residual")?,
             moe,
             layer_ops,
             buffers,
-            normed: stream.alloc_zeros::<f32>(geometry.max_tokens * geometry.hidden)?,
+            normed: Cuda::alloc_zeros::<f32>(stream, geometry.max_tokens * geometry.hidden)?,
             split,
             half,
             geometry,
@@ -1216,12 +1216,12 @@ impl DenseFfnBlock {
         //    which is what the oracle comparison hangs on; what the fused
         //    form removes is a launch, not a buffer.
         let hidden_i32 = g.hidden as i32;
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: (g.max_tokens as u32, (g.hidden as u32).div_ceil(THREADS), 1),
             block_dim: (THREADS, 1, 1),
             shared_mem_bytes: 0,
         };
-        let mut builder = stream.launch_builder(&self.add_residual_fn);
+        let mut builder = Cuda::launch(stream, &self.add_residual_fn);
         builder
             .arg(&*ffn_out)
             .arg(residual)
@@ -1260,7 +1260,7 @@ fn dense_rms_norm(
     check_len("dense_rms_norm out_h", rows * width, out_h.len())?;
 
     let block = width.next_multiple_of(32).clamp(32, 1024);
-    let cfg = LaunchConfig {
+    let cfg = LaunchDims {
         grid_dim: (rows as u32, 1, 1),
         block_dim: (block as u32, 1, 1),
         // One float per warp, which is the most `dense_block_reduce_sum`
@@ -1268,7 +1268,7 @@ fn dense_rms_norm(
         shared_mem_bytes: (block.div_ceil(32) * size_of::<f32>()) as u32,
     };
     let width_i32 = width as i32;
-    let mut builder = stream.launch_builder(f);
+    let mut builder = Cuda::launch(stream, f);
     builder
         .arg(x)
         .arg(weight)
@@ -1295,12 +1295,12 @@ fn swiglu_narrow(
     elements: usize,
 ) -> Result<(), MoeBlockError> {
     let n = elements as i32;
-    let cfg = LaunchConfig {
+    let cfg = LaunchDims {
         grid_dim: ((elements as u32).div_ceil(THREADS), 1, 1),
         block_dim: (THREADS, 1, 1),
         shared_mem_bytes: 0,
     };
-    let mut builder = stream.launch_builder(f);
+    let mut builder = Cuda::launch(stream, f);
     builder.arg(gate).arg(up).arg(&mut *act_h).arg(&n);
     // SAFETY: one thread per element over a grid that covers `elements` and
     // returns above it; all three buffers are that long by the caller's
@@ -1343,7 +1343,7 @@ fn project_split(
     tokens: usize,
     rows_per_warp: u32,
 ) -> Result<(), MoeBlockError> {
-    let cfg = LaunchConfig {
+    let cfg = LaunchDims {
         grid_dim: ((n_rows as u32).div_ceil(SPLIT_WARPS * rows_per_warp), 1, 1),
         block_dim: (32, SPLIT_WARPS, 1),
         shared_mem_bytes: 0,
@@ -1356,7 +1356,7 @@ fn project_split(
         valid_tokens,
         ..
     } = ep;
-    let mut builder = stream.launch_builder(f);
+    let mut builder = Cuda::launch(stream, f);
     builder
         .arg(wq)
         .arg(ws)

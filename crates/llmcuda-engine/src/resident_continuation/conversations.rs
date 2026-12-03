@@ -6,11 +6,13 @@
 //! shapes, GPU slots, history capacity and pinned snapshots are allocated
 //! before timing. The production router is not involved.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::{Cuda, CudaHostBuffer};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use cudarc::driver::{CudaContext, CudaStream, PinnedHostSlice};
+use cudarc::driver::CudaStream;
 use llmcuda_gguf::GgufFile;
 use llmcuda_model::ModelConfig;
 use llmcuda_model::weights::WeightSchema;
@@ -117,14 +119,14 @@ struct Harness {
     passes: Vec<Forward>,
     slots: ResidentSlots<SequenceState>,
     arena: SnapshotArena,
-    sampled: PinnedHostSlice<i32>,
+    sampled: CudaHostBuffer<i32>,
 }
 
-fn sample(pass: &mut Forward, stream: &Arc<CudaStream>, host: &mut PinnedHostSlice<i32>) -> i32 {
+fn sample(pass: &mut Forward, stream: &Arc<CudaStream>, host: &mut CudaHostBuffer<i32>) -> i32 {
     pass.launch_argmax(stream).unwrap();
-    stream.memcpy_dtoh(&pass.argmax_out, host).unwrap();
-    stream.synchronize().unwrap();
-    host.as_slice().unwrap()[0]
+    Cuda::copy_to_pinned(stream, &pass.argmax_out, 0, host, 0, 1).unwrap();
+    Cuda::synchronize(stream).unwrap();
+    Cuda::host_slice(host).unwrap()[0]
 }
 
 impl Harness {
@@ -185,7 +187,7 @@ impl Harness {
         let mut next = sample(&mut self.passes[last], &self.stream, &mut self.sampled);
         let ttft_ms = started.elapsed().as_secs_f64() * 1e3;
         let first_logits = if validate {
-            self.stream.clone_dtoh(self.passes[last].logits()).unwrap()
+            Cuda::download(&self.stream, self.passes[last].logits()).unwrap()
         } else {
             Vec::new()
         };
@@ -369,10 +371,8 @@ fn agent_conversations() {
         std::env::var("CUDA_VISIBLE_DEVICES").expect("pin one idle GPU for this manual benchmark");
     assert!(!gpu.contains(','), "benchmark one GPU at a time");
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let ctx = CudaContext::new(0).expect("manual benchmark requires a CUDA device");
-    let stream = ctx.new_stream().unwrap();
-    // SAFETY: this harness owns and uses exactly one stream for all passes.
-    unsafe { ctx.disable_event_tracking() };
+    let ctx = Cuda::open(0).expect("manual benchmark requires a CUDA device");
+    let stream = Cuda::new_stream(&ctx).unwrap();
     let file = GgufFile::open(path).unwrap();
     let config = ModelConfig::from_gguf(&file).unwrap();
     let target = ModelConfig::qwen3_6_35b_a3b();
@@ -431,7 +431,7 @@ fn agent_conversations() {
         (arena.bytes_per_interval() + arena.bytes_per_state()) * arena.capacity()
     );
     // SAFETY: sample writes the complete one-token buffer before reading it.
-    let sampled = unsafe { ctx.alloc_pinned::<i32>(1).unwrap() };
+    let sampled = unsafe { Cuda::alloc_host::<i32>(&ctx, 1).unwrap() };
     let mut harness = Harness {
         stream,
         passes,

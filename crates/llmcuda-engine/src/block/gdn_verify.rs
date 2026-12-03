@@ -64,6 +64,8 @@
 //! the live state — one `cuMemcpyDtoD` per layer per sequence, not a
 //! recompute.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::sync::Arc;
 
 use cudarc::driver::{CudaSlice, CudaStream, DriverError};
@@ -151,8 +153,8 @@ impl GdnSnapshotRing {
         let conv_len = geometry.conv_state_len();
         let recurrent_len = geometry.recurrent_state_len();
         Ok(Self {
-            conv: stream.alloc_zeros::<f32>(depth * conv_len)?,
-            recurrent: stream.alloc_zeros::<f32>(depth * recurrent_len)?,
+            conv: Cuda::alloc_zeros::<f32>(stream, depth * conv_len)?,
+            recurrent: Cuda::alloc_zeros::<f32>(stream, depth * recurrent_len)?,
             depth,
             conv_len,
             recurrent_len,
@@ -178,7 +180,7 @@ impl GdnSnapshotRing {
     ) -> Result<(), DriverError> {
         let mut conv_slot =
             unsafe { subslice(stream, &self.conv, i * self.conv_len, self.conv_len) };
-        stream.memcpy_dtod(&state.conv, &mut *conv_slot)?;
+        Cuda::copy_all(stream, &state.conv, &mut *conv_slot)?;
         let mut rec_slot = unsafe {
             subslice(
                 stream,
@@ -187,7 +189,7 @@ impl GdnSnapshotRing {
                 self.recurrent_len,
             )
         };
-        stream.memcpy_dtod(&state.recurrent, &mut *rec_slot)?;
+        Cuda::copy_all(stream, &state.recurrent, &mut *rec_slot)?;
         Ok(())
     }
 
@@ -206,7 +208,7 @@ impl GdnSnapshotRing {
         state: &mut GdnState,
     ) -> Result<(), DriverError> {
         let conv_slot = unsafe { subslice(stream, &self.conv, i * self.conv_len, self.conv_len) };
-        stream.memcpy_dtod(&*conv_slot, &mut state.conv)?;
+        Cuda::copy_all(stream, &*conv_slot, &mut state.conv)?;
         let rec_slot = unsafe {
             subslice(
                 stream,
@@ -215,7 +217,7 @@ impl GdnSnapshotRing {
                 self.recurrent_len,
             )
         };
-        stream.memcpy_dtod(&*rec_slot, &mut state.recurrent)?;
+        Cuda::copy_all(stream, &*rec_slot, &mut state.recurrent)?;
         Ok(())
     }
 }
@@ -267,23 +269,23 @@ impl GdnVerifyScratch {
         let heads = g.value_heads;
         Ok(Self {
             tokens,
-            normed: stream.alloc_zeros::<f32>(tokens * g.hidden)?,
-            qkv: stream.alloc_zeros::<f32>(tokens * conv_dim)?,
-            z: stream.alloc_zeros::<f32>(tokens * value_dim)?,
-            conv_raw: stream.alloc_zeros::<f32>(tokens * conv_dim)?,
-            conv_silu: stream.alloc_zeros::<f32>(tokens * conv_dim)?,
-            q: stream.alloc_zeros::<f32>(tokens * key_dim)?,
-            k: stream.alloc_zeros::<f32>(tokens * key_dim)?,
-            v: stream.alloc_zeros::<f32>(tokens * value_dim)?,
-            alpha: stream.alloc_zeros::<f32>(tokens * heads)?,
-            beta_raw: stream.alloc_zeros::<f32>(tokens * heads)?,
-            a_softplus: stream.alloc_zeros::<f32>(tokens * heads)?,
-            log_decay: stream.alloc_zeros::<f32>(tokens * heads)?,
-            beta: stream.alloc_zeros::<f32>(tokens * heads)?,
-            core: stream.alloc_zeros::<f32>(tokens * value_dim)?,
-            core_norm: stream.alloc_zeros::<f32>(tokens * value_dim)?,
-            final_output: stream.alloc_zeros::<f32>(tokens * value_dim)?,
-            projected: stream.alloc_zeros::<f32>(tokens * g.hidden)?,
+            normed: Cuda::alloc_zeros::<f32>(stream, tokens * g.hidden)?,
+            qkv: Cuda::alloc_zeros::<f32>(stream, tokens * conv_dim)?,
+            z: Cuda::alloc_zeros::<f32>(stream, tokens * value_dim)?,
+            conv_raw: Cuda::alloc_zeros::<f32>(stream, tokens * conv_dim)?,
+            conv_silu: Cuda::alloc_zeros::<f32>(stream, tokens * conv_dim)?,
+            q: Cuda::alloc_zeros::<f32>(stream, tokens * key_dim)?,
+            k: Cuda::alloc_zeros::<f32>(stream, tokens * key_dim)?,
+            v: Cuda::alloc_zeros::<f32>(stream, tokens * value_dim)?,
+            alpha: Cuda::alloc_zeros::<f32>(stream, tokens * heads)?,
+            beta_raw: Cuda::alloc_zeros::<f32>(stream, tokens * heads)?,
+            a_softplus: Cuda::alloc_zeros::<f32>(stream, tokens * heads)?,
+            log_decay: Cuda::alloc_zeros::<f32>(stream, tokens * heads)?,
+            beta: Cuda::alloc_zeros::<f32>(stream, tokens * heads)?,
+            core: Cuda::alloc_zeros::<f32>(stream, tokens * value_dim)?,
+            core_norm: Cuda::alloc_zeros::<f32>(stream, tokens * value_dim)?,
+            final_output: Cuda::alloc_zeros::<f32>(stream, tokens * value_dim)?,
+            projected: Cuda::alloc_zeros::<f32>(stream, tokens * g.hidden)?,
         })
     }
 }

@@ -47,6 +47,14 @@ extern "C" __global__ void conformance_fill(
 
 const THREADS: u32 = 64;
 
+/// The check kernels, compiled and loaded. A source that every backend must
+/// accept failing to compile is a violation, not a driver error.
+fn module<B: Backend>(device: &B::Device) -> Result<B::Module, B::Error> {
+    let image = B::compile(device, KERNEL_SOURCE, "conformance")
+        .unwrap_or_else(|e| panic!("{}: the check kernels do not compile: {e}", B::NAME));
+    B::load(device, &image)
+}
+
 fn linear(n: usize) -> LaunchDims {
     LaunchDims::linear((n as u32).div_ceil(THREADS), THREADS)
 }
@@ -72,6 +80,15 @@ pub fn device<B: Backend>(device: &B::Device) -> Result<(), B::Error> {
         B::NAME,
         m.free,
         m.total
+    );
+    // The default stream is a stream like any other for ordinary work.
+    let stream = B::default_stream(device);
+    let on_default = B::upload(&stream, &[7u32, 8, 9])?;
+    assert_eq!(
+        B::download(&stream, &on_default)?,
+        [7, 8, 9],
+        "{}: the default stream",
+        B::NAME
     );
     assert!(
         B::device_count()? > d.ordinal,
@@ -123,6 +140,37 @@ pub fn buffers<B: Backend>(stream: &B::Stream) -> Result<(), B::Error> {
         B::NAME
     );
 
+    // A borrowed handle over the middle of `b` is a buffer like any other,
+    // and zeroing through it zeroes exactly that range.
+    {
+        let at = B::address(&b, stream).element::<i32>(101);
+        // SAFETY: elements 101..104 of `b`, which outlives the handle.
+        let mut middle = unsafe { B::borrow_address::<i32>(stream, at, 3) };
+        assert_eq!(B::buffer_len(&*middle), 3, "{}: borrowed length", B::NAME);
+        assert_eq!(
+            B::download(stream, &*middle)?,
+            window[1..4],
+            "{}: borrowed read",
+            B::NAME
+        );
+        B::zero(stream, &mut *middle)?;
+    }
+    let back = B::download(stream, &b)?;
+    assert_eq!(
+        &back[100..105],
+        &[window[0], 0, 0, 0, window[4]],
+        "{}: zero through a borrowed handle",
+        B::NAME
+    );
+    let mut whole = B::alloc_zeros::<i32>(stream, N)?;
+    B::copy_all(stream, &a, &mut whole)?;
+    assert_eq!(
+        B::download(stream, &whole)?,
+        B::download(stream, &a)?,
+        "{}: copy_all",
+        B::NAME
+    );
+
     // A two-byte element, so an offset that was applied in bytes rather
     // than elements lands somewhere visibly wrong.
     let halves: Vec<half::f16> = (0..16).map(|i| half::f16::from_f32(i as f32)).collect();
@@ -130,6 +178,32 @@ pub fn buffers<B: Backend>(stream: &B::Stream) -> Result<(), B::Error> {
     let mut tail = [half::f16::ZERO; 4];
     B::copy_to_host(stream, &h, 12, &mut tail)?;
     assert_eq!(&tail, &halves[12..], "{}: element-sized offsets", B::NAME);
+
+    // Page-locked host memory: both copies are deferred, and reading the
+    // buffer is what waits for them.
+    let device = B::stream_device(stream).clone();
+    // SAFETY: written in full below before anything reads it.
+    let mut pinned = unsafe { B::alloc_host::<i32>(&device, 64) }?;
+    assert_eq!(B::host_len(&pinned), 64, "{}: host_len", B::NAME);
+    for (i, v) in B::host_slice_mut(&mut pinned)?.iter_mut().enumerate() {
+        *v = 1000 + i as i32;
+    }
+    let mut from_pinned = B::alloc_zeros::<i32>(stream, 64)?;
+    B::copy_from_pinned(stream, &pinned, 8, &mut from_pinned, 4, 16)?;
+    let got = B::download(stream, &from_pinned)?;
+    assert!(
+        got[4..20]
+            .iter()
+            .enumerate()
+            .all(|(i, &v)| v == 1008 + i as i32)
+            && got[..4].iter().chain(&got[20..]).all(|&v| v == 0),
+        "{}: copy_from_pinned",
+        B::NAME
+    );
+    B::copy_to_pinned(stream, &a, 9, &mut pinned, 60, 4)?;
+    let host = B::host_slice(&pinned)?;
+    assert_eq!(&host[60..], &[9, -1, -2, -3], "{}: copy_to_pinned", B::NAME);
+    assert_eq!(host[59], 1059, "{}: copy_to_pinned wrote early", B::NAME);
 
     // An address is where the buffer starts, and is stable.
     assert_eq!(
@@ -151,8 +225,7 @@ pub fn buffers<B: Backend>(stream: &B::Stream) -> Result<(), B::Error> {
 pub fn kernel_launch<B: Backend>(device: &B::Device, stream: &B::Stream) -> Result<(), B::Error> {
     const N: usize = 300;
 
-    let image = B::compile(device, KERNEL_SOURCE, "conformance")?;
-    let module = B::load(device, &image)?;
+    let module = module::<B>(device)?;
     let axpy = B::kernel(&module, "conformance_axpy")?;
     let fill = B::kernel(&module, "conformance_fill")?;
     assert!(
@@ -245,11 +318,13 @@ pub fn kernel_launch<B: Backend>(device: &B::Device, stream: &B::Stream) -> Resu
 pub fn events<B: Backend>(device: &B::Device, stream: &B::Stream) -> Result<(), B::Error> {
     const N: usize = 1 << 16;
 
-    let module = B::load(device, &B::compile(device, KERNEL_SOURCE, "conformance")?)?;
+    let module = module::<B>(device)?;
     let axpy = B::kernel(&module, "conformance_axpy")?;
-    let dx = B::alloc_zeros::<f32>(stream, N)?;
-    let mut dy = B::alloc_zeros::<f32>(stream, N)?;
+    let dx = B::upload(stream, &vec![1.0f32; N])?;
+    let mut dy = B::upload(stream, &vec![2.0f32; N])?;
     let (a, n) = (1.0f32, N as i32);
+    // Asking for no more than the default is always granted.
+    B::reserve_dynamic_shared_memory(&axpy, 1024)?;
 
     let start = B::new_event(device, EventKind::Timing)?;
     let end = B::new_event(device, EventKind::Timing)?;
@@ -262,6 +337,19 @@ pub fn events<B: Backend>(device: &B::Device, stream: &B::Stream) -> Result<(), 
     drop(launch);
     B::record_event(&marker, stream)?;
     B::record_event(&end, stream)?;
+
+    // A second stream ordered after the first by the marker: what it reads
+    // is what the launch wrote.
+    let side = B::new_stream(device)?;
+    B::wait_event(&side, &marker)?;
+    let mut copy = B::alloc_zeros::<f32>(&side, N)?;
+    B::copy_all(&side, &dy, &mut copy)?;
+    B::synchronize_event(&marker)?;
+    assert!(
+        B::download(&side, &copy)?.iter().all(|&v| v == 3.0),
+        "{}: a stream that waited on an event ran before it",
+        B::NAME
+    );
 
     let ms = B::elapsed_ms(&start, &end)?;
     assert!(
@@ -283,7 +371,7 @@ pub fn graph_capture<B: GraphCapture>(
     const N: usize = 256;
     const REPLAYS: usize = 5;
 
-    let module = B::load(device, &B::compile(device, KERNEL_SOURCE, "conformance")?)?;
+    let module = module::<B>(device)?;
     let axpy = B::kernel(&module, "conformance_axpy")?;
     let mut dx = B::upload(stream, &vec![1.0f32; N])?;
     let mut acc = B::alloc_zeros::<f32>(stream, N)?;
@@ -419,7 +507,7 @@ impl<B: Backend> Staged<B> {
 /// One planned multiplication against a host reference, run twice so a plan
 /// is shown to be reusable. Returns `false`, having checked nothing, if the
 /// backend does not support the spec.
-pub fn gemm<B: Gemm>(stream: &B::Stream, spec: &GemmSpec) -> Result<bool, B::Error> {
+pub fn gemm<B: Gemm>(stream: &B::Stream, spec: &GemmSpec) -> Result<bool, B::GemmError> {
     spec.validate().expect("the spec under test is well formed");
     if !B::gemm_supported(spec) {
         return Ok(false);
@@ -453,7 +541,8 @@ pub fn gemm<B: Gemm>(stream: &B::Stream, spec: &GemmSpec) -> Result<bool, B::Err
     let a = Staged::<B>::upload(stream, spec.a.dtype, &a_host)?;
     let b = Staged::<B>::upload(stream, spec.b.dtype, &b_host)?;
     let c = Staged::<B>::upload(stream, spec.c_dtype, &c_host)?;
-    let mut plan = B::gemm_plan(stream, spec, 4 << 20)?;
+    let mut library = B::gemm_library(stream, 4 << 20)?;
+    let plan = B::gemm_plan(&library, spec)?;
 
     for run in 0..2 {
         // SAFETY: the three buffers were uploaded at exactly the element
@@ -462,7 +551,8 @@ pub fn gemm<B: Gemm>(stream: &B::Stream, spec: &GemmSpec) -> Result<bool, B::Err
         // drop.
         unsafe {
             B::gemm(
-                &mut plan,
+                &mut library,
+                &plan,
                 stream,
                 a.address(stream),
                 b.address(stream),

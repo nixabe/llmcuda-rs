@@ -12,6 +12,8 @@
 //!
 //! SKIPS — reporting that it skipped — without a driver or a supported device.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::sync::Arc;
 
 use cudarc::driver::CudaContext;
@@ -25,7 +27,7 @@ fn device() -> Option<Arc<CudaContext>> {
         println!("SKIPPED: no CUDA driver present");
         return None;
     }
-    let ctx = match CudaContext::new(0) {
+    let ctx = match Cuda::open(0) {
         Ok(c) => c,
         Err(e) => {
             println!("SKIPPED: could not create a context on device 0: {e}");
@@ -55,22 +57,22 @@ fn max_abs(a: &[f32], b: &[f32]) -> f32 {
 #[test]
 fn the_tap_mix_matches_the_reference_on_any_row_range() {
     let Some(ctx) = device() else { return };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let kernels = DSparkKernels::new(&ctx).expect("kernels compile");
     let mut rng = Xorshift64Star::new(0x05ba_4c01);
     let (taps, plane_rows, n) = (4usize, 11usize, 2304usize);
     let planes = floats(&mut rng, taps * plane_rows * n, 8.0);
     let mix = floats(&mut rng, taps, 1.5);
-    let d_planes = stream.clone_htod(&planes).unwrap();
-    let d_mix = stream.clone_htod(&mix).unwrap();
+    let d_planes = Cuda::upload(&stream, &planes).unwrap();
+    let d_mix = Cuda::upload(&stream, &mix).unwrap();
     for (row0, rows) in [(0usize, plane_rows), (3, 5), (10, 1)] {
-        let mut out = stream.alloc_zeros::<f32>(rows * n).unwrap();
+        let mut out = Cuda::alloc_zeros::<f32>(&stream, rows * n).unwrap();
         kernels
             .ctx_mix(
                 &stream, &d_planes, &d_mix, &mut out, plane_rows, n, row0, rows,
             )
             .expect("the mix launches");
-        let got = stream.clone_dtoh(&out).unwrap();
+        let got = Cuda::download(&stream, &out).unwrap();
         let views: Vec<&[f32]> = (0..taps)
             .map(|t| &planes[(t * plane_rows + row0) * n..][..rows * n])
             .collect();
@@ -81,7 +83,7 @@ fn the_tap_mix_matches_the_reference_on_any_row_range() {
         assert!(err <= 2e-5, "tap mix off by {err}");
     }
     // A row range past the planes is refused, not read.
-    let mut out = stream.alloc_zeros::<f32>(2 * n).unwrap();
+    let mut out = Cuda::alloc_zeros::<f32>(&stream, 2 * n).unwrap();
     assert!(
         kernels
             .ctx_mix(&stream, &d_planes, &d_mix, &mut out, plane_rows, n, 10, 2)
@@ -92,7 +94,7 @@ fn the_tap_mix_matches_the_reference_on_any_row_range() {
 #[test]
 fn the_recurrent_step_matches_the_reference() {
     let Some(ctx) = device() else { return };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let kernels = DSparkKernels::new(&ctx).expect("kernels compile");
     let mut rng = Xorshift64Star::new(0x05ba_4c02);
     let (rank, n, vocab) = (256usize, 2304usize, 37usize);
@@ -103,19 +105,19 @@ fn the_recurrent_step_matches_the_reference() {
     let state = floats(&mut rng, rank, 1.0);
     let hidden = floats(&mut rng, n, 6.0);
     let f_rnn = floats(&mut rng, n, 6.0);
-    let d_w1 = stream.clone_htod(&w1).unwrap();
-    let d_state = stream.clone_htod(&state).unwrap();
-    let d_hidden = stream.clone_htod(&hidden).unwrap();
-    let d_f_rnn = stream.clone_htod(&f_rnn).unwrap();
+    let d_w1 = Cuda::upload(&stream, &w1).unwrap();
+    let d_state = Cuda::upload(&stream, &state).unwrap();
+    let d_hidden = Cuda::upload(&stream, &hidden).unwrap();
+    let d_f_rnn = Cuda::upload(&stream, &f_rnn).unwrap();
     for prev in [0usize, 17, vocab - 1] {
-        let d_prev = stream.clone_htod(&[prev as i32]).unwrap();
-        let mut joint = stream.alloc_zeros::<f32>(2 * rank + 2 * n).unwrap();
+        let d_prev = Cuda::upload(&stream, &[prev as i32]).unwrap();
+        let mut joint = Cuda::alloc_zeros::<f32>(&stream, 2 * rank + 2 * n).unwrap();
         kernels
             .joint(
                 &stream, &d_state, &d_w1, &d_prev, &d_hidden, &d_f_rnn, &mut joint, rank, n,
             )
             .expect("the joint launches");
-        let got = stream.clone_dtoh(&joint).unwrap();
+        let got = Cuda::download(&stream, &joint).unwrap();
         let row: Vec<f32> = w1[prev * rank..][..rank]
             .iter()
             .map(|b| f32::from_bits(u32::from(*b) << 16))
@@ -127,10 +129,10 @@ fn the_recurrent_step_matches_the_reference() {
     // The gate step, from logits wide enough to saturate both ways.
     let projected = floats(&mut rng, 3 * rank, 9.0);
     let bias = floats(&mut rng, 3 * rank, 1.0);
-    let d_projected = stream.clone_htod(&projected).unwrap();
-    let d_bias = stream.clone_htod(&bias).unwrap();
-    let mut d_state = stream.clone_htod(&state).unwrap();
-    let mut d_markov = stream.alloc_zeros::<f32>(rank).unwrap();
+    let d_projected = Cuda::upload(&stream, &projected).unwrap();
+    let d_bias = Cuda::upload(&stream, &bias).unwrap();
+    let mut d_state = Cuda::upload(&stream, &state).unwrap();
+    let mut d_markov = Cuda::alloc_zeros::<f32>(&stream, rank).unwrap();
     kernels
         .gate(
             &stream,
@@ -145,8 +147,8 @@ fn the_recurrent_step_matches_the_reference() {
     let mut want_state = state.clone();
     let want_markov = dspark::gate(&summed, &mut want_state);
     let (state_err, markov_err) = (
-        max_abs(&stream.clone_dtoh(&d_state).unwrap(), &want_state),
-        max_abs(&stream.clone_dtoh(&d_markov).unwrap(), &want_markov),
+        max_abs(&Cuda::download(&stream, &d_state).unwrap(), &want_state),
+        max_abs(&Cuda::download(&stream, &d_markov).unwrap(), &want_markov),
     );
     println!("gate: state max_abs {state_err:.3e}, markov max_abs {markov_err:.3e}");
     // Values in [-1, 1] from the device's and the host's expf and tanhf.
@@ -160,7 +162,7 @@ type Case = (Vec<f32>, Vec<f32>, Vec<f32>, f32, &'static str);
 #[test]
 fn the_pick_is_the_reference_token_ties_and_cap_included() {
     let Some(ctx) = device() else { return };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let kernels = DSparkKernels::new(&ctx).expect("kernels compile");
     let mut rng = Xorshift64Star::new(0x05ba_4c03);
     // A real vocabulary's width, not a multiple of the block.
@@ -200,14 +202,14 @@ fn the_pick_is_the_reference_token_ties_and_cap_included() {
     cases.push((vec![0.0; vocab], bias, b, 30.0, "biases"));
 
     for (base, bias, b, cap, what) in &cases {
-        let d_base = stream.clone_htod(base).unwrap();
-        let d_bias = stream.clone_htod(bias).unwrap();
-        let d_b = stream.clone_htod(b).unwrap();
-        let mut out = stream.alloc_zeros::<i32>(1).unwrap();
+        let d_base = Cuda::upload(&stream, base).unwrap();
+        let d_bias = Cuda::upload(&stream, bias).unwrap();
+        let d_b = Cuda::upload(&stream, b).unwrap();
+        let mut out = Cuda::alloc_zeros::<i32>(&stream, 1).unwrap();
         kernels
             .pick(&stream, &d_base, &d_bias, &d_b, vocab, *cap, &mut out)
             .expect("the pick launches");
-        let got = stream.clone_dtoh(&out).unwrap()[0] as usize;
+        let got = Cuda::download(&stream, &out).unwrap()[0] as usize;
         let want = dspark::pick(base, bias, b, *cap);
         println!("pick ({what}, cap {cap}): {got} vs {want}");
         assert_eq!(got, want, "{what} with cap {cap}");

@@ -39,6 +39,8 @@
 //!
 //! SKIPS — reporting that it skipped — without a driver or a supported device.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::sync::Arc;
 
 use cudarc::driver::CudaContext;
@@ -83,7 +85,7 @@ fn device() -> Option<Arc<CudaContext>> {
         println!("SKIPPED: no CUDA driver present");
         return None;
     }
-    let ctx = match CudaContext::new(0) {
+    let ctx = match Cuda::open(0) {
         Ok(c) => c,
         Err(e) => {
             println!("SKIPPED: could not create a context on device 0: {e}");
@@ -213,7 +215,7 @@ fn check_mixed_at(
 ) {
     let Some(ctx) = device() else { return };
     let g = geometry_at(max_tokens);
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let mut kernels = MoeKernels::new(&ctx, g).expect("kernels compile for sm_75");
     // Every format here is compared on the **fp32 path**, which is the one
     // under test: the three community-quant formats have no int8 body at all,
@@ -258,15 +260,10 @@ fn check_mixed_at(
          the serializer is wrong and every comparison below is vacuous",
     );
 
-    let d_gate = stream
-        .clone_htod(&*to_device_layout(quant, &gate_bytes))
-        .expect("upload gate");
-    let d_up = stream
-        .clone_htod(&*to_device_layout(quant, &up_bytes))
-        .expect("upload up");
-    let d_down = stream
-        .clone_htod(&*to_device_layout(down_quant, &down_bytes))
-        .expect("upload down");
+    let d_gate = Cuda::upload(&stream, &to_device_layout(quant, &gate_bytes)).expect("upload gate");
+    let d_up = Cuda::upload(&stream, &to_device_layout(quant, &up_bytes)).expect("upload up");
+    let d_down =
+        Cuda::upload(&stream, &to_device_layout(down_quant, &down_bytes)).expect("upload down");
 
     // --- activations and routing -----------------------------------------
     let mut rng = Xorshift64Star::new(0xAC17_0004);
@@ -275,7 +272,7 @@ fn check_mixed_at(
         .collect();
     let mut flat_hidden: Vec<f32> = hidden_states.concat();
     flat_hidden.resize(max_tokens * HIDDEN, 0.0);
-    let d_hidden = stream.clone_htod(&flat_hidden).expect("upload hidden");
+    let d_hidden = Cuda::upload(&stream, &flat_hidden).expect("upload hidden");
 
     let mut rng = Xorshift64Star::new(0x0F17_0005);
     let logits: Vec<Vec<f32>> = (0..num_tokens)
@@ -283,7 +280,7 @@ fn check_mixed_at(
         .collect();
     let mut flat_logits: Vec<f32> = logits.concat();
     flat_logits.resize(max_tokens * EXPERTS, 0.0);
-    let d_logits = stream.clone_htod(&flat_logits).expect("upload logits");
+    let d_logits = Cuda::upload(&stream, &flat_logits).expect("upload logits");
 
     kernels
         .set_valid_tokens(&stream, &mut buffers, num_tokens)
@@ -296,9 +293,7 @@ fn check_mixed_at(
         .expect("dispatch");
 
     // --- device -----------------------------------------------------------
-    let mut d_out = stream
-        .alloc_zeros::<f32>(max_tokens * HIDDEN)
-        .expect("out allocates");
+    let mut d_out = Cuda::alloc_zeros::<f32>(&stream, max_tokens * HIDDEN).expect("out allocates");
     kernels
         .grouped_forward(
             &stream,
@@ -319,8 +314,8 @@ fn check_mixed_at(
             &mut d_out,
         )
         .expect("grouped forward");
-    stream.synchronize().expect("sync");
-    let got = stream.clone_dtoh(&d_out).expect("out back");
+    Cuda::synchronize(&stream).expect("sync");
+    let got = Cuda::download(&stream, &d_out).expect("out back");
 
     // --- reference over the dequantized weights ---------------------------
     let routing = route_batch(&logits, TOP_K);
@@ -405,7 +400,7 @@ fn the_shipped_formats_pass_through_the_community_kernels_too() {
 fn check_shared(quant: ExpertQuant, label: &str, force_community: bool, max_tokens: usize) {
     let Some(ctx) = device() else { return };
     let g = geometry_at(max_tokens);
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let mut kernels = MoeKernels::new(&ctx, g).expect("kernels compile for sm_75");
     kernels.disable_tensor_cores();
     kernels.force_community(force_community);
@@ -420,23 +415,15 @@ fn check_shared(quant: ExpertQuant, label: &str, force_community: bool, max_toke
     // Through `to_device_layout` like every other upload: Q6_K is re-strided
     // from the file's 210 bytes per superblock to the device's 224, and
     // skipping it makes the tensor look 480 superblocks long instead of 512.
-    let d_gate = stream
-        .clone_htod(&*to_device_layout(quant, &gate_bytes))
-        .expect("gate up");
-    let d_up = stream
-        .clone_htod(&*to_device_layout(quant, &up_bytes))
-        .expect("up up");
-    let d_down = stream
-        .clone_htod(&*to_device_layout(quant, &down_bytes))
-        .expect("down up");
+    let d_gate = Cuda::upload(&stream, &to_device_layout(quant, &gate_bytes)).expect("gate up");
+    let d_up = Cuda::upload(&stream, &to_device_layout(quant, &up_bytes)).expect("up up");
+    let d_down = Cuda::upload(&stream, &to_device_layout(quant, &down_bytes)).expect("down up");
 
     let mut rng = Xorshift64Star::new(0x_5A5E_0001);
     let mut x = rng.vec_f32(max_tokens * HIDDEN, -1.0, 1.0);
     x.resize(max_tokens * HIDDEN, 0.0);
-    let d_x = stream.clone_htod(&x).expect("x up");
-    let mut d_out = stream
-        .alloc_zeros::<f32>(max_tokens * HIDDEN)
-        .expect("out alloc");
+    let d_x = Cuda::upload(&stream, &x).expect("x up");
+    let mut d_out = Cuda::alloc_zeros::<f32>(&stream, max_tokens * HIDDEN).expect("out alloc");
     kernels
         .set_valid_tokens(&stream, &mut buffers, max_tokens)
         .expect("valid tokens");
@@ -460,8 +447,8 @@ fn check_shared(quant: ExpertQuant, label: &str, force_community: bool, max_toke
             &mut d_out,
         )
         .expect("shared expert");
-    stream.synchronize().expect("sync");
-    let got = stream.clone_dtoh(&d_out).expect("out back");
+    Cuda::synchronize(&stream).expect("sync");
+    let got = Cuda::download(&stream, &d_out).expect("out back");
 
     // Host reference over the *dequantized* weights, so quantization error is
     // on both sides and what is left is the unpacking and the contraction.

@@ -19,6 +19,8 @@
 //! SKIPS — reporting that it skipped — without a driver, a supported device,
 //! or the model file.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -54,7 +56,7 @@ fn setup() -> Option<(Arc<CudaContext>, GgufFile)> {
         println!("SKIPPED: no CUDA driver present");
         return None;
     }
-    let ctx = match CudaContext::new(0) {
+    let ctx = match Cuda::open(0) {
         Ok(c) => c,
         Err(e) => {
             println!("SKIPPED: could not create a context on device 0: {e}");
@@ -86,8 +88,8 @@ fn quant_of(ty: GgmlType) -> ExpertQuant {
 }
 
 fn dtoh(stream: &Arc<CudaStream>, buf: &CudaSlice<f32>) -> Vec<f32> {
-    let v = stream.clone_dtoh(buf).expect("device read-back");
-    stream.synchronize().expect("sync");
+    let v = Cuda::download(stream, buf).expect("device read-back");
+    Cuda::synchronize(stream).expect("sync");
     v
 }
 
@@ -118,9 +120,7 @@ fn upload(
         .tensor_bytes(&entry.spec.name)
         .expect("tensor readable");
     let quant = quant_of(entry.info.ggml_type);
-    let bytes = stream
-        .clone_htod(&*to_device_layout(quant, bytes))
-        .expect("upload");
+    let bytes = Cuda::upload(stream, &to_device_layout(quant, bytes)).expect("upload");
     Uploaded { bytes, quant }
 }
 
@@ -133,7 +133,7 @@ fn fused_shared_expert_agrees_with_the_separate_launches() {
     let moe_cfg = config.moe().expect("routed model");
     let schema = WeightSchema::new(&config);
     let directory = schema.resolve(&file).expect("schema resolves");
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
 
     let gate = upload(&stream, &file, &directory, Role::MoeGateExps);
     let up = upload(&stream, &file, &directory, Role::MoeUpExps);
@@ -141,7 +141,7 @@ fn fused_shared_expert_agrees_with_the_separate_launches() {
     let s_gate = upload(&stream, &file, &directory, Role::MoeSharedGate);
     let s_up = upload(&stream, &file, &directory, Role::MoeSharedUp);
     let s_down = upload(&stream, &file, &directory, Role::MoeSharedDown);
-    stream.synchronize().expect("sync");
+    Cuda::synchronize(&stream).expect("sync");
     println!(
         "layer {LAYER}: routed {:?}/{:?}/{:?}, shared {:?}/{:?}/{:?}",
         gate.quant, up.quant, down.quant, s_gate.quant, s_up.quant, s_down.quant
@@ -163,10 +163,10 @@ fn fused_shared_expert_agrees_with_the_separate_launches() {
             max_tokens,
         };
         let rows = rng.vec_f32(max_tokens * hidden, -1.0, 1.0);
-        let d_hidden = stream.clone_htod(&rows).expect("upload hidden");
+        let d_hidden = Cuda::upload(&stream, &rows).expect("upload hidden");
         let mut logits = rng.vec_f32(live * num_experts, -8.0, 8.0);
         logits.resize(max_tokens * num_experts, -1.0e30);
-        let d_logits = stream.clone_htod(&logits).expect("upload logits");
+        let d_logits = Cuda::upload(&stream, &logits).expect("upload logits");
 
         // Two independent kernel/buffer sets so nothing carries between the
         // arms but the inputs.
@@ -179,9 +179,8 @@ fn fused_shared_expert_agrees_with_the_separate_launches() {
             kernels
                 .route_and_dispatch(&stream, &mut buffers, &d_logits)
                 .expect("route");
-            let mut out = stream
-                .alloc_zeros::<f32>(max_tokens * hidden)
-                .expect("out allocates");
+            let mut out =
+                Cuda::alloc_zeros::<f32>(&stream, max_tokens * hidden).expect("out allocates");
             if fused {
                 let took = kernels
                     .grouped_forward_partial_with_shared(
@@ -224,7 +223,7 @@ fn fused_shared_expert_agrees_with_the_separate_launches() {
                     )
                     .expect("shared launches");
             }
-            stream.synchronize().expect("sync");
+            Cuda::synchronize(&stream).expect("sync");
             (
                 dtoh(&stream, buffers.partial()),
                 dtoh(&stream, buffers.shared_inter()),

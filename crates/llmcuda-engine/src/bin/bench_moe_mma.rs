@@ -29,11 +29,12 @@
 //!
 //! `LLMCUDA_MODEL` overrides the model path.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use cudarc::driver::CudaContext;
 use llmcuda_cuda::device::{DeviceInfo, driver_available};
 use llmcuda_cuda::kernels::moe::{
     ExpertQuant, MoeGeometry, MoeKernels, QuantTensor, to_device_layout,
@@ -104,13 +105,13 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let ctx = CudaContext::new(0)?;
+    let ctx = Cuda::open(0)?;
     let info = DeviceInfo::from_context(0, &ctx)?;
     if !info.is_supported() {
         warn!("SKIPPED: device 0 is below the sm_75 minimum");
         return Ok(());
     }
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
 
     let path = std::env::var_os("LLMCUDA_MODEL")
         .map(PathBuf::from)
@@ -149,10 +150,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let quants: Vec<ExpertQuant> = stacks.iter().map(|e| quant_of(e.info.ggml_type)).collect();
 
     let t0 = Instant::now();
-    let d_gate = stream.clone_htod(&*to_device_layout(quants[0], bytes[0]))?;
-    let d_up = stream.clone_htod(&*to_device_layout(quants[1], bytes[1]))?;
-    let d_down = stream.clone_htod(&*to_device_layout(quants[2], bytes[2]))?;
-    stream.synchronize()?;
+    let d_gate = Cuda::upload(&stream, &to_device_layout(quants[0], bytes[0]))?;
+    let d_up = Cuda::upload(&stream, &to_device_layout(quants[1], bytes[1]))?;
+    let d_down = Cuda::upload(&stream, &to_device_layout(quants[2], bytes[2]))?;
+    Cuda::synchronize(&stream)?;
     info!(
         "uploaded {:.1} MiB of quantized expert weights in {:.2?}\n",
         bytes.iter().map(|b| b.len()).sum::<usize>() as f64 / (1024.0 * 1024.0),
@@ -203,14 +204,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             .collect();
         let mut flat_logits = logits;
         flat_logits.resize(g.max_tokens * g.num_experts, f32::NEG_INFINITY);
-        let d_logits = stream.clone_htod(&flat_logits)?;
+        let d_logits = Cuda::upload(&stream, &flat_logits)?;
 
         let hidden: Vec<f32> = (0..tokens * g.hidden).map(|_| rng.f32(-1.0, 1.0)).collect();
         let mut flat_hidden = hidden;
         flat_hidden.resize(g.max_tokens * g.hidden, 0.0);
-        let d_hidden = stream.clone_htod(&flat_hidden)?;
+        let d_hidden = Cuda::upload(&stream, &flat_hidden)?;
 
-        let mut d_out = stream.alloc_zeros::<f32>(g.max_tokens * g.hidden)?;
+        let mut d_out = Cuda::alloc_zeros::<f32>(&stream, g.max_tokens * g.hidden)?;
 
         kernels.route(&stream, &mut buffers, &d_logits)?;
         kernels.build_dispatch(&stream, &mut buffers)?;
@@ -223,13 +224,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         for _ in 0..WARMUP {
             once(&mut buffers, &mut d_out);
         }
-        stream.synchronize()?;
+        Cuda::synchronize(&stream)?;
 
         let t = Instant::now();
         for _ in 0..REPS {
             once(&mut buffers, &mut d_out);
         }
-        stream.synchronize()?;
+        Cuda::synchronize(&stream)?;
         let ms = t.elapsed().as_secs_f64() * 1e3 / REPS as f64;
 
         // Two flops (multiply-add) per weight element, over both the gate/up

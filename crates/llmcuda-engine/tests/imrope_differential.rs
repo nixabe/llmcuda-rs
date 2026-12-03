@@ -18,6 +18,8 @@
 //!
 //! SKIPS without a driver or a supported device.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::sync::Arc;
 
 use cudarc::driver::CudaContext;
@@ -38,7 +40,7 @@ fn setup() -> Option<Arc<CudaContext>> {
         println!("SKIPPED: no CUDA driver present");
         return None;
     }
-    let ctx = match CudaContext::new(0) {
+    let ctx = match Cuda::open(0) {
         Ok(ctx) => ctx,
         Err(e) => {
             println!("SKIPPED: could not create a context on device 0: {e}");
@@ -69,7 +71,7 @@ fn mixed_positions(n_tokens: usize) -> Vec<MropePos> {
 #[test]
 fn device_imrope_matches_the_reference_on_diverging_components() {
     let Some(ctx) = setup() else { return };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let kernels = AttentionKernels::new(&ctx, Q_HEADS, KV_HEADS, HEAD_DIM).expect("compiles");
 
     let n_tokens = 3 + 48 + 5;
@@ -81,9 +83,9 @@ fn device_imrope_matches_the_reference_on_diverging_components() {
         .iter()
         .flat_map(|p| [p.t as i32, p.h as i32, p.w as i32])
         .collect();
-    let d_in = stream.clone_htod(&input).expect("upload");
-    let d_pos = stream.clone_htod(&triples).expect("upload");
-    let mut d_out = stream.alloc_zeros::<f32>(input.len()).expect("alloc");
+    let d_in = Cuda::upload(&stream, &input).expect("upload");
+    let d_pos = Cuda::upload(&stream, &triples).expect("upload");
+    let mut d_out = Cuda::alloc_zeros::<f32>(&stream, input.len()).expect("alloc");
     kernels
         .rope_imrope(
             &stream,
@@ -97,8 +99,8 @@ fn device_imrope_matches_the_reference_on_diverging_components() {
             THETA,
         )
         .expect("launch");
-    let device = stream.clone_dtoh(&d_out).expect("download");
-    stream.synchronize().expect("sync");
+    let device = Cuda::download(&stream, &d_out).expect("download");
+    Cuda::synchronize(&stream).expect("sync");
 
     let mut reference = Vec::with_capacity(input.len());
     for (t, pos) in positions.iter().enumerate() {
@@ -141,18 +143,18 @@ fn device_imrope_matches_the_reference_on_diverging_components() {
 #[test]
 fn device_imrope_with_scalar_positions_is_bit_identical_to_the_scalar_kernel() {
     let Some(ctx) = setup() else { return };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let kernels = AttentionKernels::new(&ctx, Q_HEADS, KV_HEADS, HEAD_DIM).expect("compiles");
 
     let n_tokens = 19;
     let base_pos = 131_009i32; // deep enough that f32 angles would diverge
     let mut rng = Xorshift64Star::new(43);
     let input = rng.vec_f32(n_tokens * KV_HEADS * HEAD_DIM, -1.0, 1.0);
-    let d_in = stream.clone_htod(&input).expect("upload");
+    let d_in = Cuda::upload(&stream, &input).expect("upload");
 
     // Scalar kernel: base device scalar, angle = *base + t.
-    let d_base = stream.clone_htod(&[base_pos]).expect("upload");
-    let mut d_scalar_out = stream.alloc_zeros::<f32>(input.len()).expect("alloc");
+    let d_base = Cuda::upload(&stream, &[base_pos]).expect("upload");
+    let mut d_scalar_out = Cuda::alloc_zeros::<f32>(&stream, input.len()).expect("alloc");
     kernels
         .rope(
             &stream,
@@ -170,8 +172,8 @@ fn device_imrope_with_scalar_positions_is_bit_identical_to_the_scalar_kernel() {
     let triples: Vec<i32> = (0..n_tokens as i32)
         .flat_map(|i| [base_pos + i; 3])
         .collect();
-    let d_pos = stream.clone_htod(&triples).expect("upload");
-    let mut d_imrope_out = stream.alloc_zeros::<f32>(input.len()).expect("alloc");
+    let d_pos = Cuda::upload(&stream, &triples).expect("upload");
+    let mut d_imrope_out = Cuda::alloc_zeros::<f32>(&stream, input.len()).expect("alloc");
     kernels
         .rope_imrope(
             &stream,
@@ -186,8 +188,8 @@ fn device_imrope_with_scalar_positions_is_bit_identical_to_the_scalar_kernel() {
         )
         .expect("imrope launch");
 
-    let scalar = stream.clone_dtoh(&d_scalar_out).expect("download");
-    let imrope = stream.clone_dtoh(&d_imrope_out).expect("download");
-    stream.synchronize().expect("sync");
+    let scalar = Cuda::download(&stream, &d_scalar_out).expect("download");
+    let imrope = Cuda::download(&stream, &d_imrope_out).expect("download");
+    Cuda::synchronize(&stream).expect("sync");
     assert_eq!(scalar, imrope, "scalar collapse must be bit-exact");
 }

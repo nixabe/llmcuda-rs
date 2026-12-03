@@ -37,6 +37,8 @@
 //! Capture introduces synchronization between chunks; profiled throughput
 //! is not an uninstrumented benchmark result.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -92,7 +94,7 @@ fn main() {
         warn!("SKIPPED: no CUDA driver present");
         return;
     }
-    let ctx = match CudaContext::new(0) {
+    let ctx = match Cuda::open(0) {
         Ok(c) => c,
         Err(e) => {
             warn!("SKIPPED: could not create a context on device 0: {e}");
@@ -123,7 +125,7 @@ fn main() {
     let mut config = ModelConfig::from_gguf(&file).expect("a supported architecture");
     config.kv_cache = llmcuda_model::KvCacheTypes::from_env().expect("cache type");
     info!("KV cache K={} V={}", config.kv_cache.k, config.kv_cache.v);
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let (free_at_start, total) = memory_info(&ctx).expect("memory info");
 
     info!("device: {} ({})", info.name, info.compute_capability);
@@ -245,7 +247,7 @@ fn main() {
         if failed {
             continue;
         }
-        stream.synchronize().expect("sync after warmup");
+        Cuda::synchronize(&stream).expect("sync after warmup");
 
         let (free_now, _) = memory_info(&ctx).expect("memory info");
         peak_used = peak_used.max(free_at_start.saturating_sub(free_now));
@@ -264,7 +266,7 @@ fn main() {
             forward
                 .run(&stream, &mut state, &ids, |_, _| {})
                 .expect("forward pass");
-            stream.synchronize().expect("sync");
+            Cuda::synchronize(&stream).expect("sync");
             samples.push(t.elapsed().as_secs_f64() * 1e3);
             drop(profiling);
         }
@@ -367,7 +369,7 @@ fn ab_passes(
             state.reset(stream).expect("reset");
             f.run(stream, &mut state, &ids, |_, _| {})
                 .expect("forward pass");
-            stream.synchronize().expect("sync");
+            Cuda::synchronize(stream).expect("sync");
             t.elapsed().as_secs_f64() * 1e3
         };
         for _ in 0..WARMUP {
@@ -384,8 +386,8 @@ fn ab_passes(
                 sa.push(time(&mut a));
             }
         }
-        let la = stream.clone_dtoh(a.logits()).expect("logits A");
-        let lb = stream.clone_dtoh(b.logits()).expect("logits B");
+        let la = Cuda::download(stream, a.logits()).expect("logits A");
+        let lb = Cuda::download(stream, b.logits()).expect("logits B");
         let argmax = |l: &[f32]| {
             l.iter()
                 .enumerate()
@@ -586,9 +588,7 @@ fn chunked_prefill(
                         })?;
                 }
                 if capture {
-                    stream
-                        .synchronize()
-                        .map_err(|e| format!("finish chunk capture: {e}"))?;
+                    Cuda::synchronize(stream).map_err(|e| format!("finish chunk capture: {e}"))?;
                 }
                 drop(profiling);
             }
@@ -602,7 +602,7 @@ fn chunked_prefill(
             error!("{n:>8} | FAILED during warmup: {e}");
             continue;
         }
-        stream.synchronize().expect("sync after warmup");
+        Cuda::synchronize(stream).expect("sync after warmup");
         let (free_now, _) = memory_info(ctx).expect("memory info");
         peak_used = peak_used.max(free_at_start.saturating_sub(free_now));
 
@@ -618,7 +618,7 @@ fn chunked_prefill(
                 failed = true;
                 break;
             }
-            stream.synchronize().expect("sync");
+            Cuda::synchronize(stream).expect("sync");
             samples.push(t.elapsed().as_secs_f64() * 1e3);
         }
         if failed {

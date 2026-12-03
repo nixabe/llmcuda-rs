@@ -34,6 +34,8 @@
 //! SKIPS — reporting that it skipped — without a driver, a supported device,
 //! or the model file.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -69,7 +71,7 @@ fn setup() -> Option<(Arc<CudaContext>, GgufFile, ModelConfig)> {
         println!("SKIPPED: no CUDA driver present");
         return None;
     }
-    let ctx = match CudaContext::new(0) {
+    let ctx = match Cuda::open(0) {
         Ok(c) => c,
         Err(e) => {
             println!("SKIPPED: could not create a context on device 0: {e}");
@@ -94,8 +96,8 @@ fn setup() -> Option<(Arc<CudaContext>, GgufFile, ModelConfig)> {
 }
 
 fn dtoh_f32(stream: &Arc<CudaStream>, buf: &CudaSlice<f32>) -> Vec<f32> {
-    let v = stream.clone_dtoh(buf).expect("device read-back");
-    stream.synchronize().expect("sync");
+    let v = Cuda::download(stream, buf).expect("device read-back");
+    Cuda::synchronize(stream).expect("sync");
     v
 }
 
@@ -185,7 +187,7 @@ fn check(fmt: ProjQuant, label: &str) {
     let Some((ctx, file, config)) = setup() else {
         return;
     };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let schema = WeightSchema::new(&config);
     let directory = schema.resolve(&file).expect("schema resolves");
     let geometry = GdnGeometry::from_config(&config, 8, 1e-6);
@@ -197,16 +199,15 @@ fn check(fmt: ProjQuant, label: &str) {
     let rows = geometry.conv_dim();
 
     // The file's own `attn_qkv`, dequantized: real weights, real magnitudes.
-    let q8_bytes = stream
-        .clone_dtoh(weights.qkv.as_ref().expect("uploaded"))
-        .expect("qkv back");
-    stream.synchronize().expect("sync");
+    let q8_bytes =
+        Cuda::download(&stream, weights.qkv.as_ref().expect("uploaded")).expect("qkv back");
+    Cuda::synchronize(&stream).expect("sync");
     let dense = dequantize_row_q8_0(&q8_bytes).expect("a whole number of Q8_0 blocks");
     assert_eq!(dense.len(), rows * k, "attn_qkv is [hidden, conv_dim]");
 
     let (packed, reference) = pack(fmt, &dense, rows, k);
-    let d_packed = stream.clone_htod(&packed).expect("packed up");
-    let d_reference = stream.clone_htod(&reference).expect("reference up");
+    let d_packed = Cuda::upload(&stream, &packed).expect("packed up");
+    let d_reference = Cuda::upload(&stream, &reference).expect("reference up");
 
     // One token exercises a single-block grid; several exercise `blockIdx.y`
     // and the `t * k_dim` / `t * n_rows` strides, which no single-token run
@@ -214,9 +215,9 @@ fn check(fmt: ProjQuant, label: &str) {
     for tokens in [1usize, 2, 5] {
         let mut rng = Xorshift64Star::new(0x_9C0F_1200 ^ tokens as u64);
         let x_host = rng.vec_f32(tokens * k, -1.0, 1.0);
-        let x = stream.clone_htod(&x_host).expect("x up");
+        let x = Cuda::upload(&stream, &x_host).expect("x up");
 
-        let mut got = stream.alloc_zeros::<f32>(tokens * rows).expect("out alloc");
+        let mut got = Cuda::alloc_zeros::<f32>(&stream, tokens * rows).expect("out alloc");
         block
             .project(
                 &stream,
@@ -230,7 +231,7 @@ fn check(fmt: ProjQuant, label: &str) {
             .expect("generic projection runs");
         let candidate = dtoh_f32(&stream, &got);
 
-        let mut want = stream.alloc_zeros::<f32>(tokens * rows).expect("ref alloc");
+        let mut want = Cuda::alloc_zeros::<f32>(&stream, tokens * rows).expect("ref alloc");
         block
             .project(
                 &stream,

@@ -47,10 +47,12 @@
 //! its last three convolution taps, which is finite, plausible, and a
 //! different sequence.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::{Cuda, CudaHostBuffer};
 use std::mem::ManuallyDrop;
 use std::sync::{Arc, Mutex};
 
-use cudarc::driver::{CudaContext, CudaSlice, CudaStream, PinnedHostSlice};
+use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 
 use llmcuda_model::config::ModelConfig;
 
@@ -157,8 +159,8 @@ pub struct SequenceState {
 }
 
 pub(crate) struct HostGdnState {
-    pub(crate) conv: PinnedHostSlice<f32>,
-    pub(crate) recurrent: PinnedHostSlice<f32>,
+    pub(crate) conv: CudaHostBuffer<f32>,
+    pub(crate) recurrent: CudaHostBuffer<f32>,
 }
 
 /// One retention interval of attention key/value rows, every layer.
@@ -635,8 +637,8 @@ impl SnapshotArena {
             let mut attention = Vec::with_capacity(layout.attention_layers);
             for _ in 0..layout.attention_layers {
                 // SAFETY: capture initializes the used prefix before publication.
-                let k = unsafe { ctx.alloc_pinned(layout.positions * layout.k_row)? };
-                let v = unsafe { ctx.alloc_pinned(layout.positions * layout.v_row)? };
+                let k = unsafe { Cuda::alloc_host(ctx, layout.positions * layout.k_row)? };
+                let v = unsafe { Cuda::alloc_host(ctx, layout.positions * layout.v_row)? };
                 attention.push(HostKvPrefix { k, v });
             }
             buffers.push(SnapshotBuffers { attention });
@@ -646,8 +648,8 @@ impl SnapshotArena {
             let mut gdn = Vec::with_capacity(layout.gdn_layers);
             for _ in 0..layout.gdn_layers {
                 // SAFETY: capture initializes both buffers before publication.
-                let conv = unsafe { ctx.alloc_pinned(layout.conv_elements)? };
-                let recurrent = unsafe { ctx.alloc_pinned(layout.recurrent_elements)? };
+                let conv = unsafe { Cuda::alloc_host(ctx, layout.conv_elements)? };
+                let recurrent = unsafe { Cuda::alloc_host(ctx, layout.recurrent_elements)? };
                 gdn.push(HostGdnState { conv, recurrent });
             }
             states.push(StateBuffers { gdn });
@@ -899,7 +901,7 @@ impl SequenceState {
                 }
             }
         }
-        let d_position = stream.alloc_zeros::<i32>(2)?;
+        let d_position = Cuda::alloc_zeros::<i32>(stream, 2)?;
         // SAFETY: both views are inside the two-element buffer just
         // allocated, and live exactly as long as the struct that owns it.
         let slot_position_view = unsafe { crate::viewslice::subslice(stream, &d_position, 0, 1) };
@@ -948,12 +950,12 @@ impl SequenceState {
     /// The zeroing is a `cuMemsetD8Async` per state, not a reallocation.
     pub fn reset(&mut self, stream: &Arc<CudaStream>) -> Result<(), StateError> {
         for state in &mut self.gdn {
-            stream.memset_zeros(&mut state.conv)?;
-            stream.memset_zeros(&mut state.recurrent)?;
+            Cuda::zero(stream, &mut state.conv)?;
+            Cuda::zero(stream, &mut state.recurrent)?;
         }
         self.position = 0;
         self.rope_delta = 0;
-        stream.memset_zeros(&mut self.d_position)?;
+        Cuda::zero(stream, &mut self.d_position)?;
         Ok(())
     }
 
@@ -999,10 +1001,19 @@ impl SequenceState {
                 return Err(StateError::SnapshotShape);
             }
             for (state, host) in self.gdn.iter().zip(&mut host.gdn) {
-                stream.memcpy_dtoh(&state.conv, &mut host.conv)?;
-                stream.memcpy_dtoh(&state.recurrent, &mut host.recurrent)?;
+                let conv = Cuda::host_len(&host.conv);
+                Cuda::copy_to_pinned(stream, &state.conv, 0, &mut host.conv, 0, conv)?;
+                let recurrent = Cuda::host_len(&host.recurrent);
+                Cuda::copy_to_pinned(
+                    stream,
+                    &state.recurrent,
+                    0,
+                    &mut host.recurrent,
+                    0,
+                    recurrent,
+                )?;
             }
-            stream.synchronize()?;
+            Cuda::synchronize(stream)?;
         }
         Ok(SequenceSnapshot {
             position: self.position,
@@ -1039,16 +1050,23 @@ impl SequenceState {
         }
         self.restore_attention_chain(stream, snapshot)?;
         for (state, host) in self.gdn.iter_mut().zip(&host.gdn) {
-            if state.conv.len() != host.conv.len() || state.recurrent.len() != host.recurrent.len()
-            {
+            let (conv, recurrent) = (Cuda::host_len(&host.conv), Cuda::host_len(&host.recurrent));
+            if state.conv.len() != conv || state.recurrent.len() != recurrent {
                 return Err(StateError::SnapshotShape);
             }
-            stream.memcpy_htod(&host.conv, &mut state.conv)?;
-            stream.memcpy_htod(&host.recurrent, &mut state.recurrent)?;
+            Cuda::copy_from_pinned(stream, &host.conv, 0, &mut state.conv, 0, conv)?;
+            Cuda::copy_from_pinned(
+                stream,
+                &host.recurrent,
+                0,
+                &mut state.recurrent,
+                0,
+                recurrent,
+            )?;
         }
         self.position = snapshot.position;
         self.publish_position(stream)?;
-        stream.synchronize()?;
+        Cuda::synchronize(stream)?;
         Ok(())
     }
 
@@ -1122,7 +1140,12 @@ impl SequenceState {
     /// Eight bytes, once per pass, before anything reads them.
     pub(crate) fn publish_position(&mut self, stream: &Arc<CudaStream>) -> Result<(), StateError> {
         let pos = self.position as i32;
-        stream.memcpy_htod(&[pos, pos + self.rope_delta], &mut self.d_position)?;
+        Cuda::copy_from_host(
+            stream,
+            &[pos, pos + self.rope_delta],
+            &mut self.d_position,
+            0,
+        )?;
         Ok(())
     }
 

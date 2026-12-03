@@ -9,7 +9,9 @@
 //! launch, the engine probes once at startup and refuses to run on anything it
 //! was not designed for.
 
+use crate::backend::Cuda;
 use cudarc::driver::{CudaContext, DriverError, sys};
+use llmcuda_backend::Backend;
 use std::sync::Arc;
 
 /// Minimum compute capability this engine targets.
@@ -107,7 +109,7 @@ impl DeviceInfo {
 
     /// Probe a single device by ordinal.
     pub fn probe(ordinal: usize) -> Result<Self, DriverError> {
-        let ctx = CudaContext::new(ordinal)?;
+        let ctx = Cuda::open(ordinal)?;
         Self::from_context(ordinal, &ctx)
     }
 

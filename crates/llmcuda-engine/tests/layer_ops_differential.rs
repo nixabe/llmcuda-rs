@@ -67,6 +67,8 @@
 //! the activations are synthetic, because there is no captured Qwen3.6
 //! activation to compare against.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::sync::Arc;
 
 use cudarc::driver::CudaContext;
@@ -233,7 +235,7 @@ fn setup() -> Option<Arc<CudaContext>> {
         println!("SKIPPED: no CUDA driver present");
         return None;
     }
-    let ctx = match CudaContext::new(0) {
+    let ctx = match Cuda::open(0) {
         Ok(c) => c,
         Err(e) => {
             println!("SKIPPED: could not create a context on device 0: {e}");
@@ -252,7 +254,7 @@ fn setup() -> Option<Arc<CudaContext>> {
 fn device_rms_norm_matches_the_reference_at_every_width_a_forward_pass_uses() {
     let Some(ctx) = setup() else { return };
     let config = ModelConfig::qwen3_6_35b_a3b();
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let kernels = LayerOpsKernels::new(&ctx).expect("kernels must compile");
 
     // The three distinct widths, each with the row count it actually runs at:
@@ -288,14 +290,14 @@ fn device_rms_norm_matches_the_reference_at_every_width_a_forward_pass_uses() {
             .flat_map(|r| rms_norm(&x[r * width..(r + 1) * width], &weight, RMS_EPS))
             .collect();
 
-        let d_x = stream.clone_htod(&x).expect("upload x");
-        let d_w = stream.clone_htod(&weight).expect("upload weight");
-        let mut d_out = stream.alloc_zeros::<f32>(rows * width).expect("alloc out");
+        let d_x = Cuda::upload(&stream, &x).expect("upload x");
+        let d_w = Cuda::upload(&stream, &weight).expect("upload weight");
+        let mut d_out = Cuda::alloc_zeros::<f32>(&stream, rows * width).expect("alloc out");
         kernels
             .rms_norm(&stream, &d_x, &d_w, &mut d_out, rows, width, RMS_EPS)
             .expect("rms_norm launches");
-        let candidate = stream.clone_dtoh(&d_out).expect("read back");
-        stream.synchronize().expect("sync");
+        let candidate = Cuda::download(&stream, &d_out).expect("read back");
+        Cuda::synchronize(&stream).expect("sync");
 
         let result = compare(&candidate, &reference);
         println!(
@@ -324,7 +326,7 @@ fn device_rms_norm_writes_in_place_correctly() {
     // will use that to avoid a second hidden-size buffer per layer, so it has
     // to be true rather than plausible.
     let Some(ctx) = setup() else { return };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let kernels = LayerOpsKernels::new(&ctx).expect("kernels must compile");
 
     let rows = 8usize;
@@ -333,14 +335,14 @@ fn device_rms_norm_writes_in_place_correctly() {
     let x = rng.vec_f32(rows * width, -4.0, 4.0);
     let weight = rng.vec_f32(width, 0.5, 1.5);
 
-    let mut d_x = stream.clone_htod(&x).expect("upload");
-    let d_w = stream.clone_htod(&weight).expect("upload weight");
+    let mut d_x = Cuda::upload(&stream, &x).expect("upload");
+    let d_w = Cuda::upload(&stream, &weight).expect("upload weight");
     let d_x_ro = d_x.clone();
     kernels
         .rms_norm(&stream, &d_x_ro, &d_w, &mut d_x, rows, width, RMS_EPS)
         .expect("in-place rms_norm launches");
-    let candidate = stream.clone_dtoh(&d_x).expect("read back");
-    stream.synchronize().expect("sync");
+    let candidate = Cuda::download(&stream, &d_x).expect("read back");
+    Cuda::synchronize(&stream).expect("sync");
 
     let reference: Vec<f32> = (0..rows)
         .flat_map(|r| rms_norm(&x[r * width..(r + 1) * width], &weight, RMS_EPS))
@@ -370,25 +372,24 @@ fn device_rope_matches_the_reference_and_passes_the_tail_through_bit_exactly() {
         rope_dim,
     );
 
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let kernels = LayerOpsKernels::new(&ctx).expect("kernels must compile");
 
     let mut rng = Xorshift64Star::new(0x4444);
     let x = rng.vec_f32(TOKENS * heads * head_dim, -1.0, 1.0);
     let positions: Vec<u32> = (0..TOKENS as u32).map(|t| POS_BASE + t).collect();
 
-    let d_x = stream.clone_htod(&x).expect("upload x");
-    let d_pos = stream.clone_htod(&positions).expect("upload positions");
-    let mut d_out = stream
-        .alloc_zeros::<f32>(TOKENS * heads * head_dim)
-        .expect("alloc out");
+    let d_x = Cuda::upload(&stream, &x).expect("upload x");
+    let d_pos = Cuda::upload(&stream, &positions).expect("upload positions");
+    let mut d_out =
+        Cuda::alloc_zeros::<f32>(&stream, TOKENS * heads * head_dim).expect("alloc out");
     kernels
         .rope(
             &stream, &d_x, &d_pos, &mut d_out, TOKENS, heads, head_dim, rope_dim, THETA_BASE,
         )
         .expect("rope launches");
-    let candidate = stream.clone_dtoh(&d_out).expect("read back");
-    stream.synchronize().expect("sync");
+    let candidate = Cuda::download(&stream, &d_out).expect("read back");
+    Cuda::synchronize(&stream).expect("sync");
 
     let mut reference: Vec<f32> = Vec::with_capacity(TOKENS * heads * head_dim);
     for (t, &pos) in positions.iter().enumerate() {
@@ -475,7 +476,7 @@ fn x_span(v: &[f32], row: usize, head_dim: usize, rope_dim: usize) -> Vec<f32> {
 #[test]
 fn device_swiglu_matches_the_reference() {
     let Some(ctx) = setup() else { return };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let kernels = LayerOpsKernels::new(&ctx).expect("kernels must compile");
 
     // One token's worth of routed-expert activation for a whole batch:
@@ -494,14 +495,14 @@ fn device_swiglu_matches_the_reference() {
 
     let reference = swiglu(&gate, &up);
 
-    let d_gate = stream.clone_htod(&gate).expect("upload gate");
-    let d_up = stream.clone_htod(&up).expect("upload up");
-    let mut d_out = stream.alloc_zeros::<f32>(n).expect("alloc out");
+    let d_gate = Cuda::upload(&stream, &gate).expect("upload gate");
+    let d_up = Cuda::upload(&stream, &up).expect("upload up");
+    let mut d_out = Cuda::alloc_zeros::<f32>(&stream, n).expect("alloc out");
     kernels
         .swiglu(&stream, &d_gate, &d_up, &mut d_out, n)
         .expect("swiglu launches");
-    let candidate = stream.clone_dtoh(&d_out).expect("read back");
-    stream.synchronize().expect("sync");
+    let candidate = Cuda::download(&stream, &d_out).expect("read back");
+    Cuda::synchronize(&stream).expect("sync");
 
     let result = compare(&candidate, &reference);
     println!(
@@ -524,7 +525,7 @@ fn device_sigmoid_gate_matches_the_reference_in_both_shapes_the_model_uses() {
     // one of them would still produce finite, plausible numbers for the other.
     let Some(ctx) = setup() else { return };
     let config = ModelConfig::qwen3_6_35b_a3b();
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let kernels = LayerOpsKernels::new(&ctx).expect("kernels must compile");
 
     const TOKENS: usize = 64;
@@ -565,20 +566,19 @@ fn device_sigmoid_gate_matches_the_reference_in_both_shapes_the_model_uses() {
         let reference = sigmoid_gate(&x, &expanded);
         let sig_reference: Vec<f32> = gate.iter().map(|&g| sigmoid(g)).collect();
 
-        let d_x = stream.clone_htod(&x).expect("upload x");
-        let d_gate = stream.clone_htod(&gate).expect("upload gate");
-        let mut d_sig = stream
-            .clone_htod(&vec![SIG_SENTINEL; gate_len])
-            .expect("upload sigmoid sentinel");
-        let mut d_out = stream.alloc_zeros::<f32>(n).expect("alloc out");
+        let d_x = Cuda::upload(&stream, &x).expect("upload x");
+        let d_gate = Cuda::upload(&stream, &gate).expect("upload gate");
+        let mut d_sig =
+            Cuda::upload(&stream, &vec![SIG_SENTINEL; gate_len]).expect("upload sigmoid sentinel");
+        let mut d_out = Cuda::alloc_zeros::<f32>(&stream, n).expect("alloc out");
         kernels
             .sigmoid_gate(
                 &stream, &d_x, &d_gate, &mut d_sig, &mut d_out, rows, width, shape,
             )
             .expect("sigmoid_gate launches");
-        let candidate = stream.clone_dtoh(&d_out).expect("read back out");
-        let sig = stream.clone_dtoh(&d_sig).expect("read back sigmoid");
-        stream.synchronize().expect("sync");
+        let candidate = Cuda::download(&stream, &d_out).expect("read back out");
+        let sig = Cuda::download(&stream, &d_sig).expect("read back sigmoid");
+        Cuda::synchronize(&stream).expect("sync");
 
         // Every gate element was written exactly once. In PerRow mode a single
         // thread per row owns `sig[row]`, and a guard that selected no writer
@@ -628,7 +628,7 @@ fn device_sigmoid_gate_broadcast_really_varies_per_token_and_not_per_element() {
     // the rest, and if it ignored `broadcast` entirely the length check would
     // have rejected the launch. Neither of those reproduces this pattern.
     let Some(ctx) = setup() else { return };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let kernels = LayerOpsKernels::new(&ctx).expect("kernels must compile");
 
     let rows = 4usize;
@@ -637,12 +637,10 @@ fn device_sigmoid_gate_broadcast_really_varies_per_token_and_not_per_element() {
     // sigmoid(30) rounds to 1.0 and sigmoid(-30) to ~9.36e-14 in fp32.
     let gate = vec![30.0f32, -30.0, 30.0, -30.0];
 
-    let d_x = stream.clone_htod(&x).expect("upload x");
-    let d_gate = stream.clone_htod(&gate).expect("upload gate");
-    let mut d_sig = stream
-        .clone_htod(&vec![SIG_SENTINEL; rows])
-        .expect("upload");
-    let mut d_out = stream.alloc_zeros::<f32>(rows * width).expect("alloc out");
+    let d_x = Cuda::upload(&stream, &x).expect("upload x");
+    let d_gate = Cuda::upload(&stream, &gate).expect("upload gate");
+    let mut d_sig = Cuda::upload(&stream, &vec![SIG_SENTINEL; rows]).expect("upload");
+    let mut d_out = Cuda::alloc_zeros::<f32>(&stream, rows * width).expect("alloc out");
     kernels
         .sigmoid_gate(
             &stream,
@@ -655,8 +653,8 @@ fn device_sigmoid_gate_broadcast_really_varies_per_token_and_not_per_element() {
             GateShape::PerRow,
         )
         .expect("sigmoid_gate launches");
-    let out = stream.clone_dtoh(&d_out).expect("read back");
-    stream.synchronize().expect("sync");
+    let out = Cuda::download(&stream, &d_out).expect("read back");
+    Cuda::synchronize(&stream).expect("sync");
 
     for row in 0..rows {
         let span = &out[row * width..(row + 1) * width];
@@ -690,7 +688,7 @@ fn device_tensor_add_is_bit_identical_to_the_reference() {
     // here would pass all three.
     let Some(ctx) = setup() else { return };
     let config = ModelConfig::qwen3_6_35b_a3b();
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let kernels = LayerOpsKernels::new(&ctx).expect("kernels must compile");
 
     // The real shape: one hidden-size residual per token, twice per layer.
@@ -706,14 +704,14 @@ fn device_tensor_add_is_bit_identical_to_the_reference() {
 
     let reference = residual_add(&a, &b);
 
-    let d_a = stream.clone_htod(&a).expect("upload a");
-    let d_b = stream.clone_htod(&b).expect("upload b");
-    let mut d_out = stream.alloc_zeros::<f32>(n).expect("alloc out");
+    let d_a = Cuda::upload(&stream, &a).expect("upload a");
+    let d_b = Cuda::upload(&stream, &b).expect("upload b");
+    let mut d_out = Cuda::alloc_zeros::<f32>(&stream, n).expect("alloc out");
     kernels
         .add(&stream, &d_a, &d_b, &mut d_out, n)
         .expect("add launches");
-    let candidate = stream.clone_dtoh(&d_out).expect("read back");
-    stream.synchronize().expect("sync");
+    let candidate = Cuda::download(&stream, &d_out).expect("read back");
+    Cuda::synchronize(&stream).expect("sync");
 
     let result = compare(&candidate, &reference);
     println!(
@@ -729,13 +727,13 @@ fn device_tensor_add_is_bit_identical_to_the_reference() {
     assert_matches(&candidate, &reference, &Tolerance::exact());
 
     // And in place, which is how a residual stream is actually updated.
-    let mut d_acc = stream.clone_htod(&a).expect("upload a");
+    let mut d_acc = Cuda::upload(&stream, &a).expect("upload a");
     let d_acc_ro = d_acc.clone();
     kernels
         .add(&stream, &d_acc_ro, &d_b, &mut d_acc, n)
         .expect("in-place add launches");
-    let in_place = stream.clone_dtoh(&d_acc).expect("read back");
-    stream.synchronize().expect("sync");
+    let in_place = Cuda::download(&stream, &d_acc).expect("read back");
+    Cuda::synchronize(&stream).expect("sync");
     assert_eq!(
         in_place, reference,
         "the in-place residual add diverged from the out-of-place one",
@@ -751,7 +749,7 @@ fn device_softplus_matches_the_reference_including_its_large_argument_passthroug
     // log-decay and poisons the whole recurrence.
     let Some(ctx) = setup() else { return };
     let config = ModelConfig::qwen3_6_35b_a3b();
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let kernels = LayerOpsKernels::new(&ctx).expect("kernels must compile");
 
     // The real shape: one alpha per (token, value head).
@@ -782,13 +780,13 @@ fn device_softplus_matches_the_reference_including_its_large_argument_passthroug
         "the reference itself overflowed; the CPU passthrough is broken",
     );
 
-    let d_x = stream.clone_htod(&x).expect("upload x");
-    let mut d_out = stream.alloc_zeros::<f32>(n).expect("alloc out");
+    let d_x = Cuda::upload(&stream, &x).expect("upload x");
+    let mut d_out = Cuda::alloc_zeros::<f32>(&stream, n).expect("alloc out");
     kernels
         .softplus(&stream, &d_x, &mut d_out, n)
         .expect("softplus launches");
-    let candidate = stream.clone_dtoh(&d_out).expect("read back");
-    stream.synchronize().expect("sync");
+    let candidate = Cuda::download(&stream, &d_out).expect("read back");
+    Cuda::synchronize(&stream).expect("sync");
 
     // The passthrough, checked exactly and by index rather than inferred from
     // an aggregate: above 20 the kernel is a copy, so these are bit-identical.
@@ -879,7 +877,7 @@ fn device_gdn_conv1d_matches_the_reference_bit_for_bit() {
         channels * (conv_kernel - 1),
     );
 
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let kernels = LayerOpsKernels::new(&ctx).expect("kernels must compile");
 
     let mut rng = Xorshift64Star::new(0x6666);
@@ -892,12 +890,10 @@ fn device_gdn_conv1d_matches_the_reference_bit_for_bit() {
     let (reference, ref_state) =
         causal_depthwise_conv1d(&x, &weight, &state0, SEQ_LEN, channels, conv_kernel);
 
-    let d_x = stream.clone_htod(&x).expect("upload x");
-    let d_w = stream.clone_htod(&weight).expect("upload weight");
-    let mut d_state = stream.clone_htod(&state0).expect("upload state");
-    let mut d_out = stream
-        .alloc_zeros::<f32>(SEQ_LEN * channels)
-        .expect("alloc out");
+    let d_x = Cuda::upload(&stream, &x).expect("upload x");
+    let d_w = Cuda::upload(&stream, &weight).expect("upload weight");
+    let mut d_state = Cuda::upload(&stream, &state0).expect("upload state");
+    let mut d_out = Cuda::alloc_zeros::<f32>(&stream, SEQ_LEN * channels).expect("alloc out");
     kernels
         .conv1d(
             &stream,
@@ -910,9 +906,9 @@ fn device_gdn_conv1d_matches_the_reference_bit_for_bit() {
             conv_kernel,
         )
         .expect("conv1d launches");
-    let candidate = stream.clone_dtoh(&d_out).expect("read output");
-    let cand_state = stream.clone_dtoh(&d_state).expect("read state");
-    stream.synchronize().expect("sync");
+    let candidate = Cuda::download(&stream, &d_out).expect("read output");
+    let cand_state = Cuda::download(&stream, &d_state).expect("read state");
+    Cuda::synchronize(&stream).expect("sync");
 
     // Exact, not close. Four taps in ascending order is the reference's exact
     // operand sequence, and the kernel uses __fadd_rn/__fmul_rn so nvcc
@@ -964,7 +960,7 @@ fn device_gdn_conv1d_streamed_one_token_at_a_time_reproduces_the_batched_result(
     );
     const SEQ_LEN: usize = 64;
 
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let kernels = LayerOpsKernels::new(&ctx).expect("kernels must compile");
 
     let mut rng = Xorshift64Star::new(0x7777);
@@ -975,14 +971,14 @@ fn device_gdn_conv1d_streamed_one_token_at_a_time_reproduces_the_batched_result(
     let (reference, ref_state) =
         causal_depthwise_conv1d(&x, &weight, &state0, SEQ_LEN, channels, conv_kernel);
 
-    let d_w = stream.clone_htod(&weight).expect("upload weight");
-    let mut d_state = stream.clone_htod(&state0).expect("upload state");
-    let mut d_out = stream.alloc_zeros::<f32>(channels).expect("alloc out");
+    let d_w = Cuda::upload(&stream, &weight).expect("upload weight");
+    let mut d_state = Cuda::upload(&stream, &state0).expect("upload state");
+    let mut d_out = Cuda::alloc_zeros::<f32>(&stream, channels).expect("alloc out");
 
     let mut streamed = Vec::with_capacity(SEQ_LEN * channels);
     for t in 0..SEQ_LEN {
         let token = &x[t * channels..(t + 1) * channels];
-        let d_token = stream.clone_htod(token).expect("upload token");
+        let d_token = Cuda::upload(&stream, token).expect("upload token");
         kernels
             .conv1d(
                 &stream,
@@ -995,10 +991,10 @@ fn device_gdn_conv1d_streamed_one_token_at_a_time_reproduces_the_batched_result(
                 conv_kernel,
             )
             .expect("conv1d step launches");
-        streamed.extend_from_slice(&stream.clone_dtoh(&d_out).expect("read step output"));
+        streamed.extend_from_slice(&Cuda::download(&stream, &d_out).expect("read step output"));
     }
-    let streamed_state = stream.clone_dtoh(&d_state).expect("read state");
-    stream.synchronize().expect("sync");
+    let streamed_state = Cuda::download(&stream, &d_state).expect("read state");
+    Cuda::synchronize(&stream).expect("sync");
 
     // A single-token step reads state entries it also overwrites, which is
     // exactly the aliasing the state kernel stages registers to survive. If
@@ -1020,7 +1016,7 @@ fn device_gdn_conv1d_is_causal_a_later_token_cannot_change_an_earlier_output() {
     // Rewrite one token and every output before it must be bit-identical; the
     // perturbed token's own output must change, or the probe proved nothing.
     let Some(ctx) = setup() else { return };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let kernels = LayerOpsKernels::new(&ctx).expect("kernels must compile");
 
     let channels = 512usize;
@@ -1034,12 +1030,10 @@ fn device_gdn_conv1d_is_causal_a_later_token_cannot_change_an_earlier_output() {
     let state0 = rng.vec_f32(channels * (conv_kernel - 1), -1.0, 1.0);
 
     let run = |x: &[f32]| -> Vec<f32> {
-        let d_x = stream.clone_htod(x).expect("upload x");
-        let d_w = stream.clone_htod(&weight).expect("upload weight");
-        let mut d_state = stream.clone_htod(&state0).expect("upload state");
-        let mut d_out = stream
-            .alloc_zeros::<f32>(seq_len * channels)
-            .expect("alloc out");
+        let d_x = Cuda::upload(&stream, x).expect("upload x");
+        let d_w = Cuda::upload(&stream, &weight).expect("upload weight");
+        let mut d_state = Cuda::upload(&stream, &state0).expect("upload state");
+        let mut d_out = Cuda::alloc_zeros::<f32>(&stream, seq_len * channels).expect("alloc out");
         kernels
             .conv1d(
                 &stream,
@@ -1052,8 +1046,8 @@ fn device_gdn_conv1d_is_causal_a_later_token_cannot_change_an_earlier_output() {
                 conv_kernel,
             )
             .expect("conv1d launches");
-        let out = stream.clone_dtoh(&d_out).expect("read out");
-        stream.synchronize().expect("sync");
+        let out = Cuda::download(&stream, &d_out).expect("read out");
+        Cuda::synchronize(&stream).expect("sync");
         out
     };
 
@@ -1093,12 +1087,12 @@ fn a_shape_that_does_not_match_the_declared_geometry_is_rejected_not_run() {
     // The launch path validates rather than trusting the caller, so a buffer
     // that is one head short fails loudly instead of reading past its end.
     let Some(ctx) = setup() else { return };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let kernels = LayerOpsKernels::new(&ctx).expect("kernels must compile");
 
-    let d_x = stream.alloc_zeros::<f32>(100).expect("alloc");
-    let d_w = stream.alloc_zeros::<f32>(10).expect("alloc");
-    let mut d_out = stream.alloc_zeros::<f32>(100).expect("alloc");
+    let d_x = Cuda::alloc_zeros::<f32>(&stream, 100).expect("alloc");
+    let d_w = Cuda::alloc_zeros::<f32>(&stream, 10).expect("alloc");
+    let mut d_out = Cuda::alloc_zeros::<f32>(&stream, 100).expect("alloc");
     // 11 rows of 10 is 110 floats; x holds 100.
     let err = kernels
         .rms_norm(&stream, &d_x, &d_w, &mut d_out, 11, 10, RMS_EPS)
@@ -1106,14 +1100,14 @@ fn a_shape_that_does_not_match_the_declared_geometry_is_rejected_not_run() {
     println!("rejected as expected: {err}");
 
     // rope_dim must not exceed head_dim.
-    let d_pos = stream.alloc_zeros::<u32>(1).expect("alloc");
+    let d_pos = Cuda::alloc_zeros::<u32>(&stream, 1).expect("alloc");
     let err = kernels
         .rope(&stream, &d_x, &d_pos, &mut d_out, 1, 1, 64, 128, THETA_BASE)
         .expect_err("rope_dim > head_dim must be rejected");
     println!("rejected as expected: {err}");
 
     // conv_kernel beyond the register array the state kernel stages into.
-    let mut d_state = stream.alloc_zeros::<f32>(10).expect("alloc");
+    let mut d_state = Cuda::alloc_zeros::<f32>(&stream, 10).expect("alloc");
     let err = kernels
         .conv1d(&stream, &d_x, &d_w, &mut d_state, &mut d_out, 1, 10, 99)
         .expect_err("an oversized conv_kernel must be rejected");
@@ -1123,7 +1117,7 @@ fn a_shape_that_does_not_match_the_declared_geometry_is_rejected_not_run() {
     // read elementwise would walk 100 floats off the end of a 10-float buffer,
     // so the length check is what stands between a mis-declared shape and an
     // out-of-bounds read. Both directions are rejected.
-    let mut d_sig = stream.alloc_zeros::<f32>(10).expect("alloc");
+    let mut d_sig = Cuda::alloc_zeros::<f32>(&stream, 10).expect("alloc");
     let err = kernels
         .sigmoid_gate(
             &stream,
@@ -1138,8 +1132,8 @@ fn a_shape_that_does_not_match_the_declared_geometry_is_rejected_not_run() {
         .expect_err("a per-row gate declared elementwise must be rejected");
     println!("rejected as expected: {err}");
 
-    let mut d_sig100 = stream.alloc_zeros::<f32>(100).expect("alloc");
-    let d_gate100 = stream.alloc_zeros::<f32>(100).expect("alloc");
+    let mut d_sig100 = Cuda::alloc_zeros::<f32>(&stream, 100).expect("alloc");
+    let d_gate100 = Cuda::alloc_zeros::<f32>(&stream, 100).expect("alloc");
     let err = kernels
         .sigmoid_gate(
             &stream,
@@ -1156,7 +1150,7 @@ fn a_shape_that_does_not_match_the_declared_geometry_is_rejected_not_run() {
     // And the correctly-declared per-row form is accepted, so the two
     // rejections above are about the shape and not about the call failing
     // for some unrelated reason.
-    let d_gate10 = stream.alloc_zeros::<f32>(10).expect("alloc");
+    let d_gate10 = Cuda::alloc_zeros::<f32>(&stream, 10).expect("alloc");
     kernels
         .sigmoid_gate(
             &stream,
@@ -1169,7 +1163,7 @@ fn a_shape_that_does_not_match_the_declared_geometry_is_rejected_not_run() {
             GateShape::PerRow,
         )
         .expect("a correctly declared per-row gate must be accepted");
-    stream.synchronize().expect("sync");
+    Cuda::synchronize(&stream).expect("sync");
 
     // The add and softplus validate too, on the same helper.
     let err = kernels

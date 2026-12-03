@@ -6,6 +6,8 @@
 #[allow(dead_code)]
 mod inkling_common;
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, CudaStream};
@@ -81,7 +83,7 @@ fn last_hidden(
         )
         .expect("the pass runs");
         at += rows;
-        let hidden = stream.clone_dtoh(pass.hidden()).expect("read back");
+        let hidden = Cuda::download(stream, pass.hidden()).expect("read back");
         last = hidden[(rows - 1) * n..rows * n].to_vec();
     }
     assert_eq!(at, tokens.len());
@@ -109,8 +111,8 @@ fn device_forward_matches_llama_cpp_and_its_own_chunkings() {
         println!("SKIPPED: no CUDA driver");
         return;
     }
-    let ctx = CudaContext::new(0).expect("device 0");
-    let stream = ctx.default_stream();
+    let ctx = Cuda::open(0).expect("device 0");
+    let stream = Cuda::default_stream(&ctx);
     let model = Arc::new(load_model(&ctx, &stream, &file));
     model.use_reference_kernels(std::env::var_os("LLMCUDA_INK_REFERENCE").is_some());
     println!(
@@ -153,7 +155,7 @@ fn device_forward_matches_llama_cpp_and_its_own_chunkings() {
     assert!(failures.is_empty(), "{failures:#?}");
     assert_eq!(state.position(), rows);
 
-    let every_row = stream.clone_dtoh(pass.hidden()).expect("read back");
+    let every_row = Cuda::download(&stream, pass.hidden()).expect("read back");
     let whole = every_row[(rows - 1) * n..].to_vec();
     let norm = compare(&whole, golden.f32("result_norm"));
     println!(
@@ -162,7 +164,7 @@ fn device_forward_matches_llama_cpp_and_its_own_chunkings() {
     );
     pass.logits(&stream, rows - 1, 1).expect("the head runs");
     let vocab = model.config().vocab_size as usize;
-    let logits = stream.clone_dtoh(pass.head_logits()).expect("read back")[..vocab].to_vec();
+    let logits = Cuda::download(&stream, pass.head_logits()).expect("read back")[..vocab].to_vec();
     let want = golden.logits();
     let r = compare(&logits, want);
     println!(
@@ -222,7 +224,7 @@ fn device_forward_matches_llama_cpp_and_its_own_chunkings() {
         )
         .expect("the batched step runs");
     }
-    let hidden = stream.clone_dtoh(pass.hidden()).expect("read back");
+    let hidden = Cuda::download(&stream, pass.hidden()).expect("read back");
     for (which, row) in hidden.chunks(n).enumerate() {
         let r = compare(row, &alone);
         println!(
@@ -259,8 +261,8 @@ fn device_forward_matches_llama_cpp_and_its_own_chunkings() {
         }
         decode.logits(&stream).expect("the head runs");
         (
-            stream.clone_dtoh(decode.hidden()).expect("read back"),
-            stream.clone_dtoh(decode.head_logits()).expect("read back"),
+            Cuda::download(&stream, decode.hidden()).expect("read back"),
+            Cuda::download(&stream, decode.head_logits()).expect("read back"),
         )
     };
     // Position by position against a pass of one row, with the experts
@@ -293,7 +295,7 @@ fn device_forward_matches_llama_cpp_and_its_own_chunkings() {
                     None,
                 )
                 .expect("the pass runs");
-            let got = stream.clone_dtoh(decode.hidden()).expect("read back");
+            let got = Cuda::download(&stream, decode.hidden()).expect("read back");
             let r = compare(&got, &every_row[at * n..][..n]);
             let sets = |ids: &[i32]| -> Vec<Vec<i32>> {
                 ids[at * slots * topk..][..slots * topk]
@@ -395,7 +397,7 @@ fn device_forward_matches_llama_cpp_and_its_own_chunkings() {
             .step(&stream, &mut refs, &[t, t, t])
             .expect("the batched step runs");
     }
-    let hidden = stream.clone_dtoh(decode.hidden()).expect("read back");
+    let hidden = Cuda::download(&stream, decode.hidden()).expect("read back");
     for (which, row) in hidden.chunks(n).enumerate() {
         let r = compare(row, &decoded);
         println!(
@@ -418,8 +420,8 @@ fn bounded_sliding_caches_change_no_bits() {
         println!("SKIPPED: no CUDA driver present");
         return;
     }
-    let ctx = CudaContext::new(0).expect("device 0");
-    let stream = ctx.default_stream();
+    let ctx = Cuda::open(0).expect("device 0");
+    let stream = Cuda::default_stream(&ctx);
     let model = Arc::new(load_model(&ctx, &stream, &file));
     let n = model.config().hidden_size as usize;
     let vocab = model.config().vocab_size as u64;
@@ -465,7 +467,7 @@ fn bounded_sliding_caches_change_no_bits() {
                 decode
                     .step(&stream, &mut [state], &tokens[at..at + 1])
                     .expect("the step runs");
-                stream.clone_dtoh(decode.hidden()).expect("read back")
+                Cuda::download(&stream, decode.hidden()).expect("read back")
             } else {
                 let pass = if rows == pass_rows {
                     &mut wide
@@ -479,7 +481,7 @@ fn bounded_sliding_caches_change_no_bits() {
                     None,
                 )
                 .expect("the pass runs");
-                stream.clone_dtoh(pass.hidden()).expect("read back")[..rows * n].to_vec()
+                Cuda::download(&stream, pass.hidden()).expect("read back")[..rows * n].to_vec()
             };
             hidden.push(got);
         }
@@ -536,8 +538,8 @@ fn a_step_of_windows_is_the_same_bits_as_a_step_a_token() {
         println!("SKIPPED: no CUDA driver present");
         return;
     }
-    let ctx = CudaContext::new(0).expect("device 0");
-    let stream = ctx.default_stream();
+    let ctx = Cuda::open(0).expect("device 0");
+    let stream = Cuda::default_stream(&ctx);
     let model = Arc::new(load_model(&ctx, &stream, &file));
     let n = model.config().hidden_size as usize;
     let vocab = model.config().vocab_size as u64;
@@ -559,7 +561,7 @@ fn a_step_of_windows_is_the_same_bits_as_a_step_a_token() {
         .iter()
         .map(|t| {
             one.step(&stream, &mut [&mut alone], &[*t]).expect("step");
-            stream.clone_dtoh(one.hidden()).expect("read back")
+            Cuda::download(&stream, one.hidden()).expect("read back")
         })
         .collect();
 
@@ -582,7 +584,7 @@ fn a_step_of_windows_is_the_same_bits_as_a_step_a_token() {
         .expect("window");
     same(
         "a window of four",
-        &stream.clone_dtoh(four.hidden()).expect("read back"),
+        &Cuda::download(&stream, four.hidden()).expect("read back"),
         &[0, 1, 2, 3],
     );
     // Keep two of the four.
@@ -592,7 +594,7 @@ fn a_step_of_windows_is_the_same_bits_as_a_step_a_token() {
         .expect("window");
     same(
         "after keeping two of four",
-        &stream.clone_dtoh(four.hidden()).expect("read back"),
+        &Cuda::download(&stream, four.hidden()).expect("read back"),
         &[2, 3, 4, 5],
     );
     four.commit(&stream, &mut [&mut a], &[4]).expect("commit");
@@ -606,7 +608,7 @@ fn a_step_of_windows_is_the_same_bits_as_a_step_a_token() {
         .expect("windows");
     same(
         "two sequences, one row and three",
-        &stream.clone_dtoh(four.hidden()).expect("read back"),
+        &Cuda::download(&stream, four.hidden()).expect("read back"),
         &[0, 6, 7, 8],
     );
     four.commit(&stream, &mut [&mut b, &mut a], &[1, 1])
@@ -620,7 +622,7 @@ fn a_step_of_windows_is_the_same_bits_as_a_step_a_token() {
         .expect("step");
     same(
         "an ordinary step on a step built for windows",
-        &stream.clone_dtoh(two.hidden()).expect("read back"),
+        &Cuda::download(&stream, two.hidden()).expect("read back"),
         &[1, 7],
     );
     let mut plain = InklingDecode::new(&model, &stream, 2).expect("decode");
@@ -629,7 +631,7 @@ fn a_step_of_windows_is_the_same_bits_as_a_step_a_token() {
         .expect("step");
     same(
         "an ordinary step after windows",
-        &stream.clone_dtoh(plain.hidden()).expect("read back"),
+        &Cuda::download(&stream, plain.hidden()).expect("read back"),
         &[2, 8],
     );
     println!(

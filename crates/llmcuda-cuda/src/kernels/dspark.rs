@@ -9,9 +9,11 @@
 //! `src/models/dflash.cpp::build_inject_ctx_mix` and
 //! `src/models/dspark.cpp::build_dspark_markov_head` (PR 32218).
 
+use crate::backend::Cuda;
+use llmcuda_backend::{Backend, KernelLaunch, PushArg};
 use std::sync::Arc;
 
-use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, PushKernelArg};
+use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream};
 
 use super::inkling::{InklingError, cfg, need};
 
@@ -109,15 +111,16 @@ pub struct DSparkKernels {
 impl DSparkKernels {
     /// Compile and load.
     pub fn new(ctx: &Arc<CudaContext>) -> Result<Self, InklingError> {
-        let m = ctx.load_module(
-            super::compile(SRC, "dspark")
+        let m = Cuda::load(
+            ctx,
+            &Cuda::compile(ctx, SRC, "dspark")
                 .map_err(|_| InklingError::Shape("the DSpark kernels failed to compile"))?,
         )?;
         Ok(Self {
-            ctx_mix: m.load_function("dsp_ctx_mix")?,
-            joint: m.load_function("dsp_joint")?,
-            gate: m.load_function("dsp_gate")?,
-            pick: m.load_function("dsp_pick")?,
+            ctx_mix: Cuda::kernel(&m, "dsp_ctx_mix")?,
+            joint: Cuda::kernel(&m, "dsp_joint")?,
+            gate: Cuda::kernel(&m, "dsp_gate")?,
+            pick: Cuda::kernel(&m, "dsp_pick")?,
         })
     }
 
@@ -146,7 +149,7 @@ impl DSparkKernels {
         }
         let plane = (plane_rows * n) as i64;
         let (taps, n_i, row0, rows_i) = (taps as i32, n as i32, row0 as i32, rows as i32);
-        let mut b = stream.launch_builder(&self.ctx_mix);
+        let mut b = Cuda::launch(stream, &self.ctx_mix);
         b.arg(planes)
             .arg(mix)
             .arg(&mut *out)
@@ -184,7 +187,7 @@ impl DSparkKernels {
         let total = 2 * rank + 2 * n;
         need("joint out", joint.len(), total)?;
         let (rank_i, n_i) = (rank as i32, n as i32);
-        let mut b = stream.launch_builder(&self.joint);
+        let mut b = Cuda::launch(stream, &self.joint);
         b.arg(state)
             .arg(w1)
             .arg(prev)
@@ -215,7 +218,7 @@ impl DSparkKernels {
         need("gate state", state.len(), rank)?;
         need("gate markov", markov.len(), rank)?;
         let rank_i = rank as i32;
-        let mut b = stream.launch_builder(&self.gate);
+        let mut b = Cuda::launch(stream, &self.gate);
         b.arg(projected)
             .arg(bias)
             .arg(&mut *state)
@@ -247,7 +250,7 @@ impl DSparkKernels {
             return Err(InklingError::Shape("an empty vocabulary"));
         }
         let vocab_i = vocab as i32;
-        let mut l = stream.launch_builder(&self.pick);
+        let mut l = Cuda::launch(stream, &self.pick);
         l.arg(base)
             .arg(bias)
             .arg(b)

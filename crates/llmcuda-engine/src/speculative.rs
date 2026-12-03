@@ -48,9 +48,10 @@
 //! clear them; the same reasoning is why simply not advancing past `k + 1`
 //! positions is already correct.
 
+use llmcuda_backend::{Backend, EventKind};
+use llmcuda_cuda::Cuda;
 use std::sync::Arc;
 
-use cudarc::driver::sys::CUevent_flags;
 use cudarc::driver::{CudaContext, CudaEvent, CudaSlice, CudaStream, DriverError};
 
 use llmcuda_gguf::GgufFile;
@@ -222,11 +223,17 @@ impl SpeculativeSession {
 
         // The seed `h` for the first draft call: the target's own hidden
         // state at the position that produced `id_last` — the prompt's last.
-        let mut pending_h = stream.alloc_zeros::<f32>(hidden)?;
+        let mut pending_h = Cuda::alloc_zeros::<f32>(stream, hidden)?;
         {
             let last = (prompt_len - 1) * hidden;
-            let row = prefill.final_norm().slice(last..last + hidden);
-            stream.memcpy_dtod(&row, &mut pending_h)?;
+            Cuda::copy(
+                stream,
+                prefill.final_norm(),
+                last,
+                &mut pending_h,
+                0,
+                hidden,
+            )?;
         }
 
         let tokens = 1 + d;
@@ -246,17 +253,23 @@ impl SpeculativeSession {
             ctx, stream, file, directory, weights, config, prompt_len, rms_eps, rope_theta, false,
         )?;
         let mut draft_cache = KvCache::new(stream, config, max_seq)?;
-        let mut positions = stream.alloc_zeros::<i32>(1)?;
-        stream.memcpy_htod(&[0i32], &mut positions)?;
+        let mut positions = Cuda::alloc_zeros::<i32>(stream, 1)?;
+        Cuda::copy_from_host(stream, &[0i32], &mut positions, 0)?;
 
         // Shift the target's own hidden states right by one: position `p`'s
         // input pairs `prompt_ids[p]` with `final_norm[p - 1]` (zero at
         // `p = 0`) — see the module docs.
-        let mut catchup_h = stream.alloc_zeros::<f32>(prompt_len * hidden)?;
+        let mut catchup_h = Cuda::alloc_zeros::<f32>(stream, prompt_len * hidden)?;
         if prompt_len > 1 {
-            let src = prefill.final_norm().slice(0..(prompt_len - 1) * hidden);
-            let mut dst = catchup_h.slice_mut(hidden..prompt_len * hidden);
-            stream.memcpy_dtod(&src, &mut dst)?;
+            let rows = (prompt_len - 1) * hidden;
+            Cuda::copy(
+                stream,
+                prefill.final_norm(),
+                0,
+                &mut catchup_h,
+                hidden,
+                rows,
+            )?;
         }
         catchup.forward(
             stream,
@@ -274,10 +287,10 @@ impl SpeculativeSession {
         // Timing-enabled events: `new_event(None)` would set
         // `CU_EVENT_DISABLE_TIMING` and `elapsed_ms` would then fail. Same
         // flag `StageProfile` uses in `forward.rs`.
-        let ev_start = ctx.new_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
-        let ev_draft = ctx.new_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
-        let ev_verify = ctx.new_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
-        let ev_commit = ctx.new_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
+        let ev_start = Cuda::new_event(ctx, EventKind::Timing)?;
+        let ev_draft = Cuda::new_event(ctx, EventKind::Timing)?;
+        let ev_verify = Cuda::new_event(ctx, EventKind::Timing)?;
+        let ev_commit = Cuda::new_event(ctx, EventKind::Timing)?;
 
         Ok((
             Self {
@@ -309,7 +322,12 @@ impl SpeculativeSession {
         let mut ids = Vec::with_capacity(self.d);
         let mut tok = self.id_last;
         for i in 0..self.d {
-            stream.memcpy_htod(&[(self.draft_pos + i) as i32], &mut self.positions)?;
+            Cuda::copy_from_host(
+                stream,
+                &[(self.draft_pos + i) as i32],
+                &mut self.positions,
+                0,
+            )?;
             let sampled = self.draft.forward(
                 stream,
                 &[tok],
@@ -322,7 +340,7 @@ impl SpeculativeSession {
             // Chain: the next position's seed `h` is this call's own
             // emitted `h_nextn`, not the target's (which has not run this
             // position yet).
-            stream.memcpy_dtod(self.draft.h_nextn(), &mut self.pending_h)?;
+            Cuda::copy_all(stream, self.draft.h_nextn(), &mut self.pending_h)?;
             ids.push(id);
             tok = id;
         }
@@ -334,9 +352,9 @@ impl SpeculativeSession {
     /// tokens (`1..=d+1` of them) and advances the session so the next call
     /// continues from where this one left off.
     pub fn step(&mut self, stream: &Arc<CudaStream>) -> Result<StepOutcome, SpeculativeError> {
-        self.ev_start.record(stream)?;
+        Cuda::record_event(&self.ev_start, stream)?;
         let drafts = self.draft(stream)?;
-        self.ev_draft.record(stream)?;
+        Cuda::record_event(&self.ev_draft, stream)?;
 
         let mut window = Vec::with_capacity(1 + self.d);
         window.push(self.id_last);
@@ -345,7 +363,7 @@ impl SpeculativeSession {
         let predicted =
             self.verify
                 .run_verify(stream, &mut self.target_state, &mut self.rings, &window)?;
-        self.ev_verify.record(stream)?;
+        Cuda::record_event(&self.ev_verify, stream)?;
 
         let mut accepted = 0usize;
         while accepted < self.d && predicted[accepted] == drafts[accepted] {
@@ -362,10 +380,16 @@ impl SpeculativeSession {
         // window row that produced `bonus` — see the module docs.
         {
             let last = accepted * self.hidden;
-            let row = self.verify.final_norm().slice(last..last + self.hidden);
-            stream.memcpy_dtod(&row, &mut self.pending_h)?;
+            Cuda::copy(
+                stream,
+                self.verify.final_norm(),
+                last,
+                &mut self.pending_h,
+                0,
+                self.hidden,
+            )?;
         }
-        self.ev_commit.record(stream)?;
+        Cuda::record_event(&self.ev_commit, stream)?;
 
         // The draft head's own cache is left wherever drafting advanced it
         // (`draft_pos + d`); a rejected tail's entries are simply
@@ -381,9 +405,9 @@ impl SpeculativeSession {
         // read immediately: `run_verify` already DtoH'd the argmax ids, and
         // the commit copies are stream-ordered before `ev_commit`.
         let times = StepTimes {
-            draft_ms: self.ev_start.elapsed_ms(&self.ev_draft)? as f64,
-            verify_ms: self.ev_draft.elapsed_ms(&self.ev_verify)? as f64,
-            commit_ms: self.ev_verify.elapsed_ms(&self.ev_commit)? as f64,
+            draft_ms: Cuda::elapsed_ms(&self.ev_start, &self.ev_draft)? as f64,
+            verify_ms: Cuda::elapsed_ms(&self.ev_draft, &self.ev_verify)? as f64,
+            commit_ms: Cuda::elapsed_ms(&self.ev_verify, &self.ev_commit)? as f64,
         };
 
         let mut emitted = drafts[..accepted].to_vec();

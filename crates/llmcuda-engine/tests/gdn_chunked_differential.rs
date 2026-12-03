@@ -81,6 +81,8 @@
 //! activations are synthetic, because there is no captured Qwen3.6 activation
 //! to compare against.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
@@ -149,7 +151,7 @@ fn setup() -> Option<Arc<CudaContext>> {
         println!("SKIPPED: no CUDA driver present");
         return None;
     }
-    let ctx = match CudaContext::new(0) {
+    let ctx = match Cuda::open(0) {
         Ok(c) => c,
         Err(e) => {
             println!("SKIPPED: could not create a context on device 0: {e}");
@@ -452,26 +454,21 @@ fn run_case(
 
     // --- device ----------------------------------------------------------
 
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(ctx);
     let kernels = GdnChunkedKernels::new(ctx, head_dim, value_heads, qk_heads, chunk_len)
         .expect("kernels must compile for the real geometry");
     let mut scratch = kernels
         .scratch(&stream, seq_len)
         .expect("scratch allocates");
 
-    let mut d_state = stream
-        .clone_htod(&inputs.flat_state())
-        .expect("state uploads");
-    let mut d_out = stream
-        .alloc_zeros::<f32>(seq_len * value_heads * head_dim)
+    let mut d_state = Cuda::upload(&stream, &inputs.flat_state()).expect("state uploads");
+    let mut d_out = Cuda::alloc_zeros::<f32>(&stream, seq_len * value_heads * head_dim)
         .expect("output allocates");
-    let d_q = stream.clone_htod(&inputs.flat_q()).expect("upload q");
-    let d_k = stream.clone_htod(&inputs.flat_k()).expect("upload k");
-    let d_v = stream.clone_htod(&inputs.flat_v()).expect("upload v");
-    let d_g = stream
-        .clone_htod(&inputs.flat_log_decay())
-        .expect("upload log_decay");
-    let d_b = stream.clone_htod(&inputs.flat_beta()).expect("upload beta");
+    let d_q = Cuda::upload(&stream, &inputs.flat_q()).expect("upload q");
+    let d_k = Cuda::upload(&stream, &inputs.flat_k()).expect("upload k");
+    let d_v = Cuda::upload(&stream, &inputs.flat_v()).expect("upload v");
+    let d_g = Cuda::upload(&stream, &inputs.flat_log_decay()).expect("upload log_decay");
+    let d_b = Cuda::upload(&stream, &inputs.flat_beta()).expect("upload beta");
 
     form.run(
         &kernels,
@@ -487,9 +484,9 @@ fn run_case(
         seq_len,
     );
 
-    let device_out = stream.clone_dtoh(&d_out).expect("read outputs");
-    let device_state = stream.clone_dtoh(&d_state).expect("read state");
-    stream.synchronize().expect("sync");
+    let device_out = Cuda::download(&stream, &d_out).expect("read outputs");
+    let device_state = Cuda::download(&stream, &d_state).expect("read state");
+    Cuda::synchronize(&stream).expect("sync");
 
     // --- host, one head at a time ----------------------------------------
 
@@ -693,26 +690,21 @@ fn real_decay_case(ctx: &Arc<CudaContext>, form: Form) {
         worst_decay.exp(),
     );
 
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(ctx);
     let kernels = GdnChunkedKernels::new(ctx, head_dim, value_heads, qk_heads, chunk_len)
         .expect("kernels must compile for the real geometry");
     let mut scratch = kernels
         .scratch(&stream, seq_len)
         .expect("scratch allocates");
 
-    let mut d_state = stream
-        .clone_htod(&inputs.flat_state())
-        .expect("state uploads");
-    let mut d_out = stream
-        .alloc_zeros::<f32>(seq_len * value_heads * head_dim)
+    let mut d_state = Cuda::upload(&stream, &inputs.flat_state()).expect("state uploads");
+    let mut d_out = Cuda::alloc_zeros::<f32>(&stream, seq_len * value_heads * head_dim)
         .expect("output allocates");
-    let d_q = stream.clone_htod(&inputs.flat_q()).expect("upload q");
-    let d_k = stream.clone_htod(&inputs.flat_k()).expect("upload k");
-    let d_v = stream.clone_htod(&inputs.flat_v()).expect("upload v");
-    let d_g = stream
-        .clone_htod(&inputs.flat_log_decay())
-        .expect("upload log_decay");
-    let d_b = stream.clone_htod(&inputs.flat_beta()).expect("upload beta");
+    let d_q = Cuda::upload(&stream, &inputs.flat_q()).expect("upload q");
+    let d_k = Cuda::upload(&stream, &inputs.flat_k()).expect("upload k");
+    let d_v = Cuda::upload(&stream, &inputs.flat_v()).expect("upload v");
+    let d_g = Cuda::upload(&stream, &inputs.flat_log_decay()).expect("upload log_decay");
+    let d_b = Cuda::upload(&stream, &inputs.flat_beta()).expect("upload beta");
 
     form.run(
         &kernels,
@@ -728,9 +720,9 @@ fn real_decay_case(ctx: &Arc<CudaContext>, form: Form) {
         seq_len,
     );
 
-    let device_out = stream.clone_dtoh(&d_out).expect("read outputs");
-    let device_state = stream.clone_dtoh(&d_state).expect("read state");
-    stream.synchronize().expect("sync");
+    let device_out = Cuda::download(&stream, &d_out).expect("read outputs");
+    let device_state = Cuda::download(&stream, &d_state).expect("read state");
+    Cuda::synchronize(&stream).expect("sync");
 
     // Stated before any comparison, because `compare()` *skips* non-finite
     // candidate elements when accumulating max_abs_error: a kernel that
@@ -852,20 +844,19 @@ fn the_query_key_head_broadcast_is_modulo_not_division() {
 
     let inputs = Inputs::generate(0xB0AD_CA57, seq_len, head_dim, value_heads, qk_heads, true);
 
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let kernels =
         GdnChunkedKernels::new(&ctx, head_dim, value_heads, qk_heads, chunk_len).expect("compiles");
     let mut scratch = kernels.scratch(&stream, seq_len).expect("scratch");
 
-    let mut d_state = stream.clone_htod(&inputs.flat_state()).expect("state");
-    let mut d_out = stream
-        .alloc_zeros::<f32>(seq_len * value_heads * head_dim)
-        .expect("out");
-    let d_q = stream.clone_htod(&inputs.flat_q()).expect("q");
-    let d_k = stream.clone_htod(&inputs.flat_k()).expect("k");
-    let d_v = stream.clone_htod(&inputs.flat_v()).expect("v");
-    let d_g = stream.clone_htod(&inputs.flat_log_decay()).expect("g");
-    let d_b = stream.clone_htod(&inputs.flat_beta()).expect("beta");
+    let mut d_state = Cuda::upload(&stream, &inputs.flat_state()).expect("state");
+    let mut d_out =
+        Cuda::alloc_zeros::<f32>(&stream, seq_len * value_heads * head_dim).expect("out");
+    let d_q = Cuda::upload(&stream, &inputs.flat_q()).expect("q");
+    let d_k = Cuda::upload(&stream, &inputs.flat_k()).expect("k");
+    let d_v = Cuda::upload(&stream, &inputs.flat_v()).expect("v");
+    let d_g = Cuda::upload(&stream, &inputs.flat_log_decay()).expect("g");
+    let d_b = Cuda::upload(&stream, &inputs.flat_beta()).expect("beta");
 
     kernels
         .prefill(
@@ -882,8 +873,8 @@ fn the_query_key_head_broadcast_is_modulo_not_division() {
         )
         .expect("prefill");
 
-    let device_out = stream.clone_dtoh(&d_out).expect("out back");
-    stream.synchronize().expect("sync");
+    let device_out = Cuda::download(&stream, &d_out).expect("out back");
+    Cuda::synchronize(&stream).expect("sync");
 
     let reference_for = |h: usize, qk: usize| -> Vec<f32> {
         let q: Vec<Vec<f32>> = (0..seq_len).map(|t| inputs.q[t][qk].clone()).collect();
@@ -963,20 +954,18 @@ fn one_chunk_of_prefill_lands_on_the_same_state_as_one_step_of_decode() {
 
     let inputs = Inputs::generate(11, 1, head_dim, value_heads, qk_heads, true);
 
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let kernels =
         GdnChunkedKernels::new(&ctx, head_dim, value_heads, qk_heads, chunk_len).expect("compiles");
     let mut scratch = kernels.scratch(&stream, 1).expect("scratch");
 
-    let mut d_state = stream.clone_htod(&inputs.flat_state()).expect("state");
-    let mut d_out = stream
-        .alloc_zeros::<f32>(value_heads * head_dim)
-        .expect("out");
-    let d_q = stream.clone_htod(&inputs.flat_q()).expect("q");
-    let d_k = stream.clone_htod(&inputs.flat_k()).expect("k");
-    let d_v = stream.clone_htod(&inputs.flat_v()).expect("v");
-    let d_g = stream.clone_htod(&inputs.flat_log_decay()).expect("g");
-    let d_b = stream.clone_htod(&inputs.flat_beta()).expect("beta");
+    let mut d_state = Cuda::upload(&stream, &inputs.flat_state()).expect("state");
+    let mut d_out = Cuda::alloc_zeros::<f32>(&stream, value_heads * head_dim).expect("out");
+    let d_q = Cuda::upload(&stream, &inputs.flat_q()).expect("q");
+    let d_k = Cuda::upload(&stream, &inputs.flat_k()).expect("k");
+    let d_v = Cuda::upload(&stream, &inputs.flat_v()).expect("v");
+    let d_g = Cuda::upload(&stream, &inputs.flat_log_decay()).expect("g");
+    let d_b = Cuda::upload(&stream, &inputs.flat_beta()).expect("beta");
 
     kernels
         .prefill(
@@ -993,9 +982,9 @@ fn one_chunk_of_prefill_lands_on_the_same_state_as_one_step_of_decode() {
         )
         .expect("prefill");
 
-    let device_out = stream.clone_dtoh(&d_out).expect("out back");
-    let device_state = stream.clone_dtoh(&d_state).expect("state back");
-    stream.synchronize().expect("sync");
+    let device_out = Cuda::download(&stream, &d_out).expect("out back");
+    let device_state = Cuda::download(&stream, &d_state).expect("state back");
+    Cuda::synchronize(&stream).expect("sync");
 
     for h in 0..value_heads {
         // Modulo, not division — see the module docs.
@@ -1029,17 +1018,17 @@ fn a_sequence_longer_than_the_scratch_is_rejected_rather_than_truncated() {
     // fluent continuation of the wrong text, which is the failure mode that
     // costs the most to notice.
     let Some(ctx) = setup() else { return };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let kernels = GdnChunkedKernels::new(&ctx, 128, 4, 2, 64).expect("compiles");
     let mut scratch = kernels.scratch(&stream, 64).expect("scratch");
 
-    let mut d_state = stream.alloc_zeros::<f32>(4 * 128 * 128).expect("state");
-    let mut d_out = stream.alloc_zeros::<f32>(128 * 4 * 128).expect("out");
-    let d_q = stream.alloc_zeros::<f32>(128 * 2 * 128).expect("q");
-    let d_k = stream.alloc_zeros::<f32>(128 * 2 * 128).expect("k");
-    let d_v = stream.alloc_zeros::<f32>(128 * 4 * 128).expect("v");
-    let d_g = stream.alloc_zeros::<f32>(128 * 4).expect("g");
-    let d_b = stream.alloc_zeros::<f32>(128 * 4).expect("beta");
+    let mut d_state = Cuda::alloc_zeros::<f32>(&stream, 4 * 128 * 128).expect("state");
+    let mut d_out = Cuda::alloc_zeros::<f32>(&stream, 128 * 4 * 128).expect("out");
+    let d_q = Cuda::alloc_zeros::<f32>(&stream, 128 * 2 * 128).expect("q");
+    let d_k = Cuda::alloc_zeros::<f32>(&stream, 128 * 2 * 128).expect("k");
+    let d_v = Cuda::alloc_zeros::<f32>(&stream, 128 * 4 * 128).expect("v");
+    let d_g = Cuda::alloc_zeros::<f32>(&stream, 128 * 4).expect("g");
+    let d_b = Cuda::alloc_zeros::<f32>(&stream, 128 * 4).expect("beta");
 
     let err = kernels
         .prefill(

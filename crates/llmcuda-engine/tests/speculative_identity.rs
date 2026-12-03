@@ -28,6 +28,8 @@
 //! SKIPS — reporting that it skipped — without a driver, a supported device,
 //! or the model file.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -79,7 +81,7 @@ fn setup() -> Option<Fixture> {
         println!("SKIPPED: no CUDA driver present");
         return None;
     }
-    let ctx = match CudaContext::new(0) {
+    let ctx = match Cuda::open(0) {
         Ok(c) => c,
         Err(e) => {
             println!("SKIPPED: could not create a context on device 0: {e}");
@@ -99,7 +101,7 @@ fn setup() -> Option<Fixture> {
         );
         return None;
     }
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let file = GgufFile::open(&path).expect("model file must parse as valid GGUF v3");
     let config = ModelConfig::qwen3_6_35b_a3b();
     let rms_eps = file.get_f32(RMS_EPS_KEY).expect("rms eps present");

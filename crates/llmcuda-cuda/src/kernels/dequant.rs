@@ -30,11 +30,11 @@
 //! for Q6_K would still be correct mathematically and would break bit
 //! equality, because `scale * q` can round differently than `d * scale`.
 
+use crate::backend::Cuda;
+use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
 use std::sync::Arc;
 
-use cudarc::driver::{
-    CudaContext, CudaSlice, CudaStream, DriverError, LaunchConfig, PushKernelArg,
-};
+use cudarc::driver::{CudaContext, CudaSlice, CudaStream, DriverError};
 
 /// Elements per Q8_0 block.
 pub const QK8_0: usize = 32;
@@ -96,10 +96,10 @@ const THREADS: u32 = 256;
 impl Dequantizer {
     /// Load the kernels for `ctx`.
     pub fn new(ctx: &Arc<CudaContext>) -> Result<Self, DequantError> {
-        let rust = ctx.load_module(cudarc::nvrtc::Ptx::from_src(super::RUST_KERNELS_PTX))?;
+        let rust = super::load_rust_kernels(ctx)?;
         Ok(Self {
-            q8_0: rust.load_function("dequantize_q8_0")?,
-            q6_k: rust.load_function("dequantize_q6_k")?,
+            q8_0: Cuda::kernel(&rust, "dequantize_q8_0")?,
+            q6_k: Cuda::kernel(&rust, "dequantize_q6_k")?,
         })
     }
 
@@ -118,15 +118,15 @@ impl Dequantizer {
             });
         }
         let n = bytes / BLOCK_Q8_0_BYTES * QK8_0;
-        let mut dst = stream.alloc_zeros::<f32>(n)?;
+        let mut dst = Cuda::alloc_zeros::<f32>(stream, n)?;
         let n64 = n as i64;
 
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: (n.div_ceil(THREADS as usize) as u32, 1, 1),
             block_dim: (THREADS, 1, 1),
             shared_mem_bytes: 0,
         };
-        let mut builder = stream.launch_builder(&self.q8_0);
+        let mut builder = Cuda::launch(stream, &self.q8_0);
         builder.arg(src).arg(&mut dst).arg(&n64);
         // SAFETY: the kernel bounds-checks against `n_elements`, the output
         // is allocated to exactly `n` floats, and `src` is `n/32 * 34` bytes
@@ -151,17 +151,17 @@ impl Dequantizer {
         }
         let superblocks = bytes / BLOCK_Q6_K_BYTES;
         let n = superblocks * QK_K;
-        let mut dst = stream.alloc_zeros::<f32>(n)?;
+        let mut dst = Cuda::alloc_zeros::<f32>(stream, n)?;
         let sb64 = superblocks as i64;
 
         // 64 threads per superblock, each writing four outputs.
         let threads_needed = superblocks * 64;
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: (threads_needed.div_ceil(THREADS as usize) as u32, 1, 1),
             block_dim: (THREADS, 1, 1),
             shared_mem_bytes: 0,
         };
-        let mut builder = stream.launch_builder(&self.q6_k);
+        let mut builder = Cuda::launch(stream, &self.q6_k);
         builder.arg(src).arg(&mut dst).arg(&sb64);
         // SAFETY: the kernel bounds-checks against `n_superblocks * 64`, and
         // the output holds exactly `n_superblocks * 256` floats, which is

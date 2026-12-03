@@ -31,6 +31,8 @@
 mod tokenizer;
 
 use cudarc::driver::{CudaContext, CudaStream};
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use llmcuda_engine::inkling::{InklingModel, InklingPass, InklingState, Segment};
 use llmcuda_gguf::GgufFile;
 use llmcuda_model::{KvCacheType, KvCacheTypes};
@@ -78,7 +80,7 @@ fn teacher_force(
                 None,
             )?;
             pass.logits(stream, 0, rows)?;
-            let logits = stream.clone_dtoh(pass.head_logits())?;
+            let logits = Cuda::download(stream, pass.head_logits())?;
             for row in 0..rows {
                 each(at + row, &logits[row * vocab..(row + 1) * vocab]);
             }
@@ -138,8 +140,8 @@ fn run() -> Result<()> {
     }
     let scored = tokens.len() - 1;
 
-    let ctx = CudaContext::new(0)?;
-    let stream = ctx.default_stream();
+    let ctx = Cuda::open(0)?;
+    let stream = Cuda::default_stream(&ctx);
     let vocab = {
         let file = GgufFile::open(&reference_path)?;
         llmcuda_model::ModelConfig::from_gguf(&file)?.vocab_size as usize

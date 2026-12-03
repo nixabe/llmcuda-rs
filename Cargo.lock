@@ -1252,6 +1252,7 @@ version = "0.1.0"
 dependencies = [
  "cudarc",
  "half",
+ "llmcuda-backend",
  "llmcuda-cache",
  "llmcuda-cuda",
  "llmcuda-gguf",
@@ -1351,6 +1352,7 @@ dependencies = [
  "clap",
  "cudarc",
  "image",
+ "llmcuda-backend",
  "llmcuda-cache",
  "llmcuda-cuda",
  "llmcuda-engine",

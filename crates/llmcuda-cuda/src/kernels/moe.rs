@@ -67,14 +67,13 @@
 //! Measured throughput, the bounds these kernels are actually under, and the
 //! levers tried and rejected here are in `docs/BENCHMARKS.md`.
 
+use crate::backend::Cuda;
+use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use cudarc::driver::{
-    CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError, LaunchConfig, PushKernelArg,
-};
+use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError};
 
-use super::compile;
 use super::mma::MmaKernels;
 
 /// Elements per Q8_0 block, and per k-quant superblock.
@@ -4293,8 +4292,8 @@ impl SharedExpertInt8 {
         // slice — so this repacks in place on the card rather than round
         // tripping through the host.
         let one = |src: &CudaSlice<u8>| -> Result<(CudaSlice<i8>, CudaSlice<u16>), MoeError> {
-            let mut q = stream.alloc_zeros::<i8>(elements)?;
-            let mut sc = stream.alloc_zeros::<u16>(elements / 32)?;
+            let mut q = Cuda::alloc_zeros::<i8>(stream, elements)?;
+            let mut sc = Cuda::alloc_zeros::<u16>(stream, elements / 32)?;
             mma.repack_q8_0_half(stream, src, &mut q, &mut sc, elements)
                 .map_err(MoeError::Mma)?;
             Ok((q, sc))
@@ -4481,9 +4480,9 @@ impl MoeKernels {
             return Err(bad("max_tokens exceeds the 65535 grid limit"));
         }
 
-        let ptx = compile(MOE_SRC, "moe").map_err(MoeError::Compile)?;
-        let module = ctx.load_module(ptx)?;
-        let rust = ctx.load_module(cudarc::nvrtc::Ptx::from_src(super::RUST_KERNELS_PTX))?;
+        let ptx = Cuda::compile(ctx, MOE_SRC, "moe").map_err(MoeError::Compile)?;
+        let module = Cuda::load(ctx, &ptx)?;
+        let rust = super::load_rust_kernels(ctx)?;
         // Both compiled kernels stage a whole dispatch block, so the choice
         // has to match `block_size`, not just fit under it: launching the
         // wide kernel at a `block_size` the narrow one was sized for would
@@ -4497,202 +4496,208 @@ impl MoeKernels {
         let mma_m = if narrow { MMA_M_NARROW } else { MMA_M };
         let fused_iq = !narrow;
         Ok(Self {
-            route: rust.load_function("moe_route")?,
-            dispatch_t1: rust.load_function("moe_dispatch_t1")?,
-            route_dispatch_t1: rust.load_function("moe_route_dispatch_t1")?,
-            align_count: rust.load_function("moe_align_count")?,
-            align: rust.load_function("moe_align_block_size")?,
+            route: Cuda::kernel(&rust, "moe_route")?,
+            dispatch_t1: Cuda::kernel(&rust, "moe_dispatch_t1")?,
+            route_dispatch_t1: Cuda::kernel(&rust, "moe_route_dispatch_t1")?,
+            align_count: Cuda::kernel(&rust, "moe_align_count")?,
+            align: Cuda::kernel(&rust, "moe_align_block_size")?,
             expert_ffn: [
-                module.load_function("moe_expert_ffn_q6k")?,
-                module.load_function("moe_expert_ffn_q8")?,
+                Cuda::kernel(&module, "moe_expert_ffn_q6k")?,
+                Cuda::kernel(&module, "moe_expert_ffn_q8")?,
             ],
             expert_ffn_gemv: [
-                module.load_function("moe_expert_ffn_gemv_q6k")?,
-                module.load_function("moe_expert_ffn_gemv_q8")?,
+                Cuda::kernel(&module, "moe_expert_ffn_gemv_q6k")?,
+                Cuda::kernel(&module, "moe_expert_ffn_gemv_q8")?,
             ],
             expert_down_gemv: [
-                module.load_function("moe_expert_down_gemv_q6k")?,
-                module.load_function("moe_expert_down_gemv_q8")?,
+                Cuda::kernel(&module, "moe_expert_down_gemv_q6k")?,
+                Cuda::kernel(&module, "moe_expert_down_gemv_q8")?,
             ],
             expert_ffn_flat: [
-                module.load_function("moe_expert_ffn_flat_q6k")?,
-                module.load_function("moe_expert_ffn_flat_q8")?,
+                Cuda::kernel(&module, "moe_expert_ffn_flat_q6k")?,
+                Cuda::kernel(&module, "moe_expert_ffn_flat_q8")?,
             ],
-            expert_ffn_flat_q6: module.load_function("moe_expert_ffn_flat_q6")?,
+            expert_ffn_flat_q6: Cuda::kernel(&module, "moe_expert_ffn_flat_q6")?,
             expert_down_flat: [
-                module.load_function("moe_expert_down_flat_q6k")?,
-                module.load_function("moe_expert_down_flat_q8")?,
+                Cuda::kernel(&module, "moe_expert_down_flat_q6k")?,
+                Cuda::kernel(&module, "moe_expert_down_flat_q8")?,
             ],
-            expert_ffn_mma: module.load_function(if narrow {
-                "moe_expert_ffn_mma_narrow"
-            } else {
-                "moe_expert_ffn_mma_fused_iq"
-            })?,
-            expert_ffn_mma_q8: module.load_function("moe_expert_ffn_mma_q8")?,
+            expert_ffn_mma: Cuda::kernel(
+                &module,
+                if narrow {
+                    "moe_expert_ffn_mma_narrow"
+                } else {
+                    "moe_expert_ffn_mma_fused_iq"
+                },
+            )?,
+            expert_ffn_mma_q8: Cuda::kernel(&module, "moe_expert_ffn_mma_q8")?,
             // Compiled eagerly so a device that cannot reach the integer
             // tensor cores fails here, at construction, rather than mid-pass.
             // A failure is not fatal: the fp32 path stays available and the
             // launch below falls back to it.
             mma: MmaKernels::new(ctx).ok(),
             expert_down: [
-                module.load_function("moe_expert_down_q6k")?,
-                module.load_function("moe_expert_down_q8")?,
+                Cuda::kernel(&module, "moe_expert_down_q6k")?,
+                Cuda::kernel(&module, "moe_expert_down_q8")?,
             ],
-            expert_down_mma: module.load_function(if narrow {
-                "moe_expert_down_mma_narrow"
-            } else {
-                "moe_expert_down_mma"
-            })?,
-            reduce: rust.load_function("moe_reduce")?,
+            expert_down_mma: Cuda::kernel(
+                &module,
+                if narrow {
+                    "moe_expert_down_mma_narrow"
+                } else {
+                    "moe_expert_down_mma"
+                },
+            )?,
+            reduce: Cuda::kernel(&rust, "moe_reduce")?,
             shared_ffn: [
-                module.load_function("moe_shared_ffn_q6k")?,
-                module.load_function("moe_shared_ffn_q8")?,
+                Cuda::kernel(&module, "moe_shared_ffn_q6k")?,
+                Cuda::kernel(&module, "moe_shared_ffn_q8")?,
             ],
             shared_down: [
-                module.load_function("moe_shared_down_q6k")?,
-                module.load_function("moe_shared_down_q8")?,
+                Cuda::kernel(&module, "moe_shared_down_q6k")?,
+                Cuda::kernel(&module, "moe_shared_down_q8")?,
             ],
-            expert_ffn_community: module.load_function("moe_expert_ffn_community")?,
-            expert_down_community: module.load_function("moe_expert_down_community")?,
-            shared_ffn_community: module.load_function("moe_shared_ffn_community")?,
-            shared_down_community: module.load_function("moe_shared_down_community")?,
+            expert_ffn_community: Cuda::kernel(&module, "moe_expert_ffn_community")?,
+            expert_down_community: Cuda::kernel(&module, "moe_expert_down_community")?,
+            shared_ffn_community: Cuda::kernel(&module, "moe_shared_ffn_community")?,
+            shared_down_community: Cuda::kernel(&module, "moe_shared_down_community")?,
             shared_ffn_gemv: [
-                module.load_function("moe_shared_ffn_gemv_q6k")?,
-                module.load_function("moe_shared_ffn_gemv_q8")?,
+                Cuda::kernel(&module, "moe_shared_ffn_gemv_q6k")?,
+                Cuda::kernel(&module, "moe_shared_ffn_gemv_q8")?,
             ],
             shared_down_gemv: [
-                module.load_function("moe_shared_down_gemv_q6k")?,
-                module.load_function("moe_shared_down_gemv_q8")?,
+                Cuda::kernel(&module, "moe_shared_down_gemv_q6k")?,
+                Cuda::kernel(&module, "moe_shared_down_gemv_q8")?,
             ],
             shared_ffn_gemv_tiled: [
                 [
-                    module.load_function("moe_shared_ffn_gemv_t2_q6k")?,
-                    module.load_function("moe_shared_ffn_gemv_t2_q8")?,
+                    Cuda::kernel(&module, "moe_shared_ffn_gemv_t2_q6k")?,
+                    Cuda::kernel(&module, "moe_shared_ffn_gemv_t2_q8")?,
                 ],
                 [
-                    module.load_function("moe_shared_ffn_gemv_t3_q6k")?,
-                    module.load_function("moe_shared_ffn_gemv_t3_q8")?,
+                    Cuda::kernel(&module, "moe_shared_ffn_gemv_t3_q6k")?,
+                    Cuda::kernel(&module, "moe_shared_ffn_gemv_t3_q8")?,
                 ],
                 [
-                    module.load_function("moe_shared_ffn_gemv_t4_q6k")?,
-                    module.load_function("moe_shared_ffn_gemv_t4_q8")?,
+                    Cuda::kernel(&module, "moe_shared_ffn_gemv_t4_q6k")?,
+                    Cuda::kernel(&module, "moe_shared_ffn_gemv_t4_q8")?,
                 ],
                 [
-                    module.load_function("moe_shared_ffn_gemv_t8_q6k")?,
-                    module.load_function("moe_shared_ffn_gemv_t8_q8")?,
+                    Cuda::kernel(&module, "moe_shared_ffn_gemv_t8_q6k")?,
+                    Cuda::kernel(&module, "moe_shared_ffn_gemv_t8_q8")?,
                 ],
                 [
-                    module.load_function("moe_shared_ffn_gemv_t16_q6k")?,
-                    module.load_function("moe_shared_ffn_gemv_t16_q8")?,
+                    Cuda::kernel(&module, "moe_shared_ffn_gemv_t16_q6k")?,
+                    Cuda::kernel(&module, "moe_shared_ffn_gemv_t16_q8")?,
                 ],
             ],
             shared_down_gemv_tiled: [
                 [
-                    module.load_function("moe_shared_down_gemv_t2_q6k")?,
-                    module.load_function("moe_shared_down_gemv_t2_q8")?,
+                    Cuda::kernel(&module, "moe_shared_down_gemv_t2_q6k")?,
+                    Cuda::kernel(&module, "moe_shared_down_gemv_t2_q8")?,
                 ],
                 [
-                    module.load_function("moe_shared_down_gemv_t3_q6k")?,
-                    module.load_function("moe_shared_down_gemv_t3_q8")?,
+                    Cuda::kernel(&module, "moe_shared_down_gemv_t3_q6k")?,
+                    Cuda::kernel(&module, "moe_shared_down_gemv_t3_q8")?,
                 ],
                 [
-                    module.load_function("moe_shared_down_gemv_t4_q6k")?,
-                    module.load_function("moe_shared_down_gemv_t4_q8")?,
+                    Cuda::kernel(&module, "moe_shared_down_gemv_t4_q6k")?,
+                    Cuda::kernel(&module, "moe_shared_down_gemv_t4_q8")?,
                 ],
                 [
-                    module.load_function("moe_shared_down_gemv_t8_q6k")?,
-                    module.load_function("moe_shared_down_gemv_t8_q8")?,
+                    Cuda::kernel(&module, "moe_shared_down_gemv_t8_q6k")?,
+                    Cuda::kernel(&module, "moe_shared_down_gemv_t8_q8")?,
                 ],
                 [
-                    module.load_function("moe_shared_down_gemv_t16_q6k")?,
-                    module.load_function("moe_shared_down_gemv_t16_q8")?,
+                    Cuda::kernel(&module, "moe_shared_down_gemv_t16_q6k")?,
+                    Cuda::kernel(&module, "moe_shared_down_gemv_t16_q8")?,
                 ],
             ],
             fused_ffn: [
                 [
                     [
-                        module.load_function("moe_fused_ffn_gemv_t1_q6k_q6k")?,
-                        module.load_function("moe_fused_ffn_gemv_t1_q6k_q8")?,
+                        Cuda::kernel(&module, "moe_fused_ffn_gemv_t1_q6k_q6k")?,
+                        Cuda::kernel(&module, "moe_fused_ffn_gemv_t1_q6k_q8")?,
                     ],
                     [
-                        module.load_function("moe_fused_ffn_gemv_t1_q8_q6k")?,
-                        module.load_function("moe_fused_ffn_gemv_t1_q8_q8")?,
-                    ],
-                ],
-                [
-                    [
-                        module.load_function("moe_fused_ffn_flat_t2_q6k_q6k")?,
-                        module.load_function("moe_fused_ffn_flat_t2_q6k_q8")?,
-                    ],
-                    [
-                        module.load_function("moe_fused_ffn_flat_t2_q8_q6k")?,
-                        module.load_function("moe_fused_ffn_flat_t2_q8_q8")?,
+                        Cuda::kernel(&module, "moe_fused_ffn_gemv_t1_q8_q6k")?,
+                        Cuda::kernel(&module, "moe_fused_ffn_gemv_t1_q8_q8")?,
                     ],
                 ],
                 [
                     [
-                        module.load_function("moe_fused_ffn_flat_t3_q6k_q6k")?,
-                        module.load_function("moe_fused_ffn_flat_t3_q6k_q8")?,
+                        Cuda::kernel(&module, "moe_fused_ffn_flat_t2_q6k_q6k")?,
+                        Cuda::kernel(&module, "moe_fused_ffn_flat_t2_q6k_q8")?,
                     ],
                     [
-                        module.load_function("moe_fused_ffn_flat_t3_q8_q6k")?,
-                        module.load_function("moe_fused_ffn_flat_t3_q8_q8")?,
+                        Cuda::kernel(&module, "moe_fused_ffn_flat_t2_q8_q6k")?,
+                        Cuda::kernel(&module, "moe_fused_ffn_flat_t2_q8_q8")?,
                     ],
                 ],
                 [
                     [
-                        module.load_function("moe_fused_ffn_flat_t4_q6k_q6k")?,
-                        module.load_function("moe_fused_ffn_flat_t4_q6k_q8")?,
+                        Cuda::kernel(&module, "moe_fused_ffn_flat_t3_q6k_q6k")?,
+                        Cuda::kernel(&module, "moe_fused_ffn_flat_t3_q6k_q8")?,
                     ],
                     [
-                        module.load_function("moe_fused_ffn_flat_t4_q8_q6k")?,
-                        module.load_function("moe_fused_ffn_flat_t4_q8_q8")?,
+                        Cuda::kernel(&module, "moe_fused_ffn_flat_t3_q8_q6k")?,
+                        Cuda::kernel(&module, "moe_fused_ffn_flat_t3_q8_q8")?,
+                    ],
+                ],
+                [
+                    [
+                        Cuda::kernel(&module, "moe_fused_ffn_flat_t4_q6k_q6k")?,
+                        Cuda::kernel(&module, "moe_fused_ffn_flat_t4_q6k_q8")?,
+                    ],
+                    [
+                        Cuda::kernel(&module, "moe_fused_ffn_flat_t4_q8_q6k")?,
+                        Cuda::kernel(&module, "moe_fused_ffn_flat_t4_q8_q8")?,
                     ],
                 ],
             ],
             fused_down: [
                 [
                     [
-                        module.load_function("moe_fused_down_gemv_t1_q6k_q6k")?,
-                        module.load_function("moe_fused_down_gemv_t1_q6k_q8")?,
+                        Cuda::kernel(&module, "moe_fused_down_gemv_t1_q6k_q6k")?,
+                        Cuda::kernel(&module, "moe_fused_down_gemv_t1_q6k_q8")?,
                     ],
                     [
-                        module.load_function("moe_fused_down_gemv_t1_q8_q6k")?,
-                        module.load_function("moe_fused_down_gemv_t1_q8_q8")?,
-                    ],
-                ],
-                [
-                    [
-                        module.load_function("moe_fused_down_flat_t2_q6k_q6k")?,
-                        module.load_function("moe_fused_down_flat_t2_q6k_q8")?,
-                    ],
-                    [
-                        module.load_function("moe_fused_down_flat_t2_q8_q6k")?,
-                        module.load_function("moe_fused_down_flat_t2_q8_q8")?,
+                        Cuda::kernel(&module, "moe_fused_down_gemv_t1_q8_q6k")?,
+                        Cuda::kernel(&module, "moe_fused_down_gemv_t1_q8_q8")?,
                     ],
                 ],
                 [
                     [
-                        module.load_function("moe_fused_down_flat_t3_q6k_q6k")?,
-                        module.load_function("moe_fused_down_flat_t3_q6k_q8")?,
+                        Cuda::kernel(&module, "moe_fused_down_flat_t2_q6k_q6k")?,
+                        Cuda::kernel(&module, "moe_fused_down_flat_t2_q6k_q8")?,
                     ],
                     [
-                        module.load_function("moe_fused_down_flat_t3_q8_q6k")?,
-                        module.load_function("moe_fused_down_flat_t3_q8_q8")?,
+                        Cuda::kernel(&module, "moe_fused_down_flat_t2_q8_q6k")?,
+                        Cuda::kernel(&module, "moe_fused_down_flat_t2_q8_q8")?,
                     ],
                 ],
                 [
                     [
-                        module.load_function("moe_fused_down_flat_t4_q6k_q6k")?,
-                        module.load_function("moe_fused_down_flat_t4_q6k_q8")?,
+                        Cuda::kernel(&module, "moe_fused_down_flat_t3_q6k_q6k")?,
+                        Cuda::kernel(&module, "moe_fused_down_flat_t3_q6k_q8")?,
                     ],
                     [
-                        module.load_function("moe_fused_down_flat_t4_q8_q6k")?,
-                        module.load_function("moe_fused_down_flat_t4_q8_q8")?,
+                        Cuda::kernel(&module, "moe_fused_down_flat_t3_q8_q6k")?,
+                        Cuda::kernel(&module, "moe_fused_down_flat_t3_q8_q8")?,
+                    ],
+                ],
+                [
+                    [
+                        Cuda::kernel(&module, "moe_fused_down_flat_t4_q6k_q6k")?,
+                        Cuda::kernel(&module, "moe_fused_down_flat_t4_q6k_q8")?,
+                    ],
+                    [
+                        Cuda::kernel(&module, "moe_fused_down_flat_t4_q8_q6k")?,
+                        Cuda::kernel(&module, "moe_fused_down_flat_t4_q8_q8")?,
                     ],
                 ],
             ],
-            swiglu: rust.load_function("moe_swiglu")?,
+            swiglu: Cuda::kernel(&rust, "moe_swiglu")?,
             geometry,
             mma_m,
             fused_iq,
@@ -4750,27 +4755,35 @@ impl MoeKernels {
         let staged = |n: usize| if mma { n } else { 0 };
         Ok(MoeBuffers {
             scope,
-            topk_ids: stream.alloc_zeros::<i32>(routed(g.max_flat_pairs()))?,
-            topk_weights: stream.alloc_zeros::<f32>(routed(g.max_flat_pairs()))?,
-            sorted_token_ids: stream.alloc_zeros::<i32>(routed(g.sorted_capacity()))?,
-            expert_ids: stream.alloc_zeros::<i32>(routed(g.expert_block_capacity()))?,
-            bucket_live: stream.alloc_zeros::<i32>(routed(g.expert_block_capacity()))?,
-            expert_counts: stream.alloc_zeros::<i32>(routed(g.num_experts))?,
-            num_tokens_post_pad: stream.alloc_zeros::<i32>(routed(1))?,
-            valid_tokens: stream.alloc_zeros::<i32>(1)?,
+            topk_ids: Cuda::alloc_zeros::<i32>(stream, routed(g.max_flat_pairs()))?,
+            topk_weights: Cuda::alloc_zeros::<f32>(stream, routed(g.max_flat_pairs()))?,
+            sorted_token_ids: Cuda::alloc_zeros::<i32>(stream, routed(g.sorted_capacity()))?,
+            expert_ids: Cuda::alloc_zeros::<i32>(stream, routed(g.expert_block_capacity()))?,
+            bucket_live: Cuda::alloc_zeros::<i32>(stream, routed(g.expert_block_capacity()))?,
+            expert_counts: Cuda::alloc_zeros::<i32>(stream, routed(g.num_experts))?,
+            num_tokens_post_pad: Cuda::alloc_zeros::<i32>(stream, routed(1))?,
+            valid_tokens: Cuda::alloc_zeros::<i32>(stream, 1)?,
             valid_published: 0,
-            inter: stream.alloc_zeros::<f32>(routed(g.sorted_capacity() * g.intermediate))?,
-            partial: stream.alloc_zeros::<f32>(routed(g.max_flat_pairs() * g.hidden))?,
-            shared_inter: stream.alloc_zeros::<f32>(g.max_tokens * g.intermediate)?,
-            xq: stream.alloc_zeros::<i8>(staged(g.max_tokens * g.hidden))?,
-            xq_scales: stream.alloc_zeros::<f32>(staged(g.max_tokens * g.hidden / 32))?,
-            iq: stream.alloc_zeros::<i8>(routed(g.sorted_capacity() * g.intermediate))?,
-            iq_scales: stream
-                .alloc_zeros::<f32>(routed(g.sorted_capacity() * g.intermediate / 32))?,
-            shared_gate_out: stream.alloc_zeros::<f32>(staged(g.max_tokens * g.intermediate))?,
-            shared_swiglu: stream.alloc_zeros::<f32>(staged(g.max_tokens * g.intermediate))?,
-            siq: stream.alloc_zeros::<i8>(staged(g.max_tokens * g.intermediate))?,
-            siq_scales: stream.alloc_zeros::<f32>(staged(g.max_tokens * g.intermediate / 32))?,
+            inter: Cuda::alloc_zeros::<f32>(stream, routed(g.sorted_capacity() * g.intermediate))?,
+            partial: Cuda::alloc_zeros::<f32>(stream, routed(g.max_flat_pairs() * g.hidden))?,
+            shared_inter: Cuda::alloc_zeros::<f32>(stream, g.max_tokens * g.intermediate)?,
+            xq: Cuda::alloc_zeros::<i8>(stream, staged(g.max_tokens * g.hidden))?,
+            xq_scales: Cuda::alloc_zeros::<f32>(stream, staged(g.max_tokens * g.hidden / 32))?,
+            iq: Cuda::alloc_zeros::<i8>(stream, routed(g.sorted_capacity() * g.intermediate))?,
+            iq_scales: Cuda::alloc_zeros::<f32>(
+                stream,
+                routed(g.sorted_capacity() * g.intermediate / 32),
+            )?,
+            shared_gate_out: Cuda::alloc_zeros::<f32>(
+                stream,
+                staged(g.max_tokens * g.intermediate),
+            )?,
+            shared_swiglu: Cuda::alloc_zeros::<f32>(stream, staged(g.max_tokens * g.intermediate))?,
+            siq: Cuda::alloc_zeros::<i8>(stream, staged(g.max_tokens * g.intermediate))?,
+            siq_scales: Cuda::alloc_zeros::<f32>(
+                stream,
+                staged(g.max_tokens * g.intermediate / 32),
+            )?,
         })
     }
 
@@ -4866,7 +4879,7 @@ impl MoeKernels {
         if buffers.valid_published == tokens as i32 {
             return Ok(());
         }
-        stream.memcpy_htod(&[tokens as i32], &mut buffers.valid_tokens)?;
+        Cuda::copy_from_host(stream, &[tokens as i32], &mut buffers.valid_tokens, 0)?;
         buffers.valid_published = tokens as i32;
         Ok(())
     }
@@ -4911,12 +4924,12 @@ impl MoeKernels {
             + (THREADS as usize + g.num_experts + 1 + THREADS as usize / 32) * size_of::<i32>())
             as u32;
 
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: (1, 1, 1),
             block_dim: (THREADS, 1, 1),
             shared_mem_bytes: shared,
         };
-        let mut builder = stream.launch_builder(&self.route_dispatch_t1);
+        let mut builder = Cuda::launch(stream, &self.route_dispatch_t1);
         builder
             .arg(logits)
             .arg(&buffers.valid_tokens)
@@ -4967,12 +4980,12 @@ impl MoeKernels {
         let shared = ((g.num_experts + THREADS as usize) * size_of::<f32>()
             + THREADS as usize * size_of::<i32>()) as u32;
 
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: (g.max_tokens as u32, 1, 1),
             block_dim: (THREADS, 1, 1),
             shared_mem_bytes: shared,
         };
-        let mut builder = stream.launch_builder(&self.route);
+        let mut builder = Cuda::launch(stream, &self.route);
         builder
             .arg(logits)
             .arg(&buffers.valid_tokens)
@@ -5017,14 +5030,14 @@ impl MoeKernels {
         // One token is eight flat pairs, and one block can place them all —
         // see `moe_dispatch_t1`.
         if g.max_tokens == 1 {
-            let cfg = LaunchConfig {
+            let cfg = LaunchDims {
                 grid_dim: (1, 1, 1),
                 block_dim: (THREADS, 1, 1),
                 // cumsum + one scan total per warp.
                 shared_mem_bytes: ((g.num_experts + 1 + THREADS as usize / 32) * size_of::<i32>())
                     as u32,
             };
-            let mut builder = stream.launch_builder(&self.dispatch_t1);
+            let mut builder = Cuda::launch(stream, &self.dispatch_t1);
             builder
                 .arg(&buffers.topk_ids)
                 .arg(&buffers.valid_tokens)
@@ -5044,12 +5057,12 @@ impl MoeKernels {
             return Ok(());
         }
 
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: (g.num_experts as u32, 1, 1),
             block_dim: (THREADS, 1, 1),
             shared_mem_bytes: (THREADS as usize * size_of::<i32>()) as u32,
         };
-        let mut builder = stream.launch_builder(&self.align_count);
+        let mut builder = Cuda::launch(stream, &self.align_count);
         builder
             .arg(&buffers.topk_ids)
             .arg(&buffers.valid_tokens)
@@ -5066,12 +5079,12 @@ impl MoeKernels {
         unsafe { builder.launch(cfg) }?;
 
         let scatter_shared = ((g.num_experts + 1 + THREADS as usize) * size_of::<i32>()) as u32;
-        let scatter_cfg = LaunchConfig {
+        let scatter_cfg = LaunchDims {
             grid_dim: (g.num_experts as u32, 1, 1),
             block_dim: (THREADS, 1, 1),
             shared_mem_bytes: scatter_shared,
         };
-        let mut builder = stream.launch_builder(&self.align);
+        let mut builder = Cuda::launch(stream, &self.align);
         builder
             .arg(&buffers.topk_ids)
             .arg(&buffers.valid_tokens)
@@ -5179,7 +5192,7 @@ impl MoeKernels {
             && (g.max_tokens <= MOE_NARROW_DECODE_MAX || self.exact_regime);
 
         if ffn_community {
-            let cfg = LaunchConfig {
+            let cfg = LaunchDims {
                 grid_dim: (
                     (g.intermediate as u32).div_ceil(TILE_ROWS),
                     g.expert_block_capacity() as u32,
@@ -5190,7 +5203,7 @@ impl MoeKernels {
             };
             let gate_code = gate.quant.code();
             let up_code = up.quant.code();
-            let mut builder = stream.launch_builder(&self.expert_ffn_community);
+            let mut builder = Cuda::launch(stream, &self.expert_ffn_community);
             builder
                 .arg(gate.bytes)
                 .arg(&gate_code)
@@ -5211,7 +5224,7 @@ impl MoeKernels {
             // `expert_block_capacity * block_size * intermediate` floats.
             unsafe { builder.launch(cfg) }?;
         } else if gemv {
-            let cfg = LaunchConfig {
+            let cfg = LaunchDims {
                 grid_dim: (
                     (g.intermediate as u32).div_ceil(TILE_ROWS),
                     g.expert_block_capacity() as u32,
@@ -5220,7 +5233,7 @@ impl MoeKernels {
                 block_dim: (GEMM_THREADS, 1, 1),
                 shared_mem_bytes: 0,
             };
-            let mut builder = stream.launch_builder(&self.expert_ffn_gemv[ffn_idx]);
+            let mut builder = Cuda::launch(stream, &self.expert_ffn_gemv[ffn_idx]);
             builder
                 .arg(gate.bytes)
                 .arg(up.bytes)
@@ -5252,7 +5265,7 @@ impl MoeKernels {
             .map_err(MoeError::Mma)?;
 
             let q8 = mma_quant == Some(ExpertQuant::Q8_0);
-            let cfg = LaunchConfig {
+            let cfg = LaunchDims {
                 grid_dim: (
                     (g.intermediate as u32).div_ceil(MMA_ROWS),
                     g.expert_block_capacity() as u32,
@@ -5270,7 +5283,7 @@ impl MoeKernels {
             } else {
                 &self.expert_ffn_mma
             };
-            let mut builder = stream.launch_builder(f);
+            let mut builder = Cuda::launch(stream, f);
             builder
                 .arg(gate.bytes)
                 .arg(up.bytes)
@@ -5297,7 +5310,7 @@ impl MoeKernels {
             // 32 and indexed by `row * (hidden/32) + k/32`.
             unsafe { builder.launch(cfg) }?;
         } else {
-            let ffn_cfg = LaunchConfig {
+            let ffn_cfg = LaunchDims {
                 grid_dim: (
                     (g.intermediate as u32).div_ceil(TILE_ROWS),
                     g.expert_block_capacity() as u32,
@@ -5309,7 +5322,7 @@ impl MoeKernels {
             // `narrow` takes the direct routed-pair kernel: one block per
             // live `(token, k)` pair, read straight out of `topk_ids`.
             if narrow {
-                let direct_cfg = LaunchConfig {
+                let direct_cfg = LaunchDims {
                     grid_dim: (
                         (g.intermediate as u32).div_ceil(TILE_ROWS),
                         g.max_flat_pairs() as u32,
@@ -5324,7 +5337,7 @@ impl MoeKernels {
                 } else {
                     &self.expert_ffn_flat[ffn_idx]
                 };
-                let mut direct_builder = stream.launch_builder(direct);
+                let mut direct_builder = Cuda::launch(stream, direct);
                 // Neither entry point takes a format: both are specialized.
                 // The `q6` split exists because the two have different
                 // bodies, not different signatures.
@@ -5342,7 +5355,7 @@ impl MoeKernels {
                 // device scalar gates it to the live prefix.
                 unsafe { direct_builder.launch(direct_cfg) }?;
             } else {
-                let mut builder = stream.launch_builder(&self.expert_ffn[ffn_idx]);
+                let mut builder = Cuda::launch(stream, &self.expert_ffn[ffn_idx]);
                 builder
                     .arg(gate.bytes)
                     .arg(up.bytes)
@@ -5373,14 +5386,14 @@ impl MoeKernels {
         // the defensive clear: a dispatch bug there could drop a slot and
         // otherwise surface a plausible contribution from the previous step.
         if !narrow {
-            stream.memset_zeros(&mut buffers.partial)?;
+            Cuda::zero(stream, &mut buffers.partial)?;
         }
 
         // `&& !down_community` because the community branch below owns the
         // down projection at every width. Without it a one-token community
         // pass launches this *and* that one, and the second write wins.
         if gemv && !down_community {
-            let cfg = LaunchConfig {
+            let cfg = LaunchDims {
                 grid_dim: (
                     (g.hidden as u32).div_ceil(TILE_ROWS),
                     g.expert_block_capacity() as u32,
@@ -5389,7 +5402,7 @@ impl MoeKernels {
                 block_dim: (GEMM_THREADS, 1, 1),
                 shared_mem_bytes: 0,
             };
-            let mut builder = stream.launch_builder(&self.expert_down_gemv[down_idx]);
+            let mut builder = Cuda::launch(stream, &self.expert_down_gemv[down_idx]);
             builder
                 .arg(down.bytes)
                 .arg(&buffers.inter)
@@ -5417,7 +5430,7 @@ impl MoeKernels {
             && !self.exact_regime;
 
         if down_community {
-            let cfg = LaunchConfig {
+            let cfg = LaunchDims {
                 grid_dim: (
                     (g.hidden as u32).div_ceil(TILE_ROWS),
                     g.expert_block_capacity() as u32,
@@ -5427,7 +5440,7 @@ impl MoeKernels {
                 shared_mem_bytes: 0,
             };
             let down_code = down.quant.code();
-            let mut builder = stream.launch_builder(&self.expert_down_community);
+            let mut builder = Cuda::launch(stream, &self.expert_down_community);
             builder
                 .arg(down.bytes)
                 .arg(&down_code)
@@ -5465,7 +5478,7 @@ impl MoeKernels {
                 .map_err(MoeError::Mma)?;
             }
 
-            let cfg = LaunchConfig {
+            let cfg = LaunchDims {
                 grid_dim: (
                     (g.hidden as u32).div_ceil(MMA_ROWS),
                     g.expert_block_capacity() as u32,
@@ -5474,7 +5487,7 @@ impl MoeKernels {
                 block_dim: (MMA_WARPS * 32, 1, 1),
                 shared_mem_bytes: mma_down_shared_bytes(self.mma_m),
             };
-            let mut builder = stream.launch_builder(&self.expert_down_mma);
+            let mut builder = Cuda::launch(stream, &self.expert_down_mma);
             builder
                 .arg(down.bytes)
                 .arg(&buffers.iq)
@@ -5494,7 +5507,7 @@ impl MoeKernels {
             // construction of the dispatch tables.
             unsafe { builder.launch(cfg) }?;
         } else {
-            let down_cfg = LaunchConfig {
+            let down_cfg = LaunchDims {
                 grid_dim: (
                     (g.hidden as u32).div_ceil(TILE_ROWS),
                     g.expert_block_capacity() as u32,
@@ -5507,7 +5520,7 @@ impl MoeKernels {
             // `use_mma`, so `narrow` is also the correct down-path choice:
             // at N<=4 neither MMA condition can be true.
             if narrow {
-                let direct_cfg = LaunchConfig {
+                let direct_cfg = LaunchDims {
                     grid_dim: (
                         (g.hidden as u32).div_ceil(TILE_ROWS),
                         g.max_flat_pairs() as u32,
@@ -5516,7 +5529,7 @@ impl MoeKernels {
                     block_dim: (GEMM_THREADS, 1, 1),
                     shared_mem_bytes: 0,
                 };
-                let mut direct_builder = stream.launch_builder(&self.expert_down_flat[down_idx]);
+                let mut direct_builder = Cuda::launch(stream, &self.expert_down_flat[down_idx]);
                 direct_builder
                     .arg(down.bytes)
                     .arg(&buffers.inter)
@@ -5530,7 +5543,7 @@ impl MoeKernels {
                 // SAFETY: each block reads and writes one routed pair.
                 unsafe { direct_builder.launch(direct_cfg) }?;
             } else {
-                let mut builder = stream.launch_builder(&self.expert_down[down_idx]);
+                let mut builder = Cuda::launch(stream, &self.expert_down[down_idx]);
                 builder
                     .arg(down.bytes)
                     .arg(&buffers.inter)
@@ -5631,7 +5644,7 @@ impl MoeKernels {
         // defensive clear of `partial` (see the comment there); the flat
         // path overwrites every live row and does not.
         if gemv {
-            stream.memset_zeros(&mut buffers.partial)?;
+            Cuda::zero(stream, &mut buffers.partial)?;
         }
 
         // Gate/up: the routed grid, then the shared rows two per block --
@@ -5639,14 +5652,14 @@ impl MoeKernels {
         // the one token tile the width admits (`TT == max_tokens`).
         let grid_x = (g.intermediate as u32).div_ceil(TILE_ROWS);
         let rows_y = (g.intermediate as u32).div_ceil(2 * grid_x);
-        let ffn_cfg = LaunchConfig {
+        let ffn_cfg = LaunchDims {
             grid_dim: (grid_x, routed_y + rows_y, 1),
             block_dim: (GEMM_THREADS, 1, 1),
             shared_mem_bytes: 0,
         };
         let routed_y_i32 = routed_y as i32;
         let rows_y_i32 = rows_y as i32;
-        let mut builder = stream.launch_builder(ffn_fn);
+        let mut builder = Cuda::launch(stream, ffn_fn);
         builder.arg(gate.bytes).arg(up.bytes).arg(hidden_states);
         if gemv {
             builder
@@ -5681,12 +5694,12 @@ impl MoeKernels {
         unsafe { builder.launch(ffn_cfg) }?;
 
         // Down: one shared row per warp, one y-slice covers `hidden`.
-        let down_cfg = LaunchConfig {
+        let down_cfg = LaunchDims {
             grid_dim: ((g.hidden as u32).div_ceil(TILE_ROWS), routed_y + 1, 1),
             block_dim: (GEMM_THREADS, 1, 1),
             shared_mem_bytes: 0,
         };
-        let mut builder = stream.launch_builder(down_fn);
+        let mut builder = Cuda::launch(stream, down_fn);
         builder
             .arg(down.bytes)
             .arg(&buffers.inter)
@@ -5741,12 +5754,12 @@ impl MoeKernels {
         let g = self.geometry;
         let top_k = g.experts_per_token as i32;
         let hidden = g.hidden as i32;
-        let reduce_cfg = LaunchConfig {
+        let reduce_cfg = LaunchDims {
             grid_dim: (g.max_tokens as u32, (g.hidden as u32).div_ceil(THREADS), 1),
             block_dim: (THREADS, 1, 1),
             shared_mem_bytes: 0,
         };
-        let mut builder = stream.launch_builder(&self.reduce);
+        let mut builder = Cuda::launch(stream, &self.reduce);
         builder
             .arg(&buffers.partial)
             .arg(&buffers.valid_tokens)
@@ -5819,12 +5832,12 @@ impl MoeKernels {
 
         let elems = g.max_tokens * g.intermediate;
         let n = elems as i64;
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: ((elems as u32).div_ceil(THREADS), 1, 1),
             block_dim: (THREADS, 1, 1),
             shared_mem_bytes: 0,
         };
-        let mut builder = stream.launch_builder(&self.swiglu);
+        let mut builder = Cuda::launch(stream, &self.swiglu);
         builder
             .arg(&buffers.shared_gate_out)
             .arg(&buffers.shared_inter)
@@ -5918,12 +5931,12 @@ impl MoeKernels {
             let gate_code = gate.quant.code();
             let up_code = up.quant.code();
             let down_code = down.quant.code();
-            let ffn_cfg = LaunchConfig {
+            let ffn_cfg = LaunchDims {
                 grid_dim: ((g.intermediate as u32).div_ceil(TILE_ROWS), token_tiles, 1),
                 block_dim: (GEMM_THREADS, 1, 1),
                 shared_mem_bytes: 0,
             };
-            let mut builder = stream.launch_builder(&self.shared_ffn_community);
+            let mut builder = Cuda::launch(stream, &self.shared_ffn_community);
             builder
                 .arg(gate.bytes)
                 .arg(&gate_code)
@@ -5939,12 +5952,12 @@ impl MoeKernels {
             // on the device `valid_tokens`.
             unsafe { builder.launch(ffn_cfg) }?;
 
-            let down_cfg = LaunchConfig {
+            let down_cfg = LaunchDims {
                 grid_dim: ((g.hidden as u32).div_ceil(TILE_ROWS), token_tiles, 1),
                 block_dim: (GEMM_THREADS, 1, 1),
                 shared_mem_bytes: 0,
             };
-            let mut builder = stream.launch_builder(&self.shared_down_community);
+            let mut builder = Cuda::launch(stream, &self.shared_down_community);
             builder
                 .arg(down.bytes)
                 .arg(&down_code)
@@ -5979,12 +5992,12 @@ impl MoeKernels {
             // One block per output row, its warps splitting the contraction.
             // See `moe_shared_ffn_gemv` for why the row-per-warp shape was
             // the wrong one at this geometry.
-            let ffn_cfg = LaunchConfig {
+            let ffn_cfg = LaunchDims {
                 grid_dim: (g.intermediate as u32, 1, 1),
                 block_dim: (SHARED_WARPS * 32, 1, 1),
                 shared_mem_bytes: 0,
             };
-            let mut builder = stream.launch_builder(&self.shared_ffn_gemv[ffn_idx]);
+            let mut builder = Cuda::launch(stream, &self.shared_ffn_gemv[ffn_idx]);
             builder
                 .arg(gate.bytes)
                 .arg(up.bytes)
@@ -5998,12 +6011,12 @@ impl MoeKernels {
             // element-count checks above.
             unsafe { builder.launch(ffn_cfg) }?;
 
-            let down_cfg = LaunchConfig {
+            let down_cfg = LaunchDims {
                 grid_dim: ((g.hidden as u32).div_ceil(TILE_ROWS), 1, 1),
                 block_dim: (GEMM_THREADS, 1, 1),
                 shared_mem_bytes: 0,
             };
-            let mut builder = stream.launch_builder(&self.shared_down_gemv[down_idx]);
+            let mut builder = Cuda::launch(stream, &self.shared_down_gemv[down_idx]);
             builder
                 .arg(down.bytes)
                 .arg(&buffers.shared_inter)
@@ -6019,12 +6032,12 @@ impl MoeKernels {
         if use_gemv {
             let (slot, tile) = shared_gemv_tile_for(g.max_tokens);
             let gemv_tiles = (g.max_tokens as u32).div_ceil(tile);
-            let ffn_cfg = LaunchConfig {
+            let ffn_cfg = LaunchDims {
                 grid_dim: (g.intermediate as u32, gemv_tiles, 1),
                 block_dim: (SHARED_WARPS * 32, 1, 1),
                 shared_mem_bytes: 0,
             };
-            let mut builder = stream.launch_builder(&self.shared_ffn_gemv_tiled[slot][ffn_idx]);
+            let mut builder = Cuda::launch(stream, &self.shared_ffn_gemv_tiled[slot][ffn_idx]);
             builder
                 .arg(gate.bytes)
                 .arg(up.bytes)
@@ -6040,12 +6053,12 @@ impl MoeKernels {
             // past `nvalid`.
             unsafe { builder.launch(ffn_cfg) }?;
 
-            let down_cfg = LaunchConfig {
+            let down_cfg = LaunchDims {
                 grid_dim: ((g.hidden as u32).div_ceil(TILE_ROWS), gemv_tiles, 1),
                 block_dim: (GEMM_THREADS, 1, 1),
                 shared_mem_bytes: 0,
             };
-            let mut builder = stream.launch_builder(&self.shared_down_gemv_tiled[slot][down_idx]);
+            let mut builder = Cuda::launch(stream, &self.shared_down_gemv_tiled[slot][down_idx]);
             builder
                 .arg(down.bytes)
                 .arg(&buffers.shared_inter)
@@ -6060,12 +6073,12 @@ impl MoeKernels {
 
         let shared = tile_shared_bytes();
         let token_tiles = (g.max_tokens as u32).div_ceil(TILE_M as u32);
-        let ffn_cfg = LaunchConfig {
+        let ffn_cfg = LaunchDims {
             grid_dim: ((g.intermediate as u32).div_ceil(TILE_ROWS), token_tiles, 1),
             block_dim: (GEMM_THREADS, 1, 1),
             shared_mem_bytes: shared,
         };
-        let mut builder = stream.launch_builder(&self.shared_ffn[ffn_idx]);
+        let mut builder = Cuda::launch(stream, &self.shared_ffn[ffn_idx]);
         builder
             .arg(gate.bytes)
             .arg(up.bytes)
@@ -6079,12 +6092,12 @@ impl MoeKernels {
         // the device `valid_tokens`.
         unsafe { builder.launch(ffn_cfg) }?;
 
-        let down_cfg = LaunchConfig {
+        let down_cfg = LaunchDims {
             grid_dim: ((g.hidden as u32).div_ceil(TILE_ROWS), token_tiles, 1),
             block_dim: (GEMM_THREADS, 1, 1),
             shared_mem_bytes: shared,
         };
-        let mut builder = stream.launch_builder(&self.shared_down[down_idx]);
+        let mut builder = Cuda::launch(stream, &self.shared_down[down_idx]);
         builder
             .arg(down.bytes)
             .arg(&buffers.shared_inter)

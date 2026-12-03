@@ -50,6 +50,8 @@
 #[path = "golden.rs"]
 mod golden;
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -112,7 +114,7 @@ fn device() -> Option<Arc<CudaContext>> {
         println!("SKIPPED: no CUDA driver present");
         return None;
     }
-    let ctx = match CudaContext::new(0) {
+    let ctx = match Cuda::open(0) {
         Ok(c) => c,
         Err(e) => {
             println!("SKIPPED: could not create a context on device 0: {e}");
@@ -148,8 +150,8 @@ fn setup() -> Option<(Arc<CudaContext>, GgufFile)> {
 }
 
 fn dtoh(stream: &Arc<CudaStream>, buf: &CudaSlice<f32>) -> Vec<f32> {
-    let v = stream.clone_dtoh(buf).expect("device read-back");
-    stream.synchronize().expect("sync");
+    let v = Cuda::download(stream, buf).expect("device read-back");
+    Cuda::synchronize(stream).expect("sync");
     v
 }
 
@@ -192,7 +194,7 @@ fn decoding_one_token_at_a_time_agrees_with_prefilling_the_whole_prompt() {
         return;
     };
     let config = ModelConfig::qwen3_6_35b_a3b();
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let prompt = golden::GOLDEN_TOKENS;
     let tokens = prompt.len();
     assert!(SPLIT < tokens && SPLIT > 0);
@@ -306,7 +308,7 @@ fn decoding_one_token_at_a_time_agrees_with_prefilling_the_whole_prompt() {
         step.run(&stream, &mut state, std::slice::from_ref(id), |_, _| {})
             .expect("decode step runs");
     }
-    stream.synchronize().expect("sync");
+    Cuda::synchronize(&stream).expect("sync");
     let decode_wall = decode_started.elapsed();
     assert_eq!(state.position(), tokens);
     let many_steps = dtoh(&stream, step.logits());
@@ -432,7 +434,7 @@ fn prefilling_in_chunks_agrees_with_prefilling_in_one_pass() {
         return;
     };
     let config = ModelConfig::qwen3_6_35b_a3b();
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     assert!(CHUNKED_TOKENS.is_multiple_of(CHUNKED_CHUNK));
     assert!(
         CHUNKED_TOKENS > config.gdn.chunk_len as usize,

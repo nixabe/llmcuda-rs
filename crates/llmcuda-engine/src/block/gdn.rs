@@ -83,14 +83,12 @@
 //! recurrent state and the convolution cache live in [`GdnState`] and are never
 //! reallocated.
 
+use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
+use llmcuda_cuda::Cuda;
 use std::sync::Arc;
 
-use cudarc::driver::{
-    CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr, DriverError, LaunchConfig,
-    PushKernelArg,
-};
+use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError};
 
-use llmcuda_cuda::kernels::compile;
 use llmcuda_cuda::kernels::gdn::{GdnError, GdnKernels, GdnScratch};
 use llmcuda_cuda::kernels::gdn_chunked::{GdnChunkedError, GdnChunkedKernels, GdnChunkedScratch};
 use llmcuda_cuda::kernels::layer_ops::{LayerOpsError, LayerOpsKernels};
@@ -1670,7 +1668,7 @@ impl GdnLayerWeights {
         // never succeed and that no shipped file reaches.
         let bytes_of = |role: Role| -> Result<CudaSlice<u8>, GdnBlockError> {
             let (bytes, _) = raw(role)?;
-            Ok(stream.clone_htod(bytes)?)
+            Ok(Cuda::upload(stream, bytes)?)
         };
 
         // A projection weight in any format `gdn_proj_*` reads, with the tag.
@@ -1681,7 +1679,7 @@ impl GdnLayerWeights {
                 found: ty,
                 expected: GgmlType::Q8_0,
             })?;
-            Ok((stream.clone_htod(bytes)?, fmt))
+            Ok((Cuda::upload(stream, bytes)?, fmt))
         };
 
         let floats = |role: Role| -> Result<CudaSlice<f32>, GdnBlockError> {
@@ -1700,7 +1698,7 @@ impl GdnLayerWeights {
                 .copied()
                 .map(f32::from_le_bytes)
                 .collect();
-            Ok(stream.clone_htod(&values)?)
+            Ok(Cuda::upload(stream, &values)?)
         };
 
         // The per-head gate projections, in whichever format the file has.
@@ -1962,23 +1960,23 @@ impl Scratch {
         let key = tokens * g.key_dim();
         Ok(Self {
             tokens,
-            normed: stream.alloc_zeros::<f32>(hidden)?,
-            qkv: stream.alloc_zeros::<f32>(conv)?,
-            conv_raw: stream.alloc_zeros::<f32>(conv)?,
-            conv_silu: stream.alloc_zeros::<f32>(conv)?,
-            q: stream.alloc_zeros::<f32>(key)?,
-            k: stream.alloc_zeros::<f32>(key)?,
-            v: stream.alloc_zeros::<f32>(value)?,
-            z: stream.alloc_zeros::<f32>(value)?,
-            alpha: stream.alloc_zeros::<f32>(heads)?,
-            beta_raw: stream.alloc_zeros::<f32>(heads)?,
-            a_softplus: stream.alloc_zeros::<f32>(heads)?,
-            log_decay: stream.alloc_zeros::<f32>(heads)?,
-            beta: stream.alloc_zeros::<f32>(heads)?,
-            core: stream.alloc_zeros::<f32>(value)?,
-            core_norm: stream.alloc_zeros::<f32>(value)?,
-            final_output: stream.alloc_zeros::<f32>(value)?,
-            projected: stream.alloc_zeros::<f32>(hidden)?,
+            normed: Cuda::alloc_zeros::<f32>(stream, hidden)?,
+            qkv: Cuda::alloc_zeros::<f32>(stream, conv)?,
+            conv_raw: Cuda::alloc_zeros::<f32>(stream, conv)?,
+            conv_silu: Cuda::alloc_zeros::<f32>(stream, conv)?,
+            q: Cuda::alloc_zeros::<f32>(stream, key)?,
+            k: Cuda::alloc_zeros::<f32>(stream, key)?,
+            v: Cuda::alloc_zeros::<f32>(stream, value)?,
+            z: Cuda::alloc_zeros::<f32>(stream, value)?,
+            alpha: Cuda::alloc_zeros::<f32>(stream, heads)?,
+            beta_raw: Cuda::alloc_zeros::<f32>(stream, heads)?,
+            a_softplus: Cuda::alloc_zeros::<f32>(stream, heads)?,
+            log_decay: Cuda::alloc_zeros::<f32>(stream, heads)?,
+            beta: Cuda::alloc_zeros::<f32>(stream, heads)?,
+            core: Cuda::alloc_zeros::<f32>(stream, value)?,
+            core_norm: Cuda::alloc_zeros::<f32>(stream, value)?,
+            final_output: Cuda::alloc_zeros::<f32>(stream, value)?,
+            projected: Cuda::alloc_zeros::<f32>(stream, hidden)?,
         })
     }
 
@@ -2125,13 +2123,13 @@ impl GdnBlock {
         check_len("norm gates softplus", n, s.a_softplus.len())?;
         check_len("norm gates log decay", n, s.log_decay.len())?;
         check_len("norm gates beta", n, s.beta.len())?;
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: (g.value_heads as u32, tokens as u32, 1),
             block_dim: (256, 1, 1),
             shared_mem_bytes: ((g.hidden + 32) * size_of::<f32>()) as u32,
         };
         let (k, h, t) = (g.hidden as i32, g.value_heads as i32, tokens as i32);
-        let mut builder = stream.launch_builder(&self.norm_alpha_beta_gates);
+        let mut builder = Cuda::launch(stream, &self.norm_alpha_beta_gates);
         builder
             .arg(wa)
             .arg(wb)
@@ -2162,7 +2160,7 @@ impl GdnBlock {
     /// `qk_head = h % qk_heads` themselves over a narrow q and k. See the
     /// module docs.
     pub fn new(ctx: &Arc<CudaContext>, geometry: GdnGeometry) -> Result<Self, GdnBlockError> {
-        let stream = ctx.default_stream();
+        let stream = Cuda::default_stream(ctx);
 
         let layer_ops = LayerOpsKernels::new(ctx)?;
         let recurrent = GdnKernels::new(
@@ -2182,11 +2180,9 @@ impl GdnBlock {
         let recurrent_scratch = recurrent.scratch(&stream)?;
         let chunked_scratch = chunked.scratch(&stream, geometry.max_tokens)?;
 
-        let ptx = compile(GDN_BLOCK_SRC, "gdn_block").map_err(GdnBlockError::Compile)?;
-        let module = ctx.load_module(ptx)?;
-        let rust = ctx.load_module(cudarc::nvrtc::Ptx::from_src(
-            llmcuda_cuda::kernels::RUST_KERNELS_PTX,
-        ))?;
+        let ptx = Cuda::compile(ctx, GDN_BLOCK_SRC, "gdn_block").map_err(GdnBlockError::Compile)?;
+        let module = Cuda::load(ctx, &ptx)?;
+        let rust = llmcuda_cuda::kernels::load_rust_kernels(ctx)?;
 
         Ok(Self {
             layer_ops,
@@ -2196,59 +2192,59 @@ impl GdnBlock {
             fused_tail: env_enabled("LLMCUDA_GDN_TAIL"),
             recurrent_scratch,
             chunked_scratch,
-            proj_q8_0: module.load_function("gdn_proj_q8_0")?,
+            proj_q8_0: Cuda::kernel(&module, "gdn_proj_q8_0")?,
             proj_tiled: [
-                module.load_function("gdn_proj_q8_0_t2")?,
-                module.load_function("gdn_proj_q8_0_t4")?,
-                module.load_function("gdn_proj_q8_0_t8")?,
-                module.load_function("gdn_proj_q8_0_t16")?,
+                Cuda::kernel(&module, "gdn_proj_q8_0_t2")?,
+                Cuda::kernel(&module, "gdn_proj_q8_0_t4")?,
+                Cuda::kernel(&module, "gdn_proj_q8_0_t8")?,
+                Cuda::kernel(&module, "gdn_proj_q8_0_t16")?,
             ],
             proj_split: [
-                module.load_function("gdn_proj_split_t1")?,
-                module.load_function("gdn_proj_split_t2")?,
-                module.load_function("gdn_proj_split_t3")?,
-                module.load_function("gdn_proj_split_t4")?,
-                module.load_function("gdn_proj_split_t8")?,
-                module.load_function("gdn_proj_split_t16")?,
+                Cuda::kernel(&module, "gdn_proj_split_t1")?,
+                Cuda::kernel(&module, "gdn_proj_split_t2")?,
+                Cuda::kernel(&module, "gdn_proj_split_t3")?,
+                Cuda::kernel(&module, "gdn_proj_split_t4")?,
+                Cuda::kernel(&module, "gdn_proj_split_t8")?,
+                Cuda::kernel(&module, "gdn_proj_split_t16")?,
             ],
             proj_split_add: [
-                module.load_function("gdn_proj_split_t1_add")?,
-                module.load_function("gdn_proj_split_t2_add")?,
-                module.load_function("gdn_proj_split_t3_add")?,
-                module.load_function("gdn_proj_split_t4_add")?,
-                module.load_function("gdn_proj_split_t8_add")?,
-                module.load_function("gdn_proj_split_t16_add")?,
+                Cuda::kernel(&module, "gdn_proj_split_t1_add")?,
+                Cuda::kernel(&module, "gdn_proj_split_t2_add")?,
+                Cuda::kernel(&module, "gdn_proj_split_t3_add")?,
+                Cuda::kernel(&module, "gdn_proj_split_t4_add")?,
+                Cuda::kernel(&module, "gdn_proj_split_t8_add")?,
+                Cuda::kernel(&module, "gdn_proj_split_t16_add")?,
             ],
             proj_split_pair: [
-                module.load_function("gdn_proj_split_pair_t1")?,
-                module.load_function("gdn_proj_split_pair_t2")?,
-                module.load_function("gdn_proj_split_pair_t3")?,
-                module.load_function("gdn_proj_split_pair_t4")?,
-                module.load_function("gdn_proj_split_pair_t8")?,
-                module.load_function("gdn_proj_split_pair_t16")?,
+                Cuda::kernel(&module, "gdn_proj_split_pair_t1")?,
+                Cuda::kernel(&module, "gdn_proj_split_pair_t2")?,
+                Cuda::kernel(&module, "gdn_proj_split_pair_t3")?,
+                Cuda::kernel(&module, "gdn_proj_split_pair_t4")?,
+                Cuda::kernel(&module, "gdn_proj_split_pair_t8")?,
+                Cuda::kernel(&module, "gdn_proj_split_pair_t16")?,
             ],
-            proj_f32: rust.load_function("gdn_proj_f32")?,
+            proj_f32: Cuda::kernel(&rust, "gdn_proj_f32")?,
             proj_quant: [
-                module.load_function("gdn_proj_qgeneric_q8_0")?,
-                module.load_function("gdn_proj_qgeneric_q4_0")?,
-                module.load_function("gdn_proj_qgeneric_q6_k")?,
-                module.load_function("gdn_proj_qgeneric_q4_k")?,
-                module.load_function("gdn_proj_qgeneric_q5_k")?,
-                module.load_function("gdn_proj_qgeneric_f16")?,
-                module.load_function("gdn_proj_qgeneric_bf16")?,
+                Cuda::kernel(&module, "gdn_proj_qgeneric_q8_0")?,
+                Cuda::kernel(&module, "gdn_proj_qgeneric_q4_0")?,
+                Cuda::kernel(&module, "gdn_proj_qgeneric_q6_k")?,
+                Cuda::kernel(&module, "gdn_proj_qgeneric_q4_k")?,
+                Cuda::kernel(&module, "gdn_proj_qgeneric_q5_k")?,
+                Cuda::kernel(&module, "gdn_proj_qgeneric_f16")?,
+                Cuda::kernel(&module, "gdn_proj_qgeneric_bf16")?,
             ],
-            alpha_beta_gates: module.load_function("gdn_alpha_beta_gates")?,
-            alpha_beta_gates_t1: module.load_function("gdn_alpha_beta_gates_t1")?,
-            norm_alpha_beta_gates: rust.load_function("gdn_norm_alpha_beta_gates")?,
-            alpha_beta_gates_q8: module.load_function("gdn_alpha_beta_gates_q8")?,
-            alpha_beta_gates_q8_t1: module.load_function("gdn_alpha_beta_gates_q8_t1")?,
-            alpha_beta_gates_q6k: module.load_function("gdn_alpha_beta_gates_q6k")?,
-            alpha_beta_gates_q6k_t1: module.load_function("gdn_alpha_beta_gates_q6k_t1")?,
-            silu: rust.load_function("gdn_silu")?,
-            split: rust.load_function("gdn_split_qkv")?,
-            silu_split: rust.load_function("gdn_silu_split_qkv")?,
-            conv_silu_split_step_batch: rust.load_function("gdn_conv_silu_split_step_batch")?,
-            gates: rust.load_function("gdn_gates")?,
+            alpha_beta_gates: Cuda::kernel(&module, "gdn_alpha_beta_gates")?,
+            alpha_beta_gates_t1: Cuda::kernel(&module, "gdn_alpha_beta_gates_t1")?,
+            norm_alpha_beta_gates: Cuda::kernel(&rust, "gdn_norm_alpha_beta_gates")?,
+            alpha_beta_gates_q8: Cuda::kernel(&module, "gdn_alpha_beta_gates_q8")?,
+            alpha_beta_gates_q8_t1: Cuda::kernel(&module, "gdn_alpha_beta_gates_q8_t1")?,
+            alpha_beta_gates_q6k: Cuda::kernel(&module, "gdn_alpha_beta_gates_q6k")?,
+            alpha_beta_gates_q6k_t1: Cuda::kernel(&module, "gdn_alpha_beta_gates_q6k_t1")?,
+            silu: Cuda::kernel(&rust, "gdn_silu")?,
+            split: Cuda::kernel(&rust, "gdn_split_qkv")?,
+            silu_split: Cuda::kernel(&rust, "gdn_silu_split_qkv")?,
+            conv_silu_split_step_batch: Cuda::kernel(&rust, "gdn_conv_silu_split_step_batch")?,
+            gates: Cuda::kernel(&rust, "gdn_gates")?,
             scratch: None,
             mixer: Mixer::Chunked,
             geometry,
@@ -2286,7 +2282,7 @@ impl GdnBlock {
     /// an int8 one; see [`crate::block::half`].
     pub fn enable_half_gemm(&mut self, ctx: &Arc<CudaContext>) -> Result<(), GdnBlockError> {
         let g = self.geometry;
-        let stream = ctx.default_stream();
+        let stream = Cuda::default_stream(ctx);
         let mut half = crate::block::half::HalfStage::new(ctx).map_err(GdnBlockError::Half)?;
         for (n, k) in [
             (g.conv_dim(), g.hidden),
@@ -2437,8 +2433,8 @@ impl GdnBlock {
                 got: src.len(),
             });
         }
-        let mut q = stream.alloc_zeros::<i8>(elements)?;
-        let mut sc = stream.alloc_zeros::<u16>(elements / 32)?;
+        let mut q = Cuda::alloc_zeros::<i8>(stream, elements)?;
+        let mut sc = Cuda::alloc_zeros::<u16>(stream, elements / 32)?;
         self.mma
             .repack_q8_0_half(stream, src, &mut q, &mut sc, elements)
             .map_err(GdnBlockError::Mma)?;
@@ -2469,8 +2465,8 @@ impl GdnBlock {
     /// A zeroed convolution cache and recurrent state for one sequence.
     pub fn state(&self, stream: &Arc<CudaStream>) -> Result<GdnState, GdnBlockError> {
         Ok(GdnState {
-            conv: stream.alloc_zeros::<f32>(self.geometry.conv_state_len())?,
-            recurrent: stream.alloc_zeros::<f32>(self.geometry.recurrent_state_len())?,
+            conv: Cuda::alloc_zeros::<f32>(stream, self.geometry.conv_state_len())?,
+            recurrent: Cuda::alloc_zeros::<f32>(stream, self.geometry.recurrent_state_len())?,
         })
     }
 
@@ -2840,13 +2836,13 @@ impl GdnBlock {
             )?;
             let state_ptrs: Vec<u64> = states
                 .iter()
-                .map(|state| state.recurrent.device_ptr(stream).0)
+                .map(|state| Cuda::address(&state.recurrent, stream).raw())
                 .collect();
             let cache_ptrs: Vec<u64> = states
                 .iter()
                 .map(|state| {
                     check_len("prelude conv cache", g.conv_state_len(), state.conv.len())
-                        .map(|()| state.conv.device_ptr(stream).0)
+                        .map(|()| Cuda::address(&state.conv, stream).raw())
                 })
                 .collect::<Result<_, _>>()?;
             // SAFETY: each recurrent pointer is a live
@@ -2947,7 +2943,7 @@ impl GdnBlock {
             if chunk_tokens > 1 && states.len() <= llmcuda_cuda::kernels::gdn::STEP_MAX_BATCH {
                 let state_ptrs: Vec<u64> = states
                     .iter()
-                    .map(|state| state.recurrent.device_ptr(stream).0)
+                    .map(|state| Cuda::address(&state.recurrent, stream).raw())
                     .collect();
                 // SAFETY: each pointer is a live
                 // `[value_heads][head_dim][head_dim]` recurrent state held
@@ -3197,7 +3193,7 @@ impl GdnBlock {
         if tokens <= llmcuda_cuda::kernels::gdn::STEP_MAX_BATCH {
             let conv_ptrs: Vec<u64> = states
                 .iter()
-                .map(|state| state.conv.device_ptr(stream).0)
+                .map(|state| Cuda::address(&state.conv, stream).raw())
                 .collect();
             // SAFETY: each pointer is a live `[conv_dim][conv_kernel - 1]`
             // conv cache held mutably through `states` for this call, all
@@ -3285,7 +3281,7 @@ impl GdnBlock {
         if tokens <= llmcuda_cuda::kernels::gdn::STEP_MAX_BATCH {
             let state_ptrs: Vec<u64> = states
                 .iter()
-                .map(|state| state.recurrent.device_ptr(stream).0)
+                .map(|state| Cuda::address(&state.recurrent, stream).raw())
                 .collect();
             // SAFETY: each pointer is a live
             // `[value_heads][head_dim][head_dim]` recurrent state held
@@ -3537,8 +3533,8 @@ impl GdnBlock {
                 g.recurrent_state_len(),
                 state.recurrent.len(),
             )?;
-            let state_ptr = [state.recurrent.device_ptr(stream).0];
-            let cache_ptr = [state.conv.device_ptr(stream).0];
+            let state_ptr = [Cuda::address(&state.recurrent, stream).raw()];
+            let cache_ptr = [Cuda::address(&state.conv, stream).raw()];
             // SAFETY: both pointers are live allocations of the geometry's
             // lengths, checked just above and held mutably through `state`
             // for this call; the scratch buffers are `[tokens][width]` per
@@ -3741,8 +3737,8 @@ impl GdnBlock {
         let have = self.xq.as_ref().is_some_and(|(q, _)| q.len() >= need);
         if !have {
             self.xq = Some((
-                stream.alloc_zeros::<i8>(widest)?,
-                stream.alloc_zeros::<f32>(widest / QK8_0)?,
+                Cuda::alloc_zeros::<i8>(stream, widest)?,
+                Cuda::alloc_zeros::<f32>(stream, widest / QK8_0)?,
             ));
         }
         Ok(())
@@ -3965,7 +3961,7 @@ impl GdnBlock {
                 });
             }
         }
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: (
                 ((n_rows0 + n_rows1) as u32 / rt).div_ceil(PROJ_WARPS),
                 (tokens as u32).div_ceil(tt),
@@ -3976,7 +3972,7 @@ impl GdnBlock {
         };
         let (k_i32, n0_i32, n1_i32, t_i32) =
             (k_dim as i32, n_rows0 as i32, n_rows1 as i32, tokens as i32);
-        let mut builder = stream.launch_builder(&self.proj_split_pair[slot]);
+        let mut builder = Cuda::launch(stream, &self.proj_split_pair[slot]);
         builder
             .arg(wq0)
             .arg(ws0)
@@ -4053,7 +4049,7 @@ impl GdnBlock {
             Some(_) => &self.proj_split_add[slot],
             None => &self.proj_split[slot],
         };
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: (
                 (n_rows as u32 / rt).div_ceil(PROJ_WARPS),
                 (tokens as u32).div_ceil(tt),
@@ -4063,7 +4059,7 @@ impl GdnBlock {
             shared_mem_bytes: 0,
         };
         let (k_i32, n_i32, t_i32) = (k_dim as i32, n_rows as i32, tokens as i32);
-        let mut builder = stream.launch_builder(kernel);
+        let mut builder = Cuda::launch(stream, kernel);
         builder.arg(wq).arg(ws).arg(x);
         if let Some((residual, summed)) = add {
             builder.arg(residual);
@@ -4112,7 +4108,7 @@ impl GdnBlock {
             return Ok(());
         }
 
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: ((n_rows as u32).div_ceil(PROJ_WARPS), tokens as u32, 1),
             block_dim: (32, PROJ_WARPS, 1),
             shared_mem_bytes: 0,
@@ -4137,7 +4133,7 @@ impl GdnBlock {
                 // untiled kernel re-reads the whole weight matrix per token,
                 // which was 59.1% of a 512-token prefill pass.
                 if tokens == 1 {
-                    let mut builder = stream.launch_builder(&self.proj_q8_0);
+                    let mut builder = Cuda::launch(stream, &self.proj_q8_0);
                     builder
                         .arg(bytes)
                         .arg(x)
@@ -4154,7 +4150,7 @@ impl GdnBlock {
                 } else {
                     let (slot, tile) = proj_tile_for(tokens);
                     let rows = PROJ_ROWS[slot];
-                    let tiled = LaunchConfig {
+                    let tiled = LaunchDims {
                         grid_dim: (
                             (n_rows as u32).div_ceil(PROJ_WARPS * rows),
                             (tokens as u32).div_ceil(tile),
@@ -4163,7 +4159,7 @@ impl GdnBlock {
                         block_dim: (32, PROJ_WARPS, 1),
                         shared_mem_bytes: 0,
                     };
-                    let mut builder = stream.launch_builder(&self.proj_tiled[slot]);
+                    let mut builder = Cuda::launch(stream, &self.proj_tiled[slot]);
                     builder
                         .arg(bytes)
                         .arg(x)
@@ -4182,7 +4178,7 @@ impl GdnBlock {
             }
             Projection::F32(values) => {
                 check_len("project f32 weight", n_rows * k_dim, values.len())?;
-                let mut builder = stream.launch_builder(&self.proj_f32);
+                let mut builder = Cuda::launch(stream, &self.proj_f32);
                 builder
                     .arg(values)
                     .arg(x)
@@ -4215,7 +4211,7 @@ impl GdnBlock {
                         got: bytes.len(),
                     });
                 }
-                let mut builder = stream.launch_builder(&self.proj_quant[fmt.index()]);
+                let mut builder = Cuda::launch(stream, &self.proj_quant[fmt.index()]);
                 builder
                     .arg(bytes)
                     .arg(x)
@@ -4248,7 +4244,7 @@ impl GdnBlock {
             return Ok(());
         }
         let n_i64 = n as i64;
-        let mut builder = stream.launch_builder(&self.silu);
+        let mut builder = Cuda::launch(stream, &self.silu);
         builder.arg(x).arg(&mut *out).arg(&n_i64);
         // SAFETY: the grid-stride loop is bounded by `n`, the checked length of
         // both buffers.
@@ -4313,7 +4309,7 @@ impl GdnBlock {
 
         let mut slots = [conv_states[0]; llmcuda_cuda::kernels::gdn::STEP_MAX_BATCH];
         slots[..n].copy_from_slice(conv_states);
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: (g.value_heads as u32, n as u32, 1),
             block_dim: (g.head_dim as u32, 1, 1),
             shared_mem_bytes: 0,
@@ -4324,7 +4320,7 @@ impl GdnBlock {
             g.value_heads as i32,
             g.conv_kernel as i32,
         );
-        let mut builder = stream.launch_builder(&self.conv_silu_split_step_batch);
+        let mut builder = Cuda::launch(stream, &self.conv_silu_split_step_batch);
         builder.arg(x).arg(conv_weight);
         for slot in &slots {
             builder.arg(slot);
@@ -4373,14 +4369,14 @@ impl GdnBlock {
             return Ok(());
         }
 
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: (g.value_heads as u32, tokens as u32, 1),
             block_dim: (g.head_dim as u32, 1, 1),
             shared_mem_bytes: 0,
         };
         let (head_dim, qk_heads, value_heads) =
             (g.head_dim as i32, g.qk_heads as i32, g.value_heads as i32);
-        let mut builder = stream.launch_builder(&self.silu_split);
+        let mut builder = Cuda::launch(stream, &self.silu_split);
         builder
             .arg(conv)
             .arg(&mut *silu)
@@ -4428,14 +4424,14 @@ impl GdnBlock {
             return Ok(());
         }
 
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: (g.value_heads as u32, tokens as u32, 1),
             block_dim: (g.head_dim as u32, 1, 1),
             shared_mem_bytes: 0,
         };
         let (head_dim, qk_heads, value_heads) =
             (g.head_dim as i32, g.qk_heads as i32, g.value_heads as i32);
-        let mut builder = stream.launch_builder(&self.split);
+        let mut builder = Cuda::launch(stream, &self.split);
         builder
             .arg(conv)
             .arg(&mut *q)
@@ -4511,7 +4507,7 @@ impl GdnBlock {
             (GateFormat::Q6K, true) => (&self.alpha_beta_gates_q6k_t1, 1),
             (GateFormat::Q6K, false) => (&self.alpha_beta_gates_q6k, GATE_TT),
         };
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: (
                 (heads as u32).div_ceil(PROJ_WARPS),
                 (tokens as u32).div_ceil(tt),
@@ -4521,7 +4517,7 @@ impl GdnBlock {
             shared_mem_bytes: 0,
         };
         let (k_i32, h_i32, t_i32) = (g.hidden as i32, heads as i32, tokens as i32);
-        let mut builder = stream.launch_builder(f);
+        let mut builder = Cuda::launch(stream, f);
         match (w_alpha, w_beta) {
             (GateProjection::F32(a), GateProjection::F32(b)) => {
                 builder.arg(a).arg(b);
@@ -4591,7 +4587,7 @@ impl GdnBlock {
 
         let heads_i32 = heads as i32;
         let n_i64 = n as i64;
-        let mut builder = stream.launch_builder(&self.gates);
+        let mut builder = Cuda::launch(stream, &self.gates);
         builder
             .arg(alpha)
             .arg(beta_raw)
@@ -4683,8 +4679,8 @@ fn env_enabled(name: &str) -> bool {
 
 /// A fixed grid over a grid-stride loop, so the launch shape does not depend on
 /// a host-side length and stays capturable in a CUDA graph (AGENTS.md rule 5).
-fn elementwise_cfg(n: usize) -> LaunchConfig {
-    LaunchConfig {
+fn elementwise_cfg(n: usize) -> LaunchDims {
+    LaunchDims {
         grid_dim: (
             n.div_ceil(ELEMENTWISE_BLOCK as usize).min(1024) as u32,
             1,

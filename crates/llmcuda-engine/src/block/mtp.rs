@@ -34,13 +34,12 @@
 //! first's upload of block 40's ~0.75 GiB of MoE weights, the same way
 //! [`crate::forward::Forward::reshape`] shares the main trunk's.
 
+use llmcuda_backend::{Backend, EventKind, KernelLaunch, LaunchDims, PushArg};
+use llmcuda_cuda::Cuda;
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
 
-use cudarc::driver::{
-    CudaContext, CudaEvent, CudaFunction, CudaSlice, CudaStream, DriverError, LaunchConfig,
-    PushKernelArg,
-};
+use cudarc::driver::{CudaContext, CudaEvent, CudaFunction, CudaSlice, CudaStream, DriverError};
 
 use llmcuda_cuda::kernels::layer_ops::{LayerOpsError, LayerOpsKernels};
 use llmcuda_cuda::kernels::lm_head::{
@@ -308,13 +307,11 @@ impl MtpBlock {
         let vocab = config.vocab_size as usize;
         let mtp_layer = config.num_layers;
 
-        let rust = ctx.load_module(cudarc::nvrtc::Ptx::from_src(
-            llmcuda_cuda::kernels::RUST_KERNELS_PTX,
-        ))?;
-        let concat_fn = rust.load_function("mtp_concat_eh")?;
+        let rust = llmcuda_cuda::kernels::load_rust_kernels(ctx)?;
+        let concat_fn = Cuda::kernel(&rust, "mtp_concat_eh")?;
         let layer_ops = LayerOpsKernels::new(ctx)?;
 
-        let batch_fork = ctx.new_event(None)?;
+        let batch_fork = Cuda::new_event(ctx, EventKind::Marker)?;
         let attn_kernels = Arc::new(AttentionKernelSet::new(ctx, config, tokens)?);
         let attn = GatedAttentionBlock::new(
             attn_kernels,
@@ -344,9 +341,9 @@ impl MtpBlock {
         // Q8_0 has its own entry point, the rest go through
         // `fwd_embed_quant` with its format code, and bf16 has no gather.
         let (embed_fn, embed_code) = match embd_format {
-            HeadFormat::Q8_0 => (rust.load_function("embed_q8_0")?, -1i32),
-            HeadFormat::Q6K => (rust.load_function("fwd_embed_quant")?, 0),
-            HeadFormat::F16 => (rust.load_function("fwd_embed_quant")?, 4),
+            HeadFormat::Q8_0 => (Cuda::kernel(&rust, "embed_q8_0")?, -1i32),
+            HeadFormat::Q6K => (Cuda::kernel(&rust, "fwd_embed_quant")?, 0),
+            HeadFormat::F16 => (Cuda::kernel(&rust, "fwd_embed_quant")?, 4),
             // `alias_projection` yields nothing else.
             _ => {
                 return Err(MtpBlockError::WrongQuant {
@@ -385,11 +382,11 @@ impl MtpBlock {
                 )?;
                 (
                     Some(lm_head),
-                    Some(stream.alloc_zeros::<f32>(tokens * vocab)?),
-                    Some(stream.alloc_zeros::<f32>(tokens * ARGMAX_BLOCKS)?),
-                    Some(stream.alloc_zeros::<i32>(tokens * ARGMAX_BLOCKS)?),
-                    Some(stream.alloc_zeros::<i32>(tokens)?),
-                    Some(stream.alloc_zeros::<f32>(tokens)?),
+                    Some(Cuda::alloc_zeros::<f32>(stream, tokens * vocab)?),
+                    Some(Cuda::alloc_zeros::<f32>(stream, tokens * ARGMAX_BLOCKS)?),
+                    Some(Cuda::alloc_zeros::<i32>(stream, tokens * ARGMAX_BLOCKS)?),
+                    Some(Cuda::alloc_zeros::<i32>(stream, tokens)?),
+                    Some(Cuda::alloc_zeros::<f32>(stream, tokens)?),
                 )
             } else {
                 (None, None, None, None, None, None)
@@ -418,16 +415,16 @@ impl MtpBlock {
             w_enorm,
             w_hnorm,
             w_shared_head_norm,
-            d_tokens: stream.alloc_zeros::<i32>(tokens)?,
-            tok_embd: stream.alloc_zeros::<f32>(tokens * hidden)?,
-            e_norm: stream.alloc_zeros::<f32>(tokens * hidden)?,
-            h_norm: stream.alloc_zeros::<f32>(tokens * hidden)?,
-            concat: stream.alloc_zeros::<f32>(tokens * 2 * hidden)?,
-            eh_out: stream.alloc_zeros::<f32>(tokens * hidden)?,
-            attn_out: stream.alloc_zeros::<f32>(tokens * hidden)?,
-            ffn_out: stream.alloc_zeros::<f32>(tokens * hidden)?,
-            post_ffn: stream.alloc_zeros::<f32>(tokens * hidden)?,
-            h_nextn: stream.alloc_zeros::<f32>(tokens * hidden)?,
+            d_tokens: Cuda::alloc_zeros::<i32>(stream, tokens)?,
+            tok_embd: Cuda::alloc_zeros::<f32>(stream, tokens * hidden)?,
+            e_norm: Cuda::alloc_zeros::<f32>(stream, tokens * hidden)?,
+            h_norm: Cuda::alloc_zeros::<f32>(stream, tokens * hidden)?,
+            concat: Cuda::alloc_zeros::<f32>(stream, tokens * 2 * hidden)?,
+            eh_out: Cuda::alloc_zeros::<f32>(stream, tokens * hidden)?,
+            attn_out: Cuda::alloc_zeros::<f32>(stream, tokens * hidden)?,
+            ffn_out: Cuda::alloc_zeros::<f32>(stream, tokens * hidden)?,
+            post_ffn: Cuda::alloc_zeros::<f32>(stream, tokens * hidden)?,
+            h_nextn: Cuda::alloc_zeros::<f32>(stream, tokens * hidden)?,
             logits,
             argmax_values,
             argmax_indices,
@@ -464,8 +461,8 @@ impl MtpBlock {
             let mut out = unsafe { crate::viewslice::subslice(stream, probs, i, 1) };
             lm_head.argmax_prob(stream, &row, vocab, &mut out)?;
         }
-        let host = stream.clone_dtoh(probs)?;
-        stream.synchronize()?;
+        let host = Cuda::download(stream, probs)?;
+        Cuda::synchronize(stream)?;
         Ok(host)
     }
 
@@ -559,17 +556,17 @@ impl MtpBlock {
                 got: token_ids.len(),
             });
         }
-        stream.memcpy_htod(token_ids, &mut self.d_tokens)?;
+        Cuda::copy_from_host(stream, token_ids, &mut self.d_tokens, 0)?;
 
         // 1. `model.input_embed`, one row per drafted/prompt token.
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: (t as u32, 1, 1),
             block_dim: (EMBED_THREADS, 1, 1),
             shared_mem_bytes: 0,
         };
         let hidden_i32 = self.hidden as i32;
         let tokens_i32 = t as i32;
-        let mut builder = stream.launch_builder(&self.embed_fn);
+        let mut builder = Cuda::launch(stream, &self.embed_fn);
         builder
             .arg(&*self.w_token_embd)
             .arg(&self.d_tokens)
@@ -656,14 +653,14 @@ impl MtpBlock {
         )?;
 
         // 3. `mtp_concat`: e_norm first, then h_norm — `ggml_concat(dim=0)`.
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: (t as u32, 1, 1),
             block_dim: (EMBED_THREADS, 1, 1),
             shared_mem_bytes: 0,
         };
         let hidden_i32 = self.hidden as i32;
         let tokens_i32 = t as i32;
-        let mut builder = stream.launch_builder(&self.concat_fn);
+        let mut builder = Cuda::launch(stream, &self.concat_fn);
         builder
             .arg(&self.e_norm)
             .arg(&self.h_norm)
@@ -762,8 +759,11 @@ impl MtpBlock {
             };
             lm_head.argmax(stream, &row, vocab, &mut values, &mut indices, &mut out_one)?;
         }
-        let host = stream.clone_dtoh(self.argmax_out.as_ref().expect("built with lm_head"))?;
-        stream.synchronize()?;
+        let host = Cuda::download(
+            stream,
+            self.argmax_out.as_ref().expect("built with lm_head"),
+        )?;
+        Cuda::synchronize(stream)?;
         Ok(Some(host))
     }
 }

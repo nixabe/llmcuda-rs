@@ -25,6 +25,8 @@
 //! Clef-Flash. SKIPS — reporting that it skipped — without a driver, a
 //! supported device, or the file.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -48,7 +50,7 @@ fn setup() -> Option<(Arc<CudaContext>, GgufFile)> {
         println!("SKIPPED: no CUDA driver present");
         return None;
     }
-    let ctx = match CudaContext::new(0) {
+    let ctx = match Cuda::open(0) {
         Ok(ctx) => ctx,
         Err(error) => {
             println!("SKIPPED: could not create a context on device 0: {error}");
@@ -74,8 +76,8 @@ fn setup() -> Option<(Arc<CudaContext>, GgufFile)> {
 }
 
 fn read(stream: &Arc<CudaStream>, data: &CudaSlice<f32>) -> Vec<f32> {
-    let host = stream.clone_dtoh(data).expect("device read-back");
-    stream.synchronize().expect("read-back completes");
+    let host = Cuda::download(stream, data).expect("device read-back");
+    Cuda::synchronize(stream).expect("read-back completes");
     host
 }
 
@@ -118,7 +120,7 @@ fn a_prefix_run_is_the_pass_of_its_own_width() {
         println!("SKIPPED: {} is not a dense model", config.architecture);
         return;
     }
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let schema = WeightSchema::new(&config);
     let directory = schema.resolve(&file).expect("schema resolves");
     let (weights, _) =
@@ -204,7 +206,7 @@ fn a_prefix_run_refuses_what_it_does_not_cover() {
         println!("SKIPPED: {} is not a dense model", config.architecture);
         return;
     }
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let schema = WeightSchema::new(&config);
     let directory = schema.resolve(&file).expect("schema resolves");
     let (weights, _) =

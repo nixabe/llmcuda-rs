@@ -5,9 +5,11 @@
 //! selects a comma-separated list of GGUF tensor names.
 //! CUDA events include dispatch for the grouped value path. Each round
 //! alternates scalar and tiled kernels; full-model benches remain the gate.
+use llmcuda_backend::{Backend, EventKind};
+use llmcuda_cuda::Cuda;
 use std::sync::Arc;
 
-use cudarc::driver::{CudaContext, CudaStream, sys::CUevent_flags};
+use cudarc::driver::{CudaContext, CudaStream};
 use llmcuda_cuda::kernels::{
     k2::{K2Dispatch, K2Kernels},
     k2_gemm::K2Gemm,
@@ -26,27 +28,23 @@ fn measure(
     for _ in 0..3 {
         body()?;
     }
-    stream.synchronize()?;
-    let start = ctx.new_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
-    let stop = ctx.new_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
-    start.record(stream)?;
+    Cuda::synchronize(stream)?;
+    let start = Cuda::new_event(ctx, EventKind::Timing)?;
+    let stop = Cuda::new_event(ctx, EventKind::Timing)?;
+    Cuda::record_event(&start, stream)?;
     for _ in 0..20 {
         body()?;
     }
-    stop.record(stream)?;
-    stop.synchronize()?;
-    Ok(start.elapsed_ms(&stop)? / 20.0)
+    Cuda::record_event(&stop, stream)?;
+    Cuda::synchronize_event(&stop)?;
+    Ok(Cuda::elapsed_ms(&start, &stop)? / 20.0)
 }
 
 fn run() -> Result<()> {
     let path = std::env::var("LLMCUDA_MODEL")?;
     let file = GgufFile::open(&path)?;
-    let ctx = CudaContext::new(0)?;
-    // SAFETY: this harness uses one stream for every allocation and launch.
-    unsafe {
-        ctx.disable_event_tracking();
-    }
-    let stream = ctx.default_stream();
+    let ctx = Cuda::open(0)?;
+    let stream = Cuda::default_stream(&ctx);
     let ops = K2Kernels::new(&ctx)?;
     let shapes: Vec<usize> = std::env::var("LLMCUDA_K2_N")
         .unwrap_or_else(|_| "1,3,128,512".into())
@@ -72,10 +70,13 @@ fn run() -> Result<()> {
             GgmlType::Q6K => ExpertQuant::Q6K,
             other => return Err(format!("unsupported benchmark format {other:?}").into()),
         };
-        let dw = stream.clone_htod(&*to_device_layout(
-            quant,
-            file.tensor_bytes(name).ok_or("unreadable projection")?,
-        ))?;
+        let dw = Cuda::upload(
+            &stream,
+            &to_device_layout(
+                quant,
+                file.tensor_bytes(name).ok_or("unreadable projection")?,
+            ),
+        )?;
         let packed = K2Gemm::repack(&ctx, &stream, &dw, quant, inner, rows, experts)?;
         info!("{name}: {quant:?}, inner {inner}, rows {rows}, experts {experts}");
         for &tokens in &shapes {
@@ -91,9 +92,9 @@ fn run() -> Result<()> {
             let ids: Vec<i32> = (0..tokens)
                 .flat_map(|t| (0..topk).map(move |k| ((t * stride + k * 7) % experts) as i32))
                 .collect();
-            let dx = stream.clone_htod(&input)?;
-            let di = stream.clone_htod(&ids)?;
-            let mut out = stream.alloc_zeros::<f32>(tokens * topk * rows)?;
+            let dx = Cuda::upload(&stream, &input)?;
+            let di = Cuda::upload(&stream, &ids)?;
+            let mut out = Cuda::alloc_zeros::<f32>(&stream, tokens * topk * rows)?;
             let mut dispatch = K2Dispatch::new(&stream, tokens, topk, experts)?;
             let mut bd = K2Dispatch::new_gemm(&stream, tokens, topk, experts)?;
             let mut gemm = K2Gemm::new_with_activation_bits(

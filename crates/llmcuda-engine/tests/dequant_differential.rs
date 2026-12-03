@@ -21,6 +21,8 @@
 //! SKIPS — reporting that it skipped — without a driver, a supported device,
 //! or the model file.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -55,7 +57,7 @@ fn setup() -> Option<(Arc<CudaContext>, GgufFile)> {
         println!("SKIPPED: no CUDA driver present");
         return None;
     }
-    let ctx = match CudaContext::new(0) {
+    let ctx = match Cuda::open(0) {
         Ok(c) => c,
         Err(e) => {
             println!("SKIPPED: could not create a context on device 0: {e}");
@@ -104,7 +106,7 @@ fn device_dequantization_is_bit_identical_to_the_reference_on_real_weights() {
     let config = ModelConfig::qwen3_6_35b_a3b();
     let schema = WeightSchema::new(&config);
     let directory = schema.resolve(&file).expect("schema must resolve");
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let dequant = Dequantizer::new(&ctx).expect("kernels must compile for sm_75");
 
     // Sample across layer kinds and roles so the comparison covers tensors
@@ -154,7 +156,7 @@ fn device_dequantization_is_bit_identical_to_the_reference_on_real_weights() {
         let take = take - take % block_bytes;
         let bytes = &all_bytes[..take];
 
-        let device_src = stream.clone_htod(bytes).expect("upload sample");
+        let device_src = Cuda::upload(&stream, bytes).expect("upload sample");
         let (gpu, cpu) = match entry.info.ggml_type {
             GgmlType::Q6K => {
                 seen_q6k += 1;
@@ -171,8 +173,8 @@ fn device_dequantization_is_bit_identical_to_the_reference_on_real_weights() {
                 )
             }
         };
-        let gpu = stream.clone_dtoh(&gpu).expect("read back");
-        stream.synchronize().expect("sync");
+        let gpu = Cuda::download(&stream, &gpu).expect("read back");
+        Cuda::synchronize(&stream).expect("sync");
 
         assert_bit_identical(name, &cpu, &gpu, block_elems);
 
@@ -211,19 +213,15 @@ fn device_dequantization_is_bit_identical_to_the_reference_on_real_weights() {
 #[test]
 fn a_ragged_input_is_rejected_rather_than_read_past() {
     let Some((ctx, _file)) = setup() else { return };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let dequant = Dequantizer::new(&ctx).expect("kernels must compile");
 
     // One byte past a whole superblock. Truncating instead of rejecting
     // would dequantize whatever follows the tensor in device memory.
-    let ragged = stream
-        .clone_htod(&vec![0u8; BLOCK_Q6_K_BYTES + 1])
-        .expect("upload");
+    let ragged = Cuda::upload(&stream, &vec![0u8; BLOCK_Q6_K_BYTES + 1]).expect("upload");
     assert!(dequant.q6_k(&stream, &ragged).is_err());
 
-    let ragged = stream
-        .clone_htod(&vec![0u8; BLOCK_Q8_0_BYTES - 1])
-        .expect("upload");
+    let ragged = Cuda::upload(&stream, &[0u8; BLOCK_Q8_0_BYTES - 1]).expect("upload");
     assert!(dequant.q8_0(&stream, &ragged).is_err());
     println!("ragged inputs rejected for both formats");
 }

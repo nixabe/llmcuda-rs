@@ -40,11 +40,12 @@
 //! cargo run --release -p llmcuda-engine --bin bench_decode -- [prompt] [steps]
 //! ```
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use cudarc::driver::CudaContext;
 use tracing::{debug, error, info, warn};
 
 use llmcuda_cuda::arena::memory_info;
@@ -100,7 +101,7 @@ fn main() -> ExitCode {
         error!("No CUDA driver reachable on this host.");
         return ExitCode::FAILURE;
     }
-    let ctx = match CudaContext::new(0) {
+    let ctx = match Cuda::open(0) {
         Ok(c) => c,
         Err(e) => {
             error!("Could not create a context on device 0: {e}");
@@ -123,16 +124,7 @@ fn main() -> ExitCode {
 
     // A stream of its own, not the legacy default one: `cuStreamBeginCapture`
     // rejects the default stream, and the decode loop below captures a step.
-    let stream = ctx.new_stream().expect("create stream");
-    // SAFETY: creating a stream puts cudarc into multi-stream mode, where
-    // every `CudaSlice` records an event on each use and every later use on
-    // another stream waits on it. This process has exactly one stream, so
-    // there is no cross-stream ordering to manage -- and the waits are not
-    // merely wasted: a `cuStreamWaitEvent` on an event recorded outside a
-    // capture is `CUDA_ERROR_STREAM_CAPTURE_ISOLATION`, so tracking and
-    // capture cannot both be on. This must run before the first allocation,
-    // because only slices created afterwards are untracked.
-    unsafe { ctx.disable_event_tracking() };
+    let stream = Cuda::new_stream(&ctx).expect("create stream");
     let file = GgufFile::open(&path).expect("valid GGUF v3");
     let config = ModelConfig::from_gguf(&file).expect("a supported architecture");
     let (free_at_start, total) = memory_info(&ctx).expect("memory info");
@@ -242,7 +234,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
-    stream.synchronize().expect("sync");
+    Cuda::synchronize(&stream).expect("sync");
     let prefill_ms = t.elapsed().as_secs_f64() * 1e3;
 
     let mut next = prefill.sample_argmax(&stream).expect("prefill argmax");

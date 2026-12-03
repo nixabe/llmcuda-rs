@@ -98,13 +98,12 @@
 //! all (`crate::forward::arena_holds_entry`); the block's copy is the only
 //! one.
 
+use llmcuda_backend::{Backend, EventKind};
+use llmcuda_cuda::{Cuda, CudaHostBuffer};
 use std::mem::ManuallyDrop;
 use std::sync::{Arc, Mutex};
 
-use cudarc::driver::{
-    CudaContext, CudaEvent, CudaSlice, CudaStream, DevicePtr, DriverError, HostSlice,
-    PinnedHostSlice,
-};
+use cudarc::driver::{CudaContext, CudaEvent, CudaSlice, CudaStream, DriverError};
 
 use llmcuda_cuda::arena::ArenaError;
 use llmcuda_cuda::kernels::attention::{
@@ -407,8 +406,8 @@ pub fn kv_formats(config: &ModelConfig) -> KvFormats {
 /// Capacity for one attention layer's retention-interval delta. A snapshot
 /// can use a shorter prefix; its start and position determine the live length.
 pub(crate) struct HostKvPrefix {
-    pub k: PinnedHostSlice<u16>,
-    pub v: PinnedHostSlice<u16>,
+    pub k: CudaHostBuffer<u16>,
+    pub v: CudaHostBuffer<u16>,
 }
 
 impl KvCache {
@@ -450,8 +449,8 @@ impl KvCache {
     ) -> Result<Self, AttentionBlockError> {
         let (k_row, v_row) = (formats.k.row_words(kv_dim), formats.v.row_words(kv_dim));
         Ok(Self {
-            k: stream.alloc_zeros::<u16>(max_seq * k_row)?,
-            v: stream.alloc_zeros::<u16>(max_seq * v_row)?,
+            k: Cuda::alloc_zeros::<u16>(stream, max_seq * k_row)?,
+            v: Cuda::alloc_zeros::<u16>(stream, max_seq * v_row)?,
             formats,
             k_row,
             v_row,
@@ -520,15 +519,10 @@ impl KvCache {
         ] {
             // Whole rows: a q8_0 position's codes and scales are contiguous.
             let (first, elements) = (start * row, (positions - start) * row);
-            assert!(elements <= host.len());
-            // SAFETY: the bounded view is used only on this stream. Keep the
-            // pinned allocation's event guard until its copy is enqueued;
-            // slicing via as_mut_slice would instead synchronize on the host.
-            let (host, _record) = unsafe { host.stream_synced_mut_slice(stream) };
-            stream.memcpy_dtoh(
-                &device.slice(first..first + elements),
-                &mut host[..elements],
-            )?;
+            assert!(elements <= Cuda::host_len(&*host));
+            // A deferred copy: nothing here waits on the host. The buffer's
+            // own record of it is what a later reader or restore waits on.
+            Cuda::copy_to_pinned(stream, device, first, host, 0, elements)?;
         }
         Ok(())
     }
@@ -547,15 +541,11 @@ impl KvCache {
             (&mut self.v, &prefix.v, self.v_row),
         ] {
             let (first, elements) = (start * row, (positions - start) * row);
-            assert!(elements <= host.len());
-            // SAFETY: capture initialized exactly this prefix. Its pinned
-            // event orders the read after capture, including across streams;
-            // the guard records completion after the bounded copy is queued.
-            let (host, _record) = unsafe { host.stream_synced_slice(stream) };
-            stream.memcpy_htod(
-                &host[..elements],
-                &mut device.slice_mut(first..first + elements),
-            )?;
+            assert!(elements <= Cuda::host_len(host));
+            // Capture initialized exactly this prefix. The host buffer
+            // orders this read after that capture, including across
+            // streams, and records it in turn.
+            Cuda::copy_from_pinned(stream, host, 0, device, first, elements)?;
         }
         Ok(())
     }
@@ -780,7 +770,7 @@ impl AttnScratch {
         let a = &config.attention;
         let q_dim = a.q_heads as usize * a.head_dim as usize;
         let kv_dim = a.kv_heads as usize * a.head_dim as usize;
-        let stream = ctx.default_stream();
+        let stream = Cuda::default_stream(ctx);
         let mut half = crate::block::half::HalfStage::new(ctx)?;
         for (n, k) in [(2 * q_dim, hidden), (kv_dim, hidden), (hidden, q_dim)] {
             half.reserve(&stream, self.tokens, n, k)?;
@@ -810,20 +800,20 @@ impl AttnScratch {
                 None
             },
             tokens,
-            normed: stream.alloc_zeros::<f32>(tokens * hidden)?,
-            packed: stream.alloc_zeros::<f32>(gated_attention_only(tokens * 2 * q_dim))?,
-            query: stream.alloc_zeros::<f32>(tokens * q_dim)?,
-            gate: stream.alloc_zeros::<f32>(tokens * q_dim)?,
-            query_normed: stream.alloc_zeros::<f32>(gated_attention_only(tokens * q_dim))?,
-            query_roped: stream.alloc_zeros::<f32>(tokens * q_dim)?,
-            key: stream.alloc_zeros::<f32>(tokens * kv_dim)?,
-            key_normed: stream.alloc_zeros::<f32>(gated_attention_only(tokens * kv_dim))?,
-            key_roped: stream.alloc_zeros::<f32>(tokens * kv_dim)?,
-            value: stream.alloc_zeros::<f32>(tokens * kv_dim)?,
-            pregate: stream.alloc_zeros::<f32>(tokens * q_dim)?,
-            gate_sigmoid: stream.alloc_zeros::<f32>(gated_attention_only(tokens * q_dim))?,
-            gated: stream.alloc_zeros::<f32>(tokens * q_dim)?,
-            projected: stream.alloc_zeros::<f32>(tokens * hidden)?,
+            normed: Cuda::alloc_zeros::<f32>(stream, tokens * hidden)?,
+            packed: Cuda::alloc_zeros::<f32>(stream, gated_attention_only(tokens * 2 * q_dim))?,
+            query: Cuda::alloc_zeros::<f32>(stream, tokens * q_dim)?,
+            gate: Cuda::alloc_zeros::<f32>(stream, tokens * q_dim)?,
+            query_normed: Cuda::alloc_zeros::<f32>(stream, gated_attention_only(tokens * q_dim))?,
+            query_roped: Cuda::alloc_zeros::<f32>(stream, tokens * q_dim)?,
+            key: Cuda::alloc_zeros::<f32>(stream, tokens * kv_dim)?,
+            key_normed: Cuda::alloc_zeros::<f32>(stream, gated_attention_only(tokens * kv_dim))?,
+            key_roped: Cuda::alloc_zeros::<f32>(stream, tokens * kv_dim)?,
+            value: Cuda::alloc_zeros::<f32>(stream, tokens * kv_dim)?,
+            pregate: Cuda::alloc_zeros::<f32>(stream, tokens * q_dim)?,
+            gate_sigmoid: Cuda::alloc_zeros::<f32>(stream, gated_attention_only(tokens * q_dim))?,
+            gated: Cuda::alloc_zeros::<f32>(stream, tokens * q_dim)?,
+            projected: Cuda::alloc_zeros::<f32>(stream, tokens * hidden)?,
             xq: None,
             half: None,
             // Prefill uses only entry zero; batched decode needs one entry per
@@ -835,7 +825,7 @@ impl AttnScratch {
             decode: (0..tokens.min(8))
                 .map(|_| AttnDecodeScratch::new(stream, a.q_heads as usize, a.head_dim as usize))
                 .collect::<Result<Vec<_>, _>>()?,
-            row_positions: stream.alloc_zeros::<i32>(tokens.max(1))?,
+            row_positions: Cuda::alloc_zeros::<i32>(stream, tokens.max(1))?,
         })
     }
 
@@ -1079,8 +1069,8 @@ impl AttnInt8 {
             if format != HeadFormat::Q8_0 {
                 return Ok(None);
             }
-            let mut q = stream.alloc_zeros::<i8>(elements)?;
-            let mut sc = stream.alloc_zeros::<u16>(elements / 32)?;
+            let mut q = Cuda::alloc_zeros::<i8>(stream, elements)?;
+            let mut sc = Cuda::alloc_zeros::<u16>(stream, elements / 32)?;
             mma.repack_q8_0_half(stream, src, &mut q, &mut sc, elements)?;
             Ok(Some((q, sc)))
         };
@@ -1343,8 +1333,8 @@ impl GatedAttentionBlock {
         debug_assert!(need <= widest);
         if !sc.xq.as_ref().is_some_and(|(q, _)| q.len() >= need) {
             sc.xq = Some((
-                stream.alloc_zeros::<i8>(widest)?,
-                stream.alloc_zeros::<f32>(widest / 32)?,
+                Cuda::alloc_zeros::<i8>(stream, widest)?,
+                Cuda::alloc_zeros::<f32>(stream, widest / 32)?,
             ));
         }
         let src = match pick {
@@ -1458,7 +1448,7 @@ impl GatedAttentionBlock {
         let int8 = if Self::uses_tensor_cores(tokens) && weights.formats.any_q8_0() {
             Some(shared_or_try_init(&weights.int8, || {
                 let repacked = AttnInt8::repack(
-                    stream.context(),
+                    Cuda::stream_device(stream),
                     stream,
                     weights.formats,
                     &weights.w_qgate,
@@ -1472,7 +1462,7 @@ impl GatedAttentionBlock {
                 // Publish the cache entry only after its producing stream has
                 // finished. Concurrent shape construction may use another
                 // stream, which otherwise has no dependency on these writes.
-                stream.synchronize()?;
+                Cuda::synchronize(stream)?;
                 Ok::<_, AttentionBlockError>(repacked)
             })?)
         } else {
@@ -1496,11 +1486,14 @@ impl GatedAttentionBlock {
             batch_fork: if std::env::var_os("LLMCUDA_ATTN_PREFILL_SERIAL").is_some() {
                 None
             } else {
-                let ctx = stream.context();
+                let ctx = Cuda::stream_device(stream);
                 Some((
-                    vec![ctx.new_stream()?, ctx.new_stream()?],
-                    ctx.new_event(None)?,
-                    vec![ctx.new_event(None)?, ctx.new_event(None)?],
+                    vec![Cuda::new_stream(ctx)?, Cuda::new_stream(ctx)?],
+                    Cuda::new_event(ctx, EventKind::Marker)?,
+                    vec![
+                        Cuda::new_event(ctx, EventKind::Marker)?,
+                        Cuda::new_event(ctx, EventKind::Marker)?,
+                    ],
                 ))
             },
         })
@@ -2030,11 +2023,20 @@ impl GatedAttentionBlock {
             }
             let rope_ptrs: Vec<u64> = rope_positions
                 .iter()
-                .map(|p| p.device_ptr(stream).0)
+                .map(|p| Cuda::address(p, stream).raw())
                 .collect();
-            let pos_ptrs: Vec<u64> = positions.iter().map(|p| p.device_ptr(stream).0).collect();
-            let k_ptrs: Vec<u64> = caches.iter().map(|c| c.k.device_ptr(stream).0).collect();
-            let v_ptrs: Vec<u64> = caches.iter().map(|c| c.v.device_ptr(stream).0).collect();
+            let pos_ptrs: Vec<u64> = positions
+                .iter()
+                .map(|p| Cuda::address(p, stream).raw())
+                .collect();
+            let k_ptrs: Vec<u64> = caches
+                .iter()
+                .map(|c| Cuda::address(&c.k, stream).raw())
+                .collect();
+            let v_ptrs: Vec<u64> = caches
+                .iter()
+                .map(|c| Cuda::address(&c.v, stream).raw())
+                .collect();
             // SAFETY: each position pointer is a live one-element `i32`
             // buffer held by the caller for this call; each cache pointer is
             // a live `max_seq * kv_dim` cache checked just above, held
@@ -2062,9 +2064,9 @@ impl GatedAttentionBlock {
         debug_assert!(secondary_streams.is_empty() || secondary_streams.len() == n - 1);
         debug_assert_eq!(joins.len(), secondary_streams.len());
         if !secondary_streams.is_empty() {
-            fork.record(stream)?;
+            Cuda::record_event(fork, stream)?;
             for secondary in secondary_streams {
-                secondary.wait(fork)?;
+                Cuda::wait_event(secondary, fork)?;
             }
         }
 
@@ -2148,11 +2150,11 @@ impl GatedAttentionBlock {
                 positions[i],
             )?;
             if !secondary_streams.is_empty() && i > 0 {
-                joins[i - 1].record(sequence_stream)?;
+                Cuda::record_event(&joins[i - 1], sequence_stream)?;
             }
         }
         for join in joins {
-            stream.wait(join)?;
+            Cuda::wait_event(stream, join)?;
         }
 
         // 10. The output gate. No position, no state: batches.
@@ -2310,9 +2312,9 @@ impl GatedAttentionBlock {
         // sequence's `pregate` slice is complete.
         let fork_streams = match self.batch_fork.as_ref() {
             Some((streams, fork, _)) if n > 1 => {
-                fork.record(stream)?;
+                Cuda::record_event(fork, stream)?;
                 for side in streams.iter().take(n - 1) {
-                    side.wait(fork)?;
+                    Cuda::wait_event(side, fork)?;
                 }
                 Some(streams)
             }
@@ -2448,8 +2450,8 @@ impl GatedAttentionBlock {
         }
         if let (Some(streams), Some((_, _, joins))) = (fork_streams, self.batch_fork.as_ref()) {
             for (side, join) in streams.iter().zip(joins).take(n - 1) {
-                join.record(side)?;
-                stream.wait(join)?;
+                Cuda::record_event(join, side)?;
+                Cuda::wait_event(stream, join)?;
             }
         }
         k.ops.sigmoid_gate(
@@ -2530,7 +2532,7 @@ fn projection_weight(
     } else {
         0
     };
-    Ok((stream.clone_htod(bytes)?, format, exponent))
+    Ok((Cuda::upload(stream, bytes)?, format, exponent))
 }
 
 /// Copy a resident f32 norm vector into a typed buffer.
@@ -2567,7 +2569,7 @@ fn f32_weight(
         .copied()
         .map(f32::from_le_bytes)
         .collect();
-    Ok(stream.clone_htod(values.as_slice())?)
+    Ok(Cuda::upload(stream, values.as_slice())?)
 }
 
 /// Layers of `config` that are this block shape.
@@ -2600,11 +2602,11 @@ mod tests {
             println!("SKIPPED: no CUDA driver present");
             return;
         }
-        let Ok(ctx) = CudaContext::new(0) else {
+        let Ok(ctx) = Cuda::open(0) else {
             println!("SKIPPED: could not create CUDA context");
             return;
         };
-        let stream = ctx.default_stream();
+        let stream = Cuda::default_stream(&ctx);
         // One q8_0 block per position: 32 codes and one scale are 17 words,
         // against 32 for the binary16 half.
         let formats = KvFormats {
@@ -2618,13 +2620,13 @@ mod tests {
         assert_eq!(source.bytes(), (max_seq * (17 + 32) * 2) as u64);
         let keys: Vec<u16> = (0..max_seq * 17).map(|i| i as u16 + 7).collect();
         let values: Vec<u16> = (0..max_seq * 32).map(|i| i as u16 + 3000).collect();
-        stream.memcpy_htod(&keys, &mut source.k).unwrap();
-        stream.memcpy_htod(&values, &mut source.v).unwrap();
+        Cuda::copy_from_host(&stream, &keys, &mut source.k, 0).unwrap();
+        Cuda::copy_from_host(&stream, &values, &mut source.v, 0).unwrap();
         // SAFETY: snapshot_range_into writes every element that is read.
         let mut prefix = unsafe {
             HostKvPrefix {
-                k: ctx.alloc_pinned::<u16>(max_seq * 17).unwrap(),
-                v: ctx.alloc_pinned::<u16>(max_seq * 32).unwrap(),
+                k: Cuda::alloc_host::<u16>(&ctx, max_seq * 17).unwrap(),
+                v: Cuda::alloc_host::<u16>(&ctx, max_seq * 32).unwrap(),
             }
         };
         let (start, positions) = (2, 7);
@@ -2636,7 +2638,7 @@ mod tests {
             .unwrap();
         for (device, expected, row) in [(&destination.k, &keys, 17), (&destination.v, &values, 32)]
         {
-            let actual = stream.clone_dtoh(device).unwrap();
+            let actual = Cuda::download(&stream, device).unwrap();
             let live = start * row..positions * row;
             assert_eq!(&actual[live.clone()], &expected[live.clone()]);
             assert!(actual[..live.start].iter().all(|&w| w == 0));
@@ -2650,37 +2652,33 @@ mod tests {
             println!("SKIPPED: no CUDA driver present");
             return;
         }
-        let ctx = match CudaContext::new(0) {
+        let ctx = match Cuda::open(0) {
             Ok(ctx) => ctx,
             Err(error) => {
                 println!("SKIPPED: could not create CUDA context: {error}");
                 return;
             }
         };
-        let capture = ctx.new_stream().unwrap();
-        let restore = ctx.new_stream().unwrap();
+        let capture = Cuda::new_stream(&ctx).unwrap();
+        let restore = Cuda::new_stream(&ctx).unwrap();
         let mut source = KvCache::with_kv_dim(&capture, 8, 8).unwrap();
         let mut destination = KvCache::with_kv_dim(&restore, 8, 8).unwrap();
         let keys: Vec<u16> = (0..64).map(|i| i + 10).collect();
         let values: Vec<u16> = (0..64).map(|i| i + 1000).collect();
-        capture.memcpy_htod(&keys, &mut source.k).unwrap();
-        capture.memcpy_htod(&values, &mut source.v).unwrap();
+        Cuda::copy_from_host(&capture, &keys, &mut source.k, 0).unwrap();
+        Cuda::copy_from_host(&capture, &values, &mut source.v, 0).unwrap();
         // SAFETY: initialize all host elements before any access or transfer.
         let mut prefix = unsafe {
             HostKvPrefix {
-                k: ctx.alloc_pinned::<u16>(64).unwrap(),
-                v: ctx.alloc_pinned::<u16>(64).unwrap(),
+                k: Cuda::alloc_host::<u16>(&ctx, 64).unwrap(),
+                v: Cuda::alloc_host::<u16>(&ctx, 64).unwrap(),
             }
         };
         for (start, positions) in [(0, 0), (1, 4), (0, 8)] {
-            prefix.k.as_mut_slice().unwrap().fill(0x5a5a);
-            prefix.v.as_mut_slice().unwrap().fill(0x5a5a);
-            restore
-                .memcpy_htod(&[0xcdabu16; 64], &mut destination.k)
-                .unwrap();
-            restore
-                .memcpy_htod(&[0xcdabu16; 64], &mut destination.v)
-                .unwrap();
+            Cuda::host_slice_mut(&mut prefix.k).unwrap().fill(0x5a5a);
+            Cuda::host_slice_mut(&mut prefix.v).unwrap().fill(0x5a5a);
+            Cuda::copy_from_host(&restore, &[0xcdabu16; 64], &mut destination.k, 0).unwrap();
+            Cuda::copy_from_host(&restore, &[0xcdabu16; 64], &mut destination.v, 0).unwrap();
             source
                 .snapshot_range_into(&capture, start, positions, &mut prefix)
                 .unwrap();
@@ -2689,18 +2687,18 @@ mod tests {
             destination
                 .restore_prefix(&restore, &prefix, start, positions)
                 .unwrap();
-            restore.synchronize().unwrap();
+            Cuda::synchronize(&restore).unwrap();
             let first = start * 8;
             let elements = (positions - start) * 8;
             for (host, device, expected) in [
                 (&prefix.k, &destination.k, &keys),
                 (&prefix.v, &destination.v, &values),
             ] {
-                let host = host.as_slice().unwrap();
+                let host = Cuda::host_slice(host).unwrap();
                 assert_eq!(&host[..elements], &expected[first..first + elements]);
                 assert!(host[elements..].iter().all(|&v| v == 0x5a5a));
-                let actual = restore.clone_dtoh(device).unwrap();
-                restore.synchronize().unwrap();
+                let actual = Cuda::download(&restore, device).unwrap();
+                Cuda::synchronize(&restore).unwrap();
                 assert_eq!(
                     &actual[first..first + elements],
                     &expected[first..first + elements]

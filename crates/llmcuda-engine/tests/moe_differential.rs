@@ -41,6 +41,8 @@
 //! SKIPS — reporting that it skipped — without a driver, a supported device,
 //! or the model file.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -179,7 +181,7 @@ fn device() -> Option<Arc<CudaContext>> {
         println!("SKIPPED: no CUDA driver present");
         return None;
     }
-    let ctx = match CudaContext::new(0) {
+    let ctx = match Cuda::open(0) {
         Ok(c) => c,
         Err(e) => {
             println!("SKIPPED: could not create a context on device 0: {e}");
@@ -292,11 +294,9 @@ fn device_routing(
     logits: &CudaSlice<f32>,
 ) -> (Vec<i32>, Vec<f32>) {
     kernels.route(stream, buffers, logits).expect("route");
-    let ids = stream.clone_dtoh(buffers.topk_ids()).expect("ids back");
-    let weights = stream
-        .clone_dtoh(buffers.topk_weights())
-        .expect("weights back");
-    stream.synchronize().expect("sync");
+    let ids = Cuda::download(stream, buffers.topk_ids()).expect("ids back");
+    let weights = Cuda::download(stream, buffers.topk_weights()).expect("weights back");
+    Cuda::synchronize(stream).expect("sync");
     (ids, weights)
 }
 
@@ -317,7 +317,7 @@ fn device_ids_for(ids: &[i32], token: usize, top_k: usize) -> Vec<u32> {
 fn device_routing_selects_exactly_the_same_experts_as_route_batch() {
     let Some(ctx) = device() else { return };
     let g = geometry();
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let kernels = MoeKernels::new(&ctx, g).expect("kernels must compile for sm_75");
     let mut buffers = kernels.buffers(&stream).expect("buffers allocate");
 
@@ -331,7 +331,7 @@ fn device_routing_selects_exactly_the_same_experts_as_route_batch() {
     let all: Vec<f32> = live.concat();
     assert_carries_signal("router logits", &all);
 
-    let d_logits = stream.clone_htod(&flat).expect("upload logits");
+    let d_logits = Cuda::upload(&stream, &flat).expect("upload logits");
     kernels
         .set_valid_tokens(&stream, &mut buffers, NUM_TOKENS)
         .expect("valid_tokens");
@@ -401,12 +401,12 @@ fn an_exact_tie_across_every_expert_resolves_to_the_lowest_indices() {
     // different again on the next run.
     let Some(ctx) = device() else { return };
     let g = geometry();
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let kernels = MoeKernels::new(&ctx, g).expect("compiles");
     let mut buffers = kernels.buffers(&stream).expect("buffers");
 
     let flat = vec![0.5f32; g.max_tokens * g.num_experts];
-    let d_logits = stream.clone_htod(&flat).expect("upload");
+    let d_logits = Cuda::upload(&stream, &flat).expect("upload");
     kernels
         .set_valid_tokens(&stream, &mut buffers, NUM_TOKENS)
         .expect("valid_tokens");
@@ -441,12 +441,12 @@ fn an_exact_tie_across_every_expert_resolves_to_the_lowest_indices() {
 fn device_dispatch_tables_match_moe_align_block_size_including_padding() {
     let Some(ctx) = device() else { return };
     let g = geometry();
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let kernels = MoeKernels::new(&ctx, g).expect("compiles");
     let mut buffers = kernels.buffers(&stream).expect("buffers");
 
     let (live, flat) = router_logits(&g, DISPATCH_SEED);
-    let d_logits = stream.clone_htod(&flat).expect("upload logits");
+    let d_logits = Cuda::upload(&stream, &flat).expect("upload logits");
     kernels
         .set_valid_tokens(&stream, &mut buffers, NUM_TOKENS)
         .expect("valid_tokens");
@@ -468,16 +468,10 @@ fn device_dispatch_tables_match_moe_align_block_size_including_padding() {
     kernels
         .build_dispatch(&stream, &mut buffers)
         .expect("dispatch");
-    let d_sorted = stream
-        .clone_dtoh(buffers.sorted_token_ids())
-        .expect("sorted back");
-    let d_experts = stream
-        .clone_dtoh(buffers.expert_ids())
-        .expect("expert ids back");
-    let d_post_pad = stream
-        .clone_dtoh(buffers.num_tokens_post_pad())
-        .expect("post-pad back");
-    stream.synchronize().expect("sync");
+    let d_sorted = Cuda::download(&stream, buffers.sorted_token_ids()).expect("sorted back");
+    let d_experts = Cuda::download(&stream, buffers.expert_ids()).expect("expert ids back");
+    let d_post_pad = Cuda::download(&stream, buffers.num_tokens_post_pad()).expect("post-pad back");
+    Cuda::synchronize(&stream).expect("sync");
 
     let expected = moe_align_block_size(&topk_ids, g.block_size, g.num_experts);
     let sentinel = padding_sentinel(NUM_TOKENS, g.experts_per_token);
@@ -564,7 +558,7 @@ fn device_dispatch_tables_match_the_reference_at_a_prefill_width() {
         max_tokens: 2048,
         ..geometry()
     };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let kernels = MoeKernels::new(&ctx, g).expect("compiles");
     let mut buffers = kernels.buffers(&stream).expect("buffers");
 
@@ -574,7 +568,7 @@ fn device_dispatch_tables_match_the_reference_at_a_prefill_width() {
         .collect();
     let mut flat: Vec<f32> = live.iter().flatten().copied().collect();
     flat.resize(g.max_tokens * g.num_experts, -1.0e30);
-    let d_logits = stream.clone_htod(&flat).expect("upload logits");
+    let d_logits = Cuda::upload(&stream, &flat).expect("upload logits");
     kernels
         .set_valid_tokens(&stream, &mut buffers, LIVE)
         .expect("valid_tokens");
@@ -593,16 +587,10 @@ fn device_dispatch_tables_match_the_reference_at_a_prefill_width() {
     kernels
         .build_dispatch(&stream, &mut buffers)
         .expect("dispatch");
-    let d_sorted = stream
-        .clone_dtoh(buffers.sorted_token_ids())
-        .expect("sorted back");
-    let d_experts = stream
-        .clone_dtoh(buffers.expert_ids())
-        .expect("expert ids back");
-    let d_post_pad = stream
-        .clone_dtoh(buffers.num_tokens_post_pad())
-        .expect("post-pad back");
-    stream.synchronize().expect("sync");
+    let d_sorted = Cuda::download(&stream, buffers.sorted_token_ids()).expect("sorted back");
+    let d_experts = Cuda::download(&stream, buffers.expert_ids()).expect("expert ids back");
+    let d_post_pad = Cuda::download(&stream, buffers.num_tokens_post_pad()).expect("post-pad back");
+    Cuda::synchronize(&stream).expect("sync");
 
     let expected = moe_align_block_size(&topk_ids, g.block_size, g.num_experts);
     let sentinel = padding_sentinel(LIVE, g.experts_per_token);
@@ -672,7 +660,7 @@ fn grouped_forward_matches_the_reference(g: MoeGeometry) {
     let config = ModelConfig::qwen3_6_35b_a3b();
     let schema = WeightSchema::new(&config);
     let directory = schema.resolve(&file).expect("schema must resolve");
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let mut kernels = MoeKernels::new(&ctx, g).expect("compiles");
     let mut buffers = kernels.buffers(&stream).expect("buffers");
 
@@ -713,25 +701,22 @@ fn grouped_forward_matches_the_reference(g: MoeGeometry) {
     let t0 = Instant::now();
     // Through `to_device_layout`, exactly as `MoeLayerWeights::upload` does:
     // the kernels index superblocks by the device stride.
-    let d_gate = stream
-        .clone_htod(&*to_device_layout(
-            quant_of(stacks[0].info.ggml_type),
-            bytes[0],
-        ))
-        .expect("upload gate");
-    let d_up = stream
-        .clone_htod(&*to_device_layout(
-            quant_of(stacks[1].info.ggml_type),
-            bytes[1],
-        ))
-        .expect("upload up");
-    let d_down = stream
-        .clone_htod(&*to_device_layout(
-            quant_of(stacks[2].info.ggml_type),
-            bytes[2],
-        ))
-        .expect("upload down");
-    stream.synchronize().expect("sync");
+    let d_gate = Cuda::upload(
+        &stream,
+        &to_device_layout(quant_of(stacks[0].info.ggml_type), bytes[0]),
+    )
+    .expect("upload gate");
+    let d_up = Cuda::upload(
+        &stream,
+        &to_device_layout(quant_of(stacks[1].info.ggml_type), bytes[1]),
+    )
+    .expect("upload up");
+    let d_down = Cuda::upload(
+        &stream,
+        &to_device_layout(quant_of(stacks[2].info.ggml_type), bytes[2]),
+    )
+    .expect("upload down");
+    Cuda::synchronize(&stream).expect("sync");
     println!(
         "uploaded {:.1} MiB of quantized expert weights in {:.2?}",
         bytes.iter().map(|b| b.len()).sum::<usize>() as f64 / (1024.0 * 1024.0),
@@ -747,10 +732,10 @@ fn grouped_forward_matches_the_reference(g: MoeGeometry) {
     assert_carries_signal("hidden states", &live_hidden);
     let mut flat_hidden = live_hidden.clone();
     flat_hidden.resize(g.max_tokens * g.hidden, 0.0);
-    let d_hidden = stream.clone_htod(&flat_hidden).expect("upload hidden");
+    let d_hidden = Cuda::upload(&stream, &flat_hidden).expect("upload hidden");
 
     let (live_logits, flat_logits) = router_logits(&g, GEMM_ROUTE_SEED);
-    let d_logits = stream.clone_htod(&flat_logits).expect("upload logits");
+    let d_logits = Cuda::upload(&stream, &flat_logits).expect("upload logits");
 
     // --- device ------------------------------------------------------------
     kernels
@@ -763,9 +748,8 @@ fn grouped_forward_matches_the_reference(g: MoeGeometry) {
         .build_dispatch(&stream, &mut buffers)
         .expect("dispatch");
 
-    let mut d_out = stream
-        .alloc_zeros::<f32>(g.max_tokens * g.hidden)
-        .expect("out allocates");
+    let mut d_out =
+        Cuda::alloc_zeros::<f32>(&stream, g.max_tokens * g.hidden).expect("out allocates");
     let gate = QuantTensor {
         bytes: &d_gate,
         quant: quant_of(stacks[0].info.ggml_type),
@@ -791,10 +775,10 @@ fn grouped_forward_matches_the_reference(g: MoeGeometry) {
     kernels
         .grouped_forward(&stream, &mut buffers, gate, up, down, &d_hidden, &mut d_out)
         .expect("grouped forward, integer tensor cores");
-    stream.synchronize().expect("sync");
+    Cuda::synchronize(&stream).expect("sync");
     let mma_time = t_mma.elapsed();
-    let mma_full = stream.clone_dtoh(&d_out).expect("out back");
-    stream.synchronize().expect("sync");
+    let mma_full = Cuda::download(&stream, &d_out).expect("out back");
+    Cuda::synchronize(&stream).expect("sync");
     let mma_out: Vec<f32> = mma_full[..NUM_TOKENS * g.hidden].to_vec();
 
     kernels.disable_tensor_cores();
@@ -802,11 +786,11 @@ fn grouped_forward_matches_the_reference(g: MoeGeometry) {
     kernels
         .grouped_forward(&stream, &mut buffers, gate, up, down, &d_hidden, &mut d_out)
         .expect("grouped forward");
-    stream.synchronize().expect("sync");
+    Cuda::synchronize(&stream).expect("sync");
     let gpu_time = t1.elapsed();
-    let full_out = stream.clone_dtoh(&d_out).expect("out back");
-    let device_ids = stream.clone_dtoh(buffers.topk_ids()).expect("ids back");
-    stream.synchronize().expect("sync");
+    let full_out = Cuda::download(&stream, &d_out).expect("out back");
+    let device_ids = Cuda::download(&stream, buffers.topk_ids()).expect("ids back");
+    Cuda::synchronize(&stream).expect("sync");
     let device_out: Vec<f32> = full_out[..NUM_TOKENS * g.hidden].to_vec();
     println!(
         "device grouped forward (3 launches + one memset): fp32 {gpu_time:.2?},          int8 tensor cores {mma_time:.2?}"
@@ -960,7 +944,7 @@ fn the_shared_expert_runs_for_every_token_with_no_routing() {
     let schema = WeightSchema::new(&config);
     let directory = schema.resolve(&file).expect("schema resolves");
     let g = geometry();
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let kernels = MoeKernels::new(&ctx, g).expect("compiles");
     let mut buffers = kernels.buffers(&stream).expect("buffers");
 
@@ -992,24 +976,21 @@ fn the_shared_expert_runs_for_every_token_with_no_routing() {
     };
     assert_carries_signal("shared expert weights", &host.gate);
 
-    let d_gate = stream
-        .clone_htod(&*to_device_layout(
-            quant_of(entries[0].info.ggml_type),
-            bytes[0],
-        ))
-        .expect("upload");
-    let d_up = stream
-        .clone_htod(&*to_device_layout(
-            quant_of(entries[1].info.ggml_type),
-            bytes[1],
-        ))
-        .expect("upload");
-    let d_down = stream
-        .clone_htod(&*to_device_layout(
-            quant_of(entries[2].info.ggml_type),
-            bytes[2],
-        ))
-        .expect("upload");
+    let d_gate = Cuda::upload(
+        &stream,
+        &to_device_layout(quant_of(entries[0].info.ggml_type), bytes[0]),
+    )
+    .expect("upload");
+    let d_up = Cuda::upload(
+        &stream,
+        &to_device_layout(quant_of(entries[1].info.ggml_type), bytes[1]),
+    )
+    .expect("upload");
+    let d_down = Cuda::upload(
+        &stream,
+        &to_device_layout(quant_of(entries[2].info.ggml_type), bytes[2]),
+    )
+    .expect("upload");
 
     let mut rng = Xorshift64Star::new(SHARED_INPUT_SEED);
     let hidden_states: Vec<Vec<f32>> = (0..NUM_TOKENS)
@@ -1018,11 +999,9 @@ fn the_shared_expert_runs_for_every_token_with_no_routing() {
     let mut flat_hidden: Vec<f32> = hidden_states.concat();
     assert_carries_signal("hidden states", &flat_hidden);
     flat_hidden.resize(g.max_tokens * g.hidden, 0.0);
-    let d_hidden = stream.clone_htod(&flat_hidden).expect("upload");
+    let d_hidden = Cuda::upload(&stream, &flat_hidden).expect("upload");
 
-    let mut d_out = stream
-        .alloc_zeros::<f32>(g.max_tokens * g.hidden)
-        .expect("out");
+    let mut d_out = Cuda::alloc_zeros::<f32>(&stream, g.max_tokens * g.hidden).expect("out");
     kernels
         .set_valid_tokens(&stream, &mut buffers, NUM_TOKENS)
         .expect("valid_tokens");
@@ -1046,8 +1025,8 @@ fn the_shared_expert_runs_for_every_token_with_no_routing() {
             &mut d_out,
         )
         .expect("shared expert");
-    let device_out = stream.clone_dtoh(&d_out).expect("out back");
-    stream.synchronize().expect("sync");
+    let device_out = Cuda::download(&stream, &d_out).expect("out back");
+    Cuda::synchronize(&stream).expect("sync");
 
     let reference: Vec<f32> = hidden_states
         .iter()
@@ -1108,13 +1087,13 @@ fn the_one_token_dispatch_matches_the_reference_slot_for_slot() {
     let Some(ctx) = device() else { return };
     let mut g = geometry();
     g.max_tokens = 1;
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let kernels = MoeKernels::new(&ctx, g).expect("compiles");
     let mut buffers = kernels.buffers(&stream).expect("buffers");
 
     let mut rng = Xorshift64Star::new(DISPATCH_SEED ^ 0x00D1_5A7C);
     let live = vec![rng.vec_f32(g.num_experts, -8.0, 8.0)];
-    let d_logits = stream.clone_htod(&live[0]).expect("upload logits");
+    let d_logits = Cuda::upload(&stream, &live[0]).expect("upload logits");
     kernels
         .set_valid_tokens(&stream, &mut buffers, 1)
         .expect("valid_tokens");
@@ -1131,16 +1110,10 @@ fn the_one_token_dispatch_matches_the_reference_slot_for_slot() {
     kernels
         .build_dispatch(&stream, &mut buffers)
         .expect("dispatch");
-    let d_sorted = stream
-        .clone_dtoh(buffers.sorted_token_ids())
-        .expect("sorted back");
-    let d_experts = stream
-        .clone_dtoh(buffers.expert_ids())
-        .expect("expert ids back");
-    let d_post_pad = stream
-        .clone_dtoh(buffers.num_tokens_post_pad())
-        .expect("post-pad back");
-    stream.synchronize().expect("sync");
+    let d_sorted = Cuda::download(&stream, buffers.sorted_token_ids()).expect("sorted back");
+    let d_experts = Cuda::download(&stream, buffers.expert_ids()).expect("expert ids back");
+    let d_post_pad = Cuda::download(&stream, buffers.num_tokens_post_pad()).expect("post-pad back");
+    Cuda::synchronize(&stream).expect("sync");
 
     let expected = moe_align_block_size(&topk_ids, g.block_size, g.num_experts);
     let sentinel = padding_sentinel(1, g.experts_per_token);
@@ -1200,7 +1173,7 @@ fn gemv_and_direct_isolate_the_one_live_token_case() {
     let config = ModelConfig::qwen3_6_35b_a3b();
     let schema = WeightSchema::new(&config);
     let directory = schema.resolve(&file).expect("schema must resolve");
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
 
     let stacks: Vec<_> = [Role::MoeGateExps, Role::MoeUpExps, Role::MoeDownExps]
         .iter()
@@ -1214,25 +1187,22 @@ fn gemv_and_direct_isolate_the_one_live_token_case() {
         .iter()
         .map(|e| file.tensor_bytes(&e.spec.name).expect("tensor readable"))
         .collect();
-    let d_gate = stream
-        .clone_htod(&*to_device_layout(
-            quant_of(stacks[0].info.ggml_type),
-            bytes[0],
-        ))
-        .expect("upload gate");
-    let d_up = stream
-        .clone_htod(&*to_device_layout(
-            quant_of(stacks[1].info.ggml_type),
-            bytes[1],
-        ))
-        .expect("upload up");
-    let d_down = stream
-        .clone_htod(&*to_device_layout(
-            quant_of(stacks[2].info.ggml_type),
-            bytes[2],
-        ))
-        .expect("upload down");
-    stream.synchronize().expect("sync");
+    let d_gate = Cuda::upload(
+        &stream,
+        &to_device_layout(quant_of(stacks[0].info.ggml_type), bytes[0]),
+    )
+    .expect("upload gate");
+    let d_up = Cuda::upload(
+        &stream,
+        &to_device_layout(quant_of(stacks[1].info.ggml_type), bytes[1]),
+    )
+    .expect("upload up");
+    let d_down = Cuda::upload(
+        &stream,
+        &to_device_layout(quant_of(stacks[2].info.ggml_type), bytes[2]),
+    )
+    .expect("upload down");
+    Cuda::synchronize(&stream).expect("sync");
 
     let mut rng = Xorshift64Star::new(0x_5EED_BB01);
     let hidden: Vec<f32> = rng.vec_f32(config.hidden_size as usize, -1.0, 1.0);
@@ -1271,10 +1241,10 @@ fn gemv_and_direct_isolate_the_one_live_token_case() {
 
         let mut flat_hidden = hidden.clone();
         flat_hidden.resize(max_tokens * g.hidden, 0.0);
-        let d_hidden = stream.clone_htod(&flat_hidden).expect("upload hidden");
+        let d_hidden = Cuda::upload(&stream, &flat_hidden).expect("upload hidden");
         let mut flat_logits = logits.clone();
         flat_logits.resize(max_tokens * g.num_experts, -1.0e30);
-        let d_logits = stream.clone_htod(&flat_logits).expect("upload logits");
+        let d_logits = Cuda::upload(&stream, &flat_logits).expect("upload logits");
 
         kernels
             .set_valid_tokens(&stream, &mut buffers, 1)
@@ -1286,15 +1256,14 @@ fn gemv_and_direct_isolate_the_one_live_token_case() {
             .build_dispatch(&stream, &mut buffers)
             .expect("dispatch");
 
-        let mut d_out = stream
-            .alloc_zeros::<f32>(max_tokens * g.hidden)
-            .expect("out allocates");
+        let mut d_out =
+            Cuda::alloc_zeros::<f32>(&stream, max_tokens * g.hidden).expect("out allocates");
         kernels
             .grouped_forward(&stream, &mut buffers, gate, up, down, &d_hidden, &mut d_out)
             .expect("grouped forward");
-        stream.synchronize().expect("sync");
-        let full = stream.clone_dtoh(&d_out).expect("out back");
-        stream.synchronize().expect("sync");
+        Cuda::synchronize(&stream).expect("sync");
+        let full = Cuda::download(&stream, &d_out).expect("out back");
+        Cuda::synchronize(&stream).expect("sync");
         full[..g.hidden].to_vec()
     };
 
@@ -1332,7 +1301,7 @@ fn gemv_and_direct_isolate_the_two_live_token_case() {
     let config = ModelConfig::qwen3_6_35b_a3b();
     let schema = WeightSchema::new(&config);
     let directory = schema.resolve(&file).expect("schema must resolve");
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
 
     let stacks: Vec<_> = [Role::MoeGateExps, Role::MoeUpExps, Role::MoeDownExps]
         .iter()
@@ -1346,25 +1315,22 @@ fn gemv_and_direct_isolate_the_two_live_token_case() {
         .iter()
         .map(|e| file.tensor_bytes(&e.spec.name).expect("tensor readable"))
         .collect();
-    let d_gate = stream
-        .clone_htod(&*to_device_layout(
-            quant_of(stacks[0].info.ggml_type),
-            bytes[0],
-        ))
-        .expect("upload gate");
-    let d_up = stream
-        .clone_htod(&*to_device_layout(
-            quant_of(stacks[1].info.ggml_type),
-            bytes[1],
-        ))
-        .expect("upload up");
-    let d_down = stream
-        .clone_htod(&*to_device_layout(
-            quant_of(stacks[2].info.ggml_type),
-            bytes[2],
-        ))
-        .expect("upload down");
-    stream.synchronize().expect("sync");
+    let d_gate = Cuda::upload(
+        &stream,
+        &to_device_layout(quant_of(stacks[0].info.ggml_type), bytes[0]),
+    )
+    .expect("upload gate");
+    let d_up = Cuda::upload(
+        &stream,
+        &to_device_layout(quant_of(stacks[1].info.ggml_type), bytes[1]),
+    )
+    .expect("upload up");
+    let d_down = Cuda::upload(
+        &stream,
+        &to_device_layout(quant_of(stacks[2].info.ggml_type), bytes[2]),
+    )
+    .expect("upload down");
+    Cuda::synchronize(&stream).expect("sync");
 
     let mut rng = Xorshift64Star::new(0x_5EED_BB02);
     let hidden0: Vec<f32> = rng.vec_f32(config.hidden_size as usize, -1.0, 1.0);
@@ -1399,8 +1365,8 @@ fn gemv_and_direct_isolate_the_two_live_token_case() {
         let mut kernels = MoeKernels::new(&ctx, g).expect("compiles");
         kernels.disable_tensor_cores();
         let mut buffers = kernels.buffers(&stream).expect("buffers");
-        let d_hidden = stream.clone_htod(&hidden0).expect("upload hidden");
-        let d_logits = stream.clone_htod(&logits).expect("upload logits");
+        let d_hidden = Cuda::upload(&stream, &hidden0).expect("upload hidden");
+        let d_logits = Cuda::upload(&stream, &logits).expect("upload logits");
         kernels
             .set_valid_tokens(&stream, &mut buffers, 1)
             .expect("valid_tokens");
@@ -1410,13 +1376,13 @@ fn gemv_and_direct_isolate_the_two_live_token_case() {
         kernels
             .build_dispatch(&stream, &mut buffers)
             .expect("dispatch");
-        let mut d_out = stream.alloc_zeros::<f32>(g.hidden).expect("out allocates");
+        let mut d_out = Cuda::alloc_zeros::<f32>(&stream, g.hidden).expect("out allocates");
         kernels
             .grouped_forward(&stream, &mut buffers, gate, up, down, &d_hidden, &mut d_out)
             .expect("grouped forward");
-        stream.synchronize().expect("sync");
-        let full = stream.clone_dtoh(&d_out).expect("out back");
-        stream.synchronize().expect("sync");
+        Cuda::synchronize(&stream).expect("sync");
+        let full = Cuda::download(&stream, &d_out).expect("out back");
+        Cuda::synchronize(&stream).expect("sync");
         full
     };
 
@@ -1434,10 +1400,10 @@ fn gemv_and_direct_isolate_the_two_live_token_case() {
         let mut buffers = kernels.buffers(&stream).expect("buffers");
         let mut flat_hidden = hidden0.clone();
         flat_hidden.extend_from_slice(&hidden1);
-        let d_hidden = stream.clone_htod(&flat_hidden).expect("upload hidden");
+        let d_hidden = Cuda::upload(&stream, &flat_hidden).expect("upload hidden");
         let mut flat_logits = logits.clone();
         flat_logits.extend_from_slice(&logits);
-        let d_logits = stream.clone_htod(&flat_logits).expect("upload logits");
+        let d_logits = Cuda::upload(&stream, &flat_logits).expect("upload logits");
         kernels
             .set_valid_tokens(&stream, &mut buffers, 2)
             .expect("valid_tokens");
@@ -1450,23 +1416,21 @@ fn gemv_and_direct_isolate_the_two_live_token_case() {
         // Confirm the routing this test's whole premise depends on: both
         // tokens really did route to the same experts, not an artifact of a
         // router tie-break this test did not anticipate.
-        let ids = stream.clone_dtoh(buffers.topk_ids()).expect("ids back");
-        stream.synchronize().expect("sync");
+        let ids = Cuda::download(&stream, buffers.topk_ids()).expect("ids back");
+        Cuda::synchronize(&stream).expect("sync");
         assert_eq!(
             device_ids_for(&ids, 0, g.experts_per_token),
             device_ids_for(&ids, 1, g.experts_per_token),
             "both tokens must route to the same experts for this probe to \
              exercise bucket_live == 2",
         );
-        let mut d_out = stream
-            .alloc_zeros::<f32>(2 * g.hidden)
-            .expect("out allocates");
+        let mut d_out = Cuda::alloc_zeros::<f32>(&stream, 2 * g.hidden).expect("out allocates");
         kernels
             .grouped_forward(&stream, &mut buffers, gate, up, down, &d_hidden, &mut d_out)
             .expect("grouped forward");
-        stream.synchronize().expect("sync");
-        let full = stream.clone_dtoh(&d_out).expect("out back");
-        stream.synchronize().expect("sync");
+        Cuda::synchronize(&stream).expect("sync");
+        let full = Cuda::download(&stream, &d_out).expect("out back");
+        Cuda::synchronize(&stream).expect("sync");
         full[..g.hidden].to_vec()
     };
 
@@ -1503,7 +1467,7 @@ fn the_exact_regime_at_eight_tokens_matches_the_gemv_token_for_token() {
     let config = ModelConfig::qwen3_6_35b_a3b();
     let schema = WeightSchema::new(&config);
     let directory = schema.resolve(&file).expect("schema must resolve");
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
 
     let stacks: Vec<_> = [Role::MoeGateExps, Role::MoeUpExps, Role::MoeDownExps]
         .iter()
@@ -1517,25 +1481,22 @@ fn the_exact_regime_at_eight_tokens_matches_the_gemv_token_for_token() {
         .iter()
         .map(|e| file.tensor_bytes(&e.spec.name).expect("tensor readable"))
         .collect();
-    let d_gate = stream
-        .clone_htod(&*to_device_layout(
-            quant_of(stacks[0].info.ggml_type),
-            bytes[0],
-        ))
-        .expect("upload gate");
-    let d_up = stream
-        .clone_htod(&*to_device_layout(
-            quant_of(stacks[1].info.ggml_type),
-            bytes[1],
-        ))
-        .expect("upload up");
-    let d_down = stream
-        .clone_htod(&*to_device_layout(
-            quant_of(stacks[2].info.ggml_type),
-            bytes[2],
-        ))
-        .expect("upload down");
-    stream.synchronize().expect("sync");
+    let d_gate = Cuda::upload(
+        &stream,
+        &to_device_layout(quant_of(stacks[0].info.ggml_type), bytes[0]),
+    )
+    .expect("upload gate");
+    let d_up = Cuda::upload(
+        &stream,
+        &to_device_layout(quant_of(stacks[1].info.ggml_type), bytes[1]),
+    )
+    .expect("upload up");
+    let d_down = Cuda::upload(
+        &stream,
+        &to_device_layout(quant_of(stacks[2].info.ggml_type), bytes[2]),
+    )
+    .expect("upload down");
+    Cuda::synchronize(&stream).expect("sync");
 
     const WIDTH: usize = 8;
     let mut rng = Xorshift64Star::new(0x_5EED_BB03);
@@ -1572,8 +1533,8 @@ fn the_exact_regime_at_eight_tokens_matches_the_gemv_token_for_token() {
         let mut kernels = MoeKernels::new(&ctx, g).expect("compiles");
         kernels.disable_tensor_cores();
         let mut buffers = kernels.buffers(&stream).expect("buffers");
-        let d_hidden = stream.clone_htod(&hiddens[t]).expect("upload hidden");
-        let d_logits = stream.clone_htod(&token_logits[t]).expect("upload logits");
+        let d_hidden = Cuda::upload(&stream, &hiddens[t]).expect("upload hidden");
+        let d_logits = Cuda::upload(&stream, &token_logits[t]).expect("upload logits");
         kernels
             .set_valid_tokens(&stream, &mut buffers, 1)
             .expect("valid_tokens");
@@ -1583,15 +1544,15 @@ fn the_exact_regime_at_eight_tokens_matches_the_gemv_token_for_token() {
         kernels
             .build_dispatch(&stream, &mut buffers)
             .expect("dispatch");
-        let mut d_out = stream.alloc_zeros::<f32>(g.hidden).expect("out allocates");
+        let mut d_out = Cuda::alloc_zeros::<f32>(&stream, g.hidden).expect("out allocates");
         kernels
             .grouped_forward(&stream, &mut buffers, gate, up, down, &d_hidden, &mut d_out)
             .expect("grouped forward");
-        stream.synchronize().expect("sync");
-        let full = stream.clone_dtoh(&d_out).expect("out back");
-        let ids = stream.clone_dtoh(buffers.topk_ids()).expect("ids back");
-        let partial = stream.clone_dtoh(buffers.partial()).expect("partial back");
-        stream.synchronize().expect("sync");
+        Cuda::synchronize(&stream).expect("sync");
+        let full = Cuda::download(&stream, &d_out).expect("out back");
+        let ids = Cuda::download(&stream, buffers.topk_ids()).expect("ids back");
+        let partial = Cuda::download(&stream, buffers.partial()).expect("partial back");
+        Cuda::synchronize(&stream).expect("sync");
         (full, ids, partial)
     };
 
@@ -1608,26 +1569,24 @@ fn the_exact_regime_at_eight_tokens_matches_the_gemv_token_for_token() {
         kernels.set_exact_decode_regime(true);
         let mut buffers = kernels.buffers(&stream).expect("buffers");
         let flat_hidden: Vec<f32> = hiddens[..width].iter().flatten().copied().collect();
-        let d_hidden = stream.clone_htod(&flat_hidden).expect("upload hidden");
+        let d_hidden = Cuda::upload(&stream, &flat_hidden).expect("upload hidden");
         let flat_logits: Vec<f32> = token_logits[..width].iter().flatten().copied().collect();
-        let d_logits = stream.clone_htod(&flat_logits).expect("upload logits");
+        let d_logits = Cuda::upload(&stream, &flat_logits).expect("upload logits");
         kernels
             .set_valid_tokens(&stream, &mut buffers, width)
             .expect("valid_tokens");
         kernels
             .route_and_dispatch(&stream, &mut buffers, &d_logits)
             .expect("route");
-        let mut d_out = stream
-            .alloc_zeros::<f32>(width * g.hidden)
-            .expect("out allocates");
+        let mut d_out = Cuda::alloc_zeros::<f32>(&stream, width * g.hidden).expect("out allocates");
         kernels
             .grouped_forward(&stream, &mut buffers, gate, up, down, &d_hidden, &mut d_out)
             .expect("grouped forward");
-        stream.synchronize().expect("sync");
-        let full = stream.clone_dtoh(&d_out).expect("out back");
-        let ids = stream.clone_dtoh(buffers.topk_ids()).expect("ids back");
-        let partial = stream.clone_dtoh(buffers.partial()).expect("partial back");
-        stream.synchronize().expect("sync");
+        Cuda::synchronize(&stream).expect("sync");
+        let full = Cuda::download(&stream, &d_out).expect("out back");
+        let ids = Cuda::download(&stream, buffers.topk_ids()).expect("ids back");
+        let partial = Cuda::download(&stream, buffers.partial()).expect("partial back");
+        Cuda::synchronize(&stream).expect("sync");
         (full, ids, partial)
     };
 
@@ -1691,7 +1650,7 @@ fn shared_gemv_and_tiled_isolate_the_one_live_token_case() {
     let config = ModelConfig::qwen3_6_35b_a3b();
     let schema = WeightSchema::new(&config);
     let directory = schema.resolve(&file).expect("schema must resolve");
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
 
     let entries: Vec<_> = [Role::MoeSharedGate, Role::MoeSharedUp, Role::MoeSharedDown]
         .iter()
@@ -1705,25 +1664,22 @@ fn shared_gemv_and_tiled_isolate_the_one_live_token_case() {
         .iter()
         .map(|e| file.tensor_bytes(&e.spec.name).expect("readable"))
         .collect();
-    let d_gate = stream
-        .clone_htod(&*to_device_layout(
-            quant_of(entries[0].info.ggml_type),
-            bytes[0],
-        ))
-        .expect("upload gate");
-    let d_up = stream
-        .clone_htod(&*to_device_layout(
-            quant_of(entries[1].info.ggml_type),
-            bytes[1],
-        ))
-        .expect("upload up");
-    let d_down = stream
-        .clone_htod(&*to_device_layout(
-            quant_of(entries[2].info.ggml_type),
-            bytes[2],
-        ))
-        .expect("upload down");
-    stream.synchronize().expect("sync");
+    let d_gate = Cuda::upload(
+        &stream,
+        &to_device_layout(quant_of(entries[0].info.ggml_type), bytes[0]),
+    )
+    .expect("upload gate");
+    let d_up = Cuda::upload(
+        &stream,
+        &to_device_layout(quant_of(entries[1].info.ggml_type), bytes[1]),
+    )
+    .expect("upload up");
+    let d_down = Cuda::upload(
+        &stream,
+        &to_device_layout(quant_of(entries[2].info.ggml_type), bytes[2]),
+    )
+    .expect("upload down");
+    Cuda::synchronize(&stream).expect("sync");
 
     let mut rng = Xorshift64Star::new(0x_5EED_BB03);
     let hidden0: Vec<f32> = rng.vec_f32(config.hidden_size as usize, -1.0, 1.0);
@@ -1760,19 +1716,18 @@ fn shared_gemv_and_tiled_isolate_the_one_live_token_case() {
             flat.extend_from_slice(row);
         }
         flat.resize(max_tokens * g.hidden, 0.0);
-        let d_hidden = stream.clone_htod(&flat).expect("upload hidden");
+        let d_hidden = Cuda::upload(&stream, &flat).expect("upload hidden");
         kernels
             .set_valid_tokens(&stream, &mut buffers, rows.len())
             .expect("valid_tokens");
-        let mut d_out = stream
-            .alloc_zeros::<f32>(max_tokens * g.hidden)
-            .expect("out allocates");
+        let mut d_out =
+            Cuda::alloc_zeros::<f32>(&stream, max_tokens * g.hidden).expect("out allocates");
         kernels
             .shared_expert(&stream, &mut buffers, gate, up, down, &d_hidden, &mut d_out)
             .expect("shared expert");
-        stream.synchronize().expect("sync");
-        let full = stream.clone_dtoh(&d_out).expect("out back");
-        stream.synchronize().expect("sync");
+        Cuda::synchronize(&stream).expect("sync");
+        let full = Cuda::download(&stream, &d_out).expect("out back");
+        Cuda::synchronize(&stream).expect("sync");
         full[..g.hidden].to_vec()
     };
 
@@ -1819,7 +1774,7 @@ fn router_t1_and_tiled_isolate_the_same_row() {
     let config = ModelConfig::qwen3_6_35b_a3b();
     let schema = WeightSchema::new(&config);
     let directory = schema.resolve(&file).expect("schema must resolve");
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let eps = MoeBlock::eps_from(&config, &file);
 
     let mut rng = Xorshift64Star::new(0x_5EED_BB04);
@@ -1840,13 +1795,9 @@ fn router_t1_and_tiled_isolate_the_same_row() {
             residual.extend_from_slice(row);
         }
         residual.resize(max_tokens * hidden, 0.0);
-        let d_residual = stream.clone_htod(&residual).expect("upload residual");
-        let mut ffn_out = stream
-            .alloc_zeros::<f32>(max_tokens * hidden)
-            .expect("ffn_out");
-        let mut l_out = stream
-            .alloc_zeros::<f32>(max_tokens * hidden)
-            .expect("l_out");
+        let d_residual = Cuda::upload(&stream, &residual).expect("upload residual");
+        let mut ffn_out = Cuda::alloc_zeros::<f32>(&stream, max_tokens * hidden).expect("ffn_out");
+        let mut l_out = Cuda::alloc_zeros::<f32>(&stream, max_tokens * hidden).expect("l_out");
         block
             .forward(
                 &stream,
@@ -1857,11 +1808,9 @@ fn router_t1_and_tiled_isolate_the_same_row() {
                 &mut l_out,
             )
             .expect("moe forward");
-        stream.synchronize().expect("sync");
-        let logits = stream
-            .clone_dtoh(block.router_logits())
-            .expect("logits back");
-        stream.synchronize().expect("sync");
+        Cuda::synchronize(&stream).expect("sync");
+        let logits = Cuda::download(&stream, block.router_logits()).expect("logits back");
+        Cuda::synchronize(&stream).expect("sync");
         logits[..g.num_experts].to_vec()
     };
 
@@ -1912,7 +1861,7 @@ fn the_wide_router_is_the_hosts_mul_add_chain_bit_for_bit() {
     use llmcuda_engine::block::moe::{DEFAULT_RMS_EPS, MoeBlock};
 
     let Some(ctx) = device() else { return };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let config = ModelConfig::qwen3_6_35b_a3b();
     let hidden = config.hidden_size as usize;
 
@@ -1932,8 +1881,8 @@ fn the_wide_router_is_the_hosts_mul_add_chain_bit_for_bit() {
     let x = rng.vec_f32(MAX * hidden, -4.0, 4.0);
     assert_carries_signal("router weights", &w);
     assert_carries_signal("activations", &x);
-    let d_w = stream.clone_htod(&w).expect("upload w");
-    let d_x = stream.clone_htod(&x).expect("upload x");
+    let d_w = Cuda::upload(&stream, &w).expect("upload w");
+    let d_x = Cuda::upload(&stream, &x).expect("upload x");
     block.publish_tokens(&stream, LIVE).expect("publish");
 
     let mut reference = vec![0.0f32; MAX * g.num_experts];
@@ -1953,11 +1902,9 @@ fn the_wide_router_is_the_hosts_mul_add_chain_bit_for_bit() {
         block
             .route_logits(&stream, &d_w, &d_x)
             .expect("router launch");
-        stream.synchronize().expect("sync");
-        let logits = stream
-            .clone_dtoh(block.router_logits())
-            .expect("logits back");
-        stream.synchronize().expect("sync");
+        Cuda::synchronize(&stream).expect("sync");
+        let logits = Cuda::download(&stream, block.router_logits()).expect("logits back");
+        Cuda::synchronize(&stream).expect("sync");
         logits
     };
 
@@ -2047,7 +1994,7 @@ fn the_combine_is_the_same_bits_with_one_block_a_token_or_eight() {
     let config = ModelConfig::qwen3_6_35b_a3b();
     let schema = WeightSchema::new(&config);
     let directory = schema.resolve(&file).expect("schema must resolve");
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let eps = MoeBlock::eps_from(&config, &file);
     let hidden = config.hidden_size as usize;
 
@@ -2061,12 +2008,12 @@ fn the_combine_is_the_same_bits_with_one_block_a_token_or_eight() {
     let mut rng = Xorshift64Star::new(0x_5EED_BB06);
     let residual = rng.vec_f32(MAX * hidden, -1.0, 1.0);
     assert_carries_signal("residual", &residual);
-    let d_residual = stream.clone_htod(&residual).expect("upload residual");
+    let d_residual = Cuda::upload(&stream, &residual).expect("upload residual");
 
     let mut run = |row_min_tokens: usize| -> [Vec<f32>; 4] {
         block.set_combine_row_min_tokens(row_min_tokens);
-        let mut ffn_out = stream.alloc_zeros::<f32>(MAX * hidden).expect("ffn_out");
-        let mut l_out = stream.alloc_zeros::<f32>(MAX * hidden).expect("l_out");
+        let mut ffn_out = Cuda::alloc_zeros::<f32>(&stream, MAX * hidden).expect("ffn_out");
+        let mut l_out = Cuda::alloc_zeros::<f32>(&stream, MAX * hidden).expect("l_out");
         block
             .forward(
                 &stream,
@@ -2077,14 +2024,14 @@ fn the_combine_is_the_same_bits_with_one_block_a_token_or_eight() {
                 &mut l_out,
             )
             .expect("moe forward");
-        stream.synchronize().expect("sync");
+        Cuda::synchronize(&stream).expect("sync");
         let out = [
-            stream.clone_dtoh(&ffn_out).expect("ffn_out back"),
-            stream.clone_dtoh(&l_out).expect("l_out back"),
-            stream.clone_dtoh(block.routed()).expect("routed back"),
-            stream.clone_dtoh(block.shared_gate()).expect("gate back"),
+            Cuda::download(&stream, &ffn_out).expect("ffn_out back"),
+            Cuda::download(&stream, &l_out).expect("l_out back"),
+            Cuda::download(&stream, block.routed()).expect("routed back"),
+            Cuda::download(&stream, block.shared_gate()).expect("gate back"),
         ];
-        stream.synchronize().expect("sync");
+        Cuda::synchronize(&stream).expect("sync");
         out
     };
 

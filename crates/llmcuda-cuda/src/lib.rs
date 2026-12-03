@@ -11,9 +11,10 @@
 //! own memory, launch kernels, capture a graph, call a library GEMM — is
 //! stated in `llmcuda-backend` without reference to this driver, and
 //! [`backend::Cuda`] is this crate's answer to it. The kernel sets in
-//! [`kernels`] predate the contract and still call the driver wrapper
-//! directly; the two interoperate because `Cuda`'s handles *are* the
-//! wrapper's types.
+//! [`kernels`] allocate, copy and launch through it. `Cuda`'s handles *are*
+//! the driver wrapper's types, so the few places that still reach the
+//! wrapper directly — the batched library GEMM of the vision tower, the
+//! toolchain spike — interoperate with everything that does not.
 //!
 //! ## Toolchain
 //!
@@ -40,7 +41,7 @@ pub mod kernels;
 pub mod spike;
 
 pub use arena::{ALIGNMENT, Allocation, ArenaError, DeviceArena, memory_info};
-pub use backend::{Cuda, CudaError, CudaGemmPlan, CudaLaunch};
+pub use backend::{Cuda, CudaGemmError, CudaGemmLibrary, CudaGemmPlan, CudaHostBuffer, CudaLaunch};
 pub use device::{
     ComputeCapability, DeviceInfo, GateFailure, MIN_COMPUTE_CAPABILITY, check_gate,
     driver_available, probe_all,

@@ -31,9 +31,13 @@ pub mod moe;
 pub mod vision;
 
 use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
+use cudarc::driver::{CudaContext, CudaModule, DriverError};
 use cudarc::nvrtc::{CompileOptions, Ptx};
+use llmcuda_backend::Backend;
+
+use crate::backend::Cuda;
 use tracing::debug;
 
 /// The only architecture this project targets.
@@ -98,6 +102,16 @@ pub fn rust_kernel_source(name: &str) -> &'static str {
     let start = src[..at].rfind('\n').map_or(0, |i| i + 1);
     let end = at + src[at..].find("\n}\n").expect("the function ends");
     &src[start..end]
+}
+
+/// [`RUST_KERNELS_PTX`] loaded on `ctx`'s device.
+///
+/// PTX text is the CUDA backend's precompiled image format, so this is the
+/// contract's `precompiled` followed by its `load`.
+pub fn load_rust_kernels(ctx: &Arc<CudaContext>) -> Result<Arc<CudaModule>, DriverError> {
+    let image = Cuda::precompiled(RUST_KERNELS_PTX.as_bytes())
+        .expect("the embedded Rust kernels are PTX text");
+    Cuda::load(ctx, &image)
 }
 
 /// Compiled PTX, keyed by the source that produced it.

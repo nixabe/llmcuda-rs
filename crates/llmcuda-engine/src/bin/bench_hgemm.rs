@@ -13,10 +13,12 @@
 //! `LLMCUDA_HGEMM_TOKENS` sets the comma-separated token counts (default
 //! 512,2048).
 
+use llmcuda_backend::{Backend, EventKind};
+use llmcuda_cuda::Cuda;
 use std::sync::Arc;
 
 use cudarc::cublaslt::{CudaBlasLT, Matmul, MatmulConfig};
-use cudarc::driver::{CudaContext, CudaStream, sys::CUevent_flags};
+use cudarc::driver::{CudaContext, CudaStream};
 use half::f16;
 use llmcuda_cuda::kernels::hgemm::{HalfWeight, HgemmKernels};
 use llmcuda_cuda::kernels::mma::MmaKernels;
@@ -45,16 +47,16 @@ fn measure(
     for _ in 0..3 {
         body()?;
     }
-    stream.synchronize()?;
-    let start = ctx.new_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
-    let stop = ctx.new_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
-    start.record(stream)?;
+    Cuda::synchronize(stream)?;
+    let start = Cuda::new_event(ctx, EventKind::Timing)?;
+    let stop = Cuda::new_event(ctx, EventKind::Timing)?;
+    Cuda::record_event(&start, stream)?;
     for _ in 0..10 {
         body()?;
     }
-    stop.record(stream)?;
-    stop.synchronize()?;
-    Ok(start.elapsed_ms(&stop)? / 10.0)
+    Cuda::record_event(&stop, stream)?;
+    Cuda::synchronize_event(&stop)?;
+    Ok(Cuda::elapsed_ms(&start, &stop)? / 10.0)
 }
 
 fn q8_0_bytes(rows: usize, k: usize) -> Vec<u8> {
@@ -78,38 +80,43 @@ fn run() -> Result<()> {
         .ok()
         .map(|v| v.split(',').filter_map(|t| t.trim().parse().ok()).collect())
         .unwrap_or_else(|| vec![512, 2048]);
-    let ctx = CudaContext::new(0)?;
-    let stream = ctx.default_stream();
+    let ctx = Cuda::open(0)?;
+    let stream = Cuda::default_stream(&ctx);
     let mma = MmaKernels::new(&ctx)?;
     let hg = HgemmKernels::new(&ctx)?;
     let blas = CudaBlasLT::new(Arc::clone(&stream))?;
     let max_t = *tokens.iter().max().unwrap_or(&512);
     for (name, rows, k) in SHAPES {
         let bytes = q8_0_bytes(rows, k);
-        let src = stream.clone_htod(&bytes)?;
-        let mut wq = stream.alloc_zeros::<i8>(rows * k)?;
-        let mut ws = stream.alloc_zeros::<u16>(rows * k / 32)?;
+        let src = Cuda::upload(&stream, &bytes)?;
+        let mut wq = Cuda::alloc_zeros::<i8>(&stream, rows * k)?;
+        let mut ws = Cuda::alloc_zeros::<u16>(&stream, rows * k / 32)?;
         mma.repack_q8_0_half(&stream, &src, &mut wq, &mut ws, rows * k)?;
         drop(src);
         let x: Vec<f32> = (0..max_t * k)
             .map(|i| ((i % 97) as f32 - 48.0) / 37.0)
             .collect();
-        let xd = stream.clone_htod(&x)?;
-        let mut xq = stream.alloc_zeros::<i8>(max_t * k)?;
-        let mut xs = stream.alloc_zeros::<f32>(max_t * k / 32)?;
-        let mut xh = stream.alloc_zeros::<u16>(max_t * k)?;
-        let mut workspace = stream.alloc_zeros::<f32>(hg.workspace_elems(max_t, rows, k).max(1))?;
+        let xd = Cuda::upload(&stream, &x)?;
+        let mut xq = Cuda::alloc_zeros::<i8>(&stream, max_t * k)?;
+        let mut xs = Cuda::alloc_zeros::<f32>(&stream, max_t * k / 32)?;
+        let mut xh = Cuda::alloc_zeros::<u16>(&stream, max_t * k)?;
+        let mut workspace =
+            Cuda::alloc_zeros::<f32>(&stream, hg.workspace_elems(max_t, rows, k).max(1))?;
         // cuBLASLt's fp16 GEMM over the same shape: the card's practical
         // tensor-core ceiling, not a candidate (its output is fp16).
-        let x16 = stream.clone_htod(&x.iter().map(|&v| f16::from_f32(v)).collect::<Vec<_>>())?;
-        let w16 = stream.clone_htod(
+        let x16 = Cuda::upload(
+            &stream,
+            &x.iter().map(|&v| f16::from_f32(v)).collect::<Vec<_>>(),
+        )?;
+        let w16 = Cuda::upload(
+            &stream,
             &(0..rows * k)
                 .map(|i| f16::from_f32(((i % 89) as f32 - 44.0) / 512.0))
                 .collect::<Vec<_>>(),
         )?;
         for &t in &tokens {
-            let mut out = stream.alloc_zeros::<f32>(t * rows)?;
-            let mut out16 = stream.alloc_zeros::<f16>(t * rows)?;
+            let mut out = Cuda::alloc_zeros::<f32>(&stream, t * rows)?;
+            let mut out16 = Cuda::alloc_zeros::<f16>(&stream, t * rows)?;
             let mut int8 = Vec::new();
             let mut half = Vec::new();
             let mut lt = Vec::new();

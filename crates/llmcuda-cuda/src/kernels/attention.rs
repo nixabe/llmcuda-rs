@@ -61,14 +61,11 @@
 //! Where the time actually goes, and the levers that were tried and rejected
 //! on this kernel family, are in `docs/BENCHMARKS.md`.
 
+use crate::backend::Cuda;
+use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
 use std::sync::Arc;
 
-use cudarc::driver::sys::CUfunction_attribute;
-use cudarc::driver::{
-    CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError, LaunchConfig, PushKernelArg,
-};
-
-use super::compile;
+use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError};
 
 /// Offset of query head `head`'s slice within one token's packed
 /// `attn_q.weight` row.
@@ -2828,9 +2825,9 @@ impl AttnDecodeScratch {
         head_dim: usize,
     ) -> Result<Self, AttentionError> {
         Ok(Self {
-            acc: stream.alloc_zeros::<f32>(DECODE_SPLITS * q_heads * head_dim)?,
-            m: stream.alloc_zeros::<f32>(DECODE_SPLITS * q_heads)?,
-            l: stream.alloc_zeros::<f32>(DECODE_SPLITS * q_heads)?,
+            acc: Cuda::alloc_zeros::<f32>(stream, DECODE_SPLITS * q_heads * head_dim)?,
+            m: Cuda::alloc_zeros::<f32>(stream, DECODE_SPLITS * q_heads)?,
+            l: Cuda::alloc_zeros::<f32>(stream, DECODE_SPLITS * q_heads)?,
         })
     }
 
@@ -2842,9 +2839,9 @@ impl AttnDecodeScratch {
         sequences: usize,
     ) -> Result<Self, AttentionError> {
         Ok(Self {
-            acc: stream.alloc_zeros::<f32>(sequences * DECODE_SPLITS * q_heads * head_dim)?,
-            m: stream.alloc_zeros::<f32>(sequences * DECODE_SPLITS * q_heads)?,
-            l: stream.alloc_zeros::<f32>(sequences * DECODE_SPLITS * q_heads)?,
+            acc: Cuda::alloc_zeros::<f32>(stream, sequences * DECODE_SPLITS * q_heads * head_dim)?,
+            m: Cuda::alloc_zeros::<f32>(stream, sequences * DECODE_SPLITS * q_heads)?,
+            l: Cuda::alloc_zeros::<f32>(stream, sequences * DECODE_SPLITS * q_heads)?,
         })
     }
 
@@ -2998,84 +2995,69 @@ impl AttentionKernels {
         } else {
             std::borrow::Cow::Borrowed(ATTENTION_SRC)
         };
-        let ptx = compile(&source, "attention").map_err(AttentionError::Compile)?;
-        let module = ctx.load_module(ptx)?;
-        let rust = ctx.load_module(cudarc::nvrtc::Ptx::from_src(super::RUST_KERNELS_PTX))?;
+        let ptx = Cuda::compile(ctx, &source, "attention").map_err(AttentionError::Compile)?;
+        let module = Cuda::load(ctx, &ptx)?;
+        let rust = super::load_rust_kernels(ctx)?;
         Ok(Self {
-            split: rust.load_function("attn_split_query_gate")?,
-            rope: rust.load_function("attn_rope_partial_neox")?,
-            rope_imrope: rust.load_function("attn_rope_partial_imrope")?,
-            flash: module.load_function("attn_flash_causal")?,
-            flash_gqa: module.load_function("attn_flash_causal_gqa")?,
-            row_positions: rust.load_function("attn_row_positions")?,
+            split: Cuda::kernel(&rust, "attn_split_query_gate")?,
+            rope: Cuda::kernel(&rust, "attn_rope_partial_neox")?,
+            rope_imrope: Cuda::kernel(&rust, "attn_rope_partial_imrope")?,
+            flash: Cuda::kernel(&module, "attn_flash_causal")?,
+            flash_gqa: Cuda::kernel(&module, "attn_flash_causal_gqa")?,
+            row_positions: Cuda::kernel(&rust, "attn_row_positions")?,
             flash_mma: {
-                let f = module.load_function("attn_flash_causal_mma")?;
+                let f = Cuda::kernel(&module, "attn_flash_causal_mma")?;
                 // Ask for the >48 KiB carveout before the first launch. Turing
                 // caps a block at 64 KiB and refuses the launch outright
                 // without this, so it is done here rather than hopefully.
-                f.set_attribute(
-                    CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                    MMA_SHARED_CEILING as i32,
-                )?;
+                Cuda::reserve_dynamic_shared_memory(&f, MMA_SHARED_CEILING as u32)?;
                 f
             },
             flash_mma_h4: {
-                let f = module.load_function("attn_flash_causal_mma_h4")?;
-                f.set_attribute(
-                    CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                    MMA_SHARED_CEILING as i32,
-                )?;
+                let f = Cuda::kernel(&module, "attn_flash_causal_mma_h4")?;
+                Cuda::reserve_dynamic_shared_memory(&f, MMA_SHARED_CEILING as u32)?;
                 f
             },
             mma_h4: std::env::var("LLMCUDA_ATTN_MMA_H4").as_deref() != Ok("0"),
-            decode_mma_k2_batch_wpo2: module
-                .load_function("attn_flash_decode_mma_k2_batch_wpo2")?,
-            decode_mma_k2_batch_wpo4: module
-                .load_function("attn_flash_decode_mma_k2_batch_wpo4")?,
+            decode_mma_k2_batch_wpo2: Cuda::kernel(&module, "attn_flash_decode_mma_k2_batch_wpo2")?,
+            decode_mma_k2_batch_wpo4: Cuda::kernel(&module, "attn_flash_decode_mma_k2_batch_wpo4")?,
             k2_mma_decode_splits: std::env::var("LLMCUDA_DEC_MMA_SPLITS")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
                 .filter(|&s| (1..=DECODE_SPLITS).contains(&s))
                 .unwrap_or(32),
-            decode_mma_k2_128_wpo2: module.load_function("attn_flash_decode_mma_k2_128_wpo2")?,
-            decode_mma_k2_128_wpo4: module.load_function("attn_flash_decode_mma_k2_128_wpo4")?,
-            decode_mma_k2_wpo2: module.load_function("attn_flash_decode_mma_k2_wpo2")?,
-            decode_mma_k2_wpo4: module.load_function("attn_flash_decode_mma_k2_wpo4")?,
-            flash_mma_k2: module.load_function("attn_flash_causal_mma_k2")?,
-            flash_mma_k2s: module.load_function("attn_flash_causal_mma_k2s")?,
-            decode_split: module.load_function("attn_flash_decode_split")?,
-            decode_warp: module.load_function("attn_flash_decode_warp")?,
-            decode_warp_k2_128: module.load_function("attn_flash_decode_warp_k2_128")?,
-            decode_warp_k2_128_batch: module
-                .load_function("attn_flash_decode_warp_k2_128_batch")?,
-            decode_warp_k2_batch: module.load_function("attn_flash_decode_warp_k2_batch")?,
-            decode_combine_k2_batch: rust.load_function("attn_flash_decode_combine_k2_batch")?,
+            decode_mma_k2_128_wpo2: Cuda::kernel(&module, "attn_flash_decode_mma_k2_128_wpo2")?,
+            decode_mma_k2_128_wpo4: Cuda::kernel(&module, "attn_flash_decode_mma_k2_128_wpo4")?,
+            decode_mma_k2_wpo2: Cuda::kernel(&module, "attn_flash_decode_mma_k2_wpo2")?,
+            decode_mma_k2_wpo4: Cuda::kernel(&module, "attn_flash_decode_mma_k2_wpo4")?,
+            flash_mma_k2: Cuda::kernel(&module, "attn_flash_causal_mma_k2")?,
+            flash_mma_k2s: Cuda::kernel(&module, "attn_flash_causal_mma_k2s")?,
+            decode_split: Cuda::kernel(&module, "attn_flash_decode_split")?,
+            decode_warp: Cuda::kernel(&module, "attn_flash_decode_warp")?,
+            decode_warp_k2_128: Cuda::kernel(&module, "attn_flash_decode_warp_k2_128")?,
+            decode_warp_k2_128_batch: Cuda::kernel(&module, "attn_flash_decode_warp_k2_128_batch")?,
+            decode_warp_k2_batch: Cuda::kernel(&module, "attn_flash_decode_warp_k2_batch")?,
+            decode_combine_k2_batch: Cuda::kernel(&rust, "attn_flash_decode_combine_k2_batch")?,
             decode_mma_wpo4: {
-                let f = module.load_function("attn_flash_decode_mma_wpo4")?;
-                f.set_attribute(
-                    CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                    MMA_SHARED_CEILING as i32,
-                )?;
+                let f = Cuda::kernel(&module, "attn_flash_decode_mma_wpo4")?;
+                Cuda::reserve_dynamic_shared_memory(&f, MMA_SHARED_CEILING as u32)?;
                 f
             },
             decode_mma_wpo2: {
-                let f = module.load_function("attn_flash_decode_mma_wpo2")?;
+                let f = Cuda::kernel(&module, "attn_flash_decode_mma_wpo2")?;
                 // WPO=2 fits under the default 48 KiB carveout, but opting in
                 // anyway costs nothing and is what buys the third resident
                 // block per SM the occupancy experiment is measuring --
                 // without it the driver would cap the block scheduler at the
                 // default ceiling's math, not the opted-in one.
-                f.set_attribute(
-                    CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                    MMA_SHARED_CEILING as i32,
-                )?;
+                Cuda::reserve_dynamic_shared_memory(&f, MMA_SHARED_CEILING as u32)?;
                 f
             },
-            decode_combine: rust.load_function("attn_flash_decode_combine")?,
-            flash_t1: module.load_function("attn_flash_causal_t1")?,
-            append: rust.load_function("attn_kv_append")?,
-            append_kv8: rust.load_function("attn_kv_append_kv8")?,
-            rope_append_batch: rust.load_function("attn_decode_rope_append_batch")?,
+            decode_combine: Cuda::kernel(&rust, "attn_flash_decode_combine")?,
+            flash_t1: Cuda::kernel(&module, "attn_flash_causal_t1")?,
+            append: Cuda::kernel(&rust, "attn_kv_append")?,
+            append_kv8: Cuda::kernel(&rust, "attn_kv_append_kv8")?,
+            rope_append_batch: Cuda::kernel(&rust, "attn_decode_rope_append_batch")?,
             kv,
             q_heads,
             kv_heads,
@@ -3456,14 +3438,14 @@ impl AttentionKernels {
         Self::expect_len("query", q.len(), n_tokens * per_head)?;
         Self::expect_len("gate", gate.len(), n_tokens * per_head)?;
 
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: (n_tokens as u32, self.q_heads as u32, 1),
             block_dim: (self.head_dim as u32, 1, 1),
             shared_mem_bytes: 0,
         };
         let q_heads = self.q_heads as i32;
         let head_dim = self.head_dim as i32;
-        let mut builder = stream.launch_builder(&self.split);
+        let mut builder = Cuda::launch(stream, &self.split);
         builder
             .arg(packed)
             .arg(q)
@@ -3514,7 +3496,7 @@ impl AttentionKernels {
         Self::expect_len("rope input", input.len(), n)?;
         Self::expect_len("rope output", out.len(), n)?;
 
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: ((n_tokens as u32).div_ceil(ROPE_TOKENS), n_heads as u32, 1),
             block_dim: (self.head_dim as u32, 1, 1),
             shared_mem_bytes: 0,
@@ -3523,7 +3505,7 @@ impl AttentionKernels {
         let head_dim = self.head_dim as i32;
         let rope_dim_i = rope_dim as i32;
         let n_tokens_i = n_tokens as i32;
-        let mut builder = stream.launch_builder(&self.rope);
+        let mut builder = Cuda::launch(stream, &self.rope);
         builder
             .arg(input)
             .arg(out)
@@ -3587,7 +3569,7 @@ impl AttentionKernels {
         Self::expect_len("imrope input", input.len(), n)?;
         Self::expect_len("imrope output", out.len(), n)?;
 
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: (n_tokens as u32, n_heads as u32, 1),
             block_dim: (self.head_dim as u32, 1, 1),
             shared_mem_bytes: 0,
@@ -3598,7 +3580,7 @@ impl AttentionKernels {
         let h_bound = (3 * sections[1]) as i32;
         let w_bound = (3 * sections[2]) as i32;
         let n_tokens_i = n_tokens as i32;
-        let mut builder = stream.launch_builder(&self.rope_imrope);
+        let mut builder = Cuda::launch(stream, &self.rope_imrope);
         builder
             .arg(input)
             .arg(out)
@@ -3839,7 +3821,7 @@ impl AttentionKernels {
                 self.shared_bytes(),
             )
         };
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: grid,
             block_dim: (block, 1, 1),
             shared_mem_bytes: shared as u32,
@@ -3849,7 +3831,7 @@ impl AttentionKernels {
         let head_dim = self.head_dim as i32;
         let n_query_i32 = n_query as i32;
         let scale = self.scale();
-        let mut builder = stream.launch_builder(f);
+        let mut builder = Cuda::launch(stream, f);
         builder
             .arg(q)
             .arg(k)
@@ -3953,7 +3935,7 @@ impl AttentionKernels {
         } else {
             decode_splits
         };
-        let split_cfg = LaunchConfig {
+        let split_cfg = LaunchDims {
             grid_dim: (grid_blocks as u32, self.kv_heads as u32, 1),
             block_dim: (
                 if let Some(wpo) = mma {
@@ -4000,7 +3982,7 @@ impl AttentionKernels {
         } else {
             &self.decode_split
         };
-        let mut builder = stream.launch_builder(f);
+        let mut builder = Cuda::launch(stream, f);
         builder
             .arg(q)
             .arg(k)
@@ -4024,12 +4006,12 @@ impl AttentionKernels {
         // the block is at most 1024 threads.
         unsafe { builder.launch(split_cfg) }?;
 
-        let combine_cfg = LaunchConfig {
+        let combine_cfg = LaunchDims {
             grid_dim: (self.q_heads as u32, 1, 1),
             block_dim: (self.head_dim as u32, 1, 1),
             shared_mem_bytes: 0,
         };
-        let mut builder = stream.launch_builder(&self.decode_combine);
+        let mut builder = Cuda::launch(stream, &self.decode_combine);
         builder
             .arg(&dec.acc)
             .arg(&dec.m)
@@ -4182,7 +4164,7 @@ impl AttentionKernels {
             None if self.head_dim == 128 && self.gqa_ratio() == 4 => &self.decode_warp_k2_128_batch,
             None => &self.decode_warp_k2_batch,
         };
-        let mut b = stream.launch_builder(kernel);
+        let mut b = Cuda::launch(stream, kernel);
         b.arg(q);
         if mma.is_some() {
             b.arg(&k[0]).arg(&v[0]);
@@ -4203,14 +4185,14 @@ impl AttentionKernels {
         // SAFETY: fixed grids bound sequence slots and checked partial buffers;
         // the caller guarantees each cache's valid window and position pointer.
         unsafe {
-            b.launch(LaunchConfig {
+            b.launch(LaunchDims {
                 grid_dim: (split_count as u32, self.kv_heads as u32, n as u32),
                 block_dim: (mma.unwrap_or(1) as u32 * 32, 1, 1),
                 shared_mem_bytes: mma
                     .map_or(0, |wpo| Self::dmma_shared_bytes(self.head_dim, wpo) as u32),
             })
         }?;
-        let mut b = stream.launch_builder(&self.decode_combine_k2_batch);
+        let mut b = Cuda::launch(stream, &self.decode_combine_k2_batch);
         b.arg(&dec.acc)
             .arg(&dec.m)
             .arg(&dec.l)
@@ -4220,7 +4202,7 @@ impl AttentionKernels {
             .arg(&splits);
         // SAFETY: one block per sequence/head, matching the validated output.
         unsafe {
-            b.launch(LaunchConfig {
+            b.launch(LaunchDims {
                 grid_dim: (self.q_heads as u32, n as u32, 1),
                 block_dim: (self.head_dim as u32, 1, 1),
                 shared_mem_bytes: 0,
@@ -4249,13 +4231,13 @@ impl AttentionKernels {
         if n == 0 {
             return Ok(());
         }
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: ((n as u32).div_ceil(APPEND_THREADS), 1, 1),
             block_dim: (APPEND_THREADS, 1, 1),
             shared_mem_bytes: 0,
         };
         let n_i = n as i32;
-        let mut builder = stream.launch_builder(&self.row_positions);
+        let mut builder = Cuda::launch(stream, &self.row_positions);
         builder.arg(base).arg(&mut *out).arg(&n_i);
         // SAFETY: one thread per element over a grid that covers `n` and
         // returns above it; `base` holds one int and `out` at least `n`,
@@ -4298,7 +4280,7 @@ impl AttentionKernels {
             max_keys * self.kv.v.row_words(row),
         )?;
 
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: ((2 * span).div_ceil(APPEND_THREADS as usize) as u32, 1, 1),
             block_dim: (APPEND_THREADS, 1, 1),
             shared_mem_bytes: 0,
@@ -4309,11 +4291,14 @@ impl AttentionKernels {
             i32::from(self.kv.k == KvFormat::Q8_0),
             i32::from(self.kv.v == KvFormat::Q8_0),
         );
-        let mut builder = stream.launch_builder(if self.kv.is_quantized() {
-            &self.append_kv8
-        } else {
-            &self.append
-        });
+        let mut builder = Cuda::launch(
+            stream,
+            if self.kv.is_quantized() {
+                &self.append_kv8
+            } else {
+                &self.append
+            },
+        );
         builder
             .arg(key)
             .arg(value)
@@ -4406,7 +4391,7 @@ impl AttentionKernels {
             fill(k_caches),
             fill(v_caches),
         );
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: ((self.q_heads + self.kv_heads) as u32, n as u32, 1),
             block_dim: (self.head_dim as u32, 1, 1),
             shared_mem_bytes: 0,
@@ -4417,7 +4402,7 @@ impl AttentionKernels {
             self.head_dim as i32,
             rope_dim as i32,
         );
-        let mut builder = stream.launch_builder(&self.rope_append_batch);
+        let mut builder = Cuda::launch(stream, &self.rope_append_batch);
         builder
             .arg(q_in)
             .arg(&mut *q_out)

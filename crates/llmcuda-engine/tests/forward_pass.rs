@@ -50,6 +50,8 @@
 #[path = "golden.rs"]
 mod golden;
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -187,7 +189,7 @@ fn device() -> Option<Arc<CudaContext>> {
         println!("SKIPPED: no CUDA driver present");
         return None;
     }
-    let ctx = match CudaContext::new(0) {
+    let ctx = match Cuda::open(0) {
         Ok(c) => c,
         Err(e) => {
             println!("SKIPPED: could not create a context on device 0: {e}");
@@ -227,8 +229,8 @@ fn setup() -> Option<(Arc<CudaContext>, GgufFile, golden::Golden)> {
 }
 
 fn dtoh(stream: &Arc<CudaStream>, buf: &CudaSlice<f32>) -> Vec<f32> {
-    let v = stream.clone_dtoh(buf).expect("device read-back");
-    stream.synchronize().expect("sync");
+    let v = Cuda::download(stream, buf).expect("device read-back");
+    Cuda::synchronize(stream).expect("sync");
     v
 }
 
@@ -296,7 +298,7 @@ fn the_forward_pass_reproduces_llama_cpps_logits_and_its_argmax() {
         return;
     };
     let config = ModelConfig::qwen3_6_35b_a3b();
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let tokens = g.n_tokens();
     let hidden = config.hidden_size as usize;
 
@@ -404,15 +406,15 @@ fn the_forward_pass_reproduces_llama_cpps_logits_and_its_argmax() {
     let ran = Instant::now();
     forward
         .run(&stream, &mut state, g.tokens(), |waypoint, buf| {
-            let host = stream.clone_dtoh(buf).expect("waypoint read-back");
-            stream.synchronize().expect("sync");
+            let host = Cuda::download(&stream, buf).expect("waypoint read-back");
+            Cuda::synchronize(&stream).expect("sync");
             match waypoint {
                 None => embedded = host,
                 Some(_) => block_out.push(host),
             }
         })
         .expect("the forward pass runs");
-    stream.synchronize().expect("sync");
+    Cuda::synchronize(&stream).expect("sync");
     let wall = ran.elapsed();
 
     // Everything downstream of the blocks, read off the pass that produced
@@ -432,7 +434,7 @@ fn the_forward_pass_reproduces_llama_cpps_logits_and_its_argmax() {
         forward
             .run(&stream, &mut state, g.tokens(), |_, _| {})
             .expect("the forward pass reruns");
-        stream.synchronize().expect("sync");
+        Cuda::synchronize(&stream).expect("sync");
         clean_total += t0.elapsed();
         passes += 1;
     }

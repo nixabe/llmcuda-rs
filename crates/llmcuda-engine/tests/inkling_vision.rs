@@ -10,9 +10,10 @@
 //! Needs a device and the projector (`LLMCUDA_INKLING_MMPROJ`, default
 //! `models/Inkling-2-Mini-GGUF/mmproj-F16.gguf`); SKIPS without either.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::path::PathBuf;
 
-use cudarc::driver::CudaContext;
 use llmcuda_cuda::device::driver_available;
 use llmcuda_engine::inkling::vision::InklingVisionForward;
 use llmcuda_gguf::GgufFile;
@@ -66,8 +67,8 @@ fn device_tower_matches_the_reference_on_the_real_projector() {
     }
     let cfg = InklingVisionConfig::inkling2_mini();
     let weights = InklingVisionWeights::from_gguf(&file, &cfg).expect("the weights load");
-    let ctx = CudaContext::new(0).expect("device 0");
-    let stream = ctx.default_stream();
+    let ctx = Cuda::open(0).expect("device 0");
+    let stream = Cuda::default_stream(&ctx);
     let mut tower =
         InklingVisionForward::new(&ctx, stream, &cfg, &weights, 1024).expect("the tower builds");
 

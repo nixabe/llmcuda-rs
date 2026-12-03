@@ -23,6 +23,8 @@
 //! SKIPS — reporting that it skipped — without a driver, a supported device,
 //! or the model file.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -68,7 +70,7 @@ fn setup() -> Option<Fixture> {
         println!("SKIPPED: no CUDA driver present");
         return None;
     }
-    let ctx = match CudaContext::new(0) {
+    let ctx = match Cuda::open(0) {
         Ok(c) => c,
         Err(e) => {
             println!("SKIPPED: could not create a context on device 0: {e}");
@@ -92,7 +94,7 @@ fn setup() -> Option<Fixture> {
     let config = ModelConfig::qwen3_6_35b_a3b();
     let geometry = GdnGeometry::from_gguf(&config, &file, WINDOW)
         .expect("the file must carry qwen35moe.attention.layer_norm_rms_epsilon");
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     println!(
         "device 0: {}, layer {LAYER}, window {WINDOW}, rms_eps {:e}",
         info.name, geometry.rms_eps,
@@ -125,8 +127,8 @@ fn pseudo_random_hidden(n: usize, seed: u64) -> Vec<f32> {
 }
 
 fn dtoh(stream: &Arc<CudaStream>, buf: &CudaSlice<f32>) -> Vec<f32> {
-    let host = stream.clone_dtoh(buf).expect("copy back");
-    stream.synchronize().expect("sync");
+    let host = Cuda::download(stream, buf).expect("copy back");
+    Cuda::synchronize(stream).expect("sync");
     host
 }
 
@@ -146,16 +148,14 @@ fn committing_the_full_ring_matches_a_plain_chunked_forward() {
         GdnLayerWeights::upload(&fx.stream, &fx.file, &dir, LAYER).expect("layer 4 weights upload");
 
     let hidden_vals = pseudo_random_hidden(WINDOW * fx.geometry.hidden, 0xC0FFEE);
-    let hidden = fx.stream.clone_htod(&hidden_vals).expect("hidden upload");
+    let hidden = Cuda::upload(&fx.stream, &hidden_vals).expect("hidden upload");
 
     let mut block = GdnBlock::new(&fx.ctx, fx.geometry).expect("kernels compile");
 
     // --- reference: one plain forward over the whole window -----------
     let mut ref_state = block.state(&fx.stream).expect("ref state");
-    let mut ref_out = fx
-        .stream
-        .alloc_zeros::<f32>(WINDOW * fx.geometry.hidden)
-        .expect("ref out");
+    let mut ref_out =
+        Cuda::alloc_zeros::<f32>(&fx.stream, WINDOW * fx.geometry.hidden).expect("ref out");
     block
         .forward(
             &fx.stream,
@@ -170,10 +170,8 @@ fn committing_the_full_ring_matches_a_plain_chunked_forward() {
     // --- candidate: the snapshotted composition, committed at "accept
     //     everything" -----------------------------------------------------
     let mut cand_state = block.state(&fx.stream).expect("candidate state");
-    let mut cand_out = fx
-        .stream
-        .alloc_zeros::<f32>(WINDOW * fx.geometry.hidden)
-        .expect("candidate out");
+    let mut cand_out =
+        Cuda::alloc_zeros::<f32>(&fx.stream, WINDOW * fx.geometry.hidden).expect("candidate out");
     let mut scratch =
         GdnVerifyScratch::new(&fx.stream, &fx.geometry, WINDOW).expect("verify scratch");
     let mut ring =
@@ -244,19 +242,17 @@ fn committing_a_partial_ring_slot_matches_a_recurrent_prefix() {
         GdnLayerWeights::upload(&fx.stream, &fx.file, &dir, LAYER).expect("layer 4 weights upload");
 
     let hidden_vals = pseudo_random_hidden(WINDOW * fx.geometry.hidden, 0xC0FFEE);
-    let hidden = fx.stream.clone_htod(&hidden_vals).expect("hidden upload");
+    let hidden = Cuda::upload(&fx.stream, &hidden_vals).expect("hidden upload");
     let accepted = 2usize;
     let prefix_vals = &hidden_vals[..accepted * fx.geometry.hidden];
-    let prefix_hidden = fx.stream.clone_htod(prefix_vals).expect("prefix upload");
+    let prefix_hidden = Cuda::upload(&fx.stream, prefix_vals).expect("prefix upload");
 
     let mut block = GdnBlock::new(&fx.ctx, fx.geometry).expect("kernels compile");
 
     // --- reference: a plain forward over only the accepted prefix ------
     let mut ref_state = block.state(&fx.stream).expect("ref state");
-    let mut ref_out = fx
-        .stream
-        .alloc_zeros::<f32>(accepted * fx.geometry.hidden)
-        .expect("ref out");
+    let mut ref_out =
+        Cuda::alloc_zeros::<f32>(&fx.stream, accepted * fx.geometry.hidden).expect("ref out");
     block
         .forward(
             &fx.stream,
@@ -270,10 +266,8 @@ fn committing_a_partial_ring_slot_matches_a_recurrent_prefix() {
 
     // --- candidate: the full four-token window, committed at slot 2 ----
     let mut cand_state = block.state(&fx.stream).expect("candidate state");
-    let mut cand_out = fx
-        .stream
-        .alloc_zeros::<f32>(WINDOW * fx.geometry.hidden)
-        .expect("candidate out");
+    let mut cand_out =
+        Cuda::alloc_zeros::<f32>(&fx.stream, WINDOW * fx.geometry.hidden).expect("candidate out");
     let mut scratch =
         GdnVerifyScratch::new(&fx.stream, &fx.geometry, WINDOW).expect("verify scratch");
     let mut ring =
@@ -355,7 +349,7 @@ fn wide_repacked_verify_matches_single_token_outputs_and_rollback_bit_for_bit() 
     for (sequences, window) in [(1, 1), (1, 63), (1, 64), (1, 65), (3, 49)] {
         let tokens = sequences * window;
         let values = pseudo_random_hidden(tokens * geometry.hidden, 0x1234 + tokens as u64);
-        let hidden = fx.stream.clone_htod(&values).unwrap();
+        let hidden = Cuda::upload(&fx.stream, &values).unwrap();
         let mut states: Vec<_> = (0..sequences)
             .map(|_| block.state(&fx.stream).unwrap())
             .collect();
@@ -371,24 +365,24 @@ fn wide_repacked_verify_matches_single_token_outputs_and_rollback_bit_for_bit() 
                     .into_iter()
                     .map(|v| v * 0.001)
                     .collect();
-            fx.stream.memcpy_htod(&conv, &mut state.conv).unwrap();
-            fx.stream
-                .memcpy_htod(&recurrent, &mut state.recurrent)
-                .unwrap();
+            Cuda::copy_from_host(&fx.stream, &conv, &mut state.conv, 0).unwrap();
+            Cuda::copy_from_host(&fx.stream, &recurrent, &mut state.recurrent, 0).unwrap();
             let mut reference = block.state(&fx.stream).unwrap();
-            fx.stream.memcpy_htod(&conv, &mut reference.conv).unwrap();
-            fx.stream
-                .memcpy_htod(&recurrent, &mut reference.recurrent)
-                .unwrap();
+            Cuda::copy_from_host(&fx.stream, &conv, &mut reference.conv, 0).unwrap();
+            Cuda::copy_from_host(&fx.stream, &recurrent, &mut reference.recurrent, 0).unwrap();
             let accepted = (seq + 1) * window / (sequences + 1);
             let mut partial = (conv.clone(), recurrent.clone());
-            let mut one = fx.stream.alloc_zeros::<f32>(geometry.hidden).unwrap();
-            let mut out = fx.stream.alloc_zeros::<f32>(geometry.hidden).unwrap();
+            let mut one = Cuda::alloc_zeros::<f32>(&fx.stream, geometry.hidden).unwrap();
+            let mut out = Cuda::alloc_zeros::<f32>(&fx.stream, geometry.hidden).unwrap();
             for row in 0..window {
                 let start = (seq * window + row) * geometry.hidden;
-                fx.stream
-                    .memcpy_htod(&values[start..start + geometry.hidden], &mut one)
-                    .unwrap();
+                Cuda::copy_from_host(
+                    &fx.stream,
+                    &values[start..start + geometry.hidden],
+                    &mut one,
+                    0,
+                )
+                .unwrap();
                 block
                     .forward(
                         &fx.stream,
@@ -417,7 +411,7 @@ fn wide_repacked_verify_matches_single_token_outputs_and_rollback_bit_for_bit() 
                 ),
             ));
         }
-        let mut out = fx.stream.alloc_zeros::<f32>(values.len()).unwrap();
+        let mut out = Cuda::alloc_zeros::<f32>(&fx.stream, values.len()).unwrap();
         let mut scratch = GdnVerifyScratch::new(&fx.stream, &geometry, tokens).unwrap();
         run_layer_with_snapshots_batch(
             &fx.stream,

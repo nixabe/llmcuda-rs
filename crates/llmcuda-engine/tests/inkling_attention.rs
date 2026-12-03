@@ -10,6 +10,8 @@
 //!
 //! SKIPS — reporting that it skipped — without a driver or a device.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::sync::Arc;
 
 use cudarc::driver::CudaContext;
@@ -22,7 +24,7 @@ fn device() -> Option<Arc<CudaContext>> {
         println!("SKIPPED: no CUDA driver present");
         return None;
     }
-    match CudaContext::new(0) {
+    match Cuda::open(0) {
         Ok(c) => Some(c),
         Err(e) => {
             println!("SKIPPED: could not create a context on device 0: {e}");
@@ -34,7 +36,7 @@ fn device() -> Option<Arc<CudaContext>> {
 #[test]
 fn prefill_attention_matches_an_f64_oracle_on_both_kernels() {
     let Some(ctx) = device() else { return };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let kernels = InklingKernels::new(&ctx).expect("kernels load");
     let (heads, kv_heads, dim) = (6usize, 2usize, 128usize);
     let mut rng = Xorshift64Star::new(0x1a77);
@@ -124,21 +126,21 @@ fn prefill_attention_matches_an_f64_oracle_on_both_kernels() {
         };
         let rings = ring.map(|ring| {
             (
-                stream.clone_htod(&as_ring(&k, ring)).unwrap(),
-                stream.clone_htod(&as_ring(&v, ring)).unwrap(),
+                Cuda::upload(&stream, &as_ring(&k, ring)).unwrap(),
+                Cuda::upload(&stream, &as_ring(&v, ring)).unwrap(),
             )
         });
         let (d_q, d_k, d_v, d_table) = (
-            stream.clone_htod(&q).unwrap(),
-            stream.clone_htod(&k).unwrap(),
-            stream.clone_htod(&v).unwrap(),
-            stream.clone_htod(&table).unwrap(),
+            Cuda::upload(&stream, &q).unwrap(),
+            Cuda::upload(&stream, &k).unwrap(),
+            Cuda::upload(&stream, &v).unwrap(),
+            Cuda::upload(&stream, &table).unwrap(),
         );
-        let d_pos = stream.clone_htod(&[pos0 as i32]).unwrap();
+        let d_pos = Cuda::upload(&stream, &[pos0 as i32]).unwrap();
         let (d_r, d_sink, d_bias) = (
-            stream.clone_htod(&r).unwrap(),
-            stream.clone_htod(&sink).unwrap(),
-            stream.clone_htod(&rel_bias).unwrap(),
+            Cuda::upload(&stream, &r).unwrap(),
+            Cuda::upload(&stream, &sink).unwrap(),
+            Cuda::upload(&stream, &rel_bias).unwrap(),
         );
         // Each kernel's result on the plain caches, for its ring run.
         let mut plain: [Vec<u32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
@@ -157,9 +159,8 @@ fn prefill_attention_matches_an_f64_oracle_on_both_kernels() {
             };
             kernels.use_reference_kernels(scalar);
             let sentinel = 7.25f32;
-            let mut out = stream
-                .clone_htod(&vec![sentinel; (tokens + 1) * heads * dim])
-                .unwrap();
+            let mut out =
+                Cuda::upload(&stream, &vec![sentinel; (tokens + 1) * heads * dim]).unwrap();
             if fused {
                 assert!(kernels.fuses_the_bias(dim, n_rel));
                 kernels
@@ -176,7 +177,7 @@ fn prefill_attention_matches_an_f64_oracle_on_both_kernels() {
                     )
                     .unwrap();
             }
-            let got = stream.clone_dtoh(&out).unwrap();
+            let got = Cuda::download(&stream, &out).unwrap();
             // A ring is the same rows somewhere else: each kernel agrees with
             // itself to the bit. And computing the bias in the kernel is the
             // table's arithmetic, so the two tensor-core modes do as well.
@@ -220,7 +221,7 @@ fn prefill_attention_matches_an_f64_oracle_on_both_kernels() {
 #[test]
 fn tiled_projection_is_bit_identical_to_the_reference() {
     let Some(ctx) = device() else { return };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let kernels = InklingKernels::new(&ctx).expect("kernels load");
     let mut rng = Xorshift64Star::new(0x70c7);
     for (rows, k, ldx, tokens) in [
@@ -229,22 +230,15 @@ fn tiled_projection_is_bit_identical_to_the_reference() {
         (5, 64, 64, 1),
         (64, 70, 70, 19),
     ] {
-        let w = stream
-            .clone_htod(&rng.vec_f32(rows * k, -1.0, 1.0))
-            .unwrap();
-        let x = stream
-            .clone_htod(&rng.vec_f32(tokens * ldx, -3.0, 3.0))
-            .unwrap();
+        let w = Cuda::upload(&stream, &rng.vec_f32(rows * k, -1.0, 1.0)).unwrap();
+        let x = Cuda::upload(&stream, &rng.vec_f32(tokens * ldx, -3.0, 3.0)).unwrap();
         let run = |reference: bool| -> Vec<u32> {
             kernels.use_reference_kernels(reference);
-            let mut out = stream
-                .clone_htod(&vec![7.25f32; (tokens + 1) * rows])
-                .unwrap();
+            let mut out = Cuda::upload(&stream, &vec![7.25f32; (tokens + 1) * rows]).unwrap();
             kernels
                 .linear(&stream, &w, &x, &mut out, rows, k, ldx, tokens)
                 .unwrap();
-            stream
-                .clone_dtoh(&out)
+            Cuda::download(&stream, &out)
                 .unwrap()
                 .iter()
                 .map(|v| v.to_bits())
@@ -269,7 +263,7 @@ fn tiled_projection_is_bit_identical_to_the_reference() {
 #[test]
 fn prefill_clip_applies_the_position_scale_past_its_floor() {
     let Some(ctx) = device() else { return };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let kernels = InklingKernels::new(&ctx).expect("kernels load");
     let (groups, width, threshold) = (6usize, 128usize, 22.627f32);
     let mut rng = Xorshift64Star::new(0xc11b);
@@ -302,9 +296,9 @@ fn prefill_clip_applies_the_position_scale_past_its_floor() {
                 }
             }
         }
-        let mut d_x = stream.clone_htod(&x).unwrap();
-        let d_scale = stream.clone_htod(&scale).unwrap();
-        let d_pos = stream.clone_htod(&[pos0 as i32]).unwrap();
+        let mut d_x = Cuda::upload(&stream, &x).unwrap();
+        let d_scale = Cuda::upload(&stream, &scale).unwrap();
+        let d_pos = Cuda::upload(&stream, &[pos0 as i32]).unwrap();
         kernels
             .clip(
                 &stream,
@@ -318,7 +312,7 @@ fn prefill_clip_applies_the_position_scale_past_its_floor() {
                 tokens,
             )
             .unwrap();
-        let got = stream.clone_dtoh(&d_x).unwrap();
+        let got = Cuda::download(&stream, &d_x).unwrap();
         let worst = got
             .iter()
             .zip(&want)

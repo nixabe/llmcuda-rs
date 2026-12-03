@@ -18,6 +18,8 @@
 //!
 //! SKIPS — reporting that it skipped — without a driver or a supported device.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
@@ -37,7 +39,7 @@ fn device() -> Option<Arc<CudaContext>> {
         println!("SKIPPED: no CUDA driver present");
         return None;
     }
-    let ctx = match CudaContext::new(0) {
+    let ctx = match Cuda::open(0) {
         Ok(c) => c,
         Err(e) => {
             println!("SKIPPED: could not create a context on device 0: {e}");
@@ -117,7 +119,7 @@ fn tile_major(
             Format::Q2 => q2_0_tile_major(src, dst, rows, k, partner),
         }
     }
-    stream.clone_htod(&packed).unwrap()
+    Cuda::upload(stream, &packed).unwrap()
 }
 
 fn operand<'a>(
@@ -181,19 +183,19 @@ fn tile_major_repacks_are_permutations() {
 #[test]
 fn grouped_gemm_contracts_low_bit_stacks_with_their_owners() {
     let Some(ctx) = device() else { return };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let hg = HgemmKernels::new(&ctx).expect("fp16 GEMM kernels compile");
-    let grid = stream.clone_htod(&IQ2S_GRID[..]).unwrap();
+    let grid = Cuda::upload(&stream, &IQ2S_GRID[..]).unwrap();
     let (stack, rows, k) = (5usize, 288usize, 512usize);
     let owners: Vec<i32> = vec![3, -1, 0, 4, 3, -1, 1];
     let tokens = owners.len() * 128;
     let factors: Vec<f32> = (0..stack).map(|e| 0.25 + e as f32 * 0.31).collect();
-    let d_owners = stream.clone_htod(&owners).unwrap();
-    let d_factors = stream.clone_htod(&factors).unwrap();
+    let d_owners = Cuda::upload(&stream, &owners).unwrap();
+    let d_factors = Cuda::upload(&stream, &factors).unwrap();
     let mut rng = Xorshift64Star::new(0x10b1);
     let x = rng.vec_f32(tokens * k, -3.0, 3.0);
-    let xd = stream.clone_htod(&x).unwrap();
-    let mut xh = stream.alloc_zeros::<u16>(tokens * k).unwrap();
+    let xd = Cuda::upload(&stream, &x).unwrap();
+    let mut xh = Cuda::alloc_zeros::<u16>(&stream, tokens * k).unwrap();
     hg.to_half(&stream, &xd, &mut xh, tokens * k).unwrap();
     for format in [Format::Iq2S, Format::Q2] {
         let (stored, deq) = weights(format, stack * rows, k, 77);
@@ -201,7 +203,7 @@ fn grouped_gemm_contracts_low_bit_stacks_with_their_owners() {
             let dev = tile_major(&stream, format, &stored, rows, k, partner);
             for wide in [false, true] {
                 let prior = rng.vec_f32(tokens * rows, -1.0, 1.0);
-                let mut out = stream.clone_htod(&prior).unwrap();
+                let mut out = Cuda::upload(&stream, &prior).unwrap();
                 hg.gemm_grouped(
                     &stream,
                     operand(format, &dev, &grid, partner),
@@ -215,7 +217,7 @@ fn grouped_gemm_contracts_low_bit_stacks_with_their_owners() {
                     wide,
                 )
                 .unwrap();
-                let got = stream.clone_dtoh(&out).unwrap();
+                let got = Cuda::download(&stream, &out).unwrap();
                 let (mut worst, mut bound) = (0.0f64, 0.0f64);
                 for (tile, &owner) in owners.iter().enumerate() {
                     for t in tile * 128..(tile + 1) * 128 {
@@ -255,14 +257,14 @@ fn situ(gate: f64, up: f64, beta: f64, lb: f64) -> f64 {
 #[test]
 fn decode_gemm_contracts_low_bit_stacks() {
     let Some(ctx) = device() else { return };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let hg = HgemmKernels::new(&ctx).expect("fp16 GEMM kernels compile");
     let dg = DecodeGemm::new(&ctx).expect("decode GEMM compiles");
-    let grid = stream.clone_htod(&IQ2S_GRID[..]).unwrap();
+    let grid = Cuda::upload(&stream, &IQ2S_GRID[..]).unwrap();
     let mut rng = Xorshift64Star::new(0xdec0de);
     let half = |x: &[f32]| {
-        let d = stream.clone_htod(x).unwrap();
-        let mut h = stream.alloc_zeros::<u16>(x.len()).unwrap();
+        let d = Cuda::upload(&stream, x).unwrap();
+        let mut h = Cuda::alloc_zeros::<u16>(&stream, x.len()).unwrap();
         hg.to_half(&stream, &d, &mut h, x.len()).unwrap();
         h
     };
@@ -274,9 +276,9 @@ fn decode_gemm_contracts_low_bit_stacks() {
     let factors: Vec<f32> = (0..stack).map(|e| 0.6 + e as f32 * 0.17).collect();
     let pair_w: Vec<f32> = (0..pairs).map(|p| 0.1 + p as f32 * 0.05).collect();
     let (d_ids, d_factors, d_pair_w) = (
-        stream.clone_htod(&ids).unwrap(),
-        stream.clone_htod(&factors).unwrap(),
-        stream.clone_htod(&pair_w).unwrap(),
+        Cuda::upload(&stream, &ids).unwrap(),
+        Cuda::upload(&stream, &factors).unwrap(),
+        Cuda::upload(&stream, &pair_w).unwrap(),
     );
     let (beta, lb) = (4.0f32, 25.0f32);
     for format in [Format::Iq2S, Format::Q2] {
@@ -288,7 +290,7 @@ fn decode_gemm_contracts_low_bit_stacks() {
         // Small activations keep the gates off SiTU's flat ends.
         let x = rng.vec_f32(tokens * n, -0.3, 0.3);
         let xh = half(&x);
-        let mut hidden = stream.alloc_zeros::<u16>(pairs * ff).unwrap();
+        let mut hidden = Cuda::alloc_zeros::<u16>(&stream, pairs * ff).unwrap();
         dg.gate_up(
             &stream,
             operand(format, &gu_dev, &grid, ff),
@@ -306,8 +308,7 @@ fn decode_gemm_contracts_low_bit_stacks() {
             lb,
         )
         .unwrap();
-        let got: Vec<f32> = stream
-            .clone_dtoh(&hidden)
+        let got: Vec<f32> = Cuda::download(&stream, &hidden)
             .unwrap()
             .iter()
             .map(|h| half::f16::from_bits(*h).to_f32())
@@ -334,7 +335,7 @@ fn decode_gemm_contracts_low_bit_stacks() {
 
         // Down, from the oracle's hidden values so the two are separable.
         let hh = half(&want_hidden);
-        let mut out = stream.alloc_zeros::<f32>(pairs * n).unwrap();
+        let mut out = Cuda::alloc_zeros::<f32>(&stream, pairs * n).unwrap();
         dg.down(
             &stream,
             operand(format, &down_dev, &grid, 8),
@@ -349,7 +350,7 @@ fn decode_gemm_contracts_low_bit_stacks() {
             pairs,
         )
         .unwrap();
-        let got = stream.clone_dtoh(&out).unwrap();
+        let got = Cuda::download(&stream, &out).unwrap();
         let (mut worst, mut bound) = (0.0f64, 0.0f64);
         for (pair, &e) in ids.iter().enumerate() {
             let e = e as usize;

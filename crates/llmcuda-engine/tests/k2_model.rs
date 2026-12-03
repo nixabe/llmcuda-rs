@@ -4,7 +4,8 @@
 #[path = "golden.rs"]
 mod golden;
 
-use cudarc::driver::CudaContext;
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use llmcuda_cuda::device::driver_available;
 use llmcuda_engine::{
     DeviceWeights,
@@ -58,11 +59,8 @@ fn k2_full_model() {
         |g| g.tokens().to_vec(),
     );
     assert!(tokens.len() >= 2);
-    let ctx = CudaContext::new(0).unwrap();
-    // SAFETY: all uploads, passes and readbacks use this one stream, as in
-    // the worker runtime. Automatic cross-stream events cannot be captured.
-    unsafe { ctx.disable_event_tracking() };
-    let stream = ctx.new_stream().unwrap();
+    let ctx = Cuda::open(0).unwrap();
+    let stream = Cuda::new_stream(&ctx).unwrap();
     let file = GgufFile::open(path).unwrap();
     let mut config = ModelConfig::from_gguf(&file).unwrap();
     assert_eq!(config.architecture, "k2-horizon");
@@ -101,7 +99,7 @@ fn k2_full_model() {
     let mut block_checks = Vec::new();
     pass.run(&stream, &mut state, &tokens, |layer, buf| {
         if let (Some(layer), Some(g)) = (layer, &oracle) {
-            let actual = stream.clone_dtoh(buf).unwrap();
+            let actual = Cuda::download(&stream, buf).unwrap();
             if let Some(r) = g.get(&format!("l_out-{layer}")) {
                 let actual = if r.f32_data.len() == config.hidden_size as usize {
                     &actual[actual.len() - config.hidden_size as usize..]
@@ -131,7 +129,7 @@ fn k2_full_model() {
         }
     })
     .unwrap();
-    let cold = stream.clone_dtoh(pass.logits()).unwrap();
+    let cold = Cuda::download(&stream, pass.logits()).unwrap();
     assert!(cold.iter().all(|v| v.is_finite()));
     println!("cold argmax={}", pass.sample_argmax(&stream).unwrap());
     if let Some(g) = &oracle {
@@ -142,7 +140,7 @@ fn k2_full_model() {
             ORACLE_LOGIT_MAX_ABS,
             ORACLE_MIN_COSINE,
         );
-        let norm = stream.clone_dtoh(pass.final_norm()).unwrap();
+        let norm = Cuda::download(&stream, pass.final_norm()).unwrap();
         let reference = g.f32("result_norm");
         let rms = (reference.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>()
             / reference.len() as f64)
@@ -175,7 +173,7 @@ fn k2_full_model() {
             .unwrap();
     }
     agreement(
-        &stream.clone_dtoh(single.logits()).unwrap(),
+        &Cuda::download(&stream, single.logits()).unwrap(),
         &cold,
         "single-token chunking",
         0.02,
@@ -185,10 +183,10 @@ fn k2_full_model() {
     let mut decode_stages = Vec::new();
     single
         .run_with_stage_waypoints(&stream, &mut state, &[next], |layer, stage, buf| {
-            decode_stages.push((layer, stage, stream.clone_dtoh(buf).unwrap()));
+            decode_stages.push((layer, stage, Cuda::download(&stream, buf).unwrap()));
         })
         .unwrap();
-    let decoded = stream.clone_dtoh(single.logits()).unwrap();
+    let decoded = Cuda::download(&stream, single.logits()).unwrap();
     // Graph and ordinary decode must start from identical prefill arithmetic.
     // The chunking comparison above permits fp16 KV rounding differences.
     chunked.reset(&stream).unwrap();
@@ -198,7 +196,7 @@ fn k2_full_model() {
         .replay_step(&stream, &mut chunked, &graph, &[next])
         .unwrap();
     agreement(
-        &stream.clone_dtoh(single.logits()).unwrap(),
+        &Cuda::download(&stream, single.logits()).unwrap(),
         &decoded,
         "decode graph",
         0.0,
@@ -220,7 +218,7 @@ fn k2_full_model() {
     batch
         .run_batch_prefill(&stream, &mut states, &both)
         .unwrap();
-    let logits = stream.clone_dtoh(batch.batch_logits().unwrap()).unwrap();
+    let logits = Cuda::download(&stream, batch.batch_logits().unwrap()).unwrap();
     for row in logits.chunks(cold.len()) {
         agreement(row, &cold, "batch prefill", 0.02, 0.99999);
     }
@@ -233,7 +231,7 @@ fn k2_full_model() {
         &mut states,
         &[next, next, next],
         |layer, stage, buf| {
-            let actual = stream.clone_dtoh(buf).unwrap();
+            let actual = Cuda::download(&stream, buf).unwrap();
             let reference = &decode_stages
                 .iter()
                 .find(|(l, s, _)| *l == layer && *s == stage)
@@ -247,7 +245,7 @@ fn k2_full_model() {
         },
     )
     .unwrap();
-    let logits = stream.clone_dtoh(bd.batch_logits().unwrap()).unwrap();
+    let logits = Cuda::download(&stream, bd.batch_logits().unwrap()).unwrap();
     for row in logits.chunks(decoded.len()) {
         agreement(row, &decoded, "batch decode", 0.02, 0.99999);
     }
@@ -267,7 +265,7 @@ fn k2_full_model() {
         }
         // This width exercises compensated tensor-core attention in the
         // real model, while the six-token oracle covers masked short tiles.
-        let chunked_logits = stream.clone_dtoh(pass.logits()).unwrap();
+        let chunked_logits = Cuda::download(&stream, pass.logits()).unwrap();
         let prefix = tokens.repeat(repeats);
         let mut wide = pass
             .reshape(&ctx, &stream, &file, &directory, &weights, prefix.len())
@@ -276,19 +274,18 @@ fn k2_full_model() {
         wide.run(&stream, &mut wide_state, &prefix, |_, _| {})
             .unwrap();
         agreement(
-            &stream.clone_dtoh(wide.logits()).unwrap(),
+            &Cuda::download(&stream, wide.logits()).unwrap(),
             &chunked_logits,
             "wide prefill versus chunks",
             0.02,
             0.99999,
         );
         single.run(&stream, &mut deep, &[next], |_, _| {}).unwrap();
-        let reference = stream.clone_dtoh(single.logits()).unwrap();
+        let reference = Cuda::download(&stream, single.logits()).unwrap();
         let graph = bd.capture_batch_step(&stream, &mut states).unwrap();
         bd.replay_batch_step(&stream, &mut states, &graph, &[next, next, next])
             .unwrap();
-        for row in stream
-            .clone_dtoh(bd.batch_logits().unwrap())
+        for row in Cuda::download(&stream, bd.batch_logits().unwrap())
             .unwrap()
             .chunks(reference.len())
         {
@@ -315,12 +312,11 @@ fn k2_full_model() {
         single
             .run(&stream, &mut serial_state, &[next], |_, _| {})
             .unwrap();
-        let reference = stream.clone_dtoh(single.logits()).unwrap();
+        let reference = Cuda::download(&stream, single.logits()).unwrap();
         let graph = bd.capture_batch_step(&stream, &mut batch_states).unwrap();
         bd.replay_batch_step(&stream, &mut batch_states, &graph, &[next; 3])
             .unwrap();
-        for row in stream
-            .clone_dtoh(bd.batch_logits().unwrap())
+        for row in Cuda::download(&stream, bd.batch_logits().unwrap())
             .unwrap()
             .chunks(reference.len())
         {

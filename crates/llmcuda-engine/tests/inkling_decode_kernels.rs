@@ -9,9 +9,11 @@
 //!
 //! SKIPS — reporting that it skipped — without a driver or a device.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::sync::Arc;
 
-use cudarc::driver::{CudaContext, CudaSlice, DevicePtr};
+use cudarc::driver::{CudaContext, CudaSlice};
 use llmcuda_cuda::device::driver_available;
 use llmcuda_cuda::kernels::inkling::{
     ControlWeights, DEC_ATTN_PARTS, DEC_ROW_POINTERS, DecodeAttention, InklingDecodeKernels,
@@ -25,7 +27,7 @@ fn device() -> Option<Arc<CudaContext>> {
         println!("SKIPPED: no CUDA driver present");
         return None;
     }
-    match CudaContext::new(0) {
+    match Cuda::open(0) {
         Ok(c) => Some(c),
         Err(e) => {
             println!("SKIPPED: could not create a context on device 0: {e}");
@@ -101,7 +103,7 @@ type AttentionCase = (
 #[test]
 fn decode_attention_matches_an_f64_oracle_past_the_window_and_the_chunk() {
     let Some(ctx) = device() else { return };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let kernels = InklingDecodeKernels::new(&ctx).expect("kernels load");
     let (heads, kv_heads, dim, n_rel) = (6usize, 2usize, 128usize, 16usize);
     let (qk_clip, rel_bound) = (22.627f32, 8.0f32);
@@ -176,11 +178,11 @@ fn decode_attention_matches_an_f64_oracle_past_the_window_and_the_chunk() {
                     out
                 };
                 let (dk, dv) = (
-                    stream.clone_htod(&on_device(&k)).unwrap(),
-                    stream.clone_htod(&on_device(&v)).unwrap(),
+                    Cuda::upload(&stream, &on_device(&k)).unwrap(),
+                    Cuda::upload(&stream, &on_device(&v)).unwrap(),
                 );
-                ptrs[t * DEC_ROW_POINTERS] = dk.device_ptr(&stream).0;
-                ptrs[t * DEC_ROW_POINTERS + 1] = dv.device_ptr(&stream).0;
+                ptrs[t * DEC_ROW_POINTERS] = Cuda::address(&dk, &stream).raw();
+                ptrs[t * DEC_ROW_POINTERS + 1] = Cuda::address(&dv, &stream).raw();
                 caches.push((k, v));
                 device_caches.push((dk, dv));
             }
@@ -259,19 +261,19 @@ fn decode_attention_matches_an_f64_oracle_past_the_window_and_the_chunk() {
                 }
             }
 
-            let d_proj = stream.clone_htod(&proj).unwrap();
-            let d_ptrs = stream.clone_htod(&ptrs).unwrap();
+            let d_proj = Cuda::upload(&stream, &proj).unwrap();
+            let d_ptrs = Cuda::upload(&stream, &ptrs).unwrap();
             let pos: Vec<i32> = positions.iter().map(|p| *p as i32).collect();
-            let d_pos = stream.clone_htod(&pos).unwrap();
+            let d_pos = Cuda::upload(&stream, &pos).unwrap();
             let (d_q_clip, d_rel_clip, d_rel_bias) = (
-                stream.clone_htod(&q_clip).unwrap(),
-                stream.clone_htod(&rel_clip).unwrap(),
-                stream.clone_htod(&rel_bias).unwrap(),
+                Cuda::upload(&stream, &q_clip).unwrap(),
+                Cuda::upload(&stream, &rel_clip).unwrap(),
+                Cuda::upload(&stream, &rel_bias).unwrap(),
             );
-            let mut out = stream.alloc_zeros::<u16>(rows * heads * dim).unwrap();
-            let mut part = stream
-                .alloc_zeros::<f32>(rows * heads * DEC_ATTN_PARTS * (dim + 2))
-                .unwrap();
+            let mut out = Cuda::alloc_zeros::<u16>(&stream, rows * heads * dim).unwrap();
+            let mut part =
+                Cuda::alloc_zeros::<f32>(&stream, rows * heads * DEC_ATTN_PARTS * (dim + 2))
+                    .unwrap();
             kernels
                 .attn(
                     &stream,
@@ -298,7 +300,7 @@ fn decode_attention_matches_an_f64_oracle_past_the_window_and_the_chunk() {
                     false,
                 )
                 .unwrap();
-            let got = from_half(&stream.clone_dtoh(&out).unwrap());
+            let got = from_half(&Cuda::download(&stream, &out).unwrap());
             drop(device_caches);
             // q8_0 caches: the tensor-core kernel over quantized rows gives
             // the bits it gives over binary16 rows holding f16(q * d), which
@@ -312,18 +314,18 @@ fn decode_attention_matches_an_f64_oracle_past_the_window_and_the_chunk() {
                         for (which, cache) in [k, v].into_iter().enumerate() {
                             let (bytes, staged) = q8_rows(cache, kv_heads);
                             let dev = if q8 {
-                                stream.clone_htod(&bytes).unwrap()
+                                Cuda::upload(&stream, &bytes).unwrap()
                             } else {
                                 let raw: Vec<u8> =
                                     staged.iter().flat_map(|h| h.to_le_bytes()).collect();
-                                stream.clone_htod(&raw).unwrap()
+                                Cuda::upload(&stream, &raw).unwrap()
                             };
-                            ptrs[t * DEC_ROW_POINTERS + which] = dev.device_ptr(&stream).0;
+                            ptrs[t * DEC_ROW_POINTERS + which] = Cuda::address(&dev, &stream).raw();
                             held.push(dev);
                         }
                     }
-                    let d_ptrs = stream.clone_htod(&ptrs).unwrap();
-                    let mut out = stream.alloc_zeros::<u16>(rows * heads * dim).unwrap();
+                    let d_ptrs = Cuda::upload(&stream, &ptrs).unwrap();
+                    let mut out = Cuda::alloc_zeros::<u16>(&stream, rows * heads * dim).unwrap();
                     kernels
                         .attn(
                             &stream,
@@ -350,7 +352,7 @@ fn decode_attention_matches_an_f64_oracle_past_the_window_and_the_chunk() {
                             q8,
                         )
                         .unwrap();
-                    let bits = stream.clone_dtoh(&out).unwrap();
+                    let bits = Cuda::download(&stream, &out).unwrap();
                     drop(held);
                     bits
                 };
@@ -380,7 +382,7 @@ fn decode_attention_matches_an_f64_oracle_past_the_window_and_the_chunk() {
 #[test]
 fn decode_keys_and_values_match_the_reference_convolution_step_by_step() {
     let Some(ctx) = device() else { return };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let kernels = InklingDecodeKernels::new(&ctx).expect("kernels load");
     let (kv_heads, dim, taps, steps, rows) = (4usize, 64usize, 4usize, 9usize, 2usize);
     let channels = kv_heads * dim;
@@ -415,29 +417,29 @@ fn decode_keys_and_values_match_the_reference_convolution_step_by_step() {
         let mut ptrs = vec![0u64; rows * DEC_ROW_POINTERS];
         let mut state = Vec::new();
         for t in 0..rows {
-            let k = stream.alloc_zeros::<u16>(steps * channels).unwrap();
-            let v = stream.alloc_zeros::<u16>(steps * channels).unwrap();
-            let kc = stream.alloc_zeros::<f32>(channels * (taps - 1)).unwrap();
-            let vc = stream.alloc_zeros::<f32>(channels * (taps - 1)).unwrap();
+            let k = Cuda::alloc_zeros::<u16>(&stream, steps * channels).unwrap();
+            let v = Cuda::alloc_zeros::<u16>(&stream, steps * channels).unwrap();
+            let kc = Cuda::alloc_zeros::<f32>(&stream, channels * (taps - 1)).unwrap();
+            let vc = Cuda::alloc_zeros::<f32>(&stream, channels * (taps - 1)).unwrap();
             let at = t * DEC_ROW_POINTERS;
-            ptrs[at] = k.device_ptr(&stream).0;
-            ptrs[at + 1] = v.device_ptr(&stream).0;
-            ptrs[at + 2] = kc.device_ptr(&stream).0;
-            ptrs[at + 3] = vc.device_ptr(&stream).0;
+            ptrs[at] = Cuda::address(&k, &stream).raw();
+            ptrs[at + 1] = Cuda::address(&v, &stream).raw();
+            ptrs[at + 2] = Cuda::address(&kc, &stream).raw();
+            ptrs[at + 3] = Cuda::address(&vc, &stream).raw();
             state.push((k, v, kc, vc));
         }
-        let d_ptrs = stream.clone_htod(&ptrs).unwrap();
+        let d_ptrs = Cuda::upload(&stream, &ptrs).unwrap();
         let (d_k_conv, d_v_conv) = (
-            stream.clone_htod(&k_conv).unwrap(),
-            stream.clone_htod(&v_conv).unwrap(),
+            Cuda::upload(&stream, &k_conv).unwrap(),
+            Cuda::upload(&stream, &v_conv).unwrap(),
         );
         for step in 0..steps {
             let mut this = Vec::with_capacity(rows * ldo);
             for row in &proj {
                 this.extend_from_slice(&row[step * ldo..][..ldo]);
             }
-            let d_proj = stream.clone_htod(&this).unwrap();
-            let d_pos = stream.clone_htod(&vec![step as i32; rows]).unwrap();
+            let d_proj = Cuda::upload(&stream, &this).unwrap();
+            let d_pos = Cuda::upload(&stream, &vec![step as i32; rows]).unwrap();
             kernels
                 .kv(
                     &stream, &d_proj, &d_ptrs, &d_pos, &d_k_conv, &d_v_conv, o, kv_heads, dim,
@@ -481,7 +483,7 @@ fn decode_keys_and_values_match_the_reference_convolution_step_by_step() {
                 ("keys", &state[t].0, &k_want),
                 ("values", &state[t].1, &v_want),
             ] {
-                let got = from_half(&stream.clone_dtoh(cache).unwrap());
+                let got = from_half(&Cuda::download(&stream, cache).unwrap());
                 // In a ring, row r holds the newest step that maps to it.
                 let rows_kept = ring.unwrap_or(steps);
                 let mut want64 = vec![0.0f64; rows_kept * channels];
@@ -554,7 +556,7 @@ fn controllers(rng: &mut Xorshift64Star, count: usize, n: usize, rank: usize) ->
 #[test]
 fn decode_attention_inputs_match_the_reference_mix_control_and_norm() {
     let Some(ctx) = device() else { return };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let kernels = InklingDecodeKernels::new(&ctx).expect("kernels load");
     let (n, rank, states, rows, eps) = (320usize, 16usize, 3usize, 2usize, 1e-6f32);
     let mut rng = Xorshift64Star::new(0x1217);
@@ -605,21 +607,21 @@ fn decode_attention_inputs_match_the_reference_mix_control_and_norm() {
         }
 
         let (d_cur, d_stack, d_queries, d_msgs, d_norms) = (
-            stream.clone_htod(&cur).unwrap(),
-            stream.clone_htod(&stack).unwrap(),
-            stream.clone_htod(&queries).unwrap(),
-            stream.clone_htod(&msgs).unwrap(),
-            stream.clone_htod(&norms).unwrap(),
+            Cuda::upload(&stream, &cur).unwrap(),
+            Cuda::upload(&stream, &stack).unwrap(),
+            Cuda::upload(&stream, &queries).unwrap(),
+            Cuda::upload(&stream, &msgs).unwrap(),
+            Cuda::upload(&stream, &norms).unwrap(),
         );
         let (d_down, d_gain, d_forget) = (
-            stream.clone_htod(&ctrl.down).unwrap(),
-            stream.clone_htod(&ctrl.gain).unwrap(),
-            stream.clone_htod(&ctrl.forget).unwrap(),
+            Cuda::upload(&stream, &ctrl.down).unwrap(),
+            Cuda::upload(&stream, &ctrl.gain).unwrap(),
+            Cuda::upload(&stream, &ctrl.forget).unwrap(),
         );
-        let mut work = stream.alloc_zeros::<f32>(3 * rows * n).unwrap();
-        let mut out = stream.alloc_zeros::<u16>(3 * rows * n).unwrap();
-        let mut inv = stream.alloc_zeros::<f32>(rows * 6).unwrap();
-        let mut gate = stream.alloc_zeros::<f32>(rows * 3 * rank).unwrap();
+        let mut work = Cuda::alloc_zeros::<f32>(&stream, 3 * rows * n).unwrap();
+        let mut out = Cuda::alloc_zeros::<u16>(&stream, 3 * rows * n).unwrap();
+        let mut inv = Cuda::alloc_zeros::<f32>(&stream, rows * 6).unwrap();
+        let mut gate = Cuda::alloc_zeros::<f32>(&stream, rows * 3 * rank).unwrap();
         let distinct = kernels
             .inputs(
                 &stream,
@@ -662,7 +664,7 @@ fn decode_attention_inputs_match_the_reference_mix_control_and_norm() {
                 )
                 .unwrap();
         }
-        let got = from_half(&stream.clone_dtoh(&out).unwrap()[..planes * rows * n]);
+        let got = from_half(&Cuda::download(&stream, &out).unwrap()[..planes * rows * n]);
         let (worst, one_minus_cos) = distance(&got, &want);
         println!(
             "decode inputs queries {n_queries} norms {n_norms} looped {looped}: max_abs {worst:.3e} 1-cos {one_minus_cos:.3e}"
@@ -683,7 +685,7 @@ fn decode_attention_inputs_match_the_reference_mix_control_and_norm() {
 #[test]
 fn decode_feed_forward_glue_matches_the_reference_step_by_step() {
     let Some(ctx) = device() else { return };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let kernels = InklingDecodeKernels::new(&ctx).expect("kernels load");
     let (n, rank, states, rows, taps, steps) = (320usize, 16usize, 2usize, 2usize, 4usize, 3usize);
     let (experts, topk, eps, weight_scale) = (64usize, 8usize, 1e-6f32, 8.0f32);
@@ -723,36 +725,36 @@ fn decode_feed_forward_glue_matches_the_reference_step_by_step() {
         let mut ptrs = vec![0u64; rows * DEC_ROW_POINTERS];
         let mut carries = Vec::new();
         for t in 0..rows {
-            let a = stream.alloc_zeros::<f32>(n * (taps - 1)).unwrap();
-            let f = stream.alloc_zeros::<f32>(n * (taps - 1)).unwrap();
-            ptrs[t * DEC_ROW_POINTERS + 4] = a.device_ptr(&stream).0;
-            ptrs[t * DEC_ROW_POINTERS + 5] = f.device_ptr(&stream).0;
+            let a = Cuda::alloc_zeros::<f32>(&stream, n * (taps - 1)).unwrap();
+            let f = Cuda::alloc_zeros::<f32>(&stream, n * (taps - 1)).unwrap();
+            ptrs[t * DEC_ROW_POINTERS + 4] = Cuda::address(&a, &stream).raw();
+            ptrs[t * DEC_ROW_POINTERS + 5] = Cuda::address(&f, &stream).raw();
             carries.push((a, f));
         }
-        let d_ptrs = stream.clone_htod(&ptrs).unwrap();
+        let d_ptrs = Cuda::upload(&stream, &ptrs).unwrap();
         let (d_attn_conv, d_ffn_conv, d_query, d_norm, d_router, d_bias) = (
-            stream.clone_htod(&attn_conv).unwrap(),
-            stream.clone_htod(&ffn_conv).unwrap(),
-            stream.clone_htod(&query).unwrap(),
-            stream.clone_htod(&norm_w).unwrap(),
-            stream.clone_htod(&router).unwrap(),
-            stream.clone_htod(&bias).unwrap(),
+            Cuda::upload(&stream, &attn_conv).unwrap(),
+            Cuda::upload(&stream, &ffn_conv).unwrap(),
+            Cuda::upload(&stream, &query).unwrap(),
+            Cuda::upload(&stream, &norm_w).unwrap(),
+            Cuda::upload(&stream, &router).unwrap(),
+            Cuda::upload(&stream, &bias).unwrap(),
         );
         let (d_down, d_gain, d_forget) = (
-            stream.clone_htod(&ctrl.down).unwrap(),
-            stream.clone_htod(&ctrl.gain).unwrap(),
-            stream.clone_htod(&ctrl.forget).unwrap(),
+            Cuda::upload(&stream, &ctrl.down).unwrap(),
+            Cuda::upload(&stream, &ctrl.gain).unwrap(),
+            Cuda::upload(&stream, &ctrl.forget).unwrap(),
         );
-        let mut d_stack = stream.clone_htod(&stack).unwrap();
-        let mut ffn_inp = stream.alloc_zeros::<f32>(rows * n).unwrap();
-        let mut work = stream.alloc_zeros::<f32>(rows * n).unwrap();
-        let mut out = stream.alloc_zeros::<u16>(rows * n).unwrap();
-        let mut inv = stream.alloc_zeros::<f32>(rows * 2).unwrap();
-        let mut gate = stream.alloc_zeros::<f32>(rows * rank).unwrap();
-        let mut logits = stream.alloc_zeros::<f32>(rows * experts).unwrap();
-        let mut ids = stream.alloc_zeros::<i32>(rows * topk).unwrap();
-        let mut weights = stream.alloc_zeros::<f32>(rows * topk).unwrap();
-        let mut h = stream.alloc_zeros::<f32>(rows * n).unwrap();
+        let mut d_stack = Cuda::upload(&stream, &stack).unwrap();
+        let mut ffn_inp = Cuda::alloc_zeros::<f32>(&stream, rows * n).unwrap();
+        let mut work = Cuda::alloc_zeros::<f32>(&stream, rows * n).unwrap();
+        let mut out = Cuda::alloc_zeros::<u16>(&stream, rows * n).unwrap();
+        let mut inv = Cuda::alloc_zeros::<f32>(&stream, rows * 2).unwrap();
+        let mut gate = Cuda::alloc_zeros::<f32>(&stream, rows * rank).unwrap();
+        let mut logits = Cuda::alloc_zeros::<f32>(&stream, rows * experts).unwrap();
+        let mut ids = Cuda::alloc_zeros::<i32>(&stream, rows * topk).unwrap();
+        let mut weights = Cuda::alloc_zeros::<f32>(&stream, rows * topk).unwrap();
+        let mut h = Cuda::alloc_zeros::<f32>(&stream, rows * n).unwrap();
 
         // The reference convolves each row's whole sequence at once.
         let sequence = |per_step: &[Vec<f32>], t: usize, width: usize| -> Vec<f32> {
@@ -785,10 +787,10 @@ fn decode_feed_forward_glue_matches_the_reference_step_by_step() {
         let mut worst = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
         for step in 0..steps {
             let (d_o_raw, d_input, d_msg, d_partial) = (
-                stream.clone_htod(&o_raw[step]).unwrap(),
-                stream.clone_htod(&input[step]).unwrap(),
-                stream.clone_htod(&msg[step]).unwrap(),
-                stream.clone_htod(&partial[step]).unwrap(),
+                Cuda::upload(&stream, &o_raw[step]).unwrap(),
+                Cuda::upload(&stream, &input[step]).unwrap(),
+                Cuda::upload(&stream, &msg[step]).unwrap(),
+                Cuda::upload(&stream, &partial[step]).unwrap(),
             );
             kernels
                 .ffn_in(
@@ -871,12 +873,12 @@ fn decode_feed_forward_glue_matches_the_reference_step_by_step() {
                 )
                 .unwrap();
 
-            let got_inp = stream.clone_dtoh(&ffn_inp).unwrap();
-            let got_x = stream.clone_dtoh(&work).unwrap();
-            let got_half = from_half(&stream.clone_dtoh(&out).unwrap());
-            let got_ids = stream.clone_dtoh(&ids).unwrap();
-            let got_weights = stream.clone_dtoh(&weights).unwrap();
-            let got_h = stream.clone_dtoh(&h).unwrap();
+            let got_inp = Cuda::download(&stream, &ffn_inp).unwrap();
+            let got_x = Cuda::download(&stream, &work).unwrap();
+            let got_half = from_half(&Cuda::download(&stream, &out).unwrap());
+            let got_ids = Cuda::download(&stream, &ids).unwrap();
+            let got_weights = Cuda::download(&stream, &weights).unwrap();
+            let got_h = Cuda::download(&stream, &h).unwrap();
             for t in 0..rows {
                 let a = &attn_out[t][step * n..][..n];
                 let inp = &input[step][t * n..][..n];
@@ -979,7 +981,7 @@ fn decode_feed_forward_glue_matches_the_reference_step_by_step() {
 fn q8_caches_hold_the_reference_bytes_and_read_as_their_binary16_values() {
     use llmcuda_cuda::kernels::inkling::{InklingKernels, kv_q8_row_bytes};
     let Some(ctx) = device() else { return };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let prefill = InklingKernels::new(&ctx).expect("kernels load");
     let decode = InklingDecodeKernels::new(&ctx).expect("kernels load");
     let (heads, kv_heads, dim) = (6usize, 2usize, 128usize);
@@ -993,18 +995,16 @@ fn q8_caches_hold_the_reference_bytes_and_read_as_their_binary16_values() {
     plain[2 * width + 40] = 900.0;
     let cache = to_half(&plain);
     let (want_bytes, staged) = q8_rows(&cache, kv_heads);
-    let src = stream.clone_htod(&cache).unwrap();
+    let src = Cuda::upload(&stream, &cache).unwrap();
     let as_bytes =
         |units: &[u16]| -> Vec<u8> { units.iter().flat_map(|h| h.to_le_bytes()).collect() };
 
     // Prefill: rows 5.. of the source into rows 3.. of a longer cache.
-    let mut dst = stream
-        .alloc_zeros::<u16>((rows + 3) * row_bytes / 2)
-        .unwrap();
+    let mut dst = Cuda::alloc_zeros::<u16>(&stream, (rows + 3) * row_bytes / 2).unwrap();
     prefill
         .kv_q8_rows(&stream, &src, 5, &mut dst, 3, rows - 5, kv_heads)
         .unwrap();
-    let got = as_bytes(&stream.clone_dtoh(&dst).unwrap());
+    let got = as_bytes(&Cuda::download(&stream, &dst).unwrap());
     assert!(got[..3 * row_bytes].iter().all(|b| *b == 0));
     assert!(
         got[3 * row_bytes..(rows - 2) * row_bytes] == want_bytes[5 * row_bytes..],
@@ -1015,24 +1015,22 @@ fn q8_caches_hold_the_reference_bytes_and_read_as_their_binary16_values() {
     // Decode: three source rows, each to its own cache at its own position.
     let positions = [4i32, 0, 9];
     let targets: Vec<CudaSlice<u16>> = (0..3)
-        .map(|_| stream.alloc_zeros::<u16>(10 * row_bytes / 2).unwrap())
+        .map(|_| Cuda::alloc_zeros::<u16>(&stream, 10 * row_bytes / 2).unwrap())
         .collect();
     for which in 0..2 {
         let mut ptrs = vec![0u64; 3 * DEC_ROW_POINTERS];
         for (t, target) in targets.iter().enumerate() {
-            ptrs[t * DEC_ROW_POINTERS + which] = target.device_ptr(&stream).0;
+            ptrs[t * DEC_ROW_POINTERS + which] = Cuda::address(target, &stream).raw();
         }
-        let d_ptrs = stream.clone_htod(&ptrs).unwrap();
-        let d_pos = stream.clone_htod(&positions).unwrap();
+        let d_ptrs = Cuda::upload(&stream, &ptrs).unwrap();
+        let d_pos = Cuda::upload(&stream, &positions).unwrap();
         let first = 7 + which;
-        let three = stream
-            .clone_htod(&cache[first * width..(first + 3) * width])
-            .unwrap();
+        let three = Cuda::upload(&stream, &cache[first * width..(first + 3) * width]).unwrap();
         decode
             .kv_q8(&stream, &three, &d_ptrs, &d_pos, which, kv_heads, 3)
             .unwrap();
         for (t, target) in targets.iter().enumerate() {
-            let got = as_bytes(&stream.clone_dtoh(target).unwrap());
+            let got = as_bytes(&Cuda::download(&stream, target).unwrap());
             let at = positions[t] as usize * row_bytes;
             assert!(
                 got[at..at + row_bytes] == want_bytes[(first + t) * row_bytes..][..row_bytes],
@@ -1044,19 +1042,11 @@ fn q8_caches_hold_the_reference_bytes_and_read_as_their_binary16_values() {
     // Prefill attention, full and sliding, 21 rows from position 16.
     let (tokens, first, extent) = (21usize, 16usize, 24usize);
     assert!(first + tokens <= rows);
-    let q = stream
-        .clone_htod(&rng.vec_f32(tokens * heads * dim, -1.0, 1.0))
-        .unwrap();
-    let r = stream
-        .clone_htod(&rng.vec_f32(tokens * heads * 16, -1.0, 1.0))
-        .unwrap();
-    let sink = stream
-        .clone_htod(&rng.vec_f32(tokens * heads, -0.5, 0.5))
-        .unwrap();
-    let rel_bias = stream
-        .clone_htod(&rng.vec_f32(extent * 16, -0.4, 0.4))
-        .unwrap();
-    let pos = stream.clone_htod(&[first as i32]).unwrap();
+    let q = Cuda::upload(&stream, &rng.vec_f32(tokens * heads * dim, -1.0, 1.0)).unwrap();
+    let r = Cuda::upload(&stream, &rng.vec_f32(tokens * heads * 16, -1.0, 1.0)).unwrap();
+    let sink = Cuda::upload(&stream, &rng.vec_f32(tokens * heads, -0.5, 0.5)).unwrap();
+    let rel_bias = Cuda::upload(&stream, &rng.vec_f32(extent * 16, -0.4, 0.4)).unwrap();
+    let pos = Cuda::upload(&stream, &[first as i32]).unwrap();
     let (v_bytes, v_staged) = q8_rows(&to_half(&rng.vec_f32(rows * width, -1.0, 1.0)), kv_heads);
     let units = |bytes: &[u8]| -> Vec<u16> {
         bytes
@@ -1074,18 +1064,17 @@ fn q8_caches_hold_the_reference_bytes_and_read_as_their_binary16_values() {
                 (staged.clone(), v_staged.clone())
             };
             let (k, v) = (
-                stream.clone_htod(&k).unwrap(),
-                stream.clone_htod(&v).unwrap(),
+                Cuda::upload(&stream, &k).unwrap(),
+                Cuda::upload(&stream, &v).unwrap(),
             );
-            let mut out = stream.alloc_zeros::<f32>(tokens * heads * dim).unwrap();
+            let mut out = Cuda::alloc_zeros::<f32>(&stream, tokens * heads * dim).unwrap();
             prefill
                 .attn_fused(
                     &stream, &q, &k, &v, &r, &sink, &rel_bias, &mut out, &pos, window, extent,
                     heads, kv_heads, tokens, None, q8,
                 )
                 .unwrap();
-            stream
-                .clone_dtoh(&out)
+            Cuda::download(&stream, &out)
                 .unwrap()
                 .iter()
                 .map(|v| v.to_bits())

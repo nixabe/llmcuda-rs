@@ -1,7 +1,9 @@
 //! K2 attention at independent decode windows, CUDA-event timings.
 //! LLMCUDA_DEC_MMA_SPLITS selects fixed tensor-core split geometry;
 //! LLMCUDA_CACHE_TYPE_K / LLMCUDA_CACHE_TYPE_V (f16, q8_0) the cache formats.
-use cudarc::driver::{CudaContext, CudaStream, DevicePtr, sys::CUevent_flags};
+use cudarc::driver::{CudaContext, CudaStream};
+use llmcuda_backend::{Backend, EventKind};
+use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::attention::{AttentionKernels, AttnDecodeScratch, KvFormat, KvFormats};
 use std::sync::Arc;
 use tracing::{error, info};
@@ -14,16 +16,16 @@ fn time(
     for _ in 0..5 {
         f()?;
     }
-    stream.synchronize()?;
-    let start = ctx.new_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
-    let end = ctx.new_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
-    start.record(stream)?;
+    Cuda::synchronize(stream)?;
+    let start = Cuda::new_event(ctx, EventKind::Timing)?;
+    let end = Cuda::new_event(ctx, EventKind::Timing)?;
+    Cuda::record_event(&start, stream)?;
     for _ in 0..100 {
         f()?;
     }
-    end.record(stream)?;
-    end.synchronize()?;
-    Ok(start.elapsed_ms(&end)? * 10.0)
+    Cuda::record_event(&end, stream)?;
+    Cuda::synchronize_event(&end)?;
+    Ok(Cuda::elapsed_ms(&start, &end)? * 10.0)
 }
 /// `LLMCUDA_CACHE_TYPE_{half}`, binary16 when unset.
 fn format(half: &str) -> Result<KvFormat> {
@@ -60,12 +62,8 @@ fn run() -> Result<()> {
         v: format("V")?,
     };
     info!("KV cache K={} V={}", formats.k.name(), formats.v.name());
-    let ctx = CudaContext::new(0)?;
-    // SAFETY: all buffers and launches use this single stream.
-    unsafe {
-        ctx.disable_event_tracking();
-    }
-    let stream = ctx.default_stream();
+    let ctx = Cuda::open(0)?;
+    let stream = Cuda::default_stream(&ctx);
     let ops = AttentionKernels::with_kv_formats(&ctx, 32, 8, 128, formats)?;
     for depth in [512, 2048, 8192, 32768] {
         for n in [1, 3] {
@@ -78,23 +76,29 @@ fn run() -> Result<()> {
             let q: Vec<f32> = (0..n * 32 * 128)
                 .map(|i| (i as f32 * 0.013).sin())
                 .collect();
-            let dq = stream.clone_htod(&q)?;
-            let mut out = stream.alloc_zeros::<f32>(q.len())?;
+            let dq = Cuda::upload(&stream, &q)?;
+            let mut out = Cuda::alloc_zeros::<f32>(&stream, q.len())?;
             let mut dec = AttnDecodeScratch::new_batch(&stream, 32, 128, n)?;
             for i in 0..n {
-                p.push(stream.clone_htod(&[depth as i32])?);
-                k.push(stream.clone_htod(&cache_words(formats.k, depth + 1, i * 101))?);
-                v.push(stream.clone_htod(&cache_words(formats.v, depth + 1, i * 101))?);
-                qs.push(stream.clone_htod(&q[i * 4096..(i + 1) * 4096])?);
-                os.push(stream.alloc_zeros::<f32>(4096)?);
+                p.push(Cuda::upload(&stream, &[depth as i32])?);
+                k.push(Cuda::upload(
+                    &stream,
+                    &cache_words(formats.k, depth + 1, i * 101),
+                )?);
+                v.push(Cuda::upload(
+                    &stream,
+                    &cache_words(formats.v, depth + 1, i * 101),
+                )?);
+                qs.push(Cuda::upload(&stream, &q[i * 4096..(i + 1) * 4096])?);
+                os.push(Cuda::alloc_zeros::<f32>(&stream, 4096)?);
                 ds.push(AttnDecodeScratch::new(&stream, 32, 128)?);
             }
             let ptr = |s: &Vec<_>| {
                 s.iter()
-                    .map(|b: &cudarc::driver::CudaSlice<u16>| b.device_ptr(&stream).0)
+                    .map(|b: &cudarc::driver::CudaSlice<u16>| Cuda::address(b, &stream).raw())
                     .collect::<Vec<_>>()
             };
-            let pp: Vec<_> = p.iter().map(|b| b.device_ptr(&stream).0).collect();
+            let pp: Vec<_> = p.iter().map(|b| Cuda::address(b, &stream).raw()).collect();
             let kp = ptr(&k);
             let vp = ptr(&v);
             for round in 1..=3 {

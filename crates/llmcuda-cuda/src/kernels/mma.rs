@@ -50,13 +50,11 @@
 //! is the easy mistake, and `llmcuda_kernels::mma` spells all three in Rust so a
 //! host test can check the tiling covers each element exactly once.
 
+use crate::backend::Cuda;
+use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
 use std::sync::Arc;
 
-use cudarc::driver::{
-    CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError, LaunchConfig, PushKernelArg,
-};
-
-use super::compile;
+use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError};
 
 /// Rows of the output tile, fixed by the instruction.
 pub const MMA_M: usize = 8;
@@ -618,16 +616,16 @@ impl MmaKernels {
     /// A failure here on `sm_75` is the reachability signal that matters: the
     /// module is what ptxas has to accept, and ptxas is stricter than NVRTC.
     pub fn new(ctx: &Arc<CudaContext>) -> Result<Self, MmaError> {
-        let ptx = compile(MMA_SRC, "mma_int8").map_err(MmaError::Compile)?;
-        let module = ctx.load_module(ptx)?;
-        let rust = ctx.load_module(cudarc::nvrtc::Ptx::from_src(super::RUST_KERNELS_PTX))?;
+        let ptx = Cuda::compile(ctx, MMA_SRC, "mma_int8").map_err(MmaError::Compile)?;
+        let module = Cuda::load(ctx, &ptx)?;
+        let rust = super::load_rust_kernels(ctx)?;
         Ok(Self {
-            gemm: module.load_function("mma_int8_gemm")?,
-            quantize: rust.load_function("mma_quantize_rows_q8")?,
-            proj: module.load_function("mma_q8_0_proj")?,
-            proj_split: module.load_function("mma_q8_0_proj_split")?,
-            proj_split_h: module.load_function("mma_q8_0_proj_split_h")?,
-            repack_h: rust.load_function("mma_repack_q8_0_h")?,
+            gemm: Cuda::kernel(&module, "mma_int8_gemm")?,
+            quantize: Cuda::kernel(&rust, "mma_quantize_rows_q8")?,
+            proj: Cuda::kernel(&module, "mma_q8_0_proj")?,
+            proj_split: Cuda::kernel(&module, "mma_q8_0_proj_split")?,
+            proj_split_h: Cuda::kernel(&module, "mma_q8_0_proj_split_h")?,
+            repack_h: Cuda::kernel(&rust, "mma_repack_q8_0_h")?,
         })
     }
 
@@ -662,13 +660,13 @@ impl MmaKernels {
         }
 
         const WARPS: u32 = 4;
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: (rows as u32, (k / 32).div_ceil(WARPS as usize) as u32, 1),
             block_dim: (32, WARPS, 1),
             shared_mem_bytes: 0,
         };
         let k_i = k as i32;
-        let mut builder = stream.launch_builder(&self.quantize);
+        let mut builder = Cuda::launch(stream, &self.quantize);
         builder.arg(x).arg(&mut *q).arg(&mut *scales).arg(&k_i);
         // SAFETY: one warp per (row, 32-element block) over a grid covering
         // every block and returning above it, so no lane touches an index
@@ -710,13 +708,13 @@ impl MmaKernels {
         }
 
         const WARPS: u32 = 4;
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: (blocks.div_ceil(WARPS as usize) as u32, 1, 1),
             block_dim: (32, WARPS, 1),
             shared_mem_bytes: 0,
         };
         let n = blocks as i64;
-        let mut builder = stream.launch_builder(&self.repack_h);
+        let mut builder = Cuda::launch(stream, &self.repack_h);
         builder.arg(src).arg(&mut *q).arg(&mut *scales).arg(&n);
         // SAFETY: one warp per 32-element block over a grid covering every
         // block and returning above it; all three buffers were checked against
@@ -759,7 +757,7 @@ impl MmaKernels {
         }
 
         const WARPS: u32 = 4;
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: (
                 (n_rows as u32).div_ceil(MMA_ROWS as u32),
                 (tokens as u32).div_ceil(WARPS * MMA_SPLIT_TOKS as u32),
@@ -769,7 +767,7 @@ impl MmaKernels {
             shared_mem_bytes: proj_shared_bytes(),
         };
         let (k_i, n_i, t_i) = (k as i32, n_rows as i32, tokens as i32);
-        let mut builder = stream.launch_builder(&self.proj_split);
+        let mut builder = Cuda::launch(stream, &self.proj_split);
         builder
             .arg(wq)
             .arg(ws)
@@ -818,7 +816,7 @@ impl MmaKernels {
         }
 
         const WARPS: u32 = 4;
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: (
                 (n_rows as u32).div_ceil(MMA_ROWS as u32),
                 (tokens as u32).div_ceil(WARPS * MMA_SPLIT_TOKS as u32),
@@ -828,7 +826,7 @@ impl MmaKernels {
             shared_mem_bytes: proj_shared_bytes(),
         };
         let (k_i, n_i, t_i) = (k as i32, n_rows as i32, tokens as i32);
-        let mut builder = stream.launch_builder(&self.proj_split_h);
+        let mut builder = Cuda::launch(stream, &self.proj_split_h);
         builder
             .arg(wq)
             .arg(ws)
@@ -876,7 +874,7 @@ impl MmaKernels {
         }
 
         const WARPS: u32 = 4;
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: (
                 (n_rows as u32).div_ceil(WARPS * MMA_ROWS as u32),
                 (tokens as u32).div_ceil(MMA_TOKENS as u32),
@@ -886,7 +884,7 @@ impl MmaKernels {
             shared_mem_bytes: 0,
         };
         let (k_i, n_i, t_i) = (k as i32, n_rows as i32, tokens as i32);
-        let mut builder = stream.launch_builder(&self.proj);
+        let mut builder = Cuda::launch(stream, &self.proj);
         builder
             .arg(weight)
             .arg(xq)
@@ -928,13 +926,13 @@ impl MmaKernels {
         expect_len("b", b.len(), n * k)?;
         expect_len("d", d.len(), m * n)?;
 
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: (n.div_ceil(MMA_N) as u32, m.div_ceil(MMA_M) as u32, 1),
             block_dim: (32, 1, 1),
             shared_mem_bytes: 0,
         };
         let (mi, ni, ki) = (m as i32, n as i32, k as i32);
-        let mut builder = stream.launch_builder(&self.gemm);
+        let mut builder = Cuda::launch(stream, &self.gemm);
         builder
             .arg(a)
             .arg(b)

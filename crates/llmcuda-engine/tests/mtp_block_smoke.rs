@@ -13,9 +13,10 @@
 //! SKIPS — reporting that it skipped — without a driver, a supported device,
 //! or the model file.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::path::PathBuf;
 
-use cudarc::driver::CudaContext;
 use llmcuda_cuda::device::{DeviceInfo, driver_available};
 use llmcuda_engine::block::attention::KvCache;
 use llmcuda_engine::block::mtp::MtpBlock;
@@ -43,7 +44,7 @@ fn the_draft_head_runs_and_emits_a_token_in_vocabulary_range() {
         println!("SKIPPED: no CUDA driver present");
         return;
     }
-    let ctx = match CudaContext::new(0) {
+    let ctx = match Cuda::open(0) {
         Ok(c) => c,
         Err(e) => {
             println!("SKIPPED: could not create a context on device 0: {e}");
@@ -76,7 +77,7 @@ fn the_draft_head_runs_and_emits_a_token_in_vocabulary_range() {
         .resolve(&file)
         .expect("schema (with MTP) must resolve against the model file");
 
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let (weights, report) =
         DeviceWeights::load(&ctx, &stream, &file, &directory).expect("weight load");
     println!(
@@ -91,15 +92,13 @@ fn the_draft_head_runs_and_emits_a_token_in_vocabulary_range() {
     .expect("MTP draft head builds");
 
     let mut cache = KvCache::new(&stream, &config, 8).expect("draft KV cache");
-    let positions = stream.alloc_zeros::<i32>(1).expect("positions");
+    let positions = Cuda::alloc_zeros::<i32>(&stream, 1).expect("positions");
 
     // A real token id (0 is always valid — token_embd's row 0) and a zero
     // seed `h`. This is a smoke test, not a numerical one: the point is that
     // every kernel in the chain accepts the shapes and produces something
     // finite, not that a zero `h` is a realistic target hidden state.
-    let h = stream
-        .alloc_zeros::<f32>(config.hidden_size as usize)
-        .expect("h seed");
+    let h = Cuda::alloc_zeros::<f32>(&stream, config.hidden_size as usize).expect("h seed");
     let sampled = draft
         .forward(&stream, &[0i32], &h, &mut cache, 0, &positions)
         .expect("draft forward");
@@ -113,8 +112,8 @@ fn the_draft_head_runs_and_emits_a_token_in_vocabulary_range() {
         config.vocab_size,
     );
 
-    let h_nextn = stream.clone_dtoh(draft.h_nextn()).expect("h_nextn back");
-    stream.synchronize().expect("sync");
+    let h_nextn = Cuda::download(&stream, draft.h_nextn()).expect("h_nextn back");
+    Cuda::synchronize(&stream).expect("sync");
     assert_eq!(h_nextn.len(), config.hidden_size as usize);
     assert!(
         h_nextn.iter().all(|v| v.is_finite()),

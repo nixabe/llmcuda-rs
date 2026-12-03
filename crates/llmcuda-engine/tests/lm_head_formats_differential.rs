@@ -59,6 +59,8 @@
 //! SKIPS — reporting that it skipped — without a driver, a supported device,
 //! or the model file.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -120,7 +122,7 @@ fn device() -> Option<(Arc<CudaContext>, DeviceInfo)> {
         println!("SKIPPED: no CUDA driver present");
         return None;
     }
-    let ctx = match CudaContext::new(0) {
+    let ctx = match Cuda::open(0) {
         Ok(c) => c,
         Err(e) => {
             println!("SKIPPED: could not create a context on device 0: {e}");
@@ -283,9 +285,9 @@ fn check(format: HeadFormat, label: &str, seed: u64) {
     assert_eq!(weights.len(), g.vocab * g.hidden);
     assert_carries_signal(label, &weights);
 
-    let stream = ctx.default_stream();
-    let d_weight = stream.clone_htod(packed.as_slice()).expect("upload head");
-    stream.synchronize().expect("sync");
+    let stream = Cuda::default_stream(&ctx);
+    let d_weight = Cuda::upload(&stream, packed.as_slice()).expect("upload head");
+    Cuda::synchronize(&stream).expect("sync");
     let weight = HeadTensor {
         bytes: &d_weight,
         format,
@@ -294,19 +296,16 @@ fn check(format: HeadFormat, label: &str, seed: u64) {
 
     let (xs, flat) = hidden_states(&g, seed, MAX_BATCH_TILE);
     let reference = gemv_batch(&weights, g.vocab, g.hidden, &xs);
-    let d_x = stream
-        .clone_htod(flat.as_slice())
-        .expect("upload activations");
+    let d_x = Cuda::upload(&stream, flat.as_slice()).expect("upload activations");
 
     // One token, then a batch, both against the scalar reference.
     for tokens in [1, BATCH] {
-        let mut d_logits = stream
-            .alloc_zeros::<f32>(g.max_tokens * g.vocab)
-            .expect("allocate logits");
+        let mut d_logits =
+            Cuda::alloc_zeros::<f32>(&stream, g.max_tokens * g.vocab).expect("allocate logits");
         kernels
             .forward(&stream, weight, &d_x, tokens, &mut d_logits)
             .expect("launch the head");
-        let got = stream.clone_dtoh(&d_logits).expect("copy logits back");
+        let got = Cuda::download(&stream, &d_logits).expect("copy logits back");
         for t in 0..tokens {
             let span = &got[t * g.vocab..(t + 1) * g.vocab];
             let l = format!("{label}, {tokens} token(s), token {t}");
@@ -323,24 +322,22 @@ fn check(format: HeadFormat, label: &str, seed: u64) {
     for t in 0..MAX_BATCH_TILE {
         let mut one = vec![0.0f32; g.max_tokens * g.hidden];
         one[..g.hidden].copy_from_slice(&xs[t]);
-        let d_one = stream.clone_htod(one.as_slice()).expect("upload");
-        let mut d_out = stream
-            .alloc_zeros::<f32>(g.max_tokens * g.vocab)
-            .expect("allocate logits");
+        let d_one = Cuda::upload(&stream, one.as_slice()).expect("upload");
+        let mut d_out =
+            Cuda::alloc_zeros::<f32>(&stream, g.max_tokens * g.vocab).expect("allocate logits");
         kernels
             .forward(&stream, weight, &d_one, 1, &mut d_out)
             .expect("launch the head");
-        let out = stream.clone_dtoh(&d_out).expect("copy logits back");
+        let out = Cuda::download(&stream, &d_out).expect("copy logits back");
         single[t * g.vocab..(t + 1) * g.vocab].copy_from_slice(&out[..g.vocab]);
     }
     for tile in 1..=MAX_BATCH_TILE {
-        let mut d_out = stream
-            .alloc_zeros::<f32>(g.max_tokens * g.vocab)
-            .expect("allocate logits");
+        let mut d_out =
+            Cuda::alloc_zeros::<f32>(&stream, g.max_tokens * g.vocab).expect("allocate logits");
         kernels
             .forward(&stream, weight, &d_x, tile, &mut d_out)
             .expect("launch the head");
-        let out = stream.clone_dtoh(&d_out).expect("copy logits back");
+        let out = Cuda::download(&stream, &d_out).expect("copy logits back");
         for t in 0..tile {
             assert_eq!(
                 &out[t * g.vocab..(t + 1) * g.vocab],

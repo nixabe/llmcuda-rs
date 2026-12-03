@@ -12,9 +12,11 @@
 //! weight, fp32 accumulation — in a different summation order, so the two
 //! paths agree to rounding and not to the bit.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::sync::Arc;
 
-use cudarc::driver::{CudaSlice, CudaStream, DevicePtr};
+use cudarc::driver::{CudaSlice, CudaStream};
 use llmcuda_cuda::kernels::hgemm::{HalfWeight, bf16_half_exponent};
 use llmcuda_cuda::kernels::inkling::{
     ControlWeights, DEC_ATTN_PARTS, DEC_ROW_POINTERS, DG_BLOCK_ROWS, DG_MAX_ROWS, DecodeWindow,
@@ -206,8 +208,8 @@ impl DecodeLayer {
         l.bytes += q8_q.len() + q8_s.len() * 2 + bf.len();
         let q8 = if q8_rows > 0 {
             Some(PackQ8 {
-                q: l.stream.clone_htod(&q8_q)?,
-                scales: l.stream.clone_htod(&q8_s)?,
+                q: Cuda::upload(l.stream, &q8_q)?,
+                scales: Cuda::upload(l.stream, &q8_s)?,
                 rows: q8_rows,
                 b1: q8_bounds[0],
                 b2: q8_bounds[1],
@@ -218,7 +220,7 @@ impl DecodeLayer {
         let bf16 = if bf_rows > 0 {
             Some(PackBf16 {
                 exponent: bf16_half_exponent(&bf),
-                bytes: l.stream.clone_htod(&bf)?,
+                bytes: Cuda::upload(l.stream, &bf)?,
                 rows: bf_rows,
                 b1: bf_bounds[0],
                 b2: bf_bounds[1],
@@ -257,9 +259,9 @@ impl DecodeLayer {
             }
             l.bytes += parts.iter().map(|p| p.len() * 4).sum::<usize>();
             Ok([
-                l.stream.clone_htod(&parts[0])?,
-                l.stream.clone_htod(&parts[1])?,
-                l.stream.clone_htod(&parts[2])?,
+                Cuda::upload(l.stream, &parts[0])?,
+                Cuda::upload(l.stream, &parts[1])?,
+                Cuda::upload(l.stream, &parts[2])?,
             ])
         };
         let looped = (k.loop_start..k.loop_end).contains(&layer);
@@ -271,7 +273,7 @@ impl DecodeLayer {
             bf16,
             placed,
             offsets,
-            norms: l.stream.clone_htod(&norms)?,
+            norms: Cuda::upload(l.stream, &norms)?,
             ctrl_qkv,
             ctrl_ffn,
         })
@@ -420,22 +422,22 @@ impl InklingDecode {
             .max()
             .unwrap_or(0);
         let slots = model.slots();
-        let f = |len: usize| stream.alloc_zeros::<f32>(len.max(1));
-        let hf = |len: usize| stream.alloc_zeros::<u16>(len.max(1));
+        let f = |len: usize| Cuda::alloc_zeros::<f32>(stream, len.max(1));
+        let hf = |len: usize| Cuda::alloc_zeros::<u16>(stream, len.max(1));
         Ok(Self {
             model: model.clone(),
             rows,
             profile: None,
             route_log: None,
-            d_tokens: stream.alloc_zeros::<i32>(rows)?,
+            d_tokens: Cuda::alloc_zeros::<i32>(stream, rows)?,
             host_embd: Vec::with_capacity(if model.embeds_on_host() { rows * n } else { 0 }),
-            d_pos: stream.alloc_zeros::<i32>(rows)?,
-            ptrs: stream.alloc_zeros::<u64>(slots * rows * DEC_ROW_POINTERS)?,
+            d_pos: Cuda::alloc_zeros::<i32>(stream, rows)?,
+            ptrs: Cuda::alloc_zeros::<u64>(stream, slots * rows * DEC_ROW_POINTERS)?,
             host_ptrs: vec![0; slots * rows * DEC_ROW_POINTERS],
-            ptrs_w: stream.alloc_zeros::<u64>(slots * rows * DEC_ROW_POINTERS)?,
+            ptrs_w: Cuda::alloc_zeros::<u64>(stream, slots * rows * DEC_ROW_POINTERS)?,
             host_ptrs_w: vec![0; slots * rows * DEC_ROW_POINTERS],
-            k_stage: stream.alloc_zeros::<u16>(rows * model.kv_width())?,
-            v_stage: stream.alloc_zeros::<u16>(rows * model.kv_width())?,
+            k_stage: Cuda::alloc_zeros::<u16>(stream, rows * model.kv_width())?,
+            v_stage: Cuda::alloc_zeros::<u16>(stream, rows * model.kv_width())?,
             rings: vec![None; slots],
             q8: vec![false; slots],
             host_pos: vec![0; rows],
@@ -457,7 +459,7 @@ impl InklingDecode {
             gate: f(rows * 3 * k.gate_rank as usize)?,
             route_logits: f(rows * moe.num_experts as usize)?,
             x_h: hf(rows * n)?,
-            ids: stream.alloc_zeros::<i32>(rows * topk)?,
+            ids: Cuda::alloc_zeros::<i32>(stream, rows * topk)?,
             route_weights: f(rows * topk)?,
             hidden_h: hf(rows * topk * ff)?,
             partial: f(rows * topk * n)?,
@@ -473,11 +475,11 @@ impl InklingDecode {
                 let width = 2 * (model.kv_width() + n);
                 Some(Windows {
                     host_offsets: vec![0; rows],
-                    offsets: stream.alloc_zeros::<i32>(rows)?,
+                    offsets: Cuda::alloc_zeros::<i32>(stream, rows)?,
                     save: f(slots * rows * width)?,
                     width,
                     host_keep: vec![0; rows],
-                    keep: stream.alloc_zeros::<i32>(rows)?,
+                    keep: Cuda::alloc_zeros::<i32>(stream, rows)?,
                     lens: Vec::with_capacity(rows),
                 })
             } else {
@@ -827,7 +829,7 @@ impl InklingDecode {
 
         self.mark(stream, "routing")?;
         if let Some(log) = self.route_log.as_mut() {
-            log.extend(stream.clone_dtoh(&self.ids)?);
+            log.extend(Cuda::download(stream, &self.ids)?);
         }
         let pairs = rows * topk;
         let (w, escale) = stack_of(&layer.gate_up);
@@ -951,7 +953,7 @@ impl InklingDecode {
             w.host_keep[row] = *kept as i32;
             row += len;
         }
-        stream.memcpy_htod(&w.host_keep, &mut w.keep)?;
+        Cuda::copy_from_host(stream, &w.host_keep, &mut w.keep, 0)?;
         model.dec.commit(
             stream,
             &self.ptrs,
@@ -983,7 +985,7 @@ impl InklingDecode {
         let plane = (slot * rows * w.width * size_of::<f32>()) as u64;
         Some(DecodeWindow {
             offsets: &w.offsets,
-            save: w.save.device_ptr(stream).0 + plane,
+            save: Cuda::address(&w.save, stream).raw() + plane,
             width: w.width,
             kv,
         })
@@ -1041,16 +1043,17 @@ impl InklingDecode {
                         ));
                     }
                     let at = (slot * rows + row) * DEC_ROW_POINTERS;
-                    self.host_ptrs[at] = s.k.device_ptr(stream).0;
-                    self.host_ptrs[at + 1] = s.v.device_ptr(stream).0;
-                    self.host_ptrs[at + 2] = s.k_carry.device_ptr(stream).0;
-                    self.host_ptrs[at + 3] = s.v_carry.device_ptr(stream).0;
-                    self.host_ptrs[at + 4] = s.attn_carry.device_ptr(stream).0;
-                    self.host_ptrs[at + 5] = s.ffn_carry.device_ptr(stream).0;
+                    self.host_ptrs[at] = Cuda::address(&s.k, stream).raw();
+                    self.host_ptrs[at + 1] = Cuda::address(&s.v, stream).raw();
+                    self.host_ptrs[at + 2] = Cuda::address(&s.k_carry, stream).raw();
+                    self.host_ptrs[at + 3] = Cuda::address(&s.v_carry, stream).raw();
+                    self.host_ptrs[at + 4] = Cuda::address(&s.attn_carry, stream).raw();
+                    self.host_ptrs[at + 5] = Cuda::address(&s.ffn_carry, stream).raw();
                     if s.q8 {
                         let stage = (row * kv_width * size_of::<u16>()) as u64;
-                        self.host_ptrs_w[at] = self.k_stage.device_ptr(stream).0 + stage;
-                        self.host_ptrs_w[at + 1] = self.v_stage.device_ptr(stream).0 + stage;
+                        self.host_ptrs_w[at] = Cuda::address(&self.k_stage, stream).raw() + stage;
+                        self.host_ptrs_w[at + 1] =
+                            Cuda::address(&self.v_stage, stream).raw() + stage;
                         self.host_ptrs_w[at + 2..at + 6]
                             .copy_from_slice(&self.host_ptrs[at + 2..at + 6]);
                     }
@@ -1064,18 +1067,18 @@ impl InklingDecode {
             w.lens.clear();
             if let Some(lens) = lens {
                 w.lens.extend_from_slice(lens);
-                stream.memcpy_htod(&w.host_offsets, &mut w.offsets)?;
+                Cuda::copy_from_host(stream, &w.host_offsets, &mut w.offsets, 0)?;
             }
         }
         if let Some(p) = self.profile.as_mut() {
             p.restart(stream)?;
         }
-        stream.memcpy_htod(&self.host_ptrs, &mut self.ptrs)?;
+        Cuda::copy_from_host(stream, &self.host_ptrs, &mut self.ptrs, 0)?;
         if self.q8.iter().any(|q| *q) {
-            stream.memcpy_htod(&self.host_ptrs_w, &mut self.ptrs_w)?;
+            Cuda::copy_from_host(stream, &self.host_ptrs_w, &mut self.ptrs_w, 0)?;
         }
-        stream.memcpy_htod(&self.host_pos, &mut self.d_pos)?;
-        stream.memcpy_htod(tokens, &mut self.d_tokens)?;
+        Cuda::copy_from_host(stream, &self.host_pos, &mut self.d_pos, 0)?;
+        Cuda::copy_from_host(stream, tokens, &mut self.d_tokens, 0)?;
         model.embed(
             stream,
             tokens,
@@ -1104,7 +1107,7 @@ impl InklingDecode {
             visit += 1;
             self.layer(stream, layer, layer, &mut live, false)?;
         }
-        stream.memcpy_dtod(&self.h, &mut self.prelude)?;
+        Cuda::copy_all(stream, &self.h, &mut self.prelude)?;
         let prelude_live = live;
         for layer in start..end {
             model.keep_feature(stream, visit, &self.h, self.features.as_mut())?;
@@ -1123,11 +1126,11 @@ impl InklingDecode {
                     )
                 };
                 let mut dst = unsafe { subslice(stream, &self.bank, 0, banked * plane) };
-                stream.memcpy_dtod(&*src, &mut *dst)?;
+                Cuda::copy_all(stream, &*src, &mut *dst)?;
                 let mut out = unsafe { subslice(stream, &self.bank, banked * plane, plane) };
-                stream.memcpy_dtod(&self.h, &mut *out)?;
+                Cuda::copy_all(stream, &self.h, &mut *out)?;
             }
-            stream.memcpy_dtod(&self.prelude, &mut self.h)?;
+            Cuda::copy_all(stream, &self.prelude, &mut self.h)?;
             live = prelude_live;
             for layer in start..end {
                 let slot = layers + (pass - 1) * (end - start) + (layer - start);
@@ -1159,7 +1162,7 @@ impl InklingDecode {
 
         {
             let mut top = unsafe { subslice(stream, &self.blocks, live * plane, plane) };
-            stream.memcpy_dtod(&self.h, &mut *top)?;
+            Cuda::copy_all(stream, &self.h, &mut *top)?;
         }
         model.kernels.mix(
             stream,

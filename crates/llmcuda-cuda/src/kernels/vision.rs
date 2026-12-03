@@ -25,12 +25,12 @@
 //! stream), so host-sized launches are sound here; AGENTS.md rule 5 binds
 //! captured paths only.
 
+use crate::backend::Cuda;
+use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
 use std::sync::Arc;
 
 use cudarc::cublaslt::{CudaBlasLT, Matmul, MatmulConfig};
-use cudarc::driver::{
-    CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError, LaunchConfig, PushKernelArg,
-};
+use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError};
 use half::f16;
 
 /// Errors from the vision device ops.
@@ -107,8 +107,8 @@ fn check_min(name: &'static str, expected: usize, got: usize) -> Result<(), Visi
 
 const BLOCK: u32 = 256;
 
-fn grid_1d(n: usize) -> LaunchConfig {
-    LaunchConfig {
+fn grid_1d(n: usize) -> LaunchDims {
+    LaunchDims {
         grid_dim: (n.div_ceil(BLOCK as usize) as u32, 1, 1),
         block_dim: (BLOCK, 1, 1),
         shared_mem_bytes: 0,
@@ -131,12 +131,9 @@ pub struct VisionKernels {
 impl VisionKernels {
     /// Load the kernels on `ctx`, binding GEMMs to `stream`.
     pub fn new(ctx: &Arc<CudaContext>, stream: Arc<CudaStream>) -> Result<Self, VisionError> {
-        let rust = ctx
-            .load_module(cudarc::nvrtc::Ptx::from_src(super::RUST_KERNELS_PTX))
-            .map_err(VisionError::Driver)?;
+        let rust = super::load_rust_kernels(ctx).map_err(VisionError::Driver)?;
         let r = |name: &str| {
-            rust.load_function(name)
-                .map_err(|e| VisionError::Build(format!("{name}: {e}")))
+            Cuda::kernel(&rust, name).map_err(|e| VisionError::Build(format!("{name}: {e}")))
         };
         Ok(Self {
             layer_norm: r("vision_layer_norm")?,
@@ -173,13 +170,13 @@ impl VisionKernels {
         if rows == 0 {
             return Ok(());
         }
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: (rows as u32, 1, 1),
             block_dim: (BLOCK, 1, 1),
             shared_mem_bytes: 0,
         };
         let width_i32 = width as i32;
-        let mut b = stream.launch_builder(&self.layer_norm);
+        let mut b = Cuda::launch(stream, &self.layer_norm);
         b.arg(x)
             .arg(out)
             .arg(gamma)
@@ -210,7 +207,7 @@ impl VisionKernels {
             return Ok(());
         }
         let n_ll = n as i64;
-        let mut b = stream.launch_builder(&self.gelu);
+        let mut b = Cuda::launch(stream, &self.gelu);
         b.arg(x).arg(&n_ll);
         // SAFETY: the guard `i >= n` bounds every access; `x` holds at
         // least `n` halves.
@@ -238,7 +235,7 @@ impl VisionKernels {
             return Ok(());
         }
         let n_ll = n as i64;
-        let mut b = stream.launch_builder(&self.gelu_erf);
+        let mut b = Cuda::launch(stream, &self.gelu_erf);
         b.arg(x).arg(&n_ll);
         // SAFETY: the guard `i >= n` bounds every access; `x` holds at
         // least `n` halves.
@@ -271,14 +268,14 @@ impl VisionKernels {
             return Ok(());
         }
         let heads = hidden / head_dim;
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: (tokens as u32, 2, heads as u32),
             block_dim: ((head_dim / 2) as u32, 1, 1),
             shared_mem_bytes: 0,
         };
         let hidden_i32 = hidden as i32;
         let head_dim_i32 = head_dim as i32;
-        let mut b = stream.launch_builder(&self.rope_qk);
+        let mut b = Cuda::launch(stream, &self.rope_qk);
         b.arg(qkv)
             .arg(positions)
             .arg(&hidden_i32)
@@ -310,13 +307,13 @@ impl VisionKernels {
         if rows == 0 {
             return Ok(());
         }
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: (rows as u32, 1, 1),
             block_dim: (BLOCK, 1, 1),
             shared_mem_bytes: 0,
         };
         let row_len_i32 = row_len as i32;
-        let mut b = stream.launch_builder(&self.softmax_rows);
+        let mut b = Cuda::launch(stream, &self.softmax_rows);
         b.arg(scores).arg(&row_len_i32);
         // SAFETY: one block per row, in-row indices bounded by row_len, and
         // the buffer holds at least rows * row_len halves (checked above).
@@ -343,7 +340,7 @@ impl VisionKernels {
             return Ok(());
         }
         let n_ll = n as i64;
-        let mut builder = stream.launch_builder(&self.add_f16);
+        let mut builder = Cuda::launch(stream, &self.add_f16);
         builder.arg(a).arg(b).arg(&n_ll);
         // SAFETY: guarded by `i >= n`; both buffers checked to hold n.
         unsafe { builder.launch(grid_1d(n)) }?;
@@ -369,7 +366,7 @@ impl VisionKernels {
             return Ok(());
         }
         let n_ll = n as i64;
-        let mut b = stream.launch_builder(&self.half_to_float);
+        let mut b = Cuda::launch(stream, &self.half_to_float);
         b.arg(src).arg(dst).arg(&n_ll);
         // SAFETY: guarded by `i >= n`; both buffers checked to hold n.
         unsafe { b.launch(grid_1d(n)) }?;

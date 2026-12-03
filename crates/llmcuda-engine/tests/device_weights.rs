@@ -21,6 +21,8 @@
 //! SKIPS — reporting that it skipped — when there is no CUDA driver, no
 //! supported device, or no model file. Per `AGENTS.md`, a skip is not a pass.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -59,7 +61,7 @@ fn setup() -> Option<(Arc<CudaContext>, GgufFile)> {
         println!("SKIPPED: no CUDA driver present");
         return None;
     }
-    let ctx = match CudaContext::new(0) {
+    let ctx = match Cuda::open(0) {
         Ok(c) => c,
         Err(e) => {
             println!("SKIPPED: could not create a context on device 0: {e}");
@@ -101,7 +103,7 @@ fn the_model_becomes_resident_on_a_gpu_intact_and_within_budget() {
     let directory = schema
         .resolve(&file)
         .expect("schema must resolve against the model file");
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
 
     let (weights, report) = match DeviceWeights::load(&ctx, &stream, &file, &directory) {
         Ok(pair) => pair,

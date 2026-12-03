@@ -9,10 +9,12 @@
 //! slots cover. Each sequence gets its own random cache and its own random
 //! token so a wrong slot or stride has something to trip over.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use cudarc::driver::{CudaContext, CudaSlice, CudaStream, DevicePtr};
+use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use llmcuda_cuda::device::{DeviceInfo, driver_available};
 use llmcuda_cuda::kernels::gdn::STEP_MAX_BATCH;
 use llmcuda_engine::block::gdn::{GdnBlock, GdnGeometry, GdnLayerWeights};
@@ -39,7 +41,7 @@ fn setup() -> Option<(Arc<CudaContext>, GgufFile, ModelConfig)> {
         println!("SKIPPED: no CUDA driver present");
         return None;
     }
-    let ctx = match CudaContext::new(0) {
+    let ctx = match Cuda::open(0) {
         Ok(c) => c,
         Err(e) => {
             println!("SKIPPED: could not create a context on device 0: {e}");
@@ -75,8 +77,8 @@ type Outputs = (
 );
 
 fn dtoh(stream: &Arc<CudaStream>, buf: &CudaSlice<f32>) -> Vec<f32> {
-    let v = stream.clone_dtoh(buf).expect("device read-back");
-    stream.synchronize().expect("sync");
+    let v = Cuda::download(stream, buf).expect("device read-back");
+    Cuda::synchronize(stream).expect("sync");
     v
 }
 
@@ -85,7 +87,7 @@ fn fused_conv_silu_split_agrees_with_the_two_launches() {
     let Some((ctx, file, config)) = setup() else {
         return;
     };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let schema = WeightSchema::new(&config);
     let directory = schema.resolve(&file).expect("schema resolves");
     let geometry = GdnGeometry::from_config(&config, STEP_MAX_BATCH, 1e-6);
@@ -105,19 +107,22 @@ fn fused_conv_silu_split_agrees_with_the_two_launches() {
         let x_host = rng.vec_f32(n * conv_dim, -2.0, 2.0);
         let caches_host: Vec<Vec<f32>> =
             (0..n).map(|_| rng.vec_f32(cache_len, -2.0, 2.0)).collect();
-        let x = stream.clone_htod(&x_host).expect("upload x");
+        let x = Cuda::upload(&stream, &x_host).expect("upload x");
 
         let run = |fused: bool| -> Outputs {
             let mut caches: Vec<CudaSlice<f32>> = caches_host
                 .iter()
-                .map(|c| stream.clone_htod(c).expect("upload cache"))
+                .map(|c| Cuda::upload(&stream, c).expect("upload cache"))
                 .collect();
-            let ptrs: Vec<u64> = caches.iter().map(|c| c.device_ptr(&stream).0).collect();
-            let mut conv_raw = stream.alloc_zeros::<f32>(n * conv_dim).expect("conv_raw");
-            let mut silu = stream.alloc_zeros::<f32>(n * conv_dim).expect("silu");
-            let mut q = stream.alloc_zeros::<f32>(n * key_dim).expect("q");
-            let mut k = stream.alloc_zeros::<f32>(n * key_dim).expect("k");
-            let mut v = stream.alloc_zeros::<f32>(n * value_dim).expect("v");
+            let ptrs: Vec<u64> = caches
+                .iter()
+                .map(|c| Cuda::address(c, &stream).raw())
+                .collect();
+            let mut conv_raw = Cuda::alloc_zeros::<f32>(&stream, n * conv_dim).expect("conv_raw");
+            let mut silu = Cuda::alloc_zeros::<f32>(&stream, n * conv_dim).expect("silu");
+            let mut q = Cuda::alloc_zeros::<f32>(&stream, n * key_dim).expect("q");
+            let mut k = Cuda::alloc_zeros::<f32>(&stream, n * key_dim).expect("k");
+            let mut v = Cuda::alloc_zeros::<f32>(&stream, n * value_dim).expect("v");
             if fused {
                 // SAFETY: `caches` are live, distinct allocations of
                 // `cache_len` floats, held for the call.

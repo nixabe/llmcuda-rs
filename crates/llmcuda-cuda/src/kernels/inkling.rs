@@ -9,11 +9,11 @@
 //! token count and the dispatch capacity, and a tile no expert owns exits on
 //! the device ([`InkDispatch`]).
 
+use crate::backend::Cuda;
+use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
 use std::sync::Arc;
 
-use cudarc::driver::{
-    CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError, LaunchConfig, PushKernelArg,
-};
+use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError};
 
 /// Slots per dispatch tile: the token tile of the fp16 GEMM.
 pub const INK_TILE: usize = super::hgemm::HGEMM_BM;
@@ -68,8 +68,8 @@ pub(super) fn need(what: &'static str, got: usize, need: usize) -> Result<(), In
     Ok(())
 }
 
-pub(super) fn cfg(grid: (usize, usize, usize), block: u32, shared: u32) -> LaunchConfig {
-    LaunchConfig {
+pub(super) fn cfg(grid: (usize, usize, usize), block: u32, shared: u32) -> LaunchDims {
+    LaunchDims {
         grid_dim: (grid.0 as u32, grid.1 as u32, grid.2 as u32),
         block_dim: (block, 1, 1),
         shared_mem_bytes: shared,
@@ -114,11 +114,11 @@ impl InkDispatch {
         let pairs = tokens * topk;
         let capacity = pairs.div_ceil(INK_TILE) + experts.min(pairs);
         Ok(Self {
-            counts: stream.alloc_zeros::<i32>(experts * 128)?,
-            starts: stream.alloc_zeros::<i32>(experts)?,
-            sorted: stream.alloc_zeros::<i32>(capacity * INK_TILE)?,
-            owners: stream.alloc_zeros::<i32>(capacity)?,
-            slot_of: stream.alloc_zeros::<i32>(tokens * topk)?,
+            counts: Cuda::alloc_zeros::<i32>(stream, experts * 128)?,
+            starts: Cuda::alloc_zeros::<i32>(stream, experts)?,
+            sorted: Cuda::alloc_zeros::<i32>(stream, capacity * INK_TILE)?,
+            owners: Cuda::alloc_zeros::<i32>(stream, capacity)?,
+            slot_of: Cuda::alloc_zeros::<i32>(stream, tokens * topk)?,
             tokens,
             topk,
             experts,
@@ -180,34 +180,35 @@ pub struct InklingKernels {
 impl InklingKernels {
     /// Load the entry points.
     pub fn new(ctx: &Arc<CudaContext>) -> Result<Self, InklingError> {
-        let m = ctx.load_module(cudarc::nvrtc::Ptx::from_src(super::RUST_KERNELS_PTX))?;
-        let mma = ctx.load_module(
-            super::compile(ATTN_MMA_SRC, "inkling attention")
+        let m = super::load_rust_kernels(ctx)?;
+        let mma = Cuda::load(
+            ctx,
+            &Cuda::compile(ctx, ATTN_MMA_SRC, "inkling attention")
                 .map_err(|_| InklingError::Shape("the attention kernel failed to compile"))?,
         )?;
         Ok(Self {
-            attn_mma: mma.load_function("ink_attn_mma")?,
-            attn_mma_q8: mma.load_function("ink_attn_mma_q8")?,
-            kv_q8: mma.load_function("ink_kv_q8_rows")?,
-            linear_tiled: mma.load_function("ink_linear_tiled")?,
+            attn_mma: Cuda::kernel(&mma, "ink_attn_mma")?,
+            attn_mma_q8: Cuda::kernel(&mma, "ink_attn_mma_q8")?,
+            kv_q8: Cuda::kernel(&mma, "ink_kv_q8_rows")?,
+            linear_tiled: Cuda::kernel(&mma, "ink_linear_tiled")?,
             reference: core::sync::atomic::AtomicBool::new(false),
-            embed: m.load_function("ink_embed")?,
-            linear: m.load_function("ink_linear")?,
-            mix: m.load_function("ink_mix")?,
-            ctrl_pair: m.load_function("ink_ctrl_pair")?,
-            ctrl_apply: m.load_function("ink_ctrl_apply")?,
-            conv: m.load_function("ink_conv")?,
-            clip: m.load_function("ink_clip")?,
-            rms_groups: m.load_function("ink_rms_groups")?,
-            rel_table: m.load_function("ink_rel_table")?,
-            attn: m.load_function("ink_attn")?,
-            gather_half: m.load_function("ink_gather_half")?,
-            situ_half: m.load_function("ink_situ_half")?,
-            moe_combine: m.load_function("ink_moe_combine")?,
-            softcap: m.load_function("ink_softcap")?,
-            dispatch_count: m.load_function("k2_dispatch_count")?,
-            dispatch_prefix: m.load_function("k2_dispatch_prefix")?,
-            dispatch_gather: m.load_function("k2_dispatch_gather")?,
+            embed: Cuda::kernel(&m, "ink_embed")?,
+            linear: Cuda::kernel(&m, "ink_linear")?,
+            mix: Cuda::kernel(&m, "ink_mix")?,
+            ctrl_pair: Cuda::kernel(&m, "ink_ctrl_pair")?,
+            ctrl_apply: Cuda::kernel(&m, "ink_ctrl_apply")?,
+            conv: Cuda::kernel(&m, "ink_conv")?,
+            clip: Cuda::kernel(&m, "ink_clip")?,
+            rms_groups: Cuda::kernel(&m, "ink_rms_groups")?,
+            rel_table: Cuda::kernel(&m, "ink_rel_table")?,
+            attn: Cuda::kernel(&m, "ink_attn")?,
+            gather_half: Cuda::kernel(&m, "ink_gather_half")?,
+            situ_half: Cuda::kernel(&m, "ink_situ_half")?,
+            moe_combine: Cuda::kernel(&m, "ink_moe_combine")?,
+            softcap: Cuda::kernel(&m, "ink_softcap")?,
+            dispatch_count: Cuda::kernel(&m, "k2_dispatch_count")?,
+            dispatch_prefix: Cuda::kernel(&m, "k2_dispatch_prefix")?,
+            dispatch_gather: Cuda::kernel(&m, "k2_dispatch_gather")?,
         })
     }
 
@@ -226,7 +227,7 @@ impl InklingKernels {
         need("embed ids", ids.len(), tokens)?;
         need("embed out", out.len(), tokens * hidden)?;
         let (h, f) = (hidden as i32, i32::from(bf16));
-        let mut b = stream.launch_builder(&self.embed);
+        let mut b = Cuda::launch(stream, &self.embed);
         b.arg(table).arg(ids).arg(&mut *out).arg(&h).arg(&f);
         // SAFETY: lengths checked; the caller's ids name rows of the table.
         unsafe { b.launch(cfg((hidden.div_ceil(256), tokens, 1), 256, 0)) }?;
@@ -253,7 +254,7 @@ impl InklingKernels {
         let (r, k_i, l) = (rows as i32, k as i32, ldx as i32);
         if !self.reference.load(core::sync::atomic::Ordering::Relaxed) {
             let n = tokens as i32;
-            let mut b = stream.launch_builder(&self.linear_tiled);
+            let mut b = Cuda::launch(stream, &self.linear_tiled);
             b.arg(w)
                 .arg(x)
                 .arg(&mut *out)
@@ -265,7 +266,7 @@ impl InklingKernels {
             unsafe { b.launch(cfg((rows.div_ceil(128), tokens.div_ceil(8), 1), 128, 0)) }?;
             return Ok(());
         }
-        let mut b = stream.launch_builder(&self.linear);
+        let mut b = Cuda::launch(stream, &self.linear);
         b.arg(w).arg(x).arg(&mut *out).arg(&r).arg(&k_i).arg(&l);
         // SAFETY: lengths checked against the grid.
         unsafe { b.launch(cfg((rows.div_ceil(128), tokens, 1), 128, 0)) }?;
@@ -295,7 +296,7 @@ impl InklingKernels {
         need("mix queries", queries.len(), n_queries * n)?;
         need("mix out", out.len(), n_queries * tokens * n)?;
         let (n_i, s, q, t) = (n as i32, states as i32, n_queries as i32, tokens as i32);
-        let mut b = stream.launch_builder(&self.mix);
+        let mut b = Cuda::launch(stream, &self.mix);
         b.arg(stack)
             .arg(queries)
             .arg(&mut *out)
@@ -324,7 +325,7 @@ impl InklingKernels {
         need("ctrl_pair msg", msg.len(), tokens * n)?;
         need("ctrl_pair out", out.len(), tokens * 2 * n)?;
         let n_i = n as i32;
-        let mut b = stream.launch_builder(&self.ctrl_pair);
+        let mut b = Cuda::launch(stream, &self.ctrl_pair);
         b.arg(cur).arg(msg).arg(&mut *out).arg(&n_i);
         // SAFETY: lengths checked; reduction launch contract as in `mix`.
         unsafe { b.launch(cfg((tokens, 1, 1), 256, REDUCE_SHARED)) }?;
@@ -353,7 +354,7 @@ impl InklingKernels {
             need(what, len, count)?;
         }
         let c = count as i64;
-        let mut b = stream.launch_builder(&self.ctrl_apply);
+        let mut b = Cuda::launch(stream, &self.ctrl_apply);
         b.arg(cur)
             .arg(msg)
             .arg(gain)
@@ -395,7 +396,7 @@ impl InklingKernels {
         let norm = 1.0 / (((if dynamic.is_some() { 2 } else { 1 }) * taps + 1) as f32).sqrt();
         let (c, t, h, r) = (channels as i32, taps as i32, heads as i32, rows as i32);
         let null = 0u64;
-        let mut b = stream.launch_builder(&self.conv);
+        let mut b = Cuda::launch(stream, &self.conv);
         b.arg(x).arg(weight);
         match dynamic {
             Some((d, _)) => b.arg(d),
@@ -442,7 +443,7 @@ impl InklingKernels {
         let (w, g) = (width as i32, groups as i32);
         let (alpha, floor) = log.unwrap_or((-1.0, 1.0));
         let null = 0u64;
-        let mut b = stream.launch_builder(&self.clip);
+        let mut b = Cuda::launch(stream, &self.clip);
         b.arg(&mut *x);
         match scale {
             Some(s) => b.arg(s),
@@ -470,7 +471,7 @@ impl InklingKernels {
     ) -> Result<(), InklingError> {
         need("rms_groups x", x.len(), groups * width)?;
         let (w, g) = (width as i32, groups as i64);
-        let mut b = stream.launch_builder(&self.rms_groups);
+        let mut b = Cuda::launch(stream, &self.rms_groups);
         b.arg(&mut *x).arg(&w).arg(&eps).arg(&g);
         // SAFETY: lengths checked.
         unsafe { b.launch(cfg((groups.div_ceil(64), 1, 1), 64, 0)) }?;
@@ -501,7 +502,7 @@ impl InklingKernels {
             tokens * heads * (extent + 1),
         )?;
         let (n, e) = (n_rel as i32, extent as i32);
-        let mut b = stream.launch_builder(&self.rel_table);
+        let mut b = Cuda::launch(stream, &self.rel_table);
         b.arg(bias)
             .arg(r)
             .arg(sink)
@@ -561,11 +562,14 @@ impl InklingKernels {
         let scale = 1.0 / (dim as f32).sqrt();
         if dim == 128 && !self.reference.load(core::sync::atomic::Ordering::Relaxed) {
             let (hd, n) = (heads as i32, tokens as i32);
-            let mut b = stream.launch_builder(if q8 {
-                &self.attn_mma_q8
-            } else {
-                &self.attn_mma
-            });
+            let mut b = Cuda::launch(
+                stream,
+                if q8 {
+                    &self.attn_mma_q8
+                } else {
+                    &self.attn_mma
+                },
+            );
             let null = 0u64;
             b.arg(q)
                 .arg(k_cache)
@@ -589,7 +593,7 @@ impl InklingKernels {
             unsafe { b.launch(cfg((heads, tokens.div_ceil(ATTN_MMA_ROWS), 1), 32, 0)) }?;
             return Ok(());
         }
-        let mut b = stream.launch_builder(&self.attn);
+        let mut b = Cuda::launch(stream, &self.attn);
         b.arg(q)
             .arg(k_cache)
             .arg(v_cache)
@@ -639,17 +643,16 @@ impl InklingKernels {
         rows: usize,
         kv_heads: usize,
     ) -> Result<(), InklingError> {
-        use cudarc::driver::{DevicePtr, DevicePtrMut};
         let (width, row_units) = (kv_heads * 128, kv_q8_row_bytes(kv_heads) / 2);
         need("kv q8 src", src.len(), (src_row + rows) * width)?;
         need("kv q8 dst", dst.len(), (dst_row + rows) * row_units)?;
         if rows == 0 {
             return Ok(());
         }
-        let src_ptr = src.device_ptr(stream).0 + (src_row * width * 2) as u64;
-        let dst_ptr = dst.device_ptr_mut(stream).0 + (dst_row * row_units * 2) as u64;
+        let src_ptr = Cuda::address(src, stream).raw() + (src_row * width * 2) as u64;
+        let dst_ptr = Cuda::address(dst, stream).raw() + (dst_row * row_units * 2) as u64;
         let (null, n, kv, which) = (0u64, rows as i32, kv_heads as i32, 0i32);
-        let mut b = stream.launch_builder(&self.kv_q8);
+        let mut b = Cuda::launch(stream, &self.kv_q8);
         b.arg(&src_ptr)
             .arg(&dst_ptr)
             .arg(&null)
@@ -715,11 +718,14 @@ impl InklingKernels {
         );
         let scale = 1.0 / (dim as f32).sqrt();
         let null = 0u64;
-        let mut b = stream.launch_builder(if q8 {
-            &self.attn_mma_q8
-        } else {
-            &self.attn_mma
-        });
+        let mut b = Cuda::launch(
+            stream,
+            if q8 {
+                &self.attn_mma_q8
+            } else {
+                &self.attn_mma
+            },
+        );
         b.arg(q)
             .arg(k_cache)
             .arg(v_cache)
@@ -756,14 +762,12 @@ impl InklingKernels {
         // SAFETY: one block an expert with disjoint counts and padded runs;
         // the capacity includes one padded run per expert.
         unsafe {
-            stream
-                .launch_builder(&self.dispatch_count)
+            Cuda::launch(stream, &self.dispatch_count)
                 .arg(ids)
                 .arg(&mut d.counts)
                 .arg(&pairs)
                 .launch(per_expert)?;
-            stream
-                .launch_builder(&self.dispatch_prefix)
+            Cuda::launch(stream, &self.dispatch_prefix)
                 .arg(&d.counts)
                 .arg(&mut d.starts)
                 .arg(&mut d.owners)
@@ -771,8 +775,7 @@ impl InklingKernels {
                 .arg(&capacity)
                 .arg(&tile)
                 .launch(cfg((1, 1, 1), 128, 0))?;
-            stream
-                .launch_builder(&self.dispatch_gather)
+            Cuda::launch(stream, &self.dispatch_gather)
                 .arg(ids)
                 .arg(&d.counts)
                 .arg(&d.starts)
@@ -798,7 +801,7 @@ impl InklingKernels {
         let (n_i, topk) = (n as i32, d.topk as i32);
         let (pairs, tile) = ((d.tokens * d.topk) as i32, INK_TILE as i32);
         let grid = cfg((d.slots(), n.div_ceil(256), 1), 256, 0);
-        let mut b = stream.launch_builder(&self.gather_half);
+        let mut b = Cuda::launch(stream, &self.gather_half);
         b.arg(x)
             .arg(&d.sorted)
             .arg(&d.owners)
@@ -830,7 +833,7 @@ impl InklingKernels {
         need("situ gate_up", gate_up.len(), d.slots() * 2 * width)?;
         need("situ out", out.len(), d.slots() * width)?;
         let (w, tile) = (width as i32, INK_TILE as i32);
-        let mut b = stream.launch_builder(&self.situ_half);
+        let mut b = Cuda::launch(stream, &self.situ_half);
         b.arg(gate_up)
             .arg(&d.owners)
             .arg(&mut *out)
@@ -857,7 +860,7 @@ impl InklingKernels {
         need("combine weights", weights.len(), d.tokens * d.topk)?;
         need("combine out", out.len(), d.tokens * n)?;
         let (n_i, topk) = (n as i32, d.topk as i32);
-        let mut b = stream.launch_builder(&self.moe_combine);
+        let mut b = Cuda::launch(stream, &self.moe_combine);
         b.arg(y)
             .arg(weights)
             .arg(&d.slot_of)
@@ -880,7 +883,7 @@ impl InklingKernels {
     ) -> Result<(), InklingError> {
         need("softcap x", x.len(), count)?;
         let c = count as i64;
-        let mut b = stream.launch_builder(&self.softcap);
+        let mut b = Cuda::launch(stream, &self.softcap);
         b.arg(&mut *x).arg(&c).arg(&cap);
         // SAFETY: length checked.
         unsafe { b.launch(cfg((count.div_ceil(256), 1, 1), 256, 0)) }?;
@@ -2048,27 +2051,27 @@ fn dg_format(w: &HalfWeight<'_>, rows: usize, k: usize) -> (usize, f32, f32, i64
 impl DecodeGemm {
     /// Compile for the context's device.
     pub fn new(ctx: &Arc<CudaContext>) -> Result<Self, InklingError> {
-        let ptx = super::compile(DG_SRC, "inkling decode gemm")
+        let ptx = Cuda::compile(ctx, DG_SRC, "inkling decode gemm")
             .map_err(|_| InklingError::Shape("the decode GEMM failed to compile"))?;
-        let m = ctx.load_module(ptx)?;
+        let m = Cuda::load(ctx, &ptx)?;
         Ok(Self {
             dense: [
-                m.load_function("dg_q8_dense")?,
-                m.load_function("dg_bf16_dense")?,
+                Cuda::kernel(&m, "dg_q8_dense")?,
+                Cuda::kernel(&m, "dg_bf16_dense")?,
             ],
             gate_up: [
-                m.load_function("dg_q8_gate_up")?,
-                m.load_function("dg_bf16_gate_up")?,
-                m.load_function("dg_nv_gate_up")?,
-                m.load_function("dg_iq2s_gate_up")?,
-                m.load_function("dg_q2_gate_up")?,
+                Cuda::kernel(&m, "dg_q8_gate_up")?,
+                Cuda::kernel(&m, "dg_bf16_gate_up")?,
+                Cuda::kernel(&m, "dg_nv_gate_up")?,
+                Cuda::kernel(&m, "dg_iq2s_gate_up")?,
+                Cuda::kernel(&m, "dg_q2_gate_up")?,
             ],
             down: [
-                m.load_function("dg_q8_down")?,
-                m.load_function("dg_bf16_down")?,
-                m.load_function("dg_nv_down")?,
-                m.load_function("dg_iq2s_down")?,
-                m.load_function("dg_q2_down")?,
+                Cuda::kernel(&m, "dg_q8_down")?,
+                Cuda::kernel(&m, "dg_bf16_down")?,
+                Cuda::kernel(&m, "dg_nv_down")?,
+                Cuda::kernel(&m, "dg_iq2s_down")?,
+                Cuda::kernel(&m, "dg_q2_down")?,
             ],
         })
     }
@@ -2093,7 +2096,7 @@ impl DecodeGemm {
         let null = 0u64;
         let [rows, k, ntok, ldo, b1, b2, topk, nv_out] = ints;
         let [alpha, wscale, beta, lb] = floats;
-        let mut b = stream.launch_builder(func);
+        let mut b = Cuda::launch(stream, func);
         match w {
             HalfWeight::Q8_0 { q, scales } => b.arg(q).arg(scales),
             // The IQ2_S entry points read the codebook there.
@@ -2161,7 +2164,6 @@ impl DecodeGemm {
         b1: usize,
         b2: usize,
     ) -> Result<(), InklingError> {
-        use cudarc::driver::DevicePtrMut;
         if tokens == 0 || tokens > DG_MAX_ROWS || !k.is_multiple_of(64) {
             return Err(InklingError::Shape(
                 "decode GEMM takes 1..=8 rows, K a multiple of 64",
@@ -2186,7 +2188,7 @@ impl DecodeGemm {
                 ));
             }
         }
-        let (ptr, _guard) = out.device_ptr_mut(stream);
+        let ptr = Cuda::address(out, stream).raw();
         self.launch(
             stream,
             &self.dense[format],
@@ -2237,13 +2239,12 @@ impl DecodeGemm {
         beta: f32,
         linear_beta: f32,
     ) -> Result<(), InklingError> {
-        use cudarc::driver::DevicePtrMut;
         need("dg gate_up ids", ids.len(), pairs)?;
         need("dg gate_up x", x.len(), pairs.div_ceil(topk) * k)?;
         need("dg gate_up out", out.len(), pairs * rows / 2)?;
         self.check_stack(&w, stack, rows, k, rows / 2)?;
         let (format, alpha, wscale, wstride, wsstride) = dg_format(&w, rows, k);
-        let (ptr, _guard) = out.device_ptr_mut(stream);
+        let ptr = Cuda::address(out, stream).raw();
         self.launch(
             stream,
             &self.gate_up[format],
@@ -2288,14 +2289,13 @@ impl DecodeGemm {
         k: usize,
         pairs: usize,
     ) -> Result<(), InklingError> {
-        use cudarc::driver::DevicePtrMut;
         need("dg down ids", ids.len(), pairs)?;
         need("dg down weights", pair_w.len(), pairs)?;
         need("dg down x", x.len(), pairs * k)?;
         need("dg down out", out.len(), pairs * rows)?;
         self.check_stack(&w, stack, rows, k, 8)?;
         let (format, alpha, wscale, wstride, wsstride) = dg_format(&w, rows, k);
-        let (ptr, _guard) = out.device_ptr_mut(stream);
+        let ptr = Cuda::address(out, stream).raw();
         self.launch(
             stream,
             &self.down[format],
@@ -2505,37 +2505,37 @@ fn row_mask(ring: Option<usize>) -> Result<i32, InklingError> {
     }
 }
 
-fn opt<T>(s: Option<&CudaSlice<T>>, stream: &Arc<CudaStream>) -> u64 {
-    use cudarc::driver::DevicePtr;
-    s.map_or(0, |s| s.device_ptr(stream).0)
+fn opt<T: llmcuda_backend::Element>(s: Option<&CudaSlice<T>>, stream: &Arc<CudaStream>) -> u64 {
+    s.map_or(0, |s| Cuda::address(s, stream).raw())
 }
 
 impl InklingDecodeKernels {
     /// Load the entry points.
     pub fn new(ctx: &Arc<CudaContext>) -> Result<Self, InklingError> {
-        let m = ctx.load_module(cudarc::nvrtc::Ptx::from_src(super::RUST_KERNELS_PTX))?;
-        let mma = ctx.load_module(
-            super::compile(ATTN_MMA_SRC, "inkling attention")
+        let m = super::load_rust_kernels(ctx)?;
+        let mma = Cuda::load(
+            ctx,
+            &Cuda::compile(ctx, ATTN_MMA_SRC, "inkling attention")
                 .map_err(|_| InklingError::Shape("the attention kernel failed to compile"))?,
         )?;
         Ok(Self {
-            attn_mma: mma.load_function("ink_dec_attn_mma")?,
-            attn_mma_q8: mma.load_function("ink_dec_attn_mma_q8")?,
-            kv_q8: mma.load_function("ink_kv_q8_rows")?,
-            attn_merge_live: mma.load_function("ink_dec_attn_merge_live")?,
+            attn_mma: Cuda::kernel(&mma, "ink_dec_attn_mma")?,
+            attn_mma_q8: Cuda::kernel(&mma, "ink_dec_attn_mma_q8")?,
+            kv_q8: Cuda::kernel(&mma, "ink_kv_q8_rows")?,
+            attn_merge_live: Cuda::kernel(&mma, "ink_dec_attn_merge_live")?,
             attn_mode: core::sync::atomic::AtomicU8::new(DecodeAttention::Mma as u8),
-            inputs: m.load_function("ink_dec_inputs")?,
-            kv: m.load_function("ink_dec_kv")?,
-            attn: m.load_function("ink_dec_attn")?,
-            attn_merge: m.load_function("ink_dec_attn_merge")?,
-            commit: m.load_function("ink_dec_commit")?,
-            ffn_in: m.load_function("ink_dec_ffn_in")?,
-            ffn_out: m.load_function("ink_dec_ffn_out")?,
-            gate: m.load_function("ink_dec_gate")?,
-            ctrl: m.load_function("ink_dec_ctrl")?,
-            norm: m.load_function("ink_dec_norm")?,
-            router: m.load_function("ink_dec_router")?,
-            route: m.load_function("ink_dec_route")?,
+            inputs: Cuda::kernel(&m, "ink_dec_inputs")?,
+            kv: Cuda::kernel(&m, "ink_dec_kv")?,
+            attn: Cuda::kernel(&m, "ink_dec_attn")?,
+            attn_merge: Cuda::kernel(&m, "ink_dec_attn_merge")?,
+            commit: Cuda::kernel(&m, "ink_dec_commit")?,
+            ffn_in: Cuda::kernel(&m, "ink_dec_ffn_in")?,
+            ffn_out: Cuda::kernel(&m, "ink_dec_ffn_out")?,
+            gate: Cuda::kernel(&m, "ink_dec_gate")?,
+            ctrl: Cuda::kernel(&m, "ink_dec_ctrl")?,
+            norm: Cuda::kernel(&m, "ink_dec_norm")?,
+            router: Cuda::kernel(&m, "ink_dec_router")?,
+            route: Cuda::kernel(&m, "ink_dec_route")?,
         })
     }
 
@@ -2586,7 +2586,7 @@ impl InklingDecodeKernels {
         let q_ptr = opt(queries.map(|q| q.0), stream);
         let m_ptr = opt(msgs, stream);
         let (n_i, s, q, nn) = (n as i32, states as i32, n_queries as i32, n_norms as i32);
-        let mut b = stream.launch_builder(&self.inputs);
+        let mut b = Cuda::launch(stream, &self.inputs);
         b.arg(cur)
             .arg(stack)
             .arg(&q_ptr)
@@ -2659,7 +2659,7 @@ impl InklingDecodeKernels {
             n_norms as i32,
             i32::from(byte_order),
         );
-        let mut b = stream.launch_builder(&self.gate);
+        let mut b = Cuda::launch(stream, &self.gate);
         b.arg(&*x)
             .arg(msg)
             .arg(inv)
@@ -2670,7 +2670,7 @@ impl InklingDecodeKernels {
             .arg(&cc);
         // SAFETY: lengths checked.
         unsafe { b.launch(cfg((c.rank, rows * ctrls, 1), 256, REDUCE_SHARED)) }?;
-        let mut b = stream.launch_builder(&self.ctrl);
+        let mut b = Cuda::launch(stream, &self.ctrl);
         b.arg(&mut *x)
             .arg(msg)
             .arg(&*gate)
@@ -2681,7 +2681,7 @@ impl InklingDecodeKernels {
             .arg(&cc);
         // SAFETY: lengths checked.
         unsafe { b.launch(cfg((n.div_ceil(256), rows * ctrls, 1), 256, 0)) }?;
-        let mut b = stream.launch_builder(&self.norm);
+        let mut b = Cuda::launch(stream, &self.norm);
         b.arg(&mut *x)
             .arg(norms)
             .arg(&mut *out)
@@ -2731,11 +2731,11 @@ impl InklingDecodeKernels {
         need("dec route ids", ids.len(), rows * topk)?;
         need("dec route weights", weights.len(), rows * topk)?;
         let (n_i, e, k) = (n as i32, experts as i32, topk as i32);
-        let mut b = stream.launch_builder(&self.router);
+        let mut b = Cuda::launch(stream, &self.router);
         b.arg(x).arg(router).arg(&mut *logits).arg(&n_i).arg(&e);
         // SAFETY: lengths checked.
         unsafe { b.launch(cfg((experts / 8, rows, 1), 256, 0)) }?;
-        let mut b = stream.launch_builder(&self.route);
+        let mut b = Cuda::launch(stream, &self.route);
         b.arg(&*logits)
             .arg(bias)
             .arg(&mut *ids)
@@ -2782,7 +2782,7 @@ impl InklingDecodeKernels {
         need("dec kv k_conv", k_conv.len(), kv_heads * dim * taps)?;
         need("dec kv v_conv", v_conv.len(), kv_heads * dim * taps)?;
         let (kv, t) = (kv_heads as i32, taps as i32);
-        let mut b = stream.launch_builder(&self.kv);
+        let mut b = Cuda::launch(stream, &self.kv);
         b.arg(proj)
             .arg(ptrs)
             .arg(pos)
@@ -2831,7 +2831,7 @@ impl InklingDecodeKernels {
             return Err(InklingError::Shape("keys are 0 and values 1"));
         }
         let (null, n, kv, which) = (0u64, rows as i32, kv_heads as i32, which as i32);
-        let mut b = stream.launch_builder(&self.kv_q8);
+        let mut b = Cuda::launch(stream, &self.kv_q8);
         b.arg(src)
             .arg(&null)
             .arg(ptrs)
@@ -2922,11 +2922,14 @@ impl InklingDecodeKernels {
         let (alpha, floor) = log.unwrap_or((-1.0, 1.0));
         if mma {
             let h = heads as i32;
-            let mut b = stream.launch_builder(if q8 {
-                &self.attn_mma_q8
-            } else {
-                &self.attn_mma
-            });
+            let mut b = Cuda::launch(
+                stream,
+                if q8 {
+                    &self.attn_mma_q8
+                } else {
+                    &self.attn_mma
+                },
+            );
             b.arg(proj)
                 .arg(ptrs)
                 .arg(pos)
@@ -2952,7 +2955,7 @@ impl InklingDecodeKernels {
             // table; a warp a partial, `nz` of them a (head, row).
             unsafe { b.launch(cfg((kv_heads, rows, nz), 32, 0)) }?;
             let nz = nz as i32;
-            let mut b = stream.launch_builder(&self.attn_merge_live);
+            let mut b = Cuda::launch(stream, &self.attn_merge_live);
             b.arg(&*part)
                 .arg(proj)
                 .arg(pos)
@@ -2967,7 +2970,7 @@ impl InklingDecodeKernels {
             unsafe { b.launch(cfg((heads, rows, 1), 128, 0)) }?;
             return Ok(());
         } else {
-            let mut b = stream.launch_builder(&self.attn);
+            let mut b = Cuda::launch(stream, &self.attn);
             b.arg(proj)
                 .arg(ptrs)
                 .arg(pos)
@@ -2994,7 +2997,7 @@ impl InklingDecodeKernels {
             unsafe { b.launch(cfg((heads, rows, nz), 256, 0)) }?;
         }
         let nz = nz as i32;
-        let mut b = stream.launch_builder(&self.attn_merge);
+        let mut b = Cuda::launch(stream, &self.attn_merge);
         b.arg(&*part)
             .arg(proj)
             .arg(&mut *out)
@@ -3073,7 +3076,7 @@ impl InklingDecodeKernels {
             taps as i32,
             i32::from(byte_order),
         ];
-        let mut b = stream.launch_builder(&self.ffn_in);
+        let mut b = Cuda::launch(stream, &self.ffn_in);
         b.arg(o_raw)
             .arg(input)
             .arg(conv_w)
@@ -3125,7 +3128,7 @@ impl InklingDecodeKernels {
         need("dec out ptrs", ptrs.len(), rows * DEC_ROW_POINTERS)?;
         need("dec out h", h.len(), rows * n)?;
         let (n_i, k, t) = (n as i32, topk as i32, taps as i32);
-        let mut b = stream.launch_builder(&self.ffn_out);
+        let mut b = Cuda::launch(stream, &self.ffn_out);
         b.arg(partial)
             .arg(ffn_inp)
             .arg(conv_w)
@@ -3169,7 +3172,7 @@ impl InklingDecodeKernels {
         need("dec commit save", save.len(), slots * rows * 2 * (kv + n))?;
         need("dec commit keep", keep.len(), rows)?;
         let (kv_i, n_i, t) = (kv as i32, n as i32, taps as i32);
-        let mut b = stream.launch_builder(&self.commit);
+        let mut b = Cuda::launch(stream, &self.commit);
         b.arg(ptrs).arg(save).arg(keep).arg(&kv_i).arg(&n_i).arg(&t);
         // SAFETY: lengths checked; carries reached through the pointer table.
         unsafe { b.launch(cfg((slots, rows, 1), 256, 0)) }?;

@@ -16,9 +16,11 @@
 //! first token reads the cache), one ragged against every block size, and
 //! the 512 the scan's own differential test uses.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::sync::Arc;
 
-use cudarc::driver::{CudaContext, CudaSlice, CudaStream, DevicePtr};
+use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use llmcuda_cuda::device::{DeviceInfo, driver_available};
 use llmcuda_cuda::kernels::gdn_chunked::GdnChunkedKernels;
 use llmcuda_engine::block::gdn::{GdnBlock, GdnGeometry};
@@ -30,7 +32,7 @@ fn setup() -> Option<Arc<CudaContext>> {
         println!("SKIPPED: no CUDA driver present");
         return None;
     }
-    let ctx = match CudaContext::new(0) {
+    let ctx = match Cuda::open(0) {
         Ok(c) => c,
         Err(e) => {
             println!("SKIPPED: could not create a context on device 0: {e}");
@@ -46,8 +48,8 @@ fn setup() -> Option<Arc<CudaContext>> {
 }
 
 fn dtoh(stream: &Arc<CudaStream>, buf: &CudaSlice<f32>) -> Vec<f32> {
-    let v = stream.clone_dtoh(buf).expect("device read-back");
-    stream.synchronize().expect("sync");
+    let v = Cuda::download(stream, buf).expect("device read-back");
+    Cuda::synchronize(stream).expect("sync");
     v
 }
 
@@ -81,7 +83,7 @@ fn differing(a: &[f32], b: &[f32]) -> usize {
 }
 
 fn run_case(ctx: &Arc<CudaContext>, seed: u64, n: usize, seq_len: usize) {
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(ctx);
     let config = ModelConfig::qwen3_6_35b_a3b();
     let total = n * seq_len;
     let geometry = GdnGeometry::from_config(&config, total, 1e-6);
@@ -94,11 +96,8 @@ fn run_case(ctx: &Arc<CudaContext>, seed: u64, n: usize, seq_len: usize) {
     let conv_kernel = geometry.conv_kernel;
 
     let mut rng = Xorshift64Star::new(seed);
-    let x = stream
-        .clone_htod(&rng.vec_f32(total * conv_dim, -2.0, 2.0))
-        .expect("upload x");
-    let weight = stream
-        .clone_htod(&rng.vec_f32(conv_dim * conv_kernel, -0.5, 0.5))
+    let x = Cuda::upload(&stream, &rng.vec_f32(total * conv_dim, -2.0, 2.0)).expect("upload x");
+    let weight = Cuda::upload(&stream, &rng.vec_f32(conv_dim * conv_kernel, -0.5, 0.5))
         .expect("upload conv weight");
     let caches_host: Vec<Vec<f32>> = (0..n)
         .map(|_| rng.vec_f32(geometry.conv_state_len(), -2.0, 2.0))
@@ -106,12 +105,10 @@ fn run_case(ctx: &Arc<CudaContext>, seed: u64, n: usize, seq_len: usize) {
     let states_host: Vec<Vec<f32>> = (0..n)
         .map(|_| rng.vec_f32(geometry.recurrent_state_len(), -0.1, 0.1))
         .collect();
-    let log_decay = stream
-        .clone_htod(&rng.vec_f32(total * value_heads, -0.3, 0.0))
+    let log_decay = Cuda::upload(&stream, &rng.vec_f32(total * value_heads, -0.3, 0.0))
         .expect("upload log_decay");
-    let beta = stream
-        .clone_htod(&rng.vec_f32(total * value_heads, 0.0, 1.0))
-        .expect("upload beta");
+    let beta =
+        Cuda::upload(&stream, &rng.vec_f32(total * value_heads, 0.0, 1.0)).expect("upload beta");
 
     let run = |form: Form| -> Outputs {
         let mut kernels =
@@ -121,18 +118,24 @@ fn run_case(ctx: &Arc<CudaContext>, seed: u64, n: usize, seq_len: usize) {
         let mut scratch = kernels.scratch(&stream, total).expect("scratch");
         let mut caches: Vec<CudaSlice<f32>> = caches_host
             .iter()
-            .map(|c| stream.clone_htod(c).expect("upload cache"))
+            .map(|c| Cuda::upload(&stream, c).expect("upload cache"))
             .collect();
         let states: Vec<CudaSlice<f32>> = states_host
             .iter()
-            .map(|s| stream.clone_htod(s).expect("upload state"))
+            .map(|s| Cuda::upload(&stream, s).expect("upload state"))
             .collect();
-        let state_ptrs: Vec<u64> = states.iter().map(|s| s.device_ptr(&stream).0).collect();
-        let mut v = stream.alloc_zeros::<f32>(total * value_dim).expect("v");
-        let mut out = stream.alloc_zeros::<f32>(total * value_dim).expect("out");
+        let state_ptrs: Vec<u64> = states
+            .iter()
+            .map(|s| Cuda::address(s, &stream).raw())
+            .collect();
+        let mut v = Cuda::alloc_zeros::<f32>(&stream, total * value_dim).expect("v");
+        let mut out = Cuda::alloc_zeros::<f32>(&stream, total * value_dim).expect("out");
 
         if matches!(form, Form::Fused) {
-            let cache_ptrs: Vec<u64> = caches.iter().map(|c| c.device_ptr(&stream).0).collect();
+            let cache_ptrs: Vec<u64> = caches
+                .iter()
+                .map(|c| Cuda::address(c, &stream).raw())
+                .collect();
             // SAFETY: the states and caches are live, distinct allocations of
             // the geometry's lengths, held for the call; every flattened
             // buffer was allocated above at `[n][seq_len][width]`.
@@ -155,32 +158,23 @@ fn run_case(ctx: &Arc<CudaContext>, seed: u64, n: usize, seq_len: usize) {
                     .expect("fused prelude and scan");
             }
             for (seq, cache) in caches.iter_mut().enumerate() {
-                let xs = x.slice(seq * seq_len * conv_dim..(seq + 1) * seq_len * conv_dim);
-                // The advance takes an owned-slice reference; copy the view.
-                let mut owned = stream
-                    .alloc_zeros::<f32>(seq_len * conv_dim)
-                    .expect("x seq");
-                stream.memcpy_dtod(&xs, &mut owned).expect("copy x seq");
+                // The advance takes a whole buffer; copy the sequence's rows.
+                let rows = seq_len * conv_dim;
+                let mut owned = Cuda::alloc_zeros::<f32>(&stream, rows).expect("x seq");
+                Cuda::copy(&stream, &x, seq * rows, &mut owned, 0, rows).expect("copy x seq");
                 block
                     .layer_ops()
                     .conv1d_advance_state(&stream, &owned, cache, seq_len, conv_dim, conv_kernel)
                     .expect("cache advance");
             }
         } else {
-            let mut conv_raw = stream
-                .alloc_zeros::<f32>(total * conv_dim)
-                .expect("conv_raw");
+            let mut conv_raw =
+                Cuda::alloc_zeros::<f32>(&stream, total * conv_dim).expect("conv_raw");
             for (seq, cache) in caches.iter_mut().enumerate() {
                 let range = seq * seq_len * conv_dim..(seq + 1) * seq_len * conv_dim;
-                let mut xs = stream
-                    .alloc_zeros::<f32>(seq_len * conv_dim)
-                    .expect("x seq");
-                stream
-                    .memcpy_dtod(&x.slice(range.clone()), &mut xs)
-                    .expect("copy x seq");
-                let mut ys = stream
-                    .alloc_zeros::<f32>(seq_len * conv_dim)
-                    .expect("y seq");
+                let mut xs = Cuda::alloc_zeros::<f32>(&stream, seq_len * conv_dim).expect("x seq");
+                Cuda::copy(&stream, &x, range.start, &mut xs, 0, range.len()).expect("copy x seq");
+                let mut ys = Cuda::alloc_zeros::<f32>(&stream, seq_len * conv_dim).expect("y seq");
                 block
                     .layer_ops()
                     .conv1d(
@@ -194,13 +188,12 @@ fn run_case(ctx: &Arc<CudaContext>, seed: u64, n: usize, seq_len: usize) {
                         conv_kernel,
                     )
                     .expect("convolution");
-                stream
-                    .memcpy_dtod(&ys, &mut conv_raw.slice_mut(range))
+                Cuda::copy(&stream, &ys, 0, &mut conv_raw, range.start, range.len())
                     .expect("copy conv seq");
             }
-            let mut silu = stream.alloc_zeros::<f32>(total * conv_dim).expect("silu");
-            let mut q = stream.alloc_zeros::<f32>(total * key_dim).expect("q");
-            let mut k = stream.alloc_zeros::<f32>(total * key_dim).expect("k");
+            let mut silu = Cuda::alloc_zeros::<f32>(&stream, total * conv_dim).expect("silu");
+            let mut q = Cuda::alloc_zeros::<f32>(&stream, total * key_dim).expect("q");
+            let mut k = Cuda::alloc_zeros::<f32>(&stream, total * key_dim).expect("k");
             block
                 .silu_split_qkv(&stream, &conv_raw, &mut silu, &mut q, &mut k, &mut v, total)
                 .expect("silu and split");

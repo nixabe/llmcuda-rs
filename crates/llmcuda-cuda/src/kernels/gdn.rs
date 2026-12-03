@@ -51,12 +51,11 @@
 //! both reductions are barrier-free shuffle butterflies, and every load and
 //! store is a 16-byte vector.
 
+use crate::backend::Cuda;
+use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
 use std::sync::Arc;
 
-use cudarc::driver::{
-    CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr, DriverError, LaunchConfig,
-    PushKernelArg,
-};
+use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError};
 
 /// The epsilon inside the L2 normalization.
 ///
@@ -166,10 +165,10 @@ impl GdnKernels {
                 qk_heads,
             });
         }
-        let rust = ctx.load_module(cudarc::nvrtc::Ptx::from_src(super::RUST_KERNELS_PTX))?;
+        let rust = super::load_rust_kernels(ctx)?;
         Ok(Self {
-            normalize: rust.load_function("gdn_normalize_qk")?,
-            step: rust.load_function("gdn_recurrent_step")?,
+            normalize: Cuda::kernel(&rust, "gdn_normalize_qk")?,
+            step: Cuda::kernel(&rust, "gdn_recurrent_step")?,
             head_dim,
             value_heads,
             qk_heads,
@@ -196,8 +195,8 @@ impl GdnKernels {
     pub fn scratch(&self, stream: &Arc<CudaStream>) -> Result<GdnScratch, GdnError> {
         let n = STEP_MAX_BATCH * self.qk_heads * self.head_dim;
         Ok(GdnScratch {
-            q_norm: stream.alloc_zeros::<f32>(n)?,
-            k_norm: stream.alloc_zeros::<f32>(n)?,
+            q_norm: Cuda::alloc_zeros::<f32>(stream, n)?,
+            k_norm: Cuda::alloc_zeros::<f32>(stream, n)?,
         })
     }
 
@@ -229,7 +228,7 @@ impl GdnKernels {
         beta: &CudaSlice<f32>,
         out: &mut CudaSlice<f32>,
     ) -> Result<(), GdnError> {
-        let (ptr, _sync) = state.device_ptr(stream);
+        let ptr = Cuda::address(state, stream).raw();
         // SAFETY: `ptr` is `state`'s own base address, held mutably for the
         // duration of this call; the batch of one touches nothing else.
         unsafe { self.step_batch_raw(stream, scratch, &[ptr], q, k, v, log_decay, beta, out) }
@@ -276,14 +275,14 @@ impl GdnKernels {
         // The normalize kernel indexes `blockIdx.x * head_dim` over
         // contiguous `[n][qk_heads][head_dim]` buffers, so a batch is simply
         // more blocks — same kernel, same per-head arithmetic.
-        let norm_cfg = LaunchConfig {
+        let norm_cfg = LaunchDims {
             grid_dim: ((n * self.qk_heads) as u32, 1, 1),
             block_dim: (self.head_dim as u32, 1, 1),
             shared_mem_bytes: shared,
         };
         let eps = L2_EPS;
         let scale = self.output_scale();
-        let mut builder = stream.launch_builder(&self.normalize);
+        let mut builder = Cuda::launch(stream, &self.normalize);
         builder
             .arg(q)
             .arg(k)
@@ -305,7 +304,7 @@ impl GdnKernels {
         // One warp per state row, `STEP_WARPS` rows per block, one grid.z
         // slice per sequence, no shared memory: both reductions are
         // intra-warp butterflies.
-        let step_cfg = LaunchConfig {
+        let step_cfg = LaunchDims {
             grid_dim: (
                 (self.head_dim as u32).div_ceil(STEP_WARPS),
                 self.value_heads as u32,
@@ -314,7 +313,7 @@ impl GdnKernels {
             block_dim: (32 * STEP_WARPS, 1, 1),
             shared_mem_bytes: 0,
         };
-        let mut builder = stream.launch_builder(&self.step);
+        let mut builder = Cuda::launch(stream, &self.step);
         for slot in &slots {
             builder.arg(slot);
         }

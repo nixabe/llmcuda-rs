@@ -51,11 +51,11 @@
 //! ([`RUST_KERNELS_PTX`](super::RUST_KERNELS_PTX)). The source is
 //! [`RUST_KERNELS_SRC`](super::RUST_KERNELS_SRC).
 
+use crate::backend::Cuda;
+use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
 use std::sync::Arc;
 
-use cudarc::driver::{
-    CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError, LaunchConfig, PushKernelArg,
-};
+use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError};
 
 /// Widest convolution the launchers will service.
 ///
@@ -186,20 +186,20 @@ impl LayerOpsKernels {
     ///
     /// All loading happens before hot-path launches or graph capture.
     pub fn new(ctx: &Arc<CudaContext>) -> Result<Self, LayerOpsError> {
-        let rust = ctx.load_module(cudarc::nvrtc::Ptx::from_src(super::RUST_KERNELS_PTX))?;
+        let rust = super::load_rust_kernels(ctx)?;
         Ok(Self {
-            rms_norm: rust.load_function("rms_norm_rows")?,
-            rms_norm_swiglu: rust.load_function("rms_norm_swiglu_rows")?,
-            rms_norm_swiglu_q8: rust.load_function("rms_norm_swiglu_q8_rows")?,
-            rope: rust.load_function("rope_partial")?,
-            swiglu: rust.load_function("swiglu_mul")?,
-            sigmoid_gate: rust.load_function("sigmoid_gate_mul")?,
-            add: rust.load_function("tensor_add")?,
-            softplus: rust.load_function("softplus_elementwise")?,
-            conv1d: rust.load_function("conv1d_causal_depthwise")?,
-            conv1d_state: rust.load_function("conv1d_update_state")?,
-            conv1d_step: rust.load_function("conv1d_step")?,
-            conv1d_step_batch: rust.load_function("conv1d_step_batch")?,
+            rms_norm: Cuda::kernel(&rust, "rms_norm_rows")?,
+            rms_norm_swiglu: Cuda::kernel(&rust, "rms_norm_swiglu_rows")?,
+            rms_norm_swiglu_q8: Cuda::kernel(&rust, "rms_norm_swiglu_q8_rows")?,
+            rope: Cuda::kernel(&rust, "rope_partial")?,
+            swiglu: Cuda::kernel(&rust, "swiglu_mul")?,
+            sigmoid_gate: Cuda::kernel(&rust, "sigmoid_gate_mul")?,
+            add: Cuda::kernel(&rust, "tensor_add")?,
+            softplus: Cuda::kernel(&rust, "softplus_elementwise")?,
+            conv1d: Cuda::kernel(&rust, "conv1d_causal_depthwise")?,
+            conv1d_state: Cuda::kernel(&rust, "conv1d_update_state")?,
+            conv1d_step: Cuda::kernel(&rust, "conv1d_step")?,
+            conv1d_step_batch: Cuda::kernel(&rust, "conv1d_step_batch")?,
         })
     }
 
@@ -234,13 +234,13 @@ impl LayerOpsKernels {
         }
 
         let block = block_for_width(width);
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: (rows as u32, 1, 1),
             block_dim: (block as u32, 1, 1),
             shared_mem_bytes: (block.div_ceil(32) * size_of::<f32>()) as u32,
         };
         let width_i32 = width as i32;
-        let mut builder = stream.launch_builder(&self.rms_norm_swiglu);
+        let mut builder = Cuda::launch(stream, &self.rms_norm_swiglu);
         builder
             .arg(x)
             .arg(weight)
@@ -305,13 +305,13 @@ impl LayerOpsKernels {
             return Ok(true);
         }
 
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: (rows as u32, 1, 1),
             block_dim: (width as u32, 1, 1),
             shared_mem_bytes: ((width / 32) * size_of::<f32>()) as u32,
         };
         let width_i32 = width as i32;
-        let mut builder = stream.launch_builder(&self.rms_norm_swiglu_q8);
+        let mut builder = Cuda::launch(stream, &self.rms_norm_swiglu_q8);
         builder
             .arg(x)
             .arg(weight)
@@ -367,14 +367,14 @@ impl LayerOpsKernels {
         }
 
         let block = block_for_width(width);
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: (rows as u32, 1, 1),
             block_dim: (block as u32, 1, 1),
             // One float per warp, which is the most `block_reduce_sum` stores.
             shared_mem_bytes: (block.div_ceil(32) * size_of::<f32>()) as u32,
         };
         let width_i32 = width as i32;
-        let mut builder = stream.launch_builder(&self.rms_norm);
+        let mut builder = Cuda::launch(stream, &self.rms_norm);
         builder
             .arg(x)
             .arg(weight)
@@ -427,7 +427,7 @@ impl LayerOpsKernels {
             return Ok(());
         }
 
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: (heads as u32, seq_len as u32, 1),
             block_dim: (head_dim as u32, 1, 1),
             shared_mem_bytes: 0,
@@ -435,7 +435,7 @@ impl LayerOpsKernels {
         let heads_i32 = heads as i32;
         let head_dim_i32 = head_dim as i32;
         let rope_dim_i32 = rope_dim as i32;
-        let mut builder = stream.launch_builder(&self.rope);
+        let mut builder = Cuda::launch(stream, &self.rope);
         builder
             .arg(x)
             .arg(positions)
@@ -474,7 +474,7 @@ impl LayerOpsKernels {
         }
 
         let n_i64 = n as i64;
-        let mut builder = stream.launch_builder(&self.swiglu);
+        let mut builder = Cuda::launch(stream, &self.swiglu);
         builder.arg(gate).arg(up).arg(out).arg(&n_i64);
         // SAFETY: the grid-stride loop is bounded by `n`, which is the length
         // checked above for all three buffers.
@@ -526,7 +526,7 @@ impl LayerOpsKernels {
         let n_i64 = n as i64;
         let width_i32 = width as i32;
         let broadcast_i32 = i32::from(shape == GateShape::PerRow);
-        let mut builder = stream.launch_builder(&self.sigmoid_gate);
+        let mut builder = Cuda::launch(stream, &self.sigmoid_gate);
         builder
             .arg(x)
             .arg(gate)
@@ -566,7 +566,7 @@ impl LayerOpsKernels {
         }
 
         let n_i64 = n as i64;
-        let mut builder = stream.launch_builder(&self.add);
+        let mut builder = Cuda::launch(stream, &self.add);
         builder.arg(a).arg(b).arg(out).arg(&n_i64);
         // SAFETY: the grid-stride loop is bounded by `n`, which is the length
         // checked above for all three buffers.
@@ -596,7 +596,7 @@ impl LayerOpsKernels {
         }
 
         let n_i64 = n as i64;
-        let mut builder = stream.launch_builder(&self.softplus);
+        let mut builder = Cuda::launch(stream, &self.softplus);
         builder.arg(x).arg(out).arg(&n_i64);
         // SAFETY: the grid-stride loop is bounded by `n`, which is the length
         // checked above for both buffers.
@@ -648,12 +648,12 @@ impl LayerOpsKernels {
         let conv_kernel_i32 = conv_kernel as i32;
         let mut slots = [states[0]; MAX_BATCH];
         slots[..n].copy_from_slice(states);
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: (channels.div_ceil(BLOCK) as u32, n as u32, 1),
             block_dim: (BLOCK as u32, 1, 1),
             shared_mem_bytes: 0,
         };
-        let mut builder = stream.launch_builder(&self.conv1d_step_batch);
+        let mut builder = Cuda::launch(stream, &self.conv1d_step_batch);
         builder.arg(x).arg(weight);
         for slot in &slots {
             builder.arg(slot);
@@ -718,12 +718,12 @@ impl LayerOpsKernels {
         // One token needs no batch-wide view of the window, so the output and
         // the cache advance are one launch. See `conv1d_step`.
         if seq_len == 1 {
-            let cfg = LaunchConfig {
+            let cfg = LaunchDims {
                 grid_dim: (channels.div_ceil(BLOCK) as u32, 1, 1),
                 block_dim: (BLOCK as u32, 1, 1),
                 shared_mem_bytes: 0,
             };
-            let mut builder = stream.launch_builder(&self.conv1d_step);
+            let mut builder = Cuda::launch(stream, &self.conv1d_step);
             builder
                 .arg(x)
                 .arg(weight)
@@ -739,12 +739,12 @@ impl LayerOpsKernels {
             return Ok(());
         }
 
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: (channels.div_ceil(BLOCK) as u32, seq_len as u32, 1),
             block_dim: (BLOCK as u32, 1, 1),
             shared_mem_bytes: 0,
         };
-        let mut builder = stream.launch_builder(&self.conv1d);
+        let mut builder = Cuda::launch(stream, &self.conv1d);
         builder
             .arg(x)
             .arg(weight)
@@ -803,12 +803,12 @@ impl LayerOpsKernels {
         let channels_i32 = channels as i32;
         let conv_kernel_i32 = conv_kernel as i32;
         let seq_len_i32 = seq_len as i32;
-        let state_cfg = LaunchConfig {
+        let state_cfg = LaunchDims {
             grid_dim: (channels.div_ceil(BLOCK).min(1024) as u32, 1, 1),
             block_dim: (BLOCK as u32, 1, 1),
             shared_mem_bytes: 0,
         };
-        let mut builder = stream.launch_builder(&self.conv1d_state);
+        let mut builder = Cuda::launch(stream, &self.conv1d_state);
         builder
             .arg(x)
             .arg(&mut *state)
@@ -840,9 +840,9 @@ fn block_for_width(width: usize) -> usize {
 /// be captured in a CUDA graph and replayed at a different `n` (`AGENTS.md`
 /// rule 5). The cap is what makes the shape *fixed*; without it the grid would
 /// track `n` and every new length would need a new capture.
-fn elementwise_cfg(n: usize) -> LaunchConfig {
+fn elementwise_cfg(n: usize) -> LaunchDims {
     const BLOCK: usize = 256;
-    LaunchConfig {
+    LaunchDims {
         grid_dim: (n.div_ceil(BLOCK).min(1024) as u32, 1, 1),
         block_dim: (BLOCK as u32, 1, 1),
         shared_mem_bytes: 0,

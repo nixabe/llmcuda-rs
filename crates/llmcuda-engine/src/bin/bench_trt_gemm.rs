@@ -46,6 +46,8 @@
 //! and a per-pass total weighted by how many of each matrix one forward pass
 //! has.
 
+use llmcuda_backend::{Backend, EventKind};
+use llmcuda_cuda::Cuda;
 use std::sync::Arc;
 
 use cudarc::driver::sys::{CUevent_flags, CUstream};
@@ -281,7 +283,7 @@ struct Bench {
 
 impl Bench {
     fn ptr<T>(&self, s: &CudaSlice<T>) -> u64 {
-        s.device_ptr(&self.stream).0
+        Cuda::address(&s, &self.stream).raw()
     }
 
     /// Mean milliseconds per call of `body`, by CUDA events.
@@ -289,16 +291,16 @@ impl Bench {
         for _ in 0..3 {
             body()?;
         }
-        self.stream.synchronize()?;
-        let start = self.ctx.new_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
-        let stop = self.ctx.new_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
-        start.record(&self.stream)?;
+        Cuda::synchronize(&self.stream)?;
+        let start = Cuda::new_event(&self.ctx, EventKind::Timing)?;
+        let stop = Cuda::new_event(&self.ctx, EventKind::Timing)?;
+        Cuda::record_event(&start, &self.stream)?;
         for _ in 0..10 {
             body()?;
         }
-        stop.record(&self.stream)?;
-        stop.synchronize()?;
-        Ok(start.elapsed_ms(&stop)? / 10.0)
+        Cuda::record_event(&stop, &self.stream)?;
+        Cuda::synchronize_event(&stop)?;
+        Ok(Cuda::elapsed_ms(&start, &stop)? / 10.0)
     }
 }
 
@@ -462,12 +464,9 @@ fn run() -> Result<()> {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(5);
-    let ctx = CudaContext::new(0)?;
-    // SAFETY: one stream, every buffer kept alive until after the last
-    // synchronize; TensorRT reads and writes them through raw addresses.
-    unsafe { ctx.disable_event_tracking() };
+    let ctx = Cuda::open(0)?;
     // A created stream: TensorRT synchronizes extra on the legacy default.
-    let stream = ctx.new_stream()?;
+    let stream = Cuda::new_stream(&ctx)?;
     let bench = Bench {
         mma: MmaKernels::new(&ctx)?,
         hg: HgemmKernels::new(&ctx)?,
@@ -491,9 +490,9 @@ fn run() -> Result<()> {
         let x = rng.vec_f32(max_t * k, -1.0, 1.0);
 
         let s = &bench.stream;
-        let src = s.clone_htod(&w.q8_0)?;
-        let mut wq = s.alloc_zeros::<i8>(rows * k)?;
-        let mut ws = s.alloc_zeros::<u16>(rows * k / 32)?;
+        let src = Cuda::upload(&s, &w.q8_0)?;
+        let mut wq = Cuda::alloc_zeros::<i8>(&s, rows * k)?;
+        let mut ws = Cuda::alloc_zeros::<u16>(&s, rows * k / 32)?;
         bench
             .mma
             .repack_q8_0_half(s, &src, &mut wq, &mut ws, rows * k)?;
@@ -530,19 +529,22 @@ fn run() -> Result<()> {
         let mut shape = Shape {
             rows,
             k,
-            x: s.clone_htod(&x)?,
-            xq: s.alloc_zeros::<i8>(max_t * k)?,
-            xs: s.alloc_zeros::<f32>(max_t * k / 32)?,
-            xh: s.alloc_zeros::<u16>(max_t * k)?,
+            x: Cuda::upload(&s, &x)?,
+            xq: Cuda::alloc_zeros::<i8>(&s, max_t * k)?,
+            xs: Cuda::alloc_zeros::<f32>(&s, max_t * k / 32)?,
+            xh: Cuda::alloc_zeros::<u16>(&s, max_t * k)?,
             wq,
             ws,
-            workspace: s.alloc_zeros::<f32>(bench.hg.workspace_elems(max_t, rows, k).max(1))?,
+            workspace: Cuda::alloc_zeros::<f32>(
+                &s,
+                bench.hg.workspace_elems(max_t, rows, k).max(1),
+            )?,
             outs: ARMS
                 .iter()
                 .map(|_| {
                     TOKENS
                         .iter()
-                        .map(|&t| s.alloc_zeros::<f32>(t * rows))
+                        .map(|&t| Cuda::alloc_zeros::<f32>(&s, t * rows))
                         .collect()
                 })
                 .collect::<std::result::Result<_, _>>()?,
@@ -559,9 +561,12 @@ fn run() -> Result<()> {
             let mut leads = Vec::new();
             for ti in 0..TOKENS.len() {
                 shape.run(&bench, arm, ti)?;
-                leads.push(s.clone_dtoh(&shape.outs[ai][ti].slice(0..LEAD * rows))?);
+                leads.push(Cuda::download(
+                    &s,
+                    &shape.outs[ai][ti].slice(0..LEAD * rows),
+                )?);
             }
-            s.synchronize()?;
+            Cuda::synchronize(&s)?;
             let identity: Vec<usize> = leads[1..].iter().map(|l| bit_diff(&leads[0], l)).collect();
             let identical = identity.iter().all(|&d| d == 0);
             // Worst over every token count: rows that are not identical

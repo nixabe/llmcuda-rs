@@ -51,7 +51,7 @@ pub mod conformance;
 mod traits;
 mod types;
 
-pub use traits::{Backend, Gemm, GraphCapture, KernelLaunch};
+pub use traits::{Backend, Gemm, GraphCapture, KernelLaunch, PushArg};
 pub use types::{
     CaptureScope, DType, DeviceAddress, DeviceDescription, Element, EventKind, GemmOperand,
     GemmSpec, GemmSpecError, LaunchDims, MemoryInfo, Scalar, ScalarRef,

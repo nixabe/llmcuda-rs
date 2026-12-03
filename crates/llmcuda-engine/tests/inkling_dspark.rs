@@ -24,6 +24,8 @@
 #[allow(dead_code)]
 mod inkling_common;
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -88,8 +90,8 @@ fn the_kept_hidden_states_are_the_ones_the_drafter_names() {
         println!("SKIPPED: no CUDA driver");
         return;
     }
-    let ctx = CudaContext::new(0).expect("device 0");
-    let stream = ctx.default_stream();
+    let ctx = Cuda::open(0).expect("device 0");
+    let stream = Cuda::default_stream(&ctx);
     let (model, shape) = load(&ctx, &stream, &file, &drafter);
     assert_eq!(
         shape.target_layers,
@@ -113,8 +115,7 @@ fn the_kept_hidden_states_are_the_ones_the_drafter_names() {
         None,
     )
     .expect("the pass runs");
-    let kept = stream
-        .clone_dtoh(pass.features().expect("the model keeps features"))
+    let kept = Cuda::download(&stream, pass.features().expect("the model keeps features"))
         .expect("read back");
     assert_eq!(kept.len(), 4 * plane);
     // The stream entering visit v is the output of visit v - 1; visits 22
@@ -158,8 +159,7 @@ fn the_kept_hidden_states_are_the_ones_the_drafter_names() {
     for (row, token) in tokens.iter().enumerate() {
         step.step(&stream, &mut [&mut state], &[*token])
             .expect("the step runs");
-        let got = stream
-            .clone_dtoh(step.features().expect("the model keeps features"))
+        let got = Cuda::download(&stream, step.features().expect("the model keeps features"))
             .expect("read back");
         for tap in 0..4 {
             let want = &kept[tap * plane + row * n..][..n];
@@ -240,8 +240,8 @@ fn a_cache_that_slid_drafts_what_one_that_did_not_drafts() {
         println!("SKIPPED: no CUDA driver");
         return;
     }
-    let ctx = CudaContext::new(0).expect("device 0");
-    let stream = ctx.default_stream();
+    let ctx = Cuda::open(0).expect("device 0");
+    let stream = Cuda::default_stream(&ctx);
     let (model, shape) = load(&ctx, &stream, &file, &drafter);
     let n_draft = shape.max_draft_tokens() as usize;
     let window = shape.sliding_window as usize;

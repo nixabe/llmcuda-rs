@@ -8,10 +8,11 @@
 //! include the activation quantization, because that is a cost the fp32 path
 //! does not pay and excluding it would flatter the result.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use cudarc::driver::CudaContext;
 use tracing::{error, info};
 
 use llmcuda_cuda::device::{DeviceInfo, driver_available};
@@ -82,7 +83,7 @@ fn main() -> ExitCode {
         error!("No CUDA driver reachable on this host.");
         return ExitCode::FAILURE;
     }
-    let ctx = match CudaContext::new(0) {
+    let ctx = match Cuda::open(0) {
         Ok(c) => c,
         Err(e) => {
             error!("Could not create a context on device 0: {e}");
@@ -94,7 +95,7 @@ fn main() -> ExitCode {
         error!("Device 0 is below the sm_75 minimum.");
         return ExitCode::FAILURE;
     }
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let kernels = match MmaKernels::new(&ctx) {
         Ok(k) => k,
         Err(e) => {
@@ -133,13 +134,13 @@ fn main() -> ExitCode {
             wq.extend(blk[2..34].iter().map(|&b| b as i8));
         }
 
-        let d_w = stream.clone_htod(w.as_slice()).expect("weight upload");
-        let d_wq = stream.clone_htod(wq.as_slice()).expect("wq upload");
-        let d_ws = stream.clone_htod(ws.as_slice()).expect("ws upload");
-        let d_x = stream.clone_htod(x.as_slice()).expect("activation upload");
-        let mut d_q = stream.alloc_zeros::<i8>(tokens * k).expect("q");
-        let mut d_s = stream.alloc_zeros::<f32>(tokens * k / 32).expect("s");
-        let mut d_o = stream.alloc_zeros::<f32>(tokens * rows).expect("out");
+        let d_w = Cuda::upload(&stream, w.as_slice()).expect("weight upload");
+        let d_wq = Cuda::upload(&stream, wq.as_slice()).expect("wq upload");
+        let d_ws = Cuda::upload(&stream, ws.as_slice()).expect("ws upload");
+        let d_x = Cuda::upload(&stream, x.as_slice()).expect("activation upload");
+        let mut d_q = Cuda::alloc_zeros::<i8>(&stream, tokens * k).expect("q");
+        let mut d_s = Cuda::alloc_zeros::<f32>(&stream, tokens * k / 32).expect("s");
+        let mut d_o = Cuda::alloc_zeros::<f32>(&stream, tokens * rows).expect("out");
 
         let mut once = |kern: &MmaKernels| {
             kern.quantize_rows(&stream, &d_x, &mut d_q, &mut d_s, tokens, k)
@@ -150,13 +151,13 @@ fn main() -> ExitCode {
         for _ in 0..WARMUP {
             once(&kernels);
         }
-        stream.synchronize().expect("sync");
+        Cuda::synchronize(&stream).expect("sync");
 
         let t = Instant::now();
         for _ in 0..REPS {
             once(&kernels);
         }
-        stream.synchronize().expect("sync");
+        Cuda::synchronize(&stream).expect("sync");
         let ms = t.elapsed().as_secs_f64() * 1e3 / REPS as f64;
 
         let mut split = |kern: &MmaKernels| {
@@ -168,12 +169,12 @@ fn main() -> ExitCode {
         for _ in 0..WARMUP {
             split(&kernels);
         }
-        stream.synchronize().expect("sync");
+        Cuda::synchronize(&stream).expect("sync");
         let t2 = Instant::now();
         for _ in 0..REPS {
             split(&kernels);
         }
-        stream.synchronize().expect("sync");
+        Cuda::synchronize(&stream).expect("sync");
         let ms2 = t2.elapsed().as_secs_f64() * 1e3 / REPS as f64;
 
         // Two operations per multiply-accumulate, as everywhere else here.

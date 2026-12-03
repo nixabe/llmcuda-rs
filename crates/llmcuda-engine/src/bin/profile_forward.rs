@@ -41,11 +41,12 @@
 //! Environment: `LLMCUDA_MODEL` overrides the model path, `LLMCUDA_PROFILE_N`
 //! the comma-separated batch sizes, `LLMCUDA_PROFILE_REPS` the repetitions.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use cudarc::driver::CudaContext;
 use llmcuda_cuda::arena::memory_info;
 use llmcuda_cuda::device::{DeviceInfo, driver_available};
 use llmcuda_engine::block::moe::MoeBlock;
@@ -296,7 +297,7 @@ fn main() {
         warn!("SKIPPED: no CUDA driver present");
         return;
     }
-    let ctx = match CudaContext::new(0) {
+    let ctx = match Cuda::open(0) {
         Ok(c) => c,
         Err(e) => {
             warn!("SKIPPED: could not create a context on device 0: {e}");
@@ -324,7 +325,7 @@ fn main() {
 
     let file = GgufFile::open(&path).expect("valid GGUF v3");
     let config = ModelConfig::qwen3_6_35b_a3b();
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let (free_at_start, total) = memory_info(&ctx).expect("memory info");
 
     info!("device: {} ({})", info.name, info.compute_capability);
@@ -443,7 +444,7 @@ fn main() {
                 .run(&stream, &mut state, &ids, |_, _| {})
                 .expect("warmup");
         }
-        stream.synchronize().expect("sync");
+        Cuda::synchronize(&stream).expect("sync");
 
         // --- uninstrumented wall clock, for the overhead figure -------------
         //
@@ -461,7 +462,7 @@ fn main() {
                 let t = Instant::now();
                 st.reset(&stream).expect("reset");
                 f.run(&stream, st, &ids, |_, _| {}).expect("pass");
-                stream.synchronize().expect("sync");
+                Cuda::synchronize(&stream).expect("sync");
                 plain.push(t.elapsed().as_secs_f64() * 1e3);
             }
             stats(&plain)
@@ -481,7 +482,7 @@ fn main() {
             forward
                 .run(&stream, &mut state, &ids, |_, _| {})
                 .expect("pass");
-            stream.synchronize().expect("sync");
+            Cuda::synchronize(&stream).expect("sync");
             instrumented.push(t.elapsed().as_secs_f64() * 1e3);
 
             let spans = forward

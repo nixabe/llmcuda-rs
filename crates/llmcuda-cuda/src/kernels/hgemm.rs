@@ -40,13 +40,13 @@
 //! contraction across `blockIdx.z` into fp32 partials summed in a fixed order
 //! ([`HgemmKernels::plan`]).
 
+use crate::backend::{Cuda, CudaGemmError, CudaGemmLibrary, CudaGemmPlan};
+use llmcuda_backend::{
+    Backend, DType, Gemm, GemmOperand, GemmSpec, KernelLaunch, LaunchDims, PushArg,
+};
 use std::sync::Arc;
 
-use cudarc::driver::{
-    CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError, LaunchConfig, PushKernelArg,
-};
-
-use super::compile;
+use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError};
 
 /// Tokens per block tile.
 pub const HGEMM_BM: usize = 128;
@@ -596,9 +596,17 @@ impl From<DriverError> for HgemmError {
     }
 }
 
-impl From<cudarc::cublaslt::result::CublasError> for HgemmError {
-    fn from(value: cudarc::cublaslt::result::CublasError) -> Self {
-        Self::Library(value)
+impl From<CudaGemmError> for HgemmError {
+    fn from(value: CudaGemmError) -> Self {
+        match value {
+            CudaGemmError::Driver(e) => Self::Driver(e),
+            CudaGemmError::Blas(e) => Self::Library(e),
+            // The one shape this file plans is one the library has; a
+            // refusal here is a degenerate dimension.
+            CudaGemmError::Spec(_) | CudaGemmError::Unsupported(_) => {
+                Self::Unsupported("the library GEMM does not take this shape")
+            }
+        }
     }
 }
 
@@ -847,16 +855,13 @@ const LIBRARY_WORKSPACE_BYTES: usize = 4 << 20;
 /// descriptors, its workspace, and the fp16 copy of every Q8_0 weight it has
 /// been asked to contract.
 struct Library {
-    handle: cudarc::cublaslt::sys::cublasLtHandle_t,
-    desc: cudarc::cublaslt::sys::cublasLtMatmulDesc_t,
-    pref: cudarc::cublaslt::sys::cublasLtMatmulPreference_t,
-    workspace: CudaSlice<u8>,
+    lt: CudaGemmLibrary,
     /// fp16 `[N][K]` by the device address of the int8 weight it was made
     /// from. The owner of the kernels owns those weights for as long, so an
     /// address names one tensor; see [`HgemmKernels::enable_library`].
     weights: std::collections::HashMap<u64, Arc<CudaSlice<u16>>>,
-    /// Layouts and the chosen algorithm by `(n_rows, k, tokens)`.
-    shapes: std::collections::HashMap<(usize, usize, usize), LibraryShape>,
+    /// The plan by `(n_rows, k, tokens)`.
+    shapes: std::collections::HashMap<(usize, usize, usize), CudaGemmPlan>,
     /// Most tokens one call contracts; a wider launch is cut into equal
     /// calls. Zero is no limit.
     chunk: usize,
@@ -874,36 +879,6 @@ static LIBRARY_COPIES: std::sync::Mutex<
     Option<std::collections::HashMap<u64, std::sync::Weak<CudaSlice<u16>>>>,
 > = std::sync::Mutex::new(None);
 
-struct LibraryShape {
-    a: cudarc::cublaslt::sys::cublasLtMatrixLayout_t,
-    b: cudarc::cublaslt::sys::cublasLtMatrixLayout_t,
-    c: cudarc::cublaslt::sys::cublasLtMatrixLayout_t,
-    algo: cudarc::cublaslt::sys::cublasLtMatmulAlgo_t,
-}
-
-// SAFETY: the handles are opaque pointers into cuBLASLt objects that are not
-// bound to a thread; every use is behind the `Mutex` that owns them and on
-// the stream the caller passes.
-unsafe impl Send for Library {}
-
-impl Drop for Library {
-    fn drop(&mut self) {
-        use cudarc::cublaslt::result as lt;
-        // SAFETY: each handle was created by this struct and is destroyed
-        // once, here; failures at teardown have nowhere to go.
-        unsafe {
-            for shape in self.shapes.values() {
-                let _ = lt::destroy_matrix_layout(shape.a);
-                let _ = lt::destroy_matrix_layout(shape.b);
-                let _ = lt::destroy_matrix_layout(shape.c);
-            }
-            let _ = lt::destroy_matmul_pref(self.pref);
-            let _ = lt::destroy_matmul_desc(self.desc);
-            let _ = lt::destroy_handle(self.handle);
-        }
-    }
-}
-
 /// Most splits a plan uses. Each one costs a `[tokens][n]` fp32 partial
 /// written and read back, so past a few the reduction eats the wave gain.
 const MAX_SPLITS: usize = 4;
@@ -911,44 +886,42 @@ const MAX_SPLITS: usize = 4;
 impl HgemmKernels {
     /// Compile for the context's device.
     pub fn new(ctx: &Arc<CudaContext>) -> Result<Self, HgemmError> {
-        let ptx = compile(HGEMM_SRC, "hgemm").map_err(HgemmError::Compile)?;
-        let module = ctx.load_module(ptx)?;
-        let rust = ctx.load_module(cudarc::nvrtc::Ptx::from_src(super::RUST_KERNELS_PTX))?;
-        let sms = ctx.attribute(
-            cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
-        )? as usize;
+        let ptx = Cuda::compile(ctx, HGEMM_SRC, "hgemm").map_err(HgemmError::Compile)?;
+        let module = Cuda::load(ctx, &ptx)?;
+        let rust = super::load_rust_kernels(ctx)?;
+        let sms = Cuda::describe(ctx)?.compute_units as usize;
         Ok(Self {
-            q8_256: module.load_function("hg_q8_256")?,
-            q8_128: module.load_function("hg_q8_128")?,
-            bf16_256: module.load_function("hg_bf16_256")?,
-            bf16_128: module.load_function("hg_bf16_128")?,
-            nv_256: module.load_function("hg_nv_256")?,
-            nv_128: module.load_function("hg_nv_128")?,
+            q8_256: Cuda::kernel(&module, "hg_q8_256")?,
+            q8_128: Cuda::kernel(&module, "hg_q8_128")?,
+            bf16_256: Cuda::kernel(&module, "hg_bf16_256")?,
+            bf16_128: Cuda::kernel(&module, "hg_bf16_128")?,
+            nv_256: Cuda::kernel(&module, "hg_nv_256")?,
+            nv_128: Cuda::kernel(&module, "hg_nv_128")?,
             grouped: [
                 [
-                    module.load_function("hg_q8_g128")?,
-                    module.load_function("hg_q8_g256")?,
+                    Cuda::kernel(&module, "hg_q8_g128")?,
+                    Cuda::kernel(&module, "hg_q8_g256")?,
                 ],
                 [
-                    module.load_function("hg_bf16_g128")?,
-                    module.load_function("hg_bf16_g256")?,
+                    Cuda::kernel(&module, "hg_bf16_g128")?,
+                    Cuda::kernel(&module, "hg_bf16_g256")?,
                 ],
                 [
-                    module.load_function("hg_nv_g128")?,
-                    module.load_function("hg_nv_g256")?,
+                    Cuda::kernel(&module, "hg_nv_g128")?,
+                    Cuda::kernel(&module, "hg_nv_g256")?,
                 ],
                 [
-                    module.load_function("hg_iq2s_g128")?,
-                    module.load_function("hg_iq2s_g256")?,
+                    Cuda::kernel(&module, "hg_iq2s_g128")?,
+                    Cuda::kernel(&module, "hg_iq2s_g256")?,
                 ],
                 [
-                    module.load_function("hg_q2_g128")?,
-                    module.load_function("hg_q2_g256")?,
+                    Cuda::kernel(&module, "hg_q2_g128")?,
+                    Cuda::kernel(&module, "hg_q2_g256")?,
                 ],
             ],
-            to_half: rust.load_function("hg_to_half")?,
-            reduce: rust.load_function("hg_splitk_reduce")?,
-            q8_to_half_w: rust.load_function("hg_q8_to_half_w")?,
+            to_half: Cuda::kernel(&rust, "hg_to_half")?,
+            reduce: Cuda::kernel(&rust, "hg_splitk_reduce")?,
+            q8_to_half_w: Cuda::kernel(&rust, "hg_q8_to_half_w")?,
             sms,
             library: None,
         })
@@ -983,36 +956,8 @@ impl HgemmKernels {
         stream: &Arc<CudaStream>,
         chunk: usize,
     ) -> Result<(), HgemmError> {
-        use cudarc::cublaslt::{result as lt, sys};
-        let handle = lt::create_handle()?;
-        let desc = lt::create_matmul_desc(
-            sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
-            sys::cudaDataType_t::CUDA_R_32F,
-        )?;
-        let pref = lt::create_matmul_pref()?;
-        let transpose: i32 = 1;
-        let ws_bytes = LIBRARY_WORKSPACE_BYTES;
-        // SAFETY: both objects were just created; each attribute buffer is
-        // the size passed with it.
-        unsafe {
-            lt::set_matmul_desc_attribute(
-                desc,
-                sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_TRANSA,
-                (&transpose) as *const i32 as *const core::ffi::c_void,
-                size_of::<i32>(),
-            )?;
-            lt::set_matmul_pref_attribute(
-                pref,
-                sys::cublasLtMatmulPreferenceAttributes_t::CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
-                (&ws_bytes) as *const usize as *const core::ffi::c_void,
-                size_of::<usize>(),
-            )?;
-        }
         self.library = Some(std::sync::Mutex::new(Library {
-            handle,
-            desc,
-            pref,
-            workspace: stream.alloc_zeros::<u8>(ws_bytes)?,
+            lt: Cuda::gemm_library(stream, LIBRARY_WORKSPACE_BYTES)?,
             weights: std::collections::HashMap::new(),
             shapes: std::collections::HashMap::new(),
             chunk,
@@ -1044,11 +989,9 @@ impl HgemmKernels {
         n_rows: usize,
         k: usize,
     ) -> Result<(), HgemmError> {
-        use cudarc::cublaslt::{result as lt, sys};
-        use cudarc::driver::{DevicePtr, DevicePtrMut};
         let mut guard = library.lock().expect("library lock");
         let lib = &mut *guard;
-        let key = q.device_ptr(stream).0;
+        let key = Cuda::address(q, stream).raw();
         if !lib.weights.contains_key(&key) {
             let elements = n_rows * k;
             let mut table = LIBRARY_COPIES.lock().expect("copy table lock");
@@ -1062,14 +1005,14 @@ impl HgemmKernels {
         }
         if !lib.weights.contains_key(&key) {
             let elements = n_rows * k;
-            let mut w16 = stream.alloc_zeros::<u16>(elements)?;
-            let cfg = LaunchConfig {
+            let mut w16 = Cuda::alloc_zeros::<u16>(stream, elements)?;
+            let cfg = LaunchDims {
                 grid_dim: ((elements / 4).div_ceil(256) as u32, 1, 1),
                 block_dim: (256, 1, 1),
                 shared_mem_bytes: 0,
             };
             let n_i = elements as i64;
-            let mut b = stream.launch_builder(&self.q8_to_half_w);
+            let mut b = Cuda::launch(stream, &self.q8_to_half_w);
             b.arg(q).arg(scales).arg(&mut w16).arg(&n_i);
             // SAFETY: `q` holds `n_rows * k` codes and `scales` one per 32
             // (checked by the caller); `w16` was allocated at that length and
@@ -1090,8 +1033,9 @@ impl HgemmKernels {
             tokens.div_ceil(lib.chunk)
         };
         let per_call = tokens.div_ceil(calls);
-        let (alpha, beta) = (1.0f32, 0.0f32);
         let mut done = 0;
+        let a = Cuda::address(lib.weights[&key].as_ref(), stream);
+        let (b, c) = (Cuda::address(x, stream), Cuda::address(out, stream));
         while done < tokens {
             let t = per_call.min(tokens - done);
             let shape_key = (n_rows, k, t);
@@ -1100,67 +1044,33 @@ impl HgemmKernels {
                 // matrix; transposed it is the N x K left operand. The staged
                 // activations are K x T the same way, and the N x T product
                 // in column-major order is `out[t][n]`.
-                let a = lt::create_matrix_layout(
-                    sys::cudaDataType_t::CUDA_R_16F,
-                    k as u64,
-                    n_rows as u64,
-                    k as i64,
-                )?;
-                let b = lt::create_matrix_layout(
-                    sys::cudaDataType_t::CUDA_R_16F,
-                    k as u64,
-                    t as u64,
-                    k as i64,
-                )?;
-                let c = lt::create_matrix_layout(
-                    sys::cudaDataType_t::CUDA_R_32F,
-                    n_rows as u64,
-                    t as u64,
-                    n_rows as i64,
-                )?;
-                // SAFETY: every handle is live.
-                let heuristic = unsafe {
-                    lt::get_matmul_algo_heuristic(lib.handle, lib.desc, a, b, c, c, lib.pref)
-                }?;
-                lib.shapes.insert(
-                    shape_key,
-                    LibraryShape {
-                        a,
-                        b,
-                        c,
-                        algo: heuristic.algo,
-                    },
-                );
+                let spec = GemmSpec {
+                    m: n_rows,
+                    n: t,
+                    k,
+                    a: GemmOperand::dense(DType::F16, true, k),
+                    b: GemmOperand::dense(DType::F16, false, k),
+                    c_dtype: DType::F32,
+                    c_leading_dim: n_rows,
+                    alpha: 1.0,
+                    beta: 0.0,
+                };
+                lib.shapes
+                    .insert(shape_key, Cuda::gemm_plan(&lib.lt, &spec)?);
             }
-            let shape = &lib.shapes[&shape_key];
-            let w16 = &lib.weights[&key];
-            let (a_ptr, _ra) = w16.as_ref().device_ptr(stream);
-            let xs = x.slice(done * k..(done + t) * k);
-            let (b_ptr, _rb) = xs.device_ptr(stream);
-            let mut os = out.slice_mut(done * n_rows..(done + t) * n_rows);
-            let (c_ptr, _rc) = os.device_ptr_mut(stream);
-            let (ws_ptr, _rw) = lib.workspace.device_ptr_mut(stream);
-            // SAFETY: `w16` is `n_rows * k` fp16, the activation view `t * k`
-            // fp16 and the output view `t * n_rows` fp32, matching the three
-            // layouts; the workspace is the size the heuristic was offered.
+            // SAFETY: `w16` is `n_rows * k` fp16, and the caller checked
+            // `x` for `tokens * k` fp16 and `out` for `tokens * n_rows`
+            // fp32, so the `t` tokens from `done` are inside both, matching
+            // the plan's three layouts. All three are borrowed until this
+            // returns and free themselves only after their stream drains.
             unsafe {
-                lt::matmul(
-                    lib.handle,
-                    lib.desc,
-                    (&alpha) as *const f32 as *const core::ffi::c_void,
-                    (&beta) as *const f32 as *const core::ffi::c_void,
-                    a_ptr as *const core::ffi::c_void,
-                    shape.a,
-                    b_ptr as *const core::ffi::c_void,
-                    shape.b,
-                    c_ptr as *const core::ffi::c_void,
-                    shape.c,
-                    c_ptr as *mut core::ffi::c_void,
-                    shape.c,
-                    (&shape.algo) as *const sys::cublasLtMatmulAlgo_t,
-                    ws_ptr as *mut core::ffi::c_void,
-                    LIBRARY_WORKSPACE_BYTES,
-                    stream.cu_stream() as *mut _,
+                Cuda::gemm(
+                    &mut lib.lt,
+                    &lib.shapes[&shape_key],
+                    stream,
+                    a,
+                    b.element::<u16>(done * k),
+                    c.element::<f32>(done * n_rows),
                 )?;
             }
             done += t;
@@ -1181,13 +1091,13 @@ impl HgemmKernels {
         if n == 0 {
             return Ok(());
         }
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: ((n as u32).div_ceil(256), 1, 1),
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };
         let n_i = n as i64;
-        let mut b = stream.launch_builder(&self.to_half);
+        let mut b = Cuda::launch(stream, &self.to_half);
         b.arg(x).arg(&mut *y).arg(&n_i);
         // SAFETY: both buffers hold at least `n` elements (checked above) and
         // the grid masks every index past `n`.
@@ -1404,7 +1314,7 @@ impl HgemmKernels {
                 unreachable!("rejected above")
             }
         };
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: (n_rows.div_ceil(bn) as u32, m_tiles as u32, splits as u32),
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
@@ -1423,7 +1333,7 @@ impl HgemmKernels {
             _ => 2f32.powi(-exponent),
         };
         {
-            let mut b = stream.launch_builder(func);
+            let mut b = Cuda::launch(stream, func);
             match w {
                 HalfWeight::Q8_0 { q, scales } => b.arg(q).arg(scales),
                 // The bf16 entry points never read `ws`; any device pointer
@@ -1455,13 +1365,13 @@ impl HgemmKernels {
         }
         if let Some(ws) = workspace {
             let pairs = (tokens * n_rows / 2) as u32;
-            let cfg = LaunchConfig {
+            let cfg = LaunchDims {
                 grid_dim: (pairs.div_ceil(256), 1, 1),
                 block_dim: (256, 1, 1),
                 shared_mem_bytes: 0,
             };
             let s_i = splits as i32;
-            let mut b = stream.launch_builder(&self.reduce);
+            let mut b = Cuda::launch(stream, &self.reduce);
             b.arg(&*ws)
                 .arg(&mut *out)
                 .arg(&m_i)
@@ -1574,7 +1484,7 @@ impl HgemmKernels {
             return Ok(());
         }
         let bn = if wide { 256 } else { 128 };
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: (n_rows.div_ceil(bn) as u32, tiles as u32, 1),
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
@@ -1584,7 +1494,7 @@ impl HgemmKernels {
         let wscale = 2f32.powi(exponent);
         let alpha = 2f32.powi(-exponent) * factor;
         let null = 0u64;
-        let mut b = stream.launch_builder(&self.grouped[format][usize::from(wide)]);
+        let mut b = Cuda::launch(stream, &self.grouped[format][usize::from(wide)]);
         match w {
             HalfWeight::Q8_0 { q, scales } => b.arg(q).arg(scales),
             // The IQ2_S entry points read the codebook there.

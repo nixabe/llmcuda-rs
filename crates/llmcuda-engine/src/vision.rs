@@ -13,6 +13,8 @@
 //! either, and the decode graphs never see any of these buffers, which is
 //! what keeps this feature structurally off the text hot path.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
@@ -266,7 +268,7 @@ impl VisionForward {
 
         let kernels = VisionKernels::new(ctx, stream.clone())?;
         let up = |v: &[f32]| -> Result<CudaSlice<f16>, VisionForwardError> {
-            Ok(stream.clone_htod(&to_f16(v))?)
+            Ok(Cuda::upload(&stream, &to_f16(v))?)
         };
 
         let blocks = weights
@@ -305,18 +307,18 @@ impl VisionForward {
             fc2_w: up(&weights.fc2_w)?,
             fc2_b: up(&weights.fc2_b)?,
             pos_embed_host: weights.pos_embed.clone(),
-            patches_in: stream.alloc_zeros(max_patches * patch_len)?,
-            x: stream.alloc_zeros(max_patches * hidden)?,
-            normed: stream.alloc_zeros(max_patches * hidden)?,
-            qkv: stream.alloc_zeros(max_patches * 3 * hidden)?,
-            attn: stream.alloc_zeros(max_patches * hidden)?,
-            ffn: stream.alloc_zeros(max_patches * ffn)?,
-            scores: stream.alloc_zeros(head_chunk * max_patches * max_patches)?,
-            pos_embed_img: stream.alloc_zeros(max_patches * hidden)?,
-            positions: stream.alloc_zeros(2 * max_patches)?,
-            merged_mid: stream.alloc_zeros(max_tokens * merged)?,
-            out_f16: stream.alloc_zeros(max_tokens * proj)?,
-            out_f32: stream.alloc_zeros(max_tokens * proj)?,
+            patches_in: Cuda::alloc_zeros(&stream, max_patches * patch_len)?,
+            x: Cuda::alloc_zeros(&stream, max_patches * hidden)?,
+            normed: Cuda::alloc_zeros(&stream, max_patches * hidden)?,
+            qkv: Cuda::alloc_zeros(&stream, max_patches * 3 * hidden)?,
+            attn: Cuda::alloc_zeros(&stream, max_patches * hidden)?,
+            ffn: Cuda::alloc_zeros(&stream, max_patches * ffn)?,
+            scores: Cuda::alloc_zeros(&stream, head_chunk * max_patches * max_patches)?,
+            pos_embed_img: Cuda::alloc_zeros(&stream, max_patches * hidden)?,
+            positions: Cuda::alloc_zeros(&stream, 2 * max_patches)?,
+            merged_mid: Cuda::alloc_zeros(&stream, max_tokens * merged)?,
+            out_f16: Cuda::alloc_zeros(&stream, max_tokens * proj)?,
+            out_f32: Cuda::alloc_zeros(&stream, max_tokens * proj)?,
             stage_f16: Vec::with_capacity(max_patches * patch_len),
             stage_pos: Vec::with_capacity(2 * max_patches),
             stage_f32: Vec::with_capacity(max_tokens * proj),
@@ -370,10 +372,7 @@ impl VisionForward {
         self.stage_f16.clear();
         self.stage_f16
             .extend(image.patches.iter().map(|&v| f16::from_f32(v)));
-        stream.memcpy_htod(
-            &self.stage_f16,
-            &mut self.patches_in.slice_mut(..n * patch_len),
-        )?;
+        Cuda::copy_from_host(stream, &self.stage_f16, &mut self.patches_in, 0)?;
 
         let pos = resized_pos_embed(
             &self.pos_embed_host,
@@ -384,10 +383,7 @@ impl VisionForward {
         );
         self.stage_f16.clear();
         self.stage_f16.extend(pos.iter().map(|&v| f16::from_f32(v)));
-        stream.memcpy_htod(
-            &self.stage_f16,
-            &mut self.pos_embed_img.slice_mut(..n * hidden),
-        )?;
+        Cuda::copy_from_host(stream, &self.stage_f16, &mut self.pos_embed_img, 0)?;
 
         self.stage_pos.clear();
         self.stage_pos.resize(2 * n, 0);
@@ -398,7 +394,7 @@ impl VisionForward {
                 self.stage_pos[2 * i + 1] = x as i32;
             }
         }
-        stream.memcpy_htod(&self.stage_pos, &mut self.positions.slice_mut(..2 * n))?;
+        Cuda::copy_from_host(stream, &self.stage_pos, &mut self.positions, 0)?;
 
         // Patch embedding + position embedding.
         self.kernels.proj(
@@ -562,7 +558,7 @@ impl VisionForward {
         )?;
         self.kernels
             .to_f32(stream, &self.out_f16, &mut self.out_f32, tokens * proj_dim)?;
-        stream.synchronize()?;
+        Cuda::synchronize(stream)?;
         Ok(&self.out_f32)
     }
 
@@ -577,9 +573,8 @@ impl VisionForward {
         self.encode(image)?;
         self.stage_f32.clear();
         self.stage_f32.resize(tokens * proj, 0.0);
-        self.stream
-            .memcpy_dtoh(&self.out_f32.slice(..tokens * proj), &mut self.stage_f32)?;
-        self.stream.synchronize()?;
+        Cuda::copy_to_host(&self.stream, &self.out_f32, 0, &mut self.stage_f32)?;
+        Cuda::synchronize(&self.stream)?;
         Ok(self.stage_f32.clone())
     }
 }

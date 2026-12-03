@@ -1,7 +1,8 @@
 //! Device K2 primitives against scalar references. Includes Q8_0 as a control,
 //! Q4_K/Q6_K selected projections, real-width grouped norms, bias-only routing,
 //! value SiLU, softplus gating and dense fp32 router projections.
-use cudarc::driver::CudaContext;
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use llmcuda_cuda::{
     device::driver_available,
     kernels::{
@@ -72,8 +73,8 @@ fn k2_operations_match_the_cpu_reference() {
         println!("SKIPPED: no CUDA driver");
         return;
     }
-    let ctx = CudaContext::new(0).expect("GPU 0");
-    let stream = ctx.default_stream();
+    let ctx = Cuda::open(0).expect("GPU 0");
+    let stream = Cuda::default_stream(&ctx);
     let ops = K2Kernels::new(&ctx).unwrap();
     let tokens = 3;
     let width = 2560;
@@ -81,13 +82,13 @@ fn k2_operations_match_the_cpu_reference() {
         .map(|i| ((i as f32 * 0.13).sin() + 0.25) * if i % width < width / 2 { 0.02 } else { 10.0 })
         .collect();
     let w: Vec<f32> = (0..width).map(|i| 0.5 + (i as f32 * 0.021).cos()).collect();
-    let dx = stream.clone_htod(&x).unwrap();
-    let dw = stream.clone_htod(&w).unwrap();
-    let mut dy = stream.alloc_zeros::<f32>(x.len()).unwrap();
+    let dx = Cuda::upload(&stream, &x).unwrap();
+    let dw = Cuda::upload(&stream, &w).unwrap();
+    let mut dy = Cuda::alloc_zeros::<f32>(&stream, x.len()).unwrap();
     ops.norm(&stream, &dx, &dw, &mut dy, width, 2, 1e-6)
         .unwrap();
     check(
-        &stream.clone_dtoh(&dy).unwrap(),
+        &Cuda::download(&stream, &dy).unwrap(),
         &k2::grouped_rms_norm(&x, &w, 2, 1e-6),
         "group norm",
     );
@@ -98,14 +99,14 @@ fn k2_operations_match_the_cpu_reference() {
         let bias: Vec<f32> = (0..experts)
             .map(|i| if i % 3 == 0 { 1.2 } else { -0.1 })
             .collect();
-        let dl = stream.clone_htod(&logits).unwrap();
-        let db = stream.clone_htod(&bias).unwrap();
-        let mut ids = stream.alloc_zeros::<i32>(tokens * 4).unwrap();
-        let mut weights = stream.alloc_zeros::<f32>(tokens * 4).unwrap();
+        let dl = Cuda::upload(&stream, &logits).unwrap();
+        let db = Cuda::upload(&stream, &bias).unwrap();
+        let mut ids = Cuda::alloc_zeros::<i32>(&stream, tokens * 4).unwrap();
+        let mut weights = Cuda::alloc_zeros::<f32>(&stream, tokens * 4).unwrap();
         ops.route(&stream, &dl, &db, &mut ids, &mut weights, 4, 2.5)
             .unwrap();
-        let actual_ids = stream.clone_dtoh(&ids).unwrap();
-        let actual_w = stream.clone_dtoh(&weights).unwrap();
+        let actual_ids = Cuda::download(&stream, &ids).unwrap();
+        let actual_w = Cuda::download(&stream, &weights).unwrap();
         for token in 0..tokens {
             let (ri, rw) = k2::route(
                 &logits[token * experts..(token + 1) * experts],
@@ -128,12 +129,12 @@ fn k2_operations_match_the_cpu_reference() {
         .map(|i| (i as f32 * 0.047).cos())
         .collect();
     let ids = vec![4, 1, 0, 3, 2, 4];
-    let dids = stream.clone_htod(&ids).unwrap();
-    let dinput = stream.clone_htod(&input).unwrap();
+    let dids = Cuda::upload(&stream, &ids).unwrap();
+    let dinput = Cuda::upload(&stream, &input).unwrap();
     for q in [ExpertQuant::Q8_0, ExpertQuant::Q4K, ExpertQuant::Q6K] {
         let (bytes, back) = pack(q, &src);
-        let db = stream.clone_htod(&*to_device_layout(q, &bytes)).unwrap();
-        let mut dp = stream.alloc_zeros::<f32>(tokens * top * rows).unwrap();
+        let db = Cuda::upload(&stream, &to_device_layout(q, &bytes)).unwrap();
+        let mut dp = Cuda::alloc_zeros::<f32>(&stream, tokens * top * rows).unwrap();
         ops.project(
             &stream,
             &db,
@@ -160,13 +161,13 @@ fn k2_operations_match_the_cpu_reference() {
             }
         }
         check(
-            &stream.clone_dtoh(&dp).unwrap(),
+            &Cuda::download(&stream, &dp).unwrap(),
             &reference,
             &format!("selected {q:?}"),
         );
         let weights = vec![0.75, 1.75, 1.25, 1.25, 2.0, 0.5];
-        let dw = stream.clone_htod(&weights).unwrap();
-        let mut dv = stream.alloc_zeros::<f32>(tokens * rows).unwrap();
+        let dw = Cuda::upload(&stream, &weights).unwrap();
+        let mut dv = Cuda::alloc_zeros::<f32>(&stream, tokens * rows).unwrap();
         ops.values(&stream, &dp, &dw, &mut dv, rows, top).unwrap();
         let values: Vec<f32> = (0..tokens)
             .flat_map(|t| {
@@ -177,7 +178,11 @@ fn k2_operations_match_the_cpu_reference() {
                 )
             })
             .collect();
-        check(&stream.clone_dtoh(&dv).unwrap(), &values, "routed values");
+        check(
+            &Cuda::download(&stream, &dv).unwrap(),
+            &values,
+            "routed values",
+        );
     }
     let gates: Vec<f32> = (0..x.len())
         .map(|i| {
@@ -188,18 +193,18 @@ fn k2_operations_match_the_cpu_reference() {
             }
         })
         .collect();
-    let dg = stream.clone_htod(&gates).unwrap();
+    let dg = Cuda::upload(&stream, &gates).unwrap();
     ops.gate(&stream, &dx, &dg, &mut dy).unwrap();
     check(
-        &stream.clone_dtoh(&dy).unwrap(),
+        &Cuda::download(&stream, &dy).unwrap(),
         &k2::attention_gate(&x, &gates),
         "softplus gate",
     );
     let float_rows = 7;
     let fw = &src[..float_rows * inner];
     let bytes: Vec<u8> = fw.iter().flat_map(|x| x.to_le_bytes()).collect();
-    let db = stream.clone_htod(&bytes).unwrap();
-    let mut dp = stream.alloc_zeros::<f32>(tokens * float_rows).unwrap();
+    let db = Cuda::upload(&stream, &bytes).unwrap();
+    let mut dp = Cuda::alloc_zeros::<f32>(&stream, tokens * float_rows).unwrap();
     ops.project(
         &stream, &db, None, &dinput, &dids, &mut dp, inner, float_rows, 1, 1, false,
     )
@@ -214,7 +219,11 @@ fn k2_operations_match_the_cpu_reference() {
             );
         }
     }
-    check(&stream.clone_dtoh(&dp).unwrap(), &expected, "fp32 router");
+    check(
+        &Cuda::download(&stream, &dp).unwrap(),
+        &expected,
+        "fp32 router",
+    );
 }
 
 #[test]
@@ -223,8 +232,8 @@ fn tiled_and_grouped_projections_preserve_scalar_contractions() {
         println!("SKIPPED: no CUDA driver");
         return;
     }
-    let ctx = CudaContext::new(0).unwrap();
-    let stream = ctx.default_stream();
+    let ctx = Cuda::open(0).unwrap();
+    let stream = Cuda::default_stream(&ctx);
     let ops = K2Kernels::new(&ctx).unwrap();
     let (inner, rows, experts, topk) = (512, 7, 5, 2);
     let source: Vec<f32> = (0..inner * rows * experts)
@@ -232,20 +241,20 @@ fn tiled_and_grouped_projections_preserve_scalar_contractions() {
         .collect();
     for q in [ExpertQuant::Q8_0, ExpertQuant::Q4K, ExpertQuant::Q6K] {
         let (bytes, back) = pack(q, &source);
-        let dw = stream.clone_htod(&*to_device_layout(q, &bytes)).unwrap();
+        let dw = Cuda::upload(&stream, &to_device_layout(q, &bytes)).unwrap();
         let dense_bytes =
             &to_device_layout(q, &bytes)[..inner * rows / q.block_elements() * q.block_bytes()];
-        let dense_w = stream.clone_htod(dense_bytes).unwrap();
+        let dense_w = Cuda::upload(&stream, dense_bytes).unwrap();
         for tokens in [1, 3, 8, 11, 32] {
             let input: Vec<f32> = (0..tokens * inner)
                 .map(|i| (i as f32 * 0.043).cos())
                 .collect();
-            let dx = stream.clone_htod(&input).unwrap();
+            let dx = Cuda::upload(&stream, &input).unwrap();
             let ids: Vec<i32> = (0..tokens)
                 .flat_map(|t| [if t % 3 == 0 { 4 } else { 1 }, 0])
                 .collect();
-            let di = stream.clone_htod(&ids).unwrap();
-            let mut scalar = stream.alloc_zeros::<f32>(tokens * rows).unwrap();
+            let di = Cuda::upload(&stream, &ids).unwrap();
+            let mut scalar = Cuda::alloc_zeros::<f32>(&stream, tokens * rows).unwrap();
             ops.project_with_tile(
                 &stream,
                 &dense_w,
@@ -261,7 +270,7 @@ fn tiled_and_grouped_projections_preserve_scalar_contractions() {
                 1,
             )
             .unwrap();
-            let scalar = stream.clone_dtoh(&scalar).unwrap();
+            let scalar = Cuda::download(&stream, &scalar).unwrap();
             let reference: Vec<f32> = (0..tokens)
                 .flat_map(|t| {
                     let back = &back;
@@ -275,7 +284,7 @@ fn tiled_and_grouped_projections_preserve_scalar_contractions() {
                 .collect();
             check(&scalar, &reference, "dense scalar control");
             for tile in [4, 8] {
-                let mut out = stream.alloc_zeros::<f32>(tokens * rows).unwrap();
+                let mut out = Cuda::alloc_zeros::<f32>(&stream, tokens * rows).unwrap();
                 ops.project_with_tile(
                     &stream,
                     &dense_w,
@@ -292,12 +301,12 @@ fn tiled_and_grouped_projections_preserve_scalar_contractions() {
                 )
                 .unwrap();
                 same_bits(
-                    &stream.clone_dtoh(&out).unwrap(),
+                    &Cuda::download(&stream, &out).unwrap(),
                     &scalar,
                     &format!("{q:?}, T={tokens}, tile={tile}"),
                 );
             }
-            let mut scalar = stream.alloc_zeros::<f32>(tokens * topk * rows).unwrap();
+            let mut scalar = Cuda::alloc_zeros::<f32>(&stream, tokens * topk * rows).unwrap();
             ops.project(
                 &stream,
                 &dw,
@@ -312,9 +321,9 @@ fn tiled_and_grouped_projections_preserve_scalar_contractions() {
                 true,
             )
             .unwrap();
-            let scalar = stream.clone_dtoh(&scalar).unwrap();
+            let scalar = Cuda::download(&stream, &scalar).unwrap();
             let mut dispatch = K2Dispatch::new(&stream, tokens, topk, experts).unwrap();
-            let mut out = stream.alloc_zeros::<f32>(tokens * topk * rows).unwrap();
+            let mut out = Cuda::alloc_zeros::<f32>(&stream, tokens * topk * rows).unwrap();
             ops.project_grouped(
                 &stream,
                 &dw,
@@ -328,7 +337,7 @@ fn tiled_and_grouped_projections_preserve_scalar_contractions() {
             )
             .unwrap();
             same_bits(
-                &stream.clone_dtoh(&out).unwrap(),
+                &Cuda::download(&stream, &out).unwrap(),
                 &scalar,
                 &format!("grouped {q:?}, T={tokens}"),
             );
@@ -339,28 +348,32 @@ fn tiled_and_grouped_projections_preserve_scalar_contractions() {
     let input: Vec<f32> = (0..tokens * inner)
         .map(|i| (i as f32 * 0.043).cos())
         .collect();
-    let dx = stream.clone_htod(&input).unwrap();
-    let dw = stream
-        .clone_htod(
-            &source[..inner * rows]
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect::<Vec<_>>(),
-        )
-        .unwrap();
-    let ids = stream.alloc_zeros::<i32>(1).unwrap();
-    let mut out = stream.alloc_zeros::<f32>(tokens * rows).unwrap();
+    let dx = Cuda::upload(&stream, &input).unwrap();
+    let dw = Cuda::upload(
+        &stream,
+        &source[..inner * rows]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let ids = Cuda::alloc_zeros::<i32>(&stream, 1).unwrap();
+    let mut out = Cuda::alloc_zeros::<f32>(&stream, tokens * rows).unwrap();
     ops.project_with_tile(
         &stream, &dw, None, &dx, &ids, &mut out, inner, rows, 1, 1, false, 1,
     )
     .unwrap();
-    let scalar = stream.clone_dtoh(&out).unwrap();
+    let scalar = Cuda::download(&stream, &out).unwrap();
     for tile in [4, 8] {
         ops.project_with_tile(
             &stream, &dw, None, &dx, &ids, &mut out, inner, rows, 1, 1, false, tile,
         )
         .unwrap();
-        same_bits(&stream.clone_dtoh(&out).unwrap(), &scalar, "F32 dense tile");
+        same_bits(
+            &Cuda::download(&stream, &out).unwrap(),
+            &scalar,
+            "F32 dense tile",
+        );
     }
 }
 
@@ -370,8 +383,8 @@ fn parallel_router_preserves_ties_and_normalization_floor() {
         println!("SKIPPED: no CUDA driver");
         return;
     }
-    let ctx = CudaContext::new(0).unwrap();
-    let stream = ctx.default_stream();
+    let ctx = Cuda::open(0).unwrap();
+    let stream = Cuda::default_stream(&ctx);
     let ops = K2Kernels::new(&ctx).unwrap();
     for experts in [1, 31, 64, 100, 512] {
         let topk = experts.min(8);
@@ -380,16 +393,16 @@ fn parallel_router_preserves_ties_and_normalization_floor() {
             let bias: Vec<f32> = (0..experts)
                 .map(|i| if i % 3 == 0 { 0.5 } else { 0.0 })
                 .collect();
-            let dl = stream.clone_htod(&logits).unwrap();
-            let db = stream.clone_htod(&bias).unwrap();
-            let mut ids = stream.alloc_zeros::<i32>(topk).unwrap();
-            let mut weights = stream.alloc_zeros::<f32>(topk).unwrap();
+            let dl = Cuda::upload(&stream, &logits).unwrap();
+            let db = Cuda::upload(&stream, &bias).unwrap();
+            let mut ids = Cuda::alloc_zeros::<i32>(&stream, topk).unwrap();
+            let mut weights = Cuda::alloc_zeros::<f32>(&stream, topk).unwrap();
             ops.route(&stream, &dl, &db, &mut ids, &mut weights, topk, 2.5)
                 .unwrap();
             let (expected_ids, expected_weights) = k2::route(&logits, &bias, topk, 2.5);
-            assert_eq!(stream.clone_dtoh(&ids).unwrap(), expected_ids);
+            assert_eq!(Cuda::download(&stream, &ids).unwrap(), expected_ids);
             check(
-                &stream.clone_dtoh(&weights).unwrap(),
+                &Cuda::download(&stream, &weights).unwrap(),
                 &expected_weights,
                 "stable route",
             );
@@ -403,8 +416,8 @@ fn integer_projections_match_cpu_across_shapes() {
         println!("SKIPPED: no CUDA driver");
         return;
     }
-    let ctx = CudaContext::new(0).unwrap();
-    let stream = ctx.default_stream();
+    let ctx = Cuda::open(0).unwrap();
+    let stream = Cuda::default_stream(&ctx);
     let ops = K2Kernels::new(&ctx).unwrap();
     let (inner, rows, experts, topk) = (512, 135, 5, 2);
     let source: Vec<f32> = (0..inner * rows * experts)
@@ -425,7 +438,7 @@ fn integer_projections_match_cpu_across_shapes() {
             } else {
                 None
             };
-            let dw = stream.clone_htod(&*to_device_layout(q, &bytes)).unwrap();
+            let dw = Cuda::upload(&stream, &to_device_layout(q, &bytes)).unwrap();
             let mut prefixes: [Vec<f32>; 2] = [Vec::new(), Vec::new()];
             let packed = llmcuda_cuda::kernels::k2_gemm::K2Gemm::repack(
                 &ctx, &stream, &dw, q, inner, rows, experts,
@@ -435,7 +448,7 @@ fn integer_projections_match_cpu_across_shapes() {
                 let ids: Vec<i32> = (0..tokens)
                     .flat_map(|t| [if t % 3 == 0 { 4 } else { 1 }, 0])
                     .collect();
-                let di = stream.clone_htod(&ids).unwrap();
+                let di = Cuda::upload(&stream, &ids).unwrap();
                 let mut d = K2Dispatch::new_gemm(&stream, tokens, topk, experts).unwrap();
                 ops.dispatch_gemm(&stream, &di, &mut d).unwrap();
                 let mut blas = llmcuda_cuda::kernels::k2_gemm::K2Gemm::new_with_activation_bits(
@@ -454,8 +467,8 @@ fn integer_projections_match_cpu_across_shapes() {
                     let input: Vec<f32> = (0..tokens * inner * if flat { topk } else { 1 })
                         .map(|i| (i as f32 * 0.043).cos())
                         .collect();
-                    let dx = stream.clone_htod(&input).unwrap();
-                    let mut out = stream.alloc_zeros::<f32>(tokens * topk * rows).unwrap();
+                    let dx = Cuda::upload(&stream, &input).unwrap();
+                    let mut out = Cuda::alloc_zeros::<f32>(&stream, tokens * topk * rows).unwrap();
                     blas.project(
                         &stream,
                         &packed,
@@ -482,7 +495,7 @@ fn integer_projections_match_cpu_across_shapes() {
                         bits,
                         32,
                     );
-                    let actual = stream.clone_dtoh(&out).unwrap();
+                    let actual = Cuda::download(&stream, &out).unwrap();
                     check(&actual, &reference, "integer projection CPU");
                     let prepared = blas.prepare(&stream, &dx, inner, true).unwrap();
                     for _ in 0..2 {
@@ -499,7 +512,11 @@ fn integer_projections_match_cpu_across_shapes() {
                             flat,
                         )
                         .unwrap();
-                        same_bits(&stream.clone_dtoh(&out).unwrap(), &actual, "prepared reuse");
+                        same_bits(
+                            &Cuda::download(&stream, &out).unwrap(),
+                            &actual,
+                            "prepared reuse",
+                        );
                     }
                     blas.prepare(&stream, &dx, inner, true).unwrap();
                     assert!(
@@ -533,13 +550,15 @@ fn integer_projections_match_cpu_across_shapes() {
             // Dense routing has no device dispatch and uses a separate wide
             // launch. Exercise its tails and decode token-reuse path as well.
             let dense_elements = inner * rows;
-            let dense_src = stream
-                .clone_htod(&*to_device_layout(
+            let dense_src = Cuda::upload(
+                &stream,
+                &to_device_layout(
                     q,
                     &bytes[..dense_elements / q.block_elements()
                         * if q == ExpertQuant::Q4K { 144 } else { 210 }],
-                ))
-                .unwrap();
+                ),
+            )
+            .unwrap();
             let dense_weights = llmcuda_cuda::kernels::k2_gemm::K2Gemm::repack(
                 &ctx, &stream, &dense_src, q, inner, rows, 1,
             )
@@ -549,8 +568,8 @@ fn integer_projections_match_cpu_across_shapes() {
                 let input: Vec<f32> = (0..tokens * inner)
                     .map(|i| (i as f32 * 0.043).cos())
                     .collect();
-                let dx = stream.clone_htod(&input).unwrap();
-                let mut out = stream.alloc_zeros::<f32>(tokens * rows).unwrap();
+                let dx = Cuda::upload(&stream, &input).unwrap();
+                let mut out = Cuda::alloc_zeros::<f32>(&stream, tokens * rows).unwrap();
                 let mut gemm = llmcuda_cuda::kernels::k2_gemm::K2Gemm::new_with_activation_bits(
                     &ctx,
                     &stream,
@@ -589,7 +608,7 @@ fn integer_projections_match_cpu_across_shapes() {
                     bits,
                     32,
                 );
-                let actual = stream.clone_dtoh(&out).unwrap();
+                let actual = Cuda::download(&stream, &out).unwrap();
                 check(&actual, &reference, "dense integer projection CPU");
                 if tokens == 1 {
                     first = actual.clone();
@@ -610,8 +629,8 @@ fn integer_projections_match_cpu_across_shapes() {
                     }
                 })
                 .collect();
-            let dx = stream.clone_htod(&input).unwrap();
-            let mut out = stream.alloc_zeros::<f32>(rows).unwrap();
+            let dx = Cuda::upload(&stream, &input).unwrap();
+            let mut out = Cuda::alloc_zeros::<f32>(&stream, rows).unwrap();
             let mut gemm = llmcuda_cuda::kernels::k2_gemm::K2Gemm::new_with_activation_bits(
                 &ctx,
                 &stream,
@@ -638,10 +657,10 @@ fn integer_projections_match_cpu_across_shapes() {
             )
             .unwrap();
             let (hi, lo, scales, centers) = gemm.activation_parts();
-            let hi = stream.clone_dtoh(hi).unwrap();
-            let lo = stream.clone_dtoh(lo).unwrap();
-            let scales = stream.clone_dtoh(scales).unwrap();
-            let centers = stream.clone_dtoh(centers).unwrap();
+            let hi = Cuda::download(&stream, hi).unwrap();
+            let lo = Cuda::download(&stream, lo).unwrap();
+            let scales = Cuda::download(&stream, scales).unwrap();
+            let centers = Cuda::download(&stream, centers).unwrap();
             let limit = match bits {
                 8 => 127.0f32,
                 12 => 2039.0,
@@ -685,8 +704,8 @@ fn ffn_combine_matches_cpu_with_padded_rows() {
         println!("SKIPPED: no CUDA driver");
         return;
     }
-    let ctx = CudaContext::new(0).unwrap();
-    let stream = ctx.default_stream();
+    let ctx = Cuda::open(0).unwrap();
+    let stream = Cuda::default_stream(&ctx);
     let ops = K2Kernels::new(&ctx).unwrap();
     let (tokens, topk, rows) = (3, 8, 259);
     let p: Vec<f32> = (0..tokens * topk * rows)
@@ -695,9 +714,9 @@ fn ffn_combine_matches_cpu_with_padded_rows() {
     let weights: Vec<f32> = (0..tokens * topk)
         .map(|i| (i % topk) as f32 / 28.0)
         .collect();
-    let dp = stream.clone_htod(&p).unwrap();
-    let dw = stream.clone_htod(&weights).unwrap();
-    let mut out = stream.alloc_zeros::<f32>(tokens * rows).unwrap();
+    let dp = Cuda::upload(&stream, &p).unwrap();
+    let dw = Cuda::upload(&stream, &weights).unwrap();
+    let mut out = Cuda::alloc_zeros::<f32>(&stream, tokens * rows).unwrap();
     ops.combine(&stream, &dp, &dw, &mut out, rows, topk)
         .unwrap();
     let expected: Vec<f32> = (0..tokens)
@@ -710,7 +729,7 @@ fn ffn_combine_matches_cpu_with_padded_rows() {
         })
         .collect();
     check(
-        &stream.clone_dtoh(&out).unwrap(),
+        &Cuda::download(&stream, &out).unwrap(),
         &expected,
         "FFN combine CPU",
     );
@@ -718,14 +737,13 @@ fn ffn_combine_matches_cpu_with_padded_rows() {
 
 #[test]
 fn rotary_reuse_matches_cpu_direct_and_cache_append() {
-    use cudarc::driver::DevicePtr;
     use llmcuda_cuda::kernels::{attention::AttentionKernels, k2_rope::K2Rope};
     if !driver_available() {
         println!("SKIPPED: no CUDA driver");
         return;
     }
-    let ctx = CudaContext::new(0).unwrap();
-    let stream = ctx.default_stream();
+    let ctx = Cuda::open(0).unwrap();
+    let stream = Cuda::default_stream(&ctx);
     let (dim, rd, qh, kh, theta) = (160, 128, 4, 1, 1_000_000f32);
     let direct = AttentionKernels::new(&ctx, qh, kh, dim).unwrap();
     for n in [1, 3, 8] {
@@ -734,9 +752,9 @@ fn rotary_reuse_matches_cpu_direct_and_cache_append() {
             let positions: Vec<i32> = (0..n).map(|i| [0, 37, 8192, 524280][i % 4]).collect();
             let mut dp: Vec<_> = positions
                 .iter()
-                .map(|&p| stream.clone_htod(&[p]).unwrap())
+                .map(|&p| Cuda::upload(&stream, &[p]).unwrap())
                 .collect();
-            let pointers: Vec<_> = dp.iter().map(|p| p.device_ptr(&stream).0).collect();
+            let pointers: Vec<_> = dp.iter().map(|p| Cuda::address(p, &stream).raw()).collect();
             let mut rope = K2Rope::new(&ctx, &stream, tokens, dim, rd).unwrap();
             // SAFETY: every scalar is owned in dp through all launches.
             unsafe {
@@ -749,13 +767,13 @@ fn rotary_reuse_matches_cpu_direct_and_cache_append() {
             let key: Vec<_> = (0..tokens * kh * dim)
                 .map(|i| (i as f32 * 0.021).cos())
                 .collect();
-            let dq = stream.clone_htod(&query).unwrap();
-            let dk = stream.clone_htod(&key).unwrap();
-            let mut qr = stream.alloc_zeros::<f32>(query.len()).unwrap();
-            let mut kr = stream.alloc_zeros::<f32>(key.len()).unwrap();
+            let dq = Cuda::upload(&stream, &query).unwrap();
+            let dk = Cuda::upload(&stream, &key).unwrap();
+            let mut qr = Cuda::alloc_zeros::<f32>(&stream, query.len()).unwrap();
+            let mut kr = Cuda::alloc_zeros::<f32>(&stream, key.len()).unwrap();
             rope.apply(&stream, &dq, &mut qr, qh, 0).unwrap();
             rope.apply(&stream, &dk, &mut kr, kh, 0).unwrap();
-            let actual = stream.clone_dtoh(&qr).unwrap();
+            let actual = Cuda::download(&stream, &qr).unwrap();
             let mut reference = Vec::new();
             for (seq, &position) in positions.iter().enumerate() {
                 let source = &query[seq * chunk * qh * dim..(seq + 1) * chunk * qh * dim];
@@ -767,14 +785,14 @@ fn rotary_reuse_matches_cpu_direct_and_cache_append() {
                         theta,
                     ));
                 }
-                let input = stream.clone_htod(source).unwrap();
-                let mut output = stream.alloc_zeros::<f32>(source.len()).unwrap();
+                let input = Cuda::upload(&stream, source).unwrap();
+                let mut output = Cuda::alloc_zeros::<f32>(&stream, source.len()).unwrap();
                 direct
                     .rope(&stream, &input, &mut output, chunk, qh, rd, &dp[seq], theta)
                     .unwrap();
                 same_bits(
                     &actual[seq * source.len()..(seq + 1) * source.len()],
-                    &stream.clone_dtoh(&output).unwrap(),
+                    &Cuda::download(&stream, &output).unwrap(),
                     "cached/direct rotary",
                 );
             }
@@ -791,19 +809,25 @@ fn rotary_reuse_matches_cpu_direct_and_cache_append() {
             if chunk != 1 {
                 continue;
             }
-            let (expected_q, expected_k) = (actual, stream.clone_dtoh(&kr).unwrap());
+            let (expected_q, expected_k) = (actual, Cuda::download(&stream, &kr).unwrap());
             let ap: Vec<_> = (0..n)
-                .map(|i| stream.clone_htod(&[(i + 3) as i32]).unwrap())
+                .map(|i| Cuda::upload(&stream, &[(i + 3) as i32]).unwrap())
                 .collect();
-            let aps: Vec<_> = ap.iter().map(|p| p.device_ptr(&stream).0).collect();
+            let aps: Vec<_> = ap.iter().map(|p| Cuda::address(p, &stream).raw()).collect();
             let mut kc: Vec<_> = (0..n)
-                .map(|_| stream.alloc_zeros::<u16>(16 * kh * dim).unwrap())
+                .map(|_| Cuda::alloc_zeros::<u16>(&stream, 16 * kh * dim).unwrap())
                 .collect();
             let mut vc: Vec<_> = (0..n)
-                .map(|_| stream.alloc_zeros::<u16>(16 * kh * dim).unwrap())
+                .map(|_| Cuda::alloc_zeros::<u16>(&stream, 16 * kh * dim).unwrap())
                 .collect();
-            let kcs: Vec<_> = kc.iter_mut().map(|p| p.device_ptr(&stream).0).collect();
-            let vcs: Vec<_> = vc.iter_mut().map(|p| p.device_ptr(&stream).0).collect();
+            let kcs: Vec<_> = kc
+                .iter_mut()
+                .map(|p| Cuda::address(p, &stream).raw())
+                .collect();
+            let vcs: Vec<_> = vc
+                .iter_mut()
+                .map(|p| Cuda::address(p, &stream).raw())
+                .collect();
             // SAFETY: all scalar/cache slots are live; caches cover positions
             // 3..10, and each sequence owns distinct allocations.
             unsafe {
@@ -813,45 +837,43 @@ fn rotary_reuse_matches_cpu_direct_and_cache_append() {
                 .unwrap();
             }
             same_bits(
-                &stream.clone_dtoh(&qr).unwrap(),
+                &Cuda::download(&stream, &qr).unwrap(),
                 &expected_q,
                 "cached batch query",
             );
             same_bits(
-                &stream.clone_dtoh(&kr).unwrap(),
+                &Cuda::download(&stream, &kr).unwrap(),
                 &expected_k,
                 "cached batch key",
             );
             for i in 0..n {
                 let row = kh * dim;
-                let dk = stream
-                    .clone_htod(&expected_k[i * row..(i + 1) * row])
-                    .unwrap();
-                let dv = stream.clone_htod(&key[i * row..(i + 1) * row]).unwrap();
-                let mut kref = stream.alloc_zeros::<u16>(16 * row).unwrap();
-                let mut vref = stream.alloc_zeros::<u16>(16 * row).unwrap();
+                let dk = Cuda::upload(&stream, &expected_k[i * row..(i + 1) * row]).unwrap();
+                let dv = Cuda::upload(&stream, &key[i * row..(i + 1) * row]).unwrap();
+                let mut kref = Cuda::alloc_zeros::<u16>(&stream, 16 * row).unwrap();
+                let mut vref = Cuda::alloc_zeros::<u16>(&stream, 16 * row).unwrap();
                 direct
                     .append_kv(&stream, &dk, &dv, &mut kref, &mut vref, 1, 16, &ap[i])
                     .unwrap();
                 assert_eq!(
-                    stream.clone_dtoh(&kc[i]).unwrap(),
-                    stream.clone_dtoh(&kref).unwrap()
+                    Cuda::download(&stream, &kc[i]).unwrap(),
+                    Cuda::download(&stream, &kref).unwrap()
                 );
                 assert_eq!(
-                    stream.clone_dtoh(&vc[i]).unwrap(),
-                    stream.clone_dtoh(&vref).unwrap()
+                    Cuda::download(&stream, &vc[i]).unwrap(),
+                    Cuda::download(&stream, &vref).unwrap()
                 );
             }
             // New device positions must refresh the coefficients, including
             // what a graph's first-layer preparation reads on replay.
-            stream.memcpy_htod(&[113i32], &mut dp[0]).unwrap();
+            Cuda::copy_from_host(&stream, &[113i32], &mut dp[0], 0).unwrap();
             // SAFETY: updating a scalar keeps every pointer slot live.
             unsafe {
                 rope.prepare_raw(&stream, &pointers, chunk, 0, theta)
                     .unwrap();
             }
             rope.apply(&stream, &dq, &mut qr, qh, 0).unwrap();
-            let refreshed = stream.clone_dtoh(&qr).unwrap();
+            let refreshed = Cuda::download(&stream, &qr).unwrap();
             let updated: Vec<_> = query[..qh * dim]
                 .chunks_exact(dim)
                 .flat_map(|row| llmcuda_kernels::rope::apply_rope(row, 113, rd as u32, theta))
@@ -876,8 +898,8 @@ fn k2_dense_hidden_width_specialization_keeps_the_integer_tree() {
         println!("SKIPPED: no CUDA driver");
         return;
     }
-    let ctx = CudaContext::new(0).unwrap();
-    let stream = ctx.default_stream();
+    let ctx = Cuda::open(0).unwrap();
+    let stream = Cuda::default_stream(&ctx);
     let (inner, rows) = (2560, 135);
     let source: Vec<_> = (0..inner * rows)
         .map(|i| (i as f32 * 0.071).sin() * 0.03)
@@ -892,7 +914,7 @@ fn k2_dense_hidden_width_specialization_keeps_the_integer_tree() {
                 .flat_map(|b| q4_k_minima(&BlockQ4K::from_bytes(b).unwrap()))
                 .collect::<Vec<_>>()
         });
-        let dw = stream.clone_htod(&*to_device_layout(q, &bytes)).unwrap();
+        let dw = Cuda::upload(&stream, &to_device_layout(q, &bytes)).unwrap();
         let dw =
             llmcuda_cuda::kernels::k2_gemm::K2Gemm::repack(&ctx, &stream, &dw, q, inner, rows, 1)
                 .unwrap();
@@ -901,8 +923,8 @@ fn k2_dense_hidden_width_specialization_keeps_the_integer_tree() {
             let input: Vec<_> = (0..tokens * inner)
                 .map(|i| (i as f32 * 0.043).cos())
                 .collect();
-            let dx = stream.clone_htod(&input).unwrap();
-            let mut out = stream.alloc_zeros::<f32>(tokens * rows).unwrap();
+            let dx = Cuda::upload(&stream, &input).unwrap();
+            let mut out = Cuda::alloc_zeros::<f32>(&stream, tokens * rows).unwrap();
             let mut gemm = llmcuda_cuda::kernels::k2_gemm::K2Gemm::new(
                 &ctx,
                 &stream,
@@ -929,7 +951,7 @@ fn k2_dense_hidden_width_specialization_keeps_the_integer_tree() {
                 16,
                 32,
             );
-            let actual = stream.clone_dtoh(&out).unwrap();
+            let actual = Cuda::download(&stream, &out).unwrap();
             check(
                 &actual,
                 &reference,
@@ -960,8 +982,8 @@ fn fused_swiglu_quantization_matches_a_separate_swiglu() {
         println!("SKIPPED: no CUDA driver");
         return;
     }
-    let ctx = CudaContext::new(0).unwrap();
-    let stream = ctx.default_stream();
+    let ctx = Cuda::open(0).unwrap();
+    let stream = Cuda::default_stream(&ctx);
     let ops = K2Kernels::new(&ctx).unwrap();
     let layer = LayerOpsKernels::new(&ctx).unwrap();
     let (inner, rows, experts, topk) = (512, 135, 5, 2);
@@ -970,13 +992,13 @@ fn fused_swiglu_quantization_matches_a_separate_swiglu() {
         .collect();
     for q in [ExpertQuant::Q4K, ExpertQuant::Q6K] {
         let (bytes, _) = pack(q, &source);
-        let dw = stream.clone_htod(&*to_device_layout(q, &bytes)).unwrap();
+        let dw = Cuda::upload(&stream, &to_device_layout(q, &bytes)).unwrap();
         let packed = K2Gemm::repack(&ctx, &stream, &dw, q, inner, rows, experts).unwrap();
         for tokens in [1, 3, 11, 65] {
             let ids: Vec<i32> = (0..tokens)
                 .flat_map(|t| [if t % 3 == 0 { 4 } else { 1 }, 0])
                 .collect();
-            let di = stream.clone_htod(&ids).unwrap();
+            let di = Cuda::upload(&stream, &ids).unwrap();
             let mut d = K2Dispatch::new_gemm(&stream, tokens, topk, experts).unwrap();
             ops.dispatch_gemm(&stream, &di, &mut d).unwrap();
             let mut blas = K2Gemm::new_with_activation_bits(
@@ -995,11 +1017,11 @@ fn fused_swiglu_quantization_matches_a_separate_swiglu() {
             // Gates reach both saturated tails of the sigmoid as well as its middle.
             let gate: Vec<f32> = (0..n).map(|i| (i as f32 * 0.37).sin() * 12.0).collect();
             let up: Vec<f32> = (0..n).map(|i| (i as f32 * 0.043).cos()).collect();
-            let dg = stream.clone_htod(&gate).unwrap();
-            let du = stream.clone_htod(&up).unwrap();
-            let mut inter = stream.alloc_zeros::<f32>(n).unwrap();
+            let dg = Cuda::upload(&stream, &gate).unwrap();
+            let du = Cuda::upload(&stream, &up).unwrap();
+            let mut inter = Cuda::alloc_zeros::<f32>(&stream, n).unwrap();
             layer.swiglu(&stream, &dg, &du, &mut inter, n).unwrap();
-            let mut separate = stream.alloc_zeros::<f32>(tokens * topk * rows).unwrap();
+            let mut separate = Cuda::alloc_zeros::<f32>(&stream, tokens * topk * rows).unwrap();
             blas.project(
                 &stream,
                 &packed,
@@ -1016,7 +1038,7 @@ fn fused_swiglu_quantization_matches_a_separate_swiglu() {
             let prepared = blas
                 .prepare_swiglu(&stream, &dg, &du, inner, q == ExpertQuant::Q4K)
                 .unwrap();
-            let mut fused = stream.alloc_zeros::<f32>(tokens * topk * rows).unwrap();
+            let mut fused = Cuda::alloc_zeros::<f32>(&stream, tokens * topk * rows).unwrap();
             blas.project_prepared(
                 &stream,
                 &packed,
@@ -1031,8 +1053,8 @@ fn fused_swiglu_quantization_matches_a_separate_swiglu() {
             )
             .unwrap();
             same_bits(
-                &stream.clone_dtoh(&fused).unwrap(),
-                &stream.clone_dtoh(&separate).unwrap(),
+                &Cuda::download(&stream, &fused).unwrap(),
+                &Cuda::download(&stream, &separate).unwrap(),
                 "fused SwiGLU quantization",
             );
         }
@@ -1048,8 +1070,8 @@ fn grouped_dense_projections_match_separate_launches() {
         println!("SKIPPED: no CUDA driver");
         return;
     }
-    let ctx = CudaContext::new(0).unwrap();
-    let stream = ctx.default_stream();
+    let ctx = Cuda::open(0).unwrap();
+    let stream = Cuda::default_stream(&ctx);
     let inner = 512;
     // A partial row block, several whole ones, and a partial quad.
     let shapes = [135, 300, 66];
@@ -1062,7 +1084,7 @@ fn grouped_dense_projections_match_separate_launches() {
                     .map(|i| (i as f32 * 0.071 + m as f32).sin() * 0.03)
                     .collect();
                 let (bytes, _) = pack(q, &source);
-                let dw = stream.clone_htod(&*to_device_layout(q, &bytes)).unwrap();
+                let dw = Cuda::upload(&stream, &to_device_layout(q, &bytes)).unwrap();
                 K2Gemm::repack(&ctx, &stream, &dw, q, inner, rows, 1).unwrap()
             })
             .collect();
@@ -1082,13 +1104,13 @@ fn grouped_dense_projections_match_separate_launches() {
             let x: Vec<f32> = (0..tokens * inner)
                 .map(|i| (i as f32 * 0.37).sin() * 3.0)
                 .collect();
-            let dx = stream.clone_htod(&x).unwrap();
+            let dx = Cuda::upload(&stream, &x).unwrap();
             let prepared = blas
                 .prepare(&stream, &dx, inner, q == ExpertQuant::Q4K)
                 .unwrap();
             let mut separate: Vec<_> = shapes
                 .iter()
-                .map(|&rows| stream.alloc_zeros::<f32>(tokens * rows).unwrap())
+                .map(|&rows| Cuda::alloc_zeros::<f32>(&stream, tokens * rows).unwrap())
                 .collect();
             for ((w, out), &rows) in packed.iter().zip(&mut separate).zip(&shapes) {
                 blas.project_prepared(&stream, w, q, prepared, out, inner, rows, 1, None, false)
@@ -1096,7 +1118,7 @@ fn grouped_dense_projections_match_separate_launches() {
             }
             let mut grouped: Vec<_> = shapes
                 .iter()
-                .map(|&rows| stream.alloc_zeros::<f32>(tokens * rows).unwrap())
+                .map(|&rows| Cuda::alloc_zeros::<f32>(&stream, tokens * rows).unwrap())
                 .collect();
             let mut targets: Vec<_> = packed
                 .iter()
@@ -1109,8 +1131,8 @@ fn grouped_dense_projections_match_separate_launches() {
             drop(targets);
             for (g, s) in grouped.iter().zip(&separate) {
                 same_bits(
-                    &stream.clone_dtoh(g).unwrap(),
-                    &stream.clone_dtoh(s).unwrap(),
+                    &Cuda::download(&stream, g).unwrap(),
+                    &Cuda::download(&stream, s).unwrap(),
                     "grouped dense projection",
                 );
             }

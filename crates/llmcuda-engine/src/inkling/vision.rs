@@ -25,6 +25,8 @@
 //! One instance per worker, every buffer allocated at construction for
 //! `max_patches`; encoding allocates nothing on the device.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
@@ -142,7 +144,7 @@ impl InklingVisionForward {
 
         let kernels = VisionKernels::new(ctx, stream.clone())?;
         let up = |v: Vec<f16>| -> Result<CudaSlice<f16>, VisionForwardError> {
-            Ok(stream.clone_htod(&v)?)
+            Ok(Cuda::upload(&stream, &v)?)
         };
         let plain = |v: &[f32]| half(v.iter().copied());
         // Rows of a projection scaled per output channel.
@@ -215,19 +217,19 @@ impl InklingVisionForward {
                     .zip(&weights.class_pos_embed)
                     .map(|(a, b)| a + b),
             ),
-            patches_in: stream.alloc_zeros(max_patches * patch_len)?,
-            embedded: stream.alloc_zeros(rows * hidden)?,
-            x: stream.alloc_zeros(rows * hidden)?,
-            normed: stream.alloc_zeros(rows * hidden)?,
-            qkv: stream.alloc_zeros(rows * 3 * hidden)?,
-            attn: stream.alloc_zeros(rows * hidden)?,
-            ffn: stream.alloc_zeros(rows * ffn)?,
-            scores: stream.alloc_zeros(head_chunk * rows * rows)?,
-            pos_embed_img: stream.alloc_zeros(max_patches * hidden)?,
-            positions: stream.alloc_zeros(2 * rows)?,
-            merged_mid: stream.alloc_zeros(max_tokens * merged)?,
-            out_f16: stream.alloc_zeros(max_tokens * proj)?,
-            out_f32: stream.alloc_zeros(max_tokens * proj)?,
+            patches_in: Cuda::alloc_zeros(&stream, max_patches * patch_len)?,
+            embedded: Cuda::alloc_zeros(&stream, rows * hidden)?,
+            x: Cuda::alloc_zeros(&stream, rows * hidden)?,
+            normed: Cuda::alloc_zeros(&stream, rows * hidden)?,
+            qkv: Cuda::alloc_zeros(&stream, rows * 3 * hidden)?,
+            attn: Cuda::alloc_zeros(&stream, rows * hidden)?,
+            ffn: Cuda::alloc_zeros(&stream, rows * ffn)?,
+            scores: Cuda::alloc_zeros(&stream, head_chunk * rows * rows)?,
+            pos_embed_img: Cuda::alloc_zeros(&stream, max_patches * hidden)?,
+            positions: Cuda::alloc_zeros(&stream, 2 * rows)?,
+            merged_mid: Cuda::alloc_zeros(&stream, max_tokens * merged)?,
+            out_f16: Cuda::alloc_zeros(&stream, max_tokens * proj)?,
+            out_f32: Cuda::alloc_zeros(&stream, max_tokens * proj)?,
             stage_f16: Vec::with_capacity(max_patches * patch_len.max(hidden)),
             stage_pos: Vec::with_capacity(2 * rows),
             kernels,
@@ -288,10 +290,7 @@ impl InklingVisionForward {
                 *to = f16::from_f32(*v);
             }
         }
-        stream.memcpy_htod(
-            &self.stage_f16,
-            &mut self.patches_in.slice_mut(..patches * patch_len),
-        )?;
+        Cuda::copy_from_host(stream, &self.stage_f16, &mut self.patches_in, 0)?;
         let pos = resized_position_embedding(
             &self.pos_embed_host,
             hidden,
@@ -307,10 +306,7 @@ impl InklingVisionForward {
                 *to = f16::from_f32(*v);
             }
         }
-        stream.memcpy_htod(
-            &self.stage_f16,
-            &mut self.pos_embed_img.slice_mut(..patches * hidden),
-        )?;
+        Cuda::copy_from_host(stream, &self.stage_f16, &mut self.pos_embed_img, 0)?;
         self.stage_pos.clear();
         self.stage_pos.resize(2 * rows, 0);
         for raster in 0..patches {
@@ -318,7 +314,7 @@ impl InklingVisionForward {
             self.stage_pos[2 * at] = (raster as u32 % gw) as i32 + 1;
             self.stage_pos[2 * at + 1] = (raster as u32 / gw) as i32 + 1;
         }
-        stream.memcpy_htod(&self.stage_pos, &mut self.positions.slice_mut(..2 * rows))?;
+        Cuda::copy_from_host(stream, &self.stage_pos, &mut self.positions, 0)?;
 
         // Patch embedding (no bias) plus position embedding; the class row.
         self.kernels.proj(
@@ -337,9 +333,12 @@ impl InklingVisionForward {
             &self.pos_embed_img,
             patches * hidden,
         )?;
-        stream.memcpy_htod(
+        assert_eq!(self.class_row.len(), (rows - patches) * hidden);
+        Cuda::copy_from_host(
+            stream,
             &self.class_row,
-            &mut self.embedded.slice_mut(patches * hidden..rows * hidden),
+            &mut self.embedded,
+            patches * hidden,
         )?;
         // The residual stream starts from the pre-norm's output.
         self.kernels.layer_norm(
@@ -488,7 +487,7 @@ impl InklingVisionForward {
         )?;
         self.kernels
             .to_f32(stream, &self.out_f16, &mut self.out_f32, tokens * proj)?;
-        stream.synchronize()?;
+        Cuda::synchronize(stream)?;
         Ok(&self.out_f32)
     }
 
@@ -501,7 +500,9 @@ impl InklingVisionForward {
         let len = tokens * self.cfg.projection_dim as usize;
         let stream = Arc::clone(&self.stream);
         let out = self.encode(image)?;
-        Ok(stream.clone_dtoh(&out.slice(..len))?)
+        let mut host = vec![0.0f32; len];
+        Cuda::copy_to_host(&stream, out, 0, &mut host)?;
+        Ok(host)
     }
 }
 

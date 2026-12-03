@@ -39,6 +39,8 @@
 //! SKIPS — reporting that it skipped — without a driver, a supported device,
 //! or the dense model file.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -170,7 +172,7 @@ fn device_and_model() -> Option<(Arc<CudaContext>, GgufFile)> {
         println!("SKIPPED: no CUDA driver");
         return None;
     }
-    let ctx = match CudaContext::new(0) {
+    let ctx = match Cuda::open(0) {
         Ok(c) => c,
         Err(e) => {
             println!("SKIPPED: no usable CUDA device ({e})");
@@ -249,7 +251,7 @@ fn the_dense_block_matches_the_cpu_reference_on_both_gemm_paths() {
     let config = ModelConfig::qwen3_8_27b();
     let schema = WeightSchema::new(&config);
     let directory = schema.resolve(&file).expect("dense schema resolves");
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let eps = MoeBlock::eps_from(&config, &file);
     let hidden = config.hidden_size as usize;
     let intermediate = config.ffn.intermediate() as usize;
@@ -318,13 +320,13 @@ fn the_dense_block_matches_the_cpu_reference_on_both_gemm_paths() {
 
         let mut flat: Vec<f32> = rows[..live_tokens].concat();
         flat.resize(max_tokens * hidden, 0.0);
-        let d_residual = stream.clone_htod(&flat).expect("upload");
+        let d_residual = Cuda::upload(&stream, &flat).expect("upload");
         // Filled with a sentinel rather than zeros: a kernel that wrote a
         // row it should not have would otherwise be invisible against the
         // zeros the reference would also produce there.
         let sentinel = vec![-7.5f32; max_tokens * hidden];
-        let mut d_ffn = stream.clone_htod(&sentinel).expect("alloc");
-        let mut d_l_out = stream.clone_htod(&sentinel).expect("alloc");
+        let mut d_ffn = Cuda::upload(&stream, &sentinel).expect("alloc");
+        let mut d_l_out = Cuda::upload(&stream, &sentinel).expect("alloc");
 
         block
             .forward(
@@ -336,9 +338,9 @@ fn the_dense_block_matches_the_cpu_reference_on_both_gemm_paths() {
                 &mut d_l_out,
             )
             .expect("dense ffn forward");
-        let got_ffn = stream.clone_dtoh(&d_ffn).expect("ffn back");
-        let got_l_out = stream.clone_dtoh(&d_l_out).expect("l_out back");
-        stream.synchronize().expect("sync");
+        let got_ffn = Cuda::download(&stream, &d_ffn).expect("ffn back");
+        let got_l_out = Cuda::download(&stream, &d_l_out).expect("l_out back");
+        Cuda::synchronize(&stream).expect("sync");
 
         let live = live_tokens * hidden;
         let ref_ffn = &ref_ffn[..live];

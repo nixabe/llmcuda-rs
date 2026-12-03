@@ -99,14 +99,11 @@
 //! 4. `gdn_chunk_state_update` — the chunk-end state, a separate launch
 //!    because it is parallel over one more axis than the solve.
 
+use crate::backend::Cuda;
+use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
 use std::sync::Arc;
 
-use cudarc::driver::{
-    CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr, DriverError, LaunchConfig,
-    PushKernelArg,
-};
-
-use super::compile;
+use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError};
 
 /// The epsilon inside the L2 normalization — added to the sum of squares,
 /// as flash-linear-attention's `l2norm` has it.
@@ -1438,19 +1435,20 @@ impl GdnChunkedKernels {
             });
         }
 
-        let ptx = compile(GDN_CHUNKED_SRC, "gdn_chunked").map_err(GdnChunkedError::Compile)?;
-        let module = ctx.load_module(ptx)?;
-        let rust = ctx.load_module(cudarc::nvrtc::Ptx::from_src(super::RUST_KERNELS_PTX))?;
+        let ptx =
+            Cuda::compile(ctx, GDN_CHUNKED_SRC, "gdn_chunked").map_err(GdnChunkedError::Compile)?;
+        let module = Cuda::load(ctx, &ptx)?;
+        let rust = super::load_rust_kernels(ctx)?;
         Ok(Self {
-            normalize: rust.load_function("gdn_chunk_normalize_qk")?,
-            gram: module.load_function("gdn_chunk_gram")?,
-            inter: module.load_function("gdn_chunk_inter")?,
-            solve: module.load_function("gdn_chunk_solve_and_apply")?,
-            state_update: module.load_function("gdn_chunk_state_update")?,
-            scan: module.load_function("gdn_scan_prefill")?,
-            scan_fold: module.load_function("gdn_scan_prefill_fold")?,
-            scan_decay: rust.load_function("gdn_scan_decay")?,
-            prelude: module.load_function("gdn_scan_prelude")?,
+            normalize: Cuda::kernel(&rust, "gdn_chunk_normalize_qk")?,
+            gram: Cuda::kernel(&module, "gdn_chunk_gram")?,
+            inter: Cuda::kernel(&module, "gdn_chunk_inter")?,
+            solve: Cuda::kernel(&module, "gdn_chunk_solve_and_apply")?,
+            state_update: Cuda::kernel(&module, "gdn_chunk_state_update")?,
+            scan: Cuda::kernel(&module, "gdn_scan_prefill")?,
+            scan_fold: Cuda::kernel(&module, "gdn_scan_prefill_fold")?,
+            scan_decay: Cuda::kernel(&rust, "gdn_scan_decay")?,
+            prelude: Cuda::kernel(&module, "gdn_scan_prelude")?,
             fold: true,
             head_dim,
             value_heads,
@@ -1500,15 +1498,15 @@ impl GdnChunkedKernels {
         let gram = self.qk_heads * self.chunk_len * self.chunk_len;
         let inter = self.value_heads * self.chunk_len * self.head_dim;
         Ok(GdnChunkedScratch {
-            q_norm: stream.alloc_zeros::<f32>(qk)?,
-            k_norm: stream.alloc_zeros::<f32>(qk)?,
-            kk: stream.alloc_zeros::<f32>(gram)?,
-            kq: stream.alloc_zeros::<f32>(gram)?,
-            sik: stream.alloc_zeros::<f32>(inter)?,
-            oint: stream.alloc_zeros::<f32>(inter)?,
-            uprime: stream.alloc_zeros::<f32>(inter)?,
-            lambda_last: stream.alloc_zeros::<f32>(self.value_heads)?,
-            decay: stream.alloc_zeros::<f32>(max_seq_len * self.value_heads)?,
+            q_norm: Cuda::alloc_zeros::<f32>(stream, qk)?,
+            k_norm: Cuda::alloc_zeros::<f32>(stream, qk)?,
+            kk: Cuda::alloc_zeros::<f32>(stream, gram)?,
+            kq: Cuda::alloc_zeros::<f32>(stream, gram)?,
+            sik: Cuda::alloc_zeros::<f32>(stream, inter)?,
+            oint: Cuda::alloc_zeros::<f32>(stream, inter)?,
+            uprime: Cuda::alloc_zeros::<f32>(stream, inter)?,
+            lambda_last: Cuda::alloc_zeros::<f32>(stream, self.value_heads)?,
+            decay: Cuda::alloc_zeros::<f32>(stream, max_seq_len * self.value_heads)?,
             max_seq_len,
         })
     }
@@ -1528,7 +1526,7 @@ impl GdnChunkedKernels {
     ) -> Result<(), GdnChunkedError> {
         // One float per warp, which is all `block_reduce_sum` stores.
         let reduce_shared = (self.head_dim.div_ceil(32) * size_of::<f32>()) as u32;
-        let norm_cfg = LaunchConfig {
+        let norm_cfg = LaunchDims {
             grid_dim: ((seq_len * self.qk_heads) as u32, 1, 1),
             block_dim: (self.head_dim as u32, 1, 1),
             shared_mem_bytes: reduce_shared,
@@ -1536,7 +1534,7 @@ impl GdnChunkedKernels {
         let head_dim = self.head_dim as i32;
         let eps = L2_EPS;
         let scale = self.output_scale();
-        let mut builder = stream.launch_builder(&self.normalize);
+        let mut builder = Cuda::launch(stream, &self.normalize);
         builder
             .arg(q)
             .arg(k)
@@ -1570,7 +1568,7 @@ impl GdnChunkedKernels {
         out: &mut CudaSlice<f32>,
         seq_len: usize,
     ) -> Result<(), GdnChunkedError> {
-        let (ptr, _sync) = state.device_ptr(stream);
+        let ptr = Cuda::address(state, stream).raw();
         // SAFETY: `ptr` is `state`'s own base address, held mutably for the
         // duration of this call; the batch of one touches nothing else.
         unsafe {
@@ -1645,7 +1643,7 @@ impl GdnChunkedKernels {
         self.normalize_sequence(stream, scratch, q, k, total)?;
         if self.fold {
             let n = (total * self.value_heads) as i64;
-            let decay_cfg = LaunchConfig {
+            let decay_cfg = LaunchDims {
                 grid_dim: (
                     (total * self.value_heads).div_ceil(256).min(4096) as u32,
                     1,
@@ -1654,7 +1652,7 @@ impl GdnChunkedKernels {
                 block_dim: (256, 1, 1),
                 shared_mem_bytes: 0,
             };
-            let mut builder = stream.launch_builder(&self.scan_decay);
+            let mut builder = Cuda::launch(stream, &self.scan_decay);
             builder.arg(log_decay).arg(&mut scratch.decay).arg(&n);
             // SAFETY: a grid-stride loop over `n = total * value_heads`
             // elements; `log_decay` holds that many by this function's
@@ -1694,7 +1692,7 @@ impl GdnChunkedKernels {
 
         let mut slots = [states[0]; MAX_BATCH];
         slots[..n].copy_from_slice(states);
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: (
                 self.value_heads as u32,
                 (self.head_dim as u32).div_ceil(SCAN_WARPS * SCAN_COLS),
@@ -1704,11 +1702,14 @@ impl GdnChunkedKernels {
             shared_mem_bytes: 0,
         };
         let seq_i32 = seq_len as i32;
-        let mut builder = stream.launch_builder(if self.fold {
-            &self.scan_fold
-        } else {
-            &self.scan
-        });
+        let mut builder = Cuda::launch(
+            stream,
+            if self.fold {
+                &self.scan_fold
+            } else {
+                &self.scan
+            },
+        );
         for slot in &slots {
             builder.arg(slot);
         }
@@ -1814,7 +1815,7 @@ impl GdnChunkedKernels {
 
         let mut slots = [conv_caches[0]; MAX_BATCH];
         slots[..n].copy_from_slice(conv_caches);
-        let cfg = LaunchConfig {
+        let cfg = LaunchDims {
             grid_dim: (
                 self.value_heads as u32,
                 (n * seq_len.div_ceil(PRELUDE_TT)) as u32,
@@ -1831,7 +1832,7 @@ impl GdnChunkedKernels {
         let conv_kernel_i32 = conv_kernel as i32;
         let eps = L2_EPS;
         let scale = self.output_scale();
-        let mut builder = stream.launch_builder(&self.prelude);
+        let mut builder = Cuda::launch(stream, &self.prelude);
         builder.arg(x).arg(conv_weight);
         for slot in &slots {
             builder.arg(slot);
@@ -1925,12 +1926,12 @@ impl GdnChunkedKernels {
             let chunk_start = start as i32;
             let c_i32 = c as i32;
 
-            let gram_cfg = LaunchConfig {
+            let gram_cfg = LaunchDims {
                 grid_dim: (c as u32, self.qk_heads as u32, 1),
                 block_dim: (c as u32, 1, 1),
                 shared_mem_bytes: staged_shared,
             };
-            let mut builder = stream.launch_builder(&self.gram);
+            let mut builder = Cuda::launch(stream, &self.gram);
             builder
                 .arg(&scratch.q_norm)
                 .arg(&scratch.k_norm)
@@ -1947,12 +1948,12 @@ impl GdnChunkedKernels {
             // Shared memory holds the two staged head vectors.
             unsafe { builder.launch(gram_cfg) }?;
 
-            let inter_cfg = LaunchConfig {
+            let inter_cfg = LaunchDims {
                 grid_dim: ((c as u32).div_ceil(INTER_TT), self.value_heads as u32, 1),
                 block_dim: (self.head_dim as u32, 1, 1),
                 shared_mem_bytes: inter_shared,
             };
-            let mut builder = stream.launch_builder(&self.inter);
+            let mut builder = Cuda::launch(stream, &self.inter);
             builder
                 .arg(&*state)
                 .arg(&scratch.q_norm)
@@ -1970,7 +1971,7 @@ impl GdnChunkedKernels {
             // `value_heads * chunk_len * head_dim`.
             unsafe { builder.launch(inter_cfg) }?;
 
-            let solve_cfg = LaunchConfig {
+            let solve_cfg = LaunchDims {
                 grid_dim: (
                     self.value_heads as u32,
                     (self.head_dim as u32).div_ceil(SOLVE_VB),
@@ -1979,7 +1980,7 @@ impl GdnChunkedKernels {
                 block_dim: (SOLVE_VB * SOLVE_TT, 1, 1),
                 shared_mem_bytes: shared_bytes_for_solve(c) as u32,
             };
-            let mut builder = stream.launch_builder(&self.solve);
+            let mut builder = Cuda::launch(stream, &self.solve);
             builder
                 .arg(&mut scratch.uprime)
                 .arg(&mut scratch.lambda_last)
@@ -2007,7 +2008,7 @@ impl GdnChunkedKernels {
             // `c >= 1` inside the loop so `gcum[c - 1]` is in range.
             unsafe { builder.launch(solve_cfg) }?;
 
-            let update_cfg = LaunchConfig {
+            let update_cfg = LaunchDims {
                 grid_dim: (
                     self.value_heads as u32,
                     (self.head_dim as u32).div_ceil(STATE_VB),
@@ -2016,7 +2017,7 @@ impl GdnChunkedKernels {
                 block_dim: (STATE_VLANES * STATE_JLANES, 1, 1),
                 shared_mem_bytes: (c * STATE_VB as usize * size_of::<f32>()) as u32,
             };
-            let mut builder = stream.launch_builder(&self.state_update);
+            let mut builder = Cuda::launch(stream, &self.state_update);
             builder
                 .arg(&mut *state)
                 .arg(&scratch.uprime)

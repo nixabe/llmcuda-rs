@@ -26,6 +26,8 @@
 //! SKIPS — reporting that it skipped — without a driver or a supported device.
 //! It needs no model file and no golden capture.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, CudaStream};
@@ -41,7 +43,7 @@ fn device() -> Option<Arc<CudaContext>> {
         println!("SKIPPED: no CUDA driver present");
         return None;
     }
-    let ctx = match CudaContext::new(0) {
+    let ctx = match Cuda::open(0) {
         Ok(c) => c,
         Err(e) => {
             println!("SKIPPED: could not create a context on device 0: {e}");
@@ -76,15 +78,15 @@ fn run_case(stream: &Arc<CudaStream>, kernels: &MmaKernels, m: usize, n: usize, 
     let a = fill(m * k, 0x51ED_1234 ^ (m as u64) << 8 ^ k as u64);
     let b = fill(n * k, 0xBEEF_0007 ^ (n as u64) << 8 ^ k as u64);
 
-    let d_a = stream.clone_htod(a.as_slice()).expect("upload a");
-    let d_b = stream.clone_htod(b.as_slice()).expect("upload b");
-    let mut d_d = stream.alloc_zeros::<i32>(m * n).expect("alloc d");
+    let d_a = Cuda::upload(stream, a.as_slice()).expect("upload a");
+    let d_b = Cuda::upload(stream, b.as_slice()).expect("upload b");
+    let mut d_d = Cuda::alloc_zeros::<i32>(stream, m * n).expect("alloc d");
 
     kernels
         .gemm(stream, &d_a, &d_b, &mut d_d, m, n, k)
         .expect("the MMA launch is accepted");
-    let got = stream.clone_dtoh(&d_d).expect("read back");
-    stream.synchronize().expect("sync");
+    let got = Cuda::download(stream, &d_d).expect("read back");
+    Cuda::synchronize(stream).expect("sync");
 
     let want = int8_gemm(&a, &b, m, n, k);
 
@@ -109,7 +111,7 @@ fn integer_tensor_cores_reproduce_the_exact_reference_on_sm_75() {
     let Some(ctx) = device() else {
         return;
     };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
 
     // Module load is where ptxas runs. `m16n8k16` compiles under NVRTC at
     // compute_75 and fails here, so a successful build is the reachability
@@ -142,12 +144,12 @@ fn a_contraction_that_is_not_a_whole_number_of_steps_is_rejected() {
     let Some(ctx) = device() else {
         return;
     };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let kernels = MmaKernels::new(&ctx).expect("kernels compile");
 
-    let d_a = stream.clone_htod([0i8; 8 * 24].as_slice()).expect("a");
-    let d_b = stream.clone_htod([0i8; 8 * 24].as_slice()).expect("b");
-    let mut d_d = stream.alloc_zeros::<i32>(64).expect("d");
+    let d_a = Cuda::upload(&stream, [0i8; 8 * 24].as_slice()).expect("a");
+    let d_b = Cuda::upload(&stream, [0i8; 8 * 24].as_slice()).expect("b");
+    let mut d_d = Cuda::alloc_zeros::<i32>(&stream, 64).expect("d");
 
     // 24 is not a multiple of 16. Truncating to 16 would produce a plausible
     // wrong product and padding would need a masked tail load, so it is an
@@ -200,7 +202,7 @@ fn the_int8_projection_agrees_with_the_fp32_reference_it_replaces() {
     let Some(ctx) = device() else {
         return;
     };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let kernels = MmaKernels::new(&ctx).expect("kernels compile");
 
     println!(
@@ -240,11 +242,11 @@ fn the_int8_projection_agrees_with_the_fp32_reference_it_replaces() {
             }
         }
 
-        let d_w = stream.clone_htod(w.as_slice()).expect("w");
-        let d_x = stream.clone_htod(x.as_slice()).expect("x");
-        let mut d_q = stream.alloc_zeros::<i8>(tokens * k).expect("q");
-        let mut d_s = stream.alloc_zeros::<f32>(tokens * k / 32).expect("s");
-        let mut d_o = stream.alloc_zeros::<f32>(tokens * n_rows).expect("o");
+        let d_w = Cuda::upload(&stream, w.as_slice()).expect("w");
+        let d_x = Cuda::upload(&stream, x.as_slice()).expect("x");
+        let mut d_q = Cuda::alloc_zeros::<i8>(&stream, tokens * k).expect("q");
+        let mut d_s = Cuda::alloc_zeros::<f32>(&stream, tokens * k / 32).expect("s");
+        let mut d_o = Cuda::alloc_zeros::<f32>(&stream, tokens * n_rows).expect("o");
 
         kernels
             .quantize_rows(&stream, &d_x, &mut d_q, &mut d_s, tokens, k)
@@ -252,8 +254,8 @@ fn the_int8_projection_agrees_with_the_fp32_reference_it_replaces() {
         kernels
             .q8_0_proj(&stream, &d_w, &d_q, &d_s, &mut d_o, k, n_rows, tokens)
             .expect("project");
-        let got = stream.clone_dtoh(&d_o).expect("read back");
-        stream.synchronize().expect("sync");
+        let got = Cuda::download(&stream, &d_o).expect("read back");
+        Cuda::synchronize(&stream).expect("sync");
 
         // The split-layout kernel must agree with the in-place one *exactly*:
         // it is the same arithmetic over the same numbers, only rearranged in
@@ -266,16 +268,16 @@ fn the_int8_projection_agrees_with_the_fp32_reference_it_replaces() {
             ws.push(half::f16::from_le_bytes([blk[0], blk[1]]).to_f32());
             wq.extend(blk[2..34].iter().map(|&b| b as i8));
         }
-        let d_wq = stream.clone_htod(wq.as_slice()).expect("wq");
-        let d_ws = stream.clone_htod(ws.as_slice()).expect("ws");
-        let mut d_o2 = stream.alloc_zeros::<f32>(tokens * n_rows).expect("o2");
+        let d_wq = Cuda::upload(&stream, wq.as_slice()).expect("wq");
+        let d_ws = Cuda::upload(&stream, ws.as_slice()).expect("ws");
+        let mut d_o2 = Cuda::alloc_zeros::<f32>(&stream, tokens * n_rows).expect("o2");
         kernels
             .q8_0_proj_split(
                 &stream, &d_wq, &d_ws, &d_q, &d_s, &mut d_o2, k, n_rows, tokens,
             )
             .expect("split project");
-        let got_split = stream.clone_dtoh(&d_o2).expect("read back split");
-        stream.synchronize().expect("sync");
+        let got_split = Cuda::download(&stream, &d_o2).expect("read back split");
+        Cuda::synchronize(&stream).expect("sync");
         let scale = peak_of(&got).max(1e-6);
         let split_diff = got
             .iter()

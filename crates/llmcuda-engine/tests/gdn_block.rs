@@ -71,6 +71,8 @@
 
 #![allow(clippy::too_many_arguments)]
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -202,7 +204,7 @@ fn setup() -> Option<Fixture> {
         println!("SKIPPED: no CUDA driver present");
         return None;
     }
-    let ctx = match CudaContext::new(0) {
+    let ctx = match Cuda::open(0) {
         Ok(c) => c,
         Err(e) => {
             println!("SKIPPED: could not create a context on device 0: {e}");
@@ -227,7 +229,7 @@ fn setup() -> Option<Fixture> {
     let config = ModelConfig::qwen3_6_35b_a3b();
     let geometry = GdnGeometry::from_gguf(&config, &file, g.n_tokens())
         .expect("the file must carry qwen35moe.attention.layer_norm_rms_epsilon");
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
 
     println!(
         "device 0: {}, golden {} records / {} tokens, rms_eps {:e}",
@@ -260,13 +262,13 @@ fn directory<'a>(file: &'a GgufFile, config: &ModelConfig) -> Directory<'a> {
 // ---------------------------------------------------------------------------
 
 fn dtoh(stream: &Arc<CudaStream>, buf: &CudaSlice<f32>) -> Vec<f32> {
-    let out = stream.clone_dtoh(buf).expect("device read back");
-    stream.synchronize().expect("sync");
+    let out = Cuda::download(stream, buf).expect("device read back");
+    Cuda::synchronize(stream).expect("sync");
     out
 }
 
 fn htod(stream: &Arc<CudaStream>, values: &[f32]) -> CudaSlice<f32> {
-    stream.clone_htod(values).expect("upload")
+    Cuda::upload(stream, values).expect("upload")
 }
 
 /// One row of a GGUF matrix, dequantized on the host.
@@ -468,7 +470,7 @@ fn mix_recurrently(
         let d_v = htod(stream, &v[t * wide..(t + 1) * wide]);
         let d_g = htod(stream, &log_decay[t * heads..(t + 1) * heads]);
         let d_b = htod(stream, &beta[t * heads..(t + 1) * heads]);
-        let mut d_out = stream.alloc_zeros::<f32>(wide).expect("mixer out");
+        let mut d_out = Cuda::alloc_zeros::<f32>(stream, wide).expect("mixer out");
         let mixer = block
             .mix(
                 stream, &mut state, &d_q, &d_k, &d_v, &d_g, &d_b, &mut d_out, 1,
@@ -598,10 +600,8 @@ fn the_projection_gap_is_llama_cpps_activation_quantization() {
     let attn_norm = fx.golden.f32(&format!("attn_norm-{layer}")).to_vec();
     let d_norm = htod(&fx.stream, &attn_norm);
 
-    let mut d_qkv = fx
-        .stream
-        .alloc_zeros::<f32>(tokens * geo.conv_dim())
-        .expect("qkv buffer");
+    let mut d_qkv =
+        Cuda::alloc_zeros::<f32>(&fx.stream, tokens * geo.conv_dim()).expect("qkv buffer");
     block
         .project(
             &fx.stream,
@@ -655,10 +655,7 @@ fn the_projection_gap_is_llama_cpps_activation_quantization() {
     // therefore costs more there.
     let final_output = fx.golden.f32(&format!("final_output-{layer}")).to_vec();
     let d_final = htod(&fx.stream, &final_output);
-    let mut d_proj = fx
-        .stream
-        .alloc_zeros::<f32>(tokens * geo.hidden)
-        .expect("out buffer");
+    let mut d_proj = Cuda::alloc_zeros::<f32>(&fx.stream, tokens * geo.hidden).expect("out buffer");
     block
         .project(
             &fx.stream,
@@ -698,10 +695,8 @@ fn the_projection_gap_is_llama_cpps_activation_quantization() {
     // The control: a weight matrix llama.cpp does not route through its
     // integer path. It is f32 in this file — the dense `qwen35` sibling
     // stores the same tensor Q8_0, which is what `as_projection` is for.
-    let mut d_alpha = fx
-        .stream
-        .alloc_zeros::<f32>(tokens * geo.value_heads)
-        .expect("alpha buffer");
+    let mut d_alpha =
+        Cuda::alloc_zeros::<f32>(&fx.stream, tokens * geo.value_heads).expect("alpha buffer");
     block
         .project(
             &fx.stream,
@@ -777,9 +772,8 @@ fn each_step_matches_llama_cpp_when_fed_its_own_input() {
         // --- 1. attn_norm-N, from l_out-(N-1) --------------------------------
         let input = fx.golden.block_input(layer).f32_data.clone();
         let d_input = htod(&stream, &input);
-        let mut d_norm = stream
-            .alloc_zeros::<f32>(tokens * geo.hidden)
-            .expect("norm buffer");
+        let mut d_norm =
+            Cuda::alloc_zeros::<f32>(&stream, tokens * geo.hidden).expect("norm buffer");
         block
             .layer_ops()
             .rms_norm(
@@ -797,9 +791,7 @@ fn each_step_matches_llama_cpp_when_fed_its_own_input() {
 
         // --- 2. linear_attn_qkv_mixed-N and z-N, from attn_norm-N ------------
         let d_gold_norm = htod(&stream, gold("attn_norm"));
-        let mut d_qkv = stream
-            .alloc_zeros::<f32>(tokens * geo.conv_dim())
-            .expect("qkv");
+        let mut d_qkv = Cuda::alloc_zeros::<f32>(&stream, tokens * geo.conv_dim()).expect("qkv");
         block
             .project(
                 &stream,
@@ -818,9 +810,7 @@ fn each_step_matches_llama_cpp_when_fed_its_own_input() {
         );
         gate("linear_attn_qkv_mixed", &r, &ANCHORED_QUANTIZED_PROJECTION);
 
-        let mut d_z = stream
-            .alloc_zeros::<f32>(tokens * geo.value_dim())
-            .expect("z");
+        let mut d_z = Cuda::alloc_zeros::<f32>(&stream, tokens * geo.value_dim()).expect("z");
         block
             .project(
                 &stream,
@@ -837,9 +827,7 @@ fn each_step_matches_llama_cpp_when_fed_its_own_input() {
 
         // --- 3/4. conv_output_raw-N and conv_output_silu-N -------------------
         let d_gold_qkv = htod(&stream, gold("linear_attn_qkv_mixed"));
-        let mut d_conv = stream
-            .alloc_zeros::<f32>(tokens * geo.conv_dim())
-            .expect("conv");
+        let mut d_conv = Cuda::alloc_zeros::<f32>(&stream, tokens * geo.conv_dim()).expect("conv");
         block
             .layer_ops()
             .conv1d(
@@ -861,9 +849,7 @@ fn each_step_matches_llama_cpp_when_fed_its_own_input() {
         gate("conv_output_raw", &r, &ANCHORED_ELEMENTWISE);
 
         let d_gold_conv = htod(&stream, gold("conv_output_raw"));
-        let mut d_silu = stream
-            .alloc_zeros::<f32>(tokens * geo.conv_dim())
-            .expect("silu");
+        let mut d_silu = Cuda::alloc_zeros::<f32>(&stream, tokens * geo.conv_dim()).expect("silu");
         block
             .silu(&stream, &d_gold_conv, &mut d_silu, tokens * geo.conv_dim())
             .expect("silu");
@@ -878,9 +864,9 @@ fn each_step_matches_llama_cpp_when_fed_its_own_input() {
         let d_gold_silu = htod(&stream, gold("conv_output_silu"));
         let wide = tokens * geo.value_dim();
         let narrow = tokens * geo.key_dim();
-        let mut d_q = stream.alloc_zeros::<f32>(narrow).expect("q");
-        let mut d_k = stream.alloc_zeros::<f32>(narrow).expect("k");
-        let mut d_v = stream.alloc_zeros::<f32>(wide).expect("v");
+        let mut d_q = Cuda::alloc_zeros::<f32>(&stream, narrow).expect("q");
+        let mut d_k = Cuda::alloc_zeros::<f32>(&stream, narrow).expect("k");
+        let mut d_v = Cuda::alloc_zeros::<f32>(&stream, wide).expect("v");
         block
             .split_qkv(&stream, &d_gold_silu, &mut d_q, &mut d_k, &mut d_v, tokens)
             .expect("split");
@@ -912,12 +898,10 @@ fn each_step_matches_llama_cpp_when_fed_its_own_input() {
         }
 
         // --- 6. the gates ----------------------------------------------------
-        let mut d_alpha = stream
-            .alloc_zeros::<f32>(tokens * geo.value_heads)
-            .expect("alpha");
-        let mut d_beta_raw = stream
-            .alloc_zeros::<f32>(tokens * geo.value_heads)
-            .expect("beta");
+        let mut d_alpha =
+            Cuda::alloc_zeros::<f32>(&stream, tokens * geo.value_heads).expect("alpha");
+        let mut d_beta_raw =
+            Cuda::alloc_zeros::<f32>(&stream, tokens * geo.value_heads).expect("beta");
         block
             .project(
                 &stream,
@@ -948,9 +932,9 @@ fn each_step_matches_llama_cpp_when_fed_its_own_input() {
         let d_gold_alpha = htod(&stream, gold("alpha"));
         let d_gold_beta = htod(&stream, gold("beta"));
         let n_gates = tokens * geo.value_heads;
-        let mut d_softplus = stream.alloc_zeros::<f32>(n_gates).expect("softplus");
-        let mut d_decay = stream.alloc_zeros::<f32>(n_gates).expect("decay");
-        let mut d_beta = stream.alloc_zeros::<f32>(n_gates).expect("beta_sigmoid");
+        let mut d_softplus = Cuda::alloc_zeros::<f32>(&stream, n_gates).expect("softplus");
+        let mut d_decay = Cuda::alloc_zeros::<f32>(&stream, n_gates).expect("decay");
+        let mut d_beta = Cuda::alloc_zeros::<f32>(&stream, n_gates).expect("beta_sigmoid");
         block
             .gates(
                 &stream,
@@ -1001,7 +985,7 @@ fn each_step_matches_llama_cpp_when_fed_its_own_input() {
         );
 
         let d_core = htod(&stream, &core);
-        let mut d_core_norm = stream.alloc_zeros::<f32>(wide).expect("core_norm");
+        let mut d_core_norm = Cuda::alloc_zeros::<f32>(&stream, wide).expect("core_norm");
         block
             .layer_ops()
             .rms_norm(
@@ -1015,7 +999,7 @@ fn each_step_matches_llama_cpp_when_fed_its_own_input() {
             )
             .expect("ssm_norm");
         let d_gold_z = htod(&stream, gold("z"));
-        let mut d_final = stream.alloc_zeros::<f32>(wide).expect("final");
+        let mut d_final = Cuda::alloc_zeros::<f32>(&stream, wide).expect("final");
         block
             .layer_ops()
             .swiglu(&stream, &d_gold_z, &d_core_norm, &mut d_final, wide)
@@ -1029,7 +1013,7 @@ fn each_step_matches_llama_cpp_when_fed_its_own_input() {
 
         // --- 9/10. linear_attn_out-N and attn_residual-N ---------------------
         let d_gold_final = htod(&stream, gold("final_output"));
-        let mut d_out = stream.alloc_zeros::<f32>(tokens * geo.hidden).expect("out");
+        let mut d_out = Cuda::alloc_zeros::<f32>(&stream, tokens * geo.hidden).expect("out");
         block
             .project(
                 &stream,
@@ -1049,9 +1033,8 @@ fn each_step_matches_llama_cpp_when_fed_its_own_input() {
         gate("linear_attn_out", &r, &ANCHORED_QUANTIZED_PROJECTION);
 
         let d_gold_mix = htod(&stream, gold("linear_attn_out"));
-        let mut d_residual = stream
-            .alloc_zeros::<f32>(tokens * geo.hidden)
-            .expect("residual");
+        let mut d_residual =
+            Cuda::alloc_zeros::<f32>(&stream, tokens * geo.hidden).expect("residual");
         block
             .layer_ops()
             .add(
@@ -1121,7 +1104,7 @@ fn the_whole_block_matches_llama_cpp_token_by_token() {
 
         for t in 0..tokens {
             let d_token = htod(&stream, &input[t * geo.hidden..(t + 1) * geo.hidden]);
-            let mut d_out = stream.alloc_zeros::<f32>(geo.hidden).expect("out");
+            let mut d_out = Cuda::alloc_zeros::<f32>(&stream, geo.hidden).expect("out");
             let mixer = block
                 .forward(&stream, &weights, None, &mut state, &d_token, &mut d_out)
                 .expect("forward");
@@ -1280,7 +1263,7 @@ fn the_chunked_prefill_kernel_overflows_on_this_models_decay_rates() {
         // Prefill: 19 tokens in one chunked call.
         let mut chunked_state = block.state(&stream).expect("state");
         let d_input = htod(&stream, &input);
-        let mut d_chunked = stream.alloc_zeros::<f32>(tokens * geo.hidden).expect("out");
+        let mut d_chunked = Cuda::alloc_zeros::<f32>(&stream, tokens * geo.hidden).expect("out");
         let mixer = block
             .forward(
                 &stream,
@@ -1303,7 +1286,7 @@ fn the_chunked_prefill_kernel_overflows_on_this_models_decay_rates() {
         let mut recurrent = Vec::with_capacity(tokens * geo.hidden);
         for t in 0..tokens {
             let d_token = htod(&stream, &input[t * geo.hidden..(t + 1) * geo.hidden]);
-            let mut d_out = stream.alloc_zeros::<f32>(geo.hidden).expect("out");
+            let mut d_out = Cuda::alloc_zeros::<f32>(&stream, geo.hidden).expect("out");
             block
                 .forward(
                     &stream,

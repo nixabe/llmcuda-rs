@@ -35,11 +35,13 @@
 //! profiler API. Use `nsys -c cudaProfilerApi --capture-range-end=repeat`
 //! and `--cuda-graph-trace=node` to omit loading, prefill, and warmup.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use cudarc::driver::{CudaContext, Profiler};
+use cudarc::driver::Profiler;
 use tracing::{error, info, warn};
 
 use llmcuda_cuda::arena::memory_info;
@@ -138,7 +140,7 @@ fn main() -> ExitCode {
         error!("No CUDA driver reachable on this host.");
         return ExitCode::FAILURE;
     }
-    let ctx = match CudaContext::new(0) {
+    let ctx = match Cuda::open(0) {
         Ok(c) => c,
         Err(e) => {
             error!("Could not create a context on device 0: {e}");
@@ -161,12 +163,7 @@ fn main() -> ExitCode {
 
     // A stream of its own: the single-stream baseline captures a step, and
     // `cuStreamBeginCapture` rejects the legacy default stream.
-    let stream = ctx.new_stream().expect("create stream");
-    // SAFETY: as `bench_decode` — this process has exactly one stream, so
-    // there is no cross-stream ordering for cudarc's per-slice event tracking
-    // to manage, and capture and tracking cannot both be on. Must run before
-    // the first allocation.
-    unsafe { ctx.disable_event_tracking() };
+    let stream = Cuda::new_stream(&ctx).expect("create stream");
     let file = GgufFile::open(&path).expect("valid GGUF v3");
     let config = ModelConfig::from_gguf(&file).expect("a supported architecture");
     let (free_at_start, total) = memory_info(&ctx).expect("memory info");
@@ -244,7 +241,7 @@ fn main() -> ExitCode {
                 .run(&stream, &mut state, piece, |_, _| {})
                 .expect("prefill runs");
         }
-        stream.synchronize().expect("sync");
+        Cuda::synchronize(&stream).expect("sync");
         let mut next = prefill.sample_argmax(&stream).expect("prefill argmax");
 
         let graph = step
@@ -324,7 +321,7 @@ fn main() -> ExitCode {
                     .run(&stream, &mut state, piece, |_, _| {})
                     .expect("prefill runs");
             }
-            stream.synchronize().expect("sync");
+            Cuda::synchronize(&stream).expect("sync");
             next.push(prefill.sample_argmax(&stream).expect("prefill argmax"));
             states.push(state);
         }

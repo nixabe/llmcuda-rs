@@ -39,10 +39,11 @@
 //! context 12..28 — MoE and GDN's per-token kernels dominate there), and its
 //! share only grows large at depth. See docs/BENCHMARKS.md.
 
+use llmcuda_backend::{Backend, EventKind};
+use llmcuda_cuda::Cuda;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use cudarc::driver::{CudaContext, sys::CUevent_flags};
 use tracing::{error, info};
 
 use llmcuda_cuda::device::{DeviceInfo, driver_available};
@@ -99,7 +100,7 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let ctx = CudaContext::new(0)?;
+    let ctx = Cuda::open(0)?;
     let info = DeviceInfo::from_context(0, &ctx)?;
     info!(
         "device 0: {} ({} SMs, {:.0} GB/s peak)",
@@ -109,14 +110,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let concurrent = concurrent_queries();
-    if concurrent > 1 {
-        // SAFETY: this benchmark owns the context and explicitly synchronizes
-        // every stream before reusing or dropping any allocation.
-        unsafe { ctx.disable_event_tracking() };
-    }
-    let mut streams = vec![ctx.default_stream()];
+    let mut streams = vec![Cuda::default_stream(&ctx)];
     for _ in 1..concurrent {
-        streams.push(ctx.new_stream()?);
+        streams.push(Cuda::new_stream(&ctx)?);
     }
     let stream = Arc::clone(&streams[0]);
     let kernels = AttentionKernels::new(&ctx, Q_HEADS, KV_HEADS, HEAD_DIM)?;
@@ -158,19 +154,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .collect();
 
     let shared_cache = std::env::var_os("LLMCUDA_ATTN_SEPARATE_CACHE").is_none();
-    let mut qs = vec![stream.clone_htod(q_host.as_slice())?];
-    let mut ks = vec![stream.clone_htod(kv_host.as_slice())?];
-    let mut vs = vec![stream.clone_htod(kv_host.as_slice())?];
+    let mut qs = vec![Cuda::upload(&stream, q_host.as_slice())?];
+    let mut ks = vec![Cuda::upload(&stream, kv_host.as_slice())?];
+    let mut vs = vec![Cuda::upload(&stream, kv_host.as_slice())?];
     for stream in streams.iter().skip(1) {
-        qs.push(stream.clone_htod(q_host.as_slice())?);
+        qs.push(Cuda::upload(stream, q_host.as_slice())?);
         if !shared_cache {
-            ks.push(stream.clone_htod(kv_host.as_slice())?);
-            vs.push(stream.clone_htod(kv_host.as_slice())?);
+            ks.push(Cuda::upload(stream, kv_host.as_slice())?);
+            vs.push(Cuda::upload(stream, kv_host.as_slice())?);
         }
     }
     let mut outs = streams
         .iter()
-        .map(|stream| stream.alloc_zeros::<f32>(chunk * Q_HEADS * HEAD_DIM))
+        .map(|stream| Cuda::alloc_zeros::<f32>(stream, chunk * Q_HEADS * HEAD_DIM))
         .collect::<Result<Vec<_>, _>>()?;
     drop(q_host);
     drop(kv_host);
@@ -184,7 +180,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     for &depth in &DEPTHS {
         let positions = streams
             .iter()
-            .map(|stream| stream.clone_htod([depth as i32].as_slice()))
+            .map(|stream| Cuda::upload(stream, [depth as i32].as_slice()))
             .collect::<Result<Vec<_>, _>>()?;
 
         for _ in 0..WARMUP {
@@ -211,19 +207,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         for stream in &streams {
-            stream.synchronize()?;
+            Cuda::synchronize(stream)?;
         }
 
         // Time the GPU span, joining concurrent streams before the stop event.
         // This is their combined elapsed time, not the sum of stream times.
-        let start = ctx.new_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
-        let stop = ctx.new_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
+        let start = Cuda::new_event(&ctx, EventKind::Timing)?;
+        let stop = Cuda::new_event(&ctx, EventKind::Timing)?;
         let joins = (1..streams.len())
-            .map(|_| ctx.new_event(Some(CUevent_flags::CU_EVENT_DISABLE_TIMING)))
+            .map(|_| Cuda::new_event(&ctx, EventKind::Marker))
             .collect::<Result<Vec<_>, _>>()?;
-        start.record(&streams[0])?;
+        Cuda::record_event(&start, &streams[0])?;
         for stream in &streams[1..] {
-            stream.wait(&start)?;
+            Cuda::wait_event(stream, &start)?;
         }
         for _ in 0..REPS {
             for (index, (((stream, dec), out), position)) in streams
@@ -249,12 +245,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         for (stream, join) in streams[1..].iter().zip(&joins) {
-            join.record(stream)?;
-            streams[0].wait(join)?;
+            Cuda::record_event(join, stream)?;
+            Cuda::wait_event(&streams[0], join)?;
         }
-        stop.record(&streams[0])?;
-        stop.synchronize()?;
-        let ms = f64::from(start.elapsed_ms(&stop)?) / REPS as f64;
+        Cuda::record_event(&stop, &streams[0])?;
+        Cuda::synchronize_event(&stop)?;
+        let ms = f64::from(Cuda::elapsed_ms(&start, &stop)?) / REPS as f64;
 
         let (issued, minimum) = traffic(&kernels, depth, chunk);
         let issued = issued * concurrent;

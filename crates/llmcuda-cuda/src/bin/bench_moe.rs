@@ -31,10 +31,12 @@
 //! not depend on the bit patterns; correctness is gated by
 //! `crates/llmcuda-engine/tests/moe_differential.rs` against the real file.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cudarc::driver::{CudaContext, CudaStream};
+use cudarc::driver::CudaStream;
 use llmcuda_cuda::kernels::moe::{ExpertQuant, MoeBuffers, MoeGeometry, MoeKernels, QuantTensor};
 use tracing::{info, warn};
 
@@ -118,13 +120,13 @@ fn timed<F: FnMut()>(stream: &Arc<CudaStream>, budget: Duration, mut f: F) -> Du
     // One warm-up outside the measurement: the first launch of a freshly
     // loaded module pays JIT and page-in costs that no steady-state step does.
     f();
-    stream.synchronize().expect("warm-up sync");
+    Cuda::synchronize(stream).expect("warm-up sync");
 
     let mut iters = 0u32;
     let start = Instant::now();
     loop {
         f();
-        stream.synchronize().expect("sync");
+        Cuda::synchronize(stream).expect("sync");
         iters += 1;
         if start.elapsed() >= budget || iters >= 200 {
             break;
@@ -140,14 +142,14 @@ fn ms(d: Duration) -> f64 {
 fn main() {
     let args = llmcuda_log::init_from_args();
 
-    let ctx = match CudaContext::new(0) {
+    let ctx = match Cuda::open(0) {
         Ok(c) => c,
         Err(e) => {
             warn!("SKIPPED: no context on device 0: {e}");
             return;
         }
     };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
 
     let probe = MoeGeometry::qwen3_6(BLOCK_SIZE, 1);
     let stack = probe.stack_elements();
@@ -172,12 +174,12 @@ fn main() {
     };
     let (d_gate, d_up) = match gate_up_quant {
         ExpertQuant::Q6K => (
-            stream.clone_htod(&q6_k_stack(stack, 1)).expect("gate"),
-            stream.clone_htod(&q6_k_stack(stack, 2)).expect("up"),
+            Cuda::upload(&stream, &q6_k_stack(stack, 1)).expect("gate"),
+            Cuda::upload(&stream, &q6_k_stack(stack, 2)).expect("up"),
         ),
         ExpertQuant::Q8_0 => (
-            stream.clone_htod(&q8_0_stack(stack, 1)).expect("gate"),
-            stream.clone_htod(&q8_0_stack(stack, 2)).expect("up"),
+            Cuda::upload(&stream, &q8_0_stack(stack, 1)).expect("gate"),
+            Cuda::upload(&stream, &q8_0_stack(stack, 2)).expect("up"),
         ),
         // This bench exists to compare the two *shipped* expert formats' tuned
         // kernels against each other. The community formats have no tuned
@@ -186,15 +188,11 @@ fn main() {
         // kernel with a staged one and say nothing about either.
         other => unreachable!("LLMCUDA_MOE_QUANT does not accept {other:?}"),
     };
-    let d_down = stream.clone_htod(&q8_0_stack(stack, 3)).expect("down");
-    let d_sgate = stream
-        .clone_htod(&q6_k_stack(one_expert, 4))
-        .expect("sgate");
-    let d_sup = stream.clone_htod(&q6_k_stack(one_expert, 5)).expect("sup");
-    let d_sdown = stream
-        .clone_htod(&q8_0_stack(one_expert, 6))
-        .expect("sdown");
-    stream.synchronize().expect("sync");
+    let d_down = Cuda::upload(&stream, &q8_0_stack(stack, 3)).expect("down");
+    let d_sgate = Cuda::upload(&stream, &q6_k_stack(one_expert, 4)).expect("sgate");
+    let d_sup = Cuda::upload(&stream, &q6_k_stack(one_expert, 5)).expect("sup");
+    let d_sdown = Cuda::upload(&stream, &q8_0_stack(one_expert, 6)).expect("sdown");
+    Cuda::synchronize(&stream).expect("sync");
     let routed_bytes = d_gate.len() + d_up.len() + d_down.len();
     info!(
         "  {:.1} MiB routed + {:.1} MiB shared in {:.2?}\n",
@@ -252,11 +250,9 @@ fn main() {
             .map(|_| rng.unit() * 8.0)
             .collect();
         let hidden: Vec<f32> = (0..g.max_tokens * g.hidden).map(|_| rng.unit()).collect();
-        let d_logits = stream.clone_htod(&logits).expect("logits");
-        let d_hidden = stream.clone_htod(&hidden).expect("hidden");
-        let mut d_out = stream
-            .alloc_zeros::<f32>(g.max_tokens * g.hidden)
-            .expect("out");
+        let d_logits = Cuda::upload(&stream, &logits).expect("logits");
+        let d_hidden = Cuda::upload(&stream, &hidden).expect("hidden");
+        let mut d_out = Cuda::alloc_zeros::<f32>(&stream, g.max_tokens * g.hidden).expect("out");
 
         kernels
             .set_valid_tokens(&stream, &mut buffers, tokens)
@@ -267,7 +263,7 @@ fn main() {
         kernels
             .build_dispatch(&stream, &mut buffers)
             .expect("dispatch");
-        stream.synchronize().expect("sync");
+        Cuda::synchronize(&stream).expect("sync");
 
         let active = distinct_experts(&stream, &buffers, tokens * g.experts_per_token);
         let budget = Duration::from_millis(400);
@@ -335,8 +331,8 @@ fn main() {
 
 /// How many distinct experts this batch routes to, from the device tables.
 fn distinct_experts(stream: &Arc<CudaStream>, buffers: &MoeBuffers, pairs: usize) -> usize {
-    let ids: Vec<i32> = stream.clone_dtoh(buffers.topk_ids()).expect("ids back");
-    stream.synchronize().expect("sync");
+    let ids: Vec<i32> = Cuda::download(stream, buffers.topk_ids()).expect("ids back");
+    Cuda::synchronize(stream).expect("sync");
     let mut seen = [false; 4096];
     let mut n = 0;
     for &e in &ids[..pairs] {

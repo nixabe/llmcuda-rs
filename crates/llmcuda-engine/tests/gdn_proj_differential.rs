@@ -28,6 +28,8 @@
 //! SKIPS -- reporting that it skipped -- without a driver, a supported
 //! device, or the model file, exactly as `gdn_block.rs` does.
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -59,7 +61,7 @@ fn setup() -> Option<(Arc<CudaContext>, GgufFile, ModelConfig)> {
         println!("SKIPPED: no CUDA driver present");
         return None;
     }
-    let ctx = match CudaContext::new(0) {
+    let ctx = match Cuda::open(0) {
         Ok(c) => c,
         Err(e) => {
             println!("SKIPPED: could not create a context on device 0: {e}");
@@ -85,8 +87,8 @@ fn setup() -> Option<(Arc<CudaContext>, GgufFile, ModelConfig)> {
 }
 
 fn dtoh(stream: &Arc<CudaStream>, buf: &CudaSlice<f32>) -> Vec<f32> {
-    let v = stream.clone_dtoh(buf).expect("device read-back");
-    stream.synchronize().expect("sync");
+    let v = Cuda::download(stream, buf).expect("device read-back");
+    Cuda::synchronize(stream).expect("sync");
     v
 }
 
@@ -105,7 +107,7 @@ fn untiled_and_tiled_standard_layout_already_agree() {
     let Some((ctx, file, config)) = setup() else {
         return;
     };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let schema = WeightSchema::new(&config);
     let directory = schema.resolve(&file).expect("schema resolves");
     let geometry = GdnGeometry::from_config(&config, 8, 1e-6);
@@ -120,8 +122,8 @@ fn untiled_and_tiled_standard_layout_already_agree() {
     let row1 = rng.vec_f32(hidden, -1.0, 1.0);
 
     // Alone: `tokens == 1`, the untiled `gdn_proj_q8_0`.
-    let x_alone = stream.clone_htod(&row0).expect("upload x");
-    let mut out_alone = stream.alloc_zeros::<f32>(conv_dim).expect("out allocates");
+    let x_alone = Cuda::upload(&stream, &row0).expect("upload x");
+    let mut out_alone = Cuda::alloc_zeros::<f32>(&stream, conv_dim).expect("out allocates");
     block
         .project(
             &stream,
@@ -141,10 +143,8 @@ fn untiled_and_tiled_standard_layout_already_agree() {
     // twice could hide it.
     let mut paired = row0.clone();
     paired.extend_from_slice(&row1);
-    let x_paired = stream.clone_htod(&paired).expect("upload x");
-    let mut out_paired = stream
-        .alloc_zeros::<f32>(2 * conv_dim)
-        .expect("out allocates");
+    let x_paired = Cuda::upload(&stream, &paired).expect("upload x");
+    let mut out_paired = Cuda::alloc_zeros::<f32>(&stream, 2 * conv_dim).expect("out allocates");
     block
         .project(
             &stream,
@@ -183,7 +183,7 @@ fn split_layout_gemv_disagrees_with_the_standard_layout() {
     let Some((ctx, file, config)) = setup() else {
         return;
     };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let schema = WeightSchema::new(&config);
     let directory = schema.resolve(&file).expect("schema resolves");
     let geometry = GdnGeometry::from_config(&config, 8, 1e-6);
@@ -197,9 +197,9 @@ fn split_layout_gemv_disagrees_with_the_standard_layout() {
     let mut rng = Xorshift64Star::new(0x_5EED_9D02);
     let row0 = rng.vec_f32(hidden, -1.0, 1.0);
 
-    let x = stream.clone_htod(&row0).expect("upload x");
+    let x = Cuda::upload(&stream, &row0).expect("upload x");
 
-    let mut out_standard = stream.alloc_zeros::<f32>(conv_dim).expect("out allocates");
+    let mut out_standard = Cuda::alloc_zeros::<f32>(&stream, conv_dim).expect("out allocates");
     block
         .project(
             &stream,
@@ -214,7 +214,7 @@ fn split_layout_gemv_disagrees_with_the_standard_layout() {
     let via_standard = dtoh(&stream, &out_standard);
 
     let (qkv_q, qkv_s) = int8.qkv();
-    let mut out_split = stream.alloc_zeros::<f32>(conv_dim).expect("out allocates");
+    let mut out_split = Cuda::alloc_zeros::<f32>(&stream, conv_dim).expect("out allocates");
     block
         .project_split_gemv(&stream, qkv_q, qkv_s, &x, &mut out_split, hidden, conv_dim)
         .expect("split-layout gemv runs");
@@ -248,7 +248,7 @@ fn split_layout_tiled_agrees_with_the_gemv() {
     let Some((ctx, file, config)) = setup() else {
         return;
     };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let schema = WeightSchema::new(&config);
     let directory = schema.resolve(&file).expect("schema resolves");
     let geometry = GdnGeometry::from_config(&config, 8, 1e-6);
@@ -265,8 +265,8 @@ fn split_layout_tiled_agrees_with_the_gemv() {
     let row1 = rng.vec_f32(hidden, -1.0, 1.0);
     let row2 = rng.vec_f32(hidden, -1.0, 1.0);
 
-    let x_alone = stream.clone_htod(&row0).expect("upload x");
-    let mut out_alone = stream.alloc_zeros::<f32>(conv_dim).expect("out allocates");
+    let x_alone = Cuda::upload(&stream, &row0).expect("upload x");
+    let mut out_alone = Cuda::alloc_zeros::<f32>(&stream, conv_dim).expect("out allocates");
     block
         .project_split_gemv(
             &stream,
@@ -285,10 +285,8 @@ fn split_layout_tiled_agrees_with_the_gemv() {
     let mut paired = row0.clone();
     paired.extend_from_slice(&row1);
     paired.extend_from_slice(&row2);
-    let x_paired = stream.clone_htod(&paired).expect("upload x");
-    let mut out_paired = stream
-        .alloc_zeros::<f32>(3 * conv_dim)
-        .expect("out allocates");
+    let x_paired = Cuda::upload(&stream, &paired).expect("upload x");
+    let mut out_paired = Cuda::alloc_zeros::<f32>(&stream, 3 * conv_dim).expect("out allocates");
     block
         .project_split_tiled(
             &stream,
@@ -332,7 +330,7 @@ fn split_layout_pair_agrees_with_the_two_single_launches() {
     let Some((ctx, file, config)) = setup() else {
         return;
     };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let schema = WeightSchema::new(&config);
     let directory = schema.resolve(&file).expect("schema resolves");
     let geometry = GdnGeometry::from_config(&config, 32, 1e-6);
@@ -350,14 +348,12 @@ fn split_layout_pair_agrees_with_the_two_single_launches() {
 
     for tokens in [1usize, 2, 3, 4, 5, 8, 9, 17] {
         let rows = rng.vec_f32(tokens * hidden, -1.0, 1.0);
-        let x = stream.clone_htod(&rows).expect("upload x");
+        let x = Cuda::upload(&stream, &rows).expect("upload x");
 
-        let mut qkv_single = stream
-            .alloc_zeros::<f32>(tokens * conv_dim)
-            .expect("out allocates");
-        let mut z_single = stream
-            .alloc_zeros::<f32>(tokens * value_dim)
-            .expect("out allocates");
+        let mut qkv_single =
+            Cuda::alloc_zeros::<f32>(&stream, tokens * conv_dim).expect("out allocates");
+        let mut z_single =
+            Cuda::alloc_zeros::<f32>(&stream, tokens * value_dim).expect("out allocates");
         if tokens == 1 {
             block
                 .project_split_gemv(&stream, qkv_q, qkv_s, &x, &mut qkv_single, hidden, conv_dim)
@@ -400,12 +396,10 @@ fn split_layout_pair_agrees_with_the_two_single_launches() {
                 .expect("split tiled runs");
         }
 
-        let mut qkv_pair = stream
-            .alloc_zeros::<f32>(tokens * conv_dim)
-            .expect("out allocates");
-        let mut z_pair = stream
-            .alloc_zeros::<f32>(tokens * value_dim)
-            .expect("out allocates");
+        let mut qkv_pair =
+            Cuda::alloc_zeros::<f32>(&stream, tokens * conv_dim).expect("out allocates");
+        let mut z_pair =
+            Cuda::alloc_zeros::<f32>(&stream, tokens * value_dim).expect("out allocates");
         block
             .project_split_pair(
                 &stream,

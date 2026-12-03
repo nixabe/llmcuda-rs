@@ -93,11 +93,22 @@ llmcuda-backend ──> llmcuda-cuda ──────────────�
 | `llmcuda-log` | `tracing` setup, `--log-level` parsing, output format | Every other crate |
 
 `llmcuda-backend` states what the engine asks of a device without naming the
-driver that answers, and `llmcuda-cuda`'s `backend::Cuda` implements it with
-the handle types the kernel sets already use. The kernel sets and the engine
-still call the driver wrapper directly; the contract is checked by
+driver that answers, and `llmcuda-cuda`'s `backend::Cuda` implements it. The
+kernel sets and the engine reach the device through it: allocation, copies,
+kernel load and launch, events, graph capture and the library GEMM are calls
+on `Cuda`, and `Cuda`'s handles are the driver wrapper's own types, so the
+types those calls pass around are unchanged. The contract is checked by
 `llmcuda_backend::conformance`, which `llmcuda-cuda` runs on the device in
 `tests/backend_conformance.rs`.
+
+Four things still talk to the driver directly, each because it is about the
+driver rather than through it: the toolchain spike (`llmcuda-cuda::spike`),
+which exists to test the wrapper; the low-VRAM weight slab in
+`llmcuda_engine::weights`, which is host memory mapped into the device's
+address space; `block::k2`'s unpooled staging allocation, which is there to
+step around the driver's memory pool; and the vision tower's batched cuBLASLt
+calls, whose batching and separate bias operand the contract's GEMM does not
+describe. `llmcuda-trt` is TensorRT and is outside the contract altogether.
 
 `llmcuda-log` sits outside the dependency chain above: it is a leaf that anything
 may depend on and that depends on nothing in the workspace.

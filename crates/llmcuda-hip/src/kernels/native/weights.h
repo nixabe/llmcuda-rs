@@ -46,6 +46,32 @@ __device__ __forceinline__ unsigned hg_q2x4(unsigned b) {
   return ((x | 0x80808080u) - 0x01010101u) ^ 0x80808080u;
 }
 
+// One byte of Q2_0 to the binary16 of its four values, each a code less
+// one: -1, 0, 1 or 2.
+struct hg_q2_table {
+  unsigned long long v[256];
+};
+constexpr hg_q2_table hg_q2_make() {
+  // -1, 0, 1, 2 as binary16.
+  const unsigned long long unit[4] = {0xBC00ull, 0x0000ull, 0x3C00ull, 0x4000ull};
+  hg_q2_table t{};
+  for (int b = 0; b < 256; ++b) {
+    unsigned long long e = 0;
+    for (int i = 0; i < 4; ++i) e |= unit[(b >> (2 * i)) & 3] << (16 * i);
+    t.v[b] = e;
+  }
+  return t;
+}
+static const hg_q2_table hg_q2_unit = hg_q2_make();
+
+// Eight consecutive Q2_0 weights, two bytes of codes, times their scale.
+__device__ __forceinline__ wm_v8h hg_q2x8(unsigned two_bytes, _Float16 d) {
+  unsigned long long u[2];
+  u[0] = hg_q2_unit.v[two_bytes & 0xFFu];
+  u[1] = hg_q2_unit.v[(two_bytes >> 8) & 0xFFu];
+  return __builtin_bit_cast(wm_v8h, u) * d;
+}
+
 __device__ __forceinline__ wm_v8i8 hg_i8x8(unsigned lo, unsigned hi) {
   const unsigned long long both = (unsigned long long)lo | ((unsigned long long)hi << 32);
   return __builtin_bit_cast(wm_v8i8, both);
@@ -160,92 +186,149 @@ __device__ __forceinline__ wm_v8h hg_nv4_positions(
   return v * __builtin_bit_cast(_Float16, (unsigned short)hg_ue4m3(tb[512 + rec * 2 + at.hb]));
 }
 
-// Thirty-two consecutive elements of row `n` of a tile-major low-bit stack,
-// from element `k` (a multiple of 32), as four operands of eight: what a
-// lane of the decode GEMM contracts of one 64-element chunk.
+// Thirty-two consecutive elements of row `n`, from element `k` (a multiple
+// of 32): what a lane of the decode GEMM contracts of one 64-element chunk,
+// in three steps so that a caller can take each step for several chunks
+// before the next.
 //
-// The same values as four calls of `hg_weights` (of `hg_nv4_positions` for
-// NVFP4, which is walked in byte order), with nothing conditional between
-// the loads: a wave waits for a load when it first uses the value, so
-// loads issued together overlap their latencies and loads issued a step at
-// a time do not. For the low-bit formats the 32 elements are two
-// sub-blocks whose records are adjacent in the tile, so each of the
-// format's fields is one load for both.
+// A wave waits for a load where it first uses the value, so loads issued
+// together overlap their latencies; and what a wave has in flight is what
+// it streams. A wave with one chunk of a two-bit format in flight has 288
+// bytes of it, and a card full of such waves streams a fraction of what it
+// can (bench_inkling_dg: 200 GB/s of Q2_0 where Q8_0, 1,056 bytes a chunk,
+// read 560).
+//
+//   hg_fetch32   issues the loads of the stored bytes, and nothing else.
+//                For the low-bit formats the 32 elements are two sub-blocks
+//                whose records are adjacent in the tile, so each of the
+//                format's fields is one load for both.
+//   hg_gather32  issues the loads that depend on those: IQ2_S's codebook
+//                entries.
+//   hg_unpack32  is the arithmetic: four operands of eight, the same values
+//                as four calls of `hg_weights` (of `hg_nv4_positions` for
+//                NVFP4, which is walked in byte order).
+struct hg_raw32 {
+  unsigned long long q[8];  // the codes: 64 bytes of bf16, 32 of Q8_0, 16 otherwise
+  unsigned m;               // IQ2_S: four meta bytes. NVFP4: two pairs of scale bytes
+  unsigned short d;         // the binary16 scale of Q8_0, IQ2_S and Q2_0
+};
+
 template <int FMT>
-__device__ __forceinline__ void hg_weights32(
-    const unsigned char* w, const unsigned short* ws, int n, int k, int K, float wscale,
-    int partner, wm_v8h out[4]) {
+__device__ __forceinline__ void hg_fetch32(
+    const unsigned char* w, const unsigned short* ws, int n, int k, int K, hg_tile_row at,
+    hg_raw32& r) {
   if (FMT == 0) {
-    // One Q8_0 block: 32 codes and their scale.
-    wm_v8i8 q[4];
-    __builtin_memcpy(q, w + (long long)n * K + k, 32);
-    const unsigned scale = ws[(long long)n * (K >> 5) + (k >> 5)];
-    for (int s = 0; s < 4; ++s) out[s] = wm_scale_i8(q[s], scale);
+    __builtin_memcpy(r.q, w + (long long)n * K + k, 32);
+    r.d = ws[(long long)n * (K >> 5) + (k >> 5)];
     return;
   }
   if (FMT == 1) {
-    wm_v8u16 b[4];
-    __builtin_memcpy(b, w + ((long long)n * K + k) * 2, 64);
-    for (int s = 0; s < 4; ++s) {
-      const wm_v8u32 bits = __builtin_convertvector(b[s], wm_v8u32) << 16;
-      out[s] = __builtin_convertvector(__builtin_bit_cast(wm_v8f, bits) * wscale, wm_v8h);
-    }
+    __builtin_memcpy(r.q, w + ((long long)n * K + k) * 2, 64);
     return;
   }
-  const hg_tile_row at = hg_locate(n, partner);
   // The first of the two sub-blocks' records.
   const int rec = at.g * 4 + ((k >> 4) & 2);
   if (FMT == 3) {
     const unsigned char* sp = w + ((long long)at.tile * (K >> 8) + (k >> 8)) * 1312;
     const int cin = (k >> 6) & 3;
     // Two records of [row | partner], four bytes each.
-    unsigned v[4];
-    __builtin_memcpy(v, sp + cin * 256 + rec * 8, 16);
-    unsigned char m[4];
-    __builtin_memcpy(m, sp + 1024 + cin * 64 + rec * 2, 4);
-    unsigned short d;
-    __builtin_memcpy(&d, sp + 1280 + (at.g * 2 + at.hb) * 2, 2);
-    const float scale = __llmcuda_h2f(d) * 0.125f;
+    __builtin_memcpy(r.q, sp + cin * 256 + rec * 8, 16);
+    __builtin_memcpy(&r.m, sp + 1024 + cin * 64 + rec * 2, 4);
+    __builtin_memcpy(&r.d, sp + 1280 + (at.g * 2 + at.hb) * 2, 2);
+    return;
+  }
+  if (FMT == 4) {
+    const unsigned char* tb = w + ((long long)at.tile * (K >> 6) + (k >> 6)) * 288;
+    __builtin_memcpy(r.q, tb + rec * 8, 16);
+    __builtin_memcpy(&r.d, tb + 256 + (at.g * 2 + at.hb) * 2, 2);
+    return;
+  }
+  // NVFP4: a sub-block's record is sixteen bytes, [row | partner], and its
+  // scale bytes two, the same way.
+  const unsigned char* tb = w + ((long long)at.tile * (K >> 6) + (k >> 6)) * 576;
+  __builtin_memcpy(&r.q[0], tb + rec * 16 + at.hb * 8, 8);
+  __builtin_memcpy(&r.q[1], tb + (rec + 1) * 16 + at.hb * 8, 8);
+  __builtin_memcpy(&r.m, tb + 512 + rec * 2, 4);
+}
+
+// This row's half of record `sb` of a fetched pair, for IQ2_S and Q2_0.
+__device__ __forceinline__ unsigned hg_record(const hg_raw32& r, int sb, int hb) {
+  return (unsigned)(r.q[sb] >> (32 * hb));
+}
+
+// IQ2_S: the codebook index of half `half` of a record.
+__device__ __forceinline__ unsigned hg_iq2s_index(unsigned vv, unsigned meta, int half) {
+  return half == 0 ? (vv & 0xFFu) | ((meta & 0x30u) << 4)
+                   : ((vv >> 8) & 0xFFu) | ((meta & 0xC0u) << 2);
+}
+
+template <int FMT>
+__device__ __forceinline__ void hg_gather32(
+    const unsigned short* ws, const hg_raw32& r, hg_tile_row at, unsigned long long g[4]) {
+  if (FMT != 3) return;
+  for (int sb = 0; sb < 2; ++sb) {
+    const unsigned vv = hg_record(r, sb, at.hb);
+    const unsigned meta = (r.m >> (8 * (sb * 2 + at.hb))) & 0xFFu;
+    for (int half = 0; half < 2; ++half) {
+      // `ws` is the codebook: 1,024 entries of eight magnitude bytes.
+      __builtin_memcpy(&g[sb * 2 + half],
+                       (const unsigned char*)ws +
+                           (unsigned long long)hg_iq2s_index(vv, meta, half) * 8,
+                       8);
+    }
+  }
+}
+
+template <int FMT>
+__device__ __forceinline__ void hg_unpack32(
+    const hg_raw32& r, const unsigned long long g[4], float wscale, hg_tile_row at,
+    wm_v8h out[4]) {
+  if (FMT == 0) {
+    // One Q8_0 block: 32 codes and their scale.
+    for (int s = 0; s < 4; ++s) out[s] = wm_scale_i8(__builtin_bit_cast(wm_v8i8, r.q[s]), r.d);
+    return;
+  }
+  if (FMT == 1) {
+    for (int s = 0; s < 4; ++s) {
+      wm_v8u16 b;
+      __builtin_memcpy(&b, &r.q[2 * s], 16);
+      const wm_v8u32 bits = __builtin_convertvector(b, wm_v8u32) << 16;
+      out[s] = __builtin_convertvector(__builtin_bit_cast(wm_v8f, bits) * wscale, wm_v8h);
+    }
+    return;
+  }
+  if (FMT == 3) {
+    const float scale = __llmcuda_h2f(r.d) * 0.125f;
     for (int sb = 0; sb < 2; ++sb) {
-      const unsigned vv = v[sb * 2 + at.hb];
-      const unsigned meta = m[sb * 2 + at.hb];
+      const unsigned vv = hg_record(r, sb, at.hb);
+      const unsigned meta = (r.m >> (8 * (sb * 2 + at.hb))) & 0xFFu;
+      // d * (2 ls + 1) / 8 is exact in fp32; its binary16 is the first of
+      // the format's two roundings.
       const unsigned short step = __llmcuda_f2h(scale * (float)(2u * (meta & 15u) + 1u));
       for (int half = 0; half < 2; ++half) {
-        const unsigned index = half == 0 ? (vv & 0xFFu) | ((meta & 0x30u) << 4)
-                                         : ((vv >> 8) & 0xFFu) | ((meta & 0xC0u) << 2);
-        unsigned long long g;
-        __builtin_memcpy(&g, (const unsigned char*)ws + (unsigned long long)index * 8, 8);
+        const unsigned long long gg = g[sb * 2 + half];
         const unsigned signs = vv >> (16 + 8 * half);
-        const wm_v8i8 q = hg_i8x8(hg_neg4((unsigned)g, hg_signs4(signs)),
-                                  hg_neg4((unsigned)(g >> 32), hg_signs4(signs >> 4)));
+        const wm_v8i8 q = hg_i8x8(hg_neg4((unsigned)gg, hg_signs4(signs)),
+                                  hg_neg4((unsigned)(gg >> 32), hg_signs4(signs >> 4)));
         out[sb * 2 + half] = wm_scale_i8(q, step);
       }
     }
     return;
   }
   if (FMT == 4) {
-    const unsigned char* tb = w + ((long long)at.tile * (K >> 6) + (k >> 6)) * 288;
-    unsigned v[4];
-    __builtin_memcpy(v, tb + rec * 8, 16);
-    unsigned short d;
-    __builtin_memcpy(&d, tb + 256 + (at.g * 2 + at.hb) * 2, 2);
     for (int sb = 0; sb < 2; ++sb) {
-      const unsigned vv = v[sb * 2 + at.hb];
-      out[sb * 2] = wm_scale_i8(hg_i8x8(hg_q2x4(vv), hg_q2x4(vv >> 8)), d);
-      out[sb * 2 + 1] = wm_scale_i8(hg_i8x8(hg_q2x4(vv >> 16), hg_q2x4(vv >> 24)), d);
+      const unsigned vv = hg_record(r, sb, at.hb);
+      const _Float16 d = __builtin_bit_cast(_Float16, r.d);
+      out[sb * 2] = hg_q2x8(vv, d);
+      out[sb * 2 + 1] = hg_q2x8(vv >> 16, d);
     }
     return;
   }
   // NVFP4, in byte order: a sub-block's eight bytes are its sixteen
   // positions, low nibble first.
-  const unsigned char* tb = w + ((long long)at.tile * (K >> 6) + (k >> 6)) * 576;
-  unsigned short sc;
-  __builtin_memcpy(&sc, tb + 512 + rec * 2 + at.hb, 2);
   for (int sb = 0; sb < 2; ++sb) {
-    unsigned long long q;
-    __builtin_memcpy(&q, tb + (rec + sb) * 16 + at.hb * 8, 8);
-    // The two sub-blocks' scale bytes are two apart: [row, partner] each.
-    const unsigned scale_byte = sb == 0 ? (sc & 0xFFu) : tb[512 + (rec + 1) * 2 + at.hb];
+    const unsigned long long q = r.q[sb];
+    const unsigned scale_byte = (r.m >> (8 * (sb * 2 + at.hb))) & 0xFFu;
     const _Float16 scale = __builtin_bit_cast(_Float16, (unsigned short)hg_ue4m3(scale_byte));
     for (int half = 0; half < 2; ++half) {
       wm_v8h o;

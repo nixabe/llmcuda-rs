@@ -34,6 +34,32 @@
 // MODE 2, down: one pair a block row; the result is scaled by the pair's
 //   router weight and written fp32.
 
+// `N` consecutive 64-element chunks of one lane's row and column, from
+// chunk `ch`, added to `c`. A lane's 32 elements of a chunk are four
+// operands a side, and every load behind the `N` chunks' operands is
+// issued before the first is contracted: the group costs the wave one
+// wait, and the wave has the group's bytes in flight while it does.
+template <int FMT, int N>
+__device__ __forceinline__ wm_v8f dg_chunks(
+    const unsigned char* w, const unsigned short* ws, const unsigned short* xcol, int row,
+    int ch, int half, int K, float wscale, hg_tile_row at, wm_v8f c) {
+  hg_raw32 raw[N];
+  wm_v8h b[N][4];
+  for (int i = 0; i < N; ++i) {
+    const int k0 = (ch + i) * 64 + half * 32;
+    hg_fetch32<FMT>(w, ws, row, k0, K, at, raw[i]);
+    __builtin_memcpy(b[i], xcol + k0, 64);
+  }
+  unsigned long long g[N][4];
+  for (int i = 0; i < N; ++i) hg_gather32<FMT>(ws, raw[i], at, g[i]);
+  for (int i = 0; i < N; ++i) {
+    wm_v8h a[4];
+    hg_unpack32<FMT>(raw[i], g[i], wscale, at, a);
+    for (int s = 0; s < 4; ++s) c = wm_mma(a[s], b[i][s], c);
+  }
+  return c;
+}
+
 __device__ __forceinline__ float dg_situ(float gate, float up, float beta, float lb) {
   const float act = beta * tanhf(gate / beta) / (1.0f + expf(-gate));
   return act * (lb > 0.0f ? lb * tanhf(up / lb) : up);
@@ -85,15 +111,17 @@ __device__ __forceinline__ void dg_gemm(
   const int nw = blockDim.x >> 5;
   const int share = (chunks + nw - 1) / nw;
   const int ch0 = wave * share, ch1 = min(ch0 + share, chunks);
-  for (int ch = ch0; ch < ch1; ++ch) {
-    // This lane's 32 elements of the chunk, as four operands a side: every
-    // load behind them is issued before the first is contracted.
-    const int k0 = ch * 64 + half * 32;
-    wm_v8h a[4], b[4];
-    hg_weights32<FMT>(w, ws, row, k0, K, wscale, partner, a);
-    __builtin_memcpy(b, xcol + k0, 64);
-    for (int s = 0; s < 4; ++s) c = wm_mma(a[s], b[s], c);
+  const hg_tile_row at = hg_locate(row, partner);
+  // A wave takes its chunks several at a time where that pays: the two-bit
+  // formats, whose chunk is under 350 bytes. The others have a kilobyte a
+  // chunk in flight as it is, or (NVFP4) an unpack that fills the register
+  // file with one chunk's operands, and measured slower in groups.
+  int ch = ch0;
+  if (FMT >= 3) {
+    for (; ch + 5 <= ch1; ch += 5) c = dg_chunks<FMT, 5>(w, ws, xcol, row, ch, half, K, wscale, at, c);
+    for (; ch + 2 <= ch1; ch += 2) c = dg_chunks<FMT, 2>(w, ws, xcol, row, ch, half, K, wscale, at, c);
   }
+  for (; ch < ch1; ++ch) c = dg_chunks<FMT, 1>(w, ws, xcol, row, ch, half, K, wscale, at, c);
 
   // Partials, summed by the first wave in wave order.
   for (int e = 0; e < 8; ++e) part[wave][lane][e] = c[e];

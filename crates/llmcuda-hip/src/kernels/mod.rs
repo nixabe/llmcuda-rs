@@ -19,10 +19,12 @@
 //! — Gated DeltaNet, the MoE dispatch, the int8 GEMMs — are not here, and
 //! neither is the vision tower's.
 //!
-//! Two launchers are here for their types alone: [`attention`] and
-//! [`dspark`], which the engine's `inkling2_loop` drafter is written
-//! against. This backend has no kernels for either, so constructing one
-//! fails ([`NO_SOURCE`]) and the drafter cannot be enabled.
+//! The `inkling2_loop` drafter adds two more. [`dspark`] is its glue, whose
+//! CUDA source is plain dialect and compiles here unchanged
+//! ([`PORTABLE_SETS`]). [`attention`] is the generic attention launcher, of
+//! which this backend has the decode half only — rotary, the cache append
+//! and flash decoding, which is every call the drafter makes. Its prefill
+//! entry points load as handles whose launch fails (`dev::kernel`).
 
 use std::sync::Arc;
 
@@ -66,6 +68,7 @@ pub mod q8_repack;
 pub const RUST_KERNELS_SRC: &str = concat!(
     include_str!("../../../../device-kernels/src/common.rs"),
     include_str!("../../../../device-kernels/src/layer_ops.rs"),
+    include_str!("../../../../device-kernels/src/attention.rs"),
     include_str!("../../../../device-kernels/src/gemm.rs"),
     include_str!("../../../../device-kernels/src/inkling.rs"),
     include_str!("../../../../device-kernels/src/inkling_decode.rs"),
@@ -97,6 +100,7 @@ pub fn rust_kernel_source(name: &str) -> &'static str {
 const PORTED_SRC: &str = concat!(
     include_str!("ported/prelude.h"),
     include_str!("ported/layer_ops.h"),
+    include_str!("ported/attention.h"),
     include_str!("ported/gemm.h"),
     include_str!("ported/inkling.h"),
     include_str!("ported/inkling_decode.h"),
@@ -141,6 +145,15 @@ const DECODE_GEMM_SRC: &str = concat!(
     include_str!("native/decode_gemm.h"),
 );
 
+/// The decode half of the generic attention set: flash decoding with a
+/// wave a split.
+const ATTENTION_SRC: &str = include_str!("native/attention.h");
+
+/// Kernel sets whose CUDA source is written in the shared dialect alone —
+/// no inline PTX, no tensor-core instruction — and is compiled here as the
+/// launcher carries it.
+pub const PORTABLE_SETS: &[&str] = &["dspark"];
+
 /// What a launcher compiles when this backend has no kernels for its set.
 pub const NO_SOURCE: &str =
     "#error \"the HIP backend has no kernels for this kernel set: it is not ported\"\n";
@@ -151,6 +164,7 @@ pub const NO_SOURCE: &str =
 pub fn source_for(set: &str) -> Option<&'static str> {
     match set {
         "hgemm" => Some(HGEMM_SRC),
+        "attention" => Some(ATTENTION_SRC),
         "inkling attention" => Some(INKLING_ATTENTION_SRC),
         "inkling decode gemm" => Some(DECODE_GEMM_SRC),
         _ => None,

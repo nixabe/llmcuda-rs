@@ -26,3 +26,19 @@ pub use cudarc::driver::{
 pub fn source(_set: &'static str, cuda: &'static str) -> &'static str {
     cuda
 }
+
+/// An entry point of a module compiled from [`source`]: on this backend,
+/// [`Backend::kernel`] and nothing more, since the source a launcher
+/// carries has every entry the launcher names.
+///
+/// A launcher asks through here, rather than the backend, when its kernel
+/// set is one another backend may have only part of: there an entry the
+/// source lacks loads as a handle whose launch fails, so the launcher can
+/// be built for the paths that backend does have.
+#[inline(always)]
+pub fn kernel(
+    module: &std::sync::Arc<CudaModule>,
+    entry: &str,
+) -> Result<CudaFunction, DriverError> {
+    <Cuda as llmcuda_backend::Backend>::kernel(module, entry)
+}

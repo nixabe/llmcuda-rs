@@ -182,6 +182,10 @@ name = "attention_block"
 required-features = ["cuda"]
 
 [[test]]
+name = "attention_decode_differential"
+required-features = ["cuda"]
+
+[[test]]
 name = "attention_differential"
 required-features = ["cuda"]
 

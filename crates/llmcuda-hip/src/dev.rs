@@ -25,15 +25,38 @@ pub type CudaModule = crate::backend::HipModule;
 pub type CudaEvent = crate::backend::HipEvent;
 pub type DriverError = crate::backend::HipError;
 
-/// The kernel source a launcher compiles. A launcher carries CUDA C++ built
-/// on inline PTX and tensor-core instructions, which mean nothing here, so
-/// `cuda` is ignored and this backend's own source for `set` is returned.
+/// The kernel source a launcher compiles. Most launchers carry CUDA C++
+/// built on inline PTX and tensor-core instructions, which mean nothing
+/// here, so for those `cuda` is ignored and this backend's own source for
+/// `set` is returned. A set whose CUDA source is nothing but the shared
+/// dialect ([`crate::kernels::PORTABLE_SETS`]) compiles here as it is.
 ///
 /// For a set this backend has no kernels for, what is returned is a source
 /// that does not compile and says why. A launcher this crate compiles for
 /// its types but cannot serve then fails where it would have failed on a
 /// compiler error, with the reason in the compiler's text, and no launcher
 /// needs to know that a backend may lack it.
-pub fn source(set: &'static str, _cuda: &'static str) -> &'static str {
+pub fn source(set: &'static str, cuda: &'static str) -> &'static str {
+    if crate::kernels::PORTABLE_SETS.contains(&set) {
+        return cuda;
+    }
     crate::kernels::source_for(set).unwrap_or(crate::kernels::NO_SOURCE)
+}
+
+/// An entry point of a module compiled from [`source`], for a launcher
+/// whose kernel set this backend may have only part of.
+///
+/// An entry the module has is the backend's own handle for it. One it
+/// lacks is [`HipKernel::unported`](crate::backend::HipKernel::unported):
+/// the launcher is built, the paths this backend has kernels for run, and
+/// a launch of anything else fails with the entry's name instead of
+/// computing nothing.
+pub fn kernel(
+    module: &std::sync::Arc<CudaModule>,
+    entry: &str,
+) -> Result<CudaFunction, DriverError> {
+    match <Cuda as llmcuda_backend::Backend>::kernel(module, entry) {
+        Err(DriverError::NoEntryPoint { .. }) => Ok(CudaFunction::unported(module, entry)),
+        other => other,
+    }
 }

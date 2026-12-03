@@ -452,9 +452,35 @@ impl Drop for HipModule {
 /// One entry point of a loaded module.
 #[derive(Clone)]
 pub struct HipKernel {
+    /// Null for an entry the module does not have ([`HipKernel::unported`]).
     raw: sys::RawFunction,
     /// Keeps the module loaded.
     _module: Arc<HipModule>,
+    /// The entry's name, kept only for one the module does not have.
+    unported: Option<Arc<str>>,
+}
+
+impl HipKernel {
+    /// A handle for an entry point `module` does not have, whose launch
+    /// fails with [`HipError::NoEntryPoint`].
+    ///
+    /// For a kernel set this backend has in part: the shared launcher of
+    /// such a set loads every entry it may ever launch when it is built,
+    /// and the ones this backend has no kernel for must not stop it from
+    /// serving the ones it has. They fail when launched instead, by name.
+    /// [`crate::dev::kernel`] is what hands these out.
+    pub fn unported(module: &Arc<HipModule>, entry: &str) -> Self {
+        Self {
+            raw: core::ptr::null_mut(),
+            _module: module.clone(),
+            unported: Some(Arc::from(entry)),
+        }
+    }
+
+    /// Whether the module has this entry point.
+    pub fn is_ported(&self) -> bool {
+        self.unported.is_none()
+    }
 }
 
 // SAFETY: a function handle may be launched from any thread.
@@ -994,6 +1020,7 @@ impl Backend for Hip {
         Ok(HipKernel {
             raw,
             _module: module.clone(),
+            unported: None,
         })
     }
 
@@ -1002,6 +1029,9 @@ impl Backend for Hip {
         // into kernel by kernel; the runtime takes the attribute and, on AMD
         // devices, does nothing with it. Passed through so that a runtime
         // that starts to care is told.
+        if !kernel.is_ported() {
+            return Ok(());
+        }
         // SAFETY: the function handle is live.
         check("hipFuncSetAttribute", unsafe {
             (kernel._module.device.api.hipFuncSetAttribute)(
@@ -1135,6 +1165,12 @@ impl<'a> KernelLaunch<'a, Hip> for HipLaunch<'a> {
 
     #[inline(always)]
     unsafe fn launch(&mut self, dims: LaunchDims) -> Result<(), HipError> {
+        if let Some(entry) = &self.kernel.unported {
+            return Err(HipError::NoEntryPoint {
+                entry: entry.to_string(),
+                status: sys::HIP_ERROR_NOT_FOUND,
+            });
+        }
         let raw = self.stream.submit()?;
         let (grid, block) = (dims.grid_dim, dims.block_dim);
         // SAFETY: the caller's contract is this call's: one pointer for each

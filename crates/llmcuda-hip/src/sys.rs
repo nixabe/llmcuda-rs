@@ -29,6 +29,8 @@ pub type RawGraphExec = *mut c_void;
 pub const HIP_SUCCESS: HipStatus = 0;
 pub const HIP_ERROR_INVALID_VALUE: HipStatus = 1;
 pub const HIP_ERROR_INVALID_DEVICE: HipStatus = 101;
+/// `hipErrorNotFound`.
+pub const HIP_ERROR_NOT_FOUND: HipStatus = 500;
 
 /// `hipMemcpyKind`.
 pub const MEMCPY_HOST_TO_DEVICE: c_int = 1;

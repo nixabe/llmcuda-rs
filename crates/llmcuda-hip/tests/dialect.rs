@@ -243,3 +243,170 @@ extern "C" __global__ void shuffles(
         }
     }
 }
+
+/// A source and its inputs through one kernel of `(const T* in, U* out)`.
+fn run<T, U>(source: &str, entry: &str, input: &[T], outputs: usize, threads: u32) -> Option<Vec<U>>
+where
+    T: llmcuda_backend::Element,
+    U: llmcuda_backend::Element,
+{
+    let (device, stream) = open()?;
+    let k = kernel(&device, source, entry, entry);
+    let data = Hip::upload(&stream, input).expect("upload");
+    let mut out = Hip::alloc_zeros::<U>(&stream, outputs).expect("alloc");
+    let mut launch = Hip::launch(&stream, &k);
+    launch.buffer(&data);
+    launch.buffer_mut(&mut out);
+    // SAFETY: two parameters; each caller's kernel reads `input` and writes
+    // `outputs` elements, both of which the buffers hold.
+    unsafe {
+        launch.launch(LaunchDims {
+            grid_dim: (1, 1, 1),
+            block_dim: (threads, 1, 1),
+            shared_mem_bytes: 0,
+        })
+    }
+    .expect("launch");
+    drop(launch);
+    Some(Hip::download(&stream, &out).expect("download"))
+}
+
+/// A product is fused into a sum where a kernel says `fmaf` and nowhere
+/// else: the rule the engine's Rust kernels are built under, and what a
+/// kernel rendered from them depends on to agree with them to the bit.
+#[test]
+fn a_product_fuses_only_where_the_kernel_says_so() {
+    const SOURCE: &str = r#"
+extern "C" __global__ void fusing(const float* in, float* out) {
+    out[0] = in[0] * in[1] + in[2];
+    out[1] = fmaf(in[0], in[1], in[2]);
+    out[2] = __fmul_rn(in[0], in[1]) + in[2];
+    out[3] = in[2] + in[0] * in[1];
+}
+"#;
+    // (1 + 2^-12)^2 = 1 + 2^-11 + 2^-24, and the last term is half an ulp:
+    // the rounded product is 1 + 2^-11, so the unfused sum with its negation
+    // is zero and the fused one is the 2^-24 the rounding dropped.
+    let a = 1.0 + 2f32.powi(-12);
+    let c = -(1.0 + 2f32.powi(-11));
+    let Some(got) = run::<f32, f32>(SOURCE, "fusing", &[a, a, c], 4, 1) else {
+        return;
+    };
+    assert_eq!(got[0], 0.0, "a plain product and sum were fused");
+    assert_eq!(got[1], 2f32.powi(-24), "fmaf did not fuse");
+    assert_eq!(got[2], 0.0);
+    assert_eq!(got[3], 0.0, "a plain sum and product were fused");
+}
+
+/// The conversions and bit casts CUDA kernels reach by inline assembly or
+/// by name, against the host's.
+#[test]
+fn binary16_and_bit_casts_are_the_hosts() {
+    const SOURCE: &str = r#"
+extern "C" __global__ void casts(const float* in, unsigned int* out) {
+    unsigned int i = threadIdx.x;
+    float f = in[i];
+    unsigned int* o = out + 6u * i;
+    o[0] = __llmcuda_f2h(f);
+    o[1] = __float_as_uint(__llmcuda_h2f(__llmcuda_f2h(f)));
+    o[2] = __float_as_uint(f);
+    o[3] = __float_as_uint(roundf(f));
+    o[4] = __float_as_uint(rintf(f));
+    o[5] = (unsigned int)max(min((int)i, 3), 1) + (unsigned int)__float_as_int(__int_as_float(7));
+}
+"#;
+    // Ties, a value past binary16's range, one below its subnormals.
+    let input = [
+        0.0f32,
+        -0.0,
+        0.5,
+        1.5,
+        2.5,
+        -2.5,
+        1.0 + 2f32.powi(-11),
+        1.0 + 3.0 * 2f32.powi(-11),
+        65519.0,
+        65520.0,
+        1e-9,
+        3.3e-5,
+        -1234.567,
+        0.1,
+    ];
+    let n = input.len();
+    let Some(got) = run::<f32, u32>(SOURCE, "casts", &input, 6 * n, n as u32) else {
+        return;
+    };
+    for (i, &f) in input.iter().enumerate() {
+        let o = &got[6 * i..][..6];
+        let h = half::f16::from_f32(f);
+        assert_eq!(o[0], u32::from(h.to_bits()), "f2h({f})");
+        assert_eq!(o[1], h.to_f32().to_bits(), "h2f(f2h({f}))");
+        assert_eq!(o[2], f.to_bits());
+        assert_eq!(o[3], f.round().to_bits(), "roundf({f})");
+        assert_eq!(o[4], f.round_ties_even().to_bits(), "rintf({f})");
+        assert_eq!(o[5], (i as u32).clamp(1, 3) + 7);
+    }
+}
+
+/// Where the wave matrix multiply holds its operands. The kernels under
+/// `src/kernels/native` are written to this layout, which was measured, not
+/// read from a specification:
+///
+/// - `A[i][k]`: lane `i + 16 * (k / 8)`, element `k % 8`
+/// - `B[k][j]`: lane `j + 16 * (k / 8)`, element `k % 8`
+/// - `C[i][j]`: lane `j + 16 * (i / 8)`, element `i % 8`
+///
+/// A is two small integers a row and B a third a column, distinct enough
+/// that every entry of the product names the operands it came from.
+#[test]
+fn the_wave_matrix_multiply_holds_its_operands_where_the_kernels_expect() {
+    let Some((device, _)) = open() else {
+        return;
+    };
+    let info = llmcuda_hip::DeviceInfo::probe(&device).expect("device properties");
+    if info.warp_size != 32 {
+        println!(
+            "SKIPPED: the layout is the 32-lane wave's and this device has {}",
+            info.warp_size
+        );
+        return;
+    }
+    const SOURCE: &str = r#"
+typedef _Float16 v8h __attribute__((ext_vector_type(8)));
+typedef float v8f __attribute__((ext_vector_type(8)));
+extern "C" __global__ void wmma(const unsigned short* in, float* out) {
+    unsigned int t = threadIdx.x;
+    v8h a, b;
+    v8f c;
+    for (int e = 0; e < 8; ++e) {
+        a[e] = __builtin_bit_cast(_Float16, in[t * 8 + e]);
+        b[e] = __builtin_bit_cast(_Float16, in[256 + t * 8 + e]);
+        c[e] = 1.0f;
+    }
+    c = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+    for (int e = 0; e < 8; ++e) out[t * 8 + e] = c[e];
+}
+"#;
+    // Small integers: every product and sum is exact in binary16 and fp32.
+    let a = |i: usize, k: usize| ((i * 7 + k * 3) % 11) as f32 - 5.0;
+    let b = |k: usize, j: usize| ((k * 5 + j * 2) % 13) as f32 - 6.0;
+    let mut input = vec![0u16; 512];
+    for x in 0..16 {
+        for k in 0..16 {
+            let slot = (x + 16 * (k / 8)) * 8 + k % 8;
+            input[slot] = half::f16::from_f32(a(x, k)).to_bits();
+            input[256 + slot] = half::f16::from_f32(b(k, x)).to_bits();
+        }
+    }
+    let Some(got) = run::<u16, f32>(SOURCE, "wmma", &input, 256, 32) else {
+        return;
+    };
+    for i in 0..16 {
+        for j in 0..16 {
+            // The accumulator went in as ones.
+            let want = 1.0 + (0..16).map(|k| a(i, k) * b(k, j)).sum::<f32>();
+            let at = (j + 16 * (i / 8)) * 8 + i % 8;
+            assert_eq!(got[at], want, "C[{i}][{j}]");
+        }
+    }
+}

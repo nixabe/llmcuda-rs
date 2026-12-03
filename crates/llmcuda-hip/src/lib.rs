@@ -1,10 +1,16 @@
 //! HIP device access for the llmcuda-rs engine: AMD GPUs.
 //!
 //! This crate is `llmcuda-backend`'s contract answered by AMD's HIP runtime
-//! — [`Hip`] — and nothing above it. Like `llmcuda-cuda` it holds no model
-//! knowledge. Unlike `llmcuda-cuda` it holds no kernels yet either: the
-//! engine's kernel sets are written against the CUDA backend by name, and
-//! what it takes to run them here is in `docs/TOOLCHAIN.md`.
+//! — [`Hip`] — and the kernel sets that have been brought up on it
+//! ([`kernels`]). Like `llmcuda-cuda` it holds no model knowledge.
+//!
+//! It does not hold every kernel set `llmcuda-cuda` does. A launcher is
+//! shared between the two crates as source — this crate compiles
+//! `llmcuda-cuda`'s launcher files against its own types ([`dev`]) — and
+//! what each backend supplies is the code a launcher loads: here, C++
+//! renderings of the engine's Rust device kernels, and kernels written for
+//! the wave matrix multiply where the CUDA ones are written for tensor
+//! cores. Which sets are present is [`kernels`]' to say.
 //!
 //! ## What it needs at run time
 //!
@@ -24,7 +30,8 @@
 //! wave shuffles) come from [`comgr::RUNTIME_HEADER`], which carries what
 //! has been run on a device and is not the whole of what CUDA accepts:
 //! inline PTX and tensor-core intrinsics have no meaning here, and a kernel
-//! that uses them is not portable by recompiling.
+//! that uses them is not portable by recompiling. Kernels are compiled with
+//! implicit multiply-add fusion off, as the engine's Rust kernels are.
 //!
 //! ## What is not here
 //!

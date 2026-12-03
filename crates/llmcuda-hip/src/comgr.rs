@@ -32,7 +32,8 @@ const RUNTIME_HEADER_NAME: &str = "llmcuda_hip_runtime.h";
 /// repeat served from the cache.
 static INVOCATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// See [`INVOCATIONS`].
+/// How many times the compiler has actually been run: a compile served from
+/// the cache does not count.
 pub fn invocations() -> u64 {
     INVOCATIONS.load(std::sync::atomic::Ordering::Relaxed)
 }

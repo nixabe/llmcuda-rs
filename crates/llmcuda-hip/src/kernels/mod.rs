@@ -8,9 +8,16 @@
 //!   which the CUDA backend launches from precompiled PTX. Here they are
 //!   the C++ renderings under `ported/`, compiled for the device at load.
 //! - [`source_for`] answers for a launcher's own CUDA C++ source with this
-//!   backend's.
+//!   backend's, under `native/`. The CUDA sources are built on tensor-core
+//!   `mma` and inline PTX; these meet the same contracts — entry names,
+//!   argument lists, grids — on the wave matrix multiply (`native/wmma.h`).
 //!
-//! Only the sets the engine has been brought up on here are present.
+//! Only the sets the engine has been brought up on here are present: what
+//! `inkling2_loop` runs on. That is [`layer_ops`], the fp16 GEMM ([`hgemm`],
+//! without its vendor-library path), [`inkling`], the expert router
+//! ([`k2_route`]) and the Q8_0 split ([`q8_repack`]). The Qwen kernel sets
+//! — Gated DeltaNet, the MoE dispatch, the int8 GEMMs, its attention —
+//! are not here, and neither are the vision tower's or the drafter's.
 
 use std::sync::Arc;
 
@@ -18,8 +25,27 @@ use llmcuda_backend::Backend;
 
 use crate::backend::{Hip, HipDevice, HipError, HipModule};
 
+// Its documentation links to neighbours it has in the CUDA crate.
+#[allow(rustdoc::broken_intra_doc_links)]
+#[path = "../../../llmcuda-cuda/src/kernels/hgemm.rs"]
+pub mod hgemm;
+mod hgemm_library;
+// Its documentation links to neighbours it has in the CUDA crate.
+#[allow(rustdoc::broken_intra_doc_links)]
+#[path = "../../../llmcuda-cuda/src/kernels/inkling.rs"]
+pub mod inkling;
+// Its documentation links to neighbours it has in the CUDA crate.
+#[allow(rustdoc::broken_intra_doc_links)]
+#[path = "../../../llmcuda-cuda/src/kernels/k2_route.rs"]
+pub mod k2_route;
+// Its documentation links to neighbours it has in the CUDA crate.
+#[allow(rustdoc::broken_intra_doc_links)]
 #[path = "../../../llmcuda-cuda/src/kernels/layer_ops.rs"]
 pub mod layer_ops;
+// Its documentation links to neighbours it has in the CUDA crate.
+#[allow(rustdoc::broken_intra_doc_links)]
+#[path = "../../../llmcuda-cuda/src/kernels/q8_repack.rs"]
+pub mod q8_repack;
 
 /// The Rust source the ported kernels render, carried for the tests that
 /// check a launch contract against a kernel's source — the same text the
@@ -27,6 +53,10 @@ pub mod layer_ops;
 pub const RUST_KERNELS_SRC: &str = concat!(
     include_str!("../../../../device-kernels/src/common.rs"),
     include_str!("../../../../device-kernels/src/layer_ops.rs"),
+    include_str!("../../../../device-kernels/src/gemm.rs"),
+    include_str!("../../../../device-kernels/src/inkling.rs"),
+    include_str!("../../../../device-kernels/src/inkling_decode.rs"),
+    include_str!("../../../../device-kernels/src/k2.rs"),
 );
 
 /// The text of one function of [`RUST_KERNELS_SRC`], from its `fn` line to
@@ -54,6 +84,10 @@ pub fn rust_kernel_source(name: &str) -> &'static str {
 const PORTED_SRC: &str = concat!(
     include_str!("ported/prelude.h"),
     include_str!("ported/layer_ops.h"),
+    include_str!("ported/gemm.h"),
+    include_str!("ported/inkling.h"),
+    include_str!("ported/inkling_decode.h"),
+    include_str!("ported/k2_dispatch.h"),
 );
 
 /// Lanes of a warp the ported kernels are written for.
@@ -74,7 +108,34 @@ pub fn load_rust_kernels(ctx: &Arc<HipDevice>) -> Result<Arc<HipModule>, HipErro
     Hip::load(ctx, &image)
 }
 
-/// This backend's source for a kernel set a shared launcher compiles.
-pub fn source_for(_set: &str) -> Option<&'static str> {
-    None
+/// The fp16 GEMM on the wave matrix multiply.
+const HGEMM_SRC: &str = concat!(
+    include_str!("native/wmma.h"),
+    include_str!("native/weights.h"),
+    include_str!("native/hgemm.h"),
+);
+
+/// inkling2_loop attention on the wave matrix multiply.
+const INKLING_ATTENTION_SRC: &str = concat!(
+    include_str!("native/wmma.h"),
+    include_str!("native/inkling_attention.h"),
+);
+
+/// The decode-shaped fp16 GEMM on the wave matrix multiply.
+const DECODE_GEMM_SRC: &str = concat!(
+    include_str!("native/wmma.h"),
+    include_str!("native/weights.h"),
+    include_str!("native/decode_gemm.h"),
+);
+
+/// This backend's source for a kernel set a shared launcher compiles: the
+/// kernels under `native/`, written for this backend to the contract of the
+/// CUDA C++ they stand in for.
+pub fn source_for(set: &str) -> Option<&'static str> {
+    match set {
+        "hgemm" => Some(HGEMM_SRC),
+        "inkling attention" => Some(INKLING_ATTENTION_SRC),
+        "inkling decode gemm" => Some(DECODE_GEMM_SRC),
+        _ => None,
+    }
 }

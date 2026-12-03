@@ -196,6 +196,24 @@ __device__ __forceinline__ double pow(double x, double y) { return __ocml_pow_f6
 __device__ __forceinline__ double sin(double x) { return __ocml_sin_f64(x); }
 __device__ __forceinline__ double cos(double x) { return __ocml_cos_f64(x); }
 
+// ---- bits and small integers -----------------------------------------------
+
+__device__ __forceinline__ float __int_as_float(int bits) { return __builtin_bit_cast(float, bits); }
+__device__ __forceinline__ float __uint_as_float(unsigned int bits) {
+  return __builtin_bit_cast(float, bits);
+}
+__device__ __forceinline__ int __float_as_int(float f) { return __builtin_bit_cast(int, f); }
+__device__ __forceinline__ unsigned int __float_as_uint(float f) {
+  return __builtin_bit_cast(unsigned int, f);
+}
+
+__device__ __forceinline__ int min(int a, int b) { return a < b ? a : b; }
+__device__ __forceinline__ int max(int a, int b) { return a > b ? a : b; }
+__device__ __forceinline__ unsigned int min(unsigned int a, unsigned int b) { return a < b ? a : b; }
+__device__ __forceinline__ unsigned int max(unsigned int a, unsigned int b) { return a > b ? a : b; }
+__device__ __forceinline__ long long min(long long a, long long b) { return a < b ? a : b; }
+__device__ __forceinline__ long long max(long long a, long long b) { return a > b ? a : b; }
+
 // ---- binary16 ---------------------------------------------------------------
 
 // A binary16 value as its bits, to fp32 (exact) and back (round to nearest

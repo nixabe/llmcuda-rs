@@ -1,0 +1,159 @@
+// The decode-shaped fp16 GEMM, on the wave matrix multiply.
+//
+// The contract is the CUDA backend's `dg_*` kernels', entry for entry and
+// argument for argument, so one launcher drives both: a weight-only GEMM
+// for at most eight token columns,
+//
+//   out[col][row] = alpha * sum_k x[col][k] * half(w[row][k])
+//
+// accumulated in fp32. A block owns sixteen weight rows; each of its waves
+// (blockDim.x / 32 of them, at most eight) contracts an equal share of K
+// for them, in 64-element chunks, and the partial sums are added in wave
+// order at the end. There is no shared-memory staging: a lane's operands
+// are loads of the weights and activations as stored.
+//
+// The sixteen rows are the A operand and the token columns the B operand,
+// so a lane holds half of one row or of one column (wmma.h). Within a
+// chunk the contraction is taken in a permuted order — the lanes holding
+// the first half of a step's sixteen elements walk the chunk's first 32
+// and the others its last 32 — so that what a lane reads of a row in a
+// chunk is 32 consecutive elements. Weights and activations are permuted
+// alike, and the sum is the same set of products.
+//
+// The formats are weights.h's. NVFP4, IQ2_S and Q2_0 are tile-major, whole
+// tiles, so every row of a block exists. An NVFP4 row is contracted in
+// byte order, and its activations are stored that way by the kernels that
+// write them.
+//
+// MODE 0, dense: columns are rows 0..ntok of the activation plane that
+//   weight rows [0, b1), [b1, b2), [b2, ..) read (planes 0, 1, 2, `K` apart
+//   per row, `plane` elements apart per plane). Output stride `ldo`.
+// MODE 1, gate/up: one (token, expert) pair a block row. Eight gate rows
+//   and the eight up rows `rows / 2` on; the epilogue is SiTU and the
+//   result is binary16, in byte order when `nv_out`.
+// MODE 2, down: one pair a block row; the result is scaled by the pair's
+//   router weight and written fp32.
+
+__device__ __forceinline__ float dg_situ(float gate, float up, float beta, float lb) {
+  const float act = beta * tanhf(gate / beta) / (1.0f + expf(-gate));
+  return act * (lb > 0.0f ? lb * tanhf(up / lb) : up);
+}
+
+template <int FMT, int MODE>
+__device__ __forceinline__ void dg_gemm(
+    const unsigned char* __restrict__ w, const unsigned short* __restrict__ ws,
+    const unsigned short* __restrict__ x, void* __restrict__ out, const int* __restrict__ ids,
+    const float* __restrict__ escale, const float* __restrict__ pair_w, int rows, int K, int ntok,
+    int ldo, long long plane, int b1, int b2, long long wstride, long long wsstride, int topk,
+    int nv_out, float alpha, float wscale, float beta, float lb) {
+  __shared__ float part[8][32][8];
+  const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+  const int line = wm_line(lane), half = wm_half(lane);
+
+  // This lane's weight row, and its activation column if it has one.
+  const unsigned short* xcol = nullptr;
+  int row;
+  if (MODE == 0) {
+    const int r0 = blockIdx.x * 16;
+    row = r0 + line;
+    const int p = (r0 >= b1) + (r0 >= b2);
+    if (line < ntok) xcol = x + p * plane + (long long)line * K;
+  } else {
+    const int pair = blockIdx.y;
+    const int e = ids[pair];
+    w += (long long)e * wstride;
+    if (FMT == 0) ws += (long long)e * wsstride;
+    if (escale) alpha *= escale[e];
+    if (line == 0) xcol = x + (long long)(pair / topk) * K;
+    // Gate and up rows alternate, so that a lane's eight outputs are four
+    // gate values each beside its up value.
+    row = MODE == 1 ? blockIdx.x * 8 + (line >> 1) + (line & 1) * (rows / 2)
+                    : blockIdx.x * 16 + line;
+  }
+  const bool live = row < rows;
+  const int partner = MODE == 1 ? rows / 2 : 8;
+
+  wm_v8f c;
+  for (int e = 0; e < 8; ++e) c[e] = 0.0f;
+  const int chunks = K >> 6;
+  const int nw = blockDim.x >> 5;
+  const int share = (chunks + nw - 1) / nw;
+  const int ch0 = wave * share, ch1 = min(ch0 + share, chunks);
+  for (int ch = ch0; ch < ch1; ++ch) {
+    for (int s = 0; s < 4; ++s) {
+      const int k = ch * 64 + half * 32 + s * 8;
+      wm_v8h a = wm_zero_h8();
+      if (FMT == 2) {
+        a = hg_nv4_positions(w, row, k, K, partner);
+      } else if (FMT >= 3 || live) {
+        a = hg_weights<FMT>(w, ws, row, k, K, wscale, partner);
+      }
+      const wm_v8h b = xcol ? wm_load_h8(xcol + k) : wm_zero_h8();
+      c = wm_mma(a, b, c);
+    }
+  }
+
+  // Partials, summed by the first wave in wave order.
+  for (int e = 0; e < 8; ++e) part[wave][lane][e] = c[e];
+  __syncthreads();
+  if (wave != 0) return;
+  for (int wv = 1; wv < nw; ++wv)
+    for (int e = 0; e < 8; ++e) c[e] += part[wv][lane][e];
+
+  // A lane holds eight of the sixteen rows at one token column.
+  if (MODE == 0) {
+    if (line >= ntok) return;
+    float* o = (float*)out + (long long)line * ldo;
+    for (int e = 0; e < 8; ++e) {
+      const int r = blockIdx.x * 16 + half * 8 + e;
+      if (r < rows) o[r] = c[e] * alpha;
+    }
+  } else if (line == 0) {
+    const int pair = blockIdx.y;
+    if (MODE == 1) {
+      const int half_rows = rows / 2;
+      for (int i = 0; i < 4; ++i) {
+        const int gate_row = blockIdx.x * 8 + half * 4 + i;
+        if (gate_row >= half_rows) continue;
+        const float v = dg_situ(c[2 * i] * alpha, c[2 * i + 1] * alpha, beta, lb);
+        // Byte order: element e of a 16-element sub-block sits at pair
+        // (e & 7), half (e >> 3).
+        const int e16 = gate_row & 15;
+        const int at = nv_out ? (gate_row & ~15) + ((e16 & 7) << 1) + (e16 >> 3) : gate_row;
+        ((unsigned short*)out)[(long long)pair * half_rows + at] = __llmcuda_f2h(v);
+      }
+    } else {
+      float* o = (float*)out + (long long)pair * rows;
+      const float scale = alpha * pair_w[pair];
+      for (int e = 0; e < 8; ++e) {
+        const int r = blockIdx.x * 16 + half * 8 + e;
+        if (r < rows) o[r] = c[e] * scale;
+      }
+    }
+  }
+}
+
+#define DG_ENTRY(NAME, FMT, MODE)                                                            \
+  extern "C" __global__ void NAME(                                                           \
+      const unsigned char* __restrict__ w, const unsigned short* __restrict__ ws,            \
+      const unsigned short* __restrict__ x, void* __restrict__ out,                          \
+      const int* __restrict__ ids, const float* __restrict__ escale,                         \
+      const float* __restrict__ pair_w, int rows, int K, int ntok, int ldo, long long plane, \
+      int b1, int b2, long long wstride, long long wsstride, int topk, int nv_out,           \
+      float alpha, float wscale, float beta, float lb) {                                     \
+    dg_gemm<FMT, MODE>(w, ws, x, out, ids, escale, pair_w, rows, K, ntok, ldo, plane, b1,    \
+                       b2, wstride, wsstride, topk, nv_out, alpha, wscale, beta, lb);        \
+  }
+
+DG_ENTRY(dg_q8_dense, 0, 0)
+DG_ENTRY(dg_bf16_dense, 1, 0)
+DG_ENTRY(dg_q8_gate_up, 0, 1)
+DG_ENTRY(dg_bf16_gate_up, 1, 1)
+DG_ENTRY(dg_nv_gate_up, 2, 1)
+DG_ENTRY(dg_iq2s_gate_up, 3, 1)
+DG_ENTRY(dg_q2_gate_up, 4, 1)
+DG_ENTRY(dg_q8_down, 0, 2)
+DG_ENTRY(dg_bf16_down, 1, 2)
+DG_ENTRY(dg_nv_down, 2, 2)
+DG_ENTRY(dg_iq2s_down, 3, 2)
+DG_ENTRY(dg_q2_down, 4, 2)

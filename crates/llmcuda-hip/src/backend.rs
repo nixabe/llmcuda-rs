@@ -44,6 +44,8 @@ pub enum HipError {
     /// The kernels this crate carries could not be built for the device;
     /// the text is the compiler's, or why they were not compiled at all.
     Kernels(String),
+    /// A loaded module has no kernel of the name asked for.
+    NoEntryPoint { entry: String, status: i32 },
     /// A runtime call returned a status other than success.
     Call {
         /// The call, by its HIP name.
@@ -76,6 +78,10 @@ impl core::fmt::Display for HipError {
         match self {
             Self::Unavailable(why) => write!(f, "the HIP runtime is not available: {why}"),
             Self::Kernels(why) => write!(f, "the HIP kernels did not build: {why}"),
+            Self::NoEntryPoint { entry, status } => write!(
+                f,
+                "the module has no kernel `{entry}` (hipModuleGetFunction returned {status})"
+            ),
             Self::Call { call, status } => match Self::status_name(*status) {
                 Some(name) => write!(f, "{call}: {name} ({status})"),
                 None => write!(f, "{call}: status {status}"),
@@ -225,6 +231,16 @@ pub struct HipBuffer<T> {
     /// on hot paths and never dropped, so it must not hold a reference.
     home: Option<Arc<HipStream>>,
     marker: PhantomData<T>,
+}
+
+impl<T> core::fmt::Debug for HipBuffer<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("HipBuffer")
+            .field("address", &format_args!("{:#x}", self.address))
+            .field("len", &self.len)
+            .field("device", &self.device.ordinal)
+            .finish()
+    }
 }
 
 /// A new allocation holding a copy of the buffer, complete on return.
@@ -960,16 +976,21 @@ impl Backend for Hip {
     }
 
     fn kernel(module: &Arc<HipModule>, entry: &str) -> Result<HipKernel, HipError> {
-        let not_found = HipError::Call {
-            call: "hipModuleGetFunction",
-            status: sys::HIP_ERROR_INVALID_VALUE,
+        // The runtime's status says a lookup failed and not which; a module
+        // of a hundred entry points needs the name.
+        let not_found = |status| HipError::NoEntryPoint {
+            entry: entry.to_owned(),
+            status,
         };
-        let name = CString::new(entry).map_err(|_| not_found)?;
+        let name = CString::new(entry).map_err(|_| not_found(sys::HIP_ERROR_INVALID_VALUE))?;
         let mut raw: sys::RawFunction = core::ptr::null_mut();
         // SAFETY: the module is loaded and the name NUL-terminated.
-        check("hipModuleGetFunction", unsafe {
+        let status = unsafe {
             (module.device.api.hipModuleGetFunction)(&mut raw, module.raw, name.as_ptr())
-        })?;
+        };
+        if status != sys::HIP_SUCCESS {
+            return Err(not_found(status));
+        }
         Ok(HipKernel {
             raw,
             _module: module.clone(),

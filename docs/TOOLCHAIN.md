@@ -266,11 +266,37 @@ Three mechanisms, each chosen so that CUDA's source is the source:
 | Forward against the CPU reference | All 48 layer applications, the final state and the logits within the floors the CUDA device is held to; same argmax (`inkling_device_reference`) |
 | Serving | `llmcuda-hip -s 1 -c 200704 --cache-type-k q8_0 --cache-type-v q8_0 --host-embeddings --prefill-chunk 256` loads and answers; a 185,060-token prompt was prefilled and a fact from its first line recalled |
 | Determinism | Greedy output identical across repeats, across a resumed prefix, and between prefill chunks of 256 and 96, on three prompts |
-| Memory | The server's own dedicated memory by the OS counter, at 200,704 positions configured and 400-token requests: 10.35 GiB loaded and idle, 10.72 after a first request. With the drafter 11.54 and with the vision tower 11.73, each after requests and each measured before the 32-slot dispatch tiles that took 0.19 GiB off the plain figures. A sequence's caches are allocated at admission for its own length, so a long one adds 17 KiB a position to that (3.25 GiB at 200,704). Preflight budgets 13.65 GiB (14.41 with the drafter); the figure after a request plus a full-length sequence is 13.97 by arithmetic and has not been measured. The budget's terms were calibrated on CUDA and do not count this runtime's own overhead |
-| Speed, decode | Through the server, 400 tokens after a short prompt, three prompts: 78.3–78.7 tok/s plain; 73.1 (prose), 98.6 and 96.4 (code) with the drafter. `bench_inkling 2048 64 1`: 12.99–13.01 ms a step over three runs |
-| Speed, prefill | `bench_inkling 4096 8 1`, tok/s by `--prefill-chunk`: 912 at 128, 1,281 at 256, 1,541 at 512, 1,795 at 1,024, 1,819 at 2,048. A pass's scratch grows with the chunk, about 0.4 MiB a row |
+| Memory | The server's own dedicated memory by the OS counter, at 200,704 positions, q8_0 caches, host embeddings, the drafter and `--mmproj-on-demand`, loaded and idle: 10,583 MiB at `--prefill-chunk 256`, 10,739 at 512, 11,060 at 1,024; 10.4 GiB after short requests, text or image, freed memory going back (`GPU_RESOURCE_CACHE_SIZE`, below). A sequence's caches are allocated at admission for its whole length: during a 188,518-token request the counter read 14.17 GiB in both drafter settings measured, 0.25 GiB apart in what they allocate, so it reads as a ceiling the OS set beside the desktop's 4.3 GiB rather than the process's size |
+| Speed, decode | `bench_inkling <depth> 64 1`, q8_0 caches, ms a step: 11.95–12.05 at 2,048 (three runs), 13.6–13.8 at 32,768, 19.9–20.2 at 196,608. Through the server, 400 tokens after a short prompt: 78.3–78.7 tok/s plain, measured before the commits that took the step from 13.0 ms to 12.0 |
+| Speed, prefill | `bench_inkling <depth> 64 1`, q8_0 caches, tok/s over the whole prompt by `--prefill-chunk`: at 32,768, 1,190 at 256, 1,442 at 512, 1,602 at 1,024; at 196,608, 828 at 512 and 867 at 1,024. A pass's scratch grows with the chunk |
 | Drafter | `--spec-type spec-dflash --spec-dflash dspark-Inkling-2-Mini-Q8_0.gguf --spec-draft-n-max 7 --ctx-size-draft 32768`: output identical to plain decoding on three prompts of 400 tokens. Its kernels pass `attention_decode_differential` and `dspark_kernels_differential`; `inkling_dspark`'s sliding-cache case passes over 17,900 positions, on both sides of the generic decode attention's 16,384-key switch |
 | Image input | `--mmproj mmproj-F16.gguf` (`unsloth/Inkling-2-Mini-GGUF`): the device tower against the CPU reference at three image sizes, cosine 0.99999 (`inkling_vision`); through the server, two generated pictures (a red disc on blue, the digits "7 3 9") answered correctly and identically on repeat |
+
+#### 200K context with the drafter and the vision tower
+
+`llmcuda-hip -s 1 -c 200704 --cache-type-k q8_0 --cache-type-v q8_0
+--host-embeddings --mmproj mmproj-F16.gguf --mmproj-on-demand`, then by
+row. One prompt of 188,518 tokens (this repository's docs and sources, a
+fact planted at its top), a question about its start and its middle, up to
+800 tokens out; every row answered both correctly with the same text. Each
+row is one request on a fresh server, Firefox closed, Discord and the
+desktop running (4.3 GiB of the card between them).
+
+| Settings | First token | Decode |
+| --- | --- | --- |
+| `--prefill-chunk 512`, no drafter | 234.9 s | 48.8 tok/s |
+| `--prefill-chunk 512 --spec-type spec-dflash --spec-dflash dspark-Inkling-2-Mini-Q8_0.gguf --spec-draft-n-max 7 --ctx-size-draft 8192` | 235.4 s | **56.1 tok/s** |
+| the same at `--prefill-chunk 256` | 287.0 s | 55.9 tok/s |
+| the same at `--prefill-chunk 512 --ctx-size-draft 32768` | 320–367 s, four runs | 30.5 tok/s |
+
+The first row of the drafter's is the setting for this card. Its drafter
+kept 115 of 225 drafts at 3.5 ms a step against 5.8 with a context of
+32,768, and with that context the process was past what the card holds
+beside the desktop: prefill took a third longer than without the drafter
+at this length, and the same at 67,733 tokens (59.7 s against 59.3, 64.3
+tok/s against 64.8). A larger chunk prefills faster in the bench and has
+not been run at this length through the server. Closing Discord would
+give back 1.6 GiB; it was not tried.
 
 What that does not cover: the llama.cpp comparison (`inkling_forward`,
 `inkling_serve` and `inkling_dspark`'s tap test skip here, there being no
@@ -312,9 +338,9 @@ not from the roofline.
 - **A queued launch is 1.5 µs and a stream wait about 50** (`hip_launch`).
   A graph replay costs a launch what a launch costs, so capture buys
   nothing. A copy from the host costs a wait however small it is: 53 µs for
-  64 bytes from a slice, 19 from page-locked memory. Uploads of up to 128
-  bytes therefore travel as the arguments of a kernel that writes them
-  (2.3 µs).
+  64 bytes from a slice, 19 from page-locked memory. Uploads of up to 16
+  KiB therefore travel as the arguments of kernels that write them, 3 KiB
+  a launch (2.3 µs for 128 bytes, 28 for 9 KiB against 188 copied).
 - **The compiler has 192 vector registers and spills past them** into
   scratch memory, inside loops. The attention scan issues its value loads
   after the score multiplies for that reason and no other.
@@ -322,6 +348,15 @@ not from the roofline.
   to 64 KiB past that. Buffers from 128 KiB to 4 MiB that would lose a
   sixteenth or more are carved from 16 MiB slabs (`slab.rs`): 240 MiB on
   this model.
+- **The Windows runtime keeps what is freed.** `hipFree` of 1,204 MiB in
+  71 allocations gave 64 MiB back to the system by default; the rest
+  stayed the process's until it exited. The backend sets
+  `GPU_RESOURCE_CACHE_SIZE` to 64 MB unless the user has, after which the
+  same test gives back 921 MiB and a server gives back a finished
+  sequence's caches and an on-demand vision tower.
+- **An allocation is not free on a hot path.** A one-element placeholder
+  allocated and freed four times a looped layer cost a prefill pass 4%
+  (1,325 → 1,380 tok/s at chunk 256 without it).
 - **Constant tables in a kernel source load and work**, 256 KiB of one
   included.
 - **A dispatch's padding is a tile an expert, so a small pass wants a
@@ -341,6 +376,9 @@ Measured and not kept:
 | One, three, four, six or CUDA's eight-and-four waves a block in the decode GEMM | 14.23, 13.67, 13.33, 13.52, 13.59 ms a step against 13.22 at two |
 | Issuing the attention scan's value loads with its key loads | 2% slower than the element-at-a-time kernel at 32,768 keys and 3–7% at 127,000, by spilling; issued after the scores, 5% faster than it at both |
 | Device-side graph replay of a decode step | 1.44–1.97 µs a launch replayed against 1.46–1.95 queued, three grid sizes |
+| Sixteen or twenty-four iterations' loads ahead in the decode glue kernels (`DEC_AHEAD`) | 12.6–12.8 ms a step against 12.47 at eight |
+| 32-bit offsets for the decode GEMM's codebook table loads, for scalar-base addressing | No change in a step |
+| Starting the drafter's context at the prompt's last `--ctx-size-draft` rows, the rows before them never computed | First token after 356 s against 320–367 at 188,518 tokens; the context's cost was not what made that prefill slow |
 
 ### What is not here
 

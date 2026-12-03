@@ -1,0 +1,19 @@
+[package]
+name = "llmcuda-hip"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "The device backend contract answered by AMD's HIP runtime, with kernels compiled through comgr"
+
+[dependencies]
+half.workspace = true
+tracing.workspace = true
+llmcuda-log.workspace = true
+llmcuda-backend.workspace = true
+# The runtime and the compiler are found at run time, as cudarc finds CUDA's:
+# a build with this crate in it needs no AMD software installed.
+libloading = "0.9"
+smallvec = "1"

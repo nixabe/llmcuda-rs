@@ -1288,6 +1288,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "llmcuda-hip"
+version = "0.1.0"
+dependencies = [
+ "half",
+ "libloading",
+ "llmcuda-backend",
+ "llmcuda-log",
+ "smallvec",
+ "tracing",
+]
+
+[[package]]
 name = "llmcuda-kernels"
 version = "0.1.0"
 dependencies = [

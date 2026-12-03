@@ -9,6 +9,7 @@ members = [
     "crates/llmcuda-log",
     "crates/llmcuda-backend",
     "crates/llmcuda-cuda",
+    "crates/llmcuda-hip",
     "crates/llmcuda-trt",
     "crates/llmcuda-grammar",
     "crates/llmcuda-engine",

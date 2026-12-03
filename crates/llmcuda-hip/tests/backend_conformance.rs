@@ -1,0 +1,265 @@
+//! The HIP backend against `llmcuda-backend`'s conformance checks, on device
+//! 0, and against the parts of the contract's prose those checks do not
+//! reach.
+//!
+//! With no HIP runtime, or no device, every test here reports a skip and
+//! checks nothing.
+
+use llmcuda_backend::{Backend, CaptureScope, GraphCapture, KernelLaunch, LaunchDims, conformance};
+use llmcuda_hip::Hip;
+
+type Device = <Hip as Backend>::Device;
+type Stream = <Hip as Backend>::Stream;
+
+/// Every test here opens the same device, and the harness runs them on
+/// parallel threads. The contract forbids synchronizing a device while one
+/// of its streams is capturing, which two of them would otherwise do to each
+/// other.
+static DEVICE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+type Exclusive = std::sync::MutexGuard<'static, ()>;
+
+/// Device 0 and a stream on it, held exclusively until the guard drops. The
+/// guard is last in the tuple so it outlives the handles.
+fn open() -> Option<(Device, Stream, Exclusive)> {
+    if let Some(why) = llmcuda_hip::runtime_unavailable_reason() {
+        println!("SKIPPED: no HIP runtime in this environment ({why})");
+        return None;
+    }
+    if Hip::device_count().expect("the runtime counts its devices") == 0 {
+        println!("SKIPPED: the HIP runtime sees no device");
+        return None;
+    }
+    // A test that failed while holding the lock has already been reported;
+    // the device is still usable by the rest.
+    let exclusive = DEVICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let device = Hip::open(0).expect("device 0 opens");
+    let stream = Hip::new_stream(&device).expect("a stream on device 0");
+    Some((device, stream, exclusive))
+}
+
+#[test]
+fn the_device_describes_itself() {
+    let Some((device, stream, _exclusive)) = open() else {
+        return;
+    };
+    conformance::device::<Hip>(&device).expect("runtime calls succeed");
+    let d = Hip::describe(&device).expect("describe");
+    assert!(d.arch.starts_with("gfx"), "arch is spelled {}", d.arch);
+    assert_eq!(
+        d.peak_bandwidth_gb_s, None,
+        "the runtime reports nothing a bandwidth can be derived from",
+    );
+    assert_eq!(
+        Hip::describe(Hip::stream_device(&stream)).expect("describe"),
+        d,
+        "a stream's device is the device it was made on",
+    );
+    assert!(
+        Hip::open(Hip::device_count().expect("count")).is_err(),
+        "an ordinal past the last device does not open",
+    );
+}
+
+#[test]
+fn buffers_allocate_and_copy() {
+    let Some((_device, stream, _exclusive)) = open() else {
+        return;
+    };
+    conformance::buffers::<Hip>(&stream).expect("runtime calls succeed");
+}
+
+#[test]
+#[should_panic(expected = "copy_from_host: 4 elements at offset 5 of a 8-element buffer")]
+fn a_copy_past_the_end_of_a_buffer_panics() {
+    let Some((_device, stream, _exclusive)) = open() else {
+        // Nothing was checked; the expected panic is what reports the skip
+        // as a skip rather than a failure.
+        panic!("copy_from_host: 4 elements at offset 5 of a 8-element buffer (SKIPPED: no driver)");
+    };
+    let mut buffer = Hip::alloc_zeros::<f32>(&stream, 8).expect("alloc");
+    let _ = Hip::copy_from_host(&stream, &[0.0f32; 4], &mut buffer, 5);
+}
+
+/// The contract says a slice handed to `copy_from_host` has been read by the
+/// time the call returns, so the caller may reuse or free it at once. HIP's
+/// copy is nominally asynchronous; this is what holds the runtime to the
+/// contract.
+#[test]
+fn a_host_slice_is_read_before_the_copy_returns() {
+    let Some((_device, stream, _exclusive)) = open() else {
+        return;
+    };
+    // Large enough that a copy deferred to the stream would not have
+    // finished by the next line.
+    const N: usize = 64 << 20;
+    let mut host = vec![0x11u8; N];
+    let mut on_device = Hip::alloc_zeros::<u8>(&stream, N).expect("alloc");
+    Hip::copy_from_host(&stream, &host, &mut on_device, 0).expect("copy");
+    host.fill(0xff);
+    let back = Hip::download(&stream, &on_device).expect("download");
+    assert!(
+        back.iter().all(|&b| b == 0x11),
+        "the device holds what the slice held after the copy returned, not at the call",
+    );
+}
+
+#[test]
+fn empty_buffers_are_buffers() {
+    let Some((device, stream, _exclusive)) = open() else {
+        return;
+    };
+    let mut empty = Hip::alloc_zeros::<f32>(&stream, 0).expect("an empty allocation");
+    assert_eq!(Hip::buffer_len(&empty), 0);
+    Hip::zero(&stream, &mut empty).expect("zeroing nothing");
+    Hip::copy_from_host(&stream, &[], &mut empty, 0).expect("copying nothing");
+    assert_eq!(Hip::download(&stream, &empty).expect("download"), []);
+
+    // SAFETY: nothing to initialize.
+    let mut pinned = unsafe { Hip::alloc_host::<u16>(&device, 0) }.expect("an empty host buffer");
+    assert_eq!(Hip::host_len(&pinned), 0);
+    assert!(Hip::host_slice(&pinned).expect("slice").is_empty());
+    assert!(Hip::host_slice_mut(&mut pinned).expect("slice").is_empty());
+}
+
+#[test]
+fn kernels_compile_load_and_launch() {
+    let Some((device, stream, _exclusive)) = open() else {
+        return;
+    };
+    conformance::kernel_launch::<Hip>(&device, &stream).expect("runtime calls succeed");
+}
+
+/// A compile failure is the compiler's diagnostics, named for the kernel.
+#[test]
+fn a_compile_failure_carries_the_compilers_diagnostics() {
+    let Some((device, _stream, _exclusive)) = open() else {
+        return;
+    };
+    let error = Hip::compile(
+        &device,
+        "extern \"C\" __global__ void broken(int* p) { p[0] = undeclared; }",
+        "broken_kernel",
+    )
+    .err()
+    .expect("an undeclared identifier does not compile");
+    assert!(
+        error.contains("broken_kernel") && error.contains("undeclared"),
+        "the diagnostics name the kernel and the fault:\n{error}",
+    );
+}
+
+#[test]
+fn events_time_a_span() {
+    let Some((device, stream, _exclusive)) = open() else {
+        return;
+    };
+    conformance::events::<Hip>(&device, &stream).expect("runtime calls succeed");
+}
+
+#[test]
+fn a_captured_stream_replays() {
+    let Some((device, stream, _exclusive)) = open() else {
+        return;
+    };
+    conformance::graph_capture::<Hip>(&device, &stream).expect("runtime calls succeed");
+}
+
+/// `end_capture` returns `None` if nothing was recorded, and the stream is
+/// an ordinary stream again afterwards.
+#[test]
+fn an_empty_capture_is_no_graph() {
+    let Some((_device, stream, _exclusive)) = open() else {
+        return;
+    };
+    Hip::synchronize(&stream).expect("synchronize");
+    Hip::begin_capture(&stream, CaptureScope::ThreadLocal).expect("begin");
+    let graph = Hip::end_capture(&stream).expect("end");
+    assert!(graph.is_none(), "a capture of nothing is not a graph");
+
+    let buffer = Hip::upload(&stream, &[1u32, 2, 3]).expect("upload after a capture");
+    assert_eq!(
+        Hip::download(&stream, &buffer).expect("download"),
+        [1, 2, 3]
+    );
+}
+
+/// The contract allows a default stream that cannot be captured; this one
+/// cannot, and says so as an error rather than by recording nothing.
+#[test]
+fn the_default_stream_refuses_capture() {
+    let Some((device, _stream, _exclusive)) = open() else {
+        return;
+    };
+    let default = Hip::default_stream(&device);
+    assert!(Hip::begin_capture(&default, CaptureScope::ThreadLocal).is_err());
+    let buffer = Hip::upload(&default, &[4u32, 5]).expect("the default stream still works");
+    assert_eq!(Hip::download(&default, &buffer).expect("download"), [4, 5]);
+}
+
+/// A code object is this backend's precompiled format: what `compile`
+/// produced goes back in through `precompiled`, loads, and launches.
+#[test]
+fn a_code_object_round_trips_through_precompiled() {
+    let Some((device, stream, _exclusive)) = open() else {
+        return;
+    };
+    let compiled =
+        Hip::compile(&device, conformance::KERNEL_SOURCE, "conformance").expect("compiles");
+    let image = Hip::precompiled(compiled.as_bytes()).expect("a code object is the format");
+    let module = Hip::load(&device, &image).expect("the code object loads");
+    let axpy = Hip::kernel(&module, "conformance_axpy").expect("an entry point");
+
+    const N: usize = 1000;
+    let host: Vec<f32> = (0..N).map(|i| i as f32).collect();
+    let x = Hip::upload(&stream, &host).expect("upload");
+    let mut y = Hip::alloc_zeros::<f32>(&stream, N).expect("alloc");
+    let (a, n) = (3.0f32, N as i32);
+    let mut launch = Hip::launch(&stream, &axpy);
+    launch.buffer(&x).buffer_mut(&mut y).scalar(&a).scalar(&n);
+    // SAFETY: `conformance_axpy(x, y, a, n)` over two buffers of `N` floats.
+    unsafe { launch.launch(LaunchDims::linear((N as u32).div_ceil(256), 256)) }.expect("launch");
+    drop(launch);
+    let got = Hip::download(&stream, &y).expect("download");
+    for (i, &v) in got.iter().enumerate() {
+        assert_eq!(v, 3.0 * i as f32, "element {i}");
+    }
+
+    assert!(
+        Hip::precompiled(b"extern \"C\" __global__ void k() {}").is_err(),
+        "source text is not a code object",
+    );
+    assert!(
+        Hip::precompiled(&compiled.as_bytes()[..compiled.as_bytes().len() / 2]).is_err(),
+        "half a code object is not a code object",
+    );
+}
+
+/// A repeat of the same source is served from the cache, and the cache does
+/// not confuse two sources.
+#[test]
+fn a_repeated_source_is_not_compiled_twice() {
+    let Some((device, _stream, _exclusive)) = open() else {
+        return;
+    };
+    let source = "extern \"C\" __global__ void cache_probe(int* p) { p[0] = 41; }";
+    let first = Hip::compile(&device, source, "cache_probe").expect("compiles");
+    let before = llmcuda_hip::comgr::invocations();
+    let again = Hip::compile(&device, source, "cache_probe").expect("compiles");
+    assert_eq!(
+        llmcuda_hip::comgr::invocations(),
+        before,
+        "the repeat reached the compiler",
+    );
+    assert_eq!(first.as_bytes(), again.as_bytes());
+
+    let other = Hip::compile(
+        &device,
+        "extern \"C\" __global__ void cache_probe(int* p) { p[0] = 42; }",
+        "cache_probe",
+    )
+    .expect("compiles");
+    assert_ne!(first.as_bytes(), other.as_bytes());
+}

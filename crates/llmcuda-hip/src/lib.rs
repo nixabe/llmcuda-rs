@@ -1,0 +1,66 @@
+//! HIP device access for the llmcuda-rs engine: AMD GPUs.
+//!
+//! This crate is `llmcuda-backend`'s contract answered by AMD's HIP runtime
+//! — [`Hip`] — and nothing above it. Like `llmcuda-cuda` it holds no model
+//! knowledge. Unlike `llmcuda-cuda` it holds no kernels yet either: the
+//! engine's kernel sets are written against the CUDA backend by name, and
+//! what it takes to run them here is in `docs/TOOLCHAIN.md`.
+//!
+//! ## What it needs at run time
+//!
+//! Two libraries, both found when first used and neither needed to build:
+//! the HIP runtime (`amdhip64`) and the code object manager (`amd_comgr`).
+//! The Radeon display driver installs both, so a machine with an AMD card
+//! and its driver needs nothing else — no HIP SDK. `LLMCUDA_HIP_LIBRARY` and
+//! `LLMCUDA_COMGR_LIBRARY` name a library explicitly; an SDK's `HIP_PATH` is
+//! searched before the system.
+//!
+//! ## Kernels
+//!
+//! [`Backend::compile`](llmcuda_backend::Backend::compile) takes the same
+//! device C++ the CUDA backend does and compiles it for the device's own
+//! architecture through comgr — see [`comgr`] for why not `hiprtc`. The
+//! spellings a kernel writes (`__global__`, `blockIdx`, `__syncthreads`, the
+//! wave shuffles) come from [`comgr::RUNTIME_HEADER`], which carries what
+//! has been run on a device and is not the whole of what CUDA accepts:
+//! inline PTX and tensor-core intrinsics have no meaning here, and a kernel
+//! that uses them is not portable by recompiling.
+//!
+//! ## What is not here
+//!
+//! No [`Gemm`](llmcuda_backend::Gemm): the vendor BLAS does not ship with
+//! the driver. The contract makes that a missing `impl`.
+//!
+//! ## Testing without a GPU
+//!
+//! Everything degrades to a reported skip when the runtime cannot be
+//! loaded. A skip is not a pass: a green run on a machine with no AMD
+//! driver says nothing about this crate's device work.
+
+pub mod backend;
+pub mod comgr;
+pub mod device;
+mod sys;
+
+pub use backend::{
+    Hip, HipBuffer, HipDevice, HipError, HipEvent, HipGraph, HipHostBuffer, HipImage, HipKernel,
+    HipLaunch, HipModule, HipStream,
+};
+pub use device::{DeviceInfo, probe_all, runtime_available, runtime_unavailable_reason};
+
+/// The HIP runtime's version as the one number it reports, if it loaded.
+pub fn runtime_version_number() -> Option<u32> {
+    sys::hip_version_number()
+}
+
+/// [`runtime_version_number`] as `(major, minor, patch)` by HIP's own
+/// formula. Only the major is certain: a six-digit build number for a patch
+/// reads as a larger minor.
+pub fn runtime_version() -> Option<(u32, u32, u32)> {
+    sys::hip_version()
+}
+
+/// comgr's version, if it loaded.
+pub fn compiler_version() -> Option<(usize, usize)> {
+    sys::comgr_version()
+}

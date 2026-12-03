@@ -28,6 +28,13 @@ References and acknowledgements
   exllamav3, https://github.com/turboderp-org/exllamav3
       Reference for quantized-kernel and attention techniques.
 
+  HIP and ROCm, https://github.com/ROCm/rocm-systems
+      Reference for the HIP backend: the runtime's interface, the way hiprtc
+      drives comgr, and the builtins behind the kernel dialect header
+      crates/llmcuda-hip/src/runtime.h. Copyright (c) 2015-2025 Advanced
+      Micro Devices, Inc. MIT licensed, in the terms reproduced below for
+      llama.cpp.
+
 Model weights are not covered by this license and are not distributed here.
 They retain their publishers' terms. Dependencies retain their own licenses.
 

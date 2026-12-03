@@ -293,6 +293,9 @@ desktop running (4.3 GiB of the card between them).
 | the same at `--prefill-chunk 1024` | 1,161.9 s | 16.3 tok/s |
 | Discord and Radeon Software closed (2.4 GiB beside, not 4.3): `--ctx-size-draft 16384` | 235.4 s | 55.4 tok/s |
 | the same apps closed: `--prefill-chunk 1024 --ctx-size-draft 4096` | **221.8 s** | 55.2 tok/s |
+| A second prompt, the same material with its halves swapped, apps closed: no drafter, chunk 512 | 234.6 s | 48.6 tok/s |
+| the same prompt: drafter, `--prefill-chunk 512 --ctx-size-draft 4096` | 236.0 s | 60.5 tok/s |
+| the same prompt: drafter, `--prefill-chunk 1024 --ctx-size-draft 4096` | **221.7 s** | 60.3 tok/s |
 
 The first row of the drafter's is the setting for this card, and it is
 at an edge: the server plans 14.55 GiB at these settings, and during the

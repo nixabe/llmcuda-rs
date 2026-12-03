@@ -260,10 +260,13 @@ pub const COMGR_LANGUAGE_HIP: c_int = 0x3;
 pub const COMGR_DATA_KIND_SOURCE: c_int = 0x1;
 pub const COMGR_DATA_KIND_INCLUDE: c_int = 0x2;
 pub const COMGR_DATA_KIND_LOG: c_int = 0x5;
+pub const COMGR_DATA_KIND_BC: c_int = 0x6;
 pub const COMGR_DATA_KIND_EXECUTABLE: c_int = 0x8;
 
 /// `amd_comgr_action_kind_t`.
 pub const COMGR_ACTION_LINK_RELOCATABLE_TO_EXECUTABLE: c_int = 0x7;
+pub const COMGR_ACTION_CODEGEN_BC_TO_ASSEMBLY: c_int = 0x5;
+pub const COMGR_ACTION_COMPILE_SOURCE_WITH_DEVICE_LIBS_TO_BC: c_int = 0xC;
 pub const COMGR_ACTION_COMPILE_SOURCE_TO_RELOCATABLE: c_int = 0xD;
 
 library! {

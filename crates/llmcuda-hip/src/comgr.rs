@@ -180,6 +180,17 @@ fn compile_uncached(api: &Comgr, arch: &str, source: &str, name: &str) -> Result
     if status != 0 {
         return Err(diagnostics(api, &relocatable, status));
     }
+    if let Some(dir) = std::env::var_os(ASM_DIR_VAR) {
+        let path = std::path::Path::new(&dir).join(format!("{file}.s"));
+        match assembly(api, &isa, &inputs) {
+            Ok(text) => {
+                if let Err(e) = std::fs::write(&path, text) {
+                    tracing::warn!("{}: {e}", path.display());
+                }
+            }
+            Err(e) => tracing::warn!("{name}: no assembly listing: {e}"),
+        }
+    }
 
     let executable = DataSet::new(api)?;
     let linking = Action::new(api, &isa, &[])?;
@@ -200,6 +211,56 @@ fn compile_uncached(api: &Comgr, arch: &str, source: &str, name: &str) -> Result
         1 => executable.bytes(sys::COMGR_DATA_KIND_EXECUTABLE, 0),
         n => Err(format!("comgr produced {n} code objects from one source")),
     }
+}
+
+/// Names a directory to write each kernel source's device assembly into as
+/// it is compiled, `<source name>.s`: what the compiler made of a kernel,
+/// for reading. This backend's counterpart of `cuobjdump -sass`. A source
+/// already compiled in this process is not compiled again, so not written
+/// again.
+pub const ASM_DIR_VAR: &str = "LLMCUDA_HIP_ASM_DIR";
+
+/// The device assembly the compiler emits for `inputs`, by compiling them a
+/// second time to bitcode and generating assembly from that: the driver's
+/// comgr refuses the disassembly actions.
+fn assembly(api: &Comgr, isa: &str, inputs: &DataSet<'_>) -> Result<Vec<u8>, String> {
+    let bitcode = DataSet::new(api)?;
+    let compiling = Action::new(api, isa, &compile_options())?;
+    // SAFETY: every handle is live and of the kind the action takes.
+    let status = unsafe {
+        (api.amd_comgr_do_action)(
+            sys::COMGR_ACTION_COMPILE_SOURCE_WITH_DEVICE_LIBS_TO_BC,
+            compiling.0,
+            inputs.handle,
+            bitcode.handle,
+        )
+    };
+    if status != 0 {
+        return Err(diagnostics(api, &bitcode, status));
+    }
+    // Codegen takes bitcode and nothing else, and a compile's output set
+    // also holds its log.
+    let module = DataSet::new(api)?;
+    module.add(
+        sys::COMGR_DATA_KIND_BC,
+        "kernels.bc",
+        &bitcode.bytes(sys::COMGR_DATA_KIND_BC, 0)?,
+    )?;
+    let listing = DataSet::new(api)?;
+    let generating = Action::new(api, isa, &["-O3".to_owned()])?;
+    // SAFETY: as above.
+    let status = unsafe {
+        (api.amd_comgr_do_action)(
+            sys::COMGR_ACTION_CODEGEN_BC_TO_ASSEMBLY,
+            generating.0,
+            module.handle,
+            listing.handle,
+        )
+    };
+    if status != 0 {
+        return Err(diagnostics(api, &listing, status));
+    }
+    listing.bytes(sys::COMGR_DATA_KIND_SOURCE, 0)
 }
 
 /// What a failed action left in its log, or the status alone if nothing.

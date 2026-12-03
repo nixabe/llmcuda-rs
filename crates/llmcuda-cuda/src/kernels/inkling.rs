@@ -9,11 +9,9 @@
 //! token count and the dispatch capacity, and a tile no expert owns exits on
 //! the device ([`InkDispatch`]).
 
-use crate::backend::Cuda;
+use crate::dev::{Cuda, CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError};
 use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
 use std::sync::Arc;
-
-use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError};
 
 /// Slots per dispatch tile: the token tile of the fp16 GEMM.
 pub const INK_TILE: usize = super::hgemm::HGEMM_BM;
@@ -183,8 +181,12 @@ impl InklingKernels {
         let m = super::load_rust_kernels(ctx)?;
         let mma = Cuda::load(
             ctx,
-            &Cuda::compile(ctx, ATTN_MMA_SRC, "inkling attention")
-                .map_err(|_| InklingError::Shape("the attention kernel failed to compile"))?,
+            &Cuda::compile(
+                ctx,
+                crate::dev::source("inkling attention", ATTN_MMA_SRC),
+                "inkling attention",
+            )
+            .map_err(|_| InklingError::Shape("the attention kernel failed to compile"))?,
         )?;
         Ok(Self {
             attn_mma: Cuda::kernel(&mma, "ink_attn_mma")?,
@@ -2051,8 +2053,12 @@ fn dg_format(w: &HalfWeight<'_>, rows: usize, k: usize) -> (usize, f32, f32, i64
 impl DecodeGemm {
     /// Compile for the context's device.
     pub fn new(ctx: &Arc<CudaContext>) -> Result<Self, InklingError> {
-        let ptx = Cuda::compile(ctx, DG_SRC, "inkling decode gemm")
-            .map_err(|_| InklingError::Shape("the decode GEMM failed to compile"))?;
+        let ptx = Cuda::compile(
+            ctx,
+            crate::dev::source("inkling decode gemm", DG_SRC),
+            "inkling decode gemm",
+        )
+        .map_err(|_| InklingError::Shape("the decode GEMM failed to compile"))?;
         let m = Cuda::load(ctx, &ptx)?;
         Ok(Self {
             dense: [
@@ -2515,8 +2521,12 @@ impl InklingDecodeKernels {
         let m = super::load_rust_kernels(ctx)?;
         let mma = Cuda::load(
             ctx,
-            &Cuda::compile(ctx, ATTN_MMA_SRC, "inkling attention")
-                .map_err(|_| InklingError::Shape("the attention kernel failed to compile"))?,
+            &Cuda::compile(
+                ctx,
+                crate::dev::source("inkling attention", ATTN_MMA_SRC),
+                "inkling attention",
+            )
+            .map_err(|_| InklingError::Shape("the attention kernel failed to compile"))?,
         )?;
         Ok(Self {
             attn_mma: Cuda::kernel(&mma, "ink_dec_attn_mma")?,

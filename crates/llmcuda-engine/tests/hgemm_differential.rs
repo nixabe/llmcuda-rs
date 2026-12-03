@@ -28,7 +28,7 @@ use llmcuda_cuda::device::{DeviceInfo, driver_available};
 use llmcuda_cuda::kernels::hgemm::{
     HalfWeight, HgemmKernels, HgemmPlan, bf16_half_exponent, nv4_tile_major, nv4_tiles_fit,
 };
-use llmcuda_cuda::kernels::mma::MmaKernels;
+use llmcuda_cuda::kernels::q8_repack::Q8Repack;
 use llmcuda_kernels::f16::round_through_f16;
 use llmcuda_kernels::quant::quantize_q8_0;
 use llmcuda_kernels::rng::Xorshift64Star;
@@ -130,7 +130,7 @@ enum Format {
 #[allow(clippy::too_many_arguments)]
 fn run_case(
     stream: &Arc<CudaStream>,
-    mma: &MmaKernels,
+    mma: &Q8Repack,
     hg: &HgemmKernels,
     format: &Format,
     plan: HgemmPlan,
@@ -305,7 +305,7 @@ fn run_case(
 fn half_gemm_matches_its_rounding_contract() {
     let Some(ctx) = device() else { return };
     let stream = Cuda::default_stream(&ctx);
-    let mma = MmaKernels::new(&ctx).expect("int8 kernels compile");
+    let mma = Q8Repack::new(&ctx).expect("the Q8_0 repack loads");
     let hg = HgemmKernels::new(&ctx).expect("fp16 GEMM kernels compile");
     let shapes = [
         (1, 8, 32, 8, false),
@@ -354,7 +354,7 @@ fn half_gemm_matches_its_rounding_contract() {
 fn grouped_gemm_contracts_each_tile_with_its_owner() {
     let Some(ctx) = device() else { return };
     let stream = Cuda::default_stream(&ctx);
-    let mma = MmaKernels::new(&ctx).expect("int8 kernels compile");
+    let mma = Q8Repack::new(&ctx).expect("the Q8_0 repack loads");
     let hg = HgemmKernels::new(&ctx).expect("fp16 GEMM kernels compile");
     let (stack, rows, k) = (5usize, 130usize, 192usize);
     let owners: Vec<i32> = vec![3, -1, 0, 4, 3, -1, 1];
@@ -543,7 +543,7 @@ fn decode_gemm_matches_its_rounding_contract() {
     use llmcuda_cuda::kernels::inkling::DecodeGemm;
     let Some(ctx) = device() else { return };
     let stream = Cuda::default_stream(&ctx);
-    let mma = MmaKernels::new(&ctx).expect("int8 kernels compile");
+    let mma = Q8Repack::new(&ctx).expect("the Q8_0 repack loads");
     let hg = HgemmKernels::new(&ctx).expect("fp16 GEMM kernels compile");
     let dg = DecodeGemm::new(&ctx).expect("decode GEMM compiles");
     let mut rng = Xorshift64Star::new(0xdec0de);
@@ -817,28 +817,6 @@ fn decode_gemm_matches_its_rounding_contract() {
 }
 
 #[test]
-fn the_plan_splits_only_where_the_grid_underfills_the_card() {
-    let Some(ctx) = device() else { return };
-    let hg = HgemmKernels::new(&ctx).expect("fp16 GEMM kernels compile");
-    // The 27B at a 512-token chunk on a 72-SM card: the 17,408-row FFN gate
-    // fills the card unsplit; the 5,120-row down projection does not.
-    let gate = hg.plan(512, 17_408, 5_120);
-    let down = hg.plan(512, 5_120, 17_408);
-    println!("gate {gate:?} down {down:?}");
-    assert_eq!(gate.splits, 1);
-    assert!(down.splits > 1);
-    // A workspace sized by `workspace_elems` covers every width below it.
-    let need = hg.workspace_elems(512, 5_120, 17_408);
-    for t in 1..=512 {
-        let p = hg.plan(t, 5_120, 17_408);
-        assert!(
-            p.splits == 1 || p.splits * t * 5_120 <= need,
-            "t {t}: {p:?}"
-        );
-    }
-}
-
-#[test]
 fn the_bf16_exponent_keeps_the_max_under_fp16s_top_binade() {
     let enc = |v: f32| ((v.to_bits() >> 16) as u16).to_le_bytes();
     let bytes: Vec<u8> = [0.3203f32, -0.01, 1e-9]
@@ -848,107 +826,4 @@ fn the_bf16_exponent_keeps_the_max_under_fp16s_top_binade() {
     // 0.32 is in [2^-2, 2^-1): scaled by 2^16 it lands in [2^14, 2^15).
     assert_eq!(bf16_half_exponent(&bytes), 16);
     assert_eq!(bf16_half_exponent(&[0, 0, 0, 0]), 0);
-}
-
-/// The opt-in cuBLASLt path ([`HgemmKernels::enable_library`]) under the
-/// same contract as the engine's own kernel: the same fp16 operands, an fp32
-/// accumulation, an fp32 result.
-///
-/// Whole launches and launches cut into token chunks, at shapes ragged
-/// against every tile, and two weights through one object so the copy made
-/// for the first is not served for the second. An overwrite at the natural
-/// stride is the only form the library path takes; the accumulate and
-/// wide-stride forms fall back to `hg_q8_*`, and the accumulate fallback is
-/// checked to add onto the library's result without making a copy.
-#[test]
-fn the_library_path_meets_the_same_rounding_contract() {
-    let Some(ctx) = device() else { return };
-    let stream = Cuda::default_stream(&ctx);
-    let mma = MmaKernels::new(&ctx).expect("int8 kernels compile");
-    for chunk in [0usize, 100] {
-        let mut hg = HgemmKernels::new(&ctx).expect("fp16 GEMM kernels compile");
-        hg.enable_library(&stream, chunk).expect("cuBLASLt loads");
-        let mut expected_bytes = 0;
-        let cases = [
-            (1usize, 8usize, 32usize),
-            (37, 130, 96),
-            (128, 128, 64),
-            (300, 514, 1024),
-            (513, 384, 320),
-        ];
-        for (case, &(tokens, rows, k)) in cases.iter().enumerate() {
-            let seed = 900 + case as u64;
-            let mut rng = Xorshift64Star::new(seed ^ 0x5eed);
-            let x = rng.vec_f32(tokens * k, -3.0, 3.0);
-            let xd = Cuda::upload(&stream, &x).unwrap();
-            let mut xh = Cuda::alloc_zeros::<u16>(&stream, tokens * k).unwrap();
-            hg.to_half(&stream, &xd, &mut xh, tokens * k).unwrap();
-            let (bytes, deq) = q8_0_weights(rows, k, seed);
-            let src = Cuda::upload(&stream, &bytes).unwrap();
-            let mut wq = Cuda::alloc_zeros::<i8>(&stream, rows * k).unwrap();
-            let mut ws = Cuda::alloc_zeros::<u16>(&stream, rows * k / 32).unwrap();
-            mma.repack_q8_0_half(&stream, &src, &mut wq, &mut ws, rows * k)
-                .unwrap();
-            let w = HalfWeight::Q8_0 {
-                q: &wq,
-                scales: &ws,
-            };
-            let mut out = Cuda::alloc_zeros::<f32>(&stream, tokens * rows).unwrap();
-            hg.gemm(
-                &stream, w, &xh, &mut out, None, tokens, rows, k, rows, false,
-            )
-            .unwrap();
-            let got = Cuda::download(&stream, &out).unwrap();
-            expected_bytes += rows * k * 2;
-            assert_eq!(
-                hg.library_resident_bytes(),
-                expected_bytes,
-                "one fp16 copy a weight"
-            );
-
-            let (mut worst, mut magnitude) = (0.0f64, 0.0f64);
-            for t in 0..tokens {
-                for r in 0..rows {
-                    let (mut s, mut m) = (0.0f64, 0.0f64);
-                    for i in 0..k {
-                        let p =
-                            f64::from(round_through_f16(x[t * k + i])) * f64::from(deq[r * k + i]);
-                        s += p;
-                        m += p.abs();
-                    }
-                    magnitude = magnitude.max(m);
-                    let g = got[t * rows + r];
-                    assert!(g.is_finite());
-                    worst = worst.max((f64::from(g) - s).abs());
-                }
-            }
-            let bound = 2.0 * (k as f64) * magnitude * 2f64.powi(-24) + 1e-6;
-            println!(
-                "library chunk {chunk:3} tokens {tokens:4} rows {rows:5} k {k:5}: max_abs \
-                 {worst:.3e} (bound {bound:.3e})"
-            );
-            assert!(worst <= bound, "max_abs {worst} exceeds {bound}");
-
-            // The accumulate form is not the library's; it must still run,
-            // through the engine's kernel, and add to what is there.
-            let mut acc = Cuda::upload(&stream, &got).unwrap();
-            hg.gemm(&stream, w, &xh, &mut acc, None, tokens, rows, k, rows, true)
-                .unwrap();
-            let doubled = Cuda::download(&stream, &acc).unwrap();
-            for (d, g) in doubled.iter().zip(&got) {
-                assert!(
-                    (f64::from(*d) - 2.0 * f64::from(*g)).abs() <= 2.0 * bound,
-                    "the accumulate fallback did not add onto the library's result"
-                );
-            }
-            assert_eq!(
-                hg.library_resident_bytes(),
-                expected_bytes,
-                "the fallback makes no copy"
-            );
-            // Keep the weights alive until the next iteration allocates, so
-            // a reused address cannot alias an earlier copy within the test.
-            std::mem::forget((wq, ws));
-        }
-    }
 }

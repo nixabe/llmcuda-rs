@@ -50,11 +50,10 @@
 //! is the easy mistake, and `llmcuda_kernels::mma` spells all three in Rust so a
 //! host test can check the tiling covers each element exactly once.
 
-use crate::backend::Cuda;
+use super::q8_repack::{Q8Repack, Q8RepackError};
+use crate::dev::{Cuda, CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError};
 use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
 use std::sync::Arc;
-
-use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError};
 
 /// Rows of the output tile, fixed by the instruction.
 pub const MMA_M: usize = 8;
@@ -525,6 +524,24 @@ impl From<DriverError> for MmaError {
     }
 }
 
+impl From<Q8RepackError> for MmaError {
+    fn from(e: Q8RepackError) -> Self {
+        match e {
+            Q8RepackError::Driver(e) => Self::Driver(e),
+            Q8RepackError::Ragged { elements } => Self::RaggedContraction { k: elements },
+            Q8RepackError::BufferShape {
+                what,
+                expected,
+                actual,
+            } => Self::BufferShape {
+                what,
+                expected,
+                actual,
+            },
+        }
+    }
+}
+
 /// Output rows one warp accumulates.
 ///
 /// Spelled here and as `MMA_ROWS` in the kernel; the two must agree.
@@ -607,7 +624,7 @@ pub struct MmaKernels {
     proj: CudaFunction,
     proj_split: CudaFunction,
     proj_split_h: CudaFunction,
-    repack_h: CudaFunction,
+    repack: Q8Repack,
 }
 
 impl MmaKernels {
@@ -625,7 +642,7 @@ impl MmaKernels {
             proj: Cuda::kernel(&module, "mma_q8_0_proj")?,
             proj_split: Cuda::kernel(&module, "mma_q8_0_proj_split")?,
             proj_split_h: Cuda::kernel(&module, "mma_q8_0_proj_split_h")?,
-            repack_h: Cuda::kernel(&rust, "mma_repack_q8_0_h")?,
+            repack: Q8Repack::from_module(&rust)?,
         })
     }
 
@@ -675,19 +692,9 @@ impl MmaKernels {
         Ok(())
     }
 
-    /// Split a Q8_0 tensor into aligned quants and its scales, on device, with
-    /// the scales left at the width the file stores them in.
-    ///
-    /// `src` is the GGUF byte stream, `q` is `[elements]` int8 and `scales` is
-    /// `[elements / 32]` raw IEEE-half bits — the two bytes at the head of
-    /// each Q8_0 block, moved rather than converted, so this is the identity
-    /// on the value. Widening the scale to fp32 would cost 1.125 bytes an
-    /// element against Q8_0's own 1.0625 and buy no precision, which is 5.9%
-    /// of every read of a weight that is only ever read once per pass.
-    ///
-    /// Run once at load: the repacked form is what
-    /// [`Self::q8_0_proj_split_half`] reads, and the difference between the
-    /// two layouts is 3.2x.
+    /// [`Q8Repack::repack_q8_0_half`], whose result is what
+    /// [`Self::q8_0_proj_split_half`] reads: the difference between the two
+    /// layouts is 3.2x.
     pub fn repack_q8_0_half(
         &self,
         stream: &Arc<CudaStream>,
@@ -696,31 +703,9 @@ impl MmaKernels {
         scales: &mut CudaSlice<u16>,
         elements: usize,
     ) -> Result<(), MmaError> {
-        if !elements.is_multiple_of(32) {
-            return Err(MmaError::RaggedContraction { k: elements });
-        }
-        let blocks = elements / 32;
-        expect_len("repack src", src.len(), blocks * 34)?;
-        expect_len("repack q", q.len(), elements)?;
-        expect_len("repack scales", scales.len(), blocks)?;
-        if blocks == 0 {
-            return Ok(());
-        }
-
-        const WARPS: u32 = 4;
-        let cfg = LaunchDims {
-            grid_dim: (blocks.div_ceil(WARPS as usize) as u32, 1, 1),
-            block_dim: (32, WARPS, 1),
-            shared_mem_bytes: 0,
-        };
-        let n = blocks as i64;
-        let mut builder = Cuda::launch(stream, &self.repack_h);
-        builder.arg(src).arg(&mut *q).arg(&mut *scales).arg(&n);
-        // SAFETY: one warp per 32-element block over a grid covering every
-        // block and returning above it; all three buffers were checked against
-        // the block count.
-        unsafe { builder.launch(cfg) }?;
-        Ok(())
+        Ok(self
+            .repack
+            .repack_q8_0_half(stream, src, q, scales, elements)?)
     }
 
     /// As [`Self::q8_0_proj`], over a weight layout with the scales split out.

@@ -254,6 +254,10 @@ name = "graph_decode"
 required-features = ["cuda"]
 
 [[test]]
+name = "hgemm_cuda"
+required-features = ["cuda"]
+
+[[test]]
 name = "hgemm_differential"
 required-features = ["cuda"]
 

@@ -28,10 +28,9 @@ use llmcuda_cuda::kernels::hgemm::{
     iq2s_tile_major, nv4_tile_major, nv4_tiles_fit, q2_0_tile_major,
 };
 use llmcuda_cuda::kernels::inkling::{InkDispatch, InklingError, InklingKernels, kv_q8_row_bytes};
-use llmcuda_cuda::kernels::k2::K2Kernels;
+use llmcuda_cuda::kernels::k2_route::{K2Route, K2RouteError};
 use llmcuda_cuda::kernels::layer_ops::{GateShape, LayerOpsError, LayerOpsKernels};
-use llmcuda_cuda::kernels::mma::{MmaError, MmaKernels};
-use llmcuda_cuda::kernels::moe::MoeError;
+use llmcuda_cuda::kernels::q8_repack::{Q8Repack, Q8RepackError};
 use llmcuda_gguf::{GgmlType, GgufFile};
 use llmcuda_model::{InklingConfig, ModelConfig};
 
@@ -71,8 +70,8 @@ run_error_from!(
     InklingError,
     HgemmError,
     LayerOpsError,
-    MmaError,
-    MoeError
+    Q8RepackError,
+    K2RouteError
 );
 
 fn bad(what: impl Into<String>) -> InklingRunError {
@@ -257,7 +256,7 @@ pub struct InklingModel {
     kernels: InklingKernels,
     hg: HgemmKernels,
     ops: LayerOpsKernels,
-    route: K2Kernels,
+    route: K2Route,
     dg: llmcuda_cuda::kernels::inkling::DecodeGemm,
     dec: llmcuda_cuda::kernels::inkling::InklingDecodeKernels,
     layers: Vec<Layer>,
@@ -286,7 +285,7 @@ enum Embedding {
 struct Loader<'a> {
     stream: &'a Arc<CudaStream>,
     file: &'a GgufFile,
-    mma: MmaKernels,
+    mma: Q8Repack,
     bytes: usize,
     /// Host staging for a repacked expert stack, reused across tensors.
     repack: Vec<u8>,
@@ -525,7 +524,7 @@ impl InklingModel {
         let mut l = Loader {
             stream,
             file,
-            mma: MmaKernels::new(ctx)?,
+            mma: Q8Repack::new(ctx)?,
             bytes: 0,
             repack: Vec::new(),
             iq2s_grid: None,
@@ -668,7 +667,7 @@ impl InklingModel {
             kernels: InklingKernels::new(ctx)?,
             hg: HgemmKernels::new(ctx)?,
             ops: LayerOpsKernels::new(ctx)?,
-            route: K2Kernels::new(ctx)?,
+            route: K2Route::new(ctx)?,
             dg: llmcuda_cuda::kernels::inkling::DecodeGemm::new(ctx)?,
             dec: llmcuda_cuda::kernels::inkling::InklingDecodeKernels::new(ctx)?,
             config,

@@ -39,7 +39,7 @@ use std::sync::Arc;
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use llmcuda_cuda::kernels::attention::{AttentionKernels, AttnDecodeScratch};
 use llmcuda_cuda::kernels::dspark::DSparkKernels;
-use llmcuda_cuda::kernels::mma::MmaKernels;
+use llmcuda_cuda::kernels::q8_repack::Q8Repack;
 use llmcuda_gguf::{GgmlType, GgufFile};
 use llmcuda_model::DSparkConfig;
 
@@ -257,7 +257,7 @@ impl DSpark {
         let mut l = Loader {
             stream,
             file,
-            mma: MmaKernels::new(ctx)?,
+            mma: Q8Repack::new(ctx)?,
             bytes: 0,
             repack: Vec::new(),
             iq2s_grid: None,

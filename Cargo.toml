@@ -34,9 +34,12 @@ llmcuda-kernels = { path = "crates/llmcuda-kernels" }
 llmcuda-log = { path = "crates/llmcuda-log" }
 llmcuda-backend = { path = "crates/llmcuda-backend" }
 llmcuda-cuda = { path = "crates/llmcuda-cuda" }
+llmcuda-hip = { path = "crates/llmcuda-hip" }
 llmcuda-trt = { path = "crates/llmcuda-trt" }
 llmcuda-grammar = { path = "crates/llmcuda-grammar" }
-llmcuda-engine = { path = "crates/llmcuda-engine" }
+# Without its defaults, so a dependent chooses the device backends
+# (`cuda`, `hip`) by its own features instead of inheriting `cuda`.
+llmcuda-engine = { path = "crates/llmcuda-engine", default-features = false }
 
 clap = { version = "4", features = ["derive", "env"] }
 thiserror = "2"

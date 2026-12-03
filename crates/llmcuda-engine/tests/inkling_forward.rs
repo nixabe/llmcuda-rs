@@ -3,6 +3,10 @@
 //!
 //! Needs a device, the model and its capture (see `inkling_reference.rs`,
 //! which gates the CPU reference this path follows); skips without them.
+
+// The engine these tests drive is the `cuda` feature.
+#![cfg(feature = "cuda")]
+
 #[allow(dead_code)]
 mod inkling_common;
 

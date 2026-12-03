@@ -8,6 +8,10 @@
 //! `models/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL.gguf`) and a capture
 //! from that exact file (`LLMCUDA_INKLING_GOLDEN`, default
 //! `.golden/inkling2-mini-q4-golden.bin`); skips without either. No device.
+
+// The engine these tests drive is the `cuda` feature.
+#![cfg(feature = "cuda")]
+
 #[allow(dead_code)]
 mod inkling_common;
 

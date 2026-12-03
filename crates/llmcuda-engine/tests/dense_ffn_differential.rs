@@ -39,6 +39,9 @@
 //! SKIPS — reporting that it skipped — without a driver, a supported device,
 //! or the dense model file.
 
+// The engine these tests drive is the `cuda` feature.
+#![cfg(feature = "cuda")]
+
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use std::path::PathBuf;

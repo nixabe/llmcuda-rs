@@ -67,6 +67,9 @@
 //! device, the model file, or the golden capture. Per `AGENTS.md`, a skip is
 //! not a pass.
 
+// The engine these tests drive is the `cuda` feature.
+#![cfg(feature = "cuda")]
+
 #[path = "golden.rs"]
 mod golden;
 

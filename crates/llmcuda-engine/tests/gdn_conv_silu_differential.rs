@@ -9,6 +9,9 @@
 //! slots cover. Each sequence gets its own random cache and its own random
 //! token so a wrong slot or stride has something to trip over.
 
+// The engine these tests drive is the `cuda` feature.
+#![cfg(feature = "cuda")]
+
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use std::path::PathBuf;

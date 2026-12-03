@@ -20,6 +20,9 @@
 //! Each format combination runs: both halves q8_0, and each half alone, since
 //! the halves are compiled and addressed independently.
 
+// The engine these tests drive is the `cuda` feature.
+#![cfg(feature = "cuda")]
+
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use std::sync::Arc;

@@ -81,6 +81,9 @@
 //! activations are synthetic, because there is no captured Qwen3.6 activation
 //! to compare against.
 
+// The engine these tests drive is the `cuda` feature.
+#![cfg(feature = "cuda")]
+
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use std::sync::Arc;

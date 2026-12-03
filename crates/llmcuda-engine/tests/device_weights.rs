@@ -21,6 +21,9 @@
 //! SKIPS — reporting that it skipped — when there is no CUDA driver, no
 //! supported device, or no model file. Per `AGENTS.md`, a skip is not a pass.
 
+// The engine these tests drive is the `cuda` feature.
+#![cfg(feature = "cuda")]
+
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use std::path::PathBuf;

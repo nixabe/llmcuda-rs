@@ -21,6 +21,10 @@
 //! `LLMCUDA_INKLING_MODEL` / `LLMCUDA_INKLING_GOLDEN` as the other Inkling
 //! tests; `LLMCUDA_DSPARK` names the drafter. SKIPS — reporting that it
 //! skipped — without a driver, the model, its capture or the drafter.
+
+// The engine these tests drive is the `cuda` feature.
+#![cfg(feature = "cuda")]
+
 #[allow(dead_code)]
 mod inkling_common;
 

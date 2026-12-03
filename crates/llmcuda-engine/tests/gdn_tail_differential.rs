@@ -11,6 +11,9 @@
 //! plants rows of exact zeros, where the quantizer's scale takes its `1.0`
 //! branch, and rows large enough to saturate the SiLU.
 
+// The engine these tests drive is the `cuda` feature.
+#![cfg(feature = "cuda")]
+
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use std::sync::Arc;

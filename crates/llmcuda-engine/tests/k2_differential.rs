@@ -1,6 +1,10 @@
 //! Device K2 primitives against scalar references. Includes Q8_0 as a control,
 //! Q4_K/Q6_K selected projections, real-width grouped norms, bias-only routing,
 //! value SiLU, softplus gating and dense fp32 router projections.
+
+// The engine these tests drive is the `cuda` feature.
+#![cfg(feature = "cuda")]
+
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::{

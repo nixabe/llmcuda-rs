@@ -1257,6 +1257,7 @@ dependencies = [
  "llmcuda-cuda",
  "llmcuda-gguf",
  "llmcuda-grammar",
+ "llmcuda-hip",
  "llmcuda-kernels",
  "llmcuda-log",
  "llmcuda-model",

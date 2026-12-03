@@ -8,31 +8,145 @@ repository.workspace = true
 authors.workspace = true
 
 [features]
-default = []
+default = ["cuda"]
+# The device backends, one feature each. They are independent: either, both
+# or neither may be on, and `backends::probe` reports whichever were built.
+#
+# `cuda` is the engine as it stands — the workers, the forward pass, every
+# kernel set — because all of that is written against the CUDA backend by
+# name. Without it this crate is its host-only parts and `backends`.
+cuda = [
+    "dep:llmcuda-cuda",
+    "dep:cudarc",
+    # Used by nothing but the code this feature gates.
+    "dep:llmcuda-model",
+    "dep:llmcuda-gguf",
+    "dep:llmcuda-cache",
+    "dep:llmcuda-sched",
+    "dep:llmcuda-grammar",
+    "dep:parking_lot",
+    "dep:half",
+    "dep:smallvec",
+]
+# The HIP backend for AMD GPUs. Today it brings the backend itself and its
+# device inventory; nothing serves from it yet. See docs/TOOLCHAIN.md.
+hip = ["dep:llmcuda-hip"]
 # The optional TensorRT backend and its benches; off by default. See
 # crates/llmcuda-trt for what it needs at build and run time.
-tensorrt = ["dep:llmcuda-trt", "llmcuda-trt/tensorrt"]
+tensorrt = ["cuda", "dep:llmcuda-trt", "llmcuda-trt/tensorrt"]
 
 [dependencies]
 tracing.workspace = true
 llmcuda-log.workspace = true
-llmcuda-model.workspace = true
-llmcuda-gguf.workspace = true
-llmcuda-cuda.workspace = true
+llmcuda-model = { workspace = true, optional = true }
+llmcuda-gguf = { workspace = true, optional = true }
+llmcuda-cuda = { workspace = true, optional = true }
+llmcuda-hip = { workspace = true, optional = true }
 llmcuda-backend.workspace = true
-cudarc = { version = "0.19.9", features = ["driver", "nvrtc", "fallback-dynamic-loading", "cuda-12040"] }
-llmcuda-cache.workspace = true
-llmcuda-sched.workspace = true
+cudarc = { version = "0.19.9", optional = true, features = ["driver", "nvrtc", "fallback-dynamic-loading", "cuda-12040"] }
+llmcuda-cache = { workspace = true, optional = true }
+llmcuda-sched = { workspace = true, optional = true }
 llmcuda-kernels.workspace = true
-llmcuda-grammar.workspace = true
+llmcuda-grammar = { workspace = true, optional = true }
 llmcuda-trt = { workspace = true, optional = true }
-parking_lot.workspace = true
+parking_lot = { workspace = true, optional = true }
 rustc-hash.workspace = true
-half.workspace = true
-smallvec = "1"
+half = { workspace = true, optional = true }
+smallvec = { version = "1", optional = true }
 
 [dev-dependencies]
 tokenizers = "0.22"
+
+# Every binary but `backends` drives the CUDA engine. Cargo cannot gate a
+# binary from inside its source, so each says so here.
+
+[[bin]]
+name = "audit_batch_divergence"
+required-features = ["cuda"]
+
+[[bin]]
+name = "bench_attention"
+required-features = ["cuda"]
+
+[[bin]]
+name = "bench_decode"
+required-features = ["cuda"]
+
+[[bin]]
+name = "bench_decode_batch"
+required-features = ["cuda"]
+
+[[bin]]
+name = "bench_dense_ffn"
+required-features = ["cuda"]
+
+[[bin]]
+name = "bench_forward"
+required-features = ["cuda"]
+
+[[bin]]
+name = "bench_gdn_scan"
+required-features = ["cuda"]
+
+[[bin]]
+name = "bench_hgemm"
+required-features = ["cuda"]
+
+[[bin]]
+name = "bench_inkling"
+required-features = ["cuda"]
+
+[[bin]]
+name = "bench_inkling_attn"
+required-features = ["cuda"]
+
+[[bin]]
+name = "bench_inkling_dg"
+required-features = ["cuda"]
+
+[[bin]]
+name = "bench_k2"
+required-features = ["cuda"]
+
+[[bin]]
+name = "bench_k2_attention"
+required-features = ["cuda"]
+
+[[bin]]
+name = "bench_mma"
+required-features = ["cuda"]
+
+[[bin]]
+name = "bench_moe_mma"
+required-features = ["cuda"]
+
+[[bin]]
+name = "bench_router"
+required-features = ["cuda"]
+
+[[bin]]
+name = "bench_worker_decode"
+required-features = ["cuda"]
+
+[[bin]]
+name = "bench_worker_spec"
+required-features = ["cuda"]
+
+[[bin]]
+name = "cross_worker_restore"
+required-features = ["cuda"]
+
+[[bin]]
+name = "engine_smoke"
+required-features = ["cuda"]
+
+[[bin]]
+name = "profile_forward"
+required-features = ["cuda"]
+
+[[bin]]
+name = "worker_smoke"
+required-features = ["cuda"]
 
 [[bin]]
 name = "bench_trt_gemm"

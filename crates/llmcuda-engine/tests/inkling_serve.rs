@@ -8,6 +8,10 @@
 //! it generates does not depend on who it shared a step with.
 //!
 //! Needs a device, the model and its capture; SKIPS without them.
+
+// The engine these tests drive is the `cuda` feature.
+#![cfg(feature = "cuda")]
+
 #[allow(dead_code)]
 mod inkling_common;
 

@@ -291,6 +291,8 @@ desktop running (4.3 GiB of the card between them).
 | the same at `--ctx-size-draft 32768` | 320–367 s, four runs | 30.5 tok/s |
 | the same at `--prefill-chunk 256` | 287.0 s | 55.9 tok/s |
 | the same at `--prefill-chunk 1024` | 1,161.9 s | 16.3 tok/s |
+| Discord and Radeon Software closed (2.4 GiB beside, not 4.3): `--ctx-size-draft 16384` | 235.4 s | 55.4 tok/s |
+| the same apps closed: `--prefill-chunk 1024 --ctx-size-draft 4096` | **221.8 s** | 55.2 tok/s |
 
 The first row of the drafter's is the setting for this card, and it is
 at an edge: the server plans 14.55 GiB at these settings, and during the
@@ -302,8 +304,11 @@ much faster that chunk is in the bench. Under it the drafter's context
 is nearly free: 4,096 and 8,192 kept the same drafts, 115 of 225 at
 3.5 ms a step. Prefill with the drafter takes as long as without it at
 67,733 tokens too (59.7 s against 59.3), where a context of 32,768 also
-fits. Whether closing those apps raises the process's share was not
-measured. The pinned prefix cache takes 6 GiB of host memory beside the
+fits. Closing apps raises the process's share: with Discord and
+Radeon Software's window closed the counter reached 14.36 GiB at a
+drafter context of 16,384 and 14.59 at a chunk of 1,024, and both ran at
+speed, the chunk of 1,024 prefilling 6% faster. A drafter context past
+4,096 kept no more drafts on this prompt either way. The pinned prefix cache takes 6 GiB of host memory beside the
 server's own; a build alongside a loaded server ran this 32 GiB host low
 enough that a run was stopped.
 

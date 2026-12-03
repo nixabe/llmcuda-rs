@@ -16,7 +16,7 @@ use core::ffi::{c_int, c_uint, c_void};
 use core::marker::PhantomData;
 use std::ffi::CString;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use llmcuda_backend::{
     Backend, CaptureScope, DeviceAddress, DeviceDescription, Element, EventKind, GraphCapture,
@@ -25,6 +25,7 @@ use llmcuda_backend::{
 use smallvec::SmallVec;
 
 use crate::device::DeviceInfo;
+use crate::slab::Slabs;
 use crate::sys::{self, HipStatus};
 
 /// The HIP backend. A marker: every operation is an associated function of
@@ -234,6 +235,9 @@ pub struct HipBuffer<T> {
     /// is ordered. `None` for a handle that borrows an address: it is made
     /// on hot paths and never dropped, so it must not hold a reference.
     home: Option<Arc<HipStream>>,
+    /// The bytes of a slab the buffer is carved from ([`crate::slab`]), or
+    /// zero for an allocation of the runtime's own.
+    carved: usize,
     marker: PhantomData<T>,
 }
 
@@ -283,6 +287,7 @@ impl<T> Clone for HipBuffer<T> {
                 len: self.len,
                 device: self.device,
                 home: self.home.clone(),
+                carved: 0,
                 marker: PhantomData,
             };
             if bytes > 0 {
@@ -333,13 +338,41 @@ impl<T> HipBuffer<T> {
 
 impl<T> Drop for HipBuffer<T> {
     fn drop(&mut self) {
-        if self.address != 0 {
-            let _ = self.device.make_current();
+        if self.address == 0 {
+            return;
+        }
+        let api = self.device.api;
+        let _ = self.device.make_current();
+        if self.carved == 0 {
             // SAFETY: allocated by `hipMalloc`, freed once. The runtime
             // waits for work still using the memory before releasing it.
-            unsafe { (self.device.api.hipFree)(self.address as *mut c_void) };
+            unsafe { (api.hipFree)(self.address as *mut c_void) };
+            return;
+        }
+        // A carved range may be handed out again the moment it is back in
+        // its slab, so the wait the runtime's free would have done is done
+        // here first.
+        // SAFETY: takes nothing; waits on the device made current above.
+        unsafe { (api.hipDeviceSynchronize)() };
+        let emptied = slabs(self.device.ordinal)
+            .expect("a carved buffer's device has slabs")
+            .lock()
+            .expect("the slab table is never held across a panic")
+            .free(self.address, self.carved);
+        if let Some(base) = emptied {
+            // SAFETY: a slab allocated by `hipMalloc` that holds nothing
+            // any more, freed once.
+            unsafe { (api.hipFree)(base as *mut c_void) };
         }
     }
+}
+
+/// The slabs mid-sized buffers are carved from, a table a device; `None`
+/// past the devices there are tables for, where nothing is carved.
+static SLABS: [Mutex<Slabs>; 16] = [const { Mutex::new(Slabs::new()) }; 16];
+
+fn slabs(ordinal: c_int) -> Option<&'static Mutex<Slabs>> {
+    SLABS.get(usize::try_from(ordinal).ok()?)
 }
 
 /// Page-locked host memory holding `T`.
@@ -656,17 +689,35 @@ impl Backend for Hip {
         let bytes = byte_count::<T>(len);
         let device = stream.device;
         device.make_current()?;
-        let mut ptr: *mut c_void = core::ptr::null_mut();
-        // SAFETY: the out-pointer is to a live pointer. A request for no
-        // bytes succeeds and leaves it null, which `Drop` does not free.
-        check("hipMalloc", unsafe {
-            (device.api.hipMalloc)(&mut ptr, bytes)
-        })?;
+        let malloc = |bytes: usize| -> Result<u64, HipError> {
+            let mut ptr: *mut c_void = core::ptr::null_mut();
+            // SAFETY: the out-pointer is to a live pointer. A request for
+            // no bytes succeeds and leaves it null, which `Drop` does not
+            // free.
+            check("hipMalloc", unsafe {
+                (device.api.hipMalloc)(&mut ptr, bytes)
+            })?;
+            Ok(ptr as u64)
+        };
+        // A size the runtime would round well up is carved from a slab
+        // instead (`crate::slab`).
+        let (address, carved) = match slabs(device.ordinal) {
+            Some(table) if crate::slab::carves(bytes) => {
+                let carved = crate::slab::carved_bytes(bytes);
+                let address = table
+                    .lock()
+                    .expect("the slab table is never held across a panic")
+                    .alloc(carved, malloc)?;
+                (address, carved)
+            }
+            _ => (malloc(bytes)?, 0),
+        };
         Ok(HipBuffer {
-            address: ptr as u64,
+            address,
             len,
             device,
             home: Some(stream.clone()),
+            carved,
             marker: PhantomData,
         })
     }
@@ -694,6 +745,7 @@ impl Backend for Hip {
             len,
             device: stream.device,
             home: None,
+            carved: 0,
             marker: PhantomData,
         })
     }

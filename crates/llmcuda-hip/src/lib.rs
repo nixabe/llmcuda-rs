@@ -49,6 +49,7 @@ pub mod comgr;
 pub mod dev;
 pub mod device;
 pub mod kernels;
+mod slab;
 mod sys;
 
 pub use backend::{

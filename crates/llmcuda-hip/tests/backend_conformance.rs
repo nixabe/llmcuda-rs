@@ -159,6 +159,59 @@ fn a_small_upload_lands_where_a_copy_would_at_every_size_on_either_side_of_the_s
     );
 }
 
+/// A buffer whose size the runtime would round well up is carved from a
+/// slab (`slab.rs`). It has to be a buffer like any other: its own bytes,
+/// no neighbour's, the device's memory back when the last of a slab goes,
+/// and about what was asked for while it lives.
+#[test]
+fn carved_buffers_are_their_own_bytes_and_cost_what_they_hold() {
+    let Some((device, stream, _exclusive)) = open() else {
+        return;
+    };
+    let free = || llmcuda_hip::memory_info(&device).expect("memory info").0 as i64;
+    // A 256-row pass's row buffer: 2.25 MiB, which the runtime rounds to 4.
+    const LEN: usize = 256 * 2304;
+    const COUNT: usize = 40;
+    let before = free();
+    let mut buffers: Vec<_> = (0..COUNT)
+        .map(|i| Hip::upload(&stream, &vec![i as f32; LEN]).expect("upload"))
+        .collect();
+    Hip::synchronize(&stream).expect("sync");
+    let held = before - free();
+    let asked = (COUNT * LEN * 4) as i64;
+    // Whole slabs: at most one slab's tail over what was asked.
+    assert!(
+        (asked..asked + (17 << 20)).contains(&held),
+        "{COUNT} buffers of {} bytes hold {held} bytes of the device",
+        LEN * 4
+    );
+
+    // Each holds what was written to it, after its neighbours were written,
+    // dropped and written again.
+    for round in 0..3 {
+        for i in (round..COUNT).step_by(3) {
+            buffers[i] =
+                Hip::upload(&stream, &vec![(1000 * (round + 1) + i) as f32; LEN]).expect("upload");
+        }
+    }
+    for (i, buffer) in buffers.iter().enumerate() {
+        let want = (1000 * (i % 3 + 1) + i) as f32;
+        let back = Hip::download(&stream, buffer).expect("download");
+        assert!(back.iter().all(|&v| v == want), "buffer {i}");
+    }
+    // A write through one offset leaves the next buffer alone.
+    Hip::copy_from_host(&stream, &[7.0f32; 64], &mut buffers[5], LEN - 64).expect("copy");
+    let next = Hip::download(&stream, &buffers[6]).expect("download");
+    assert!(next.iter().all(|&v| v == 1006.0));
+
+    drop(buffers);
+    Hip::synchronize(&stream).expect("sync");
+    assert!(
+        before - free() < (1 << 20),
+        "the device has its memory back"
+    );
+}
+
 #[test]
 fn empty_buffers_are_buffers() {
     let Some((device, stream, _exclusive)) = open() else {

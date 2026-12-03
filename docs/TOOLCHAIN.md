@@ -286,17 +286,26 @@ desktop running (4.3 GiB of the card between them).
 | --- | --- | --- |
 | `--prefill-chunk 512`, no drafter | 234.9 s | 48.8 tok/s |
 | `--prefill-chunk 512 --spec-type spec-dflash --spec-dflash dspark-Inkling-2-Mini-Q8_0.gguf --spec-draft-n-max 7 --ctx-size-draft 8192` | 235.4 s | **56.1 tok/s** |
+| the same at `--ctx-size-draft 4096` | 236.1 s | 55.5 tok/s |
+| the same at `--ctx-size-draft 16384` | 323.8 s | 30.4 tok/s |
+| the same at `--ctx-size-draft 32768` | 320–367 s, four runs | 30.5 tok/s |
 | the same at `--prefill-chunk 256` | 287.0 s | 55.9 tok/s |
-| the same at `--prefill-chunk 512 --ctx-size-draft 32768` | 320–367 s, four runs | 30.5 tok/s |
+| the same at `--prefill-chunk 1024` | 1,161.9 s | 16.3 tok/s |
 
-The first row of the drafter's is the setting for this card. Its drafter
-kept 115 of 225 drafts at 3.5 ms a step against 5.8 with a context of
-32,768, and with that context the process was past what the card holds
-beside the desktop: prefill took a third longer than without the drafter
-at this length, and the same at 67,733 tokens (59.7 s against 59.3, 64.3
-tok/s against 64.8). A larger chunk prefills faster in the bench and has
-not been run at this length through the server. Closing Discord would
-give back 1.6 GiB; it was not tried.
+The first row of the drafter's is the setting for this card, and it is
+at an edge: the server plans 14.55 GiB at these settings, and during the
+request the OS counter stopped at 14.17, what the process was let have
+beside the desktop (Discord 1.6 GiB, the compositor 1.3, AMD's software
+1.1). Whatever adds to the plan past it pages: a drafter context of
+16,384 or more, or a chunk of 1,024 (0.32 GiB more scratch), however
+much faster that chunk is in the bench. Under it the drafter's context
+is nearly free: 4,096 and 8,192 kept the same drafts, 115 of 225 at
+3.5 ms a step. Prefill with the drafter takes as long as without it at
+67,733 tokens too (59.7 s against 59.3), where a context of 32,768 also
+fits. Whether closing those apps raises the process's share was not
+measured. The pinned prefix cache takes 6 GiB of host memory beside the
+server's own; a build alongside a loaded server ran this 32 GiB host low
+enough that a run was stopped.
 
 What that does not cover: the llama.cpp comparison (`inkling_forward`,
 `inkling_serve` and `inkling_dspark`'s tap test skip here, there being no

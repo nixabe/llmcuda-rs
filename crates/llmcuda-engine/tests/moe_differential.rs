@@ -1576,7 +1576,12 @@ fn the_exact_regime_at_eight_tokens_matches_the_gemv_token_for_token() {
             .set_valid_tokens(&stream, &mut buffers, width)
             .expect("valid_tokens");
         kernels
-            .route_and_dispatch(&stream, &mut buffers, &d_logits)
+            .route_and_dispatch(
+                &stream,
+                &mut buffers,
+                &d_logits,
+                [gate.quant, up.quant, down.quant],
+            )
             .expect("route");
         let mut d_out = Cuda::alloc_zeros::<f32>(&stream, width * g.hidden).expect("out allocates");
         kernels

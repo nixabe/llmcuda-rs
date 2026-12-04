@@ -1437,8 +1437,12 @@ impl MoeBlock {
         // 2. router logits, then softmax + top-k + renormalize on the device.
         self.launch_router(stream, &w.router, None)?;
 
-        self.moe
-            .route_and_dispatch(stream, &mut self.buffers, &self.logits)?;
+        self.moe.route_and_dispatch(
+            stream,
+            &mut self.buffers,
+            &self.logits,
+            [w.gate_quant, w.up_quant, w.down_quant],
+        )?;
 
         let gate = QuantTensor {
             bytes: &w.gate_exps,

@@ -4938,16 +4938,38 @@ impl MoeKernels {
         Ok(())
     }
 
+    /// Whether a batch of this geometry's width, with routed stacks in
+    /// `formats` (gate, up, down), runs the flat kernels, which read
+    /// `topk_ids` in slot order and no dispatch table. The one rule
+    /// [`Self::route_and_dispatch`] and the two expert stages share.
+    fn reads_flat_slots(&self, formats: [ExpertQuant; 3]) -> bool {
+        let [gate, up, down] = formats;
+        let g = self.geometry;
+        let community =
+            self.force_community || gate != up || gate.is_community() || down.is_community();
+        g.max_tokens != 1
+            && !community
+            && (g.max_tokens <= MOE_NARROW_DECODE_MAX || self.exact_regime)
+    }
+
     /// Routing and the dispatch table, in as few launches as the shape allows.
     ///
     /// At one token that is **one** launch: both kernels run as a single block
     /// and the second reads nothing from the first but eight expert ids. Above
     /// one token the dispatch genuinely needs a grid, so it stays two calls.
+    ///
+    /// `formats` are the routed stacks' formats, gate, up and down, as
+    /// [`Self::expert_ffn`] and [`Self::expert_down`] will be given them: a
+    /// narrow batch skips the dispatch table only when both stages will run
+    /// the flat kernels, which is not a property of the width alone. A
+    /// community format takes the bucketed kernels at every width, and with
+    /// no table built they read whatever an earlier step left there.
     pub fn route_and_dispatch(
         &self,
         stream: &Arc<CudaStream>,
         buffers: &mut MoeBuffers,
         logits: &CudaSlice<f32>,
+        formats: [ExpertQuant; 3],
     ) -> Result<(), MoeError> {
         buffers.require_routed("route_and_dispatch")?;
         let g = self.geometry;
@@ -4955,7 +4977,7 @@ impl MoeKernels {
             self.route(stream, buffers, logits)?;
             // At decode width the flat kernels consume `topk_ids` directly,
             // so sorting those same ids into expert buckets is dead work.
-            if g.max_tokens <= MOE_NARROW_DECODE_MAX || self.exact_regime {
+            if self.reads_flat_slots(formats) {
                 return Ok(());
             }
             return self.build_dispatch(stream, buffers);

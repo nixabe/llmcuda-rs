@@ -294,12 +294,13 @@ fn check_mixed_at(
     kernels
         .set_valid_tokens(&stream, &mut buffers, num_tokens)
         .expect("valid_tokens");
+    // Through the entry the forward pass uses, which decides whether a
+    // dispatch table is built. Routing and building it by hand here once hid
+    // that a batch of two to four tokens in a community format got none, and
+    // read a stale one.
     kernels
-        .route(&stream, &mut buffers, &d_logits)
+        .route_and_dispatch(&stream, &mut buffers, &d_logits, [quant, quant, down_quant])
         .expect("route");
-    kernels
-        .build_dispatch(&stream, &mut buffers)
-        .expect("dispatch");
 
     // --- device -----------------------------------------------------------
     let mut d_out = Cuda::alloc_zeros::<f32>(&stream, max_tokens * HIDDEN).expect("out allocates");

@@ -177,7 +177,12 @@ fn fused_shared_expert_agrees_with_the_separate_launches() {
                 .set_valid_tokens(&stream, &mut buffers, live)
                 .expect("valid_tokens");
             kernels
-                .route_and_dispatch(&stream, &mut buffers, &d_logits)
+                .route_and_dispatch(
+                    &stream,
+                    &mut buffers,
+                    &d_logits,
+                    [gate.tensor().quant, up.tensor().quant, down.tensor().quant],
+                )
                 .expect("route");
             let mut out =
                 Cuda::alloc_zeros::<f32>(&stream, max_tokens * hidden).expect("out allocates");

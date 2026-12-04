@@ -76,6 +76,50 @@ impl Backing {
             let _ = unsafe { m.unchecked_advise(memmap2::UncheckedAdvice::DontNeed) };
         }
     }
+
+    /// Where `range` starts in this backing's mapping, if it lies wholly
+    /// inside it.
+    fn offset_of(&self, range: &[u8]) -> Option<usize> {
+        let Self::Mmap(m) = self else {
+            return None;
+        };
+        let start = (range.as_ptr() as usize).checked_sub(m.as_ptr() as usize)?;
+        (start + range.len() <= m.len()).then_some(start)
+    }
+}
+
+/// Ranges one `PrefetchVirtualMemory` call takes from [`GgufFile::prefetch`].
+#[cfg(windows)]
+const PREFETCH_BATCH: usize = 256;
+
+/// `WIN32_MEMORY_RANGE_ENTRY`.
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MemoryRange {
+    address: *const core::ffi::c_void,
+    bytes: usize,
+}
+
+#[cfg(windows)]
+fn prefetch_ranges(ranges: &[MemoryRange]) {
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn PrefetchVirtualMemory(
+            process: *mut core::ffi::c_void,
+            entries: usize,
+            ranges: *const MemoryRange,
+            flags: u32,
+        ) -> i32;
+    }
+    if ranges.is_empty() {
+        return;
+    }
+    // SAFETY: every range lies inside a live read-only mapping of this
+    // process (checked by the caller); the call only reads them in. A
+    // failure leaves the pages to be faulted in on first touch, as without
+    // it, so its result is ignored.
+    unsafe { PrefetchVirtualMemory(GetCurrentProcess(), ranges.len(), ranges.as_ptr(), 0) };
 }
 
 impl std::ops::Deref for Backing {
@@ -136,6 +180,59 @@ impl GgufFile {
         for backing in &self.shards {
             backing.release_resident();
         }
+    }
+
+    /// Ask the OS to start reading these ranges of the file into memory, all
+    /// at once, ahead of the reads that will touch them.
+    ///
+    /// A table read a few scattered rows at a time through the mapping
+    /// otherwise faults each row's page in on first touch, one after another:
+    /// on a cold cache, one disk round trip per row. Asked for together, the
+    /// reads are issued concurrently (Windows' `PrefetchVirtualMemory`, a
+    /// batch of ranges per call; `madvise(MADV_WILLNEED)` on Unix). A range
+    /// not wholly inside one of the file's mappings — a file parsed from
+    /// memory, or bytes from elsewhere — is skipped. Only a hint: nothing is
+    /// read that a later touch would not read anyway, and a failure is
+    /// ignored. Allocates nothing.
+    pub fn prefetch<'a>(&self, ranges: impl IntoIterator<Item = &'a [u8]>) {
+        #[cfg(windows)]
+        let (mut batch, mut queued) = (
+            [MemoryRange {
+                address: core::ptr::null(),
+                bytes: 0,
+            }; PREFETCH_BATCH],
+            0usize,
+        );
+        for range in ranges {
+            if range.is_empty() {
+                continue;
+            }
+            let Some((_backing, _offset)) = self
+                .shards
+                .iter()
+                .find_map(|b| b.offset_of(range).map(|at| (b, at)))
+            else {
+                continue;
+            };
+            #[cfg(windows)]
+            {
+                batch[queued] = MemoryRange {
+                    address: range.as_ptr().cast(),
+                    bytes: range.len(),
+                };
+                queued += 1;
+                if queued == PREFETCH_BATCH {
+                    prefetch_ranges(&batch);
+                    queued = 0;
+                }
+            }
+            #[cfg(unix)]
+            if let Backing::Mmap(m) = _backing {
+                let _ = m.advise_range(memmap2::Advice::WillNeed, _offset, range.len());
+            }
+        }
+        #[cfg(windows)]
+        prefetch_ranges(&batch[..queued]);
     }
 
     /// Memory-map and parse the GGUF file at `path`.
@@ -969,6 +1066,39 @@ mod tests {
         let later = GgufFile::open(dir.join("m-00002-of-00002.gguf"));
         assert!(matches!(later, Err(GgufError::Split(_))));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn prefetch_and_release_find_their_shard_and_keep_the_bytes() {
+        let dir = split_dir("prefetch", 1);
+        let f = GgufFile::open(dir.join("m-00001-of-00002.gguf")).expect("opens");
+        let table = f.tensor_bytes("per_layer_token_embd.weight").unwrap();
+        let row = &table[18..36];
+        // A row of the second shard is found there and nowhere else; bytes
+        // outside every mapping are in none.
+        let found: Vec<bool> = f
+            .shards
+            .iter()
+            .map(|b| b.offset_of(row).is_some())
+            .collect();
+        assert_eq!(found, [false, true]);
+        let elsewhere = vec![0u8; 18];
+        assert!(f.shards.iter().all(|b| b.offset_of(&elsewhere).is_none()));
+        let past_end = &table[table.len() - 1..];
+        assert!(f.shards[1].offset_of(past_end).is_some());
+        // Hints only: the bytes read the same after either.
+        f.prefetch([row, &elsewhere[..], &[][..], f.tensor_bytes("a").unwrap()]);
+        f.release_resident();
+        assert!(table.iter().all(|&b| b == 0xAB));
+        drop(f);
+        std::fs::remove_dir_all(dir).unwrap();
+        // A file parsed from memory has no mapping to hint at.
+        let bytes = Builder::new().tensor("t", &[32], GgmlType::F32).build();
+        let memory = GgufFile::from_bytes(bytes).unwrap();
+        let t = memory.tensor_bytes("t").unwrap();
+        assert!(memory.shards[0].offset_of(t).is_none());
+        memory.prefetch([t]);
+        memory.release_resident();
     }
 
     #[test]

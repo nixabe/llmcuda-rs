@@ -41,7 +41,7 @@ pub fn log_flag_help() -> String {
     format!("Logging:\n{}", llmcuda_log::FLAG_HELP)
 }
 
-/// Three-worker CUDA inference engine for Qwen3.6-35B-A3B.
+/// Single-process inference engine: CUDA, or HIP (ROCm) for `inkling2_loop`.
 //
 // `--log-level` is absent on purpose: `init_from_args` in `llmcuda_log` strips it
 // from the argument list before clap runs, so every binary in the workspace

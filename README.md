@@ -1,10 +1,13 @@
 # llmcuda-rs
 
-A single-process CUDA inference engine with cross-GPU prefix-cache sharing,
-optimized for Turing (sm_75) and limited models.
+A single-process inference engine with cross-GPU prefix-cache sharing,
+optimized for Turing (sm_75) and limited models. It runs on NVIDIA GPUs
+through CUDA and on AMD GPUs through HIP (ROCm); the HIP backend serves a
+narrower set of models — see [Hardware](#hardware).
 
 > **Experimental.** This project was built entirely by AI agents. It is not
-> production-ready and has been tested on one machine only. Expect bugs.
+> production-ready and has been tested on two machines only, one per backend.
+> Expect bugs.
 
 ## Status
 
@@ -68,11 +71,18 @@ path.
 
 ## Hardware
 
-| | |
-| --- | --- |
-| GPUs | 3× Quadro RTX 8000: 48 GB, sm_75 (Turing), 672 GB/s |
-| Host | 125 GB RAM, 20 vCPU |
-| CUDA | 12.4 |
+Two backends, each tested on one machine:
+
+| | CUDA (the tuned target) | HIP (ROCm) |
+| --- | --- | --- |
+| GPUs | 3× Quadro RTX 8000: 48 GB, sm_75 (Turing), 672 GB/s | 1× Radeon RX 9070: 16 GiB, `gfx1201` (RDNA 4), 640 GB/s pin rate |
+| Host | Linux, 125 GB RAM, 20 vCPU | Windows 11 |
+| Runtime | CUDA 12.4 | HIP 7.x and comgr 3.x from the Radeon display driver; no SDK |
+| Models | All of the table above | `inkling2_loop` only, with its drafter and image input |
+
+Every performance number in [docs/BENCHMARKS.md](docs/BENCHMARKS.md) is a
+CUDA number unless it says otherwise. What was run and measured on HIP is in
+[docs/TOOLCHAIN.md](docs/TOOLCHAIN.md#hip-the-amd-backend).
 
 Turing has no `cp.async`, so double-buffering is done by hand. Its tensor
 cores offer fp16 `m16n8k8` and int8 `m8n8k16` MMA. Why the model's shape
@@ -135,7 +145,7 @@ container in [docs/DOCKER.md](docs/DOCKER.md).
 | [docs/SANDBOX.md](docs/SANDBOX.md) | Sandboxed tool calls for Rust harnesses |
 | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | Environment, reference checkouts, the llama.cpp baseline |
 | [docs/MILESTONES.md](docs/MILESTONES.md) | Milestone plan and status |
-| [docs/TOOLCHAIN.md](docs/TOOLCHAIN.md) | Toolchain gate and the cudarc decision |
+| [docs/TOOLCHAIN.md](docs/TOOLCHAIN.md) | Toolchain gate, the cudarc decision, and the HIP backend |
 | [docs/HARDCODING.md](docs/HARDCODING.md) | Audit of model-dependent constants |
 
 ## License

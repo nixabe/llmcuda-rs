@@ -13,8 +13,9 @@ No part of the workspace needs a GPU or a CUDA toolkit to build and test.
 loading, so every crate compiles on any machine and the whole suite runs
 there — which is what CI does.
 
-*Running* device work needs a Turing-or-later GPU with its driver, at runtime.
-Check what the host offers:
+*Running* device work needs, at runtime, either an NVIDIA Turing-or-later GPU
+with its driver (the CUDA backend) or an AMD GPU with its display driver (the
+HIP backend, below). Check what a CUDA host offers:
 
 ```sh
 cargo run -p llmcuda-cuda --bin probe

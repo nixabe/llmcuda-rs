@@ -18,6 +18,25 @@ Device figures above are measured, not quoted — run
 - Usable memory is **47.3 GiB**. The
   VRAM budget in [MODEL.md](MODEL.md) uses the measured figure.
 
+## HIP host
+
+The AMD backend (`llmcuda-hip`) has its own machine. It serves
+`inkling2_loop` only; everything else in this document is about the CUDA
+host above.
+
+| | |
+| --- | --- |
+| GPU | 1× Radeon RX 9070 — 16 GiB, `gfx1201` (RDNA 4), 640 GB/s pin rate |
+| OS | Windows 11 |
+| Driver | 32.0.32029.2010, which supplies HIP (`amdhip64`) and comgr 3.5 |
+| Rust | nightly, pinned by `rust-toolchain.toml` |
+
+`cargo run -p llmcuda-hip --bin hip_probe` reproduces the inventory and
+measures the card's streaming rate (594–615 GB/s), which is what its
+bandwidth-bound kernels are read against. No HIP SDK is installed or needed;
+why, and what was run on the model, are in
+[TOOLCHAIN.md](TOOLCHAIN.md#hip-the-amd-backend).
+
 ## Building
 
 ```sh

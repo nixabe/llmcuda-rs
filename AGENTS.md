@@ -9,6 +9,12 @@ less prescription.
 `llmcuda-rs` is a single-process, three-worker CUDA inference engine for
 `Qwen3.6-35B-A3B` on 3× Quadro RTX 8000 (sm_75, 48 GB, 672 GB/s each).
 
+It is not CUDA-only. A second device backend, HIP (ROCm), runs on AMD
+hardware — one Radeon RX 9070 (`gfx1201`, 16 GiB) — and serves
+`inkling2_loop` there; no Qwen architecture runs on it. CUDA is still the
+target every rule and number below is about. See "Device backends are
+features" under the crate map.
+
 It also serves `Qwen3.8-27B`, the dense sibling — same hybrid layer pattern,
 one SwiGLU MLP per layer instead of a 256-expert mixture, every width
 different. The architecture is chosen from the file's own

@@ -6,6 +6,10 @@ environment: the image contains the `llmcuda` server binary and nothing else —
 no benches, no `probe`, no test harness, no toolchain. Development still
 happens on the host, as [CONTRIBUTING.md](../CONTRIBUTING.md) describes.
 
+The image is the CUDA server only. The HIP (ROCm) server,
+`llmcuda-server-hip`, has no container image; build and run it on the host
+as the [README](../README.md#build-and-run) shows.
+
 ```sh
 docker compose up --build      # build, then serve
 docker compose logs -f         # preflight, then the serving banner

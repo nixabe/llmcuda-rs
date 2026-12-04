@@ -1,0 +1,374 @@
+//! `qwen4exp` on one device, without the server: prefill and decode rates at
+//! chosen depths, and where a pass's time goes.
+//!
+//! A whole-server A/B of this model costs a load of a 35 GB file a session.
+//! This loads once and measures, at each depth in `LLMCUDA_BENCH_DEPTHS`:
+//!
+//! - the prefill rate reaching it, in passes of `LLMCUDA_BENCH_PASS` rows;
+//! - one more pass of that width with the device drained at every named
+//!   intermediate, so its time is attributed to the mixers, the three blocks,
+//!   the combines, the n-gram embedding and the head;
+//! - `LLMCUDA_BENCH_DECODE` one-row steps, each with its logits copied to the
+//!   host and the greedy token fed back, as serving does;
+//! - a few more steps attributed like the pass.
+//!
+//! The attributed runs drain the device dozens of times a layer, so their
+//! total is slower than the rate above them; read their shares, not their sum.
+//!
+//! ```text
+//! CUDA_VISIBLE_DEVICES=0 LLMCUDA_QWEN4_MODEL=<first shard> \
+//!   cargo run --release -p llmcuda-engine --bin bench_qwen4
+//! ```
+//!
+//! - `LLMCUDA_BENCH_TOKENS_FILE`: whitespace-separated token ids to prefill
+//!   from, repeated as needed. Without it the ids are pseudo-random, which
+//!   routes experts unlike text does.
+//! - `LLMCUDA_BENCH_DEPTHS` (default `2048`): comma-separated positions.
+//! - `LLMCUDA_BENCH_PASS` (default 512), `LLMCUDA_BENCH_DECODE` (default 64).
+//! - `LLMCUDA_BENCH_SEQS` (default 1): sequences decoded together.
+//! - `LLMCUDA_QWEN4_ENGRAM`: `device` (default), `host` or `mapped`.
+//!   `mapped` loads in a third of the time and reads its table rows through
+//!   the page cache, so the whole measurement then runs twice and the first
+//!   round — which is the disk — is not reported.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Instant;
+
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
+use llmcuda_cuda::device::driver_available;
+use llmcuda_engine::qwen4::{EngramPlacement, Qwen4Model, Qwen4Pass, Qwen4State};
+use llmcuda_gguf::GgufFile;
+use tracing::{error, info, warn};
+
+fn main() -> ExitCode {
+    llmcuda_log::init_from_args();
+    if !driver_available() {
+        warn!("SKIPPED: no CUDA driver present");
+        return ExitCode::SUCCESS;
+    }
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            error!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn argmax(logits: &[f32]) -> u32 {
+    logits
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map_or(0, |(i, _)| i as u32)
+}
+
+fn env_usize(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(default)
+}
+
+/// Time by section: seconds and how many intervals ended there.
+#[derive(Default)]
+struct Profile {
+    sections: BTreeMap<&'static str, (f64, u32)>,
+}
+
+impl Profile {
+    fn section(name: &str) -> &'static str {
+        match name {
+            "model.input_embed" => "embed",
+            "ple_embd" | "ple_gate" | "ple_gated_value" | "ple_conv_out" => "engram",
+            "hc_norm" => "mixer norm",
+            "hc_inject" => "mixer down+inject",
+            "hc_gate" => "mixer up",
+            "hc_mixed" => "mixer gate",
+            "indexer_k_raw" => "indexer key proj",
+            "linear_attn_out" => "gdn",
+            "attn_output" => "attention (+index)",
+            "ffn_out" => "moe",
+            "hc_combine" | "l_last" => "combine",
+            "result_norm" => "head mixer copy",
+            _ => "other",
+        }
+    }
+
+    fn report(&self, what: &str, total: f64) {
+        info!("{what}: {:.2} ms attributed", total * 1e3);
+        let mut rows: Vec<_> = self.sections.iter().collect();
+        rows.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
+        for (name, (seconds, count)) in rows {
+            info!(
+                "  {name:<22} {:>9.3} ms {:>5.1}%  ({count} intervals)",
+                seconds * 1e3,
+                seconds / total * 100.0
+            );
+        }
+    }
+}
+
+struct Bench {
+    stream: Arc<cudarc::driver::CudaStream>,
+    model: Qwen4Model,
+    source: Vec<u32>,
+}
+
+impl Bench {
+    fn tokens(&self, seq: usize, at: usize, n: usize) -> Vec<u32> {
+        // Each sequence reads the source from its own offset, so sequences
+        // decoded together are not the same text.
+        let shift = seq * 7919;
+        (at..at + n)
+            .map(|i| self.source[(i + shift) % self.source.len()])
+            .collect()
+    }
+
+    fn profiled(
+        &self,
+        pass: &mut Qwen4Pass,
+        state: &mut Qwen4State,
+        tokens: &[u32],
+        profile: &mut Profile,
+    ) -> Result<f64, Box<dyn std::error::Error>> {
+        Cuda::synchronize(&self.stream)?;
+        let start = Instant::now();
+        let mut last = start;
+        let stream = Arc::clone(&self.stream);
+        pass.run_with_waypoints(
+            &self.stream,
+            &self.model,
+            state,
+            tokens,
+            &mut |name, _, _| {
+                Cuda::synchronize(&stream).expect("the device drains");
+                let now = Instant::now();
+                let entry = profile.sections.entry(Profile::section(name)).or_default();
+                entry.0 += (now - last).as_secs_f64();
+                entry.1 += 1;
+                last = now;
+            },
+        )?;
+        Cuda::synchronize(&self.stream)?;
+        let end = Instant::now();
+        let entry = profile.sections.entry("lm head").or_default();
+        entry.0 += (end - last).as_secs_f64();
+        entry.1 += 1;
+        Ok((end - start).as_secs_f64())
+    }
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let Some(path) = std::env::var_os("LLMCUDA_QWEN4_MODEL").map(PathBuf::from) else {
+        warn!("SKIPPED: set LLMCUDA_QWEN4_MODEL to the first shard of a qwen4exp GGUF");
+        return Ok(());
+    };
+    let placement = match std::env::var("LLMCUDA_QWEN4_ENGRAM").as_deref() {
+        Ok("host") => EngramPlacement::Host,
+        Ok("mapped") => EngramPlacement::Mapped,
+        _ => EngramPlacement::Device,
+    };
+    let width = env_usize("LLMCUDA_BENCH_PASS", 512);
+    let decode = env_usize("LLMCUDA_BENCH_DECODE", 64);
+    let seqs = env_usize("LLMCUDA_BENCH_SEQS", 1).max(1);
+    let mut depths: Vec<usize> = std::env::var("LLMCUDA_BENCH_DEPTHS")
+        .unwrap_or_else(|_| "2048".to_owned())
+        .split(',')
+        .filter_map(|d| d.trim().parse().ok())
+        .collect();
+    depths.sort_unstable();
+    let deepest = *depths.last().ok_or("no depth to measure at")?;
+    let max_seq = deepest + width + 2 * decode + 64;
+
+    let ctx = Cuda::open(0)?;
+    let stream = Cuda::default_stream(&ctx);
+    let used = || -> Result<f64, Box<dyn std::error::Error>> {
+        let (free, total) = llmcuda_cuda::memory_info(&ctx)?;
+        Ok((total - free) as f64 / (1u64 << 20) as f64)
+    };
+    let at_start = used()?;
+    let loading = Instant::now();
+    let file = Arc::new(GgufFile::open(&path)?);
+    let model = Qwen4Model::load(&ctx, &stream, &file, placement)?;
+    Cuda::synchronize(&stream)?;
+    let after_model = used()?;
+    info!(
+        "loaded in {:.0} s: weights {:.0} MiB, n-gram table {placement:?}",
+        loading.elapsed().as_secs_f64(),
+        after_model - at_start
+    );
+
+    let vocab = model.config().vocab_size;
+    let source: Vec<u32> = match std::env::var_os("LLMCUDA_BENCH_TOKENS_FILE") {
+        Some(file) => std::fs::read_to_string(file)?
+            .split(|c: char| !c.is_ascii_digit())
+            .filter_map(|t| t.parse().ok())
+            .filter(|&t| t < vocab)
+            .collect(),
+        None => {
+            warn!("no LLMCUDA_BENCH_TOKENS_FILE: pseudo-random ids, which route unlike text");
+            let mut x = 0x5EED_6D17_2026u64;
+            (0..65536)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    (x % u64::from(vocab)) as u32
+                })
+                .collect()
+        }
+    };
+    if source.is_empty() {
+        return Err("the token file holds no ids".into());
+    }
+
+    let mut wide = Qwen4Pass::new(&ctx, &stream, &model, width)?;
+    let mut narrow: Vec<Qwen4Pass> = Vec::new();
+    let mut n = width;
+    while n > 1 {
+        n /= 2;
+        narrow.push(Qwen4Pass::new(&ctx, &stream, &model, n)?);
+    }
+    let mut step = Qwen4Pass::new(&ctx, &stream, &model, 1)?;
+    // Sequences decoded together step through one pass, a row each.
+    let mut batch = if seqs > 1 {
+        let mut pass = Qwen4Pass::new(&ctx, &stream, &model, seqs)?;
+        pass.enable_batch(&ctx, &stream, &model)?;
+        pass.reserve(&stream, &model, max_seq)?;
+        Some(pass)
+    } else {
+        None
+    };
+    wide.reserve(&stream, &model, max_seq)?;
+    step.reserve(&stream, &model, max_seq)?;
+    for pass in &mut narrow {
+        pass.reserve(&stream, &model, max_seq)?;
+    }
+    Cuda::synchronize(&stream)?;
+    let bench = Bench {
+        stream: Arc::clone(&stream),
+        model,
+        source,
+    };
+    let mut host_logits = vec![0f32; vocab as usize];
+
+    // A mapped table's rows are page faults the first time they are read.
+    let rounds = if placement == EngramPlacement::Mapped {
+        2
+    } else {
+        1
+    };
+    for round in 0..rounds {
+        let report = round + 1 == rounds;
+        let mut states: Vec<Qwen4State> = (0..seqs)
+            .map(|_| wide.new_state(&stream, &bench.model, max_seq))
+            .collect::<Result<_, _>>()?;
+        Cuda::synchronize(&stream)?;
+        if round == 0 {
+            info!(
+                "passes of {width} rows and narrower, {seqs} sequence(s) of {max_seq}: {:.0} MiB",
+                used()? - after_model
+            );
+        }
+
+        for &depth in &depths {
+            // --- prefill to the depth ----------------------------------------
+            Cuda::synchronize(&stream)?;
+            let start = Instant::now();
+            let mut rows = 0usize;
+            for (s, state) in states.iter_mut().enumerate() {
+                while state.position() < depth {
+                    let left = depth - state.position();
+                    let pass = if left >= width {
+                        &mut wide
+                    } else {
+                        narrow
+                            .iter_mut()
+                            .find(|p| p.tokens() <= left)
+                            .unwrap_or(&mut step)
+                    };
+                    let n = pass.tokens();
+                    let tokens = bench.tokens(s, state.position(), n);
+                    pass.run(&stream, &bench.model, state, &tokens)?;
+                    rows += n;
+                }
+            }
+            Cuda::synchronize(&stream)?;
+            let seconds = start.elapsed().as_secs_f64();
+            if rows > 0 && report {
+                info!(
+                    "prefill to {depth}: {rows} rows in {:.2} s, {:.0} tok/s",
+                    seconds,
+                    rows as f64 / seconds
+                );
+            }
+
+            // --- one attributed pass -----------------------------------------
+            let mut profile = Profile::default();
+            let tokens = bench.tokens(0, states[0].position(), width);
+            let total = bench.profiled(&mut wide, &mut states[0], &tokens, &mut profile)?;
+            if report {
+                profile.report(&format!("one {width}-row pass at {depth}"), total);
+            }
+
+            // --- decode -------------------------------------------------------
+            let mut next: Vec<u32> = (0..seqs)
+                .map(|s| bench.tokens(s, states[s].position(), 1)[0])
+                .collect();
+            for round in 0..2 {
+                Cuda::synchronize(&stream)?;
+                let start = Instant::now();
+                for _ in 0..decode {
+                    match batch.as_mut() {
+                        None => {
+                            step.run(&stream, &bench.model, &mut states[0], &[next[0]])?;
+                            Cuda::copy_to_host(&stream, step.logits(), 0, &mut host_logits)?;
+                            next[0] = argmax(&host_logits);
+                        }
+                        Some(pass) => {
+                            let mut together: Vec<&mut Qwen4State> = states.iter_mut().collect();
+                            pass.run_batch(&stream, &bench.model, &mut together, &next)?;
+                            let logits = pass.batch_logits().expect("enabled above");
+                            for (row, token) in next.iter_mut().enumerate() {
+                                Cuda::copy_to_host(
+                                    &stream,
+                                    logits,
+                                    row * vocab as usize,
+                                    &mut host_logits,
+                                )?;
+                                *token = argmax(&host_logits);
+                            }
+                        }
+                    }
+                }
+                let seconds = start.elapsed().as_secs_f64();
+                if round == 1 && report {
+                    info!(
+                        "decode at {depth}, {seqs} sequence(s): {:.1} tok/s aggregate, {:.2} ms a step",
+                        (decode * seqs) as f64 / seconds,
+                        seconds / decode as f64 * 1e3
+                    );
+                }
+            }
+
+            let mut profile = Profile::default();
+            let mut total = 0.0;
+            const STEPS: usize = 8;
+            for _ in 0..STEPS {
+                total += bench.profiled(&mut step, &mut states[0], &[next[0]], &mut profile)?;
+            }
+            for (seconds, _) in profile.sections.values_mut() {
+                *seconds /= STEPS as f64;
+            }
+            if report {
+                profile.report(&format!("one decode step at {depth}"), total / STEPS as f64);
+            }
+        }
+    }
+    Ok(())
+}

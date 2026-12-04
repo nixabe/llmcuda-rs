@@ -141,6 +141,10 @@ name = "bench_moe_mma"
 required-features = ["cuda"]
 
 [[bin]]
+name = "bench_qwen4"
+required-features = ["cuda"]
+
+[[bin]]
 name = "bench_router"
 required-features = ["cuda"]
 

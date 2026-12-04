@@ -40,6 +40,15 @@ const DEFAULT_MODEL_PATH: &str = "models/Qwen3.6-35B-A3B-GGUF/Qwen3.6-35B-A3B-UD
 /// `--token-budget` when it is not given, for every model but a decision one.
 const DEFAULT_TOKEN_BUDGET: u32 = 4096;
 
+/// Where a `qwen4exp` model's n-gram embedding table is held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum EngramHome {
+    /// In VRAM, with the rest of the weights.
+    Device,
+    /// In host RAM.
+    Host,
+}
+
 /// Which speculative decoder to run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum SpecType {
@@ -170,6 +179,14 @@ struct Args {
     /// reads one row a token, widened on the host to the same values
     #[arg(long, env = "LLMCUDA_HOST_EMBEDDINGS")]
     host_embeddings: bool,
+
+    /// qwen4exp only: where the n-gram embedding table (Engram) is held. It
+    /// is a third of the file — 10.7 GiB at IQ4_NL — and a position reads
+    /// sixteen 72-byte rows of it. `device` holds it in VRAM and gathers
+    /// rows with a kernel; `host` copies it into RAM at load and uploads
+    /// each position's rows. Neither reads the disk while serving.
+    #[arg(long, env = "LLMCUDA_ENGRAM", value_enum, default_value_t = EngramHome::Device)]
+    engram: EngramHome,
 
     /// inkling2_loop with --spec-type spec-dflash only: positions of
     /// context the drafter's full-attention layer keeps for a sequence
@@ -840,6 +857,38 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     }
+    let is_qwen4 = model.qwen4.is_some();
+    if let Some(q4) = model.qwen4.as_mut() {
+        // What its runtime does not do is refused here, by flag, rather
+        // than at the first request.
+        let per_slot = args.total_context / args.slots_per_worker.max(1);
+        let dense_limit = q4.sparse_budget + q4.sparse_block - 1;
+        let refusal = if !matches!(args.spec_type, SpecType::None) {
+            Some("speculative decoding is not implemented for it; use --spec-type none".to_owned())
+        } else if args.mmproj.is_some() {
+            Some("images are not implemented for it; drop --mmproj".to_owned())
+        } else if per_slot > dense_limit {
+            Some(format!(
+                "a sequence is limited to {dense_limit} positions: past that an attention                  layer reads only the blocks its indexer selects, which is not implemented.                  -c {} -s {} asks for {per_slot} a slot; use -c {} or less",
+                args.total_context,
+                args.slots_per_worker,
+                dense_limit * args.slots_per_worker.max(1)
+            ))
+        } else {
+            None
+        };
+        if let Some(why) = refusal {
+            error!("model            FAIL — qwen4exp: {why}");
+            return std::process::ExitCode::FAILURE;
+        }
+        q4.engram_on_host = args.engram == EngramHome::Host;
+    } else if args.engram != EngramHome::Device {
+        error!(
+            "model            FAIL — --engram places the n-gram table of a qwen4exp model;              {} has none",
+            model.architecture
+        );
+        return std::process::ExitCode::FAILURE;
+    }
     if is_k2 && args.no_jinja {
         error!("K2-Horizon requires its IFM chat template; --no-jinja is unsupported");
         return std::process::ExitCode::FAILURE;
@@ -1171,6 +1220,22 @@ fn main() -> std::process::ExitCode {
             }
         }
     }
+    if model.qwen4.is_some_and(|q4| q4.engram_on_host) {
+        let table = llmcuda_gguf::GgufFile::open(&args.model)
+            .ok()
+            .and_then(|f| {
+                f.tensor_bytes("per_layer_token_embd.weight")
+                    .map(<[u8]>::len)
+            })
+            .unwrap_or(0) as u64;
+        vram.weights_bytes = vram.weights_bytes.saturating_sub(table);
+        info!(
+            "\nengram           {:.2} GiB n-gram table held in host memory",
+            size::gib(table)
+        );
+    } else if model.qwen4.is_some() {
+        info!("\nengram           n-gram table held on the device");
+    }
     let usable = devices[0].total_memory;
     let headroom = vram.headroom_bytes(usable);
     info!(
@@ -1250,6 +1315,8 @@ fn main() -> std::process::ExitCode {
         // resume from a prefix (a restored prefix has no final hidden states
         // for the head to read), so an arena would pin host RAM nothing reads.
         _ if decisions => SnapshotArenaSize::NONE,
+        // qwen4exp's runtime keeps no snapshots.
+        _ if is_qwen4 => SnapshotArenaSize::NONE,
         Some(size::FULL_COVERAGE) => full_coverage,
         Some(budget) => for_budget(budget),
         // Default to full coverage, bounded by a share of what the host can

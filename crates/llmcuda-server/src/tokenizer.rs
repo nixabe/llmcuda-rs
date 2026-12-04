@@ -185,7 +185,7 @@ pub fn chat_template_from_gguf(path: &Path) -> Result<Option<String>, TokenizerE
 }
 
 /// Load the GPT-2 byte-level BPE from a GGUF file, split by its
-/// `tokenizer.ggml.pre` (`qwen35`, `k2-horizon` or `inkling2`).
+/// `tokenizer.ggml.pre` (`qwen35`, `qwen4`, `k2-horizon` or `inkling2`).
 pub fn from_gguf(path: &Path) -> Result<Tokenizer, TokenizerError> {
     let gguf = GgufFile::open(path)?;
     let tokens = gguf
@@ -197,6 +197,9 @@ pub fn from_gguf(path: &Path) -> Result<Tokenizer, TokenizerError> {
     // `ignore_merges`).
     let (pattern, invert, ignore_merges) = match gguf.get_str("tokenizer.ggml.pre") {
         Some("qwen35") => (QWEN35_PATTERN, true, false),
+        // llama.cpp reads `qwen4` as the qwen35 split with `ignore_merges`
+        // (`llama_vocab::impl::load`, src/llama-vocab.cpp).
+        Some("qwen4") => (QWEN35_PATTERN, true, true),
         Some("k2-horizon") => (K2_PATTERN, false, false),
         Some("inkling2") => (INKLING2_PATTERN, false, true),
         _ => {
@@ -373,6 +376,47 @@ mod tests {
         );
         let (_, eog) = pieces_from_gguf(&path).unwrap();
         assert!(eog.contains(&200_006));
+    }
+
+    /// Token ids llama.cpp 59b716523's `llama-tokenize --no-bos` produced
+    /// for the same text and file. `qwen4` is the qwen35 split with
+    /// `ignore_merges`.
+    #[test]
+    fn qwen4_tokenizer_matches_llama_cpp() {
+        let Some(path) = std::env::var_os("LLMCUDA_QWEN4_MODEL").map(PathBuf::from) else {
+            eprintln!("SKIPPED: set LLMCUDA_QWEN4_MODEL");
+            return;
+        };
+        let tokenizer = from_gguf(&path).unwrap();
+        let ids = tokenizer
+            .encode(
+                "The capital of Japan is Tokyo. The capital of France is Paris. \
+                 The capital of Italy is",
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            ids.get_ids(),
+            [
+                760, 6511, 314, 6124, 369, 25358, 13, 561, 6511, 314, 9338, 369, 11751, 13, 561,
+                6511, 314, 14898, 369
+            ]
+        );
+        let ids = tokenizer
+            .encode(
+                "<|im_start|>user\nHello, wörld! 12345 don't  stop—ok?\n\tfn main() \
+                 { println!(\"hi\"); }<|im_end|>\n<|im_start|>assistant\n<think>",
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            ids.get_ids(),
+            [
+                248045, 846, 198, 9419, 11, 288, 9137, 497, 0, 220, 16, 17, 18, 19, 20, 1459, 914,
+                220, 2842, 2218, 547, 30, 198, 38763, 1822, 363, 313, 13356, 16715, 5834, 4876,
+                333, 248046, 198, 248045, 74455, 198, 248068
+            ]
+        );
     }
 
     #[test]

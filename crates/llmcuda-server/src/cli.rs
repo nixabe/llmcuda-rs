@@ -7,6 +7,14 @@
 //! here links a device backend: what a flag *does* is `main.rs`'s business.
 //! The flags are documented in `docs/CLI.md`.
 
+// The lint fires on the code `#[derive(Parser)]` generates for `Args`, which a
+// lint level on the struct does not reach. An unoptimized `llmcuda --help`
+// and a full parse both run on Windows' 1 MiB main-thread stack.
+#![allow(
+    clippy::large_unopt_stack_frames,
+    reason = "clap's derive for a struct of this many flags; not our code to split"
+)]
+
 use clap::{Parser, ValueEnum};
 use llmcuda_model::KvCacheType;
 use std::path::PathBuf;

@@ -205,7 +205,7 @@ impl Line {
 
     /// The mean of `y`, once there is a sample.
     fn mean(&self) -> Option<f64> {
-        (self.w > 0.0).then(|| self.y / self.w)
+        (self.w > 0.0).then_some(self.y / self.w)
     }
 
     /// `(a, b)`, once the samples are spread over `x` enough to tell the

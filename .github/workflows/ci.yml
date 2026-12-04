@@ -41,6 +41,17 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # `llmcuda-gui` is a workspace member, so `--workspace` builds it, and
+      # gpui's Linux backend links fontconfig, freetype, xkbcommon and
+      # wayland through pkg-config. The runner image does not promise their
+      # headers. Nothing else in the workspace wants a system package.
+      - name: GUI system libraries
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libfontconfig-dev libfreetype-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libxcb1-dev libx11-xcb-dev libvulkan-dev
+
       - name: Formatting
         run: cargo fmt --all --check
 

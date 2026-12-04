@@ -8,7 +8,7 @@
 //!
 //! With no HIP runtime, or no device, every test reports a skip.
 
-use llmcuda_backend::{Backend, KernelLaunch, LaunchDims};
+use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
 use llmcuda_hip::Hip;
 
 type Device = <Hip as Backend>::Device;
@@ -435,6 +435,69 @@ extern "C" __global__ void wmma(const unsigned short* in, float* out) {
             let want = 1.0 + (0..16).map(|k| a(i, k) * b(k, j)).sum::<f32>();
             let at = (j + 16 * (i / 8)) * 8 + i % 8;
             assert_eq!(got[at], want, "C[{i}][{j}]");
+        }
+    }
+}
+
+/// `wm_scale_i8`, the int8 to binary16 step of every q8_0 cache read and
+/// low-bit weight, against the correctly rounded binary16 of `q * d`: every
+/// int8 times every finite binary16 scale, subnormal products included.
+#[test]
+fn int8_times_a_scale_is_the_correctly_rounded_product() {
+    let Some((device, stream)) = open() else {
+        return;
+    };
+    let source = concat!(
+        include_str!("../src/kernels/native/wmma.h"),
+        r#"
+extern "C" __global__ void scale_i8(const unsigned short* d, unsigned short* out, int scales) {
+    const int t = blockIdx.x * blockDim.x + threadIdx.x;
+    const int s = t >> 5, g = t & 31;
+    if (s >= scales) return;
+    wm_v8i8 q;
+    for (int e = 0; e < 8; ++e) q[e] = (signed char)(8 * g + e - 128);
+    const wm_v8h h = wm_scale_i8(q, d[s]);
+    __builtin_memcpy(out + (long long)s * 256 + 8 * g, &h, 16);
+}
+"#
+    );
+    let k = kernel(&device, source, "dialect_scale_i8", "scale_i8");
+    let scales: Vec<u16> = (0..=u16::MAX)
+        .filter(|&b| half::f16::from_bits(b).is_finite())
+        .collect();
+    let n = scales.len();
+    let data = Hip::upload(&stream, &scales).expect("upload");
+    let mut out = Hip::alloc_zeros::<u16>(&stream, n * 256).expect("alloc");
+    let count = n as i32;
+    let mut launch = Hip::launch(&stream, &k);
+    launch.buffer(&data);
+    launch.buffer_mut(&mut out);
+    launch.arg(&count);
+    // SAFETY: three parameters; thread t writes eight elements of scale
+    // t / 32's 256, and threads past the last scale return.
+    unsafe {
+        launch.launch(LaunchDims {
+            grid_dim: ((n * 32).div_ceil(256) as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        })
+    }
+    .expect("launch");
+    drop(launch);
+    let got = Hip::download(&stream, &out).expect("download");
+    for (s, &bits) in scales.iter().enumerate() {
+        let d = half::f16::from_bits(bits).to_f64();
+        for i in 0..256 {
+            let q = i as f64 - 128.0;
+            let want = half::f16::from_f64(q * d);
+            let have = half::f16::from_bits(got[s * 256 + i]);
+            // Zero's sign is the product's: either is the same value.
+            assert!(
+                have.to_bits() == want.to_bits() || (have.to_f64() == 0.0 && want.to_f64() == 0.0),
+                "{q} * {d:e} ({bits:#06x}): {have:e} ({:#06x}), want {want:e} ({:#06x})",
+                have.to_bits(),
+                want.to_bits()
+            );
         }
     }
 }

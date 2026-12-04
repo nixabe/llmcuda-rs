@@ -148,9 +148,11 @@ __device__ __forceinline__ wm_v8h hg_weights(
     const unsigned char* w, const unsigned short* ws, int n, int k, int K, float wscale,
     int partner) {
   if (FMT == 0) {
+    // The prefill GEMM waits on this between its load and its product, and
+    // the conversion an element is the shorter wait (wm_scale_i8_cvt).
     wm_v8i8 q;
     __builtin_memcpy(&q, w + (long long)n * K + k, 8);
-    return wm_scale_i8(q, ws[(long long)n * (K >> 5) + (k >> 5)]);
+    return wm_scale_i8_cvt(q, ws[(long long)n * (K >> 5) + (k >> 5)]);
   }
   if (FMT == 1) {
     wm_v8u16 b;

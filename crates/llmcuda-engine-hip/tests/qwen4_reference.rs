@@ -42,6 +42,12 @@ use llmcuda_engine_hip::qwen4::{EngramPlacement, Qwen4Model, Qwen4Pass};
 use llmcuda_kernels::compare::compare;
 use llmcuda_kernels::qwen4;
 
+/// One test at a time on the device. Each loads the 12 GiB model: run
+/// together, cargo's test threads oversubscribe the 16 GiB card, the
+/// driver spills into host memory, and on a 32 GiB host that exhausted
+/// the commit limit and took the machine down.
+static DEVICE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 const LOGIT_COSINE: f32 = 0.98;
 /// Floor on the residual after every layer, free-running: the CUDA
 /// reference test's floor for the reference against llama.cpp.
@@ -60,6 +66,9 @@ fn argmax(x: &[f32]) -> usize {
 
 #[test]
 fn prefill_then_steps_match_the_reference() {
+    let _device = DEVICE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let Some(file) = qwen4_common::model() else {
         return;
     };
@@ -150,6 +159,9 @@ fn prefill_then_steps_match_the_reference() {
 /// separates the two smoothly.
 #[test]
 fn every_layer_tracks_the_reference() {
+    let _device = DEVICE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let Some(file) = qwen4_common::model() else {
         return;
     };
@@ -238,6 +250,9 @@ fn every_layer_tracks_the_reference() {
 /// and close, not identical, for a table in another format.
 #[test]
 fn an_alternate_table_is_the_one_read() {
+    let _device = DEVICE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let Some(file) = qwen4_common::model() else {
         return;
     };
@@ -284,6 +299,9 @@ fn an_alternate_table_is_the_one_read() {
 /// cache is, and compared with the binary16 cache's.
 #[test]
 fn a_q8_0_cache_tracks_the_reference() {
+    let _device = DEVICE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     use llmcuda_model::config::{KvCacheType, KvCacheTypes};
     let Some(file) = qwen4_common::model() else {
         return;
@@ -360,6 +378,9 @@ fn a_q8_0_cache_tracks_the_reference() {
 /// expert on the device, bit for bit.
 #[test]
 fn host_resident_experts_change_nothing() {
+    let _device = DEVICE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let Some(file) = qwen4_common::model() else {
         return;
     };

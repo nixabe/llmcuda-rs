@@ -496,7 +496,9 @@ impl InklingBudget {
 /// (docs/MODEL.md, "Fitting 256K positions in 16 GiB"), each rounded up:
 /// a bare context with every kernel module loaded is 168 MiB; the prefill
 /// passes take 172 MiB and a further 1 MiB a row of the widest (428 MiB at
-/// 256 rows, 684 at 512, 2,124 at 2,048); a decode step takes 20 MiB, and
+/// 256 rows, 684 at 512, 2,124 at 2,048), less the tenth of a MiB a row
+/// (ten planes of the hidden width and one of the heads', in fp32) that a
+/// pass has since shared between stages; a decode step takes 20 MiB, and
 /// there is one a batch width, or eight when a drafter makes steps of
 /// windows. A drafter is its file and, a slot, its context caches.
 fn inkling_budget(
@@ -539,7 +541,7 @@ fn inkling_budget(
         _ => 0,
     };
     Ok(InklingBudget {
-        scratch: (172 + pass_rows + 20 * steps) * MIB,
+        scratch: (172 + pass_rows - pass_rows / 10 + 20 * steps) * MIB,
         context: 192 * MIB,
         host_embeddings,
         drafter,

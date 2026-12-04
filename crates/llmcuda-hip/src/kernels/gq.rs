@@ -212,6 +212,7 @@ impl Matrix {
 pub struct GqKernels {
     quantize: CudaFunction,
     route: CudaFunction,
+    route_256: CudaFunction,
     sort: CudaFunction,
     combine: CudaFunction,
     qk_prep: CudaFunction,
@@ -294,6 +295,7 @@ impl GqKernels {
         let mut out = Self {
             quantize: k("gq_quantize_q8_1")?,
             route: k("gq_moe_route")?,
+            route_256: k("gq_moe_route_256")?,
             sort: k("gq_moe_sort")?,
             combine: k("gq_moe_combine")?,
             qk_prep: k("gq_qk_prep")?,
@@ -574,7 +576,12 @@ impl GqKernels {
             return Ok(());
         }
         let (t, e, k32) = (tokens as i32, experts as i32, k as i32);
-        let mut l = Cuda::launch(stream, &self.route);
+        let f = if experts <= 256 {
+            &self.route_256
+        } else {
+            &self.route
+        };
+        let mut l = Cuda::launch(stream, f);
         l.arg(&logits)
             .arg(&t)
             .arg(&e)

@@ -77,6 +77,48 @@ __device__ __forceinline__ float gq_wave_max(float v) {
   return v;
 }
 
+// The sum of `v` over a block of whole waves (at most 1,024 threads), on
+// every thread. `red` is 32 floats of shared scratch, free on entry.
+__device__ __forceinline__ float gq_block_sum(float v, float* red) {
+  const int j = threadIdx.x;
+  const float s = gq_wave_sum(v);
+  if ((j & 31) == 0) red[j >> 5] = s;
+  __syncthreads();
+  if (j < 32) {
+    float r = j < (int)(blockDim.x >> 5) ? red[j] : 0.0f;
+    r = gq_wave_sum(r);
+    if (j == 0) red[0] = r;
+  }
+  __syncthreads();
+  const float total = red[0];
+  __syncthreads();
+  return total;
+}
+
+// The exclusive prefix of `v` over a block's threads in order, and its total
+// in `*total`. `sh` is 32 words of shared scratch, free on entry and on
+// return.
+__device__ __forceinline__ unsigned gq_block_scan(unsigned v, unsigned* sh, unsigned* total) {
+  const int j = threadIdx.x, lane = j & 31, w = j >> 5, nw = (int)(blockDim.x >> 5);
+  unsigned inc = v;
+  for (int o = 1; o < 32; o <<= 1) {
+    const unsigned n = __shfl_up_sync(0xffffffffu, inc, o);
+    if (lane >= o) inc += n;
+  }
+  if (lane == 31) sh[w] = inc;
+  __syncthreads();
+  unsigned before = 0u, all = 0u;
+  for (int c = 0; c < nw; ++c) {
+    const unsigned x = sh[c];
+    if (c < w) before += x;
+    all += x;
+  }
+  __syncthreads();
+  *total = all;
+  return before + inc - v;
+}
+
+
 __device__ __forceinline__ float gq_silu(float x) { return x / (1.0f + expf(-x)); }
 __device__ __forceinline__ float gq_sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
 
@@ -212,23 +254,30 @@ __device__ __forceinline__ void gq_mv_rows(const uint8_t* __restrict__ vx, long 
 // One wave a token: softmax over `E` logits, the `k` largest probabilities
 // (ties to the lower expert), renormalized to sum to one —
 // `llmcuda_kernels::moe::route_token`. `E` is at most 32 a lane, 1,024.
-extern "C" __global__ void gq_moe_route(const float* __restrict__ logits, int T, int E, int k,
-                                        int* __restrict__ ids, float* __restrict__ weights) {
+//
+// `PER` is a lane's share of the logits at most, a constant so that `v`
+// stays in registers: an array indexed at run time is spilled to scratch,
+// which made a decode step's routing several times its arithmetic.
+template <int PER>
+__device__ __forceinline__ void gq_moe_route_t(const float* __restrict__ logits, int T, int E,
+                                               int k, int* __restrict__ ids,
+                                               float* __restrict__ weights) {
   const int lane = threadIdx.x & 31;
   const int t = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
   if (t >= T) return;
   const float* l = logits + (long long)t * E;
-  float v[32];
-  const int per = (E + 31) / 32;
+  float v[PER];
   float mx = -GQ_INF;
-  for (int i = 0; i < per; ++i) {
+#pragma unroll
+  for (int i = 0; i < PER; ++i) {
     const int e = i * 32 + lane;
     v[i] = e < E ? l[e] : -GQ_INF;
     mx = fmaxf(mx, v[i]);
   }
   mx = gq_wave_max(mx);
   float s = 0.0f;
-  for (int i = 0; i < per; ++i) {
+#pragma unroll
+  for (int i = 0; i < PER; ++i) {
     const int e = i * 32 + lane;
     v[i] = e < E ? expf(v[i] - mx) : -1.0f;
     s += e < E ? v[i] : 0.0f;
@@ -238,7 +287,8 @@ extern "C" __global__ void gq_moe_route(const float* __restrict__ logits, int T,
   for (int r = 0; r < k; ++r) {
     float best = -1.0f;
     int bi = 0x7fffffff;
-    for (int i = 0; i < per; ++i) {
+#pragma unroll
+    for (int i = 0; i < PER; ++i) {
       const int e = i * 32 + lane;
       if (e < E && (v[i] > best || (v[i] == best && e < bi))) {
         best = v[i];
@@ -253,7 +303,9 @@ extern "C" __global__ void gq_moe_route(const float* __restrict__ logits, int T,
         bi = oi;
       }
     }
-    if ((bi & 31) == lane) v[bi >> 5] = -1.0f;
+#pragma unroll
+    for (int i = 0; i < PER; ++i)
+      if (bi == i * 32 + lane) v[i] = -1.0f;
     if (lane == 0) {
       ids[t * k + r] = bi;
       weights[t * k + r] = best / s;
@@ -264,6 +316,17 @@ extern "C" __global__ void gq_moe_route(const float* __restrict__ logits, int T,
     const float inv = picked > 0.0f ? 1.0f / picked : 0.0f;
     for (int r = 0; r < k; ++r) weights[t * k + r] = picked > 0.0f ? weights[t * k + r] * inv : 1.0f / k;
   }
+}
+
+extern "C" __global__ void gq_moe_route(const float* __restrict__ logits, int T, int E, int k,
+                                        int* __restrict__ ids, float* __restrict__ weights) {
+  gq_moe_route_t<32>(logits, T, E, k, ids, weights);
+}
+
+// As gq_moe_route, for at most 256 experts.
+extern "C" __global__ void gq_moe_route_256(const float* __restrict__ logits, int T, int E, int k,
+                                            int* __restrict__ ids, float* __restrict__ weights) {
+  gq_moe_route_t<8>(logits, T, E, k, ids, weights);
 }
 
 // Group the `npairs` (token, slot) pairs by expert: `sorted` lists the pairs
@@ -287,16 +350,24 @@ extern "C" __global__ void gq_moe_sort(const int* __restrict__ ids, int npairs, 
     count[e] = n;
   }
   __syncthreads();
-  if (threadIdx.x == 0) {
-    int s = 0, c = 0;
-    for (int e = 0; e < E; ++e) {
-      start[e] = s;
-      cstart[e] = c;
-      s += count[e];
-      c += (count[e] + width - 1) / width;
+  // Each expert's first pair and first chunk: exclusive prefixes of the
+  // counts and of their chunks, a block of experts at a time.
+  __shared__ unsigned scan[32];
+  unsigned s = 0u, c = 0u;
+  for (int base = 0; base < E; base += blockDim.x) {
+    const int e = base + threadIdx.x;
+    const unsigned n = e < E ? (unsigned)count[e] : 0u;
+    unsigned all_n, all_c;
+    const unsigned at = gq_block_scan(n, scan, &all_n);
+    const unsigned cat = gq_block_scan((n + width - 1) / width, scan, &all_c);
+    if (e < E) {
+      start[e] = (int)(s + at);
+      cstart[e] = (int)(c + cat);
     }
-    nchunks[0] = c;
+    s += all_n;
+    c += all_c;
   }
+  if (threadIdx.x == 0) nchunks[0] = (int)c;
   __syncthreads();
   for (int e = threadIdx.x; e < E; e += blockDim.x) {
     int at = start[e];
@@ -695,24 +766,6 @@ extern "C" __global__ void gq_gdn_norm_gate(const float* __restrict__ out,
   gated[at] = x * scale * norm[j] * gq_sigmoid(z);
 }
 
-// The sum of `v` over a block of whole waves (at most 1,024 threads), on
-// every thread. `red` is 32 floats of shared scratch, free on entry.
-__device__ __forceinline__ float gq_block_sum(float v, float* red) {
-  const int j = threadIdx.x;
-  const float s = gq_wave_sum(v);
-  if ((j & 31) == 0) red[j >> 5] = s;
-  __syncthreads();
-  if (j < 32) {
-    float r = j < (int)(blockDim.x >> 5) ? red[j] : 0.0f;
-    r = gq_wave_sum(r);
-    if (j == 0) red[0] = r;
-  }
-  __syncthreads();
-  const float total = red[0];
-  __syncthreads();
-  return total;
-}
-
 // Store a normalized indexer row: thread `j` holds `y`, element `j`; the
 // first `2 * half` are rotated to `position` as the reference's
 // index_rotate rotates them (the angle in f64), the rest stored as they are.
@@ -789,29 +842,6 @@ extern "C" __global__ void gq_index_pool(const float* __restrict__ raw, float* _
   float sum = complete == 0 ? carry : 0.0f;
   for (int row = open > p0 ? open - p0 : 0; row < t; ++row) sum += raw[(long long)row * d + j];
   partial[j] = sum;
-}
-
-// The exclusive prefix of `v` over a block's threads in order, and its total
-// in `*total`. `sh` is 32 words of shared scratch, free on entry and on
-// return.
-__device__ __forceinline__ unsigned gq_block_scan(unsigned v, unsigned* sh, unsigned* total) {
-  const int j = threadIdx.x, lane = j & 31, w = j >> 5, nw = (int)(blockDim.x >> 5);
-  unsigned inc = v;
-  for (int o = 1; o < 32; o <<= 1) {
-    const unsigned n = __shfl_up_sync(0xffffffffu, inc, o);
-    if (lane >= o) inc += n;
-  }
-  if (lane == 31) sh[w] = inc;
-  __syncthreads();
-  unsigned before = 0u, all = 0u;
-  for (int c = 0; c < nw; ++c) {
-    const unsigned x = sh[c];
-    if (c < w) before += x;
-    all += x;
-  }
-  __syncthreads();
-  *total = all;
-  return before + inc - v;
 }
 
 // The widest indexer head a lane's registers take.

@@ -1262,3 +1262,97 @@ fn indexer_case(ix: llmcuda_hip::kernels::qwen4::Indexer, pieces: &[usize]) {
         assert!(max < 1e-4, "{what}: max-abs {max}");
     }
 }
+
+/// Routing and the expert sort alone, at qwen4exp's 256 experts and past
+/// the 256 the short router holds (600), at decode's one token and wider:
+/// the experts and the order of the sorted pairs and chunks exactly, the
+/// weights to the reference's rounding. Every fourth logit repeats its
+/// neighbour's, so ties are broken as the reference breaks them.
+#[test]
+fn routing_and_the_expert_sort_match_the_reference() {
+    if !llmcuda_hip::device::driver_available() {
+        println!("SKIPPED: no HIP runtime present");
+        return;
+    }
+    let ctx = Hip::open(0).expect("device 0");
+    let stream = Hip::default_stream(&ctx);
+    let kernels = GqKernels::new(&ctx, &[], &[]).expect("compiles");
+    let mut rng = Rng(59);
+    let k = 8;
+    for experts in [256usize, 600] {
+        for tokens in [1usize, 37, 300] {
+            let mut logits: Vec<f32> = (0..tokens * experts).map(|_| rng.uniform() * 4.0).collect();
+            for i in (1..logits.len()).step_by(4) {
+                logits[i] = logits[i - 1];
+            }
+            let pairs = tokens * k;
+            for width in [1usize, 8, 16] {
+                let max_chunks = GqKernels::max_chunks(pairs, experts, width);
+                let dl = Hip::upload(&stream, &logits).unwrap();
+                let ids = Hip::alloc_zeros::<i32>(&stream, pairs).unwrap();
+                let wts = Hip::alloc_zeros::<f32>(&stream, pairs).unwrap();
+                let sorted = Hip::alloc_zeros::<i32>(&stream, pairs).unwrap();
+                let chunks = Hip::alloc_zeros::<i32>(&stream, 3 * max_chunks).unwrap();
+                let nchunks = Hip::alloc_zeros::<i32>(&stream, 1).unwrap();
+                let a = |b: &dyn Addr| b.addr(&stream);
+                // SAFETY: every buffer is sized for its call as documented.
+                unsafe {
+                    kernels
+                        .route(&stream, a(&dl), tokens, experts, k, a(&ids), a(&wts))
+                        .unwrap();
+                    kernels
+                        .sort(
+                            &stream,
+                            a(&ids),
+                            pairs,
+                            experts,
+                            width,
+                            a(&sorted),
+                            a(&chunks),
+                            a(&nchunks),
+                        )
+                        .unwrap();
+                }
+                let got_ids = Hip::download(&stream, &ids).unwrap();
+                let got_wts = Hip::download(&stream, &wts).unwrap();
+                let mut want_wts = Vec::new();
+                for t in 0..tokens {
+                    let route = llmcuda_kernels::moe::router::route_token(
+                        &logits[t * experts..][..experts],
+                        k,
+                    );
+                    let want: Vec<i32> = route.expert_ids.iter().map(|&e| e as i32).collect();
+                    assert_eq!(
+                        got_ids[t * k..][..k],
+                        want[..],
+                        "{experts} experts, token {t} of {tokens}"
+                    );
+                    want_wts.extend(route.weights);
+                }
+                for (g, w) in got_wts.iter().zip(&want_wts) {
+                    assert!((g - w).abs() < 1e-5, "weights {g} against {w}");
+                }
+                // The sort: pairs by expert ascending, each expert's pairs in
+                // order, then its chunks of `width`.
+                let mut want_sorted = Vec::new();
+                let mut want_chunks = Vec::new();
+                for e in 0..experts as i32 {
+                    let first = want_sorted.len();
+                    want_sorted.extend((0..pairs as i32).filter(|&p| got_ids[p as usize] == e));
+                    let n = want_sorted.len() - first;
+                    for c in (0..n).step_by(width) {
+                        want_chunks.extend([e, (first + c) as i32, width.min(n - c) as i32]);
+                    }
+                }
+                let n = Hip::download(&stream, &nchunks).unwrap()[0] as usize;
+                assert_eq!(n * 3, want_chunks.len(), "chunks at width {width}");
+                assert_eq!(Hip::download(&stream, &sorted).unwrap(), want_sorted);
+                assert_eq!(
+                    Hip::download(&stream, &chunks).unwrap()[..3 * n],
+                    want_chunks[..]
+                );
+            }
+            println!("route and sort: {tokens} tokens over {experts} experts, widths 1, 8, 16");
+        }
+    }
+}

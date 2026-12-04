@@ -727,6 +727,15 @@ sequence), RX 9070 driving the desktop as well:
 | Prefill, 4,096 positions in passes of 512 | 1,160–1,176 positions/s, device time |
 | Decode a step after 512 | 9.2–9.7 ms by the host clock, unprofiled (103–109 tok/s) |
 | Decode a step after 4,096 | 10.4 ms by the host clock, unprofiled (97 tok/s) |
+| Prefill, 200,704 positions in passes of 512, the 200K configuration | 739 positions/s, device time (1,045 in the first pass, 595 in the last); no pass over 1.5 s |
+| Decode a step after 200,704, the 200K configuration | 18.5 ms by the host clock, unprofiled (54 tok/s); 7.9 ms of it routed experts, 3.2 the indexer |
+| The server in the 200K configuration, a 187,123-token prompt streamed | first token 303.2 s (617 tokens/s), then 55.3 tokens/s |
+
+The 200K configuration is what fits beside the desktop: q8_0 attention
+caches, `--engram host`, and the first 11 layers' routed experts in host
+memory (`--host-expert-layers 11`) — 12.58 GiB on the card, a sequence of
+200,768 positions 2.34 GiB of it. The 4,096-position cells have every
+expert on the card and binary16 caches.
 
 Prefill is 45% routed experts on the wave-matrix product. A decode step is
 spread thin: costs measured by repeating one product ten extra times a step
@@ -1773,6 +1782,37 @@ weight row once a column, so a pass of 512 read each row 64 times over;
 the wave-matrix product over the same blocks took prefill from 137
 positions/s to 1,170.
 
+## `qwen4exp` on HIP at 200K: what leaves the card, and how it is read back
+
+`UD-IQ2_S`'s trunk is 12.30 GiB on the card; 200,768 positions of binary16
+attention cache are 3.83 GiB more, and the desktop holds about 3.2 of the
+16. Three things make room, each priced by what reading it back costs:
+
+- **The attention caches in q8_0** (a position's codes, then a binary16
+  scale per 32): 2.03 GiB at 200K, the logits within 0.994–0.999 cosine of
+  the binary16 cache's.
+- **Routed experts of the first N layers in host memory**, 0.27 GiB a
+  layer. A decode step reads them in place over PCIe, about 0.45 ms a
+  layer. A pass of 32 or more positions copies the layer's three stacks
+  into one device buffer first: read in place, the wave-matrix product
+  waits on the bus a tile at a time (WHY NOT). Eleven layers fit beside
+  the desktop.
+- **Release the mapping once the weights are up.** The 14 GB trunk shard,
+  read once to upload, stayed in the process's working set; on a 32 GiB
+  host what the OS evicted instead were the n-gram rows a pass reads a few
+  at a time through the mapping, and every row was a disk read in series.
+  It looked like the card's memory paging — passes from 0.6 s to 3–4 s,
+  stalls of 25 s, at exactly the depth the previous run had reached, since
+  the bench's tokens are fixed. `GgufFile::release_resident` after the
+  upload took the working set from 21.4 GiB to 9.6 and the stalls with it.
+
+At 200K depth the indexer's selection of the 512 kept blocks out of up
+to 50,176 is a decode step's second cost. Bisecting a score's 32 bits made
+32 passes over each thread's own run of scores, uncoalesced; four rounds
+of a byte histogram over the scores read across the threads find the same
+threshold: the indexer 8.9 ms a step after 200,704 positions to 3.2, the
+step 24.8 ms to 18.5.
+
 # WHY NOT
 
 Everything below was built or derived far enough to measure, and rejected. It is recorded so it is not re-attempted; several have been proposed twice.
@@ -1791,6 +1831,7 @@ Each row gives the decisive measurement and why it lost.
 | `inkling2_loop` on HIP: the byte-permute int8 to binary16 conversion (`wm_scale_i8`: sign bit flipped, `0x64` permuted above each byte, 1152 subtracted, the scale multiplied — the same bits) in the prefill GEMM's Q8_0 weight loads (`hg_weights`) | `bench_inkling 49152 32 1`, Radeon RX 9070, chunk 1024, q8_0 caches, three interleaved pairs: the q, gate, k and v projection stage **4.40–4.41 s** against 3.86–3.90 with the compiler's conversion an element, while the same change took prefill attention from 8.0 s to 7.0. Fewer instructions in `hg_q8_256` (16 permutes, 16 adds and 8 xors for 16 sign extensions, 32 converts and 16 moves), but four dependent steps between the load and the product where the per-element ones are independent (`s_wait_alu` 808 → 1,070). The attention scans, the decode GEMM and the low-bit weights keep it; this load keeps `wm_scale_i8_cvt`. |
 | `inkling2_loop` attention on HIP with the scan's exponentials as CUDA's `__expf` has them, `2^(x log2 e)` on `v_exp_f32`, in place of `expf`'s correctly rounded expansion (a dozen instructions and a branch, nine a 16-key step) | `bench_inkling 49152 64 1`, Radeon RX 9070, chunk 1024, q8_0 caches, three interleaved pairs: prefill attention **6.09–6.11 s** against 6.16–6.21, decode attention 0.197–0.198 s over 64 steps against 0.206–0.207, whole prefill **1578–1587 tok/s** against 1572–1586 and decode 66.7–67.6 against 66.6–67.0. Error against the f64 oracle unchanged. Under 1% end to end for a change of numerics; the scan's exponentials are not what bounds it once its state is not spilled. Not shipped. |
 | `inkling2_loop` prefill attention on HIP over q8_0 caches with a key-value head's three query heads in one block, each 16-key step's keys and values converted once into a double-buffered LDS stage (rows padded against bank conflicts, one barrier a step) and read from there by the three — bit-identical | `bench_inkling 49152 16 1`, Radeon RX 9070, chunk 1024, q8_0 caches, attention stage against **6.10–6.20 s** a head a wave: the three waves staging together **7.67 s**; with the next step's codes prefetched into registers **9.14 s** (55 VGPRs spilled at the 256 ceiling); with a fourth wave doing all the staging a step ahead **7.13 s**. Removing the conversion outright measures 4.43 s, so it is 29% of the kernel, but a barrier a step and the operand reads back from LDS cost more than two thirds of it. Not shipped. |
+| `qwen4exp` on HIP with a host-memory layer's routed experts read in place by the prefill's wave-matrix product, as a decode step reads them | `bench_qwen4`, 2,048 positions in passes of 512, four layers in host memory: **155 positions/s** against 1,180 with every layer on the card — about 720 ms a host layer a pass. The product reads a weight tile, decodes it and waits for the next, and over PCIe each wait is the bus's latency. Copying the layer's three stacks into one device buffer for any pass of 32 or more positions (`hipMemcpyAsync`, 0.27 GiB) gave **1,142–1,150**. Decode keeps reading in place: one position touches only its eight experts' rows. |
 | `inkling2_loop` DSpark with every block the configured seven tokens | One run each, 200 tokens: a 30-token history-book opening **4.92 s** against **3.3** plain — 91 steps, 108 of 619 drafted tokens kept, every one of them a verified row — and a `quicksort` signature **2.35 s** against **3.15**. Prose is kept too rarely to carry a block; code is not. |
 | The same asking for `2 kept + 1` tokens after each block | Three interleaved server pairs, 400 tokens streamed: the history prompt **62.0–62.2 tok/s** against **70.6–71.1** plain, 2K of wikitext **64.9–65.0** against **69.0–69.5**, the `quicksort` prompt **108.1–108.5** against 70.6–70.8, 1.3K of Rust **101.2–101.6** against 64.6–69.3. Still a loss wherever the first draft is kept about half the time: one draft is two thirds of a step. |
 | The same with a rest after rejected blocks (none after the first, then 1, 3, 7, 15 plain steps) | **65.0** on the history prompt, **64.7** on wikitext, code unchanged (one run each). A rest only follows a block rejected whole, and the loss is in the blocks after a kept draft: half-kept, they still verify every row. |

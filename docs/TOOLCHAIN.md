@@ -377,7 +377,23 @@ binary16 for a pass of 16 or more (`gq_mma.h`).
 | Kernel differentials | `gq_differential`: every format the set reads in the vector-dot and wave-matrix products, the routed mixture both ways, float products, routing and the expert sort at 256 and 600 experts, the indexer kernels against the ported ones to 36,706 positions |
 | Forward against the CPU reference | `qwen4_reference`: a prefill of 8 and four steps, the logits at cosine 0.983–0.998 to `llmcuda_kernels::qwen4`, argmax equal; 40 positions layer by layer (the wave-matrix paths), every operator at layer 0 to 1.00000, the residual 0.9927 at worst. The device's products round activations as llama.cpp's do and the reference does not |
 | Serving | `llmcuda-hip -m <shard 1> --engram mapped -c 8192 -s 1` loads and answers; a needle at 7,748 tokens (sparse attention) was recalled. `--engram-table <gguf>` serves a table from another file |
-| Speed | `bench_qwen4`, device time: prefill 1,160–1,176 positions/s over 4,096 in passes of 512; decode 9.2–9.7 ms a step after 512 and 10.4 after 4,096, by the host clock unprofiled. [BENCHMARKS.md](BENCHMARKS.md#on-hip-one-radeon-rx-9070-ud-iq2_s) has where the time goes |
+| Serving 200K | `llmcuda-hip -m <shard 1> -c 200704 -s 1 --cache-type-k q8_0 --cache-type-v q8_0 --host-expert-layers 11 --engram host` (plan 14.74 GiB of 15.92). A needle 700 notes into a 187,111-token prompt was recalled; streamed at 187,123 tokens, first token 303.2 s (617 tokens/s), then 55.3 tokens/s for 346 tokens of coherent text |
+| Speed | `bench_qwen4`, device time: prefill 1,160–1,176 positions/s over 4,096 in passes of 512; decode 9.2–9.7 ms a step after 512 and 10.4 after 4,096, by the host clock unprofiled; in the 200K configuration 739 positions/s over 200,704 and 18.5 ms a step after them. [BENCHMARKS.md](BENCHMARKS.md#on-hip-one-radeon-rx-9070-ud-iq2_s) has where the time goes |
+
+**200K on this card.** The trunk and a 200K sequence do not fit beside
+the desktop's ~3.2 GiB, so the configuration above takes the caches to
+q8_0 and puts the first 11 layers' routed experts (2.81 GiB) in host
+memory, read in place by a decode step and copied to the card for a wide
+pass. Each layer moved costs a decode step about 0.45 ms; with Discord
+and the Radeon Software window closed fewer may fit, which was not
+measured. `--engram host` holds the 10.7 GiB table in RAM, 13.7 GiB of
+host memory in all with the experts. `--engram mapped` leaves the table
+to the file cache, which on this 32 GiB host keeps it once read; it was
+measured at 4,096 positions only (792–928 positions/s, the experts at
+normal speed only since its rows are prefetched a pass at once), not at
+200K. One run of about twenty (`--engram mapped`, prefetching) ran its
+expert stage at half speed, 2.9 s over 4,096 positions against 1.5;
+no cause was isolated.
 
 Not done: a comparison with llama.cpp on this card and file (no capture,
 no head-to-head), more than one slot, prefix sharing, and the quant's own

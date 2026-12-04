@@ -705,13 +705,15 @@ fn main() -> std::process::ExitCode {
         }
     } else if args.engram_table.is_some() {
         error!(
-            "model            FAIL — --engram-table replaces the n-gram table of a qwen4exp model;              {} has none",
+            "model            FAIL — --engram-table replaces the n-gram table of a qwen4exp model; \
+             {} has none",
             model.architecture
         );
         return std::process::ExitCode::FAILURE;
     } else if args.engram != EngramHome::Device {
         error!(
-            "model            FAIL — --engram places the n-gram table of a qwen4exp model;              {} has none",
+            "model            FAIL — --engram places the n-gram table of a qwen4exp model; \
+             {} has none",
             model.architecture
         );
         return std::process::ExitCode::FAILURE;

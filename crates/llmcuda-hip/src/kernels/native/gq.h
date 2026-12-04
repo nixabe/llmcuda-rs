@@ -558,7 +558,12 @@ __device__ __forceinline__ void gq_fmv_row(const void* __restrict__ w,
   if (threadIdx.x == 0) dst[row] = add ? dst[row] + total : total;
 }
 
-#define GQ_FLOAT_ROW(NAME, FT)                                                                   extern "C" __global__ void gq_fmv_row_##NAME(const void* __restrict__ w,                                                                   const float* __restrict__ x,                                                                  float* __restrict__ dst, int K, int add) {         gq_fmv_row<FT>(w, x, dst, K, add);                                                          }
+#define GQ_FLOAT_ROW(NAME, FT)                                                             \
+  extern "C" __global__ void gq_fmv_row_##NAME(const void* __restrict__ w,                \
+                                               const float* __restrict__ x,               \
+                                               float* __restrict__ dst, int K, int add) { \
+    gq_fmv_row<FT>(w, x, dst, K, add);                                                    \
+  }
 
 GQ_FLOAT_ROW(f32, 0)
 GQ_FLOAT_ROW(f16, 1)

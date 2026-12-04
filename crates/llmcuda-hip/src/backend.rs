@@ -744,9 +744,21 @@ impl Backend for Hip {
         }
         let api = device.api;
         let mut host: *mut c_void = core::ptr::null_mut();
+        // Non-coherent: written here once, before any kernel reads it, and
+        // never again, so nothing needs the device to see a later host
+        // write. A kernel reads coherent host memory around the device's
+        // cache; non-coherent through it. Whole, in place over the bus,
+        // that is 28.3 GB/s against 26.1 (`hip_host_read`); qwen4exp's
+        // decode with 11 expert layers in host memory, whose waves read the
+        // same rows' bytes more than once, 12.7-12.9 ms a step against
+        // 14.6-14.8.
         // SAFETY: the out-pointer is to a live pointer.
         check("hipHostMalloc", unsafe {
-            (api.hipHostMalloc)(&mut host, bytes, sys::HOST_MALLOC_MAPPED)
+            (api.hipHostMalloc)(
+                &mut host,
+                bytes,
+                sys::HOST_MALLOC_MAPPED | sys::HOST_MALLOC_NON_COHERENT,
+            )
         })?;
         let mut address: *mut c_void = core::ptr::null_mut();
         // SAFETY: `host` is a live mapped allocation.

@@ -730,10 +730,10 @@ sequence), RX 9070 driving the desktop as well:
 
 Prefill is 45% routed experts on the wave-matrix product. A decode step is
 spread thin: costs measured by repeating one product ten extra times a step
-after 512 positions, the largest the GDN input projection (Q4_K, 0.48 GB a
+after 512 positions, the largest the GDN input projection (Q4_K, 0.43 GB a
 step: 1.0 ms against 0.7 at the card's 640 GB/s) and the LM head (Q5_K,
 0.35 GB: 0.85 ms against 0.55); the routed experts are about 2 ms of
-device time a step for 0.3 GB of weights. Enqueuing a step costs the host
+device time a step for about 0.35 GB of weights. Enqueuing a step costs the host
 about 1.9 ms of the 9–10, so the step is the device's.
 
 ## Serving concurrent sessions

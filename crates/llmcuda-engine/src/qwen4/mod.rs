@@ -200,19 +200,25 @@ impl Qwen4Model {
     }
 
     /// As [`Self::load`], with the n-gram table read from `table` in place of
-    /// `file` when one is given. This build reads the table from the model
-    /// file only, and refuses another.
+    /// `file` when one is given, and the routed experts of the first
+    /// `host_expert_layers` layers in host memory. This build reads the table
+    /// from the model file only and holds every expert on the device, and
+    /// refuses either.
     pub fn load_with_table(
         ctx: &Arc<CudaContext>,
         stream: &Arc<CudaStream>,
         file: &Arc<GgufFile>,
         placement: EngramPlacement,
         table: Option<&Arc<GgufFile>>,
+        host_expert_layers: usize,
     ) -> Result<Self, Qwen4Error> {
         if table.is_some() {
             return Err(err(
                 "this build reads the n-gram table from the model file only",
             ));
+        }
+        if host_expert_layers > 0 {
+            return Err(err("this build holds every routed expert on the device"));
         }
         Self::load(ctx, stream, file, placement)
     }

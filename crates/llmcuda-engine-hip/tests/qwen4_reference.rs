@@ -254,7 +254,7 @@ fn an_alternate_table_is_the_one_read() {
     let tokens: Vec<u32> = vec![760, 3974, 13477, 38063, 34088, 916, 279, 15678, 5562, 13];
     let logits = |table: Option<&Arc<llmcuda_gguf::GgufFile>>| {
         let model =
-            Qwen4Model::load_with_table(&ctx, &stream, &file, EngramPlacement::Mapped, table)
+            Qwen4Model::load_with_table(&ctx, &stream, &file, EngramPlacement::Mapped, table, 0)
                 .expect("the model loads");
         let mut pass = Qwen4Pass::new(&ctx, &stream, &model, tokens.len()).expect("a pass");
         let mut state = pass.new_state(&stream, &model, 64).expect("a sequence");
@@ -349,5 +349,67 @@ fn a_q8_0_cache_tracks_the_reference() {
             "{end} positions: {c:?}"
         );
         assert_eq!(argmax(&q8[i]), argmax(&want), "{end} positions: the argmax");
+    }
+}
+
+/// Routed experts held in host memory (`load_with_table`'s
+/// `host_expert_layers`, the server's `--host-expert-layers`) are the same
+/// bytes read by the same kernels: a pass of 40 positions, which copies a
+/// host layer's stacks to the device first, and two single-position steps,
+/// which read them in place, give the logits of the model with every
+/// expert on the device, bit for bit.
+#[test]
+fn host_resident_experts_change_nothing() {
+    let Some(file) = qwen4_common::model() else {
+        return;
+    };
+    let Ok(ctx) = Hip::open(0) else {
+        println!("SKIPPED: no HIP device");
+        return;
+    };
+    let (file, stream) = (Arc::new(file), Hip::default_stream(&ctx));
+    let tokens: Vec<u32> = (0..42u32).map(|i| (i * 7919 + 13) % 150_000).collect();
+    let wide = 40;
+    let run = |host_layers: usize| -> Vec<Vec<f32>> {
+        let model = Qwen4Model::load_with_table(
+            &ctx,
+            &stream,
+            &file,
+            EngramPlacement::Mapped,
+            None,
+            host_layers,
+        )
+        .expect("the model loads");
+        let vocab = model.config().vocab_size as usize;
+        let mut pass = Qwen4Pass::new(&ctx, &stream, &model, wide).expect("a pass");
+        let mut step = Qwen4Pass::new(&ctx, &stream, &model, 1).expect("a step");
+        let mut state = pass.new_state(&stream, &model, 64).expect("a sequence");
+        let mut out = Vec::new();
+        let mut read = |logits: &_| {
+            let mut got = vec![0.0f32; vocab];
+            Hip::copy_to_host(&stream, logits, 0, &mut got).expect("read back");
+            Hip::synchronize(&stream).expect("the device finishes");
+            out.push(got);
+        };
+        pass.run(&stream, &model, &mut state, &tokens[..wide])
+            .expect("the pass runs");
+        read(pass.logits());
+        for p in wide..tokens.len() {
+            step.run(&stream, &model, &mut state, &tokens[p..=p])
+                .expect("the step runs");
+            read(step.logits());
+        }
+        out
+    };
+    let device = run(0);
+    let host = run(6);
+    for (i, (a, b)) in host.iter().zip(&device).enumerate() {
+        let r = compare(a, b);
+        println!(
+            "{}: six layers' experts in host memory against none: max-abs {:e}",
+            if i == 0 { "pass of 40" } else { "step" },
+            r.max_abs_error
+        );
+        assert_eq!(a, b, "output {i} differs");
     }
 }

@@ -718,6 +718,27 @@ fn main() -> std::process::ExitCode {
         );
         return std::process::ExitCode::FAILURE;
     }
+    if args.host_expert_layers > 0 {
+        let why = if model.qwen4.is_none() {
+            Some(format!(
+                "a qwen4exp model's routed experts; {} is not one",
+                model.architecture
+            ))
+        } else if cfg!(feature = "qwen") {
+            Some("the HIP build's; this one holds every routed expert on the device".to_owned())
+        } else if args.host_expert_layers > model.num_layers {
+            Some(format!("the model has {} layers", model.num_layers))
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            error!(
+                "model            FAIL — --host-expert-layers {} places {why}",
+                args.host_expert_layers
+            );
+            return std::process::ExitCode::FAILURE;
+        }
+    }
     if is_k2 && args.no_jinja {
         error!("K2-Horizon requires its IFM chat template; --no-jinja is unsupported");
         return std::process::ExitCode::FAILURE;
@@ -1101,6 +1122,25 @@ fn main() -> std::process::ExitCode {
     } else if model.qwen4.is_some() {
         info!("\nengram           n-gram table held on the device");
     }
+    if args.host_expert_layers > 0 {
+        // The routed expert stacks of the first N layers, in host memory.
+        let host: u64 = llmcuda_gguf::GgufFile::open(&args.model)
+            .map(|f| {
+                (0..args.host_expert_layers)
+                    .flat_map(|l| {
+                        ["gate", "up", "down"].map(|m| format!("blk.{l}.ffn_{m}_exps.weight"))
+                    })
+                    .filter_map(|name| f.tensor_bytes(&name).map(<[u8]>::len))
+                    .sum::<usize>() as u64
+            })
+            .unwrap_or(0);
+        vram.weights_bytes = vram.weights_bytes.saturating_sub(host);
+        info!(
+            "experts          {:.2} GiB of routed experts, layers 0..{}, in host memory",
+            size::gib(host),
+            args.host_expert_layers
+        );
+    }
     if let Some(q4) = model.qwen4 {
         // The sparse-attention indexer: a key a block and attention layer
         // for every position served, and a score a block for each row of
@@ -1275,6 +1315,7 @@ fn main() -> std::process::ExitCode {
         draft_p_min: args.spec_draft_p_min,
         mmproj: args.mmproj.clone(),
         engram_table: args.engram_table.clone(),
+        host_expert_layers: args.host_expert_layers as usize,
         // The runtime's encode buffers are sized in pre-merge patches; the
         // serving ceiling is in post-merge tokens.
         max_image_patches: vision_config.as_ref().map_or(0, |c| {

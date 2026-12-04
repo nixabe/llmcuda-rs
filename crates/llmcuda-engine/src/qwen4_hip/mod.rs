@@ -160,7 +160,30 @@ struct MoeWeights {
     shared_down: Mat,
     /// `[1][hidden]`.
     shared_gate_inp: Mat,
+    /// The routed stacks are in mapped host memory.
+    host: bool,
 }
+
+impl MoeWeights {
+    /// The three routed stacks' bytes, each rounded up to [`STAGE_ALIGN`]:
+    /// what staging them takes.
+    fn staged_bytes(&self) -> usize {
+        [&self.gate, &self.up, &self.down]
+            .iter()
+            .map(|m| Cuda::buffer_len(&m.bytes).next_multiple_of(STAGE_ALIGN))
+            .sum()
+    }
+}
+
+/// Where each routed stack starts in the staging buffer.
+const STAGE_ALIGN: usize = 256;
+
+/// A pass at least this wide copies a host layer's routed stacks to the
+/// device before reading them: the wave-matrix product reads its weights
+/// in pieces too small for the bus (a layer's stacks read in place took a
+/// pass of 512 positions 720 ms longer, against about 15 ms to copy them).
+/// A narrower one reads the experts it selects in place.
+const STAGE_MIN_POSITIONS: usize = MMA_MIN_EXPERT_POSITIONS;
 
 struct EngramWeights {
     config: EngramConfig,
@@ -204,6 +227,10 @@ pub struct Qwen4Model {
     engram: Option<EngramWeights>,
     kernels: Kernels,
     scratch: RefCell<Option<Scratch>>,
+    /// Device room for one host layer's routed stacks, which a wide pass
+    /// copies in before reading them; `None` with every expert on the
+    /// device.
+    staging: Option<RefCell<CudaSlice<u8>>>,
 }
 
 struct Loader<'a> {
@@ -243,12 +270,18 @@ impl<'a> Loader<'a> {
     }
 
     /// An expert stack: one matrix's rows (`dims[1]`), the stack uploaded
-    /// whole.
-    fn stack(&self, role: Role, layer: Option<u32>) -> Result<Mat, Qwen4Error> {
+    /// whole, or with `host` copied into mapped host memory the kernels
+    /// read in place.
+    fn stack(&self, role: Role, layer: Option<u32>, host: bool) -> Result<Mat, Qwen4Error> {
         let (bytes, ty, dims) = self.raw(role, layer)?;
         Self::check(role, ty)?;
+        let bytes = if host {
+            Cuda::upload_host_resident(self.stream, bytes)
+        } else {
+            Cuda::upload(self.stream, bytes)
+        };
         Ok(Mat {
-            bytes: Cuda::upload(self.stream, bytes).map_err(err)?,
+            bytes: bytes.map_err(err)?,
             ty,
             rows: dims[1] as usize,
             cols: dims[0] as usize,
@@ -302,15 +335,30 @@ impl Qwen4Model {
     /// in any format `llmcuda_kernels::quant` decodes. Unsloth publishes
     /// such tables beside its quants in several formats, which llama.cpp
     /// loads with `--ple`.
+    ///
+    /// The routed experts of the first `host_expert_layers` layers are held
+    /// in mapped host memory and read across the bus where a pass selects
+    /// them, as llama.cpp's `--n-cpu-moe` keeps them off the card (it runs
+    /// them on the processor; here the device reads them in place). A
+    /// layer's stacks are about a fortieth of the weights.
     pub fn load_with_table(
         ctx: &Arc<CudaContext>,
         stream: &Arc<CudaStream>,
         file: &Arc<GgufFile>,
         placement: EngramPlacement,
         table: Option<&Arc<GgufFile>>,
+        host_expert_layers: usize,
     ) -> Result<Self, Qwen4Error> {
         let config = ModelConfig::from_gguf(file).map_err(err)?;
-        Self::load_inner(ctx, stream, file, config, placement, table)
+        Self::load_inner(
+            ctx,
+            stream,
+            file,
+            config,
+            placement,
+            table,
+            host_expert_layers,
+        )
     }
 
     /// As [`Self::load`], with a configuration the caller has already read.
@@ -321,7 +369,7 @@ impl Qwen4Model {
         config: ModelConfig,
         placement: EngramPlacement,
     ) -> Result<Self, Qwen4Error> {
-        Self::load_inner(ctx, stream, file, config, placement, None)
+        Self::load_inner(ctx, stream, file, config, placement, None, 0)
     }
 
     fn load_inner(
@@ -331,6 +379,7 @@ impl Qwen4Model {
         config: ModelConfig,
         placement: EngramPlacement,
         alternate: Option<&Arc<GgufFile>>,
+        host_expert_layers: usize,
     ) -> Result<Self, Qwen4Error> {
         let q4 = config
             .qwen4
@@ -475,15 +524,17 @@ impl Qwen4Model {
                 }
             };
             layers.push(block);
+            let host = (layer as usize) < host_expert_layers;
             let w = MoeWeights {
                 router: loader.mat(Role::MoeRouter, l)?,
-                gate: loader.stack(Role::MoeGateExps, l)?,
-                up: loader.stack(Role::MoeUpExps, l)?,
-                down: loader.stack(Role::MoeDownExps, l)?,
+                gate: loader.stack(Role::MoeGateExps, l, host)?,
+                up: loader.stack(Role::MoeUpExps, l, host)?,
+                down: loader.stack(Role::MoeDownExps, l, host)?,
                 shared_gate: loader.mat(Role::MoeSharedGate, l)?,
                 shared_up: loader.mat(Role::MoeSharedUp, l)?,
                 shared_down: loader.mat(Role::MoeSharedDown, l)?,
                 shared_gate_inp: loader.mat(Role::MoeSharedGateInp, l)?,
+                host,
             };
             if w.gate.ty != w.up.ty || w.gate.rows != w.up.rows {
                 return Err(err(format!(
@@ -638,6 +689,19 @@ impl Qwen4Model {
             head_mixer,
             mixers,
             layers,
+            staging: {
+                let bytes = moe
+                    .iter()
+                    .filter(|w| w.host)
+                    .map(MoeWeights::staged_bytes)
+                    .max();
+                match bytes {
+                    Some(b) => Some(RefCell::new(
+                        Cuda::alloc_zeros::<u8>(stream, b).map_err(err)?,
+                    )),
+                    None => None,
+                }
+            },
             moe,
             engram,
             kernels,
@@ -1768,7 +1832,24 @@ impl Run<'_> {
             .map_err(err)?;
         }
         self.mark("moe dense")?;
-        let (gate, up, down) = (w.gate.matrix(s), w.up.matrix(s), w.down.matrix(s));
+        let (gate, up, down) = match &self.m.staging {
+            Some(staging) if w.host && t >= STAGE_MIN_POSITIONS => {
+                let mut staging = staging.borrow_mut();
+                let mut at = 0;
+                let mut stage = |m: &Mat| -> Result<Matrix, Qwen4Error> {
+                    let len = Cuda::buffer_len(&m.bytes);
+                    Cuda::copy(s, &m.bytes, 0, &mut staging, at, len).map_err(err)?;
+                    let matrix = Matrix {
+                        at: Cuda::address(&*staging, s).element::<u8>(at),
+                        ..m.matrix(s)
+                    };
+                    at += len.next_multiple_of(STAGE_ALIGN);
+                    Ok(matrix)
+                };
+                (stage(&w.gate)?, stage(&w.up)?, stage(&w.down)?)
+            }
+            _ => (w.gate.matrix(s), w.up.matrix(s), w.down.matrix(s)),
+        };
         // SAFETY: as above.
         unsafe {
             if mma {

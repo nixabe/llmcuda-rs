@@ -106,6 +106,7 @@ impl Section {
                     "host_embeddings",
                     "engram",
                     "engram_table",
+                    "host_expert_layers",
                 ],
             ),
             (
@@ -172,6 +173,7 @@ fn label(id: &str, long: &str) -> String {
         "host_embeddings" => "Embeddings in host memory",
         "engram" => "N-gram table (Engram) placement",
         "engram_table" => "N-gram table file",
+        "host_expert_layers" => "Expert layers in host memory",
         "spec_type" => "Decoder",
         "spec_dflash" => "Drafter file",
         "ctx_size_draft" => "Drafter context",

@@ -135,6 +135,10 @@ pub struct RuntimeConfig {
     /// model file's own (one of the tables published beside a quant in
     /// another format), or `None` for the model's.
     pub engram_table: Option<PathBuf>,
+    /// qwen4exp: how many layers, from the first, keep their routed experts
+    /// in host memory for the device to read across the bus. 0 holds every
+    /// one on the device.
+    pub host_expert_layers: usize,
     /// Patch budget the vision tower is pre-allocated for (4 patches per
     /// language-model token). Ignored without `mmproj`.
     pub max_image_patches: usize,
@@ -1100,6 +1104,7 @@ impl DeviceRuntime {
             stop_on_eos,
             mmproj,
             engram_table: _,
+            host_expert_layers: _,
             max_image_patches,
             decision_max_positions,
         } = runtime;

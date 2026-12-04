@@ -187,6 +187,20 @@ pub struct Args {
     #[arg(long, alias = "ple", env = "LLMCUDA_ENGRAM_TABLE", value_name = "GGUF")]
     pub engram_table: Option<PathBuf>,
 
+    /// qwen4exp only: keep the routed experts of the first N layers in host
+    /// memory, where the device reads the experts a pass selects across the
+    /// bus — for a context whose cache does not fit beside every expert.
+    /// llama.cpp's `--n-cpu-moe` keeps them off the card the same way, but
+    /// runs them on the processor. The HIP build only; 0 keeps all of them
+    /// on the device.
+    #[arg(
+        long,
+        env = "LLMCUDA_HOST_EXPERT_LAYERS",
+        default_value_t = 0,
+        value_name = "N"
+    )]
+    pub host_expert_layers: u32,
+
     /// inkling2_loop with --spec-type spec-dflash only: positions of
     /// context the drafter's full-attention layer keeps for a sequence
     /// (also -cd). 0, the default, keeps every position: 4 KiB each, 1 GiB

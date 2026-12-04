@@ -17,6 +17,13 @@ description = "The llmcuda server's source built against the HIP engine: inkling
 name = "llmcuda-hip"
 path = "../llmcuda-server/src/main.rs"
 
+# `inkling_quality`, likewise: what a smaller file or a quantized cache
+# costs, measured on this backend. Named apart so a workspace build does not
+# put two binaries at one path.
+[[bin]]
+name = "inkling_quality_hip"
+path = "../llmcuda-server/src/bin/inkling_quality.rs"
+
 [features]
 # Named by the source and never on here: what the Qwen-family engine alone
 # has, which `llmcuda-engine-hip` does not build.

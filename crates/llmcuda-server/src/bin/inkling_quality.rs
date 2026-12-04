@@ -18,8 +18,9 @@
 //! format under test, as decode does.
 //!
 //! - `LLMCUDA_INKLING_QUALITY_REFERENCE`: the reference GGUF (binary16 cache)
-//! - `LLMCUDA_INKLING_QUALITY_RUNS`: comma-separated `file@cache`, `cache`
-//!   one of `f16`, `q8_0`
+//! - `LLMCUDA_INKLING_QUALITY_RUNS`: comma-separated `file@cache` or
+//!   `file@cache/rings`, each one of `f16`, `q8_0`: the full-attention
+//!   caches' format and the sliding layers' rings' (binary16 unless given)
 //! - `LLMCUDA_INKLING_QUALITY_TEXT`: a UTF-8 file
 //! - `LLMCUDA_INKLING_QUALITY_TOKENS`: positions scored (default 2048)
 //! - `LLMCUDA_INKLING_QUALITY_PASS`: rows a pass (default 256)
@@ -30,7 +31,6 @@
 #[allow(dead_code)]
 mod tokenizer;
 
-use cudarc::driver::{CudaContext, CudaStream};
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_engine::inkling::{InklingModel, InklingPass, InklingState, Segment};
@@ -46,14 +46,16 @@ fn env(name: &str) -> Result<String> {
 }
 
 /// Teacher-force `tokens` through the model in `path` with cache format
-/// `kv`, in passes of `pass_rows`, calling `each` with every position's
-/// logits. The model is loaded per call and dropped with it, so two files
-/// never hold two copies on the card.
+/// `kv` and ring format `rings`, in passes of `pass_rows`, calling `each`
+/// with every position's logits. The model is loaded per call and dropped
+/// with it, so two files never hold two copies on the card.
+#[allow(clippy::too_many_arguments)]
 fn teacher_force(
-    ctx: &Arc<CudaContext>,
-    stream: &Arc<CudaStream>,
+    ctx: &<Cuda as Backend>::Device,
+    stream: &<Cuda as Backend>::Stream,
     path: &str,
     kv: KvCacheType,
+    rings: KvCacheType,
     tokens: &[i32],
     pass_rows: usize,
     mut each: impl FnMut(usize, &[f32]),
@@ -61,6 +63,7 @@ fn teacher_force(
     let file = GgufFile::open(path)?;
     let mut model = InklingModel::load(ctx, stream, &file)?;
     model.set_kv_cache(KvCacheTypes { k: kv, v: kv })?;
+    model.set_sliding_cache(rings == KvCacheType::Q8_0);
     let model = Arc::new(model);
     let vocab = model.config().vocab_size as usize;
     let mut state = InklingState::bounded(stream, &model, tokens.len(), pass_rows)?;
@@ -120,13 +123,18 @@ fn run() -> Result<()> {
     };
     let limit = number("LLMCUDA_INKLING_QUALITY_TOKENS", 2048)?;
     let pass_rows = number("LLMCUDA_INKLING_QUALITY_PASS", 256)?.max(1);
-    let runs: Vec<(String, KvCacheType)> = env("LLMCUDA_INKLING_QUALITY_RUNS")?
+    let runs: Vec<(String, KvCacheType, KvCacheType)> = env("LLMCUDA_INKLING_QUALITY_RUNS")?
         .split(',')
         .map(|run| {
-            let (path, kv) = run
+            let (path, formats) = run
                 .rsplit_once('@')
                 .ok_or_else(|| format!("run `{run}` is not file@cache"))?;
-            Ok((path.to_string(), kv.parse::<KvCacheType>()?))
+            let (kv, rings) = formats.split_once('/').unwrap_or((formats, "f16"));
+            Ok((
+                path.to_string(),
+                kv.parse::<KvCacheType>()?,
+                rings.parse::<KvCacheType>()?,
+            ))
         })
         .collect::<Result<_>>()?;
 
@@ -158,6 +166,7 @@ fn run() -> Result<()> {
         &stream,
         &reference_path,
         KvCacheType::F16,
+        KvCacheType::F16,
         &tokens[..scored],
         pass_rows,
         |p, logits| {
@@ -171,7 +180,7 @@ fn run() -> Result<()> {
         (reference_nll / scored as f64).exp()
     );
 
-    for (path, kv) in runs {
+    for (path, kv, rings) in runs {
         let mut nll = 0.0f64;
         let mut kl = Vec::with_capacity(scored);
         let mut agree = 0usize;
@@ -180,6 +189,7 @@ fn run() -> Result<()> {
             &stream,
             &path,
             kv,
+            rings,
             &tokens[..scored],
             pass_rows,
             |p, logits| {
@@ -201,8 +211,9 @@ fn run() -> Result<()> {
         sorted.sort_by(f64::total_cmp);
         let p99 = sorted[(scored * 99 / 100).min(scored - 1)];
         info!(
-            "{path} @{}: perplexity {:.4}  KL vs reference mean {:.6} p99 {:.6} max {:.6}  top-1 agreement {:.2}% ({agree}/{scored})",
+            "{path} @{}/{}: perplexity {:.4}  KL vs reference mean {:.6} p99 {:.6} max {:.6}  top-1 agreement {:.2}% ({agree}/{scored})",
             kv.name(),
+            rings.name(),
             (nll / scored as f64).exp(),
             mean,
             p99,

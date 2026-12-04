@@ -10,7 +10,12 @@
 //! are arbitrary but fixed. Times are HIP events around every stage of every
 //! pass (`Profile`), so the stage split and the totals are device time; the
 //! decode figure is device time a step too, with no sampling or host round
-//! trip. Pin the device with `HIP_VISIBLE_DEVICES`.
+//! trip. Then as many steps again unprofiled, by the host clock: a step's
+//! wall time and the part of it spent enqueuing, which says whether the
+//! decode is bound by the device or by the host's launches (the stage
+//! events themselves cost the host time, so a profile that marks finely
+//! starves the device and overstates every stage). Pin the device with
+//! `HIP_VISIBLE_DEVICES`.
 
 extern crate llmcuda_cuda as cudarc;
 
@@ -59,13 +64,13 @@ fn main() {
     let token = |i: usize| ((i as u64 * 7919 + 13) % u64::from(vocab.min(150_000))) as u32;
     let mut prefill = Qwen4Pass::new(&ctx, &stream, &model, pass).expect("a pass");
     let mut step = Qwen4Pass::new(&ctx, &stream, &model, 1).expect("a step");
-    let max_seq = depth + steps;
+    let max_seq = depth + 2 * steps;
     prefill
         .reserve(&stream, &model, max_seq)
         .expect("indexer scratch");
     step.reserve(&stream, &model, max_seq)
         .expect("indexer scratch");
-    let mut profile = Profile::new(&ctx, 400).expect("events");
+    let mut profile = Profile::new(&ctx, 1024).expect("events");
 
     // One pass first, unmeasured: the kernels compile and load on first use.
     {
@@ -144,4 +149,24 @@ fn main() {
             100.0 * ms / all
         );
     }
+
+    // The same steps unprofiled, by the host clock: what enqueuing a step
+    // costs, and a step's wall time when the device is kept fed. Where the
+    // two are close the decode is bound by the host's launches, and the
+    // device time above is mostly the device waiting for them.
+    Hip::synchronize(&stream).expect("the device finishes");
+    let (mut enqueue, started) = (std::time::Duration::ZERO, std::time::Instant::now());
+    for i in 0..steps {
+        let at = std::time::Instant::now();
+        step.run(&stream, &model, &mut state, &[token(depth + steps + i)])
+            .expect("the step runs");
+        enqueue += at.elapsed();
+    }
+    Hip::synchronize(&stream).expect("the device finishes");
+    let wall = started.elapsed();
+    info!(
+        "decode {steps} more steps unprofiled: {:.3} ms a step wall, {:.3} ms of it enqueuing",
+        wall.as_secs_f64() * 1000.0 / steps as f64,
+        enqueue.as_secs_f64() * 1000.0 / steps as f64
+    );
 }

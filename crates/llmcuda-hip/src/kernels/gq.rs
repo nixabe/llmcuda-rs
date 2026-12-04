@@ -231,6 +231,7 @@ pub struct GqKernels {
     gate_up: HashMap<(u32, usize), CudaFunction>,
     down: HashMap<(u32, usize), CudaFunction>,
     float: HashMap<(&'static str, usize), CudaFunction>,
+    float_row: HashMap<&'static str, CudaFunction>,
     mma_dense: HashMap<u32, CudaFunction>,
     mma_gate_up: HashMap<u32, CudaFunction>,
     mma_down: HashMap<u32, CudaFunction>,
@@ -314,11 +315,14 @@ impl GqKernels {
             gate_up: HashMap::new(),
             down: HashMap::new(),
             float: HashMap::new(),
+            float_row: HashMap::new(),
             mma_dense: HashMap::new(),
             mma_gate_up: HashMap::new(),
             mma_down: HashMap::new(),
         };
         for name in ["f32", "f16", "bf16"] {
+            out.float_row
+                .insert(name, k(&format!("gq_fmv_row_{name}"))?);
             for nc in WIDTHS {
                 out.float
                     .insert((name, nc), k(&format!("gq_fmv_{name}_{nc}"))?);
@@ -514,6 +518,22 @@ impl GqKernels {
             w.ty.float()
                 .ok_or_else(|| GqError::Format(format!("{} is not a float format", w.ty.name())))?;
         if ncols == 0 || w.rows == 0 {
+            return Ok(());
+        }
+        // One column: a block a row with sixteen-byte loads, when the rows
+        // are whole sixteen-byte pieces and the column is aligned to them.
+        let es = if name == "f32" { 4 } else { 2 };
+        if ncols == 1
+            && (w.cols * es).is_multiple_of(16)
+            && w.at.raw().is_multiple_of(16)
+            && x.raw().is_multiple_of(16)
+        {
+            let (k32, add32) = (w.cols as i32, i32::from(add));
+            let mut l = Cuda::launch(stream, &self.float_row[name]);
+            l.arg(&w.at).arg(&x).arg(&dst).arg(&k32).arg(&add32);
+            // SAFETY: five arguments in the kernel's order; extents are the
+            // caller's, the alignment checked above.
+            unsafe { l.launch(grid(w.rows, 1, 1, 256, 0)) }?;
             return Ok(());
         }
         let nc = if ncols == 1 { 1 } else { 8 };

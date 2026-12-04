@@ -226,56 +226,59 @@ fn float_products_match_the_reference() {
     let stream = Hip::default_stream(&ctx);
     let kernels = GqKernels::new(&ctx, &[], &[]).expect("compiles");
     let mut rng = Rng(11);
-    let (rows, cols) = (70, 300);
-    for ty in [GgmlType::F32, GgmlType::F16, GgmlType::Bf16] {
-        let wf: Vec<f32> = (0..rows * cols).map(|_| rng.uniform()).collect();
-        let bytes: Vec<u8> = match ty {
-            GgmlType::F32 => wf.iter().flat_map(|v| v.to_le_bytes()).collect(),
-            GgmlType::F16 => wf
-                .iter()
-                .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
-                .collect(),
-            _ => wf
-                .iter()
-                .flat_map(|&v| half::bf16::from_f32(v).to_le_bytes())
-                .collect(),
-        };
-        let w = llmcuda_kernels::quant::dequantize_tensor(ty, &bytes).expect("decodes");
-        let dw = Hip::upload(&stream, &bytes).expect("upload");
-        for ncols in [1usize, 9] {
-            let x: Vec<f32> = (0..ncols * cols).map(|_| rng.uniform()).collect();
-            let dx = Hip::upload(&stream, &x).expect("upload");
-            let dout = Hip::alloc_zeros::<f32>(&stream, ncols * rows).expect("allocate");
-            let m = Matrix {
-                at: Hip::address(&dw, &stream),
-                ty: format(ty),
-                rows,
-                cols,
+    // 300 values: whole sixteen bytes in f32 only, so one column takes the
+    // block-a-row product for f32 and the wave-a-row one otherwise; 2,048
+    // takes the former in all three, at one row (qwen4exp's shared-expert
+    // gate) and at 256 (its router).
+    for (rows, cols) in [(70usize, 300usize), (1, 2048), (256, 2048)] {
+        for ty in [GgmlType::F32, GgmlType::F16, GgmlType::Bf16] {
+            let wf: Vec<f32> = (0..rows * cols).map(|_| rng.uniform()).collect();
+            let bytes: Vec<u8> = match ty {
+                GgmlType::F32 => wf.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                GgmlType::F16 => wf
+                    .iter()
+                    .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
+                    .collect(),
+                _ => wf
+                    .iter()
+                    .flat_map(|&v| half::bf16::from_f32(v).to_le_bytes())
+                    .collect(),
             };
-            // SAFETY: sized as documented.
-            unsafe {
-                kernels
-                    .matmul_float(
-                        &stream,
-                        &m,
-                        Hip::address(&dx, &stream),
-                        cols,
-                        ncols,
-                        Hip::address(&dout, &stream),
-                        rows,
-                        false,
-                    )
-                    .expect("product");
+            let w = llmcuda_kernels::quant::dequantize_tensor(ty, &bytes).expect("decodes");
+            let dw = Hip::upload(&stream, &bytes).expect("upload");
+            for ncols in [1usize, 9] {
+                let x: Vec<f32> = (0..ncols * cols).map(|_| rng.uniform()).collect();
+                let dx = Hip::upload(&stream, &x).expect("upload");
+                let dout = Hip::alloc_zeros::<f32>(&stream, ncols * rows).expect("allocate");
+                let m = Matrix {
+                    at: Hip::address(&dw, &stream),
+                    ty: format(ty),
+                    rows,
+                    cols,
+                };
+                // SAFETY: sized as documented.
+                unsafe {
+                    kernels
+                        .matmul_float(
+                            &stream,
+                            &m,
+                            Hip::address(&dx, &stream),
+                            cols,
+                            ncols,
+                            Hip::address(&dout, &stream),
+                            rows,
+                            false,
+                        )
+                        .expect("product");
+                }
+                let got = Hip::download(&stream, &dout).expect("download");
+                let want = reference(&w, &x, rows, cols, ncols);
+                compare(&format!("{} x {ncols}", ty.name()), &got, &want);
             }
-            let got = Hip::download(&stream, &dout).expect("download");
-            let want = reference(&w, &x, rows, cols, ncols);
-            compare(&format!("{} x {ncols}", ty.name()), &got, &want);
         }
     }
 }
 
-/// Route, sort, both expert products and the combine, against the same
-/// sequence on the host: `out[t] = sum_s p_s down_e(silu(gate_e x) * up_e x)`.
 #[test]
 fn a_routed_mixture_matches_the_reference() {
     if !llmcuda_hip::device::driver_available() {

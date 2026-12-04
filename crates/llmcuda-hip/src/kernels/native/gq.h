@@ -518,6 +518,52 @@ __device__ __forceinline__ void gq_fmv(const void* __restrict__ w, const float* 
   }
 }
 
+// One column: a block a row, each thread sixteen bytes of the row at a
+// time (four f32 or eight f16 / bf16 values), the row's sum a block
+// reduction. For rows few enough or short enough that a wave a row leaves
+// the device waiting on one wave's loads. `K` a multiple of the sixteen
+// bytes' values, the rows sixteen-byte aligned.
+typedef unsigned gq_u4 __attribute__((ext_vector_type(4)));
+
+template <int FT>
+__device__ __forceinline__ void gq_fmv_row(const void* __restrict__ w,
+                                           const float* __restrict__ x,
+                                           float* __restrict__ dst, int K, int add) {
+  __shared__ float red[32];
+  constexpr int ES = FT == 0 ? 4 : 2;
+  constexpr int VEC = 16 / ES;
+  const long long row = blockIdx.x;
+  const char* wr = (const char*)w + row * (long long)K * ES;
+  float acc = 0.0f;
+  for (int k = threadIdx.x * VEC; k < K; k += blockDim.x * VEC) {
+    const gq_u4 raw = *(const gq_u4*)(wr + (long long)k * ES);
+    float wv[VEC];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const unsigned u = raw[i];
+      if (FT == 0) {
+        wv[i] = __uint_as_float(u);
+      } else if (FT == 1) {
+        wv[2 * i] = (float)__builtin_bit_cast(half, (unsigned short)(u & 0xffffu));
+        wv[2 * i + 1] = (float)__builtin_bit_cast(half, (unsigned short)(u >> 16));
+      } else {
+        wv[2 * i] = __uint_as_float(u << 16);
+        wv[2 * i + 1] = __uint_as_float(u & 0xffff0000u);
+      }
+    }
+#pragma unroll
+    for (int i = 0; i < VEC; ++i) acc = fmaf(wv[i], x[k + i], acc);
+  }
+  const float total = gq_block_sum(acc, red);
+  if (threadIdx.x == 0) dst[row] = add ? dst[row] + total : total;
+}
+
+#define GQ_FLOAT_ROW(NAME, FT)                                                                   extern "C" __global__ void gq_fmv_row_##NAME(const void* __restrict__ w,                                                                   const float* __restrict__ x,                                                                  float* __restrict__ dst, int K, int add) {         gq_fmv_row<FT>(w, x, dst, K, add);                                                          }
+
+GQ_FLOAT_ROW(f32, 0)
+GQ_FLOAT_ROW(f16, 1)
+GQ_FLOAT_ROW(bf16, 2)
+
 #define GQ_FLOAT(NAME, FT, NC)                                                                \
   extern "C" __global__ void gq_fmv_##NAME##_##NC(                                            \
       const void* __restrict__ w, const float* __restrict__ x, long long ldx, int ncols,      \

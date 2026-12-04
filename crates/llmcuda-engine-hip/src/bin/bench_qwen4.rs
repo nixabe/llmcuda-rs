@@ -3,11 +3,15 @@
 //!
 //! ```text
 //! bench_qwen4 <first shard> [--depth N] [--pass N] [--steps N] [--engram host|mapped]
+//!             [--max-seq N] [--host-expert-layers N]
 //! ```
 //!
 //! Prefills `depth` positions in passes of `pass` (default 4096 in 512),
 //! then decodes `steps` single positions (default 64) after them. Token ids
-//! are arbitrary but fixed. Times are HIP events around every stage of every
+//! are arbitrary but fixed. The sequence is allocated for `depth + 2 *
+//! steps` positions, or `--max-seq` if that is more. `--host-expert-layers`
+//! keeps the routed experts of the first N layers in host memory, as the
+//! server's option of that name. Times are HIP events around every stage of every
 //! pass (`Profile`), so the stage split and the totals are device time; the
 //! decode figure is device time a step too, with no sampling or host round
 //! trip. Then as many steps again unprofiled, by the host clock: a step's
@@ -16,6 +20,11 @@
 //! events themselves cost the host time, so a profile that marks finely
 //! starves the device and overstates every stage). Pin the device with
 //! `HIP_VISIBLE_DEVICES`.
+//!
+//! The attention caches are in the format `LLMCUDA_CACHE_TYPE_K` and
+//! `LLMCUDA_CACHE_TYPE_V` say, f16 by default, as the server's options. The
+//! device memory in use is reported after the weights, the passes and the
+//! sequence of `depth` positions are allocated.
 
 extern crate llmcuda_cuda as cudarc;
 
@@ -57,14 +66,33 @@ fn main() {
     let ctx = Hip::open(0).expect("device 0");
     let stream = Hip::default_stream(&ctx);
     let started = std::time::Instant::now();
-    let model = Qwen4Model::load(&ctx, &stream, &file, placement).expect("the model loads");
-    info!("loaded in {:.1} s", started.elapsed().as_secs_f32());
+    let used = || {
+        let (free, total) = llmcuda_cuda::memory_info(&ctx).expect("memory info");
+        (total - free) as f64 / f64::from(1u32 << 30)
+    };
+    let at_start = used();
+    let host_experts = num("--host-expert-layers", 0);
+    let mut model =
+        Qwen4Model::load_with_table(&ctx, &stream, &file, placement, None, host_experts)
+            .expect("the model loads");
+    let kv = llmcuda_model::config::KvCacheTypes::from_env().expect("the cache types parse");
+    model.set_kv_cache(kv).expect("the cache format is served");
+    let weights = used();
+    info!(
+        "loaded in {:.1} s: {:.2} GiB on the device ({:.2} GiB before), caches K {} V {}, \
+         {host_experts} layers' experts in host memory",
+        started.elapsed().as_secs_f32(),
+        weights - at_start,
+        at_start,
+        kv.k,
+        kv.v
+    );
 
     let vocab = model.config().vocab_size;
     let token = |i: usize| ((i as u64 * 7919 + 13) % u64::from(vocab.min(150_000))) as u32;
     let mut prefill = Qwen4Pass::new(&ctx, &stream, &model, pass).expect("a pass");
     let mut step = Qwen4Pass::new(&ctx, &stream, &model, 1).expect("a step");
-    let max_seq = depth + 2 * steps;
+    let max_seq = (depth + 2 * steps).max(num("--max-seq", 0));
     prefill
         .reserve(&stream, &model, max_seq)
         .expect("indexer scratch");
@@ -72,10 +100,11 @@ fn main() {
         .expect("indexer scratch");
     let mut profile = Profile::new(&ctx, 1024).expect("events");
 
+    let passes = used();
     // One pass first, unmeasured: the kernels compile and load on first use.
     {
         let mut warm = prefill
-            .new_state(&stream, &model, max_seq)
+            .new_state(&stream, &model, pass + 1)
             .expect("a sequence");
         let ids: Vec<u32> = (0..pass).map(token).collect();
         prefill
@@ -89,6 +118,16 @@ fn main() {
     let mut state = prefill
         .new_state(&stream, &model, max_seq)
         .expect("a sequence");
+    Hip::synchronize(&stream).expect("the device finishes");
+    let all_in = used();
+    info!(
+        "device memory: passes and their scratch {:.2} GiB, a sequence of {max_seq} {:.2} GiB; \
+         {:.2} GiB in use by everything, this process {:.2}",
+        passes - weights,
+        all_in - passes,
+        all_in,
+        all_in - at_start
+    );
     let mut sum: Vec<(&'static str, f32)> = Vec::new();
     let add = |profile: &Profile, sum: &mut Vec<(&'static str, f32)>| {
         for (label, ms) in profile.totals().expect("the events complete") {

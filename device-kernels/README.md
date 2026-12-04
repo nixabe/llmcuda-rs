@@ -71,7 +71,7 @@ does.
 | `dense` | the dense FFN's narrow-layout kernels |
 | `quant` | embedding gathers and whole-tensor dequantization |
 | `glue` | the MTP concat and the DFlash tap |
-| `qwen4` | the stream mixers, the sigmoid-gated DeltaNet tail, the n-gram table gather, gate and convolution |
+| `qwen4` | the stream mixers, the sigmoid-gated DeltaNet tail, the n-gram table gather, gate and convolution, the sparse-attention indexer (block keys, queries, selection, cache gather) |
 | `common` | block and warp reductions, binary16 conversion, strided contractions, the convolution step |
 
 `regenerate.py` carries the list of entry points the PTX must export; add a

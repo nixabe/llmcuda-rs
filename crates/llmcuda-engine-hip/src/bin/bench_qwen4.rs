@@ -3,15 +3,17 @@
 //!
 //! ```text
 //! bench_qwen4 <first shard> [--depth N] [--pass N] [--steps N] [--engram host|mapped]
-//!             [--max-seq N] [--host-expert-layers N]
+//!             [--max-seq N] [--host-expert-layers N] [--seed N] [--engram-table <gguf>]
 //! ```
 //!
 //! Prefills `depth` positions in passes of `pass` (default 4096 in 512),
 //! then decodes `steps` single positions (default 64) after them. Token ids
-//! are arbitrary but fixed. The sequence is allocated for `depth + 2 *
+//! are arbitrary but fixed by `--seed` (default 0): a run with a new seed
+//! reads n-gram table rows no earlier run read, so a mapped table is read
+//! cold. The sequence is allocated for `depth + 2 *
 //! steps` positions, or `--max-seq` if that is more. `--host-expert-layers`
 //! keeps the routed experts of the first N layers in host memory, as the
-//! server's option of that name. Times are HIP events around every stage of every
+//! server's option of that name, and so does `--engram-table`. Times are HIP events around every stage of every
 //! pass (`Profile`), so the stage split and the totals are device time; the
 //! decode figure is device time a step too, with no sampling or host round
 //! trip. Then as many steps again unprofiled, by the host clock: a step's
@@ -72,9 +74,17 @@ fn main() {
     };
     let at_start = used();
     let host_experts = num("--host-expert-layers", 0);
-    let mut model =
-        Qwen4Model::load_with_table(&ctx, &stream, &file, placement, None, host_experts)
-            .expect("the model loads");
+    let table = flag(&args, "--engram-table")
+        .map(|path| Arc::new(GgufFile::open(path).expect("the table parses")));
+    let mut model = Qwen4Model::load_with_table(
+        &ctx,
+        &stream,
+        &file,
+        placement,
+        table.as_ref(),
+        host_experts,
+    )
+    .expect("the model loads");
     let kv = llmcuda_model::config::KvCacheTypes::from_env().expect("the cache types parse");
     model.set_kv_cache(kv).expect("the cache format is served");
     let weights = used();
@@ -89,7 +99,9 @@ fn main() {
     );
 
     let vocab = model.config().vocab_size;
-    let token = |i: usize| ((i as u64 * 7919 + 13) % u64::from(vocab.min(150_000))) as u32;
+    let seed = num("--seed", 0) as u64;
+    let token =
+        |i: usize| ((i as u64 * 7919 + 13 + seed * 104_729) % u64::from(vocab.min(150_000))) as u32;
     let mut prefill = Qwen4Pass::new(&ctx, &stream, &model, pass).expect("a pass");
     let mut step = Qwen4Pass::new(&ctx, &stream, &model, 1).expect("a step");
     let max_seq = (depth + 2 * steps).max(num("--max-seq", 0));

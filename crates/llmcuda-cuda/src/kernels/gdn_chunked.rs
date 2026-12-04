@@ -99,11 +99,9 @@
 //! 4. `gdn_chunk_state_update` — the chunk-end state, a separate launch
 //!    because it is parallel over one more axis than the solve.
 
-use crate::backend::Cuda;
+use crate::dev::{Cuda, CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError};
 use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
 use std::sync::Arc;
-
-use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError};
 
 /// The epsilon inside the L2 normalization — added to the sum of squares,
 /// as flash-linear-attention's `l2norm` has it.
@@ -1435,8 +1433,12 @@ impl GdnChunkedKernels {
             });
         }
 
-        let ptx =
-            Cuda::compile(ctx, GDN_CHUNKED_SRC, "gdn_chunked").map_err(GdnChunkedError::Compile)?;
+        let ptx = Cuda::compile(
+            ctx,
+            crate::dev::source("gdn chunked", GDN_CHUNKED_SRC),
+            "gdn_chunked",
+        )
+        .map_err(GdnChunkedError::Compile)?;
         let module = Cuda::load(ctx, &ptx)?;
         let rust = super::load_rust_kernels(ctx)?;
         Ok(Self {

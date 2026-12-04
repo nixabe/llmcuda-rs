@@ -51,11 +51,9 @@
 //! both reductions are barrier-free shuffle butterflies, and every load and
 //! store is a 16-byte vector.
 
-use crate::backend::Cuda;
+use crate::dev::{Cuda, CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError};
 use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
 use std::sync::Arc;
-
-use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError};
 
 /// The epsilon inside the L2 normalization.
 ///

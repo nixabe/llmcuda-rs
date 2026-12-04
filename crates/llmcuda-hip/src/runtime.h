@@ -231,6 +231,19 @@ __device__ __forceinline__ uint4 make_uint4(unsigned int x, unsigned int y, unsi
   return v;
 }
 
+// The same for four floats.
+struct __attribute__((aligned(16))) float4 {
+  float x, y, z, w;
+};
+__device__ __forceinline__ float4 make_float4(float x, float y, float z, float w) {
+  float4 v;
+  v.x = x;
+  v.y = y;
+  v.z = z;
+  v.w = w;
+  return v;
+}
+
 // ---- binary16 ---------------------------------------------------------------
 
 // A binary16 value as its bits, to fp32 (exact) and back (round to nearest

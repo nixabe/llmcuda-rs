@@ -299,6 +299,34 @@ extern "C" __global__ void words(const unsigned int* in, unsigned int* out) {
     }
 }
 
+/// `float4` is `uint4`'s layout over floats: sixteen bytes, one aligned
+/// access, fields in address order, `make_float4` filling them in order.
+#[test]
+fn a_float4_is_four_floats_in_address_order() {
+    const SOURCE: &str = r#"
+extern "C" __global__ void floats(const float* in, float* out) {
+    unsigned int i = threadIdx.x;
+    float4 v = ((const float4*)in)[i];
+    float4 made = make_float4(v.w, v.z, v.y, v.x);
+    float* o = out + 6u * i;
+    o[0] = v.x; o[1] = v.y; o[2] = v.z; o[3] = v.w;
+    o[4] = made.x - made.w;
+    o[5] = (float)(sizeof(float4) + 100u * alignof(float4));
+}
+"#;
+    const THREADS: usize = 32;
+    let input: Vec<f32> = (0..4 * THREADS).map(|i| (7 + 3 * i) as f32).collect();
+    let Some(got) = run::<f32, f32>(SOURCE, "floats", &input, 6 * THREADS, THREADS as u32) else {
+        return;
+    };
+    for i in 0..THREADS {
+        let w = &input[4 * i..4 * i + 4];
+        assert_eq!(&got[6 * i..6 * i + 4], w, "fields of vector {i}");
+        assert_eq!(got[6 * i + 4], w[3] - w[0], "make_float4, vector {i}");
+        assert_eq!(got[6 * i + 5], (16 + 100 * 16) as f32, "size and alignment");
+    }
+}
+
 /// A product is fused into a sum where a kernel says `fmaf` and nowhere
 /// else: the rule the engine's Rust kernels are built under, and what a
 /// kernel rendered from them depends on to agree with them to the bit.

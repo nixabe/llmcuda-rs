@@ -27,6 +27,7 @@ use llmcuda_cuda::Cuda;
 use llmcuda_gguf::GgufFile;
 use llmcuda_grammar::ToolConstraint;
 use llmcuda_model::ModelConfig;
+use llmcuda_model::config::EngramStore;
 use llmcuda_sched::request::{BatchDescription, NewRequest, RequestId};
 use smallvec::SmallVec;
 
@@ -114,8 +115,11 @@ impl Qwen4Runtime {
             return Err(refuse("images"));
         }
         let placement = match config.qwen4 {
-            Some(q4) if q4.engram_on_host => EngramPlacement::Host,
-            Some(_) => EngramPlacement::Device,
+            Some(q4) => match q4.engram_store {
+                EngramStore::Device => EngramPlacement::Device,
+                EngramStore::Host => EngramPlacement::Host,
+                EngramStore::Mapped => EngramPlacement::Mapped,
+            },
             None => return Err(refuse("a model that is not qwen4exp")),
         };
 

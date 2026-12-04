@@ -640,7 +640,11 @@ fn main() -> std::process::ExitCode {
             error!("model            FAIL — qwen4exp: {why}");
             return std::process::ExitCode::FAILURE;
         }
-        q4.engram_on_host = args.engram == EngramHome::Host;
+        q4.engram_store = match args.engram {
+            EngramHome::Device => llmcuda_model::config::EngramStore::Device,
+            EngramHome::Host => llmcuda_model::config::EngramStore::Host,
+            EngramHome::Mapped => llmcuda_model::config::EngramStore::Mapped,
+        };
     } else if args.engram != EngramHome::Device {
         error!(
             "model            FAIL — --engram places the n-gram table of a qwen4exp model;              {} has none",
@@ -994,7 +998,15 @@ fn main() -> std::process::ExitCode {
             }
         }
     }
-    if model.qwen4.is_some_and(|q4| q4.engram_on_host) {
+    // The HIP build (without `qwen`) holds a `device` table in host memory:
+    // its card has no room for it.
+    let engram_store = model.qwen4.map(|q4| q4.engram_store);
+    let off_device = match engram_store {
+        Some(llmcuda_model::config::EngramStore::Device) => cfg!(not(feature = "qwen")),
+        Some(_) => true,
+        None => false,
+    };
+    if off_device {
         let table = llmcuda_gguf::GgufFile::open(&args.model)
             .ok()
             .and_then(|f| {
@@ -1004,8 +1016,13 @@ fn main() -> std::process::ExitCode {
             .unwrap_or(0) as u64;
         vram.weights_bytes = vram.weights_bytes.saturating_sub(table);
         info!(
-            "\nengram           {:.2} GiB n-gram table held in host memory",
-            size::gib(table)
+            "\nengram           {:.2} GiB n-gram table {}",
+            size::gib(table),
+            if engram_store == Some(llmcuda_model::config::EngramStore::Mapped) {
+                "read through the file mapping"
+            } else {
+                "held in host memory"
+            }
         );
     } else if model.qwen4.is_some() {
         info!("\nengram           n-gram table held on the device");

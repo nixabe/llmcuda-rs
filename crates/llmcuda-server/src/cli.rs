@@ -29,6 +29,9 @@ pub enum EngramHome {
     Device,
     /// In host RAM.
     Host,
+    /// Read through the model file's memory mapping: from the page cache,
+    /// or the disk on a miss. Needs neither VRAM nor RAM of its own.
+    Mapped,
 }
 
 /// Which speculative decoder to run.
@@ -166,7 +169,11 @@ pub struct Args {
     /// is a third of the file — 10.7 GiB at IQ4_NL — and a position reads
     /// sixteen 72-byte rows of it. `device` holds it in VRAM and gathers
     /// rows with a kernel; `host` copies it into RAM at load and uploads
-    /// each position's rows. Neither reads the disk while serving.
+    /// each position's rows; `mapped` reads the rows through the file's
+    /// memory mapping, from the page cache or the disk — for a host with
+    /// too little free memory to copy the table, and a fast SSD. The HIP
+    /// build has no room for the table on its card and holds `device` in
+    /// host memory, as `host`.
     #[arg(long, env = "LLMCUDA_ENGRAM", value_enum, default_value_t = EngramHome::Device)]
     pub engram: EngramHome,
 

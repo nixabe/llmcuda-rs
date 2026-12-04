@@ -133,7 +133,7 @@ const GQA_QUERY_TILE: usize = 4;
 ///
 /// Fixed by the `m16n8k8` shape: the A operand is 16 rows and there is nothing
 /// to gain from using fewer.
-const MMA_QUERY_TILE: usize = 16;
+pub(crate) const MMA_QUERY_TILE: usize = 16;
 
 /// Query heads one tensor-core block serves. Mirrors `MMA_HPB`.
 ///
@@ -142,7 +142,7 @@ const MMA_QUERY_TILE: usize = 16;
 /// blocks are `n_query/MMA_QUERY_TILE * q_heads/this`, so this is the direct
 /// lever on the traffic the launch issues. The output accumulator's register
 /// demand is the opposing constraint.
-const MMA_HEADS_PER_BLOCK: usize = 8;
+pub(crate) const MMA_HEADS_PER_BLOCK: usize = 8;
 
 /// Warps serving one query head. Mirrors `MMA_WPH`.
 ///
@@ -188,7 +188,7 @@ const MMA_VALUE_STRIDE: usize = 4 + 8 * (MMA_KEY_TILE / 2 - 4).div_ceil(8);
 /// without a device to build an [`AttentionKernels`] against — the launch does
 /// fail loudly past the ceiling, but it fails at the first long prefill rather
 /// than at `cargo test`.
-const fn mma_shared_bytes(head_dim: usize) -> usize {
+pub(crate) const fn mma_shared_bytes(head_dim: usize) -> usize {
     let qstride = head_dim / 2 + 4;
     let vstride = MMA_VALUE_STRIDE;
     // No query tile: Q lives in registers, one head per warp. See the kernel.
@@ -202,7 +202,7 @@ const fn mma_shared_bytes(head_dim: usize) -> usize {
 /// function opts in. This ceiling is shared with the decode variants; the
 /// prefill K/V tile fits below the default limit. The opt-in happens once at
 /// construction through `cuFuncSetAttribute`, not per launch.
-const MMA_SHARED_CEILING: usize = 64 * 1024;
+pub(crate) const MMA_SHARED_CEILING: usize = 64 * 1024;
 
 /// Key slices the scalar warp decode uses. Mirrors `DEC_WARP_SPLITS`.
 const WARP_DECODE_SPLITS: usize = 96;
@@ -717,6 +717,18 @@ __device__ __forceinline__ float mma_softmax_pair(
 }
 
 } // extern C
+// `ATTN_QMASK`: a second compilation of this source in which the tensor-core
+// prefill kernel takes, beside its causal bound, a bitmap of the key blocks
+// each query row may read (`qwen4exp`'s sparse attention; see
+// `kernels::qwen4_attn`). Undefined, every hunk it guards is absent and the
+// kernels compile from the tokens they always did.
+#ifdef ATTN_QMASK
+#define ATTN_QMASK_PARAMS , const unsigned* __restrict__ qmask, int mask_words, int mask_shift
+#define ATTN_QMASK_ARGS , qmask, mask_words, mask_shift
+#else
+#define ATTN_QMASK_PARAMS
+#define ATTN_QMASK_ARGS
+#endif
 template<bool COMP,int HPB,int MAXT>
 __device__ void attn_flash_causal_mma_body(
     const float* __restrict__ q,
@@ -729,6 +741,7 @@ __device__ void attn_flash_causal_mma_body(
     const int* __restrict__ key_offset,
     float scale,
     int n_query
+    ATTN_QMASK_PARAMS
 ) {
     // Declared `float` to match every other kernel in this module -- an extern
     // shared array has one type per compilation unit -- and reinterpreted,
@@ -746,6 +759,12 @@ __device__ void attn_flash_causal_mma_body(
     // and buys the halved block count, which is what the kernel is bound by.
     unsigned* k_sh = smem;                                      // KT*qstride
     unsigned* v_sh = k_sh + MMA_KT * qstride;                   // head_dim*vstride
+#ifdef ATTN_QMASK
+    // One word a query row of the tile: the bits of the blocks the staged
+    // key octet falls in, staged and landed with it.
+    unsigned* m_sh = v_sh + head_dim * vstride;                 // MMA_QT
+    unsigned mreg = 0u;
+#endif
 
     int tid = threadIdx.x;
     int lane = tid & 31;
@@ -866,6 +885,20 @@ __device__ void attn_flash_causal_mma_body(
     // consecutive dimensions, and those land eight *rows* apart in `v_sh`; the
     // fragment read needs `gcd(vstride, 32) == 4`, and `8 * vstride` is then a
     // multiple of 32, so all 32 lanes would hit one bank.
+#ifdef ATTN_QMASK
+    // A key octet starts on a multiple of 8, so the blocks it covers start at
+    // an even bit and sit in one word, whatever the block size.
+#define MMA_PREFETCH_MASK(jj)                                                  \
+        if (tid < MMA_QT) {                                                    \
+            long long mr = qi0 + tid;                                          \
+            long long mb = (jj) >> mask_shift;                                 \
+            mreg = mr < (long long)n_query                                     \
+                ? qmask[mr * (long long)mask_words + (mb >> 5)] >> (mb & 31)   \
+                : 0u;                                                          \
+        }
+#else
+#define MMA_PREFETCH_MASK(jj)
+#endif
 #define MMA_PREFETCH(jj)                                                       \
     do {                                                                       \
         _Pragma("unroll")                                                      \
@@ -900,6 +933,7 @@ __device__ void attn_flash_causal_mma_body(
                 }                                                              \
             }                                                                  \
         }                                                                      \
+        MMA_PREFETCH_MASK(jj)                                                  \
     } while (0)
 
     MMA_PREFETCH(0);
@@ -934,6 +968,9 @@ __device__ void attn_flash_causal_mma_body(
                 }
             }
         }
+#ifdef ATTN_QMASK
+        if (tid < MMA_QT) m_sh[tid] = mreg;
+#endif
         __syncthreads();
 
         // Issue the next tile's loads now, so the DRAM round trip overlaps the
@@ -964,6 +1001,26 @@ __device__ void attn_flash_causal_mma_body(
         s2 = __fmul_rn(s2, scale2); s3 = __fmul_rn(s3, scale2);
         long long key = j0 + 2 * tg;
         long long limit = (long long)(*key_offset) + qi0 + g;
+#ifdef ATTN_QMASK
+        // A row reads the blocks its bitmap names and, whole, the open block
+        // it sits in: every key from that block's first.
+        long long tail0 = ((limit + 1) >> mask_shift) << mask_shift;
+        long long tail8 = ((limit + 9) >> mask_shift) << mask_shift;
+        unsigned mw0 = m_sh[g], mw8 = m_sh[g + 8];
+        int be = (2 * tg) >> mask_shift, bo = (2 * tg + 1) >> mask_shift;
+        bool pe0 = key >= tail0 || ((mw0 >> be) & 1u);
+        bool po0 = key + 1 >= tail0 || ((mw0 >> bo) & 1u);
+        bool pe8 = key >= tail8 || ((mw8 >> be) & 1u);
+        bool po8 = key + 1 >= tail8 || ((mw8 >> bo) & 1u);
+        float cg = mma_softmax_pair(s0, s1,
+            pe0 && key <= limit && key < n_visible,
+            po0 && key + 1 <= limit && key + 1 < n_visible,
+            maximum0, normalizer0);
+        float cg8 = mma_softmax_pair(s2, s3,
+            pe8 && key <= limit + 8 && key < n_visible,
+            po8 && key + 1 <= limit + 8 && key + 1 < n_visible,
+            maximum1, normalizer1);
+#else
         float cg = mma_softmax_pair(s0, s1,
             key <= limit && key < n_visible,
             key + 1 <= limit && key + 1 < n_visible,
@@ -972,6 +1029,7 @@ __device__ void attn_flash_causal_mma_body(
             key <= limit + 8 && key < n_visible,
             key + 1 <= limit + 8 && key + 1 < n_visible,
             maximum1, normalizer1);
+#endif
         unsigned a0 = pack_h2(s0, s1);
         unsigned a1 = pack_h2(s2, s3);
         unsigned al0=0,al1=0;if(COMP){al0=pack_h2(s0-h2f((unsigned short)a0),s1-h2f((unsigned short)(a0>>16)));al1=pack_h2(s2-h2f((unsigned short)a1),s3-h2f((unsigned short)(a1>>16)));}
@@ -1016,12 +1074,12 @@ __device__ void attn_flash_causal_mma_body(
 
 
 extern "C" {
-__global__ void attn_flash_causal_mma(const float* q,const unsigned short* k,const unsigned short* v,float* out,int q_heads,int kv_heads,int head_dim,const int* key_offset,float scale,int n_query){attn_flash_causal_mma_body<false,8,32>(q,k,v,out,q_heads,kv_heads,head_dim,key_offset,scale,n_query);}
+__global__ void attn_flash_causal_mma(const float* q,const unsigned short* k,const unsigned short* v,float* out,int q_heads,int kv_heads,int head_dim,const int* key_offset,float scale,int n_query ATTN_QMASK_PARAMS){attn_flash_causal_mma_body<false,8,32>(q,k,v,out,q_heads,kv_heads,head_dim,key_offset,scale,n_query ATTN_QMASK_ARGS);}
 // Four query heads a KV head (Qwen3.5-9B and Clef, 16 over 4) at head_dim
 // 256: the same body in a four-warp block, each thread staging two key
 // requests and two value columns a tile.
-__global__ void attn_flash_causal_mma_h4(const float* q,const unsigned short* k,const unsigned short* v,float* out,int q_heads,int kv_heads,int head_dim,const int* key_offset,float scale,int n_query){attn_flash_causal_mma_body<false,4,32>(q,k,v,out,q_heads,kv_heads,head_dim,key_offset,scale,n_query);}
-__global__ void attn_flash_causal_mma_k2(const float* q,const unsigned short* k,const unsigned short* v,float* out,int q_heads,int kv_heads,int head_dim,const int* key_offset,float scale,int n_query){attn_flash_causal_mma_body<true,4,16>(q,k,v,out,q_heads,kv_heads,head_dim,key_offset,scale,n_query);}
+__global__ void attn_flash_causal_mma_h4(const float* q,const unsigned short* k,const unsigned short* v,float* out,int q_heads,int kv_heads,int head_dim,const int* key_offset,float scale,int n_query ATTN_QMASK_PARAMS){attn_flash_causal_mma_body<false,4,32>(q,k,v,out,q_heads,kv_heads,head_dim,key_offset,scale,n_query ATTN_QMASK_ARGS);}
+__global__ void attn_flash_causal_mma_k2(const float* q,const unsigned short* k,const unsigned short* v,float* out,int q_heads,int kv_heads,int head_dim,const int* key_offset,float scale,int n_query ATTN_QMASK_PARAMS){attn_flash_causal_mma_body<true,4,16>(q,k,v,out,q_heads,kv_heads,head_dim,key_offset,scale,n_query ATTN_QMASK_ARGS);}
 // K2 prefill: two 16-query tiles of one KV head's four query heads share each
 // staged run of 32 keys, so a barrier pair covers four key octets instead of
 // one and each K/V element is staged once per 32 queries. A warp still walks

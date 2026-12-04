@@ -32,6 +32,7 @@ pub mod moe;
 pub mod moe_kq;
 pub mod q8_repack;
 pub mod qwen4;
+pub mod qwen4_attn;
 pub mod vision;
 mod vision_gemm;
 

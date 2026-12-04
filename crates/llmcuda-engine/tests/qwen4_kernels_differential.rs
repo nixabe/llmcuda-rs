@@ -782,3 +782,211 @@ fn the_masked_read_attends_over_each_rows_own_blocks() {
         );
     }
 }
+
+/// A Q8_0 matrix from `values`: the bytes of the file's layout, and what the
+/// reference reads back out of them.
+fn q8_0(values: &[f32]) -> (Vec<u8>, Vec<f32>) {
+    use llmcuda_kernels::quant::{dequantize_q8_0, quantize_q8_0};
+    let (mut bytes, mut back) = (Vec::new(), Vec::with_capacity(values.len()));
+    for block in values.as_chunks::<32>().0 {
+        let q = quantize_q8_0(block);
+        bytes.extend_from_slice(&q.to_bytes());
+        back.extend_from_slice(&dequantize_q8_0(&q));
+    }
+    (bytes, back)
+}
+
+/// The narrow pass's mixer (`kernels::qwen4_step`), two launches after the
+/// norm, against the reference over the same Q8_0 weights: the injection
+/// weights and the mixed output, for a layer's mixer and for the head's,
+/// which has no injection rows.
+#[test]
+fn the_step_mixer_matches_the_reference_in_two_launches() {
+    use llmcuda_cuda::kernels::mma::MmaKernels;
+    use llmcuda_cuda::kernels::qwen4_step::{Qwen4StepKernels, SplitMatrix};
+
+    let Some(ctx) = setup() else { return };
+    let stream = ctx.default_stream();
+    let kernels = Qwen4Kernels::new(&ctx).expect("kernels load");
+    let step = Qwen4StepKernels::new(&ctx).expect("step kernels compile");
+    let mma = MmaKernels::new(&ctx).expect("repacker");
+    assert!(Qwen4StepKernels::serves(G));
+    let mut rng = Xorshift64Star::new(0x0514_57E9);
+    let positions = 3;
+    let (n, wide, row) = (G.hidden, G.wide(), G.bottleneck_row());
+
+    let mut residual = rng.vec_f32(positions * wide, -1.0, 1.0);
+    for (i, v) in residual.iter_mut().enumerate() {
+        *v *= 0.5 + (i / n % G.streams) as f32;
+    }
+    let norm = rng.vec_f32(wide, 0.5, 1.5);
+    let (down_bytes, down) = q8_0(&rng.vec_f32(row * wide, -0.05, 0.05));
+    let (up_bytes, up) = q8_0(&rng.vec_f32(wide * G.rank, -0.2, 0.2));
+
+    let split = |bytes: &[u8], elements: usize| {
+        let src = Cuda::upload(&stream, bytes).expect("upload");
+        let mut q = Cuda::alloc_zeros::<i8>(&stream, elements).expect("alloc");
+        let mut s = Cuda::alloc_zeros::<u16>(&stream, elements / 32).expect("alloc");
+        mma.repack_q8_0_half(&stream, &src, &mut q, &mut s, elements)
+            .expect("repack");
+        (q, s)
+    };
+    // The bottleneck rows, then the injection rows: a row is whole blocks.
+    let row_bytes = wide / 32 * 34;
+    let (dq, ds) = split(&down_bytes[..G.rank * row_bytes], G.rank * wide);
+    let (jq, js) = split(&down_bytes[G.rank * row_bytes..], G.streams * wide);
+    let (uq, us) = split(&up_bytes, wide * G.rank);
+
+    let d_residual = Cuda::upload(&stream, &residual).expect("upload");
+    let d_norm = Cuda::upload(&stream, &norm).expect("upload");
+    let mut d_xn = Cuda::alloc_zeros::<f32>(&stream, positions * wide).expect("alloc");
+    kernels
+        .stream_norm(&stream, G, &d_residual, &d_norm, &mut d_xn, positions, EPS)
+        .expect("stream norm");
+
+    for with_inject in [true, false] {
+        let want: Vec<_> = residual
+            .chunks(wide)
+            .map(|r| {
+                let rows = if with_inject { row } else { G.rank };
+                stream_mix(r, &norm, &down[..rows * wide], &up, n, EPS)
+            })
+            .collect();
+        let mut d_lo = Cuda::alloc_zeros::<f32>(&stream, positions * G.rank).expect("alloc");
+        let mut d_inject = Cuda::alloc_zeros::<f32>(&stream, positions * G.streams).expect("alloc");
+        let mut d_mixed = Cuda::alloc_zeros::<f32>(&stream, positions * n).expect("alloc");
+        step.mix_down(
+            &stream,
+            G,
+            SplitMatrix {
+                quants: &dq,
+                scales: &ds,
+            },
+            with_inject.then_some(SplitMatrix {
+                quants: &jq,
+                scales: &js,
+            }),
+            &d_xn,
+            &mut d_lo,
+            &mut d_inject,
+            positions,
+        )
+        .expect("mix down");
+        step.mix_up(
+            &stream,
+            G,
+            SplitMatrix {
+                quants: &uq,
+                scales: &us,
+            },
+            &d_lo,
+            &d_xn,
+            &mut d_mixed,
+            positions,
+        )
+        .expect("mix up");
+        let label = if with_inject {
+            "a layer's"
+        } else {
+            "the head's"
+        };
+        if with_inject {
+            let inject = Cuda::download(&stream, &d_inject).expect("read back");
+            let want: Vec<f32> = want.iter().flat_map(|m| m.inject.clone()).collect();
+            report(&format!("{label} inject"), &inject, &want, &THROUGH_ZERO);
+        }
+        let mixed = Cuda::download(&stream, &d_mixed).expect("read back");
+        let want: Vec<f32> = want.iter().flat_map(|m| m.input.clone()).collect();
+        report(&format!("{label} mixed"), &mixed, &want, &THROUGH_ZERO);
+    }
+}
+
+/// The narrow pass's indexer kernels are the wide pass's with the rotation
+/// dealt across threads: the same block keys, carry and queries, one
+/// position at a time over a run that completes blocks and leaves one open.
+#[test]
+fn the_step_indexer_writes_what_the_wide_one_writes() {
+    use llmcuda_cuda::kernels::qwen4_step::Qwen4StepKernels;
+
+    let Some(ctx) = setup() else { return };
+    let stream = ctx.default_stream();
+    let kernels = Qwen4Kernels::new(&ctx).expect("kernels load");
+    let step = Qwen4StepKernels::new(&ctx).expect("step kernels compile");
+    let ix = IX;
+    let total = 4 * ix.block + 3;
+    let mut rng = Xorshift64Star::new(0x1DE7_57E9);
+    let raw = rng.vec_f32(total * ix.dim, -1.0, 1.0);
+    let queries = rng.vec_f32(total * ix.heads * ix.dim, -1.0, 1.0);
+    let k_norm = rng.vec_f32(ix.dim, 0.5, 1.5);
+    let q_norm = rng.vec_f32(ix.dim, 0.5, 1.5);
+    let d_k_norm = Cuda::upload(&stream, &k_norm).unwrap();
+    let d_q_norm = Cuda::upload(&stream, &q_norm).unwrap();
+
+    let run = |wide: bool| -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        let mut pooled = Cuda::alloc_zeros::<f32>(&stream, (total / ix.block) * ix.dim).unwrap();
+        let mut partial = Cuda::alloc_zeros::<f32>(&stream, ix.dim).unwrap();
+        let mut rotated = Vec::new();
+        for p in 0..total {
+            let d_raw = Cuda::upload(&stream, &raw[p * ix.dim..][..ix.dim]).unwrap();
+            let width = ix.heads * ix.dim;
+            let mut d_q = Cuda::upload(&stream, &queries[p * width..][..width]).unwrap();
+            let d_p = Cuda::upload(&stream, &[p as i32]).unwrap();
+            if wide {
+                kernels
+                    .index_pool(
+                        &stream,
+                        ix,
+                        &d_raw,
+                        &mut partial,
+                        &mut pooled,
+                        &d_k_norm,
+                        &d_p,
+                        p,
+                        1,
+                    )
+                    .unwrap();
+                kernels
+                    .index_query(&stream, ix, &mut d_q, &d_q_norm, &d_p, 1)
+                    .unwrap();
+            } else {
+                step.index_pool(
+                    &stream,
+                    ix,
+                    &d_raw,
+                    &mut partial,
+                    &mut pooled,
+                    &d_k_norm,
+                    &d_p,
+                    p,
+                    1,
+                )
+                .unwrap();
+                step.index_query(&stream, ix, &mut d_q, &d_q_norm, &d_p, 1)
+                    .unwrap();
+            }
+            rotated.extend(Cuda::download(&stream, &d_q).unwrap());
+        }
+        (
+            Cuda::download(&stream, &pooled).unwrap(),
+            Cuda::download(&stream, &partial).unwrap(),
+            rotated,
+        )
+    };
+    let (wide, narrow) = (run(true), run(false));
+    for (what, a, b) in [
+        ("block keys", &wide.0, &narrow.0),
+        ("carry", &wide.1, &narrow.1),
+        ("queries", &wide.2, &narrow.2),
+    ] {
+        let differing = a
+            .iter()
+            .zip(b)
+            .filter(|(x, y)| x.to_bits() != y.to_bits())
+            .count();
+        println!(
+            "{what}: {differing} of {} elements differ in any bit",
+            a.len()
+        );
+        assert_eq!(differing, 0, "{what}");
+    }
+}

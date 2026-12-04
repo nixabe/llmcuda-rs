@@ -1,0 +1,594 @@
+//! `qwen4exp`'s narrow pass — a decode step, a batch of them, a prompt's
+//! last rows — where it differs from the wide one: the stream mixer in two
+//! launches, and the indexer's rotation across threads.
+//!
+//! [`super::qwen4`] has the operations one at a time, which is what a
+//! differential test wants and what a wide pass can afford. A decode step
+//! runs 81 mixers, and at one row each of them was seven launches whose
+//! arithmetic the device finished faster than the host could issue them:
+//! measured on the shipped file, the mixers were 4.2 ms of a 15.6 ms step's
+//! kernel time and 570 of its 1,450 launches.
+//!
+//! - [`Qwen4StepKernels::mix_down`]: the bottleneck and the injection
+//!   weights of every row, scaled, with the bottleneck's SiLU. One block per
+//!   four output rows, its eight warps each taking an eighth of the 8,192
+//!   inputs — the projection it replaces gave a row group one warp, which
+//!   walked all of them serially.
+//! - [`Qwen4StepKernels::mix_up`]: the gate projection, its sigmoid and the
+//!   mean over streams, a warp per output channel over that channel's row of
+//!   every stream. (A thread per channel, walking its rows alone, measured
+//!   41 us a launch against this form's and the two launches it replaced.)
+//! - [`Qwen4StepKernels::index_pool`] and
+//!   [`Qwen4StepKernels::index_query`]: [`super::qwen4`]'s, with the rotary
+//!   pairs — a double-precision power, sine and cosine each — split across a
+//!   block's threads instead of walked by one.
+//!
+//! Both mixer kernels read a Q8_0 matrix in the split layout
+//! ([`super::mma::MmaKernels::repack_q8_0_half`]): the quants contiguous,
+//! one fp16 scale a 32-element block. A block's products are summed and the
+//! scale applied to the sum, in fp32 throughout; the int8 reach the float
+//! pipe through the mantissa of `2^23` rather than a conversion, which on
+//! Turing issues at a quarter of the multiply-add rate.
+//!
+//! CUDA C++, compiled at load.
+
+use std::sync::Arc;
+
+use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream};
+use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
+
+use super::qwen4::{Indexer, Qwen4Error, Streams};
+use crate::backend::Cuda;
+
+/// Output rows one block of `q4s_mix_down` owns. Mirrors `Q4S_ROWS`.
+const DOWN_ROWS: usize = 4;
+/// Warps of that block, each an equal slice of the inputs.
+const DOWN_WARPS: usize = 8;
+/// Warps of a `q4s_mix_up` block, a channel each.
+const UP_WARPS: usize = 8;
+/// Most streams it carries a sum for. Mirrors `Q4S_MAX_STREAMS`.
+const MAX_STREAMS: usize = 8;
+/// Threads the indexer kernels split a rotation across.
+const INDEX_THREADS: usize = 128;
+
+/// Most positions [`Qwen4StepKernels::index_pool`] takes: it walks the
+/// blocks a pass completes one after another, which is the right shape for
+/// the one a decode step completes and the wrong one for a prefill pass's
+/// hundred.
+pub const INDEX_POOL_MAX_POSITIONS: usize = 8;
+
+const STEP_SRC: &str = r#"
+extern __shared__ __align__(16) float q4s_shared[];
+
+#define Q4S_ROWS 4
+// Most streams `q4s_mix_up` carries a sum for.
+#define Q4S_MAX_STREAMS 8
+
+__device__ __forceinline__ float q4s_half(unsigned short bits) {
+    float f;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(bits));
+    return f;
+}
+
+// An int8 as a float, given its byte with the sign bit flipped (`v + 128`):
+// that byte in the mantissa of 2^23 is `2^23 + v + 128` exactly, and the
+// subtraction is exact too.
+__device__ __forceinline__ float q4s_i8(unsigned int biased) {
+    return __uint_as_float(0x4B000000u | biased) - 8388736.0f;
+}
+
+// Four int8 of one word against four floats.
+__device__ __forceinline__ float q4s_dot4(unsigned int q, const float* __restrict__ x) {
+    q ^= 0x80808080u;
+    return q4s_i8(q & 255u) * x[0] + q4s_i8((q >> 8) & 255u) * x[1]
+         + q4s_i8((q >> 16) & 255u) * x[2] + q4s_i8(q >> 24) * x[3];
+}
+
+extern "C" {
+
+// The mixer's bottleneck and injection weights: rows `[0, rank)` of the
+// output are `silu(inv * down . x)` and rows `[rank, rank + streams)` are
+// `inv * inject . x`.
+//
+// grid: (ceil((rank + streams) / Q4S_ROWS), tokens). block: 8 warps. A warp
+// owns an eighth of the `wide` inputs, in 32-element scale blocks dealt to
+// its lanes; the warps' sums meet in shared memory, in warp order.
+__global__ void q4s_mix_down(
+    const signed char* __restrict__ dq, const unsigned short* __restrict__ ds,
+    const signed char* __restrict__ jq, const unsigned short* __restrict__ js,
+    const float* __restrict__ x,
+    float* __restrict__ bottleneck, float* __restrict__ inject,
+    int wide, int rank, int streams, float inv
+) {
+    int t = blockIdx.y;
+    int r0 = blockIdx.x * Q4S_ROWS;
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int warps = blockDim.x >> 5;
+    int rows = rank + streams;
+    int kblocks = wide >> 5;
+    int per = kblocks / warps;          // scale blocks a warp owns
+    const float* xt = x + (long long)t * wide;
+
+    const signed char* wq[Q4S_ROWS];
+    const unsigned short* ws[Q4S_ROWS];
+    #pragma unroll
+    for (int j = 0; j < Q4S_ROWS; ++j) {
+        int n = r0 + j;
+        wq[j] = 0;
+        ws[j] = 0;
+        if (n < rank) {
+            wq[j] = dq + (long long)n * wide;
+            ws[j] = ds + (long long)n * kblocks;
+        } else if (n < rows) {
+            wq[j] = jq + (long long)(n - rank) * wide;
+            ws[j] = js + (long long)(n - rank) * kblocks;
+        }
+    }
+
+    float acc[Q4S_ROWS];
+    #pragma unroll
+    for (int j = 0; j < Q4S_ROWS; ++j) acc[j] = 0.0f;
+    for (int b = warp * per + lane; b < (warp + 1) * per; b += 32) {
+        float sum[Q4S_ROWS];
+        #pragma unroll
+        for (int j = 0; j < Q4S_ROWS; ++j) sum[j] = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            float4 v = *(const float4*)(xt + b * 32 + 4 * w);
+            const float xv[4] = {v.x, v.y, v.z, v.w};
+            #pragma unroll
+            for (int j = 0; j < Q4S_ROWS; ++j) {
+                if (wq[j]) {
+                    sum[j] += q4s_dot4(*(const unsigned int*)(wq[j] + b * 32 + 4 * w), xv);
+                }
+            }
+        }
+        #pragma unroll
+        for (int j = 0; j < Q4S_ROWS; ++j) {
+            if (wq[j]) acc[j] += q4s_half(ws[j][b]) * sum[j];
+        }
+    }
+    #pragma unroll
+    for (int j = 0; j < Q4S_ROWS; ++j) {
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            acc[j] += __shfl_xor_sync(0xffffffff, acc[j], off);
+        if (lane == 0) q4s_shared[warp * Q4S_ROWS + j] = acc[j];
+    }
+    __syncthreads();
+    if (threadIdx.x < Q4S_ROWS) {
+        int j = threadIdx.x;
+        int n = r0 + j;
+        float total = 0.0f;
+        for (int w = 0; w < warps; ++w) total += q4s_shared[w * Q4S_ROWS + j];
+        float v = total * inv;
+        if (n < rank) {
+            bottleneck[(long long)t * rank + n] = v / (1.0f + expf(-v));
+        } else if (n < rows) {
+            inject[(long long)t * streams + (n - rank)] = v;
+        }
+    }
+}
+
+// The mixer's output: channel `i` of a position is the mean over streams of
+// `xn[s][i] * sigmoid(up[s * hidden + i] . lo)`.
+//
+// grid: (ceil(hidden / 8), tokens). block: 8 warps, a warp an output channel.
+// A lane owns `rank / 32` consecutive inputs — eight at the model's rank —
+// of each of the channel's `streams` rows, so a warp's loads of a row are
+// one contiguous run, and a lane's inputs share one scale.
+__global__ void q4s_mix_up(
+    const signed char* __restrict__ uq, const unsigned short* __restrict__ us,
+    const float* __restrict__ lo, const float* __restrict__ xn,
+    float* __restrict__ mixed,
+    int hidden, int streams, int rank, float inv
+) {
+    int t = blockIdx.y;
+    int lane = threadIdx.x & 31;
+    int i = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (i >= hidden) return;
+    int epl = rank >> 5;
+    int k0 = lane * epl;
+    const float* b = lo + (long long)t * rank + k0;
+
+    float sum[Q4S_MAX_STREAMS];
+    #pragma unroll
+    for (int s = 0; s < Q4S_MAX_STREAMS; ++s) sum[s] = 0.0f;
+    for (int w = 0; w < epl; w += 4) {
+        float4 v = *(const float4*)(b + w);
+        const float bv[4] = {v.x, v.y, v.z, v.w};
+        #pragma unroll
+        for (int s = 0; s < Q4S_MAX_STREAMS; ++s) {
+            if (s < streams) {
+                const signed char* q = uq + ((long long)s * hidden + i) * rank + k0 + w;
+                sum[s] += q4s_dot4(*(const unsigned int*)q, bv);
+            }
+        }
+    }
+    float acc = 0.0f;
+    #pragma unroll
+    for (int s = 0; s < Q4S_MAX_STREAMS; ++s) {
+        if (s < streams) {
+            long long row = (long long)s * hidden + i;
+            float gate = q4s_half(us[row * (rank >> 5) + (k0 >> 5)]) * sum[s];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1)
+                gate += __shfl_xor_sync(0xffffffff, gate, off);
+            float x = xn[((long long)t * streams + s) * hidden + i];
+            acc += x * (1.0f / (1.0f + expf(-gate)));
+        }
+    }
+    if (lane == 0) mixed[(long long)t * hidden + i] = acc * inv;
+}
+
+}  // extern "C"
+
+// One key's rotary pairs, dealt to the block's threads. NEOX pairing (`j`
+// with `j + half`), the frequency from the pair index, in double precision
+// as `q4_index_pool` has it. Each pair is one thread's from start to end.
+__device__ __forceinline__ void q4s_rotate(float* v, int half, double position, float theta) {
+    for (int j = threadIdx.x; j < half; j += blockDim.x) {
+        double freq = pow((double)theta, -2.0 * (double)j / (double)(2 * half));
+        double angle = position * freq;
+        float sin_a = (float)sin(angle);
+        float cos_a = (float)cos(angle);
+        float x0 = v[j];
+        float x1 = v[j + half];
+        v[j] = __fsub_rn(__fmul_rn(x0, cos_a), __fmul_rn(x1, sin_a));
+        v[j + half] = __fadd_rn(__fmul_rn(x0, sin_a), __fmul_rn(x1, cos_a));
+    }
+}
+
+// `x * w / sqrt(mean(x^2) + eps)` over a `d`-wide row in place. The sum of
+// squares is one thread's, in index order, as the reference sums it.
+__device__ __forceinline__ void q4s_normalize(float* v, const float* weight, int d, float eps) {
+    if (threadIdx.x == 0) {
+        float sum = 0.0f;
+        for (int j = 0; j < d; ++j) sum = __fadd_rn(sum, __fmul_rn(v[j], v[j]));
+        q4s_shared[0] = 1.0f / sqrtf(sum / (float)d + eps);
+    }
+    __syncthreads();
+    float scale = q4s_shared[0];
+    for (int j = threadIdx.x; j < d; j += blockDim.x)
+        v[j] = __fmul_rn(__fmul_rn(v[j], scale), weight[j]);
+    __syncthreads();
+}
+
+extern "C" {
+
+// `q4_index_pool` for a pass of a few positions: the blocks it completes
+// one after another, each across the block's threads, then the carry.
+//
+// grid: 1.
+__global__ void q4s_index_pool(
+    const float* __restrict__ raw, float* partial, float* pooled,
+    const float* __restrict__ weight, const int* __restrict__ first_position,
+    int t, int d, int block, float eps, int rotated, float theta
+) {
+    int p0 = *first_position;
+    int first_block = p0 / block;
+    int complete = (p0 + t) / block - first_block;
+    for (int i = 0; i < complete; ++i) {
+        int b = first_block + i;
+        float* key = pooled + (long long)b * d;
+        for (int j = threadIdx.x; j < d; j += blockDim.x) {
+            // Members before the pass are in the carry, and only the first
+            // block has any.
+            float sum = i == 0 ? partial[j] : 0.0f;
+            for (int m = 0; m < block; ++m) {
+                int row = b * block + m - p0;
+                if (row >= 0) sum += raw[(long long)row * d + j];
+            }
+            key[j] = sum / (float)block;
+        }
+        __syncthreads();
+        q4s_normalize(key, weight, d, eps);
+        q4s_rotate(key, rotated / 2, (double)(b * block), theta);
+        __syncthreads();
+    }
+    int open = (first_block + complete) * block;
+    for (int j = threadIdx.x; j < d; j += blockDim.x) {
+        float sum = complete == 0 ? partial[j] : 0.0f;
+        for (int row = open > p0 ? open - p0 : 0; row < t; ++row)
+            sum += raw[(long long)row * d + j];
+        partial[j] = sum;
+    }
+}
+
+// `q4_index_query`: each head's row RMS-normalized and rotated to its
+// position, in place.
+//
+// grid: (positions, heads).
+__global__ void q4s_index_query(
+    float* q, const float* __restrict__ weight, const int* __restrict__ first_position,
+    int d, float eps, int rotated, float theta
+) {
+    int row = blockIdx.x;
+    float* v = q + ((long long)row * gridDim.y + blockIdx.y) * d;
+    q4s_normalize(v, weight, d, eps);
+    q4s_rotate(v, rotated / 2, (double)(*first_position + row), theta);
+}
+
+}  // extern "C"
+"#;
+
+/// A Q8_0 matrix in the split layout: quants `[rows][k]`, scales
+/// `[rows][k / 32]`.
+#[derive(Clone, Copy)]
+pub struct SplitMatrix<'a> {
+    pub quants: &'a CudaSlice<i8>,
+    pub scales: &'a CudaSlice<u16>,
+}
+
+/// The compiled kernels.
+pub struct Qwen4StepKernels {
+    mix_down: CudaFunction,
+    mix_up: CudaFunction,
+    index_pool: CudaFunction,
+    index_query: CudaFunction,
+}
+
+fn need(what: &'static str, needed: usize, got: usize) -> Result<(), Qwen4Error> {
+    if got >= needed {
+        Ok(())
+    } else {
+        Err(Qwen4Error::TooShort { what, needed, got })
+    }
+}
+
+impl Qwen4StepKernels {
+    /// Compile the kernels.
+    pub fn new(ctx: &Arc<CudaContext>) -> Result<Self, Qwen4Error> {
+        let ptx = Cuda::compile(ctx, STEP_SRC, "qwen4_step").map_err(|_| {
+            Qwen4Error::UnsupportedShape {
+                what: "qwen4 step kernels (compilation failed)",
+                value: 0,
+            }
+        })?;
+        let module = Cuda::load(ctx, &ptx)?;
+        Ok(Self {
+            mix_down: Cuda::kernel(&module, "q4s_mix_down")?,
+            mix_up: Cuda::kernel(&module, "q4s_mix_up")?,
+            index_pool: Cuda::kernel(&module, "q4s_index_pool")?,
+            index_query: Cuda::kernel(&module, "q4s_index_query")?,
+        })
+    }
+
+    /// Whether the mixer kernels serve a residual of this shape: the wide
+    /// input in whole 32-element blocks dealt equally to eight warps, and a
+    /// bottleneck a warp's lanes share out in whole words with one scale a
+    /// lane.
+    pub fn serves(g: Streams) -> bool {
+        g.wide().is_multiple_of(32 * DOWN_WARPS)
+            && g.rank.is_multiple_of(128)
+            && g.rank > 0
+            && g.rank <= 1024
+            && g.streams <= MAX_STREAMS
+    }
+
+    /// The bottleneck and the injection weights of `positions` rows of
+    /// `normalized` (`[positions][wide]`): `bottleneck` is
+    /// `[positions][rank]` with its SiLU applied, `inject` is
+    /// `[positions][streams]`; both carry the mixer's `1 / streams`.
+    ///
+    /// `down` is `[rank][wide]`. `inject_rows` is `[streams][wide]`, or
+    /// `None` for the head's mixer, which then writes no `inject`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mix_down(
+        &self,
+        stream: &Arc<CudaStream>,
+        g: Streams,
+        down: SplitMatrix<'_>,
+        inject_rows: Option<SplitMatrix<'_>>,
+        normalized: &CudaSlice<f32>,
+        bottleneck: &mut CudaSlice<f32>,
+        inject: &mut CudaSlice<f32>,
+        positions: usize,
+    ) -> Result<(), Qwen4Error> {
+        if !Self::serves(g) {
+            return Err(Qwen4Error::UnsupportedShape {
+                what: "mixer width for the fused step",
+                value: g.wide(),
+            });
+        }
+        let (wide, kblocks) = (g.wide(), g.wide() / 32);
+        let streams = if inject_rows.is_some() { g.streams } else { 0 };
+        need("mix down quants", g.rank * wide, down.quants.len())?;
+        need("mix down scales", g.rank * kblocks, down.scales.len())?;
+        need("mix down input", positions * wide, normalized.len())?;
+        need("mix down bottleneck", positions * g.rank, bottleneck.len())?;
+        if let Some(rows) = inject_rows {
+            need("mix inject quants", streams * wide, rows.quants.len())?;
+            need("mix inject scales", streams * kblocks, rows.scales.len())?;
+            need("mix inject out", positions * streams, inject.len())?;
+        }
+        if positions == 0 {
+            return Ok(());
+        }
+        // Never dereferenced when `streams` is zero: the kernel indexes the
+        // injection rows only for output rows past `rank`.
+        let rows = inject_rows.unwrap_or(down);
+        let (wide_i, rank, streams_i) = (wide as i32, g.rank as i32, streams as i32);
+        let inv = 1.0 / g.streams as f32;
+        let cfg = LaunchDims {
+            grid_dim: (
+                (g.rank + streams).div_ceil(DOWN_ROWS) as u32,
+                positions as u32,
+                1,
+            ),
+            block_dim: ((DOWN_WARPS * 32) as u32, 1, 1),
+            shared_mem_bytes: (DOWN_WARPS * DOWN_ROWS * size_of::<f32>()) as u32,
+        };
+        let mut builder = Cuda::launch(stream, &self.mix_down);
+        builder
+            .arg(down.quants)
+            .arg(down.scales)
+            .arg(rows.quants)
+            .arg(rows.scales)
+            .arg(normalized)
+            .arg(bottleneck)
+            .arg(inject)
+            .arg(&wide_i)
+            .arg(&rank)
+            .arg(&streams_i)
+            .arg(&inv);
+        // SAFETY: a block owns four output rows of one position and reads
+        // the `wide` inputs of that position against those rows' quants and
+        // scales, all inside the lengths checked above; rows past
+        // `rank + streams` are neither read nor written.
+        unsafe { builder.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// The mixer's output, `[positions][hidden]`: the mean over streams of
+    /// `normalized * sigmoid(up . bottleneck)`.
+    ///
+    /// `up` is `[wide][rank]`; `bottleneck` is [`Self::mix_down`]'s.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mix_up(
+        &self,
+        stream: &Arc<CudaStream>,
+        g: Streams,
+        up: SplitMatrix<'_>,
+        bottleneck: &CudaSlice<f32>,
+        normalized: &CudaSlice<f32>,
+        mixed: &mut CudaSlice<f32>,
+        positions: usize,
+    ) -> Result<(), Qwen4Error> {
+        if !Self::serves(g) {
+            return Err(Qwen4Error::UnsupportedShape {
+                what: "mixer width for the fused step",
+                value: g.wide(),
+            });
+        }
+        let wide = g.wide();
+        need("mix up quants", wide * g.rank, up.quants.len())?;
+        need("mix up scales", wide * g.rank / 32, up.scales.len())?;
+        need("mix up bottleneck", positions * g.rank, bottleneck.len())?;
+        need("mix up input", positions * wide, normalized.len())?;
+        need("mix up mixed", positions * g.hidden, mixed.len())?;
+        if positions == 0 {
+            return Ok(());
+        }
+        let (hidden, streams, rank) = (g.hidden as i32, g.streams as i32, g.rank as i32);
+        let inv = 1.0 / g.streams as f32;
+        let cfg = LaunchDims {
+            grid_dim: (g.hidden.div_ceil(UP_WARPS) as u32, positions as u32, 1),
+            block_dim: ((UP_WARPS * 32) as u32, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut builder = Cuda::launch(stream, &self.mix_up);
+        builder
+            .arg(up.quants)
+            .arg(up.scales)
+            .arg(bottleneck)
+            .arg(normalized)
+            .arg(mixed)
+            .arg(&hidden)
+            .arg(&streams)
+            .arg(&rank)
+            .arg(&inv);
+        // SAFETY: a warp owns one channel of one position: `streams` rows
+        // of `up`, one element of each stream of `normalized`, one of
+        // `mixed`, all inside the lengths checked above.
+        unsafe { builder.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// [`super::qwen4::Qwen4Kernels::index_pool`] for a pass of at most
+    /// [`INDEX_POOL_MAX_POSITIONS`] positions, with the same contract.
+    #[allow(clippy::too_many_arguments)]
+    pub fn index_pool(
+        &self,
+        stream: &Arc<CudaStream>,
+        ix: Indexer,
+        raw: &CudaSlice<f32>,
+        partial: &mut CudaSlice<f32>,
+        pooled: &mut CudaSlice<f32>,
+        weight: &CudaSlice<f32>,
+        first_position: &CudaSlice<i32>,
+        host_position: usize,
+        positions: usize,
+    ) -> Result<(), Qwen4Error> {
+        if positions > INDEX_POOL_MAX_POSITIONS || ix.block == 0 {
+            return Err(Qwen4Error::UnsupportedShape {
+                what: "positions in a step's indexer pass",
+                value: positions,
+            });
+        }
+        let end = host_position + positions;
+        need("indexer raw keys", positions * ix.dim, raw.len())?;
+        need("indexer carry", ix.dim, partial.len())?;
+        need("indexer norm weight", ix.dim, weight.len())?;
+        need("indexer block keys", end / ix.block * ix.dim, pooled.len())?;
+        need("indexer position", 1, first_position.len())?;
+        if positions == 0 {
+            return Ok(());
+        }
+        let (t, d, block, rotated) = (
+            positions as i32,
+            ix.dim as i32,
+            ix.block as i32,
+            ix.rope_dim as i32,
+        );
+        let cfg = LaunchDims {
+            grid_dim: (1, 1, 1),
+            block_dim: (INDEX_THREADS as u32, 1, 1),
+            shared_mem_bytes: size_of::<f32>() as u32,
+        };
+        let mut builder = Cuda::launch(stream, &self.index_pool);
+        builder
+            .arg(raw)
+            .arg(partial)
+            .arg(pooled)
+            .arg(weight)
+            .arg(first_position)
+            .arg(&t)
+            .arg(&d)
+            .arg(&block)
+            .arg(&ix.eps)
+            .arg(&rotated)
+            .arg(&ix.theta);
+        // SAFETY: one block; it writes the keys of the blocks the pass
+        // completes, inside `pooled` as checked above, and the carry.
+        unsafe { builder.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// [`super::qwen4::Qwen4Kernels::index_query`], with the same contract.
+    pub fn index_query(
+        &self,
+        stream: &Arc<CudaStream>,
+        ix: Indexer,
+        q: &mut CudaSlice<f32>,
+        weight: &CudaSlice<f32>,
+        first_position: &CudaSlice<i32>,
+        positions: usize,
+    ) -> Result<(), Qwen4Error> {
+        need("indexer queries", positions * ix.heads * ix.dim, q.len())?;
+        need("indexer norm weight", ix.dim, weight.len())?;
+        need("indexer position", 1, first_position.len())?;
+        if positions == 0 {
+            return Ok(());
+        }
+        let (d, rotated) = (ix.dim as i32, ix.rope_dim as i32);
+        let cfg = LaunchDims {
+            grid_dim: (positions as u32, ix.heads as u32, 1),
+            block_dim: (INDEX_THREADS as u32, 1, 1),
+            shared_mem_bytes: size_of::<f32>() as u32,
+        };
+        let mut builder = Cuda::launch(stream, &self.index_query);
+        builder
+            .arg(q)
+            .arg(weight)
+            .arg(first_position)
+            .arg(&d)
+            .arg(&ix.eps)
+            .arg(&rotated)
+            .arg(&ix.theta);
+        // SAFETY: one block per position and head, each owning its row.
+        unsafe { builder.launch(cfg) }?;
+        Ok(())
+    }
+}

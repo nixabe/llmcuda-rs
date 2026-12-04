@@ -27,6 +27,13 @@ pub const Q8_1_BYTES: usize = 36;
 /// Pairs a chunk of the wave-matrix expert products: the width
 /// [`GqKernels::sort`] is asked for ahead of [`GqKernels::experts_mma`].
 pub const MMA_CHUNK: usize = 16;
+
+/// Bytes one position's row of a q8_0 attention cache takes, `kv_heads`
+/// heads of `head_dim`: the codes, then a binary16 scale a run of 32
+/// (`KvCacheType::Q8_0`'s layout).
+pub const fn q8_cache_row_bytes(kv_heads: usize, head_dim: usize) -> usize {
+    kv_heads * head_dim + kv_heads * head_dim / 16
+}
 /// Weight rows a block of the wave-matrix products.
 const MMA_ROWS: usize = 128;
 /// Tokens a block of the dense wave-matrix product.
@@ -217,6 +224,7 @@ pub struct GqKernels {
     combine: CudaFunction,
     qk_prep: CudaFunction,
     attn_part_256: CudaFunction,
+    attn_part_256_q8: CudaFunction,
     attn_merge: CudaFunction,
     gdn_conv: CudaFunction,
     gdn_gates: CudaFunction,
@@ -301,6 +309,7 @@ impl GqKernels {
             combine: k("gq_moe_combine")?,
             qk_prep: k("gq_qk_prep")?,
             attn_part_256: k("gq_attn_part_256")?,
+            attn_part_256_q8: k("gq_attn_part_256_q8")?,
             attn_merge: k("gq_attn_merge")?,
             gdn_conv: k("gq_gdn_conv")?,
             gdn_gates: k("gq_gdn_gates")?,
@@ -939,13 +948,13 @@ impl GqKernels {
     }
 
     /// Normalize and rotate `tokens` positions' query and key heads, and
-    /// write keys and values to the cache at `slot0`. See `gq_qk_prep`.
+    /// write keys and values to the cache at `slot0`, binary16 or with `q8`
+    /// q8_0 ([`q8_cache_row_bytes`] a position). See `gq_qk_prep`.
     ///
     /// # Safety
     /// `qfull` covers `tokens * q_heads * 2 * head_dim`, `kraw` and `vraw`
     /// `tokens * kv_heads * head_dim`, the norms `head_dim`, `q` `tokens *
-    /// q_heads * head_dim` and the caches `(slot0 + tokens) * kv_heads *
-    /// head_dim` halves.
+    /// q_heads * head_dim` and the caches `slot0 + tokens` rows.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn qk_prep(
         &self,
@@ -965,6 +974,7 @@ impl GqKernels {
         eps: f32,
         pos0: usize,
         slot0: usize,
+        q8: bool,
     ) -> Result<(), GqError> {
         if head_dim > 1024 || head_dim % 32 != 0 || rope_dim > head_dim || rope_dim % 2 != 0 {
             return Err(GqError::Shape(format!(
@@ -974,13 +984,14 @@ impl GqKernels {
         if tokens == 0 {
             return Ok(());
         }
-        let (qh, kvh, d, rd, p0, s0) = (
+        let (qh, kvh, d, rd, p0, s0, q8) = (
             q_heads as i32,
             kv_heads as i32,
             head_dim as i32,
             rope_dim as i32,
             pos0 as i32,
             slot0 as i32,
+            i32::from(q8),
         );
         let mut l = Cuda::launch(stream, &self.qk_prep);
         l.arg(&qfull)
@@ -998,8 +1009,9 @@ impl GqKernels {
             .arg(&theta)
             .arg(&eps)
             .arg(&p0)
-            .arg(&s0);
-        // SAFETY: sixteen arguments in the kernel's order.
+            .arg(&s0)
+            .arg(&q8);
+        // SAFETY: seventeen arguments in the kernel's order.
         unsafe { l.launch(grid(tokens, q_heads + kv_heads, 1, head_dim, 0)) }?;
         Ok(())
     }
@@ -1020,6 +1032,9 @@ impl GqKernels {
     /// `part_o` and `part_ml` are scratch of `tokens * q_heads * splits * 256`
     /// and `tokens * q_heads * splits * 2` floats.
     ///
+    /// The caches are binary16, or with `q8` q8_0 as [`Self::qk_prep`]
+    /// writes them.
+    ///
     /// # Safety
     /// The caches hold every row a query reads; `blocks` `tokens * keep`
     /// block ids; the rest as sized above.
@@ -1039,6 +1054,7 @@ impl GqKernels {
         (q_heads, kv_heads, head_dim): (usize, usize, usize),
         pos0: usize,
         splits: usize,
+        q8: bool,
     ) -> Result<(), GqError> {
         if head_dim != 256 || q_heads % kv_heads != 0 || q_heads / kv_heads > 32 {
             return Err(GqError::Shape(format!(
@@ -1055,7 +1071,12 @@ impl GqKernels {
         };
         let scale = 1.0f32 / (head_dim as f32).sqrt();
         let (qh, kvh, p0, sp) = (q_heads as i32, kv_heads as i32, pos0 as i32, splits as i32);
-        let mut l = Cuda::launch(stream, &self.attn_part_256);
+        let part = if q8 {
+            &self.attn_part_256_q8
+        } else {
+            &self.attn_part_256
+        };
+        let mut l = Cuda::launch(stream, part);
         l.arg(&q)
             .arg(&k_cache)
             .arg(&v_cache)

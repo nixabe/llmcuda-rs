@@ -18,6 +18,7 @@ use llmcuda_backend::Backend;
 use llmcuda_gguf::GgmlType;
 use llmcuda_hip::Hip;
 use llmcuda_hip::kernels::gq::{Format, GqKernels, Matrix, Q8_1_BYTES};
+use llmcuda_kernels::quant;
 
 /// Any buffer's address, whatever its element type.
 trait Addr {
@@ -461,8 +462,9 @@ fn a_routed_mixture_matches_the_reference() {
 
 /// Query and key preparation and gated attention, dense and sparse, against
 /// the reference's arithmetic (`llmcuda_kernels::qwen4`'s `attention`): RMS
-/// norm, the text case of the interleaved rotary, the cache in binary16,
-/// softmax over the rows a query reads, the sigmoid output gate.
+/// norm, the text case of the interleaved rotary, the cache in binary16 or
+/// q8_0 (each run of 32 through `quant::quantize_q8_0`), softmax over the
+/// rows a query reads, the sigmoid output gate.
 #[test]
 fn gated_attention_matches_the_reference() {
     use llmcuda_kernels::mrope::{MropePos, apply_imrope};
@@ -493,18 +495,40 @@ fn gated_attention_matches_the_reference() {
     };
 
     // A prefix written by one pass, then a pass of `t` more positions.
-    for (prefix, t, sparse) in [
+    let cases = [
         (0usize, 7usize, false),
         (40, 1, false),
         (40, 5, true),
         (61, 1, true),
-    ] {
+    ];
+    for (q8, (prefix, t, sparse)) in [false, true]
+        .into_iter()
+        .flat_map(|q8| cases.map(|c| (q8, c)))
+    {
         let total = prefix + t;
+        let row_bytes = if q8 {
+            llmcuda_hip::kernels::gq::q8_cache_row_bytes(kvh, d)
+        } else {
+            2 * kvh * d
+        };
+        // A run of 32 as the cache holds it.
+        let cached = |x: &[f32]| -> Vec<f32> {
+            if q8 {
+                x.chunks(32)
+                    .flat_map(|run| {
+                        let b = quant::quantize_q8_0(run.try_into().unwrap());
+                        quant::dequantize_q8_0(&b)
+                    })
+                    .collect()
+            } else {
+                x.iter().map(|&v| half::f16::from_f32(v).to_f32()).collect()
+            }
+        };
         let qfull: Vec<f32> = (0..total * qh * 2 * d).map(|_| rng.uniform()).collect();
         let kraw: Vec<f32> = (0..total * kvh * d).map(|_| rng.uniform()).collect();
         let vraw: Vec<f32> = (0..total * kvh * d).map(|_| rng.uniform()).collect();
-        let kc = Hip::alloc_zeros::<u16>(&stream, total * kvh * d).unwrap();
-        let vc = Hip::alloc_zeros::<u16>(&stream, total * kvh * d).unwrap();
+        let kc = Hip::alloc_zeros::<u8>(&stream, total * row_bytes).unwrap();
+        let vc = Hip::alloc_zeros::<u8>(&stream, total * row_bytes).unwrap();
         let dqf = Hip::upload(&stream, &qfull).unwrap();
         let dkr = Hip::upload(&stream, &kraw).unwrap();
         let dvr = Hip::upload(&stream, &vraw).unwrap();
@@ -535,11 +559,12 @@ fn gated_attention_matches_the_reference() {
                         eps,
                         start,
                         start,
+                        q8,
                     )
                     .unwrap();
             }
         }
-        // The reference's rotated queries and keys, and binary16 caches.
+        // The reference's rotated queries and keys, and the caches as stored.
         let mut q = vec![0f32; total * qh * d];
         let mut k = vec![0f32; total * kvh * d];
         let mut v = vec![0f32; total * kvh * d];
@@ -551,21 +576,40 @@ fn gated_attention_matches_the_reference() {
             for h in 0..kvh {
                 let raw = &kraw[(p * kvh + h) * d..][..d];
                 let r = rope(&rms_norm(raw, &kn, eps), p);
-                for j in 0..d {
-                    k[(p * kvh + h) * d + j] = half::f16::from_f32(r[j]).to_f32();
-                    v[(p * kvh + h) * d + j] =
-                        half::f16::from_f32(vraw[(p * kvh + h) * d + j]).to_f32();
-                }
+                k[(p * kvh + h) * d..][..d].copy_from_slice(&cached(&r));
+                v[(p * kvh + h) * d..][..d]
+                    .copy_from_slice(&cached(&vraw[(p * kvh + h) * d..][..d]));
             }
         }
         let got_q = Hip::download(&stream, &dq).unwrap();
         compare(&format!("queries, {total} positions"), &got_q, &q);
-        let got_k: Vec<f32> = Hip::download(&stream, &kc)
-            .unwrap()
-            .iter()
-            .map(|&b| half::f16::from_bits(b).to_f32())
+        let bytes = Hip::download(&stream, &kc).unwrap();
+        let got_k: Vec<f32> = bytes
+            .chunks(row_bytes)
+            .flat_map(|row| -> Vec<f32> {
+                if q8 {
+                    let (codes, scales) = row.split_at(kvh * d);
+                    codes
+                        .iter()
+                        .enumerate()
+                        .map(|(e, &c)| {
+                            let s =
+                                u16::from_le_bytes([scales[e / 32 * 2], scales[e / 32 * 2 + 1]]);
+                            f32::from(c as i8) * half::f16::from_bits(s).to_f32()
+                        })
+                        .collect()
+                } else {
+                    row.chunks(2)
+                        .map(|b| half::f16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32())
+                        .collect()
+                }
+            })
             .collect();
-        compare(&format!("cached keys, {total} positions"), &got_k, &k);
+        compare(
+            &format!("cached keys, {total} positions, q8 {q8}"),
+            &got_k,
+            &k,
+        );
 
         // Each query's chosen blocks: random, distinct, ascending.
         let mut blocks = vec![0i32; t * keep];
@@ -615,6 +659,7 @@ fn gated_attention_matches_the_reference() {
                     (qh, kvh, d),
                     prefix,
                     splits,
+                    q8,
                 )
                 .unwrap();
         }

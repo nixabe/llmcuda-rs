@@ -121,7 +121,9 @@ fn prefill_then_steps_match_the_reference() {
         let c = compare(&got, &want);
         let c_one = compare(&one, &want);
         println!(
-            "{end:>2} positions ({}): against the reference cosine {:.5}, max-abs {:.3},              argmax {} / {}; one pass against the reference {:.5};              against one pass cosine {:.6}, max-abs {:.4}",
+            "{end:>2} positions ({}): against the reference cosine {:.5}, max-abs {:.3}, \
+             argmax {} / {}; one pass against the reference {:.5}; \
+             against one pass cosine {:.6}, max-abs {:.4}",
             if end == prefill { "prefill" } else { "step" },
             c.cosine_similarity,
             c.max_abs_error,

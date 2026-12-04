@@ -254,6 +254,21 @@ impl<'a> Loader<'a> {
         Ok((bytes, entry.info.ggml_type, &entry.info.dims))
     }
 
+    /// Ask for a tensor's bytes in one go before reading them: on a cold
+    /// file the reads are then large and concurrent, not a page fault at a
+    /// time.
+    fn fetch(&self, bytes: &[u8]) {
+        self.file.prefetch([bytes]);
+    }
+
+    /// A tensor's bytes are copied where they go: out of the working set
+    /// with them (`GgufFile::release_range`), so that the file's pages do
+    /// not pile up over the load and push the host-memory copies (the
+    /// experts, the n-gram table) out to the page file.
+    fn done(&self, bytes: &[u8]) {
+        self.file.release_range(bytes);
+    }
+
     /// A matrix of `rows` rows (all dimensions after the first) of
     /// `dims[0]` values.
     fn mat(&self, role: Role, layer: Option<u32>) -> Result<Mat, Qwen4Error> {
@@ -261,8 +276,11 @@ impl<'a> Loader<'a> {
         Self::check(role, ty)?;
         let cols = dims[0] as usize;
         let rows = dims[1..].iter().product::<u64>().max(1) as usize;
+        self.fetch(bytes);
+        let uploaded = Cuda::upload(self.stream, bytes).map_err(err)?;
+        self.done(bytes);
         Ok(Mat {
-            bytes: Cuda::upload(self.stream, bytes).map_err(err)?,
+            bytes: uploaded,
             ty,
             rows,
             cols,
@@ -273,13 +291,15 @@ impl<'a> Loader<'a> {
     /// whole, or with `host` copied into mapped host memory the kernels
     /// read in place.
     fn stack(&self, role: Role, layer: Option<u32>, host: bool) -> Result<Mat, Qwen4Error> {
-        let (bytes, ty, dims) = self.raw(role, layer)?;
+        let (raw, ty, dims) = self.raw(role, layer)?;
         Self::check(role, ty)?;
+        self.fetch(raw);
         let bytes = if host {
-            Cuda::upload_host_resident(self.stream, bytes)
+            Cuda::upload_host_resident(self.stream, raw)
         } else {
-            Cuda::upload(self.stream, bytes)
+            Cuda::upload(self.stream, raw)
         };
+        self.done(raw);
         Ok(Mat {
             bytes: bytes.map_err(err)?,
             ty,
@@ -301,7 +321,9 @@ impl<'a> Loader<'a> {
 
     fn floats_host(&self, role: Role, layer: Option<u32>) -> Result<Vec<f32>, Qwen4Error> {
         let (bytes, ty, _) = self.raw(role, layer)?;
-        quant::dequantize_tensor(ty, bytes).map_err(err)
+        let values = quant::dequantize_tensor(ty, bytes).map_err(err);
+        self.done(bytes);
+        values
     }
 
     fn floats(&self, role: Role, layer: Option<u32>) -> Result<CudaSlice<f32>, Qwen4Error> {
@@ -620,7 +642,14 @@ impl Qwen4Model {
                     .map_err(|e| err(format!("an n-gram table in {}: {e}", table_ty.name())))?;
                 let table = match placement {
                     EngramPlacement::Host | EngramPlacement::Device => {
-                        EngramTable::Host(table_bytes.to_vec())
+                        // Read in large requests, and out of the working
+                        // set once copied: the table is 10.7 GiB, and its
+                        // pages beside the copy push the copy to the page
+                        // file.
+                        table_file.prefetch([table_bytes]);
+                        let copy = table_bytes.to_vec();
+                        table_file.release_range(table_bytes);
+                        EngramTable::Host(copy)
                     }
                     EngramPlacement::Mapped => EngramTable::Mapped,
                 };

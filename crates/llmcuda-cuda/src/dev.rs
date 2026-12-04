@@ -28,8 +28,8 @@ pub fn source(_set: &'static str, cuda: &'static str) -> &'static str {
 }
 
 /// An entry point of a module compiled from [`source`]: on this backend,
-/// [`Backend::kernel`] and nothing more, since the source a launcher
-/// carries has every entry the launcher names.
+/// [`Backend::kernel`](llmcuda_backend::Backend::kernel) and nothing more,
+/// since the source a launcher carries has every entry the launcher names.
 ///
 /// A launcher asks through here, rather than the backend, when its kernel
 /// set is one another backend may have only part of: there an entry the

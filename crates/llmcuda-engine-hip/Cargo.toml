@@ -13,8 +13,13 @@ description = "llmcuda-engine's source built against the HIP backend: the inklin
 # device backend by. A Cargo feature cannot rename a dependency, which is why
 # this is a package and not a feature of that one. `llmcuda-server-hip` is
 # what links it.
+#
+# Left out of `cargo doc`: built without `qwen`, the source's links into the
+# Qwen-family modules have nothing to resolve to, and `llmcuda-engine`
+# documents the same source whole.
 [lib]
 path = "../llmcuda-engine/src/lib.rs"
+doc = false
 
 [features]
 default = ["device", "inkling-vision"]
@@ -51,16 +56,23 @@ half.workspace = true
 smallvec = "1"
 
 # The engine's inkling2_loop benches, built against this backend. Each is a
-# few lines here that name the crates the engine's own file imports.
+# few lines here that name the crates the engine's own file imports. They
+# keep the engine's names, which the measurements in docs cite, so they are
+# left out of `cargo doc`: two binaries of one name document to one path,
+# and `cargo doc --workspace` refuses the collision. The engine's own copies
+# carry the docs.
 
 [[bin]]
 name = "bench_inkling"
 path = "bin/bench_inkling.rs"
+doc = false
 
 [[bin]]
 name = "bench_inkling_attn"
 path = "bin/bench_inkling_attn.rs"
+doc = false
 
 [[bin]]
 name = "bench_inkling_dg"
 path = "bin/bench_inkling_dg.rs"
+doc = false

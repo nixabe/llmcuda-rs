@@ -13,9 +13,14 @@ description = "The llmcuda server's source built against the HIP engine: inkling
 # and backend linked under the names that source imports. A Cargo feature
 # cannot rename a dependency, which is why the HIP server is a package beside
 # `llmcuda-server` rather than a feature of it.
+#
+# Left out of `cargo doc`: the binary's name documents to the same path as
+# the `llmcuda-hip` library's, and `llmcuda-server`'s `llmcuda` carries the
+# same source's docs.
 [[bin]]
 name = "llmcuda-hip"
 path = "../llmcuda-server/src/main.rs"
+doc = false
 
 # `inkling_quality`, likewise: what a smaller file or a quantized cache
 # costs, measured on this backend. Named apart so a workspace build does not

@@ -65,16 +65,28 @@ impl std::ops::Deref for Backing {
 /// Holds no owned copy of tensor data — [`Self::open`] memory-maps the file,
 /// so loading a 32 GB checkpoint touches only the pages the OS needs for the
 /// metadata scan plus whatever tensors are later read.
+///
+/// A split GGUF (`split.count` above one) is opened from its first shard and
+/// presents one tensor directory over all of them.
 pub struct GgufFile {
-    backing: Backing,
+    /// One backing per shard, the primary first. A file that is not split
+    /// has exactly one.
+    shards: Vec<Backing>,
     version: u32,
     alignment: u32,
     metadata: HashMap<String, GgufValue>,
     tensors: Vec<TensorInfo>,
     tensor_index: HashMap<String, usize>,
-    /// Absolute file offset where the tensor data section begins (metadata
-    /// end, padded up to `alignment`).
-    data_offset: u64,
+    /// Where each tensor's bytes are: its shard and its absolute offset in
+    /// that shard (the shard's data-section start plus the tensor's own
+    /// offset). Parallel to `tensors`.
+    locations: Vec<(usize, u64)>,
+}
+
+/// The directory of one parsed shard, bounds-checked against its length.
+struct Shard {
+    backing: Backing,
+    parsed: Parsed,
 }
 
 impl GgufFile {
@@ -89,9 +101,62 @@ impl GgufFile {
     /// copying them into process memory first, and matches how llama.cpp
     /// itself maps GGUF files.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, GgufError> {
+        let path = path.as_ref();
+        let primary = Self::map_shard(path)?;
+        let count = split_field(&primary.parsed.metadata, "split.count")?.unwrap_or(1);
+        if count <= 1 {
+            return Self::from_shards(vec![primary]);
+        }
+        // llama.cpp's `gguf-split` writes shard `i` of `n` as
+        // `<prefix>-%05d-of-%05d.gguf` (`llama_split_path`,
+        // `src/llama.cpp`), and loads the set from the first one alone.
+        let no = split_field(&primary.parsed.metadata, "split.no")?.unwrap_or(0);
+        if no != 0 {
+            return Err(GgufError::Split(format!(
+                "this is shard {} of {count}; open the first shard",
+                no + 1
+            )));
+        }
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| GgufError::Split("the path is not valid UTF-8".into()))?;
+        let suffix = format!("-{:05}-of-{count:05}.gguf", 1);
+        let prefix = name.strip_suffix(&suffix).ok_or_else(|| {
+            GgufError::Split(format!(
+                "the file declares {count} shards but is not named `*{suffix}`"
+            ))
+        })?;
+        let mut shards = vec![primary];
+        for i in 1..count {
+            let sibling = path.with_file_name(format!("{prefix}-{:05}-of-{count:05}.gguf", i + 1));
+            let shard = Self::map_shard(&sibling)
+                .map_err(|e| GgufError::Split(format!("shard `{}`: {e}", sibling.display())))?;
+            if split_field(&shard.parsed.metadata, "split.no")? != Some(i) {
+                return Err(GgufError::Split(format!(
+                    "`{}` does not declare itself shard {} of the set",
+                    sibling.display(),
+                    i + 1
+                )));
+            }
+            shards.push(shard);
+        }
+        let declared = split_field(&shards[0].parsed.metadata, "split.tensors.count")?;
+        let found: usize = shards.iter().map(|s| s.parsed.tensors.len()).sum();
+        if let Some(declared) = declared
+            && declared != found as u64
+        {
+            return Err(GgufError::Split(format!(
+                "the shards hold {found} tensors, `split.tensors.count` says {declared}"
+            )));
+        }
+        Self::from_shards(shards)
+    }
+
+    fn map_shard(path: &Path) -> Result<Shard, GgufError> {
         let file = std::fs::File::open(path)?;
         let mmap = unsafe { Mmap::map(&file)? };
-        Self::from_backing(Backing::Mmap(mmap))
+        Shard::new(Backing::Mmap(mmap))
     }
 
     /// Parse a GGUF file already fully in memory.
@@ -99,47 +164,52 @@ impl GgufFile {
     /// Used by synthetic round-trip tests, which build a small buffer by
     /// hand rather than writing and mapping a temp file.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, GgufError> {
-        Self::from_backing(Backing::Owned(bytes))
+        Self::from_shards(vec![Shard::new(Backing::Owned(bytes))?])
     }
 
-    fn from_backing(backing: Backing) -> Result<Self, GgufError> {
-        let parsed = parse(&backing)?;
-
-        let file_len = backing.len() as u64;
-        for t in &parsed.tensors {
-            let start = parsed
-                .data_offset
-                .checked_add(t.offset)
-                .ok_or_else(|| GgufError::OffsetOverflow(t.name.clone()))?;
-            let end = start
-                .checked_add(t.n_bytes)
-                .ok_or_else(|| GgufError::OffsetOverflow(t.name.clone()))?;
-            if end > file_len {
-                return Err(GgufError::TensorOutOfBounds {
-                    name: t.name.clone(),
-                    start,
-                    end,
-                    file_len,
-                });
+    /// One directory over every shard. Metadata, version and alignment are
+    /// the primary's: a later shard carries only its `split.*` keys.
+    fn from_shards(shards: Vec<Shard>) -> Result<Self, GgufError> {
+        let mut backings = Vec::with_capacity(shards.len());
+        let mut tensors = Vec::new();
+        let mut locations = Vec::new();
+        let mut tensor_index = HashMap::new();
+        let mut head = None;
+        for (index, shard) in shards.into_iter().enumerate() {
+            let Parsed {
+                version,
+                alignment,
+                metadata,
+                tensors: shard_tensors,
+                data_offset,
+            } = shard.parsed;
+            for t in shard_tensors {
+                if tensor_index.insert(t.name.clone(), tensors.len()).is_some() {
+                    return Err(GgufError::DuplicateTensor(t.name));
+                }
+                locations.push((index, data_offset + t.offset));
+                tensors.push(t);
             }
+            if index == 0 {
+                head = Some((version, alignment, metadata));
+            }
+            backings.push(shard.backing);
         }
-
-        let tensor_index = parsed
-            .tensors
-            .iter()
-            .enumerate()
-            .map(|(i, t)| (t.name.clone(), i))
-            .collect();
-
+        let (version, alignment, metadata) = head.expect("at least one shard");
         Ok(Self {
-            backing,
-            version: parsed.version,
-            alignment: parsed.alignment,
-            metadata: parsed.metadata,
-            tensors: parsed.tensors,
+            shards: backings,
+            version,
+            alignment,
+            metadata,
+            tensors,
             tensor_index,
-            data_offset: parsed.data_offset,
+            locations,
         })
+    }
+
+    /// How many files back this model: one unless it is a split GGUF.
+    pub fn n_shards(&self) -> usize {
+        self.shards.len()
     }
 
     /// GGUF format version. Always `3` — see `GGUF_VERSION`.
@@ -178,10 +248,11 @@ impl GgufFile {
     /// buffer); no data is copied. Bounds were already validated at load
     /// time in `Self::from_backing`, so this indexing cannot panic.
     pub fn tensor_bytes(&self, name: &str) -> Option<&[u8]> {
-        let info = self.tensor(name)?;
-        let start = (self.data_offset + info.offset) as usize;
-        let end = start + info.n_bytes as usize;
-        Some(&self.backing[start..end])
+        let index = *self.tensor_index.get(name)?;
+        let (shard, start) = self.locations[index];
+        let start = start as usize;
+        let end = start + self.tensors[index].n_bytes as usize;
+        Some(&self.shards[shard][start..end])
     }
 
     /// Iterate all metadata keys.
@@ -260,6 +331,45 @@ impl GgufFile {
             _ => None,
         }
     }
+}
+
+impl Shard {
+    fn new(backing: Backing) -> Result<Self, GgufError> {
+        let parsed = parse(&backing)?;
+        let file_len = backing.len() as u64;
+        for t in &parsed.tensors {
+            let start = parsed
+                .data_offset
+                .checked_add(t.offset)
+                .ok_or_else(|| GgufError::OffsetOverflow(t.name.clone()))?;
+            let end = start
+                .checked_add(t.n_bytes)
+                .ok_or_else(|| GgufError::OffsetOverflow(t.name.clone()))?;
+            if end > file_len {
+                return Err(GgufError::TensorOutOfBounds {
+                    name: t.name.clone(),
+                    start,
+                    end,
+                    file_len,
+                });
+            }
+        }
+        Ok(Self { backing, parsed })
+    }
+}
+
+/// A `split.*` count, which `gguf-split` writes as `u16` or `i32`.
+fn split_field(metadata: &HashMap<String, GgufValue>, key: &str) -> Result<Option<u64>, GgufError> {
+    let bad = || GgufError::Split(format!("`{key}` is not a non-negative integer"));
+    Ok(Some(match metadata.get(key) {
+        None => return Ok(None),
+        Some(GgufValue::U16(v)) => u64::from(*v),
+        Some(GgufValue::U32(v)) => u64::from(*v),
+        Some(GgufValue::U64(v)) => *v,
+        Some(GgufValue::I32(v)) => u64::try_from(*v).map_err(|_| bad())?,
+        Some(GgufValue::I64(v)) => u64::try_from(*v).map_err(|_| bad())?,
+        Some(_) => return Err(bad()),
+    }))
 }
 
 struct Parsed {
@@ -748,5 +858,50 @@ mod tests {
         let bytes = Builder::new().tensor("t", &[32], GgmlType::F32).build();
         let f = GgufFile::from_bytes(bytes).unwrap();
         assert_eq!(f.alignment(), 32);
+    }
+
+    /// A directory holding a two-shard set named as `gguf-split` names it.
+    fn split_dir(tag: &str, second_no: u32) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("llmcuda-gguf-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = Builder::new()
+            .kv_str("general.architecture", "qwen4exp")
+            .kv_u32("split.no", 0)
+            .kv_u32("split.count", 2)
+            .kv_u32("split.tensors.count", 2)
+            .tensor("a", &[32], GgmlType::F32)
+            .build();
+        let second = Builder::new()
+            .kv_u32("split.no", second_no)
+            .kv_u32("split.count", 2)
+            .tensor("per_layer_token_embd.weight", &[32, 4], GgmlType::Iq4Nl)
+            .build();
+        std::fs::write(dir.join("m-00001-of-00002.gguf"), first).unwrap();
+        std::fs::write(dir.join("m-00002-of-00002.gguf"), second).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_split_file_opens_from_its_first_shard_as_one_directory() {
+        let dir = split_dir("ok", 1);
+        let f = GgufFile::open(dir.join("m-00001-of-00002.gguf")).expect("opens");
+        assert_eq!(f.n_shards(), 2);
+        assert_eq!(f.n_tensors(), 2);
+        assert_eq!(f.get_str("general.architecture"), Some("qwen4exp"));
+        assert_eq!(f.tensor_bytes("a").unwrap().len(), 128);
+        let table = f.tensor_bytes("per_layer_token_embd.weight").unwrap();
+        assert_eq!(table.len(), 4 * 18);
+        assert!(table.iter().all(|&b| b == 0xAB));
+        let later = GgufFile::open(dir.join("m-00002-of-00002.gguf"));
+        assert!(matches!(later, Err(GgufError::Split(_))));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_split_set_whose_shards_disagree_is_refused() {
+        let dir = split_dir("bad", 0);
+        let f = GgufFile::open(dir.join("m-00001-of-00002.gguf"));
+        assert!(matches!(f, Err(GgufError::Split(_))));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

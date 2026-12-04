@@ -11,6 +11,9 @@
 //! - `block_q5_K`  = `2*sizeof(ggml_half) + K_SCALE_SIZE + QK_K/2 + QK_K/8` = 4 + 12 + 128 + 32 = 176 bytes / 256 elements
 //! - `block_q6_K`  = `sizeof(ggml_half) + QK_K/16 + 3*QK_K/4`             = 2 + 16 + 192 = 210 bytes / 256 elements
 //!
+//! - `block_iq4_nl` = `sizeof(ggml_half) + QK4_NL/2`                      = 2 + 16 = 18 bytes / 32 elements
+//! - `block_iq4_xs` = `sizeof(ggml_half) + sizeof(uint16_t) + QK_K/64 + QK_K/2` = 2 + 2 + 4 + 128 = 136 bytes / 256 elements
+//!
 //! `ggml_half` is `uint16_t` (`ggml-common.h`), `K_SCALE_SIZE` is `12`, and
 //! `QK_K` is `256` — all `#define`s in the same header. `ggml_type` numeric
 //! ids come from `ggml/include/ggml.h`'s `enum ggml_type`.
@@ -51,10 +54,18 @@ pub enum GgmlType {
     /// "K-quant" 6-bit: per-256-element superblock, no separate min (6-bit
     /// values are signed), one fp16 superblock scale.
     Q6K = 14,
+    /// IQ4_NL, 4.5 bits a weight: 32-element blocks of 4-bit indices into a
+    /// fixed non-linear table of sixteen int8 values, times one fp16 scale
+    /// (ggml's `block_iq4_nl`).
+    Iq4Nl = 20,
     /// IQ2_S, 2.5625 bits a weight: per 256-element superblock one fp16
     /// scale, a 10-bit codebook index and eight sign bits per group of
     /// eight, and a 4-bit scale per sixteen (ggml's `block_iq2_s`).
     Iq2S = 22,
+    /// IQ4_XS, 4.25 bits a weight: 256-element superblocks of the same 4-bit
+    /// non-linear indices as `IQ4_NL`, with one fp16 scale and a 6-bit
+    /// multiplier per 32 elements (ggml's `block_iq4_xs`).
+    Iq4Xs = 23,
     /// Brain float 16: truncated fp32 mantissa. Block size 1.
     Bf16 = 30,
     /// NVFP4: 64-element blocks of 4-bit E2M1 values, with one unsigned
@@ -70,8 +81,8 @@ impl GgmlType {
     pub const fn block_size(self) -> u64 {
         match self {
             Self::F32 | Self::F16 | Self::Bf16 => 1,
-            Self::Q4_0 | Self::Q8_0 => 32,
-            Self::Q4K | Self::Q5K | Self::Q6K | Self::Iq2S => 256,
+            Self::Q4_0 | Self::Q8_0 | Self::Iq4Nl => 32,
+            Self::Q4K | Self::Q5K | Self::Q6K | Self::Iq2S | Self::Iq4Xs => 256,
             Self::Nvfp4 | Self::Q2_0 => 64,
         }
     }
@@ -88,6 +99,8 @@ impl GgmlType {
             Self::Q5K => 176,
             Self::Q6K => 210,
             Self::Iq2S => 82,
+            Self::Iq4Nl => 18,
+            Self::Iq4Xs => 136,
             Self::Nvfp4 => 36,
             Self::Q2_0 => 18,
         }
@@ -104,6 +117,8 @@ impl GgmlType {
             Self::Q5K => "q5_K",
             Self::Q6K => "q6_K",
             Self::Iq2S => "iq2_s",
+            Self::Iq4Nl => "iq4_nl",
+            Self::Iq4Xs => "iq4_xs",
             Self::Bf16 => "bf16",
             Self::Nvfp4 => "nvfp4",
             Self::Q2_0 => "q2_0",
@@ -142,7 +157,9 @@ impl TryFrom<i32> for GgmlType {
             12 => Ok(Self::Q4K),
             13 => Ok(Self::Q5K),
             14 => Ok(Self::Q6K),
+            20 => Ok(Self::Iq4Nl),
             22 => Ok(Self::Iq2S),
+            23 => Ok(Self::Iq4Xs),
             30 => Ok(Self::Bf16),
             40 => Ok(Self::Nvfp4),
             42 => Ok(Self::Q2_0),

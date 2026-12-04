@@ -102,6 +102,10 @@ pub enum GgufError {
         file_len: u64,
     },
 
+    /// A split GGUF whose shards do not form the set the first one declares.
+    #[error("split GGUF: {0}")]
+    Split(String),
+
     /// Underlying I/O failure opening or mapping the file.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),

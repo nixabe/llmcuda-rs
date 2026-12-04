@@ -543,13 +543,14 @@ INK_DEC_ATTN_PACKED_ENTRY(ink_dec_attn_mma_packed_q8, true)
 // q8_0 cache rows: per 32-element block d = amax / 127 and q = round(x / d),
 // llama.cpp's quantize_row_q8_0_ref. Row `r` goes to `dst + r * row bytes`,
 // or with `ptrs` to position `pos[r]` of the cache `ptrs[r * 6 + which]`
-// names (a decode step's rows, each in its own sequence).
+// names (a decode step's rows, each in its own sequence), at cache row
+// `pos[r] & mask`.
 //
 // One thread a block. grid: ceil(rows * kv_heads * 4 / 128), 128 threads.
 extern "C" __global__ void ink_kv_q8_rows(
     const unsigned short* __restrict__ src, unsigned char* __restrict__ dst,
     const unsigned long long* __restrict__ ptrs, const int* __restrict__ pos, int rows,
-    int kv_heads, int which) {
+    int kv_heads, int which, int mask) {
   const int blocks = kv_heads * 4;
   const int idx = blockIdx.x * 128 + threadIdx.x;
   const int row = idx / blocks, b = idx - row * blocks;
@@ -564,7 +565,7 @@ extern "C" __global__ void ink_kv_q8_rows(
   const float d = amax / 127.0f;
   const float id = d != 0.0f ? 1.0f / d : 0.0f;
   unsigned char* o =
-      ptrs ? (unsigned char*)ptrs[row * 6 + which] + (long long)pos[row] * (kv_heads * 136)
+      ptrs ? (unsigned char*)ptrs[row * 6 + which] + (long long)(pos[row] & mask) * (kv_heads * 136)
            : dst + (long long)row * (kv_heads * 136);
   for (int i = 0; i < 32; ++i) o[b * 32 + i] = (unsigned char)(int)roundf(v[i] * id);
   const unsigned short dh = __llmcuda_f2h(d);

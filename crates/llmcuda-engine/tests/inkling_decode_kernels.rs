@@ -976,9 +976,10 @@ fn decode_feed_forward_glue_matches_the_reference_step_by_step() {
 
 /// The q8_0 cache writers against the CPU port of llama.cpp's
 /// `quantize_row_q8_0_ref`, byte for byte — the prefill one over a run of
-/// rows, the decode one a row a sequence at its own position — and the
-/// prefill attention over q8_0 caches against itself over binary16 caches
-/// holding `f16(q * d)`, bit for bit.
+/// rows, the decode one a row a sequence at its own position, in a cache of
+/// every position and in a ring — and the prefill attention over q8_0
+/// caches against itself over binary16 caches holding `f16(q * d)`, and
+/// over a q8_0 ring, bit for bit.
 #[test]
 fn q8_caches_hold_the_reference_bytes_and_read_as_their_binary16_values() {
     use llmcuda_cuda::kernels::inkling::{InklingKernels, kv_q8_row_bytes};
@@ -1014,30 +1015,34 @@ fn q8_caches_hold_the_reference_bytes_and_read_as_their_binary16_values() {
     );
     assert!(got[(rows - 2) * row_bytes..].iter().all(|b| *b == 0));
 
-    // Decode: three source rows, each to its own cache at its own position.
+    // Decode: three source rows, each to its own cache at its own position,
+    // and into rings of eight rows at the position's row there.
     let positions = [4i32, 0, 9];
-    let targets: Vec<CudaSlice<u16>> = (0..3)
-        .map(|_| Cuda::alloc_zeros::<u16>(&stream, 10 * row_bytes / 2).unwrap())
-        .collect();
-    for which in 0..2 {
-        let mut ptrs = vec![0u64; 3 * DEC_ROW_POINTERS];
-        for (t, target) in targets.iter().enumerate() {
-            ptrs[t * DEC_ROW_POINTERS + which] = Cuda::address(target, &stream).raw();
-        }
-        let d_ptrs = Cuda::upload(&stream, &ptrs).unwrap();
-        let d_pos = Cuda::upload(&stream, &positions).unwrap();
-        let first = 7 + which;
-        let three = Cuda::upload(&stream, &cache[first * width..(first + 3) * width]).unwrap();
-        decode
-            .kv_q8(&stream, &three, &d_ptrs, &d_pos, which, kv_heads, 3)
-            .unwrap();
-        for (t, target) in targets.iter().enumerate() {
-            let got = as_bytes(&Cuda::download(&stream, target).unwrap());
-            let at = positions[t] as usize * row_bytes;
-            assert!(
-                got[at..at + row_bytes] == want_bytes[(first + t) * row_bytes..][..row_bytes],
-                "the decode q8_0 writer differs from quantize_row_q8_0_ref"
-            );
+    for ring in [None, Some(8usize)] {
+        let targets: Vec<CudaSlice<u16>> = (0..3)
+            .map(|_| Cuda::alloc_zeros::<u16>(&stream, 10 * row_bytes / 2).unwrap())
+            .collect();
+        for which in 0..2 {
+            let mut ptrs = vec![0u64; 3 * DEC_ROW_POINTERS];
+            for (t, target) in targets.iter().enumerate() {
+                ptrs[t * DEC_ROW_POINTERS + which] = Cuda::address(target, &stream).raw();
+            }
+            let d_ptrs = Cuda::upload(&stream, &ptrs).unwrap();
+            let d_pos = Cuda::upload(&stream, &positions).unwrap();
+            let first = 7 + which;
+            let three = Cuda::upload(&stream, &cache[first * width..(first + 3) * width]).unwrap();
+            decode
+                .kv_q8(&stream, &three, &d_ptrs, &d_pos, which, kv_heads, ring, 3)
+                .unwrap();
+            for (t, target) in targets.iter().enumerate() {
+                let got = as_bytes(&Cuda::download(&stream, target).unwrap());
+                let position = positions[t] as usize;
+                let at = ring.map_or(position, |ring| position % ring) * row_bytes;
+                assert!(
+                    got[at..at + row_bytes] == want_bytes[(first + t) * row_bytes..][..row_bytes],
+                    "the decode q8_0 writer (ring {ring:?}) differs from quantize_row_q8_0_ref"
+                );
+            }
         }
     }
 
@@ -1059,12 +1064,26 @@ fn q8_caches_hold_the_reference_bytes_and_read_as_their_binary16_values() {
             .collect()
     };
     for window in [0usize, 10] {
-        let run = |q8: bool| -> Vec<u32> {
+        let run = |q8: bool, ring: Option<usize>| -> Vec<u32> {
             let (k, v) = if q8 {
                 (units(&want_bytes), units(&v_bytes))
             } else {
                 (staged.clone(), v_staged.clone())
             };
+            // A ring holds position j at row j % ring: the last `ring`
+            // positions, moved to their rows.
+            let place = |all: Vec<u16>| match ring {
+                None => all,
+                Some(ring) => {
+                    let row = all.len() / rows;
+                    let mut held = vec![0u16; ring * row];
+                    for j in rows - ring..rows {
+                        held[(j % ring) * row..][..row].copy_from_slice(&all[j * row..][..row]);
+                    }
+                    held
+                }
+            };
+            let (k, v) = (place(k), place(v));
             let (k, v) = (
                 Cuda::upload(&stream, &k).unwrap(),
                 Cuda::upload(&stream, &v).unwrap(),
@@ -1073,7 +1092,7 @@ fn q8_caches_hold_the_reference_bytes_and_read_as_their_binary16_values() {
             prefill
                 .attn_fused(
                     &stream, &q, &k, &v, &r, &sink, &rel_bias, &mut out, &pos, window, extent,
-                    heads, kv_heads, tokens, None, q8,
+                    heads, kv_heads, tokens, ring, q8,
                 )
                 .unwrap();
             Cuda::download(&stream, &out)
@@ -1082,12 +1101,20 @@ fn q8_caches_hold_the_reference_bytes_and_read_as_their_binary16_values() {
                 .map(|v| v.to_bits())
                 .collect()
         };
-        let (quantized, dequantized) = (run(true), run(false));
+        let (quantized, dequantized) = (run(true, None), run(false, None));
         assert!(
             quantized == dequantized,
             "window {window}: q8_0 caches differ from binary16 caches of the same values"
         );
         assert!(quantized.iter().any(|b| *b != 0));
+        // A sliding window reaches back from position 16 to 7, inside a
+        // ring of 32 rows holding positions 5..37.
+        if window > 0 {
+            assert!(
+                run(true, Some(32)) == quantized,
+                "window {window}: a q8_0 ring reads otherwise than a cache of every position"
+            );
+        }
     }
 }
 

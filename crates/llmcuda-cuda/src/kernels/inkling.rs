@@ -741,7 +741,7 @@ impl InklingKernels {
         }
         let src_ptr = Cuda::address(src, stream).raw() + (src_row * width * 2) as u64;
         let dst_ptr = Cuda::address(dst, stream).raw() + (dst_row * row_units * 2) as u64;
-        let (null, n, kv, which) = (0u64, rows as i32, kv_heads as i32, 0i32);
+        let (null, n, kv, which, mask) = (0u64, rows as i32, kv_heads as i32, 0i32, i32::MAX);
         let mut b = Cuda::launch(stream, &self.kv_q8);
         b.arg(&src_ptr)
             .arg(&dst_ptr)
@@ -749,7 +749,8 @@ impl InklingKernels {
             .arg(&null)
             .arg(&n)
             .arg(&kv)
-            .arg(&which);
+            .arg(&which)
+            .arg(&mask);
         // SAFETY: both ranges were length-checked above; the grid masks
         // every block past `rows`.
         unsafe { b.launch(cfg(((rows * kv_heads * 4).div_ceil(128), 1, 1), 128, 0)) }?;
@@ -1067,13 +1068,14 @@ __device__ __forceinline__ void am_vals_q8(const void* cache, long long row, int
 // q8_0 cache rows: per 32-element block d = amax / 127 and q = round(x / d),
 // llama.cpp's quantize_row_q8_0_ref. Row `r` goes to `dst + r * row bytes`,
 // or with `ptrs` to position `pos[r]` of the cache `ptrs[r * 6 + which]`
-// names (a decode step's rows, each in its own sequence).
+// names (a decode step's rows, each in its own sequence), at cache row
+// `pos[r] & mask`.
 //
 // One thread a block. grid: ceil(rows * kv_heads * 4 / 128), 128 threads.
 extern "C" __global__ void __launch_bounds__(128) ink_kv_q8_rows(
     const unsigned short* __restrict__ src, unsigned char* __restrict__ dst,
     const unsigned long long* __restrict__ ptrs, const int* __restrict__ pos,
-    int rows, int kv_heads, int which
+    int rows, int kv_heads, int which, int mask
 ) {
     const int blocks = kv_heads * 4;
     const int idx = blockIdx.x * 128 + threadIdx.x;
@@ -1090,7 +1092,7 @@ extern "C" __global__ void __launch_bounds__(128) ink_kv_q8_rows(
     const float d = amax / 127.0f;
     const float id = d != 0.0f ? 1.0f / d : 0.0f;
     unsigned char* out = ptrs
-        ? (unsigned char*)ptrs[row * 6 + which] + (long long)pos[row] * (kv_heads * 136)
+        ? (unsigned char*)ptrs[row * 6 + which] + (long long)(pos[row] & mask) * (kv_heads * 136)
         : dst + (long long)row * (kv_heads * 136);
     unsigned w[8];
 #pragma unroll
@@ -2912,7 +2914,8 @@ impl InklingDecodeKernels {
 
     /// Quantize a step's binary16 keys (`which` 0) or values (1), row `r` of
     /// `src` (`[rows][kv_heads * 128]`), into position `pos[r]` of the q8_0
-    /// cache the row's pointer table entry names. See
+    /// cache the row's pointer table entry names: row `pos[r] % ring` of a
+    /// ring cache, as [`Self::kv`] places binary16 rows. See
     /// [`InklingKernels::kv_q8_rows`].
     #[allow(clippy::too_many_arguments)]
     pub fn kv_q8(
@@ -2923,8 +2926,10 @@ impl InklingDecodeKernels {
         pos: &CudaSlice<i32>,
         which: usize,
         kv_heads: usize,
+        ring: Option<usize>,
         rows: usize,
     ) -> Result<(), InklingError> {
+        let mask = row_mask(ring)?;
         need("dec kv q8 src", src.len(), rows * kv_heads * 128)?;
         need("dec kv q8 ptrs", ptrs.len(), rows * DEC_ROW_POINTERS)?;
         need("dec kv q8 pos", pos.len(), rows)?;
@@ -2939,7 +2944,8 @@ impl InklingDecodeKernels {
             .arg(pos)
             .arg(&n)
             .arg(&kv)
-            .arg(&which);
+            .arg(&which)
+            .arg(&mask);
         // SAFETY: lengths checked; the pointer table is the caller's promise
         // that each row's cache is live and holds its position.
         unsafe { b.launch(cfg(((rows * kv_heads * 4).div_ceil(128), 1, 1), 128, 0)) }?;

@@ -745,9 +745,16 @@ impl InklingDecode {
         )?;
         if q8 {
             for (which, stage) in [&self.k_stage, &self.v_stage].into_iter().enumerate() {
-                model
-                    .dec
-                    .kv_q8(stream, stage, &ptrs, &self.d_pos, which, kv_heads, rows)?;
+                model.dec.kv_q8(
+                    stream,
+                    stage,
+                    &ptrs,
+                    &self.d_pos,
+                    which,
+                    kv_heads,
+                    self.rings[slot],
+                    rows,
+                )?;
             }
         }
         self.mark(stream, "keys and values")?;

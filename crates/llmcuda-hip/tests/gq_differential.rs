@@ -1,0 +1,643 @@
+//! The ggml-format products (`src/kernels/gq.rs`) against the CPU
+//! reference: every format they read, through the dense product at one and
+//! at several columns and through the routed-expert product, against
+//! `llmcuda_kernels::quant::dequantize_tensor` and an fp32 contraction.
+//!
+//! The device side is llama.cpp's integer vector dots; the host side
+//! decodes the same bytes independently. Agreement holds both to the
+//! format, to the q8_1 quantization of the activations: thresholds are
+//! cosine and max-abs relative to the output's scale.
+//!
+//! The weights are random bytes with their binary16 scales overwritten by
+//! small finite values, so every code a format has is exercised, not only
+//! those a quantizer happens to produce.
+//!
+//! Skips, and says so, with no HIP runtime.
+
+use llmcuda_backend::Backend;
+use llmcuda_gguf::GgmlType;
+use llmcuda_hip::Hip;
+use llmcuda_hip::kernels::gq::{Format, GqKernels, Matrix, Q8_1_BYTES};
+
+/// Any buffer's address, whatever its element type.
+trait Addr {
+    fn addr(&self, stream: &<Hip as Backend>::Stream) -> llmcuda_backend::DeviceAddress;
+}
+
+impl<T: llmcuda_backend::Element> Addr for llmcuda_hip::HipBuffer<T> {
+    fn addr(&self, stream: &<Hip as Backend>::Stream) -> llmcuda_backend::DeviceAddress {
+        Hip::address(self, stream)
+    }
+}
+
+/// A deterministic generator: SplitMix64.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+    fn uniform(&mut self) -> f32 {
+        (self.next() >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0
+    }
+}
+
+/// Byte offsets of a block's binary16 scales (and mins), which random bytes
+/// must not leave as NaN or infinity.
+fn half_fields(ty: GgmlType) -> &'static [usize] {
+    match ty {
+        GgmlType::Q4_1 | GgmlType::Q5_1 | GgmlType::Q4K | GgmlType::Q5K => &[0, 2],
+        GgmlType::Q2K => &[80, 82],
+        GgmlType::Q3K => &[108],
+        GgmlType::Q6K => &[208],
+        _ => &[0],
+    }
+}
+
+fn random_blocks(ty: GgmlType, rows: usize, cols: usize, rng: &mut Rng) -> Vec<u8> {
+    let (qk, bytes) = (ty.block_size() as usize, ty.type_size() as usize);
+    let blocks = rows * cols / qk;
+    let mut out: Vec<u8> = (0..blocks * bytes).map(|_| rng.next() as u8).collect();
+    for b in 0..blocks {
+        for &at in half_fields(ty) {
+            let v = half::f16::from_f32(0.002 + 0.01 * (rng.uniform() * 0.5 + 0.5));
+            out[b * bytes + at..b * bytes + at + 2].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+    out
+}
+
+const FORMATS: [GgmlType; 17] = [
+    GgmlType::Q4_0,
+    GgmlType::Q4_1,
+    GgmlType::Q5_0,
+    GgmlType::Q5_1,
+    GgmlType::Q8_0,
+    GgmlType::Q2K,
+    GgmlType::Q3K,
+    GgmlType::Q4K,
+    GgmlType::Q5K,
+    GgmlType::Q6K,
+    GgmlType::Iq2Xxs,
+    GgmlType::Iq2Xs,
+    GgmlType::Iq2S,
+    GgmlType::Iq3Xxs,
+    GgmlType::Iq3S,
+    GgmlType::Iq4Nl,
+    GgmlType::Iq4Xs,
+];
+
+fn format(ty: GgmlType) -> Format {
+    Format(ty as u32)
+}
+
+fn compare(what: &str, got: &[f32], want: &[f32]) {
+    assert_eq!(got.len(), want.len(), "{what}: lengths");
+    let (mut dot, mut ng, mut nw, mut max_err, mut scale) = (0f64, 0f64, 0f64, 0f32, 0f32);
+    for (&g, &w) in got.iter().zip(want) {
+        assert!(g.is_finite(), "{what}: non-finite output");
+        dot += f64::from(g) * f64::from(w);
+        ng += f64::from(g) * f64::from(g);
+        nw += f64::from(w) * f64::from(w);
+        max_err = max_err.max((g - w).abs());
+        scale = scale.max(w.abs());
+    }
+    let cos = dot / (ng.sqrt() * nw.sqrt()).max(1e-30);
+    let rel = max_err / scale.max(1e-30);
+    println!("{what}: cosine {cos:.6}, max-abs {max_err:.3e} ({rel:.3e} of the largest)");
+    assert!(cos > 0.999, "{what}: cosine {cos}");
+    assert!(
+        rel < 0.03,
+        "{what}: max-abs {max_err} against scale {scale}"
+    );
+}
+
+fn reference(w: &[f32], x: &[f32], rows: usize, cols: usize, ncols: usize) -> Vec<f32> {
+    let mut out = vec![0f32; ncols * rows];
+    for c in 0..ncols {
+        for r in 0..rows {
+            let mut acc = 0f64;
+            for k in 0..cols {
+                acc += f64::from(w[r * cols + k]) * f64::from(x[c * cols + k]);
+            }
+            out[c * rows + r] = acc as f32;
+        }
+    }
+    out
+}
+
+#[test]
+fn the_source_compiles_for_every_format() {
+    let src = llmcuda_hip::kernels::gq::source(&FORMATS.map(format), &FORMATS.map(format));
+    match llmcuda_hip::comgr::compile("gfx1201", &src, "gq every format") {
+        Ok(image) => assert!(!image.is_empty()),
+        Err(e) if e.contains("comgr is not available") => {
+            println!("SKIPPED: {e}");
+        }
+        Err(e) => panic!("{e}"),
+    }
+}
+
+#[test]
+fn dense_products_match_the_reference_in_every_format() {
+    if !llmcuda_hip::device::driver_available() {
+        println!("SKIPPED: no HIP runtime present");
+        return;
+    }
+    let ctx = Hip::open(0).expect("device 0");
+    let stream = Hip::default_stream(&ctx);
+    let kernels = GqKernels::new(&ctx, &FORMATS.map(format), &[]).expect("compiles");
+    let mut rng = Rng(7);
+    let (rows, cols) = (96, 1024);
+    for ty in FORMATS {
+        let bytes = random_blocks(ty, rows, cols, &mut rng);
+        let w = llmcuda_kernels::quant::dequantize_tensor(ty, &bytes).expect("decodes");
+        let dw = Hip::upload(&stream, &bytes).expect("upload");
+        for ncols in [1usize, 3, 8, 11] {
+            let x: Vec<f32> = (0..ncols * cols).map(|_| rng.uniform()).collect();
+            let dx = Hip::upload(&stream, &x).expect("upload");
+            let dy =
+                Hip::alloc_zeros::<u8>(&stream, ncols * cols / 32 * Q8_1_BYTES).expect("allocate");
+            let dout = Hip::alloc_zeros::<f32>(&stream, ncols * rows).expect("allocate");
+            let m = Matrix {
+                at: Hip::address(&dw, &stream),
+                ty: format(ty),
+                rows,
+                cols,
+            };
+            // SAFETY: every buffer is sized for the call as documented.
+            unsafe {
+                kernels
+                    .quantize(
+                        &stream,
+                        Hip::address(&dx, &stream),
+                        cols,
+                        cols,
+                        ncols,
+                        Hip::address(&dy, &stream),
+                    )
+                    .expect("quantize");
+                kernels
+                    .matmul_q8(
+                        &stream,
+                        &m,
+                        Hip::address(&dy, &stream),
+                        ncols,
+                        Hip::address(&dout, &stream),
+                        rows,
+                        false,
+                    )
+                    .expect("product");
+            }
+            let got = Hip::download(&stream, &dout).expect("download");
+            let want = reference(&w, &x, rows, cols, ncols);
+            compare(&format!("{} x {ncols}", ty.name()), &got, &want);
+        }
+    }
+}
+
+#[test]
+fn float_products_match_the_reference() {
+    if !llmcuda_hip::device::driver_available() {
+        println!("SKIPPED: no HIP runtime present");
+        return;
+    }
+    let ctx = Hip::open(0).expect("device 0");
+    let stream = Hip::default_stream(&ctx);
+    let kernels = GqKernels::new(&ctx, &[], &[]).expect("compiles");
+    let mut rng = Rng(11);
+    let (rows, cols) = (70, 300);
+    for ty in [GgmlType::F32, GgmlType::F16, GgmlType::Bf16] {
+        let wf: Vec<f32> = (0..rows * cols).map(|_| rng.uniform()).collect();
+        let bytes: Vec<u8> = match ty {
+            GgmlType::F32 => wf.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            GgmlType::F16 => wf
+                .iter()
+                .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
+                .collect(),
+            _ => wf
+                .iter()
+                .flat_map(|&v| half::bf16::from_f32(v).to_le_bytes())
+                .collect(),
+        };
+        let w = llmcuda_kernels::quant::dequantize_tensor(ty, &bytes).expect("decodes");
+        let dw = Hip::upload(&stream, &bytes).expect("upload");
+        for ncols in [1usize, 9] {
+            let x: Vec<f32> = (0..ncols * cols).map(|_| rng.uniform()).collect();
+            let dx = Hip::upload(&stream, &x).expect("upload");
+            let dout = Hip::alloc_zeros::<f32>(&stream, ncols * rows).expect("allocate");
+            let m = Matrix {
+                at: Hip::address(&dw, &stream),
+                ty: format(ty),
+                rows,
+                cols,
+            };
+            // SAFETY: sized as documented.
+            unsafe {
+                kernels
+                    .matmul_float(
+                        &stream,
+                        &m,
+                        Hip::address(&dx, &stream),
+                        cols,
+                        ncols,
+                        Hip::address(&dout, &stream),
+                        rows,
+                        false,
+                    )
+                    .expect("product");
+            }
+            let got = Hip::download(&stream, &dout).expect("download");
+            let want = reference(&w, &x, rows, cols, ncols);
+            compare(&format!("{} x {ncols}", ty.name()), &got, &want);
+        }
+    }
+}
+
+/// Route, sort, both expert products and the combine, against the same
+/// sequence on the host: `out[t] = sum_s p_s down_e(silu(gate_e x) * up_e x)`.
+#[test]
+fn a_routed_mixture_matches_the_reference() {
+    if !llmcuda_hip::device::driver_available() {
+        println!("SKIPPED: no HIP runtime present");
+        return;
+    }
+    let ctx = Hip::open(0).expect("device 0");
+    let stream = Hip::default_stream(&ctx);
+    let (gate_ty, down_ty) = (GgmlType::Iq2S, GgmlType::Iq3S);
+    let kernels = GqKernels::new(&ctx, &[], &[format(gate_ty), format(down_ty)]).expect("compiles");
+    let mut rng = Rng(13);
+    let (experts, k, hidden, inter) = (16usize, 4usize, 512usize, 256usize);
+    let gate_b = random_blocks(gate_ty, experts * inter, hidden, &mut rng);
+    let up_b = random_blocks(gate_ty, experts * inter, hidden, &mut rng);
+    let down_b = random_blocks(down_ty, experts * hidden, inter, &mut rng);
+    let gate = llmcuda_kernels::quant::dequantize_tensor(gate_ty, &gate_b).unwrap();
+    let up = llmcuda_kernels::quant::dequantize_tensor(gate_ty, &up_b).unwrap();
+    let down = llmcuda_kernels::quant::dequantize_tensor(down_ty, &down_b).unwrap();
+    let (dg, du, dd) = (
+        Hip::upload(&stream, &gate_b).unwrap(),
+        Hip::upload(&stream, &up_b).unwrap(),
+        Hip::upload(&stream, &down_b).unwrap(),
+    );
+    for tokens in [1usize, 5, 37] {
+        let x: Vec<f32> = (0..tokens * hidden).map(|_| rng.uniform()).collect();
+        let logits: Vec<f32> = (0..tokens * experts).map(|_| rng.uniform() * 3.0).collect();
+        let pairs = tokens * k;
+        let width = GqKernels::moe_width(tokens);
+        let max_chunks = GqKernels::max_chunks(pairs, experts, width);
+        let dx = Hip::upload(&stream, &x).unwrap();
+        let dl = Hip::upload(&stream, &logits).unwrap();
+        let ids = Hip::alloc_zeros::<i32>(&stream, pairs).unwrap();
+        let wts = Hip::alloc_zeros::<f32>(&stream, pairs).unwrap();
+        let sorted = Hip::alloc_zeros::<i32>(&stream, pairs).unwrap();
+        let chunks = Hip::alloc_zeros::<i32>(&stream, 3 * max_chunks).unwrap();
+        let nchunks = Hip::alloc_zeros::<i32>(&stream, 1).unwrap();
+        let yx = Hip::alloc_zeros::<u8>(&stream, tokens * hidden / 32 * Q8_1_BYTES).unwrap();
+        let act = Hip::alloc_zeros::<f32>(&stream, pairs * inter).unwrap();
+        let ya = Hip::alloc_zeros::<u8>(&stream, pairs * inter / 32 * Q8_1_BYTES).unwrap();
+        let eo = Hip::alloc_zeros::<f32>(&stream, pairs * hidden).unwrap();
+        let out = Hip::alloc_zeros::<f32>(&stream, tokens * hidden).unwrap();
+        let a = |b: &dyn Addr| b.addr(&stream);
+        let mg = Matrix {
+            at: a(&dg),
+            ty: format(gate_ty),
+            rows: inter,
+            cols: hidden,
+        };
+        let mu = Matrix {
+            at: a(&du),
+            ty: format(gate_ty),
+            rows: inter,
+            cols: hidden,
+        };
+        let md = Matrix {
+            at: a(&dd),
+            ty: format(down_ty),
+            rows: hidden,
+            cols: inter,
+        };
+        // SAFETY: every buffer is sized for its call as documented.
+        unsafe {
+            kernels
+                .route(&stream, a(&dl), tokens, experts, k, a(&ids), a(&wts))
+                .unwrap();
+            kernels
+                .sort(
+                    &stream,
+                    a(&ids),
+                    pairs,
+                    experts,
+                    width,
+                    a(&sorted),
+                    a(&chunks),
+                    a(&nchunks),
+                )
+                .unwrap();
+            kernels
+                .quantize(&stream, a(&dx), hidden, hidden, tokens, a(&yx))
+                .unwrap();
+            kernels
+                .experts(
+                    &stream,
+                    Some(&mg),
+                    &mu,
+                    a(&yx),
+                    k,
+                    width,
+                    a(&sorted),
+                    a(&chunks),
+                    a(&nchunks),
+                    max_chunks,
+                    a(&act),
+                )
+                .unwrap();
+            kernels
+                .quantize(&stream, a(&act), inter, inter, pairs, a(&ya))
+                .unwrap();
+            kernels
+                .experts(
+                    &stream,
+                    None,
+                    &md,
+                    a(&ya),
+                    1,
+                    width,
+                    a(&sorted),
+                    a(&chunks),
+                    a(&nchunks),
+                    max_chunks,
+                    a(&eo),
+                )
+                .unwrap();
+            kernels
+                .combine(
+                    &stream,
+                    a(&eo),
+                    a(&wts),
+                    None,
+                    None,
+                    a(&out),
+                    tokens,
+                    hidden,
+                    k,
+                )
+                .unwrap();
+        }
+        let got_ids = Hip::download(&stream, &ids).unwrap();
+        let got = Hip::download(&stream, &out).unwrap();
+
+        let mut want = vec![0f32; tokens * hidden];
+        for t in 0..tokens {
+            let route = llmcuda_kernels::moe::router::route_token(
+                &logits[t * experts..(t + 1) * experts],
+                k,
+            );
+            let ids_t: Vec<i32> = route.expert_ids.iter().map(|&e| e as i32).collect();
+            assert_eq!(
+                &got_ids[t * k..(t + 1) * k],
+                &ids_t[..],
+                "token {t}'s experts"
+            );
+            let xt = &x[t * hidden..(t + 1) * hidden];
+            for (s, &e) in route.expert_ids.iter().enumerate() {
+                let e = e as usize;
+                let g = reference(
+                    &gate[e * inter * hidden..(e + 1) * inter * hidden],
+                    xt,
+                    inter,
+                    hidden,
+                    1,
+                );
+                let u = reference(
+                    &up[e * inter * hidden..(e + 1) * inter * hidden],
+                    xt,
+                    inter,
+                    hidden,
+                    1,
+                );
+                let h: Vec<f32> = g
+                    .iter()
+                    .zip(&u)
+                    .map(|(&g, &u)| g / (1.0 + (-g).exp()) * u)
+                    .collect();
+                let d = reference(
+                    &down[e * hidden * inter..(e + 1) * hidden * inter],
+                    &h,
+                    hidden,
+                    inter,
+                    1,
+                );
+                for (o, v) in want[t * hidden..(t + 1) * hidden].iter_mut().zip(d) {
+                    *o += route.weights[s] * v;
+                }
+            }
+        }
+        compare(&format!("mixture over {tokens} tokens"), &got, &want);
+    }
+}
+
+/// Query and key preparation and gated attention, dense and sparse, against
+/// the reference's arithmetic (`llmcuda_kernels::qwen4`'s `attention`): RMS
+/// norm, the text case of the interleaved rotary, the cache in binary16,
+/// softmax over the rows a query reads, the sigmoid output gate.
+#[test]
+fn gated_attention_matches_the_reference() {
+    use llmcuda_kernels::mrope::{MropePos, apply_imrope};
+    use llmcuda_kernels::norm::rms_norm;
+    if !llmcuda_hip::device::driver_available() {
+        println!("SKIPPED: no HIP runtime present");
+        return;
+    }
+    let ctx = Hip::open(0).expect("device 0");
+    let stream = Hip::default_stream(&ctx);
+    let kernels = GqKernels::new(&ctx, &[], &[]).expect("compiles");
+    let (qh, kvh, d, rope_dim) = (16usize, 2usize, 256usize, 64usize);
+    let (theta, eps) = (1.0e7f32, 1e-6f32);
+    let (block, keep) = (4usize, 6usize);
+    let mut rng = Rng(17);
+    let qn: Vec<f32> = (0..d).map(|_| 1.0 + 0.2 * rng.uniform()).collect();
+    let kn: Vec<f32> = (0..d).map(|_| 1.0 + 0.2 * rng.uniform()).collect();
+    let dqn = Hip::upload(&stream, &qn).unwrap();
+    let dkn = Hip::upload(&stream, &kn).unwrap();
+    let rope = |v: &[f32], p: usize| {
+        apply_imrope(
+            v,
+            MropePos::text(p as u32),
+            rope_dim as u32,
+            [11, 11, 10],
+            theta,
+        )
+    };
+
+    // A prefix written by one pass, then a pass of `t` more positions.
+    for (prefix, t, sparse) in [
+        (0usize, 7usize, false),
+        (40, 1, false),
+        (40, 5, true),
+        (61, 1, true),
+    ] {
+        let total = prefix + t;
+        let qfull: Vec<f32> = (0..total * qh * 2 * d).map(|_| rng.uniform()).collect();
+        let kraw: Vec<f32> = (0..total * kvh * d).map(|_| rng.uniform()).collect();
+        let vraw: Vec<f32> = (0..total * kvh * d).map(|_| rng.uniform()).collect();
+        let kc = Hip::alloc_zeros::<u16>(&stream, total * kvh * d).unwrap();
+        let vc = Hip::alloc_zeros::<u16>(&stream, total * kvh * d).unwrap();
+        let dqf = Hip::upload(&stream, &qfull).unwrap();
+        let dkr = Hip::upload(&stream, &kraw).unwrap();
+        let dvr = Hip::upload(&stream, &vraw).unwrap();
+        let dq = Hip::alloc_zeros::<f32>(&stream, total * qh * d).unwrap();
+        let a = |b: &dyn Addr| b.addr(&stream);
+        // Every position's keys go through the kernel, in two passes.
+        for (start, len) in [(0, prefix), (prefix, t)] {
+            if len == 0 {
+                continue;
+            }
+            // SAFETY: the offsets stay inside each buffer.
+            unsafe {
+                kernels
+                    .qk_prep(
+                        &stream,
+                        a(&dqf).element::<f32>(start * qh * 2 * d),
+                        a(&dkr).element::<f32>(start * kvh * d),
+                        a(&dvr).element::<f32>(start * kvh * d),
+                        a(&dqn),
+                        a(&dkn),
+                        a(&dq).element::<f32>(start * qh * d),
+                        a(&kc),
+                        a(&vc),
+                        len,
+                        (qh, kvh, d),
+                        rope_dim,
+                        theta,
+                        eps,
+                        start,
+                        start,
+                    )
+                    .unwrap();
+            }
+        }
+        // The reference's rotated queries and keys, and binary16 caches.
+        let mut q = vec![0f32; total * qh * d];
+        let mut k = vec![0f32; total * kvh * d];
+        let mut v = vec![0f32; total * kvh * d];
+        for p in 0..total {
+            for h in 0..qh {
+                let raw = &qfull[(p * qh + h) * 2 * d..][..d];
+                q[(p * qh + h) * d..][..d].copy_from_slice(&rope(&rms_norm(raw, &qn, eps), p));
+            }
+            for h in 0..kvh {
+                let raw = &kraw[(p * kvh + h) * d..][..d];
+                let r = rope(&rms_norm(raw, &kn, eps), p);
+                for j in 0..d {
+                    k[(p * kvh + h) * d + j] = half::f16::from_f32(r[j]).to_f32();
+                    v[(p * kvh + h) * d + j] =
+                        half::f16::from_f32(vraw[(p * kvh + h) * d + j]).to_f32();
+                }
+            }
+        }
+        let got_q = Hip::download(&stream, &dq).unwrap();
+        compare(&format!("queries, {total} positions"), &got_q, &q);
+        let got_k: Vec<f32> = Hip::download(&stream, &kc)
+            .unwrap()
+            .iter()
+            .map(|&b| half::f16::from_bits(b).to_f32())
+            .collect();
+        compare(&format!("cached keys, {total} positions"), &got_k, &k);
+
+        // Each query's chosen blocks: random, distinct, ascending.
+        let mut blocks = vec![0i32; t * keep];
+        let mut reads: Vec<Vec<usize>> = Vec::new();
+        for i in 0..t {
+            let p = prefix + i;
+            let visible = (p + 1) / block;
+            let mut chosen: Vec<usize> = (0..visible).collect();
+            if sparse && visible > keep {
+                while chosen.len() > keep {
+                    let drop = (rng.next() % chosen.len() as u64) as usize;
+                    chosen.remove(drop);
+                }
+                for (j, &b) in chosen.iter().enumerate() {
+                    blocks[i * keep + j] = b as i32;
+                }
+                let mut rows: Vec<usize> = chosen
+                    .iter()
+                    .flat_map(|&b| b * block..(b + 1) * block)
+                    .collect();
+                rows.extend(visible * block..=p);
+                reads.push(rows);
+            } else {
+                reads.push((0..=p).collect());
+            }
+        }
+        let dblocks = Hip::upload(&stream, &blocks).unwrap();
+        let max_rows = reads.iter().map(Vec::len).max().unwrap();
+        let splits = GqKernels::attention_splits(t, max_rows);
+        let part_o = Hip::alloc_zeros::<f32>(&stream, t * qh * splits * d).unwrap();
+        let part_ml = Hip::alloc_zeros::<f32>(&stream, t * qh * splits * 2).unwrap();
+        let out = Hip::alloc_zeros::<f32>(&stream, t * qh * d).unwrap();
+        // SAFETY: sized as documented.
+        unsafe {
+            kernels
+                .attention(
+                    &stream,
+                    a(&dq).element::<f32>(prefix * qh * d),
+                    a(&dqf).element::<f32>(prefix * qh * 2 * d),
+                    a(&kc),
+                    a(&vc),
+                    sparse.then(|| (a(&dblocks), keep, block)),
+                    a(&part_o),
+                    a(&part_ml),
+                    a(&out),
+                    t,
+                    (qh, kvh, d),
+                    prefix,
+                    splits,
+                )
+                .unwrap();
+        }
+        let got = Hip::download(&stream, &out).unwrap();
+        let scale = 1.0 / (d as f32).sqrt();
+        let mut want = vec![0f32; t * qh * d];
+        for i in 0..t {
+            let p = prefix + i;
+            for h in 0..qh {
+                let kv = h / (qh / kvh);
+                let query = &q[(p * qh + h) * d..][..d];
+                let scores: Vec<f32> = reads[i]
+                    .iter()
+                    .map(|&s| {
+                        query
+                            .iter()
+                            .zip(&k[(s * kvh + kv) * d..][..d])
+                            .map(|(a, b)| a * b)
+                            .sum::<f32>()
+                            * scale
+                    })
+                    .collect();
+                let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let w: Vec<f32> = scores.iter().map(|s| (s - max).exp()).collect();
+                let sum: f32 = w.iter().sum();
+                for j in 0..d {
+                    let mut o = 0f32;
+                    for (&s, wv) in reads[i].iter().zip(&w) {
+                        o += wv / sum * v[(s * kvh + kv) * d + j];
+                    }
+                    let gate = qfull[(p * qh + h) * 2 * d + d + j];
+                    want[(i * qh + h) * d + j] = o / (1.0 + (-gate).exp());
+                }
+            }
+        }
+        compare(
+            &format!(
+                "attention at {prefix}+{t}, {}",
+                if sparse { "sparse" } else { "dense" }
+            ),
+            &got,
+            &want,
+        );
+    }
+}

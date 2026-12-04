@@ -1,0 +1,584 @@
+// Matrix-vector products over ggml-format weights, and what a routed MoE
+// and a gated attention layer need around them, on this backend.
+//
+// The weights are read in the file's own block layout (`gq_common.h`): no
+// repack, no widening. Activations are quantized to q8_1 first, 32 values
+// an int8 block with a binary16 scale and sum, as llama.cpp's
+// `quantize_q8_1` does, and contracted with llama.cpp's integer vector dots
+// (`gq_vecdot.h`), four products an instruction. The kernel around them is
+// llama.cpp's `mul_mat_vec_q` (`ggml-cuda/mmvq.cu`) cut to what this engine
+// launches: a block owns `RPB` weight rows for `NC` activation columns, its
+// `NW` waves split the row's blocks, and the partial sums are added in wave
+// order. Each entry point is one (format, columns) instance; the launcher
+// asks for the instances a model's formats need (`gq.rs`).
+//
+// Products are those of quantized activations, as llama.cpp's are, so a
+// projection agrees with an fp32 one to the activations' quantization —
+// about one part in a few hundred — not bit for bit.
+
+#define GQ_WAVE 32
+#define GQ_INF __builtin_inff()
+
+// A format's shape: elements and bytes a block, ints of quants a block
+// (`qi`), ints a vector dot reads (`vdr`), and the dot itself.
+template <int T> struct gq_traits;
+
+#define GQ_TRAITS(CODE, BLOCK, QK_, QI_, VDR_, DOT)                                         \
+  template <> struct gq_traits<CODE> {                                                       \
+    static constexpr int qk = QK_;                                                           \
+    static constexpr int qi = QI_;                                                           \
+    static constexpr int vdr = VDR_;                                                         \
+    static constexpr int bytes = sizeof(BLOCK);                                              \
+    static __device__ __forceinline__ float dot(const void* vx, const block_q8_1* y, int kbx, \
+                                                int iqs) {                                   \
+      return DOT(vx, y, kbx, iqs);                                                           \
+    }                                                                                        \
+  };
+
+// The codes are ggml's type ids.
+GQ_TRAITS(2, block_q4_0, QK4_0, QI4_0, VDR_Q4_0_Q8_1_MMVQ, vec_dot_q4_0_q8_1)
+GQ_TRAITS(3, block_q4_1, QK4_1, QI4_1, VDR_Q4_1_Q8_1_MMVQ, vec_dot_q4_1_q8_1)
+GQ_TRAITS(6, block_q5_0, QK5_0, QI5_0, VDR_Q5_0_Q8_1_MMVQ, vec_dot_q5_0_q8_1)
+GQ_TRAITS(7, block_q5_1, QK5_1, QI5_1, VDR_Q5_1_Q8_1_MMVQ, vec_dot_q5_1_q8_1)
+GQ_TRAITS(8, block_q8_0, QK8_0, QI8_0, VDR_Q8_0_Q8_1_MMVQ, vec_dot_q8_0_q8_1)
+GQ_TRAITS(10, block_q2_K, QK_K, QI2_K, VDR_Q2_K_Q8_1_MMVQ, vec_dot_q2_K_q8_1)
+GQ_TRAITS(11, block_q3_K, QK_K, QI3_K, VDR_Q3_K_Q8_1_MMVQ, vec_dot_q3_K_q8_1)
+GQ_TRAITS(12, block_q4_K, QK_K, QI4_K, VDR_Q4_K_Q8_1_MMVQ, vec_dot_q4_K_q8_1)
+GQ_TRAITS(13, block_q5_K, QK_K, QI5_K, VDR_Q5_K_Q8_1_MMVQ, vec_dot_q5_K_q8_1)
+GQ_TRAITS(14, block_q6_K, QK_K, QI6_K, VDR_Q6_K_Q8_1_MMVQ, vec_dot_q6_K_q8_1)
+GQ_TRAITS(16, block_iq2_xxs, QK_K, QI2_XXS, VDR_IQ2_XXS_Q8_1_MMVQ, vec_dot_iq2_xxs_q8_1)
+GQ_TRAITS(17, block_iq2_xs, QK_K, QI2_XS, VDR_IQ2_XS_Q8_1_MMVQ, vec_dot_iq2_xs_q8_1)
+GQ_TRAITS(18, block_iq3_xxs, QK_K, QI3_XXS, VDR_IQ3_XXS_Q8_1_MMVQ, vec_dot_iq3_xxs_q8_1)
+GQ_TRAITS(20, block_iq4_nl, QK4_NL, QI4_NL, VDR_IQ4_NL_Q8_1_MMVQ, vec_dot_iq4_nl_q8_1)
+GQ_TRAITS(21, block_iq3_s, QK_K, QI3_S, VDR_IQ3_S_Q8_1_MMVQ, vec_dot_iq3_s_q8_1)
+GQ_TRAITS(22, block_iq2_s, QK_K, QI2_S, VDR_IQ2_S_Q8_1_MMVQ, vec_dot_iq2_s_q8_1)
+GQ_TRAITS(23, block_iq4_xs, QK_K, QI4_XS, VDR_IQ4_XS_Q8_1_MMVQ, vec_dot_iq4_xs_q8_1)
+
+// Waves a block, after llama.cpp's RDNA4 table (`calc_nwarps`): eight for
+// one column of a format whose dot is cheap, one otherwise — the IQ dots'
+// table lookups regress with more waves in flight.
+template <int T, int NC> constexpr int gq_waves() {
+  if (NC != 1) return 1;
+  switch (T) {
+    case 2: case 3: case 6: case 7: case 8: case 10: case 12: case 13: case 14: case 20: case 23:
+      return 8;
+    default:
+      return 1;
+  }
+}
+
+__device__ __forceinline__ float gq_wave_sum(float v) {
+  for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+  return v;
+}
+
+__device__ __forceinline__ float gq_wave_max(float v) {
+  for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+  return v;
+}
+
+__device__ __forceinline__ float gq_silu(float x) { return x / (1.0f + expf(-x)); }
+__device__ __forceinline__ float gq_sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
+
+// ---- activations -----------------------------------------------------------
+
+// `x` is `[ncols][ldx]` fp32; `y` is `[ncols][K / 32]` q8_1 blocks. One wave
+// a block of 32 values: `d = amax / 127`, `q = round(x / d)`, and the block
+// keeps `d` and the sum of the unquantized values, as llama.cpp's does.
+extern "C" __global__ void gq_quantize_q8_1(const float* __restrict__ x, block_q8_1* __restrict__ y,
+                                            int K, long long ldx, int ncols) {
+  const int lane = threadIdx.x & 31;
+  const long long blk = (long long)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+  const int per_col = K / QK8_1;
+  if (blk >= (long long)per_col * ncols) return;
+  const long long col = blk / per_col;
+  const int b = (int)(blk % per_col);
+  const float xi = x[col * ldx + (long long)b * QK8_1 + lane];
+  const float amax = gq_wave_max(fabsf(xi));
+  const float sum = gq_wave_sum(xi);
+  const float d = amax / 127.0f;
+  const int8_t q = amax == 0.0f ? (int8_t)0 : (int8_t)roundf(xi / d);
+  block_q8_1* out = y + col * per_col + b;
+  out->qs[lane] = q;
+  if (lane == 0) {
+    out->ds.x = (half)d;
+    out->ds.y = (half)sum;
+  }
+}
+
+// ---- dense ----------------------------------------------------------------
+
+// `dst[c][r] (+)= sum_k W[r][k] x[c][k]` for rows `r < nrows` and columns
+// `c < ncols` of the group `blockIdx.y` of `NC`. `W` is `nrows` rows of
+// `row_bytes`; `y` is a column of `kblocks * qk / 32` q8_1 blocks every
+// `y_stride` blocks. A column past `ncols` reads column 0 and is not
+// stored. `add` accumulates into `dst` instead of overwriting it.
+template <int T, int NC>
+__device__ __forceinline__ void gq_mv(const uint8_t* __restrict__ vx, long long row_bytes,
+                                      const block_q8_1* __restrict__ vy, long long y_stride,
+                                      int ncols, float* __restrict__ dst, long long dst_stride,
+                                      int nrows, int kblocks, int add) {
+  typedef gq_traits<T> tr;
+  constexpr int NW = gq_waves<T, NC>();
+  constexpr int qi = tr::qi, vdr = tr::vdr, qk = tr::qk;
+  constexpr int per_iter = vdr * NW * GQ_WAVE / qi;
+  const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+  const int tid = threadIdx.x;
+  int row = blockIdx.x;
+  const bool row_ok = row < nrows;
+  if (!row_ok) row = nrows - 1;
+  const int c0 = blockIdx.y * NC;
+  const block_q8_1* ycol[NC];
+  for (int j = 0; j < NC; ++j) ycol[j] = vy + (long long)((c0 + j < ncols) ? c0 + j : 0) * y_stride;
+  const uint8_t* wrow = vx + (long long)row * row_bytes;
+
+  float acc[NC];
+  for (int j = 0; j < NC; ++j) acc[j] = 0.0f;
+  for (int kbx = tid / (qi / vdr); kbx < kblocks; kbx += per_iter) {
+    const int kby = kbx * (qk / QK8_1);
+    const int kqs = vdr * (tid % (qi / vdr));
+    for (int j = 0; j < NC; ++j) acc[j] += tr::dot(wrow, ycol[j] + kby, kbx, kqs);
+  }
+
+  __shared__ float part[NW > 1 ? NW - 1 : 1][NC][GQ_WAVE];
+  if (NW > 1) {
+    if (wave > 0)
+      for (int j = 0; j < NC; ++j) part[wave - 1][j][lane] = acc[j];
+    __syncthreads();
+    if (wave > 0) return;
+    for (int w = 0; w < NW - 1; ++w)
+      for (int j = 0; j < NC; ++j) acc[j] += part[w][j][lane];
+  }
+  for (int j = 0; j < NC; ++j) acc[j] = gq_wave_sum(acc[j]);
+  if (lane == 0 && row_ok) {
+    for (int j = 0; j < NC; ++j) {
+      if (c0 + j >= ncols) break;
+      float* o = dst + (long long)(c0 + j) * dst_stride + row;
+      *o = add ? *o + acc[j] : acc[j];
+    }
+  }
+}
+
+#define GQ_DENSE(T, NC)                                                                       \
+  extern "C" __global__ void gq_mv_##T##_##NC(                                                \
+      const uint8_t* __restrict__ vx, long long row_bytes, const block_q8_1* __restrict__ vy, \
+      long long y_stride, int ncols, float* __restrict__ dst, long long dst_stride, int nrows,  \
+      int kblocks, int add) {                                                                   \
+    gq_mv<T, NC>(vx, row_bytes, vy, y_stride, ncols, dst, dst_stride, nrows, kblocks, add);   \
+  }
+
+// ---- routed experts -------------------------------------------------------
+
+// One wave a token: softmax over `E` logits, the `k` largest probabilities
+// (ties to the lower expert), renormalized to sum to one —
+// `llmcuda_kernels::moe::route_token`. `E` is at most 32 a lane, 1,024.
+extern "C" __global__ void gq_moe_route(const float* __restrict__ logits, int T, int E, int k,
+                                        int* __restrict__ ids, float* __restrict__ weights) {
+  const int lane = threadIdx.x & 31;
+  const int t = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+  if (t >= T) return;
+  const float* l = logits + (long long)t * E;
+  float v[32];
+  const int per = (E + 31) / 32;
+  float mx = -GQ_INF;
+  for (int i = 0; i < per; ++i) {
+    const int e = i * 32 + lane;
+    v[i] = e < E ? l[e] : -GQ_INF;
+    mx = fmaxf(mx, v[i]);
+  }
+  mx = gq_wave_max(mx);
+  float s = 0.0f;
+  for (int i = 0; i < per; ++i) {
+    const int e = i * 32 + lane;
+    v[i] = e < E ? expf(v[i] - mx) : -1.0f;
+    s += e < E ? v[i] : 0.0f;
+  }
+  s = gq_wave_sum(s);
+  float picked = 0.0f;
+  for (int r = 0; r < k; ++r) {
+    float best = -1.0f;
+    int bi = 0x7fffffff;
+    for (int i = 0; i < per; ++i) {
+      const int e = i * 32 + lane;
+      if (e < E && (v[i] > best || (v[i] == best && e < bi))) {
+        best = v[i];
+        bi = e;
+      }
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+      const float ob = __shfl_xor_sync(0xffffffffu, best, o);
+      const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+      if (ob > best || (ob == best && oi < bi)) {
+        best = ob;
+        bi = oi;
+      }
+    }
+    if ((bi & 31) == lane) v[bi >> 5] = -1.0f;
+    if (lane == 0) {
+      ids[t * k + r] = bi;
+      weights[t * k + r] = best / s;
+    }
+    picked += best / s;
+  }
+  if (lane == 0) {
+    const float inv = picked > 0.0f ? 1.0f / picked : 0.0f;
+    for (int r = 0; r < k; ++r) weights[t * k + r] = picked > 0.0f ? weights[t * k + r] * inv : 1.0f / k;
+  }
+}
+
+// Group the `npairs` (token, slot) pairs by expert: `sorted` lists the pairs
+// expert by expert, ascending within one, and `chunks` the runs of at most
+// `width` pairs of one expert, `(expert, start, count)` each; `nchunks[0]`
+// is how many. One block. Deterministic: no atomics, a thread an expert
+// scanning the pairs. `ids` fits in shared memory (`npairs <= 8,192`).
+extern "C" __global__ void gq_moe_sort(const int* __restrict__ ids, int npairs, int E, int width,
+                                       int* __restrict__ sorted, int* __restrict__ chunks,
+                                       int* __restrict__ nchunks) {
+  extern __shared__ int sh[];
+  int* sid = sh;              // [npairs]
+  int* count = sh + npairs;   // [E]
+  int* start = count + E;     // [E]
+  int* cstart = start + E;    // [E]
+  for (int p = threadIdx.x; p < npairs; p += blockDim.x) sid[p] = ids[p];
+  __syncthreads();
+  for (int e = threadIdx.x; e < E; e += blockDim.x) {
+    int n = 0;
+    for (int p = 0; p < npairs; ++p) n += sid[p] == e;
+    count[e] = n;
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    int s = 0, c = 0;
+    for (int e = 0; e < E; ++e) {
+      start[e] = s;
+      cstart[e] = c;
+      s += count[e];
+      c += (count[e] + width - 1) / width;
+    }
+    nchunks[0] = c;
+  }
+  __syncthreads();
+  for (int e = threadIdx.x; e < E; e += blockDim.x) {
+    int at = start[e];
+    for (int p = 0; p < npairs; ++p)
+      if (sid[p] == e) sorted[at++] = p;
+    const int n = count[e];
+    for (int c = 0; c * width < n; ++c) {
+      int* ch = chunks + 3 * (cstart[e] + c);
+      ch[0] = e;
+      ch[1] = start[e] + c * width;
+      ch[2] = min(width, n - c * width);
+    }
+  }
+}
+
+// One chunk of one expert: its rows for up to `NC` pairs. The chunk is
+// `blockIdx.y`; slots past `nchunks[0]` return. A pair's activations are
+// row `pair / per_token` of `vy` (its token's, for gate and up, with
+// `per_token` the experts a token) or row `pair` (its own, for down).
+// With `GATE_UP` the block contracts the gate stack `vx` and the up stack
+// `vx2` alike and stores `silu(gate) * up`; otherwise the product. Output
+// rows are by pair: `dst[pair][row]`.
+template <int T, int NC, int GATE_UP>
+__device__ __forceinline__ void gq_moe_mv(const uint8_t* __restrict__ vx,
+                                          const uint8_t* __restrict__ vx2, long long expert_bytes,
+                                          long long row_bytes, const block_q8_1* __restrict__ vy,
+                                          long long y_stride, int per_token,
+                                          const int* __restrict__ chunks,
+                                          const int* __restrict__ nchunks,
+                                          const int* __restrict__ sorted, float* __restrict__ dst,
+                                          int nrows, int kblocks) {
+  typedef gq_traits<T> tr;
+  constexpr int qi = tr::qi, vdr = tr::vdr, qk = tr::qk;
+  constexpr int per_iter = vdr * GQ_WAVE / qi;
+  const int lane = threadIdx.x & 31;
+  const int c = blockIdx.y;
+  if (c >= nchunks[0]) return;
+  const int e = chunks[3 * c], first = chunks[3 * c + 1], n = chunks[3 * c + 2];
+  int row = blockIdx.x;
+  const bool row_ok = row < nrows;
+  if (!row_ok) row = nrows - 1;
+  int pair[NC];
+  const block_q8_1* ycol[NC];
+  for (int j = 0; j < NC; ++j) {
+    pair[j] = sorted[first + (j < n ? j : 0)];
+    ycol[j] = vy + (long long)(pair[j] / per_token) * y_stride;
+  }
+  const uint8_t* w = vx + (long long)e * expert_bytes + (long long)row * row_bytes;
+  const uint8_t* w2 = GATE_UP ? vx2 + (long long)e * expert_bytes + (long long)row * row_bytes : w;
+
+  float acc[NC], acc2[NC];
+  for (int j = 0; j < NC; ++j) acc[j] = acc2[j] = 0.0f;
+  for (int kbx = lane / (qi / vdr); kbx < kblocks; kbx += per_iter) {
+    const int kby = kbx * (qk / QK8_1);
+    const int kqs = vdr * (lane % (qi / vdr));
+    for (int j = 0; j < NC; ++j) {
+      acc[j] += tr::dot(w, ycol[j] + kby, kbx, kqs);
+      if (GATE_UP) acc2[j] += tr::dot(w2, ycol[j] + kby, kbx, kqs);
+    }
+  }
+  for (int j = 0; j < NC; ++j) {
+    acc[j] = gq_wave_sum(acc[j]);
+    if (GATE_UP) acc2[j] = gq_wave_sum(acc2[j]);
+  }
+  if (lane == 0 && row_ok) {
+    for (int j = 0; j < NC; ++j) {
+      if (j >= n) break;
+      dst[(long long)pair[j] * nrows + row] = GATE_UP ? gq_silu(acc[j]) * acc2[j] : acc[j];
+    }
+  }
+}
+
+#define GQ_MOE(T, NC)                                                                           \
+  extern "C" __global__ void gq_moe_gate_up_##T##_##NC(                                         \
+      const uint8_t* __restrict__ vx, const uint8_t* __restrict__ vx2, long long expert_bytes,  \
+      long long row_bytes, const block_q8_1* __restrict__ vy, long long y_stride,                \
+      int per_token, const int* __restrict__ chunks, const int* __restrict__ nchunks,            \
+      const int* __restrict__ sorted, float* __restrict__ dst, int nrows, int kblocks) {         \
+    gq_moe_mv<T, NC, 1>(vx, vx2, expert_bytes, row_bytes, vy, y_stride, per_token, chunks,      \
+                        nchunks, sorted, dst, nrows, kblocks);                                  \
+  }                                                                                             \
+  extern "C" __global__ void gq_moe_down_##T##_##NC(                                            \
+      const uint8_t* __restrict__ vx, const uint8_t* __restrict__ vx2, long long expert_bytes,  \
+      long long row_bytes, const block_q8_1* __restrict__ vy, long long y_stride,                \
+      int per_token, const int* __restrict__ chunks, const int* __restrict__ nchunks,            \
+      const int* __restrict__ sorted, float* __restrict__ dst, int nrows, int kblocks) {         \
+    gq_moe_mv<T, NC, 0>(vx, vx2, expert_bytes, row_bytes, vy, y_stride, per_token, chunks,      \
+                        nchunks, sorted, dst, nrows, kblocks);                                  \
+  }
+
+// `out[t] = sum_k weights[t][k] * expert[t * k_ + k] + sigmoid(gate[t]) *
+// shared[t]`, `n` wide. `shared` may be null (no shared expert); `gate`
+// may be null (an ungated shared expert).
+extern "C" __global__ void gq_moe_combine(const float* __restrict__ expert,
+                                          const float* __restrict__ weights,
+                                          const float* __restrict__ shared,
+                                          const float* __restrict__ gate, float* __restrict__ out,
+                                          int T, int n, int k) {
+  const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= (long long)T * n) return;
+  const int t = (int)(i / n), col = (int)(i % n);
+  float acc = 0.0f;
+  for (int s = 0; s < k; ++s) acc += weights[t * k + s] * expert[((long long)t * k + s) * n + col];
+  if (shared) {
+    const float g = gate ? gq_sigmoid(gate[t]) : 1.0f;
+    acc += shared[(long long)t * n + col] * g;
+  }
+  out[i] = acc;
+}
+
+// ---- float weights ----------------------------------------------------------
+
+// `dst[c][r] (+)= sum_k W[r][k] x[c][k]` for an F32 (FT 0), F16 (1) or BF16
+// (2) weight of `nrows` rows of `K`, with fp32 activations `[ncols][ldx]`.
+// A wave a row, four rows a block, `NC` columns of group `blockIdx.y`.
+template <int FT>
+__device__ __forceinline__ float gq_wf(const void* w, long long i) {
+  if (FT == 0) return ((const float*)w)[i];
+  if (FT == 1) return (float)((const half*)w)[i];
+  const unsigned int b = ((const uint16_t*)w)[i];
+  return __uint_as_float(b << 16);
+}
+
+template <int FT, int NC>
+__device__ __forceinline__ void gq_fmv(const void* __restrict__ w, const float* __restrict__ x,
+                                       long long ldx, int ncols, float* __restrict__ dst,
+                                       long long dst_stride, int nrows, int K, int add) {
+  const int lane = threadIdx.x & 31;
+  const int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+  if (row >= nrows) return;
+  const int c0 = blockIdx.y * NC;
+  const float* xc[NC];
+  for (int j = 0; j < NC; ++j) xc[j] = x + (long long)((c0 + j < ncols) ? c0 + j : 0) * ldx;
+  const long long base = (long long)row * K;
+  float acc[NC];
+  for (int j = 0; j < NC; ++j) acc[j] = 0.0f;
+  for (int k = lane; k < K; k += 32) {
+    const float wv = gq_wf<FT>(w, base + k);
+    for (int j = 0; j < NC; ++j) acc[j] = fmaf(wv, xc[j][k], acc[j]);
+  }
+  for (int j = 0; j < NC; ++j) acc[j] = gq_wave_sum(acc[j]);
+  if (lane == 0) {
+    for (int j = 0; j < NC; ++j) {
+      if (c0 + j >= ncols) break;
+      float* o = dst + (long long)(c0 + j) * dst_stride + row;
+      *o = add ? *o + acc[j] : acc[j];
+    }
+  }
+}
+
+#define GQ_FLOAT(NAME, FT, NC)                                                                \
+  extern "C" __global__ void gq_fmv_##NAME##_##NC(                                            \
+      const void* __restrict__ w, const float* __restrict__ x, long long ldx, int ncols,      \
+      float* __restrict__ dst, long long dst_stride, int nrows, int K, int add) {             \
+    gq_fmv<FT, NC>(w, x, ldx, ncols, dst, dst_stride, nrows, K, add);                         \
+  }
+
+GQ_FLOAT(f32, 0, 1)
+GQ_FLOAT(f32, 0, 8)
+GQ_FLOAT(f16, 1, 1)
+GQ_FLOAT(f16, 1, 8)
+GQ_FLOAT(bf16, 2, 1)
+GQ_FLOAT(bf16, 2, 8)
+
+// ---- gated attention --------------------------------------------------------
+
+// One position's query heads normalized and rotated, and its key and value
+// heads normalized, rotated and written to the cache at `slot0 + t`.
+//
+// `qfull` is `[T][QH][2 * D]`: each head's query and then its output gate
+// (`attn_q`'s layout); the query half is RMS-normalized with `qn`, rotated,
+// and written to `q` `[T][QH][D]`. `kraw`, `vraw` are `[T][KVH][D]`; the
+// key is normalized with `kn` and rotated. Rotation is NeoX over the first
+// `rope_dim` dimensions, pair `(j, j + rope_dim / 2)` at frequency
+// `theta^(-2j / rope_dim)` and the position `pos0 + t` — the text case of
+// `llmcuda_kernels::mrope::apply_imrope`. One block a (position, head),
+// `D` threads; `D` is at most 1,024.
+extern "C" __global__ void gq_qk_prep(const float* __restrict__ qfull,
+                                      const float* __restrict__ kraw,
+                                      const float* __restrict__ vraw, const float* __restrict__ qn,
+                                      const float* __restrict__ kn, float* __restrict__ q,
+                                      half* __restrict__ kcache, half* __restrict__ vcache, int QH,
+                                      int KVH, int D, int rope_dim, float theta, float eps,
+                                      int pos0, int slot0) {
+  __shared__ float red[32];
+  __shared__ float vals[1024];
+  const int t = blockIdx.x, h = blockIdx.y, j = threadIdx.x;
+  const bool is_q = h < QH;
+  const int kvh = h - QH;
+  if (h >= QH + KVH) return;
+  const float x = is_q ? qfull[((long long)t * QH + h) * 2 * D + j]
+                       : kraw[((long long)t * KVH + kvh) * D + j];
+  // RMS over the head.
+  float s = gq_wave_sum(x * x);
+  if ((j & 31) == 0) red[j >> 5] = s;
+  __syncthreads();
+  if (j < 32) {
+    float v = j < (D >> 5) ? red[j] : 0.0f;
+    v = gq_wave_sum(v);
+    if (j == 0) red[0] = v;
+  }
+  __syncthreads();
+  const float scale = 1.0f / sqrtf(red[0] / (float)D + eps);
+  float y = x * scale * (is_q ? qn[j] : kn[j]);
+  vals[j] = y;
+  __syncthreads();
+  const int half_rd = rope_dim / 2;
+  if (j < rope_dim) {
+    const int jj = j < half_rd ? j : j - half_rd;
+    const float freq = powf(theta, -2.0f * (float)jj / (float)rope_dim);
+    const float ang = (float)(pos0 + t) * freq;
+    const float cs = cosf(ang), sn = sinf(ang);
+    const float x0 = vals[jj], x1 = vals[jj + half_rd];
+    y = j < half_rd ? x0 * cs - x1 * sn : x0 * sn + x1 * cs;
+  }
+  if (is_q) {
+    q[((long long)t * QH + h) * D + j] = y;
+  } else {
+    const long long at = ((long long)(slot0 + t) * KVH + kvh) * D + j;
+    kcache[at] = (half)y;
+    vcache[at] = (half)vraw[((long long)t * KVH + kvh) * D + j];
+  }
+}
+
+// Row `i` of what the query at position `p` reads. Dense, or sparse with
+// no more complete blocks visible than it keeps: `i` itself. Sparse: the
+// `keep` chosen blocks of `block` rows, in the indexer's order, then the
+// open block's rows — `llmcuda_kernels::qwen4::sparse_selection`.
+__device__ __forceinline__ int gq_attn_row(const int* blocks, int keep, int block, int p, int i,
+                                           bool dense) {
+  if (dense) return i;
+  if (i < keep * block) return blocks[i / block] * block + (i % block);
+  return ((p + 1) / block) * block + (i - keep * block);
+}
+
+// Partial attention of one query position, one KV head's `G` query heads
+// (`G = blockDim.x / 32`, a wave a head) over split `blockIdx.z` of the
+// rows it reads. Writes the split's unnormalized output and its running
+// max and sum; `gq_attn_merge` combines the splits.
+//
+// `q` `[T][QH][D]`; the caches `[slots][KVH][D]` binary16. Position `t` of
+// the pass is at `pos0 + t`, and so is its cache row. With `sparse`,
+// `blocks` is `[T][keep]`, and a query with more than `keep` complete
+// blocks behind it reads `keep * block` rows of its chosen blocks and its
+// open block; any other query reads every row up to its own. `D` is 32
+// times `DL`.
+template <int DL>
+__device__ __forceinline__ void gq_attn_part(const float* __restrict__ q,
+                                             const half* __restrict__ kc,
+                                             const half* __restrict__ vc,
+                                             const int* __restrict__ blocks, int sparse, int keep,
+                                             int block, float* __restrict__ part_o,
+                                             float* __restrict__ part_ml, int QH, int KVH,
+                                             int pos0, int splits, float scale) {
+  constexpr int D = 32 * DL;
+  const int t = blockIdx.x, g = blockIdx.y, s = blockIdx.z;
+  const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+  const int G = QH / KVH;
+  const int h = g * G + wave;
+  const int p = pos0 + t;
+  const bool dense = !sparse || (p + 1) / block <= keep;
+  const int nrows = dense ? p + 1 : keep * block + (p + 1) % block;
+  const int per = (nrows + splits - 1) / splits;
+  const int r0 = s * per, r1 = min(nrows, r0 + per);
+  float qv[DL];
+  const float* qh = q + ((long long)t * QH + h) * D + lane * DL;
+  for (int i = 0; i < DL; ++i) qv[i] = qh[i] * scale;
+  const int* bl = sparse ? blocks + (long long)t * keep : blocks;
+  float m = -GQ_INF, l = 0.0f, acc[DL];
+  for (int i = 0; i < DL; ++i) acc[i] = 0.0f;
+  for (int r = r0; r < r1; ++r) {
+    const int row = gq_attn_row(bl, keep, block, p, r, dense);
+    const half* kr = kc + ((long long)row * KVH + g) * D + lane * DL;
+    float dot = 0.0f;
+    for (int i = 0; i < DL; ++i) dot = fmaf(qv[i], (float)kr[i], dot);
+    dot = gq_wave_sum(dot);
+    const float mn = fmaxf(m, dot);
+    const float a = expf(m - mn), b = expf(dot - mn);
+    const half* vr = vc + ((long long)row * KVH + g) * D + lane * DL;
+    for (int i = 0; i < DL; ++i) acc[i] = acc[i] * a + b * (float)vr[i];
+    l = l * a + b;
+    m = mn;
+  }
+  const long long at = ((long long)t * QH + h) * splits + s;
+  for (int i = 0; i < DL; ++i) part_o[at * D + lane * DL + i] = acc[i];
+  if (lane == 0) {
+    part_ml[2 * at] = m;
+    part_ml[2 * at + 1] = l;
+  }
+}
+
+extern "C" __global__ void gq_attn_part_256(const float* __restrict__ q,
+                                            const half* __restrict__ kc,
+                                            const half* __restrict__ vc,
+                                            const int* __restrict__ blocks, int sparse, int keep,
+                                            int block, float* __restrict__ part_o,
+                                            float* __restrict__ part_ml, int QH, int KVH,
+                                            int pos0, int splits, float scale) {
+  gq_attn_part<8>(q, kc, vc, blocks, sparse, keep, block, part_o, part_ml, QH, KVH, pos0, splits,
+                  scale);
+}
+
+// Merge the splits of one (position, head) and apply the output gate:
+// `out[t][h][d] = (sum_s e^(m_s - M) o_s[d]) / (sum_s e^(m_s - M) l_s) *
+// sigmoid(gate[t][h][d])`, the gate being the second half of `qfull`'s
+// head. One block a (position, head), `D` threads.
+extern "C" __global__ void gq_attn_merge(const float* __restrict__ part_o,
+                                         const float* __restrict__ part_ml,
+                                         const float* __restrict__ qfull, float* __restrict__ out,
+                                         int QH, int D, int splits) {
+  const int t = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
+  const long long base = ((long long)t * QH + h) * splits;
+  float M = -GQ_INF;
+  for (int s = 0; s < splits; ++s) M = fmaxf(M, part_ml[2 * (base + s)]);
+  float num = 0.0f, den = 0.0f;
+  for (int s = 0; s < splits; ++s) {
+    const float ms = part_ml[2 * (base + s)];
+    if (ms == -GQ_INF) continue;
+    const float f = expf(ms - M);
+    num += f * part_o[(base + s) * D + d];
+    den += f * part_ml[2 * (base + s) + 1];
+  }
+  const float gate = qfull[((long long)t * QH + h) * 2 * D + D + d];
+  out[((long long)t * QH + h) * D + d] = (num / den) * gq_sigmoid(gate);
+}

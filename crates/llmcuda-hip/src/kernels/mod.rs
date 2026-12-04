@@ -29,6 +29,11 @@
 //! which this backend has the decode half only — rotary, the cache append
 //! and flash decoding, which is every call the drafter makes. Its prefill
 //! entry points load as handles whose launch fails (`dev::kernel`).
+//!
+//! One set is this backend's alone: [`gq`], products over weights in any
+//! ggml block format as the file stores them, with llama.cpp's integer
+//! vector dots, and the routed-expert and gated-attention kernels around
+//! them. It is what `qwen4exp` runs on here.
 
 use std::sync::Arc;
 
@@ -44,6 +49,7 @@ pub mod attention;
 #[allow(rustdoc::broken_intra_doc_links)]
 #[path = "../../../llmcuda-cuda/src/kernels/dspark.rs"]
 pub mod dspark;
+pub mod gq;
 // Its documentation links to neighbours it has in the CUDA crate.
 #[allow(rustdoc::broken_intra_doc_links)]
 #[path = "../../../llmcuda-cuda/src/kernels/hgemm.rs"]

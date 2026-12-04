@@ -1270,14 +1270,16 @@ pub struct InklingPass {
     bank: Buf<f32>,
     mixed: Buf<f32>,
     messages: Buf<f32>,
-    controlled: [Buf<f32>; 3],
-    normed: [Buf<f32>; 3],
+    /// An attention input's controlled state, one at a time; later the
+    /// feed-forward input's.
+    controlled: Buf<f32>,
+    /// An attention input normalized, one at a time on its way to
+    /// `normed_h`; later the feed-forward input normalized.
+    normed: Buf<f32>,
     normed_h: [Buf<u16>; 3],
     pair_h: Buf<u16>,
     ctrl_gate: Buf<f32>,
     ctrl_gate_h: Buf<u16>,
-    gain: Buf<f32>,
-    forget: Buf<f32>,
     q: Buf<f32>,
     k_raw: Buf<f32>,
     v_raw: Buf<f32>,
@@ -1295,15 +1297,12 @@ pub struct InklingPass {
     table: Option<CudaSlice<f32>>,
     attended: Buf<f32>,
     gate: Buf<f32>,
-    gate_sig: Buf<f32>,
     gated: Buf<f32>,
     gated_h: Buf<u16>,
     o_raw: Buf<f32>,
     attn_out: Buf<f32>,
     ffn_inp: Buf<f32>,
     x_mix: Buf<f32>,
-    x_ctrl: Buf<f32>,
-    x: Buf<f32>,
     logits: Buf<f32>,
     ids: Buf<i32>,
     route_weights: Buf<f32>,
@@ -1312,8 +1311,6 @@ pub struct InklingPass {
     dispatch: InkDispatch,
     /// The expert-sorted scratch, this pass's own or a wider pass's.
     moe_scratch: Arc<std::sync::Mutex<MoeScratch>>,
-    moe: Buf<f32>,
-    ffn_out: Buf<f32>,
     final_norm: Buf<f32>,
     /// `[taps][rows][n]`: what `InklingModel::keep_features` asked for.
     features: Option<Buf<f32>>,
@@ -1455,14 +1452,12 @@ impl InklingPass {
             bank: f(bank_states * rows * n)?,
             mixed: f(3 * rows * n)?,
             messages: f(4 * rows * n)?,
-            controlled: [f(rows * n)?, f(rows * n)?, f(rows * n)?],
-            normed: [f(rows * n)?, f(rows * n)?, f(rows * n)?],
+            controlled: f(rows * n)?,
+            normed: f(rows * n)?,
             normed_h: [hf(rows * n)?, hf(rows * n)?, hf(rows * n)?],
             pair_h: hf(rows * 2 * n)?,
             ctrl_gate: f(rows * k.gate_rank as usize)?,
             ctrl_gate_h: hf(rows * k.gate_rank as usize)?,
-            gain: f(rows * n)?,
-            forget: f(rows * n)?,
             q: f(rows * heads * dim)?,
             k_raw: f(rows * kv)?,
             v_raw: f(rows * kv)?,
@@ -1480,15 +1475,12 @@ impl InklingPass {
             table: None,
             attended: f(rows * heads * dim)?,
             gate: f(rows * heads * dim)?,
-            gate_sig: f(rows * heads * dim)?,
             gated: f(rows * heads * dim)?,
             gated_h: hf(rows * heads * dim)?,
             o_raw: f(rows * n)?,
             attn_out: f(rows * n)?,
             ffn_inp: f(rows * n)?,
             x_mix: f(rows * n)?,
-            x_ctrl: f(rows * n)?,
-            x: f(rows * n)?,
             logits: f(rows * experts)?,
             ids: int(rows * topk)?,
             route_weights: f(rows * topk)?,
@@ -1510,8 +1502,6 @@ impl InklingPass {
                 })),
             },
             dispatch,
-            moe: f(rows * n)?,
-            ffn_out: f(rows * n)?,
             final_norm: f(rows * n)?,
             features: match model.feature_taps.len() {
                 0 => None,
@@ -1627,7 +1617,10 @@ impl InklingPass {
     }
 
     /// `out = (1 - tanh(forget)) * cur + tanh(gain) * msg`, both gates read
-    /// from the normalized pair.
+    /// from the normalized pair. The gates are held in `o_raw` and
+    /// `attn_out`, which neither of [`Self::layer`]'s two calls has live:
+    /// one comes before the output projection, the other after `ffn_inp`
+    /// has taken the attention output in and before the experts' sum.
     fn control(
         &mut self,
         stream: &Arc<CudaStream>,
@@ -1659,7 +1652,7 @@ impl InklingPass {
             stream,
             &c.gain,
             &self.ctrl_gate_h,
-            &mut self.gain,
+            &mut self.o_raw,
             rows,
         )?;
         Self::gemm(
@@ -1667,12 +1660,12 @@ impl InklingPass {
             stream,
             &c.forget,
             &self.ctrl_gate_h,
-            &mut self.forget,
+            &mut self.attn_out,
             rows,
         )?;
         model
             .kernels
-            .ctrl_apply(stream, cur, msg, &self.gain, &self.forget, out, rows * n)?;
+            .ctrl_apply(stream, cur, msg, &self.o_raw, &self.attn_out, out, rows * n)?;
         Ok(())
     }
 
@@ -1761,15 +1754,15 @@ impl InklingPass {
             let norm = &layer.norms[j.min(layer.norms.len() - 1)];
             if let Some(lp) = looped {
                 let msg = unsafe { subslice(stream, &self.messages, j * plane, plane) };
-                let mut out = Buf::take_out(stream, &mut self.controlled[j]);
+                let mut out = Buf::take_out(stream, &mut self.controlled);
                 let r = self.control(stream, &lp.ctrl[j], &source, &msg, &mut out);
-                self.controlled[j] = out;
+                self.controlled = out;
                 r?;
                 model.ops.rms_norm(
                     stream,
-                    &self.controlled[j],
+                    &self.controlled,
                     norm,
-                    &mut self.normed[j],
+                    &mut self.normed,
                     rows,
                     n,
                     eps,
@@ -1777,11 +1770,11 @@ impl InklingPass {
             } else {
                 model
                     .ops
-                    .rms_norm(stream, &source, norm, &mut self.normed[j], rows, n, eps)?;
+                    .rms_norm(stream, &source, norm, &mut self.normed, rows, n, eps)?;
             }
             model
                 .hg
-                .to_half(stream, &self.normed[j], &mut self.normed_h[j], plane)?;
+                .to_half(stream, &self.normed, &mut self.normed_h[j], plane)?;
         }
         self.mark(stream, "attn inputs (mix, control, norm)")?;
         let (iq, ik, iv) = (0, 1.min(distinct - 1), 2.min(distinct - 1));
@@ -2058,7 +2051,9 @@ impl InklingPass {
             stream,
             &self.attended,
             &self.gate,
-            &mut self.gate_sig,
+            // The sigmoid, which nothing reads after: into the queries,
+            // which attention has read.
+            &mut self.q,
             &mut self.gated,
             rows,
             heads * dim,
@@ -2110,7 +2105,11 @@ impl InklingPass {
         }
 
         self.mark(stream, "gate, output projection, conv")?;
-        // Feed-forward: mix, control, norm, route, experts, convolve.
+        // Feed-forward: mix, control, norm, route, experts, convolve. Its
+        // states reuse the attention half's, dead by now: the controlled
+        // and normalized inputs theirs, the experts' sum the output
+        // projection's and the convolved output the attention output's,
+        // which `ffn_inp` has taken in.
         {
             let mut top = unsafe { subslice(stream, &self.blocks, *blocks_live * plane, plane) };
             Cuda::copy_all(stream, &self.ffn_inp, &mut *top)?;
@@ -2128,16 +2127,16 @@ impl InklingPass {
         if let Some(lp) = looped {
             let msg = unsafe { subslice(stream, &self.messages, 3 * plane, plane) };
             let mix = Buf::take_out(stream, &mut self.x_mix);
-            let mut out = Buf::take_out(stream, &mut self.x_ctrl);
+            let mut out = Buf::take_out(stream, &mut self.controlled);
             let r = self.control(stream, &lp.ctrl[3], &mix, &msg, &mut out);
             self.x_mix = mix;
-            self.x_ctrl = out;
+            self.controlled = out;
             r?;
             model.ops.rms_norm(
                 stream,
-                &self.x_ctrl,
+                &self.controlled,
                 &layer.ffn_norm,
-                &mut self.x,
+                &mut self.normed,
                 rows,
                 n,
                 eps,
@@ -2147,7 +2146,7 @@ impl InklingPass {
                 stream,
                 &self.x_mix,
                 &layer.ffn_norm,
-                &mut self.x,
+                &mut self.normed,
                 rows,
                 n,
                 eps,
@@ -2163,7 +2162,7 @@ impl InklingPass {
         model.kernels.linear(
             stream,
             &layer.router,
-            &self.x,
+            &self.normed,
             &mut self.logits,
             experts,
             n,
@@ -2197,7 +2196,7 @@ impl InklingPass {
         } = &mut *scratch;
         model
             .kernels
-            .gather_half(stream, &self.x, &mut self.dispatch, xs, n)?;
+            .gather_half(stream, &self.normed, &mut self.dispatch, xs, n)?;
         self.mark(stream, "dispatch, gather")?;
         Self::gemm_experts(
             &model,
@@ -2233,14 +2232,14 @@ impl InklingPass {
             outputs,
             &self.route_weights,
             &self.dispatch,
-            &mut self.moe,
+            &mut self.o_raw,
             n,
         )?;
         let mut row0 = 0;
         for seg in segments.iter_mut() {
             let r = seg.rows;
-            let x = unsafe { rows_of(stream, &self.moe, row0, r, n) };
-            let mut o = unsafe { rows_of(stream, &self.ffn_out, row0, r, n) };
+            let x = unsafe { rows_of(stream, &self.o_raw, row0, r, n) };
+            let mut o = unsafe { rows_of(stream, &self.attn_out, row0, r, n) };
             model.kernels.conv(
                 stream,
                 &x,
@@ -2256,7 +2255,7 @@ impl InklingPass {
         }
         model
             .ops
-            .add(stream, &self.ffn_inp, &self.ffn_out, &mut self.h, plane)?;
+            .add(stream, &self.ffn_inp, &self.attn_out, &mut self.h, plane)?;
         self.mark(stream, "combine, conv, residual")?;
         Ok(())
     }

@@ -52,10 +52,19 @@ impl Backing {
     /// Take a mapping's pages out of this process's resident set. See
     /// [`GgufFile::release_resident`].
     fn release_resident(&self) {
+        if let Self::Mmap(m) = self {
+            self.release_range(0, m.len());
+        }
+    }
+
+    /// Take the pages of `len` bytes from `offset` (inside the mapping) out
+    /// of the resident set: every page the range touches, so a neighbour's
+    /// bytes on a shared page fault back in if read.
+    fn release_range(&self, offset: usize, len: usize) {
         let Self::Mmap(m) = self else {
             return;
         };
-        if m.is_empty() {
+        if len == 0 {
             return;
         }
         #[cfg(windows)]
@@ -63,17 +72,20 @@ impl Backing {
             unsafe extern "system" {
                 fn VirtualUnlock(address: *const core::ffi::c_void, size: usize) -> i32;
             }
-            // SAFETY: the range is this live mapping. On pages that are not
-            // locked the call only removes them from the working set, and
-            // fails with ERROR_NOT_LOCKED, which is expected and ignored.
-            unsafe { VirtualUnlock(m.as_ptr().cast(), m.len()) };
+            // SAFETY: the range is inside this live mapping. On pages that
+            // are not locked the call only removes them from the working
+            // set, and fails with ERROR_NOT_LOCKED, which is expected and
+            // ignored.
+            unsafe { VirtualUnlock(m.as_ptr().add(offset).cast(), len) };
         }
         #[cfg(unix)]
         {
             // SAFETY: a read-only file mapping: MADV_DONTNEED drops the
             // resident pages, and a later read faults them back in from the
             // file, unchanged.
-            let _ = unsafe { m.unchecked_advise(memmap2::UncheckedAdvice::DontNeed) };
+            let _ = unsafe {
+                m.unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, offset, len)
+            };
         }
     }
 
@@ -179,6 +191,22 @@ impl GgufFile {
     pub fn release_resident(&self) {
         for backing in &self.shards {
             backing.release_resident();
+        }
+    }
+
+    /// [`Self::release_resident`] for one range of the file's bytes, such as
+    /// a tensor a loader has just copied elsewhere: released as the load
+    /// goes, the file's pages never pile up in the working set, where on a
+    /// host with less memory than the file and the copies together they
+    /// push the copies themselves out to the page file. A range wholly
+    /// inside none of the file's mappings is ignored.
+    pub fn release_range(&self, range: &[u8]) {
+        if let Some((backing, offset)) = self
+            .shards
+            .iter()
+            .find_map(|b| b.offset_of(range).map(|at| (b, at)))
+        {
+            backing.release_range(offset, range.len());
         }
     }
 
@@ -1088,6 +1116,8 @@ mod tests {
         assert!(f.shards[1].offset_of(past_end).is_some());
         // Hints only: the bytes read the same after either.
         f.prefetch([row, &elsewhere[..], &[][..], f.tensor_bytes("a").unwrap()]);
+        f.release_range(row);
+        f.release_range(&elsewhere);
         f.release_resident();
         assert!(table.iter().all(|&b| b == 0xAB));
         drop(f);
@@ -1098,6 +1128,7 @@ mod tests {
         let t = memory.tensor_bytes("t").unwrap();
         assert!(memory.shards[0].offset_of(t).is_none());
         memory.prefetch([t]);
+        memory.release_range(t);
         memory.release_resident();
     }
 

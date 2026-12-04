@@ -654,3 +654,10 @@ extern "C" __global__ void gq_gdn_norm_gate(const float* __restrict__ out,
   const float z = qkvz[(long long)t * stride + z_offset + h * D + j];
   gated[at] = x * scale * norm[j] * gq_sigmoid(z);
 }
+
+// `out[i] = silu(gate[i]) * up[i]`, `n` values.
+extern "C" __global__ void gq_swiglu(const float* __restrict__ gate, const float* __restrict__ up,
+                                     float* __restrict__ out, long long n) {
+  const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) out[i] = gq_silu(gate[i]) * up[i];
+}

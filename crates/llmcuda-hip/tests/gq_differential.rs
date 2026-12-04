@@ -795,3 +795,39 @@ fn gated_deltanet_glue_matches_the_reference() {
         );
     }
 }
+
+#[test]
+fn swiglu_matches_the_reference_in_place() {
+    use llmcuda_kernels::norm::silu;
+    if !llmcuda_hip::device::driver_available() {
+        println!("SKIPPED: no HIP runtime present");
+        return;
+    }
+    let ctx = Hip::open(0).expect("device 0");
+    let stream = Hip::default_stream(&ctx);
+    let kernels = GqKernels::new(&ctx, &[], &[]).expect("compiles");
+    let mut rng = Rng(23);
+    // Not a multiple of the block, and written over its gate input, as the
+    // shared expert does.
+    let n = 3 * 512 + 77;
+    let gate: Vec<f32> = (0..n).map(|_| 6.0 * rng.uniform()).collect();
+    let up: Vec<f32> = (0..n).map(|_| rng.uniform()).collect();
+    let dg = Hip::upload(&stream, &gate).unwrap();
+    let du = Hip::upload(&stream, &up).unwrap();
+    // SAFETY: both buffers hold `n` floats; the output is the gate, read
+    // and written by the same thread.
+    unsafe {
+        kernels
+            .swiglu(
+                &stream,
+                dg.addr(&stream),
+                du.addr(&stream),
+                dg.addr(&stream),
+                n,
+            )
+            .unwrap();
+    }
+    let got = Hip::download(&stream, &dg).unwrap();
+    let want: Vec<f32> = gate.iter().zip(&up).map(|(g, u)| silu(*g) * u).collect();
+    compare("swiglu", &got, &want);
+}

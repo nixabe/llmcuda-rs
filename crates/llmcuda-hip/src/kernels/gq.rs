@@ -192,6 +192,7 @@ pub struct GqKernels {
     gdn_conv: CudaFunction,
     gdn_gates: CudaFunction,
     gdn_norm_gate: CudaFunction,
+    swiglu: CudaFunction,
     dense: HashMap<(u32, usize), CudaFunction>,
     gate_up: HashMap<(u32, usize), CudaFunction>,
     down: HashMap<(u32, usize), CudaFunction>,
@@ -249,6 +250,7 @@ impl GqKernels {
             gdn_conv: k("gq_gdn_conv")?,
             gdn_gates: k("gq_gdn_gates")?,
             gdn_norm_gate: k("gq_gdn_norm_gate")?,
+            swiglu: k("gq_swiglu")?,
             dense: HashMap::new(),
             gate_up: HashMap::new(),
             down: HashMap::new(),
@@ -933,6 +935,29 @@ impl GqKernels {
             .arg(&eps);
         // SAFETY: nine arguments in the kernel's order.
         unsafe { l.launch(grid(t, value_heads, 1, head_dim, 0)) }?;
+        Ok(())
+    }
+
+    /// `out = silu(gate) * up` over `n` values.
+    ///
+    /// # Safety
+    /// Each buffer covers `n` floats.
+    pub unsafe fn swiglu(
+        &self,
+        stream: &Arc<CudaStream>,
+        gate: DeviceAddress,
+        up: DeviceAddress,
+        out: DeviceAddress,
+        n: usize,
+    ) -> Result<(), GqError> {
+        if n == 0 {
+            return Ok(());
+        }
+        let n64 = n as i64;
+        let mut l = Cuda::launch(stream, &self.swiglu);
+        l.arg(&gate).arg(&up).arg(&out).arg(&n64);
+        // SAFETY: four arguments in the kernel's order.
+        unsafe { l.launch(grid(n.div_ceil(256), 1, 1, 256, 0)) }?;
         Ok(())
     }
 }

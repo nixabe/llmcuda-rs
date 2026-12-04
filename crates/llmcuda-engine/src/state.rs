@@ -518,7 +518,8 @@ impl SnapshotLayout {
         #[cfg(not(feature = "qwen"))]
         assert!(
             config.qwen4.is_some(),
-            "this build of the engine serves inkling2_loop and qwen4exp only:              no snapshot layout for `{}`",
+            "this build of the engine serves inkling2_loop and qwen4exp only: \
+             no snapshot layout for `{}`",
             config.architecture
         );
         {

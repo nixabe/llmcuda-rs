@@ -861,19 +861,10 @@ fn main() -> std::process::ExitCode {
     if let Some(q4) = model.qwen4.as_mut() {
         // What its runtime does not do is refused here, by flag, rather
         // than at the first request.
-        let per_slot = args.total_context / args.slots_per_worker.max(1);
-        let dense_limit = q4.sparse_budget + q4.sparse_block - 1;
         let refusal = if !matches!(args.spec_type, SpecType::None) {
             Some("speculative decoding is not implemented for it; use --spec-type none".to_owned())
         } else if args.mmproj.is_some() {
             Some("images are not implemented for it; drop --mmproj".to_owned())
-        } else if per_slot > dense_limit {
-            Some(format!(
-                "a sequence is limited to {dense_limit} positions: past that an attention                  layer reads only the blocks its indexer selects, which is not implemented.                  -c {} -s {} asks for {per_slot} a slot; use -c {} or less",
-                args.total_context,
-                args.slots_per_worker,
-                dense_limit * args.slots_per_worker.max(1)
-            ))
         } else {
             None
         };
@@ -1235,6 +1226,22 @@ fn main() -> std::process::ExitCode {
         );
     } else if model.qwen4.is_some() {
         info!("\nengram           n-gram table held on the device");
+    }
+    if let Some(q4) = model.qwen4 {
+        // The sparse-attention indexer: a key a block and attention layer
+        // for every position served, and a score a block for each row of
+        // the prefill passes (512 rows and the narrower ones, about twice
+        // that) at the deepest slot.
+        let blocks = u64::from(args.total_context / q4.sparse_block.max(1));
+        let per_slot = blocks / u64::from(args.slots_per_worker.max(1));
+        let keys =
+            blocks * u64::from(model.num_attention_layers()) * u64::from(q4.indexer_head_dim) * 4;
+        let scores = per_slot * 1024 * 4;
+        vram.compute_buffer_bytes += keys + scores;
+        info!(
+            "indexer          {:.2} GiB of block keys and score scratch",
+            size::gib(keys + scores)
+        );
     }
     let usable = devices[0].total_memory;
     let headroom = vram.headroom_bytes(usable);

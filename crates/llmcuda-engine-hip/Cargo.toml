@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "llmcuda-engine's source built against the HIP backend: the inkling2_loop engine on AMD GPUs"
+description = "llmcuda-engine's source built against the HIP backend: the inkling2_loop and qwen4exp engines on AMD GPUs"
 
 # This package has no source of its own. It is `llmcuda-engine`'s, compiled a
 # second time with the HIP crate linked under the name the source calls its
@@ -22,12 +22,14 @@ path = "../llmcuda-engine/src/lib.rs"
 doc = false
 
 [features]
-default = ["device", "inkling-vision"]
+default = ["device", "inkling-vision", "qwen4-hip"]
 # The inkling2_loop engine and the orchestration around a device runtime: the
 # part of the source that needs nothing but the kernel sets this backend has.
 device = []
 # inkling2_loop's image input: the vision tower, on the vision kernel set.
 inkling-vision = ["device"]
+# qwen4exp, on this backend's ggml-format products (`src/qwen4_hip`).
+qwen4-hip = ["device"]
 # Named by the source and never on here: the Qwen-family engine needs
 # kernel sets the HIP backend does not have, and the rest select
 # dependencies this package does not link.
@@ -76,3 +78,4 @@ doc = false
 name = "bench_inkling_dg"
 path = "bin/bench_inkling_dg.rs"
 doc = false
+

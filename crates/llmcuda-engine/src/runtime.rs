@@ -712,7 +712,8 @@ pub struct DeviceRuntimeHandle {
 
 impl DeviceRuntimeHandle {
     /// [`Self::spawn`] in a build without the Qwen-family runtime: it serves
-    /// `inkling2_loop`, and refuses any other model.
+    /// `inkling2_loop`, and `qwen4exp` where the HIP build carries it, and
+    /// refuses any other model.
     #[cfg(not(feature = "qwen"))]
     pub fn spawn(
         device_ordinal: usize,
@@ -723,8 +724,17 @@ impl DeviceRuntimeHandle {
         if config.inkling.is_some() {
             return Self::spawn_inkling(device_ordinal, model_path, config, runtime);
         }
+        #[cfg(feature = "qwen4-hip")]
+        if config.qwen4.is_some() {
+            return Self::spawn_qwen4(device_ordinal, model_path, config, runtime);
+        }
         Err(RuntimeError::Schema(format!(
-            "this build of the engine serves inkling2_loop only, and the model is `{}`",
+            "this build of the engine serves inkling2_loop{} only, and the model is `{}`",
+            if cfg!(feature = "qwen4-hip") {
+                " and qwen4exp"
+            } else {
+                ""
+            },
             config.architecture
         )))
     }
@@ -889,7 +899,7 @@ impl DeviceRuntimeHandle {
     /// over [`crate::qwen4::serve::Qwen4Runtime`]. That runtime keeps no
     /// snapshots, so a resume, a decision and a snapshot request are
     /// answered with an error rather than run.
-    #[cfg(feature = "qwen")]
+    #[cfg(any(feature = "qwen", feature = "qwen4-hip"))]
     fn spawn_qwen4(
         device_ordinal: usize,
         model_path: PathBuf,

@@ -1,0 +1,225 @@
+//! `qwen4exp` on the HIP backend against the CPU reference, on the real
+//! weights.
+//!
+//! The forward (`llmcuda-engine/src/qwen4_hip`) runs a prompt as one prefill
+//! pass and then a few single-position steps; `llmcuda_kernels::qwen4` runs
+//! the same tokens from position zero in one piece. The last position's
+//! logits are compared at each point, so the prefill products, the chunked
+//! Gated DeltaNet scan, the decode step, the carried convolution, cache and
+//! n-gram state are all on the path.
+//!
+//! Needs the model (`LLMCUDA_QWEN4_MODEL`, the first shard) and a HIP
+//! device; skips without either. The prompt is short, so every attention
+//! layer reads every earlier position: the indexer's block selection is not
+//! exercised here (`llmcuda-hip`'s `gq_differential` holds the sparse
+//! attention kernel to its reference).
+//!
+//! ## What agreement means here
+//!
+//! The device products contract int8-quantized activations, as llama.cpp's
+//! do; the reference keeps them fp32. On UD-IQ2_S every operator agrees to
+//! 0.9999 at layer 0 (`every_layer_tracks_the_reference`), and the
+//! separation then grows smoothly, mostly through the routed experts'
+//! outputs, where a near-tie for the eighth expert goes the other way:
+//! the residual is at 0.995 by layer 40, and a position's logits land
+//! anywhere from 0.983 to 0.999 (measured over positions 8-12), the argmax
+//! the same at every one. A wrong operator shows as a step at its layer.
+//!
+//! The steps are also held to a pass over the same positions at once,
+//! which shares their arithmetic: measured 0.9983 at worst, the difference
+//! being the decode step's and the chunked scan's summation orders, and
+//! the experts those flip.
+
+#[allow(dead_code)]
+#[path = "../../llmcuda-engine/tests/qwen4_common/mod.rs"]
+mod qwen4_common;
+
+use std::sync::Arc;
+
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Hip;
+use llmcuda_engine_hip::qwen4::{EngramPlacement, Qwen4Model, Qwen4Pass};
+use llmcuda_kernels::compare::compare;
+use llmcuda_kernels::qwen4;
+
+const LOGIT_COSINE: f32 = 0.98;
+/// Floor on the residual after every layer, free-running: the CUDA
+/// reference test's floor for the reference against llama.cpp.
+const FREE_RUNNING_COSINE: f32 = 0.99;
+const LOGIT_MAX_ABS: f32 = 2.5;
+/// Floor on the steps' logits against one pass over the same positions.
+const CARRIED_COSINE: f32 = 0.997;
+
+fn argmax(x: &[f32]) -> usize {
+    x.iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map(|(i, _)| i)
+        .expect("non-empty")
+}
+
+#[test]
+fn prefill_then_steps_match_the_reference() {
+    let Some(file) = qwen4_common::model() else {
+        return;
+    };
+    let Ok(ctx) = Hip::open(0) else {
+        println!("SKIPPED: no HIP device");
+        return;
+    };
+    let file = Arc::new(file);
+    let stream = Hip::default_stream(&ctx);
+    let model =
+        Qwen4Model::load(&ctx, &stream, &file, EngramPlacement::Mapped).expect("the model loads");
+
+    // Any ids would do. The last one repeats the second, so a position's
+    // n-gram rows are not all distinct.
+    let tokens: Vec<u32> = vec![
+        760, 3974, 13477, 38063, 34088, 916, 279, 15678, 5562, 13, 576, 3974,
+    ];
+    let prefill = 8;
+
+    let h = qwen4_common::hparams(&file);
+    let w = qwen4_common::FileWeights::new(&file);
+
+    let mut prefill_pass = Qwen4Pass::new(&ctx, &stream, &model, prefill).expect("a pass");
+    let mut step = Qwen4Pass::new(&ctx, &stream, &model, 1).expect("a step");
+    let mut state = prefill_pass
+        .new_state(&stream, &model, 64)
+        .expect("a sequence");
+    let vocab = h.config.vocab_size as usize;
+    let mut got = vec![0.0f32; vocab];
+
+    for end in prefill..=tokens.len() {
+        if end == prefill {
+            prefill_pass
+                .run(&stream, &model, &mut state, &tokens[..prefill])
+                .expect("the prefill runs");
+            Hip::copy_to_host(&stream, prefill_pass.logits(), 0, &mut got).expect("read back");
+        } else {
+            step.run(&stream, &model, &mut state, &tokens[end - 1..end])
+                .expect("the step runs");
+            Hip::copy_to_host(&stream, step.logits(), 0, &mut got).expect("read back");
+        }
+        Hip::synchronize(&stream).expect("the device finishes");
+
+        // The same positions as one fresh pass: the device's own arithmetic,
+        // so what differs from the steps is only the state they carried.
+        let mut whole = Qwen4Pass::new(&ctx, &stream, &model, end).expect("a pass");
+        let mut fresh = whole.new_state(&stream, &model, 64).expect("a sequence");
+        whole
+            .run(&stream, &model, &mut fresh, &tokens[..end])
+            .expect("the pass runs");
+        let mut one = vec![0.0f32; vocab];
+        Hip::copy_to_host(&stream, whole.logits(), 0, &mut one).expect("read back");
+        Hip::synchronize(&stream).expect("the device finishes");
+        let carried = compare(&got, &one);
+
+        let hidden = qwen4::hidden_states(&h, &w, &tokens[..end], &mut |_, _, _| {});
+        let n = h.config.hidden_size as usize;
+        let want = qwen4::logits(&h, &w, &hidden[(end - 1) * n..][..n]);
+        let c = compare(&got, &want);
+        let c_one = compare(&one, &want);
+        println!(
+            "{end:>2} positions ({}): against the reference cosine {:.5}, max-abs {:.3},              argmax {} / {}; one pass against the reference {:.5};              against one pass cosine {:.6}, max-abs {:.4}",
+            if end == prefill { "prefill" } else { "step" },
+            c.cosine_similarity,
+            c.max_abs_error,
+            argmax(&got),
+            argmax(&want),
+            c_one.cosine_similarity,
+            carried.cosine_similarity,
+            carried.max_abs_error,
+        );
+        assert!(
+            c.cosine_similarity >= LOGIT_COSINE && c.max_abs_error <= LOGIT_MAX_ABS,
+            "{end} positions: {c:?}"
+        );
+        assert_eq!(argmax(&got), argmax(&want), "{end} positions: the argmax");
+        assert!(
+            carried.cosine_similarity >= CARRIED_COSINE,
+            "{end} positions against one pass: {carried:?}"
+        );
+    }
+}
+
+/// The residual after every layer, against the reference's, for one pass:
+/// where a wrong operator would show as a step at its layer, rounding
+/// separates the two smoothly.
+#[test]
+fn every_layer_tracks_the_reference() {
+    let Some(file) = qwen4_common::model() else {
+        return;
+    };
+    let Ok(ctx) = Hip::open(0) else {
+        println!("SKIPPED: no HIP device");
+        return;
+    };
+    let file = Arc::new(file);
+    let stream = Hip::default_stream(&ctx);
+    let model =
+        Qwen4Model::load(&ctx, &stream, &file, EngramPlacement::Mapped).expect("the model loads");
+    let tokens: Vec<u32> = vec![
+        760, 3974, 13477, 38063, 34088, 916, 279, 15678, 5562, 13, 576,
+    ];
+    let t = tokens.len();
+
+    let h = qwen4_common::hparams(&file);
+    let w = qwen4_common::FileWeights::new(&file);
+    let mut want: Vec<(String, usize, Vec<f32>)> = Vec::new();
+    qwen4::hidden_states(&h, &w, &tokens, &mut |name, layer, values| {
+        want.push((name.to_owned(), layer, values.to_vec()));
+    });
+
+    let mut got: Vec<(String, usize, Vec<f32>)> = Vec::new();
+    let mut pass = Qwen4Pass::new(&ctx, &stream, &model, t).expect("a pass");
+    let mut state = pass.new_state(&stream, &model, 64).expect("a sequence");
+    pass.run_with_waypoints(
+        &stream,
+        &model,
+        &mut state,
+        &tokens,
+        &mut |name, layer, buf| {
+            let mut host = vec![0.0f32; Hip::buffer_len(buf)];
+            Hip::copy_to_host(&stream, buf, 0, &mut host).expect("read back");
+            Hip::synchronize(&stream).expect("the device finishes");
+            got.push((name.to_owned(), layer, host));
+        },
+    )
+    .expect("the pass runs");
+
+    let mut worst = f32::INFINITY;
+    for (name, layer, values) in &got {
+        // The reference taps a node once a layer per occurrence; match the
+        // first not yet taken.
+        let Some(at) = want.iter().position(|(n, l, _)| n == name && l == layer) else {
+            continue;
+        };
+        let (_, _, reference) = want.remove(at);
+        let c = compare(&values[..reference.len()], &reference);
+        let width = reference.len() / t;
+        let last = compare(
+            &values[(t - 1) * width..][..width],
+            &reference[(t - 1) * width..],
+        );
+        println!(
+            "{name:<16} {:>3}: cosine {:.5} (last position {:.5}), max-abs {:.4}",
+            if *layer == usize::MAX {
+                "-".to_owned()
+            } else {
+                layer.to_string()
+            },
+            c.cosine_similarity,
+            last.cosine_similarity,
+            c.max_abs_error
+        );
+        if name == "l_last" {
+            worst = worst.min(c.cosine_similarity);
+        }
+    }
+    println!("worst residual cosine {worst:.5}");
+    assert!(
+        worst >= FREE_RUNNING_COSINE,
+        "worst residual cosine {worst}"
+    );
+}

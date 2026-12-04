@@ -513,13 +513,14 @@ impl SnapshotLayout {
             };
         }
         // The cache formats of any other model are its attention block's to
-        // say, and a build without that block serves no such model.
+        // say, and a build without that block serves only `qwen4exp`, whose
+        // HIP forward keeps binary16 caches.
         #[cfg(not(feature = "qwen"))]
-        panic!(
-            "this build of the engine serves inkling2_loop only: no snapshot layout for `{}`",
+        assert!(
+            config.qwen4.is_some(),
+            "this build of the engine serves inkling2_loop and qwen4exp only:              no snapshot layout for `{}`",
             config.architecture
         );
-        #[cfg(feature = "qwen")]
         {
             let attention_layers = (0..config.num_layers)
                 .filter(|&layer| {
@@ -528,14 +529,20 @@ impl SnapshotLayout {
                 .count();
             let gdn_layers = config.num_layers as usize - attention_layers;
             let kv_dim = config.attention.kv_heads as usize * config.attention.head_dim as usize;
-            let formats = crate::block::attention::kv_formats(config);
+            #[cfg(feature = "qwen")]
+            let (k_row, v_row) = {
+                let formats = crate::block::attention::kv_formats(config);
+                (formats.k.row_words(kv_dim), formats.v.row_words(kv_dim))
+            };
+            #[cfg(not(feature = "qwen"))]
+            let (k_row, v_row) = (kv_dim, kv_dim);
             let conv_dim = (2 * config.gdn.qk_heads as usize + config.gdn.value_heads as usize)
                 * config.gdn.head_dim as usize;
             Self {
                 attention_layers,
                 positions: retention_interval,
-                k_row: formats.k.row_words(kv_dim),
-                v_row: formats.v.row_words(kv_dim),
+                k_row,
+                v_row,
                 gdn_layers,
                 conv_elements: conv_dim * (config.gdn.conv_kernel as usize - 1),
                 recurrent_elements: config.gdn.value_heads as usize

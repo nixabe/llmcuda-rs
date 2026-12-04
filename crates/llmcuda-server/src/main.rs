@@ -428,9 +428,28 @@ fn model_config_for(
 #[cfg(not(feature = "qwen"))]
 fn qwen_model_config(
     path: &std::path::Path,
-    _file: &llmcuda_gguf::GgufFile,
+    file: &llmcuda_gguf::GgufFile,
     config: ModelConfig,
 ) -> Result<(ModelConfig, Option<String>, bool, u64), String> {
+    // `qwen4exp` on the HIP engine, which uploads the file's tensors as the
+    // file stores them and skips the MTP block. The token embedding stays in
+    // the file mapping; the n-gram table's share is taken off later, with the
+    // rest of where it is held.
+    if config.qwen4.is_some() {
+        let mtp = format!("blk.{}.", config.num_layers);
+        let weights_bytes = file
+            .tensors()
+            .iter()
+            .filter(|t| !t.name.starts_with(&mtp) && t.name != "token_embd.weight")
+            .map(|t| t.n_bytes)
+            .sum();
+        return Ok((
+            config,
+            file.get_str("general.name").map(str::to_owned),
+            false,
+            weights_bytes,
+        ));
+    }
     Err(format!(
         "{}: this build of the server serves inkling2_loop only, and the model is `{}`",
         path.display(),

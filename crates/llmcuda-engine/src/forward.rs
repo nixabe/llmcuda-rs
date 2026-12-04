@@ -4006,7 +4006,7 @@ fn alias_gdn_layer(
     let (gate, gate_fmt) = alias_gdn_proj(weights, directory, stream, Role::GdnGate, layer)?;
     let (out, out_fmt) = alias_gdn_proj(weights, directory, stream, Role::GdnOut, layer)?;
     Ok(GdnLayerWeights {
-        input_norm: alias_f32(weights, stream, Role::InputNorm, layer)?,
+        input_norm: Some(alias_f32(weights, stream, Role::InputNorm, layer)?),
         qkv,
         gate,
         conv1d: alias_f32(weights, stream, Role::GdnConv1d, layer)?,

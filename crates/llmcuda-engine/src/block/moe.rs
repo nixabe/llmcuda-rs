@@ -762,7 +762,9 @@ impl From<DriverError> for MoeBlockError {
 /// not even across layers for one role.
 pub struct MoeLayerWeights {
     layer: u32,
-    post_norm: CudaSlice<f32>,
+    /// `None` on `qwen4exp`, whose stream mixer hands the block an input
+    /// that is already normalized.
+    post_norm: Option<CudaSlice<f32>>,
     router: CudaSlice<f32>,
     gate_exps: CudaSlice<u8>,
     up_exps: CudaSlice<u8>,
@@ -801,7 +803,13 @@ impl MoeLayerWeights {
         let one_expert = geometry.intermediate * hidden;
         let stack = geometry.stack_elements();
 
-        let (post_norm, _) = dense_tensor(file, directory, Role::PostMixerNorm, layer, hidden)?;
+        // An architecture whose schema has no post-mixer norm has no norm to
+        // apply: the directory was resolved against that schema, so absence
+        // here is the architecture's, not a missing tensor.
+        let post_norm = match directory.find(Role::PostMixerNorm, Some(layer)) {
+            Some(_) => Some(dense_tensor(file, directory, Role::PostMixerNorm, layer, hidden)?.0),
+            None => None,
+        };
         let (router, router_type) = dense_tensor(
             file,
             directory,
@@ -861,7 +869,10 @@ impl MoeLayerWeights {
 
         Ok(Self {
             layer,
-            post_norm: Cuda::upload(stream, &post_norm)?,
+            post_norm: match &post_norm {
+                Some(values) => Some(Cuda::upload(stream, values)?),
+                None => None,
+            },
             router: Cuda::upload(stream, &router)?,
             // Re-strided on the way in: the kernels index superblocks by
             // `ExpertQuant::block_bytes`, which is not what the file uses.
@@ -917,7 +928,10 @@ impl MoeLayerWeights {
 
     /// Total device bytes held.
     pub fn bytes(&self) -> usize {
-        (self.post_norm.len() + self.router.len() + self.shared_gate_inp.len()) * size_of::<f32>()
+        (self.post_norm.as_ref().map_or(0, |n| n.len())
+            + self.router.len()
+            + self.shared_gate_inp.len())
+            * size_of::<f32>()
             + self.gate_exps.len()
             + self.up_exps.len()
             + self.down_exps.len()
@@ -1404,15 +1418,21 @@ impl MoeBlock {
         //    just the live ones, so the launch shape is the geometry's: a row
         //    of zeros normalizes to zeros rather than to a NaN, since the
         //    epsilon keeps the divisor positive.
-        self.layer_ops.rms_norm(
-            stream,
-            residual,
-            &w.post_norm,
-            &mut self.normed,
-            g.max_tokens,
-            g.hidden,
-            self.eps,
-        )?;
+        match &w.post_norm {
+            Some(post_norm) => self.layer_ops.rms_norm(
+                stream,
+                residual,
+                post_norm,
+                &mut self.normed,
+                g.max_tokens,
+                g.hidden,
+                self.eps,
+            )?,
+            // `qwen4exp`: the input is the stream mixer's output, already
+            // normalized. Its `ffn_out` is what the caller reads; `l_out` is
+            // this input plus that, which that architecture does not use.
+            None => Cuda::copy(stream, residual, 0, &mut self.normed, 0, n)?,
+        }
 
         // 2. router logits, then softmax + top-k + renormalize on the device.
         self.launch_router(stream, &w.router, None)?;

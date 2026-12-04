@@ -39,7 +39,7 @@ fn normalized_gate_consumer_matches_separate_kernels_and_cpu_references() {
     bias[1] = -30.0;
     let decay = rng.vec_f32(g.value_heads, -4.0, -0.1);
     let w = GdnLayerWeights {
-        input_norm: Cuda::upload(&stream, &norm_weight).unwrap(),
+        input_norm: Some(Cuda::upload(&stream, &norm_weight).unwrap()),
         qkv: None,
         gate: None,
         conv1d: Cuda::alloc_zeros(&stream, g.conv_kernel * g.conv_dim()).unwrap(),
@@ -99,7 +99,7 @@ fn normalized_gate_consumer_matches_separate_kernels_and_cpu_references() {
             .rms_norm(
                 &stream,
                 &hidden,
-                &w.input_norm,
+                w.input_norm.as_ref().unwrap(),
                 &mut separate.normed,
                 tokens,
                 g.hidden,

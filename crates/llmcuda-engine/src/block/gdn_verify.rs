@@ -389,7 +389,10 @@ pub fn run_layer_with_snapshots_batch(
     gdn.layer_ops().rms_norm(
         stream,
         hidden,
-        &weights.input_norm,
+        weights
+            .input_norm
+            .as_ref()
+            .expect("verify is built for architectures with an input norm"),
         &mut scratch.normed,
         tokens,
         g.hidden,

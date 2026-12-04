@@ -1242,6 +1242,8 @@ pub enum GdnBlockError {
     Recurrent(GdnError),
     /// The chunked Gated DeltaNet kernel rejected a launch.
     Chunked(GdnChunkedError),
+    /// The `qwen4exp` output-gate kernel rejected a launch.
+    Qwen4(llmcuda_cuda::kernels::qwen4::Qwen4Error),
     /// The weight directory does not carry a tensor this layer needs.
     ///
     /// Reached when a layer index that is not a Gated DeltaNet layer is asked
@@ -1281,6 +1283,7 @@ impl std::fmt::Display for GdnBlockError {
             Self::LayerOps(e) => write!(f, "{e}"),
             Self::Recurrent(e) => write!(f, "{e}"),
             Self::Chunked(e) => write!(f, "{e}"),
+            Self::Qwen4(e) => write!(f, "qwen4 output gate: {e}"),
             Self::MissingWeight { role, layer } => write!(
                 f,
                 "block {layer} has no `{role}`; is it a Gated DeltaNet layer?",
@@ -1354,6 +1357,10 @@ pub struct GdnGeometry {
     pub max_tokens: usize,
     /// RMSNorm epsilon, `qwen35moe.attention.layer_norm_rms_epsilon`.
     pub rms_eps: f32,
+    /// Whether the output gate is `sigmoid(z)` (`qwen4exp`) rather than
+    /// `silu(z)`: the one numerical difference between Qwen4's delta rule and
+    /// Qwen3.5's, `build_norm_gated` in llama.cpp's `src/models/qwen4exp.cpp`.
+    pub sigmoid_gate: bool,
 }
 
 impl GdnGeometry {
@@ -1372,6 +1379,7 @@ impl GdnGeometry {
             chunk_len: config.gdn.chunk_len as usize,
             max_tokens,
             rms_eps,
+            sigmoid_gate: config.qwen4.is_some(),
         }
     }
 
@@ -1433,7 +1441,9 @@ impl GdnGeometry {
 /// alone.
 pub struct GdnLayerWeights {
     /// `attn_norm.weight`, `[hidden]`.
-    pub input_norm: CudaSlice<f32>,
+    /// `None` on `qwen4exp`, whose stream mixer hands the block an input
+    /// that is already normalized.
+    pub input_norm: Option<CudaSlice<f32>>,
     /// `attn_qkv.weight`, `[hidden, conv_dim]`, in [`Self::qkv_fmt`].
     pub qkv: Option<CudaSlice<u8>>,
     /// `attn_gate.weight`, `[hidden, value_dim]` — the output gate `z`.
@@ -1717,17 +1727,97 @@ impl GdnLayerWeights {
             }
         };
 
-        let (qkv, qkv_fmt) = projection(Role::GdnQkv)?;
-        let (gate, gate_fmt) = projection(Role::GdnGate)?;
         let (out, out_fmt) = projection(Role::GdnOut)?;
 
+        // `qwen4exp` stores the two projections that read the block input as
+        // one matrix, `attn_qkv_gate`: the q, k and v rows, then the output
+        // gate's. Likewise `ssm_beta_alpha`: the beta rows, then the alpha
+        // rows. A row is whole quantization blocks in every format these
+        // kernels read, so each half is a byte range of the file's tensor.
+        let dims = |role: Role| -> Result<&[u64], GdnBlockError> {
+            Ok(&directory
+                .find(role, Some(layer))
+                .ok_or(GdnBlockError::MissingWeight { role, layer })?
+                .spec
+                .dims)
+        };
+        let merged = directory.find(Role::GdnQkvGate, Some(layer)).is_some();
+        let (qkv, qkv_fmt, gate, gate_fmt, alpha, beta) = if merged {
+            let (bytes, ty) = raw(Role::GdnQkvGate)?;
+            let fmt = ProjQuant::from_ggml(ty).ok_or(GdnBlockError::UnsupportedQuant {
+                role: Role::GdnQkvGate,
+                found: ty,
+                expected: GgmlType::Q8_0,
+            })?;
+            let d = dims(Role::GdnQkvGate)?;
+            let (hidden, rows) = (d[0] as usize, d[1] as usize);
+            // The gate is as wide as the output projection's input.
+            let gate_rows = dims(Role::GdnOut)?[0] as usize;
+            let row = fmt.row_bytes(hidden);
+            let split = (rows - gate_rows) * row;
+            if !hidden.is_multiple_of(fmt.k_multiple()) || bytes.len() != rows * row {
+                return Err(GdnBlockError::ShapeMismatch {
+                    what: "attn_qkv_gate bytes",
+                    expected: rows * row,
+                    got: bytes.len(),
+                });
+            }
+            let (ba, ba_ty) = raw(Role::GdnBetaAlpha)?;
+            let half = ba.len() / 2;
+            let gate_half = |bytes: &[u8]| -> Result<GateProjection, GdnBlockError> {
+                match ba_ty {
+                    GgmlType::Q8_0 => Ok(GateProjection::Q8_0(Cuda::upload(stream, bytes)?)),
+                    GgmlType::Q6K => Ok(GateProjection::Q6K(Cuda::upload(stream, bytes)?)),
+                    GgmlType::F32 => {
+                        let values: Vec<f32> = bytes
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .copied()
+                            .map(f32::from_le_bytes)
+                            .collect();
+                        Ok(GateProjection::F32(Cuda::upload(stream, &values)?))
+                    }
+                    found => Err(GdnBlockError::UnsupportedQuant {
+                        role: Role::GdnBetaAlpha,
+                        found,
+                        expected: GgmlType::Q8_0,
+                    }),
+                }
+            };
+            (
+                Cuda::upload(stream, &bytes[..split])?,
+                fmt,
+                Cuda::upload(stream, &bytes[split..])?,
+                fmt,
+                gate_half(&ba[half..])?,
+                gate_half(&ba[..half])?,
+            )
+        } else {
+            let (qkv, qkv_fmt) = projection(Role::GdnQkv)?;
+            let (gate, gate_fmt) = projection(Role::GdnGate)?;
+            (
+                qkv,
+                qkv_fmt,
+                gate,
+                gate_fmt,
+                gate_proj(Role::GdnAlpha)?,
+                gate_proj(Role::GdnBeta)?,
+            )
+        };
+
         Ok(Self {
-            input_norm: floats(Role::InputNorm)?,
+            // Absent from the schema the directory was resolved against, on
+            // an architecture with no layer norm.
+            input_norm: match directory.find(Role::InputNorm, Some(layer)) {
+                Some(_) => Some(floats(Role::InputNorm)?),
+                None => None,
+            },
             qkv: Some(qkv),
             gate: Some(gate),
             conv1d: floats(Role::GdnConv1d)?,
-            alpha: gate_proj(Role::GdnAlpha)?,
-            beta: gate_proj(Role::GdnBeta)?,
+            alpha,
+            beta,
             dt_bias: floats(Role::GdnDtBias)?,
             a: floats(Role::GdnA)?,
             ssm_norm: floats(Role::GdnNorm)?,
@@ -2073,6 +2163,8 @@ pub struct GdnBlock {
     scratch: Option<Scratch>,
     mixer: Mixer,
     geometry: GdnGeometry,
+    /// The sigmoid output gate's kernel, when the geometry asks for it.
+    sigmoid_tail: Option<llmcuda_cuda::kernels::qwen4::Qwen4Kernels>,
 }
 
 impl GdnBlock {
@@ -2086,6 +2178,11 @@ impl GdnBlock {
         tokens: usize,
     ) -> Result<bool, GdnBlockError> {
         let g = self.geometry;
+        let Some(input_norm) = &w.input_norm else {
+            // `qwen4exp`: the stream mixer already normalized this input.
+            Cuda::copy(stream, hidden, 0, &mut s.normed, 0, tokens * g.hidden)?;
+            return Ok(false);
+        };
         let fused = g.hidden == 2048
             && g.value_heads == 32
             && (1..=3).contains(&tokens)
@@ -2095,7 +2192,7 @@ impl GdnBlock {
             self.layer_ops.rms_norm(
                 stream,
                 hidden,
-                &w.input_norm,
+                input_norm,
                 &mut s.normed,
                 tokens,
                 g.hidden,
@@ -2108,7 +2205,7 @@ impl GdnBlock {
         };
         let n = tokens * g.value_heads;
         check_len("norm gates input", tokens * g.hidden, hidden.len())?;
-        check_len("norm gates norm weight", g.hidden, w.input_norm.len())?;
+        check_len("norm gates norm weight", g.hidden, input_norm.len())?;
         check_len(
             "norm gates alpha weight",
             g.hidden * g.value_heads,
@@ -2144,7 +2241,7 @@ impl GdnBlock {
             .arg(&k)
             .arg(&h)
             .arg(&t)
-            .arg(&w.input_norm)
+            .arg(input_norm)
             .arg(&mut s.normed)
             .arg(&g.rms_eps);
         // SAFETY: all inputs and outputs were checked against the target
@@ -2248,6 +2345,14 @@ impl GdnBlock {
             scratch: None,
             mixer: Mixer::Chunked,
             geometry,
+            sigmoid_tail: if geometry.sigmoid_gate {
+                Some(
+                    llmcuda_cuda::kernels::qwen4::Qwen4Kernels::new(ctx)
+                        .map_err(GdnBlockError::Qwen4)?,
+                )
+            } else {
+                None
+            },
             mma: MmaKernels::new(ctx).map_err(GdnBlockError::Mma)?,
             xq: None,
             half: None,
@@ -2480,6 +2585,13 @@ impl GdnBlock {
     /// [`Self::set_fused_prelude`] before a forward whose trace is read.
     /// Likewise `final_output` at tensor-core width under
     /// [`Self::set_fused_tail`].
+    /// `linear_attn_out-N` of the last forward: the block's output before
+    /// its residual add. What `qwen4exp` reads, since its residual is the
+    /// stream combine's to add.
+    pub fn projected(&self) -> Option<&CudaSlice<f32>> {
+        self.scratch.as_ref().map(|s| &s.projected)
+    }
+
     pub fn trace(&self) -> Option<GdnTrace<'_>> {
         let s = self.scratch.as_ref()?;
         Some(GdnTrace {
@@ -3012,17 +3124,7 @@ impl GdnBlock {
         // see `rms_norm_swiglu_q8_rows`.
         let staged = tc.is_some() && self.norm_swiglu_staged(stream, w, s, tokens)?;
         if !staged {
-            self.layer_ops.rms_norm_swiglu(
-                stream,
-                &s.core,
-                &w.ssm_norm,
-                &s.z,
-                &mut s.core_norm,
-                &mut s.final_output,
-                tokens * g.value_heads,
-                g.head_dim,
-                g.rms_eps,
-            )?;
+            self.output_gate(stream, w, s, tokens)?;
         }
         if let Some(i8w) = tc {
             if !staged {
@@ -3334,17 +3436,7 @@ impl GdnBlock {
 
         // 7. final_output-N = ssm_norm(core) * silu(z). No state: batches
         //    over every sequence's now-correct `core` row from step 6.
-        self.layer_ops.rms_norm_swiglu(
-            stream,
-            &s.core,
-            &w.ssm_norm,
-            &s.z,
-            &mut s.core_norm,
-            &mut s.final_output,
-            tokens * g.value_heads,
-            g.head_dim,
-            g.rms_eps,
-        )?;
+        self.output_gate(stream, w, s, tokens)?;
 
         // 8/9. linear_attn_out-N, then attn_residual-N. No state, batches the
         //      same way step 2 does.
@@ -3633,17 +3725,7 @@ impl GdnBlock {
         // see `rms_norm_swiglu_q8_rows`.
         let staged = tc.is_some() && self.norm_swiglu_staged(stream, w, s, tokens)?;
         if !staged {
-            self.layer_ops.rms_norm_swiglu(
-                stream,
-                &s.core,
-                &w.ssm_norm,
-                &s.z,
-                &mut s.core_norm,
-                &mut s.final_output,
-                tokens * g.value_heads,
-                g.head_dim,
-                g.rms_eps,
-            )?;
+            self.output_gate(stream, w, s, tokens)?;
         }
 
         // 9/10. linear_attn_out-N, then attn_residual-N.
@@ -3760,7 +3842,9 @@ impl GdnBlock {
         s: &Scratch,
         tokens: usize,
     ) -> Result<bool, GdnBlockError> {
-        if !self.fused_tail || self.half.is_some() {
+        // The fused form quantizes `silu(z) * norm`; the sigmoid gate takes
+        // the two-launch path.
+        if !self.fused_tail || self.half.is_some() || self.geometry.sigmoid_gate {
             return Ok(false);
         }
         let g = self.geometry;
@@ -3777,6 +3861,45 @@ impl GdnBlock {
             g.head_dim,
             g.rms_eps,
         )?)
+    }
+
+    /// `final_output-N = ssm_norm(core) * gate(z)`, with the gate the
+    /// geometry names: `silu` for Qwen3.5, `sigmoid` for Qwen4.
+    fn output_gate(
+        &self,
+        stream: &Arc<CudaStream>,
+        w: &GdnLayerWeights,
+        s: &mut Scratch,
+        tokens: usize,
+    ) -> Result<(), GdnBlockError> {
+        let g = self.geometry;
+        match &self.sigmoid_tail {
+            Some(q4) => q4
+                .rms_norm_sigmoid(
+                    stream,
+                    &s.core,
+                    &w.ssm_norm,
+                    &s.z,
+                    &mut s.core_norm,
+                    &mut s.final_output,
+                    tokens * g.value_heads,
+                    g.head_dim,
+                    g.rms_eps,
+                )
+                .map_err(GdnBlockError::Qwen4)?,
+            None => self.layer_ops.rms_norm_swiglu(
+                stream,
+                &s.core,
+                &w.ssm_norm,
+                &s.z,
+                &mut s.core_norm,
+                &mut s.final_output,
+                tokens * g.value_heads,
+                g.head_dim,
+                g.rms_eps,
+            )?,
+        }
+        Ok(())
     }
 
     fn quantize_activations(

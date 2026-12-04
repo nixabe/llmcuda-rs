@@ -602,7 +602,9 @@ pub struct GatedAttentionBlock {
 /// shape. `int8` is populated while a shape is built, never in a forward
 /// pass, so lazy construction does not put an allocation on the hot path.
 pub(crate) struct AttentionLayerWeights {
-    w_input_norm: CudaSlice<f32>,
+    /// `None` on `qwen4exp`, whose stream mixer hands the block an input
+    /// that is already normalized.
+    w_input_norm: Option<CudaSlice<f32>>,
     w_q_norm: CudaSlice<f32>,
     w_k_norm: CudaSlice<f32>,
     w_qgate: CudaSlice<u8>,
@@ -1394,7 +1396,12 @@ impl GatedAttentionBlock {
         let kv_dim = kv_heads * head_dim;
 
         let h = hidden as u64;
-        let w_input_norm = f32_weight(weights, stream, Role::InputNorm, layer, &[h])?;
+        // Absent from the schema the directory was resolved against, on an
+        // architecture with no layer norm.
+        let w_input_norm = match directory.find(Role::InputNorm, Some(layer)) {
+            Some(_) => Some(f32_weight(weights, stream, Role::InputNorm, layer, &[h])?),
+            None => None,
+        };
         let w_q_norm = f32_weight(weights, stream, Role::AttnQNorm, layer, &[head_dim as u64])?;
         let w_k_norm = f32_weight(weights, stream, Role::AttnKNorm, layer, &[head_dim as u64])?;
         let projection = |role: Role, dims: &[u64]| {
@@ -1587,6 +1594,25 @@ impl GatedAttentionBlock {
         )
     }
 
+    /// Step 1 of every pass: RMSNorm over the block input, or a copy of it
+    /// where the architecture has no input norm.
+    fn normalize_input(
+        &self,
+        k: &AttentionKernelSet,
+        stream: &Arc<CudaStream>,
+        input: &CudaSlice<f32>,
+        normed: &mut CudaSlice<f32>,
+        t: usize,
+    ) -> Result<(), AttentionBlockError> {
+        match &self.weights.w_input_norm {
+            Some(w) => k
+                .ops
+                .rms_norm(stream, input, w, normed, t, self.hidden, self.rms_eps)?,
+            None => Cuda::copy(stream, input, 0, normed, 0, t * self.hidden)?,
+        }
+        Ok(())
+    }
+
     /// [`Self::forward`] over `t` rows, against scratch sized for exactly
     /// `t`.
     #[allow(clippy::too_many_arguments)]
@@ -1620,15 +1646,7 @@ impl GatedAttentionBlock {
         let k = Arc::clone(&self.kernels);
 
         // 1. RMSNorm over the residual stream.
-        k.ops.rms_norm(
-            stream,
-            hidden_state,
-            &self.weights.w_input_norm,
-            &mut sc.normed,
-            t,
-            self.hidden,
-            self.rms_eps,
-        )?;
+        self.normalize_input(&k, stream, hidden_state, &mut sc.normed, t)?;
 
         // 2. The packed query+gate projection.
         //
@@ -1927,15 +1945,7 @@ impl GatedAttentionBlock {
 
         // 1. RMSNorm over the residual stream. No position, no state: batches
         //    over every sequence's row in one launch.
-        k.ops.rms_norm(
-            stream,
-            hidden_state,
-            &self.weights.w_input_norm,
-            &mut sc.normed,
-            t,
-            self.hidden,
-            self.rms_eps,
-        )?;
+        self.normalize_input(&k, stream, hidden_state, &mut sc.normed, t)?;
 
         // 2. The packed query+gate projection. See the method docs: this is
         //    the weight read batching exists to amortize.
@@ -2241,15 +2251,7 @@ impl GatedAttentionBlock {
             expect_len("batch prefill position", positions[i].len(), 1)?;
         }
         let k = Arc::clone(&self.kernels);
-        k.ops.rms_norm(
-            stream,
-            hidden_state,
-            &self.weights.w_input_norm,
-            &mut sc.normed,
-            total,
-            self.hidden,
-            self.rms_eps,
-        )?;
+        self.normalize_input(&k, stream, hidden_state, &mut sc.normed, total)?;
         if self.stages_normed(sc) {
             self.stage_activations(stream, sc, ScratchPick::Normed, total, self.hidden)?;
         }

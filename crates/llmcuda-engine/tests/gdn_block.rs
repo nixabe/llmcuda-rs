@@ -779,7 +779,10 @@ fn each_step_matches_llama_cpp_when_fed_its_own_input() {
             .rms_norm(
                 &stream,
                 &d_input,
-                &weights.input_norm,
+                weights
+                    .input_norm
+                    .as_ref()
+                    .expect("qwen35moe has an input norm"),
                 &mut d_norm,
                 tokens,
                 geo.hidden,

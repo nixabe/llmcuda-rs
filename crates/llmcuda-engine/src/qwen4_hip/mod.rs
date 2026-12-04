@@ -722,6 +722,14 @@ impl Qwen4Model {
         if let Some(table) = alternate {
             table.release_resident();
         }
+        // Except the token embedding, which every pass and step reads a row
+        // of on the host: asked back into the file cache whole. Released
+        // with the rest, a step's one new row came from the disk, 0.4-1.1
+        // ms with the device idle. Out of the working set, a row is then a
+        // soft fault; the cache's pages are not the process's commit.
+        if let Some(table) = file.tensor_bytes(Role::TokenEmbedding.suffix()) {
+            file.prefetch([table]);
+        }
 
         Ok(Self {
             config,

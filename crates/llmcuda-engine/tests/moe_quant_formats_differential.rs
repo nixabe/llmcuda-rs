@@ -70,12 +70,16 @@ const TOP_K: usize = 2;
 const BLOCK_SIZE: usize = 32;
 
 fn geometry_at(max_tokens: usize) -> MoeGeometry {
+    geometry_with(max_tokens, BLOCK_SIZE)
+}
+
+fn geometry_with(max_tokens: usize, block_size: usize) -> MoeGeometry {
     MoeGeometry {
         num_experts: EXPERTS,
         experts_per_token: TOP_K,
         hidden: HIDDEN,
         intermediate: INTERMEDIATE,
-        block_size: BLOCK_SIZE,
+        block_size,
         max_tokens,
     }
 }
@@ -222,8 +226,47 @@ fn check_mixed_at(
     max_tokens: usize,
     num_tokens: usize,
 ) {
+    check_case(
+        quant,
+        down_quant,
+        label,
+        force_community,
+        geometry_at(max_tokens),
+        num_tokens,
+        None,
+    );
+}
+
+/// The bound the integer tensor-core path is held to: its activations are
+/// rounded to int8 a 32-element block, twice — into the gate and up
+/// projections and again into the down projection — so it cannot meet the
+/// fp32 gate, and is not asked to. The weights are exact on both paths, so
+/// a mis-decoded format is far outside this: a wrong nibble, scale or
+/// minimum moves the cosine in the second decimal.
+const INT8_GATE: Tolerance = Tolerance {
+    // The tuned kernels' own worst case through this harness is 3.5e-2, on
+    // outputs of order one.
+    max_abs_error: 1e-1,
+    // Excluded, as `moe_differential.rs` excludes it for the tuned integer
+    // path: the rounding is absolute, and the output has near-zero elements.
+    max_rel_error: f32::INFINITY,
+    min_cosine_similarity: 0.9999,
+    allow_non_finite: false,
+};
+
+/// One case. `int8` is the tolerance of the tensor-core path, which is then
+/// left on; `None` compares the fp32 path at [`GATE`].
+fn check_case(
+    quant: ExpertQuant,
+    down_quant: ExpertQuant,
+    label: &str,
+    force_community: bool,
+    g: MoeGeometry,
+    num_tokens: usize,
+    int8: Option<&Tolerance>,
+) {
     let Some(ctx) = device() else { return };
-    let g = geometry_at(max_tokens);
+    let max_tokens = g.max_tokens;
     let stream = Cuda::default_stream(&ctx);
     let mut kernels = MoeKernels::new(&ctx, g).expect("kernels compile for sm_75");
     // Every format here is compared on the **fp32 path**, which is the one
@@ -238,7 +281,9 @@ fn check_mixed_at(
     // *activations* to int8 as well. That is a property of the integer
     // kernels, not of the Q6_K unpacking, and it is not what this file is
     // asking about.
-    kernels.disable_tensor_cores();
+    if int8.is_none() {
+        kernels.disable_tensor_cores();
+    }
     // The community formats have no tuned instantiation, so they always take
     // the `*_community` kernels while Q6_K and Q8_0 take the tuned ones. A
     // control that runs a *different kernel* from the cases is not a control
@@ -345,7 +390,50 @@ fn check_mixed_at(
     for (t, want) in reference.iter().enumerate() {
         let have = &got[t * HIDDEN..(t + 1) * HIDDEN];
         println!("{label}, token {t}: {}", compare(have, want));
-        assert_matches(have, want, &GATE);
+        assert_matches(have, want, int8.unwrap_or(&GATE));
+    }
+}
+
+/// The community formats on the integer tensor cores (`kernels::moe_kq`):
+/// every gate/up format against every down format it can sit beside, at
+/// both compiled slot tiles, with dispatch blocks that are full, ragged and
+/// more than one to an expert.
+#[test]
+fn the_community_formats_match_the_reference_on_the_tensor_cores() {
+    use ExpertQuant::{Iq4Xs, Q4K, Q5K, Q6K, Q8_0};
+    for (gate, down, label) in [
+        // The control: the tuned integer kernels, through this harness.
+        (Q6K, Q8_0, "q6_K / q8_0"),
+        (Q4K, Q4K, "q4_K / q4_K"),
+        (Q5K, Q5K, "q5_K / q5_K"),
+        (Iq4Xs, Iq4Xs, "iq4_xs / iq4_xs"),
+        (Q4K, Q6K, "q4_K / q6_K"),
+        (Q4K, Q5K, "q4_K / q5_K"),
+        (Iq4Xs, Q5K, "iq4_xs / q5_K"),
+        (Q5K, Q6K, "q5_K / q6_K"),
+        // The tuned down kernel reading what the community gate/up wrote.
+        (Q5K, Q8_0, "q5_K / q8_0"),
+        // And the community down kernel reading the tuned gate/up's output.
+        (Q6K, Q5K, "q6_K / q5_K"),
+        (Q8_0, Q4K, "q8_0 / q4_K"),
+    ] {
+        for (max_tokens, num_tokens, block_size) in [
+            (64usize, 6usize, 32usize),
+            (64, 64, 32),
+            (96, 77, 32),
+            (160, 160, 64),
+            (256, 201, 64),
+        ] {
+            check_case(
+                gate,
+                down,
+                &format!("{label} int8 n={num_tokens}/{max_tokens} block {block_size}"),
+                false,
+                geometry_with(max_tokens, block_size),
+                num_tokens,
+                Some(&INT8_GATE),
+            );
+        }
     }
 }
 
@@ -367,6 +455,21 @@ fn the_q5_k_expert_prologue_matches_the_scalar_reference() {
 #[test]
 fn the_iq4_xs_expert_prologue_matches_the_scalar_reference() {
     check_widths(ExpertQuant::Iq4Xs, "iq4_xs", false);
+}
+
+/// The three tests above run a narrow pass's own kernels for these formats
+/// (`kernels::moe_kq`, one warp a row with its scales read once). This runs
+/// the `*_community` kernels they replaced there, which a wide fp32 pass and
+/// Q4_0 still take.
+#[test]
+fn the_community_kernels_still_read_the_formats_they_were_written_for() {
+    for (q, l) in [
+        (ExpertQuant::Q4K, "q4_K"),
+        (ExpertQuant::Q5K, "q5_K"),
+        (ExpertQuant::Iq4Xs, "iq4_xs"),
+    ] {
+        check_widths(q, &format!("{l} community"), true);
+    }
 }
 
 /// The two formats the shipped files use, on the fp32 path, through the same

@@ -75,6 +75,7 @@ use std::sync::Arc;
 use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError};
 
 use super::mma::MmaKernels;
+use super::moe_kq::{KqDispatch, KqFormat, KqShape, MoeKqKernels};
 
 /// Elements per Q8_0 block, and per k-quant superblock.
 ///
@@ -4176,6 +4177,9 @@ pub struct MoeBuffers {
     /// more traffic than the weights the kernel exists to stream.
     xq: CudaSlice<i8>,
     xq_scales: CudaSlice<f32>,
+    /// `xq_scales[b]` times the sum of block `b`'s int8: what a K-quant's
+    /// per-sub-block minimum contracts against. See [`super::moe_kq`].
+    xq_sums: CudaSlice<f32>,
     /// The gate/up output quantized to int8 for the down projection.
     ///
     /// One row per dispatch *slot*, not per token: the down projection
@@ -4183,6 +4187,8 @@ pub struct MoeBuffers {
     /// staged as zero rather than read.
     iq: CudaSlice<i8>,
     iq_scales: CudaSlice<f32>,
+    /// As `xq_sums`, of `iq`.
+    iq_sums: CudaSlice<f32>,
     /// The shared expert's gate projection, held until `up` is ready to be
     /// combined with it. The fp32 kernel needs no such buffer because it
     /// computes both halves in one block and fuses the SwiGLU inline.
@@ -4415,6 +4421,10 @@ pub struct MoeKernels {
     /// Drives the activation quantization the tensor-core path consumes.
     /// `None` if the integer path is unavailable on this device.
     mma: Option<MmaKernels>,
+    /// The community formats' own kernels — the tensor-core pair of a wide
+    /// pass, which need `mma` beside them, and the fp32 pair of a narrow one
+    /// — when the geometry is one they index.
+    kq: Option<MoeKqKernels>,
     expert_down: [CudaFunction; 2],
     expert_down_mma: CudaFunction,
     reduce: CudaFunction,
@@ -4590,6 +4600,14 @@ impl MoeKernels {
             // A failure is not fatal: the fp32 path stays available and the
             // launch below falls back to it.
             mma: MmaKernels::new(ctx).ok(),
+            kq: if geometry.block_size <= MMA_M
+                && geometry.hidden.is_multiple_of(256)
+                && geometry.intermediate.is_multiple_of(256)
+            {
+                Some(MoeKqKernels::new(ctx, geometry.block_size)?)
+            } else {
+                None
+            },
             expert_down: [
                 Cuda::kernel(&module, "moe_expert_down_q6k")?,
                 Cuda::kernel(&module, "moe_expert_down_q8")?,
@@ -4823,8 +4841,13 @@ impl MoeKernels {
             shared_inter: Cuda::alloc_zeros::<f32>(stream, g.max_tokens * g.intermediate)?,
             xq: Cuda::alloc_zeros::<i8>(stream, staged(g.max_tokens * g.hidden))?,
             xq_scales: Cuda::alloc_zeros::<f32>(stream, staged(g.max_tokens * g.hidden / 32))?,
+            xq_sums: Cuda::alloc_zeros::<f32>(stream, staged(g.max_tokens * g.hidden / 32))?,
             iq: Cuda::alloc_zeros::<i8>(stream, routed(g.sorted_capacity() * g.intermediate))?,
             iq_scales: Cuda::alloc_zeros::<f32>(
+                stream,
+                routed(g.sorted_capacity() * g.intermediate / 32),
+            )?,
+            iq_sums: Cuda::alloc_zeros::<f32>(
                 stream,
                 routed(g.sorted_capacity() * g.intermediate / 32),
             )?,
@@ -5267,7 +5290,101 @@ impl MoeKernels {
             && !down_community
             && (g.max_tokens <= MOE_NARROW_DECODE_MAX || self.exact_regime);
 
-        if ffn_community {
+        // The community formats' own tensor-core kernels (`moe_kq`), on the
+        // terms the tuned integer path runs on: a pass wide enough, and not
+        // pinned to decode's arithmetic. Gate and up go together and hand
+        // the down projection int8, so they take this path only when the
+        // down stack has an integer kernel to receive it; the down
+        // projection takes it for a community format, or to follow them.
+        let kq_wide = self.kq.is_some()
+            && self.mma.is_some()
+            && g.max_tokens >= super::moe_kq::MIN_TOKENS
+            && !self.exact_regime
+            && !self.force_community;
+        let kq_down_format = KqFormat::of(down.quant).filter(|_| kq_wide);
+        let kq_ffn = KqFormat::of(gate.quant).filter(|_| {
+            kq_wide
+                && ffn_community
+                && gate.quant == up.quant
+                && (kq_down_format.is_some() || down.quant == ExpertQuant::Q8_0)
+        });
+        let kq_down = kq_down_format.filter(|_| down_community || kq_ffn.is_some());
+        let kq_shape = KqShape {
+            top_k,
+            block_size,
+            hidden,
+            intermediate,
+            expert_blocks: g.expert_block_capacity() as u32,
+        };
+
+        // A narrow pass in a community format: fp32, through kernels that
+        // read a row's scales once and its indices as words. They walk an
+        // expert's rows once a slot, which is the right trade only while a
+        // dispatch block holds a slot or two.
+        let kq_narrow =
+            self.kq.is_some() && !self.force_community && g.max_tokens < super::moe_kq::MIN_TOKENS;
+        let ffn_gemv = KqFormat::of(gate.quant)
+            .filter(|f| kq_narrow && ffn_community && gate.quant == up.quant && f.has_gemv());
+        let down_gemv =
+            KqFormat::of(down.quant).filter(|f| kq_narrow && down_community && f.has_gemv());
+
+        if let Some(format) = ffn_gemv {
+            self.kq.as_ref().expect("checked above").ffn_gemv(
+                stream,
+                format,
+                kq_shape,
+                gate.bytes,
+                up.bytes,
+                hidden_states,
+                &KqDispatch {
+                    sorted_token_ids: &buffers.sorted_token_ids,
+                    expert_ids: &buffers.expert_ids,
+                    valid_tokens: &buffers.valid_tokens,
+                },
+                &mut buffers.inter,
+            )?;
+        } else if let Some(format) = kq_ffn {
+            let (kq, mma) = (
+                self.kq.as_ref().expect("checked above"),
+                self.mma.as_ref().expect("checked above"),
+            );
+            mma.quantize_rows(
+                stream,
+                hidden_states,
+                &mut buffers.xq,
+                &mut buffers.xq_scales,
+                g.max_tokens,
+                g.hidden,
+            )
+            .map_err(MoeError::Mma)?;
+            if format.has_minimum() {
+                kq.block_sums(
+                    stream,
+                    &buffers.xq,
+                    &buffers.xq_scales,
+                    &mut buffers.xq_sums,
+                    g.max_tokens * g.hidden / 32,
+                )?;
+            }
+            kq.ffn(
+                stream,
+                format,
+                kq_shape,
+                gate.bytes,
+                up.bytes,
+                &buffers.xq,
+                &buffers.xq_scales,
+                &buffers.xq_sums,
+                &KqDispatch {
+                    sorted_token_ids: &buffers.sorted_token_ids,
+                    expert_ids: &buffers.expert_ids,
+                    valid_tokens: &buffers.valid_tokens,
+                },
+                &mut buffers.iq,
+                &mut buffers.iq_scales,
+                &mut buffers.iq_sums,
+            )?;
+        } else if ffn_community {
             let cfg = LaunchDims {
                 grid_dim: (
                     (g.intermediate as u32).div_ceil(TILE_ROWS),
@@ -5505,7 +5622,70 @@ impl MoeKernels {
             && down.quant == ExpertQuant::Q8_0
             && !self.exact_regime;
 
-        if down_community {
+        // Whether the gate/up stage already left its output quantized, a
+        // row a dispatch slot, in `iq`.
+        let iq_staged =
+            kq_ffn.is_some() || (self.fused_iq && use_mma && mma_quant == Some(ExpertQuant::Q6K));
+
+        if let Some(format) = down_gemv {
+            self.kq.as_ref().expect("checked above").down_gemv(
+                stream,
+                format,
+                kq_shape,
+                down.bytes,
+                &buffers.inter,
+                &buffers.topk_weights,
+                &KqDispatch {
+                    sorted_token_ids: &buffers.sorted_token_ids,
+                    expert_ids: &buffers.expert_ids,
+                    valid_tokens: &buffers.valid_tokens,
+                },
+                &mut buffers.partial,
+            )?;
+        } else if let Some(format) = kq_down {
+            let (kq, mma) = (
+                self.kq.as_ref().expect("checked above"),
+                self.mma.as_ref().expect("checked above"),
+            );
+            if !iq_staged {
+                mma.quantize_rows(
+                    stream,
+                    &buffers.inter,
+                    &mut buffers.iq,
+                    &mut buffers.iq_scales,
+                    g.sorted_capacity(),
+                    g.intermediate,
+                )
+                .map_err(MoeError::Mma)?;
+            }
+            // `moe_kq`'s gate/up kernel writes the sums with the quants;
+            // nothing else does.
+            if kq_ffn.is_none() && format.has_minimum() {
+                kq.block_sums(
+                    stream,
+                    &buffers.iq,
+                    &buffers.iq_scales,
+                    &mut buffers.iq_sums,
+                    g.sorted_capacity() * g.intermediate / 32,
+                )?;
+            }
+            kq.down(
+                stream,
+                format,
+                kq_shape,
+                down.bytes,
+                &buffers.iq,
+                &buffers.iq_scales,
+                &buffers.iq_sums,
+                &buffers.topk_weights,
+                &KqDispatch {
+                    sorted_token_ids: &buffers.sorted_token_ids,
+                    expert_ids: &buffers.expert_ids,
+                    valid_tokens: &buffers.valid_tokens,
+                },
+                &mut buffers.partial,
+            )?;
+        } else if down_community {
             let cfg = LaunchDims {
                 grid_dim: (
                     (g.hidden as u32).div_ceil(TILE_ROWS),
@@ -5542,7 +5722,7 @@ impl MoeKernels {
             // step left in `inter` and are quantized along with the rest; the
             // kernel stages them as zero rather than reading them, so their
             // contents never reach an accumulator.
-            if !(self.fused_iq && use_mma && mma_quant == Some(ExpertQuant::Q6K)) {
+            if !iq_staged {
                 mma.quantize_rows(
                     stream,
                     &buffers.inter,

@@ -301,6 +301,8 @@ desktop running (4.3 GiB of the card between them).
 | the second prompt, the same | **184.1 s** | **66.0 tok/s** |
 | the first prompt, the same and `--cache-type-swa q8_0` | 183.5 s | 57.3 tok/s |
 | the second prompt, the same | 183.3 s | 65.0 tok/s |
+| the first prompt, the pass sharing its buffers, binary16 rings | 184.2 s | 60.1 tok/s |
+| the first prompt, the same and `--cache-type-swa q8_0` — **the setting** | **183.6 s** | 57.6 tok/s |
 
 The first row of the drafter's is the setting for this card, and it is
 at an edge: the server plans 14.55 GiB at these settings, and during the
@@ -316,23 +318,29 @@ fits. Closing apps raises the process's share: with Discord and
 Radeon Software's window closed the counter reached 14.36 GiB at a
 drafter context of 16,384 and 14.59 at a chunk of 1,024, and both ran at
 speed, the chunk of 1,024 prefilling 6% faster. A drafter context past
-4,096 kept no more drafts on this prompt either way. The last four rows are today's build; the rows above them are
+4,096 kept no more drafts on this prompt either way. The last six rows are today's build; the rows above them are
 the build each choice was made with. What moved the first token and the
 decode rate between them is in the kernels and the draft policy, not
 the settings: the attention kernels no longer spill their state, a
 q8_0 cache's int8 becomes binary16 in a third of the instructions, and
 the policy learns what a block of drafts costs from the server's own
 steps ([BENCHMARKS.md](BENCHMARKS.md#inkling2_loop-dspark-a-block-is-paid-for-whether-or-not-it-is-kept)).
-The rows with `--cache-type-swa q8_0` keep the sliding layers' rings as
-q8_0 ([MODEL.md](MODEL.md#the-rings-as-q8_0)): the server plans 14.91
-GiB where binary16 rings plan 15.06 (1.01 GiB of headroom against
-0.86), the first token is as fast, and the answers are right in other
-words. Their decode rate is not the rings' cost, which `bench_inkling`
-puts at nothing now (three pairs at 49,152 positions, decode 74.3-75.5
-tok/s against 74.4-74.7): the other text took other steps, 203 to 800
-tokens against 176 on the first prompt. They cost 0.002 of mean KLD.
-With these apps closed binary16 rings fit; with more of the card taken
-by the desktop, q8_0 rings are 150 MiB of margin for nothing but that.
+The last two rows have a prefill pass that shares the buffers of
+stages whose lifetimes do not overlap: 544 MiB of passes where there
+were 646, the same text, the same first token.
+
+The setting for this card is the last row: drafter,
+`--prefill-chunk 1024 --ctx-size-draft 4096 --cache-type-swa q8_0`,
+the vision tower on demand. It plans 14.81 GiB (1.11 GiB of headroom),
+where binary16 rings plan 14.96 and this table's first chunk-1024 row
+planned 15.06. `--cache-type-swa q8_0` keeps the sliding layers' rings
+as q8_0 ([MODEL.md](MODEL.md#the-rings-as-q8_0)): 150 MiB, no cost in
+speed that `bench_inkling` resolves (three pairs at 49,152 positions,
+decode 74.3-75.5 tok/s against 74.4-74.7, prefill within 0.4%), and
+0.002 of mean KLD. Its answers are right in other words, so its decode
+rate here is not the rings' cost: the other text took other steps, 204
+to 800 tokens against 190. Leave it out for binary16's numerics; with
+these apps closed they fit too.
 The pinned prefix cache takes 6 GiB of host memory beside the
 server's own; a build alongside a loaded server ran this 32 GiB host low
 enough that a run was stopped.

@@ -167,6 +167,8 @@ pub enum RuntimeError {
     Decision(String),
     /// The `inkling2_loop` runtime refused a request or its forward failed.
     Inkling(String),
+    /// The `qwen4exp` runtime refused a request or its forward failed.
+    Qwen4(String),
 }
 
 impl core::fmt::Display for RuntimeError {
@@ -182,6 +184,7 @@ impl core::fmt::Display for RuntimeError {
             Self::Gguf(e) => write!(f, "GGUF error: {e}"),
             Self::Schema(e) => write!(f, "model schema mismatch: {e}"),
             Self::Inkling(e) => write!(f, "inkling2_loop: {e}"),
+            Self::Qwen4(e) => write!(f, "qwen4exp: {e}"),
             Self::Load(e) => write!(f, "weight load failed: {e}"),
             Self::Forward(e) => write!(f, "forward pass failed: {e}"),
             Self::State(e) => write!(f, "sequence state failed: {e}"),
@@ -663,6 +666,9 @@ impl DeviceRuntimeHandle {
         if config.inkling.is_some() {
             return Self::spawn_inkling(device_ordinal, model_path, config, runtime);
         }
+        if config.qwen4.is_some() {
+            return Self::spawn_qwen4(device_ordinal, model_path, config, runtime);
+        }
         let (commands, receiver) = sync_channel::<RuntimeCommand>(1);
         let (ready_tx, ready_rx) = sync_channel::<Result<SnapshotSlots, RuntimeError>>(0);
         let thread = std::thread::Builder::new()
@@ -790,6 +796,79 @@ impl DeviceRuntimeHandle {
                             // Nothing in the engine asks for a snapshot
                             // off a boundary; the runtime retains its own.
                             let _ = reply.send(Err(refuse("snapshots on request")));
+                        }
+                        RuntimeCommand::Stop => break,
+                    }
+                }
+            })
+            .map_err(|_| RuntimeError::RuntimeStopped)?;
+        let slots = ready_rx
+            .recv()
+            .map_err(|_| RuntimeError::RuntimeStopped)??;
+        Ok(Self {
+            commands,
+            thread: Some(thread),
+            slots,
+        })
+    }
+
+    /// [`Self::spawn`] for `qwen4exp`: the same thread, channel and commands
+    /// over [`crate::qwen4::serve::Qwen4Runtime`]. That runtime keeps no
+    /// snapshots, so a resume, a decision and a snapshot request are
+    /// answered with an error rather than run.
+    fn spawn_qwen4(
+        device_ordinal: usize,
+        model_path: PathBuf,
+        config: ModelConfig,
+        runtime: RuntimeConfig,
+    ) -> Result<Self, RuntimeError> {
+        use crate::qwen4::serve::Qwen4Runtime;
+        let refuse = |what: &str| RuntimeError::Qwen4(format!("qwen4exp does not serve {what}"));
+        let (commands, receiver) = sync_channel::<RuntimeCommand>(1);
+        let (ready_tx, ready_rx) = sync_channel::<Result<SnapshotSlots, RuntimeError>>(0);
+        let thread = std::thread::Builder::new()
+            .name(format!("llmcuda-gpu-{device_ordinal}"))
+            .spawn(move || {
+                let mut runtime =
+                    match Qwen4Runtime::load(device_ordinal, &model_path, config, runtime) {
+                        Ok(runtime) => runtime,
+                        Err(error) => {
+                            let _ = ready_tx.send(Err(error));
+                            return;
+                        }
+                    };
+                if ready_tx.send(Ok(runtime.slots())).is_err() {
+                    return;
+                }
+                while let Ok(command) = receiver.recv() {
+                    match command {
+                        RuntimeCommand::Admit {
+                            req,
+                            prompt,
+                            images,
+                            snapshot,
+                            sampling,
+                            constraint,
+                            decision,
+                            reply,
+                        } => {
+                            let result = if decision.is_some() {
+                                Err(refuse("decision requests"))
+                            } else if snapshot.is_some() {
+                                Err(refuse("resuming from a snapshot"))
+                            } else {
+                                runtime.admit(req, prompt, images, sampling, constraint)
+                            };
+                            let _ = reply.send(result);
+                        }
+                        RuntimeCommand::Remove { id, reply } => {
+                            let _ = reply.send(runtime.remove(id));
+                        }
+                        RuntimeCommand::Execute { batch, reply } => {
+                            let _ = reply.send(runtime.execute(batch));
+                        }
+                        RuntimeCommand::Snapshot { reply, .. } => {
+                            let _ = reply.send(Err(refuse("snapshots")));
                         }
                         RuntimeCommand::Stop => break,
                     }

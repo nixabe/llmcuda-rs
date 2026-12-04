@@ -37,6 +37,8 @@
 //!   tensor-core repacks of the projections: every projection runs fp32
 //!   against the file's own layout.
 
+pub(crate) mod serve;
+
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
 

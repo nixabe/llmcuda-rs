@@ -454,5 +454,6 @@ fn load_qwen4(
         sparse_budget,
         sparse_block: sparse_block as u32,
         engram,
+        engram_on_host: false,
     })
 }

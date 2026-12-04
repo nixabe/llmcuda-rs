@@ -515,6 +515,10 @@ pub struct Qwen4Config {
     pub sparse_block: u32,
     /// The n-gram hash embedding, when the file has one.
     pub engram: Option<EngramConfig>,
+    /// Whether the n-gram table is held in host memory rather than on the
+    /// device. A serving choice, not a property of the file: the table is a
+    /// third of the weights and a position reads sixteen rows of it.
+    pub engram_on_host: bool,
 }
 
 impl Qwen4Config {

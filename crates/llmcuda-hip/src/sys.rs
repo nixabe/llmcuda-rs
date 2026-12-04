@@ -366,6 +366,7 @@ const COMGR_NAMES: &[&str] = &["amd_comgr_3.dll"];
 const COMGR_NAMES: &[&str] = &["libamd_comgr.so.3", "libamd_comgr.so"];
 
 /// The most memory, in MB, the Windows runtime keeps of what was freed.
+#[cfg(windows)]
 pub const RESOURCE_CACHE_MB: u32 = 64;
 
 /// Bound what the runtime keeps of freed device memory, unless the user

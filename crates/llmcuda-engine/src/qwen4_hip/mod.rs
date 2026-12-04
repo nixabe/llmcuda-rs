@@ -1472,21 +1472,30 @@ impl Run<'_> {
 
         // --- the indexer ----------------------------------------------------
         self.product(&w.index_k, &input, t, self.a(&self.s.index_keys))?;
-        let (pooled, partial) = &mut state.index[slot];
-        self.k
-            .q4
-            .index_pool(
-                self.stream,
-                ix,
-                &self.s.index_keys,
-                partial,
-                pooled,
-                &w.index_k_norm,
-                &state.d_position,
-                pos,
-                t,
-            )
-            .map_err(err)?;
+        let (pooled, partial) = &state.index[slot];
+        if (pos + t) / ix.block * ix.dim > pooled.len() {
+            return Err(err(
+                "the indexer's block keys were sized for a shorter sequence",
+            ));
+        }
+        // SAFETY: the raw keys are this pass's `t` rows, the carry and the
+        // norm a head wide, `pooled` checked above against the pass's last
+        // complete block.
+        unsafe {
+            self.k
+                .gq
+                .index_pool(
+                    self.stream,
+                    &ix,
+                    self.a(&self.s.index_keys),
+                    addr(partial, self.stream),
+                    addr(pooled, self.stream),
+                    self.a(&w.index_k_norm),
+                    self.a(&state.d_position),
+                    t,
+                )
+                .map_err(err)?;
+        }
         let sparse = !ix.is_dense(pos + t - 1);
         if sparse {
             let visible = ix.visible(pos + t - 1);
@@ -1497,32 +1506,41 @@ impl Run<'_> {
                 )));
             }
             self.product(&w.index_q, &input, t, self.a(&self.s.index_queries))?;
-            self.k
-                .q4
-                .index_query(
-                    self.stream,
-                    ix,
-                    &mut self.s.index_queries,
-                    &w.index_q_norm,
-                    &state.d_position,
-                    t,
-                )
-                .map_err(err)?;
-            self.k
-                .q4
-                .index_select(
-                    self.stream,
-                    ix,
-                    &self.s.index_queries,
-                    pooled,
-                    &mut self.s.index_scores,
-                    &mut self.s.index_blocks,
-                    &state.d_position,
-                    pos,
-                    t,
-                    self.s.index_stride,
-                )
-                .map_err(err)?;
+            // SAFETY: the queries are this pass's `t` rows of every head,
+            // the norm a head wide.
+            unsafe {
+                self.k
+                    .gq
+                    .index_query(
+                        self.stream,
+                        &ix,
+                        self.a(&self.s.index_queries),
+                        self.a(&w.index_q_norm),
+                        self.a(&state.d_position),
+                        t,
+                    )
+                    .map_err(err)?;
+            }
+            // SAFETY: the scores are `t` rows of `index_stride`, checked
+            // above against the blocks the pass's last query sees; the
+            // selection `t` rows of `keep`, sized with the scratch.
+            unsafe {
+                self.k
+                    .gq
+                    .index_select(
+                        self.stream,
+                        &ix,
+                        self.a(&self.s.index_queries),
+                        addr(pooled, self.stream),
+                        self.a(&self.s.index_scores),
+                        self.a(&self.s.index_blocks),
+                        self.a(&state.d_position),
+                        pos,
+                        t,
+                        self.s.index_stride,
+                    )
+                    .map_err(err)?;
+            }
         }
 
         self.mark("indexer")?;

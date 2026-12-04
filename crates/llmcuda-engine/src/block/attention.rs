@@ -133,6 +133,8 @@ pub enum AttentionBlockError {
     /// The integer tensor-core path rejected a repack, a quantization, or a
     /// projection launch.
     Mma(MmaError),
+    /// A sparse read's cache gather rejected a launch.
+    Sparse(llmcuda_cuda::kernels::qwen4::Qwen4Error),
     /// The fp16 tensor-core path rejected a staging or projection launch.
     Half(HgemmError),
     /// RMSNorm rejected a launch.
@@ -187,6 +189,7 @@ impl std::fmt::Display for AttentionBlockError {
             Self::Arena(e) => write!(f, "{e}"),
             Self::Attention(e) => write!(f, "{e}"),
             Self::Mma(e) => write!(f, "{e}"),
+            Self::Sparse(e) => write!(f, "sparse read: {e}"),
             Self::Half(e) => write!(f, "{e}"),
             Self::LayerOps(e) => write!(f, "{e}"),
             Self::Projection(e) => write!(f, "{e}"),
@@ -1103,6 +1106,24 @@ pub enum RopeSource<'a> {
     PerToken(&'a CudaSlice<i32>),
 }
 
+/// What a sparse attention read needs: which blocks each query row reads,
+/// and somewhere to lay their cache rows out. See
+/// [`GatedAttentionBlock::forward_sparse`].
+pub struct SparseRead<'a> {
+    pub kernels: &'a llmcuda_cuda::kernels::qwen4::Qwen4Kernels,
+    pub indexer: llmcuda_cuda::kernels::qwen4::Indexer,
+    /// `[rows][keep]`: each query row's selected blocks, ascending.
+    pub blocks: &'a CudaSlice<i32>,
+    /// `[rows]`: each query row's place in its own gathered run, which is
+    /// the rows it reads less one.
+    pub last_row: &'a CudaSlice<i32>,
+    /// The gathered key and value rows, each
+    /// [`Indexer::max_rows_read`](llmcuda_cuda::kernels::qwen4::Indexer::max_rows_read)
+    /// rows in the cache's own format.
+    pub keys: &'a mut CudaSlice<u16>,
+    pub values: &'a mut CudaSlice<u16>,
+}
+
 impl GatedAttentionBlock {
     /// Whether a batch of `tokens` is wide enough to be worth the integer
     /// tensor-core path. Shared with [`crate::block::gdn::GdnBlock`] so the
@@ -1578,6 +1599,7 @@ impl GatedAttentionBlock {
                 rope,
                 out,
                 t,
+                None,
             );
         }
         let mut narrowed = sc.narrowed(stream, t);
@@ -1591,6 +1613,47 @@ impl GatedAttentionBlock {
             rope,
             out,
             t,
+            None,
+        )
+    }
+
+    /// [`Self::forward`], with each query row reading only the cache rows
+    /// `sparse` names for it instead of every earlier position (`qwen4exp`
+    /// past its indexer's budget).
+    ///
+    /// Everything but the attention read itself is [`Self::forward`]: the
+    /// pass's keys and values are appended to `cache` as there. Then each
+    /// row's selected rows are gathered into a dense run and the row attends
+    /// over that run alone — one gather a cache half and one decode-shaped
+    /// attention launch a row, so a wide pass pays a launch a row here where
+    /// the dense read is one tile.
+    ///
+    /// `hidden_state` must hold exactly [`Self::tokens`] rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_sparse(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        sc: &mut AttnScratch,
+        hidden_state: &CudaSlice<f32>,
+        cache: &mut KvCache,
+        pos_offset: usize,
+        positions: &CudaSlice<i32>,
+        rope: RopeSource<'_>,
+        out: &mut CudaSlice<f32>,
+        sparse: SparseRead<'_>,
+    ) -> Result<(), AttentionBlockError> {
+        expect_len("block input", hidden_state.len(), self.tokens * self.hidden)?;
+        self.forward_rows(
+            stream,
+            sc,
+            hidden_state,
+            cache,
+            pos_offset,
+            positions,
+            rope,
+            out,
+            self.tokens,
+            Some(sparse),
         )
     }
 
@@ -1627,6 +1690,7 @@ impl GatedAttentionBlock {
         rope: RopeSource<'_>,
         out: &mut CudaSlice<f32>,
         t: usize,
+        sparse: Option<SparseRead<'_>>,
     ) -> Result<(), AttentionBlockError> {
         let hidden_elems = t * self.hidden;
         let q_dim = self.q_heads * self.head_dim;
@@ -1781,7 +1845,58 @@ impl GatedAttentionBlock {
         //    + 1` keys, which is the same causal bound the tiled kernels
         //    apply; step 8 has already appended every row's K and V, so the
         //    window each row reads is complete.
-        if t > 1
+        if let Some(sparse) = sparse {
+            let ix = sparse.indexer;
+            for i in 0..t {
+                let p = pos_offset + i;
+                let (blocks, rows) = (ix.blocks_read(p), ix.rows_read(p));
+                // SAFETY: row `i` of `[t][keep]`, of `[t]`, and of the
+                // `[t][q_dim]` query and output, all checked by the kernels'
+                // own length checks or sized by the scratch.
+                let chosen = unsafe {
+                    crate::viewslice::subslice(stream, sparse.blocks, i * ix.keep, ix.keep)
+                };
+                let last = unsafe { crate::viewslice::subslice(stream, sparse.last_row, i, 1) };
+                for (src, dst, words) in [
+                    (&cache.k, &mut *sparse.keys, cache.k_row),
+                    (&cache.v, &mut *sparse.values, cache.v_row),
+                ] {
+                    sparse
+                        .kernels
+                        .gather_rows(
+                            stream,
+                            src,
+                            dst,
+                            &chosen,
+                            words,
+                            blocks,
+                            ix.block,
+                            ix.tail_start(p),
+                            rows,
+                        )
+                        .map_err(AttentionBlockError::Sparse)?;
+                }
+                let q_i = unsafe {
+                    crate::viewslice::subslice(stream, &sc.query_roped, i * q_dim, q_dim)
+                };
+                let mut pregate_i =
+                    unsafe { crate::viewslice::subslice(stream, &sc.pregate, i * q_dim, q_dim) };
+                // The query is the last row of its own run: it attends to
+                // `rows` keys, as a decode step at position `rows - 1`.
+                k.mixer.forward(
+                    stream,
+                    &mut sc.decode[0],
+                    &q_i,
+                    sparse.keys,
+                    sparse.values,
+                    &mut pregate_i,
+                    1,
+                    ix.max_rows_read(),
+                    rows,
+                    &last,
+                )?;
+            }
+        } else if t > 1
             && (self.exact_decode_regime
                 || (t <= ROW_DECODE_MAX_QUERY && k.mixer.decode_split_is_available()))
         {

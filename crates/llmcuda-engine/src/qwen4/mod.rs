@@ -26,16 +26,23 @@
 //! last is for tests and tools: on a host whose disk is slow a row that is
 //! not in the page cache costs a seek, sixteen times a token.
 //!
+//! # Sparse attention
+//!
+//! An attention layer reads every earlier position only while the sequence
+//! has no more complete blocks than its indexer keeps (2,048 positions and
+//! the open block, for the shipped file). Past that each query reads the
+//! blocks the indexer scores highest for it, and the open block. The
+//! sequence carries one indexer key a block and layer; a pass folds its
+//! positions into those, and when any of its queries has more blocks than it
+//! keeps, selects per query and attends over gathered rows
+//! (`GatedAttentionBlock::forward_sparse`) — a launch a row, where the dense
+//! read is one tile.
+//!
 //! # What is not here
 //!
-//! - **The indexer's block selection.** An attention layer reads every
-//!   earlier position, which is what Qwen4 computes while a sequence has no
-//!   more blocks than the indexer keeps: [`Qwen4Model::dense_limit`]
-//!   positions (2,051 for the shipped file). A pass that would go past it is
-//!   refused.
-//! - The MTP block, images, batched decode, snapshots, and the int8
-//!   tensor-core repacks of the projections: every projection runs fp32
-//!   against the file's own layout.
+//! The MTP block, images, batched decode, snapshots, and the int8
+//! tensor-core repacks of the projections: every projection runs fp32
+//! against the file's own layout.
 
 pub(crate) mod serve;
 
@@ -46,7 +53,7 @@ use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream};
 use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::lm_head::{HeadFormat, HeadTensor, LmHeadGeometry, LmHeadKernels};
-use llmcuda_cuda::kernels::qwen4::{EngramShape, Qwen4Kernels, Streams};
+use llmcuda_cuda::kernels::qwen4::{EngramShape, Indexer, Qwen4Kernels, Streams};
 use llmcuda_gguf::{GgmlType, GgufFile};
 use llmcuda_kernels::quant;
 use llmcuda_model::config::LayerKind;
@@ -55,7 +62,7 @@ use llmcuda_model::{EngramConfig, ModelConfig};
 
 use crate::block::attention::{
     AttentionKernelSet, AttentionLayerWeights, AttnScratch, GatedAttentionBlock, KvCache,
-    RopeSource,
+    RopeSource, SparseRead,
 };
 use crate::block::gdn::{GdnBlock, GdnGeometry, GdnLayerWeights, GdnState, ProjQuant, Projection};
 use crate::block::moe::{MoeBlock, MoeLayerWeights};
@@ -142,6 +149,16 @@ struct EngramWeights {
     conv: CudaSlice<f32>,
 }
 
+/// One attention layer's indexer weights.
+struct IndexerWeights {
+    /// `[heads * dim][hidden]`.
+    q_proj: Proj,
+    /// `[dim][hidden]`.
+    k_proj: Proj,
+    q_norm: CudaSlice<f32>,
+    k_norm: CudaSlice<f32>,
+}
+
 /// One device's Qwen4 weights.
 pub struct Qwen4Model {
     config: ModelConfig,
@@ -160,6 +177,9 @@ pub struct Qwen4Model {
     mixers: Vec<[MixerWeights; 2]>,
     gdn: Vec<GdnLayerWeights>,
     attention: Vec<Arc<AttentionLayerWeights>>,
+    /// One an attention layer, in layer order.
+    indexers: Vec<IndexerWeights>,
+    indexer: Indexer,
     moe: Vec<MoeLayerWeights>,
     engram: Option<EngramWeights>,
 }
@@ -176,6 +196,19 @@ impl Qwen4Model {
         placement: EngramPlacement,
     ) -> Result<Self, Qwen4Error> {
         let config = ModelConfig::from_gguf(file).map_err(err)?;
+        Self::load_with(ctx, stream, file, config, placement)
+    }
+
+    /// As [`Self::load`], with a configuration the caller has already read
+    /// from `file` and may have set serving choices on. A test narrows the
+    /// indexer's budget here, so that a short prompt reads sparsely.
+    pub fn load_with(
+        ctx: &Arc<CudaContext>,
+        stream: &Arc<CudaStream>,
+        file: &Arc<GgufFile>,
+        config: ModelConfig,
+        placement: EngramPlacement,
+    ) -> Result<Self, Qwen4Error> {
         let q4 = config
             .qwen4
             .ok_or_else(|| err(format!("`{}` is not qwen4exp", config.architecture)))?;
@@ -236,6 +269,16 @@ impl Qwen4Model {
 
         let (mut mixers, mut gdn, mut attention, mut moe) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut indexers = Vec::new();
+        let indexer = Indexer {
+            heads: q4.indexer_heads as usize,
+            dim: q4.indexer_head_dim as usize,
+            block: q4.sparse_block as usize,
+            keep: (q4.sparse_budget / q4.sparse_block) as usize,
+            rope_dim: config.attention.rope_dim as usize,
+            theta: rope_theta,
+            eps,
+        };
         for layer in 0..config.num_layers {
             let l = Some(layer);
             let mixer = |norm, down_inject, up| -> Result<MixerWeights, Qwen4Error> {
@@ -269,22 +312,30 @@ impl Qwen4Model {
                 LayerKind::GatedDeltaNet => {
                     gdn.push(GdnLayerWeights::upload(stream, file, &directory, layer).map_err(err)?)
                 }
-                LayerKind::GatedAttention => attention.push(
-                    GatedAttentionBlock::new(
-                        Arc::clone(&attn_kernels),
-                        stream,
-                        &arena,
-                        file,
-                        &directory,
-                        &config,
-                        layer,
-                        1,
-                        eps,
-                        rope_theta,
+                LayerKind::GatedAttention => {
+                    indexers.push(IndexerWeights {
+                        q_proj: loader.proj(Role::IndexerQProj, l)?,
+                        k_proj: loader.proj(Role::IndexerKProj, l)?,
+                        q_norm: loader.floats(Role::IndexerQNorm, l)?,
+                        k_norm: loader.floats(Role::IndexerKNorm, l)?,
+                    });
+                    attention.push(
+                        GatedAttentionBlock::new(
+                            Arc::clone(&attn_kernels),
+                            stream,
+                            &arena,
+                            file,
+                            &directory,
+                            &config,
+                            layer,
+                            1,
+                            eps,
+                            rope_theta,
+                        )
+                        .map_err(err)?
+                        .shared_weights(),
                     )
-                    .map_err(err)?
-                    .shared_weights(),
-                ),
+                }
             }
             moe.push(
                 MoeLayerWeights::upload(stream, file, &directory, layer, &moe_geometry)
@@ -354,6 +405,8 @@ impl Qwen4Model {
             mixers,
             gdn,
             attention,
+            indexers,
+            indexer,
             moe,
             engram,
         })
@@ -369,11 +422,9 @@ impl Qwen4Model {
         self.streams
     }
 
-    /// Longest sequence whose attention is every earlier position: past it
-    /// the indexer drops blocks, which the device path does not implement.
-    pub fn dense_limit(&self) -> usize {
-        let q4 = self.config.qwen4.expect("a qwen4exp model");
-        (q4.sparse_budget + q4.sparse_block - 1) as usize
+    /// The sparse-attention indexer's geometry.
+    pub fn indexer(&self) -> Indexer {
+        self.indexer
     }
 
     /// One position's gathered n-gram embedding rows, dequantized on the
@@ -450,6 +501,9 @@ pub struct Qwen4State {
     engram_history: Option<CudaSlice<f32>>,
     /// The last `ngram - 1` tokens, oldest first.
     recent: Vec<u32>,
+    /// An attention layer's indexer block keys, `[max_seq / block][dim]`,
+    /// and the open block's raw-key sum, `[dim]`.
+    index: Vec<(CudaSlice<f32>, CudaSlice<f32>)>,
 }
 
 impl Qwen4State {
@@ -499,6 +553,18 @@ pub struct Qwen4Pass {
     final_hidden: CudaSlice<f32>,
     last_hidden: CudaSlice<f32>,
     logits: CudaSlice<f32>,
+
+    /// Longest sequence the indexer's score scratch covers; see
+    /// [`Self::reserve`].
+    max_positions: usize,
+    index_keys: CudaSlice<f32>,
+    index_queries: CudaSlice<f32>,
+    index_scores: CudaSlice<f32>,
+    index_blocks: CudaSlice<i32>,
+    index_last: CudaSlice<i32>,
+    index_last_host: Vec<i32>,
+    /// The rows one query reads, gathered: a cache of the indexer's budget.
+    gathered: KvCache,
 
     engram_rows: CudaSlice<i32>,
     engram_emb: CudaSlice<f32>,
@@ -593,6 +659,15 @@ impl Qwen4Pass {
             final_hidden: zeros(tokens * n)?,
             last_hidden: zeros(n)?,
             logits: zeros(config.vocab_size as usize)?,
+            max_positions: 0,
+            index_keys: zeros(tokens * model.indexer.dim)?,
+            index_queries: zeros(tokens * model.indexer.heads * model.indexer.dim)?,
+            index_scores: zeros(1)?,
+            index_blocks: Cuda::alloc_zeros::<i32>(stream, tokens * model.indexer.keep)
+                .map_err(err)?,
+            index_last: Cuda::alloc_zeros::<i32>(stream, tokens).map_err(err)?,
+            index_last_host: vec![0; tokens],
+            gathered: KvCache::new(stream, config, model.indexer.max_rows_read()).map_err(err)?,
             engram_rows: Cuda::alloc_zeros::<i32>(stream, (tokens * heads).max(1)).map_err(err)?,
             engram_emb: zeros((tokens * emb).max(1))?,
             engram_key: zeros(engram_wide.max(1))?,
@@ -604,9 +679,46 @@ impl Qwen4Pass {
         })
     }
 
+    /// Run every projection in fp32: drop the int8 tensor-core forms the
+    /// attention and MoE blocks take at prefill widths, which quantize
+    /// activations and so make a wide pass differ from a narrow one by that
+    /// quantization. With them off, any cut of a prompt into passes computes
+    /// the same arithmetic, which is what the cut-invariance gates compare.
+    pub fn disable_tensor_cores(&mut self) {
+        self.moe.disable_tensor_cores();
+        for block in &mut self.attention {
+            block.disable_tensor_cores();
+        }
+    }
+
     /// Positions per pass.
     pub fn tokens(&self) -> usize {
         self.tokens
+    }
+
+    /// Make room to score the blocks of sequences of up to `max_seq`
+    /// positions: a float a block and row of this pass, and nothing while no
+    /// sequence has more blocks than the indexer keeps. Grows, never shrinks.
+    ///
+    /// Called when a sequence is admitted, for every pass that will run it —
+    /// [`Self::run`] refuses a sequence longer than was reserved for rather
+    /// than allocate.
+    pub fn reserve(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &Qwen4Model,
+        max_seq: usize,
+    ) -> Result<(), Qwen4Error> {
+        let ix = model.indexer;
+        if max_seq > self.max_positions {
+            if max_seq / ix.block > ix.keep {
+                self.index_scores =
+                    Cuda::alloc_zeros::<f32>(stream, self.tokens * (max_seq / ix.block))
+                        .map_err(err)?;
+            }
+            self.max_positions = max_seq;
+        }
+        Ok(())
     }
 
     /// A fresh sequence of up to `max_seq` positions.
@@ -617,20 +729,19 @@ impl Qwen4Pass {
         max_seq: usize,
     ) -> Result<Qwen4State, Qwen4Error> {
         let config = &model.config;
-        if max_seq > model.dense_limit() {
-            return Err(err(format!(
-                "a qwen4exp sequence is limited to {} positions here: past that an attention \
-                 layer reads the blocks its indexer selects, which the device path does not \
-                 implement",
-                model.dense_limit()
-            )));
-        }
+        let ix = model.indexer;
+        let mut index = Vec::new();
         let (mut gdn, mut kv) = (Vec::new(), Vec::new());
         for layer in 0..config.num_layers {
             match config.layer_kind(layer) {
                 LayerKind::GatedDeltaNet => gdn.push(self.gdn.state(stream).map_err(err)?),
                 LayerKind::GatedAttention => {
-                    kv.push(KvCache::new(stream, config, max_seq).map_err(err)?)
+                    kv.push(KvCache::new(stream, config, max_seq).map_err(err)?);
+                    index.push((
+                        Cuda::alloc_zeros::<f32>(stream, (max_seq / ix.block).max(1) * ix.dim)
+                            .map_err(err)?,
+                        Cuda::alloc_zeros::<f32>(stream, ix.dim).map_err(err)?,
+                    ));
                 }
             }
         }
@@ -656,6 +767,7 @@ impl Qwen4Pass {
             max_seq,
             engram_history,
             recent: Vec::new(),
+            index,
         })
     }
 
@@ -767,18 +879,42 @@ impl Qwen4Pass {
                     gdn_slot += 1;
                 }
                 LayerKind::GatedAttention => {
-                    self.attention[attn_slot]
-                        .forward(
-                            stream,
-                            &mut self.attn_scratch,
-                            &self.mixed,
-                            &mut state.kv[attn_slot],
-                            state.position,
-                            &state.slot_view,
-                            RopeSource::Scalar(&state.rope_view),
-                            &mut self.discard,
-                        )
-                        .map_err(err)?;
+                    let sparse = self.index(stream, model, state, attn_slot, l, on)?;
+                    if sparse {
+                        self.attention[attn_slot]
+                            .forward_sparse(
+                                stream,
+                                &mut self.attn_scratch,
+                                &self.mixed,
+                                &mut state.kv[attn_slot],
+                                state.position,
+                                &state.slot_view,
+                                RopeSource::Scalar(&state.rope_view),
+                                &mut self.discard,
+                                SparseRead {
+                                    kernels: &self.q4,
+                                    indexer: model.indexer,
+                                    blocks: &self.index_blocks,
+                                    last_row: &self.index_last,
+                                    keys: &mut self.gathered.k,
+                                    values: &mut self.gathered.v,
+                                },
+                            )
+                            .map_err(err)?;
+                    } else {
+                        self.attention[attn_slot]
+                            .forward(
+                                stream,
+                                &mut self.attn_scratch,
+                                &self.mixed,
+                                &mut state.kv[attn_slot],
+                                state.position,
+                                &state.slot_view,
+                                RopeSource::Scalar(&state.rope_view),
+                                &mut self.discard,
+                            )
+                            .map_err(err)?;
+                    }
                     let out = self.attn_scratch.projected();
                     on("attn_output", l, out);
                     self.q4
@@ -892,6 +1028,99 @@ impl Qwen4Pass {
         // the vocabulary before the pass began.
         unsafe { builder.launch(cfg) }.map_err(err)?;
         Ok(())
+    }
+
+    /// The indexer for one attention layer, from `self.mixed`: fold the
+    /// pass's positions into the sequence's block keys, and when any query
+    /// of the pass sees more blocks than it keeps, choose each query's
+    /// blocks into `self.index_blocks`. Whether it chose.
+    fn index(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &Qwen4Model,
+        state: &mut Qwen4State,
+        slot: usize,
+        layer: usize,
+        on: Waypoint<'_>,
+    ) -> Result<bool, Qwen4Error> {
+        let (t, ix, n) = (self.tokens, model.indexer, model.streams.hidden);
+        let w = &model.indexers[slot];
+        let (pooled, partial) = &mut state.index[slot];
+        self.gdn
+            .project(
+                stream,
+                w.k_proj.view()?,
+                &self.mixed,
+                &mut self.index_keys,
+                n,
+                ix.dim,
+                t,
+            )
+            .map_err(err)?;
+        on("indexer_k_raw", layer, &self.index_keys);
+        self.q4
+            .index_pool(
+                stream,
+                ix,
+                &self.index_keys,
+                partial,
+                pooled,
+                &w.k_norm,
+                &state.slot_view,
+                state.position,
+                t,
+            )
+            .map_err(err)?;
+        if ix.is_dense(state.position + t - 1) {
+            return Ok(false);
+        }
+        if state.max_seq > self.max_positions {
+            return Err(err(format!(
+                "this pass reserved score scratch for sequences of up to {} positions, not {}",
+                self.max_positions, state.max_seq
+            )));
+        }
+        self.gdn
+            .project(
+                stream,
+                w.q_proj.view()?,
+                &self.mixed,
+                &mut self.index_queries,
+                n,
+                ix.heads * ix.dim,
+                t,
+            )
+            .map_err(err)?;
+        self.q4
+            .index_query(
+                stream,
+                ix,
+                &mut self.index_queries,
+                &w.q_norm,
+                &state.slot_view,
+                t,
+            )
+            .map_err(err)?;
+        self.q4
+            .index_select(
+                stream,
+                ix,
+                &self.index_queries,
+                pooled,
+                &mut self.index_scores,
+                &mut self.index_blocks,
+                &state.slot_view,
+                state.position,
+                t,
+                self.max_positions / ix.block,
+            )
+            .map_err(err)?;
+        for (i, last) in self.index_last_host.iter_mut().enumerate() {
+            *last = ix.rows_read(state.position + i) as i32 - 1;
+        }
+        Cuda::copy_from_host(stream, &self.index_last_host, &mut self.index_last, 0)
+            .map_err(err)?;
+        Ok(true)
     }
 
     /// One stream mixer: `self.residual` into `self.mixed`, and for a layer's

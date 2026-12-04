@@ -19,8 +19,14 @@
 //!   That is the recurrent state, the key/value caches, the n-gram window
 //!   and the n-gram convolution's history all carried correctly.
 //!
-//! The prompt is 19 tokens: the indexer's block selection, which begins past
-//! 2,048 positions, is not exercised (and not implemented on the device).
+//! The prompt is 19 tokens, and the indexer's block selection begins past
+//! 2,048 positions. So everything but the llama.cpp comparison is run a
+//! second time with the indexer's budget narrowed to two blocks of four, in
+//! the reference and on the device alike: every query from the twelfth
+//! position on then chooses among more blocks than it keeps, in one pass, a
+//! position at a time, and in pieces. That holds the device's selection and
+//! sparse read to the reference's; what holds the reference's reading to
+//! llama.cpp at real depth is `qwen4_long.rs`.
 #[allow(dead_code)]
 mod qwen4_common;
 
@@ -44,6 +50,17 @@ fn argmax(x: &[f32]) -> usize {
 
 #[test]
 fn the_device_forward_matches_the_reference_and_llama_cpp() {
+    run(None);
+}
+
+#[test]
+fn a_narrowed_indexer_reads_the_blocks_the_reference_reads() {
+    run(Some(8));
+}
+
+/// The whole comparison, with the indexer's budget as the file has it or
+/// narrowed to `budget` positions.
+fn run(budget: Option<u32>) {
     let Some(path) = std::env::var_os("LLMCUDA_QWEN4_MODEL") else {
         println!("SKIPPED: set LLMCUDA_QWEN4_MODEL to the first shard of a qwen4exp GGUF");
         return;
@@ -74,7 +91,10 @@ fn the_device_forward_matches_the_reference_and_llama_cpp() {
     let t = tokens.len();
 
     // --- the reference, free-running, every tap kept ----------------------
-    let h = qwen4_common::hparams(&file);
+    let mut h = qwen4_common::hparams(&file);
+    if let Some(budget) = budget {
+        h.config.qwen4.as_mut().expect("qwen4exp").sparse_budget = budget;
+    }
     let weights = qwen4_common::FileWeights::new(&file);
     let mut reference: HashMap<String, Vec<Vec<f32>>> = HashMap::new();
     let key = |name: &str, layer: usize| {
@@ -98,10 +118,24 @@ fn the_device_forward_matches_the_reference_and_llama_cpp() {
     // --- the device --------------------------------------------------------
     let started = std::time::Instant::now();
     let shared = Arc::new(llmcuda_gguf::GgufFile::open(&path).expect("the model parses"));
-    let model =
-        Qwen4Model::load(&ctx, &stream, &shared, EngramPlacement::Mapped).expect("the model loads");
+    let model = Qwen4Model::load_with(
+        &ctx,
+        &stream,
+        &shared,
+        h.config.clone(),
+        EngramPlacement::Mapped,
+    )
+    .expect("the model loads");
+    let ix = model.indexer();
+    println!(
+        "indexer keeps {} blocks of {}: {} of {t} positions choose among more",
+        ix.keep,
+        ix.block,
+        (0..t).filter(|&p| !ix.is_dense(p)).count()
+    );
     println!("loaded in {:.1} s", started.elapsed().as_secs_f64());
     let mut pass = Qwen4Pass::new(&ctx, &stream, &model, t).expect("the pass builds");
+    pass.reserve(&stream, &model, 64).expect("score scratch");
     let mut state = pass.new_state(&stream, &model, 64).expect("a state");
 
     let mut occurrence: HashMap<String, usize> = HashMap::new();
@@ -164,6 +198,7 @@ fn the_device_forward_matches_the_reference_and_llama_cpp() {
 
     // --- the same prompt at other pass shapes ------------------------------
     let mut one = Qwen4Pass::new(&ctx, &stream, &model, 1).expect("a decode-width pass");
+    one.reserve(&stream, &model, 64).expect("score scratch");
     let mut state = one.new_state(&stream, &model, 64).expect("a state");
     for &token in &tokens {
         one.run(&stream, &model, &mut state, &[token])
@@ -181,6 +216,8 @@ fn the_device_forward_matches_the_reference_and_llama_cpp() {
     let split = 12;
     let mut first = Qwen4Pass::new(&ctx, &stream, &model, split).expect("a pass");
     let mut second = Qwen4Pass::new(&ctx, &stream, &model, t - split).expect("a pass");
+    first.reserve(&stream, &model, 64).expect("score scratch");
+    second.reserve(&stream, &model, 64).expect("score scratch");
     let mut state = first.new_state(&stream, &model, 64).expect("a state");
     first
         .run(&stream, &model, &mut state, &tokens[..split])
@@ -205,9 +242,11 @@ fn the_device_forward_matches_the_reference_and_llama_cpp() {
         assert!(*cos >= 0.99999, "{name}: worst cosine {cos}");
     }
     assert!(against_reference.cosine_similarity >= 0.999_999);
-    assert!(against_llama.cosine_similarity >= 0.995);
+    if budget.is_none() {
+        assert!(against_llama.cosine_similarity >= 0.995);
+        assert_eq!(argmax(&logits), argmax(golden.logits()));
+    }
     assert!(r.cosine_similarity >= 0.999_999 && r2.cosine_similarity >= 0.999_999);
-    assert_eq!(argmax(&logits), argmax(golden.logits()));
     assert_eq!(argmax(&logits), argmax(&ref_logits));
     assert_eq!(argmax(&stepped), argmax(&logits));
     assert_eq!(argmax(&pieces), argmax(&logits));

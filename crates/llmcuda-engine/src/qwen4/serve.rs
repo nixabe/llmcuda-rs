@@ -220,12 +220,16 @@ impl Qwen4Runtime {
         if !images.is_empty() {
             return Err(RuntimeError::VisionNotEnabled);
         }
-        // The whole sequence's cache, reserved for its whole life. A
-        // sequence longer than the model's dense limit is refused here.
-        let state =
-            self.passes[0]
-                .1
-                .new_state(&self.stream, &self.model, req.full_seq_len() as usize)?;
+        // The whole sequence's cache, reserved for its whole life.
+        let max_seq = req.full_seq_len() as usize;
+        // The one device allocation a request can cause, here at admission:
+        // score scratch for a sequence longer than any before it.
+        for (_, pass) in &mut self.passes {
+            pass.reserve(&self.stream, &self.model, max_seq)?;
+        }
+        let state = self.passes[0]
+            .1
+            .new_state(&self.stream, &self.model, max_seq)?;
         self.sequences.insert(
             req.id,
             Sequence {

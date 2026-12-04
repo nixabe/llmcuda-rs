@@ -288,7 +288,18 @@ int main(int argc, char ** argv) {
     int32_t n = llama_tokenize(vocab, prompt, (int32_t) strlen(prompt),
                                tokens.data(), (int32_t) tokens.size(),
                                /*add_special =*/ true, /*parse_special =*/ true);
+    if (n < 0) {
+        // A negative count is the size the prompt needs.
+        tokens.resize((size_t) -n);
+        n = llama_tokenize(vocab, prompt, (int32_t) strlen(prompt),
+                           tokens.data(), (int32_t) tokens.size(),
+                           /*add_special =*/ true, /*parse_special =*/ true);
+    }
     if (n < 0) { fprintf(stderr, "tokenize failed (%d)\n", n); return 1; }
+    if (n > (int32_t) cp.n_ctx) {
+        fprintf(stderr, "prompt is %d tokens, the capture context holds %u\n", n, cp.n_ctx);
+        return 1;
+    }
     tokens.resize(n);
 
     printf("add_bos=%d n_tokens=%d\n", (int) llama_vocab_get_add_bos(vocab), n);

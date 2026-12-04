@@ -1331,6 +1331,49 @@ pub fn iq4_xs_scales(block: &[u8; BLOCK_IQ4_XS_BYTES]) -> [f32; QK_K / 32] {
     })
 }
 
+/// Quantizes 256 values into an IQ4_XS superblock.
+///
+/// Not a port of llama.cpp's search-based `quantize_row_iq4_nl_impl`: the
+/// superblock scale puts the largest sub-block at the top multiplier, each
+/// sub-block takes the multiplier nearest its own range, and each element the
+/// nearest table value. It exists so tests can build well-formed blocks that
+/// exercise every field; a file's blocks come from llama.cpp.
+pub fn quantize_iq4_xs(x: &[f32; QK_K]) -> [u8; BLOCK_IQ4_XS_BYTES] {
+    let mut block = [0u8; BLOCK_IQ4_XS_BYTES];
+    let amax = x.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    // The table spans -127..113; 120 keeps both signs inside it.
+    let d = f16::from_f32(amax / (31.0 * 120.0));
+    block[..2].copy_from_slice(&d.to_bits().to_le_bytes());
+    let d = d.to_f32();
+    let mut scales_h = 0u16;
+    for ib in 0..QK_K / 32 {
+        let sub = &x[ib * 32..][..32];
+        let sub_max = sub.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let step = if d > 0.0 {
+            (sub_max / (d * 120.0)).round().clamp(1.0, 31.0)
+        } else {
+            1.0
+        };
+        let ls = 32 + step as u8;
+        block[4 + ib / 2] |= (ls & 0xF) << (4 * (ib % 2));
+        scales_h |= u16::from(ls >> 4) << (2 * ib);
+        let dl = d * step;
+        for (j, &v) in sub.iter().enumerate() {
+            let target = if dl > 0.0 { v / dl } else { 0.0 };
+            let index = (0..16u8)
+                .min_by(|&a, &b| {
+                    let da = (f32::from(IQ4NL_VALUES[usize::from(a)]) - target).abs();
+                    let db = (f32::from(IQ4NL_VALUES[usize::from(b)]) - target).abs();
+                    da.total_cmp(&db)
+                })
+                .expect("sixteen candidates");
+            block[8 + ib * 16 + j % 16] |= index << (4 * (j / 16));
+        }
+    }
+    block[2..4].copy_from_slice(&scales_h.to_le_bytes());
+    block
+}
+
 /// Dequantize a whole IQ4_XS row, in fp32 as llama.cpp does.
 pub fn dequantize_row_iq4_xs(bytes: &[u8]) -> Result<Vec<f32>, BlockSizeError> {
     whole_blocks(bytes, BLOCK_IQ4_XS_BYTES, "iq4_xs row")?;
@@ -1751,5 +1794,23 @@ mod row_tests {
         // Untouched sub-blocks have ls = 0: d * -32, index 0.
         assert_eq!(row[0], 0.25 * -32.0 * -127.0);
         assert!(dequantize_row_iq4_xs(&block[1..]).is_err());
+    }
+
+    #[test]
+    fn iq4_xs_round_trips_within_its_table_spacing() {
+        let mut rng = crate::rng::Xorshift64Star::new(0x1A45E);
+        let mut x = [0.0f32; QK_K];
+        // Sub-blocks of different ranges, so the multipliers differ.
+        for (i, v) in rng.vec_f32(QK_K, -1.0, 1.0).into_iter().enumerate() {
+            x[i] = v * 0.01 * (1 + i / 32) as f32;
+        }
+        let block = quantize_iq4_xs(&x);
+        let back = dequantize_row_iq4_xs(&block).unwrap();
+        let scales = iq4_xs_scales(&block);
+        assert!(scales.windows(2).any(|w| w[0] != w[1]));
+        for (i, (a, b)) in x.iter().zip(&back).enumerate() {
+            // Adjacent table values are at most 24 apart.
+            assert!((a - b).abs() <= 13.0 * scales[i / 32].abs(), "element {i}");
+        }
     }
 }

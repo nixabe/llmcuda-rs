@@ -1006,6 +1006,7 @@ pub(crate) fn quantized_tensor<'f>(
         GgmlType::Q4_0 => ExpertQuant::Q4_0,
         GgmlType::Q4K => ExpertQuant::Q4K,
         GgmlType::Q5K => ExpertQuant::Q5K,
+        GgmlType::Iq4Xs => ExpertQuant::Iq4Xs,
         found => return Err(MoeBlockError::UnsupportedExpertType { name, found }),
     };
     // The *file's* stride, not the device's: this is validating GGUF bytes.

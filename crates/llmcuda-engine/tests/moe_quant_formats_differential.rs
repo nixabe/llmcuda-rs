@@ -144,6 +144,15 @@ fn pack(quant: ExpertQuant, src: &[f32]) -> (Vec<u8>, Vec<f32>) {
                 back.extend_from_slice(&dequantize_q5_k(&b));
             }
         }
+        ExpertQuant::Iq4Xs => {
+            for x in src.as_chunks::<QK_K>().0 {
+                let b = llmcuda_kernels::quant::quantize_iq4_xs(x);
+                bytes.extend_from_slice(&b);
+                back.extend_from_slice(
+                    &llmcuda_kernels::quant::dequantize_row_iq4_xs(&b).expect("one superblock"),
+                );
+            }
+        }
     }
     (bytes, back)
 }
@@ -354,6 +363,11 @@ fn the_q5_k_expert_prologue_matches_the_scalar_reference() {
     check_widths(ExpertQuant::Q5K, "q5_K", false);
 }
 
+#[test]
+fn the_iq4_xs_expert_prologue_matches_the_scalar_reference() {
+    check_widths(ExpertQuant::Iq4Xs, "iq4_xs", false);
+}
+
 /// The two formats the shipped files use, on the fp32 path, through the same
 /// synthetic harness.
 ///
@@ -483,6 +497,7 @@ fn the_shared_expert_reads_the_community_formats() {
         (ExpertQuant::Q4_0, "q4_0"),
         (ExpertQuant::Q4K, "q4_K"),
         (ExpertQuant::Q5K, "q5_K"),
+        (ExpertQuant::Iq4Xs, "iq4_xs"),
     ] {
         for width in [1usize, 4, 8] {
             check_shared(q, l, false, width);

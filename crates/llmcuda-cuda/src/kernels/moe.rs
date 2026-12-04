@@ -87,6 +87,9 @@ const QK4_0: usize = 32;
 const BLOCK_Q4_0_BYTES: usize = 18;
 const BLOCK_Q4_K_BYTES: usize = 144;
 const BLOCK_Q5_K_BYTES: usize = 176;
+/// `block_iq4_xs`: fp16 scale, 16 bits of sub-block scale high bits, four
+/// bytes of their low nibbles, 128 bytes of indices.
+const BLOCK_IQ4_XS_BYTES: usize = 136;
 const BLOCK_Q6_K_BYTES: usize = 210;
 
 /// Bytes per Q6_K superblock once it is on the device.
@@ -306,6 +309,11 @@ pub enum ExpertQuant {
     Q4K,
     /// 256 elements per 176-byte superblock, affine, with a fifth bit plane.
     Q5K,
+    /// 256 elements per 136-byte superblock: 4-bit indices into a fixed
+    /// non-linear table, a 6-bit multiplier per 32 elements. Community, as
+    /// the three above: unsloth's `UD-Q4_K_M` of Qwen4-35B-A3B stores eight
+    /// layers' gate and up stacks in it.
+    Iq4Xs,
 }
 
 impl ExpertQuant {
@@ -317,6 +325,7 @@ impl ExpertQuant {
             Self::Q4_0 => 2,
             Self::Q4K => 3,
             Self::Q5K => 4,
+            Self::Iq4Xs => 5,
         }
     }
 
@@ -339,7 +348,7 @@ impl ExpertQuant {
     /// The tuned families are instantiated at two formats and must stay at
     /// exactly two; everything else routes to the plain path.
     pub const fn is_community(self) -> bool {
-        matches!(self, Self::Q4_0 | Self::Q4K | Self::Q5K)
+        matches!(self, Self::Q4_0 | Self::Q4K | Self::Q5K | Self::Iq4Xs)
     }
 
     /// Elements per serialized block.
@@ -348,7 +357,7 @@ impl ExpertQuant {
             Self::Q6K => QK_K,
             Self::Q8_0 => QK8_0,
             Self::Q4_0 => QK4_0,
-            Self::Q4K | Self::Q5K => QK_K,
+            Self::Q4K | Self::Q5K | Self::Iq4Xs => QK_K,
         }
     }
 
@@ -363,6 +372,7 @@ impl ExpertQuant {
             Self::Q4_0 => BLOCK_Q4_0_BYTES,
             Self::Q4K => BLOCK_Q4_K_BYTES,
             Self::Q5K => BLOCK_Q5_K_BYTES,
+            Self::Iq4Xs => BLOCK_IQ4_XS_BYTES,
         }
     }
 
@@ -389,6 +399,7 @@ impl ExpertQuant {
             Self::Q4_0 => BLOCK_Q4_0_BYTES,
             Self::Q4K => BLOCK_Q4_K_BYTES,
             Self::Q5K => BLOCK_Q5_K_BYTES,
+            Self::Iq4Xs => BLOCK_IQ4_XS_BYTES,
         }
     }
 }
@@ -796,7 +807,49 @@ __device__ __forceinline__ void dequant_tile_k_affine(
     }
 }
 
-// The community ladder. All five formats, in its own function, called only
+// IQ4_XS: 256 elements per 136-byte superblock -- the fp16 scale `d`, sixteen
+// bits of sub-block scale high bit-pairs, four bytes of their low nibbles,
+// then eight 32-element sub-blocks of sixteen index bytes each. An element is
+// `d * (ls - 32) * kvalues_iq4nl[index]`, with `ls` the sub-block's 6-bit
+// multiplier (`dequantize_row_iq4_xs`, `ggml-quants.c`).
+//
+// Within a sub-block byte `k` holds elements `k` and `k + 16`, as Q4_0 does,
+// so a lane's four consecutive elements are four consecutive bytes through
+// one nibble. The sixteen table values ride in two 64-bit constants, a byte
+// each: NVRTC compiles a string, and a constant array would be a global.
+__device__ __forceinline__ void dequant_tile_iq4_xs(
+    const unsigned char* __restrict__ src, long long i0, int wlane, float* out
+) {
+    // kvalues_iq4nl: -127 -104 -83 -65 -49 -35 -22 -10 | 1 13 25 38 53 69 89 113
+    const unsigned long long LO = 0xF6EADDCFBFAD9881ull;
+    const unsigned long long HI = 0x7159453526190D01ull;
+
+    long long i = i0 + 4 * wlane;
+    const unsigned char* base = src + (i >> 8) * 136;
+    int r  = (int)(i & 255);
+    int ib = r >> 5;
+    int l  = r & 31;
+
+    float d = load_half_le(base);
+    unsigned int scales_h = (unsigned int)base[2] | ((unsigned int)base[3] << 8);
+    int ls = (int)((base[4 + (ib >> 1)] >> (4 * (ib & 1))) & 0xFu)
+           | (int)(((scales_h >> (2 * ib)) & 3u) << 4);
+    // `d * (ls - 32)` first, then the table value, as the reference does.
+    float dl = d * (float)(ls - 32);
+
+    const unsigned char* qp = base + 8 + ib * 16 + (l & 15);
+    int high = l >> 4;
+
+    #pragma unroll
+    for (int t = 0; t < MOE_TN; ++t) {
+        unsigned int q = qp[t];
+        unsigned int idx = high ? (q >> 4) : (q & 0xFu);
+        signed char k = (signed char)(((idx & 8u) ? HI : LO) >> (8 * (idx & 7u)));
+        out[t] = dl * (float)k;
+    }
+}
+
+// The community ladder. All six formats, in its own function, called only
 // from the `_community` kernels -- so the tuned kernels' `dequant_tile_ct`
 // below pays nothing for any of this existing.
 //
@@ -817,7 +870,8 @@ __device__ __forceinline__ void dequant_tile_community(
     else if (quant == 1) dequant_tile_q8_0_wide(src, i0, wlane, out);
     else if (quant == 2) dequant_tile_q4_0(src, i0, wlane, out);
     else if (quant == 3) dequant_tile_k_affine<false>(src, i0, wlane, out);
-    else                 dequant_tile_k_affine<true>(src, i0, wlane, out);
+    else if (quant == 4) dequant_tile_k_affine<true>(src, i0, wlane, out);
+    else                 dequant_tile_iq4_xs(src, i0, wlane, out);
 }
 
 // The GEMM prologue, with the format as a **compile-time** parameter.
@@ -6365,11 +6419,14 @@ mod tests {
                 "dequant_tile_ct has no arm mapping {code} to {body}",
             );
             assert!(
-                MOE_SRC.contains(&format!("(quant == {code}) {body}"))
-                    || (code == 4 && MOE_SRC.contains(&format!("else                 {body}"))),
+                MOE_SRC.contains(&format!("(quant == {code}) {body}")),
                 "dequant_tile_community has no arm mapping {code} to {body}",
             );
         }
+        // IQ4_XS is community-only: the last arm of the ladder, and no
+        // compile-time instantiation.
+        assert_eq!(ExpertQuant::Iq4Xs.code(), 5);
+        assert!(MOE_SRC.contains("else                 dequant_tile_iq4_xs(src"));
     }
 
     #[test]

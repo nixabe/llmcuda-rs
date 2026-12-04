@@ -217,6 +217,7 @@ pub fn quant_code(q: ExpertQuant) -> i32 {
         ExpertQuant::Q4_0 => 2,
         ExpertQuant::Q4K => 3,
         ExpertQuant::Q5K => 4,
+        ExpertQuant::Iq4Xs => 5,
     }
 }
 

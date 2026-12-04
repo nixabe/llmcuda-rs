@@ -15,8 +15,11 @@
 //! Only the sets the engine has been brought up on here are present: what
 //! `inkling2_loop` runs on. That is [`layer_ops`], the fp16 GEMM ([`hgemm`],
 //! without its vendor-library path), [`inkling`], the expert router
-//! ([`k2_route`]) and the Q8_0 split ([`q8_repack`]). The Qwen kernel sets
-//! — Gated DeltaNet, the MoE dispatch, the int8 GEMMs — are not here.
+//! ([`k2_route`]) and the Q8_0 split ([`q8_repack`]). Of the Qwen kernel
+//! sets, the Gated DeltaNet's are here — the decode step ([`gdn`]), the
+//! prefill scan and its chunked reference ([`gdn_chunked`], whose CUDA
+//! source is plain dialect, [`PORTABLE_SETS`]). The MoE dispatch and the
+//! int8 GEMMs are not.
 //!
 //! The vision tower's set ([`vision`]) is: its elementwise and row kernels
 //! are ported like the rest, and its three binary16 GEMMs, which the CUDA
@@ -44,6 +47,14 @@ pub mod attention;
 #[allow(rustdoc::broken_intra_doc_links)]
 #[path = "../../../llmcuda-cuda/src/kernels/dspark.rs"]
 pub mod dspark;
+// Its documentation links to neighbours it has in the CUDA crate.
+#[allow(rustdoc::broken_intra_doc_links)]
+#[path = "../../../llmcuda-cuda/src/kernels/gdn.rs"]
+pub mod gdn;
+// Its documentation links to neighbours it has in the CUDA crate.
+#[allow(rustdoc::broken_intra_doc_links)]
+#[path = "../../../llmcuda-cuda/src/kernels/gdn_chunked.rs"]
+pub mod gdn_chunked;
 // Its documentation links to neighbours it has in the CUDA crate.
 #[allow(rustdoc::broken_intra_doc_links)]
 #[path = "../../../llmcuda-cuda/src/kernels/hgemm.rs"]
@@ -83,6 +94,7 @@ pub const RUST_KERNELS_SRC: &str = concat!(
     include_str!("../../../../device-kernels/src/inkling_decode.rs"),
     include_str!("../../../../device-kernels/src/k2.rs"),
     include_str!("../../../../device-kernels/src/vision.rs"),
+    include_str!("../../../../device-kernels/src/gdn.rs"),
 );
 
 /// The text of one function of [`RUST_KERNELS_SRC`], from its `fn` line to
@@ -116,6 +128,7 @@ const PORTED_SRC: &str = concat!(
     include_str!("ported/inkling_decode.h"),
     include_str!("ported/k2_dispatch.h"),
     include_str!("ported/vision.h"),
+    include_str!("ported/gdn.h"),
 );
 
 /// Lanes of a warp the ported kernels are written for.
@@ -172,7 +185,7 @@ const ATTENTION_SRC: &str = include_str!("native/attention.h");
 /// Kernel sets whose CUDA source is written in the shared dialect alone —
 /// no inline PTX, no tensor-core instruction — and is compiled here as the
 /// launcher carries it.
-pub const PORTABLE_SETS: &[&str] = &["dspark"];
+pub const PORTABLE_SETS: &[&str] = &["dspark", "gdn chunked"];
 
 /// What a launcher compiles when this backend has no kernels for its set.
 pub const NO_SOURCE: &str =

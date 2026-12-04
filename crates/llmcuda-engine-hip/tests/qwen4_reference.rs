@@ -159,9 +159,10 @@ fn every_layer_tracks_the_reference() {
     let stream = Hip::default_stream(&ctx);
     let model =
         Qwen4Model::load(&ctx, &stream, &file, EngramPlacement::Mapped).expect("the model loads");
-    let tokens: Vec<u32> = vec![
-        760, 3974, 13477, 38063, 34088, 916, 279, 15678, 5562, 13, 576,
-    ];
+    // Forty positions: wide enough that the pass takes the wave-matrix
+    // products for its projections (16 columns) and its routed experts (32
+    // positions), which the decode-width test above never reaches.
+    let tokens: Vec<u32> = (0..40u32).map(|i| (i * 7919 + 13) % 150_000).collect();
     let t = tokens.len();
 
     let h = qwen4_common::hparams(&file);

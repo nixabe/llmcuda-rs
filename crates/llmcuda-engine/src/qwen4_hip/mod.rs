@@ -38,7 +38,7 @@ use llmcuda_backend::{Backend, DeviceAddress};
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::gdn::{GdnKernels, GdnScratch};
 use llmcuda_cuda::kernels::gdn_chunked::{GdnChunkedKernels, GdnChunkedScratch};
-use llmcuda_cuda::kernels::gq::{Format, GqKernels, Matrix, Q8_1_BLOCK, Q8_1_BYTES};
+use llmcuda_cuda::kernels::gq::{Format, GqKernels, MMA_CHUNK, Matrix, Q8_1_BLOCK, Q8_1_BYTES};
 use llmcuda_cuda::kernels::qwen4::{EngramShape, Indexer, Qwen4Kernels, Streams};
 use llmcuda_gguf::{GgmlType, GgufFile};
 use llmcuda_kernels::quant;
@@ -1062,6 +1062,39 @@ impl Qwen4Pass {
     }
 }
 
+/// Columns from which a quantized projection runs on the wave matrix
+/// multiply rather than the integer vector dots.
+const MMA_MIN_COLUMNS: usize = 16;
+/// Rows below which a projection stays on the vector dots: a block of the
+/// wave-matrix product is 128 rows.
+const MMA_MIN_ROWS: usize = 64;
+/// Positions from which a pass runs its routed experts on the wave matrix
+/// multiply: 8 pairs a position over 256 experts, so that at this width
+/// an expert averages one pair.
+const MMA_MIN_EXPERT_POSITIONS: usize = 32;
+
+/// A product's input: fp32 columns, and the q8_1 copy the vector dots read,
+/// made by the first product that needs it.
+struct Input {
+    x: DeviceAddress,
+    ldx: usize,
+    cols: usize,
+    q8: DeviceAddress,
+    quantized: std::cell::Cell<bool>,
+}
+
+impl Input {
+    fn new(x: DeviceAddress, ldx: usize, cols: usize, q8: DeviceAddress) -> Self {
+        Self {
+            x,
+            ldx,
+            cols,
+            q8,
+            quantized: std::cell::Cell::new(false),
+        }
+    }
+}
+
 /// One pass's launches.
 struct Run<'a> {
     stream: &'a Arc<CudaStream>,
@@ -1088,7 +1121,7 @@ impl Run<'_> {
 
     /// `dst[c] = w x[c]` for `ncols` columns of `x` (a column every `ldx`
     /// floats), `dst` a column every `w.rows`; quantizes `x` into `q8`
-    /// first unless the weight is a float format.
+    /// first if the product reads it so.
     #[allow(clippy::too_many_arguments)]
     fn project(
         &self,
@@ -1099,24 +1132,60 @@ impl Run<'_> {
         q8: DeviceAddress,
         dst: DeviceAddress,
     ) -> Result<(), Qwen4Error> {
+        let input = Input::new(x, ldx, w.cols, q8);
+        self.product(w, &input, ncols, dst)
+    }
+
+    /// `dst[c] = w x[c]`, by the product the shape calls for: the wave
+    /// matrix multiply over the fp32 activations for a pass of
+    /// [`MMA_MIN_COLUMNS`] or more against a matrix of at least
+    /// [`MMA_MIN_ROWS`] rows, the float matrix-vector product for a float
+    /// weight, and otherwise the integer vector dots over the input's q8_1
+    /// copy, made on first need.
+    fn product(
+        &self,
+        w: &Mat,
+        input: &Input,
+        ncols: usize,
+        dst: DeviceAddress,
+    ) -> Result<(), Qwen4Error> {
         let m = w.matrix(self.stream);
+        let gq = &self.k.gq;
         // SAFETY: every buffer is scratch sized for the widest pass and
         // every column count is this pass's, at most that; `w` is a whole
         // tensor of the file, its shape the loader's.
         unsafe {
             if w.is_float() {
-                self.k
-                    .gq
-                    .matmul_float(self.stream, &m, x, ldx, ncols, dst, w.rows, false)
-                    .map_err(err)
+                gq.matmul_float(
+                    self.stream,
+                    &m,
+                    input.x,
+                    input.ldx,
+                    ncols,
+                    dst,
+                    w.rows,
+                    false,
+                )
+                .map_err(err)
+            } else if ncols >= MMA_MIN_COLUMNS && w.rows >= MMA_MIN_ROWS && gq.has_mma(&m) {
+                gq.matmul_mma(
+                    self.stream,
+                    &m,
+                    input.x,
+                    input.ldx,
+                    ncols,
+                    dst,
+                    w.rows,
+                    false,
+                )
+                .map_err(err)
             } else {
-                self.k
-                    .gq
-                    .quantize(self.stream, x, ldx, w.cols, ncols, q8)
-                    .map_err(err)?;
-                self.k
-                    .gq
-                    .matmul_q8(self.stream, &m, q8, ncols, dst, w.rows, false)
+                if !input.quantized.get() {
+                    gq.quantize(self.stream, input.x, input.ldx, input.cols, ncols, input.q8)
+                        .map_err(err)?;
+                    input.quantized.set(true);
+                }
+                gq.matmul_q8(self.stream, &m, input.q8, ncols, dst, w.rows, false)
                     .map_err(err)
             }
         }
@@ -1243,30 +1312,15 @@ impl Run<'_> {
                 self.m.eps,
             )
             .map_err(err)?;
-        let (normalized, qa) = (self.a(&self.s.normalized), self.a(&self.s.qa));
-        self.project(&w.down, normalized, wide, t, qa, self.a(&self.s.bottleneck))?;
+        let input = Input::new(self.a(&self.s.normalized), wide, wide, self.a(&self.s.qa));
+        self.product(&w.down, &input, t, self.a(&self.s.bottleneck))?;
         self.k
             .q4
             .mix_bottleneck(self.stream, g, &mut self.s.bottleneck, t, g.rank)
             .map_err(err)?;
         if let Some(inject) = &w.inject {
-            // The activations `down` quantized are this product's too.
-            let mat = inject.matrix(self.stream);
-            // SAFETY: as `project`.
-            unsafe {
-                self.k
-                    .gq
-                    .matmul_q8(
-                        self.stream,
-                        &mat,
-                        qa,
-                        t,
-                        self.a(&self.s.inject),
-                        g.streams,
-                        false,
-                    )
-                    .map_err(err)?;
-            }
+            // The same input as `down`, and its q8_1 copy if that made one.
+            self.product(inject, &input, t, self.a(&self.s.inject))?;
             let linear = Streams { rank: 0, ..g };
             self.k
                 .q4
@@ -1309,31 +1363,12 @@ impl Run<'_> {
         if w.qkv_gate.rows != stride || w.beta_alpha.rows != 2 * vh {
             return Err(err("a Gated DeltaNet projection's rows"));
         }
-        let (mixed, qa) = (self.a(&self.s.mixed), self.a(&self.s.qa));
-        // One quantization of `mixed` for both projections.
+        // One input, and at most one q8_1 copy of it, for both projections.
+        let input = Input::new(self.a(&self.s.mixed), n, n, self.a(&self.s.qa));
+        self.product(&w.qkv_gate, &input, t, self.a(&self.s.qkvz))?;
+        self.product(&w.beta_alpha, &input, t, self.a(&self.s.ba))?;
         // SAFETY: as `project`.
         unsafe {
-            self.k
-                .gq
-                .quantize(self.stream, mixed, n, n, t, qa)
-                .map_err(err)?;
-            for (mat, dst, rows) in [
-                (&w.qkv_gate, self.a(&self.s.qkvz), stride),
-                (&w.beta_alpha, self.a(&self.s.ba), 2 * vh),
-            ] {
-                self.k
-                    .gq
-                    .matmul_q8(
-                        self.stream,
-                        &mat.matrix(self.stream),
-                        qa,
-                        t,
-                        dst,
-                        rows,
-                        false,
-                    )
-                    .map_err(err)?;
-            }
             self.k
                 .gq
                 .gdn_conv(
@@ -1431,10 +1466,12 @@ impl Run<'_> {
         let a = m.config.attention;
         let (qh, kvh, d) = (a.q_heads as usize, a.kv_heads as usize, a.head_dim as usize);
         let pos = state.position;
-        let (mixed, qa) = (self.a(&self.s.mixed), self.a(&self.s.qa));
+        let qa = self.a(&self.s.qa);
+        // Every projection here reads `mixed`: one q8_1 copy at most.
+        let input = Input::new(self.a(&self.s.mixed), n, n, qa);
 
         // --- the indexer ----------------------------------------------------
-        self.project(&w.index_k, mixed, n, t, qa, self.a(&self.s.index_keys))?;
+        self.product(&w.index_k, &input, t, self.a(&self.s.index_keys))?;
         let (pooled, partial) = &mut state.index[slot];
         self.k
             .q4
@@ -1459,7 +1496,7 @@ impl Run<'_> {
                     self.s.index_stride
                 )));
             }
-            self.project(&w.index_q, mixed, n, t, qa, self.a(&self.s.index_queries))?;
+            self.product(&w.index_q, &input, t, self.a(&self.s.index_queries))?;
             self.k
                 .q4
                 .index_query(
@@ -1491,30 +1528,11 @@ impl Run<'_> {
         self.mark("indexer")?;
 
         // --- attention ------------------------------------------------------
+        self.product(&w.q, &input, t, self.a(&self.s.qfull))?;
+        self.product(&w.k, &input, t, self.a(&self.s.kraw))?;
+        self.product(&w.v, &input, t, self.a(&self.s.vraw))?;
         // SAFETY: as `project`.
         unsafe {
-            self.k
-                .gq
-                .quantize(self.stream, mixed, n, n, t, qa)
-                .map_err(err)?;
-            for (mat, dst) in [
-                (&w.q, self.a(&self.s.qfull)),
-                (&w.k, self.a(&self.s.kraw)),
-                (&w.v, self.a(&self.s.vraw)),
-            ] {
-                let mm = mat.matrix(self.stream);
-                if mat.is_float() {
-                    self.k
-                        .gq
-                        .matmul_float(self.stream, &mm, mixed, n, t, dst, mat.rows, false)
-                        .map_err(err)?;
-                } else {
-                    self.k
-                        .gq
-                        .matmul_q8(self.stream, &mm, qa, t, dst, mat.rows, false)
-                        .map_err(err)?;
-                }
-            }
             let (kc, vc) = &state.kv[slot];
             self.k
                 .gq
@@ -1572,45 +1590,41 @@ impl Run<'_> {
         let moe = m.config.moe().expect("checked at load");
         let (e, k) = (moe.num_experts as usize, moe.experts_per_token as usize);
         let pairs = t * k;
-        let width = GqKernels::moe_width(t);
-        let max_chunks = GqKernels::max_chunks(pairs, e, width);
-        let (mixed, qa, qb) = (
-            self.a(&self.s.mixed),
-            self.a(&self.s.qa),
-            self.a(&self.s.qb),
-        );
+        let inter = w.gate.rows;
         let sh_inter = w.shared_gate.rows;
+        let s = self.stream;
+        let kernels: &Kernels = self.k;
+        let gq = &kernels.gq;
+        // The routed experts on the wave matrix multiply for a wide pass,
+        // over chunks of its width; on the vector dots otherwise.
+        let mma = t >= MMA_MIN_EXPERT_POSITIONS
+            && gq.has_mma_experts(&w.up.matrix(s))
+            && gq.has_mma_experts(&w.down.matrix(s));
+        let width = if mma {
+            MMA_CHUNK
+        } else {
+            GqKernels::moe_width(t)
+        };
+        let max_chunks = GqKernels::max_chunks(pairs, e, width);
+        let input = Input::new(self.a(&self.s.mixed), n, n, self.a(&self.s.qa));
+
+        // The shared expert's gate and up, the router and the shared
+        // expert's gate logit.
+        self.product(&w.shared_gate, &input, t, self.a(&self.s.sh_gate))?;
+        self.product(&w.shared_up, &input, t, self.a(&self.s.sh_up))?;
+        self.product(&w.router, &input, t, self.a(&self.s.logits))?;
+        self.product(&w.shared_gate_inp, &input, t, self.a(&self.s.sh_logit))?;
+        let sh_act = self.a(&self.s.sh_gate);
+        let (sorted, chunks, nchunks) = (
+            self.a(&self.s.sorted),
+            self.a(&self.s.chunks),
+            self.a(&self.s.nchunks),
+        );
         // SAFETY: as `project`; the sort's buffers are sized for the widest
-        // pass's pairs and their chunks at either width.
+        // pass's pairs and their chunks at any width.
         unsafe {
-            let kernels: &Kernels = self.k;
-            let gq = &kernels.gq;
-            let s = self.stream;
-            gq.quantize(s, mixed, n, n, t, qa).map_err(err)?;
-            // The shared expert.
-            for (mat, dst) in [
-                (&w.shared_gate, self.a(&self.s.sh_gate)),
-                (&w.shared_up, self.a(&self.s.sh_up)),
-            ] {
-                gq.matmul_q8(s, &mat.matrix(s), qa, t, dst, sh_inter, false)
-                    .map_err(err)?;
-            }
-            let sh_act = self.a(&self.s.sh_gate);
             gq.swiglu(s, sh_act, self.a(&self.s.sh_up), sh_act, t * sh_inter)
                 .map_err(err)?;
-            // The router and the shared expert's gate, in fp32.
-            for (mat, dst) in [
-                (&w.router, self.a(&self.s.logits)),
-                (&w.shared_gate_inp, self.a(&self.s.sh_logit)),
-            ] {
-                if mat.is_float() {
-                    gq.matmul_float(s, &mat.matrix(s), mixed, n, t, dst, mat.rows, false)
-                        .map_err(err)?;
-                } else {
-                    gq.matmul_q8(s, &mat.matrix(s), qa, t, dst, mat.rows, false)
-                        .map_err(err)?;
-                }
-            }
             gq.route(
                 s,
                 self.a(&self.s.logits),
@@ -1627,58 +1641,99 @@ impl Run<'_> {
                 pairs,
                 e,
                 width,
-                self.a(&self.s.sorted),
-                self.a(&self.s.chunks),
-                self.a(&self.s.nchunks),
+                sorted,
+                chunks,
+                nchunks,
             )
             .map_err(err)?;
-            self.mark("moe dense")?;
-            gq.experts(
-                s,
-                Some(&w.gate.matrix(s)),
-                &w.up.matrix(s),
-                qa,
-                k,
-                width,
-                self.a(&self.s.sorted),
-                self.a(&self.s.chunks),
-                self.a(&self.s.nchunks),
-                max_chunks,
-                self.a(&self.s.act),
-            )
-            .map_err(err)?;
-            self.mark("moe experts")?;
-            // The shared expert's down projection, then the routed ones'.
-            gq.quantize(s, sh_act, sh_inter, sh_inter, t, qb)
+        }
+        self.mark("moe dense")?;
+        let (gate, up, down) = (w.gate.matrix(s), w.up.matrix(s), w.down.matrix(s));
+        // SAFETY: as above.
+        unsafe {
+            if mma {
+                gq.experts_mma(
+                    s,
+                    Some(&gate),
+                    &up,
+                    input.x,
+                    n,
+                    k,
+                    sorted,
+                    chunks,
+                    nchunks,
+                    max_chunks,
+                    self.a(&self.s.act),
+                )
                 .map_err(err)?;
-            gq.matmul_q8(
-                s,
-                &w.shared_down.matrix(s),
-                qb,
-                t,
-                self.a(&self.s.shared),
-                n,
-                false,
-            )
-            .map_err(err)?;
-            self.mark("moe dense")?;
-            let inter = w.gate.rows;
-            gq.quantize(s, self.a(&self.s.act), inter, inter, pairs, qb)
+            } else {
+                if !input.quantized.get() {
+                    gq.quantize(s, input.x, n, n, t, input.q8).map_err(err)?;
+                    input.quantized.set(true);
+                }
+                gq.experts(
+                    s,
+                    Some(&gate),
+                    &up,
+                    input.q8,
+                    k,
+                    width,
+                    sorted,
+                    chunks,
+                    nchunks,
+                    max_chunks,
+                    self.a(&self.s.act),
+                )
                 .map_err(err)?;
-            gq.experts(
-                s,
-                None,
-                &w.down.matrix(s),
-                qb,
-                1,
-                width,
-                self.a(&self.s.sorted),
-                self.a(&self.s.chunks),
-                self.a(&self.s.nchunks),
-                max_chunks,
-                self.a(&self.s.expert_out),
-            )
-            .map_err(err)?;
+            }
+        }
+        self.mark("moe experts")?;
+        // The shared expert's down projection, then the routed ones'.
+        let qb = self.a(&self.s.qb);
+        self.project(
+            &w.shared_down,
+            sh_act,
+            sh_inter,
+            t,
+            qb,
+            self.a(&self.s.shared),
+        )?;
+        self.mark("moe dense")?;
+        let act = self.a(&self.s.act);
+        // SAFETY: as above.
+        unsafe {
+            if mma {
+                gq.experts_mma(
+                    s,
+                    None,
+                    &down,
+                    act,
+                    inter,
+                    1,
+                    sorted,
+                    chunks,
+                    nchunks,
+                    max_chunks,
+                    self.a(&self.s.expert_out),
+                )
+                .map_err(err)?;
+            } else {
+                gq.quantize(s, act, inter, inter, pairs, qb).map_err(err)?;
+                gq.experts(
+                    s,
+                    None,
+                    &down,
+                    qb,
+                    1,
+                    width,
+                    sorted,
+                    chunks,
+                    nchunks,
+                    max_chunks,
+                    self.a(&self.s.expert_out),
+                )
+                .map_err(err)?;
+            }
             gq.combine(
                 s,
                 self.a(&self.s.expert_out),

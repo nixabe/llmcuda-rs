@@ -678,7 +678,7 @@ template <int DL, bool Q8>
 __device__ __forceinline__ void gq_cache_load(const void* __restrict__ cache, long long row,
                                               int KVH, int D, int g, int lane, float* out) {
   const int e = g * D + lane * DL;
-  if constexpr (Q8) {
+  if (Q8) {
     static_assert(DL == 8, "a lane's codes are one 8-byte load");
     const int8_t* base = static_cast<const int8_t*>(cache) + row * gq_q8_row_bytes(KVH, D);
     const unsigned long long w = *reinterpret_cast<const unsigned long long*>(base + e);
@@ -1002,9 +1002,14 @@ extern "C" __global__ void gq_index_score(const float* __restrict__ queries,
 
 // The blocks one indexer query reads, from gq_index_score's scores, as
 // qwen4.h's q4_index_select chooses them: the `keep` best-scoring complete
-// blocks visible to it, ascending, ties to the earlier block, the threshold
-// found by bisecting the score's bits. The bisection's counts and the output
-// offsets are block-wide sums and scans rather than one thread's loops.
+// blocks visible to it, ascending, ties to the earlier block. The threshold
+// is the `keep`-th largest score's bits (scores are not negative, so their
+// bits order as they do), found a byte at a time from the top: a round
+// counts the next byte of the scores that match the bytes chosen so far in
+// a shared histogram, and takes the byte where the count from the top
+// reaches what is still to be found — four rounds over the scores, read
+// across the threads, where bisecting the bits took 32 over each thread's
+// own run. The output offsets are block-wide scans.
 // grid: (queries,). block: 256 threads.
 extern "C" __global__ void gq_index_pick(const float* __restrict__ scores_,
                                          int* __restrict__ out_,
@@ -1012,6 +1017,8 @@ extern "C" __global__ void gq_index_pick(const float* __restrict__ scores_,
                                          int keep, int stride) {
   __shared__ unsigned sh[32];
   __shared__ unsigned bits[GQ_INDEX_SHARED_SCORES];
+  __shared__ unsigned hist[256];
+  __shared__ unsigned chosen[2];
   const long long row = blockIdx.x;
   const int tid = threadIdx.x, threads = blockDim.x;
   const int visible = (*first_position + (int)row + 1) / block;
@@ -1032,14 +1039,30 @@ extern "C" __global__ void gq_index_pick(const float* __restrict__ scores_,
   const int chunk = (visible + threads - 1) / threads;
   const int lo = tid * chunk;
   const int hi = lo + chunk < visible ? lo + chunk : visible;
-  unsigned threshold = 0u;
-  for (int bit = 31; bit >= 0; --bit) {
-    const unsigned candidate = threshold | (1u << bit);
-    unsigned n = 0u;
-    for (int b = lo; b < hi; ++b) n += GQ_SCORE_BITS(b) >= candidate ? 1u : 0u;
+  unsigned threshold = 0u, decided = 0u, need = (unsigned)keep;
+  for (int shift = 24; shift >= 0; shift -= 8) {
+    for (int i = tid; i < 256; i += threads) hist[i] = 0u;
+    __syncthreads();
+    for (int b = tid; b < visible; b += threads) {
+      const unsigned key = GQ_SCORE_BITS(b);
+      if ((key & decided) == threshold)
+        __atomic_fetch_add(&hist[(key >> shift) & 255u], 1u, __ATOMIC_RELAXED);
+    }
+    __syncthreads();
+    // Thread `i` holds byte `255 - i`: its exclusive scan is the count of
+    // the larger bytes.
+    const unsigned c = tid < 256 ? hist[255 - tid] : 0u;
     unsigned total;
-    gq_block_scan(n, sh, &total);
-    if (total >= (unsigned)keep) threshold = candidate;
+    const unsigned larger = gq_block_scan(c, sh, &total);
+    if (tid < 256 && larger < need && need <= larger + c) {
+      chosen[0] = 255u - (unsigned)tid;
+      chosen[1] = larger;
+    }
+    __syncthreads();
+    threshold |= chosen[0] << shift;
+    decided |= 255u << shift;
+    need -= chosen[1];
+    __syncthreads();
   }
   // Everything above the threshold is kept, and the earliest of those at it
   // until `keep` are.

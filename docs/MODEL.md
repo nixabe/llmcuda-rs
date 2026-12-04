@@ -916,10 +916,11 @@ run): the IQ2_S file above against itself with binary16 caches, over
 About 0.002 of mean KLD on top of the full caches' q8_0, more than those
 cost on their own (40 sliding applications against 8 full ones); the two
 together, 0.006, are a tenth of the 0.054 the two-bit file costs above
-(another text, another reference). Speed: 1%
-less at 16,384 positions in passes of 512 (prefill 1,530 → 1,512 tok/s,
-decode 77.0 → 75.9 tok/s, three interleaved pairs, `bench_inkling`). A
-switch for when 150 MiB decides what fits, not a default.
+(another text, another reference). Speed: none measured on the RX 9070
+(`bench_inkling` at 49,152 positions in passes of 1,024, three
+interleaved pairs: prefill 1,573–1,577 tok/s against 1,577–1,582,
+decode 74.3–75.5 against 74.4–74.7). A switch for when 150 MiB decides
+what fits, not a default: it changes what the model computes.
 
 ## DSpark
 

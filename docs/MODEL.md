@@ -1090,7 +1090,10 @@ held while serving:
 
 - `device` (the default): in VRAM with the rest of the weights. Rows are
   gathered and dequantized by a kernel.
-- `host`: copied into host RAM at load. A pass hashes its positions on the
+- `host`: copied into page-locked host RAM at load (the device driver's pinned
+  allocation, so the kernel cannot swap it out — an ordinary copy lost
+  1 GiB to swap while the rest of the file loaded, and paid for it on the
+  first prompt that hashed there). A pass hashes its positions on the
   host, dequantizes their rows there and uploads 2,048 floats a position.
   The VRAM budget drops the table's bytes.
 

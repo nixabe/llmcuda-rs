@@ -91,8 +91,12 @@ pub enum EngramPlacement {
     /// The whole table in device memory; rows are gathered and dequantized
     /// by a kernel.
     Device,
-    /// The whole table copied into host memory; rows are dequantized on the
-    /// host and uploaded, `heads * row_dim` floats a position.
+    /// The whole table copied into page-locked host memory; rows are
+    /// dequantized on the host and uploaded, `heads * row_dim` floats a
+    /// position. Page-locked, because an ordinary copy is the kernel's to
+    /// swap out, and it does: loading 35 GB through a 31 GB host left 1 GiB
+    /// of an unlocked table in swap, and the first prompt to hash into it
+    /// prefilled at a quarter of the speed of the second.
     Host,
     /// Rows read through the file's memory mapping, and so from the page
     /// cache or the disk. For tests and tools.
@@ -101,7 +105,7 @@ pub enum EngramPlacement {
 
 enum EngramTable {
     Device(CudaSlice<u8>),
-    Host(Vec<u8>),
+    Host(<Cuda as Backend>::HostBuffer<u8>),
     Mapped(Arc<GgufFile>),
 }
 
@@ -368,7 +372,16 @@ impl Qwen4Model {
                     EngramPlacement::Device => {
                         EngramTable::Device(Cuda::upload(stream, table_bytes).map_err(err)?)
                     }
-                    EngramPlacement::Host => EngramTable::Host(table_bytes.to_vec()),
+                    EngramPlacement::Host => {
+                        // SAFETY: every byte is written by the copy below
+                        // before the buffer is read.
+                        let mut pinned = unsafe { Cuda::alloc_host::<u8>(ctx, table_bytes.len()) }
+                            .map_err(err)?;
+                        Cuda::host_slice_mut(&mut pinned)
+                            .map_err(err)?
+                            .copy_from_slice(table_bytes);
+                        EngramTable::Host(pinned)
+                    }
                     EngramPlacement::Mapped => EngramTable::Mapped(Arc::clone(file)),
                 };
                 // The kernel is stored `[kernel, wide]` in whatever float
@@ -432,7 +445,9 @@ impl Qwen4Model {
     fn host_rows(&self, e: &EngramWeights, rows: &[u32], out: &mut Vec<f32>) {
         let row_bytes = e.shape.row_bytes();
         let table: &[u8] = match &e.table {
-            EngramTable::Host(bytes) => bytes,
+            EngramTable::Host(pinned) => {
+                Cuda::host_slice(pinned).expect("no copy is pending on the table")
+            }
             EngramTable::Mapped(file) => file
                 .tensor_bytes(Role::EngramTable.suffix())
                 .expect("checked at load"),

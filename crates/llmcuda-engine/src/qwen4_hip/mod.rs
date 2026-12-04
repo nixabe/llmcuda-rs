@@ -231,7 +231,14 @@ pub struct Qwen4Model {
     /// copies in before reading them; `None` with every expert on the
     /// device.
     staging: Option<RefCell<CudaSlice<u8>>>,
+    /// The layer whose stacks `staging` holds, if any: the weights never
+    /// change, so a layer run over several passes in a row (a group, see
+    /// [`Qwen4Pass::run_group`]) is copied in once.
+    staged: std::cell::Cell<Option<usize>>,
 }
+
+/// Most passes [`Qwen4Pass::run_group`] runs layer by layer at once.
+pub const MAX_GROUP: usize = 8;
 
 struct Loader<'a> {
     stream: &'a Arc<CudaStream>,
@@ -728,6 +735,7 @@ impl Qwen4Model {
             head_mixer,
             mixers,
             layers,
+            staged: std::cell::Cell::new(None),
             staging: {
                 let bytes = moe
                     .iter()
@@ -807,8 +815,9 @@ pub struct Qwen4State {
     /// made.
     kv: Vec<(CudaSlice<u8>, CudaSlice<u8>)>,
     kv_q8: bool,
-    /// `[position, position]`: the first position of the pass, as the
-    /// indexer kernels read it.
+    /// `[position, position]` for each pass of a group (one for a single
+    /// pass): the first position of the pass, as the indexer kernels read
+    /// it.
     d_position: CudaSlice<i32>,
     position: usize,
     max_seq: usize,
@@ -835,6 +844,13 @@ impl Qwen4State {
 struct Scratch {
     tokens: usize,
     host_rows: Vec<f32>,
+    /// Each pass's `[position, position]` of a group, as the kernels read
+    /// them.
+    host_positions: Vec<i32>,
+    /// The residuals of a group's passes after the first, which swap with
+    /// `residual` as each pass takes its turn at a layer; grown by
+    /// [`Qwen4Pass::reserve_group`].
+    group_residual: Vec<CudaSlice<f32>>,
     embedding: CudaSlice<f32>,
     residual: CudaSlice<f32>,
     normalized: CudaSlice<f32>,
@@ -941,6 +957,8 @@ impl Scratch {
         Ok(Self {
             tokens: w,
             host_rows: Vec::with_capacity(w * n.max(emb)),
+            host_positions: Vec::with_capacity(2 * MAX_GROUP),
+            group_residual: Vec::new(),
             embedding: f(w * n)?,
             residual: f(w * wide)?,
             normalized: f(w * wide)?,
@@ -1167,7 +1185,7 @@ impl Qwen4Pass {
             gdn,
             kv,
             kv_q8: model.kv_q8(),
-            d_position: Cuda::alloc_zeros::<i32>(stream, 2).map_err(err)?,
+            d_position: Cuda::alloc_zeros::<i32>(stream, 2 * MAX_GROUP).map_err(err)?,
             position: 0,
             max_seq,
             engram_history,
@@ -1192,6 +1210,58 @@ impl Qwen4Pass {
         tokens: &[u32],
     ) -> Result<(), Qwen4Error> {
         self.run_inner(stream, model, state, tokens, None, &mut |_, _, _| {})
+    }
+
+    /// Run `tokens` — a whole number of [`Self::tokens`], at most
+    /// [`MAX_GROUP`] passes' worth — as consecutive passes, layer by layer:
+    /// every pass through a layer before the next layer. The same
+    /// arithmetic as that many calls of [`Self::run`] and the same logits,
+    /// with the work done once a layer shared across the passes — chiefly
+    /// copying a host-memory layer's routed experts to the device, which a
+    /// pass alone does once a layer and pass. Only for passes of
+    /// [`MMA_MIN_EXPERT_POSITIONS`] or more; [`Self::reserve_group`] first.
+    pub fn run_group(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &Qwen4Model,
+        state: &mut Qwen4State,
+        tokens: &[u32],
+    ) -> Result<(), Qwen4Error> {
+        self.run_inner(stream, model, state, tokens, None, &mut |_, _, _| {})
+    }
+
+    /// [`Self::run_group`], marking each stage's end in `profile`.
+    pub fn run_group_profiled(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &Qwen4Model,
+        state: &mut Qwen4State,
+        tokens: &[u32],
+        profile: Option<&mut Profile>,
+    ) -> Result<(), Qwen4Error> {
+        self.run_inner(stream, model, state, tokens, profile, &mut |_, _, _| {})
+    }
+
+    /// Make room for [`Self::run_group`] over up to `passes` passes of the
+    /// shared scratch's width: a residual a pass after the first. Grows,
+    /// never shrinks.
+    pub fn reserve_group(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &Qwen4Model,
+        passes: usize,
+    ) -> Result<(), Qwen4Error> {
+        if passes > MAX_GROUP {
+            return Err(err(format!("a group of at most {MAX_GROUP} passes")));
+        }
+        let mut slot = model.scratch.borrow_mut();
+        let s = slot.as_mut().expect("a pass was built");
+        let len = Cuda::buffer_len(&s.residual);
+        while s.group_residual.len() + 1 < passes {
+            s.group_residual
+                .push(Cuda::alloc_zeros::<f32>(stream, len).map_err(err)?);
+        }
+        Ok(())
     }
 
     /// As [`Self::run`], handing each named intermediate to `on` as it is
@@ -1229,16 +1299,24 @@ impl Qwen4Pass {
         on: Waypoint<'_>,
     ) -> Result<(), Qwen4Error> {
         let t = self.tokens;
-        if tokens.len() != t {
+        let group = tokens.len() / t;
+        if group == 0 || !tokens.len().is_multiple_of(t) {
             return Err(err(format!(
-                "this pass runs {t} positions, got {}",
+                "this pass runs {t} positions at a time, got {}",
                 tokens.len()
             )));
         }
-        if state.position + t > state.max_seq {
+        if group > 1 && t < MMA_MIN_EXPERT_POSITIONS {
             return Err(err(format!(
-                "position {} plus {t} exceeds the sequence's {} positions",
-                state.position, state.max_seq
+                "a group is of wide passes; this one runs {t} positions"
+            )));
+        }
+        if state.position + tokens.len() > state.max_seq {
+            return Err(err(format!(
+                "position {} plus {} exceeds the sequence's {} positions",
+                state.position,
+                tokens.len(),
+                state.max_seq
             )));
         }
         let vocab = model.config.vocab_size;
@@ -1247,19 +1325,26 @@ impl Qwen4Pass {
         }
         let mut slot = model.scratch.borrow_mut();
         let s = slot.as_mut().expect("a pass was built");
+        if s.group_residual.len() + 1 < group {
+            return Err(err(format!(
+                "a group of {group} passes needs reserve_group first"
+            )));
+        }
         let mut run = Run {
             stream,
             m: model,
             k: &model.kernels,
             s,
             t,
+            pos: state.position,
+            d_pos: addr(&state.d_position, stream),
             profile,
             on,
         };
         run.mark("start")?;
         run.forward(state, tokens, &mut self.logits)?;
 
-        state.position += t;
+        state.position += tokens.len();
         if let Some(e) = &model.engram {
             let keep = e.config.ngram as usize - 1;
             state.recent.extend_from_slice(tokens);
@@ -1310,6 +1395,10 @@ struct Run<'a> {
     k: &'a Kernels,
     s: &'a mut Scratch,
     t: usize,
+    /// The position of the pass at hand, and its `[position, position]`
+    /// on the device.
+    pos: usize,
+    d_pos: DeviceAddress,
     profile: Option<&'a mut Profile>,
     on: Waypoint<'a>,
 }
@@ -1399,6 +1488,14 @@ impl Run<'_> {
         }
     }
 
+    /// The passes of `tokens`, `self.t` positions each, from position
+    /// `state.position`: one pass runs every layer in turn; a group of
+    /// several runs each layer over every pass before the next layer. The
+    /// arithmetic of a pass at a layer is the same either way, and so are
+    /// the state each layer carries from one pass to the next (recurrence,
+    /// caches, indexer keys, n-gram history), which a layer sees in pass
+    /// order; what a group saves is the work done once a layer, as copying
+    /// a host-memory layer's experts in. The logits are the last pass's.
     fn forward(
         &mut self,
         state: &mut Qwen4State,
@@ -1406,12 +1503,87 @@ impl Run<'_> {
         logits: &mut CudaSlice<f32>,
     ) -> Result<(), Qwen4Error> {
         let (t, m) = (self.t, self.m);
+        let group = tokens.len() / t;
+        let base = state.position;
+        self.s.host_positions.clear();
+        for g in 0..group {
+            let p = (base + g * t) as i32;
+            self.s.host_positions.extend_from_slice(&[p, p]);
+        }
+        Cuda::copy_from_host(
+            self.stream,
+            &self.s.host_positions,
+            &mut state.d_position,
+            0,
+        )
+        .map_err(err)?;
+        let d_position = addr(&state.d_position, self.stream);
+        // Pass `g`'s residual in place, before its turn and again after.
+        let swap = |s: &mut Scratch, g: usize| {
+            if g > 0 {
+                std::mem::swap(&mut s.residual, &mut s.group_residual[g - 1]);
+            }
+        };
+        // A pass's rows asked for in one go: read in turn, a cold pass's
+        // 512 rows fault in one at a time, a quarter of a second on this
+        // host (the mapping's pages leave the working set after the load).
+        // A step's single row gains nothing from it.
+        if tokens.len() > 1 {
+            let table = m
+                .file
+                .tensor_bytes(Role::TokenEmbedding.suffix())
+                .ok_or_else(|| err("the token embedding is missing"))?;
+            let row_bytes = Qwen4Model::row_bytes(m.embd_ty, m.streams.hidden);
+            m.file.prefetch(
+                tokens
+                    .iter()
+                    .map(|&r| &table[r as usize * row_bytes..][..row_bytes]),
+            );
+        }
+        for g in 0..group {
+            swap(self.s, g);
+            self.embed(&tokens[g * t..(g + 1) * t])?;
+            swap(self.s, g);
+        }
+        self.mark("embed")?;
+
+        // The n-gram window looks back past a pass's start: for a later
+        // pass of the group, at the end of the pass before it.
+        let keep = m.engram.as_ref().map_or(0, |e| e.config.ngram as usize - 1);
+        let (mut gdn_slot, mut attn_slot) = (0usize, 0usize);
+        for layer in 0..m.config.num_layers {
+            let l = layer as usize;
+            for g in 0..group {
+                self.pos = base + g * t;
+                self.d_pos = d_position.element::<i32>(2 * g);
+                if g > 0 && m.engram.as_ref().is_some_and(|e| e.config.layer == layer) {
+                    state.recent.clear();
+                    state.recent.extend_from_slice(&tokens[g * t - keep..g * t]);
+                }
+                swap(self.s, g);
+                let ran = self.layer(state, &tokens[g * t..(g + 1) * t], l, gdn_slot, attn_slot);
+                swap(self.s, g);
+                ran?;
+            }
+            match m.layers[l] {
+                Mixer::Gdn(_) => gdn_slot += 1,
+                Mixer::Attn(_) => attn_slot += 1,
+            }
+        }
+
+        // --- the head -----------------------------------------------------
+        let last = group - 1;
+        swap(self.s, last);
+        let head = self.head(logits);
+        swap(self.s, last);
+        head
+    }
+
+    /// One pass's embedding, read from the file's mapping, into `residual`.
+    fn embed(&mut self, tokens: &[u32]) -> Result<(), Qwen4Error> {
+        let (t, m) = (self.t, self.m);
         let g = m.streams;
         let n = g.hidden;
-        let pos = state.position as i32;
-        Cuda::copy_from_host(self.stream, &[pos, pos], &mut state.d_position, 0).map_err(err)?;
-
-        // --- the embedding, read from the file's mapping ------------------
         let table = m
             .file
             .tensor_bytes(Role::TokenEmbedding.suffix())
@@ -1434,66 +1606,79 @@ impl Run<'_> {
                 &self.s.zero_inject,
                 t,
             )
-            .map_err(err)?;
+            .map_err(err)
+    }
 
-        self.mark("embed")?;
-        let (mut gdn_slot, mut attn_slot) = (0usize, 0usize);
-        for layer in 0..m.config.num_layers {
-            let l = layer as usize;
-            if let Some(e) = m.engram.as_ref().filter(|e| e.config.layer == layer) {
-                self.engram(e, state, tokens)?;
-                self.mark("engram")?;
-            }
-            self.mix(&m.mixers[l][0])?;
-            (self.on)("hc_mixed", l, &self.s.mixed);
-            self.mark("mixers")?;
-            match &m.layers[l] {
-                Mixer::Gdn(w) => {
-                    self.gdn(w, &mut state.gdn[gdn_slot])?;
-                    (self.on)("linear_attn_out", l, &self.s.block_out);
-                    self.mark("gdn out")?;
-                    gdn_slot += 1;
-                }
-                Mixer::Attn(w) => {
-                    self.attention(w, state, attn_slot)?;
-                    (self.on)("attn_output", l, &self.s.block_out);
-                    self.mark("attn out")?;
-                    attn_slot += 1;
-                }
-            }
-            self.k
-                .q4
-                .combine(
-                    self.stream,
-                    unit,
-                    &mut self.s.residual,
-                    &self.s.block_out,
-                    &self.s.inject,
-                    t,
-                )
-                .map_err(err)?;
-            (self.on)("hc_combine", l, &self.s.residual);
-            self.mix(&m.mixers[l][1])?;
-            (self.on)("hc_mixed", l, &self.s.mixed);
-            self.mark("mixers")?;
-            self.ffn(&m.moe[l])?;
-            (self.on)("ffn_out", l, &self.s.block_out);
-            self.k
-                .q4
-                .combine(
-                    self.stream,
-                    unit,
-                    &mut self.s.residual,
-                    &self.s.block_out,
-                    &self.s.inject,
-                    t,
-                )
-                .map_err(err)?;
-            (self.on)("hc_combine", l, &self.s.residual);
-            (self.on)("l_last", l, &self.s.residual);
+    /// Layer `l` of one pass, on `residual`, at `self.pos`.
+    fn layer(
+        &mut self,
+        state: &mut Qwen4State,
+        tokens: &[u32],
+        l: usize,
+        gdn_slot: usize,
+        attn_slot: usize,
+    ) -> Result<(), Qwen4Error> {
+        let (t, m) = (self.t, self.m);
+        let unit = Streams {
+            rank: 0,
+            ..m.streams
+        };
+        if let Some(e) = m.engram.as_ref().filter(|e| e.config.layer as usize == l) {
+            self.engram(e, state, tokens)?;
+            self.mark("engram")?;
         }
+        self.mix(&m.mixers[l][0])?;
+        (self.on)("hc_mixed", l, &self.s.mixed);
+        self.mark("mixers")?;
+        match &m.layers[l] {
+            Mixer::Gdn(w) => {
+                self.gdn(w, &mut state.gdn[gdn_slot])?;
+                (self.on)("linear_attn_out", l, &self.s.block_out);
+                self.mark("gdn out")?;
+            }
+            Mixer::Attn(w) => {
+                self.attention(w, state, attn_slot)?;
+                (self.on)("attn_output", l, &self.s.block_out);
+                self.mark("attn out")?;
+            }
+        }
+        self.k
+            .q4
+            .combine(
+                self.stream,
+                unit,
+                &mut self.s.residual,
+                &self.s.block_out,
+                &self.s.inject,
+                t,
+            )
+            .map_err(err)?;
+        (self.on)("hc_combine", l, &self.s.residual);
+        self.mix(&m.mixers[l][1])?;
+        (self.on)("hc_mixed", l, &self.s.mixed);
+        self.mark("mixers")?;
+        self.ffn(&m.moe[l], l)?;
+        (self.on)("ffn_out", l, &self.s.block_out);
+        self.k
+            .q4
+            .combine(
+                self.stream,
+                unit,
+                &mut self.s.residual,
+                &self.s.block_out,
+                &self.s.inject,
+                t,
+            )
+            .map_err(err)?;
+        (self.on)("hc_combine", l, &self.s.residual);
+        (self.on)("l_last", l, &self.s.residual);
+        Ok(())
+    }
 
-        // --- the head -----------------------------------------------------
+    /// The last position's logits from `residual`.
+    fn head(&mut self, logits: &mut CudaSlice<f32>) -> Result<(), Qwen4Error> {
+        let (t, m) = (self.t, self.m);
+        let n = m.streams.hidden;
         self.mark("mixers")?;
         self.mix(&m.head_mixer)?;
         (self.on)("result_norm", NO_LAYER, &self.s.mixed);
@@ -1673,7 +1858,7 @@ impl Run<'_> {
         let (ix, n) = (m.indexer, m.streams.hidden);
         let a = m.config.attention;
         let (qh, kvh, d) = (a.q_heads as usize, a.kv_heads as usize, a.head_dim as usize);
-        let pos = state.position;
+        let pos = self.pos;
         let qa = self.a(&self.s.qa);
         // Every projection here reads `mixed`: one q8_1 copy at most.
         let input = Input::new(self.a(&self.s.mixed), n, n, qa);
@@ -1699,7 +1884,7 @@ impl Run<'_> {
                     addr(partial, self.stream),
                     addr(pooled, self.stream),
                     self.a(&w.index_k_norm),
-                    self.a(&state.d_position),
+                    self.d_pos,
                     t,
                 )
                 .map_err(err)?;
@@ -1724,7 +1909,7 @@ impl Run<'_> {
                         &ix,
                         self.a(&self.s.index_queries),
                         self.a(&w.index_q_norm),
-                        self.a(&state.d_position),
+                        self.d_pos,
                         t,
                     )
                     .map_err(err)?;
@@ -1742,7 +1927,7 @@ impl Run<'_> {
                         addr(pooled, self.stream),
                         self.a(&self.s.index_scores),
                         self.a(&self.s.index_blocks),
-                        self.a(&state.d_position),
+                        self.d_pos,
                         pos,
                         t,
                         self.s.index_stride,
@@ -1812,7 +1997,7 @@ impl Run<'_> {
 
     /// The routed experts and the gated shared one, `mixed` into
     /// `block_out`.
-    fn ffn(&mut self, w: &MoeWeights) -> Result<(), Qwen4Error> {
+    fn ffn(&mut self, w: &MoeWeights, layer: usize) -> Result<(), Qwen4Error> {
         let (t, m) = (self.t, self.m);
         let n = m.streams.hidden;
         let moe = m.config.moe().expect("checked at load");
@@ -1879,10 +2064,16 @@ impl Run<'_> {
         let (gate, up, down) = match &self.m.staging {
             Some(staging) if w.host && t >= STAGE_MIN_POSITIONS => {
                 let mut staging = staging.borrow_mut();
+                // Already there when the group's previous pass ran this
+                // layer: copied once a layer a group, not once a pass.
+                let copy = self.m.staged.get() != Some(layer);
+                self.m.staged.set(Some(layer));
                 let mut at = 0;
                 let mut stage = |m: &Mat| -> Result<Matrix, Qwen4Error> {
                     let len = Cuda::buffer_len(&m.bytes);
-                    Cuda::copy(s, &m.bytes, 0, &mut staging, at, len).map_err(err)?;
+                    if copy {
+                        Cuda::copy(s, &m.bytes, 0, &mut staging, at, len).map_err(err)?;
+                    }
                     let matrix = Matrix {
                         at: Cuda::address(&*staging, s).element::<u8>(at),
                         ..m.matrix(s)

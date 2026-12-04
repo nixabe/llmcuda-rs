@@ -4,6 +4,7 @@
 //! ```text
 //! bench_qwen4 <first shard> [--depth N] [--pass N] [--steps N] [--engram host|mapped]
 //!             [--max-seq N] [--host-expert-layers N] [--seed N] [--engram-table <gguf>]
+//!             [--group N]
 //! ```
 //!
 //! Prefills `depth` positions in passes of `pass` (default 4096 in 512),
@@ -13,7 +14,11 @@
 //! cold. The sequence is allocated for `depth + 2 *
 //! steps` positions, or `--max-seq` if that is more. `--host-expert-layers`
 //! keeps the routed experts of the first N layers in host memory, as the
-//! server's option of that name, and so does `--engram-table`. Times are HIP events around every stage of every
+//! server's option of that name, and so does `--engram-table`. `--group N`
+//! runs the prefill's passes N at a time layer by layer
+//! (`Qwen4Pass::run_group`), as the server does with a grant of several;
+//! a line a group. The last step's logits are hashed by their bits at the
+//! end, so runs that must agree can be held to it. Times are HIP events around every stage of every
 //! pass (`Profile`), so the stage split and the totals are device time; the
 //! decode figure is device time a step too, with no sampling or host round
 //! trip. Then as many steps again unprofiled, by the host clock: a step's
@@ -54,14 +59,15 @@ fn main() {
         flag(&args, name).map_or(default, |v| v.parse().expect("a number"))
     };
     let (depth, pass, steps) = (num("--depth", 4096), num("--pass", 512), num("--steps", 64));
+    let group = num("--group", 1);
     let placement = match flag(&args, "--engram").as_deref() {
         Some("host") => EngramPlacement::Host,
         None | Some("mapped") => EngramPlacement::Mapped,
         Some(other) => panic!("--engram {other}: host or mapped"),
     };
     assert!(
-        pass > 0 && depth.is_multiple_of(pass),
-        "--depth must be whole passes"
+        pass > 0 && group > 0 && depth.is_multiple_of(pass * group),
+        "--depth must be whole groups of passes"
     );
 
     let file = Arc::new(GgufFile::open(path).expect("the model parses"));
@@ -110,7 +116,12 @@ fn main() {
         .expect("indexer scratch");
     step.reserve(&stream, &model, max_seq)
         .expect("indexer scratch");
-    let mut profile = Profile::new(&ctx, 1024).expect("events");
+    if group > 1 {
+        prefill
+            .reserve_group(&stream, &model, group)
+            .expect("group room");
+    }
+    let mut profile = Profile::new(&ctx, 1024 * group).expect("events");
 
     let passes = used();
     // One pass first, unmeasured: the kernels compile and load on first use.
@@ -149,26 +160,38 @@ fn main() {
             }
         }
     };
-    for p in 0..depth / pass {
-        let ids: Vec<u32> = (p * pass..(p + 1) * pass).map(token).collect();
+    let span = pass * group;
+    // Device time misses what the device waits for the host (reading the
+    // embedding rows, say) before a pass's first kernel; the wall clock,
+    // the profile's reads included, does not.
+    let prefill_started = std::time::Instant::now();
+    for p in 0..depth / span {
+        let ids: Vec<u32> = (p * span..(p + 1) * span).map(token).collect();
         profile.clear();
-        prefill
-            .run_profiled(&stream, &model, &mut state, &ids, Some(&mut profile))
-            .expect("the pass runs");
+        if group > 1 {
+            prefill.run_group_profiled(&stream, &model, &mut state, &ids, Some(&mut profile))
+        } else {
+            prefill.run_profiled(&stream, &model, &mut state, &ids, Some(&mut profile))
+        }
+        .expect("the pass runs");
         let totals = profile.totals().expect("the events complete");
         let ms: f32 = totals.iter().map(|(_, ms)| ms).sum();
         info!(
             "pass {p:>3} (positions {:>6}..{:>6}): {ms:8.1} ms, {:7.1} positions/s",
-            p * pass,
-            (p + 1) * pass,
-            pass as f32 * 1000.0 / ms
+            p * span,
+            (p + 1) * span,
+            span as f32 * 1000.0 / ms
         );
         add(&profile, &mut sum);
     }
+    let prefill_wall = prefill_started.elapsed().as_secs_f32();
     let all: f32 = sum.iter().map(|(_, ms)| ms).sum();
     info!(
-        "prefill {depth} positions in passes of {pass}: {all:.1} ms device time, {:.1} positions/s",
-        depth as f32 * 1000.0 / all
+        "prefill {depth} positions in passes of {pass}: {all:.1} ms device time, {:.1} positions/s; \
+         {:.1} s wall, {:.1} positions/s",
+        depth as f32 * 1000.0 / all,
+        prefill_wall,
+        depth as f32 / prefill_wall
     );
     for (label, ms) in &sum {
         info!("  {label:<12} {ms:>9.2} ms  {:>5.1}%", 100.0 * ms / all);
@@ -215,9 +238,16 @@ fn main() {
     }
     Hip::synchronize(&stream).expect("the device finishes");
     let wall = started.elapsed();
+    let mut logits = vec![0.0f32; vocab as usize];
+    Hip::copy_to_host(&stream, step.logits(), 0, &mut logits).expect("read back");
+    Hip::synchronize(&stream).expect("the device finishes");
+    let checksum = logits.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, v| {
+        (h ^ u64::from(v.to_bits())).wrapping_mul(0x0100_0000_01b3)
+    });
     info!(
         "decode {steps} more steps unprofiled: {:.3} ms a step wall, {:.3} ms of it enqueuing",
         wall.as_secs_f64() * 1000.0 / steps as f64,
         enqueue.as_secs_f64() * 1000.0 / steps as f64
     );
+    info!("checksum of the last step's logits: {checksum:016x}");
 }

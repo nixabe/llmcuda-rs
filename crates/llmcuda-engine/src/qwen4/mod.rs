@@ -834,6 +834,41 @@ impl Qwen4Pass {
         self.run_with_waypoints(stream, model, state, tokens, &mut |_, _, _| {})
     }
 
+    /// `tokens` — a whole number of [`Self::tokens`] — as that many
+    /// passes, one after another: the same as calling [`Self::run`] on
+    /// each. The HIP forward runs such a group layer by layer, to share
+    /// work done once a layer; this one has none to share.
+    pub fn run_group(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &Qwen4Model,
+        state: &mut Qwen4State,
+        tokens: &[u32],
+    ) -> Result<(), Qwen4Error> {
+        let width = self.tokens;
+        if width == 0 || !tokens.len().is_multiple_of(width) {
+            return Err(err(format!(
+                "a group of {width}-position passes, got {} positions",
+                tokens.len()
+            )));
+        }
+        for pass in tokens.chunks(width) {
+            self.run(stream, model, state, pass)?;
+        }
+        Ok(())
+    }
+
+    /// Room for [`Self::run_group`]: nothing here, which runs a group one
+    /// pass at a time.
+    pub fn reserve_group(
+        &mut self,
+        _stream: &Arc<CudaStream>,
+        _model: &Qwen4Model,
+        _passes: usize,
+    ) -> Result<(), Qwen4Error> {
+        Ok(())
+    }
+
     /// As [`Self::run`], handing each named intermediate to `on` as it is
     /// produced. The names are the reference's (`llmcuda_kernels::qwen4`).
     pub fn run_with_waypoints(

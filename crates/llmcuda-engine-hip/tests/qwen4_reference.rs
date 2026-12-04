@@ -434,3 +434,77 @@ fn host_resident_experts_change_nothing() {
         assert_eq!(a, b, "output {i} differs");
     }
 }
+
+/// Passes run as a group (`Qwen4Pass::run_group`: every pass through a layer
+/// before the next layer) are the same arithmetic as the passes one after
+/// another, so every logit is the same bit for bit, and so is the state
+/// they leave: the steps after them agree too. Four layers' experts in host
+/// memory, so the group's single copy of a layer's stacks is on the path,
+/// and two groups in a row, so is a copy kept from the group before.
+#[test]
+fn a_group_is_its_passes_one_after_another() {
+    let _device = DEVICE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(file) = qwen4_common::model() else {
+        return;
+    };
+    let Ok(ctx) = Hip::open(0) else {
+        println!("SKIPPED: no HIP device");
+        return;
+    };
+    let (file, stream) = (Arc::new(file), Hip::default_stream(&ctx));
+    let wide = 32;
+    let tokens: Vec<u32> = (0..6 * wide as u32 + 2)
+        .map(|i| (i * 7919 + 13) % 150_000)
+        .collect();
+    let model = Qwen4Model::load_with_table(&ctx, &stream, &file, EngramPlacement::Mapped, None, 4)
+        .expect("the model loads");
+    let vocab = model.config().vocab_size as usize;
+    let mut pass = Qwen4Pass::new(&ctx, &stream, &model, wide).expect("a pass");
+    let mut step = Qwen4Pass::new(&ctx, &stream, &model, 1).expect("a step");
+    pass.reserve_group(&stream, &model, 3).expect("group room");
+    let read = |logits: &_| {
+        let mut got = vec![0.0f32; vocab];
+        Hip::copy_to_host(&stream, logits, 0, &mut got).expect("read back");
+        Hip::synchronize(&stream).expect("the device finishes");
+        got
+    };
+    // Cuts of the six passes: one at a time, and as 1 + 3 + 2.
+    let mut outputs = Vec::new();
+    for cut in [&[1usize, 1, 1, 1, 1, 1][..], &[1, 3, 2]] {
+        let mut state = pass.new_state(&stream, &model, 256).expect("a sequence");
+        let mut out = Vec::new();
+        let mut at = 0;
+        for &passes in cut {
+            let piece = &tokens[at..at + passes * wide];
+            if passes == 1 {
+                pass.run(&stream, &model, &mut state, piece)
+            } else {
+                pass.run_group(&stream, &model, &mut state, piece)
+            }
+            .expect("the passes run");
+            at += passes * wide;
+            out.push((at, read(pass.logits())));
+        }
+        for p in at..tokens.len() {
+            step.run(&stream, &model, &mut state, &tokens[p..=p])
+                .expect("the step runs");
+            out.push((p + 1, read(step.logits())));
+        }
+        outputs.push(out);
+    }
+    let (single, grouped) = (&outputs[0], &outputs[1]);
+    for (at, logits) in grouped {
+        let (_, same) = single
+            .iter()
+            .find(|(p, _)| p == at)
+            .expect("the single passes end there too");
+        let r = compare(logits, same);
+        println!(
+            "after {at} positions: grouped against single, max-abs {:e}",
+            r.max_abs_error
+        );
+        assert_eq!(logits, same, "the logits after {at} positions differ");
+    }
+}

@@ -41,6 +41,15 @@ use crate::state::{SnapshotArena, SnapshotArenaSize, SnapshotSlots};
 /// scratch, and the passes together about twice the widest's.
 pub const SERVING_PASS_ROWS: usize = 512;
 
+/// Most widest passes a prefill grant runs as one group, layer by layer
+/// (`Qwen4Pass::run_group`): a scheduler step grants a sequence at most
+/// 2,048 positions, four passes of 512.
+pub const SERVING_GROUP_PASSES: usize = 4;
+
+/// Narrowest pass run in groups: below this a pass's experts are on the
+/// vector dots and nothing is shared across a group.
+const GROUP_MIN_ROWS: usize = 32;
+
 impl From<Qwen4Error> for RuntimeError {
     fn from(error: Qwen4Error) -> Self {
         Self::Qwen4(error.0)
@@ -157,6 +166,11 @@ impl Qwen4Runtime {
             passes.push((width, Qwen4Pass::new(&ctx, &stream, &model, width)?));
             width /= 2;
         }
+        if passes[0].0 >= GROUP_MIN_ROWS {
+            passes[0]
+                .1
+                .reserve_group(&stream, &model, SERVING_GROUP_PASSES)?;
+        }
         Cuda::synchronize(&stream)?;
         tracing::info!(
             "device {device_ordinal} qwen4exp: weights {:.0} MiB (n-gram table {}), \
@@ -196,7 +210,7 @@ impl Qwen4Runtime {
             sequences: HashMap::with_capacity(runtime.max_batch * 4),
             host_logits: vec![0.0; vocab as usize],
             scratch: Vec::with_capacity(vocab as usize),
-            pass_tokens: Vec::with_capacity(widest),
+            pass_tokens: Vec::with_capacity(widest * SERVING_GROUP_PASSES),
             eos,
             vocab,
             arena,
@@ -266,8 +280,9 @@ impl Qwen4Runtime {
         self.sequences.remove(&id).is_some()
     }
 
-    /// Run `tokens` through the pass built for exactly that many, and when
-    /// `choose`, pick the token that follows them.
+    /// Run `tokens` through the pass built for exactly that many — or for a
+    /// whole fraction of them, as a group — and when `choose`, pick the
+    /// token that follows them.
     #[allow(clippy::too_many_arguments)]
     fn advance(
         stream: &Arc<CudaStream>,
@@ -282,7 +297,11 @@ impl Qwen4Runtime {
     ) -> Result<Option<i32>, RuntimeError> {
         pass_tokens.clear();
         pass_tokens.extend(tokens.iter().map(|&t| t as u32));
-        pass.run(stream, model, &mut seq.state, pass_tokens)?;
+        if tokens.len() > pass.tokens() {
+            pass.run_group(stream, model, &mut seq.state, pass_tokens)?;
+        } else {
+            pass.run(stream, model, &mut seq.state, pass_tokens)?;
+        }
         if !choose {
             return Ok(None);
         }
@@ -364,11 +383,18 @@ impl Qwen4Runtime {
                     .iter_mut()
                     .find(|(rows, _)| *rows <= left)
                     .expect("the narrowest pass is one row");
-                let rows = *rows;
+                // Several of the widest pass run as one group.
+                let group = if *rows >= GROUP_MIN_ROWS {
+                    (left / *rows).min(SERVING_GROUP_PASSES)
+                } else {
+                    1
+                };
+                let rows = *rows * group;
                 let end = seq.prefilled + rows;
                 // The prompt's last row yields the first output token.
                 let first = end == seq.prompt.len() && seq.max_output > 0;
-                let piece: SmallVec<[i32; 512]> = seq.prompt[seq.prefilled..end].into();
+                let piece: SmallVec<[i32; SERVING_PASS_ROWS * SERVING_GROUP_PASSES]> =
+                    seq.prompt[seq.prefilled..end].into();
                 let chosen = Self::advance(
                     &self.stream,
                     &self.model,

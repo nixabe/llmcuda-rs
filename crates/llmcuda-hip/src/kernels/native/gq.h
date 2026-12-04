@@ -1010,7 +1010,7 @@ extern "C" __global__ void gq_index_score(const float* __restrict__ queries,
 // reaches what is still to be found — four rounds over the scores, read
 // across the threads, where bisecting the bits took 32 over each thread's
 // own run. The output offsets are block-wide scans.
-// grid: (queries,). block: 256 threads.
+// grid: (queries,). block: up to 1,024 threads (32 waves, gq_block_scan's most).
 extern "C" __global__ void gq_index_pick(const float* __restrict__ scores_,
                                          int* __restrict__ out_,
                                          const int* __restrict__ first_position, int block,
@@ -1043,10 +1043,24 @@ extern "C" __global__ void gq_index_pick(const float* __restrict__ scores_,
   for (int shift = 24; shift >= 0; shift -= 8) {
     for (int i = tid; i < 256; i += threads) hist[i] = 0u;
     __syncthreads();
-    for (int b = tid; b < visible; b += threads) {
-      const unsigned key = GQ_SCORE_BITS(b);
-      if ((key & decided) == threshold)
-        __atomic_fetch_add(&hist[(key >> shift) & 255u], 1u, __ATOMIC_RELAXED);
+    // The scores crowd a few bytes (a byte of a float is mostly its
+    // exponent), so a wave's lanes mostly add to the same few bins: they
+    // are counted together, a ballot a distinct bin, and one lane adds
+    // each count. A lane's atomic a score serialized 32 deep on a bin.
+    for (int b0 = 0; b0 < visible; b0 += threads) {
+      const int b = b0 + tid;
+      const unsigned key = b < visible ? GQ_SCORE_BITS(b) : 0u;
+      const bool counted = b < visible && (key & decided) == threshold;
+      const unsigned bin = (key >> shift) & 255u;
+      unsigned pending = (unsigned)__builtin_amdgcn_ballot_w32(counted);
+      while (pending != 0u) {
+        const int leader = __builtin_ctz(pending);
+        const unsigned leader_bin = __shfl_sync(0xffffffffu, bin, leader);
+        const unsigned peers = (unsigned)__builtin_amdgcn_ballot_w32(counted && bin == leader_bin);
+        if ((tid & 31) == leader)
+          __atomic_fetch_add(&hist[leader_bin], (unsigned)__popc(peers), __ATOMIC_RELAXED);
+        pending &= ~peers;
+      }
     }
     __syncthreads();
     // Thread `i` holds byte `255 - i`: its exclusive scan is the count of

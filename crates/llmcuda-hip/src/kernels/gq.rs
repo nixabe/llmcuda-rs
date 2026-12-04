@@ -1422,8 +1422,11 @@ impl GqKernels {
             .arg(&block)
             .arg(&keep)
             .arg(&stride);
-        // SAFETY: six arguments in the kernel's order; a block a query.
-        unsafe { l.launch(grid(positions, 1, 1, 256, 0)) }?;
+        // SAFETY: six arguments in the kernel's order; a block a query, of
+        // 32 waves: at decode the selection is one workgroup a layer on an
+        // otherwise idle card, and its passes over the scores are what it
+        // waits on.
+        unsafe { l.launch(grid(positions, 1, 1, 1024, 0)) }?;
         Ok(())
     }
 }

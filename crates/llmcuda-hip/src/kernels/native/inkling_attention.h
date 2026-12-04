@@ -390,8 +390,13 @@ __device__ __forceinline__ void ink_dec_attn_mma_impl(
   }
 }
 
+// The attention kernels launch a wave a block. Said, the compiler may give
+// a lane every register the wave can have rather than budget for blocks of
+// 1,024 threads, which held them at 192 and spilled the scan's state.
+#define AM_ONE_WAVE __attribute__((amdgpu_flat_work_group_size(1, 32)))
+
 #define INK_ATTN_ENTRY(NAME, Q8)                                                             \
-  extern "C" __global__ void NAME(                                                           \
+  extern "C" __global__ AM_ONE_WAVE void NAME(                                               \
       const float* __restrict__ q, const unsigned short* __restrict__ k_cache,               \
       const unsigned short* __restrict__ v_cache, const float* __restrict__ table,           \
       const float* __restrict__ r, const float* __restrict__ sink,                           \
@@ -405,7 +410,7 @@ INK_ATTN_ENTRY(ink_attn_mma, false)
 INK_ATTN_ENTRY(ink_attn_mma_q8, true)
 
 #define INK_DEC_ATTN_ENTRY(NAME, Q8)                                                         \
-  extern "C" __global__ void NAME(                                                           \
+  extern "C" __global__ AM_ONE_WAVE void NAME(                                               \
       const float* __restrict__ proj, const unsigned long long* __restrict__ ptrs,           \
       const int* __restrict__ pos, const float* __restrict__ q_clip,                         \
       const float* __restrict__ rel_clip, const float* __restrict__ rel_bias,                \
@@ -535,7 +540,19 @@ __device__ __forceinline__ void ink_dec_attn_mma_packed_impl(
   }
 }
 
-#define INK_DEC_ATTN_PACKED_ENTRY(NAME, Q8)                                                    extern "C" __global__ void NAME(                                                                 const float* __restrict__ proj, const unsigned long long* __restrict__ ptrs,                 const int* __restrict__ pos, const int* __restrict__ packs,                                  const float* __restrict__ q_clip, const float* __restrict__ rel_clip,                        const float* __restrict__ rel_bias, float* __restrict__ part, int ldo, int q_off,            int rel_off, int sink_off, int heads, int kv_heads, int extent, float qk_clip,               float rel_bound, float alpha, float floor_at, int mask, int min_keys) {                    ink_dec_attn_mma_packed_impl<Q8>(proj, ptrs, pos, packs, q_clip, rel_clip, rel_bias,                                          part, ldo, q_off, rel_off, sink_off, heads, kv_heads,                                        extent, qk_clip, rel_bound, alpha, floor_at, mask,                                           min_keys);                                                }
+#define INK_DEC_ATTN_PACKED_ENTRY(NAME, Q8)                                                    \
+  extern "C" __global__ AM_ONE_WAVE void NAME(                                                 \
+      const float* __restrict__ proj, const unsigned long long* __restrict__ ptrs,             \
+      const int* __restrict__ pos, const int* __restrict__ packs,                              \
+      const float* __restrict__ q_clip, const float* __restrict__ rel_clip,                    \
+      const float* __restrict__ rel_bias, float* __restrict__ part, int ldo, int q_off,        \
+      int rel_off, int sink_off, int heads, int kv_heads, int extent, float qk_clip,           \
+      float rel_bound, float alpha, float floor_at, int mask, int min_keys) {                  \
+    ink_dec_attn_mma_packed_impl<Q8>(proj, ptrs, pos, packs, q_clip, rel_clip, rel_bias,       \
+                                     part, ldo, q_off, rel_off, sink_off, heads, kv_heads,     \
+                                     extent, qk_clip, rel_bound, alpha, floor_at, mask,        \
+                                     min_keys);                                                \
+  }
 INK_DEC_ATTN_PACKED_ENTRY(ink_dec_attn_mma_packed, false)
 INK_DEC_ATTN_PACKED_ENTRY(ink_dec_attn_mma_packed_q8, true)
 

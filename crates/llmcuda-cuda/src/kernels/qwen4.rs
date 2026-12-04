@@ -23,11 +23,9 @@
 //! ([`RUST_KERNELS_PTX`](super::RUST_KERNELS_PTX)); the source is
 //! `device-kernels/src/qwen4.rs`.
 
-use crate::backend::Cuda;
+use crate::dev::{Cuda, CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError};
 use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
 use std::sync::Arc;
-
-use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError};
 
 /// Largest block the row kernels launch: one thread per element up to this,
 /// a strided walk beyond it.

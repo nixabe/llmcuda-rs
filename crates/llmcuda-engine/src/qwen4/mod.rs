@@ -55,7 +55,9 @@ use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::lm_head::{HeadFormat, HeadTensor, LmHeadGeometry, LmHeadKernels};
 use llmcuda_cuda::kernels::qwen4::{EngramShape, Indexer, Qwen4Kernels, Streams};
 use llmcuda_cuda::kernels::qwen4_attn::{self, MaskedAttention};
-use llmcuda_cuda::kernels::qwen4_step::{INDEX_POOL_MAX_POSITIONS, Qwen4StepKernels, SplitMatrix};
+use llmcuda_cuda::kernels::qwen4_step::{
+    INDEX_POOL_MAX_POSITIONS, Qwen4SelectKernels, Qwen4StepKernels, SplitMatrix,
+};
 use llmcuda_gguf::{GgmlType, GgufFile};
 use llmcuda_kernels::quant;
 use llmcuda_model::config::LayerKind;
@@ -657,6 +659,8 @@ pub struct Qwen4Pass {
     /// indexer's rotation across threads. `None` for a pass wide enough to
     /// take the tensor cores.
     step: Option<Qwen4StepKernels>,
+    /// The indexer's selection in two launches, scored across the card.
+    select: Qwen4SelectKernels,
     gdn: GdnBlock,
     attention: Vec<GatedAttentionBlock>,
     attn_scratch: AttnScratch,
@@ -782,6 +786,7 @@ impl Qwen4Pass {
             } else {
                 None
             },
+            select: Qwen4SelectKernels::new(ctx).map_err(err)?,
             gdn,
             attention,
             attn_scratch: AttnScratch::new(stream, config, tokens).map_err(err)?,
@@ -1565,7 +1570,7 @@ impl Qwen4Pass {
                     .index_query(stream, ix, &mut query, &w.q_norm, &state.slot_view, 1),
             }
             .map_err(err)?;
-            self.q4
+            self.select
                 .index_select(
                     stream,
                     ix,
@@ -1719,7 +1724,7 @@ impl Qwen4Pass {
             ),
         }
         .map_err(err)?;
-        self.q4
+        self.select
             .index_select(
                 stream,
                 ix,

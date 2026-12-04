@@ -34,7 +34,7 @@ inferred from tensor shapes.
 | [K2-Horizon-MoVA-36B-A4B](https://huggingface.co/IFM/K2-Horizon-MoVA-36B-A4B-GGUF) | `k2-horizon` | Q4_K_M and Q6_K; see [MODEL.md](docs/MODEL.md#k2-horizon) |
 | [Clef-Flash](https://huggingface.co/ggml-org/Clef-Flash-GGUF) | `clef` | Decision model, served on `/v1/systemone` only |
 | [Inkling 2 Mini](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) | `inkling2_loop` | `UD-Q4_K_XL` and `UD-Q8_K_XL`. Chat with thinking, tool calls, images (`--mmproj`), the prefix cache, n-gram speculation and the trained DSpark drafter, on every endpoint — see [MODEL.md](docs/MODEL.md#inkling-2-mini). A requantized two-bit file serves one 262,144-position sequence with the drafter in under 16 GiB: [how, and what it costs](docs/MODEL.md#fitting-256k-positions-in-16-gib) |
-| [Qwen4-35B-A3B](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | `qwen4exp` | `UD-Q4_K_M`. Text chat and tool calls, with the Engram table in VRAM or host RAM (`--engram`) and sparse attention past 2,048 positions. No prefix cache, speculation or batched decode yet, and unmeasured for speed — see [MODEL.md](docs/MODEL.md#qwen4-35b-a3b-qwen4exp) |
+| [Qwen4-35B-A3B](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | `qwen4exp` | `UD-Q4_K_M`. Text chat and tool calls, with the Engram table in VRAM or host RAM (`--engram`) and sparse attention past 2,048 positions. No prefix cache, speculation or batched decode yet, and untuned: [behind llama.cpp in every cell](docs/BENCHMARKS.md#qwen4-35b-a3b-qwen4exp) — see [MODEL.md](docs/MODEL.md#qwen4-35b-a3b-qwen4exp) |
 
 ## Why one process
 

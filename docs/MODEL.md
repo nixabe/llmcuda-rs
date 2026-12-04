@@ -1052,8 +1052,8 @@ MoE code — inside a different residual, with its own forward
 (`llmcuda_engine::qwen4`) and device runtime behind the shared scheduler,
 pager and HTTP surface. The arithmetic follows llama.cpp's
 `src/models/qwen4exp.cpp` at `59b716523`. **Qwen3.6 remains the tuned
-target**: nothing here has been measured for speed, and what it does not do
-is listed at the end.
+target**: this model is supported, not tuned, and what it does not do is
+listed at the end.
 
 ## Structure
 
@@ -1117,7 +1117,7 @@ block and row. The selection is one kernel a pass — a bisection of the
 score's bit pattern and a compaction, no sort — and has not been timed; the
 read is one gather a cache half and one decode-shaped attention launch **a
 row**, where the dense read is one tile, so deep prefill is launch-bound in a
-way nothing here has yet measured or tuned.
+way nothing here has yet tuned.
 
 ## What exists, and what does not
 
@@ -1145,8 +1145,8 @@ way nothing here has yet measured or tuned.
   second in aggregate, which is the serial decode step showing. Single
   runs, wall clock, prefill included: an observation that it works, not a
   benchmark.
-- **Not measured**: speed, against anything. There is no llama.cpp
-  comparison for this model in [BENCHMARKS.md](BENCHMARKS.md), and the
-  per-row sparse read and the serial decode step are the first two things a
-  measurement would be expected to find.
+- **Speed**: behind llama.cpp in every cell measured, by 1.6x to 7.5x —
+  [BENCHMARKS.md](BENCHMARKS.md#qwen4-35b-a3b-qwen4exp) has the table and
+  what the gap is made of. The serial decode step and the per-row sparse
+  read are the first two things to take apart.
 

@@ -656,6 +656,66 @@ What this does not say:
 - **Greedy only.** A sampled request keeps a draft only where the model's
   own draw equals it; how often that is was not measured.
 
+## Qwen4-35B-A3B (`qwen4exp`)
+
+**The engine is behind llama.cpp in every cell, by 1.6x to 7.5x.** This is
+the model as first supported — correct, and not yet tuned — and the table is
+the baseline that tuning starts from. Nothing here is comparable to the
+standing table: another model, one card of a one-card host, through each
+engine's HTTP server, timed by wall clock from the client.
+
+`UD-Q4_K_M`, one Quadro RTX 8000, three slots of 32,768, llama.cpp
+`59b716523`. Three sessions of each engine, alternating; a session is a
+fresh load. The range is over sessions.
+
+```sh
+llama-server -m <file> -ngl 99 -sm none -fa on -b 4096 -ub 4096 -ctk f16 -ctv f16 \
+  -np 3 -c 98304 -bs --no-cache-prompt --load-mode none
+llmcuda -m <file> -c 98304 -s 3 --engram device
+python3 tools/serving/qwen4_head_to_head.py
+```
+
+| Cell | Tokens | llama.cpp | llmcuda | llmcuda / llama.cpp |
+| --- | --- | --- | --- | --- |
+| Prefill, tok/s | 1,855 | 2,316–2,377 | 455–457 | 0.19 |
+| Prefill at depth, tok/s | 28,166 | 2,387–2,389 | 317 | 0.13 |
+| Decode N=1, tok/s | 256 | 68.2–85.0 | 42.8–42.9 | 0.50–0.63 |
+| Decode N=3, aggregate tok/s | 768 | 136.9–185.9 | 42.8–43.0 | 0.23–0.31 |
+| Decode N=1 after 28,166, tok/s | 128 | 67.8–76.3 | 20.7–21.2 | 0.27–0.31 |
+
+A prefill cell is the faster of two identical requests asking for one token.
+A decode cell is the difference of two requests with one prompt, one asking
+for 1 token and one for 1 + N, so the prefill cancels; neither server reuses
+a prefix between them.
+
+Three things about the method:
+
+- **`--load-mode none` is llama.cpp's best setting on this host, not a
+  handicap removed.** llama.cpp keeps the n-gram table on the CPU. Mapped
+  from a disk that reads 60 MB/s, its rows are page faults: a first
+  1,855-token prefill took 15–27 s against 0.7–1.0 s repeated, N=1 decode
+  ranged 17–28 tok/s, and the deep decode cell came out negative. Read into
+  RAM it is the column above. A ratio taken against the mapped run would
+  have had the engine ahead at depth, and would have been a measurement of
+  the disk.
+- `-ub 4096` was not swept for this model; llama.cpp's best may be elsewhere.
+- llama.cpp's third session was its slowest in every decode cell (68, 137
+  and 68 against 85, 185 and 75). The engine's cells moved under 1.5% over
+  seven sessions. The ranges are reported as measured.
+
+What the engine's column is made of, none of it yet separated by
+measurement:
+
+- **Decode is serial.** A step advances its sequences one after another
+  through the one-row pass, so N=3 reads the weights three times and
+  aggregates to exactly the N=1 rate.
+- **Past 2,048 positions a query's attention is three launches a row** — a
+  gather a cache half and a decode-shaped attention — in prefill and decode
+  alike, and the indexer scores every block for every row.
+- **Every projection outside the attention and MoE blocks is fp32** against
+  the file's own layout, with no tensor-core form, and prefill passes stop
+  at 512 rows.
+
 ## Serving concurrent sessions
 
 End-to-end HTTP through `/v1/chat/completions`, streamed: **not comparable to

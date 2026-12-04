@@ -136,7 +136,9 @@ impl Qwen4Runtime {
             Some(path) => Some(Arc::new(GgufFile::open(path)?)),
             None => None,
         };
-        let model = Qwen4Model::load_with_table(&ctx, &stream, &file, placement, table.as_ref())?;
+        let mut model =
+            Qwen4Model::load_with_table(&ctx, &stream, &file, placement, table.as_ref())?;
+        model.set_kv_cache(config.kv_cache)?;
         let after_weights = used()?;
 
         let mut passes = Vec::new();

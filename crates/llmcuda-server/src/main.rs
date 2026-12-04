@@ -838,19 +838,23 @@ fn main() -> std::process::ExitCode {
         );
         return std::process::ExitCode::FAILURE;
     }
-    if model.kv_cache.is_quantized() && !is_k2 && model.inkling.is_none() {
+    // qwen4exp's q8_0 cache is the HIP forward's; the CUDA one reads f16.
+    let qwen4_q8 = model.qwen4.is_some() && !cfg!(feature = "qwen");
+    if model.kv_cache.is_quantized() && !is_k2 && model.inkling.is_none() && !qwen4_q8 {
         error!(
             "cache            FAIL — --cache-type-k {} --cache-type-v {}: a q8_0 KV cache is \
-             implemented for k2-horizon and inkling2_loop only; {} reads its cache as f16",
+             implemented for k2-horizon, inkling2_loop and (in the HIP build) qwen4exp only; \
+             {} reads its cache as f16 here",
             args.cache_type_k, args.cache_type_v, model.architecture
         );
         return std::process::ExitCode::FAILURE;
     }
-    if model.inkling.is_some() && args.cache_type_k != args.cache_type_v {
+    if (model.inkling.is_some() || model.qwen4.is_some()) && args.cache_type_k != args.cache_type_v
+    {
         error!(
-            "cache            FAIL — --cache-type-k {} --cache-type-v {}: inkling2_loop takes \
-             the two together, both f16 or both q8_0",
-            args.cache_type_k, args.cache_type_v
+            "cache            FAIL — --cache-type-k {} --cache-type-v {}: {} takes the two \
+             together, both f16 or both q8_0",
+            args.cache_type_k, args.cache_type_v, model.architecture
         );
         return std::process::ExitCode::FAILURE;
     }

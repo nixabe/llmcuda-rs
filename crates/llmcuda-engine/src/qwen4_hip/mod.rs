@@ -42,7 +42,7 @@ use llmcuda_cuda::kernels::gq::{Format, GqKernels, MMA_CHUNK, Matrix, Q8_1_BLOCK
 use llmcuda_cuda::kernels::qwen4::{EngramShape, Indexer, Qwen4Kernels, Streams};
 use llmcuda_gguf::{GgmlType, GgufFile};
 use llmcuda_kernels::quant;
-use llmcuda_model::config::LayerKind;
+use llmcuda_model::config::{KvCacheType, KvCacheTypes, LayerKind};
 use llmcuda_model::weights::{Directory, Role, WeightSchema};
 use llmcuda_model::{EngramConfig, ModelConfig};
 
@@ -660,6 +660,24 @@ impl Qwen4Model {
         self.indexer
     }
 
+    /// Hold the attention caches of every sequence made from here on in
+    /// `kv`: binary16 (the default), or q8_0 for both halves, 53% of the
+    /// bytes. A sequence keeps the format it was made with.
+    pub fn set_kv_cache(&mut self, kv: KvCacheTypes) -> Result<(), Qwen4Error> {
+        if kv.k != kv.v {
+            return Err(err(format!(
+                "the attention caches are both f16 or both q8_0, not K {} and V {}",
+                kv.k, kv.v
+            )));
+        }
+        self.config.kv_cache = kv;
+        Ok(())
+    }
+
+    fn kv_q8(&self) -> bool {
+        self.config.kv_cache.k == KvCacheType::Q8_0
+    }
+
     /// Rows `ids` of a table of `row_dim`-wide rows in format `ty`,
     /// dequantized on the host and appended to `out`.
     fn host_rows(table: &[u8], ty: GgmlType, row_dim: usize, ids: &[u32], out: &mut Vec<f32>) {
@@ -676,9 +694,11 @@ pub struct Qwen4State {
     /// A Gated DeltaNet layer's recurrent state, `[value_heads][d][d]`, and
     /// its convolution's carried inputs, `[channels][kernel - 1]`.
     gdn: Vec<(CudaSlice<f32>, CudaSlice<f32>)>,
-    /// An attention layer's key and value caches, `[max_seq][kv_heads][256]`
-    /// binary16.
-    kv: Vec<(CudaSlice<u16>, CudaSlice<u16>)>,
+    /// An attention layer's key and value caches, `max_seq` rows of
+    /// `[kv_heads][256]`, binary16 or q8_0 as the model said when this was
+    /// made.
+    kv: Vec<(CudaSlice<u8>, CudaSlice<u8>)>,
+    kv_q8: bool,
     /// `[position, position]`: the first position of the pass, as the
     /// indexer kernels read it.
     d_position: CudaSlice<i32>,
@@ -1018,10 +1038,14 @@ impl Qwen4Pass {
                     gdn.push((f(vh * d * d)?, f(channels * (gd.conv_kernel as usize - 1))?));
                 }
                 LayerKind::GatedAttention => {
-                    let cache = max_seq * a.kv_heads as usize * a.head_dim as usize;
+                    let row = c
+                        .kv_cache
+                        .k
+                        .row_bytes(u64::from(a.kv_heads) * u64::from(a.head_dim));
+                    let cache = max_seq * row as usize;
                     kv.push((
-                        Cuda::alloc_zeros::<u16>(stream, cache).map_err(err)?,
-                        Cuda::alloc_zeros::<u16>(stream, cache).map_err(err)?,
+                        Cuda::alloc_zeros::<u8>(stream, cache).map_err(err)?,
+                        Cuda::alloc_zeros::<u8>(stream, cache).map_err(err)?,
                     ));
                     index.push((f((max_seq / ix.block).max(1) * ix.dim)?, f(ix.dim)?));
                 }
@@ -1034,6 +1058,7 @@ impl Qwen4Pass {
         Ok(Qwen4State {
             gdn,
             kv,
+            kv_q8: model.kv_q8(),
             d_position: Cuda::alloc_zeros::<i32>(stream, 2).map_err(err)?,
             position: 0,
             max_seq,
@@ -1646,6 +1671,7 @@ impl Run<'_> {
                     m.eps,
                     pos,
                     pos,
+                    state.kv_q8,
                 )
                 .map_err(err)?;
             let rows = if sparse { ix.max_rows_read() } else { pos + t };
@@ -1667,6 +1693,7 @@ impl Run<'_> {
                     (qh, kvh, d),
                     pos,
                     splits,
+                    state.kv_q8,
                 )
                 .map_err(err)?;
         }

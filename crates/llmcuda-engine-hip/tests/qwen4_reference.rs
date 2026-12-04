@@ -277,3 +277,77 @@ fn an_alternate_table_is_the_one_read() {
     assert!(r.cosine_similarity >= LOGIT_COSINE, "{r:?}");
     assert_eq!(argmax(&other), argmax(&own));
 }
+
+/// The attention caches in q8_0 (`set_kv_cache`, the server's
+/// `--cache-type-k q8_0 --cache-type-v q8_0`): a prefill and four steps,
+/// each position's logits held to the reference's floors as the binary16
+/// cache is, and compared with the binary16 cache's.
+#[test]
+fn a_q8_0_cache_tracks_the_reference() {
+    use llmcuda_model::config::{KvCacheType, KvCacheTypes};
+    let Some(file) = qwen4_common::model() else {
+        return;
+    };
+    let Ok(ctx) = Hip::open(0) else {
+        println!("SKIPPED: no HIP device");
+        return;
+    };
+    let (file, stream) = (Arc::new(file), Hip::default_stream(&ctx));
+    let tokens: Vec<u32> = vec![
+        760, 3974, 13477, 38063, 34088, 916, 279, 15678, 5562, 13, 576, 3974,
+    ];
+    let prefill = 8;
+    let run = |kv: KvCacheTypes| -> Vec<Vec<f32>> {
+        let mut model = Qwen4Model::load(&ctx, &stream, &file, EngramPlacement::Mapped)
+            .expect("the model loads");
+        model.set_kv_cache(kv).expect("the format is served");
+        let vocab = model.config().vocab_size as usize;
+        let mut pass = Qwen4Pass::new(&ctx, &stream, &model, prefill).expect("a pass");
+        let mut step = Qwen4Pass::new(&ctx, &stream, &model, 1).expect("a step");
+        let mut state = pass.new_state(&stream, &model, 64).expect("a sequence");
+        let mut out = Vec::new();
+        for end in prefill..=tokens.len() {
+            let mut got = vec![0.0f32; vocab];
+            if end == prefill {
+                pass.run(&stream, &model, &mut state, &tokens[..prefill])
+                    .expect("the prefill runs");
+                Hip::copy_to_host(&stream, pass.logits(), 0, &mut got).expect("read back");
+            } else {
+                step.run(&stream, &model, &mut state, &tokens[end - 1..end])
+                    .expect("the step runs");
+                Hip::copy_to_host(&stream, step.logits(), 0, &mut got).expect("read back");
+            }
+            Hip::synchronize(&stream).expect("the device finishes");
+            out.push(got);
+        }
+        out
+    };
+    let half = run(KvCacheTypes::F16);
+    let q8 = run(KvCacheTypes {
+        k: KvCacheType::Q8_0,
+        v: KvCacheType::Q8_0,
+    });
+    let h = qwen4_common::hparams(&file);
+    let w = qwen4_common::FileWeights::new(&file);
+    let n = h.config.hidden_size as usize;
+    for (i, end) in (prefill..=tokens.len()).enumerate() {
+        let hidden = qwen4::hidden_states(&h, &w, &tokens[..end], &mut |_, _, _| {});
+        let want = qwen4::logits(&h, &w, &hidden[(end - 1) * n..][..n]);
+        let c = compare(&q8[i], &want);
+        let c_half = compare(&q8[i], &half[i]);
+        println!(
+            "{end:>2} positions: q8_0 against the reference cosine {:.5}, max-abs {:.3}, \
+             argmax {} / {}; against binary16 cosine {:.6}",
+            c.cosine_similarity,
+            c.max_abs_error,
+            argmax(&q8[i]),
+            argmax(&want),
+            c_half.cosine_similarity,
+        );
+        assert!(
+            c.cosine_similarity >= LOGIT_COSINE && c.max_abs_error <= LOGIT_MAX_ABS,
+            "{end} positions: {c:?}"
+        );
+        assert_eq!(argmax(&q8[i]), argmax(&want), "{end} positions: the argmax");
+    }
+}

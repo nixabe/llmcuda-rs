@@ -217,6 +217,21 @@ impl Qwen4Model {
         Self::load(ctx, stream, file, placement)
     }
 
+    /// The attention caches' format. This build holds them in binary16
+    /// only, and refuses another.
+    pub fn set_kv_cache(
+        &mut self,
+        kv: llmcuda_model::config::KvCacheTypes,
+    ) -> Result<(), Qwen4Error> {
+        if kv != llmcuda_model::config::KvCacheTypes::F16 {
+            return Err(err(format!(
+                "this build holds the attention caches in f16 only, not K {} and V {}",
+                kv.k, kv.v
+            )));
+        }
+        Ok(())
+    }
+
     /// As [`Self::load`], with a configuration the caller has already read
     /// from `file` and may have set serving choices on. A test narrows the
     /// indexer's budget here, so that a short prompt reads sparsely.

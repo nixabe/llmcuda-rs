@@ -990,3 +990,108 @@ fn the_step_indexer_writes_what_the_wide_one_writes() {
         assert_eq!(differing, 0, "{what}");
     }
 }
+
+/// The two-launch selection (`Qwen4SelectKernels`) against the one-block
+/// kernel it stands in for: the same scores to the bit and the same blocks,
+/// at the model's own indexer over a few thousand blocks, for one row and
+/// for a pass of them, with duplicated keys so that ties straddle the
+/// threshold, and with every score zero.
+#[test]
+fn the_two_launch_selection_picks_what_the_one_block_kernel_picks() {
+    use llmcuda_cuda::kernels::qwen4_step::Qwen4SelectKernels;
+
+    let Some(ctx) = setup() else { return };
+    let stream = ctx.default_stream();
+    let kernels = Qwen4Kernels::new(&ctx).expect("kernels load");
+    let select = Qwen4SelectKernels::new(&ctx).expect("selection kernels compile");
+    let ix = Indexer { keep: 512, ..IX };
+    assert!(Qwen4SelectKernels::serves(ix));
+    let mut rng = Xorshift64Star::new(0x5E1E_C7ED);
+    let blocks = 3001;
+    let stride = blocks + 7;
+    let mut pooled = rng.vec_f32(blocks * ix.dim, -1.0, 1.0);
+    // Every seventh key repeats the one before it: equal scores, in runs.
+    for b in (7..blocks).step_by(7) {
+        let (head, tail) = pooled.split_at_mut(b * ix.dim);
+        tail[..ix.dim].copy_from_slice(&head[(b - 1) * ix.dim..]);
+    }
+    let d_pooled = Cuda::upload(&stream, &pooled).unwrap();
+
+    // (first position, rows): a decode step deep in, one just past the
+    // budget, one still inside it, and passes that cross block boundaries.
+    for (case, &(p0, rows, zero)) in [
+        (blocks * ix.block - 1, 1, false),
+        (ix.keep * ix.block + 5, 1, false),
+        (ix.keep * ix.block - 9, 1, false),
+        (blocks * ix.block - 40, 37, false),
+        (ix.keep * ix.block - 6, 19, false),
+        (blocks * ix.block - 40, 5, true),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let width = ix.heads * ix.dim;
+        let queries = if zero {
+            vec![0.0f32; rows * width]
+        } else {
+            rng.vec_f32(rows * width, -1.0, 1.0)
+        };
+        let d_q = Cuda::upload(&stream, &queries).unwrap();
+        let d_p = Cuda::upload(&stream, &[p0 as i32]).unwrap();
+        let run = |two: bool| -> (Vec<f32>, Vec<i32>) {
+            let mut scores = Cuda::alloc_zeros::<f32>(&stream, rows * stride).unwrap();
+            let mut out = Cuda::upload(&stream, &vec![-1i32; rows * ix.keep]).unwrap();
+            if two {
+                select
+                    .index_select(
+                        &stream,
+                        ix,
+                        &d_q,
+                        &d_pooled,
+                        &mut scores,
+                        &mut out,
+                        &d_p,
+                        p0,
+                        rows,
+                        stride,
+                    )
+                    .unwrap();
+            } else {
+                kernels
+                    .index_select(
+                        &stream,
+                        ix,
+                        &d_q,
+                        &d_pooled,
+                        &mut scores,
+                        &mut out,
+                        &d_p,
+                        p0,
+                        rows,
+                        stride,
+                    )
+                    .unwrap();
+            }
+            (
+                Cuda::download(&stream, &scores).unwrap(),
+                Cuda::download(&stream, &out).unwrap(),
+            )
+        };
+        let (one, two) = (run(false), run(true));
+        let differing = one
+            .0
+            .iter()
+            .zip(&two.0)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        let picked = one.1.iter().zip(&two.1).filter(|(a, b)| a != b).count();
+        println!(
+            "case {case} (position {p0}, {rows} rows): {differing} of {} scores differ in any \
+             bit, {picked} of {} selected blocks differ",
+            one.0.len(),
+            one.1.len()
+        );
+        assert_eq!(differing, 0, "case {case}: scores");
+        assert_eq!(picked, 0, "case {case}: selection");
+    }
+}

@@ -65,6 +65,9 @@ if ".target sm_75\n" not in ptx or any(
         "ink_gather_half", "ink_situ_half", "ink_moe_combine", "ink_softcap",
         "ink_dec_inputs", "ink_dec_kv", "ink_dec_attn", "ink_dec_attn_merge", "ink_dec_commit", "ink_dec_ffn_in", "ink_dec_ffn_out",
         "ink_dec_gate", "ink_dec_ctrl", "ink_dec_norm", "ink_dec_router", "ink_dec_route",
+        "q4_stream_norm", "q4_mix_bottleneck", "q4_mix_gate", "q4_combine",
+        "q4_rms_norm_sigmoid_rows", "q4_engram_gather", "q4_engram_gate", "q4_engram_conv",
+        "q4_engram_advance",
     )
 ):
     raise SystemExit("compiler output has the wrong target or entry point")

@@ -28,6 +28,7 @@ pub mod layer_ops;
 pub mod lm_head;
 pub mod mma;
 pub mod moe;
+pub mod qwen4;
 pub mod vision;
 
 use std::collections::HashMap;
@@ -85,6 +86,7 @@ pub const RUST_KERNELS_SRC: &str = concat!(
     include_str!("../../../../device-kernels/src/layer_ops.rs"),
     include_str!("../../../../device-kernels/src/moe.rs"),
     include_str!("../../../../device-kernels/src/quant.rs"),
+    include_str!("../../../../device-kernels/src/qwen4.rs"),
     include_str!("../../../../device-kernels/src/sampling.rs"),
     include_str!("../../../../device-kernels/src/vision.rs"),
 );

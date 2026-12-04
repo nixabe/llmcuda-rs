@@ -28,6 +28,7 @@ mod k2;
 mod layer_ops;
 mod moe;
 mod quant;
+mod qwen4;
 mod sampling;
 mod vision;
 

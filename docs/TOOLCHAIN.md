@@ -358,6 +358,41 @@ this architecture are in [BENCHMARKS.md](BENCHMARKS.md#inkling-2-mini-inkling2_l
 measured on another machine, another file for most of them and through
 another harness, and nothing here is a ratio against them.
 
+### `qwen4exp` on this card
+
+`Qwen4-35B-A3B-UD-IQ2_S` (two shards, 14.0 and 11.5 GB; Unsloth's), which
+is the best-quality quant of that set that fits: its trunk is 12.6 GiB on
+the card once the n-gram table (10.7 GiB of IQ4_NL, all of the second
+shard) is held off it — `--engram mapped` reads a position's sixteen rows
+through the file's mapping, `host` copies the table into RAM. The next
+size up does not leave room for a cache beside the desktop's share of
+16 GiB. The forward is `llmcuda-engine/src/qwen4_hip`, not the CUDA
+`qwen4` module: the file's own block formats are read in place by `gq`,
+llama.cpp's `mmvq` / `vecdotq` ported over q8_1 activations for one
+position, and a gfx12 wave-matrix product over the same blocks decoded to
+binary16 for a pass of 16 or more (`gq_mma.h`).
+
+| | |
+| --- | --- |
+| Kernel differentials | `gq_differential`: every format the set reads in the vector-dot and wave-matrix products, the routed mixture both ways, float products, routing and the expert sort at 256 and 600 experts, the indexer kernels against the ported ones to 36,706 positions |
+| Forward against the CPU reference | `qwen4_reference`: a prefill of 8 and four steps, the logits at cosine 0.983–0.998 to `llmcuda_kernels::qwen4`, argmax equal; 40 positions layer by layer (the wave-matrix paths), every operator at layer 0 to 1.00000, the residual 0.9927 at worst. The device's products round activations as llama.cpp's do and the reference does not |
+| Serving | `llmcuda-hip -m <shard 1> --engram mapped -c 8192 -s 1` loads and answers; a needle at 7,748 tokens (sparse attention) was recalled. `--engram-table <gguf>` serves a table from another file |
+| Speed | `bench_qwen4`, device time: prefill 1,160–1,176 positions/s over 4,096 in passes of 512; decode 9.2–9.7 ms a step after 512 and 10.4 after 4,096, by the host clock unprofiled. [BENCHMARKS.md](BENCHMARKS.md#on-hip-one-radeon-rx-9070-ud-iq2_s) has where the time goes |
+
+Not done: a comparison with llama.cpp on this card and file (no capture,
+no head-to-head), more than one slot, prefix sharing, and the quant's own
+table shard left out when `--engram-table` is given (llama.cpp's `--ple`
+allows it; the split set is opened whole here). Unsloth's Q5_1, Q8_0 and
+BF16 table files were not downloaded; `--engram-table` was run with a copy
+of the IQ4_NL table.
+
+**Stage events overstate a short step.** `Profile` records a HIP event at
+each stage of a pass; on this host a record costs the host enough that
+marking every product (about 450 events a step) took a 14.9 ms decode step
+to 36.5 ms of device time, the device waiting for the host. A product's
+cost was measured instead by running it ten extra times a step and
+differencing the unprofiled wall time `bench_qwen4` prints last.
+
 ### What bounds a kernel here
 
 Measured on the one card above. Each of these decided a kernel's shape, and
@@ -438,14 +473,12 @@ Measured and not kept:
 - **The generic attention set's prefill half.** Only its one-row (decode)
   entry points exist, which is all the drafter calls. A prefill call fails
   naming the kernel.
-- **The Qwen architectures.** The MoE dispatch and the int8 GEMMs are not
-  ported, and `Qwen3.6-35B-A3B` at the target file's quantization is 29.6
-  GiB of weights against this card's 16. `llmcuda-hip` refuses any model
-  that is not `inkling2_loop` at preflight. The Gated DeltaNet kernels
-  (`gdn`, `gdn_chunked`) and `qwen4exp`'s own operations (`qwen4`) are
-  here as kernel sets and pass their differential tests on the device
-  (`gdn_differential`, `gdn_chunked_differential`, `gdn_prelude_kernels`,
-  `qwen4_kernels_differential`); no forward runs them yet.
+- **The Qwen3 architectures.** The MoE dispatch and the int8 GEMMs are
+  not ported, and `Qwen3.6-35B-A3B` at the target file's quantization is
+  29.6 GiB of weights against this card's 16. `llmcuda-hip` refuses any
+  model but `inkling2_loop` and `qwen4exp` at preflight. `qwen4exp` runs
+  on the Gated DeltaNet sets (`gdn`, `gdn_chunked`), its own operations
+  (`qwen4`) and `gq`, above.
 - **Every bound has to be re-established.** The WHY and WHY NOT lists in
   [BENCHMARKS.md](BENCHMARKS.md) were measured on sm_75. Which of those
   entries carry over to `gfx1201` is unmeasured, except where "What bounds
@@ -484,6 +517,9 @@ cargo build --release -p llmcuda-engine-hip --bins                   # bench_ink
 LLMCUDA_MODEL=<file> LLMCUDA_CACHE_TYPE_K=q8_0 LLMCUDA_CACHE_TYPE_V=q8_0 LLMCUDA_HOST_EMBEDDINGS=1 \
   LLMCUDA_BENCH_CHUNK=256 target/release/bench_inkling 2048 64 1     # LLMCUDA_PROFILE=1 for the stages
 LLMCUDA_HIP_ASM_DIR=<dir> target/release/bench_inkling_dg            # and each kernel source's assembly in <dir>
+
+LLMCUDA_QWEN4_MODEL=<shard 1> cargo test --release -p llmcuda-engine-hip --test qwen4_reference
+target/release/bench_qwen4 <shard 1> --depth 4096 --pass 512 --steps 32 --engram mapped
 ```
 
 On a host with no HIP runtime the tests skip with a printed message and

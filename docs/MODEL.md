@@ -1094,10 +1094,23 @@ held while serving:
   host, dequantizes their rows there and uploads 2,048 floats a position.
   The VRAM budget drops the table's bytes.
 
-Neither reads the file while serving: on a host whose disk is slow a row
-outside the page cache would cost a seek, sixteen times a token. (The
-forward's tests use a third placement, the file's mapping, to load faster.)
-The two placements generate the same tokens (`qwen4_serve.rs`).
+- `mapped`: rows read through the file's memory mapping while serving,
+  from the page cache or the disk; nothing copied at load. For a host with
+  too little free memory to copy the table and an SSD: on a slow disk a row
+  outside the page cache costs a seek, sixteen times a token.
+
+`device` and `host` generate the same tokens (`qwen4_serve.rs`). The HIP
+build has no room for the table on its card and holds `device` in host
+memory, as `host`; it decodes rows on the host, so the table may be in any
+format `llmcuda_kernels::quant` reads.
+
+`--engram-table <gguf>` (alias `--ple`) serves a table from another file in
+place of the model's own — Unsloth publishes this one beside its quants in
+IQ4_NL, Q5_1, Q8_0 and BF16 (`engram/Qwen4-35B-A3B-engram-*.gguf`), which
+llama.cpp loads with `--ple`. The file must hold one table of the model's
+shape (`per_layer_token_embd.weight`, or its only tensor); it is held where
+`--engram` says. The HIP build only: the CUDA device gather reads IQ4_NL.
+The model's split set must still be whole.
 
 ## Sparse attention
 

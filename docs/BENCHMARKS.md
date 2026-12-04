@@ -716,6 +716,26 @@ measurement:
   the file's own layout, with no tensor-core form, and prefill passes stop
   at 512 rows.
 
+### On HIP: one Radeon RX 9070, `UD-IQ2_S`
+
+No ratio: llama.cpp has not been run on this card with this file. Device
+figures from `bench_qwen4` (the HIP forward, `--engram mapped`, one
+sequence), RX 9070 driving the desktop as well:
+
+| Cell | |
+| --- | --- |
+| Prefill, 4,096 positions in passes of 512 | 1,160–1,176 positions/s, device time |
+| Decode a step after 512 | 9.2–9.7 ms by the host clock, unprofiled (103–109 tok/s) |
+| Decode a step after 4,096 | 10.4 ms by the host clock, unprofiled (97 tok/s) |
+
+Prefill is 45% routed experts on the wave-matrix product. A decode step is
+spread thin: costs measured by repeating one product ten extra times a step
+after 512 positions, the largest the GDN input projection (Q4_K, 0.48 GB a
+step: 1.0 ms against 0.7 at the card's 640 GB/s) and the LM head (Q5_K,
+0.35 GB: 0.85 ms against 0.55); the routed experts are about 2 ms of
+device time a step for 0.3 GB of weights. Enqueuing a step costs the host
+about 1.9 ms of the 9–10, so the step is the device's.
+
 ## Serving concurrent sessions
 
 End-to-end HTTP through `/v1/chat/completions`, streamed: **not comparable to
@@ -1722,6 +1742,36 @@ drafter's pass is bounded by `--ctx-size-draft`. Learned there, 0.50 of
 a step a pass and 0.34 a token after a short prompt, 0.41 and 0.30 at
 67K, 0.33 and 0.25 at 188K; against the constants, 3% more tokens a
 second after the short prompt and at 188K, parity at 67K, the same text.
+
+## `qwen4exp` on HIP: a decode step is shapes too small for their kernels
+
+A step at one position spends its time where a kernel's parallel shape
+was set for long rows or many rows, not where the bytes are. Taking the
+step on the RX 9070 from 24.4 ms to 9.3 (after 512 positions) was a list
+of those, each found by repeating one launch ten extra times a step and
+differencing the wall time:
+
+- **Rows of one block.** The stream mixers widen through 8,192 rows of
+  256 values in Q6_K: one superblock, sixteen lanes of work, given a
+  workgroup of eight waves a row by the single-column product. 3.5 ms a
+  step; a group of 16 lanes a row, 0.22 — its bytes at the card's
+  bandwidth.
+- **One thread a row.** The ported indexer normalized and rotated a head
+  on one thread and scored all of a query's visible blocks in one
+  workgroup (1,024 of them at depth 4,096, blocks of four): 2.4 ms a step.
+  A thread an element and a wave a block, 0.6.
+- **Serial prefixes.** The expert sort placed 256 experts' pairs on one
+  thread, 29 us a layer; two block scans, 3.
+- **A register array indexed at run time** in the router went to scratch:
+  11 us a layer, 8 with the index a compile-time unroll.
+- **One wave for a whole product.** The shared expert's gate is one row of
+  2,048 floats, the router 256: a workgroup a row with sixteen-byte loads
+  took their 0.75 ms a step to under 0.1.
+
+The prefill counterpart was the product itself: the vector dots read a
+weight row once a column, so a pass of 512 read each row 64 times over;
+the wave-matrix product over the same blocks took prefill from 137
+positions/s to 1,170.
 
 # WHY NOT
 

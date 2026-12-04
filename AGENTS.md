@@ -11,7 +11,8 @@ less prescription.
 
 It is not CUDA-only. A second device backend, HIP (ROCm), runs on AMD
 hardware — one Radeon RX 9070 (`gfx1201`, 16 GiB) — and serves
-`inkling2_loop` there; no Qwen architecture runs on it. CUDA is still the
+`inkling2_loop` there, and `qwen4exp` (Qwen4-35B-A3B at a 2-bit quant) on
+a forward of its own; no other Qwen architecture runs on it. CUDA is still the
 target every rule and number below is about. See "Device backends are
 features" under the crate map.
 
@@ -129,7 +130,7 @@ it runs.
 | `llmcuda-grammar` | Tool-call grammar, vocabulary mask for constrained decoding | — |
 | `llmcuda-backend` | The device backend contract (device, stream, alloc, kernel launch, graph capture, library GEMM) and its conformance checks | — |
 | `llmcuda-cuda` | Driver API, streams, graphs, device probe; the CUDA implementation of the backend contract | `llmcuda-backend` |
-| `llmcuda-hip` | HIP runtime, comgr compilation, kernel dialect header; the HIP implementation of the backend contract, and the `inkling2_loop` kernel sets on it | `llmcuda-backend` |
+| `llmcuda-hip` | HIP runtime, comgr compilation, kernel dialect header; the HIP implementation of the backend contract, the `inkling2_loop` kernel sets on it, and `qwen4exp`'s ggml-format products (`gq`) | `llmcuda-backend` |
 | `llmcuda-engine` | Worker, cache-aware router, orchestration | all of the above |
 | `llmcuda-engine-hip` | No source: `llmcuda-engine`'s, built against `llmcuda-hip` | as the engine, `llmcuda-hip` for `llmcuda-cuda` |
 | `llmcuda-server` | HTTP surface, admission queue; its command line (`cli`, feature `cli`) for programs that launch it | `llmcuda-engine` |
@@ -156,7 +157,10 @@ by default, and `hip`. They are independent — either, both or neither.
   crate's name. They are outside `default-members`: build them with `-p` or
   `--workspace`.
 - **What runs on HIP is narrow, and say so exactly.** `inkling2_loop` with
-  its DSpark drafter and its vision tower, on one Radeon RX 9070. No Qwen
+  its DSpark drafter and its vision tower, on one Radeon RX 9070; and
+  `qwen4exp` on the same card, through `llmcuda-engine/src/qwen4_hip`
+  (feature `qwen4-hip`, on in `llmcuda-engine-hip`), a forward of its own
+  over llama.cpp-format weights, not the CUDA `qwen4` module. No other Qwen
   architecture runs there. Status and what was verified are in
   [docs/TOOLCHAIN.md](docs/TOOLCHAIN.md#hip-the-amd-backend). A change that
   helps HIP at CUDA's expense is a regression.

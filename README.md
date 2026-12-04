@@ -106,9 +106,11 @@ Device backends are features of `llmcuda-engine` and `llmcuda-server`:
 `--features hip` builds both. That feature is HIP's device inventory. The
 engine on HIP is a package of its own, `llmcuda-server-hip`, which builds
 the same server source against the HIP backend as `llmcuda-hip`. **It
-serves one model on one card** — `inkling2_loop` (Inkling 2 Mini) on a
-Radeon RX 9070, with its drafter and image input — and no Qwen architecture;
-see [docs/TOOLCHAIN.md](docs/TOOLCHAIN.md#hip-the-amd-backend).
+serves two models on one card** — `inkling2_loop` (Inkling 2 Mini) on a
+Radeon RX 9070, with its drafter and image input, and `qwen4exp`
+(Qwen4-35B-A3B, `UD-IQ2_S`, its n-gram table in host memory or read from
+the file) — and no other Qwen architecture; see
+[docs/TOOLCHAIN.md](docs/TOOLCHAIN.md#hip-the-amd-backend).
 
 ```sh
 cargo run --release -p llmcuda-engine --bin backends --features hip   # every backend in the build and its devices

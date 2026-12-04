@@ -1116,6 +1116,35 @@ pub struct SparseRead<'a> {
     /// rows in the cache's own format.
     pub keys: &'a mut CudaSlice<u16>,
     pub values: &'a mut CudaSlice<u16>,
+    /// The one-launch read a pass of at least a query tile takes instead of
+    /// gathering, when the caller built it.
+    pub masked: Option<MaskedRead<'a>>,
+}
+
+/// The masked tensor-core read's kernels and its bitmap scratch,
+/// `[rows][words]`. See [`llmcuda_cuda::kernels::qwen4_attn`].
+pub struct MaskedRead<'a> {
+    pub kernels: &'a llmcuda_cuda::kernels::qwen4_attn::MaskedAttention,
+    pub mask: &'a mut CudaSlice<u32>,
+    /// Bitmap words a row.
+    pub words: usize,
+}
+
+/// A batched decode step's sparse reads: which of its sequences read
+/// sparsely, and what each of those reads. See
+/// [`GatedAttentionBlock::forward_batch_decode_sparse`].
+pub struct SparseBatch<'a> {
+    pub kernels: &'a llmcuda_cuda::kernels::qwen4::Qwen4Kernels,
+    pub indexer: llmcuda_cuda::kernels::qwen4::Indexer,
+    /// `[sequences]`: whether that sequence's query chooses its blocks.
+    pub sparse: &'a [bool],
+    /// `[sequences][keep]`: a sparse sequence's selected blocks, ascending.
+    pub blocks: &'a CudaSlice<i32>,
+    /// `[sequences]`: a sparse sequence's place in its gathered run.
+    pub last_row: &'a CudaSlice<i32>,
+    /// The gathered rows, reused by one sequence after another.
+    pub keys: &'a mut CudaSlice<u16>,
+    pub values: &'a mut CudaSlice<u16>,
 }
 
 impl GatedAttentionBlock {
@@ -1839,7 +1868,41 @@ impl GatedAttentionBlock {
         //    + 1` keys, which is the same causal bound the tiled kernels
         //    apply; step 8 has already appended every row's K and V, so the
         //    window each row reads is complete.
-        if let Some(sparse) = sparse {
+        let masked = sparse.as_ref().is_some_and(|s| {
+            use llmcuda_cuda::kernels::qwen4_attn::{MIN_ROWS, MaskedAttention};
+            s.masked.is_some()
+                && t >= MIN_ROWS
+                && MaskedAttention::serves(s.indexer)
+                && !self.exact_decode_regime
+        });
+        if masked {
+            // One launch for the pass: every row scans the window the dense
+            // kernel scans and keeps the blocks its bitmap names.
+            let sparse = sparse.expect("checked above");
+            let read = sparse.masked.expect("checked above");
+            read.kernels.build_mask(
+                stream,
+                sparse.indexer,
+                sparse.blocks,
+                read.mask,
+                positions,
+                t,
+                read.words,
+            )?;
+            read.kernels.forward(
+                stream,
+                sparse.indexer,
+                &sc.query_roped,
+                &cache.k,
+                &cache.v,
+                &mut sc.pregate,
+                read.mask,
+                read.words,
+                t,
+                cache.max_seq,
+                positions,
+            )?;
+        } else if let Some(sparse) = sparse {
             let ix = sparse.indexer;
             for i in 0..t {
                 let p = pos_offset + i;
@@ -2019,6 +2082,72 @@ impl GatedAttentionBlock {
         rope_positions: &[&CudaSlice<i32>],
         out: &mut CudaSlice<f32>,
     ) -> Result<(), AttentionBlockError> {
+        self.batch_decode(
+            stream,
+            secondary_streams,
+            Some(fork),
+            joins,
+            sc,
+            hidden_state,
+            caches,
+            pos_offsets,
+            positions,
+            rope_positions,
+            out,
+            None,
+        )
+    }
+
+    /// [`Self::forward_batch_decode`] on one stream, with the sequences
+    /// `sparse` marks reading only the cache rows it names for them
+    /// (`qwen4exp` past its indexer's budget): their rows are gathered and
+    /// attended over as [`Self::forward_sparse`] does for a row of a pass,
+    /// one sequence after another through the same gathered scratch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_batch_decode_sparse(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        sc: &mut AttnScratch,
+        hidden_state: &CudaSlice<f32>,
+        caches: &mut [&mut KvCache],
+        pos_offsets: &[usize],
+        positions: &[&CudaSlice<i32>],
+        rope_positions: &[&CudaSlice<i32>],
+        out: &mut CudaSlice<f32>,
+        sparse: SparseBatch<'_>,
+    ) -> Result<(), AttentionBlockError> {
+        self.batch_decode(
+            stream,
+            &[],
+            None,
+            &[],
+            sc,
+            hidden_state,
+            caches,
+            pos_offsets,
+            positions,
+            rope_positions,
+            out,
+            Some(sparse),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn batch_decode(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        secondary_streams: &[Arc<CudaStream>],
+        fork: Option<&CudaEvent>,
+        joins: &[CudaEvent],
+        sc: &mut AttnScratch,
+        hidden_state: &CudaSlice<f32>,
+        caches: &mut [&mut KvCache],
+        pos_offsets: &[usize],
+        positions: &[&CudaSlice<i32>],
+        rope_positions: &[&CudaSlice<i32>],
+        out: &mut CudaSlice<f32>,
+        mut sparse: Option<SparseBatch<'_>>,
+    ) -> Result<(), AttentionBlockError> {
         let n = caches.len();
         let t = self.tokens;
         if t != n {
@@ -2182,7 +2311,7 @@ impl GatedAttentionBlock {
 
         debug_assert!(secondary_streams.is_empty() || secondary_streams.len() == n - 1);
         debug_assert_eq!(joins.len(), secondary_streams.len());
-        if !secondary_streams.is_empty() {
+        if let Some(fork) = fork.filter(|_| !secondary_streams.is_empty()) {
             Cuda::record_event(fork, stream)?;
             for secondary in secondary_streams {
                 Cuda::wait_event(secondary, fork)?;
@@ -2256,18 +2385,62 @@ impl GatedAttentionBlock {
             let mut pregate_i = unsafe {
                 crate::viewslice::subslice(sequence_stream, &sc.pregate, i * q_dim, q_dim)
             };
-            k.mixer.forward(
-                sequence_stream,
-                &mut sc.decode[i],
-                &q_roped_i,
-                &caches[i].k,
-                &caches[i].v,
-                &mut pregate_i,
-                1,
-                caches[i].max_seq,
-                pos_offsets[i] + 1,
-                positions[i],
-            )?;
+            if let Some(sp) = sparse.as_mut().filter(|sp| sp.sparse[i]) {
+                let ix = sp.indexer;
+                let p = pos_offsets[i];
+                let (blocks, rows) = (ix.blocks_read(p), ix.rows_read(p));
+                // SAFETY: row `i` of `[n][keep]` and of `[n]`, both sized by
+                // the caller for `n` sequences.
+                let chosen = unsafe {
+                    crate::viewslice::subslice(sequence_stream, sp.blocks, i * ix.keep, ix.keep)
+                };
+                let last =
+                    unsafe { crate::viewslice::subslice(sequence_stream, sp.last_row, i, 1) };
+                for (src, dst, words) in [
+                    (&caches[i].k, &mut *sp.keys, caches[i].k_row),
+                    (&caches[i].v, &mut *sp.values, caches[i].v_row),
+                ] {
+                    sp.kernels
+                        .gather_rows(
+                            sequence_stream,
+                            src,
+                            dst,
+                            &chosen,
+                            words,
+                            blocks,
+                            ix.block,
+                            ix.tail_start(p),
+                            rows,
+                        )
+                        .map_err(AttentionBlockError::Sparse)?;
+                }
+                // The query is the last row of its own gathered run.
+                k.mixer.forward(
+                    sequence_stream,
+                    &mut sc.decode[i],
+                    &q_roped_i,
+                    sp.keys,
+                    sp.values,
+                    &mut pregate_i,
+                    1,
+                    ix.max_rows_read(),
+                    rows,
+                    &last,
+                )?;
+            } else {
+                k.mixer.forward(
+                    sequence_stream,
+                    &mut sc.decode[i],
+                    &q_roped_i,
+                    &caches[i].k,
+                    &caches[i].v,
+                    &mut pregate_i,
+                    1,
+                    caches[i].max_seq,
+                    pos_offsets[i] + 1,
+                    positions[i],
+                )?;
+            }
             if !secondary_streams.is_empty() && i > 0 {
                 Cuda::record_event(&joins[i - 1], sequence_stream)?;
             }

@@ -206,6 +206,15 @@ fn proj_tile_for(tokens: usize) -> (usize, u32) {
     (widest, PROJ_TILES[widest])
 }
 
+/// One projection of [`GdnBlock::project_repacked`]: a repacked matrix's
+/// quants and scales, where its output goes, and how many rows it has.
+pub type RepackedProjection<'a> = (
+    &'a CudaSlice<i8>,
+    &'a CudaSlice<u16>,
+    &'a mut CudaSlice<f32>,
+    usize,
+);
+
 /// Token tile widths of the split-layout projection family, ascending, and
 /// the row tile each carries. Spelled here and in the
 /// `GDN_PROJ_SPLIT_ENTRY` instantiations, which NVRTC compiles from a string
@@ -2131,6 +2140,9 @@ pub struct GdnBlock {
     /// Whether a batched prefill folds the convolution, SiLU, split and q/k
     /// normalization into `gdn_scan_prelude`. See [`Self::set_fused_prelude`].
     fused_prelude: bool,
+    /// Keep every width off the integer tensor cores; see
+    /// [`Self::disable_tensor_cores`].
+    no_tensor_cores: bool,
     /// Whether the output norm quantizes for the output projection itself at
     /// tensor-core width. See [`Self::set_fused_tail`].
     fused_tail: bool,
@@ -2286,6 +2298,7 @@ impl GdnBlock {
             recurrent,
             chunked,
             fused_prelude: env_enabled("LLMCUDA_GDN_PRELUDE"),
+            no_tensor_cores: false,
             fused_tail: env_enabled("LLMCUDA_GDN_TAIL"),
             recurrent_scratch,
             chunked_scratch,
@@ -2544,6 +2557,75 @@ impl GdnBlock {
             .repack_q8_0_half(stream, src, &mut q, &mut sc, elements)
             .map_err(GdnBlockError::Mma)?;
         Ok((q, sc))
+    }
+
+    /// Keep this block's projections in fp32 at every width: a wide pass
+    /// then takes the split tile a narrow one does instead of quantizing its
+    /// activations, so any cut of a prompt into passes computes the same
+    /// products. The repacked weights are still what is read.
+    pub fn disable_tensor_cores(&mut self) {
+        self.no_tensor_cores = true;
+    }
+
+    /// Whether a pass of `tokens` quantizes its activations for the integer
+    /// tensor cores: [`Self::uses_tensor_cores`], unless turned off.
+    pub fn takes_tensor_cores(&self, tokens: usize) -> bool {
+        !self.no_tensor_cores && Self::uses_tensor_cores(tokens)
+    }
+
+    /// Repack a Q8_0 matrix of `elements` weights into the split int8 layout
+    /// [`Self::project_repacked`] reads. `src` is the tensor as the file
+    /// stores it and may be a transient upload.
+    pub fn repack_q8_0(
+        &self,
+        stream: &Arc<CudaStream>,
+        src: &CudaSlice<u8>,
+        elements: usize,
+    ) -> Result<(CudaSlice<i8>, CudaSlice<u16>), GdnBlockError> {
+        let expected = elements / 32 * 34;
+        if !elements.is_multiple_of(32) || src.len() != expected {
+            return Err(GdnBlockError::ShapeMismatch {
+                what: "Q8_0 matrix bytes",
+                expected,
+                got: src.len(),
+            });
+        }
+        let mut q = Cuda::alloc_zeros::<i8>(stream, elements)?;
+        let mut sc = Cuda::alloc_zeros::<u16>(stream, elements / 32)?;
+        self.mma
+            .repack_q8_0_half(stream, src, &mut q, &mut sc, elements)
+            .map_err(GdnBlockError::Mma)?;
+        Ok((q, sc))
+    }
+
+    /// Several projections of one activation `x` (`[tokens][k_dim]`) over
+    /// repacked Q8_0 matrices, each `(quants, scales, out, n_rows)`.
+    ///
+    /// The dispatch is this block's own for its three projections: the
+    /// integer tensor cores at [`Self::takes_tensor_cores`] widths, with the
+    /// activation quantized once for all of them; the split GEMV at one
+    /// token and its token tile between. Below the tensor-core width
+    /// `k_dim` must be a multiple of 512 and every `n_rows` of 4.
+    pub fn project_repacked(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        x: &CudaSlice<f32>,
+        k_dim: usize,
+        tokens: usize,
+        outs: &mut [RepackedProjection<'_>],
+    ) -> Result<(), GdnBlockError> {
+        check_len("project repacked x", tokens * k_dim, x.len())?;
+        if self.takes_tensor_cores(tokens) {
+            self.stage_activations(stream, x, tokens, k_dim)?;
+            for (wq, ws, out, n_rows) in outs.iter_mut() {
+                self.project_staged(stream, wq, ws, out, k_dim, *n_rows, tokens)?;
+            }
+        } else {
+            for (wq, ws, out, n_rows) in outs.iter_mut() {
+                self.launch_split_proj(stream, wq, ws, x, None, out, k_dim, *n_rows, tokens)?;
+            }
+        }
+        Ok(())
     }
 
     /// Whether a batch of `tokens` should take the integer tensor-core path.
@@ -3525,8 +3607,9 @@ impl GdnBlock {
         // and it is the only resident form of a Q8_0 projection under the
         // engine's load (`GdnLayerWeights`). The standard-layout tile
         // below it now serves the other formats.
-        let split_tiled = tc.filter(|_| tokens > 1 && !Self::uses_tensor_cores(tokens));
-        let tc = tc.filter(|_| Self::uses_tensor_cores(tokens));
+        let wide = self.takes_tensor_cores(tokens);
+        let split_tiled = tc.filter(|_| tokens > 1 && !wide);
+        let tc = tc.filter(|_| wide);
 
         // 1. attn_norm-N
         let gates_ready = self.normalize_input(stream, hidden, w, s, tokens)?;
@@ -3811,11 +3894,9 @@ impl GdnBlock {
         k_dim: usize,
     ) -> Result<(), GdnBlockError> {
         let need = tokens * k_dim;
-        let widest = tokens * self.geometry.hidden.max(self.geometry.value_dim());
-        debug_assert!(
-            need <= widest,
-            "a projection contracts over more than the block's widest dimension"
-        );
+        // The block's own projections contract over at most `widest`; a
+        // caller's ([`Self::project_repacked`]) may be wider.
+        let widest = (tokens * self.geometry.hidden.max(self.geometry.value_dim())).max(need);
         let have = self.xq.as_ref().is_some_and(|(q, _)| q.len() >= need);
         if !have {
             self.xq = Some((

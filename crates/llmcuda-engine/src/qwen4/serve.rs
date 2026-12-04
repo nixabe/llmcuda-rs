@@ -8,9 +8,14 @@
 //!
 //! What it does not do, each refused where it is asked for: prefix
 //! snapshots (a request never resumes from another's cache), images,
-//! decision requests, and drafting of any kind. A decode step advances its
-//! sequences one after another through the one-position pass: the weights
-//! are read once a sequence, not once a step.
+//! decision requests, and drafting of any kind.
+//!
+//! A decode step advances its sequences together, one row each of one pass
+//! ([`Qwen4Pass::run_batch`]), so the weights are read once a step. A pass
+//! is prebuilt for every count up to [`MAX_BATCHED_DECODES`]; past that a
+//! step runs in groups of that many. The rows of such a pass take the
+//! arithmetic a one-row pass takes, so a request generates the tokens it
+//! generates alone.
 //!
 //! Nothing is allocated per step. Prefill passes are prebuilt at every power
 //! of two up to [`SERVING_PASS_ROWS`], so a grant of any length is a handful
@@ -39,6 +44,11 @@ use crate::state::{SnapshotArena, SnapshotArenaSize, SnapshotSlots};
 /// The widest prefill pass this runtime builds. Each pass holds its own
 /// scratch, and the passes together about twice the widest's.
 pub const SERVING_PASS_ROWS: usize = 512;
+
+/// Most sequences one decode pass advances: what the blocks' batched steps
+/// carry in one launch (`kernels::attention::STEP_SLOTS`,
+/// `kernels::gdn::STEP_MAX_BATCH`).
+pub const MAX_BATCHED_DECODES: usize = 8;
 
 impl From<Qwen4Error> for RuntimeError {
     fn from(error: Qwen4Error) -> Self {
@@ -82,6 +92,10 @@ pub(crate) struct Qwen4Runtime {
     /// Prefill passes, widest first: every power of two down to one, which
     /// is also the decode step.
     passes: Vec<(usize, Qwen4Pass)>,
+    /// Decode passes for two sequences, three, and so on up to the batch
+    /// width, each with a head over its rows. One sequence steps through the
+    /// one-row prefill pass.
+    batches: Vec<Qwen4Pass>,
     sequences: HashMap<RequestId, Sequence>,
     host_logits: Vec<f32>,
     scratch: Vec<(f32, u32)>,
@@ -141,10 +155,16 @@ impl Qwen4Runtime {
             passes.push((width, Qwen4Pass::new(&ctx, &stream, &model, width)?));
             width /= 2;
         }
+        let mut batches = Vec::new();
+        for rows in 2..=runtime.max_batch.min(MAX_BATCHED_DECODES) {
+            let mut pass = Qwen4Pass::new(&ctx, &stream, &model, rows)?;
+            pass.enable_batch(&ctx, &stream, &model)?;
+            batches.push(pass);
+        }
         Cuda::synchronize(&stream)?;
         tracing::info!(
             "device {device_ordinal} qwen4exp: weights {:.0} MiB (n-gram table {}), \
-             {} passes up to {} rows {:.0} MiB",
+             {} passes up to {} rows and {} decode batches {:.0} MiB",
             mib(after_weights - at_start),
             match placement {
                 EngramPlacement::Device => "on the device",
@@ -153,6 +173,7 @@ impl Qwen4Runtime {
             },
             passes.len(),
             passes[0].0,
+            batches.len(),
             mib(used()? - after_weights),
         );
 
@@ -177,6 +198,7 @@ impl Qwen4Runtime {
             stream,
             model,
             passes,
+            batches,
             sequences: HashMap::with_capacity(runtime.max_batch * 4),
             host_logits: vec![0.0; vocab as usize],
             scratch: Vec::with_capacity(vocab as usize),
@@ -225,6 +247,9 @@ impl Qwen4Runtime {
         // The one device allocation a request can cause, here at admission:
         // score scratch for a sequence longer than any before it.
         for (_, pass) in &mut self.passes {
+            pass.reserve(&self.stream, &self.model, max_seq)?;
+        }
+        for pass in &mut self.batches {
             pass.reserve(&self.stream, &self.model, max_seq)?;
         }
         let state = self.passes[0]
@@ -302,38 +327,73 @@ impl Qwen4Runtime {
         let mut generated = SmallVec::new();
         let mut stopped = SmallVec::new();
 
-        // Decodes first, one sequence after another.
-        let (_, step) = self.passes.last_mut().expect("the one-row pass");
+        // Decodes first: the sequences with a token to feed, together.
+        let mut live: SmallVec<[(RequestId, i32); 8]> = SmallVec::new();
         for item in &scheduled.decodes {
             let seq = self
                 .sequences
-                .get_mut(&item.id)
+                .get(&item.id)
                 .ok_or(RuntimeError::UnknownRequest(item.id))?;
-            let Some(token) = seq.next_token.filter(|_| seq.emitted < seq.max_output) else {
-                // Nothing to feed: the request is finished and this step's
-                // sweep will collect it.
+            // Without one the request is finished, and this step's sweep
+            // will collect it.
+            if let Some(token) = seq.next_token.filter(|_| seq.emitted < seq.max_output) {
+                live.push((item.id, token));
+            }
+        }
+        let widest = self.batches.len() + 1;
+        for group in live.chunks(widest) {
+            if let [(id, token)] = *group {
+                let (_, step) = self.passes.last_mut().expect("the one-row pass");
+                let seq = self.sequences.get_mut(&id).expect("looked up above");
+                let chosen = Self::advance(
+                    &self.stream,
+                    &self.model,
+                    step,
+                    &mut self.pass_tokens,
+                    &mut self.host_logits,
+                    &mut self.scratch,
+                    seq,
+                    &[token],
+                    true,
+                )?
+                .expect("asked to choose");
+                Self::emit(&self.eos, id, chosen, seq, &mut generated, &mut stopped);
                 continue;
+            }
+            // The sequences leave the table for the step, so that each can
+            // be borrowed beside the others, and return to it after.
+            let mut taken: SmallVec<[(RequestId, Sequence); 8]> = group
+                .iter()
+                .map(|(id, _)| (*id, self.sequences.remove(id).expect("looked up above")))
+                .collect();
+            self.pass_tokens.clear();
+            self.pass_tokens
+                .extend(group.iter().map(|&(_, t)| t as u32));
+            let pass = &mut self.batches[group.len() - 2];
+            let ran = {
+                let mut states: SmallVec<[&mut Qwen4State; 8]> =
+                    taken.iter_mut().map(|(_, seq)| &mut seq.state).collect();
+                pass.run_batch(&self.stream, &self.model, &mut states, &self.pass_tokens)
             };
-            let chosen = Self::advance(
-                &self.stream,
-                &self.model,
-                step,
-                &mut self.pass_tokens,
-                &mut self.host_logits,
-                &mut self.scratch,
-                seq,
-                &[token],
-                true,
-            )?
-            .expect("asked to choose");
-            Self::emit(
-                &self.eos,
-                item.id,
-                chosen,
-                seq,
-                &mut generated,
-                &mut stopped,
-            );
+            let mut outcome = ran.map_err(RuntimeError::from);
+            if outcome.is_ok() {
+                let logits = pass.batch_logits().expect("a batch pass has a head");
+                let vocab = self.host_logits.len();
+                for (row, (id, seq)) in taken.iter_mut().enumerate() {
+                    if let Err(e) =
+                        Cuda::copy_to_host(&self.stream, logits, row * vocab, &mut self.host_logits)
+                    {
+                        outcome = Err(e.into());
+                        break;
+                    }
+                    let chosen = seq.choose(&mut self.host_logits, &mut self.scratch);
+                    Self::emit(&self.eos, *id, chosen, seq, &mut generated, &mut stopped);
+                }
+            }
+            for (id, seq) in taken {
+                self.sequences.insert(id, seq);
+            }
+            outcome?;
         }
 
         for item in &scheduled.prefills {

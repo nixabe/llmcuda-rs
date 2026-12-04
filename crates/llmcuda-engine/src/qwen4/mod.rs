@@ -54,17 +54,22 @@ use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::lm_head::{HeadFormat, HeadTensor, LmHeadGeometry, LmHeadKernels};
 use llmcuda_cuda::kernels::qwen4::{EngramShape, Indexer, Qwen4Kernels, Streams};
+use llmcuda_cuda::kernels::qwen4_attn::{self, MaskedAttention};
+use llmcuda_cuda::kernels::qwen4_step::{INDEX_POOL_MAX_POSITIONS, Qwen4StepKernels, SplitMatrix};
 use llmcuda_gguf::{GgmlType, GgufFile};
 use llmcuda_kernels::quant;
 use llmcuda_model::config::LayerKind;
 use llmcuda_model::weights::{Directory, Role, WeightSchema};
 use llmcuda_model::{EngramConfig, ModelConfig};
+use smallvec::SmallVec;
 
 use crate::block::attention::{
     AttentionKernelSet, AttentionLayerWeights, AttnScratch, GatedAttentionBlock, KvCache,
-    RopeSource, SparseRead,
+    MaskedRead, RopeSource, SparseBatch, SparseRead,
 };
-use crate::block::gdn::{GdnBlock, GdnGeometry, GdnLayerWeights, GdnState, ProjQuant, Projection};
+use crate::block::gdn::{
+    GdnBlock, GdnGeometry, GdnLayerInt8, GdnLayerWeights, GdnState, ProjQuant, Projection,
+};
 use crate::block::moe::{MoeBlock, MoeLayerWeights};
 use crate::forward::{RMS_EPS_SUFFIX, ROPE_FREQ_BASE_SUFFIX, moe_block_size};
 use crate::weights::DeviceWeights;
@@ -128,16 +133,61 @@ impl Proj {
     }
 }
 
+/// A Q8_0 matrix in the split int8 layout: the quants contiguous, one fp16
+/// scale a 32-element block beside them. The same bytes as the file's
+/// layout, which is not kept. See [`GdnLayerInt8`].
+struct Split {
+    q: CudaSlice<i8>,
+    s: CudaSlice<u16>,
+}
+
+/// A mixer projection whose input is the wide residual: repacked when the
+/// file stores it Q8_0, and otherwise as stored.
+enum Matrix {
+    Split(Split),
+    Stored(Proj),
+}
+
+impl Split {
+    fn matrix(&self) -> SplitMatrix<'_> {
+        SplitMatrix {
+            quants: &self.q,
+            scales: &self.s,
+        }
+    }
+}
+
+impl Matrix {
+    fn load(
+        gdn: &GdnBlock,
+        stream: &Arc<CudaStream>,
+        bytes: &[u8],
+        ty: GgmlType,
+        elements: usize,
+    ) -> Result<Self, Qwen4Error> {
+        let stored = Cuda::upload(stream, bytes).map_err(err)?;
+        Ok(if ty == GgmlType::Q8_0 {
+            let (q, s) = gdn.repack_q8_0(stream, &stored, elements).map_err(err)?;
+            Self::Split(Split { q, s })
+        } else {
+            Self::Stored(Proj { bytes: stored, ty })
+        })
+    }
+}
+
 /// One stream mixer's weights.
 struct MixerWeights {
     /// `[streams][hidden]` gains.
     norm: CudaSlice<f32>,
     /// `[rank][wide]`.
-    down: Proj,
+    down: Matrix,
     /// `[streams][wide]`: the injection rows, absent for the head's mixer.
-    inject: Option<Proj>,
-    /// `[wide][rank]`.
+    inject: Option<Matrix>,
+    /// `[wide][rank]`, as stored: what a narrow pass reads, its 256-wide
+    /// input being narrower than the split GEMV's step.
     up: Proj,
+    /// `up` repacked for the tensor cores, when it is Q8_0.
+    up_split: Option<Split>,
 }
 
 struct EngramWeights {
@@ -180,6 +230,9 @@ pub struct Qwen4Model {
     /// feed-forward.
     mixers: Vec<[MixerWeights; 2]>,
     gdn: Vec<GdnLayerWeights>,
+    /// A Gated DeltaNet layer's three projections repacked, when the file
+    /// stores all three Q8_0; they are then resident in no other form.
+    gdn_int8: Vec<Option<GdnLayerInt8>>,
     attention: Vec<Arc<AttentionLayerWeights>>,
     /// One an attention layer, in layer order.
     indexers: Vec<IndexerWeights>,
@@ -255,11 +308,32 @@ impl Qwen4Model {
             GgmlType::Q5K => HeadFormat::Q5K,
             ty => return Err(err(format!("no LM head kernel reads {}", ty.name()))),
         };
-        let head_mixer = MixerWeights {
-            norm: loader.floats(Role::HcHeadNorm, None)?,
-            down: loader.proj(Role::HcHeadDown, None)?,
-            inject: None,
-            up: loader.proj(Role::HcHeadUp, None)?,
+        // Compiled for its repacker; the passes build their own.
+        let repacker =
+            GdnBlock::new(ctx, GdnGeometry::from_config(&config, 1, eps)).map_err(err)?;
+        let up_of = |role: Role, layer: Option<u32>| -> Result<(Proj, Option<Split>), Qwen4Error> {
+            let up = loader.proj(role, layer)?;
+            let split = match up.ty {
+                GgmlType::Q8_0 => {
+                    let (q, s) = repacker
+                        .repack_q8_0(stream, &up.bytes, wide * streams.rank)
+                        .map_err(err)?;
+                    Some(Split { q, s })
+                }
+                _ => None,
+            };
+            Ok((up, split))
+        };
+        let head_mixer = {
+            let (bytes, ty) = loader.raw(Role::HcHeadDown, None)?;
+            let (up, up_split) = up_of(Role::HcHeadUp, None)?;
+            MixerWeights {
+                norm: loader.floats(Role::HcHeadNorm, None)?,
+                down: Matrix::load(&repacker, stream, bytes, ty, streams.rank * wide)?,
+                inject: None,
+                up,
+                up_split,
+            }
         };
 
         // --- the layers ---------------------------------------------------
@@ -268,11 +342,12 @@ impl Qwen4Model {
         })
         .map_err(err)?;
         let attn_kernels = Arc::new(AttentionKernelSet::new(ctx, &config, 1).map_err(err)?);
-        let moe_geometry = MoeBlock::geometry_for(&config, moe_block_size(1), 1)
+        let moe_geometry = MoeBlock::geometry_for(&config, moe_block_size(WIDE_PASS), WIDE_PASS)
             .ok_or_else(|| err("qwen4exp without a routed feed-forward is not supported"))?;
 
         let (mut mixers, mut gdn, mut attention, mut moe) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut gdn_int8 = Vec::new();
         let mut indexers = Vec::new();
         let indexer = Indexer {
             heads: q4.indexer_heads as usize,
@@ -295,17 +370,25 @@ impl Qwen4Model {
                     return Err(err(format!("blk.{layer} {down_inject} is not whole rows")));
                 }
                 let split = streams.rank * row;
+                let (up, up_split) = up_of(up, l)?;
                 Ok(MixerWeights {
                     norm: loader.floats(norm, l)?,
-                    down: Proj {
-                        bytes: Cuda::upload(stream, &bytes[..split]).map_err(err)?,
+                    down: Matrix::load(
+                        &repacker,
+                        stream,
+                        &bytes[..split],
                         ty,
-                    },
-                    inject: Some(Proj {
-                        bytes: Cuda::upload(stream, &bytes[split..]).map_err(err)?,
+                        streams.rank * wide,
+                    )?,
+                    inject: Some(Matrix::load(
+                        &repacker,
+                        stream,
+                        &bytes[split..],
                         ty,
-                    }),
-                    up: loader.proj(up, l)?,
+                        streams.streams * wide,
+                    )?),
+                    up,
+                    up_split,
                 })
             };
             mixers.push([
@@ -314,7 +397,21 @@ impl Qwen4Model {
             ]);
             match config.layer_kind(layer) {
                 LayerKind::GatedDeltaNet => {
-                    gdn.push(GdnLayerWeights::upload(stream, file, &directory, layer).map_err(err)?)
+                    let mut w =
+                        GdnLayerWeights::upload(stream, file, &directory, layer).map_err(err)?;
+                    let q8 = [w.qkv_fmt, w.gate_fmt, w.out_fmt]
+                        .iter()
+                        .all(|&fmt| fmt == ProjQuant::Q8_0);
+                    gdn_int8.push(if q8 {
+                        let int8 = repacker.repack(stream, &w).map_err(err)?;
+                        // Every width reads the repack; the file's layout
+                        // of the three is not kept beside it.
+                        (w.qkv, w.gate, w.out) = (None, None, None);
+                        Some(int8)
+                    } else {
+                        None
+                    });
+                    gdn.push(w)
                 }
                 LayerKind::GatedAttention => {
                     indexers.push(IndexerWeights {
@@ -417,6 +514,7 @@ impl Qwen4Model {
             head_mixer,
             mixers,
             gdn,
+            gdn_int8,
             attention,
             indexers,
             indexer,
@@ -538,10 +636,27 @@ pub type Waypoint<'a> = &'a mut dyn FnMut(&str, usize, &CudaSlice<f32>);
 
 const NO_LAYER: usize = usize::MAX;
 
+/// A pass width at which every block takes its tensor-core form. The model
+/// uploads the feed-forward weights for a geometry this wide, so that the
+/// shared expert's int8 repack is built once, at load, for whichever pass
+/// wants it.
+const WIDE_PASS: usize = 512;
+
+/// A batched step's head: one row of logits a sequence.
+struct BatchHead {
+    lm_head: LmHeadKernels,
+    /// `[tokens][vocab]`.
+    logits: CudaSlice<f32>,
+}
+
 /// The kernels and scratch for passes of exactly `tokens` positions.
 pub struct Qwen4Pass {
     tokens: usize,
     q4: Qwen4Kernels,
+    /// The narrow pass's own kernels: the mixer in two launches and the
+    /// indexer's rotation across threads. `None` for a pass wide enough to
+    /// take the tensor cores.
+    step: Option<Qwen4StepKernels>,
     gdn: GdnBlock,
     attention: Vec<GatedAttentionBlock>,
     attn_scratch: AttnScratch,
@@ -568,6 +683,11 @@ pub struct Qwen4Pass {
     final_hidden: CudaSlice<f32>,
     last_hidden: CudaSlice<f32>,
     logits: CudaSlice<f32>,
+    /// What a batched step adds: a head over every row. See
+    /// [`Self::enable_batch`].
+    batch: Option<BatchHead>,
+    /// Which sequences of a batched step read sparsely at the layer running.
+    batch_sparse: Vec<bool>,
 
     /// Longest sequence the indexer's score scratch covers; see
     /// [`Self::reserve`].
@@ -580,6 +700,11 @@ pub struct Qwen4Pass {
     index_last_host: Vec<i32>,
     /// The rows one query reads, gathered: a cache of the indexer's budget.
     gathered: KvCache,
+    /// The one-launch sparse read, for a pass at least a query tile wide,
+    /// and each row's block bitmap, `[tokens][mask_words]`.
+    masked: Option<MaskedAttention>,
+    index_mask: CudaSlice<u32>,
+    mask_words: usize,
 
     engram_rows: CudaSlice<i32>,
     engram_emb: CudaSlice<f32>,
@@ -652,6 +777,11 @@ impl Qwen4Pass {
         Ok(Self {
             tokens,
             q4: Qwen4Kernels::new(ctx).map_err(err)?,
+            step: if !GdnBlock::uses_tensor_cores(tokens) && Qwen4StepKernels::serves(g) {
+                Some(Qwen4StepKernels::new(ctx).map_err(err)?)
+            } else {
+                None
+            },
             gdn,
             attention,
             attn_scratch: AttnScratch::new(stream, config, tokens).map_err(err)?,
@@ -674,6 +804,8 @@ impl Qwen4Pass {
             final_hidden: zeros(tokens * n)?,
             last_hidden: zeros(n)?,
             logits: zeros(config.vocab_size as usize)?,
+            batch: None,
+            batch_sparse: Vec::with_capacity(tokens.min(64)),
             max_positions: 0,
             index_keys: zeros(tokens * model.indexer.dim)?,
             index_queries: zeros(tokens * model.indexer.heads * model.indexer.dim)?,
@@ -683,6 +815,20 @@ impl Qwen4Pass {
             index_last: Cuda::alloc_zeros::<i32>(stream, tokens).map_err(err)?,
             index_last_host: vec![0; tokens],
             gathered: KvCache::new(stream, config, model.indexer.max_rows_read()).map_err(err)?,
+            masked: if tokens >= qwen4_attn::MIN_ROWS && MaskedAttention::serves(model.indexer) {
+                let a = config.attention;
+                MaskedAttention::new(
+                    ctx,
+                    a.q_heads as usize,
+                    a.kv_heads as usize,
+                    a.head_dim as usize,
+                )
+                .map_err(err)?
+            } else {
+                None
+            },
+            index_mask: Cuda::alloc_zeros::<u32>(stream, 1).map_err(err)?,
+            mask_words: 0,
             engram_rows: Cuda::alloc_zeros::<i32>(stream, (tokens * heads).max(1)).map_err(err)?,
             engram_emb: zeros((tokens * emb).max(1))?,
             engram_key: zeros(engram_wide.max(1))?,
@@ -700,10 +846,47 @@ impl Qwen4Pass {
     /// quantization. With them off, any cut of a prompt into passes computes
     /// the same arithmetic, which is what the cut-invariance gates compare.
     pub fn disable_tensor_cores(&mut self) {
+        self.gdn.disable_tensor_cores();
         self.moe.disable_tensor_cores();
         for block in &mut self.attention {
             block.disable_tensor_cores();
         }
+    }
+
+    /// Let this pass run as a batched decode step ([`Self::run_batch`]): a
+    /// head that reads every row, and a row of logits for each. That is
+    /// `tokens` times the vocabulary in floats, so it is asked for and not
+    /// given to every pass — a megabyte a row is nothing to a step of three
+    /// sequences and half a gibibyte to a 512-row prefill pass.
+    pub fn enable_batch(
+        &mut self,
+        ctx: &Arc<CudaContext>,
+        stream: &Arc<CudaStream>,
+        model: &Qwen4Model,
+    ) -> Result<(), Qwen4Error> {
+        if self.batch.is_some() {
+            return Ok(());
+        }
+        let vocab = model.config.vocab_size as usize;
+        self.batch = Some(BatchHead {
+            lm_head: LmHeadKernels::new(
+                ctx,
+                LmHeadGeometry {
+                    hidden: model.streams.hidden,
+                    vocab,
+                    max_tokens: self.tokens,
+                },
+            )
+            .map_err(err)?,
+            logits: Cuda::alloc_zeros::<f32>(stream, self.tokens * vocab).map_err(err)?,
+        });
+        Ok(())
+    }
+
+    /// The logits of the last batched step, `[tokens][vocab]`, row `i` the
+    /// sequence [`Self::run_batch`] was given `i`-th.
+    pub fn batch_logits(&self) -> Option<&CudaSlice<f32>> {
+        self.batch.as_ref().map(|b| &b.logits)
     }
 
     /// Positions per pass.
@@ -730,6 +913,12 @@ impl Qwen4Pass {
                 self.index_scores =
                     Cuda::alloc_zeros::<f32>(stream, self.tokens * (max_seq / ix.block))
                         .map_err(err)?;
+                if self.masked.is_some() {
+                    self.mask_words = MaskedAttention::mask_words(ix, max_seq);
+                    self.index_mask =
+                        Cuda::alloc_zeros::<u32>(stream, self.tokens * self.mask_words)
+                            .map_err(err)?;
+                }
             }
             self.max_positions = max_seq;
         }
@@ -807,11 +996,17 @@ impl Qwen4Pass {
         state: &mut Qwen4State,
         tokens: &[u32],
     ) -> Result<(), Qwen4Error> {
-        self.run_with_waypoints(stream, model, state, tokens, &mut |_, _, _| {})
+        self.run_inner(stream, model, state, tokens, &mut |_, _, _| {}, true)
     }
 
     /// As [`Self::run`], handing each named intermediate to `on` as it is
     /// produced. The names are the reference's (`llmcuda_kernels::qwen4`).
+    ///
+    /// A narrow pass runs its mixers one operation a launch here, so that
+    /// each has its tensor to hand over; [`Self::run`] runs them in two
+    /// launches that never write the gate. The two agree to a reduction's
+    /// order (`qwen4_kernels_differential.rs`, and `qwen4_forward.rs` at the
+    /// logits).
     pub fn run_with_waypoints(
         &mut self,
         stream: &Arc<CudaStream>,
@@ -819,6 +1014,19 @@ impl Qwen4Pass {
         state: &mut Qwen4State,
         tokens: &[u32],
         on: Waypoint<'_>,
+    ) -> Result<(), Qwen4Error> {
+        self.run_inner(stream, model, state, tokens, on, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_inner(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &Qwen4Model,
+        state: &mut Qwen4State,
+        tokens: &[u32],
+        on: Waypoint<'_>,
+        fused: bool,
     ) -> Result<(), Qwen4Error> {
         let t = self.tokens;
         if tokens.len() != t {
@@ -873,14 +1081,14 @@ impl Qwen4Pass {
             }
 
             // 1. the token mixer, from the mixed streams.
-            self.mix(stream, model, &model.mixers[l][0], l, on)?;
+            self.mix(stream, model, &model.mixers[l][0], l, on, fused)?;
             match config.layer_kind(layer) {
                 LayerKind::GatedDeltaNet => {
                     self.gdn
                         .forward(
                             stream,
                             &model.gdn[gdn_slot],
-                            None,
+                            model.gdn_int8[gdn_slot].as_ref(),
                             &mut state.gdn[gdn_slot],
                             &self.mixed,
                             &mut self.discard,
@@ -913,6 +1121,14 @@ impl Qwen4Pass {
                                     last_row: &self.index_last,
                                     keys: &mut self.gathered.k,
                                     values: &mut self.gathered.v,
+                                    masked: match &self.masked {
+                                        Some(kernels) => Some(MaskedRead {
+                                            kernels,
+                                            mask: &mut self.index_mask,
+                                            words: self.mask_words,
+                                        }),
+                                        None => None,
+                                    },
                                 },
                             )
                             .map_err(err)?;
@@ -941,7 +1157,7 @@ impl Qwen4Pass {
             on("hc_combine", l, &self.residual);
 
             // 2. the feed-forward.
-            self.mix(stream, model, &model.mixers[l][1], l, on)?;
+            self.mix(stream, model, &model.mixers[l][1], l, on, fused)?;
             self.moe
                 .forward(
                     stream,
@@ -968,7 +1184,7 @@ impl Qwen4Pass {
         }
 
         // --- the head -----------------------------------------------------
-        self.mix(stream, model, &model.head_mixer, NO_LAYER, on)?;
+        self.mix(stream, model, &model.head_mixer, NO_LAYER, on, fused)?;
         Cuda::copy(stream, &self.mixed, 0, &mut self.final_hidden, 0, t * n).map_err(err)?;
         on("result_norm", NO_LAYER, &self.final_hidden);
         Cuda::copy(
@@ -1001,6 +1217,372 @@ impl Qwen4Pass {
             let drop = state.recent.len().saturating_sub(keep);
             state.recent.drain(..drop);
         }
+        Ok(())
+    }
+
+    /// One decode step of [`Self::tokens`] **different sequences**: row `i`
+    /// is `tokens[i]`, the next position of `states[i]`. Leaves every row's
+    /// logits in [`Self::batch_logits`]. Needs [`Self::enable_batch`].
+    ///
+    /// Every projection — the mixers, the three blocks' weights, the routed
+    /// experts, the head — runs once over the rows, which is the point: a
+    /// step reads the weights once however many sequences it advances. What
+    /// belongs to a sequence is read and written a sequence at a time or
+    /// through a pointer a sequence: the recurrent state, the key/value
+    /// cache and the position, the indexer's block keys and selection, and
+    /// the n-gram window and its convolution history.
+    ///
+    /// The rows take the arithmetic a one-row pass takes — no block
+    /// quantizes its activations this narrow — so a sequence generates the
+    /// tokens it generates alone (`qwen4_serve.rs`).
+    pub fn run_batch(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &Qwen4Model,
+        states: &mut [&mut Qwen4State],
+        tokens: &[u32],
+    ) -> Result<(), Qwen4Error> {
+        let t = self.tokens;
+        if tokens.len() != t || states.len() != t {
+            return Err(err(format!(
+                "this pass steps {t} sequences, got {} tokens for {}",
+                tokens.len(),
+                states.len()
+            )));
+        }
+        if self.batch.is_none() {
+            return Err(err("run_batch was called before enable_batch"));
+        }
+        let config = &model.config;
+        let g = model.streams;
+        let vocab = config.vocab_size;
+        if let Some(&bad) = tokens.iter().find(|&&id| id >= vocab) {
+            return Err(err(format!("token {bad} is outside the vocabulary")));
+        }
+        if let Some(full) = states.iter().find(|s| s.position >= s.max_seq) {
+            return Err(err(format!(
+                "a sequence is at its last position, {}",
+                full.max_seq
+            )));
+        }
+        let quiet: Waypoint<'_> = &mut |_, _, _| {};
+
+        // --- inputs -------------------------------------------------------
+        let ids: SmallVec<[i32; 8]> = tokens.iter().map(|&id| id as i32).collect();
+        Cuda::copy_from_host(stream, &ids, &mut self.d_tokens, 0).map_err(err)?;
+        for state in states.iter_mut() {
+            let pos = state.position as i32;
+            Cuda::copy_from_host(stream, &[pos, pos], &mut state.d_position, 0).map_err(err)?;
+        }
+        self.embed(stream, model)?;
+        let unit = Streams { rank: 0, ..g };
+        Cuda::copy_all(stream, &self.zero_wide, &mut self.residual).map_err(err)?;
+        self.q4
+            .combine(
+                stream,
+                unit,
+                &mut self.residual,
+                &self.embedding,
+                &self.zero_inject,
+                t,
+            )
+            .map_err(err)?;
+
+        // --- the layers ---------------------------------------------------
+        let (mut gdn_slot, mut attn_slot) = (0usize, 0usize);
+        for layer in 0..config.num_layers {
+            let l = layer as usize;
+            if let Some(e) = model.engram.as_ref().filter(|e| e.config.layer == layer) {
+                self.engram_batch(stream, model, e, states, tokens)?;
+            }
+
+            self.mix(stream, model, &model.mixers[l][0], l, quiet, true)?;
+            match config.layer_kind(layer) {
+                LayerKind::GatedDeltaNet => {
+                    let mut gdn: SmallVec<[&mut GdnState; 8]> =
+                        states.iter_mut().map(|s| &mut s.gdn[gdn_slot]).collect();
+                    self.gdn
+                        .forward_batch_decode(
+                            stream,
+                            &model.gdn[gdn_slot],
+                            model.gdn_int8[gdn_slot].as_ref(),
+                            &mut gdn,
+                            &self.mixed,
+                            &mut self.discard,
+                        )
+                        .map_err(err)?;
+                    let out = self.gdn.projected().expect("the forward just ran");
+                    self.q4
+                        .combine(stream, unit, &mut self.residual, out, &self.inject, t)
+                        .map_err(err)?;
+                    gdn_slot += 1;
+                }
+                LayerKind::GatedAttention => {
+                    self.index_batch(stream, model, states, attn_slot)?;
+                    let mut caches: SmallVec<[&mut KvCache; 8]> = SmallVec::new();
+                    let mut slots: SmallVec<[&CudaSlice<i32>; 8]> = SmallVec::new();
+                    let mut ropes: SmallVec<[&CudaSlice<i32>; 8]> = SmallVec::new();
+                    let mut offsets: SmallVec<[usize; 8]> = SmallVec::new();
+                    for state in states.iter_mut() {
+                        let Qwen4State {
+                            kv,
+                            slot_view,
+                            rope_view,
+                            position,
+                            ..
+                        } = &mut **state;
+                        caches.push(&mut kv[attn_slot]);
+                        slots.push(&**slot_view);
+                        ropes.push(&**rope_view);
+                        offsets.push(*position);
+                    }
+                    self.attention[attn_slot]
+                        .forward_batch_decode_sparse(
+                            stream,
+                            &mut self.attn_scratch,
+                            &self.mixed,
+                            &mut caches,
+                            &offsets,
+                            &slots,
+                            &ropes,
+                            &mut self.discard,
+                            SparseBatch {
+                                kernels: &self.q4,
+                                indexer: model.indexer,
+                                sparse: &self.batch_sparse,
+                                blocks: &self.index_blocks,
+                                last_row: &self.index_last,
+                                keys: &mut self.gathered.k,
+                                values: &mut self.gathered.v,
+                            },
+                        )
+                        .map_err(err)?;
+                    let out = self.attn_scratch.projected();
+                    self.q4
+                        .combine(stream, unit, &mut self.residual, out, &self.inject, t)
+                        .map_err(err)?;
+                    attn_slot += 1;
+                }
+            }
+
+            self.mix(stream, model, &model.mixers[l][1], l, quiet, true)?;
+            self.moe
+                .forward(
+                    stream,
+                    &model.moe[l],
+                    &self.mixed,
+                    t,
+                    &mut self.ffn_out,
+                    &mut self.discard,
+                )
+                .map_err(err)?;
+            self.q4
+                .combine(
+                    stream,
+                    unit,
+                    &mut self.residual,
+                    &self.ffn_out,
+                    &self.inject,
+                    t,
+                )
+                .map_err(err)?;
+        }
+
+        // --- the head, over every row --------------------------------------
+        self.mix(stream, model, &model.head_mixer, NO_LAYER, quiet, true)?;
+        let head = self.batch.as_mut().expect("checked above");
+        head.lm_head
+            .forward(
+                stream,
+                HeadTensor {
+                    bytes: &model.lm_head,
+                    format: model.lm_head_format,
+                },
+                &self.mixed,
+                t,
+                &mut head.logits,
+            )
+            .map_err(err)?;
+
+        // --- commit -------------------------------------------------------
+        for (state, &token) in states.iter_mut().zip(tokens) {
+            state.position += 1;
+            if let Some(e) = &model.engram {
+                let keep = e.config.ngram as usize - 1;
+                state.recent.push(token);
+                let drop = state.recent.len().saturating_sub(keep);
+                state.recent.drain(..drop);
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Self::engram`] for a batched step: each row hashes its own
+    /// sequence's window, and convolves against and advances that
+    /// sequence's history.
+    fn engram_batch(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &Qwen4Model,
+        e: &EngramWeights,
+        states: &mut [&mut Qwen4State],
+        tokens: &[u32],
+    ) -> Result<(), Qwen4Error> {
+        let (t, g) = (self.tokens, model.streams);
+        let (heads, wide) = (e.shape.heads, g.wide());
+        let ngram = e.config.ngram as usize;
+        let mut rows = vec![0u32; t * heads];
+        let mut window = vec![None; ngram];
+        for ((out, state), &token) in rows.chunks_mut(heads).zip(states.iter()).zip(tokens) {
+            for (s, w) in window.iter_mut().enumerate() {
+                *w = if s == 0 {
+                    Some(token)
+                } else {
+                    state.recent.len().checked_sub(s).map(|at| state.recent[at])
+                };
+            }
+            e.config.rows(&window, out);
+        }
+        self.engram_gated_values(stream, model, e, &rows)?;
+        for (i, state) in states.iter_mut().enumerate() {
+            let history = state
+                .engram_history
+                .as_mut()
+                .expect("a state for a model with an n-gram embedding");
+            // SAFETY: row `i` of five `[t][wide]` buffers this pass owns;
+            // the views are dropped before the buffers are used whole again.
+            let row = |b: &CudaSlice<f32>| unsafe {
+                crate::viewslice::subslice(stream, b, i * wide, wide)
+            };
+            let normalized = row(&self.engram_normalized);
+            let gated = row(&self.engram_gated);
+            let (mut residual, mut conv) = (row(&self.residual), row(&self.engram_conv));
+            self.q4
+                .engram_conv(
+                    stream,
+                    g,
+                    e.shape,
+                    &normalized,
+                    history,
+                    &e.conv,
+                    &gated,
+                    &mut residual,
+                    &mut conv,
+                    1,
+                )
+                .map_err(err)?;
+            self.q4
+                .engram_advance(stream, g, e.shape, history, &normalized, 1)
+                .map_err(err)?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::index`] for a batched step: fold each row into its own
+    /// sequence's block keys, and choose the blocks of each sequence whose
+    /// query sees more than it keeps. Marks those in `self.batch_sparse`.
+    fn index_batch(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &Qwen4Model,
+        states: &mut [&mut Qwen4State],
+        slot: usize,
+    ) -> Result<(), Qwen4Error> {
+        let (t, ix, n) = (self.tokens, model.indexer, model.streams.hidden);
+        let w = &model.indexers[slot];
+        self.gdn
+            .project(
+                stream,
+                w.k_proj.view()?,
+                &self.mixed,
+                &mut self.index_keys,
+                n,
+                ix.dim,
+                t,
+            )
+            .map_err(err)?;
+        self.batch_sparse.clear();
+        for (i, state) in states.iter_mut().enumerate() {
+            let Qwen4State {
+                index,
+                slot_view,
+                position,
+                ..
+            } = &mut **state;
+            let (pooled, partial) = &mut index[slot];
+            // SAFETY: row `i` of `[t][dim]`.
+            let raw =
+                unsafe { crate::viewslice::subslice(stream, &self.index_keys, i * ix.dim, ix.dim) };
+            match &self.step {
+                Some(step) => step.index_pool(
+                    stream, ix, &raw, partial, pooled, &w.k_norm, slot_view, *position, 1,
+                ),
+                None => self.q4.index_pool(
+                    stream, ix, &raw, partial, pooled, &w.k_norm, slot_view, *position, 1,
+                ),
+            }
+            .map_err(err)?;
+            self.batch_sparse.push(!ix.is_dense(*position));
+        }
+        if !self.batch_sparse.contains(&true) {
+            return Ok(());
+        }
+        let width = ix.heads * ix.dim;
+        self.gdn
+            .project(
+                stream,
+                w.q_proj.view()?,
+                &self.mixed,
+                &mut self.index_queries,
+                n,
+                width,
+                t,
+            )
+            .map_err(err)?;
+        for (i, state) in states.iter_mut().enumerate() {
+            if !self.batch_sparse[i] {
+                continue;
+            }
+            if state.max_seq > self.max_positions {
+                return Err(err(format!(
+                    "this pass reserved score scratch for sequences of up to {} positions, not {}",
+                    self.max_positions, state.max_seq
+                )));
+            }
+            // SAFETY: row `i` of `[t][heads * dim]` and of `[t][keep]`.
+            let mut query = unsafe {
+                crate::viewslice::subslice(stream, &self.index_queries, i * width, width)
+            };
+            let mut chosen = unsafe {
+                crate::viewslice::subslice(stream, &self.index_blocks, i * ix.keep, ix.keep)
+            };
+            match &self.step {
+                Some(step) => {
+                    step.index_query(stream, ix, &mut query, &w.q_norm, &state.slot_view, 1)
+                }
+                None => self
+                    .q4
+                    .index_query(stream, ix, &mut query, &w.q_norm, &state.slot_view, 1),
+            }
+            .map_err(err)?;
+            self.q4
+                .index_select(
+                    stream,
+                    ix,
+                    &query,
+                    &state.index[slot].0,
+                    &mut self.index_scores,
+                    &mut chosen,
+                    &state.slot_view,
+                    state.position,
+                    1,
+                    self.max_positions / ix.block,
+                )
+                .map_err(err)?;
+            self.index_last_host[i] = ix.rows_read(state.position) as i32 - 1;
+        }
+        Cuda::copy_from_host(stream, &self.index_last_host, &mut self.index_last, 0)
+            .map_err(err)?;
         Ok(())
     }
 
@@ -1073,8 +1655,8 @@ impl Qwen4Pass {
             )
             .map_err(err)?;
         on("indexer_k_raw", layer, &self.index_keys);
-        self.q4
-            .index_pool(
+        match self.step.as_ref().filter(|_| t <= INDEX_POOL_MAX_POSITIONS) {
+            Some(step) => step.index_pool(
                 stream,
                 ix,
                 &self.index_keys,
@@ -1084,8 +1666,20 @@ impl Qwen4Pass {
                 &state.slot_view,
                 state.position,
                 t,
-            )
-            .map_err(err)?;
+            ),
+            None => self.q4.index_pool(
+                stream,
+                ix,
+                &self.index_keys,
+                partial,
+                pooled,
+                &w.k_norm,
+                &state.slot_view,
+                state.position,
+                t,
+            ),
+        }
+        .map_err(err)?;
         if ix.is_dense(state.position + t - 1) {
             return Ok(false);
         }
@@ -1106,16 +1700,25 @@ impl Qwen4Pass {
                 t,
             )
             .map_err(err)?;
-        self.q4
-            .index_query(
+        match &self.step {
+            Some(step) => step.index_query(
                 stream,
                 ix,
                 &mut self.index_queries,
                 &w.q_norm,
                 &state.slot_view,
                 t,
-            )
-            .map_err(err)?;
+            ),
+            None => self.q4.index_query(
+                stream,
+                ix,
+                &mut self.index_queries,
+                &w.q_norm,
+                &state.slot_view,
+                t,
+            ),
+        }
+        .map_err(err)?;
         self.q4
             .index_select(
                 stream,
@@ -1140,6 +1743,9 @@ impl Qwen4Pass {
 
     /// One stream mixer: `self.residual` into `self.mixed`, and for a layer's
     /// mixer the injection weights into `self.inject`.
+    ///
+    /// `fused` lets a narrow pass take the two-launch form, which hands `on`
+    /// the norm and nothing after it.
     fn mix(
         &mut self,
         stream: &Arc<CudaStream>,
@@ -1147,6 +1753,7 @@ impl Qwen4Pass {
         w: &MixerWeights,
         layer: usize,
         on: Waypoint<'_>,
+        fused: bool,
     ) -> Result<(), Qwen4Error> {
         let (t, g) = (self.tokens, model.streams);
         let wide = g.wide();
@@ -1162,32 +1769,82 @@ impl Qwen4Pass {
             )
             .map_err(err)?;
         on("hc_norm", layer, &self.normalized);
-        self.gdn
-            .project(
+        let inject = match &w.inject {
+            None => Some(None),
+            Some(Matrix::Split(rows)) => Some(Some(rows.matrix())),
+            Some(Matrix::Stored(_)) => None,
+        };
+        if let (true, Some(step), Matrix::Split(down), Some(inject), Some(up)) =
+            (fused, &self.step, &w.down, inject, &w.up_split)
+        {
+            step.mix_down(
                 stream,
-                w.down.view()?,
+                g,
+                down.matrix(),
+                inject,
                 &self.normalized,
                 &mut self.bottleneck,
-                wide,
-                g.rank,
+                &mut self.inject,
                 t,
             )
             .map_err(err)?;
+            step.mix_up(
+                stream,
+                g,
+                up.matrix(),
+                &self.bottleneck,
+                &self.normalized,
+                &mut self.mixed,
+                t,
+            )
+            .map_err(err)?;
+            return Ok(());
+        }
+        // The bottleneck and the injection weights contract the same
+        // activation: repacked, they share one staging of it.
+        match (&w.down, &w.inject) {
+            (Matrix::Split(down), Some(Matrix::Split(inject))) => self
+                .gdn
+                .project_repacked(
+                    stream,
+                    &self.normalized,
+                    wide,
+                    t,
+                    &mut [
+                        (&down.q, &down.s, &mut self.bottleneck, g.rank),
+                        (&inject.q, &inject.s, &mut self.inject, g.streams),
+                    ],
+                )
+                .map_err(err)?,
+            (down, inject) => {
+                for (matrix, out, rows) in [
+                    (Some(down), &mut self.bottleneck, g.rank),
+                    (inject.as_ref(), &mut self.inject, g.streams),
+                ] {
+                    match matrix {
+                        None => {}
+                        Some(Matrix::Split(m)) => self
+                            .gdn
+                            .project_repacked(
+                                stream,
+                                &self.normalized,
+                                wide,
+                                t,
+                                &mut [(&m.q, &m.s, out, rows)],
+                            )
+                            .map_err(err)?,
+                        Some(Matrix::Stored(m)) => self
+                            .gdn
+                            .project(stream, m.view()?, &self.normalized, out, wide, rows, t)
+                            .map_err(err)?,
+                    }
+                }
+            }
+        }
         self.q4
             .mix_bottleneck(stream, g, &mut self.bottleneck, t, g.rank)
             .map_err(err)?;
-        if let Some(inject) = &w.inject {
-            self.gdn
-                .project(
-                    stream,
-                    inject.view()?,
-                    &self.normalized,
-                    &mut self.inject,
-                    wide,
-                    g.streams,
-                    t,
-                )
-                .map_err(err)?;
+        if w.inject.is_some() {
             // The same `1 / streams` the bottleneck takes, and no SiLU.
             let linear = Streams { rank: 0, ..g };
             self.q4
@@ -1195,17 +1852,34 @@ impl Qwen4Pass {
                 .map_err(err)?;
             on("hc_inject", layer, &self.inject);
         }
-        self.gdn
-            .project(
-                stream,
-                w.up.view()?,
-                &self.bottleneck,
-                &mut self.gate,
-                g.rank,
-                wide,
-                t,
-            )
-            .map_err(err)?;
+        match w
+            .up_split
+            .as_ref()
+            .filter(|_| self.gdn.takes_tensor_cores(t))
+        {
+            Some(up) => self
+                .gdn
+                .project_repacked(
+                    stream,
+                    &self.bottleneck,
+                    g.rank,
+                    t,
+                    &mut [(&up.q, &up.s, &mut self.gate, wide)],
+                )
+                .map_err(err)?,
+            None => self
+                .gdn
+                .project(
+                    stream,
+                    w.up.view()?,
+                    &self.bottleneck,
+                    &mut self.gate,
+                    g.rank,
+                    wide,
+                    t,
+                )
+                .map_err(err)?,
+        }
         on("hc_gate", layer, &self.gate);
         self.q4
             .mix_gate(stream, g, &self.normalized, &self.gate, &mut self.mixed, t)
@@ -1214,42 +1888,19 @@ impl Qwen4Pass {
         Ok(())
     }
 
-    /// The n-gram embedding, added to `self.residual` in place.
-    #[allow(clippy::too_many_arguments)]
-    fn engram(
+    /// The stateless half of the n-gram embedding: gather the hashed table
+    /// `rows` (`heads` a position), project them to a key and a value, and
+    /// gate the value by each stream's agreement with the key. Leaves
+    /// `engram_gate`, `engram_gated` and `engram_normalized`, the
+    /// convolution's input.
+    fn engram_gated_values(
         &mut self,
         stream: &Arc<CudaStream>,
         model: &Qwen4Model,
         e: &EngramWeights,
-        state: &mut Qwen4State,
-        tokens: &[u32],
-        layer: usize,
-        on: Waypoint<'_>,
+        rows: &[u32],
     ) -> Result<(), Qwen4Error> {
         let (t, g) = (self.tokens, model.streams);
-        let heads = e.shape.heads;
-        let ngram = e.config.ngram as usize;
-
-        // Hash each position's window: its own token, then its predecessors
-        // from this pass or from the sequence's last tokens.
-        let mut rows = vec![0u32; t * heads];
-        let mut window = vec![None; ngram];
-        for (i, out) in rows.chunks_mut(heads).enumerate() {
-            for (s, w) in window.iter_mut().enumerate() {
-                *w = if s <= i {
-                    Some(tokens[i - s])
-                } else {
-                    // `s - i` positions before this pass began.
-                    state
-                        .recent
-                        .len()
-                        .checked_sub(s - i)
-                        .map(|at| state.recent[at])
-                };
-            }
-            e.config.rows(&window, out);
-        }
-
         match &e.table {
             EngramTable::Device(table) => {
                 let ids: Vec<i32> = rows.iter().map(|&r| r as i32).collect();
@@ -1261,18 +1912,16 @@ impl Qwen4Pass {
                         table,
                         &self.engram_rows,
                         &mut self.engram_emb,
-                        t * heads,
+                        rows.len(),
                     )
                     .map_err(err)?;
             }
             EngramTable::Host(_) | EngramTable::Mapped(_) => {
                 let mut emb = Vec::with_capacity(t * e.shape.embedding());
-                model.host_rows(e, &rows, &mut emb);
+                model.host_rows(e, rows, &mut emb);
                 Cuda::copy_from_host(stream, &emb, &mut self.engram_emb, 0).map_err(err)?;
             }
         }
-        on("ple_embd", NO_LAYER, &self.engram_emb);
-
         let emb = e.shape.embedding();
         self.gdn
             .project(
@@ -1313,6 +1962,47 @@ impl Qwen4Pass {
                 model.eps,
             )
             .map_err(err)?;
+        Ok(())
+    }
+
+    /// The n-gram embedding, added to `self.residual` in place.
+    #[allow(clippy::too_many_arguments)]
+    fn engram(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &Qwen4Model,
+        e: &EngramWeights,
+        state: &mut Qwen4State,
+        tokens: &[u32],
+        layer: usize,
+        on: Waypoint<'_>,
+    ) -> Result<(), Qwen4Error> {
+        let (t, g) = (self.tokens, model.streams);
+        let heads = e.shape.heads;
+        let ngram = e.config.ngram as usize;
+
+        // Hash each position's window: its own token, then its predecessors
+        // from this pass or from the sequence's last tokens.
+        let mut rows = vec![0u32; t * heads];
+        let mut window = vec![None; ngram];
+        for (i, out) in rows.chunks_mut(heads).enumerate() {
+            for (s, w) in window.iter_mut().enumerate() {
+                *w = if s <= i {
+                    Some(tokens[i - s])
+                } else {
+                    // `s - i` positions before this pass began.
+                    state
+                        .recent
+                        .len()
+                        .checked_sub(s - i)
+                        .map(|at| state.recent[at])
+                };
+            }
+            e.config.rows(&window, out);
+        }
+
+        self.engram_gated_values(stream, model, e, &rows)?;
+        on("ple_embd", NO_LAYER, &self.engram_emb);
         on("ple_gate", layer, &self.engram_gate);
         on("ple_gated_value", layer, &self.engram_gated);
         let history = state

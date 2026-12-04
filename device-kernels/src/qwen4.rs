@@ -1,11 +1,11 @@
-//! `qwen4exp`: the stream mixers, the sigmoid-gated Gated DeltaNet tail and
-//! the n-gram hash embedding.
+//! `qwen4exp`: the stream mixers, the sigmoid-gated Gated DeltaNet tail, the
+//! n-gram hash embedding and the sparse-attention indexer.
 //!
 //! The CPU reference is `llmcuda_kernels::qwen4`; the launchers are
 //! `llmcuda_cuda::kernels::qwen4`.
 
 use crate::common::{block_reduce_sum, inverse_rms, load_half_le};
-use cuda_device::{device, kernel, thread};
+use cuda_device::{SharedArray, device, kernel, thread};
 
 /// RMSNorm over every stream of every position, with a gain per stream and
 /// channel: row `r` of `x` is stream `r % streams`, and takes row
@@ -384,6 +384,366 @@ pub unsafe fn q4_engram_advance(
                 h += 1;
             }
             c += stride;
+        }
+    }
+}
+
+/// One rotary pair of the indexer: NEOX pairing (`j` with `j + half`), the
+/// frequency from the global pair index, as `attn_rope_partial_neox`.
+///
+/// # Safety
+/// v covers `2 * half` floats owned by the caller.
+#[device]
+unsafe fn index_rotate(v: *mut f32, half: i32, position: f64, theta: f32) {
+    let mut j = 0;
+    while j < half {
+        let freq = (theta as f64).powf(-2.0 * j as f64 / (2 * half) as f64);
+        let angle = position * freq;
+        let (sin_a, cos_a) = (angle.sin() as f32, angle.cos() as f32);
+        unsafe {
+            let x0 = *v.add(j as usize);
+            let x1 = *v.add((j + half) as usize);
+            *v.add(j as usize) = x0 * cos_a - x1 * sin_a;
+            *v.add((j + half) as usize) = x0 * sin_a + x1 * cos_a;
+        }
+        j += 1;
+    }
+}
+
+/// `x * w / sqrt(mean(x^2) + eps)` over one `d`-wide row, in place, summed
+/// in index order as the reference sums it.
+///
+/// # Safety
+/// v and weight cover d floats; v is owned by the caller.
+#[device]
+unsafe fn index_normalize(v: *mut f32, weight: *const f32, d: i32, eps: f32) {
+    unsafe {
+        let mut sum = 0.0f32;
+        let mut j = 0;
+        while j < d {
+            let x = *v.add(j as usize);
+            sum += x * x;
+            j += 1;
+        }
+        let scale = 1.0 / (sum / d as f32 + eps).sqrt();
+        let mut j = 0;
+        while j < d {
+            *v.add(j as usize) = *v.add(j as usize) * scale * *weight.add(j as usize);
+            j += 1;
+        }
+    }
+}
+
+/// The indexer's block keys for the blocks a pass completes, and the carry
+/// for the one it leaves open.
+///
+/// A block is `block` consecutive positions; its key is the mean of its
+/// members' raw indexer keys, RMS-normalized, then rotated to its first
+/// member's position. The pass holds positions `[p0, p0 + t)`; `partial` is
+/// the sum of the raw keys of the open block's members before `p0`, and
+/// leaves as that sum for the block open after the pass.
+///
+/// Thread `i` owns block `p0 / block + i`: the threads below the number of
+/// blocks completed write a pooled key each, the next one the carry.
+///
+/// grid: 1. block: at least `(p0 + t) / block - p0 / block + 1` threads.
+///
+/// # Safety
+/// raw covers t * d floats; partial and weight cover d; pooled covers
+/// `((p0 + t) / block) * d`; first_position covers one i32; `rotated` is even
+/// and at most d.
+#[kernel]
+pub unsafe fn q4_index_pool(
+    raw: *const f32,
+    partial: *mut f32,
+    pooled: *mut f32,
+    weight: *const f32,
+    first_position: *const i32,
+    t: i32,
+    d: i32,
+    block: i32,
+    eps: f32,
+    rotated: i32,
+    theta: f32,
+) {
+    unsafe {
+        let p0 = *first_position;
+        let first_block = p0 / block;
+        let complete = (p0 + t) / block - first_block;
+        let i = thread::threadIdx_x() as i32;
+        if i < complete {
+            let b = first_block + i;
+            let key = pooled.add(b as usize * d as usize);
+            let mut j = 0;
+            while j < d {
+                // Members before the pass are in the carry, and only the
+                // first block has any.
+                let mut sum = if i == 0 { *partial.add(j as usize) } else { 0.0 };
+                let mut m = 0;
+                while m < block {
+                    let row = b * block + m - p0;
+                    if row >= 0 {
+                        sum += *raw.add(row as usize * d as usize + j as usize);
+                    }
+                    m += 1;
+                }
+                *key.add(j as usize) = sum / block as f32;
+                j += 1;
+            }
+            index_normalize(key, weight, d, eps);
+            index_rotate(key, rotated / 2, (b * block) as f64, theta);
+        }
+        thread::sync_threads();
+        if i == complete {
+            let open = (first_block + complete) * block;
+            let mut j = 0;
+            while j < d {
+                let mut sum = if complete == 0 { *partial.add(j as usize) } else { 0.0 };
+                let mut row = if open > p0 { open - p0 } else { 0 };
+                while row < t {
+                    sum += *raw.add(row as usize * d as usize + j as usize);
+                    row += 1;
+                }
+                *partial.add(j as usize) = sum;
+                j += 1;
+            }
+        }
+    }
+}
+
+/// The indexer's queries: each head's row RMS-normalized and rotated to its
+/// position, in place. Row `r` of the grid is position `p0 + r`.
+///
+/// grid: (positions, heads). block: 1.
+///
+/// # Safety
+/// q covers gridDim.x * gridDim.y * d floats; weight covers d;
+/// first_position covers one i32; `rotated` is even and at most d.
+#[kernel]
+pub unsafe fn q4_index_query(
+    q: *mut f32,
+    weight: *const f32,
+    first_position: *const i32,
+    d: i32,
+    eps: f32,
+    rotated: i32,
+    theta: f32,
+) {
+    unsafe {
+        let row = thread::blockIdx_x() as usize;
+        let head = thread::blockIdx_y() as usize;
+        let v = q.add((row * thread::gridDim_y() as usize + head) * d as usize);
+        index_normalize(v, weight, d, eps);
+        index_rotate(v, rotated / 2, (*first_position + row as i32) as f64, theta);
+    }
+}
+
+/// The blocks one query reads: the `keep` best-scoring complete blocks
+/// visible to it, ascending. `build_qsa_sel` in llama.cpp's
+/// `src/models/qwen4exp.cpp`, as `llmcuda_kernels::qwen4::sparse_selection`.
+///
+/// Grid row `r` is the query at position `p0 + r`, which sees the
+/// `(p0 + r + 1) / block` complete blocks before it. A block scores
+/// `sum over heads of max(q_h . key, 0) / sqrt(d)`; ties go to the earlier
+/// block. With no more visible blocks than `keep` the row is every visible
+/// block and nothing is scored.
+///
+/// The threshold is found by bisecting the score's bit pattern, which orders
+/// as the score does because no score is negative: 32 counting passes over
+/// the row's scores rather than a sort.
+///
+/// grid: (queries,). block: at most 256 threads.
+///
+/// # Safety
+/// queries covers gridDim.x * heads * d floats; pooled covers every visible
+/// block's d floats; scores covers gridDim.x * stride floats, with stride at
+/// least the most blocks any row sees; out covers gridDim.x * keep i32;
+/// first_position covers one i32.
+#[kernel]
+pub unsafe fn q4_index_select(
+    queries: *const f32,
+    pooled: *const f32,
+    scores: *mut f32,
+    out: *mut i32,
+    first_position: *const i32,
+    heads: i32,
+    d: i32,
+    block: i32,
+    keep: i32,
+    stride: i32,
+) {
+    static mut COUNT_A: SharedArray<u32, 256> = SharedArray::UNINIT;
+    static mut COUNT_B: SharedArray<u32, 256> = SharedArray::UNINIT;
+    static mut TOTAL: SharedArray<u32, 2> = SharedArray::UNINIT;
+    unsafe {
+        let count_a = SharedArray::as_raw_mut_ptr(&raw mut COUNT_A);
+        let count_b = SharedArray::as_raw_mut_ptr(&raw mut COUNT_B);
+        let total = SharedArray::as_raw_mut_ptr(&raw mut TOTAL);
+        let row = thread::blockIdx_x() as usize;
+        let tid = thread::threadIdx_x() as i32;
+        let threads = thread::blockDim_x() as i32;
+        let visible = (*first_position + row as i32 + 1) / block;
+        let out = out.add(row * keep as usize);
+        if visible <= keep {
+            let mut b = tid;
+            while b < visible {
+                *out.add(b as usize) = b;
+                b += threads;
+            }
+            return;
+        }
+        // Contiguous chunks, so that each thread's selected blocks are a
+        // run of the ascending output.
+        let chunk = (visible + threads - 1) / threads;
+        let lo = tid * chunk;
+        let hi = if lo + chunk < visible { lo + chunk } else { visible };
+        let scores = scores.add(row * stride as usize);
+        let keys = scores as *const u32;
+        let q = queries.add(row * heads as usize * d as usize);
+        let scale = 1.0 / (d as f32).sqrt();
+        let mut b = lo;
+        while b < hi {
+            let key = pooled.add(b as usize * d as usize);
+            let mut score = 0.0f32;
+            let mut h = 0;
+            while h < heads {
+                let qh = q.add(h as usize * d as usize);
+                let mut dot = 0.0f32;
+                let mut j = 0;
+                while j < d {
+                    dot += *qh.add(j as usize) * *key.add(j as usize);
+                    j += 1;
+                }
+                if dot > 0.0 {
+                    score += dot * scale;
+                }
+                h += 1;
+            }
+            *scores.add(b as usize) = score;
+            b += 1;
+        }
+        // The largest threshold at least `keep` scores reach.
+        let mut threshold = 0u32;
+        let mut bit = 32;
+        while bit > 0 {
+            bit -= 1;
+            let candidate = threshold | (1u32 << bit);
+            let mut n = 0u32;
+            let mut b = lo;
+            while b < hi {
+                if *keys.add(b as usize) >= candidate {
+                    n += 1;
+                }
+                b += 1;
+            }
+            *count_a.add(tid as usize) = n;
+            thread::sync_threads();
+            if tid == 0 {
+                let mut sum = 0u32;
+                let mut c = 0;
+                while c < threads {
+                    sum += *count_a.add(c as usize);
+                    c += 1;
+                }
+                *total = sum;
+            }
+            thread::sync_threads();
+            if *total >= keep as u32 {
+                threshold = candidate;
+            }
+        }
+        // Everything above the threshold is kept, and the earliest of those
+        // at it until `keep` are.
+        let (mut above, mut at) = (0u32, 0u32);
+        let mut b = lo;
+        while b < hi {
+            let key = *keys.add(b as usize);
+            if key > threshold {
+                above += 1;
+            } else if key == threshold {
+                at += 1;
+            }
+            b += 1;
+        }
+        *count_a.add(tid as usize) = above;
+        *count_b.add(tid as usize) = at;
+        thread::sync_threads();
+        if tid == 0 {
+            let mut all_above = 0u32;
+            let mut c = 0;
+            while c < threads {
+                all_above += *count_a.add(c as usize);
+                c += 1;
+            }
+            let ties = keep as u32 - all_above;
+            let (mut offset, mut before) = (0u32, 0u32);
+            let mut c = 0;
+            while c < threads {
+                let (above, at) = (*count_a.add(c as usize), *count_b.add(c as usize));
+                let after = before + at;
+                let taken = (if after < ties { after } else { ties })
+                    - (if before < ties { before } else { ties });
+                *count_a.add(c as usize) = offset;
+                *count_b.add(c as usize) = before;
+                offset += above + taken;
+                before = after;
+                c += 1;
+            }
+            *total.add(1) = ties;
+        }
+        thread::sync_threads();
+        let ties = *total.add(1);
+        let mut offset = *count_a.add(tid as usize);
+        let mut before = *count_b.add(tid as usize);
+        let mut b = lo;
+        while b < hi {
+            let key = *keys.add(b as usize);
+            if key > threshold || (key == threshold && before < ties) {
+                *out.add(offset as usize) = b;
+                offset += 1;
+            }
+            if key == threshold {
+                before += 1;
+            }
+            b += 1;
+        }
+    }
+}
+
+/// Copy the cache rows one query reads into a dense run: the members of
+/// `n_blocks` selected blocks, ascending, then the positions from
+/// `tail_start` on. Grid row `r` writes row `r` of `dst`.
+///
+/// grid: (rows read,). block: any.
+///
+/// # Safety
+/// blocks covers n_blocks i32, each a block whose `block` rows lie inside
+/// src; src covers every row named, `row_words` words each, and
+/// `tail_start + gridDim.x - n_blocks * block` rows; dst covers gridDim.x
+/// rows and does not overlap src.
+#[kernel]
+pub unsafe fn q4_gather_rows(
+    src: *const u16,
+    dst: *mut u16,
+    blocks: *const i32,
+    row_words: i32,
+    n_blocks: i32,
+    block: i32,
+    tail_start: i32,
+) {
+    unsafe {
+        let r = thread::blockIdx_x() as i32;
+        let from = if r < n_blocks * block {
+            *blocks.add((r / block) as usize) * block + r % block
+        } else {
+            tail_start + r - n_blocks * block
+        };
+        let src = src.add(from as usize * row_words as usize);
+        let dst = dst.add(r as usize * row_words as usize);
+        let mut w = thread::threadIdx_x() as i32;
+        while w < row_words {
+            *dst.add(w as usize) = *src.add(w as usize);
+            w += thread::blockDim_x() as i32;
         }
     }
 }

@@ -36,11 +36,14 @@ use cudarc::driver::CudaContext;
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::device::{DeviceInfo, driver_available};
-use llmcuda_cuda::kernels::qwen4::{EngramShape, Qwen4Kernels, Streams};
+use llmcuda_cuda::kernels::qwen4::{EngramShape, Indexer, Qwen4Kernels, Streams};
 use llmcuda_kernels::compare::{Tolerance, assert_matches, compare};
+use llmcuda_kernels::mrope::{MropePos, apply_imrope};
 use llmcuda_kernels::norm::sigmoid;
 use llmcuda_kernels::quant::{BLOCK_IQ4_NL_BYTES, dequantize_row_iq4_nl};
-use llmcuda_kernels::qwen4::{EngramWeights, engram, project, stream_combine, stream_mix};
+use llmcuda_kernels::qwen4::{
+    EngramWeights, engram, project, sparse_selection, stream_combine, stream_mix,
+};
 use llmcuda_kernels::rng::Xorshift64Star;
 use llmcuda_model::EngramConfig;
 use llmcuda_model::config::{ENGRAM_MAX_HEADS, ENGRAM_MAX_NGRAM};
@@ -415,4 +418,239 @@ fn the_ngram_embedding_matches_the_reference_across_uneven_pieces() {
     report("gated value", &got_gated, &want_gated, &GATE);
     report("convolution", &got_conv, &want_conv, &THROUGH_ZERO);
     report("residual", &got_residual, &want_residual, &THROUGH_ZERO);
+}
+
+/// The indexer at the model's head geometry, keeping few enough blocks that
+/// a hundred positions exercise the selection.
+const IX: Indexer = Indexer {
+    heads: 4,
+    dim: 128,
+    block: 4,
+    keep: 5,
+    rope_dim: 64,
+    theta: 1e7,
+    eps: EPS,
+};
+
+fn rms(x: &[f32], weight: &[f32]) -> Vec<f32> {
+    let mean = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
+    let scale = 1.0 / (mean + EPS).sqrt();
+    x.iter().zip(weight).map(|(v, w)| v * scale * w).collect()
+}
+
+fn rotate(ix: Indexer, v: &[f32], position: usize) -> Vec<f32> {
+    if ix.rope_dim == 0 {
+        return v.to_vec();
+    }
+    apply_imrope(
+        v,
+        MropePos::text(position as u32),
+        ix.rope_dim as u32,
+        [11, 11, 10],
+        ix.theta,
+    )
+}
+
+/// Run a sequence through the indexer kernels in `pieces`; the block keys
+/// and every position's selected blocks.
+fn run_indexer(
+    ctx: &Arc<CudaContext>,
+    ix: Indexer,
+    raw: &[f32],
+    queries: &[f32],
+    k_norm: &[f32],
+    q_norm: &[f32],
+    pieces: &[usize],
+) -> (Vec<f32>, Vec<Vec<i32>>) {
+    let stream = ctx.default_stream();
+    let kernels = Qwen4Kernels::new(ctx).expect("kernels load");
+    let total: usize = pieces.iter().sum();
+    let stride = total / ix.block;
+    let d_k_norm = Cuda::upload(&stream, k_norm).unwrap();
+    let d_q_norm = Cuda::upload(&stream, q_norm).unwrap();
+    let mut partial = Cuda::alloc_zeros::<f32>(&stream, ix.dim).unwrap();
+    let mut pooled = Cuda::alloc_zeros::<f32>(&stream, stride * ix.dim).unwrap();
+    let mut selected = Vec::new();
+    let mut at = 0;
+    for &t in pieces {
+        let position = Cuda::upload(&stream, &[at as i32]).unwrap();
+        let d_raw = Cuda::upload(&stream, &raw[at * ix.dim..][..t * ix.dim]).unwrap();
+        kernels
+            .index_pool(
+                &stream,
+                ix,
+                &d_raw,
+                &mut partial,
+                &mut pooled,
+                &d_k_norm,
+                &position,
+                at,
+                t,
+            )
+            .expect("pool");
+        let width = ix.heads * ix.dim;
+        let mut q = Cuda::upload(&stream, &queries[at * width..][..t * width]).unwrap();
+        kernels
+            .index_query(&stream, ix, &mut q, &d_q_norm, &position, t)
+            .expect("query");
+        let mut scores = Cuda::alloc_zeros::<f32>(&stream, t * stride).unwrap();
+        let mut out = Cuda::upload(&stream, &vec![-1i32; t * ix.keep]).unwrap();
+        kernels
+            .index_select(
+                &stream,
+                ix,
+                &q,
+                &pooled,
+                &mut scores,
+                &mut out,
+                &position,
+                at,
+                t,
+                stride,
+            )
+            .expect("select");
+        let out = Cuda::download(&stream, &out).unwrap();
+        for (r, row) in out.chunks(ix.keep).enumerate() {
+            selected.push(row[..ix.blocks_read(at + r)].to_vec());
+        }
+        at += t;
+    }
+    (Cuda::download(&stream, &pooled).unwrap(), selected)
+}
+
+/// The indexer's block keys, queries and selection against the reference's
+/// arithmetic, a sequence fed in uneven pieces: pieces that end inside a
+/// block, a piece shorter than a block, and pieces that complete many.
+#[test]
+fn the_indexer_selects_the_reference_blocks_across_uneven_pieces() {
+    let Some(ctx) = setup() else { return };
+    let ix = IX;
+    let mut rng = Xorshift64Star::new(0x1DE5_E1EC);
+    let pieces = [7usize, 1, 2, 30, 63];
+    let total: usize = pieces.iter().sum();
+    let raw = rng.vec_f32(total * ix.dim, -1.0, 1.0);
+    let queries = rng.vec_f32(total * ix.heads * ix.dim, -1.0, 1.0);
+    let k_norm = rng.vec_f32(ix.dim, 0.5, 1.5);
+    let q_norm = rng.vec_f32(ix.dim, 0.5, 1.5);
+
+    let want_pooled: Vec<Vec<f32>> = (0..total / ix.block)
+        .map(|b| {
+            let mut mean = vec![0.0f32; ix.dim];
+            for m in 0..ix.block {
+                for (acc, v) in mean.iter_mut().zip(&raw[(b * ix.block + m) * ix.dim..]) {
+                    *acc += v;
+                }
+            }
+            for v in &mut mean {
+                *v /= ix.block as f32;
+            }
+            rotate(ix, &rms(&mean, &k_norm), b * ix.block)
+        })
+        .collect();
+    let scale = 1.0 / (ix.dim as f32).sqrt();
+    let want: Vec<Vec<i32>> = (0..total)
+        .map(|p| {
+            let heads: Vec<Vec<f32>> = (0..ix.heads)
+                .map(|h| {
+                    let q = &queries[(p * ix.heads + h) * ix.dim..][..ix.dim];
+                    rotate(ix, &rms(q, &q_norm), p)
+                })
+                .collect();
+            let read = sparse_selection(p, ix.block, ix.keep * ix.block, |b| {
+                heads
+                    .iter()
+                    .map(|q| {
+                        let dot: f32 = q.iter().zip(&want_pooled[b]).map(|(a, b)| a * b).sum();
+                        dot.max(0.0) * scale
+                    })
+                    .sum()
+            });
+            assert_eq!(read.len(), ix.rows_read(p), "position {p}");
+            // The whole blocks, by their first member.
+            read[..ix.blocks_read(p) * ix.block]
+                .chunks(ix.block)
+                .map(|members| (members[0] / ix.block) as i32)
+                .collect()
+        })
+        .collect();
+
+    let (pooled, got) = run_indexer(&ctx, ix, &raw, &queries, &k_norm, &q_norm, &pieces);
+    report("block keys", &pooled, &want_pooled.concat(), &THROUGH_ZERO);
+    let differing = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+    println!(
+        "{total} positions, {} of them choosing among more blocks than they keep: {differing} \
+         selections differ",
+        (0..total).filter(|&p| !ix.is_dense(p)).count()
+    );
+    assert_eq!(got, want);
+}
+
+/// Equal scores go to the earlier block: with nothing rotated and every key
+/// alike, every block scores the same and a query reads the first `keep`.
+#[test]
+fn the_indexer_breaks_ties_toward_the_earlier_block() {
+    let Some(ctx) = setup() else { return };
+    let ix = Indexer { rope_dim: 0, ..IX };
+    let total = 64;
+    let mut rng = Xorshift64Star::new(0x7135);
+    let one_key = rng.vec_f32(ix.dim, -1.0, 1.0);
+    let one_query = rng.vec_f32(ix.heads * ix.dim, -1.0, 1.0);
+    let raw: Vec<f32> = (0..total).flat_map(|_| one_key.clone()).collect();
+    let ones = vec![1.0f32; ix.dim];
+    for queries in [
+        (0..total)
+            .flat_map(|_| one_query.clone())
+            .collect::<Vec<_>>(),
+        // Every score zero.
+        vec![0.0f32; total * ix.heads * ix.dim],
+    ] {
+        let (_, got) = run_indexer(&ctx, ix, &raw, &queries, &ones, &ones, &[total]);
+        for (p, blocks) in got.iter().enumerate() {
+            let want: Vec<i32> = (0..ix.blocks_read(p) as i32).collect();
+            assert_eq!(blocks, &want, "position {p}");
+        }
+    }
+}
+
+/// The gather lays the selected blocks' rows and then the open block's out
+/// as one dense run.
+#[test]
+fn the_cache_gather_copies_selected_blocks_then_the_tail() {
+    let Some(ctx) = setup() else { return };
+    let stream = ctx.default_stream();
+    let kernels = Qwen4Kernels::new(&ctx).expect("kernels load");
+    let (row_words, block, rows_in_cache) = (530usize, 4usize, 40usize);
+    let src: Vec<u16> = (0..rows_in_cache * row_words)
+        .map(|i| ((i / row_words) * 1000 + i % row_words) as u16)
+        .collect();
+    let blocks = [1i32, 4, 7];
+    let (tail_start, tail) = (36usize, 3usize);
+    let rows = blocks.len() * block + tail;
+    let d_src = Cuda::upload(&stream, &src).unwrap();
+    let d_blocks = Cuda::upload(&stream, &blocks).unwrap();
+    let mut dst = Cuda::alloc_zeros::<u16>(&stream, rows * row_words).unwrap();
+    kernels
+        .gather_rows(
+            &stream,
+            &d_src,
+            &mut dst,
+            &d_blocks,
+            row_words,
+            blocks.len(),
+            block,
+            tail_start,
+            rows,
+        )
+        .expect("gather");
+    let got = Cuda::download(&stream, &dst).unwrap();
+    let from: Vec<usize> = blocks
+        .iter()
+        .flat_map(|&b| (0..block).map(move |m| b as usize * block + m))
+        .chain(tail_start..tail_start + tail)
+        .collect();
+    let want: Vec<u16> = from
+        .iter()
+        .flat_map(|&r| src[r * row_words..][..row_words].iter().copied())
+        .collect();
+    assert_eq!(got, want);
 }

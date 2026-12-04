@@ -68,6 +68,10 @@ if ".target sm_75\n" not in ptx or any(
         "q4_stream_norm", "q4_mix_bottleneck", "q4_mix_gate", "q4_combine",
         "q4_rms_norm_sigmoid_rows", "q4_engram_gather", "q4_engram_gate", "q4_engram_conv",
         "q4_engram_advance",
+        "q4_index_pool",
+        "q4_index_query",
+        "q4_index_select",
+        "q4_gather_rows",
     )
 ):
     raise SystemExit("compiler output has the wrong target or entry point")

@@ -132,6 +132,11 @@ pub fn source(dense: &[Format], experts: &[Format]) -> String {
             for nc in WIDTHS {
                 let _ = writeln!(src, "GQ_DENSE({code}, {nc})");
             }
+            if dense_waves(code, 1) > 1 {
+                for g in ROW_GROUPS {
+                    let _ = writeln!(src, "GQ_ROWS({code}, {g})");
+                }
+            }
             if ty.has_mma() {
                 let _ = writeln!(src, "GQ_MMA({code})");
             }
@@ -221,6 +226,7 @@ pub struct GqKernels {
     index_score: CudaFunction,
     index_pick: CudaFunction,
     dense: HashMap<(u32, usize), CudaFunction>,
+    rows: HashMap<(u32, usize), CudaFunction>,
     gate_up: HashMap<(u32, usize), CudaFunction>,
     down: HashMap<(u32, usize), CudaFunction>,
     float: HashMap<(&'static str, usize), CudaFunction>,
@@ -238,6 +244,22 @@ fn grid(x: usize, y: usize, z: usize, threads: usize, shared: usize) -> LaunchDi
 }
 
 /// Waves a block of the dense product, as `gq_waves` in `gq.h` picks them.
+/// Lanes a row takes in the short-row products (`gq_mv_rows`).
+const ROW_GROUPS: [usize; 2] = [16, 32];
+
+/// Lanes one block of a format occupies in a vector dot: `qi / vdr` of
+/// gq.h's traits, for the formats whose single-column product runs eight
+/// waves (the only ones with a short-row product).
+fn block_lanes(code: u32) -> usize {
+    match code {
+        2 | 3 | 6 | 7 | 20 => 2,
+        8 => 4,
+        10 | 11 | 23 => 8,
+        12..=14 => 16,
+        _ => 32,
+    }
+}
+
 fn dense_waves(code: u32, nc: usize) -> usize {
     if nc != 1 {
         return 1;
@@ -286,6 +308,7 @@ impl GqKernels {
             index_score: k("gq_index_score")?,
             index_pick: k("gq_index_pick")?,
             dense: HashMap::new(),
+            rows: HashMap::new(),
             gate_up: HashMap::new(),
             down: HashMap::new(),
             float: HashMap::new(),
@@ -304,6 +327,12 @@ impl GqKernels {
                 for nc in WIDTHS {
                     out.dense
                         .insert((code, nc), k(&format!("gq_mv_{code}_{nc}"))?);
+                }
+                if dense_waves(code, 1) > 1 {
+                    for g in ROW_GROUPS {
+                        out.rows
+                            .insert((code, g), k(&format!("gq_mvr_{code}_{g}"))?);
+                    }
                 }
                 if ty.has_mma() {
                     out.mma_dense
@@ -403,6 +432,33 @@ impl GqKernels {
             return Ok(());
         }
         let nc = if ncols == 1 { 1 } else { 8 };
+        // One column against rows too short for a block of waves: a group of
+        // lanes a row, several rows a block.
+        let waves = dense_waves(code, nc);
+        let lanes = (w.cols / qk) * block_lanes(code);
+        if nc == 1 && waves > 1 && lanes < 32 * waves {
+            let g = if lanes <= 16 { 16 } else { 32 };
+            if let Some(f) = self.rows.get(&(code, g)) {
+                let (row_bytes, nrows, kblocks, add32) = (
+                    w.row_bytes() as i64,
+                    w.rows as i32,
+                    (w.cols / qk) as i32,
+                    i32::from(add),
+                );
+                let mut l = Cuda::launch(stream, f);
+                l.arg(&w.at)
+                    .arg(&row_bytes)
+                    .arg(&y)
+                    .arg(&dst)
+                    .arg(&nrows)
+                    .arg(&kblocks)
+                    .arg(&add32);
+                // SAFETY: seven arguments in the kernel's order; extents are
+                // the caller's.
+                unsafe { l.launch(grid(w.rows.div_ceil(256 / g), 1, 1, 256, 0)) }?;
+                return Ok(());
+            }
+        }
         let f = self.dense.get(&(code, nc)).ok_or_else(|| {
             GqError::Format(format!(
                 "the set was not built for dense {} weights",

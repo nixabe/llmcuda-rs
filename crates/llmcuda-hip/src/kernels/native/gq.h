@@ -159,6 +159,46 @@ __device__ __forceinline__ void gq_mv(const uint8_t* __restrict__ vx, long long 
   }
 }
 
+// One column against rows too short to keep a block of `gq_waves` busy: a
+// group of `G` lanes (16 or 32, at least the format's lanes a block) a row,
+// `blockDim.x / G` rows a block. Same dots in the same per-lane order as
+// gq_mv, summed across the group by shuffles.
+template <int T, int G>
+__device__ __forceinline__ void gq_mv_rows(const uint8_t* __restrict__ vx, long long row_bytes,
+                                           const block_q8_1* __restrict__ vy,
+                                           float* __restrict__ dst, int nrows, int kblocks,
+                                           int add) {
+  typedef gq_traits<T> tr;
+  constexpr int qi = tr::qi, vdr = tr::vdr, qk = tr::qk;
+  constexpr int lanes = qi / vdr;
+  constexpr int per_iter = G / lanes;
+  static_assert(G >= lanes && G <= 32, "a group holds a block's lanes, within a wave");
+  const int sub = threadIdx.x % G;
+  const int row = blockIdx.x * (blockDim.x / G) + threadIdx.x / G;
+  const bool ok = row < nrows;
+  const uint8_t* wrow = vx + (long long)(ok ? row : 0) * row_bytes;
+  float acc = 0.0f;
+  if (ok) {
+    for (int kbx = sub / lanes; kbx < kblocks; kbx += per_iter) {
+      acc += tr::dot(wrow, vy + kbx * (qk / QK8_1), kbx, vdr * (sub % lanes));
+    }
+  }
+  for (int o = G / 2; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+  if (ok && sub == 0) {
+    float* o = dst + row;
+    *o = add ? *o + acc : acc;
+  }
+}
+
+#define GQ_ROWS(T, G)                                                                         \
+  extern "C" __global__ void gq_mvr_##T##_##G(const uint8_t* __restrict__ vx,                 \
+                                              long long row_bytes,                            \
+                                              const block_q8_1* __restrict__ vy,              \
+                                              float* __restrict__ dst, int nrows, int kblocks,  \
+                                              int add) {                                      \
+    gq_mv_rows<T, G>(vx, row_bytes, vy, dst, nrows, kblocks, add);                            \
+  }
+
 #define GQ_DENSE(T, NC)                                                                       \
   extern "C" __global__ void gq_mv_##T##_##NC(                                                \
       const uint8_t* __restrict__ vx, long long row_bytes, const block_q8_1* __restrict__ vy, \

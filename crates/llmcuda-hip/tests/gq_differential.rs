@@ -152,50 +152,66 @@ fn dense_products_match_the_reference_in_every_format() {
     let stream = Hip::default_stream(&ctx);
     let kernels = GqKernels::new(&ctx, &FORMATS.map(format), &[]).expect("compiles");
     let mut rng = Rng(7);
-    let (rows, cols) = (96, 1024);
+    // Rows of one superblock and of four take the single-column product's
+    // short-row kernel (a group of lanes a row) for the formats whose
+    // product is otherwise eight waves a row; rows of 8,192 take that one.
+    let shapes: [(usize, usize, &[usize]); 3] = [
+        (96, 1024, &[1, 3, 8, 11]),
+        (97, 256, &[1]),
+        (40, 8192, &[1]),
+    ];
     for ty in FORMATS {
-        let bytes = random_blocks(ty, rows, cols, &mut rng);
-        let w = llmcuda_kernels::quant::dequantize_tensor(ty, &bytes).expect("decodes");
-        let dw = Hip::upload(&stream, &bytes).expect("upload");
-        for ncols in [1usize, 3, 8, 11] {
-            let x: Vec<f32> = (0..ncols * cols).map(|_| rng.uniform()).collect();
-            let dx = Hip::upload(&stream, &x).expect("upload");
-            let dy =
-                Hip::alloc_zeros::<u8>(&stream, ncols * cols / 32 * Q8_1_BYTES).expect("allocate");
-            let dout = Hip::alloc_zeros::<f32>(&stream, ncols * rows).expect("allocate");
-            let m = Matrix {
-                at: Hip::address(&dw, &stream),
-                ty: format(ty),
-                rows,
-                cols,
-            };
-            // SAFETY: every buffer is sized for the call as documented.
-            unsafe {
-                kernels
-                    .quantize(
-                        &stream,
-                        Hip::address(&dx, &stream),
-                        cols,
-                        cols,
-                        ncols,
-                        Hip::address(&dy, &stream),
-                    )
-                    .expect("quantize");
-                kernels
-                    .matmul_q8(
-                        &stream,
-                        &m,
-                        Hip::address(&dy, &stream),
-                        ncols,
-                        Hip::address(&dout, &stream),
-                        rows,
-                        false,
-                    )
-                    .expect("product");
+        for &(rows, cols, widths) in &shapes {
+            if !(cols as u64).is_multiple_of(ty.block_size()) {
+                continue;
             }
-            let got = Hip::download(&stream, &dout).expect("download");
-            let want = reference(&w, &x, rows, cols, ncols);
-            compare(&format!("{} x {ncols}", ty.name()), &got, &want);
+            let bytes = random_blocks(ty, rows, cols, &mut rng);
+            let w = llmcuda_kernels::quant::dequantize_tensor(ty, &bytes).expect("decodes");
+            let dw = Hip::upload(&stream, &bytes).expect("upload");
+            for &ncols in widths {
+                let x: Vec<f32> = (0..ncols * cols).map(|_| rng.uniform()).collect();
+                let dx = Hip::upload(&stream, &x).expect("upload");
+                let dy = Hip::alloc_zeros::<u8>(&stream, ncols * cols / 32 * Q8_1_BYTES)
+                    .expect("allocate");
+                let dout = Hip::alloc_zeros::<f32>(&stream, ncols * rows).expect("allocate");
+                let m = Matrix {
+                    at: Hip::address(&dw, &stream),
+                    ty: format(ty),
+                    rows,
+                    cols,
+                };
+                // SAFETY: every buffer is sized for the call as documented.
+                unsafe {
+                    kernels
+                        .quantize(
+                            &stream,
+                            Hip::address(&dx, &stream),
+                            cols,
+                            cols,
+                            ncols,
+                            Hip::address(&dy, &stream),
+                        )
+                        .expect("quantize");
+                    kernels
+                        .matmul_q8(
+                            &stream,
+                            &m,
+                            Hip::address(&dy, &stream),
+                            ncols,
+                            Hip::address(&dout, &stream),
+                            rows,
+                            false,
+                        )
+                        .expect("product");
+                }
+                let got = Hip::download(&stream, &dout).expect("download");
+                let want = reference(&w, &x, rows, cols, ncols);
+                compare(
+                    &format!("{} {rows}x{cols} x {ncols}", ty.name()),
+                    &got,
+                    &want,
+                );
+            }
         }
     }
 }

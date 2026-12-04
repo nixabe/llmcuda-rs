@@ -23,6 +23,7 @@ pub mod forward;
 pub mod image;
 pub mod inkling;
 pub(crate) mod prefix;
+pub mod qwen4;
 pub mod router;
 pub mod runtime;
 pub mod sampling;

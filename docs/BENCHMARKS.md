@@ -727,9 +727,9 @@ sequence), RX 9070 driving the desktop as well:
 | Prefill, 4,096 positions in passes of 512 | 1,160–1,176 positions/s, device time |
 | Decode a step after 512 | 9.2–9.7 ms by the host clock, unprofiled (103–109 tok/s) |
 | Decode a step after 4,096 | 10.4 ms by the host clock, unprofiled (97 tok/s) |
-| Prefill, 200,704 positions in passes of 512, the 200K configuration | 739 positions/s, device time (1,045 in the first pass, 595 in the last); no pass over 1.5 s |
-| Decode a step after 200,704, the 200K configuration | 18.5 ms by the host clock, unprofiled (54 tok/s); 7.9 ms of it routed experts, 3.2 the indexer |
-| The server in the 200K configuration, a 187,123-token prompt streamed | first token 303.2 s (617 tokens/s), then 55.3 tokens/s |
+| Prefill, 200,704 positions in passes of 512, the 200K configuration | 710–739 positions/s, device time, over two runs (1,045 in the first pass, 595 in the last); the spread is the host-memory experts' copies, 70–90 s of it |
+| Decode a step after 200,704, the 200K configuration | 16.5 ms by the host clock, unprofiled (61 tok/s); 7.9 ms of it routed experts, 1.9 the indexer |
+| The server in the 200K configuration, a 187,123-token prompt streamed | first token 260.0 s (720 tokens/s), then 61.8 tokens/s |
 
 The 200K configuration is what fits beside the desktop: q8_0 attention
 caches, `--engram host`, and the first 11 layers' routed experts in host
@@ -1810,8 +1810,12 @@ At 200K depth the indexer's selection of the 512 kept blocks out of up
 to 50,176 is a decode step's second cost. Bisecting a score's 32 bits made
 32 passes over each thread's own run of scores, uncoalesced; four rounds
 of a byte histogram over the scores read across the threads find the same
-threshold: the indexer 8.9 ms a step after 200,704 positions to 3.2, the
-step 24.8 ms to 18.5.
+threshold. A byte of a float is mostly its exponent, so the scores crowd
+two or three bins, and an LDS atomic a score serialized 32 deep on each:
+a wave counts its lanes per bin by ballot and adds once. At decode the
+pick is one workgroup a layer on an idle card, so it runs on 32 waves.
+Together the indexer went from 8.9 ms a step after 200,704 positions to
+1.9, the step from 24.8 ms to 16.5.
 
 # WHY NOT
 

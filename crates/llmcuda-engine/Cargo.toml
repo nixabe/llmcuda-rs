@@ -382,6 +382,26 @@ name = "prefix_pass"
 required-features = ["cuda"]
 
 [[test]]
+name = "qwen4_forward"
+required-features = ["cuda"]
+
+[[test]]
+name = "qwen4_kernels_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "qwen4_long"
+required-features = ["cuda"]
+
+[[test]]
+name = "qwen4_reference"
+required-features = ["cuda"]
+
+[[test]]
+name = "qwen4_serve"
+required-features = ["cuda"]
+
+[[test]]
 name = "serving_speculative_identity"
 required-features = ["cuda"]
 

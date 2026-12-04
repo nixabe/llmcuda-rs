@@ -78,15 +78,6 @@ impl DraftPolicy {
     const RATE: f32 = 0.2;
     /// With no block worth asking for, how often one draft is tried anyway.
     const PROBE_EVERY: u32 = 8;
-    /// What a block costs in plain steps: the drafter's pass, and each
-    /// token of it (a row the model verifies, and the drafter's own cost
-    /// of a slot). Measured on this model's serving shape, one sequence
-    /// after a short prompt (docs/BENCHMARKS.md): a plain step is 14.1 ms,
-    /// the drafter 4.5 ms and 0.6 a token, a verified row 3.9 — 0.32 of a
-    /// step and 0.32 a token. A long block is charged a little more than
-    /// that.
-    const DRAFT: f32 = 0.30;
-    const ROW: f32 = 0.35;
 
     fn new() -> Self {
         Self {
@@ -98,14 +89,14 @@ impl DraftPolicy {
 
     /// Tokens a step is expected to emit with a block of `n`, for what it
     /// costs in plain steps.
-    fn worth(&self, n: usize) -> f32 {
+    fn worth(&self, n: usize, costs: BlockCosts) -> f32 {
         let mut tokens = 1.0;
         let mut run = 1.0;
         for kept in &self.kept[..n] {
             run *= kept;
             tokens += run;
         }
-        tokens / (1.0 + Self::DRAFT + Self::ROW * n as f32)
+        tokens / (1.0 + costs.draft + costs.row * n as f32)
     }
 
     /// The block to ask for this step: between `n_min` and `n_max` tokens,
@@ -117,13 +108,13 @@ impl DraftPolicy {
     /// undersells a long block. Measured on a prompt whose drafts were
     /// four-fifths kept, the record alone settled near blocks of four and
     /// 98 tok/s where whole blocks reached 108.
-    fn choose(&mut self, n_min: usize, n_max: usize) -> usize {
+    fn choose(&mut self, n_min: usize, n_max: usize, costs: BlockCosts) -> usize {
         let n_max = n_max.min(Self::LONGEST);
         let n_min = n_min.max(1);
         // A plain step is one token for one step.
         let mut best = (1.0f32, 0usize);
         for n in n_min..=n_max {
-            let worth = self.worth(n);
+            let worth = self.worth(n, costs);
             if worth > best.0 {
                 best = (worth, n);
             }
@@ -155,6 +146,124 @@ impl DraftPolicy {
             let outcome = if j < kept { 1.0 } else { 0.0 };
             *average += Self::RATE * (outcome - *average);
         }
+    }
+}
+
+/// What a block of drafts costs, in plain steps: the drafter's pass, and
+/// each token of it (a row the model verifies, and the drafter's own cost
+/// of a slot).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct BlockCosts {
+    draft: f32,
+    row: f32,
+}
+
+impl BlockCosts {
+    /// Before a server has timed its own steps. Measured on this model's
+    /// serving shape, one sequence after a short prompt
+    /// (docs/BENCHMARKS.md): a plain step is 14.1 ms, the drafter 4.5 ms
+    /// and 0.6 a token, a verified row 3.9 — 0.32 of a step and 0.32 a
+    /// token. A long block is charged a little more than that.
+    const PRIOR: Self = Self {
+        draft: 0.30,
+        row: 0.35,
+    };
+}
+
+/// A line `y = a + b x` through weighted samples, each sample's weight
+/// multiplied by [`Self::DECAY`] as a new one arrives: what a step costs
+/// moves as a sequence grows, and the fit follows it.
+#[derive(Debug, Clone, Copy, Default)]
+struct Line {
+    w: f64,
+    x: f64,
+    xx: f64,
+    y: f64,
+    xy: f64,
+}
+
+impl Line {
+    /// About the last fifty samples.
+    const DECAY: f64 = 0.98;
+
+    fn add(&mut self, x: f64, y: f64) {
+        for sum in [
+            &mut self.w,
+            &mut self.x,
+            &mut self.xx,
+            &mut self.y,
+            &mut self.xy,
+        ] {
+            *sum *= Self::DECAY;
+        }
+        self.w += 1.0;
+        self.x += x;
+        self.xx += x * x;
+        self.y += y;
+        self.xy += x * y;
+    }
+
+    /// The mean of `y`, once there is a sample.
+    fn mean(&self) -> Option<f64> {
+        (self.w > 0.0).then(|| self.y / self.w)
+    }
+
+    /// `(a, b)`, once the samples are spread over `x` enough to tell the
+    /// slope from the intercept.
+    fn fit(&self) -> Option<(f64, f64)> {
+        if self.w < 4.0 {
+            return None;
+        }
+        let mx = self.x / self.w;
+        let spread = self.xx / self.w - mx * mx;
+        if spread < 0.25 {
+            return None;
+        }
+        let b = (self.xy / self.w - mx * self.y / self.w) / spread;
+        Some((self.y / self.w - b * mx, b))
+    }
+}
+
+/// [`BlockCosts`] as the server's own steps have taken them, for steps of
+/// one width: the model's time against the rows drafts add, and the
+/// drafter's time against the tokens it drafts, each a [`Line`].
+///
+/// A step reads its tokens back, so a host clock around it is its time.
+/// The constants it replaces were measured on one card after a short
+/// prompt, and a step's parts do not grow alike with the sequence: at
+/// 188,518 positions on a Radeon RX 9070 a plain step is 20.5 ms where the
+/// drafter's pass, bounded by `--ctx-size-draft`, is not much longer than
+/// after a short prompt, and a verify window's rows share one walk of each
+/// full-attention cache.
+#[derive(Debug, Clone, Copy, Default)]
+struct StepCosts {
+    /// Milliseconds of a step's model against its drafted rows.
+    model: Line,
+    /// Milliseconds of a drafter's pass against the tokens it drafted.
+    drafter: Line,
+    /// The last costs both lines gave, kept while they cannot give more.
+    learned: Option<BlockCosts>,
+}
+
+impl StepCosts {
+    /// The costs to plan a block by.
+    fn costs(&mut self) -> BlockCosts {
+        if let (Some((plain, row)), Some(pass)) = (self.model.fit(), self.drafter.mean())
+            && plain > 0.0
+        {
+            // The drafter's cost a token where its samples tell it apart
+            // from its cost a pass; otherwise all of it a pass.
+            let (pass, token) = self
+                .drafter
+                .fit()
+                .filter(|(c, d)| *c >= 0.0 && *d >= 0.0)
+                .unwrap_or((pass, 0.0));
+            self.learned = Some(BlockCosts {
+                draft: (pass / plain).clamp(0.02, 4.0) as f32,
+                row: ((row.max(0.0) + token) / plain).clamp(0.02, 4.0) as f32,
+            });
+        }
+        self.learned.unwrap_or(BlockCosts::PRIOR)
     }
 }
 
@@ -325,6 +434,10 @@ pub(crate) struct InklingRuntime {
     dspark_drafts: usize,
     /// The fewest tokens worth drafting.
     draft_n_min: usize,
+    /// What blocks of drafts have cost, by step width: `[w - 1]`.
+    step_costs: Vec<StepCosts>,
+    /// Seconds the drafter took in the step in flight.
+    step_drafting: f64,
     /// Rows of each sequence in a step of windows, and how many it keeps.
     window_lens: Vec<usize>,
     window_keep: Vec<usize>,
@@ -547,6 +660,8 @@ impl InklingRuntime {
             dspark,
             dspark_drafts,
             draft_n_min: runtime.draft_n_min,
+            step_costs: vec![StepCosts::default(); widest],
+            step_drafting: 0.0,
             window_lens: Vec::with_capacity(widest),
             window_keep: Vec::with_capacity(widest),
             window_chosen: Vec::with_capacity(widest),
@@ -735,8 +850,23 @@ impl InklingRuntime {
         let Some(seq) = self.sequences.remove(&id) else {
             return false;
         };
-        seq.log_drafts(id);
+        self.log_drafts(id, &seq);
         true
+    }
+
+    /// What drafting did for a sequence as it leaves, and what blocks
+    /// cost a step of one sequence by then.
+    fn log_drafts(&self, id: RequestId, seq: &Sequence) {
+        seq.log_drafts(id);
+        if seq.drafted > 0
+            && let Some(costs) = self.step_costs.first().and_then(|c| c.learned)
+        {
+            tracing::debug!(
+                "a block of drafts costs {:.2} of a plain step and {:.2} a token",
+                costs.draft,
+                costs.row
+            );
+        }
     }
 
     /// Copy one row of logits to the host and let the sequence choose.
@@ -788,6 +918,9 @@ impl InklingRuntime {
     fn draft(&mut self) -> Result<bool, RuntimeError> {
         let widest = self.decode.len();
         let mut rows = self.stepping.len();
+        self.step_drafting = 0.0;
+        let step_costs = &mut self.step_costs[rows - 1];
+        let costs = step_costs.costs();
         for (_, seq) in &mut self.stepping {
             seq.draft.clear();
             let mut room = (seq.max_output - seq.emitted).saturating_sub(1) as usize;
@@ -803,7 +936,7 @@ impl InklingRuntime {
             {
                 let wanted = seq
                     .policy
-                    .choose(self.draft_n_min, self.dspark_drafts)
+                    .choose(self.draft_n_min, self.dspark_drafts, costs)
                     .min(room);
                 if wanted > 0 && wanted >= self.draft_n_min {
                     // The draft reads its tokens back, so this is the
@@ -818,7 +951,12 @@ impl InklingRuntime {
                         seq.state.position(),
                         &mut seq.draft,
                     )?;
-                    seq.draft_seconds += started.elapsed().as_secs_f64();
+                    let seconds = started.elapsed().as_secs_f64();
+                    seq.draft_seconds += seconds;
+                    self.step_drafting += seconds;
+                    step_costs
+                        .drafter
+                        .add(seq.draft.len() as f64, 1e3 * seconds);
                     tracing::trace!(
                         "draft after position {}: {:?}",
                         seq.state.position(),
@@ -994,9 +1132,35 @@ impl InklingRuntime {
                 maximum: self.decode.len(),
             });
         }
-        if self.draft()? {
-            return self.step_windows(generated, stopped, retained);
+        // The step's time but the drafter's, for the costs of the next
+        // blocks; a step that took a snapshot also copied it out, which is
+        // not what a block costs.
+        let started = std::time::Instant::now();
+        let snapshots = retained.len();
+        let rows = if self.draft()? {
+            self.step_windows(generated, stopped, retained)?;
+            self.window_lens.iter().sum()
+        } else {
+            self.step_plain(generated, stopped, retained)?;
+            width
+        };
+        if self.dspark.is_some() && retained.len() == snapshots {
+            let seconds = started.elapsed().as_secs_f64() - self.step_drafting;
+            self.step_costs[width - 1]
+                .model
+                .add((rows - width) as f64, 1e3 * seconds);
         }
+        Ok(())
+    }
+
+    /// [`Self::step_decodes`]' step when no sequence drafted: a row each.
+    fn step_plain(
+        &mut self,
+        generated: &mut SmallVec<[(RequestId, i32); 16]>,
+        stopped: &mut SmallVec<[RequestId; 3]>,
+        retained: &mut Retained,
+    ) -> Result<(), RuntimeError> {
+        let width = self.stepping.len();
         let decode = &mut self.decode[width - 1];
         {
             let mut states: SmallVec<[&mut InklingState; 8]> = self
@@ -1226,7 +1390,7 @@ impl InklingRuntime {
             .collect();
         for id in &completed {
             if let Some(seq) = self.sequences.remove(id) {
-                seq.log_drafts(*id);
+                self.log_drafts(*id, &seq);
             }
         }
         Ok(RuntimeStep {
@@ -1242,22 +1406,24 @@ impl InklingRuntime {
 
 #[cfg(test)]
 mod tests {
-    use super::DraftPolicy;
+    use super::{BlockCosts, DraftPolicy, Line, StepCosts};
+
+    const PRIOR: BlockCosts = BlockCosts::PRIOR;
 
     #[test]
     fn a_new_sequence_drafts_and_a_kept_record_asks_for_the_whole_block() {
         let mut policy = DraftPolicy::new();
-        let first = policy.choose(0, 7);
+        let first = policy.choose(0, 7, PRIOR);
         assert!(first >= 1, "the prior is worth a block");
         for _ in 0..40 {
-            let n = policy.choose(0, 7);
+            let n = policy.choose(0, 7, PRIOR);
             assert!(n >= 1);
             policy.observe(n, n);
         }
-        assert_eq!(policy.choose(0, 7), 7);
+        assert_eq!(policy.choose(0, 7, PRIOR), 7);
         // Never more than the drafter's block, and never fewer than asked.
-        assert_eq!(policy.choose(0, 3), 3);
-        assert_eq!(policy.choose(5, 7), 7);
+        assert_eq!(policy.choose(0, 3, PRIOR), 3);
+        assert_eq!(policy.choose(5, 7, PRIOR), 7);
     }
 
     #[test]
@@ -1265,7 +1431,7 @@ mod tests {
         let mut policy = DraftPolicy::new();
         let mut drafted = Vec::new();
         for _ in 0..64 {
-            let n = policy.choose(0, 7);
+            let n = policy.choose(0, 7, PRIOR);
             drafted.push(n);
             if n > 0 {
                 policy.observe(n, 0);
@@ -1282,12 +1448,12 @@ mod tests {
         assert!(tail.iter().all(|n| *n <= 1));
         // And a record that turns comes back.
         for _ in 0..200 {
-            let n = policy.choose(0, 7);
+            let n = policy.choose(0, 7, PRIOR);
             if n > 0 {
                 policy.observe(n, n);
             }
         }
-        assert_eq!(policy.choose(0, 7), 7);
+        assert_eq!(policy.choose(0, 7, PRIOR), 7);
     }
 
     #[test]
@@ -1296,7 +1462,7 @@ mod tests {
         let mut policy = DraftPolicy::new();
         let mut asked = Vec::new();
         for step in 0..300 {
-            let n = policy.choose(0, 7);
+            let n = policy.choose(0, 7, PRIOR);
             asked.push(n);
             if n > 0 {
                 let kept = if step % 10 == 0 { 0 } else { n.min(2) };
@@ -1309,7 +1475,7 @@ mod tests {
         assert!(tail.iter().all(|n| *n == 2 || *n == 5), "{tail:?}");
         assert!(tail.contains(&2) && tail.contains(&5));
         policy.run = 0;
-        assert_eq!(policy.choose(0, 7), 2);
+        assert_eq!(policy.choose(0, 7, PRIOR), 2);
     }
 
     #[test]
@@ -1319,15 +1485,15 @@ mod tests {
         for _ in 0..40 {
             policy.observe(1, 0);
         }
-        assert_eq!(policy.choose(0, 7), 0);
+        assert_eq!(policy.choose(0, 7, PRIOR), 0);
         // ...and a probe that was kept: three next, then seven.
         policy.observe(1, 1);
-        assert_eq!(policy.choose(0, 7), 3);
+        assert_eq!(policy.choose(0, 7, PRIOR), 3);
         policy.observe(3, 3);
-        assert_eq!(policy.choose(0, 7), 7);
+        assert_eq!(policy.choose(0, 7, PRIOR), 7);
         // A block cut short ends the run.
         policy.observe(7, 2);
-        assert!(policy.choose(0, 7) < 7);
+        assert!(policy.choose(0, 7, PRIOR) < 7);
     }
 
     #[test]
@@ -1336,14 +1502,14 @@ mod tests {
         // step, and six are worth less.
         let mut policy = DraftPolicy::new();
         for step in 0..200 {
-            let n = policy.choose(0, 7);
+            let n = policy.choose(0, 7, PRIOR);
             if n > 0 {
                 policy.observe(n, step % 2);
             }
         }
         // Nothing but the probes, and those honour the floor.
         let asked: Vec<usize> = (0..4 * DraftPolicy::PROBE_EVERY)
-            .map(|_| policy.choose(6, 7))
+            .map(|_| policy.choose(6, 7, PRIOR))
             .filter(|n| *n > 0)
             .collect();
         assert_eq!(asked, [6; 4]);
@@ -1358,5 +1524,63 @@ mod tests {
         assert!(policy.kept[2] < DraftPolicy::PRIOR);
         assert_eq!(policy.kept[3], DraftPolicy::PRIOR);
         assert_eq!(policy.kept[4], DraftPolicy::PRIOR);
+    }
+
+    #[test]
+    fn a_line_finds_its_slope_once_the_samples_spread() {
+        let mut line = Line::default();
+        // One x only: a mean, no slope.
+        for _ in 0..10 {
+            line.add(0.0, 20.0);
+        }
+        assert_eq!(line.mean(), Some(20.0));
+        assert!(line.fit().is_none());
+        // Steps of 0, 2 and 5 drafted rows at 20 ms and 1.5 a row.
+        for x in [0.0, 2.0, 5.0].iter().cycle().take(30) {
+            line.add(*x, 20.0 + 1.5 * x);
+        }
+        let (a, b) = line.fit().expect("spread");
+        assert!((a - 20.0).abs() < 1e-9 && (b - 1.5).abs() < 1e-9, "{a} {b}");
+        // And follows a step that grows: the old samples fade.
+        for x in [0.0, 2.0, 5.0].iter().cycle().take(600) {
+            line.add(*x, 30.0 + 1.5 * x);
+        }
+        let (a, _) = line.fit().unwrap();
+        assert!((a - 30.0).abs() < 0.01, "{a}");
+    }
+
+    #[test]
+    fn costs_are_the_prior_until_steps_tell_them_and_then_the_steps() {
+        let mut costs = StepCosts::default();
+        assert_eq!(costs.costs(), PRIOR);
+        // A 20 ms step, 1.6 ms a drafted row, a 3 ms pass and 0.4 a token.
+        for n in [0.0, 1.0, 3.0, 7.0].iter().cycle().take(40) {
+            costs.model.add(*n, 20.0 + 1.6 * n);
+            if *n > 0.0 {
+                costs.drafter.add(*n, 3.0 + 0.4 * n);
+            }
+        }
+        let learned = costs.costs();
+        assert!((learned.draft - 0.15).abs() < 1e-4, "{learned:?}");
+        assert!((learned.row - 0.10).abs() < 1e-4, "{learned:?}");
+        // Kept while the samples no longer tell the slope.
+        for _ in 0..400 {
+            costs.model.add(7.0, 31.2);
+        }
+        assert_eq!(costs.costs(), learned);
+    }
+
+    #[test]
+    fn cheaper_blocks_are_worth_drafting_where_the_prior_drafts_none() {
+        // Every draft kept half the time: at the prior's costs one draft
+        // is worth 1.5 tokens for 1.65 steps, and no block is worth a step.
+        let mut policy = DraftPolicy::new();
+        policy.kept = [0.5; DraftPolicy::LONGEST];
+        assert_eq!(policy.choose(0, 7, PRIOR), 0);
+        let cheap = BlockCosts {
+            draft: 0.15,
+            row: 0.15,
+        };
+        assert!(policy.choose(0, 7, cheap) >= 1);
     }
 }

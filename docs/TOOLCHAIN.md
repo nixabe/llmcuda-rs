@@ -246,7 +246,8 @@ Three mechanisms, each chosen so that CUDA's source is the source:
   CUDA hands to cuBLASLt). A set with no counterpart compiles to an `#error`
   that says so; a set here in part loads the entries it lacks as kernels
   whose launch fails by name (`dev::kernel`). A set whose CUDA source is
-  plain dialect — the DSpark glue — is compiled as the launcher carries it.
+  plain dialect — the DSpark glue, the Gated DeltaNet scan and chunked
+  form — is compiled as the launcher carries it.
 - **The engine and server are packages, not features.** Serving from another
   backend means linking another engine under the names the source imports,
   and a Cargo feature cannot rename a dependency. `llmcuda-engine-hip` and
@@ -437,10 +438,14 @@ Measured and not kept:
 - **The generic attention set's prefill half.** Only its one-row (decode)
   entry points exist, which is all the drafter calls. A prefill call fails
   naming the kernel.
-- **The Qwen architectures.** Gated DeltaNet, the MoE dispatch and the int8
-  GEMMs are not ported, and `Qwen3.6-35B-A3B` at the target file's
-  quantization is 29.6 GiB of weights against this card's 16.
-  `llmcuda-hip` refuses any model that is not `inkling2_loop` at preflight.
+- **The Qwen architectures.** The MoE dispatch and the int8 GEMMs are not
+  ported, and `Qwen3.6-35B-A3B` at the target file's quantization is 29.6
+  GiB of weights against this card's 16. `llmcuda-hip` refuses any model
+  that is not `inkling2_loop` at preflight. The Gated DeltaNet kernels
+  (`gdn`, `gdn_chunked`) and `qwen4exp`'s own operations (`qwen4`) are
+  here as kernel sets and pass their differential tests on the device
+  (`gdn_differential`, `gdn_chunked_differential`, `gdn_prelude_kernels`,
+  `qwen4_kernels_differential`); no forward runs them yet.
 - **Every bound has to be re-established.** The WHY and WHY NOT lists in
   [BENCHMARKS.md](BENCHMARKS.md) were measured on sm_75. Which of those
   entries carry over to `gfx1201` is unmeasured, except where "What bounds

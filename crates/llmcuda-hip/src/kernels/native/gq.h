@@ -655,6 +655,240 @@ extern "C" __global__ void gq_gdn_norm_gate(const float* __restrict__ out,
   gated[at] = x * scale * norm[j] * gq_sigmoid(z);
 }
 
+// The sum of `v` over a block of whole waves (at most 1,024 threads), on
+// every thread. `red` is 32 floats of shared scratch, free on entry.
+__device__ __forceinline__ float gq_block_sum(float v, float* red) {
+  const int j = threadIdx.x;
+  const float s = gq_wave_sum(v);
+  if ((j & 31) == 0) red[j >> 5] = s;
+  __syncthreads();
+  if (j < 32) {
+    float r = j < (int)(blockDim.x >> 5) ? red[j] : 0.0f;
+    r = gq_wave_sum(r);
+    if (j == 0) red[0] = r;
+  }
+  __syncthreads();
+  const float total = red[0];
+  __syncthreads();
+  return total;
+}
+
+// Store a normalized indexer row: thread `j` holds `y`, element `j`; the
+// first `2 * half` are rotated to `position` as the reference's
+// index_rotate rotates them (the angle in f64), the rest stored as they are.
+// `vals` is `blockDim.x` floats of shared scratch.
+__device__ __forceinline__ void gq_index_store(float* v, float y, float* vals, int half,
+                                               double position, float theta) {
+  const int j = threadIdx.x;
+  vals[j] = y;
+  __syncthreads();
+  if (j < half) {
+    const double freq = pow((double)theta, -2.0 * (double)j / (double)(2 * half));
+    const double angle = position * freq;
+    const float sin_a = (float)sin(angle);
+    const float cos_a = (float)cos(angle);
+    const float x0 = vals[j];
+    const float x1 = vals[j + half];
+    v[j] = x0 * cos_a - x1 * sin_a;
+    v[j + half] = x0 * sin_a + x1 * cos_a;
+  } else if (j >= 2 * half) {
+    v[j] = y;
+  }
+  __syncthreads();
+}
+
+// The indexer's queries, `[positions][heads][d]`, RMS-normalized and rotated
+// to their positions in place: qwen4.h's q4_index_query with a thread per
+// element rather than one per row. grid: (positions, heads). block: `d`.
+extern "C" __global__ void gq_index_query(float* __restrict__ q, const float* __restrict__ weight,
+                                          const int* __restrict__ first_position, int d,
+                                          float eps, int rotated, float theta) {
+  __shared__ float red[32];
+  __shared__ float vals[1024];
+  const int row = blockIdx.x, j = threadIdx.x;
+  float* v = q + ((long long)row * gridDim.y + blockIdx.y) * d;
+  const float x = v[j];
+  const float total = gq_block_sum(x * x, red);
+  const float scale = 1.0f / sqrtf(total / (float)d + eps);
+  gq_index_store(v, x * scale * weight[j], vals, rotated / 2,
+                 (double)(*first_position + row), theta);
+}
+
+// The indexer's block keys for the blocks a pass of `t` positions completes,
+// and the carry for the one it leaves open: qwen4.h's q4_index_pool with a
+// thread per element, the blocks in turn. The carry is read and written by
+// the thread of its element only. grid: 1. block: `d`.
+extern "C" __global__ void gq_index_pool(const float* __restrict__ raw, float* __restrict__ partial,
+                                         float* __restrict__ pooled,
+                                         const float* __restrict__ weight,
+                                         const int* __restrict__ first_position, int t, int d,
+                                         int block, float eps, int rotated, float theta) {
+  __shared__ float red[32];
+  __shared__ float vals[1024];
+  const int j = threadIdx.x;
+  const int p0 = *first_position;
+  const int first_block = p0 / block;
+  const int complete = (p0 + t) / block - first_block;
+  const float carry = partial[j];
+  for (int i = 0; i < complete; ++i) {
+    const int b = first_block + i;
+    // Members before the pass are in the carry, and only the first block
+    // has any.
+    float sum = i == 0 ? carry : 0.0f;
+    for (int m = 0; m < block; ++m) {
+      const int row = b * block + m - p0;
+      if (row >= 0) sum += raw[(long long)row * d + j];
+    }
+    const float key = sum / (float)block;
+    const float total = gq_block_sum(key * key, red);
+    const float scale = 1.0f / sqrtf(total / (float)d + eps);
+    gq_index_store(pooled + (long long)b * d, key * scale * weight[j], vals, rotated / 2,
+                   (double)(b * block), theta);
+  }
+  const int open = (first_block + complete) * block;
+  float sum = complete == 0 ? carry : 0.0f;
+  for (int row = open > p0 ? open - p0 : 0; row < t; ++row) sum += raw[(long long)row * d + j];
+  partial[j] = sum;
+}
+
+// The exclusive prefix of `v` over a block's threads in order, and its total
+// in `*total`. `sh` is 32 words of shared scratch, free on entry and on
+// return.
+__device__ __forceinline__ unsigned gq_block_scan(unsigned v, unsigned* sh, unsigned* total) {
+  const int j = threadIdx.x, lane = j & 31, w = j >> 5, nw = (int)(blockDim.x >> 5);
+  unsigned inc = v;
+  for (int o = 1; o < 32; o <<= 1) {
+    const unsigned n = __shfl_up_sync(0xffffffffu, inc, o);
+    if (lane >= o) inc += n;
+  }
+  if (lane == 31) sh[w] = inc;
+  __syncthreads();
+  unsigned before = 0u, all = 0u;
+  for (int c = 0; c < nw; ++c) {
+    const unsigned x = sh[c];
+    if (c < w) before += x;
+    all += x;
+  }
+  __syncthreads();
+  *total = all;
+  return before + inc - v;
+}
+
+// The widest indexer head a lane's registers take.
+#define GQ_INDEX_MAX_DIM 256
+
+// The indexer's block scores, `scores[r][b]` for every complete block `b`
+// visible to the query of row `r`: over the heads, the positive part of the
+// head's dot with the block key, scaled by `1 / sqrt(d)` — what qwen4.h's
+// q4_index_select scores, summed in the same head order. A wave a block,
+// eight a workgroup; rows that keep every visible block are not scored.
+// grid: (ceil(blocks / 8), queries). block: 256 threads.
+extern "C" __global__ void gq_index_score(const float* __restrict__ queries,
+                                          const float* __restrict__ pooled,
+                                          float* __restrict__ scores_,
+                                          const int* __restrict__ first_position, int heads,
+                                          int d, int block, int keep, int stride) {
+  const long long row = blockIdx.y;
+  const int visible = (*first_position + (int)row + 1) / block;
+  const int lane = threadIdx.x & 31;
+  const int b = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+  if (visible <= keep || b >= visible) return;
+  const float* q = queries + row * (long long)heads * d;
+  const float* key = pooled + (long long)b * d;
+  float kv[GQ_INDEX_MAX_DIM / 32];
+#pragma unroll
+  for (int e = 0; e < GQ_INDEX_MAX_DIM / 32; ++e) {
+    const int j = lane + 32 * e;
+    kv[e] = j < d ? key[j] : 0.0f;
+  }
+  const float scale = 1.0f / sqrtf((float)d);
+  float score = 0.0f;
+  for (int h = 0; h < heads; ++h) {
+    float part = 0.0f;
+#pragma unroll
+    for (int e = 0; e < GQ_INDEX_MAX_DIM / 32; ++e) {
+      const int j = lane + 32 * e;
+      if (j < d) part += q[(long long)h * d + j] * kv[e];
+    }
+    const float dot = gq_wave_sum(part);
+    if (dot > 0.0f) score += dot * scale;
+  }
+  if (lane == 0) scores_[row * (long long)stride + b] = score;
+}
+
+// Most scores the selection holds in shared memory; a row seeing more
+// blocks reads its scores from global memory instead.
+#define GQ_INDEX_SHARED_SCORES 8192
+
+// The blocks one indexer query reads, from gq_index_score's scores, as
+// qwen4.h's q4_index_select chooses them: the `keep` best-scoring complete
+// blocks visible to it, ascending, ties to the earlier block, the threshold
+// found by bisecting the score's bits. The bisection's counts and the output
+// offsets are block-wide sums and scans rather than one thread's loops.
+// grid: (queries,). block: 256 threads.
+extern "C" __global__ void gq_index_pick(const float* __restrict__ scores_,
+                                         int* __restrict__ out_,
+                                         const int* __restrict__ first_position, int block,
+                                         int keep, int stride) {
+  __shared__ unsigned sh[32];
+  __shared__ unsigned bits[GQ_INDEX_SHARED_SCORES];
+  const long long row = blockIdx.x;
+  const int tid = threadIdx.x, threads = blockDim.x;
+  const int visible = (*first_position + (int)row + 1) / block;
+  int* out = out_ + row * (long long)keep;
+  if (visible <= keep) {
+    for (int b = tid; b < visible; b += threads) out[b] = b;
+    return;
+  }
+  const float* scores = scores_ + row * (long long)stride;
+  const bool cached = visible <= GQ_INDEX_SHARED_SCORES;
+  if (cached) {
+    for (int b = tid; b < visible; b += threads) bits[b] = __float_as_uint(scores[b]);
+    __syncthreads();
+  }
+#define GQ_SCORE_BITS(b) (cached ? bits[b] : __float_as_uint(scores[b]))
+  // Contiguous chunks, so that each thread's selected blocks are a run of
+  // the ascending output.
+  const int chunk = (visible + threads - 1) / threads;
+  const int lo = tid * chunk;
+  const int hi = lo + chunk < visible ? lo + chunk : visible;
+  unsigned threshold = 0u;
+  for (int bit = 31; bit >= 0; --bit) {
+    const unsigned candidate = threshold | (1u << bit);
+    unsigned n = 0u;
+    for (int b = lo; b < hi; ++b) n += GQ_SCORE_BITS(b) >= candidate ? 1u : 0u;
+    unsigned total;
+    gq_block_scan(n, sh, &total);
+    if (total >= (unsigned)keep) threshold = candidate;
+  }
+  // Everything above the threshold is kept, and the earliest of those at it
+  // until `keep` are.
+  unsigned above = 0u, at = 0u;
+  for (int b = lo; b < hi; ++b) {
+    const unsigned key = GQ_SCORE_BITS(b);
+    if (key > threshold) {
+      above += 1u;
+    } else if (key == threshold) {
+      at += 1u;
+    }
+  }
+  unsigned all_above, all_at, all_kept;
+  gq_block_scan(above, sh, &all_above);
+  unsigned before = gq_block_scan(at, sh, &all_at);
+  const unsigned ties = (unsigned)keep - all_above;
+  const unsigned taken = min(before + at, ties) - min(before, ties);
+  unsigned offset = gq_block_scan(above + taken, sh, &all_kept);
+  for (int b = lo; b < hi; ++b) {
+    const unsigned key = GQ_SCORE_BITS(b);
+    if (key > threshold || (key == threshold && before < ties)) {
+      out[offset] = b;
+      offset += 1u;
+    }
+    if (key == threshold) before += 1u;
+  }
+#undef GQ_SCORE_BITS
+}
+
 // `out[i] = silu(gate[i]) * up[i]`, `n` values.
 extern "C" __global__ void gq_swiglu(const float* __restrict__ gate, const float* __restrict__ up,
                                      float* __restrict__ out, long long n) {

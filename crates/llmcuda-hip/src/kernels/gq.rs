@@ -18,6 +18,7 @@ use std::sync::Arc;
 use llmcuda_backend::{Backend, DeviceAddress, KernelLaunch, LaunchDims, PushArg};
 
 use crate::dev::{Cuda, CudaContext, CudaFunction, CudaStream, DriverError};
+use crate::kernels::qwen4::Indexer;
 
 /// Values a q8_1 activation block quantizes.
 pub const Q8_1_BLOCK: usize = 32;
@@ -215,6 +216,10 @@ pub struct GqKernels {
     gdn_gates: CudaFunction,
     gdn_norm_gate: CudaFunction,
     swiglu: CudaFunction,
+    index_query: CudaFunction,
+    index_pool: CudaFunction,
+    index_score: CudaFunction,
+    index_pick: CudaFunction,
     dense: HashMap<(u32, usize), CudaFunction>,
     gate_up: HashMap<(u32, usize), CudaFunction>,
     down: HashMap<(u32, usize), CudaFunction>,
@@ -276,6 +281,10 @@ impl GqKernels {
             gdn_gates: k("gq_gdn_gates")?,
             gdn_norm_gate: k("gq_gdn_norm_gate")?,
             swiglu: k("gq_swiglu")?,
+            index_query: k("gq_index_query")?,
+            index_pool: k("gq_index_pool")?,
+            index_score: k("gq_index_score")?,
+            index_pick: k("gq_index_pick")?,
             dense: HashMap::new(),
             gate_up: HashMap::new(),
             down: HashMap::new(),
@@ -1154,4 +1163,180 @@ impl GqKernels {
         unsafe { l.launch(grid(n.div_ceil(256), 1, 1, 256, 0)) }?;
         Ok(())
     }
+
+    /// Normalize and rotate a pass's indexer queries in place, as
+    /// [`Qwen4Kernels::index_query`](crate::kernels::qwen4::Qwen4Kernels::index_query)
+    /// does, a thread an element: `q` is `[positions][heads][ix.dim]`, row `r`
+    /// at position `first_position[0] + r`.
+    ///
+    /// # Safety
+    /// `q` covers `positions * ix.heads * ix.dim` floats, `weight` `ix.dim`,
+    /// `first_position` one `i32`.
+    pub unsafe fn index_query(
+        &self,
+        stream: &Arc<CudaStream>,
+        ix: &Indexer,
+        q: DeviceAddress,
+        weight: DeviceAddress,
+        first_position: DeviceAddress,
+        positions: usize,
+    ) -> Result<(), GqError> {
+        check_indexer(ix)?;
+        if positions == 0 {
+            return Ok(());
+        }
+        let (d, rotated) = (ix.dim as i32, ix.rope_dim as i32);
+        let mut l = Cuda::launch(stream, &self.index_query);
+        l.arg(&q)
+            .arg(&weight)
+            .arg(&first_position)
+            .arg(&d)
+            .arg(&ix.eps)
+            .arg(&rotated)
+            .arg(&ix.theta);
+        // SAFETY: seven arguments in the kernel's order; a block a row.
+        unsafe { l.launch(grid(positions, ix.heads, 1, ix.dim, 0)) }?;
+        Ok(())
+    }
+
+    /// Fold a pass's raw indexer keys into the sequence's block keys, as
+    /// [`Qwen4Kernels::index_pool`](crate::kernels::qwen4::Qwen4Kernels::index_pool)
+    /// does, a thread an element: `raw` is the pass's `[positions][ix.dim]`
+    /// from `first_position[0]` on, `pooled` receives the key of every block
+    /// the pass completes, `partial` carries the open block's sum.
+    ///
+    /// # Safety
+    /// `raw` covers `positions * ix.dim` floats, `partial` and `weight`
+    /// `ix.dim`, `pooled` every block the pass completes, `first_position`
+    /// one `i32`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn index_pool(
+        &self,
+        stream: &Arc<CudaStream>,
+        ix: &Indexer,
+        raw: DeviceAddress,
+        partial: DeviceAddress,
+        pooled: DeviceAddress,
+        weight: DeviceAddress,
+        first_position: DeviceAddress,
+        positions: usize,
+    ) -> Result<(), GqError> {
+        check_indexer(ix)?;
+        if positions == 0 {
+            return Ok(());
+        }
+        let (t, d, block, rotated) = (
+            positions as i32,
+            ix.dim as i32,
+            ix.block as i32,
+            ix.rope_dim as i32,
+        );
+        let mut l = Cuda::launch(stream, &self.index_pool);
+        l.arg(&raw)
+            .arg(&partial)
+            .arg(&pooled)
+            .arg(&weight)
+            .arg(&first_position)
+            .arg(&t)
+            .arg(&d)
+            .arg(&block)
+            .arg(&ix.eps)
+            .arg(&rotated)
+            .arg(&ix.theta);
+        // SAFETY: eleven arguments in the kernel's order; one block.
+        unsafe { l.launch(grid(1, 1, 1, ix.dim, 0)) }?;
+        Ok(())
+    }
+
+    /// Choose the blocks each query of a pass reads, as
+    /// [`Qwen4Kernels::index_select`](crate::kernels::qwen4::Qwen4Kernels::index_select)
+    /// chooses them: `out` is `[positions][ix.keep]`, row `r` the ascending
+    /// block indices for the query at `first_position[0] + r`.
+    ///
+    /// # Safety
+    /// `queries` covers `positions * ix.heads * ix.dim` floats, `pooled`
+    /// every block the pass's last query sees, `scores` `positions` rows of
+    /// `stride` (at least those blocks), `out` `positions * ix.keep` `i32`s,
+    /// `first_position` one `i32`, the same position as `host_position`,
+    /// which sizes the scoring launch.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn index_select(
+        &self,
+        stream: &Arc<CudaStream>,
+        ix: &Indexer,
+        queries: DeviceAddress,
+        pooled: DeviceAddress,
+        scores: DeviceAddress,
+        out: DeviceAddress,
+        first_position: DeviceAddress,
+        host_position: usize,
+        positions: usize,
+        stride: usize,
+    ) -> Result<(), GqError> {
+        check_indexer(ix)?;
+        if ix.dim > INDEX_MAX_DIM {
+            return Err(GqError::Shape(format!(
+                "an indexer head of {} (at most {INDEX_MAX_DIM})",
+                ix.dim
+            )));
+        }
+        if positions == 0 {
+            return Ok(());
+        }
+        // Every block the pass's last query sees; an earlier row past its
+        // own visible blocks returns at once.
+        let blocks = (host_position + positions) / ix.block;
+        if blocks > stride {
+            return Err(GqError::Shape(format!(
+                "indexer scores of {stride} a row, the pass sees {blocks} blocks"
+            )));
+        }
+        let blocks = blocks.max(1);
+        let (heads, d, block, keep, stride) = (
+            ix.heads as i32,
+            ix.dim as i32,
+            ix.block as i32,
+            ix.keep as i32,
+            stride as i32,
+        );
+        let mut l = Cuda::launch(stream, &self.index_score);
+        l.arg(&queries)
+            .arg(&pooled)
+            .arg(&scores)
+            .arg(&first_position)
+            .arg(&heads)
+            .arg(&d)
+            .arg(&block)
+            .arg(&keep)
+            .arg(&stride);
+        // SAFETY: nine arguments in the kernel's order; a wave a block.
+        unsafe { l.launch(grid(blocks.div_ceil(8), positions, 1, 256, 0)) }?;
+        let mut l = Cuda::launch(stream, &self.index_pick);
+        l.arg(&scores)
+            .arg(&out)
+            .arg(&first_position)
+            .arg(&block)
+            .arg(&keep)
+            .arg(&stride);
+        // SAFETY: six arguments in the kernel's order; a block a query.
+        unsafe { l.launch(grid(positions, 1, 1, 256, 0)) }?;
+        Ok(())
+    }
+}
+
+/// `GQ_INDEX_MAX_DIM` of `gq.h`.
+const INDEX_MAX_DIM: usize = 256;
+
+/// The indexer shapes the thread-an-element kernels take: a head of whole
+/// waves, at most a block, and a rotated width that is even and within it.
+fn check_indexer(ix: &Indexer) -> Result<(), GqError> {
+    if ix.dim == 0 || !ix.dim.is_multiple_of(32) || ix.dim > 1024 {
+        return Err(GqError::Shape(
+            "an indexer head of 32 to 1,024, by 32".into(),
+        ));
+    }
+    if !ix.rope_dim.is_multiple_of(2) || ix.rope_dim > ix.dim || ix.block == 0 {
+        return Err(GqError::Shape("an indexer's rotated width or block".into()));
+    }
+    Ok(())
 }

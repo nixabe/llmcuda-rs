@@ -1045,3 +1045,204 @@ fn a_routed_mixture_on_the_wave_matrix_matches_the_reference() {
         );
     }
 }
+
+/// The thread-an-element indexer kernels against the ported per-row ones
+/// (which the engine's CUDA differential holds to the reference), a sequence
+/// fed in uneven pieces: inside a block, shorter than one, completing many,
+/// and single positions as decode feeds them.
+#[test]
+fn the_indexer_keys_and_queries_match_the_per_row_kernels() {
+    use llmcuda_hip::kernels::qwen4::Indexer;
+    if !llmcuda_hip::device::driver_available() {
+        println!("SKIPPED: no HIP runtime present");
+        return;
+    }
+    let ix = Indexer {
+        heads: 4,
+        dim: 128,
+        block: 16,
+        keep: 4,
+        rope_dim: 64,
+        theta: 1e7,
+        eps: 1e-6,
+    };
+    // The long piece takes the selection past 256 visible blocks, so that a
+    // thread of its kernel owns several.
+    indexer_case(ix, &[5, 40, 3, 1, 1, 1, 70, 1, 1, 4300, 1, 1]);
+    // qwen4exp's own geometry, blocks of 4 and 512 kept, deep enough that
+    // the last steps see more blocks than the selection holds in shared
+    // memory (8,192). Pieces of 4,000 keep the per-row pooling kernel within
+    // its block.
+    let mut pieces = vec![700usize, 1, 3];
+    pieces.extend([4000; 9]);
+    pieces.extend([1, 1]);
+    indexer_case(
+        Indexer {
+            block: 4,
+            keep: 512,
+            ..ix
+        },
+        &pieces,
+    );
+}
+
+/// One sequence through both indexer sets in `pieces`; the selection is
+/// compared for pieces of up to 64 positions and those that end inside the
+/// first blocks, the scores' scratch being a piece's positions by every
+/// block.
+fn indexer_case(ix: llmcuda_hip::kernels::qwen4::Indexer, pieces: &[usize]) {
+    use llmcuda_hip::kernels::qwen4::Qwen4Kernels;
+    let ctx = Hip::open(0).expect("device 0");
+    let stream = Hip::default_stream(&ctx);
+    let gq = GqKernels::new(&ctx, &[], &[]).expect("compiles");
+    let q4 = Qwen4Kernels::new(&ctx).expect("compiles");
+    let total: usize = pieces.iter().sum();
+    let mut rng = Rng(41);
+    let mut fill = |n: usize| -> Vec<f32> { (0..n).map(|_| rng.uniform()).collect() };
+    let mut raw = fill(total * ix.dim);
+    // Blocks 3 and 5 identical, and 9 and 10: their keys tie wherever both
+    // are visible, and the selection must break the tie the same way.
+    for (from, to) in [(3usize, 5usize), (9, 10)] {
+        let (b, n) = (ix.block * ix.dim, ix.block * ix.dim);
+        let src = raw[from * b..][..n].to_vec();
+        raw[to * b..][..n].copy_from_slice(&src);
+    }
+    let queries = fill(total * ix.heads * ix.dim);
+    let k_norm: Vec<f32> = fill(ix.dim).iter().map(|v| 1.0 + 0.5 * v).collect();
+    let q_norm: Vec<f32> = fill(ix.dim).iter().map(|v| 1.0 + 0.5 * v).collect();
+    let blocks = total / ix.block;
+    let d_k_norm = Hip::upload(&stream, &k_norm).unwrap();
+    let d_q_norm = Hip::upload(&stream, &q_norm).unwrap();
+    let mut partial = [
+        Hip::alloc_zeros::<f32>(&stream, ix.dim).unwrap(),
+        Hip::alloc_zeros::<f32>(&stream, ix.dim).unwrap(),
+    ];
+    let mut pooled = [
+        Hip::alloc_zeros::<f32>(&stream, blocks * ix.dim).unwrap(),
+        Hip::alloc_zeros::<f32>(&stream, blocks * ix.dim).unwrap(),
+    ];
+    let width = ix.heads * ix.dim;
+    let mut at = 0;
+    for &t in pieces {
+        let position = Hip::upload(&stream, &[at as i32]).unwrap();
+        let d_raw = Hip::upload(&stream, &raw[at * ix.dim..][..t * ix.dim]).unwrap();
+        let rows = &queries[at * width..][..t * width];
+        let mut want_q = Hip::upload(&stream, rows).unwrap();
+        let got_q = Hip::upload(&stream, rows).unwrap();
+        q4.index_pool(
+            &stream,
+            ix,
+            &d_raw,
+            &mut partial[0],
+            &mut pooled[0],
+            &d_k_norm,
+            &position,
+            at,
+            t,
+        )
+        .unwrap();
+        q4.index_query(&stream, ix, &mut want_q, &d_q_norm, &position, t)
+            .unwrap();
+        // SAFETY: every buffer is sized above for the whole sequence or
+        // this piece, the position one `i32`.
+        unsafe {
+            gq.index_pool(
+                &stream,
+                &ix,
+                d_raw.addr(&stream),
+                partial[1].addr(&stream),
+                pooled[1].addr(&stream),
+                d_k_norm.addr(&stream),
+                position.addr(&stream),
+                t,
+            )
+            .unwrap();
+            gq.index_query(
+                &stream,
+                &ix,
+                got_q.addr(&stream),
+                d_q_norm.addr(&stream),
+                position.addr(&stream),
+                t,
+            )
+            .unwrap();
+        }
+        let what = format!("indexer queries at {at}..{}", at + t);
+        compare(
+            &what,
+            &Hip::download(&stream, &got_q).unwrap(),
+            &Hip::download(&stream, &want_q).unwrap(),
+        );
+        if t > 64 && at + t > 64 * ix.block {
+            at += t;
+            continue;
+        }
+        // Both selections from the same queries and keys, the per-row
+        // kernels' own.
+        let mut scores = Hip::alloc_zeros::<f32>(&stream, t * blocks).unwrap();
+        let mut want_out = Hip::upload(&stream, &vec![-1i32; t * ix.keep]).unwrap();
+        let got_out = Hip::upload(&stream, &vec![-1i32; t * ix.keep]).unwrap();
+        q4.index_select(
+            &stream,
+            ix,
+            &want_q,
+            &pooled[0],
+            &mut scores,
+            &mut want_out,
+            &position,
+            at,
+            t,
+            blocks,
+        )
+        .unwrap();
+        // SAFETY: as above; the scores are `t` rows of every block.
+        unsafe {
+            gq.index_select(
+                &stream,
+                &ix,
+                want_q.addr(&stream),
+                pooled[0].addr(&stream),
+                scores.addr(&stream),
+                got_out.addr(&stream),
+                position.addr(&stream),
+                at,
+                t,
+                blocks,
+            )
+            .unwrap();
+        }
+        let (got_out, want_out) = (
+            Hip::download(&stream, &got_out).unwrap(),
+            Hip::download(&stream, &want_out).unwrap(),
+        );
+        let mut differ = 0;
+        for r in 0..t {
+            let n = ix.blocks_read(at + r);
+            if got_out[r * ix.keep..][..n] != want_out[r * ix.keep..][..n] {
+                differ += 1;
+            }
+        }
+        println!(
+            "indexer selection at {at}..{}: {differ} of {t} rows differ",
+            at + t
+        );
+        assert_eq!(differ, 0, "indexer selection at {at}..{}", at + t);
+        at += t;
+    }
+    for (what, got, want) in [
+        ("indexer block keys", &pooled[1], &pooled[0]),
+        ("indexer carry", &partial[1], &partial[0]),
+    ] {
+        let (got, want) = (
+            Hip::download(&stream, got).unwrap(),
+            Hip::download(&stream, want).unwrap(),
+        );
+        let max = got
+            .iter()
+            .zip(&want)
+            .map(|(g, w)| (g - w).abs())
+            .fold(0f32, f32::max);
+        compare(what, &got, &want);
+        assert!(max < 1e-4, "{what}: max-abs {max}");
+    }
+}

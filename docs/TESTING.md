@@ -479,7 +479,7 @@ embedding and sparse attention, so those have their own gates.
 | `llmcuda-engine/tests/qwen4_kernels_differential.rs` | The stream mixer and combine, the sigmoid-gated tail, the n-gram gather (exact), gate and convolution across uneven pieces; the indexer's block keys (exact), its selection across uneven pieces and under ties, and the cache gather | a device |
 | `llmcuda-engine/tests/moe_quant_formats_differential.rs` | IQ4_XS expert stacks, and every community format at two to four tokens through the entry the forward uses | a device |
 | `llmcuda-engine/tests/qwen4_forward.rs` | The device forward against the reference at every named intermediate of every layer, and against llama.cpp at the logits; the prompt one position at a time and in two pieces; then all of it again with the indexer narrowed to two blocks, so a 19-token prompt reads sparsely | a device, the model and its capture |
-| `llmcuda-engine/tests/qwen4_long.rs` | A 2,994-token prompt, 943 of whose positions choose their blocks, against llama.cpp's logits and per-position hidden states, in two cuts. Its ignored test is a diagnostic that compares two cuts of a prefix tap by tap | a device, the model and a long capture |
+| `llmcuda-engine/tests/qwen4_long.rs` | A 2,994-token prompt, 943 of whose positions choose their blocks, against llama.cpp's logits and per-position hidden states, in two cuts. Ignored, for the two hours of CPU its reference takes the first time (kept beside the capture after): the device with int8 projections off against the CPU reference at every position — tight before the first near-tie in expert routing, as close over the sparse positions as over the dense ones, and at the logits. Two more ignored tests are diagnostics: two cuts of a prefix tap by tap, and where the device first leaves the reference with the router's margin there | a device, the model and a long capture |
 | `llmcuda-engine/tests/qwen4_serve.rs` | Requests through `Engine`: prefill, first token, shared decode steps, completion, and the same tokens alone as in company; `LLMCUDA_QWEN4_ENGRAM=host` runs it with the table in host memory | a device, the model and its capture |
 | `llmcuda-server` `qwen4_tokenizer_matches_llama_cpp` | The `qwen4` pre-tokenizer against `llama-tokenize` ids | the model |
 
@@ -490,12 +490,14 @@ embedding and sparse attention, so those have their own gates.
 (`59b716523` or later); the long one needs only `h_nextn` and a prompt of
 more than 2,051 tokens. `LLMCUDA_CAPTURE_NGL=0` captures on the CPU backend.
 
-Two things these gates do not say. llama.cpp quantizes activations to int8 in
-its quantized matmuls, so agreement with it is a cosine near 0.998 on a short
-prompt and 0.99 on a long one, never tight; the tight comparison is device
-against reference. And the reference has only been run on short prompts: at
-depth the device is held to llama.cpp directly, and to the reference only
-through the narrowed-indexer run.
+What these gates do not say: llama.cpp quantizes activations to int8 in its
+quantized matmuls, so agreement with it is a cosine near 0.998 on a short
+prompt and 0.99 on a long one, never tight. The tight comparison is device
+against reference, and at depth that is tight only until an expert is chosen
+on a near-tie — on the long capture, after 34 positions — and near 0.998
+from there, the same over sparse positions as dense. The reference against
+llama.cpp at that depth is 0.990 at the logits, so most of the device's
+distance from llama.cpp there is llama.cpp's.
 
 ## Serving acceptance status
 

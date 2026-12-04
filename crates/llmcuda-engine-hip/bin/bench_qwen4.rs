@@ -1,0 +1,147 @@
+//! `qwen4exp` on the HIP backend: prefill and decode throughput, and device
+//! time by stage.
+//!
+//! ```text
+//! bench_qwen4 <first shard> [--depth N] [--pass N] [--steps N] [--engram host|mapped]
+//! ```
+//!
+//! Prefills `depth` positions in passes of `pass` (default 4096 in 512),
+//! then decodes `steps` single positions (default 64) after them. Token ids
+//! are arbitrary but fixed. Times are HIP events around every stage of every
+//! pass (`Profile`), so the stage split and the totals are device time; the
+//! decode figure is device time a step too, with no sampling or host round
+//! trip. Pin the device with `HIP_VISIBLE_DEVICES`.
+
+extern crate llmcuda_cuda as cudarc;
+
+use std::sync::Arc;
+
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Hip;
+use llmcuda_engine_hip::qwen4::{EngramPlacement, Profile, Qwen4Model, Qwen4Pass};
+use llmcuda_gguf::GgufFile;
+use tracing::info;
+
+fn flag(args: &[String], name: &str) -> Option<String> {
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1).cloned())
+}
+
+fn main() {
+    let args = llmcuda_log::init_from_args();
+    let Some(path) = args.first().filter(|a| !a.starts_with("--")) else {
+        tracing::error!("usage: bench_qwen4 <first shard> [--depth N] [--pass N] [--steps N]");
+        std::process::exit(2);
+    };
+    let num = |name: &str, default: usize| {
+        flag(&args, name).map_or(default, |v| v.parse().expect("a number"))
+    };
+    let (depth, pass, steps) = (num("--depth", 4096), num("--pass", 512), num("--steps", 64));
+    let placement = match flag(&args, "--engram").as_deref() {
+        Some("host") => EngramPlacement::Host,
+        None | Some("mapped") => EngramPlacement::Mapped,
+        Some(other) => panic!("--engram {other}: host or mapped"),
+    };
+    assert!(
+        pass > 0 && depth.is_multiple_of(pass),
+        "--depth must be whole passes"
+    );
+
+    let file = Arc::new(GgufFile::open(path).expect("the model parses"));
+    let ctx = Hip::open(0).expect("device 0");
+    let stream = Hip::default_stream(&ctx);
+    let started = std::time::Instant::now();
+    let model = Qwen4Model::load(&ctx, &stream, &file, placement).expect("the model loads");
+    info!("loaded in {:.1} s", started.elapsed().as_secs_f32());
+
+    let vocab = model.config().vocab_size;
+    let token = |i: usize| ((i as u64 * 7919 + 13) % u64::from(vocab.min(150_000))) as u32;
+    let mut prefill = Qwen4Pass::new(&ctx, &stream, &model, pass).expect("a pass");
+    let mut step = Qwen4Pass::new(&ctx, &stream, &model, 1).expect("a step");
+    let max_seq = depth + steps;
+    prefill
+        .reserve(&stream, &model, max_seq)
+        .expect("indexer scratch");
+    step.reserve(&stream, &model, max_seq)
+        .expect("indexer scratch");
+    let mut profile = Profile::new(&ctx, 400).expect("events");
+
+    // One pass first, unmeasured: the kernels compile and load on first use.
+    {
+        let mut warm = prefill
+            .new_state(&stream, &model, max_seq)
+            .expect("a sequence");
+        let ids: Vec<u32> = (0..pass).map(token).collect();
+        prefill
+            .run(&stream, &model, &mut warm, &ids)
+            .expect("the pass runs");
+        step.run(&stream, &model, &mut warm, &[token(pass)])
+            .expect("the step runs");
+        Hip::synchronize(&stream).expect("the device finishes");
+    }
+
+    let mut state = prefill
+        .new_state(&stream, &model, max_seq)
+        .expect("a sequence");
+    let mut sum: Vec<(&'static str, f32)> = Vec::new();
+    let add = |profile: &Profile, sum: &mut Vec<(&'static str, f32)>| {
+        for (label, ms) in profile.totals().expect("the events complete") {
+            match sum.iter_mut().find(|(l, _)| *l == label) {
+                Some(entry) => entry.1 += ms,
+                None => sum.push((label, ms)),
+            }
+        }
+    };
+    for p in 0..depth / pass {
+        let ids: Vec<u32> = (p * pass..(p + 1) * pass).map(token).collect();
+        profile.clear();
+        prefill
+            .run_profiled(&stream, &model, &mut state, &ids, Some(&mut profile))
+            .expect("the pass runs");
+        let totals = profile.totals().expect("the events complete");
+        let ms: f32 = totals.iter().map(|(_, ms)| ms).sum();
+        info!(
+            "pass {p:>3} (positions {:>6}..{:>6}): {ms:8.1} ms, {:7.1} positions/s",
+            p * pass,
+            (p + 1) * pass,
+            pass as f32 * 1000.0 / ms
+        );
+        add(&profile, &mut sum);
+    }
+    let all: f32 = sum.iter().map(|(_, ms)| ms).sum();
+    info!(
+        "prefill {depth} positions in passes of {pass}: {all:.1} ms device time, {:.1} positions/s",
+        depth as f32 * 1000.0 / all
+    );
+    for (label, ms) in &sum {
+        info!("  {label:<12} {ms:>9.2} ms  {:>5.1}%", 100.0 * ms / all);
+    }
+
+    let mut sum = Vec::new();
+    for i in 0..steps {
+        profile.clear();
+        step.run_profiled(
+            &stream,
+            &model,
+            &mut state,
+            &[token(depth + i)],
+            Some(&mut profile),
+        )
+        .expect("the step runs");
+        add(&profile, &mut sum);
+    }
+    let all: f32 = sum.iter().map(|(_, ms)| ms).sum();
+    info!(
+        "decode {steps} steps after {depth}: {:.3} ms a step device time, {:.1} tokens/s",
+        all / steps as f32,
+        steps as f32 * 1000.0 / all
+    );
+    for (label, ms) in &sum {
+        info!(
+            "  {label:<12} {:>9.3} ms a step  {:>5.1}%",
+            ms / steps as f32,
+            100.0 * ms / all
+        );
+    }
+}

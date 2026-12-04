@@ -79,3 +79,11 @@ name = "bench_inkling_dg"
 path = "bin/bench_inkling_dg.rs"
 doc = false
 
+# qwen4exp on this backend's own forward (`src/qwen4_hip`): prefill and
+# decode throughput and device time by stage. This one is this package's:
+# the engine's own build has no such forward.
+[[bin]]
+name = "bench_qwen4"
+path = "bin/bench_qwen4.rs"
+required-features = ["qwen4-hip"]
+doc = false

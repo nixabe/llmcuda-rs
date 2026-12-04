@@ -128,6 +128,17 @@ pub struct Args {
     )]
     pub cache_type_v: KvCacheType,
 
+    /// inkling2_loop only: format of the sliding-window layers' ring caches,
+    /// independent of --cache-type-k/-v. q8_0 is 17/32 the bytes: 150 MiB
+    /// less a sequence at prefill passes of up to 1,024
+    #[arg(
+        long,
+        env = "LLMCUDA_CACHE_TYPE_SWA",
+        default_value = "f16",
+        value_parser = kv_cache_type_parser()
+    )]
+    pub cache_type_swa: KvCacheType,
+
     /// inkling2_loop only: keep the token embedding table in host memory
     /// instead of on the device (0.46 GiB of VRAM for a Q8_0 table). A step
     /// reads one row a token, widened on the host to the same values

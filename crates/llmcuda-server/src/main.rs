@@ -29,7 +29,7 @@ use llmcuda_engine::{
     Speculation, snapshot_bytes_per_interval, snapshot_bytes_per_state,
 };
 use llmcuda_model::budget;
-use llmcuda_model::{KvCacheTypes, ModelConfig, verify};
+use llmcuda_model::{KvCacheType, KvCacheTypes, ModelConfig, verify};
 use llmcuda_sched::config::SchedulerConfig;
 use llmcuda_server::cli::{Args, SpecType};
 use llmcuda_server::size;
@@ -720,9 +720,18 @@ fn main() -> std::process::ExitCode {
         k.host_embeddings = args.host_embeddings;
         k.draft_context = args.ctx_size_draft;
         k.vision_on_demand = args.mmproj_on_demand;
+        k.sliding_q8 = args.cache_type_swa == KvCacheType::Q8_0;
+    } else if args.cache_type_swa != KvCacheType::F16 {
+        error!(
+            "cache            FAIL — --cache-type-swa {}: ring caches are inkling2_loop's; {} has \
+             no sliding-window layers",
+            args.cache_type_swa, model.architecture
+        );
+        return std::process::ExitCode::FAILURE;
     } else if args.mmproj_on_demand {
         error!(
-            "model            FAIL — --mmproj-on-demand is implemented for inkling2_loop only;              {} keeps its vision tower on the device",
+            "model            FAIL — --mmproj-on-demand is implemented for inkling2_loop only; \
+             {} keeps its vision tower on the device",
             model.architecture
         );
         return std::process::ExitCode::FAILURE;

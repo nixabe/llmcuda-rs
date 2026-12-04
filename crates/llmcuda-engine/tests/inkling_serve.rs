@@ -24,6 +24,22 @@ use llmcuda_sched::request::{NewRequest, RequestId};
 
 const OUTPUT: u32 = 6;
 
+/// The file's configuration with the cache formats a server's flags would
+/// set, from `LLMCUDA_CACHE_TYPE_K` / `_V` / `_SWA` (binary16 unset), so
+/// these checks also run with quantized caches and rings.
+fn served_config(file: &llmcuda_gguf::GgufFile) -> ModelConfig {
+    let mut model = ModelConfig::from_gguf(file).expect("the configuration reads");
+    model.kv_cache = llmcuda_model::KvCacheTypes::from_env().expect("cache types parse");
+    if let (Some(k), Ok(swa)) = (
+        model.inkling.as_mut(),
+        std::env::var("LLMCUDA_CACHE_TYPE_SWA"),
+    ) {
+        let swa: llmcuda_model::KvCacheType = swa.parse().expect("LLMCUDA_CACHE_TYPE_SWA");
+        k.sliding_q8 = swa == llmcuda_model::KvCacheType::Q8_0;
+    }
+    model
+}
+
 fn place(engine: &mut Engine, id: u64, prompt: &[i32], sampling: SamplingParams) {
     place_for(engine, id, prompt, sampling, OUTPUT);
 }
@@ -247,14 +263,14 @@ fn requests_prefill_decode_and_complete_through_the_engine() {
 ///   resumes with nothing to prefill, and continues with the ninth.
 #[test]
 fn a_served_prefix_is_resumed_and_changes_no_token() {
-    let Some((file, _)) = inkling_common::model_and_golden() else {
+    let Some(file) = inkling_common::model() else {
         return;
     };
     if !driver_available() {
         println!("SKIPPED: no CUDA driver present");
         return;
     }
-    let model = ModelConfig::from_gguf(&file).expect("the configuration reads");
+    let model = served_config(&file);
     drop(file);
     let token = |seed: usize, i: usize| {
         ((seed * 104_729 + i * 7919 + 1234) % (model.vocab_size as usize - 1000)) as i32
@@ -425,14 +441,14 @@ fn serve_with(
 /// emits more than one token for a request - or it has tested nothing.
 #[test]
 fn speculation_emits_the_tokens_plain_decoding_does() {
-    let Some((file, _)) = inkling_common::model_and_golden() else {
+    let Some(file) = inkling_common::model() else {
         return;
     };
     if !driver_available() {
         println!("SKIPPED: no CUDA driver present");
         return;
     }
-    let model = ModelConfig::from_gguf(&file).expect("the configuration reads");
+    let model = served_config(&file);
     drop(file);
     const TOKENS: usize = 48;
     let cycle = [791i32, 1131, 1721, 2217];
@@ -508,7 +524,7 @@ fn speculation_emits_the_tokens_plain_decoding_does() {
 /// drafted and must change nothing that is emitted.
 #[test]
 fn a_trained_drafter_emits_the_tokens_plain_decoding_does() {
-    let Some((file, _)) = inkling_common::model_and_golden() else {
+    let Some(file) = inkling_common::model() else {
         return;
     };
     let drafter = std::env::var_os("LLMCUDA_DSPARK").map_or_else(
@@ -528,7 +544,7 @@ fn a_trained_drafter_emits_the_tokens_plain_decoding_does() {
         println!("SKIPPED: no CUDA driver present");
         return;
     }
-    let model = ModelConfig::from_gguf(&file).expect("the configuration reads");
+    let model = served_config(&file);
     drop(file);
     const TOKENS: usize = 48;
     let cycle = [791i32, 1131, 1721, 2217];

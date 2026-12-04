@@ -47,8 +47,13 @@ fn run(args: &[String]) -> Result<()> {
     } else {
         InklingModel::load(&ctx, &stream, &file)?
     };
-    // `LLMCUDA_CACHE_TYPE_K` / `_V`, as the server's flags.
+    // `LLMCUDA_CACHE_TYPE_K` / `_V` / `_SWA`, as the server's flags.
     model.set_kv_cache(llmcuda_model::KvCacheTypes::from_env()?)?;
+    if let Ok(swa) = std::env::var("LLMCUDA_CACHE_TYPE_SWA") {
+        model.set_sliding_cache(
+            swa.parse::<llmcuda_model::KvCacheType>()? == llmcuda_model::KvCacheType::Q8_0,
+        );
+    }
     let model = Arc::new(model);
     info!(
         "loaded {:.2} GiB in {:.1} s",

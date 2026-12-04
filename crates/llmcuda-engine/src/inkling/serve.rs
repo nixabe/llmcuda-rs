@@ -407,6 +407,7 @@ impl InklingRuntime {
             InklingModel::load(&ctx, &stream, &file)?
         };
         model.set_kv_cache(config.kv_cache)?;
+        model.set_sliding_cache(config.inkling.is_some_and(|k| k.sliding_q8));
         if let Some((_, shape, _)) = &drafter {
             model.keep_features(&shape.target_layers)?;
         }

@@ -490,11 +490,17 @@ impl SnapshotLayout {
         // and are the per-interval half; everything of fixed size is the
         // per-state half, one entry a layer application - its four
         // convolution carries and, on a sliding slot, the window of keys
-        // and of values its next rows can still reach (binary16, counted
-        // here in the f32 words the pinned buffer is made of).
+        // and of values its next rows can still reach (in the rings'
+        // format, keys and values together counted here in the f32 words
+        // the pinned buffer is made of: a row's binary16-sized units).
         if let Some(k) = config.inkling.as_ref() {
             let layers = config.num_layers;
             let kv = config.attention.kv_heads as usize * config.attention.head_dim as usize;
+            let ring_row = if k.sliding_q8 {
+                llmcuda_model::KvCacheType::Q8_0.row_bytes(kv as u64) as usize / 2
+            } else {
+                kv
+            };
             let carry = k.conv_taps as usize - 1;
             return Self {
                 attention_layers: k.full_slots(layers) as usize,
@@ -503,7 +509,7 @@ impl SnapshotLayout {
                 v_row: kv,
                 gdn_layers: k.slots(layers) as usize,
                 conv_elements: carry * 2 * (kv + config.hidden_size as usize),
-                recurrent_elements: k.sliding_window as usize * kv,
+                recurrent_elements: k.sliding_window as usize * ring_row,
             };
         }
         // The cache formats of any other model are its attention block's to

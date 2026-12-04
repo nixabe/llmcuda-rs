@@ -910,7 +910,8 @@ impl InklingModel {
     /// Choose the cache format of sequences built from here on. A q8_0
     /// cache holds the keys and values of the applications that attend over
     /// everything as Q8_0 blocks, 17/32 the bytes, and needs both halves
-    /// q8_0; the sliding applications' rings stay binary16 either way.
+    /// q8_0; the sliding applications' rings are
+    /// [`Self::set_sliding_cache`]'s.
     pub fn set_kv_cache(&mut self, kv: llmcuda_model::KvCacheTypes) -> Res {
         use llmcuda_model::KvCacheType::{F16, Q8_0};
         self.kv_q8 = match (kv.k, kv.v) {
@@ -924,6 +925,24 @@ impl InklingModel {
         };
         self.config.kv_cache = kv;
         Ok(())
+    }
+
+    /// Choose the format of the sliding applications' ring caches in
+    /// sequences built from here on: q8_0 rows as the full applications'
+    /// q8_0 cache keeps them, 17/32 the bytes, or binary16 (the default).
+    /// Independent of [`Self::set_kv_cache`]. A q8_0 ring is read by the
+    /// tensor-core attention alone, which the launches check.
+    pub fn set_sliding_cache(&mut self, q8: bool) {
+        self.k.sliding_q8 = q8;
+        if let Some(k) = self.config.inkling.as_mut() {
+            k.sliding_q8 = q8;
+        }
+    }
+
+    /// Whether sequences keep q8_0 ring caches for the sliding
+    /// applications.
+    pub fn sliding_q8(&self) -> bool {
+        self.k.sliding_q8
     }
 
     /// Keep the token embedding table in host memory instead of on the
@@ -1094,7 +1113,11 @@ impl InklingState {
                 .filter(|_| sliding)
                 .map(|pass| (model.k.sliding_window as usize + pass).next_power_of_two());
             let rows = ring.unwrap_or(capacity);
-            let q8 = model.kv_q8 && !sliding;
+            let q8 = if sliding {
+                model.k.sliding_q8
+            } else {
+                model.kv_q8
+            };
             let width = if q8 {
                 kv_q8_row_bytes(model.config.attention.kv_heads as usize) / 2
             } else {
@@ -1445,7 +1468,11 @@ impl InklingPass {
             v_raw: f(rows * kv)?,
             k: f(rows * kv)?,
             v: f(rows * kv)?,
-            kv_stage: hf(if model.kv_q8 { rows * kv } else { 0 })?,
+            kv_stage: hf(if model.kv_q8 || model.k.sliding_q8 {
+                rows * kv
+            } else {
+                0
+            })?,
             r: f(rows * heads * k.relative_length as usize)?,
             sink: f(rows * heads)?,
             k_taps: f(rows * taps)?,

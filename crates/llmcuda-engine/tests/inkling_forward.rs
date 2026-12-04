@@ -30,9 +30,9 @@ const L_OUT_COSINE: f32 = 0.995;
 const LOGIT_COSINE: f32 = 0.999;
 const LOGIT_MAX_ABS: f32 = 1.0;
 
-/// The model with the cache format `LLMCUDA_CACHE_TYPE_K` / `_V` name
-/// (binary16 unset) and, with `LLMCUDA_HOST_EMBEDDINGS` set, its embedding
-/// table on the host, so every check here also runs that way.
+/// The model with the cache formats `LLMCUDA_CACHE_TYPE_K` / `_V` / `_SWA`
+/// name (binary16 unset) and, with `LLMCUDA_HOST_EMBEDDINGS` set, its
+/// embedding table on the host, so every check here also runs that way.
 fn load_model(
     ctx: &Arc<CudaContext>,
     stream: &Arc<CudaStream>,
@@ -43,6 +43,10 @@ fn load_model(
     model
         .set_kv_cache(kv)
         .expect("a cache format the model takes");
+    if let Ok(swa) = std::env::var("LLMCUDA_CACHE_TYPE_SWA") {
+        let swa: llmcuda_model::KvCacheType = swa.parse().expect("LLMCUDA_CACHE_TYPE_SWA");
+        model.set_sliding_cache(swa == llmcuda_model::KvCacheType::Q8_0);
+    }
     // And with the embedding table on the host, which changes no value.
     if std::env::var_os("LLMCUDA_HOST_EMBEDDINGS").is_some() {
         model.keep_embeddings_on_host(file).expect("the same file");
@@ -413,7 +417,7 @@ fn device_forward_matches_llama_cpp_and_its_own_chunkings() {
 /// a ragged last pass, and decode steps after them.
 #[test]
 fn bounded_sliding_caches_change_no_bits() {
-    let Some((file, _)) = inkling_common::model_and_golden() else {
+    let Some(file) = inkling_common::model() else {
         return;
     };
     if !driver_available() {

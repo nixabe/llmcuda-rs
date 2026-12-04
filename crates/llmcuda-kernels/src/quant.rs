@@ -1239,6 +1239,113 @@ pub fn dequantize_row_q2_0(bytes: &[u8]) -> Result<Vec<f32>, BlockSizeError> {
     Ok(out)
 }
 
+/// Dequantize a whole tensor of any format this crate has a reference for,
+/// in the file's element order.
+pub fn dequantize_tensor(
+    ty: llmcuda_gguf::GgmlType,
+    bytes: &[u8],
+) -> Result<Vec<f32>, BlockSizeError> {
+    use llmcuda_gguf::GgmlType;
+    match ty {
+        GgmlType::F32 => {
+            whole_blocks(bytes, 4, "f32 row")?;
+            Ok(bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect())
+        }
+        GgmlType::F16 => Ok(dequantize_row_f16(bytes)),
+        GgmlType::Bf16 => Ok(dequantize_row_bf16(bytes)),
+        GgmlType::Q8_0 => dequantize_row_q8_0(bytes),
+        GgmlType::Q4_0 => dequantize_row_q4_0(bytes),
+        GgmlType::Q4K => dequantize_row_q4_k(bytes),
+        GgmlType::Q5K => dequantize_row_q5_k(bytes),
+        GgmlType::Q6K => dequantize_row_q6_k(bytes),
+        GgmlType::Nvfp4 => dequantize_row_nvfp4(bytes),
+        GgmlType::Iq2S => dequantize_row_iq2_s(bytes),
+        GgmlType::Q2_0 => dequantize_row_q2_0(bytes),
+        GgmlType::Iq4Nl => dequantize_row_iq4_nl(bytes),
+        GgmlType::Iq4Xs => dequantize_row_iq4_xs(bytes),
+    }
+}
+
+/// The sixteen values a 4-bit IQ4 index selects, shared by IQ4_NL and
+/// IQ4_XS: a fixed non-linear grid, denser near zero.
+///
+/// Ported from `kvalues_iq4nl` in llama.cpp's `ggml/src/ggml-common.h`.
+pub const IQ4NL_VALUES: [i8; 16] = [
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+];
+
+/// Elements in one IQ4_NL block.
+pub const QK4_NL: usize = 32;
+/// Bytes in one IQ4_NL block: the fp16 scale, then 16 bytes of indices.
+pub const BLOCK_IQ4_NL_BYTES: usize = 2 + QK4_NL / 2;
+/// Bytes in one IQ4_XS superblock: the fp16 scale, 16 bits of sub-block
+/// scale high bits, four bytes of their low nibbles, 128 bytes of indices.
+pub const BLOCK_IQ4_XS_BYTES: usize = 2 + 2 + QK_K / 64 + QK_K / 2;
+
+/// The 32 table values one IQ4 sub-block's 16 index bytes select: byte `j`
+/// holds element `j` in its low nibble and element `j + 16` in its high one.
+pub fn iq4_codes(qs: &[u8; QK4_NL / 2]) -> [i8; QK4_NL] {
+    let mut codes = [0i8; QK4_NL];
+    for (j, &q) in qs.iter().enumerate() {
+        codes[j] = IQ4NL_VALUES[usize::from(q & 0xF)];
+        codes[j + QK4_NL / 2] = IQ4NL_VALUES[usize::from(q >> 4)];
+    }
+    codes
+}
+
+/// Dequantize a whole IQ4_NL row.
+///
+/// Ported from `dequantize_row_iq4_nl` in llama.cpp's
+/// `ggml/src/ggml-quants.c`: every element is the block's fp16 scale times
+/// its table value, in fp32.
+pub fn dequantize_row_iq4_nl(bytes: &[u8]) -> Result<Vec<f32>, BlockSizeError> {
+    whole_blocks(bytes, BLOCK_IQ4_NL_BYTES, "iq4_nl row")?;
+    let mut out = Vec::with_capacity(bytes.len() / BLOCK_IQ4_NL_BYTES * QK4_NL);
+    for block in bytes.as_chunks::<BLOCK_IQ4_NL_BYTES>().0 {
+        let d = f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32();
+        let codes = iq4_codes(block[2..].try_into().expect("16 index bytes"));
+        out.extend(codes.iter().map(|&c| d * f32::from(c)));
+    }
+    Ok(out)
+}
+
+/// The eight sub-block scales of one IQ4_XS superblock, `d * (ls - 32)` with
+/// `ls` the 6-bit multiplier: its low four bits are a nibble of `scales_l`,
+/// its high two a pair of bits of `scales_h`.
+///
+/// Ported from `dequantize_row_iq4_xs` in llama.cpp's
+/// `ggml/src/ggml-quants.c`.
+pub fn iq4_xs_scales(block: &[u8; BLOCK_IQ4_XS_BYTES]) -> [f32; QK_K / 32] {
+    let d = f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32();
+    let scales_h = u16::from_le_bytes([block[2], block[3]]);
+    let scales_l = &block[4..4 + QK_K / 64];
+    core::array::from_fn(|ib| {
+        let low = (scales_l[ib / 2] >> (4 * (ib % 2))) & 0xF;
+        let high = ((scales_h >> (2 * ib)) & 3) as u8;
+        d * f32::from(i16::from(low | high << 4) - 32)
+    })
+}
+
+/// Dequantize a whole IQ4_XS row, in fp32 as llama.cpp does.
+pub fn dequantize_row_iq4_xs(bytes: &[u8]) -> Result<Vec<f32>, BlockSizeError> {
+    whole_blocks(bytes, BLOCK_IQ4_XS_BYTES, "iq4_xs row")?;
+    let mut out = Vec::with_capacity(bytes.len() / BLOCK_IQ4_XS_BYTES * QK_K);
+    for block in bytes.as_chunks::<BLOCK_IQ4_XS_BYTES>().0 {
+        let scales = iq4_xs_scales(block);
+        let qs = &block[4 + QK_K / 64..];
+        for (ib, &dl) in scales.iter().enumerate() {
+            let codes = iq4_codes(qs[ib * 16..][..16].try_into().expect("16 index bytes"));
+            out.extend(codes.iter().map(|&c| dl * f32::from(c)));
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod low_bit_tests {
     use super::*;
@@ -1613,5 +1720,36 @@ mod row_tests {
     fn a_row_that_is_not_a_whole_number_of_blocks_is_rejected() {
         assert!(dequantize_row_q6_k(&[0u8; BLOCK_Q6_K_BYTES + 1]).is_err());
         assert!(dequantize_row_q8_0(&[0u8; 33]).is_err());
+    }
+
+    #[test]
+    fn iq4_nl_reads_low_nibbles_first_and_scales_by_the_block() {
+        let mut block = [0u8; BLOCK_IQ4_NL_BYTES];
+        block[..2].copy_from_slice(&f16::from_f32(0.5).to_bits().to_le_bytes());
+        // Byte 3: index 0 for element 3, index 15 for element 19.
+        block[2 + 3] = 0xF0;
+        let row = dequantize_row_iq4_nl(&block).unwrap();
+        assert_eq!(row[3], 0.5 * -127.0);
+        assert_eq!(row[19], 0.5 * 113.0);
+        assert_eq!(row[0], 0.5 * -127.0);
+        assert!(dequantize_row_iq4_nl(&block[1..]).is_err());
+    }
+
+    #[test]
+    fn iq4_xs_assembles_six_bit_sub_block_scales() {
+        let mut block = [0u8; BLOCK_IQ4_XS_BYTES];
+        block[..2].copy_from_slice(&f16::from_f32(0.25).to_bits().to_le_bytes());
+        // Sub-block 5: low nibble 0x9 (high nibble of scales_l[2]), high bits
+        // 0b10 (bits 10..12 of scales_h): ls = 0x29 = 41, so d * 9.
+        block[4 + 2] = 0x90;
+        block[2..4].copy_from_slice(&(0b10u16 << 10).to_le_bytes());
+        // Element 5 * 32 + 20 lives in the high nibble of that sub-block's byte 4.
+        block[8 + 5 * 16 + 4] = 0x8F;
+        let row = dequantize_row_iq4_xs(&block).unwrap();
+        assert_eq!(row[5 * 32 + 4], 0.25 * 9.0 * 113.0);
+        assert_eq!(row[5 * 32 + 20], 0.25 * 9.0 * 1.0);
+        // Untouched sub-blocks have ls = 0: d * -32, index 0.
+        assert_eq!(row[0], 0.25 * -32.0 * -127.0);
+        assert!(dequantize_row_iq4_xs(&block[1..]).is_err());
     }
 }

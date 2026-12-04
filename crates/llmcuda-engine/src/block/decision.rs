@@ -33,7 +33,7 @@ use llmcuda_cuda::kernels::decision::{
     Scratch,
 };
 use llmcuda_cuda::kernels::lm_head::HeadTensor;
-use llmcuda_gguf::{GgmlType, GgufFile};
+use llmcuda_gguf::GgufFile;
 use llmcuda_kernels::decision::{
     Attention, HeadLayer, HeadWeights, LayerNorm, Linear, OptionSpan, QuestionSpan,
 };
@@ -1407,27 +1407,8 @@ fn tensor_f32(file: &GgufFile, name: &str, dims: &[usize]) -> Result<Vec<f32>, D
     let bytes = file
         .tensor_bytes(name)
         .ok_or_else(|| weights_err(format!("missing tensor {name}")))?;
-    let block = |r: Result<Vec<f32>, quant::BlockSizeError>| {
-        r.map_err(|e| weights_err(format!("{name}: {e}")))
-    };
-    let values = match info.ggml_type {
-        GgmlType::F32 => bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| f32::from_le_bytes(*c))
-            .collect(),
-        GgmlType::F16 => quant::dequantize_row_f16(bytes),
-        GgmlType::Bf16 => quant::dequantize_row_bf16(bytes),
-        GgmlType::Q8_0 => block(quant::dequantize_row_q8_0(bytes))?,
-        GgmlType::Q4_0 => block(quant::dequantize_row_q4_0(bytes))?,
-        GgmlType::Q4K => block(quant::dequantize_row_q4_k(bytes))?,
-        GgmlType::Q5K => block(quant::dequantize_row_q5_k(bytes))?,
-        GgmlType::Q6K => block(quant::dequantize_row_q6_k(bytes))?,
-        GgmlType::Nvfp4 => block(quant::dequantize_row_nvfp4(bytes))?,
-        GgmlType::Iq2S => block(quant::dequantize_row_iq2_s(bytes))?,
-        GgmlType::Q2_0 => block(quant::dequantize_row_q2_0(bytes))?,
-    };
+    let values = quant::dequantize_tensor(info.ggml_type, bytes)
+        .map_err(|e| weights_err(format!("{name}: {e}")))?;
     let want: usize = dims.iter().product();
     if values.len() != want {
         return Err(weights_err(format!(

@@ -224,3 +224,54 @@ fn every_layer_tracks_the_reference() {
         "worst residual cosine {worst}"
     );
 }
+
+/// An n-gram table given in place of the model's (`load_with_table`, the
+/// server's `--engram-table`) is the one the rows are read from.
+///
+/// Needs `LLMCUDA_QWEN4_ENGRAM_TABLE` besides the model: a GGUF holding a
+/// table of the model's shape, such as one of the `engram-*.gguf` files
+/// published beside a quant. A pass's logits with it are compared with the
+/// same pass's on the model's own table: identical when the file carries
+/// the same rows (a copy of the model's table, which is how this was run),
+/// and close, not identical, for a table in another format.
+#[test]
+fn an_alternate_table_is_the_one_read() {
+    let Some(file) = qwen4_common::model() else {
+        return;
+    };
+    let Some(table) = std::env::var_os("LLMCUDA_QWEN4_ENGRAM_TABLE") else {
+        println!("SKIPPED: LLMCUDA_QWEN4_ENGRAM_TABLE is not set");
+        return;
+    };
+    let Ok(ctx) = Hip::open(0) else {
+        println!("SKIPPED: no HIP device");
+        return;
+    };
+    let (file, stream) = (Arc::new(file), Hip::default_stream(&ctx));
+    let table = Arc::new(llmcuda_gguf::GgufFile::open(&table).expect("the table file opens"));
+    let tokens: Vec<u32> = vec![760, 3974, 13477, 38063, 34088, 916, 279, 15678, 5562, 13];
+    let logits = |table: Option<&Arc<llmcuda_gguf::GgufFile>>| {
+        let model =
+            Qwen4Model::load_with_table(&ctx, &stream, &file, EngramPlacement::Mapped, table)
+                .expect("the model loads");
+        let mut pass = Qwen4Pass::new(&ctx, &stream, &model, tokens.len()).expect("a pass");
+        let mut state = pass.new_state(&stream, &model, 64).expect("a sequence");
+        pass.run(&stream, &model, &mut state, &tokens)
+            .expect("the pass runs");
+        let mut out = vec![0.0f32; model.config().vocab_size as usize];
+        Hip::copy_to_host(&stream, pass.logits(), 0, &mut out).expect("read back");
+        out
+    };
+    let own = logits(None);
+    let other = logits(Some(&table));
+    let r = compare(&other, &own);
+    println!(
+        "alternate table against the model's: cosine {:.6}, max-abs {:.4}, argmax {} / {}",
+        r.cosine_similarity,
+        r.max_abs_error,
+        argmax(&other),
+        argmax(&own)
+    );
+    assert!(r.cosine_similarity >= LOGIT_COSINE, "{r:?}");
+    assert_eq!(argmax(&other), argmax(&own));
+}

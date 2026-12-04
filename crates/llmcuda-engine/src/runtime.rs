@@ -131,6 +131,10 @@ pub struct RuntimeConfig {
     /// in which case nothing vision-related is allocated and every request
     /// carrying images is refused.
     pub mmproj: Option<PathBuf>,
+    /// qwen4exp: a GGUF holding the n-gram table to serve in place of the
+    /// model file's own (one of the tables published beside a quant in
+    /// another format), or `None` for the model's.
+    pub engram_table: Option<PathBuf>,
     /// Patch budget the vision tower is pre-allocated for (4 patches per
     /// language-model token). Ignored without `mmproj`.
     pub max_image_patches: usize,
@@ -1095,6 +1099,7 @@ impl DeviceRuntime {
             snapshot_slots,
             stop_on_eos,
             mmproj,
+            engram_table: _,
             max_image_patches,
             decision_max_positions,
         } = runtime;

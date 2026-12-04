@@ -167,6 +167,10 @@ struct EngramWeights {
     shape: EngramShape,
     table: EngramTable,
     table_ty: GgmlType,
+    /// The file the table is read from (the model's, or the one given in
+    /// its place) and the table's name in it.
+    table_file: Arc<GgufFile>,
+    table_name: String,
     key: Mat,
     value: Mat,
     norm_key: CudaSlice<f32>,
@@ -292,6 +296,23 @@ impl Qwen4Model {
         Self::load_with(ctx, stream, file, config, placement)
     }
 
+    /// As [`Self::load`], with the n-gram table read from `table` in place of
+    /// the model file's own when one is given: a GGUF holding one table of
+    /// the model's shape (`per_layer_token_embd.weight`, or its only tensor)
+    /// in any format `llmcuda_kernels::quant` decodes. Unsloth publishes
+    /// such tables beside its quants in several formats, which llama.cpp
+    /// loads with `--ple`.
+    pub fn load_with_table(
+        ctx: &Arc<CudaContext>,
+        stream: &Arc<CudaStream>,
+        file: &Arc<GgufFile>,
+        placement: EngramPlacement,
+        table: Option<&Arc<GgufFile>>,
+    ) -> Result<Self, Qwen4Error> {
+        let config = ModelConfig::from_gguf(file).map_err(err)?;
+        Self::load_inner(ctx, stream, file, config, placement, table)
+    }
+
     /// As [`Self::load`], with a configuration the caller has already read.
     pub fn load_with(
         ctx: &Arc<CudaContext>,
@@ -299,6 +320,17 @@ impl Qwen4Model {
         file: &Arc<GgufFile>,
         config: ModelConfig,
         placement: EngramPlacement,
+    ) -> Result<Self, Qwen4Error> {
+        Self::load_inner(ctx, stream, file, config, placement, None)
+    }
+
+    fn load_inner(
+        ctx: &Arc<CudaContext>,
+        stream: &Arc<CudaStream>,
+        file: &Arc<GgufFile>,
+        config: ModelConfig,
+        placement: EngramPlacement,
+        alternate: Option<&Arc<GgufFile>>,
     ) -> Result<Self, Qwen4Error> {
         let q4 = config
             .qwen4
@@ -482,7 +514,44 @@ impl Qwen4Model {
                     kernel: e.conv_kernel as usize,
                     dilation: e.ngram as usize,
                 };
-                let (table_bytes, table_ty, _) = loader.raw(Role::EngramTable, None)?;
+                let (table_file, table_name, table_bytes, table_ty) = match alternate {
+                    None => {
+                        let (bytes, ty, _) = loader.raw(Role::EngramTable, None)?;
+                        let name = Role::EngramTable.suffix().to_owned();
+                        (file.clone(), name, bytes, ty)
+                    }
+                    Some(alt) => {
+                        let info = alt
+                            .tensor(Role::EngramTable.suffix())
+                            .or(match alt.tensors() {
+                                [only] => Some(only),
+                                _ => None,
+                            })
+                            .ok_or_else(|| {
+                                err(format!(
+                                    "the n-gram table file holds no `{}` and is not a single table",
+                                    Role::EngramTable.suffix()
+                                ))
+                            })?;
+                        if info.dims[..] != [e.row_dim as u64, e.table_rows] {
+                            return Err(err(format!(
+                                "the n-gram table file's `{}` is {:?}, the model's table [{}, {}]",
+                                info.name, info.dims, e.row_dim, e.table_rows
+                            )));
+                        }
+                        let bytes = alt
+                            .tensor_bytes(&info.name)
+                            .ok_or_else(|| err("the n-gram table file's data is missing"))?;
+                        (alt.clone(), info.name.clone(), bytes, info.ggml_type)
+                    }
+                };
+                if !(shape.row_dim as u64).is_multiple_of(table_ty.block_size()) {
+                    return Err(err(format!(
+                        "n-gram rows of {} are not whole {} blocks",
+                        shape.row_dim,
+                        table_ty.name()
+                    )));
+                }
                 let row_bytes =
                     shape.row_dim / table_ty.block_size() as usize * table_ty.type_size() as usize;
                 if table_bytes.len() as u64 != e.table_rows * row_bytes as u64 {
@@ -494,6 +563,10 @@ impl Qwen4Model {
                         shape.row_dim
                     )));
                 }
+                // A position's rows are decoded on the host: the format must
+                // be one the decoders read.
+                quant::dequantize_tensor(table_ty, &table_bytes[..row_bytes])
+                    .map_err(|e| err(format!("an n-gram table in {}: {e}", table_ty.name())))?;
                 let table = match placement {
                     EngramPlacement::Host | EngramPlacement::Device => {
                         EngramTable::Host(table_bytes.to_vec())
@@ -509,6 +582,8 @@ impl Qwen4Model {
                     shape,
                     table,
                     table_ty,
+                    table_file,
+                    table_name,
                     key: loader.mat(Role::EngramKey, l)?,
                     value: loader.mat(Role::EngramValue, l)?,
                     norm_key: loader.floats(Role::EngramNormKey, l)?,
@@ -1800,9 +1875,9 @@ impl Run<'_> {
         }
         let table: &[u8] = match &e.table {
             EngramTable::Host(bytes) => bytes,
-            EngramTable::Mapped => m
-                .file
-                .tensor_bytes(Role::EngramTable.suffix())
+            EngramTable::Mapped => e
+                .table_file
+                .tensor_bytes(&e.table_name)
                 .ok_or_else(|| err("the n-gram table is missing"))?,
         };
         self.s.host_rows.clear();

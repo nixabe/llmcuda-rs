@@ -177,6 +177,16 @@ pub struct Args {
     #[arg(long, env = "LLMCUDA_ENGRAM", value_enum, default_value_t = EngramHome::Device)]
     pub engram: EngramHome,
 
+    /// qwen4exp only: a GGUF holding the n-gram table to serve in place of
+    /// the model file's own — one of the tables published beside a quant in
+    /// another format (Unsloth's `Qwen4-35B-A3B-engram-Q8_0.gguf` and its
+    /// siblings, which llama.cpp loads with `--ple`). It must have the
+    /// model's shape, in any format the host decoders read, and is held
+    /// where --engram says. The model's own split set must still be whole.
+    /// The HIP build only.
+    #[arg(long, alias = "ple", env = "LLMCUDA_ENGRAM_TABLE", value_name = "GGUF")]
+    pub engram_table: Option<PathBuf>,
+
     /// inkling2_loop with --spec-type spec-dflash only: positions of
     /// context the drafter's full-attention layer keeps for a sequence
     /// (also -cd). 0, the default, keeps every position: 4 KiB each, 1 GiB

@@ -132,7 +132,11 @@ impl Qwen4Runtime {
         let mib = |bytes: u64| bytes as f64 / (1u64 << 20) as f64;
         let at_start = used()?;
         let file = Arc::new(GgufFile::open(model_path)?);
-        let model = Qwen4Model::load(&ctx, &stream, &file, placement)?;
+        let table = match &runtime.engram_table {
+            Some(path) => Some(Arc::new(GgufFile::open(path)?)),
+            None => None,
+        };
+        let model = Qwen4Model::load_with_table(&ctx, &stream, &file, placement, table.as_ref())?;
         let after_weights = used()?;
 
         let mut passes = Vec::new();

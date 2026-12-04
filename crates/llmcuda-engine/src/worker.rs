@@ -125,6 +125,8 @@ pub struct ServingConfig {
     pub draft_p_min: f32,
     /// Vision tower (mmproj) GGUF, or `None` for text-only serving.
     pub mmproj: Option<std::path::PathBuf>,
+    /// qwen4exp: a GGUF whose n-gram table replaces the model file's own.
+    pub engram_table: Option<std::path::PathBuf>,
     /// Patch budget the vision tower is pre-allocated for.
     pub max_image_patches: usize,
     /// Longest prompt a decision request may carry (decision models only).
@@ -144,6 +146,7 @@ impl ServingConfig {
             draft_n_min: 0,
             draft_p_min: 0.0,
             mmproj: None,
+            engram_table: None,
             max_image_patches: crate::runtime::DEFAULT_MAX_IMAGE_PATCHES,
             decision_max_positions: crate::runtime::DEFAULT_DECISION_MAX_POSITIONS,
         }
@@ -446,6 +449,7 @@ impl Worker {
                 snapshot_slots: serving.snapshot_slots,
                 stop_on_eos,
                 mmproj: serving.mmproj.clone(),
+                engram_table: serving.engram_table.clone(),
                 max_image_patches: serving.max_image_patches,
                 decision_max_positions: serving.decision_max_positions,
             },

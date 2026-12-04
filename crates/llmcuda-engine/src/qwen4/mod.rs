@@ -199,6 +199,24 @@ impl Qwen4Model {
         Self::load_with(ctx, stream, file, config, placement)
     }
 
+    /// As [`Self::load`], with the n-gram table read from `table` in place of
+    /// `file` when one is given. This build reads the table from the model
+    /// file only, and refuses another.
+    pub fn load_with_table(
+        ctx: &Arc<CudaContext>,
+        stream: &Arc<CudaStream>,
+        file: &Arc<GgufFile>,
+        placement: EngramPlacement,
+        table: Option<&Arc<GgufFile>>,
+    ) -> Result<Self, Qwen4Error> {
+        if table.is_some() {
+            return Err(err(
+                "this build reads the n-gram table from the model file only",
+            ));
+        }
+        Self::load(ctx, stream, file, placement)
+    }
+
     /// As [`Self::load`], with a configuration the caller has already read
     /// from `file` and may have set serving choices on. A test narrows the
     /// indexer's budget here, so that a short prompt reads sparsely.

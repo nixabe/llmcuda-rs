@@ -664,6 +664,51 @@ fn main() -> std::process::ExitCode {
             EngramHome::Host => llmcuda_model::config::EngramStore::Host,
             EngramHome::Mapped => llmcuda_model::config::EngramStore::Mapped,
         };
+        if let Some(path) = &args.engram_table {
+            let refusal = if cfg!(feature = "qwen") {
+                Some("this build reads the n-gram table from the model file only".to_owned())
+            } else {
+                match llmcuda_gguf::GgufFile::open(path) {
+                    Err(e) => Some(format!("{}: {e}", path.display())),
+                    Ok(file) => {
+                        let info =
+                            file.tensor("per_layer_token_embd.weight")
+                                .or(match file.tensors() {
+                                    [only] => Some(only),
+                                    _ => None,
+                                });
+                        let want = q4.engram.map(|e| [u64::from(e.row_dim), e.table_rows]);
+                        match (info, want) {
+                            (_, None) => Some("the model has no n-gram table to replace".into()),
+                            (None, _) => Some(format!("{} holds no n-gram table", path.display())),
+                            (Some(i), Some(w)) if i.dims[..] != w[..] => Some(format!(
+                                "{}'s table is {:?}, the model's {w:?}",
+                                path.display(),
+                                i.dims
+                            )),
+                            (Some(i), Some(_)) => {
+                                info!(
+                                    "engram table     {} ({}, in place of the model's)",
+                                    path.display(),
+                                    i.ggml_type.name()
+                                );
+                                None
+                            }
+                        }
+                    }
+                }
+            };
+            if let Some(why) = refusal {
+                error!("model            FAIL — --engram-table: {why}");
+                return std::process::ExitCode::FAILURE;
+            }
+        }
+    } else if args.engram_table.is_some() {
+        error!(
+            "model            FAIL — --engram-table replaces the n-gram table of a qwen4exp model;              {} has none",
+            model.architecture
+        );
+        return std::process::ExitCode::FAILURE;
     } else if args.engram != EngramHome::Device {
         error!(
             "model            FAIL — --engram places the n-gram table of a qwen4exp model;              {} has none",
@@ -1026,10 +1071,14 @@ fn main() -> std::process::ExitCode {
         None => false,
     };
     if off_device {
-        let table = llmcuda_gguf::GgufFile::open(&args.model)
+        let table = llmcuda_gguf::GgufFile::open(args.engram_table.as_ref().unwrap_or(&args.model))
             .ok()
             .and_then(|f| {
                 f.tensor_bytes("per_layer_token_embd.weight")
+                    .or_else(|| match f.tensors() {
+                        [only] => f.tensor_bytes(&only.name),
+                        _ => None,
+                    })
                     .map(<[u8]>::len)
             })
             .unwrap_or(0) as u64;
@@ -1219,6 +1268,7 @@ fn main() -> std::process::ExitCode {
         draft_n_min: args.spec_draft_n_min as usize,
         draft_p_min: args.spec_draft_p_min,
         mmproj: args.mmproj.clone(),
+        engram_table: args.engram_table.clone(),
         // The runtime's encode buffers are sized in pre-merge patches; the
         // serving ceiling is in post-merge tokens.
         max_image_patches: vision_config.as_ref().map_or(0, |c| {

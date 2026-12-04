@@ -451,7 +451,7 @@ fn qwen_model_config(
         ));
     }
     Err(format!(
-        "{}: this build of the server serves inkling2_loop only, and the model is `{}`",
+        "{}: this build of the server serves inkling2_loop and qwen4exp only, and the model is `{}`",
         path.display(),
         config.architecture
     ))

@@ -727,9 +727,9 @@ sequence), RX 9070 driving the desktop as well:
 | Prefill, 4,096 positions in passes of 512 | 1,160–1,176 positions/s, device time |
 | Decode a step after 512 | 9.2–9.7 ms by the host clock, unprofiled (103–109 tok/s) |
 | Decode a step after 4,096 | 10.4 ms by the host clock, unprofiled (97 tok/s) |
-| Prefill, 200,704 positions in passes of 512, the 200K configuration | 710–739 positions/s, device time, over two runs (1,045 in the first pass, 595 in the last); the spread is the host-memory experts' copies, 70–90 s of it |
-| Decode a step after 200,704, the 200K configuration | 16.5 ms by the host clock, unprofiled (61 tok/s); 7.9 ms of it routed experts, 1.9 the indexer |
-| The server in the 200K configuration, a 187,123-token prompt streamed | first token 260.0 s (720 tokens/s), then 61.8 tokens/s |
+| Prefill, 200,704 positions in passes of 512 run four at a time (`--group 4`), the 200K configuration | 1,010 positions/s by the wall clock, 198.7 s; 68 s of it routed experts, 30 attention, 16 the indexer |
+| Decode a step after 200,704, the 200K configuration | 14.5 ms by the host clock, unprofiled (69 tok/s); 5.8 ms of it routed experts, 1.8 the indexer |
+| The server in the 200K configuration, a 187,120-token prompt streamed | first token 189.3 s (988 tokens/s), then 72.3 tokens/s |
 
 The 200K configuration is what fits beside the desktop: q8_0 attention
 caches, `--engram host`, and the first 11 layers' routed experts in host
@@ -1792,10 +1792,21 @@ attention cache are 3.83 GiB more, and the desktop holds about 3.2 of the
   scale per 32): 2.03 GiB at 200K, the logits within 0.994–0.999 cosine of
   the binary16 cache's.
 - **Routed experts of the first N layers in host memory**, 0.27 GiB a
-  layer. A decode step reads them in place over PCIe, about 0.45 ms a
-  layer. A pass of 32 or more positions copies the layer's three stacks
-  into one device buffer first: read in place, the wave-matrix product
-  waits on the bus a tile at a time (WHY NOT). Eleven layers fit beside
+  layer, non-coherent (`hipHostMallocNonCoherent`): written once at load,
+  so the device may cache what it reads, and a decode GEMV's waves read a
+  row's bytes more than once. A decode step reads them in place over
+  PCIe, about 0.35 ms a layer; coherent, it was 0.45, the step 14.6–14.8
+  ms at 8K against 12.7–12.9. The bus reads 28 GB/s in place, whole or in
+  a step's scattered runs, at any grid size (`hip_host_read`). A pass of
+  32 or more positions copies the layer's three stacks into one device
+  buffer first: read in place, the wave-matrix product waits on the bus a
+  tile at a time (WHY NOT). The runtime makes that copy on the calling
+  thread, so device events never see it, and the prefill groups passes
+  to make it once a layer for four passes of 512 (`Qwen4Pass::run_group`:
+  every pass through a layer before the next layer, the arithmetic and
+  the state each layer carries those of the passes one by one, every
+  logit the same): 1,076 positions/s at 8K against 1,007 a pass at a
+  time and 1,108 with no layer in host memory. Eleven layers fit beside
   the desktop.
 - **Release the mapping once the weights are up.** The 14 GB trunk shard,
   read once to upload, stayed in the process's working set; on a 32 GiB
@@ -1805,6 +1816,16 @@ attention cache are 3.83 GiB more, and the desktop holds about 3.2 of the
   stalls of 25 s, at exactly the depth the previous run had reached, since
   the bench's tokens are fixed. `GgufFile::release_resident` after the
   upload took the working set from 21.4 GiB to 9.6 and the stalls with it.
+  Released only at the end, the mapping still crowded the load itself:
+  with 11 host layers and `--engram host` the working set reached 25 GiB
+  beside 13.7 of private copies, and Windows paged the copies out, so a
+  prefill read its own experts back from disk (484 positions/s over 8K,
+  810–983 over 32K, never the same twice). Each tensor's pages are now
+  released as it is copied (`GgufFile::release_range`): 1,007–1,011
+  positions/s, run after run. The token embedding is asked back into the
+  file cache after the release: released, a decode step's one new row
+  was a disk read, 0.4–1.1 ms with the device idle, which a server, waiting
+  for each token, paid every step.
 
 At 200K depth the indexer's selection of the 512 kept blocks out of up
 to 50,176 is a decode step's second cost. Bisecting a score's 32 bits made
@@ -1816,6 +1837,14 @@ a wave counts its lanes per bin by ballot and adds once. At decode the
 pick is one workgroup a layer on an idle card, so it runs on 32 waves.
 Together the indexer went from 8.9 ms a step after 200,704 positions to
 1.9, the step from 24.8 ms to 16.5.
+
+A prefill scores the other way round: a wave a (query, block) pair read
+each block key once a query, and at 64K the score was 6.7 s of the
+indexer's 8.3 (the pick 0.35). A tile of 32 queries by 64 blocks a
+workgroup reads a key once a tile, through shared memory 32 elements at
+a time, each dot summed in element order as the reference sums it (the
+selection is the reference's on every row): the indexer 8.3 s → 2.7 at
+64K and 69 → 16 over 200,704.
 
 # WHY NOT
 

@@ -23,6 +23,13 @@ use crate::dev::{Cuda, CudaContext, CudaFunction, CudaStream, DriverError};
 pub const Q8_1_BLOCK: usize = 32;
 /// Bytes of one q8_1 block: a binary16 scale and sum, then 32 int8.
 pub const Q8_1_BYTES: usize = 36;
+/// Pairs a chunk of the wave-matrix expert products: the width
+/// [`GqKernels::sort`] is asked for ahead of [`GqKernels::experts_mma`].
+pub const MMA_CHUNK: usize = 16;
+/// Weight rows a block of the wave-matrix products.
+const MMA_ROWS: usize = 128;
+/// Tokens a block of the dense wave-matrix product.
+const MMA_TOKENS: usize = 64;
 
 /// Columns an instance of the dense or expert product handles at once.
 /// One for decode; eight for everything wider, a launch covering the
@@ -92,6 +99,13 @@ impl Format {
         self.facts().filter(|f| f.3).map(|_| self.0)
     }
 
+    /// Whether the wave-matrix products (`gq_mma.h`) decode this format:
+    /// every quantized one but the IQ1 pair.
+    pub fn has_mma(self) -> bool {
+        self.quantized()
+            .is_some_and(|code| !matches!(code, 19 | 29))
+    }
+
     fn float(self) -> Option<&'static str> {
         self.facts().filter(|f| !f.3).map(|f| f.0)
     }
@@ -106,6 +120,8 @@ pub fn source(dense: &[Format], experts: &[Format]) -> String {
     src.push_str(include_str!("native/iq_grids.h"));
     src.push_str(include_str!("native/gq_vecdot.h"));
     src.push_str(include_str!("native/gq.h"));
+    src.push_str(include_str!("native/wmma.h"));
+    src.push_str(include_str!("native/gq_mma.h"));
     let mut seen = Vec::new();
     for &ty in dense {
         if let Some(code) = ty.quantized()
@@ -114,6 +130,9 @@ pub fn source(dense: &[Format], experts: &[Format]) -> String {
             seen.push(code);
             for nc in WIDTHS {
                 let _ = writeln!(src, "GQ_DENSE({code}, {nc})");
+            }
+            if ty.has_mma() {
+                let _ = writeln!(src, "GQ_MMA({code})");
             }
         }
     }
@@ -125,6 +144,9 @@ pub fn source(dense: &[Format], experts: &[Format]) -> String {
             seen.push(code);
             for nc in WIDTHS {
                 let _ = writeln!(src, "GQ_MOE({code}, {nc})");
+            }
+            if ty.has_mma() {
+                let _ = writeln!(src, "GQ_MMA_MOE({code})");
             }
         }
     }
@@ -197,6 +219,9 @@ pub struct GqKernels {
     gate_up: HashMap<(u32, usize), CudaFunction>,
     down: HashMap<(u32, usize), CudaFunction>,
     float: HashMap<(&'static str, usize), CudaFunction>,
+    mma_dense: HashMap<u32, CudaFunction>,
+    mma_gate_up: HashMap<u32, CudaFunction>,
+    mma_down: HashMap<u32, CudaFunction>,
 }
 
 fn grid(x: usize, y: usize, z: usize, threads: usize, shared: usize) -> LaunchDims {
@@ -255,6 +280,9 @@ impl GqKernels {
             gate_up: HashMap::new(),
             down: HashMap::new(),
             float: HashMap::new(),
+            mma_dense: HashMap::new(),
+            mma_gate_up: HashMap::new(),
+            mma_down: HashMap::new(),
         };
         for name in ["f32", "f16", "bf16"] {
             for nc in WIDTHS {
@@ -268,6 +296,10 @@ impl GqKernels {
                     out.dense
                         .insert((code, nc), k(&format!("gq_mv_{code}_{nc}"))?);
                 }
+                if ty.has_mma() {
+                    out.mma_dense
+                        .insert(code, k(&format!("gq_mma_dense_{code}"))?);
+                }
             }
         }
         for &ty in experts {
@@ -277,6 +309,12 @@ impl GqKernels {
                         .insert((code, nc), k(&format!("gq_moe_gate_up_{code}_{nc}"))?);
                     out.down
                         .insert((code, nc), k(&format!("gq_moe_down_{code}_{nc}"))?);
+                }
+                if ty.has_mma() {
+                    out.mma_gate_up
+                        .insert(code, k(&format!("gq_mma_gate_up_{code}"))?);
+                    out.mma_down
+                        .insert(code, k(&format!("gq_mma_down_{code}"))?);
                 }
             }
         }
@@ -613,6 +651,162 @@ impl GqKernels {
             .arg(&kblocks);
         // SAFETY: thirteen arguments in the kernel's order.
         unsafe { l.launch(grid(up.rows, max_chunks, 1, 32, 0)) }?;
+        Ok(())
+    }
+
+    /// Whether `w` has a wave-matrix product in this set.
+    pub fn has_mma(&self, w: &Matrix) -> bool {
+        w.ty.quantized()
+            .is_some_and(|code| self.mma_dense.contains_key(&code))
+    }
+
+    /// Whether expert stacks of `w`'s format have wave-matrix products in
+    /// this set.
+    pub fn has_mma_experts(&self, w: &Matrix) -> bool {
+        w.ty.quantized()
+            .is_some_and(|code| self.mma_down.contains_key(&code))
+    }
+
+    /// `dst[c][r] (+)= sum_k x[c][k] w[r][k]` on the wave matrix multiply:
+    /// `ncols` columns of fp32 activations, one every `ldx` floats, rounded
+    /// to binary16 with each weight; `dst` a column every `dst_stride`.
+    /// For passes of more than a few columns ([`Self::matmul_q8`] for the
+    /// rest).
+    ///
+    /// # Safety
+    /// `x` covers `ncols` columns of `w.cols`, `dst` `ncols` columns of
+    /// `w.rows`; `w.at` is a whole matrix of `w.ty`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn matmul_mma(
+        &self,
+        stream: &Arc<CudaStream>,
+        w: &Matrix,
+        x: DeviceAddress,
+        ldx: usize,
+        ncols: usize,
+        dst: DeviceAddress,
+        dst_stride: usize,
+        add: bool,
+    ) -> Result<(), GqError> {
+        let code = w.ty.quantized().unwrap_or(u32::MAX);
+        let f = self.mma_dense.get(&code).ok_or_else(|| {
+            GqError::Format(format!(
+                "the set has no wave-matrix product for {} weights",
+                w.ty.name()
+            ))
+        })?;
+        if !w.cols.is_multiple_of(w.ty.block_size()) || !w.cols.is_multiple_of(16) {
+            return Err(GqError::Shape(format!(
+                "{} rows of {} values are not whole blocks",
+                w.ty.name(),
+                w.cols
+            )));
+        }
+        if ncols == 0 || w.rows == 0 {
+            return Ok(());
+        }
+        let (rb, ldx, ldd, m, n, k, add) = (
+            w.row_bytes() as i64,
+            ldx as i64,
+            dst_stride as i64,
+            ncols as i32,
+            w.rows as i32,
+            w.cols as i32,
+            i32::from(add),
+        );
+        let mut l = Cuda::launch(stream, f);
+        l.arg(&w.at)
+            .arg(&rb)
+            .arg(&x)
+            .arg(&ldx)
+            .arg(&dst)
+            .arg(&ldd)
+            .arg(&m)
+            .arg(&n)
+            .arg(&k)
+            .arg(&add);
+        // SAFETY: ten arguments in the kernel's order; four waves a block.
+        unsafe {
+            l.launch(grid(
+                w.rows.div_ceil(MMA_ROWS),
+                ncols.div_ceil(MMA_TOKENS),
+                1,
+                128,
+                0,
+            ))
+        }?;
+        Ok(())
+    }
+
+    /// [`Self::experts`] on the wave matrix multiply, over chunks sorted at
+    /// width [`MMA_CHUNK`]: pair `p`'s activations are fp32 row
+    /// `p / per_token` of `x`, one every `ldx` floats.
+    ///
+    /// # Safety
+    /// As [`Self::experts`], with `x` fp32.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn experts_mma(
+        &self,
+        stream: &Arc<CudaStream>,
+        gate: Option<&Matrix>,
+        up: &Matrix,
+        x: DeviceAddress,
+        ldx: usize,
+        per_token: usize,
+        sorted: DeviceAddress,
+        chunks: DeviceAddress,
+        nchunks: DeviceAddress,
+        max_chunks: usize,
+        dst: DeviceAddress,
+    ) -> Result<(), GqError> {
+        let code = up.ty.quantized().unwrap_or(u32::MAX);
+        if let Some(g) = gate
+            && (g.ty != up.ty || g.rows != up.rows || g.cols != up.cols)
+        {
+            return Err(GqError::Shape(
+                "experts: the gate and up stacks differ in format or shape".into(),
+            ));
+        }
+        let table = if gate.is_some() {
+            &self.mma_gate_up
+        } else {
+            &self.mma_down
+        };
+        let f = table.get(&code).ok_or_else(|| {
+            GqError::Format(format!(
+                "the set has no wave-matrix product for {} expert stacks",
+                up.ty.name()
+            ))
+        })?;
+        let row_bytes = up.row_bytes();
+        let expert_bytes = (row_bytes * up.rows) as i64;
+        let (rb, ldx, pt, n, k) = (
+            row_bytes as i64,
+            ldx as i64,
+            per_token as i32,
+            up.rows as i32,
+            up.cols as i32,
+        );
+        let (first, second) = match gate {
+            Some(g) => (g.at, up.at),
+            None => (up.at, up.at),
+        };
+        let mut l = Cuda::launch(stream, f);
+        l.arg(&first)
+            .arg(&second)
+            .arg(&expert_bytes)
+            .arg(&rb)
+            .arg(&x)
+            .arg(&ldx)
+            .arg(&pt)
+            .arg(&chunks)
+            .arg(&nchunks)
+            .arg(&sorted)
+            .arg(&dst)
+            .arg(&n)
+            .arg(&k);
+        // SAFETY: thirteen arguments in the kernel's order.
+        unsafe { l.launch(grid(up.rows.div_ceil(MMA_ROWS), max_chunks, 1, 128, 0)) }?;
         Ok(())
     }
 

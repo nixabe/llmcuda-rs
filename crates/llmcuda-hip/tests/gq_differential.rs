@@ -831,3 +831,217 @@ fn swiglu_matches_the_reference_in_place() {
     let want: Vec<f32> = gate.iter().zip(&up).map(|(g, u)| silu(*g) * u).collect();
     compare("swiglu", &got, &want);
 }
+
+#[test]
+fn wave_matrix_products_match_the_reference_in_every_format() {
+    if !llmcuda_hip::device::driver_available() {
+        println!("SKIPPED: no HIP runtime present");
+        return;
+    }
+    let ctx = Hip::open(0).expect("device 0");
+    let stream = Hip::default_stream(&ctx);
+    let formats: Vec<GgmlType> = FORMATS
+        .into_iter()
+        .filter(|&ty| format(ty).has_mma())
+        .collect();
+    let all: Vec<Format> = formats.iter().map(|&ty| format(ty)).collect();
+    let kernels = GqKernels::new(&ctx, &all, &[]).expect("compiles");
+    let mut rng = Rng(29);
+    // Neither a whole number of row blocks (128) nor of token blocks (64).
+    let (rows, cols) = (200, 512);
+    for ty in formats {
+        let bytes = random_blocks(ty, rows, cols, &mut rng);
+        let w = llmcuda_kernels::quant::dequantize_tensor(ty, &bytes).expect("decodes");
+        let dw = Hip::upload(&stream, &bytes).expect("upload");
+        let m = Matrix {
+            at: Hip::address(&dw, &stream),
+            ty: format(ty),
+            rows,
+            cols,
+        };
+        assert!(kernels.has_mma(&m));
+        for ncols in [9usize, 70] {
+            let x: Vec<f32> = (0..ncols * cols).map(|_| rng.uniform()).collect();
+            let dx = Hip::upload(&stream, &x).expect("upload");
+            // Accumulated into what is there, a column every rows + 3.
+            let ldd = rows + 3;
+            let prior: Vec<f32> = (0..ncols * ldd).map(|_| rng.uniform()).collect();
+            let dout = Hip::upload(&stream, &prior).expect("upload");
+            // SAFETY: every buffer is sized for the call as documented.
+            unsafe {
+                kernels
+                    .matmul_mma(
+                        &stream,
+                        &m,
+                        dx.addr(&stream),
+                        cols,
+                        ncols,
+                        dout.addr(&stream),
+                        ldd,
+                        true,
+                    )
+                    .expect("product");
+            }
+            let got = Hip::download(&stream, &dout).expect("download");
+            let product = reference(&w, &x, rows, cols, ncols);
+            let mut want = prior.clone();
+            for c in 0..ncols {
+                for r in 0..rows {
+                    want[c * ldd + r] += product[c * rows + r];
+                }
+            }
+            compare(
+                &format!("{} x {ncols} (wave matrix)", ty.name()),
+                &got,
+                &want,
+            );
+        }
+    }
+}
+
+#[test]
+fn a_routed_mixture_on_the_wave_matrix_matches_the_reference() {
+    if !llmcuda_hip::device::driver_available() {
+        println!("SKIPPED: no HIP runtime present");
+        return;
+    }
+    let ctx = Hip::open(0).expect("device 0");
+    let stream = Hip::default_stream(&ctx);
+    let (gate_ty, down_ty) = (GgmlType::Iq2S, GgmlType::Iq3Xxs);
+    let kernels = GqKernels::new(&ctx, &[], &[format(gate_ty), format(down_ty)]).expect("compiles");
+    let mut rng = Rng(31);
+    let (experts, k, hidden, inter) = (16usize, 4usize, 512usize, 256usize);
+    let gate_b = random_blocks(gate_ty, experts * inter, hidden, &mut rng);
+    let up_b = random_blocks(gate_ty, experts * inter, hidden, &mut rng);
+    let down_b = random_blocks(down_ty, experts * hidden, inter, &mut rng);
+    let gate = llmcuda_kernels::quant::dequantize_tensor(gate_ty, &gate_b).unwrap();
+    let up = llmcuda_kernels::quant::dequantize_tensor(gate_ty, &up_b).unwrap();
+    let down = llmcuda_kernels::quant::dequantize_tensor(down_ty, &down_b).unwrap();
+    let (dg, du, dd) = (
+        Hip::upload(&stream, &gate_b).unwrap(),
+        Hip::upload(&stream, &up_b).unwrap(),
+        Hip::upload(&stream, &down_b).unwrap(),
+    );
+    let width = llmcuda_hip::kernels::gq::MMA_CHUNK;
+    // Some experts with one pair, some with several chunks.
+    for tokens in [3usize, 37, 150] {
+        let x: Vec<f32> = (0..tokens * hidden).map(|_| rng.uniform()).collect();
+        let logits: Vec<f32> = (0..tokens * experts).map(|_| rng.uniform() * 3.0).collect();
+        let pairs = tokens * k;
+        let max_chunks = GqKernels::max_chunks(pairs, experts, width);
+        let dx = Hip::upload(&stream, &x).unwrap();
+        let dl = Hip::upload(&stream, &logits).unwrap();
+        let ids = Hip::alloc_zeros::<i32>(&stream, pairs).unwrap();
+        let wts = Hip::alloc_zeros::<f32>(&stream, pairs).unwrap();
+        let sorted = Hip::alloc_zeros::<i32>(&stream, pairs).unwrap();
+        let chunks = Hip::alloc_zeros::<i32>(&stream, 3 * max_chunks).unwrap();
+        let nchunks = Hip::alloc_zeros::<i32>(&stream, 1).unwrap();
+        let act = Hip::alloc_zeros::<f32>(&stream, pairs * inter).unwrap();
+        let eo = Hip::alloc_zeros::<f32>(&stream, pairs * hidden).unwrap();
+        let out = Hip::alloc_zeros::<f32>(&stream, tokens * hidden).unwrap();
+        let a = |b: &dyn Addr| b.addr(&stream);
+        let mat = |at, ty, rows, cols| Matrix {
+            at,
+            ty: format(ty),
+            rows,
+            cols,
+        };
+        let (mg, mu, md) = (
+            mat(a(&dg), gate_ty, inter, hidden),
+            mat(a(&du), gate_ty, inter, hidden),
+            mat(a(&dd), down_ty, hidden, inter),
+        );
+        // SAFETY: every buffer is sized for its call as documented.
+        unsafe {
+            kernels
+                .route(&stream, a(&dl), tokens, experts, k, a(&ids), a(&wts))
+                .unwrap();
+            kernels
+                .sort(
+                    &stream,
+                    a(&ids),
+                    pairs,
+                    experts,
+                    width,
+                    a(&sorted),
+                    a(&chunks),
+                    a(&nchunks),
+                )
+                .unwrap();
+            kernels
+                .experts_mma(
+                    &stream,
+                    Some(&mg),
+                    &mu,
+                    a(&dx),
+                    hidden,
+                    k,
+                    a(&sorted),
+                    a(&chunks),
+                    a(&nchunks),
+                    max_chunks,
+                    a(&act),
+                )
+                .unwrap();
+            kernels
+                .experts_mma(
+                    &stream,
+                    None,
+                    &md,
+                    a(&act),
+                    inter,
+                    1,
+                    a(&sorted),
+                    a(&chunks),
+                    a(&nchunks),
+                    max_chunks,
+                    a(&eo),
+                )
+                .unwrap();
+            kernels
+                .combine(
+                    &stream,
+                    a(&eo),
+                    a(&wts),
+                    None,
+                    None,
+                    a(&out),
+                    tokens,
+                    hidden,
+                    k,
+                )
+                .unwrap();
+        }
+        let got = Hip::download(&stream, &out).unwrap();
+        let mut want = vec![0f32; tokens * hidden];
+        for t in 0..tokens {
+            let route = llmcuda_kernels::moe::router::route_token(
+                &logits[t * experts..(t + 1) * experts],
+                k,
+            );
+            let xt = &x[t * hidden..(t + 1) * hidden];
+            for (s, &e) in route.expert_ids.iter().enumerate() {
+                let e = e as usize;
+                let stack = |w: &[f32], rows, cols, x: &[f32]| {
+                    reference(&w[e * rows * cols..(e + 1) * rows * cols], x, rows, cols, 1)
+                };
+                let g = stack(&gate, inter, hidden, xt);
+                let u = stack(&up, inter, hidden, xt);
+                let h: Vec<f32> = g
+                    .iter()
+                    .zip(&u)
+                    .map(|(&g, &u)| g / (1.0 + (-g).exp()) * u)
+                    .collect();
+                let d = stack(&down, hidden, inter, &h);
+                for (o, v) in want[t * hidden..(t + 1) * hidden].iter_mut().zip(d) {
+                    *o += route.weights[s] * v;
+                }
+            }
+        }
+        compare(
+            &format!("mixture over {tokens} tokens (wave matrix)"),
+            &got,
+            &want,
+        );
+    }
+}

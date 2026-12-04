@@ -1632,8 +1632,13 @@ a token, and a verified row 3.9 (steps of one, three and seven drafts:
 configured length). One draft therefore costs about 0.65 of a plain step,
 and pays only where the model keeps it two times in three; seven cost 2.6
 plain steps.
-The policy charges 0.30 of a step for the drafter and 0.35 a token, a
-little more for a long block than it measured.
+A server learns those costs from its own steps: a step reads its tokens
+back, so a host clock around it is what it cost, and for each step width
+it fits the model's time against the rows drafts add and the drafter's
+time against the tokens it drafted (weights 0.98 older a step). Until
+the steps spread enough to fit, it charges 0.30 of a step for the
+drafter and 0.35 a token, a little more for a long block than measured
+above.
 
 This drafter has no confidence head (`dflash.has_confidence_head` is
 false), so nothing in a block says where to stop. What a sequence has is
@@ -1648,9 +1653,15 @@ length and one more, whatever the record says: text is predictable in
 stretches, and an average over the stretches and what lies between them
 undersells a long block inside one.
 
-The cost ratios hold at depth. After 254,087 positions a plain step is
-25.6 ms and a verified row about 7, the same quarter of a step, because
-the eight full-attention applications read the whole cache for every row.
+On CUDA the row's ratio holds at depth: after 254,087 positions a plain
+step is 25.6 ms and a verified row about 7, the same quarter of a step,
+because the eight full-attention applications read the whole cache for
+every row. On a Radeon RX 9070 neither ratio held, which is why the costs
+are learned: a window's rows share one walk of each cache there, and the
+drafter's pass is bounded by `--ctx-size-draft`. Learned there, 0.50 of
+a step a pass and 0.34 a token after a short prompt, 0.41 and 0.30 at
+67K, 0.33 and 0.25 at 188K; against the constants, 3% more tokens a
+second after the short prompt and at 188K, parity at 67K, the same text.
 
 # WHY NOT
 

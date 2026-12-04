@@ -278,8 +278,8 @@ Three mechanisms, each chosen so that CUDA's source is the source:
 --host-embeddings --mmproj mmproj-F16.gguf --mmproj-on-demand`, then by
 row. One prompt of 188,518 tokens (this repository's docs and sources, a
 fact planted at its top), a question about its start and its middle, up to
-800 tokens out; every row answered both correctly, with the same text but
-for the last. Each
+800 tokens out; every row answered both correctly, and with the same
+text but for the one with q8_0 rings. Each
 row is one request on a fresh server, Firefox closed, Discord and the
 desktop running (4.3 GiB of the card between them).
 
@@ -298,6 +298,8 @@ desktop running (4.3 GiB of the card between them).
 | the same prompt: drafter, `--prefill-chunk 512 --ctx-size-draft 4096` | 236.0 s | 60.5 tok/s |
 | the same prompt: drafter, `--prefill-chunk 1024 --ctx-size-draft 4096` | **221.7 s** | 60.3 tok/s |
 | The first prompt, apps closed: drafter, `--prefill-chunk 1024 --ctx-size-draft 4096 --cache-type-swa q8_0` | 221.9 s | 52.5 tok/s |
+| The first prompt, apps closed: drafter, `--prefill-chunk 1024 --ctx-size-draft 4096`, the draft policy's costs learned | **220.9 s** | **57.1 tok/s** |
+| The second prompt, the same | 221.4 s | **62.6 tok/s** |
 
 The first row of the drafter's is the setting for this card, and it is
 at an edge: the server plans 14.55 GiB at these settings, and during the
@@ -313,7 +315,7 @@ fits. Closing apps raises the process's share: with Discord and
 Radeon Software's window closed the counter reached 14.36 GiB at a
 drafter context of 16,384 and 14.59 at a chunk of 1,024, and both ran at
 speed, the chunk of 1,024 prefilling 6% faster. A drafter context past
-4,096 kept no more drafts on this prompt either way. The last row keeps
+4,096 kept no more drafts on this prompt either way. The row with `--cache-type-swa q8_0` keeps
 the sliding layers' rings as q8_0 ([MODEL.md](MODEL.md#the-rings-as-q8_0)):
 the server plans 14.91 GiB where binary16 rings planned 15.06 at the same
 settings, the first token is as fast, and the answers are right in other
@@ -321,7 +323,11 @@ words. Its decode rate is not the rings' cost (1% in `bench_inkling`):
 the other text took 216 steps to 800 tokens against 188, 98 of 209
 drafts kept against 111 of 221. It is margin for when the desktop holds
 more of the card; with these apps closed binary16 rings fit, and stay the
-setting. The pinned prefix cache takes 6 GiB of host memory beside the
+setting. The rows above the last two drafted at fixed costs; since then
+the policy learns what a block costs from the server's own steps
+([BENCHMARKS.md](BENCHMARKS.md#inkling2_loop-dspark-a-block-is-paid-for-whether-or-not-it-is-kept)),
+3% more tokens a second at this depth with the same text, and the
+settings are unchanged. The pinned prefix cache takes 6 GiB of host memory beside the
 server's own; a build alongside a loaded server ran this 32 GiB host low
 enough that a run was stopped.
 

@@ -324,6 +324,32 @@ impl GgufFile {
         }
     }
 
+    /// Fetch an integer array of any width as `u64`.
+    ///
+    /// `None` when the key is absent, is not an integer array, or holds a
+    /// negative element. Converters differ in the width they write a list of
+    /// counts or offsets at, so a reader that wants the numbers asks here
+    /// rather than for one width.
+    pub fn get_uint_array(&self, key: &str) -> Option<Vec<u64>> {
+        fn widen<T: Copy + TryInto<u64>>(v: &[T]) -> Option<Vec<u64>> {
+            v.iter().map(|&x| x.try_into().ok()).collect()
+        }
+        match self.metadata.get(key)? {
+            GgufValue::Array(a) => match a {
+                GgufArray::U8(v) => widen(v),
+                GgufArray::I8(v) => widen(v),
+                GgufArray::U16(v) => widen(v),
+                GgufArray::I16(v) => widen(v),
+                GgufArray::U32(v) => widen(v),
+                GgufArray::I32(v) => widen(v),
+                GgufArray::U64(v) => widen(v),
+                GgufArray::I64(v) => widen(v),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// Fetch an `i32[]`-typed metadata value.
     pub fn get_i32_array(&self, key: &str) -> Option<&[i32]> {
         match self.metadata.get(key)? {

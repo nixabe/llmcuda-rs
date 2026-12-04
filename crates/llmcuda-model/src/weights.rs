@@ -136,6 +136,62 @@ pub enum Role {
     MtpHNorm,
     /// `blk.N.nextn.shared_head_norm.weight`.
     MtpSharedHeadNorm,
+
+    /// `per_layer_token_embd.weight` — Qwen4's n-gram hash embedding table
+    /// (Engram), `row_dim` wide, one row per hash bucket.
+    EngramTable,
+    /// `output_hc_norm.weight` — per-stream RMSNorm gains of the final
+    /// stream mixer, which stands where an output norm would.
+    HcHeadNorm,
+    /// `output_hc_down.weight` — the final mixer's bottleneck projection.
+    HcHeadDown,
+    /// `output_hc_up.weight` — the final mixer's gate projection.
+    HcHeadUp,
+    /// `blk.N.hc_attn_norm.weight` — the pre-mixer stream mixer's gains.
+    HcAttnNorm,
+    /// `blk.N.hc_attn_down_inject.weight` — its bottleneck rows followed by
+    /// the rows that weight each stream's share of the block output.
+    HcAttnDownInject,
+    /// `blk.N.hc_attn_up.weight`.
+    HcAttnUp,
+    /// `blk.N.hc_ffn_norm.weight` — the pre-FFN stream mixer's gains.
+    HcFfnNorm,
+    /// `blk.N.hc_ffn_down_inject.weight`.
+    HcFfnDownInject,
+    /// `blk.N.hc_ffn_up.weight`.
+    HcFfnUp,
+    /// `blk.N.attn_qkv_gate.weight` — the delta rule's q, k, v rows followed
+    /// by its output gate's rows, one matrix because they read one input.
+    GdnQkvGate,
+    /// `blk.N.ssm_beta_alpha.weight` — the beta rows, then the alpha rows.
+    GdnBetaAlpha,
+    /// `blk.N.indexer.q_proj.weight` — the sparse-attention indexer's queries.
+    IndexerQProj,
+    /// `blk.N.indexer.k_proj.weight` — its one shared key head.
+    IndexerKProj,
+    /// `blk.N.indexer.q_norm.weight`.
+    IndexerQNorm,
+    /// `blk.N.indexer.k_norm.weight`.
+    IndexerKNorm,
+    /// `blk.N.ple_key.weight` — the n-gram embedding's per-stream key.
+    EngramKey,
+    /// `blk.N.ple_value.weight` — its value, shared by the streams.
+    EngramValue,
+    /// `blk.N.ple_norm_key.weight`.
+    EngramNormKey,
+    /// `blk.N.ple_norm_query.weight`.
+    EngramNormQuery,
+    /// `blk.N.ple_norm_conv.weight`.
+    EngramNormConv,
+    /// `blk.N.ple_conv1d.weight` — a causal depthwise convolution, dilated
+    /// by the n-gram size, over the gated value.
+    EngramConv1d,
+    /// `blk.N.nextn.hc_head_norm.weight` — the MTP block's own final mixer.
+    MtpHcHeadNorm,
+    /// `blk.N.nextn.hc_head_down.weight`.
+    MtpHcHeadDown,
+    /// `blk.N.nextn.hc_head_up.weight`.
+    MtpHcHeadUp,
 }
 
 /// Coarse grouping used for VRAM and bandwidth accounting.
@@ -163,6 +219,9 @@ pub enum Section {
     Norms,
     /// The multi-token-prediction head.
     Mtp,
+    /// Qwen4's n-gram hash embedding table: a third of the file, of which a
+    /// position reads sixteen rows.
+    Engram,
 }
 
 impl Role {
@@ -175,8 +234,12 @@ impl Role {
             MoeGateExps | MoeUpExps | MoeDownExps => Section::Experts,
             FfnGate | FfnUp | FfnDown => Section::DenseFfn,
             OutputNorm | InputNorm | PostMixerNorm | AttnQNorm | AttnKNorm | GdnNorm | GdnA
-            | GdnDtBias | K2FfnNorm | AttnValueBias | MoeRouterBias => Section::Norms,
-            MtpEhProj | MtpENorm | MtpHNorm | MtpSharedHeadNorm => Section::Mtp,
+            | GdnDtBias | K2FfnNorm | AttnValueBias | MoeRouterBias | HcHeadNorm | HcAttnNorm
+            | HcFfnNorm | IndexerQNorm | IndexerKNorm | EngramNormKey | EngramNormQuery
+            | EngramNormConv => Section::Norms,
+            MtpEhProj | MtpENorm | MtpHNorm | MtpSharedHeadNorm | MtpHcHeadNorm | MtpHcHeadDown
+            | MtpHcHeadUp => Section::Mtp,
+            EngramTable => Section::Engram,
             _ => Section::Projections,
         }
     }
@@ -229,12 +292,46 @@ impl Role {
             MtpENorm => "nextn.enorm.weight",
             MtpHNorm => "nextn.hnorm.weight",
             MtpSharedHeadNorm => "nextn.shared_head_norm.weight",
+            EngramTable => "per_layer_token_embd.weight",
+            HcHeadNorm => "output_hc_norm.weight",
+            HcHeadDown => "output_hc_down.weight",
+            HcHeadUp => "output_hc_up.weight",
+            HcAttnNorm => "hc_attn_norm.weight",
+            HcAttnDownInject => "hc_attn_down_inject.weight",
+            HcAttnUp => "hc_attn_up.weight",
+            HcFfnNorm => "hc_ffn_norm.weight",
+            HcFfnDownInject => "hc_ffn_down_inject.weight",
+            HcFfnUp => "hc_ffn_up.weight",
+            GdnQkvGate => "attn_qkv_gate.weight",
+            GdnBetaAlpha => "ssm_beta_alpha.weight",
+            IndexerQProj => "indexer.q_proj.weight",
+            IndexerKProj => "indexer.k_proj.weight",
+            IndexerQNorm => "indexer.q_norm.weight",
+            IndexerKNorm => "indexer.k_norm.weight",
+            EngramKey => "ple_key.weight",
+            EngramValue => "ple_value.weight",
+            EngramNormKey => "ple_norm_key.weight",
+            EngramNormQuery => "ple_norm_query.weight",
+            EngramNormConv => "ple_norm_conv.weight",
+            EngramConv1d => "ple_conv1d.weight",
+            MtpHcHeadNorm => "nextn.hc_head_norm.weight",
+            MtpHcHeadDown => "nextn.hc_head_down.weight",
+            MtpHcHeadUp => "nextn.hc_head_up.weight",
         }
     }
 
     /// Whether this role names a global (non-layer) tensor.
     pub const fn is_global(self) -> bool {
-        matches!(self, Role::TokenEmbedding | Role::OutputNorm | Role::LmHead)
+        matches!(
+            self,
+            Role::TokenEmbedding
+                | Role::OutputNorm
+                | Role::LmHead
+                | Role::EngramTable
+                | Role::HcHeadNorm
+                | Role::HcHeadDown
+                | Role::HcHeadUp
+        )
     }
 }
 
@@ -351,9 +448,29 @@ impl WeightSchema {
             });
         };
 
+        // Qwen4 keeps `streams` residual streams side by side and mixes them
+        // through a `rank`-wide bottleneck before every block and the head.
+        let q4 = config.qwen4;
+        let wide = q4.map_or(0, |q| u64::from(q.residual_dim(config.hidden_size)));
+        let rank = q4.map_or(0, |q| u64::from(q.mixer_rank));
+        let streams = q4.map_or(0, |q| u64::from(q.streams));
+
         push(Role::TokenEmbedding, None, vec![hidden, vocab]);
-        push(Role::OutputNorm, None, vec![hidden]);
+        if q4.is_some() {
+            push(Role::HcHeadNorm, None, vec![wide]);
+            push(Role::HcHeadDown, None, vec![wide, rank]);
+            push(Role::HcHeadUp, None, vec![rank, wide]);
+        } else {
+            push(Role::OutputNorm, None, vec![hidden]);
+        }
         push(Role::LmHead, None, vec![hidden, vocab]);
+        if let Some(e) = q4.and_then(|q| q.engram) {
+            push(
+                Role::EngramTable,
+                None,
+                vec![u64::from(e.row_dim), e.table_rows],
+            );
+        }
 
         let g = &config.gdn;
         let key_dim = u64::from(g.qk_heads) * u64::from(g.head_dim);
@@ -371,16 +488,36 @@ impl WeightSchema {
             let ff = u64::from(ffn.intermediate());
             let l = Some(layer);
 
-            push(Role::InputNorm, l, vec![hidden]);
-            push(
-                if config.k2.is_some() {
-                    Role::K2FfnNorm
-                } else {
-                    Role::PostMixerNorm
-                },
-                l,
-                vec![hidden],
-            );
+            if q4.is_some() {
+                push(Role::HcAttnNorm, l, vec![wide]);
+                push(Role::HcAttnDownInject, l, vec![wide, rank + streams]);
+                push(Role::HcAttnUp, l, vec![rank, wide]);
+                push(Role::HcFfnNorm, l, vec![wide]);
+                push(Role::HcFfnDownInject, l, vec![wide, rank + streams]);
+                push(Role::HcFfnUp, l, vec![rank, wide]);
+            } else {
+                push(Role::InputNorm, l, vec![hidden]);
+                push(
+                    if config.k2.is_some() {
+                        Role::K2FfnNorm
+                    } else {
+                        Role::PostMixerNorm
+                    },
+                    l,
+                    vec![hidden],
+                );
+            }
+            if let Some(e) = q4.and_then(|q| q.engram)
+                && e.layer == layer
+            {
+                let emb = u64::from(e.embedding_dim());
+                push(Role::EngramKey, l, vec![emb, wide]);
+                push(Role::EngramValue, l, vec![emb, hidden]);
+                push(Role::EngramNormKey, l, vec![wide]);
+                push(Role::EngramNormQuery, l, vec![wide]);
+                push(Role::EngramNormConv, l, vec![wide]);
+                push(Role::EngramConv1d, l, vec![u64::from(e.conv_kernel), wide]);
+            }
 
             // The MTP block is dense-attention regardless of where it falls in
             // the repeating pattern — see the `mtp_on_hybrid_qwen` branch in
@@ -415,18 +552,45 @@ impl WeightSchema {
                     push(Role::AttnK, l, vec![hidden, kv_dim]);
 
                     push(Role::AttnOut, l, vec![q_dim, hidden]);
+                    if let Some(q) = q4 {
+                        let idx = u64::from(q.indexer_head_dim);
+                        push(
+                            Role::IndexerQProj,
+                            l,
+                            vec![hidden, u64::from(q.indexer_heads) * idx],
+                        );
+                        push(Role::IndexerKProj, l, vec![hidden, idx]);
+                        push(Role::IndexerQNorm, l, vec![idx]);
+                        push(Role::IndexerKNorm, l, vec![idx]);
+                    }
                 }
                 LayerKind::GatedDeltaNet => {
-                    push(Role::GdnQkv, l, vec![hidden, key_dim * 2 + value_dim]);
-                    push(Role::GdnGate, l, vec![hidden, value_dim]);
+                    if q4.is_some() {
+                        push(
+                            Role::GdnQkvGate,
+                            l,
+                            vec![hidden, key_dim * 2 + value_dim * 2],
+                        );
+                    } else {
+                        push(Role::GdnQkv, l, vec![hidden, key_dim * 2 + value_dim]);
+                        push(Role::GdnGate, l, vec![hidden, value_dim]);
+                    }
                     push(
                         Role::GdnConv1d,
                         l,
                         vec![u64::from(g.conv_kernel), key_dim * 2 + value_dim],
                     );
                     push(Role::GdnA, l, vec![u64::from(g.value_heads)]);
-                    push(Role::GdnAlpha, l, vec![hidden, u64::from(g.value_heads)]);
-                    push(Role::GdnBeta, l, vec![hidden, u64::from(g.value_heads)]);
+                    if q4.is_some() {
+                        push(
+                            Role::GdnBetaAlpha,
+                            l,
+                            vec![hidden, 2 * u64::from(g.value_heads)],
+                        );
+                    } else {
+                        push(Role::GdnAlpha, l, vec![hidden, u64::from(g.value_heads)]);
+                        push(Role::GdnBeta, l, vec![hidden, u64::from(g.value_heads)]);
+                    }
                     push(Role::GdnDtBias, l, vec![u64::from(g.value_heads)]);
                     push(Role::GdnNorm, l, vec![u64::from(g.head_dim)]);
                     push(Role::GdnOut, l, vec![value_dim, hidden]);
@@ -459,8 +623,15 @@ impl WeightSchema {
             if is_mtp {
                 push(Role::MtpEhProj, l, vec![hidden * 2, hidden]);
                 push(Role::MtpENorm, l, vec![hidden]);
-                push(Role::MtpHNorm, l, vec![hidden]);
-                push(Role::MtpSharedHeadNorm, l, vec![hidden]);
+                if q4.is_some() {
+                    push(Role::MtpHNorm, l, vec![wide]);
+                    push(Role::MtpHcHeadNorm, l, vec![wide]);
+                    push(Role::MtpHcHeadDown, l, vec![wide, rank]);
+                    push(Role::MtpHcHeadUp, l, vec![rank, wide]);
+                } else {
+                    push(Role::MtpHNorm, l, vec![hidden]);
+                    push(Role::MtpSharedHeadNorm, l, vec![hidden]);
+                }
             }
         }
 

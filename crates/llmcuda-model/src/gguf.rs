@@ -37,6 +37,7 @@ pub(crate) fn load(file: &GgufFile) -> Result<ModelConfig, ConfigLoadError> {
         Some("qwen35") => "qwen35",
         Some("k2-horizon") => "k2-horizon",
         Some("clef") => "clef",
+        Some("qwen4exp") => "qwen4exp",
         declared => {
             return Err(ConfigLoadError(
                 crate::UnknownArchitecture {
@@ -222,6 +223,11 @@ pub(crate) fn load(file: &GgufFile) -> Result<ModelConfig, ConfigLoadError> {
     } else {
         None
     };
+    let qwen4 = if architecture == "qwen4exp" {
+        Some(load_qwen4(file, blocks, period)?)
+    } else {
+        None
+    };
     let tokens = file
         .get_string_array("tokenizer.ggml.tokens")
         .ok_or_else(|| {
@@ -265,6 +271,7 @@ pub(crate) fn load(file: &GgufFile) -> Result<ModelConfig, ConfigLoadError> {
         k2,
         decision,
         inkling: None,
+        qwen4,
         kv_cache: crate::config::KvCacheTypes::F16,
     };
     let recurrent_key = key("attention.recurrent_layers");
@@ -289,4 +296,163 @@ pub(crate) fn load(file: &GgufFile) -> Result<ModelConfig, ConfigLoadError> {
     }
     crate::verify::check_config(&config).map_err(|e| ConfigLoadError(e.to_string()))?;
     Ok(config)
+}
+
+/// `qwen4exp`'s additions, read as llama.cpp's
+/// `llama_model_qwen4exp::load_arch_hparams` reads them.
+fn load_qwen4(
+    file: &GgufFile,
+    blocks: u32,
+    period: u32,
+) -> Result<crate::Qwen4Config, ConfigLoadError> {
+    use crate::config::{ENGRAM_MAX_HEADS, ENGRAM_MAX_NGRAM};
+    let key = |suffix: &str| format!("qwen4exp.{suffix}");
+    let required = |suffix: &str| -> Result<u32, ConfigLoadError> {
+        let k = key(suffix);
+        match file.get(&k) {
+            Some(GgufValue::U32(v)) if *v > 0 => Ok(*v),
+            Some(GgufValue::U32(_)) => Err(invalid(&k, "must be non-zero")),
+            Some(_) => Err(invalid(&k, "expected a u32")),
+            None => Err(invalid(&k, "required metadata is missing")),
+        }
+    };
+    let array = |suffix: &str| -> Result<Vec<u64>, ConfigLoadError> {
+        let k = key(suffix);
+        file.get_uint_array(&k)
+            .ok_or_else(|| invalid(&k, "required integer array is missing or malformed"))
+    };
+
+    let streams = required("hyper_connection.count")?;
+    if streams <= 1 {
+        return Err(invalid(
+            &key("hyper_connection.count"),
+            "must be greater than one",
+        ));
+    }
+
+    // One block size for the whole model, on exactly the attention layers.
+    let ratios = array("attention.compress_ratios")?;
+    if ratios.len() != blocks as usize {
+        return Err(invalid(
+            &key("attention.compress_ratios"),
+            "expected one entry per block",
+        ));
+    }
+    let sparse_block = ratios.iter().copied().max().unwrap_or(0);
+    let sparse_budget = required("attention.indexer.top_k")?;
+    if sparse_block <= 1
+        || !u64::from(sparse_budget).is_multiple_of(sparse_block)
+        || ratios.iter().enumerate().any(|(i, &r)| {
+            let attention = (i as u32 + 1).is_multiple_of(period) || i as u32 == blocks - 1;
+            r != if attention { sparse_block } else { 0 }
+        })
+    {
+        return Err(invalid(
+            &key("attention.compress_ratios"),
+            "every attention layer must share one ratio above 1 that divides indexer.top_k",
+        ));
+    }
+
+    let engram = match file.get_uint_array(&key("ple.layers")) {
+        None => None,
+        Some(layers) if layers.is_empty() => None,
+        Some(layers) => {
+            let &[layer] = layers.as_slice() else {
+                return Err(invalid(
+                    &key("ple.layers"),
+                    "only one n-gram embedding layer is supported",
+                ));
+            };
+            let layer = u32::try_from(layer)
+                .ok()
+                .filter(|&l| l < blocks && !(l + 1).is_multiple_of(period))
+                .ok_or_else(|| invalid(&key("ple.layers"), "must name a Gated DeltaNet layer"))?;
+            let ngram = required("ple.ngram_size")?;
+            let heads_per_ngram = required("ple.heads_per_ngram")?;
+            if ngram < 2 || ngram as usize > ENGRAM_MAX_NGRAM {
+                return Err(invalid(&key("ple.ngram_size"), "out of range"));
+            }
+            let heads = ((ngram - 1) * heads_per_ngram) as usize;
+            if heads > ENGRAM_MAX_HEADS {
+                return Err(invalid(&key("ple.heads_per_ngram"), "too many hash heads"));
+            }
+            let multipliers_in = array("ple.layer_multipliers")?;
+            let offsets_in = array("ple.head_offsets")?;
+            let rows_in = array("ple.head_vocab_sizes")?;
+            if multipliers_in.len() < ngram as usize
+                || offsets_in.len() < heads
+                || rows_in.len() < heads
+            {
+                return Err(invalid(
+                    &key("ple.head_offsets"),
+                    "fewer multipliers or head ranges than the n-gram geometry needs",
+                ));
+            }
+            let mut multipliers = [0u64; ENGRAM_MAX_NGRAM];
+            multipliers[..ngram as usize].copy_from_slice(&multipliers_in[..ngram as usize]);
+            let mut head_offsets = [0u32; ENGRAM_MAX_HEADS];
+            let mut head_rows = [0u32; ENGRAM_MAX_HEADS];
+            for h in 0..heads {
+                // llama.cpp gathers with an int32 row index.
+                let (o, r) = (offsets_in[h], rows_in[h]);
+                if r == 0 || o + r > i32::MAX as u64 {
+                    return Err(invalid(
+                        &key("ple.head_vocab_sizes"),
+                        "a head range is empty or does not fit an int32 row index",
+                    ));
+                }
+                head_offsets[h] = o as u32;
+                head_rows[h] = r as u32;
+            }
+            let eos_token = match file.get(&key("ple.eos_token_id")) {
+                Some(GgufValue::U32(v)) => *v,
+                _ => return Err(invalid(&key("ple.eos_token_id"), "required u32 is missing")),
+            };
+            // Files written before the key existed hash an image as end-of-sequence.
+            let image_token = match file.get(&key("ple.image_token_id")) {
+                Some(GgufValue::U32(v)) if *v != 0 => *v,
+                _ => eos_token,
+            };
+            let table_rows = file
+                .tensor(crate::weights::Role::EngramTable.suffix())
+                .and_then(|t| t.dims.get(1).copied())
+                .ok_or_else(|| {
+                    invalid(
+                        crate::weights::Role::EngramTable.suffix(),
+                        "the n-gram table tensor is missing",
+                    )
+                })?;
+            Some(crate::EngramConfig {
+                layer,
+                ngram,
+                heads_per_ngram,
+                conv_kernel: required("ple.conv_kernel")?,
+                eos_token,
+                image_token,
+                row_dim: required("embedding_length_per_layer_input")?,
+                table_rows,
+                multipliers,
+                head_offsets,
+                head_rows,
+            })
+        }
+    };
+
+    if let Some(e) = &engram
+        && e.table_rows < e.min_rows()
+    {
+        return Err(invalid(
+            crate::weights::Role::EngramTable.suffix(),
+            "has fewer rows than the hash head ranges reach",
+        ));
+    }
+    Ok(crate::Qwen4Config {
+        streams,
+        mixer_rank: required("hyper_connection.low_rank")?,
+        indexer_heads: required("attention.indexer.head_count")?,
+        indexer_head_dim: required("attention.indexer.key_length")?,
+        sparse_budget,
+        sparse_block: sparse_block as u32,
+        engram,
+    })
 }

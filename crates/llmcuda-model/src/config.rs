@@ -384,6 +384,146 @@ impl K2Config {
     }
 }
 
+/// Most n-gram orders a file may declare (llama.cpp's `LLAMA_MAX_PLE_NGRAM`).
+pub const ENGRAM_MAX_NGRAM: usize = 8;
+/// Most hash heads a file may declare (llama.cpp's `LLAMA_MAX_PLE_HEADS`).
+pub const ENGRAM_MAX_HEADS: usize = 64;
+
+/// The n-gram hash embedding Qwen4 adds to the residual at one layer, the
+/// table Qwen calls Engram and llama.cpp calls PLE (`per_layer_token_embd`).
+///
+/// Every position hashes its last `2..=ngram` tokens, `heads_per_ngram`
+/// times each, and gathers one `row_dim`-wide row of the table per hash:
+///
+/// ```text
+/// mixed_n = (t[p] * m[0]) ^ ... ^ (t[p - n + 1] * m[n - 1])     (u64, wrapping)
+/// row     = mixed_n % head_rows[h] + head_offsets[h]
+/// ```
+///
+/// Read from `qwen4exp.ple.*`, following
+/// `llama_model_qwen4exp::load_arch_hparams` and
+/// `llm_graph_input_qwen4exp_ple::set_input` in llama.cpp's
+/// `src/models/qwen4exp.cpp`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EngramConfig {
+    /// The one layer whose input the embedding is added to.
+    pub layer: u32,
+    /// Longest n-gram hashed; orders `2..=ngram` each get their own heads.
+    pub ngram: u32,
+    /// Hash heads per n-gram order.
+    pub heads_per_ngram: u32,
+    /// Taps of the causal depthwise convolution over the gated value, which
+    /// is dilated by `ngram`.
+    pub conv_kernel: u32,
+    /// The token that resets the n-gram window and stands in for positions
+    /// before the sequence start.
+    pub eos_token: u32,
+    /// The token an image position hashes as.
+    pub image_token: u32,
+    /// Width of one table row.
+    pub row_dim: u32,
+    /// Rows the file's table holds; converters pad it past [`Self::min_rows`].
+    pub table_rows: u64,
+    /// One multiplier per position of the window, newest token first.
+    pub multipliers: [u64; ENGRAM_MAX_NGRAM],
+    /// First table row of each head's range.
+    pub head_offsets: [u32; ENGRAM_MAX_HEADS],
+    /// Rows in each head's range, the modulus of its hash.
+    pub head_rows: [u32; ENGRAM_MAX_HEADS],
+}
+
+impl EngramConfig {
+    /// Hash heads in all: `(ngram - 1) * heads_per_ngram`.
+    pub const fn heads(&self) -> u32 {
+        (self.ngram - 1) * self.heads_per_ngram
+    }
+
+    /// Width of one position's gathered embedding, every head concatenated.
+    pub const fn embedding_dim(&self) -> u32 {
+        self.heads() * self.row_dim
+    }
+
+    /// Table rows the head ranges reach; the file's table may be padded past it.
+    pub fn min_rows(&self) -> u64 {
+        (0..self.heads() as usize)
+            .map(|h| u64::from(self.head_offsets[h]) + u64::from(self.head_rows[h]))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Positions of convolution history a sequence carries:
+    /// `(conv_kernel - 1) * ngram`.
+    pub const fn conv_history(&self) -> u32 {
+        (self.conv_kernel - 1) * self.ngram
+    }
+
+    /// The table rows one position gathers, in head order.
+    ///
+    /// `window` is the position's own token followed by its predecessors,
+    /// newest first, `ngram` entries long; `None` is a position before the
+    /// sequence start. An end-of-sequence token among the predecessors hides
+    /// itself and everything older, which all read as that token; the
+    /// position's own token never cuts its window.
+    pub fn rows(&self, window: &[Option<u32>], out: &mut [u32]) {
+        let n = self.ngram as usize;
+        assert_eq!(window.len(), n, "one window entry per n-gram position");
+        assert_eq!(out.len(), self.heads() as usize, "one row per head");
+        let mut ctx = [0u64; ENGRAM_MAX_NGRAM];
+        ctx[0] = u64::from(window[0].expect("a position has its own token"));
+        let mut cut = false;
+        for s in 1..n {
+            cut = cut || window[s].is_none_or(|t| t == self.eos_token);
+            ctx[s] = u64::from(if cut {
+                self.eos_token
+            } else {
+                window[s].expect("checked above")
+            });
+        }
+        let per = self.heads_per_ngram as usize;
+        let mut mixed = ctx[0].wrapping_mul(self.multipliers[0]);
+        for order in 2..=n {
+            mixed ^= ctx[order - 1].wrapping_mul(self.multipliers[order - 1]);
+            for g in 0..per {
+                let h = (order - 2) * per + g;
+                out[h] = (mixed % u64::from(self.head_rows[h])) as u32 + self.head_offsets[h];
+            }
+        }
+    }
+}
+
+/// What `qwen4exp` adds to the Qwen3.5 hybrid layout.
+///
+/// Read from `qwen4exp.hyper_connection.*`, `qwen4exp.attention.indexer.*`
+/// and `qwen4exp.attention.compress_ratios`, following
+/// `llama_model_qwen4exp::load_arch_hparams`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Qwen4Config {
+    /// Parallel residual streams. Each block reads a gated mean of them and
+    /// writes its output back to every stream with a per-stream weight; there
+    /// are no layer norms and no output norm.
+    pub streams: u32,
+    /// Bottleneck width of the stream mixers.
+    pub mixer_rank: u32,
+    /// Query heads of the sparse-attention indexer, over one shared key head.
+    pub indexer_heads: u32,
+    /// Width of an indexer head.
+    pub indexer_head_dim: u32,
+    /// Most positions an attention layer reads besides its incomplete last
+    /// block: the indexer keeps the best `sparse_budget / sparse_block` blocks.
+    pub sparse_budget: u32,
+    /// Positions per indexer block, in sequence order.
+    pub sparse_block: u32,
+    /// The n-gram hash embedding, when the file has one.
+    pub engram: Option<EngramConfig>,
+}
+
+impl Qwen4Config {
+    /// Width of the residual: every stream side by side.
+    pub const fn residual_dim(&self, hidden: u32) -> u32 {
+        self.streams * hidden
+    }
+}
+
 /// A decision head over the backbone's final hidden states (Cloudflare's
 /// `clef`): no text is generated, every answer option gets one score.
 ///
@@ -456,6 +596,9 @@ pub struct ModelConfig {
     pub decision: Option<DecisionConfig>,
     /// The looped architecture's geometry (`inkling2_loop`).
     pub inkling: Option<crate::inkling::InklingConfig>,
+    /// Hyper-connection streams, sparse attention and the n-gram embedding
+    /// (`qwen4exp`).
+    pub qwen4: Option<Qwen4Config>,
     /// The attention cache's element format. A serving choice; see
     /// [`KvCacheTypes`].
     pub kv_cache: KvCacheTypes,
@@ -501,6 +644,7 @@ impl ModelConfig {
             k2: None,
             decision: None,
             inkling: None,
+            qwen4: None,
             kv_cache: KvCacheTypes::F16,
         }
     }
@@ -560,6 +704,7 @@ impl ModelConfig {
             k2: None,
             decision: None,
             inkling: None,
+            qwen4: None,
             kv_cache: KvCacheTypes::F16,
         }
     }
@@ -615,6 +760,7 @@ impl ModelConfig {
             }),
             decision: None,
             inkling: None,
+            qwen4: None,
             kv_cache: KvCacheTypes::F16,
         }
     }

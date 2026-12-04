@@ -29,8 +29,8 @@ pub mod vision;
 pub mod weights;
 
 pub use config::{
-    AttentionConfig, DecisionConfig, DenseFfnConfig, FfnConfig, GdnConfig, K2Config, KvCacheType,
-    KvCacheTypes, LayerKind, ModelConfig, MoeConfig, UnknownArchitecture,
+    AttentionConfig, DecisionConfig, DenseFfnConfig, EngramConfig, FfnConfig, GdnConfig, K2Config,
+    KvCacheType, KvCacheTypes, LayerKind, ModelConfig, MoeConfig, Qwen4Config, UnknownArchitecture,
 };
 pub use dflash::DFlashConfig;
 pub use dspark::DSparkConfig;

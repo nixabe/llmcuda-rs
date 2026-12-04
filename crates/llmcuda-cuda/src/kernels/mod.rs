@@ -21,6 +21,7 @@ pub mod dspark;
 pub mod gdn;
 pub mod gdn_chunked;
 pub mod hgemm;
+mod hgemm_library;
 pub mod inkling;
 pub mod k2_gemm;
 pub mod k2_rope;
@@ -28,8 +29,10 @@ pub mod layer_ops;
 pub mod lm_head;
 pub mod mma;
 pub mod moe;
+pub mod q8_repack;
 pub mod qwen4;
 pub mod vision;
+mod vision_gemm;
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -296,3 +299,4 @@ extern "C" __global__ void ptx_cache_probe(float* out) { out[threadIdx.x] = 1.0f
 
 /// K2-Horizon grouped normalization, sigmoid routing and value projections.
 pub mod k2;
+pub mod k2_route;

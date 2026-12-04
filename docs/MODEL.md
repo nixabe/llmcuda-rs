@@ -855,8 +855,9 @@ full-attention applications keep llama.cpp's `block_q8_0` rows — 32 int8
 codes and a binary16 scale, `d = amax / 127`, `q = round(x / d)` — for all
 eight KV heads of a position: 136 bytes a head, 17 KiB a token against 32.
 A reader converts a code to `half(q * d)` and contracts as it does a
-binary16 cache. The sliding applications' rings stay binary16: they are
-fixed-size and short. Both halves are q8_0 or neither is.
+binary16 cache. The sliding applications' rings stay binary16 unless
+`--cache-type-swa q8_0` asks for the same rows there ([below](#the-rings-as-q8_0)).
+Both halves are q8_0 or neither is.
 
 **Passes** (`--prefill-chunk 256`). A ring holds the window and the widest
 pass, rounded up to a power of two, so passes of at most 256 rows halve
@@ -875,6 +876,51 @@ the most recent 32,768.
 A 254,087-token prompt took about ten minutes to prefill in this
 configuration; the eight full-attention applications read the whole cache
 for every row.
+
+**Not done.** One row of the table above could be smaller. It is
+deferred, not rejected:
+
+- **Narrower dispatch tiles, on CUDA.** A dispatch pads each expert's run
+  to a whole tile, and the expert scratch is by the slot: at the grouped
+  GEMM's 128 slots a 256-row pass is 2,048 pairs in 18,432 slots, 283 MiB;
+  at 32-slot tiles it is 6,144 slots, about 190 MiB less. The tile is the
+  dispatch's own and the backend's to choose (`dev::dispatch_tile`), and
+  the dispatch, gather, SiTU and combine kernels take it as an argument.
+  HIP has a grouped GEMM block for 32-token tiles and uses it up to 64
+  pairs an expert ([TOOLCHAIN.md](TOOLCHAIN.md#hip-the-amd-backend)); the
+  CUDA block is 128 tokens and nothing else, so CUDA's rows above stand.
+
+### The rings as q8_0
+
+`--cache-type-swa q8_0` (off by default) keeps the 40 sliding
+applications' rings as the same q8_0 rows: 17/32 of their 320 MiB at
+passes of up to 1,024 rows, 150 MiB less a sequence. Prefill and the decode
+step write a row at its position's place in the ring and every reader masks
+the row index the same way, so a ring of q8_0 rows reads as a q8_0 cache of
+every position does, to the bit (`bounded_sliding_caches_change_no_bits`
+with `LLMCUDA_CACHE_TYPE_SWA=q8_0`). The pager and the prefix snapshots
+count the rings in their format.
+
+What it costs, measured on a Radeon RX 9070 only (the CUDA path was not
+run): the IQ2_S file above against itself with binary16 caches, over
+4,096 positions of this repository's documentation in passes of 512
+(`inkling_quality`, a run `file@cache/rings`):
+
+| Full caches / rings | Perplexity | Mean KLD | p99 KLD | Top-1 agreement |
+| --- | ---: | ---: | ---: | ---: |
+| f16 / f16 (the reference) | 4.780 | — | — | — |
+| q8_0 / f16 | 4.784 | 0.0038 | 0.035 | 97.7% |
+| f16 / q8_0 | 4.779 | 0.0058 | 0.048 | 96.8% |
+| q8_0 / q8_0 | 4.772 | 0.0057 | 0.049 | 97.3% |
+
+About 0.002 of mean KLD on top of the full caches' q8_0, more than those
+cost on their own (40 sliding applications against 8 full ones); the two
+together, 0.006, are a tenth of the 0.054 the two-bit file costs above
+(another text, another reference). Speed: none measured on the RX 9070
+(`bench_inkling` at 49,152 positions in passes of 1,024, three
+interleaved pairs: prefill 1,573–1,577 tok/s against 1,577–1,582,
+decode 74.3–75.5 against 74.4–74.7). A switch for when 150 MiB decides
+what fits, not a default: it changes what the model computes.
 
 ## DSpark
 

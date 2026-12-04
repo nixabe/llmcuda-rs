@@ -563,7 +563,22 @@ cargo test --workspace --release -- --test-threads=1 # serialize GPU allocations
 cargo test --release -p llmcuda-kernels                 # references and harness
 cargo test --release -p llmcuda-kernels gdn             # the critical path
 cargo run -p llmcuda-cuda --bin probe    # device gate and milestone-00 spike
+cargo test --release -p llmcuda-hip                     # the HIP backend's conformance and kernel dialect
 ```
+
+`cargo test --workspace` builds the default features, which is the `cuda`
+engine and not the `hip` one. The engine's own tests under the other
+combinations are run by name — all of its integration tests belong to `cuda`
+and compile to nothing without it:
+
+```sh
+cargo test --release -p llmcuda-engine --features hip --lib                # both backends in one build
+cargo test --release -p llmcuda-engine --no-default-features --features hip
+```
+
+The HIP tests skip, and say so, on a host with no HIP runtime, exactly as the
+CUDA ones do with no CUDA driver. On a host with one vendor's card the other
+vendor's device tests have checked nothing.
 
 ### Live llama.cpp parity
 

@@ -1,9 +1,9 @@
 //! K2-Horizon operations, following IFM's llama.cpp `src/models/k2-horizon.cpp`.
 //! Routing bias affects selection only; original sigmoid scores are normalized
 //! with ggml's 2^-14 floor, then scaled. Grids and buffers are fixed per shape.
+use super::k2_route::{K2Route, K2RouteError, ROUTE_SRC};
 use super::moe::{ExpertQuant, MoeError};
-use crate::backend::Cuda;
-use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream};
+use crate::dev::{Cuda, CudaContext, CudaFunction, CudaSlice, CudaStream};
 use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
 use std::sync::Arc;
 
@@ -11,54 +11,6 @@ pub(crate) const K2_ROUTED_TILE: usize = 64;
 
 const SRC: &str = r#"
 extern "C" {
-// Parallel score evaluation and stable argmax. Equal scores select the lowest
-// expert index, as in the scalar scan. Lane zero retains the scalar top-k sum
-// order, so changing the reduction does not change the combine weights.
-__global__ void k2_route(const float* logits, const float* bias, int* ids, float* weights,
-                         int experts, int topk, float scale) {
-    int token = blockIdx.x;
-    __shared__ float p[512], selection[512], best_scores[4], sum;
-    __shared__ int best_ids[4], chosen;
-    for (int e = threadIdx.x; e < experts; e += blockDim.x) {
-        p[e] = 1.0f / (1.0f + expf(-logits[(long long)token*experts+e]));
-        selection[e] = p[e] + bias[e];
-    }
-    if (threadIdx.x == 0) sum = 0.0f;
-    __syncthreads();
-    for (int k = 0; k < topk; ++k) {
-        int best = 512;
-        float score = -__int_as_float(0x7f800000);
-        for (int e = threadIdx.x; e < experts; e += blockDim.x) {
-            float s = selection[e];
-            if (s > score || (s == score && e < best)) { score = s; best = e; }
-        }
-        for (int d = 16; d > 0; d >>= 1) {
-            float s = __shfl_down_sync(0xffffffff, score, d);
-            int e = __shfl_down_sync(0xffffffff, best, d);
-            if (s > score || (s == score && e < best)) { score = s; best = e; }
-        }
-        if ((threadIdx.x & 31) == 0) {
-            best_scores[threadIdx.x >> 5] = score;
-            best_ids[threadIdx.x >> 5] = best;
-        }
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            chosen = best_ids[0]; score = best_scores[0];
-            for (int w = 1; w < 4; ++w) {
-                float s = best_scores[w]; int e = best_ids[w];
-                if (s > score || (s == score && e < chosen)) { score = s; chosen = e; }
-            }
-            ids[token*topk+k] = chosen;
-            weights[token*topk+k] = p[chosen]; sum += p[chosen];
-            selection[chosen] = -__int_as_float(0x7f800000);
-        }
-        __syncthreads();
-    }
-    if (threadIdx.x == 0) {
-        sum = fmaxf(sum, 6.103515625e-5f);
-        for (int k = 0; k < topk; ++k) weights[token*topk+k] = (weights[token*topk+k] / sum) * scale;
-    }
-}
 // One warp per output row, four consecutive contraction elements per lane.
 // `quant=5` is a dense fp32 matrix, used by the FFN router.
 // Routed output is [token][topk][rows]; ids are consumed on-device.
@@ -285,7 +237,7 @@ impl K2Dispatch {
 /// Compiled operations, shared across layers and shapes.
 pub struct K2Kernels {
     norm: CudaFunction,
-    route: CudaFunction,
+    route: K2Route,
     project: CudaFunction,
     project_tiles: [CudaFunction; 2],
     dispatch: CudaFunction,
@@ -298,14 +250,14 @@ pub struct K2Kernels {
     combine_residual: CudaFunction,
     gate: CudaFunction,
 }
-/// The compiled source: the quant unpackers `MOE_SRC` already has, then the K2
-/// kernels.
+/// The compiled source: the quant unpackers `MOE_SRC` already has, the
+/// router, then the K2 kernels.
 pub(crate) fn source() -> String {
     let prologue = super::moe::MOE_SRC
         .split("// The GEMM prologue, with the format")
         .next()
         .unwrap();
-    format!("{prologue}\n{SRC}")
+    format!("{prologue}\nextern \"C\" {{\n{ROUTE_SRC}}}\n{SRC}")
 }
 impl K2Kernels {
     /// Reuse the existing, tested quant unpackers; compile only their helpers.
@@ -317,7 +269,7 @@ impl K2Kernels {
         let rust = super::load_rust_kernels(ctx)?;
         Ok(Self {
             norm: Cuda::kernel(&rust, "k2_norm")?,
-            route: Cuda::kernel(&module, "k2_route")?,
+            route: K2Route::from_module(&module).map_err(route_error)?,
             project: Cuda::kernel(&module, "k2_project")?,
             project_tiles: [
                 Cuda::kernel(&module, "k2_project_b4")?,
@@ -389,40 +341,9 @@ impl K2Kernels {
         topk: usize,
         scale: f32,
     ) -> Result<(), MoeError> {
-        let experts = bias.len();
-        if experts == 0
-            || experts > 512
-            || topk == 0
-            || topk > experts
-            || !logits.len().is_multiple_of(experts)
-        {
-            return Err(MoeError::WrongElementCount {
-                which: "K2 route geometry",
-                expected: 512,
-                found: experts,
-            });
-        }
-        let tokens = logits.len() / experts;
-        check("K2 route ids", tokens * topk, ids.len())?;
-        check("K2 route weights", tokens * topk, weights.len())?;
-        let cfg = LaunchDims {
-            grid_dim: (tokens as u32, 1, 1),
-            block_dim: (128, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        let (experts, topk) = (experts as i32, topk as i32);
-        unsafe {
-            Cuda::launch(stream, &self.route)
-                .arg(logits)
-                .arg(bias)
-                .arg(ids)
-                .arg(weights)
-                .arg(&experts)
-                .arg(&topk)
-                .arg(&scale)
-                .launch(cfg)
-        }?;
-        Ok(())
+        self.route
+            .route(stream, logits, bias, ids, weights, topk, scale)
+            .map_err(route_error)
     }
     /// Dense or selected stacked projections; all launch dimensions are fixed.
     #[allow(clippy::too_many_arguments)]
@@ -852,6 +773,22 @@ impl K2Kernels {
                 .launch(cfg)
         }?;
         Ok(())
+    }
+}
+/// The router's errors, as this set reports them.
+fn route_error(e: K2RouteError) -> MoeError {
+    match e {
+        K2RouteError::Compile(m) => MoeError::Compile(m),
+        K2RouteError::Driver(e) => MoeError::Driver(e),
+        K2RouteError::WrongElementCount {
+            which,
+            expected,
+            found,
+        } => MoeError::WrongElementCount {
+            which,
+            expected,
+            found,
+        },
     }
 }
 fn check(which: &'static str, expected: usize, found: usize) -> Result<(), MoeError> {

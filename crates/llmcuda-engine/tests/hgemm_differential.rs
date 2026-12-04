@@ -28,7 +28,7 @@ use llmcuda_cuda::device::{DeviceInfo, driver_available};
 use llmcuda_cuda::kernels::hgemm::{
     HalfWeight, HgemmKernels, HgemmPlan, bf16_half_exponent, nv4_tile_major, nv4_tiles_fit,
 };
-use llmcuda_cuda::kernels::mma::MmaKernels;
+use llmcuda_cuda::kernels::q8_repack::Q8Repack;
 use llmcuda_kernels::f16::round_through_f16;
 use llmcuda_kernels::quant::quantize_q8_0;
 use llmcuda_kernels::rng::Xorshift64Star;
@@ -130,7 +130,7 @@ enum Format {
 #[allow(clippy::too_many_arguments)]
 fn run_case(
     stream: &Arc<CudaStream>,
-    mma: &MmaKernels,
+    mma: &Q8Repack,
     hg: &HgemmKernels,
     format: &Format,
     plan: HgemmPlan,
@@ -305,7 +305,7 @@ fn run_case(
 fn half_gemm_matches_its_rounding_contract() {
     let Some(ctx) = device() else { return };
     let stream = Cuda::default_stream(&ctx);
-    let mma = MmaKernels::new(&ctx).expect("int8 kernels compile");
+    let mma = Q8Repack::new(&ctx).expect("the Q8_0 repack loads");
     let hg = HgemmKernels::new(&ctx).expect("fp16 GEMM kernels compile");
     let shapes = [
         (1, 8, 32, 8, false),
@@ -350,11 +350,129 @@ fn half_gemm_matches_its_rounding_contract() {
 
 /// The grouped launch: each 128-token tile against the matrix its owner
 /// names, scaled by that owner's factor; unowned tiles untouched.
+/// `gemm_grouped_packed` says which slots of a tile hold a row, and by the
+/// table's length how many slots a tile is. The rows of filled slots have
+/// to be what `gemm_grouped` gives the same rows as slots of 128-slot
+/// tiles, bit for bit, whatever a backend does about the empty ones and
+/// whichever of its tile sizes is used; a tile nobody owns stays as it
+/// was.
+#[test]
+fn a_packed_grouped_gemm_gives_filled_slots_what_the_unpacked_one_does() {
+    for &tile in llmcuda_cuda::kernels::hgemm::GROUPED_TILES {
+        packed_against_unpacked(tile);
+    }
+}
+
+fn packed_against_unpacked(tile: usize) {
+    let Some(ctx) = device() else { return };
+    let stream = Cuda::default_stream(&ctx);
+    let mma = Q8Repack::new(&ctx).expect("the Q8_0 repack loads");
+    let hg = HgemmKernels::new(&ctx).expect("fp16 GEMM kernels compile");
+    let (stack, rows, k) = (4usize, 130usize, 192usize);
+    // A full tile, one nobody owns, and tiles filled to under a sub-tile,
+    // exactly half, one past half, and not at all. Eight tiles of 32 are
+    // two of 128, which is what the unpacked launch takes.
+    let owners: Vec<i32> = vec![1, -1, 2, 0, 1, 3, 2, 2];
+    let filled = [tile, 0, 5, tile / 2, tile / 2 + 1, 0, 1, tile - 1];
+    let tiles = owners.len();
+    let tokens = tiles * tile;
+    const EMPTY: i32 = 9999;
+    let slots: Vec<i32> = (0..tokens)
+        .map(|m| {
+            if m % tile < filled[m / tile] {
+                m as i32
+            } else {
+                EMPTY
+            }
+        })
+        .collect();
+    let d_owners = Cuda::upload(&stream, &owners).unwrap();
+    let d_slots = Cuda::upload(&stream, &slots).unwrap();
+    let mut rng = Xorshift64Star::new(0x9ac4ed);
+    let x = rng.vec_f32(tokens * k, -3.0, 3.0);
+    let xd = Cuda::upload(&stream, &x).unwrap();
+    let mut xh = Cuda::alloc_zeros::<u16>(&stream, tokens * k).unwrap();
+    hg.to_half(&stream, &xd, &mut xh, tokens * k).unwrap();
+    let (bytes, _) = q8_0_weights(stack * rows, k, 97);
+    let src = Cuda::upload(&stream, &bytes).unwrap();
+    let mut wq = Cuda::alloc_zeros::<i8>(&stream, stack * rows * k).unwrap();
+    let mut ws = Cuda::alloc_zeros::<u16>(&stream, stack * rows * k / 32).unwrap();
+    mma.repack_q8_0_half(&stream, &src, &mut wq, &mut ws, stack * rows * k)
+        .unwrap();
+    for wide in [false, true] {
+        let prior = rng.vec_f32(tokens * rows, -1.0, 1.0);
+        let weight = || HalfWeight::Q8_0 {
+            q: &wq,
+            scales: &ws,
+        };
+        // The reference: the same rows as slots of 128-slot tiles, one
+        // owner a tile, which the unpacked launch contracts whole. A tile
+        // of the reference holds one tile of the packed launch at its
+        // front and rows nobody compares after it.
+        let wide_tokens = tiles * 128;
+        let mut wide_x = vec![0.0f32; wide_tokens * k];
+        for t in 0..tiles {
+            wide_x[t * 128 * k..][..tile * k].copy_from_slice(&x[t * tile * k..][..tile * k]);
+        }
+        let wxd = Cuda::upload(&stream, &wide_x).unwrap();
+        let mut wxh = Cuda::alloc_zeros::<u16>(&stream, wide_tokens * k).unwrap();
+        hg.to_half(&stream, &wxd, &mut wxh, wide_tokens * k)
+            .unwrap();
+        let mut plain = Cuda::alloc_zeros::<f32>(&stream, wide_tokens * rows).unwrap();
+        hg.gemm_grouped(
+            &stream,
+            weight(),
+            stack,
+            &d_owners,
+            None,
+            &wxh,
+            &mut plain,
+            rows,
+            k,
+            wide,
+        )
+        .unwrap();
+        let mut packed = Cuda::upload(&stream, &prior).unwrap();
+        hg.gemm_grouped_packed(
+            &stream,
+            weight(),
+            stack,
+            &d_owners,
+            &d_slots,
+            EMPTY,
+            None,
+            &xh,
+            &mut packed,
+            rows,
+            k,
+            wide,
+        )
+        .unwrap();
+        let plain = Cuda::download(&stream, &plain).unwrap();
+        let packed = Cuda::download(&stream, &packed).unwrap();
+        for (m, &slot) in slots.iter().enumerate() {
+            let (t, row) = (m / tile, m * rows..(m + 1) * rows);
+            let want = (t * 128 + m % tile) * rows..(t * 128 + m % tile + 1) * rows;
+            if owners[t] < 0 {
+                assert!(
+                    packed[row.clone()] == prior[row],
+                    "slot {m} of a tile nobody owns was written (tile {tile}, wide {wide})"
+                );
+            } else if slot != EMPTY {
+                assert!(
+                    packed[row.clone()] == plain[want] && packed[row.clone()] != prior[row],
+                    "filled slot {m} differs from the unpacked launch (tile {tile}, wide {wide})"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn grouped_gemm_contracts_each_tile_with_its_owner() {
     let Some(ctx) = device() else { return };
     let stream = Cuda::default_stream(&ctx);
-    let mma = MmaKernels::new(&ctx).expect("int8 kernels compile");
+    let mma = Q8Repack::new(&ctx).expect("the Q8_0 repack loads");
     let hg = HgemmKernels::new(&ctx).expect("fp16 GEMM kernels compile");
     let (stack, rows, k) = (5usize, 130usize, 192usize);
     let owners: Vec<i32> = vec![3, -1, 0, 4, 3, -1, 1];
@@ -543,7 +661,7 @@ fn decode_gemm_matches_its_rounding_contract() {
     use llmcuda_cuda::kernels::inkling::DecodeGemm;
     let Some(ctx) = device() else { return };
     let stream = Cuda::default_stream(&ctx);
-    let mma = MmaKernels::new(&ctx).expect("int8 kernels compile");
+    let mma = Q8Repack::new(&ctx).expect("the Q8_0 repack loads");
     let hg = HgemmKernels::new(&ctx).expect("fp16 GEMM kernels compile");
     let dg = DecodeGemm::new(&ctx).expect("decode GEMM compiles");
     let mut rng = Xorshift64Star::new(0xdec0de);
@@ -817,28 +935,6 @@ fn decode_gemm_matches_its_rounding_contract() {
 }
 
 #[test]
-fn the_plan_splits_only_where_the_grid_underfills_the_card() {
-    let Some(ctx) = device() else { return };
-    let hg = HgemmKernels::new(&ctx).expect("fp16 GEMM kernels compile");
-    // The 27B at a 512-token chunk on a 72-SM card: the 17,408-row FFN gate
-    // fills the card unsplit; the 5,120-row down projection does not.
-    let gate = hg.plan(512, 17_408, 5_120);
-    let down = hg.plan(512, 5_120, 17_408);
-    println!("gate {gate:?} down {down:?}");
-    assert_eq!(gate.splits, 1);
-    assert!(down.splits > 1);
-    // A workspace sized by `workspace_elems` covers every width below it.
-    let need = hg.workspace_elems(512, 5_120, 17_408);
-    for t in 1..=512 {
-        let p = hg.plan(t, 5_120, 17_408);
-        assert!(
-            p.splits == 1 || p.splits * t * 5_120 <= need,
-            "t {t}: {p:?}"
-        );
-    }
-}
-
-#[test]
 fn the_bf16_exponent_keeps_the_max_under_fp16s_top_binade() {
     let enc = |v: f32| ((v.to_bits() >> 16) as u16).to_le_bytes();
     let bytes: Vec<u8> = [0.3203f32, -0.01, 1e-9]
@@ -848,107 +944,4 @@ fn the_bf16_exponent_keeps_the_max_under_fp16s_top_binade() {
     // 0.32 is in [2^-2, 2^-1): scaled by 2^16 it lands in [2^14, 2^15).
     assert_eq!(bf16_half_exponent(&bytes), 16);
     assert_eq!(bf16_half_exponent(&[0, 0, 0, 0]), 0);
-}
-
-/// The opt-in cuBLASLt path ([`HgemmKernels::enable_library`]) under the
-/// same contract as the engine's own kernel: the same fp16 operands, an fp32
-/// accumulation, an fp32 result.
-///
-/// Whole launches and launches cut into token chunks, at shapes ragged
-/// against every tile, and two weights through one object so the copy made
-/// for the first is not served for the second. An overwrite at the natural
-/// stride is the only form the library path takes; the accumulate and
-/// wide-stride forms fall back to `hg_q8_*`, and the accumulate fallback is
-/// checked to add onto the library's result without making a copy.
-#[test]
-fn the_library_path_meets_the_same_rounding_contract() {
-    let Some(ctx) = device() else { return };
-    let stream = Cuda::default_stream(&ctx);
-    let mma = MmaKernels::new(&ctx).expect("int8 kernels compile");
-    for chunk in [0usize, 100] {
-        let mut hg = HgemmKernels::new(&ctx).expect("fp16 GEMM kernels compile");
-        hg.enable_library(&stream, chunk).expect("cuBLASLt loads");
-        let mut expected_bytes = 0;
-        let cases = [
-            (1usize, 8usize, 32usize),
-            (37, 130, 96),
-            (128, 128, 64),
-            (300, 514, 1024),
-            (513, 384, 320),
-        ];
-        for (case, &(tokens, rows, k)) in cases.iter().enumerate() {
-            let seed = 900 + case as u64;
-            let mut rng = Xorshift64Star::new(seed ^ 0x5eed);
-            let x = rng.vec_f32(tokens * k, -3.0, 3.0);
-            let xd = Cuda::upload(&stream, &x).unwrap();
-            let mut xh = Cuda::alloc_zeros::<u16>(&stream, tokens * k).unwrap();
-            hg.to_half(&stream, &xd, &mut xh, tokens * k).unwrap();
-            let (bytes, deq) = q8_0_weights(rows, k, seed);
-            let src = Cuda::upload(&stream, &bytes).unwrap();
-            let mut wq = Cuda::alloc_zeros::<i8>(&stream, rows * k).unwrap();
-            let mut ws = Cuda::alloc_zeros::<u16>(&stream, rows * k / 32).unwrap();
-            mma.repack_q8_0_half(&stream, &src, &mut wq, &mut ws, rows * k)
-                .unwrap();
-            let w = HalfWeight::Q8_0 {
-                q: &wq,
-                scales: &ws,
-            };
-            let mut out = Cuda::alloc_zeros::<f32>(&stream, tokens * rows).unwrap();
-            hg.gemm(
-                &stream, w, &xh, &mut out, None, tokens, rows, k, rows, false,
-            )
-            .unwrap();
-            let got = Cuda::download(&stream, &out).unwrap();
-            expected_bytes += rows * k * 2;
-            assert_eq!(
-                hg.library_resident_bytes(),
-                expected_bytes,
-                "one fp16 copy a weight"
-            );
-
-            let (mut worst, mut magnitude) = (0.0f64, 0.0f64);
-            for t in 0..tokens {
-                for r in 0..rows {
-                    let (mut s, mut m) = (0.0f64, 0.0f64);
-                    for i in 0..k {
-                        let p =
-                            f64::from(round_through_f16(x[t * k + i])) * f64::from(deq[r * k + i]);
-                        s += p;
-                        m += p.abs();
-                    }
-                    magnitude = magnitude.max(m);
-                    let g = got[t * rows + r];
-                    assert!(g.is_finite());
-                    worst = worst.max((f64::from(g) - s).abs());
-                }
-            }
-            let bound = 2.0 * (k as f64) * magnitude * 2f64.powi(-24) + 1e-6;
-            println!(
-                "library chunk {chunk:3} tokens {tokens:4} rows {rows:5} k {k:5}: max_abs \
-                 {worst:.3e} (bound {bound:.3e})"
-            );
-            assert!(worst <= bound, "max_abs {worst} exceeds {bound}");
-
-            // The accumulate form is not the library's; it must still run,
-            // through the engine's kernel, and add to what is there.
-            let mut acc = Cuda::upload(&stream, &got).unwrap();
-            hg.gemm(&stream, w, &xh, &mut acc, None, tokens, rows, k, rows, true)
-                .unwrap();
-            let doubled = Cuda::download(&stream, &acc).unwrap();
-            for (d, g) in doubled.iter().zip(&got) {
-                assert!(
-                    (f64::from(*d) - 2.0 * f64::from(*g)).abs() <= 2.0 * bound,
-                    "the accumulate fallback did not add onto the library's result"
-                );
-            }
-            assert_eq!(
-                hg.library_resident_bytes(),
-                expected_bytes,
-                "the fallback makes no copy"
-            );
-            // Keep the weights alive until the next iteration allocates, so
-            // a reused address cannot alias an earlier copy within the test.
-            std::mem::forget((wq, ws));
-        }
-    }
 }

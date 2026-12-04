@@ -9,11 +9,9 @@
 //! token count and the dispatch capacity, and a tile no expert owns exits on
 //! the device ([`InkDispatch`]).
 
-use crate::backend::Cuda;
+use crate::dev::{Cuda, CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError};
 use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
 use std::sync::Arc;
-
-use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError};
 
 /// Slots per dispatch tile: the token tile of the fp16 GEMM.
 pub const INK_TILE: usize = super::hgemm::HGEMM_BM;
@@ -82,10 +80,14 @@ const REDUCE_SHARED: u32 = 8 * 4;
 /// Device-side grouping of `(token, expert)` pairs into expert-owned tiles.
 ///
 /// `sorted` lists pair ids by expert, each expert's run padded to whole
-/// [`INK_TILE`]-slot tiles with the sentinel `pairs`; `owners[tile]` is the
-/// expert a tile belongs to, or negative. `slot_of[pair]` is where the pair
-/// landed. The capacity is the natural tile count plus one padded run per
-/// expert that can hold a pair, so no routing can overflow it.
+/// tiles with the sentinel `pairs`; `owners[tile]` is the expert a tile
+/// belongs to, or negative. `slot_of[pair]` is where the pair landed. The
+/// capacity is the natural tile count plus one padded run per expert that
+/// can hold a pair, so no routing can overflow it.
+///
+/// A tile is [`Self::tile`] slots: [`INK_TILE`], or fewer where the backend
+/// has a grouped GEMM block for fewer and the pass is small enough that
+/// the padding, a tile an expert, would be most of the slots.
 pub struct InkDispatch {
     counts: CudaSlice<i32>,
     starts: CudaSlice<i32>,
@@ -95,6 +97,7 @@ pub struct InkDispatch {
     tokens: usize,
     topk: usize,
     experts: usize,
+    tile: usize,
 }
 
 impl InkDispatch {
@@ -112,17 +115,29 @@ impl InkDispatch {
         // An expert's run is padded to a whole tile only if it has a pair,
         // and no more experts have one than there are pairs.
         let pairs = tokens * topk;
-        let capacity = pairs.div_ceil(INK_TILE) + experts.min(pairs);
+        let tile = crate::dev::dispatch_tile(pairs, experts);
+        if !super::hgemm::GROUPED_TILES.contains(&tile) {
+            return Err(InklingError::Shape(
+                "a dispatch tile the grouped GEMM has no block for",
+            ));
+        }
+        let capacity = pairs.div_ceil(tile) + experts.min(pairs);
         Ok(Self {
             counts: Cuda::alloc_zeros::<i32>(stream, experts * 128)?,
             starts: Cuda::alloc_zeros::<i32>(stream, experts)?,
-            sorted: Cuda::alloc_zeros::<i32>(stream, capacity * INK_TILE)?,
+            sorted: Cuda::alloc_zeros::<i32>(stream, capacity * tile)?,
             owners: Cuda::alloc_zeros::<i32>(stream, capacity)?,
             slot_of: Cuda::alloc_zeros::<i32>(stream, tokens * topk)?,
             tokens,
             topk,
             experts,
+            tile,
         })
+    }
+
+    /// Slots a tile holds.
+    pub fn tile(&self) -> usize {
+        self.tile
     }
 
     /// Tiles the launch grids cover.
@@ -130,7 +145,7 @@ impl InkDispatch {
         self.owners.len()
     }
 
-    /// Slots: `tiles * INK_TILE`.
+    /// Slots: `tiles * tile`.
     pub fn slots(&self) -> usize {
         self.sorted.len()
     }
@@ -140,9 +155,15 @@ impl InkDispatch {
         &self.owners
     }
 
-    /// Pair ids by slot.
+    /// Pair ids by slot, [`Self::pairs`] where a slot holds none: an
+    /// expert's run is its pairs, then that mark to the end of a tile.
     pub fn sorted(&self) -> &CudaSlice<i32> {
         &self.sorted
+    }
+
+    /// Pairs a routing has, which is also what marks an empty slot.
+    pub fn pairs(&self) -> usize {
+        self.tokens * self.topk
     }
 
     /// Slot by pair id.
@@ -156,6 +177,10 @@ pub struct InklingKernels {
     embed: CudaFunction,
     linear: CudaFunction,
     mix: CudaFunction,
+    /// `ink_mix` over several sets of queries in one launch, where the
+    /// backend has it (HIP); [`Self::mix_groups`] launches `mix` once a set
+    /// where it does not.
+    mix_groups: Option<CudaFunction>,
     ctrl_pair: CudaFunction,
     ctrl_apply: CudaFunction,
     conv: CudaFunction,
@@ -183,8 +208,12 @@ impl InklingKernels {
         let m = super::load_rust_kernels(ctx)?;
         let mma = Cuda::load(
             ctx,
-            &Cuda::compile(ctx, ATTN_MMA_SRC, "inkling attention")
-                .map_err(|_| InklingError::Shape("the attention kernel failed to compile"))?,
+            &Cuda::compile(
+                ctx,
+                crate::dev::source("inkling attention", ATTN_MMA_SRC),
+                "inkling attention",
+            )
+            .map_err(|_| InklingError::Shape("the attention kernel failed to compile"))?,
         )?;
         Ok(Self {
             attn_mma: Cuda::kernel(&mma, "ink_attn_mma")?,
@@ -195,6 +224,7 @@ impl InklingKernels {
             embed: Cuda::kernel(&m, "ink_embed")?,
             linear: Cuda::kernel(&m, "ink_linear")?,
             mix: Cuda::kernel(&m, "ink_mix")?,
+            mix_groups: Cuda::kernel(&m, "ink_mix_groups").ok(),
             ctrl_pair: Cuda::kernel(&m, "ink_ctrl_pair")?,
             ctrl_apply: Cuda::kernel(&m, "ink_ctrl_apply")?,
             conv: Cuda::kernel(&m, "ink_conv")?,
@@ -307,6 +337,66 @@ impl InklingKernels {
         // SAFETY: lengths checked; 256 threads and one f32 of dynamic shared
         // memory per warp, as the reductions require.
         unsafe { b.launch(cfg((tokens, 1, 1), 256, REDUCE_SHARED)) }?;
+        Ok(())
+    }
+
+    /// [`Self::mix`] for `groups` sets of queries over one stack: `queries`
+    /// is `[groups][n_queries][n]` and `out` `[groups][n_queries][tokens][n]`,
+    /// each group what `mix` makes of its own queries.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mix_groups(
+        &self,
+        stream: &Arc<CudaStream>,
+        stack: &CudaSlice<f32>,
+        queries: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        n: usize,
+        states: usize,
+        n_queries: usize,
+        tokens: usize,
+        groups: usize,
+    ) -> Result<(), InklingError> {
+        if states == 0 || states > MIX_MAX_STATES || n_queries == 0 || n_queries > MIX_MAX_QUERIES {
+            return Err(InklingError::Shape(
+                "mix takes 1..=8 states and 1..=4 queries",
+            ));
+        }
+        need("mix stack", stack.len(), states * tokens * n)?;
+        need("mix queries", queries.len(), groups * n_queries * n)?;
+        need("mix out", out.len(), groups * n_queries * tokens * n)?;
+        let Some(kernel) = &self.mix_groups else {
+            let (q_len, o_len) = (n_queries * n, n_queries * tokens * n);
+            for g in 0..groups {
+                let q_at = Cuda::address(queries, stream).element::<f32>(g * q_len);
+                let o_at = Cuda::address(out, stream).element::<f32>(g * o_len);
+                // SAFETY: both ranges are inside their buffers (checked
+                // above); the views are never dropped, so never freed, and
+                // do not outlive this call.
+                let (q, mut o) = unsafe {
+                    (
+                        core::mem::ManuallyDrop::new(Cuda::borrow_address::<f32>(
+                            stream, q_at, q_len,
+                        )),
+                        core::mem::ManuallyDrop::new(Cuda::borrow_address::<f32>(
+                            stream, o_at, o_len,
+                        )),
+                    )
+                };
+                self.mix(stream, stack, &q, &mut o, n, states, n_queries, tokens)?;
+            }
+            return Ok(());
+        };
+        let (n_i, s, q, t) = (n as i32, states as i32, n_queries as i32, tokens as i32);
+        let mut b = Cuda::launch(stream, kernel);
+        b.arg(stack)
+            .arg(queries)
+            .arg(&mut *out)
+            .arg(&n_i)
+            .arg(&s)
+            .arg(&q)
+            .arg(&t);
+        // SAFETY: lengths checked; as `mix`, a block row a group.
+        unsafe { b.launch(cfg((tokens, groups, 1), 256, REDUCE_SHARED)) }?;
         Ok(())
     }
 
@@ -651,7 +741,7 @@ impl InklingKernels {
         }
         let src_ptr = Cuda::address(src, stream).raw() + (src_row * width * 2) as u64;
         let dst_ptr = Cuda::address(dst, stream).raw() + (dst_row * row_units * 2) as u64;
-        let (null, n, kv, which) = (0u64, rows as i32, kv_heads as i32, 0i32);
+        let (null, n, kv, which, mask) = (0u64, rows as i32, kv_heads as i32, 0i32, i32::MAX);
         let mut b = Cuda::launch(stream, &self.kv_q8);
         b.arg(&src_ptr)
             .arg(&dst_ptr)
@@ -659,7 +749,8 @@ impl InklingKernels {
             .arg(&null)
             .arg(&n)
             .arg(&kv)
-            .arg(&which);
+            .arg(&which)
+            .arg(&mask);
         // SAFETY: both ranges were length-checked above; the grid masks
         // every block past `rows`.
         unsafe { b.launch(cfg(((rows * kv_heads * 4).div_ceil(128), 1, 1), 128, 0)) }?;
@@ -757,7 +848,7 @@ impl InklingKernels {
     ) -> Result<(), InklingError> {
         need("dispatch ids", ids.len(), d.tokens * d.topk)?;
         let pairs = (d.tokens * d.topk) as i32;
-        let (experts, capacity, tile) = (d.experts as i32, d.owners.len() as i32, INK_TILE as i32);
+        let (experts, capacity, tile) = (d.experts as i32, d.owners.len() as i32, d.tile as i32);
         let per_expert = cfg((d.experts, 1, 1), 128, 0);
         // SAFETY: one block an expert with disjoint counts and padded runs;
         // the capacity includes one padded run per expert.
@@ -799,7 +890,7 @@ impl InklingKernels {
         need("gather x", x.len(), d.tokens * n)?;
         need("gather xs", xs.len(), d.slots() * n)?;
         let (n_i, topk) = (n as i32, d.topk as i32);
-        let (pairs, tile) = ((d.tokens * d.topk) as i32, INK_TILE as i32);
+        let (pairs, tile) = ((d.tokens * d.topk) as i32, d.tile as i32);
         let grid = cfg((d.slots(), n.div_ceil(256), 1), 256, 0);
         let mut b = Cuda::launch(stream, &self.gather_half);
         b.arg(x)
@@ -832,7 +923,7 @@ impl InklingKernels {
     ) -> Result<(), InklingError> {
         need("situ gate_up", gate_up.len(), d.slots() * 2 * width)?;
         need("situ out", out.len(), d.slots() * width)?;
-        let (w, tile) = (width as i32, INK_TILE as i32);
+        let (w, tile) = (width as i32, d.tile as i32);
         let mut b = Cuda::launch(stream, &self.situ_half);
         b.arg(gate_up)
             .arg(&d.owners)
@@ -977,13 +1068,14 @@ __device__ __forceinline__ void am_vals_q8(const void* cache, long long row, int
 // q8_0 cache rows: per 32-element block d = amax / 127 and q = round(x / d),
 // llama.cpp's quantize_row_q8_0_ref. Row `r` goes to `dst + r * row bytes`,
 // or with `ptrs` to position `pos[r]` of the cache `ptrs[r * 6 + which]`
-// names (a decode step's rows, each in its own sequence).
+// names (a decode step's rows, each in its own sequence), at cache row
+// `pos[r] & mask`.
 //
 // One thread a block. grid: ceil(rows * kv_heads * 4 / 128), 128 threads.
 extern "C" __global__ void __launch_bounds__(128) ink_kv_q8_rows(
     const unsigned short* __restrict__ src, unsigned char* __restrict__ dst,
     const unsigned long long* __restrict__ ptrs, const int* __restrict__ pos,
-    int rows, int kv_heads, int which
+    int rows, int kv_heads, int which, int mask
 ) {
     const int blocks = kv_heads * 4;
     const int idx = blockIdx.x * 128 + threadIdx.x;
@@ -1000,7 +1092,7 @@ extern "C" __global__ void __launch_bounds__(128) ink_kv_q8_rows(
     const float d = amax / 127.0f;
     const float id = d != 0.0f ? 1.0f / d : 0.0f;
     unsigned char* out = ptrs
-        ? (unsigned char*)ptrs[row * 6 + which] + (long long)pos[row] * (kv_heads * 136)
+        ? (unsigned char*)ptrs[row * 6 + which] + (long long)(pos[row] & mask) * (kv_heads * 136)
         : dst + (long long)row * (kv_heads * 136);
     unsigned w[8];
 #pragma unroll
@@ -2051,8 +2143,12 @@ fn dg_format(w: &HalfWeight<'_>, rows: usize, k: usize) -> (usize, f32, f32, i64
 impl DecodeGemm {
     /// Compile for the context's device.
     pub fn new(ctx: &Arc<CudaContext>) -> Result<Self, InklingError> {
-        let ptx = Cuda::compile(ctx, DG_SRC, "inkling decode gemm")
-            .map_err(|_| InklingError::Shape("the decode GEMM failed to compile"))?;
+        let ptx = Cuda::compile(
+            ctx,
+            crate::dev::source("inkling decode gemm", DG_SRC),
+            "inkling decode gemm",
+        )
+        .map_err(|_| InklingError::Shape("the decode GEMM failed to compile"))?;
         let m = Cuda::load(ctx, &ptx)?;
         Ok(Self {
             dense: [
@@ -2134,13 +2230,10 @@ impl DecodeGemm {
             .arg(&wscale)
             .arg(&beta)
             .arg(&lb);
+        // How many warps share a block's contraction is the backend's to
+        // say: what it trades is a property of the device.
+        let warps = crate::dev::decode_gemm_warps(k as u32);
         // SAFETY: every caller length-checks its operands against the grid.
-        // About four and a half 64-element chunks a warp: fewer and the
-        // block's fixed work (its barrier, the partial sums) shows, more and
-        // a warp is bound by the latency of its own loads. Measured on the
-        // down projection, K 1,152: 308 GB/s at eight warps, 339 at four,
-        // 292 at two; K 2,304 is best at eight (bench_inkling_dg).
-        let warps = ((k as u32 / 64 * 2 + 4) / 9).clamp(1, 8);
         unsafe { b.launch(cfg((grid.0, grid.1, 1), 32 * warps, 0)) }?;
         Ok(())
     }
@@ -2439,6 +2532,9 @@ pub struct InklingDecodeKernels {
     attn: CudaFunction,
     attn_mma: CudaFunction,
     attn_mma_q8: CudaFunction,
+    /// The tensor-core decode attention over packs of a sequence's rows,
+    /// binary16 and q8_0, where the backend's source has it.
+    attn_packed: Option<(CudaFunction, CudaFunction)>,
     kv_q8: CudaFunction,
     attn_merge_live: CudaFunction,
     attn_mode: core::sync::atomic::AtomicU8,
@@ -2515,12 +2611,19 @@ impl InklingDecodeKernels {
         let m = super::load_rust_kernels(ctx)?;
         let mma = Cuda::load(
             ctx,
-            &Cuda::compile(ctx, ATTN_MMA_SRC, "inkling attention")
-                .map_err(|_| InklingError::Shape("the attention kernel failed to compile"))?,
+            &Cuda::compile(
+                ctx,
+                crate::dev::source("inkling attention", ATTN_MMA_SRC),
+                "inkling attention",
+            )
+            .map_err(|_| InklingError::Shape("the attention kernel failed to compile"))?,
         )?;
         Ok(Self {
             attn_mma: Cuda::kernel(&mma, "ink_dec_attn_mma")?,
             attn_mma_q8: Cuda::kernel(&mma, "ink_dec_attn_mma_q8")?,
+            attn_packed: Cuda::kernel(&mma, "ink_dec_attn_mma_packed")
+                .ok()
+                .zip(Cuda::kernel(&mma, "ink_dec_attn_mma_packed_q8").ok()),
             kv_q8: Cuda::kernel(&mma, "ink_kv_q8_rows")?,
             attn_merge_live: Cuda::kernel(&mma, "ink_dec_attn_merge_live")?,
             attn_mode: core::sync::atomic::AtomicU8::new(DecodeAttention::Mma as u8),
@@ -2811,7 +2914,8 @@ impl InklingDecodeKernels {
 
     /// Quantize a step's binary16 keys (`which` 0) or values (1), row `r` of
     /// `src` (`[rows][kv_heads * 128]`), into position `pos[r]` of the q8_0
-    /// cache the row's pointer table entry names. See
+    /// cache the row's pointer table entry names: row `pos[r] % ring` of a
+    /// ring cache, as [`Self::kv`] places binary16 rows. See
     /// [`InklingKernels::kv_q8_rows`].
     #[allow(clippy::too_many_arguments)]
     pub fn kv_q8(
@@ -2822,8 +2926,10 @@ impl InklingDecodeKernels {
         pos: &CudaSlice<i32>,
         which: usize,
         kv_heads: usize,
+        ring: Option<usize>,
         rows: usize,
     ) -> Result<(), InklingError> {
+        let mask = row_mask(ring)?;
         need("dec kv q8 src", src.len(), rows * kv_heads * 128)?;
         need("dec kv q8 ptrs", ptrs.len(), rows * DEC_ROW_POINTERS)?;
         need("dec kv q8 pos", pos.len(), rows)?;
@@ -2838,7 +2944,8 @@ impl InklingDecodeKernels {
             .arg(pos)
             .arg(&n)
             .arg(&kv)
-            .arg(&which);
+            .arg(&which)
+            .arg(&mask);
         // SAFETY: lengths checked; the pointer table is the caller's promise
         // that each row's cache is live and holds its position.
         unsafe { b.launch(cfg(((rows * kv_heads * 4).div_ceil(128), 1, 1), 128, 0)) }?;
@@ -2851,9 +2958,40 @@ impl InklingDecodeKernels {
             .store(which as u8, core::sync::atomic::Ordering::Relaxed);
     }
 
+    /// How many consecutive rows of one sequence a full-attention layer's
+    /// decode attention can walk its cache for once: one, unless this
+    /// backend has the packed kernel and the shape is the tensor cores'.
+    pub fn rows_a_pack(&self, heads: usize, kv_heads: usize, dim: usize, n_rel: usize) -> usize {
+        let mode = self.attn_mode.load(core::sync::atomic::Ordering::Relaxed);
+        let group = heads / kv_heads.max(1);
+        if self.attn_packed.is_none()
+            || dim != 128
+            || n_rel != 16
+            || group == 0
+            || group > 8
+            || mode == DecodeAttention::Scalar as u8
+        {
+            return 1;
+        }
+        16 / group
+    }
+
+    /// The keys a span of a full-attention layer's decode attention holds
+    /// for a row at `position`. Rows pack together only where this agrees,
+    /// so that a pack's partials are each row's own.
+    pub fn full_span_keys(position: usize) -> usize {
+        let len = (position + 1).div_ceil(DEC_ATTN_PARTS);
+        len.max(DEC_ATTN_FULL_MIN_KEYS as usize).next_multiple_of(8)
+    }
+
     /// Attention of every row over its cache, clips and output gate
     /// included; `out` is binary16 `[rows][heads][dim]`. `log` is the
     /// logarithmic position scale of a full-attention layer.
+    ///
+    /// `packs`, `[first row, rows]` a pack and how many, groups
+    /// consecutive rows of one sequence whose [`Self::full_span_keys`]
+    /// agree, at most [`Self::rows_a_pack`] a pack: on a full-attention
+    /// layer each pack's cache is walked once. Elsewhere it is ignored.
     #[allow(clippy::too_many_arguments)]
     pub fn attn(
         &self,
@@ -2879,6 +3017,7 @@ impl InklingDecodeKernels {
         ring: Option<usize>,
         rows: usize,
         q8: bool,
+        packs: Option<(&CudaSlice<i32>, usize)>,
     ) -> Result<(), InklingError> {
         let mask = row_mask(ring)?;
         if dim > 128 || !dim.is_multiple_of(4) || n_rel > 32 || !heads.is_multiple_of(kv_heads) {
@@ -2920,7 +3059,47 @@ impl InklingDecodeKernels {
             extent as i32,
         );
         let (alpha, floor) = log.unwrap_or((-1.0, 1.0));
-        if mma {
+        let packed = match (packs, &self.attn_packed) {
+            (Some((table, count)), Some(kernels))
+                if mma
+                    && window == 0
+                    && count < rows
+                    && self.rows_a_pack(heads, kv_heads, dim, n_rel) > 1 =>
+            {
+                need("dec attn packs", table.len(), 2 * count)?;
+                Some((table, count, if q8 { &kernels.1 } else { &kernels.0 }))
+            }
+            _ => None,
+        };
+        if let Some((table, count, kernel)) = packed {
+            let h = heads as i32;
+            let mut b = Cuda::launch(stream, kernel);
+            b.arg(proj)
+                .arg(ptrs)
+                .arg(pos)
+                .arg(table)
+                .arg(q_clip)
+                .arg(rel_clip)
+                .arg(rel_bias)
+                .arg(&mut *part)
+                .arg(&o.ldo)
+                .arg(&o.q)
+                .arg(&o.rel)
+                .arg(&o.sink)
+                .arg(&h)
+                .arg(&kv)
+                .arg(&e)
+                .arg(&qk_clip)
+                .arg(&rel_bound)
+                .arg(&alpha)
+                .arg(&floor)
+                .arg(&mask)
+                .arg(&min_keys);
+            // SAFETY: lengths checked; the packs name rows of the step, each
+            // pack's of one sequence; a warp a partial of a pack.
+            unsafe { b.launch(cfg((kv_heads, count, nz), 32, 0)) }?;
+        }
+        if mma && packed.is_none() {
             let h = heads as i32;
             let mut b = Cuda::launch(
                 stream,
@@ -2954,6 +3133,8 @@ impl InklingDecodeKernels {
             // SAFETY: lengths checked; caches reached through the pointer
             // table; a warp a partial, `nz` of them a (head, row).
             unsafe { b.launch(cfg((kv_heads, rows, nz), 32, 0)) }?;
+        }
+        if mma {
             let nz = nz as i32;
             let mut b = Cuda::launch(stream, &self.attn_merge_live);
             b.arg(&*part)

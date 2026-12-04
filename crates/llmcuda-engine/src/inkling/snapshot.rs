@@ -7,8 +7,9 @@
 //! chained to the snapshot before. A sliding slot reads `window` positions
 //! back, so its last `window` rows of keys and of values are fixed-size
 //! state, beside every slot's four convolution carries. Rows are stored by
-//! position, not by cache row: the sequence that resumes may hold rings of
-//! another size, or none.
+//! position, not by cache row, and in the cache's own format (binary16 or
+//! q8_0): the sequence that resumes may hold rings of another size, or
+//! none.
 
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
@@ -42,7 +43,7 @@ fn runs(
     })
 }
 
-/// Bytes of one binary16 word of a cache row.
+/// Bytes of one binary16-sized unit of a cache row.
 const WORD: usize = size_of::<u16>();
 
 impl InklingState {
@@ -66,7 +67,6 @@ impl InklingState {
         arena: &SnapshotArena,
         parent: Option<Arc<SequenceSnapshot>>,
     ) -> Result<SequenceSnapshot, StateError> {
-        let kv = model.kv_width();
         let window = model.k.sliding_window as usize;
         let layers = model.config.num_layers;
         let position = self.position;
@@ -85,13 +85,16 @@ impl InklingState {
                     Cuda::copy_to_pinned(stream, carry, 0, &mut host.conv, at, carry.len())?;
                     at += carry.len();
                 }
+                // A cache row's width in binary16-sized units: q8_0 rows
+                // are narrower, and a snapshot holds them as the cache does.
+                let kv = slot.width;
                 if model.k.is_sliding(model.k.slot_layer(layers, index as u32)) {
                     if Cuda::host_len(&host.recurrent) != window * kv {
                         return Err(StateError::SnapshotShape);
                     }
                     let first = position.saturating_sub(window);
-                    // The f32 buffer is used as binary16 words: twice the
-                    // length, the same bytes.
+                    // The f32 buffer is used as binary16-sized units: twice
+                    // the length, the same bytes.
                     for (half, cache) in [&slot.k, &slot.v].into_iter().enumerate() {
                         let rows = Cuda::address(cache, stream);
                         for (row, at, len) in runs(slot.ring, first, position) {
@@ -112,9 +115,6 @@ impl InklingState {
                     }
                 } else {
                     let prefix = full.next().ok_or(StateError::SnapshotShape)?;
-                    // A q8_0 slot's rows are narrower; the snapshot holds
-                    // them as the cache does.
-                    let kv = slot.width;
                     let elements = (position - start) * kv;
                     for (cache, host) in [(&slot.k, &mut prefix.k), (&slot.v, &mut prefix.v)] {
                         if elements > Cuda::host_len(&*host) {
@@ -140,7 +140,6 @@ impl InklingState {
         model: &InklingModel,
         snapshot: &SequenceSnapshot,
     ) -> Result<(), StateError> {
-        let kv = model.kv_width();
         let window = model.k.sliding_window as usize;
         let layers = model.config.num_layers;
         let position = snapshot.position();
@@ -197,6 +196,7 @@ impl InklingState {
                     if !sliding(index) {
                         continue;
                     }
+                    let kv = slot.width;
                     if Cuda::host_len(&host.recurrent) != window * kv {
                         return Err(StateError::SnapshotShape);
                     }

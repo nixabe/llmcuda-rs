@@ -159,3 +159,327 @@ cargo test -p llmcuda-cuda               # same checks as tests
 Exits non-zero if the fleet fails the capability gate or a check that ran did
 not pass. On a host with no CUDA driver, the binary reports that and exits
 non-zero; the test skips with a printed message.
+
+## HIP: the AMD backend
+
+`llmcuda-hip` answers the backend contract with AMD's HIP runtime. **One
+model is served from it, on one card:** `inkling2_loop` (Inkling 2 Mini) on a
+Radeon RX 9070, with its DSpark drafter (`--spec-type spec-dflash`) and its
+vision tower (`--mmproj`). The Qwen architectures have no kernels here.
+Everything above this section is about CUDA and is unchanged by it.
+
+### What it needs
+
+Two libraries, found when first used and neither needed to build: the HIP
+runtime (`amdhip64`) and the code object manager (`amd_comgr`). The Radeon
+display driver installs both. No HIP SDK is required — which decided how
+kernels are compiled.
+
+### The compiler is comgr, not hiprtc
+
+HIP's counterpart to NVRTC is `hiprtc`. The driver does not ship it; it ships
+only with the SDK. But `hiprtc` is a wrapper: it adds a header of HIP's
+spellings to the caller's source and hands both to comgr, which holds the
+actual compiler — clang with the AMDGPU backend — and the device libraries.
+`llmcuda_hip::comgr` is that wrapper done directly: the same two comgr
+actions (source to relocatable, relocatable to executable) with the same
+options, taken from `hipamd/src/hiprtc/hiprtcInternal.cpp` and
+`hipamd/src/hip_comgr_helper.cpp` at ROCm 7.1.
+
+What `hiprtc` embeds and this cannot borrow is the header. HIP's headers are
+SDK files, so the crate carries its own, `crates/llmcuda-hip/src/runtime.h`,
+force-included ahead of every kernel. It is the kernel dialect on this
+backend: `__global__` and the other attributes, `blockIdx` / `threadIdx` /
+`blockDim` / `gridDim`, `__syncthreads`, `warpSize`, and the `_sync` wave
+shuffles, each over the builtin HIP's own header uses. It holds what has been
+run on a device (`tests/dialect.rs`), not everything CUDA accepts.
+
+Declarations are for HIP 7.x and comgr 3.x and other majors are refused
+rather than tried: comgr renumbered its language enum between 2 and 3, so a
+library that exports the right names is not known to mean the same thing by
+them.
+
+### What was measured
+
+One machine: Radeon RX 9070 (`gfx1201`, 16 GiB), Windows 11, driver
+32.0.32029.2010, comgr 3.5, release build.
+
+| | |
+| --- | --- |
+| Conformance | Every `conformance` check but the library GEMM's — device, buffers, kernel launch, events, graph capture — and ten tests of the backend's own pass (twelve consecutive runs without a failure when there were eight; the two since are a small upload and carved buffers) |
+| Dialect | Every coordinate axis, a shared-memory reduction across `__syncthreads`, and each wave shuffle match a host computation |
+| Wavefront | 32 lanes — the width the CUDA kernels' reductions are written for |
+| Compile | About 0.1 s for the conformance kernels |
+| Streaming read | 594–615 GB/s over ten grids, sd 1.9–3.4%, no grid distinguishable from another; the pin rate is 640 GB/s (256-bit at 20 Gbit/s) |
+
+The streaming figure is `hip_probe`'s: a coalesced 16-byte read over 4 GiB,
+timed with device events — the calibration kernel `bench_dense_ffn` uses on
+a CUDA card. It is what a bandwidth-bound kernel on this card is read
+against, and it has to be measured: `Backend::describe` returns no peak
+bandwidth here, because the runtime's memory-clock figure (1259 MHz on a
+256-bit bus) comes to 81 GB/s by the arithmetic that is right for an NVIDIA
+card's.
+
+Three things the runtime does that the contract had to be held against, each
+with a test: a nominally asynchronous copy from an ordinary slice has read
+the slice by the time it returns; a capture that recorded nothing yields a
+graph with no nodes rather than none; and the default stream refuses capture
+with an error.
+
+### How the engine is built for it
+
+Three mechanisms, each chosen so that CUDA's source is the source:
+
+- **Launchers are compiled twice.** A kernel set's launcher — argument list,
+  grid, shape checks — imports its backend and handle types from
+  `crate::dev`. In `llmcuda-cuda` that module re-exports the CUDA types; in
+  `llmcuda-hip` it aliases the same names to HIP's, and the launcher files
+  are included by path. What a launcher *loads* is each backend's own.
+- **Kernels are this backend's.** The engine's Rust device kernels, which
+  CUDA launches from precompiled PTX, are C++ renderings here
+  (`src/kernels/ported/`), statement for statement and compiled with
+  contraction off so a fused multiply-add happens only where the Rust says
+  `mul_add`. The tensor-core kernels have counterparts written on the wave
+  matrix multiply (`src/kernels/native/`, `wmma.h` for the measured operand
+  layout): the fp16 GEMM, the decode GEMM, Inkling's attention, the decode
+  half of the generic attention set and the vision tower's f16 GEMMs (which
+  CUDA hands to cuBLASLt). A set with no counterpart compiles to an `#error`
+  that says so; a set here in part loads the entries it lacks as kernels
+  whose launch fails by name (`dev::kernel`). A set whose CUDA source is
+  plain dialect — the DSpark glue — is compiled as the launcher carries it.
+- **The engine and server are packages, not features.** Serving from another
+  backend means linking another engine under the names the source imports,
+  and a Cargo feature cannot rename a dependency. `llmcuda-engine-hip` and
+  `llmcuda-server-hip` have no source: they are `llmcuda-engine`'s and
+  `llmcuda-server`'s, built with `llmcuda-hip` linked in the CUDA crate's
+  place and without the `qwen` feature. The `hip` *feature* of the CUDA
+  engine and server is only the device inventory.
+
+### What was run on the model
+
+`Inkling-2-Mini-LV-IQ2_S.gguf` (10.44 GB; the low-VRAM recipe of
+`tools/requant/inkling_low_vram.py`), on the machine above.
+
+| | |
+| --- | --- |
+| Kernel differentials | The engine's own test files for the layer ops, fp16 GEMM, low-bit expert GEMMs, Inkling attention and decode glue pass on the card |
+| Forward against the CPU reference | All 48 layer applications, the final state and the logits within the floors the CUDA device is held to; same argmax (`inkling_device_reference`) |
+| Serving | `llmcuda-hip -s 1 -c 200704 --cache-type-k q8_0 --cache-type-v q8_0 --host-embeddings --prefill-chunk 256` loads and answers; a 185,060-token prompt was prefilled and a fact from its first line recalled |
+| Determinism | Greedy output identical across repeats, across a resumed prefix, and between prefill chunks of 256 and 96, on three prompts |
+| Memory | The server's own dedicated memory by the OS counter, at 200,704 positions, q8_0 caches, host embeddings, the drafter and `--mmproj-on-demand`, loaded and idle: 10,641 MiB at `--prefill-chunk 512`, a chunk of 256 156 MiB less and 1,024 321 more; the drafter's 98 MiB Markov table is in mapped host memory (`Backend::upload_host_resident`); 10.4 GiB after short requests, text or image, freed memory going back (`GPU_RESOURCE_CACHE_SIZE`, below). A sequence's caches are allocated at admission for its whole length: during a 188,518-token request the counter read 14.17 GiB in both drafter settings measured, 0.25 GiB apart in what they allocate, so it reads as a ceiling the OS set beside the desktop's 4.3 GiB rather than the process's size |
+| Speed, decode | `bench_inkling <depth> 64 1`, q8_0 caches, ms a step: 11.95–12.05 at 2,048 (three runs), 13.6–13.8 at 32,768, 19.9–20.2 at 196,608. Through the server, 400 tokens after a short prompt: 78.3–78.7 tok/s plain, measured before the commits that took the step from 13.0 ms to 12.0 |
+| Speed, prefill | `bench_inkling <depth> 64 1`, q8_0 caches, tok/s over the whole prompt by `--prefill-chunk`: at 32,768, 1,190 at 256, 1,442 at 512, 1,602 at 1,024; at 196,608, 828 at 512 and 867 at 1,024. A pass's scratch grows with the chunk |
+| Drafter | `--spec-type spec-dflash --spec-dflash dspark-Inkling-2-Mini-Q8_0.gguf --spec-draft-n-max 7 --ctx-size-draft 32768`: output identical to plain decoding on three prompts of 400 tokens. Its kernels pass `attention_decode_differential` and `dspark_kernels_differential`; `inkling_dspark`'s sliding-cache case passes over 17,900 positions, on both sides of the generic decode attention's 16,384-key switch |
+| Image input | `--mmproj mmproj-F16.gguf` (`unsloth/Inkling-2-Mini-GGUF`): the device tower against the CPU reference at three image sizes, cosine 0.99999 (`inkling_vision`); through the server, two generated pictures (a red disc on blue, the digits "7 3 9") answered correctly and identically on repeat |
+
+#### 200K context with the drafter and the vision tower
+
+`llmcuda-hip -s 1 -c 200704 --cache-type-k q8_0 --cache-type-v q8_0
+--host-embeddings --mmproj mmproj-F16.gguf --mmproj-on-demand`, then by
+row. One prompt of 188,518 tokens (this repository's docs and sources, a
+fact planted at its top), a question about its start and its middle, up to
+800 tokens out; every row answered both correctly, and with the same
+text but for the one with q8_0 rings. Each
+row is one request on a fresh server, Firefox closed, Discord and the
+desktop running (4.3 GiB of the card between them).
+
+| Settings | First token | Decode |
+| --- | --- | --- |
+| `--prefill-chunk 512`, no drafter | 234.9 s | 48.8 tok/s |
+| `--prefill-chunk 512 --spec-type spec-dflash --spec-dflash dspark-Inkling-2-Mini-Q8_0.gguf --spec-draft-n-max 7 --ctx-size-draft 8192` | 235.4 s | **56.1 tok/s** |
+| the same at `--ctx-size-draft 4096` | 236.1 s | 55.5 tok/s |
+| the same at `--ctx-size-draft 16384` | 323.8 s | 30.4 tok/s |
+| the same at `--ctx-size-draft 32768` | 320–367 s, four runs | 30.5 tok/s |
+| the same at `--prefill-chunk 256` | 287.0 s | 55.9 tok/s |
+| the same at `--prefill-chunk 1024` | 1,161.9 s | 16.3 tok/s |
+| Discord and Radeon Software closed (2.4 GiB beside, not 4.3): `--ctx-size-draft 16384` | 235.4 s | 55.4 tok/s |
+| the same apps closed: `--prefill-chunk 1024 --ctx-size-draft 4096` | **221.8 s** | 55.2 tok/s |
+| A second prompt, the same material with its halves swapped, apps closed: no drafter, chunk 512 | 234.6 s | 48.6 tok/s |
+| the same prompt: drafter, `--prefill-chunk 512 --ctx-size-draft 4096` | 236.0 s | 60.5 tok/s |
+| the same prompt: drafter, `--prefill-chunk 1024 --ctx-size-draft 4096` | **221.7 s** | 60.3 tok/s |
+| Today's build, the first prompt, apps closed: drafter, `--prefill-chunk 1024 --ctx-size-draft 4096` | **183.1 s** | **61.6 tok/s** |
+| the second prompt, the same | **184.1 s** | **66.0 tok/s** |
+| the first prompt, the same and `--cache-type-swa q8_0` | 183.5 s | 57.3 tok/s |
+| the second prompt, the same | 183.3 s | 65.0 tok/s |
+| the first prompt, the pass sharing its buffers, binary16 rings | 184.2 s | 60.1 tok/s |
+| the first prompt, the same and `--cache-type-swa q8_0` — **the setting** | **183.6 s** | 57.6 tok/s |
+
+The first row of the drafter's is the setting for this card, and it is
+at an edge: the server plans 14.55 GiB at these settings, and during the
+request the OS counter stopped at 14.17, what the process was let have
+beside the desktop (Discord 1.6 GiB, the compositor 1.3, AMD's software
+1.1). Whatever adds to the plan past it pages: a drafter context of
+16,384 or more, or a chunk of 1,024 (0.32 GiB more scratch), however
+much faster that chunk is in the bench. Under it the drafter's context
+is nearly free: 4,096 and 8,192 kept the same drafts, 115 of 225 at
+3.5 ms a step. Prefill with the drafter takes as long as without it at
+67,733 tokens too (59.7 s against 59.3), where a context of 32,768 also
+fits. Closing apps raises the process's share: with Discord and
+Radeon Software's window closed the counter reached 14.36 GiB at a
+drafter context of 16,384 and 14.59 at a chunk of 1,024, and both ran at
+speed, the chunk of 1,024 prefilling 6% faster. A drafter context past
+4,096 kept no more drafts on this prompt either way. The last six rows are today's build; the rows above them are
+the build each choice was made with. What moved the first token and the
+decode rate between them is in the kernels and the draft policy, not
+the settings: the attention kernels no longer spill their state, a
+q8_0 cache's int8 becomes binary16 in a third of the instructions, and
+the policy learns what a block of drafts costs from the server's own
+steps ([BENCHMARKS.md](BENCHMARKS.md#inkling2_loop-dspark-a-block-is-paid-for-whether-or-not-it-is-kept)).
+The last two rows have a prefill pass that shares the buffers of
+stages whose lifetimes do not overlap: 544 MiB of passes where there
+were 646, the same text, the same first token.
+
+The setting for this card is the last row: drafter,
+`--prefill-chunk 1024 --ctx-size-draft 4096 --cache-type-swa q8_0`,
+the vision tower on demand. It plans 14.81 GiB (1.11 GiB of headroom),
+where binary16 rings plan 14.96 and this table's first chunk-1024 row
+planned 15.06. `--cache-type-swa q8_0` keeps the sliding layers' rings
+as q8_0 ([MODEL.md](MODEL.md#the-rings-as-q8_0)): 150 MiB, no cost in
+speed that `bench_inkling` resolves (three pairs at 49,152 positions,
+decode 74.3-75.5 tok/s against 74.4-74.7, prefill within 0.4%), and
+0.002 of mean KLD. Its answers are right in other words, so its decode
+rate here is not the rings' cost: the other text took other steps, 204
+to 800 tokens against 190. Leave it out for binary16's numerics; with
+these apps closed they fit too.
+The pinned prefix cache takes 6 GiB of host memory beside the
+server's own; a build alongside a loaded server ran this 32 GiB host low
+enough that a run was stopped.
+
+What that does not cover: the llama.cpp comparison (`inkling_forward`'s
+first test, `inkling_serve`'s first and its image test, and
+`inkling_dspark`'s tap test
+skip here, there being no capture for this file), so the bit-exact
+chunking assertions in them have not run on HIP, nor has the drafter's
+acceptance been compared with llama.cpp's (the ring and prefix-resume
+assertions need no capture, and pass here with binary16 and q8_0 rings); more than one slot; and image quality
+beyond two pictures. No CUDA card was beside this one: the CUDA figures for
+this architecture are in [BENCHMARKS.md](BENCHMARKS.md#inkling-2-mini-inkling2_loop),
+measured on another machine, another file for most of them and through
+another harness, and nothing here is a ratio against them.
+
+### What bounds a kernel here
+
+Measured on the one card above. Each of these decided a kernel's shape, and
+each was found by reading what the compiler emitted
+(`LLMCUDA_HIP_ASM_DIR`, this backend's `cuobjdump -sass`) or by ablation,
+not from the roofline.
+
+- **A wave waits for a load where it first uses the value.** Loads issued
+  together overlap their latencies; a load behind a test of the lane's own
+  is waited for alone, because the test ends the basic block. The first
+  kernels read an operand an element at a time behind `row < rows` and its
+  kind: the q8_0 decode attention had 233 load instructions and 384 waits,
+  and a sliding layer cost 40 µs however few keys it saw. Reading
+  unconditionally — a lane with no row of its own reads a neighbour's and
+  discards it — and in runs took that to 8 µs, and a decode step from 18.2
+  ms to 14.0 with the same change in the row kernels and the decode GEMM.
+- **What a wave has in flight is what it streams.** A wave with one
+  64-element chunk of Q8_0 in flight has 1,056 bytes of it and the card
+  reads 560 GB/s; with one chunk of Q2_0, 288 bytes and 200 GB/s. The decode
+  GEMM takes a two-bit format's chunks five at a time. Past that the
+  two-bit formats are bound by the arithmetic of unpacking them: IQ2_S is
+  166 instructions a 32-element operand set after its codebook bytes went
+  through a table, and reads 275 GB/s.
+- **A bench that reads the same weights every launch measures the cache.**
+  The 21 MB projection pack read at 1,080 GB/s that way, more than the
+  memory streams. `bench_inkling_dg` cycles through copies; a narrow bench
+  here is a candidate until the model agrees, as on CUDA.
+- **A queued launch is 1.5 µs and a stream wait about 50** (`hip_launch`).
+  A graph replay costs a launch what a launch costs, so capture buys
+  nothing. A copy from the host costs a wait however small it is: 53 µs for
+  64 bytes from a slice, 19 from page-locked memory. Uploads of up to 16
+  KiB therefore travel as the arguments of kernels that write them, 3 KiB
+  a launch (2.3 µs for 128 bytes, 28 for 9 KiB against 188 copied).
+- **The compiler has 192 vector registers and spills past them** into
+  scratch memory, inside loops. The attention scan issues its value loads
+  after the score multiplies for that reason and no other.
+- **The allocator rounds a request of up to 4 MiB to a power of two**, and
+  to 64 KiB past that. Buffers from 128 KiB to 4 MiB that would lose a
+  sixteenth or more are carved from 16 MiB slabs (`slab.rs`): 240 MiB on
+  this model.
+- **The Windows runtime keeps what is freed.** `hipFree` of 1,204 MiB in
+  71 allocations gave 64 MiB back to the system by default; the rest
+  stayed the process's until it exited. The backend sets
+  `GPU_RESOURCE_CACHE_SIZE` to 64 MB unless the user has, after which the
+  same test gives back 921 MiB and a server gives back a finished
+  sequence's caches and an on-demand vision tower.
+- **An allocation is not free on a hot path.** A one-element placeholder
+  allocated and freed four times a looped layer cost a prefill pass 4%
+  (1,325 → 1,380 tok/s at chunk 256 without it).
+- **Constant tables in a kernel source load and work**, 256 KiB of one
+  included.
+- **A dispatch's padding is a tile an expert, so a small pass wants a
+  small tile.** At the CUDA block's 128 slots a 256-row pass is 2,048
+  pairs in 18,432 slots, and the expert scratch and the grouped GEMM's
+  work are by the slot. A second block of four waves over 32 tokens is
+  used up to 64 pairs an expert (`dev::dispatch_tile`): 190 MiB less and
+  1,112 → 1,281 tok/s at 256 rows, level at 1,024, and 4% slower at 2,048,
+  where a wide tile's waves contract twice the tokens for one unpack.
+
+Measured and not kept:
+
+| Tried | Result |
+| --- | --- |
+| The decode GEMM's unpack tables (Q2_0 by byte, IQ2_S by sign-and-magnitude pair) in the prefill GEMM | 830 tok/s against 880 by arithmetic at chunk 256, three interleaved pairs, with the loads conditional and again with them unconditional. A prefill wave's loads are a step at a time, and a table lookup behind each is a second wait |
+| Chunks in groups for Q8_0, bf16 and NVFP4 in the decode GEMM | Dense Q8_0 37.5 → 39.5 µs; NVFP4 gate/up 83 → 154 µs, its unpack spilling registers once five chunks' operands are live. They have a kilobyte a chunk in flight already |
+| One, three, four, six or CUDA's eight-and-four waves a block in the decode GEMM | 14.23, 13.67, 13.33, 13.52, 13.59 ms a step against 13.22 at two |
+| Issuing the attention scan's value loads with its key loads | 2% slower than the element-at-a-time kernel at 32,768 keys and 3–7% at 127,000, by spilling; issued after the scores, 5% faster than it at both |
+| Device-side graph replay of a decode step | 1.44–1.97 µs a launch replayed against 1.46–1.95 queued, three grid sizes |
+| Sixteen or twenty-four iterations' loads ahead in the decode glue kernels (`DEC_AHEAD`) | 12.6–12.8 ms a step against 12.47 at eight |
+| 32-bit offsets for the decode GEMM's codebook table loads, for scalar-base addressing | No change in a step |
+| Starting the drafter's context at the prompt's last `--ctx-size-draft` rows, the rows before them never computed | First token after 356 s against 320–367 at 188,518 tokens; the context's cost was not what made that prefill slow |
+
+### What is not here
+
+- **A library GEMM.** rocBLAS and hipBLASLt ship with the SDK, not the
+  driver, so `Hip` has no `Gemm` impl. The one place the engine served here
+  uses one on CUDA, the vision tower, has a kernel of this backend's own.
+- **The generic attention set's prefill half.** Only its one-row (decode)
+  entry points exist, which is all the drafter calls. A prefill call fails
+  naming the kernel.
+- **The Qwen architectures.** Gated DeltaNet, the MoE dispatch and the int8
+  GEMMs are not ported, and `Qwen3.6-35B-A3B` at the target file's
+  quantization is 29.6 GiB of weights against this card's 16.
+  `llmcuda-hip` refuses any model that is not `inkling2_loop` at preflight.
+- **Every bound has to be re-established.** The WHY and WHY NOT lists in
+  [BENCHMARKS.md](BENCHMARKS.md) were measured on sm_75. Which of those
+  entries carry over to `gfx1201` is unmeasured, except where "What bounds
+  a kernel here" above says what was found instead.
+
+### What this does not settle
+
+- **Linux.** Library names for it are declared and were never loaded.
+- **More than one device, or a 64-lane wavefront.** One card was available.
+  That a call taking a stream needs no current device is read from the
+  runtime's source, not measured.
+- **Memory at a full-length sequence.** The figures above are for short
+  requests; the 185,060-token prompt was run before the allocator and
+  loader changes that lowered them, and has not been repeated since.
+- **Decode at depth.** The decode step was tuned at 2,048 positions. The
+  attention kernel alone was measured to 127,000 keys (2.80 ms a full
+  layer at three rows, 515 GB/s of cache); a whole step at that depth was
+  not.
+- **Workgroup-processor mode.** Kernels are compiled for the mode the
+  runtime runs by default, as `hiprtc` does; `-mcumode` was not compared.
+- **`long`.** Integer widths follow the host ABI, so `long` is 32 bits when
+  the engine runs on Windows. Kernel parameter lists are written in `int`
+  and `long long`.
+
+### Reproducing
+
+```sh
+cargo test --release -p llmcuda-hip                                  # conformance, dialect and kernel differentials, on device 0
+cargo run --release -p llmcuda-hip --bin hip_probe                   # inventory and the streaming ceiling
+cargo run --release -p llmcuda-engine --bin backends --features hip  # every backend in the build, through the contract
+cargo build --release -p llmcuda-server-hip                          # the server: target/release/llmcuda-hip
+LLMCUDA_INKLING_MODEL=<file> cargo test --release -p llmcuda-engine-hip --test inkling_device_reference
+
+cargo run --release -p llmcuda-hip --bin hip_launch                  # what a launch, a wait, a replay and a small copy cost
+cargo build --release -p llmcuda-engine-hip --bins                   # bench_inkling, bench_inkling_dg, bench_inkling_attn on HIP
+LLMCUDA_MODEL=<file> LLMCUDA_CACHE_TYPE_K=q8_0 LLMCUDA_CACHE_TYPE_V=q8_0 LLMCUDA_HOST_EMBEDDINGS=1 \
+  LLMCUDA_BENCH_CHUNK=256 target/release/bench_inkling 2048 64 1     # LLMCUDA_PROFILE=1 for the stages
+LLMCUDA_HIP_ASM_DIR=<dir> target/release/bench_inkling_dg            # and each kernel source's assembly in <dir>
+```
+
+On a host with no HIP runtime the tests skip with a printed message and
+`hip_probe` exits non-zero.

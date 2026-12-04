@@ -1,0 +1,1096 @@
+//! The launch page: every server flag as a control, the binary to run, and
+//! the command line they make together.
+
+use gpui::{
+    AnyElement, App, ClickEvent, Context, Div, ElementId, Entity, EventEmitter, PathPromptOptions,
+    ScrollHandle, SharedString, Subscription, Window, div, prelude::*, px,
+};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use crate::engine::Launch;
+use crate::models::{self, ModelFile, Role};
+use crate::schema::{self, Field, Kind, Section};
+use crate::scrollbar;
+use crate::settings::{self, Backend, Settings};
+use crate::text_input::{Changed, TextInput};
+use crate::theme;
+use crate::widgets::{self, Tone};
+
+/// Emitted when anything on the form changes.
+pub struct FormChanged;
+
+pub enum Control {
+    Text(Entity<TextInput>),
+    Flag(bool),
+    Choice(String),
+}
+
+pub struct FieldState {
+    pub field: Field,
+    pub control: Control,
+}
+
+/// Fields whose path is a GGUF worth describing under the control.
+const DESCRIBED: [&str; 3] = ["model", "mmproj", "spec_dflash"];
+
+pub struct LaunchForm {
+    fields: Vec<FieldState>,
+    backend: Backend,
+    custom_binary: Entity<TextInput>,
+    working_dir: Entity<TextInput>,
+    log_level: String,
+    /// What each described path holds, keyed by field id: the path it was
+    /// read from and what was found.
+    described: HashMap<String, (PathBuf, Option<ModelFile>)>,
+    nvidia_present: bool,
+    /// The advanced settings are open.
+    show_advanced: bool,
+    /// The command line is shown.
+    show_command: bool,
+    /// Why the last start was refused, shown until the next attempt.
+    notice: Option<String>,
+    scroll: ScrollHandle,
+    drag: scrollbar::Drag,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<FormChanged> for LaunchForm {}
+
+impl LaunchForm {
+    pub fn new(settings: &Settings, cx: &mut Context<Self>) -> Self {
+        let mut subscriptions = Vec::new();
+        let mut fields = Vec::new();
+        for field in schema::fields() {
+            let control = match &field.kind {
+                Kind::Flag => {
+                    Control::Flag(settings.flags.get(&field.id).copied().unwrap_or(false))
+                }
+                Kind::Choice(choices) => Control::Choice(
+                    settings
+                        .values
+                        .get(&field.id)
+                        .filter(|value| choices.contains(value))
+                        .cloned()
+                        .or_else(|| field.default.clone())
+                        .unwrap_or_else(|| choices[0].clone()),
+                ),
+                Kind::Value { .. } => {
+                    let placeholder = match &field.default {
+                        Some(default) => format!("default: {default}"),
+                        None => "not set".to_owned(),
+                    };
+                    let initial = if field.secret {
+                        String::new()
+                    } else {
+                        settings.values.get(&field.id).cloned().unwrap_or_default()
+                    };
+                    let secret = field.secret;
+                    let input = cx.new(|cx| {
+                        let input = TextInput::new(cx, placeholder, initial);
+                        if secret { input.secret() } else { input }
+                    });
+                    let id = field.id.clone();
+                    subscriptions.push(cx.subscribe(&input, move |form, _, _: &Changed, cx| {
+                        form.changed(Some(&id), cx);
+                    }));
+                    Control::Text(input)
+                }
+            };
+            fields.push(FieldState { field, control });
+        }
+        let custom_binary = cx.new(|cx| {
+            TextInput::new(
+                cx,
+                "path to llmcuda or llmcuda-hip",
+                settings.custom_binary.clone(),
+            )
+        });
+        let working_dir = cx.new(|cx| {
+            TextInput::new(
+                cx,
+                format!("default: {}", current_dir().display()),
+                settings.working_dir.clone(),
+            )
+        });
+        subscriptions.push(cx.subscribe(&custom_binary, |form, _, _: &Changed, cx| {
+            form.changed(None, cx)
+        }));
+        subscriptions.push(cx.subscribe(&working_dir, |form, _, _: &Changed, cx| {
+            // Relative model paths resolve against it.
+            for id in DESCRIBED {
+                form.describe(id, cx);
+            }
+            form.changed(None, cx)
+        }));
+        let mut form = Self {
+            fields,
+            backend: settings.backend,
+            custom_binary,
+            working_dir,
+            log_level: settings.log_level.clone(),
+            described: HashMap::new(),
+            nvidia_present: false,
+            show_advanced: false,
+            show_command: false,
+            notice: None,
+            scroll: ScrollHandle::new(),
+            drag: scrollbar::Drag::default(),
+            _subscriptions: subscriptions,
+        };
+        for id in DESCRIBED {
+            form.describe(id, cx);
+        }
+        form
+    }
+
+    fn changed(&mut self, id: Option<&str>, cx: &mut Context<Self>) {
+        self.notice = None;
+        if let Some(id) = id
+            && DESCRIBED.contains(&id)
+        {
+            self.describe(id, cx);
+        }
+        cx.emit(FormChanged);
+        cx.notify();
+    }
+
+    pub fn set_nvidia_present(&mut self, present: bool, cx: &mut Context<Self>) {
+        if self.nvidia_present != present {
+            self.nvidia_present = present;
+            cx.notify();
+        }
+    }
+
+    fn field(&self, id: &str) -> Option<&FieldState> {
+        self.fields.iter().find(|state| state.field.id == id)
+    }
+
+    /// The value a field will be launched with, its default included.
+    pub fn value(&self, id: &str, cx: &App) -> Option<String> {
+        let state = self.field(id)?;
+        match &state.control {
+            Control::Text(input) => {
+                let text = input.read(cx).text().trim();
+                if text.is_empty() {
+                    state.field.default.clone()
+                } else {
+                    Some(text.to_owned())
+                }
+            }
+            Control::Choice(value) => Some(value.clone()),
+            Control::Flag(on) => on.then(|| "true".to_owned()),
+        }
+    }
+
+    pub fn spec_type(&self, cx: &App) -> String {
+        self.value("spec_type", cx)
+            .unwrap_or_else(|| "none".to_owned())
+    }
+
+    /// Put a value in a text field, as the Models page does with a path.
+    pub fn set_text(&mut self, id: &str, value: String, cx: &mut Context<Self>) {
+        if let Some(FieldState {
+            control: Control::Text(input),
+            ..
+        }) = self.fields.iter().find(|s| s.field.id == id)
+        {
+            input.update(cx, |input, cx| input.set_text(value, cx));
+        }
+    }
+
+    pub fn set_choice(&mut self, id: &str, value: String, cx: &mut Context<Self>) {
+        if let Some(state) = self.fields.iter_mut().find(|s| s.field.id == id) {
+            state.control = Control::Choice(value);
+        }
+        self.changed(Some(id), cx);
+    }
+
+    fn toggle(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(state) = self.fields.iter_mut().find(|s| s.field.id == id)
+            && let Control::Flag(on) = &mut state.control
+        {
+            *on = !*on;
+        }
+        self.changed(Some(id), cx);
+    }
+
+    fn working_dir_path(&self, cx: &App) -> Option<PathBuf> {
+        let text = self.working_dir.read(cx).text().trim();
+        (!text.is_empty()).then(|| PathBuf::from(text))
+    }
+
+    /// A path as the server will resolve it: relative to its working directory.
+    pub fn resolve(&self, path: &str, cx: &App) -> PathBuf {
+        let path = PathBuf::from(path);
+        if path.is_absolute() {
+            path
+        } else {
+            self.working_dir_path(cx)
+                .unwrap_or_else(current_dir)
+                .join(path)
+        }
+    }
+
+    fn describe(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(value) = self.value(id, cx) else {
+            self.described.remove(id);
+            return;
+        };
+        let path = self.resolve(&value, cx);
+        if self
+            .described
+            .get(id)
+            .is_some_and(|(known, _)| *known == path)
+        {
+            return;
+        }
+        self.described.insert(id.to_owned(), (path.clone(), None));
+        let id = id.to_owned();
+        let task = cx.background_executor().spawn({
+            let path = path.clone();
+            async move { path.is_file().then(|| models::describe(&path)) }
+        });
+        cx.spawn(async move |form, cx| {
+            let found = task.await;
+            let _ = form.update(cx, |form, cx| {
+                if let Some((known, info)) = form.described.get_mut(&id)
+                    && *known == path
+                {
+                    *info = found;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The arguments and environment a launch passes, without validation.
+    pub fn command_line(&self, cx: &App) -> (Vec<String>, Vec<(String, String)>) {
+        let spec_type = self.spec_type(cx);
+        let mut args = Vec::new();
+        let mut env = Vec::new();
+        for state in &self.fields {
+            let field = &state.field;
+            if !field.applies(&spec_type) {
+                continue;
+            }
+            match &state.control {
+                Control::Flag(true) => args.push(format!("--{}", field.long)),
+                Control::Flag(false) => {}
+                Control::Choice(value) => {
+                    if field.default.as_ref() != Some(value) {
+                        args.push(format!("--{}", field.long));
+                        args.push(value.clone());
+                    }
+                }
+                Control::Text(input) => {
+                    let value = input.read(cx).text().trim();
+                    if value.is_empty() || field.default.as_deref() == Some(value) {
+                        continue;
+                    }
+                    match (&field.env, field.secret) {
+                        (Some(name), true) => env.push((name.clone(), value.to_owned())),
+                        _ => {
+                            args.push(format!("--{}", field.long));
+                            args.push(value.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        (args, env)
+    }
+
+    /// Everything a launch needs, or why there cannot be one.
+    pub fn build_launch(&self, cx: &App) -> Result<Launch, String> {
+        let (mut args, env) = self.command_line(cx);
+        schema::validate(&args)?;
+        if self.log_level != "info" {
+            args.push("--log-level".to_owned());
+            args.push(self.log_level.clone());
+        }
+        let binary = settings::resolve_binary(&self.settings_snapshot(cx), self.nvidia_present)?;
+        let working_dir = self.working_dir_path(cx);
+        if let Some(dir) = &working_dir
+            && !dir.is_dir()
+        {
+            return Err(format!(
+                "working directory {} does not exist",
+                dir.display()
+            ));
+        }
+        let port = self
+            .value("port", cx)
+            .and_then(|port| port.parse().ok())
+            .unwrap_or(8000);
+        Ok(Launch {
+            binary,
+            args,
+            api_key: env
+                .iter()
+                .find(|(name, _)| name == "LLMCUDA_API_KEY")
+                .map(|(_, key)| key.clone()),
+            env,
+            working_dir,
+            host: self
+                .value("host", cx)
+                .unwrap_or_else(|| "127.0.0.1".to_owned()),
+            port,
+        })
+    }
+
+    fn settings_snapshot(&self, cx: &App) -> Settings {
+        let mut settings = Settings::default();
+        self.store(&mut settings, cx);
+        settings
+    }
+
+    /// Write the form into `settings`, leaving secrets out.
+    pub fn store(&self, settings: &mut Settings, cx: &App) {
+        settings.backend = self.backend;
+        settings.custom_binary = self.custom_binary.read(cx).text().trim().to_owned();
+        settings.working_dir = self.working_dir.read(cx).text().trim().to_owned();
+        settings.log_level = self.log_level.clone();
+        settings.values.clear();
+        settings.flags.clear();
+        for state in &self.fields {
+            let field = &state.field;
+            match &state.control {
+                Control::Flag(on) => {
+                    if *on {
+                        settings.flags.insert(field.id.clone(), true);
+                    }
+                }
+                Control::Choice(value) => {
+                    if field.default.as_ref() != Some(value) {
+                        settings.values.insert(field.id.clone(), value.clone());
+                    }
+                }
+                Control::Text(input) => {
+                    let value = input.read(cx).text().trim();
+                    if !field.secret && !value.is_empty() {
+                        settings.values.insert(field.id.clone(), value.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    fn browse(&mut self, target: BrowseTarget, directories: bool, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: !directories,
+            directories,
+            multiple: false,
+            prompt: Some("Select".into()),
+        });
+        cx.spawn(async move |form, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let text = path.to_string_lossy().into_owned();
+            let _ = form.update(cx, |form, cx| match &target {
+                BrowseTarget::Field(id) => form.set_text(id, text, cx),
+                BrowseTarget::Binary => form
+                    .custom_binary
+                    .update(cx, |input, cx| input.set_text(text, cx)),
+                BrowseTarget::WorkingDir => form
+                    .working_dir
+                    .update(cx, |input, cx| input.set_text(text, cx)),
+            });
+        })
+        .detach();
+    }
+}
+
+#[derive(Clone)]
+enum BrowseTarget {
+    Field(String),
+    Binary,
+    WorkingDir,
+}
+
+pub fn current_dir() -> PathBuf {
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+fn element_id(parts: &[&str]) -> ElementId {
+    ElementId::Name(SharedString::from(parts.join("-")))
+}
+
+/// A choice with at most this many options is a segmented control; more
+/// wrap as pills.
+const MAX_SEGMENTS: usize = 4;
+
+/// Width of the control column for a setting set beside its label.
+const CONTROL_WIDTH: f32 = 280.;
+
+/// A setting's name, its flag and variable, and its help: the left side of
+/// a row, or the top of a full-width one.
+fn label_block(name: &str, flag: Option<String>, env: Option<String>, help: &str) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(3.))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_baseline()
+                .gap_x(px(8.))
+                .child(
+                    div()
+                        .text_size(px(theme::TEXT_MD))
+                        .font_weight(theme::WEIGHT_LABEL)
+                        .text_color(theme::ink())
+                        .child(name.to_owned()),
+                )
+                .when_some(flag, |line, flag| {
+                    line.child(
+                        div()
+                            .font_family(theme::mono())
+                            .text_size(px(theme::TEXT_XS))
+                            .text_color(theme::ink_muted())
+                            .child(flag),
+                    )
+                })
+                .when_some(env, |line, env| {
+                    line.child(
+                        div()
+                            .font_family(theme::mono())
+                            .text_size(px(theme::TEXT_XS))
+                            .text_color(theme::ink_faint())
+                            .child(env),
+                    )
+                }),
+        )
+        .when(!help.is_empty(), |block| {
+            block.child(widgets::muted(help.to_owned()))
+        })
+}
+
+fn field_label(field: &Field) -> Div {
+    label_block(
+        &field.label,
+        Some(format!("--{}", field.long)),
+        field.env.as_ref().map(|env| {
+            if field.secret {
+                format!("passed as {env}")
+            } else {
+                env.clone()
+            }
+        }),
+        &field.help,
+    )
+}
+
+/// A row with the label on the left and a compact control on the right.
+fn beside(label: Div, control: impl IntoElement) -> Div {
+    widgets::row()
+        .items_center()
+        .gap(px(32.))
+        .child(div().flex_1().min_w_0().child(label))
+        .child(div().flex().flex_none().justify_end().child(control))
+}
+
+/// A row with the label above a control that needs the width.
+fn below(label: Div, control: impl IntoElement, extra: Vec<AnyElement>) -> Div {
+    widgets::row()
+        .flex_col()
+        .gap(px(10.))
+        .child(label)
+        .child(control)
+        .children(extra)
+}
+
+/// A chevron that points down when closed and up when open.
+fn chevron(open: bool) -> Div {
+    let glyph = match (theme::icon_font(), open) {
+        (Some(_), false) => "\u{e70d}",
+        (Some(_), true) => "\u{e70e}",
+        (None, false) => "▾",
+        (None, true) => "▴",
+    };
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(28.))
+        .rounded(px(theme::CONTROL_RADIUS))
+        .bg(theme::control())
+        .text_color(theme::ink_muted())
+        .when_some(theme::icon_font(), |chevron, font| {
+            chevron.font_family(font).text_size(px(11.))
+        })
+        .child(glyph)
+}
+
+/// The clickable header of a card that opens and closes.
+fn collapsible_header(
+    id: &'static str,
+    heading: &str,
+    badge: Option<Div>,
+    summary: impl IntoElement,
+    open: bool,
+) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap_4()
+        .px(px(24.))
+        .py(px(18.))
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::sunken()))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(widgets::title(heading.to_owned()))
+                        .children(badge),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .text_size(px(theme::TEXT_SM))
+                        .line_height(px(20.))
+                        .text_color(theme::ink_muted())
+                        .child(summary),
+                ),
+        )
+        .child(chevron(open))
+}
+
+/// Choosing `choice` for the choice field `id`.
+fn pick(
+    id: &str,
+    choice: &str,
+    cx: &mut Context<LaunchForm>,
+) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    let id = id.to_owned();
+    let value = choice.to_owned();
+    cx.listener(move |form: &mut LaunchForm, _: &ClickEvent, _, cx| {
+        form.set_choice(&id, value.clone(), cx)
+    })
+}
+
+/// Where a card sits on the page, for the page's own navigation.
+struct Anchor {
+    title: &'static str,
+    item: usize,
+}
+
+impl LaunchForm {
+    /// Whether a field is set to something other than its default.
+    fn is_changed(&self, state: &FieldState, cx: &App) -> bool {
+        match &state.control {
+            Control::Flag(on) => *on,
+            Control::Choice(value) => state.field.default.as_ref() != Some(value),
+            Control::Text(input) => {
+                let text = input.read(cx).text().trim();
+                !text.is_empty() && state.field.default.as_deref() != Some(text)
+            }
+        }
+    }
+
+    /// How many advanced settings differ from their defaults, the binary,
+    /// working directory and log level included.
+    fn advanced_changes(&self, spec_type: &str, cx: &App) -> usize {
+        let fields = self
+            .fields
+            .iter()
+            .filter(|s| s.field.section.advanced() && s.field.applies(spec_type))
+            .filter(|s| self.is_changed(s, cx))
+            .count();
+        let runtime = [
+            self.backend != Backend::Auto,
+            !self.working_dir.read(cx).text().trim().is_empty(),
+            self.log_level != "info",
+        ]
+        .into_iter()
+        .filter(|changed| *changed)
+        .count();
+        fields + runtime
+    }
+
+    /// Show why the last start was refused, until the form changes.
+    pub fn set_notice(&mut self, notice: Option<String>, cx: &mut Context<Self>) {
+        self.notice = notice;
+        cx.notify();
+    }
+
+    /// The binary, the working directory and the log level: settings of
+    /// the launch rather than of the server.
+    fn render_runtime(&self, cx: &mut Context<Self>) -> Div {
+        let backends = widgets::segments().children(Backend::ALL.map(|backend| {
+            widgets::segment(
+                element_id(&["backend", backend.label()]),
+                backend.label(),
+                self.backend == backend,
+            )
+            .on_click(cx.listener(move |form, _: &ClickEvent, _, cx| {
+                form.backend = backend;
+                form.changed(None, cx);
+            }))
+        }));
+        let resolved = settings::resolve_binary(&self.settings_snapshot(cx), self.nvidia_present);
+        let resolved = match resolved {
+            Ok(path) => div()
+                .font_family(theme::mono())
+                .text_size(px(theme::TEXT_XS))
+                .text_color(theme::ink_muted())
+                .child(format!("Runs {}", path.display())),
+            Err(error) => div()
+                .text_size(px(theme::TEXT_SM))
+                .text_color(theme::amber())
+                .child(error),
+        };
+        let levels = widgets::segments().children(schema::LOG_LEVELS.map(|level| {
+            widgets::segment(element_id(&["log", level]), level, self.log_level == level).on_click(
+                cx.listener(move |form, _: &ClickEvent, _, cx| {
+                    form.log_level = level.to_owned();
+                    form.changed(None, cx);
+                }),
+            )
+        }));
+        let browse =
+            |id: &'static str, target: BrowseTarget, directories: bool, cx: &mut Context<Self>| {
+                widgets::button(id, "Browse…", Tone::Secondary, true).on_click(cx.listener(
+                    move |form, _: &ClickEvent, _, cx| form.browse(target.clone(), directories, cx),
+                ))
+            };
+        widgets::card()
+            .child(widgets::card_header(
+                "Engine and logging",
+                "Which server build runs, where, and how much it says.",
+            ))
+            .child(beside(
+                label_block(
+                    "Engine binary",
+                    None,
+                    None,
+                    "Auto runs the CUDA build when an NVIDIA driver answers, else the HIP build. \
+                     The HIP build serves inkling2_loop only.",
+                ),
+                backends,
+            ))
+            .when(self.backend == Backend::Custom, |card| {
+                card.child(below(
+                    label_block("Custom binary", None, None, ""),
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(self.custom_binary.clone())
+                        .child(browse("browse-binary", BrowseTarget::Binary, false, cx)),
+                    Vec::new(),
+                ))
+            })
+            .child(widgets::row().child(resolved))
+            .child(below(
+                label_block(
+                    "Working directory",
+                    None,
+                    None,
+                    "Relative paths, the default model's included, resolve here.",
+                ),
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(self.working_dir.clone())
+                    .child(browse("browse-cwd", BrowseTarget::WorkingDir, true, cx)),
+                Vec::new(),
+            ))
+            .child(beside(
+                label_block(
+                    "Log level",
+                    Some("--log-level".to_owned()),
+                    None,
+                    "Console verbosity, read by llmcuda_log; warnings and errors always show.",
+                ),
+                levels,
+            ))
+    }
+
+    fn render_field(&self, state: &FieldState, cx: &mut Context<Self>) -> Div {
+        let field = &state.field;
+        let id = field.id.clone();
+        match &state.control {
+            Control::Flag(on) => beside(
+                field_label(field),
+                widgets::switch(element_id(&["flag", &id]), *on)
+                    .on_click(cx.listener(move |form, _: &ClickEvent, _, cx| form.toggle(&id, cx))),
+            ),
+            Control::Choice(selected) => {
+                let Kind::Choice(choices) = &field.kind else {
+                    unreachable!("a choice control has a choice field")
+                };
+
+                if choices.len() <= MAX_SEGMENTS {
+                    let control = widgets::segments().children(choices.iter().map(|choice| {
+                        widgets::segment(
+                            element_id(&["choice", &id, choice]),
+                            choice.clone(),
+                            selected == choice,
+                        )
+                        .font_family(theme::mono())
+                        .on_click(pick(&id, choice, cx))
+                    }));
+                    beside(field_label(field), control)
+                } else {
+                    let control = div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .children(choices.iter().map(|choice| {
+                            widgets::pill(
+                                element_id(&["choice", &id, choice]),
+                                choice.clone(),
+                                selected == choice,
+                            )
+                            .on_click(pick(&id, choice, cx))
+                        }));
+                    below(field_label(field), control, Vec::new())
+                }
+            }
+            Control::Text(input) => {
+                if matches!(field.kind, Kind::Value { path: true }) {
+                    let target = BrowseTarget::Field(id.clone());
+                    let control = div().flex().gap_2().child(input.clone()).child(
+                        widgets::button(
+                            element_id(&["browse", &id]),
+                            "Browse…",
+                            Tone::Secondary,
+                            true,
+                        )
+                        .on_click(cx.listener(
+                            move |form, _: &ClickEvent, _, cx| {
+                                form.browse(target.clone(), false, cx)
+                            },
+                        )),
+                    );
+                    let described: Vec<AnyElement> = self
+                        .described
+                        .get(&field.id)
+                        .map(|(path, info)| self.render_described(path, info.as_ref()))
+                        .into_iter()
+                        .collect();
+                    below(field_label(field), control, described)
+                } else {
+                    beside(
+                        field_label(field),
+                        div().flex().w(px(CONTROL_WIDTH)).child(input.clone()),
+                    )
+                }
+            }
+        }
+    }
+
+    fn render_described(&self, path: &Path, info: Option<&ModelFile>) -> AnyElement {
+        let line = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .text_size(px(theme::TEXT_SM));
+        match info {
+            None if !path.is_file() => line
+                .text_color(theme::amber())
+                .child(format!("{} does not exist", path.display()))
+                .into_any_element(),
+            None => line
+                .text_color(theme::ink_faint())
+                .child("Reading…")
+                .into_any_element(),
+            Some(file) => {
+                let (label, color) = match file.role {
+                    Role::Model { supported: true } => ("model", theme::success()),
+                    Role::Model { supported: false } => ("unsupported", theme::red()),
+                    Role::Projector => ("projector", theme::accent()),
+                    Role::Drafter => ("drafter", theme::accent()),
+                    Role::Unreadable => ("unreadable", theme::red()),
+                };
+                line.child(widgets::badge(label, color))
+                    .when_some(file.architecture.as_ref(), |line, arch| {
+                        line.child(widgets::badge(arch.clone(), theme::ink_muted()))
+                    })
+                    .child(div().text_color(theme::ink_muted()).child(format!(
+                        "{}{} · {}",
+                        file.name
+                            .as_deref()
+                            .map(|n| format!("{n} · "))
+                            .unwrap_or_default(),
+                        models::human_bytes(file.size),
+                        file.details
+                    )))
+                    .into_any_element()
+            }
+        }
+    }
+
+    /// The command a launch will run: a card whose header says what it runs,
+    /// or why it cannot, and opens to the whole command and a copy button.
+    fn render_command(&self, cx: &mut Context<Self>) -> Div {
+        let launch = self.build_launch(cx);
+        let open = self.show_command;
+        let summary = match &launch {
+            Ok(launch) => {
+                let flags = launch
+                    .args
+                    .iter()
+                    .filter(|arg| arg.starts_with("--"))
+                    .count();
+                div().child(format!(
+                    "Runs {} with {flags} {}",
+                    launch
+                        .binary
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    if flags == 1 { "flag" } else { "flags" }
+                ))
+            }
+            Err(error) => div()
+                .text_color(theme::red())
+                .child(format!("Cannot start: {error}")),
+        };
+        let header = collapsible_header("command-toggle", "Command line", None, summary, open)
+            .on_click(cx.listener(|form, _: &ClickEvent, _, cx| {
+                form.show_command = !form.show_command;
+                cx.notify();
+            }));
+        let body = launch.ok().filter(|_| open).map(|launch| {
+            let text = launch.display();
+            div()
+                .flex()
+                .flex_col()
+                .child(
+                    div().px(px(24.)).pb(px(20.)).child(
+                        div()
+                            .px(px(16.))
+                            .py(px(14.))
+                            .rounded(px(theme::CONTROL_RADIUS))
+                            .border_1()
+                            .border_color(theme::hairline_soft())
+                            .bg(theme::sunken())
+                            .font_family(theme::mono())
+                            .text_size(px(theme::TEXT_SM))
+                            .line_height(px(21.))
+                            .text_color(theme::ink_body())
+                            .child(text.clone())
+                            .when(!launch.env.is_empty(), |body| {
+                                body.child(div().text_color(theme::ink_faint()).child(format!(
+                                    "with {} set in the environment",
+                                    launch
+                                        .env
+                                        .iter()
+                                        .map(|(name, _)| name.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                )))
+                            }),
+                    ),
+                )
+                .child(widgets::card_footer(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_4()
+                        .child(div().flex_1().min_w_0().child(
+                            "Only settings that differ from the server's defaults are \
+                                 passed, checked against its own argument parser. LLMCUDA_* \
+                                 variables in the GUI's environment are not passed on.",
+                        ))
+                        .child(
+                            widgets::button("copy-command", "Copy command", Tone::Secondary, true)
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                        text.clone(),
+                                    ))
+                                }),
+                        ),
+                ))
+        });
+        widgets::card().child(header).children(body)
+    }
+
+    fn render_section(
+        &self,
+        section: Section,
+        spec_type: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let rows: Vec<Div> = self
+            .fields
+            .iter()
+            .filter(|s| s.field.section == section && s.field.applies(spec_type))
+            .map(|state| self.render_field(state, cx))
+            .collect();
+        if rows.is_empty() {
+            return None;
+        }
+        Some(
+            widgets::card()
+                .child(widgets::card_header(section.title(), section.description()))
+                .children(rows)
+                .when(
+                    section == Section::Speculative && spec_type == "none",
+                    |card| {
+                        card.child(widgets::card_footer(
+                            "Choose a decoder to see its settings. draft-mtp needs a GGUF with \
+                             a complete MTP head; spec-dflash needs a drafter file.",
+                        ))
+                    },
+                ),
+        )
+    }
+
+    /// The card that opens and closes the advanced settings.
+    fn render_disclosure(&self, spec_type: &str, cx: &mut Context<Self>) -> Div {
+        let changed = self.advanced_changes(spec_type, cx);
+        widgets::card().child(
+            collapsible_header(
+                "advanced-toggle",
+                "Advanced settings",
+                (changed > 0)
+                    .then(|| widgets::badge(format!("{changed} changed"), theme::accent())),
+                "Memory and scheduling, drafter tuning, prompt templates, integrations, the \
+                 engine binary and logging. The defaults suit most launches.",
+                self.show_advanced,
+            )
+            .on_click(cx.listener(|form, _: &ClickEvent, _, cx| {
+                form.show_advanced = !form.show_advanced;
+                cx.notify();
+            })),
+        )
+    }
+
+    /// The page's own navigation, left of the cards: one link a card,
+    /// the one in view marked.
+    fn render_contents(&self, anchors: &[Anchor], cx: &mut Context<Self>) -> Div {
+        let top = self.scroll.top_item();
+        let current = anchors
+            .iter()
+            .rposition(|anchor| anchor.item <= top)
+            .unwrap_or(0);
+        div()
+            .w(px(CONTENTS_WIDTH))
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(widgets::overline("On this page").pb(px(8.)).pl(px(12.)))
+            .children(anchors.iter().enumerate().map(|(index, anchor)| {
+                let item = anchor.item;
+                let selected = index == current;
+                div()
+                    .id(element_id(&["contents", anchor.title]))
+                    .flex()
+                    .items_center()
+                    .h(px(32.))
+                    .px(px(12.))
+                    .rounded(px(theme::CONTROL_RADIUS))
+                    .cursor_pointer()
+                    .text_size(px(theme::TEXT_MD))
+                    .when(selected, |link| {
+                        link.bg(theme::control())
+                            .text_color(theme::ink())
+                            .font_weight(theme::WEIGHT_LABEL)
+                    })
+                    .when(!selected, |link| {
+                        link.text_color(theme::ink_muted())
+                            .hover(|style| style.text_color(theme::ink()))
+                    })
+                    .child(anchor.title)
+                    .on_click(cx.listener(move |form, _: &ClickEvent, _, cx| {
+                        form.scroll.scroll_to_top_of_item(item);
+                        cx.notify();
+                    }))
+            }))
+    }
+}
+
+/// Width of the page's own navigation, and the room left for it.
+const CONTENTS_WIDTH: f32 = 180.;
+const CONTENTS_GUTTER: f32 = 220.;
+/// Width of the cards.
+const PAGE_WIDTH: f32 = 780.;
+
+impl Render for LaunchForm {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let spec_type = self.spec_type(cx);
+        let mut items: Vec<AnyElement> = Vec::new();
+        let mut anchors = Vec::new();
+        if let Some(notice) = self.notice.clone() {
+            items.push(widgets::callout(format!("Cannot start: {notice}")).into_any_element());
+        }
+        anchors.push(Anchor {
+            title: "Command line",
+            item: items.len(),
+        });
+        items.push(self.render_command(cx).into_any_element());
+        for section in Section::ESSENTIAL {
+            if let Some(card) = self.render_section(section, &spec_type, cx) {
+                anchors.push(Anchor {
+                    title: section.title(),
+                    item: items.len(),
+                });
+                items.push(card.into_any_element());
+            }
+        }
+        anchors.push(Anchor {
+            title: "Advanced settings",
+            item: items.len(),
+        });
+        items.push(self.render_disclosure(&spec_type, cx).into_any_element());
+        if self.show_advanced {
+            for section in Section::ADVANCED {
+                if let Some(card) = self.render_section(section, &spec_type, cx) {
+                    items.push(card.into_any_element());
+                }
+            }
+            items.push(self.render_runtime(cx).into_any_element());
+        }
+        let contents = self.render_contents(&anchors, cx);
+        div()
+            .relative()
+            .size_full()
+            .child(widgets::scroll_page(
+                "launch-page",
+                &self.scroll,
+                &self.drag,
+                PAGE_WIDTH,
+                CONTENTS_GUTTER,
+                items,
+            ))
+            // The navigation stays put while the cards scroll: it is laid
+            // over the page, in the gutter the cards leave.
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .px(px(32.))
+                    .pt(px(28.))
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(PAGE_WIDTH + CONTENTS_GUTTER))
+                            .child(contents),
+                    ),
+            )
+    }
+}

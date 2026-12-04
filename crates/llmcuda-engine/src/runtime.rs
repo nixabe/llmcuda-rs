@@ -4,42 +4,68 @@
 //! by routing tests. [`crate::worker::Worker::bind_device`] installs one of
 //! these after admission/cache geometry has been validated.
 
+#[cfg(feature = "qwen")]
 use llmcuda_backend::Backend;
+#[cfg(feature = "qwen")]
 use llmcuda_cuda::Cuda;
+#[cfg(feature = "qwen")]
 use std::collections::HashMap;
+#[cfg(feature = "qwen")]
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::thread::JoinHandle;
+#[cfg(feature = "qwen")]
 use std::time::Instant;
 
-use cudarc::driver::{CudaContext, CudaStream, DriverError};
-use llmcuda_gguf::{GgufError, GgufFile};
+use cudarc::driver::DriverError;
+#[cfg(feature = "qwen")]
+use cudarc::driver::{CudaContext, CudaStream};
+use llmcuda_gguf::GgufError;
+#[cfg(feature = "qwen")]
+use llmcuda_gguf::GgufFile;
 use llmcuda_model::ModelConfig;
+#[cfg(feature = "qwen")]
 use llmcuda_model::weights::WeightSchema;
 use llmcuda_sched::ngram::NgramConfigError;
 use llmcuda_sched::request::{BatchDescription, NewRequest, RequestId};
-use llmcuda_sched::spec::{SelfSpecConfig, SelfSpecFactory, SelfSpeculator};
+use llmcuda_sched::spec::SelfSpecConfig;
+#[cfg(feature = "qwen")]
+use llmcuda_sched::spec::{SelfSpecFactory, SelfSpeculator};
 use smallvec::SmallVec;
+#[cfg(feature = "qwen")]
 use tracing::debug;
 
+use crate::StateError;
+#[cfg(feature = "qwen")]
 use crate::block::attention::KvCache;
+#[cfg(feature = "qwen")]
 use crate::block::gdn_verify::GdnSnapshotRing;
+#[cfg(feature = "qwen")]
 use crate::block::mtp::{MtpBlock, MtpBlockError};
 use crate::decision::DecisionSpans;
+#[cfg(feature = "qwen")]
 use crate::dflash::{DFlashDraftCache, DFlashError, DFlashForward, load_dflash_weights};
+#[cfg(feature = "qwen")]
 use crate::forward::{
     BatchStepGraph, Forward, ForwardError, WaypointStage, arena_holds_model_entry, host_holds,
 };
+use crate::image::SequenceImage;
+#[cfg(feature = "qwen")]
 use crate::image::{
-    ImagePlacement, SequenceImage, chunk_overlaps_images, fill_mrope_triples, rope_delta_at,
-    validate_placements,
+    ImagePlacement, chunk_overlaps_images, fill_mrope_triples, rope_delta_at, validate_placements,
 };
-use crate::sampling::{Sampler, SamplingParams};
-use crate::state::{SequenceSnapshot, SnapshotArena, SnapshotSlots};
+#[cfg(feature = "qwen")]
+use crate::sampling::Sampler;
+use crate::sampling::SamplingParams;
+#[cfg(feature = "qwen")]
+use crate::state::SnapshotArena;
+use crate::state::{SequenceSnapshot, SnapshotSlots};
+#[cfg(feature = "qwen")]
 use crate::vision::VisionForward;
-use crate::{DeviceWeights, LoadError, SequenceState, StateError};
+#[cfg(feature = "qwen")]
+use crate::{DeviceWeights, LoadError, SequenceState};
 use llmcuda_grammar::ToolConstraint;
 
 /// Pinned snapshot capacity per worker when no budget is given: this many
@@ -128,7 +154,9 @@ pub enum RuntimeError {
     Driver(DriverError),
     Gguf(GgufError),
     Schema(String),
+    #[cfg(feature = "qwen")]
     Load(LoadError),
+    #[cfg(feature = "qwen")]
     Forward(ForwardError),
     State(StateError),
     ZeroPrefillChunk,
@@ -153,8 +181,10 @@ pub enum RuntimeError {
     },
     Speculation(NgramConfigError),
     /// Building or running the MTP draft head failed.
+    #[cfg(feature = "qwen")]
     Mtp(MtpBlockError),
     /// Building or running the DFlash drafter failed.
+    #[cfg(feature = "qwen")]
     DFlash(DFlashError),
     RuntimeStopped,
     /// The request carries images but this runtime loaded no mmproj.
@@ -185,11 +215,15 @@ impl core::fmt::Display for RuntimeError {
             Self::Schema(e) => write!(f, "model schema mismatch: {e}"),
             Self::Inkling(e) => write!(f, "inkling2_loop: {e}"),
             Self::Qwen4(e) => write!(f, "qwen4exp: {e}"),
+            #[cfg(feature = "qwen")]
             Self::Load(e) => write!(f, "weight load failed: {e}"),
+            #[cfg(feature = "qwen")]
             Self::Forward(e) => write!(f, "forward pass failed: {e}"),
             Self::State(e) => write!(f, "sequence state failed: {e}"),
             Self::Speculation(e) => write!(f, "speculative decoding: {e}"),
+            #[cfg(feature = "qwen")]
             Self::Mtp(e) => write!(f, "MTP draft head: {e}"),
+            #[cfg(feature = "qwen")]
             Self::DFlash(e) => write!(f, "DFlash drafter: {e}"),
             Self::ZeroPrefillChunk => write!(f, "prefill chunk must be non-zero"),
             Self::ZeroBatchWidth => write!(f, "maximum decode batch must be non-zero"),
@@ -223,12 +257,14 @@ impl From<DriverError> for RuntimeError {
     }
 }
 
+#[cfg(feature = "qwen")]
 impl From<MtpBlockError> for RuntimeError {
     fn from(value: MtpBlockError) -> Self {
         Self::Mtp(value)
     }
 }
 
+#[cfg(feature = "qwen")]
 impl From<DFlashError> for RuntimeError {
     fn from(value: DFlashError) -> Self {
         Self::DFlash(value)
@@ -241,12 +277,14 @@ impl From<GgufError> for RuntimeError {
     }
 }
 
+#[cfg(feature = "qwen")]
 impl From<LoadError> for RuntimeError {
     fn from(value: LoadError) -> Self {
         Self::Load(value)
     }
 }
 
+#[cfg(feature = "qwen")]
 impl From<ForwardError> for RuntimeError {
     fn from(value: ForwardError) -> Self {
         Self::Forward(value)
@@ -261,6 +299,7 @@ impl From<StateError> for RuntimeError {
 
 /// One sequence's half of the MTP draft head: its own key/value cache and
 /// the seed hidden state for the next draft chain.
+#[cfg(feature = "qwen")]
 struct MtpSequence {
     /// The draft head's own KV cache — entirely separate from the target's.
     /// Sized `full_seq_len + drafts` so a chain drafted right at the output
@@ -278,6 +317,7 @@ struct MtpSequence {
 /// The runtime's half of the MTP draft head: one set of weights, one block
 /// per prefill/draft shape, and the step scratch the drafting chain reuses
 /// (AGENTS.md rule 6: nothing here allocates per step).
+#[cfg(feature = "qwen")]
 struct MtpRuntime {
     /// `(tokens, block)` per shape. Prefill shapes (chunk, retention
     /// interval, tails) are built without the LM head; widths
@@ -303,6 +343,7 @@ struct MtpRuntime {
 /// The runtime's half of the DFlash drafter: the forward (kernels, staged
 /// feature rows, step scratch) and the tap map the target's waypoints key
 /// into.
+#[cfg(feature = "qwen")]
 struct DFlashRuntime {
     fwd: DFlashForward,
     /// Tokens drafted per step.
@@ -313,6 +354,7 @@ struct DFlashRuntime {
     tap_at: Vec<Option<usize>>,
 }
 
+#[cfg(feature = "qwen")]
 struct RuntimeSequence {
     state: Option<SequenceState>,
     prompt: Vec<i32>,
@@ -356,6 +398,7 @@ struct RuntimeSequence {
 /// The fields [`RuntimeSequence::retain`] moves, borrowed apart from the
 /// rest of the sequence so the prefill loop can retain while it still reads
 /// the prompt.
+#[cfg(feature = "qwen")]
 struct Retention<'a> {
     prompt_len: usize,
     position: &'a mut usize,
@@ -363,6 +406,7 @@ struct Retention<'a> {
     own: &'a mut bool,
 }
 
+#[cfg(feature = "qwen")]
 impl Retention<'_> {
     fn advance(self, snapshot: &Arc<SequenceSnapshot>, interval: usize) {
         if *self.own
@@ -383,11 +427,13 @@ impl Retention<'_> {
 /// A decision request's device-side state: the spans its head reads and
 /// `[prompt][hidden]` f32 of final RMS-normed hidden states. Allocated at
 /// admission like image embeddings — never on the per-step path.
+#[cfg(feature = "qwen")]
 struct DecisionSequence {
     spans: DecisionSpans,
     hidden: cudarc::driver::CudaSlice<f32>,
 }
 
+#[cfg(feature = "qwen")]
 impl RuntimeSequence {
     /// Make `snapshot` this sequence's newest, and let the one before it
     /// give up its recurrent state when the arena needs one.
@@ -465,6 +511,7 @@ pub(crate) fn argmax(logits: &[f32]) -> i32 {
     best as i32
 }
 
+#[cfg(feature = "qwen")]
 fn choose_prefill_width(
     position: usize,
     remaining: usize,
@@ -501,6 +548,7 @@ fn choose_prefill_width(
 /// K2-Horizon Q6_K the 4096-token default held 2.2 GiB of activations beside
 /// the 2048-token pass that did the work. A decision prompt keeps no
 /// snapshots and runs whole, so a decision model keeps its chunk.
+#[cfg(feature = "qwen")]
 fn widest_prefill_pass(prefill_chunk: usize, retention_interval: usize, decisions: bool) -> usize {
     if decisions || retention_interval == 0 {
         prefill_chunk
@@ -513,6 +561,7 @@ fn widest_prefill_pass(prefill_chunk: usize, retention_interval: usize, decision
 /// so a caller can hold other runtime fields (the MTP scratch, a sequence's
 /// draft cache) at the same time. [`DeviceRuntime::prefill_pass`] is the
 /// whole-`self` convenience over this.
+#[cfg(feature = "qwen")]
 fn prefill_pass_in<'a>(
     prefill: &'a mut Forward,
     retention_prefill: &'a mut Option<Forward>,
@@ -564,6 +613,7 @@ pub(crate) struct RuntimeStep {
 }
 
 /// One card's context, stream, weights, prebuilt shapes, and sequence states.
+#[cfg(feature = "qwen")]
 pub struct DeviceRuntime {
     ctx: Arc<CudaContext>,
     stream: Arc<CudaStream>,
@@ -619,8 +669,10 @@ pub struct DeviceRuntime {
 }
 
 /// Questions a decision request may carry.
+#[cfg(feature = "qwen")]
 pub const DECISION_MAX_QUESTIONS: usize = 256;
 /// Options across all questions of a decision request.
+#[cfg(feature = "qwen")]
 pub const DECISION_MAX_OPTIONS: usize = 4096;
 
 enum RuntimeCommand {
@@ -643,6 +695,8 @@ enum RuntimeCommand {
         reply: SyncSender<Result<RuntimeStep, RuntimeError>>,
     },
     Snapshot {
+        // Read by the Qwen-family runtime alone; inkling2_loop refuses.
+        #[cfg_attr(not(feature = "qwen"), expect(dead_code))]
         id: RequestId,
         reply: SyncSender<Result<Arc<SequenceSnapshot>, RuntimeError>>,
     },
@@ -657,6 +711,25 @@ pub struct DeviceRuntimeHandle {
 }
 
 impl DeviceRuntimeHandle {
+    /// [`Self::spawn`] in a build without the Qwen-family runtime: it serves
+    /// `inkling2_loop`, and refuses any other model.
+    #[cfg(not(feature = "qwen"))]
+    pub fn spawn(
+        device_ordinal: usize,
+        model_path: PathBuf,
+        config: ModelConfig,
+        runtime: RuntimeConfig,
+    ) -> Result<Self, RuntimeError> {
+        if config.inkling.is_some() {
+            return Self::spawn_inkling(device_ordinal, model_path, config, runtime);
+        }
+        Err(RuntimeError::Schema(format!(
+            "this build of the engine serves inkling2_loop only, and the model is `{}`",
+            config.architecture
+        )))
+    }
+
+    #[cfg(feature = "qwen")]
     pub fn spawn(
         device_ordinal: usize,
         model_path: PathBuf,
@@ -816,6 +889,7 @@ impl DeviceRuntimeHandle {
     /// over [`crate::qwen4::serve::Qwen4Runtime`]. That runtime keeps no
     /// snapshots, so a resume, a decision and a snapshot request are
     /// answered with an error rather than run.
+    #[cfg(feature = "qwen")]
     fn spawn_qwen4(
         device_ordinal: usize,
         model_path: PathBuf,
@@ -984,6 +1058,7 @@ impl Drop for DeviceRuntimeHandle {
     }
 }
 
+#[cfg(feature = "qwen")]
 impl DeviceRuntime {
     // An unoptimized build of this function keeps every pass, cache and
     // drafter it constructs in its own frame slot before moving it into
@@ -2977,7 +3052,7 @@ impl DeviceRuntime {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "qwen"))]
 mod tests {
     use super::{choose_prefill_width, widest_prefill_pass};
 

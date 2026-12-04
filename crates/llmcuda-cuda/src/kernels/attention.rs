@@ -61,11 +61,9 @@
 //! Where the time actually goes, and the levers that were tried and rejected
 //! on this kernel family, are in `docs/BENCHMARKS.md`.
 
-use crate::backend::Cuda;
+use crate::dev::{Cuda, CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError};
 use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
 use std::sync::Arc;
-
-use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError};
 
 /// Offset of query head `head`'s slice within one token's packed
 /// `attn_q.weight` row.
@@ -2986,14 +2984,15 @@ impl AttentionKernels {
                 what: "a q8_0 cache needs head_dim 128 and four query heads per KV head",
             });
         }
+        let attention_src = crate::dev::source("attention", ATTENTION_SRC);
         let source = if kv.is_quantized() {
             std::borrow::Cow::Owned(format!(
-                "#define KV_KQ8 {}\n#define KV_VQ8 {}\n{ATTENTION_SRC}",
+                "#define KV_KQ8 {}\n#define KV_VQ8 {}\n{attention_src}",
                 u8::from(kv.k == KvFormat::Q8_0),
                 u8::from(kv.v == KvFormat::Q8_0),
             ))
         } else {
-            std::borrow::Cow::Borrowed(ATTENTION_SRC)
+            std::borrow::Cow::Borrowed(attention_src)
         };
         let ptx = Cuda::compile(ctx, &source, "attention").map_err(AttentionError::Compile)?;
         let module = Cuda::load(ctx, &ptx)?;
@@ -3002,11 +3001,11 @@ impl AttentionKernels {
             split: Cuda::kernel(&rust, "attn_split_query_gate")?,
             rope: Cuda::kernel(&rust, "attn_rope_partial_neox")?,
             rope_imrope: Cuda::kernel(&rust, "attn_rope_partial_imrope")?,
-            flash: Cuda::kernel(&module, "attn_flash_causal")?,
-            flash_gqa: Cuda::kernel(&module, "attn_flash_causal_gqa")?,
+            flash: crate::dev::kernel(&module, "attn_flash_causal")?,
+            flash_gqa: crate::dev::kernel(&module, "attn_flash_causal_gqa")?,
             row_positions: Cuda::kernel(&rust, "attn_row_positions")?,
             flash_mma: {
-                let f = Cuda::kernel(&module, "attn_flash_causal_mma")?;
+                let f = crate::dev::kernel(&module, "attn_flash_causal_mma")?;
                 // Ask for the >48 KiB carveout before the first launch. Turing
                 // caps a block at 64 KiB and refuses the launch outright
                 // without this, so it is done here rather than hopefully.
@@ -3014,37 +3013,52 @@ impl AttentionKernels {
                 f
             },
             flash_mma_h4: {
-                let f = Cuda::kernel(&module, "attn_flash_causal_mma_h4")?;
+                let f = crate::dev::kernel(&module, "attn_flash_causal_mma_h4")?;
                 Cuda::reserve_dynamic_shared_memory(&f, MMA_SHARED_CEILING as u32)?;
                 f
             },
             mma_h4: std::env::var("LLMCUDA_ATTN_MMA_H4").as_deref() != Ok("0"),
-            decode_mma_k2_batch_wpo2: Cuda::kernel(&module, "attn_flash_decode_mma_k2_batch_wpo2")?,
-            decode_mma_k2_batch_wpo4: Cuda::kernel(&module, "attn_flash_decode_mma_k2_batch_wpo4")?,
+            decode_mma_k2_batch_wpo2: crate::dev::kernel(
+                &module,
+                "attn_flash_decode_mma_k2_batch_wpo2",
+            )?,
+            decode_mma_k2_batch_wpo4: crate::dev::kernel(
+                &module,
+                "attn_flash_decode_mma_k2_batch_wpo4",
+            )?,
             k2_mma_decode_splits: std::env::var("LLMCUDA_DEC_MMA_SPLITS")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
                 .filter(|&s| (1..=DECODE_SPLITS).contains(&s))
                 .unwrap_or(32),
-            decode_mma_k2_128_wpo2: Cuda::kernel(&module, "attn_flash_decode_mma_k2_128_wpo2")?,
-            decode_mma_k2_128_wpo4: Cuda::kernel(&module, "attn_flash_decode_mma_k2_128_wpo4")?,
-            decode_mma_k2_wpo2: Cuda::kernel(&module, "attn_flash_decode_mma_k2_wpo2")?,
-            decode_mma_k2_wpo4: Cuda::kernel(&module, "attn_flash_decode_mma_k2_wpo4")?,
-            flash_mma_k2: Cuda::kernel(&module, "attn_flash_causal_mma_k2")?,
-            flash_mma_k2s: Cuda::kernel(&module, "attn_flash_causal_mma_k2s")?,
-            decode_split: Cuda::kernel(&module, "attn_flash_decode_split")?,
-            decode_warp: Cuda::kernel(&module, "attn_flash_decode_warp")?,
-            decode_warp_k2_128: Cuda::kernel(&module, "attn_flash_decode_warp_k2_128")?,
-            decode_warp_k2_128_batch: Cuda::kernel(&module, "attn_flash_decode_warp_k2_128_batch")?,
-            decode_warp_k2_batch: Cuda::kernel(&module, "attn_flash_decode_warp_k2_batch")?,
+            decode_mma_k2_128_wpo2: crate::dev::kernel(
+                &module,
+                "attn_flash_decode_mma_k2_128_wpo2",
+            )?,
+            decode_mma_k2_128_wpo4: crate::dev::kernel(
+                &module,
+                "attn_flash_decode_mma_k2_128_wpo4",
+            )?,
+            decode_mma_k2_wpo2: crate::dev::kernel(&module, "attn_flash_decode_mma_k2_wpo2")?,
+            decode_mma_k2_wpo4: crate::dev::kernel(&module, "attn_flash_decode_mma_k2_wpo4")?,
+            flash_mma_k2: crate::dev::kernel(&module, "attn_flash_causal_mma_k2")?,
+            flash_mma_k2s: crate::dev::kernel(&module, "attn_flash_causal_mma_k2s")?,
+            decode_split: crate::dev::kernel(&module, "attn_flash_decode_split")?,
+            decode_warp: crate::dev::kernel(&module, "attn_flash_decode_warp")?,
+            decode_warp_k2_128: crate::dev::kernel(&module, "attn_flash_decode_warp_k2_128")?,
+            decode_warp_k2_128_batch: crate::dev::kernel(
+                &module,
+                "attn_flash_decode_warp_k2_128_batch",
+            )?,
+            decode_warp_k2_batch: crate::dev::kernel(&module, "attn_flash_decode_warp_k2_batch")?,
             decode_combine_k2_batch: Cuda::kernel(&rust, "attn_flash_decode_combine_k2_batch")?,
             decode_mma_wpo4: {
-                let f = Cuda::kernel(&module, "attn_flash_decode_mma_wpo4")?;
+                let f = crate::dev::kernel(&module, "attn_flash_decode_mma_wpo4")?;
                 Cuda::reserve_dynamic_shared_memory(&f, MMA_SHARED_CEILING as u32)?;
                 f
             },
             decode_mma_wpo2: {
-                let f = Cuda::kernel(&module, "attn_flash_decode_mma_wpo2")?;
+                let f = crate::dev::kernel(&module, "attn_flash_decode_mma_wpo2")?;
                 // WPO=2 fits under the default 48 KiB carveout, but opting in
                 // anyway costs nothing and is what buys the third resident
                 // block per SM the occupancy experiment is measuring --
@@ -3054,7 +3068,7 @@ impl AttentionKernels {
                 f
             },
             decode_combine: Cuda::kernel(&rust, "attn_flash_decode_combine")?,
-            flash_t1: Cuda::kernel(&module, "attn_flash_causal_t1")?,
+            flash_t1: crate::dev::kernel(&module, "attn_flash_causal_t1")?,
             append: Cuda::kernel(&rust, "attn_kv_append")?,
             append_kv8: Cuda::kernel(&rust, "attn_kv_append_kv8")?,
             rope_append_batch: Cuda::kernel(&rust, "attn_decode_rope_append_batch")?,

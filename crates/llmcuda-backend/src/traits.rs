@@ -320,6 +320,18 @@ pub trait Backend: Sized + 'static {
         Ok(buffer)
     }
 
+    /// Allocate a buffer holding a copy of `src`, in host memory that kernels
+    /// read in place where the backend has such memory: for a table read a
+    /// few rows at a time, whose rows then cross the bus only when read and
+    /// whose bytes stay off the device. Everywhere else, and by default,
+    /// [`Self::upload`].
+    fn upload_host_resident<T: Element>(
+        stream: &Self::Stream,
+        src: &[T],
+    ) -> Result<Self::Buffer<T>, Self::Error> {
+        Self::upload(stream, src)
+    }
+
     /// Read a whole buffer back. A verification path: it blocks and
     /// allocates on the host.
     fn download<T: Element>(

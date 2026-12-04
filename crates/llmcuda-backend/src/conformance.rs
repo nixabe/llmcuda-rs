@@ -255,6 +255,30 @@ pub fn kernel_launch<B: Backend>(device: &B::Device, stream: &B::Stream) -> Resu
         assert_eq!(v, 2.0 * i as f32 + 1.0, "{}: axpy at {i}", B::NAME);
     }
 
+    // A host-resident buffer reads back, and a kernel reads it, as any
+    // other buffer: where it lives is the backend's business.
+    let hx = B::upload_host_resident(stream, &x)?;
+    assert_eq!(
+        B::download(stream, &hx)?,
+        x,
+        "{}: a host-resident buffer reads back what it was given",
+        B::NAME
+    );
+    let mut dz = B::upload(stream, &vec![1.0f32; N])?;
+    let (a, n) = (2.0f32, N as i32);
+    let mut launch = B::launch(stream, &axpy);
+    launch.buffer(&hx).buffer_mut(&mut dz).scalar(&a).scalar(&n);
+    // SAFETY: as the first launch, with `hx` in place of `dx`.
+    unsafe { launch.launch(linear(N)) }?;
+    drop(launch);
+    assert_eq!(
+        B::download(stream, &dz)?,
+        y,
+        "{}: a kernel reads a host-resident buffer",
+        B::NAME
+    );
+    drop(hx);
+
     // The same kernel through addresses into the middle of both buffers:
     // only the second half is touched, and it reads the second half.
     let half = N / 2;

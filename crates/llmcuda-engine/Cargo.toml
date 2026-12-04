@@ -8,32 +8,387 @@ repository.workspace = true
 authors.workspace = true
 
 [features]
-default = []
+default = ["cuda"]
+# The device backends, one feature each. They are independent: either, both
+# or neither may be on, and `backends::probe` reports whichever were built.
+#
+# `cuda` is the CUDA backend and everything the engine can do on it — the
+# workers, the forward pass, every kernel set — because all of that is
+# written against the CUDA backend by name. Without it this crate is its
+# host-only parts and `backends`.
+cuda = ["cuda-deps", "device", "qwen", "inkling-vision"]
+# The crates the device-backed engine links. Apart from `cuda` only so the
+# split below can be checked: `--no-default-features --features
+# cuda-deps,device` is the inkling2_loop engine alone, on CUDA types.
+cuda-deps = [
+    "dep:llmcuda-cuda",
+    "dep:cudarc",
+    # Used by nothing but the code `device` gates.
+    "dep:llmcuda-model",
+    "dep:llmcuda-gguf",
+    "dep:llmcuda-cache",
+    "dep:llmcuda-sched",
+    "dep:llmcuda-grammar",
+    "dep:parking_lot",
+    "dep:half",
+    "dep:smallvec",
+]
+# What needs a device backend linked under the names `llmcuda_cuda` and
+# `cudarc`, and of its kernel sets only inkling2_loop's: the inkling2_loop
+# engine and the orchestration around a device runtime. It names no
+# dependency, so a package that links another backend under those names can
+# turn it on by itself.
+device = []
+# What needs kernel sets beyond inkling2_loop's: the Qwen-family forward pass
+# and its blocks, MTP, DFlash, the Qwen vision tower, the weights arena,
+# decision models, K2.
+qwen = ["device"]
+# inkling2_loop's image input, which needs the vision kernel set (and with
+# it, on CUDA, the vendor BLAS).
+inkling-vision = ["device"]
+# The HIP backend for AMD GPUs, for `backends`' device inventory. The engine
+# on HIP is not this feature: it is this crate's source built as the package
+# `llmcuda-engine-hip`, with the HIP crate linked under the backend's name.
+# See docs/TOOLCHAIN.md.
+hip = ["dep:llmcuda-hip"]
 # The optional TensorRT backend and its benches; off by default. See
 # crates/llmcuda-trt for what it needs at build and run time.
-tensorrt = ["dep:llmcuda-trt", "llmcuda-trt/tensorrt"]
+tensorrt = ["cuda", "dep:llmcuda-trt", "llmcuda-trt/tensorrt"]
 
 [dependencies]
 tracing.workspace = true
 llmcuda-log.workspace = true
-llmcuda-model.workspace = true
-llmcuda-gguf.workspace = true
-llmcuda-cuda.workspace = true
+llmcuda-model = { workspace = true, optional = true }
+llmcuda-gguf = { workspace = true, optional = true }
+llmcuda-cuda = { workspace = true, optional = true }
+llmcuda-hip = { workspace = true, optional = true }
 llmcuda-backend.workspace = true
-cudarc = { version = "0.19.9", features = ["driver", "nvrtc", "fallback-dynamic-loading", "cuda-12040"] }
-llmcuda-cache.workspace = true
-llmcuda-sched.workspace = true
+cudarc = { version = "0.19.9", optional = true, features = ["driver", "nvrtc", "fallback-dynamic-loading", "cuda-12040"] }
+llmcuda-cache = { workspace = true, optional = true }
+llmcuda-sched = { workspace = true, optional = true }
 llmcuda-kernels.workspace = true
-llmcuda-grammar.workspace = true
+llmcuda-grammar = { workspace = true, optional = true }
 llmcuda-trt = { workspace = true, optional = true }
-parking_lot.workspace = true
+parking_lot = { workspace = true, optional = true }
 rustc-hash.workspace = true
-half.workspace = true
-smallvec = "1"
+half = { workspace = true, optional = true }
+smallvec = { version = "1", optional = true }
 
 [dev-dependencies]
 tokenizers = "0.22"
 
+# Every binary but `backends` drives the CUDA engine. Cargo cannot gate a
+# binary from inside its source, so each says so here.
+
+[[bin]]
+name = "audit_batch_divergence"
+required-features = ["cuda"]
+
+[[bin]]
+name = "bench_attention"
+required-features = ["cuda"]
+
+[[bin]]
+name = "bench_decode"
+required-features = ["cuda"]
+
+[[bin]]
+name = "bench_decode_batch"
+required-features = ["cuda"]
+
+[[bin]]
+name = "bench_dense_ffn"
+required-features = ["cuda"]
+
+[[bin]]
+name = "bench_forward"
+required-features = ["cuda"]
+
+[[bin]]
+name = "bench_gdn_scan"
+required-features = ["cuda"]
+
+[[bin]]
+name = "bench_hgemm"
+required-features = ["cuda"]
+
+[[bin]]
+name = "bench_inkling"
+required-features = ["cuda"]
+
+[[bin]]
+name = "bench_inkling_attn"
+required-features = ["cuda"]
+
+[[bin]]
+name = "bench_inkling_dg"
+required-features = ["cuda"]
+
+[[bin]]
+name = "bench_k2"
+required-features = ["cuda"]
+
+[[bin]]
+name = "bench_k2_attention"
+required-features = ["cuda"]
+
+[[bin]]
+name = "bench_mma"
+required-features = ["cuda"]
+
+[[bin]]
+name = "bench_moe_mma"
+required-features = ["cuda"]
+
+[[bin]]
+name = "bench_router"
+required-features = ["cuda"]
+
+[[bin]]
+name = "bench_worker_decode"
+required-features = ["cuda"]
+
+[[bin]]
+name = "bench_worker_spec"
+required-features = ["cuda"]
+
+[[bin]]
+name = "cross_worker_restore"
+required-features = ["cuda"]
+
+[[bin]]
+name = "engine_smoke"
+required-features = ["cuda"]
+
+[[bin]]
+name = "profile_forward"
+required-features = ["cuda"]
+
+[[bin]]
+name = "worker_smoke"
+required-features = ["cuda"]
+
 [[bin]]
 name = "bench_trt_gemm"
 required-features = ["tensorrt"]
+
+# Every integration test drives the CUDA engine. The requirement is here
+# rather than in an attribute at the top of each file so that a test's source
+# stays free of the backend it is built for: the kernel-level ones are also
+# compiled against the HIP backend, from `crates/llmcuda-hip/tests`.
+
+[[test]]
+name = "attention_block"
+required-features = ["cuda"]
+
+[[test]]
+name = "attention_decode_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "attention_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "batch_decode"
+required-features = ["cuda"]
+
+[[test]]
+name = "batch_prefill"
+required-features = ["cuda"]
+
+[[test]]
+name = "batch_verify"
+required-features = ["cuda"]
+
+[[test]]
+name = "decision_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "decode"
+required-features = ["cuda"]
+
+[[test]]
+name = "dense_ffn_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "dequant_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "device_weights"
+required-features = ["cuda"]
+
+[[test]]
+name = "dspark_kernels_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "forward_pass"
+required-features = ["cuda"]
+
+[[test]]
+name = "gdn_block"
+required-features = ["cuda"]
+
+[[test]]
+name = "gdn_chunked_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "gdn_conv_silu_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "gdn_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "gdn_gates_q6k_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "gdn_prelude_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "gdn_proj_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "gdn_proj_formats_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "gdn_tail_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "gdn_verify_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "golden"
+required-features = ["cuda"]
+
+[[test]]
+name = "graph_decode"
+required-features = ["cuda"]
+
+[[test]]
+name = "hgemm_cuda"
+required-features = ["cuda"]
+
+[[test]]
+name = "hgemm_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "imrope_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "inkling_attention"
+required-features = ["cuda"]
+
+[[test]]
+name = "inkling_decode_kernels"
+required-features = ["cuda"]
+
+[[test]]
+name = "inkling_dspark"
+required-features = ["cuda"]
+
+[[test]]
+name = "inkling_device_reference"
+required-features = ["cuda"]
+
+[[test]]
+name = "inkling_forward"
+required-features = ["cuda"]
+
+[[test]]
+name = "inkling_reference"
+required-features = ["cuda"]
+
+[[test]]
+name = "inkling_serve"
+required-features = ["cuda"]
+
+[[test]]
+name = "inkling_vision"
+required-features = ["cuda"]
+
+[[test]]
+name = "int8_forward"
+required-features = ["cuda"]
+
+[[test]]
+name = "k2_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "k2_model"
+required-features = ["cuda"]
+
+[[test]]
+name = "kv_q8_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "layer_ops_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "lm_head_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "lm_head_formats_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "low_bit_gemm_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "mma_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "moe_block"
+required-features = ["cuda"]
+
+[[test]]
+name = "moe_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "moe_fused_shared_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "moe_quant_formats_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "mtp_block_smoke"
+required-features = ["cuda"]
+
+[[test]]
+name = "prefix_pass"
+required-features = ["cuda"]
+
+[[test]]
+name = "serving_speculative_identity"
+required-features = ["cuda"]
+
+[[test]]
+name = "speculative_identity"
+required-features = ["cuda"]
+
+[[test]]
+name = "vision_differential"
+required-features = ["cuda"]

@@ -42,11 +42,17 @@ fn run(args: &[String]) -> Result<()> {
     let ctx = Cuda::open(0)?;
     let stream = Cuda::default_stream(&ctx);
     let started = Instant::now();
-    let mut model = InklingModel::load(&ctx, &stream, &file)?;
-    // `LLMCUDA_CACHE_TYPE_K` / `_V`, as the server's flags.
+    let mut model = if std::env::var_os("LLMCUDA_HOST_EMBEDDINGS").is_some() {
+        InklingModel::load_embeddings_on_host(&ctx, &stream, &file)?
+    } else {
+        InklingModel::load(&ctx, &stream, &file)?
+    };
+    // `LLMCUDA_CACHE_TYPE_K` / `_V` / `_SWA`, as the server's flags.
     model.set_kv_cache(llmcuda_model::KvCacheTypes::from_env()?)?;
-    if std::env::var_os("LLMCUDA_HOST_EMBEDDINGS").is_some() {
-        model.keep_embeddings_on_host(&file)?;
+    if let Ok(swa) = std::env::var("LLMCUDA_CACHE_TYPE_SWA") {
+        model.set_sliding_cache(
+            swa.parse::<llmcuda_model::KvCacheType>()? == llmcuda_model::KvCacheType::Q8_0,
+        );
     }
     let model = Arc::new(model);
     info!(
@@ -145,6 +151,15 @@ fn run(args: &[String]) -> Result<()> {
             }
             Cuda::synchronize(&stream)?;
             let t_tg = t1.elapsed().as_secs_f64();
+            if std::env::var_os("LLMCUDA_BENCH_CHECKSUM").is_some() {
+                // The last step's logits, hashed by their bits: a change
+                // that must not move a bit is held to this, before and after.
+                let logits = Cuda::download(&stream, decode.head_logits())?;
+                let sum = logits.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, v| {
+                    (h ^ u64::from(v.to_bits())).wrapping_mul(0x0100_0000_01b3)
+                });
+                info!("checksum of the last step's logits: {sum:016x}");
+            }
             info!(
                 "{} PP {pp} (chunk {chunk}) TG {tg} N {n}: prefill {:.3} s {:.1} tok/s | decode {:.3} s {:.2} tok/s ({:.2} ms/step)",
                 if round == 0 { "warm-up" } else { "measured" },
@@ -173,7 +188,7 @@ fn run(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn main() {
+pub fn main() {
     let args = llmcuda_log::init_from_args();
     if let Err(e) = run(&args) {
         error!("{e}");

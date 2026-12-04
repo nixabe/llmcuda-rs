@@ -1632,8 +1632,13 @@ a token, and a verified row 3.9 (steps of one, three and seven drafts:
 configured length). One draft therefore costs about 0.65 of a plain step,
 and pays only where the model keeps it two times in three; seven cost 2.6
 plain steps.
-The policy charges 0.30 of a step for the drafter and 0.35 a token, a
-little more for a long block than it measured.
+A server learns those costs from its own steps: a step reads its tokens
+back, so a host clock around it is what it cost, and for each step width
+it fits the model's time against the rows drafts add and the drafter's
+time against the tokens it drafted (weights 0.98 older a step). Until
+the steps spread enough to fit, it charges 0.30 of a step for the
+drafter and 0.35 a token, a little more for a long block than measured
+above.
 
 This drafter has no confidence head (`dflash.has_confidence_head` is
 false), so nothing in a block says where to stop. What a sequence has is
@@ -1648,9 +1653,15 @@ length and one more, whatever the record says: text is predictable in
 stretches, and an average over the stretches and what lies between them
 undersells a long block inside one.
 
-The cost ratios hold at depth. After 254,087 positions a plain step is
-25.6 ms and a verified row about 7, the same quarter of a step, because
-the eight full-attention applications read the whole cache for every row.
+On CUDA the row's ratio holds at depth: after 254,087 positions a plain
+step is 25.6 ms and a verified row about 7, the same quarter of a step,
+because the eight full-attention applications read the whole cache for
+every row. On a Radeon RX 9070 neither ratio held, which is why the costs
+are learned: a window's rows share one walk of each cache there, and the
+drafter's pass is bounded by `--ctx-size-draft`. Learned there, 0.50 of
+a step a pass and 0.34 a token after a short prompt, 0.41 and 0.30 at
+67K, 0.33 and 0.25 at 188K; against the constants, 3% more tokens a
+second after the short prompt and at 188K, parity at 67K, the same text.
 
 # WHY NOT
 
@@ -1667,6 +1678,9 @@ Each row gives the decisive measurement and why it lost.
 | `inkling2_loop` NVFP4 decode loads shared across a lane group by warp shuffle: lanes `t` 0 and 2 load 16 bytes for two sub-blocks, lane 1 the four scales, three shuffles hand them round | `bench_inkling_dg`, three interleaved pairs, on a split data/scale layout: gate/up **65.6–65.7 us** and down 34.1, against 65.5–65.7 and 35.1–35.2 as stored — three loads a row-chunk in place of twelve bought nothing, where the same split layout with one 8-byte and one 1-byte load a lane read 59.3 and 31.1. A shuffle costs what the load it replaces does. The tile-major records (WHY) are 44.8 and 25.0. |
 | `inkling2_loop` decode attention leaving values unread where the probabilities are zero: a probability under 2^-25 of the span's running maximum is zero in both binary16 parts, so eight keys that are that for all three heads contribute nothing and their value rows (half the bytes) need not be loaded — exact | Decode after 126,976 positions at N=3, attention stage by CUDA events: **23.5 ms** a step with the skip against 23.1 without, and 23.5 again with the running maximum started at the sink's logit so that keys far under the sink qualify too. It never fires: on these caches (the bench's pseudo-random prompt) no eight consecutive keys sit 17 logits under their span's maximum for every head. Not measured on real text. |
 | `inkling2_loop` decode attention with a step's key and value loads issued a step ahead (none of them depends on the step before), so the bus works under the MMAs — bit-identical | `bench_inkling_attn 126976`, a full layer: **2.70–2.72 ms** at three rows against 2.69, 960 us at one row against 978. The kernel already reads at 95.5% of a bare coalesced read (606 GB/s) and at 98% of itself with the arithmetic removed; there is no stall for the earlier loads to hide. The one-row gain is 0.15 ms of a 21.7 ms step, under what a model run resolves. Not shipped. |
+| `inkling2_loop` on HIP: the byte-permute int8 to binary16 conversion (`wm_scale_i8`: sign bit flipped, `0x64` permuted above each byte, 1152 subtracted, the scale multiplied — the same bits) in the prefill GEMM's Q8_0 weight loads (`hg_weights`) | `bench_inkling 49152 32 1`, Radeon RX 9070, chunk 1024, q8_0 caches, three interleaved pairs: the q, gate, k and v projection stage **4.40–4.41 s** against 3.86–3.90 with the compiler's conversion an element, while the same change took prefill attention from 8.0 s to 7.0. Fewer instructions in `hg_q8_256` (16 permutes, 16 adds and 8 xors for 16 sign extensions, 32 converts and 16 moves), but four dependent steps between the load and the product where the per-element ones are independent (`s_wait_alu` 808 → 1,070). The attention scans, the decode GEMM and the low-bit weights keep it; this load keeps `wm_scale_i8_cvt`. |
+| `inkling2_loop` attention on HIP with the scan's exponentials as CUDA's `__expf` has them, `2^(x log2 e)` on `v_exp_f32`, in place of `expf`'s correctly rounded expansion (a dozen instructions and a branch, nine a 16-key step) | `bench_inkling 49152 64 1`, Radeon RX 9070, chunk 1024, q8_0 caches, three interleaved pairs: prefill attention **6.09–6.11 s** against 6.16–6.21, decode attention 0.197–0.198 s over 64 steps against 0.206–0.207, whole prefill **1578–1587 tok/s** against 1572–1586 and decode 66.7–67.6 against 66.6–67.0. Error against the f64 oracle unchanged. Under 1% end to end for a change of numerics; the scan's exponentials are not what bounds it once its state is not spilled. Not shipped. |
+| `inkling2_loop` prefill attention on HIP over q8_0 caches with a key-value head's three query heads in one block, each 16-key step's keys and values converted once into a double-buffered LDS stage (rows padded against bank conflicts, one barrier a step) and read from there by the three — bit-identical | `bench_inkling 49152 16 1`, Radeon RX 9070, chunk 1024, q8_0 caches, attention stage against **6.10–6.20 s** a head a wave: the three waves staging together **7.67 s**; with the next step's codes prefetched into registers **9.14 s** (55 VGPRs spilled at the 256 ceiling); with a fourth wave doing all the staging a step ahead **7.13 s**. Removing the conversion outright measures 4.43 s, so it is 29% of the kernel, but a barrier a step and the operand reads back from LDS cost more than two thirds of it. Not shipped. |
 | `inkling2_loop` DSpark with every block the configured seven tokens | One run each, 200 tokens: a 30-token history-book opening **4.92 s** against **3.3** plain — 91 steps, 108 of 619 drafted tokens kept, every one of them a verified row — and a `quicksort` signature **2.35 s** against **3.15**. Prose is kept too rarely to carry a block; code is not. |
 | The same asking for `2 kept + 1` tokens after each block | Three interleaved server pairs, 400 tokens streamed: the history prompt **62.0–62.2 tok/s** against **70.6–71.1** plain, 2K of wikitext **64.9–65.0** against **69.0–69.5**, the `quicksort` prompt **108.1–108.5** against 70.6–70.8, 1.3K of Rust **101.2–101.6** against 64.6–69.3. Still a loss wherever the first draft is kept about half the time: one draft is two thirds of a step. |
 | The same with a rest after rejected blocks (none after the first, then 1, 3, 7, 15 plain steps) | **65.0** on the history prompt, **64.7** on wikitext, code unchanged (one run each). A rest only follows a block rejected whole, and the loss is in the blocks after a kept draft: half-kept, they still verify every row. |

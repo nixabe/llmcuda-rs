@@ -7,42 +7,96 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+# The server and both quality tools drive the CUDA engine; Cargo cannot gate
+# a binary from inside its source, so each says so here. Without `cuda` this
+# crate is its library alone.
 [[bin]]
 name = "llmcuda"
 path = "src/main.rs"
+required-features = ["cuda"]
+
+[[bin]]
+name = "inkling_quality"
+required-features = ["cuda"]
+
+[[bin]]
+name = "kv_quality"
+required-features = ["cuda"]
 
 [features]
-default = []
+default = ["cuda"]
+# The device backends, forwarded to the engine, where they are described.
+# Independent: either, both or neither.
+cuda = [
+    "cli",
+    "qwen",
+    "dep:llmcuda-engine",
+    "llmcuda-engine/cuda",
+    "dep:llmcuda-cuda",
+    "dep:cudarc",
+    # Used by nothing but the binaries this feature gates.
+    "dep:tokio-util",
+    "dep:tracing",
+    "dep:llmcuda-log",
+    "dep:llmcuda-model",
+    "dep:llmcuda-cache",
+    "dep:llmcuda-sched",
+    "dep:llmcuda-grammar",
+    "dep:minijinja",
+    "dep:llmcuda-backend",
+    "dep:llmcuda-gguf",
+    "dep:llmcuda-kernels",
+    "dep:rustc-hash",
+    "dep:async-stream",
+    "dep:axum",
+    "dep:base64",
+    "dep:image",
+    "dep:clap",
+    "dep:tokenizers",
+]
+# The command line (`cli::Args`) and byte-size parsing, without the engine:
+# what `llmcuda-gui` builds its form from. Light crates only.
+cli = ["dep:clap", "dep:llmcuda-log", "dep:llmcuda-model", "dep:llmcuda-sched"]
+# What only the Qwen-family engine has, which the server's source asks for
+# by this name: `llmcuda-server-hip` builds the same source without it.
+qwen = []
+# Adds the HIP backend to the engine the `cuda` binaries link, for its device
+# inventory. It does not make them serve from it: the server on HIP is this
+# crate's source built as the package `llmcuda-server-hip`, because serving
+# from another backend means linking another engine, which a feature cannot
+# select. Since only the `cuda` binaries link the engine at all, on its own
+# this selects nothing.
+hip = ["llmcuda-engine?/hip"]
 
 [dependencies]
 llmcuda-mcp.workspace = true
-tokio-util = { version = "0.7", features = ["rt"] }
-tracing.workspace = true
-llmcuda-log.workspace = true
-llmcuda-model.workspace = true
-llmcuda-cache.workspace = true
-llmcuda-sched.workspace = true
-llmcuda-engine.workspace = true
-llmcuda-grammar.workspace = true
+tokio-util = { version = "0.7", optional = true, features = ["rt"] }
+tracing = { workspace = true, optional = true }
+llmcuda-log = { workspace = true, optional = true }
+llmcuda-model = { workspace = true, optional = true }
+llmcuda-cache = { workspace = true, optional = true }
+llmcuda-sched = { workspace = true, optional = true }
+llmcuda-engine = { workspace = true, optional = true }
+llmcuda-grammar = { workspace = true, optional = true }
 # The model's own `tokenizer.chat_template`, behind `--jinja`. `preserve_order`
 # so a rendered tool schema keeps the key order the caller sent.
-minijinja = { version = "2", features = ["json", "preserve_order"] }
-llmcuda-cuda.workspace = true
-llmcuda-backend.workspace = true
+minijinja = { version = "2", optional = true, features = ["json", "preserve_order"] }
+llmcuda-cuda = { workspace = true, optional = true }
+llmcuda-backend = { workspace = true, optional = true }
 # The same spec as llmcuda-engine's, for `kv_quality`'s context and stream.
-cudarc = { version = "0.19.9", features = ["driver", "nvrtc", "fallback-dynamic-loading", "cuda-12040"] }
-llmcuda-gguf.workspace = true
-llmcuda-kernels.workspace = true
-rustc-hash.workspace = true
-async-stream = "0.3"
-axum = "0.8"
-base64 = "0.22"
-image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
-clap.workspace = true
+cudarc = { version = "0.19.9", optional = true, features = ["driver", "nvrtc", "fallback-dynamic-loading", "cuda-12040"] }
+llmcuda-gguf = { workspace = true, optional = true }
+llmcuda-kernels = { workspace = true, optional = true }
+rustc-hash = { workspace = true, optional = true }
+async-stream = { version = "0.3", optional = true }
+axum = { version = "0.8", optional = true }
+base64 = { version = "0.22", optional = true }
+image = { version = "0.25", optional = true, default-features = false, features = ["jpeg", "png", "webp"] }
+clap = { workspace = true, optional = true }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync", "time"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-tokenizers = "0.22"
+tokenizers = { version = "0.22", optional = true }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

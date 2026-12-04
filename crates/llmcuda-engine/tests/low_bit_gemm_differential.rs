@@ -269,105 +269,111 @@ fn decode_gemm_contracts_low_bit_stacks() {
         h
     };
     // `ff` hidden units of `n` inputs; both a multiple of 256 so either
-    // format serves either projection.
-    let (stack, n, ff, topk, tokens) = (6usize, 768usize, 256usize, 3usize, 5usize);
-    let pairs = tokens * topk;
-    let ids: Vec<i32> = (0..pairs).map(|p| ((p * 5 + 1) % stack) as i32).collect();
-    let factors: Vec<f32> = (0..stack).map(|e| 0.6 + e as f32 * 0.17).collect();
-    let pair_w: Vec<f32> = (0..pairs).map(|p| 0.1 + p as f32 * 0.05).collect();
-    let (d_ids, d_factors, d_pair_w) = (
-        Cuda::upload(&stream, &ids).unwrap(),
-        Cuda::upload(&stream, &factors).unwrap(),
-        Cuda::upload(&stream, &pair_w).unwrap(),
-    );
-    let (beta, lb) = (4.0f32, 25.0f32);
-    for format in [Format::Iq2S, Format::Q2] {
-        let name = format.name();
-        let (gu_stored, gu) = weights(format, stack * 2 * ff, n, 11);
-        let (down_stored, down) = weights(format, stack * n, ff, 13);
-        let gu_dev = tile_major(&stream, format, &gu_stored, 2 * ff, n, ff);
-        let down_dev = tile_major(&stream, format, &down_stored, n, ff, 8);
-        // Small activations keep the gates off SiTU's flat ends.
-        let x = rng.vec_f32(tokens * n, -0.3, 0.3);
-        let xh = half(&x);
-        let mut hidden = Cuda::alloc_zeros::<u16>(&stream, pairs * ff).unwrap();
-        dg.gate_up(
-            &stream,
-            operand(format, &gu_dev, &grid, ff),
-            stack,
-            &d_ids,
-            Some(&d_factors),
-            &xh,
-            &mut hidden,
-            2 * ff,
-            n,
-            pairs,
-            topk,
-            false,
-            beta,
-            lb,
-        )
-        .unwrap();
-        let got: Vec<f32> = Cuda::download(&stream, &hidden)
-            .unwrap()
-            .iter()
-            .map(|h| half::f16::from_bits(*h).to_f32())
-            .collect();
-        let mut want_hidden = vec![0.0f32; pairs * ff];
-        let mut worst = 0.0f64;
-        for (pair, &e) in ids.iter().enumerate() {
-            let e = e as usize;
-            let f = f64::from(factors[e]);
-            let xr = &x[(pair / topk) * n..][..n];
-            for i in 0..ff {
-                let (g, _) = dot(xr, &gu[(e * 2 * ff + i) * n..][..n]);
-                let (u, _) = dot(xr, &gu[(e * 2 * ff + ff + i) * n..][..n]);
-                let v = situ(g * f, u * f, f64::from(beta), f64::from(lb));
-                want_hidden[pair * ff + i] = v as f32;
-                let err = (f64::from(got[pair * ff + i]) - v).abs() / v.abs().max(1e-2);
-                worst = worst.max(err);
-            }
-        }
-        println!("decode gate/up {name}: worst relative error {worst:.3e}");
-        // binary16 output: half an ulp is 2^-11 relative, plus the fp32
-        // sums' own error through SiTU's slope.
-        assert!(worst < 2e-3, "decode gate/up {name}: {worst}");
-
-        // Down, from the oracle's hidden values so the two are separable.
-        let hh = half(&want_hidden);
-        let mut out = Cuda::alloc_zeros::<f32>(&stream, pairs * n).unwrap();
-        dg.down(
-            &stream,
-            operand(format, &down_dev, &grid, 8),
-            stack,
-            &d_ids,
-            Some(&d_factors),
-            &hh,
-            &d_pair_w,
-            &mut out,
-            n,
-            ff,
-            pairs,
-        )
-        .unwrap();
-        let got = Cuda::download(&stream, &out).unwrap();
-        let (mut worst, mut bound) = (0.0f64, 0.0f64);
-        for (pair, &e) in ids.iter().enumerate() {
-            let e = e as usize;
-            let f = f64::from(factors[e]) * f64::from(pair_w[pair]);
-            for r in 0..n {
-                let (s, m) = dot(
-                    &want_hidden[pair * ff..][..ff],
-                    &down[(e * n + r) * ff..][..ff],
-                );
-                worst = worst.max((f64::from(got[pair * n + r]) - s * f).abs());
-                bound = bound.max(2.0 * ff as f64 * m * f * 2f64.powi(-24) + 1e-6);
-            }
-        }
-        println!("decode down {name}: max_abs {worst:.3e} (bound {bound:.3e})");
-        assert!(
-            worst <= bound,
-            "decode down {name}: {worst} exceeds {bound}"
+    // format serves either projection. How many 64-element chunks of the
+    // contraction a warp gets is the backend's choice, and a kernel may
+    // take a warp's chunks several at a time with the rest one by one: the
+    // two geometries give a warp runs of 2, 4, 6 and 14 chunks on one
+    // backend and of 3, 4 and 5 on the other.
+    for (stack, n, ff) in [(6usize, 768usize, 256usize), (3, 1792, 1792)] {
+        let (topk, tokens) = (3usize, 5usize);
+        let pairs = tokens * topk;
+        let ids: Vec<i32> = (0..pairs).map(|p| ((p * 5 + 1) % stack) as i32).collect();
+        let factors: Vec<f32> = (0..stack).map(|e| 0.6 + e as f32 * 0.17).collect();
+        let pair_w: Vec<f32> = (0..pairs).map(|p| 0.1 + p as f32 * 0.05).collect();
+        let (d_ids, d_factors, d_pair_w) = (
+            Cuda::upload(&stream, &ids).unwrap(),
+            Cuda::upload(&stream, &factors).unwrap(),
+            Cuda::upload(&stream, &pair_w).unwrap(),
         );
+        let (beta, lb) = (4.0f32, 25.0f32);
+        for format in [Format::Iq2S, Format::Q2] {
+            let name = format.name();
+            let (gu_stored, gu) = weights(format, stack * 2 * ff, n, 11);
+            let (down_stored, down) = weights(format, stack * n, ff, 13);
+            let gu_dev = tile_major(&stream, format, &gu_stored, 2 * ff, n, ff);
+            let down_dev = tile_major(&stream, format, &down_stored, n, ff, 8);
+            // Small activations keep the gates off SiTU's flat ends.
+            let x = rng.vec_f32(tokens * n, -0.3, 0.3);
+            let xh = half(&x);
+            let mut hidden = Cuda::alloc_zeros::<u16>(&stream, pairs * ff).unwrap();
+            dg.gate_up(
+                &stream,
+                operand(format, &gu_dev, &grid, ff),
+                stack,
+                &d_ids,
+                Some(&d_factors),
+                &xh,
+                &mut hidden,
+                2 * ff,
+                n,
+                pairs,
+                topk,
+                false,
+                beta,
+                lb,
+            )
+            .unwrap();
+            let got: Vec<f32> = Cuda::download(&stream, &hidden)
+                .unwrap()
+                .iter()
+                .map(|h| half::f16::from_bits(*h).to_f32())
+                .collect();
+            let mut want_hidden = vec![0.0f32; pairs * ff];
+            let mut worst = 0.0f64;
+            for (pair, &e) in ids.iter().enumerate() {
+                let e = e as usize;
+                let f = f64::from(factors[e]);
+                let xr = &x[(pair / topk) * n..][..n];
+                for i in 0..ff {
+                    let (g, _) = dot(xr, &gu[(e * 2 * ff + i) * n..][..n]);
+                    let (u, _) = dot(xr, &gu[(e * 2 * ff + ff + i) * n..][..n]);
+                    let v = situ(g * f, u * f, f64::from(beta), f64::from(lb));
+                    want_hidden[pair * ff + i] = v as f32;
+                    let err = (f64::from(got[pair * ff + i]) - v).abs() / v.abs().max(1e-2);
+                    worst = worst.max(err);
+                }
+            }
+            println!("decode gate/up {name}: worst relative error {worst:.3e}");
+            // binary16 output: half an ulp is 2^-11 relative, plus the fp32
+            // sums' own error through SiTU's slope.
+            assert!(worst < 2e-3, "decode gate/up {name}: {worst}");
+
+            // Down, from the oracle's hidden values so the two are separable.
+            let hh = half(&want_hidden);
+            let mut out = Cuda::alloc_zeros::<f32>(&stream, pairs * n).unwrap();
+            dg.down(
+                &stream,
+                operand(format, &down_dev, &grid, 8),
+                stack,
+                &d_ids,
+                Some(&d_factors),
+                &hh,
+                &d_pair_w,
+                &mut out,
+                n,
+                ff,
+                pairs,
+            )
+            .unwrap();
+            let got = Cuda::download(&stream, &out).unwrap();
+            let (mut worst, mut bound) = (0.0f64, 0.0f64);
+            for (pair, &e) in ids.iter().enumerate() {
+                let e = e as usize;
+                let f = f64::from(factors[e]) * f64::from(pair_w[pair]);
+                for r in 0..n {
+                    let (s, m) = dot(
+                        &want_hidden[pair * ff..][..ff],
+                        &down[(e * n + r) * ff..][..ff],
+                    );
+                    worst = worst.max((f64::from(got[pair * n + r]) - s * f).abs());
+                    bound = bound.max(2.0 * ff as f64 * m * f * 2f64.powi(-24) + 1e-6);
+                }
+            }
+            println!("decode down {name}: max_abs {worst:.3e} (bound {bound:.3e})");
+            assert!(
+                worst <= bound,
+                "decode down {name}: {worst} exceeds {bound}"
+            );
+        }
     }
 }

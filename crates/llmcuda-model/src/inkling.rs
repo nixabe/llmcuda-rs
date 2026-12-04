@@ -84,6 +84,14 @@ pub struct InklingConfig {
     /// sequence when a server drafts with one, or zero for every position.
     /// Zero in a file's configuration.
     pub draft_context: u32,
+    /// Whether a server's vision tower holds its device memory only while
+    /// it encodes an image, rather than for the server's life. Off in a
+    /// file's configuration.
+    pub vision_on_demand: bool,
+    /// Whether the sliding slots' ring caches hold q8_0 rows rather than
+    /// binary16 ones, 17/32 the bytes, whatever the full slots hold. Off in
+    /// a file's configuration.
+    pub sliding_q8: bool,
 }
 
 impl InklingConfig {
@@ -303,6 +311,8 @@ pub(crate) fn load(file: &GgufFile) -> Result<ModelConfig, ConfigLoadError> {
         serving_pass_rows: InklingConfig::SERVING_PASS_ROWS,
         host_embeddings: false,
         draft_context: 0,
+        vision_on_demand: false,
+        sliding_q8: false,
     };
     let native_context = int("context_length")?;
     let config = ModelConfig {
@@ -382,6 +392,8 @@ mod tests {
             serving_pass_rows: InklingConfig::SERVING_PASS_ROWS,
             host_embeddings: false,
             draft_context: 0,
+            vision_on_demand: false,
+            sliding_q8: false,
         }
     }
 
@@ -439,5 +451,12 @@ mod tests {
         assert_eq!(c.kv_cache_bytes_per_token(), 8 * 4096);
         assert_eq!(c.gdn_state_bytes_per_sequence(), 40 * 4096 * 4096);
         assert_eq!(c.gdn_state_bytes_per_sequence(), 640 << 20);
+        // q8_0 rings: 1,088 bytes a row of eight heads, 17/32 of that.
+        c.inkling = Some(InklingConfig {
+            sliding_q8: true,
+            ..mini()
+        });
+        assert_eq!(c.gdn_state_bytes_per_sequence(), 340 << 20);
+        assert_eq!(c.kv_cache_bytes_per_token(), 8 * 4096);
     }
 }

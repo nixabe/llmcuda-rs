@@ -107,6 +107,16 @@ impl DeviceInfo {
         self.compute_capability.is_supported()
     }
 
+    /// What a preflight says of a fleet of this device beside its name: the
+    /// compute capability, and the bandwidth the memory clock implies.
+    pub fn fleet_summary(&self) -> String {
+        format!(
+            "compute {}, {:.0} GB/s each",
+            self.compute_capability,
+            self.peak_bandwidth_gb_s()
+        )
+    }
+
     /// Probe a single device by ordinal.
     pub fn probe(ordinal: usize) -> Result<Self, DriverError> {
         let ctx = Cuda::open(ordinal)?;
@@ -260,6 +270,12 @@ mod tests {
             max_registers_per_block: 65_536,
             warp_size: 32,
         }
+    }
+
+    #[test]
+    fn the_fleet_summary_is_the_capability_and_the_clocks_bandwidth() {
+        // 7 GHz on both edges of a 384-bit bus: the RTX 8000's 672 GB/s.
+        assert_eq!(dev(0, 7, 5).fleet_summary(), "compute 7.5, 672 GB/s each");
     }
 
     #[test]

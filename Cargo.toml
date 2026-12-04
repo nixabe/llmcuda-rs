@@ -9,6 +9,31 @@ members = [
     "crates/llmcuda-log",
     "crates/llmcuda-backend",
     "crates/llmcuda-cuda",
+    "crates/llmcuda-hip",
+    "crates/llmcuda-trt",
+    "crates/llmcuda-grammar",
+    "crates/llmcuda-engine",
+    "crates/llmcuda-engine-hip",
+    "crates/llmcuda-server",
+    "crates/llmcuda-server-hip",
+    "crates/llmcuda-mcp",
+    "crates/llmcuda-gui",
+]
+# What a bare `cargo build` or `cargo test` covers: every member but the two
+# that are another member's source rebuilt for the HIP backend, and the GUI,
+# whose GPUI dependency is large and has platform prerequisites of its own. A
+# build asks for those by name (`-p llmcuda-server-hip`, `-p llmcuda-gui`) or
+# with `--workspace`.
+default-members = [
+    "crates/llmcuda-gguf",
+    "crates/llmcuda-model",
+    "crates/llmcuda-cache",
+    "crates/llmcuda-sched",
+    "crates/llmcuda-kernels",
+    "crates/llmcuda-log",
+    "crates/llmcuda-backend",
+    "crates/llmcuda-cuda",
+    "crates/llmcuda-hip",
     "crates/llmcuda-trt",
     "crates/llmcuda-grammar",
     "crates/llmcuda-engine",
@@ -33,9 +58,12 @@ llmcuda-kernels = { path = "crates/llmcuda-kernels" }
 llmcuda-log = { path = "crates/llmcuda-log" }
 llmcuda-backend = { path = "crates/llmcuda-backend" }
 llmcuda-cuda = { path = "crates/llmcuda-cuda" }
+llmcuda-hip = { path = "crates/llmcuda-hip" }
 llmcuda-trt = { path = "crates/llmcuda-trt" }
 llmcuda-grammar = { path = "crates/llmcuda-grammar" }
-llmcuda-engine = { path = "crates/llmcuda-engine" }
+# Without its defaults, so a dependent chooses the device backends
+# (`cuda`, `hip`) by its own features instead of inheriting `cuda`.
+llmcuda-engine = { path = "crates/llmcuda-engine", default-features = false }
 
 clap = { version = "4", features = ["derive", "env"] }
 thiserror = "2"

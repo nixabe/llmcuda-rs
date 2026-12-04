@@ -1,5 +1,5 @@
 //! Device ops for the qwen3vl vision tower: LayerNorm with bias, GELU,
-//! vision M-RoPE, row softmax, f16 utility copies, and cuBLASLt f16 GEMM.
+//! vision M-RoPE, row softmax, f16 utility copies, and the f16 GEMMs.
 //!
 //! Reference: `llmcuda_kernels::vision` — the tower structure, layouts and the
 //! cited llama.cpp provenance live there; this module only reproduces those
@@ -17,6 +17,11 @@
 //! with no benchmark upside. llama.cpp makes the same call: its prefill
 //! matmuls go through cuBLAS.
 //!
+//! The GEMMs are the one part of this file that is each backend's own:
+//! `vision_gemm` beside this file is cuBLASLt, for the reasons above, and a
+//! backend without a vendor library answers the same three calls with
+//! kernels of its own. This file validates shapes and names the strides.
+//!
 //! # Geometry is per launch
 //!
 //! Image grids vary per request, so like [`super::layer_ops`] every launch
@@ -25,21 +30,22 @@
 //! stream), so host-sized launches are sound here; AGENTS.md rule 5 binds
 //! captured paths only.
 
-use crate::backend::Cuda;
+use crate::dev::{Cuda, CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError};
 use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
 use std::sync::Arc;
 
-use cudarc::cublaslt::{CudaBlasLT, Matmul, MatmulConfig};
-use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError};
 use half::f16;
+
+use super::vision_gemm::{GemmError, VisionGemm};
 
 /// Errors from the vision device ops.
 #[derive(Debug)]
 pub enum VisionError {
     /// A kernel failed to load from the module.
     Build(String),
-    /// cuBLASLt refused the matmul (no heuristic, bad descriptor).
-    Blas(cudarc::cublaslt::result::CublasError),
+    /// The backend's GEMM refused: on CUDA, cuBLASLt (no heuristic, bad
+    /// descriptor).
+    Blas(GemmError),
     /// The driver failed.
     Driver(DriverError),
     /// A buffer is not the length the declared geometry requires.
@@ -54,7 +60,7 @@ impl std::fmt::Display for VisionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Build(msg) => write!(f, "vision kernel build failed: {msg}"),
-            Self::Blas(e) => write!(f, "cublasLt: {e:?}"),
+            Self::Blas(e) => write!(f, "vision GEMM: {e:?}"),
             Self::Driver(e) => write!(f, "driver: {e}"),
             Self::WrongLength {
                 name,
@@ -73,8 +79,8 @@ impl From<DriverError> for VisionError {
     }
 }
 
-impl From<cudarc::cublaslt::result::CublasError> for VisionError {
-    fn from(e: cudarc::cublaslt::result::CublasError) -> Self {
+impl From<GemmError> for VisionError {
+    fn from(e: GemmError) -> Self {
         Self::Blas(e)
     }
 }
@@ -115,7 +121,7 @@ fn grid_1d(n: usize) -> LaunchDims {
     }
 }
 
-/// The compiled vision kernel set plus a cuBLASLt handle, bound to one
+/// The compiled vision kernel set plus the backend's GEMM, bound to one
 /// stream.
 pub struct VisionKernels {
     layer_norm: CudaFunction,
@@ -125,7 +131,7 @@ pub struct VisionKernels {
     softmax_rows: CudaFunction,
     add_f16: CudaFunction,
     half_to_float: CudaFunction,
-    blas: CudaBlasLT,
+    blas: VisionGemm,
 }
 
 impl VisionKernels {
@@ -143,7 +149,7 @@ impl VisionKernels {
             softmax_rows: r("vision_softmax_rows")?,
             add_f16: r("vision_add_f16")?,
             half_to_float: r("vision_half_to_float")?,
-            blas: CudaBlasLT::new(stream)?,
+            blas: VisionGemm::new(ctx, stream)?,
         })
     }
 
@@ -408,27 +414,9 @@ impl VisionKernels {
         if tokens == 0 {
             return Ok(());
         }
-        let cfg = MatmulConfig {
-            transa: true,
-            transb: false,
-            transc: false,
-            m: out_dim as u64,
-            n: tokens as u64,
-            k: in_dim as u64,
-            alpha: 1.0,
-            lda: in_dim as i64,
-            ldb: in_dim as i64,
-            beta,
-            ldc: out_dim as i64,
-            stride_a: None,
-            stride_b: None,
-            stride_c: None,
-            stride_bias: None,
-            batch_size: None,
-        };
         // SAFETY: dimensions and leading strides are validated against the
-        // buffer lengths above; bias is out_dim long, matching m.
-        unsafe { self.blas.matmul(cfg, w, x, y, bias, None) }?;
+        // buffer lengths above; bias is out_dim long.
+        unsafe { self.blas.proj(x, w, bias, y, tokens, in_dim, out_dim, beta) }?;
         Ok(())
     }
 
@@ -461,34 +449,15 @@ impl VisionKernels {
         if tokens == 0 || heads == 0 {
             return Ok(());
         }
-        let cfg = MatmulConfig {
-            // C(k_tokens × q_tokens) per head = Kᵀ-of-memory transposed ·
-            // Q-memory: both operands are the (head_dim × tokens)
-            // column-major views their row-major memory naturally is.
-            transa: true,
-            transb: false,
-            transc: false,
-            m: tokens as u64,
-            n: tokens as u64,
-            k: head_dim as u64,
-            alpha: scale,
-            lda: row_len as i64,
-            ldb: row_len as i64,
-            beta: 0.0,
-            ldc: tokens as i64,
-            stride_a: Some(head_dim as i64),
-            stride_b: Some(head_dim as i64),
-            stride_c: Some((tokens * tokens) as i64),
-            stride_bias: None,
-            batch_size: Some(heads as i32),
-        };
-        let q_view = slice_from(buf, q_offset);
-        let k_view = slice_from(buf, k_offset);
         // SAFETY: per-head strides walk `heads` slices of `head_dim` within
         // rows of `row_len`; the furthest element read is
         // (tokens-1)*row_len + offset + heads*head_dim - 1, within the
         // caller's buffer; scores length is checked above.
-        unsafe { self.blas.matmul(cfg, &k_view, &q_view, scores, None, None) }?;
+        unsafe {
+            self.blas.attn_scores(
+                buf, q_offset, k_offset, scores, tokens, row_len, head_dim, heads, scale,
+            )
+        }?;
         Ok(())
     }
 
@@ -521,46 +490,23 @@ impl VisionKernels {
         if tokens == 0 || heads == 0 {
             return Ok(());
         }
-        let cfg = MatmulConfig {
-            // C(head_dim × q_tokens) per head = V-memory (head_dim × k) ·
-            // probsᵀ-memory (k × q).
-            transa: false,
-            transb: false,
-            transc: false,
-            m: head_dim as u64,
-            n: tokens as u64,
-            k: tokens as u64,
-            alpha: 1.0,
-            lda: v_row_len as i64,
-            ldb: tokens as i64,
-            beta: 0.0,
-            ldc: out_row_len as i64,
-            stride_a: Some(head_dim as i64),
-            stride_b: Some((tokens * tokens) as i64),
-            stride_c: Some(head_dim as i64),
-            stride_bias: None,
-            batch_size: Some(heads as i32),
-        };
-        let v_view = slice_from(v, v_offset);
-        let probs_view = slice_from(probs, 0);
-        let mut out_view = slice_from_mut(out, out_offset);
         // SAFETY: same windowing argument as attn_scores; the output's
         // furthest write is (tokens-1)*out_row_len + out_offset +
         // heads*head_dim - 1, within the caller's buffer.
         unsafe {
-            self.blas
-                .matmul(cfg, &v_view, &probs_view, &mut out_view, None, None)
+            self.blas.attn_output(
+                probs,
+                v,
+                v_offset,
+                out,
+                out_offset,
+                tokens,
+                v_row_len,
+                out_row_len,
+                head_dim,
+                heads,
+            )
         }?;
         Ok(())
     }
-}
-
-/// A shared sub-view of a device buffer starting at `offset` elements.
-fn slice_from(s: &CudaSlice<f16>, offset: usize) -> cudarc::driver::CudaView<'_, f16> {
-    s.slice(offset..)
-}
-
-/// An exclusive sub-view of a device buffer starting at `offset` elements.
-fn slice_from_mut(s: &mut CudaSlice<f16>, offset: usize) -> cudarc::driver::CudaViewMut<'_, f16> {
-    s.slice_mut(offset..)
 }

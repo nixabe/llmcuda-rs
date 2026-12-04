@@ -40,16 +40,17 @@
 //! contraction across `blockIdx.z` into fp32 partials summed in a fixed order
 //! ([`HgemmKernels::plan`]).
 
-use crate::backend::{Cuda, CudaGemmError, CudaGemmLibrary, CudaGemmPlan};
-use llmcuda_backend::{
-    Backend, DType, Gemm, GemmOperand, GemmSpec, KernelLaunch, LaunchDims, PushArg,
-};
+use super::hgemm_library::{Library, LibraryError};
+use crate::dev::{Cuda, CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError};
+use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
 use std::sync::Arc;
-
-use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError};
 
 /// Tokens per block tile.
 pub const HGEMM_BM: usize = 128;
+
+/// Token slots a tile of [`HgemmKernels::gemm_grouped_packed`] may hold on
+/// this backend. [`HGEMM_BM`] is always one of them.
+pub const GROUPED_TILES: &[usize] = crate::dev::GROUPED_TILES;
 /// Contraction elements per stage; also the Q8_0 block, so one scale a row.
 pub const HGEMM_BK: usize = 32;
 
@@ -565,7 +566,7 @@ pub enum HgemmError {
     /// `ldo` is narrower than the output rows it must hold, or misaligned.
     Stride { ldo: usize, n: usize },
     /// cuBLASLt refused a call of the library path ([`HgemmKernels::enable_library`]).
-    Library(cudarc::cublaslt::result::CublasError),
+    Library(LibraryError),
     /// A weight format this launch has no kernel for.
     Unsupported(&'static str),
 }
@@ -596,21 +597,7 @@ impl From<DriverError> for HgemmError {
     }
 }
 
-impl From<CudaGemmError> for HgemmError {
-    fn from(value: CudaGemmError) -> Self {
-        match value {
-            CudaGemmError::Driver(e) => Self::Driver(e),
-            CudaGemmError::Blas(e) => Self::Library(e),
-            // The one shape this file plans is one the library has; a
-            // refusal here is a degenerate dimension.
-            CudaGemmError::Spec(_) | CudaGemmError::Unsupported(_) => {
-                Self::Unsupported("the library GEMM does not take this shape")
-            }
-        }
-    }
-}
-
-fn need(what: &'static str, got: usize, need: usize) -> Result<(), HgemmError> {
+pub(super) fn need(what: &'static str, got: usize, need: usize) -> Result<(), HgemmError> {
     if got < need {
         return Err(HgemmError::Length { what, need, got });
     }
@@ -845,40 +832,6 @@ pub struct HgemmKernels {
     library: Option<std::sync::Mutex<Library>>,
 }
 
-/// Bytes of scratch cuBLASLt is offered, per kernels object; an engine holds
-/// one such object per block per prebuilt pass width, so this is multiplied
-/// by a few dozen. An algorithm that wants more is not chosen by the
-/// heuristic, rather than run short.
-const LIBRARY_WORKSPACE_BYTES: usize = 4 << 20;
-
-/// What [`HgemmKernels::enable_library`] holds: the cuBLASLt handle and
-/// descriptors, its workspace, and the fp16 copy of every Q8_0 weight it has
-/// been asked to contract.
-struct Library {
-    lt: CudaGemmLibrary,
-    /// fp16 `[N][K]` by the device address of the int8 weight it was made
-    /// from. The owner of the kernels owns those weights for as long, so an
-    /// address names one tensor; see [`HgemmKernels::enable_library`].
-    weights: std::collections::HashMap<u64, Arc<CudaSlice<u16>>>,
-    /// The plan by `(n_rows, k, tokens)`.
-    shapes: std::collections::HashMap<(usize, usize, usize), CudaGemmPlan>,
-    /// Most tokens one call contracts; a wider launch is cut into equal
-    /// calls. Zero is no limit.
-    chunk: usize,
-    resident_bytes: usize,
-}
-
-/// Every live fp16 copy, by the device address of its int8 weight.
-///
-/// An engine builds one kernels object per block per prebuilt pass width and
-/// hands them all the same layer weights, so a copy per object would hold
-/// each tensor several times over (measured: 27.7 GiB for a 9.1B model whose
-/// fp16 weights are 17). Objects share a copy through this table and it is
-/// freed when the last of them drops.
-static LIBRARY_COPIES: std::sync::Mutex<
-    Option<std::collections::HashMap<u64, std::sync::Weak<CudaSlice<u16>>>>,
-> = std::sync::Mutex::new(None);
-
 /// Most splits a plan uses. Each one costs a `[tokens][n]` fp32 partial
 /// written and read back, so past a few the reduction eats the wave gain.
 const MAX_SPLITS: usize = 4;
@@ -886,7 +839,8 @@ const MAX_SPLITS: usize = 4;
 impl HgemmKernels {
     /// Compile for the context's device.
     pub fn new(ctx: &Arc<CudaContext>) -> Result<Self, HgemmError> {
-        let ptx = Cuda::compile(ctx, HGEMM_SRC, "hgemm").map_err(HgemmError::Compile)?;
+        let ptx = Cuda::compile(ctx, crate::dev::source("hgemm", HGEMM_SRC), "hgemm")
+            .map_err(HgemmError::Compile)?;
         let module = Cuda::load(ctx, &ptx)?;
         let rust = super::load_rust_kernels(ctx)?;
         let sms = Cuda::describe(ctx)?.compute_units as usize;
@@ -956,13 +910,7 @@ impl HgemmKernels {
         stream: &Arc<CudaStream>,
         chunk: usize,
     ) -> Result<(), HgemmError> {
-        self.library = Some(std::sync::Mutex::new(Library {
-            lt: Cuda::gemm_library(stream, LIBRARY_WORKSPACE_BYTES)?,
-            weights: std::collections::HashMap::new(),
-            shapes: std::collections::HashMap::new(),
-            chunk,
-            resident_bytes: 0,
-        }));
+        self.library = Some(std::sync::Mutex::new(Library::open(stream, chunk)?));
         Ok(())
     }
 
@@ -972,110 +920,7 @@ impl HgemmKernels {
     pub fn library_resident_bytes(&self) -> usize {
         self.library
             .as_ref()
-            .map_or(0, |l| l.lock().expect("library lock").resident_bytes)
-    }
-
-    /// One Q8_0 contraction through cuBLASLt. See [`Self::enable_library`].
-    #[allow(clippy::too_many_arguments)]
-    fn library_gemm(
-        &self,
-        library: &std::sync::Mutex<Library>,
-        stream: &Arc<CudaStream>,
-        q: &CudaSlice<i8>,
-        scales: &CudaSlice<u16>,
-        x: &CudaSlice<u16>,
-        out: &mut CudaSlice<f32>,
-        tokens: usize,
-        n_rows: usize,
-        k: usize,
-    ) -> Result<(), HgemmError> {
-        let mut guard = library.lock().expect("library lock");
-        let lib = &mut *guard;
-        let key = Cuda::address(q, stream).raw();
-        if !lib.weights.contains_key(&key) {
-            let elements = n_rows * k;
-            let mut table = LIBRARY_COPIES.lock().expect("copy table lock");
-            let table = table.get_or_insert_with(Default::default);
-            table.retain(|_, copy| copy.strong_count() > 0);
-            if let Some(shared) = table.get(&key).and_then(std::sync::Weak::upgrade) {
-                need("shared fp16 weight", shared.len(), elements)?;
-                lib.resident_bytes += elements * 2;
-                lib.weights.insert(key, shared);
-            }
-        }
-        if !lib.weights.contains_key(&key) {
-            let elements = n_rows * k;
-            let mut w16 = Cuda::alloc_zeros::<u16>(stream, elements)?;
-            let cfg = LaunchDims {
-                grid_dim: ((elements / 4).div_ceil(256) as u32, 1, 1),
-                block_dim: (256, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            let n_i = elements as i64;
-            let mut b = Cuda::launch(stream, &self.q8_to_half_w);
-            b.arg(q).arg(scales).arg(&mut w16).arg(&n_i);
-            // SAFETY: `q` holds `n_rows * k` codes and `scales` one per 32
-            // (checked by the caller); `w16` was allocated at that length and
-            // the grid masks every index past it.
-            unsafe { b.launch(cfg) }?;
-            lib.resident_bytes += elements * 2;
-            let w16 = Arc::new(w16);
-            LIBRARY_COPIES
-                .lock()
-                .expect("copy table lock")
-                .get_or_insert_with(Default::default)
-                .insert(key, Arc::downgrade(&w16));
-            lib.weights.insert(key, w16);
-        }
-        let calls = if lib.chunk == 0 {
-            1
-        } else {
-            tokens.div_ceil(lib.chunk)
-        };
-        let per_call = tokens.div_ceil(calls);
-        let mut done = 0;
-        let a = Cuda::address(lib.weights[&key].as_ref(), stream);
-        let (b, c) = (Cuda::address(x, stream), Cuda::address(out, stream));
-        while done < tokens {
-            let t = per_call.min(tokens - done);
-            let shape_key = (n_rows, k, t);
-            if !lib.shapes.contains_key(&shape_key) {
-                // `w16` is `[N][K]` row-major, which is a column-major K x N
-                // matrix; transposed it is the N x K left operand. The staged
-                // activations are K x T the same way, and the N x T product
-                // in column-major order is `out[t][n]`.
-                let spec = GemmSpec {
-                    m: n_rows,
-                    n: t,
-                    k,
-                    a: GemmOperand::dense(DType::F16, true, k),
-                    b: GemmOperand::dense(DType::F16, false, k),
-                    c_dtype: DType::F32,
-                    c_leading_dim: n_rows,
-                    alpha: 1.0,
-                    beta: 0.0,
-                };
-                lib.shapes
-                    .insert(shape_key, Cuda::gemm_plan(&lib.lt, &spec)?);
-            }
-            // SAFETY: `w16` is `n_rows * k` fp16, and the caller checked
-            // `x` for `tokens * k` fp16 and `out` for `tokens * n_rows`
-            // fp32, so the `t` tokens from `done` are inside both, matching
-            // the plan's three layouts. All three are borrowed until this
-            // returns and free themselves only after their stream drains.
-            unsafe {
-                Cuda::gemm(
-                    &mut lib.lt,
-                    &lib.shapes[&shape_key],
-                    stream,
-                    a,
-                    b.element::<u16>(done * k),
-                    c.element::<f32>(done * n_rows),
-                )?;
-            }
-            done += t;
-        }
-        Ok(())
+            .map_or(0, |l| l.lock().expect("library lock").resident_bytes())
     }
 
     /// Round `n` fp32 values to fp16 bits.
@@ -1210,7 +1055,17 @@ impl HgemmKernels {
             need("gemm out", out.len(), tokens * n_rows)?;
             need("gemm q8_0 weights", q.len(), n_rows * k)?;
             need("gemm q8_0 scales", scales.len(), n_rows * k / 32)?;
-            return self.library_gemm(library, stream, q, scales, x, out, tokens, n_rows, k);
+            return library.lock().expect("library lock").gemm(
+                &self.q8_to_half_w,
+                stream,
+                q,
+                scales,
+                x,
+                out,
+                tokens,
+                n_rows,
+                k,
+            );
         }
         let mut plan = self.plan(tokens, n_rows, k);
         if workspace
@@ -1411,11 +1266,88 @@ impl HgemmKernels {
         k: usize,
         wide: bool,
     ) -> Result<(), HgemmError> {
+        self.grouped(
+            stream, w, stack, owners, None, scales, x, out, n_rows, k, wide,
+        )
+    }
+
+    /// [`Self::gemm_grouped`] for tiles filled from the front, as a dispatch
+    /// leaves them: `slots[m]` is `empty` where slot `m` of `x` holds no
+    /// row, and within a tile no filled slot follows an empty one.
+    ///
+    /// A tile holds `slots.len() / owners.len()` slots, which has to be one
+    /// of [`GROUPED_TILES`]: [`HGEMM_BM`] on every backend, and whatever
+    /// narrower tile a backend has a block for.
+    ///
+    /// The rows of filled slots are what [`Self::gemm_grouped`] gives them,
+    /// bit for bit. The rows of empty slots are the backend's: it may
+    /// contract them like any other, from whatever `x` holds there, or
+    /// leave them as they were. A tile of a small pass is mostly empty
+    /// (sixteen pairs an expert at 256 rows of eight over 128 experts), and
+    /// a backend that can skip what holds nothing does half the work.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_grouped_packed(
+        &self,
+        stream: &Arc<CudaStream>,
+        w: HalfWeight<'_>,
+        stack: usize,
+        owners: &CudaSlice<i32>,
+        slots: &CudaSlice<i32>,
+        empty: i32,
+        scales: Option<&CudaSlice<f32>>,
+        x: &CudaSlice<u16>,
+        out: &mut CudaSlice<f32>,
+        n_rows: usize,
+        k: usize,
+        wide: bool,
+    ) -> Result<(), HgemmError> {
+        self.grouped(
+            stream,
+            w,
+            stack,
+            owners,
+            Some((slots, empty)),
+            scales,
+            x,
+            out,
+            n_rows,
+            k,
+            wide,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn grouped(
+        &self,
+        stream: &Arc<CudaStream>,
+        w: HalfWeight<'_>,
+        stack: usize,
+        owners: &CudaSlice<i32>,
+        slots: Option<(&CudaSlice<i32>, i32)>,
+        scales: Option<&CudaSlice<f32>>,
+        x: &CudaSlice<u16>,
+        out: &mut CudaSlice<f32>,
+        n_rows: usize,
+        k: usize,
+        wide: bool,
+    ) -> Result<(), HgemmError> {
         if !k.is_multiple_of(HGEMM_BK) {
             return Err(HgemmError::RaggedContraction { k });
         }
         let tiles = owners.len();
-        let tokens = tiles * HGEMM_BM;
+        let tile = match slots {
+            Some((table, _)) if tiles > 0 => {
+                let tile = table.len() / tiles;
+                if table.len() != tiles * tile || !GROUPED_TILES.contains(&tile) {
+                    return Err(HgemmError::Unsupported(
+                        "a grouped GEMM tile of a size this backend has no block for",
+                    ));
+                }
+                tile
+            }
+            _ => HGEMM_BM,
+        };
+        let tokens = tiles * tile;
         need("grouped gemm x", x.len(), tokens * k)?;
         need("grouped gemm out", out.len(), tokens * n_rows)?;
         if let Some(s) = scales {
@@ -1486,7 +1418,7 @@ impl HgemmKernels {
         let bn = if wide { 256 } else { 128 };
         let cfg = LaunchDims {
             grid_dim: (n_rows.div_ceil(bn) as u32, tiles as u32, 1),
-            block_dim: (256, 1, 1),
+            block_dim: (crate::dev::grouped_block_threads(tile), 1, 1),
             shared_mem_bytes: 0,
         };
         let (m_i, n_i, k_i) = (tokens as i32, n_rows as i32, k as i32);
@@ -1516,6 +1448,16 @@ impl HgemmKernels {
             .arg(&k_i)
             .arg(&alpha)
             .arg(&wscale);
+        // Two more arguments where the backend's kernels have them: the
+        // slot table and its empty mark, or null for every slot filled.
+        let empty = slots.map_or(0, |(_, empty)| empty);
+        if crate::dev::GROUPED_GEMM_TAKES_SLOTS {
+            match slots {
+                Some((table, _)) => b.arg(table),
+                None => b.arg(&null),
+            };
+            b.arg(&empty);
+        }
         // SAFETY: the stack was length-checked for every owner below `stack`
         // (the caller's routing names no other), `x` and `out` for every
         // tile, and the kernel masks columns past `n_rows`.

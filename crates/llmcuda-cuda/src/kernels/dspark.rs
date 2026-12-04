@@ -9,11 +9,9 @@
 //! `src/models/dflash.cpp::build_inject_ctx_mix` and
 //! `src/models/dspark.cpp::build_dspark_markov_head` (PR 32218).
 
-use crate::backend::Cuda;
+use crate::dev::{Cuda, CudaContext, CudaFunction, CudaSlice, CudaStream};
 use llmcuda_backend::{Backend, KernelLaunch, PushArg};
 use std::sync::Arc;
-
-use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream};
 
 use super::inkling::{InklingError, cfg, need};
 
@@ -113,7 +111,7 @@ impl DSparkKernels {
     pub fn new(ctx: &Arc<CudaContext>) -> Result<Self, InklingError> {
         let m = Cuda::load(
             ctx,
-            &Cuda::compile(ctx, SRC, "dspark")
+            &Cuda::compile(ctx, crate::dev::source("dspark", SRC), "dspark")
                 .map_err(|_| InklingError::Shape("the DSpark kernels failed to compile"))?,
         )?;
         Ok(Self {

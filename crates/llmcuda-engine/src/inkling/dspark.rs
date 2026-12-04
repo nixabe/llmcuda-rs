@@ -39,7 +39,7 @@ use std::sync::Arc;
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use llmcuda_cuda::kernels::attention::{AttentionKernels, AttnDecodeScratch};
 use llmcuda_cuda::kernels::dspark::DSparkKernels;
-use llmcuda_cuda::kernels::mma::MmaKernels;
+use llmcuda_cuda::kernels::q8_repack::Q8Repack;
 use llmcuda_gguf::{GgmlType, GgufFile};
 use llmcuda_model::DSparkConfig;
 
@@ -257,7 +257,7 @@ impl DSpark {
         let mut l = Loader {
             stream,
             file,
-            mma: MmaKernels::new(ctx)?,
+            mma: Q8Repack::new(ctx)?,
             bytes: 0,
             repack: Vec::new(),
             iq2s_grid: None,
@@ -295,8 +295,12 @@ impl DSpark {
                 .iter()
                 .map(|b| u16::from_le_bytes(*b))
                 .collect();
+            // Read a row a drafted token, so where the backend can serve it
+            // from host memory it stays there: 98 MiB off a card at
+            // Inkling-2-Mini's vocabulary and rank. Counted as
+            // loaded either way.
             l.bytes += elements * 2;
-            Cuda::upload(stream, &words)?
+            Cuda::upload_host_resident(stream, &words)?
         };
         let mask_rows = {
             let (_, _, elements) = l.info("mask_embd.weight")?;

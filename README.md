@@ -1,10 +1,13 @@
 # llmcuda-rs
 
-A single-process CUDA inference engine with cross-GPU prefix-cache sharing,
-optimized for Turing (sm_75) and limited models.
+A single-process inference engine with cross-GPU prefix-cache sharing,
+optimized for Turing (sm_75) and limited models. It runs on NVIDIA GPUs
+through CUDA and on AMD GPUs through HIP (ROCm); the HIP backend serves a
+narrower set of models — see [Hardware](#hardware).
 
 > **Experimental.** This project was built entirely by AI agents. It is not
-> production-ready and has been tested on one machine only. Expect bugs.
+> production-ready and has been tested on two machines only, one per backend.
+> Expect bugs.
 
 ## Status
 
@@ -69,11 +72,18 @@ path.
 
 ## Hardware
 
-| | |
-| --- | --- |
-| GPUs | 3× Quadro RTX 8000: 48 GB, sm_75 (Turing), 672 GB/s |
-| Host | 125 GB RAM, 20 vCPU |
-| CUDA | 12.4 |
+Two backends, each tested on one machine:
+
+| | CUDA (the tuned target) | HIP (ROCm) |
+| --- | --- | --- |
+| GPUs | 3× Quadro RTX 8000: 48 GB, sm_75 (Turing), 672 GB/s | 1× Radeon RX 9070: 16 GiB, `gfx1201` (RDNA 4), 640 GB/s pin rate |
+| Host | Linux, 125 GB RAM, 20 vCPU | Windows 11 |
+| Runtime | CUDA 12.4 | HIP 7.x and comgr 3.x from the Radeon display driver; no SDK |
+| Models | All of the table above | `inkling2_loop` only, with its drafter and image input |
+
+Every performance number in [docs/BENCHMARKS.md](docs/BENCHMARKS.md) is a
+CUDA number unless it says otherwise. What was run and measured on HIP is in
+[docs/TOOLCHAIN.md](docs/TOOLCHAIN.md#hip-the-amd-backend).
 
 Turing has no `cp.async`, so double-buffering is done by hand. Its tensor
 cores offer fp16 `m16n8k8` and int8 `m8n8k16` MMA. Why the model's shape
@@ -89,6 +99,21 @@ cargo test --workspace --release                        # device tests skip with
 cargo run --release -p llmcuda-cuda --bin probe         # device inventory and sm_75 gate
 cargo run --release -p llmcuda-server -- --model path/to/model.gguf   # serves on 127.0.0.1:8000
 docker compose up --build                               # container: models mounted, images enabled
+```
+
+Device backends are features of `llmcuda-engine` and `llmcuda-server`:
+`cuda`, on by default, and `hip` for AMD GPUs. They are independent, so
+`--features hip` builds both. That feature is HIP's device inventory. The
+engine on HIP is a package of its own, `llmcuda-server-hip`, which builds
+the same server source against the HIP backend as `llmcuda-hip`. **It
+serves one model on one card** — `inkling2_loop` (Inkling 2 Mini) on a
+Radeon RX 9070, with its drafter and image input — and no Qwen architecture;
+see [docs/TOOLCHAIN.md](docs/TOOLCHAIN.md#hip-the-amd-backend).
+
+```sh
+cargo run --release -p llmcuda-engine --bin backends --features hip   # every backend in the build and its devices
+cargo run --release -p llmcuda-hip --bin hip_probe                    # HIP inventory and the card's measured streaming rate
+cargo run --release -p llmcuda-server-hip -- --model path/to/inkling.gguf   # the server on HIP
 ```
 
 The workspace builds and tests without a GPU; that is what CI runs. Tests
@@ -116,11 +141,12 @@ container in [docs/DOCKER.md](docs/DOCKER.md).
 | [docs/API.md](docs/API.md) | HTTP endpoints, streaming, authentication |
 | [docs/CLI.md](docs/CLI.md) | Server command-line options |
 | [docs/DOCKER.md](docs/DOCKER.md) | Running the container image |
+| [docs/GUI.md](docs/GUI.md) | The desktop launcher and monitor |
 | [docs/MCP.md](docs/MCP.md) | Calling tools on configured MCP servers |
 | [docs/SANDBOX.md](docs/SANDBOX.md) | Sandboxed tool calls for Rust harnesses |
 | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | Environment, reference checkouts, the llama.cpp baseline |
 | [docs/MILESTONES.md](docs/MILESTONES.md) | Milestone plan and status |
-| [docs/TOOLCHAIN.md](docs/TOOLCHAIN.md) | Toolchain gate and the cudarc decision |
+| [docs/TOOLCHAIN.md](docs/TOOLCHAIN.md) | Toolchain gate, the cudarc decision, and the HIP backend |
 | [docs/HARDCODING.md](docs/HARDCODING.md) | Audit of model-dependent constants |
 
 ## License

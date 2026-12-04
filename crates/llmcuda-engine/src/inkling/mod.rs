@@ -28,10 +28,9 @@ use llmcuda_cuda::kernels::hgemm::{
     iq2s_tile_major, nv4_tile_major, nv4_tiles_fit, q2_0_tile_major,
 };
 use llmcuda_cuda::kernels::inkling::{InkDispatch, InklingError, InklingKernels, kv_q8_row_bytes};
-use llmcuda_cuda::kernels::k2::K2Kernels;
+use llmcuda_cuda::kernels::k2_route::{K2Route, K2RouteError};
 use llmcuda_cuda::kernels::layer_ops::{GateShape, LayerOpsError, LayerOpsKernels};
-use llmcuda_cuda::kernels::mma::{MmaError, MmaKernels};
-use llmcuda_cuda::kernels::moe::MoeError;
+use llmcuda_cuda::kernels::q8_repack::{Q8Repack, Q8RepackError};
 use llmcuda_gguf::{GgmlType, GgufFile};
 use llmcuda_model::{InklingConfig, ModelConfig};
 
@@ -41,6 +40,10 @@ mod decode;
 pub mod dspark;
 pub(crate) mod serve;
 mod snapshot;
+#[cfg(feature = "inkling-vision")]
+pub mod vision;
+#[cfg(not(feature = "inkling-vision"))]
+#[path = "vision_absent.rs"]
 pub mod vision;
 
 pub use decode::InklingDecode;
@@ -71,8 +74,8 @@ run_error_from!(
     InklingError,
     HgemmError,
     LayerOpsError,
-    MmaError,
-    MoeError
+    Q8RepackError,
+    K2RouteError
 );
 
 fn bad(what: impl Into<String>) -> InklingRunError {
@@ -97,6 +100,133 @@ impl<T> core::ops::Deref for Buf<T> {
             Buf::View(view) => view,
         }
     }
+}
+
+impl<T: llmcuda_backend::Element> Buf<T> {
+    /// Move the buffer out of `slot`, leaving a one-element view of it
+    /// there until it is put back: a borrow of one field around a call
+    /// that takes `&mut self`, without allocating a placeholder.
+    fn take_out(stream: &Arc<CudaStream>, slot: &mut Buf<T>) -> Buf<T> {
+        // SAFETY: one element of the buffer, which the caller puts back
+        // before anything reads the slot.
+        let stand_in = Buf::View(unsafe { subslice(stream, slot, 0, 1) });
+        std::mem::replace(slot, stand_in)
+    }
+}
+
+impl<T> core::ops::DerefMut for Buf<T> {
+    fn deref_mut(&mut self) -> &mut CudaSlice<T> {
+        match self {
+            Buf::Own(slice) => slice,
+            Buf::View(view) => view,
+        }
+    }
+}
+
+/// Device memory a family of passes takes its buffers from: passes of
+/// different widths that never run at once.
+///
+/// A server prebuilds a prefill pass at every power of two up to its chunk,
+/// and a decode step at every width up to its widest. Each had its own
+/// activations, though only one of them runs at a time and what it writes
+/// is read before another runs; the narrower ones together held as much
+/// again as the widest. A family carves every member's buffers from one
+/// allocation, sized for the widest member, from its start.
+///
+/// A member's buffers do not start zeroed: they hold what the last member
+/// to run left there. Nothing a pass reads is left from an earlier run of
+/// its own either, so this is no new condition.
+pub struct Arena {
+    memory: CudaSlice<u8>,
+}
+
+/// Where a pass's buffers come from, as it is built.
+enum Carve<'a> {
+    /// Each buffer its own allocation.
+    Own,
+    /// Count the bytes the pass would carve, handing out one-element
+    /// placeholders.
+    Tally(usize),
+    /// Views into `arena`, the next from byte `at`.
+    From { arena: &'a Arc<Arena>, at: usize },
+}
+
+/// Carved buffers start at multiples of this many bytes.
+const CARVE_ALIGN: usize = 256;
+
+impl Carve<'_> {
+    /// The arena a member must hold to keep its views alive, if any.
+    fn arena(&self) -> Option<Arc<Arena>> {
+        match self {
+            Carve::From { arena, .. } => Some(Arc::clone(arena)),
+            _ => None,
+        }
+    }
+
+    /// `len` elements of `T`, zeroed when they are an allocation of their
+    /// own. An empty buffer is one element long.
+    fn take<T: llmcuda_backend::Element>(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        len: usize,
+    ) -> Res<Buf<T>> {
+        let len = len.max(1);
+        let bytes = len * size_of::<T>();
+        Ok(match self {
+            Carve::Own => Buf::Own(Cuda::alloc_zeros::<T>(stream, len)?),
+            Carve::Tally(total) => {
+                *total = total.next_multiple_of(CARVE_ALIGN) + bytes;
+                Buf::Own(Cuda::alloc_zeros::<T>(stream, 1)?)
+            }
+            Carve::From { arena, at } => {
+                let start = at.next_multiple_of(CARVE_ALIGN);
+                if start + bytes > arena.memory.len() {
+                    return Err(bad(
+                        "a pass carving from an arena must not be wider than the pass it was sized for",
+                    ));
+                }
+                *at = start + bytes;
+                let address = Cuda::address(&arena.memory, stream).byte_add(start);
+                // SAFETY: `[start, start + bytes)` is inside the arena's
+                // allocation, checked above, and the pass holding the view
+                // holds the arena too, so the view cannot outlive it.
+                Buf::View(unsafe { Cuda::borrow_address::<T>(stream, address, len) })
+            }
+        })
+    }
+}
+
+/// Build a family of passes in one arena, widest first: `build` makes the
+/// member of a width from a carve and the widest member, if there is one
+/// yet. It is called once more beforehand, for the widest with a tally, to
+/// size the arena.
+fn family<P>(
+    stream: &Arc<CudaStream>,
+    widths: &[usize],
+    mut build: impl FnMut(usize, &mut Carve<'_>, Option<&P>) -> Res<P>,
+) -> Res<Vec<P>> {
+    let widest = *widths.first().ok_or_else(|| bad("a family of no passes"))?;
+    if widths.windows(2).any(|w| w[1] > w[0]) {
+        return Err(bad("a family is built widest first"));
+    }
+    let mut tally = Carve::Tally(0);
+    drop(build(widest, &mut tally, None)?);
+    let Carve::Tally(bytes) = tally else {
+        unreachable!("a tally stays a tally")
+    };
+    let arena = Arc::new(Arena {
+        memory: Cuda::alloc_zeros::<u8>(stream, bytes.max(1))?,
+    });
+    let mut members: Vec<P> = Vec::with_capacity(widths.len());
+    for &width in widths {
+        let mut carve = Carve::From {
+            arena: &arena,
+            at: 0,
+        };
+        let member = build(width, &mut carve, members.first())?;
+        members.push(member);
+    }
+    Ok(members)
 }
 
 /// A matrix `[rows][k]` in a format the fp16 GEMM contracts.
@@ -257,7 +387,7 @@ pub struct InklingModel {
     kernels: InklingKernels,
     hg: HgemmKernels,
     ops: LayerOpsKernels,
-    route: K2Kernels,
+    route: K2Route,
     dg: llmcuda_cuda::kernels::inkling::DecodeGemm,
     dec: llmcuda_cuda::kernels::inkling::InklingDecodeKernels,
     layers: Vec<Layer>,
@@ -266,6 +396,9 @@ pub struct InklingModel {
     tok_norm: CudaSlice<f32>,
     out_norm: CudaSlice<f32>,
     out_query: CudaSlice<f32>,
+    /// Every looped layer's `msg_query`, in layer order: `[loop layers][4][n]`,
+    /// for a decode step to mix a pass's messages in one launch.
+    loop_msg_queries: CudaSlice<f32>,
     head: Matrix,
     weight_bytes: usize,
     /// Whether the full-attention applications keep q8_0 caches.
@@ -286,7 +419,7 @@ enum Embedding {
 struct Loader<'a> {
     stream: &'a Arc<CudaStream>,
     file: &'a GgufFile,
-    mma: MmaKernels,
+    mma: Q8Repack,
     bytes: usize,
     /// Host staging for a repacked expert stack, reused across tensors.
     repack: Vec<u8>,
@@ -508,6 +641,27 @@ impl<'a> Loader<'a> {
 impl InklingModel {
     /// Upload the model in `file`.
     pub fn load(ctx: &Arc<CudaContext>, stream: &Arc<CudaStream>, file: &GgufFile) -> Res<Self> {
+        Self::load_with(ctx, stream, file, false)
+    }
+
+    /// [`Self::load`] followed by [`Self::keep_embeddings_on_host`], without
+    /// the table ever being on the device: loading it there to drop it is
+    /// 0.46 GiB (0.86 as bf16) the device has to have free at the peak of
+    /// the load and has no use for after.
+    pub fn load_embeddings_on_host(
+        ctx: &Arc<CudaContext>,
+        stream: &Arc<CudaStream>,
+        file: &GgufFile,
+    ) -> Res<Self> {
+        Self::load_with(ctx, stream, file, true)
+    }
+
+    fn load_with(
+        ctx: &Arc<CudaContext>,
+        stream: &Arc<CudaStream>,
+        file: &GgufFile,
+        embeddings_on_host: bool,
+    ) -> Res<Self> {
         let config = ModelConfig::from_gguf(file).map_err(|e| bad(e.to_string()))?;
         let k = config
             .inkling
@@ -525,13 +679,14 @@ impl InklingModel {
         let mut l = Loader {
             stream,
             file,
-            mma: MmaKernels::new(ctx)?,
+            mma: Q8Repack::new(ctx)?,
             bytes: 0,
             repack: Vec::new(),
             iq2s_grid: None,
         };
 
         let mut layers = Vec::with_capacity(config.num_layers as usize);
+        let mut loop_msg_queries = Vec::new();
         for i in 0..config.num_layers {
             let name = |s: &str| format!("blk.{i}.{s}");
             let sliding = k.is_sliding(i);
@@ -559,8 +714,11 @@ impl InklingModel {
                         forget: l.matrix(&part("forget"), n, rank)?,
                     });
                 }
+                let msg_query = l.host_floats(&name("loop_msg_query.weight"), 4 * n)?;
+                loop_msg_queries.extend_from_slice(&msg_query);
+                l.bytes += msg_query.len() * 4;
                 Some(LoopLayer {
-                    msg_query: l.floats(&name("loop_msg_query.weight"), 4 * n)?,
+                    msg_query: Cuda::upload(stream, &msg_query)?,
                     ctrl: ctrl.try_into().ok().expect("four controllers"),
                 })
             } else {
@@ -650,14 +808,22 @@ impl InklingModel {
                 )));
             }
         };
-        l.bytes += bytes.len();
-        let tok_embd = Embedding::Device(Cuda::upload(stream, bytes)?);
+        let tok_embd = if embeddings_on_host {
+            Embedding::Host(bytes.to_vec())
+        } else {
+            l.bytes += bytes.len();
+            Embedding::Device(Cuda::upload(stream, bytes)?)
+        };
         let model = Self {
             tok_embd,
             embd_bf16,
             tok_norm: l.floats("token_embd_norm.weight", n)?,
             out_norm: l.floats("output_norm.weight", n)?,
             out_query: l.floats("output_res_query.weight", n)?,
+            loop_msg_queries: {
+                l.bytes += loop_msg_queries.len() * 4;
+                Cuda::upload(stream, &loop_msg_queries)?
+            },
             // Only the real vocabulary's rows: the padded tail is never a
             // token.
             head: l.matrix("output.weight", config.vocab_size as usize, n)?,
@@ -668,7 +834,7 @@ impl InklingModel {
             kernels: InklingKernels::new(ctx)?,
             hg: HgemmKernels::new(ctx)?,
             ops: LayerOpsKernels::new(ctx)?,
-            route: K2Kernels::new(ctx)?,
+            route: K2Route::new(ctx)?,
             dg: llmcuda_cuda::kernels::inkling::DecodeGemm::new(ctx)?,
             dec: llmcuda_cuda::kernels::inkling::InklingDecodeKernels::new(ctx)?,
             config,
@@ -744,7 +910,8 @@ impl InklingModel {
     /// Choose the cache format of sequences built from here on. A q8_0
     /// cache holds the keys and values of the applications that attend over
     /// everything as Q8_0 blocks, 17/32 the bytes, and needs both halves
-    /// q8_0; the sliding applications' rings stay binary16 either way.
+    /// q8_0; the sliding applications' rings are
+    /// [`Self::set_sliding_cache`]'s.
     pub fn set_kv_cache(&mut self, kv: llmcuda_model::KvCacheTypes) -> Res {
         use llmcuda_model::KvCacheType::{F16, Q8_0};
         self.kv_q8 = match (kv.k, kv.v) {
@@ -758,6 +925,24 @@ impl InklingModel {
         };
         self.config.kv_cache = kv;
         Ok(())
+    }
+
+    /// Choose the format of the sliding applications' ring caches in
+    /// sequences built from here on: q8_0 rows as the full applications'
+    /// q8_0 cache keeps them, 17/32 the bytes, or binary16 (the default).
+    /// Independent of [`Self::set_kv_cache`]. A q8_0 ring is read by the
+    /// tensor-core attention alone, which the launches check.
+    pub fn set_sliding_cache(&mut self, q8: bool) {
+        self.k.sliding_q8 = q8;
+        if let Some(k) = self.config.inkling.as_mut() {
+            k.sliding_q8 = q8;
+        }
+    }
+
+    /// Whether sequences keep q8_0 ring caches for the sliding
+    /// applications.
+    pub fn sliding_q8(&self) -> bool {
+        self.k.sliding_q8
     }
 
     /// Keep the token embedding table in host memory instead of on the
@@ -928,7 +1113,11 @@ impl InklingState {
                 .filter(|_| sliding)
                 .map(|pass| (model.k.sliding_window as usize + pass).next_power_of_two());
             let rows = ring.unwrap_or(capacity);
-            let q8 = model.kv_q8 && !sliding;
+            let q8 = if sliding {
+                model.k.sliding_q8
+            } else {
+                model.kv_q8
+            };
             let width = if q8 {
                 kv_q8_row_bytes(model.config.attention.kv_heads as usize) / 2
             } else {
@@ -1054,80 +1243,79 @@ struct MoeScratch {
     /// Slots it holds.
     slots: usize,
     /// The gathered activations, binary16.
-    xs: CudaSlice<u16>,
+    xs: Buf<u16>,
     /// The merged gate/up projection, and once SiTU has read it the down
     /// projection: the two are the same width and never live together.
-    outputs: CudaSlice<f32>,
+    outputs: Buf<f32>,
     /// SiTU's output, binary16.
-    hidden_h: CudaSlice<u16>,
+    hidden_h: Buf<u16>,
 }
 
 /// Scratch for passes of exactly `rows` rows.
 pub struct InklingPass {
     model: Arc<InklingModel>,
+    /// The memory its buffers are carved from, when they are.
+    _arena: Option<Arc<Arena>>,
     rows: usize,
     profile: Option<Profile>,
-    d_tokens: CudaSlice<i32>,
+    d_tokens: Buf<i32>,
     /// Host room for a pass's embedding rows; see
     /// [`InklingModel::keep_embeddings_on_host`].
     host_embd: Vec<f32>,
-    h: CudaSlice<f32>,
-    input: CudaSlice<f32>,
-    prelude: CudaSlice<f32>,
+    h: Buf<f32>,
+    input: Buf<f32>,
+    prelude: Buf<f32>,
     /// `[states][rows][n]`: the residual blocks, then the current state.
-    blocks: CudaSlice<f32>,
-    bank: CudaSlice<f32>,
-    mixed: CudaSlice<f32>,
-    messages: CudaSlice<f32>,
-    controlled: [CudaSlice<f32>; 3],
-    normed: [CudaSlice<f32>; 3],
-    normed_h: [CudaSlice<u16>; 3],
-    pair_h: CudaSlice<u16>,
-    ctrl_gate: CudaSlice<f32>,
-    ctrl_gate_h: CudaSlice<u16>,
-    gain: CudaSlice<f32>,
-    forget: CudaSlice<f32>,
-    q: CudaSlice<f32>,
-    k_raw: CudaSlice<f32>,
-    v_raw: CudaSlice<f32>,
-    k: CudaSlice<f32>,
-    v: CudaSlice<f32>,
+    blocks: Buf<f32>,
+    bank: Buf<f32>,
+    mixed: Buf<f32>,
+    messages: Buf<f32>,
+    /// An attention input's controlled state, one at a time; later the
+    /// feed-forward input's.
+    controlled: Buf<f32>,
+    /// An attention input normalized, one at a time on its way to
+    /// `normed_h`; later the feed-forward input normalized.
+    normed: Buf<f32>,
+    normed_h: [Buf<u16>; 3],
+    pair_h: Buf<u16>,
+    ctrl_gate: Buf<f32>,
+    ctrl_gate_h: Buf<u16>,
+    q: Buf<f32>,
+    k_raw: Buf<f32>,
+    v_raw: Buf<f32>,
+    k: Buf<f32>,
+    v: Buf<f32>,
     /// A pass's keys or values rounded to binary16, on their way into a
     /// q8_0 cache.
-    kv_stage: CudaSlice<u16>,
-    r: CudaSlice<f32>,
-    sink: CudaSlice<f32>,
-    k_taps: CudaSlice<f32>,
-    v_taps: CudaSlice<f32>,
+    kv_stage: Buf<u16>,
+    r: Buf<f32>,
+    sink: Buf<f32>,
+    k_taps: Buf<f32>,
+    v_taps: Buf<f32>,
     /// The reference path's bias table, allocated the first time that
     /// path runs: `rows * heads * (extent + 1)` floats nothing else needs.
     table: Option<CudaSlice<f32>>,
-    attended: CudaSlice<f32>,
-    gate: CudaSlice<f32>,
-    gate_sig: CudaSlice<f32>,
-    gated: CudaSlice<f32>,
-    gated_h: CudaSlice<u16>,
-    o_raw: CudaSlice<f32>,
-    attn_out: CudaSlice<f32>,
-    ffn_inp: CudaSlice<f32>,
-    x_mix: CudaSlice<f32>,
-    x_ctrl: CudaSlice<f32>,
-    x: CudaSlice<f32>,
-    logits: CudaSlice<f32>,
-    ids: CudaSlice<i32>,
-    route_weights: CudaSlice<f32>,
+    attended: Buf<f32>,
+    gate: Buf<f32>,
+    gated: Buf<f32>,
+    gated_h: Buf<u16>,
+    o_raw: Buf<f32>,
+    attn_out: Buf<f32>,
+    ffn_inp: Buf<f32>,
+    x_mix: Buf<f32>,
+    logits: Buf<f32>,
+    ids: Buf<i32>,
+    route_weights: Buf<f32>,
     /// Expert ids of every routing since [`Self::log_routes`], for tests.
     route_log: Option<Vec<i32>>,
     dispatch: InkDispatch,
     /// The expert-sorted scratch, this pass's own or a wider pass's.
     moe_scratch: Arc<std::sync::Mutex<MoeScratch>>,
-    moe: CudaSlice<f32>,
-    ffn_out: CudaSlice<f32>,
-    final_norm: CudaSlice<f32>,
+    final_norm: Buf<f32>,
     /// `[taps][rows][n]`: what `InklingModel::keep_features` asked for.
-    features: Option<CudaSlice<f32>>,
-    final_h: CudaSlice<u16>,
-    head_logits: CudaSlice<f32>,
+    features: Option<Buf<f32>>,
+    final_h: Buf<u16>,
+    head_logits: Buf<f32>,
 }
 
 /// A run of consecutive positions of one sequence within a pass.
@@ -1182,26 +1370,38 @@ impl InklingPass {
         rows: usize,
         logit_rows: usize,
     ) -> Res<Self> {
-        Self::build(model, stream, rows, logit_rows, None)
+        Self::build(model, stream, rows, logit_rows, None, &mut Carve::Own)
     }
 
-    /// [`Self::with_logit_rows`], reading and writing the expert-sorted
-    /// scratch of `wider` instead of allocating its own.
+    /// Passes of each of `widths`, widest first, that run one at a time:
+    /// every buffer of each is carved from one [`Arena`] sized for the
+    /// widest, and the narrower read and write the widest's expert
+    /// scratch.
     ///
     /// That scratch — the gathered activations and the experts' outputs, a
     /// row a dispatch slot — is the bulk of a pass, and a dispatch has a
     /// padded tile for every expert a pair can reach, so a one-row pass
-    /// needs nine tiles of it and the twelve widths a server prebuilds held
-    /// more of it than a sequence's cache. Passes that never run at once
-    /// can share one: nothing in it outlives a layer application.
-    pub fn sharing_scratch(
+    /// needs nine tiles of it. Nothing in it outlives a layer application.
+    ///
+    /// What a pass writes — its hidden states, features and logits — is
+    /// overwritten by the next pass of the family to run, of whatever
+    /// width, so it must be read before then. A server's prefill does.
+    pub fn family(
         model: &Arc<InklingModel>,
         stream: &Arc<CudaStream>,
-        rows: usize,
+        widths: &[usize],
         logit_rows: usize,
-        wider: &InklingPass,
-    ) -> Res<Self> {
-        Self::build(model, stream, rows, logit_rows, Some(&wider.moe_scratch))
+    ) -> Res<Vec<Self>> {
+        family(stream, widths, |rows, carve, widest: Option<&Self>| {
+            Self::build(
+                model,
+                stream,
+                rows,
+                logit_rows,
+                widest.map(|w| &w.moe_scratch),
+                carve,
+            )
+        })
     }
 
     fn build(
@@ -1210,6 +1410,7 @@ impl InklingPass {
         rows: usize,
         logit_rows: usize,
         shared: Option<&Arc<std::sync::Mutex<MoeScratch>>>,
+        carve: &mut Carve<'_>,
     ) -> Res<Self> {
         let c = &model.config;
         // Several kernels take a block a row on a grid axis that ends at
@@ -1231,14 +1432,18 @@ impl InklingPass {
         let bank_states = ((k.loop_end - k.loop_start) / k.res_block) as usize;
         let dispatch = InkDispatch::new(stream, rows, topk, experts)?;
         let slots = dispatch.slots();
-        let f = |len: usize| Cuda::alloc_zeros::<f32>(stream, len.max(1));
-        let hf = |len: usize| Cuda::alloc_zeros::<u16>(stream, len.max(1));
+        let arena = carve.arena();
+        let carve = std::cell::RefCell::new(carve);
+        let f = |len: usize| carve.borrow_mut().take::<f32>(stream, len);
+        let hf = |len: usize| carve.borrow_mut().take::<u16>(stream, len);
+        let int = |len: usize| carve.borrow_mut().take::<i32>(stream, len);
         let taps = model.config.attention.kv_heads as usize * k.conv_taps as usize;
         Ok(Self {
             model: model.clone(),
+            _arena: arena,
             rows,
             profile: None,
-            d_tokens: Cuda::alloc_zeros::<i32>(stream, rows)?,
+            d_tokens: int(rows)?,
             host_embd: Vec::with_capacity(if model.embeds_on_host() { rows * n } else { 0 }),
             h: f(rows * n)?,
             input: f(rows * n)?,
@@ -1247,20 +1452,22 @@ impl InklingPass {
             bank: f(bank_states * rows * n)?,
             mixed: f(3 * rows * n)?,
             messages: f(4 * rows * n)?,
-            controlled: [f(rows * n)?, f(rows * n)?, f(rows * n)?],
-            normed: [f(rows * n)?, f(rows * n)?, f(rows * n)?],
+            controlled: f(rows * n)?,
+            normed: f(rows * n)?,
             normed_h: [hf(rows * n)?, hf(rows * n)?, hf(rows * n)?],
             pair_h: hf(rows * 2 * n)?,
             ctrl_gate: f(rows * k.gate_rank as usize)?,
             ctrl_gate_h: hf(rows * k.gate_rank as usize)?,
-            gain: f(rows * n)?,
-            forget: f(rows * n)?,
             q: f(rows * heads * dim)?,
             k_raw: f(rows * kv)?,
             v_raw: f(rows * kv)?,
             k: f(rows * kv)?,
             v: f(rows * kv)?,
-            kv_stage: hf(if model.kv_q8 { rows * kv } else { 0 })?,
+            kv_stage: hf(if model.kv_q8 || model.k.sliding_q8 {
+                rows * kv
+            } else {
+                0
+            })?,
             r: f(rows * heads * k.relative_length as usize)?,
             sink: f(rows * heads)?,
             k_taps: f(rows * taps)?,
@@ -1268,17 +1475,14 @@ impl InklingPass {
             table: None,
             attended: f(rows * heads * dim)?,
             gate: f(rows * heads * dim)?,
-            gate_sig: f(rows * heads * dim)?,
             gated: f(rows * heads * dim)?,
             gated_h: hf(rows * heads * dim)?,
             o_raw: f(rows * n)?,
             attn_out: f(rows * n)?,
             ffn_inp: f(rows * n)?,
             x_mix: f(rows * n)?,
-            x_ctrl: f(rows * n)?,
-            x: f(rows * n)?,
             logits: f(rows * experts)?,
-            ids: Cuda::alloc_zeros::<i32>(stream, rows * topk)?,
+            ids: int(rows * topk)?,
             route_weights: f(rows * topk)?,
             route_log: None,
             moe_scratch: match shared {
@@ -1298,8 +1502,6 @@ impl InklingPass {
                 })),
             },
             dispatch,
-            moe: f(rows * n)?,
-            ffn_out: f(rows * n)?,
             final_norm: f(rows * n)?,
             features: match model.feature_taps.len() {
                 0 => None,
@@ -1355,7 +1557,7 @@ impl InklingPass {
     /// The hidden states of the last pass the model was told to keep
     /// (`InklingModel::keep_features`), `[taps][rows][n]`.
     pub fn features(&self) -> Option<&CudaSlice<f32>> {
-        self.features.as_ref()
+        self.features.as_deref()
     }
 
     /// The logits [`Self::logits`] last computed, `[rows][vocab]`.
@@ -1397,11 +1599,13 @@ impl InklingPass {
         experts: usize,
     ) -> Res {
         let (w, scales) = e.half();
-        model.hg.gemm_grouped(
+        model.hg.gemm_grouped_packed(
             stream,
             w,
             experts,
             d.owners(),
+            d.sorted(),
+            d.pairs() as i32,
             scales,
             x,
             out,
@@ -1413,7 +1617,10 @@ impl InklingPass {
     }
 
     /// `out = (1 - tanh(forget)) * cur + tanh(gain) * msg`, both gates read
-    /// from the normalized pair.
+    /// from the normalized pair. The gates are held in `o_raw` and
+    /// `attn_out`, which neither of [`Self::layer`]'s two calls has live:
+    /// one comes before the output projection, the other after `ffn_inp`
+    /// has taken the attention output in and before the experts' sum.
     fn control(
         &mut self,
         stream: &Arc<CudaStream>,
@@ -1445,7 +1652,7 @@ impl InklingPass {
             stream,
             &c.gain,
             &self.ctrl_gate_h,
-            &mut self.gain,
+            &mut self.o_raw,
             rows,
         )?;
         Self::gemm(
@@ -1453,12 +1660,12 @@ impl InklingPass {
             stream,
             &c.forget,
             &self.ctrl_gate_h,
-            &mut self.forget,
+            &mut self.attn_out,
             rows,
         )?;
         model
             .kernels
-            .ctrl_apply(stream, cur, msg, &self.gain, &self.forget, out, rows * n)?;
+            .ctrl_apply(stream, cur, msg, &self.o_raw, &self.attn_out, out, rows * n)?;
         Ok(())
     }
 
@@ -1547,16 +1754,15 @@ impl InklingPass {
             let norm = &layer.norms[j.min(layer.norms.len() - 1)];
             if let Some(lp) = looped {
                 let msg = unsafe { subslice(stream, &self.messages, j * plane, plane) };
-                let mut out =
-                    std::mem::replace(&mut self.controlled[j], Cuda::alloc_zeros(stream, 1)?);
+                let mut out = Buf::take_out(stream, &mut self.controlled);
                 let r = self.control(stream, &lp.ctrl[j], &source, &msg, &mut out);
-                self.controlled[j] = out;
+                self.controlled = out;
                 r?;
                 model.ops.rms_norm(
                     stream,
-                    &self.controlled[j],
+                    &self.controlled,
                     norm,
-                    &mut self.normed[j],
+                    &mut self.normed,
                     rows,
                     n,
                     eps,
@@ -1564,11 +1770,11 @@ impl InklingPass {
             } else {
                 model
                     .ops
-                    .rms_norm(stream, &source, norm, &mut self.normed[j], rows, n, eps)?;
+                    .rms_norm(stream, &source, norm, &mut self.normed, rows, n, eps)?;
             }
             model
                 .hg
-                .to_half(stream, &self.normed[j], &mut self.normed_h[j], plane)?;
+                .to_half(stream, &self.normed, &mut self.normed_h[j], plane)?;
         }
         self.mark(stream, "attn inputs (mix, control, norm)")?;
         let (iq, ik, iv) = (0, 1.min(distinct - 1), 2.min(distinct - 1));
@@ -1845,7 +2051,9 @@ impl InklingPass {
             stream,
             &self.attended,
             &self.gate,
-            &mut self.gate_sig,
+            // The sigmoid, which nothing reads after: into the queries,
+            // which attention has read.
+            &mut self.q,
             &mut self.gated,
             rows,
             heads * dim,
@@ -1897,7 +2105,11 @@ impl InklingPass {
         }
 
         self.mark(stream, "gate, output projection, conv")?;
-        // Feed-forward: mix, control, norm, route, experts, convolve.
+        // Feed-forward: mix, control, norm, route, experts, convolve. Its
+        // states reuse the attention half's, dead by now: the controlled
+        // and normalized inputs theirs, the experts' sum the output
+        // projection's and the convolved output the attention output's,
+        // which `ffn_inp` has taken in.
         {
             let mut top = unsafe { subslice(stream, &self.blocks, *blocks_live * plane, plane) };
             Cuda::copy_all(stream, &self.ffn_inp, &mut *top)?;
@@ -1914,17 +2126,17 @@ impl InklingPass {
         )?;
         if let Some(lp) = looped {
             let msg = unsafe { subslice(stream, &self.messages, 3 * plane, plane) };
-            let mix = std::mem::replace(&mut self.x_mix, Cuda::alloc_zeros(stream, 1)?);
-            let mut out = std::mem::replace(&mut self.x_ctrl, Cuda::alloc_zeros(stream, 1)?);
+            let mix = Buf::take_out(stream, &mut self.x_mix);
+            let mut out = Buf::take_out(stream, &mut self.controlled);
             let r = self.control(stream, &lp.ctrl[3], &mix, &msg, &mut out);
             self.x_mix = mix;
-            self.x_ctrl = out;
+            self.controlled = out;
             r?;
             model.ops.rms_norm(
                 stream,
-                &self.x_ctrl,
+                &self.controlled,
                 &layer.ffn_norm,
-                &mut self.x,
+                &mut self.normed,
                 rows,
                 n,
                 eps,
@@ -1934,7 +2146,7 @@ impl InklingPass {
                 stream,
                 &self.x_mix,
                 &layer.ffn_norm,
-                &mut self.x,
+                &mut self.normed,
                 rows,
                 n,
                 eps,
@@ -1950,7 +2162,7 @@ impl InklingPass {
         model.kernels.linear(
             stream,
             &layer.router,
-            &self.x,
+            &self.normed,
             &mut self.logits,
             experts,
             n,
@@ -1984,7 +2196,7 @@ impl InklingPass {
         } = &mut *scratch;
         model
             .kernels
-            .gather_half(stream, &self.x, &mut self.dispatch, xs, n)?;
+            .gather_half(stream, &self.normed, &mut self.dispatch, xs, n)?;
         self.mark(stream, "dispatch, gather")?;
         Self::gemm_experts(
             &model,
@@ -2020,14 +2232,14 @@ impl InklingPass {
             outputs,
             &self.route_weights,
             &self.dispatch,
-            &mut self.moe,
+            &mut self.o_raw,
             n,
         )?;
         let mut row0 = 0;
         for seg in segments.iter_mut() {
             let r = seg.rows;
-            let x = unsafe { rows_of(stream, &self.moe, row0, r, n) };
-            let mut o = unsafe { rows_of(stream, &self.ffn_out, row0, r, n) };
+            let x = unsafe { rows_of(stream, &self.o_raw, row0, r, n) };
+            let mut o = unsafe { rows_of(stream, &self.attn_out, row0, r, n) };
             model.kernels.conv(
                 stream,
                 &x,
@@ -2043,7 +2255,7 @@ impl InklingPass {
         }
         model
             .ops
-            .add(stream, &self.ffn_inp, &self.ffn_out, &mut self.h, plane)?;
+            .add(stream, &self.ffn_inp, &self.attn_out, &mut self.h, plane)?;
         self.mark(stream, "combine, conv, residual")?;
         Ok(())
     }
@@ -2153,7 +2365,7 @@ impl InklingPass {
             Ok(())
         };
         for layer in 0..start {
-            model.keep_feature(stream, visit, &self.h, self.features.as_mut())?;
+            model.keep_feature(stream, visit, &self.h, self.features.as_deref_mut())?;
             visit += 1;
             self.layer(stream, segments, layer, layer, &mut live, false)?;
             emit(self, layer)?;
@@ -2188,7 +2400,7 @@ impl InklingPass {
                         .looped
                         .as_ref()
                         .ok_or_else(|| bad("a looped layer has no controllers"))?;
-                    model.keep_feature(stream, visit, &self.h, self.features.as_mut())?;
+                    model.keep_feature(stream, visit, &self.h, self.features.as_deref_mut())?;
                     visit += 1;
                     model.kernels.mix(
                         stream,
@@ -2205,7 +2417,7 @@ impl InklingPass {
                 }
             } else {
                 for layer in start..end {
-                    model.keep_feature(stream, visit, &self.h, self.features.as_mut())?;
+                    model.keep_feature(stream, visit, &self.h, self.features.as_deref_mut())?;
                     visit += 1;
                     self.layer(stream, segments, layer, layer, &mut live, false)?;
                     emit(self, layer)?;
@@ -2213,7 +2425,7 @@ impl InklingPass {
             }
         }
         for layer in end..layers {
-            model.keep_feature(stream, visit, &self.h, self.features.as_mut())?;
+            model.keep_feature(stream, visit, &self.h, self.features.as_deref_mut())?;
             visit += 1;
             self.layer(stream, segments, layer, layer, &mut live, false)?;
             emit(self, layer)?;
@@ -2242,7 +2454,12 @@ impl InklingPass {
             n,
             eps,
         )?;
-        model.keep_feature(stream, visit, &self.final_norm, self.features.as_mut())?;
+        model.keep_feature(
+            stream,
+            visit,
+            &self.final_norm,
+            self.features.as_deref_mut(),
+        )?;
         for seg in segments.iter_mut() {
             seg.state.position += seg.rows;
         }

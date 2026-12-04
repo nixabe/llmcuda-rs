@@ -5,7 +5,10 @@
 //! the cache bytes streamed per second, under a calibration row: what a
 //! bare coalesced read of the same caches streams.
 //!
-//! `bench_inkling_attn <depth> <rows>`.
+//! `bench_inkling_attn <depth> <rows>`. With `LLMCUDA_BENCH_WINDOW` set the
+//! rows are instead one sequence's consecutive positions, as a verify
+//! window's are, and the tensor-core kernel is timed a second time with
+//! them packed (`packed`), where the backend has that kernel.
 use llmcuda_backend::{Backend, EventKind, KernelLaunch, LaunchDims, PushArg};
 use llmcuda_cuda::Cuda;
 use std::sync::Arc;
@@ -98,17 +101,50 @@ fn run(args: &[String]) -> Result<()> {
             0x3800 | (((u * 65536.0) as u16) & 0x83FF)
         })
         .collect();
+    let window_rows = std::env::var_os("LLMCUDA_BENCH_WINDOW").is_some();
     let mut caches: Vec<CudaSlice<u16>> = Vec::new();
     let mut ptrs = vec![0u64; rows * DEC_ROW_POINTERS];
     for t in 0..rows {
         for which in 0..2 {
+            if window_rows && t > 0 {
+                ptrs[t * DEC_ROW_POINTERS + which] = ptrs[which];
+                continue;
+            }
             let cache = Cuda::upload(&stream, &plane)?;
             ptrs[t * DEC_ROW_POINTERS + which] = Cuda::address(&cache, &stream).raw();
             caches.push(cache);
         }
     }
     let (d_proj, d_ptrs) = (Cuda::upload(&stream, &proj)?, Cuda::upload(&stream, &ptrs)?);
-    let d_pos = Cuda::upload(&stream, &vec![depth as i32 - 1; rows])?;
+    let positions: Vec<i32> = (0..rows)
+        .map(|t| if window_rows { depth - rows + t } else { depth - 1 } as i32)
+        .collect();
+    let d_pos = Cuda::upload(&stream, &positions)?;
+    // The step's packs, as `InklingDecode` cuts a window.
+    let cap = kernels.rows_a_pack(heads, kv_heads, dim, n_rel);
+    let mut packs: Vec<i32> = Vec::new();
+    let mut at = 0;
+    while window_rows && cap > 1 && at < rows {
+        let keys = InklingDecodeKernels::full_span_keys(positions[at] as usize);
+        let mut count = 1;
+        while at + count < rows
+            && count < cap
+            && InklingDecodeKernels::full_span_keys(positions[at + count] as usize) == keys
+        {
+            count += 1;
+        }
+        packs.extend([at as i32, count as i32]);
+        at += count;
+    }
+    // One pack of nothing stands in where there are none to upload.
+    let d_packs = Cuda::upload(
+        &stream,
+        if packs.is_empty() {
+            &[0, 0][..]
+        } else {
+            &packs
+        },
+    )?;
     let (d_q_clip, d_rel_clip, d_rel_bias) = (
         Cuda::upload(&stream, &q_clip)?,
         Cuda::upload(&stream, &rel_clip)?,
@@ -146,10 +182,14 @@ fn run(args: &[String]) -> Result<()> {
         );
     }
     for round in 0..3 {
-        for (name, mode) in [
-            ("scalar", DecodeAttention::Scalar),
-            ("mma", DecodeAttention::Mma),
+        for (name, mode, packed) in [
+            ("scalar", DecodeAttention::Scalar, false),
+            ("mma", DecodeAttention::Mma, false),
+            ("packed", DecodeAttention::Mma, true),
         ] {
+            if packed && packs.is_empty() {
+                continue;
+            }
             kernels.use_decode_attention(mode);
             for (layer, window, log) in [
                 ("sliding", 1024usize, None),
@@ -180,6 +220,7 @@ fn run(args: &[String]) -> Result<()> {
                         None,
                         rows,
                         false,
+                        packed.then_some((&d_packs, packs.len() / 2)),
                     )?;
                     Ok(())
                 })?;
@@ -196,7 +237,7 @@ fn run(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn main() {
+pub fn main() {
     let args = llmcuda_log::init_from_args();
     if let Err(e) = run(&args) {
         error!("{e}");

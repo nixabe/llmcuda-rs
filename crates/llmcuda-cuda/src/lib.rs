@@ -36,6 +36,7 @@
 
 pub mod arena;
 pub mod backend;
+pub mod dev;
 pub mod device;
 pub mod kernels;
 pub mod spike;

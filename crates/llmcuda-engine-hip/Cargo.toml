@@ -1,0 +1,78 @@
+[package]
+name = "llmcuda-engine-hip"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "llmcuda-engine's source built against the HIP backend: the inkling2_loop engine on AMD GPUs"
+
+# This package has no source of its own. It is `llmcuda-engine`'s, compiled a
+# second time with the HIP crate linked under the name the source calls its
+# device backend by. A Cargo feature cannot rename a dependency, which is why
+# this is a package and not a feature of that one. `llmcuda-server-hip` is
+# what links it.
+#
+# Left out of `cargo doc`: built without `qwen`, the source's links into the
+# Qwen-family modules have nothing to resolve to, and `llmcuda-engine`
+# documents the same source whole.
+[lib]
+path = "../llmcuda-engine/src/lib.rs"
+doc = false
+
+[features]
+default = ["device", "inkling-vision"]
+# The inkling2_loop engine and the orchestration around a device runtime: the
+# part of the source that needs nothing but the kernel sets this backend has.
+device = []
+# inkling2_loop's image input: the vision tower, on the vision kernel set.
+inkling-vision = ["device"]
+# Named by the source and never on here: the Qwen-family engine needs
+# kernel sets the HIP backend does not have, and the rest select
+# dependencies this package does not link.
+qwen = []
+cuda = []
+cuda-deps = []
+hip = []
+tensorrt = []
+
+[dependencies]
+tracing.workspace = true
+llmcuda-log.workspace = true
+llmcuda-model.workspace = true
+llmcuda-gguf.workspace = true
+llmcuda-backend.workspace = true
+# The backend, under the name the engine's source imports its backend by.
+# The source's other name for it, `cudarc`, is declared in its `lib.rs`.
+llmcuda-cuda = { package = "llmcuda-hip", path = "../llmcuda-hip" }
+llmcuda-cache.workspace = true
+llmcuda-sched.workspace = true
+llmcuda-kernels.workspace = true
+llmcuda-grammar.workspace = true
+parking_lot.workspace = true
+rustc-hash.workspace = true
+half.workspace = true
+smallvec = "1"
+
+# The engine's inkling2_loop benches, built against this backend. Each is a
+# few lines here that name the crates the engine's own file imports. They
+# keep the engine's names, which the measurements in docs cite, so they are
+# left out of `cargo doc`: two binaries of one name document to one path,
+# and `cargo doc --workspace` refuses the collision. The engine's own copies
+# carry the docs.
+
+[[bin]]
+name = "bench_inkling"
+path = "bin/bench_inkling.rs"
+doc = false
+
+[[bin]]
+name = "bench_inkling_attn"
+path = "bin/bench_inkling_attn.rs"
+doc = false
+
+[[bin]]
+name = "bench_inkling_dg"
+path = "bin/bench_inkling_dg.rs"
+doc = false

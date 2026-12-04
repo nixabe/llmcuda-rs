@@ -10,8 +10,9 @@ cargo run -p llmcuda-server -- [OPTIONS]
 ```
 
 `--help` prints the full list with defaults; `--version` prints the crate
-version. This document explains what the options mean and why their defaults
-are what they are.
+version. The definition lives in `llmcuda_server::cli`, which is also what
+`llmcuda-gui` builds its launch form from ([GUI.md](GUI.md)). This document
+explains what the options mean and why their defaults are what they are.
 
 The container image takes the same arguments — its entrypoint *is* this
 binary, and `command:` in `docker-compose.yml` is the argument list. See
@@ -48,6 +49,7 @@ does not quietly become "accept every caller".
 | --- | --- | --- | --- |
 | `-m, --model <PATH>` | `LLMCUDA_MODEL` | `models/Qwen3.6-35B-A3B-GGUF/Qwen3.6-35B-A3B-UD-Q6_K_XL.gguf`, relative to the working directory | GGUF model file to load. The architecture comes from the file's own `general.architecture`: `qwen35moe` (Qwen3.6-35B-A3B), `qwen35` (Qwen3.8-27B), `k2-horizon` (K2-Horizon-MoVA-36B-A4B, Q4_K_M or Q6_K) and `clef` (Clef-Flash, a decision model served on `/v1/systemone` only) are implemented, and anything else is refused at preflight by name rather than guessed at. Other quantizations of the two Qwen models are fine. |
 | `--mmproj <PATH>` | `LLMCUDA_MMPROJ` | none | Multimodal projector GGUF (the `mmproj-*.gguf` shipped beside the model). Loads the vision tower on every worker and enables image input; without it the server is text-only and image parts get a 400. See [API.md](API.md#image-input). |
+| `--mmproj-on-demand` | `LLMCUDA_MMPROJ_ON_DEMAND` | off | `inkling2_loop` only: keep the vision tower's weights in host memory and put it on the device only while a request's images are encoded, giving it back after. The resident tower holds its weights and activations sized for `--image-max-tokens`: on a Radeon RX 9070 at the default 1,024, the server measured 0.84 GiB less loaded and idle on demand, and a request with a 512×512 image took 1.7 s either way. Rejected for other architectures. |
 | `--image-max-tokens <N>` | — | `1024` | Most prompt tokens one image may occupy; larger images are resized down to fit. Bounded by the model's own `[8, 4096]` budget. On `/v1/systemone` an image smaller than 64 tokens is grown to 64, as Clef's processor does, and the processor itself would keep up to 16,384. Note this is a *ceiling*; the llama.cpp baseline's `--image-min-tokens 1024` is a floor, so at defaults the two spend image tokens differently. |
 | `--host <HOST>` | `LLMCUDA_HOST` | `127.0.0.1` | Host the HTTP server binds. |
 | `--port <PORT>` | `LLMCUDA_PORT` | `8000` | Port the HTTP server binds. |
@@ -67,12 +69,13 @@ opt-in Responses loop.
 | `-c, --total-context <N>` | — | `393216` | Total context tokens across all slots, used to size the KV pool and the VRAM budget. The default matches the baseline's `-c 393216`. |
 | `-ctk, --cache-type-k <TYPE>` | `LLMCUDA_CACHE_TYPE_K` | `f16` | KV cache format for keys: `f16`, or `q8_0` — llama.cpp's `block_q8_0` arithmetic (32 int8 codes sharing one binary16 scale), 17/32 of `f16`'s bytes. `q8_0` is implemented for `k2-horizon` and for `inkling2_loop` (whose full-attention caches take it, both halves together) and refused at preflight for any other architecture. The VRAM budget, the attention page size and prefix-snapshot sizes all follow it; preflight prints the resulting bytes per token. What it costs in model output and speed is measured in [BENCHMARKS.md](BENCHMARKS.md#kv-cache-q8_0-is-capacity-not-a-default). |
 | `-ctv, --cache-type-v <TYPE>` | `LLMCUDA_CACHE_TYPE_V` | `f16` | The same for values, chosen independently of keys. |
+| `--cache-type-swa <TYPE>` | `LLMCUDA_CACHE_TYPE_SWA` | `f16` | `inkling2_loop` only: format of the sliding-window layers' ring caches, `f16` or `q8_0`, independent of `--cache-type-k`/`-v` (which set the full-attention caches). `q8_0` is 17/32 the bytes: 150 MiB less a sequence at prefill passes of up to 1,024 rows. On the IQ2_S file it adds about 0.002 to the mean KL divergence against binary16 caches and costs about 1% of prefill and decode speed ([MODEL.md](MODEL.md#fitting-256k-positions-in-16-gib)). Refused for other architectures. |
 | `-pc, --prefill-chunk <N>` | — | `4096` | Widest prefill pass, in tokens. A pass never straddles a snapshot retention boundary, so outside a decision model a value above the retention interval (2048) changes nothing and builds no wider pass; preflight says so. A decision model runs each prompt whole and uses the full width. |
 | `--host-embeddings` | `LLMCUDA_HOST_EMBEDDINGS` | off | `inkling2_loop` only: keep the token embedding table in host memory instead of on the device (0.46 GiB for a Q8_0 table). A step reads one row a token, widened on the host to the same values. Refused for other architectures. |
 | `--engram <WHERE>` | `LLMCUDA_ENGRAM` | `device` | `qwen4exp` only: where the n-gram embedding table is held — `device` (VRAM, rows gathered by a kernel) or `host` (a copy in RAM, rows dequantized there and uploaded a pass). The table is 10.7 GiB of a `UD-Q4_K_M` file and the VRAM budget follows the choice; neither reads the disk while serving. `host` is refused for other architectures. See [MODEL.md](MODEL.md#engram-where-the-table-lives). |
 | `--prefill-slice <N>` | — | the GDN retention interval (2048); a decision model: the prefill chunk | Most prefill tokens one session is granted per step, so several sessions share a step; `0` gives the whole step to one session. A decision model keeps no snapshots, so nothing stops its pass at the retention interval. |
 | `--decision-max-tokens <N>` | — | `16384` | Decision models only: the longest `/v1/systemone` prompt. A longer one is truncated to fit, as the model's reference encoder does; the decision head's workspace is sized for this many positions. |
-| `--cache-ram <SIZE\|full>` | `LLMCUDA_CACHE_RAM` | full coverage, capped at a quarter of host `MemAvailable` | Host RAM the prefix cache may pin for retained snapshots, across all workers. See below. |
+| `--cache-ram <SIZE\|full>` | `LLMCUDA_CACHE_RAM` | full coverage, capped at a quarter of the host's available memory | Host RAM the prefix cache may pin for retained snapshots, across all workers. See below. |
 | `--spec-type <TYPE>` | — | `none` | Speculative decoder: `none`, `ngram`, `ngram-simple`, `ngram-mod`, `ngram-map-k`, `ngram-map-k4v`, `draft-mtp`, or `spec-dflash`. See below. |
 | `--spec-ngram-n-max <N>` | — | `3` | `ngram`: most tokens proposed from one suffix match. |
 | `--spec-ngram-min <N>` | — | `2` | `ngram`: shortest suffix worth matching on. |
@@ -94,7 +97,7 @@ opt-in Responses loop.
 | `--spec-draft-p-min <P>` | — | `0` | `draft-mtp`/`spec-dflash`: stop drafting at the first token whose probability under the drafter's own head falls below this; `0` disables the gate. |
 | `--spec-draft-p-split <P>` | — | `0.1` | Accepted for llama.cpp flag compatibility; no current speculative decoder uses a split probability (llama.cpp's ignore it too). |
 | `--spec-dflash <PATH>` | `LLMCUDA_DFLASH` | — | `spec-dflash`: the trained drafter GGUF. Required by that type. |
-| `-cd, --ctx-size-draft <N>` | `LLMCUDA_CTX_SIZE_DRAFT` | `0` | `inkling2_loop` with `spec-dflash` only: positions of context the DSpark drafter's full-attention layer keeps for a sequence; `0` keeps every position (4 KiB each, 1 GiB at 262,144). Fewer truncates what that one drafter layer sees, which changes how many drafts are accepted and never what is generated. |
+| `-cd, --ctx-size-draft <N>` | `LLMCUDA_CTX_SIZE_DRAFT` | `0` | `inkling2_loop` with `spec-dflash` only: positions of context the DSpark drafter's full-attention layer keeps for a sequence; `0` keeps every position (4 KiB each, 1 GiB at 262,144). Fewer truncates what that one drafter layer sees, which changes how many drafts are accepted and never what is generated. Fewer is also less to read every step: at 188,518 tokens on a 16 GiB Radeon RX 9070, 8,192 decoded at 56.1 tok/s and 32,768 at 30.5 ([TOOLCHAIN.md](TOOLCHAIN.md#200k-context-with-the-drafter-and-the-vision-tower)). |
 | `--watermark <F>` | — | `0.01` | Fraction of the KV pool held back as admission headroom, in `[0, 1)`. Raise it if admission thrashes under load. |
 
 ### Serving defaults
@@ -135,8 +138,13 @@ means the same thing) sizes the arena from the serving configuration instead
 of a byte budget: `--slots-per-worker` slots, each needing one attention
 interval per retention interval of its share of `--total-context`, plus eight
 recurrent states per slot. That is what the
-default computes as well, capped at a quarter of the host's `MemAvailable`
-so the arena cannot displace the page cache the weights are read through.
+default computes as well, capped at a quarter of the host's available
+memory (`MemAvailable` on Linux, available physical memory on Windows) so
+the arena cannot displace the page cache the weights are read through. The
+default never goes below the bytes of 24 intervals and 24 states a worker,
+which is also what it takes when it cannot read the host's memory; those
+bytes are split as an explicit size is, so a model whose state outweighs an
+interval spends them on intervals.
 
 **Size this generously.** The arena does not degrade gracefully when it is
 too small: publishing yields rather than evicts, so a worker that cannot hold

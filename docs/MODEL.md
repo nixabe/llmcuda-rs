@@ -996,3 +996,111 @@ compare.
   the tower's rows stand where those tokens are, past the token
   embedding's norm, as llama.cpp feeds them.
 
+# Qwen4-35B-A3B (`qwen4exp`)
+
+[`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF),
+`general.architecture = qwen4exp`, in `UD-Q4_K_M` (two shards, 23.7 GB and
+11.5 GB; `GgufFile::open` follows `split.count` from the first). It runs
+Qwen3.6's three blocks — the same Gated DeltaNet, gated attention and routed
+MoE code — inside a different residual, with its own forward
+(`llmcuda_engine::qwen4`) and device runtime behind the shared scheduler,
+pager and HTTP surface. The arithmetic follows llama.cpp's
+`src/models/qwen4exp.cpp` at `59b716523`. **Qwen3.6 remains the tuned
+target**: nothing here has been measured for speed, and what it does not do
+is listed at the end.
+
+## Structure
+
+| Property | Value |
+| --- | --- |
+| Layers | 40 in the trunk (the file's `block_count` is 41: block 40 is an MTP head, not run), three Gated DeltaNet then one attention, as Qwen3.6 |
+| Hidden | 2048 |
+| Residual | **4 streams** of 2048 (`hyper_connection.count`). Before each block a mixer reads them: RMS-normalize every stream, a rank-256 bottleneck (`down`, SiLU, `up`) gives a gate, and the block's input is the mean over streams of `norm * sigmoid(gate)`. After it, stream `s` takes `out * 2 * sigmoid(inject[s])`, `inject` being four more rows of the same `down` projection. There are **no layer norms and no output norm**: the head reads a last mixer |
+| Gated DeltaNet | Qwen3.6's, except the output gate is `sigmoid(z)` where that has `silu(z)`; `attn_qkv_gate` and `ssm_beta_alpha` are stored merged and split by row range at load |
+| Attention | 16 Q heads, 2 KV, head dim 256, rotary over 64 dimensions with base 1e7 |
+| Sparse attention | past 2,048 positions a query reads the 512 blocks of four positions its **indexer** scores highest, and the open block it sits in: at most 2,051 positions however long the sequence. See below |
+| Experts | 256, top 8 and a gated shared one, intermediate 512 |
+| Engram | at layer 1, an n-gram hash embedding: sixteen rows of a 160,003,584 × 128 table, chosen by hashing the last one, two and three tokens, are projected to a key and a value; each stream is gated by its agreement with the key, and a dilated causal convolution (kernel 4, dilation 3) runs over the gated values. See below |
+| Context | 1,048,576 trained |
+| Vocabulary | 248,320, GPT-2 BPE with the `qwen4` pre-tokenizer: the `qwen35` split with `ignore_merges` |
+
+`ModelConfig::from_gguf` returns the usual configuration with
+[`Qwen4Config`](../crates/llmcuda-model/src/config.rs) in `qwen4`.
+
+## Formats
+
+912 tensors. The projections are Q4_K, Q5_K, Q6_K and Q8_0; sixteen routed
+gate and up stacks are **IQ4_XS** and the Engram table is **IQ4_NL**; the
+mixers, the indexer and the Engram projections are BF16, F16 and F32. Both IQ4
+formats have a scalar dequantizer in `llmcuda_kernels::quant`; the routed-MoE
+kernels read IQ4_XS as another arm of their community-format ladder, and the
+table is gathered row by row and never widened whole.
+
+## Engram: where the table lives
+
+The table is 10.73 GiB, a third of the file, and a position reads sixteen
+72-byte rows of it — 1.2 KiB. `--engram` (`LLMCUDA_ENGRAM`) says where it is
+held while serving:
+
+- `device` (the default): in VRAM with the rest of the weights. Rows are
+  gathered and dequantized by a kernel.
+- `host`: copied into host RAM at load. A pass hashes its positions on the
+  host, dequantizes their rows there and uploads 2,048 floats a position.
+  The VRAM budget drops the table's bytes.
+
+Neither reads the file while serving: on a host whose disk is slow a row
+outside the page cache would cost a seek, sixteen times a token. (The
+forward's tests use a third placement, the file's mapping, to load faster.)
+The two placements generate the same tokens (`qwen4_serve.rs`).
+
+## Sparse attention
+
+A sequence carries, for each attention layer, one **block key** of 128 floats
+for every four positions: the mean of the members' raw indexer keys,
+RMS-normalized, rotated to the first member's position. A pass folds its
+positions into those. While a query has no more complete blocks behind it
+than the indexer keeps (512), it reads every earlier position and the pass is
+Qwen3.6's dense attention. Past that, each query scores every visible block
+(`sum over 4 heads of max(q_h . key, 0) / sqrt(128)`), keeps the 512 best —
+ties to the earlier block — and attends over those blocks' cache rows and its
+own open block, gathered into one dense run.
+
+That costs, a sequence, 1.25 KiB of block keys a position across the ten
+attention layers (160 MiB at 131,072), and for the prefill passes a score a
+block and row. The selection is one kernel a pass — a bisection of the
+score's bit pattern and a compaction, no sort — and has not been timed; the
+read is one gather a cache half and one decode-shaped attention launch **a
+row**, where the dense read is one tile, so deep prefill is launch-bound in a
+way nothing here has yet measured or tuned.
+
+## What exists, and what does not
+
+- **Forward**: `Qwen4Model`, `Qwen4Pass` (a fixed width) and `Qwen4State`.
+  Every projection is fp32 against the file's own layout except the int8
+  tensor-core forms the attention and MoE blocks take at prefill widths, so
+  two cuts of a prompt agree to that quantization and to an expert routed on
+  a near-tie, not bit for bit. Gates are in
+  [TESTING.md](TESTING.md#the-stream-architecture-qwen4exp).
+- **Serving**: `llmcuda_engine::qwen4::serve` answers the worker's device
+  thread. Prefill passes are prebuilt at every power of two up to 512 rows.
+  A decode step advances its sequences **one after another** through the
+  one-row pass, so the weights are read once a sequence, not once a step.
+  Tokens are chosen on the host, greedy or sampled, grammar first.
+- **Not implemented**, and refused at preflight or admission rather than
+  approximated: prefix snapshots (no request resumes from another's cache,
+  and no snapshot arena is pinned), speculative decoding of any type, the
+  MTP block, images, batched decode, a quantized KV cache.
+- **Run end to end**, once, through the HTTP server on one RTX 8000
+  (`-c 98304 -s 3 --engram device`: 33.1 GiB of weights, 1.3 GiB of prebuilt
+  passes): a chat turn with its reasoning split out, a tool call returned
+  as `tool_calls`, three concurrent requests, and a 10,226-token prompt
+  answered from a row deep inside it in 32 s. One request generated 200
+  tokens in 4.9 s and three together 600 in 14.5 s — the same 41 tokens a
+  second in aggregate, which is the serial decode step showing. Single
+  runs, wall clock, prefill included: an observation that it works, not a
+  benchmark.
+- **Not measured**: speed, against anything. There is no llama.cpp
+  comparison for this model in [BENCHMARKS.md](BENCHMARKS.md), and the
+  per-row sparse read and the serial decode step are the first two things a
+  measurement would be expected to find.
+

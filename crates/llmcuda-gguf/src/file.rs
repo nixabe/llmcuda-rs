@@ -48,6 +48,36 @@ enum Backing {
     Owned(Vec<u8>),
 }
 
+impl Backing {
+    /// Take a mapping's pages out of this process's resident set. See
+    /// [`GgufFile::release_resident`].
+    fn release_resident(&self) {
+        let Self::Mmap(m) = self else {
+            return;
+        };
+        if m.is_empty() {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            unsafe extern "system" {
+                fn VirtualUnlock(address: *const core::ffi::c_void, size: usize) -> i32;
+            }
+            // SAFETY: the range is this live mapping. On pages that are not
+            // locked the call only removes them from the working set, and
+            // fails with ERROR_NOT_LOCKED, which is expected and ignored.
+            unsafe { VirtualUnlock(m.as_ptr().cast(), m.len()) };
+        }
+        #[cfg(unix)]
+        {
+            // SAFETY: a read-only file mapping: MADV_DONTNEED drops the
+            // resident pages, and a later read faults them back in from the
+            // file, unchanged.
+            let _ = unsafe { m.unchecked_advise(memmap2::UncheckedAdvice::DontNeed) };
+        }
+    }
+}
+
 impl std::ops::Deref for Backing {
     type Target = [u8];
 
@@ -90,6 +120,24 @@ struct Shard {
 }
 
 impl GgufFile {
+    /// Ask the OS to take every mapped page of the file out of this
+    /// process's resident set, once a loader has copied what it needed
+    /// elsewhere. The bytes stay readable: a later read faults its page back
+    /// in, from the OS's file cache while it still holds it, else from the
+    /// disk.
+    ///
+    /// A file read once to upload its weights otherwise stays resident at
+    /// its whole size, and crowds out of memory the pages a server still
+    /// reads through the mapping (a table read a few rows at a time). On
+    /// Windows this is `VirtualUnlock` on unlocked pages, which only trims
+    /// them from the working set; on Unix `MADV_DONTNEED`. Does nothing for
+    /// a file parsed from memory.
+    pub fn release_resident(&self) {
+        for backing in &self.shards {
+            backing.release_resident();
+        }
+    }
+
     /// Memory-map and parse the GGUF file at `path`.
     ///
     /// # Safety of the underlying mmap

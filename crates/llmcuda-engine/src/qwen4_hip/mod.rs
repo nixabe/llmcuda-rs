@@ -677,6 +677,16 @@ impl Qwen4Model {
             .map_err(err)?,
         };
 
+        // Every weight is on the device (or copied to host memory), so the
+        // file's pages that were read to put it there need not stay resident:
+        // left in the working set they are most of the file (14 GB of
+        // UD-IQ2_S's 25.5), and push out of memory the n-gram rows a server
+        // still reads through the mapping. Rows read later fault back in.
+        file.release_resident();
+        if let Some(table) = alternate {
+            table.release_resident();
+        }
+
         Ok(Self {
             config,
             file: Arc::clone(file),

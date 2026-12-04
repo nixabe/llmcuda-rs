@@ -233,6 +233,7 @@ pub struct GqKernels {
     index_query: CudaFunction,
     index_pool: CudaFunction,
     index_score: CudaFunction,
+    index_score_tiled: CudaFunction,
     index_pick: CudaFunction,
     dense: HashMap<(u32, usize), CudaFunction>,
     rows: HashMap<(u32, usize), CudaFunction>,
@@ -318,6 +319,7 @@ impl GqKernels {
             index_query: k("gq_index_query")?,
             index_pool: k("gq_index_pool")?,
             index_score: k("gq_index_score")?,
+            index_score_tiled: k("gq_index_score_tiled")?,
             index_pick: k("gq_index_pick")?,
             dense: HashMap::new(),
             rows: HashMap::new(),
@@ -1403,18 +1405,44 @@ impl GqKernels {
             ix.keep as i32,
             stride as i32,
         );
-        let mut l = Cuda::launch(stream, &self.index_score);
-        l.arg(&queries)
-            .arg(&pooled)
-            .arg(&scores)
-            .arg(&first_position)
-            .arg(&heads)
-            .arg(&d)
-            .arg(&block)
-            .arg(&keep)
-            .arg(&stride);
-        // SAFETY: nine arguments in the kernel's order; a wave a block.
-        unsafe { l.launch(grid(blocks.div_ceil(8), positions, 1, 256, 0)) }?;
+        if positions >= INDEX_TILE_MIN_POSITIONS {
+            let rows = positions as i32;
+            let mut l = Cuda::launch(stream, &self.index_score_tiled);
+            l.arg(&queries)
+                .arg(&pooled)
+                .arg(&scores)
+                .arg(&first_position)
+                .arg(&heads)
+                .arg(&d)
+                .arg(&block)
+                .arg(&keep)
+                .arg(&stride)
+                .arg(&rows);
+            // SAFETY: ten arguments in the kernel's order; a tile of 32
+            // queries by 64 blocks a workgroup.
+            unsafe {
+                l.launch(grid(
+                    blocks.div_ceil(INDEX_TILE_BLOCKS),
+                    positions.div_ceil(INDEX_TILE_ROWS),
+                    1,
+                    256,
+                    0,
+                ))
+            }?;
+        } else {
+            let mut l = Cuda::launch(stream, &self.index_score);
+            l.arg(&queries)
+                .arg(&pooled)
+                .arg(&scores)
+                .arg(&first_position)
+                .arg(&heads)
+                .arg(&d)
+                .arg(&block)
+                .arg(&keep)
+                .arg(&stride);
+            // SAFETY: nine arguments in the kernel's order; a wave a block.
+            unsafe { l.launch(grid(blocks.div_ceil(8), positions, 1, 256, 0)) }?;
+        }
         let mut l = Cuda::launch(stream, &self.index_pick);
         l.arg(&scores)
             .arg(&out)
@@ -1433,6 +1461,14 @@ impl GqKernels {
 
 /// `GQ_INDEX_MAX_DIM` of `gq.h`.
 const INDEX_MAX_DIM: usize = 256;
+
+/// `GQ_TILE_ROWS` and `GQ_TILE_BLOCKS` of `gq.h`: the tiled score's tile.
+const INDEX_TILE_ROWS: usize = 32;
+const INDEX_TILE_BLOCKS: usize = 64;
+
+/// Fewest queries scored by the tile rather than a wave a pair: a tile
+/// of fewer rows recomputes what a short pass does not need.
+const INDEX_TILE_MIN_POSITIONS: usize = 16;
 
 /// The indexer shapes the thread-an-element kernels take: a head of whole
 /// waves, at most a block, and a rotated width that is even and within it.

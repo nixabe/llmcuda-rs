@@ -996,6 +996,99 @@ extern "C" __global__ void gq_index_score(const float* __restrict__ queries,
   if (lane == 0) scores_[row * (long long)stride + b] = score;
 }
 
+// gq_index_score for a pass of many queries, a tile of GQ_TILE_ROWS
+// queries by GQ_TILE_BLOCKS blocks a workgroup: the tile's keys and a
+// head's queries go through shared memory GQ_TILE_DEPTH elements at a
+// time, so each key is read once a tile rather than once a query, where
+// gq_index_score's wave a (query, block) reloads both. A thread holds two
+// rows by four blocks, and sums each dot in element order, as qwen4.h's
+// q4_index_select does. Rows that keep every visible block, and pairs
+// past a row's visible blocks, are not written.
+// grid: (ceil(blocks / GQ_TILE_BLOCKS), ceil(positions / GQ_TILE_ROWS)).
+// block: 256 threads.
+#define GQ_TILE_ROWS 32
+#define GQ_TILE_BLOCKS 64
+#define GQ_TILE_DEPTH 32
+extern "C" __global__ void gq_index_score_tiled(const float* __restrict__ queries,
+                                                const float* __restrict__ pooled,
+                                                float* __restrict__ scores_,
+                                                const int* __restrict__ first_position,
+                                                int heads, int d, int block, int keep,
+                                                int stride, int positions) {
+  // One element of padding a row: the four blocks a thread reads are 16
+  // rows apart, on different banks.
+  __shared__ float ks[GQ_TILE_BLOCKS][GQ_TILE_DEPTH + 1];
+  __shared__ float qs[GQ_TILE_ROWS][GQ_TILE_DEPTH + 1];
+  const int tid = threadIdx.x;
+  const int row0 = blockIdx.y * GQ_TILE_ROWS;
+  const int b0 = blockIdx.x * GQ_TILE_BLOCKS;
+  const int p0 = *first_position;
+  const int last_row = min(row0 + GQ_TILE_ROWS, positions) - 1;
+  // The tile's last row sees the most blocks; past those, or with every
+  // row keeping all it sees, the tile has nothing to score.
+  const int most = (p0 + last_row + 1) / block;
+  if (b0 >= most || most <= keep) return;
+  const int tx = tid & 15, ty = tid >> 4;
+  const float scale = 1.0f / sqrtf((float)d);
+  float score[2][4];
+#pragma unroll
+  for (int r = 0; r < 2; ++r)
+#pragma unroll
+    for (int i = 0; i < 4; ++i) score[r][i] = 0.0f;
+  for (int h = 0; h < heads; ++h) {
+    float dot[2][4];
+#pragma unroll
+    for (int r = 0; r < 2; ++r)
+#pragma unroll
+      for (int i = 0; i < 4; ++i) dot[r][i] = 0.0f;
+    for (int j0 = 0; j0 < d; j0 += GQ_TILE_DEPTH) {
+      // 64 x 32 keys and 32 x 32 queries, eight and four a thread; a
+      // block or row outside the pass reads as zeros.
+      for (int e = tid; e < GQ_TILE_BLOCKS * GQ_TILE_DEPTH; e += 256) {
+        const int bb = e / GQ_TILE_DEPTH, j = e % GQ_TILE_DEPTH;
+        const int b = b0 + bb;
+        ks[bb][j] = b < most && j0 + j < d ? pooled[(long long)b * d + j0 + j] : 0.0f;
+      }
+      for (int e = tid; e < GQ_TILE_ROWS * GQ_TILE_DEPTH; e += 256) {
+        const int rr = e / GQ_TILE_DEPTH, j = e % GQ_TILE_DEPTH;
+        const int row = row0 + rr;
+        qs[rr][j] = row < positions && j0 + j < d
+                        ? queries[((long long)row * heads + h) * d + j0 + j]
+                        : 0.0f;
+      }
+      __syncthreads();
+      const int depth = min(GQ_TILE_DEPTH, d - j0);
+      for (int j = 0; j < depth; ++j) {
+        const float q0 = qs[ty][j], q1 = qs[ty + 16][j];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const float k = ks[tx + 16 * i][j];
+          dot[0][i] += q0 * k;
+          dot[1][i] += q1 * k;
+        }
+      }
+      __syncthreads();
+    }
+#pragma unroll
+    for (int r = 0; r < 2; ++r)
+#pragma unroll
+      for (int i = 0; i < 4; ++i)
+        if (dot[r][i] > 0.0f) score[r][i] += dot[r][i] * scale;
+  }
+#pragma unroll
+  for (int r = 0; r < 2; ++r) {
+    const int row = row0 + ty + 16 * r;
+    if (row >= positions) continue;
+    const int visible = (p0 + row + 1) / block;
+    if (visible <= keep) continue;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int b = b0 + tx + 16 * i;
+      if (b < visible) scores_[(long long)row * stride + b] = score[r][i];
+    }
+  }
+}
+
 // Most scores the selection holds in shared memory; a row seeing more
 // blocks reads its scores from global memory instead.
 #define GQ_INDEX_SHARED_SCORES 8192

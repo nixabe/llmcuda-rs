@@ -1131,15 +1131,20 @@ fn the_indexer_keys_and_queries_match_the_per_row_kernels() {
         eps: 1e-6,
     };
     // The long piece takes the selection past 256 visible blocks, so that a
-    // thread of its kernel owns several.
-    indexer_case(ix, &[5, 40, 3, 1, 1, 1, 70, 1, 1, 4300, 1, 1]);
+    // thread of its kernel owns several. The pieces of 512, 33 and 16 after
+    // it are scored by tiles (a tile's rows and blocks cut short by the
+    // pass's end), the one of 15 by a wave a pair.
+    indexer_case(
+        ix,
+        &[5, 40, 3, 1, 1, 1, 70, 1, 1, 4300, 512, 33, 16, 15, 1, 1],
+    );
     // qwen4exp's own geometry, blocks of 4 and 512 kept, deep enough that
     // the last steps see more blocks than the selection holds in shared
     // memory (8,192). Pieces of 4,000 keep the per-row pooling kernel within
     // its block.
     let mut pieces = vec![700usize, 1, 3];
     pieces.extend([4000; 9]);
-    pieces.extend([1, 1]);
+    pieces.extend([512, 33, 1, 1]);
     indexer_case(
         Indexer {
             block: 4,
@@ -1151,7 +1156,7 @@ fn the_indexer_keys_and_queries_match_the_per_row_kernels() {
 }
 
 /// One sequence through both indexer sets in `pieces`; the selection is
-/// compared for pieces of up to 64 positions and those that end inside the
+/// compared for pieces of up to 512 positions and those that end inside the
 /// first blocks, the scores' scratch being a piece's positions by every
 /// block.
 fn indexer_case(ix: llmcuda_hip::kernels::qwen4::Indexer, pieces: &[usize]) {
@@ -1237,7 +1242,7 @@ fn indexer_case(ix: llmcuda_hip::kernels::qwen4::Indexer, pieces: &[usize]) {
             &Hip::download(&stream, &got_q).unwrap(),
             &Hip::download(&stream, &want_q).unwrap(),
         );
-        if t > 64 && at + t > 64 * ix.block {
+        if t > 512 && at + t > 64 * ix.block {
             at += t;
             continue;
         }

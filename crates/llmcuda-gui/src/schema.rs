@@ -105,6 +105,7 @@ impl Section {
                     "cache_type_swa",
                     "host_embeddings",
                     "engram",
+                    "engram_table",
                 ],
             ),
             (
@@ -170,6 +171,7 @@ fn label(id: &str, long: &str) -> String {
         "cache_type_swa" => "Sliding-window cache type",
         "host_embeddings" => "Embeddings in host memory",
         "engram" => "N-gram table (Engram) placement",
+        "engram_table" => "N-gram table file",
         "spec_type" => "Decoder",
         "spec_dflash" => "Drafter file",
         "ctx_size_draft" => "Drafter context",

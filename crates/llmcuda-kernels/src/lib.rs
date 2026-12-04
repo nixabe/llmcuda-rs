@@ -55,6 +55,7 @@ pub mod moe;
 pub mod mrope;
 pub mod norm;
 pub mod quant;
+pub mod qwen4;
 pub mod rng;
 pub mod rope;
 pub mod vision;

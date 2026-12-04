@@ -253,7 +253,11 @@ int main(int argc, char ** argv) {
     llama_backend_init();
 
     llama_model_params mp = llama_model_default_params();
-    mp.n_gpu_layers = 99;
+    // LLMCUDA_CAPTURE_NGL=0 captures on the CPU backend, whose matmuls keep
+    // fp32 activations; the CUDA backend quantizes them to int8 against a
+    // quantized weight, which is ~1% of noise per projection.
+    const char * ngl = getenv("LLMCUDA_CAPTURE_NGL");
+    mp.n_gpu_layers = ngl ? atoi(ngl) : 99;
     mp.split_mode   = LLAMA_SPLIT_MODE_NONE;
     mp.main_gpu     = 0;   // relative to CUDA_VISIBLE_DEVICES
 

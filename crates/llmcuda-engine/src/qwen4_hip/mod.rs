@@ -752,10 +752,15 @@ impl Qwen4Model {
         self.config.kv_cache.k == KvCacheType::Q8_0
     }
 
+    /// Bytes of one `row_dim`-wide row of a `ty` table.
+    fn row_bytes(ty: GgmlType, row_dim: usize) -> usize {
+        row_dim / ty.block_size() as usize * ty.type_size() as usize
+    }
+
     /// Rows `ids` of a table of `row_dim`-wide rows in format `ty`,
     /// dequantized on the host and appended to `out`.
     fn host_rows(table: &[u8], ty: GgmlType, row_dim: usize, ids: &[u32], out: &mut Vec<f32>) {
-        let row_bytes = row_dim / ty.block_size() as usize * ty.type_size() as usize;
+        let row_bytes = Self::row_bytes(ty, row_dim);
         for &r in ids {
             let bytes = &table[r as usize * row_bytes..][..row_bytes];
             out.extend(quant::dequantize_tensor(ty, bytes).expect("whole blocks"));
@@ -1993,10 +1998,21 @@ impl Run<'_> {
         }
         let table: &[u8] = match &e.table {
             EngramTable::Host(bytes) => bytes,
-            EngramTable::Mapped => e
-                .table_file
-                .tensor_bytes(&e.table_name)
-                .ok_or_else(|| err("the n-gram table is missing"))?,
+            EngramTable::Mapped => {
+                let table = e
+                    .table_file
+                    .tensor_bytes(&e.table_name)
+                    .ok_or_else(|| err("the n-gram table is missing"))?;
+                // Every row this pass reads, asked of the disk at once: read
+                // through the mapping one by one, a cold row costs a disk
+                // round trip each, in series.
+                let row_bytes = Qwen4Model::row_bytes(e.table_ty, e.shape.row_dim);
+                e.table_file.prefetch(
+                    rows.iter()
+                        .map(|&r| &table[r as usize * row_bytes..][..row_bytes]),
+                );
+                table
+            }
         };
         self.s.host_rows.clear();
         Qwen4Model::host_rows(

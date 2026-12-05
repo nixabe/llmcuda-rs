@@ -135,6 +135,97 @@ extern "C" __global__ void gq_moe_sort(const int* __restrict__ ids, int npairs, 
   }
 }
 
+// The same sort for a wide pass or a group of them, in three launches: a
+// block of 256 threads cannot scan sixteen thousand pairs an expert in the
+// time their products take. Blocks of `GQ_SORT_BLOCK` pairs, in pair order:
+//
+//   gq_moe_sort_count   block b counts its pairs of each expert, `hist[b][e]`;
+//   gq_moe_sort_plan    one block turns `hist` into each expert's pairs
+//                       before block b, writes each expert's first place
+//                       (`estart`) and the chunks, as gq_moe_sort writes them;
+//   gq_moe_sort_place   block b puts each of its pairs at its expert's
+//                       first place, plus the expert's pairs in earlier
+//                       blocks, plus those ahead of it in its own.
+//
+// No atomics: `sorted` and `chunks` are gq_moe_sort's, element for element.
+#define GQ_SORT_BLOCK 256
+
+extern "C" __global__ void gq_moe_sort_count(const int* __restrict__ ids, int npairs, int E,
+                                             int* __restrict__ hist) {
+  __shared__ int sid[GQ_SORT_BLOCK];
+  const int p = blockIdx.x * GQ_SORT_BLOCK + threadIdx.x;
+  sid[threadIdx.x] = p < npairs ? ids[p] : -1;
+  __syncthreads();
+  int* out = hist + (long long)blockIdx.x * E;
+  for (int e = threadIdx.x; e < E; e += GQ_SORT_BLOCK) {
+    int n = 0;
+    for (int j = 0; j < GQ_SORT_BLOCK; ++j) n += sid[j] == e;
+    out[e] = n;
+  }
+}
+
+extern "C" __global__ void gq_moe_sort_plan(int* __restrict__ hist, int nblocks, int E, int width,
+                                            int* __restrict__ estart, int* __restrict__ chunks,
+                                            int* __restrict__ nchunks) {
+  extern __shared__ int sh[];
+  int* count = sh;           // [E]
+  int* start = count + E;    // [E]
+  int* cstart = start + E;   // [E]
+  for (int e = threadIdx.x; e < E; e += blockDim.x) {
+    int running = 0;
+    for (int b = 0; b < nblocks; ++b) {
+      int* h = hist + (long long)b * E + e;
+      const int n = *h;
+      *h = running;
+      running += n;
+    }
+    count[e] = running;
+  }
+  __syncthreads();
+  __shared__ unsigned scan[32];
+  unsigned s = 0u, c = 0u;
+  for (int base = 0; base < E; base += blockDim.x) {
+    const int e = base + threadIdx.x;
+    const unsigned n = e < E ? (unsigned)count[e] : 0u;
+    unsigned all_n, all_c;
+    const unsigned at = gq_block_scan(n, scan, &all_n);
+    const unsigned cat = gq_block_scan((n + width - 1) / width, scan, &all_c);
+    if (e < E) {
+      start[e] = (int)(s + at);
+      cstart[e] = (int)(c + cat);
+    }
+    s += all_n;
+    c += all_c;
+  }
+  if (threadIdx.x == 0) nchunks[0] = (int)c;
+  __syncthreads();
+  for (int e = threadIdx.x; e < E; e += blockDim.x) {
+    estart[e] = start[e];
+    const int n = count[e];
+    for (int c = 0; c * width < n; ++c) {
+      int* ch = chunks + 3 * (cstart[e] + c);
+      ch[0] = e;
+      ch[1] = start[e] + c * width;
+      ch[2] = min(width, n - c * width);
+    }
+  }
+}
+
+extern "C" __global__ void gq_moe_sort_place(const int* __restrict__ ids, int npairs, int E,
+                                             const int* __restrict__ hist,
+                                             const int* __restrict__ estart,
+                                             int* __restrict__ sorted) {
+  __shared__ int sid[GQ_SORT_BLOCK];
+  const int p = blockIdx.x * GQ_SORT_BLOCK + threadIdx.x;
+  sid[threadIdx.x] = p < npairs ? ids[p] : -1;
+  __syncthreads();
+  if (p >= npairs) return;
+  const int e = sid[threadIdx.x];
+  int r = 0;
+  for (int j = 0; j < (int)threadIdx.x; ++j) r += sid[j] == e;
+  sorted[estart[e] + hist[(long long)blockIdx.x * E + e] + r] = p;
+}
+
 // One chunk of one expert: its rows for up to `NC` pairs. The chunk is
 // `blockIdx.y`; slots past `nchunks[0]` return. A pair's activations are
 // row `pair / per_token` of `vy` (its token's, for gate and up, with

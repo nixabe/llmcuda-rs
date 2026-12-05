@@ -167,6 +167,95 @@ impl GqKernels {
         Ok(out)
     }
 
+    /// Pairs a block of [`Self::sort_blocks`] places: `GQ_SORT_BLOCK`.
+    const SORT_BLOCK: usize = 256;
+
+    /// Pairs from which [`Self::sort_blocks`] is the faster sort: below,
+    /// its three launches cost more than the one block's scan.
+    pub const SORT_BLOCKS_MIN_PAIRS: usize = 1024;
+
+    /// Ints of scratch [`Self::sort_blocks`] takes for `pairs` pairs over
+    /// `experts` experts: a count an expert and block, and a place an
+    /// expert.
+    pub fn sort_work_len(pairs: usize, experts: usize) -> usize {
+        (pairs.div_ceil(Self::SORT_BLOCK) + 1) * experts
+    }
+
+    /// [`Self::sort`] for many pairs — a wide pass's, or several passes'
+    /// at once — in three launches over blocks of the pairs, with `work`
+    /// ([`Self::sort_work_len`] ints) between them: the same `sorted`,
+    /// `chunks` and count, element for element, with no bound on `pairs`
+    /// from a block's shared memory.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sort_blocks<'a>(
+        &self,
+        stream: &Arc<CudaStream>,
+        ids: Span<'_>,
+        pairs: usize,
+        experts: usize,
+        width: usize,
+        sorted: Span<'a>,
+        chunks: Span<'a>,
+        nchunks: Span<'a>,
+        work: Span<'_>,
+    ) -> Result<Chunks<'a>, GqError> {
+        if width == 0 || experts == 0 || 3 * experts * 4 > 64 * 1024 {
+            return Err(GqError::Shape(format!(
+                "sort: {pairs} pairs over {experts} experts at width {width}"
+            )));
+        }
+        let out = Chunks {
+            sorted: sorted.ints("sort: the sorted pairs", pairs)?,
+            chunks: chunks.ints(
+                "sort: the chunks",
+                3 * Self::max_chunks(pairs, experts, width),
+            )?,
+            count: nchunks.ints("sort: the chunk count", 1)?,
+            pairs,
+            experts,
+            width,
+            buffers: std::marker::PhantomData,
+        };
+        let ids = ids.ints("sort: the expert ids", pairs)?;
+        let blocks = pairs.div_ceil(Self::SORT_BLOCK);
+        let hist = work.ints("sort: the scratch", Self::sort_work_len(pairs, experts))?;
+        let estart = work
+            .skip::<i32>(blocks * experts)
+            .ints("sort: the experts' places", experts)?;
+        let (p, e, w, nb) = (pairs as i32, experts as i32, width as i32, blocks as i32);
+        let mut l = Cuda::launch(stream, &self.sort_count);
+        l.arg(&ids).arg(&p).arg(&e).arg(&hist);
+        // SAFETY: four arguments in the kernel's order; block `b` reads its
+        // 256 ids below `pairs` and writes its `experts` counts, row `b` of
+        // `blocks` rows: the extents checked above.
+        unsafe { l.launch(grid(blocks, 1, 1, Self::SORT_BLOCK, 0)) }?;
+        let mut l = Cuda::launch(stream, &self.sort_plan);
+        l.arg(&hist)
+            .arg(&nb)
+            .arg(&e)
+            .arg(&w)
+            .arg(&estart)
+            .arg(&out.chunks)
+            .arg(&out.count);
+        // SAFETY: seven arguments in the kernel's order; one block over the
+        // `blocks` rows of counts, writing them back, a place an expert, at
+        // most `max_chunks` chunks and the count; three ints an expert of
+        // shared memory, checked above.
+        unsafe { l.launch(grid(1, 1, 1, 256, 3 * experts * 4)) }?;
+        let mut l = Cuda::launch(stream, &self.sort_place);
+        l.arg(&ids)
+            .arg(&p)
+            .arg(&e)
+            .arg(&hist)
+            .arg(&estart)
+            .arg(&out.sorted);
+        // SAFETY: six arguments in the kernel's order; block `b` reads its
+        // ids, its row of `hist` and the experts' places, and writes each
+        // of its pairs to a place below `pairs` (the counts sum to it).
+        unsafe { l.launch(grid(blocks, 1, 1, Self::SORT_BLOCK, 0)) }?;
+        Ok(out)
+    }
+
     /// The chunks an earlier [`Self::sort`] of the same `pairs`, `experts`
     /// and `width` left in `sorted`, `chunks` and `nchunks`, to walk them
     /// again: the caller's word that those buffers are that sort's still.
@@ -282,7 +371,8 @@ impl GqKernels {
     }
 
     /// [`Self::experts`] on the wave matrix multiply, over chunks sorted at
-    /// width [`MMA_CHUNK`]: pair `p`'s activations are fp32 row
+    /// width [`MMA_CHUNK`] (a chunk's pairs are contracted sixteen at a
+    /// time against one decoding of its rows): pair `p`'s activations are fp32 row
     /// `p / per_token` of `x`, one every `ldx` floats.
     #[allow(clippy::too_many_arguments)]
     pub fn experts_mma(
@@ -342,8 +432,14 @@ impl GqKernels {
             .arg(&n)
             .arg(&k);
         // SAFETY: thirteen arguments in the kernel's order; as
-        // `Self::experts`, a block 128 rows of one chunk.
-        unsafe { l.launch(grid(up.rows.div_ceil(MMA_ROWS), chunks.most(), 1, 128, 0)) }?;
+        // `Self::experts`, a block 128 rows of one chunk, or 64 of each of
+        // the gate and up stacks.
+        let rows = if gate.is_some() {
+            MMA_ROWS / 2
+        } else {
+            MMA_ROWS
+        };
+        unsafe { l.launch(grid(up.rows.div_ceil(rows), chunks.most(), 1, 128, 0)) }?;
         Ok(())
     }
 

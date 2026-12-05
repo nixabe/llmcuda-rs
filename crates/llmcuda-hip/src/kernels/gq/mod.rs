@@ -51,9 +51,9 @@ pub use moe::Chunks;
 pub const Q8_1_BLOCK: usize = 32;
 /// Bytes of one q8_1 block: a binary16 scale and sum, then 32 int8.
 pub const Q8_1_BYTES: usize = 36;
-/// Pairs a chunk of the wave-matrix expert products: the width
+/// Most pairs a chunk of the wave-matrix expert products: the width
 /// [`GqKernels::sort`] is asked for ahead of [`GqKernels::experts_mma`].
-pub const MMA_CHUNK: usize = 16;
+pub const MMA_CHUNK: usize = 64;
 
 /// Bytes one position's row of a q8_0 attention cache takes, `kv_heads`
 /// heads of `head_dim`: the codes, then a binary16 scale a run of 32
@@ -385,6 +385,9 @@ pub struct GqKernels {
     route: CudaFunction,
     route_256: CudaFunction,
     sort: CudaFunction,
+    sort_count: CudaFunction,
+    sort_plan: CudaFunction,
+    sort_place: CudaFunction,
     combine: CudaFunction,
     qk_prep: CudaFunction,
     attn_part_256: CudaFunction,
@@ -476,6 +479,9 @@ impl GqKernels {
             route: k("gq_moe_route")?,
             route_256: k("gq_moe_route_256")?,
             sort: k("gq_moe_sort")?,
+            sort_count: k("gq_moe_sort_count")?,
+            sort_plan: k("gq_moe_sort_plan")?,
+            sort_place: k("gq_moe_sort_place")?,
             combine: k("gq_moe_combine")?,
             qk_prep: k("gq_qk_prep")?,
             attn_part_256: k("gq_attn_part_256")?,

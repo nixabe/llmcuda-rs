@@ -216,8 +216,9 @@ fn a_routed_mixture_on_the_wave_matrix_matches_the_reference() {
         Hip::upload(&stream, &down_b).unwrap(),
     );
     let width = llmcuda_hip::kernels::gq::MMA_CHUNK;
-    // Some experts with one pair, some with several chunks.
-    for tokens in [3usize, 37, 150] {
+    // Some experts with one pair, some with a chunk part full, some with
+    // several chunks.
+    for tokens in [3usize, 37, 150, 700] {
         let x: Vec<f32> = (0..tokens * hidden).map(|_| rng.uniform()).collect();
         let logits: Vec<f32> = (0..tokens * experts).map(|_| rng.uniform() * 3.0).collect();
         let pairs = tokens * k;
@@ -354,13 +355,13 @@ fn routing_and_the_expert_sort_match_the_reference() {
     let mut rng = Rng(59);
     let k = 8;
     for experts in [256usize, 600] {
-        for tokens in [1usize, 37, 300] {
+        for tokens in [1usize, 37, 300, 1700] {
             let mut logits: Vec<f32> = (0..tokens * experts).map(|_| rng.uniform() * 4.0).collect();
             for i in (1..logits.len()).step_by(4) {
                 logits[i] = logits[i - 1];
             }
             let pairs = tokens * k;
-            for width in [1usize, 8, 16] {
+            for width in [1usize, 8, 16, 64] {
                 let max_chunks = GqKernels::max_chunks(pairs, experts, width);
                 let dl = Hip::upload(&stream, &logits).unwrap();
                 let ids = Hip::alloc_zeros::<i32>(&stream, pairs).unwrap();
@@ -429,8 +430,42 @@ fn routing_and_the_expert_sort_match_the_reference() {
                     Hip::download(&stream, &chunks).unwrap()[..3 * n],
                     want_chunks[..]
                 );
+                // The sort in blocks, into buffers of its own: the same
+                // pairs, chunks and count.
+                let sorted = Hip::alloc_zeros::<i32>(&stream, pairs).unwrap();
+                let chunks = Hip::alloc_zeros::<i32>(&stream, 3 * max_chunks).unwrap();
+                let nchunks = Hip::alloc_zeros::<i32>(&stream, 1).unwrap();
+                let work =
+                    Hip::alloc_zeros::<i32>(&stream, GqKernels::sort_work_len(pairs, experts))
+                        .unwrap();
+                kernels
+                    .sort_blocks(
+                        &stream,
+                        Span::of(&ids, &stream),
+                        pairs,
+                        experts,
+                        width,
+                        Span::of(&sorted, &stream),
+                        Span::of(&chunks, &stream),
+                        Span::of(&nchunks, &stream),
+                        Span::of(&work, &stream),
+                    )
+                    .unwrap();
+                let n = Hip::download(&stream, &nchunks).unwrap()[0] as usize;
+                assert_eq!(
+                    n * 3,
+                    want_chunks.len(),
+                    "chunks at width {width}, in blocks"
+                );
+                assert_eq!(Hip::download(&stream, &sorted).unwrap(), want_sorted);
+                assert_eq!(
+                    Hip::download(&stream, &chunks).unwrap()[..3 * n],
+                    want_chunks[..]
+                );
             }
-            println!("route and sort: {tokens} tokens over {experts} experts, widths 1, 8, 16");
+            println!(
+                "route and sort: {tokens} tokens over {experts} experts, widths to 64, both sorts"
+            );
         }
     }
 }

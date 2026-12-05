@@ -20,14 +20,15 @@
 //   gq_mma_dense_T     dst[m][n] (+)= sum_k x[m][k] w[n][k], a block 64
 //                      tokens by 128 rows, four waves of 64 by 32;
 //   gq_mma_{gate_up,down}_T
-//                      the routed experts over gq_moe_sort's chunks at width
-//                      16: a block one chunk by 128 rows, each wave its 16
-//                      pairs by 32 rows, `silu(gate) * up` or the product,
-//                      stored by pair as gq.h's expert kernels store.
+//                      the routed experts over the sort's chunks at width
+//                      64: a block one chunk by 64 rows of two stacks or
+//                      128 of one, each wave the chunk's pairs sixteen at a
+//                      time, `silu(gate) * up` or the product, stored by
+//                      pair as gq.h's expert kernels store.
 
 #define GQ_MMA_ROWS 128   // weight rows a block
 #define GQ_MMA_TOKENS 64  // tokens a dense block
-#define GQ_MMA_CHUNK 16   // pairs a chunk of the grouped products
+#define GQ_MMA_CHUNK 64   // pairs a chunk of the grouped products, at most
 
 __device__ __forceinline__ float gq_h2f(half h) { return (float)h; }
 
@@ -285,8 +286,18 @@ __device__ __forceinline__ void gq_mma_dense(const uint8_t* __restrict__ w, long
   }
 }
 
-// One chunk of one expert by 128 rows. Pair p's activations are row
-// `p / per_token` of `x`; `dst[p][row]`.
+// One chunk of one expert: up to GQ_MMA_CHUNK pairs, sixteen an operand, by
+// a block's rows. Pair p's activations are row `p / per_token` of `x`;
+// `dst[p][row]`.
+//
+// A wave decodes its weight rows once a step of sixteen `k` and contracts
+// them with each sixteen of the chunk's pairs in turn, so a chunk of 64
+// pairs decodes a row a quarter as often a pair as four chunks of sixteen
+// did, and decoding is most of what the low-bit formats cost here. A
+// chunk's last sixteen may be short and its later sixteens absent: `mt`
+// operands are live. With `GATE_UP` a wave holds 16 rows of each of the
+// two stacks and a block 64 rows; without, 32 rows and 128: eight
+// accumulators either way.
 template <int T, int GATE_UP>
 __device__ __forceinline__ void gq_mma_moe(const uint8_t* __restrict__ vx,
                                            const uint8_t* __restrict__ vx2, long long expert_bytes,
@@ -296,16 +307,20 @@ __device__ __forceinline__ void gq_mma_moe(const uint8_t* __restrict__ vx,
                                            const int* __restrict__ nchunks,
                                            const int* __restrict__ sorted,
                                            float* __restrict__ dst, int N, int K) {
-  constexpr int NT = 2;
+  constexpr int MT = GQ_MMA_CHUNK / 16, NT = GATE_UP ? 1 : 2;
   const int c = blockIdx.y;
   if (c >= nchunks[0]) return;
   const int e = chunks[3 * c], first = chunks[3 * c + 1], n = chunks[3 * c + 2];
+  const int mt = (n + 15) >> 4;
   const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
   const int line = wm_line(lane), half_ = wm_half(lane);
-  const int n0 = blockIdx.x * GQ_MMA_ROWS + wave * 16 * NT;
+  const int n0 = (blockIdx.x * 4 + wave) * 16 * NT;
   if (n0 >= N) return;
-  const int pair = sorted[first + min(line, n - 1)];
-  const float* xr = x + (long long)(pair / per_token) * ldx;
+  const float* xr[MT];
+  for (int i = 0; i < MT; ++i) {
+    const int pair = sorted[first + min(i * 16 + line, n - 1)];
+    xr[i] = x + (long long)(pair / per_token) * ldx;
+  }
   const uint8_t* wr[NT];
   const uint8_t* wr2[NT];
   for (int j = 0; j < NT; ++j) {
@@ -313,27 +328,40 @@ __device__ __forceinline__ void gq_mma_moe(const uint8_t* __restrict__ vx,
     wr[j] = vx + off;
     wr2[j] = GATE_UP ? vx2 + off : vx + off;
   }
-  wm_v8f acc[NT], acc2[NT];
-  for (int j = 0; j < NT; ++j)
-    for (int q = 0; q < 8; ++q) acc[j][q] = acc2[j][q] = 0.0f;
+  wm_v8f acc[MT][NT], acc2[MT][NT];
+  for (int i = 0; i < MT; ++i)
+    for (int j = 0; j < NT; ++j)
+      for (int q = 0; q < 8; ++q) acc[i][j][q] = acc2[i][j][q] = 0.0f;
   for (int k16 = 0; k16 < K; k16 += 16) {
     const int k = k16 + half_ * 8;
-    const wm_v8h a = gq_act8(xr + k);
+    wm_v8h b[NT], b2[NT];
     for (int j = 0; j < NT; ++j) {
-      acc[j] = wm_mma(a, gq_weights8<T>(wr[j], k), acc[j]);
-      if (GATE_UP) acc2[j] = wm_mma(a, gq_weights8<T>(wr2[j], k), acc2[j]);
+      b[j] = gq_weights8<T>(wr[j], k);
+      if (GATE_UP) b2[j] = gq_weights8<T>(wr2[j], k);
+    }
+#pragma unroll
+    for (int i = 0; i < MT; ++i) {
+      if (i >= mt) break;
+      const wm_v8h a = gq_act8(xr[i] + k);
+      for (int j = 0; j < NT; ++j) {
+        acc[i][j] = wm_mma(a, b[j], acc[i][j]);
+        if (GATE_UP) acc2[i][j] = wm_mma(a, b2[j], acc2[i][j]);
+      }
     }
   }
-  // A lane holds eight pairs of one row: pairs half * 8 + q of the chunk.
+  // A lane holds eight pairs of one row: pairs i * 16 + half * 8 + q of
+  // the chunk.
   for (int j = 0; j < NT; ++j) {
     const int row = n0 + j * 16 + line;
     if (row >= N) continue;
-    for (int q = 0; q < 8; ++q) {
-      const int i = half_ * 8 + q;
-      if (i >= n) continue;
-      const int p = sorted[first + i];
-      dst[(long long)p * N + row] = GATE_UP ? gq_silu(acc[j][q]) * acc2[j][q] : acc[j][q];
-    }
+    for (int i = 0; i < mt; ++i)
+      for (int q = 0; q < 8; ++q) {
+        const int at = i * 16 + half_ * 8 + q;
+        if (at >= n) continue;
+        const int p = sorted[first + at];
+        dst[(long long)p * N + row] =
+            GATE_UP ? gq_silu(acc[i][j][q]) * acc2[i][j][q] : acc[i][j][q];
+      }
   }
 }
 

@@ -31,6 +31,11 @@ impl MoeKernels {
             if self.reads_flat_slots(formats) {
                 return Ok(());
             }
+            // The narrow integer community kernels take their table from
+            // their own quantizer, laid in pair order.
+            if self.lays_flat_table(buffers, formats) {
+                return Ok(());
+            }
             return self.build_dispatch(stream, buffers);
         }
         if g.num_experts > 32 * ROUTE_LANE_EXPERTS {

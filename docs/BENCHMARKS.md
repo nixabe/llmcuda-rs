@@ -2084,6 +2084,16 @@ three pairs, **85.1–85.5 → 89.0–89.4** at one over two. `qwen4_forward` on
 the 19-token captures: logits at cosine 1.00000000 of the fp32 reference
 either way, max_abs 1.17e-3 and 8.2e-4 against 1.14e-3 and 8.6e-4.
 
+They walk a dispatch block's slots one after another, each reading its
+expert whole, so a table sorted into an expert's blocks buys them nothing.
+Their quantizer lays it in pair order instead — pair `p` of the top-k is
+block `p`'s one slot — and the count and the scatter that sort it are two
+launches a layer not made. The same arithmetic and the same tokens;
+`bench_qwen4`, 512 positions, `LLMCUDA_KQ_BUCKETED` alternating over six
+pairs of processes, three in each order: **177.9–180.7 → 180.0–180.8
+tok/s** at three sequences, the flat table ahead in five and by 1.0–1.5%
+in those, and 139.4 → 142.0 at two, one pair.
+
 ## Rejected on measurement
 
 Each row gives the decisive measurement and why it lost.

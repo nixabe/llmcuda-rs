@@ -134,7 +134,21 @@ impl MoeKernels {
         });
 
         if let Some(format) = ffn_gemv {
-            self.kq.as_ref().expect("checked above").ffn_gemv(
+            let kq = self.kq.as_ref().expect("checked above");
+            let flat = self.lays_flat_table(buffers, [gate.quant, up.quant, down.quant]);
+            if flat {
+                kq.quantize_flat(
+                    stream,
+                    kq_shape,
+                    hidden_states,
+                    buffers.kq_x.as_mut().expect("the rule checked it"),
+                    &buffers.topk_ids,
+                    &buffers.valid_tokens,
+                    &mut buffers.sorted_token_ids,
+                    &mut buffers.expert_ids,
+                )?;
+            }
+            kq.ffn_gemv(
                 stream,
                 format,
                 kq_shape,
@@ -148,6 +162,7 @@ impl MoeKernels {
                 },
                 &mut buffers.inter,
                 buffers.kq_x.as_mut(),
+                flat,
             )?;
         } else if let Some(format) = kq_ffn {
             let (kq, mma) = (

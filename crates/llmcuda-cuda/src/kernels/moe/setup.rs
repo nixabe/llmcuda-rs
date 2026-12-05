@@ -220,4 +220,28 @@ impl MoeKernels {
             && !community
             && (g.max_tokens <= MOE_NARROW_DECODE_MAX || self.exact_regime)
     }
+
+    /// Whether a batch of this geometry's width, with routed stacks in
+    /// `formats`, runs the narrow integer community kernels on a dispatch
+    /// table their quantizer lays flat
+    /// ([`MoeKqKernels::quantize_flat`]), so that
+    /// [`Self::route_and_dispatch`] builds none. The rule that and the
+    /// expert stage share: both stages on those kernels, and the scratch
+    /// their gate and up quantize into allocated.
+    pub(super) fn lays_flat_table(&self, buffers: &MoeBuffers, formats: [ExpertQuant; 3]) -> bool {
+        let [gate, up, down] = formats;
+        let g = self.geometry;
+        let Some(kq) = &self.kq else {
+            return false;
+        };
+        !self.force_community
+            && g.max_tokens > 1
+            && g.max_tokens < super::super::moe_kq::MIN_TOKENS
+            && gate == up
+            && gate.is_community()
+            && KqFormat::of(gate).is_some_and(|f| kq.lays_flat(f))
+            && KqFormat::of(down).is_some_and(KqFormat::has_down_gemv)
+            && buffers.kq_x.as_ref().is_some_and(|x| x.width() == g.hidden)
+            && g.expert_block_capacity() >= g.max_flat_pairs()
+    }
 }

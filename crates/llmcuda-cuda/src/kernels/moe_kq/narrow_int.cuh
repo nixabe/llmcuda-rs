@@ -333,8 +333,6 @@ __device__ __forceinline__ void kq16_down_impl(
     }
 }
 
-extern "C" {
-
 // Rows of `k` floats as 22-bit integers, a scale a block of 32:
 // `x = d (65536 hi + 256 mid + lo)` with `d` the block's largest magnitude
 // over 2^21 - 1, and `fsum` the block's sum as quantized, which a K-quant's
@@ -342,7 +340,7 @@ extern "C" {
 // padding slot's is left as it was.
 //
 // grid: (rows, k / 256). block: 8 warps, a warp a block of 32.
-__global__ void kq_quant16(
+__device__ __forceinline__ void kq_quant16_rows(
     const float* __restrict__ x, signed char* __restrict__ hi, unsigned char* __restrict__ mid,
     unsigned char* __restrict__ lo, float* __restrict__ d, float* __restrict__ fsum,
     const int* __restrict__ sorted_token_ids, const int* __restrict__ valid_tokens,
@@ -376,6 +374,52 @@ __global__ void kq_quant16(
         fsum[row * (k >> 5) + b] = dd * (float)s;
     }
 }
+
+extern "C" {
+
+__global__ void kq_quant16(
+    const float* __restrict__ x, signed char* __restrict__ hi, unsigned char* __restrict__ mid,
+    unsigned char* __restrict__ lo, float* __restrict__ d, float* __restrict__ fsum,
+    const int* __restrict__ sorted_token_ids, const int* __restrict__ valid_tokens,
+    int top_k, int k, int by_slot
+) {
+    kq_quant16_rows(x, hi, mid, lo, d, fsum, sorted_token_ids, valid_tokens, top_k, k, by_slot);
+}
+
+// `kq_quant16` over the token rows, and the dispatch table laid flat: pair
+// `p` of `topk_ids` is block `p`'s one slot, and its expert the block's.
+//
+// A narrow pass's kernels walk a block's slots one after another, each
+// reading its expert whole, so sorting the pairs into an expert's blocks
+// buys them nothing; laid in pair order the table needs no count, no prefix
+// sum and no launch of its own. Every entry is written, a padding slot and
+// a block past the live pairs as the sorted table marks them: a step may
+// have left the other layout here.
+//
+// The grid's first block lays it. `blocks >= max_tokens * top_k`.
+__global__ void kq_quant16_flat(
+    const float* __restrict__ x, signed char* __restrict__ hi, unsigned char* __restrict__ mid,
+    unsigned char* __restrict__ lo, float* __restrict__ d, float* __restrict__ fsum,
+    const int* __restrict__ topk_ids, const int* __restrict__ valid_tokens,
+    int top_k, int k, int block_size, int blocks,
+    int* __restrict__ sorted_token_ids, int* __restrict__ expert_ids
+) {
+    if (blockIdx.x == 0 && blockIdx.y == 0) {
+        int numel = (*valid_tokens) * top_k;
+        for (int s = threadIdx.x; s < blocks * block_size; s += blockDim.x) {
+            int p = s / block_size;
+            sorted_token_ids[s] = (s == p * block_size && p < numel) ? p : 0x7fffffff;
+        }
+        for (int p = threadIdx.x; p < blocks; p += blockDim.x) {
+            expert_ids[p] = p < numel ? topk_ids[p] : -1;
+        }
+    }
+    kq_quant16_rows(x, hi, mid, lo, d, fsum, nullptr, valid_tokens, top_k, k, 0);
+}
+
+}  // extern "C"
+
+extern "C" {
 
 #define KQ16_FFN(NAME, F) \
     __global__ void NAME( \

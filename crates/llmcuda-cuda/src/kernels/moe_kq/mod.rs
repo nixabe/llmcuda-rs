@@ -248,11 +248,17 @@ pub(crate) struct MoeKqKernels {
     /// activation quantizer and the kernels, `[Q4_K, Q5_K, IQ4_XS]`. Q6_K's
     /// down projection has none.
     quant16: CudaFunction,
+    /// The quantizer that also lays the dispatch table flat.
+    quant16_flat: CudaFunction,
     ffn16: Vec<CudaFunction>,
     down16: Vec<CudaFunction>,
     /// Whether a narrow pass takes them. `LLMCUDA_KQ_FP32` keeps it on the
     /// fp32 kernels, for the comparison.
     integer: bool,
+    /// Whether a narrow integer pass lays its dispatch table flat
+    /// ([`Self::quantize_flat`]). `LLMCUDA_KQ_BUCKETED` keeps the sorted
+    /// table, for the comparison.
+    flat: bool,
 }
 
 /// Warps of a block of the integer narrow kernels, and the output rows a
@@ -290,6 +296,11 @@ impl KqActivations {
             rows,
             k,
         })
+    }
+
+    /// Elements a row.
+    pub(crate) fn width(&self) -> usize {
+        self.k
     }
 
     /// Device bytes held.
@@ -343,6 +354,8 @@ impl MoeKqKernels {
                 .map(|f| Cuda::kernel(&module, &format!("kq16_down_{}", f.name())))
                 .collect::<Result<_, _>>()?,
             integer: std::env::var_os("LLMCUDA_KQ_FP32").is_none(),
+            flat: std::env::var_os("LLMCUDA_KQ_BUCKETED").is_none(),
+            quant16_flat: Cuda::kernel(&module, "kq_quant16_flat")?,
         })
     }
 
@@ -511,9 +524,65 @@ impl MoeKqKernels {
         unsafe { builder.launch(cfg) }
     }
 
+    /// Whether a narrow pass in `format` contracts in integers, and so can
+    /// take its dispatch table from [`Self::quantize_flat`].
+    pub(crate) fn lays_flat(&self, format: KqFormat) -> bool {
+        self.integer && self.flat && format.has_gemv()
+    }
+
+    /// What [`Self::ffn_gemv`]'s integer form needs of a step, in one
+    /// launch: `hidden_states` quantized into `act`, and the dispatch table
+    /// laid in pair order from `topk_ids` — block `p` holding pair `p`
+    /// alone — in place of the sorted one two launches build. The table
+    /// must hold a block a pair.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn quantize_flat(
+        &self,
+        stream: &Arc<CudaStream>,
+        shape: KqShape,
+        hidden_states: &CudaSlice<f32>,
+        act: &mut KqActivations,
+        topk_ids: &CudaSlice<i32>,
+        valid_tokens: &CudaSlice<i32>,
+        sorted_token_ids: &mut CudaSlice<i32>,
+        expert_ids: &mut CudaSlice<i32>,
+    ) -> Result<(), DriverError> {
+        let rows = act.rows.min(hidden_states.len() / act.k);
+        let k = act.k as i32;
+        let blocks = shape.expert_blocks as i32;
+        debug_assert!(rows * shape.top_k as usize <= shape.expert_blocks as usize);
+        let cfg = LaunchDims {
+            grid_dim: (rows as u32, (act.k / 256) as u32, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut builder = Cuda::launch(stream, &self.quant16_flat);
+        builder
+            .arg(hidden_states)
+            .arg(&mut act.hi)
+            .arg(&mut act.mid)
+            .arg(&mut act.lo)
+            .arg(&mut act.d)
+            .arg(&mut act.fsum)
+            .arg(topk_ids)
+            .arg(valid_tokens)
+            .arg(&shape.top_k)
+            .arg(&k)
+            .arg(&shape.block_size)
+            .arg(&blocks)
+            .arg(sorted_token_ids)
+            .arg(expert_ids);
+        // SAFETY: as `quantize16` over the token rows; the first block
+        // writes `expert_blocks` expert ids and `block_size` slots of each,
+        // the two tables' lengths, and reads a pair's id only below
+        // `valid_tokens * top_k`, inside `topk_ids`.
+        unsafe { builder.launch(cfg) }
+    }
+
     /// Gate, up and SwiGLU of a narrow pass: `inter`, a row a
     /// dispatch slot, as the `*_community` kernel writes it. On integer dot
-    /// products where `act` is given, in fp32 otherwise.
+    /// products where `act` is given, in fp32 otherwise. `quantized` says
+    /// [`Self::quantize_flat`] has already filled `act` for this step.
     ///
     /// `format` must be one [`KqFormat::has_gemv`] names.
     #[allow(clippy::too_many_arguments)]
@@ -528,9 +597,12 @@ impl MoeKqKernels {
         dispatch: &KqDispatch<'_>,
         inter: &mut CudaSlice<f32>,
         act: Option<&mut KqActivations>,
+        quantized: bool,
     ) -> Result<(), DriverError> {
         if let Some(act) = act.filter(|a| self.integer && a.k == shape.hidden as usize) {
-            self.quantize16(stream, hidden_states, act, dispatch, shape.top_k, false)?;
+            if !quantized {
+                self.quantize16(stream, hidden_states, act, dispatch, shape.top_k, false)?;
+            }
             let cfg = LaunchDims {
                 grid_dim: (
                     (shape.intermediate as u32).div_ceil(WARPS16 * FFN_RPW16),

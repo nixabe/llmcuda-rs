@@ -1,0 +1,242 @@
+//! The dense products, quantized and float, and SwiGLU.
+
+use super::*;
+
+#[test]
+fn the_source_compiles_for_every_format() {
+    let src = llmcuda_hip::kernels::gq::source(&FORMATS.map(format), &FORMATS.map(format));
+    match llmcuda_hip::comgr::compile("gfx1201", &src, "gq every format") {
+        Ok(image) => assert!(!image.is_empty()),
+        Err(e) if e.contains("comgr is not available") => {
+            println!("SKIPPED: {e}");
+        }
+        Err(e) => panic!("{e}"),
+    }
+}
+
+#[test]
+fn dense_products_match_the_reference_in_every_format() {
+    if !llmcuda_hip::device::driver_available() {
+        println!("SKIPPED: no HIP runtime present");
+        return;
+    }
+    let ctx = Hip::open(0).expect("device 0");
+    let stream = Hip::default_stream(&ctx);
+    let kernels = GqKernels::new(&ctx, &FORMATS.map(format), &[]).expect("compiles");
+    let mut rng = Rng(7);
+    // Rows of one superblock and of four take the single-column product's
+    // short-row kernel (a group of lanes a row) for the formats whose
+    // product is otherwise eight waves a row; rows of 8,192 take that one.
+    let shapes: [(usize, usize, &[usize]); 3] = [
+        (96, 1024, &[1, 3, 8, 11]),
+        (97, 256, &[1]),
+        (40, 8192, &[1]),
+    ];
+    for ty in FORMATS {
+        for &(rows, cols, widths) in &shapes {
+            if !(cols as u64).is_multiple_of(ty.block_size()) {
+                continue;
+            }
+            let bytes = random_blocks(ty, rows, cols, &mut rng);
+            let w = llmcuda_kernels::quant::dequantize_tensor(ty, &bytes).expect("decodes");
+            let dw = Hip::upload(&stream, &bytes).expect("upload");
+            for &ncols in widths {
+                let x: Vec<f32> = (0..ncols * cols).map(|_| rng.uniform()).collect();
+                let dx = Hip::upload(&stream, &x).expect("upload");
+                let dy = Hip::alloc_zeros::<u8>(&stream, ncols * cols / 32 * Q8_1_BYTES)
+                    .expect("allocate");
+                let dout = Hip::alloc_zeros::<f32>(&stream, ncols * rows).expect("allocate");
+                let m = Matrix {
+                    at: Span::of(&dw, &stream),
+                    ty: format(ty),
+                    rows,
+                    cols,
+                };
+                kernels
+                    .quantize(
+                        &stream,
+                        Span::of(&dx, &stream),
+                        cols,
+                        cols,
+                        ncols,
+                        Span::of(&dy, &stream),
+                    )
+                    .expect("quantize");
+                kernels
+                    .matmul_q8(
+                        &stream,
+                        &m,
+                        Span::of(&dy, &stream),
+                        ncols,
+                        Span::of(&dout, &stream),
+                        rows,
+                        false,
+                    )
+                    .expect("product");
+                let got = Hip::download(&stream, &dout).expect("download");
+                let want = reference(&w, &x, rows, cols, ncols);
+                compare(
+                    &format!("{} {rows}x{cols} x {ncols}", ty.name()),
+                    &got,
+                    &want,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn float_products_match_the_reference() {
+    if !llmcuda_hip::device::driver_available() {
+        println!("SKIPPED: no HIP runtime present");
+        return;
+    }
+    let ctx = Hip::open(0).expect("device 0");
+    let stream = Hip::default_stream(&ctx);
+    let kernels = GqKernels::new(&ctx, &[], &[]).expect("compiles");
+    let mut rng = Rng(11);
+    // 300 values: whole sixteen bytes in f32 only, so one column takes the
+    // block-a-row product for f32 and the wave-a-row one otherwise; 2,048
+    // takes the former in all three, at one row (qwen4exp's shared-expert
+    // gate) and at 256 (its router).
+    for (rows, cols) in [(70usize, 300usize), (1, 2048), (256, 2048)] {
+        for ty in [GgmlType::F32, GgmlType::F16, GgmlType::Bf16] {
+            let wf: Vec<f32> = (0..rows * cols).map(|_| rng.uniform()).collect();
+            let bytes: Vec<u8> = match ty {
+                GgmlType::F32 => wf.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                GgmlType::F16 => wf
+                    .iter()
+                    .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
+                    .collect(),
+                _ => wf
+                    .iter()
+                    .flat_map(|&v| half::bf16::from_f32(v).to_le_bytes())
+                    .collect(),
+            };
+            let w = llmcuda_kernels::quant::dequantize_tensor(ty, &bytes).expect("decodes");
+            let dw = Hip::upload(&stream, &bytes).expect("upload");
+            for ncols in [1usize, 9] {
+                let x: Vec<f32> = (0..ncols * cols).map(|_| rng.uniform()).collect();
+                let dx = Hip::upload(&stream, &x).expect("upload");
+                let dout = Hip::alloc_zeros::<f32>(&stream, ncols * rows).expect("allocate");
+                let m = Matrix {
+                    at: Span::of(&dw, &stream),
+                    ty: format(ty),
+                    rows,
+                    cols,
+                };
+                kernels
+                    .matmul_float(
+                        &stream,
+                        &m,
+                        Span::of(&dx, &stream),
+                        cols,
+                        ncols,
+                        Span::of(&dout, &stream),
+                        rows,
+                        false,
+                    )
+                    .expect("product");
+                let got = Hip::download(&stream, &dout).expect("download");
+                let want = reference(&w, &x, rows, cols, ncols);
+                compare(&format!("{} x {ncols}", ty.name()), &got, &want);
+            }
+        }
+    }
+}
+
+#[test]
+fn swiglu_matches_the_reference_in_place() {
+    use llmcuda_kernels::norm::silu;
+    if !llmcuda_hip::device::driver_available() {
+        println!("SKIPPED: no HIP runtime present");
+        return;
+    }
+    let ctx = Hip::open(0).expect("device 0");
+    let stream = Hip::default_stream(&ctx);
+    let kernels = GqKernels::new(&ctx, &[], &[]).expect("compiles");
+    let mut rng = Rng(23);
+    // Not a multiple of the block, and written over its gate input, as the
+    // shared expert does.
+    let n = 3 * 512 + 77;
+    let gate: Vec<f32> = (0..n).map(|_| 6.0 * rng.uniform()).collect();
+    let up: Vec<f32> = (0..n).map(|_| rng.uniform()).collect();
+    let dg = Hip::upload(&stream, &gate).unwrap();
+    let du = Hip::upload(&stream, &up).unwrap();
+    kernels
+        .swiglu(
+            &stream,
+            Span::of(&dg, &stream),
+            Span::of(&du, &stream),
+            Span::of(&dg, &stream),
+            n,
+        )
+        .unwrap();
+    let got = Hip::download(&stream, &dg).unwrap();
+    let want: Vec<f32> = gate.iter().zip(&up).map(|(g, u)| silu(*g) * u).collect();
+    compare("swiglu", &got, &want);
+}
+
+#[test]
+fn wave_matrix_products_match_the_reference_in_every_format() {
+    if !llmcuda_hip::device::driver_available() {
+        println!("SKIPPED: no HIP runtime present");
+        return;
+    }
+    let ctx = Hip::open(0).expect("device 0");
+    let stream = Hip::default_stream(&ctx);
+    let formats: Vec<GgmlType> = FORMATS
+        .into_iter()
+        .filter(|&ty| format(ty).has_mma())
+        .collect();
+    let all: Vec<Format> = formats.iter().map(|&ty| format(ty)).collect();
+    let kernels = GqKernels::new(&ctx, &all, &[]).expect("compiles");
+    let mut rng = Rng(29);
+    // Neither a whole number of row blocks (128) nor of token blocks (64).
+    let (rows, cols) = (200, 512);
+    for ty in formats {
+        let bytes = random_blocks(ty, rows, cols, &mut rng);
+        let w = llmcuda_kernels::quant::dequantize_tensor(ty, &bytes).expect("decodes");
+        let dw = Hip::upload(&stream, &bytes).expect("upload");
+        let m = Matrix {
+            at: Span::of(&dw, &stream),
+            ty: format(ty),
+            rows,
+            cols,
+        };
+        assert!(kernels.has_mma(&m));
+        for ncols in [9usize, 70] {
+            let x: Vec<f32> = (0..ncols * cols).map(|_| rng.uniform()).collect();
+            let dx = Hip::upload(&stream, &x).expect("upload");
+            // Accumulated into what is there, a column every rows + 3.
+            let ldd = rows + 3;
+            let prior: Vec<f32> = (0..ncols * ldd).map(|_| rng.uniform()).collect();
+            let dout = Hip::upload(&stream, &prior).expect("upload");
+            kernels
+                .matmul_mma(
+                    &stream,
+                    &m,
+                    Span::of(&dx, &stream),
+                    cols,
+                    ncols,
+                    Span::of(&dout, &stream),
+                    ldd,
+                    true,
+                )
+                .expect("product");
+            let got = Hip::download(&stream, &dout).expect("download");
+            let product = reference(&w, &x, rows, cols, ncols);
+            let mut want = prior.clone();
+            for c in 0..ncols {
+                for r in 0..rows {
+                    want[c * ldd + r] += product[c * rows + r];
+                }
+            }
+            compare(
+                &format!("{} x {ncols} (wave matrix)", ty.name()),
+                &got,
+                &want,
+            );
+        }
+    }
+}

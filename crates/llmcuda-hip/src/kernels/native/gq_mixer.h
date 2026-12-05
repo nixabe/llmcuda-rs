@@ -9,7 +9,7 @@
 // step runs 81 mixers. The two kernels here do the work of five launches
 // of every layer in two, with the arithmetic of the kernels they stand in
 // for, operation for operation, so the results are theirs bit for bit:
-// `gq_differential.rs` holds them to that.
+// `tests/gq_differential` holds them to that.
 
 // One (position, stream) row of the residual into its mixer's input.
 //

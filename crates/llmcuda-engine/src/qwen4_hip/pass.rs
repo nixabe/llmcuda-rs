@@ -10,7 +10,7 @@ use llmcuda_model::config::LayerKind;
 
 use super::{
     MAX_GROUP, MMA_MIN_EXPERT_POSITIONS, Profile, Qwen4Error, Qwen4Model, Qwen4Pass, Qwen4State,
-    Run, Scratch, Waypoint, addr, err,
+    Run, Scratch, Waypoint, err,
 };
 
 impl Qwen4Pass {
@@ -260,8 +260,8 @@ impl Qwen4Pass {
             s,
             t,
             pos: state.position,
-            d_pos: addr(&state.d_position, stream),
-            profile,
+            pass: 0,
+            profile: profile.map(|p| &*p),
             on,
         };
         run.mark("start")?;

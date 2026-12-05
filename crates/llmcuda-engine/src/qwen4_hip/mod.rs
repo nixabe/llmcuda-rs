@@ -46,11 +46,11 @@ use std::cell::RefCell;
 use std::sync::Arc;
 
 use cudarc::driver::{CudaSlice, CudaStream};
-use llmcuda_backend::{Backend, DeviceAddress};
+use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::gdn::{GdnKernels, GdnScratch};
 use llmcuda_cuda::kernels::gdn_chunked::{GdnChunkedKernels, GdnChunkedScratch};
-use llmcuda_cuda::kernels::gq::{Format, GqKernels, Matrix};
+use llmcuda_cuda::kernels::gq::{Format, GqKernels, Matrix, Span};
 use llmcuda_cuda::kernels::qwen4::{EngramShape, Indexer, Qwen4Kernels, Streams};
 use llmcuda_gguf::{GgmlType, GgufFile};
 use llmcuda_kernels::quant;
@@ -106,9 +106,9 @@ struct Mat {
 }
 
 impl Mat {
-    fn matrix(&self, stream: &Arc<CudaStream>) -> Matrix {
+    fn matrix(&self, stream: &Arc<CudaStream>) -> Matrix<'_> {
         Matrix {
-            at: Cuda::address(&self.bytes, stream),
+            at: Span::of(&self.bytes, stream),
             ty: Format(self.ty as u32),
             rows: self.rows,
             cols: self.cols,
@@ -417,10 +417,6 @@ struct Scratch {
     engram_conv: CudaSlice<f32>,
 }
 
-fn addr<T: llmcuda_backend::Element>(b: &CudaSlice<T>, stream: &Arc<CudaStream>) -> DeviceAddress {
-    Cuda::address(b, stream)
-}
-
 /// Names a pass's intermediate tensors as the reference's tap does
 /// (`llmcuda_kernels::qwen4`): the name, the layer (`usize::MAX` outside
 /// the layers) and the buffer, whose first positions-times-width values
@@ -448,16 +444,16 @@ const MMA_MIN_EXPERT_POSITIONS: usize = 32;
 
 /// A product's input: fp32 columns, and the q8_1 copy the vector dots read,
 /// made by the first product that needs it.
-struct Input {
-    x: DeviceAddress,
+struct Input<'a> {
+    x: Span<'a>,
     ldx: usize,
     cols: usize,
-    q8: DeviceAddress,
+    q8: Span<'a>,
     quantized: std::cell::Cell<bool>,
 }
 
-impl Input {
-    fn new(x: DeviceAddress, ldx: usize, cols: usize, q8: DeviceAddress) -> Self {
+impl<'a> Input<'a> {
+    fn new(x: Span<'a>, ldx: usize, cols: usize, q8: Span<'a>) -> Self {
         Self {
             x,
             ldx,
@@ -475,10 +471,10 @@ struct Run<'a> {
     k: &'a Kernels,
     s: &'a mut Scratch,
     t: usize,
-    /// The position of the pass at hand, and its `[position, position]`
-    /// on the device.
+    /// The position of the pass at hand, and which of its group's passes
+    /// it is: where its position is in the state's `d_position`.
     pos: usize,
-    d_pos: DeviceAddress,
-    profile: Option<&'a mut Profile>,
+    pass: usize,
+    profile: Option<&'a Profile>,
     on: Waypoint<'a>,
 }

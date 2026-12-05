@@ -2,27 +2,31 @@
 //! the layers, and the stream mixers around each block.
 
 use cudarc::driver::CudaSlice;
-use llmcuda_backend::{Backend, DeviceAddress};
+use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
+use llmcuda_cuda::kernels::gq::Span;
 use llmcuda_cuda::kernels::qwen4::Streams;
 use llmcuda_model::weights::Role;
 
 use super::{
     Input, MMA_MIN_COLUMNS, MMA_MIN_ROWS, Mat, Mixer, MixerWeights, NO_LAYER, Qwen4Error,
-    Qwen4Model, Qwen4State, Run, Scratch, addr, err,
+    Qwen4Model, Qwen4State, Run, Scratch, err,
 };
 
 impl Run<'_> {
     /// The end of a stage, when profiling.
-    pub(super) fn mark(&mut self, label: &'static str) -> Result<(), Qwen4Error> {
-        match self.profile.as_deref_mut() {
+    pub(super) fn mark(&self, label: &'static str) -> Result<(), Qwen4Error> {
+        match self.profile {
             Some(p) => p.mark(self.stream, label),
             None => Ok(()),
         }
     }
 
-    pub(super) fn a<T: llmcuda_backend::Element>(&self, b: &CudaSlice<T>) -> DeviceAddress {
-        addr(b, self.stream)
+    /// All of `b`, for a launch: borrowed from the buffer, not from the
+    /// run, so that a launch can read one of the scratch's buffers while a
+    /// shared kernel is handed another to write.
+    pub(super) fn a<'b, T: llmcuda_backend::Element>(&self, b: &'b CudaSlice<T>) -> Span<'b> {
+        Span::of(b, self.stream)
     }
 
     /// `dst[c] = w x[c]` for `ncols` columns of `x` (a column every `ldx`
@@ -32,11 +36,11 @@ impl Run<'_> {
     pub(super) fn project(
         &self,
         w: &Mat,
-        x: DeviceAddress,
+        x: Span<'_>,
         ldx: usize,
         ncols: usize,
-        q8: DeviceAddress,
-        dst: DeviceAddress,
+        q8: Span<'_>,
+        dst: Span<'_>,
     ) -> Result<(), Qwen4Error> {
         let input = Input::new(x, ldx, w.cols, q8);
         self.product(w, &input, ncols, dst)
@@ -51,49 +55,44 @@ impl Run<'_> {
     pub(super) fn product(
         &self,
         w: &Mat,
-        input: &Input,
+        input: &Input<'_>,
         ncols: usize,
-        dst: DeviceAddress,
+        dst: Span<'_>,
     ) -> Result<(), Qwen4Error> {
         let m = w.matrix(self.stream);
         let gq = &self.k.gq;
-        // SAFETY: every buffer is scratch sized for the widest pass and
-        // every column count is this pass's, at most that; `w` is a whole
-        // tensor of the file, its shape the loader's.
-        unsafe {
-            if w.is_float() {
-                gq.matmul_float(
-                    self.stream,
-                    &m,
-                    input.x,
-                    input.ldx,
-                    ncols,
-                    dst,
-                    w.rows,
-                    false,
-                )
-                .map_err(err)
-            } else if ncols >= MMA_MIN_COLUMNS && w.rows >= MMA_MIN_ROWS && gq.has_mma(&m) {
-                gq.matmul_mma(
-                    self.stream,
-                    &m,
-                    input.x,
-                    input.ldx,
-                    ncols,
-                    dst,
-                    w.rows,
-                    false,
-                )
-                .map_err(err)
-            } else {
-                if !input.quantized.get() {
-                    gq.quantize(self.stream, input.x, input.ldx, input.cols, ncols, input.q8)
-                        .map_err(err)?;
-                    input.quantized.set(true);
-                }
-                gq.matmul_q8(self.stream, &m, input.q8, ncols, dst, w.rows, false)
-                    .map_err(err)
+        if w.is_float() {
+            gq.matmul_float(
+                self.stream,
+                &m,
+                input.x,
+                input.ldx,
+                ncols,
+                dst,
+                w.rows,
+                false,
+            )
+            .map_err(err)
+        } else if ncols >= MMA_MIN_COLUMNS && w.rows >= MMA_MIN_ROWS && gq.has_mma(&m) {
+            gq.matmul_mma(
+                self.stream,
+                &m,
+                input.x,
+                input.ldx,
+                ncols,
+                dst,
+                w.rows,
+                false,
+            )
+            .map_err(err)
+        } else {
+            if !input.quantized.get() {
+                gq.quantize(self.stream, input.x, input.ldx, input.cols, ncols, input.q8)
+                    .map_err(err)?;
+                input.quantized.set(true);
             }
+            gq.matmul_q8(self.stream, &m, input.q8, ncols, dst, w.rows, false)
+                .map_err(err)
         }
     }
 
@@ -126,7 +125,6 @@ impl Run<'_> {
             0,
         )
         .map_err(err)?;
-        let d_position = addr(&state.d_position, self.stream);
         // Pass `g`'s residual in place, before its turn and again after.
         let swap = |s: &mut Scratch, g: usize| {
             if g > 0 {
@@ -164,7 +162,7 @@ impl Run<'_> {
             let l = layer as usize;
             for g in 0..group {
                 self.pos = base + g * t;
-                self.d_pos = d_position.element::<i32>(2 * g);
+                self.pass = g;
                 if g > 0 && m.engram.as_ref().is_some_and(|e| e.config.layer == layer) {
                     state.recent.clear();
                     state.recent.extend_from_slice(&tokens[g * t - keep..g * t]);
@@ -287,9 +285,9 @@ impl Run<'_> {
         self.mark("mixers")?;
         self.mix(&m.head_mixer)?;
         (self.on)("result_norm", NO_LAYER, &self.s.mixed);
-        let last = self.a(&self.s.mixed).element::<f32>((t - 1) * n);
+        let last = self.a(&self.s.mixed).skip::<f32>((t - 1) * n);
         let q8 = self.a(&self.s.qa);
-        self.project(&m.lm_head, last, n, 1, q8, addr(logits, self.stream))?;
+        self.project(&m.lm_head, last, n, 1, q8, self.a(logits))?;
         self.mark("head")
     }
 

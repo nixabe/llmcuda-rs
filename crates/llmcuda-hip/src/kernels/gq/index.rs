@@ -3,9 +3,9 @@
 
 use std::sync::Arc;
 
-use llmcuda_backend::{Backend, DeviceAddress, KernelLaunch, PushArg};
+use llmcuda_backend::{Backend, KernelLaunch, PushArg};
 
-use super::{GqError, GqKernels, grid};
+use super::{GqError, GqKernels, Span, grid};
 use crate::dev::{Cuda, CudaStream};
 use crate::kernels::qwen4::Indexer;
 
@@ -13,24 +13,24 @@ impl GqKernels {
     /// Normalize and rotate a pass's indexer queries in place, as
     /// [`Qwen4Kernels::index_query`](crate::kernels::qwen4::Qwen4Kernels::index_query)
     /// does, a thread an element: `q` is `[positions][heads][ix.dim]`, row `r`
-    /// at position `first_position[0] + r`.
-    ///
-    /// # Safety
-    /// `q` covers `positions * ix.heads * ix.dim` floats, `weight` `ix.dim`,
-    /// `first_position` one `i32`.
-    pub unsafe fn index_query(
+    /// at position `first_position[0] + r`. `weight` is the norm, `ix.dim`
+    /// wide.
+    pub fn index_query(
         &self,
         stream: &Arc<CudaStream>,
         ix: &Indexer,
-        q: DeviceAddress,
-        weight: DeviceAddress,
-        first_position: DeviceAddress,
+        q: Span<'_>,
+        weight: Span<'_>,
+        first_position: Span<'_>,
         positions: usize,
     ) -> Result<(), GqError> {
         check_indexer(ix)?;
         if positions == 0 {
             return Ok(());
         }
+        let q = q.floats("the indexer's queries", positions * ix.heads * ix.dim)?;
+        let weight = weight.floats("the indexer's query norm", ix.dim)?;
+        let first_position = first_position.ints("the pass's first position", 1)?;
         let (d, rotated) = (ix.dim as i32, ix.rope_dim as i32);
         let mut l = Cuda::launch(stream, &self.index_query);
         l.arg(&q)
@@ -40,7 +40,9 @@ impl GqKernels {
             .arg(&ix.eps)
             .arg(&rotated)
             .arg(&ix.theta);
-        // SAFETY: seven arguments in the kernel's order; a block a row.
+        // SAFETY: seven arguments in the kernel's order; a block a
+        // (position, head) below `positions`, a thread an element of the
+        // head: the extents checked above.
         unsafe { l.launch(grid(positions, ix.heads, 1, ix.dim, 0)) }?;
         Ok(())
     }
@@ -49,28 +51,32 @@ impl GqKernels {
     /// [`Qwen4Kernels::index_pool`](crate::kernels::qwen4::Qwen4Kernels::index_pool)
     /// does, a thread an element: `raw` is the pass's `[positions][ix.dim]`
     /// from `first_position[0]` on, `pooled` receives the key of every block
-    /// the pass completes, `partial` carries the open block's sum.
-    ///
-    /// # Safety
-    /// `raw` covers `positions * ix.dim` floats, `partial` and `weight`
-    /// `ix.dim`, `pooled` every block the pass completes, `first_position`
-    /// one `i32`.
+    /// the pass completes, `partial` (`ix.dim` wide, as the norm `weight`
+    /// is) carries the open block's sum. `host_position` is the position
+    /// `first_position` holds, and bounds the blocks written.
     #[allow(clippy::too_many_arguments)]
-    pub unsafe fn index_pool(
+    pub fn index_pool(
         &self,
         stream: &Arc<CudaStream>,
         ix: &Indexer,
-        raw: DeviceAddress,
-        partial: DeviceAddress,
-        pooled: DeviceAddress,
-        weight: DeviceAddress,
-        first_position: DeviceAddress,
+        raw: Span<'_>,
+        partial: Span<'_>,
+        pooled: Span<'_>,
+        weight: Span<'_>,
+        first_position: Span<'_>,
+        host_position: usize,
         positions: usize,
     ) -> Result<(), GqError> {
         check_indexer(ix)?;
         if positions == 0 {
             return Ok(());
         }
+        let complete = (host_position + positions) / ix.block;
+        let raw = raw.floats("the indexer's raw keys", positions * ix.dim)?;
+        let partial = partial.floats("the indexer's open block", ix.dim)?;
+        let pooled = pooled.floats("the indexer's block keys", complete * ix.dim)?;
+        let weight = weight.floats("the indexer's key norm", ix.dim)?;
+        let first_position = first_position.ints("the pass's first position", 1)?;
         let (t, d, block, rotated) = (
             positions as i32,
             ix.dim as i32,
@@ -89,7 +95,9 @@ impl GqKernels {
             .arg(&ix.eps)
             .arg(&rotated)
             .arg(&ix.theta);
-        // SAFETY: eleven arguments in the kernel's order; one block.
+        // SAFETY: eleven arguments in the kernel's order; one block, a
+        // thread an element of a key, writing the keys of the blocks the
+        // pass completes: the extents checked above.
         unsafe { l.launch(grid(1, 1, 1, ix.dim, 0)) }?;
         Ok(())
     }
@@ -123,27 +131,26 @@ impl GqKernels {
     /// a slice of the blocks each ([`Self::index_lists`] of them), and the
     /// selection is made from the shortlists: the same blocks.
     ///
-    /// # Safety
-    /// `queries` covers `positions * ix.heads * ix.dim` floats, `pooled`
-    /// every block the pass's last query sees, `scores` `positions` rows of
-    /// `stride` (at least those blocks), `out` `positions * ix.keep` `i32`s,
-    /// `first_position` one `i32`, the same position as `host_position`,
-    /// which sizes the scoring launch. `lists`, if given, is scratch of
-    /// [`Self::index_lists_len`] `i32`s.
+    /// `queries` are as [`Self::index_query`] leaves them and `pooled` as
+    /// [`Self::index_pool`] does, holding every block the pass's last query
+    /// sees; `scores` is scratch of `positions` rows of `stride` (at least
+    /// those blocks) and `lists`, if given, of [`Self::index_lists_len`]
+    /// `i32`s. `host_position` is the position `first_position` holds: it
+    /// sizes the scoring launch and bounds what is read.
     #[allow(clippy::too_many_arguments)]
-    pub unsafe fn index_select(
+    pub fn index_select(
         &self,
         stream: &Arc<CudaStream>,
         ix: &Indexer,
-        queries: DeviceAddress,
-        pooled: DeviceAddress,
-        scores: DeviceAddress,
-        out: DeviceAddress,
-        first_position: DeviceAddress,
+        queries: Span<'_>,
+        pooled: Span<'_>,
+        scores: Span<'_>,
+        out: Span<'_>,
+        first_position: Span<'_>,
         host_position: usize,
         positions: usize,
         stride: usize,
-        lists: Option<DeviceAddress>,
+        lists: Option<Span<'_>>,
     ) -> Result<(), GqError> {
         check_indexer(ix)?;
         if ix.dim > INDEX_MAX_DIM {
@@ -164,7 +171,15 @@ impl GqKernels {
             )));
         }
         let slices = Self::index_lists(ix, blocks);
-        let lists = lists.filter(|_| positions <= INDEX_LISTED_ROWS && slices > 1);
+        let queries = queries.floats("the indexer's queries", positions * ix.heads * ix.dim)?;
+        let pooled = pooled.floats("the indexer's block keys", blocks * ix.dim)?;
+        let scores = scores.floats("the indexer's scores", positions * stride)?;
+        let out = out.ints("the chosen blocks", positions * ix.keep)?;
+        let first_position = first_position.ints("the pass's first position", 1)?;
+        let lists = match lists.filter(|_| positions <= INDEX_LISTED_ROWS && slices > 1) {
+            Some(l) => Some(l.ints("the indexer's shortlists", positions * slices * ix.keep)?),
+            None => None,
+        };
         let blocks = blocks.max(1);
         let (heads, d, block, keep, stride) = (
             ix.heads as i32,
@@ -187,7 +202,8 @@ impl GqKernels {
                 .arg(&stride)
                 .arg(&rows);
             // SAFETY: ten arguments in the kernel's order; a tile of 32
-            // queries by 64 blocks a workgroup.
+            // queries by 64 blocks a workgroup, over the rows below `rows`
+            // and the blocks each sees: the extents checked above.
             unsafe {
                 l.launch(grid(
                     blocks.div_ceil(INDEX_TILE_BLOCKS),
@@ -208,7 +224,8 @@ impl GqKernels {
                 .arg(&block)
                 .arg(&keep)
                 .arg(&stride);
-            // SAFETY: nine arguments in the kernel's order; a wave a block.
+            // SAFETY: nine arguments in the kernel's order; a wave a block
+            // a query sees: the extents checked above.
             unsafe { l.launch(grid(blocks.div_ceil(8), positions, 1, 256, 0)) }?;
         }
         let slices32 = slices as i32;
@@ -222,7 +239,7 @@ impl GqKernels {
                 .arg(&stride);
             // SAFETY: six arguments in the kernel's order; a workgroup a
             // slice and query, each row's lists `slices * keep` of the
-            // scratch.
+            // scratch, checked above.
             unsafe { l.launch(grid(slices, positions, 1, INDEX_PICK_THREADS, 0)) }?;
         }
         let mut l = match &lists {
@@ -246,8 +263,9 @@ impl GqKernels {
             l.arg(&slices32);
         }
         // SAFETY: the kernel's arguments in its order, six or over the
-        // lists eight; a block a query, of 32 waves: its passes over the
-        // scores are what a selection waits on.
+        // lists eight; a block a query, of 32 waves (its passes over the
+        // scores are what a selection waits on), writing the query's
+        // `keep` blocks: the extents checked above.
         unsafe { l.launch(grid(positions, 1, 1, INDEX_PICK_THREADS, 0)) }?;
         Ok(())
     }

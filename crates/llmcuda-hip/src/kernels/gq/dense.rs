@@ -3,11 +3,11 @@
 
 use std::sync::Arc;
 
-use llmcuda_backend::{Backend, DeviceAddress, KernelLaunch, PushArg};
+use llmcuda_backend::{Backend, KernelLaunch, PushArg};
 
 use super::{
-    FLOAT_ROWS_PER_BLOCK, GqError, GqKernels, MMA_ROWS, MMA_TOKENS, Matrix, Q8_1_BLOCK,
-    block_lanes, dense_waves, grid,
+    FLOAT_ROWS_PER_BLOCK, GqError, GqKernels, MMA_ROWS, MMA_TOKENS, Matrix, Q8_1_BLOCK, Q8_1_BYTES,
+    Span, block_lanes, dense_waves, grid, strided,
 };
 use crate::dev::{Cuda, CudaStream};
 
@@ -18,19 +18,16 @@ impl GqKernels {
     }
 
     /// Quantize `ncols` columns of `k` fp32 values, a column every `ldx`
-    /// values from `x`, into q8_1 at `y`, a column every `k / 32` blocks.
-    ///
-    /// # Safety
-    /// `x` covers `(ncols - 1) * ldx + k` floats and `y` `ncols * k / 32`
-    /// blocks of [`Q8_1_BYTES`].
-    pub unsafe fn quantize(
+    /// values from `x`, into q8_1 at `y`, a column every `k / 32` blocks
+    /// of [`Q8_1_BYTES`].
+    pub fn quantize(
         &self,
         stream: &Arc<CudaStream>,
-        x: DeviceAddress,
+        x: Span<'_>,
         ldx: usize,
         k: usize,
         ncols: usize,
-        y: DeviceAddress,
+        y: Span<'_>,
     ) -> Result<(), GqError> {
         if !k.is_multiple_of(Q8_1_BLOCK) {
             return Err(GqError::Shape(format!(
@@ -41,11 +38,14 @@ impl GqKernels {
             return Ok(());
         }
         let blocks = ncols * k / Q8_1_BLOCK;
+        let x = x.floats("quantize: the activations", strided(ncols, ldx, k))?;
+        let y = y.hold::<u8>("quantize: the q8_1 blocks", blocks * Q8_1_BYTES)?;
         let (k32, ldx64, nc) = (k as i32, ldx as i64, ncols as i32);
         let mut l = Cuda::launch(stream, &self.quantize);
         l.arg(&x).arg(&y).arg(&k32).arg(&ldx64).arg(&nc);
-        // SAFETY: five arguments in the kernel's order; extents are the
-        // caller's.
+        // SAFETY: five arguments in the kernel's order. A wave reads the 32
+        // floats of its block of a column and writes that block, within
+        // the extents checked above.
         unsafe { l.launch(grid(blocks.div_ceil(8), 1, 1, 256, 0)) }?;
         Ok(())
     }
@@ -54,18 +54,14 @@ impl GqKernels {
     /// quantized `w`, with `y` the columns' q8_1 (from [`Self::quantize`],
     /// a column every `w.cols / 32` blocks). `dst` holds a column every
     /// `dst_stride` floats. `add` accumulates.
-    ///
-    /// # Safety
-    /// `w` covers its rows, `y` `ncols` columns, `dst` `(ncols - 1) *
-    /// dst_stride + w.rows` floats.
     #[allow(clippy::too_many_arguments)]
-    pub unsafe fn matmul_q8(
+    pub fn matmul_q8(
         &self,
         stream: &Arc<CudaStream>,
-        w: &Matrix,
-        y: DeviceAddress,
+        w: &Matrix<'_>,
+        y: Span<'_>,
         ncols: usize,
-        dst: DeviceAddress,
+        dst: Span<'_>,
         dst_stride: usize,
         add: bool,
     ) -> Result<(), GqError> {
@@ -84,6 +80,12 @@ impl GqKernels {
         if ncols == 0 || w.rows == 0 {
             return Ok(());
         }
+        let at = w.whole()?;
+        let y = y.hold::<u8>(
+            "the q8_1 activations",
+            ncols * (w.cols / Q8_1_BLOCK) * Q8_1_BYTES,
+        )?;
+        let dst = dst.floats("a product's output", strided(ncols, dst_stride, w.rows))?;
         let nc = if ncols == 1 { 1 } else { 8 };
         // One column against rows too short for a block of waves: a group of
         // lanes a row, several rows a block.
@@ -99,15 +101,16 @@ impl GqKernels {
                     i32::from(add),
                 );
                 let mut l = Cuda::launch(stream, f);
-                l.arg(&w.at)
+                l.arg(&at)
                     .arg(&row_bytes)
                     .arg(&y)
                     .arg(&dst)
                     .arg(&nrows)
                     .arg(&kblocks)
                     .arg(&add32);
-                // SAFETY: seven arguments in the kernel's order; extents are
-                // the caller's.
+                // SAFETY: seven arguments in the kernel's order. A group of
+                // lanes reads one row below `nrows` and the one column, and
+                // writes that row's output: the extents checked above.
                 unsafe { l.launch(grid(w.rows.div_ceil(256 / g), 1, 1, 256, 0)) }?;
                 return Ok(());
             }
@@ -127,7 +130,7 @@ impl GqKernels {
             i32::from(add),
         );
         let mut l = Cuda::launch(stream, f);
-        l.arg(&w.at)
+        l.arg(&at)
             .arg(&row_bytes)
             .arg(&y)
             .arg(&y_stride)
@@ -138,26 +141,25 @@ impl GqKernels {
             .arg(&kblocks)
             .arg(&add32);
         let threads = 32 * dense_waves(code, nc);
-        // SAFETY: ten arguments in the kernel's order; extents are the
-        // caller's.
+        // SAFETY: ten arguments in the kernel's order. A block reads one
+        // row below `nrows` and its group's columns below `ncols` (one past
+        // them reads column 0 and stores nothing), and writes those
+        // columns' element of the row: the extents checked above.
         unsafe { l.launch(grid(w.rows, ncols.div_ceil(nc), 1, threads, 0)) }?;
         Ok(())
     }
 
     /// As [`Self::matmul_q8`] for a float weight, with fp32 activations
     /// `x`, a column every `ldx` floats.
-    ///
-    /// # Safety
-    /// As [`Self::matmul_q8`], `x` covering `(ncols - 1) * ldx + w.cols`.
     #[allow(clippy::too_many_arguments)]
-    pub unsafe fn matmul_float(
+    pub fn matmul_float(
         &self,
         stream: &Arc<CudaStream>,
-        w: &Matrix,
-        x: DeviceAddress,
+        w: &Matrix<'_>,
+        x: Span<'_>,
         ldx: usize,
         ncols: usize,
-        dst: DeviceAddress,
+        dst: Span<'_>,
         dst_stride: usize,
         add: bool,
     ) -> Result<(), GqError> {
@@ -167,19 +169,24 @@ impl GqKernels {
         if ncols == 0 || w.rows == 0 {
             return Ok(());
         }
+        let at = w.whole()?;
+        let x = x.floats("a product's activations", strided(ncols, ldx, w.cols))?;
+        let dst = dst.floats("a product's output", strided(ncols, dst_stride, w.rows))?;
         // One column: a block a row with sixteen-byte loads, when the rows
         // are whole sixteen-byte pieces and the column is aligned to them.
         let es = if name == "f32" { 4 } else { 2 };
         if ncols == 1
             && (w.cols * es).is_multiple_of(16)
-            && w.at.raw().is_multiple_of(16)
+            && at.raw().is_multiple_of(16)
             && x.raw().is_multiple_of(16)
         {
             let (k32, add32) = (w.cols as i32, i32::from(add));
             let mut l = Cuda::launch(stream, &self.float_row[name]);
-            l.arg(&w.at).arg(&x).arg(&dst).arg(&k32).arg(&add32);
-            // SAFETY: five arguments in the kernel's order; extents are the
-            // caller's, the alignment checked above.
+            l.arg(&at).arg(&x).arg(&dst).arg(&k32).arg(&add32);
+            // SAFETY: five arguments in the kernel's order. A block reads
+            // its row and the column in sixteen-byte pieces, whole and
+            // aligned by the test above, and writes the row's output: the
+            // extents checked above.
             unsafe { l.launch(grid(w.rows, 1, 1, 256, 0)) }?;
             return Ok(());
         }
@@ -194,7 +201,7 @@ impl GqKernels {
             i32::from(add),
         );
         let mut l = Cuda::launch(stream, f);
-        l.arg(&w.at)
+        l.arg(&at)
             .arg(&x)
             .arg(&ldx64)
             .arg(&ncols32)
@@ -203,8 +210,10 @@ impl GqKernels {
             .arg(&nrows)
             .arg(&k32)
             .arg(&add32);
-        // SAFETY: nine arguments in the kernel's order; extents are the
-        // caller's.
+        // SAFETY: nine arguments in the kernel's order. A wave reads one
+        // row below `nrows` and its group's columns below `ncols`, and
+        // writes those columns' element of the row: the extents checked
+        // above.
         unsafe {
             l.launch(grid(
                 w.rows.div_ceil(FLOAT_ROWS_PER_BLOCK),
@@ -218,7 +227,7 @@ impl GqKernels {
     }
 
     /// Whether `w` has a wave-matrix product in this set.
-    pub fn has_mma(&self, w: &Matrix) -> bool {
+    pub fn has_mma(&self, w: &Matrix<'_>) -> bool {
         w.ty.quantized()
             .is_some_and(|code| self.mma_dense.contains_key(&code))
     }
@@ -228,19 +237,15 @@ impl GqKernels {
     /// to binary16 with each weight; `dst` a column every `dst_stride`.
     /// For passes of more than a few columns ([`Self::matmul_q8`] for the
     /// rest).
-    ///
-    /// # Safety
-    /// `x` covers `ncols` columns of `w.cols`, `dst` `ncols` columns of
-    /// `w.rows`; `w.at` is a whole matrix of `w.ty`.
     #[allow(clippy::too_many_arguments)]
-    pub unsafe fn matmul_mma(
+    pub fn matmul_mma(
         &self,
         stream: &Arc<CudaStream>,
-        w: &Matrix,
-        x: DeviceAddress,
+        w: &Matrix<'_>,
+        x: Span<'_>,
         ldx: usize,
         ncols: usize,
-        dst: DeviceAddress,
+        dst: Span<'_>,
         dst_stride: usize,
         add: bool,
     ) -> Result<(), GqError> {
@@ -261,6 +266,9 @@ impl GqKernels {
         if ncols == 0 || w.rows == 0 {
             return Ok(());
         }
+        let at = w.whole()?;
+        let x = x.floats("a product's activations", strided(ncols, ldx, w.cols))?;
+        let dst = dst.floats("a product's output", strided(ncols, dst_stride, w.rows))?;
         let (rb, ldx, ldd, m, n, k, add) = (
             w.row_bytes() as i64,
             ldx as i64,
@@ -271,7 +279,7 @@ impl GqKernels {
             i32::from(add),
         );
         let mut l = Cuda::launch(stream, f);
-        l.arg(&w.at)
+        l.arg(&at)
             .arg(&rb)
             .arg(&x)
             .arg(&ldx)
@@ -281,7 +289,9 @@ impl GqKernels {
             .arg(&n)
             .arg(&k)
             .arg(&add);
-        // SAFETY: ten arguments in the kernel's order; four waves a block.
+        // SAFETY: ten arguments in the kernel's order; four waves a block,
+        // over the rows below `n` and the columns below `m`: the extents
+        // checked above.
         unsafe {
             l.launch(grid(
                 w.rows.div_ceil(MMA_ROWS),
@@ -294,25 +304,27 @@ impl GqKernels {
         Ok(())
     }
 
-    /// `out = silu(gate) * up` over `n` values.
-    ///
-    /// # Safety
-    /// Each buffer covers `n` floats.
-    pub unsafe fn swiglu(
+    /// `out = silu(gate) * up` over `n` values; `out` may be `gate` or `up`.
+    pub fn swiglu(
         &self,
         stream: &Arc<CudaStream>,
-        gate: DeviceAddress,
-        up: DeviceAddress,
-        out: DeviceAddress,
+        gate: Span<'_>,
+        up: Span<'_>,
+        out: Span<'_>,
         n: usize,
     ) -> Result<(), GqError> {
         if n == 0 {
             return Ok(());
         }
+        let gate = gate.floats("swiglu: the gate", n)?;
+        let up = up.floats("swiglu: the up projection", n)?;
+        let out = out.floats("swiglu: the output", n)?;
         let n64 = n as i64;
         let mut l = Cuda::launch(stream, &self.swiglu);
         l.arg(&gate).arg(&up).arg(&out).arg(&n64);
-        // SAFETY: four arguments in the kernel's order.
+        // SAFETY: four arguments in the kernel's order; a thread an element
+        // below `n`, checked above. An output that is an input is read and
+        // written by the thread of its element only.
         unsafe { l.launch(grid(n.div_ceil(256), 1, 1, 256, 0)) }?;
         Ok(())
     }

@@ -29,36 +29,33 @@ impl Run<'_> {
         let input = Input::new(self.a(&self.s.mixed), n, n, self.a(&self.s.qa));
         self.product(&w.qkv_gate, &input, t, self.a(&self.s.qkvz))?;
         self.product(&w.beta_alpha, &input, t, self.a(&self.s.ba))?;
-        // SAFETY: as `project`.
-        unsafe {
-            self.k
-                .gq
-                .gdn_conv(
-                    self.stream,
-                    self.a(&self.s.qkvz),
-                    stride,
-                    (key_dim, value_dim),
-                    self.a(&w.conv),
-                    self.a(&state.1),
-                    (self.a(&self.s.gq), self.a(&self.s.gk), self.a(&self.s.gv)),
-                    t,
-                    gd.conv_kernel as usize,
-                )
-                .map_err(err)?;
-            self.k
-                .gq
-                .gdn_gates(
-                    self.stream,
-                    self.a(&self.s.ba),
-                    self.a(&w.dt),
-                    self.a(&w.a),
-                    self.a(&self.s.beta),
-                    self.a(&self.s.decay),
-                    t,
-                    vh,
-                )
-                .map_err(err)?;
-        }
+        self.k
+            .gq
+            .gdn_conv(
+                self.stream,
+                self.a(&self.s.qkvz),
+                stride,
+                (key_dim, value_dim),
+                self.a(&w.conv),
+                self.a(&state.1),
+                (self.a(&self.s.gq), self.a(&self.s.gk), self.a(&self.s.gv)),
+                t,
+                gd.conv_kernel as usize,
+            )
+            .map_err(err)?;
+        self.k
+            .gq
+            .gdn_gates(
+                self.stream,
+                self.a(&self.s.ba),
+                self.a(&w.dt),
+                self.a(&w.a),
+                self.a(&self.s.beta),
+                self.a(&self.s.decay),
+                t,
+                vh,
+            )
+            .map_err(err)?;
         self.mark("gdn proj")?;
         if t == 1 {
             self.k
@@ -93,24 +90,21 @@ impl Run<'_> {
                 .map_err(err)?;
         }
         self.mark("gdn recur")?;
-        // SAFETY: as `project`.
-        unsafe {
-            self.k
-                .gq
-                .gdn_norm_gate(
-                    self.stream,
-                    self.a(&self.s.core),
-                    self.a(&self.s.qkvz),
-                    stride,
-                    channels,
-                    self.a(&w.norm),
-                    self.a(&self.s.gated),
-                    t,
-                    (vh, d),
-                    self.m.eps,
-                )
-                .map_err(err)?;
-        }
+        self.k
+            .gq
+            .gdn_norm_gate(
+                self.stream,
+                self.a(&self.s.core),
+                self.a(&self.s.qkvz),
+                stride,
+                channels,
+                self.a(&w.norm),
+                self.a(&self.s.gated),
+                t,
+                (vh, d),
+                self.m.eps,
+            )
+            .map_err(err)?;
         let (gated, qa) = (self.a(&self.s.gated), self.a(&self.s.qa));
         self.project(&w.out, gated, value_dim, t, qa, self.a(&self.s.block_out))
     }

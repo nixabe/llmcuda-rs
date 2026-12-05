@@ -1,5 +1,6 @@
 //! Device time by stage, for a bench.
 
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, CudaStream};
@@ -12,8 +13,8 @@ use super::{Qwen4Error, err};
 /// stages and summed by label. A pass run without one records nothing.
 pub struct Profile {
     events: Vec<<Cuda as Backend>::Event>,
-    labels: Vec<&'static str>,
-    used: usize,
+    labels: RefCell<Vec<&'static str>>,
+    used: Cell<usize>,
 }
 
 impl Profile {
@@ -24,27 +25,30 @@ impl Profile {
             .collect::<Result<_, _>>()?;
         Ok(Self {
             events,
-            labels: vec![""; capacity],
-            used: 0,
+            labels: RefCell::new(vec![""; capacity]),
+            used: Cell::new(0),
         })
     }
 
     /// Forget the marks so far.
     pub fn clear(&mut self) {
-        self.used = 0;
+        self.used.set(0);
     }
 
+    /// A mark at this point of `stream`'s queue. Takes the profile shared:
+    /// a pass marks between launches whose buffers it still holds.
     pub(super) fn mark(
-        &mut self,
+        &self,
         stream: &Arc<CudaStream>,
         label: &'static str,
     ) -> Result<(), Qwen4Error> {
-        let Some(event) = self.events.get(self.used) else {
+        let used = self.used.get();
+        let Some(event) = self.events.get(used) else {
             return Err(err("the profile is out of events"));
         };
         Cuda::record_event(event, stream).map_err(err)?;
-        self.labels[self.used] = label;
-        self.used += 1;
+        self.labels.borrow_mut()[used] = label;
+        self.used.set(used + 1);
         Ok(())
     }
 
@@ -52,13 +56,15 @@ impl Profile {
     /// marks belongs to the later mark's label. Waits for the last mark.
     pub fn totals(&self) -> Result<Vec<(&'static str, f32)>, Qwen4Error> {
         let mut out: Vec<(&'static str, f32)> = Vec::new();
-        if self.used < 2 {
+        let used = self.used.get();
+        if used < 2 {
             return Ok(out);
         }
-        Cuda::synchronize_event(&self.events[self.used - 1]).map_err(err)?;
-        for i in 1..self.used {
+        Cuda::synchronize_event(&self.events[used - 1]).map_err(err)?;
+        let labels = self.labels.borrow();
+        for i in 1..used {
             let ms = Cuda::elapsed_ms(&self.events[i - 1], &self.events[i]).map_err(err)?;
-            let label = self.labels[i];
+            let label = labels[i];
             match out.iter_mut().find(|(l, _)| *l == label) {
                 Some(entry) => entry.1 += ms,
                 None => out.push((label, ms)),

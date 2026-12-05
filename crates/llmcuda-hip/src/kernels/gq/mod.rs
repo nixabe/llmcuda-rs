@@ -7,17 +7,33 @@
 //! Here the integer vector dots are llama.cpp's (`native/gq_vecdot.h`), so
 //! every format a GGUF of this family ships is read as it is stored.
 //!
-//! Every pointer argument is a [`DeviceAddress`]: a model's tensors live in
-//! slabs, and a call addresses into one. Shapes are checked here; what the
-//! addresses reach is the caller's contract, as each `unsafe fn` says.
+//! # What a launch may touch
+//!
+//! Every pointer argument is a [`Span`]: a stretch of a device buffer,
+//! borrowed from it. A launcher works out from its shape arguments how far
+//! each kernel reads or writes from every pointer and refuses a span that
+//! is shorter ([`GqError::TooShort`]), so no call here is `unsafe`: the
+//! extents a caller used to promise are checked.
+//!
+//! Two things a check of extents cannot see, and both are between kernels
+//! of this set rather than between a caller and it:
+//!
+//! - Indices one kernel leaves for another on the device — the router's
+//!   expert ids, the sort's chunks, the indexer's block ids — are read as
+//!   they were written. [`Chunks`] ties the sort's three buffers to the
+//!   products that read them.
+//! - A launch is queued when a call returns, not finished. A buffer
+//!   outlives the launches made on it because freeing one waits for the
+//!   device (`HipBuffer`'s `Drop`), as for every launcher in this crate.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::marker::PhantomData;
 use std::sync::Arc;
 
-use llmcuda_backend::{Backend, DeviceAddress, LaunchDims};
+use llmcuda_backend::{Backend, DeviceAddress, Element, LaunchDims};
 
-use crate::dev::{Cuda, CudaContext, CudaFunction, DriverError};
+use crate::dev::{Cuda, CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError};
 
 mod attention;
 mod dense;
@@ -25,7 +41,9 @@ mod gdn;
 mod index;
 mod moe;
 
+pub use attention::SparseRows;
 pub use index::INDEX_LISTED_ROWS;
+pub use moe::Chunks;
 
 /// Values a q8_1 activation block quantizes.
 pub const Q8_1_BLOCK: usize = 32;
@@ -186,6 +204,15 @@ pub enum GqError {
     Format(String),
     /// A shape the kernels cannot take.
     Shape(String),
+    /// A span shorter than the launch reads or writes from it.
+    TooShort {
+        /// The argument.
+        what: &'static str,
+        /// Bytes the launch touches from the span's start.
+        needed: usize,
+        /// Bytes the span covers.
+        got: usize,
+    },
 }
 
 impl std::fmt::Display for GqError {
@@ -193,6 +220,9 @@ impl std::fmt::Display for GqError {
         match self {
             Self::Driver(e) => write!(f, "{e}"),
             Self::Format(s) | Self::Shape(s) => f.write_str(s),
+            Self::TooShort { what, needed, got } => {
+                write!(f, "{what} must cover {needed} bytes, covers {got}")
+            }
         }
     }
 }
@@ -205,12 +235,88 @@ impl From<DriverError> for GqError {
     }
 }
 
+/// A stretch of a device buffer a launch reads or writes: where it starts
+/// and how many bytes of the buffer follow, borrowed from the buffer so
+/// that the buffer is alive when the launch is made.
+#[derive(Clone, Copy, Debug)]
+pub struct Span<'a> {
+    at: DeviceAddress,
+    bytes: usize,
+    buffer: PhantomData<&'a ()>,
+}
+
+impl<'a> Span<'a> {
+    /// All of `buffer`.
+    pub fn of<T: Element>(buffer: &'a CudaSlice<T>, stream: &Arc<CudaStream>) -> Self {
+        Self {
+            at: Cuda::address(buffer, stream),
+            bytes: Cuda::buffer_len(buffer) * size_of::<T>(),
+            buffer: PhantomData,
+        }
+    }
+
+    /// What follows the span's first `count` elements of `T`: nothing, if it
+    /// holds no more than those.
+    #[must_use]
+    pub fn skip<T: Element>(self, count: usize) -> Self {
+        let bytes = count.saturating_mul(size_of::<T>()).min(self.bytes);
+        Self {
+            at: self.at.byte_add(bytes),
+            bytes: self.bytes - bytes,
+            buffer: PhantomData,
+        }
+    }
+
+    /// Where the span starts.
+    pub fn address(self) -> DeviceAddress {
+        self.at
+    }
+
+    /// Bytes the span covers.
+    pub fn bytes(self) -> usize {
+        self.bytes
+    }
+
+    /// The span's address, for a launch that touches `count` elements of
+    /// `T` from it.
+    fn hold<T>(self, what: &'static str, count: usize) -> Result<DeviceAddress, GqError> {
+        let needed = count.saturating_mul(size_of::<T>());
+        if needed > self.bytes {
+            return Err(GqError::TooShort {
+                what,
+                needed,
+                got: self.bytes,
+            });
+        }
+        Ok(self.at)
+    }
+
+    /// [`Self::hold`] for `count` floats.
+    fn floats(self, what: &'static str, count: usize) -> Result<DeviceAddress, GqError> {
+        self.hold::<f32>(what, count)
+    }
+
+    /// [`Self::hold`] for `count` `i32`s.
+    fn ints(self, what: &'static str, count: usize) -> Result<DeviceAddress, GqError> {
+        self.hold::<i32>(what, count)
+    }
+}
+
+/// The floats `columns` columns of `rows` values take, a column every
+/// `stride`: the last is not padded to the stride.
+fn strided(columns: usize, stride: usize, rows: usize) -> usize {
+    match columns {
+        0 => 0,
+        n => (n - 1).saturating_mul(stride).saturating_add(rows),
+    }
+}
+
 /// A weight matrix as the products read it: `rows` rows of `cols` values in
 /// format `ty`, row after row.
 #[derive(Clone, Copy, Debug)]
-pub struct Matrix {
-    /// Where row 0 starts.
-    pub at: DeviceAddress,
+pub struct Matrix<'a> {
+    /// Row 0 on, or for a stack of experts its first matrix on.
+    pub at: Span<'a>,
     /// The storage format.
     pub ty: Format,
     /// Output rows.
@@ -219,10 +325,19 @@ pub struct Matrix {
     pub cols: usize,
 }
 
-impl Matrix {
-    /// Bytes of one row.
+impl Matrix<'_> {
+    /// Bytes of one row; none for a format the set does not read.
     pub fn row_bytes(&self) -> usize {
-        self.cols / self.ty.block_size() * self.ty.type_size()
+        match self.ty.block_size() {
+            0 => 0,
+            block => self.cols / block * self.ty.type_size(),
+        }
+    }
+
+    /// The matrix's address, once its span is known to cover its rows.
+    fn whole(&self) -> Result<DeviceAddress, GqError> {
+        self.at
+            .hold::<u8>("a weight matrix", self.rows * self.row_bytes())
     }
 }
 

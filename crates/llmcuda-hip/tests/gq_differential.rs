@@ -17,19 +17,8 @@
 use llmcuda_backend::Backend;
 use llmcuda_gguf::GgmlType;
 use llmcuda_hip::Hip;
-use llmcuda_hip::kernels::gq::{Format, GqKernels, Matrix, Q8_1_BYTES};
+use llmcuda_hip::kernels::gq::{Format, GqKernels, Matrix, Q8_1_BYTES, Span, SparseRows};
 use llmcuda_kernels::quant;
-
-/// Any buffer's address, whatever its element type.
-trait Addr {
-    fn addr(&self, stream: &<Hip as Backend>::Stream) -> llmcuda_backend::DeviceAddress;
-}
-
-impl<T: llmcuda_backend::Element> Addr for llmcuda_hip::HipBuffer<T> {
-    fn addr(&self, stream: &<Hip as Backend>::Stream) -> llmcuda_backend::DeviceAddress {
-        Hip::address(self, stream)
-    }
-}
 
 /// A deterministic generator: SplitMix64.
 struct Rng(u64);
@@ -176,35 +165,32 @@ fn dense_products_match_the_reference_in_every_format() {
                     .expect("allocate");
                 let dout = Hip::alloc_zeros::<f32>(&stream, ncols * rows).expect("allocate");
                 let m = Matrix {
-                    at: Hip::address(&dw, &stream),
+                    at: Span::of(&dw, &stream),
                     ty: format(ty),
                     rows,
                     cols,
                 };
-                // SAFETY: every buffer is sized for the call as documented.
-                unsafe {
-                    kernels
-                        .quantize(
-                            &stream,
-                            Hip::address(&dx, &stream),
-                            cols,
-                            cols,
-                            ncols,
-                            Hip::address(&dy, &stream),
-                        )
-                        .expect("quantize");
-                    kernels
-                        .matmul_q8(
-                            &stream,
-                            &m,
-                            Hip::address(&dy, &stream),
-                            ncols,
-                            Hip::address(&dout, &stream),
-                            rows,
-                            false,
-                        )
-                        .expect("product");
-                }
+                kernels
+                    .quantize(
+                        &stream,
+                        Span::of(&dx, &stream),
+                        cols,
+                        cols,
+                        ncols,
+                        Span::of(&dy, &stream),
+                    )
+                    .expect("quantize");
+                kernels
+                    .matmul_q8(
+                        &stream,
+                        &m,
+                        Span::of(&dy, &stream),
+                        ncols,
+                        Span::of(&dout, &stream),
+                        rows,
+                        false,
+                    )
+                    .expect("product");
                 let got = Hip::download(&stream, &dout).expect("download");
                 let want = reference(&w, &x, rows, cols, ncols);
                 compare(
@@ -252,26 +238,23 @@ fn float_products_match_the_reference() {
                 let dx = Hip::upload(&stream, &x).expect("upload");
                 let dout = Hip::alloc_zeros::<f32>(&stream, ncols * rows).expect("allocate");
                 let m = Matrix {
-                    at: Hip::address(&dw, &stream),
+                    at: Span::of(&dw, &stream),
                     ty: format(ty),
                     rows,
                     cols,
                 };
-                // SAFETY: sized as documented.
-                unsafe {
-                    kernels
-                        .matmul_float(
-                            &stream,
-                            &m,
-                            Hip::address(&dx, &stream),
-                            cols,
-                            ncols,
-                            Hip::address(&dout, &stream),
-                            rows,
-                            false,
-                        )
-                        .expect("product");
-                }
+                kernels
+                    .matmul_float(
+                        &stream,
+                        &m,
+                        Span::of(&dx, &stream),
+                        cols,
+                        ncols,
+                        Span::of(&dout, &stream),
+                        rows,
+                        false,
+                    )
+                    .expect("product");
                 let got = Hip::download(&stream, &dout).expect("download");
                 let want = reference(&w, &x, rows, cols, ncols);
                 compare(&format!("{} x {ncols}", ty.name()), &got, &want);
@@ -321,92 +304,102 @@ fn a_routed_mixture_matches_the_reference() {
         let ya = Hip::alloc_zeros::<u8>(&stream, pairs * inter / 32 * Q8_1_BYTES).unwrap();
         let eo = Hip::alloc_zeros::<f32>(&stream, pairs * hidden).unwrap();
         let out = Hip::alloc_zeros::<f32>(&stream, tokens * hidden).unwrap();
-        let a = |b: &dyn Addr| b.addr(&stream);
         let mg = Matrix {
-            at: a(&dg),
+            at: Span::of(&dg, &stream),
             ty: format(gate_ty),
             rows: inter,
             cols: hidden,
         };
         let mu = Matrix {
-            at: a(&du),
+            at: Span::of(&du, &stream),
             ty: format(gate_ty),
             rows: inter,
             cols: hidden,
         };
         let md = Matrix {
-            at: a(&dd),
+            at: Span::of(&dd, &stream),
             ty: format(down_ty),
             rows: hidden,
             cols: inter,
         };
-        // SAFETY: every buffer is sized for its call as documented.
-        unsafe {
-            kernels
-                .route(&stream, a(&dl), tokens, experts, k, a(&ids), a(&wts))
-                .unwrap();
-            kernels
-                .sort(
-                    &stream,
-                    a(&ids),
-                    pairs,
-                    experts,
-                    width,
-                    a(&sorted),
-                    a(&chunks),
-                    a(&nchunks),
-                )
-                .unwrap();
-            kernels
-                .quantize(&stream, a(&dx), hidden, hidden, tokens, a(&yx))
-                .unwrap();
-            kernels
-                .experts(
-                    &stream,
-                    Some(&mg),
-                    &mu,
-                    a(&yx),
-                    k,
-                    width,
-                    a(&sorted),
-                    a(&chunks),
-                    a(&nchunks),
-                    max_chunks,
-                    a(&act),
-                )
-                .unwrap();
-            kernels
-                .quantize(&stream, a(&act), inter, inter, pairs, a(&ya))
-                .unwrap();
-            kernels
-                .experts(
-                    &stream,
-                    None,
-                    &md,
-                    a(&ya),
-                    1,
-                    width,
-                    a(&sorted),
-                    a(&chunks),
-                    a(&nchunks),
-                    max_chunks,
-                    a(&eo),
-                )
-                .unwrap();
-            kernels
-                .combine(
-                    &stream,
-                    a(&eo),
-                    a(&wts),
-                    None,
-                    None,
-                    a(&out),
-                    tokens,
-                    hidden,
-                    k,
-                )
-                .unwrap();
-        }
+        kernels
+            .route(
+                &stream,
+                Span::of(&dl, &stream),
+                tokens,
+                experts,
+                k,
+                Span::of(&ids, &stream),
+                Span::of(&wts, &stream),
+            )
+            .unwrap();
+        let grouped = kernels
+            .sort(
+                &stream,
+                Span::of(&ids, &stream),
+                pairs,
+                experts,
+                width,
+                Span::of(&sorted, &stream),
+                Span::of(&chunks, &stream),
+                Span::of(&nchunks, &stream),
+            )
+            .unwrap();
+        kernels
+            .quantize(
+                &stream,
+                Span::of(&dx, &stream),
+                hidden,
+                hidden,
+                tokens,
+                Span::of(&yx, &stream),
+            )
+            .unwrap();
+        kernels
+            .experts(
+                &stream,
+                Some(&mg),
+                &mu,
+                Span::of(&yx, &stream),
+                k,
+                &grouped,
+                Span::of(&act, &stream),
+            )
+            .unwrap();
+        kernels
+            .quantize(
+                &stream,
+                Span::of(&act, &stream),
+                inter,
+                inter,
+                pairs,
+                Span::of(&ya, &stream),
+            )
+            .unwrap();
+        kernels
+            .experts(
+                &stream,
+                None,
+                &md,
+                Span::of(&ya, &stream),
+                1,
+                &grouped,
+                Span::of(&eo, &stream),
+            )
+            .unwrap();
+        kernels
+            .combine(
+                &stream,
+                Span::of(&eo, &stream),
+                Span::of(&wts, &stream),
+                None,
+                None,
+                Span::of(&out, &stream),
+                tokens,
+                hidden,
+                k,
+            )
+            .unwrap();
         let got_ids = Hip::download(&stream, &ids).unwrap();
         let got = Hip::download(&stream, &out).unwrap();
 
@@ -533,36 +526,32 @@ fn gated_attention_matches_the_reference() {
         let dkr = Hip::upload(&stream, &kraw).unwrap();
         let dvr = Hip::upload(&stream, &vraw).unwrap();
         let dq = Hip::alloc_zeros::<f32>(&stream, total * qh * d).unwrap();
-        let a = |b: &dyn Addr| b.addr(&stream);
         // Every position's keys go through the kernel, in two passes.
         for (start, len) in [(0, prefix), (prefix, t)] {
             if len == 0 {
                 continue;
             }
-            // SAFETY: the offsets stay inside each buffer.
-            unsafe {
-                kernels
-                    .qk_prep(
-                        &stream,
-                        a(&dqf).element::<f32>(start * qh * 2 * d),
-                        a(&dkr).element::<f32>(start * kvh * d),
-                        a(&dvr).element::<f32>(start * kvh * d),
-                        a(&dqn),
-                        a(&dkn),
-                        a(&dq).element::<f32>(start * qh * d),
-                        a(&kc),
-                        a(&vc),
-                        len,
-                        (qh, kvh, d),
-                        rope_dim,
-                        theta,
-                        eps,
-                        start,
-                        start,
-                        q8,
-                    )
-                    .unwrap();
-            }
+            kernels
+                .qk_prep(
+                    &stream,
+                    Span::of(&dqf, &stream).skip::<f32>(start * qh * 2 * d),
+                    Span::of(&dkr, &stream).skip::<f32>(start * kvh * d),
+                    Span::of(&dvr, &stream).skip::<f32>(start * kvh * d),
+                    Span::of(&dqn, &stream),
+                    Span::of(&dkn, &stream),
+                    Span::of(&dq, &stream).skip::<f32>(start * qh * d),
+                    Span::of(&kc, &stream),
+                    Span::of(&vc, &stream),
+                    len,
+                    (qh, kvh, d),
+                    rope_dim,
+                    theta,
+                    eps,
+                    start,
+                    start,
+                    q8,
+                )
+                .unwrap();
         }
         // The reference's rotated queries and keys, and the caches as stored.
         let mut q = vec![0f32; total * qh * d];
@@ -642,27 +631,28 @@ fn gated_attention_matches_the_reference() {
         let part_o = Hip::alloc_zeros::<f32>(&stream, t * qh * splits * d).unwrap();
         let part_ml = Hip::alloc_zeros::<f32>(&stream, t * qh * splits * 2).unwrap();
         let out = Hip::alloc_zeros::<f32>(&stream, t * qh * d).unwrap();
-        // SAFETY: sized as documented.
-        unsafe {
-            kernels
-                .attention(
-                    &stream,
-                    a(&dq).element::<f32>(prefix * qh * d),
-                    a(&dqf).element::<f32>(prefix * qh * 2 * d),
-                    a(&kc),
-                    a(&vc),
-                    sparse.then(|| (a(&dblocks), keep, block)),
-                    a(&part_o),
-                    a(&part_ml),
-                    a(&out),
-                    t,
-                    (qh, kvh, d),
-                    prefix,
-                    splits,
-                    q8,
-                )
-                .unwrap();
-        }
+        kernels
+            .attention(
+                &stream,
+                Span::of(&dq, &stream).skip::<f32>(prefix * qh * d),
+                Span::of(&dqf, &stream).skip::<f32>(prefix * qh * 2 * d),
+                Span::of(&kc, &stream),
+                Span::of(&vc, &stream),
+                sparse.then(|| SparseRows {
+                    blocks: Span::of(&dblocks, &stream),
+                    keep,
+                    block,
+                }),
+                Span::of(&part_o, &stream),
+                Span::of(&part_ml, &stream),
+                Span::of(&out, &stream),
+                t,
+                (qh, kvh, d),
+                prefix,
+                splits,
+                q8,
+            )
+            .unwrap();
         let got = Hip::download(&stream, &out).unwrap();
         let scale = 1.0 / (d as f32).sqrt();
         let mut want = vec![0f32; t * qh * d];
@@ -721,7 +711,6 @@ fn gated_deltanet_glue_matches_the_reference() {
     let ctx = Hip::open(0).expect("device 0");
     let stream = Hip::default_stream(&ctx);
     let kernels = GqKernels::new(&ctx, &[], &[]).expect("compiles");
-    let a = |b: &dyn Addr| b.addr(&stream);
     let mut rng = Rng(19);
     let (key_dim, value_dim, kernel, vh, d) = (256usize, 512usize, 4usize, 4usize, 128usize);
     let channels = 2 * key_dim + value_dim;
@@ -736,22 +725,23 @@ fn gated_deltanet_glue_matches_the_reference() {
         let q = Hip::alloc_zeros::<f32>(&stream, t * key_dim).unwrap();
         let k = Hip::alloc_zeros::<f32>(&stream, t * key_dim).unwrap();
         let v = Hip::alloc_zeros::<f32>(&stream, t * value_dim).unwrap();
-        // SAFETY: sized as documented.
-        unsafe {
-            kernels
-                .gdn_conv(
-                    &stream,
-                    a(&dx),
-                    stride,
-                    (key_dim, value_dim),
-                    a(&dw),
-                    a(&dstate),
-                    (a(&q), a(&k), a(&v)),
-                    t,
-                    kernel,
-                )
-                .unwrap();
-        }
+        kernels
+            .gdn_conv(
+                &stream,
+                Span::of(&dx, &stream),
+                stride,
+                (key_dim, value_dim),
+                Span::of(&dw, &stream),
+                Span::of(&dstate, &stream),
+                (
+                    Span::of(&q, &stream),
+                    Span::of(&k, &stream),
+                    Span::of(&v, &stream),
+                ),
+                t,
+                kernel,
+            )
+            .unwrap();
         let qkv: Vec<f32> = qkvz
             .chunks(stride)
             .flat_map(|r| r[..channels].iter().copied())
@@ -789,21 +779,18 @@ fn gated_deltanet_glue_matches_the_reference() {
         );
         let beta = Hip::alloc_zeros::<f32>(&stream, t * vh).unwrap();
         let decay = Hip::alloc_zeros::<f32>(&stream, t * vh).unwrap();
-        // SAFETY: sized as documented.
-        unsafe {
-            kernels
-                .gdn_gates(
-                    &stream,
-                    a(&dba),
-                    a(&ddt),
-                    a(&da),
-                    a(&beta),
-                    a(&decay),
-                    t,
-                    vh,
-                )
-                .unwrap();
-        }
+        kernels
+            .gdn_gates(
+                &stream,
+                Span::of(&dba, &stream),
+                Span::of(&ddt, &stream),
+                Span::of(&da, &stream),
+                Span::of(&beta, &stream),
+                Span::of(&decay, &stream),
+                t,
+                vh,
+            )
+            .unwrap();
         let want_beta: Vec<f32> = (0..t * vh)
             .map(|i| sigmoid(ba[(i / vh) * 2 * vh + i % vh]))
             .collect();
@@ -825,23 +812,20 @@ fn gated_deltanet_glue_matches_the_reference() {
             Hip::upload(&stream, &norm).unwrap(),
         );
         let gated = Hip::alloc_zeros::<f32>(&stream, t * vh * d).unwrap();
-        // SAFETY: sized as documented; vh * d = value_dim.
-        unsafe {
-            kernels
-                .gdn_norm_gate(
-                    &stream,
-                    a(&dout),
-                    a(&dx),
-                    stride,
-                    channels,
-                    a(&dnorm),
-                    a(&gated),
-                    t,
-                    (vh, d),
-                    1e-6,
-                )
-                .unwrap();
-        }
+        kernels
+            .gdn_norm_gate(
+                &stream,
+                Span::of(&dout, &stream),
+                Span::of(&dx, &stream),
+                stride,
+                channels,
+                Span::of(&dnorm, &stream),
+                Span::of(&gated, &stream),
+                t,
+                (vh, d),
+                1e-6,
+            )
+            .unwrap();
         let mut want = vec![0f32; t * vh * d];
         for p in 0..t {
             for h in 0..vh {
@@ -878,19 +862,15 @@ fn swiglu_matches_the_reference_in_place() {
     let up: Vec<f32> = (0..n).map(|_| rng.uniform()).collect();
     let dg = Hip::upload(&stream, &gate).unwrap();
     let du = Hip::upload(&stream, &up).unwrap();
-    // SAFETY: both buffers hold `n` floats; the output is the gate, read
-    // and written by the same thread.
-    unsafe {
-        kernels
-            .swiglu(
-                &stream,
-                dg.addr(&stream),
-                du.addr(&stream),
-                dg.addr(&stream),
-                n,
-            )
-            .unwrap();
-    }
+    kernels
+        .swiglu(
+            &stream,
+            Span::of(&dg, &stream),
+            Span::of(&du, &stream),
+            Span::of(&dg, &stream),
+            n,
+        )
+        .unwrap();
     let got = Hip::download(&stream, &dg).unwrap();
     let want: Vec<f32> = gate.iter().zip(&up).map(|(g, u)| silu(*g) * u).collect();
     compare("swiglu", &got, &want);
@@ -918,7 +898,7 @@ fn wave_matrix_products_match_the_reference_in_every_format() {
         let w = llmcuda_kernels::quant::dequantize_tensor(ty, &bytes).expect("decodes");
         let dw = Hip::upload(&stream, &bytes).expect("upload");
         let m = Matrix {
-            at: Hip::address(&dw, &stream),
+            at: Span::of(&dw, &stream),
             ty: format(ty),
             rows,
             cols,
@@ -931,21 +911,18 @@ fn wave_matrix_products_match_the_reference_in_every_format() {
             let ldd = rows + 3;
             let prior: Vec<f32> = (0..ncols * ldd).map(|_| rng.uniform()).collect();
             let dout = Hip::upload(&stream, &prior).expect("upload");
-            // SAFETY: every buffer is sized for the call as documented.
-            unsafe {
-                kernels
-                    .matmul_mma(
-                        &stream,
-                        &m,
-                        dx.addr(&stream),
-                        cols,
-                        ncols,
-                        dout.addr(&stream),
-                        ldd,
-                        true,
-                    )
-                    .expect("product");
-            }
+            kernels
+                .matmul_mma(
+                    &stream,
+                    &m,
+                    Span::of(&dx, &stream),
+                    cols,
+                    ncols,
+                    Span::of(&dout, &stream),
+                    ldd,
+                    true,
+                )
+                .expect("product");
             let got = Hip::download(&stream, &dout).expect("download");
             let product = reference(&w, &x, rows, cols, ncols);
             let mut want = prior.clone();
@@ -1003,7 +980,6 @@ fn a_routed_mixture_on_the_wave_matrix_matches_the_reference() {
         let act = Hip::alloc_zeros::<f32>(&stream, pairs * inter).unwrap();
         let eo = Hip::alloc_zeros::<f32>(&stream, pairs * hidden).unwrap();
         let out = Hip::alloc_zeros::<f32>(&stream, tokens * hidden).unwrap();
-        let a = |b: &dyn Addr| b.addr(&stream);
         let mat = |at, ty, rows, cols| Matrix {
             at,
             ty: format(ty),
@@ -1011,71 +987,70 @@ fn a_routed_mixture_on_the_wave_matrix_matches_the_reference() {
             cols,
         };
         let (mg, mu, md) = (
-            mat(a(&dg), gate_ty, inter, hidden),
-            mat(a(&du), gate_ty, inter, hidden),
-            mat(a(&dd), down_ty, hidden, inter),
+            mat(Span::of(&dg, &stream), gate_ty, inter, hidden),
+            mat(Span::of(&du, &stream), gate_ty, inter, hidden),
+            mat(Span::of(&dd, &stream), down_ty, hidden, inter),
         );
-        // SAFETY: every buffer is sized for its call as documented.
-        unsafe {
-            kernels
-                .route(&stream, a(&dl), tokens, experts, k, a(&ids), a(&wts))
-                .unwrap();
-            kernels
-                .sort(
-                    &stream,
-                    a(&ids),
-                    pairs,
-                    experts,
-                    width,
-                    a(&sorted),
-                    a(&chunks),
-                    a(&nchunks),
-                )
-                .unwrap();
-            kernels
-                .experts_mma(
-                    &stream,
-                    Some(&mg),
-                    &mu,
-                    a(&dx),
-                    hidden,
-                    k,
-                    a(&sorted),
-                    a(&chunks),
-                    a(&nchunks),
-                    max_chunks,
-                    a(&act),
-                )
-                .unwrap();
-            kernels
-                .experts_mma(
-                    &stream,
-                    None,
-                    &md,
-                    a(&act),
-                    inter,
-                    1,
-                    a(&sorted),
-                    a(&chunks),
-                    a(&nchunks),
-                    max_chunks,
-                    a(&eo),
-                )
-                .unwrap();
-            kernels
-                .combine(
-                    &stream,
-                    a(&eo),
-                    a(&wts),
-                    None,
-                    None,
-                    a(&out),
-                    tokens,
-                    hidden,
-                    k,
-                )
-                .unwrap();
-        }
+        kernels
+            .route(
+                &stream,
+                Span::of(&dl, &stream),
+                tokens,
+                experts,
+                k,
+                Span::of(&ids, &stream),
+                Span::of(&wts, &stream),
+            )
+            .unwrap();
+        let grouped = kernels
+            .sort(
+                &stream,
+                Span::of(&ids, &stream),
+                pairs,
+                experts,
+                width,
+                Span::of(&sorted, &stream),
+                Span::of(&chunks, &stream),
+                Span::of(&nchunks, &stream),
+            )
+            .unwrap();
+        kernels
+            .experts_mma(
+                &stream,
+                Some(&mg),
+                &mu,
+                Span::of(&dx, &stream),
+                hidden,
+                k,
+                &grouped,
+                Span::of(&act, &stream),
+            )
+            .unwrap();
+        kernels
+            .experts_mma(
+                &stream,
+                None,
+                &md,
+                Span::of(&act, &stream),
+                inter,
+                1,
+                &grouped,
+                Span::of(&eo, &stream),
+            )
+            .unwrap();
+        kernels
+            .combine(
+                &stream,
+                Span::of(&eo, &stream),
+                Span::of(&wts, &stream),
+                None,
+                None,
+                Span::of(&out, &stream),
+                tokens,
+                hidden,
+                k,
+            )
+            .unwrap();
         let got = Hip::download(&stream, &out).unwrap();
         let mut want = vec![0f32; tokens * hidden];
         for t in 0..tokens {
@@ -1213,30 +1188,27 @@ fn indexer_case(ix: llmcuda_hip::kernels::qwen4::Indexer, pieces: &[usize]) {
         .unwrap();
         q4.index_query(&stream, ix, &mut want_q, &d_q_norm, &position, t)
             .unwrap();
-        // SAFETY: every buffer is sized above for the whole sequence or
-        // this piece, the position one `i32`.
-        unsafe {
-            gq.index_pool(
-                &stream,
-                &ix,
-                d_raw.addr(&stream),
-                partial[1].addr(&stream),
-                pooled[1].addr(&stream),
-                d_k_norm.addr(&stream),
-                position.addr(&stream),
-                t,
-            )
-            .unwrap();
-            gq.index_query(
-                &stream,
-                &ix,
-                got_q.addr(&stream),
-                d_q_norm.addr(&stream),
-                position.addr(&stream),
-                t,
-            )
-            .unwrap();
-        }
+        gq.index_pool(
+            &stream,
+            &ix,
+            Span::of(&d_raw, &stream),
+            Span::of(&partial[1], &stream),
+            Span::of(&pooled[1], &stream),
+            Span::of(&d_k_norm, &stream),
+            Span::of(&position, &stream),
+            at,
+            t,
+        )
+        .unwrap();
+        gq.index_query(
+            &stream,
+            &ix,
+            Span::of(&got_q, &stream),
+            Span::of(&d_q_norm, &stream),
+            Span::of(&position, &stream),
+            t,
+        )
+        .unwrap();
         let what = format!("indexer queries at {at}..{}", at + t);
         compare(
             &what,
@@ -1266,39 +1238,36 @@ fn indexer_case(ix: llmcuda_hip::kernels::qwen4::Indexer, pieces: &[usize]) {
             blocks,
         )
         .unwrap();
-        // SAFETY: as above; the scores are `t` rows of every block.
-        unsafe {
-            gq.index_select(
-                &stream,
-                &ix,
-                want_q.addr(&stream),
-                pooled[0].addr(&stream),
-                scores.addr(&stream),
-                got_out.addr(&stream),
-                position.addr(&stream),
-                at,
-                t,
-                blocks,
-                None,
-            )
-            .unwrap();
-            // And from shortlists, which a pass short of a tile that sees
-            // enough blocks makes; any other ignores the room for them.
-            gq.index_select(
-                &stream,
-                &ix,
-                want_q.addr(&stream),
-                pooled[0].addr(&stream),
-                scores.addr(&stream),
-                listed_out.addr(&stream),
-                position.addr(&stream),
-                at,
-                t,
-                blocks,
-                Some(lists.addr(&stream)),
-            )
-            .unwrap();
-        }
+        gq.index_select(
+            &stream,
+            &ix,
+            Span::of(&want_q, &stream),
+            Span::of(&pooled[0], &stream),
+            Span::of(&scores, &stream),
+            Span::of(&got_out, &stream),
+            Span::of(&position, &stream),
+            at,
+            t,
+            blocks,
+            None,
+        )
+        .unwrap();
+        // And from shortlists, which a pass short of a tile that sees
+        // enough blocks makes; any other ignores the room for them.
+        gq.index_select(
+            &stream,
+            &ix,
+            Span::of(&want_q, &stream),
+            Span::of(&pooled[0], &stream),
+            Span::of(&scores, &stream),
+            Span::of(&listed_out, &stream),
+            Span::of(&position, &stream),
+            at,
+            t,
+            blocks,
+            Some(Span::of(&lists, &stream)),
+        )
+        .unwrap();
         let want_out = Hip::download(&stream, &want_out).unwrap();
         for (how, got) in [("", &got_out), (" from shortlists", &listed_out)] {
             let got = Hip::download(&stream, got).unwrap();
@@ -1366,25 +1335,29 @@ fn routing_and_the_expert_sort_match_the_reference() {
                 let sorted = Hip::alloc_zeros::<i32>(&stream, pairs).unwrap();
                 let chunks = Hip::alloc_zeros::<i32>(&stream, 3 * max_chunks).unwrap();
                 let nchunks = Hip::alloc_zeros::<i32>(&stream, 1).unwrap();
-                let a = |b: &dyn Addr| b.addr(&stream);
-                // SAFETY: every buffer is sized for its call as documented.
-                unsafe {
-                    kernels
-                        .route(&stream, a(&dl), tokens, experts, k, a(&ids), a(&wts))
-                        .unwrap();
-                    kernels
-                        .sort(
-                            &stream,
-                            a(&ids),
-                            pairs,
-                            experts,
-                            width,
-                            a(&sorted),
-                            a(&chunks),
-                            a(&nchunks),
-                        )
-                        .unwrap();
-                }
+                kernels
+                    .route(
+                        &stream,
+                        Span::of(&dl, &stream),
+                        tokens,
+                        experts,
+                        k,
+                        Span::of(&ids, &stream),
+                        Span::of(&wts, &stream),
+                    )
+                    .unwrap();
+                kernels
+                    .sort(
+                        &stream,
+                        Span::of(&ids, &stream),
+                        pairs,
+                        experts,
+                        width,
+                        Span::of(&sorted, &stream),
+                        Span::of(&chunks, &stream),
+                        Span::of(&nchunks, &stream),
+                    )
+                    .unwrap();
                 let got_ids = Hip::download(&stream, &ids).unwrap();
                 let got_wts = Hip::download(&stream, &wts).unwrap();
                 let mut want_wts = Vec::new();

@@ -189,6 +189,39 @@ pub fn toggle(id: impl Into<ElementId>, on: bool, label: impl Into<SharedString>
         .child(label.into())
 }
 
+/// A control that cannot be used: dimmed, and under a layer that takes the
+/// pointer, so nothing in it answers a click or a hover.
+pub fn disabled(control: impl IntoElement) -> Div {
+    div()
+        .relative()
+        .flex()
+        .opacity(0.4)
+        .child(control)
+        .child(div().absolute().inset_0().occlude())
+}
+
+/// A text setting that cannot be edited: its value, or nothing, in the
+/// outline of an input.
+pub fn readonly_value(text: impl Into<SharedString>) -> Div {
+    div()
+        .flex()
+        .flex_1()
+        .min_w_0()
+        .h(px(theme::CONTROL_HEIGHT))
+        .px_3()
+        .items_center()
+        .overflow_hidden()
+        .rounded(px(theme::CONTROL_RADIUS))
+        .border_1()
+        .border_color(theme::hairline())
+        .bg(theme::sunken())
+        .font_family(theme::mono())
+        .text_size(px(theme::TEXT_SM))
+        .text_color(theme::ink_faint())
+        .whitespace_nowrap()
+        .child(text.into())
+}
+
 /// A small rounded tag tinted with its colour: a file's role, its
 /// architecture, a count.
 pub fn badge(text: impl Into<SharedString>, color: Rgba) -> Div {

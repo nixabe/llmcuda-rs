@@ -95,6 +95,21 @@ the SDK for.
 
 ## Pages
 
+- **Incompatible settings.** The Launch page reads the model file's
+  architecture and knows which build it will run, and a setting the server
+  would refuse or pass over for that pair is greyed out, tagged
+  `incompatible` with the reason beside it, and out of reach: Inkling's
+  host embeddings, ring cache type, on-demand projector and drafter context
+  for any other model; the n-gram table's placement, its replacement and
+  the host expert layers for anything but qwen4exp (the last two on the
+  HIP build only); the projector and every decoder setting for qwen4exp;
+  `--no-jinja` for a model that needs its template. One value of a choice
+  can be greyed on its own — `draft-mtp` for a file with no MTP head,
+  `q8_0` for a model that reads its cache as f16. What such a setting was
+  set to stays in the profile and is left off the command line, so a
+  profile made for one model starts another. Until the file is read
+  nothing is greyed. The rules restate the server's preflight
+  (`schema.rs`, `Field::incompatible`) and have to follow it.
 - **Launch** — first a "Profile" card: a profile is a named set of
   everything on the page but the API key (the model and its files, the
   context, the cache types, the decoder, the binary, the working directory,
@@ -204,6 +219,8 @@ in the Console, hiding to and restoring from the tray. The Console showed
 each line's number and no text: a row was laid out as wide as its content,
 which left the text no width. That is fixed and held by a test that lays a
 row out in a test window; the Console with a server's output in it, and
-the Profile card, have still not been seen in a running window. The Linux and macOS paths (amdgpu sysfs,
+the Profile card and the greyed-out settings, have still not been seen in a
+running window (that a greyed setting stays off the command line is held by
+a test). The Linux and macOS paths (amdgpu sysfs,
 the SNI tray, `PR_SET_PDEATHSIG`) are selected by `cfg` and have not been
 compiled or run; NVML has not been run against a live NVIDIA driver.

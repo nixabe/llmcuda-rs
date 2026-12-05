@@ -4,9 +4,10 @@ use super::*;
 
 /// Query and key preparation and gated attention, dense and sparse, against
 /// the reference's arithmetic (`llmcuda_kernels::qwen4`'s `attention`): RMS
-/// norm, the text case of the interleaved rotary, the cache in binary16 or
-/// q8_0 (each run of 32 through `quant::quantize_q8_0`), softmax over the
-/// rows a query reads, the sigmoid output gate.
+/// norm, the interleaved rotary at text positions and at the `(t, h, w)` of
+/// a sequence with images, the cache in binary16 or q8_0 (each run of 32
+/// through `quant::quantize_q8_0`), softmax over the rows a query reads,
+/// the sigmoid output gate.
 #[test]
 fn gated_attention_matches_the_reference() {
     use llmcuda_kernels::mrope::{MropePos, apply_imrope};
@@ -26,15 +27,20 @@ fn gated_attention_matches_the_reference() {
     let kn: Vec<f32> = (0..d).map(|_| 1.0 + 0.2 * rng.uniform()).collect();
     let dqn = Hip::upload(&stream, &qn).unwrap();
     let dkn = Hip::upload(&stream, &kn).unwrap();
-    let rope = |v: &[f32], p: usize| {
-        apply_imrope(
-            v,
-            MropePos::text(p as u32),
-            rope_dim as u32,
-            [11, 11, 10],
-            theta,
-        )
+    // A row's position: its own, or three that differ as an image's do.
+    let place = |p: usize, images: bool| {
+        let p = p as u32;
+        if images {
+            MropePos {
+                t: p / 3,
+                h: p / 3 + p % 5,
+                w: p / 3 + p % 4,
+            }
+        } else {
+            MropePos::text(p)
+        }
     };
+    let rope = |v: &[f32], at: MropePos| apply_imrope(v, at, rope_dim as u32, [11, 11, 10], theta);
 
     // A prefix written by one pass, then a pass of `t` more positions.
     let cases = [
@@ -43,9 +49,10 @@ fn gated_attention_matches_the_reference() {
         (40, 5, true),
         (61, 1, true),
     ];
-    for (q8, (prefix, t, sparse)) in [false, true]
+    for (images, q8, (prefix, t, sparse)) in [false, true]
         .into_iter()
-        .flat_map(|q8| cases.map(|c| (q8, c)))
+        .flat_map(|images| [(images, false), (images, true)])
+        .flat_map(|(images, q8)| cases.map(|c| (images, q8, c)))
     {
         let total = prefix + t;
         let row_bytes = if q8 {
@@ -80,6 +87,13 @@ fn gated_attention_matches_the_reference() {
             if len == 0 {
                 continue;
             }
+            let triples: Vec<i32> = (start..start + len)
+                .flat_map(|p| {
+                    let at = place(p, true);
+                    [at.t as i32, at.h as i32, at.w as i32]
+                })
+                .collect();
+            let d_triples = Hip::upload(&stream, &triples).unwrap();
             kernels
                 .qk_prep(
                     &stream,
@@ -99,6 +113,10 @@ fn gated_attention_matches_the_reference() {
                     start,
                     start,
                     q8,
+                    images.then(|| Mrope {
+                        triples: Span::of(&d_triples, &stream),
+                        sections: [11, 11, 10],
+                    }),
                 )
                 .unwrap();
         }
@@ -109,11 +127,12 @@ fn gated_attention_matches_the_reference() {
         for p in 0..total {
             for h in 0..qh {
                 let raw = &qfull[(p * qh + h) * 2 * d..][..d];
-                q[(p * qh + h) * d..][..d].copy_from_slice(&rope(&rms_norm(raw, &qn, eps), p));
+                q[(p * qh + h) * d..][..d]
+                    .copy_from_slice(&rope(&rms_norm(raw, &qn, eps), place(p, images)));
             }
             for h in 0..kvh {
                 let raw = &kraw[(p * kvh + h) * d..][..d];
-                let r = rope(&rms_norm(raw, &kn, eps), p);
+                let r = rope(&rms_norm(raw, &kn, eps), place(p, images));
                 k[(p * kvh + h) * d..][..d].copy_from_slice(&cached(&r));
                 v[(p * kvh + h) * d..][..d]
                     .copy_from_slice(&cached(&vraw[(p * kvh + h) * d..][..d]));

@@ -238,6 +238,38 @@ impl From<DriverError> for GqError {
     }
 }
 
+/// The rotary positions of a pass of a sequence with images in it: a
+/// `(t, h, w)` for each row (or, for
+/// [`GqKernels::index_pool`](GqKernels::index_pool), each block it
+/// completes), `i32`s, and the model's sections, which say which rotary
+/// pair reads which of the three (`llmcuda_kernels::mrope::apply_imrope`).
+/// A launch given none rotates row `r` to its first position plus `r`.
+#[derive(Clone, Copy, Debug)]
+pub struct Mrope<'a> {
+    pub triples: Span<'a>,
+    pub sections: [u32; 3],
+}
+
+impl Mrope<'_> {
+    /// The kernels' three trailing arguments for `rows` triples: the
+    /// buffer, or null for none, and the two sections that bound `h`
+    /// and `w`.
+    fn args(
+        mrope: Option<Self>,
+        what: &'static str,
+        rows: usize,
+    ) -> Result<(DeviceAddress, i32, i32), GqError> {
+        match mrope {
+            Some(m) => Ok((
+                m.triples.ints(what, 3 * rows)?,
+                m.sections[1] as i32,
+                m.sections[2] as i32,
+            )),
+            None => Ok((DeviceAddress::from_raw(0), 0, 0)),
+        }
+    }
+}
+
 /// A stretch of a device buffer a launch reads or writes: where it starts
 /// and how many bytes of the buffer follow, borrowed from the buffer so
 /// that the buffer is alive when the launch is made.

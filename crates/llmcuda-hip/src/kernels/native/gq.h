@@ -137,6 +137,17 @@ __device__ __forceinline__ void gq_wave_count(unsigned* hist, unsigned bin, bool
 
 
 __device__ __forceinline__ float gq_silu(float x) { return x / (1.0f + expf(-x)); }
+
+// Which of a position's `(t, h, w)` rotary pair `j` reads: `h` for a pair
+// one past a multiple of three below `3 * s1`, `w` for one two past below
+// `3 * s2`, `t` otherwise — `llmcuda_kernels::mrope::apply_imrope`'s
+// choice, the sections being the model's. For text the three are equal.
+__device__ __forceinline__ int gq_mrope_position(const int* __restrict__ triple, int j, int s1,
+                                                 int s2) {
+  if (j % 3 == 1 && j < 3 * s1) return triple[1];
+  if (j % 3 == 2 && j < 3 * s2) return triple[2];
+  return triple[0];
+}
 __device__ __forceinline__ float gq_sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
 
 // ---- activations -----------------------------------------------------------

@@ -7,8 +7,10 @@
 //! row of logits, greedy or sampled, grammar applied first.
 //!
 //! What it does not do, each refused where it is asked for: the shared
-//! prefix tree's snapshots, images, decision requests, and drafting of any
-//! kind. A decode step advances its sequences one after another through the
+//! prefix tree's snapshots, decision requests, and drafting of any kind.
+//! Images are the HIP build's: a request's are encoded at admission by the
+//! Qwen3.6 family's tower (`tower.rs`) and given to its sequence, whose
+//! forward reads their rows and positions (`qwen4_hip/images.rs`). A decode step advances its sequences one after another through the
 //! one-position pass: the weights are read once a sequence, not once a step.
 //!
 //! A request does resume from an earlier one's cache, by another route. A
@@ -30,7 +32,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use cudarc::driver::CudaStream;
+use cudarc::driver::{CudaContext, CudaStream};
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_gguf::GgufFile;
@@ -40,8 +42,9 @@ use llmcuda_model::config::EngramStore;
 use llmcuda_sched::request::{BatchDescription, NewRequest, RequestId};
 use smallvec::SmallVec;
 
+use super::tower::Tower;
 use super::{EngramPlacement, Qwen4Checkpoint, Qwen4Error, Qwen4Model, Qwen4Pass, Qwen4State};
-use crate::image::SequenceImage;
+use crate::image::{ImagePlacement, SequenceImage, validate_placements};
 use crate::runtime::{RuntimeConfig, RuntimeError, RuntimeStep};
 use crate::sampling::{Sampler, SamplingParams};
 use crate::state::{SnapshotArena, SnapshotArenaSize, SnapshotSlots};
@@ -119,12 +122,24 @@ fn thinned(positions: impl Iterator<Item = usize>, incoming: usize) -> Option<us
 /// the last of its checkpoints, at `positions` ascending, inside what the
 /// two share, and before the prompt's last token — whose logits are the
 /// first output's, so it is always run.
+///
+/// An image is the same token at every one of its positions whatever the
+/// picture, so the two share nothing from the first image that is not in
+/// both, at the same place, with the same content.
 fn resume_point(
-    held: &[i32],
-    prompt: &[i32],
+    (held, held_images): (&[i32], &[ImagePlacement]),
+    (prompt, images): (&[i32], &[ImagePlacement]),
     positions: impl Iterator<Item = usize>,
 ) -> Option<usize> {
-    let shared = held.iter().zip(prompt).take_while(|(a, b)| a == b).count();
+    let mut shared = held.iter().zip(prompt).take_while(|(a, b)| a == b).count();
+    for at in 0..held_images.len().max(images.len()) {
+        let (a, b) = (held_images.get(at), images.get(at));
+        if a != b {
+            let starts = a.into_iter().chain(b).map(|image| image.start);
+            shared = shared.min(starts.min().unwrap_or(shared));
+            break;
+        }
+    }
     let limit = shared.min(prompt.len().saturating_sub(1));
     positions
         .take_while(|&at| at <= limit)
@@ -151,7 +166,10 @@ impl Sequence {
 
 /// One card's `qwen4exp` model, prebuilt passes and live sequences.
 pub(crate) struct Qwen4Runtime {
+    ctx: Arc<CudaContext>,
     stream: Arc<CudaStream>,
+    /// The vision tower, with `--mmproj`.
+    tower: Option<Tower>,
     model: Qwen4Model,
     /// Prefill passes, widest first: every power of two down to one, which
     /// is also the decode step.
@@ -199,8 +217,8 @@ impl Qwen4Runtime {
         if runtime.spec.is_some() || runtime.mtp_drafts > 0 || runtime.dflash.is_some() {
             return Err(refuse("speculative decoding"));
         }
-        if runtime.mmproj.is_some() {
-            return Err(refuse("images"));
+        if runtime.mmproj.is_some() && !Qwen4Model::SERVES_IMAGES {
+            return Err(refuse("images in this build"));
         }
         let placement = match config.qwen4 {
             Some(q4) => match q4.engram_store {
@@ -293,9 +311,23 @@ impl Qwen4Runtime {
             runtime.retention_interval.max(1),
             SnapshotArenaSize::NONE,
         )?;
+        // After the passes: on a card this full, the model comes first.
+        let tower = match runtime.mmproj.as_deref() {
+            Some(path) => Some(Tower::load(
+                &ctx,
+                &stream,
+                path,
+                &config,
+                runtime.max_image_patches,
+                config.qwen4.is_some_and(|q4| q4.vision_on_demand),
+            )?),
+            None => None,
+        };
         let vocab = config.vocab_size;
         Ok(Self {
+            ctx,
             stream,
+            tower,
             model,
             passes,
             sequences: HashMap::with_capacity(runtime.max_batch * 4),
@@ -349,9 +381,33 @@ impl Qwen4Runtime {
                 vocab: self.vocab,
             });
         }
-        if !images.is_empty() {
-            return Err(RuntimeError::VisionNotEnabled);
-        }
+        let placements: Vec<ImagePlacement> = images.iter().map(|i| i.placement).collect();
+        let image_rows = if images.is_empty() {
+            None
+        } else {
+            let tower = self.tower.as_mut().ok_or(RuntimeError::VisionNotEnabled)?;
+            validate_placements(&placements, prompt.len()).map_err(RuntimeError::ImagePlacement)?;
+            // The n-gram embedding reads an image position as the token
+            // the prompt holds there, which has to be the one it was
+            // trained to see.
+            let expected = self
+                .model
+                .config()
+                .qwen4
+                .and_then(|q4| q4.engram)
+                .map(|engram| engram.image_token as i32);
+            let held = |image: &ImagePlacement| {
+                expected.is_none_or(|token| {
+                    prompt[image.start..image.end()].iter().all(|&t| t == token)
+                })
+            };
+            if !placements.iter().all(held) {
+                return Err(RuntimeError::ImagePlacement(
+                    "an image's positions do not hold the model's image token".into(),
+                ));
+            }
+            Some(tower.encode(&self.ctx, &self.stream, &images)?)
+        };
         // The whole sequence's cache, reserved for its whole life.
         let full = req.full_seq_len() as usize;
         // The resident this prompt shares the most restorable positions
@@ -363,7 +419,11 @@ impl Qwen4Runtime {
             .filter(|(_, resident)| resident.state.max_seq() >= full)
             .filter_map(|(index, resident)| {
                 let positions = resident.checkpoints.iter().map(Qwen4Checkpoint::position);
-                let checkpoint = resume_point(&resident.tokens, &prompt, positions)?;
+                let checkpoint = resume_point(
+                    (&resident.tokens, resident.state.image_placements()),
+                    (&prompt, &placements),
+                    positions,
+                )?;
                 Some((index, checkpoint))
             })
             .max_by_key(|&(index, checkpoint)| {
@@ -411,6 +471,17 @@ impl Qwen4Runtime {
                 (state, Vec::with_capacity(self.per_sequence))
             }
         };
+        let mut state = state;
+        match image_rows {
+            Some(rows) => state.set_images(
+                &self.stream,
+                &self.model,
+                placements,
+                rows,
+                self.passes[0].0,
+            )?,
+            None => state.clear_images(),
+        }
         let prefilled = state.position();
         let prompt_len = prompt.len();
         // Room for every token it may decode, so that recording one does
@@ -699,7 +770,7 @@ impl Qwen4Runtime {
 
 #[cfg(test)]
 mod tests {
-    use super::{resume_point, thinned};
+    use super::{ImagePlacement, resume_point, thinned};
 
     /// What a sequence holds after passing every boundary up to
     /// `boundaries`, with `buffers` checkpoints to its name.
@@ -747,7 +818,9 @@ mod tests {
     #[test]
     fn a_request_resumes_at_the_last_checkpoint_inside_what_it_shares() {
         let held: Vec<i32> = (0..100).collect();
-        let at = |prompt: &[i32]| resume_point(&held, prompt, [20, 40, 60, 80].into_iter());
+        let at = |prompt: &[i32]| {
+            resume_point((&held, &[]), (prompt, &[]), [20, 40, 60, 80].into_iter())
+        };
         // A longer prompt that begins the same: the last checkpoint.
         let longer: Vec<i32> = (0..150).collect();
         assert_eq!(at(&longer), Some(3));
@@ -762,5 +835,37 @@ mod tests {
         assert_eq!(at(&held[..60]), Some(1));
         assert_eq!(at(&held[..61]), Some(2));
         assert_eq!(at(&[]), None);
+    }
+
+    #[test]
+    fn two_prompts_share_nothing_past_an_image_they_do_not_both_hold() {
+        // An image is one token repeated, whatever the picture.
+        let tokens: Vec<i32> = (0..100)
+            .map(|i| if (30..46).contains(&i) { 7 } else { i })
+            .collect();
+        let image = |start: usize, content_hash: u64| ImagePlacement {
+            start,
+            grid_h: 4,
+            grid_w: 4,
+            content_hash,
+        };
+        let at = |held: &[ImagePlacement], new: &[ImagePlacement]| {
+            resume_point(
+                (&tokens, held),
+                (&tokens, new),
+                [20, 40, 60, 80].into_iter(),
+            )
+        };
+        // The same picture in the same place: as far as the tokens go.
+        assert_eq!(at(&[image(30, 1)], &[image(30, 1)]), Some(3));
+        // Another picture there, or none: up to where it starts.
+        assert_eq!(at(&[image(30, 1)], &[image(30, 2)]), Some(0));
+        assert_eq!(at(&[image(30, 1)], &[]), Some(0));
+        assert_eq!(at(&[], &[image(30, 1)]), Some(0));
+        // A second picture that differs: past the first, short of it.
+        let second = |hash| [image(30, 1), image(70, hash)];
+        assert_eq!(at(&second(5), &second(6)), Some(2));
+        // An image before the first checkpoint: nowhere.
+        assert_eq!(at(&[image(10, 1)], &[image(10, 2)]), None);
     }
 }

@@ -519,6 +519,9 @@ pub struct Qwen4Config {
     /// the file: the table is a third of the weights and a position reads
     /// sixteen rows of it.
     pub engram_store: EngramStore,
+    /// Whether the vision tower is put on the device only while a
+    /// request's images are encoded. A serving choice.
+    pub vision_on_demand: bool,
 }
 
 /// Where a `qwen4exp` model's n-gram table is held while serving.

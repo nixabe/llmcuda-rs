@@ -89,7 +89,7 @@ pub mod speculative;
 pub mod state;
 #[cfg(feature = "device")]
 pub(crate) mod viewslice;
-#[cfg(any(feature = "qwen", feature = "inkling-vision"))]
+#[cfg(any(feature = "qwen", feature = "inkling-vision", feature = "qwen4-hip"))]
 pub mod vision;
 #[cfg(feature = "qwen")]
 pub mod weights;

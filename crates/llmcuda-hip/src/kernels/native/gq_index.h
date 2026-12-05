@@ -6,15 +6,19 @@
 // Store a normalized indexer row: thread `j` holds `y`, element `j`; the
 // first `2 * half` are rotated to `position` as the reference's
 // index_rotate rotates them (the angle in f64), the rest stored as they are.
-// `vals` is `blockDim.x` floats of shared scratch.
+// With `triple`, a `(t, h, w)`, a pair is rotated to the one of those
+// gq_mrope_position names instead. `vals` is `blockDim.x` floats of shared
+// scratch.
 __device__ __forceinline__ void gq_index_store(float* v, float y, float* vals, int half,
-                                               double position, float theta) {
+                                               double position, float theta,
+                                               const int* triple, int s1, int s2) {
   const int j = threadIdx.x;
   vals[j] = y;
   __syncthreads();
   if (j < half) {
     const double freq = pow((double)theta, -2.0 * (double)j / (double)(2 * half));
-    const double angle = position * freq;
+    const double at = triple ? (double)gq_mrope_position(triple, j, s1, s2) : position;
+    const double angle = at * freq;
     const float sin_a = (float)sin(angle);
     const float cos_a = (float)cos(angle);
     const float x0 = vals[j];
@@ -32,7 +36,8 @@ __device__ __forceinline__ void gq_index_store(float* v, float y, float* vals, i
 // element rather than one per row. grid: (positions, heads). block: `d`.
 extern "C" __global__ void gq_index_query(float* __restrict__ q, const float* __restrict__ weight,
                                           const int* __restrict__ first_position, int d,
-                                          float eps, int rotated, float theta) {
+                                          float eps, int rotated, float theta,
+                                          const int* __restrict__ mrope, int s1, int s2) {
   __shared__ float red[32];
   __shared__ float vals[1024];
   const int row = blockIdx.x, j = threadIdx.x;
@@ -41,18 +46,23 @@ extern "C" __global__ void gq_index_query(float* __restrict__ q, const float* __
   const float total = gq_block_sum(x * x, red);
   const float scale = 1.0f / sqrtf(total / (float)d + eps);
   gq_index_store(v, x * scale * weight[j], vals, rotated / 2,
-                 (double)(*first_position + row), theta);
+                 (double)(*first_position + row), theta, mrope ? mrope + 3 * row : nullptr, s1,
+                 s2);
 }
 
 // The indexer's block keys for the blocks a pass of `t` positions completes,
 // and the carry for the one it leaves open: qwen4.h's q4_index_pool with a
 // thread per element, the blocks in turn. The carry is read and written by
-// the thread of its element only. grid: 1. block: `d`.
+// the thread of its element only. With `mrope`, `[blocks completed][3]`, a
+// block's key is rotated to the `(t, h, w)` of its first member, given
+// there: the member may be an image's, or text behind one, and before this
+// pass. grid: 1. block: `d`.
 extern "C" __global__ void gq_index_pool(const float* __restrict__ raw, float* __restrict__ partial,
                                          float* __restrict__ pooled,
                                          const float* __restrict__ weight,
                                          const int* __restrict__ first_position, int t, int d,
-                                         int block, float eps, int rotated, float theta) {
+                                         int block, float eps, int rotated, float theta,
+                                         const int* __restrict__ mrope, int s1, int s2) {
   __shared__ float red[32];
   __shared__ float vals[1024];
   const int j = threadIdx.x;
@@ -73,7 +83,7 @@ extern "C" __global__ void gq_index_pool(const float* __restrict__ raw, float* _
     const float total = gq_block_sum(key * key, red);
     const float scale = 1.0f / sqrtf(total / (float)d + eps);
     gq_index_store(pooled + (long long)b * d, key * scale * weight[j], vals, rotated / 2,
-                   (double)(b * block), theta);
+                   (double)(b * block), theta, mrope ? mrope + 3 * i : nullptr, s1, s2);
   }
   const int open = (first_block + complete) * block;
   float sum = complete == 0 ? carry : 0.0f;

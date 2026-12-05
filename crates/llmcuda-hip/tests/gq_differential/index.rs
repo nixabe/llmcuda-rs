@@ -115,6 +115,7 @@ fn indexer_case(ix: llmcuda_hip::kernels::qwen4::Indexer, pieces: &[usize]) {
             Span::of(&position, &stream),
             at,
             t,
+            None,
         )
         .unwrap();
         gq.index_query(
@@ -124,6 +125,7 @@ fn indexer_case(ix: llmcuda_hip::kernels::qwen4::Indexer, pieces: &[usize]) {
             Span::of(&d_q_norm, &stream),
             Span::of(&position, &stream),
             t,
+            None,
         )
         .unwrap();
         let what = format!("indexer queries at {at}..{}", at + t);
@@ -211,6 +213,149 @@ fn indexer_case(ix: llmcuda_hip::kernels::qwen4::Indexer, pieces: &[usize]) {
             Hip::download(&stream, got).unwrap(),
             Hip::download(&stream, want).unwrap(),
         );
+        let max = got
+            .iter()
+            .zip(&want)
+            .map(|(g, w)| (g - w).abs())
+            .fold(0f32, f32::max);
+        compare(what, &got, &want);
+        assert!(max < 1e-4, "{what}: max-abs {max}");
+    }
+}
+
+/// The indexer's queries and block keys at the positions of a sequence with
+/// images, against the reference's arithmetic: RMS norm, then
+/// `llmcuda_kernels::mrope::apply_imrope` at a row's `(t, h, w)`, a block's
+/// key (the mean of its members' raw keys, normalized) at its first
+/// member's. Fed in pieces that leave a block open and complete several.
+#[test]
+fn the_indexer_rotates_to_image_positions() {
+    use llmcuda_hip::kernels::qwen4::Indexer;
+    use llmcuda_kernels::mrope::{MropePos, apply_imrope};
+    use llmcuda_kernels::norm::rms_norm;
+    if !llmcuda_hip::device::driver_available() {
+        println!("SKIPPED: no HIP runtime present");
+        return;
+    }
+    let ix = Indexer {
+        heads: 4,
+        dim: 128,
+        block: 4,
+        keep: 4,
+        rope_dim: 64,
+        theta: 1e7,
+        eps: 1e-6,
+    };
+    let sections = [11u32, 11, 10];
+    let ctx = Hip::open(0).expect("device 0");
+    let stream = Hip::default_stream(&ctx);
+    let gq = GqKernels::new(&ctx, &[], &[]).expect("compiles");
+    let pieces = [3usize, 10, 1, 1, 13, 4];
+    let total: usize = pieces.iter().sum();
+    let blocks = total / ix.block;
+    let mut rng = Rng(53);
+    let mut fill = |n: usize| -> Vec<f32> { (0..n).map(|_| rng.uniform()).collect() };
+    let raw = fill(total * ix.dim);
+    let width = ix.heads * ix.dim;
+    let queries = fill(total * width);
+    let k_norm: Vec<f32> = fill(ix.dim).iter().map(|v| 1.0 + 0.5 * v).collect();
+    let q_norm: Vec<f32> = fill(ix.dim).iter().map(|v| 1.0 + 0.5 * v).collect();
+    // Positions that fall behind the row and differ among the three, as
+    // an image's and the text after it do.
+    let place = |p: usize| {
+        let p = p as u32;
+        MropePos {
+            t: p / 2,
+            h: p / 2 + p % 5,
+            w: p / 2 + p % 3,
+        }
+    };
+    let triple = |p: usize| {
+        let at = place(p);
+        [at.t as i32, at.h as i32, at.w as i32]
+    };
+    let rope =
+        |v: &[f32], p: usize| apply_imrope(v, place(p), ix.rope_dim as u32, sections, ix.theta);
+    let d_k_norm = Hip::upload(&stream, &k_norm).unwrap();
+    let d_q_norm = Hip::upload(&stream, &q_norm).unwrap();
+    let partial = Hip::alloc_zeros::<f32>(&stream, ix.dim).unwrap();
+    let pooled = Hip::alloc_zeros::<f32>(&stream, blocks * ix.dim).unwrap();
+    let mut got_q = Vec::new();
+    let mut at = 0;
+    for &t in &pieces {
+        let position = Hip::upload(&stream, &[at as i32]).unwrap();
+        let d_raw = Hip::upload(&stream, &raw[at * ix.dim..][..t * ix.dim]).unwrap();
+        let d_q = Hip::upload(&stream, &queries[at * width..][..t * width]).unwrap();
+        let rows: Vec<i32> = (at..at + t).flat_map(triple).collect();
+        // One more than a piece can complete, so that a piece completing
+        // none still has a buffer to name.
+        let mut firsts: Vec<i32> = (at / ix.block..(at + t) / ix.block)
+            .flat_map(|b| triple(b * ix.block))
+            .collect();
+        firsts.extend([0; 3]);
+        let d_rows = Hip::upload(&stream, &rows).unwrap();
+        let d_firsts = Hip::upload(&stream, &firsts).unwrap();
+        gq.index_pool(
+            &stream,
+            &ix,
+            Span::of(&d_raw, &stream),
+            Span::of(&partial, &stream),
+            Span::of(&pooled, &stream),
+            Span::of(&d_k_norm, &stream),
+            Span::of(&position, &stream),
+            at,
+            t,
+            Some(Mrope {
+                triples: Span::of(&d_firsts, &stream),
+                sections,
+            }),
+        )
+        .unwrap();
+        gq.index_query(
+            &stream,
+            &ix,
+            Span::of(&d_q, &stream),
+            Span::of(&d_q_norm, &stream),
+            Span::of(&position, &stream),
+            t,
+            Some(Mrope {
+                triples: Span::of(&d_rows, &stream),
+                sections,
+            }),
+        )
+        .unwrap();
+        got_q.extend(Hip::download(&stream, &d_q).unwrap());
+        at += t;
+    }
+    let want_q: Vec<f32> = (0..total * ix.heads)
+        .flat_map(|r| {
+            rope(
+                &rms_norm(&queries[r * ix.dim..][..ix.dim], &q_norm, ix.eps),
+                r / ix.heads,
+            )
+        })
+        .collect();
+    let want_keys: Vec<f32> = (0..blocks)
+        .flat_map(|b| {
+            let mean: Vec<f32> = (0..ix.dim)
+                .map(|j| {
+                    (0..ix.block)
+                        .map(|m| raw[(b * ix.block + m) * ix.dim + j])
+                        .sum::<f32>()
+                        / ix.block as f32
+                })
+                .collect();
+            rope(&rms_norm(&mean, &k_norm, ix.eps), b * ix.block)
+        })
+        .collect();
+    for (what, got, want) in [
+        ("indexer queries at image positions", got_q, want_q),
+        (
+            "indexer block keys at image positions",
+            Hip::download(&stream, &pooled).unwrap(),
+            want_keys,
+        ),
+    ] {
         let max = got
             .iter()
             .zip(&want)

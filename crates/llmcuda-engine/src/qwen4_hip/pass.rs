@@ -114,6 +114,7 @@ impl Qwen4Pass {
             engram_history,
             recent: Vec::new(),
             index,
+            images: None,
         })
     }
 

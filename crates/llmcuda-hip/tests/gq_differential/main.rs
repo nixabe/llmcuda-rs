@@ -17,7 +17,7 @@
 use llmcuda_backend::Backend;
 use llmcuda_gguf::GgmlType;
 use llmcuda_hip::Hip;
-use llmcuda_hip::kernels::gq::{Format, GqKernels, Matrix, Q8_1_BYTES, Span, SparseRows};
+use llmcuda_hip::kernels::gq::{Format, GqKernels, Matrix, Mrope, Q8_1_BYTES, Span, SparseRows};
 use llmcuda_kernels::quant;
 
 /// A deterministic generator: SplitMix64.

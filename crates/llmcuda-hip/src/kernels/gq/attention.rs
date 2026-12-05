@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use llmcuda_backend::{Backend, DeviceAddress, KernelLaunch, PushArg};
 
-use super::{GqError, GqKernels, Span, grid, q8_cache_row_bytes};
+use super::{GqError, GqKernels, Mrope, Span, grid, q8_cache_row_bytes};
 use crate::dev::{Cuda, CudaStream};
 
 /// Bytes one position's row of an attention cache takes: binary16, or with
@@ -58,6 +58,7 @@ impl GqKernels {
         pos0: usize,
         slot0: usize,
         q8: bool,
+        mrope: Option<Mrope<'_>>,
     ) -> Result<(), GqError> {
         if head_dim > 1024 || head_dim % 32 != 0 || rope_dim > head_dim || rope_dim % 2 != 0 {
             return Err(GqError::Shape(format!(
@@ -79,6 +80,7 @@ impl GqKernels {
         let q = q.floats("qk_prep: the rotated queries", tokens * q_heads * head_dim)?;
         let k_cache = k_cache.hold::<u8>("qk_prep: the key cache", cache)?;
         let v_cache = v_cache.hold::<u8>("qk_prep: the value cache", cache)?;
+        let (triples, s1, s2) = Mrope::args(mrope, "qk_prep: the rows' positions", tokens)?;
         let (qh, kvh, d, rd, p0, s0, q8) = (
             q_heads as i32,
             kv_heads as i32,
@@ -105,10 +107,14 @@ impl GqKernels {
             .arg(&eps)
             .arg(&p0)
             .arg(&s0)
-            .arg(&q8);
-        // SAFETY: seventeen arguments in the kernel's order; a block a
+            .arg(&q8)
+            .arg(&triples)
+            .arg(&s1)
+            .arg(&s2);
+        // SAFETY: twenty arguments in the kernel's order; a block a
         // (position, head) below `tokens`, a thread an element of the head,
-        // writing cache row `slot0 + position`: the extents checked above.
+        // reading its position's triple if there are any and writing cache
+        // row `slot0 + position`: the extents checked above.
         unsafe { l.launch(grid(tokens, q_heads + kv_heads, 1, head_dim, 0)) }?;
         Ok(())
     }

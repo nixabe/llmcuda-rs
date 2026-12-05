@@ -18,6 +18,12 @@ impl Run<'_> {
         let a = m.config.attention;
         let (qh, kvh, d) = (a.q_heads as usize, a.kv_heads as usize, a.head_dim as usize);
         let pos = self.pos;
+        // An image-bearing sequence's rows are rotated to their own
+        // `(t, h, w)`, not to the row they take in the cache.
+        let rows_mrope = state
+            .images
+            .as_ref()
+            .map(|i| i.rows_mrope(self.stream, self.pass));
         let qa = self.a(&self.s.qa);
         // Every projection here reads `mixed`: one q8_1 copy at most.
         let input = Input::new(self.a(&self.s.mixed), n, n, qa);
@@ -39,6 +45,10 @@ impl Run<'_> {
                 d_pos,
                 pos,
                 t,
+                state
+                    .images
+                    .as_ref()
+                    .map(|i| i.blocks_mrope(self.stream, self.pass, t)),
             )
             .map_err(err)?;
         let sparse = !ix.is_dense(pos + t - 1);
@@ -60,6 +70,7 @@ impl Run<'_> {
                     self.a(&w.index_q_norm),
                     d_pos,
                     t,
+                    rows_mrope,
                 )
                 .map_err(err)?;
             self.k
@@ -107,6 +118,7 @@ impl Run<'_> {
                 pos,
                 pos,
                 state.kv_q8,
+                rows_mrope,
             )
             .map_err(err)?;
         let rows = if sparse { ix.max_rows_read() } else { pos + t };

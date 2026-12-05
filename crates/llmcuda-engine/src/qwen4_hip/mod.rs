@@ -31,11 +31,14 @@
 mod checkpoint;
 #[path = "../qwen4/serve.rs"]
 pub(crate) mod serve;
+#[path = "../qwen4/tower.rs"]
+mod tower;
 
 mod attention;
 mod engram;
 mod ffn;
 mod gdn;
+mod images;
 mod load;
 mod pass;
 mod profile;
@@ -255,6 +258,10 @@ pub struct Qwen4Model {
 pub const MAX_GROUP: usize = 8;
 
 impl Qwen4Model {
+    /// Whether this build's forward takes a sequence's images: it does
+    /// (`images.rs`).
+    pub const SERVES_IMAGES: bool = true;
+
     /// The model's geometry.
     pub fn config(&self) -> &ModelConfig {
         &self.config
@@ -324,6 +331,8 @@ pub struct Qwen4State {
     recent: Vec<u32>,
     /// An attention layer's indexer block keys and open block's key sum.
     index: Vec<(CudaSlice<f32>, CudaSlice<f32>)>,
+    /// The sequence's images, none for text alone.
+    images: Option<images::Images>,
 }
 
 impl Qwen4State {

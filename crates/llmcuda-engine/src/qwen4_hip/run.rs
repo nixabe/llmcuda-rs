@@ -134,6 +134,9 @@ impl Run<'_> {
             0,
         )
         .map_err(err)?;
+        if let Some(images) = state.images.as_mut() {
+            images.place(self.stream, base, t, group, m.indexer.block)?;
+        }
         // Pass `g`'s residual in place, before its turn and again after.
         let swap = |s: &mut Scratch, g: usize| {
             if g > 0 {
@@ -158,7 +161,7 @@ impl Run<'_> {
         }
         for g in 0..group {
             swap(self.s, g);
-            self.embed(&tokens[g * t..(g + 1) * t])?;
+            self.embed(state, &tokens[g * t..(g + 1) * t], base + g * t)?;
             swap(self.s, g);
         }
         self.mark("embed")?;
@@ -195,8 +198,10 @@ impl Run<'_> {
         head
     }
 
-    /// One pass's embedding, read from the file's mapping, into `residual`.
-    fn embed(&mut self, tokens: &[u32]) -> Result<(), Qwen4Error> {
+    /// One pass's embedding into `residual`: a token's row read from the
+    /// file's mapping, an image position's from the sequence's image rows.
+    /// The pass starts at position `at`.
+    fn embed(&mut self, state: &Qwen4State, tokens: &[u32], at: usize) -> Result<(), Qwen4Error> {
         let (t, m) = (self.t, self.m);
         let g = m.streams;
         let n = g.hidden;
@@ -208,6 +213,9 @@ impl Run<'_> {
         Qwen4Model::host_rows(table, m.embd_ty, n, tokens, &mut self.s.host_rows);
         Cuda::copy_from_host(self.stream, &self.s.host_rows, &mut self.s.embedding, 0)
             .map_err(err)?;
+        if let Some(images) = &state.images {
+            images.inject(self.stream, &mut self.s.embedding, at, t, n)?;
+        }
         // The residual starts as `streams` copies of the embedding: a combine
         // into zeros at weight `2 * sigmoid(0) = 1`.
         let unit = Streams { rank: 0, ..g };

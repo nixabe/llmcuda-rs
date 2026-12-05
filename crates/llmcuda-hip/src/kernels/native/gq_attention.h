@@ -31,16 +31,19 @@ __device__ __forceinline__ void gq_q8_store(int8_t* __restrict__ row, int codes,
 // key is normalized with `kn` and rotated. Rotation is NeoX over the first
 // `rope_dim` dimensions, pair `(j, j + rope_dim / 2)` at frequency
 // `theta^(-2j / rope_dim)` and the position `pos0 + t` — the text case of
-// `llmcuda_kernels::mrope::apply_imrope`. One block a (position, head),
-// `D` threads; `D` is at most 1,024. The caches are binary16, or q8_0
-// with `q8`.
+// `llmcuda_kernels::mrope::apply_imrope`. With `mrope`, `[T][3]`, a
+// position is its row's `(t, h, w)` there and a pair reads the one
+// gq_mrope_position names: the whole of apply_imrope, for a pass of a
+// sequence with images in it. One block a (position, head), `D` threads;
+// `D` is at most 1,024. The caches are binary16, or q8_0 with `q8`.
 extern "C" __global__ void gq_qk_prep(const float* __restrict__ qfull,
                                       const float* __restrict__ kraw,
                                       const float* __restrict__ vraw, const float* __restrict__ qn,
                                       const float* __restrict__ kn, float* __restrict__ q,
                                       void* __restrict__ kcache, void* __restrict__ vcache, int QH,
                                       int KVH, int D, int rope_dim, float theta, float eps,
-                                      int pos0, int slot0, int q8) {
+                                      int pos0, int slot0, int q8,
+                                      const int* __restrict__ mrope, int s1, int s2) {
   __shared__ float red[32];
   __shared__ float vals[1024];
   const int t = blockIdx.x, h = blockIdx.y, j = threadIdx.x;
@@ -67,7 +70,8 @@ extern "C" __global__ void gq_qk_prep(const float* __restrict__ qfull,
   if (j < rope_dim) {
     const int jj = j < half_rd ? j : j - half_rd;
     const float freq = powf(theta, -2.0f * (float)jj / (float)rope_dim);
-    const float ang = (float)(pos0 + t) * freq;
+    const int p = mrope ? gq_mrope_position(mrope + 3 * t, jj, s1, s2) : pos0 + t;
+    const float ang = (float)p * freq;
     const float cs = cosf(ang), sn = sinf(ang);
     const float x0 = vals[jj], x1 = vals[jj + half_rd];
     y = j < half_rd ? x0 * cs - x1 * sn : x0 * sn + x1 * cs;

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use llmcuda_backend::{Backend, KernelLaunch, PushArg};
 
-use super::{GqError, GqKernels, Span, grid};
+use super::{GqError, GqKernels, Mrope, Span, grid};
 use crate::dev::{Cuda, CudaStream};
 use crate::kernels::qwen4::Indexer;
 
@@ -15,6 +15,7 @@ impl GqKernels {
     /// does, a thread an element: `q` is `[positions][heads][ix.dim]`, row `r`
     /// at position `first_position[0] + r`. `weight` is the norm, `ix.dim`
     /// wide.
+    #[allow(clippy::too_many_arguments)]
     pub fn index_query(
         &self,
         stream: &Arc<CudaStream>,
@@ -23,11 +24,13 @@ impl GqKernels {
         weight: Span<'_>,
         first_position: Span<'_>,
         positions: usize,
+        mrope: Option<Mrope<'_>>,
     ) -> Result<(), GqError> {
         check_indexer(ix)?;
         if positions == 0 {
             return Ok(());
         }
+        let (triples, s1, s2) = Mrope::args(mrope, "the queries' positions", positions)?;
         let q = q.floats("the indexer's queries", positions * ix.heads * ix.dim)?;
         let weight = weight.floats("the indexer's query norm", ix.dim)?;
         let first_position = first_position.ints("the pass's first position", 1)?;
@@ -39,10 +42,14 @@ impl GqKernels {
             .arg(&d)
             .arg(&ix.eps)
             .arg(&rotated)
-            .arg(&ix.theta);
-        // SAFETY: seven arguments in the kernel's order; a block a
+            .arg(&ix.theta)
+            .arg(&triples)
+            .arg(&s1)
+            .arg(&s2);
+        // SAFETY: ten arguments in the kernel's order; a block a
         // (position, head) below `positions`, a thread an element of the
-        // head: the extents checked above.
+        // head, reading its position's triple if there are any: the extents
+        // checked above.
         unsafe { l.launch(grid(positions, ix.heads, 1, ix.dim, 0)) }?;
         Ok(())
     }
@@ -53,7 +60,9 @@ impl GqKernels {
     /// from `first_position[0]` on, `pooled` receives the key of every block
     /// the pass completes, `partial` (`ix.dim` wide, as the norm `weight`
     /// is) carries the open block's sum. `host_position` is the position
-    /// `first_position` holds, and bounds the blocks written.
+    /// `first_position` holds, and bounds the blocks written. `mrope`'s
+    /// triples are one for each block the pass completes, its first
+    /// member's.
     #[allow(clippy::too_many_arguments)]
     pub fn index_pool(
         &self,
@@ -66,12 +75,18 @@ impl GqKernels {
         first_position: Span<'_>,
         host_position: usize,
         positions: usize,
+        mrope: Option<Mrope<'_>>,
     ) -> Result<(), GqError> {
         check_indexer(ix)?;
         if positions == 0 {
             return Ok(());
         }
         let complete = (host_position + positions) / ix.block;
+        let (triples, s1, s2) = Mrope::args(
+            mrope,
+            "the completed blocks' positions",
+            complete - host_position / ix.block,
+        )?;
         let raw = raw.floats("the indexer's raw keys", positions * ix.dim)?;
         let partial = partial.floats("the indexer's open block", ix.dim)?;
         let pooled = pooled.floats("the indexer's block keys", complete * ix.dim)?;
@@ -94,10 +109,14 @@ impl GqKernels {
             .arg(&block)
             .arg(&ix.eps)
             .arg(&rotated)
-            .arg(&ix.theta);
-        // SAFETY: eleven arguments in the kernel's order; one block, a
+            .arg(&ix.theta)
+            .arg(&triples)
+            .arg(&s1)
+            .arg(&s2);
+        // SAFETY: fourteen arguments in the kernel's order; one block, a
         // thread an element of a key, writing the keys of the blocks the
-        // pass completes: the extents checked above.
+        // pass completes and reading a triple for each if there are any:
+        // the extents checked above.
         unsafe { l.launch(grid(1, 1, 1, ix.dim, 0)) }?;
         Ok(())
     }

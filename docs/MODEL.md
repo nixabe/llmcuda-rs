@@ -1161,10 +1161,30 @@ way nothing here has yet tuned.
   slots — one slot keeps one conversation. It is per worker: with several,
   a request finds its prefix only on the card that served it, and nothing
   routes it there.
+- **Images**, on the HIP build only (`qwen4_hip/images.rs`; the CUDA
+  forward refuses `--mmproj`). The projector is the Qwen3.6 family's
+  (`qwen3vl_merger`, 2,048 wide) and runs through the same tower
+  (`llmcuda_engine::vision`), at admission. An image position's input is
+  the tower's row in place of the token's embedding, before the streams are
+  made; its cache row, indexer block and n-gram window are by row as text's
+  are, the n-gram embedding reading the `<|image_pad|>` the prompt holds
+  there (the file's `ple.image_token_id`; a request whose image positions
+  hold anything else is refused). What changes is what is rotated — the
+  attention's queries and keys and the indexer's queries go to the
+  position's `(t, h, w)`, and a block key to its first member's — by the
+  rule Qwen3.6 uses (`llmcuda_kernels::mrope`). A text sequence passes no
+  positions and runs the launches it always did. Prefix reuse stops at the
+  first image two prompts do not both hold, at the same place with the
+  same content. Ported from llama.cpp `src/models/qwen4exp.cpp`
+  (`llm_graph_input_qwen4exp_ple::set_input`, `build_layer_attn`'s
+  `build_rope` calls with `inp_pos` and `new_pool_pos`). **Not run**: the
+  kernels' differentials for image positions and a request with an image
+  have not been run on a device.
 - **Not implemented**, and refused at preflight or admission rather than
   approximated: the shared prefix tree's snapshots (nothing is published to
   it, and no snapshot arena is pinned), speculative decoding of any type, the
-  MTP block, images, batched decode, a quantized KV cache.
+  MTP block, images on the CUDA forward, batched decode, a quantized KV
+  cache on the CUDA forward.
 - **Run end to end**, once, through the HTTP server on one RTX 8000
   (`-c 98304 -s 3 --engram device`: 33.1 GiB of weights, 1.3 GiB of prebuilt
   passes): a chat turn with its reasoning split out, a tool call returned

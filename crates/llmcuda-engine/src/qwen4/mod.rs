@@ -46,6 +46,7 @@
 
 mod checkpoint;
 pub(crate) mod serve;
+mod tower;
 
 pub use checkpoint::Qwen4Checkpoint;
 
@@ -188,6 +189,10 @@ pub struct Qwen4Model {
 }
 
 impl Qwen4Model {
+    /// Whether this build's forward takes a sequence's images: it does not;
+    /// the HIP build's does.
+    pub const SERVES_IMAGES: bool = false;
+
     /// Upload every tensor the trunk reads.
     ///
     /// `file` is the first shard of a `qwen4exp` GGUF. `placement` says where
@@ -557,6 +562,27 @@ impl Qwen4State {
     /// Most positions this state can hold.
     pub fn max_seq(&self) -> usize {
         self.max_seq
+    }
+
+    /// Images are the HIP build's forward's ([`Qwen4Model::SERVES_IMAGES`]):
+    /// this one has no rows or positions to give them.
+    pub fn set_images(
+        &mut self,
+        _stream: &Arc<CudaStream>,
+        _model: &Qwen4Model,
+        _placements: Vec<crate::image::ImagePlacement>,
+        _rows: CudaSlice<f32>,
+        _widest: usize,
+    ) -> Result<(), Qwen4Error> {
+        Err(err("this build's qwen4exp forward takes no images"))
+    }
+
+    /// A sequence here never has images.
+    pub fn clear_images(&mut self) {}
+
+    /// The sequence's images' placements: none.
+    pub fn image_placements(&self) -> &[crate::image::ImagePlacement] {
+        &[]
     }
 
     /// Every buffer this state overwrites as it advances, in the order a

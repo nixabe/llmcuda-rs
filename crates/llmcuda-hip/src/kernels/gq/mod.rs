@@ -193,6 +193,11 @@ pub fn source(dense: &[Format], experts: &[Format]) -> String {
             if ty.has_mma() {
                 let _ = writeln!(src, "GQ_MMA_MOE({code})");
             }
+            if let Some(lanes) = expert_block_lanes(code) {
+                for g in EXPERT_ROW_GROUPS.into_iter().filter(|&g| g >= lanes) {
+                    let _ = writeln!(src, "GQ_MOE_ROWS({code}, {g})");
+                }
+            }
         }
     }
     src
@@ -408,6 +413,7 @@ pub struct GqKernels {
     rows: HashMap<(u32, usize), CudaFunction>,
     gate_up: HashMap<(u32, usize), CudaFunction>,
     down: HashMap<(u32, usize), CudaFunction>,
+    down_rows: HashMap<(u32, usize), CudaFunction>,
     float: HashMap<(&'static str, usize), CudaFunction>,
     float_row: HashMap<&'static str, CudaFunction>,
     mma_dense: HashMap<u32, CudaFunction>,
@@ -436,6 +442,19 @@ fn block_lanes(code: u32) -> usize {
         10 | 11 | 23 => 8,
         12..=14 => 16,
         _ => 32,
+    }
+}
+
+/// Lanes a row takes in the short-row expert product (`gq_moe_down_rows`).
+const EXPERT_ROW_GROUPS: [usize; 2] = [8, 16];
+
+/// Lanes one block of an expert stack's format occupies in a vector dot
+/// (`qi / vdr` of gq.h's traits), for the formats the short-row expert
+/// product is built for: the low-bit ones qwen4exp's stacks come in.
+fn expert_block_lanes(code: u32) -> Option<usize> {
+    match code {
+        18 | 21 | 22 => Some(8),
+        _ => None,
     }
 }
 
@@ -502,6 +521,7 @@ impl GqKernels {
             rows: HashMap::new(),
             gate_up: HashMap::new(),
             down: HashMap::new(),
+            down_rows: HashMap::new(),
             float: HashMap::new(),
             float_row: HashMap::new(),
             mma_dense: HashMap::new(),
@@ -541,6 +561,12 @@ impl GqKernels {
                         .insert((code, nc), k(&format!("gq_moe_gate_up_{code}_{nc}"))?);
                     out.down
                         .insert((code, nc), k(&format!("gq_moe_down_{code}_{nc}"))?);
+                }
+                if let Some(lanes) = expert_block_lanes(code) {
+                    for g in EXPERT_ROW_GROUPS.into_iter().filter(|&g| g >= lanes) {
+                        out.down_rows
+                            .insert((code, g), k(&format!("gq_moe_down_rows_{code}_{g}"))?);
+                    }
                 }
                 if ty.has_mma() {
                     out.mma_gate_up

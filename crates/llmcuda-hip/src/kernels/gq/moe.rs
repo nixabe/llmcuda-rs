@@ -6,7 +6,8 @@ use std::sync::Arc;
 use llmcuda_backend::{Backend, DeviceAddress, KernelLaunch, PushArg};
 
 use super::{
-    GqError, GqKernels, MMA_CHUNK, MMA_ROWS, Matrix, Q8_1_BLOCK, Q8_1_BYTES, Span, grid, strided,
+    GqError, GqKernels, MMA_CHUNK, MMA_ROWS, Matrix, Q8_1_BLOCK, Q8_1_BYTES, Span,
+    expert_block_lanes, grid, strided,
 };
 use crate::dev::{Cuda, CudaStream};
 
@@ -340,6 +341,34 @@ impl GqKernels {
             up.rows as i32,
             (up.cols / qk) as i32,
         );
+        // One pair a chunk against rows that leave half a wave or more
+        // idle: several rows a wave.
+        let lanes = expert_block_lanes(code).map(|lanes| lanes * (up.cols / qk));
+        if let Some(g) =
+            lanes.filter(|&g| gate.is_none() && per_token == 1 && chunks.width == 1 && g <= 16)
+            && let Some(f) = self.down_rows.get(&(code, g))
+        {
+            let mut l = Cuda::launch(stream, f);
+            l.arg(&second)
+                .arg(&eb)
+                .arg(&rb)
+                .arg(&y)
+                .arg(&ys)
+                .arg(&chunks.chunks)
+                .arg(&chunks.count)
+                .arg(&chunks.sorted)
+                .arg(&dst)
+                .arg(&nrows)
+                .arg(&kblocks);
+            // SAFETY: eleven arguments in the kernel's order. A group of
+            // lanes is one row of one chunk below the live count: it reads
+            // that row of the chunk's expert and its one pair's
+            // activations (`per_token` is one: checked with the
+            // activations' extent above) and writes the pair's element of
+            // the row, within the extents checked above and by the sort.
+            unsafe { l.launch(grid(up.rows.div_ceil(32 / g), chunks.most(), 1, 32, 0)) }?;
+            return Ok(());
+        }
         let mut l = Cuda::launch(stream, f);
         l.arg(&first)
             .arg(&second)

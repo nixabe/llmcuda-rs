@@ -301,6 +301,55 @@ __device__ __forceinline__ void gq_moe_mv(const uint8_t* __restrict__ vx,
                         nchunks, sorted, dst, nrows, kblocks);                                  \
   }
 
+// The down product of chunks of one pair, for rows too short to fill a
+// wave: a decode step's. An expert's down rows are two superblocks of the
+// low-bit formats, sixteen lanes of dots, and a wave a row left the other
+// sixteen idle. Here a group of `G` lanes takes a row, `32 / G` rows a
+// wave: the same dots a lane in the same order, summed across the group
+// as gq_moe_mv sums them across a wave whose other lanes hold zero.
+template <int T, int G>
+__device__ __forceinline__ void gq_moe_down_rows(const uint8_t* __restrict__ vx,
+                                                 long long expert_bytes, long long row_bytes,
+                                                 const block_q8_1* __restrict__ vy,
+                                                 long long y_stride,
+                                                 const int* __restrict__ chunks,
+                                                 const int* __restrict__ nchunks,
+                                                 const int* __restrict__ sorted,
+                                                 float* __restrict__ dst, int nrows,
+                                                 int kblocks) {
+  typedef gq_traits<T> tr;
+  constexpr int qi = tr::qi, vdr = tr::vdr, qk = tr::qk;
+  constexpr int lanes = qi / vdr;
+  constexpr int per_iter = G / lanes;
+  static_assert(G >= lanes && G <= 32, "a group holds a block's lanes, within a wave");
+  const int c = blockIdx.y;
+  if (c >= nchunks[0]) return;
+  const int e = chunks[3 * c], pair = sorted[chunks[3 * c + 1]];
+  const int sub = threadIdx.x % G;
+  const int row = blockIdx.x * (blockDim.x / G) + threadIdx.x / G;
+  const bool ok = row < nrows;
+  const uint8_t* w = vx + (long long)e * expert_bytes + (long long)(ok ? row : 0) * row_bytes;
+  const block_q8_1* y = vy + (long long)pair * y_stride;
+  float acc = 0.0f;
+  if (ok) {
+    for (int kbx = sub / lanes; kbx < kblocks; kbx += per_iter) {
+      acc += tr::dot(w, y + kbx * (qk / QK8_1), kbx, vdr * (sub % lanes));
+    }
+  }
+  for (int o = G / 2; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+  if (ok && sub == 0) dst[(long long)pair * nrows + row] = acc;
+}
+
+#define GQ_MOE_ROWS(T, G)                                                                       \
+  extern "C" __global__ void gq_moe_down_rows_##T##_##G(                                        \
+      const uint8_t* __restrict__ vx, long long expert_bytes, long long row_bytes,              \
+      const block_q8_1* __restrict__ vy, long long y_stride, const int* __restrict__ chunks,    \
+      const int* __restrict__ nchunks, const int* __restrict__ sorted, float* __restrict__ dst, \
+      int nrows, int kblocks) {                                                                 \
+    gq_moe_down_rows<T, G>(vx, expert_bytes, row_bytes, vy, y_stride, chunks, nchunks, sorted,  \
+                           dst, nrows, kblocks);                                                \
+  }
+
 // `out[t] = sum_k weights[t][k] * expert[t * k_ + k] + sigmoid(gate[t]) *
 // shared[t]`, `n` wide. `shared` may be null (no shared expert); `gate`
 // may be null (an ungated shared expert).

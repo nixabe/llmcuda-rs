@@ -38,7 +38,7 @@ use std::sync::Arc;
 
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Hip;
-use llmcuda_engine_hip::qwen4::{EngramPlacement, Qwen4Model, Qwen4Pass};
+use llmcuda_engine_hip::qwen4::{EngramPlacement, Qwen4Checkpoint, Qwen4Model, Qwen4Pass};
 use llmcuda_kernels::compare::compare;
 use llmcuda_kernels::qwen4;
 
@@ -506,5 +506,100 @@ fn a_group_is_its_passes_one_after_another() {
             r.max_abs_error
         );
         assert_eq!(logits, same, "the logits after {at} positions differ");
+    }
+}
+
+/// A sequence taken back to a checkpoint goes on as it did from there: the
+/// same tokens give the same logits bit for bit, whatever was run past the
+/// checkpoint in between. This is what serving's prefix reuse rests on —
+/// the caches are left as they are, rows past the checkpoint and all, and
+/// only what a checkpoint holds is put back.
+///
+/// The checkpoint is taken mid-way through an indexer block and after
+/// single steps, so the open block's sum, the convolutions' carried inputs
+/// and the n-gram window are all something other than a pass's leavings.
+#[test]
+fn a_rewound_sequence_continues_as_it_did() {
+    let _device = DEVICE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(file) = qwen4_common::model() else {
+        return;
+    };
+    let Ok(ctx) = Hip::open(0) else {
+        println!("SKIPPED: no HIP device");
+        return;
+    };
+    let (file, stream) = (Arc::new(file), Hip::default_stream(&ctx));
+    let wide = 32;
+    let token = |i: u32, salt: u32| (i * 7919 + salt) % 150_000;
+    let model = Qwen4Model::load_with_table(&ctx, &stream, &file, EngramPlacement::Mapped, None, 4)
+        .expect("the model loads");
+    let vocab = model.config().vocab_size as usize;
+    let mut pass = Qwen4Pass::new(&ctx, &stream, &model, wide).expect("a pass");
+    let mut step = Qwen4Pass::new(&ctx, &stream, &model, 1).expect("a step");
+    let read = |logits: &_| {
+        let mut got = vec![0.0f32; vocab];
+        Hip::copy_to_host(&stream, logits, 0, &mut got).expect("read back");
+        Hip::synchronize(&stream).expect("the device finishes");
+        got
+    };
+    let mut state = pass.new_state(&stream, &model, 512).expect("a sequence");
+    // Three passes and five steps: position 101.
+    let head: Vec<u32> = (0..3 * wide as u32 + 5).map(|i| token(i, 13)).collect();
+    for piece in head[..3 * wide].chunks(wide) {
+        pass.run(&stream, &model, &mut state, piece)
+            .expect("the pass runs");
+    }
+    for at in 3 * wide..head.len() {
+        step.run(&stream, &model, &mut state, &head[at..=at])
+            .expect("the step runs");
+    }
+    let mut checkpoint = Qwen4Checkpoint::new(&model);
+    state.save(&stream, &mut checkpoint).expect("saved");
+    assert_eq!(checkpoint.position(), head.len());
+
+    // What follows the checkpoint: six steps, then a pass.
+    let mut follow = |state: &mut _, salt: u32| {
+        let tail: Vec<u32> = (0..6 + wide as u32).map(|i| token(i, salt)).collect();
+        let mut out = Vec::new();
+        for at in 0..6 {
+            step.run(&stream, &model, state, &tail[at..=at])
+                .expect("the step runs");
+            out.push(read(step.logits()));
+        }
+        pass.run(&stream, &model, state, &tail[6..])
+            .expect("the pass runs");
+        out.push(read(pass.logits()));
+        out
+    };
+    let first = follow(&mut state, 101);
+    assert_eq!(state.position(), head.len() + 6 + wide);
+
+    // Back, and the same again.
+    state.rewind(&stream, &checkpoint).expect("rewound");
+    assert_eq!(state.position(), head.len());
+    let again = follow(&mut state, 101);
+    // Back, other tokens over the same rows, back, and the same again.
+    state.rewind(&stream, &checkpoint).expect("rewound");
+    let other = follow(&mut state, 977);
+    state.rewind(&stream, &checkpoint).expect("rewound");
+    let third = follow(&mut state, 101);
+
+    assert_ne!(first.last(), other.last(), "other tokens, other logits");
+    for (at, want) in first.iter().enumerate() {
+        let r = compare(&again[at], want);
+        println!(
+            "{} past the checkpoint: rewound against straight through, max-abs {:e}",
+            at + 1,
+            r.max_abs_error
+        );
+        assert_eq!(&again[at], want, "the logits {} past it differ", at + 1);
+        assert_eq!(
+            &third[at],
+            want,
+            "the logits {} past it differ after other tokens were run there",
+            at + 1
+        );
     }
 }

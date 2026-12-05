@@ -27,6 +27,8 @@
 //! in the file. All passes share one scratch, sized for the widest; the MTP
 //! block is never loaded.
 
+#[path = "../qwen4/checkpoint.rs"]
+mod checkpoint;
 #[path = "../qwen4/serve.rs"]
 pub(crate) mod serve;
 
@@ -40,6 +42,7 @@ mod profile;
 mod run;
 mod scratch;
 
+pub use checkpoint::Qwen4Checkpoint;
 pub use profile::Profile;
 
 use std::cell::RefCell;
@@ -332,6 +335,39 @@ impl Qwen4State {
     /// Most positions this state can hold.
     pub fn max_seq(&self) -> usize {
         self.max_seq
+    }
+
+    /// Every buffer this state overwrites as it advances, in the order a
+    /// checkpoint holds them (`checkpoint.rs`): each Gated DeltaNet layer's
+    /// recurrent state and convolution inputs, each indexer's open block,
+    /// the n-gram convolution's history.
+    fn each_carried(
+        &self,
+        f: &mut dyn FnMut(&CudaSlice<f32>) -> Result<(), Qwen4Error>,
+    ) -> Result<(), Qwen4Error> {
+        for (recurrent, conv) in &self.gdn {
+            f(recurrent)?;
+            f(conv)?;
+        }
+        for (_, open) in &self.index {
+            f(open)?;
+        }
+        self.engram_history.as_ref().map_or(Ok(()), f)
+    }
+
+    /// As [`Self::each_carried`], to write them.
+    fn each_carried_mut(
+        &mut self,
+        f: &mut dyn FnMut(&mut CudaSlice<f32>) -> Result<(), Qwen4Error>,
+    ) -> Result<(), Qwen4Error> {
+        for (recurrent, conv) in &mut self.gdn {
+            f(recurrent)?;
+            f(conv)?;
+        }
+        for (_, open) in &mut self.index {
+            f(open)?;
+        }
+        self.engram_history.as_mut().map_or(Ok(()), f)
     }
 }
 

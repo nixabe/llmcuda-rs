@@ -122,7 +122,14 @@ pub struct RuntimeConfig {
     /// The pinned host snapshot arena. No intervals disables retention, and
     /// with it prefix sharing: a sequence that cannot check one out simply
     /// stops snapshotting and serves normally.
+    ///
+    /// qwen4exp publishes no snapshots and reads `states` alone: how many
+    /// checkpoints of a sequence's recurrent state it keeps in host memory
+    /// (`qwen4::serve`), none disabling its resumption.
     pub snapshot_slots: crate::state::SnapshotArenaSize,
+    /// Most positions a slot's sequence may reserve: its share of the
+    /// context. qwen4exp makes a sequence it will keep for this many.
+    pub sequence_ceiling: usize,
     /// Whether the end-of-turn token ends a sequence. A fixed-width
     /// throughput benchmark sets this false so its measurement cannot
     /// silently shrink.
@@ -692,7 +699,9 @@ enum RuntimeCommand {
         sampling: SamplingParams,
         constraint: Option<Box<ToolConstraint>>,
         decision: Option<DecisionSpans>,
-        reply: SyncSender<Result<(), RuntimeError>>,
+        /// How many of the prompt's tokens the runtime already had computed:
+        /// zero, but for qwen4exp resuming a sequence it kept.
+        reply: SyncSender<Result<u32, RuntimeError>>,
     },
     Remove {
         id: RequestId,
@@ -794,7 +803,7 @@ impl DeviceRuntimeHandle {
                                             runtime.admit(req, prompt, images, sampling, constraint)
                                         }
                                     };
-                                    let _ = reply.send(result);
+                                    let _ = reply.send(result.map(|()| 0));
                                 }
                                 RuntimeCommand::Remove { id, reply } => {
                                     let _ = reply.send(runtime.remove(id));
@@ -875,7 +884,7 @@ impl DeviceRuntimeHandle {
                             } else {
                                 runtime.admit(req, prompt, images, sampling, constraint)
                             };
-                            let _ = reply.send(result);
+                            let _ = reply.send(result.map(|()| 0));
                         }
                         RuntimeCommand::Remove { id, reply } => {
                             let _ = reply.send(runtime.remove(id));
@@ -904,9 +913,10 @@ impl DeviceRuntimeHandle {
     }
 
     /// [`Self::spawn`] for `qwen4exp`: the same thread, channel and commands
-    /// over [`crate::qwen4::serve::Qwen4Runtime`]. That runtime keeps no
-    /// snapshots, so a resume, a decision and a snapshot request are
-    /// answered with an error rather than run.
+    /// over [`crate::qwen4::serve::Qwen4Runtime`]. That runtime publishes no
+    /// snapshots, so a resume from one, a decision and a snapshot request
+    /// are answered with an error rather than run; what it resumes is a
+    /// sequence it kept itself, and its admission says how far.
     #[cfg(any(feature = "qwen", feature = "qwen4-hip"))]
     fn spawn_qwen4(
         device_ordinal: usize,
@@ -993,6 +1003,8 @@ impl DeviceRuntimeHandle {
         receive.recv().map_err(|_| RuntimeError::RuntimeStopped)
     }
 
+    /// Admit a sequence. The count returned is how many of its prompt's
+    /// tokens the runtime already had computed and will not run again.
     pub fn admit(
         &self,
         req: NewRequest,
@@ -1000,7 +1012,7 @@ impl DeviceRuntimeHandle {
         images: Vec<SequenceImage>,
         sampling: SamplingParams,
         constraint: Option<Box<ToolConstraint>>,
-    ) -> Result<(), RuntimeError> {
+    ) -> Result<u32, RuntimeError> {
         self.request(|reply| RuntimeCommand::Admit {
             req,
             prompt,
@@ -1031,6 +1043,7 @@ impl DeviceRuntimeHandle {
             decision: Some(spans),
             reply,
         })?
+        .map(|_| ())
     }
 
     pub fn admit_restored(
@@ -1052,6 +1065,7 @@ impl DeviceRuntimeHandle {
             decision: None,
             reply,
         })?
+        .map(|_| ())
     }
 
     pub fn remove(&self, id: RequestId) -> Result<bool, RuntimeError> {
@@ -1101,6 +1115,7 @@ impl DeviceRuntime {
             draft_p_min,
             retention_interval,
             snapshot_slots,
+            sequence_ceiling: _,
             stop_on_eos,
             mmproj,
             engram_table: _,

@@ -6,11 +6,20 @@
 //! engine above it are unchanged. Every token is chosen on the host from a
 //! row of logits, greedy or sampled, grammar applied first.
 //!
-//! What it does not do, each refused where it is asked for: prefix
-//! snapshots (a request never resumes from another's cache), images,
-//! decision requests, and drafting of any kind. A decode step advances its
-//! sequences one after another through the one-position pass: the weights
-//! are read once a sequence, not once a step.
+//! What it does not do, each refused where it is asked for: the shared
+//! prefix tree's snapshots, images, decision requests, and drafting of any
+//! kind. A decode step advances its sequences one after another through the
+//! one-position pass: the weights are read once a sequence, not once a step.
+//!
+//! A request does resume from an earlier one's cache, by another route. A
+//! sequence that ends stays on the device, a [`Resident`], with host copies
+//! of its recurrent state at the retention boundaries it passed
+//! ([`Qwen4Checkpoint`]); a request whose prompt begins as that sequence did
+//! takes the state over and starts at the last such boundary the two share.
+//! The caches themselves never leave the device, which is what makes this
+//! affordable on one card: a checkpoint is the recurrent state alone. It is
+//! per runtime, so with several workers a request finds its prefix only on
+//! the worker that served it.
 //!
 //! Nothing is allocated per step. Prefill passes are prebuilt at every power
 //! of two up to [`SERVING_PASS_ROWS`], so a grant of any length is a handful
@@ -31,7 +40,7 @@ use llmcuda_model::config::EngramStore;
 use llmcuda_sched::request::{BatchDescription, NewRequest, RequestId};
 use smallvec::SmallVec;
 
-use super::{EngramPlacement, Qwen4Error, Qwen4Model, Qwen4Pass, Qwen4State};
+use super::{EngramPlacement, Qwen4Checkpoint, Qwen4Error, Qwen4Model, Qwen4Pass, Qwen4State};
 use crate::image::SequenceImage;
 use crate::runtime::{RuntimeConfig, RuntimeError, RuntimeStep};
 use crate::sampling::{Sampler, SamplingParams};
@@ -58,7 +67,9 @@ impl From<Qwen4Error> for RuntimeError {
 
 struct Sequence {
     state: Qwen4State,
-    prompt: Vec<i32>,
+    /// The prompt, then every decoded token the state has consumed.
+    tokens: Vec<i32>,
+    prompt_len: usize,
     prefilled: usize,
     /// The token the next decode step consumes: the last one emitted.
     next_token: Option<i32>,
@@ -66,6 +77,59 @@ struct Sequence {
     max_output: u32,
     sampler: Option<Sampler>,
     constraint: Option<Box<ToolConstraint>>,
+    /// Where this sequence can be resumed, ascending.
+    checkpoints: Vec<Qwen4Checkpoint>,
+}
+
+/// A sequence that has ended, its state still on the device for a request
+/// that begins as it did.
+struct Resident {
+    state: Qwen4State,
+    /// The tokens the state consumed, one a position.
+    tokens: Vec<i32>,
+    /// Ascending, and never empty: a sequence with none is not kept.
+    checkpoints: Vec<Qwen4Checkpoint>,
+    /// When it ended, on the runtime's clock: the oldest gives way first.
+    retired: u64,
+}
+
+/// Which of a sequence's checkpoints, at `positions` ascending, gives way to
+/// a new one at `incoming` when there is no buffer free: the one whose
+/// neighbours are closest together, the earliest of equals.
+///
+/// What is left is spaced evenly, at twice the distance each time the
+/// sequence outgrows its buffers, and always includes the newest — which is
+/// the one a conversation's next turn resumes from.
+fn thinned(positions: impl Iterator<Item = usize>, incoming: usize) -> Option<usize> {
+    let mut best: Option<(usize, usize)> = None;
+    let mut before = 0;
+    let mut positions = positions.enumerate().peekable();
+    while let Some((index, at)) = positions.next() {
+        let after = positions.peek().map_or(incoming, |&(_, next)| next);
+        let gap = after - before;
+        if best.is_none_or(|(least, _)| gap < least) {
+            best = Some((gap, index));
+        }
+        before = at;
+    }
+    best.map(|(_, index)| index)
+}
+
+/// Where a request for `prompt` resumes a sequence that consumed `held`:
+/// the last of its checkpoints, at `positions` ascending, inside what the
+/// two share, and before the prompt's last token — whose logits are the
+/// first output's, so it is always run.
+fn resume_point(
+    held: &[i32],
+    prompt: &[i32],
+    positions: impl Iterator<Item = usize>,
+) -> Option<usize> {
+    let shared = held.iter().zip(prompt).take_while(|(a, b)| a == b).count();
+    let limit = shared.min(prompt.len().saturating_sub(1));
+    positions
+        .take_while(|&at| at <= limit)
+        .count()
+        .checked_sub(1)
 }
 
 impl Sequence {
@@ -99,8 +163,23 @@ pub(crate) struct Qwen4Runtime {
     pass_tokens: Vec<u32>,
     eos: SmallVec<[i32; 2]>,
     vocab: u32,
-    /// Holds nothing: this runtime keeps no snapshots.
+    /// Holds nothing: this runtime publishes no snapshots.
     arena: SnapshotArena,
+    /// Ended sequences a request may resume. With the live ones, never more
+    /// than `width`: each holds a whole sequence's caches.
+    residents: Vec<Resident>,
+    /// Checkpoint buffers no sequence holds.
+    spare: Vec<Qwen4Checkpoint>,
+    /// Positions between checkpoints, or zero: nothing is kept.
+    retain: usize,
+    /// Most checkpoints one sequence takes before it thins its own.
+    per_sequence: usize,
+    /// Positions a kept sequence's caches are made for: a slot's share of
+    /// the context, so that any request the slot admits can take it over.
+    ceiling: usize,
+    /// Sequences this runtime serves at once.
+    width: usize,
+    clock: u64,
 }
 
 impl Qwen4Runtime {
@@ -172,6 +251,10 @@ impl Qwen4Runtime {
                 .reserve_group(&stream, &model, SERVING_GROUP_PASSES)?;
         }
         Cuda::synchronize(&stream)?;
+        let checkpoints = runtime.snapshot_slots.states;
+        let spare: Vec<Qwen4Checkpoint> = (0..checkpoints)
+            .map(|_| Qwen4Checkpoint::new(&model))
+            .collect();
         tracing::info!(
             "device {device_ordinal} qwen4exp: weights {:.0} MiB (n-gram table {}), \
              {} passes up to {} rows {:.0} MiB",
@@ -185,6 +268,14 @@ impl Qwen4Runtime {
             passes[0].0,
             mib(used()? - after_weights),
         );
+        if checkpoints > 0 {
+            tracing::info!(
+                "device {device_ordinal} qwen4exp: {checkpoints} checkpoints of {:.1} MiB in \
+                 host memory, one every {} tokens",
+                mib(model.checkpoint_floats() as u64 * 4),
+                runtime.retention_interval.max(1),
+            );
+        }
 
         let mut eos: SmallVec<[i32; 2]> = SmallVec::new();
         if runtime.stop_on_eos {
@@ -214,6 +305,17 @@ impl Qwen4Runtime {
             eos,
             vocab,
             arena,
+            residents: Vec::with_capacity(runtime.max_batch),
+            spare,
+            retain: if checkpoints > 0 {
+                runtime.retention_interval.max(1)
+            } else {
+                0
+            },
+            per_sequence: (checkpoints / runtime.max_batch).max(1),
+            ceiling: runtime.sequence_ceiling,
+            width: runtime.max_batch,
+            clock: 0,
         })
     }
 
@@ -228,7 +330,7 @@ impl Qwen4Runtime {
         images: Vec<SequenceImage>,
         sampling: SamplingParams,
         constraint: Option<Box<ToolConstraint>>,
-    ) -> Result<(), RuntimeError> {
+    ) -> Result<u32, RuntimeError> {
         if self.sequences.contains_key(&req.id) {
             return Err(RuntimeError::DuplicateRequest(req.id));
         }
@@ -251,33 +353,170 @@ impl Qwen4Runtime {
             return Err(RuntimeError::VisionNotEnabled);
         }
         // The whole sequence's cache, reserved for its whole life.
-        let max_seq = req.full_seq_len() as usize;
-        // The one device allocation a request can cause, here at admission:
-        // score scratch for a sequence longer than any before it.
-        for (_, pass) in &mut self.passes {
-            pass.reserve(&self.stream, &self.model, max_seq)?;
-        }
-        let state = self.passes[0]
-            .1
-            .new_state(&self.stream, &self.model, max_seq)?;
+        let full = req.full_seq_len() as usize;
+        // The resident this prompt shares the most restorable positions
+        // with, and which of its checkpoints that is.
+        let resume = self
+            .residents
+            .iter()
+            .enumerate()
+            .filter(|(_, resident)| resident.state.max_seq() >= full)
+            .filter_map(|(index, resident)| {
+                let positions = resident.checkpoints.iter().map(Qwen4Checkpoint::position);
+                let checkpoint = resume_point(&resident.tokens, &prompt, positions)?;
+                Some((index, checkpoint))
+            })
+            .max_by_key(|&(index, checkpoint)| {
+                self.residents[index].checkpoints[checkpoint].position()
+            });
+        let (state, checkpoints) = match resume {
+            Some((index, checkpoint)) => {
+                let mut resident = self.residents.swap_remove(index);
+                self.spare
+                    .extend(resident.checkpoints.drain(checkpoint + 1..));
+                let at = &resident.checkpoints[checkpoint];
+                if let Err(error) = resident.state.rewind(&self.stream, at) {
+                    self.spare.append(&mut resident.checkpoints);
+                    return Err(error.into());
+                }
+                tracing::info!(
+                    "qwen4exp: request {} resumes at {} of its {} prompt tokens",
+                    req.id.0,
+                    at.position(),
+                    prompt.len(),
+                );
+                (resident.state, resident.checkpoints)
+            }
+            None => {
+                // A new sequence's caches take the place of the oldest kept.
+                while self.sequences.len() + self.residents.len() >= self.width
+                    && self.evict_oldest()
+                {}
+                // A kept sequence is made for a slot's whole share, so that
+                // a later, longer request can take it over.
+                let max_seq = if self.retain > 0 {
+                    full.max(self.ceiling)
+                } else {
+                    full
+                };
+                // The one device allocation a request can cause, here at
+                // admission: its caches, and score scratch for a sequence
+                // longer than any before it.
+                for (_, pass) in &mut self.passes {
+                    pass.reserve(&self.stream, &self.model, max_seq)?;
+                }
+                let state = self.passes[0]
+                    .1
+                    .new_state(&self.stream, &self.model, max_seq)?;
+                (state, Vec::with_capacity(self.per_sequence))
+            }
+        };
+        let prefilled = state.position();
+        let prompt_len = prompt.len();
+        // Room for every token it may decode, so that recording one does
+        // not allocate.
+        let mut tokens = prompt;
+        tokens.reserve(req.max_output_tokens as usize);
         self.sequences.insert(
             req.id,
             Sequence {
                 state,
-                prompt,
-                prefilled: 0,
+                tokens,
+                prompt_len,
+                prefilled,
                 next_token: None,
                 emitted: 0,
                 max_output: req.max_output_tokens,
                 sampler: (!sampling.is_greedy()).then(|| Sampler::new(sampling)),
                 constraint,
+                checkpoints,
             },
         );
-        Ok(())
+        Ok(prefilled as u32)
     }
 
     pub(crate) fn remove(&mut self, id: RequestId) -> bool {
-        self.sequences.remove(&id).is_some()
+        match self.sequences.remove(&id) {
+            Some(seq) => {
+                self.retire(seq);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Give up the resident that ended longest ago: its caches are freed and
+    /// its checkpoints' buffers are spare again. False when there is none.
+    fn evict_oldest(&mut self) -> bool {
+        let oldest = self
+            .residents
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, resident)| resident.retired)
+            .map(|(index, _)| index);
+        match oldest {
+            Some(index) => {
+                let mut resident = self.residents.swap_remove(index);
+                self.spare.append(&mut resident.checkpoints);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Keep an ended sequence for a request that begins as it did — if it
+    /// passed a retention boundary, without which nothing could resume it.
+    fn retire(&mut self, mut seq: Sequence) {
+        if seq.checkpoints.is_empty() {
+            return;
+        }
+        // A cancelled prefill consumed less than its prompt.
+        seq.tokens.truncate(seq.state.position());
+        while self.sequences.len() + self.residents.len() >= self.width && self.evict_oldest() {}
+        self.clock += 1;
+        self.residents.push(Resident {
+            state: seq.state,
+            tokens: seq.tokens,
+            checkpoints: seq.checkpoints,
+            retired: self.clock,
+        });
+    }
+
+    /// Save `seq`'s carried state when it stands on a retention boundary,
+    /// into a spare buffer or, the sequence having its share, into the one
+    /// of its own that [`thinned`] gives up.
+    fn checkpoint(
+        stream: &Arc<CudaStream>,
+        spare: &mut Vec<Qwen4Checkpoint>,
+        retain: usize,
+        per_sequence: usize,
+        seq: &mut Sequence,
+    ) -> Result<(), RuntimeError> {
+        let at = seq.state.position();
+        if retain == 0 || !at.is_multiple_of(retain) {
+            return Ok(());
+        }
+        let mut buffer = if seq.checkpoints.len() < per_sequence
+            && let Some(buffer) = spare.pop()
+        {
+            buffer
+        } else if let Some(index) =
+            thinned(seq.checkpoints.iter().map(Qwen4Checkpoint::position), at)
+        {
+            seq.checkpoints.remove(index)
+        } else {
+            return Ok(());
+        };
+        match seq.state.save(stream, &mut buffer) {
+            Ok(()) => {
+                seq.checkpoints.push(buffer);
+                Ok(())
+            }
+            Err(error) => {
+                spare.push(buffer);
+                Err(error.into())
+            }
+        }
     }
 
     /// Run `tokens` through the pass built for exactly that many — or for a
@@ -361,6 +600,14 @@ impl Qwen4Runtime {
                 true,
             )?
             .expect("asked to choose");
+            seq.tokens.push(token);
+            Self::checkpoint(
+                &self.stream,
+                &mut self.spare,
+                self.retain,
+                self.per_sequence,
+                seq,
+            )?;
             Self::emit(
                 &self.eos,
                 item.id,
@@ -376,25 +623,31 @@ impl Qwen4Runtime {
                 .sequences
                 .get_mut(&item.id)
                 .ok_or(RuntimeError::UnknownRequest(item.id))?;
-            let mut left = (item.tokens as usize).min(seq.prompt.len() - seq.prefilled);
+            let mut left = (item.tokens as usize).min(seq.prompt_len - seq.prefilled);
             while left > 0 {
+                // A pass ends at a retention boundary and never crosses one:
+                // the state there is what a checkpoint holds.
+                let fit = match self.retain {
+                    0 => left,
+                    retain => left.min(retain - seq.prefilled % retain),
+                };
                 let (rows, pass) = self
                     .passes
                     .iter_mut()
-                    .find(|(rows, _)| *rows <= left)
+                    .find(|(rows, _)| *rows <= fit)
                     .expect("the narrowest pass is one row");
                 // Several of the widest pass run as one group.
                 let group = if *rows >= GROUP_MIN_ROWS {
-                    (left / *rows).min(SERVING_GROUP_PASSES)
+                    (fit / *rows).min(SERVING_GROUP_PASSES)
                 } else {
                     1
                 };
                 let rows = *rows * group;
                 let end = seq.prefilled + rows;
                 // The prompt's last row yields the first output token.
-                let first = end == seq.prompt.len() && seq.max_output > 0;
+                let first = end == seq.prompt_len && seq.max_output > 0;
                 let piece: SmallVec<[i32; SERVING_PASS_ROWS * SERVING_GROUP_PASSES]> =
-                    seq.prompt[seq.prefilled..end].into();
+                    seq.tokens[seq.prefilled..end].into();
                 let chosen = Self::advance(
                     &self.stream,
                     &self.model,
@@ -408,6 +661,13 @@ impl Qwen4Runtime {
                 )?;
                 seq.prefilled = end;
                 left -= rows;
+                Self::checkpoint(
+                    &self.stream,
+                    &mut self.spare,
+                    self.retain,
+                    self.per_sequence,
+                    seq,
+                )?;
                 if let Some(token) = chosen {
                     Self::emit(&self.eos, item.id, token, seq, &mut generated, &mut stopped);
                 }
@@ -418,11 +678,13 @@ impl Qwen4Runtime {
             .sequences
             .iter()
             .filter_map(|(&id, seq)| {
-                (seq.prefilled == seq.prompt.len() && seq.emitted >= seq.max_output).then_some(id)
+                (seq.prefilled == seq.prompt_len && seq.emitted >= seq.max_output).then_some(id)
             })
             .collect();
         for id in &completed {
-            self.sequences.remove(id);
+            if let Some(seq) = self.sequences.remove(id) {
+                self.retire(seq);
+            }
         }
         Ok(RuntimeStep {
             scheduled,
@@ -432,5 +694,73 @@ impl Qwen4Runtime {
             retained: SmallVec::new(),
             decisions: SmallVec::new(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{resume_point, thinned};
+
+    /// What a sequence holds after passing every boundary up to
+    /// `boundaries`, with `buffers` checkpoints to its name.
+    fn held(buffers: usize, boundaries: usize) -> Vec<usize> {
+        let mut positions: Vec<usize> = Vec::new();
+        for at in 1..=boundaries {
+            if positions.len() == buffers {
+                let index = thinned(positions.iter().copied(), at).expect("has some");
+                positions.remove(index);
+            }
+            positions.push(at);
+        }
+        positions
+    }
+
+    #[test]
+    fn a_sequence_with_buffers_to_spare_keeps_every_boundary() {
+        assert_eq!(held(8, 5), vec![1, 2, 3, 4, 5]);
+        assert_eq!(thinned(std::iter::empty(), 1), None);
+    }
+
+    #[test]
+    fn thinning_keeps_the_newest_and_spreads_the_rest() {
+        for (buffers, boundaries) in [(1, 9), (4, 40), (8, 100), (16, 98), (130, 98)] {
+            let positions = held(buffers, boundaries);
+            assert_eq!(positions.len(), buffers.min(boundaries));
+            assert_eq!(positions.last(), Some(&boundaries), "the newest is kept");
+            assert!(positions.is_sorted(), "{positions:?}");
+            // No stretch of the sequence is further from a checkpoint than
+            // four times what an even spread would leave.
+            let even = boundaries.div_ceil(buffers);
+            let widest = std::iter::once(0)
+                .chain(positions.iter().copied())
+                .zip(positions.iter().copied())
+                .map(|(before, at)| at - before)
+                .max()
+                .unwrap();
+            assert!(
+                widest <= 4 * even,
+                "{buffers} buffers over {boundaries}: {positions:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_request_resumes_at_the_last_checkpoint_inside_what_it_shares() {
+        let held: Vec<i32> = (0..100).collect();
+        let at = |prompt: &[i32]| resume_point(&held, prompt, [20, 40, 60, 80].into_iter());
+        // A longer prompt that begins the same: the last checkpoint.
+        let longer: Vec<i32> = (0..150).collect();
+        assert_eq!(at(&longer), Some(3));
+        // One that parts ways at 50: the checkpoint at 40.
+        let mut parted = longer.clone();
+        parted[50] = -1;
+        assert_eq!(at(&parted), Some(1));
+        // One that differs before the first checkpoint: nowhere.
+        parted[19] = -1;
+        assert_eq!(at(&parted), None);
+        // A prompt that ends on a checkpoint still runs its last token.
+        assert_eq!(at(&held[..60]), Some(1));
+        assert_eq!(at(&held[..61]), Some(2));
+        assert_eq!(at(&[]), None);
     }
 }

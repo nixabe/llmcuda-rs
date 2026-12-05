@@ -1145,9 +1145,25 @@ way nothing here has yet tuned.
   A decode step advances its sequences **one after another** through the
   one-row pass, so the weights are read once a sequence, not once a step.
   Tokens are chosen on the host, greedy or sampled, grammar first.
+- **Prefix reuse** is the runtime's own, not the shared prefix tree's. A
+  sequence that ends stays on the device, with host copies of what its
+  state overwrites as it advances — each Gated DeltaNet layer's recurrent
+  state and convolution inputs, each indexer's open block, the n-gram
+  history — taken at every retention boundary it passed. A request whose
+  prompt begins as that sequence did takes the state over and prefills from
+  the last boundary the two share; the caches are left as they are, rows
+  past that boundary and all, and written over as it advances. So a turn of
+  a growing conversation costs its new tokens and at most one retention
+  interval of old ones. `--cache-ram` buys the checkpoints
+  ([CLI.md](CLI.md#qwen4exp)); a sequence that outgrows its share keeps its
+  newest and thins the rest. A kept sequence holds a slot's whole share of
+  the caches, so there are never more of them, live ones included, than
+  slots — one slot keeps one conversation. It is per worker: with several,
+  a request finds its prefix only on the card that served it, and nothing
+  routes it there.
 - **Not implemented**, and refused at preflight or admission rather than
-  approximated: prefix snapshots (no request resumes from another's cache,
-  and no snapshot arena is pinned), speculative decoding of any type, the
+  approximated: the shared prefix tree's snapshots (nothing is published to
+  it, and no snapshot arena is pinned), speculative decoding of any type, the
   MTP block, images, batched decode, a quantized KV cache.
 - **Run end to end**, once, through the HTTP server on one RTX 8000
   (`-c 98304 -s 3 --engram device`: 33.1 GiB of weights, 1.3 GiB of prebuilt

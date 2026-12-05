@@ -451,6 +451,7 @@ impl Worker {
                 draft_p_min: serving.draft_p_min,
                 retention_interval: self.cache.gdn_retention_interval() as usize,
                 snapshot_slots: serving.snapshot_slots,
+                sequence_ceiling: self.scheduler.per_slot_token_ceiling() as usize,
                 stop_on_eos,
                 mmproj: serving.mmproj.clone(),
                 engram_table: serving.engram_table.clone(),
@@ -608,13 +609,21 @@ impl Worker {
                         pending.sampling,
                         pending.constraint,
                     )?,
-                    None => runtime.admit(
-                        pending.request,
-                        pending.prompt,
-                        pending.images,
-                        pending.sampling,
-                        pending.constraint,
-                    )?,
+                    None => {
+                        let computed = runtime.admit(
+                            pending.request,
+                            pending.prompt,
+                            pending.images,
+                            pending.sampling,
+                            pending.constraint,
+                        )?;
+                        // A runtime that resumed a sequence of its own: the
+                        // scheduler learns of it only now, its first grant
+                        // already made, and counts the prefix from here.
+                        if computed > 0 {
+                            self.scheduler.credit_prefix(id, computed);
+                        }
+                    }
                 }
             }
         }

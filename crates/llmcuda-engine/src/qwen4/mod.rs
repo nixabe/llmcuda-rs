@@ -44,7 +44,10 @@
 //! tensor-core repacks of the projections: every projection runs fp32
 //! against the file's own layout.
 
+mod checkpoint;
 pub(crate) mod serve;
+
+pub use checkpoint::Qwen4Checkpoint;
 
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
@@ -554,6 +557,39 @@ impl Qwen4State {
     /// Most positions this state can hold.
     pub fn max_seq(&self) -> usize {
         self.max_seq
+    }
+
+    /// Every buffer this state overwrites as it advances, in the order a
+    /// checkpoint holds them (`checkpoint.rs`): each Gated DeltaNet layer's
+    /// recurrent state and convolution inputs, each indexer's open block,
+    /// the n-gram convolution's history.
+    fn each_carried(
+        &self,
+        f: &mut dyn FnMut(&CudaSlice<f32>) -> Result<(), Qwen4Error>,
+    ) -> Result<(), Qwen4Error> {
+        for layer in &self.gdn {
+            f(&layer.recurrent)?;
+            f(&layer.conv)?;
+        }
+        for (_, open) in &self.index {
+            f(open)?;
+        }
+        self.engram_history.as_ref().map_or(Ok(()), f)
+    }
+
+    /// As [`Self::each_carried`], to write them.
+    fn each_carried_mut(
+        &mut self,
+        f: &mut dyn FnMut(&mut CudaSlice<f32>) -> Result<(), Qwen4Error>,
+    ) -> Result<(), Qwen4Error> {
+        for layer in &mut self.gdn {
+            f(&mut layer.recurrent)?;
+            f(&mut layer.conv)?;
+        }
+        for (_, open) in &mut self.index {
+            f(open)?;
+        }
+        self.engram_history.as_mut().map_or(Ok(()), f)
     }
 }
 

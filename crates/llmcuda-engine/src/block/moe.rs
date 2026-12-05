@@ -1421,8 +1421,12 @@ impl MoeBlock {
         //    just the live ones, so the launch shape is the geometry's: a row
         //    of zeros normalizes to zeros rather than to a NaN, since the
         //    epsilon keeps the divisor positive.
-        match &w.post_norm {
-            Some(post_norm) => self.layer_ops.rms_norm(
+        //    `qwen4exp` has none: the input is the stream mixer's output,
+        //    already normalized, and is read where it is. Its `ffn_out` is
+        //    what the caller reads; `l_out` is this input plus that, which
+        //    that architecture does not use.
+        if let Some(post_norm) = &w.post_norm {
+            self.layer_ops.rms_norm(
                 stream,
                 residual,
                 post_norm,
@@ -1430,12 +1434,7 @@ impl MoeBlock {
                 g.max_tokens,
                 g.hidden,
                 self.eps,
-            )?,
-            // `qwen4exp`: the input is the stream mixer's output, already
-            // normalized, and is read where it is. Its `ffn_out` is what
-            // the caller reads; `l_out` is this input plus that, which that
-            // architecture does not use.
-            None => {}
+            )?;
         }
 
         // 2. router logits, then softmax + top-k + renormalize on the device.

@@ -71,8 +71,8 @@ pub struct SplitMatrix<'a> {
 
 /// The compiled kernels.
 pub struct Qwen4StepKernels {
-    /// A block of up to four positions, and a block of one.
-    mix_down: [CudaFunction; 2],
+    /// A block of up to four positions, of one, and of up to three.
+    mix_down: [CudaFunction; 3],
     mix_up: CudaFunction,
     index_pool: CudaFunction,
     index_query: CudaFunction,
@@ -430,6 +430,7 @@ impl Qwen4StepKernels {
             mix_down: [
                 Cuda::kernel(&module, "q4s_mix_down")?,
                 Cuda::kernel(&module, "q4s_mix_down_t1")?,
+                Cuda::kernel(&module, "q4s_mix_down_t3")?,
             ],
             mix_up: Cuda::kernel(&module, "q4s_mix_up")?,
             index_pool: Cuda::kernel(&module, "q4s_index_pool")?,
@@ -496,6 +497,8 @@ impl Qwen4StepKernels {
         let inv = 1.0 / g.streams as f32;
         let (kernel, group) = if positions == 1 {
             (&self.mix_down[1], 1)
+        } else if positions <= 3 {
+            (&self.mix_down[2], 3)
         } else {
             (&self.mix_down[0], MIX_TOKENS)
         };

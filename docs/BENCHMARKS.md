@@ -2021,6 +2021,28 @@ the Gated DeltaNet's projections on the same path a 512-row pass went
 went from mean cosine 0.98630 to 0.99089 (`qwen4_long.rs`, the ignored
 `what_a_wide_pass_costs_against_fp32`).
 
+## `qwen4exp`: a batched block issues its loads before its arithmetic
+
+A thread waits on a load where it first uses the value, so a kernel that
+reads a word and contracts it, position after position, has one position's
+activations in flight at a time. The mixer's wide projection is 65 blocks
+that each read every position's 8,192 activations: at three positions that
+is three times the bytes of its weights, and it was the kernel a batched
+step scaled worst on (2.8 times a step of one, with the weights read once).
+Ablated on synthetic weights, 81 distinct sets in turn as a step reads
+them: 24.5 us a launch at three positions, 13.0 with every thread reading
+the same 32 activations, 15.5 with the weights constant.
+
+With a scale block's eight weight words and every position's activations
+loaded before any of them is contracted — 32 and 96 registers at three
+positions — the same launch is 15.5 us, and 14.2 against 20.4 at two; a
+block compiled for three positions in place of four is 1.6 us of that. The
+sums are taken in the same order and the outputs are the same bits. In the
+model (`bench_qwen4`, 512 positions, three alternating pairs of fresh
+processes): **143.9–146.8 → 149.2–150.5 tok/s** at three sequences, +2.5 to
++3.8% a pair. A step of one keeps the interleaved form, which is faster
+there (10.1 us against 11.3), and is unchanged at 85.4 and 85.2.
+
 ## `qwen4exp`: three sequences cost three of everything, and fp32 is not why
 
 A step of three sequences reads 24 experts a layer where a step of one
@@ -2044,6 +2066,8 @@ Each row gives the decisive measurement and why it lost.
 | `qwen4exp` decode experts with activations quantized to int8, a scale a block of 32, contracted with `__dp4a` — llama.cpp's Q8_1 form (`ggml/src/ggml-cuda/vecdotq.cuh`) in the narrow kernels' load pattern, all four formats, gate, up and down | Faster by less than the gap and off the fp32 contract. `bench_moe_mma` under nsys, three sequences: Q4_K gate and up **105.4 → 89.4 us**, Q5_K 113.4 → 97.4, Q5_K down 75.1 → 57.0, Q6_K down 72.4 → 54.8; a layer's experts 0.167–0.192 → 0.152–0.160 ms, two interleaved pairs agreeing to 0.001. In the model (`bench_qwen4`, 512 positions): **139.0–140.1 → 144.2–146.1 tok/s** at three sequences over two pairs, 79.4 → 81.3 at one, one pair. `qwen4_forward` on the 19-token captures: logits at cosine **0.9962 and 0.9973** of the fp32 reference (max_abs 1.35 and 1.19) against 1.00000000, the last layer's hidden state 0.9931 and 0.9967, and further from llama.cpp than fp32 is (0.99170 against 0.99254, 0.99686 against 0.99831). The kernel is bound by its loads (WHY), so four multiplies an instruction buy 15–25% of it, and 4% of a step. |
 | `qwen4exp` narrow expert kernel with one table load a byte: 256 pairs of floats indexed by the whole index byte, in place of two loads from a 16-entry table and the nibble arithmetic | `bench_moe_mma` under nsys, one sequence, Q4_K gate and up: **64.6 us** a layer against 43.0. Sixteen entries have a bank each; 256 share the 32, and a warp's 32 lookups queue. |
 | The same kernel with eight or sixteen index bytes a lane, to unpack a row's scales four or two times instead of eight | **42.3** and **55.3 us** against 42.7 at four. Unpacking is 11 us of the kernel (32.3 without it) but fewer unpackings buy nothing: past four bytes a lane a warp's load is no longer one run. Two or four rows a warp on one staging of the activations: 43.4 and 45.5 against 43.0. Staging the down projection's 512 activations: 31.4 against 30.0. |
+| `qwen4exp` mixer's up projection with each word's positions loaded ahead of their arithmetic, as its down projection is (WHY) | Micro-benchmark, 81 weight sets in turn, warm: **9.8, 12.6, 16.0 and 18.6 us** a launch at one to four positions against 8.1, 10.6, 13.3 and 16.4. Its activations are a position's 256-float bottleneck, which every block reads from the cache whichever order they are issued in; the hoist only lengthens the registers' lives. |
+| The same hoist in the down projection's block of one position | **11.3 us** against 10.1: one position's activations are a third of the bytes and were not what it waited on. It keeps the interleaved loop. |
 | `qwen4exp` mixer's wide projection with 1, 2, 8 or 16 output rows a block in place of 4 | nsys, decode at 512 positions: **14.5, 12.4, 12.6 and 30.6 us** a launch for one sequence against 10.3, and 39.6, 26.4, 36.4 and 63.3 for three against 25.8. Fewer rows a block is more blocks each reading the 8,192 activations again; more is more registers than a thread has. |
 | `qwen4exp` routed experts on the integer tensor cores from 8 rows, where the Q6_K path starts | `qwen4_forward`, the 19-token capture as one pass: logits at cosine **0.9978** of the fp32 reference against 1.00000000 with the experts in fp32. This model's experts read a stream mixer's output, not a normalized residual, and its int8 rounding costs more than Qwen3.6's does at that width. The tensor-core form starts at 64 rows; narrower passes are fp32. |
 | `qwen4exp` mixer gate projection a thread an output channel, each walking its four 256-wide rows alone, the bottleneck staged in shared memory | nsys, 816 decode steps: **41.5 us** a launch, 3.3 ms a step, against 8.4 + 2.5 us for the projection and the gated mean it replaced. A thread's 32 words a row are 32 loads no other thread shares. A warp a channel, a lane eight inputs of each of the four rows: **9.0 us**. |

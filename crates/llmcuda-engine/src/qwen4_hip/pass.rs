@@ -57,7 +57,8 @@ impl Qwen4Pass {
         let mut slot = model.scratch.borrow_mut();
         let s = slot.as_mut().expect("a pass was built");
         if blocks > ix.keep && blocks > s.index_stride {
-            s.index_scores = Cuda::alloc_zeros::<f32>(stream, s.tokens * blocks).map_err(err)?;
+            let rows = s.tokens.min(super::INDEX_SCORE_ROWS);
+            s.index_scores = Cuda::alloc_zeros::<f32>(stream, rows * blocks).map_err(err)?;
             s.index_stride = blocks;
         }
         Ok(())

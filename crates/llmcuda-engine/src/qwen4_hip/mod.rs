@@ -258,6 +258,14 @@ pub struct Qwen4Model {
     staged: std::cell::Cell<Option<usize>>,
 }
 
+/// Queries whose blocks are scored and chosen at once. A wider pass's go
+/// in runs of this many: a score is a query's alone, so the blocks chosen
+/// are the same, and the scores' scratch is this many rows of every block
+/// rather than a pass's worth — at 512 rows and 131,072 positions, 8 MiB
+/// for 64. A multiple of the scoring kernel's tile of 32 rows, so that a
+/// run is cut where a tile is.
+const INDEX_SCORE_ROWS: usize = 64;
+
 /// Most passes [`Qwen4Pass::run_group`] runs layer by layer at once.
 pub const MAX_GROUP: usize = 8;
 
@@ -442,9 +450,14 @@ struct Scratch {
     part_ml: CudaSlice<f32>,
     index_keys: CudaSlice<f32>,
     index_queries: CudaSlice<f32>,
-    /// Grown by [`Qwen4Pass::reserve`].
+    /// A score a block for each of [`INDEX_SCORE_ROWS`] queries, `stride`
+    /// a row. Grown by [`Qwen4Pass::reserve`].
     index_scores: CudaSlice<f32>,
     index_stride: usize,
+    /// The first position of each run of [`INDEX_SCORE_ROWS`] queries of a
+    /// wider pass, as the selection's kernels read it.
+    index_tile_positions: CudaSlice<i32>,
+    host_tile_positions: Vec<i32>,
     index_blocks: CudaSlice<i32>,
     /// Where a short pass's selection shortlists its blocks
     /// (`GqKernels::index_select`).

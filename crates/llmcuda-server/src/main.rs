@@ -1219,14 +1219,13 @@ fn main() -> std::process::ExitCode {
     }
     if let Some(q4) = model.qwen4 {
         // The sparse-attention indexer: a key a block and attention layer
-        // for every position served, and a score a block for each row of
-        // the prefill passes (512 rows and the narrower ones, about twice
-        // that) at the deepest slot.
+        // for every position served, and a score a block for each of the
+        // 64 queries chosen for at once, at the deepest slot.
         let blocks = u64::from(args.total_context / q4.sparse_block.max(1));
         let per_slot = blocks / u64::from(args.slots_per_worker.max(1));
         let keys =
             blocks * u64::from(model.num_attention_layers()) * u64::from(q4.indexer_head_dim) * 4;
-        let scores = per_slot * 1024 * 4;
+        let scores = per_slot * 64 * 4;
         vram.compute_buffer_bytes += keys + scores;
         info!(
             "indexer          {:.2} GiB of block keys and score scratch",

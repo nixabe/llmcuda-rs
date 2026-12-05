@@ -2,7 +2,10 @@
 
 use llmcuda_cuda::kernels::gq::{GqKernels, Span, SparseRows};
 
-use super::{AttnWeights, Input, Qwen4Error, Qwen4State, Run, err};
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
+
+use super::{AttnWeights, INDEX_SCORE_ROWS, Input, Qwen4Error, Qwen4State, Run, err};
 
 impl Run<'_> {
     /// A gated attention layer from `mixed` into `block_out`, with its
@@ -73,22 +76,45 @@ impl Run<'_> {
                     rows_mrope,
                 )
                 .map_err(err)?;
-            self.k
-                .gq
-                .index_select(
+            // A run of queries at a time, each run told where it starts.
+            let run = INDEX_SCORE_ROWS;
+            if t > run {
+                self.s.host_tile_positions.clear();
+                self.s
+                    .host_tile_positions
+                    .extend((0..t).step_by(run).map(|row| (pos + row) as i32));
+                Cuda::copy_from_host(
                     self.stream,
-                    &ix,
-                    self.a(&self.s.index_queries),
-                    self.a(pooled),
-                    self.a(&self.s.index_scores),
-                    self.a(&self.s.index_blocks),
-                    d_pos,
-                    pos,
-                    t,
-                    self.s.index_stride,
-                    Some(self.a(&self.s.index_lists)),
+                    &self.s.host_tile_positions,
+                    &mut self.s.index_tile_positions,
+                    0,
                 )
                 .map_err(err)?;
+            }
+            let width = ix.heads * ix.dim;
+            for (tile, row) in (0..t).step_by(run).enumerate() {
+                let first = if t > run {
+                    self.a(&self.s.index_tile_positions).skip::<i32>(tile)
+                } else {
+                    d_pos
+                };
+                self.k
+                    .gq
+                    .index_select(
+                        self.stream,
+                        &ix,
+                        self.a(&self.s.index_queries).skip::<f32>(row * width),
+                        self.a(pooled),
+                        self.a(&self.s.index_scores),
+                        self.a(&self.s.index_blocks).skip::<i32>(row * ix.keep),
+                        first,
+                        pos + row,
+                        run.min(t - row),
+                        self.s.index_stride,
+                        Some(self.a(&self.s.index_lists)),
+                    )
+                    .map_err(err)?;
+            }
         }
 
         self.mark("indexer")?;

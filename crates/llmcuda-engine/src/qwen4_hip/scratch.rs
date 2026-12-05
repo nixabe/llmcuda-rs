@@ -7,7 +7,7 @@ use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::gq::{GqKernels, Q8_1_BLOCK, Q8_1_BYTES};
 
-use super::{MAX_GROUP, Qwen4Error, Qwen4Model, Scratch, err};
+use super::{INDEX_SCORE_ROWS, MAX_GROUP, Qwen4Error, Qwen4Model, Scratch, err};
 
 impl Scratch {
     pub(super) fn new(
@@ -43,7 +43,16 @@ impl Scratch {
             .into_iter()
             .max()
             .expect("non-empty");
-        let q8 = (pairs.max(w) * widest).div_ceil(Q8_1_BLOCK) * Q8_1_BYTES;
+        // The q8_1 copy of the widest thing a product reads: a row of
+        // `widest` a position — a position's routed activations among them,
+        // `k * inter` — or the MTP block's input columns, twice the wide
+        // residual. A launch checks what it is given against this.
+        let quantized = if model.has_mtp() {
+            widest.max(2 * wide)
+        } else {
+            widest
+        };
+        let q8 = (w * quantized).div_ceil(Q8_1_BLOCK) * Q8_1_BYTES;
         let f = |len: usize| Cuda::alloc_zeros::<f32>(stream, len.max(1)).map_err(err);
         let i = |len: usize| Cuda::alloc_zeros::<i32>(stream, len.max(1)).map_err(err);
         let u8s = |len: usize| Cuda::alloc_zeros::<u8>(stream, len.max(1)).map_err(err);
@@ -87,7 +96,9 @@ impl Scratch {
             part_ml: f(splits_rows * qh * 2)?,
             index_keys: f(w * ix.dim)?,
             index_queries: f(w * ix.heads * ix.dim)?,
-            index_scores: f(w * index_stride)?,
+            index_scores: f(w.min(INDEX_SCORE_ROWS) * index_stride)?,
+            index_tile_positions: i(w.div_ceil(INDEX_SCORE_ROWS))?,
+            host_tile_positions: Vec::with_capacity(w.div_ceil(INDEX_SCORE_ROWS)),
             index_stride,
             index_blocks: i(w * ix.keep)?,
             index_lists: i(GqKernels::index_lists_len(&ix))?,

@@ -13,8 +13,9 @@ use crate::dev::{Cuda, CudaStream};
 /// A pass's (token, slot) pairs grouped by expert, as [`GqKernels::sort`]
 /// leaves them on the device: what the expert products walk.
 ///
-/// Only a sort makes one, so a product is handed buffers of the extents the
-/// sort checked, filled by the sort that was queued ahead of it.
+/// A sort makes one, so a product is handed buffers of the extents the
+/// sort checked, filled by the sort that was queued ahead of it;
+/// [`GqKernels::sorted`] names the buffers an earlier sort filled.
 #[derive(Clone, Copy, Debug)]
 pub struct Chunks<'a> {
     sorted: DeviceAddress,
@@ -164,6 +165,35 @@ impl GqKernels {
         // chunks and the count: the extents checked above.
         unsafe { l.launch(grid(1, 1, 1, 256, shared)) }?;
         Ok(out)
+    }
+
+    /// The chunks an earlier [`Self::sort`] of the same `pairs`, `experts`
+    /// and `width` left in `sorted`, `chunks` and `nchunks`, to walk them
+    /// again: the caller's word that those buffers are that sort's still.
+    pub fn sorted<'a>(
+        &self,
+        pairs: usize,
+        experts: usize,
+        width: usize,
+        sorted: Span<'a>,
+        chunks: Span<'a>,
+        nchunks: Span<'a>,
+    ) -> Result<Chunks<'a>, GqError> {
+        if width == 0 {
+            return Err(GqError::Shape("sorted: chunks of no width".into()));
+        }
+        Ok(Chunks {
+            sorted: sorted.ints("sorted: the sorted pairs", pairs)?,
+            chunks: chunks.ints(
+                "sorted: the chunks",
+                3 * Self::max_chunks(pairs, experts, width),
+            )?,
+            count: nchunks.ints("sorted: the chunk count", 1)?,
+            pairs,
+            experts,
+            width,
+            buffers: std::marker::PhantomData,
+        })
     }
 
     /// One expert product over the sorted pairs: with `gate` given,

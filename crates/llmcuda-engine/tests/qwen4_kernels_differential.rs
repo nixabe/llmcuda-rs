@@ -812,7 +812,7 @@ fn the_step_mixer_matches_the_reference_in_two_launches() {
     let mma = MmaKernels::new(&ctx).expect("repacker");
     assert!(Qwen4StepKernels::serves(G));
     let mut rng = Xorshift64Star::new(0x0514_57E9);
-    let positions = 3;
+    let positions = 6;
     let (n, wide, row) = (G.hidden, G.wide(), G.bottleneck_row());
 
     let mut residual = rng.vec_f32(positions * wide, -1.0, 1.0);

@@ -658,11 +658,11 @@ What this does not say:
 
 ## Qwen4-35B-A3B (`qwen4exp`)
 
-**Ahead of llama.cpp at prefill, level with it at depth, and behind its
-best session at decode — by a quarter when three sequences decode
-together.** Nothing here is comparable to the standing table: another
-model, one card of a one-card host, through each engine's HTTP server,
-timed by wall clock from the client.
+**Ahead of llama.cpp at prefill, shallow and deep, level with it decoding
+one sequence, and a fifth behind when three decode together.** Nothing
+here is comparable to the standing table: another model, one card of a
+one-card host, through each engine's HTTP server, timed by wall clock from
+the client.
 
 `UD-Q4_K_M`, one Quadro RTX 8000, three slots of 32,768, llama.cpp
 `59b716523`. Three sessions of each engine, alternating; a session is a
@@ -670,19 +670,19 @@ fresh load. The range is over sessions.
 
 ```sh
 llama-server -m <file> -ngl 99 -sm none -fa on -b 4096 -ub 4096 -ctk f16 -ctv f16 \
-  -np 3 -c 98304 -bs --no-cache-prompt --load-mode none
-llmcuda -m <file> -c 98304 -s 3 --engram device
+  -np 3 -c 98304 -bs --no-cache-prompt --load-mode none --lazy-mode off
+llmcuda -m <file> -c 98304 -s 3 --engram host
 python3 tools/serving/qwen4_head_to_head.py
 ```
 
 | Cell | Tokens | llama.cpp | llmcuda | llmcuda / llama.cpp |
 | --- | --- | --- | --- | --- |
-| Prefill, tok/s | 1,855 | 2,396–2,587 | 3,005–3,021 | 1.16–1.26 |
-| Prefill at depth, tok/s | 28,379 | 2,380–2,387 | 2,302–2,305 | 0.96–0.97 |
-| Decode N=1, tok/s | 256 | 61.7–84.2 | 76.9–77.8 | 0.91–1.26 |
-| Decode N=3, aggregate tok/s | 768 | 112.3–171.1 | 126.2–127.0 | 0.74–1.13 |
-| Decode N=1 after 28,379, tok/s | 128 | 53.5–73.5 | 64.7–65.8 | 0.88–1.23 |
-| VRAM in use after the last cell, GiB | | 25.7 | 36.2 | |
+| Prefill, tok/s | 1,855 | 2,638–2,719 | 2,962–2,978 | 1.09–1.13 |
+| Prefill at depth, tok/s | 28,461 | 2,424–2,430 | 2,515–2,518 | 1.03–1.04 |
+| Decode N=1, tok/s | 256 | 85.4–86.1 | 85.5–86.6 | 0.99–1.01 |
+| Decode N=3, aggregate tok/s | 768 | 186.2–188.2 | 150.5–151.2 | 0.80–0.81 |
+| Decode N=1 after 28,461, tok/s | 128 | 74.0–74.7 | 72.7–73.2 | 0.97–0.99 |
+| VRAM in use after the last cell, GiB | | 25.7 | 25.5 | |
 
 A prefill cell is the faster of two identical requests asking for one token.
 A decode cell is the difference of two requests with one prompt, one asking
@@ -690,50 +690,42 @@ for 1 token and one for 1 + N, so the prefill cancels; neither server reuses
 a prefix between them. VRAM is `nvidia-smi`'s figure for the card with the
 one server on it.
 
-**The decode ratios are ranges because llama.cpp's are.** Its sessions ran,
-in order, 84.2, 67.2 and 61.7 tok/s at N=1, 171.1, 131.9 and 112.3 at N=3
-and 73.5, 65.5 and 53.5 after the deep prompt — each slower than the one
-before, as its third session was when this table was first taken — while
-the engine's moved under 2%. Against llama.cpp's first session the
-engine is behind in every decode cell (0.91, 0.74, 0.89); against its
-third, ahead in every one. Which of those a deployment sees was not
-investigated, so neither is claimed: the row to plan by is that the
-engine's decode is steady and llama.cpp's best is faster.
-
-**With the n-gram table in host memory the engine uses less of the card
-than llama.cpp does, at the same speed.** `--engram host`, which is where
-llama.cpp keeps it and is the engine's default, one session: 2,972 and
-2,297 tok/s prefill, 76.8, 128.6 and 65.5 decode, and 25.5 GiB in use
-after the last cell (24.1 once loaded) against 36.2 with the table on the
-device. The table above is the device placement because that is what the
-three alternating sessions ran.
+Both engines keep the n-gram table in host memory here: it is where
+llama.cpp keeps it, and `--engram host` is the engine's default.
+With the table on the device (`--engram device`), one session: 2,979 and
+2,515 tok/s prefill, 85.8, 148.0 and 70.7 decode, and 36.2 GiB in use
+after the last cell. It buys nothing measured and costs 10.7 GiB of the
+card.
 
 Three things about the method:
 
-- **`--load-mode none` is llama.cpp's best setting on this host, not a
-  handicap removed.** llama.cpp keeps the n-gram table on the CPU. Mapped
-  from a disk that reads 60 MB/s, its rows are page faults: a first
-  1,855-token prefill took 15–27 s against 0.7–1.0 s repeated, N=1 decode
-  ranged 17–28 tok/s, and the deep decode cell came out negative. Read into
-  RAM it is the column above. A ratio taken against the mapped run would
-  have had the engine ahead at depth, and would have been a measurement of
-  the disk.
+- **`--lazy-mode off` is llama.cpp's best setting on this host, not a
+  handicap removed.** llama.cpp keeps the n-gram table on the CPU and by
+  default reads the rows of a tensor over 4 GiB from the mapped file as
+  they are asked for, whatever `--load-mode` says. From a disk that reads
+  60 MB/s those are page faults, and its decode was whatever the page
+  cache held: 84, 67 and 62 tok/s at N=1 over three sessions alternating
+  with an engine that left the cache alone, 28–36 alternating with one
+  that had just filled host memory with its own copy of the table, and a
+  first 1,855-token prefill of 15–27 s against 0.7–1.0 s repeated. With
+  the table resident it is the column above, the same to 1% session after
+  session. A ratio against the lazy read is a measurement of the disk.
 - `-ub 4096` was not swept for this model; llama.cpp's best may be elsewhere.
 - A prefill cell is each engine's better of two; llama.cpp's first request
   of a session was the slower by up to a factor of two (1.57 s against
   0.77), the engine's by none.
 
-What the two cells behind are made of:
+What the cell behind is made of:
 
 - **Decode is fp32 and llama.cpp's is not.** Its quantized mat-vec
   contracts int8 weights against activations quantized to int8, four an
   instruction; this engine's step multiplies floats, and three sequences
   read three times the experts
   ([WHY](#qwen4exp-decode-is-fp32-and-that-is-what-three-sequences-cost)).
-  Measured in `bench_qwen4`, a step of one is 13 ms and a step of three 24.
-- **At depth the read under a mask scans every key**, as llama.cpp's does:
-  the attention kernel is the largest of a prefill to 24,576 positions
-  (16% of kernel time), ahead of any feed-forward kernel.
+  Measured in `bench_qwen4` under nsys, a step of one is 12 ms and a step
+  of three 21, of which the stream mixers are 3.2, the routed experts about 6,
+  the Gated DeltaNet projections 2.7 and the head 1.8; no one kernel is
+  the gap.
 
 ## Serving concurrent sessions
 
@@ -1784,6 +1776,15 @@ group, indices loaded as words and turned to floats through a 16- or
 32-entry table in shared memory: gate and up 134 → 57–64 us a layer,
 down 108 → 23.
 
+That narrow kernel was then bound by its loads, not its arithmetic: with
+everything but the loads removed it took 64 us of its 74 (`bench_moe_mma`
+under nsys). A lane owned 32 index bytes of its own, so one load
+instruction touched 8 cache lines of weights, and 32 of activations read
+256 bytes apart. With a lane owning four consecutive bytes — a warp's load
+of a superblock's indices one 128-byte run — and the slot's activations
+staged in shared memory in index-byte order: 74 → 42 us for Q4_K, 82 → 45
+for Q5_K, 70 → 35 for IQ4_XS, and a decode step 76.6 → 83.6 tok/s.
+
 The tensor-core form starts at 64 rows, not the 8 the Q6_K path starts
 at. This model feeds its experts a stream mixer's output, not an
 RMS-normalized residual, and at 19 rows the int8 rounding moved the logits
@@ -1823,6 +1824,17 @@ dense attention does: 14 ms a launch averaged over a prefill to 24,576
 positions, and the largest
 kernel of a deep prefill once the indexer is fixed.
 
+Scanning every key is not scanning every key tile, though. The kernel
+steps eight keys at a time for a tile of sixteen query rows, and at depth
+most of those steps are read by none of the sixteen: 73% of key octets are
+live for some row of a tile at 2,048 positions, 43% at 24,576 (counted on
+the bench's prompt). A union of the tile's rows' bitmaps, a row of words a
+tile, lets the loop go from one live octet to the next. A step no row
+reads adds zero probabilities and rescales by one, so the result is the
+same bits. A 2,048-row pass at 24,576 positions 1,065 → 904 ms, its
+attention blocks 419 → 268; prefill from 8,192 to 24,576 positions 2,225
+→ 2,471 tok/s (`bench_qwen4`, one pair).
+
 A decode step keeps the gather: one row, 2,052 keys whatever the depth.
 
 ## `qwen4exp`: a mixer is two launches, and its wide projection wants fp16
@@ -1845,8 +1857,8 @@ went from mean cosine 0.98630 to 0.99089 (`qwen4_long.rs`, the ignored
 ## `qwen4exp`: decode is fp32, and that is what three sequences cost
 
 A step of three sequences reads 24 experts a layer where a step of one
-reads 8, and nothing is shared: the routed experts are 6.5 + 3.0 ms of a
-22 ms step of three against 3.3 of 11. llama.cpp pays less a slot because
+reads 8, and nothing is shared: the routed experts are about 6 ms of a
+21 ms step of three against 2.3 of 12. llama.cpp pays less a slot because
 its quantized mat-vec contracts int8 against activations quantized to
 int8, four weights an instruction (`ggml/src/ggml-cuda/vecdotq.cuh`,
 `ggml_cuda_dp4a` over a Q8_1 vector); this engine's decode step is fp32
@@ -1860,6 +1872,9 @@ Each row gives the decisive measurement and why it lost.
 
 | Attempt | Result |
 | --- | --- |
+| `qwen4exp` narrow expert kernel with one table load a byte: 256 pairs of floats indexed by the whole index byte, in place of two loads from a 16-entry table and the nibble arithmetic | `bench_moe_mma` under nsys, one sequence, Q4_K gate and up: **64.6 us** a layer against 43.0. Sixteen entries have a bank each; 256 share the 32, and a warp's 32 lookups queue. |
+| The same kernel with eight or sixteen index bytes a lane, to unpack a row's scales four or two times instead of eight | **42.3** and **55.3 us** against 42.7 at four. Unpacking is 11 us of the kernel (32.3 without it) but fewer unpackings buy nothing: past four bytes a lane a warp's load is no longer one run. Two or four rows a warp on one staging of the activations: 43.4 and 45.5 against 43.0. Staging the down projection's 512 activations: 31.4 against 30.0. |
+| `qwen4exp` mixer's wide projection with 1, 2, 8 or 16 output rows a block in place of 4 | nsys, decode at 512 positions: **14.5, 12.4, 12.6 and 30.6 us** a launch for one sequence against 10.3, and 39.6, 26.4, 36.4 and 63.3 for three against 25.8. Fewer rows a block is more blocks each reading the 8,192 activations again; more is more registers than a thread has. |
 | `qwen4exp` routed experts on the integer tensor cores from 8 rows, where the Q6_K path starts | `qwen4_forward`, the 19-token capture as one pass: logits at cosine **0.9978** of the fp32 reference against 1.00000000 with the experts in fp32. This model's experts read a stream mixer's output, not a normalized residual, and its int8 rounding costs more than Qwen3.6's does at that width. The tensor-core form starts at 64 rows; narrower passes are fp32. |
 | `qwen4exp` mixer gate projection a thread an output channel, each walking its four 256-wide rows alone, the bottleneck staged in shared memory | nsys, 816 decode steps: **41.5 us** a launch, 3.3 ms a step, against 8.4 + 2.5 us for the projection and the gated mean it replaced. A thread's 32 words a row are 32 loads no other thread shares. A warp a channel, a lane eight inputs of each of the four rows: **9.0 us**. |
 | `qwen4exp` attention block's four projections on the fp16 tensor cores at prefill, as the Gated DeltaNet's and the mixers' are | `bench_qwen4`, 2,048 rows in 512-row passes, one session each: **2,193 tok/s** against 2,174 on the integer path, attention blocks 52.5 ms against 54.4. Inside what one session resolves; the integer path stays. |

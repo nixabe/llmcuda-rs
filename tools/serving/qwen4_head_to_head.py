@@ -18,10 +18,12 @@ llmcuda's qwen4exp runtime keeps none.
 llama-server is run at its best settings, not its defaults (`-fa on`,
 `-ub 4096`, backend sampling): docs/BENCHMARKS.md, "The baseline was
 llama.cpp's default, not its best". For this model that includes
-`--load-mode none` (no mmap): llama.cpp keeps the n-gram table on the CPU, and mapped from a
-slow disk its rows are page faults — measured, a first 1,855-token prefill of
-15-27 s against 0.7-1.0 s repeated, and a deep decode cell that came out
-negative. Every prefill cell is run twice and both times are kept.
+`--load-mode none --lazy-mode off`: llama.cpp keeps the n-gram table on the
+CPU, and by default (`--lazy-mode auto`) reads the rows of a tensor over
+4 GiB from the mapped file on demand, whatever the load mode. From a slow
+disk those are page faults — measured, a first 1,855-token prefill of
+15-27 s against 0.7-1.0 s repeated, and decode anywhere from 28 to 84 tok/s
+with how much of the table the page cache happened to hold. Every prefill cell is run twice and both times are kept.
 
 `llmcuda-host` is the engine with the n-gram table in host memory
 (`--engram host`), which is where llama.cpp keeps it. A session also records
@@ -69,7 +71,7 @@ ENGINES = {
         cmd=[f"{LLAMA}/llama-server", "-m", MODEL, "--host", "127.0.0.1", "--port", "8766",
              "-ngl", "99", "-sm", "none", "-fa", "on", "-b", "4096", "-ub", "4096",
              "-ctk", "f16", "-ctv", "f16", "-np", str(SLOTS), "-c", str(CTX), "-bs",
-             "--no-cache-prompt", "--load-mode", "none"],
+             "--no-cache-prompt", "--load-mode", "none", "--lazy-mode", "off"],
     ),
 }
 # The repository's own documents as the prompt: prose, tables and code.

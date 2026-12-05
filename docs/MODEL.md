@@ -1131,8 +1131,10 @@ score's bit pattern and a compaction a row, no sort.
 The read has two forms. A pass of sixteen rows or more reads the whole
 cached window in **one** launch of the dense tensor-core kernel, each row's
 keys narrowed by a bitmap of its blocks (`kernels::qwen4_attn`) — llama.cpp's
-own shape for this model, and like it a scan of every visible key, so its
-cost grows with the depth as dense attention's does. A narrower pass, which
+own shape for this model. It steps over the key tiles that no row of a
+sixteen-row query tile reads, which at 24,576 positions is more than half
+of them, so its cost grows with the depth more slowly than dense
+attention's does. A narrower pass, which
 is a decode step, gathers its selected rows into one dense run and attends
 over that, so a step's attention does not grow with the context.
 

@@ -133,9 +133,12 @@ impl MoeKernels {
                 && (down_community || (ffn_gemv.is_some() && g.max_tokens > 1))
         });
 
+        // Whether the table is one pair a block, laid by the quantizer.
+        let flat =
+            ffn_gemv.is_some() && self.lays_flat_table(buffers, [gate.quant, up.quant, down.quant]);
+
         if let Some(format) = ffn_gemv {
             let kq = self.kq.as_ref().expect("checked above");
-            let flat = self.lays_flat_table(buffers, [gate.quant, up.quant, down.quant]);
             if flat {
                 kq.quantize_flat(
                     stream,
@@ -399,7 +402,9 @@ impl MoeKernels {
         // and clearing it first is redundant. Bucketed and tiled paths keep
         // the defensive clear: a dispatch bug there could drop a slot and
         // otherwise surface a plausible contribution from the previous step.
-        if !narrow {
+        // A table laid flat names every live pair by its block as well, and
+        // the narrow kernels that read it write that pair's whole row.
+        if !narrow && !(flat && down_gemv.is_some()) {
             Cuda::zero(stream, &mut buffers.partial)?;
         }
 

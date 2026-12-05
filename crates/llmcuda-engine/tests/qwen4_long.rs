@@ -84,7 +84,7 @@ fn a_prompt_past_the_budget_matches_llama_cpp() {
         .map(|r| r.f32_data.as_slice())
         .filter(|h| h.len() == t * n);
 
-    let mut passes: Vec<(usize, Qwen4Pass)> = [512usize, 256, 128, 64, 32, 16, 8, 4, 2, 1]
+    let mut passes: Vec<(usize, Qwen4Pass)> = [2048usize, 512, 256, 128, 64, 32, 16, 8, 4, 2, 1]
         .into_iter()
         .map(|w| {
             let mut pass = Qwen4Pass::new(&ctx, &stream, &model, w).expect("a pass");
@@ -93,31 +93,41 @@ fn a_prompt_past_the_budget_matches_llama_cpp() {
         })
         .collect();
 
-    // Twice, cut differently. Serving's shapes: the widest pass that fits,
-    // which ends this prompt in passes of 16 and 2. Then the same after a
-    // first pass of two rows, which moves every later boundary and ends in
-    // a pass of 16. The two differ from each other by what a wide pass's
-    // int8 projections and an expert routed on a near-tie make of it, which
-    // is not small at single positions; each is held to llama.cpp.
-    for first_pass in [512usize, 2] {
+    // Twice, cut differently. Serving's shapes: `next_piece` over one wide
+    // pass, which runs this prompt as a piece of 2,048 rows and one of the
+    // rest. Then exact passes of 512 rows and narrower after a first pass of
+    // two rows, which ends in narrow ones. The two differ from each other
+    // by what a wide pass's tensor-core projections and an expert routed on
+    // a near-tie make of it, which is not small at single positions; each
+    // is held to llama.cpp.
+    for first_pass in [2048usize, 2] {
         let mut state = passes[0].1.new_state(&stream, &model, t).expect("a state");
         let started = std::time::Instant::now();
         let (mut at, mut last) = (0, 0);
         let mut cosines: Vec<f32> = Vec::with_capacity(t);
         while at < t {
-            let cap = if at == 0 { first_pass } else { usize::MAX };
-            let (i, w) = passes
-                .iter()
-                .enumerate()
-                .find_map(|(i, (w, _))| (*w <= (t - at).min(cap)).then_some((i, *w)))
-                .expect("the one-row pass");
+            let (i, w) = if first_pass == 2048 {
+                let w = llmcuda_engine::qwen4::next_piece(t - at, 2048);
+                let i = passes
+                    .iter()
+                    .position(|(_, pass)| pass.takes(w))
+                    .expect("a pass for every piece");
+                (i, w)
+            } else {
+                let cap = if at == 0 { first_pass } else { 512 };
+                passes
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, (w, _))| (*w <= (t - at).min(cap)).then_some((i, *w)))
+                    .expect("the one-row pass")
+            };
             passes[i]
                 .1
                 .run(&stream, &model, &mut state, &tokens[at..at + w])
                 .expect("the pass runs");
             if let Some(want) = hidden {
                 let got = Cuda::download(&stream, passes[i].1.final_hidden()).expect("read back");
-                for (row, got) in got.chunks(n).enumerate() {
+                for (row, got) in got.chunks(n).take(w).enumerate() {
                     cosines.push(compare(got, &want[(at + row) * n..][..n]).cosine_similarity);
                 }
             }
@@ -184,6 +194,124 @@ fn a_prompt_past_the_budget_matches_llama_cpp() {
 /// states are kept beside the capture (`<capture>.reference`, raw f32) and
 /// read back while that file is newer than the capture. Ignored by default
 /// for that hour.
+/// A piece run through a wide pass does not depend on the pass's width, and
+/// is as close to llama.cpp as a pass built for exactly its length.
+///
+/// Two pieces, the second carrying the first's state across the indexer's
+/// budget so that it reads sparsely. Each runs through a 2,048-row pass and
+/// a 1,920-row one, which must agree to the bit: a row's arithmetic is its
+/// own, whatever runs beside it. And through a pass of its own length,
+/// which launches the same kernels but sums one of the feed-forward's
+/// contractions in another order — 1.2e-6 at the first block's output
+/// (`where_a_piece_through_a_wider_pass_leaves_its_own_width`). A tensor-core
+/// pass rounds activations to int8, so that much moves a rounding somewhere
+/// and forty routed layers make of it what they make of any two such passes:
+/// hidden states at cosine 0.99 of each other. Neither is the closer to
+/// llama.cpp, which is what is asserted.
+#[test]
+fn a_piece_through_a_wide_pass_does_not_depend_on_its_width() {
+    let Some(path) = std::env::var_os("LLMCUDA_QWEN4_MODEL").map(PathBuf::from) else {
+        println!("SKIPPED: set LLMCUDA_QWEN4_MODEL to the first shard of a qwen4exp GGUF");
+        return;
+    };
+    let golden = std::env::var_os("LLMCUDA_QWEN4_LONG_GOLDEN")
+        .map_or_else(|| PathBuf::from(DEFAULT_GOLDEN), PathBuf::from);
+    if !golden.exists() || !driver_available() {
+        println!("SKIPPED: no long qwen4exp capture or no CUDA driver");
+        return;
+    }
+    let golden = Golden::load(golden).expect("the capture loads");
+    let tokens: Vec<u32> = golden.tokens().iter().map(|&t| t as u32).collect();
+    let pieces = [300usize, 1900];
+    let total: usize = pieces.iter().sum();
+    assert!(tokens.len() >= total, "the capture is too short");
+
+    let ctx = Cuda::open(0).expect("device 0");
+    let stream = ctx.default_stream();
+    let file = Arc::new(llmcuda_gguf::GgufFile::open(&path).expect("the model parses"));
+    let model =
+        Qwen4Model::load(&ctx, &stream, &file, EngramPlacement::Mapped).expect("the model loads");
+    let n = model.config().hidden_size as usize;
+    assert!(
+        !model.indexer().is_dense(total - 1),
+        "the second piece reads sparsely"
+    );
+    let want = golden
+        .get("h_nextn")
+        .map(|r| r.f32_data.as_slice())
+        .filter(|h| h.len() == tokens.len() * n)
+        .expect("the capture holds every position's hidden state");
+
+    let build = |width: usize| {
+        let mut pass = Qwen4Pass::new(&ctx, &stream, &model, width).expect("a pass");
+        pass.reserve(&stream, &model, total).expect("score scratch");
+        pass
+    };
+    let mut wide = [build(2048), build(1920)];
+    let mut wide_states = [
+        wide[0].new_state(&stream, &model, total).expect("a state"),
+        wide[0].new_state(&stream, &model, total).expect("a state"),
+    ];
+    let mut own_state = wide[0].new_state(&stream, &model, total).expect("a state");
+    let mut at = 0;
+    for len in pieces {
+        let piece = &tokens[at..at + len];
+        let mut through = Vec::new();
+        for (pass, state) in wide.iter_mut().zip(&mut wide_states) {
+            assert!(pass.takes(len));
+            pass.run(&stream, &model, state, piece)
+                .expect("the wide pass runs the piece");
+            let mut hidden = Cuda::download(&stream, pass.final_hidden()).expect("read back");
+            hidden.truncate(len * n);
+            through.push((
+                hidden,
+                Cuda::download(&stream, pass.logits()).expect("read back"),
+            ));
+        }
+        let mut own = build(len);
+        own.run(&stream, &model, &mut own_state, piece)
+            .expect("the exact pass runs");
+        let own_hidden = Cuda::download(&stream, own.final_hidden()).expect("read back");
+        let own_logits = Cuda::download(&stream, own.logits()).expect("read back");
+
+        let differing = |a: &[f32], b: &[f32]| {
+            a.iter()
+                .zip(b)
+                .filter(|(x, y)| x.to_bits() != y.to_bits())
+                .count()
+        };
+        let bits =
+            differing(&through[0].0, &through[1].0) + differing(&through[0].1, &through[1].1);
+        let mean = |got: &[f32]| {
+            got.chunks(n)
+                .enumerate()
+                .map(|(row, g)| compare(g, &want[(at + row) * n..][..n]).cosine_similarity)
+                .sum::<f32>()
+                / len as f32
+        };
+        let (wide_mean, own_mean) = (mean(&through[0].0), mean(&own_hidden));
+        let h = compare(&through[0].0, &own_hidden);
+        let l = compare(&through[0].1, &own_logits);
+        println!(
+            "piece of {len} at {at}: {bits} elements differ between the two wide passes; \
+             against its own width hidden cos {:.6}, logits cos {:.6}, argmax {} / {}; \
+             against llama.cpp mean cosine {wide_mean:.5} wide, {own_mean:.5} own width",
+            h.cosine_similarity,
+            l.cosine_similarity,
+            top(&through[0].1, 1)[0],
+            top(&own_logits, 1)[0]
+        );
+        assert_eq!(bits, 0, "a piece's rows depend on the width of the pass");
+        // Measured 0.98585 against 0.98578 for the first piece.
+        assert!(
+            (wide_mean - own_mean).abs() <= 0.005,
+            "one of the two is the further from llama.cpp"
+        );
+        assert!(h.cosine_similarity >= 0.97, "hidden states");
+        at += len;
+    }
+}
+
 #[test]
 #[ignore = "an hour of CPU for the reference the first time"]
 fn the_device_matches_the_reference_past_the_budget() {
@@ -587,4 +715,56 @@ fn where_the_device_first_leaves_the_reference() {
         }
     }
     println!("no feed-forward row departs in {total} positions");
+}
+
+#[test]
+#[ignore = "diagnostic; prints, asserts nothing"]
+fn where_a_piece_through_a_wider_pass_leaves_its_own_width() {
+    let Some(path) = std::env::var_os("LLMCUDA_QWEN4_MODEL").map(PathBuf::from) else {
+        return;
+    };
+    let golden = Golden::load(
+        std::env::var_os("LLMCUDA_QWEN4_LONG_GOLDEN")
+            .map_or_else(|| PathBuf::from(DEFAULT_GOLDEN), PathBuf::from),
+    )
+    .expect("the capture loads");
+    let tokens: Vec<u32> = golden.tokens().iter().map(|&t| t as u32).collect();
+    let len = 300;
+    let ctx = Cuda::open(0).expect("device 0");
+    let stream = ctx.default_stream();
+    let file = Arc::new(llmcuda_gguf::GgufFile::open(&path).expect("the model parses"));
+    let model =
+        Qwen4Model::load(&ctx, &stream, &file, EngramPlacement::Mapped).expect("the model loads");
+    let trace = |width: usize| -> Vec<(String, usize, Vec<f32>)> {
+        let mut pass = Qwen4Pass::new(&ctx, &stream, &model, width).expect("a pass");
+        pass.reserve(&stream, &model, len).expect("scratch");
+        let mut state = pass.new_state(&stream, &model, len).expect("a state");
+        let mut out = Vec::new();
+        pass.run_with_waypoints(
+            &stream,
+            &model,
+            &mut state,
+            &tokens[..len],
+            &mut |name, layer, buf| {
+                if layer < 3 || layer == usize::MAX {
+                    let all = Cuda::download(&stream, buf).expect("read back");
+                    out.push((name.to_string(), layer, all));
+                }
+            },
+        )
+        .expect("the pass runs");
+        out
+    };
+    let (own, wide) = (trace(len), trace(2048));
+    for ((name, layer, a), (_, _, b)) in own.iter().zip(&wide) {
+        let rows = a.len().min(b.len());
+        let r = compare(&a[..rows], &b[..rows]);
+        println!(
+            "{name:>18} layer {layer:>3}: max_abs {:.3e} cos {:.8} ({} of {} elements)",
+            r.max_abs_error,
+            r.cosine_similarity,
+            rows,
+            b.len()
+        );
+    }
 }

@@ -1651,7 +1651,8 @@ impl GatedAttentionBlock {
     /// attention launch a row, so a wide pass pays a launch a row here where
     /// the dense read is one tile.
     ///
-    /// `hidden_state` must hold exactly [`Self::tokens`] rows.
+    /// `hidden_state` may hold fewer than [`Self::tokens`] rows, as
+    /// [`Self::forward`]'s may.
     #[allow(clippy::too_many_arguments)]
     pub fn forward_sparse(
         &mut self,
@@ -1665,17 +1666,35 @@ impl GatedAttentionBlock {
         out: &mut CudaSlice<f32>,
         sparse: SparseRead<'_>,
     ) -> Result<(), AttentionBlockError> {
-        expect_len("block input", hidden_state.len(), self.tokens * self.hidden)?;
+        let t = hidden_state.len() / self.hidden;
+        if t == 0 || t > self.tokens {
+            expect_len("block input", hidden_state.len(), self.tokens * self.hidden)?;
+        }
+        if t == self.tokens || sc.tokens != self.tokens {
+            return self.forward_rows(
+                stream,
+                sc,
+                hidden_state,
+                cache,
+                pos_offset,
+                positions,
+                rope,
+                out,
+                t,
+                Some(sparse),
+            );
+        }
+        let mut narrowed = sc.narrowed(stream, t);
         self.forward_rows(
             stream,
-            sc,
+            narrowed.scratch(),
             hidden_state,
             cache,
             pos_offset,
             positions,
             rope,
             out,
-            self.tokens,
+            t,
             Some(sparse),
         )
     }

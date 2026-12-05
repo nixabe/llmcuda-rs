@@ -17,10 +17,11 @@
 //! arithmetic a one-row pass takes, so a request generates the tokens it
 //! generates alone.
 //!
-//! Nothing is allocated per step. Prefill passes are prebuilt at every power
-//! of two up to [`SERVING_PASS_ROWS`], so a grant of any length is a handful
-//! of exact passes, and any cut of a prompt into passes reaches the same
-//! logits (`qwen4_forward.rs`).
+//! Nothing is allocated per step. One prefill pass of
+//! [`SERVING_PASS_ROWS`] rows is prebuilt, which runs any piece of 64 rows
+//! or more, and one at every power of two under that; a grant is cut by
+//! [`super::next_piece`], into wide pieces alone when it is 64 rows or
+//! longer.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -35,15 +36,23 @@ use llmcuda_model::ModelConfig;
 use llmcuda_sched::request::{BatchDescription, NewRequest, RequestId};
 use smallvec::SmallVec;
 
-use super::{EngramPlacement, Qwen4Error, Qwen4Model, Qwen4Pass, Qwen4State};
+use super::{
+    EngramPlacement, MIN_PARTIAL_ROWS, Qwen4Error, Qwen4Model, Qwen4Pass, Qwen4State, next_piece,
+};
 use crate::image::SequenceImage;
 use crate::runtime::{RuntimeConfig, RuntimeError, RuntimeStep};
 use crate::sampling::{Sampler, SamplingParams};
 use crate::state::{SnapshotArena, SnapshotArenaSize, SnapshotSlots};
 
-/// The widest prefill pass this runtime builds. Each pass holds its own
-/// scratch, and the passes together about twice the widest's.
-pub const SERVING_PASS_ROWS: usize = 512;
+/// The widest prefill pass this runtime builds, unless `--prefill-chunk`
+/// asks for a narrower one.
+///
+/// A pass decodes every expert its rows route to once, whatever their
+/// number, so the feed-forward's cost a row falls with the width until every
+/// expert's tiles are full: measured on the shipped file, a 1,855-token
+/// prompt prefills at 2,101 tok/s as pieces of at most 512 rows and at 2,927
+/// as one of 2,048. The pass's scratch is 1.4 MiB a row.
+pub const SERVING_PASS_ROWS: usize = 2048;
 
 /// Most sequences one decode pass advances: what the blocks' batched steps
 /// carry in one launch (`kernels::attention::STEP_SLOTS`,
@@ -89,8 +98,9 @@ impl Sequence {
 pub(crate) struct Qwen4Runtime {
     stream: Arc<CudaStream>,
     model: Qwen4Model,
-    /// Prefill passes, widest first: every power of two down to one, which
-    /// is also the decode step.
+    /// Prefill passes, widest first: the wide one, which runs any piece of
+    /// at least [`MIN_PARTIAL_ROWS`] rows, then every power of two under
+    /// that down to one, which is also the decode step.
     passes: Vec<(usize, Qwen4Pass)>,
     /// Decode passes for two sequences, three, and so on up to the batch
     /// width, each with a head over its rows. One sequence steps through the
@@ -145,12 +155,16 @@ impl Qwen4Runtime {
         let model = Qwen4Model::load(&ctx, &stream, &file, placement)?;
         let after_weights = used()?;
 
+        // One wide pass, which runs any piece from `MIN_PARTIAL_ROWS` rows
+        // up to its width, and under that a pass at every power of two.
         let mut passes = Vec::new();
         let widest = runtime.prefill_chunk.min(SERVING_PASS_ROWS);
-        let mut width = widest.next_power_of_two();
-        if width > widest {
-            width /= 2;
+        let mut width = widest;
+        if width >= MIN_PARTIAL_ROWS {
+            passes.push((width, Qwen4Pass::new(&ctx, &stream, &model, width)?));
+            width = MIN_PARTIAL_ROWS - 1;
         }
+        width = next_piece(width, width);
         while width >= 1 {
             passes.push((width, Qwen4Pass::new(&ctx, &stream, &model, width)?));
             width /= 2;
@@ -403,16 +417,17 @@ impl Qwen4Runtime {
                 .ok_or(RuntimeError::UnknownRequest(item.id))?;
             let mut left = (item.tokens as usize).min(seq.prompt.len() - seq.prefilled);
             while left > 0 {
-                let (rows, pass) = self
+                let rows = next_piece(left, self.passes[0].0);
+                let (_, pass) = self
                     .passes
                     .iter_mut()
-                    .find(|(rows, _)| *rows <= left)
-                    .expect("the narrowest pass is one row");
-                let rows = *rows;
+                    .find(|(_, pass)| pass.takes(rows))
+                    .expect("a pass for every piece the cut yields");
                 let end = seq.prefilled + rows;
                 // The prompt's last row yields the first output token.
                 let first = end == seq.prompt.len() && seq.max_output > 0;
-                let piece: SmallVec<[i32; 512]> = seq.prompt[seq.prefilled..end].into();
+                let piece: SmallVec<[i32; SERVING_PASS_ROWS]> =
+                    seq.prompt[seq.prefilled..end].into();
                 let chosen = Self::advance(
                     &self.stream,
                     &self.model,

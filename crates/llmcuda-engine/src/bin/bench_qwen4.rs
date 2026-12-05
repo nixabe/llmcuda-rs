@@ -40,7 +40,9 @@ use std::time::Instant;
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::device::driver_available;
-use llmcuda_engine::qwen4::{EngramPlacement, Qwen4Model, Qwen4Pass, Qwen4State};
+use llmcuda_engine::qwen4::{
+    EngramPlacement, MIN_PARTIAL_ROWS, Qwen4Model, Qwen4Pass, Qwen4State, next_piece,
+};
 use llmcuda_gguf::GgufFile;
 use tracing::{error, info, warn};
 
@@ -228,8 +230,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut wide = Qwen4Pass::new(&ctx, &stream, &model, width)?;
+    // As the serving runtime holds them: the wide pass runs any piece of
+    // `MIN_PARTIAL_ROWS` rows or more, and under that a pass a power of two.
     let mut narrow: Vec<Qwen4Pass> = Vec::new();
-    let mut n = width;
+    let mut n = width.min(MIN_PARTIAL_ROWS);
     while n > 1 {
         n /= 2;
         narrow.push(Qwen4Pass::new(&ctx, &stream, &model, n)?);
@@ -283,16 +287,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let mut rows = 0usize;
             for (s, state) in states.iter_mut().enumerate() {
                 while state.position() < depth {
-                    let left = depth - state.position();
-                    let pass = if left >= width {
+                    let n = next_piece(depth - state.position(), width);
+                    let pass = if wide.takes(n) {
                         &mut wide
                     } else {
-                        narrow
-                            .iter_mut()
-                            .find(|p| p.tokens() <= left)
-                            .unwrap_or(&mut step)
+                        narrow.iter_mut().find(|p| p.takes(n)).unwrap_or(&mut step)
                     };
-                    let n = pass.tokens();
                     let tokens = bench.tokens(s, state.position(), n);
                     pass.run(&stream, &bench.model, state, &tokens)?;
                     rows += n;

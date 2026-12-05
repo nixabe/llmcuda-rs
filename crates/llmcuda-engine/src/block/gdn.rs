@@ -2414,6 +2414,24 @@ impl GdnBlock {
         Ok(())
     }
 
+    /// Grow the fp16 path's buffers for a projection that is not one of the
+    /// block's own ([`Self::project_repacked`]): `n_rows x k` over up to
+    /// `max_tokens` tokens. Nothing to do on the integer path.
+    pub fn reserve_half(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        max_tokens: usize,
+        n_rows: usize,
+        k: usize,
+    ) -> Result<(), GdnBlockError> {
+        match self.half.as_mut() {
+            Some(h) => h
+                .reserve(stream, max_tokens, n_rows, k)
+                .map_err(GdnBlockError::Half),
+            None => Ok(()),
+        }
+    }
+
     /// Stage `x` (`tokens x k_dim`) as the activation operand of the
     /// tensor-core projections that follow: rounded to fp16 on the half path,
     /// quantized to int8 on the integer one.
@@ -2614,7 +2632,10 @@ impl GdnBlock {
         tokens: usize,
         outs: &mut [RepackedProjection<'_>],
     ) -> Result<(), GdnBlockError> {
-        check_len("project repacked x", tokens * k_dim, x.len())?;
+        // `x` may be a wider pass's buffer holding `tokens` rows of it.
+        if x.len() < tokens * k_dim {
+            check_len("project repacked x", tokens * k_dim, x.len())?;
+        }
         if self.takes_tensor_cores(tokens) {
             self.stage_activations(stream, x, tokens, k_dim)?;
             for (wq, ws, out, n_rows) in outs.iter_mut() {
@@ -4219,8 +4240,13 @@ impl GdnBlock {
         n_rows: usize,
         tokens: usize,
     ) -> Result<(), GdnBlockError> {
-        check_len("split proj x", tokens * k_dim, x.len())?;
-        check_len("split proj out", tokens * n_rows, out.len())?;
+        // Either may be a wider pass's buffer holding `tokens` rows of it.
+        if x.len() < tokens * k_dim {
+            check_len("split proj x", tokens * k_dim, x.len())?;
+        }
+        if out.len() < tokens * n_rows {
+            check_len("split proj out", tokens * n_rows, out.len())?;
+        }
         check_len("split proj wq", n_rows * k_dim, wq.len())?;
         check_len("split proj ws", n_rows * k_dim / QK8_0, ws.len())?;
         if tokens == 0 {
@@ -4299,8 +4325,13 @@ impl GdnBlock {
         n_rows: usize,
         tokens: usize,
     ) -> Result<(), GdnBlockError> {
-        check_len("project x", tokens * k_dim, x.len())?;
-        check_len("project out", tokens * n_rows, out.len())?;
+        // Either may be a wider pass's buffer holding `tokens` rows of it.
+        if x.len() < tokens * k_dim {
+            check_len("project x", tokens * k_dim, x.len())?;
+        }
+        if out.len() < tokens * n_rows {
+            check_len("project out", tokens * n_rows, out.len())?;
+        }
         if !k_dim.is_multiple_of(QK8_0) {
             return Err(GdnBlockError::ShapeMismatch {
                 what: "project k_dim (must be a whole number of Q8_0 blocks)",

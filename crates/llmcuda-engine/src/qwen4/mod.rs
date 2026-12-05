@@ -49,9 +49,11 @@ pub(crate) mod serve;
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
 
+use crate::block::half::HalfStage;
 use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream};
 use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
 use llmcuda_cuda::Cuda;
+use llmcuda_cuda::kernels::hgemm::{HalfWeight, bf16_half_exponent};
 use llmcuda_cuda::kernels::lm_head::{HeadFormat, HeadTensor, LmHeadGeometry, LmHeadKernels};
 use llmcuda_cuda::kernels::qwen4::{EngramShape, Indexer, Qwen4Kernels, Streams};
 use llmcuda_cuda::kernels::qwen4_attn::{self, MaskedAttention};
@@ -117,12 +119,55 @@ enum EngramTable {
 }
 
 /// A projection weight in the file's own layout, with its format.
+/// Fewest positions a wide pass runs as a piece narrower than itself: the
+/// width from which a pass takes the tensor cores, so that a piece runs the
+/// kernels an exact pass of its length would.
+pub const MIN_PARTIAL_ROWS: usize = llmcuda_cuda::kernels::mma::MMA_SPLIT_TOKENS;
+
+/// How many of `left` positions a runtime runs next, holding one wide pass
+/// of `widest` rows and a pass at every power of two below
+/// [`MIN_PARTIAL_ROWS`]: as much as the wide pass takes, less whatever keeps
+/// the rest from being a tail too short for it, and under the minimum the
+/// largest power of two that fits.
+///
+/// A prompt of at least [`MIN_PARTIAL_ROWS`] positions is so cut into wide
+/// pieces alone. That matters more than its launch count suggests: a pass
+/// decodes every expert a row of it routes to, once, so six narrow passes
+/// over a 63-position tail read more expert weights than one pass over a
+/// thousand positions does.
+pub const fn next_piece(left: usize, widest: usize) -> usize {
+    if widest >= MIN_PARTIAL_ROWS && left >= MIN_PARTIAL_ROWS {
+        let take = if left < widest { left } else { widest };
+        if left > take && left - take < MIN_PARTIAL_ROWS && left >= 2 * MIN_PARTIAL_ROWS {
+            return left - MIN_PARTIAL_ROWS;
+        }
+        return take;
+    }
+    let cap = if left < widest { left } else { widest };
+    if cap == 0 {
+        return 0;
+    }
+    // The largest power of two no greater than `cap`.
+    1 << (usize::BITS - 1 - cap.leading_zeros())
+}
+
 struct Proj {
     bytes: CudaSlice<u8>,
     ty: GgmlType,
+    /// The power of two a bf16 tensor is scaled by on its way to the fp16
+    /// tensor cores (`bf16_half_exponent`); zero for every other format.
+    half_exponent: i32,
 }
 
 impl Proj {
+    /// The tensor as the fp16 GEMM reads it, for a bf16 one.
+    fn half(&self) -> Option<HalfWeight<'_>> {
+        (self.ty == GgmlType::Bf16).then_some(HalfWeight::Bf16 {
+            bytes: &self.bytes,
+            exponent: self.half_exponent,
+        })
+    }
+
     fn view(&self) -> Result<Projection<'_>, Qwen4Error> {
         Ok(match self.ty {
             GgmlType::Q8_0 => Projection::Q8_0(&self.bytes),
@@ -172,7 +217,11 @@ impl Matrix {
             let (q, s) = gdn.repack_q8_0(stream, &stored, elements).map_err(err)?;
             Self::Split(Split { q, s })
         } else {
-            Self::Stored(Proj { bytes: stored, ty })
+            Self::Stored(Proj {
+                bytes: stored,
+                ty,
+                half_exponent: 0,
+            })
         })
     }
 }
@@ -582,6 +631,11 @@ impl<'a> Loader<'a> {
         Ok(Proj {
             bytes: Cuda::upload(self.stream, bytes).map_err(err)?,
             ty,
+            half_exponent: if ty == GgmlType::Bf16 {
+                bf16_half_exponent(bytes)
+            } else {
+                0
+            },
         })
     }
 
@@ -654,6 +708,9 @@ struct BatchHead {
 /// The kernels and scratch for passes of exactly `tokens` positions.
 pub struct Qwen4Pass {
     tokens: usize,
+    /// Positions the run in progress holds: `tokens`, or fewer for a prompt
+    /// piece run through a wide pass ([`Self::takes`]).
+    rows: usize,
     q4: Qwen4Kernels,
     /// The narrow pass's own kernels: the mixer in two launches and the
     /// indexer's rotation across threads. `None` for a pass wide enough to
@@ -661,6 +718,9 @@ pub struct Qwen4Pass {
     step: Option<Qwen4StepKernels>,
     /// The indexer's selection in two launches, scored across the card.
     select: Qwen4SelectKernels,
+    /// The fp16 tensor-core GEMM for the n-gram embedding's two bf16
+    /// projections, in a pass wide enough to take the tensor cores.
+    half: Option<HalfStage>,
     gdn: GdnBlock,
     attention: Vec<GatedAttentionBlock>,
     attn_scratch: AttnScratch,
@@ -735,8 +795,22 @@ impl Qwen4Pass {
         let g = model.streams;
         let (n, wide) = (g.hidden, g.wide());
 
-        let gdn =
+        let mut gdn =
             GdnBlock::new(ctx, GdnGeometry::from_config(config, tokens, model.eps)).map_err(err)?;
+        // A wide pass's Q8_0 projections outside the attention block take
+        // the fp16 tensor cores, not the integer ones: the Gated DeltaNet's
+        // and, more to the point, the mixers', whose 8,192-wide input by a
+        // few hundred output rows is a shape the integer kernel tiles badly
+        // (0.59 ms a launch against 0.22). It is also the closer path: the
+        // activations are rounded to fp16, not quantized to int8.
+        // `LLMCUDA_HALF_GEMM=0` keeps the integer path, for A/B. The
+        // attention block's four stay on it: measured the same either way.
+        if crate::block::half::enabled_for(true) && GdnBlock::uses_tensor_cores(tokens) {
+            gdn.enable_half_gemm(ctx).map_err(err)?;
+            for (rows, k) in [(g.rank, wide), (g.streams, wide), (wide, g.rank)] {
+                gdn.reserve_half(stream, tokens, rows, k).map_err(err)?;
+            }
+        }
         let attn_kernels = Arc::new(AttentionKernelSet::new(ctx, config, tokens).map_err(err)?);
         let mut attention = Vec::new();
         let mut slot = 0;
@@ -780,6 +854,7 @@ impl Qwen4Pass {
         let engram_wide = if e.is_some() { tokens * wide } else { 0 };
         Ok(Self {
             tokens,
+            rows: tokens,
             q4: Qwen4Kernels::new(ctx).map_err(err)?,
             step: if !GdnBlock::uses_tensor_cores(tokens) && Qwen4StepKernels::serves(g) {
                 Some(Qwen4StepKernels::new(ctx).map_err(err)?)
@@ -787,6 +862,20 @@ impl Qwen4Pass {
                 None
             },
             select: Qwen4SelectKernels::new(ctx).map_err(err)?,
+            half: match &model.engram {
+                Some(e)
+                    if GdnBlock::uses_tensor_cores(tokens)
+                        && e.key.half().is_some()
+                        && e.value.half().is_some() =>
+                {
+                    let mut half = HalfStage::new(ctx).map_err(err)?;
+                    let emb = e.shape.embedding();
+                    half.reserve(stream, tokens, g.wide(), emb).map_err(err)?;
+                    half.reserve(stream, tokens, g.hidden, emb).map_err(err)?;
+                    Some(half)
+                }
+                _ => None,
+            },
             gdn,
             attention,
             attn_scratch: AttnScratch::new(stream, config, tokens).map_err(err)?,
@@ -845,12 +934,27 @@ impl Qwen4Pass {
         })
     }
 
+    /// Whether this pass runs a piece of `rows` positions: its own width,
+    /// or for a pass wide enough to take the tensor cores any count from
+    /// [`MIN_PARTIAL_ROWS`] up to it.
+    ///
+    /// A row's arithmetic does not depend on how many rows run beside it or
+    /// on the pass's width: a piece through two wide passes of different
+    /// widths is the same to the bit. It is not the pass built for exactly
+    /// its length to the bit — one contraction is summed in another order —
+    /// and int8 rounding makes of that what it makes of any two tensor-core
+    /// passes (`qwen4_long.rs`).
+    pub fn takes(&self, rows: usize) -> bool {
+        rows == self.tokens || (MIN_PARTIAL_ROWS..=self.tokens).contains(&rows)
+    }
+
     /// Run every projection in fp32: drop the int8 tensor-core forms the
     /// attention and MoE blocks take at prefill widths, which quantize
     /// activations and so make a wide pass differ from a narrow one by that
     /// quantization. With them off, any cut of a prompt into passes computes
     /// the same arithmetic, which is what the cut-invariance gates compare.
     pub fn disable_tensor_cores(&mut self) {
+        self.half = None;
         self.gdn.disable_tensor_cores();
         self.moe.disable_tensor_cores();
         for block in &mut self.attention {
@@ -1033,13 +1137,19 @@ impl Qwen4Pass {
         on: Waypoint<'_>,
         fused: bool,
     ) -> Result<(), Qwen4Error> {
-        let t = self.tokens;
-        if tokens.len() != t {
+        let t = tokens.len();
+        if !self.takes(t) {
             return Err(err(format!(
-                "this pass runs {t} positions, got {}",
-                tokens.len()
+                "this pass runs {} positions{}, got {t}",
+                self.tokens,
+                if self.tokens >= MIN_PARTIAL_ROWS {
+                    format!(" or any count from {MIN_PARTIAL_ROWS}")
+                } else {
+                    String::new()
+                },
             )));
         }
+        self.rows = t;
         if state.position + t > state.max_seq {
             return Err(err(format!(
                 "position {} plus {t} exceeds the sequence's {} positions",
@@ -1077,6 +1187,15 @@ impl Qwen4Pass {
             )
             .map_err(err)?;
 
+        // The mixer blocks take their row count from their input's length:
+        // hand them the run's rows of the two buffers they read and write.
+        // SAFETY: both views are prefixes of buffers this pass owns, are
+        // never freed (`ManuallyDrop`), and do not outlive this call; no
+        // other alias of `discard` is used while the view is, and `mixed` is
+        // written only between the blocks' reads of its view.
+        let mixed = unsafe { crate::viewslice::subslice(stream, &self.mixed, 0, t * n) };
+        let mut discard = unsafe { crate::viewslice::subslice(stream, &self.discard, 0, t * n) };
+
         // --- the layers ---------------------------------------------------
         let (mut gdn_slot, mut attn_slot) = (0usize, 0usize);
         for layer in 0..config.num_layers {
@@ -1095,8 +1214,8 @@ impl Qwen4Pass {
                             &model.gdn[gdn_slot],
                             model.gdn_int8[gdn_slot].as_ref(),
                             &mut state.gdn[gdn_slot],
-                            &self.mixed,
-                            &mut self.discard,
+                            &mixed,
+                            &mut discard,
                         )
                         .map_err(err)?;
                     let out = self.gdn.projected().expect("the forward just ran");
@@ -1113,12 +1232,12 @@ impl Qwen4Pass {
                             .forward_sparse(
                                 stream,
                                 &mut self.attn_scratch,
-                                &self.mixed,
+                                &mixed,
                                 &mut state.kv[attn_slot],
                                 state.position,
                                 &state.slot_view,
                                 RopeSource::Scalar(&state.rope_view),
-                                &mut self.discard,
+                                &mut discard,
                                 SparseRead {
                                     kernels: &self.q4,
                                     indexer: model.indexer,
@@ -1142,12 +1261,12 @@ impl Qwen4Pass {
                             .forward(
                                 stream,
                                 &mut self.attn_scratch,
-                                &self.mixed,
+                                &mixed,
                                 &mut state.kv[attn_slot],
                                 state.position,
                                 &state.slot_view,
                                 RopeSource::Scalar(&state.rope_view),
-                                &mut self.discard,
+                                &mut discard,
                             )
                             .map_err(err)?;
                     }
@@ -1248,6 +1367,7 @@ impl Qwen4Pass {
         tokens: &[u32],
     ) -> Result<(), Qwen4Error> {
         let t = self.tokens;
+        self.rows = t;
         if tokens.len() != t || states.len() != t {
             return Err(err(format!(
                 "this pass steps {t} sequences, got {} tokens for {}",
@@ -1433,7 +1553,7 @@ impl Qwen4Pass {
         states: &mut [&mut Qwen4State],
         tokens: &[u32],
     ) -> Result<(), Qwen4Error> {
-        let (t, g) = (self.tokens, model.streams);
+        let (t, g) = (self.rows, model.streams);
         let (heads, wide) = (e.shape.heads, g.wide());
         let ngram = e.config.ngram as usize;
         let mut rows = vec![0u32; t * heads];
@@ -1493,7 +1613,7 @@ impl Qwen4Pass {
         states: &mut [&mut Qwen4State],
         slot: usize,
     ) -> Result<(), Qwen4Error> {
-        let (t, ix, n) = (self.tokens, model.indexer, model.streams.hidden);
+        let (t, ix, n) = (self.rows, model.indexer, model.streams.hidden);
         let w = &model.indexers[slot];
         self.gdn
             .project(
@@ -1594,11 +1714,11 @@ impl Qwen4Pass {
     /// `get_rows(token_embd.weight, ids)` into `self.embedding`.
     fn embed(&mut self, stream: &Arc<CudaStream>, model: &Qwen4Model) -> Result<(), Qwen4Error> {
         let cfg = LaunchDims {
-            grid_dim: (self.tokens as u32, 1, 1),
+            grid_dim: (self.rows as u32, 1, 1),
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };
-        let (hidden, tokens) = (model.streams.hidden as i32, self.tokens as i32);
+        let (hidden, tokens) = (model.streams.hidden as i32, self.rows as i32);
         // `fwd_embed_quant`'s format codes, as its source matches on them.
         let code = match model.token_embd.ty {
             GgmlType::Q8_0 => None,
@@ -1645,7 +1765,7 @@ impl Qwen4Pass {
         layer: usize,
         on: Waypoint<'_>,
     ) -> Result<bool, Qwen4Error> {
-        let (t, ix, n) = (self.tokens, model.indexer, model.streams.hidden);
+        let (t, ix, n) = (self.rows, model.indexer, model.streams.hidden);
         let w = &model.indexers[slot];
         let (pooled, partial) = &mut state.index[slot];
         self.gdn
@@ -1760,7 +1880,7 @@ impl Qwen4Pass {
         on: Waypoint<'_>,
         fused: bool,
     ) -> Result<(), Qwen4Error> {
-        let (t, g) = (self.tokens, model.streams);
+        let (t, g) = (self.rows, model.streams);
         let wide = g.wide();
         self.q4
             .stream_norm(
@@ -1905,7 +2025,7 @@ impl Qwen4Pass {
         e: &EngramWeights,
         rows: &[u32],
     ) -> Result<(), Qwen4Error> {
-        let (t, g) = (self.tokens, model.streams);
+        let (t, g) = (self.rows, model.streams);
         match &e.table {
             EngramTable::Device(table) => {
                 let ids: Vec<i32> = rows.iter().map(|&r| r as i32).collect();
@@ -1928,6 +2048,16 @@ impl Qwen4Pass {
             }
         }
         let emb = e.shape.embedding();
+        if let (Some(half), Some(key), Some(value)) = (&mut self.half, e.key.half(), e.value.half())
+        {
+            // One rounding of the embedding to fp16 serves both.
+            half.stage(stream, &self.engram_emb, t * emb).map_err(err)?;
+            half.project(stream, key, &mut self.engram_key, emb, g.wide(), t)
+                .map_err(err)?;
+            half.project(stream, value, &mut self.engram_value, emb, g.hidden, t)
+                .map_err(err)?;
+            return self.engram_gate(stream, model, e);
+        }
         self.gdn
             .project(
                 stream,
@@ -1950,10 +2080,20 @@ impl Qwen4Pass {
                 t,
             )
             .map_err(err)?;
+        self.engram_gate(stream, model, e)
+    }
+
+    /// The n-gram embedding's gate over the projected key and value.
+    fn engram_gate(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &Qwen4Model,
+        e: &EngramWeights,
+    ) -> Result<(), Qwen4Error> {
         self.q4
             .engram_gate(
                 stream,
-                g,
+                model.streams,
                 &self.engram_key,
                 &self.engram_value,
                 &self.residual,
@@ -1963,7 +2103,7 @@ impl Qwen4Pass {
                 &mut self.engram_gate,
                 &mut self.engram_gated,
                 &mut self.engram_normalized,
-                t,
+                self.rows,
                 model.eps,
             )
             .map_err(err)?;
@@ -1982,7 +2122,7 @@ impl Qwen4Pass {
         layer: usize,
         on: Waypoint<'_>,
     ) -> Result<(), Qwen4Error> {
-        let (t, g) = (self.tokens, model.streams);
+        let (t, g) = (self.rows, model.streams);
         let heads = e.shape.heads;
         let ngram = e.config.ngram as usize;
 
@@ -2033,5 +2173,49 @@ impl Qwen4Pass {
             .engram_advance(stream, g, e.shape, history, &self.engram_normalized, t)
             .map_err(err)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod piece_tests {
+    use super::{MIN_PARTIAL_ROWS, next_piece};
+
+    fn cut(mut left: usize, widest: usize) -> Vec<usize> {
+        let mut out = Vec::new();
+        while left > 0 {
+            let take = next_piece(left, widest);
+            assert!(take > 0 && take <= left && take <= widest.max(1));
+            out.push(take);
+            left -= take;
+        }
+        out
+    }
+
+    #[test]
+    fn a_prompt_is_cut_into_wide_pieces_where_it_can_be() {
+        assert_eq!(MIN_PARTIAL_ROWS, 64);
+        assert_eq!(cut(1855, 2048), [1855]);
+        assert_eq!(cut(2048, 2048), [2048]);
+        // A tail under the minimum is taken out of the piece before it.
+        assert_eq!(cut(2058, 2048), [1994, 64]);
+        assert_eq!(cut(4096 + 63, 2048), [2048, 2047, 64]);
+        assert_eq!(cut(64, 2048), [64]);
+        // Under the minimum there is no wide piece to be had.
+        assert_eq!(cut(63, 2048), [32, 16, 8, 4, 2, 1]);
+        assert_eq!(cut(1, 2048), [1]);
+        // A runtime with no wide pass cuts in powers of two.
+        assert_eq!(cut(100, 32), [32, 32, 32, 4]);
+        for len in 1..5000 {
+            for widest in [1, 8, 64, 512, 2048] {
+                let pieces = cut(len, widest);
+                assert_eq!(pieces.iter().sum::<usize>(), len);
+                if widest >= 2 * MIN_PARTIAL_ROWS && len >= MIN_PARTIAL_ROWS {
+                    assert!(
+                        pieces.iter().all(|&p| p >= MIN_PARTIAL_ROWS),
+                        "{len} {widest}"
+                    );
+                }
+            }
+        }
     }
 }

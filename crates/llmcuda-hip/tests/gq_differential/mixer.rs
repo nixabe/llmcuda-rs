@@ -198,3 +198,58 @@ fn the_fused_mixer_steps_are_the_kernels_they_replace() {
         );
     }
 }
+
+/// The MTP block's input columns against `llmcuda_kernels::qwen4::mtp_input`,
+/// at the model's widths and at one whose rows are short of a block.
+#[test]
+fn the_mtp_input_matches_the_reference() {
+    if !llmcuda_hip::device::driver_available() {
+        println!("SKIPPED: no HIP runtime present");
+        return;
+    }
+    let ctx = Hip::open(0).expect("device 0");
+    let stream = Hip::default_stream(&ctx);
+    let gq = GqKernels::new(&ctx, &[], &[]).expect("compiles");
+    let eps = 1e-6f32;
+    for (hidden, streams, positions) in [(2048usize, 4usize, 3usize), (96, 3, 5), (1024, 1, 1)] {
+        let wide = hidden * streams;
+        let mut rng = Rng(71);
+        let mut fill = |n: usize| -> Vec<f32> { (0..n).map(|_| rng.uniform()).collect() };
+        let (e, h) = (fill(positions * hidden), fill(positions * wide));
+        let enorm: Vec<f32> = fill(hidden).iter().map(|v| 1.0 + 0.5 * v).collect();
+        let hnorm: Vec<f32> = fill(wide).iter().map(|v| 1.0 + 0.5 * v).collect();
+        let out = Hip::alloc_zeros::<f32>(&stream, positions * 2 * wide).unwrap();
+        gq.mtp_input(
+            &stream,
+            Span::of(&Hip::upload(&stream, &e).unwrap(), &stream),
+            Span::of(&Hip::upload(&stream, &h).unwrap(), &stream),
+            Span::of(&Hip::upload(&stream, &enorm).unwrap(), &stream),
+            Span::of(&Hip::upload(&stream, &hnorm).unwrap(), &stream),
+            Span::of(&out, &stream),
+            positions,
+            (hidden, streams),
+            eps,
+        )
+        .unwrap();
+        let want: Vec<f32> = (0..positions)
+            .flat_map(|p| {
+                llmcuda_kernels::qwen4::mtp_input(
+                    &e[p * hidden..][..hidden],
+                    &h[p * wide..][..wide],
+                    &enorm,
+                    &hnorm,
+                    eps,
+                )
+            })
+            .collect();
+        let got = Hip::download(&stream, &out).unwrap();
+        let max = got
+            .iter()
+            .zip(&want)
+            .map(|(g, w)| (g - w).abs())
+            .fold(0f32, f32::max);
+        let what = format!("MTP input, {streams} streams of {hidden}");
+        compare(&what, &got, &want);
+        assert!(max < 1e-4, "{what}: max-abs {max}");
+    }
+}

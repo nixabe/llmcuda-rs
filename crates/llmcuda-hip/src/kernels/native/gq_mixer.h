@@ -109,3 +109,35 @@ extern "C" __global__ void gq_mix_bottleneck_q8(float* __restrict__ lo, block_q8
     out->ds.y = (half)sum;
   }
 }
+
+// The MTP block's input before its projection, one (position, stream) row:
+// the position's token embedding RMS-normalized with `enorm` over `hidden`,
+// then the stream's `hidden` of the position's trunk residual `h`,
+// RMS-normalized with `hnorm` over the whole of its `streams * hidden`
+// (llama.cpp qwen4exp.cpp `graph_mtp`: `e_norm` repeated a stream,
+// concatenated with `h_norm`). `out` is `[positions][streams][2 * hidden]`.
+// grid: `positions * streams`. block: 1,024 threads or `hidden` rounded up
+// to whole waves if that is fewer.
+extern "C" __global__ void gq_mtp_input(const float* __restrict__ e, const float* __restrict__ h,
+                                        const float* __restrict__ enorm,
+                                        const float* __restrict__ hnorm, float* __restrict__ out,
+                                        int hidden, int streams, float eps) {
+  __shared__ float red[32];
+  const int row = blockIdx.x, tid = threadIdx.x;
+  const int t = row / streams, s = row % streams;
+  const long long wide = (long long)hidden * streams;
+  const float* er = e + (long long)t * hidden;
+  const float* hr = h + (long long)t * wide;
+  float pe = 0.0f, ph = 0.0f;
+  for (int j = tid; j < hidden; j += blockDim.x) pe = fmaf(er[j], er[j], pe);
+  for (long long j = tid; j < wide; j += blockDim.x) ph = fmaf(hr[j], hr[j], ph);
+  const float inv_e = 1.0f / sqrtf(gq_block_sum(pe, red) / (float)hidden + eps);
+  const float inv_h = 1.0f / sqrtf(gq_block_sum(ph, red) / (float)wide + eps);
+  float* o = out + (long long)row * 2 * hidden;
+  const float* hs = hr + (long long)s * hidden;
+  const float* gain = hnorm + (long long)s * hidden;
+  for (int j = tid; j < hidden; j += blockDim.x) {
+    o[j] = er[j] * inv_e * enorm[j];
+    o[hidden + j] = hs[j] * inv_h * gain[j];
+  }
+}

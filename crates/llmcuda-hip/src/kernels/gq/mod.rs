@@ -380,6 +380,7 @@ impl Matrix<'_> {
 pub struct GqKernels {
     quantize: CudaFunction,
     mix_in: CudaFunction,
+    mtp_input: CudaFunction,
     mix_bottleneck_q8: CudaFunction,
     route: CudaFunction,
     route_256: CudaFunction,
@@ -470,6 +471,7 @@ impl GqKernels {
         let mut out = Self {
             quantize: k("gq_quantize_q8_1")?,
             mix_in: k("gq_mix_in")?,
+            mtp_input: k("gq_mtp_input")?,
             mix_bottleneck_q8: k("gq_mix_bottleneck_q8")?,
             route: k("gq_moe_route")?,
             route_256: k("gq_moe_route_256")?,

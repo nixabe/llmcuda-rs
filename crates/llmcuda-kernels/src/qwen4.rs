@@ -881,3 +881,45 @@ mod tests {
         assert!((residual[4] - (1.0 + 1.0 + silu(-1.0))).abs() < 1e-6);
     }
 }
+
+/// The MTP block's input before its projection, for one position: for each
+/// stream, the token embedding RMS-normalized with `enorm`, then that
+/// stream's part of the trunk's residual `h` (`[streams][hidden]`), which
+/// is RMS-normalized whole with `hnorm`. `[streams][2 * hidden]`.
+///
+/// llama.cpp `src/models/qwen4exp.cpp`, `graph_mtp`: `h_norm` is
+/// `build_norm` over the `n_embd * hc` of `h`, `e_norm` the embedding's
+/// repeated a stream, and the two are concatenated a stream for
+/// `nextn.eh_proj`.
+pub fn mtp_input(embedding: &[f32], h: &[f32], enorm: &[f32], hnorm: &[f32], eps: f32) -> Vec<f32> {
+    let hidden = embedding.len();
+    let e = crate::norm::rms_norm(embedding, enorm, eps);
+    let h = crate::norm::rms_norm(h, hnorm, eps);
+    h.chunks(hidden)
+        .flat_map(|stream| e.iter().chain(stream).copied())
+        .collect()
+}
+
+#[cfg(test)]
+mod mtp_tests {
+    use super::mtp_input;
+
+    #[test]
+    fn the_mtp_input_is_the_embedding_then_each_stream_of_the_residual() {
+        // Unit gains and values whose RMS is one: nothing is rescaled.
+        let e = [1.0f32, -1.0];
+        let h = [1.0f32, 1.0, -1.0, -1.0, 1.0, -1.0];
+        let out = mtp_input(&e, &h, &[1.0; 2], &[1.0; 6], 0.0);
+        assert_eq!(
+            out,
+            [
+                1.0, -1.0, 1.0, 1.0, 1.0, -1.0, -1.0, -1.0, 1.0, -1.0, 1.0, -1.0
+            ]
+        );
+        // The residual is normalized over all its streams at once: a
+        // stream of zeros beside one of twos has RMS sqrt(2).
+        let out = mtp_input(&[2.0], &[0.0, 2.0], &[1.0], &[1.0, 3.0], 0.0);
+        let r = 2.0f32 / 2.0f32.sqrt();
+        assert_eq!(out, [1.0, 0.0, 1.0, 3.0 * r]);
+    }
+}

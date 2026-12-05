@@ -155,3 +155,59 @@ impl GqKernels {
         Ok(())
     }
 }
+
+impl GqKernels {
+    /// The MTP block's input before its projection: for each position and
+    /// stream, the position's token embedding (`embedding`,
+    /// `[positions][hidden]`) RMS-normalized with `enorm`, then that
+    /// stream's part of the position's trunk residual (`h`,
+    /// `[positions][streams][hidden]`), which is RMS-normalized whole with
+    /// `hnorm` (`[streams][hidden]`). `out` is
+    /// `[positions][streams][2 * hidden]`: the columns of the projection.
+    /// `llmcuda_kernels::qwen4::mtp_input` is the reference.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mtp_input(
+        &self,
+        stream: &Arc<CudaStream>,
+        embedding: Span<'_>,
+        h: Span<'_>,
+        enorm: Span<'_>,
+        hnorm: Span<'_>,
+        out: Span<'_>,
+        positions: usize,
+        (hidden, streams): (usize, usize),
+        eps: f32,
+    ) -> Result<(), GqError> {
+        if hidden == 0 || streams == 0 {
+            return Err(GqError::Shape(format!(
+                "mtp_input: {streams} streams of {hidden}"
+            )));
+        }
+        if positions == 0 {
+            return Ok(());
+        }
+        let wide = hidden * streams;
+        let embedding = embedding.floats("mtp_input: the embeddings", positions * hidden)?;
+        let h = h.floats("mtp_input: the residual", positions * wide)?;
+        let enorm = enorm.floats("mtp_input: the embedding's gains", hidden)?;
+        let hnorm = hnorm.floats("mtp_input: the residual's gains", wide)?;
+        let out = out.floats("mtp_input: the columns", positions * 2 * wide)?;
+        let (hd, s) = (hidden as i32, streams as i32);
+        let mut l = Cuda::launch(stream, &self.mtp_input);
+        l.arg(&embedding)
+            .arg(&h)
+            .arg(&enorm)
+            .arg(&hnorm)
+            .arg(&out)
+            .arg(&hd)
+            .arg(&s)
+            .arg(&eps);
+        let block = hidden.next_multiple_of(32).min(1024);
+        // SAFETY: eight arguments in the kernel's order; a block a
+        // (position, stream) row below `positions * streams`, reading its
+        // position's embedding and residual and the gains and writing its
+        // `2 * hidden` of the output: the extents checked above.
+        unsafe { l.launch(grid(positions * streams, 1, 1, block, 0)) }?;
+        Ok(())
+    }
+}

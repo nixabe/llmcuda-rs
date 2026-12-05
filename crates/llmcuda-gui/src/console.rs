@@ -323,29 +323,15 @@ impl Render for Console {
                                 newline: number < end.line,
                             })
                         });
-                        Some(
-                            div()
-                                .flex()
-                                .gap_4()
-                                .px(px(20.))
-                                .h(px(ROW_HEIGHT))
-                                .child(
-                                    div()
-                                        .w(px(52.))
-                                        .flex_none()
-                                        .text_color(theme::ink_faint())
-                                        .child(format!("{:>6}", number + 1)),
-                                )
-                                .child(LineText {
-                                    console: console.clone(),
-                                    number,
-                                    text: line.text.clone(),
-                                    color: color.into(),
-                                    selected,
-                                    first: index == visible.start,
-                                    last: index + 1 == visible.end,
-                                }),
-                        )
+                        Some(row(LineText {
+                            console: console.clone(),
+                            number,
+                            text: line.text.clone(),
+                            color: color.into(),
+                            selected,
+                            first: index == visible.start,
+                            last: index + 1 == visible.end,
+                        }))
                     })
                     .collect::<Vec<_>>()
             }),
@@ -455,6 +441,28 @@ impl Render for Console {
     }
 }
 
+/// One row of the list: the line's number, then its text over the rest of
+/// the list's width.
+fn row(text: LineText) -> gpui::Div {
+    // The list lays a row out as a root, and a flex root is as wide as its
+    // content: the text asks for no width of its own, so without the list's
+    // width the row ends at its number.
+    div()
+        .flex()
+        .w_full()
+        .gap_4()
+        .px(px(20.))
+        .h(px(ROW_HEIGHT))
+        .child(
+            div()
+                .w(px(52.))
+                .flex_none()
+                .text_color(theme::ink_faint())
+                .child(format!("{:>6}", text.number + 1)),
+        )
+        .child(text)
+}
+
 /// The part of one line inside the selection.
 #[derive(Clone)]
 struct Selected {
@@ -475,6 +483,13 @@ struct LineText {
     /// the list above or below.
     first: bool,
     last: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Where the last line's text was laid out.
+    static TEXT_BOUNDS: std::cell::Cell<Option<Bounds<Pixels>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 impl Element for LineText {
@@ -514,6 +529,8 @@ impl Element for LineText {
         window: &mut Window,
         _cx: &mut App,
     ) -> Self::PrepaintState {
+        #[cfg(test)]
+        TEXT_BOUNDS.set(Some(bounds));
         let style = window.text_style();
         let run = TextRun {
             len: self.text.len(),
@@ -646,6 +663,42 @@ mod tests {
 
     fn spot(line: usize, offset: usize) -> Spot {
         Spot { line, offset }
+    }
+
+    /// A row is laid out by the list as a root with the list's width to
+    /// fill. Shown only its number, the text clipped to no width, is what
+    /// a row as wide as its content looks like.
+    #[test]
+    fn a_rows_text_takes_the_width_its_number_leaves() {
+        use gpui::{AvailableSpace, TestAppContext, VisualTestContext, size};
+        let mut cx = TestAppContext::single();
+        let engine = cx.new(Engine::new);
+        let window = cx.add_window(|_, cx| Console::new(engine, true, cx));
+        let console = window.root(&mut cx).expect("the window's view");
+        let mut cx = VisualTestContext::from_window(window.into(), &cx);
+        TEXT_BOUNDS.set(None);
+        cx.draw(
+            point(px(0.), px(0.)),
+            size(
+                AvailableSpace::Definite(px(800.)),
+                AvailableSpace::Definite(px(ROW_HEIGHT)),
+            ),
+            |_, _| {
+                row(LineText {
+                    console,
+                    number: 0,
+                    text: "loading the model".into(),
+                    color: theme::ink_body().into(),
+                    selected: None,
+                    first: true,
+                    last: true,
+                })
+            },
+        );
+        let bounds = TEXT_BOUNDS.take().expect("the text was laid out");
+        // 800 less the row's padding, the number's column and the gap.
+        assert_eq!(bounds.size.width, px(800. - 40. - 52. - 16.));
+        assert_eq!(bounds.size.height, px(ROW_HEIGHT));
     }
 
     #[test]

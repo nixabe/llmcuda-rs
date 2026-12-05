@@ -108,10 +108,10 @@ impl Mat {
 /// One stream mixer's weights.
 struct MixerWeights {
     norm: CudaSlice<f32>,
-    /// `[rank][wide]`.
+    /// `[rank + streams][wide]` for a layer's mixer, as the file holds it:
+    /// the bottleneck rows, then one injection row a stream. `[rank][wide]`
+    /// for the head's, which injects nothing.
     down: Mat,
-    /// `[streams][wide]`: the injection rows, absent for the head's mixer.
-    inject: Option<Mat>,
     /// `[wide][rank]`.
     up: Mat,
 }
@@ -466,7 +466,6 @@ impl Qwen4Model {
         let head_mixer = MixerWeights {
             norm: loader.floats(Role::HcHeadNorm, None)?,
             down: loader.mat(Role::HcHeadDown, None)?,
-            inject: None,
             up: loader.mat(Role::HcHeadUp, None)?,
         };
         note(&mut dense, &head_mixer.down);
@@ -477,30 +476,19 @@ impl Qwen4Model {
         for layer in 0..config.num_layers {
             let l = Some(layer);
             let mixer = |norm, down_inject, up| -> Result<MixerWeights, Qwen4Error> {
-                // The bottleneck rows, then one row a stream: a row is whole
-                // quantization blocks, so each part is a byte range.
-                let (bytes, ty, dims) = loader.raw(down_inject, l)?;
-                Loader::check(down_inject, ty)?;
-                let row = bytes.len() / streams.bottleneck_row();
-                if bytes.len() != row * streams.bottleneck_row() {
-                    return Err(err(format!("blk.{layer} {down_inject} is not whole rows")));
+                // One matrix, one product: the bottleneck rows and the
+                // injection rows read the same input.
+                let down = loader.mat(down_inject, l)?;
+                if down.rows != streams.bottleneck_row() {
+                    return Err(err(format!(
+                        "blk.{layer} {down_inject} has {} rows, not the mixer's {}",
+                        down.rows,
+                        streams.bottleneck_row()
+                    )));
                 }
-                let split = streams.rank * row;
-                let cols = dims[0] as usize;
                 Ok(MixerWeights {
                     norm: loader.floats(norm, l)?,
-                    down: Mat {
-                        bytes: Cuda::upload(stream, &bytes[..split]).map_err(err)?,
-                        ty,
-                        rows: streams.rank,
-                        cols,
-                    },
-                    inject: Some(Mat {
-                        bytes: Cuda::upload(stream, &bytes[split..]).map_err(err)?,
-                        ty,
-                        rows: streams.streams,
-                        cols,
-                    }),
+                    down,
                     up: loader.mat(up, l)?,
                 })
             };
@@ -510,10 +498,6 @@ impl Qwen4Model {
             ];
             for m in &pair {
                 note(&mut dense, &m.down);
-                note(
-                    &mut dense,
-                    m.inject.as_ref().expect("a layer mixer injects"),
-                );
                 note(&mut dense, &m.up);
             }
             mixers.push(pair);
@@ -866,8 +850,9 @@ struct Scratch {
     /// second quantization.
     qa: CudaSlice<u8>,
     qb: CudaSlice<u8>,
+    /// A mixer's bottleneck rows, `[positions][rank + streams]`: the
+    /// bottleneck, then the injection weights the layer's combine reads.
     bottleneck: CudaSlice<f32>,
-    inject: CudaSlice<f32>,
     zero_inject: CudaSlice<f32>,
     gate: CudaSlice<f32>,
     mixed: CudaSlice<f32>,
@@ -972,8 +957,7 @@ impl Scratch {
             normalized: f(w * wide)?,
             qa: u8s(q8)?,
             qb: u8s(q8)?,
-            bottleneck: f(w * g.rank)?,
-            inject: f(w * g.streams)?,
+            bottleneck: f(w * g.bottleneck_row())?,
             zero_inject: f(w * g.streams)?,
             gate: f(w * wide)?,
             mixed: f(w * n)?,
@@ -1627,10 +1611,6 @@ impl Run<'_> {
         attn_slot: usize,
     ) -> Result<(), Qwen4Error> {
         let (t, m) = (self.t, self.m);
-        let unit = Streams {
-            rank: 0,
-            ..m.streams
-        };
         if let Some(e) = m.engram.as_ref().filter(|e| e.config.layer as usize == l) {
             self.engram(e, state, tokens)?;
             self.mark("engram")?;
@@ -1654,10 +1634,10 @@ impl Run<'_> {
             .q4
             .combine(
                 self.stream,
-                unit,
+                m.streams,
                 &mut self.s.residual,
                 &self.s.block_out,
-                &self.s.inject,
+                &self.s.bottleneck,
                 t,
             )
             .map_err(err)?;
@@ -1671,10 +1651,10 @@ impl Run<'_> {
             .q4
             .combine(
                 self.stream,
-                unit,
+                m.streams,
                 &mut self.s.residual,
                 &self.s.block_out,
-                &self.s.inject,
+                &self.s.bottleneck,
                 t,
             )
             .map_err(err)?;
@@ -1697,7 +1677,8 @@ impl Run<'_> {
     }
 
     /// One stream mixer: the residual into `mixed`, and for a layer's mixer
-    /// the injection weights into `inject`.
+    /// the injection weights into the tail of `bottleneck`'s rows, where the
+    /// layer's combine reads them.
     fn mix(&mut self, w: &MixerWeights) -> Result<(), Qwen4Error> {
         let (t, g) = (self.t, self.m.streams);
         let wide = g.wide();
@@ -1714,22 +1695,16 @@ impl Run<'_> {
             )
             .map_err(err)?;
         let input = Input::new(self.a(&self.s.normalized), wide, wide, self.a(&self.s.qa));
+        // The bottleneck and, for a layer's mixer, the injection weights
+        // after it in each row: one product and one activation over both.
+        let row = w.down.rows;
         self.product(&w.down, &input, t, self.a(&self.s.bottleneck))?;
         self.k
             .q4
-            .mix_bottleneck(self.stream, g, &mut self.s.bottleneck, t, g.rank)
+            .mix_bottleneck(self.stream, g, &mut self.s.bottleneck, t, row)
             .map_err(err)?;
-        if let Some(inject) = &w.inject {
-            // The same input as `down`, and its q8_1 copy if that made one.
-            self.product(inject, &input, t, self.a(&self.s.inject))?;
-            let linear = Streams { rank: 0, ..g };
-            self.k
-                .q4
-                .mix_bottleneck(self.stream, linear, &mut self.s.inject, t, g.streams)
-                .map_err(err)?;
-        }
         let (bottleneck, qb) = (self.a(&self.s.bottleneck), self.a(&self.s.qb));
-        self.project(&w.up, bottleneck, g.rank, t, qb, self.a(&self.s.gate))?;
+        self.project(&w.up, bottleneck, row, t, qb, self.a(&self.s.gate))?;
         self.k
             .q4
             .mix_gate(

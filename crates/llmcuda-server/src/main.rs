@@ -498,11 +498,15 @@ fn qwen_model_config(
     config: ModelConfig,
 ) -> Result<(ModelConfig, Option<String>, bool, u64), String> {
     // `qwen4exp` on the HIP engine, which uploads the file's tensors as the
-    // file stores them and skips the MTP block. The token embedding stays in
+    // file stores them. The MTP block is left out here and counted with
+    // `--spec-type draft-mtp`, which loads it. The token embedding stays in
     // the file mapping; the n-gram table's share is taken off later, with the
     // rest of where it is held.
     if config.qwen4.is_some() {
         let mtp = format!("blk.{}.", config.num_layers);
+        let mtp_available = file
+            .tensor_bytes(&format!("{mtp}nextn.eh_proj.weight"))
+            .is_some();
         let weights_bytes = file
             .tensors()
             .iter()
@@ -512,7 +516,7 @@ fn qwen_model_config(
         return Ok((
             config,
             file.get_str("general.name").map(str::to_owned),
-            false,
+            mtp_available,
             weights_bytes,
         ));
     }
@@ -714,8 +718,13 @@ fn main() -> std::process::ExitCode {
     if let Some(q4) = model.qwen4.as_mut() {
         // What its runtime does not do is refused here, by flag, rather
         // than at the first request.
-        let refusal = if !matches!(args.spec_type, SpecType::None) {
-            Some("speculative decoding is not implemented for it; use --spec-type none".to_owned())
+        let refusal = if matches!(args.spec_type, SpecType::DraftMtp) && cfg!(feature = "qwen") {
+            Some("its MTP block drafts on the HIP build only; use --spec-type none".to_owned())
+        } else if !matches!(args.spec_type, SpecType::None | SpecType::DraftMtp) {
+            Some(
+                "it drafts with its own MTP block only; use --spec-type draft-mtp or none"
+                    .to_owned(),
+            )
         } else if args.mmproj.is_some() && cfg!(feature = "qwen") {
             Some("images are implemented for it on the HIP build only; drop --mmproj".to_owned())
         } else {
@@ -1223,6 +1232,36 @@ fn main() -> std::process::ExitCode {
             "indexer          {:.2} GiB of block keys and score scratch",
             size::gib(keys + scores)
         );
+        // The MTP block, loaded to draft with: its weights, one more
+        // attention layer's caches, a pass's rows of its input, and a copy
+        // of what a sequence carries, held across a window.
+        if matches!(speculation, Speculation::Mtp) {
+            let prefix = format!("blk.{}.", model.num_layers);
+            let block: u64 = llmcuda_gguf::GgufFile::open(&args.model)
+                .map(|f| {
+                    f.tensors()
+                        .iter()
+                        .filter(|t| t.name.starts_with(&prefix))
+                        .map(|t| t.n_bytes)
+                        .sum()
+                })
+                .unwrap_or(0);
+            let layers = u64::from(model.num_attention_layers()).max(1);
+            let cache = vram.kv_pool_bytes / layers + keys / layers;
+            let rows = args.prefill_chunk.min(512) as u64;
+            let scratch = rows * 3 * u64::from(model.hidden_size) * u64::from(q4.streams) * 4;
+            let held = vram.gdn_state_bytes;
+            vram.weights_bytes += block;
+            vram.kv_pool_bytes += cache;
+            vram.compute_buffer_bytes += scratch + held;
+            info!(
+                "mtp              {:.2} GiB block, {:.2} GiB of caches, {:.2} GiB of scratch and \
+                 held state",
+                size::gib(block),
+                size::gib(cache),
+                size::gib(scratch + held)
+            );
+        }
         // Its vision tower shares the one card: the projector's weights as
         // the file holds them. Its activations, which `--image-max-tokens`
         // sizes, are not counted.

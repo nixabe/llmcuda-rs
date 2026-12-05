@@ -207,6 +207,32 @@ comfortable the extra buys only a longer history of *other* requests'
 prefixes. [CACHE.md](CACHE.md#why-the-shared-snapshot-cache-yields) has the
 policy.
 
+### qwen4exp
+
+`qwen4exp` publishes no snapshots. Its sequences stay on the device when
+they end, and what `--cache-ram` buys for it is *checkpoints* of a
+sequence's recurrent state in ordinary host memory, one for each retention
+boundary a sequence passes; [MODEL.md](MODEL.md) has how a request resumes
+from one. Preflight prints the count:
+
+```
+cache ram        6.01 GiB — per worker, 98 checkpoints of a sequence's recurrent state at 62.81 MiB
+                 a sequence that ends stays on the device, and a request that begins as it did resumes at its last checkpoint
+                 one every 2048 tokens, at any depth of a slot's 200000
+```
+
+The size is the snapshot layout's figure for a recurrent state, which the
+count is bought at; the load line states what a checkpoint measures.
+
+`full` is one for every boundary of every slot's share of the context, and a
+size buys no more than that. With fewer, a sequence that runs out keeps its
+newest checkpoint — the one a conversation's next turn resumes from — and
+thins the earlier ones to twice their spacing, so a small budget costs
+re-prefill only for a request that parts from the conversation early.
+Without `--cache-ram` it is a quarter of the host's available memory at
+most, and none when that cannot be read; `0` keeps nothing, and every
+request prefills its whole prompt.
+
 ## Speculative decoding
 
 `--spec-type` chooses how a decode step gets more than one token out of one

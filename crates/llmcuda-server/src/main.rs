@@ -127,6 +127,72 @@ fn default_arena(
     .at_most(full_coverage)
 }
 
+/// How many checkpoints of a `qwen4exp` sequence's recurrent state a worker
+/// keeps in host memory: what `--cache-ram` buys at `bytes_each`, or without
+/// one a share of what the host can spare, and never more than `full`, one
+/// for every retention boundary of every slot.
+fn checkpoints_for(
+    cache_ram: Option<u64>,
+    available: Option<u64>,
+    workers: u64,
+    bytes_each: usize,
+    full: usize,
+) -> usize {
+    let budget = match cache_ram {
+        Some(size::FULL_COVERAGE) => return full,
+        Some(budget) => budget,
+        None => available.map_or(0, |bytes| bytes / DEFAULT_CACHE_RAM_SHARE),
+    };
+    let bought = budget / workers.max(1) / (bytes_each.max(1) as u64);
+    full.min(usize::try_from(bought).unwrap_or(usize::MAX))
+}
+
+/// The preflight's account of `qwen4exp`'s prefix reuse: what the budget
+/// bought, and how far apart that leaves the places a request can resume.
+fn report_checkpoints(
+    checkpoints: usize,
+    sequences: usize,
+    workers: u64,
+    bytes_each: usize,
+    per_slot_context: usize,
+    retention_interval: usize,
+) {
+    let mib = bytes_each as f64 / (1024.0 * 1024.0);
+    info!(
+        "
+cache ram        {:.2} GiB — per worker, {} checkpoints of a sequence's recurrent state at {:.2} MiB",
+        size::gib(checkpoints as u64 * bytes_each as u64 * workers),
+        checkpoints,
+        mib,
+    );
+    if checkpoints == 0 {
+        warn!("                 no checkpoints kept — every request prefills its whole prompt");
+        return;
+    }
+    info!(
+        "                 a sequence that ends stays on the device, and a request that begins as it did resumes at its last checkpoint"
+    );
+    let per_slot = (checkpoints / sequences.max(1)).max(1);
+    let boundaries = per_slot_context.div_ceil(retention_interval.max(1));
+    if per_slot >= boundaries {
+        info!(
+            "                 one every {} tokens, at any depth of a slot's {}",
+            retention_interval, per_slot_context,
+        );
+    } else {
+        // A sequence that outgrows its checkpoints keeps its newest and
+        // thins the rest to twice their spacing, as often as it must.
+        warn!(
+            "                 {} a slot for the {} boundaries of its {} tokens — one every {} tokens to a depth of {}, further apart beyond it; the newest is always kept",
+            per_slot,
+            boundaries,
+            per_slot_context,
+            retention_interval,
+            per_slot * retention_interval,
+        );
+    }
+}
+
 /// Parse the command line, reading an empty `LLMCUDA_*` variable as unset.
 fn parse_args(argv: Vec<String>) -> Args {
     let command = unset_empty_env(Args::command(), |name| std::env::var_os(name));
@@ -1236,8 +1302,19 @@ fn main() -> std::process::ExitCode {
         // resume from a prefix (a restored prefix has no final hidden states
         // for the head to read), so an arena would pin host RAM nothing reads.
         _ if decisions => SnapshotArenaSize::NONE,
-        // qwen4exp's runtime keeps no snapshots.
-        _ if is_qwen4 => SnapshotArenaSize::NONE,
+        // qwen4exp publishes no snapshots: it keeps its sequences on the
+        // device and checkpoints of their recurrent state here, which is
+        // all the arena's states are to it (`qwen4::serve`).
+        _ if is_qwen4 => SnapshotArenaSize {
+            intervals: 0,
+            states: checkpoints_for(
+                args.cache_ram,
+                host_available_bytes(),
+                workers,
+                bytes_per_state,
+                sequences * per_slot_context.div_ceil(retention_interval.max(1)),
+            ),
+        },
         Some(size::FULL_COVERAGE) => full_coverage,
         Some(budget) => for_budget(budget),
         // Default to full coverage, bounded by a share of what the host can
@@ -1253,55 +1330,66 @@ fn main() -> std::process::ExitCode {
             full_coverage,
         ),
     };
-    let cache_ram = arena.bytes(bytes_per_interval, bytes_per_state) * workers;
-    info!(
-        "\ncache ram        {:.2} GiB pinned — per worker, {} intervals at {:.2} MiB and {} recurrent states at {:.2} MiB",
-        size::gib(cache_ram),
-        arena.intervals,
-        bytes_per_interval as f64 / (1024.0 * 1024.0),
-        arena.states,
-        bytes_per_state as f64 / (1024.0 * 1024.0),
-    );
-    // Coverage is the number that predicts whether a conversation keeps
-    // hitting: a slot can restore anywhere inside this many tokens, and
-    // re-prefills from zero beyond it.
-    let coverage_per_slot = arena.intervals / sequences.max(1) * retention_interval;
-    info!(
-        "                 {} tokens of restore coverage per slot, of {} served ({:.0}% of the context)",
-        coverage_per_slot,
-        per_slot_context,
-        100.0 * coverage_per_slot as f64 / per_slot_context.max(1) as f64,
-    );
-    if decisions {
-        info!("                 none kept — a decision model scores each prompt whole");
-        if args.cache_ram.is_some() {
-            warn!("                 --cache-ram is ignored for a decision model");
+    if is_qwen4 {
+        report_checkpoints(
+            arena.states,
+            sequences,
+            workers,
+            bytes_per_state,
+            per_slot_context,
+            retention_interval,
+        );
+    } else {
+        let cache_ram = arena.bytes(bytes_per_interval, bytes_per_state) * workers;
+        info!(
+            "\ncache ram        {:.2} GiB pinned — per worker, {} intervals at {:.2} MiB and {} recurrent states at {:.2} MiB",
+            size::gib(cache_ram),
+            arena.intervals,
+            bytes_per_interval as f64 / (1024.0 * 1024.0),
+            arena.states,
+            bytes_per_state as f64 / (1024.0 * 1024.0),
+        );
+        // Coverage is the number that predicts whether a conversation keeps
+        // hitting: a slot can restore anywhere inside this many tokens, and
+        // re-prefills from zero beyond it.
+        let coverage_per_slot = arena.intervals / sequences.max(1) * retention_interval;
+        info!(
+            "                 {} tokens of restore coverage per slot, of {} served ({:.0}% of the context)",
+            coverage_per_slot,
+            per_slot_context,
+            100.0 * coverage_per_slot as f64 / per_slot_context.max(1) as f64,
+        );
+        if decisions {
+            info!("                 none kept — a decision model scores each prompt whole");
+            if args.cache_ram.is_some() {
+                warn!("                 --cache-ram is ignored for a decision model");
+            }
+        } else if arena.intervals == 0 {
+            warn!("                 no snapshots retained — prefix sharing is off");
+        } else if arena.intervals < full_coverage.intervals {
+            warn!(
+                "                 below full coverage — a conversation deeper than {} tokens re-prefills from zero on every turn",
+                coverage_per_slot
+            );
+            warn!(
+                "                 `--cache-ram full` would take {} intervals and {} states per worker ({:.2} GiB total)",
+                full_coverage.intervals,
+                full_coverage.states,
+                size::gib(full_coverage.bytes(bytes_per_interval, bytes_per_state) * workers),
+            );
         }
-    } else if arena.intervals == 0 {
-        warn!("                 no snapshots retained — prefix sharing is off");
-    } else if arena.intervals < full_coverage.intervals {
-        warn!(
-            "                 below full coverage — a conversation deeper than {} tokens re-prefills from zero on every turn",
-            coverage_per_slot
-        );
-        warn!(
-            "                 `--cache-ram full` would take {} intervals and {} states per worker ({:.2} GiB total)",
-            full_coverage.intervals,
-            full_coverage.states,
-            size::gib(full_coverage.bytes(bytes_per_interval, bytes_per_state) * workers),
-        );
-    }
-    if !decisions && arena.intervals.min(arena.states) < sequences {
-        // The engine keeps one slot per concurrent sequence free before it
-        // will publish anything, so below that line it publishes nothing at
-        // all — and whichever sequence loses the race for the remaining slots
-        // stops retaining for the rest of its life.
-        warn!(
-            "                 fewer snapshots than the {} concurrent sequences per worker — \
-             nothing will be shared, and retention will switch off for whichever sequence \
-             loses the race",
-            args.slots_per_worker
-        );
+        if !decisions && arena.intervals.min(arena.states) < sequences {
+            // The engine keeps one slot per concurrent sequence free before it
+            // will publish anything, so below that line it publishes nothing at
+            // all — and whichever sequence loses the race for the remaining slots
+            // stops retaining for the rest of its life.
+            warn!(
+                "                 fewer snapshots than the {} concurrent sequences per worker — \
+                 nothing will be shared, and retention will switch off for whichever sequence \
+                 loses the race",
+                args.slots_per_worker
+            );
+        }
     }
 
     let model_path = args.model;
@@ -1435,6 +1523,27 @@ mod tests {
     use clap::Parser;
 
     const MIB: usize = 1024 * 1024;
+
+    #[test]
+    fn a_checkpoint_budget_is_per_worker_and_stops_at_every_boundary() {
+        // One slot of 200,000 at a boundary every 2,048: 98 of them.
+        let (each, full) = (63 * MIB, 98);
+        let gib = |n: u64| n << 30;
+        let bought = |ram, workers| checkpoints_for(ram, Some(gib(16)), workers, each, full);
+        assert_eq!(bought(Some(gib(2)), 1), 32);
+        assert_eq!(bought(Some(gib(2)), 2), 16);
+        assert_eq!(
+            bought(Some(gib(8)), 1),
+            full,
+            "no more than there are boundaries"
+        );
+        assert_eq!(bought(Some(size::FULL_COVERAGE), 3), full);
+        assert_eq!(bought(Some(0), 1), 0);
+        // No size given: a quarter of what the host can spare, or nothing
+        // when that cannot be read.
+        assert_eq!(bought(None, 1), 65);
+        assert_eq!(checkpoints_for(None, None, 1, each, full), 0);
+    }
 
     #[test]
     fn the_default_arena_floor_is_split_like_a_budget() {

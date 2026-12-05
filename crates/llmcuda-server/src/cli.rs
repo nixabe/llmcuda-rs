@@ -231,7 +231,9 @@ pub struct Args {
 
     /// Host RAM for the prefix cache's pinned snapshots, across all workers
     /// (e.g. 8GiB); `full` sizes it so every slot can restore anywhere in its
-    /// context; 0 disables snapshot retention and prefix sharing
+    /// context; 0 disables snapshot retention and prefix sharing. For qwen4exp
+    /// it buys checkpoints of a sequence's recurrent state, which is what a
+    /// request resumes an earlier one's cache from
     #[arg(long, env = "LLMCUDA_CACHE_RAM", value_parser = crate::size::parse_bytes)]
     pub cache_ram: Option<u64>,
 

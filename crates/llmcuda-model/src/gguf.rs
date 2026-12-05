@@ -456,5 +456,6 @@ fn load_qwen4(
         engram,
         engram_store: crate::config::EngramStore::Device,
         vision_on_demand: false,
+        mtp_block: false,
     })
 }

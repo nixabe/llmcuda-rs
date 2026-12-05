@@ -79,6 +79,10 @@ impl Qwen4State {
             self.images = None;
             return Ok(());
         }
+        // The MTP block is not given a sequence with images.
+        if let Some(mtp) = self.mtp.as_mut() {
+            mtp.retire();
+        }
         let stride = 3 * (widest + widest / model.indexer.block + 1);
         self.images = Some(Images {
             placements,

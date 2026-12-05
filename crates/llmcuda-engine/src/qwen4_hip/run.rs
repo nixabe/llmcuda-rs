@@ -118,6 +118,7 @@ impl Run<'_> {
         state: &mut Qwen4State,
         tokens: &[u32],
         logits: &mut CudaSlice<f32>,
+        kept: bool,
     ) -> Result<(), Qwen4Error> {
         let (t, m) = (self.t, self.m);
         let group = tokens.len() / t;
@@ -195,7 +196,19 @@ impl Run<'_> {
         swap(self.s, last);
         let head = self.head(logits);
         swap(self.s, last);
-        head
+        head?;
+
+        // --- the MTP block, given what the trunk has just kept --------------
+        if kept && state.mtp_live() {
+            for g in 0..group {
+                self.pass = g;
+                swap(self.s, g);
+                let caught = self.mtp_catch_up(state, &tokens[g * t..(g + 1) * t], base + g * t);
+                swap(self.s, g);
+                caught?;
+            }
+        }
+        Ok(())
     }
 
     /// One pass's embedding into `residual`: a token's row read from the
@@ -234,7 +247,7 @@ impl Run<'_> {
     }
 
     /// Layer `l` of one pass, on `residual`, at `self.pos`.
-    fn layer(
+    pub(super) fn layer(
         &mut self,
         state: &mut Qwen4State,
         tokens: &[u32],
@@ -308,7 +321,7 @@ impl Run<'_> {
     /// The steps around the two products run several to a launch
     /// (`GqKernels::mix_in`, `mix_bottleneck_q8`), the arithmetic that of
     /// the launches they stand in for.
-    fn mix(&mut self, w: &MixerWeights, combine: bool) -> Result<(), Qwen4Error> {
+    pub(super) fn mix(&mut self, w: &MixerWeights, combine: bool) -> Result<(), Qwen4Error> {
         let (t, g) = (self.t, self.m.streams);
         let wide = g.wide();
         let gq = &self.k.gq;

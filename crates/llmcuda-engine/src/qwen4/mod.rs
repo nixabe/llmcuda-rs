@@ -188,7 +188,86 @@ pub struct Qwen4Model {
     engram: Option<EngramWeights>,
 }
 
+fn no_mtp() -> Qwen4Error {
+    err("this build's qwen4exp forward has no MTP block")
+}
+
+/// The HIP forward's drafting entry points, which the shared serving
+/// runtime names: each refuses here, and none is reached, a sequence of
+/// this forward never being live for drafting.
+impl Qwen4Pass {
+    pub fn row_logits(&self) -> Option<&CudaSlice<f32>> {
+        None
+    }
+
+    pub fn run_rows(
+        &mut self,
+        _stream: &Arc<CudaStream>,
+        _model: &Qwen4Model,
+        _state: &mut Qwen4State,
+        _tokens: &[u32],
+    ) -> Result<(), Qwen4Error> {
+        Err(no_mtp())
+    }
+
+    pub fn catch_up(
+        &mut self,
+        _stream: &Arc<CudaStream>,
+        _model: &Qwen4Model,
+        _state: &mut Qwen4State,
+        _tokens: &[u32],
+    ) -> Result<(), Qwen4Error> {
+        Err(no_mtp())
+    }
+
+    pub fn draft(
+        &mut self,
+        _stream: &Arc<CudaStream>,
+        _model: &Qwen4Model,
+        _state: &mut Qwen4State,
+        _token: u32,
+        _step: usize,
+    ) -> Result<(), Qwen4Error> {
+        Err(no_mtp())
+    }
+
+    pub fn end_draft(
+        &mut self,
+        _stream: &Arc<CudaStream>,
+        _state: &mut Qwen4State,
+    ) -> Result<(), Qwen4Error> {
+        Err(no_mtp())
+    }
+}
+
 impl Qwen4Model {
+    /// [`Self::load_with_table`] for a server. The MTP block is the HIP
+    /// build's forward's: asked for here, it is refused.
+    pub fn load_serving(
+        ctx: &Arc<CudaContext>,
+        stream: &Arc<CudaStream>,
+        file: &Arc<GgufFile>,
+        placement: EngramPlacement,
+        table: Option<&Arc<GgufFile>>,
+        host_expert_layers: usize,
+        mtp: bool,
+    ) -> Result<Self, Qwen4Error> {
+        if mtp {
+            return Err(err("this build's qwen4exp forward has no MTP block"));
+        }
+        Self::load_with_table(ctx, stream, file, placement, table, host_expert_layers)
+    }
+
+    /// The MTP block is the HIP build's forward's: never loaded here.
+    pub fn has_mtp(&self) -> bool {
+        false
+    }
+
+    /// A checkpoint's share of the MTP block: none here.
+    pub(crate) fn mtp_carried_floats(&self) -> usize {
+        0
+    }
+
     /// Whether this build's forward takes a sequence's images: it does not;
     /// the HIP build's does.
     pub const SERVES_IMAGES: bool = false;
@@ -579,6 +658,21 @@ impl Qwen4State {
 
     /// A sequence here never has images.
     pub fn clear_images(&mut self) {}
+
+    /// No sequence here is drafted for: the MTP block is the HIP build's.
+    pub fn mtp_live(&self) -> bool {
+        false
+    }
+
+    /// Nothing to hold without the MTP block.
+    pub fn hold(&mut self, _stream: &Arc<CudaStream>) -> Result<(), Qwen4Error> {
+        Err(no_mtp())
+    }
+
+    /// Nothing was held.
+    pub fn take_back(&mut self, _stream: &Arc<CudaStream>) -> Result<(), Qwen4Error> {
+        Err(no_mtp())
+    }
 
     /// The sequence's images' placements: none.
     pub fn image_placements(&self) -> &[crate::image::ImagePlacement] {

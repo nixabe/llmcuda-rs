@@ -286,6 +286,32 @@ impl Qwen4Model {
         )
     }
 
+    /// [`Self::load_with_table`] for a server: with `mtp`, the MTP block is
+    /// loaded too, to draft with ([`Qwen4Pass::draft`](super::Qwen4Pass::draft)).
+    pub fn load_serving(
+        ctx: &Arc<CudaContext>,
+        stream: &Arc<CudaStream>,
+        file: &Arc<GgufFile>,
+        placement: EngramPlacement,
+        table: Option<&Arc<GgufFile>>,
+        host_expert_layers: usize,
+        mtp: bool,
+    ) -> Result<Self, Qwen4Error> {
+        let mut config = ModelConfig::from_gguf(file).map_err(err)?;
+        if let Some(q4) = config.qwen4.as_mut() {
+            q4.mtp_block = mtp;
+        }
+        Self::load_inner(
+            ctx,
+            stream,
+            file,
+            config,
+            placement,
+            table,
+            host_expert_layers,
+        )
+    }
+
     /// As [`Self::load`], with a configuration the caller has already read.
     pub fn load_with(
         ctx: &Arc<CudaContext>,
@@ -312,7 +338,19 @@ impl Qwen4Model {
         let moe_config = config
             .moe()
             .ok_or_else(|| err("qwen4exp without a routed feed-forward is not supported"))?;
-        let schema = WeightSchema::new(&config);
+        // The MTP block is loaded only when it is to draft: 0.46 GiB.
+        let with_mtp = q4.mtp_block;
+        if with_mtp && config.mtp_layers() != 1 {
+            return Err(err(format!(
+                "the file has {} MTP blocks, and drafting needs its one",
+                config.mtp_layers()
+            )));
+        }
+        let schema = if with_mtp {
+            WeightSchema::with_mtp(&config)
+        } else {
+            WeightSchema::new(&config)
+        };
         let directory = schema
             .resolve(file)
             .map_err(|e| err(format!("{} tensors do not match the schema", e.len())))?;
@@ -369,7 +407,8 @@ impl Qwen4Model {
 
         // --- the layers ---------------------------------------------------
         let (mut mixers, mut layers, mut moe) = (Vec::new(), Vec::new(), Vec::new());
-        for layer in 0..config.num_layers {
+        // The MTP block's own layer follows the trunk's: an attention layer.
+        for layer in 0..config.num_layers + u32::from(with_mtp) {
             let l = Some(layer);
             let mixer = |norm, down_inject, up| -> Result<MixerWeights, Qwen4Error> {
                 // One matrix, one product: the bottleneck rows and the
@@ -397,7 +436,12 @@ impl Qwen4Model {
                 note(&mut dense, &m.up);
             }
             mixers.push(pair);
-            let block = match config.layer_kind(layer) {
+            let kind = if layer < config.num_layers {
+                config.layer_kind(layer)
+            } else {
+                LayerKind::GatedAttention
+            };
+            let block = match kind {
                 LayerKind::GatedDeltaNet => {
                     let w = GdnWeights {
                         qkv_gate: loader.mat(Role::GdnQkvGate, l)?,
@@ -462,6 +506,29 @@ impl Qwen4Model {
             note(&mut experts, &w.down);
             moe.push(w);
         }
+
+        let mtp = if with_mtp {
+            let l = Some(config.num_layers);
+            let w = super::mtp::MtpWeights {
+                eh_proj: loader.mat(Role::MtpEhProj, l)?,
+                enorm: loader.floats(Role::MtpENorm, l)?,
+                hnorm: loader.floats(Role::MtpHNorm, l)?,
+                head: MixerWeights {
+                    norm: loader.floats(Role::MtpHcHeadNorm, l)?,
+                    down: loader.mat(Role::MtpHcHeadDown, l)?,
+                    up: loader.mat(Role::MtpHcHeadUp, l)?,
+                },
+            };
+            if w.eh_proj.rows != hidden || w.eh_proj.cols != 2 * hidden {
+                return Err(err("the MTP block's input projection's shape"));
+            }
+            for m in [&w.eh_proj, &w.head.down, &w.head.up] {
+                note(&mut dense, m);
+            }
+            Some(w)
+        } else {
+            None
+        };
 
         // --- the n-gram embedding -----------------------------------------
         let engram = match q4.engram {
@@ -545,6 +612,7 @@ impl Qwen4Model {
                 }
             },
             moe,
+            mtp,
             engram,
             kernels,
             scratch: RefCell::new(None),

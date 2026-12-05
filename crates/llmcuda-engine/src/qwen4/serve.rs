@@ -7,7 +7,18 @@
 //! row of logits, greedy or sampled, grammar applied first.
 //!
 //! What it does not do, each refused where it is asked for: the shared
-//! prefix tree's snapshots, decision requests, and drafting of any kind.
+//! prefix tree's snapshots, decision requests, and drafting by anything but
+//! the model's own MTP block.
+//!
+//! **MTP drafting** is the HIP build's (`qwen4_hip/mtp.rs`). A decode step
+//! of a sequence the block has every row of runs the block as a chain from
+//! the trunk's last residual, a draft a link; then the trunk over the last
+//! token and the drafts as one pass, every row's logits kept; then the
+//! sequence's own choice at each row, grammar and sampler and all, for as
+//! long as it is the draft that row was fed next. The tokens emitted are
+//! the trunk's choices, never the block's. If every row was kept the block
+//! is given them; if not the state goes back to what it was before the
+//! pass and the kept rows are run again, which is the cost of a miss.
 //! Images are the HIP build's: a request's are encoded at admission by the
 //! Qwen3.6 family's tower (`tower.rs`) and given to its sequence, whose
 //! forward reads their rows and positions (`qwen4_hip/images.rs`). A decode step advances its sequences one after another through the
@@ -82,6 +93,10 @@ struct Sequence {
     constraint: Option<Box<ToolConstraint>>,
     /// Where this sequence can be resumed, ascending.
     checkpoints: Vec<Qwen4Checkpoint>,
+    /// Tokens the MTP block drafted for this sequence, and how many of
+    /// them the trunk chose too.
+    drafted: u32,
+    accepted: u32,
 }
 
 /// A sequence that has ended, its state still on the device for a request
@@ -198,6 +213,12 @@ pub(crate) struct Qwen4Runtime {
     /// Sequences this runtime serves at once.
     width: usize,
     clock: u64,
+    /// Tokens the MTP block drafts a decode step, none without it.
+    drafts: usize,
+    /// Fewest drafts worth a window, and the least probability the block
+    /// gives a draft it goes on from.
+    draft_n_min: usize,
+    draft_p_min: f32,
 }
 
 impl Qwen4Runtime {
@@ -214,8 +235,8 @@ impl Qwen4Runtime {
         if runtime.max_batch == 0 {
             return Err(RuntimeError::ZeroBatchWidth);
         }
-        if runtime.spec.is_some() || runtime.mtp_drafts > 0 || runtime.dflash.is_some() {
-            return Err(refuse("speculative decoding"));
+        if runtime.spec.is_some() || runtime.dflash.is_some() {
+            return Err(refuse("speculative decoding but by its own MTP block"));
         }
         if runtime.mmproj.is_some() && !Qwen4Model::SERVES_IMAGES {
             return Err(refuse("images in this build"));
@@ -242,13 +263,14 @@ impl Qwen4Runtime {
             Some(path) => Some(Arc::new(GgufFile::open(path)?)),
             None => None,
         };
-        let mut model = Qwen4Model::load_with_table(
+        let mut model = Qwen4Model::load_serving(
             &ctx,
             &stream,
             &file,
             placement,
             table.as_ref(),
             runtime.host_expert_layers,
+            runtime.mtp_drafts > 0,
         )?;
         model.set_kv_cache(config.kv_cache)?;
         let after_weights = used()?;
@@ -348,6 +370,9 @@ impl Qwen4Runtime {
             ceiling: runtime.sequence_ceiling,
             width: runtime.max_batch,
             clock: 0,
+            drafts: runtime.mtp_drafts,
+            draft_n_min: runtime.draft_n_min,
+            draft_p_min: runtime.draft_p_min,
         })
     }
 
@@ -501,6 +526,8 @@ impl Qwen4Runtime {
                 sampler: (!sampling.is_greedy()).then(|| Sampler::new(sampling)),
                 constraint,
                 checkpoints,
+                drafted: 0,
+                accepted: 0,
             },
         );
         Ok(prefilled as u32)
@@ -640,6 +667,131 @@ impl Qwen4Runtime {
         }
     }
 
+    /// How many tokens the MTP block drafts for `seq` this step: as many
+    /// as asked for, short of the request's last token, of the next
+    /// retention boundary (a pass never crosses one) and of the
+    /// sequence's end, and one less than a pass's rows, the window being
+    /// one pass. None for a sequence the block does not have every row of.
+    fn draft_room(&self, seq: &Sequence) -> usize {
+        if self.drafts == 0 || !seq.state.mtp_live() {
+            return 0;
+        }
+        let at = seq.state.position();
+        let mut room = self
+            .drafts
+            .min((seq.max_output - seq.emitted).saturating_sub(1) as usize)
+            .min(seq.state.max_seq().saturating_sub(at + 1))
+            .min(self.passes[0].0 - 1);
+        if self.retain > 0 {
+            room = room.min(self.retain - at % self.retain - 1);
+        }
+        // The widest window of a whole pass.
+        let room = match (room + 1).checked_ilog2() {
+            Some(log) => (1usize << log) - 1,
+            None => 0,
+        };
+        if room < self.draft_n_min { 0 } else { room }
+    }
+
+    /// A decode step with `drafts` tokens drafted: the chain, the window,
+    /// and the sequence's choice at each of its rows.
+    #[allow(clippy::too_many_arguments)]
+    fn step_drafted(
+        stream: &Arc<CudaStream>,
+        model: &Qwen4Model,
+        passes: &mut [(usize, Qwen4Pass)],
+        pass_tokens: &mut Vec<u32>,
+        host_logits: &mut [f32],
+        scratch: &mut Vec<(f32, u32)>,
+        eos: &[i32],
+        id: RequestId,
+        seq: &mut Sequence,
+        token: i32,
+        drafts: usize,
+        p_min: f32,
+        generated: &mut SmallVec<[(RequestId, i32); 16]>,
+        stopped: &mut SmallVec<[RequestId; 3]>,
+    ) -> Result<(), RuntimeError> {
+        let vocab = host_logits.len();
+        let (wider, step) = passes.split_at_mut(passes.len() - 1);
+        let step = &mut step[0].1;
+        // The chain: each link's most likely token is the next link's.
+        let mut window: SmallVec<[i32; 8]> = SmallVec::new();
+        window.push(token);
+        for link in 0..drafts {
+            let fed = window[link] as u32;
+            step.draft(stream, model, &mut seq.state, fed, link)?;
+            Cuda::copy_to_host(stream, step.logits(), 0, host_logits)?;
+            let draft = crate::runtime::argmax(host_logits);
+            // A link the block is unsure of ends the chain: what follows it
+            // would be drafted from a guess.
+            if p_min > 0.0 {
+                let top = host_logits[draft as usize];
+                let mass: f32 = host_logits.iter().map(|&l| (l - top).exp()).sum();
+                if mass.recip() < p_min {
+                    break;
+                }
+            }
+            window.push(draft);
+        }
+        step.end_draft(stream, &mut seq.state)?;
+        // A window is a whole pass: the drafts past the widest are let go.
+        let drafts = (1usize << window.len().ilog2()) - 1;
+        window.truncate(drafts + 1);
+
+        // The trunk over the window, every row's logits kept.
+        let (_, pass) = wider
+            .iter_mut()
+            .find(|(rows, _)| *rows == window.len())
+            .ok_or_else(|| RuntimeError::Qwen4("no pass of the window's rows".into()))?;
+        pass_tokens.clear();
+        pass_tokens.extend(window.iter().map(|&t| t as u32));
+        seq.state.hold(stream)?;
+        pass.run_rows(stream, model, &mut seq.state, pass_tokens)?;
+        let rows = pass
+            .row_logits()
+            .ok_or_else(|| RuntimeError::Qwen4("the window left no logits".into()))?;
+
+        // The sequence's own choice at each row, for as long as it is the
+        // draft the next row was fed.
+        let mut kept = 0usize;
+        for row in 0..window.len() {
+            Cuda::copy_to_host(stream, rows, row * vocab, host_logits)?;
+            let chosen = seq.choose(host_logits, scratch);
+            kept = row + 1;
+            Self::emit(eos, id, chosen, seq, generated, stopped);
+            if seq.emitted >= seq.max_output || window.get(row + 1) != Some(&chosen) {
+                break;
+            }
+        }
+        seq.drafted += drafts as u32;
+        seq.accepted += kept as u32 - 1;
+        seq.tokens.extend_from_slice(&window[..kept]);
+
+        if kept == window.len() {
+            pass.catch_up(stream, model, &mut seq.state, pass_tokens)?;
+        } else {
+            // Back to before the window, and the kept rows again: these
+            // are the sequence's for good, and the MTP block is given them.
+            seq.state.take_back(stream)?;
+            let mut done = 0usize;
+            while done < kept {
+                let (rows, pass) = passes
+                    .iter_mut()
+                    .find(|(rows, _)| *rows <= kept - done)
+                    .expect("the narrowest pass is one row");
+                pass.run(
+                    stream,
+                    model,
+                    &mut seq.state,
+                    &pass_tokens[done..done + *rows],
+                )?;
+                done += *rows;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn execute(
         &mut self,
         scheduled: BatchDescription,
@@ -648,17 +800,45 @@ impl Qwen4Runtime {
         let mut stopped = SmallVec::new();
 
         // Decodes first, one sequence after another.
-        let (_, step) = self.passes.last_mut().expect("the one-row pass");
         for item in &scheduled.decodes {
             let seq = self
                 .sequences
-                .get_mut(&item.id)
+                .get(&item.id)
                 .ok_or(RuntimeError::UnknownRequest(item.id))?;
+            let drafts = self.draft_room(seq);
+            let seq = self.sequences.get_mut(&item.id).expect("found above");
             let Some(token) = seq.next_token.filter(|_| seq.emitted < seq.max_output) else {
                 // Nothing to feed: the request is finished and this step's
                 // sweep will collect it.
                 continue;
             };
+            if drafts > 0 {
+                Self::step_drafted(
+                    &self.stream,
+                    &self.model,
+                    &mut self.passes,
+                    &mut self.pass_tokens,
+                    &mut self.host_logits,
+                    &mut self.scratch,
+                    &self.eos,
+                    item.id,
+                    seq,
+                    token,
+                    drafts,
+                    self.draft_p_min,
+                    &mut generated,
+                    &mut stopped,
+                )?;
+                Self::checkpoint(
+                    &self.stream,
+                    &mut self.spare,
+                    self.retain,
+                    self.per_sequence,
+                    seq,
+                )?;
+                continue;
+            }
+            let (_, step) = self.passes.last_mut().expect("the one-row pass");
             let chosen = Self::advance(
                 &self.stream,
                 &self.model,
@@ -754,6 +934,14 @@ impl Qwen4Runtime {
             .collect();
         for id in &completed {
             if let Some(seq) = self.sequences.remove(id) {
+                if seq.drafted > 0 {
+                    tracing::info!(
+                        "qwen4exp: request {} kept {} of {} drafted tokens",
+                        id.0,
+                        seq.accepted,
+                        seq.drafted,
+                    );
+                }
                 self.retire(seq);
             }
         }

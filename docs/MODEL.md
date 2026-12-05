@@ -1180,11 +1180,35 @@ way nothing here has yet tuned.
   `build_rope` calls with `inp_pos` and `new_pool_pos`). **Not run**: the
   kernels' differentials for image positions and a request with an image
   have not been run on a device.
+- **MTP drafting**, on the HIP build only (`qwen4_hip/mtp.rs`, with
+  `--spec-type draft-mtp`). Block 40 is one more attention layer and
+  routed feed-forward with its own caches. A row of it is the token at
+  position `p` and the trunk's wide residual at `p - 1` — the residual
+  before the final mixer, not a normalized one, which is where this
+  differs from Qwen3.6 — each RMS-normalized, the residual over all its
+  streams at once, and projected a stream by `nextn.eh_proj`; its own
+  final mixer and the shared output matrix make the logits of `p + 1`
+  (llama.cpp `src/models/qwen4exp.cpp`, `graph_mtp`). Every position the
+  trunk commits is given to the block that way (catch-up), so its caches
+  hold the sequence; a draft chain then starts from the trunk's last
+  residual and feeds each link its own output residual and its own most
+  likely token. The chain's rows are scratch — catch-up writes them again
+  — and its open indexer block is put back. The trunk verifies the last
+  token and the drafts as one pass with every row's logits, the sequence
+  chooses at each row as it would at a step, and a window not kept whole
+  is undone from a device copy of the carried state and its kept rows run
+  again ([CLI.md](CLI.md#qwen4exp-1)). The residual the block reads next
+  and its open indexer block are part of a checkpoint. `gq_differential`
+  holds the input kernel to `llmcuda_kernels::qwen4::mtp_input`; the CPU
+  reference has no MTP block, so the block as a whole has no differential,
+  only `qwen4_reference`'s check that a window's rows are the steps' and
+  that a chain leaves a sequence as it found it. **Not run**: none of
+  those device tests, and no request, has been on a device.
 - **Not implemented**, and refused at preflight or admission rather than
   approximated: the shared prefix tree's snapshots (nothing is published to
-  it, and no snapshot arena is pinned), speculative decoding of any type, the
-  MTP block, images on the CUDA forward, batched decode, a quantized KV
-  cache on the CUDA forward.
+  it, and no snapshot arena is pinned), speculative decoding by anything but
+  the MTP block, the MTP block and images on the CUDA forward, batched
+  decode, a quantized KV cache on the CUDA forward.
 - **Run end to end**, once, through the HTTP server on one RTX 8000
   (`-c 98304 -s 3 --engram device`: 33.1 GiB of weights, 1.3 GiB of prebuilt
   passes): a chat turn with its reasoning split out, a tool call returned

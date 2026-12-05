@@ -40,6 +40,7 @@ mod ffn;
 mod gdn;
 mod images;
 mod load;
+mod mtp;
 mod pass;
 mod profile;
 mod run;
@@ -241,6 +242,9 @@ pub struct Qwen4Model {
     mixers: Vec<[MixerWeights; 2]>,
     layers: Vec<Mixer>,
     moe: Vec<MoeWeights>,
+    /// The MTP block, when it was asked for: its layer's weights are the
+    /// last of `mixers`, `layers` and `moe`, after the trunk's.
+    mtp: Option<mtp::MtpWeights>,
     engram: Option<EngramWeights>,
     kernels: Kernels,
     scratch: RefCell<Option<Scratch>>,
@@ -333,6 +337,9 @@ pub struct Qwen4State {
     index: Vec<(CudaSlice<f32>, CudaSlice<f32>)>,
     /// The sequence's images, none for text alone.
     images: Option<images::Images>,
+    /// With the MTP block loaded: what a sequence keeps for it besides the
+    /// last of `kv` and `index`, which are its caches.
+    mtp: Option<mtp::MtpState>,
 }
 
 impl Qwen4State {
@@ -348,8 +355,9 @@ impl Qwen4State {
 
     /// Every buffer this state overwrites as it advances, in the order a
     /// checkpoint holds them (`checkpoint.rs`): each Gated DeltaNet layer's
-    /// recurrent state and convolution inputs, each indexer's open block,
-    /// the n-gram convolution's history.
+    /// recurrent state and convolution inputs, each indexer's open block
+    /// (the MTP block's last), the n-gram convolution's history, the
+    /// residual the MTP block reads next.
     fn each_carried(
         &self,
         f: &mut dyn FnMut(&CudaSlice<f32>) -> Result<(), Qwen4Error>,
@@ -361,7 +369,10 @@ impl Qwen4State {
         for (_, open) in &self.index {
             f(open)?;
         }
-        self.engram_history.as_ref().map_or(Ok(()), f)
+        if let Some(history) = &self.engram_history {
+            f(history)?;
+        }
+        self.mtp.as_ref().map_or(Ok(()), |m| f(&m.pending))
     }
 
     /// As [`Self::each_carried`], to write them.
@@ -376,7 +387,10 @@ impl Qwen4State {
         for (_, open) in &mut self.index {
             f(open)?;
         }
-        self.engram_history.as_mut().map_or(Ok(()), f)
+        if let Some(history) = &mut self.engram_history {
+            f(history)?;
+        }
+        self.mtp.as_mut().map_or(Ok(()), |m| f(&mut m.pending))
     }
 }
 
@@ -456,6 +470,12 @@ struct Scratch {
     engram_gated: CudaSlice<f32>,
     engram_normalized: CudaSlice<f32>,
     engram_conv: CudaSlice<f32>,
+
+    /// With the MTP block: a pass's rows of the trunk's residual, each one
+    /// position back, and the block's input columns,
+    /// `[positions][streams][2 * hidden]`.
+    mtp_h: CudaSlice<f32>,
+    mtp_cols: CudaSlice<f32>,
 }
 
 /// Names a pass's intermediate tensors as the reference's tap does
@@ -470,6 +490,9 @@ const NO_LAYER: usize = usize::MAX;
 pub struct Qwen4Pass {
     tokens: usize,
     logits: CudaSlice<f32>,
+    /// Every row's logits, for a pass that has run a window
+    /// ([`Qwen4Pass::run_rows`]).
+    row_logits: Option<CudaSlice<f32>>,
 }
 
 /// Columns from which a quantized projection runs on the wave matrix

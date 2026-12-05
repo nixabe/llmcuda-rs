@@ -35,6 +35,7 @@ impl Qwen4Pass {
             tokens,
             logits: Cuda::alloc_zeros::<f32>(stream, model.config.vocab_size as usize)
                 .map_err(err)?,
+            row_logits: None,
         })
     }
 
@@ -81,8 +82,12 @@ impl Qwen4Pass {
         let ix = model.indexer;
         let f = |len: usize| Cuda::alloc_zeros::<f32>(stream, len).map_err(err);
         let (mut gdn, mut kv, mut index) = (Vec::new(), Vec::new(), Vec::new());
-        for layer in 0..c.num_layers {
-            match c.layer_kind(layer) {
+        // The MTP block is one more attention layer, after the trunk's.
+        let kinds = (0..c.num_layers)
+            .map(|layer| c.layer_kind(layer))
+            .chain(model.has_mtp().then_some(LayerKind::GatedAttention));
+        for kind in kinds {
+            match kind {
                 LayerKind::GatedDeltaNet => {
                     gdn.push((f(vh * d * d)?, f(channels * (gd.conv_kernel as usize - 1))?));
                 }
@@ -115,6 +120,10 @@ impl Qwen4Pass {
             recent: Vec::new(),
             index,
             images: None,
+            mtp: match model.has_mtp() {
+                true => Some(super::mtp::MtpState::new(stream, model)?),
+                false => None,
+            },
         })
     }
 
@@ -133,7 +142,7 @@ impl Qwen4Pass {
         state: &mut Qwen4State,
         tokens: &[u32],
     ) -> Result<(), Qwen4Error> {
-        self.run_inner(stream, model, state, tokens, None, &mut |_, _, _| {})
+        self.run_inner(stream, model, state, tokens, None, &mut |_, _, _| {}, true)
     }
 
     /// Run `tokens` — a whole number of [`Self::tokens`], at most
@@ -151,7 +160,7 @@ impl Qwen4Pass {
         state: &mut Qwen4State,
         tokens: &[u32],
     ) -> Result<(), Qwen4Error> {
-        self.run_inner(stream, model, state, tokens, None, &mut |_, _, _| {})
+        self.run_inner(stream, model, state, tokens, None, &mut |_, _, _| {}, true)
     }
 
     /// [`Self::run_group`], marking each stage's end in `profile`.
@@ -163,7 +172,15 @@ impl Qwen4Pass {
         tokens: &[u32],
         profile: Option<&mut Profile>,
     ) -> Result<(), Qwen4Error> {
-        self.run_inner(stream, model, state, tokens, profile, &mut |_, _, _| {})
+        self.run_inner(
+            stream,
+            model,
+            state,
+            tokens,
+            profile,
+            &mut |_, _, _| {},
+            true,
+        )
     }
 
     /// Make room for [`Self::run_group`] over up to `passes` passes of the
@@ -198,7 +215,7 @@ impl Qwen4Pass {
         tokens: &[u32],
         on: Waypoint<'_>,
     ) -> Result<(), Qwen4Error> {
-        self.run_inner(stream, model, state, tokens, None, on)
+        self.run_inner(stream, model, state, tokens, None, on, true)
     }
 
     /// [`Self::run`], marking each stage's end in `profile` when given one.
@@ -210,10 +227,22 @@ impl Qwen4Pass {
         tokens: &[u32],
         profile: Option<&mut Profile>,
     ) -> Result<(), Qwen4Error> {
-        self.run_inner(stream, model, state, tokens, profile, &mut |_, _, _| {})
+        self.run_inner(
+            stream,
+            model,
+            state,
+            tokens,
+            profile,
+            &mut |_, _, _| {},
+            true,
+        )
     }
 
-    fn run_inner(
+    /// `kept` says the tokens are the sequence's for good: the MTP block is
+    /// then given them too. Without it every row's logits are left in
+    /// `row_logits`, which the caller has made.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_inner(
         &mut self,
         stream: &Arc<CudaStream>,
         model: &Qwen4Model,
@@ -221,6 +250,7 @@ impl Qwen4Pass {
         tokens: &[u32],
         profile: Option<&mut Profile>,
         on: Waypoint<'_>,
+        kept: bool,
     ) -> Result<(), Qwen4Error> {
         let t = self.tokens;
         let group = tokens.len() / t;
@@ -266,7 +296,11 @@ impl Qwen4Pass {
             on,
         };
         run.mark("start")?;
-        run.forward(state, tokens, &mut self.logits)?;
+        run.forward(state, tokens, &mut self.logits, kept)?;
+        if !kept {
+            let rows = self.row_logits.as_ref().expect("made by run_rows");
+            run.head_rows(rows)?;
+        }
 
         state.position += tokens.len();
         if let Some(e) = &model.engram {

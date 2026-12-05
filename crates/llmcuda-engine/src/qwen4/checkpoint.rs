@@ -74,7 +74,10 @@ impl Qwen4Model {
             .engram
             .as_ref()
             .map_or(0, |e| e.shape.history() * self.streams.wide());
-        gdn_layers * per_gdn + attention_layers * self.indexer.dim + history
+        gdn_layers * per_gdn
+            + attention_layers * self.indexer.dim
+            + history
+            + self.mtp_carried_floats()
     }
 }
 

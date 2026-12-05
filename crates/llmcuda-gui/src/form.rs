@@ -1506,19 +1506,24 @@ mod tests {
             assert!(unknown.contains(flag), "{flag} in `{unknown}`");
         }
 
-        // qwen4exp on the HIP build: its own settings, no decoder, and
-        // nothing of Inkling's.
+        // qwen4exp on the HIP build: its own settings, its MTP block's
+        // drafting, and nothing of Inkling's.
         let qwen4 = args_for(cx, Some(model("qwen4exp", true)));
         for flag in [
             "--engram host",
             "--host-expert-layers 10",
             "--cache-type-k q8_0",
+            "--spec-type draft-mtp",
+            "--spec-draft-n-max 5",
             "--port 8189",
         ] {
             assert!(qwen4.contains(flag), "{flag} in `{qwen4}`");
         }
-        for flag in ["--spec-type", "--spec-draft-n-max", "--host-embeddings"] {
-            assert!(!qwen4.contains(flag), "{flag} in `{qwen4}`");
+        assert!(!qwen4.contains("--host-embeddings"), "in `{qwen4}`");
+        // A file of it without the block: no decoder.
+        let bare = args_for(cx, Some(model("qwen4exp", false)));
+        for flag in ["--spec-type", "--spec-draft-n-max"] {
+            assert!(!bare.contains(flag), "{flag} in `{bare}`");
         }
 
         // inkling2_loop: the reverse, and no MTP head to draft with, so its

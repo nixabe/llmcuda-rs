@@ -305,8 +305,20 @@ impl Field {
             "decision_max_tokens" if arch != DECISION => Some("decision models only"),
             "cache_ram" if arch == DECISION => Some("a decision model keeps no prefix cache"),
             "no_jinja" if inkling || arch == K2 => Some("this model needs its chat template"),
+            // qwen4exp drafts with its own MTP block, on the HIP build:
+            // the decoder is offered there, and of its settings those the
+            // block's chain reads.
+            "spec_type" | "spec_draft_n_max" | "spec_draft_n_min" | "spec_draft_p_min"
+                if qwen4 && target.hip != Some(false) =>
+            {
+                None
+            }
             _ if qwen4 && (id == "spec_type" || self.spec_types().is_some()) => {
-                Some("qwen4exp has no speculative decoding")
+                Some(if target.hip == Some(false) {
+                    "qwen4exp drafts on the HIP build only"
+                } else {
+                    "qwen4exp drafts with its MTP block only"
+                })
             }
             _ => None,
         }
@@ -318,6 +330,9 @@ impl Field {
         let arch = target.architecture.as_deref()?;
         match (self.id.as_str(), choice) {
             ("spec_type", "draft-mtp") if !target.mtp => Some("this model has no MTP head"),
+            ("spec_type", choice) if arch == QWEN4 && !matches!(choice, "none" | "draft-mtp") => {
+                Some("qwen4exp drafts with its MTP block only")
+            }
             ("cache_type_k" | "cache_type_v", "q8_0") => {
                 let takes =
                     arch == K2 || arch == INKLING || (arch == QWEN4 && target.hip != Some(false));
@@ -496,14 +511,19 @@ mod tests {
             let cuda = refused(&target("qwen4exp", false));
             assert!(has(&cuda, id), "{id} is not qwen4exp's on CUDA");
         }
-        for id in [
-            "spec_type",
-            "spec_dflash",
-            "spec_ngram_n_max",
-            "host_embeddings",
-        ] {
+        for id in ["spec_dflash", "spec_ngram_n_max", "host_embeddings"] {
             assert!(has(&qwen4, id), "{id} is not qwen4exp's");
         }
+        // Its MTP block drafts on the HIP build, and nothing else does.
+        for id in ["spec_type", "spec_draft_n_max", "spec_draft_p_min"] {
+            assert!(!has(&qwen4, id), "{id} is qwen4exp's on HIP");
+            assert!(has(&refused(&target("qwen4exp", false)), id));
+        }
+        let all = fields();
+        let spec = all.iter().find(|f| f.id == "spec_type").expect("a field");
+        let on_hip = target("qwen4exp", true);
+        assert!(spec.choice_incompatible("ngram", &on_hip).is_some());
+        assert!(spec.choice_incompatible("none", &on_hip).is_none());
         for id in ["engram", "engram_table", "host_expert_layers", "cache_ram"] {
             assert!(!has(&qwen4, id), "{id} is qwen4exp's on HIP");
         }

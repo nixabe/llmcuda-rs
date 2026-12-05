@@ -99,10 +99,11 @@ the SDK for.
   architecture and knows which build it will run, and a setting the server
   would refuse or pass over for that pair is greyed out, tagged
   `incompatible` with the reason beside it, and out of reach: Inkling's
-  host embeddings, ring cache type, on-demand projector and drafter context
-  for any other model; the n-gram table's placement, its replacement and
+  host embeddings, ring cache type and drafter context for any other
+  model, and its on-demand projector for any but qwen4exp; the n-gram table's placement, its replacement and
   the host expert layers for anything but qwen4exp (the last two on the
-  HIP build only); the projector and every decoder setting for qwen4exp;
+  HIP build only); every decoder setting for qwen4exp, and its projector settings on a
+  CUDA build;
   `--no-jinja` for a model that needs its template. One value of a choice
   can be greyed on its own — `draft-mtp` for a file with no MTP head,
   `q8_0` for a model that reads its cache as f16. What such a setting was

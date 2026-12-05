@@ -27,7 +27,11 @@
 //! CUDA_VISIBLE_DEVICES=0 cargo run --release -p llmcuda-engine --bin bench_moe_mma
 //! ```
 //!
-//! `LLMCUDA_MODEL` overrides the model path.
+//! `LLMCUDA_MODEL` overrides the model path; the architecture is the file's
+//! own, so a `qwen4exp` file measures the community formats' kernels
+//! (`kernels::moe_kq`). `LLMCUDA_BENCH_LAYER` picks the layer (default 0) and
+//! `LLMCUDA_BENCH_TOKENS` the widths, comma-separated (default `512,8192`):
+//! `1,3` is a decode step of one sequence and of three.
 
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
@@ -84,8 +88,19 @@ fn quant_of(ty: GgmlType) -> ExpertQuant {
     match ty {
         GgmlType::Q6K => ExpertQuant::Q6K,
         GgmlType::Q8_0 => ExpertQuant::Q8_0,
+        GgmlType::Q4_0 => ExpertQuant::Q4_0,
+        GgmlType::Q4K => ExpertQuant::Q4K,
+        GgmlType::Q5K => ExpertQuant::Q5K,
+        GgmlType::Iq4Xs => ExpertQuant::Iq4Xs,
         other => panic!("unexpected expert stack type {}", other.name()),
     }
+}
+
+fn env_or<T: std::str::FromStr>(key: &str, default: T) -> T {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
 }
 
 fn main() -> ExitCode {
@@ -121,7 +136,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let file = GgufFile::open(&path)?;
-    let config = ModelConfig::qwen3_6_35b_a3b();
+    let config = ModelConfig::from_gguf(&file)?;
+    let layer: u32 = env_or("LLMCUDA_BENCH_LAYER", LAYER);
+    let token_counts: Vec<usize> = std::env::var("LLMCUDA_BENCH_TOKENS")
+        .ok()
+        .map(|v| v.split(',').filter_map(|t| t.trim().parse().ok()).collect())
+        .unwrap_or_else(|| TOKEN_COUNTS.to_vec());
     let schema = WeightSchema::new(&config);
     let directory = schema.resolve(&file).expect("schema must resolve");
 
@@ -129,12 +149,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .iter()
         .map(|&role| {
             directory
-                .find(role, Some(LAYER))
-                .unwrap_or_else(|| panic!("{role} on layer {LAYER} missing"))
+                .find(role, Some(layer))
+                .unwrap_or_else(|| panic!("{role} on layer {layer} missing"))
         })
         .collect();
     info!(
-        "device 0: {} -- layer {LAYER} expert stacks: {}",
+        "device 0: {} -- layer {layer} expert stacks: {}",
         info.name,
         stacks
             .iter()
@@ -179,7 +199,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let moe = config
         .moe()
         .expect("bench_moe_mma benchmarks the routed expert GEMM");
-    for &tokens in &TOKEN_COUNTS {
+    for &tokens in &token_counts {
         let g = MoeGeometry {
             num_experts: moe.num_experts as usize,
             experts_per_token: moe.experts_per_token as usize,
@@ -189,10 +209,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             max_tokens: tokens,
         };
         let kernels = MoeKernels::new(&ctx, g)?;
-        if !kernels.tensor_cores_enabled() {
+        if tokens >= 64 && !kernels.tensor_cores_enabled() {
             warn!("SKIPPED: integer tensor cores unavailable on this device");
             return Ok(());
         }
+        // A narrow launch is tens of microseconds: enough of them to time.
+        let reps = if tokens < 64 { 400 } else { REPS };
         let mut buffers = kernels.buffers(&stream)?;
         kernels.set_valid_tokens(&stream, &mut buffers, tokens)?;
 
@@ -227,11 +249,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Cuda::synchronize(&stream)?;
 
         let t = Instant::now();
-        for _ in 0..REPS {
+        for _ in 0..reps {
             once(&mut buffers, &mut d_out);
         }
         Cuda::synchronize(&stream)?;
-        let ms = t.elapsed().as_secs_f64() * 1e3 / REPS as f64;
+        let ms = t.elapsed().as_secs_f64() * 1e3 / reps as f64;
 
         // Two flops (multiply-add) per weight element, over both the gate/up
         // GEMM and the down GEMM, at exactly the tokens routed (top_k of them

@@ -170,6 +170,10 @@ impl Run<'_> {
         // The n-gram window looks back past a pass's start: for a later
         // pass of the group, at the end of the pass before it.
         let keep = m.engram.as_ref().map_or(0, |e| e.config.ngram as usize - 1);
+        // Whether layer `l` runs in halves across the group's passes.
+        let split = |run: &Self, l: usize| {
+            group > 1 && run.stages(&m.moe[l]) && run.s.group_ffn.len() + 1 >= group
+        };
         let (mut gdn_slot, mut attn_slot) = (0usize, 0usize);
         for layer in 0..m.config.num_layers {
             let l = layer as usize;
@@ -180,10 +184,33 @@ impl Run<'_> {
                     state.recent.clear();
                     state.recent.extend_from_slice(&tokens[g * t - keep..g * t]);
                 }
+                // A host layer of a group: every pass's first half, then
+                // every pass's second, so that the staging buffer is
+                // filled with each half's stacks once.
                 swap(self.s, g);
-                let ran = self.layer(state, &tokens[g * t..(g + 1) * t], l, gdn_slot, attn_slot);
+                let piece = &tokens[g * t..(g + 1) * t];
+                let ran = if split(self, l) {
+                    self.s.swap_carry(g);
+                    let ran = self.layer_first(state, piece, l, gdn_slot, attn_slot);
+                    self.s.swap_carry(g);
+                    ran
+                } else {
+                    self.layer(state, piece, l, gdn_slot, attn_slot)
+                };
                 swap(self.s, g);
                 ran?;
+            }
+            if split(self, l) {
+                for g in 0..group {
+                    self.pos = base + g * t;
+                    self.pass = g;
+                    swap(self.s, g);
+                    self.s.swap_carry(g);
+                    let ran = self.layer_second(l);
+                    self.s.swap_carry(g);
+                    swap(self.s, g);
+                    ran?;
+                }
             }
             match m.layers[l] {
                 Mixer::Gdn(_) => gdn_slot += 1,
@@ -255,7 +282,21 @@ impl Run<'_> {
         gdn_slot: usize,
         attn_slot: usize,
     ) -> Result<(), Qwen4Error> {
-        let (t, m) = (self.t, self.m);
+        self.layer_first(state, tokens, l, gdn_slot, attn_slot)?;
+        self.layer_second(l)
+    }
+
+    /// Layer `l` up to the middle of its feed-forward: the mixers, the
+    /// block, and the experts' gate and up products.
+    fn layer_first(
+        &mut self,
+        state: &mut Qwen4State,
+        tokens: &[u32],
+        l: usize,
+        gdn_slot: usize,
+        attn_slot: usize,
+    ) -> Result<(), Qwen4Error> {
+        let m = self.m;
         if let Some(e) = m.engram.as_ref().filter(|e| e.config.layer as usize == l) {
             self.engram(e, state, tokens)?;
             self.mark("engram")?;
@@ -281,7 +322,14 @@ impl Run<'_> {
         (self.on)("hc_combine", l, &self.s.residual);
         (self.on)("hc_mixed", l, &self.s.mixed);
         self.mark("mixers")?;
-        self.ffn(&m.moe[l], l)?;
+        self.ffn_first(&m.moe[l], l)
+    }
+
+    /// The rest of layer `l`: the experts' down products and the mixture,
+    /// into the residual.
+    fn layer_second(&mut self, l: usize) -> Result<(), Qwen4Error> {
+        let (t, m) = (self.t, self.m);
+        self.ffn_second(&m.moe[l], l)?;
         (self.on)("ffn_out", l, &self.s.block_out);
         self.k
             .q4

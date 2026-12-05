@@ -439,7 +439,9 @@ fn host_resident_experts_change_nothing() {
 /// before the next layer) are the same arithmetic as the passes one after
 /// another, so every logit is the same bit for bit, and so is the state
 /// they leave: the steps after them agree too. Four layers' experts in host
-/// memory, so the group's single copy of a layer's stacks is on the path,
+/// memory, so the group's single copy of each half of a layer's stacks is
+/// on the path — every pass's gate and up products before any pass's down
+/// products, each pass keeping what its first half leaves its second —
 /// and two groups in a row, so is a copy kept from the group before.
 #[test]
 fn a_group_is_its_passes_one_after_another() {

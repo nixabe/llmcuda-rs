@@ -203,6 +203,12 @@ impl Qwen4Pass {
             s.group_residual
                 .push(Cuda::alloc_zeros::<f32>(stream, len).map_err(err)?);
         }
+        // A host layer's halves are staged in turn, and each pass keeps
+        // what its first leaves its second.
+        while model.staging.is_some() && s.group_ffn.len() + 1 < passes {
+            let carry = s.new_carry(stream)?;
+            s.group_ffn.push(carry);
+        }
         Ok(())
     }
 

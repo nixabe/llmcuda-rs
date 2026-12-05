@@ -183,13 +183,13 @@ struct MoeWeights {
 }
 
 impl MoeWeights {
-    /// The three routed stacks' bytes, each rounded up to [`STAGE_ALIGN`]:
-    /// what staging them takes.
+    /// What staging this layer's routed stacks takes: the larger of its
+    /// halves, the gate and up stacks and the down stack, each stack
+    /// rounded up to [`STAGE_ALIGN`]. The buffer holds a half at a time
+    /// (`ffn.rs`).
     fn staged_bytes(&self) -> usize {
-        [&self.gate, &self.up, &self.down]
-            .iter()
-            .map(|m| Cuda::buffer_len(&m.bytes).next_multiple_of(STAGE_ALIGN))
-            .sum()
+        let bytes = |m: &Mat| Cuda::buffer_len(&m.bytes).next_multiple_of(STAGE_ALIGN);
+        (bytes(&self.gate) + bytes(&self.up)).max(bytes(&self.down))
     }
 }
 
@@ -248,14 +248,14 @@ pub struct Qwen4Model {
     engram: Option<EngramWeights>,
     kernels: Kernels,
     scratch: RefCell<Option<Scratch>>,
-    /// Device room for one host layer's routed stacks, which a wide pass
-    /// copies in before reading them; `None` with every expert on the
-    /// device.
+    /// Device room for half of one host layer's routed stacks (the gate
+    /// and up stacks, or the down stack), which a wide pass copies in
+    /// before reading them; `None` with every expert on the device.
     staging: Option<RefCell<CudaSlice<u8>>>,
-    /// The layer whose stacks `staging` holds, if any: the weights never
-    /// change, so a layer run over several passes in a row (a group, see
-    /// [`Qwen4Pass::run_group`]) is copied in once.
-    staged: std::cell::Cell<Option<usize>>,
+    /// The layer and half whose stacks `staging` holds, if any: the weights
+    /// never change, so a half run over several passes in a row (a group,
+    /// see [`Qwen4Pass::run_group`]) is copied in once.
+    staged: std::cell::Cell<Option<(usize, ffn::Half)>>,
 }
 
 /// Queries whose blocks are scored and chosen at once. A wider pass's go
@@ -414,6 +414,10 @@ struct Scratch {
     /// `residual` as each pass takes its turn at a layer; grown by
     /// [`Qwen4Pass::reserve_group`].
     group_residual: Vec<CudaSlice<f32>>,
+    /// What a pass's feed-forward leaves between its halves, for a group's
+    /// passes after the first: grown with `group_residual` when a layer's
+    /// experts are in host memory.
+    group_ffn: Vec<FfnCarry>,
     embedding: CudaSlice<f32>,
     residual: CudaSlice<f32>,
     normalized: CudaSlice<f32>,
@@ -489,6 +493,55 @@ struct Scratch {
     /// `[positions][streams][2 * hidden]`.
     mtp_h: CudaSlice<f32>,
     mtp_cols: CudaSlice<f32>,
+}
+
+/// What a layer's second half reads of its first: the buffers of
+/// [`Scratch`] of the same names. A group's passes each keep their own
+/// while every pass runs the first half.
+struct FfnCarry {
+    act: CudaSlice<f32>,
+    sorted: CudaSlice<i32>,
+    chunks: CudaSlice<i32>,
+    nchunks: CudaSlice<i32>,
+    weights: CudaSlice<f32>,
+    sh_gate: CudaSlice<f32>,
+    sh_logit: CudaSlice<f32>,
+    bottleneck: CudaSlice<f32>,
+}
+
+impl Scratch {
+    /// Room for one more pass's [`FfnCarry`], as large as this scratch's.
+    fn new_carry(&self, stream: &Arc<CudaStream>) -> Result<FfnCarry, Qwen4Error> {
+        let f = |b: &CudaSlice<f32>| Cuda::alloc_zeros::<f32>(stream, b.len()).map_err(err);
+        let i = |b: &CudaSlice<i32>| Cuda::alloc_zeros::<i32>(stream, b.len()).map_err(err);
+        Ok(FfnCarry {
+            act: f(&self.act)?,
+            sorted: i(&self.sorted)?,
+            chunks: i(&self.chunks)?,
+            nchunks: i(&self.nchunks)?,
+            weights: f(&self.weights)?,
+            sh_gate: f(&self.sh_gate)?,
+            sh_logit: f(&self.sh_logit)?,
+            bottleneck: f(&self.bottleneck)?,
+        })
+    }
+
+    /// Pass `g`'s carry in place of the first pass's, or back: as its
+    /// residual is swapped.
+    fn swap_carry(&mut self, g: usize) {
+        if g == 0 {
+            return;
+        }
+        let c = &mut self.group_ffn[g - 1];
+        std::mem::swap(&mut self.act, &mut c.act);
+        std::mem::swap(&mut self.sorted, &mut c.sorted);
+        std::mem::swap(&mut self.chunks, &mut c.chunks);
+        std::mem::swap(&mut self.nchunks, &mut c.nchunks);
+        std::mem::swap(&mut self.weights, &mut c.weights);
+        std::mem::swap(&mut self.sh_gate, &mut c.sh_gate);
+        std::mem::swap(&mut self.sh_logit, &mut c.sh_logit);
+        std::mem::swap(&mut self.bottleneck, &mut c.bottleneck);
+    }
 }
 
 /// Names a pass's intermediate tensors as the reference's tap does

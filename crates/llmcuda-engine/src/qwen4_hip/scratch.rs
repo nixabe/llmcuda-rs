@@ -64,6 +64,7 @@ impl Scratch {
             host_rows: Vec::with_capacity(w * n.max(emb)),
             host_positions: Vec::with_capacity(2 * MAX_GROUP),
             group_residual: Vec::new(),
+            group_ffn: Vec::new(),
             mtp_h: f(if model.has_mtp() { w * wide } else { 0 })?,
             mtp_cols: f(if model.has_mtp() { 2 * w * wide } else { 0 })?,
             embedding: f(w * n)?,

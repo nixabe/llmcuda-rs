@@ -606,11 +606,15 @@ fn a_rewound_sequence_continues_as_it_did() {
     }
 }
 
-/// The MTP block's plumbing on a real file: a window of four rows gives the
-/// logits four steps do, row for row; the block drafts the same from a
-/// sequence that got there by steps as from one that got there by a window
-/// and catch-up; and a draft chain leaves the sequence as it found it, so
-/// that a second chain is the first again.
+/// The MTP block's plumbing on a real file: a window of four rows is a
+/// pass of four with every row's logits kept, its last row the pass's bit
+/// for bit, and its rows four steps' to the rounding a pass and steps
+/// differ by (a pass of four against the fourth step: cosine 0.9948 on
+/// these tokens, which is why the floor is the logits' and not the carried
+/// state's); the block drafts the same from a sequence that got there by
+/// steps as from one that got there by a window and catch-up, to that
+/// rounding; and a draft chain leaves the sequence as it found it, so that
+/// a second chain is the first again.
 ///
 /// Whether the drafts are any good is not held here: that is the fraction
 /// of them a server's requests keep, which it logs.
@@ -709,14 +713,28 @@ fn a_window_and_a_draft_chain_leave_a_sequence_as_steps_do() {
     state.take_back(&stream).expect("taken back");
     assert_eq!(state.position(), head.len());
     state.hold(&stream).expect("held");
+    four.run(&stream, &model, &mut state, &window)
+        .expect("the plain pass runs");
+    let plain = read(four.logits(), 0);
+    state.take_back(&stream).expect("taken back");
+    state.hold(&stream).expect("held");
     four.run_rows(&stream, &model, &mut state, &window)
         .expect("the window runs");
+    // The window is the pass, with every row's logits kept.
+    let last = read(four.row_logits().expect("the window's rows"), 3);
+    assert_eq!(
+        last, plain,
+        "the window's last row is not the pass's logits"
+    );
     let rows = four.row_logits().expect("the window's rows");
     for (row, want) in by_step.iter().enumerate() {
         let got = read(rows, row);
         let cos = cosine(&got, want);
         println!("window row {row} against its step: cosine {cos:.6}");
-        assert!(cos > 0.999, "window row {row}: cosine {cos}");
+        assert!(
+            cos >= f64::from(LOGIT_COSINE),
+            "window row {row}: cosine {cos}"
+        );
         assert_eq!(argmax(&got), argmax(want), "window row {row}: argmax");
     }
     four.catch_up(&stream, &model, &mut state, &window)

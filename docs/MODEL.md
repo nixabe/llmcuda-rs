@@ -1051,9 +1051,10 @@ Qwen3.6's three blocks — the same Gated DeltaNet, gated attention and routed
 MoE code — inside a different residual, with its own forward
 (`llmcuda_engine::qwen4`) and device runtime behind the shared scheduler,
 pager and HTTP surface. The arithmetic follows llama.cpp's
-`src/models/qwen4exp.cpp` at `59b716523`. **Qwen3.6 remains the tuned
-target**: this model is supported, not tuned, and what it does not do is
-listed at the end.
+`src/models/qwen4exp.cpp` at `59b716523`. **Qwen3.6 remains the engine's
+target**: this model's forward has been tuned against llama.cpp on one card
+([BENCHMARKS.md](BENCHMARKS.md#qwen4-35b-a3b-qwen4exp)), and what it does
+not do is listed at the end.
 
 ## Structure
 
@@ -1088,14 +1089,21 @@ The table is 10.73 GiB, a third of the file, and a position reads sixteen
 72-byte rows of it — 1.2 KiB. `--engram` (`LLMCUDA_ENGRAM`) says where it is
 held while serving:
 
-- `device` (the default): in VRAM with the rest of the weights. Rows are
-  gathered and dequantized by a kernel.
-- `host`: copied into page-locked host RAM at load (the device driver's pinned
-  allocation, so the kernel cannot swap it out — an ordinary copy lost
-  1 GiB to swap while the rest of the file loaded, and paid for it on the
-  first prompt that hashed there). A pass hashes its positions on the
+- `host` (the default): copied into page-locked host RAM at load (the device
+  driver's pinned allocation, so the kernel cannot swap it out — an ordinary
+  copy lost 1 GiB to swap while the rest of the file loaded, and paid for it
+  on the first prompt that hashed there). A pass hashes its positions on the
   host, dequantizes their rows there and uploads 2,048 floats a position.
-  The VRAM budget drops the table's bytes.
+  The VRAM budget drops the table's bytes: 25.5 GiB in use after a
+  28,379-token prompt at `-c 98304 -s 3`, against 36.2 with the table on
+  the device.
+- `device`: in VRAM with the rest of the weights. Rows are gathered and
+  dequantized by a kernel.
+
+It is the default because it costs nothing that was measured: every cell of
+the head-to-head came out the same with the table in either place
+([BENCHMARKS.md](BENCHMARKS.md#qwen4-35b-a3b-qwen4exp)). It does want the
+RAM — 10.7 GiB that cannot be swapped.
 
 Neither reads the file while serving: on a host whose disk is slow a row
 outside the page cache would cost a seek, sixteen times a token. (The
@@ -1112,44 +1120,62 @@ than the indexer keeps (512), it reads every earlier position and the pass is
 Qwen3.6's dense attention. Past that, each query scores every visible block
 (`sum over 4 heads of max(q_h . key, 0) / sqrt(128)`), keeps the 512 best —
 ties to the earlier block — and attends over those blocks' cache rows and its
-own open block, gathered into one dense run.
+own open block.
 
 That costs, a sequence, 1.25 KiB of block keys a position across the ten
 attention layers (160 MiB at 131,072), and for the prefill passes a score a
-block and row. The selection is one kernel a pass — a bisection of the
-score's bit pattern and a compaction, no sort — and has not been timed; the
-read is one gather a cache half and one decode-shaped attention launch **a
-row**, where the dense read is one tile, so deep prefill is launch-bound in a
-way nothing here has yet tuned.
+block and row. The selection is two launches a pass: every visible block
+scored across the card, a thread a block key, then a bisection of the
+score's bit pattern and a compaction a row, no sort.
+
+The read has two forms. A pass of sixteen rows or more reads the whole
+cached window in **one** launch of the dense tensor-core kernel, each row's
+keys narrowed by a bitmap of its blocks (`kernels::qwen4_attn`) — llama.cpp's
+own shape for this model, and like it a scan of every visible key, so its
+cost grows with the depth as dense attention's does. A narrower pass, which
+is a decode step, gathers its selected rows into one dense run and attends
+over that, so a step's attention does not grow with the context.
 
 ## What exists, and what does not
 
-- **Forward**: `Qwen4Model`, `Qwen4Pass` (a fixed width) and `Qwen4State`.
-  Every projection is fp32 against the file's own layout except the int8
-  tensor-core forms the attention and MoE blocks take at prefill widths, so
-  two cuts of a prompt agree to that quantization and to an expert routed on
-  a near-tie, not bit for bit. Gates are in
+- **Forward**: `Qwen4Model`, `Qwen4Pass` and `Qwen4State`. A pass is built
+  for a width; one of 64 rows or more also runs any piece from 64 rows up
+  to it.
+- **Precision follows the width.** A pass under 64 rows — every decode step
+  — is fp32 throughout, against the file's own values. A wider one takes
+  the tensor cores: the attention block's projections and the routed
+  experts with activations quantized to int8 (the experts in the file's
+  own K-quant and IQ4_XS formats, `kernels::moe_kq`), the Gated DeltaNet's
+  and the mixers' projections and the n-gram embedding's with activations
+  rounded to fp16. So two cuts of a prompt agree to that rounding and to
+  an expert routed on a near-tie, not bit for bit: measured, hidden states
+  at cosine 0.991 of each other after the forty layers, each as close to
+  llama.cpp — which quantizes activations in its own quantized matmuls —
+  as the other. Gates are in
   [TESTING.md](TESTING.md#the-stream-architecture-qwen4exp).
 - **Serving**: `llmcuda_engine::qwen4::serve` answers the worker's device
-  thread. Prefill passes are prebuilt at every power of two up to 512 rows.
-  A decode step advances its sequences **one after another** through the
-  one-row pass, so the weights are read once a sequence, not once a step.
-  Tokens are chosen on the host, greedy or sampled, grammar first.
+  thread. One prefill pass of 2,048 rows is prebuilt (`--prefill-chunk`
+  narrows it; its scratch is 1.4 MiB a row) and one at every power of two
+  under 64; a prompt of 64 tokens or more is cut into wide pieces alone,
+  because a pass decodes every expert its rows route to once, however few
+  the rows. A decode step advances its sequences **together**, a row each
+  of one pass, up to eight; a request generates the tokens it generates
+  alone. Tokens are chosen on the host, greedy or sampled, grammar first.
 - **Not implemented**, and refused at preflight or admission rather than
   approximated: prefix snapshots (no request resumes from another's cache,
   and no snapshot arena is pinned), speculative decoding of any type, the
-  MTP block, images, batched decode, a quantized KV cache.
-- **Run end to end**, once, through the HTTP server on one RTX 8000
-  (`-c 98304 -s 3 --engram device`: 33.1 GiB of weights, 1.3 GiB of prebuilt
-  passes): a chat turn with its reasoning split out, a tool call returned
-  as `tool_calls`, three concurrent requests, and a 10,226-token prompt
-  answered from a row deep inside it in 32 s. One request generated 200
-  tokens in 4.9 s and three together 600 in 14.5 s — the same 41 tokens a
-  second in aggregate, which is the serial decode step showing. Single
-  runs, wall clock, prefill included: an observation that it works, not a
-  benchmark.
-- **Speed**: behind llama.cpp in every cell measured, by 1.6x to 7.5x —
+  MTP block, images, a quantized KV cache.
+- **Run end to end** through the HTTP server on one RTX 8000
+  (`-c 98304 -s 3`), when the model was first supported: a chat turn with
+  its reasoning split out, a tool call returned as `tool_calls`, three
+  concurrent requests, and a 10,226-token prompt answered from a row deep
+  inside it. Since the forward was tuned, the server has been exercised by
+  the head-to-head's completion requests only — prompts of 20 to 28,379
+  tokens, one and three at a time — not by a chat turn or a tool call.
+- **Speed**: ahead of llama.cpp at prefill (1.16–1.26x at 1,855 tokens),
+  level at depth (0.96–0.97x at 28,379), steady at decode where llama.cpp
+  ranges from ahead to behind, and behind its best session by a quarter
+  with three sequences decoding together —
   [BENCHMARKS.md](BENCHMARKS.md#qwen4-35b-a3b-qwen4exp) has the table and
-  what the gap is made of. The serial decode step and the per-row sparse
-  read are the first two things to take apart.
+  what the remaining gaps are made of.
 

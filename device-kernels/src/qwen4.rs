@@ -139,6 +139,51 @@ pub unsafe fn q4_combine(
     }
 }
 
+/// [`q4_combine`] and the [`q4_stream_norm`] of what it leaves, in one
+/// launch: a block adds the output to its stream's row of the residual, then
+/// normalizes that row. A thread reads back only the elements it wrote, and
+/// both halves are the two kernels' own arithmetic in their own order.
+///
+/// # Safety
+/// As `q4_combine` over `gridDim.x * width` floats of residual and
+/// `q4_stream_norm` from them into out; out does not alias residual.
+#[kernel]
+pub unsafe fn q4_combine_norm(
+    residual: *mut f32,
+    output: *const f32,
+    inject: *const f32,
+    weight: *const f32,
+    out: *mut f32,
+    width: i32,
+    streams: i32,
+    inject_stride: i32,
+    inject_offset: i32,
+    eps: f32,
+) {
+    unsafe {
+        let row = thread::blockIdx_x() as usize;
+        let t = row / streams as usize;
+        let s = row % streams as usize;
+        let base = row * width as usize;
+        let from = t * width as usize;
+        let w = *inject.add(t * inject_stride as usize + inject_offset as usize + s);
+        let w = 2.0 * (1.0 / (1.0 + (-w).exp()));
+        let mut j = thread::threadIdx_x() as i32;
+        while j < width {
+            *residual.add(base + j as usize) += *output.add(from + j as usize) * w;
+            j += thread::blockDim_x() as i32;
+        }
+        let inv = inverse_rms(residual, width, eps);
+        let gain = s * width as usize;
+        let mut j = thread::threadIdx_x() as i32;
+        while j < width {
+            *out.add(base + j as usize) =
+                *residual.add(base + j as usize) * inv * *weight.add(gain + j as usize);
+            j += thread::blockDim_x() as i32;
+        }
+    }
+}
+
 /// RMSNorm and the sigmoid gate that consumes it, in one launch:
 /// `rms_norm_swiglu_rows` with `sigmoid(gate)` where that has `silu(gate)`.
 /// Qwen4's Gated DeltaNet output gate.

@@ -32,7 +32,7 @@
 
 use std::sync::Arc;
 
-use cudarc::driver::CudaContext;
+use cudarc::driver::{CudaContext, CudaSlice};
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::device::{DeviceInfo, driver_available};
@@ -182,6 +182,45 @@ fn the_stream_mixer_and_combine_match_the_reference() {
         .expect("combine");
     let combined = Cuda::download(&stream, &d_residual).expect("read back");
     report("combined", &combined, &want_residual, &THROUGH_ZERO);
+
+    // 5. the combine and the norm of what it leaves, in one launch: the two
+    //    launches' bits, in the residual and in the norm.
+    let mut d_two = Cuda::alloc_zeros::<f32>(&stream, positions * wide).expect("alloc");
+    kernels
+        .stream_norm(&stream, G, &d_residual, &d_norm, &mut d_two, positions, EPS)
+        .expect("stream norm");
+    let mut d_fused = Cuda::upload(&stream, &residual).expect("upload");
+    let mut d_one = Cuda::alloc_zeros::<f32>(&stream, positions * wide).expect("alloc");
+    kernels
+        .combine_norm(
+            &stream,
+            G,
+            &mut d_fused,
+            &d_output,
+            &d_lo,
+            &d_norm,
+            &mut d_one,
+            positions,
+            EPS,
+        )
+        .expect("combine and norm");
+    let bits = |b: &CudaSlice<f32>| -> Vec<u32> {
+        Cuda::download(&stream, b)
+            .expect("read back")
+            .iter()
+            .map(|v| v.to_bits())
+            .collect()
+    };
+    assert_eq!(
+        bits(&d_fused),
+        bits(&d_residual),
+        "combine_norm leaves a different residual than combine"
+    );
+    assert_eq!(
+        bits(&d_one),
+        bits(&d_two),
+        "combine_norm normalizes to different bits than stream_norm after combine"
+    );
 }
 
 #[test]

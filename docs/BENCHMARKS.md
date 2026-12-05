@@ -2030,6 +2030,16 @@ the Gated DeltaNet's projections on the same path a 512-row pass went
 went from mean cosine 0.98630 to 0.99089 (`qwen4_long.rs`, the ignored
 `what_a_wide_pass_costs_against_fp32`).
 
+A mixer's norm is also where the block before it lands. Every block's
+output is added to the streams and the streams are then normalized for the
+next mixer, 81 times a step, so the add waits for that mixer and the two
+are one launch (`q4_combine_norm`): each block updates its stream's row and
+normalizes what it wrote, the two kernels' arithmetic in their order and
+their bits (`qwen4_kernels_differential`). `bench_qwen4`, 512 positions,
+three alternating pairs of processes: **181.6–184.1 → 183.1–184.0 tok/s**
+at three sequences (−0.1, +0.8 and +1.2% a pair) and **93.7–94.0 →
+94.0–94.8** at one.
+
 ## `qwen4exp`: a batched block issues its loads before its arithmetic
 
 A thread waits on a load where it first uses the value, so a kernel that

@@ -78,6 +78,34 @@ extern "C" __global__ void q4_combine(
   }
 }
 
+// `q4_combine` and the `q4_stream_norm` of what it leaves, in one launch: a
+// block adds the output to its stream's row of the residual, then normalizes
+// that row. A thread reads back only the elements it wrote, and both halves
+// are the two kernels' own arithmetic in their own order.
+extern "C" __global__ void q4_combine_norm(
+    f32* residual, const f32* output, const f32* inject, const f32* weight, f32* out, i32 width,
+    i32 streams, i32 inject_stride, i32 inject_offset, f32 eps) {
+  u64 row = (u64)blockIdx.x;
+  u64 t = row / (u64)streams;
+  u64 s = row % (u64)streams;
+  u64 base = row * (u64)width;
+  u64 from = t * (u64)width;
+  f32 w = inject[t * (u64)inject_stride + (u64)inject_offset + s];
+  w = 2.0f * (1.0f / (1.0f + expf(-w)));
+  i32 j = (i32)threadIdx.x;
+  while (j < width) {
+    residual[base + (u64)j] += output[from + (u64)j] * w;
+    j += (i32)blockDim.x;
+  }
+  f32 inv = inverse_rms(residual, width, eps);
+  u64 gain = s * (u64)width;
+  j = (i32)threadIdx.x;
+  while (j < width) {
+    out[base + (u64)j] = residual[base + (u64)j] * inv * weight[gain + (u64)j];
+    j += (i32)blockDim.x;
+  }
+}
+
 // RMSNorm and the sigmoid gate that consumes it, in one launch:
 // `rms_norm_swiglu_rows` with `sigmoid(gate)` where that has `silu(gate)`.
 extern "C" __global__ void q4_rms_norm_sigmoid_rows(

@@ -755,6 +755,61 @@ __device__ __forceinline__ void kq_row_dot(
                         - kq_half((unsigned short)(dd >> 16)) * mins;
                 if (m) rb += v; else ra += v;
             }
+        } else if constexpr (F == KQ_Q6K) {
+            // The device layout (`moe::to_device_layout`): 128 bytes of
+            // nibbles, 64 of bit pairs, sixteen int8 scales, `d`. A half is
+            // 64 nibble bytes; byte `i` of its first 32 holds elements `i`
+            // and `64 + i`, of its second 32 elements `32 + i` and `96 + i`,
+            // and bit-pair byte `i` the top two bits of all four. A scale
+            // spans sixteen elements, so a lane's run has two: one for its
+            // low nibbles, one for its high. Not staged: only the down
+            // projection reads this format here.
+            const unsigned char* pa = wa + (sb0 + (byte >> 7)) * 224;
+            const unsigned char* pb = wb + (sb0 + (byte >> 7)) * 224;
+            int half = o >> 6;
+            int second = (o >> 5) & 1;
+            int lq = o & 31;
+            const float* xq = x + (byte >> 7) * 256 + half * 128 + second * 32 + lq;
+            float a0 = 0.0f, a1 = 0.0f, c0 = 0.0f, c1 = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < LB; w += 4) {
+                unsigned int qa = *(const unsigned int*)(pa + o + w);
+                unsigned int ha =
+                    *(const unsigned int*)(pa + 128 + half * 32 + lq + w) >> (2 * second);
+                unsigned int qb = 0u, hb = 0u;
+                if (PAIR) {
+                    qb = *(const unsigned int*)(pb + o + w);
+                    hb = *(const unsigned int*)(pb + 128 + half * 32 + lq + w) >> (2 * second);
+                }
+                float4 vl = *(const float4*)(xq + w);
+                float4 vh = *(const float4*)(xq + 64 + w);
+                const float xls[4] = {vl.x, vl.y, vl.z, vl.w};
+                const float xhs[4] = {vh.x, vh.y, vh.z, vh.w};
+                #pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    unsigned int ba = (qa >> (8 * t)) & 0xFFu;
+                    unsigned int ta = ha >> (8 * t);
+                    a0 += lut[(ba & 15u) | ((ta & 3u) << 4)] * xls[t];
+                    a1 += lut[(ba >> 4) | (((ta >> 4) & 3u) << 4)] * xhs[t];
+                    if (PAIR) {
+                        unsigned int bb = (qb >> (8 * t)) & 0xFFu;
+                        unsigned int tb = hb >> (8 * t);
+                        c0 += lut[(bb & 15u) | ((tb & 3u) << 4)] * xls[t];
+                        c1 += lut[(bb >> 4) | (((tb >> 4) & 3u) << 4)] * xhs[t];
+                    }
+                }
+            }
+            int is = half * 8 + (lq >> 4) + 2 * second;
+            {
+                const signed char* sc = (const signed char*)(pa + 192);
+                ra += kq_half(*(const unsigned short*)(pa + 208))
+                    * ((float)sc[is] * a0 + (float)sc[is + 4] * a1);
+            }
+            if (PAIR) {
+                const signed char* sc = (const signed char*)(pb + 192);
+                rb += kq_half(*(const unsigned short*)(pb + 208))
+                    * ((float)sc[is] * c0 + (float)sc[is + 4] * c1);
+            }
         } else {
             // IQ4_XS: sixteen index bytes a 32-element sub-block, byte `j`
             // holding elements `j` and `j + 16`; a lane's run is in
@@ -810,6 +865,9 @@ __device__ __forceinline__ void kq_fill_lut(float* lut) {
             const unsigned long long HI = 0x7159453526190D01ull;
             lut[i] = i < 16 ? (float)(signed char)(((i & 8u) ? HI : LO) >> (8 * (i & 7u)))
                             : (float)((int)i - 48);
+        } else if constexpr (F == KQ_Q6K) {
+            // A 6-bit index is its value plus 32.
+            lut[i] = (float)((int)i - 32);
         } else {
             lut[i] = (float)i;
         }
@@ -994,6 +1052,7 @@ KQ_FFN_GEMV(kq_ffn_gemv_iq4xs, KQ_IQ4XS)
 KQ_DOWN_GEMV(kq_down_gemv_q4k,   KQ_Q4K)
 KQ_DOWN_GEMV(kq_down_gemv_q5k,   KQ_Q5K)
 KQ_DOWN_GEMV(kq_down_gemv_iq4xs, KQ_IQ4XS)
+KQ_DOWN_GEMV(kq_down_gemv_q6k,   KQ_Q6K)
 
 // `sums[b] = scales[b] * sum of the 32 int8 of block b`: the term a
 // K-quant's minimum contracts against.
@@ -1100,13 +1159,19 @@ impl KqFormat {
         self as usize
     }
 
-    /// Whether the narrow fp32 kernels read this format.
+    /// Whether the narrow fp32 gate and up kernel reads this format.
     pub fn has_gemv(self) -> bool {
         GEMV_FORMATS.contains(&self)
     }
 
+    /// Whether the narrow fp32 down kernel reads this format: the gate and
+    /// up kernel's, and Q6_K.
+    pub fn has_down_gemv(self) -> bool {
+        DOWN_GEMV_FORMATS.contains(&self)
+    }
+
     fn gemv_index(self) -> usize {
-        GEMV_FORMATS
+        DOWN_GEMV_FORMATS
             .iter()
             .position(|&f| f == self)
             .expect("a format the narrow kernels read")
@@ -1122,9 +1187,18 @@ impl KqFormat {
     }
 }
 
-/// The formats the narrow fp32 kernels read. Q6_K is not among them: the
-/// tuned kernels in [`super::moe`] read it at every width.
+/// The formats the narrow gate and up kernel reads. Q6_K is not among them:
+/// no shipped file pairs it with a narrow pass that [`super::moe`]'s tuned
+/// kernels do not take.
 const GEMV_FORMATS: [KqFormat; 3] = [KqFormat::Q4K, KqFormat::Q5K, KqFormat::Iq4Xs];
+
+/// The formats the narrow down kernel reads, the gate and up kernel's
+/// first. Q6_K is here for a step of two sequences or more whose gate and
+/// up are a community format: the tuned Q6_K down kernel of one token does
+/// not take that, and the general one measured 119 us a layer at three
+/// sequences.
+const DOWN_GEMV_FORMATS: [KqFormat; 4] =
+    [KqFormat::Q4K, KqFormat::Q5K, KqFormat::Iq4Xs, KqFormat::Q6K];
 
 /// Output rows a block of the narrow kernels owns, one a warp. Mirrors
 /// `KQ_GEMV_ROWS`.
@@ -1204,7 +1278,7 @@ impl MoeKqKernels {
                 .iter()
                 .map(|f| Cuda::kernel(&module, &format!("kq_ffn_gemv_{}", f.name())))
                 .collect::<Result<_, _>>()?,
-            down_gemv: GEMV_FORMATS
+            down_gemv: DOWN_GEMV_FORMATS
                 .iter()
                 .map(|f| Cuda::kernel(&module, &format!("kq_down_gemv_{}", f.name())))
                 .collect::<Result<_, _>>()?,

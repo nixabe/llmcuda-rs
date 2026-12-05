@@ -5325,8 +5325,15 @@ impl MoeKernels {
             self.kq.is_some() && !self.force_community && g.max_tokens < super::moe_kq::MIN_TOKENS;
         let ffn_gemv = KqFormat::of(gate.quant)
             .filter(|f| kq_narrow && ffn_community && gate.quant == up.quant && f.has_gemv());
-        let down_gemv =
-            KqFormat::of(down.quant).filter(|f| kq_narrow && down_community && f.has_gemv());
+        // The down projection takes them for a community format too, and
+        // for Q6_K when it follows them at more than one token: the tuned
+        // Q6_K kernel of that shape reads its input in slot order, which
+        // these do not write.
+        let down_gemv = KqFormat::of(down.quant).filter(|f| {
+            kq_narrow
+                && f.has_down_gemv()
+                && (down_community || (ffn_gemv.is_some() && g.max_tokens > 1))
+        });
 
         if let Some(format) = ffn_gemv {
             self.kq.as_ref().expect("checked above").ffn_gemv(

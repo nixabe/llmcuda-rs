@@ -414,10 +414,22 @@ struct Scratch {
     /// `residual` as each pass takes its turn at a layer; grown by
     /// [`Qwen4Pass::reserve_group`].
     group_residual: Vec<CudaSlice<f32>>,
-    /// What a pass's feed-forward leaves between its halves, for a group's
-    /// passes after the first: grown with `group_residual` when a layer's
-    /// experts are in host memory.
-    group_ffn: Vec<FfnCarry>,
+    /// The injection weights a pass's second mixer leaves its layer's last
+    /// combine, for a group's passes after the first: they swap with
+    /// `bottleneck` as the residuals do.
+    group_bottleneck: Vec<CudaSlice<f32>>,
+    /// Passes the feed-forward's buffers hold at once: one, or what
+    /// [`Qwen4Pass::reserve_group`] grew them to. `ids`, `weights`,
+    /// `sorted`, `act`, `sh_gate` and `sh_logit` are that many passes' end
+    /// to end, `expert_out` [`DOWN_PASSES`] of them at most.
+    group: usize,
+    /// Every pass's `mixed` of a group, end to end: what the experts' gate
+    /// and up products read. Unused by a pass alone.
+    group_mixed: CudaSlice<f32>,
+    /// Scratch of the sort in blocks (`GqKernels::sort_blocks`).
+    sort_work: CudaSlice<i32>,
+    /// Whether `qa` holds the q8_1 copy of `mixed` the routing made.
+    mixed_q8: bool,
     embedding: CudaSlice<f32>,
     residual: CudaSlice<f32>,
     normalized: CudaSlice<f32>,
@@ -495,54 +507,11 @@ struct Scratch {
     mtp_cols: CudaSlice<f32>,
 }
 
-/// What a layer's second half reads of its first: the buffers of
-/// [`Scratch`] of the same names. A group's passes each keep their own
-/// while every pass runs the first half.
-struct FfnCarry {
-    act: CudaSlice<f32>,
-    sorted: CudaSlice<i32>,
-    chunks: CudaSlice<i32>,
-    nchunks: CudaSlice<i32>,
-    weights: CudaSlice<f32>,
-    sh_gate: CudaSlice<f32>,
-    sh_logit: CudaSlice<f32>,
-    bottleneck: CudaSlice<f32>,
-}
-
-impl Scratch {
-    /// Room for one more pass's [`FfnCarry`], as large as this scratch's.
-    fn new_carry(&self, stream: &Arc<CudaStream>) -> Result<FfnCarry, Qwen4Error> {
-        let f = |b: &CudaSlice<f32>| Cuda::alloc_zeros::<f32>(stream, b.len()).map_err(err);
-        let i = |b: &CudaSlice<i32>| Cuda::alloc_zeros::<i32>(stream, b.len()).map_err(err);
-        Ok(FfnCarry {
-            act: f(&self.act)?,
-            sorted: i(&self.sorted)?,
-            chunks: i(&self.chunks)?,
-            nchunks: i(&self.nchunks)?,
-            weights: f(&self.weights)?,
-            sh_gate: f(&self.sh_gate)?,
-            sh_logit: f(&self.sh_logit)?,
-            bottleneck: f(&self.bottleneck)?,
-        })
-    }
-
-    /// Pass `g`'s carry in place of the first pass's, or back: as its
-    /// residual is swapped.
-    fn swap_carry(&mut self, g: usize) {
-        if g == 0 {
-            return;
-        }
-        let c = &mut self.group_ffn[g - 1];
-        std::mem::swap(&mut self.act, &mut c.act);
-        std::mem::swap(&mut self.sorted, &mut c.sorted);
-        std::mem::swap(&mut self.chunks, &mut c.chunks);
-        std::mem::swap(&mut self.nchunks, &mut c.nchunks);
-        std::mem::swap(&mut self.weights, &mut c.weights);
-        std::mem::swap(&mut self.sh_gate, &mut c.sh_gate);
-        std::mem::swap(&mut self.sh_logit, &mut c.sh_logit);
-        std::mem::swap(&mut self.bottleneck, &mut c.bottleneck);
-    }
-}
+/// Passes whose routed experts' down products run as one. Their output is
+/// 16 KiB a pair, 64 MiB a pass of 512 positions, and nothing else of a
+/// pass is as large: a group's gate and up products run over all its
+/// passes, its down products this many at a time.
+pub(super) const DOWN_PASSES: usize = 4;
 
 /// Names a pass's intermediate tensors as the reference's tap does
 /// (`llmcuda_kernels::qwen4`): the name, the layer (`usize::MAX` outside
@@ -605,6 +574,8 @@ struct Run<'a> {
     /// it is: where its position is in the state's `d_position`.
     pos: usize,
     pass: usize,
+    /// Passes this run takes through each layer together.
+    group: usize,
     profile: Option<&'a Profile>,
     on: Waypoint<'a>,
 }

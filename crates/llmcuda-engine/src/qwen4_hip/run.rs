@@ -9,8 +9,8 @@ use llmcuda_cuda::kernels::qwen4::Streams;
 use llmcuda_model::weights::Role;
 
 use super::{
-    Input, MMA_MIN_COLUMNS, MMA_MIN_ROWS, Mat, Mixer, MixerWeights, NO_LAYER, Qwen4Error,
-    Qwen4Model, Qwen4State, Run, Scratch, err,
+    DOWN_PASSES, Input, MMA_MIN_COLUMNS, MMA_MIN_ROWS, Mat, Mixer, MixerWeights, NO_LAYER,
+    Qwen4Error, Qwen4Model, Qwen4State, Run, Scratch, err,
 };
 
 impl Run<'_> {
@@ -111,8 +111,9 @@ impl Run<'_> {
     /// arithmetic of a pass at a layer is the same either way, and so are
     /// the state each layer carries from one pass to the next (recurrence,
     /// caches, indexer keys, n-gram history), which a layer sees in pass
-    /// order; what a group saves is the work done once a layer, as copying
-    /// a host-memory layer's experts in. The logits are the last pass's.
+    /// order; what a group saves is the work done once a layer: its
+    /// passes' routed experts run together (`ffn.rs`), and a host-memory
+    /// layer's experts are copied in once. The logits are the last pass's.
     pub(super) fn forward(
         &mut self,
         state: &mut Qwen4State,
@@ -138,10 +139,14 @@ impl Run<'_> {
         if let Some(images) = state.images.as_mut() {
             images.place(self.stream, base, t, group, m.indexer.block)?;
         }
-        // Pass `g`'s residual in place, before its turn and again after.
+        self.group = group;
+        // Pass `g`'s residual in place, and the injection weights its
+        // second mixer leaves its layer's last combine, before its turn
+        // and again after.
         let swap = |s: &mut Scratch, g: usize| {
             if g > 0 {
                 std::mem::swap(&mut s.residual, &mut s.group_residual[g - 1]);
+                std::mem::swap(&mut s.bottleneck, &mut s.group_bottleneck[g - 1]);
             }
         };
         // A pass's rows asked for in one go: read in turn, a cold pass's
@@ -170,13 +175,11 @@ impl Run<'_> {
         // The n-gram window looks back past a pass's start: for a later
         // pass of the group, at the end of the pass before it.
         let keep = m.engram.as_ref().map_or(0, |e| e.config.ngram as usize - 1);
-        // Whether layer `l` runs in halves across the group's passes.
-        let split = |run: &Self, l: usize| {
-            group > 1 && run.stages(&m.moe[l]) && run.s.group_ffn.len() + 1 >= group
-        };
         let (mut gdn_slot, mut attn_slot) = (0usize, 0usize);
         for layer in 0..m.config.num_layers {
             let l = layer as usize;
+            // Every pass up to its routing, then the routed experts of the
+            // passes together, then every pass's mixture.
             for g in 0..group {
                 self.pos = base + g * t;
                 self.pass = g;
@@ -184,30 +187,21 @@ impl Run<'_> {
                     state.recent.clear();
                     state.recent.extend_from_slice(&tokens[g * t - keep..g * t]);
                 }
-                // A host layer of a group: every pass's first half, then
-                // every pass's second, so that the staging buffer is
-                // filled with each half's stacks once.
                 swap(self.s, g);
                 let piece = &tokens[g * t..(g + 1) * t];
-                let ran = if split(self, l) {
-                    self.s.swap_carry(g);
-                    let ran = self.layer_first(state, piece, l, gdn_slot, attn_slot);
-                    self.s.swap_carry(g);
-                    ran
-                } else {
-                    self.layer(state, piece, l, gdn_slot, attn_slot)
-                };
+                let ran = self.layer_first(state, piece, l, gdn_slot, attn_slot, g);
                 swap(self.s, g);
                 ran?;
             }
-            if split(self, l) {
-                for g in 0..group {
+            self.ffn_gate_up(&m.moe[l], l, group)?;
+            for first in (0..group).step_by(DOWN_PASSES) {
+                let passes = DOWN_PASSES.min(group - first);
+                self.ffn_down(&m.moe[l], l, first, passes, passes == group)?;
+                for g in first..first + passes {
                     self.pos = base + g * t;
                     self.pass = g;
                     swap(self.s, g);
-                    self.s.swap_carry(g);
-                    let ran = self.layer_second(l);
-                    self.s.swap_carry(g);
+                    let ran = self.layer_second(l, g, g - first);
                     swap(self.s, g);
                     ran?;
                 }
@@ -282,12 +276,15 @@ impl Run<'_> {
         gdn_slot: usize,
         attn_slot: usize,
     ) -> Result<(), Qwen4Error> {
-        self.layer_first(state, tokens, l, gdn_slot, attn_slot)?;
-        self.layer_second(l)
+        self.layer_first(state, tokens, l, gdn_slot, attn_slot, 0)?;
+        self.ffn_gate_up(&self.m.moe[l], l, 1)?;
+        self.ffn_down(&self.m.moe[l], l, 0, 1, true)?;
+        self.layer_second(l, 0, 0)
     }
 
-    /// Layer `l` up to the middle of its feed-forward: the mixers, the
-    /// block, and the experts' gate and up products.
+    /// Layer `l` up to its routed experts: the mixers, the block, and the
+    /// feed-forward's routing, as pass `at` of the passes whose experts
+    /// run together.
     fn layer_first(
         &mut self,
         state: &mut Qwen4State,
@@ -295,6 +292,7 @@ impl Run<'_> {
         l: usize,
         gdn_slot: usize,
         attn_slot: usize,
+        at: usize,
     ) -> Result<(), Qwen4Error> {
         let m = self.m;
         if let Some(e) = m.engram.as_ref().filter(|e| e.config.layer as usize == l) {
@@ -322,14 +320,15 @@ impl Run<'_> {
         (self.on)("hc_combine", l, &self.s.residual);
         (self.on)("hc_mixed", l, &self.s.mixed);
         self.mark("mixers")?;
-        self.ffn_first(&m.moe[l], l)
+        self.ffn_route(&m.moe[l], at)
     }
 
-    /// The rest of layer `l`: the experts' down products and the mixture,
-    /// into the residual.
-    fn layer_second(&mut self, l: usize) -> Result<(), Qwen4Error> {
+    /// The rest of layer `l` after its routed experts: the mixture, into
+    /// the residual. Pass `at` of the passes routed together, the `nth` of
+    /// those whose down products ran last.
+    fn layer_second(&mut self, l: usize, at: usize, nth: usize) -> Result<(), Qwen4Error> {
         let (t, m) = (self.t, self.m);
-        self.ffn_second(&m.moe[l], l)?;
+        self.ffn_out(&m.moe[l], at, nth)?;
         (self.on)("ffn_out", l, &self.s.block_out);
         self.k
             .q4

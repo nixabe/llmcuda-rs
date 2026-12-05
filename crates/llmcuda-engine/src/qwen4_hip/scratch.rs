@@ -5,9 +5,9 @@ use std::sync::Arc;
 use cudarc::driver::CudaStream;
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
-use llmcuda_cuda::kernels::gq::{GqKernels, Q8_1_BLOCK, Q8_1_BYTES};
+use llmcuda_cuda::kernels::gq::{GqKernels, MMA_CHUNK, Q8_1_BLOCK, Q8_1_BYTES};
 
-use super::{INDEX_SCORE_ROWS, MAX_GROUP, Qwen4Error, Qwen4Model, Scratch, err};
+use super::{DOWN_PASSES, INDEX_SCORE_ROWS, MAX_GROUP, Qwen4Error, Qwen4Model, Scratch, err};
 
 impl Scratch {
     pub(super) fn new(
@@ -64,7 +64,11 @@ impl Scratch {
             host_rows: Vec::with_capacity(w * n.max(emb)),
             host_positions: Vec::with_capacity(2 * MAX_GROUP),
             group_residual: Vec::new(),
-            group_ffn: Vec::new(),
+            group_bottleneck: Vec::new(),
+            group: 1,
+            group_mixed: f(0)?,
+            sort_work: i(GqKernels::sort_work_len(pairs, e))?,
+            mixed_q8: false,
             mtp_h: f(if model.has_mtp() { w * wide } else { 0 })?,
             mtp_cols: f(if model.has_mtp() { 2 * w * wide } else { 0 })?,
             embedding: f(w * n)?,
@@ -123,5 +127,64 @@ impl Scratch {
             engram_normalized: f(if emb > 0 { w * wide } else { 0 })?,
             engram_conv: f(if emb > 0 { w * wide } else { 0 })?,
         })
+    }
+
+    /// Make the feed-forward's buffers hold `passes` passes of this
+    /// scratch's width at once, and the residual and injection weights of
+    /// each pass after the first. Grows, never shrinks.
+    pub(super) fn grow_group(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &Qwen4Model,
+        passes: usize,
+    ) -> Result<(), Qwen4Error> {
+        if passes <= self.group {
+            return Ok(());
+        }
+        let m = model.config.moe().expect("checked at load");
+        let (e, k, inter) = (
+            m.num_experts as usize,
+            m.experts_per_token as usize,
+            m.expert_intermediate as usize,
+        );
+        let (w, n) = (self.tokens, model.streams.hidden);
+        let sh_inter = model.moe[0].shared_gate.rows;
+        let pairs = passes * w * k;
+        let f = |len: usize| Cuda::alloc_zeros::<f32>(stream, len).map_err(err);
+        let i = |len: usize| Cuda::alloc_zeros::<i32>(stream, len).map_err(err);
+        // The old buffer goes before its replacement comes: the card has
+        // no room for both.
+        self.ids = i(1)?;
+        self.ids = i(pairs)?;
+        self.weights = f(1)?;
+        self.weights = f(pairs)?;
+        self.sorted = i(1)?;
+        self.sorted = i(pairs)?;
+        self.act = f(1)?;
+        self.act = f(pairs * inter)?;
+        self.expert_out = f(1)?;
+        self.expert_out = f(passes.min(DOWN_PASSES) * w * k * n)?;
+        self.sh_gate = f(1)?;
+        self.sh_gate = f(passes * w * sh_inter)?;
+        self.sh_logit = f(1)?;
+        self.sh_logit = f(passes * w)?;
+        self.group_mixed = f(1)?;
+        self.group_mixed = f(passes * w * n)?;
+        self.sort_work = i(1)?;
+        self.sort_work = i(GqKernels::sort_work_len(pairs, e))?;
+        let chunks =
+            GqKernels::max_chunks(pairs, e, MMA_CHUNK).max(Cuda::buffer_len(&self.chunks) / 3);
+        self.chunks = i(1)?;
+        self.chunks = i(3 * chunks)?;
+        let (residual, bottleneck) = (
+            Cuda::buffer_len(&self.residual),
+            Cuda::buffer_len(&self.bottleneck),
+        );
+        while self.group_residual.len() + 1 < passes {
+            self.group_residual.push(f(residual)?);
+            self.group_bottleneck.push(f(bottleneck)?);
+        }
+        self.group = passes;
+        Ok(())
     }
 }

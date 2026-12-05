@@ -150,9 +150,11 @@ impl Qwen4Pass {
     /// [`MAX_GROUP`] passes' worth — as consecutive passes, layer by layer:
     /// every pass through a layer before the next layer. The same
     /// arithmetic as that many calls of [`Self::run`] and the same logits,
-    /// with the work done once a layer shared across the passes — chiefly
-    /// copying a host-memory layer's routed experts to the device, which a
-    /// pass alone does once a layer and pass. Only for passes of
+    /// with the work done once a layer shared across the passes: their
+    /// routed experts run as one product over all their pairs, whose
+    /// chunks the passes together fill where one pass leaves them mostly
+    /// empty, and a host-memory layer's routed experts are copied to the
+    /// device once, not once a pass. Only for passes of
     /// [`MMA_MIN_EXPERT_POSITIONS`] or more; [`Self::reserve_group`] first.
     pub fn run_group(
         &mut self,
@@ -185,8 +187,9 @@ impl Qwen4Pass {
     }
 
     /// Make room for [`Self::run_group`] over up to `passes` passes of the
-    /// shared scratch's width: a residual a pass after the first. Grows,
-    /// never shrinks.
+    /// shared scratch's width: a residual a pass after the first, and the
+    /// feed-forward's buffers for the passes together. Grows, never
+    /// shrinks.
     pub fn reserve_group(
         &mut self,
         stream: &Arc<CudaStream>,
@@ -198,17 +201,7 @@ impl Qwen4Pass {
         }
         let mut slot = model.scratch.borrow_mut();
         let s = slot.as_mut().expect("a pass was built");
-        let len = Cuda::buffer_len(&s.residual);
-        while s.group_residual.len() + 1 < passes {
-            s.group_residual
-                .push(Cuda::alloc_zeros::<f32>(stream, len).map_err(err)?);
-        }
-        // A host layer's halves are staged in turn, and each pass keeps
-        // what its first leaves its second.
-        while model.staging.is_some() && s.group_ffn.len() + 1 < passes {
-            let carry = s.new_carry(stream)?;
-            s.group_ffn.push(carry);
-        }
+        s.grow_group(stream, model, passes)?;
         Ok(())
     }
 
@@ -299,6 +292,7 @@ impl Qwen4Pass {
             t,
             pos: state.position,
             pass: 0,
+            group: 1,
             profile: profile.map(|p| &*p),
             on,
         };

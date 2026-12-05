@@ -331,6 +331,7 @@ impl Qwen4Pass {
             t,
             pos: at,
             pass: 0,
+            group: 1,
             profile: None,
             on: &mut |_, _, _| {},
         };
@@ -382,6 +383,7 @@ impl Qwen4Pass {
             t: 1,
             pos: at,
             pass: 0,
+            group: 1,
             profile: None,
             on: &mut |_, _, _| {},
         };

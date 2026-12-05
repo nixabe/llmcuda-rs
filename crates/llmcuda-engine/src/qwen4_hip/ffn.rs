@@ -1,22 +1,29 @@
 //! The routed experts and the gated shared one.
 //!
-//! In two halves, [`Run::ffn_first`] and [`Run::ffn_second`]: the routing
-//! and the experts' gate and up products, then their down products and the
-//! mixture. A layer whose routed stacks are in host memory is read by a
-//! wide pass from the staging buffer, which holds one half's stacks at a
-//! time; a group runs every pass's first half before any second half
-//! (`Run::forward`), so that each half's stacks are copied in once a layer
-//! and group as the whole layer's were.
+//! In four steps: a pass's routing ([`Run::ffn_route`]), the experts' gate
+//! and up products ([`Run::ffn_gate_up`]), their down products
+//! ([`Run::ffn_down`]) and a pass's mixture ([`Run::ffn_out`]). The two
+//! expert steps run once for a group's passes together (`Run::forward`):
+//! a pass of 512 positions gives an expert sixteen pairs on average, and a
+//! chunk of the wave-matrix product decodes its expert's rows whether it
+//! holds one pair or 64, so the passes' pairs sorted together fill the
+//! chunks the passes one by one leave mostly empty. A pair's products are
+//! the same wherever its chunk puts it.
+//!
+//! A layer whose routed stacks are in host memory is read by a wide pass
+//! from the staging buffer, which holds one half's stacks at a time: the
+//! gate and up stacks for the one step, the down stack for the other,
+//! each copied in once a layer and group.
 
 use std::sync::Arc;
 
 use cudarc::driver::{CudaSlice, CudaStream};
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
-use llmcuda_cuda::kernels::gq::{GqKernels, MMA_CHUNK, Matrix, Span};
+use llmcuda_cuda::kernels::gq::{Chunks, GqKernels, MMA_CHUNK, Matrix, Span};
 
 use super::{
-    Input, Kernels, MMA_MIN_EXPERT_POSITIONS, Mat, MoeWeights, Qwen4Error, Run, STAGE_ALIGN,
+    Input, MMA_MIN_EXPERT_POSITIONS, Mat, MoeWeights, Qwen4Error, Run, STAGE_ALIGN,
     STAGE_MIN_POSITIONS, err,
 };
 
@@ -107,11 +114,12 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// The first half: the shared expert's gate and up, the routing, and
-    /// the routed experts' gate and up products, `mixed` into `act`. What
-    /// the second half reads is left in `sh_gate`, `sh_logit`, `weights`,
-    /// `act` and the sort's buffers.
-    pub(super) fn ffn_first(&mut self, w: &MoeWeights, layer: usize) -> Result<(), Qwen4Error> {
+    /// The routing of pass `at` of a group (0 for a pass alone): the
+    /// shared expert's gate and up, the router and the top-k, `mixed` into
+    /// this pass's share of `sh_gate`, `sh_logit`, `ids` and `weights`.
+    /// A group's later steps read every pass's `mixed`, so a pass of a
+    /// group leaves a copy of its own in `group_mixed`.
+    pub(super) fn ffn_route(&mut self, w: &MoeWeights, at: usize) -> Result<(), Qwen4Error> {
         let (t, m) = (self.t, self.m);
         let n = m.streams.hidden;
         let moe = m.config.moe().expect("checked at load");
@@ -119,95 +127,138 @@ impl Run<'_> {
         let pairs = t * k;
         let sh_inter = w.shared_gate.rows;
         let s = self.stream;
-        let kernels: &Kernels = self.k;
-        let gq = &kernels.gq;
-        let (mma, width) = self.expert_path(w);
+        let gq = &self.k.gq;
         let input = Input::new(self.a(&self.s.mixed), n, n, self.a(&self.s.qa));
+        let sh_act = self.a(&self.s.sh_gate).skip::<f32>(at * t * sh_inter);
+        let sh_logit = self.a(&self.s.sh_logit).skip::<f32>(at * t);
+        let ids = self.a(&self.s.ids).skip::<i32>(at * pairs);
+        let weights = self.a(&self.s.weights).skip::<f32>(at * pairs);
 
-        // The shared expert's gate and up, the router and the shared
-        // expert's gate logit.
-        self.product(&w.shared_gate, &input, t, self.a(&self.s.sh_gate))?;
+        self.product(&w.shared_gate, &input, t, sh_act)?;
         self.product(&w.shared_up, &input, t, self.a(&self.s.sh_up))?;
         self.product(&w.router, &input, t, self.a(&self.s.logits))?;
-        self.product(&w.shared_gate_inp, &input, t, self.a(&self.s.sh_logit))?;
-        let sh_act = self.a(&self.s.sh_gate);
+        self.product(&w.shared_gate_inp, &input, t, sh_logit)?;
         gq.swiglu(s, sh_act, self.a(&self.s.sh_up), sh_act, t * sh_inter)
             .map_err(err)?;
-        gq.route(
-            s,
-            self.a(&self.s.logits),
-            t,
-            e,
-            k,
-            self.a(&self.s.ids),
-            self.a(&self.s.weights),
-        )
-        .map_err(err)?;
-        let chunks = gq
-            .sort(
+        gq.route(s, self.a(&self.s.logits), t, e, k, ids, weights)
+            .map_err(err)?;
+        let quantized = input.quantized.get();
+        self.s.mixed_q8 = quantized;
+        if self.group > 1 {
+            Cuda::copy(
                 s,
-                self.a(&self.s.ids),
+                &self.s.mixed,
+                0,
+                &mut self.s.group_mixed,
+                at * t * n,
+                t * n,
+            )
+            .map_err(err)?;
+        }
+        self.mark("moe dense")
+    }
+
+    /// The pairs of `passes` passes from pass `first`, grouped by expert
+    /// in chunks of `width`.
+    fn sort_pairs(
+        &self,
+        first: usize,
+        passes: usize,
+        width: usize,
+    ) -> Result<Chunks<'_>, Qwen4Error> {
+        let moe = self.m.config.moe().expect("checked at load");
+        let (e, k) = (moe.num_experts as usize, moe.experts_per_token as usize);
+        let per_pass = self.t * k;
+        let pairs = passes * per_pass;
+        let gq = &self.k.gq;
+        let ids = self.a(&self.s.ids).skip::<i32>(first * per_pass);
+        let (sorted, chunks, nchunks) = (
+            self.a(&self.s.sorted),
+            self.a(&self.s.chunks),
+            self.a(&self.s.nchunks),
+        );
+        if pairs >= GqKernels::SORT_BLOCKS_MIN_PAIRS {
+            let work = self.a(&self.s.sort_work);
+            gq.sort_blocks(
+                self.stream,
+                ids,
                 pairs,
                 e,
                 width,
-                self.a(&self.s.sorted),
-                self.a(&self.s.chunks),
-                self.a(&self.s.nchunks),
+                sorted,
+                chunks,
+                nchunks,
+                work,
             )
-            .map_err(err)?;
+        } else {
+            gq.sort(self.stream, ids, pairs, e, width, sorted, chunks, nchunks)
+        }
+        .map_err(err)
+    }
+
+    /// The routed experts' gate and up products for `passes` passes that
+    /// have each run [`Self::ffn_route`], as one: their pairs sorted
+    /// together, so that an expert's chunks are as full as the passes
+    /// together make them, into `act`.
+    pub(super) fn ffn_gate_up(
+        &mut self,
+        w: &MoeWeights,
+        layer: usize,
+        passes: usize,
+    ) -> Result<(), Qwen4Error> {
+        let (t, m) = (self.t, self.m);
+        let n = m.streams.hidden;
+        let k = m.config.moe().expect("checked at load").experts_per_token as usize;
+        let s = self.stream;
+        let gq = &self.k.gq;
+        let (mma, width) = self.expert_path(w);
+        let chunks = self.sort_pairs(0, passes, width)?;
         self.mark("moe dense")?;
         self.stage(w, [&w.gate, &w.up], layer, Half::First)?;
         let staging = m.staging.as_ref().filter(|_| self.stages(w));
         let staging = staging.map(|buffer| buffer.borrow());
         let [gate, up] = placed(staging.as_deref(), [&w.gate, &w.up], s);
-        if mma {
-            gq.experts_mma(
-                s,
-                Some(&gate),
-                &up,
-                input.x,
-                n,
-                k,
-                &chunks,
-                self.a(&self.s.act),
-            )
-            .map_err(err)?;
+        let x = if self.group > 1 {
+            self.a(&self.s.group_mixed)
         } else {
-            if !input.quantized.get() {
-                gq.quantize(s, input.x, n, n, t, input.q8).map_err(err)?;
-                input.quantized.set(true);
+            self.a(&self.s.mixed)
+        };
+        if mma {
+            gq.experts_mma(s, Some(&gate), &up, x, n, k, &chunks, self.a(&self.s.act))
+                .map_err(err)?;
+        } else {
+            let q8 = self.a(&self.s.qa);
+            if !self.s.mixed_q8 {
+                gq.quantize(s, x, n, n, t, q8).map_err(err)?;
             }
-            gq.experts(
-                s,
-                Some(&gate),
-                &up,
-                input.q8,
-                k,
-                &chunks,
-                self.a(&self.s.act),
-            )
-            .map_err(err)?;
+            gq.experts(s, Some(&gate), &up, q8, k, &chunks, self.a(&self.s.act))
+                .map_err(err)?;
         }
         self.mark("moe experts")
     }
 
-    /// The second half: the shared expert's down projection, the routed
-    /// ones', and the mixture into `block_out`.
-    pub(super) fn ffn_second(&mut self, w: &MoeWeights, layer: usize) -> Result<(), Qwen4Error> {
+    /// The routed experts' down products for the `passes` passes from pass
+    /// `first`, into `expert_out`: over the chunks [`Self::ffn_gate_up`]
+    /// left when these are `all` of its passes, over a sort of their own
+    /// otherwise.
+    pub(super) fn ffn_down(
+        &mut self,
+        w: &MoeWeights,
+        layer: usize,
+        first: usize,
+        passes: usize,
+        all: bool,
+    ) -> Result<(), Qwen4Error> {
         let (t, m) = (self.t, self.m);
-        let n = m.streams.hidden;
         let moe = m.config.moe().expect("checked at load");
         let (e, k) = (moe.num_experts as usize, moe.experts_per_token as usize);
-        let pairs = t * k;
+        let pairs = passes * t * k;
         let inter = w.gate.rows;
-        let sh_inter = w.shared_gate.rows;
         let s = self.stream;
-        let kernels: &Kernels = self.k;
-        let gq = &kernels.gq;
+        let gq = &self.k.gq;
         let (mma, width) = self.expert_path(w);
-        // The first half's sort, in the buffers it left.
-        let chunks = gq
-            .sorted(
+        let chunks = if all {
+            gq.sorted(
                 pairs,
                 e,
                 width,
@@ -215,8 +266,44 @@ impl Run<'_> {
                 self.a(&self.s.chunks),
                 self.a(&self.s.nchunks),
             )
-            .map_err(err)?;
-        let sh_act = self.a(&self.s.sh_gate);
+            .map_err(err)?
+        } else {
+            self.sort_pairs(first, passes, width)?
+        };
+        self.mark("moe dense")?;
+        self.stage(w, [&w.down], layer, Half::Second)?;
+        let staging = m.staging.as_ref().filter(|_| self.stages(w));
+        let staging = staging.map(|buffer| buffer.borrow());
+        let [down] = placed(staging.as_deref(), [&w.down], s);
+        let act = self.a(&self.s.act).skip::<f32>(first * t * k * inter);
+        let out = self.a(&self.s.expert_out);
+        if mma {
+            gq.experts_mma(s, None, &down, act, inter, 1, &chunks, out)
+                .map_err(err)?;
+        } else {
+            let qb = self.a(&self.s.qb);
+            gq.quantize(s, act, inter, inter, pairs, qb).map_err(err)?;
+            gq.experts(s, None, &down, qb, 1, &chunks, out)
+                .map_err(err)?;
+        }
+        self.mark("moe experts")
+    }
+
+    /// The mixture of pass `at` of a group, the `nth` of the passes the
+    /// last [`Self::ffn_down`] ran: the shared expert's down projection
+    /// and the weighted sum, into `block_out`.
+    pub(super) fn ffn_out(
+        &mut self,
+        w: &MoeWeights,
+        at: usize,
+        nth: usize,
+    ) -> Result<(), Qwen4Error> {
+        let (t, m) = (self.t, self.m);
+        let n = m.streams.hidden;
+        let k = m.config.moe().expect("checked at load").experts_per_token as usize;
+        let pairs = t * k;
+        let sh_inter = w.shared_gate.rows;
+        let sh_act = self.a(&self.s.sh_gate).skip::<f32>(at * t * sh_inter);
         let qb = self.a(&self.s.qb);
         self.project(
             &w.shared_down,
@@ -226,41 +313,20 @@ impl Run<'_> {
             qb,
             self.a(&self.s.shared),
         )?;
-        self.mark("moe dense")?;
-        self.stage(w, [&w.down], layer, Half::Second)?;
-        let staging = m.staging.as_ref().filter(|_| self.stages(w));
-        let staging = staging.map(|buffer| buffer.borrow());
-        let [down] = placed(staging.as_deref(), [&w.down], s);
-        let act = self.a(&self.s.act);
-        if mma {
-            gq.experts_mma(
-                s,
-                None,
-                &down,
-                act,
-                inter,
-                1,
-                &chunks,
-                self.a(&self.s.expert_out),
+        self.k
+            .gq
+            .combine(
+                self.stream,
+                self.a(&self.s.expert_out).skip::<f32>(nth * pairs * n),
+                self.a(&self.s.weights).skip::<f32>(at * pairs),
+                Some(self.a(&self.s.shared)),
+                Some(self.a(&self.s.sh_logit).skip::<f32>(at * t)),
+                self.a(&self.s.block_out),
+                t,
+                n,
+                k,
             )
             .map_err(err)?;
-        } else {
-            gq.quantize(s, act, inter, inter, pairs, qb).map_err(err)?;
-            gq.experts(s, None, &down, qb, 1, &chunks, self.a(&self.s.expert_out))
-                .map_err(err)?;
-        }
-        gq.combine(
-            s,
-            self.a(&self.s.expert_out),
-            self.a(&self.s.weights),
-            Some(self.a(&self.s.shared)),
-            Some(self.a(&self.s.sh_logit)),
-            self.a(&self.s.block_out),
-            t,
-            n,
-            k,
-        )
-        .map_err(err)?;
-        self.mark("moe experts")
+        self.mark("moe dense")
     }
 }

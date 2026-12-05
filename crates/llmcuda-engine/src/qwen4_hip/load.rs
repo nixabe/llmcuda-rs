@@ -13,12 +13,12 @@ use llmcuda_cuda::kernels::qwen4::{EngramShape, Indexer, Qwen4Kernels, Streams};
 use llmcuda_gguf::{GgmlType, GgufFile};
 use llmcuda_kernels::quant;
 use llmcuda_model::ModelConfig;
-use llmcuda_model::config::LayerKind;
+use llmcuda_model::config::{EngramConfig, LayerKind};
 use llmcuda_model::weights::{Directory, Role, WeightSchema};
 
 use super::{
     AttnWeights, EngramPlacement, EngramTable, EngramWeights, GdnWeights, Kernels, Mat, Mixer,
-    MixerWeights, MoeWeights, Qwen4Error, Qwen4Model, TABLE_COPY_PIECE, err,
+    MixerWeights, MoeWeights, Qwen4Error, Qwen4Model, err,
 };
 
 struct Loader<'a> {
@@ -125,6 +125,121 @@ fn note(formats: &mut Vec<GgmlType>, m: &Mat) {
     if !m.is_float() && !formats.contains(&m.ty) {
         formats.push(m.ty);
     }
+}
+
+/// Bytes of the n-gram table read, copied to host memory and released from
+/// the file's mapping at a time: what the load holds of the table twice.
+const TABLE_COPY_PIECE: usize = 256 << 20;
+
+/// The n-gram embedding's weights: its table from `file`, or from
+/// `alternate` when one is given, held where `placement` says.
+fn load_engram(
+    loader: &Loader<'_>,
+    file: &Arc<GgufFile>,
+    alternate: Option<&Arc<GgufFile>>,
+    placement: EngramPlacement,
+    e: EngramConfig,
+    streams: Streams,
+    dense: &mut Vec<GgmlType>,
+) -> Result<EngramWeights, Qwen4Error> {
+    let stream = loader.stream;
+    let l = Some(e.layer);
+    let shape = EngramShape {
+        row_dim: e.row_dim as usize,
+        heads: e.heads() as usize,
+        kernel: e.conv_kernel as usize,
+        dilation: e.ngram as usize,
+    };
+    let (table_file, table_name, table_bytes, table_ty) = match alternate {
+        None => {
+            let (bytes, ty, _) = loader.raw(Role::EngramTable, None)?;
+            let name = Role::EngramTable.suffix().to_owned();
+            (file.clone(), name, bytes, ty)
+        }
+        Some(alt) => {
+            let info = alt
+                .tensor(Role::EngramTable.suffix())
+                .or(match alt.tensors() {
+                    [only] => Some(only),
+                    _ => None,
+                })
+                .ok_or_else(|| {
+                    err(format!(
+                        "the n-gram table file holds no `{}` and is not a single table",
+                        Role::EngramTable.suffix()
+                    ))
+                })?;
+            if info.dims[..] != [e.row_dim as u64, e.table_rows] {
+                return Err(err(format!(
+                    "the n-gram table file's `{}` is {:?}, the model's table [{}, {}]",
+                    info.name, info.dims, e.row_dim, e.table_rows
+                )));
+            }
+            let bytes = alt
+                .tensor_bytes(&info.name)
+                .ok_or_else(|| err("the n-gram table file's data is missing"))?;
+            (alt.clone(), info.name.clone(), bytes, info.ggml_type)
+        }
+    };
+    if !(shape.row_dim as u64).is_multiple_of(table_ty.block_size()) {
+        return Err(err(format!(
+            "n-gram rows of {} are not whole {} blocks",
+            shape.row_dim,
+            table_ty.name()
+        )));
+    }
+    let row_bytes = shape.row_dim / table_ty.block_size() as usize * table_ty.type_size() as usize;
+    if table_bytes.len() as u64 != e.table_rows * row_bytes as u64 {
+        return Err(err(format!(
+            "the n-gram table is {} bytes of {}, not {} rows of {}",
+            table_bytes.len(),
+            table_ty.name(),
+            e.table_rows,
+            shape.row_dim
+        )));
+    }
+    // A position's rows are decoded on the host: the format must
+    // be one the decoders read.
+    quant::dequantize_tensor(table_ty, &table_bytes[..row_bytes])
+        .map_err(|e| err(format!("an n-gram table in {}: {e}", table_ty.name())))?;
+    let table = match placement {
+        EngramPlacement::Host | EngramPlacement::Device => {
+            // Read in large requests, and out of the working
+            // set once copied, a piece at a time: the table is
+            // 10.7 GiB, and asked for whole its pages were all
+            // resident beside the copy, twice the table at the
+            // load's peak.
+            let mut copy = Vec::with_capacity(table_bytes.len());
+            for piece in table_bytes.chunks(TABLE_COPY_PIECE) {
+                table_file.prefetch([piece]);
+                copy.extend_from_slice(piece);
+                table_file.release_range(piece);
+            }
+            EngramTable::Host(copy)
+        }
+        EngramPlacement::Mapped => EngramTable::Mapped,
+    };
+    let conv = loader.floats_host(Role::EngramConv1d, l)?;
+    if conv.len() != streams.wide() * shape.kernel {
+        return Err(err("the n-gram convolution kernel has the wrong shape"));
+    }
+    let w = EngramWeights {
+        config: e,
+        shape,
+        table,
+        table_ty,
+        table_file,
+        table_name,
+        key: loader.mat(Role::EngramKey, l)?,
+        value: loader.mat(Role::EngramValue, l)?,
+        norm_key: loader.floats(Role::EngramNormKey, l)?,
+        norm_query: loader.floats(Role::EngramNormQuery, l)?,
+        norm_conv: loader.floats(Role::EngramNormConv, l)?,
+        conv: Cuda::upload(stream, &conv).map_err(err)?,
+    };
+    note(dense, &w.key);
+    note(dense, &w.value);
+    Ok(w)
 }
 
 impl Qwen4Model {
@@ -351,106 +466,9 @@ impl Qwen4Model {
         // --- the n-gram embedding -----------------------------------------
         let engram = match q4.engram {
             None => None,
-            Some(e) => {
-                let l = Some(e.layer);
-                let shape = EngramShape {
-                    row_dim: e.row_dim as usize,
-                    heads: e.heads() as usize,
-                    kernel: e.conv_kernel as usize,
-                    dilation: e.ngram as usize,
-                };
-                let (table_file, table_name, table_bytes, table_ty) = match alternate {
-                    None => {
-                        let (bytes, ty, _) = loader.raw(Role::EngramTable, None)?;
-                        let name = Role::EngramTable.suffix().to_owned();
-                        (file.clone(), name, bytes, ty)
-                    }
-                    Some(alt) => {
-                        let info = alt
-                            .tensor(Role::EngramTable.suffix())
-                            .or(match alt.tensors() {
-                                [only] => Some(only),
-                                _ => None,
-                            })
-                            .ok_or_else(|| {
-                                err(format!(
-                                    "the n-gram table file holds no `{}` and is not a single table",
-                                    Role::EngramTable.suffix()
-                                ))
-                            })?;
-                        if info.dims[..] != [e.row_dim as u64, e.table_rows] {
-                            return Err(err(format!(
-                                "the n-gram table file's `{}` is {:?}, the model's table [{}, {}]",
-                                info.name, info.dims, e.row_dim, e.table_rows
-                            )));
-                        }
-                        let bytes = alt
-                            .tensor_bytes(&info.name)
-                            .ok_or_else(|| err("the n-gram table file's data is missing"))?;
-                        (alt.clone(), info.name.clone(), bytes, info.ggml_type)
-                    }
-                };
-                if !(shape.row_dim as u64).is_multiple_of(table_ty.block_size()) {
-                    return Err(err(format!(
-                        "n-gram rows of {} are not whole {} blocks",
-                        shape.row_dim,
-                        table_ty.name()
-                    )));
-                }
-                let row_bytes =
-                    shape.row_dim / table_ty.block_size() as usize * table_ty.type_size() as usize;
-                if table_bytes.len() as u64 != e.table_rows * row_bytes as u64 {
-                    return Err(err(format!(
-                        "the n-gram table is {} bytes of {}, not {} rows of {}",
-                        table_bytes.len(),
-                        table_ty.name(),
-                        e.table_rows,
-                        shape.row_dim
-                    )));
-                }
-                // A position's rows are decoded on the host: the format must
-                // be one the decoders read.
-                quant::dequantize_tensor(table_ty, &table_bytes[..row_bytes])
-                    .map_err(|e| err(format!("an n-gram table in {}: {e}", table_ty.name())))?;
-                let table = match placement {
-                    EngramPlacement::Host | EngramPlacement::Device => {
-                        // Read in large requests, and out of the working
-                        // set once copied, a piece at a time: the table is
-                        // 10.7 GiB, and asked for whole its pages were all
-                        // resident beside the copy, twice the table at the
-                        // load's peak.
-                        let mut copy = Vec::with_capacity(table_bytes.len());
-                        for piece in table_bytes.chunks(TABLE_COPY_PIECE) {
-                            table_file.prefetch([piece]);
-                            copy.extend_from_slice(piece);
-                            table_file.release_range(piece);
-                        }
-                        EngramTable::Host(copy)
-                    }
-                    EngramPlacement::Mapped => EngramTable::Mapped,
-                };
-                let conv = loader.floats_host(Role::EngramConv1d, l)?;
-                if conv.len() != streams.wide() * shape.kernel {
-                    return Err(err("the n-gram convolution kernel has the wrong shape"));
-                }
-                let w = EngramWeights {
-                    config: e,
-                    shape,
-                    table,
-                    table_ty,
-                    table_file,
-                    table_name,
-                    key: loader.mat(Role::EngramKey, l)?,
-                    value: loader.mat(Role::EngramValue, l)?,
-                    norm_key: loader.floats(Role::EngramNormKey, l)?,
-                    norm_query: loader.floats(Role::EngramNormQuery, l)?,
-                    norm_conv: loader.floats(Role::EngramNormConv, l)?,
-                    conv: Cuda::upload(stream, &conv).map_err(err)?,
-                };
-                note(&mut dense, &w.key);
-                note(&mut dense, &w.value);
-                Some(w)
-            }
+            Some(e) => Some(load_engram(
+                &loader, file, alternate, placement, e, streams, &mut dense,
+            )?),
         };
 
         let g = config.gdn;

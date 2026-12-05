@@ -88,10 +88,6 @@ pub enum EngramPlacement {
     Mapped,
 }
 
-/// Bytes of the n-gram table read, copied to host memory and released from
-/// the file's mapping at a time: what the load holds of the table twice.
-const TABLE_COPY_PIECE: usize = 256 << 20;
-
 enum EngramTable {
     Host(Vec<u8>),
     Mapped,

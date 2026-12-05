@@ -4,7 +4,7 @@
 use cudarc::driver::CudaSlice;
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
-use llmcuda_cuda::kernels::gq::Span;
+use llmcuda_cuda::kernels::gq::{Injection, Span};
 use llmcuda_cuda::kernels::qwen4::Streams;
 use llmcuda_model::weights::Role;
 
@@ -46,6 +46,15 @@ impl Run<'_> {
         self.product(w, &input, ncols, dst)
     }
 
+    /// Whether [`Self::product`] of `ncols` columns against `w` reads its
+    /// input's q8_1 copy.
+    fn reads_q8(&self, w: &Mat, ncols: usize) -> bool {
+        !w.is_float()
+            && !(ncols >= MMA_MIN_COLUMNS
+                && w.rows >= MMA_MIN_ROWS
+                && self.k.gq.has_mma(&w.matrix(self.stream)))
+    }
+
     /// `dst[c] = w x[c]`, by the product the shape calls for: the wave
     /// matrix multiply over the fp32 activations for a pass of
     /// [`MMA_MIN_COLUMNS`] or more against a matrix of at least
@@ -73,7 +82,7 @@ impl Run<'_> {
                 false,
             )
             .map_err(err)
-        } else if ncols >= MMA_MIN_COLUMNS && w.rows >= MMA_MIN_ROWS && gq.has_mma(&m) {
+        } else if !self.reads_q8(w, ncols) {
             gq.matmul_mma(
                 self.stream,
                 &m,
@@ -230,7 +239,7 @@ impl Run<'_> {
             self.engram(e, state, tokens)?;
             self.mark("engram")?;
         }
-        self.mix(&m.mixers[l][0])?;
+        self.mix(&m.mixers[l][0], false)?;
         (self.on)("hc_mixed", l, &self.s.mixed);
         self.mark("mixers")?;
         match &m.layers[l] {
@@ -245,19 +254,10 @@ impl Run<'_> {
                 self.mark("attn out")?;
             }
         }
-        self.k
-            .q4
-            .combine(
-                self.stream,
-                m.streams,
-                &mut self.s.residual,
-                &self.s.block_out,
-                &self.s.bottleneck,
-                t,
-            )
-            .map_err(err)?;
+        // The block's output into the residual, in the launch that
+        // normalizes it for the second mixer.
+        self.mix(&m.mixers[l][1], true)?;
         (self.on)("hc_combine", l, &self.s.residual);
-        self.mix(&m.mixers[l][1])?;
         (self.on)("hc_mixed", l, &self.s.mixed);
         self.mark("mixers")?;
         self.ffn(&m.moe[l], l)?;
@@ -283,7 +283,7 @@ impl Run<'_> {
         let (t, m) = (self.t, self.m);
         let n = m.streams.hidden;
         self.mark("mixers")?;
-        self.mix(&m.head_mixer)?;
+        self.mix(&m.head_mixer, false)?;
         (self.on)("result_norm", NO_LAYER, &self.s.mixed);
         let last = self.a(&self.s.mixed).skip::<f32>((t - 1) * n);
         let q8 = self.a(&self.s.qa);
@@ -293,33 +293,68 @@ impl Run<'_> {
 
     /// One stream mixer: the residual into `mixed`, and for a layer's mixer
     /// the injection weights into the tail of `bottleneck`'s rows, where the
-    /// layer's combine reads them.
-    fn mix(&mut self, w: &MixerWeights) -> Result<(), Qwen4Error> {
+    /// layer's combine reads them. With `combine`, the layer's first
+    /// combine before it: the residual gains `block_out` by the injection
+    /// weights the previous mixer left in `bottleneck`.
+    ///
+    /// The steps around the two products run several to a launch
+    /// (`GqKernels::mix_in`, `mix_bottleneck_q8`), the arithmetic that of
+    /// the launches they stand in for.
+    fn mix(&mut self, w: &MixerWeights, combine: bool) -> Result<(), Qwen4Error> {
         let (t, g) = (self.t, self.m.streams);
         let wide = g.wide();
-        self.k
-            .q4
-            .stream_norm(
-                self.stream,
-                g,
-                &self.s.residual,
-                &w.norm,
-                &mut self.s.normalized,
-                t,
-                self.m.eps,
-            )
-            .map_err(err)?;
-        let input = Input::new(self.a(&self.s.normalized), wide, wide, self.a(&self.s.qa));
+        let gq = &self.k.gq;
+        let row = w.down.rows;
+        let (normalized, qa) = (self.a(&self.s.normalized), self.a(&self.s.qa));
+        let bottleneck = self.a(&self.s.bottleneck);
+        let down_q8 = self.reads_q8(&w.down, t);
+        gq.mix_in(
+            self.stream,
+            self.a(&self.s.residual),
+            combine.then(|| Injection {
+                output: self.a(&self.s.block_out),
+                weights: bottleneck,
+                stride: g.bottleneck_row(),
+                offset: g.rank,
+            }),
+            self.a(&w.norm),
+            normalized,
+            down_q8.then_some(qa),
+            t,
+            (g.hidden, g.streams),
+            self.m.eps,
+        )
+        .map_err(err)?;
+        let input = Input::new(normalized, wide, wide, qa);
+        input.quantized.set(down_q8);
         // The bottleneck and, for a layer's mixer, the injection weights
         // after it in each row: one product and one activation over both.
-        let row = w.down.rows;
-        self.product(&w.down, &input, t, self.a(&self.s.bottleneck))?;
-        self.k
-            .q4
-            .mix_bottleneck(self.stream, g, &mut self.s.bottleneck, t, row)
+        self.product(&w.down, &input, t, bottleneck)?;
+        let up_q8 = self.reads_q8(&w.up, t) && w.up.cols == g.rank;
+        if up_q8 {
+            gq.mix_bottleneck_q8(
+                self.stream,
+                bottleneck,
+                self.a(&self.s.qb),
+                t,
+                (row, g.rank),
+                1.0 / g.streams as f32,
+            )
             .map_err(err)?;
-        let (bottleneck, qb) = (self.a(&self.s.bottleneck), self.a(&self.s.qb));
-        self.project(&w.up, bottleneck, row, t, qb, self.a(&self.s.gate))?;
+        } else {
+            self.k
+                .q4
+                .mix_bottleneck(self.stream, g, &mut self.s.bottleneck, t, row)
+                .map_err(err)?;
+        }
+        let up = Input::new(
+            self.a(&self.s.bottleneck),
+            row,
+            w.up.cols,
+            self.a(&self.s.qb),
+        );
+        up.quantized.set(up_q8);
+        self.product(&w.up, &up, t, self.a(&self.s.gate))?;
         self.k
             .q4
             .mix_gate(

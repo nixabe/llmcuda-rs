@@ -39,10 +39,12 @@ mod attention;
 mod dense;
 mod gdn;
 mod index;
+mod mixer;
 mod moe;
 
 pub use attention::SparseRows;
 pub use index::INDEX_LISTED_ROWS;
+pub use mixer::Injection;
 pub use moe::Chunks;
 
 /// Values a q8_1 activation block quantizes.
@@ -157,6 +159,7 @@ pub fn source(dense: &[Format], experts: &[Format]) -> String {
     src.push_str(include_str!("../native/gq_attention.h"));
     src.push_str(include_str!("../native/gq_gdn.h"));
     src.push_str(include_str!("../native/gq_index.h"));
+    src.push_str(include_str!("../native/gq_mixer.h"));
     src.push_str(include_str!("../native/wmma.h"));
     src.push_str(include_str!("../native/gq_mma.h"));
     let mut seen = Vec::new();
@@ -344,6 +347,8 @@ impl Matrix<'_> {
 /// The set, compiled for a model's formats.
 pub struct GqKernels {
     quantize: CudaFunction,
+    mix_in: CudaFunction,
+    mix_bottleneck_q8: CudaFunction,
     route: CudaFunction,
     route_256: CudaFunction,
     sort: CudaFunction,
@@ -432,6 +437,8 @@ impl GqKernels {
         let k = |name: &str| Cuda::kernel(&module, name);
         let mut out = Self {
             quantize: k("gq_quantize_q8_1")?,
+            mix_in: k("gq_mix_in")?,
+            mix_bottleneck_q8: k("gq_mix_bottleneck_q8")?,
             route: k("gq_moe_route")?,
             route_256: k("gq_moe_route_256")?,
             sort: k("gq_moe_sort")?,

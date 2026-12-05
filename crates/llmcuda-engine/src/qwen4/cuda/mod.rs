@@ -55,7 +55,9 @@ use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream};
 use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::hgemm::{HalfWeight, bf16_half_exponent};
-use llmcuda_cuda::kernels::lm_head::{HeadFormat, HeadTensor, LmHeadGeometry, LmHeadKernels};
+use llmcuda_cuda::kernels::lm_head::{
+    ARGMAX_BLOCKS, HeadFormat, HeadTensor, LmHeadGeometry, LmHeadKernels,
+};
 use llmcuda_cuda::kernels::qwen4::{EngramShape, Indexer, Qwen4Kernels, Streams};
 use llmcuda_cuda::kernels::qwen4_attn::{self, MaskedAttention};
 use llmcuda_cuda::kernels::qwen4_step::{
@@ -883,6 +885,55 @@ struct BatchHead {
     lm_head: LmHeadKernels,
     /// `[tokens][vocab]`.
     logits: CudaSlice<f32>,
+    greedy: Greedy,
+}
+
+/// The device argmax's scratch and result for `rows` rows of logits.
+struct Greedy {
+    /// `[rows][ARGMAX_BLOCKS]`, a block's best value and its index.
+    values: CudaSlice<f32>,
+    indices: CudaSlice<i32>,
+    /// `[rows]`.
+    out: CudaSlice<i32>,
+}
+
+impl Greedy {
+    fn new(stream: &Arc<CudaStream>, rows: usize) -> Result<Self, Qwen4Error> {
+        Ok(Self {
+            values: Cuda::alloc_zeros::<f32>(stream, rows * ARGMAX_BLOCKS).map_err(err)?,
+            indices: Cuda::alloc_zeros::<i32>(stream, rows * ARGMAX_BLOCKS).map_err(err)?,
+            out: Cuda::alloc_zeros::<i32>(stream, rows).map_err(err)?,
+        })
+    }
+
+    /// `host[i] = argmax(logits[i])` for the first `host.len()` rows of
+    /// `[rows][vocab]`, ties to the lower id.
+    fn choose(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        kernels: &LmHeadKernels,
+        logits: &CudaSlice<f32>,
+        vocab: usize,
+        host: &mut [i32],
+    ) -> Result<(), Qwen4Error> {
+        for i in 0..host.len() {
+            // SAFETY: row `i` of `logits`, of the two `[rows][ARGMAX_BLOCKS]`
+            // scratch arrays and of `out`, all owned by the pass and none
+            // used whole while the views are.
+            let row = unsafe { crate::viewslice::subslice(stream, logits, i * vocab, vocab) };
+            let mut values = unsafe {
+                crate::viewslice::subslice(stream, &self.values, i * ARGMAX_BLOCKS, ARGMAX_BLOCKS)
+            };
+            let mut indices = unsafe {
+                crate::viewslice::subslice(stream, &self.indices, i * ARGMAX_BLOCKS, ARGMAX_BLOCKS)
+            };
+            let mut out = unsafe { crate::viewslice::subslice(stream, &self.out, i, 1) };
+            kernels
+                .argmax(stream, &row, vocab, &mut values, &mut indices, &mut out)
+                .map_err(err)?;
+        }
+        Cuda::copy_to_host(stream, &self.out, 0, host).map_err(err)
+    }
 }
 
 /// The kernels and scratch for passes of exactly `tokens` positions.
@@ -963,6 +1014,7 @@ pub struct Qwen4Pass {
     engram_gated: CudaSlice<f32>,
     engram_normalized: CudaSlice<f32>,
     engram_conv: CudaSlice<f32>,
+    greedy: Greedy,
 
     /// The MTP block's rows before its projection,
     /// `[tokens][streams][2 * hidden]`, and the trunk residual each reads,
@@ -1154,6 +1206,7 @@ impl Qwen4Pass {
             engram_gated: zeros(engram_wide.max(1))?,
             engram_normalized: zeros(engram_wide.max(1))?,
             engram_conv: zeros(engram_wide.max(1))?,
+            greedy: Greedy::new(stream, 1)?,
             mtp_cols: zeros(if model.has_mtp() {
                 tokens * 2 * wide
             } else {
@@ -1217,8 +1270,43 @@ impl Qwen4Pass {
             )
             .map_err(err)?,
             logits: Cuda::alloc_zeros::<f32>(stream, self.tokens * vocab).map_err(err)?,
+            greedy: Greedy::new(stream, self.tokens)?,
         });
         Ok(())
+    }
+
+    /// The most likely token of [`Self::logits`], ties to the lower id,
+    /// chosen on the device: the token the host's argmax over the row
+    /// chooses, for four bytes read back in place of the row.
+    pub fn greedy(&mut self, stream: &Arc<CudaStream>) -> Result<i32, Qwen4Error> {
+        let mut token = [0i32];
+        let vocab = self.logits.len();
+        self.greedy
+            .choose(stream, &self.lm_head, &self.logits, vocab, &mut token)?;
+        Ok(token[0])
+    }
+
+    /// [`Self::greedy`] for every row of [`Self::batch_logits`]: `out[i]`
+    /// is the choice for the sequence [`Self::run_batch`] was given `i`-th.
+    pub fn greedy_batch(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        out: &mut [i32],
+    ) -> Result<(), Qwen4Error> {
+        let t = self.tokens;
+        let head = self
+            .batch
+            .as_mut()
+            .ok_or_else(|| err("greedy_batch was called before enable_batch"))?;
+        if out.len() != t {
+            return Err(err(format!(
+                "this pass steps {t} sequences, got room for {} choices",
+                out.len()
+            )));
+        }
+        let vocab = head.logits.len() / t;
+        head.greedy
+            .choose(stream, &head.lm_head, &head.logits, vocab, out)
     }
 
     /// The logits of the last batched step, `[tokens][vocab]`, row `i` the

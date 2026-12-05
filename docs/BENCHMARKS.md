@@ -1570,6 +1570,17 @@ Greedy decode picks its token on the device, inside the captured graph. A sample
 
 Over half was choosing twenty logits out of 248,320. The sampler materialized every `(logit, token)` pair, 2 MiB, and partitioned them: 632 µs. One pass against the smallest survivor so far, held at the root of a `top_k`-entry heap, is 109 µs and keeps the same tokens (`the_heap_keeps_the_same_tokens_the_partition_did`). Most of the rest was the copy: into pageable memory the driver stages the row through a buffer of its own, and into a page-locked one, allocated when the runtime is built, it lands directly.
 
+`qwen4exp` chooses a greedy token the same way, with the same kernel, and
+it was worth more there than a table of greedy numbers suggests, because
+until it did every step copied each sequence's row to pageable memory and
+scanned it on the host with the device idle: 0.82 ms of copies and 0.79 ms
+of argmax in an 18.0 ms step of three (`Instant` around each, the stream
+drained first). `bench_qwen4`, 512 positions, three alternating pairs of
+processes, the same tokens generated in every run: **164.5–166.7 →
+178.5–179.9 tok/s** at three sequences and **89.7–89.8 → 92.8–93.6** at
+one. A sampled or constrained `qwen4exp` sequence still takes the pageable
+copy.
+
 One card, `-c 405504 -s 3`, 200 tokens after a ~2K prompt, median inter-token latency in ms; three rounds per arm with greedy and sampled alternating inside each, one server process per column:
 
 | sessions | greedy | sampled, before | heap selection | and a pinned row |

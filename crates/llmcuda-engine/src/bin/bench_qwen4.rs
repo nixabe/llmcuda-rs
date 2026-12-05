@@ -320,6 +320,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let mut next: Vec<u32> = (0..seqs)
                 .map(|s| bench.tokens(s, states[s].position(), 1)[0])
                 .collect();
+            // `LLMCUDA_BENCH_HOST_CHOICE=1` reads each row of logits back and
+            // takes its argmax on the host, as a sampled request's step does.
+            let host_choice = std::env::var("LLMCUDA_BENCH_HOST_CHOICE").is_ok_and(|v| v == "1");
+            let mut chosen = vec![0i32; seqs];
+            let mut trace: Vec<u32> = Vec::new();
             for round in 0..2 {
                 Cuda::synchronize(&stream)?;
                 let start = Instant::now();
@@ -327,29 +332,46 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     match batch.as_mut() {
                         None => {
                             step.run(&stream, &bench.model, &mut states[0], &[next[0]])?;
-                            Cuda::copy_to_host(&stream, step.logits(), 0, &mut host_logits)?;
-                            next[0] = argmax(&host_logits);
+                            if host_choice {
+                                Cuda::copy_to_host(&stream, step.logits(), 0, &mut host_logits)?;
+                                next[0] = argmax(&host_logits);
+                            } else {
+                                next[0] = step.greedy(&stream)? as u32;
+                            }
                         }
                         Some(pass) => {
                             let mut together: Vec<&mut Qwen4State> = states.iter_mut().collect();
                             pass.run_batch(&stream, &bench.model, &mut together, &next)?;
-                            let logits = pass.batch_logits().expect("enabled above");
-                            for (row, token) in next.iter_mut().enumerate() {
-                                Cuda::copy_to_host(
-                                    &stream,
-                                    logits,
-                                    row * vocab as usize,
-                                    &mut host_logits,
-                                )?;
-                                *token = argmax(&host_logits);
+                            if host_choice {
+                                let logits = pass.batch_logits().expect("enabled above");
+                                for (row, token) in next.iter_mut().enumerate() {
+                                    Cuda::copy_to_host(
+                                        &stream,
+                                        logits,
+                                        row * vocab as usize,
+                                        &mut host_logits,
+                                    )?;
+                                    *token = argmax(&host_logits);
+                                }
+                            } else {
+                                pass.greedy_batch(&stream, &mut chosen)?;
+                                for (token, &id) in next.iter_mut().zip(&chosen) {
+                                    *token = id as u32;
+                                }
                             }
                         }
                     }
+                    trace.extend_from_slice(&next);
                 }
                 let seconds = start.elapsed().as_secs_f64();
                 if round == 1 && report {
+                    // What was generated, so that two runs can be told to
+                    // have decoded the same tokens.
+                    let digest = trace.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &t| {
+                        (h ^ u64::from(t)).wrapping_mul(0x0000_0100_0000_01b3)
+                    });
                     info!(
-                        "decode at {depth}, {seqs} sequence(s): {:.1} tok/s aggregate, {:.2} ms a step",
+                        "decode at {depth}, {seqs} sequence(s): {:.1} tok/s aggregate, {:.2} ms a step, tokens {digest:016x}",
                         (decode * seqs) as f64 / seconds,
                         seconds / decode as f64 * 1e3
                     );

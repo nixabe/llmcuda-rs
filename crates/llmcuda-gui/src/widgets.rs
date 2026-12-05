@@ -190,14 +190,15 @@ pub fn toggle(id: impl Into<ElementId>, on: bool, label: impl Into<SharedString>
 }
 
 /// A control that cannot be used: dimmed, and under a layer that takes the
-/// pointer, so nothing in it answers a click or a hover.
+/// pointer, so nothing in it answers a click or a hover. The wheel passes
+/// through: the page still scrolls with the pointer over one.
 pub fn disabled(control: impl IntoElement) -> Div {
     div()
         .relative()
         .flex()
         .opacity(0.4)
         .child(control)
-        .child(div().absolute().inset_0().occlude())
+        .child(div().absolute().inset_0().block_mouse_except_scroll())
 }
 
 /// A text setting that cannot be edited: its value, or nothing, in the

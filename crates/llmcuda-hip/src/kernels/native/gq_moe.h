@@ -1,0 +1,231 @@
+// The routed experts of `gq.h`'s set: the router's top-k, the sort of its
+// pairs by expert, the expert products over the sorted chunks and their sum.
+
+// ---- routed experts -------------------------------------------------------
+
+// One wave a token: softmax over `E` logits, the `k` largest probabilities
+// (ties to the lower expert), renormalized to sum to one —
+// `llmcuda_kernels::moe::route_token`. `E` is at most 32 a lane, 1,024.
+//
+// `PER` is a lane's share of the logits at most, a constant so that `v`
+// stays in registers: an array indexed at run time is spilled to scratch,
+// which made a decode step's routing several times its arithmetic.
+template <int PER>
+__device__ __forceinline__ void gq_moe_route_t(const float* __restrict__ logits, int T, int E,
+                                               int k, int* __restrict__ ids,
+                                               float* __restrict__ weights) {
+  const int lane = threadIdx.x & 31;
+  const int t = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+  if (t >= T) return;
+  const float* l = logits + (long long)t * E;
+  float v[PER];
+  float mx = -GQ_INF;
+#pragma unroll
+  for (int i = 0; i < PER; ++i) {
+    const int e = i * 32 + lane;
+    v[i] = e < E ? l[e] : -GQ_INF;
+    mx = fmaxf(mx, v[i]);
+  }
+  mx = gq_wave_max(mx);
+  float s = 0.0f;
+#pragma unroll
+  for (int i = 0; i < PER; ++i) {
+    const int e = i * 32 + lane;
+    v[i] = e < E ? expf(v[i] - mx) : -1.0f;
+    s += e < E ? v[i] : 0.0f;
+  }
+  s = gq_wave_sum(s);
+  float picked = 0.0f;
+  for (int r = 0; r < k; ++r) {
+    float best = -1.0f;
+    int bi = 0x7fffffff;
+#pragma unroll
+    for (int i = 0; i < PER; ++i) {
+      const int e = i * 32 + lane;
+      if (e < E && (v[i] > best || (v[i] == best && e < bi))) {
+        best = v[i];
+        bi = e;
+      }
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+      const float ob = __shfl_xor_sync(0xffffffffu, best, o);
+      const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+      if (ob > best || (ob == best && oi < bi)) {
+        best = ob;
+        bi = oi;
+      }
+    }
+#pragma unroll
+    for (int i = 0; i < PER; ++i)
+      if (bi == i * 32 + lane) v[i] = -1.0f;
+    if (lane == 0) {
+      ids[t * k + r] = bi;
+      weights[t * k + r] = best / s;
+    }
+    picked += best / s;
+  }
+  if (lane == 0) {
+    const float inv = picked > 0.0f ? 1.0f / picked : 0.0f;
+    for (int r = 0; r < k; ++r) weights[t * k + r] = picked > 0.0f ? weights[t * k + r] * inv : 1.0f / k;
+  }
+}
+
+extern "C" __global__ void gq_moe_route(const float* __restrict__ logits, int T, int E, int k,
+                                        int* __restrict__ ids, float* __restrict__ weights) {
+  gq_moe_route_t<32>(logits, T, E, k, ids, weights);
+}
+
+// As gq_moe_route, for at most 256 experts.
+extern "C" __global__ void gq_moe_route_256(const float* __restrict__ logits, int T, int E, int k,
+                                            int* __restrict__ ids, float* __restrict__ weights) {
+  gq_moe_route_t<8>(logits, T, E, k, ids, weights);
+}
+
+// Group the `npairs` (token, slot) pairs by expert: `sorted` lists the pairs
+// expert by expert, ascending within one, and `chunks` the runs of at most
+// `width` pairs of one expert, `(expert, start, count)` each; `nchunks[0]`
+// is how many. One block. Deterministic: no atomics, a thread an expert
+// scanning the pairs. `ids` fits in shared memory (`npairs <= 8,192`).
+extern "C" __global__ void gq_moe_sort(const int* __restrict__ ids, int npairs, int E, int width,
+                                       int* __restrict__ sorted, int* __restrict__ chunks,
+                                       int* __restrict__ nchunks) {
+  extern __shared__ int sh[];
+  int* sid = sh;              // [npairs]
+  int* count = sh + npairs;   // [E]
+  int* start = count + E;     // [E]
+  int* cstart = start + E;    // [E]
+  for (int p = threadIdx.x; p < npairs; p += blockDim.x) sid[p] = ids[p];
+  __syncthreads();
+  for (int e = threadIdx.x; e < E; e += blockDim.x) {
+    int n = 0;
+    for (int p = 0; p < npairs; ++p) n += sid[p] == e;
+    count[e] = n;
+  }
+  __syncthreads();
+  // Each expert's first pair and first chunk: exclusive prefixes of the
+  // counts and of their chunks, a block of experts at a time.
+  __shared__ unsigned scan[32];
+  unsigned s = 0u, c = 0u;
+  for (int base = 0; base < E; base += blockDim.x) {
+    const int e = base + threadIdx.x;
+    const unsigned n = e < E ? (unsigned)count[e] : 0u;
+    unsigned all_n, all_c;
+    const unsigned at = gq_block_scan(n, scan, &all_n);
+    const unsigned cat = gq_block_scan((n + width - 1) / width, scan, &all_c);
+    if (e < E) {
+      start[e] = (int)(s + at);
+      cstart[e] = (int)(c + cat);
+    }
+    s += all_n;
+    c += all_c;
+  }
+  if (threadIdx.x == 0) nchunks[0] = (int)c;
+  __syncthreads();
+  for (int e = threadIdx.x; e < E; e += blockDim.x) {
+    int at = start[e];
+    for (int p = 0; p < npairs; ++p)
+      if (sid[p] == e) sorted[at++] = p;
+    const int n = count[e];
+    for (int c = 0; c * width < n; ++c) {
+      int* ch = chunks + 3 * (cstart[e] + c);
+      ch[0] = e;
+      ch[1] = start[e] + c * width;
+      ch[2] = min(width, n - c * width);
+    }
+  }
+}
+
+// One chunk of one expert: its rows for up to `NC` pairs. The chunk is
+// `blockIdx.y`; slots past `nchunks[0]` return. A pair's activations are
+// row `pair / per_token` of `vy` (its token's, for gate and up, with
+// `per_token` the experts a token) or row `pair` (its own, for down).
+// With `GATE_UP` the block contracts the gate stack `vx` and the up stack
+// `vx2` alike and stores `silu(gate) * up`; otherwise the product. Output
+// rows are by pair: `dst[pair][row]`.
+template <int T, int NC, int GATE_UP>
+__device__ __forceinline__ void gq_moe_mv(const uint8_t* __restrict__ vx,
+                                          const uint8_t* __restrict__ vx2, long long expert_bytes,
+                                          long long row_bytes, const block_q8_1* __restrict__ vy,
+                                          long long y_stride, int per_token,
+                                          const int* __restrict__ chunks,
+                                          const int* __restrict__ nchunks,
+                                          const int* __restrict__ sorted, float* __restrict__ dst,
+                                          int nrows, int kblocks) {
+  typedef gq_traits<T> tr;
+  constexpr int qi = tr::qi, vdr = tr::vdr, qk = tr::qk;
+  constexpr int per_iter = vdr * GQ_WAVE / qi;
+  const int lane = threadIdx.x & 31;
+  const int c = blockIdx.y;
+  if (c >= nchunks[0]) return;
+  const int e = chunks[3 * c], first = chunks[3 * c + 1], n = chunks[3 * c + 2];
+  int row = blockIdx.x;
+  const bool row_ok = row < nrows;
+  if (!row_ok) row = nrows - 1;
+  int pair[NC];
+  const block_q8_1* ycol[NC];
+  for (int j = 0; j < NC; ++j) {
+    pair[j] = sorted[first + (j < n ? j : 0)];
+    ycol[j] = vy + (long long)(pair[j] / per_token) * y_stride;
+  }
+  const uint8_t* w = vx + (long long)e * expert_bytes + (long long)row * row_bytes;
+  const uint8_t* w2 = GATE_UP ? vx2 + (long long)e * expert_bytes + (long long)row * row_bytes : w;
+
+  float acc[NC], acc2[NC];
+  for (int j = 0; j < NC; ++j) acc[j] = acc2[j] = 0.0f;
+  for (int kbx = lane / (qi / vdr); kbx < kblocks; kbx += per_iter) {
+    const int kby = kbx * (qk / QK8_1);
+    const int kqs = vdr * (lane % (qi / vdr));
+    for (int j = 0; j < NC; ++j) {
+      acc[j] += tr::dot(w, ycol[j] + kby, kbx, kqs);
+      if (GATE_UP) acc2[j] += tr::dot(w2, ycol[j] + kby, kbx, kqs);
+    }
+  }
+  for (int j = 0; j < NC; ++j) {
+    acc[j] = gq_wave_sum(acc[j]);
+    if (GATE_UP) acc2[j] = gq_wave_sum(acc2[j]);
+  }
+  if (lane == 0 && row_ok) {
+    for (int j = 0; j < NC; ++j) {
+      if (j >= n) break;
+      dst[(long long)pair[j] * nrows + row] = GATE_UP ? gq_silu(acc[j]) * acc2[j] : acc[j];
+    }
+  }
+}
+
+#define GQ_MOE(T, NC)                                                                           \
+  extern "C" __global__ void gq_moe_gate_up_##T##_##NC(                                         \
+      const uint8_t* __restrict__ vx, const uint8_t* __restrict__ vx2, long long expert_bytes,  \
+      long long row_bytes, const block_q8_1* __restrict__ vy, long long y_stride,                \
+      int per_token, const int* __restrict__ chunks, const int* __restrict__ nchunks,            \
+      const int* __restrict__ sorted, float* __restrict__ dst, int nrows, int kblocks) {         \
+    gq_moe_mv<T, NC, 1>(vx, vx2, expert_bytes, row_bytes, vy, y_stride, per_token, chunks,      \
+                        nchunks, sorted, dst, nrows, kblocks);                                  \
+  }                                                                                             \
+  extern "C" __global__ void gq_moe_down_##T##_##NC(                                            \
+      const uint8_t* __restrict__ vx, const uint8_t* __restrict__ vx2, long long expert_bytes,  \
+      long long row_bytes, const block_q8_1* __restrict__ vy, long long y_stride,                \
+      int per_token, const int* __restrict__ chunks, const int* __restrict__ nchunks,            \
+      const int* __restrict__ sorted, float* __restrict__ dst, int nrows, int kblocks) {         \
+    gq_moe_mv<T, NC, 0>(vx, vx2, expert_bytes, row_bytes, vy, y_stride, per_token, chunks,      \
+                        nchunks, sorted, dst, nrows, kblocks);                                  \
+  }
+
+// `out[t] = sum_k weights[t][k] * expert[t * k_ + k] + sigmoid(gate[t]) *
+// shared[t]`, `n` wide. `shared` may be null (no shared expert); `gate`
+// may be null (an ungated shared expert).
+extern "C" __global__ void gq_moe_combine(const float* __restrict__ expert,
+                                          const float* __restrict__ weights,
+                                          const float* __restrict__ shared,
+                                          const float* __restrict__ gate, float* __restrict__ out,
+                                          int T, int n, int k) {
+  const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= (long long)T * n) return;
+  const int t = (int)(i / n), col = (int)(i % n);
+  float acc = 0.0f;
+  for (int s = 0; s < k; ++s) acc += weights[t * k + s] * expert[((long long)t * k + s) * n + col];
+  if (shared) {
+    const float g = gate ? gq_sigmoid(gate[t]) : 1.0f;
+    acc += shared[(long long)t * n + col] * g;
+  }
+  out[i] = acc;
+}

@@ -1,0 +1,393 @@
+//! Products over ggml-format weights read in the file's own layout, and the
+//! routed-expert and gated-attention kernels around them (`native/gq.h`).
+//!
+//! This set has no CUDA counterpart: the CUDA engine repacks its weights at
+//! load into the few formats its kernels read, and a quant built from
+//! importance-matrix codebooks (IQ2_S, IQ3_XXS, IQ3_S) is not among them.
+//! Here the integer vector dots are llama.cpp's (`native/gq_vecdot.h`), so
+//! every format a GGUF of this family ships is read as it is stored.
+//!
+//! Every pointer argument is a [`DeviceAddress`]: a model's tensors live in
+//! slabs, and a call addresses into one. Shapes are checked here; what the
+//! addresses reach is the caller's contract, as each `unsafe fn` says.
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::sync::Arc;
+
+use llmcuda_backend::{Backend, DeviceAddress, LaunchDims};
+
+use crate::dev::{Cuda, CudaContext, CudaFunction, DriverError};
+
+mod attention;
+mod dense;
+mod gdn;
+mod index;
+mod moe;
+
+pub use index::INDEX_LISTED_ROWS;
+
+/// Values a q8_1 activation block quantizes.
+pub const Q8_1_BLOCK: usize = 32;
+/// Bytes of one q8_1 block: a binary16 scale and sum, then 32 int8.
+pub const Q8_1_BYTES: usize = 36;
+/// Pairs a chunk of the wave-matrix expert products: the width
+/// [`GqKernels::sort`] is asked for ahead of [`GqKernels::experts_mma`].
+pub const MMA_CHUNK: usize = 16;
+
+/// Bytes one position's row of a q8_0 attention cache takes, `kv_heads`
+/// heads of `head_dim`: the codes, then a binary16 scale a run of 32
+/// (`KvCacheType::Q8_0`'s layout).
+pub const fn q8_cache_row_bytes(kv_heads: usize, head_dim: usize) -> usize {
+    kv_heads * head_dim + kv_heads * head_dim / 16
+}
+/// Weight rows a block of the wave-matrix products.
+const MMA_ROWS: usize = 128;
+/// Tokens a block of the dense wave-matrix product.
+const MMA_TOKENS: usize = 64;
+
+/// Columns an instance of the dense or expert product handles at once.
+/// One for decode; eight for everything wider, a launch covering the
+/// columns in groups of eight.
+const WIDTHS: [usize; 2] = [1, 8];
+
+/// Rows of a dense product a block of the `f32`/`f16`/`bf16` kernel covers.
+const FLOAT_ROWS_PER_BLOCK: usize = 4;
+
+/// A weight format, by ggml's type id (`general` GGUF type codes), with
+/// the facts of its block layout the launches need. This crate does not
+/// depend on the GGUF parser, so the table is its own; the engine passes
+/// the id the file carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Format(pub u32);
+
+impl Format {
+    /// `(name, values a block, bytes a block, read by the integer dots)`.
+    fn facts(self) -> Option<(&'static str, usize, usize, bool)> {
+        Some(match self.0 {
+            0 => ("f32", 1, 4, false),
+            1 => ("f16", 1, 2, false),
+            30 => ("bf16", 1, 2, false),
+            2 => ("q4_0", 32, 18, true),
+            3 => ("q4_1", 32, 20, true),
+            6 => ("q5_0", 32, 22, true),
+            7 => ("q5_1", 32, 24, true),
+            8 => ("q8_0", 32, 34, true),
+            10 => ("q2_K", 256, 84, true),
+            11 => ("q3_K", 256, 110, true),
+            12 => ("q4_K", 256, 144, true),
+            13 => ("q5_K", 256, 176, true),
+            14 => ("q6_K", 256, 210, true),
+            16 => ("iq2_xxs", 256, 66, true),
+            17 => ("iq2_xs", 256, 74, true),
+            18 => ("iq3_xxs", 256, 98, true),
+            20 => ("iq4_nl", 32, 18, true),
+            21 => ("iq3_s", 256, 110, true),
+            22 => ("iq2_s", 256, 82, true),
+            23 => ("iq4_xs", 256, 136, true),
+            _ => return None,
+        })
+    }
+
+    /// Whether this set reads the format at all.
+    pub fn is_supported(self) -> bool {
+        self.facts().is_some()
+    }
+
+    /// ggml's name for it.
+    pub fn name(self) -> String {
+        self.facts()
+            .map_or_else(|| format!("ggml type {}", self.0), |f| f.0.to_owned())
+    }
+
+    /// Values a block.
+    pub fn block_size(self) -> usize {
+        self.facts().map_or(0, |f| f.1)
+    }
+
+    /// Bytes a block.
+    pub fn type_size(self) -> usize {
+        self.facts().map_or(0, |f| f.2)
+    }
+
+    fn quantized(self) -> Option<u32> {
+        self.facts().filter(|f| f.3).map(|_| self.0)
+    }
+
+    /// Whether the wave-matrix products (`gq_mma.h`) decode this format:
+    /// every quantized one but the IQ1 pair.
+    pub fn has_mma(self) -> bool {
+        self.quantized()
+            .is_some_and(|code| !matches!(code, 19 | 29))
+    }
+
+    fn float(self) -> Option<&'static str> {
+        self.facts().filter(|f| !f.3).map(|f| f.0)
+    }
+}
+
+/// The source of the set: the shared definitions, then an instance a
+/// (format, width) asked for.
+pub fn source(dense: &[Format], experts: &[Format]) -> String {
+    let mut src = String::new();
+    src.push_str(include_str!("../native/gq_common.h"));
+    src.push_str(include_str!("../native/iq2s_grid.h"));
+    src.push_str(include_str!("../native/iq_grids.h"));
+    src.push_str(include_str!("../native/gq_vecdot.h"));
+    src.push_str(include_str!("../native/gq.h"));
+    src.push_str(include_str!("../native/gq_moe.h"));
+    src.push_str(include_str!("../native/gq_attention.h"));
+    src.push_str(include_str!("../native/gq_gdn.h"));
+    src.push_str(include_str!("../native/gq_index.h"));
+    src.push_str(include_str!("../native/wmma.h"));
+    src.push_str(include_str!("../native/gq_mma.h"));
+    let mut seen = Vec::new();
+    for &ty in dense {
+        if let Some(code) = ty.quantized()
+            && !seen.contains(&code)
+        {
+            seen.push(code);
+            for nc in WIDTHS {
+                let _ = writeln!(src, "GQ_DENSE({code}, {nc})");
+            }
+            if dense_waves(code, 1) > 1 {
+                for g in ROW_GROUPS {
+                    let _ = writeln!(src, "GQ_ROWS({code}, {g})");
+                }
+            }
+            if ty.has_mma() {
+                let _ = writeln!(src, "GQ_MMA({code})");
+            }
+        }
+    }
+    let mut seen = Vec::new();
+    for &ty in experts {
+        if let Some(code) = ty.quantized()
+            && !seen.contains(&code)
+        {
+            seen.push(code);
+            for nc in WIDTHS {
+                let _ = writeln!(src, "GQ_MOE({code}, {nc})");
+            }
+            if ty.has_mma() {
+                let _ = writeln!(src, "GQ_MMA_MOE({code})");
+            }
+        }
+    }
+    src
+}
+
+/// What a call refuses.
+#[derive(Debug)]
+pub enum GqError {
+    /// The driver's.
+    Driver(DriverError),
+    /// A format the set was not built for, or does not read at all.
+    Format(String),
+    /// A shape the kernels cannot take.
+    Shape(String),
+}
+
+impl std::fmt::Display for GqError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Driver(e) => write!(f, "{e}"),
+            Self::Format(s) | Self::Shape(s) => f.write_str(s),
+        }
+    }
+}
+
+impl std::error::Error for GqError {}
+
+impl From<DriverError> for GqError {
+    fn from(e: DriverError) -> Self {
+        Self::Driver(e)
+    }
+}
+
+/// A weight matrix as the products read it: `rows` rows of `cols` values in
+/// format `ty`, row after row.
+#[derive(Clone, Copy, Debug)]
+pub struct Matrix {
+    /// Where row 0 starts.
+    pub at: DeviceAddress,
+    /// The storage format.
+    pub ty: Format,
+    /// Output rows.
+    pub rows: usize,
+    /// Values a row: the contraction length.
+    pub cols: usize,
+}
+
+impl Matrix {
+    /// Bytes of one row.
+    pub fn row_bytes(&self) -> usize {
+        self.cols / self.ty.block_size() * self.ty.type_size()
+    }
+}
+
+/// The set, compiled for a model's formats.
+pub struct GqKernels {
+    quantize: CudaFunction,
+    route: CudaFunction,
+    route_256: CudaFunction,
+    sort: CudaFunction,
+    combine: CudaFunction,
+    qk_prep: CudaFunction,
+    attn_part_256: CudaFunction,
+    attn_part_256_q8: CudaFunction,
+    attn_merge: CudaFunction,
+    gdn_conv: CudaFunction,
+    gdn_gates: CudaFunction,
+    gdn_norm_gate: CudaFunction,
+    swiglu: CudaFunction,
+    index_query: CudaFunction,
+    index_pool: CudaFunction,
+    index_score: CudaFunction,
+    index_score_tiled: CudaFunction,
+    index_pick: CudaFunction,
+    index_shortlist: CudaFunction,
+    index_pick_listed: CudaFunction,
+    dense: HashMap<(u32, usize), CudaFunction>,
+    rows: HashMap<(u32, usize), CudaFunction>,
+    gate_up: HashMap<(u32, usize), CudaFunction>,
+    down: HashMap<(u32, usize), CudaFunction>,
+    float: HashMap<(&'static str, usize), CudaFunction>,
+    float_row: HashMap<&'static str, CudaFunction>,
+    mma_dense: HashMap<u32, CudaFunction>,
+    mma_gate_up: HashMap<u32, CudaFunction>,
+    mma_down: HashMap<u32, CudaFunction>,
+}
+
+fn grid(x: usize, y: usize, z: usize, threads: usize, shared: usize) -> LaunchDims {
+    LaunchDims {
+        grid_dim: (x as u32, y as u32, z as u32),
+        block_dim: (threads as u32, 1, 1),
+        shared_mem_bytes: shared as u32,
+    }
+}
+
+/// Lanes a row takes in the short-row products (`gq_mv_rows`).
+const ROW_GROUPS: [usize; 2] = [16, 32];
+
+/// Lanes one block of a format occupies in a vector dot: `qi / vdr` of
+/// gq.h's traits, for the formats whose single-column product runs eight
+/// waves (the only ones with a short-row product).
+fn block_lanes(code: u32) -> usize {
+    match code {
+        2 | 3 | 6 | 7 | 20 => 2,
+        8 => 4,
+        10 | 11 | 23 => 8,
+        12..=14 => 16,
+        _ => 32,
+    }
+}
+
+/// Waves a block of the dense product, as `gq_waves` in `gq.h` picks them.
+fn dense_waves(code: u32, nc: usize) -> usize {
+    if nc != 1 {
+        return 1;
+    }
+    match code {
+        2 | 3 | 6 | 7 | 8 | 10 | 12 | 13 | 14 | 20 | 23 => 8,
+        _ => 1,
+    }
+}
+
+impl GqKernels {
+    /// Compile the set for dense weights in `dense` formats and expert
+    /// stacks in `experts` formats. Float formats need not be listed.
+    pub fn new(
+        ctx: &Arc<CudaContext>,
+        dense: &[Format],
+        experts: &[Format],
+    ) -> Result<Self, GqError> {
+        for &ty in dense.iter().chain(experts) {
+            if ty.quantized().is_none() && ty.float().is_none() {
+                return Err(GqError::Format(format!(
+                    "the ggml-format products do not read {}",
+                    ty.name()
+                )));
+            }
+        }
+        let src = source(dense, experts);
+        let image = Cuda::compile(ctx, &src, "ggml-format products")
+            .map_err(|why| GqError::Driver(DriverError::Kernels(why)))?;
+        let module = Cuda::load(ctx, &image)?;
+        let k = |name: &str| Cuda::kernel(&module, name);
+        let mut out = Self {
+            quantize: k("gq_quantize_q8_1")?,
+            route: k("gq_moe_route")?,
+            route_256: k("gq_moe_route_256")?,
+            sort: k("gq_moe_sort")?,
+            combine: k("gq_moe_combine")?,
+            qk_prep: k("gq_qk_prep")?,
+            attn_part_256: k("gq_attn_part_256")?,
+            attn_part_256_q8: k("gq_attn_part_256_q8")?,
+            attn_merge: k("gq_attn_merge")?,
+            gdn_conv: k("gq_gdn_conv")?,
+            gdn_gates: k("gq_gdn_gates")?,
+            gdn_norm_gate: k("gq_gdn_norm_gate")?,
+            swiglu: k("gq_swiglu")?,
+            index_query: k("gq_index_query")?,
+            index_pool: k("gq_index_pool")?,
+            index_score: k("gq_index_score")?,
+            index_score_tiled: k("gq_index_score_tiled")?,
+            index_pick: k("gq_index_pick")?,
+            index_shortlist: k("gq_index_shortlist")?,
+            index_pick_listed: k("gq_index_pick_listed")?,
+            dense: HashMap::new(),
+            rows: HashMap::new(),
+            gate_up: HashMap::new(),
+            down: HashMap::new(),
+            float: HashMap::new(),
+            float_row: HashMap::new(),
+            mma_dense: HashMap::new(),
+            mma_gate_up: HashMap::new(),
+            mma_down: HashMap::new(),
+        };
+        for name in ["f32", "f16", "bf16"] {
+            out.float_row
+                .insert(name, k(&format!("gq_fmv_row_{name}"))?);
+            for nc in WIDTHS {
+                out.float
+                    .insert((name, nc), k(&format!("gq_fmv_{name}_{nc}"))?);
+            }
+        }
+        for &ty in dense {
+            if let Some(code) = ty.quantized() {
+                for nc in WIDTHS {
+                    out.dense
+                        .insert((code, nc), k(&format!("gq_mv_{code}_{nc}"))?);
+                }
+                if dense_waves(code, 1) > 1 {
+                    for g in ROW_GROUPS {
+                        out.rows
+                            .insert((code, g), k(&format!("gq_mvr_{code}_{g}"))?);
+                    }
+                }
+                if ty.has_mma() {
+                    out.mma_dense
+                        .insert(code, k(&format!("gq_mma_dense_{code}"))?);
+                }
+            }
+        }
+        for &ty in experts {
+            if let Some(code) = ty.quantized() {
+                for nc in WIDTHS {
+                    out.gate_up
+                        .insert((code, nc), k(&format!("gq_moe_gate_up_{code}_{nc}"))?);
+                    out.down
+                        .insert((code, nc), k(&format!("gq_moe_down_{code}_{nc}"))?);
+                }
+                if ty.has_mma() {
+                    out.mma_gate_up
+                        .insert(code, k(&format!("gq_mma_gate_up_{code}"))?);
+                    out.mma_down
+                        .insert(code, k(&format!("gq_mma_down_{code}"))?);
+                }
+            }
+        }
+        Ok(out)
+    }
+}

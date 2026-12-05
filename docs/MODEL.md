@@ -204,7 +204,7 @@ Two consequences, both load-bearing:
 
 - A dequantization prologue that hard-codes Q6_K reads every expert down
   projection as garbage. The format must travel with the pointer — see
-  `QuantTensor` in `crates/llmcuda-cuda/src/kernels/moe.rs`.
+  `QuantTensor` in `crates/llmcuda-cuda/src/kernels/moe/`.
 - Nothing may assume a uniform format *per layer* either. Block 39 is the
   counterexample, and it sits between two blocks that do match the pattern, so
   a spot check on layers 0 and 20 would miss it.

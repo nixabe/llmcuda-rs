@@ -1199,7 +1199,7 @@ fn the_whole_block_matches_llama_cpp_token_by_token() {
 /// `|v|` reaches 17.3, so `v / lambda` reaches 2.8e42 — past `f32::MAX` — and
 /// the chunk fills with `inf`, then `NaN`. At `chunk_len = 64` rather than 19
 /// tokens this gets worse, not better. `gdn_chunk_solve_and_apply` in
-/// `crates/llmcuda-cuda/src/kernels/gdn_chunked.rs` therefore solves for
+/// `crates/llmcuda-cuda/src/kernels/gdn_chunked/` therefore solves for
 /// `u'_t = lambda_t u_t` and never divides by a cumulative decay.
 ///
 /// llama.cpp is immune twice over: its fused CUDA op is the recurrent form and

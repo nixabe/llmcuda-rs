@@ -46,7 +46,7 @@ use crate::backend::{Hip, HipDevice, HipError, HipModule};
 
 // Its documentation links to neighbours it has in the CUDA crate.
 #[allow(rustdoc::broken_intra_doc_links)]
-#[path = "../../../llmcuda-cuda/src/kernels/attention.rs"]
+#[path = "../../../llmcuda-cuda/src/kernels/attention/mod.rs"]
 pub mod attention;
 // Its documentation links to neighbours it has in the CUDA crate.
 #[allow(rustdoc::broken_intra_doc_links)]
@@ -59,16 +59,16 @@ pub mod gq;
 pub mod gdn;
 // Its documentation links to neighbours it has in the CUDA crate.
 #[allow(rustdoc::broken_intra_doc_links)]
-#[path = "../../../llmcuda-cuda/src/kernels/gdn_chunked.rs"]
+#[path = "../../../llmcuda-cuda/src/kernels/gdn_chunked/mod.rs"]
 pub mod gdn_chunked;
 // Its documentation links to neighbours it has in the CUDA crate.
 #[allow(rustdoc::broken_intra_doc_links)]
-#[path = "../../../llmcuda-cuda/src/kernels/hgemm.rs"]
+#[path = "../../../llmcuda-cuda/src/kernels/hgemm/mod.rs"]
 pub mod hgemm;
 mod hgemm_library;
 // Its documentation links to neighbours it has in the CUDA crate.
 #[allow(rustdoc::broken_intra_doc_links)]
-#[path = "../../../llmcuda-cuda/src/kernels/inkling.rs"]
+#[path = "../../../llmcuda-cuda/src/kernels/inkling/mod.rs"]
 pub mod inkling;
 // Its documentation links to neighbours it has in the CUDA crate.
 #[allow(rustdoc::broken_intra_doc_links)]

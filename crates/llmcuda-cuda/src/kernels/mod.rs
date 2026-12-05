@@ -10,9 +10,12 @@
 //! kernel without a passing differential test is not done regardless of how
 //! fast it runs, so the module layout mirrors `llmcuda-kernels`' own.
 //!
-//! Sources are `&'static str` constants rather than `.cu` files so that the
-//! kernel and the Rust that launches it cannot drift out of the same commit,
-//! and so a build needs no CUDA toolkit — only a driver at runtime.
+//! Sources are `&'static str` constants, embedded at build time, so that a
+//! build needs no CUDA toolkit — only a driver at runtime. A large kernel
+//! set is a directory: its launcher beside the `.cuh` fragments its source
+//! is concatenated from, in the order its `concat!` lists them. A fragment
+//! is not a translation unit; an `extern "C"` block may open in one and
+//! close in the next.
 
 pub mod attention;
 pub mod decision;

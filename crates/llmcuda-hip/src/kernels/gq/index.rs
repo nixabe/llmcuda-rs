@@ -294,7 +294,10 @@ const INDEX_MAX_LISTS: usize = 16;
 
 /// Fewest slices worth a launch of their own. Six, at 16,384 blocks, took
 /// a decode step's selections from 0.83 ms to 0.58; three, at 4,096, from
-/// 0.28 to 0.33. Four and five are not measured.
+/// 0.28 to 0.33. Five, at 12,288, took the indexer's whole stage from
+/// 0.66-0.68 ms a step to 0.54-0.67 over three pairs; four, at 8,192, from
+/// 0.47-0.62 to 0.41-0.51, one pair of the three the other way, so the
+/// threshold stays where a pair has not lost.
 const INDEX_MIN_LISTS: usize = 5;
 
 /// Fewest queries scored by the tile rather than a wave a pair: a tile

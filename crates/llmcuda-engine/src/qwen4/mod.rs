@@ -770,6 +770,10 @@ pub struct Qwen4Pass {
     masked: Option<MaskedAttention>,
     index_mask: CudaSlice<u32>,
     mask_words: usize,
+    /// Whether the masked read steps over the key tiles no row of a query
+    /// tile reads. On; `LLMCUDA_QWEN4_SKIP=0` scans them, for A/B. The two
+    /// are the same bits (`qwen4_kernels_differential.rs`).
+    skip_unread: bool,
 
     engram_rows: CudaSlice<i32>,
     engram_emb: CudaSlice<f32>,
@@ -939,6 +943,7 @@ impl Qwen4Pass {
             },
             index_mask: Cuda::alloc_zeros::<u32>(stream, 1).map_err(err)?,
             mask_words: 0,
+            skip_unread: std::env::var("LLMCUDA_QWEN4_SKIP").as_deref() != Ok("0"),
             engram_rows: Cuda::alloc_zeros::<i32>(stream, (tokens * heads).max(1)).map_err(err)?,
             engram_emb: zeros((tokens * emb).max(1))?,
             engram_key: zeros(engram_wide.max(1))?,
@@ -1040,9 +1045,11 @@ impl Qwen4Pass {
                         .map_err(err)?;
                 if self.masked.is_some() {
                     self.mask_words = MaskedAttention::mask_words(ix, max_seq);
-                    self.index_mask =
-                        Cuda::alloc_zeros::<u32>(stream, self.tokens * self.mask_words)
-                            .map_err(err)?;
+                    self.index_mask = Cuda::alloc_zeros::<u32>(
+                        stream,
+                        MaskedAttention::mask_len(self.tokens, self.mask_words),
+                    )
+                    .map_err(err)?;
                 }
             }
             self.max_positions = max_seq;
@@ -1266,6 +1273,7 @@ impl Qwen4Pass {
                                             kernels,
                                             mask: &mut self.index_mask,
                                             words: self.mask_words,
+                                            skip: self.skip_unread,
                                         }),
                                         None => None,
                                     },

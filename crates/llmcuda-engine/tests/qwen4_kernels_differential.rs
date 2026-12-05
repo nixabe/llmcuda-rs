@@ -695,7 +695,13 @@ fn the_masked_read_attends_over_each_rows_own_blocks() {
     let d_v = Cuda::upload(&stream, &bits(&v)).unwrap();
     let d_first = Cuda::upload(&stream, &[first as i32]).unwrap();
 
-    for (label, keep) in [("a narrow budget", 9usize), ("every block", 4096)] {
+    // Two blocks a row leaves about a quarter of the key tiles unread by
+    // every row of a query tile, which is what the skip steps over.
+    for (label, keep) in [
+        ("a narrow budget", 9usize),
+        ("two blocks a row", 2),
+        ("every block", 4096),
+    ] {
         let ix = Indexer { keep, ..IX };
         assert!(MaskedAttention::serves(ix));
         let words = MaskedAttention::mask_words(ix, n_keys);
@@ -724,17 +730,30 @@ fn the_masked_read_attends_over_each_rows_own_blocks() {
         // The kernel strides the selection by `keep`.
         let ix = Indexer { keep: stride, ..ix };
         let d_blocks = Cuda::upload(&stream, &flat).unwrap();
-        let mut d_mask = Cuda::alloc_zeros::<u32>(&stream, rows * words).unwrap();
-        let mut d_out = Cuda::alloc_zeros::<f32>(&stream, q.len()).unwrap();
+        let mut d_mask =
+            Cuda::alloc_zeros::<u32>(&stream, MaskedAttention::mask_len(rows, words)).unwrap();
         masked
             .build_mask(&stream, ix, &d_blocks, &mut d_mask, &d_first, rows, words)
             .expect("mask");
-        masked
-            .forward(
-                &stream, ix, &d_q, &d_k, &d_v, &mut d_out, &d_mask, words, rows, n_keys, &d_first,
-            )
-            .expect("masked read");
-        let got = Cuda::download(&stream, &d_out).unwrap();
+        // Scanning every key tile, and stepping over the ones no row of a
+        // query tile reads: the same bits.
+        let read = |skip: bool| {
+            let mut d_out = Cuda::alloc_zeros::<f32>(&stream, q.len()).unwrap();
+            masked
+                .forward(
+                    &stream, ix, &d_q, &d_k, &d_v, &mut d_out, &d_mask, words, rows, n_keys,
+                    &d_first, skip,
+                )
+                .expect("masked read");
+            Cuda::download(&stream, &d_out).unwrap()
+        };
+        let (scanned, got) = (read(false), read(true));
+        let differing = scanned
+            .iter()
+            .zip(&got)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        assert_eq!(differing, 0, "skipping unread key tiles changed the read");
 
         let mut want = vec![0f32; q.len()];
         for r in 0..rows {

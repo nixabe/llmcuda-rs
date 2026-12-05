@@ -1128,6 +1128,8 @@ pub struct MaskedRead<'a> {
     pub mask: &'a mut CudaSlice<u32>,
     /// Bitmap words a row.
     pub words: usize,
+    /// Step over the key tiles no row of a query tile reads.
+    pub skip: bool,
 }
 
 /// A batched decode step's sparse reads: which of its sequences read
@@ -1920,6 +1922,7 @@ impl GatedAttentionBlock {
                 t,
                 cache.max_seq,
                 positions,
+                read.skip,
             )?;
         } else if let Some(sparse) = sparse {
             let ix = sparse.indexer;

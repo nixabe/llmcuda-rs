@@ -723,8 +723,30 @@ __device__ __forceinline__ float mma_softmax_pair(
 // `kernels::qwen4_attn`). Undefined, every hunk it guards is absent and the
 // kernels compile from the tokens they always did.
 #ifdef ATTN_QMASK
-#define ATTN_QMASK_PARAMS , const unsigned* __restrict__ qmask, int mask_words, int mask_shift
-#define ATTN_QMASK_ARGS , qmask, mask_words, mask_shift
+#define ATTN_QMASK_PARAMS , const unsigned* __restrict__ qmask, int mask_words, int mask_shift, int mask_skip
+#define ATTN_QMASK_ARGS , qmask, mask_words, mask_shift, mask_skip
+// The first key tile at or after `j` that some row of the query tile reads:
+// one whose blocks the tile's union bitmap `u` names, or the tile `tail`
+// begins, from which every key is in some row's open block. Past `tail`
+// nothing is skipped.
+//
+// A tile no row reads contributes nothing — its probabilities are zero, its
+// rescale is one — so stepping over it leaves every sum as it was.
+__device__ __forceinline__ long long mma_next_live(
+    long long j, long long tail, const unsigned* __restrict__ u, int shift
+) {
+    if (j >= tail) return j;
+    while (j < tail) {
+        long long mb = j >> shift;
+        unsigned w = u[mb >> 5] >> (mb & 31);
+        if (w) {
+            long long hit = (((mb + __ffs((int)w) - 1) << shift) / MMA_KT) * MMA_KT;
+            return hit < tail ? hit : tail;
+        }
+        j = ((mb | 31) + 1) << shift;
+    }
+    return tail;
+}
 #else
 #define ATTN_QMASK_PARAMS
 #define ATTN_QMASK_ARGS
@@ -936,9 +958,23 @@ __device__ void attn_flash_causal_mma_body(
         MMA_PREFETCH_MASK(jj)                                                  \
     } while (0)
 
+#ifdef ATTN_QMASK
+    // The query tile's union bitmap follows the rows' own, a row of words a
+    // tile. The tile's first row has the earliest open block.
+    const unsigned* qunion = qmask + ((long long)n_query + blockIdx.x) * (long long)mask_words;
+    long long tail_tile =
+        (((((long long)(*key_offset) + qi0 + 1) >> mask_shift) << mask_shift) / MMA_KT) * MMA_KT;
+#define MMA_NEXT(jv) (mask_skip ? mma_next_live((jv), tail_tile, qunion, mask_shift) : (jv))
+    long long j0 = MMA_NEXT(0LL);
+    MMA_PREFETCH(j0);
+
+    while (j0 < n_visible) {
+        long long jnext;
+#else
     MMA_PREFETCH(0);
 
     for (long long j0 = 0; j0 < n_visible; j0 += MMA_KT) {
+#endif
         __syncthreads();
         // Land the tile the previous trip loaded. `qstride` is `hd2 + 4` and
         // `hd2` is a multiple of 16, so both the row base and `4*c4` are
@@ -978,9 +1014,16 @@ __device__ void attn_flash_causal_mma_body(
         // the next barrier reads `kreg`/`vlo`/`vhi`, so the scheduler is free
         // to leave them in flight for the whole of `Q K^T`, the softmax and
         // `P V`.
+#ifdef ATTN_QMASK
+        jnext = MMA_NEXT(j0 + MMA_KT);
+        if (jnext < n_visible) {
+            MMA_PREFETCH(jnext);
+        }
+#else
         if (j0 + MMA_KT < n_visible) {
             MMA_PREFETCH(j0 + MMA_KT);
         }
+#endif
 
         // Q K^T produces the same fragment layout that P V consumes.
         // Keep the scores in that layout instead of staging them through
@@ -1048,6 +1091,9 @@ __device__ void attn_flash_causal_mma_body(
                 if(COMP)mma_m16n8k8(o[t][0],o[t][1],o[t][2],o[t][3],al0,al1,b0);
             }
         }
+#ifdef ATTN_QMASK
+        j0 = jnext;
+#endif
     }
 
     #pragma unroll

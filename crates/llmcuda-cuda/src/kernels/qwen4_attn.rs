@@ -52,6 +52,21 @@ extern "C" __global__ void q4_block_mask(
         atomicOr(m + (id >> 5), 1u << (id & 31));
     }
 }
+
+// The union of a query tile's rows' bitmaps, a row of words a tile, behind
+// the rows' own: `mask[rows + tile]`. grid: (tiles,).
+extern "C" __global__ void q4_block_union(
+    unsigned* __restrict__ mask, int rows, int words, int tile_rows
+) {
+    int tile = blockIdx.x;
+    unsigned* out = mask + (long long)(rows + tile) * words;
+    for (int w = threadIdx.x; w < words; w += blockDim.x) {
+        unsigned u = 0u;
+        for (int r = tile * tile_rows; r < (tile + 1) * tile_rows && r < rows; ++r)
+            u |= mask[(long long)r * words + w];
+        out[w] = u;
+    }
+}
 "#;
 
 /// Fewest query rows the masked kernel serves: one query tile. Narrower
@@ -62,6 +77,7 @@ pub const MIN_ROWS: usize = MMA_QUERY_TILE;
 pub struct MaskedAttention {
     mma: CudaFunction,
     mask: CudaFunction,
+    union: CudaFunction,
     q_heads: usize,
     kv_heads: usize,
     head_dim: usize,
@@ -97,6 +113,7 @@ impl MaskedAttention {
         Ok(Some(Self {
             mma,
             mask: Cuda::kernel(&module, "q4_block_mask")?,
+            union: Cuda::kernel(&module, "q4_block_union")?,
             q_heads,
             kv_heads,
             head_dim,
@@ -120,11 +137,19 @@ impl MaskedAttention {
         (positions / ix.block).div_ceil(32).max(1)
     }
 
-    /// Build each row's bitmap from its selection.
+    /// Words of bitmap a pass of `rows` rows needs at `words` a row
+    /// ([`Self::mask_words`]): a row of them a query row, then one a query
+    /// tile for the union of its rows'.
+    pub fn mask_len(rows: usize, words: usize) -> usize {
+        (rows + rows.div_ceil(MMA_QUERY_TILE)) * words
+    }
+
+    /// Build each row's bitmap from its selection, and each query tile's
+    /// union of them.
     ///
     /// `blocks` is `[rows][keep]`, row `r` the blocks
     /// [`super::qwen4::Qwen4Kernels::index_select`] chose for the query at
-    /// `first_position[0] + r`; `mask` is `[rows][words]`.
+    /// `first_position[0] + r`; `mask` holds [`Self::mask_len`] words.
     #[allow(clippy::too_many_arguments)]
     pub fn build_mask(
         &self,
@@ -137,7 +162,7 @@ impl MaskedAttention {
         words: usize,
     ) -> Result<(), AttentionError> {
         expect_at_least("mask selection", blocks.len(), rows * ix.keep)?;
-        expect_at_least("mask words", mask.len(), rows * words)?;
+        expect_at_least("mask words", mask.len(), Self::mask_len(rows, words))?;
         expect_at_least("mask position", first_position.len(), 1)?;
         if rows == 0 {
             return Ok(());
@@ -151,7 +176,7 @@ impl MaskedAttention {
         let mut builder = Cuda::launch(stream, &self.mask);
         builder
             .arg(blocks)
-            .arg(mask)
+            .arg(&mut *mask)
             .arg(first_position)
             .arg(&keep)
             .arg(&words_i)
@@ -160,11 +185,26 @@ impl MaskedAttention {
         // one bit a selected block. A selected block precedes the row's own,
         // which the caller sized `words` to cover (`mask_words`).
         unsafe { builder.launch(cfg) }?;
+        let (rows_i, tile) = (rows as i32, MMA_QUERY_TILE as i32);
+        let cfg = LaunchDims {
+            grid_dim: (rows.div_ceil(MMA_QUERY_TILE) as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut builder = Cuda::launch(stream, &self.union);
+        builder.arg(mask).arg(&rows_i).arg(&words_i).arg(&tile);
+        // SAFETY: one block a query tile, reading its rows' words and
+        // writing the tile's row behind them, inside `mask_len` as checked.
+        unsafe { builder.launch(cfg) }?;
         Ok(())
     }
 
     /// Causal attention of `n_query` rows over the cached window, each row
     /// reading the blocks its bitmap names and its own open block.
+    ///
+    /// `skip` steps over the key tiles no row of a query tile reads, which
+    /// changes no bit of the result ([`Self::build_mask`]'s union says
+    /// which); `false` scans them, for the test that says so.
     ///
     /// As [`super::attention::AttentionKernels::forward`]: `q` and `out` are
     /// `[n_query][q_heads][head_dim]`, `k` and `v` the binary16 cache of at
@@ -184,6 +224,7 @@ impl MaskedAttention {
         n_query: usize,
         max_keys: usize,
         positions: &CudaSlice<i32>,
+        skip: bool,
     ) -> Result<(), AttentionError> {
         let q_elems = n_query * self.q_heads * self.head_dim;
         let row = self.kv_heads * self.head_dim;
@@ -191,7 +232,7 @@ impl MaskedAttention {
         expect_at_least("masked output", out.len(), q_elems)?;
         expect_at_least("masked key", k.len(), max_keys * row)?;
         expect_at_least("masked value", v.len(), max_keys * row)?;
-        expect_at_least("masked bitmap", mask.len(), n_query * words)?;
+        expect_at_least("masked bitmap", mask.len(), Self::mask_len(n_query, words))?;
         expect_at_least("masked position", positions.len(), 1)?;
         if n_query < MIN_ROWS || !Self::serves(ix) {
             return Err(AttentionError::BufferShape {
@@ -217,6 +258,7 @@ impl MaskedAttention {
         let n_query_i32 = n_query as i32;
         let scale = 1.0 / (self.head_dim as f32).sqrt();
         let (words_i, shift) = (words as i32, ix.block.trailing_zeros() as i32);
+        let skip_i = i32::from(skip);
         let mut builder = Cuda::launch(stream, &self.mma);
         builder
             .arg(q)
@@ -231,7 +273,8 @@ impl MaskedAttention {
             .arg(&n_query_i32)
             .arg(mask)
             .arg(&words_i)
-            .arg(&shift);
+            .arg(&shift)
+            .arg(&skip_i);
         // SAFETY: the dense kernel's launch, which this is: the grid covers
         // every query tile and head group, a partial tile's missing rows are
         // masked by `n_query`, and the deepest key read is `positions[0] +

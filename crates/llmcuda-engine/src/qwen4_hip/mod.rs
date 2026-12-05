@@ -428,13 +428,13 @@ struct Scratch {
     group_mixed: CudaSlice<f32>,
     /// Scratch of the sort in blocks (`GqKernels::sort_blocks`).
     sort_work: CudaSlice<i32>,
-    /// Whether `qa` holds the q8_1 copy of `mixed` the routing made.
-    mixed_q8: bool,
+    /// What `qa` holds of `mixed` after a pass's routing.
+    mixed_copy: Copied,
     embedding: CudaSlice<f32>,
     residual: CudaSlice<f32>,
     normalized: CudaSlice<f32>,
-    /// q8_1 activations: two, for the products whose input outlives a
-    /// second quantization.
+    /// A product input's copy, q8_1 or binary16 ([`Input`]): two, for the
+    /// products whose input outlives a second copy.
     qa: CudaSlice<u8>,
     qb: CudaSlice<u8>,
     /// A mixer's bottleneck rows, `[positions][rank + streams]`: the
@@ -536,24 +536,38 @@ const MMA_MIN_ROWS: usize = 64;
 /// an expert averages one pair.
 const MMA_MIN_EXPERT_POSITIONS: usize = 32;
 
-/// A product's input: fp32 columns, and the q8_1 copy the vector dots read,
-/// made by the first product that needs it.
+/// What an input's copy buffer holds of it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Copied {
+    Nothing,
+    /// The q8_1 blocks the vector dots read.
+    Q8,
+    /// The binary16 columns the wave-matrix products read.
+    Half,
+}
+
+/// A product's input: fp32 columns, and room for the copy a quantized
+/// product reads — q8_1 for the vector dots, binary16 for the wave matrix
+/// multiply — made by the first product that needs it and read by every
+/// later one of its kind. One buffer: an input's products are all of one
+/// kind but where a weight is too small or of a format the wave matrix
+/// multiply does not decode, and there the copy is made again.
 struct Input<'a> {
     x: Span<'a>,
     ldx: usize,
     cols: usize,
-    q8: Span<'a>,
-    quantized: std::cell::Cell<bool>,
+    copy: Span<'a>,
+    copied: std::cell::Cell<Copied>,
 }
 
 impl<'a> Input<'a> {
-    fn new(x: Span<'a>, ldx: usize, cols: usize, q8: Span<'a>) -> Self {
+    fn new(x: Span<'a>, ldx: usize, cols: usize, copy: Span<'a>) -> Self {
         Self {
             x,
             ldx,
             cols,
-            q8,
-            quantized: std::cell::Cell::new(false),
+            copy,
+            copied: std::cell::Cell::new(Copied::Nothing),
         }
     }
 }

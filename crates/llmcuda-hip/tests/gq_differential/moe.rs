@@ -267,12 +267,25 @@ fn a_routed_mixture_on_the_wave_matrix_matches_the_reference() {
                 Span::of(&nchunks, &stream),
             )
             .unwrap();
+        // The activations in binary16 (the buffer is twice what they
+        // take), as the gate and up product leaves its own in `act`.
+        let dh = Hip::alloc_zeros::<f32>(&stream, tokens * hidden).unwrap();
+        kernels
+            .to_half(
+                &stream,
+                Span::of(&dx, &stream),
+                hidden,
+                hidden,
+                tokens,
+                Span::of(&dh, &stream),
+            )
+            .unwrap();
         kernels
             .experts_mma(
                 &stream,
                 Some(&mg),
                 &mu,
-                Span::of(&dx, &stream),
+                Span::of(&dh, &stream),
                 hidden,
                 k,
                 &grouped,

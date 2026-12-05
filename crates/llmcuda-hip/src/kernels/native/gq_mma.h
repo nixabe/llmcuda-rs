@@ -5,10 +5,14 @@
 // step's one column, and a pass of 512 columns reads each row 64 times. Here
 // each lane decodes eight consecutive values of one weight row to binary16
 // (the B operand of `wm_mma`, wmma.h) and one wave contracts them with 64
-// tokens' activations, read as fp32 and rounded to binary16 (the A operand),
-// into fp32. The activations are not quantized: these products agree with
-// a float GEMM over the dequantized weight to binary16 rounding of each
-// operand, where gq.h's agree with llama.cpp's int8 arithmetic.
+// tokens' activations in binary16 (the A operand), into fp32. The
+// activations are not quantized: these products agree with a float GEMM
+// over the dequantized weight to binary16 rounding of each operand, where
+// gq.h's agree with llama.cpp's int8 arithmetic.
+//
+// The activations are rounded to binary16 once a product's input, by
+// gq_to_half, and read here as stored: rounded where they were read, every
+// wave of every block of weight rows converted the same values again.
 //
 // `gq_deq8<T>(row, k, v)` writes the eight values `row[k..k + 8]` of a row
 // of type T (a ggml type id) as the CPU decoders do
@@ -237,7 +241,23 @@ __device__ __forceinline__ wm_v8h gq_weights8(const uint8_t* __restrict__ row, i
   return h;
 }
 
-// Eight fp32 activations as binary16.
+// `ncols` columns of `K` fp32 values, one every `ldx`, rounded to binary16
+// into `h`, a column every `K`. A thread eight values; `K` a multiple of 8.
+extern "C" __global__ void gq_to_half(const float* __restrict__ x, long long ldx, int K,
+                                      long long ncols, _Float16* __restrict__ h) {
+  typedef float f8 __attribute__((ext_vector_type(8)));
+  const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  const int per = K / 8;
+  const long long c = i / per;
+  if (c >= ncols) return;
+  const int k = (int)(i % per) * 8;
+  f8 f;
+  __builtin_memcpy(&f, x + c * ldx + k, 32);
+  const wm_v8h v = __builtin_convertvector(f, wm_v8h);
+  __builtin_memcpy(h + c * K + k, &v, 16);
+}
+
+// Eight fp32 activations as binary16: gq_to_half's rounding.
 __device__ __forceinline__ wm_v8h gq_act8(const float* __restrict__ x) {
   typedef float f8 __attribute__((ext_vector_type(8)));
   f8 f;
@@ -246,20 +266,27 @@ __device__ __forceinline__ wm_v8h gq_act8(const float* __restrict__ x) {
 }
 
 // dst[m][n] (+)= sum_k x[m][k] w[n][k] for M tokens and N rows of K.
+//
+// `x` is binary16, or with `f32x` the fp32 values themselves, rounded here
+// as gq_to_half rounds them: for a matrix of one block of rows, whose
+// input no wave would convert twice, and a pass to convert it first is a
+// pass more.
 template <int T>
 __device__ __forceinline__ void gq_mma_dense(const uint8_t* __restrict__ w, long long row_bytes,
-                                             const float* __restrict__ x, long long ldx,
+                                             const void* __restrict__ x, long long ldx,
                                              float* __restrict__ dst, long long ldd, int M,
-                                             int N, int K, int add) {
+                                             int N, int K, int add, int f32x) {
   constexpr int MT = 4, NT = 2;
   const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
   const int line = wm_line(lane), half_ = wm_half(lane);
   const int m0 = blockIdx.y * GQ_MMA_TOKENS;
   const int n0 = blockIdx.x * GQ_MMA_ROWS + wave * 16 * NT;
   if (n0 >= N) return;
-  const float* xr[MT];
+  const char* xr[MT];
   const uint8_t* wr[NT];
-  for (int i = 0; i < MT; ++i) xr[i] = x + (long long)min(m0 + i * 16 + line, M - 1) * ldx;
+  const int es = f32x ? 4 : 2;
+  for (int i = 0; i < MT; ++i)
+    xr[i] = static_cast<const char*>(x) + (long long)min(m0 + i * 16 + line, M - 1) * ldx * es;
   for (int j = 0; j < NT; ++j) wr[j] = w + (long long)min(n0 + j * 16 + line, N - 1) * row_bytes;
   wm_v8f acc[MT][NT];
   for (int i = 0; i < MT; ++i)
@@ -269,7 +296,9 @@ __device__ __forceinline__ void gq_mma_dense(const uint8_t* __restrict__ w, long
     const int k = k16 + half_ * 8;
     wm_v8h a[MT], b[NT];
     for (int j = 0; j < NT; ++j) b[j] = gq_weights8<T>(wr[j], k);
-    for (int i = 0; i < MT; ++i) a[i] = gq_act8(xr[i] + k);
+    for (int i = 0; i < MT; ++i)
+      a[i] = f32x ? gq_act8(reinterpret_cast<const float*>(xr[i] + k * 4))
+                  : wm_load_h8(xr[i] + k * 2);
     for (int i = 0; i < MT; ++i)
       for (int j = 0; j < NT; ++j) acc[i][j] = wm_mma(a[i], b[j], acc[i][j]);
   }
@@ -298,15 +327,19 @@ __device__ __forceinline__ void gq_mma_dense(const uint8_t* __restrict__ w, long
 // operands are live. With `GATE_UP` a wave holds 16 rows of each of the
 // two stacks and a block 64 rows; without, 32 rows and 128: eight
 // accumulators either way.
+//
+// `x` is binary16, as every activation here. With `GATE_UP` so is `dst`:
+// the activations are read by the down product alone, which would round
+// them to binary16 itself.
 template <int T, int GATE_UP>
 __device__ __forceinline__ void gq_mma_moe(const uint8_t* __restrict__ vx,
                                            const uint8_t* __restrict__ vx2, long long expert_bytes,
-                                           long long row_bytes, const float* __restrict__ x,
+                                           long long row_bytes, const _Float16* __restrict__ x,
                                            long long ldx, int per_token,
                                            const int* __restrict__ chunks,
                                            const int* __restrict__ nchunks,
                                            const int* __restrict__ sorted,
-                                           float* __restrict__ dst, int N, int K) {
+                                           void* __restrict__ vdst, int N, int K) {
   constexpr int MT = GQ_MMA_CHUNK / 16, NT = GATE_UP ? 1 : 2;
   const int c = blockIdx.y;
   if (c >= nchunks[0]) return;
@@ -316,7 +349,7 @@ __device__ __forceinline__ void gq_mma_moe(const uint8_t* __restrict__ vx,
   const int line = wm_line(lane), half_ = wm_half(lane);
   const int n0 = (blockIdx.x * 4 + wave) * 16 * NT;
   if (n0 >= N) return;
-  const float* xr[MT];
+  const _Float16* xr[MT];
   for (int i = 0; i < MT; ++i) {
     const int pair = sorted[first + min(i * 16 + line, n - 1)];
     xr[i] = x + (long long)(pair / per_token) * ldx;
@@ -342,7 +375,7 @@ __device__ __forceinline__ void gq_mma_moe(const uint8_t* __restrict__ vx,
 #pragma unroll
     for (int i = 0; i < MT; ++i) {
       if (i >= mt) break;
-      const wm_v8h a = gq_act8(xr[i] + k);
+      const wm_v8h a = wm_load_h8(xr[i] + k);
       for (int j = 0; j < NT; ++j) {
         acc[i][j] = wm_mma(a, b[j], acc[i][j]);
         if (GATE_UP) acc2[i][j] = wm_mma(a, b2[j], acc2[i][j]);
@@ -358,34 +391,42 @@ __device__ __forceinline__ void gq_mma_moe(const uint8_t* __restrict__ vx,
       for (int q = 0; q < 8; ++q) {
         const int at = i * 16 + half_ * 8 + q;
         if (at >= n) continue;
-        const int p = sorted[first + at];
-        dst[(long long)p * N + row] =
-            GATE_UP ? gq_silu(acc[i][j][q]) * acc2[i][j][q] : acc[i][j][q];
+        const long long o = (long long)sorted[first + at] * N + row;
+        if (GATE_UP) {
+          // Rounded from the fp32 product as stored: cast where it is
+          // computed, the compiler rounds some products another way, and
+          // the mixture is no longer the one the fp32 buffer gave.
+          volatile float act = gq_silu(acc[i][j][q]) * acc2[i][j][q];
+          static_cast<_Float16*>(vdst)[o] = (_Float16)act;
+        } else {
+          static_cast<float*>(vdst)[o] = acc[i][j][q];
+        }
       }
   }
 }
 
 #define GQ_MMA(T)                                                                               \
   extern "C" __global__ void gq_mma_dense_##T(                                                  \
-      const uint8_t* __restrict__ w, long long row_bytes, const float* __restrict__ x,          \
-      long long ldx, float* __restrict__ dst, long long ldd, int M, int N, int K, int add) {   \
-    gq_mma_dense<T>(w, row_bytes, x, ldx, dst, ldd, M, N, K, add);                              \
+      const uint8_t* __restrict__ w, long long row_bytes, const void* __restrict__ x,           \
+      long long ldx, float* __restrict__ dst, long long ldd, int M, int N, int K, int add,     \
+      int f32x) {                                                                               \
+    gq_mma_dense<T>(w, row_bytes, x, ldx, dst, ldd, M, N, K, add, f32x);                        \
   }
 
 #define GQ_MMA_MOE(T)                                                                           \
   extern "C" __global__ void gq_mma_gate_up_##T(                                                \
       const uint8_t* __restrict__ vx, const uint8_t* __restrict__ vx2, long long expert_bytes,  \
-      long long row_bytes, const float* __restrict__ x, long long ldx, int per_token,           \
+      long long row_bytes, const _Float16* __restrict__ x, long long ldx, int per_token,           \
       const int* __restrict__ chunks, const int* __restrict__ nchunks,                          \
-      const int* __restrict__ sorted, float* __restrict__ dst, int N, int K) {                  \
+      const int* __restrict__ sorted, void* __restrict__ dst, int N, int K) {                  \
     gq_mma_moe<T, 1>(vx, vx2, expert_bytes, row_bytes, x, ldx, per_token, chunks, nchunks,      \
                      sorted, dst, N, K);                                                        \
   }                                                                                             \
   extern "C" __global__ void gq_mma_down_##T(                                                   \
       const uint8_t* __restrict__ vx, const uint8_t* __restrict__ vx2, long long expert_bytes,  \
-      long long row_bytes, const float* __restrict__ x, long long ldx, int per_token,           \
+      long long row_bytes, const _Float16* __restrict__ x, long long ldx, int per_token,           \
       const int* __restrict__ chunks, const int* __restrict__ nchunks,                          \
-      const int* __restrict__ sorted, float* __restrict__ dst, int N, int K) {                  \
+      const int* __restrict__ sorted, void* __restrict__ dst, int N, int K) {                  \
     gq_mma_moe<T, 0>(vx, vx2, expert_bytes, row_bytes, x, ldx, per_token, chunks, nchunks,      \
                      sorted, dst, N, K);                                                        \
   }

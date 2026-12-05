@@ -4,12 +4,12 @@
 use cudarc::driver::CudaSlice;
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
-use llmcuda_cuda::kernels::gq::{Injection, Span};
+use llmcuda_cuda::kernels::gq::{Activations, Injection, MMA_ROWS, Span};
 use llmcuda_cuda::kernels::qwen4::Streams;
 use llmcuda_model::weights::Role;
 
 use super::{
-    DOWN_PASSES, Input, MMA_MIN_COLUMNS, MMA_MIN_ROWS, Mat, Mixer, MixerWeights, NO_LAYER,
+    Copied, DOWN_PASSES, Input, MMA_MIN_COLUMNS, MMA_MIN_ROWS, Mat, Mixer, MixerWeights, NO_LAYER,
     Qwen4Error, Qwen4Model, Qwen4State, Run, Scratch, err,
 };
 
@@ -56,7 +56,7 @@ impl Run<'_> {
     }
 
     /// `dst[c] = w x[c]`, by the product the shape calls for: the wave
-    /// matrix multiply over the fp32 activations for a pass of
+    /// matrix multiply over the input's binary16 copy for a pass of
     /// [`MMA_MIN_COLUMNS`] or more against a matrix of at least
     /// [`MMA_MIN_ROWS`] rows, the float matrix-vector product for a float
     /// weight, and otherwise the integer vector dots over the input's q8_1
@@ -83,24 +83,46 @@ impl Run<'_> {
             )
             .map_err(err)
         } else if !self.reads_q8(w, ncols) {
-            gq.matmul_mma(
-                self.stream,
-                &m,
-                input.x,
-                input.ldx,
-                ncols,
-                dst,
-                w.rows,
-                false,
-            )
-            .map_err(err)
-        } else {
-            if !input.quantized.get() {
-                gq.quantize(self.stream, input.x, input.ldx, input.cols, ncols, input.q8)
-                    .map_err(err)?;
-                input.quantized.set(true);
+            if w.rows <= MMA_ROWS && input.copied.get() != Copied::Half {
+                // One block of rows reads the input once: nothing to save
+                // by rounding it in a pass of its own.
+                let x = Activations::F32 {
+                    x: input.x,
+                    stride: input.ldx,
+                };
+                return gq
+                    .matmul_mma(self.stream, &m, x, ncols, dst, w.rows, false)
+                    .map_err(err);
             }
-            gq.matmul_q8(self.stream, &m, input.q8, ncols, dst, w.rows, false)
+            if input.copied.get() != Copied::Half {
+                gq.to_half(
+                    self.stream,
+                    input.x,
+                    input.ldx,
+                    input.cols,
+                    ncols,
+                    input.copy,
+                )
+                .map_err(err)?;
+                input.copied.set(Copied::Half);
+            }
+            let x = Activations::Half(input.copy);
+            gq.matmul_mma(self.stream, &m, x, ncols, dst, w.rows, false)
+                .map_err(err)
+        } else {
+            if input.copied.get() != Copied::Q8 {
+                gq.quantize(
+                    self.stream,
+                    input.x,
+                    input.ldx,
+                    input.cols,
+                    ncols,
+                    input.copy,
+                )
+                .map_err(err)?;
+                input.copied.set(Copied::Q8);
+            }
+            gq.matmul_q8(self.stream, &m, input.copy, ncols, dst, w.rows, false)
                 .map_err(err)
         }
     }
@@ -394,7 +416,9 @@ impl Run<'_> {
         )
         .map_err(err)?;
         let input = Input::new(normalized, wide, wide, qa);
-        input.quantized.set(down_q8);
+        if down_q8 {
+            input.copied.set(Copied::Q8);
+        }
         // The bottleneck and, for a layer's mixer, the injection weights
         // after it in each row: one product and one activation over both.
         self.product(&w.down, &input, t, bottleneck)?;
@@ -421,7 +445,9 @@ impl Run<'_> {
             w.up.cols,
             self.a(&self.s.qb),
         );
-        up.quantized.set(up_q8);
+        if up_q8 {
+            up.copied.set(Copied::Q8);
+        }
         self.product(&w.up, &up, t, self.a(&self.s.gate))?;
         self.k
             .q4

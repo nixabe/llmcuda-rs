@@ -401,8 +401,11 @@ impl GqKernels {
 
     /// [`Self::experts`] on the wave matrix multiply, over chunks sorted at
     /// width [`MMA_CHUNK`] (a chunk's pairs are contracted sixteen at a
-    /// time against one decoding of its rows): pair `p`'s activations are fp32 row
-    /// `p / per_token` of `x`, one every `ldx` floats.
+    /// time against one decoding of its rows): pair `p`'s activations are
+    /// binary16 row `p / per_token` of `x`, one every `ldx` values
+    /// ([`Self::to_half`]'s). With `gate`, `dst` is binary16 too: the
+    /// activations the down product reads, which is this product without
+    /// `gate`, writing fp32.
     #[allow(clippy::too_many_arguments)]
     pub fn experts_mma(
         &self,
@@ -436,8 +439,18 @@ impl GqKernels {
         }
         let (first, second, expert_bytes) = chunks.stacks(gate, up)?;
         let rows_read = chunks.pairs.div_ceil(per_token);
-        let x = x.floats("experts: the activations", strided(rows_read, ldx, up.cols))?;
-        let dst = dst.floats("experts: the output", chunks.pairs * up.rows)?;
+        let x = x.hold::<u16>(
+            "experts: the binary16 activations",
+            strided(rows_read, ldx, up.cols),
+        )?;
+        let dst = if gate.is_some() {
+            dst.hold::<u16>(
+                "experts: the binary16 activations out",
+                chunks.pairs * up.rows,
+            )?
+        } else {
+            dst.floats("experts: the output", chunks.pairs * up.rows)?
+        };
         let (eb, rb, ldx, pt, n, k) = (
             expert_bytes as i64,
             up.row_bytes() as i64,

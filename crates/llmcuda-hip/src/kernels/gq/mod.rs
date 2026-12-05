@@ -43,6 +43,7 @@ mod mixer;
 mod moe;
 
 pub use attention::SparseRows;
+pub use dense::Activations;
 pub use index::INDEX_LISTED_ROWS;
 pub use mixer::Injection;
 pub use moe::Chunks;
@@ -62,7 +63,7 @@ pub const fn q8_cache_row_bytes(kv_heads: usize, head_dim: usize) -> usize {
     kv_heads * head_dim + kv_heads * head_dim / 16
 }
 /// Weight rows a block of the wave-matrix products.
-const MMA_ROWS: usize = 128;
+pub const MMA_ROWS: usize = 128;
 /// Tokens a block of the dense wave-matrix product.
 const MMA_TOKENS: usize = 64;
 
@@ -402,6 +403,7 @@ pub struct GqKernels {
     gdn_gates: CudaFunction,
     gdn_norm_gate: CudaFunction,
     swiglu: CudaFunction,
+    to_half: CudaFunction,
     index_query: CudaFunction,
     index_pool: CudaFunction,
     index_score: CudaFunction,
@@ -510,6 +512,7 @@ impl GqKernels {
             gdn_gates: k("gq_gdn_gates")?,
             gdn_norm_gate: k("gq_gdn_norm_gate")?,
             swiglu: k("gq_swiglu")?,
+            to_half: k("gq_to_half")?,
             index_query: k("gq_index_query")?,
             index_pool: k("gq_index_pool")?,
             index_score: k("gq_index_score")?,

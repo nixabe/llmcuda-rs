@@ -7,7 +7,9 @@ use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::gq::{GqKernels, MMA_CHUNK, Q8_1_BLOCK, Q8_1_BYTES};
 
-use super::{DOWN_PASSES, INDEX_SCORE_ROWS, MAX_GROUP, Qwen4Error, Qwen4Model, Scratch, err};
+use super::{
+    Copied, DOWN_PASSES, INDEX_SCORE_ROWS, MAX_GROUP, Qwen4Error, Qwen4Model, Scratch, err,
+};
 
 impl Scratch {
     pub(super) fn new(
@@ -55,7 +57,9 @@ impl Scratch {
         } else {
             widest
         };
-        let q8 = (w * quantized).div_ceil(Q8_1_BLOCK) * Q8_1_BYTES;
+        // In q8_1, or in binary16 for the wave-matrix products: two bytes a
+        // value, the larger.
+        let q8 = ((w * quantized).div_ceil(Q8_1_BLOCK) * Q8_1_BYTES).max(2 * w * quantized);
         let f = |len: usize| Cuda::alloc_zeros::<f32>(stream, len.max(1)).map_err(err);
         let i = |len: usize| Cuda::alloc_zeros::<i32>(stream, len.max(1)).map_err(err);
         let u8s = |len: usize| Cuda::alloc_zeros::<u8>(stream, len.max(1)).map_err(err);
@@ -71,7 +75,7 @@ impl Scratch {
             group: 1,
             group_mixed: f(0)?,
             sort_work: i(GqKernels::sort_work_len(pairs, e))?,
-            mixed_q8: false,
+            mixed_copy: Copied::Nothing,
             mtp_h: f(if model.has_mtp() { w * wide } else { 0 })?,
             mtp_cols: f(if model.has_mtp() { 2 * w * wide } else { 0 })?,
             embedding: f(w * n)?,
@@ -159,7 +163,9 @@ impl Scratch {
         self.sorted = i(1)?;
         self.sorted = i(pairs)?;
         self.act = f(1)?;
-        self.act = f(pairs * inter)?;
+        // binary16, as the wave-matrix products leave and read them, and a
+        // group runs on no other (`ffn.rs`).
+        self.act = f((pairs * inter).div_ceil(2))?;
         self.expert_out = f(1)?;
         self.expert_out = f(passes.min(DOWN_PASSES) * w * k * n)?;
         self.sh_gate = f(1)?;
@@ -167,7 +173,7 @@ impl Scratch {
         self.sh_logit = f(1)?;
         self.sh_logit = f(passes * w)?;
         self.group_mixed = f(1)?;
-        self.group_mixed = f(passes * w * n)?;
+        self.group_mixed = f((passes * w * n).div_ceil(2))?;
         self.sort_work = i(1)?;
         self.sort_work = i(GqKernels::sort_work_len(pairs, e))?;
         let chunks =

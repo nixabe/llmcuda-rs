@@ -11,6 +11,17 @@ use super::{
 };
 use crate::dev::{Cuda, CudaStream};
 
+/// The activations a wave-matrix product reads.
+#[derive(Clone, Copy, Debug)]
+pub enum Activations<'a> {
+    /// binary16, a column every `cols` values: [`GqKernels::to_half`]'s.
+    Half(Span<'a>),
+    /// fp32, a column every `stride` floats, rounded to binary16 as they
+    /// are read. For a matrix of no more than [`MMA_ROWS`] rows, which no
+    /// wave reads twice.
+    F32 { x: Span<'a>, stride: usize },
+}
+
 impl GqKernels {
     /// q8_1 blocks a column of `k` values takes.
     pub fn q8_blocks(k: usize) -> usize {
@@ -232,18 +243,49 @@ impl GqKernels {
             .is_some_and(|code| self.mma_dense.contains_key(&code))
     }
 
+    /// `ncols` columns of `k` fp32 values, one every `ldx` floats from `x`,
+    /// rounded to binary16 into `h`, a column every `k` values: what the
+    /// wave-matrix products read, made once for all of an input's products.
+    pub fn to_half(
+        &self,
+        stream: &Arc<CudaStream>,
+        x: Span<'_>,
+        ldx: usize,
+        k: usize,
+        ncols: usize,
+        h: Span<'_>,
+    ) -> Result<(), GqError> {
+        if !k.is_multiple_of(8) {
+            return Err(GqError::Shape(format!(
+                "to_half: {k} values is not a whole number of eights"
+            )));
+        }
+        if ncols == 0 || k == 0 {
+            return Ok(());
+        }
+        let x = x.floats("to_half: the activations", strided(ncols, ldx, k))?;
+        let h = h.hold::<u16>("to_half: the binary16 activations", ncols * k)?;
+        let (ldx64, k32, nc) = (ldx as i64, k as i32, ncols as i64);
+        let mut l = Cuda::launch(stream, &self.to_half);
+        l.arg(&x).arg(&ldx64).arg(&k32).arg(&nc).arg(&h);
+        // SAFETY: five arguments in the kernel's order. A thread reads
+        // eight floats of a column below `ncols` and writes their eight
+        // halves, within the extents checked above.
+        unsafe { l.launch(grid((ncols * k / 8).div_ceil(256), 1, 1, 256, 0)) }?;
+        Ok(())
+    }
+
     /// `dst[c][r] (+)= sum_k x[c][k] w[r][k]` on the wave matrix multiply:
-    /// `ncols` columns of fp32 activations, one every `ldx` floats, rounded
-    /// to binary16 with each weight; `dst` a column every `dst_stride`.
-    /// For passes of more than a few columns ([`Self::matmul_q8`] for the
-    /// rest).
+    /// `ncols` columns of activations, in binary16 or as the fp32 they are
+    /// rounded from ([`Activations`]: the same product either way); `dst` a
+    /// column every `dst_stride`. For passes of more than a few columns
+    /// ([`Self::matmul_q8`] for the rest).
     #[allow(clippy::too_many_arguments)]
     pub fn matmul_mma(
         &self,
         stream: &Arc<CudaStream>,
         w: &Matrix<'_>,
-        x: Span<'_>,
-        ldx: usize,
+        x: Activations<'_>,
         ncols: usize,
         dst: Span<'_>,
         dst_stride: usize,
@@ -267,7 +309,18 @@ impl GqKernels {
             return Ok(());
         }
         let at = w.whole()?;
-        let x = x.floats("a product's activations", strided(ncols, ldx, w.cols))?;
+        let (x, ldx, f32x) = match x {
+            Activations::Half(x) => (
+                x.hold::<u16>("a product's binary16 activations", ncols * w.cols)?,
+                w.cols,
+                0i32,
+            ),
+            Activations::F32 { x, stride } => (
+                x.floats("a product's activations", strided(ncols, stride, w.cols))?,
+                stride,
+                1,
+            ),
+        };
         let dst = dst.floats("a product's output", strided(ncols, dst_stride, w.rows))?;
         let (rb, ldx, ldd, m, n, k, add) = (
             w.row_bytes() as i64,
@@ -288,8 +341,9 @@ impl GqKernels {
             .arg(&m)
             .arg(&n)
             .arg(&k)
-            .arg(&add);
-        // SAFETY: ten arguments in the kernel's order; four waves a block,
+            .arg(&add)
+            .arg(&f32x);
+        // SAFETY: eleven arguments in the kernel's order; four waves a block,
         // over the rows below `n` and the columns below `m`: the extents
         // checked above.
         unsafe {

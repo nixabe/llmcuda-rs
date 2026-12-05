@@ -212,12 +212,40 @@ fn wave_matrix_products_match_the_reference_in_every_format() {
             let ldd = rows + 3;
             let prior: Vec<f32> = (0..ncols * ldd).map(|_| rng.uniform()).collect();
             let dout = Hip::upload(&stream, &prior).expect("upload");
+            // The activations in binary16, a column every `cols` (the
+            // buffer is twice what they take).
+            let dh = Hip::alloc_zeros::<f32>(&stream, ncols * cols).expect("room");
+            kernels
+                .to_half(
+                    &stream,
+                    Span::of(&dx, &stream),
+                    cols,
+                    cols,
+                    ncols,
+                    Span::of(&dh, &stream),
+                )
+                .expect("conversion");
+            // From the fp32 activations themselves, the same floats.
+            let dfloat = Hip::upload(&stream, &prior).expect("upload");
             kernels
                 .matmul_mma(
                     &stream,
                     &m,
-                    Span::of(&dx, &stream),
-                    cols,
+                    Activations::F32 {
+                        x: Span::of(&dx, &stream),
+                        stride: cols,
+                    },
+                    ncols,
+                    Span::of(&dfloat, &stream),
+                    ldd,
+                    true,
+                )
+                .expect("product");
+            kernels
+                .matmul_mma(
+                    &stream,
+                    &m,
+                    Activations::Half(Span::of(&dh, &stream)),
                     ncols,
                     Span::of(&dout, &stream),
                     ldd,
@@ -225,6 +253,13 @@ fn wave_matrix_products_match_the_reference_in_every_format() {
                 )
                 .expect("product");
             let got = Hip::download(&stream, &dout).expect("download");
+            let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(
+                bits(&got),
+                bits(&Hip::download(&stream, &dfloat).expect("download")),
+                "{} x {ncols}: binary16 activations against fp32 ones",
+                ty.name()
+            );
             let product = reference(&w, &x, rows, cols, ncols);
             let mut want = prior.clone();
             for c in 0..ncols {

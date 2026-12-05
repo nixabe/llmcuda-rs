@@ -23,7 +23,7 @@ use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::gq::{Chunks, GqKernels, MMA_CHUNK, Matrix, Span};
 
 use super::{
-    Input, MMA_MIN_EXPERT_POSITIONS, Mat, MoeWeights, Qwen4Error, Run, STAGE_ALIGN,
+    Copied, Input, MMA_MIN_EXPERT_POSITIONS, Mat, MoeWeights, Qwen4Error, Run, STAGE_ALIGN,
     STAGE_MIN_POSITIONS, err,
 };
 
@@ -117,8 +117,8 @@ impl Run<'_> {
     /// The routing of pass `at` of a group (0 for a pass alone): the
     /// shared expert's gate and up, the router and the top-k, `mixed` into
     /// this pass's share of `sh_gate`, `sh_logit`, `ids` and `weights`.
-    /// A group's later steps read every pass's `mixed`, so a pass of a
-    /// group leaves a copy of its own in `group_mixed`.
+    /// A group's expert products read every pass's `mixed`, so a pass of a
+    /// group leaves its own in `group_mixed`, in the binary16 they read.
     pub(super) fn ffn_route(&mut self, w: &MoeWeights, at: usize) -> Result<(), Qwen4Error> {
         let (t, m) = (self.t, self.m);
         let n = m.streams.hidden;
@@ -142,18 +142,11 @@ impl Run<'_> {
             .map_err(err)?;
         gq.route(s, self.a(&self.s.logits), t, e, k, ids, weights)
             .map_err(err)?;
-        let quantized = input.quantized.get();
-        self.s.mixed_q8 = quantized;
+        let copied = input.copied.get();
+        self.s.mixed_copy = copied;
         if self.group > 1 {
-            Cuda::copy(
-                s,
-                &self.s.mixed,
-                0,
-                &mut self.s.group_mixed,
-                at * t * n,
-                t * n,
-            )
-            .map_err(err)?;
+            let place = self.a(&self.s.group_mixed).skip::<u16>(at * t * n);
+            gq.to_half(s, input.x, n, n, t, place).map_err(err)?;
         }
         self.mark("moe dense")
     }
@@ -218,22 +211,32 @@ impl Run<'_> {
         let staging = m.staging.as_ref().filter(|_| self.stages(w));
         let staging = staging.map(|buffer| buffer.borrow());
         let [gate, up] = placed(staging.as_deref(), [&w.gate, &w.up], s);
-        let x = if self.group > 1 {
-            self.a(&self.s.group_mixed)
-        } else {
-            self.a(&self.s.mixed)
-        };
+        let (mixed, copy) = (self.a(&self.s.mixed), self.a(&self.s.qa));
         if mma {
+            // binary16 in and out: the group's, or this pass's own copy.
+            let x = if self.group > 1 {
+                self.a(&self.s.group_mixed)
+            } else {
+                if self.s.mixed_copy != Copied::Half {
+                    gq.to_half(s, mixed, n, n, t, copy).map_err(err)?;
+                }
+                copy
+            };
             gq.experts_mma(s, Some(&gate), &up, x, n, k, &chunks, self.a(&self.s.act))
                 .map_err(err)?;
+        } else if passes > 1 {
+            return Err(err(
+                "a group's routed experts run on the wave matrix multiply, which does not \
+                 decode this model's expert stacks",
+            ));
         } else {
-            let q8 = self.a(&self.s.qa);
-            if !self.s.mixed_q8 {
-                gq.quantize(s, x, n, n, t, q8).map_err(err)?;
+            if self.s.mixed_copy != Copied::Q8 {
+                gq.quantize(s, mixed, n, n, t, copy).map_err(err)?;
             }
-            gq.experts(s, Some(&gate), &up, q8, k, &chunks, self.a(&self.s.act))
+            gq.experts(s, Some(&gate), &up, copy, k, &chunks, self.a(&self.s.act))
                 .map_err(err)?;
         }
+        self.s.mixed_copy = Copied::Nothing;
         self.mark("moe experts")
     }
 
@@ -275,12 +278,14 @@ impl Run<'_> {
         let staging = m.staging.as_ref().filter(|_| self.stages(w));
         let staging = staging.map(|buffer| buffer.borrow());
         let [down] = placed(staging.as_deref(), [&w.down], s);
-        let act = self.a(&self.s.act).skip::<f32>(first * t * k * inter);
         let out = self.a(&self.s.expert_out);
         if mma {
+            // The gate and up products left binary16.
+            let act = self.a(&self.s.act).skip::<u16>(first * t * k * inter);
             gq.experts_mma(s, None, &down, act, inter, 1, &chunks, out)
                 .map_err(err)?;
         } else {
+            let act = self.a(&self.s.act);
             let qb = self.a(&self.s.qb);
             gq.quantize(s, act, inter, inter, pairs, qb).map_err(err)?;
             gq.experts(s, None, &down, qb, 1, &chunks, out)

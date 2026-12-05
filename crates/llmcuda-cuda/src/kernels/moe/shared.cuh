@@ -5,12 +5,11 @@
 // No routing, no sorting, no indirection, no routing weight: one expert
 // applied to every token unconditionally.
 //
-// It is tiled over tokens for the same reason the routed path is, and the
-// payoff is larger: the shared expert's stack is *one* expert, so before
-// tiling a 512-token step re-read the same 2.7 MiB 512 times. grid:
+// Tiled over tokens as the routed path is, with a larger payoff: untiled, a
+// 512-token step re-reads the same 2.7 MiB stack 512 times. grid:
 // (ceil(intermediate / MOE_ROWS), ceil(max_tokens / MOE_TM)) — both from the
-// geometry, neither from the live token count, which is still the device
-// scalar the staging gates on.
+// geometry; the live token count stays the device scalar the staging gates
+// on.
 }  // extern "C" -- a template cannot have C linkage
 
 template<int GQ, int UQ>

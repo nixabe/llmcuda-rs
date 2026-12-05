@@ -8,21 +8,19 @@
 // ## Why decode needs its own shape
 //
 // `attn_flash_causal_t1` launches `(n_query, q_heads)`, and decode is
-// `n_query == 1`. That is **sixteen blocks on a 72-SM card**: 78% of the
-// machine is idle before the eightfold K/V redundancy is even counted. Nothing
-// about the query tile can fix that, because there is only one query row to
-// tile. The parallelism has to come from the key axis instead.
+// `n_query == 1`: sixteen blocks on a 72-SM card, 78% of the machine idle
+// before the eightfold K/V redundancy is counted. With one query row the
+// parallelism has to come from the key axis.
 //
-// So each block takes a contiguous slice of the key range and runs the same
-// online softmax over just that slice, emitting a partial `(m, l, acc)`. A
-// second pass merges the slices. The merge is exact in exact arithmetic:
-// writing `gm` for `max_s m_s`,
+// Each block takes a contiguous slice of the key range and runs the same
+// online softmax over it, emitting a partial `(m, l, acc)`. A second pass
+// merges the slices, exactly in exact arithmetic: writing `gm` for
+// `max_s m_s`,
 //
 //     sum_s exp(m_s - gm) * acc_s = sum_s sum_{j in s} exp(s_j - gm) * v_j
 //     sum_s exp(m_s - gm) * l_s   = sum_s sum_{j in s} exp(s_j - gm)
 //
-// which are the numerator and denominator a single pass would have built, and
-// `gm` is the global maximum because the maximum of the slice maxima is it.
+// which are the numerator and denominator a single pass would have built.
 //
 // ## Rule 5
 //
@@ -44,69 +42,64 @@
 // ## Why the kernel below it was not enough
 //
 // `attn_flash_decode_split` gives a warp one query head, so a warp needs every
-// dimension of every key and the tile has to be staged in shared for the eight
-// warps of a KV group to share. Measured at a 131,072-key window it moved
-// 184.8 GB/s -- 27.5% of this card -- and the reason is arithmetic rather than
-// mystery:
+// dimension of every key and the tile is staged in shared for the eight warps
+// of a KV group. Measured at a 131,072-key window it moved 184.8 GB/s -- 27.5%
+// of this card:
 //
 //   shared per block-tile = 8 warps * 2 * DEC_KT * head_dim * 4 B = 128 KiB
 //   DRAM   per block-tile =           2 * DEC_KT * head_dim * 2 B =   8 KiB
 //
 // At 128 B/cycle the shared traffic is ~1,152 cycles against ~1,224 for the
-// DRAM it is meant to be hiding behind. The staging *is* the bottleneck. Two
-// cheaper explanations were measured and rejected first: a split count of 144,
-// 288, 432 and 576 gives 1.453, 1.453, 1.466, 1.477 ms, so it is not block
-// parallelism; and the tile already keeps ~24 KiB in flight per SM against the
-// ~4 KiB Little's law asks for, so it is not memory-level parallelism.
+// DRAM it is meant to hide behind: the staging is the bottleneck. Measured and
+// rejected first: split counts of 144, 288, 432 and 576 give 1.453, 1.453,
+// 1.466, 1.477 ms, so it is not block parallelism; and the tile already keeps
+// ~24 KiB in flight per SM against the ~4 KiB Little's law asks for, so it is
+// not memory-level parallelism.
 //
-// That splits sweep varies the resident warps 3.5x at *fixed* total work and
-// moves the time 1.7%, which
-// rules out a latency bound as surely as it rules out a parallelism one: more
-// warps would hide more latency. Invariance to parallelism at fixed work is
-// the signature of a saturated per-SM resource, and the sector amplification
-// documented at the `wpl == 4` branch below is one.
+// That sweep varies the resident warps 3.5x at *fixed* total work and moves
+// the time 1.7%, which also rules out a latency bound: more warps would hide
+// more latency. Invariance to parallelism at fixed work is the signature of a
+// saturated per-SM resource, and the sector amplification at the `wpl == 4`
+// branch below is one.
 //
 // ## The shape
 //
 // A lane holds `head_dim/32` **consecutive** dimensions, so the 32 lanes of one
-// warp cover a whole key and can load it as one coalesced run straight from
-// global -- though only if the load is written as a single wide access; see
-// the `wpl == 4` branch below.
-// The warp then owns *every* query head of its KV head, reusing that key
-// `gqa` times out of registers. K and V are read exactly once each, by exactly
-// one warp, and shared memory disappears along with every barrier.
+// warp cover a whole key and load it as one coalesced run straight from
+// global -- only if written as a single wide access; see the `wpl == 4` branch.
+// The warp owns *every* query head of its KV head, reusing that key `gqa`
+// times out of registers. K and V are read exactly once each, by exactly one
+// warp; there is no shared memory and no barrier.
 //
-// The partition is the point. "One lane per dimension" would also reuse the
-// key, but then each of the `gqa * DEC_KT` dot products reduces across 32 lanes
-// separately -- eight times the shuffles. Holding `head_dim/32` dims per lane
-// makes the inner sum sequential and free, and leaves the shuffle count per
-// warp exactly what the staged kernel already paid.
+// "One lane per dimension" would also reuse the key, but each of the
+// `gqa * DEC_KT` dot products would then reduce across 32 lanes separately --
+// eight times the shuffles. `head_dim/32` dims per lane makes the inner sum
+// sequential and leaves the shuffle count per warp what the staged kernel paid.
 //
 // ## Rescaling is rare, not per key
 //
 // The online softmax rescales when the running maximum moves, which after the
 // first few keys is O(log n) of them. Guarding the rescale on `nm != m` costs a
 // warp-uniform branch -- the score is identical in every lane after the
-// reduction -- and removes both an `expf` and a `head_dim/32`-wide multiply
-// from the common path. Without that guard this shape would pay two `expf` per
-// key per head where the staged kernel pays one per *tile*.
+// reduction -- and removes an `expf` and a `head_dim/32`-wide multiply from
+// the common path. Unguarded, this shape would pay two `expf` per key per head
+// where the staged kernel pays one per *tile*.
 //
-// A warp is simply a finer split, so `attn_flash_decode_combine` merges these
-// with the identity it already implements and needs no change.
+// A warp is a finer split, so `attn_flash_decode_combine` merges these
+// unchanged.
 #define DEC_MAXG 8
 // Keys whose loads are issued before any of them is consumed.
 #define DEC_KB 1
 
 // `half2` accumulation for `P V` was tried and measured slower -- 1.334 vs
-// 1.198 ms at a 131,072-key window, +11.3%, despite compiling to *fewer*
-// registers (155 vs 195) and *fewer* static instructions (1,424 vs 1,536).
-// `fma.rn.f16x2`/`mul.f16x2` replace the eight-wide fp32 FMA with a four-wide
-// f16x2 one straight against the `uint4` load's packed word, no `h2f2` unpack
-// needed. That accounting made it look free; the measurement says the
+// 1.198 ms at a 131,072-key window, +11.3%, despite *fewer* registers (155 vs
+// 195) and *fewer* static instructions (1,424 vs 1,536). `fma.rn.f16x2`/
+// `mul.f16x2` replace the eight-wide fp32 FMA with a four-wide f16x2 one
+// straight against the `uint4` load's packed word, with no `h2f2` unpack; the
 // packing (`F2F`+`PRMT` per head per key, to broadcast the scalar softmax
-// weight into a `half2`) costs more than the FMAs it removes, and where that
-// cost lands is still open -- `ncu` cannot run on this host. See
-// docs/BENCHMARKS.md for the SASS breakdown. Not applied.
+// weight into a `half2`) costs more than the FMAs it removes. Where that cost
+// lands is open -- `ncu` cannot run on this host. See docs/BENCHMARKS.md for
+// the SASS breakdown. Not applied.
 __global__ void attn_flash_decode_warp(
     const float* __restrict__ q,
     const unsigned short* __restrict__ k,
@@ -154,11 +147,10 @@ __global__ void attn_flash_decode_warp(
     }
 
     // Keys are taken `DEC_KB` at a time with every load issued before any of
-    // the arithmetic. The loop bound is a runtime value, so ptxas cannot
-    // unroll it and the next key's loads would otherwise wait on this key's
-    // registers -- one key in flight per warp, which is the same
-    // memory-parallelism bound that held the prefill staging to a third of
-    // peak. A batch of `DEC_KB` puts `8 * DEC_KB` requests in flight instead.
+    // the arithmetic. The loop bound is a runtime value, so ptxas cannot unroll
+    // it and the next key's loads would otherwise wait on this key's registers
+    // -- one key in flight per warp. A batch puts `8 * DEC_KB` requests in
+    // flight.
     for (long long j0 = begin; j0 < end; j0 += DEC_KB) {
         unsigned kw[DEC_KB][ATTN_MAXD / 2], vw[DEC_KB][ATTN_MAXD / 2];
         #pragma unroll
@@ -169,28 +161,23 @@ __global__ void attn_flash_decode_warp(
             const unsigned* kp = (const unsigned*)(k + at);
             const unsigned* vp = (const unsigned*)(v + at);
             // A lane owns `wpl` consecutive words, so `kp[wpl * lane + p]` is a
-            // stride-`wpl` access across the warp -- not the single `uint4` the
-            // partition above describes. At head_dim 256 that is a 16-byte
-            // stride: each of the four loads touches all sixteen 32-byte
-            // sectors of the 512-byte key and takes four bytes from each, and
-            // the four loads then request the same sixteen sectors again. Four
-            // times the sector traffic for the same bytes, which caps the
-            // kernel near a quarter of peak -- 27.5% was measured.
+            // stride-`wpl` access across the warp. At head_dim 256 that is a
+            // 16-byte stride: each of the four loads touches all sixteen
+            // 32-byte sectors of the 512-byte key for four bytes each -- four
+            // times the sector traffic, which caps the kernel near a quarter of
+            // peak (27.5% measured).
             //
-            // ptxas cannot rescue it: `wpl` comes from the runtime `head_dim`
-            // argument, so neither `wpl == 4` nor 16-byte alignment is provable
-            // at compile time, and the per-element `p < wpl` predicate blocks
-            // vectorisation on its own. `cuobjdump -sass` confirmed the kernel
-            // emitted no `LDG.E.128` at all while `attn_flash_causal_mma` in
-            // this same file emits two, so the compiler vectorises here when
-            // the pattern permits and this pattern did not permit it.
+            // ptxas cannot fix it: `wpl` comes from the runtime `head_dim`, so
+            // neither `wpl == 4` nor 16-byte alignment is provable at compile
+            // time, and the `p < wpl` predicate blocks vectorisation on its own
+            // (`cuobjdump -sass` showed no `LDG.E.128` here, while
+            // `attn_flash_causal_mma` emits two).
             //
             // Naming the width restores it. `at` is a multiple of `head_dim`,
             // so at head_dim 256 the address is 512-byte aligned and a `uint4`
-            // load is legal; lane `l` takes bytes `[16l, 16l+16)`, which is the
-            // same eight binary16 dimensions `[8l, 8l+8)` it read before as
-            // four strided words. Identical data, one instruction, and the warp
-            // now covers 512 contiguous bytes with every sector fully consumed.
+            // load is legal; lane `l` takes bytes `[16l, 16l+16)`, the same
+            // eight binary16 dimensions `[8l, 8l+8)`. The warp covers 512
+            // contiguous bytes with every sector fully consumed.
             if (wpl == 4) {
                 const uint4* kp4 = (const uint4*)kp;
                 const uint4* vp4 = (const uint4*)vp;
@@ -325,21 +312,19 @@ __global__ void attn_flash_decode_split(
     for (long long j0 = begin; j0 < end; j0 += DEC_KT) {
         int n_this = (int)((end - j0) < (long long)DEC_KT ? (end - j0) : (long long)DEC_KT);
         __syncthreads();
-        // Every load for the tile is issued before any of it is stored.
+        // Every load for the tile is issued before any of it is stored. Writing
+        // straight into shared makes each store depend on the load above it,
+        // leaving about one outstanding request per thread: the full DRAM
+        // latency is waited out DEC_KT times per trip instead of once. Landing
+        // the tile in registers first leaves `2 * DEC_KT` requests in flight,
+        // turning the loop from latency-bound into bandwidth-bound. Costs
+        // `2 * DEC_KT` registers, available because one query row makes `qr`
+        // and `acc` a quarter of what the prefill kernel carries.
         //
-        // Writing straight into shared makes each store depend on the load
-        // just above it, which leaves the tile with about one outstanding
-        // request per thread at a time; the kernel then waits out the full
-        // DRAM latency DEC_KT times per trip instead of once. Landing the
-        // whole tile in registers first leaves `2 * DEC_KT` requests in
-        // flight, which is what turns this loop from latency-bound into
-        // bandwidth-bound. Costs `2 * DEC_KT` registers, which this kernel
-        // has because one query row makes `qr` and `acc` a quarter of what
-        // the prefill kernel carries.
         // Two dimensions per thread, because they are one 32-bit word in a
-        // binary16 cache. Loading them singly would halve the bytes and keep
-        // the load count, which measured as a net loss on decode even while it
-        // won on prefill.
+        // binary16 cache. Loading them singly halves the bytes and keeps the
+        // load count, which measured a net loss on decode even while it won on
+        // prefill.
         int hd2 = head_dim >> 1;
         for (int d2 = tid; d2 < hd2; d2 += nthr) {
             unsigned kreg[DEC_KT];

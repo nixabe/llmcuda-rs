@@ -15,26 +15,22 @@ extern "C" {
 //
 // ## Why one block per dispatch block and not one per slot
 //
-// Giving every (row, slot) pair its own block makes the tokens sharing an
-// expert each re-read that expert's whole weight stack: at a 512-token step
-// that is 16x the traffic a tiled form needs, and it measured 6.5 GB/s
-// against a 672 GB/s card. Here a block owns a whole
-// `block_size` run — which by construction belongs to *one* expert — stages
-// those slots' activations in shared memory, and multiplies each dequantized
-// weight into all MOE_TM accumulators before dropping it. The stack is then
-// read once per dispatch block instead of once per token, and the dequant
-// work falls by the same factor.
+// A block per (row, slot) pair makes each token sharing an expert re-read
+// that expert's whole weight stack: 16x the traffic at a 512-token step, and
+// it measured 6.5 GB/s against a 672 GB/s card. Here a block owns a whole
+// `block_size` run — by construction *one* expert's — stages those slots'
+// activations in shared memory, and multiplies each dequantized weight into
+// all MOE_TM accumulators, so the stack is read and dequantized once per
+// dispatch block.
 //
 // One warp per output row, MOE_TM accumulators per lane, contraction split
 // across the warp's 32 lanes: consecutive lanes read consecutive weight
-// elements, which is what makes the Q6_K `ql`/`qh` loads coalesce into whole
-// sectors, and no partial sum ever has to cross a warp boundary.
+// elements, so the Q6_K `ql`/`qh` loads coalesce into whole sectors and no
+// partial sum crosses a warp boundary.
 //
-// Padding slots are *not* branched around; their staged activation row is
-// zeroed, which makes their contribution exactly zero and keeps the
-// MOE_TM-wide accumulate unconditional and fully unrolled. Branching per slot
-// would put a runtime index on the accumulator array and spill it to local
-// memory, which costs far more than the wasted multiply-adds.
+// Padding slots are not branched around: their staged activation row is
+// zeroed (see `prefetch_tile`). A per-slot branch would put a runtime index
+// on the accumulator array and spill it to local memory.
 }  // extern "C" -- a template cannot have C linkage
 
 template<int GQ, int UQ>
@@ -81,15 +77,11 @@ __device__ __forceinline__ void moe_expert_ffn_impl(
         __syncthreads();
 
         int bm = live_tile_rows(rows);
-        // At decode, `block_size` (a dispatch bucket) is wider than `MOE_TM`
-        // (a tile pass), so a block with one live token still runs this loop
-        // twice: once over the real row, once over a tile that is entirely
-        // the padding sentinel. `live` above only bounds-checks the output
-        // row, so without this it dequantizes and contracts the whole weight
-        // stack a second time for a tile that could only ever contribute
-        // zero. `bm` is uniform across the block (`live_tile_rows`'s own
-        // guarantee), so every thread takes this branch together — skipping
-        // straight to the next `m0` costs nothing but the wasted pass.
+        // At decode `block_size` (a dispatch bucket) is wider than `MOE_TM`
+        // (a tile pass), so a block with one live token reaches a second
+        // tile that is all padding; without this it would contract the whole
+        // weight stack again for zero. `bm` is uniform across the block, so
+        // every thread takes this branch together.
         if (bm == 0) continue;
         float ag[MOE_TM];
         float au[MOE_TM];
@@ -155,10 +147,10 @@ __global__ void moe_expert_ffn_q8(
 // Decode-width direct mapping without the sorted dispatch indirection. One
 // grid.y block names one routed pair directly, so all blocks below
 // `valid_tokens * top_k` do useful work and collisions need no special case.
-// The grid remains fixed at `max_tokens * top_k`; the device scalar only
-// gates work, preserving graph capture.
-// The body, as a device function so the fused shared-expert entries
-// (section 3b) run the identical code on their routed blocks.
+// The grid stays fixed at `max_tokens * top_k`; the device scalar only gates
+// work, preserving graph capture.
+// A device function so the fused shared-expert entries (section 3b) run the
+// identical code on their routed blocks.
 __device__ __forceinline__ void moe_expert_ffn_flat_q6_body(
     const unsigned char* __restrict__ gate_q,
     const unsigned char* __restrict__ up_q,

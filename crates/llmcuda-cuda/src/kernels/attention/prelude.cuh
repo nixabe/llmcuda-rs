@@ -5,18 +5,15 @@ extern "C" {
 __device__ __forceinline__ float neg_inf() { return __int_as_float(0xff800000); }
 
 // binary16 <-> fp32, by hand because NVRTC has no cuda_fp16.h here. The KV
-// cache stores binary16: it halves the cache (5.06 -> 2.53 GiB at 131,072
-// positions), halves the DRAM traffic attention spends most of its time on,
-// and lets the tensor-core kernel stage K with no conversion at all, since two
-// adjacent dimensions are already the packed operand it wants.
+// cache stores binary16: half the cache (5.06 -> 2.53 GiB at 131,072
+// positions), half the DRAM traffic, and the tensor-core kernel stages K with
+// no conversion, since two adjacent dimensions are already its packed operand.
 __device__ __forceinline__ float h2f(unsigned short h) {
     float f;
     asm("{ .reg .f16 a; mov.b16 a, %1; cvt.f32.f16 %0, a; }" : "=f"(f) : "h"(h));
     return f;
 }
-// Both halves of a packed word at once. One 32-bit load feeds two dimensions,
-// which is what keeps a binary16 cache from costing twice the load count it
-// saves in bytes.
+// Both halves of a packed word at once: one 32-bit load feeds two dimensions.
 __device__ __forceinline__ void h2f2(unsigned w, float* lo, float* hi) {
     asm("{ .reg .f16 a, b;\n"
         "  mov.b32 {a, b}, %2;\n"
@@ -73,47 +70,38 @@ __device__ __forceinline__ unsigned kvq8_dequant2(unsigned codes, unsigned short
 // grid: (n_query, q_heads) — one block per (query row, query head).
 // block: head_dim threads = head_dim/32 warps.
 //
-// Per iteration each warp scores one key, so a tile is head_dim/32 keys (8 at
-// head_dim 256). Thread `tid` owns output dimension `tid` of the running
-// accumulator for the whole kernel, so the value accumulation never leaves
-// registers and never needs a reduction.
+// Thread `tid` owns output dimension `tid` of the running accumulator, so the
+// value accumulation never leaves registers and needs no reduction.
 //
-// The online update follows `causal_attention_streaming` in llmcuda-kernels: a
-// running max, a correction factor that rescales the accumulator and the
-// normalizer into the new max's frame, then the new contributions. The one
-// deliberate difference is that the update is applied per *tile* of keys
-// rather than per key — mathematically identical, and it cuts the number of
-// expf evaluations by the tile width, because otherwise all head_dim threads
-// redundantly evaluate the same two exponentials for every key.
-// Keys one warp scores per trip, and query rows one block carries.
+// The online update follows `causal_attention_streaming` in llmcuda-kernels,
+// except that it is applied per *tile* of keys rather than per key:
+// mathematically identical, and it divides the expf count by the tile width.
 //
-// Their product is pinned to 32, which is what makes the block width exactly
-// `ATTN_QT * tile`: the per-tile softmax bookkeeping then has one thread per
-// (query row, key slot) and needs no loop at all. See the phases below.
+// Keys one warp scores per trip, and query rows one block carries. Their
+// product is pinned to 32, so the block width is exactly `ATTN_QT * tile` and
+// the per-tile softmax has one thread per (query row, key slot), no loop.
 #define ATTN_KT 4
 #define ATTN_QT 8
-// Head dimensions one lane reduces over, `head_dim / 32`. Bounded because the
-// query tile lives in registers and `qr[ATTN_QT][ATTN_MAXD]` must be indexed
-// by constants after unrolling — a runtime bound spills it to local memory,
-// which is the whole win thrown away. 8 covers head_dim 256.
+// Head dimensions one lane reduces over, `head_dim / 32`; 8 covers head_dim
+// 256. Bounded because `qr[ATTN_QT][ATTN_MAXD]` lives in registers and must be
+// indexed by constants after unrolling — a runtime bound spills it to local
+// memory.
 #define ATTN_MAXD 8
 
-// `exp2f` is one `MUFU.EX2`; `expf` is that plus the range reduction around
-// it. Folding `log2(e)` into the score scale makes the swap an identity and
-// not an approximation: with `s = x * log2(e)`, `exp2(s_i - max_j s_j)` equals
-// `exp(x_i - max_j x_j)` for every i, so weights, normalizers and rescale
-// factors are unchanged and only the units of the running maximum differ. The
-// multiply it rides on was already being paid.
+// `exp2f` is one `MUFU.EX2`; `expf` adds the range reduction around it.
+// Folding `log2(e)` into the score scale makes the swap exact, not an
+// approximation: with `s = x * log2(e)`, `exp2(s_i - max_j s_j)` equals
+// `exp(x_i - max_j x_j)`, so weights, normalizers and rescale factors are
+// unchanged and only the running maximum's units differ.
 //
-// Applied only where it was measured to help, which is not everywhere: on
-// `attn_flash_decode_warp` it measured 3.4% *slower* (1.227 vs 1.188 ms over
-// interleaved pairs) despite emitting 80 fewer instructions for the same 16
-// `MUFU.EX2` and the same occupancy -- so decode keeps `expf`. A standalone
-// cost ladder had predicted a 15% gain there; it omitted the `part_acc`
-// writeback and was not a faithful model of the kernel.
+// Applied only where measured to help: on `attn_flash_decode_warp` it was
+// 3.4% *slower* (1.227 vs 1.188 ms over interleaved pairs) despite 80 fewer
+// instructions for the same 16 `MUFU.EX2` and the same occupancy, so decode
+// keeps `expf`. (A standalone cost ladder predicted +15% there; it omitted the
+// `part_acc` writeback.)
 //
-// It is also not the `__expf` substitution, which *is* an approximation: that
-// one measured 1.075x on prefill and was rejected for flipping a rank-4
-// ordering against llama.cpp's logits. See docs/BENCHMARKS.md.
+// Not the `__expf` substitution, which *is* an approximation: that measured
+// 1.075x on prefill and was rejected for flipping a rank-4 ordering against
+// llama.cpp's logits. See docs/BENCHMARKS.md.
 #define ATTN_LOG2E 1.4426950408889634f
 

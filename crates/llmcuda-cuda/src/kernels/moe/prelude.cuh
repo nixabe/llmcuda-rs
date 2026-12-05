@@ -12,35 +12,29 @@
 #define GEMM_THREADS_CU (MOE_ROWS * 32)
 // Contraction passes a decode GEMV issues before consuming any of them.
 //
-// These loops are bounded by `hidden` or `intermediate`, both runtime values,
-// so ptxas cannot unroll them on its own: the next pass's dequantization
-// cannot issue until this pass's arithmetic has freed its registers, and each
-// thread keeps one weight tile in flight. That is a memory-parallelism bound
-// rather than a bandwidth one, and it is why these kernels sat at a third of
-// the streaming roofline while the LM head's own GEMV reached 89%.
+// The loops are bounded by runtime `hidden` / `intermediate`, so ptxas cannot
+// unroll them: without this each thread keeps one weight tile in flight, a
+// memory-parallelism bound that held these kernels at a third of the
+// streaming roofline while the LM head's GEMV reached 89%.
 //
-// The gate/up kernels keep their own literal 2 -- they dequantize two matrices
-// a pass, so they already had two independent streams before any unrolling,
-// and four measured worse there. The down projections have one stream and need
-// this.
+// The gate/up kernels keep their own literal 2: they dequantize two matrices
+// a pass, so already have two streams, and four measured worse there.
 #define MOE_DOWN_UNROLL 4
 
 // Derived: activation floats each thread stages per pass, and the tile-row
-// stride between the rows one thread owns. Both are compile-time so the
-// staging loops unroll and hold their prefetch in registers.
+// stride between the rows one thread owns. Compile-time so the staging loops
+// unroll and hold their prefetch in registers.
 #define MOE_MSTEP ((MOE_ROWS * 32) / MOE_TK)
 #define MOE_STAGE (MOE_TM / MOE_MSTEP)
 
-// The device helpers below are C++ templates, so they cannot live inside the
-// `extern "C"` block the kernels need — a template cannot have C linkage.
-// The `__global__` entry points start further down.
+// The device helpers below are templates, so they sit outside the kernels'
+// `extern "C"` block.
 
-// Reinterpret two little-endian bytes as an IEEE half and widen to float.
+// Two little-endian bytes as an IEEE half, widened to float.
 //
-// Copied verbatim from `kernels/dequant.rs`. NVRTC compiles from a string
-// with no include path, so <cuda_fp16.h> is unreachable and `__half2float`
-// is not available; `cvt.f32.f16` is the same hardware conversion it lowers
-// to, which is what makes the widening bit-identical to the host's.
+// Copied from `kernels/dequant.rs`. NVRTC has no include path, so
+// `__half2float` is unavailable; `cvt.f32.f16` is the conversion it lowers
+// to, which keeps the widening bit-identical to the host's.
 __device__ __forceinline__ float load_half_le(const unsigned char* p) {
     unsigned short bits = (unsigned short)p[0] | ((unsigned short)p[1] << 8);
     float f;
@@ -48,31 +42,23 @@ __device__ __forceinline__ float load_half_le(const unsigned char* p) {
     return f;
 }
 
-// The same conversion for a half already in a register.
-//
-// The staging loop below fetches a Q6_K superblock's delta in the same warp
-// instruction as its `qh` and its sub-scales -- one lane's two bytes of a
-// twenty-one-lane load -- so by the time it is converted it is no longer
-// addressable.
+// The same conversion for a half already in a register: the staging loop
+// fetches a Q6_K superblock's delta in the same warp instruction as its `qh`
+// and sub-scales (one lane's two bytes of a twenty-one-lane load).
 __device__ __forceinline__ float half_bits_to_float(unsigned short bits) {
     float f;
     asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(bits));
     return f;
 }
 
-// The Q6_K reconstruction, written once so there is one place to get it
-// wrong. The multiply order `(d * scale) * q` is load-bearing and matches
-// the scalar reference operand for operand; reassociating to
-// `d * (scale * q)` is mathematically equal, rounds differently, and would
-// cost bit-identical weights.
+// The Q6_K reconstruction. The multiply order `(d * scale) * q` is
+// load-bearing and matches the scalar reference operand for operand;
+// `d * (scale * q)` rounds differently and would cost bit-identical weights.
 //
-// `d`, `sc` and `si` are taken apart rather than pre-folded into `d *
-// (float)sc[si]`: tried by hand for `moe_expert_ffn_gemv` and confirmed by
-// `cuobjdump -sass` to produce byte-identical code (see "The MoE decode
-// GEMV, re-measured" in `docs/BENCHMARKS.md`) — `sc[si]` not depending on
-// the tile's loop variable is provable from the source as written, and
-// `ptxas` already proves it. This form stays because it is the more legible
-// one, not because it is faster.
+// Pre-folding `d * (float)sc[si]` by hand was tried for
+// `moe_expert_ffn_gemv`: `cuobjdump -sass` showed byte-identical code, since
+// ptxas already hoists it (see "The MoE decode GEMV, re-measured" in
+// `docs/BENCHMARKS.md`). This form stays for legibility.
 __device__ __forceinline__ float q6k_value(float d, const signed char* sc, int si, int raw) {
     return d * (float)sc[si] * (float)(raw - 32);
 }
@@ -88,23 +74,19 @@ __device__ __forceinline__ float q8_0_value(signed char q, float d) {
 // Two things ride on "consecutive" rather than the stride-32 assignment the
 // standalone dequant kernel uses:
 //
-// 1. **The superblock header is hoisted.** Addressing an element by its flat
-//    index alone re-reads
-//    the fp16 delta and re-derives the scale pointer for *every* element,
-//    2,048 redundant header loads per weight row per token. `i0` is a
-//    multiple of 128, so the tile lies inside one 128-element half of one
-//    superblock: `half`, `sc` and `d` are read once, and because four
-//    consecutive `l` values never cross a 16-element scale boundary, the
-//    group index `si` is constant across all four too.
-// 2. **The four activations the lane needs are then contiguous in shared
-//    memory**, which is what lets the inner product load them as one
-//    `LDS.128` instead of four `LDS.32`. Shared-load issue, not arithmetic,
-//    was the measured limiter of the stride-32 form.
+// 1. The superblock header is hoisted. Per-element flat indexing re-reads
+//    the fp16 delta and scale pointer every element, 2,048 redundant header
+//    loads per weight row per token. `i0` is a multiple of 128, so the tile
+//    lies in one 128-element half of one superblock: `half`, `sc` and `d`
+//    are read once, and four consecutive `l` never cross a 16-element scale
+//    boundary, so `si` is constant across all four.
+// 2. The lane's four activations are contiguous in shared memory, so the
+//    inner product loads them as one `LDS.128` instead of four `LDS.32`.
+//    Shared-load issue was the measured limiter of the stride-32 form.
 //
-// The mapping is `kernels/dequant.rs`'s, read backwards: a flat index r
-// within a superblock decomposes as half = r/128, group = (r%128)/32 and
-// l = r%32. Over this tile half is fixed, group is `lane / 8`, and l runs
-// 4*(lane%8) .. +3.
+// Mapping (`kernels/dequant.rs`, inverted): flat index r in a superblock is
+// half = r/128, group = (r%128)/32, l = r%32. Over this tile half is fixed,
+// group is `lane / 8`, and l runs 4*(lane%8) .. +3.
 template<bool ALIGNED_DELTA>
 __device__ __forceinline__ void dequant_tile_q6k_impl(
     const unsigned char* __restrict__ src, long long i0, int wlane, float* out
@@ -126,39 +108,29 @@ __device__ __forceinline__ void dequant_tile_q6k_impl(
     const unsigned char* qlp = ql + ((grp & 1) ? l + 32 : l);
     int shift = 2 * grp;
 
-    // One 32-bit load each, which the *device* superblock stride is what makes
-    // legal. The file's 210 bytes are even and nothing more, so `210 * s` is
-    // 4-byte aligned only for even `s` and this had to be two 16-bit loads
-    // assembled with a shift. `Q6K_SB` is 224, a multiple of 16, so every
-    // superblock base is word-aligned and so is every field inside one --
-    // `l` is a multiple of 4 and `half * 64` and `128 + half * 32` both are.
-    //
-    // This is the decode side of the same padding that lets the grouped GEMM
-    // stage eight rows in one `int4`. It halves the load instructions of the
+    // One 32-bit load each, legal because of the *device* superblock stride:
+    // the file's 210-byte stride is word-aligned only for even superblocks,
+    // but `Q6K_SB` is 224, a multiple of 16, so every superblock base and
+    // every field in one is word-aligned (`l` is a multiple of 4, as are
+    // `half * 64` and `128 + half * 32`). Halves the load instructions of the
     // one-token expert GEMV's inner loop, which is 17% of a decode step.
     unsigned int qlw = *(const unsigned int*)(qlp);
     unsigned int qhw = *(const unsigned int*)(qh + l);
 
-    // Unpack all four codes at word width rather than one byte at a time.
+    // Unpack all four codes at word width: a lane's four elements take the
+    // same nibble of `ql` and the same bit pair of `qh` in four bytes, so one
+    // mask over the word serves all four.
     //
-    // The four elements a lane owns take the *same* field of four different
-    // bytes: the same nibble of `ql`, the same bit pair of `qh`. So one mask
-    // over the whole word does what four shift-and-mask pairs did, and the
-    // per-element work drops to a shift, a mask and the subtraction.
+    // Both shifts are safe across byte lanes: `(qlw >> 4) & 0x0F0F0F0F`
+    // takes bits 4..7 of each byte, and `shift` is 0, 2, 4 or 6 so
+    // `(qhw >> shift) & 0x03030303` takes bits `shift..shift+1`; neither
+    // pulls a bit in from the byte above.
     //
-    // Both shifts are safe across byte lanes because the field never reaches
-    // the top of its byte: `(qlw >> 4) & 0x0F0F0F0F` takes bits 4..7 of each
-    // byte, and `shift` is 0, 2, 4 or 6 so `(qhw >> shift) & 0x03030303`
-    // takes bits `shift..shift+1` — neither can pull a bit in from the byte
-    // above.
-    //
-    // This is worth doing because the decode-shape kernels that call it are
-    // bound by the **integer pipe**, not by DRAM. `moe_expert_ffn_gemv` moved
-    // its weights at 43% of the card's streaming roofline while the LM head's
-    // own GEMV reached 82% on the same card, and the difference is that Q6_K
-    // costs about nine integer instructions per element to unpack where Q8_0
-    // costs none. Fewer instructions per byte, identical bytes: `raw` is the
-    // same integer, so every reconstructed weight is bit-for-bit what it was.
+    // The decode-shape callers are bound by the integer pipe, not DRAM:
+    // `moe_expert_ffn_gemv` moved its weights at 43% of the card's streaming
+    // roofline while the LM head's GEMV reached 82%, because Q6_K costs
+    // about nine integer instructions per element to unpack where Q8_0 costs
+    // none. `raw` is the same integer, so every weight is bit-identical.
     unsigned int lo4 = (grp < 2) ? (qlw & 0x0F0F0F0Fu) : ((qlw >> 4) & 0x0F0F0F0Fu);
     unsigned int raw4 = lo4 | (((qhw >> shift) & 0x03030303u) << 4);
 
@@ -189,10 +161,8 @@ __device__ __forceinline__ void dequant_tile_q8_0_wide(
     float d = load_half_le(base);
     int first = (wlane * 4) & 31;
 
-    // The serialized block is only two-byte aligned (34-byte stride), so a
-    // uint load at `base + 2 + first` would be misaligned every other block.
-    // Two aligned 16-bit loads still replace four scalar byte loads and keep
-    // exactly the same signed codes in registers.
+    // The 34-byte block stride is only two-byte aligned, so a uint load here
+    // would be misaligned every other block: two aligned 16-bit loads.
     const unsigned char* qp = base + 2 + first;
     unsigned int q4 = (unsigned int)(*(const unsigned short*)qp)
         | ((unsigned int)(*(const unsigned short*)(qp + 2)) << 16);

@@ -5,20 +5,17 @@
 //
 // ## Why
 //
-// The scalar kernels above are at their ceiling and the ceiling is the wrong
-// one. Attention is two GEMMs, `Q K^T` and `P V`, and this part does fp32 GEMM
-// at 16.3 TFLOP/s and fp16-in/fp32-out GEMM at about 65. llama.cpp reaches ~25
-// TFLOP/s on the same prompt, which no fp32 kernel can, and `fattn.cu:461`
-// confirms it takes `fattn-mma-f16.cuh` here. Both engines sit at an ordinary
-// fraction of their own ceiling; the ceilings differ by 4x.
+// Attention is two GEMMs, `Q K^T` and `P V`, and this part does fp32 GEMM at
+// 16.3 TFLOP/s and fp16-in/fp32-out GEMM at about 65. llama.cpp reaches ~25
+// TFLOP/s on the same prompt, which no fp32 kernel can; `fattn.cu:461`
+// confirms it takes `fattn-mma-f16.cuh` here.
 //
 // `mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32` takes fp16 operands and
-// accumulates in **fp32**, so the rounding is confined to the inputs rather
-// than to a 256-term dot product. That is why this and not packed `half2`
-// arithmetic, which would have to accumulate in fp16 and would breach the
-// tolerance the differential tests are gated at.
+// accumulates in **fp32**, so the rounding is confined to the inputs. Packed
+// `half2` arithmetic would accumulate a 256-term dot product in fp16 and
+// breach the tolerance the differential tests are gated at.
 //
-// ## Fragment layouts, which are the whole risk
+// ## Fragment layouts
 //
 // For `m16n8k8` with `groupID = lane >> 2` and `tig = lane & 3`:
 //
@@ -28,56 +25,50 @@
 //   C/D (16x8, f32, 4 regs):     c0,c1 = D[g][2tig], D[g][2tig+1]
 //                                c2,c3 = D[g+8][2tig], D[g+8][2tig+1]
 //
-// D's layout is exactly A's, which is what lets the scores fall straight out of
-// `Q K^T` and back into `P V` as the A operand with no transpose: the n index
-// of the first becomes the k index of the second.
+// D's layout is exactly A's, so the scores fall out of `Q K^T` and into `P V`
+// as the A operand with no transpose: the n index of the first becomes the k
+// index of the second.
 //
 // ## Shape
 //
 // One block carries 16 query rows for eight query heads sharing a KV head.
 // One warp owns each head's entire output dimension and both rows of each
 // lane's MMA fragment. At head_dim 256 its Q fragments use 64 registers and
-// its output accumulator uses 128. The K/V tile covers eight keys; widening
-// it grows the prefetch registers beside those persistent accumulators.
-// Fragment-local softmax requires one warp per head and one key octet, which
-// is asserted below rather than treating these constants as free tunables.
+// its output accumulator 128. The K/V tile covers eight keys; widening it
+// grows the prefetch registers beside those accumulators. Fragment-local
+// softmax requires one warp per head and one key octet, asserted below.
 //
 // ## Shared strides
 //
-// Every fragment read is one 32-bit word, and the padding is chosen so that the
-// 32 lanes of a warp hit 32 distinct banks. `k_sh` is indexed
-// `row * STRIDE + 4*step + tig` with `row` carrying `g`: stride `hd2 + 4` makes
-// the bank `(4g + tig) mod 32`, which is a bijection on `g<8, tig<4`. `v_sh` is
-// indexed `dim * VSTRIDE + 4*oct + tig` with `dim` carrying `g`: stride
-// `MMA_KT/2 + 4` makes it `(VSTRIDE*g + tig) mod 32`, a bijection whenever
-// `gcd(VSTRIDE, 32)` is 4. At `MMA_KT` 16 that stride is 12 and `12g mod 32`
-// over `g<8` is {0,12,24,4,16,28,8,20} — eight groups of four consecutive
-// banks, as required.
+// Every fragment read is one 32-bit word, padded so the 32 lanes of a warp hit
+// 32 distinct banks. `k_sh` is indexed `row * STRIDE + 4*step + tig` with
+// `row` carrying `g`: stride `hd2 + 4` makes the bank `(4g + tig) mod 32`, a
+// bijection on `g<8, tig<4`. `v_sh` is indexed `dim * VSTRIDE + 4*oct + tig`
+// with `dim` carrying `g`: bank `(VSTRIDE*g + tig) mod 32`, a bijection
+// whenever `gcd(VSTRIDE, 32)` is 4; see `MMA_VSTRIDE`.
 #define MMA_QT 16
 #define MMA_HPB 8
 #define MMA_WPH (8 / MMA_HPB)
-// Key octets each `Q K^T` warp sweeps per staged tile. One octet per warp
-// is the measured optimum, not a placeholder: the cross-tile prefetch
-// arrays (`kreg`, `vlo`, `vhi`) scale with the tile and are held live
-// across the whole compute phase by design, and at head_dim 256 they sit
-// against `o` and `qa` at the register ceiling. Widening the tile spills
-// them to local memory -- 4 octets measured −30% (32K prefill 2,109 vs
-// 2,799), 2 octets −13% (2,424), both rejected. Fewer
-// barriers cannot buy back a spilled prefetch.
+// Key octets each `Q K^T` warp sweeps per staged tile. One is the measured
+// optimum: the cross-tile prefetch arrays (`kreg`, `vlo`, `vhi`) scale with
+// the tile, stay live across the whole compute phase, and at head_dim 256 sit
+// against `o` and `qa` at the register ceiling. Widening spills them to local
+// memory -- 4 octets measured −30% (32K prefill 2,109 vs 2,799), 2 octets
+// −13% (2,424), both rejected.
 #define MMA_KOCT 1
 #define MMA_KT (8 * MMA_WPH * MMA_KOCT)
 #define MMA_MAXT (256 / (8 * MMA_WPH))
 // `Q K^T` steps at the largest head dimension the dispatch admits. The Q
-// fragments are held in registers across the whole key loop, so every index
-// into them must fold at compile time -- a runtime index puts the array in
-// local memory and costs more than the shared tile it replaced.
+// fragments stay in registers across the whole key loop, so every index into
+// them must fold at compile time -- a runtime index puts the array in local
+// memory.
 #define MMA_QSTEPS 32
 // Padding for `v_sh`, whose fragment read is `dim * VSTRIDE + 4*oct + tig`
-// with `dim` carrying `g`. That is a bank bijection exactly when
-// `gcd(VSTRIDE, 32) == 4`, so this is the smallest such stride that still
-// holds `MMA_KT/2` words: 4, 12, 20 for key tiles of 8, 16, 32. The obvious
-// `MMA_KT/2 + 4` gives 8 at a key tile of 8, and `gcd(8, 32)` is 8 -- four
-// banks over eight groups, a two-way conflict on every value fragment.
+// with `dim` carrying `g`: a bank bijection exactly when
+// `gcd(VSTRIDE, 32) == 4`. This is the smallest such stride that holds
+// `MMA_KT/2` words: 4, 12, 20 for key tiles of 8, 16, 32. The obvious
+// `MMA_KT/2 + 4` gives 8 at a key tile of 8 -- four banks over eight groups,
+// a two-way conflict on every value fragment.
 #define MMA_VSTRIDE (4 + 8 * (((MMA_KT / 2) - 4 + 7) / 8))
 // Value-staging loads issued before the first store. See the staging loop.
 #define MMA_VB 2
@@ -146,8 +137,7 @@ __device__ __forceinline__ float mma_softmax_pair(
 // `ATTN_QMASK`: a second compilation of this source in which the tensor-core
 // prefill kernel takes, beside its causal bound, a bitmap of the key blocks
 // each query row may read (`qwen4exp`'s sparse attention; see
-// `kernels::qwen4_attn`). Undefined, every hunk it guards is absent and the
-// kernels compile from the tokens they always did.
+// `kernels::qwen4_attn`). Undefined, every hunk it guards is absent.
 #ifdef ATTN_QMASK
 #define ATTN_QMASK_PARAMS , const unsigned* __restrict__ qmask, int mask_words, int mask_shift, int mask_skip
 #define ATTN_QMASK_ARGS , qmask, mask_words, mask_shift, mask_skip
@@ -200,11 +190,10 @@ __device__ void attn_flash_causal_mma_body(
     int qstride = hd2 + 4;
     int vstride = MMA_VSTRIDE;
 
-    // No `q_sh`. At `MMA_HPB` 8 it would want 67,584 B on its own against a
-    // 65,536 B carveout, and it is the one staged tile that is read by exactly
-    // one warp -- every warp of a block serves a different head, so nothing is
-    // shared by putting Q in shared memory. In registers it costs 64 of them
-    // and buys the halved block count, which is what the kernel is bound by.
+    // No `q_sh`. At `MMA_HPB` 8 it would want 67,584 B against a 65,536 B
+    // carveout, and it would be read by exactly one warp -- every warp of a
+    // block serves a different head. In registers it costs 64 of them and buys
+    // the halved block count, which is what the kernel is bound by.
     unsigned* k_sh = smem;                                      // KT*qstride
     unsigned* v_sh = k_sh + MMA_KT * qstride;                   // head_dim*vstride
 #ifdef ATTN_QMASK
@@ -235,11 +224,9 @@ __device__ void attn_flash_causal_mma_body(
     float maximum0 = neg_inf(), maximum1 = neg_inf();
     float normalizer0 = 0.0f, normalizer1 = 0.0f;
 
-    // This warp's own Q, in the A fragment layout, held for the whole key
-    // loop. Lane `(g, tig)` owns rows `qi0+g` and `qi0+g+8` at the dimension
-    // pair `4*s + tig`, which is exactly what `mma.m16n8k8` wants in `a0`,
-    // `a1`. Read once per block and never again, so the scatter across eight
-    // rows costs nothing measurable against the key stream.
+    // This warp's own Q, in the A fragment layout, held for the whole key loop.
+    // Lane `(g, tig)` owns rows `qi0+g` and `qi0+g+8` at the dimension pair
+    // `4*s + tig` -- `mma.m16n8k8`'s `a0`, `a1`. Read once per block.
     int steps = head_dim >> 3;
     unsigned qa0[(COMP ? 16 : MMA_QSTEPS)], qa1[(COMP ? 16 : MMA_QSTEPS)];
     unsigned qal0[COMP ? 16 : 1],qal1[COMP ? 16 : 1];
@@ -276,12 +263,11 @@ __device__ void attn_flash_causal_mma_body(
     // Value staging, decomposed once rather than once per tile.
     //
     // A thread owns one output dimension and a slice of the key-pairs. The
-    // dimension goes on the fast axis so consecutive lanes still read
-    // consecutive dimensions -- the coalescing this kernel already had -- and
-    // the key-pair goes on a loop with a compile-time bound, so the staging
-    // body contains no integer division at all. Splitting the key-pairs across
-    // `head_dim / nthr` slices keeps every thread busy when `head_dim` is
-    // smaller than the block, which it is for every geometry but this model's.
+    // dimension is the fast axis, so consecutive lanes read consecutive
+    // dimensions (coalesced); the key-pair is a loop with a compile-time bound,
+    // so the staging body has no integer division. Splitting the key-pairs
+    // across `head_dim / nthr` slices keeps every thread busy when `head_dim`
+    // is smaller than the block (every geometry but this model's).
     int vcap = (MMA_KT >> 1) / MMA_VB;      // batches of key-pairs to hand out
     int vslices = nthr / head_dim;
     if (vslices < 1) vslices = 1;
@@ -301,18 +287,16 @@ __device__ void attn_flash_causal_mma_body(
 
     // The staged tile, in flight.
     //
-    // The loop below is software-pipelined: a trip stores the tile that was
-    // loaded during the *previous* trip's arithmetic, then immediately issues
-    // the loads for the next one, then computes. With one block per SM there is
-    // no second block to cover the staging latency, so without this the DRAM
-    // round trip sits between two barriers with the tensor cores idle -- which
-    // is what held the kernel to a third of peak bandwidth even after each
-    // request was widened to 16 bytes.
+    // The loop below is software-pipelined: a trip stores the tile loaded
+    // during the *previous* trip's arithmetic, issues the loads for the next
+    // one, then computes. With one block per SM nothing else covers the staging
+    // latency; without this the DRAM round trip sits between two barriers with
+    // the tensor cores idle, which held the kernel to a third of peak bandwidth
+    // even with 16-byte requests.
     //
     // Both arrays must be indexed by a compile-time constant or they land in
-    // local memory and the whole point is lost, so the loops are `#pragma
-    // unroll` over a fixed bound with the real trip count as a predicate rather
-    // than as the bound.
+    // local memory, so the loops are `#pragma unroll` over a fixed bound with
+    // the real trip count as a predicate.
     int kw4 = hd2 >> 2;                              // uint4s per key row
     // A block is `32 * HPB` threads and stages `MMA_KT` key rows of at most
     // `MAXT` uint4s and at most `8 * MAXT` value columns. At eight heads a
@@ -436,10 +420,9 @@ __device__ void attn_flash_causal_mma_body(
         __syncthreads();
 
         // Issue the next tile's loads now, so the DRAM round trip overlaps the
-        // arithmetic below instead of preceding it. Nothing between here and
-        // the next barrier reads `kreg`/`vlo`/`vhi`, so the scheduler is free
-        // to leave them in flight for the whole of `Q K^T`, the softmax and
-        // `P V`.
+        // arithmetic below. Nothing between here and the next barrier reads
+        // `kreg`/`vlo`/`vhi`, so they stay in flight through `Q K^T`, the
+        // softmax and `P V`.
 #ifdef ATTN_QMASK
         jnext = MMA_NEXT(j0 + MMA_KT);
         if (jnext < n_visible) {
@@ -451,9 +434,8 @@ __device__ void attn_flash_causal_mma_body(
         }
 #endif
 
-        // Q K^T produces the same fragment layout that P V consumes.
-        // Keep the scores in that layout instead of staging them through
-        // shared memory and redistributing rows for the softmax.
+        // Q K^T produces the fragment layout P V consumes; the scores stay in
+        // it rather than going through shared memory for the softmax.
         float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
         #pragma unroll
         for (int s = 0; s < (COMP ? 16 : MMA_QSTEPS); ++s) {
@@ -464,8 +446,8 @@ __device__ void attn_flash_causal_mma_body(
             }
         }
         float scale2 = scale * ATTN_LOG2E;
-        // The old shared store rounded this product before subtraction in
-        // exp2. Explicit rounding prevents a new multiply/subtract FMA.
+        // Round the product explicitly, as the shared store once did: otherwise
+        // the multiply can fuse with exp2's subtraction into an FMA.
         s0 = __fmul_rn(s0, scale2); s1 = __fmul_rn(s1, scale2);
         s2 = __fmul_rn(s2, scale2); s3 = __fmul_rn(s3, scale2);
         long long key = j0 + 2 * tg;
@@ -503,8 +485,8 @@ __device__ void attn_flash_causal_mma_body(
         unsigned a1 = pack_h2(s2, s3);
         unsigned al0=0,al1=0;if(COMP){al0=pack_h2(s0-h2f((unsigned short)a0),s1-h2f((unsigned short)(a0>>16)));al1=pack_h2(s2-h2f((unsigned short)a1),s3-h2f((unsigned short)(a1>>16)));}
 
-        // Rescale remains unconditional: the old vote to skip an identity
-        // correction cost more than these multiplies (see BENCHMARKS.md).
+        // Rescale stays unconditional: a vote to skip an identity correction
+        // cost more than these multiplies (see BENCHMARKS.md).
         #pragma unroll
         for (int t = 0; t < MAXT; ++t) {
             o[t][0] *= cg; o[t][1] *= cg; o[t][2] *= cg8; o[t][3] *= cg8;

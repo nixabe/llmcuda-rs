@@ -1,10 +1,9 @@
 // grid.z is the sequence: batched prefill runs equal-length chunks whose
-// activations are sequence-major slices of one flattened buffer, so a z
-// slice is a fixed stride, and only the recurrent state -- one allocation
-// per sequence -- needs the eight scalar pointer slots, selected by a
-// warp-uniform switch exactly as `gdn_recurrent_step` selects its own. Each
-// sequence's scan touches only its own z slice and its own state, so a
-// batch's scans are bit-identical to serial launches.
+// activations are sequence-major slices of one flattened buffer, so a z slice
+// is a fixed stride. Only the recurrent state -- one allocation per sequence
+// -- needs the eight scalar pointer slots, selected by a warp-uniform switch
+// as in `gdn_recurrent_step`. A sequence's scan touches only its own z slice
+// and state, so a batch's scans are bit-identical to serial launches.
 __global__ void gdn_scan_prefill(
     unsigned long long s0, unsigned long long s1,
     unsigned long long s2, unsigned long long s3,
@@ -75,8 +74,8 @@ __global__ void gdn_scan_prefill(
         }
 
         // `expf`, not `__expf`: the decay multiplies the whole state every
-        // token, so a systematic bias compounds over the context rather than
-        // averaging out. Same choice, and same reasoning, as the decode step.
+        // token, so a systematic bias compounds over the context. Same
+        // choice as the decode step.
         float decay = expf(log_decay[ht]);
 
         // 1. Decay, held in registers rather than written and re-read.
@@ -103,9 +102,8 @@ __global__ void gdn_scan_prefill(
             vcorr[c] = b * (v[ht * head_dim + vi0 + c] - predicted[c]);
         }
 
-        // 3. Outer-product update, and 4. the output from the *updated* state,
-        //    in one pass: the freshly written state is consumed for the output
-        //    while it is still in the register.
+        // 3. Outer-product update, and 4. the output from the *updated*
+        //    state, in one pass while it is still in the register.
         float o[SCAN_COLS] = {};
         #pragma unroll
         for (int c = 0; c < SCAN_COLS; ++c) {
@@ -140,17 +138,16 @@ __global__ void gdn_scan_prefill(
 
 // Four per-lane partial sums to four warp totals in six shuffles.
 //
-// A lane of the scan carries a partial for each of its warp's `SCAN_COLS`
-// columns, and reducing each across the warp on its own is five shuffles and
-// five adds a column. Nothing needs all four totals in every lane at the
-// *end* of the reduction, only somewhere: so the first exchange keeps two
-// columns in each half of the warp and sends the other two across, the second
-// keeps one in each quarter, and the last three reduce one value inside eight
-// lanes. Lane `l` finishes holding the total of column `l >> 3`.
+// Reducing each of the warp's `SCAN_COLS` columns on its own is five shuffles
+// and five adds a column. The totals are only needed somewhere, not in every
+// lane: the first exchange keeps two columns in each half of the warp and
+// sends the other two across, the second keeps one in each quarter, and the
+// last three reduce one value inside eight lanes. Lane `l` finishes holding
+// the total of column `l >> 3`.
 //
 // Each total is still the `16, 8, 4, 2, 1` xor tree over the same 32
-// partials, so it is the bits the column-by-column reduction produced:
-// only which lane ends up holding it changed.
+// partials, so its bits are those of the column-by-column reduction; only
+// which lane holds it changed.
 __device__ __forceinline__ float scan_fold4(float p0, float p1, float p2, float p3, int lane) {
     bool half = (lane & 16) != 0;
     float keep_a = half ? p2 : p0;
@@ -171,19 +168,19 @@ __device__ __forceinline__ float scan_fold4(float p0, float p1, float p2, float 
 
 // `gdn_scan_prefill` with fewer instructions a token, and the same floats.
 //
-// The scan is a sequential walk with every warp resident, so what a token
-// costs is what a warp issues for it, and the arithmetic proper -- sixteen
-// state elements a lane, four operations each -- was a third of that. The
-// rest was two column-by-column warp reductions (forty shuffles and forty
-// adds) and an `expf` every lane took of a scalar its whole head shares.
-// Here the reductions fold (`scan_fold4`), the correction is computed in the
-// eight lanes that hold a column's prediction and handed to the rest in four
+// Every warp is resident for the whole walk, so a token costs what a warp
+// issues for it, and the arithmetic proper -- sixteen state elements a lane,
+// four operations each -- was a third of that. The rest was two
+// column-by-column warp reductions (forty shuffles and forty adds) and an
+// `expf` every lane took of a scalar its whole head shares. Here the
+// reductions fold (`scan_fold4`), the correction is computed in the eight
+// lanes that hold a column's prediction and handed to the rest in four
 // shuffles, and the decay arrives precomputed (`gdn_scan_decay`).
 //
 // Every float is produced by the operation that produced it in
 // `gdn_scan_prefill`, on the same operands, in the same order; the
-// differential test holds the two kernels to equal bits. `SCAN_COLS` is
-// four here by construction, not by tuning: the fold is written for it.
+// differential test holds the two kernels to equal bits. `SCAN_COLS` must be
+// four here: the fold is written for it.
 //
 // grid, block and the sequence axis: as `gdn_scan_prefill`.
 __global__ void gdn_scan_prefill_fold(
@@ -259,8 +256,7 @@ __global__ void gdn_scan_prefill_fold(
         }
         float decay = *dp;
 
-        // 1. Decay, held in registers rather than written and re-read.
-        // 2. Delta correction against the *decayed* state.
+        // Steps 1 and 2 as in `gdn_scan_prefill`.
         float predicted[SCAN_COLS] = {};
         #pragma unroll
         for (int c = 0; c < SCAN_COLS; ++c) {
@@ -278,9 +274,7 @@ __global__ void gdn_scan_prefill_fold(
             vcorr[c] = __shfl_sync(0xffffffff, mine, c * 8);
         }
 
-        // 3. Outer-product update, and 4. the output from the *updated* state,
-        //    in one pass: the freshly written state is consumed for the output
-        //    while it is still in the register.
+        // Steps 3 and 4 as in `gdn_scan_prefill`.
         float o[SCAN_COLS] = {};
         #pragma unroll
         for (int c = 0; c < SCAN_COLS; ++c) {

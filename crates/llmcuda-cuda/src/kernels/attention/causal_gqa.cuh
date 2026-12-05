@@ -6,42 +6,37 @@
 //
 // ## Why this kernel exists
 //
-// `attn_flash_causal` above puts the *query* head on grid.y, so at Qwen3.6's
-// 16:2 grouping the eight query heads sharing a KV head are eight separate
-// blocks, and each one streams the whole K and V window for itself. The work
-// needs one pass over K/V per KV head; the kernel paid one per query head.
-// Measured at the sixteenth chunk of an 8,192-token chunked prefill, that was
-// 16.4 GB moved in 31.65 ms — 77% of this card's 672 GB/s — against a 2.05 GB
-// lower bound. Eight times the traffic, and the kernel was bandwidth-bound, so
-// it was eight times the time.
+// `attn_flash_causal` puts the *query* head on grid.y, so at Qwen3.6's 16:2
+// grouping the eight query heads sharing a KV head are eight blocks, each
+// streaming the whole K and V window for itself. Measured at the sixteenth
+// chunk of an 8,192-token chunked prefill: 16.4 GB moved in 31.65 ms — 77% of
+// this card's 672 GB/s — against a 2.05 GB lower bound. Eight times the
+// traffic in a bandwidth-bound kernel is eight times the time.
 //
 // Two cheaper fixes were measured first and both lost; see docs/BENCHMARKS.md.
 // Widening ATTN_QT to 16 halves the block count but doubles `qr` to 128
-// registers and halves resident blocks: 8K prefill 6,004 -> 6,647 ms. Merely
-// swapping the grid axes so the eight siblings are *co-resident* and hit in L2
-// lost 1.7% across three interleaved pairs — sibling blocks start together but
-// drift apart faster than 6 MB of L2 can span, so nothing but an explicit
-// staging barrier actually makes them share.
+// registers and halves resident blocks: 8K prefill 6,004 -> 6,647 ms. Swapping
+// the grid axes so the eight siblings are co-resident and hit in L2 lost 1.7%
+// across three interleaved pairs — sibling blocks drift apart faster than
+// 6 MB of L2 can span, so only an explicit staging barrier makes them share.
 //
 // ## The shape, and why GQA_QT is 4 and not 8
 //
-// DRAM traffic here is `(blocks) * (visible K/V)`, and blocks is
-// `n_query/GQA_QT * kv_heads` against the old `n_query/ATTN_QT * q_heads`. The
-// gqa ratio and ATTN_QT are both 8, so the reduction is exactly GQA_QT: four
-// query rows, four times less traffic. Eight would give eight, and cannot be
-// had — a warp now owns a whole head, so a lane carries `head_dim/32`
-// accumulator dimensions per row rather than one, and `qr` plus `acc` is
-// `2 * GQA_QT * ATTN_MAXD` registers. At GQA_QT 4 that is 64 and ptxas keeps
-// two blocks resident; at 8 it is 128, which is the wall the ATTN_QT 16
-// experiment already hit from the other side.
+// DRAM traffic is `(blocks) * (visible K/V)`, and blocks is
+// `n_query/GQA_QT * kv_heads` against `n_query/ATTN_QT * q_heads`. The gqa
+// ratio and ATTN_QT are both 8, so the reduction is exactly GQA_QT: four
+// times less traffic. Eight cannot be had — a warp owns a whole head, so a
+// lane carries `head_dim/32` accumulator dimensions per row, and `qr` plus
+// `acc` is `2 * GQA_QT * ATTN_MAXD` registers. At GQA_QT 4 that is 64 and
+// ptxas keeps two blocks resident; at 8 it is 128, the wall the ATTN_QT 16
+// experiment hit.
 //
 // ## What moved into shared, and what that costs
 //
 // K and V for GQA_KT keys are staged once per trip and read by all eight
-// warps. The score loop then reads K from shared instead of global, one read
-// feeding GQA_QT multiply-adds. Turing does 128 B/clk of shared against 64
-// fp32 lanes — two warp-FMAs per warp-load — so a 4:1 ratio is still short of
-// the load/store bound, which is why this does not simply move the stall.
+// warps; one shared K read feeds GQA_QT multiply-adds. Turing does 128 B/clk
+// of shared against 64 fp32 lanes — two warp-FMAs per warp-load — so a 4:1
+// ratio is still short of the load/store bound.
 //
 // Consecutive lanes read consecutive words in both `k_sh` and `v_sh`
 // (`lane + 32 * i` with a `head_dim` row stride), so no padding is needed:
@@ -50,12 +45,12 @@
 // ## Softmax
 //
 // A warp owns a head outright, so the per-tile bookkeeping is warp-local and
-// needs `__syncwarp` rather than `__syncthreads` — the only block-wide
-// barriers left are the two that fence the staged tile. The running max and
-// the normalizer stay serial and ascending over the tile, matching
-// `causal_attention_streaming` and the kernel above; only the tile *width*
-// differs (GQA_KT rather than `n_warps * ATTN_KT`), which changes where the
-// rescales land and so is a floating-point difference, not an algebraic one.
+// needs `__syncwarp`; the only block-wide barriers are the two that fence the
+// staged tile. The running max and the normalizer stay serial and ascending
+// over the tile, matching `causal_attention_streaming` and the kernel above;
+// only the tile *width* differs (GQA_KT rather than `n_warps * ATTN_KT`),
+// which moves where the rescales land — a floating-point difference, not an
+// algebraic one.
 #define GQA_QT 4
 #define GQA_KT 8
 
@@ -120,11 +115,9 @@ __global__ void attn_flash_causal_gqa(
         // Stage the tile. `n_visible` is block-uniform, so every warp runs the
         // same trip count and the barriers below are reached by all of them.
         __syncthreads();
-        // Every load for the tile is issued before any of it is stored; see
-        // the same loop in `attn_flash_decode_split` for why. Costs
-        // `2 * GQA_KT` registers, which is the reason it is measured here
-        // rather than assumed: this kernel is already at the two-block
-        // boundary where the decode one has room to spare.
+        // Every load for the tile is issued before any of it is stored, as in
+        // `attn_flash_decode_split`. Costs `2 * GQA_KT` registers, in a kernel
+        // already at the two-block boundary, so it was measured here too.
         for (int d = tid; d < head_dim; d += nthr) {
             float kreg[GQA_KT];
             float vreg[GQA_KT];
@@ -170,10 +163,10 @@ __global__ void attn_flash_causal_gqa(
         __syncwarp();
 
         // The running max, serial and ascending over the tile. Every lane
-        // sweeps it redundantly: that is GQA_KT conflict-free shared
-        // broadcasts, cheaper than serializing onto one lane and broadcasting
-        // the result back. `corr` matches the reference's first-tile guard,
-        // where there is no accumulator to rescale and expf(-inf - -inf) is NaN.
+        // sweeps it redundantly: GQA_KT conflict-free shared broadcasts,
+        // cheaper than serializing onto one lane and broadcasting back. `corr`
+        // matches the reference's first-tile guard: nothing to rescale, and
+        // expf(-inf - -inf) is NaN.
         float corr[GQA_QT];
         #pragma unroll
         for (int u = 0; u < GQA_QT; ++u) {

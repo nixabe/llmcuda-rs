@@ -3,24 +3,19 @@
 // -------------------------------------------------------------------------
 //
 // Four kernels covering what the eleven tuned fp32 families cover for Q6_K and
-// Q8_0: routed gate/up, routed down, shared gate/up, shared down. They are
-// selected whenever *any* of the three expert tensors is Q4_0, Q4_K or Q5_K,
-// at every token count, instead of the gemv / narrow / flat / tiled family the
-// shipped formats pick between.
+// Q8_0: routed gate/up, routed down, shared gate/up, shared down. Selected
+// whenever *any* of the three expert tensors is Q4_0, Q4_K or Q5_K, at every
+// token count.
 //
-// **They are deliberately plain.** No shared-memory staging, no hand-rolled
-// double buffer, no prefetch, no row tile, no int8 tensor-core path -- each
-// reads its weight tile straight from global and holds a MOE_TM-wide band of
-// tokens in registers. That costs performance a community file was never going
-// to have anyway (`MmaKernels::repack` takes Q8_0 only, so these formats have
-// no route to the integer tensor cores at all) and buys the property that
-// matters: a bug here cannot reach a shipped file, because nothing on the
-// shipped path calls into this section.
+// Deliberately plain: no shared-memory staging, double buffer, prefetch, row
+// tile or int8 tensor-core path -- each reads its weight tile straight from
+// global and holds a MOE_TM-wide band of tokens in registers.
+// (`MmaKernels::repack` takes Q8_0 only, so these formats have no route to
+// the integer tensor cores anyway.) Nothing on the shipped path calls into
+// this section, so a bug here cannot reach a shipped file.
 //
-// The alternative -- teaching the eleven tuned families three more formats --
-// is what 2238d5d did and 40f7fc6 reverted at -5.05%. See
-// `dequant_tile_community` above for the mechanism. Four plain kernels that
-// nothing else links against is the shape that has no such failure mode.
+// Teaching the tuned families three more formats is what 2238d5d did and
+// 40f7fc6 reverted at -5.05%; see the banner above `moe_affine_value`.
 //
 // Accumulation order matches the tuned kernels': lane-major over the tile,
 // `MOE_TN` products folded into one accumulator per token in index order.
@@ -85,8 +80,7 @@ __global__ void moe_expert_ffn_community(
             for (int m = 0; m < MOE_TM; ++m) {
                 if (rows[m] < 0) continue;
                 // `hidden` is a multiple of MOE_TK and each row base a
-                // multiple of `hidden`, so this 16-byte load is aligned by
-                // construction -- the same argument the tuned kernels make.
+                // multiple of `hidden`, so this 16-byte load is aligned.
                 float4 xv = *(const float4*)(hidden_states + rows[m] + j0 + 4 * lane);
                 ag[m] += wg[0] * xv.x;  au[m] += wu[0] * xv.x;
                 ag[m] += wg[1] * xv.y;  au[m] += wu[1] * xv.y;

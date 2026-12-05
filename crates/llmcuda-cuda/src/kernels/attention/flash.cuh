@@ -175,19 +175,17 @@ __global__ void NAME(                                                           
     }                                                                           \
 }
 
-// Eight query rows for prefill. One for decode, where seven of the eight
-// register rows would be a masked-off row past `n_query`: the score loop would
-// still run eight multiply-adds and eight shuffle reductions per key to throw
-// seven of them away, and attention is 8% of a decode step. Measured 104.1 ->
-// 99.7 tok/s before this instantiation existed.
+// Eight query rows for prefill. One for decode (`attn_flash_causal_t1`), where
+// seven of the eight register rows would be masked off past `n_query` yet
+// still cost eight multiply-adds and eight shuffle reductions per key;
+// attention is 8% of a decode step, and decode through this kernel measured
+// 104.1 -> 99.7 tok/s.
 //
-// They are separate kernels rather than one macro at two widths because the
-// two shapes want different softmax bookkeeping. At eight rows the per-tile
-// max and normalizer are one thread per row, because every thread sweeping
-// `QT * tile` shared floats would cost more than the value loop it amortizes.
-// At one row there is nothing to amortize: the redundant sweep is 32 shared
-// broadcasts, and paying it in every thread is cheaper than serializing it
-// onto one and adding a barrier. `attn_flash_causal_t1` is therefore the
-// pre-tiling kernel, unchanged.
+// Separate kernels rather than one macro at two widths because the softmax
+// bookkeeping differs. At eight rows the per-tile max and normalizer are one
+// thread per row: every thread sweeping `QT * tile` shared floats would cost
+// more than the value loop it amortizes. At one row the redundant sweep is 32
+// shared broadcasts, cheaper in every thread than serialized onto one behind a
+// barrier. `attn_flash_causal_t1` is the pre-tiling kernel, unchanged.
 ATTN_FLASH(attn_flash_causal, ATTN_QT)
 

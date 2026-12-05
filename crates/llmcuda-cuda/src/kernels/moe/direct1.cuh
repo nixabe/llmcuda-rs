@@ -2,36 +2,26 @@
 // 2a. The `bm == 1` case of the routed FFN/down tiles, without staging.
 // -------------------------------------------------------------------------
 //
-// A first attempt at this added a `TM == 1` branch *inside*
-// `tile_gemm_pair`/`tile_gemm_single` themselves (the templates just above),
-// reasoning that a leaner branch could not cost more than the register-cliff
-// a fourth *tiled* specialization already measured. It was wrong, and not
-// for that reason: `moe_expert_ffn`/`moe_expert_down`'s own register counts
-// did not move (`ptxas -v`: 80 and 77->75), but the change regressed N=8 by
-// 9.5% anyway (170.7 -> 154.4 tok/s, `bench_decode_batch`, ctx 2,048) --
-// even gated fully off at that width by a host-known `valid_tokens`
-// threshold, so the branch was provably never *taken* there. `ptxas -v` on
-// `moe_expert_ffn_mma`, a kernel this change's diff never touched a line
-// of, explains it: 80 registers before, **126 after** -- adding text to
-// `tile_gemm_pair`/`tile_gemm_single` shifted register allocation for an
-// unrelated `__global__` function compiled from the same `MOE_SRC` string,
-// and N=8 with Q6_K gate/up (`MMA_MIN_TOKENS` is 8) decodes through
-// `moe_expert_ffn_mma`, not the tiled kernels the earlier diff's own
-// differential and benchmark coverage was checking. See "MoE's small-bucket
-// GEMV..." in docs/BENCHMARKS.md for the full account.
+// These are separate helpers, not a `TM == 1` branch inside
+// `tile_gemm_pair`/`tile_gemm_single`: that was tried and regressed N=8 by
+// 9.5% (170.7 -> 154.4 tok/s, `bench_decode_batch`, ctx 2,048) even with the
+// branch never taken there. `moe_expert_ffn`/`moe_expert_down`'s register
+// counts did not move (`ptxas -v`: 80 and 77->75), but `moe_expert_ffn_mma`,
+// untouched by the diff, went from 80 registers to 126: text added to those
+// templates shifted register allocation for an unrelated `__global__`
+// compiled from the same `MOE_SRC` string, and N=8 with Q6_K gate/up
+// (`MMA_MIN_TOKENS` is 8) decodes through it. See "MoE's small-bucket
+// GEMV..." in docs/BENCHMARKS.md.
 //
 // One live row, read directly rather than staged through
-// `prefetch_tile`/`commit_tile` -- the same pattern `moe_expert_ffn_gemv`
-// already proves at N=1, generalized to the batched `bm == 1` case `N` 2-4
-// hits almost every dispatch bucket. `bm == 1` (see `live_tile_rows`) is
-// only reachable with `rows[0] >= 0`: the defensive `rows[0] < 0` branch
-// below can never execute, kept only because a future change to
-// `live_tile_rows`'s contract should fail loud rather than read garbage.
-// Bit-exact with what `tile_gemm_pair<1>`/`tile_gemm_single<1>` would
-// produce: the same `float4` value at row 0, position `j0 + 4*lane`, either
-// staged through shared memory first or read directly, the same
-// accumulation order, and `x + 0.0f == x` in IEEE 754 for a padding
-// contribution either way.
+// `prefetch_tile`/`commit_tile` -- `moe_expert_ffn_gemv`'s N=1 pattern,
+// generalized to the batched `bm == 1` case that N 2-4 hits in almost every
+// dispatch bucket. `bm == 1` (see `live_tile_rows`) implies `rows[0] >= 0`;
+// the `rows[0] < 0` branch is defensive, so a change to that contract reads
+// zeros rather than garbage.
+// Bit-exact with `tile_gemm_pair<1>`/`tile_gemm_single<1>`: the same
+// `float4` at row 0, position `j0 + 4*lane`, the same accumulation order,
+// and `x + 0.0f == x` for a padding contribution either way.
 template<int GQ, int UQ>
 __device__ __forceinline__ void tile_gemm_pair_direct1(
     const unsigned char* __restrict__ gate_q,
@@ -87,10 +77,8 @@ __device__ __forceinline__ void tile_gemm_single_direct1(
     warp_reduce_tile<1>(ad);
 }
 
-// Q6-only decode contraction. The general direct helper above carries both
-// unpack families because its quant code is a runtime argument; this entry
-// point is selected only when setup has proved gate and up are both Q6_K,
-// so it also fixes the aligned-delta unpack rather than templating on it.
+// Q6-only decode contraction, selected only when setup has proved gate and
+// up are both Q6_K, so it fixes the aligned-delta unpack.
 __device__ __forceinline__ void tile_gemm_pair_direct1_q6(
     const unsigned char* __restrict__ gate_q,
     const unsigned char* __restrict__ up_q,

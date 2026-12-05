@@ -6,39 +6,31 @@
 // `ffn_*_exps` as a *mixture* of Q4_K, Q5_K and Q6_K depending on the layer,
 // so an engine reading only Q6_K and Q8_0 cannot load one at all.
 //
-// **These are reached only from `dequant_tile_community` below, which only the
-// `_community` kernels call.** That separation is the whole design and it was
-// paid for: an attempt (2238d5d, reverted in 40f7fc6) added these three as
-// arms of the tuned kernels' prologue. That function was `__forceinline__`
-// with a *runtime* `quant`, so every arm it named was emitted at every one of
-// its nine call sites -- five unpack bodies where two had been. It cost
+// These are reached only from `dequant_tile_community` below, which only the
+// `_community` kernels call. Adding them as arms of the tuned kernels'
+// `__forceinline__` prologue behind a *runtime* `quant` (2238d5d, reverted in
+// 40f7fc6) emitted every arm at each of its nine call sites: it cost
 // `moe_shared_ffn_gemv` +20 registers, `moe_expert_ffn_flat` +18,
 // `moe_expert_ffn` +16, `moe_expert_ffn_gemv` +11, moved twenty kernels, and
-// measured -5.05% on an Ornith N=3 2K decode step. `__noinline__` to contain
-// it was worse (+44 and +38), because a device call spills live values across
-// the ABI boundary. See BENCHMARKS.md's WHY NOT row.
+// measured -5.05% on an Ornith N=3 2K decode step. `__noinline__` was worse
+// (+44 and +38): a device call spills live values across the ABI boundary.
+// See BENCHMARKS.md's WHY NOT row.
 //
-// So the tuned kernels' prologue (`dequant_tile_ct` below) takes the format
-// at compile time and the tuned kernels instantiate it at Q6_K and Q8_0 only:
-// nothing on the shipped path can see this code.
+// So the tuned prologue (`dequant_tile_ct` below) takes the format at compile
+// time and the tuned kernels instantiate it at Q6_K and Q8_0 only.
 //
-// All three keep the tile contract the Q6_K prologue established: `i0` is a
-// multiple of MOE_TK, a lane owns the four *consecutive* elements
-// `4L .. 4L+3`, and because `4L % 32` is at most 28 those four never cross a
-// 32-element group boundary. That is what lets each read its scale once per
-// tile instead of once per element.
+// All keep the Q6_K prologue's tile contract: `i0` is a multiple of MOE_TK, a
+// lane owns the four *consecutive* elements `4L .. 4L+3`, and since `4L % 32`
+// is at most 28 those never cross a 32-element group boundary, so each reads
+// its scale once per tile.
 
 // The affine reconstruction, with its rounding pinned.
 //
-// Q4_K and Q5_K are `d*sc*q - dmin*m`, and nvcc will contract that subtraction
+// Q4_K and Q5_K are `d*sc*q - dmin*m`; nvcc would contract the subtraction
 // into `fma(d1, q, -m1)`, which rounds once where `dequantize_row_q4_K` rounds
-// twice. That is a divergence in the weight itself, so it is pinned with
-// `mul.rn`/`sub.rn`. Both instructions were going to be issued anyway; the
-// only thing given up is the compiler's freedom to be wrong. Q6_K and Q8_0
-// need none of this because their reconstructions have no addition at all.
-//
-// Inline PTX rather than `__fmul_rn`/`__fsub_rn` because NVRTC compiles from a
-// string with no include path.
+// twice -- a divergence in the weight itself, so it is pinned with
+// `mul.rn`/`sub.rn`. Q6_K and Q8_0 have no addition and need none of this.
+// Inline PTX rather than `__fmul_rn`/`__fsub_rn`: NVRTC has no include path.
 __device__ __forceinline__ float moe_affine_value(float d1, int code, float m1) {
     float c = (float)code;
     float t, r;
@@ -113,8 +105,7 @@ __device__ __forceinline__ void dequant_tile_k_affine(
     float dmin = load_half_le(base + 2);
     int sc, m;
     moe_scale_min_k4(js, base + 4, &sc, &m);
-    // Hoisted: all four elements of the tile share one group, so they share
-    // one scale and one min. Same lever as the Q6_K prologue's hoisted header.
+    // Hoisted: the tile's four elements share one group's scale and min.
     float d1 = d * (float)sc;
     float m1 = dmin * (float)m;
 
@@ -172,20 +163,15 @@ __device__ __forceinline__ void dequant_tile_iq4_xs(
     }
 }
 
-// The community ladder. All six formats, in its own function, called only
-// from the `_community` kernels -- so the tuned kernels' `dequant_tile_ct`
-// below pays nothing for any of this existing.
+// The community ladder: all six formats behind a runtime `quant`, called only
+// from the `_community` kernels (four call sites, all on the slow path).
 //
-// It names Q6_K and Q8_0 as well as the three new ones because a *pair* can be
-// mixed: `Q4_K_M` gives some layers a Q4_K `ffn_gate_exps` beside a Q6_K
-// `ffn_up_exps`, and one kernel reads both. Five arms here cost nothing --
-// this function has exactly four call sites, all inside kernels that are the
-// slow path by construction -- where the same five arms behind a runtime
-// `quant` in the tuned prologue cost 5.05% of a decode step.
+// It names Q6_K and Q8_0 too because a *pair* can be mixed: `Q4_K_M` gives
+// some layers a Q4_K `ffn_gate_exps` beside a Q6_K `ffn_up_exps`, and one
+// kernel reads both.
 //
-// The codes are `ExpertQuant::code()`; a mismatch between the two lists reads
-// every expert of the swapped formats as the other one, which is finite and
-// wrongly scaled rather than a crash.
+// The codes are `ExpertQuant::code()`; a mismatch reads every expert of the
+// swapped formats as the other one -- finite and wrongly scaled, not a crash.
 __device__ __forceinline__ void dequant_tile_community(
     const unsigned char* __restrict__ src, int quant, long long i0, int wlane, float* out
 ) {
@@ -199,17 +185,9 @@ __device__ __forceinline__ void dequant_tile_community(
 
 // The GEMM prologue, with the format as a **compile-time** parameter.
 //
-// A runtime-`quant` form of this `__forceinline__` function, with the format
-// in a register, emits every arm it names at every one of its call sites and
-// the arms pay for each other -- three added formats cost the two already there
-// up to +20 registers and 5.05% of a decode step. With `Q` a template
-// parameter each instantiation contains exactly one unpacker and the branch
-// is gone before ptxas sees it, so the cost of naming a format is borne only
-// by the kernels instantiated at it.
-//
-// The codes match `ExpertQuant::code()`: a swap reads every expert of both
-// formats as the other one -- finite, wrongly scaled weights rather than a
-// crash.
+// With `Q` a template parameter each instantiation contains exactly one
+// unpacker; the runtime-`quant` form cost up to +20 registers and 5.05% of a
+// decode step (see the banner above). Codes match `ExpertQuant::code()`.
 template<int Q>
 __device__ __forceinline__ void dequant_tile_ct(
     const unsigned char* __restrict__ src, long long i0, int wlane, float* out

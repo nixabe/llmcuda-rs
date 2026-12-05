@@ -2,11 +2,9 @@
 // above with the contraction running over `intermediate` instead of `hidden`.
 //
 // Writes each (token, k) contribution to its own slice of `partial` rather
-// than accumulating into the output with atomics. Two reasons: atomicAdd
-// makes the summation order non-deterministic, so the same input would give
-// bit-different output run to run; and the deterministic reduction
-// (`moe_reduce`) can then sum in ascending k, matching the reference's
-// per-token loop.
+// than accumulating with atomics: atomicAdd makes the summation order, and
+// so the output bits, vary run to run, and `moe_reduce` can then sum in
+// ascending k, matching the reference's per-token loop.
 //
 // Padding slots read `inter` as zero rather than as whatever the previous
 // step left there, and `store_slot_contribution` drops their output entirely.
@@ -57,9 +55,7 @@ __device__ __forceinline__ void moe_expert_down_impl(
         __syncthreads();
 
         int bm = live_tile_rows(rows);
-        // Same wasted second pass as `moe_expert_ffn` above, and the same
-        // fix: skip a tile that is entirely the padding sentinel rather than
-        // dequantizing and contracting the down-projection stack against it.
+        // Skip an all-padding tile, as `moe_expert_ffn` does.
         if (bm == 0) continue;
         float ad[MOE_TM];
 #define MOE_DOWN_TILE(TM) tile_gemm_single<TM, Q>(                            \

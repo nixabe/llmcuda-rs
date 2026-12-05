@@ -20,49 +20,41 @@ __device__ __forceinline__ void store_slot_contribution(
 // checks it, because a larger dispatch block would silently drop its tail.
 //
 // 64, not 32: this kernel is bandwidth-bound on the *weight* tile it stages
-// (see `MOE_MMA_BLOCKS_PER_SM` below), so the arithmetic intensity that
-// matters is how many dispatch slots share one staged weight tile before it
-// is discarded. Doubling `M` halves the weight-tile loads per routed token
-// for any expert with enough traffic to fill more than one tile, at the
-// cost of the occupancy `MOE_MMA_BLOCKS_PER_SM` gives up to make room for
-// the wider `sa`/`sas`/`rows` tiles. See "Widening M on the routed-expert
-// MMA kernels" in docs/BENCHMARKS.md for the traffic argument and the
-// measurement against the occupancy loss.
+// (see `MOE_MMA_BLOCKS_PER_SM` below), so what matters is how many dispatch
+// slots share one staged weight tile. Doubling `M` halves the weight-tile
+// loads per routed token for an expert that fills more than one tile, at the
+// cost of the occupancy `MOE_MMA_BLOCKS_PER_SM` gives up. See "Widening M on
+// the routed-expert MMA kernels" in docs/BENCHMARKS.md.
 #define MOE_MMA_M     64
 #define MOE_MMA_MF    (MOE_MMA_M / 8)
-// Contraction staged per trip: one Q6_K *half*, which is the unit the format's
-// `ql`/`qh` split is addressed in. Half a superblock rather than a whole one
-// halves the shared footprint for no extra loop overhead.
+// Contraction staged per trip: one Q6_K *half*, the unit the format's
+// `ql`/`qh` split is addressed in. Half the shared footprint of a whole
+// superblock for no extra loop overhead.
 #define MOE_MMA_KC    128
 
 // Bytes per staged activation row.
 //
-// 144 and not `MOE_MMA_KC`. A 128-byte row stride is exactly 32 shared banks,
-// and the fragment load `sa + (mf * 8 + arow) * stride + kk + quad` varies
-// `arow` over eight rows and `quad` over four words -- so with a 32-word
-// stride all eight rows land on the same four banks and every one of these
-// loads is an **eight-way conflict**, on the kernel that is a quarter of
-// prefill. 144 bytes is 36 words and `36 mod 32 = 4`, so row `i` starts four
-// banks along from row `i - 1` and the eight rows tile the 32 banks exactly
-// once. The sixteen wasted bytes a row buy a conflict-free load.
+// 144 and not `MOE_MMA_KC`. A 128-byte stride is exactly 32 shared banks, and
+// the fragment load `sa + (mf * 8 + arow) * stride + kk + quad` varies `arow`
+// over eight rows and `quad` over four words, so all eight rows would land on
+// the same four banks: an eight-way conflict on the kernel that is a quarter
+// of prefill. 144 bytes is 36 words, `36 mod 32 = 4`, so each row starts four
+// banks along from the last and the eight tile the 32 banks exactly once.
 #define MOE_MMA_ASTRIDE (MOE_MMA_KC + 16)
 
 // Bytes per staged weight row: 64 of `ql`, then 32 of `qh` at offset 64.
 //
 // 112 and not the 96 the payload needs. The operand load varies the row over
-// eight values and the word within a row over four, so a conflict-free stride
-// has to send each row exactly four banks along from the last: **the stride in
-// words must be 4 mod 32**. 112 bytes is 28 words, `28 * i mod 32` walks
-// 0, 28, 24, ..., 4, and the four words each row contributes fill the gaps, so
-// the warp's 32 lanes tile the 32 banks exactly once.
+// eight values and the word within a row over four, so a conflict-free
+// stride in words must be +-4 mod 32: 112 bytes is 28 words,
+// `28 * i mod 32` walks 0, 28, 24, ..., 4, and each row's four words fill
+// the gaps, so the warp's 32 lanes tile the 32 banks exactly once.
 //
-// 96 is 24 words and `gcd(24, 32) = 8`, which collapses the eight rows into
-// four bank groups -- a two-way conflict. 100 was the first fix and only
-// spread the rows: 25 is coprime with 32 so the eight row bases are distinct,
-// but they are not four apart, and three of the eight collided once the word
-// offset was added. Worth about nothing next to
-// `MOE_MMA_ASTRIDE`, and kept because it is the shape that is provably right
-// rather than the shape that happened to measure the same.
+// 96 is 24 words and `gcd(24, 32) = 8`: four bank groups, a two-way conflict.
+// 100 (25 words, coprime with 32) gives distinct row bases that are not four
+// apart, and three of the eight collided once the word offset was added.
+// Measured worth about nothing next to `MOE_MMA_ASTRIDE`; kept because it is
+// provably conflict-free.
 #define MOE_MMA_WSTRIDE 112
 // Bytes per staged scale row: 8 int8 sub-scales, then the fp32 superblock
 // delta at offset 8 (which is where the 4-byte alignment requirement lands).
@@ -71,17 +63,15 @@ __device__ __forceinline__ void store_slot_contribution(
 // Two blocks per SM, asked for explicitly.
 //
 // This kernel is bandwidth-bound, not compute-bound: at 512 tokens it moves
-// 470 MB of Q6_K per layer and issues about 5% of the card's int8 throughput
-// doing it, so what it needs from the scheduler is loads in flight, and what
-// puts loads in flight is resident warps. At `MOE_MMA_M` 32 its shared
-// footprint was 21,760 bytes and three blocks fit Turing's 65,536 with 256
-// to spare. At `MOE_MMA_M` 64 -- see that constant's own comment for why --
-// the footprint is 27,136 bytes: three would need 81,408, past the ceiling,
-// so the occupancy target drops to two (54,272, with 11,264 to spare) and
-// ptxas is told to fit registers for two blocks rather than three.
+// 470 MB of Q6_K per layer at about 5% of the card's int8 throughput, so it
+// needs loads in flight, which means resident warps. At `MOE_MMA_M` 32 the
+// shared footprint is 21,760 bytes and three blocks fit Turing's 65,536 with
+// 256 to spare. At `MOE_MMA_M` 64 it is 27,136 bytes: three would need
+// 81,408, so the target is two (54,272, with 11,264 to spare) and ptxas fits
+// registers for two blocks.
 //
-// The second argument is the one that matters. The first is redundant with the
-// launch's `block_dim` and is stated so the pair cannot drift apart silently.
+// In `__launch_bounds__` the second argument is the one that matters; the
+// first restates the launch's `block_dim` so the pair cannot drift apart.
 #define MOE_MMA_BLOCKS_PER_SM 2
 
 // Bytes per staged weight row: MOE_MMA_KC quants, then one fp32 scale per 32
@@ -92,20 +82,15 @@ __device__ __forceinline__ void store_slot_contribution(
 #define MOE_MMA_DSTRIDE (MOE_MMA_KC + (MOE_MMA_KC / 32) * 4)
 
 // Three blocks per SM, for the same reason the gate/up kernel asks for two.
-// Q8_0 stages one weight tile rather than two, so at `MOE_MMA_M` 32 this
-// kernel's footprint was 14,720 bytes and four fit in 65,536 with room left;
-// at `MOE_MMA_M` 64 it is 20,224 bytes, four would need 80,896 past the
-// ceiling, and three fits with 4,864 to spare.
+// Q8_0 stages one weight tile, so at `MOE_MMA_M` 32 the footprint is 14,720
+// bytes and four fit in 65,536; at `MOE_MMA_M` 64 it is 20,224 bytes, four
+// would need 80,896, and three fits with 4,864 to spare.
 #define MOE_DOWN_BLOCKS_PER_SM 3
 
-// The routed-expert MMA bodies, templated on the dispatch-slot ceiling
-// `M` (and its accumulator-array size `MF`, always `M/8`) so the two
-// occupancy targets below -- `M` 32 at three blocks/SM, `M` 64 at two --
-// compile from one written body instead of two hand-kept copies of ~300
-// lines of staging and MMA logic apiece. Outside `extern "C"` like every
-// other template in this file (`tile_gemm_pair` above): a template needs
-// C++ linkage, and neither body is ever looked up by name from the host --
-// only the `__global__` wrappers just inside `extern "C"` below are.
+// The routed-expert MMA bodies, templated on the dispatch-slot ceiling `M`
+// (and accumulator-array size `MF`, always `M/8`) so both occupancy targets
+// -- `M` 32 at three blocks/SM, `M` 64 at two -- compile from one body. The
+// host looks up only the `__global__` wrappers inside `extern "C"` below.
 template<int M, int MF, bool FUSE_IQ = false>
 __device__ __forceinline__ void
 moe_expert_ffn_mma_impl(
@@ -152,9 +137,8 @@ moe_expert_ffn_mma_impl(
     __syncthreads();
 
     // Lane roles. The operand split (stride 4) and the accumulator split
-    // (stride 2) are different, which is the characteristic MMA trap: `nload`
-    // is the row this lane *loads* an operand for, `ccol` the two columns it
-    // *owns* in the accumulator. They are not the same rows.
+    // (stride 2) differ: `nload` is the row this lane *loads* an operand for,
+    // `ccol` the two columns it *owns* in the accumulator.
     int nload = warp * MOE_MMA_N + (lane >> 2);
     int arow  = lane >> 2;
     int quad  = (lane & 3) * 4;
@@ -174,29 +158,24 @@ moe_expert_ffn_mma_impl(
     for (int kc = 0; kc < hidden; kc += MOE_MMA_KC) {
         __syncthreads();
 
-        // Stage the weights. This is the whole point of the rewrite: read
-        // straight from global in the fragment layout and consecutive lanes
-        // land on rows `hidden` elements apart, so every four-byte operand
-        // costs a full 32-byte sector and eight-ninths of the fetch is
-        // thrown away. Here a warp walks one row's bytes contiguously — one
-        // sector per 32 lanes — and the scatter happens in shared, which has
-        // no coalescing to lose.
-        // Eight rows per instruction, not one row per four.
+        // Stage the weights. Read straight from global in the fragment
+        // layout, consecutive lanes land on rows `hidden` elements apart and
+        // every four-byte operand costs a full 32-byte sector; staged, the
+        // rows' bytes are read contiguously and the scatter happens in
+        // shared, which has no coalescing to lose.
         //
-        // A warp stages exactly the eight rows it will compute with, and the
-        // lane split is `row = lane & 7`, `chunk = lane >> 3`. That does two
-        // things at once. The global side becomes `int4`: with the device
-        // stride padded to 224 every field of every superblock is 16-byte
-        // aligned, so 8 rows x 64 bytes of `ql` is one load where the 210-byte
-        // file layout forced 16-bit loads and eight of them. The shared side
-        // becomes conflict-free: a 128-bit store is serviced eight lanes at a
-        // time and those eight lanes hold eight *different* rows, so with a
-        // stride of 28 words -- `28 mod 32 = -4` -- each lane's four banks sit
-        // four along from the last and the eight tile the 32 banks exactly.
+        // A warp stages exactly the eight rows it will compute with, split
+        // `row = lane & 7`, `chunk = lane >> 3`. The global side is `int4`:
+        // with the device stride padded to 224 every field of every
+        // superblock is 16-byte aligned, so 8 rows x 64 bytes of `ql` is one
+        // load where the 210-byte file layout forced eight 16-bit ones. The
+        // shared side is conflict-free: a 128-bit store is serviced eight
+        // lanes at a time, those lanes hold eight *different* rows, and with
+        // a 28-word stride (`28 mod 32 = -4`) they tile the 32 banks exactly.
         //
-        // Staging measured 32 ms of this kernel's 62 and stayed that expensive
-        // with every byte already in L1, so what it cost was the count of
-        // loads. Four per row per matrix becomes four per *eight* rows.
+        // Staging measured 32 ms of this kernel's 62 even with every byte in
+        // L1, so its cost was the load count: four per row per matrix
+        // became four per *eight* rows.
         int half = (kc >> 7) & 1;
         {
             int jq = lane & 7;
@@ -231,9 +210,8 @@ moe_expert_ffn_mma_impl(
                     *(float*)(ssu + rq * MOE_MMA_SSTRIDE + 8) =
                         half_bits_to_float(*(const unsigned short*)(uq + 208));
                 } else {
-                    // A row past `intermediate` contributes nothing, and
-                    // zeroing the *scale* is enough to guarantee that without
-                    // zeroing 96 bytes of quants: every product it feeds is
+                    // A row past `intermediate` contributes nothing; zeroing
+                    // its *scale* is enough, since every product it feeds is
                     // multiplied by it.
                     *(float*)(ssg + rq * MOE_MMA_SSTRIDE + 8) = 0.0f;
                     *(float*)(ssu + rq * MOE_MMA_SSTRIDE + 8) = 0.0f;
@@ -242,9 +220,8 @@ moe_expert_ffn_mma_impl(
         }
 
         // Stage the activations as words: `hidden` and `MOE_MMA_KC` are
-        // multiples of 4, so every one of these is aligned. A padding slot
-        // stages zeros, which makes its products exactly zero and keeps the
-        // inner loop branch-free.
+        // multiples of 4, so each is aligned. A padding slot stages zeros,
+        // so its products are exactly zero and the inner loop is branch-free.
         for (int idx = tid; idx < M * (MOE_MMA_KC / 4); idx += blockDim.x) {
             int m  = idx / (MOE_MMA_KC / 4);
             int k4 = (idx % (MOE_MMA_KC / 4)) * 4;
@@ -263,8 +240,7 @@ moe_expert_ffn_mma_impl(
         }
         __syncthreads();
 
-        // Hoisted: the superblock delta moves once per staged half, not once
-        // per sub-block.
+        // Hoisted: the superblock delta moves once per staged half.
         float dg0 = *(const float*)(ssg + ccol * MOE_MMA_SSTRIDE + 8);
         float dg1 = *(const float*)(ssg + (ccol + 1) * MOE_MMA_SSTRIDE + 8);
         float du0 = *(const float*)(ssu + ccol * MOE_MMA_SSTRIDE + 8);
@@ -305,10 +281,8 @@ moe_expert_ffn_mma_impl(
                 int grp = rp >> 5;
                 int l   = rp & 31;
                 int shift = 2 * grp;
-                // `l` is a multiple of 4 and the shared stride is too, so these
-                // are aligned word loads where the equivalent global reads had to
-                // be assembled byte by byte: Q6_K's 210-byte block stride leaves
-                // no alignment to rely on, but a layout this kernel chose does.
+                // `l` and the shared stride are multiples of 4, so these are
+                // aligned word loads.
                 unsigned int qlg = *(const unsigned int*)(
                     swg + nload * MOE_MMA_WSTRIDE + ((grp & 1) ? l + 32 : l));
                 unsigned int qhg = *(const unsigned int*)(
@@ -318,9 +292,8 @@ moe_expert_ffn_mma_impl(
                 unsigned int qhu = *(const unsigned int*)(
                     swu + nload * MOE_MMA_WSTRIDE + 64 + l);
 
-                // Four Q6_K codes to four signed bytes with no per-element work
-                // at all. Every step below acts on all four lanes of the word at
-                // once, and none of them can carry a bit across a byte boundary:
+                // Four Q6_K codes to four signed bytes at word width; no step
+                // can carry a bit across a byte boundary:
                 //
                 //   nibble   `(q >> 4) & 0x0F0F0F0F` takes bits 4..7 of each byte
                 //   high two `(qh >> shift) & 0x03030303`, shift <= 6, so bits
@@ -332,10 +305,9 @@ moe_expert_ffn_mma_impl(
                 //   extend   bit 5 is now the sign; copying it into bits 6 and 7
                 //            with two shifted ORs widens all four to int8
                 //
-                // Nine word operations per matrix where the per-element loop
-                // needed about forty, on the kernel that is 25% of prefill. The
-                // byte patterns are identical, so the MMA sees the same operands
-                // it always did.
+                // Nine word operations per matrix where a per-element loop
+                // needs about forty, on the kernel that is 25% of prefill. The
+                // byte patterns, and so the MMA operands, are identical.
                 unsigned int tg = ((((grp < 2) ? qlg : (qlg >> 4)) & 0x0F0F0F0Fu)
                     | (((qhg >> shift) & 0x03030303u) << 4)) ^ 0x20202020u;
                 unsigned int tu = ((((grp < 2) ? qlu : (qlu >> 4)) & 0x0F0F0F0Fu)
@@ -381,14 +353,13 @@ moe_expert_ffn_mma_impl(
         }
     }
 
-    // The k-loop's own barriers sit at the TOP of each staging trip, so
-    // nothing orders the last trip's consume phase against what comes next.
-    // The FUSE_IQ tile below reuses the staging allocation, and without this
-    // barrier a warp that finished its fragments early overwrites staged
-    // weight and activation bytes a sibling warp is still contracting. The
-    // corruption pattern follows the block schedule, so it changes with the
-    // pass width and reads as flattening error. The non-fused instantiation
-    // writes only to global `inter` and needs no barrier here.
+    // The k-loop's barriers sit at the TOP of each staging trip, so nothing
+    // orders the last trip's consume phase against what follows. The FUSE_IQ
+    // tile below reuses the staging allocation: without this barrier a warp
+    // that finished early overwrites staged bytes a sibling warp is still
+    // contracting, and the corruption follows the block schedule, so it
+    // reads as flattening error. The non-fused instantiation writes only to
+    // global `inter` and needs no barrier.
     if constexpr (FUSE_IQ) {
         __syncthreads();
     }
@@ -410,10 +381,10 @@ moe_expert_ffn_mma_impl(
                     float act = g / (1.0f + expf(-g));
                     float v = act * u;
                     if constexpr (FUSE_IQ) {
-                        // The contraction staging is dead here. Reuse its
-                        // allocation as one complete [M, 64] output tile so
-                        // each 32-column Q8 block can reduce its absmax in a
-                        // warp without a global fp32 round trip.
+                        // The contraction staging is dead: reuse it as one
+                        // [M, 64] output tile so each 32-column Q8 block
+                        // reduces its absmax in a warp, with no global fp32
+                        // round trip.
                         ((float*)llmcuda_shared)[m * MOE_MMA_ROWS + ccol + j] = v;
                     } else {
                         inter[((long long)blk * block_size + m) * intermediate + n] = v;
@@ -515,24 +486,18 @@ moe_expert_down_mma_impl(
             if (n < hidden) {
                 const unsigned char* src =
                     down_q + ((ebase + (long long)n * intermediate + kc) >> 5) * 34;
-                // Each trip reads 32 bytes contiguous within one block, so the
-                // fetch coalesces even though the block stride does not let it
-                // be a word load.
-                // Two bytes per lane. The quants of a Q8_0 block start at
-                // byte 2 of a 34-byte block, so they are even-aligned and
-                // never word-aligned; 16-bit is the widest legal load, and it
-                // halves the instructions this copy costs.
+                // Two bytes per lane, 32 contiguous bytes of one block per
+                // trip, so the fetch coalesces. A Q8_0 block's quants start
+                // at byte 2 of 34: even-aligned, never word-aligned, so
+                // 16-bit is the widest legal load.
                 for (int t = lane * 2; t < MOE_MMA_KC; t += 64) {
                     *(unsigned short*)(sw + r * MOE_MMA_DSTRIDE + t) =
                         *(const unsigned short*)(src + (t >> 5) * 34 + 2 + (t & 31));
                 }
                 if (lane < (MOE_MMA_KC / 32)) {
                     // One 16-bit load, not `load_half_le`'s two 8-bit ones: a
-                    // Q8_0 block starts on an even byte, so the fp16 scale at
-                    // its head is 2-byte aligned even though the 34-byte
-                    // stride never makes it 4-byte aligned. Staging is what
-                    // this kernel spends its time on, and this is one of the
-                    // four loads a row was costing.
+                    // Q8_0 block starts on an even byte, so its fp16 scale is
+                    // 2-byte aligned.
                     *(float*)(sw + r * MOE_MMA_DSTRIDE + MOE_MMA_KC + lane * 4) =
                         half_bits_to_float(*(const unsigned short*)(src + lane * 34));
                 }

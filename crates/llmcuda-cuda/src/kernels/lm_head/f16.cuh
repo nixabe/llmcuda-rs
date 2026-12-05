@@ -2,23 +2,22 @@
 // The same GEMV over an F16 weight tensor.
 // ---------------------------------------------------------------------------
 //
-// Structurally the bf16 body with one line changed: an IEEE half needs a real
-// conversion where bf16 needs only a shift. Everything else — 8 elements per
-// lane in one `uint4`, 256 per warp per step, no staging and no alignment
-// prologue — holds for exactly the same reason, because an f16 row is dense
-// and `hidden` is a multiple of 512.
+// The bf16 body with one line changed: an IEEE half needs a real conversion
+// where bf16 needs only a shift. The rest -- 8 elements per lane in one
+// `uint4`, 256 per warp per step, no staging and no alignment prologue --
+// holds for the same reason: an f16 row is dense and `hidden` is a multiple
+// of 512.
 //
-// It is a separate body rather than a template parameter over the bf16 one on
-// purpose. The bf16 GEMV serves `qwen35`'s head and its attn_q/k/v — 2.54 GiB
-// of the shipped dense model — and it has **no differential test of its own**
-// in `crates/llmcuda-engine/tests`. Refactoring a live, unguarded path to save
-// forty lines trades a real risk for a cosmetic gain. If a bf16 differential
-// lands later, folding the two together is a safe follow-up.
+// A separate body rather than a template parameter over the bf16 one on
+// purpose. The bf16 GEMV serves `qwen35`'s head and its attn_q/k/v -- 2.54
+// GiB of the shipped dense model -- and has no differential test of its own
+// in `crates/llmcuda-engine/tests`, so it is not refactored to save forty
+// lines. If a bf16 differential lands, folding the two is a safe follow-up.
 //
 // `cvt.f32.f16` rather than a hand-rolled widening: NVRTC has no include path
 // so `__half2float` is unreachable, and the hardware instruction gets
-// subnormal halves right, which a shift-and-mask version has to be told about.
-// The quantizer emits subnormals for near-zero values, so that path is live.
+// subnormal halves right. The quantizer emits subnormals for near-zero
+// values, so that path is live.
 __device__ __forceinline__ float widen_f16(unsigned int bits) {
     unsigned short h = (unsigned short)(bits & 0xFFFFu);
     float f;

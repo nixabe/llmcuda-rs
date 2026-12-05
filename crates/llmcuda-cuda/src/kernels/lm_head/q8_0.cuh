@@ -5,10 +5,9 @@
 
 // Reinterpret two little-endian bytes as an IEEE half and widen to float.
 //
-// Copied verbatim from `kernels/dequant.rs`. NVRTC compiles from a string
-// with no include path, so <cuda_fp16.h> is unreachable and `__half2float`
-// is not available; `cvt.f32.f16` is the same hardware conversion it lowers
-// to, which is what makes the widening bit-identical to the host's.
+// Copied verbatim from `kernels/dequant.rs`. NVRTC has no include path, so
+// `__half2float` is unavailable; `cvt.f32.f16` is the hardware conversion it
+// lowers to, which makes the widening bit-identical to the host's.
 __device__ __forceinline__ float load_half_le(const unsigned char* p) {
     unsigned short bits = (unsigned short)p[0] | ((unsigned short)p[1] << 8);
     float f;
@@ -21,15 +20,13 @@ __device__ __forceinline__ float load_half_le(const unsigned char* p) {
 // grid.x  : ceil(vocab / (warps_per_block * RT))
 // blockDim: (32, warps_per_block)
 //
-// RT is the register tile over rows the module docs name as the next lever
-// past the batch tile: past BT = 1 the activation loads scale with BT while
-// the weight read does not, so a second row per warp lets one `float4`
-// activation load feed two rows' FMAs and halves the activation-pipe traffic
-// per weight element. The weight traffic itself is unchanged — different
-// rows are different bytes — which is why RT tiles the *activation* cost
-// only. RT > 1 requires `vocab % RT == 0` (the launch path checks it), so
-// every row of a warp's group is live together and no per-row guard is
-// needed inside the loop.
+// RT is the register tile over rows: past BT = 1 the activation loads scale
+// with BT while the weight read does not, so a second row per warp lets one
+// `float4` activation load feed two rows' FMAs and halves the activation-pipe
+// traffic per weight element. The weight traffic is unchanged -- different
+// rows are different bytes. RT > 1 requires `vocab % RT == 0` (the launch
+// path checks it), so a warp's rows are live together and the loop needs no
+// per-row guard.
 //
 // `weight` is the raw Q8_0 tensor exactly as it appears in the GGUF file,
 // [vocab][hidden] with hidden fastest-varying (GGUF dims [2048, 248320]), so
@@ -37,19 +34,18 @@ __device__ __forceinline__ float load_half_le(const unsigned char* p) {
 //
 // `hidden_states` is [max_tokens][hidden_dim] and `logits` is
 // [max_tokens][vocab]; `token_base` selects this tile's slice of both. The
-// tile is a *host* decision, not a device-side gate as in `moe.rs` — the LM
-// head has no indirection to build and runs once per step rather than once
-// per layer, and at decode the token count is fixed by the step shape, so
-// the launch sequence is constant across replays of a given shape.
+// tile is a *host* decision, not a device-side gate as in `moe.rs`: the LM
+// head has no indirection to build, and at decode the token count is fixed
+// by the step shape, so the launch sequence is constant across replays of a
+// given shape.
 //
-// The dequant prologue is `moe.rs`'s `q8_0_element`, specialized to the
-// sequential walk: the delta is loaded once per block instead of once per
-// element, and the operand order `(float)q * d` is preserved because that is
-// what makes the weight bit-identical to the scalar reference.
+// The dequant is `moe.rs`'s `q8_0_element` specialized to the sequential
+// walk: the delta is loaded once per block instead of once per element, and
+// the operand order `(float)q * d` is preserved because that is what makes
+// the weight bit-identical to the scalar reference.
 //
-// THE ALIGNMENT STAGE is the reason this kernel is not a plain byte-load
-// loop, and it is worth 1.9x on real hardware -- see the module docs for the
-// measurement. Global memory is read only through 16-byte `uint4` loads at
+// The alignment stage is worth 1.9x on real hardware (measurement in the
+// module docs). Global memory is read only through 16-byte `uint4` loads at
 // 32-byte-aligned addresses, into a per-warp shared-memory buffer; the
 // 34-byte-granular unpacking then happens against shared memory, where
 // alignment costs nothing.
@@ -63,9 +59,8 @@ __device__ __forceinline__ void lm_head_rows(
     float* __restrict__ logits
 ) {
     // One staging buffer per warp: LM_HEAD_STAGE_U4 uint4 (544 B) per row.
-    // Declared as uint4 rather than unsigned char so the array's 16-byte
-    // alignment is a property of its type, which is what every vector load
-    // and store below depends on.
+    // Declared `uint4` so the 16-byte alignment every vector load and store
+    // below depends on is a property of the type.
     extern __shared__ uint4 lm_head_stage[];
 
     int row = (blockIdx.x * blockDim.y + threadIdx.y) * RT;
@@ -74,12 +69,11 @@ __device__ __forceinline__ void lm_head_rows(
     const unsigned char* mine = (const unsigned char*)s4;
 
     // Uniform across the warp: blockDim.x is exactly one warp, so `row`
-    // depends only on threadIdx.y. The early return therefore never strands
-    // a lane inside a warp barrier or the shuffle reduction below -- and it
-    // is the reason the staging buffer is per warp rather than per block: a
-    // block-wide barrier behind this return would hang. At RT > 1 the launch
-    // path guarantees `vocab % RT == 0`, so the whole group is live or the
-    // whole group is past the end -- there is no partially live warp.
+    // depends only on threadIdx.y and the early return never strands a lane
+    // at a warp barrier or in the shuffle reduction below. This is why the
+    // staging buffer is per warp: a block-wide barrier behind this return
+    // would hang. At RT > 1 `vocab % RT == 0`, so there is no partially live
+    // warp.
     if (row >= vocab) return;
 
     int nblocks = hidden_dim >> 5;
@@ -91,10 +85,9 @@ __device__ __forceinline__ void lm_head_rows(
     const float* x = hidden_states + (long long)token_base * hidden_dim;
 
     // Four consecutive elements per lane, eight lanes per Q8_0 block, four
-    // blocks per warp iteration. See the module docs: this is what turns the
-    // activation read into one `float4` per lane -- 512 contiguous bytes per
-    // warp instruction, the widest a load can be -- instead of four separate
-    // scalar loads, and it amortizes the block's delta over four elements.
+    // blocks per warp iteration: the activation read is one `float4` per
+    // lane -- 512 contiguous bytes per warp instruction, the widest a load
+    // can be -- and the block's delta is amortized over four elements.
     int blk = lane >> 3;
     int sub = lane & 7;
 
@@ -112,13 +105,12 @@ __device__ __forceinline__ void lm_head_rows(
     // construction, so the last stage is never ragged and no load runs past
     // the row.
     //
-    // The stage is double-buffered *through registers*, which is what
-    // hand-rolled prefetch looks like on a part with no `cp.async`: the
-    // global loads for segment s+1 are issued immediately after segment s is
-    // published to shared memory, so their DRAM latency overlaps segment s's
-    // arithmetic instead of stalling in front of it. Keeping the second
-    // buffer in registers rather than in shared memory costs two `uint4` per
-    // lane and leaves the shared footprint at one segment.
+    // The stage is double-buffered through registers, the hand-rolled
+    // prefetch of a part with no `cp.async`: the global loads for segment
+    // s+1 are issued right after segment s is published to shared memory, so
+    // their DRAM latency overlaps segment s's arithmetic. The second buffer
+    // costs two `uint4` per lane in registers and leaves the shared
+    // footprint at one segment.
     uint4 pre[RT][LM_HEAD_STAGE_PER_LANE];
     #pragma unroll
     for (int rt = 0; rt < RT; ++rt) {
@@ -156,11 +148,9 @@ __device__ __forceinline__ void lm_head_rows(
         #pragma unroll
         for (int r = 0; r < LM_HEAD_STAGE_BLOCKS; r += 4) {
             int j = ((seg + r + blk) << 5) + 4 * sub;
-            // One `float4` per token per group, loaded before the row loop so
-            // all RT rows' FMAs feed from the same registers. This is the
-            // whole point of the row tile: the activation read no longer
-            // scales with RT while the weight read (which does scale) is the
-            // part DRAM was already paying for.
+            // One `float4` per token per group, loaded before the row loop
+            // so all RT rows' FMAs feed from the same registers: the
+            // activation read does not scale with RT.
             float4 xv[BT];
             #pragma unroll
             for (int t = 0; t < BT; ++t) {
@@ -176,11 +166,11 @@ __device__ __forceinline__ void lm_head_rows(
                 // The four quants as two 16-bit shared loads. `bp` inherits
                 // the staging buffer's 16-byte alignment through a 34-byte
                 // block stride, and `2 + 4*sub` is even, so the address is
-                // 2-byte aligned -- but never reliably 4-byte aligned, which
-                // is why this is two `ushort` loads and not one `uint`. The
-                // high byte is narrowed through `unsigned char` first so that
-                // the int8 quant sign-extends rather than taking an
-                // implementation-defined conversion from a value above 127.
+                // 2-byte aligned but not reliably 4-byte aligned: two
+                // `ushort` loads, not one `uint`. The high byte is narrowed
+                // through `unsigned char` first so the int8 quant
+                // sign-extends rather than taking an implementation-defined
+                // conversion from a value above 127.
                 const unsigned short* qp = (const unsigned short*)(bp + 2 + 4 * sub);
                 unsigned short p0 = qp[0];
                 unsigned short p1 = qp[1];
@@ -203,8 +193,8 @@ __device__ __forceinline__ void lm_head_rows(
     }
 
     // 32 lane subtotals -> one. Five shuffles per token per row and no
-    // barrier of any kind: the warp is the whole reduction domain, which is
-    // the second reason a row is owned by a warp rather than by a block.
+    // barrier: the warp is the whole reduction domain, the second reason a
+    // row is owned by a warp rather than by a block.
     #pragma unroll
     for (int rt = 0; rt < RT; ++rt) {
         #pragma unroll
@@ -220,21 +210,17 @@ __device__ __forceinline__ void lm_head_rows(
     }
 }
 
-// One entry point per batch tile. The tile is a template parameter and not a
-// runtime argument on purpose: `acc[]` must live in registers, and a
-// register array cannot be indexed by a loop whose bound the compiler does
-// not know. A runtime bound would either spill `acc` to local memory or, if
-// unrolled to MAX_BATCH_TILE with a `t < batch` predicate, issue eight times
-// the loads and FMAs for a decode step that needs one -- about 0.5 ms of
-// issue against a 0.8 ms DRAM floor, i.e. enough to stop being
-// bandwidth-bound.
+// One entry point per batch tile. The tile is a template parameter because
+// `acc[]` must live in registers, and a register array cannot be indexed by
+// a loop whose bound the compiler does not know. A runtime bound would
+// either spill `acc` to local memory or, unrolled to MAX_BATCH_TILE with a
+// `t < batch` predicate, issue eight times the loads and FMAs for a decode
+// step that needs one -- about 0.5 ms of issue against a 0.8 ms DRAM floor.
 //
-// Every tile from 1 to 8 gets an entry point, not just the powers of two.
-// Eight extra kernels is eight extra template instantiations in one NVRTC
-// compile; the alternative costs a whole extra 540 MB pass on the decode
-// batches that are most common. A greedy power-of-two decomposition would
-// serve 3 tokens as 2+1 and 7 as 4+2+1 -- two and three passes over the
-// weights for batches that fit in one.
+// Every tile from 1 to 8 gets an entry point, not just the powers of two: a
+// greedy power-of-two decomposition would serve 3 tokens as 2+1 and 7 as
+// 4+2+1 -- two and three 540 MB passes over the weights for batches that fit
+// in one -- against eight template instantiations in one NVRTC compile.
 #define LM_HEAD_ENTRY(NAME, BT)                                             \
 extern "C" __global__ void NAME(                                            \
     const unsigned char* __restrict__ weight,                               \
@@ -260,10 +246,10 @@ LM_HEAD_ENTRY(lm_head_gemv_b8, 8)
 // The row-tiled decode entry points. Only the three-token tile gets them:
 // that is the N=3 batched decode shape, the one place the profile shows the
 // activation-pipe cost (2.22 ms against a 0.92 ms weight-read floor,
-// docs/BENCHMARKS.md). Row arithmetic and order are identical to
-// the RT=1 instantiations -- only the number of accumulators in flight
-// differs -- so `b3r2`/`b3r4` against three `b1` launches must be
-// bit-identical, and the differential test asserts exactly that.
+// docs/BENCHMARKS.md). Row arithmetic and order are identical to the RT=1
+// instantiations -- only the number of accumulators in flight differs -- so
+// `b3r2`/`b3r4` against three `b1` launches must be bit-identical, and the
+// differential test asserts that.
 #define LM_HEAD_ENTRY_RT(NAME, BT, RT)                                      \
 extern "C" __global__ void NAME(                                            \
     const unsigned char* __restrict__ weight,                               \

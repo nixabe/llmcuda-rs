@@ -2,21 +2,18 @@ extern "C" {
 
 // Everything between the q/k/v projection and the scan, in one launch.
 //
-// The unfused form is three launches: the causal convolution
-// (`conv1d_causal_depthwise`, once a sequence), the SiLU with the q/k/v split
-// (`gdn_silu_split_qkv`) and `gdn_chunk_normalize_qk`. Each walks the
-// same `[tokens][conv_dim]` stream -- 201 MB at 6,138 tokens -- and between
-// them they read it three times and wrote it four, counting the convolved and
-// the activated copies that only a trace reads. Here a block owns one value
-// head over `PRELUDE_TT` consecutive tokens: its threads convolve their
-// channels, apply the SiLU to their own accumulators, reduce the squares and
-// write the normalized q and k and the activated v. The stream is read once
-// and what the scan reads is written once.
+// Replaces three launches -- the causal convolution
+// (`conv1d_causal_depthwise`), the SiLU with the q/k/v split
+// (`gdn_silu_split_qkv`) and `gdn_chunk_normalize_qk` -- which between them
+// read the `[tokens][conv_dim]` stream (201 MB at 6,138 tokens) three times
+// and wrote it four. Here a block owns one value head over `PRELUDE_TT`
+// consecutive tokens: its threads convolve their channels, apply the SiLU,
+// reduce the squares and write the normalized q and k and the activated v.
+// The stream is read once and what the scan reads is written once.
 //
-// **Tokens are tiled because the launch is priced in memory instructions.**
-// One block a token re-loads the convolution's whole window and its weights
-// for every output: `conv_kernel` activations and as many weights a channel,
-// 25 loads and stores an element at this geometry, and that form measured
+// Tokens are tiled because the launch is priced in memory instructions. One
+// block a token re-loads the convolution's window and weights for every
+// output -- 25 loads and stores an element at this geometry -- and measured
 // 1.5 ms a layer where the bytes it moves are worth 0.7. A thread that keeps
 // its channel's window in registers and slides it reads one new activation a
 // token and its weights once a tile.
@@ -33,12 +30,9 @@ extern "C" {
 // the barrier lane `i` adds up the warps' partials for reduction `i` and the
 // rest of its warp takes the total by shuffle.
 //
-// It also writes `exp(log_decay)` for its (token, head), which is
-// `gdn_scan_decay`'s whole job.
-//
-// The conv caches are read, not advanced: the caller still launches
-// `conv1d_update_state` a sequence afterwards, which needs the old cache and
-// the tail of `x` and nothing from here.
+// Also writes `exp(log_decay)` for its (token, head), `gdn_scan_decay`'s
+// whole job. The conv caches are read, not advanced: the caller still
+// launches `conv1d_update_state` a sequence afterwards.
 //
 // grid: (value_heads, n_seq * ceil(seq_len / PRELUDE_TT)); a tile never
 // straddles two sequences. block: head_dim. shared: `2 * PRELUDE_TT` floats a
@@ -228,40 +222,34 @@ __global__ void gdn_scan_prelude(
 // The whole sequence as a sequential scan, with the state in registers.
 //
 // This is the prefill path. The chunked kernels below it are the reference
-// implementation and stay gated by their own differential tests, but they are
-// not what a forward pass runs, and the reason is arithmetic rather than
-// engineering.
+// implementation, gated by their own differential tests; a forward pass does
+// not run them.
 //
-// At head_dim 128 and chunk 64 the chunked form does about 42.3 M multiply-adds
-// per head per 512 tokens against the scan's `4 * D^2` per token, which is
-// 33.5 M -- **26% more work**. Chunking is not a FLOP reduction here; it is a
-// reshaping that turns the recurrence into matmuls, and it pays only when the
-// matmul shape buys tensor cores. Turing has no fp32 tensor cores, so on this
-// card in fp32 the chunked form is pure overhead. llama.cpp reached the same
-// conclusion: its CUDA gated-delta op is a scan, and the chunked form survives
-// only as the slower ggml-graph fallback.
+// At head_dim 128 and chunk 64 the chunked form does about 42.3 M
+// multiply-adds per head per 512 tokens against the scan's `4 * D^2` per
+// token, 33.5 M -- 26% more work. Chunking turns the recurrence into matmuls
+// and pays only when the matmul shape buys tensor cores; Turing has no fp32
+// tensor cores. llama.cpp's CUDA gated-delta op is likewise a scan, with the
+// chunked form only as the slower ggml-graph fallback.
 //
 // grid: (value_heads, head_dim / (SCAN_WARPS * SCAN_COLS)).
 // block: (32, SCAN_WARPS).
 //
-// **One warp owns adjacent (value head, value index) pairs for the whole
-// sequence.** Lane `l` holds `S[vi][l], S[vi][l + 32], ...` for each pair --
-// `head_dim / 32` floats per column, four at this geometry -- and never writes
-// them out until the last token. The
-// contraction of both `S k` and `S q` is over `j`, which is exactly the axis
-// the lanes span, so both reductions are warp shuffles: no shared memory, no
-// `__syncthreads`, and no global round trip for the state at any point in the
-// sequence. The chunked path wrote and re-read the whole state eight times per
-// layer to achieve the same thing.
+// One warp owns adjacent (value head, value index) pairs for the whole
+// sequence. Lane `l` holds `S[vi][l], S[vi][l + 32], ...` for each pair --
+// `head_dim / 32` floats per column, four at this geometry -- and writes them
+// out only after the last token. `S k` and `S q` both contract over `j`, the
+// axis the lanes span, so both reductions are warp shuffles: no shared
+// memory, no `__syncthreads`, no global round trip for the state. The chunked
+// path wrote and re-read the whole state eight times per layer.
 //
-// Every warp of a head still re-reads `q` and `k`, but adjacent value columns
-// share one register load and one decay/beta calculation. Sharing across
-// warps through shared memory would reintroduce the barriers this shape exists
-// to avoid.
+// Every warp of a head re-reads `q` and `k`, but adjacent value columns share
+// one register load and one decay/beta calculation. Sharing across warps
+// through shared memory would reintroduce the barriers.
 #define SCAN_WARPS 4
 #define SCAN_COLS 4
-// Head dimensions one lane carries. `head_dim / 32`, bounded so the state is a
-// register array indexed by constants after unrolling -- a runtime bound
-// spills it to local memory and the whole design with it.
+// Head dimensions one lane carries: `head_dim / 32`, bounded so the state is
+// a register array indexed by constants after unrolling -- a runtime bound
+// spills it to local memory.
 #define SCAN_MAXR 4
 

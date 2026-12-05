@@ -9,51 +9,38 @@
 // ## Why Q needs the split and K/V do not
 //
 // `mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32` takes fp16 operands and
-// accumulates fp32, so every operand it touches is rounded once. K and V are
-// already binary16 in the cache -- `as_cached` rounds the differential test's
-// host reference through the identical format before comparing, so that
-// budget is spent by every decode kernel equally and is not new. Q is fp32
-// end to end in every other kernel in this file; feeding it to `mma` the way
-// attn_flash_causal_mma does for its 16-row query tile is what a prior
-// attempt at this kernel did, and it broke the differential gate decode
-// holds to -- 1.11e-5 against a 1e-5 tolerance, on the `n_keys = 61` case, see
-// docs/BENCHMARKS.md. `Q K^T`'s fp32 dot product is a sum of 256 signed
-// terms; halving it to 128 terms, each already close to cancelling before the
-// rounding is even applied, is what pushed one element over the line.
+// accumulates fp32, so every operand is rounded once. K and V are already
+// binary16 in the cache -- `as_cached` rounds the differential test's host
+// reference through the identical format, so every decode kernel spends that
+// budget equally. Q is fp32 in every other kernel in this file; feeding it to
+// `mma` rounded once, as attn_flash_causal_mma does, broke decode's
+// differential gate -- 1.11e-5 against a 1e-5 tolerance, on the `n_keys = 61`
+// case, see docs/BENCHMARKS.md.
 //
 // The fix costs no extra `mma` calls. `m16n8k8`'s A operand is 16 rows and
-// this geometry only has `gqa` (8) real query heads to fill it with, so a
-// prior attempt zero-padded the dead second half -- computed, then thrown
-// away. Filling that second half with `q - f16(q)`'s own fp16 rounding
-// instead reuses exactly those otherwise-wasted multiply-adds: row `g` of the
-// A fragment carries `q_hi[g] = f16(q[g])`, row `g + 8` carries
-// `q_lo[g] = f16(q[g] - f32(q_hi[g]))`, and `D[g] + D[g+8]` (the two halves of
-// the same `mma` call's output, for the same real head `g`) is `Q K^T` at
-// `q_hi + q_lo` precision -- `q`'s own value to within `q_lo`'s fp16 rounding
-// of a residual already two orders of magnitude smaller than `q` itself,
-// roughly `2^-22` relative rather than `2^-11`. `K` is unchanged; the residual
-// trick only ever touches the operand that was rounding badly.
+// this geometry has only `gqa` (8) real query heads, so the second half would
+// be zero padding. Instead row `g` of the A fragment carries
+// `q_hi[g] = f16(q[g])`, row `g + 8` carries
+// `q_lo[g] = f16(q[g] - f32(q_hi[g]))`, and `D[g] + D[g+8]` is `Q K^T` at
+// `q_hi + q_lo` precision -- roughly `2^-22` relative rather than `2^-11`.
+// `K` is unchanged.
 //
 // ## Shape
 //
-// One block per (split, KV head), same as attn_flash_decode_warp/_split.
-// `WPO` warps split `8 * WPO` keys per trip during `Q K^T` -- one key octet
-// per warp, mirroring attn_flash_causal_mma's `MMA_WPH` -- and split the
-// output head dimension the same way during `P V`. Unlike that kernel there
-// is only one logical head-group per block (the 8 real heads all live in one
-// `m16n8k8` M-dimension), so every warp of the block cooperates on the same
-// score tile and the barriers below are `__syncthreads()`.
+// One block per (split, KV head). `WPO` warps split `8 * WPO` keys per trip
+// during `Q K^T` -- one key octet per warp, mirroring attn_flash_causal_mma's
+// `MMA_WPH` -- and split the output head dimension the same way during `P V`.
+// There is only one logical head-group per block (the 8 real heads all live in
+// one `m16n8k8` M-dimension), so every warp cooperates on the same score tile
+// and the barriers below are `__syncthreads()`.
 //
-// `P V` pads the dead second half of *its* A operand with zero rather than
-// reusing it for anything -- `P` and `V` are already accepted under
-// `MMA_GATE` for the fully-tiled prefill kernel, and the calibration ladder
-// in docs/BENCHMARKS.md already established `P V` was never the expensive
-// half here. The `q_hi`/`q_lo` trick is `Q K^T`-only because `Q K^T`'s
-// rounding was the one that broke the gate.
+// `P V` pads the dead second half of *its* A operand with zero: `P` and `V`
+// are already accepted under `MMA_GATE` for the prefill kernel, and the
+// calibration ladder in docs/BENCHMARKS.md established `P V` was never the
+// expensive half here.
 //
-// Templated on `WPO` (`ATTN_DECODE_MMA` below) so the occupancy knob can be
-// measured without a second hand-written copy of this kernel: `WPO = 4` was
-// the value the original attempt built and measured 1.73x slower than
+// Templated on `WPO` (`ATTN_DECODE_MMA` below) so occupancy can be measured
+// without a second copy: `WPO = 4` measured 1.73x slower than
 // attn_flash_decode_warp at a 131,072-key window, diagnosed as one resident
 // block per SM against Turing's ~64 KiB shared-memory budget with nothing
 // else to hide the K/V staging latency behind.

@@ -7,27 +7,24 @@
 // token, which is 240-330 GB/s: mostly the launch's own ramp and drain, on
 // a card whose GEMVs stream at 500+. Forking them onto a side stream was
 // measured and rejected (BENCHMARKS.md, WHY NOT: flat at N=3, -2.5-3% at
-// N=1 -- the events cost more than the overlap). What costs nothing is
-// putting the shared expert's blocks in the *same grid* as the routed
-// expert's: both read `hidden_states`, both are ready at the same moment,
-// and the routed launch is already several waves deep, so the extra blocks
-// ride its ramp and its drain instead of paying their own.
+// N=1 -- the events cost more than the overlap). Putting the shared
+// expert's blocks in the *same grid* as the routed expert's costs nothing:
+// both read `hidden_states`, and the routed launch is already several waves
+// deep, so the extra blocks ride its ramp and drain.
 //
-// Blocks below `routed_y` on grid.y run the routed body unchanged -- it
-// reads `blockIdx.y` directly, and those indices are exactly what the
-// separate launch gave it. Blocks at and above it are re-based and run the
-// shared body. Each body is the one the separate launch runs, operand for
-// operand, so every output is bit-identical to the two-launch form;
-// `moe_fused_shared_differential` asserts it rather than trusting this.
+// Blocks below `routed_y` on grid.y run the routed body unchanged (it reads
+// `blockIdx.y` directly); blocks at and above it are re-based and run the
+// shared body. Each body is the separate launch's, operand for operand, so
+// every output is bit-identical to the two-launch form
+// (`moe_fused_shared_differential`).
 //
 // The shared gate/up body has 128-thread blocks (MOE_SHARED_WARPS warps
 // splitting one row's contraction) and the routed kernels 256. The fused
 // entry keeps 256 threads and gives the shared body two rows per block:
 // warps 0-3 own row `2b`, warps 4-7 row `2b+1`, each group summing its own
-// four partials in the same order the 128-thread kernel does. The block
-// barrier is shared by both groups; no thread returns before it, which is
-// why the row bound is a predicate on the epilogue rather than an early
-// return.
+// four partials in the 128-thread kernel's order. Both groups share the
+// block barrier and no thread may return before it, so the row bound is a
+// predicate on the epilogue rather than an early return.
 
 }  // extern "C" -- a template cannot have C linkage
 

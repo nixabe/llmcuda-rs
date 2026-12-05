@@ -1,20 +1,14 @@
 // The shared expert at one token, for the same reason as
-// `moe_expert_ffn_gemv`: at this shape the tiled kernel's staging and barriers
-// buy nothing, because each dequantized weight is multiplied once.
+// `moe_expert_ffn_gemv`. The shared expert consults no dispatch table and
+// applies to every token, so there is no slot lookup and no routing weight.
 //
-// Simpler than the routed pair — the shared expert consults no dispatch table
-// and is applied to every token unconditionally, so there is no slot to look
-// up and no routing weight to apply.
-//
-// **Split over the contraction, one output row per block.** The obvious shape
-// — one warp per row, MOE_ROWS rows per block — gives this kernel 64 blocks
-// at the real geometry, because the shared expert's intermediate is 512 and
-// MOE_ROWS is 8. Sixty-four blocks on a 72-SM card leaves eight SMs with no
-// work at all and the other sixty-four running one block of eight warps, a
-// quarter of the threads sm_75 will hold. It measured at **16% of the card's
-// streaming roofline**, the worst of any kernel in a decode step, while the
-// routed pair next door — same arithmetic, same format, 512 blocks — reached
-// 47%.
+// Split over the contraction, one output row per block. One warp per row,
+// MOE_ROWS rows per block, gives only 64 blocks at the real geometry (shared
+// intermediate 512, MOE_ROWS 8): on a 72-SM card eight SMs idle and the rest
+// run one block of eight warps, a quarter of the threads sm_75 will hold. It
+// measured at 16% of the card's streaming roofline, the worst of any kernel
+// in a decode step, while the routed pair — same arithmetic, same format,
+// 512 blocks — reached 47%.
 //
 // So the block owns one row and its MOE_ROWS warps split the contraction
 // between them, which multiplies the block count by MOE_ROWS instead of
@@ -170,9 +164,8 @@ __global__ void moe_shared_down_gemv_q8(
 // reduces the 2,048-term product in one warp; the GEMV splits it across
 // `MOE_SHARED_WARPS` warps and adds the four partials in shared memory
 // before the fused SwiGLU. Those two trees disagree in the last bits
-// (`shared_gemv_and_tiled_isolate_the_one_live_token_case`). Column `i`
-// sees the GEMV's own sequence of additions — other columns touch
-// different registers.
+// (`shared_gemv_and_tiled_isolate_the_one_live_token_case`). Here column `i`
+// sees the GEMV's own sequence of additions.
 //
 // grid: (intermediate, ceil(max_tokens / TT)). block: MOE_SHARED_WARPS warps.
 #define MOE_SHARED_FFN_GEMV_TILED(NAME, TT, GQ, UQ, MINB)                                  \

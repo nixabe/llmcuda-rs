@@ -30,17 +30,15 @@ __global__ void gdn_chunk_solve_and_apply(
     // Modulo, not division. See `super::gdn`'s module docs.
     int hq = h % qk_heads;
 
-    // Cumulative in-chunk log-decay, kept in log space. One thread,
-    // accumulated sequentially in the reference's exact order: a parallel
-    // prefix scan would sum the log-decays in a different association and give
-    // a different decay for the same input, which is a gratuitous divergence
-    // on a quantity that multiplies every output in the chunk.
+    // Cumulative in-chunk log-decay, in log space. One thread, sequential, in
+    // the reference's exact order: a parallel prefix scan would associate the
+    // sum differently and give a different decay, on a quantity that
+    // multiplies every output in the chunk.
     //
-    // Exponentiating here — `lambda[t] = expf(running)` — is unusable:
-    // `running` reaches -91.58 on this model, so `lambda[t]` underflows and
-    // a `v_t / lambda[t]` overflows to inf and then NaN. Everything below
-    // exponentiates a *difference* of two gcum entries instead, which is
-    // bounded above by 1 for non-positive log-decays.
+    // `lambda[t] = expf(running)` here is unusable: `running` reaches -91.58
+    // on this model, so `lambda[t]` underflows and `v_t / lambda[t]` goes to
+    // inf and then NaN. Everything below exponentiates a *difference* of two
+    // gcum entries, bounded above by 1 for non-positive log-decays.
     if (threadIdx.x == 0) {
         float running = 0.0f;
         for (int t = 0; t < c; ++t) {
@@ -56,30 +54,20 @@ __global__ void gdn_chunk_solve_and_apply(
     // W'_t = beta_t * (v_t - exp(gcum_t) * (S_in k_t)).
     //
     // Thread vi owns column vi of U' throughout, so the inner reduction is a
-    // per-thread sequential loop over i with no cross-thread communication —
-    // only the __syncthreads() that publishes row t before row t+1 reads it.
+    // per-thread sequential loop over i; the only cross-thread step is the
+    // __syncthreads() that publishes row t before row t+1 reads it.
     // u[i * VB + vl] is bank-conflict free: consecutive vl land in
     // consecutive banks.
-    //
-    // decay[i] is rebuilt cooperatively each iteration rather than recomputed
-    // per thread: the row is `c` exponentials shared by all `head_dim` threads,
-    // so computing it once costs 1/head_dim of the alternative on a kernel
-    // whose inner loop is otherwise pure multiply-add.
     for (int t = 0; t < c; ++t) {
         long long ht = (long long)(chunk_start + t) * value_heads + h;
         float beta_t = beta[ht];
         const float* kk_row = kk + ((long long)hq * c + t) * c;
 
-        // The whole block fills `decay`, and it fills the *whole* coefficient
-        // rather than the exponential alone.
-        //
-        // `beta_t * kk_row[i] * decay[i]` does not depend on `vl`, so in
-        // the inner loop below all VB lanes would recompute the same two
-        // products and reload the same `kk_row[i]` from global. Hoisting them
-        // here leaves that loop one shared read and one multiply-add, which
-        // matters more than the arithmetic saved: sections 1 and 2 are a
-        // forward substitution, sequential in `t`, running on one VB-wide row
-        // of threads, and they are this kernel's critical path.
+        // The whole block fills `decay`, with the whole coefficient rather
+        // than the exponential alone: `beta_t * kk_row[i] * decay[i]` does
+        // not depend on `vl`, and the row is shared by every thread. That
+        // leaves the inner loop one shared read and one multiply-add, on
+        // this kernel's critical path (sequential in `t`, one VB-wide row).
         //
         // Bit-identical. `acc -= beta_t * kk_row[i] * decay[i] * u[...]`
         // associates left to right, so `(beta_t * kk_row[i]) * expf(...)` is
@@ -113,10 +101,9 @@ __global__ void gdn_chunk_solve_and_apply(
         // not overwrite each other's.
         float* dec = decay + tsub * c;
         if (t < c) {
-            // As in sections 1 and 2: `kq_row[i]` does not depend on `vl`, so
-            // it is folded into the row here instead of being reloaded from
-            // global by all VB lanes. `kq_row[i] * dec[i] * u[...]` associates
-            // left to right, so this is the same product in the same order.
+            // As in sections 1 and 2: `kq_row[i]` is folded into the row.
+            // `kq_row[i] * dec[i] * u[...]` associates left to right, so
+            // this is the same product in the same order.
             const float* kq_row = kq + ((long long)hq * c + t) * c;
             for (int i = vl; i <= t; i += VB) {
                 dec[i] = kq_row[i] * expf(gcum[t] - gcum[i]);
@@ -139,18 +126,17 @@ __global__ void gdn_chunk_solve_and_apply(
     // --- 4a. Publish U' with the chunk-end decay folded in. ---------------
     //
     // `r_i = exp(gcum_{c-1} - gcum_i)` is llama.cpp's `g_diff = g_last -
-    // g_cum` exactly (`delta-net-base.cpp:201-227`), reached from the
-    // substitution above rather than transcribed. Folding it here rather than
-    // inside the state update costs `c` multiplies per column instead of
-    // `c * head_dim`.
+    // g_cum` exactly (`delta-net-base.cpp:201-227`). Folding it here rather
+    // than inside the state update costs `c` multiplies per column instead
+    // of `c * head_dim`.
     //
-    // The state update itself is `gdn_chunk_state_update`, a separate launch,
-    // and the reason is occupancy. This kernel has one thread per (head, vi)
-    // — 4,096 threads, 128 warps, about 5% of what 72 SMs can hold — because
-    // `vi` is the only axis sections 1 through 3 are parallel over. The state
-    // update is parallel over (head, vi, j) as well: 524,288 independent
-    // outputs. Leaving it here would run two thirds of this kernel's
-    // arithmetic at a twentieth of the machine.
+    // The state update is `gdn_chunk_state_update`, a separate launch, for
+    // occupancy. This kernel has one thread per (head, vi) -- 4,096 threads,
+    // 128 warps, about 5% of what 72 SMs can hold -- because `vi` is the
+    // only axis sections 1 through 3 are parallel over. The state update is
+    // parallel over (head, vi, j): 524,288 independent outputs. Here it
+    // would run two thirds of this kernel's arithmetic at a twentieth of the
+    // machine.
     for (int i = threadIdx.x; i < c; i += blockDim.x) {
         decay[i] = expf(gcum[c - 1] - gcum[i]);
     }
@@ -168,29 +154,22 @@ __global__ void gdn_chunk_solve_and_apply(
 //   S[h][vi][j] = lambda_last[h] * S[h][vi][j] + sum_i U'[h][i][vi] k[i][j]
 //
 // grid: (value_heads, head_dim / STATE_VB, head_dim / STATE_JB), one thread
-// per 4x4 tile of (vi, j) cells. Every output is independent, so this
-// saturates where the solve could not.
+// per 4x4 tile of (vi, j) cells. Every output is independent.
 //
 // The `i` loop runs ascending and the update is a single fused
-// `lambda * S + acc`: reassociating the sum or
-// splitting the fused multiply-add into a scale pass and an accumulate pass
-// would round differently on a value that is carried into every later chunk.
+// `lambda * S + acc`: reassociating the sum, or splitting the fused
+// multiply-add into a scale pass and an accumulate pass, would round
+// differently on a value that is carried into every later chunk.
 #define STATE_VT 4
-// State columns one thread owns, and value indices it owns. Both 4, so the
-// two operands of the outer product are one `float4` each and the thread does
-// sixteen multiply-adds with them.
+// State columns one thread owns; `STATE_VT` is its value indices. Both 4, so
+// the two operands of the outer product are one `float4` each.
 //
-// One `(vi, j)` cell per thread, looping `i`, is:
-//
-//   float kv = k_norm[...j];              // one global load
-//   acc += su[i * STATE_VB + vl] * kv;    // one shared load, one FMA
-//
-// Two memory instructions per multiply-add, on a part that issues 4 of the
-// former and 64 of the latter per SM per clock. The state update is a rank-`c`
-// outer product -- `S[vi][j] += sum_i u[i][vi] * k[i][j]` -- and neither
-// operand depends on the other's index, so a 4x4 register tile reads two
-// `float4`s and does sixteen multiply-adds with them. Sixteen times the
-// arithmetic per instruction.
+// One `(vi, j)` cell per thread, looping `i`, is one global load and one
+// shared load per FMA: two memory instructions per multiply-add, on a part
+// that issues 4 of the former and 64 of the latter per SM per clock. Neither
+// operand of `S[vi][j] += sum_i u[i][vi] * k[i][j]` depends on the other's
+// index, so a 4x4 register tile reads two `float4`s and does sixteen
+// multiply-adds: sixteen times the arithmetic per instruction.
 #define STATE_JT 4
 // Threads spanning the block's value band and its column band. The `j` lanes
 // are the fast axis so that a warp's 32 `float4` column loads are 512
@@ -221,16 +200,14 @@ __global__ void gdn_chunk_state_update(
     int j0 = blockIdx.z * STATE_JB;
     int hq = h % qk_heads;
 
-    // `j` is the fast axis: consecutive threads take consecutive columns, so
-    // a warp's column loads are contiguous and its `su` load is a broadcast.
+    // `j` is the fast axis; see `STATE_JLANES`.
     int jl = threadIdx.x & (STATE_JLANES - 1);
     int vl = threadIdx.x / STATE_JLANES;
     int vi = v0 + vl * STATE_VT;
     int j  = j0 + jl * STATE_JT;
 
-    // Staged once per block and read `c` times by every one of the block's
-    // `j` lanes. A row past `head_dim` stages zeros, which contribute exactly
-    // nothing rather than needing a guard in the inner loop.
+    // Staged once per block and read `c` times by each of its `j` lanes. A
+    // row past `head_dim` stages zeros, so the inner loop needs no guard.
     for (int idx = threadIdx.x; idx < c * STATE_VB; idx += blockDim.x) {
         int i = idx / STATE_VB;
         int lv = idx % STATE_VB;

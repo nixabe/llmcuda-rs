@@ -3,23 +3,18 @@
 // -------------------------------------------------------------------------
 //
 // A decode step routes one token to `top_k` distinct experts, so every
-// dispatch block holds exactly one live slot and fifteen of padding. The
-// kernel above still runs its whole GEMM apparatus for that: it stages an
-// activation tile in shared memory, crosses two `__syncthreads()` per
-// 128-element slice of the contraction, and dispatches on a tile height that
-// is always one. None of it buys anything when the weight is multiplied by a
-// single token — there is no reuse to capture, because each dequantized value
-// is used once and dropped.
+// dispatch block holds one live slot and fifteen of padding. The tiled
+// kernel's shared staging, two `__syncthreads()` per 128-element slice and
+// tile-height dispatch buy nothing there: each dequantized value is used
+// once.
 //
-// What is left after removing it is a GEMV: one warp per output row, streaming
-// its weights and dotting them against an activation vector every warp in the
-// grid shares. Measured against the tiled kernel it replaces, the MoE at one
-// token goes from 27% of the card's streaming roofline toward what the LM
-// head's own GEMV already reaches on the same card (54%).
+// What is left is a GEMV: one warp per output row, streaming its weights and
+// dotting them against an activation vector every warp in the grid shares.
+// Against the tiled kernel, the MoE at one token goes from 27% of the card's
+// streaming roofline toward what the LM head's GEMV reaches (54%).
 //
 // The per-lane accumulation and the `__shfl_xor` reduction are the tiled
-// kernel's, operand for operand, so this is not a different summation order —
-// only a different way of arriving at it.
+// kernel's, operand for operand: the same summation order.
 //
 // grid: (ceil(intermediate / MOE_ROWS), expert_block_capacity).
 }  // extern "C" -- a template cannot have C linkage
@@ -57,13 +52,12 @@ __device__ __forceinline__ void moe_expert_ffn_gemv_impl(
 
     float ag[1] = {0.0f};
     float au[1] = {0.0f};
-    // Two tiles in flight. The two `dequant_tile_ct` calls of one iteration are
-    // already independent, but the *next* iteration's loads cannot issue
-    // until this one's arithmetic has consumed its registers unless the loop
-    // is unrolled — and this kernel moves its weights at 46% of the card's
-    // streaming roofline, which is a memory-parallelism number rather than a
-    // bandwidth one. Two is the measured knee: 0.65% of the whole decode
-    // step, where four gave it back.
+    // Two tiles in flight: the next iteration's loads cannot issue until
+    // this one's arithmetic frees its registers unless the loop is unrolled,
+    // and this kernel moves its weights at 46% of the card's streaming
+    // roofline -- a memory-parallelism bound, not a bandwidth one. Two is
+    // the measured knee: 0.65% of the whole decode step, where four gave it
+    // back.
     #pragma unroll 2
     for (int j0 = 0; j0 < hidden; j0 += MOE_TK) {
         float wg[MOE_TN];
@@ -158,10 +152,9 @@ __device__ __forceinline__ void moe_expert_down_gemv_impl(
     long long wrow = ((long long)e * hidden + h) * intermediate;
 
     float ad[1] = {0.0f};
-    // One dequantized matrix a pass, against the gate/up kernel's two, so this
-    // loop starts with half the requests in flight and needs the deeper
-    // unroll. Accumulation stays sequential into `ad[0]`, so the result is
-    // bit-identical to the rolled form.
+    // One matrix a pass against the gate/up kernel's two, hence the deeper
+    // unroll (see `MOE_DOWN_UNROLL`). Accumulation stays sequential into
+    // `ad[0]`, so the result is bit-identical to the rolled form.
     #pragma unroll MOE_DOWN_UNROLL
     for (int j0 = 0; j0 < intermediate; j0 += MOE_TK) {
         float wd[MOE_TN];

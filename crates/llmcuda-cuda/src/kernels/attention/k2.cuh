@@ -70,12 +70,7 @@ __device__ __forceinline__ void attn_k2_warp_body(const float* __restrict__ q,co
         }
     }
 
-    // Keys are taken `DEC_KB` at a time with every load issued before any of
-    // the arithmetic. The loop bound is a runtime value, so ptxas cannot
-    // unroll it and the next key's loads would otherwise wait on this key's
-    // registers -- one key in flight per warp, which is the same
-    // memory-parallelism bound that held the prefill staging to a third of
-    // peak. A batch of `DEC_KB` puts `8 * DEC_KB` requests in flight instead.
+    // Batched key loads, as in `attn_flash_decode_warp`.
     for (long long j0 = begin; j0 < end; j0 += DEC_KB) {
         unsigned kw[DEC_KB][MAXD / 2], vw[DEC_KB][MAXD / 2];
         #pragma unroll
@@ -85,29 +80,9 @@ __device__ __forceinline__ void attn_k2_warp_body(const float* __restrict__ q,co
             long long at = (key * (long long)kv_heads + kvh) * (long long)head_dim;
             const unsigned* kp = (const unsigned*)(k + at);
             const unsigned* vp = (const unsigned*)(v + at);
-            // A lane owns `wpl` consecutive words, so `kp[wpl * lane + p]` is a
-            // stride-`wpl` access across the warp -- not the single `uint4` the
-            // partition above describes. At head_dim 256 that is a 16-byte
-            // stride: each of the four loads touches all sixteen 32-byte
-            // sectors of the 512-byte key and takes four bytes from each, and
-            // the four loads then request the same sixteen sectors again. Four
-            // times the sector traffic for the same bytes, which caps the
-            // kernel near a quarter of peak -- 27.5% was measured.
-            //
-            // ptxas cannot rescue it: `wpl` comes from the runtime `head_dim`
-            // argument, so neither `wpl == 4` nor 16-byte alignment is provable
-            // at compile time, and the per-element `p < wpl` predicate blocks
-            // vectorisation on its own. `cuobjdump -sass` confirmed the kernel
-            // emitted no `LDG.E.128` at all while `attn_flash_causal_mma` in
-            // this same file emits two, so the compiler vectorises here when
-            // the pattern permits and this pattern did not permit it.
-            //
-            // Naming the width restores it. `at` is a multiple of `head_dim`,
-            // so at head_dim 256 the address is 512-byte aligned and a `uint4`
-            // load is legal; lane `l` takes bytes `[16l, 16l+16)`, which is the
-            // same eight binary16 dimensions `[8l, 8l+8)` it read before as
-            // four strided words. Identical data, one instruction, and the warp
-            // now covers 512 contiguous bytes with every sector fully consumed.
+            // Same stride-`wpl` hazard and `uint4` fix as
+            // `attn_flash_decode_warp`: at head_dim 256 one wide load per lane,
+            // every sector consumed once.
 #if KV_KQ8 || KV_VQ8
             // A q8_0 half at head_dim 128: lane `l` owns dimensions
             // [4l, 4l + 4), one word of codes and block l / 8's scale, held

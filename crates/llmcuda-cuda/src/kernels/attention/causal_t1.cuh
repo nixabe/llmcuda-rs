@@ -38,13 +38,9 @@ __global__ void attn_flash_causal_t1(
     float acc = 0.0f;
 
     for (long long j0 = 0; j0 < n_visible; j0 += tile) {
-        // ATTN_KT keys per warp per trip, not one.
-        //
-        // The barrier pair below is per *trip*, and one key per warp made it
-        // one barrier pair per eight keys: a 512-token prefill row crossed 128
-        // of them. The scores of several keys are independent, so a warp can
-        // compute ATTN_KT of them back to back and the block can rescale its
-        // running softmax once for all `tile` of them.
+        // ATTN_KT keys per warp per trip: the barrier pair below is per trip,
+        // and at one key per warp a 512-token prefill row crossed 128 of them.
+        // The block rescales its running softmax once for all `tile` keys.
         //
         // `key = j0 + warp * ATTN_KT + r` stored at `score_sh[warp * ATTN_KT
         // + r]` keeps slot `w` holding key `j0 + w`, which is what lets the

@@ -2,27 +2,24 @@
 // 3c. The down projection on the integer tensor cores.
 // -------------------------------------------------------------------------
 //
-// Same shape of argument as `moe_expert_ffn_mma`, one format down. A Q8_0
-// block is 32 int8 with an fp16 scale, so the scale factors out of *two*
-// consecutive `m8n8k16` contractions rather than one, and the quants need no
-// bit-unpacking at all — the only thing standing between them and a tensor
-// core is the 34-byte block stride, which puts every four-byte operand off a
-// word boundary.
+// The `moe_expert_ffn_mma` argument, one format down. A Q8_0 block is 32
+// int8 with an fp16 scale, so the scale factors out of *two* consecutive
+// `m8n8k16` contractions and the quants need no unpacking; the obstacle is
+// the 34-byte block stride, which puts every four-byte operand off a word
+// boundary.
 //
-// `kernels::mma` solves that for the dense projections by repacking the tensor
-// into split quant and scale arrays. That is not affordable here: `ffn_down_
-// exps` is 10.7 G weights across the 40 layers, and a second copy would not
-// fit beside the model. Staging through shared memory solves it for free —
-// the kernel chooses the shared layout, so it can put the quants on a word
-// boundary and the scales somewhere else entirely.
+// `kernels::mma` repacks the dense projections into split quant and scale
+// arrays. Not affordable here: `ffn_down_exps` is 10.7 G weights across the
+// 40 layers and a second copy would not fit beside the model. Staging
+// through shared memory lets the kernel put the quants on a word boundary
+// and the scales elsewhere.
 //
 // grid: (ceil(hidden / MOE_MMA_ROWS), expert_block_capacity). The contraction
 // runs over `intermediate` rather than `hidden`.
 
 
-// Two compiled variants of the same body, for the same reason
-// `moe_expert_ffn_mma_fused_iq`/`moe_expert_ffn_mma_narrow` above are two. See that
-// pair's comment.
+// Two compiled variants of one body, as with
+// `moe_expert_ffn_mma_fused_iq`/`moe_expert_ffn_mma_narrow` above.
 __global__ void __launch_bounds__(MOE_MMA_WARPS * 32, 4)
 moe_expert_down_mma_narrow(
     const unsigned char* __restrict__ down_q,
@@ -66,16 +63,14 @@ moe_expert_down_mma(
 // The gate/up half of the grouped GEMM when both stacks are Q8_0.
 //
 // `Qwen3.6-35B-A3B-UD-Q6_K_XL` stores `ffn_gate_exps` and `ffn_up_exps` as
-// Q6_K on every block but **39**, where they are Q8_0. One layer in forty took
-// the fp32 fallback for that, and it cost 5.8 ms of a 246 ms pass against
-// 1.5 ms for a tensor-core layer -- 2.4% of prefill for 2.5% of the model.
+// Q6_K on every block but 39, where they are Q8_0. On the fp32 fallback that
+// one layer cost 5.8 ms of a 246 ms pass against 1.5 ms for a tensor-core
+// layer -- 2.4% of prefill for 2.5% of the model.
 //
-// It is `moe_expert_ffn_mma`'s body with `moe_expert_down_mma`'s operand
-// handling: the same tile shape, the same lane roles, the same SwiGLU
-// epilogue, but a Q8_0 weight tile and an fp32 block scale where Q6_K needed a
-// packed six-bit tile and an int8 sub-scale. The staged layout is
-// `MOE_MMA_DSTRIDE` -- `MOE_MMA_KC` quant bytes then `MOE_MMA_KC / 32` fp32
-// scales -- for both matrices.
+// `moe_expert_ffn_mma`'s body (tile shape, lane roles, SwiGLU epilogue) with
+// `moe_expert_down_mma`'s operand handling: a Q8_0 weight tile and an fp32
+// block scale, staged as `MOE_MMA_DSTRIDE` -- `MOE_MMA_KC` quant bytes then
+// `MOE_MMA_KC / 32` fp32 scales -- for both matrices.
 //
 // grid and block are `moe_expert_ffn_mma`'s exactly, so the two are
 // interchangeable at the launch site.
@@ -136,10 +131,9 @@ __global__ void moe_expert_ffn_mma_q8(
     for (int kc = 0; kc < hidden; kc += MOE_MMA_KC) {
         __syncthreads();
 
-        // A warp stages whole rows of both matrices. The quants of a Q8_0
-        // block start at byte 2 of a 34-byte block, so they are even-aligned
-        // and never word-aligned; 16 bits is the widest legal load, and `t` is
-        // even so a pair never straddles a block boundary.
+        // A warp stages whole rows of both matrices, with 16-bit loads as in
+        // `moe_expert_down_mma_impl`; `t` is even, so a pair never straddles
+        // a block boundary.
         for (int r = warp; r < MOE_MMA_ROWS; r += MOE_MMA_WARPS) {
             int n = r0 + r;
             if (n < intermediate) {
@@ -160,9 +154,8 @@ __global__ void moe_expert_ffn_mma_q8(
                         half_bits_to_float(*(const unsigned short*)(su + lane * 34));
                 }
             } else if (lane < (MOE_MMA_KC / 32)) {
-                // A row past `intermediate` contributes nothing, and zeroing
-                // the scale is enough to guarantee it: every product it feeds
-                // is multiplied by it.
+                // A row past `intermediate`: zeroing its scale zeroes every
+                // product it feeds.
                 *(float*)(swg + r * MOE_MMA_DSTRIDE + MOE_MMA_KC + lane * 4) = 0.0f;
                 *(float*)(swu + r * MOE_MMA_DSTRIDE + MOE_MMA_KC + lane * 4) = 0.0f;
             }

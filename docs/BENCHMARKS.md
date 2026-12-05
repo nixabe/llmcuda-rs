@@ -658,8 +658,9 @@ What this does not say:
 
 ## Qwen4-35B-A3B (`qwen4exp`)
 
-**Ahead of llama.cpp at prefill, shallow and deep, level with it decoding
-one sequence, and a fifth behind when three decode together.** Nothing
+**Ahead of llama.cpp at prefill, shallow and deep, and decoding one
+sequence; level with it decoding one sequence at depth, and 5–11% behind
+when three decode together.** Nothing
 here is comparable to the standing table: another model, one card of a
 one-card host, through each engine's HTTP server, timed by wall clock from
 the client.
@@ -677,12 +678,12 @@ python3 tools/serving/qwen4_head_to_head.py
 
 | Cell | Tokens | llama.cpp | llmcuda | llmcuda / llama.cpp |
 | --- | --- | --- | --- | --- |
-| Prefill, tok/s | 1,855 | 2,638–2,719 | 2,962–2,978 | 1.09–1.13 |
-| Prefill at depth, tok/s | 28,461 | 2,424–2,430 | 2,515–2,518 | 1.03–1.04 |
-| Decode N=1, tok/s | 256 | 85.4–86.1 | 85.5–86.6 | 0.99–1.01 |
-| Decode N=3, aggregate tok/s | 768 | 186.2–188.2 | 150.5–151.2 | 0.80–0.81 |
-| Decode N=1 after 28,461, tok/s | 128 | 74.0–74.7 | 72.7–73.2 | 0.97–0.99 |
-| VRAM in use after the last cell, GiB | | 25.7 | 25.5 | |
+| Prefill, tok/s | 1,855 | 2,606–2,736 | 2,939–2,995 | 1.07–1.15 |
+| Prefill at depth, tok/s | 28,450 | 2,436–2,438 | 2,513–2,523 | 1.03–1.04 |
+| Decode N=1, tok/s | 256 | 85.6–88.0 | 88.9–90.8 | 1.01–1.06 |
+| Decode N=3, aggregate tok/s | 768 | 188.9–192.7 | 172.1–179.3 | 0.89–0.95 |
+| Decode N=1 after 28,450, tok/s | 128 | 74.3–74.8 | 73.5–75.2 | 0.98–1.01 |
+| VRAM in use after the last cell, GiB | | 25.7 | 25.6 | |
 
 A prefill cell is the faster of two identical requests asking for one token.
 A decode cell is the difference of two requests with one prompt, one asking
@@ -692,10 +693,9 @@ one server on it.
 
 Both engines keep the n-gram table in host memory here: it is where
 llama.cpp keeps it, and `--engram host` is the engine's default.
-With the table on the device (`--engram device`), one session: 2,979 and
-2,515 tok/s prefill, 85.8, 148.0 and 70.7 decode, and 36.2 GiB in use
-after the last cell. It buys nothing measured and costs 10.7 GiB of the
-card.
+With the table on the device (`--engram device`), one session of an
+earlier build bought nothing measured in any cell and cost 10.7 GiB of
+the card; it has not been retaken.
 
 Three things about the method:
 
@@ -717,12 +717,11 @@ Three things about the method:
 
 What the cell behind is made of:
 
-- **A step of three reads three times the experts.** The routed experts
-  are the largest part of what a batched step adds, and the part where
-  llama.cpp was furthest ahead
-  ([WHY](#qwen4exp-a-narrow-passs-experts-are-bound-by-instructions-so-count-in-integers)).
-  The table above predates the integer narrow kernels and the mixer's
-  batched block; it has not been retaken with them.
+- **A step of three reads three times the experts**, and they are the
+  largest part of what a batched step adds. They are contracted as
+  integers now
+  ([WHY](#qwen4exp-a-narrow-passs-experts-are-bound-by-instructions-so-count-in-integers));
+  what is left of the gap has not been attributed since.
 
 ### On HIP: one Radeon RX 9070, `UD-IQ2_S`
 

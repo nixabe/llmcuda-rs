@@ -87,8 +87,10 @@ pub struct Args {
     #[arg(long, env = "LLMCUDA_DFLASH")]
     pub spec_dflash: Option<PathBuf>,
 
-    /// inkling2_loop only: hold the vision tower's device memory only while
-    /// a request's images are encoded, not between them. Its weights stay
+    /// inkling2_loop, and qwen4exp on the HIP build: hold the vision
+    /// tower's device memory only while a request's images are encoded, not
+    /// between them. For qwen4exp the tower is built from the mapped file
+    /// for each request with images. For inkling2_loop its weights stay
     /// in host memory, converted, and are uploaded for each request that
     /// carries an image (0.6 GB). What it gives back is the tower's
     /// weights and the activations `--image-max-tokens` sizes: about 1 GiB

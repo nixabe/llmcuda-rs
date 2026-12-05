@@ -716,8 +716,8 @@ fn main() -> std::process::ExitCode {
         // than at the first request.
         let refusal = if !matches!(args.spec_type, SpecType::None) {
             Some("speculative decoding is not implemented for it; use --spec-type none".to_owned())
-        } else if args.mmproj.is_some() {
-            Some("images are not implemented for it; drop --mmproj".to_owned())
+        } else if args.mmproj.is_some() && cfg!(feature = "qwen") {
+            Some("images are implemented for it on the HIP build only; drop --mmproj".to_owned())
         } else {
             None
         };
@@ -725,6 +725,7 @@ fn main() -> std::process::ExitCode {
             error!("model            FAIL — qwen4exp: {why}");
             return std::process::ExitCode::FAILURE;
         }
+        q4.vision_on_demand = args.mmproj_on_demand;
         q4.engram_store = match args.engram {
             EngramHome::Device => llmcuda_model::config::EngramStore::Device,
             EngramHome::Host => llmcuda_model::config::EngramStore::Host,
@@ -910,10 +911,10 @@ fn main() -> std::process::ExitCode {
             args.cache_type_swa, model.architecture
         );
         return std::process::ExitCode::FAILURE;
-    } else if args.mmproj_on_demand {
+    } else if args.mmproj_on_demand && !is_qwen4 {
         error!(
-            "model            FAIL — --mmproj-on-demand is implemented for inkling2_loop only; \
-             {} keeps its vision tower on the device",
+            "model            FAIL — --mmproj-on-demand is implemented for inkling2_loop and \
+             qwen4exp only; {} keeps its vision tower on the device",
             model.architecture
         );
         return std::process::ExitCode::FAILURE;
@@ -1222,6 +1223,25 @@ fn main() -> std::process::ExitCode {
             "indexer          {:.2} GiB of block keys and score scratch",
             size::gib(keys + scores)
         );
+        // Its vision tower shares the one card: the projector's weights as
+        // the file holds them. Its activations, which `--image-max-tokens`
+        // sizes, are not counted.
+        if let Some(path) = &args.mmproj {
+            let tower = std::fs::metadata(path).map_or(0, |m| m.len());
+            if args.mmproj_on_demand {
+                info!(
+                    "vision           {:.2} GiB tower on the device only while a request's \
+                     images are encoded: not counted, and needed as headroom then",
+                    size::gib(tower)
+                );
+            } else {
+                vram.weights_bytes += tower;
+                info!(
+                    "vision           {:.2} GiB tower on the device (its activations not counted)",
+                    size::gib(tower)
+                );
+            }
+        }
     }
     let usable = devices[0].total_memory;
     let headroom = vram.headroom_bytes(usable);
@@ -1231,7 +1251,9 @@ fn main() -> std::process::ExitCode {
         size::gib(usable),
         headroom as f64 / (1024.0 * 1024.0 * 1024.0)
     );
-    if args.mmproj.is_some() {
+    if is_qwen4 {
+        // Counted, or said not to be, above.
+    } else if args.mmproj.is_some() {
         info!("                 (excludes the mmproj vision tower, loaded per worker)");
     } else {
         info!("                 (text-only; excludes the ~1.5 GiB vision encoder)");

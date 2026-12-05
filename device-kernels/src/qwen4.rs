@@ -747,3 +747,37 @@ pub unsafe fn q4_gather_rows(
         }
     }
 }
+
+/// The union of a query tile's rows' bitmaps, a row of words a tile, behind
+/// the rows' own: `mask[rows + tile]`.
+///
+/// grid: (tiles,).
+///
+/// # Safety
+/// mask covers (rows + gridDim.x) * words u32, and gridDim.x is
+/// `ceil(rows / tile_rows)`.
+#[kernel]
+pub unsafe fn q4_block_union(mask: *mut u32, rows: i32, words: i32, tile_rows: i32) {
+    unsafe {
+        let tile = thread::blockIdx_x() as i32;
+        let out = mask.add((rows + tile) as usize * words as usize);
+        let from = tile * tile_rows;
+        let to = if from + tile_rows < rows { from + tile_rows } else { rows };
+        let first = mask.add(from as usize * words as usize);
+        let mut w = thread::threadIdx_x() as i32;
+        while w < words {
+            // Walk a pointer down the column: an index product here is a
+            // 64-bit multiply a row.
+            let mut u = 0u32;
+            let mut p = first.add(w as usize) as *const u32;
+            let mut r = from;
+            while r < to {
+                u |= *p;
+                p = p.add(words as usize);
+                r += 1;
+            }
+            *out.add(w as usize) = u;
+            w += thread::blockDim_x() as i32;
+        }
+    }
+}

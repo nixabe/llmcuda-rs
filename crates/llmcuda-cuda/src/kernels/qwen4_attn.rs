@@ -52,21 +52,6 @@ extern "C" __global__ void q4_block_mask(
         atomicOr(m + (id >> 5), 1u << (id & 31));
     }
 }
-
-// The union of a query tile's rows' bitmaps, a row of words a tile, behind
-// the rows' own: `mask[rows + tile]`. grid: (tiles,).
-extern "C" __global__ void q4_block_union(
-    unsigned* __restrict__ mask, int rows, int words, int tile_rows
-) {
-    int tile = blockIdx.x;
-    unsigned* out = mask + (long long)(rows + tile) * words;
-    for (int w = threadIdx.x; w < words; w += blockDim.x) {
-        unsigned u = 0u;
-        for (int r = tile * tile_rows; r < (tile + 1) * tile_rows && r < rows; ++r)
-            u |= mask[(long long)r * words + w];
-        out[w] = u;
-    }
-}
 "#;
 
 /// Fewest query rows the masked kernel serves: one query tile. Narrower
@@ -113,7 +98,10 @@ impl MaskedAttention {
         Ok(Some(Self {
             mma,
             mask: Cuda::kernel(&module, "q4_block_mask")?,
-            union: Cuda::kernel(&module, "q4_block_union")?,
+            // Rust (`device-kernels/src/qwen4.rs`): the union of a query
+            // tile's rows' bitmaps, a row of words a tile, behind the rows'
+            // own. grid: (tiles,).
+            union: Cuda::kernel(&super::load_rust_kernels(ctx)?, "q4_block_union")?,
             q_heads,
             kv_heads,
             head_dim,

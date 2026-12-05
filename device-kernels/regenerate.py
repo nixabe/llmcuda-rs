@@ -72,6 +72,7 @@ if ".target sm_75\n" not in ptx or any(
         "q4_index_query",
         "q4_index_select",
         "q4_gather_rows",
+        "q4_block_union",
     )
 ):
     raise SystemExit("compiler output has the wrong target or entry point")

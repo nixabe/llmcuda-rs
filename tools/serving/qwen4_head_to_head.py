@@ -23,6 +23,12 @@ slow disk its rows are page faults — measured, a first 1,855-token prefill of
 15-27 s against 0.7-1.0 s repeated, and a deep decode cell that came out
 negative. Every prefill cell is run twice and both times are kept.
 
+`llmcuda-host` is the engine with the n-gram table in host memory
+(`--engram host`), which is where llama.cpp keeps it. A session also records
+the card's memory in use once the server answers and again after the last
+cell, by `nvidia-smi`; the card must be otherwise idle for that to mean
+anything.
+
 Results go to bench-results/ (ignored): one JSON line a session, and each
 server's log.
 """
@@ -49,6 +55,13 @@ ENGINES = {
         env={"LD_LIBRARY_PATH": CUDA_LIB},
         cmd=[f"{REPO}/target/release/llmcuda", "-m", MODEL, "--host", "127.0.0.1",
              "--port", "8765", "-c", str(CTX), "-s", str(SLOTS), "--engram", "device"],
+    ),
+    # The n-gram table in host memory, as llama.cpp keeps it.
+    "llmcuda-host": dict(
+        port=8765,
+        env={"LD_LIBRARY_PATH": CUDA_LIB},
+        cmd=[f"{REPO}/target/release/llmcuda", "-m", MODEL, "--host", "127.0.0.1",
+             "--port", "8765", "-c", str(CTX), "-s", str(SLOTS), "--engram", "host"],
     ),
     "llama.cpp": dict(
         port=8766,
@@ -78,6 +91,13 @@ def post(port, prompt, max_tokens):
     start = time.perf_counter()
     reply = json.load(urllib.request.urlopen(request, timeout=3600))
     return time.perf_counter() - start, reply["usage"]
+
+
+def vram_mib():
+    """The card's memory in use, MiB: the one server on it, and nothing else."""
+    out = subprocess.run(["nvidia-smi", "-i", GPU, "--query-gpu=memory.used",
+                          "--format=csv,noheader,nounits"], capture_output=True, text=True)
+    return int(out.stdout.split()[0])
 
 
 def together(port, prompts, max_tokens):
@@ -111,7 +131,8 @@ def session(name, log):
                 break
             except Exception:
                 time.sleep(5)
-        rec = {"engine": name, "load_s": round(time.time() - started)}
+        rec = {"engine": name, "load_s": round(time.time() - started),
+               "vram_mib_loaded": vram_mib()}
         post(port, SHORT[0], 16)  # every decode path warm
 
         a, usage = post(port, P2K, 1)
@@ -139,6 +160,7 @@ def session(name, log):
         rec["decode_deep_n1"] = {"completion": usage["completion_tokens"],
                                  "tok_s": round((usage["completion_tokens"] - 1) / (b - a), 2)}
 
+        rec["vram_mib_end"] = vram_mib()
         line = json.dumps(rec)
         print(line, flush=True)
         log.write(line + "\n")

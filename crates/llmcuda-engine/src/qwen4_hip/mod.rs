@@ -77,6 +77,10 @@ pub enum EngramPlacement {
     Mapped,
 }
 
+/// Bytes of the n-gram table read, copied to host memory and released from
+/// the file's mapping at a time: what the load holds of the table twice.
+const TABLE_COPY_PIECE: usize = 256 << 20;
+
 enum EngramTable {
     Host(Vec<u8>),
     Mapped,
@@ -634,12 +638,16 @@ impl Qwen4Model {
                 let table = match placement {
                     EngramPlacement::Host | EngramPlacement::Device => {
                         // Read in large requests, and out of the working
-                        // set once copied: the table is 10.7 GiB, and its
-                        // pages beside the copy push the copy to the page
-                        // file.
-                        table_file.prefetch([table_bytes]);
-                        let copy = table_bytes.to_vec();
-                        table_file.release_range(table_bytes);
+                        // set once copied, a piece at a time: the table is
+                        // 10.7 GiB, and asked for whole its pages were all
+                        // resident beside the copy, twice the table at the
+                        // load's peak.
+                        let mut copy = Vec::with_capacity(table_bytes.len());
+                        for piece in table_bytes.chunks(TABLE_COPY_PIECE) {
+                            table_file.prefetch([piece]);
+                            copy.extend_from_slice(piece);
+                            table_file.release_range(piece);
+                        }
                         EngramTable::Host(copy)
                     }
                     EngramPlacement::Mapped => EngramTable::Mapped,

@@ -118,6 +118,23 @@ __device__ __forceinline__ unsigned gq_block_scan(unsigned v, unsigned* sh, unsi
   return before + inc - v;
 }
 
+// A wave's lanes each add one to bin `bin` of `hist` (shared memory) where
+// `counted`: the lanes of a bin are counted together, a ballot a distinct
+// bin, and one lane adds each count. The scores crowd a few bytes (a byte
+// of a float is mostly its exponent), and a lane's atomic a score
+// serialized 32 deep on a bin.
+__device__ __forceinline__ void gq_wave_count(unsigned* hist, unsigned bin, bool counted) {
+  unsigned pending = (unsigned)__builtin_amdgcn_ballot_w32(counted);
+  while (pending != 0u) {
+    const int leader = __builtin_ctz(pending);
+    const unsigned leader_bin = __shfl_sync(0xffffffffu, bin, leader);
+    const unsigned peers = (unsigned)__builtin_amdgcn_ballot_w32(counted && bin == leader_bin);
+    if ((int)(threadIdx.x & 31) == leader)
+      __atomic_fetch_add(&hist[leader_bin], (unsigned)__popc(peers), __ATOMIC_RELAXED);
+    pending &= ~peers;
+  }
+}
+
 
 __device__ __forceinline__ float gq_silu(float x) { return x / (1.0f + expf(-x)); }
 __device__ __forceinline__ float gq_sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
@@ -1089,71 +1106,52 @@ extern "C" __global__ void gq_index_score_tiled(const float* __restrict__ querie
   }
 }
 
-// Most scores the selection holds in shared memory; a row seeing more
-// blocks reads its scores from global memory instead.
+// Most scores a selection holds in shared memory; one over more reads its
+// scores from global memory instead.
 #define GQ_INDEX_SHARED_SCORES 8192
 
-// The blocks one indexer query reads, from gq_index_score's scores, as
-// qwen4.h's q4_index_select chooses them: the `keep` best-scoring complete
-// blocks visible to it, ascending, ties to the earlier block. The threshold
-// is the `keep`-th largest score's bits (scores are not negative, so their
-// bits order as they do), found a byte at a time from the top: a round
-// counts the next byte of the scores that match the bytes chosen so far in
-// a shared histogram, and takes the byte where the count from the top
-// reaches what is still to be found — four rounds over the scores, read
-// across the threads, where bisecting the bits took 32 over each thread's
-// own run. The output offsets are block-wide scans.
-// grid: (queries,). block: up to 1,024 threads (32 waves, gq_block_scan's most).
-extern "C" __global__ void gq_index_pick(const float* __restrict__ scores_,
-                                         int* __restrict__ out_,
-                                         const int* __restrict__ first_position, int block,
-                                         int keep, int stride) {
+// The `keep` best of `n` scored candidates (`n > keep`), their ids written
+// ascending to `out`; ties go to the earlier candidate. Candidate `i` is
+// block `base + i`, or with `VIA` block `via[i]`, ascending in `i`, and its
+// score is `scores[block]`. This is how qwen4.h's q4_index_select chooses.
+//
+// The threshold is the `keep`-th largest score's bits (scores are not
+// negative, so their bits order as they do), found a byte at a time from
+// the top: a round counts the next byte of the scores that match the bytes
+// chosen so far in a shared histogram, and takes the byte where the count
+// from the top reaches what is still to be found — four rounds over the
+// scores, read across the threads, where bisecting the bits took 32 over
+// each thread's own run. The output offsets are block-wide scans.
+// One workgroup of up to 1,024 threads (32 waves, gq_block_scan's most).
+template <bool VIA>
+__device__ __forceinline__ void gq_pick(const float* __restrict__ scores,
+                                        const int* __restrict__ via, int base, int n, int keep,
+                                        int* __restrict__ out) {
   __shared__ unsigned sh[32];
   __shared__ unsigned bits[GQ_INDEX_SHARED_SCORES];
   __shared__ unsigned hist[256];
   __shared__ unsigned chosen[2];
-  const long long row = blockIdx.x;
   const int tid = threadIdx.x, threads = blockDim.x;
-  const int visible = (*first_position + (int)row + 1) / block;
-  int* out = out_ + row * (long long)keep;
-  if (visible <= keep) {
-    for (int b = tid; b < visible; b += threads) out[b] = b;
-    return;
-  }
-  const float* scores = scores_ + row * (long long)stride;
-  const bool cached = visible <= GQ_INDEX_SHARED_SCORES;
+#define GQ_PICK_ID(i) (VIA ? via[i] : base + (i))
+  const bool cached = n <= GQ_INDEX_SHARED_SCORES;
   if (cached) {
-    for (int b = tid; b < visible; b += threads) bits[b] = __float_as_uint(scores[b]);
+    for (int b = tid; b < n; b += threads) bits[b] = __float_as_uint(scores[GQ_PICK_ID(b)]);
     __syncthreads();
   }
-#define GQ_SCORE_BITS(b) (cached ? bits[b] : __float_as_uint(scores[b]))
-  // Contiguous chunks, so that each thread's selected blocks are a run of
-  // the ascending output.
-  const int chunk = (visible + threads - 1) / threads;
+#define GQ_SCORE_BITS(i) (cached ? bits[i] : __float_as_uint(scores[GQ_PICK_ID(i)]))
+  // Contiguous chunks, so that each thread's selected candidates are a run
+  // of the ascending output.
+  const int chunk = (n + threads - 1) / threads;
   const int lo = tid * chunk;
-  const int hi = lo + chunk < visible ? lo + chunk : visible;
+  const int hi = lo + chunk < n ? lo + chunk : n;
   unsigned threshold = 0u, decided = 0u, need = (unsigned)keep;
   for (int shift = 24; shift >= 0; shift -= 8) {
     for (int i = tid; i < 256; i += threads) hist[i] = 0u;
     __syncthreads();
-    // The scores crowd a few bytes (a byte of a float is mostly its
-    // exponent), so a wave's lanes mostly add to the same few bins: they
-    // are counted together, a ballot a distinct bin, and one lane adds
-    // each count. A lane's atomic a score serialized 32 deep on a bin.
-    for (int b0 = 0; b0 < visible; b0 += threads) {
+    for (int b0 = 0; b0 < n; b0 += threads) {
       const int b = b0 + tid;
-      const unsigned key = b < visible ? GQ_SCORE_BITS(b) : 0u;
-      const bool counted = b < visible && (key & decided) == threshold;
-      const unsigned bin = (key >> shift) & 255u;
-      unsigned pending = (unsigned)__builtin_amdgcn_ballot_w32(counted);
-      while (pending != 0u) {
-        const int leader = __builtin_ctz(pending);
-        const unsigned leader_bin = __shfl_sync(0xffffffffu, bin, leader);
-        const unsigned peers = (unsigned)__builtin_amdgcn_ballot_w32(counted && bin == leader_bin);
-        if ((tid & 31) == leader)
-          __atomic_fetch_add(&hist[leader_bin], (unsigned)__popc(peers), __ATOMIC_RELAXED);
-        pending &= ~peers;
-      }
+      const unsigned key = b < n ? GQ_SCORE_BITS(b) : 0u;
+      gq_wave_count(hist, (key >> shift) & 255u, b < n && (key & decided) == threshold);
     }
     __syncthreads();
     // Thread `i` holds byte `255 - i`: its exclusive scan is the count of
@@ -1172,7 +1170,7 @@ extern "C" __global__ void gq_index_pick(const float* __restrict__ scores_,
     __syncthreads();
   }
   // Everything above the threshold is kept, and the earliest of those at it
-  // until `keep` are.
+  // until `keep` are: `need` of them, what the rounds left to find.
   unsigned above = 0u, at = 0u;
   for (int b = lo; b < hi; ++b) {
     const unsigned key = GQ_SCORE_BITS(b);
@@ -1182,21 +1180,108 @@ extern "C" __global__ void gq_index_pick(const float* __restrict__ scores_,
       at += 1u;
     }
   }
-  unsigned all_above, all_at, all_kept;
-  gq_block_scan(above, sh, &all_above);
+  unsigned all_at, all_kept;
   unsigned before = gq_block_scan(at, sh, &all_at);
-  const unsigned ties = (unsigned)keep - all_above;
-  const unsigned taken = min(before + at, ties) - min(before, ties);
+  const unsigned taken = min(before + at, need) - min(before, need);
   unsigned offset = gq_block_scan(above + taken, sh, &all_kept);
   for (int b = lo; b < hi; ++b) {
     const unsigned key = GQ_SCORE_BITS(b);
-    if (key > threshold || (key == threshold && before < ties)) {
-      out[offset] = b;
+    if (key > threshold || (key == threshold && before < need)) {
+      out[offset] = GQ_PICK_ID(b);
       offset += 1u;
     }
     if (key == threshold) before += 1u;
   }
 #undef GQ_SCORE_BITS
+#undef GQ_PICK_ID
+}
+
+// The blocks one indexer query reads, from gq_index_score's scores: the
+// `keep` best-scoring complete blocks visible to it, ascending, ties to the
+// earlier block; every visible block where there are no more than `keep`.
+// grid: (queries,). block: up to 1,024 threads.
+extern "C" __global__ void gq_index_pick(const float* __restrict__ scores_,
+                                         int* __restrict__ out_,
+                                         const int* __restrict__ first_position, int block,
+                                         int keep, int stride) {
+  const long long row = blockIdx.x;
+  const int visible = (*first_position + (int)row + 1) / block;
+  int* out = out_ + row * (long long)keep;
+  if (visible <= keep) {
+    for (int b = threadIdx.x; b < visible; b += blockDim.x) out[b] = b;
+    return;
+  }
+  gq_pick<false>(scores_ + row * (long long)stride, nullptr, 0, visible, keep, out);
+}
+
+// The slice of a query's visible blocks that workgroup `w` of `lists`
+// shortlists, and the entries a full slice's list holds.
+struct gq_slice {
+  int size;   // blocks a slice
+  int holds;  // entries a full slice lists: `keep`, or all of a smaller slice
+};
+
+__device__ __forceinline__ gq_slice gq_index_slice(int visible, int lists, int keep) {
+  gq_slice s;
+  s.size = (visible + lists - 1) / lists;
+  s.holds = s.size < keep ? s.size : keep;
+  return s;
+}
+
+// gq_index_pick's work spread over `gridDim.x` workgroups, for a query
+// alone on the card (a decode step), whose selection is otherwise one
+// workgroup's passes over every score: each takes a slice of the visible
+// blocks and lists its `keep` best, ascending. A block the query keeps is
+// among its slice's `keep` best — whatever beats it in the slice beats it
+// among them all — so gq_index_pick_listed chooses from the lists alone.
+// The lists are packed one after another, `holds` entries a full slice, in
+// row `r`'s `gridDim.x * keep` ints of `lists_`. Rows that keep every
+// visible block list nothing.
+// grid: (lists, queries). block: up to 1,024 threads.
+extern "C" __global__ void gq_index_shortlist(const float* __restrict__ scores_,
+                                              int* __restrict__ lists_,
+                                              const int* __restrict__ first_position,
+                                              int block, int keep, int stride) {
+  const long long row = blockIdx.y;
+  const int lists = gridDim.x, w = blockIdx.x;
+  const int visible = (*first_position + (int)row + 1) / block;
+  if (visible <= keep) return;
+  const gq_slice slice = gq_index_slice(visible, lists, keep);
+  const int base = w * slice.size;
+  const int n = min(slice.size, visible - base);
+  if (n <= 0) return;
+  int* out = lists_ + row * (long long)lists * keep + (long long)w * slice.holds;
+  if (n <= slice.holds) {
+    for (int b = threadIdx.x; b < n; b += blockDim.x) out[b] = base + b;
+    return;
+  }
+  gq_pick<false>(scores_ + row * (long long)stride, nullptr, base, n, keep, out);
+}
+
+// gq_index_pick over the `lists` lists gq_index_shortlist left for each
+// row: the same blocks, chosen among the listed ones.
+// grid: (queries,). block: up to 1,024 threads.
+extern "C" __global__ void gq_index_pick_listed(const float* __restrict__ scores_,
+                                                const int* __restrict__ lists_,
+                                                int* __restrict__ out_,
+                                                const int* __restrict__ first_position,
+                                                int block, int keep, int stride, int lists) {
+  const long long row = blockIdx.x;
+  const int visible = (*first_position + (int)row + 1) / block;
+  int* out = out_ + row * (long long)keep;
+  if (visible <= keep) {
+    for (int b = threadIdx.x; b < visible; b += blockDim.x) out[b] = b;
+    return;
+  }
+  const gq_slice slice = gq_index_slice(visible, lists, keep);
+  const int full = visible / slice.size;
+  const int listed = full * slice.holds + min(visible - full * slice.size, slice.holds);
+  const int* list = lists_ + row * (long long)lists * keep;
+  if (listed <= keep) {
+    for (int b = threadIdx.x; b < listed; b += blockDim.x) out[b] = list[b];
+    return;
+  }
+  gq_pick<true>(scores_ + row * (long long)stride, list, 0, listed, keep, out);
 }
 
 // `out[i] = silu(gate[i]) * up[i]`, `n` values.

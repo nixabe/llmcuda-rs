@@ -883,6 +883,9 @@ struct Scratch {
     index_scores: CudaSlice<f32>,
     index_stride: usize,
     index_blocks: CudaSlice<i32>,
+    /// Where a short pass's selection shortlists its blocks
+    /// (`GqKernels::index_select`).
+    index_lists: CudaSlice<i32>,
 
     logits: CudaSlice<f32>,
     ids: CudaSlice<i32>,
@@ -985,6 +988,7 @@ impl Scratch {
             index_scores: f(w * index_stride)?,
             index_stride,
             index_blocks: i(w * ix.keep)?,
+            index_lists: i(GqKernels::index_lists_len(&ix))?,
             logits: f(w * e)?,
             ids: i(pairs)?,
             weights: f(pairs)?,
@@ -1914,6 +1918,7 @@ impl Run<'_> {
                         pos,
                         t,
                         self.s.index_stride,
+                        Some(self.a(&self.s.index_lists)),
                     )
                     .map_err(err)?;
             }

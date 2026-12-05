@@ -1191,6 +1191,7 @@ fn indexer_case(ix: llmcuda_hip::kernels::qwen4::Indexer, pieces: &[usize]) {
         Hip::alloc_zeros::<f32>(&stream, blocks * ix.dim).unwrap(),
     ];
     let width = ix.heads * ix.dim;
+    let lists = Hip::alloc_zeros::<i32>(&stream, GqKernels::index_lists_len(&ix)).unwrap();
     let mut at = 0;
     for &t in pieces {
         let position = Hip::upload(&stream, &[at as i32]).unwrap();
@@ -1251,6 +1252,7 @@ fn indexer_case(ix: llmcuda_hip::kernels::qwen4::Indexer, pieces: &[usize]) {
         let mut scores = Hip::alloc_zeros::<f32>(&stream, t * blocks).unwrap();
         let mut want_out = Hip::upload(&stream, &vec![-1i32; t * ix.keep]).unwrap();
         let got_out = Hip::upload(&stream, &vec![-1i32; t * ix.keep]).unwrap();
+        let listed_out = Hip::upload(&stream, &vec![-1i32; t * ix.keep]).unwrap();
         q4.index_select(
             &stream,
             ix,
@@ -1277,25 +1279,42 @@ fn indexer_case(ix: llmcuda_hip::kernels::qwen4::Indexer, pieces: &[usize]) {
                 at,
                 t,
                 blocks,
+                None,
+            )
+            .unwrap();
+            // And from shortlists, which a pass short of a tile that sees
+            // enough blocks makes; any other ignores the room for them.
+            gq.index_select(
+                &stream,
+                &ix,
+                want_q.addr(&stream),
+                pooled[0].addr(&stream),
+                scores.addr(&stream),
+                listed_out.addr(&stream),
+                position.addr(&stream),
+                at,
+                t,
+                blocks,
+                Some(lists.addr(&stream)),
             )
             .unwrap();
         }
-        let (got_out, want_out) = (
-            Hip::download(&stream, &got_out).unwrap(),
-            Hip::download(&stream, &want_out).unwrap(),
-        );
-        let mut differ = 0;
-        for r in 0..t {
-            let n = ix.blocks_read(at + r);
-            if got_out[r * ix.keep..][..n] != want_out[r * ix.keep..][..n] {
-                differ += 1;
+        let want_out = Hip::download(&stream, &want_out).unwrap();
+        for (how, got) in [("", &got_out), (" from shortlists", &listed_out)] {
+            let got = Hip::download(&stream, got).unwrap();
+            let mut differ = 0;
+            for r in 0..t {
+                let n = ix.blocks_read(at + r);
+                if got[r * ix.keep..][..n] != want_out[r * ix.keep..][..n] {
+                    differ += 1;
+                }
             }
+            println!(
+                "indexer selection{how} at {at}..{}: {differ} of {t} rows differ",
+                at + t
+            );
+            assert_eq!(differ, 0, "indexer selection{how} at {at}..{}", at + t);
         }
-        println!(
-            "indexer selection at {at}..{}: {differ} of {t} rows differ",
-            at + t
-        );
-        assert_eq!(differ, 0, "indexer selection at {at}..{}", at + t);
         at += t;
     }
     for (what, got, want) in [

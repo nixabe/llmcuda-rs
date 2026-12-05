@@ -235,6 +235,8 @@ pub struct GqKernels {
     index_score: CudaFunction,
     index_score_tiled: CudaFunction,
     index_pick: CudaFunction,
+    index_shortlist: CudaFunction,
+    index_pick_listed: CudaFunction,
     dense: HashMap<(u32, usize), CudaFunction>,
     rows: HashMap<(u32, usize), CudaFunction>,
     gate_up: HashMap<(u32, usize), CudaFunction>,
@@ -321,6 +323,8 @@ impl GqKernels {
             index_score: k("gq_index_score")?,
             index_score_tiled: k("gq_index_score_tiled")?,
             index_pick: k("gq_index_pick")?,
+            index_shortlist: k("gq_index_shortlist")?,
+            index_pick_listed: k("gq_index_pick_listed")?,
             dense: HashMap::new(),
             rows: HashMap::new(),
             gate_up: HashMap::new(),
@@ -1354,17 +1358,42 @@ impl GqKernels {
         Ok(())
     }
 
+    /// Slices the blocks of a query that sees `blocks` are shortlisted in
+    /// before its selection, or one for none. A slice's pass is over
+    /// `blocks / slices` scores and the selection's over `slices * keep`:
+    /// least together at the square root of `blocks / keep`, and the
+    /// selection's candidates kept within what it holds in shared memory.
+    pub fn index_lists(ix: &Indexer, blocks: usize) -> usize {
+        let keep = ix.keep.max(1);
+        let slices = ((blocks / keep) as f64).sqrt().round() as usize;
+        let slices = slices.min(INDEX_MAX_LISTS).min(INDEX_SHARED_SCORES / keep);
+        if slices < INDEX_MIN_LISTS { 1 } else { slices }
+    }
+
+    /// `i32`s of scratch [`Self::index_select`] shortlists in.
+    pub fn index_lists_len(ix: &Indexer) -> usize {
+        INDEX_LISTED_ROWS * INDEX_MAX_LISTS * ix.keep
+    }
+
     /// Choose the blocks each query of a pass reads, as
     /// [`Qwen4Kernels::index_select`](crate::kernels::qwen4::Qwen4Kernels::index_select)
     /// chooses them: `out` is `[positions][ix.keep]`, row `r` the ascending
     /// block indices for the query at `first_position[0] + r`.
+    ///
+    /// A query's selection is one workgroup's passes over every score it
+    /// sees. A pass of many queries fills the card with them; a pass of at
+    /// most [`INDEX_LISTED_ROWS`] (a decode step is one) leaves it idle, so
+    /// given `lists` and enough blocks, several workgroups first shortlist
+    /// a slice of the blocks each ([`Self::index_lists`] of them), and the
+    /// selection is made from the shortlists: the same blocks.
     ///
     /// # Safety
     /// `queries` covers `positions * ix.heads * ix.dim` floats, `pooled`
     /// every block the pass's last query sees, `scores` `positions` rows of
     /// `stride` (at least those blocks), `out` `positions * ix.keep` `i32`s,
     /// `first_position` one `i32`, the same position as `host_position`,
-    /// which sizes the scoring launch.
+    /// which sizes the scoring launch. `lists`, if given, is scratch of
+    /// [`Self::index_lists_len`] `i32`s.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn index_select(
         &self,
@@ -1378,6 +1407,7 @@ impl GqKernels {
         host_position: usize,
         positions: usize,
         stride: usize,
+        lists: Option<DeviceAddress>,
     ) -> Result<(), GqError> {
         check_indexer(ix)?;
         if ix.dim > INDEX_MAX_DIM {
@@ -1397,6 +1427,8 @@ impl GqKernels {
                 "indexer scores of {stride} a row, the pass sees {blocks} blocks"
             )));
         }
+        let slices = Self::index_lists(ix, blocks);
+        let lists = lists.filter(|_| positions <= INDEX_LISTED_ROWS && slices > 1);
         let blocks = blocks.max(1);
         let (heads, d, block, keep, stride) = (
             ix.heads as i32,
@@ -1443,18 +1475,44 @@ impl GqKernels {
             // SAFETY: nine arguments in the kernel's order; a wave a block.
             unsafe { l.launch(grid(blocks.div_ceil(8), positions, 1, 256, 0)) }?;
         }
-        let mut l = Cuda::launch(stream, &self.index_pick);
-        l.arg(&scores)
-            .arg(&out)
+        let slices32 = slices as i32;
+        if let Some(lists) = &lists {
+            let mut l = Cuda::launch(stream, &self.index_shortlist);
+            l.arg(&scores)
+                .arg(lists)
+                .arg(&first_position)
+                .arg(&block)
+                .arg(&keep)
+                .arg(&stride);
+            // SAFETY: six arguments in the kernel's order; a workgroup a
+            // slice and query, each row's lists `slices * keep` of the
+            // scratch.
+            unsafe { l.launch(grid(slices, positions, 1, INDEX_PICK_THREADS, 0)) }?;
+        }
+        let mut l = match &lists {
+            Some(lists) => {
+                let mut l = Cuda::launch(stream, &self.index_pick_listed);
+                l.arg(&scores).arg(lists);
+                l
+            }
+            None => {
+                let mut l = Cuda::launch(stream, &self.index_pick);
+                l.arg(&scores);
+                l
+            }
+        };
+        l.arg(&out)
             .arg(&first_position)
             .arg(&block)
             .arg(&keep)
             .arg(&stride);
-        // SAFETY: six arguments in the kernel's order; a block a query, of
-        // 32 waves: at decode the selection is one workgroup a layer on an
-        // otherwise idle card, and its passes over the scores are what it
-        // waits on.
-        unsafe { l.launch(grid(positions, 1, 1, 1024, 0)) }?;
+        if lists.is_some() {
+            l.arg(&slices32);
+        }
+        // SAFETY: the kernel's arguments in its order, six or over the
+        // lists eight; a block a query, of 32 waves: its passes over the
+        // scores are what a selection waits on.
+        unsafe { l.launch(grid(positions, 1, 1, INDEX_PICK_THREADS, 0)) }?;
         Ok(())
     }
 }
@@ -1465,6 +1523,25 @@ const INDEX_MAX_DIM: usize = 256;
 /// `GQ_TILE_ROWS` and `GQ_TILE_BLOCKS` of `gq.h`: the tiled score's tile.
 const INDEX_TILE_ROWS: usize = 32;
 const INDEX_TILE_BLOCKS: usize = 64;
+
+/// Threads of the selection's one workgroup a query.
+const INDEX_PICK_THREADS: usize = 1024;
+
+/// Most queries a pass has its selection shortlisted for: those scored a
+/// wave a block, short of a tile.
+pub const INDEX_LISTED_ROWS: usize = INDEX_TILE_MIN_POSITIONS - 1;
+
+/// `GQ_INDEX_SHARED_SCORES` of `gq.h`: most candidates a selection holds
+/// in shared memory.
+const INDEX_SHARED_SCORES: usize = 8192;
+
+/// Most slices a query's blocks are shortlisted in.
+const INDEX_MAX_LISTS: usize = 16;
+
+/// Fewest slices worth a launch of their own. Six, at 16,384 blocks, took
+/// a decode step's selections from 0.83 ms to 0.58; three, at 4,096, from
+/// 0.28 to 0.33. Four and five are not measured.
+const INDEX_MIN_LISTS: usize = 5;
 
 /// Fewest queries scored by the tile rather than a wave a pair: a tile
 /// of fewer rows recomputes what a short pass does not need.

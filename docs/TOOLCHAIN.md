@@ -374,11 +374,11 @@ binary16 for a pass of 16 or more (`gq_mma.h`).
 
 | | |
 | --- | --- |
-| Kernel differentials | `gq_differential`: every format the set reads in the vector-dot and wave-matrix products, the routed mixture both ways, float products, routing and the expert sort at 256 and 600 experts, the indexer kernels against the ported ones to 36,706 positions |
+| Kernel differentials | `gq_differential`: the fused mixer steps bit for bit against the launches they replace; every format the set reads in the vector-dot and wave-matrix products, the routed mixture both ways, float products, routing and the expert sort at 256 and 600 experts, the indexer kernels against the ported ones to 36,706 positions |
 | Forward against the CPU reference | `qwen4_reference`: a prefill of 8 and four steps, the logits at cosine 0.983–0.998 to `llmcuda_kernels::qwen4`, argmax equal; 40 positions layer by layer (the wave-matrix paths), every operator at layer 0 to 1.00000, the residual 0.9927 at worst. The device's products round activations as llama.cpp's do and the reference does not |
 | Serving | `llmcuda-hip -m <shard 1> --engram mapped -c 8192 -s 1` loads and answers; a needle at 7,748 tokens (sparse attention) was recalled. `--engram-table <gguf>` serves a table from another file |
 | Serving 200K | `llmcuda-hip -m <shard 1> -c 200704 -s 1 --cache-type-k q8_0 --cache-type-v q8_0 --host-expert-layers 11 --engram host` (plan 14.74 GiB of 15.92). A needle 700 notes into a 187,111-token prompt was recalled; streamed at 187,120 tokens, first token 189.3 s (988 tokens/s), then 72.3 tokens/s for 276 tokens of coherent text |
-| Speed | `bench_qwen4`, device time: prefill 1,160–1,176 positions/s over 4,096 in passes of 512; decode 9.2–9.7 ms a step after 512 and 10.4 after 4,096, by the host clock unprofiled; in the 200K configuration 1,010 positions/s over 200,704 by the wall clock (passes of 512 four at a time, `--group 4`, as the server runs a grant) and 14.5 ms a step after them. [BENCHMARKS.md](BENCHMARKS.md#on-hip-one-radeon-rx-9070-ud-iq2_s) has where the time goes |
+| Speed | `bench_qwen4`, device time: prefill 1,047–1,221 positions/s over 4,096 in passes of 512; decode 8.8–9.2 ms a step after 512 and 9.4–9.6 after 4,096, by the host clock unprofiled; in the 200K configuration 1,015–1,022 positions/s over 200,704 by the wall clock (passes of 512 four at a time, `--group 4`, as the server runs a grant) and 13.2–13.8 ms a step after them. [BENCHMARKS.md](BENCHMARKS.md#on-hip-one-radeon-rx-9070-ud-iq2_s) has where the time goes |
 
 **200K on this card.** The trunk and a 200K sequence do not fit beside
 the desktop's ~3.2 GiB, so the configuration above takes the caches to

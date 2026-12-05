@@ -724,11 +724,11 @@ sequence), RX 9070 driving the desktop as well:
 
 | Cell | |
 | --- | --- |
-| Prefill, 4,096 positions in passes of 512 | 1,160–1,176 positions/s, device time |
-| Decode a step after 512 | 9.2–9.7 ms by the host clock, unprofiled (103–109 tok/s) |
-| Decode a step after 4,096 | 10.4 ms by the host clock, unprofiled (97 tok/s) |
-| Prefill, 200,704 positions in passes of 512 run four at a time (`--group 4`), the 200K configuration | 1,010 positions/s by the wall clock, 198.7 s; 68 s of it routed experts, 30 attention, 16 the indexer |
-| Decode a step after 200,704, the 200K configuration | 14.5 ms by the host clock, unprofiled (69 tok/s); 5.8 ms of it routed experts, 1.8 the indexer |
+| Prefill, 4,096 positions in passes of 512 | 1,047–1,221 positions/s, device time, three runs, the slowest the first |
+| Decode a step after 512 | 8.8–9.2 ms by the host clock, unprofiled (109–114 tok/s) |
+| Decode a step after 4,096 | 9.4–9.6 ms by the host clock, unprofiled (104–107 tok/s) |
+| Prefill, 200,704 positions in passes of 512 run four at a time (`--group 4`), the 200K configuration | 1,015–1,022 positions/s by the wall clock, 196.4–197.8 s; 69–70 s of it routed experts, 30 attention, 16 the indexer |
+| Decode a step after 200,704, the 200K configuration | 13.2–13.8 ms by the host clock, unprofiled (72–76 tok/s); 6.1–6.2 ms of it routed experts, 2.2 the mixers, 1.2 the indexer |
 | The server in the 200K configuration, a 187,120-token prompt streamed | first token 189.3 s (988 tokens/s), then 72.3 tokens/s |
 
 The 200K configuration is what fits beside the desktop: q8_0 attention
@@ -1776,6 +1776,16 @@ differencing the wall time:
 - **One wave for a whole product.** The shared expert's gate is one row of
   2,048 floats, the router 256: a workgroup a row with sixteen-byte loads
   took their 0.75 ms a step to under 0.1.
+- **A launch for a few thousand floats.** A step runs 81 stream mixers,
+  each a normalization, a product down, an activation, a product up and a
+  gate, a combine between a layer's two: at one position a launch costs
+  more than its work. The steps around the products run several to a
+  launch (`gq_mixer.h`: the combine, the norm and the q8_1 copy the
+  product reads in one; the bottleneck's activation and its copy in
+  another), the arithmetic the separate kernels' bit for bit; and a
+  mixer's bottleneck rows and injection rows, which read the same input,
+  are one matrix and one product. The mixers' stage went from 2.5–2.8 ms
+  a step to 2.2–2.3 by the first alone.
 
 The prefill counterpart was the product itself: the vector dots read a
 weight row once a column, so a pass of 512 read each row 64 times over;
@@ -1821,7 +1831,10 @@ attention cache are 3.83 GiB more, and the desktop holds about 3.2 of the
   beside 13.7 of private copies, and Windows paged the copies out, so a
   prefill read its own experts back from disk (484 positions/s over 8K,
   810–983 over 32K, never the same twice). Each tensor's pages are now
-  released as it is copied (`GgufFile::release_range`): 1,007–1,011
+  released as it is copied (`GgufFile::release_range`), and the n-gram
+  table, 10.7 GiB asked for whole and so resident twice while it was
+  copied, is read, copied and released 256 MiB at a time (the load's peak
+  working set 22–24 GiB before, 13.9 after): 1,007–1,011
   positions/s, run after run. The token embedding is asked back into the
   file cache after the release: released, a decode step's one new row
   was a disk read, 0.4–1.1 ms with the device idle, which a server, waiting
@@ -1836,7 +1849,13 @@ two or three bins, and an LDS atomic a score serialized 32 deep on each:
 a wave counts its lanes per bin by ballot and adds once. At decode the
 pick is one workgroup a layer on an idle card, so it runs on 32 waves.
 Together the indexer went from 8.9 ms a step after 200,704 positions to
-1.9, the step from 24.8 ms to 16.5.
+1.9, the step from 24.8 ms to 16.5. That one workgroup was then the
+limit, the rest of the card idle beside it: the blocks are cut in slices
+(the square root of blocks over kept, at most 16), a workgroup a slice
+keeps its slice's best 512, and the pick runs over the slices'
+candidates, the selection the same set. 1.8–1.9 ms a step to 1.1–1.3 at
+200,704; nothing under five slices (`INDEX_MIN_LISTS`), where the extra
+launch costs what the narrower pick saves.
 
 A prefill scores the other way round: a wave a (query, block) pair read
 each block key once a query, and at 64K the score was 6.7 s of the

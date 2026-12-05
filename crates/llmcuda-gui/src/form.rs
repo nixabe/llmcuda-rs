@@ -12,13 +12,26 @@ use crate::engine::Launch;
 use crate::models::{self, ModelFile, Role};
 use crate::schema::{self, Field, Kind, Section};
 use crate::scrollbar;
-use crate::settings::{self, Backend, Settings};
+use crate::settings::{self, Backend, Profile, Settings};
 use crate::text_input::{Changed, TextInput};
 use crate::theme;
 use crate::widgets::{self, Tone};
 
 /// Emitted when anything on the form changes.
 pub struct FormChanged;
+
+/// Emitted when the profile card asks for something only the owner of the
+/// settings can do; it answers with [`LaunchForm::show_profile`].
+pub enum ProfileRequest {
+    /// Use the profile of this name.
+    Switch(String),
+    /// Keep the form as a new profile of this name, and use it.
+    Add(String),
+    /// Give the profile in use this name.
+    Rename(String),
+    /// Forget the profile in use.
+    Remove,
+}
 
 pub enum Control {
     Text(Entity<TextInput>),
@@ -35,6 +48,14 @@ pub struct FieldState {
 const DESCRIBED: [&str; 3] = ["model", "mmproj", "spec_dflash"];
 
 pub struct LaunchForm {
+    /// The saved profiles' names and the one in use, as the settings have
+    /// them.
+    profiles: Vec<String>,
+    profile: String,
+    /// The name a new profile, or the one in use, is to take.
+    profile_name: Entity<TextInput>,
+    /// Why the last profile request was refused.
+    profile_notice: Option<String>,
     fields: Vec<FieldState>,
     backend: Backend,
     custom_binary: Entity<TextInput>,
@@ -56,9 +77,12 @@ pub struct LaunchForm {
 }
 
 impl EventEmitter<FormChanged> for LaunchForm {}
+impl EventEmitter<ProfileRequest> for LaunchForm {}
 
 impl LaunchForm {
     pub fn new(settings: &Settings, cx: &mut Context<Self>) -> Self {
+        let (profiles, profile) = (settings.profile_names(), settings.profile.clone());
+        let settings = &settings.launch;
         let mut subscriptions = Vec::new();
         let mut fields = Vec::new();
         for field in schema::fields() {
@@ -123,7 +147,16 @@ impl LaunchForm {
             }
             form.changed(None, cx)
         }));
+        let profile_name = cx.new(|cx| TextInput::new(cx, "a name for a profile", ""));
+        subscriptions.push(cx.subscribe(&profile_name, |form, _, _: &Changed, cx| {
+            form.profile_notice = None;
+            cx.notify();
+        }));
         let mut form = Self {
+            profiles,
+            profile,
+            profile_name,
+            profile_notice: None,
             fields,
             backend: settings.backend,
             custom_binary,
@@ -340,14 +373,73 @@ impl LaunchForm {
         })
     }
 
-    fn settings_snapshot(&self, cx: &App) -> Settings {
-        let mut settings = Settings::default();
+    fn settings_snapshot(&self, cx: &App) -> Profile {
+        let mut settings = Profile::default();
         self.store(&mut settings, cx);
         settings
     }
 
+    /// Show `profile` in the form, as [`Self::new`] would have: every
+    /// control takes the profile's value or its default. Secrets, which no
+    /// profile holds, stay as typed. `names` and `name` are the saved
+    /// profiles and the one this is.
+    pub fn show_profile(
+        &mut self,
+        names: Vec<String>,
+        name: String,
+        profile: &Profile,
+        cx: &mut Context<Self>,
+    ) {
+        self.profiles = names;
+        self.profile = name;
+        self.profile_notice = None;
+        self.profile_name
+            .update(cx, |input, cx| input.set_text("", cx));
+        self.backend = profile.backend;
+        self.log_level = profile.log_level.clone();
+        self.custom_binary.update(cx, |input, cx| {
+            input.set_text(profile.custom_binary.clone(), cx)
+        });
+        self.working_dir.update(cx, |input, cx| {
+            input.set_text(profile.working_dir.clone(), cx)
+        });
+        for state in &mut self.fields {
+            let field = &state.field;
+            match (&mut state.control, &field.kind) {
+                (Control::Flag(on), _) => {
+                    *on = profile.flags.get(&field.id).copied().unwrap_or(false);
+                }
+                (Control::Choice(value), Kind::Choice(choices)) => {
+                    *value = profile
+                        .values
+                        .get(&field.id)
+                        .filter(|value| choices.contains(value))
+                        .cloned()
+                        .or_else(|| field.default.clone())
+                        .unwrap_or_else(|| choices[0].clone());
+                }
+                (Control::Text(input), _) if !field.secret => {
+                    let text = profile.values.get(&field.id).cloned().unwrap_or_default();
+                    input.update(cx, |input, cx| input.set_text(text, cx));
+                }
+                _ => {}
+            }
+        }
+        self.described.clear();
+        for id in DESCRIBED {
+            self.describe(id, cx);
+        }
+        self.changed(None, cx);
+    }
+
+    /// Say why a profile request was refused.
+    pub fn set_profile_notice(&mut self, notice: Option<String>, cx: &mut Context<Self>) {
+        self.profile_notice = notice;
+        cx.notify();
+    }
+
     /// Write the form into `settings`, leaving secrets out.
-    pub fn store(&self, settings: &mut Settings, cx: &App) {
+    pub fn store(&self, settings: &mut Profile, cx: &App) {
         settings.backend = self.backend;
         settings.custom_binary = self.custom_binary.read(cx).text().trim().to_owned();
         settings.working_dir = self.working_dir.read(cx).text().trim().to_owned();
@@ -682,7 +774,7 @@ impl LaunchForm {
                     None,
                     None,
                     "Auto runs the CUDA build when an NVIDIA driver answers, else the HIP build. \
-                     The HIP build serves inkling2_loop only.",
+                     The HIP build serves inkling2_loop and qwen4exp only.",
                 ),
                 backends,
             ))
@@ -837,6 +929,83 @@ impl LaunchForm {
                     .into_any_element()
             }
         }
+    }
+
+    /// The profiles: the saved ones to choose from, and a name to keep the
+    /// form under, or to give the one in use.
+    fn render_profiles(&self, cx: &mut Context<Self>) -> Div {
+        let chosen = div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .children(self.profiles.iter().map(|name| {
+                let wanted = name.clone();
+                widgets::pill(
+                    element_id(&["profile", name]),
+                    name.clone(),
+                    *name == self.profile,
+                )
+                .on_click(cx.listener(move |form, _: &ClickEvent, _, cx| {
+                    if form.profile != wanted {
+                        cx.emit(ProfileRequest::Switch(wanted.clone()));
+                    }
+                }))
+            }));
+        let named = !self.profile_name.read(cx).text().trim().is_empty();
+        let request = |make: fn(String) -> ProfileRequest| {
+            cx.listener(move |form, _: &ClickEvent, _, cx| {
+                let name = form.profile_name.read(cx).text().trim().to_owned();
+                if !name.is_empty() {
+                    cx.emit(make(name));
+                }
+            })
+        };
+        let add = widgets::button("profile-add", "Save as new", Tone::Secondary, named)
+            .on_click(request(ProfileRequest::Add));
+        let rename = widgets::button("profile-rename", "Rename", Tone::Secondary, named)
+            .on_click(request(ProfileRequest::Rename));
+        let several = self.profiles.len() > 1;
+        let remove = widgets::button("profile-remove", "Delete", Tone::Danger, several).on_click(
+            cx.listener(|form, _: &ClickEvent, _, cx| {
+                if form.profiles.len() > 1 {
+                    cx.emit(ProfileRequest::Remove);
+                }
+            }),
+        );
+        widgets::card()
+            .child(widgets::card_header(
+                "Profile",
+                "A named set of everything on this page but the API key. Changes are kept in \
+                 the profile in use; choosing another shows its settings, and a running \
+                 server keeps the ones it started with until it is restarted.",
+            ))
+            .child(widgets::row().child(chosen))
+            .child(below(
+                label_block(
+                    "Name",
+                    None,
+                    None,
+                    "Save as new keeps this page as another profile and uses it. Rename and \
+                     Delete act on the profile in use.",
+                ),
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(self.profile_name.clone())
+                    .child(add)
+                    .child(rename)
+                    .child(remove),
+                self.profile_notice
+                    .iter()
+                    .map(|notice| {
+                        div()
+                            .text_size(px(theme::TEXT_SM))
+                            .text_color(theme::amber())
+                            .child(notice.clone())
+                            .into_any_element()
+                    })
+                    .collect(),
+            ))
     }
 
     /// The command a launch will run: a card whose header says what it runs,
@@ -1034,6 +1203,11 @@ impl Render for LaunchForm {
         if let Some(notice) = self.notice.clone() {
             items.push(widgets::callout(format!("Cannot start: {notice}")).into_any_element());
         }
+        anchors.push(Anchor {
+            title: "Profile",
+            item: items.len(),
+        });
+        items.push(self.render_profiles(cx).into_any_element());
         anchors.push(Anchor {
             title: "Command line",
             item: items.len(),

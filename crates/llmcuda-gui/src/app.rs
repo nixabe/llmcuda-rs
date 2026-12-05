@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use crate::console::Console;
 use crate::engine::{self, Engine, Status};
-use crate::form::{self, FormChanged, LaunchForm};
+use crate::form::{self, FormChanged, LaunchForm, ProfileRequest};
 use crate::icon;
 use crate::models::{self, ModelFile, Role};
 use crate::monitor::{self, GpuSample, Monitor, Target};
@@ -120,6 +120,9 @@ impl Workspace {
                 cx.notify();
             }),
             cx.subscribe(&form, |_, _, _: &FormChanged, cx| cx.notify()),
+            cx.subscribe(&form, |workspace, _, request: &ProfileRequest, cx| {
+                workspace.profile(request, cx)
+            }),
         ];
         let follow = settings.follow_console;
         let console = cx.new(|cx| Console::new(engine.clone(), follow, cx));
@@ -156,8 +159,33 @@ impl Workspace {
         std::mem::take(&mut self.hide_requested) || self.settings.close_to_tray
     }
 
+    /// Do what the profile card asked, and show the form the profile that
+    /// is then in use; refused, say why and leave the form as it is.
+    fn profile(&mut self, request: &ProfileRequest, cx: &mut Context<Self>) {
+        self.form.read(cx).store(&mut self.settings.launch, cx);
+        let done = match request {
+            ProfileRequest::Switch(name) => self.settings.switch_profile(name),
+            ProfileRequest::Add(name) => self.settings.add_profile(name),
+            ProfileRequest::Rename(name) => self.settings.rename_profile(name),
+            ProfileRequest::Remove => self.settings.remove_profile(),
+        };
+        match done {
+            Ok(()) => {
+                let (names, name) = (self.settings.profile_names(), self.settings.profile.clone());
+                let profile = self.settings.launch.clone();
+                self.form
+                    .update(cx, |form, cx| form.show_profile(names, name, &profile, cx));
+                self.save(cx);
+            }
+            Err(why) => self
+                .form
+                .update(cx, |form, cx| form.set_profile_notice(Some(why), cx)),
+        }
+        cx.notify();
+    }
+
     pub fn save(&mut self, cx: &App) {
-        self.form.read(cx).store(&mut self.settings, cx);
+        self.form.read(cx).store(&mut self.settings.launch, cx);
         self.settings.models_dir = self.models_dir.read(cx).text().trim().to_owned();
         self.settings.follow_console = self.console.read(cx).follow;
         self.settings.dark_theme = theme::is_dark();

@@ -7,7 +7,7 @@ revision because the crates.io release trails it.
 
 ```sh
 cargo build --release -p llmcuda-gui -p llmcuda-server       # CUDA host
-cargo build --release -p llmcuda-gui -p llmcuda-server-hip   # AMD host (inkling2_loop only)
+cargo build --release -p llmcuda-gui -p llmcuda-server-hip   # AMD host (inkling2_loop and qwen4exp)
 ./target/release/llmcuda-gui
 ```
 
@@ -95,7 +95,15 @@ the SDK for.
 
 ## Pages
 
-- **Launch** — first a "Command line" card that names the binary and how
+- **Launch** — first a "Profile" card: a profile is a named set of
+  everything on the page but the API key (the model and its files, the
+  context, the cache types, the decoder, the binary, the working directory,
+  the log level), so that each model keeps its own. The saved profiles are
+  listed to choose from; a change to the page is kept in the profile in
+  use; "Save as new" keeps the page under another name and uses that,
+  "Rename" and "Delete" act on the one in use, and the last one cannot be
+  deleted. Choosing a profile changes the page, not a running server, which
+  keeps the settings it started with until it is restarted. Then a "Command line" card that names the binary and how
   many flags it is passed, or the parser's objection to them; opened, it
   shows the whole command and a copy button. Then the server's flags, each under a plain name with
   the flag itself beside it. Four sections are open: **Model** (the model
@@ -167,6 +175,11 @@ preferences are saved as JSON to `%APPDATA%\llmcuda\gui.json` on Windows,
 `~/Library/Application Support/llmcuda/gui.json` on macOS, and
 `$XDG_CONFIG_HOME/llmcuda/gui.json` (or `~/.config/…`) on Linux.
 
+The form's settings are kept twice in that file: at the top level as the
+profile in use has them, where a file written before profiles has the
+same keys, and under `profiles` by name, with `profile` naming the one in
+use. A file from before profiles opens as one profile, `Default`.
+
 ## What has been verified
 
 On Windows 11 with a Radeon RX 9070, in a release build: the window renders;
@@ -187,6 +200,10 @@ the executable's icon read back from the built file. Not yet exercised:
 dragging the scrollbar and the page list's links, the drawn title bar's
 dragging, snapping and caption buttons, the gear's menu and the palette
 switch, the Models, Console and Monitor pages in this layout, selecting
-in the Console, hiding to and restoring from the tray. The Linux and macOS paths (amdgpu sysfs,
+in the Console, hiding to and restoring from the tray. The Console showed
+each line's number and no text: a row was laid out as wide as its content,
+which left the text no width. That is fixed and held by a test that lays a
+row out in a test window; the Console with a server's output in it, and
+the Profile card, have still not been seen in a running window. The Linux and macOS paths (amdgpu sysfs,
 the SNI tray, `PR_SET_PDEATHSIG`) are selected by `cfg` and have not been
 compiled or run; NVML has not been run against a live NVIDIA driver.

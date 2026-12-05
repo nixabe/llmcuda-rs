@@ -164,10 +164,12 @@ pub struct Args {
 
     /// qwen4exp only: where the n-gram embedding table (Engram) is held. It
     /// is a third of the file — 10.7 GiB at IQ4_NL — and a position reads
-    /// sixteen 72-byte rows of it. `device` holds it in VRAM and gathers
-    /// rows with a kernel; `host` copies it into RAM at load and uploads
-    /// each position's rows. Neither reads the disk while serving.
-    #[arg(long, env = "LLMCUDA_ENGRAM", value_enum, default_value_t = EngramHome::Device)]
+    /// sixteen 72-byte rows of it. `host` copies it into page-locked RAM at
+    /// load and uploads each position's rows; `device` holds it in VRAM and
+    /// gathers rows with a kernel. Neither reads the disk while serving,
+    /// and the two measured the same speed, so the default is the one that
+    /// leaves the VRAM free
+    #[arg(long, env = "LLMCUDA_ENGRAM", value_enum, default_value_t = EngramHome::Host)]
     pub engram: EngramHome,
 
     /// inkling2_loop with --spec-type spec-dflash only: positions of

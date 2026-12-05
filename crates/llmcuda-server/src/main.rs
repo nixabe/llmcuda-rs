@@ -641,7 +641,7 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
         q4.engram_on_host = args.engram == EngramHome::Host;
-    } else if args.engram != EngramHome::Device {
+    } else if args.engram != EngramHome::Host {
         error!(
             "model            FAIL — --engram places the n-gram table of a qwen4exp model;              {} has none",
             model.architecture

@@ -187,8 +187,36 @@ fn indexer_case(ix: llmcuda_hip::kernels::qwen4::Indexer, pieces: &[usize]) {
             Some(Span::of(&lists, &stream)),
         )
         .unwrap();
+        // And 64 queries at a time, each run told where it starts and all
+        // of them sharing 64 rows of scores: how the forward keeps that
+        // scratch short of a pass's width.
+        let runs_out = Hip::upload(&stream, &vec![-1i32; t * ix.keep]).unwrap();
+        let run = 64;
+        let starts: Vec<i32> = (0..t).step_by(run).map(|row| (at + row) as i32).collect();
+        let starts = Hip::upload(&stream, &starts).unwrap();
+        let run_scores = Hip::alloc_zeros::<f32>(&stream, run.min(t) * blocks).unwrap();
+        for (tile, row) in (0..t).step_by(run).enumerate() {
+            gq.index_select(
+                &stream,
+                &ix,
+                Span::of(&want_q, &stream).skip::<f32>(row * ix.heads * ix.dim),
+                Span::of(&pooled[0], &stream),
+                Span::of(&run_scores, &stream),
+                Span::of(&runs_out, &stream).skip::<i32>(row * ix.keep),
+                Span::of(&starts, &stream).skip::<i32>(tile),
+                at + row,
+                run.min(t - row),
+                blocks,
+                Some(Span::of(&lists, &stream)),
+            )
+            .unwrap();
+        }
         let want_out = Hip::download(&stream, &want_out).unwrap();
-        for (how, got) in [("", &got_out), (" from shortlists", &listed_out)] {
+        for (how, got) in [
+            ("", &got_out),
+            (" from shortlists", &listed_out),
+            (" in runs of 64", &runs_out),
+        ] {
             let got = Hip::download(&stream, got).unwrap();
             let mut differ = 0;
             for r in 0..t {

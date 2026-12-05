@@ -46,8 +46,6 @@ const DOWN_ROWS: usize = 4;
 const DOWN_WARPS: usize = 8;
 /// Warps of a `q4s_mix_up` block, a channel each.
 const UP_WARPS: usize = 8;
-/// Most heads the selection carries a sum for. Mirrors `Q4S_MAX_STREAMS`.
-const MAX_STREAMS: usize = 8;
 /// Most streams `q4s_mix_up` carries a sum for. Mirrors `Q4S_UP_STREAMS`.
 const UP_STREAMS: usize = 4;
 /// Positions a mixer block contracts at once. Mirrors `Q4S_TOKENS`.
@@ -69,10 +67,11 @@ extern __shared__ __align__(16) float q4s_shared[];
 // then the sum, never contracted.
 #define Q4S_MAC(acc, a, b) __fadd_rn((acc), __fmul_rn((a), (b)))
 // Most streams `q4s_mix_up` carries a sum for.
-#define Q4S_MAX_STREAMS 8
 // Positions a mixer block contracts at once, and most streams `q4s_mix_up`
 // carries a sum for beside them.
 #define Q4S_TOKENS 4
+// Most heads the selection's scoring carries a sum for, a query row.
+#define Q4S_SCORE_HEADS 4
 #define Q4S_UP_STREAMS 4
 
 __device__ __forceinline__ float q4s_half(unsigned short bits) {
@@ -371,45 +370,88 @@ __global__ void q4s_index_query(
     q4s_rotate(v, rotated / 2, (double)(*first_position + row), theta);
 }
 
+}  // extern "C"
+
 // `q4_index_select`'s scores: block `b` of row `r` scores
 // `sum over heads of max(q_h . key_b, 0) / sqrt(d)`, each dot summed in index
 // order and the heads in theirs, as that kernel and the reference sum them.
 //
-// grid: (ceil(blocks any row sees / blockDim.x), rows). A thread owns one
-// block key and carries every head's sum down it, so a key element is loaded
-// once for all heads; the row's queries are staged in shared memory.
-__global__ void q4s_index_score(
+// grid: (ceil(blocks any row sees / blockDim.x), ceil(rows / R)). A thread
+// owns one block key and carries the sums of every head of R query rows
+// down it, so a key element is loaded once for all of them: scored a row at
+// a time, a pass of 2,048 rows walked the sequence's block keys 2,048 times
+// over, and that traffic, not the arithmetic, was its cost. The rows'
+// queries are staged in shared memory.
+template<int R>
+__device__ __forceinline__ void q4s_index_score_impl(
     const float* __restrict__ queries, const float* __restrict__ pooled,
     float* __restrict__ scores, const int* __restrict__ first_position,
-    int heads, int d, int block, int keep, int stride
+    int heads, int d, int block, int keep, int stride, int rows
 ) {
-    int row = blockIdx.y;
-    int visible = (*first_position + row + 1) / block;
+    int r0 = blockIdx.y * R;
+    int nr = rows - r0 < R ? rows - r0 : R;
+    int p0 = *first_position;
+    // The most blocks any row of the group sees: its last row's.
+    int visible = (p0 + r0 + nr) / block;
     if (visible <= keep) return;
-    int b = blockIdx.x * blockDim.x + threadIdx.x;
-    if (blockIdx.x * blockDim.x >= visible) return;
-    const float* q = queries + (long long)row * heads * d;
-    for (int i = threadIdx.x; i < heads * d; i += blockDim.x) q4s_shared[i] = q[i];
+    if ((int)(blockIdx.x * blockDim.x) >= visible) return;
+    const float* q = queries + (long long)r0 * heads * d;
+    for (int i = threadIdx.x; i < nr * heads * d; i += blockDim.x) q4s_shared[i] = q[i];
     __syncthreads();
+    int b = blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= visible) return;
     const float* key = pooled + (long long)b * d;
-    float dot[Q4S_MAX_STREAMS];
+    float dot[R][Q4S_SCORE_HEADS];
     #pragma unroll
-    for (int h = 0; h < Q4S_MAX_STREAMS; ++h) dot[h] = 0.0f;
+    for (int r = 0; r < R; ++r) {
+        #pragma unroll
+        for (int h = 0; h < Q4S_SCORE_HEADS; ++h) dot[r][h] = 0.0f;
+    }
     for (int j = 0; j < d; ++j) {
         float kv = key[j];
         #pragma unroll
-        for (int h = 0; h < Q4S_MAX_STREAMS; ++h) {
-            if (h < heads) dot[h] = Q4S_MAC(dot[h], q4s_shared[h * d + j], kv);
+        for (int r = 0; r < R; ++r) {
+            #pragma unroll
+            for (int h = 0; h < Q4S_SCORE_HEADS; ++h) {
+                if (r < nr && h < heads)
+                    dot[r][h] = Q4S_MAC(dot[r][h], q4s_shared[(r * heads + h) * d + j], kv);
+            }
         }
     }
     float scale = 1.0f / sqrtf((float)d);
-    float score = 0.0f;
     #pragma unroll
-    for (int h = 0; h < Q4S_MAX_STREAMS; ++h) {
-        if (h < heads && dot[h] > 0.0f) score = Q4S_MAC(score, dot[h], scale);
+    for (int r = 0; r < R; ++r) {
+        if (r >= nr) break;
+        int row = r0 + r;
+        int row_visible = (p0 + row + 1) / block;
+        if (row_visible <= keep || b >= row_visible) continue;
+        float score = 0.0f;
+        #pragma unroll
+        for (int h = 0; h < Q4S_SCORE_HEADS; ++h) {
+            if (h < heads && dot[r][h] > 0.0f) score = Q4S_MAC(score, dot[r][h], scale);
+        }
+        scores[(long long)row * stride + b] = score;
     }
-    scores[(long long)row * stride + b] = score;
+}
+
+extern "C" {
+
+__global__ void q4s_index_score_r1(
+    const float* __restrict__ queries, const float* __restrict__ pooled,
+    float* __restrict__ scores, const int* __restrict__ first_position,
+    int heads, int d, int block, int keep, int stride, int rows
+) {
+    q4s_index_score_impl<1>(queries, pooled, scores, first_position, heads, d, block, keep,
+                            stride, rows);
+}
+
+__global__ void q4s_index_score_r8(
+    const float* __restrict__ queries, const float* __restrict__ pooled,
+    float* __restrict__ scores, const int* __restrict__ first_position,
+    int heads, int d, int block, int keep, int stride, int rows
+) {
+    q4s_index_score_impl<8>(queries, pooled, scores, first_position, heads, d, block, keep,
+                            stride, rows);
 }
 
 // `q4_index_select`'s selection over the scores `q4s_index_score` wrote: the
@@ -534,9 +576,17 @@ const PICK_SHARED_WORDS: usize = 2 * 16 + 2 * PICK_THREADS + 1;
 /// ten calls a decode step, and growing with the context. The scores are
 /// summed in that kernel's order and the selection is the same.
 pub struct Qwen4SelectKernels {
-    score: CudaFunction,
+    /// One query row a block, and [`SCORE_ROWS`] of them.
+    score: [CudaFunction; 2],
     pick: CudaFunction,
+    query: CudaFunction,
 }
+
+/// Query rows a block of the wide scoring kernel carries. Mirrors
+/// `q4s_index_score_r8`.
+const SCORE_ROWS: usize = 8;
+/// Most heads the scoring carries a sum for. Mirrors `Q4S_SCORE_HEADS`.
+const SCORE_HEADS: usize = 4;
 
 impl Qwen4SelectKernels {
     /// Compile the kernels.
@@ -549,15 +599,19 @@ impl Qwen4SelectKernels {
         })?;
         let module = Cuda::load(ctx, &ptx)?;
         Ok(Self {
-            score: Cuda::kernel(&module, "q4s_index_score")?,
+            score: [
+                Cuda::kernel(&module, "q4s_index_score_r1")?,
+                Cuda::kernel(&module, "q4s_index_score_r8")?,
+            ],
             pick: Cuda::kernel(&module, "q4s_index_pick")?,
+            query: Cuda::kernel(&module, "q4s_index_query")?,
         })
     }
 
     /// Whether the kernels serve this indexer: a head's sum each in a
     /// register, and the row's queries in a block's shared memory.
     pub fn serves(ix: Indexer) -> bool {
-        ix.heads <= MAX_STREAMS && ix.heads * ix.dim <= 8192 && ix.block > 0
+        ix.heads <= SCORE_HEADS && ix.heads * ix.dim * SCORE_ROWS <= 8192 && ix.block > 0
     }
 
     /// [`super::qwen4::Qwen4Kernels::index_select`], with the same contract
@@ -604,12 +658,23 @@ impl Qwen4SelectKernels {
             stride as i32,
         );
         if visible > ix.keep {
-            let cfg = LaunchDims {
-                grid_dim: (visible.div_ceil(SCORE_THREADS) as u32, positions as u32, 1),
-                block_dim: (SCORE_THREADS as u32, 1, 1),
-                shared_mem_bytes: (ix.heads * ix.dim * size_of::<f32>()) as u32,
+            // A group of rows a block wherever the pass has a group to give.
+            let (kernel, group) = if positions >= SCORE_ROWS {
+                (&self.score[1], SCORE_ROWS)
+            } else {
+                (&self.score[0], 1)
             };
-            let mut builder = Cuda::launch(stream, &self.score);
+            let positions_i = positions as i32;
+            let cfg = LaunchDims {
+                grid_dim: (
+                    visible.div_ceil(SCORE_THREADS) as u32,
+                    positions.div_ceil(group) as u32,
+                    1,
+                ),
+                block_dim: (SCORE_THREADS as u32, 1, 1),
+                shared_mem_bytes: (group * ix.heads * ix.dim * size_of::<f32>()) as u32,
+            };
+            let mut builder = Cuda::launch(stream, kernel);
             builder
                 .arg(queries)
                 .arg(pooled)
@@ -619,10 +684,12 @@ impl Qwen4SelectKernels {
                 .arg(&d)
                 .arg(&block)
                 .arg(&keep)
-                .arg(&stride);
-            // SAFETY: a thread scores one block key of one row, below that
-            // row's visible count, which is at most `visible`: inside
-            // `pooled` and the row's `stride` scores as checked above.
+                .arg(&stride)
+                .arg(&positions_i);
+            // SAFETY: a thread scores one block key for a group of rows,
+            // below the most blocks any of them sees, which is at most
+            // `visible`: inside `pooled`; and writes a row's score only
+            // below that row's own count, inside its `stride` scores.
             unsafe { builder.launch(cfg) }?;
         }
         let cfg = LaunchDims {
@@ -643,6 +710,65 @@ impl Qwen4SelectKernels {
         unsafe { builder.launch(cfg) }?;
         Ok(())
     }
+
+    /// [`super::qwen4::Qwen4Kernels::index_query`], with the same contract
+    /// and the same result: the rotary pairs of a row dealt across a block's
+    /// threads. That kernel gives each row and head one thread for its 32
+    /// double-precision rotations, 5.5 ms a launch for a 2,048-row pass.
+    pub fn index_query(
+        &self,
+        stream: &Arc<CudaStream>,
+        ix: Indexer,
+        q: &mut CudaSlice<f32>,
+        weight: &CudaSlice<f32>,
+        first_position: &CudaSlice<i32>,
+        positions: usize,
+    ) -> Result<(), Qwen4Error> {
+        launch_index_query(
+            &self.query,
+            stream,
+            ix,
+            q,
+            weight,
+            first_position,
+            positions,
+        )
+    }
+}
+
+fn launch_index_query(
+    kernel: &CudaFunction,
+    stream: &Arc<CudaStream>,
+    ix: Indexer,
+    q: &mut CudaSlice<f32>,
+    weight: &CudaSlice<f32>,
+    first_position: &CudaSlice<i32>,
+    positions: usize,
+) -> Result<(), Qwen4Error> {
+    need("indexer queries", positions * ix.heads * ix.dim, q.len())?;
+    need("indexer norm weight", ix.dim, weight.len())?;
+    need("indexer position", 1, first_position.len())?;
+    if positions == 0 {
+        return Ok(());
+    }
+    let (d, rotated) = (ix.dim as i32, ix.rope_dim as i32);
+    let cfg = LaunchDims {
+        grid_dim: (positions as u32, ix.heads as u32, 1),
+        block_dim: (INDEX_THREADS as u32, 1, 1),
+        shared_mem_bytes: size_of::<f32>() as u32,
+    };
+    let mut builder = Cuda::launch(stream, kernel);
+    builder
+        .arg(q)
+        .arg(weight)
+        .arg(first_position)
+        .arg(&d)
+        .arg(&ix.eps)
+        .arg(&rotated)
+        .arg(&ix.theta);
+    // SAFETY: one block per position and head, each owning its row.
+    unsafe { builder.launch(cfg) }?;
+    Ok(())
 }
 
 fn need(what: &'static str, needed: usize, got: usize) -> Result<(), Qwen4Error> {
@@ -891,29 +1017,14 @@ impl Qwen4StepKernels {
         first_position: &CudaSlice<i32>,
         positions: usize,
     ) -> Result<(), Qwen4Error> {
-        need("indexer queries", positions * ix.heads * ix.dim, q.len())?;
-        need("indexer norm weight", ix.dim, weight.len())?;
-        need("indexer position", 1, first_position.len())?;
-        if positions == 0 {
-            return Ok(());
-        }
-        let (d, rotated) = (ix.dim as i32, ix.rope_dim as i32);
-        let cfg = LaunchDims {
-            grid_dim: (positions as u32, ix.heads as u32, 1),
-            block_dim: (INDEX_THREADS as u32, 1, 1),
-            shared_mem_bytes: size_of::<f32>() as u32,
-        };
-        let mut builder = Cuda::launch(stream, &self.index_query);
-        builder
-            .arg(q)
-            .arg(weight)
-            .arg(first_position)
-            .arg(&d)
-            .arg(&ix.eps)
-            .arg(&rotated)
-            .arg(&ix.theta);
-        // SAFETY: one block per position and head, each owning its row.
-        unsafe { builder.launch(cfg) }?;
-        Ok(())
+        launch_index_query(
+            &self.index_query,
+            stream,
+            ix,
+            q,
+            weight,
+            first_position,
+            positions,
+        )
     }
 }

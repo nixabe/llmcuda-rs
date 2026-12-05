@@ -50,6 +50,13 @@ impl MoeKernels {
         // The tensor-core staging arrays, likewise zero-length when the block
         // will not take that path.
         let staged = |n: usize| if mma { n } else { 0 };
+        // A narrow routed pass in a K-quant reads its activations at
+        // 24 bits.
+        let kq16 = scope == BufferScope::Routed
+            && self.kq.is_some()
+            && g.max_tokens < super::super::moe_kq::MIN_TOKENS
+            && g.hidden.is_multiple_of(256)
+            && g.intermediate.is_multiple_of(256);
         Ok(MoeBuffers {
             scope,
             topk_ids: Cuda::alloc_zeros::<i32>(stream, routed(g.max_flat_pairs()))?,
@@ -64,6 +71,20 @@ impl MoeKernels {
             inter: Cuda::alloc_zeros::<f32>(stream, routed(g.sorted_capacity() * g.intermediate))?,
             partial: Cuda::alloc_zeros::<f32>(stream, routed(g.max_flat_pairs() * g.hidden))?,
             shared_inter: Cuda::alloc_zeros::<f32>(stream, g.max_tokens * g.intermediate)?,
+            kq_x: if kq16 {
+                Some(KqActivations::new(stream, g.max_tokens, g.hidden)?)
+            } else {
+                None
+            },
+            kq_inter: if kq16 {
+                Some(KqActivations::new(
+                    stream,
+                    g.sorted_capacity(),
+                    g.intermediate,
+                )?)
+            } else {
+                None
+            },
             xq: Cuda::alloc_zeros::<i8>(stream, staged(g.max_tokens * g.hidden))?,
             xq_scales: Cuda::alloc_zeros::<f32>(stream, staged(g.max_tokens * g.hidden / 32))?,
             xq_sums: Cuda::alloc_zeros::<f32>(stream, staged(g.max_tokens * g.hidden / 32))?,

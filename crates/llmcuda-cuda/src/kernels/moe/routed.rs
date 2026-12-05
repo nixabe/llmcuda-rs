@@ -147,6 +147,7 @@ impl MoeKernels {
                     valid_tokens: &buffers.valid_tokens,
                 },
                 &mut buffers.inter,
+                buffers.kq_x.as_mut(),
             )?;
         } else if let Some(format) = kq_ffn {
             let (kq, mma) = (
@@ -446,6 +447,7 @@ impl MoeKernels {
                     valid_tokens: &buffers.valid_tokens,
                 },
                 &mut buffers.partial,
+                buffers.kq_inter.as_mut(),
             )?;
         } else if let Some(format) = kq_down {
             let (kq, mma) = (

@@ -717,13 +717,12 @@ Three things about the method:
 
 What the cell behind is made of:
 
-- **A step of three costs 1.75 steps of one, and no one kernel is why.**
-  Measured in `bench_qwen4` under nsys, a step of one is 12 ms and a step
-  of three 21, of which the stream mixers are 3.2, the routed experts about 6,
-  the Gated DeltaNet projections 2.7 and the head 1.8
-  ([WHY](#qwen4exp-three-sequences-cost-three-of-everything-and-fp32-is-not-why)).
-  llama.cpp's int8 activations are not the difference: given them, the
-  experts are 4% of a step faster and no longer fp32 (WHY NOT).
+- **A step of three reads three times the experts.** The routed experts
+  are the largest part of what a batched step adds, and the part where
+  llama.cpp was furthest ahead
+  ([WHY](#qwen4exp-a-narrow-passs-experts-are-bound-by-instructions-so-count-in-integers)).
+  The table above predates the integer narrow kernels and the mixer's
+  batched block; it has not been retaken with them.
 
 ### On HIP: one Radeon RX 9070, `UD-IQ2_S`
 
@@ -2043,19 +2042,37 @@ processes): **143.9–146.8 → 149.2–150.5 tok/s** at three sequences, +2.5 t
 +3.8% a pair. A step of one keeps the interleaved form, which is faster
 there (10.1 us against 11.3), and is unchanged at 85.4 and 85.2.
 
-## `qwen4exp`: three sequences cost three of everything, and fp32 is not why
+## `qwen4exp`: a narrow pass's experts are bound by instructions, so count in integers
 
 A step of three sequences reads 24 experts a layer where a step of one
-reads 8, and nothing is shared: the routed experts are about 6 ms of a
-21 ms step of three against 2.3 of 12. llama.cpp contracts int8
-weights against activations quantized to int8, four an instruction
-(`ggml/src/ggml-cuda/vecdotq.cuh`, `ggml_cuda_dp4a` over a Q8_1 vector);
-this engine's decode step is fp32 throughout, the choice "Precision is a
-design constraint" records. That choice is not what the N=3 cell costs:
-the narrow expert kernels are bound by their loads, and with llama.cpp's
-arithmetic in them a step of three is 4% faster at logits 0.996 of fp32
-(WHY NOT). What three sequences cost is that every routed kernel, mixer
-and projection scales with the sequences and nothing is shared.
+reads 8, and nothing is shared, so the routed experts are the largest part
+of what a batched step adds. Their fp32 kernels (`kq_row_dot`) spent about
+seven instructions a weight — an index to a float through a table, a
+trip's scales unpacked — and ran at 45% of the card's streaming rate
+whatever was done to their loads (WHY NOT): 6.5 ms of a 20 ms step of
+three, where llama.cpp's `mul_mat_vec_q_moe` spends 2.8 of its 13.3
+(`nsys`, both engines at three sequences, llama.cpp's graphs off).
+
+llama.cpp contracts the integers as integers, four an instruction, against
+activations quantized to int8 (`ggml/src/ggml-cuda/vecdotq.cuh`), and no
+shared memory or barrier is involved (`mmvq.cu`). That shape is taken
+whole; its int8 is not. In the narrow kernels' own shape int8 activations
+were 4% of a step and logits at cosine 0.996 of fp32 (WHY NOT), and at
+sixteen bits the kernels failed the fp32 gate's relative bound on an
+output near zero. At 22 bits — a signed byte of six bits over two unsigned
+ones, three `dp4a` a word — a thread's sum of eight weights still fits an
+int for every format, and the kernels' error against the scalar reference
+is the fp32 kernels' own (at most 2.1e-6 where theirs is 1.6e-6,
+`moe_quant_formats_differential`).
+
+Q4_K, Q5_K and IQ4_XS, gate, up and down. A layer's experts
+(`bench_moe_mma`, Q4_K gate and up with a Q5_K down): **0.186 → 0.120 ms**
+at three sequences, 0.076 → 0.057 at one. In the model (`bench_qwen4`, 512
+positions, one binary with `LLMCUDA_KQ_FP32` alternating over fresh
+processes): **149.3–150.6 → 164.8–166.3 tok/s** at three sequences over
+three pairs, **85.1–85.5 → 89.0–89.4** at one over two. `qwen4_forward` on
+the 19-token captures: logits at cosine 1.00000000 of the fp32 reference
+either way, max_abs 1.17e-3 and 8.2e-4 against 1.14e-3 and 8.6e-4.
 
 ## Rejected on measurement
 
@@ -2065,6 +2082,9 @@ Each row gives the decisive measurement and why it lost.
 | --- | --- |
 | `qwen4exp` decode experts with activations quantized to int8, a scale a block of 32, contracted with `__dp4a` — llama.cpp's Q8_1 form (`ggml/src/ggml-cuda/vecdotq.cuh`) in the narrow kernels' load pattern, all four formats, gate, up and down | Faster by less than the gap and off the fp32 contract. `bench_moe_mma` under nsys, three sequences: Q4_K gate and up **105.4 → 89.4 us**, Q5_K 113.4 → 97.4, Q5_K down 75.1 → 57.0, Q6_K down 72.4 → 54.8; a layer's experts 0.167–0.192 → 0.152–0.160 ms, two interleaved pairs agreeing to 0.001. In the model (`bench_qwen4`, 512 positions): **139.0–140.1 → 144.2–146.1 tok/s** at three sequences over two pairs, 79.4 → 81.3 at one, one pair. `qwen4_forward` on the 19-token captures: logits at cosine **0.9962 and 0.9973** of the fp32 reference (max_abs 1.35 and 1.19) against 1.00000000, the last layer's hidden state 0.9931 and 0.9967, and further from llama.cpp than fp32 is (0.99170 against 0.99254, 0.99686 against 0.99831). The kernel is bound by its loads (WHY), so four multiplies an instruction buy 15–25% of it, and 4% of a step. |
 | `qwen4exp` batched step with each sequence's attention read on a stream of its own, forked and joined by events as the `qwen35moe` batch step's is, each with its own gathered-rows scratch | `bench_qwen4`, 512 positions, three sequences, one binary with `LLMCUDA_SERIAL_BATCH_ATTENTION` alternating over three pairs of processes: **150.8, 148.8, 150.1 tok/s** serial against **143.4, 141.0, 141.8** concurrent. The reads are 28 us a sequence, three a layer over ten layers; a fork, two joins and the waits cost more than overlapping them returns. Not measured at a depth where the read is sparse. |
+| `qwen4exp` integer narrow expert kernels with activations at sixteen bits, two `dp4a` a word | Faster and outside the gate. `bench_moe_mma`, Q4_K gate and up with a Q5_K down: **0.110–0.112 ms** a layer at three sequences against 0.120 at 22 bits and 0.186 in fp32. Against the scalar reference (`moe_quant_formats_differential`): max_abs up to **8.2e-5** where the fp32 kernels' is 1.6e-6, and IQ4_XS failed the relative bound on an output near zero (-0.053797 against -0.053801, max_rel 1.16 at a limit of 1). At 24 bits a thread's sum passes an int and each term takes two int-to-float conversions: 0.124. |
+| The same kernels for a Q6_K down projection, its offset of 32 taken off once a thread | `bench_moe_mma` under nsys, three sequences: **82 us** a layer against 72 for `kq_down_gemv_q6k`. A thread has eight weights for four loads — index word, bit pairs, the sixteen scales, `d` — where the K-quants with a minimum have sixteen for three. It stays fp32. |
+| The same kernels with a trip's weight words loaded a trip ahead | 0.110 against 0.113 ms a layer at four warps, 0.124 against 0.116 at eight (sixteen-bit form). Nor did the block's shape move it: 0.112–0.123 from two to eight warps of two to eight rows, 0.133 at one warp. |
 | `qwen4exp` narrow expert kernel (`kq_row_dot`, Q4_K and Q5_K) with each trip's index words, fifth bits and sixteen header bytes loaded a trip ahead of their use, as the mixer's batched block loads ahead (WHY) | `bench_moe_mma`, layer 10 (Q4_K gate and up, Q5_K down), three alternating pairs of processes: **0.085–0.086 ms** a layer at one sequence against 0.077, **0.212–0.213** at three against 0.186. Loading only the header ahead of the trip's sums: 0.076–0.077 and 0.185–0.186, no change. The kernel is not waiting on its weight loads; a trip's worth of words held across the loop is registers the nibble arithmetic had. |
 | `qwen4exp` narrow expert kernel with one table load a byte: 256 pairs of floats indexed by the whole index byte, in place of two loads from a 16-entry table and the nibble arithmetic | `bench_moe_mma` under nsys, one sequence, Q4_K gate and up: **64.6 us** a layer against 43.0. Sixteen entries have a bank each; 256 share the 32, and a warp's 32 lookups queue. |
 | The same kernel with eight or sixteen index bytes a lane, to unpack a row's scales four or two times instead of eight | **42.3** and **55.3 us** against 42.7 at four. Unpacking is 11 us of the kernel (32.3 without it) but fewer unpackings buy nothing: past four bytes a lane a warp's load is no longer one run. Two or four rows a warp on one staging of the activations: 43.4 and 45.5 against 43.0. Staging the down projection's 512 activations: 31.4 against 30.0. |

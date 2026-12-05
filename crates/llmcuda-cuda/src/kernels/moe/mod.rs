@@ -75,7 +75,7 @@ use std::sync::Arc;
 use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError};
 
 use super::mma::MmaKernels;
-use super::moe_kq::{KqDispatch, KqFormat, KqShape, MoeKqKernels};
+use super::moe_kq::{KqActivations, KqDispatch, KqFormat, KqShape, MoeKqKernels};
 
 mod buffers;
 mod build;

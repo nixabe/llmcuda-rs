@@ -2,7 +2,9 @@
 // The narrow pass: a decode step, a batch of them, a prompt's last rows.
 // -------------------------------------------------------------------------
 //
-// fp32 throughout, as every narrow pass is. One warp an output row, and a
+// The fp32 form: what Q6_K's down projection takes, and every format when
+// the integer kernels (`narrow_int.cuh`) are switched off. One warp an
+// output row, and a
 // lane owns a run of the row's index bytes — `K / 64` of them, 32 at the
 // model's hidden width — rather than four elements of each 128: a run lies
 // inside one scale group, so a lane reads its scales once a row where the

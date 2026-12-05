@@ -41,19 +41,22 @@
 //!
 //! # The narrow pass
 //!
-//! A pass narrower than [`MIN_TOKENS`] stays in fp32, and has kernels of its
-//! own here too (`kq_ffn_gemv_*`, `kq_down_gemv_*`) for Q4_K, Q5_K and
-//! IQ4_XS — Q6_K has [`super::moe`]'s. The `*_community` kernels they stand
-//! in for decode a format by a runtime ladder, a byte at a time, with its
-//! scales unpacked once per four elements; measured at one token on the
-//! shipped `qwen4exp` file they took 134 us a layer for gate and up and
-//! 108 us for down, against 21 us for the tuned Q6_K down kernel beside
-//! them. These take 57-64 us and 23 us. The kernel source has how.
+//! A pass narrower than [`MIN_TOKENS`] has kernels of its own here too, for
+//! Q4_K, Q5_K and IQ4_XS — Q6_K gate and up have [`super::moe`]'s. They are
+//! integer dot products, four weights an instruction, against activations
+//! quantized to 22 bits a block of 32 (`narrow_int.cuh`, which has why 22):
+//! a layer's gate, up and down take 0.120 ms at three sequences and 0.057
+//! at one on the shipped `qwen4exp` file. Their fp32 predecessors
+//! (`kq_ffn_gemv_*`, `kq_down_gemv_*`) took 0.186 and 0.076; they remain as
+//! the Q6_K down projection's kernel, as what `LLMCUDA_KQ_FP32` selects for
+//! a comparison, and for buffers allocated without the integer scratch.
 //!
 //! # What it costs in accuracy
 //!
-//! The narrow kernels cost a reduction's order: fp32, the format's own
-//! arithmetic reassociated. The wide ones cost exactly what
+//! The narrow integer kernels round an activation at 2^-21 of its block's
+//! largest and sum exactly; against the scalar reference their error is the
+//! fp32 kernels' own (`moe_quant_formats_differential`, at the same
+//! bounds). The wide ones cost exactly what
 //! [`super::moe`]'s tensor-core path costs: the activations are
 //! rounded to int8 per 32-element block. The weights are exact — the int8
 //! staged is the format's own integer — so the differential test holds these
@@ -114,6 +117,7 @@ pub(crate) const MOE_KQ_SRC: &str = concat!(
     include_str!("wide.cuh"),
     include_str!("narrow.cuh"),
     include_str!("entries.cuh"),
+    include_str!("narrow_int.cuh"),
 );
 
 /// A format these kernels read.
@@ -240,6 +244,61 @@ pub(crate) struct MoeKqKernels {
     /// The fp32 kernels of a narrow pass, `[Q4_K, Q5_K, IQ4_XS]`.
     ffn_gemv: Vec<CudaFunction>,
     down_gemv: Vec<CudaFunction>,
+    /// A narrow pass on integer dot products (`narrow_int.cuh`): the
+    /// activation quantizer and the kernels, `[Q4_K, Q5_K, IQ4_XS]`. Q6_K's
+    /// down projection has none.
+    quant16: CudaFunction,
+    ffn16: Vec<CudaFunction>,
+    down16: Vec<CudaFunction>,
+    /// Whether a narrow pass takes them. `LLMCUDA_KQ_FP32` keeps it on the
+    /// fp32 kernels, for the comparison.
+    integer: bool,
+}
+
+/// Warps of a block of the integer narrow kernels, and the output rows a
+/// warp walks. Mirror `KQ16_WARPS`, `KQ16_FFN_RPW` and `KQ16_DOWN_RPW`.
+const WARPS16: u32 = 4;
+const FFN_RPW16: u32 = 2;
+const DOWN_RPW16: u32 = 4;
+
+/// Rows of activations as 22-bit integers for the integer narrow kernels:
+/// a signed high byte and two unsigned ones under it an element, and a
+/// scale and a sum a block of 32. Written by `kq_quant16`.
+pub(crate) struct KqActivations {
+    hi: CudaSlice<i8>,
+    mid: CudaSlice<u8>,
+    lo: CudaSlice<u8>,
+    d: CudaSlice<f32>,
+    fsum: CudaSlice<f32>,
+    rows: usize,
+    k: usize,
+}
+
+impl KqActivations {
+    /// Room for `rows` rows of `k` elements, `k` a multiple of 256.
+    pub(crate) fn new(
+        stream: &Arc<CudaStream>,
+        rows: usize,
+        k: usize,
+    ) -> Result<Self, DriverError> {
+        Ok(Self {
+            hi: Cuda::alloc_zeros::<i8>(stream, rows * k)?,
+            mid: Cuda::alloc_zeros::<u8>(stream, rows * k)?,
+            lo: Cuda::alloc_zeros::<u8>(stream, rows * k)?,
+            d: Cuda::alloc_zeros::<f32>(stream, rows * k / 32)?,
+            fsum: Cuda::alloc_zeros::<f32>(stream, rows * k / 32)?,
+            rows,
+            k,
+        })
+    }
+
+    /// Device bytes held.
+    pub(crate) fn bytes(&self) -> usize {
+        self.hi.len()
+            + self.mid.len()
+            + self.lo.len()
+            + (self.d.len() + self.fsum.len()) * size_of::<f32>()
+    }
 }
 
 impl MoeKqKernels {
@@ -274,6 +333,16 @@ impl MoeKqKernels {
                 .iter()
                 .map(|f| Cuda::kernel(&module, &format!("kq_down_gemv_{}", f.name())))
                 .collect::<Result<_, _>>()?,
+            quant16: Cuda::kernel(&module, "kq_quant16")?,
+            ffn16: GEMV_FORMATS
+                .iter()
+                .map(|f| Cuda::kernel(&module, &format!("kq16_ffn_{}", f.name())))
+                .collect::<Result<_, _>>()?,
+            down16: GEMV_FORMATS
+                .iter()
+                .map(|f| Cuda::kernel(&module, &format!("kq16_down_{}", f.name())))
+                .collect::<Result<_, _>>()?,
+            integer: std::env::var_os("LLMCUDA_KQ_FP32").is_none(),
         })
     }
 
@@ -405,8 +474,46 @@ impl MoeKqKernels {
 }
 
 impl MoeKqKernels {
-    /// Gate, up and SwiGLU of a narrow pass in fp32: `inter`, a row a
-    /// dispatch slot, as the `*_community` kernel writes it.
+    /// Quantize every row `act` holds of `x` to 22 bits. `by_slot`
+    /// rows are dispatch slots, and a padding slot's is skipped.
+    fn quantize16(
+        &self,
+        stream: &Arc<CudaStream>,
+        x: &CudaSlice<f32>,
+        act: &mut KqActivations,
+        dispatch: &KqDispatch<'_>,
+        top_k: i32,
+        by_slot: bool,
+    ) -> Result<(), DriverError> {
+        let rows = act.rows.min(x.len() / act.k);
+        let (k, by) = (act.k as i32, i32::from(by_slot));
+        let cfg = LaunchDims {
+            grid_dim: (rows as u32, (act.k / 256) as u32, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut builder = Cuda::launch(stream, &self.quant16);
+        builder
+            .arg(x)
+            .arg(&mut act.hi)
+            .arg(&mut act.mid)
+            .arg(&mut act.lo)
+            .arg(&mut act.d)
+            .arg(&mut act.fsum)
+            .arg(dispatch.sorted_token_ids)
+            .arg(dispatch.valid_tokens)
+            .arg(&top_k)
+            .arg(&k)
+            .arg(&by);
+        // SAFETY: a block a superblock of a row, `rows` of them inside both
+        // `x` and `act`; a slot row reads its own entry of the dispatch
+        // table, which holds one a slot.
+        unsafe { builder.launch(cfg) }
+    }
+
+    /// Gate, up and SwiGLU of a narrow pass: `inter`, a row a
+    /// dispatch slot, as the `*_community` kernel writes it. On integer dot
+    /// products where `act` is given, in fp32 otherwise.
     ///
     /// `format` must be one [`KqFormat::has_gemv`] names.
     #[allow(clippy::too_many_arguments)]
@@ -420,7 +527,43 @@ impl MoeKqKernels {
         hidden_states: &CudaSlice<f32>,
         dispatch: &KqDispatch<'_>,
         inter: &mut CudaSlice<f32>,
+        act: Option<&mut KqActivations>,
     ) -> Result<(), DriverError> {
+        if let Some(act) = act.filter(|a| self.integer && a.k == shape.hidden as usize) {
+            self.quantize16(stream, hidden_states, act, dispatch, shape.top_k, false)?;
+            let cfg = LaunchDims {
+                grid_dim: (
+                    (shape.intermediate as u32).div_ceil(WARPS16 * FFN_RPW16),
+                    shape.expert_blocks,
+                    1,
+                ),
+                block_dim: (WARPS16 * 32, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut builder = Cuda::launch(stream, &self.ffn16[format.gemv_index()]);
+            builder
+                .arg(gate)
+                .arg(up)
+                .arg(&act.hi)
+                .arg(&act.mid)
+                .arg(&act.lo)
+                .arg(&act.d)
+                .arg(&act.fsum)
+                .arg(dispatch.sorted_token_ids)
+                .arg(dispatch.expert_ids)
+                .arg(dispatch.valid_tokens)
+                .arg(&shape.top_k)
+                .arg(&shape.block_size)
+                .arg(&shape.hidden)
+                .arg(&shape.intermediate)
+                .arg(inter);
+            // SAFETY: the fp32 launch below with the activations read from
+            // `act`, a row a token as quantized just above: a warp past
+            // `intermediate` returns, a block past the live dispatch region
+            // returns on its inactive expert id, and a live slot's token is
+            // a row `act` holds.
+            return unsafe { builder.launch(cfg) };
+        }
         let cfg = LaunchDims {
             grid_dim: (
                 (shape.intermediate as u32).div_ceil(GEMV_ROWS * FFN_RPW),
@@ -451,8 +594,9 @@ impl MoeKqKernels {
         unsafe { builder.launch(cfg) }
     }
 
-    /// The down projection of a narrow pass in fp32, each slot weighted into
-    /// its row of `partial`.
+    /// The down projection of a narrow pass, each slot weighted into its row
+    /// of `partial`: on integer dot products where `act` is given and the
+    /// format has them, in fp32 otherwise.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn down_gemv(
         &self,
@@ -464,7 +608,42 @@ impl MoeKqKernels {
         topk_weights: &CudaSlice<f32>,
         dispatch: &KqDispatch<'_>,
         partial: &mut CudaSlice<f32>,
+        act: Option<&mut KqActivations>,
     ) -> Result<(), DriverError> {
+        if let Some(act) =
+            act.filter(|a| self.integer && format.has_gemv() && a.k == shape.intermediate as usize)
+        {
+            self.quantize16(stream, inter, act, dispatch, shape.top_k, true)?;
+            let cfg = LaunchDims {
+                grid_dim: (
+                    (shape.hidden as u32).div_ceil(WARPS16 * DOWN_RPW16),
+                    shape.expert_blocks,
+                    1,
+                ),
+                block_dim: (WARPS16 * 32, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut builder = Cuda::launch(stream, &self.down16[format.gemv_index()]);
+            builder
+                .arg(down)
+                .arg(&act.hi)
+                .arg(&act.mid)
+                .arg(&act.lo)
+                .arg(&act.d)
+                .arg(&act.fsum)
+                .arg(topk_weights)
+                .arg(dispatch.sorted_token_ids)
+                .arg(dispatch.expert_ids)
+                .arg(dispatch.valid_tokens)
+                .arg(&shape.top_k)
+                .arg(&shape.block_size)
+                .arg(&shape.hidden)
+                .arg(&shape.intermediate)
+                .arg(partial);
+            // SAFETY: as the integer `ffn_gemv`, the activations a row a
+            // dispatch slot.
+            return unsafe { builder.launch(cfg) };
+        }
         let cfg = LaunchDims {
             grid_dim: (
                 (shape.hidden as u32).div_ceil(GEMV_ROWS * DOWN_RPW),

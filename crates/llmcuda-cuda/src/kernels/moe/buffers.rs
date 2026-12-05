@@ -63,6 +63,10 @@ pub struct MoeBuffers {
     /// `intermediate / 64`, so every block that shares a dispatch block would
     /// otherwise redo the same sweep, and the redundant fp32 reads would cost
     /// more traffic than the weights the kernel exists to stream.
+    /// A narrow pass's activations as 22-bit integers, for the integer K-quant
+    /// kernels (`moe_kq`): the layer's input a token, and `inter` a slot.
+    pub(super) kq_x: Option<KqActivations>,
+    pub(super) kq_inter: Option<KqActivations>,
     pub(super) xq: CudaSlice<i8>,
     pub(super) xq_scales: CudaSlice<f32>,
     /// `xq_scales[b]` times the sum of block `b`'s int8: what a K-quant's
@@ -180,6 +184,8 @@ impl MoeBuffers {
                 + self.shared_swiglu.len()
                 + self.siq_scales.len())
                 * size_of::<f32>()
+            + self.kq_x.as_ref().map_or(0, KqActivations::bytes)
+            + self.kq_inter.as_ref().map_or(0, KqActivations::bytes)
             + self.xq.len()
             + self.iq.len()
             + self.siq.len()

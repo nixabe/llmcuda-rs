@@ -658,9 +658,8 @@ What this does not say:
 
 ## Qwen4-35B-A3B (`qwen4exp`)
 
-**Ahead of llama.cpp at prefill, shallow and deep, and decoding one
-sequence; level with it decoding one sequence at depth, and 5–11% behind
-when three decode together.** Nothing
+**Ahead of llama.cpp in every cell: prefill, shallow and deep, and decode,
+one sequence, three together, and one at depth.** Nothing
 here is comparable to the standing table: another model, one card of a
 one-card host, through each engine's HTTP server, timed by wall clock from
 the client.
@@ -678,11 +677,11 @@ python3 tools/serving/qwen4_head_to_head.py
 
 | Cell | Tokens | llama.cpp | llmcuda | llmcuda / llama.cpp |
 | --- | --- | --- | --- | --- |
-| Prefill, tok/s | 1,855 | 2,606–2,736 | 2,939–2,995 | 1.07–1.15 |
-| Prefill at depth, tok/s | 28,450 | 2,436–2,438 | 2,513–2,523 | 1.03–1.04 |
-| Decode N=1, tok/s | 256 | 85.6–88.0 | 88.9–90.8 | 1.01–1.06 |
-| Decode N=3, aggregate tok/s | 768 | 188.9–192.7 | 172.1–179.3 | 0.89–0.95 |
-| Decode N=1 after 28,450, tok/s | 128 | 74.3–74.8 | 73.5–75.2 | 0.98–1.01 |
+| Prefill, tok/s | 1,855 | 2,641–2,717 | 2,909–3,069 | 1.07–1.16 |
+| Prefill at depth, tok/s | 28,427 | 2,421–2,424 | 2,556–2,576 | 1.05–1.06 |
+| Decode N=1, tok/s | 256 | 83.4–86.1 | 95.1–96.4 | 1.10–1.16 |
+| Decode N=3, aggregate tok/s | 768 | 186.4–187.6 | 194.5–201.5 | 1.04–1.08 |
+| Decode N=1 after 28,427, tok/s | 128 | 73.1–74.9 | 79.4–81.6 | 1.06–1.12 |
 | VRAM in use after the last cell, GiB | | 25.7 | 25.6 | |
 
 A prefill cell is the faster of two identical requests asking for one token.
@@ -715,13 +714,17 @@ Three things about the method:
   of a session was the slower by up to a factor of two (1.57 s against
   0.77), the engine's by none.
 
-What the cell behind is made of:
+What the thinnest cell is made of:
 
 - **A step of three reads three times the experts**, and they are the
-  largest part of what a batched step adds. They are contracted as
-  integers now
-  ([WHY](#qwen4exp-a-narrow-passs-experts-are-bound-by-instructions-so-count-in-integers));
-  what is left of the gap has not been attributed since.
+  largest part of what a batched step adds: 3.7 ms of a 16 ms step, at
+  about three quarters of the card's streaming rate where llama.cpp's
+  int8 kernels are near all of it
+  ([WHY](#qwen4exp-a-narrow-passs-experts-are-bound-by-instructions-so-count-in-integers)).
+- **Decode is greedy here.** Both servers choose the token on the device.
+  A sampled or grammar-constrained request copies its logits to the host
+  in this engine, and that step was 9% slower at three sequences
+  ([WHY](#sampling-select-on-the-way-past-and-land-the-row-in-pinned-memory)).
 
 ### On HIP: one Radeon RX 9070, `UD-IQ2_S`
 

@@ -7,6 +7,13 @@ use super::{EngramTable, EngramWeights, NO_LAYER, Qwen4Error, Qwen4Model, Qwen4S
 
 impl Run<'_> {
     /// The n-gram embedding, added to the residual in place.
+    ///
+    /// It runs before its layer's first mixer, when nothing of the layer
+    /// before is still to be read, and keeps its wide intermediates in
+    /// buffers of the scratch that are idle then: the key in `gate`, the
+    /// value in `shared`, the gated value in `normalized`, its normalized
+    /// form in `qfull` and the convolution's output in `qkvz`
+    /// (`Scratch::new` makes those two wide enough).
     pub(super) fn engram(
         &mut self,
         e: &EngramWeights,
@@ -68,23 +75,23 @@ impl Run<'_> {
 
         let emb = e.shape.embedding();
         let (embv, qa) = (self.a(&self.s.engram_emb), self.a(&self.s.qa));
-        self.project(&e.key, embv, emb, t, qa, self.a(&self.s.engram_key))?;
+        self.project(&e.key, embv, emb, t, qa, self.a(&self.s.gate))?;
         let qb = self.a(&self.s.qb);
-        self.project(&e.value, embv, emb, t, qb, self.a(&self.s.engram_value))?;
+        self.project(&e.value, embv, emb, t, qb, self.a(&self.s.shared))?;
         self.k
             .q4
             .engram_gate(
                 self.stream,
                 g,
-                &self.s.engram_key,
-                &self.s.engram_value,
+                &self.s.gate,
+                &self.s.shared,
                 &self.s.residual,
                 &e.norm_key,
                 &e.norm_query,
                 &e.norm_conv,
                 &mut self.s.engram_gate,
-                &mut self.s.engram_gated,
-                &mut self.s.engram_normalized,
+                &mut self.s.normalized,
+                &mut self.s.qfull,
                 t,
                 m.eps,
             )
@@ -99,29 +106,22 @@ impl Run<'_> {
                 self.stream,
                 g,
                 e.shape,
-                &self.s.engram_normalized,
+                &self.s.qfull,
                 history,
                 &e.conv,
-                &self.s.engram_gated,
+                &self.s.normalized,
                 &mut self.s.residual,
-                &mut self.s.engram_conv,
+                &mut self.s.qkvz,
                 t,
             )
             .map_err(err)?;
         let layer = e.config.layer as usize;
         (self.on)("ple_gate", layer, &self.s.engram_gate);
-        (self.on)("ple_gated_value", layer, &self.s.engram_gated);
-        (self.on)("ple_conv_out", layer, &self.s.engram_conv);
+        (self.on)("ple_gated_value", layer, &self.s.normalized);
+        (self.on)("ple_conv_out", layer, &self.s.qkvz);
         self.k
             .q4
-            .engram_advance(
-                self.stream,
-                g,
-                e.shape,
-                history,
-                &self.s.engram_normalized,
-                t,
-            )
+            .engram_advance(self.stream, g, e.shape, history, &self.s.qfull, t)
             .map_err(err)?;
         Ok(())
     }

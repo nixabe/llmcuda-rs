@@ -39,6 +39,9 @@ impl Scratch {
         let ix = model.indexer;
         let emb = model.engram.as_ref().map_or(0, |e| e.shape.embedding());
         let pairs = w * k;
+        // The n-gram embedding borrows `qfull` and `qkvz` for a wide row a
+        // position each (`engram.rs`).
+        let engram_wide = if emb > 0 { wide } else { 0 };
         let widest = [wide, value_dim, qh * ad, k * inter, sh_inter, emb, n]
             .into_iter()
             .max()
@@ -81,7 +84,7 @@ impl Scratch {
             gate: f(w * wide)?,
             mixed: f(w * n)?,
             block_out: f(w * n)?,
-            qkvz: f(w * (channels + value_dim))?,
+            qkvz: f(w * (channels + value_dim).max(engram_wide))?,
             ba: f(w * 2 * vh)?,
             gq: f(w * key_dim)?,
             gk: f(w * key_dim)?,
@@ -92,7 +95,7 @@ impl Scratch {
             gated: f(w * value_dim)?,
             gdn_scratch: model.kernels.gdn.scratch(stream).map_err(err)?,
             chunked_scratch: model.kernels.chunked.scratch(stream, w).map_err(err)?,
-            qfull: f(w * qh * 2 * ad)?,
+            qfull: f(w * (qh * 2 * ad).max(engram_wide))?,
             kraw: f(w * kvh * ad)?,
             vraw: f(w * kvh * ad)?,
             q: f(w * qh * ad)?,
@@ -120,12 +123,7 @@ impl Scratch {
             shared: f(w * n)?,
             sh_logit: f(w)?,
             engram_emb: f(w * emb)?,
-            engram_key: f(if emb > 0 { w * wide } else { 0 })?,
-            engram_value: f(if emb > 0 { w * n } else { 0 })?,
             engram_gate: f(if emb > 0 { w * g.streams } else { 0 })?,
-            engram_gated: f(if emb > 0 { w * wide } else { 0 })?,
-            engram_normalized: f(if emb > 0 { w * wide } else { 0 })?,
-            engram_conv: f(if emb > 0 { w * wide } else { 0 })?,
         })
     }
 

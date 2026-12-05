@@ -493,12 +493,7 @@ struct Scratch {
     sh_logit: CudaSlice<f32>,
 
     engram_emb: CudaSlice<f32>,
-    engram_key: CudaSlice<f32>,
-    engram_value: CudaSlice<f32>,
     engram_gate: CudaSlice<f32>,
-    engram_gated: CudaSlice<f32>,
-    engram_normalized: CudaSlice<f32>,
-    engram_conv: CudaSlice<f32>,
 
     /// With the MTP block: a pass's rows of the trunk's residual, each one
     /// position back, and the block's input columns,

@@ -768,3 +768,79 @@ fn where_a_piece_through_a_wider_pass_leaves_its_own_width() {
         );
     }
 }
+
+/// What a wide pass's tensor-core projections cost against the same pass in
+/// fp32: the first 512 positions of the capture through a 512-row pass both
+/// ways. `LLMCUDA_HALF_GEMM=0` puts the Gated DeltaNet's and the mixers'
+/// projections on the integer tensor cores, for the other half of the A/B.
+#[test]
+#[ignore = "diagnostic; prints, asserts nothing"]
+fn what_a_wide_pass_costs_against_fp32() {
+    let Some(path) = std::env::var_os("LLMCUDA_QWEN4_MODEL").map(PathBuf::from) else {
+        return;
+    };
+    let golden = Golden::load(
+        std::env::var_os("LLMCUDA_QWEN4_LONG_GOLDEN")
+            .map_or_else(|| PathBuf::from(DEFAULT_GOLDEN), PathBuf::from),
+    )
+    .expect("the capture loads");
+    let tokens: Vec<u32> = golden.tokens().iter().map(|&t| t as u32).collect();
+    let len = 512;
+    let ctx = Cuda::open(0).expect("device 0");
+    let stream = ctx.default_stream();
+    let file = Arc::new(llmcuda_gguf::GgufFile::open(&path).expect("the model parses"));
+    let model =
+        Qwen4Model::load(&ctx, &stream, &file, EngramPlacement::Mapped).expect("the model loads");
+    let n = model.config().hidden_size as usize;
+    let want = golden
+        .get("h_nextn")
+        .map(|r| r.f32_data.as_slice())
+        .filter(|h| h.len() == tokens.len() * n);
+    let run = |fp32: bool| -> (Vec<f32>, Vec<f32>) {
+        let mut pass = Qwen4Pass::new(&ctx, &stream, &model, len).expect("a pass");
+        pass.reserve(&stream, &model, len).expect("scratch");
+        if fp32 {
+            pass.disable_tensor_cores();
+        }
+        let mut state = pass.new_state(&stream, &model, len).expect("a state");
+        pass.run(&stream, &model, &mut state, &tokens[..len])
+            .expect("the pass runs");
+        (
+            Cuda::download(&stream, pass.final_hidden()).expect("read back"),
+            Cuda::download(&stream, pass.logits()).expect("read back"),
+        )
+    };
+    let (exact, wide) = (run(true), run(false));
+    let rows: Vec<f32> = exact
+        .0
+        .chunks(n)
+        .zip(wide.0.chunks(n))
+        .map(|(a, b)| compare(b, a).cosine_similarity)
+        .collect();
+    let mean = rows.iter().sum::<f32>() / rows.len() as f32;
+    let worst = rows.iter().copied().fold(1.0f32, f32::min);
+    let l = compare(&wide.1, &exact.1);
+    println!(
+        "tensor cores against fp32 over {len} positions: hidden mean cosine {mean:.5}, worst \
+         {worst:.5}, last {:.5}; logits max_abs {:.3e} cos {:.6}; argmax {} / {}",
+        rows[len - 1],
+        l.max_abs_error,
+        l.cosine_similarity,
+        top(&wide.1, 1)[0],
+        top(&exact.1, 1)[0]
+    );
+    if let Some(want) = want {
+        let against = |got: &[f32]| {
+            got.chunks(n)
+                .enumerate()
+                .map(|(row, g)| compare(g, &want[row * n..][..n]).cosine_similarity)
+                .sum::<f32>()
+                / len as f32
+        };
+        println!(
+            "against llama.cpp, mean cosine: fp32 {:.5}, tensor cores {:.5}",
+            against(&exact.0),
+            against(&wide.0)
+        );
+    }
+}

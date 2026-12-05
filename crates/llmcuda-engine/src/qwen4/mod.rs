@@ -718,8 +718,9 @@ pub struct Qwen4Pass {
     step: Option<Qwen4StepKernels>,
     /// The indexer's selection in two launches, scored across the card.
     select: Qwen4SelectKernels,
-    /// The fp16 tensor-core GEMM for the n-gram embedding's two bf16
-    /// projections, in a pass wide enough to take the tensor cores.
+    /// The fp16 tensor-core GEMM for the bf16 projections — the n-gram
+    /// embedding's two and the indexer's two — in a pass wide enough to
+    /// take the tensor cores.
     half: Option<HalfStage>,
     gdn: GdnBlock,
     attention: Vec<GatedAttentionBlock>,
@@ -862,19 +863,34 @@ impl Qwen4Pass {
                 None
             },
             select: Qwen4SelectKernels::new(ctx).map_err(err)?,
-            half: match &model.engram {
-                Some(e)
-                    if GdnBlock::uses_tensor_cores(tokens)
-                        && e.key.half().is_some()
-                        && e.value.half().is_some() =>
+            half: {
+                // What a wide pass projects through bf16 tensors: the
+                // n-gram embedding into its key and value, and the mixed
+                // residual into the indexer's keys and queries.
+                let mut shapes = Vec::new();
+                if let Some(e) = &model.engram
+                    && e.key.half().is_some()
+                    && e.value.half().is_some()
                 {
-                    let mut half = HalfStage::new(ctx).map_err(err)?;
                     let emb = e.shape.embedding();
-                    half.reserve(stream, tokens, g.wide(), emb).map_err(err)?;
-                    half.reserve(stream, tokens, g.hidden, emb).map_err(err)?;
-                    Some(half)
+                    shapes.extend([(g.wide(), emb), (g.hidden, emb)]);
                 }
-                _ => None,
+                if let Some(w) = model.indexers.first()
+                    && w.k_proj.half().is_some()
+                    && w.q_proj.half().is_some()
+                {
+                    let ix = model.indexer;
+                    shapes.extend([(ix.dim, g.hidden), (ix.heads * ix.dim, g.hidden)]);
+                }
+                if GdnBlock::uses_tensor_cores(tokens) && !shapes.is_empty() {
+                    let mut half = HalfStage::new(ctx).map_err(err)?;
+                    for (rows, k) in shapes {
+                        half.reserve(stream, tokens, rows, k).map_err(err)?;
+                    }
+                    Some(half)
+                } else {
+                    None
+                }
             },
             gdn,
             attention,
@@ -1681,15 +1697,9 @@ impl Qwen4Pass {
             let mut chosen = unsafe {
                 crate::viewslice::subslice(stream, &self.index_blocks, i * ix.keep, ix.keep)
             };
-            match &self.step {
-                Some(step) => {
-                    step.index_query(stream, ix, &mut query, &w.q_norm, &state.slot_view, 1)
-                }
-                None => self
-                    .q4
-                    .index_query(stream, ix, &mut query, &w.q_norm, &state.slot_view, 1),
-            }
-            .map_err(err)?;
+            self.select
+                .index_query(stream, ix, &mut query, &w.q_norm, &state.slot_view, 1)
+                .map_err(err)?;
             self.select
                 .index_select(
                     stream,
@@ -1768,17 +1778,30 @@ impl Qwen4Pass {
         let (t, ix, n) = (self.rows, model.indexer, model.streams.hidden);
         let w = &model.indexers[slot];
         let (pooled, partial) = &mut state.index[slot];
-        self.gdn
-            .project(
-                stream,
-                w.k_proj.view()?,
-                &self.mixed,
-                &mut self.index_keys,
-                n,
-                ix.dim,
-                t,
-            )
-            .map_err(err)?;
+        // One rounding of the mixed residual to fp16 serves the keys here
+        // and the queries below.
+        let staged = match (&mut self.half, w.k_proj.half(), w.q_proj.half()) {
+            (Some(half), Some(k), Some(_)) => {
+                half.stage(stream, &self.mixed, t * n).map_err(err)?;
+                half.project(stream, k, &mut self.index_keys, n, ix.dim, t)
+                    .map_err(err)?;
+                true
+            }
+            _ => {
+                self.gdn
+                    .project(
+                        stream,
+                        w.k_proj.view()?,
+                        &self.mixed,
+                        &mut self.index_keys,
+                        n,
+                        ix.dim,
+                        t,
+                    )
+                    .map_err(err)?;
+                false
+            }
+        };
         on("indexer_k_raw", layer, &self.index_keys);
         match self.step.as_ref().filter(|_| t <= INDEX_POOL_MAX_POSITIONS) {
             Some(step) => step.index_pool(
@@ -1814,36 +1837,33 @@ impl Qwen4Pass {
                 self.max_positions, state.max_seq
             )));
         }
-        self.gdn
-            .project(
+        match (&mut self.half, w.q_proj.half()) {
+            (Some(half), Some(q)) if staged => half
+                .project(stream, q, &mut self.index_queries, n, ix.heads * ix.dim, t)
+                .map_err(err)?,
+            _ => self
+                .gdn
+                .project(
+                    stream,
+                    w.q_proj.view()?,
+                    &self.mixed,
+                    &mut self.index_queries,
+                    n,
+                    ix.heads * ix.dim,
+                    t,
+                )
+                .map_err(err)?,
+        }
+        self.select
+            .index_query(
                 stream,
-                w.q_proj.view()?,
-                &self.mixed,
+                ix,
                 &mut self.index_queries,
-                n,
-                ix.heads * ix.dim,
+                &w.q_norm,
+                &state.slot_view,
                 t,
             )
             .map_err(err)?;
-        match &self.step {
-            Some(step) => step.index_query(
-                stream,
-                ix,
-                &mut self.index_queries,
-                &w.q_norm,
-                &state.slot_view,
-                t,
-            ),
-            None => self.q4.index_query(
-                stream,
-                ix,
-                &mut self.index_queries,
-                &w.q_norm,
-                &state.slot_view,
-                t,
-            ),
-        }
-        .map_err(err)?;
         self.select
             .index_select(
                 stream,

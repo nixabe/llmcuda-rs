@@ -399,6 +399,39 @@ __global__ void q4s_index_query(
     q4s_rotate(v, rotated / 2, (double)(*first_position + row), theta);
 }
 
+// The indexer's rotation at an image sequence's positions, on rows the
+// normalization left unrotated: pair `j` of each of a row's `gridDim.y`
+// vectors goes to the component of the row's `(t, h, w)` that
+// `llmcuda_kernels::mrope::apply_imrope` gives it — `h` for `j % 3 == 1`
+// below `3 * s1`, `w` for `j % 3 == 2` below `3 * s2`, `t` otherwise —
+// with `q4s_rotate`'s arithmetic. For a text row the three are equal and
+// this is `q4s_rotate` at that position.
+//
+// grid: (rows, vectors a row). Row `r` is `x`'s row `first_row + r`, its
+// triple `triples[3 r ..]`.
+__global__ void q4s_mrope_rotate(
+    float* x, const int* __restrict__ triples, int first_row, int d, int rotated,
+    float theta, int s1, int s2
+) {
+    int row = blockIdx.x;
+    float* v = x + ((long long)(first_row + row) * gridDim.y + blockIdx.y) * d;
+    const int* triple = triples + 3 * row;
+    int half = rotated / 2;
+    for (int j = threadIdx.x; j < half; j += blockDim.x) {
+        int p = triple[0];
+        if (j % 3 == 1 && j < 3 * s1) p = triple[1];
+        else if (j % 3 == 2 && j < 3 * s2) p = triple[2];
+        double freq = pow((double)theta, -2.0 * (double)j / (double)(2 * half));
+        double angle = (double)p * freq;
+        float sin_a = (float)sin(angle);
+        float cos_a = (float)cos(angle);
+        float x0 = v[j];
+        float x1 = v[j + half];
+        v[j] = __fsub_rn(__fmul_rn(x0, cos_a), __fmul_rn(x1, sin_a));
+        v[j + half] = __fadd_rn(__fmul_rn(x0, sin_a), __fmul_rn(x1, cos_a));
+    }
+}
+
 }  // extern "C"
 
 // `q4_index_select`'s scores: block `b` of row `r` scores
@@ -610,6 +643,7 @@ pub struct Qwen4SelectKernels {
     score: [CudaFunction; 2],
     pick: CudaFunction,
     query: CudaFunction,
+    mrope: CudaFunction,
 }
 
 /// Query rows a block of the wide scoring kernel carries. Mirrors
@@ -635,6 +669,7 @@ impl Qwen4SelectKernels {
             ],
             pick: Cuda::kernel(&module, "q4s_index_pick")?,
             query: Cuda::kernel(&module, "q4s_index_query")?,
+            mrope: Cuda::kernel(&module, "q4s_mrope_rotate")?,
         })
     }
 
@@ -763,6 +798,68 @@ impl Qwen4SelectKernels {
             first_position,
             positions,
         )
+    }
+}
+
+impl Qwen4SelectKernels {
+    /// Rotate `rows` rows of `x`, from row `first_row`, each `vectors`
+    /// vectors of `ix.dim` floats, to an image sequence's positions:
+    /// `triples` holds a `(t, h, w)` a row, and `sections` are the model's
+    /// rotary sections. The rows must be normalized and not yet rotated —
+    /// the indexer's own kernels given `rope_dim` zero leave them so. The
+    /// arithmetic is `llmcuda_kernels::mrope::apply_imrope`'s, which for a
+    /// text row is the rotation those kernels make.
+    ///
+    /// Indexer queries are `vectors` = `ix.heads` a row; block keys one.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mrope_rotate(
+        &self,
+        stream: &Arc<CudaStream>,
+        ix: Indexer,
+        x: &mut CudaSlice<f32>,
+        triples: &CudaSlice<i32>,
+        first_row: usize,
+        rows: usize,
+        vectors: usize,
+        sections: [u32; 3],
+    ) -> Result<(), Qwen4Error> {
+        let pairs = (sections[0] + sections[1] + sections[2]) as usize;
+        if ix.rope_dim != 2 * pairs || ix.rope_dim > ix.dim {
+            return Err(Qwen4Error::UnsupportedShape {
+                what: "indexer rotary dims for these sections",
+                value: ix.rope_dim,
+            });
+        }
+        need(
+            "rotated rows",
+            (first_row + rows) * vectors * ix.dim,
+            x.len(),
+        )?;
+        need("rotary triples", 3 * rows, triples.len())?;
+        if rows == 0 || vectors == 0 {
+            return Ok(());
+        }
+        let (first_row, d, rotated) = (first_row as i32, ix.dim as i32, ix.rope_dim as i32);
+        let (s1, s2) = (sections[1] as i32, sections[2] as i32);
+        let cfg = LaunchDims {
+            grid_dim: (rows as u32, vectors as u32, 1),
+            block_dim: (pairs.next_power_of_two().min(INDEX_THREADS) as u32, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut builder = Cuda::launch(stream, &self.mrope);
+        builder
+            .arg(x)
+            .arg(triples)
+            .arg(&first_row)
+            .arg(&d)
+            .arg(&rotated)
+            .arg(&ix.theta)
+            .arg(&s1)
+            .arg(&s2);
+        // SAFETY: one block a row and vector, inside `x` by the check above,
+        // each reading its row's triple, inside `triples`.
+        unsafe { builder.launch(cfg) }?;
+        Ok(())
     }
 }
 

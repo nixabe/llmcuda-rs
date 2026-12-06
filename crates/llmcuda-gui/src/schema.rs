@@ -289,11 +289,6 @@ impl Field {
         let (inkling, qwen4) = (arch == INKLING, arch == QWEN4);
         let id = self.id.as_str();
         match id {
-            "mmproj" | "image_max_tokens" | "mmproj_on_demand"
-                if qwen4 && target.hip == Some(false) =>
-            {
-                Some("qwen4exp takes images on the HIP build only")
-            }
             "mmproj_on_demand" if !inkling && !qwen4 => Some("inkling2_loop and qwen4exp only"),
             "host_embeddings" | "cache_type_swa" | "ctx_size_draft" if !inkling => {
                 Some("inkling2_loop only")
@@ -509,7 +504,7 @@ mod tests {
         for id in ["mmproj", "image_max_tokens", "mmproj_on_demand"] {
             assert!(!has(&qwen4, id), "{id} is qwen4exp's on HIP");
             let cuda = refused(&target("qwen4exp", false));
-            assert!(has(&cuda, id), "{id} is not qwen4exp's on CUDA");
+            assert!(!has(&cuda, id), "{id} is qwen4exp's on CUDA");
         }
         for id in ["spec_dflash", "spec_ngram_n_max", "host_embeddings"] {
             assert!(has(&qwen4, id), "{id} is not qwen4exp's");

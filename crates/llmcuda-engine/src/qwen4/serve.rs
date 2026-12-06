@@ -37,9 +37,10 @@
 //! is given them; if not the state goes back to what it was before the
 //! pass and the kept rows are run again, which is the cost of a miss.
 //!
-//! **Images** are the HIP build's: a request's are encoded at admission by
-//! the Qwen3.6 family's tower (`tower.rs`) and given to its sequence, whose
-//! forward reads their rows and positions (`qwen4_hip/images.rs`).
+//! **Images**: a request's are encoded at admission by the Qwen3.6
+//! family's tower (`tower.rs`) and given to its sequence, whose forward
+//! reads their rows and positions (`images.rs`, and `qwen4_hip/images.rs`
+//! on the HIP build). Such a sequence steps alone.
 //!
 //! **Prefix reuse.** A request does resume from an earlier one's cache, by
 //! its own route. A sequence that ends stays on the device, a [`Resident`],

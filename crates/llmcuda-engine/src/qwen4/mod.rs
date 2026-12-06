@@ -45,6 +45,7 @@
 //! against the file's own layout.
 
 mod checkpoint;
+mod images;
 pub(crate) mod serve;
 mod tower;
 
@@ -418,9 +419,9 @@ impl Qwen4Model {
         0
     }
 
-    /// Whether this build's forward takes a sequence's images: it does not;
-    /// the HIP build's does.
-    pub const SERVES_IMAGES: bool = false;
+    /// Whether this build's forward takes a sequence's images: it does
+    /// (`images.rs`).
+    pub const SERVES_IMAGES: bool = true;
 
     /// Upload every tensor the trunk reads.
     ///
@@ -841,6 +842,9 @@ pub struct Qwen4State {
     /// An attention layer's indexer block keys, `[max_seq / block][dim]`,
     /// and the open block's raw-key sum, `[dim]`.
     index: Vec<(CudaSlice<f32>, CudaSlice<f32>)>,
+    /// The sequence's images and the rotary positions they give its rows;
+    /// `None` for text.
+    images: Option<images::Images>,
 }
 
 impl Qwen4State {
@@ -853,22 +857,6 @@ impl Qwen4State {
     pub fn max_seq(&self) -> usize {
         self.max_seq
     }
-
-    /// Images are the HIP build's forward's ([`Qwen4Model::SERVES_IMAGES`]):
-    /// this one has no rows or positions to give them.
-    pub fn set_images(
-        &mut self,
-        _stream: &Arc<CudaStream>,
-        _model: &Qwen4Model,
-        _placements: Vec<crate::image::ImagePlacement>,
-        _rows: CudaSlice<f32>,
-        _widest: usize,
-    ) -> Result<(), Qwen4Error> {
-        Err(err("this build's qwen4exp forward takes no images"))
-    }
-
-    /// A sequence here never has images.
-    pub fn clear_images(&mut self) {}
 
     /// No sequence here is drafted for: the MTP block is the HIP build's.
     pub fn mtp_live(&self) -> bool {
@@ -883,11 +871,6 @@ impl Qwen4State {
     /// Nothing was held.
     pub fn take_back(&mut self, _stream: &Arc<CudaStream>) -> Result<(), Qwen4Error> {
         Err(no_mtp())
-    }
-
-    /// The sequence's images' placements: none.
-    pub fn image_placements(&self) -> &[crate::image::ImagePlacement] {
-        &[]
     }
 
     /// Every buffer this state overwrites as it advances, in the order a
@@ -1341,6 +1324,7 @@ impl Qwen4Pass {
             engram_history,
             recent: Vec::new(),
             index,
+            images: None,
         })
     }
 
@@ -1466,6 +1450,10 @@ impl Qwen4Pass {
         Cuda::copy_from_host(stream, &[pos, pos], &mut state.d_position, 0).map_err(err)?;
 
         self.embed(stream, model)?;
+        if let Some(images) = state.images.as_mut() {
+            images.place(stream, state.position, t, model.indexer.block)?;
+            images.inject(stream, &mut self.embedding, state.position, t, n)?;
+        }
         on("model.input_embed", NO_LAYER, &self.embedding);
         // The residual starts as `streams` copies of the embedding: a combine
         // of the embedding into zeros at weight `2 * sigmoid(0) = 1`.
@@ -1531,7 +1519,10 @@ impl Qwen4Pass {
                                 &mut state.kv[attn_slot],
                                 state.position,
                                 &state.slot_view,
-                                RopeSource::Scalar(&state.rope_view),
+                                match &state.images {
+                                    Some(images) => RopeSource::PerToken(&images.d_rows),
+                                    None => RopeSource::Scalar(&state.rope_view),
+                                },
                                 &mut discard,
                                 SparseRead {
                                     kernels: &self.q4,
@@ -1561,7 +1552,10 @@ impl Qwen4Pass {
                                 &mut state.kv[attn_slot],
                                 state.position,
                                 &state.slot_view,
-                                RopeSource::Scalar(&state.rope_view),
+                                match &state.images {
+                                    Some(images) => RopeSource::PerToken(&images.d_rows),
+                                    None => RopeSource::Scalar(&state.rope_view),
+                                },
                                 &mut discard,
                             )
                             .map_err(err)?;
@@ -1679,6 +1673,11 @@ impl Qwen4Pass {
         let vocab = config.vocab_size;
         if let Some(&bad) = tokens.iter().find(|&&id| id >= vocab) {
             return Err(err(format!("token {bad} is outside the vocabulary")));
+        }
+        if states.iter().any(|s| s.images.is_some()) {
+            return Err(err(
+                "a sequence with images steps alone: its rows rotate to their own positions",
+            ));
         }
         if let Some(full) = states.iter().find(|s| s.position >= s.max_seq) {
             return Err(err(format!(
@@ -2058,6 +2057,12 @@ impl Qwen4Pass {
         let (t, ix, n) = (self.rows, model.indexer, model.streams.hidden);
         let w = &model.indexers[slot];
         let (pooled, partial) = &mut state.index[slot];
+        // An image sequence's block keys and queries are normalized here
+        // and rotated to their own positions after.
+        let pool_ix = match &state.images {
+            Some(_) => Indexer { rope_dim: 0, ..ix },
+            None => ix,
+        };
         // One rounding of the mixed residual to fp16 serves the keys here
         // and the queries below.
         let staged = match (&mut self.half, w.k_proj.half(), w.q_proj.half()) {
@@ -2086,7 +2091,7 @@ impl Qwen4Pass {
         match self.step.as_ref().filter(|_| t <= INDEX_POOL_MAX_POSITIONS) {
             Some(step) => step.index_pool(
                 stream,
-                ix,
+                pool_ix,
                 &self.index_keys,
                 partial,
                 pooled,
@@ -2097,7 +2102,7 @@ impl Qwen4Pass {
             ),
             None => self.q4.index_pool(
                 stream,
-                ix,
+                pool_ix,
                 &self.index_keys,
                 partial,
                 pooled,
@@ -2108,6 +2113,20 @@ impl Qwen4Pass {
             ),
         }
         .map_err(err)?;
+        if let Some(images) = state.images.as_ref().filter(|i| i.blocks > 0) {
+            self.select
+                .mrope_rotate(
+                    stream,
+                    ix,
+                    pooled,
+                    &images.d_blocks,
+                    images.first_block,
+                    images.blocks,
+                    1,
+                    images::SECTIONS,
+                )
+                .map_err(err)?;
+        }
         if ix.is_dense(state.position + t - 1) {
             return Ok(false);
         }
@@ -2137,13 +2156,27 @@ impl Qwen4Pass {
         self.select
             .index_query(
                 stream,
-                ix,
+                pool_ix,
                 &mut self.index_queries,
                 &w.q_norm,
                 &state.slot_view,
                 t,
             )
             .map_err(err)?;
+        if let Some(images) = &state.images {
+            self.select
+                .mrope_rotate(
+                    stream,
+                    ix,
+                    &mut self.index_queries,
+                    &images.d_rows,
+                    0,
+                    t,
+                    ix.heads,
+                    images::SECTIONS,
+                )
+                .map_err(err)?;
+        }
         self.select
             .index_select(
                 stream,

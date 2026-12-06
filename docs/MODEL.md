@@ -1196,8 +1196,8 @@ over that, so a step's attention does not grow with the context.
   routes it there. Shared by both builds' forwards (`checkpoint.rs`);
   **not run on the CUDA build**, whose carried-state walk has not been on
   a device.
-- **Images**, on the HIP build only (`qwen4_hip/images.rs`; the CUDA
-  forward refuses `--mmproj`). The projector is the Qwen3.6 family's
+- **Images**, on both builds (`qwen4/images.rs` and
+  `qwen4_hip/images.rs`). The projector is the Qwen3.6 family's
   (`qwen3vl_merger`, 2,048 wide) and runs through the same tower
   (`llmcuda_engine::vision`), at admission. An image position's input is
   the tower's row in place of the token's embedding, before the streams are
@@ -1212,9 +1212,15 @@ over that, so a step's attention does not grow with the context.
   first image two prompts do not both hold, at the same place with the
   same content. Ported from llama.cpp `src/models/qwen4exp.cpp`
   (`llm_graph_input_qwen4exp_ple::set_input`, `build_layer_attn`'s
-  `build_rope` calls with `inp_pos` and `new_pool_pos`). **Not run**: the
-  kernels' differentials for image positions and a request with an image
-  have not been run on a device.
+  `build_rope` calls with `inp_pos` and `new_pool_pos`). On CUDA the
+  attention takes the positions through its own per-token rotation, the
+  one Qwen3.6's images use; the indexer's kernels normalize an image
+  sequence's keys and queries without rotating and `q4s_mrope_rotate`
+  turns them, its differential against `apply_imrope` in
+  `qwen4_kernels_differential.rs`. An image sequence steps alone, never in
+  a batched decode. **Not run**: the kernels' differentials for image
+  positions and a request with an image have not been run on a device, on
+  either build.
 - **MTP drafting**, on the HIP build only (`qwen4_hip/mtp.rs`, with
   `--spec-type draft-mtp`). Block 40 is one more attention layer and
   routed feed-forward with its own caches. A row of it is the token at
@@ -1242,7 +1248,7 @@ over that, so a step's attention does not grow with the context.
 - **Not implemented**, and refused at preflight or admission rather than
   approximated: the shared prefix tree's snapshots (nothing is published to
   it, and no snapshot arena is pinned), speculative decoding by anything but
-  the MTP block, the MTP block and images on the CUDA forward, batched
+  the MTP block, the MTP block on the CUDA forward, batched
   decode on the HIP forward, and on the CUDA forward a quantized KV cache,
   `--engram-table` and `--host-expert-layers`.
 - **Run end to end** through the HTTP server on one RTX 8000

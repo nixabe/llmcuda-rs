@@ -725,8 +725,6 @@ fn main() -> std::process::ExitCode {
                 "it drafts with its own MTP block only; use --spec-type draft-mtp or none"
                     .to_owned(),
             )
-        } else if args.mmproj.is_some() && cfg!(feature = "qwen") {
-            Some("images are implemented for it on the HIP build only; drop --mmproj".to_owned())
         } else {
             None
         };

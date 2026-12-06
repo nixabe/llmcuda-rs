@@ -1114,3 +1114,172 @@ fn the_two_launch_selection_picks_what_the_one_block_kernel_picks() {
         assert_eq!(picked, 0, "case {case}: selection");
     }
 }
+
+/// An image sequence's indexer: the pool and query kernels given `rope_dim`
+/// zero normalize without rotating, and `q4s_mrope_rotate` turns each block
+/// key to its first member's `(t, h, w)` and each query to its row's, as
+/// `apply_imrope` does. Rows whose three components differ test the
+/// section rule; a text row's triple must reproduce the text rotation the
+/// query kernel makes, to the bit.
+#[test]
+fn the_indexer_rotates_an_image_pass_to_its_positions() {
+    use llmcuda_cuda::kernels::qwen4_step::Qwen4SelectKernels;
+
+    let Some(ctx) = setup() else { return };
+    let stream = ctx.default_stream();
+    let kernels = Qwen4Kernels::new(&ctx).expect("kernels load");
+    let select = Qwen4SelectKernels::new(&ctx).expect("selection kernels compile");
+    let ix = IX;
+    let sections = [11u32, 11, 10];
+    let unrotated = Indexer { rope_dim: 0, ..ix };
+    // A pass that starts inside a block and completes three.
+    let (at, t) = (6usize, 3 * ix.block + 1);
+    let first_block = at / ix.block;
+    let blocks = (at + t) / ix.block - first_block;
+    let mut rng = Xorshift64Star::new(0x1A6E_9051);
+    let raw = rng.vec_f32((at + t) * ix.dim, -1.0, 1.0);
+    let queries = rng.vec_f32(t * ix.heads * ix.dim, -1.0, 1.0);
+    let k_norm = rng.vec_f32(ix.dim, 0.5, 1.5);
+    let q_norm = rng.vec_f32(ix.dim, 0.5, 1.5);
+    // Every row an image row with three different components, but the last,
+    // which is text.
+    let triple = |p: usize| -> MropePos {
+        if p + 1 == at + t {
+            MropePos::text(p as u32 - 3)
+        } else {
+            MropePos {
+                t: 2 + (p / 5) as u32,
+                h: 2 + (p / 5) as u32 + (p % 3) as u32,
+                w: 2 + (p / 5) as u32 + (p % 5) as u32,
+            }
+        }
+    };
+    let flat = |positions: &mut dyn Iterator<Item = usize>| -> Vec<i32> {
+        positions
+            .flat_map(|p| {
+                let m = triple(p);
+                [m.t as i32, m.h as i32, m.w as i32]
+            })
+            .collect()
+    };
+    let d_rows = Cuda::upload(&stream, &flat(&mut (at..at + t))).unwrap();
+    let d_blocks = Cuda::upload(
+        &stream,
+        &flat(&mut (first_block..first_block + blocks).map(|b| b * ix.block)),
+    )
+    .unwrap();
+
+    // The blocks before the pass are pooled first, at text positions.
+    let d_k_norm = Cuda::upload(&stream, &k_norm).unwrap();
+    let d_q_norm = Cuda::upload(&stream, &q_norm).unwrap();
+    let mut partial = Cuda::alloc_zeros::<f32>(&stream, ix.dim).unwrap();
+    let mut pooled = Cuda::alloc_zeros::<f32>(&stream, (first_block + blocks) * ix.dim).unwrap();
+    let before = Cuda::upload(&stream, &[0i32]).unwrap();
+    let d_raw = Cuda::upload(&stream, &raw[..at * ix.dim]).unwrap();
+    kernels
+        .index_pool(
+            &stream,
+            ix,
+            &d_raw,
+            &mut partial,
+            &mut pooled,
+            &d_k_norm,
+            &before,
+            0,
+            at,
+        )
+        .unwrap();
+    let position = Cuda::upload(&stream, &[at as i32]).unwrap();
+    let d_raw = Cuda::upload(&stream, &raw[at * ix.dim..]).unwrap();
+    kernels
+        .index_pool(
+            &stream,
+            unrotated,
+            &d_raw,
+            &mut partial,
+            &mut pooled,
+            &d_k_norm,
+            &position,
+            at,
+            t,
+        )
+        .unwrap();
+    select
+        .mrope_rotate(
+            &stream,
+            ix,
+            &mut pooled,
+            &d_blocks,
+            first_block,
+            blocks,
+            1,
+            sections,
+        )
+        .unwrap();
+    let mut d_q = Cuda::upload(&stream, &queries).unwrap();
+    select
+        .index_query(&stream, unrotated, &mut d_q, &d_q_norm, &position, t)
+        .unwrap();
+    select
+        .mrope_rotate(&stream, ix, &mut d_q, &d_rows, 0, t, ix.heads, sections)
+        .unwrap();
+
+    let want_keys: Vec<f32> = (first_block..first_block + blocks)
+        .flat_map(|b| {
+            let mut mean = vec![0.0f32; ix.dim];
+            for m in 0..ix.block {
+                for (acc, v) in mean.iter_mut().zip(&raw[(b * ix.block + m) * ix.dim..]) {
+                    *acc += v;
+                }
+            }
+            for v in &mut mean {
+                *v /= ix.block as f32;
+            }
+            apply_imrope(
+                &rms(&mean, &k_norm),
+                triple(b * ix.block),
+                ix.rope_dim as u32,
+                sections,
+                ix.theta,
+            )
+        })
+        .collect();
+    let want_queries: Vec<f32> = (0..t * ix.heads)
+        .flat_map(|i| {
+            let q = &queries[i * ix.dim..][..ix.dim];
+            apply_imrope(
+                &rms(q, &q_norm),
+                triple(at + i / ix.heads),
+                ix.rope_dim as u32,
+                sections,
+                ix.theta,
+            )
+        })
+        .collect();
+    let keys = Cuda::download(&stream, &pooled).unwrap();
+    report(
+        "image block keys",
+        &keys[first_block * ix.dim..],
+        &want_keys,
+        &THROUGH_ZERO,
+    );
+    let got = Cuda::download(&stream, &d_q).unwrap();
+    report("image queries", &got, &want_queries, &THROUGH_ZERO);
+
+    // The text row against the query kernel's own rotation at its position.
+    let width = ix.heads * ix.dim;
+    let last = t - 1;
+    let text_at = Cuda::upload(&stream, &[triple(at + last).t as i32]).unwrap();
+    let mut d_text = Cuda::upload(&stream, &queries[last * width..]).unwrap();
+    select
+        .index_query(&stream, ix, &mut d_text, &d_q_norm, &text_at, 1)
+        .unwrap();
+    let text = Cuda::download(&stream, &d_text).unwrap();
+    let differing = text
+        .iter()
+        .zip(&got[last * width..])
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    println!("text row: {differing} of {width} elements differ in any bit");
+    assert_eq!(differing, 0);
+}

@@ -87,7 +87,7 @@ pub struct Args {
     #[arg(long, env = "LLMCUDA_DFLASH")]
     pub spec_dflash: Option<PathBuf>,
 
-    /// inkling2_loop, and qwen4exp on the HIP build: hold the vision
+    /// inkling2_loop and qwen4exp only: hold the vision
     /// tower's device memory only while a request's images are encoded, not
     /// between them. For qwen4exp the tower is built from the mapped file
     /// for each request with images. For inkling2_loop its weights stay

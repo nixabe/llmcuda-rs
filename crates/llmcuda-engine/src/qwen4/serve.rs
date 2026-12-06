@@ -88,6 +88,18 @@ use crate::state::{SnapshotArena, SnapshotArenaSize, SnapshotSlots};
 /// for a piece's tokens, copied out of the sequence for the pass.
 const PIECE_ROWS: usize = SERVING_PASS_ROWS * SERVING_GROUP_PASSES;
 
+/// The rows of the widest window of a whole pass, of at most `most`: the
+/// widest of `passes` that fits. A forward's pass widths are its own
+/// ([`serving_widths`]), and the narrowest is one row.
+fn window_rows(passes: &[(usize, Qwen4Pass)], most: usize) -> usize {
+    passes
+        .iter()
+        .map(|&(rows, _)| rows)
+        .filter(|&rows| rows <= most)
+        .max()
+        .unwrap_or(1)
+}
+
 impl From<Qwen4Error> for RuntimeError {
     fn from(error: Qwen4Error) -> Self {
         Self::Qwen4(error.0)
@@ -759,10 +771,7 @@ impl Qwen4Runtime {
             room = room.min(self.retain - at % self.retain - 1);
         }
         // The widest window of a whole pass.
-        let room = match (room + 1).checked_ilog2() {
-            Some(log) => (1usize << log) - 1,
-            None => 0,
-        };
+        let room = window_rows(&self.passes, room + 1) - 1;
         if room < self.draft_n_min { 0 } else { room }
     }
 
@@ -786,8 +795,7 @@ impl Qwen4Runtime {
         stopped: &mut SmallVec<[RequestId; 3]>,
     ) -> Result<(), RuntimeError> {
         let vocab = host_logits.len();
-        let (wider, step) = passes.split_at_mut(passes.len() - 1);
-        let step = &mut step[0].1;
+        let step = &mut passes.last_mut().expect("the narrowest pass is one row").1;
         // The chain: each link's most likely token is the next link's.
         let mut window: SmallVec<[i32; 8]> = SmallVec::new();
         window.push(token);
@@ -809,14 +817,16 @@ impl Qwen4Runtime {
         }
         step.end_draft(stream, &mut seq.state)?;
         // A window is a whole pass: the drafts past the widest are let go.
-        let drafts = (1usize << window.len().ilog2()) - 1;
-        window.truncate(drafts + 1);
+        // A chain stopped at its first link leaves a window of the token
+        // alone, which the one-row pass runs.
+        window.truncate(window_rows(passes, window.len()));
+        let drafts = window.len() - 1;
 
         // The trunk over the window, every row's logits kept.
-        let (_, pass) = wider
+        let (_, pass) = passes
             .iter_mut()
             .find(|(rows, _)| *rows == window.len())
-            .ok_or_else(|| RuntimeError::Qwen4("no pass of the window's rows".into()))?;
+            .expect("a window is a pass's rows");
         pass_tokens.clear();
         pass_tokens.extend(window.iter().map(|&t| t as u32));
         seq.state.hold(stream)?;

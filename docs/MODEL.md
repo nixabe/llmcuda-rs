@@ -1239,49 +1239,6 @@ over that, so a step's attention does not grow with the context.
   only `qwen4_reference`'s check that a window's rows are the steps' and
   that a chain leaves a sequence as it found it. **Not run**: none of
   those device tests, and no request, has been on a device.
-- **Images**, on the HIP build only (`qwen4_hip/images.rs`; the CUDA
-  forward refuses `--mmproj`). The projector is the Qwen3.6 family's
-  (`qwen3vl_merger`, 2,048 wide) and runs through the same tower
-  (`llmcuda_engine::vision`), at admission. An image position's input is
-  the tower's row in place of the token's embedding, before the streams are
-  made; its cache row, indexer block and n-gram window are by row as text's
-  are, the n-gram embedding reading the `<|image_pad|>` the prompt holds
-  there (the file's `ple.image_token_id`; a request whose image positions
-  hold anything else is refused). What changes is what is rotated — the
-  attention's queries and keys and the indexer's queries go to the
-  position's `(t, h, w)`, and a block key to its first member's — by the
-  rule Qwen3.6 uses (`llmcuda_kernels::mrope`). A text sequence passes no
-  positions and runs the launches it always did. Prefix reuse stops at the
-  first image two prompts do not both hold, at the same place with the
-  same content. Ported from llama.cpp `src/models/qwen4exp.cpp`
-  (`llm_graph_input_qwen4exp_ple::set_input`, `build_layer_attn`'s
-  `build_rope` calls with `inp_pos` and `new_pool_pos`). **Not run**: the
-  kernels' differentials for image positions and a request with an image
-  have not been run on a device.
-- **MTP drafting**, on the HIP build only (`qwen4_hip/mtp.rs`, with
-  `--spec-type draft-mtp`). Block 40 is one more attention layer and
-  routed feed-forward with its own caches. A row of it is the token at
-  position `p` and the trunk's wide residual at `p - 1` — the residual
-  before the final mixer, not a normalized one, which is where this
-  differs from Qwen3.6 — each RMS-normalized, the residual over all its
-  streams at once, and projected a stream by `nextn.eh_proj`; its own
-  final mixer and the shared output matrix make the logits of `p + 1`
-  (llama.cpp `src/models/qwen4exp.cpp`, `graph_mtp`). Every position the
-  trunk commits is given to the block that way (catch-up), so its caches
-  hold the sequence; a draft chain then starts from the trunk's last
-  residual and feeds each link its own output residual and its own most
-  likely token. The chain's rows are scratch — catch-up writes them again
-  — and its open indexer block is put back. The trunk verifies the last
-  token and the drafts as one pass with every row's logits, the sequence
-  chooses at each row as it would at a step, and a window not kept whole
-  is undone from a device copy of the carried state and its kept rows run
-  again ([CLI.md](CLI.md#qwen4exp-1)). The residual the block reads next
-  and its open indexer block are part of a checkpoint. `gq_differential`
-  holds the input kernel to `llmcuda_kernels::qwen4::mtp_input`; the CPU
-  reference has no MTP block, so the block as a whole has no differential,
-  only `qwen4_reference`'s check that a window's rows are the steps' and
-  that a chain leaves a sequence as it found it. **Not run**: none of
-  those device tests, and no request, has been on a device.
 - **Not implemented**, and refused at preflight or admission rather than
   approximated: the shared prefix tree's snapshots (nothing is published to
   it, and no snapshot arena is pinned), speculative decoding by anything but

@@ -148,7 +148,7 @@ impl Qwen4Pass {
             Some(e) => Some(f(e.shape.history() * model.streams.wide())?),
             None => None,
         };
-        Ok(Qwen4State {
+        let mut state = Qwen4State {
             gdn,
             kv,
             kv_q8: model.kv_q8(),
@@ -160,10 +160,12 @@ impl Qwen4Pass {
             index,
             images: None,
             mtp: match model.has_mtp() {
-                true => Some(super::mtp::MtpState::new(stream, model)?),
+                true => Some(crate::qwen4::mtp::MtpState::new(stream, model)?),
                 false => None,
             },
-        })
+        };
+        state.make_held(stream)?;
+        Ok(state)
     }
 
     /// The logits of the last position of the last pass.

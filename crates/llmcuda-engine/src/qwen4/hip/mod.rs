@@ -358,7 +358,7 @@ pub struct Qwen4State {
     images: Option<images::Images>,
     /// With the MTP block loaded: what a sequence keeps for it besides the
     /// last of `kv` and `index`, which are its caches.
-    mtp: Option<mtp::MtpState>,
+    pub(super) mtp: Option<crate::qwen4::mtp::MtpState>,
 }
 
 impl Qwen4State {

@@ -812,7 +812,7 @@ pub struct Qwen4State {
     images: Option<images::Images>,
     /// What the MTP block keeps for the sequence besides its caches, which
     /// are the last of `kv` and `index`; `None` without the block.
-    mtp: Option<mtp::MtpState>,
+    pub(super) mtp: Option<super::mtp::MtpState>,
 }
 
 impl Qwen4State {
@@ -1323,13 +1323,11 @@ impl Qwen4Pass {
             index,
             images: None,
             mtp: match model.has_mtp() {
-                true => Some(mtp::MtpState::new(stream, model)?),
+                true => Some(super::mtp::MtpState::new(stream, model)?),
                 false => None,
             },
         };
-        if model.has_mtp() {
-            state.make_held(stream)?;
-        }
+        state.make_held(stream)?;
         Ok(state)
     }
 
@@ -2205,7 +2203,7 @@ impl Qwen4Pass {
                     images.first_block,
                     images.blocks,
                     1,
-                    images::SECTIONS,
+                    super::images::SECTIONS,
                 )
                 .map_err(err)?;
         }
@@ -2255,7 +2253,7 @@ impl Qwen4Pass {
                     0,
                     t,
                     ix.heads,
-                    images::SECTIONS,
+                    super::images::SECTIONS,
                 )
                 .map_err(err)?;
         }

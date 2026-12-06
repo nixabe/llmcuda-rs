@@ -20,14 +20,10 @@ use cudarc::driver::{CudaSlice, CudaStream};
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::gq::{Mrope, Span};
-use llmcuda_kernels::mrope::QWEN3_6_SECTIONS;
 
 use super::{MAX_GROUP, Qwen4Error, Qwen4Model, Qwen4State, err};
 use crate::image::{ImagePlacement, fill_mrope_triples};
-
-/// The model's rotary sections: Qwen3.6's, which the file repeats
-/// (`rope.dimension_sections`).
-const SECTIONS: [u32; 3] = QWEN3_6_SECTIONS;
+use crate::qwen4::images::SECTIONS;
 
 /// One sequence's images.
 pub(super) struct Images {
@@ -56,32 +52,9 @@ impl Qwen4State {
         rows: CudaSlice<f32>,
         widest: usize,
     ) -> Result<(), Qwen4Error> {
-        let pairs = SECTIONS.iter().sum::<u32>() as usize;
-        let (attention, indexer) = (
-            model.config.attention.rope_dim as usize,
-            model.indexer.rope_dim,
-        );
-        if attention != 2 * pairs || indexer != 2 * pairs {
-            return Err(err(format!(
-                "images need {pairs} rotary pairs: the attention rotates {attention} dimensions \
-                 and the indexer {indexer}"
-            )));
-        }
-        let tokens: usize = placements.iter().map(ImagePlacement::tokens).sum();
-        if rows.len() != tokens * model.streams.hidden {
-            return Err(err(format!(
-                "{} floats of image rows for {tokens} image positions of {}",
-                rows.len(),
-                model.streams.hidden
-            )));
-        }
-        if placements.is_empty() {
+        if !self.accept_images(model, &placements, rows.len())? {
             self.images = None;
             return Ok(());
-        }
-        // The MTP block is not given a sequence with images.
-        if let Some(mtp) = self.mtp.as_mut() {
-            mtp.retire();
         }
         let stride = 3 * (widest + widest / model.indexer.block + 1);
         self.images = Some(Images {

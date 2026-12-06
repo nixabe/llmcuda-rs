@@ -16,10 +16,14 @@
 //!
 //! What does not depend on the forward is here, written against that API:
 //! the serving runtime (`serve.rs`), a sequence's host checkpoint
-//! ([`Qwen4Checkpoint`]), and the vision tower (`tower.rs`). The forwards
-//! give these the few fields they read `pub(super)`.
+//! ([`Qwen4Checkpoint`]), its MTP state and the draft window's copy of it
+//! (`mtp.rs`), the checks its images pass (`images.rs`), and the vision
+//! tower (`tower.rs`). The forwards give these
+//! the few fields they read `pub(super)`.
 
 mod checkpoint;
+mod images;
+mod mtp;
 pub(crate) mod serve;
 mod tower;
 

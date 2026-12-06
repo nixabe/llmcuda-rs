@@ -402,6 +402,10 @@ name = "qwen4_long"
 required-features = ["cuda"]
 
 [[test]]
+name = "qwen4_mtp"
+required-features = ["cuda"]
+
+[[test]]
 name = "qwen4_reference"
 required-features = ["cuda"]
 

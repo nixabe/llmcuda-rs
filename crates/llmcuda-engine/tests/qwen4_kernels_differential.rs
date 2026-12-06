@@ -1283,3 +1283,52 @@ fn the_indexer_rotates_an_image_pass_to_its_positions() {
     println!("text row: {differing} of {width} elements differ in any bit");
     assert_eq!(differing, 0);
 }
+
+/// The MTP block's input, `q4s_mtp_input`, against
+/// `llmcuda_kernels::qwen4::mtp_input` at the model's widths: each position's
+/// embedding normalized over `hidden`, each stream of its residual
+/// normalized over all four streams at once. The values pass through zero,
+/// and the two norms differ from the reference only by a reduction's order.
+#[test]
+fn the_mtp_input_matches_the_reference() {
+    use llmcuda_cuda::kernels::qwen4_step::Qwen4SelectKernels;
+
+    let Some(ctx) = setup() else { return };
+    let stream = ctx.default_stream();
+    let select = Qwen4SelectKernels::new(&ctx).expect("selection kernels compile");
+    let (n, s, positions) = (G.hidden, G.streams, 3usize);
+    let wide = n * s;
+    let mut rng = Xorshift64Star::new(0x07F1_A9E7);
+    let e = rng.vec_f32(positions * n, -1.0, 1.0);
+    // Streams of different scales, so that the whole-residual norm is not
+    // each stream's own.
+    let h: Vec<f32> = (0..positions * wide)
+        .map(|i| rng.vec_f32(1, -1.0, 1.0)[0] * (1 + (i / n) % s) as f32)
+        .collect();
+    let enorm = rng.vec_f32(n, 0.5, 1.5);
+    let hnorm = rng.vec_f32(wide, 0.5, 1.5);
+    let want: Vec<f32> = (0..positions)
+        .flat_map(|p| {
+            llmcuda_kernels::qwen4::mtp_input(
+                &e[p * n..][..n],
+                &h[p * wide..][..wide],
+                &enorm,
+                &hnorm,
+                EPS,
+            )
+        })
+        .collect();
+
+    let d_e = Cuda::upload(&stream, &e).unwrap();
+    let d_h = Cuda::upload(&stream, &h).unwrap();
+    let d_enorm = Cuda::upload(&stream, &enorm).unwrap();
+    let d_hnorm = Cuda::upload(&stream, &hnorm).unwrap();
+    let mut d_out = Cuda::alloc_zeros::<f32>(&stream, positions * 2 * wide).unwrap();
+    select
+        .mtp_input(
+            &stream, &d_e, &d_h, &d_enorm, &d_hnorm, &mut d_out, positions, n, s, EPS,
+        )
+        .unwrap();
+    let got = Cuda::download(&stream, &d_out).unwrap();
+    report("mtp input", &got, &want, &THROUGH_ZERO);
+}

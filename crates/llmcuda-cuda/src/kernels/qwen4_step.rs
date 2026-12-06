@@ -432,6 +432,53 @@ __global__ void q4s_mrope_rotate(
     }
 }
 
+// The MTP block's input before its projection, one (position, stream) row
+// a block: the position's token embedding RMS-normalized with `enorm` over
+// `hidden`, then the stream's `hidden` of the position's trunk residual `h`,
+// RMS-normalized with `hnorm` over the whole of its `streams * hidden`
+// (llama.cpp qwen4exp.cpp `graph_mtp`: `e_norm` repeated a stream,
+// concatenated with `h_norm`). `out` is `[positions][streams][2 * hidden]`.
+// grid: `positions * streams`. block: a whole number of warps, at most 1,024.
+__global__ void q4s_mtp_input(const float* __restrict__ e, const float* __restrict__ h,
+                              const float* __restrict__ enorm, const float* __restrict__ hnorm,
+                              float* __restrict__ out, int hidden, int streams, float eps) {
+    __shared__ float red[2][32];
+    const int row = blockIdx.x, tid = threadIdx.x;
+    const int t = row / streams, s = row % streams;
+    const long long wide = (long long)hidden * streams;
+    const float* er = e + (long long)t * hidden;
+    const float* hr = h + (long long)t * wide;
+    float pe = 0.0f, ph = 0.0f;
+    for (int j = tid; j < hidden; j += blockDim.x) pe = fmaf(er[j], er[j], pe);
+    for (long long j = tid; j < wide; j += blockDim.x) ph = fmaf(hr[j], hr[j], ph);
+    for (int off = 16; off > 0; off >>= 1) {
+        pe += __shfl_xor_sync(0xffffffff, pe, off);
+        ph += __shfl_xor_sync(0xffffffff, ph, off);
+    }
+    const int warp = tid / 32, lane = tid % 32, warps = blockDim.x / 32;
+    if (lane == 0) { red[0][warp] = pe; red[1][warp] = ph; }
+    __syncthreads();
+    if (warp == 0) {
+        pe = lane < warps ? red[0][lane] : 0.0f;
+        ph = lane < warps ? red[1][lane] : 0.0f;
+        for (int off = 16; off > 0; off >>= 1) {
+            pe += __shfl_xor_sync(0xffffffff, pe, off);
+            ph += __shfl_xor_sync(0xffffffff, ph, off);
+        }
+        if (lane == 0) { red[0][0] = pe; red[1][0] = ph; }
+    }
+    __syncthreads();
+    const float inv_e = 1.0f / sqrtf(red[0][0] / (float)hidden + eps);
+    const float inv_h = 1.0f / sqrtf(red[1][0] / (float)wide + eps);
+    float* o = out + (long long)row * 2 * hidden;
+    const float* hs = hr + (long long)s * hidden;
+    const float* gain = hnorm + (long long)s * hidden;
+    for (int j = tid; j < hidden; j += blockDim.x) {
+        o[j] = er[j] * inv_e * enorm[j];
+        o[hidden + j] = hs[j] * inv_h * gain[j];
+    }
+}
+
 }  // extern "C"
 
 // `q4_index_select`'s scores: block `b` of row `r` scores
@@ -644,6 +691,7 @@ pub struct Qwen4SelectKernels {
     pick: CudaFunction,
     query: CudaFunction,
     mrope: CudaFunction,
+    mtp_input: CudaFunction,
 }
 
 /// Query rows a block of the wide scoring kernel carries. Mirrors
@@ -670,6 +718,7 @@ impl Qwen4SelectKernels {
             pick: Cuda::kernel(&module, "q4s_index_pick")?,
             query: Cuda::kernel(&module, "q4s_index_query")?,
             mrope: Cuda::kernel(&module, "q4s_mrope_rotate")?,
+            mtp_input: Cuda::kernel(&module, "q4s_mtp_input")?,
         })
     }
 
@@ -858,6 +907,59 @@ impl Qwen4SelectKernels {
             .arg(&s2);
         // SAFETY: one block a row and vector, inside `x` by the check above,
         // each reading its row's triple, inside `triples`.
+        unsafe { builder.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// The MTP block's input before its projection, `positions` rows:
+    /// `llmcuda_kernels::qwen4::mtp_input` for each. `e` is the rows' token
+    /// embeddings, `[positions][hidden]`; `h` the trunk's residual each
+    /// reads, `[positions][streams][hidden]`; `enorm` `[hidden]` and
+    /// `hnorm` `[streams][hidden]` the gains. Writes
+    /// `[positions][streams][2 * hidden]` into `out`. Compiled with the
+    /// selection kernels because every pass has those.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mtp_input(
+        &self,
+        stream: &Arc<CudaStream>,
+        e: &CudaSlice<f32>,
+        h: &CudaSlice<f32>,
+        enorm: &CudaSlice<f32>,
+        hnorm: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        positions: usize,
+        hidden: usize,
+        streams: usize,
+        eps: f32,
+    ) -> Result<(), Qwen4Error> {
+        let wide = hidden * streams;
+        need("mtp embeddings", positions * hidden, e.len())?;
+        need("mtp residual", positions * wide, h.len())?;
+        need("mtp enorm", hidden, enorm.len())?;
+        need("mtp hnorm", wide, hnorm.len())?;
+        need("mtp input", positions * 2 * wide, out.len())?;
+        if positions == 0 || hidden == 0 || streams == 0 {
+            return Ok(());
+        }
+        let (n, s) = (hidden as i32, streams as i32);
+        let cfg = LaunchDims {
+            grid_dim: ((positions * streams) as u32, 1, 1),
+            block_dim: (hidden.next_multiple_of(32).min(1024) as u32, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut builder = Cuda::launch(stream, &self.mtp_input);
+        builder
+            .arg(e)
+            .arg(h)
+            .arg(enorm)
+            .arg(hnorm)
+            .arg(out)
+            .arg(&n)
+            .arg(&s)
+            .arg(&eps);
+        // SAFETY: one block a (position, stream) row of `out`, reading its
+        // position's row of `e` and of `h` and the gains, every extent
+        // checked above; the block is whole warps, as the reduction needs.
         unsafe { builder.launch(cfg) }?;
         Ok(())
     }

@@ -46,6 +46,7 @@
 
 mod checkpoint;
 mod images;
+mod mtp;
 pub(crate) mod serve;
 mod tower;
 
@@ -337,63 +338,30 @@ pub struct Qwen4Model {
     indexer: Indexer,
     moe: Vec<MoeLayerWeights>,
     engram: Option<EngramWeights>,
+    /// The MTP block's own weights, when it was loaded to draft with; its
+    /// layer's are the last of `mixers`, `attention`, `indexers` and `moe`.
+    mtp: Option<mtp::MtpWeights>,
 }
 
-fn no_mtp() -> Qwen4Error {
-    err("this build's qwen4exp forward has no MTP block")
-}
-
-/// The HIP forward's drafting entry points, which the shared serving
-/// runtime names: each refuses here, and none is reached, a sequence of
-/// this forward never being live for drafting.
-impl Qwen4Pass {
-    pub fn row_logits(&self) -> Option<&CudaSlice<f32>> {
-        None
+/// The table and the host experts are the HIP build's forward's.
+fn refuse_hip_only(
+    table: Option<&Arc<GgufFile>>,
+    host_expert_layers: usize,
+) -> Result<(), Qwen4Error> {
+    if table.is_some() {
+        return Err(err(
+            "this build reads the n-gram table from the model file only",
+        ));
     }
-
-    pub fn run_rows(
-        &mut self,
-        _stream: &Arc<CudaStream>,
-        _model: &Qwen4Model,
-        _state: &mut Qwen4State,
-        _tokens: &[u32],
-    ) -> Result<(), Qwen4Error> {
-        Err(no_mtp())
+    if host_expert_layers > 0 {
+        return Err(err("this build holds every routed expert on the device"));
     }
-
-    pub fn catch_up(
-        &mut self,
-        _stream: &Arc<CudaStream>,
-        _model: &Qwen4Model,
-        _state: &mut Qwen4State,
-        _tokens: &[u32],
-    ) -> Result<(), Qwen4Error> {
-        Err(no_mtp())
-    }
-
-    pub fn draft(
-        &mut self,
-        _stream: &Arc<CudaStream>,
-        _model: &Qwen4Model,
-        _state: &mut Qwen4State,
-        _token: u32,
-        _step: usize,
-    ) -> Result<(), Qwen4Error> {
-        Err(no_mtp())
-    }
-
-    pub fn end_draft(
-        &mut self,
-        _stream: &Arc<CudaStream>,
-        _state: &mut Qwen4State,
-    ) -> Result<(), Qwen4Error> {
-        Err(no_mtp())
-    }
+    Ok(())
 }
 
 impl Qwen4Model {
-    /// [`Self::load_with_table`] for a server. The MTP block is the HIP
-    /// build's forward's: asked for here, it is refused.
+    /// [`Self::load_with_table`] for a server: with `mtp`, the MTP block is
+    /// loaded too, to draft with ([`Qwen4Pass::draft`]).
     pub fn load_serving(
         ctx: &Arc<CudaContext>,
         stream: &Arc<CudaStream>,
@@ -403,20 +371,12 @@ impl Qwen4Model {
         host_expert_layers: usize,
         mtp: bool,
     ) -> Result<Self, Qwen4Error> {
-        if mtp {
-            return Err(err("this build's qwen4exp forward has no MTP block"));
+        refuse_hip_only(table, host_expert_layers)?;
+        let mut config = ModelConfig::from_gguf(file).map_err(err)?;
+        if let Some(q4) = config.qwen4.as_mut() {
+            q4.mtp_block = mtp;
         }
-        Self::load_with_table(ctx, stream, file, placement, table, host_expert_layers)
-    }
-
-    /// The MTP block is the HIP build's forward's: never loaded here.
-    pub fn has_mtp(&self) -> bool {
-        false
-    }
-
-    /// A checkpoint's share of the MTP block: none here.
-    pub(crate) fn mtp_carried_floats(&self) -> usize {
-        0
+        Self::load_with(ctx, stream, file, config, placement)
     }
 
     /// Whether this build's forward takes a sequence's images: it does
@@ -450,14 +410,7 @@ impl Qwen4Model {
         table: Option<&Arc<GgufFile>>,
         host_expert_layers: usize,
     ) -> Result<Self, Qwen4Error> {
-        if table.is_some() {
-            return Err(err(
-                "this build reads the n-gram table from the model file only",
-            ));
-        }
-        if host_expert_layers > 0 {
-            return Err(err("this build holds every routed expert on the device"));
-        }
+        refuse_hip_only(table, host_expert_layers)?;
         Self::load(ctx, stream, file, placement)
     }
 
@@ -489,7 +442,20 @@ impl Qwen4Model {
         let q4 = config
             .qwen4
             .ok_or_else(|| err(format!("`{}` is not qwen4exp", config.architecture)))?;
-        let schema = WeightSchema::new(&config);
+        // The MTP block is loaded only when it is to draft: its weights and
+        // its own caches are nothing the trunk reads.
+        let with_mtp = q4.mtp_block;
+        if with_mtp && config.mtp_layers() != 1 {
+            return Err(err(format!(
+                "the file has {} MTP blocks, and drafting needs its one",
+                config.mtp_layers()
+            )));
+        }
+        let schema = if with_mtp {
+            WeightSchema::with_mtp(&config)
+        } else {
+            WeightSchema::new(&config)
+        };
         let directory = schema
             .resolve(file)
             .map_err(|e| err(format!("{} tensors do not match the schema", e.len())))?;
@@ -578,7 +544,8 @@ impl Qwen4Model {
             theta: rope_theta,
             eps,
         };
-        for layer in 0..config.num_layers {
+        // The MTP block's own layer follows the trunk's: an attention layer.
+        for layer in 0..config.num_layers + u32::from(with_mtp) {
             let l = Some(layer);
             let mixer = |norm, down_inject, up| -> Result<MixerWeights, Qwen4Error> {
                 // `down_inject` is the bottleneck rows followed by one row a
@@ -615,7 +582,12 @@ impl Qwen4Model {
                 mixer(Role::HcAttnNorm, Role::HcAttnDownInject, Role::HcAttnUp)?,
                 mixer(Role::HcFfnNorm, Role::HcFfnDownInject, Role::HcFfnUp)?,
             ]);
-            match config.layer_kind(layer) {
+            let kind = if layer < config.num_layers {
+                config.layer_kind(layer)
+            } else {
+                LayerKind::GatedAttention
+            };
+            match kind {
                 LayerKind::GatedDeltaNet => {
                     let mut w =
                         GdnLayerWeights::upload(stream, file, &directory, layer).map_err(err)?;
@@ -722,6 +694,29 @@ impl Qwen4Model {
             }
         };
 
+        let mtp = if with_mtp {
+            let l = Some(config.num_layers);
+            let (bytes, ty) = loader.raw(Role::MtpHcHeadDown, l)?;
+            let (up, up_split) = up_of(Role::MtpHcHeadUp, l)?;
+            let eh_proj = loader.proj(Role::MtpEhProj, l)?;
+            // The projection reads it through the GEMV's view.
+            eh_proj.view()?;
+            Some(mtp::MtpWeights {
+                eh_proj,
+                enorm: loader.floats(Role::MtpENorm, l)?,
+                hnorm: loader.floats(Role::MtpHNorm, l)?,
+                head: MixerWeights {
+                    norm: loader.floats(Role::MtpHcHeadNorm, l)?,
+                    down: Matrix::load(&repacker, stream, bytes, ty, streams.rank * wide)?,
+                    inject: None,
+                    up,
+                    up_split,
+                },
+            })
+        } else {
+            None
+        };
+
         Ok(Self {
             config,
             eps,
@@ -740,6 +735,7 @@ impl Qwen4Model {
             indexer,
             moe,
             engram,
+            mtp,
         })
     }
 
@@ -845,6 +841,9 @@ pub struct Qwen4State {
     /// The sequence's images and the rotary positions they give its rows;
     /// `None` for text.
     images: Option<images::Images>,
+    /// What the MTP block keeps for the sequence besides its caches, which
+    /// are the last of `kv` and `index`; `None` without the block.
+    mtp: Option<mtp::MtpState>,
 }
 
 impl Qwen4State {
@@ -858,25 +857,11 @@ impl Qwen4State {
         self.max_seq
     }
 
-    /// No sequence here is drafted for: the MTP block is the HIP build's.
-    pub fn mtp_live(&self) -> bool {
-        false
-    }
-
-    /// Nothing to hold without the MTP block.
-    pub fn hold(&mut self, _stream: &Arc<CudaStream>) -> Result<(), Qwen4Error> {
-        Err(no_mtp())
-    }
-
-    /// Nothing was held.
-    pub fn take_back(&mut self, _stream: &Arc<CudaStream>) -> Result<(), Qwen4Error> {
-        Err(no_mtp())
-    }
-
     /// Every buffer this state overwrites as it advances, in the order a
     /// checkpoint holds them (`checkpoint.rs`): each Gated DeltaNet layer's
-    /// recurrent state and convolution inputs, each indexer's open block,
-    /// the n-gram convolution's history.
+    /// recurrent state and convolution inputs, each indexer's open block
+    /// (the MTP block's last), the n-gram convolution's history, and the
+    /// trunk residual the MTP block reads next.
     fn each_carried(
         &self,
         f: &mut dyn FnMut(&CudaSlice<f32>) -> Result<(), Qwen4Error>,
@@ -888,7 +873,10 @@ impl Qwen4State {
         for (_, open) in &self.index {
             f(open)?;
         }
-        self.engram_history.as_ref().map_or(Ok(()), f)
+        if let Some(history) = &self.engram_history {
+            f(history)?;
+        }
+        self.mtp.as_ref().map_or(Ok(()), |m| f(&m.pending))
     }
 
     /// As [`Self::each_carried`], to write them.
@@ -903,7 +891,10 @@ impl Qwen4State {
         for (_, open) in &mut self.index {
             f(open)?;
         }
-        self.engram_history.as_mut().map_or(Ok(()), f)
+        if let Some(history) = &mut self.engram_history {
+            f(history)?;
+        }
+        self.mtp.as_mut().map_or(Ok(()), |m| f(&mut m.pending))
     }
 }
 
@@ -1003,6 +994,12 @@ pub struct Qwen4Pass {
     engram_gated: CudaSlice<f32>,
     engram_normalized: CudaSlice<f32>,
     engram_conv: CudaSlice<f32>,
+
+    /// The MTP block's rows before its projection,
+    /// `[tokens][streams][2 * hidden]`, and the trunk residual each reads,
+    /// `[tokens][wide]`. One float each without the block.
+    mtp_cols: CudaSlice<f32>,
+    mtp_h: CudaSlice<f32>,
 }
 
 impl Qwen4Pass {
@@ -1057,6 +1054,22 @@ impl Qwen4Pass {
                 .map_err(err)?,
             );
             slot += 1;
+        }
+        // The MTP block's layer, whose weights follow the trunk's.
+        if model.has_mtp() {
+            attention.push(
+                GatedAttentionBlock::from_shared(
+                    Arc::clone(&attn_kernels),
+                    stream,
+                    Arc::clone(&model.attention[slot]),
+                    config,
+                    config.num_layers,
+                    tokens,
+                    model.eps,
+                    model.rope_theta,
+                )
+                .map_err(err)?,
+            );
         }
         let moe_geometry = MoeBlock::geometry_for(config, moe_block_size(tokens), tokens)
             .expect("checked at load");
@@ -1172,6 +1185,12 @@ impl Qwen4Pass {
             engram_gated: zeros(engram_wide.max(1))?,
             engram_normalized: zeros(engram_wide.max(1))?,
             engram_conv: zeros(engram_wide.max(1))?,
+            mtp_cols: zeros(if model.has_mtp() {
+                tokens * 2 * wide
+            } else {
+                1
+            })?,
+            mtp_h: zeros(if model.has_mtp() { tokens * wide } else { 1 })?,
         })
     }
 
@@ -1301,6 +1320,15 @@ impl Qwen4Pass {
                 }
             }
         }
+        // The MTP block is one more attention layer, after the trunk's.
+        if model.has_mtp() {
+            kv.push(KvCache::new(stream, config, max_seq).map_err(err)?);
+            index.push((
+                Cuda::alloc_zeros::<f32>(stream, (max_seq / ix.block).max(1) * ix.dim)
+                    .map_err(err)?,
+                Cuda::alloc_zeros::<f32>(stream, ix.dim).map_err(err)?,
+            ));
+        }
         let d_position = Cuda::alloc_zeros::<i32>(stream, 2).map_err(err)?;
         // SAFETY: both views are inside the two-element buffer just
         // allocated and live exactly as long as the state that owns it.
@@ -1313,7 +1341,7 @@ impl Qwen4Pass {
             ),
             None => None,
         };
-        Ok(Qwen4State {
+        let mut state = Qwen4State {
             gdn,
             kv,
             d_position,
@@ -1325,7 +1353,15 @@ impl Qwen4Pass {
             recent: Vec::new(),
             index,
             images: None,
-        })
+            mtp: match model.has_mtp() {
+                true => Some(mtp::MtpState::new(stream, model)?),
+                false => None,
+            },
+        };
+        if model.has_mtp() {
+            state.make_held(stream)?;
+        }
+        Ok(state)
     }
 
     /// The logits of the last position of the last pass.
@@ -1349,7 +1385,7 @@ impl Qwen4Pass {
         state: &mut Qwen4State,
         tokens: &[u32],
     ) -> Result<(), Qwen4Error> {
-        self.run_inner(stream, model, state, tokens, &mut |_, _, _| {}, true)
+        self.run_inner(stream, model, state, tokens, &mut |_, _, _| {}, true, true)
     }
 
     /// `tokens` — a whole number of [`Self::tokens`] — as that many
@@ -1403,9 +1439,13 @@ impl Qwen4Pass {
         tokens: &[u32],
         on: Waypoint<'_>,
     ) -> Result<(), Qwen4Error> {
-        self.run_inner(stream, model, state, tokens, on, false)
+        self.run_inner(stream, model, state, tokens, on, false, true)
     }
 
+    /// `kept` says the tokens are the sequence's for good: the MTP block is
+    /// then given them too, and the last row's logits are left in
+    /// [`Self::logits`]. Without it every row's logits are left in
+    /// [`Self::row_logits`] instead ([`Self::run_rows`]).
     #[allow(clippy::too_many_arguments)]
     fn run_inner(
         &mut self,
@@ -1415,6 +1455,7 @@ impl Qwen4Pass {
         tokens: &[u32],
         on: Waypoint<'_>,
         fused: bool,
+        kept: bool,
     ) -> Result<(), Qwen4Error> {
         let t = tokens.len();
         if !self.takes(t) {
@@ -1509,119 +1550,60 @@ impl Qwen4Pass {
                     gdn_slot += 1;
                 }
                 LayerKind::GatedAttention => {
-                    let sparse = self.index(stream, model, state, attn_slot, l, on)?;
-                    if sparse {
-                        self.attention[attn_slot]
-                            .forward_sparse(
-                                stream,
-                                &mut self.attn_scratch,
-                                &mixed,
-                                &mut state.kv[attn_slot],
-                                state.position,
-                                &state.slot_view,
-                                match &state.images {
-                                    Some(images) => RopeSource::PerToken(&images.d_rows),
-                                    None => RopeSource::Scalar(&state.rope_view),
-                                },
-                                &mut discard,
-                                SparseRead {
-                                    kernels: &self.q4,
-                                    indexer: model.indexer,
-                                    blocks: &self.index_blocks,
-                                    last_row: &self.index_last,
-                                    keys: &mut self.gathered.k,
-                                    values: &mut self.gathered.v,
-                                    masked: match &self.masked {
-                                        Some(kernels) => Some(MaskedRead {
-                                            kernels,
-                                            mask: &mut self.index_mask,
-                                            words: self.mask_words,
-                                            skip: self.skip_unread,
-                                        }),
-                                        None => None,
-                                    },
-                                },
-                            )
-                            .map_err(err)?;
-                    } else {
-                        self.attention[attn_slot]
-                            .forward(
-                                stream,
-                                &mut self.attn_scratch,
-                                &mixed,
-                                &mut state.kv[attn_slot],
-                                state.position,
-                                &state.slot_view,
-                                match &state.images {
-                                    Some(images) => RopeSource::PerToken(&images.d_rows),
-                                    None => RopeSource::Scalar(&state.rope_view),
-                                },
-                                &mut discard,
-                            )
-                            .map_err(err)?;
-                    }
-                    let out = self.attn_scratch.projected();
-                    on("attn_output", l, out);
-                    self.q4
-                        .combine(stream, unit, &mut self.residual, out, &self.inject, t)
-                        .map_err(err)?;
+                    self.attention_layer(
+                        stream,
+                        model,
+                        state,
+                        attn_slot,
+                        l,
+                        &mixed,
+                        &mut discard,
+                        on,
+                    )?;
                     attn_slot += 1;
                 }
             }
             on("hc_combine", l, &self.residual);
 
             // 2. the feed-forward.
-            self.mix(stream, model, &model.mixers[l][1], l, on, fused)?;
-            self.moe
-                .forward(
-                    stream,
-                    &model.moe[l],
-                    &self.mixed,
-                    t,
-                    &mut self.ffn_out,
-                    &mut self.discard,
-                )
-                .map_err(err)?;
-            on("ffn_out", l, &self.ffn_out);
-            self.q4
-                .combine(
-                    stream,
-                    unit,
-                    &mut self.residual,
-                    &self.ffn_out,
-                    &self.inject,
-                    t,
-                )
-                .map_err(err)?;
-            on("hc_combine", l, &self.residual);
-            on("l_last", l, &self.residual);
+            self.feed_forward(stream, model, l, on, fused)?;
         }
 
         // --- the head -----------------------------------------------------
         self.mix(stream, model, &model.head_mixer, NO_LAYER, on, fused)?;
         Cuda::copy(stream, &self.mixed, 0, &mut self.final_hidden, 0, t * n).map_err(err)?;
         on("result_norm", NO_LAYER, &self.final_hidden);
-        Cuda::copy(
-            stream,
-            &self.mixed,
-            (t - 1) * n,
-            &mut self.last_hidden,
-            0,
-            n,
-        )
-        .map_err(err)?;
-        self.lm_head
-            .forward(
+        let head = HeadTensor {
+            bytes: &model.lm_head,
+            format: model.lm_head_format,
+        };
+        if kept {
+            Cuda::copy(
                 stream,
-                HeadTensor {
-                    bytes: &model.lm_head,
-                    format: model.lm_head_format,
-                },
-                &self.last_hidden,
-                1,
-                &mut self.logits,
+                &self.mixed,
+                (t - 1) * n,
+                &mut self.last_hidden,
+                0,
+                n,
             )
             .map_err(err)?;
+            self.lm_head
+                .forward(stream, head, &self.last_hidden, 1, &mut self.logits)
+                .map_err(err)?;
+        } else {
+            let rows = self
+                .batch
+                .as_mut()
+                .ok_or_else(|| err("a window's head over every row is made by run_rows"))?;
+            rows.lm_head
+                .forward(stream, head, &self.mixed, t, &mut rows.logits)
+                .map_err(err)?;
+        }
+
+        // --- the MTP block, given what the trunk has just kept -------------
+        if kept && state.mtp_live() {
+            self.mtp_catch_up(stream, model, state)?;
+        }
 
         // --- commit -------------------------------------------------------
         state.position += t;
@@ -1631,6 +1613,132 @@ impl Qwen4Pass {
             let drop = state.recent.len().saturating_sub(keep);
             state.recent.drain(..drop);
         }
+        Ok(())
+    }
+
+    /// An attention layer's token mixer, from `mixed` — the run's rows of
+    /// `self.mixed` — into the residual: the indexer, the attention over
+    /// the cache in `slot` dense or sparse, and the combine. `discard` is
+    /// the run's rows of `self.discard`.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_layer(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &Qwen4Model,
+        state: &mut Qwen4State,
+        slot: usize,
+        l: usize,
+        mixed: &CudaSlice<f32>,
+        discard: &mut CudaSlice<f32>,
+        on: Waypoint<'_>,
+    ) -> Result<(), Qwen4Error> {
+        let (t, unit) = (
+            self.rows,
+            Streams {
+                rank: 0,
+                ..model.streams
+            },
+        );
+        let sparse = self.index(stream, model, state, slot, l, on)?;
+        if sparse {
+            self.attention[slot]
+                .forward_sparse(
+                    stream,
+                    &mut self.attn_scratch,
+                    mixed,
+                    &mut state.kv[slot],
+                    state.position,
+                    &state.slot_view,
+                    match &state.images {
+                        Some(images) => RopeSource::PerToken(&images.d_rows),
+                        None => RopeSource::Scalar(&state.rope_view),
+                    },
+                    discard,
+                    SparseRead {
+                        kernels: &self.q4,
+                        indexer: model.indexer,
+                        blocks: &self.index_blocks,
+                        last_row: &self.index_last,
+                        keys: &mut self.gathered.k,
+                        values: &mut self.gathered.v,
+                        masked: match &self.masked {
+                            Some(kernels) => Some(MaskedRead {
+                                kernels,
+                                mask: &mut self.index_mask,
+                                words: self.mask_words,
+                                skip: self.skip_unread,
+                            }),
+                            None => None,
+                        },
+                    },
+                )
+                .map_err(err)?;
+        } else {
+            self.attention[slot]
+                .forward(
+                    stream,
+                    &mut self.attn_scratch,
+                    mixed,
+                    &mut state.kv[slot],
+                    state.position,
+                    &state.slot_view,
+                    match &state.images {
+                        Some(images) => RopeSource::PerToken(&images.d_rows),
+                        None => RopeSource::Scalar(&state.rope_view),
+                    },
+                    discard,
+                )
+                .map_err(err)?;
+        }
+        let out = self.attn_scratch.projected();
+        on("attn_output", l, out);
+        self.q4
+            .combine(stream, unit, &mut self.residual, out, &self.inject, t)
+            .map_err(err)?;
+        Ok(())
+    }
+
+    /// Layer `l`'s feed-forward: its mixer, its routed experts, and the
+    /// combine into the residual.
+    fn feed_forward(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &Qwen4Model,
+        l: usize,
+        on: Waypoint<'_>,
+        fused: bool,
+    ) -> Result<(), Qwen4Error> {
+        let (t, unit) = (
+            self.rows,
+            Streams {
+                rank: 0,
+                ..model.streams
+            },
+        );
+        self.mix(stream, model, &model.mixers[l][1], l, on, fused)?;
+        self.moe
+            .forward(
+                stream,
+                &model.moe[l],
+                &self.mixed,
+                t,
+                &mut self.ffn_out,
+                &mut self.discard,
+            )
+            .map_err(err)?;
+        on("ffn_out", l, &self.ffn_out);
+        self.q4
+            .combine(
+                stream,
+                unit,
+                &mut self.residual,
+                &self.ffn_out,
+                &self.inject,
+                t,
+            )
+            .map_err(err)?;
+        on("hc_combine", l, &self.residual);
+        on("l_last", l, &self.residual);
         Ok(())
     }
 
@@ -1677,6 +1785,11 @@ impl Qwen4Pass {
         if states.iter().any(|s| s.images.is_some()) {
             return Err(err(
                 "a sequence with images steps alone: its rows rotate to their own positions",
+            ));
+        }
+        if states.iter().any(|s| s.mtp_live()) {
+            return Err(err(
+                "a sequence the MTP block drafts for steps alone: the block is given its rows",
             ));
         }
         if let Some(full) = states.iter().find(|s| s.position >= s.max_seq) {

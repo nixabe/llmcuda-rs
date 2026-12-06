@@ -27,7 +27,8 @@
 //! alone: a batched row neither feeds the block nor takes an image
 //! sequence's rotary positions.
 //!
-//! **MTP drafting** is the HIP build's (`qwen4_hip/mtp.rs`). A decode step
+//! **MTP drafting** (`mtp.rs`, and `qwen4_hip/mtp.rs` on the HIP build;
+//! the window is the widest pass that fits, [`window_rows`]). A decode step
 //! of a sequence the block has every row of runs the block as a chain from
 //! the trunk's last residual, a draft a link; then the trunk over the last
 //! token and the drafts as one pass, every row's logits kept; then the
@@ -317,6 +318,16 @@ impl Qwen4Runtime {
             passes[0]
                 .1
                 .reserve_group(&stream, &model, SERVING_GROUP_PASSES)?;
+        }
+        // A draft window's head over every row, made here rather than at a
+        // sequence's first window.
+        if model.has_mtp() {
+            let most = window_rows(&passes, runtime.mtp_drafts + 1);
+            for (rows, pass) in &mut passes {
+                if *rows <= most {
+                    pass.prepare_rows(&stream, &model)?;
+                }
+            }
         }
         let mut batches = Vec::new();
         for rows in 2..=runtime.max_batch.min(MAX_BATCHED_DECODES) {

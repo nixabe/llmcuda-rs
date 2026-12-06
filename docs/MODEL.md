@@ -1221,8 +1221,9 @@ over that, so a step's attention does not grow with the context.
   a batched decode. **Not run**: the kernels' differentials for image
   positions and a request with an image have not been run on a device, on
   either build.
-- **MTP drafting**, on the HIP build only (`qwen4_hip/mtp.rs`, with
-  `--spec-type draft-mtp`). Block 40 is one more attention layer and
+- **MTP drafting**, on both builds (`qwen4/mtp.rs` and
+  `qwen4_hip/mtp.rs`, with `--spec-type draft-mtp`). Block 40 is one more
+  attention layer and
   routed feed-forward with its own caches. A row of it is the token at
   position `p` and the trunk's wide residual at `p - 1` — the residual
   before the final mixer, not a normalized one, which is where this
@@ -1239,17 +1240,25 @@ over that, so a step's attention does not grow with the context.
   chooses at each row as it would at a step, and a window not kept whole
   is undone from a device copy of the carried state and its kept rows run
   again ([CLI.md](CLI.md#qwen4exp-1)). The residual the block reads next
-  and its open indexer block are part of a checkpoint. `gq_differential`
-  holds the input kernel to `llmcuda_kernels::qwen4::mtp_input`; the CPU
-  reference has no MTP block, so the block as a whole has no differential,
-  only `qwen4_reference`'s check that a window's rows are the steps' and
-  that a chain leaves a sequence as it found it. **Not run**: none of
-  those device tests, and no request, has been on a device.
+  and its open indexer block are part of a checkpoint. On CUDA the block's
+  layer runs through the trunk's own attention and feed-forward code, its
+  input projection through the GEMV a row at a time (a catch-up of a
+  2,048-row prefill pass is 8,192 of them), and a window's head over every
+  row is the batched step's, made at load for each pass a window can take.
+  A drafting sequence steps alone, so with `draft-mtp` the CUDA build
+  decodes no sequences together. The input kernel is held to
+  `llmcuda_kernels::qwen4::mtp_input` by `gq_differential` on HIP and
+  `qwen4_kernels_differential.rs` on CUDA; the CPU reference has no MTP
+  block, so the block as a whole has no differential, only the check that
+  a window's rows are the steps' and that a chain leaves a sequence as it
+  found it (`qwen4_reference` on HIP, `qwen4_mtp.rs` on CUDA). **Not run**:
+  none of those device tests, and no request, has been on a device, on
+  either build.
 - **Not implemented**, and refused at preflight or admission rather than
   approximated: the shared prefix tree's snapshots (nothing is published to
   it, and no snapshot arena is pinned), speculative decoding by anything but
-  the MTP block, the MTP block on the CUDA forward, batched
-  decode on the HIP forward, and on the CUDA forward a quantized KV cache,
+  the MTP block, batched decode on the HIP forward or of a sequence that
+  drafts or has images, and on the CUDA forward a quantized KV cache,
   `--engram-table` and `--host-expert-layers`.
 - **Run end to end** through the HTTP server on one RTX 8000
   (`-c 98304 -s 3`), when the model was first supported: a chat turn with

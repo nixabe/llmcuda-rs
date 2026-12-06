@@ -300,20 +300,14 @@ impl Field {
             "decision_max_tokens" if arch != DECISION => Some("decision models only"),
             "cache_ram" if arch == DECISION => Some("a decision model keeps no prefix cache"),
             "no_jinja" if inkling || arch == K2 => Some("this model needs its chat template"),
-            // qwen4exp drafts with its own MTP block, on the HIP build:
-            // the decoder is offered there, and of its settings those the
-            // block's chain reads.
-            "spec_type" | "spec_draft_n_max" | "spec_draft_n_min" | "spec_draft_p_min"
-                if qwen4 && target.hip != Some(false) =>
-            {
+            // qwen4exp drafts with its own MTP block, on either build: the
+            // decoder is offered, and of its settings those the block's
+            // chain reads.
+            "spec_type" | "spec_draft_n_max" | "spec_draft_n_min" | "spec_draft_p_min" if qwen4 => {
                 None
             }
-            _ if qwen4 && (id == "spec_type" || self.spec_types().is_some()) => {
-                Some(if target.hip == Some(false) {
-                    "qwen4exp drafts on the HIP build only"
-                } else {
-                    "qwen4exp drafts with its MTP block only"
-                })
+            _ if qwen4 && self.spec_types().is_some() => {
+                Some("qwen4exp drafts with its MTP block only")
             }
             _ => None,
         }
@@ -509,10 +503,13 @@ mod tests {
         for id in ["spec_dflash", "spec_ngram_n_max", "host_embeddings"] {
             assert!(has(&qwen4, id), "{id} is not qwen4exp's");
         }
-        // Its MTP block drafts on the HIP build, and nothing else does.
+        // Its MTP block drafts on either build, and nothing else does.
         for id in ["spec_type", "spec_draft_n_max", "spec_draft_p_min"] {
             assert!(!has(&qwen4, id), "{id} is qwen4exp's on HIP");
-            assert!(has(&refused(&target("qwen4exp", false)), id));
+            assert!(
+                !has(&refused(&target("qwen4exp", false)), id),
+                "{id} on CUDA"
+            );
         }
         let all = fields();
         let spec = all.iter().find(|f| f.id == "spec_type").expect("a field");

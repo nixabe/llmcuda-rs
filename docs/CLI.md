@@ -433,14 +433,15 @@ See [BENCHMARKS.md](BENCHMARKS.md#speculative-decode-exact-arithmetic-before-acc
 
 #### `qwen4exp`
 
-`qwen4exp` has an MTP block too, and on the HIP build `--spec-type
+`qwen4exp` has an MTP block too, and on either build `--spec-type
 draft-mtp` drafts with it; it is the only decoder that model takes. It
 differs from the above in three ways:
 
 - **The window is a whole pass.** The trunk verifies the last token and the
-  drafts as one prebuilt pass, and those are powers of two wide, so
-  `--spec-draft-n-max` serves as 1, 3 or 7 — a value between is rounded
-  down, and so is a chain `--spec-draft-p-min` cut short.
+  drafts as one prebuilt pass, and those are powers of two wide (up to 32
+  on the CUDA build, whose next is the 2,048-row prefill pass), so
+  `--spec-draft-n-max` serves as 1, 3, 7, 15 or 31 — a value between is
+  rounded down, and so is a chain `--spec-draft-p-min` cut short.
 - **A miss is run again.** The state is copied on the device before the
   window; if the trunk keeps every draft the block is given the window's
   rows, and if not the state goes back and the kept rows are run again.
@@ -450,13 +451,15 @@ differs from the above in three ways:
   are scratch; every committed position is given to the block again with
   the trunk's residual one position back, at prefill and after every step.
   A sequence with images is not given to the block and decodes a token a
-  step.
+  step. A drafting sequence steps alone: on the CUDA build, where sequences
+  otherwise decode together, `draft-mtp` gives that up.
 
 It costs the block's weights (0.46 GiB in `UD-IQ2_S`), one more attention
 layer's caches, and a device copy of a sequence's carried state; the plan
 prints them as `mtp`. On a 16 GiB card that holds a 200K context only with
 experts in host memory, that is room the configuration may not have.
-**Not run**: nothing of it has been on a device yet, so whether a draft is
+**Not run**: nothing of it has been on a device yet, on either build, so
+whether a draft is
 kept often enough to pay for a miss is unknown; a request logs how many of
 its drafts were kept.
 

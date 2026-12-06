@@ -718,9 +718,7 @@ fn main() -> std::process::ExitCode {
     if let Some(q4) = model.qwen4.as_mut() {
         // What its runtime does not do is refused here, by flag, rather
         // than at the first request.
-        let refusal = if matches!(args.spec_type, SpecType::DraftMtp) && cfg!(feature = "qwen") {
-            Some("its MTP block drafts on the HIP build only; use --spec-type none".to_owned())
-        } else if !matches!(args.spec_type, SpecType::None | SpecType::DraftMtp) {
+        let refusal = if !matches!(args.spec_type, SpecType::None | SpecType::DraftMtp) {
             Some(
                 "it drafts with its own MTP block only; use --spec-type draft-mtp or none"
                     .to_owned(),
@@ -1245,7 +1243,10 @@ fn main() -> std::process::ExitCode {
                 .unwrap_or(0);
             let layers = u64::from(model.num_attention_layers()).max(1);
             let cache = vram.kv_pool_bytes / layers + keys / layers;
-            let rows = args.prefill_chunk.min(512) as u64;
+            // The widest pass, each forward's `SERVING_PASS_ROWS`: the
+            // CUDA one's 2,048, the HIP one's 512.
+            let widest = if cfg!(feature = "qwen") { 2048 } else { 512 };
+            let rows = args.prefill_chunk.min(widest) as u64;
             let scratch = rows * 3 * u64::from(model.hidden_size) * u64::from(q4.streams) * 4;
             let held = vram.gdn_state_bytes;
             vram.weights_bytes += block;

@@ -100,6 +100,10 @@ impl Qwen4State {
             piece: Vec::with_capacity(3 * widest),
             widest,
         });
+        // The MTP block is not given a sequence with images.
+        if let Some(mtp) = self.mtp.as_mut() {
+            mtp.retire();
+        }
         Ok(())
     }
 

@@ -300,11 +300,22 @@ impl Qwen4Pass {
         if tokens.len() != self.tokens {
             return Err(err("a window is one pass"));
         }
+        self.prepare_rows(stream, model)?;
+        self.run_inner(stream, model, state, tokens, None, &mut |_, _, _| {}, false)
+    }
+
+    /// Make [`Self::row_logits`], `tokens` rows of logits, if
+    /// [`Self::run_rows`] has not: the runtime calls it at load.
+    pub fn prepare_rows(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &Qwen4Model,
+    ) -> Result<(), Qwen4Error> {
         if self.row_logits.is_none() {
             let len = self.tokens * model.config.vocab_size as usize;
             self.row_logits = Some(Cuda::alloc_zeros::<f32>(stream, len).map_err(err)?);
         }
-        self.run_inner(stream, model, state, tokens, None, &mut |_, _, _| {}, false)
+        Ok(())
     }
 
     /// Give the MTP block the rows of the [`Self::run_rows`] just made

@@ -2097,6 +2097,18 @@ three pairs, **85.1–85.5 → 89.0–89.4** at one over two. `qwen4_forward` on
 the 19-token captures: logits at cosine 1.00000000 of the fp32 reference
 either way, max_abs 1.17e-3 and 8.2e-4 against 1.14e-3 and 8.6e-4.
 
+Three thousand positions on, that rounding is a different draw, not a
+worse one. The first two positions of the 2,994-token capture computed
+five ways — a two-row pass or two of one row, the experts as integers or
+in fp32 — agree to 4e-5 there and leave the last row's logits at cosine
+0.9786, 0.9895, 0.9895, 0.9918 and 0.9941 of llama.cpp's, its top two
+0.17 to 0.92 apart and once exchanged (`qwen4_long.rs`, the ignored
+`what_the_first_two_positions_decide`); the integer two-row pass is the
+0.9786. The same passes from one state agree row for row but where an
+expert tips, and the fp32 reference gate is unmoved. That cut's last row
+is held to 0.97 and to llama.cpp's top two for this reason; the serving
+cut, which opens with a wide pass, stays at 0.98 and the argmax.
+
 They walk a dispatch block's slots one after another, each reading its
 expert whole, so a table sorted into an expert's blocks buys them nothing.
 Their quantizer lays it in pair order instead — pair `p` of the top-k is

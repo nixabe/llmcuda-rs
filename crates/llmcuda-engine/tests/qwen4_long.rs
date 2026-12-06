@@ -160,9 +160,118 @@ fn a_prompt_past_the_budget_matches_llama_cpp() {
             assert!(mean(&cosines[dense..]) >= 0.975);
             assert!(cosines[t - 1] >= 0.95, "{}", cosines[t - 1]);
         }
-        assert_eq!(ours[0], theirs[0], "the argmax differs");
-        assert!(r.cosine_similarity >= 0.98, "{}", r.cosine_similarity);
+        if first_pass == 2048 {
+            assert_eq!(ours[0], theirs[0], "the argmax differs");
+            assert!(r.cosine_similarity >= 0.98, "{}", r.cosine_similarity);
+        } else {
+            // The last row of this cut is not held that tightly, because it
+            // cannot be: `what_the_first_two_positions_decide` computes the
+            // first two positions five ways that agree to 4e-5 there and
+            // ends at 0.9786, 0.9895, 0.9895, 0.9918 and 0.9941, the top two
+            // logits 0.17 to 0.92 apart and once in the other order. What a
+            // defect does to this row is in the assertions above.
+            assert!(
+                theirs[..2].contains(&ours[0]),
+                "the argmax is not one of the two"
+            );
+            assert!(r.cosine_similarity >= 0.97, "{}", r.cosine_similarity);
+        }
     }
+}
+
+/// How much of the last row's distance from llama.cpp is decided by
+/// rounding in the first two positions.
+///
+/// The second cut of `a_prompt_past_the_budget_matches_llama_cpp`, with its
+/// first two positions run five ways — a two-row pass or two one-row passes,
+/// the routed experts contracted as integers or in fp32
+/// (`LLMCUDA_KQ_FP32`), and once with the closing narrow passes in fp32 too
+/// — and everything between the same passes. Prints how far the five are
+/// from each other at those two positions and where each leaves the last
+/// row's logits.
+#[test]
+#[ignore = "diagnostic; prints, asserts nothing"]
+fn what_the_first_two_positions_decide() {
+    let Some(path) = std::env::var_os("LLMCUDA_QWEN4_MODEL").map(PathBuf::from) else {
+        println!("SKIPPED: set LLMCUDA_QWEN4_MODEL to the first shard of a qwen4exp GGUF");
+        return;
+    };
+    let golden_path = std::env::var_os("LLMCUDA_QWEN4_LONG_GOLDEN")
+        .map_or_else(|| PathBuf::from(DEFAULT_GOLDEN), PathBuf::from);
+    if !golden_path.exists() || !driver_available() {
+        println!("SKIPPED: needs a long capture and a CUDA driver");
+        return;
+    }
+    let golden = Golden::load(&golden_path).expect("the capture loads");
+    let tokens: Vec<u32> = golden.tokens().iter().map(|&t| t as u32).collect();
+    let t = tokens.len();
+    let ctx = Cuda::open(0).expect("device 0");
+    let stream = ctx.default_stream();
+    let file = Arc::new(llmcuda_gguf::GgufFile::open(&path).expect("the model parses"));
+    let model =
+        Qwen4Model::load(&ctx, &stream, &file, EngramPlacement::Mapped).expect("the model loads");
+    let n = model.config().hidden_size as usize;
+    let build = |w: usize| {
+        let mut pass = Qwen4Pass::new(&ctx, &stream, &model, w).expect("a pass");
+        pass.reserve(&stream, &model, t).expect("score scratch");
+        (w, pass)
+    };
+    // A pass reads `LLMCUDA_KQ_FP32` when it is built.
+    let mut integer: Vec<(usize, Qwen4Pass)> = [512usize, 256, 128, 32, 16, 2, 1].map(build).into();
+    // SAFETY: this test is run alone (`--test-threads=1`, by name), so no
+    // other thread reads the environment while it changes.
+    unsafe { std::env::set_var("LLMCUDA_KQ_FP32", "1") };
+    let mut fp32: Vec<(usize, Qwen4Pass)> = [32usize, 16, 2, 1].map(build).into();
+    unsafe { std::env::remove_var("LLMCUDA_KQ_FP32") };
+
+    let rest = [512usize, 512, 512, 512, 512, 256, 128, 32, 16];
+    assert_eq!(2 + rest.iter().sum::<usize>(), t, "the capture's length");
+    let mut first: Option<Vec<f32>> = None;
+    for (name, head, fp32_head, fp32_tail) in [
+        ("integer two-row pass", 2usize, false, false),
+        ("fp32 two-row pass", 2, true, false),
+        ("integer one-row passes", 1, false, false),
+        ("fp32 one-row passes", 1, true, false),
+        ("fp32 two-row pass and fp32 closing passes", 2, true, true),
+    ] {
+        let mut state = integer[0].1.new_state(&stream, &model, t).expect("a state");
+        let mut run = |w: usize, in_fp32: bool, at: usize, state: &mut _| -> (Vec<f32>, Vec<f32>) {
+            let set = if in_fp32 { &mut fp32 } else { &mut integer };
+            let pass = &mut set.iter_mut().find(|(pw, _)| *pw == w).expect("built").1;
+            pass.run(&stream, &model, state, &tokens[at..at + w])
+                .expect("the pass runs");
+            (
+                Cuda::download(&stream, pass.final_hidden()).expect("read back")[..w * n].to_vec(),
+                Cuda::download(&stream, pass.logits()).expect("read back"),
+            )
+        };
+        let mut hidden = Vec::new();
+        for at in (0..2).step_by(head) {
+            hidden.extend(run(head, fp32_head, at, &mut state).0);
+        }
+        let (mut at, mut logits) = (2, Vec::new());
+        for &w in &rest {
+            logits = run(w, fp32_tail && w <= 32, at, &mut state).1;
+            at += w;
+        }
+        let apart = first
+            .as_ref()
+            .map_or(0.0, |f| compare(&hidden, f).max_abs_error);
+        let r = compare(&logits, golden.logits());
+        let two = top(&logits, 2);
+        println!(
+            "{name}: its two positions within {apart:.3e} of the first's; last row against \
+             llama.cpp cos {:.6}, top two {two:?} at {:.4} and {:.4}",
+            r.cosine_similarity, logits[two[0]], logits[two[1]]
+        );
+        first.get_or_insert(hidden);
+    }
+    let two = top(golden.logits(), 2);
+    println!(
+        "llama.cpp: top two {two:?} at {:.4} and {:.4}",
+        golden.logits()[two[0]],
+        golden.logits()[two[1]]
+    );
 }
 
 /// The CPU reference over the long prompt, which is what the device is held

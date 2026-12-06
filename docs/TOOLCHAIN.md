@@ -366,8 +366,8 @@ the card once the n-gram table (10.7 GiB of IQ4_NL, all of the second
 shard) is held off it — `--engram mapped` reads a position's sixteen rows
 through the file's mapping, `host` copies the table into RAM. The next
 size up does not leave room for a cache beside the desktop's share of
-16 GiB. The forward is `llmcuda-engine/src/qwen4_hip`, not the CUDA
-`qwen4` module: the file's own block formats are read in place by `gq`,
+16 GiB. The forward is `llmcuda-engine/src/qwen4/hip`, not the CUDA
+one beside it in `qwen4/cuda`: the file's own block formats are read in place by `gq`,
 llama.cpp's `mmvq` / `vecdotq` ported over q8_1 activations for one
 position, and a gfx12 wave-matrix product over the same blocks decoded to
 binary16 for a pass of 16 or more (`gq_mma.h`).

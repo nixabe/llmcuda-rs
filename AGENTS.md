@@ -158,9 +158,10 @@ by default, and `hip`. They are independent — either, both or neither.
   `--workspace`.
 - **What runs on HIP is narrow, and say so exactly.** `inkling2_loop` with
   its DSpark drafter and its vision tower, on one Radeon RX 9070; and
-  `qwen4exp` on the same card, through `llmcuda-engine/src/qwen4_hip`
+  `qwen4exp` on the same card, through `llmcuda-engine/src/qwen4/hip`
   (feature `qwen4-hip`, on in `llmcuda-engine-hip`), a forward of its own
-  over llama.cpp-format weights, not the CUDA `qwen4` module. No other Qwen
+  over llama.cpp-format weights, not the CUDA one beside it in
+  `qwen4/cuda`; the two share `qwen4`'s serving runtime. No other Qwen
   architecture runs there. Status and what was verified are in
   [docs/TOOLCHAIN.md](docs/TOOLCHAIN.md#hip-the-amd-backend). A change that
   helps HIP at CUDA's expense is a regression.

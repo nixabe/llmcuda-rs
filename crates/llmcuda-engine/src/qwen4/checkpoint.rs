@@ -9,9 +9,8 @@
 //! indexer's open block, the n-gram convolution's history and window — and
 //! that is what a checkpoint holds.
 //!
-//! Shared by both backends' `qwen4exp` (`qwen4_hip` includes this file by
-//! path), each of which names its state's carried buffers in one fixed order
-//! (`Qwen4State::each_carried`).
+//! Shared by both forwards, each of which names its state's carried buffers
+//! in one fixed order (`Qwen4State::each_carried`).
 
 use std::sync::Arc;
 
@@ -37,9 +36,8 @@ impl Qwen4Checkpoint {
     /// Room for one position of one of `model`'s sequences.
     pub fn new(model: &Qwen4Model) -> Self {
         let window = model
-            .engram
-            .as_ref()
-            .map_or(0, |e| e.config.ngram as usize - 1);
+            .engram_geometry()
+            .map_or(0, |(e, _)| e.ngram as usize - 1);
         Self {
             position: 0,
             floats: vec![0.0; model.checkpoint_floats()],
@@ -57,7 +55,7 @@ impl Qwen4Model {
     /// Floats one of this model's sequences carries from a position to the
     /// next, besides its caches: a checkpoint's size.
     pub fn checkpoint_floats(&self) -> usize {
-        let c = &self.config;
+        let c = self.config();
         let gd = c.gdn;
         let (d, vh, kh) = (
             gd.head_dim as usize,
@@ -71,11 +69,10 @@ impl Qwen4Model {
             .count();
         let attention_layers = c.num_layers as usize - gdn_layers;
         let history = self
-            .engram
-            .as_ref()
-            .map_or(0, |e| e.shape.history() * self.streams.wide());
+            .engram_geometry()
+            .map_or(0, |(_, shape)| shape.history() * self.streams().wide());
         gdn_layers * per_gdn
-            + attention_layers * self.indexer.dim
+            + attention_layers * self.indexer().dim
             + history
             + self.mtp_carried_floats()
     }
@@ -120,10 +117,11 @@ impl Qwen4State {
         stream: &Arc<CudaStream>,
         to: &Qwen4Checkpoint,
     ) -> Result<(), Qwen4Error> {
-        if to.position > self.max_seq {
+        if to.position > self.max_seq() {
             return Err(err(format!(
                 "a checkpoint at position {} for a sequence of {}",
-                to.position, self.max_seq
+                to.position,
+                self.max_seq()
             )));
         }
         let mut at = 0usize;

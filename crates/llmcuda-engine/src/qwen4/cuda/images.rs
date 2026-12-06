@@ -16,7 +16,7 @@
 //! (`build_rope(pooled_new, new_pool_pos)` there). The indexer's kernels
 //! normalize those without rotating, and `q4s_mrope_rotate` turns them.
 //!
-//! The same design as the HIP forward's (`qwen4_hip/images.rs`). A text
+//! The same design as the HIP forward's (`qwen4/hip/images.rs`). A text
 //! sequence has none of this and runs the launches it always did.
 
 use std::sync::Arc;

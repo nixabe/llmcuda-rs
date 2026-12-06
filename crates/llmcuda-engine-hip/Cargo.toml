@@ -28,7 +28,7 @@ default = ["device", "inkling-vision", "qwen4-hip"]
 device = []
 # inkling2_loop's image input: the vision tower, on the vision kernel set.
 inkling-vision = ["device"]
-# qwen4exp, on this backend's ggml-format products (`src/qwen4_hip`).
+# qwen4exp, on this backend's ggml-format products (`src/qwen4/hip`).
 qwen4-hip = ["device"]
 # Named by the source and never on here: the Qwen-family engine needs
 # kernel sets the HIP backend does not have, and the rest select
@@ -79,7 +79,7 @@ name = "bench_inkling_dg"
 path = "bin/bench_inkling_dg.rs"
 doc = false
 
-# qwen4exp on this backend's own forward (`src/qwen4_hip`): prefill and
+# qwen4exp on this backend's own forward (`src/qwen4/hip`): prefill and
 # decode throughput and device time by stage. This one is this package's,
 # not a build of the engine's `bench_qwen4`, which drives the CUDA forward
 # and takes other arguments. Under `src/bin`, where llmcuda-log's layering

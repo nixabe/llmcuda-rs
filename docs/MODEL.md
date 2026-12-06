@@ -1196,8 +1196,8 @@ over that, so a step's attention does not grow with the context.
   routes it there. Shared by both builds' forwards (`checkpoint.rs`);
   **not run on the CUDA build**, whose carried-state walk has not been on
   a device.
-- **Images**, on both builds (`qwen4/images.rs` and
-  `qwen4_hip/images.rs`). The projector is the Qwen3.6 family's
+- **Images**, on both builds (`qwen4/cuda/images.rs` and
+  `qwen4/hip/images.rs`). The projector is the Qwen3.6 family's
   (`qwen3vl_merger`, 2,048 wide) and runs through the same tower
   (`llmcuda_engine::vision`), at admission. An image position's input is
   the tower's row in place of the token's embedding, before the streams are
@@ -1221,8 +1221,8 @@ over that, so a step's attention does not grow with the context.
   a batched decode. **Not run**: the kernels' differentials for image
   positions and a request with an image have not been run on a device, on
   either build.
-- **MTP drafting**, on both builds (`qwen4/mtp.rs` and
-  `qwen4_hip/mtp.rs`, with `--spec-type draft-mtp`). Block 40 is one more
+- **MTP drafting**, on both builds (`qwen4/cuda/mtp.rs` and
+  `qwen4/hip/mtp.rs`, with `--spec-type draft-mtp`). Block 40 is one more
   attention layer and
   routed feed-forward with its own caches. A row of it is the token at
   position `p` and the trunk's wide residual at `p - 1` — the residual

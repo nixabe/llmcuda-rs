@@ -1,8 +1,8 @@
 //! `qwen4exp` (Qwen4-35B-A3B) on the HIP backend.
 //!
-//! The same model, state and pass as the CUDA module of this name
-//! (`src/qwen4/mod.rs`), with the same API, so that its serving runtime
-//! (`serve.rs`, included from there) runs unchanged on either. What
+//! The same model, state and pass as the CUDA forward beside it
+//! (`qwen4/cuda`), with the same API, so that the serving runtime above
+//! both (`qwen4/serve.rs`) runs unchanged on either. What
 //! differs is what the layers launch. The CUDA module reaches its
 //! projections, attention and experts through the engine's blocks, which
 //! repack a file's weights at load into the few formats their kernels read;
@@ -27,13 +27,6 @@
 //! in the file. All passes share one scratch, sized for the widest; the MTP
 //! block is never loaded.
 
-#[path = "../qwen4/checkpoint.rs"]
-mod checkpoint;
-#[path = "../qwen4/serve.rs"]
-pub(crate) mod serve;
-#[path = "../qwen4/tower.rs"]
-mod tower;
-
 mod attention;
 mod engram;
 mod ffn;
@@ -46,7 +39,6 @@ mod profile;
 mod run;
 mod scratch;
 
-pub use checkpoint::Qwen4Checkpoint;
 pub use profile::Profile;
 
 use std::cell::RefCell;
@@ -64,36 +56,7 @@ use llmcuda_kernels::quant;
 use llmcuda_model::config::{KvCacheType, KvCacheTypes};
 use llmcuda_model::{EngramConfig, ModelConfig};
 
-/// Something went wrong loading or running Qwen4.
-#[derive(Debug)]
-pub struct Qwen4Error(pub String);
-
-impl std::fmt::Display for Qwen4Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for Qwen4Error {}
-
-fn err(e: impl std::fmt::Display) -> Qwen4Error {
-    Qwen4Error(e.to_string())
-}
-
-/// Where the n-gram table's rows are read from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EngramPlacement {
-    /// The whole table in device memory. This backend has no room for it
-    /// beside the rest of the weights on the card it targets, and reads the
-    /// table from host memory instead, as [`Self::Host`].
-    Device,
-    /// The whole table copied into host memory; rows are dequantized on the
-    /// host and uploaded, `heads * row_dim` floats a position.
-    Host,
-    /// Rows read through the file's memory mapping, and so from the page
-    /// cache or the disk.
-    Mapped,
-}
+use super::{EngramPlacement, Qwen4Error, err};
 
 enum EngramTable {
     Host(Vec<u8>),
@@ -331,6 +294,12 @@ impl Qwen4Model {
         self.indexer
     }
 
+    /// The n-gram embedding's configuration and shape, for the code both
+    /// forwards share.
+    pub(super) fn engram_geometry(&self) -> Option<(EngramConfig, EngramShape)> {
+        self.engram.as_ref().map(|e| (e.config, e.shape))
+    }
+
     /// Hold the attention caches of every sequence made from here on in
     /// `kv`: binary16 (the default), or q8_0 for both halves, 53% of the
     /// bytes. A sequence keeps the format it was made with.
@@ -379,10 +348,10 @@ pub struct Qwen4State {
     /// pass): the first position of the pass, as the indexer kernels read
     /// it.
     d_position: CudaSlice<i32>,
-    position: usize,
+    pub(super) position: usize,
     max_seq: usize,
     engram_history: Option<CudaSlice<f32>>,
-    recent: Vec<u32>,
+    pub(super) recent: Vec<u32>,
     /// An attention layer's indexer block keys and open block's key sum.
     index: Vec<(CudaSlice<f32>, CudaSlice<f32>)>,
     /// The sequence's images, none for text alone.
@@ -408,7 +377,7 @@ impl Qwen4State {
     /// recurrent state and convolution inputs, each indexer's open block
     /// (the MTP block's last), the n-gram convolution's history, the
     /// residual the MTP block reads next.
-    fn each_carried(
+    pub(super) fn each_carried(
         &self,
         f: &mut dyn FnMut(&CudaSlice<f32>) -> Result<(), Qwen4Error>,
     ) -> Result<(), Qwen4Error> {
@@ -426,7 +395,7 @@ impl Qwen4State {
     }
 
     /// As [`Self::each_carried`], to write them.
-    fn each_carried_mut(
+    pub(super) fn each_carried_mut(
         &mut self,
         f: &mut dyn FnMut(&mut CudaSlice<f32>) -> Result<(), Qwen4Error>,
     ) -> Result<(), Qwen4Error> {

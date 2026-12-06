@@ -1,7 +1,7 @@
 //! `qwen4exp` on the HIP backend against the CPU reference, on the real
 //! weights.
 //!
-//! The forward (`llmcuda-engine/src/qwen4_hip`) runs a prompt as one prefill
+//! The forward (`llmcuda-engine/src/qwen4/hip`) runs a prompt as one prefill
 //! pass and then a few single-position steps; `llmcuda_kernels::qwen4` runs
 //! the same tokens from position zero in one piece. The last position's
 //! logits are compared at each point, so the prefill products, the chunked

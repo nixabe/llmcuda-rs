@@ -10,8 +10,8 @@
 //! prefix tree's snapshots, decision requests, and drafting by anything but
 //! the model's own MTP block.
 //!
-//! The runtime is shared by both builds' forwards (`qwen4_hip` includes
-//! this file by path). What differs between them is the shape of the
+//! The runtime is shared by both builds' forwards (`qwen4/cuda` and
+//! `qwen4/hip`). What differs between them is the shape of the
 //! passes it holds, which each forward names: [`SERVING_PASS_ROWS`],
 //! [`MAX_BATCHED_DECODES`], [`SERVING_GROUP_PASSES`], how a grant is cut
 //! ([`super::next_piece`]) and which pass runs a piece
@@ -27,7 +27,7 @@
 //! alone: a batched row neither feeds the block nor takes an image
 //! sequence's rotary positions.
 //!
-//! **MTP drafting** (`mtp.rs`, and `qwen4_hip/mtp.rs` on the HIP build;
+//! **MTP drafting** (`cuda/mtp.rs`, and `hip/mtp.rs` on the HIP build;
 //! the window is the widest pass that fits, [`window_rows`]). A decode step
 //! of a sequence the block has every row of runs the block as a chain from
 //! the trunk's last residual, a draft a link; then the trunk over the last
@@ -40,7 +40,7 @@
 //!
 //! **Images**: a request's are encoded at admission by the Qwen3.6
 //! family's tower (`tower.rs`) and given to its sequence, whose forward
-//! reads their rows and positions (`images.rs`, and `qwen4_hip/images.rs`
+//! reads their rows and positions (`cuda/images.rs`, and `hip/images.rs`
 //! on the HIP build). Such a sequence steps alone.
 //!
 //! **Prefix reuse.** A request does resume from an earlier one's cache, by

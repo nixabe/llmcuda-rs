@@ -32,7 +32,7 @@
 //! A sequence with images has no MTP rows: its positions are not the
 //! block's to rotate, and it decodes a token a step.
 //!
-//! The same design as the HIP forward's (`qwen4_hip/mtp.rs`), whose shared
+//! The same design as the HIP forward's (`qwen4/hip/mtp.rs`), whose shared
 //! serving runtime drives both.
 
 use std::sync::Arc;
@@ -146,7 +146,7 @@ impl Qwen4State {
     /// Keep a copy, on the device, of everything this state overwrites as
     /// it advances, to come back to with [`Self::take_back`]: before a
     /// pass over tokens that may not all be kept. The copies are made with
-    /// the state ([`Self::make_held`]).
+    /// the state (`make_held`).
     pub fn hold(&mut self, stream: &Arc<CudaStream>) -> Result<(), Qwen4Error> {
         let Some(mut held) = self.mtp.as_mut().map(|m| std::mem::take(&mut m.held)) else {
             return Err(err("a sequence without the MTP block holds nothing"));

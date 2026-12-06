@@ -71,12 +71,8 @@ pub mod image;
 pub mod inkling;
 #[cfg(feature = "device")]
 pub(crate) mod prefix;
-#[cfg(feature = "qwen")]
-pub mod qwen4;
-// The HIP build's `qwen4exp`, under the same path so that its serving
-// runtime and the worker's dispatch are the CUDA build's.
-#[cfg(all(feature = "qwen4-hip", not(feature = "qwen")))]
-#[path = "qwen4_hip/mod.rs"]
+// `qwen4exp`: the CUDA forward with `qwen`, the HIP one with `qwen4-hip`.
+#[cfg(any(feature = "qwen", feature = "qwen4-hip"))]
 pub mod qwen4;
 #[cfg(feature = "device")]
 pub mod router;

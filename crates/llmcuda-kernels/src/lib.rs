@@ -50,6 +50,7 @@ pub mod gemv;
 pub mod inkling;
 pub mod inkling_vision;
 pub mod iq2s_grid;
+pub mod iq_grids;
 pub mod mma;
 pub mod moe;
 pub mod mrope;

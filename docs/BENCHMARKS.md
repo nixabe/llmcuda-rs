@@ -727,6 +727,41 @@ What the cell behind is made of:
   the Gated DeltaNet projections 2.7 and the head 1.8; no one kernel is
   the gap.
 
+### On HIP: one Radeon RX 9070, `UD-IQ2_S`
+
+No ratio: llama.cpp has not been run on this card with this file. Device
+figures from `bench_qwen4` (the HIP forward, `--engram mapped`, one
+sequence), RX 9070 driving the desktop as well:
+
+| Cell | |
+| --- | --- |
+| Prefill, 4,096 positions in passes of 512 | 1,576 positions/s, device time, one run |
+| Decode a step after 512 | 8.1 ms by the host clock, unprofiled (124 tok/s), one run |
+| Decode a step after 4,096 | 8.4 ms by the host clock, unprofiled (119 tok/s), one run |
+| Prefill, 200,704 positions in passes of 512 run four at a time (`--group 4`), the 200K configuration | 1,508 positions/s by the wall clock, 133.1 s, one run; 28 s of it attention, 19 routed experts, 18 the indexer, 14 the mixers |
+| Decode a step after 200,704, the 200K configuration | 12.3 ms by the host clock, unprofiled (81 tok/s), one run; about 5 ms of it routed experts, 1.9 the mixers, 1.1 the indexer |
+| Prefill, 129,024 positions, `--group 4`, the 131K configuration | 1,583 positions/s by the wall clock, 81.5 s, one run |
+| Decode a step after 129,024, the 131K configuration | 11.4 ms by the host clock, unprofiled (88 tok/s), one run |
+| The server in the 131K configuration (`-c 131072 -s 1 --prefill-chunk 2048 --cache-ram 8GiB`), a 118,743-token prompt streamed | first token 79.3–79.5 s (1,494–1,498 tokens/s), then 90.1–90.6 tokens/s, three runs; the same prompt with another ending resumed at 116,736, first token 2.1 s |
+
+The 200K configuration is what fits beside the desktop: q8_0 attention
+caches, `--engram host`, and the first 11 layers' routed experts in host
+memory (`--host-expert-layers 11`) — 12.56 GiB on the card, a sequence of
+200,768 positions 2.36 GiB of it. The 131K configuration is the same with
+eight layers in host memory and a sequence of 131,072: 12.53 GiB on the
+card, 16.5 GiB of host memory resident in the server. The 4,096-position
+cells have every expert on the card and binary16 caches. The server at
+200K was not measured again after the routed experts were grouped.
+
+Prefill at 4,096 is 27% routed experts on the wave-matrix product; at
+depth attention's share passes it (22% at 129,024 against 15%). A decode step is
+spread thin: costs measured by repeating one product ten extra times a step
+after 512 positions, the largest the GDN input projection (Q4_K, 0.43 GB a
+step: 1.0 ms against 0.7 at the card's 640 GB/s) and the LM head (Q5_K,
+0.35 GB: 0.85 ms against 0.55); the routed experts are about 2 ms of
+device time a step for about 0.35 GB of weights. Enqueuing a step costs the host
+about 1.9 ms of the 9–10, so the step is the device's.
+
 ## Serving concurrent sessions
 
 End-to-end HTTP through `/v1/chat/completions`, streamed: **not comparable to
@@ -1734,6 +1769,140 @@ a step a pass and 0.34 a token after a short prompt, 0.41 and 0.30 at
 67K, 0.33 and 0.25 at 188K; against the constants, 3% more tokens a
 second after the short prompt and at 188K, parity at 67K, the same text.
 
+## `qwen4exp` on HIP: a decode step is shapes too small for their kernels
+
+A step at one position spends its time where a kernel's parallel shape
+was set for long rows or many rows, not where the bytes are. Taking the
+step on the RX 9070 from 24.4 ms to 9.3 (after 512 positions) was a list
+of those, each found by repeating one launch ten extra times a step and
+differencing the wall time:
+
+- **Rows of one block.** The stream mixers widen through 8,192 rows of
+  256 values in Q6_K: one superblock, sixteen lanes of work, given a
+  workgroup of eight waves a row by the single-column product. 3.5 ms a
+  step; a group of 16 lanes a row, 0.22 — its bytes at the card's
+  bandwidth.
+- **One thread a row.** The ported indexer normalized and rotated a head
+  on one thread and scored all of a query's visible blocks in one
+  workgroup (1,024 of them at depth 4,096, blocks of four): 2.4 ms a step.
+  A thread an element and a wave a block, 0.6.
+- **Serial prefixes.** The expert sort placed 256 experts' pairs on one
+  thread, 29 us a layer; two block scans, 3.
+- **A register array indexed at run time** in the router went to scratch:
+  11 us a layer, 8 with the index a compile-time unroll.
+- **One wave for a whole product.** The shared expert's gate is one row of
+  2,048 floats, the router 256: a workgroup a row with sixteen-byte loads
+  took their 0.75 ms a step to under 0.1.
+- **A launch for a few thousand floats.** A step runs 81 stream mixers,
+  each a normalization, a product down, an activation, a product up and a
+  gate, a combine between a layer's two: at one position a launch costs
+  more than its work. The steps around the products run several to a
+  launch (`gq_mixer.h`: the combine, the norm and the q8_1 copy the
+  product reads in one; the bottleneck's activation and its copy in
+  another), the arithmetic the separate kernels' bit for bit; and a
+  mixer's bottleneck rows and injection rows, which read the same input,
+  are one matrix and one product. The mixers' stage went from 2.5–2.8 ms
+  a step to 2.2–2.3 by the first alone.
+
+The prefill counterpart was the product itself: the vector dots read a
+weight row once a column, so a pass of 512 read each row 64 times over;
+the wave-matrix product over the same blocks took prefill from 137
+positions/s to 1,170.
+
+The routed experts were then most of what was left, and most of their
+work was decoding weights nobody read: a pass of 512 has 4,096 pairs over
+256 experts, sixteen a chunk on average, and a product decoded an
+expert's rows once a chunk of sixteen pairs however few were live. A
+grant's four passes go through a layer's routed experts as one product
+(`ffn.rs`: every pass's first half and routing, then one sort and one
+gate-and-up product over all their pairs, the down products four passes
+at a time), a chunk holds up to 64 pairs contracted sixteen at a time
+against one decoding of the rows, and the sort that groups 16,384 pairs
+is three launches over blocks of 256 where one workgroup's shared memory
+held 4,096. The same pairs against the same weights in the same order a
+pair: every logit as before. The experts' stage went from 5.3 s to 1.6
+over 16,384 positions.
+
+A wave-matrix product's activations are rounded to binary16 once an
+input, not once a wave of every block of rows that reads them — except
+for a matrix of one block of rows, which reads its input once and is
+slower behind a pass that converts it. And a decode step's down product
+packs two expert rows a wave: a row of 512 values is sixteen lanes of
+vector dots, and a wave a row left half of them idle.
+
+## `qwen4exp` on HIP at 200K: what leaves the card, and how it is read back
+
+`UD-IQ2_S`'s trunk is 12.30 GiB on the card; 200,768 positions of binary16
+attention cache are 3.83 GiB more, and the desktop holds about 3.2 of the
+16. Three things make room, each priced by what reading it back costs:
+
+- **The attention caches in q8_0** (a position's codes, then a binary16
+  scale per 32): 2.03 GiB at 200K, the logits within 0.994–0.999 cosine of
+  the binary16 cache's.
+- **Routed experts of the first N layers in host memory**, 0.27 GiB a
+  layer, non-coherent (`hipHostMallocNonCoherent`): written once at load,
+  so the device may cache what it reads, and a decode GEMV's waves read a
+  row's bytes more than once. A decode step reads them in place over
+  PCIe, about 0.35 ms a layer; coherent, it was 0.45, the step 14.6–14.8
+  ms at 8K against 12.7–12.9. The bus reads 28 GB/s in place, whole or in
+  a step's scattered runs, at any grid size (`hip_host_read`). A pass of
+  32 or more positions copies the layer's three stacks into one device
+  buffer first: read in place, the wave-matrix product waits on the bus a
+  tile at a time (WHY NOT). The runtime makes that copy on the calling
+  thread, so device events never see it, and the prefill groups passes
+  to make it once a layer for four passes of 512 (`Qwen4Pass::run_group`:
+  every pass through a layer before the next layer, the arithmetic and
+  the state each layer carries those of the passes one by one, every
+  logit the same): 1,076 positions/s at 8K against 1,007 a pass at a
+  time and 1,108 with no layer in host memory. Eleven layers fit beside
+  the desktop.
+- **Release the mapping once the weights are up.** The 14 GB trunk shard,
+  read once to upload, stayed in the process's working set; on a 32 GiB
+  host what the OS evicted instead were the n-gram rows a pass reads a few
+  at a time through the mapping, and every row was a disk read in series.
+  It looked like the card's memory paging — passes from 0.6 s to 3–4 s,
+  stalls of 25 s, at exactly the depth the previous run had reached, since
+  the bench's tokens are fixed. `GgufFile::release_resident` after the
+  upload took the working set from 21.4 GiB to 9.6 and the stalls with it.
+  Released only at the end, the mapping still crowded the load itself:
+  with 11 host layers and `--engram host` the working set reached 25 GiB
+  beside 13.7 of private copies, and Windows paged the copies out, so a
+  prefill read its own experts back from disk (484 positions/s over 8K,
+  810–983 over 32K, never the same twice). Each tensor's pages are now
+  released as it is copied (`GgufFile::release_range`), and the n-gram
+  table, 10.7 GiB asked for whole and so resident twice while it was
+  copied, is read, copied and released 256 MiB at a time (the load's peak
+  working set 22–24 GiB before, 13.9 after): 1,007–1,011
+  positions/s, run after run. The token embedding is asked back into the
+  file cache after the release: released, a decode step's one new row
+  was a disk read, 0.4–1.1 ms with the device idle, which a server, waiting
+  for each token, paid every step.
+
+At 200K depth the indexer's selection of the 512 kept blocks out of up
+to 50,176 is a decode step's second cost. Bisecting a score's 32 bits made
+32 passes over each thread's own run of scores, uncoalesced; four rounds
+of a byte histogram over the scores read across the threads find the same
+threshold. A byte of a float is mostly its exponent, so the scores crowd
+two or three bins, and an LDS atomic a score serialized 32 deep on each:
+a wave counts its lanes per bin by ballot and adds once. At decode the
+pick is one workgroup a layer on an idle card, so it runs on 32 waves.
+Together the indexer went from 8.9 ms a step after 200,704 positions to
+1.9, the step from 24.8 ms to 16.5. That one workgroup was then the
+limit, the rest of the card idle beside it: the blocks are cut in slices
+(the square root of blocks over kept, at most 16), a workgroup a slice
+keeps its slice's best 512, and the pick runs over the slices'
+candidates, the selection the same set. 1.8–1.9 ms a step to 1.1–1.3 at
+200,704; nothing under five slices (`INDEX_MIN_LISTS`), where the extra
+launch costs what the narrower pick saves.
+
+A prefill scores the other way round: a wave a (query, block) pair read
+each block key once a query, and at 64K the score was 6.7 s of the
+indexer's 8.3 (the pick 0.35). A tile of 32 queries by 64 blocks a
+workgroup reads a key once a tile, through shared memory 32 elements at
+a time, each dot summed in element order as the reference sums it (the
+selection is the reference's on every row): the indexer 8.3 s → 2.7 at
+64K and 69 → 16 over 200,704.
+
 # WHY NOT
 
 Everything below was built or derived far enough to measure, and rejected. It is recorded so it is not re-attempted; several have been proposed twice.
@@ -1888,6 +2057,11 @@ Each row gives the decisive measurement and why it lost.
 | `inkling2_loop` on HIP: the byte-permute int8 to binary16 conversion (`wm_scale_i8`: sign bit flipped, `0x64` permuted above each byte, 1152 subtracted, the scale multiplied — the same bits) in the prefill GEMM's Q8_0 weight loads (`hg_weights`) | `bench_inkling 49152 32 1`, Radeon RX 9070, chunk 1024, q8_0 caches, three interleaved pairs: the q, gate, k and v projection stage **4.40–4.41 s** against 3.86–3.90 with the compiler's conversion an element, while the same change took prefill attention from 8.0 s to 7.0. Fewer instructions in `hg_q8_256` (16 permutes, 16 adds and 8 xors for 16 sign extensions, 32 converts and 16 moves), but four dependent steps between the load and the product where the per-element ones are independent (`s_wait_alu` 808 → 1,070). The attention scans, the decode GEMM and the low-bit weights keep it; this load keeps `wm_scale_i8_cvt`. |
 | `inkling2_loop` attention on HIP with the scan's exponentials as CUDA's `__expf` has them, `2^(x log2 e)` on `v_exp_f32`, in place of `expf`'s correctly rounded expansion (a dozen instructions and a branch, nine a 16-key step) | `bench_inkling 49152 64 1`, Radeon RX 9070, chunk 1024, q8_0 caches, three interleaved pairs: prefill attention **6.09–6.11 s** against 6.16–6.21, decode attention 0.197–0.198 s over 64 steps against 0.206–0.207, whole prefill **1578–1587 tok/s** against 1572–1586 and decode 66.7–67.6 against 66.6–67.0. Error against the f64 oracle unchanged. Under 1% end to end for a change of numerics; the scan's exponentials are not what bounds it once its state is not spilled. Not shipped. |
 | `inkling2_loop` prefill attention on HIP over q8_0 caches with a key-value head's three query heads in one block, each 16-key step's keys and values converted once into a double-buffered LDS stage (rows padded against bank conflicts, one barrier a step) and read from there by the three — bit-identical | `bench_inkling 49152 16 1`, Radeon RX 9070, chunk 1024, q8_0 caches, attention stage against **6.10–6.20 s** a head a wave: the three waves staging together **7.67 s**; with the next step's codes prefetched into registers **9.14 s** (55 VGPRs spilled at the 256 ceiling); with a fourth wave doing all the staging a step ahead **7.13 s**. Removing the conversion outright measures 4.43 s, so it is 29% of the kernel, but a barrier a step and the operand reads back from LDS cost more than two thirds of it. Not shipped. |
+| `qwen4exp` on HIP with a host-memory layer's routed experts read in place by the prefill's wave-matrix product, as a decode step reads them | `bench_qwen4`, 2,048 positions in passes of 512, four layers in host memory: **155 positions/s** against 1,180 with every layer on the card — about 720 ms a host layer a pass. The product reads a weight tile, decodes it and waits for the next, and over PCIe each wait is the bus's latency. Copying the layer's three stacks into one device buffer for any pass of 32 or more positions (`hipMemcpyAsync`, 0.27 GiB) gave **1,142–1,150**. Decode keeps reading in place: one position touches only its eight experts' rows. |
+| `qwen4exp` on HIP: the indexer's block selection at decode made from a histogram the scoring waves fill — each wave adds its score's upper 16 bits to a 32,768-bin count in device memory (one atomic a block, zeros left uncounted), and one workgroup walks the bins to the threshold's, reads the scores once into two masks a thread and settles the lower 16 bits among the scores in that bin — the same blocks | `bench_qwen4`, Radeon RX 9070, 65,536 positions (16,384 blocks), 11 host expert layers, q8_0 caches, three interleaved pairs: the indexer **0.82 → 2.86–2.89 ms** a decode step, the step 12.8–13.2 → 14.5–15.0 ms. At 16,384 positions with the atomics added and the old selection kept: **0.28 → 0.91 ms**, against 0.97 with the new one. The atomics are the cost, not the selection: one a block on device memory from every workgroup of the grid is slower than the six passes over the scores it replaces, and grows with the blocks as they do. Slices shortlisted by workgroups that share nothing ship instead. |
+| `qwen4exp` on HIP: a host-memory layer's routed stacks copied to the device on a stream of their own, the host waiting only for the staging buffer's last readers (an event after the previous host layer's down product), with a group's passes run through each layer's first half (mixers, Gated DeltaNet or attention) before any pass's feed-forward so that those halves are queued to run under the copy — bit-identical | `bench_qwen4`, Radeon RX 9070, 8,192 positions in passes of 512 run four at a time, 11 host expert layers, q8_0 caches, three interleaved pairs, wall clock: **1,122 / 1,121 / 1,110 positions/s** against 1,163 / 1,149 / 1,147 with the copy on the pass's stream; the routed experts' stage 3.35–3.39 s of device time against 2.68–2.72. The copy does run beside the kernels, and the expert products it runs beside lose more than the copy took: which of the bus, the host thread blocked in the event wait, or the reordered halves costs it was not separated. |
+| `qwen4exp` on HIP: a group's routed down products one pass at a time, where the gate-and-up product runs over the group's four passes together — a quarter of the down output held (`DOWN_PASSES` 1 against 4), bit-identical | `bench_qwen4`, Radeon RX 9070, 16,384 positions in passes of 512 run four at a time, 8 host expert layers, q8_0 caches: **1,593 positions/s** against 1,653–1,655, for passes and their scratch at 0.39 GiB against 0.42. A pass's pairs alone leave the down product's chunks of 64 a quarter full, and it decodes an expert's rows once a chunk. |
+| `qwen4exp` on HIP: the stream mixers' down projection reading a binary16 copy of its input made ahead of it, as the other wave-matrix products do — by `gq_to_half`, or fused into the kernel that normalizes the input (`gq_mix_in`) — bit-identical | Same bench, three interleaved pairs each: the mixers' stage **1.30 s** (a pass of its own) and **1.39–1.41 s** (fused) against 1.18–1.19 with the fp32 input rounded as it is read. The projection is one block of weight rows, so no wave converts a value twice; the copy is 8 MiB written and read for nothing, and fused it is a scattered two-byte store an element in a kernel that had none. It keeps the fp32 read (`Activations::F32`). |
 | `inkling2_loop` DSpark with every block the configured seven tokens | One run each, 200 tokens: a 30-token history-book opening **4.92 s** against **3.3** plain — 91 steps, 108 of 619 drafted tokens kept, every one of them a verified row — and a `quicksort` signature **2.35 s** against **3.15**. Prose is kept too rarely to carry a block; code is not. |
 | The same asking for `2 kept + 1` tokens after each block | Three interleaved server pairs, 400 tokens streamed: the history prompt **62.0–62.2 tok/s** against **70.6–71.1** plain, 2K of wikitext **64.9–65.0** against **69.0–69.5**, the `quicksort` prompt **108.1–108.5** against 70.6–70.8, 1.3K of Rust **101.2–101.6** against 64.6–69.3. Still a loss wherever the first draft is kept about half the time: one draft is two thirds of a step. |
 | The same with a rest after rejected blocks (none after the first, then 1, 3, 7, 15 plain steps) | **65.0** on the history prompt, **64.7** on wikitext, code unchanged (one run each). A rest only follows a block rejected whole, and the loss is in the blocks after a kept draft: half-kept, they still verify every row. |

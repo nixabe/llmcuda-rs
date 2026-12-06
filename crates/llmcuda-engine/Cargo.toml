@@ -46,6 +46,10 @@ qwen = ["device"]
 # inkling2_loop's image input, which needs the vision kernel set (and with
 # it, on CUDA, the vendor BLAS).
 inkling-vision = ["device"]
+# `qwen4exp` on the HIP backend's own kernel set (`llmcuda_hip::kernels::gq`),
+# which the CUDA crate does not have: on only in `llmcuda-engine-hip`, and
+# without `qwen`, whose `qwen4` module it stands in for.
+qwen4-hip = ["device"]
 # The HIP backend for AMD GPUs, for `backends`' device inventory. The engine
 # on HIP is not this feature: it is this crate's source built as the package
 # `llmcuda-engine-hip`, with the HIP crate linked under the backend's name.

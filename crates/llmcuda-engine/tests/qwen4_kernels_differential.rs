@@ -109,7 +109,7 @@ fn report(what: &str, got: &[f32], want: &[f32], tolerance: &Tolerance) {
 #[test]
 fn the_stream_mixer_and_combine_match_the_reference() {
     let Some(ctx) = setup() else { return };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let kernels = Qwen4Kernels::new(&ctx).expect("kernels load");
     let mut rng = Xorshift64Star::new(0x0514_4E44);
     let positions = 5;
@@ -187,7 +187,7 @@ fn the_stream_mixer_and_combine_match_the_reference() {
 #[test]
 fn the_head_mixer_has_no_injection_rows() {
     let Some(ctx) = setup() else { return };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let kernels = Qwen4Kernels::new(&ctx).expect("kernels load");
     let mut rng = Xorshift64Star::new(0x0514_4EAD);
     let positions = 3;
@@ -207,7 +207,7 @@ fn the_head_mixer_has_no_injection_rows() {
 #[test]
 fn the_delta_net_tail_gates_with_a_sigmoid() {
     let Some(ctx) = setup() else { return };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let kernels = Qwen4Kernels::new(&ctx).expect("kernels load");
     let mut rng = Xorshift64Star::new(0x0514_7A11);
     // 32 value heads of 128, three positions.
@@ -253,7 +253,7 @@ fn the_delta_net_tail_gates_with_a_sigmoid() {
 #[test]
 fn the_table_gather_dequantizes_iq4_nl_rows_exactly() {
     let Some(ctx) = setup() else { return };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let kernels = Qwen4Kernels::new(&ctx).expect("kernels load");
     let e = EngramShape {
         row_dim: 128,
@@ -298,7 +298,7 @@ fn the_table_gather_dequantizes_iq4_nl_rows_exactly() {
 #[test]
 fn the_ngram_embedding_matches_the_reference_across_uneven_pieces() {
     let Some(ctx) = setup() else { return };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let kernels = Qwen4Kernels::new(&ctx).expect("kernels load");
     let shape = EngramShape {
         row_dim: 128,
@@ -462,7 +462,7 @@ fn run_indexer(
     q_norm: &[f32],
     pieces: &[usize],
 ) -> (Vec<f32>, Vec<Vec<i32>>) {
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(ctx);
     let kernels = Qwen4Kernels::new(ctx).expect("kernels load");
     let total: usize = pieces.iter().sum();
     let stride = total / ix.block;
@@ -617,7 +617,7 @@ fn the_indexer_breaks_ties_toward_the_earlier_block() {
 #[test]
 fn the_cache_gather_copies_selected_blocks_then_the_tail() {
     let Some(ctx) = setup() else { return };
-    let stream = ctx.default_stream();
+    let stream = Cuda::default_stream(&ctx);
     let kernels = Qwen4Kernels::new(&ctx).expect("kernels load");
     let (row_words, block, rows_in_cache) = (530usize, 4usize, 40usize);
     let src: Vec<u16> = (0..rows_in_cache * row_words)

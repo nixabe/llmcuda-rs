@@ -29,6 +29,9 @@ pub enum EngramHome {
     Device,
     /// In host RAM.
     Host,
+    /// Read through the model file's memory mapping: from the page cache,
+    /// or the disk on a miss. Needs neither VRAM nor RAM of its own.
+    Mapped,
 }
 
 /// Which speculative decoder to run.
@@ -84,8 +87,10 @@ pub struct Args {
     #[arg(long, env = "LLMCUDA_DFLASH")]
     pub spec_dflash: Option<PathBuf>,
 
-    /// inkling2_loop only: hold the vision tower's device memory only while
-    /// a request's images are encoded, not between them. Its weights stay
+    /// inkling2_loop, and qwen4exp on the HIP build: hold the vision
+    /// tower's device memory only while a request's images are encoded, not
+    /// between them. For qwen4exp the tower is built from the mapped file
+    /// for each request with images. For inkling2_loop its weights stay
     /// in host memory, converted, and are uploaded for each request that
     /// carries an image (0.6 GB). What it gives back is the tower's
     /// weights and the activations `--image-max-tokens` sizes: about 1 GiB
@@ -166,11 +171,39 @@ pub struct Args {
     /// is a third of the file — 10.7 GiB at IQ4_NL — and a position reads
     /// sixteen 72-byte rows of it. `host` copies it into page-locked RAM at
     /// load and uploads each position's rows; `device` holds it in VRAM and
-    /// gathers rows with a kernel. Neither reads the disk while serving,
-    /// and the two measured the same speed, so the default is the one that
-    /// leaves the VRAM free
+    /// gathers rows with a kernel; `mapped` reads the rows through the
+    /// file's memory mapping, from the page cache or the disk — for a host
+    /// with too little free memory to copy the table, and a fast SSD.
+    /// `host` and `device` read nothing from the disk while serving and
+    /// measured the same speed on the CUDA build, so the default is the one
+    /// that leaves the VRAM free. The HIP build has no room for the table on
+    /// its card and holds `device` in host memory, as `host`.
     #[arg(long, env = "LLMCUDA_ENGRAM", value_enum, default_value_t = EngramHome::Host)]
     pub engram: EngramHome,
+
+    /// qwen4exp only: a GGUF holding the n-gram table to serve in place of
+    /// the model file's own — one of the tables published beside a quant in
+    /// another format (Unsloth's `Qwen4-35B-A3B-engram-Q8_0.gguf` and its
+    /// siblings, which llama.cpp loads with `--ple`). It must have the
+    /// model's shape, in any format the host decoders read, and is held
+    /// where --engram says. The model's own split set must still be whole.
+    /// The HIP build only.
+    #[arg(long, alias = "ple", env = "LLMCUDA_ENGRAM_TABLE", value_name = "GGUF")]
+    pub engram_table: Option<PathBuf>,
+
+    /// qwen4exp only: keep the routed experts of the first N layers in host
+    /// memory, where the device reads the experts a pass selects across the
+    /// bus — for a context whose cache does not fit beside every expert.
+    /// llama.cpp's `--n-cpu-moe` keeps them off the card the same way, but
+    /// runs them on the processor. The HIP build only; 0 keeps all of them
+    /// on the device.
+    #[arg(
+        long,
+        env = "LLMCUDA_HOST_EXPERT_LAYERS",
+        default_value_t = 0,
+        value_name = "N"
+    )]
+    pub host_expert_layers: u32,
 
     /// inkling2_loop with --spec-type spec-dflash only: positions of
     /// context the drafter's full-attention layer keeps for a sequence
@@ -202,7 +235,9 @@ pub struct Args {
 
     /// Host RAM for the prefix cache's pinned snapshots, across all workers
     /// (e.g. 8GiB); `full` sizes it so every slot can restore anywhere in its
-    /// context; 0 disables snapshot retention and prefix sharing
+    /// context; 0 disables snapshot retention and prefix sharing. For qwen4exp
+    /// it buys checkpoints of a sequence's recurrent state, which is what a
+    /// request resumes an earlier one's cache from
     #[arg(long, env = "LLMCUDA_CACHE_RAM", value_parser = crate::size::parse_bytes)]
     pub cache_ram: Option<u64>,
 

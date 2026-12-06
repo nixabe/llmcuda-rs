@@ -1099,16 +1099,28 @@ held while serving:
   the device.
 - `device`: in VRAM with the rest of the weights. Rows are gathered and
   dequantized by a kernel.
+- `mapped`: rows read through the file's memory mapping while serving,
+  from the page cache or the disk; nothing copied at load. For a host with
+  too little free memory to copy the table and an SSD: on a slow disk a row
+  outside the page cache costs a seek, sixteen times a token.
 
-It is the default because it costs nothing that was measured: every cell of
-the head-to-head came out the same with the table in either place
-([BENCHMARKS.md](BENCHMARKS.md#qwen4-35b-a3b-qwen4exp)). It does want the
-RAM — 10.7 GiB that cannot be swapped.
+`host` is the default because it costs nothing that was measured: every
+cell of the CUDA head-to-head came out the same with the table on the host
+or the device ([BENCHMARKS.md](BENCHMARKS.md#qwen4-35b-a3b-qwen4exp)). It
+does want the RAM — 10.7 GiB that cannot be swapped.
 
-Neither reads the file while serving: on a host whose disk is slow a row
-outside the page cache would cost a seek, sixteen times a token. (The
-forward's tests use a third placement, the file's mapping, to load faster.)
-The two placements generate the same tokens (`qwen4_serve.rs`).
+`device` and `host` generate the same tokens (`qwen4_serve.rs`). The HIP
+build has no room for the table on its card and holds `device` in host
+memory, as `host`; it decodes rows on the host, so the table may be in any
+format `llmcuda_kernels::quant` reads.
+
+`--engram-table <gguf>` (alias `--ple`) serves a table from another file in
+place of the model's own — Unsloth publishes this one beside its quants in
+IQ4_NL, Q5_1, Q8_0 and BF16 (`engram/Qwen4-35B-A3B-engram-*.gguf`), which
+llama.cpp loads with `--ple`. The file must hold one table of the model's
+shape (`per_layer_token_embd.weight`, or its only tensor); it is held where
+`--engram` says. The HIP build only: the CUDA device gather reads IQ4_NL.
+The model's split set must still be whole.
 
 ## Sparse attention
 
@@ -1162,11 +1174,120 @@ over that, so a step's attention does not grow with the context.
   because a pass decodes every expert its rows route to once, however few
   the rows. A decode step advances its sequences **together**, a row each
   of one pass, up to eight; a request generates the tokens it generates
-  alone. Tokens are chosen on the host, greedy or sampled, grammar first.
+  alone. The HIP build holds a pass at every power of two up to 512 rows,
+  runs the widest in groups of up to four, layer by layer, and steps its
+  sequences one after another. Tokens are chosen on the host, greedy or
+  sampled, grammar first. A sequence that drafts or has images steps alone.
+- **Prefix reuse** is the runtime's own, not the shared prefix tree's. A
+  sequence that ends stays on the device, with host copies of what its
+  state overwrites as it advances — each Gated DeltaNet layer's recurrent
+  state and convolution inputs, each indexer's open block, the n-gram
+  history — taken at every retention boundary it passed. A request whose
+  prompt begins as that sequence did takes the state over and prefills from
+  the last boundary the two share; the caches are left as they are, rows
+  past that boundary and all, and written over as it advances. So a turn of
+  a growing conversation costs its new tokens and at most one retention
+  interval of old ones. `--cache-ram` buys the checkpoints
+  ([CLI.md](CLI.md#qwen4exp)); a sequence that outgrows its share keeps its
+  newest and thins the rest. A kept sequence holds a slot's whole share of
+  the caches, so there are never more of them, live ones included, than
+  slots — one slot keeps one conversation. It is per worker: with several,
+  a request finds its prefix only on the card that served it, and nothing
+  routes it there. Shared by both builds' forwards (`checkpoint.rs`);
+  **not run on the CUDA build**, whose carried-state walk has not been on
+  a device.
+- **Images**, on the HIP build only (`qwen4_hip/images.rs`; the CUDA
+  forward refuses `--mmproj`). The projector is the Qwen3.6 family's
+  (`qwen3vl_merger`, 2,048 wide) and runs through the same tower
+  (`llmcuda_engine::vision`), at admission. An image position's input is
+  the tower's row in place of the token's embedding, before the streams are
+  made; its cache row, indexer block and n-gram window are by row as text's
+  are, the n-gram embedding reading the `<|image_pad|>` the prompt holds
+  there (the file's `ple.image_token_id`; a request whose image positions
+  hold anything else is refused). What changes is what is rotated — the
+  attention's queries and keys and the indexer's queries go to the
+  position's `(t, h, w)`, and a block key to its first member's — by the
+  rule Qwen3.6 uses (`llmcuda_kernels::mrope`). A text sequence passes no
+  positions and runs the launches it always did. Prefix reuse stops at the
+  first image two prompts do not both hold, at the same place with the
+  same content. Ported from llama.cpp `src/models/qwen4exp.cpp`
+  (`llm_graph_input_qwen4exp_ple::set_input`, `build_layer_attn`'s
+  `build_rope` calls with `inp_pos` and `new_pool_pos`). **Not run**: the
+  kernels' differentials for image positions and a request with an image
+  have not been run on a device.
+- **MTP drafting**, on the HIP build only (`qwen4_hip/mtp.rs`, with
+  `--spec-type draft-mtp`). Block 40 is one more attention layer and
+  routed feed-forward with its own caches. A row of it is the token at
+  position `p` and the trunk's wide residual at `p - 1` — the residual
+  before the final mixer, not a normalized one, which is where this
+  differs from Qwen3.6 — each RMS-normalized, the residual over all its
+  streams at once, and projected a stream by `nextn.eh_proj`; its own
+  final mixer and the shared output matrix make the logits of `p + 1`
+  (llama.cpp `src/models/qwen4exp.cpp`, `graph_mtp`). Every position the
+  trunk commits is given to the block that way (catch-up), so its caches
+  hold the sequence; a draft chain then starts from the trunk's last
+  residual and feeds each link its own output residual and its own most
+  likely token. The chain's rows are scratch — catch-up writes them again
+  — and its open indexer block is put back. The trunk verifies the last
+  token and the drafts as one pass with every row's logits, the sequence
+  chooses at each row as it would at a step, and a window not kept whole
+  is undone from a device copy of the carried state and its kept rows run
+  again ([CLI.md](CLI.md#qwen4exp-1)). The residual the block reads next
+  and its open indexer block are part of a checkpoint. `gq_differential`
+  holds the input kernel to `llmcuda_kernels::qwen4::mtp_input`; the CPU
+  reference has no MTP block, so the block as a whole has no differential,
+  only `qwen4_reference`'s check that a window's rows are the steps' and
+  that a chain leaves a sequence as it found it. **Not run**: none of
+  those device tests, and no request, has been on a device.
+- **Images**, on the HIP build only (`qwen4_hip/images.rs`; the CUDA
+  forward refuses `--mmproj`). The projector is the Qwen3.6 family's
+  (`qwen3vl_merger`, 2,048 wide) and runs through the same tower
+  (`llmcuda_engine::vision`), at admission. An image position's input is
+  the tower's row in place of the token's embedding, before the streams are
+  made; its cache row, indexer block and n-gram window are by row as text's
+  are, the n-gram embedding reading the `<|image_pad|>` the prompt holds
+  there (the file's `ple.image_token_id`; a request whose image positions
+  hold anything else is refused). What changes is what is rotated — the
+  attention's queries and keys and the indexer's queries go to the
+  position's `(t, h, w)`, and a block key to its first member's — by the
+  rule Qwen3.6 uses (`llmcuda_kernels::mrope`). A text sequence passes no
+  positions and runs the launches it always did. Prefix reuse stops at the
+  first image two prompts do not both hold, at the same place with the
+  same content. Ported from llama.cpp `src/models/qwen4exp.cpp`
+  (`llm_graph_input_qwen4exp_ple::set_input`, `build_layer_attn`'s
+  `build_rope` calls with `inp_pos` and `new_pool_pos`). **Not run**: the
+  kernels' differentials for image positions and a request with an image
+  have not been run on a device.
+- **MTP drafting**, on the HIP build only (`qwen4_hip/mtp.rs`, with
+  `--spec-type draft-mtp`). Block 40 is one more attention layer and
+  routed feed-forward with its own caches. A row of it is the token at
+  position `p` and the trunk's wide residual at `p - 1` — the residual
+  before the final mixer, not a normalized one, which is where this
+  differs from Qwen3.6 — each RMS-normalized, the residual over all its
+  streams at once, and projected a stream by `nextn.eh_proj`; its own
+  final mixer and the shared output matrix make the logits of `p + 1`
+  (llama.cpp `src/models/qwen4exp.cpp`, `graph_mtp`). Every position the
+  trunk commits is given to the block that way (catch-up), so its caches
+  hold the sequence; a draft chain then starts from the trunk's last
+  residual and feeds each link its own output residual and its own most
+  likely token. The chain's rows are scratch — catch-up writes them again
+  — and its open indexer block is put back. The trunk verifies the last
+  token and the drafts as one pass with every row's logits, the sequence
+  chooses at each row as it would at a step, and a window not kept whole
+  is undone from a device copy of the carried state and its kept rows run
+  again ([CLI.md](CLI.md#qwen4exp-1)). The residual the block reads next
+  and its open indexer block are part of a checkpoint. `gq_differential`
+  holds the input kernel to `llmcuda_kernels::qwen4::mtp_input`; the CPU
+  reference has no MTP block, so the block as a whole has no differential,
+  only `qwen4_reference`'s check that a window's rows are the steps' and
+  that a chain leaves a sequence as it found it. **Not run**: none of
+  those device tests, and no request, has been on a device.
 - **Not implemented**, and refused at preflight or admission rather than
-  approximated: prefix snapshots (no request resumes from another's cache,
-  and no snapshot arena is pinned), speculative decoding of any type, the
-  MTP block, images, a quantized KV cache.
+  approximated: the shared prefix tree's snapshots (nothing is published to
+  it, and no snapshot arena is pinned), speculative decoding by anything but
+  the MTP block, the MTP block and images on the CUDA forward, batched
+  decode on the HIP forward, and on the CUDA forward a quantized KV cache,
+  `--engram-table` and `--host-expert-layers`.
 - **Run end to end** through the HTTP server on one RTX 8000
   (`-c 98304 -s 3`), when the model was first supported: a chat turn with
   its reasoning split out, a tool call returned as `tool_calls`, three

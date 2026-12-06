@@ -73,6 +73,11 @@ pub mod inkling;
 pub(crate) mod prefix;
 #[cfg(feature = "qwen")]
 pub mod qwen4;
+// The HIP build's `qwen4exp`, under the same path so that its serving
+// runtime and the worker's dispatch are the CUDA build's.
+#[cfg(all(feature = "qwen4-hip", not(feature = "qwen")))]
+#[path = "qwen4_hip/mod.rs"]
+pub mod qwen4;
 #[cfg(feature = "device")]
 pub mod router;
 #[cfg(feature = "device")]
@@ -84,7 +89,7 @@ pub mod speculative;
 pub mod state;
 #[cfg(feature = "device")]
 pub(crate) mod viewslice;
-#[cfg(any(feature = "qwen", feature = "inkling-vision"))]
+#[cfg(any(feature = "qwen", feature = "inkling-vision", feature = "qwen4-hip"))]
 pub mod vision;
 #[cfg(feature = "qwen")]
 pub mod weights;

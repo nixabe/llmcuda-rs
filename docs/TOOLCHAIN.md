@@ -246,7 +246,8 @@ Three mechanisms, each chosen so that CUDA's source is the source:
   CUDA hands to cuBLASLt). A set with no counterpart compiles to an `#error`
   that says so; a set here in part loads the entries it lacks as kernels
   whose launch fails by name (`dev::kernel`). A set whose CUDA source is
-  plain dialect — the DSpark glue — is compiled as the launcher carries it.
+  plain dialect — the DSpark glue, the Gated DeltaNet scan and chunked
+  form — is compiled as the launcher carries it.
 - **The engine and server are packages, not features.** Serving from another
   backend means linking another engine under the names the source imports,
   and a Cargo feature cannot rename a dependency. `llmcuda-engine-hip` and
@@ -357,6 +358,57 @@ this architecture are in [BENCHMARKS.md](BENCHMARKS.md#inkling-2-mini-inkling2_l
 measured on another machine, another file for most of them and through
 another harness, and nothing here is a ratio against them.
 
+### `qwen4exp` on this card
+
+`Qwen4-35B-A3B-UD-IQ2_S` (two shards, 14.0 and 11.5 GB; Unsloth's), which
+is the best-quality quant of that set that fits: its trunk is 12.6 GiB on
+the card once the n-gram table (10.7 GiB of IQ4_NL, all of the second
+shard) is held off it — `--engram mapped` reads a position's sixteen rows
+through the file's mapping, `host` copies the table into RAM. The next
+size up does not leave room for a cache beside the desktop's share of
+16 GiB. The forward is `llmcuda-engine/src/qwen4_hip`, not the CUDA
+`qwen4` module: the file's own block formats are read in place by `gq`,
+llama.cpp's `mmvq` / `vecdotq` ported over q8_1 activations for one
+position, and a gfx12 wave-matrix product over the same blocks decoded to
+binary16 for a pass of 16 or more (`gq_mma.h`).
+
+| | |
+| --- | --- |
+| Kernel differentials | `gq_differential`: the fused mixer steps bit for bit against the launches they replace; every format the set reads in the vector-dot and wave-matrix products, the routed mixture both ways, float products, routing and the expert sort at 256 and 600 experts, the indexer kernels against the ported ones to 36,706 positions |
+| Forward against the CPU reference | `qwen4_reference`: a prefill of 8 and four steps, the logits at cosine 0.983–0.998 to `llmcuda_kernels::qwen4`, argmax equal; 40 positions layer by layer (the wave-matrix paths), every operator at layer 0 to 1.00000, the residual 0.9927 at worst. The device's products round activations as llama.cpp's do and the reference does not |
+| Serving | `llmcuda-hip -m <shard 1> --engram mapped -c 8192 -s 1` loads and answers; a needle at 7,748 tokens (sparse attention) was recalled. `--engram-table <gguf>` serves a table from another file |
+| Serving 200K | `llmcuda-hip -m <shard 1> -c 200704 -s 1 --cache-type-k q8_0 --cache-type-v q8_0 --host-expert-layers 11 --engram host` (plan 14.74 GiB of 15.92). A needle 700 notes into a 187,111-token prompt was recalled; streamed at 187,120 tokens, first token 189.3 s (988 tokens/s), then 72.3 tokens/s for 276 tokens of coherent text — measured before a grant's routed experts ran as one product, and not since. With `-c 131072 --host-expert-layers 8 --prefill-chunk 2048 --cache-ram 8GiB`, a needle 700 notes into a 118,743-token prompt was recalled: first token 79.3–79.5 s (1,494–1,498 tokens/s), then 90.1–90.6 tokens/s |
+| Speed | `bench_qwen4`, device time: prefill 1,576 positions/s over 4,096 in passes of 512; decode 8.1 ms a step after 512 and 8.4 after 4,096, by the host clock unprofiled; in the 200K configuration 1,508 positions/s over 200,704 by the wall clock (passes of 512 four at a time, `--group 4`, as the server runs a grant) and 12.3 ms a step after them; one run each. [BENCHMARKS.md](BENCHMARKS.md#on-hip-one-radeon-rx-9070-ud-iq2_s) has where the time goes |
+
+**200K on this card.** The trunk and a 200K sequence do not fit beside
+the desktop's ~3.2 GiB, so the configuration above takes the caches to
+q8_0 and puts the first 11 layers' routed experts (2.81 GiB) in host
+memory, read in place by a decode step and copied to the card for a wide
+pass. Each layer moved costs a decode step about 0.35 ms; with Discord
+and the Radeon Software window closed fewer may fit, which was not
+measured. `--engram host` holds the 10.7 GiB table in RAM, 13.7 GiB of
+host memory in all with the experts. `--engram mapped` leaves the table
+to the file cache, which on this 32 GiB host keeps it once read; it was
+measured at 4,096 positions only (792–928 positions/s, the experts at
+normal speed only since its rows are prefetched a pass at once), not at
+200K. One run of about twenty (`--engram mapped`, prefetching) ran its
+expert stage at half speed, 2.9 s over 4,096 positions against 1.5;
+no cause was isolated.
+
+Not done: a comparison with llama.cpp on this card and file (no capture,
+no head-to-head), more than one slot, prefix sharing, and the quant's own
+table shard left out when `--engram-table` is given (llama.cpp's `--ple`
+allows it; the split set is opened whole here). Unsloth's Q5_1, Q8_0 and
+BF16 table files were not downloaded; `--engram-table` was run with a copy
+of the IQ4_NL table.
+
+**Stage events overstate a short step.** `Profile` records a HIP event at
+each stage of a pass; on this host a record costs the host enough that
+marking every product (about 450 events a step) took a 14.9 ms decode step
+to 36.5 ms of device time, the device waiting for the host. A product's
+cost was measured instead by running it ten extra times a step and
+differencing the unprofiled wall time `bench_qwen4` prints last.
+
 ### What bounds a kernel here
 
 Measured on the one card above. Each of these decided a kernel's shape, and
@@ -390,6 +442,13 @@ not from the roofline.
   64 bytes from a slice, 19 from page-locked memory. Uploads of up to 16
   KiB therefore travel as the arguments of kernels that write them, 3 KiB
   a launch (2.3 µs for 128 bytes, 28 for 9 KiB against 188 copied).
+- **The bus reads 28 GB/s, and a copy from host-resident memory is the
+  host's.** A kernel reading mapped host memory in place gets 28.3 GB/s
+  whole and 25–27 in a decode step's scattered runs, at 56 workgroups as
+  at 4,096 (`hip_host_read`); coherent memory, read around the device's
+  cache, 26. A copy from it is 28.3 GB/s, made on the calling thread
+  before the call returns: events around it time nothing of it, and the
+  host enqueues nothing meanwhile.
 - **The compiler has 192 vector registers and spills past them** into
   scratch memory, inside loops. The attention scan issues its value loads
   after the score multiplies for that reason and no other.
@@ -437,10 +496,12 @@ Measured and not kept:
 - **The generic attention set's prefill half.** Only its one-row (decode)
   entry points exist, which is all the drafter calls. A prefill call fails
   naming the kernel.
-- **The Qwen architectures.** Gated DeltaNet, the MoE dispatch and the int8
-  GEMMs are not ported, and `Qwen3.6-35B-A3B` at the target file's
-  quantization is 29.6 GiB of weights against this card's 16.
-  `llmcuda-hip` refuses any model that is not `inkling2_loop` at preflight.
+- **The Qwen3 architectures.** The MoE dispatch and the int8 GEMMs are
+  not ported, and `Qwen3.6-35B-A3B` at the target file's quantization is
+  29.6 GiB of weights against this card's 16. `llmcuda-hip` refuses any
+  model but `inkling2_loop` and `qwen4exp` at preflight. `qwen4exp` runs
+  on the Gated DeltaNet sets (`gdn`, `gdn_chunked`), its own operations
+  (`qwen4`) and `gq`, above.
 - **Every bound has to be re-established.** The WHY and WHY NOT lists in
   [BENCHMARKS.md](BENCHMARKS.md) were measured on sm_75. Which of those
   entries carry over to `gfx1201` is unmeasured, except where "What bounds
@@ -479,6 +540,9 @@ cargo build --release -p llmcuda-engine-hip --bins                   # bench_ink
 LLMCUDA_MODEL=<file> LLMCUDA_CACHE_TYPE_K=q8_0 LLMCUDA_CACHE_TYPE_V=q8_0 LLMCUDA_HOST_EMBEDDINGS=1 \
   LLMCUDA_BENCH_CHUNK=256 target/release/bench_inkling 2048 64 1     # LLMCUDA_PROFILE=1 for the stages
 LLMCUDA_HIP_ASM_DIR=<dir> target/release/bench_inkling_dg            # and each kernel source's assembly in <dir>
+
+LLMCUDA_QWEN4_MODEL=<shard 1> cargo test --release -p llmcuda-engine-hip --test qwen4_reference
+target/release/bench_qwen4 <shard 1> --depth 4096 --pass 512 --steps 32 --engram mapped
 ```
 
 On a host with no HIP runtime the tests skip with a printed message and

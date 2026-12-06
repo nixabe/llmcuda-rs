@@ -44,7 +44,11 @@
 //! tensor-core repacks of the projections: every projection runs fp32
 //! against the file's own layout.
 
+mod checkpoint;
 pub(crate) mod serve;
+mod tower;
+
+pub use checkpoint::Qwen4Checkpoint;
 
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
@@ -118,7 +122,49 @@ enum EngramTable {
     Mapped(Arc<GgufFile>),
 }
 
-/// A projection weight in the file's own layout, with its format.
+/// The widest prefill pass the serving runtime builds, unless
+/// `--prefill-chunk` asks for a narrower one.
+///
+/// A pass decodes every expert its rows route to once, whatever their
+/// number, so the feed-forward's cost a row falls with the width until every
+/// expert's tiles are full: measured on the shipped file, a 1,855-token
+/// prompt prefills at 2,101 tok/s as pieces of at most 512 rows and at 2,927
+/// as one of 2,048. The pass's scratch is 1.4 MiB a row.
+pub const SERVING_PASS_ROWS: usize = 2048;
+
+/// Most sequences one decode pass advances: what the blocks' batched steps
+/// carry in one launch (`kernels::attention::STEP_SLOTS`,
+/// `kernels::gdn::STEP_MAX_BATCH`).
+pub const MAX_BATCHED_DECODES: usize = 8;
+
+/// Most passes the serving runtime runs as one group
+/// ([`Qwen4Pass::run_group`]): one, this forward sharing nothing across a
+/// group; its wide pass takes a whole grant instead.
+pub const SERVING_GROUP_PASSES: usize = 1;
+
+/// Narrowest pass the serving runtime would run in groups. Moot here, with
+/// groups of one.
+pub(crate) const GROUP_MIN_ROWS: usize = MIN_PARTIAL_ROWS;
+
+/// The widths of the prefill passes the serving runtime builds, widest
+/// first, the widest at most `widest`: one wide pass, which runs any piece
+/// from [`MIN_PARTIAL_ROWS`] rows up to its width, and under that a pass at
+/// every power of two.
+pub(crate) fn serving_widths(widest: usize) -> Vec<usize> {
+    let mut widths = Vec::new();
+    let mut width = widest;
+    if width >= MIN_PARTIAL_ROWS {
+        widths.push(width);
+        width = MIN_PARTIAL_ROWS - 1;
+    }
+    width = next_piece(width, width);
+    while width >= 1 {
+        widths.push(width);
+        width /= 2;
+    }
+    widths
+}
+
 /// Fewest positions a wide pass runs as a piece narrower than itself: the
 /// width from which a pass takes the tensor cores, so that a piece runs the
 /// kernels an exact pass of its length would.
@@ -292,7 +338,90 @@ pub struct Qwen4Model {
     engram: Option<EngramWeights>,
 }
 
+fn no_mtp() -> Qwen4Error {
+    err("this build's qwen4exp forward has no MTP block")
+}
+
+/// The HIP forward's drafting entry points, which the shared serving
+/// runtime names: each refuses here, and none is reached, a sequence of
+/// this forward never being live for drafting.
+impl Qwen4Pass {
+    pub fn row_logits(&self) -> Option<&CudaSlice<f32>> {
+        None
+    }
+
+    pub fn run_rows(
+        &mut self,
+        _stream: &Arc<CudaStream>,
+        _model: &Qwen4Model,
+        _state: &mut Qwen4State,
+        _tokens: &[u32],
+    ) -> Result<(), Qwen4Error> {
+        Err(no_mtp())
+    }
+
+    pub fn catch_up(
+        &mut self,
+        _stream: &Arc<CudaStream>,
+        _model: &Qwen4Model,
+        _state: &mut Qwen4State,
+        _tokens: &[u32],
+    ) -> Result<(), Qwen4Error> {
+        Err(no_mtp())
+    }
+
+    pub fn draft(
+        &mut self,
+        _stream: &Arc<CudaStream>,
+        _model: &Qwen4Model,
+        _state: &mut Qwen4State,
+        _token: u32,
+        _step: usize,
+    ) -> Result<(), Qwen4Error> {
+        Err(no_mtp())
+    }
+
+    pub fn end_draft(
+        &mut self,
+        _stream: &Arc<CudaStream>,
+        _state: &mut Qwen4State,
+    ) -> Result<(), Qwen4Error> {
+        Err(no_mtp())
+    }
+}
+
 impl Qwen4Model {
+    /// [`Self::load_with_table`] for a server. The MTP block is the HIP
+    /// build's forward's: asked for here, it is refused.
+    pub fn load_serving(
+        ctx: &Arc<CudaContext>,
+        stream: &Arc<CudaStream>,
+        file: &Arc<GgufFile>,
+        placement: EngramPlacement,
+        table: Option<&Arc<GgufFile>>,
+        host_expert_layers: usize,
+        mtp: bool,
+    ) -> Result<Self, Qwen4Error> {
+        if mtp {
+            return Err(err("this build's qwen4exp forward has no MTP block"));
+        }
+        Self::load_with_table(ctx, stream, file, placement, table, host_expert_layers)
+    }
+
+    /// The MTP block is the HIP build's forward's: never loaded here.
+    pub fn has_mtp(&self) -> bool {
+        false
+    }
+
+    /// A checkpoint's share of the MTP block: none here.
+    pub(crate) fn mtp_carried_floats(&self) -> usize {
+        0
+    }
+
+    /// Whether this build's forward takes a sequence's images: it does not;
+    /// the HIP build's does.
+    pub const SERVES_IMAGES: bool = false;
+
     /// Upload every tensor the trunk reads.
     ///
     /// `file` is the first shard of a `qwen4exp` GGUF. `placement` says where
@@ -305,6 +434,45 @@ impl Qwen4Model {
     ) -> Result<Self, Qwen4Error> {
         let config = ModelConfig::from_gguf(file).map_err(err)?;
         Self::load_with(ctx, stream, file, config, placement)
+    }
+
+    /// As [`Self::load`], with the n-gram table read from `table` in place of
+    /// `file` when one is given, and the routed experts of the first
+    /// `host_expert_layers` layers in host memory. This build reads the table
+    /// from the model file only and holds every expert on the device, and
+    /// refuses either.
+    pub fn load_with_table(
+        ctx: &Arc<CudaContext>,
+        stream: &Arc<CudaStream>,
+        file: &Arc<GgufFile>,
+        placement: EngramPlacement,
+        table: Option<&Arc<GgufFile>>,
+        host_expert_layers: usize,
+    ) -> Result<Self, Qwen4Error> {
+        if table.is_some() {
+            return Err(err(
+                "this build reads the n-gram table from the model file only",
+            ));
+        }
+        if host_expert_layers > 0 {
+            return Err(err("this build holds every routed expert on the device"));
+        }
+        Self::load(ctx, stream, file, placement)
+    }
+
+    /// The attention caches' format. This build holds them in binary16
+    /// only, and refuses another.
+    pub fn set_kv_cache(
+        &mut self,
+        kv: llmcuda_model::config::KvCacheTypes,
+    ) -> Result<(), Qwen4Error> {
+        if kv != llmcuda_model::config::KvCacheTypes::F16 {
+            return Err(err(format!(
+                "this build holds the attention caches in f16 only, not K {} and V {}",
+                kv.k, kv.v
+            )));
+        }
+        Ok(())
     }
 
     /// As [`Self::load`], with a configuration the caller has already read
@@ -684,6 +852,75 @@ impl Qwen4State {
     /// Most positions this state can hold.
     pub fn max_seq(&self) -> usize {
         self.max_seq
+    }
+
+    /// Images are the HIP build's forward's ([`Qwen4Model::SERVES_IMAGES`]):
+    /// this one has no rows or positions to give them.
+    pub fn set_images(
+        &mut self,
+        _stream: &Arc<CudaStream>,
+        _model: &Qwen4Model,
+        _placements: Vec<crate::image::ImagePlacement>,
+        _rows: CudaSlice<f32>,
+        _widest: usize,
+    ) -> Result<(), Qwen4Error> {
+        Err(err("this build's qwen4exp forward takes no images"))
+    }
+
+    /// A sequence here never has images.
+    pub fn clear_images(&mut self) {}
+
+    /// No sequence here is drafted for: the MTP block is the HIP build's.
+    pub fn mtp_live(&self) -> bool {
+        false
+    }
+
+    /// Nothing to hold without the MTP block.
+    pub fn hold(&mut self, _stream: &Arc<CudaStream>) -> Result<(), Qwen4Error> {
+        Err(no_mtp())
+    }
+
+    /// Nothing was held.
+    pub fn take_back(&mut self, _stream: &Arc<CudaStream>) -> Result<(), Qwen4Error> {
+        Err(no_mtp())
+    }
+
+    /// The sequence's images' placements: none.
+    pub fn image_placements(&self) -> &[crate::image::ImagePlacement] {
+        &[]
+    }
+
+    /// Every buffer this state overwrites as it advances, in the order a
+    /// checkpoint holds them (`checkpoint.rs`): each Gated DeltaNet layer's
+    /// recurrent state and convolution inputs, each indexer's open block,
+    /// the n-gram convolution's history.
+    fn each_carried(
+        &self,
+        f: &mut dyn FnMut(&CudaSlice<f32>) -> Result<(), Qwen4Error>,
+    ) -> Result<(), Qwen4Error> {
+        for layer in &self.gdn {
+            f(&layer.recurrent)?;
+            f(&layer.conv)?;
+        }
+        for (_, open) in &self.index {
+            f(open)?;
+        }
+        self.engram_history.as_ref().map_or(Ok(()), f)
+    }
+
+    /// As [`Self::each_carried`], to write them.
+    fn each_carried_mut(
+        &mut self,
+        f: &mut dyn FnMut(&mut CudaSlice<f32>) -> Result<(), Qwen4Error>,
+    ) -> Result<(), Qwen4Error> {
+        for layer in &mut self.gdn {
+            f(&mut layer.recurrent)?;
+            f(&mut layer.conv)?;
+        }
+        for (_, open) in &mut self.index {
+            f(open)?;
+        }
+        self.engram_history.as_mut().map_or(Ok(()), f)
     }
 }
 
@@ -1129,6 +1366,41 @@ impl Qwen4Pass {
         tokens: &[u32],
     ) -> Result<(), Qwen4Error> {
         self.run_inner(stream, model, state, tokens, &mut |_, _, _| {}, true)
+    }
+
+    /// `tokens` — a whole number of [`Self::tokens`] — as that many
+    /// passes, one after another: the same as calling [`Self::run`] on
+    /// each. The HIP forward runs such a group layer by layer, to share
+    /// work done once a layer; this one has none to share.
+    pub fn run_group(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &Qwen4Model,
+        state: &mut Qwen4State,
+        tokens: &[u32],
+    ) -> Result<(), Qwen4Error> {
+        let width = self.tokens;
+        if width == 0 || !tokens.len().is_multiple_of(width) {
+            return Err(err(format!(
+                "a group of {width}-position passes, got {} positions",
+                tokens.len()
+            )));
+        }
+        for pass in tokens.chunks(width) {
+            self.run(stream, model, state, pass)?;
+        }
+        Ok(())
+    }
+
+    /// Room for [`Self::run_group`]: nothing here, which runs a group one
+    /// pass at a time.
+    pub fn reserve_group(
+        &mut self,
+        _stream: &Arc<CudaStream>,
+        _model: &Qwen4Model,
+        _passes: usize,
+    ) -> Result<(), Qwen4Error> {
+        Ok(())
     }
 
     /// As [`Self::run`], handing each named intermediate to `on` as it is

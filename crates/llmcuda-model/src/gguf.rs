@@ -454,6 +454,8 @@ fn load_qwen4(
         sparse_budget,
         sparse_block: sparse_block as u32,
         engram,
-        engram_on_host: false,
+        engram_store: crate::config::EngramStore::Device,
+        vision_on_demand: false,
+        mtp_block: false,
     })
 }

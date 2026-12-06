@@ -45,6 +45,10 @@ nvml-wrapper = "0.13"
 # object from a worker thread: GPUI runs no GTK loop for AppIndicator to use.
 tray-icon = { version = "0.28", optional = true, default-features = false, features = ["ksni"] }
 
+[dev-dependencies]
+# The console's rows are laid out in a test window, without a display.
+gpui = { git = "https://github.com/zed-industries/zed", rev = "971f1868e3adc136f29a993e2f2a740bc6eee93e", features = ["test-support"] }
+
 [build-dependencies]
 # Embeds the `.exe`'s icon on Windows (needs the Windows SDK's `rc.exe`,
 # which a release build of GPUI already requires the SDK for).

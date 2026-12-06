@@ -10,15 +10,28 @@ use std::path::{Path, PathBuf};
 
 use crate::engine::Launch;
 use crate::models::{self, ModelFile, Role};
-use crate::schema::{self, Field, Kind, Section};
+use crate::schema::{self, Field, Kind, Section, Target};
 use crate::scrollbar;
-use crate::settings::{self, Backend, Settings};
+use crate::settings::{self, Backend, Profile, Settings};
 use crate::text_input::{Changed, TextInput};
 use crate::theme;
 use crate::widgets::{self, Tone};
 
 /// Emitted when anything on the form changes.
 pub struct FormChanged;
+
+/// Emitted when the profile card asks for something only the owner of the
+/// settings can do; it answers with [`LaunchForm::show_profile`].
+pub enum ProfileRequest {
+    /// Use the profile of this name.
+    Switch(String),
+    /// Keep the form as a new profile of this name, and use it.
+    Add(String),
+    /// Give the profile in use this name.
+    Rename(String),
+    /// Forget the profile in use.
+    Remove,
+}
 
 pub enum Control {
     Text(Entity<TextInput>),
@@ -35,6 +48,14 @@ pub struct FieldState {
 const DESCRIBED: [&str; 3] = ["model", "mmproj", "spec_dflash"];
 
 pub struct LaunchForm {
+    /// The saved profiles' names and the one in use, as the settings have
+    /// them.
+    profiles: Vec<String>,
+    profile: String,
+    /// The name a new profile, or the one in use, is to take.
+    profile_name: Entity<TextInput>,
+    /// Why the last profile request was refused.
+    profile_notice: Option<String>,
     fields: Vec<FieldState>,
     backend: Backend,
     custom_binary: Entity<TextInput>,
@@ -56,9 +77,12 @@ pub struct LaunchForm {
 }
 
 impl EventEmitter<FormChanged> for LaunchForm {}
+impl EventEmitter<ProfileRequest> for LaunchForm {}
 
 impl LaunchForm {
     pub fn new(settings: &Settings, cx: &mut Context<Self>) -> Self {
+        let (profiles, profile) = (settings.profile_names(), settings.profile.clone());
+        let settings = &settings.launch;
         let mut subscriptions = Vec::new();
         let mut fields = Vec::new();
         for field in schema::fields() {
@@ -123,7 +147,16 @@ impl LaunchForm {
             }
             form.changed(None, cx)
         }));
+        let profile_name = cx.new(|cx| TextInput::new(cx, "a name for a profile", ""));
+        subscriptions.push(cx.subscribe(&profile_name, |form, _, _: &Changed, cx| {
+            form.profile_notice = None;
+            cx.notify();
+        }));
         let mut form = Self {
+            profiles,
+            profile,
+            profile_name,
+            profile_notice: None,
             fields,
             backend: settings.backend,
             custom_binary,
@@ -183,9 +216,53 @@ impl LaunchForm {
         }
     }
 
+    /// What the launch is aimed at: the model's architecture, once its file
+    /// is read, and which build would serve it.
+    pub fn target(&self, cx: &App) -> Target {
+        let model = self
+            .described
+            .get("model")
+            .and_then(|(_, info)| info.as_ref());
+        let binary = settings::resolve_binary(&self.settings_snapshot(cx), self.nvidia_present);
+        let hip = binary.ok().and_then(|path| {
+            let stem = path.file_stem()?.to_str()?.to_ascii_lowercase();
+            match self.backend {
+                // Someone's own binary says which it is only by its name.
+                Backend::Custom if stem.contains("hip") => Some(true),
+                Backend::Custom if stem == "llmcuda" => Some(false),
+                Backend::Custom => None,
+                _ => Some(stem.contains("hip")),
+            }
+        });
+        Target {
+            architecture: model.and_then(|file| file.architecture.clone()),
+            mtp: model.is_some_and(|file| file.mtp),
+            hip,
+        }
+    }
+
+    /// Whether a field goes on the command line: it applies to the decoder
+    /// chosen and the server takes it for this model and build.
+    fn passed(&self, state: &FieldState, spec_type: &str, target: &Target) -> bool {
+        let field = &state.field;
+        let choice_ok = match &state.control {
+            Control::Choice(value) => field.choice_incompatible(value, target).is_none(),
+            _ => true,
+        };
+        field.applies(spec_type) && field.incompatible(target).is_none() && choice_ok
+    }
+
+    /// The decoder a launch runs: the one chosen, or none where the server
+    /// would not take it for this model.
     pub fn spec_type(&self, cx: &App) -> String {
-        self.value("spec_type", cx)
-            .unwrap_or_else(|| "none".to_owned())
+        let none = || "none".to_owned();
+        let chosen = self.value("spec_type", cx).unwrap_or_else(none);
+        let target = self.target(cx);
+        let refused = self.field("spec_type").is_some_and(|state| {
+            state.field.incompatible(&target).is_some()
+                || state.field.choice_incompatible(&chosen, &target).is_some()
+        });
+        if refused { none() } else { chosen }
     }
 
     /// Put a value in a text field, as the Models page does with a path.
@@ -268,11 +345,14 @@ impl LaunchForm {
     /// The arguments and environment a launch passes, without validation.
     pub fn command_line(&self, cx: &App) -> (Vec<String>, Vec<(String, String)>) {
         let spec_type = self.spec_type(cx);
+        let target = self.target(cx);
         let mut args = Vec::new();
         let mut env = Vec::new();
         for state in &self.fields {
             let field = &state.field;
-            if !field.applies(&spec_type) {
+            // An option the server would refuse for this model is kept in
+            // the profile and left off the command line.
+            if !self.passed(state, &spec_type, &target) {
                 continue;
             }
             match &state.control {
@@ -340,14 +420,73 @@ impl LaunchForm {
         })
     }
 
-    fn settings_snapshot(&self, cx: &App) -> Settings {
-        let mut settings = Settings::default();
+    fn settings_snapshot(&self, cx: &App) -> Profile {
+        let mut settings = Profile::default();
         self.store(&mut settings, cx);
         settings
     }
 
+    /// Show `profile` in the form, as [`Self::new`] would have: every
+    /// control takes the profile's value or its default. Secrets, which no
+    /// profile holds, stay as typed. `names` and `name` are the saved
+    /// profiles and the one this is.
+    pub fn show_profile(
+        &mut self,
+        names: Vec<String>,
+        name: String,
+        profile: &Profile,
+        cx: &mut Context<Self>,
+    ) {
+        self.profiles = names;
+        self.profile = name;
+        self.profile_notice = None;
+        self.profile_name
+            .update(cx, |input, cx| input.set_text("", cx));
+        self.backend = profile.backend;
+        self.log_level = profile.log_level.clone();
+        self.custom_binary.update(cx, |input, cx| {
+            input.set_text(profile.custom_binary.clone(), cx)
+        });
+        self.working_dir.update(cx, |input, cx| {
+            input.set_text(profile.working_dir.clone(), cx)
+        });
+        for state in &mut self.fields {
+            let field = &state.field;
+            match (&mut state.control, &field.kind) {
+                (Control::Flag(on), _) => {
+                    *on = profile.flags.get(&field.id).copied().unwrap_or(false);
+                }
+                (Control::Choice(value), Kind::Choice(choices)) => {
+                    *value = profile
+                        .values
+                        .get(&field.id)
+                        .filter(|value| choices.contains(value))
+                        .cloned()
+                        .or_else(|| field.default.clone())
+                        .unwrap_or_else(|| choices[0].clone());
+                }
+                (Control::Text(input), _) if !field.secret => {
+                    let text = profile.values.get(&field.id).cloned().unwrap_or_default();
+                    input.update(cx, |input, cx| input.set_text(text, cx));
+                }
+                _ => {}
+            }
+        }
+        self.described.clear();
+        for id in DESCRIBED {
+            self.describe(id, cx);
+        }
+        self.changed(None, cx);
+    }
+
+    /// Say why a profile request was refused.
+    pub fn set_profile_notice(&mut self, notice: Option<String>, cx: &mut Context<Self>) {
+        self.profile_notice = notice;
+        cx.notify();
+    }
+
     /// Write the form into `settings`, leaving secrets out.
-    pub fn store(&self, settings: &mut Settings, cx: &App) {
+    pub fn store(&self, settings: &mut Profile, cx: &App) {
         settings.backend = self.backend;
         settings.custom_binary = self.custom_binary.read(cx).text().trim().to_owned();
         settings.working_dir = self.working_dir.read(cx).text().trim().to_owned();
@@ -487,6 +626,43 @@ fn field_label(field: &Field) -> Div {
     )
 }
 
+/// A choice's label, with a line for each of its values the server does
+/// not take for this model: which, why, and — when it is the one chosen —
+/// that the launch leaves it out.
+fn choice_label(field: &Field, selected: &str, choices: &[String], target: &Target) -> Div {
+    let refused: Vec<(&String, &'static str)> = choices
+        .iter()
+        .filter_map(|choice| Some((choice, field.choice_incompatible(choice, target)?)))
+        .collect();
+    if refused.is_empty() {
+        return field_label(field);
+    }
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .child(field_label(field))
+        .children(refused.into_iter().map(|(choice, why)| {
+            let note = if choice == selected {
+                format!("{choice}: {why} — the launch uses the default")
+            } else {
+                format!("{choice}: {why}")
+            };
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(widgets::badge("incompatible", theme::amber()))
+                .child(
+                    div()
+                        .text_size(px(theme::TEXT_XS))
+                        .text_color(theme::ink_muted())
+                        .child(note),
+                )
+        }))
+}
+
 /// A row with the label on the left and a compact control on the right.
 fn beside(label: Div, control: impl IntoElement) -> Div {
     widgets::row()
@@ -608,10 +784,11 @@ impl LaunchForm {
     /// How many advanced settings differ from their defaults, the binary,
     /// working directory and log level included.
     fn advanced_changes(&self, spec_type: &str, cx: &App) -> usize {
+        let target = self.target(cx);
         let fields = self
             .fields
             .iter()
-            .filter(|s| s.field.section.advanced() && s.field.applies(spec_type))
+            .filter(|s| s.field.section.advanced() && self.passed(s, spec_type, &target))
             .filter(|s| self.is_changed(s, cx))
             .count();
         let runtime = [
@@ -682,7 +859,7 @@ impl LaunchForm {
                     None,
                     None,
                     "Auto runs the CUDA build when an NVIDIA driver answers, else the HIP build. \
-                     The HIP build serves inkling2_loop only.",
+                     The HIP build serves inkling2_loop and qwen4exp only.",
                 ),
                 backends,
             ))
@@ -723,7 +900,82 @@ impl LaunchForm {
             ))
     }
 
-    fn render_field(&self, state: &FieldState, cx: &mut Context<Self>) -> Div {
+    /// A setting the server does not take for this model or build: its row
+    /// greyed, tagged, and its control out of reach. What it was set to is
+    /// kept, and shown, for a model that does take it.
+    fn render_incompatible(&self, state: &FieldState, why: &'static str, cx: &App) -> Div {
+        let field = &state.field;
+        let id = &field.id;
+        let label = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(div().opacity(0.5).child(field_label(field)))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(widgets::badge("incompatible", theme::amber()))
+                    .child(
+                        div()
+                            .text_size(px(theme::TEXT_XS))
+                            .text_color(theme::ink_muted())
+                            .child(why),
+                    ),
+            );
+        match &state.control {
+            Control::Flag(on) => beside(
+                label,
+                widgets::disabled(widgets::switch(element_id(&["flag", id]), *on)),
+            ),
+            Control::Choice(selected) => {
+                let Kind::Choice(choices) = &field.kind else {
+                    unreachable!("a choice control has a choice field")
+                };
+                if choices.len() <= MAX_SEGMENTS {
+                    let control = widgets::segments().children(choices.iter().map(|choice| {
+                        widgets::segment(
+                            element_id(&["choice", id, choice]),
+                            choice.clone(),
+                            selected == choice,
+                        )
+                        .font_family(theme::mono())
+                    }));
+                    beside(label, widgets::disabled(control))
+                } else {
+                    let control = div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .children(choices.iter().map(|choice| {
+                            widgets::pill(
+                                element_id(&["choice", id, choice]),
+                                choice.clone(),
+                                selected == choice,
+                            )
+                        }));
+                    below(label, widgets::disabled(control), Vec::new())
+                }
+            }
+            Control::Text(input) => {
+                let text = input.read(cx).text().trim().to_owned();
+                let value = widgets::disabled(widgets::readonly_value(if text.is_empty() {
+                    "not set".to_owned()
+                } else {
+                    text
+                }));
+                if matches!(field.kind, Kind::Value { path: true }) {
+                    below(label, value.w_full(), Vec::new())
+                } else {
+                    beside(label, value.w(px(CONTROL_WIDTH)))
+                }
+            }
+        }
+    }
+
+    fn render_field(&self, state: &FieldState, target: &Target, cx: &mut Context<Self>) -> Div {
         let field = &state.field;
         let id = field.id.clone();
         match &state.control {
@@ -739,29 +991,39 @@ impl LaunchForm {
 
                 if choices.len() <= MAX_SEGMENTS {
                     let control = widgets::segments().children(choices.iter().map(|choice| {
-                        widgets::segment(
+                        let segment = widgets::segment(
                             element_id(&["choice", &id, choice]),
                             choice.clone(),
                             selected == choice,
                         )
-                        .font_family(theme::mono())
-                        .on_click(pick(&id, choice, cx))
+                        .font_family(theme::mono());
+                        match field.choice_incompatible(choice, target) {
+                            Some(_) => widgets::disabled(segment).into_any_element(),
+                            None => segment.on_click(pick(&id, choice, cx)).into_any_element(),
+                        }
                     }));
-                    beside(field_label(field), control)
+                    beside(choice_label(field, selected, choices, target), control)
                 } else {
                     let control = div()
                         .flex()
                         .flex_wrap()
                         .gap_2()
                         .children(choices.iter().map(|choice| {
-                            widgets::pill(
+                            let pill = widgets::pill(
                                 element_id(&["choice", &id, choice]),
                                 choice.clone(),
                                 selected == choice,
-                            )
-                            .on_click(pick(&id, choice, cx))
+                            );
+                            match field.choice_incompatible(choice, target) {
+                                Some(_) => widgets::disabled(pill).into_any_element(),
+                                None => pill.on_click(pick(&id, choice, cx)).into_any_element(),
+                            }
                         }));
-                    below(field_label(field), control, Vec::new())
+                    below(
+                        choice_label(field, selected, choices, target),
+                        control,
+                        Vec::new(),
+                    )
                 }
             }
             Control::Text(input) => {
@@ -837,6 +1099,83 @@ impl LaunchForm {
                     .into_any_element()
             }
         }
+    }
+
+    /// The profiles: the saved ones to choose from, and a name to keep the
+    /// form under, or to give the one in use.
+    fn render_profiles(&self, cx: &mut Context<Self>) -> Div {
+        let chosen = div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .children(self.profiles.iter().map(|name| {
+                let wanted = name.clone();
+                widgets::pill(
+                    element_id(&["profile", name]),
+                    name.clone(),
+                    *name == self.profile,
+                )
+                .on_click(cx.listener(move |form, _: &ClickEvent, _, cx| {
+                    if form.profile != wanted {
+                        cx.emit(ProfileRequest::Switch(wanted.clone()));
+                    }
+                }))
+            }));
+        let named = !self.profile_name.read(cx).text().trim().is_empty();
+        let request = |make: fn(String) -> ProfileRequest| {
+            cx.listener(move |form, _: &ClickEvent, _, cx| {
+                let name = form.profile_name.read(cx).text().trim().to_owned();
+                if !name.is_empty() {
+                    cx.emit(make(name));
+                }
+            })
+        };
+        let add = widgets::button("profile-add", "Save as new", Tone::Secondary, named)
+            .on_click(request(ProfileRequest::Add));
+        let rename = widgets::button("profile-rename", "Rename", Tone::Secondary, named)
+            .on_click(request(ProfileRequest::Rename));
+        let several = self.profiles.len() > 1;
+        let remove = widgets::button("profile-remove", "Delete", Tone::Danger, several).on_click(
+            cx.listener(|form, _: &ClickEvent, _, cx| {
+                if form.profiles.len() > 1 {
+                    cx.emit(ProfileRequest::Remove);
+                }
+            }),
+        );
+        widgets::card()
+            .child(widgets::card_header(
+                "Profile",
+                "A named set of everything on this page but the API key. Changes are kept in \
+                 the profile in use; choosing another shows its settings, and a running \
+                 server keeps the ones it started with until it is restarted.",
+            ))
+            .child(widgets::row().child(chosen))
+            .child(below(
+                label_block(
+                    "Name",
+                    None,
+                    None,
+                    "Save as new keeps this page as another profile and uses it. Rename and \
+                     Delete act on the profile in use.",
+                ),
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(self.profile_name.clone())
+                    .child(add)
+                    .child(rename)
+                    .child(remove),
+                self.profile_notice
+                    .iter()
+                    .map(|notice| {
+                        div()
+                            .text_size(px(theme::TEXT_SM))
+                            .text_color(theme::amber())
+                            .child(notice.clone())
+                            .into_any_element()
+                    })
+                    .collect(),
+            ))
     }
 
     /// The command a launch will run: a card whose header says what it runs,
@@ -931,11 +1270,15 @@ impl LaunchForm {
         spec_type: &str,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
+        let target = self.target(cx);
         let rows: Vec<Div> = self
             .fields
             .iter()
             .filter(|s| s.field.section == section && s.field.applies(spec_type))
-            .map(|state| self.render_field(state, cx))
+            .map(|state| match state.field.incompatible(&target) {
+                Some(why) => self.render_incompatible(state, why, cx),
+                None => self.render_field(state, &target, cx),
+            })
             .collect();
         if rows.is_empty() {
             return None;
@@ -1035,6 +1378,11 @@ impl Render for LaunchForm {
             items.push(widgets::callout(format!("Cannot start: {notice}")).into_any_element());
         }
         anchors.push(Anchor {
+            title: "Profile",
+            item: items.len(),
+        });
+        items.push(self.render_profiles(cx).into_any_element());
+        anchors.push(Anchor {
             title: "Command line",
             item: items.len(),
         });
@@ -1092,5 +1440,105 @@ impl Render for LaunchForm {
                             .child(contents),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::TestAppContext;
+
+    use super::*;
+
+    /// A model file as the form would have read it.
+    fn model(architecture: &str, mtp: bool) -> ModelFile {
+        ModelFile {
+            path: PathBuf::from("model.gguf"),
+            size: 0,
+            name: None,
+            architecture: Some(architecture.to_owned()),
+            role: Role::Model { supported: true },
+            details: String::new(),
+            mtp,
+        }
+    }
+
+    /// A profile set up for one model keeps its settings when the form is
+    /// pointed at another, and the launch leaves out what that one refuses.
+    #[gpui::test]
+    fn what_a_model_refuses_stays_off_the_command_line(cx: &mut TestAppContext) {
+        let mut settings = Settings::default();
+        settings.launch.backend = Backend::Hip;
+        for (id, value) in [
+            ("engram", "device"),
+            ("host_expert_layers", "10"),
+            ("cache_type_k", "q8_0"),
+            ("spec_type", "draft-mtp"),
+            ("spec_draft_n_max", "5"),
+            ("port", "8189"),
+        ] {
+            settings
+                .launch
+                .values
+                .insert(id.to_owned(), value.to_owned());
+        }
+        settings
+            .launch
+            .flags
+            .insert("host_embeddings".to_owned(), true);
+        let window = cx.add_window(|_, cx| LaunchForm::new(&settings, cx));
+        let args_for = |cx: &mut TestAppContext, file: Option<ModelFile>| {
+            window
+                .update(cx, |form, _, cx| {
+                    let path = PathBuf::from("model.gguf");
+                    form.described.insert("model".to_owned(), (path, file));
+                    form.command_line(cx).0.join(" ")
+                })
+                .expect("the window is open")
+        };
+
+        // Not read yet: everything as set.
+        let unknown = args_for(cx, None);
+        for flag in [
+            "--engram device",
+            "--host-embeddings",
+            "--spec-type draft-mtp",
+        ] {
+            assert!(unknown.contains(flag), "{flag} in `{unknown}`");
+        }
+
+        // qwen4exp on the HIP build: its own settings, its MTP block's
+        // drafting, and nothing of Inkling's.
+        let qwen4 = args_for(cx, Some(model("qwen4exp", true)));
+        for flag in [
+            "--engram device",
+            "--host-expert-layers 10",
+            "--cache-type-k q8_0",
+            "--spec-type draft-mtp",
+            "--spec-draft-n-max 5",
+            "--port 8189",
+        ] {
+            assert!(qwen4.contains(flag), "{flag} in `{qwen4}`");
+        }
+        assert!(!qwen4.contains("--host-embeddings"), "in `{qwen4}`");
+        // A file of it without the block: no decoder.
+        let bare = args_for(cx, Some(model("qwen4exp", false)));
+        for flag in ["--spec-type", "--spec-draft-n-max"] {
+            assert!(!bare.contains(flag), "{flag} in `{bare}`");
+        }
+
+        // inkling2_loop: the reverse, and no MTP head to draft with, so its
+        // decoder's settings go too.
+        let inkling = args_for(cx, Some(model("inkling2_loop", false)));
+        for flag in ["--host-embeddings", "--cache-type-k q8_0", "--port 8189"] {
+            assert!(inkling.contains(flag), "{flag} in `{inkling}`");
+        }
+        for flag in [
+            "--engram",
+            "--host-expert-layers",
+            "--spec-type",
+            "--spec-draft-n-max",
+        ] {
+            assert!(!inkling.contains(flag), "{flag} in `{inkling}`");
+        }
     }
 }

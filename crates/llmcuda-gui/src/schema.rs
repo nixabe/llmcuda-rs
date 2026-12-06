@@ -105,6 +105,8 @@ impl Section {
                     "cache_type_swa",
                     "host_embeddings",
                     "engram",
+                    "engram_table",
+                    "host_expert_layers",
                 ],
             ),
             (
@@ -170,6 +172,8 @@ fn label(id: &str, long: &str) -> String {
         "cache_type_swa" => "Sliding-window cache type",
         "host_embeddings" => "Embeddings in host memory",
         "engram" => "N-gram table (Engram) placement",
+        "engram_table" => "N-gram table file",
+        "host_expert_layers" => "Expert layers in host memory",
         "spec_type" => "Decoder",
         "spec_dflash" => "Drafter file",
         "ctx_size_draft" => "Drafter context",
@@ -271,6 +275,90 @@ impl Field {
         self.spec_types()
             .is_none_or(|types| types.contains(&spec_type))
     }
+
+    /// Why the server would refuse this option, or pass it over, for
+    /// `target`; `None` for one it takes, and for any option while the
+    /// model's architecture is not known.
+    ///
+    /// These are the server's own preflight rules (`llmcuda-server`'s
+    /// `main.rs`) and its loaders', restated: the form greys an option out
+    /// and leaves it off the command line rather than start a server that
+    /// exits on it.
+    pub fn incompatible(&self, target: &Target) -> Option<&'static str> {
+        let arch = target.architecture.as_deref()?;
+        let (inkling, qwen4) = (arch == INKLING, arch == QWEN4);
+        let id = self.id.as_str();
+        match id {
+            "mmproj" | "image_max_tokens" | "mmproj_on_demand"
+                if qwen4 && target.hip == Some(false) =>
+            {
+                Some("qwen4exp takes images on the HIP build only")
+            }
+            "mmproj_on_demand" if !inkling && !qwen4 => Some("inkling2_loop and qwen4exp only"),
+            "host_embeddings" | "cache_type_swa" | "ctx_size_draft" if !inkling => {
+                Some("inkling2_loop only")
+            }
+            "engram" | "engram_table" | "host_expert_layers" if !qwen4 => Some("qwen4exp only"),
+            "engram_table" | "host_expert_layers" if target.hip == Some(false) => {
+                Some("the HIP build only")
+            }
+            "decision_max_tokens" if arch != DECISION => Some("decision models only"),
+            "cache_ram" if arch == DECISION => Some("a decision model keeps no prefix cache"),
+            "no_jinja" if inkling || arch == K2 => Some("this model needs its chat template"),
+            // qwen4exp drafts with its own MTP block, on the HIP build:
+            // the decoder is offered there, and of its settings those the
+            // block's chain reads.
+            "spec_type" | "spec_draft_n_max" | "spec_draft_n_min" | "spec_draft_p_min"
+                if qwen4 && target.hip != Some(false) =>
+            {
+                None
+            }
+            _ if qwen4 && (id == "spec_type" || self.spec_types().is_some()) => {
+                Some(if target.hip == Some(false) {
+                    "qwen4exp drafts on the HIP build only"
+                } else {
+                    "qwen4exp drafts with its MTP block only"
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Why one value of a choice cannot be chosen for `target`, the field
+    /// itself being one the server takes.
+    pub fn choice_incompatible(&self, choice: &str, target: &Target) -> Option<&'static str> {
+        let arch = target.architecture.as_deref()?;
+        match (self.id.as_str(), choice) {
+            ("spec_type", "draft-mtp") if !target.mtp => Some("this model has no MTP head"),
+            ("spec_type", choice) if arch == QWEN4 && !matches!(choice, "none" | "draft-mtp") => {
+                Some("qwen4exp drafts with its MTP block only")
+            }
+            ("cache_type_k" | "cache_type_v", "q8_0") => {
+                let takes =
+                    arch == K2 || arch == INKLING || (arch == QWEN4 && target.hip != Some(false));
+                (!takes).then_some("this model reads its cache as f16")
+            }
+            _ => None,
+        }
+    }
+}
+
+const INKLING: &str = "inkling2_loop";
+const QWEN4: &str = "qwen4exp";
+const DECISION: &str = "clef";
+const K2: &str = "k2-horizon";
+
+/// What a launch is aimed at, as far as the form knows: which options the
+/// server takes depends on it ([`Field::incompatible`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Target {
+    /// The model file's `general.architecture`; `None` until it is read.
+    pub architecture: Option<String>,
+    /// Whether the model carries a complete MTP head.
+    pub mtp: bool,
+    /// Whether the binary is the HIP build; `None` for one that cannot be
+    /// told, a custom binary's.
+    pub hip: Option<bool>,
 }
 
 /// Every field of the server's command line, in page order: by section,
@@ -367,6 +455,118 @@ pub fn validate(argv: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn target(architecture: &str, hip: bool) -> Target {
+        Target {
+            architecture: Some(architecture.to_owned()),
+            mtp: architecture == "qwen35moe",
+            hip: Some(hip),
+        }
+    }
+
+    fn refused(target: &Target) -> Vec<String> {
+        fields()
+            .into_iter()
+            .filter(|field| field.incompatible(target).is_some())
+            .map(|field| field.id)
+            .collect()
+    }
+
+    #[test]
+    fn nothing_is_incompatible_until_the_model_is_known() {
+        assert!(refused(&Target::default()).is_empty());
+    }
+
+    #[test]
+    fn each_architecture_greys_out_the_others_options() {
+        let has = |list: &[String], id: &str| list.iter().any(|x| x == id);
+        let qwen36 = refused(&target("qwen35moe", false));
+        for id in [
+            "engram",
+            "engram_table",
+            "host_expert_layers",
+            "host_embeddings",
+            "cache_type_swa",
+            "mmproj_on_demand",
+            "ctx_size_draft",
+            "decision_max_tokens",
+        ] {
+            assert!(has(&qwen36, id), "{id} is not Qwen3.6's");
+        }
+        for id in ["mmproj", "spec_type", "spec_draft_n_max", "cache_ram"] {
+            assert!(!has(&qwen36, id), "{id} is Qwen3.6's");
+        }
+
+        let inkling = refused(&target("inkling2_loop", true));
+        for id in ["engram", "host_expert_layers", "no_jinja"] {
+            assert!(has(&inkling, id), "{id} is not Inkling's");
+        }
+        for id in ["host_embeddings", "cache_type_swa", "mmproj", "spec_dflash"] {
+            assert!(!has(&inkling, id), "{id} is Inkling's");
+        }
+
+        let qwen4 = refused(&target("qwen4exp", true));
+        for id in ["mmproj", "image_max_tokens", "mmproj_on_demand"] {
+            assert!(!has(&qwen4, id), "{id} is qwen4exp's on HIP");
+            let cuda = refused(&target("qwen4exp", false));
+            assert!(has(&cuda, id), "{id} is not qwen4exp's on CUDA");
+        }
+        for id in ["spec_dflash", "spec_ngram_n_max", "host_embeddings"] {
+            assert!(has(&qwen4, id), "{id} is not qwen4exp's");
+        }
+        // Its MTP block drafts on the HIP build, and nothing else does.
+        for id in ["spec_type", "spec_draft_n_max", "spec_draft_p_min"] {
+            assert!(!has(&qwen4, id), "{id} is qwen4exp's on HIP");
+            assert!(has(&refused(&target("qwen4exp", false)), id));
+        }
+        let all = fields();
+        let spec = all.iter().find(|f| f.id == "spec_type").expect("a field");
+        let on_hip = target("qwen4exp", true);
+        assert!(spec.choice_incompatible("ngram", &on_hip).is_some());
+        assert!(spec.choice_incompatible("none", &on_hip).is_none());
+        for id in ["engram", "engram_table", "host_expert_layers", "cache_ram"] {
+            assert!(!has(&qwen4, id), "{id} is qwen4exp's on HIP");
+        }
+        // The table and the host experts are the HIP build's alone.
+        let on_cuda = refused(&target("qwen4exp", false));
+        assert!(has(&on_cuda, "engram_table") && has(&on_cuda, "host_expert_layers"));
+        assert!(!has(&on_cuda, "engram"));
+    }
+
+    #[test]
+    fn a_choice_can_be_incompatible_on_its_own() {
+        let all = fields();
+        let field = |id: &str| all.iter().find(|f| f.id == id).expect("a field");
+        let (spec, k) = (field("spec_type"), field("cache_type_k"));
+        assert!(
+            spec.choice_incompatible("draft-mtp", &target("inkling2_loop", true))
+                .is_some()
+        );
+        assert!(
+            spec.choice_incompatible("draft-mtp", &target("qwen35moe", false))
+                .is_none()
+        );
+        assert!(
+            spec.choice_incompatible("ngram", &target("inkling2_loop", true))
+                .is_none()
+        );
+        assert!(
+            k.choice_incompatible("q8_0", &target("qwen35moe", false))
+                .is_some()
+        );
+        assert!(
+            k.choice_incompatible("q8_0", &target("qwen4exp", false))
+                .is_some()
+        );
+        assert!(
+            k.choice_incompatible("q8_0", &target("qwen4exp", true))
+                .is_none()
+        );
+        assert!(
+            k.choice_incompatible("f16", &target("qwen35moe", false))
+                .is_none()
+        );
+    }
 
     #[test]
     fn every_server_flag_has_a_field() {

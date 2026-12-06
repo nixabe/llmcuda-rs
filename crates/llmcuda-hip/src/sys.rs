@@ -44,6 +44,9 @@ pub const EVENT_DISABLE_TIMING: c_uint = 0x2;
 pub const HOST_MALLOC_DEFAULT: c_uint = 0x0;
 /// `hipHostMallocMapped`: the device may read the allocation in place.
 pub const HOST_MALLOC_MAPPED: c_uint = 0x2;
+/// `hipHostMallocNonCoherent`: the device may cache what it reads of the
+/// allocation, which the host must then not change under it.
+pub const HOST_MALLOC_NON_COHERENT: c_uint = 0x8000_0000;
 
 /// `hipFuncAttributeMaxDynamicSharedMemorySize`.
 pub const FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_MEMORY_SIZE: c_int = 8;

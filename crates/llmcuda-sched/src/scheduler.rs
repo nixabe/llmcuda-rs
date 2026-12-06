@@ -150,6 +150,23 @@ impl Scheduler {
         true
     }
 
+    /// Account for `tokens` of a running request's prompt that its engine
+    /// turned out to have computed already, learned after the request's
+    /// first grant: a prefix it resumed from state of its own, where
+    /// [`Self::admit_with_prefix`] is for one known at admission. The
+    /// request's prompt is then complete that much sooner; a grant already
+    /// made is the engine's to cut short at the prompt's end.
+    pub fn credit_prefix(&mut self, id: RequestId, tokens: u32) -> bool {
+        let Some(req) = self.running.iter_mut().find(|req| req.id == id) else {
+            return false;
+        };
+        req.computed_tokens = req
+            .computed_tokens
+            .saturating_add(tokens)
+            .min(req.prompt_tokens);
+        true
+    }
+
     fn attention_blocks_needed(&self, full_seq_len: u32) -> u32 {
         // Speculative decode's verify pass writes its whole fixed window of
         // K/V rows before acceptance truncates anything, so a drafting
@@ -1242,6 +1259,33 @@ mod tests {
         let batch = s.step();
         assert_eq!(batch.prefills[0].tokens, 88);
         assert!(s.step().decodes.len() == 1);
+    }
+
+    #[test]
+    fn a_prefix_credited_after_the_first_grant_shortens_the_prefill() {
+        let mut s = sched(300, 256, 1, 8);
+        s.admit(req(1, 900, 10)).unwrap();
+        // The first grant is made against the whole prompt.
+        let first = s.step().prefills[0].tokens;
+        assert!(first < 400);
+        // The engine resumed at 512, so 388 of the prompt were left to run,
+        // the first grant among them.
+        assert!(s.credit_prefix(RequestId(1), 512));
+        let mut granted = first;
+        loop {
+            let batch = s.step();
+            match batch.prefills.first() {
+                Some(prefill) => granted += prefill.tokens,
+                None => {
+                    assert_eq!(batch.decodes.len(), 1, "the prompt is complete");
+                    break;
+                }
+            }
+        }
+        assert_eq!(granted, 900 - 512);
+        // A credit never runs past the prompt, and needs a running request.
+        assert!(s.credit_prefix(RequestId(1), 10_000));
+        assert!(!s.credit_prefix(RequestId(2), 1));
     }
 
     #[test]

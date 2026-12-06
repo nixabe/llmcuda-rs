@@ -127,6 +127,72 @@ fn default_arena(
     .at_most(full_coverage)
 }
 
+/// How many checkpoints of a `qwen4exp` sequence's recurrent state a worker
+/// keeps in host memory: what `--cache-ram` buys at `bytes_each`, or without
+/// one a share of what the host can spare, and never more than `full`, one
+/// for every retention boundary of every slot.
+fn checkpoints_for(
+    cache_ram: Option<u64>,
+    available: Option<u64>,
+    workers: u64,
+    bytes_each: usize,
+    full: usize,
+) -> usize {
+    let budget = match cache_ram {
+        Some(size::FULL_COVERAGE) => return full,
+        Some(budget) => budget,
+        None => available.map_or(0, |bytes| bytes / DEFAULT_CACHE_RAM_SHARE),
+    };
+    let bought = budget / workers.max(1) / (bytes_each.max(1) as u64);
+    full.min(usize::try_from(bought).unwrap_or(usize::MAX))
+}
+
+/// The preflight's account of `qwen4exp`'s prefix reuse: what the budget
+/// bought, and how far apart that leaves the places a request can resume.
+fn report_checkpoints(
+    checkpoints: usize,
+    sequences: usize,
+    workers: u64,
+    bytes_each: usize,
+    per_slot_context: usize,
+    retention_interval: usize,
+) {
+    let mib = bytes_each as f64 / (1024.0 * 1024.0);
+    info!(
+        "
+cache ram        {:.2} GiB — per worker, {} checkpoints of a sequence's recurrent state at {:.2} MiB",
+        size::gib(checkpoints as u64 * bytes_each as u64 * workers),
+        checkpoints,
+        mib,
+    );
+    if checkpoints == 0 {
+        warn!("                 no checkpoints kept — every request prefills its whole prompt");
+        return;
+    }
+    info!(
+        "                 a sequence that ends stays on the device, and a request that begins as it did resumes at its last checkpoint"
+    );
+    let per_slot = (checkpoints / sequences.max(1)).max(1);
+    let boundaries = per_slot_context.div_ceil(retention_interval.max(1));
+    if per_slot >= boundaries {
+        info!(
+            "                 one every {} tokens, at any depth of a slot's {}",
+            retention_interval, per_slot_context,
+        );
+    } else {
+        // A sequence that outgrows its checkpoints keeps its newest and
+        // thins the rest to twice their spacing, as often as it must.
+        warn!(
+            "                 {} a slot for the {} boundaries of its {} tokens — one every {} tokens to a depth of {}, further apart beyond it; the newest is always kept",
+            per_slot,
+            boundaries,
+            per_slot_context,
+            retention_interval,
+            per_slot * retention_interval,
+        );
+    }
+}
+
 /// Parse the command line, reading an empty `LLMCUDA_*` variable as unset.
 fn parse_args(argv: Vec<String>) -> Args {
     let command = unset_empty_env(Args::command(), |name| std::env::var_os(name));
@@ -428,11 +494,34 @@ fn model_config_for(
 #[cfg(not(feature = "qwen"))]
 fn qwen_model_config(
     path: &std::path::Path,
-    _file: &llmcuda_gguf::GgufFile,
+    file: &llmcuda_gguf::GgufFile,
     config: ModelConfig,
 ) -> Result<(ModelConfig, Option<String>, bool, u64), String> {
+    // `qwen4exp` on the HIP engine, which uploads the file's tensors as the
+    // file stores them. The MTP block is left out here and counted with
+    // `--spec-type draft-mtp`, which loads it. The token embedding stays in
+    // the file mapping; the n-gram table's share is taken off later, with the
+    // rest of where it is held.
+    if config.qwen4.is_some() {
+        let mtp = format!("blk.{}.", config.num_layers);
+        let mtp_available = file
+            .tensor_bytes(&format!("{mtp}nextn.eh_proj.weight"))
+            .is_some();
+        let weights_bytes = file
+            .tensors()
+            .iter()
+            .filter(|t| !t.name.starts_with(&mtp) && t.name != "token_embd.weight")
+            .map(|t| t.n_bytes)
+            .sum();
+        return Ok((
+            config,
+            file.get_str("general.name").map(str::to_owned),
+            mtp_available,
+            weights_bytes,
+        ));
+    }
     Err(format!(
-        "{}: this build of the server serves inkling2_loop only, and the model is `{}`",
+        "{}: this build of the server serves inkling2_loop and qwen4exp only, and the model is `{}`",
         path.display(),
         config.architecture
     ))
@@ -629,10 +718,15 @@ fn main() -> std::process::ExitCode {
     if let Some(q4) = model.qwen4.as_mut() {
         // What its runtime does not do is refused here, by flag, rather
         // than at the first request.
-        let refusal = if !matches!(args.spec_type, SpecType::None) {
-            Some("speculative decoding is not implemented for it; use --spec-type none".to_owned())
-        } else if args.mmproj.is_some() {
-            Some("images are not implemented for it; drop --mmproj".to_owned())
+        let refusal = if matches!(args.spec_type, SpecType::DraftMtp) && cfg!(feature = "qwen") {
+            Some("its MTP block drafts on the HIP build only; use --spec-type none".to_owned())
+        } else if !matches!(args.spec_type, SpecType::None | SpecType::DraftMtp) {
+            Some(
+                "it drafts with its own MTP block only; use --spec-type draft-mtp or none"
+                    .to_owned(),
+            )
+        } else if args.mmproj.is_some() && cfg!(feature = "qwen") {
+            Some("images are implemented for it on the HIP build only; drop --mmproj".to_owned())
         } else {
             None
         };
@@ -640,13 +734,86 @@ fn main() -> std::process::ExitCode {
             error!("model            FAIL — qwen4exp: {why}");
             return std::process::ExitCode::FAILURE;
         }
-        q4.engram_on_host = args.engram == EngramHome::Host;
-    } else if args.engram != EngramHome::Host {
+        q4.vision_on_demand = args.mmproj_on_demand;
+        q4.engram_store = match args.engram {
+            EngramHome::Device => llmcuda_model::config::EngramStore::Device,
+            EngramHome::Host => llmcuda_model::config::EngramStore::Host,
+            EngramHome::Mapped => llmcuda_model::config::EngramStore::Mapped,
+        };
+        if let Some(path) = &args.engram_table {
+            let refusal = if cfg!(feature = "qwen") {
+                Some("this build reads the n-gram table from the model file only".to_owned())
+            } else {
+                match llmcuda_gguf::GgufFile::open(path) {
+                    Err(e) => Some(format!("{}: {e}", path.display())),
+                    Ok(file) => {
+                        let info =
+                            file.tensor("per_layer_token_embd.weight")
+                                .or(match file.tensors() {
+                                    [only] => Some(only),
+                                    _ => None,
+                                });
+                        let want = q4.engram.map(|e| [u64::from(e.row_dim), e.table_rows]);
+                        match (info, want) {
+                            (_, None) => Some("the model has no n-gram table to replace".into()),
+                            (None, _) => Some(format!("{} holds no n-gram table", path.display())),
+                            (Some(i), Some(w)) if i.dims[..] != w[..] => Some(format!(
+                                "{}'s table is {:?}, the model's {w:?}",
+                                path.display(),
+                                i.dims
+                            )),
+                            (Some(i), Some(_)) => {
+                                info!(
+                                    "engram table     {} ({}, in place of the model's)",
+                                    path.display(),
+                                    i.ggml_type.name()
+                                );
+                                None
+                            }
+                        }
+                    }
+                }
+            };
+            if let Some(why) = refusal {
+                error!("model            FAIL — --engram-table: {why}");
+                return std::process::ExitCode::FAILURE;
+            }
+        }
+    } else if args.engram_table.is_some() {
         error!(
-            "model            FAIL — --engram places the n-gram table of a qwen4exp model;              {} has none",
+            "model            FAIL — --engram-table replaces the n-gram table of a qwen4exp model; \
+             {} has none",
             model.architecture
         );
         return std::process::ExitCode::FAILURE;
+    } else if args.engram != EngramHome::Host {
+        error!(
+            "model            FAIL — --engram places the n-gram table of a qwen4exp model; \
+             {} has none",
+            model.architecture
+        );
+        return std::process::ExitCode::FAILURE;
+    }
+    if args.host_expert_layers > 0 {
+        let why = if model.qwen4.is_none() {
+            Some(format!(
+                "a qwen4exp model's routed experts; {} is not one",
+                model.architecture
+            ))
+        } else if cfg!(feature = "qwen") {
+            Some("the HIP build's; this one holds every routed expert on the device".to_owned())
+        } else if args.host_expert_layers > model.num_layers {
+            Some(format!("the model has {} layers", model.num_layers))
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            error!(
+                "model            FAIL — --host-expert-layers {} places {why}",
+                args.host_expert_layers
+            );
+            return std::process::ExitCode::FAILURE;
+        }
     }
     if is_k2 && args.no_jinja {
         error!("K2-Horizon requires its IFM chat template; --no-jinja is unsupported");
@@ -753,10 +920,10 @@ fn main() -> std::process::ExitCode {
             args.cache_type_swa, model.architecture
         );
         return std::process::ExitCode::FAILURE;
-    } else if args.mmproj_on_demand {
+    } else if args.mmproj_on_demand && !is_qwen4 {
         error!(
-            "model            FAIL — --mmproj-on-demand is implemented for inkling2_loop only; \
-             {} keeps its vision tower on the device",
+            "model            FAIL — --mmproj-on-demand is implemented for inkling2_loop and \
+             qwen4exp only; {} keeps its vision tower on the device",
             model.architecture
         );
         return std::process::ExitCode::FAILURE;
@@ -768,19 +935,23 @@ fn main() -> std::process::ExitCode {
         );
         return std::process::ExitCode::FAILURE;
     }
-    if model.kv_cache.is_quantized() && !is_k2 && model.inkling.is_none() {
+    // qwen4exp's q8_0 cache is the HIP forward's; the CUDA one reads f16.
+    let qwen4_q8 = model.qwen4.is_some() && !cfg!(feature = "qwen");
+    if model.kv_cache.is_quantized() && !is_k2 && model.inkling.is_none() && !qwen4_q8 {
         error!(
             "cache            FAIL — --cache-type-k {} --cache-type-v {}: a q8_0 KV cache is \
-             implemented for k2-horizon and inkling2_loop only; {} reads its cache as f16",
+             implemented for k2-horizon, inkling2_loop and (in the HIP build) qwen4exp only; \
+             {} reads its cache as f16 here",
             args.cache_type_k, args.cache_type_v, model.architecture
         );
         return std::process::ExitCode::FAILURE;
     }
-    if model.inkling.is_some() && args.cache_type_k != args.cache_type_v {
+    if (model.inkling.is_some() || model.qwen4.is_some()) && args.cache_type_k != args.cache_type_v
+    {
         error!(
-            "cache            FAIL — --cache-type-k {} --cache-type-v {}: inkling2_loop takes \
-             the two together, both f16 or both q8_0",
-            args.cache_type_k, args.cache_type_v
+            "cache            FAIL — --cache-type-k {} --cache-type-v {}: {} takes the two \
+             together, both f16 or both q8_0",
+            args.cache_type_k, args.cache_type_v, model.architecture
         );
         return std::process::ExitCode::FAILURE;
     }
@@ -994,37 +1165,121 @@ fn main() -> std::process::ExitCode {
             }
         }
     }
-    if model.qwen4.is_some_and(|q4| q4.engram_on_host) {
-        let table = llmcuda_gguf::GgufFile::open(&args.model)
+    // The HIP build (without `qwen`) holds a `device` table in host memory:
+    // its card has no room for it.
+    let engram_store = model.qwen4.map(|q4| q4.engram_store);
+    let off_device = match engram_store {
+        Some(llmcuda_model::config::EngramStore::Device) => cfg!(not(feature = "qwen")),
+        Some(_) => true,
+        None => false,
+    };
+    if off_device {
+        let table = llmcuda_gguf::GgufFile::open(args.engram_table.as_ref().unwrap_or(&args.model))
             .ok()
             .and_then(|f| {
                 f.tensor_bytes("per_layer_token_embd.weight")
+                    .or_else(|| match f.tensors() {
+                        [only] => f.tensor_bytes(&only.name),
+                        _ => None,
+                    })
                     .map(<[u8]>::len)
             })
             .unwrap_or(0) as u64;
         vram.weights_bytes = vram.weights_bytes.saturating_sub(table);
         info!(
-            "\nengram           {:.2} GiB n-gram table held in host memory",
-            size::gib(table)
+            "\nengram           {:.2} GiB n-gram table {}",
+            size::gib(table),
+            if engram_store == Some(llmcuda_model::config::EngramStore::Mapped) {
+                "read through the file mapping"
+            } else {
+                "held in host memory"
+            }
         );
     } else if model.qwen4.is_some() {
         info!("\nengram           n-gram table held on the device");
     }
+    if args.host_expert_layers > 0 {
+        // The routed expert stacks of the first N layers, in host memory.
+        let host: u64 = llmcuda_gguf::GgufFile::open(&args.model)
+            .map(|f| {
+                (0..args.host_expert_layers)
+                    .flat_map(|l| {
+                        ["gate", "up", "down"].map(|m| format!("blk.{l}.ffn_{m}_exps.weight"))
+                    })
+                    .filter_map(|name| f.tensor_bytes(&name).map(<[u8]>::len))
+                    .sum::<usize>() as u64
+            })
+            .unwrap_or(0);
+        vram.weights_bytes = vram.weights_bytes.saturating_sub(host);
+        info!(
+            "experts          {:.2} GiB of routed experts, layers 0..{}, in host memory",
+            size::gib(host),
+            args.host_expert_layers
+        );
+    }
     if let Some(q4) = model.qwen4 {
         // The sparse-attention indexer: a key a block and attention layer
-        // for every position served, and a score a block for each row of
-        // the prefill passes (512 rows and the narrower ones, about twice
-        // that) at the deepest slot.
+        // for every position served, and a score a block for each of the
+        // 64 queries chosen for at once, at the deepest slot.
         let blocks = u64::from(args.total_context / q4.sparse_block.max(1));
         let per_slot = blocks / u64::from(args.slots_per_worker.max(1));
         let keys =
             blocks * u64::from(model.num_attention_layers()) * u64::from(q4.indexer_head_dim) * 4;
-        let scores = per_slot * 1024 * 4;
+        let scores = per_slot * 64 * 4;
         vram.compute_buffer_bytes += keys + scores;
         info!(
             "indexer          {:.2} GiB of block keys and score scratch",
             size::gib(keys + scores)
         );
+        // The MTP block, loaded to draft with: its weights, one more
+        // attention layer's caches, a pass's rows of its input, and a copy
+        // of what a sequence carries, held across a window.
+        if matches!(speculation, Speculation::Mtp) {
+            let prefix = format!("blk.{}.", model.num_layers);
+            let block: u64 = llmcuda_gguf::GgufFile::open(&args.model)
+                .map(|f| {
+                    f.tensors()
+                        .iter()
+                        .filter(|t| t.name.starts_with(&prefix))
+                        .map(|t| t.n_bytes)
+                        .sum()
+                })
+                .unwrap_or(0);
+            let layers = u64::from(model.num_attention_layers()).max(1);
+            let cache = vram.kv_pool_bytes / layers + keys / layers;
+            let rows = args.prefill_chunk.min(512) as u64;
+            let scratch = rows * 3 * u64::from(model.hidden_size) * u64::from(q4.streams) * 4;
+            let held = vram.gdn_state_bytes;
+            vram.weights_bytes += block;
+            vram.kv_pool_bytes += cache;
+            vram.compute_buffer_bytes += scratch + held;
+            info!(
+                "mtp              {:.2} GiB block, {:.2} GiB of caches, {:.2} GiB of scratch and \
+                 held state",
+                size::gib(block),
+                size::gib(cache),
+                size::gib(scratch + held)
+            );
+        }
+        // Its vision tower shares the one card: the projector's weights as
+        // the file holds them. Its activations, which `--image-max-tokens`
+        // sizes, are not counted.
+        if let Some(path) = &args.mmproj {
+            let tower = std::fs::metadata(path).map_or(0, |m| m.len());
+            if args.mmproj_on_demand {
+                info!(
+                    "vision           {:.2} GiB tower on the device only while a request's \
+                     images are encoded: not counted, and needed as headroom then",
+                    size::gib(tower)
+                );
+            } else {
+                vram.weights_bytes += tower;
+                info!(
+                    "vision           {:.2} GiB tower on the device (its activations not counted)",
+                    size::gib(tower)
+                );
+            }
+        }
     }
     let usable = devices[0].total_memory;
     let headroom = vram.headroom_bytes(usable);
@@ -1034,7 +1289,9 @@ fn main() -> std::process::ExitCode {
         size::gib(usable),
         headroom as f64 / (1024.0 * 1024.0 * 1024.0)
     );
-    if args.mmproj.is_some() {
+    if is_qwen4 {
+        // Counted, or said not to be, above.
+    } else if args.mmproj.is_some() {
         info!("                 (excludes the mmproj vision tower, loaded per worker)");
     } else {
         info!("                 (text-only; excludes the ~1.5 GiB vision encoder)");
@@ -1105,8 +1362,19 @@ fn main() -> std::process::ExitCode {
         // resume from a prefix (a restored prefix has no final hidden states
         // for the head to read), so an arena would pin host RAM nothing reads.
         _ if decisions => SnapshotArenaSize::NONE,
-        // qwen4exp's runtime keeps no snapshots.
-        _ if is_qwen4 => SnapshotArenaSize::NONE,
+        // qwen4exp publishes no snapshots: it keeps its sequences on the
+        // device and checkpoints of their recurrent state here, which is
+        // all the arena's states are to it (`qwen4::serve`).
+        _ if is_qwen4 => SnapshotArenaSize {
+            intervals: 0,
+            states: checkpoints_for(
+                args.cache_ram,
+                host_available_bytes(),
+                workers,
+                bytes_per_state,
+                sequences * per_slot_context.div_ceil(retention_interval.max(1)),
+            ),
+        },
         Some(size::FULL_COVERAGE) => full_coverage,
         Some(budget) => for_budget(budget),
         // Default to full coverage, bounded by a share of what the host can
@@ -1122,55 +1390,66 @@ fn main() -> std::process::ExitCode {
             full_coverage,
         ),
     };
-    let cache_ram = arena.bytes(bytes_per_interval, bytes_per_state) * workers;
-    info!(
-        "\ncache ram        {:.2} GiB pinned — per worker, {} intervals at {:.2} MiB and {} recurrent states at {:.2} MiB",
-        size::gib(cache_ram),
-        arena.intervals,
-        bytes_per_interval as f64 / (1024.0 * 1024.0),
-        arena.states,
-        bytes_per_state as f64 / (1024.0 * 1024.0),
-    );
-    // Coverage is the number that predicts whether a conversation keeps
-    // hitting: a slot can restore anywhere inside this many tokens, and
-    // re-prefills from zero beyond it.
-    let coverage_per_slot = arena.intervals / sequences.max(1) * retention_interval;
-    info!(
-        "                 {} tokens of restore coverage per slot, of {} served ({:.0}% of the context)",
-        coverage_per_slot,
-        per_slot_context,
-        100.0 * coverage_per_slot as f64 / per_slot_context.max(1) as f64,
-    );
-    if decisions {
-        info!("                 none kept — a decision model scores each prompt whole");
-        if args.cache_ram.is_some() {
-            warn!("                 --cache-ram is ignored for a decision model");
+    if is_qwen4 {
+        report_checkpoints(
+            arena.states,
+            sequences,
+            workers,
+            bytes_per_state,
+            per_slot_context,
+            retention_interval,
+        );
+    } else {
+        let cache_ram = arena.bytes(bytes_per_interval, bytes_per_state) * workers;
+        info!(
+            "\ncache ram        {:.2} GiB pinned — per worker, {} intervals at {:.2} MiB and {} recurrent states at {:.2} MiB",
+            size::gib(cache_ram),
+            arena.intervals,
+            bytes_per_interval as f64 / (1024.0 * 1024.0),
+            arena.states,
+            bytes_per_state as f64 / (1024.0 * 1024.0),
+        );
+        // Coverage is the number that predicts whether a conversation keeps
+        // hitting: a slot can restore anywhere inside this many tokens, and
+        // re-prefills from zero beyond it.
+        let coverage_per_slot = arena.intervals / sequences.max(1) * retention_interval;
+        info!(
+            "                 {} tokens of restore coverage per slot, of {} served ({:.0}% of the context)",
+            coverage_per_slot,
+            per_slot_context,
+            100.0 * coverage_per_slot as f64 / per_slot_context.max(1) as f64,
+        );
+        if decisions {
+            info!("                 none kept — a decision model scores each prompt whole");
+            if args.cache_ram.is_some() {
+                warn!("                 --cache-ram is ignored for a decision model");
+            }
+        } else if arena.intervals == 0 {
+            warn!("                 no snapshots retained — prefix sharing is off");
+        } else if arena.intervals < full_coverage.intervals {
+            warn!(
+                "                 below full coverage — a conversation deeper than {} tokens re-prefills from zero on every turn",
+                coverage_per_slot
+            );
+            warn!(
+                "                 `--cache-ram full` would take {} intervals and {} states per worker ({:.2} GiB total)",
+                full_coverage.intervals,
+                full_coverage.states,
+                size::gib(full_coverage.bytes(bytes_per_interval, bytes_per_state) * workers),
+            );
         }
-    } else if arena.intervals == 0 {
-        warn!("                 no snapshots retained — prefix sharing is off");
-    } else if arena.intervals < full_coverage.intervals {
-        warn!(
-            "                 below full coverage — a conversation deeper than {} tokens re-prefills from zero on every turn",
-            coverage_per_slot
-        );
-        warn!(
-            "                 `--cache-ram full` would take {} intervals and {} states per worker ({:.2} GiB total)",
-            full_coverage.intervals,
-            full_coverage.states,
-            size::gib(full_coverage.bytes(bytes_per_interval, bytes_per_state) * workers),
-        );
-    }
-    if !decisions && arena.intervals.min(arena.states) < sequences {
-        // The engine keeps one slot per concurrent sequence free before it
-        // will publish anything, so below that line it publishes nothing at
-        // all — and whichever sequence loses the race for the remaining slots
-        // stops retaining for the rest of its life.
-        warn!(
-            "                 fewer snapshots than the {} concurrent sequences per worker — \
-             nothing will be shared, and retention will switch off for whichever sequence \
-             loses the race",
-            args.slots_per_worker
-        );
+        if !decisions && arena.intervals.min(arena.states) < sequences {
+            // The engine keeps one slot per concurrent sequence free before it
+            // will publish anything, so below that line it publishes nothing at
+            // all — and whichever sequence loses the race for the remaining slots
+            // stops retaining for the rest of its life.
+            warn!(
+                "                 fewer snapshots than the {} concurrent sequences per worker — \
+                 nothing will be shared, and retention will switch off for whichever sequence \
+                 loses the race",
+                args.slots_per_worker
+            );
+        }
     }
 
     let model_path = args.model;
@@ -1183,6 +1462,8 @@ fn main() -> std::process::ExitCode {
         draft_n_min: args.spec_draft_n_min as usize,
         draft_p_min: args.spec_draft_p_min,
         mmproj: args.mmproj.clone(),
+        engram_table: args.engram_table.clone(),
+        host_expert_layers: args.host_expert_layers as usize,
         // The runtime's encode buffers are sized in pre-merge patches; the
         // serving ceiling is in post-merge tokens.
         max_image_patches: vision_config.as_ref().map_or(0, |c| {
@@ -1302,6 +1583,27 @@ mod tests {
     use clap::Parser;
 
     const MIB: usize = 1024 * 1024;
+
+    #[test]
+    fn a_checkpoint_budget_is_per_worker_and_stops_at_every_boundary() {
+        // One slot of 200,000 at a boundary every 2,048: 98 of them.
+        let (each, full) = (63 * MIB, 98);
+        let gib = |n: u64| n << 30;
+        let bought = |ram, workers| checkpoints_for(ram, Some(gib(16)), workers, each, full);
+        assert_eq!(bought(Some(gib(2)), 1), 32);
+        assert_eq!(bought(Some(gib(2)), 2), 16);
+        assert_eq!(
+            bought(Some(gib(8)), 1),
+            full,
+            "no more than there are boundaries"
+        );
+        assert_eq!(bought(Some(size::FULL_COVERAGE), 3), full);
+        assert_eq!(bought(Some(0), 1), 0);
+        // No size given: a quarter of what the host can spare, or nothing
+        // when that cannot be read.
+        assert_eq!(bought(None, 1), 65);
+        assert_eq!(checkpoints_for(None, None, 1, each, full), 0);
+    }
 
     #[test]
     fn the_default_arena_floor_is_split_like_a_budget() {

@@ -515,10 +515,30 @@ pub struct Qwen4Config {
     pub sparse_block: u32,
     /// The n-gram hash embedding, when the file has one.
     pub engram: Option<EngramConfig>,
-    /// Whether the n-gram table is held in host memory rather than on the
-    /// device. A serving choice, not a property of the file: the table is a
-    /// third of the weights and a position reads sixteen rows of it.
-    pub engram_on_host: bool,
+    /// Where the n-gram table is held. A serving choice, not a property of
+    /// the file: the table is a third of the weights and a position reads
+    /// sixteen rows of it.
+    pub engram_store: EngramStore,
+    /// Whether the vision tower is put on the device only while a
+    /// request's images are encoded. A serving choice.
+    pub vision_on_demand: bool,
+    /// Whether the MTP block is loaded, to draft with. A serving choice:
+    /// it is weights and a cache the trunk does not need.
+    pub mtp_block: bool,
+}
+
+/// Where a `qwen4exp` model's n-gram table is held while serving.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EngramStore {
+    /// In device memory, with the rest of the weights.
+    #[default]
+    Device,
+    /// Copied into host memory at load.
+    Host,
+    /// Read through the file's memory mapping: from the page cache, or from
+    /// the disk on a miss. Costs no memory of its own, so a table larger
+    /// than the host's free memory can serve from an SSD.
+    Mapped,
 }
 
 impl Qwen4Config {

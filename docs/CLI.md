@@ -49,7 +49,7 @@ does not quietly become "accept every caller".
 | --- | --- | --- | --- |
 | `-m, --model <PATH>` | `LLMCUDA_MODEL` | `models/Qwen3.6-35B-A3B-GGUF/Qwen3.6-35B-A3B-UD-Q6_K_XL.gguf`, relative to the working directory | GGUF model file to load. The architecture comes from the file's own `general.architecture`: `qwen35moe` (Qwen3.6-35B-A3B), `qwen35` (Qwen3.8-27B), `k2-horizon` (K2-Horizon-MoVA-36B-A4B, Q4_K_M or Q6_K) and `clef` (Clef-Flash, a decision model served on `/v1/systemone` only) are implemented, and anything else is refused at preflight by name rather than guessed at. Other quantizations of the two Qwen models are fine. |
 | `--mmproj <PATH>` | `LLMCUDA_MMPROJ` | none | Multimodal projector GGUF (the `mmproj-*.gguf` shipped beside the model). Loads the vision tower on every worker and enables image input; without it the server is text-only and image parts get a 400. See [API.md](API.md#image-input). |
-| `--mmproj-on-demand` | `LLMCUDA_MMPROJ_ON_DEMAND` | off | `inkling2_loop` only: keep the vision tower's weights in host memory and put it on the device only while a request's images are encoded, giving it back after. The resident tower holds its weights and activations sized for `--image-max-tokens`: on a Radeon RX 9070 at the default 1,024, the server measured 0.84 GiB less loaded and idle on demand, and a request with a 512×512 image took 1.7 s either way. Rejected for other architectures. |
+| `--mmproj-on-demand` | `LLMCUDA_MMPROJ_ON_DEMAND` | off | `inkling2_loop`, and `qwen4exp` on the HIP build: keep the vision tower's weights in host memory and put it on the device only while a request's images are encoded, giving it back after. For `qwen4exp` the projector file stays mapped and the tower is built for each request with images; the plan then leaves the tower out and says so, and its 0.84 GiB has to be free at that moment. The resident tower holds its weights and activations sized for `--image-max-tokens`: on a Radeon RX 9070 at the default 1,024, the server measured 0.84 GiB less loaded and idle on demand, and a request with a 512×512 image took 1.7 s either way. Rejected for other architectures. |
 | `--image-max-tokens <N>` | — | `1024` | Most prompt tokens one image may occupy; larger images are resized down to fit. Bounded by the model's own `[8, 4096]` budget. On `/v1/systemone` an image smaller than 64 tokens is grown to 64, as Clef's processor does, and the processor itself would keep up to 16,384. Note this is a *ceiling*; the llama.cpp baseline's `--image-min-tokens 1024` is a floor, so at defaults the two spend image tokens differently. |
 | `--host <HOST>` | `LLMCUDA_HOST` | `127.0.0.1` | Host the HTTP server binds. |
 | `--port <PORT>` | `LLMCUDA_PORT` | `8000` | Port the HTTP server binds. |
@@ -72,7 +72,7 @@ opt-in Responses loop.
 | `--cache-type-swa <TYPE>` | `LLMCUDA_CACHE_TYPE_SWA` | `f16` | `inkling2_loop` only: format of the sliding-window layers' ring caches, `f16` or `q8_0`, independent of `--cache-type-k`/`-v` (which set the full-attention caches). `q8_0` is 17/32 the bytes: 150 MiB less a sequence at prefill passes of up to 1,024 rows. On the IQ2_S file it adds about 0.002 to the mean KL divergence against binary16 caches and costs about 1% of prefill and decode speed ([MODEL.md](MODEL.md#fitting-256k-positions-in-16-gib)). Refused for other architectures. |
 | `-pc, --prefill-chunk <N>` | — | `4096` | Widest prefill pass, in tokens. A pass never straddles a snapshot retention boundary, so outside a decision model a value above the retention interval (2048) changes nothing and builds no wider pass; preflight says so. A decision model runs each prompt whole and uses the full width. |
 | `--host-embeddings` | `LLMCUDA_HOST_EMBEDDINGS` | off | `inkling2_loop` only: keep the token embedding table in host memory instead of on the device (0.46 GiB for a Q8_0 table). A step reads one row a token, widened on the host to the same values. Refused for other architectures. |
-| `--engram <WHERE>` | `LLMCUDA_ENGRAM` | `host` | `qwen4exp` only: where the n-gram embedding table is held — `host` (a page-locked copy in RAM, rows dequantized there and uploaded a pass) or `device` (VRAM, rows gathered by a kernel). The table is 10.7 GiB of a `UD-Q4_K_M` file and the VRAM budget follows the choice; neither reads the disk while serving, and the two serve at the same speed ([BENCHMARKS.md](BENCHMARKS.md#qwen4-35b-a3b-qwen4exp)). `device` is refused for other architectures. See [MODEL.md](MODEL.md#engram-where-the-table-lives). |
+| `--engram <WHERE>` | `LLMCUDA_ENGRAM` | `host` | `qwen4exp` only: where the n-gram embedding table is held — `host` (a page-locked copy in RAM, rows dequantized there and uploaded a pass), `device` (VRAM, rows gathered by a kernel; on the HIP build, which has no room for it, as `host`) or `mapped` (rows read through the file's mapping, from the page cache or the disk). The table is 10.7 GiB of a `UD-Q4_K_M` file and the VRAM budget follows the choice; `host` and `device` read nothing from the disk while serving and serve at the same speed on the CUDA build ([BENCHMARKS.md](BENCHMARKS.md#qwen4-35b-a3b-qwen4exp)). `device` and `mapped` are refused for other architectures. See [MODEL.md](MODEL.md#engram-where-the-table-lives). |
 | `--prefill-slice <N>` | — | the GDN retention interval (2048); a decision model: the prefill chunk | Most prefill tokens one session is granted per step, so several sessions share a step; `0` gives the whole step to one session. A decision model keeps no snapshots, so nothing stops its pass at the retention interval. |
 | `--decision-max-tokens <N>` | — | `16384` | Decision models only: the longest `/v1/systemone` prompt. A longer one is truncated to fit, as the model's reference encoder does; the decision head's workspace is sized for this many positions. |
 | `--cache-ram <SIZE\|full>` | `LLMCUDA_CACHE_RAM` | full coverage, capped at a quarter of the host's available memory | Host RAM the prefix cache may pin for retained snapshots, across all workers. See below. |
@@ -206,6 +206,32 @@ sequences before it starves them, so past the point where live work is
 comfortable the extra buys only a longer history of *other* requests'
 prefixes. [CACHE.md](CACHE.md#why-the-shared-snapshot-cache-yields) has the
 policy.
+
+### qwen4exp
+
+`qwen4exp` publishes no snapshots. Its sequences stay on the device when
+they end, and what `--cache-ram` buys for it is *checkpoints* of a
+sequence's recurrent state in ordinary host memory, one for each retention
+boundary a sequence passes; [MODEL.md](MODEL.md) has how a request resumes
+from one. Preflight prints the count:
+
+```
+cache ram        6.01 GiB — per worker, 98 checkpoints of a sequence's recurrent state at 62.81 MiB
+                 a sequence that ends stays on the device, and a request that begins as it did resumes at its last checkpoint
+                 one every 2048 tokens, at any depth of a slot's 200000
+```
+
+The size is the snapshot layout's figure for a recurrent state, which the
+count is bought at; the load line states what a checkpoint measures.
+
+`full` is one for every boundary of every slot's share of the context, and a
+size buys no more than that. With fewer, a sequence that runs out keeps its
+newest checkpoint — the one a conversation's next turn resumes from — and
+thins the earlier ones to twice their spacing, so a small budget costs
+re-prefill only for a request that parts from the conversation early.
+Without `--cache-ram` it is a quarter of the host's available memory at
+most, and none when that cannot be read; `0` keeps nothing, and every
+request prefills its whole prompt.
 
 ## Speculative decoding
 
@@ -404,6 +430,35 @@ pass does not. At three slots of ~120K it is **−90.8% on decode and −21.8%
 on prefill**, the latter because its catch-up pass runs on every prefill
 chunk; it accepts every token it drafts there and loses anyway.
 See [BENCHMARKS.md](BENCHMARKS.md#speculative-decode-exact-arithmetic-before-acceptance).
+
+#### `qwen4exp`
+
+`qwen4exp` has an MTP block too, and on the HIP build `--spec-type
+draft-mtp` drafts with it; it is the only decoder that model takes. It
+differs from the above in three ways:
+
+- **The window is a whole pass.** The trunk verifies the last token and the
+  drafts as one prebuilt pass, and those are powers of two wide, so
+  `--spec-draft-n-max` serves as 1, 3 or 7 — a value between is rounded
+  down, and so is a chain `--spec-draft-p-min` cut short.
+- **A miss is run again.** The state is copied on the device before the
+  window; if the trunk keeps every draft the block is given the window's
+  rows, and if not the state goes back and the kept rows are run again.
+  Tokens are the trunk's own choices either way, grammar and sampler
+  included.
+- **The block's caches are written from the trunk only.** A chain's rows
+  are scratch; every committed position is given to the block again with
+  the trunk's residual one position back, at prefill and after every step.
+  A sequence with images is not given to the block and decodes a token a
+  step.
+
+It costs the block's weights (0.46 GiB in `UD-IQ2_S`), one more attention
+layer's caches, and a device copy of a sequence's carried state; the plan
+prints them as `mtp`. On a 16 GiB card that holds a 200K context only with
+experts in host memory, that is room the configuration may not have.
+**Not run**: nothing of it has been on a device yet, so whether a draft is
+kept often enough to pay for a miss is unknown; a request logs how many of
+its drafts were kept.
 
 ### `spec-dflash`
 

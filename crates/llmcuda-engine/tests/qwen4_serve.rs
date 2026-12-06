@@ -80,7 +80,11 @@ fn requests_prefill_decode_and_complete_through_the_engine() {
     let mut model = ModelConfig::from_gguf(&file).expect("the configuration reads");
     drop(file);
     let on_host = std::env::var("LLMCUDA_QWEN4_ENGRAM").is_ok_and(|v| v == "host");
-    model.qwen4.as_mut().expect("qwen4exp").engram_on_host = on_host;
+    model.qwen4.as_mut().expect("qwen4exp").engram_store = if on_host {
+        llmcuda_model::config::EngramStore::Host
+    } else {
+        llmcuda_model::config::EngramStore::Device
+    };
     println!(
         "n-gram table {}",
         if on_host {

@@ -169,6 +169,17 @@ __device__ __forceinline__ float kq_dot16(const unsigned char* __restrict__ p, i
         // packed scales.
         uint4 hv = *(const uint4*)p;
         const unsigned int hw[4] = {hv.x, hv.y, hv.z, hv.w};
+        // `get_scale_min_k4` for sub-blocks `2 j4` and `2 j4 + 1` at once:
+        // their bytes of the three scale words are adjacent, so each pair
+        // is one shift, and the six-bit fields of both come out of it
+        // together (llama.cpp's `vec_dot_q4_K_q8_1`, `vecdotq.cuh`). The low
+        // byte of `scp` and `mnp` is the first sub-block's scale and
+        // minimum, the next the second's.
+        int pair = 16 * (j4 & 1);
+        unsigned int p0 = hw[1] >> pair, p1 = hw[2] >> pair, p2 = hw[3] >> pair;
+        unsigned int scp = j4 < 2 ? (p0 & 0x3F3Fu) : ((p2 & 0x0F0Fu) | ((p0 & 0xC0C0u) >> 2));
+        unsigned int mnp = j4 < 2 ? (p1 & 0x3F3Fu)
+                                  : (((p2 >> 4) & 0x0F0Fu) | ((p1 & 0xC0C0u) >> 2));
         float sumd = 0.0f, summ = 0.0f;
         #pragma unroll
         for (int i = 0; i < 2; ++i) {
@@ -180,13 +191,8 @@ __device__ __forceinline__ float kq_dot16(const unsigned char* __restrict__ p, i
             }
             KqSum dot = kq_dot4(w1, a.uh[2 * i + 1], a.um[2 * i + 1], a.ul[2 * i + 1],
                                 kq_dot4(w0, a.uh[2 * i], a.um[2 * i], a.ul[2 * i], KqSum{0, 0, 0}));
-            // `get_scale_min_k4` for sub-block `2 j4 + i`.
-            int sh = 8 * ((2 * j4 + i) & 3);
-            unsigned int b0 = (hw[1] >> sh) & 255u;
-            unsigned int b1 = (hw[2] >> sh) & 255u;
-            unsigned int b2 = (hw[3] >> sh) & 255u;
-            unsigned int sc = j4 < 2 ? (b0 & 63u) : ((b2 & 15u) | ((b0 >> 6) << 4));
-            unsigned int mn = j4 < 2 ? (b1 & 63u) : ((b2 >> 4) | ((b1 >> 6) << 4));
+            unsigned int sc = (scp >> (8 * i)) & 255u;
+            unsigned int mn = (mnp >> (8 * i)) & 255u;
             sumd += a.d8[i] * (kq_value(dot) * kq_small(sc));
             summ += a.fs[i] * kq_small(mn);
         }

@@ -43,6 +43,7 @@ pub mod attention;
 pub mod compare;
 pub mod conv;
 pub mod decision;
+pub mod dflash2;
 pub mod dspark;
 pub mod f16;
 pub mod gdn;

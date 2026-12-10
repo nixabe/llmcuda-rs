@@ -17,6 +17,7 @@
 pub mod attention;
 pub mod decision;
 pub mod dequant;
+pub mod dflash2;
 pub mod dspark;
 pub mod gdn;
 pub mod gdn_chunked;

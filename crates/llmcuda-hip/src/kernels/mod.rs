@@ -33,6 +33,9 @@
 //! and flash decoding, which is every call the drafter makes. Its prefill
 //! entry points load as handles whose launch fails (`dev::kernel`).
 //!
+//! `qwen4exp`'s DFlash2 drafter adds [`dflash2`], its glue, portable the
+//! same way; its products are [`gq`]'s and its attention that decode half.
+//!
 //! One set is this backend's alone: [`gq`], products over weights in any
 //! ggml block format as the file stores them, with llama.cpp's integer
 //! vector dots, and the routed-expert and gated-attention kernels around
@@ -48,6 +51,10 @@ use crate::backend::{Hip, HipDevice, HipError, HipModule};
 #[allow(rustdoc::broken_intra_doc_links)]
 #[path = "../../../llmcuda-cuda/src/kernels/attention.rs"]
 pub mod attention;
+// Its documentation links to neighbours it has in the CUDA crate.
+#[allow(rustdoc::broken_intra_doc_links)]
+#[path = "../../../llmcuda-cuda/src/kernels/dflash2.rs"]
+pub mod dflash2;
 // Its documentation links to neighbours it has in the CUDA crate.
 #[allow(rustdoc::broken_intra_doc_links)]
 #[path = "../../../llmcuda-cuda/src/kernels/dspark.rs"]
@@ -197,7 +204,7 @@ const ATTENTION_SRC: &str = include_str!("native/attention.h");
 /// Kernel sets whose CUDA source is written in the shared dialect alone —
 /// no inline PTX, no tensor-core instruction — and is compiled here as the
 /// launcher carries it.
-pub const PORTABLE_SETS: &[&str] = &["dspark", "gdn chunked"];
+pub const PORTABLE_SETS: &[&str] = &["dflash2", "dspark", "gdn chunked"];
 
 /// What a launcher compiles when this backend has no kernels for its set.
 pub const NO_SOURCE: &str =

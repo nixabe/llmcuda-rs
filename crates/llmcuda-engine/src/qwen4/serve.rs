@@ -357,6 +357,17 @@ impl Qwen4Runtime {
                 .1
                 .reserve_group(&stream, &model, SERVING_GROUP_PASSES)?;
         }
+        // A draft window is one pass, the token and its drafts: a count of
+        // drafts that no prefill width holds gets a pass of its own, so that
+        // `--spec-draft-n-max 2` is a window of three rows and not of two.
+        let window = runtime.mtp_drafts.max(dflash_drafts) + 1;
+        if window > 1
+            && window < passes[0].0
+            && let Some(at) = passes.iter().position(|&(rows, _)| rows < window)
+            && passes[at - 1].0 != window
+        {
+            passes.insert(at, (window, Qwen4Pass::new(&ctx, &stream, &model, window)?));
+        }
         // A draft window's head over every row, made here rather than at a
         // sequence's first window.
         if model.has_mtp() || dflash.is_some() {

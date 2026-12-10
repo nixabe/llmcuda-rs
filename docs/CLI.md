@@ -533,9 +533,12 @@ llmcuda -m Inkling-2-Mini-UD-Q4_K_XL.gguf --spec-type spec-dflash \
 - Its sliding layers' caches are short buffers; its full-attention layer
   keeps 4 KiB a position unless `--ctx-size-draft` bounds it, so unlike
   the Qwen drafter it runs at long context.
-- `--spec-draft-p-min` is ignored (the checkpoint has no confidence head),
-  and a sequence resumed from a prefix snapshot starts with an empty
-  drafter context.
+- `--spec-draft-p-min` is ignored (the checkpoint has no confidence head).
+- A prefix snapshot does not hold the drafter's context. A request that
+  begins as the sequence before it did keeps that sequence's context up
+  to where it resumes; one that resumes any other sequence's prefix starts
+  with an empty context, and drafts little until it has run a few hundred
+  positions of its own.
 
 **On `qwen4exp` the drafter is DFlash2**, on the HIP build only
 (`dflash-Qwen4-35B-A3B-Q8_0.gguf`, Unsloth's conversion of

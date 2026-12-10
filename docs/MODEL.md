@@ -1251,9 +1251,42 @@ over that, so a step's attention does not grow with the context.
   `qwen4_cuda_kernels_differential.rs` on CUDA; the CPU reference has no MTP
   block, so the block as a whole has no differential, only the check that
   a window's rows are the steps' and that a chain leaves a sequence as it
-  found it (`qwen4_reference` on HIP, `qwen4_mtp.rs` on CUDA). **Not run**:
-  none of those device tests, and no request, has been on a device, on
-  either build.
+  found it (`qwen4_reference` on HIP, `qwen4_mtp.rs` on CUDA). On HIP that
+  check and served requests have run, with the block as first released
+  and as re-released on 2026-12-07
+  ([TOOLCHAIN.md](TOOLCHAIN.md#qwen4exp-on-this-card)). **Not run** on the
+  CUDA build: neither its device tests nor a request.
+- <a id="dflash2"></a>**DFlash2 drafting**, on the HIP build only
+  (`qwen4/hip/dflash2.rs`, with `--spec-type spec-dflash`; the CUDA build
+  refuses the file). The drafter is a separate GGUF
+  (`general.architecture = dflash` with a `selector_hidden` tensor;
+  `llmcuda_model::dflash2`): five layers, 2,048 wide, 16 query and 2
+  key-value heads of 128, every layer's window sliding over 2,048
+  positions, and no embedding or output matrix of its own. Its context is
+  the trunk's: the mixed rows that the blocks of layers 20, 24, 28, 32 and
+  36 read, side by side through `fc` and a norm, then through each drafter
+  layer's own key and value projections into that layer's cache. The
+  trunk's pass does the first half as it runs — `fc` is cut into its five
+  taps' columns at load and each tapped layer adds its product into one
+  feature row a position — so no tapped layer's rows are held, and only
+  the last window of a prompt is tapped. A block is the last token and up
+  to seven mask tokens at the positions that follow, causal over the
+  context and itself; each sublayer's input and output pass through a
+  two-tap convolution along the block whose weights are a learned base
+  plus a projection of the normed input, a group of 16 channels at a time
+  (`df2_conv`). The trunk's output matrix gives each masked row logits;
+  the sixteen largest (`df2_top_k`) are rescored on the host with a
+  rank-256 pairing of each candidate and the token chosen before it, read
+  a row at a time from the drafter's two selector tables in its file's
+  mapping, and the best is taken, left to right. Verification is the MTP
+  block's window, with the same copy of the carried state to go back to.
+  Follows llama.cpp at `6dfe9daa38d` (`src/models/dflash2.cpp`,
+  `common/speculative.cpp`) and, for which rows of this model are the
+  taps, unslothai/llama.cpp PR 544. The two kernels are held to
+  `llmcuda_kernels::dflash2` by `dflash2_kernels_differential`; the
+  drafter as a whole has no differential — it has no CPU reference — and
+  what it was checked by is that a server's requests keep the share of its
+  drafts its authors report. A sequence with images does not draft.
 - **Not implemented**, and refused at preflight or admission rather than
   approximated: the shared prefix tree's snapshots (nothing is published to
   it, and no snapshot arena is pinned), speculative decoding by anything but

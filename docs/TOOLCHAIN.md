@@ -379,6 +379,7 @@ binary16 for a pass of 16 or more (`gq_mma.h`).
 | Serving | `llmcuda-hip -m <shard 1> --engram mapped -c 8192 -s 1` loads and answers; a needle at 7,748 tokens (sparse attention) was recalled. `--engram-table <gguf>` serves a table from another file |
 | Serving 200K | `llmcuda-hip -m <shard 1> -c 200704 -s 1 --cache-type-k q8_0 --cache-type-v q8_0 --host-expert-layers 11 --engram host` (plan 14.74 GiB of 15.92). A needle 700 notes into a 187,111-token prompt was recalled; streamed at 187,120 tokens, first token 189.3 s (988 tokens/s), then 72.3 tokens/s for 276 tokens of coherent text — measured before a grant's routed experts ran as one product, and not since. With `-c 131072 --host-expert-layers 8 --prefill-chunk 2048 --cache-ram 8GiB`, a needle 700 notes into a 118,743-token prompt was recalled: first token 79.3–79.5 s (1,494–1,498 tokens/s), then 90.1–90.6 tokens/s |
 | Speed | `bench_qwen4`, device time: prefill 1,576 positions/s over 4,096 in passes of 512; decode 8.1 ms a step after 512 and 8.4 after 4,096, by the host clock unprofiled; in the 200K configuration 1,508 positions/s over 200,704 by the wall clock (passes of 512 four at a time, `--group 4`, as the server runs a grant) and 12.3 ms a step after them; one run each. [BENCHMARKS.md](BENCHMARKS.md#on-hip-one-radeon-rx-9070-ud-iq2_s) has where the time goes |
+| Drafting | Slower than plain decode but for verbatim copy. Greedy, 300 tokens (400 for copy), `-c 8192 -s 1 --engram mapped`, streamed tokens over the time from the first, two requests a launch, launches in turn; prompts story / chat / code / copy a passage twice / JSON extraction / summary of a 7,037-token document. No drafter, three launches: 101–125 / 104–125 / 115–126 / 123–125 / 119–125 / 110–120 tokens/s. DFlash2, block of 8 (`--spec-draft-n-max 7`): 54 / 49–50 / 64–65 / 169–171 / 84–85 / 60–61, keeping 27 / 22 / 32 / 89 / 50 / 35% of its drafts (2.9 / 2.6 / 3.3 / 7.2 / 4.5 / 3.4 tokens a pass); with `--spec-draft-p-min 0.7`: 81–82 / 85–86 / 101 / 186 / 117 / 82, keeping 86–100%. MTP as re-released 2026-12-07, `--spec-draft-n-max 2`: 59–67 / 64–71 / 74–79 / 109 / 83–87 / 79–82, keeping 55 / 63 / 69 / 96 / 78 / 76% (2.1–2.9 tokens a pass); with p-min 0.7: 81–83 / 80–82 / 93 / 106–107 / 99–100 / 88; at 1 draft 72–87, at 3 59–118, at 7 47–64 and 148 on copy. MTP as first released, 2 drafts: 60–62 / 60–62 / 65–66 / 87–89 / 72–73 / 67–68, keeping 51–85%. A 13,795-token prompt at `-c 16384`: 114–118 without, DFlash2 52–53 and 77–78 gated; the MTP block does not fit there (plan 16.01 GiB of 15.92). A 70,656-token prompt at `-c 106496 --cache-type-k q8_0 --cache-type-v q8_0 --host-expert-layers 11`, three requests a launch: 83–85 without (two launches), DFlash2 37–43 and 65–70 gated (keeping 85–89%), the re-released MTP at 2 drafts 67–68 and 77–79 gated (keeping 77% and 96%). A window's rows are a pass's, which differ from steps' by rounding (`qwen4_reference`: cosine 0.9948 at the fourth row), so drafted text is not plain decode's text: of the six prompts only the copy matched. The load log's device count: DFlash2 298 MiB and 15 MiB a sequence; the MTP block 466 MiB of weights and 48 MiB more of passes, besides its caches |
 
 **200K on this card.** The trunk and a 200K sequence do not fit beside
 the desktop's ~3.2 GiB, so the configuration above takes the caches to
@@ -394,6 +395,15 @@ normal speed only since its rows are prefetched a pass at once), not at
 200K. One run of about twenty (`--engram mapped`, prefetching) ran its
 expert stage at half speed, 2.9 s over 4,096 positions against 1.5;
 no cause was isolated.
+
+**Past 200K.** With the desktop at about 1.3 GiB of the card, plain decode
+at `-c 200704 --cache-type-k q8_0 --cache-type-v q8_0 --host-expert-layers
+10 --engram mapped` took a 199,847-token prompt three times over (plan
+14.81 GiB of 15.92, 14,574 MiB dedicated by the system's counter; first
+token 142 s, then 80–83 tokens/s), and at `-c 301056` with 11 layers in
+host memory a 282,504-token one twice (plan 15.70 GiB, 15,490 MiB
+dedicated; 212 s, then 76–78 tokens/s). The second leaves nothing for a
+desktop that takes more. Two or three requests each, not a soak.
 
 Not done: a comparison with llama.cpp on this card and file (no capture,
 no head-to-head), more than one slot, prefix sharing, and the quant's own

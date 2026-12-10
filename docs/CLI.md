@@ -247,7 +247,7 @@ weight-read pass. It ships as `none`.
 | `ngram-map-k` | llama.cpp's key-n-gram map, drafting from the newest key match | works; see below |
 | `ngram-map-k4v` | as `ngram-map-k`, but tracking four continuations per key and drafting only a dominant one | works; see below |
 | `draft-mtp` | the model's own multi-token-prediction head | works; see below |
-| `spec-dflash` | a trained block drafter in a separate GGUF (`--spec-dflash`): DFlash for `qwen35moe`, DSpark for `inkling2_loop` | works; see below |
+| `spec-dflash` | a trained block drafter in a separate GGUF (`--spec-dflash`): DFlash for `qwen35moe`, DSpark for `inkling2_loop`, DFlash2 for `qwen4exp` (HIP build) | works; see below |
 
 Whatever the type, **the output is the same**. A drafted token is accepted
 only if it equals the token the target model itself chose there — its argmax
@@ -434,14 +434,17 @@ See [BENCHMARKS.md](BENCHMARKS.md#speculative-decode-exact-arithmetic-before-acc
 #### `qwen4exp`
 
 `qwen4exp` has an MTP block too, and on either build `--spec-type
-draft-mtp` drafts with it; it is the only decoder that model takes. It
+draft-mtp` drafts with it. On the HIP build it also takes a DFlash2
+drafter ([`spec-dflash`](#spec-dflash)); it takes no other decoder. It
 differs from the above in three ways:
 
 - **The window is a whole pass.** The trunk verifies the last token and the
-  drafts as one prebuilt pass, and those are powers of two wide (up to 32
-  on the CUDA build, whose next is the 2,048-row prefill pass), so
-  `--spec-draft-n-max` serves as 1, 3, 7, 15 or 31 — a value between is
-  rounded down, and so is a chain `--spec-draft-p-min` cut short.
+  drafts as one prebuilt pass. The prefill passes are powers of two wide
+  (up to 32 on the CUDA build, whose next is the 2,048-row prefill pass),
+  and `--spec-draft-n-max` gets a pass of its own when it is not one less
+  than a power of two, so `2` is a window of three rows. A chain
+  `--spec-draft-p-min` cut short is rounded down to the widest pass it
+  fills.
 - **A miss is run again.** The state is copied on the device before the
   window; if the trunk keeps every draft the block is given the window's
   rows, and if not the state goes back and the kept rows are run again.
@@ -458,10 +461,15 @@ It costs the block's weights (0.46 GiB in `UD-IQ2_S`), one more attention
 layer's caches, and a device copy of a sequence's carried state; the plan
 prints them as `mtp`. On a 16 GiB card that holds a 200K context only with
 experts in host memory, that is room the configuration may not have.
-**Not run**: nothing of it has been on a device yet, on either build, so
-whether a draft is
-kept often enough to pay for a miss is unknown; a request logs how many of
-its drafts were kept.
+A request logs how many of its drafts were kept and in how many windows.
+
+It has run on the HIP build only, and there **it is slower than not
+drafting** on every prompt tried but verbatim copying: a pass costs that
+card about in proportion to its rows, so two tokens a pass do not pay for
+a three-row window and a miss run again. The numbers, for the block as
+Unsloth re-released it on 2026-12-07 and as it was before, are in
+[TOOLCHAIN.md](TOOLCHAIN.md#qwen4exp-on-this-card). **Not run** on the
+CUDA build.
 
 ### `spec-dflash`
 
@@ -528,6 +536,32 @@ llmcuda -m Inkling-2-Mini-UD-Q4_K_XL.gguf --spec-type spec-dflash \
 - `--spec-draft-p-min` is ignored (the checkpoint has no confidence head),
   and a sequence resumed from a prefix snapshot starts with an empty
   drafter context.
+
+**On `qwen4exp` the drafter is DFlash2**, on the HIP build only
+(`dflash-Qwen4-35B-A3B-Q8_0.gguf`, Unsloth's conversion of
+`RadixArk/Qwen4-35B-A3B-Dflash2`): five layers that read the trunk's
+hidden states at five of its layers, a dynamic convolution around each
+sublayer, the trunk's own output matrix, and a selector that picks among
+each position's sixteen largest candidates given the token before.
+[MODEL.md](MODEL.md#dflash2) describes it.
+
+```sh
+llmcuda-hip -m Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf --spec-type spec-dflash \
+  --spec-dflash dflash-Qwen4-35B-A3B-Q8_0.gguf --spec-draft-n-max 7 --spec-draft-p-min 0.7
+```
+
+- `--spec-draft-n-max 7` is its trained block of 8, the last token and
+  seven drafts; a larger ask is cut to that. The window, the miss and the
+  sequences that do not draft are as under [`draft-mtp`](#qwen4exp-1).
+- `--spec-draft-p-min` ends a block before the first token the selector
+  gives less than that among its candidates. Without it most of a block is
+  thrown away on ordinary text; `0.7` was the best of 0.5, 0.7 and 0.9.
+- Its layers' windows slide over the last 2,048 positions, so it costs the
+  same at any context: 0.27 GiB of weights and 15 MiB a sequence. Only the
+  last window of a prompt is given to it.
+- On the one card it has run on it is **slower than not drafting** except
+  where the output repeats its context; see
+  [TOOLCHAIN.md](TOOLCHAIN.md#qwen4exp-on-this-card).
 
 ## Validation happens at preflight, not at first request
 

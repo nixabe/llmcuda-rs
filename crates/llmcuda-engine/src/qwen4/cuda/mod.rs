@@ -952,7 +952,7 @@ pub struct Qwen4Pass {
     mask_words: usize,
     /// Whether the masked read steps over the key tiles no row of a query
     /// tile reads. On; `LLMCUDA_QWEN4_SKIP=0` scans them, for A/B. The two
-    /// are the same bits (`qwen4_kernels_differential.rs`).
+    /// are the same bits (`qwen4_cuda_kernels_differential.rs`).
     skip_unread: bool,
 
     engram_rows: CudaSlice<i32>,
@@ -1396,8 +1396,8 @@ impl Qwen4Pass {
     /// A narrow pass runs its mixers one operation a launch here, so that
     /// each has its tensor to hand over; [`Self::run`] runs them in two
     /// launches that never write the gate. The two agree to a reduction's
-    /// order (`qwen4_kernels_differential.rs`, and `qwen4_forward.rs` at the
-    /// logits).
+    /// order (`qwen4_cuda_kernels_differential.rs`, and `qwen4_forward.rs`
+    /// at the logits).
     pub fn run_with_waypoints(
         &mut self,
         stream: &Arc<CudaStream>,

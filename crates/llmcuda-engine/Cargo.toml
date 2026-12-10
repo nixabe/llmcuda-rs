@@ -390,6 +390,10 @@ name = "prefix_pass"
 required-features = ["cuda"]
 
 [[test]]
+name = "qwen4_cuda_kernels_differential"
+required-features = ["cuda"]
+
+[[test]]
 name = "qwen4_forward"
 required-features = ["cuda"]
 

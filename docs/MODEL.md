@@ -1217,7 +1217,7 @@ over that, so a step's attention does not grow with the context.
   one Qwen3.6's images use; the indexer's kernels normalize an image
   sequence's keys and queries without rotating and `q4s_mrope_rotate`
   turns them, its differential against `apply_imrope` in
-  `qwen4_kernels_differential.rs`. An image sequence steps alone, never in
+  `qwen4_cuda_kernels_differential.rs`. An image sequence steps alone, never in
   a batched decode. **Not run**: the kernels' differentials for image
   positions and a request with an image have not been run on a device, on
   either build.
@@ -1248,7 +1248,7 @@ over that, so a step's attention does not grow with the context.
   A drafting sequence steps alone, so with `draft-mtp` the CUDA build
   decodes no sequences together. The input kernel is held to
   `llmcuda_kernels::qwen4::mtp_input` by `gq_differential` on HIP and
-  `qwen4_kernels_differential.rs` on CUDA; the CPU reference has no MTP
+  `qwen4_cuda_kernels_differential.rs` on CUDA; the CPU reference has no MTP
   block, so the block as a whole has no differential, only the check that
   a window's rows are the steps' and that a chain leaves a sequence as it
   found it (`qwen4_reference` on HIP, `qwen4_mtp.rs` on CUDA). **Not run**:

@@ -35,13 +35,13 @@
 //! product is `- dmin * m * sum(x)` over that sub-block. The activations are
 //! int8 with one scale per 32, so `sum(x)` is that scale times an integer
 //! sum: one float per token and sub-block, computed once a layer
-//! ([`MoeKqKernels::block_sums`], or by the gate/up kernel as it quantizes
+//! (`MoeKqKernels::block_sums`, or by the gate/up kernel as it quantizes
 //! its own output) and staged beside the activation scales. The inner loop
 //! pays one multiply-add per accumulator and sub-block for it.
 //!
 //! # The narrow pass
 //!
-//! A pass narrower than [`MIN_TOKENS`] stays in fp32, and has kernels of its
+//! A pass narrower than `MIN_TOKENS` stays in fp32, and has kernels of its
 //! own here too (`kq_ffn_gemv_*`, `kq_down_gemv_*`) for Q4_K, Q5_K and
 //! IQ4_XS — Q6_K has [`super::moe`]'s. The `*_community` kernels they stand
 //! in for decode a format by a runtime ladder, a byte at a time, with its

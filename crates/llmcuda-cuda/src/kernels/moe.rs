@@ -4982,7 +4982,7 @@ impl MoeKernels {
     /// one token the dispatch genuinely needs a grid, so it stays two calls.
     ///
     /// `formats` are the routed stacks' formats, gate, up and down, as
-    /// [`Self::expert_ffn`] and [`Self::expert_down`] will be given them: a
+    /// `Self::expert_ffn` and `Self::expert_down` will be given them: a
     /// narrow batch skips the dispatch table only when both stages will run
     /// the flat kernels, which is not a property of the width alone. A
     /// community format takes the bucketed kernels at every width, and with

@@ -886,7 +886,7 @@ deferred, not rejected:
   at 32-slot tiles it is 6,144 slots, about 190 MiB less. The tile is the
   dispatch's own and the backend's to choose (`dev::dispatch_tile`), and
   the dispatch, gather, SiTU and combine kernels take it as an argument.
-  HIP has a grouped GEMM block for 32-token tiles and uses it up to 64
+  HIP has a grouped GEMM block for 32-token tiles and uses it up to 128
   pairs an expert ([TOOLCHAIN.md](TOOLCHAIN.md#hip-the-amd-backend)); the
   CUDA block is 128 tokens and nothing else, so CUDA's rows above stand.
 

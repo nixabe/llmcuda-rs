@@ -268,8 +268,8 @@ Three mechanisms, each chosen so that CUDA's source is the source:
 | Serving | `llmcuda-hip -s 1 -c 200704 --cache-type-k q8_0 --cache-type-v q8_0 --host-embeddings --prefill-chunk 256` loads and answers; a 185,060-token prompt was prefilled and a fact from its first line recalled |
 | Determinism | Greedy output identical across repeats, across a resumed prefix, and between prefill chunks of 256 and 96, on three prompts |
 | Memory | The server's own dedicated memory by the OS counter, at 200,704 positions, q8_0 caches, host embeddings, the drafter and `--mmproj-on-demand`, loaded and idle: 10,641 MiB at `--prefill-chunk 512`, a chunk of 256 156 MiB less and 1,024 321 more; the drafter's 98 MiB Markov table is in mapped host memory (`Backend::upload_host_resident`); 10.4 GiB after short requests, text or image, freed memory going back (`GPU_RESOURCE_CACHE_SIZE`, below). A sequence's caches are allocated at admission for its whole length: during a 188,518-token request the counter read 14.17 GiB in both drafter settings measured, 0.25 GiB apart in what they allocate, so it reads as a ceiling the OS set beside the desktop's 4.3 GiB rather than the process's size |
-| Speed, decode | `bench_inkling <depth> 64 1`, q8_0 caches, ms a step: 11.95–12.05 at 2,048 (three runs), 13.6–13.8 at 32,768, 19.9–20.2 at 196,608. Through the server, 400 tokens after a short prompt: 78.3–78.7 tok/s plain, measured before the commits that took the step from 13.0 ms to 12.0 |
-| Speed, prefill | `bench_inkling <depth> 64 1`, q8_0 caches, tok/s over the whole prompt by `--prefill-chunk`: at 32,768, 1,190 at 256, 1,442 at 512, 1,602 at 1,024; at 196,608, 828 at 512 and 867 at 1,024. A pass's scratch grows with the chunk |
+| Speed, decode | `bench_inkling <depth> 64 1`, q8_0 caches, ms a step: 11.95–12.05 at 2,048 (three runs), 12.6–13.0 at 32,768, 19.9–20.2 at 196,608. Through the server, 400 tokens after a short prompt: 78.3–78.7 tok/s plain, measured before the commits that took the step from 13.0 ms to 12.0 |
+| Speed, prefill | `bench_inkling <depth> 64 1`, q8_0 caches, tok/s over the whole prompt by `--prefill-chunk`: at 32,768, 1,378–1,385 at 256, 1,642–1,653 at 512, 1,811 at 1,024 and 1,762–1,778 at 2,048; at 196,608, not measured since the Q8_0 records and the wide expert block, 828 at 512 and 867 at 1,024. A pass's scratch grows with the chunk |
 | Drafter | `--spec-type spec-dflash --spec-dflash dspark-Inkling-2-Mini-Q8_0.gguf --spec-draft-n-max 7 --ctx-size-draft 32768`: output identical to plain decoding on three prompts of 400 tokens. Its kernels pass `attention_decode_differential` and `dspark_kernels_differential`; `inkling_dspark`'s sliding-cache case passes over 17,900 positions, on both sides of the generic decode attention's 16,384-key switch |
 | Image input | `--mmproj mmproj-F16.gguf` (`unsloth/Inkling-2-Mini-GGUF`): the device tower against the CPU reference at three image sizes, cosine 0.99999 (`inkling_vision`); through the server, two generated pictures (a red disc on blue, the digits "7 3 9") answered correctly and identically on repeat |
 
@@ -471,9 +471,32 @@ not from the roofline.
   small tile.** At the CUDA block's 128 slots a 256-row pass is 2,048
   pairs in 18,432 slots, and the expert scratch and the grouped GEMM's
   work are by the slot. A second block of four waves over 32 tokens is
-  used up to 64 pairs an expert (`dev::dispatch_tile`): 190 MiB less and
-  1,112 → 1,281 tok/s at 256 rows, level at 1,024, and 4% slower at 2,048,
-  where a wide tile's waves contract twice the tokens for one unpack.
+  used up to 128 pairs an expert (`dev::dispatch_tile`): 190 MiB less and
+  1,112 → 1,281 tok/s at 256 rows, level at 1,024.
+- **The wave matrix multiply is not what bounds a GEMM; the lines its
+  loads touch are.** Sixteen multiplies a step on operands in registers
+  are 82–85 T MAC/s (`hip_wmma`), and with the activations loaded 77–79.
+  Q8_0 weights loaded as stored, a lane a row, sixteen row fragments
+  2,304 bytes apart: 8 streaming an 8,608-row matrix and 30–39 from
+  cache. The same bytes with a 16-row tile's block of 32 contiguous
+  (`Q8_RECORDS`: 512 bytes a tile a block and its sixteen scales
+  together, a lane's one 16-byte load serving both steps of the block):
+  44–52. The dense Q8_0 matrices are uploaded that way
+  (`kernels::hgemm::q8_records`), read by the prefill GEMM and the decode
+  GEMM alike and bit for bit what the stored rows give. `hip_hgemm`, 1,024
+  tokens: the 8,608-row projection pack 0.78 → 0.52 ms, q or gate 0.33 →
+  0.17, k or v 0.21 → 0.09; in the model the q, gate, k and v stage of a
+  32,768-token prefill 7.6 → 6.2 s. Activations are the other way about:
+  row-major they cost 5% and tile-major 16-by-16 nothing from cache, but
+  a third of the rate once the tiles pass the cache (65,536 tokens).
+- **A loop over a wave's operands is unrolled by name or not at all.**
+  The prefill GEMM's loop over four weight operands stayed a loop, its
+  operands in scratch memory: an IQ2_S gate and up at 64 rows a wave took
+  10.1 s of a prefill of 8,192 where unrolled (`#pragma unroll`) it takes
+  2.7. Unrolled, that block is the better one for IQ2_S at 32-slot tiles
+  (`dev::grouped_wide`): an activation load for four operands, not two,
+  3.35 → 2.74 s; Q2_0 and NVFP4, half the contraction, are level or
+  slower with it.
 
 Measured and not kept:
 
@@ -486,6 +509,11 @@ Measured and not kept:
 | Device-side graph replay of a decode step | 1.44–1.97 µs a launch replayed against 1.46–1.95 queued, three grid sizes |
 | Sixteen or twenty-four iterations' loads ahead in the decode glue kernels (`DEC_AHEAD`) | 12.6–12.8 ms a step against 12.47 at eight |
 | 32-bit offsets for the decode GEMM's codebook table loads, for scalar-base addressing | No change in a step |
+| A grouped GEMM wave of one weight operand by eight token tiles at 128-slot tiles, an unpack for eight multiplies where it was for four | Gate and up 5.78–5.79 s → 6.27–6.31 and down 3.24–3.25 → 3.68–3.75 over a prefill of 16,384 at chunk 2,048, two interleaved pairs. The unpack is not what bounds it |
+| 128 weight rows a wave (eight operands by two token tiles) for IQ2_S at 32-slot tiles | Gate and up 2.75 → 3.84 s over a prefill of 8,192 at chunk 1,024, two pairs: 26 scratch accesses, eight operands' unpacks past the register file, four at a time as well |
+| The grouped GEMM's activations stored tile-major, 16 slots by 16 elements contiguous, by the gather and the activation kernel | Gate and up 2.67 s against 2.68 and down 1.94 against 1.96, one run: those loads were in cache already |
+| The 256-row block at 128-slot tiles | IQ2_S gate and up 2.87–2.89 s against 2.84–2.88, and Q2_0 and NVFP4 down 2.99 against 1.59–1.61, chunk 2,048, two pairs |
+| `qwen4exp`'s dense wave-matrix product (`gq_mma_dense`, 64 tokens by 32 rows a wave) at 128 tokens by 16 rows, and at 32 by 64 | `bench_qwen4 --depth 4096 --pass 512 --group 4`, two interleaved pairs each: 1,867–1,877 positions/s and 1,747–1,749 against 1,958–1,964. Its loops' operands are in registers as it is |
 | Starting the drafter's context at the prompt's last `--ctx-size-draft` rows, the rows before them never computed | First token after 356 s against 320–367 at 188,518 tokens; the context's cost was not what made that prefill slow |
 
 ### What is not here
@@ -536,6 +564,8 @@ cargo build --release -p llmcuda-server-hip                          # the serve
 LLMCUDA_INKLING_MODEL=<file> cargo test --release -p llmcuda-engine-hip --test inkling_device_reference
 
 cargo run --release -p llmcuda-hip --bin hip_launch                  # what a launch, a wait, a replay and a small copy cost
+cargo run --release -p llmcuda-hip --bin hip_wmma                    # the wave matrix multiply alone, and with each operand loaded each way
+cargo run --release -p llmcuda-hip --bin hip_hgemm                   # the prefill GEMM over Q8_0 as stored and in records, every plan
 cargo build --release -p llmcuda-engine-hip --bins                   # bench_inkling, bench_inkling_dg, bench_inkling_attn on HIP
 LLMCUDA_MODEL=<file> LLMCUDA_CACHE_TYPE_K=q8_0 LLMCUDA_CACHE_TYPE_V=q8_0 LLMCUDA_HOST_EMBEDDINGS=1 \
   LLMCUDA_BENCH_CHUNK=256 target/release/bench_inkling 2048 64 1     # LLMCUDA_PROFILE=1 for the stages

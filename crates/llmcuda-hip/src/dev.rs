@@ -83,10 +83,35 @@ pub fn decode_gemm_warps(_k: u32) -> u32 {
 /// before it unpacks a weight (`native/hgemm.h`).
 pub const GROUPED_GEMM_TAKES_SLOTS: bool = true;
 
+/// Whether the fp16 GEMMs here contract Q8_0 in records
+/// (`kernels::hgemm::HalfWeight::Q8Records`): they do, and a dense matrix
+/// held that way is read a tile of sixteen rows in one run of memory
+/// (`native/weights.h`).
+pub const Q8_RECORDS: bool = true;
+
 /// Token slots a tile of a grouped GEMM may hold on this backend
 /// (`kernels::hgemm::HgemmKernels::gemm_grouped_packed`): the CUDA block's
 /// 128, as eight waves, or 32 as four (`native/hgemm.h`).
 pub const GROUPED_TILES: &[usize] = &[32, 128];
+
+/// Whether a grouped GEMM over tiles of `tile` slots takes the block of
+/// 256 weight rows (`kernels::hgemm::HgemmKernels::grouped_wide`), for a
+/// stack in IQ2_S or in another format: IQ2_S does at 32-slot tiles.
+///
+/// A 32-slot tile's wave is two token tiles by the block's rows over four,
+/// so the narrow block loads a tile's activations once for two weight
+/// operands and the wide one once for four. Prefill on a Radeon RX 9070
+/// (Inkling-2-Mini-LV-IQ2_S, `bench_inkling 8192 4 1`, the gate and up
+/// stage of three passes, narrow then wide): 4.81 s and 3.92 at passes of
+/// 256 rows, 3.92 and 3.17 at 512, 3.35 and 2.74 at 1,024. The down
+/// projections, Q2_0 and NVFP4 over half the contraction, are level or
+/// slower wide (1.98 s and 1.99 for Q2_0, 1.98 and 2.03 for NVFP4), and a
+/// 128-slot tile's waves, four token tiles each, gain nothing for IQ2_S
+/// (2.86 s and 2.88 at 2,048) and lose for the others.
+#[inline(always)]
+pub fn grouped_wide(iq2s: bool, tile: usize) -> bool {
+    iq2s && tile == 32
+}
 
 /// Threads of a grouped GEMM block whose tiles hold `tile` slots.
 #[inline(always)]
@@ -95,20 +120,24 @@ pub fn grouped_block_threads(tile: usize) -> u32 {
 }
 
 /// Slots a tile of a dispatch of `pairs` (token, expert) pairs over
-/// `experts` experts holds (`kernels::inkling::InkDispatch`): 32 up to 64
+/// `experts` experts holds (`kernels::inkling::InkDispatch`): 32 up to 128
 /// pairs an expert, the GEMM block's 128 past that.
 ///
 /// A dispatch pads each expert's run to a whole tile, so a pass of 256 rows
 /// of eight, sixteen pairs an expert, is 2,048 pairs in 18,432 slots of
 /// 128-slot tiles and in 6,144 of 32-slot ones; the expert scratch is by
-/// the slot, and so is the grouped GEMM's work. Past 64 pairs an expert a
-/// wide tile's waves contract twice the tokens for one unpack of the
-/// weights, which is worth more. Prefill on a Radeon RX 9070
+/// the slot, and so is the grouped GEMM's work. Prefill on a Radeon RX 9070
 /// (Inkling-2-Mini-LV-IQ2_S, `bench_inkling 4096 8 1`, tok/s, 128-slot
 /// tiles then 32): 742 and 912 at passes of 128 rows, 1,112 and 1,281 at
-/// 256, 1,466 and 1,541 at 512, 1,785 and 1,795 at 1,024, 1,819 and 1,750
-/// at 2,048.
+/// 256, 1,466 and 1,541 at 512, 1,785 and 1,795 at 1,024.
+///
+/// At 2,048 rows, 128 pairs an expert, the padding is nearly level and what
+/// decides is the gate and up product, which at 32 slots takes the 256-row
+/// block ([`grouped_wide`]): `bench_inkling 16384 4 1`, three interleaved
+/// pairs, 1,822–1,864 tok/s at 128 slots and 1,860–1,871 at 32. At 4,096
+/// rows the two are level (1,866–1,883 and 1,862–1,892, two pairs), and
+/// the wide tile stays.
 #[inline(always)]
 pub fn dispatch_tile(pairs: usize, experts: usize) -> usize {
-    if pairs <= 64 * experts { 32 } else { 128 }
+    if pairs <= 128 * experts { 32 } else { 128 }
 }

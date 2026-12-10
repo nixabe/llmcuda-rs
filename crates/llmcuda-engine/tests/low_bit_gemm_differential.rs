@@ -249,6 +249,101 @@ fn grouped_gemm_contracts_low_bit_stacks_with_their_owners() {
     }
 }
 
+/// The packed grouped launch, as the engine's experts make it: every tile
+/// size a backend has, both block widths, tiles full, part filled and
+/// unowned. 288 rows are a block of 256 and one of 32, so the wide block's
+/// last waves hold no row at all.
+#[test]
+fn packed_grouped_gemm_contracts_low_bit_stacks_at_every_tile() {
+    let Some(ctx) = device() else { return };
+    let stream = Cuda::default_stream(&ctx);
+    let hg = HgemmKernels::new(&ctx).expect("fp16 GEMM kernels compile");
+    let grid = Cuda::upload(&stream, &IQ2S_GRID[..]).unwrap();
+    let (stack, rows, k) = (5usize, 288usize, 512usize);
+    let owners: Vec<i32> = vec![3, -1, 0, 4, 3, -1, 1, 2];
+    const EMPTY: i32 = i32::MAX;
+    let factors: Vec<f32> = (0..stack).map(|e| 0.25 + e as f32 * 0.31).collect();
+    let d_owners = Cuda::upload(&stream, &owners).unwrap();
+    let d_factors = Cuda::upload(&stream, &factors).unwrap();
+    for &tile in llmcuda_cuda::kernels::hgemm::GROUPED_TILES {
+        let filled = [tile, 0, 5, tile / 2, tile / 2 + 1, 0, 1, tile - 1];
+        let tokens = owners.len() * tile;
+        let slots: Vec<i32> = (0..tokens)
+            .map(|m| {
+                if m % tile < filled[m / tile] {
+                    m as i32
+                } else {
+                    EMPTY
+                }
+            })
+            .collect();
+        let d_slots = Cuda::upload(&stream, &slots).unwrap();
+        let mut rng = Xorshift64Star::new(0x5107 + tile as u64);
+        let x = rng.vec_f32(tokens * k, -3.0, 3.0);
+        let xd = Cuda::upload(&stream, &x).unwrap();
+        let mut xh = Cuda::alloc_zeros::<u16>(&stream, tokens * k).unwrap();
+        hg.to_half(&stream, &xd, &mut xh, tokens * k).unwrap();
+        for format in [Format::Iq2S, Format::Q2] {
+            let (stored, deq) = weights(format, stack * rows, k, 131);
+            let partner = rows / 2;
+            let dev = tile_major(&stream, format, &stored, rows, k, partner);
+            for wide in [false, true] {
+                let prior = rng.vec_f32(tokens * rows, -1.0, 1.0);
+                let mut out = Cuda::upload(&stream, &prior).unwrap();
+                hg.gemm_grouped_packed(
+                    &stream,
+                    operand(format, &dev, &grid, partner),
+                    stack,
+                    &d_owners,
+                    &d_slots,
+                    EMPTY,
+                    Some(&d_factors),
+                    &xh,
+                    &mut out,
+                    rows,
+                    k,
+                    wide,
+                )
+                .unwrap();
+                let got = Cuda::download(&stream, &out).unwrap();
+                let (mut worst, mut bound) = (0.0f64, 0.0f64);
+                for t in 0..tokens {
+                    let owner = owners[t / tile];
+                    for r in 0..rows {
+                        let g = got[t * rows + r];
+                        if owner < 0 {
+                            assert_eq!(
+                                g.to_bits(),
+                                prior[t * rows + r].to_bits(),
+                                "slot {t} of a tile nobody owns was written (tile {tile}, wide {wide})"
+                            );
+                            continue;
+                        }
+                        // An empty slot's row is the backend's to write or leave.
+                        if slots[t] == EMPTY {
+                            continue;
+                        }
+                        let e = owner as usize;
+                        let f = f64::from(factors[e]);
+                        let (s, m) = dot(&x[t * k..][..k], &deq[(e * rows + r) * k..][..k]);
+                        worst = worst.max((f64::from(g) - s * f).abs());
+                        bound = bound.max(2.0 * k as f64 * m * f * 2f64.powi(-24) + 1e-6);
+                    }
+                }
+                println!(
+                    "packed {} tile {tile} wide {wide}: max_abs {worst:.3e} (bound {bound:.3e})",
+                    format.name()
+                );
+                assert!(
+                    worst <= bound,
+                    "packed {} tile {tile} wide {wide}: max_abs {worst} exceeds {bound}",
+                    format.name()
+                );
+            }
+        }
+    }
+}
+
 fn situ(gate: f64, up: f64, beta: f64, lb: f64) -> f64 {
     beta * (gate / beta).tanh() / (1.0 + (-gate).exp()) * lb * (up / lb).tanh()
 }

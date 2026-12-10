@@ -62,12 +62,26 @@ pub fn decode_gemm_warps(k: u32) -> u32 {
 /// tile, and are launched with the arguments they always had.
 pub const GROUPED_GEMM_TAKES_SLOTS: bool = false;
 
+/// Whether the fp16 GEMMs here contract Q8_0 in records
+/// (`kernels::hgemm::HalfWeight::Q8Records`): they do not. This backend's
+/// GEMMs stage their operands through shared memory a row at a time, and
+/// read split Q8_0 row-major.
+pub const Q8_RECORDS: bool = false;
+
 /// Token slots a tile of a grouped GEMM may hold on this backend
 /// (`kernels::hgemm::HgemmKernels::gemm_grouped_packed`): the block's 128
 /// and nothing else.
 pub const GROUPED_TILES: &[usize] = &[128];
 
 /// Threads of a grouped GEMM block whose tiles hold `tile` slots.
+/// Whether a grouped GEMM over tiles of `tile` slots takes the block of
+/// 256 weight rows (`kernels::hgemm::HgemmKernels::grouped_wide`): never
+/// here. The engine's expert stacks run the 128-row block, two an SM.
+#[inline(always)]
+pub fn grouped_wide(_iq2s: bool, _tile: usize) -> bool {
+    false
+}
+
 #[inline(always)]
 pub fn grouped_block_threads(_tile: usize) -> u32 {
     256

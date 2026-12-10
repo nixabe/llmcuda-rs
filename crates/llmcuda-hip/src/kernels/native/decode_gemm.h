@@ -21,7 +21,8 @@
 // alike, and the sum is the same set of products.
 //
 // The formats are weights.h's. NVFP4, IQ2_S and Q2_0 are tile-major, whole
-// tiles, so every row of a block exists. An NVFP4 row is contracted in
+// tiles, so every row of a block exists; so is Q8_0 in records, which has
+// a dense entry only, and a block's sixteen rows are one of its tiles. An NVFP4 row is contracted in
 // byte order, and its activations are stored that way by the kernels that
 // write them.
 //
@@ -117,7 +118,7 @@ __device__ __forceinline__ void dg_gemm(
   // chunk in flight as it is, or (NVFP4) an unpack that fills the register
   // file with one chunk's operands, and measured slower in groups.
   int ch = ch0;
-  if (FMT >= 3) {
+  if (FMT == 3 || FMT == 4) {
     for (; ch + 5 <= ch1; ch += 5) c = dg_chunks<FMT, 5>(w, ws, xcol, row, ch, half, K, wscale, at, c);
     for (; ch + 2 <= ch1; ch += 2) c = dg_chunks<FMT, 2>(w, ws, xcol, row, ch, half, K, wscale, at, c);
   }
@@ -177,6 +178,7 @@ __device__ __forceinline__ void dg_gemm(
 
 DG_ENTRY(dg_q8_dense, 0, 0)
 DG_ENTRY(dg_bf16_dense, 1, 0)
+DG_ENTRY(dg_q8r_dense, 5, 0)
 DG_ENTRY(dg_q8_gate_up, 0, 1)
 DG_ENTRY(dg_bf16_gate_up, 1, 1)
 DG_ENTRY(dg_nv_gate_up, 2, 1)

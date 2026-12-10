@@ -2106,6 +2106,8 @@ use super::hgemm::HalfWeight;
 /// [`InklingKernels`]'s decode kernels do on request.
 pub struct DecodeGemm {
     dense: [CudaFunction; 2],
+    /// The dense entry for Q8_0 in records, where the backend has it.
+    dense_records: Option<CudaFunction>,
     gate_up: [CudaFunction; 5],
     down: [CudaFunction; 5],
 }
@@ -2114,7 +2116,9 @@ pub struct DecodeGemm {
 /// per-matrix byte stride, per-matrix scale stride)`.
 fn dg_format(w: &HalfWeight<'_>, rows: usize, k: usize) -> (usize, f32, f32, i64, i64) {
     match w {
-        HalfWeight::Q8_0 { .. } => (0, 1.0, 1.0, (rows * k) as i64, (rows * k / 32) as i64),
+        HalfWeight::Q8_0 { .. } | HalfWeight::Q8Records { .. } => {
+            (0, 1.0, 1.0, (rows * k) as i64, (rows * k / 32) as i64)
+        }
         HalfWeight::Bf16 { exponent, .. } => (
             1,
             2f32.powi(-exponent),
@@ -2155,6 +2159,11 @@ impl DecodeGemm {
                 Cuda::kernel(&m, "dg_q8_dense")?,
                 Cuda::kernel(&m, "dg_bf16_dense")?,
             ],
+            dense_records: if super::hgemm::Q8_RECORDS {
+                Some(Cuda::kernel(&m, "dg_q8r_dense")?)
+            } else {
+                None
+            },
             gate_up: [
                 Cuda::kernel(&m, "dg_q8_gate_up")?,
                 Cuda::kernel(&m, "dg_bf16_gate_up")?,
@@ -2194,7 +2203,9 @@ impl DecodeGemm {
         let [alpha, wscale, beta, lb] = floats;
         let mut b = Cuda::launch(stream, func);
         match w {
-            HalfWeight::Q8_0 { q, scales } => b.arg(q).arg(scales),
+            HalfWeight::Q8_0 { q, scales } | HalfWeight::Q8Records { q, scales } => {
+                b.arg(q).arg(scales)
+            }
             // The IQ2_S entry points read the codebook there.
             HalfWeight::Iq2S { bytes, grid, .. } => b.arg(bytes).arg(grid),
             // No other entry point reads `ws`.
@@ -2269,10 +2280,20 @@ impl DecodeGemm {
         need("dg x", x.len(), (planes - 1) * plane_rows * k + tokens * k)?;
         need("dg out", out.len(), (tokens - 1) * ldo + rows)?;
         let (format, alpha, wscale, _, _) = dg_format(&w, rows, k);
+        let mut func = &self.dense[format];
         match w {
             HalfWeight::Q8_0 { q, scales } => {
                 need("dg q8 weights", q.len(), rows * k)?;
                 need("dg q8 scales", scales.len(), rows * k / 32)?;
+            }
+            HalfWeight::Q8Records { q, scales } => {
+                func = self.dense_records.as_ref().ok_or(InklingError::Shape(
+                    "Q8_0 in records is not contracted on this backend",
+                ))?;
+                // A block's sixteen rows are a tile.
+                let padded = rows.next_multiple_of(DG_BLOCK_ROWS);
+                need("dg q8 records", q.len(), padded * k)?;
+                need("dg q8 record scales", scales.len(), padded * k / 32)?;
             }
             HalfWeight::Bf16 { bytes, .. } => need("dg bf16 weights", bytes.len(), rows * k * 2)?,
             HalfWeight::Nvfp4 { .. } | HalfWeight::Iq2S { .. } | HalfWeight::Q2_0 { .. } => {
@@ -2284,7 +2305,7 @@ impl DecodeGemm {
         let ptr = Cuda::address(out, stream).raw();
         self.launch(
             stream,
-            &self.dense[format],
+            func,
             w,
             x,
             ptr,
@@ -2415,6 +2436,9 @@ impl DecodeGemm {
         partner: usize,
     ) -> Result<(), InklingError> {
         match w {
+            HalfWeight::Q8Records { .. } => Err(InklingError::Shape(
+                "no expert decode GEMM for Q8_0 in records",
+            )),
             HalfWeight::Q8_0 { q, scales } => {
                 need("dg expert q8 weights", q.len(), stack * rows * k)?;
                 need("dg expert q8 scales", scales.len(), stack * rows * k / 32)

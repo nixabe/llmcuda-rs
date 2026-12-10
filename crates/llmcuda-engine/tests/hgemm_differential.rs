@@ -934,6 +934,199 @@ fn decode_gemm_matches_its_rounding_contract() {
     }
 }
 
+/// Q8_0 in records is the same matrix in another order of memory: both
+/// GEMMs must give what they give for it row-major, bit for bit, at every
+/// plan, with rows that end inside a tile and with a prior to add to.
+#[test]
+fn q8_0_in_records_contracts_as_it_does_row_major() {
+    use llmcuda_cuda::kernels::hgemm::{Q8_RECORDS, q8_records};
+    use llmcuda_cuda::kernels::inkling::DecodeGemm;
+
+    if !Q8_RECORDS {
+        println!("SKIPPED: this backend has no kernels for Q8_0 in records");
+        return;
+    }
+    let Some(ctx) = device() else { return };
+    let stream = Cuda::default_stream(&ctx);
+    let hg = HgemmKernels::new(&ctx).unwrap();
+    let dg = DecodeGemm::new(&ctx).unwrap();
+    let mut rng = Xorshift64Star::new(0x7ec0);
+
+    let split = |bytes: &[u8]| -> (Vec<i8>, Vec<u16>) {
+        let mut q = Vec::new();
+        let mut scales = Vec::new();
+        for block in bytes.as_chunks::<34>().0 {
+            scales.push(u16::from_le_bytes([block[0], block[1]]));
+            q.extend(block[2..].iter().map(|b| *b as i8));
+        }
+        (q, scales)
+    };
+
+    // The prefill GEMM: rows of whole tiles and not, both blocks, split and
+    // whole, overwriting and accumulating.
+    for (tokens, rows, k) in [(200usize, 304usize, 256usize), (130, 90, 512), (64, 16, 64)] {
+        let (bytes, _) = q8_0_weights(rows, k, 41 + rows as u64);
+        let (q, scales) = split(&bytes);
+        let (rq, rs) = q8_records(&q, &scales, rows, k);
+        let (dq, ds) = (
+            Cuda::upload(&stream, &q).unwrap(),
+            Cuda::upload(&stream, &scales).unwrap(),
+        );
+        let (drq, drs) = (
+            Cuda::upload(&stream, &rq).unwrap(),
+            Cuda::upload(&stream, &rs).unwrap(),
+        );
+        let x = rng.vec_f32(tokens * k, -3.0, 3.0);
+        let xd = Cuda::upload(&stream, &x).unwrap();
+        let mut xh = Cuda::alloc_zeros::<u16>(&stream, tokens * k).unwrap();
+        hg.to_half(&stream, &xd, &mut xh, tokens * k).unwrap();
+        let ldo = rows + 2;
+        let prior = rng.vec_f32(tokens * ldo, -1.0, 1.0);
+        for wide in [false, true] {
+            for splits in [1usize, 2] {
+                if splits > 1 && !(k / 32).is_multiple_of(8) {
+                    continue;
+                }
+                for accumulate in [false, true] {
+                    let plan = HgemmPlan { wide, splits };
+                    let run = |w: HalfWeight<'_>| {
+                        let mut out = Cuda::upload(&stream, &prior).unwrap();
+                        let mut workspace =
+                            Cuda::alloc_zeros::<f32>(&stream, splits * tokens * rows).unwrap();
+                        hg.gemm_with_plan(
+                            &stream,
+                            w,
+                            &xh,
+                            &mut out,
+                            Some(&mut workspace),
+                            tokens,
+                            rows,
+                            k,
+                            ldo,
+                            accumulate,
+                            plan,
+                        )
+                        .unwrap();
+                        Cuda::download(&stream, &out).unwrap()
+                    };
+                    let want = run(HalfWeight::Q8_0 {
+                        q: &dq,
+                        scales: &ds,
+                    });
+                    let got = run(HalfWeight::Q8Records {
+                        q: &drq,
+                        scales: &drs,
+                    });
+                    let differing = want
+                        .iter()
+                        .zip(&got)
+                        .filter(|(a, b)| a.to_bits() != b.to_bits())
+                        .count();
+                    assert_eq!(
+                        differing, 0,
+                        "prefill {tokens} x {rows} x {k}, wide {wide}, {splits} splits, \
+                         accumulate {accumulate}: {differing} outputs differ"
+                    );
+                    assert!(want.iter().any(|v| *v != 0.0));
+                }
+            }
+        }
+        // And the plan the launcher picks for it.
+        let mut out = Cuda::alloc_zeros::<f32>(&stream, tokens * rows).unwrap();
+        hg.gemm(
+            &stream,
+            HalfWeight::Q8Records {
+                q: &drq,
+                scales: &drs,
+            },
+            &xh,
+            &mut out,
+            None,
+            tokens,
+            rows,
+            k,
+            rows,
+            false,
+        )
+        .unwrap();
+        let mut want = Cuda::alloc_zeros::<f32>(&stream, tokens * rows).unwrap();
+        hg.gemm_with_plan(
+            &stream,
+            HalfWeight::Q8_0 {
+                q: &dq,
+                scales: &ds,
+            },
+            &xh,
+            &mut want,
+            None,
+            tokens,
+            rows,
+            k,
+            rows,
+            false,
+            HgemmPlan {
+                wide: false,
+                splits: 1,
+            },
+        )
+        .unwrap();
+        let (got, want) = (
+            Cuda::download(&stream, &out).unwrap(),
+            Cuda::download(&stream, &want).unwrap(),
+        );
+        assert!(
+            got.iter()
+                .zip(&want)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "prefill {tokens} x {rows} x {k}: the launcher's own plan differs"
+        );
+    }
+
+    // The decode GEMM's dense entry: three planes, one to eight tokens.
+    let (rows, k, plane_rows, ldo) = (96usize, 192usize, 8usize, 100usize);
+    let (bytes, _) = q8_0_weights(rows, k, 43);
+    let (q, scales) = split(&bytes);
+    let (rq, rs) = q8_records(&q, &scales, rows, k);
+    let (dq, ds) = (
+        Cuda::upload(&stream, &q).unwrap(),
+        Cuda::upload(&stream, &scales).unwrap(),
+    );
+    let (drq, drs) = (
+        Cuda::upload(&stream, &rq).unwrap(),
+        Cuda::upload(&stream, &rs).unwrap(),
+    );
+    for tokens in [1usize, 3, 8] {
+        let x = rng.vec_f32(3 * plane_rows * k, -3.0, 3.0);
+        let xd = Cuda::upload(&stream, &x).unwrap();
+        let mut xh = Cuda::alloc_zeros::<u16>(&stream, x.len()).unwrap();
+        hg.to_half(&stream, &xd, &mut xh, x.len()).unwrap();
+        let prior = rng.vec_f32(tokens * ldo, -1.0, 1.0);
+        let run = |w: HalfWeight<'_>| {
+            let mut out = Cuda::upload(&stream, &prior).unwrap();
+            dg.dense(
+                &stream, w, &xh, &mut out, rows, k, tokens, ldo, plane_rows, 32, 64,
+            )
+            .unwrap();
+            Cuda::download(&stream, &out).unwrap()
+        };
+        let want = run(HalfWeight::Q8_0 {
+            q: &dq,
+            scales: &ds,
+        });
+        let got = run(HalfWeight::Q8Records {
+            q: &drq,
+            scales: &drs,
+        });
+        assert!(
+            got.iter()
+                .zip(&want)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "decode dense, {tokens} tokens: records differ from row-major"
+        );
+        assert!(want.iter().any(|v| *v != 0.0));
+    }
+}
+
 #[test]
 fn the_bf16_exponent_keeps_the_max_under_fp16s_top_binade() {
     let enc = |v: f32| ((v.to_bits() >> 16) as u16).to_le_bytes();

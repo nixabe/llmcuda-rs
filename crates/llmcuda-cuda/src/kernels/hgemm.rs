@@ -53,6 +53,11 @@ pub const HGEMM_BM: usize = 128;
 pub const GROUPED_TILES: &[usize] = crate::dev::GROUPED_TILES;
 /// Contraction elements per stage; also the Q8_0 block, so one scale a row.
 pub const HGEMM_BK: usize = 32;
+/// Whether this backend contracts [`HalfWeight::Q8Records`]. Where it does,
+/// a dense Q8_0 matrix is better held that way ([`q8_records`]).
+pub const Q8_RECORDS: bool = crate::dev::Q8_RECORDS;
+/// Rows of a tile of [`HalfWeight::Q8Records`].
+pub const Q8_RECORD_ROWS: usize = 16;
 
 const HGEMM_SRC: &str = r#"
 #define HG_BM 128
@@ -630,6 +635,14 @@ pub enum HalfWeight<'a> {
         q: &'a CudaSlice<i8>,
         scales: &'a CudaSlice<u16>,
     },
+    /// Q8_0 in records ([`q8_records`]): the values of [`Self::Q8_0`],
+    /// laid out a tile of sixteen rows at a time. Contracted where
+    /// [`Q8_RECORDS`] says so, by [`HgemmKernels::gemm`] and the dense
+    /// decode GEMM; the result is that of [`Self::Q8_0`] bit for bit.
+    Q8Records {
+        q: &'a CudaSlice<i8>,
+        scales: &'a CudaSlice<u16>,
+    },
     /// bf16 `[N][K]` as raw bytes, converted at `2^exponent` (see
     /// [`bf16_half_exponent`]) and rescaled in the epilogue.
     Bf16 {
@@ -667,6 +680,47 @@ pub enum HalfWeight<'a> {
         scale: f32,
         partner: usize,
     },
+}
+
+/// Split Q8_0 (`q` int8 `[rows][k]`, `scales` `[rows][k / 32]`) as
+/// records, for [`HalfWeight::Q8Records`]: `[tiles][k / 32][16][32]` codes
+/// and `[tiles][k / 32][16]` scales, `tiles` being `rows` over
+/// [`Q8_RECORD_ROWS`] rounded up, the rows past the last zero. Within a
+/// row's 32 codes the two middle groups of eight change places.
+///
+/// A tile's part of a contraction step is then one run of memory where
+/// row-major it is sixteen, one a row; and a half-row's operands at the two
+/// steps of a k-block are adjacent, which is the order the prefill GEMM's
+/// lanes hold them in.
+///
+/// # Panics
+///
+/// If `k` is not whole blocks of 32 or a slice is shorter than the shape.
+pub fn q8_records(q: &[i8], scales: &[u16], rows: usize, k: usize) -> (Vec<i8>, Vec<u16>) {
+    assert!(k.is_multiple_of(HGEMM_BK), "{k} is not whole Q8_0 blocks");
+    let kb = k / HGEMM_BK;
+    let tiles = rows.div_ceil(Q8_RECORD_ROWS);
+    let mut codes = vec![0i8; tiles * Q8_RECORD_ROWS * k];
+    let mut steps = vec![0u16; tiles * Q8_RECORD_ROWS * kb];
+    for (n, (row, row_scales)) in q[..rows * k]
+        .chunks_exact(k)
+        .zip(scales[..rows * kb].chunks_exact(kb))
+        .enumerate()
+    {
+        let (tile, line) = (n / Q8_RECORD_ROWS, n % Q8_RECORD_ROWS);
+        let blocks = row.as_chunks::<HGEMM_BK>().0;
+        for (b, (src, &scale)) in blocks.iter().zip(row_scales).enumerate() {
+            let record = tile * kb + b;
+            let dst =
+                &mut codes[record * Q8_RECORD_ROWS * HGEMM_BK + line * HGEMM_BK..][..HGEMM_BK];
+            dst[..8].copy_from_slice(&src[..8]);
+            dst[8..16].copy_from_slice(&src[16..24]);
+            dst[16..24].copy_from_slice(&src[8..16]);
+            dst[24..].copy_from_slice(&src[24..]);
+            steps[record * Q8_RECORD_ROWS + line] = scale;
+        }
+    }
+    (codes, steps)
 }
 
 /// Bytes of one IQ2_S superblock (256 elements).
@@ -821,6 +875,8 @@ pub struct HgemmKernels {
     bf16_128: CudaFunction,
     nv_256: CudaFunction,
     nv_128: CudaFunction,
+    /// Q8_0 in records, `[wide]`, where the backend has the entries.
+    q8_records: Option<[CudaFunction; 2]>,
     /// Grouped entries, `[format][wide]`: Q8_0, bf16, NVFP4, IQ2_S, Q2_0.
     grouped: [[CudaFunction; 2]; 5],
     to_half: CudaFunction,
@@ -851,6 +907,14 @@ impl HgemmKernels {
             bf16_128: Cuda::kernel(&module, "hg_bf16_128")?,
             nv_256: Cuda::kernel(&module, "hg_nv_256")?,
             nv_128: Cuda::kernel(&module, "hg_nv_128")?,
+            q8_records: if Q8_RECORDS {
+                Some([
+                    Cuda::kernel(&module, "hg_q8r_128")?,
+                    Cuda::kernel(&module, "hg_q8r_256")?,
+                ])
+            } else {
+                None
+            },
             grouped: [
                 [
                     Cuda::kernel(&module, "hg_q8_g128")?,
@@ -948,6 +1012,14 @@ impl HgemmKernels {
         // the grid masks every index past `n`.
         unsafe { b.launch(cfg) }?;
         Ok(())
+    }
+
+    /// Whether a grouped launch of the stack `w` over tiles of `tile` slots
+    /// is better given the block of 256 weight rows than the one of 128:
+    /// the `wide` of [`Self::gemm_grouped_packed`], as measured on this
+    /// backend.
+    pub fn grouped_wide(w: &HalfWeight<'_>, tile: usize) -> bool {
+        crate::dev::grouped_wide(matches!(w, HalfWeight::Iq2S { .. }), tile)
     }
 
     /// The launch shape for `tokens x n_rows x k`, from wave arithmetic.
@@ -1068,6 +1140,17 @@ impl HgemmKernels {
             );
         }
         let mut plan = self.plan(tokens, n_rows, k);
+        if matches!(w, HalfWeight::Q8Records { .. }) && plan.wide {
+            // A tile of records is one run of memory whichever block reads
+            // it, so the wide block's saving, half the activation traffic a
+            // weight, is not what bounds it, and the narrow block's waves
+            // hold half the operands: 0.51 ms against 0.68 for 8,608 rows
+            // of 2,304 at 1,024 tokens on a Radeon RX 9070 (`hip_hgemm`).
+            plan = HgemmPlan {
+                wide: false,
+                splits: 1,
+            };
+        }
         if workspace
             .as_ref()
             .is_none_or(|ws| ws.len() < plan.splits * tokens * n_rows)
@@ -1115,6 +1198,16 @@ impl HgemmKernels {
                 need("gemm q8_0 weights", q.len(), n_rows * k)?;
                 need("gemm q8_0 scales", scales.len(), n_rows * k / 32)?;
             }
+            HalfWeight::Q8Records { q, scales } => {
+                if self.q8_records.is_none() {
+                    return Err(HgemmError::Unsupported(
+                        "Q8_0 in records is not contracted on this backend",
+                    ));
+                }
+                let padded = n_rows.next_multiple_of(Q8_RECORD_ROWS);
+                need("gemm q8_0 records", q.len(), padded * k)?;
+                need("gemm q8_0 record scales", scales.len(), padded * k / 32)?;
+            }
             HalfWeight::Bf16 { bytes, .. } => {
                 need("gemm bf16 weights", bytes.len(), n_rows * k * 2)?
             }
@@ -1161,6 +1254,10 @@ impl HgemmKernels {
         let (func, exponent) = match (w, plan.wide) {
             (HalfWeight::Q8_0 { .. }, true) => (&self.q8_256, 0),
             (HalfWeight::Q8_0 { .. }, false) => (&self.q8_128, 0),
+            (HalfWeight::Q8Records { .. }, wide) => match &self.q8_records {
+                Some(entries) => (&entries[usize::from(wide)], 0),
+                None => unreachable!("rejected above"),
+            },
             (HalfWeight::Bf16 { exponent, .. }, true) => (&self.bf16_256, exponent),
             (HalfWeight::Bf16 { exponent, .. }, false) => (&self.bf16_128, exponent),
             (HalfWeight::Nvfp4 { .. }, true) => (&self.nv_256, 0),
@@ -1190,7 +1287,9 @@ impl HgemmKernels {
         {
             let mut b = Cuda::launch(stream, func);
             match w {
-                HalfWeight::Q8_0 { q, scales } => b.arg(q).arg(scales),
+                HalfWeight::Q8_0 { q, scales } | HalfWeight::Q8Records { q, scales } => {
+                    b.arg(q).arg(scales)
+                }
                 // The bf16 entry points never read `ws`; any device pointer
                 // will do.
                 HalfWeight::Bf16 { bytes, .. }
@@ -1354,6 +1453,11 @@ impl HgemmKernels {
             need("grouped gemm scales", s.len(), stack)?;
         }
         let (format, exponent, factor, wstride, wsstride) = match w {
+            HalfWeight::Q8Records { .. } => {
+                return Err(HgemmError::Unsupported(
+                    "Q8_0 in records has no grouped GEMM",
+                ));
+            }
             HalfWeight::Q8_0 { q, scales } => {
                 need("grouped gemm q8_0 weights", q.len(), stack * n_rows * k)?;
                 need(
@@ -1428,7 +1532,9 @@ impl HgemmKernels {
         let null = 0u64;
         let mut b = Cuda::launch(stream, &self.grouped[format][usize::from(wide)]);
         match w {
-            HalfWeight::Q8_0 { q, scales } => b.arg(q).arg(scales),
+            HalfWeight::Q8_0 { q, scales } | HalfWeight::Q8Records { q, scales } => {
+                b.arg(q).arg(scales)
+            }
             // The IQ2_S entry points read the codebook there.
             HalfWeight::Iq2S { bytes, grid, .. } => b.arg(bytes).arg(grid),
             // No other entry point reads `ws`.

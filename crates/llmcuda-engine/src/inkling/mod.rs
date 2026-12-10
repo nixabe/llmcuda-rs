@@ -24,8 +24,9 @@ use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream, DriverError};
 use llmcuda_cuda::kernels::hgemm::{
-    HalfWeight, HgemmError, HgemmKernels, IQ2S_BLOCK_BYTES, Q2_0_BLOCK_BYTES, bf16_half_exponent,
-    iq2s_tile_major, nv4_tile_major, nv4_tiles_fit, q2_0_tile_major,
+    HalfWeight, HgemmError, HgemmKernels, IQ2S_BLOCK_BYTES, Q2_0_BLOCK_BYTES, Q8_RECORDS,
+    bf16_half_exponent, iq2s_tile_major, nv4_tile_major, nv4_tiles_fit, q2_0_tile_major,
+    q8_records,
 };
 use llmcuda_cuda::kernels::inkling::{InkDispatch, InklingError, InklingKernels, kv_q8_row_bytes};
 use llmcuda_cuda::kernels::k2_route::{K2Route, K2RouteError};
@@ -231,8 +232,18 @@ fn family<P>(
 
 /// A matrix `[rows][k]` in a format the fp16 GEMM contracts.
 enum Dense {
-    Q8 { q: Buf<i8>, scales: Buf<u16> },
-    Bf16 { bytes: CudaSlice<u8>, exponent: i32 },
+    /// Split Q8_0: row-major, or with `records` in the records of
+    /// [`q8_records`], which the dense GEMMs read and the expert ones do
+    /// not.
+    Q8 {
+        q: Buf<i8>,
+        scales: Buf<u16>,
+        records: bool,
+    },
+    Bf16 {
+        bytes: CudaSlice<u8>,
+        exponent: i32,
+    },
 }
 
 struct Matrix {
@@ -244,7 +255,16 @@ struct Matrix {
 impl Dense {
     fn half(&self) -> HalfWeight<'_> {
         match self {
-            Dense::Q8 { q, scales } => HalfWeight::Q8_0 { q, scales },
+            Dense::Q8 {
+                q,
+                scales,
+                records: false,
+            } => HalfWeight::Q8_0 { q, scales },
+            Dense::Q8 {
+                q,
+                scales,
+                records: true,
+            } => HalfWeight::Q8Records { q, scales },
             Dense::Bf16 { bytes, exponent } => HalfWeight::Bf16 {
                 bytes,
                 exponent: *exponent,
@@ -257,6 +277,18 @@ impl Matrix {
     fn half(&self) -> HalfWeight<'_> {
         self.w.half()
     }
+}
+
+/// Q8_0 as the file stores it, split into its codes and its scales' bits.
+fn split_q8_0(bytes: &[u8]) -> (Vec<i8>, Vec<u16>) {
+    let blocks = bytes.as_chunks::<34>().0;
+    let mut q = Vec::with_capacity(blocks.len() * 32);
+    let mut scales = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        scales.push(u16::from_le_bytes([block[0], block[1]]));
+        q.extend(block[2..].iter().map(|b| *b as i8));
+    }
+    (q, scales)
 }
 
 /// One layer's experts for one projection: `[experts][rows][k]`.
@@ -498,6 +530,7 @@ impl<'a> Loader<'a> {
                 Ok(Dense::Q8 {
                     q: Buf::Own(q),
                     scales: Buf::Own(scales),
+                    records: false,
                 })
             }
             GgmlType::Bf16 => {
@@ -539,6 +572,31 @@ impl<'a> Loader<'a> {
         }
         Ok(Matrix {
             w: self.dense_from(name, ty, bytes, rows * k)?,
+            rows,
+            k,
+        })
+    }
+
+    /// [`Self::matrix`] for a projection only the dense GEMMs read: a Q8_0
+    /// one is held in records where the backend contracts them
+    /// ([`Q8_RECORDS`]), the same values in the order its GEMMs load them.
+    fn dense_matrix(&mut self, name: &str, rows: usize, k: usize) -> Res<Matrix> {
+        let (ty, bytes, n) = self.info(name)?;
+        if !Q8_RECORDS || ty != GgmlType::Q8_0 || !k.is_multiple_of(32) {
+            return self.matrix(name, rows, k);
+        }
+        if n < rows * k || !n.is_multiple_of(k) {
+            return Err(bad(format!("{name}: {n} elements, expected {rows} x {k}")));
+        }
+        let (q, scales) = split_q8_0(&bytes[..rows * k / 32 * 34]);
+        let (q, scales) = q8_records(&q, &scales, rows, k);
+        self.bytes += q.len() + scales.len() * 2;
+        Ok(Matrix {
+            w: Dense::Q8 {
+                q: Buf::Own(Cuda::upload(self.stream, &q)?),
+                scales: Buf::Own(Cuda::upload(self.stream, &scales)?),
+                records: true,
+            },
             rows,
             k,
         })
@@ -761,7 +819,7 @@ impl InklingModel {
                 q,
                 k: key,
                 v: value,
-                o: l.matrix(&name("attn_output.weight"), n, heads * dim)?,
+                o: l.dense_matrix(&name("attn_output.weight"), n, heads * dim)?,
                 gate,
                 rel,
                 sink,
@@ -826,7 +884,7 @@ impl InklingModel {
             },
             // Only the real vocabulary's rows: the padded tail is never a
             // token.
-            head: l.matrix("output.weight", config.vocab_size as usize, n)?,
+            head: l.dense_matrix("output.weight", config.vocab_size as usize, n)?,
             weight_bytes: l.bytes,
             kv_q8: false,
             feature_taps: Vec::new(),
@@ -1599,6 +1657,7 @@ impl InklingPass {
         experts: usize,
     ) -> Res {
         let (w, scales) = e.half();
+        let wide = HgemmKernels::grouped_wide(&w, d.tile());
         model.hg.gemm_grouped_packed(
             stream,
             w,
@@ -1611,7 +1670,7 @@ impl InklingPass {
             out,
             e.rows,
             e.k,
-            false,
+            wide,
         )?;
         Ok(())
     }

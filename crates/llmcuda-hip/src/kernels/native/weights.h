@@ -6,9 +6,23 @@
 //
 // FMT 0 is the split Q8_0 layout (`w` int8 [N][K], `ws` binary16 [N][K/32]);
 // 1 is bf16 [N][K], converted as `w * wscale`; 2 is NVFP4, as ggml stores
-// it or tile-major; 3 is IQ2_S and 4 Q2_0, both tile-major. The tile-major
-// layouts are the launchers' (`nv4_tile_major`, `iq2s_tile_major`,
-// `q2_0_tile_major` beside the shared GEMM launcher).
+// it or tile-major; 3 is IQ2_S and 4 Q2_0, both tile-major; 5 is Q8_0 in
+// records. The tile-major layouts are the launchers' (`nv4_tile_major`,
+// `iq2s_tile_major`, `q2_0_tile_major`, `q8_records` beside the shared GEMM
+// launcher).
+//
+// Q8_0 in records: sixteen rows' 32 elements of one k-block are 512
+// contiguous bytes, `[N / 16][K / 32][16 rows][32]`, and their scales
+// sixteen contiguous binary16, `[N / 16][K / 32][16]`. A row's 32 bytes hold
+// its elements 0-7, 16-23, 8-15 and 24-31 in that order. Row-major, a wave's
+// load of sixteen rows' operands is sixteen fragments 2,304 bytes apart and
+// the card pays for a load by the lines it touches (hip_wmma: 8 T
+// multiply-accumulates a second streaming, 47 in records). The order within
+// a row is the prefill GEMM's: a lane holds half of one row at a step of
+// sixteen elements, so the first sixteen bytes are the first half-row's
+// operands at the block's two steps and the last sixteen the second's, and
+// one 16-byte load a lane serves both steps. The decode GEMM's lane takes
+// the row's 32 whole.
 
 // One E2M1 nibble (sign in bit 3) to the binary16 bits of its doubled
 // value: 0, 1, 2, 3, 4, 6, 8, 12.
@@ -141,6 +155,12 @@ __device__ __forceinline__ hg_tile_row hg_locate(int n, int partner) {
   return at;
 }
 
+// Where row `n`'s 32 bytes of the k-block holding element `k` are in a
+// Q8_0 matrix in records, and its scale.
+__device__ __forceinline__ long long hg_q8r_record(int n, int k, int K) {
+  return (long long)(n >> 4) * (K >> 5) + (k >> 5);
+}
+
 // Eight consecutive weights of row `n`, from element `k` (a multiple of
 // eight), as binary16.
 template <int FMT>
@@ -159,6 +179,14 @@ __device__ __forceinline__ wm_v8h hg_weights(
     __builtin_memcpy(&b, w + ((long long)n * K + k) * 2, 16);
     const wm_v8u32 bits = __builtin_convertvector(b, wm_v8u32) << 16;
     return __builtin_convertvector(__builtin_bit_cast(wm_v8f, bits) * wscale, wm_v8h);
+  }
+  if (FMT == 5) {
+    const long long rec = hg_q8r_record(n, k, K);
+    // Groups of eight are stored 0, 2, 1, 3.
+    const int g = (k >> 3) & 3, at = (g == 1 || g == 2) ? 3 - g : g;
+    wm_v8i8 q;
+    __builtin_memcpy(&q, w + rec * 512 + (n & 15) * 32 + at * 8, 8);
+    return wm_scale_i8_cvt(q, ws[rec * 16 + (n & 15)]);
   }
   // The low-bit formats are sub-blocks of sixteen elements; this lane's
   // eight are one half of one.
@@ -277,6 +305,12 @@ __device__ __forceinline__ void hg_fetch32(
     __builtin_memcpy(r.q, w + ((long long)n * K + k) * 2, 64);
     return;
   }
+  if (FMT == 5) {
+    const long long rec = hg_q8r_record(n, k, K);
+    __builtin_memcpy(r.q, w + rec * 512 + (n & 15) * 32, 32);
+    r.d = ws[rec * 16 + (n & 15)];
+    return;
+  }
   // The first of the two sub-blocks' records.
   const int rec = at.g * 4 + ((k >> 4) & 2);
   if (FMT == 3) {
@@ -343,6 +377,14 @@ __device__ __forceinline__ void hg_unpack32(
   if (FMT == 0) {
     // One Q8_0 block: 32 codes and their scale.
     for (int s = 0; s < 4; ++s) out[s] = wm_scale_i8(__builtin_bit_cast(wm_v8i8, r.q[s]), r.d);
+    return;
+  }
+  if (FMT == 5) {
+    // A record holds a row's groups of eight as 0, 2, 1, 3.
+    out[0] = wm_scale_i8(__builtin_bit_cast(wm_v8i8, r.q[0]), r.d);
+    out[1] = wm_scale_i8(__builtin_bit_cast(wm_v8i8, r.q[2]), r.d);
+    out[2] = wm_scale_i8(__builtin_bit_cast(wm_v8i8, r.q[1]), r.d);
+    out[3] = wm_scale_i8(__builtin_bit_cast(wm_v8i8, r.q[3]), r.d);
     return;
   }
   if (FMT == 1) {

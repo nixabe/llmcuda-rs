@@ -17,7 +17,9 @@ use llmcuda_cuda::Cuda;
 use std::sync::Arc;
 
 use cudarc::driver::{CudaSlice, CudaStream};
-use llmcuda_cuda::kernels::hgemm::{HalfWeight, bf16_half_exponent};
+use llmcuda_cuda::kernels::hgemm::{
+    HalfWeight, Q8_RECORD_ROWS, Q8_RECORDS, bf16_half_exponent, q8_records,
+};
 use llmcuda_cuda::kernels::inkling::{
     ControlWeights, DEC_ATTN_PARTS, DEC_ROW_POINTERS, DG_BLOCK_ROWS, DG_MAX_ROWS, DecodeWindow,
     ProjOffsets,
@@ -28,10 +30,13 @@ use llmcuda_model::ModelConfig;
 use super::{Dense, ExpertStack, InklingModel, InklingState, Loader, Res, bad};
 use crate::viewslice::subslice;
 
-/// The split-Q8_0 projections of one layer, stacked: `[rows][n]`.
+/// The split-Q8_0 projections of one layer, stacked: `[rows][n]`, in
+/// records where the backend contracts them, each projection then starting
+/// a tile.
 struct PackQ8 {
     q: CudaSlice<i8>,
     scales: CudaSlice<u16>,
+    records: bool,
     rows: usize,
     b1: usize,
     b2: usize,
@@ -93,11 +98,20 @@ impl DecodeLayer {
     ) -> Option<Dense> {
         let (is_bf16, row) = *self.placed.get(index)?;
         let pack = self.q8.as_ref().filter(|_| !is_bf16)?;
-        if row + rows > pack.rows {
+        // In records a projection is whole tiles: it starts one (`load`
+        // places it so), and its last is padded with rows of zeros that are
+        // the pack's own.
+        let rows = if pack.records {
+            rows.next_multiple_of(Q8_RECORD_ROWS)
+        } else {
+            rows
+        };
+        if row + rows > pack.rows || (pack.records && !row.is_multiple_of(Q8_RECORD_ROWS)) {
             return None;
         }
         // SAFETY: the rows are inside the pack (checked above, and a pack
-        // holds `rows * n` codes and a scale per 32), and the layer that
+        // holds `rows * n` codes and a scale per 32, a tile of records the
+        // bytes its sixteen rows would hold row-major), and the layer that
         // holds the result holds the pack.
         Some(unsafe {
             Dense::Q8 {
@@ -108,6 +122,7 @@ impl DecodeLayer {
                     row * n / 32,
                     rows * n / 32,
                 )),
+                records: pack.records,
             }
         })
     }
@@ -138,6 +153,7 @@ impl DecodeLayer {
         }
 
         let (mut q8_q, mut q8_s, mut bf) = (Vec::<i8>::new(), Vec::<u16>::new(), Vec::<u8>::new());
+        let records = Q8_RECORDS && n.is_multiple_of(32);
         let mut q8_bounds = [0usize; 3];
         let mut bf_bounds = [0usize; 3];
         // (pack is bf16, row within the pack) per wanted tensor.
@@ -153,6 +169,14 @@ impl DecodeLayer {
                 }
                 match ty {
                     GgmlType::Q8_0 => {
+                        if records {
+                            // Each projection from a tile's first row, so
+                            // that its rows are a matrix in records of its
+                            // own for the prefill GEMM.
+                            let rows = (q8_q.len() / n).next_multiple_of(Q8_RECORD_ROWS);
+                            q8_q.resize(rows * n, 0);
+                            q8_s.resize(rows * n / 32, 0);
+                        }
                         placed[index] = (false, q8_q.len() / n);
                         for block in bytes.as_chunks::<34>().0 {
                             q8_s.push(u16::from_le_bytes([block[0], block[1]]));
@@ -207,9 +231,13 @@ impl DecodeLayer {
         };
         l.bytes += q8_q.len() + q8_s.len() * 2 + bf.len();
         let q8 = if q8_rows > 0 {
+            if records {
+                (q8_q, q8_s) = q8_records(&q8_q, &q8_s, q8_rows, n);
+            }
             Some(PackQ8 {
                 q: Cuda::upload(l.stream, &q8_q)?,
                 scales: Cuda::upload(l.stream, &q8_s)?,
+                records,
                 rows: q8_rows,
                 b1: q8_bounds[0],
                 b2: q8_bounds[1],
@@ -294,13 +322,7 @@ fn stack_of(e: &super::Experts) -> (HalfWeight<'_>, Option<&CudaSlice<f32>>) {
 }
 
 fn dense_half(d: &Dense) -> HalfWeight<'_> {
-    match d {
-        Dense::Q8 { q, scales } => HalfWeight::Q8_0 { q, scales },
-        Dense::Bf16 { bytes, exponent } => HalfWeight::Bf16 {
-            bytes,
-            exponent: *exponent,
-        },
-    }
+    d.half()
 }
 
 /// The most sequences one decode step advances.
@@ -672,9 +694,16 @@ impl InklingDecode {
             };
             model.dg.dense(
                 stream,
-                HalfWeight::Q8_0 {
-                    q: &p.q,
-                    scales: &p.scales,
+                if p.records {
+                    HalfWeight::Q8Records {
+                        q: &p.q,
+                        scales: &p.scales,
+                    }
+                } else {
+                    HalfWeight::Q8_0 {
+                        q: &p.q,
+                        scales: &p.scales,
+                    }
                 },
                 &self.inputs_h,
                 &mut self.proj,

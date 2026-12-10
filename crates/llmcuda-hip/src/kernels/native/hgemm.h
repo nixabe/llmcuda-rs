@@ -24,8 +24,10 @@
 //
 // FMT 0 is the split Q8_0 layout (`w` int8 [N][K], `ws` binary16 [N][K/32]);
 // 1 is bf16 [N][K], converted as `w * wscale`; 2 is NVFP4, as ggml stores
-// it or tile-major; 3 is IQ2_S and 4 Q2_0, both tile-major. The layouts are
-// the launcher's (`nv4_tile_major`, `iq2s_tile_major`, `q2_0_tile_major`).
+// it or tile-major; 3 is IQ2_S and 4 Q2_0, both tile-major; 5 is Q8_0 in
+// records (`w` int8 and `ws` binary16 as weights.h lays them out), which
+// has no grouped entry. The layouts are the launcher's (`nv4_tile_major`,
+// `iq2s_tile_major`, `q2_0_tile_major`, `q8_records`).
 
 #define HG_BM 128
 #define HG_GROUP 4
@@ -78,6 +80,8 @@ __device__ __forceinline__ void hg_gemm(
   // rows of its slots stay as they were. A dispatch of a small pass leaves
   // most tiles with under 64 pairs, and half a block's waves go this way.
   if (G && slots && slots[mw] == empty) return;
+  // Nor has a wave whose rows are all past the last.
+  if (nw >= N) return;
 
   wm_v8f acc[MT][NT];
   for (int i = 0; i < MT; ++i)
@@ -92,12 +96,46 @@ __device__ __forceinline__ void hg_gemm(
   int nr[NT];
   for (int i = 0; i < MT; ++i) xr[i] = x + (long long)min(mw + i * 16 + line, M - 1) * K;
   for (int j = 0; j < NT; ++j) nr[j] = min(nw + j * 16 + line, N - 1);
-  for (int k16 = kb0 * 32; k16 < kb1 * 32; k16 += 16) {
+  if (FMT == 5) {
+    // Records (weights.h): a wave's load of a tile's k-block is 512
+    // contiguous bytes, and a lane's sixteen of them are its operand at
+    // both of the block's steps, under one scale.
+    long long tl[NT];
+    for (int j = 0; j < NT; ++j) tl[j] = (long long)min((nw >> 4) + j, (N - 1) >> 4) * (K >> 5);
+    for (int kb = kb0; kb < kb1; ++kb) {
+      const int k = kb * 32 + half * 8;
+      wm_v8h a[MT], b[NT];
+      wm_v8i8 q[NT][2];
+      unsigned d[NT];
+      for (int i = 0; i < MT; ++i) a[i] = wm_load_h8(xr[i] + k);
+      for (int j = 0; j < NT; ++j) {
+        const long long rec = tl[j] + kb;
+        __builtin_memcpy(q[j], w + rec * 512 + line * 32 + half * 16, 16);
+        d[j] = ws[rec * 16 + line];
+      }
+      for (int j = 0; j < NT; ++j) b[j] = wm_scale_i8_cvt(q[j][0], d[j]);
+      for (int i = 0; i < MT; ++i)
+        for (int j = 0; j < NT; ++j) acc[i][j] = wm_mma(a[i], b[j], acc[i][j]);
+      for (int i = 0; i < MT; ++i) a[i] = wm_load_h8(xr[i] + k + 16);
+      for (int j = 0; j < NT; ++j) b[j] = wm_scale_i8_cvt(q[j][1], d[j]);
+      for (int i = 0; i < MT; ++i)
+        for (int j = 0; j < NT; ++j) acc[i][j] = wm_mma(a[i], b[j], acc[i][j]);
+    }
+  }
+  for (int k16 = kb0 * 32; FMT != 5 && k16 < kb1 * 32; k16 += 16) {
     const int k = k16 + half * 8;
+    // Unrolled by name: left to itself the compiler keeps the loop over a
+    // wave's four weight operands as a loop, and the operands in scratch
+    // memory (a 32-slot tile's gate and up, 64 rows a wave: 10.1 s of a
+    // prefill of 8,192 where unrolled it is 2.7).
     wm_v8h a[MT], b[NT];
+#pragma unroll
     for (int i = 0; i < MT; ++i) a[i] = wm_load_h8(xr[i] + k);
+#pragma unroll
     for (int j = 0; j < NT; ++j) b[j] = hg_weights<FMT>(w, ws, nr[j], k, K, wscale, partner);
+#pragma unroll
     for (int i = 0; i < MT; ++i)
+#pragma unroll
       for (int j = 0; j < NT; ++j) acc[i][j] = wm_mma(a[i], b[j], acc[i][j]);
   }
 
@@ -154,6 +192,8 @@ HG_ENTRY(hg_bf16_256, 1, 64)
 HG_ENTRY(hg_bf16_128, 1, 32)
 HG_ENTRY(hg_nv_256, 2, 64)
 HG_ENTRY(hg_nv_128, 2, 32)
+HG_ENTRY(hg_q8r_256, 5, 64)
+HG_ENTRY(hg_q8r_128, 5, 32)
 HG_ENTRY_G(hg_q8_g256, 0, 64)
 HG_ENTRY_G(hg_q8_g128, 0, 32)
 HG_ENTRY_G(hg_bf16_g256, 1, 64)

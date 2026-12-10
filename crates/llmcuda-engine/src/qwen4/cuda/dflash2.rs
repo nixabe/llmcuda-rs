@@ -34,6 +34,10 @@ impl Dflash2Context {
         match self.0 {}
     }
 
+    pub fn rewind(&mut self, _position: usize) -> bool {
+        match self.0 {}
+    }
+
     pub fn bytes(&self) -> usize {
         match self.0 {}
     }

@@ -204,6 +204,20 @@ impl Dflash2Context {
         self.end = position;
     }
 
+    /// Go back to `position`, keeping the context before it: for a sequence
+    /// that begins as the one this context was given did, up to there.
+    /// False, and nothing changed, when the context does not hold the
+    /// positions before `position`: it never reached it, or its window has
+    /// slid past it. A window that slid part of the way is read as far as
+    /// it goes.
+    pub fn rewind(&mut self, position: usize) -> bool {
+        if position <= self.start.max(self.base) || position > self.end {
+            return false;
+        }
+        self.end = position;
+        true
+    }
+
     /// Device bytes held.
     pub fn bytes(&self) -> usize {
         self.layers

@@ -141,6 +141,9 @@ struct Resident {
     checkpoints: Vec<Qwen4Checkpoint>,
     /// When it ended, on the runtime's clock: the oldest gives way first.
     retired: u64,
+    /// Its drafter context, which holds the positions before any of its
+    /// checkpoints that are still in its window.
+    dflash: Option<Dflash2Context>,
 }
 
 /// Which of a sequence's checkpoints, at `positions` ascending, gives way to
@@ -555,7 +558,7 @@ impl Qwen4Runtime {
             .max_by_key(|&(index, checkpoint)| {
                 self.residents[index].checkpoints[checkpoint].position()
             });
-        let (state, checkpoints) = match resume {
+        let (state, checkpoints, kept_context) = match resume {
             Some((index, checkpoint)) => {
                 let mut resident = self.residents.swap_remove(index);
                 self.spare
@@ -571,7 +574,19 @@ impl Qwen4Runtime {
                     at.position(),
                     prompt.len(),
                 );
-                (resident.state, resident.checkpoints)
+                // The drafter's context for the positions before it, which
+                // a checkpoint does not hold; one that cannot go back is
+                // started over at the first injection.
+                let at = at.position();
+                let context = resident
+                    .dflash
+                    .take()
+                    .filter(|_| resident.state.image_placements().is_empty())
+                    .map(|mut context| {
+                        context.rewind(at);
+                        context
+                    });
+                (resident.state, resident.checkpoints, context)
             }
             None => {
                 // A new sequence's caches take the place of the oldest kept.
@@ -597,7 +612,7 @@ impl Qwen4Runtime {
                 let state = self.passes[0]
                     .1
                     .new_state(&self.stream, &self.model, max_seq)?;
-                (state, Vec::with_capacity(self.per_sequence))
+                (state, Vec::with_capacity(self.per_sequence), None)
             }
         };
         let mut state = state;
@@ -614,8 +629,9 @@ impl Qwen4Runtime {
         let prefilled = state.position();
         let prompt_len = prompt.len();
         // An image sequence does not draft: a window's rows are text's.
-        let dflash = match &self.dflash {
-            Some(dflash) if state.image_placements().is_empty() => {
+        let dflash = match (&self.dflash, kept_context) {
+            (Some(_), Some(context)) if state.image_placements().is_empty() => Some(context),
+            (Some(dflash), _) if state.image_placements().is_empty() => {
                 Some(dflash.new_context(&self.stream)?)
             }
             _ => None,
@@ -690,6 +706,7 @@ impl Qwen4Runtime {
             tokens: seq.tokens,
             checkpoints: seq.checkpoints,
             retired: self.clock,
+            dflash: seq.dflash,
         });
     }
 

@@ -76,6 +76,17 @@ impl DraftPolicy {
     const PRIOR: f32 = 0.75;
     /// The weight of the newest block in the record.
     const RATE: f32 = 0.2;
+    /// Whether a block kept whole is followed by a longer one than the
+    /// record asks for. It is on the CUDA build, where it was measured (a
+    /// prompt whose drafts were four-fifths kept: 98 tok/s by the record
+    /// alone, 108 with it). On the HIP build it is not: on a Radeon RX 9070,
+    /// six prompts of 300 to 400 tokens at up to seven drafts, the record
+    /// alone was level or ahead on every one — 85–89 / 84–87 / 99–100 /
+    /// 99–101 / 118 / 105 tok/s against 82–85 / 80–82 / 97–98 / 97–98 /
+    /// 111 / 94 — and growing by two where this doubles was between the
+    /// two. The two builds' costs of a block are about the same, so which
+    /// is right on the CUDA cards for those prompts is not known.
+    const GROWS: bool = cfg!(feature = "qwen");
     /// With no block worth asking for, how often one draft is tried anyway.
     const PROBE_EVERY: u32 = 8;
 
@@ -137,7 +148,11 @@ impl DraftPolicy {
     /// The model kept `kept` of a block of `drafted`.
     fn observe(&mut self, drafted: usize, kept: usize) {
         let drafted = drafted.min(Self::LONGEST);
-        self.run = if kept >= drafted { 2 * drafted + 1 } else { 0 };
+        self.run = if Self::GROWS && kept >= drafted {
+            2 * drafted + 1
+        } else {
+            0
+        };
         for (j, average) in self.kept[..drafted].iter_mut().enumerate() {
             if j > kept {
                 // Never verified: draft `kept` was the one rejected.
@@ -1542,16 +1557,18 @@ mod tests {
                 policy.observe(n, kept);
             }
         }
-        // A block of two kept whole is followed by one of five, which is
-        // cut at two; the record's own choice is two.
+        // Where blocks grow, one of two kept whole is followed by one of
+        // five, which is cut at two; the record's own choice is two.
         let tail = &asked[200..];
         assert!(tail.iter().all(|n| *n == 2 || *n == 5), "{tail:?}");
-        assert!(tail.contains(&2) && tail.contains(&5));
+        assert!(tail.contains(&2));
+        assert_eq!(tail.contains(&5), DraftPolicy::GROWS);
         policy.run = 0;
         assert_eq!(policy.choose(0, 7, PRIOR), 2);
     }
 
     #[test]
+    #[cfg(feature = "qwen")]
     fn a_block_kept_whole_is_followed_by_a_longer_one() {
         let mut policy = DraftPolicy::new();
         // A record that says one draft is not worth a step...

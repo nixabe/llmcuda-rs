@@ -19,6 +19,7 @@
 pub mod budget;
 pub mod config;
 pub mod dflash;
+pub mod dflash2;
 pub mod dspark;
 pub mod gguf;
 pub mod inkling;
@@ -33,6 +34,7 @@ pub use config::{
     KvCacheType, KvCacheTypes, LayerKind, ModelConfig, MoeConfig, Qwen4Config, UnknownArchitecture,
 };
 pub use dflash::DFlashConfig;
+pub use dflash2::Dflash2Config;
 pub use dspark::DSparkConfig;
 pub use inkling::InklingConfig;
 pub use inkling_vision::InklingVisionConfig;

@@ -78,6 +78,7 @@ impl Scratch {
             mixed_copy: Copied::Nothing,
             mtp_h: f(if model.has_mtp() { w * wide } else { 0 })?,
             mtp_cols: f(if model.has_mtp() { 2 * w * wide } else { 0 })?,
+            features: f(if model.has_taps() { w * n } else { 0 })?,
             embedding: f(w * n)?,
             residual: f(w * wide)?,
             normalized: f(w * wide)?,
@@ -174,6 +175,10 @@ impl Scratch {
         self.sh_logit = f(passes * w)?;
         self.group_mixed = f(1)?;
         self.group_mixed = f((passes * w * n).div_ceil(2))?;
+        if model.has_taps() {
+            self.features = f(1)?;
+            self.features = f(passes * w * n)?;
+        }
         self.sort_work = i(1)?;
         self.sort_work = i(GqKernels::sort_work_len(pairs, e))?;
         let chunks =

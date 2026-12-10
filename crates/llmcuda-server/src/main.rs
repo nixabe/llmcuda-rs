@@ -718,13 +718,20 @@ fn main() -> std::process::ExitCode {
     if let Some(q4) = model.qwen4.as_mut() {
         // What its runtime does not do is refused here, by flag, rather
         // than at the first request.
-        let refusal = if !matches!(args.spec_type, SpecType::None | SpecType::DraftMtp) {
-            Some(
-                "it drafts with its own MTP block only; use --spec-type draft-mtp or none"
+        let refusal = match args.spec_type {
+            SpecType::None | SpecType::DraftMtp => None,
+            // The DFlash2 drafter is the HIP forward's.
+            SpecType::SpecDflash if !cfg!(feature = "qwen") => None,
+            SpecType::SpecDflash => Some(
+                "its DFlash2 drafter runs in the HIP build only; this one drafts with the \
+                 MTP block (--spec-type draft-mtp)"
                     .to_owned(),
-            )
-        } else {
-            None
+            ),
+            _ => Some(
+                "it drafts with its own MTP block or a DFlash2 drafter; use --spec-type \
+                 draft-mtp, spec-dflash or none"
+                    .to_owned(),
+            ),
         };
         if let Some(why) = refusal {
             error!("model            FAIL — qwen4exp: {why}");
@@ -1258,6 +1265,44 @@ fn main() -> std::process::ExitCode {
                 size::gib(block),
                 size::gib(cache),
                 size::gib(scratch + held)
+            );
+        }
+        // A DFlash2 drafter in its place: its weights but the selector's two
+        // tables, which are read from the file's mapping, and a window of
+        // keys and values a layer for each sequence.
+        if let (Speculation::DFlash, Some(path)) = (speculation, &args.spec_dflash) {
+            let shape = llmcuda_gguf::GgufFile::open(path)
+                .map_err(|e| e.to_string())
+                .and_then(|f| {
+                    let shape = llmcuda_model::Dflash2Config::from_gguf(&f, &model)
+                        .map_err(|e| e.to_string())?;
+                    let weights: u64 = f
+                        .tensors()
+                        .iter()
+                        .filter(|t| !t.name.starts_with("selector_predecessor"))
+                        .filter(|t| !t.name.starts_with("selector_successor"))
+                        .map(|t| t.n_bytes)
+                        .sum();
+                    Ok((shape, weights))
+                });
+            let (shape, weights) = match shape {
+                Ok(found) => found,
+                Err(why) => {
+                    error!("speculation      FAIL — {}: {why}", path.display());
+                    return std::process::ExitCode::FAILURE;
+                }
+            };
+            let rows = args.prefill_chunk.min(512) as usize;
+            let context = u64::from(args.slots_per_worker.max(1)) * shape.context_bytes(rows);
+            let features = 4 * rows as u64 * u64::from(model.hidden_size) * 4;
+            let held = vram.gdn_state_bytes;
+            vram.weights_bytes += weights;
+            vram.compute_buffer_bytes += context + features + held;
+            info!(
+                "dflash2          {:.2} GiB drafter, {:.2} GiB of context windows, feature rows \
+                 and held state",
+                size::gib(weights),
+                size::gib(context + features + held)
             );
         }
         // Its vision tower shares the one card: the projector's weights as

@@ -28,6 +28,7 @@
 //! block is never loaded.
 
 mod attention;
+mod dflash2;
 mod engram;
 mod ffn;
 mod gdn;
@@ -39,6 +40,7 @@ mod profile;
 mod run;
 mod scratch;
 
+pub use dflash2::{Dflash2, Dflash2Context};
 pub use profile::Profile;
 
 use std::cell::RefCell;
@@ -208,6 +210,9 @@ pub struct Qwen4Model {
     /// The MTP block, when it was asked for: its layer's weights are the
     /// last of `mixers`, `layers` and `moe`, after the trunk's.
     mtp: Option<mtp::MtpWeights>,
+    /// What a DFlash2 drafter has the passes keep for it, with one loaded
+    /// (`dflash2.rs`).
+    taps: Option<dflash2::Taps>,
     engram: Option<EngramWeights>,
     kernels: Kernels,
     scratch: RefCell<Option<Scratch>>,
@@ -359,6 +364,8 @@ pub struct Qwen4State {
     /// With the MTP block loaded: what a sequence keeps for it besides the
     /// last of `kv` and `index`, which are its caches.
     pub(super) mtp: Option<crate::qwen4::mtp::MtpState>,
+    /// What a draft window is taken back to (`qwen4/mtp.rs`).
+    pub(super) held: crate::qwen4::mtp::Held,
 }
 
 impl Qwen4State {
@@ -511,6 +518,10 @@ struct Scratch {
     /// `[positions][streams][2 * hidden]`.
     mtp_h: CudaSlice<f32>,
     mtp_cols: CudaSlice<f32>,
+
+    /// With a drafter: a feature row a position, every pass of a group end
+    /// to end, summed over the tapped layers as they run (`dflash2.rs`).
+    features: CudaSlice<f32>,
 }
 
 /// Passes whose routed experts' down products run as one. Their output is

@@ -44,8 +44,11 @@
 //! checkpoints, `qwen4/checkpoint.rs`), a quantized KV cache, a replacement
 //! n-gram table and host-resident experts: those are the HIP forward's.
 
+mod dflash2;
 mod images;
 mod mtp;
+
+pub use dflash2::{Dflash2, Dflash2Context};
 
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
@@ -813,6 +816,8 @@ pub struct Qwen4State {
     /// What the MTP block keeps for the sequence besides its caches, which
     /// are the last of `kv` and `index`; `None` without the block.
     pub(super) mtp: Option<super::mtp::MtpState>,
+    /// What a draft window is taken back to (`qwen4/mtp.rs`).
+    pub(super) held: super::mtp::Held,
 }
 
 impl Qwen4State {
@@ -1326,8 +1331,11 @@ impl Qwen4Pass {
                 true => Some(super::mtp::MtpState::new(stream, model)?),
                 false => None,
             },
+            held: Default::default(),
         };
-        state.make_held(stream)?;
+        if model.has_mtp() {
+            state.make_held(stream)?;
+        }
         Ok(state)
     }
 

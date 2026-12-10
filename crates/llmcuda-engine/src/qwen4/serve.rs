@@ -75,6 +75,7 @@ use llmcuda_sched::request::{BatchDescription, NewRequest, RequestId};
 use smallvec::SmallVec;
 
 use super::tower::Tower;
+use super::{Dflash2, Dflash2Context};
 use super::{
     EngramPlacement, GROUP_MIN_ROWS, Qwen4Checkpoint, Qwen4Error, Qwen4Model, Qwen4Pass,
     Qwen4State, next_piece, serving_widths,
@@ -121,10 +122,13 @@ struct Sequence {
     constraint: Option<Box<ToolConstraint>>,
     /// Where this sequence can be resumed, ascending.
     checkpoints: Vec<Qwen4Checkpoint>,
-    /// Tokens the MTP block drafted for this sequence, and how many of
-    /// them the trunk chose too.
+    /// Tokens drafted for this sequence, how many of them the trunk chose
+    /// too, and the windows they were verified in.
     drafted: u32,
     accepted: u32,
+    windows: u32,
+    /// With a DFlash2 drafter, for a sequence of text: its context.
+    dflash: Option<Dflash2Context>,
 }
 
 /// A sequence that has ended, its state still on the device for a request
@@ -251,6 +255,11 @@ pub(crate) struct Qwen4Runtime {
     /// gives a draft it goes on from.
     draft_n_min: usize,
     draft_p_min: f32,
+    /// A DFlash2 drafter in place of the MTP block, the tokens it drafts a
+    /// step, and where a block's drafts are left.
+    dflash: Option<Dflash2>,
+    dflash_drafts: usize,
+    draft_tokens: Vec<i32>,
 }
 
 impl Qwen4Runtime {
@@ -267,8 +276,13 @@ impl Qwen4Runtime {
         if runtime.max_batch == 0 {
             return Err(RuntimeError::ZeroBatchWidth);
         }
-        if runtime.spec.is_some() || runtime.dflash.is_some() {
-            return Err(refuse("speculative decoding but by its own MTP block"));
+        if runtime.spec.is_some() {
+            return Err(refuse(
+                "the n-gram drafter; its MTP block and a DFlash2 drafter draft for it",
+            ));
+        }
+        if runtime.dflash.is_some() && runtime.mtp_drafts > 0 {
+            return Err(refuse("two drafters at once"));
         }
         if runtime.mmproj.is_some() && !Qwen4Model::SERVES_IMAGES {
             return Err(refuse("images in this build"));
@@ -305,11 +319,35 @@ impl Qwen4Runtime {
             runtime.mtp_drafts > 0,
         )?;
         model.set_kv_cache(config.kv_cache)?;
+        let widest = runtime.prefill_chunk.min(SERVING_PASS_ROWS);
+        // Before the passes: their scratch holds the rows it reads.
+        let dflash = match &runtime.dflash {
+            Some(serving) if serving.drafts > 0 => {
+                let before = used()?;
+                let drafter = Arc::new(GgufFile::open(&serving.gguf)?);
+                let dflash = Dflash2::load(&ctx, &stream, &drafter, &mut model, widest)?;
+                Cuda::synchronize(&stream)?;
+                tracing::info!(
+                    "device {device_ordinal} qwen4exp DFlash2 drafter: up to {} tokens a step, \
+                     weights {:.0} MiB ({:.0} MiB by the device's count), {:.1} MiB of context \
+                     a sequence",
+                    serving.drafts.min(dflash.max_drafts()),
+                    mib(dflash.weight_bytes() as u64),
+                    mib(used()?.saturating_sub(before)),
+                    mib(dflash.context_bytes()),
+                );
+                Some(dflash)
+            }
+            _ => None,
+        };
+        let dflash_drafts = match (&dflash, &runtime.dflash) {
+            (Some(dflash), Some(serving)) => serving.drafts.min(dflash.max_drafts()),
+            _ => 0,
+        };
         let after_weights = used()?;
 
         // The prefill passes the forward runs a grant through, widest first;
         // the narrowest is one row, which is also the decode step.
-        let widest = runtime.prefill_chunk.min(SERVING_PASS_ROWS);
         let mut passes = Vec::new();
         for width in serving_widths(widest) {
             passes.push((width, Qwen4Pass::new(&ctx, &stream, &model, width)?));
@@ -321,8 +359,8 @@ impl Qwen4Runtime {
         }
         // A draft window's head over every row, made here rather than at a
         // sequence's first window.
-        if model.has_mtp() {
-            let most = window_rows(&passes, runtime.mtp_drafts + 1);
+        if model.has_mtp() || dflash.is_some() {
+            let most = window_rows(&passes, runtime.mtp_drafts.max(dflash_drafts) + 1);
             for (rows, pass) in &mut passes {
                 if *rows <= most {
                     pass.prepare_rows(&stream, &model)?;
@@ -422,6 +460,9 @@ impl Qwen4Runtime {
             drafts: runtime.mtp_drafts,
             draft_n_min: runtime.draft_n_min,
             draft_p_min: runtime.draft_p_min,
+            dflash,
+            dflash_drafts,
+            draft_tokens: Vec::with_capacity(16),
         })
     }
 
@@ -561,6 +602,13 @@ impl Qwen4Runtime {
         }
         let prefilled = state.position();
         let prompt_len = prompt.len();
+        // An image sequence does not draft: a window's rows are text's.
+        let dflash = match &self.dflash {
+            Some(dflash) if state.image_placements().is_empty() => {
+                Some(dflash.new_context(&self.stream)?)
+            }
+            _ => None,
+        };
         // Room for every token it may decode, so that recording one does
         // not allocate.
         let mut tokens = prompt;
@@ -580,6 +628,8 @@ impl Qwen4Runtime {
                 checkpoints,
                 drafted: 0,
                 accepted: 0,
+                windows: 0,
+                dflash,
             },
         );
         Ok(prefilled as u32)
@@ -723,7 +773,29 @@ impl Qwen4Runtime {
     /// beside it: a batched row neither gives the MTP block its position
     /// nor rotates an image sequence's text by its own positions.
     fn steps_alone(seq: &Sequence) -> bool {
-        seq.state.mtp_live() || !seq.state.image_placements().is_empty()
+        seq.state.mtp_live() || seq.dflash.is_some() || !seq.state.image_placements().is_empty()
+    }
+
+    /// Give `seq`'s drafter context the `rows` positions from `at` that
+    /// pass `pass` of the group just run kept features of. Context that
+    /// does not reach `at` starts over there: what is behind it was not
+    /// kept.
+    fn inject(
+        stream: &Arc<CudaStream>,
+        model: &Qwen4Model,
+        dflash: Option<&mut Dflash2>,
+        seq: &mut Sequence,
+        pass: usize,
+        rows: usize,
+        at: usize,
+    ) -> Result<(), RuntimeError> {
+        if let (Some(dflash), Some(context)) = (dflash, seq.dflash.as_mut()) {
+            if context.end() != at {
+                context.restart(at);
+            }
+            dflash.inject(stream, model, pass, rows, context, at)?;
+        }
+        Ok(())
     }
 
     /// One decode step of one sequence, on the one-row pass.
@@ -739,6 +811,8 @@ impl Qwen4Runtime {
             .get_mut(&id)
             .ok_or(RuntimeError::UnknownRequest(id))?;
         let (_, step) = self.passes.last_mut().expect("the one-row pass");
+        let at = seq.state.position();
+        self.model.want_features(seq.dflash.is_some());
         let chosen = Self::advance(
             &self.stream,
             &self.model,
@@ -749,8 +823,18 @@ impl Qwen4Runtime {
             seq,
             &[token],
             true,
-        )?
-        .expect("asked to choose");
+        );
+        self.model.want_features(false);
+        let chosen = chosen?.expect("asked to choose");
+        Self::inject(
+            &self.stream,
+            &self.model,
+            self.dflash.as_mut(),
+            seq,
+            0,
+            1,
+            at,
+        )?;
         seq.tokens.push(token);
         Self::checkpoint(
             &self.stream,
@@ -763,18 +847,25 @@ impl Qwen4Runtime {
         Ok(())
     }
 
-    /// How many tokens the MTP block drafts for `seq` this step: as many
+    /// How many tokens are drafted for `seq` this step, by the MTP block or
+    /// by a drafter with context up to the sequence's position: as many
     /// as asked for, short of the request's last token, of the next
     /// retention boundary (a pass never crosses one) and of the
     /// sequence's end, and one less than a pass's rows, the window being
     /// one pass. None for a sequence the block does not have every row of.
     fn draft_room(&self, seq: &Sequence) -> usize {
-        if self.drafts == 0 || !seq.state.mtp_live() {
+        let at = seq.state.position();
+        let most = if seq.state.mtp_live() {
+            self.drafts
+        } else if seq.dflash.as_ref().is_some_and(|c| c.reaches(at)) {
+            self.dflash_drafts
+        } else {
+            0
+        };
+        if most == 0 {
             return 0;
         }
-        let at = seq.state.position();
-        let mut room = self
-            .drafts
+        let mut room = most
             .min((seq.max_output - seq.emitted).saturating_sub(1) as usize)
             .min(seq.state.max_seq().saturating_sub(at + 1))
             .min(self.passes[0].0 - 1);
@@ -802,15 +893,27 @@ impl Qwen4Runtime {
         token: i32,
         drafts: usize,
         p_min: f32,
+        mut dflash: Option<(&mut Dflash2, &mut Vec<i32>)>,
         generated: &mut SmallVec<[(RequestId, i32); 16]>,
         stopped: &mut SmallVec<[RequestId; 3]>,
     ) -> Result<(), RuntimeError> {
         let vocab = host_logits.len();
         let step = &mut passes.last_mut().expect("the narrowest pass is one row").1;
-        // The chain: each link's most likely token is the next link's.
+        let at = seq.state.position();
         let mut window: SmallVec<[i32; 8]> = SmallVec::new();
         window.push(token);
-        for link in 0..drafts {
+        // A drafter's block, or the MTP block's chain: each link's most
+        // likely token is the next link's.
+        let chain = match (dflash.as_mut(), seq.dflash.as_mut()) {
+            (Some((dflash, block)), Some(context)) => {
+                dflash.draft(stream, model, context, token, drafts, at, p_min, block)?;
+                window.extend_from_slice(block);
+                0
+            }
+            _ => drafts,
+        };
+        let drafting = dflash.is_some() && seq.dflash.is_some();
+        for link in 0..chain {
             let fed = window[link] as u32;
             step.draft(stream, model, &mut seq.state, fed, link)?;
             Cuda::copy_to_host(stream, step.logits(), 0, host_logits)?;
@@ -826,7 +929,9 @@ impl Qwen4Runtime {
             }
             window.push(draft);
         }
-        step.end_draft(stream, &mut seq.state)?;
+        if !drafting {
+            step.end_draft(stream, &mut seq.state)?;
+        }
         // A window is a whole pass: the drafts past the widest are let go.
         // A chain stopped at its first link leaves a window of the token
         // alone, which the one-row pass runs.
@@ -841,7 +946,10 @@ impl Qwen4Runtime {
         pass_tokens.clear();
         pass_tokens.extend(window.iter().map(|&t| t as u32));
         seq.state.hold(stream)?;
-        pass.run_rows(stream, model, &mut seq.state, pass_tokens)?;
+        model.want_features(drafting);
+        let ran = pass.run_rows(stream, model, &mut seq.state, pass_tokens);
+        model.want_features(false);
+        ran?;
         let rows = pass
             .row_logits()
             .ok_or_else(|| RuntimeError::Qwen4("the window left no logits".into()))?;
@@ -860,10 +968,16 @@ impl Qwen4Runtime {
         }
         seq.drafted += drafts as u32;
         seq.accepted += kept as u32 - 1;
+        seq.windows += 1;
         seq.tokens.extend_from_slice(&window[..kept]);
 
         if kept == window.len() {
-            pass.catch_up(stream, model, &mut seq.state, pass_tokens)?;
+            if drafting {
+                let dflash = dflash.as_mut().map(|(dflash, _)| &mut **dflash);
+                Self::inject(stream, model, dflash, seq, 0, kept, at)?;
+            } else {
+                pass.catch_up(stream, model, &mut seq.state, pass_tokens)?;
+            }
         } else {
             // Back to before the window, and the kept rows again: these
             // are the sequence's for good, and the MTP block is given them.
@@ -874,12 +988,19 @@ impl Qwen4Runtime {
                     .iter_mut()
                     .find(|(rows, _)| *rows <= kept - done)
                     .expect("the narrowest pass is one row");
-                pass.run(
+                model.want_features(drafting);
+                let ran = pass.run(
                     stream,
                     model,
                     &mut seq.state,
                     &pass_tokens[done..done + *rows],
-                )?;
+                );
+                model.want_features(false);
+                ran?;
+                if drafting {
+                    let dflash = dflash.as_mut().map(|(dflash, _)| &mut **dflash);
+                    Self::inject(stream, model, dflash, seq, 0, *rows, at + done)?;
+                }
                 done += *rows;
             }
         }
@@ -929,6 +1050,7 @@ impl Qwen4Runtime {
                 token,
                 drafts,
                 self.draft_p_min,
+                self.dflash.as_mut().map(|d| (d, &mut self.draft_tokens)),
                 &mut generated,
                 &mut stopped,
             )?;
@@ -1022,8 +1144,17 @@ impl Qwen4Runtime {
                 } else {
                     1
                 };
+                let pass_rows = rows;
                 let rows = rows * group;
                 let end = seq.prefilled + rows;
+                // A draft's block reads no further back than its window:
+                // the prompt's rows before that are not kept for it.
+                let tapped = match (&self.dflash, &seq.dflash) {
+                    (Some(dflash), Some(_)) => end + dflash.window() > seq.prompt_len,
+                    _ => false,
+                };
+                let at = seq.prefilled;
+                self.model.want_features(tapped);
                 // The prompt's last row yields the first output token.
                 let first = end == seq.prompt_len && seq.max_output > 0;
                 let piece: SmallVec<[i32; PIECE_ROWS]> = seq.tokens[seq.prefilled..end].into();
@@ -1037,7 +1168,22 @@ impl Qwen4Runtime {
                     seq,
                     &piece,
                     first,
-                )?;
+                );
+                self.model.want_features(false);
+                let chosen = chosen?;
+                if tapped {
+                    for g in 0..group {
+                        Self::inject(
+                            &self.stream,
+                            &self.model,
+                            self.dflash.as_mut(),
+                            seq,
+                            g,
+                            pass_rows,
+                            at + g * pass_rows,
+                        )?;
+                    }
+                }
                 seq.prefilled = end;
                 left -= rows;
                 Self::checkpoint(
@@ -1064,10 +1210,11 @@ impl Qwen4Runtime {
             if let Some(seq) = self.sequences.remove(id) {
                 if seq.drafted > 0 {
                     tracing::info!(
-                        "qwen4exp: request {} kept {} of {} drafted tokens",
+                        "qwen4exp: request {} kept {} of {} drafted tokens in {} windows",
                         id.0,
                         seq.accepted,
                         seq.drafted,
+                        seq.windows,
                     );
                 }
                 self.retire(seq);

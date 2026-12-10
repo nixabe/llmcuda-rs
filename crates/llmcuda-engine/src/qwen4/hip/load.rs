@@ -613,6 +613,7 @@ impl Qwen4Model {
             },
             moe,
             mtp,
+            taps: None,
             engram,
             kernels,
             scratch: RefCell::new(None),

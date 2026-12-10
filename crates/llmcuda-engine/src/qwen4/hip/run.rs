@@ -324,6 +324,8 @@ impl Run<'_> {
         self.mix(&m.mixers[l][0], false)?;
         (self.on)("hc_mixed", l, &self.s.mixed);
         self.mark("mixers")?;
+        // A drafter's tap is these rows: what the layer's block reads.
+        self.tap(l)?;
         match &m.layers[l] {
             Mixer::Gdn(w) => {
                 self.gdn(w, &mut state.gdn[gdn_slot])?;

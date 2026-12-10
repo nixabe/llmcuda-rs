@@ -163,8 +163,12 @@ impl Qwen4Pass {
                 true => Some(crate::qwen4::mtp::MtpState::new(stream, model)?),
                 false => None,
             },
+            held: Default::default(),
         };
-        state.make_held(stream)?;
+        // A sequence a drafter runs windows over is taken back to these.
+        if model.has_mtp() || model.has_taps() {
+            state.make_held(stream)?;
+        }
         Ok(state)
     }
 

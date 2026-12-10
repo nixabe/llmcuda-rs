@@ -120,6 +120,9 @@ pub struct DSparkContext {
     /// Positions `[start, end)` hold injected context.
     start: usize,
     end: usize,
+    /// One past the position `f_rnn` was made from: `end`, but after a
+    /// [`Self::rewind`].
+    rnn_end: usize,
 }
 
 impl DSparkContext {
@@ -137,6 +140,37 @@ impl DSparkContext {
         }
         self.start = position;
         self.end = position;
+        self.rnn_end = position;
+    }
+
+    /// Go back to `position`, keeping the context before it: for a sequence
+    /// that begins as the one this context was last given did, up to there.
+    /// False, and nothing changed, when the context does not hold the
+    /// positions before `position` — it never reached it, or a layer's
+    /// window has slid past it. A layer whose window has slid part of the
+    /// way reads what it still holds.
+    ///
+    /// The Markov head's row is the last position's and is not kept a
+    /// position, so nothing is drafted until the next injection.
+    pub fn rewind(&mut self, position: usize) -> bool {
+        if position <= self.start
+            || position > self.end
+            || self.layers.iter().any(|w| w.base >= position)
+        {
+            return false;
+        }
+        self.end = position;
+        true
+    }
+
+    /// Whether the buffers are the ones [`DSpark::new_context`] would make
+    /// for `positions`.
+    fn fits(&self, shapes: impl Iterator<Item = (usize, usize)>) -> bool {
+        let mut layers = self.layers.iter();
+        let same = shapes
+            .zip(layers.by_ref())
+            .all(|((cap, keep), w)| w.cap == cap && w.keep == keep);
+        same && layers.next().is_none()
     }
 
     /// Device bytes held.
@@ -416,7 +450,18 @@ impl DSpark {
             f_rnn: Cuda::alloc_zeros::<f32>(stream, self.config.hidden_size as usize)?,
             start: 0,
             end: 0,
+            rnn_end: 0,
         })
+    }
+
+    /// Whether `ctx` can serve a sequence of at most `positions` positions
+    /// as it is: its buffers are the ones [`Self::new_context`] would make.
+    pub fn context_fits(&self, ctx: &DSparkContext, positions: usize) -> bool {
+        let capacity = positions + self.config.block_size as usize;
+        ctx.fits((0..self.layers.len()).map(|l| {
+            self.config
+                .cache_shape(l, capacity, self.max_rows, self.full_keep)
+        }))
     }
 
     /// Rows `[row0, row0 + rows)` of the target's taps become the context
@@ -555,6 +600,7 @@ impl DSpark {
             eps,
         )?;
         ctx.end = pos + rows;
+        ctx.rnn_end = ctx.end;
         Ok(())
     }
 
@@ -578,7 +624,7 @@ impl DSpark {
         if n_draft == 0 || t > c.block_size as usize {
             return Err(bad("a draft is between one token and the block less one"));
         }
-        if position != ctx.end || ctx.end == ctx.start {
+        if position != ctx.end || ctx.end == ctx.start || ctx.rnn_end != ctx.end {
             return Ok(());
         }
         if id_last < 0 || id_last as u32 >= c.vocab_size {

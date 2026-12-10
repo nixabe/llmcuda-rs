@@ -294,6 +294,9 @@ struct Sequence {
     /// The trained drafter's picture of this sequence, when the server
     /// drafts with one.
     dspark: Option<DSparkContext>,
+    /// With a drafter context: the tokens emitted, which with the prompt
+    /// are what its positions were made from.
+    emitted_tokens: Vec<i32>,
     /// What the trained drafter's blocks have been worth on this sequence.
     policy: DraftPolicy,
     /// Decode steps taken, tokens drafted for them and drafts kept.
@@ -432,6 +435,11 @@ pub(crate) struct InklingRuntime {
     /// and the tokens it drafts a step.
     dspark: Option<DSpark>,
     dspark_drafts: usize,
+    /// The drafter context of the sequence that left last and the tokens
+    /// its positions were made from: a request that begins as that one did
+    /// keeps the context up to where it resumes, which a prefix snapshot
+    /// does not hold. Its buffers are the next sequence's either way.
+    spare_dspark: Option<(DSparkContext, Vec<i32>)>,
     /// The fewest tokens worth drafting.
     draft_n_min: usize,
     /// What blocks of drafts have cost, by step width: `[w - 1]`.
@@ -659,6 +667,7 @@ impl InklingRuntime {
             spec,
             dspark,
             dspark_drafts,
+            spare_dspark: None,
             draft_n_min: runtime.draft_n_min,
             step_costs: vec![StepCosts::default(); widest],
             step_drafting: 0.0,
@@ -680,6 +689,20 @@ impl InklingRuntime {
         images: Vec<SequenceImage>,
         sampling: SamplingParams,
         constraint: Option<Box<ToolConstraint>>,
+    ) -> Result<(), RuntimeError> {
+        self.admit_at(req, prompt, images, sampling, constraint, 0)
+    }
+
+    /// As [`Self::admit`], for a sequence that will resume at `prefix`:
+    /// what its drafter context starts with.
+    fn admit_at(
+        &mut self,
+        req: NewRequest,
+        prompt: Vec<i32>,
+        images: Vec<SequenceImage>,
+        sampling: SamplingParams,
+        constraint: Option<Box<ToolConstraint>>,
+        prefix: usize,
     ) -> Result<(), RuntimeError> {
         if self.sequences.contains_key(&req.id) {
             return Err(RuntimeError::DuplicateRequest(req.id));
@@ -709,7 +732,32 @@ impl InklingRuntime {
             .max(self.dspark_drafts);
         let dspark = match &self.dspark {
             Some(dspark) => {
-                Some(dspark.new_context(&self.stream, req.full_seq_len() as usize + drafts)?)
+                let positions = req.full_seq_len() as usize + drafts;
+                // The last sequence's buffers if they are the right ones,
+                // freed before new ones are made if not.
+                let spare = self
+                    .spare_dspark
+                    .take()
+                    .filter(|(context, _)| dspark.context_fits(context, positions));
+                let context = match spare {
+                    Some((mut context, tokens)) => {
+                        // Its context too, when this prompt is that
+                        // sequence's tokens up to where it resumes.
+                        let shared = prefix > 0
+                            && prefix <= prompt.len()
+                            && tokens.get(..prefix) == Some(&prompt[..prefix]);
+                        if !(shared && context.rewind(prefix)) {
+                            context.restart(prefix);
+                        }
+                        context
+                    }
+                    None => {
+                        let mut context = dspark.new_context(&self.stream, positions)?;
+                        context.restart(prefix);
+                        context
+                    }
+                };
+                Some(context)
             }
             None => None,
         };
@@ -736,6 +784,10 @@ impl InklingRuntime {
                 retention_disabled: false,
                 first_from_snapshot: false,
                 spec: self.spec.as_ref().map(SelfSpecFactory::new_speculator),
+                emitted_tokens: Vec::with_capacity(match dspark {
+                    Some(_) => req.max_output_tokens as usize,
+                    None => 0,
+                }),
                 dspark,
                 policy: DraftPolicy::new(),
                 steps: 0,
@@ -819,7 +871,7 @@ impl InklingRuntime {
                 prompt: prompt.len(),
             });
         }
-        self.admit(req, prompt, images, sampling, constraint)?;
+        self.admit_at(req, prompt, images, sampling, constraint, prefix)?;
         let seq = self
             .sequences
             .get_mut(&req.id)
@@ -831,10 +883,8 @@ impl InklingRuntime {
         seq.prefilled = prefix;
         seq.last_snapshot_position = prefix;
         // A snapshot restores the model's state, not the drafter's: its
-        // context starts over here and grows with what this sequence runs.
-        if let Some(context) = seq.dspark.as_mut() {
-            context.restart(prefix);
-        }
+        // context is the last sequence's up to here if this prompt begins
+        // as that one did, and starts over here if not (`admit_at`).
         if let Some(spec) = seq.spec.as_mut() {
             spec.observe_all(&seq.prompt[..prefix]);
         }
@@ -851,7 +901,26 @@ impl InklingRuntime {
             return false;
         };
         self.log_drafts(id, &seq);
+        self.keep_context(seq);
         true
+    }
+
+    /// Keep a leaving sequence's drafter context and the tokens it was
+    /// made from, in place of the one kept before.
+    fn keep_context(&mut self, seq: Sequence) {
+        let Sequence {
+            dspark,
+            mut prompt,
+            emitted_tokens,
+            ..
+        } = seq;
+        if let Some(context) = dspark {
+            prompt.extend_from_slice(&emitted_tokens);
+            prompt.truncate(context.end());
+            // The one before goes first: the card may not hold three.
+            self.spare_dspark = None;
+            self.spare_dspark = Some((context, prompt));
+        }
     }
 
     /// What drafting did for a sequence as it leaves, and what blocks
@@ -903,6 +972,9 @@ impl InklingRuntime {
             generated.push((id, token));
             seq.emitted += 1;
             seq.next_token = Some(token);
+            if seq.dspark.is_some() {
+                seq.emitted_tokens.push(token);
+            }
             if let Some(spec) = seq.spec.as_mut() {
                 spec.observe(token);
             }
@@ -1391,6 +1463,7 @@ impl InklingRuntime {
         for id in &completed {
             if let Some(seq) = self.sequences.remove(id) {
                 self.log_drafts(*id, &seq);
+                self.keep_context(seq);
             }
         }
         Ok(RuntimeStep {

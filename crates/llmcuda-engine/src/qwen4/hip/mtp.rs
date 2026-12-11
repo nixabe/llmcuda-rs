@@ -184,7 +184,8 @@ impl Qwen4Pass {
     }
 
     /// Run `tokens` as [`Self::run`] does, leaving every row's logits in
-    /// [`Self::row_logits`] and the MTP block's caches as they were: for a
+    /// [`Self::row_logits`] (and [`Self::logits`] as it was: the last row's
+    /// are among them) and the MTP block's caches as they were: for a
     /// window whose rows may not all be kept. [`Qwen4State::hold`] first;
     /// then [`Self::catch_up`] if they all are, and
     /// [`Qwen4State::take_back`] and [`Self::run`] over those kept if not.

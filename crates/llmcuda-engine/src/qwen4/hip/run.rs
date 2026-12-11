@@ -237,7 +237,9 @@ impl Run<'_> {
         // --- the head -----------------------------------------------------
         let last = group - 1;
         swap(self.s, last);
-        let head = self.head(logits);
+        // A window's rows are all projected after this (`head_rows`), its
+        // last among them.
+        let head = self.head(kept.then_some(logits));
         swap(self.s, last);
         head?;
 
@@ -370,16 +372,19 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// The last position's logits from `residual`.
-    fn head(&mut self, logits: &mut CudaSlice<f32>) -> Result<(), Qwen4Error> {
+    /// The head's mixer over `residual`, and with `logits` the last
+    /// position's logits.
+    fn head(&mut self, logits: Option<&mut CudaSlice<f32>>) -> Result<(), Qwen4Error> {
         let (t, m) = (self.t, self.m);
         let n = m.streams.hidden;
         self.mark("mixers")?;
         self.mix(&m.head_mixer, false)?;
         (self.on)("result_norm", NO_LAYER, &self.s.mixed);
-        let last = self.a(&self.s.mixed).skip::<f32>((t - 1) * n);
-        let q8 = self.a(&self.s.qa);
-        self.project(&m.lm_head, last, n, 1, q8, self.a(logits))?;
+        if let Some(logits) = logits {
+            let last = self.a(&self.s.mixed).skip::<f32>((t - 1) * n);
+            let q8 = self.a(&self.s.qa);
+            self.project(&m.lm_head, last, n, 1, q8, self.a(logits))?;
+        }
         self.mark("head")
     }
 

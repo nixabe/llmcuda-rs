@@ -25,7 +25,9 @@ fn a_routed_mixture_matches_the_reference() {
         Hip::upload(&stream, &up_b).unwrap(),
         Hip::upload(&stream, &down_b).unwrap(),
     );
-    for tokens in [1usize, 5, 37] {
+    // A step, a window of rows (a pair a chunk, several pairs an expert),
+    // and passes in chunks of eight.
+    for tokens in [1usize, 5, 8, 9, 37] {
         let x: Vec<f32> = (0..tokens * hidden).map(|_| rng.uniform()).collect();
         let logits: Vec<f32> = (0..tokens * experts).map(|_| rng.uniform() * 3.0).collect();
         let pairs = tokens * k;

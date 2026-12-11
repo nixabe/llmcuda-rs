@@ -111,9 +111,13 @@ impl GqKernels {
         pairs.div_ceil(width) + experts.min(pairs)
     }
 
-    /// The width a pass of `tokens` tokens groups expert pairs by.
+    /// The width a pass of `tokens` tokens groups expert pairs by: a pair a
+    /// chunk for a step and for a window of a few rows, whose pairs seldom
+    /// share an expert — a chunk of eight contracts eight columns whatever
+    /// it holds (a window of eight rows 27.3 ms a pair a chunk against
+    /// 29.3, of four 16.5 against 17.2; `bench_qwen4 --windows`, RX 9070).
     pub fn moe_width(tokens: usize) -> usize {
-        if tokens == 1 { 1 } else { 8 }
+        if tokens <= 8 { 1 } else { 8 }
     }
 
     /// Group the `pairs` (token, slot) pairs of `ids` (each id below

@@ -28,7 +28,8 @@ fn dense_products_match_the_reference_in_every_format() {
     // short-row kernel (a group of lanes a row) for the formats whose
     // product is otherwise eight waves a row; rows of 8,192 take that one.
     let shapes: [(usize, usize, &[usize]); 3] = [
-        (96, 1024, &[1, 3, 8, 11]),
+        // Every instance's width, one short of the widest, and past it.
+        (96, 1024, &[1, 2, 3, 4, 7, 8, 11]),
         (97, 256, &[1]),
         (40, 8192, &[1]),
     ];
@@ -115,7 +116,7 @@ fn float_products_match_the_reference() {
             };
             let w = llmcuda_kernels::quant::dequantize_tensor(ty, &bytes).expect("decodes");
             let dw = Hip::upload(&stream, &bytes).expect("upload");
-            for ncols in [1usize, 9] {
+            for ncols in [1usize, 2, 3, 4, 9] {
                 let x: Vec<f32> = (0..ncols * cols).map(|_| rng.uniform()).collect();
                 let dx = Hip::upload(&stream, &x).expect("upload");
                 let dout = Hip::alloc_zeros::<f32>(&stream, ncols * rows).expect("allocate");

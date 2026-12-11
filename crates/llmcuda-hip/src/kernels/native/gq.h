@@ -376,10 +376,19 @@ GQ_FLOAT_ROW(bf16, 2)
   }
 
 GQ_FLOAT(f32, 0, 1)
+GQ_FLOAT(f32, 0, 2)
+GQ_FLOAT(f32, 0, 3)
+GQ_FLOAT(f32, 0, 4)
 GQ_FLOAT(f32, 0, 8)
 GQ_FLOAT(f16, 1, 1)
+GQ_FLOAT(f16, 1, 2)
+GQ_FLOAT(f16, 1, 3)
+GQ_FLOAT(f16, 1, 4)
 GQ_FLOAT(f16, 1, 8)
 GQ_FLOAT(bf16, 2, 1)
+GQ_FLOAT(bf16, 2, 2)
+GQ_FLOAT(bf16, 2, 3)
+GQ_FLOAT(bf16, 2, 4)
 GQ_FLOAT(bf16, 2, 8)
 
 // ---- elementwise -------------------------------------------------------------

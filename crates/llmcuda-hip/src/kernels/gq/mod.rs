@@ -67,10 +67,24 @@ pub const MMA_ROWS: usize = 128;
 /// Tokens a block of the dense wave-matrix product.
 const MMA_TOKENS: usize = 64;
 
-/// Columns an instance of the dense or expert product handles at once.
-/// One for decode; eight for everything wider, a launch covering the
-/// columns in groups of eight.
-const WIDTHS: [usize; 2] = [1, 8];
+/// Columns an instance of the dense product handles at once: one for
+/// decode, and for a pass on the vector dots the narrowest that holds its
+/// columns, eight at a time past eight. An instance contracts every column
+/// it was built for, so a window of two rows on the instance of eight paid
+/// for eight: 19.2 ms against 12.6 on its own, a step being 8.7
+/// (`bench_qwen4 --windows`, RX 9070).
+const WIDTHS: [usize; 5] = [1, 2, 3, 4, 8];
+
+/// Pairs an instance of the expert product takes of one expert at once.
+const EXPERT_WIDTHS: [usize; 2] = [1, 8];
+
+/// The dense instance a product of `ncols` columns launches.
+fn fit_width(ncols: usize) -> usize {
+    WIDTHS
+        .into_iter()
+        .find(|&w| w >= ncols)
+        .unwrap_or(WIDTHS[WIDTHS.len() - 1])
+}
 
 /// Rows of a dense product a block of the `f32`/`f16`/`bf16` kernel covers.
 const FLOAT_ROWS_PER_BLOCK: usize = 4;
@@ -188,7 +202,7 @@ pub fn source(dense: &[Format], experts: &[Format]) -> String {
             && !seen.contains(&code)
         {
             seen.push(code);
-            for nc in WIDTHS {
+            for nc in EXPERT_WIDTHS {
                 let _ = writeln!(src, "GQ_MOE({code}, {nc})");
             }
             if ty.has_mma() {
@@ -559,7 +573,7 @@ impl GqKernels {
         }
         for &ty in experts {
             if let Some(code) = ty.quantized() {
-                for nc in WIDTHS {
+                for nc in EXPERT_WIDTHS {
                     out.gate_up
                         .insert((code, nc), k(&format!("gq_moe_gate_up_{code}_{nc}"))?);
                     out.down

@@ -97,7 +97,7 @@ impl GqKernels {
             ncols * (w.cols / Q8_1_BLOCK) * Q8_1_BYTES,
         )?;
         let dst = dst.floats("a product's output", strided(ncols, dst_stride, w.rows))?;
-        let nc = if ncols == 1 { 1 } else { 8 };
+        let nc = super::fit_width(ncols);
         // One column against rows too short for a block of waves: a group of
         // lanes a row, several rows a block.
         let waves = dense_waves(code, nc);
@@ -201,7 +201,7 @@ impl GqKernels {
             unsafe { l.launch(grid(w.rows, 1, 1, 256, 0)) }?;
             return Ok(());
         }
-        let nc = if ncols == 1 { 1 } else { 8 };
+        let nc = super::fit_width(ncols);
         let f = &self.float[&(name, nc)];
         let (ldx64, ncols32, ds, nrows, k32, add32) = (
             ldx as i64,

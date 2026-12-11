@@ -2,8 +2,8 @@
 
 `llmcuda-gui` launches the server, shows its console, and monitors the GPUs it
 runs on. It is drawn with [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui),
-Zed's GPU-rendered UI framework, taken from Zed's repository at a pinned
-revision because the crates.io release trails it.
+Zed's GPU-rendered UI framework, as published on crates.io (`gpui` and
+`gpui_platform` 0.3.0).
 
 ```sh
 cargo build --release -p llmcuda-gui -p llmcuda-server       # CUDA host

@@ -44,6 +44,9 @@ use settings::Settings;
 struct AppState {
     workspace: Entity<Workspace>,
     window: Option<WindowHandle<Workspace>>,
+    /// A window was asked for and is not open yet: GPUI opens one in a
+    /// task, and a second request in the meantime would open a second.
+    opening: bool,
 }
 
 impl Global for AppState {}
@@ -67,6 +70,7 @@ fn main() {
         cx.set_global(AppState {
             workspace: workspace.clone(),
             window: None,
+            opening: false,
         });
 
         if let Some(commands) = tray::install(cx) {
@@ -131,23 +135,41 @@ fn show_window(cx: &mut App) {
         cx.activate(true);
         return;
     }
-    let workspace = cx.global::<AppState>().workspace.clone();
+    let state = cx.global::<AppState>();
+    if state.opening {
+        return;
+    }
+    let workspace = state.workspace.clone();
     let bounds = Bounds::centered(None, size(px(1200.), px(840.)), cx);
-    let handle = cx
-        .open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(title_bar::options()),
-                // The title bar's controls need about this much.
-                window_min_size: Some(size(px(1080.), px(600.))),
-                app_id: Some("llmcuda-gui".into()),
-                ..Default::default()
-            },
-            |_, _| workspace,
-        )
-        .ok();
-    cx.global_mut::<AppState>().window = handle;
-    cx.activate(true);
+    let opened = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(title_bar::options()),
+            // The title bar's controls need about this much.
+            window_min_size: Some(size(px(1080.), px(600.))),
+            app_id: Some("llmcuda-gui".into()),
+            ..Default::default()
+        },
+        |_, _| workspace,
+    );
+    cx.global_mut::<AppState>().opening = true;
+    // The task is the request: dropped before it completes, no window
+    // opens.
+    cx.spawn(async move |cx| {
+        let handle = opened.await;
+        cx.update(|cx| {
+            let state = cx.global_mut::<AppState>();
+            state.opening = false;
+            match handle {
+                Ok(handle) => {
+                    state.window = Some(handle);
+                    cx.activate(true);
+                }
+                Err(error) => tracing::error!("the window did not open: {error:#}"),
+            }
+        });
+    })
+    .detach();
 }
 
 fn quit(cx: &mut App) {

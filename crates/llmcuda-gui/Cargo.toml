@@ -8,7 +8,7 @@ repository.workspace = true
 authors.workspace = true
 description = "Desktop launcher and monitor for the llmcuda server, drawn with GPUI"
 
-# Outside `default-members`, like the HIP packages: GPUI is a large git
+# Outside `default-members`, like the HIP packages: GPUI is a large
 # dependency with platform prerequisites of its own (the Windows SDK's
 # `fxc.exe` for a release build; X11/Wayland headers on Linux), and
 # nothing else in the workspace needs it. Build it by name:
@@ -24,10 +24,10 @@ default = ["tray"]
 tray = ["dep:tray-icon"]
 
 [dependencies]
-# GPUI from Zed's repository, pinned: crates.io's `gpui` trails it by months
-# and its API moves between snapshots. Bump `rev` for both together.
-gpui = { git = "https://github.com/zed-industries/zed", rev = "971f1868e3adc136f29a993e2f2a740bc6eee93e" }
-gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "971f1868e3adc136f29a993e2f2a740bc6eee93e", features = ["font-kit", "wayland", "x11"] }
+# GPUI as Zed publishes it on crates.io. `gpui_platform` picks the backend
+# for the target; the two are released together, so bump them together.
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["font-kit", "wayland", "x11"] }
 # The server's command line, without its engine: the form is built from it.
 llmcuda-server = { path = "../llmcuda-server", default-features = false, features = ["cli"] }
 llmcuda-gguf.workspace = true
@@ -47,7 +47,7 @@ tray-icon = { version = "0.28", optional = true, default-features = false, featu
 
 [dev-dependencies]
 # The console's rows are laid out in a test window, without a display.
-gpui = { git = "https://github.com/zed-industries/zed", rev = "971f1868e3adc136f29a993e2f2a740bc6eee93e", features = ["test-support"] }
+gpui = { version = "0.3.0", features = ["test-support"] }
 
 [build-dependencies]
 # Embeds the `.exe`'s icon on Windows (needs the Windows SDK's `rc.exe`,

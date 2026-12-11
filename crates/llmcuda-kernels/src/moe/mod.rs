@@ -6,10 +6,12 @@
 //! `llmcuda-model`) into one grouped-GEMM launch, and everything else in this
 //! module exists to produce its inputs or consume its outputs.
 
+pub mod cache;
 pub mod dispatch;
 pub mod gemm;
 pub mod router;
 
+pub use cache::ExpertCache;
 pub use dispatch::{MoeDispatch, moe_align_block_size};
 pub use gemm::{ExpertWeights, grouped_forward, naive_forward};
 pub use router::{RoutingDecision, route_batch, route_token};

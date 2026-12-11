@@ -102,7 +102,8 @@ the SDK for.
   host embeddings, ring cache type and drafter context for any other
   model, and its on-demand projector for any but qwen4exp; the n-gram table's placement, its replacement and
   the host expert layers for anything but qwen4exp (the last two on the
-  HIP build only); every decoder but `draft-mtp` for qwen4exp;
+  HIP build only); for qwen4exp every decoder but `draft-mtp` and, on the
+  HIP build, `spec-dflash` with its DFlash2 drafter file;
   `--no-jinja` for a model that needs its template. One value of a choice
   can be greyed on its own — `draft-mtp` for a file with no MTP head,
   `q8_0` for a model that reads its cache as f16. What such a setting was

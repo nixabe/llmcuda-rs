@@ -306,8 +306,12 @@ impl Field {
             "spec_type" | "spec_draft_n_max" | "spec_draft_n_min" | "spec_draft_p_min" if qwen4 => {
                 None
             }
+            // And on the HIP build with a DFlash2 drafter, a file of its
+            // own.
+            "spec_dflash" if qwen4 => (target.hip == Some(false))
+                .then_some("qwen4exp's DFlash2 drafter: the HIP build only"),
             _ if qwen4 && self.spec_types().is_some() => {
-                Some("qwen4exp drafts with its MTP block only")
+                Some("qwen4exp drafts with its MTP block or a DFlash2 drafter")
             }
             _ => None,
         }
@@ -319,8 +323,10 @@ impl Field {
         let arch = target.architecture.as_deref()?;
         match (self.id.as_str(), choice) {
             ("spec_type", "draft-mtp") if !target.mtp => Some("this model has no MTP head"),
+            ("spec_type", "spec-dflash") if arch == QWEN4 => (target.hip == Some(false))
+                .then_some("qwen4exp's DFlash2 drafter: the HIP build only"),
             ("spec_type", choice) if arch == QWEN4 && !matches!(choice, "none" | "draft-mtp") => {
-                Some("qwen4exp drafts with its MTP block only")
+                Some("qwen4exp drafts with its MTP block or a DFlash2 drafter")
             }
             ("cache_type_k" | "cache_type_v", "q8_0") => {
                 let takes =
@@ -500,7 +506,7 @@ mod tests {
             let cuda = refused(&target("qwen4exp", false));
             assert!(!has(&cuda, id), "{id} is qwen4exp's on CUDA");
         }
-        for id in ["spec_dflash", "spec_ngram_n_max", "host_embeddings"] {
+        for id in ["ctx_size_draft", "spec_ngram_n_max", "host_embeddings"] {
             assert!(has(&qwen4, id), "{id} is not qwen4exp's");
         }
         // Its MTP block drafts on either build, and nothing else does.
@@ -523,6 +529,19 @@ mod tests {
         let on_cuda = refused(&target("qwen4exp", false));
         assert!(has(&on_cuda, "engram_table") && has(&on_cuda, "host_expert_layers"));
         assert!(!has(&on_cuda, "engram"));
+        // So is its DFlash2 drafter: the decoder and its file on HIP, on
+        // a build that cannot be told, and not on CUDA.
+        let unknown = Target {
+            hip: None,
+            ..on_hip.clone()
+        };
+        for takes in [&on_hip, &unknown] {
+            assert!(spec.choice_incompatible("spec-dflash", takes).is_none());
+            assert!(!has(&refused(takes), "spec_dflash"));
+        }
+        let cuda = target("qwen4exp", false);
+        assert!(spec.choice_incompatible("spec-dflash", &cuda).is_some());
+        assert!(has(&on_cuda, "spec_dflash"));
     }
 
     #[test]

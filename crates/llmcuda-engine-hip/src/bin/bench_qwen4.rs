@@ -4,7 +4,7 @@
 //! ```text
 //! bench_qwen4 <first shard> [--depth N] [--pass N] [--steps N] [--engram host|mapped]
 //!             [--max-seq N] [--host-expert-layers N] [--seed N] [--engram-table <gguf>]
-//!             [--group N]
+//!             [--group N] [--windows N]
 //! ```
 //!
 //! Prefills `depth` positions in passes of `pass` (default 4096 in 512),
@@ -18,7 +18,10 @@
 //! runs the prefill's passes N at a time layer by layer
 //! (`Qwen4Pass::run_group`), as the server does with a grant of several;
 //! a line a group. The last step's logits are hashed by their bits at the
-//! end, so runs that must agree can be held to it. Times are HIP events around every stage of every
+//! end, so runs that must agree can be held to it. `--windows N` then times N
+//! passes of every width from 1 to 32 rows with a row of logits each
+//! (`Qwen4Pass::run_rows`), unprofiled by the host clock: what a drafter's
+//! verification window costs against a step. Times are HIP events around every stage of every
 //! pass (`Profile`), so the stage split and the totals are device time; the
 //! decode figure is device time a step too, with no sampling or host round
 //! trip. Then as many steps again unprofiled, by the host clock: a step's
@@ -110,7 +113,10 @@ fn main() {
         |i: usize| ((i as u64 * 7919 + 13 + seed * 104_729) % u64::from(vocab.min(150_000))) as u32;
     let mut prefill = Qwen4Pass::new(&ctx, &stream, &model, pass).expect("a pass");
     let mut step = Qwen4Pass::new(&ctx, &stream, &model, 1).expect("a step");
-    let max_seq = (depth + 2 * steps).max(num("--max-seq", 0));
+    let windows = num("--windows", 0);
+    const WINDOW_WIDTHS: [usize; 7] = [1, 2, 3, 4, 8, 16, 32];
+    let window_rows = (windows + 1) * WINDOW_WIDTHS.iter().sum::<usize>();
+    let max_seq = (depth + 2 * steps + window_rows).max(num("--max-seq", 0));
     prefill
         .reserve(&stream, &model, max_seq)
         .expect("indexer scratch");
@@ -250,4 +256,47 @@ fn main() {
         enqueue.as_secs_f64() * 1000.0 / steps as f64
     );
     info!("checksum of the last step's logits: {checksum:016x}");
+
+    let mut at = depth + 2 * steps;
+    for width in WINDOW_WIDTHS.into_iter().filter(|_| windows > 0) {
+        let mut window = Qwen4Pass::new(&ctx, &stream, &model, width).expect("a window");
+        window
+            .reserve(&stream, &model, max_seq)
+            .expect("indexer scratch");
+        window.prepare_rows(&stream, &model).expect("row logits");
+        let mut best = f64::MAX;
+        let mut total = 0.0;
+        for _ in 0..windows {
+            let ids: Vec<u32> = (at..at + width).map(token).collect();
+            at += width;
+            let started = std::time::Instant::now();
+            window
+                .run_rows(&stream, &model, &mut state, &ids)
+                .expect("the window runs");
+            Hip::synchronize(&stream).expect("the device finishes");
+            let ms = started.elapsed().as_secs_f64() * 1000.0;
+            best = best.min(ms);
+            total += ms;
+        }
+        if width <= 4 {
+            let ids: Vec<u32> = (at..at + width).map(token).collect();
+            at += width;
+            profile.clear();
+            window
+                .run_profiled(&stream, &model, &mut state, &ids, Some(&mut profile))
+                .expect("the window runs");
+            let line: Vec<String> = profile
+                .totals()
+                .expect("the events complete")
+                .iter()
+                .map(|(label, ms)| format!("{label} {ms:.2}"))
+                .collect();
+            info!("  {width} rows by stage, ms: {}", line.join(", "));
+        }
+        let mean = total / windows as f64;
+        info!(
+            "window of {width:>2} rows: {mean:7.3} ms mean, {best:7.3} best, {:6.3} ms a row",
+            mean / width as f64
+        );
+    }
 }

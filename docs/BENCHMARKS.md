@@ -743,6 +743,7 @@ sequence), RX 9070 driving the desktop as well:
 | Prefill, 129,024 positions, `--group 4`, the 131K configuration | 1,583 positions/s by the wall clock, 81.5 s, one run |
 | Decode a step after 129,024, the 131K configuration | 11.4 ms by the host clock, unprofiled (88 tok/s), one run |
 | The server in the 131K configuration (`-c 131072 -s 1 --prefill-chunk 2048 --cache-ram 8GiB`), a 118,743-token prompt streamed | first token 79.3–79.5 s (1,494–1,498 tokens/s), then 90.1–90.6 tokens/s, three runs; the same prompt with another ending resumed at 116,736, first token 2.1 s |
+| The server at 200K (`-c 200704 -s 1 --cache-type-k q8_0 --cache-type-v q8_0 --engram mapped --host-expert-layers 10`), a 199,847-token prompt streamed three times | without `--host-expert-cache` 81–84 tokens/s after a first token at 146 s; 32 experts a layer cached 92–96; 64 cached 97–102; all 40 layers in host memory with 64 cached 86–90, 9.37 GiB planned against 14.81 |
 
 The 200K configuration is what fits beside the desktop: q8_0 attention
 caches, `--engram host`, and the first 11 layers' routed experts in host
@@ -750,8 +751,9 @@ memory (`--host-expert-layers 11`) — 12.56 GiB on the card, a sequence of
 200,768 positions 2.36 GiB of it. The 131K configuration is the same with
 eight layers in host memory and a sequence of 131,072: 12.53 GiB on the
 card, 16.5 GiB of host memory resident in the server. The 4,096-position
-cells have every expert on the card and binary16 caches. The server at
-200K was not measured again after the routed experts were grouped.
+cells have every expert on the card and binary16 caches. The bench's
+200K cells are without `--host-expert-cache`, which it leaves off unless
+asked; the server's row is with and without.
 
 Prefill at 4,096 is 27% routed experts on the wave-matrix product; at
 depth attention's share passes it (22% at 129,024 against 15%). A decode step is

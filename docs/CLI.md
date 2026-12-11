@@ -73,6 +73,8 @@ opt-in Responses loop.
 | `-pc, --prefill-chunk <N>` | — | `4096` | Widest prefill pass, in tokens. A pass never straddles a snapshot retention boundary, so outside a decision model a value above the retention interval (2048) changes nothing and builds no wider pass; preflight says so. A decision model runs each prompt whole and uses the full width. |
 | `--host-embeddings` | `LLMCUDA_HOST_EMBEDDINGS` | off | `inkling2_loop` only: keep the token embedding table in host memory instead of on the device (0.46 GiB for a Q8_0 table). A step reads one row a token, widened on the host to the same values. Refused for other architectures. |
 | `--engram <WHERE>` | `LLMCUDA_ENGRAM` | `host` | `qwen4exp` only: where the n-gram embedding table is held — `host` (a page-locked copy in RAM, rows dequantized there and uploaded a pass), `device` (VRAM, rows gathered by a kernel; on the HIP build, which has no room for it, as `host`) or `mapped` (rows read through the file's mapping, from the page cache or the disk). The table is 10.7 GiB of a `UD-Q4_K_M` file and the VRAM budget follows the choice; `host` and `device` read nothing from the disk while serving and serve at the same speed on the CUDA build ([BENCHMARKS.md](BENCHMARKS.md#qwen4-35b-a3b-qwen4exp)). `device` and `mapped` are refused for other architectures. See [MODEL.md](MODEL.md#engram-where-the-table-lives). |
+| `--host-expert-layers <N>` | `LLMCUDA_HOST_EXPERT_LAYERS` | `0` | `qwen4exp` on the HIP build only: keep the routed experts of the first N layers in host memory (0.26 GiB a layer of a `UD-IQ2_S` file), where the device reads the experts a decode step selects across the bus and copies a layer's in for a wide pass — for a context whose cache does not fit beside every expert. llama.cpp's `--n-cpu-moe` keeps them off the card the same way, but runs them on the processor. Refused for other architectures and on the CUDA build. |
+| `--host-expert-cache <N>` | `LLMCUDA_HOST_EXPERT_CACHE` | `32` | With `--host-expert-layers`: how many of its 256 experts each of those layers also keeps on the device — the ones its decode steps selected last, which text selects again and again, so a step reads across the bus only what a layer has not used lately. A multiple of 32 up to 256, or `0` for none; 32 is an eighth of what the layer would take on the device, and the plan counts it. Nothing computed changes. Measured in [TOOLCHAIN.md](TOOLCHAIN.md#qwen4exp-on-this-card): at 200K, ten host layers 81–84 tokens/s without, 92–96 at 32, 97–102 at 64; every layer in host memory with 64 cached, 86–90 in 9.4 GiB. |
 | `--prefill-slice <N>` | — | the GDN retention interval (2048); a decision model: the prefill chunk | Most prefill tokens one session is granted per step, so several sessions share a step; `0` gives the whole step to one session. A decision model keeps no snapshots, so nothing stops its pass at the retention interval. |
 | `--decision-max-tokens <N>` | — | `16384` | Decision models only: the longest `/v1/systemone` prompt. A longer one is truncated to fit, as the model's reference encoder does; the decision head's workspace is sized for this many positions. |
 | `--cache-ram <SIZE\|full>` | `LLMCUDA_CACHE_RAM` | full coverage, capped at a quarter of the host's available memory | Host RAM the prefix cache may pin for retained snapshots, across all workers. See below. |
@@ -463,11 +465,13 @@ prints them as `mtp`. On a 16 GiB card that holds a 200K context only with
 experts in host memory, that is room the configuration may not have.
 A request logs how many of its drafts were kept and in how many windows.
 
-It has run on the HIP build only, and there **it is slower than not
-drafting** on every prompt tried but verbatim copying: a pass costs that
-card about in proportion to its rows, so two tokens a pass do not pay for
-a three-row window and a miss run again. The numbers, for the block as
-Unsloth re-released it on 2026-12-07 and as it was before, are in
+It has run on the HIP build only, and there **what it is worth depends on
+the text**: with one draft it was 4–15% ahead of not drafting on code, a
+copied passage, JSON and a summary, and 5–8% behind on a story and a
+chat reply, where the trunk keeps seven drafts in ten — a two-row window
+costs that card a third more than a step, and a draft not kept costs a
+step again. The numbers, for one to three drafts and for the block as
+Unsloth re-released it on 2026-12-07, are in
 [TOOLCHAIN.md](TOOLCHAIN.md#qwen4exp-on-this-card). **Not run** on the
 CUDA build.
 
@@ -562,8 +566,11 @@ llmcuda-hip -m Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf --spec-type spec-dflas
 - Its layers' windows slide over the last 2,048 positions, so it costs the
   same at any context: 0.27 GiB of weights and 15 MiB a sequence. Only the
   last window of a prompt is given to it.
-- On the one card it has run on it is **slower than not drafting** except
-  where the output repeats its context; see
+- On the one card it has run on, with the gate at 0.7, it is ahead of
+  not drafting where the output repeats its context or follows a form
+  (a copied passage 220 tokens/s against 127, JSON 150 against 125),
+  level on code and 10–15% behind on prose; without the gate it is behind
+  on everything but the copy. See
   [TOOLCHAIN.md](TOOLCHAIN.md#qwen4exp-on-this-card).
 
 ## Validation happens at preflight, not at first request

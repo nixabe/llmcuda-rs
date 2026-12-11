@@ -1292,7 +1292,8 @@ over that, so a step's attention does not grow with the context.
   it, and no snapshot arena is pinned), speculative decoding by anything but
   the MTP block, batched decode on the HIP forward or of a sequence that
   drafts or has images, and on the CUDA forward a quantized KV cache,
-  `--engram-table` and `--host-expert-layers`.
+  `--engram-table` and `--host-expert-layers` (with its
+  `--host-expert-cache`).
 - **Run end to end** through the HTTP server on one RTX 8000
   (`-c 98304 -s 3`), when the model was first supported: a chat turn with
   its reasoning split out, a tool call returned as `tool_calls`, three

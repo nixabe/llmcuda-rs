@@ -146,6 +146,9 @@ pub struct RuntimeConfig {
     /// in host memory for the device to read across the bus. 0 holds every
     /// one on the device.
     pub host_expert_layers: usize,
+    /// qwen4exp: experts each of those layers keeps on the device, the
+    /// ones its decode steps selected last. 0 keeps none.
+    pub host_expert_cache: usize,
     /// Patch budget the vision tower is pre-allocated for (4 patches per
     /// language-model token). Ignored without `mmproj`.
     pub max_image_patches: usize,
@@ -1120,6 +1123,7 @@ impl DeviceRuntime {
             mmproj,
             engram_table: _,
             host_expert_layers: _,
+            host_expert_cache: _,
             max_image_patches,
             decision_max_positions,
         } = runtime;

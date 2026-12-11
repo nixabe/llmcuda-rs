@@ -107,6 +107,7 @@ impl Section {
                     "engram",
                     "engram_table",
                     "host_expert_layers",
+                    "host_expert_cache",
                 ],
             ),
             (
@@ -174,6 +175,7 @@ fn label(id: &str, long: &str) -> String {
         "engram" => "N-gram table (Engram) placement",
         "engram_table" => "N-gram table file",
         "host_expert_layers" => "Expert layers in host memory",
+        "host_expert_cache" => "Experts a host layer caches on the device",
         "spec_type" => "Decoder",
         "spec_dflash" => "Drafter file",
         "ctx_size_draft" => "Drafter context",
@@ -293,8 +295,12 @@ impl Field {
             "host_embeddings" | "cache_type_swa" | "ctx_size_draft" if !inkling => {
                 Some("inkling2_loop only")
             }
-            "engram" | "engram_table" | "host_expert_layers" if !qwen4 => Some("qwen4exp only"),
-            "engram_table" | "host_expert_layers" if target.hip == Some(false) => {
+            "engram" | "engram_table" | "host_expert_layers" | "host_expert_cache" if !qwen4 => {
+                Some("qwen4exp only")
+            }
+            "engram_table" | "host_expert_layers" | "host_expert_cache"
+                if target.hip == Some(false) =>
+            {
                 Some("the HIP build only")
             }
             "decision_max_tokens" if arch != DECISION => Some("decision models only"),
@@ -480,6 +486,7 @@ mod tests {
             "engram",
             "engram_table",
             "host_expert_layers",
+            "host_expert_cache",
             "host_embeddings",
             "cache_type_swa",
             "mmproj_on_demand",
@@ -493,7 +500,12 @@ mod tests {
         }
 
         let inkling = refused(&target("inkling2_loop", true));
-        for id in ["engram", "host_expert_layers", "no_jinja"] {
+        for id in [
+            "engram",
+            "host_expert_layers",
+            "host_expert_cache",
+            "no_jinja",
+        ] {
             assert!(has(&inkling, id), "{id} is not Inkling's");
         }
         for id in ["host_embeddings", "cache_type_swa", "mmproj", "spec_dflash"] {
@@ -522,12 +534,21 @@ mod tests {
         let on_hip = target("qwen4exp", true);
         assert!(spec.choice_incompatible("ngram", &on_hip).is_some());
         assert!(spec.choice_incompatible("none", &on_hip).is_none());
-        for id in ["engram", "engram_table", "host_expert_layers", "cache_ram"] {
+        for id in [
+            "engram",
+            "engram_table",
+            "host_expert_layers",
+            "host_expert_cache",
+            "cache_ram",
+        ] {
             assert!(!has(&qwen4, id), "{id} is qwen4exp's on HIP");
         }
-        // The table and the host experts are the HIP build's alone.
+        // The table, the host experts and what they cache on the device
+        // are the HIP build's alone.
         let on_cuda = refused(&target("qwen4exp", false));
-        assert!(has(&on_cuda, "engram_table") && has(&on_cuda, "host_expert_layers"));
+        for id in ["engram_table", "host_expert_layers", "host_expert_cache"] {
+            assert!(has(&on_cuda, id), "{id} is the HIP build's");
+        }
         assert!(!has(&on_cuda, "engram"));
         // So is its DFlash2 drafter: the decoder and its file on HIP, on
         // a build that cannot be told, and not on CUDA.

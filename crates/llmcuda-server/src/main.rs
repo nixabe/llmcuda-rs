@@ -817,6 +817,16 @@ fn main() -> std::process::ExitCode {
             );
             return std::process::ExitCode::FAILURE;
         }
+        let cache = args.host_expert_cache;
+        let experts = model.moe().map_or(0, |moe| moe.num_experts);
+        if cache != 0 && (!cache.is_multiple_of(32) || cache > experts.min(256)) {
+            error!(
+                "model            FAIL — --host-expert-cache {cache}: 0, or a multiple of 32 \
+                 up to {}",
+                experts.min(256) / 32 * 32
+            );
+            return std::process::ExitCode::FAILURE;
+        }
     }
     if is_k2 && args.no_jinja {
         error!("K2-Horizon requires its IFM chat template; --no-jinja is unsupported");
@@ -1213,12 +1223,22 @@ fn main() -> std::process::ExitCode {
                     .sum::<usize>() as u64
             })
             .unwrap_or(0);
-        vram.weights_bytes = vram.weights_bytes.saturating_sub(host);
+        // Of which each layer keeps some on the device: a slot an expert.
+        let experts = u64::from(model.moe().map_or(1, |moe| moe.num_experts).max(1));
+        let cached = host * u64::from(args.host_expert_cache) / experts;
+        vram.weights_bytes = vram.weights_bytes.saturating_sub(host) + cached;
         info!(
             "experts          {:.2} GiB of routed experts, layers 0..{}, in host memory",
             size::gib(host),
             args.host_expert_layers
         );
+        if cached > 0 {
+            info!(
+                "                 {:.2} GiB of them cached on the device, {} experts a layer",
+                size::gib(cached),
+                args.host_expert_cache
+            );
+        }
     }
     if let Some(q4) = model.qwen4 {
         // The sparse-attention indexer: a key a block and attention layer
@@ -1508,6 +1528,11 @@ fn main() -> std::process::ExitCode {
         mmproj: args.mmproj.clone(),
         engram_table: args.engram_table.clone(),
         host_expert_layers: args.host_expert_layers as usize,
+        host_expert_cache: if args.host_expert_layers > 0 {
+            args.host_expert_cache as usize
+        } else {
+            0
+        },
         // The runtime's encode buffers are sized in pre-merge patches; the
         // serving ceiling is in post-merge tokens.
         max_image_patches: vision_config.as_ref().map_or(0, |c| {

@@ -205,6 +205,22 @@ pub struct Args {
     )]
     pub host_expert_layers: u32,
 
+    /// qwen4exp with --host-expert-layers only: how many of its 256 experts
+    /// each of those layers also keeps on the device — the ones its decode
+    /// steps selected last, which text selects again and again, so that a
+    /// step reads across the bus only the experts a layer has not used
+    /// lately. A multiple of 32 up to 256, or 0 for none; 32 is about an
+    /// eighth of what the layer's experts would take on the device (33 MiB
+    /// a layer of Qwen4-35B-A3B at UD-IQ2_S). It changes nothing that is
+    /// computed. The HIP build only.
+    #[arg(
+        long,
+        env = "LLMCUDA_HOST_EXPERT_CACHE",
+        default_value_t = 32,
+        value_name = "N"
+    )]
+    pub host_expert_cache: u32,
+
     /// inkling2_loop with --spec-type spec-dflash only: positions of
     /// context the drafter's full-attention layer keeps for a sequence
     /// (also -cd). 0, the default, keeps every position: 4 KiB each, 1 GiB

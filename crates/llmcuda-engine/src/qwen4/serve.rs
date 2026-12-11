@@ -321,6 +321,7 @@ impl Qwen4Runtime {
             runtime.host_expert_layers,
             runtime.mtp_drafts > 0,
         )?;
+        model.cache_host_experts(&stream, runtime.host_expert_cache)?;
         model.set_kv_cache(config.kv_cache)?;
         let widest = runtime.prefill_chunk.min(SERVING_PASS_ROWS);
         // Before the passes: their scratch holds the rows it reads.

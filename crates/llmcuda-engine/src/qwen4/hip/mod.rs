@@ -145,6 +145,61 @@ struct MoeWeights {
     shared_gate_inp: Mat,
     /// The routed stacks are in mapped host memory.
     host: bool,
+    /// The experts this layer's steps used last, on the device: for a host
+    /// layer.
+    cache: Option<ExpertCache>,
+}
+
+/// Device slots for the experts a host layer's steps selected last, a
+/// slot an expert of each stack, with the tables that say which
+/// (`GqKernels::cache_admit`).
+///
+/// A decode step selects 8 of a layer's 256 experts and reads them across
+/// the bus, about 0.3 ms a layer. Text selects the same experts again and
+/// again — a slot's expert stays while it is used — so a step with a cache
+/// reads across the bus only the experts it has not seen lately, and the
+/// rest from the card. The slots are the model's, not a sequence's: what
+/// they hold is weights.
+struct ExpertCache {
+    slots: usize,
+    gate: CudaSlice<u8>,
+    up: CudaSlice<u8>,
+    down: CudaSlice<u8>,
+    /// An expert's slot or -1, `[experts]`.
+    slot_of: CudaSlice<i32>,
+    /// A slot's expert or -1, and the step it was last used in.
+    expert_of: CudaSlice<i32>,
+    stamp: CudaSlice<i32>,
+    clock: CudaSlice<i32>,
+}
+
+impl ExpertCache {
+    fn new(
+        stream: &Arc<CudaStream>,
+        w: &MoeWeights,
+        experts: usize,
+        slots: usize,
+    ) -> Result<Self, Qwen4Error> {
+        let room = |stack: &Mat| {
+            let expert_bytes = Cuda::buffer_len(&stack.bytes) / experts;
+            Cuda::alloc_zeros::<u8>(stream, slots * expert_bytes).map_err(err)
+        };
+        Ok(Self {
+            slots,
+            gate: room(&w.gate)?,
+            up: room(&w.up)?,
+            down: room(&w.down)?,
+            slot_of: Cuda::upload(stream, &vec![-1i32; experts]).map_err(err)?,
+            expert_of: Cuda::upload(stream, &vec![-1i32; slots]).map_err(err)?,
+            stamp: Cuda::alloc_zeros::<i32>(stream, slots).map_err(err)?,
+            clock: Cuda::alloc_zeros::<i32>(stream, 1).map_err(err)?,
+        })
+    }
+
+    /// Device bytes of the slots.
+    fn bytes(&self) -> usize {
+        Cuda::buffer_len(&self.gate) + Cuda::buffer_len(&self.up) + Cuda::buffer_len(&self.down)
+    }
 }
 
 impl MoeWeights {
@@ -503,6 +558,11 @@ struct Scratch {
     sorted: CudaSlice<i32>,
     chunks: CudaSlice<i32>,
     nchunks: CudaSlice<i32>,
+    /// A step's experts as an expert cache's slots, and the experts to
+    /// copy into it (`GqKernels::cache_admit`).
+    cache_ids: CudaSlice<i32>,
+    cache_copies: CudaSlice<i32>,
+    cache_count: CudaSlice<i32>,
     act: CudaSlice<f32>,
     expert_out: CudaSlice<f32>,
     sh_gate: CudaSlice<f32>,

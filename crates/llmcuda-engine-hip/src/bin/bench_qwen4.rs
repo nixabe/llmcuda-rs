@@ -4,7 +4,7 @@
 //! ```text
 //! bench_qwen4 <first shard> [--depth N] [--pass N] [--steps N] [--engram host|mapped]
 //!             [--max-seq N] [--host-expert-layers N] [--seed N] [--engram-table <gguf>]
-//!             [--group N] [--windows N]
+//!             [--group N] [--windows N] [--host-expert-cache N]
 //! ```
 //!
 //! Prefills `depth` positions in passes of `pass` (default 4096 in 512),
@@ -14,7 +14,8 @@
 //! cold. The sequence is allocated for `depth + 2 *
 //! steps` positions, or `--max-seq` if that is more. `--host-expert-layers`
 //! keeps the routed experts of the first N layers in host memory, as the
-//! server's option of that name, and so does `--engram-table`. `--group N`
+//! server's option of that name, and so do `--host-expert-cache` (0 here
+//! unless given) and `--engram-table`. `--group N`
 //! runs the prefill's passes N at a time layer by layer
 //! (`Qwen4Pass::run_group`), as the server does with a grant of several;
 //! a line a group. The last step's logits are hashed by their bits at the
@@ -94,6 +95,9 @@ fn main() {
         host_experts,
     )
     .expect("the model loads");
+    model
+        .cache_host_experts(&stream, num("--host-expert-cache", 0))
+        .expect("the expert caches are made");
     let kv = llmcuda_model::config::KvCacheTypes::from_env().expect("the cache types parse");
     model.set_kv_cache(kv).expect("the cache format is served");
     let weights = used();

@@ -1471,6 +1471,7 @@ mod tests {
         for (id, value) in [
             ("engram", "device"),
             ("host_expert_layers", "10"),
+            ("host_expert_cache", "64"),
             ("cache_type_k", "q8_0"),
             ("spec_type", "draft-mtp"),
             ("spec_draft_n_max", "5"),
@@ -1512,6 +1513,7 @@ mod tests {
         for flag in [
             "--engram device",
             "--host-expert-layers 10",
+            "--host-expert-cache 64",
             "--cache-type-k q8_0",
             "--spec-type draft-mtp",
             "--spec-draft-n-max 5",
@@ -1535,6 +1537,7 @@ mod tests {
         for flag in [
             "--engram",
             "--host-expert-layers",
+            "--host-expert-cache",
             "--spec-type",
             "--spec-draft-n-max",
         ] {

@@ -130,6 +130,8 @@ pub struct ServingConfig {
     /// qwen4exp: layers, from the first, whose routed experts stay in host
     /// memory.
     pub host_expert_layers: usize,
+    /// qwen4exp: experts each of those layers keeps on the device.
+    pub host_expert_cache: usize,
     /// Patch budget the vision tower is pre-allocated for.
     pub max_image_patches: usize,
     /// Longest prompt a decision request may carry (decision models only).
@@ -151,6 +153,7 @@ impl ServingConfig {
             mmproj: None,
             engram_table: None,
             host_expert_layers: 0,
+            host_expert_cache: 0,
             max_image_patches: crate::runtime::DEFAULT_MAX_IMAGE_PATCHES,
             decision_max_positions: crate::runtime::DEFAULT_DECISION_MAX_POSITIONS,
         }
@@ -456,6 +459,7 @@ impl Worker {
                 mmproj: serving.mmproj.clone(),
                 engram_table: serving.engram_table.clone(),
                 host_expert_layers: serving.host_expert_layers,
+                host_expert_cache: serving.host_expert_cache,
                 max_image_patches: serving.max_image_patches,
                 decision_max_positions: serving.decision_max_positions,
             },

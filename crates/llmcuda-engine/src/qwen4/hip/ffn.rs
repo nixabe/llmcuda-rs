@@ -77,6 +77,13 @@ impl Run<'_> {
         (mma, width)
     }
 
+    /// The cache this pass reads `w`'s routed experts from: a host layer's,
+    /// for a step. A pass of more rows selects more experts than a cache
+    /// need hold, and reads the stacks in place or staged.
+    fn cached<'w>(&self, w: &'w MoeWeights) -> Option<&'w super::ExpertCache> {
+        w.cache.as_ref().filter(|_| self.t == 1 && self.group == 1)
+    }
+
     /// Whether this pass reads `w`'s routed stacks from the staging buffer:
     /// a wide pass over a host layer.
     pub(super) fn stages(&self, w: &MoeWeights) -> bool {
@@ -142,6 +149,45 @@ impl Run<'_> {
             .map_err(err)?;
         gq.route(s, self.a(&self.s.logits), t, e, k, ids, weights)
             .map_err(err)?;
+        // A host layer's step: its experts into their slots of the cache,
+        // those it does not hold copied in from host memory.
+        if let Some(cache) = self.cached(w) {
+            let (copies, count) = (self.a(&self.s.cache_copies), self.a(&self.s.cache_count));
+            gq.cache_admit(
+                s,
+                ids,
+                k,
+                e,
+                cache.slots,
+                [
+                    self.a(&cache.slot_of),
+                    self.a(&cache.expert_of),
+                    self.a(&cache.stamp),
+                    self.a(&cache.clock),
+                ],
+                self.a(&self.s.cache_ids),
+                copies,
+                count,
+            )
+            .map_err(err)?;
+            for (stack, slots) in [
+                (&w.gate, &cache.gate),
+                (&w.up, &cache.up),
+                (&w.down, &cache.down),
+            ] {
+                gq.cache_fill(
+                    s,
+                    &stack.matrix(s),
+                    e,
+                    self.a(slots),
+                    cache.slots,
+                    k,
+                    copies,
+                    count,
+                )
+                .map_err(err)?;
+            }
+        }
         let copied = input.copied.get();
         self.s.mixed_copy = copied;
         if self.group > 1 {
@@ -155,6 +201,7 @@ impl Run<'_> {
     /// in chunks of `width`.
     fn sort_pairs(
         &self,
+        w: &MoeWeights,
         first: usize,
         passes: usize,
         width: usize,
@@ -164,7 +211,11 @@ impl Run<'_> {
         let per_pass = self.t * k;
         let pairs = passes * per_pass;
         let gq = &self.k.gq;
-        let ids = self.a(&self.s.ids).skip::<i32>(first * per_pass);
+        // Of a cache's slots, where the pass reads its experts from one.
+        let (ids, e) = match self.cached(w) {
+            Some(cache) => (self.a(&self.s.cache_ids), cache.slots),
+            None => (self.a(&self.s.ids).skip::<i32>(first * per_pass), e),
+        };
         let (sorted, chunks, nchunks) = (
             self.a(&self.s.sorted),
             self.a(&self.s.chunks),
@@ -205,12 +256,16 @@ impl Run<'_> {
         let s = self.stream;
         let gq = &self.k.gq;
         let (mma, width) = self.expert_path(w);
-        let chunks = self.sort_pairs(0, passes, width)?;
+        let chunks = self.sort_pairs(w, 0, passes, width)?;
         self.mark("moe dense")?;
         self.stage(w, [&w.gate, &w.up], layer, Half::First)?;
         let staging = m.staging.as_ref().filter(|_| self.stages(w));
         let staging = staging.map(|buffer| buffer.borrow());
-        let [gate, up] = placed(staging.as_deref(), [&w.gate, &w.up], s);
+        let [mut gate, mut up] = placed(staging.as_deref(), [&w.gate, &w.up], s);
+        if let Some(cache) = self.cached(w) {
+            gate.at = self.a(&cache.gate);
+            up.at = self.a(&cache.up);
+        }
         let (mixed, copy) = (self.a(&self.s.mixed), self.a(&self.s.qa));
         if mma {
             // binary16 in and out: the group's, or this pass's own copy.
@@ -260,6 +315,7 @@ impl Run<'_> {
         let s = self.stream;
         let gq = &self.k.gq;
         let (mma, width) = self.expert_path(w);
+        let e = self.cached(w).map_or(e, |cache| cache.slots);
         let chunks = if all {
             gq.sorted(
                 pairs,
@@ -271,13 +327,16 @@ impl Run<'_> {
             )
             .map_err(err)?
         } else {
-            self.sort_pairs(first, passes, width)?
+            self.sort_pairs(w, first, passes, width)?
         };
         self.mark("moe dense")?;
         self.stage(w, [&w.down], layer, Half::Second)?;
         let staging = m.staging.as_ref().filter(|_| self.stages(w));
         let staging = staging.map(|buffer| buffer.borrow());
-        let [down] = placed(staging.as_deref(), [&w.down], s);
+        let [mut down] = placed(staging.as_deref(), [&w.down], s);
+        if let Some(cache) = self.cached(w) {
+            down.at = self.a(&cache.down);
+        }
         let out = self.a(&self.s.expert_out);
         if mma {
             // The gate and up products left binary16.

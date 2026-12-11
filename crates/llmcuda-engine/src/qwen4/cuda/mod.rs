@@ -380,6 +380,16 @@ impl Qwen4Model {
         Self::load(ctx, stream, file, placement)
     }
 
+    /// A cache of the experts held in host memory, which this build has
+    /// none of: nothing is made, whatever `slots` asks.
+    pub fn cache_host_experts(
+        &mut self,
+        _stream: &Arc<CudaStream>,
+        _slots: usize,
+    ) -> Result<usize, Qwen4Error> {
+        Ok(0)
+    }
+
     /// The attention caches' format. This build holds them in binary16
     /// only, and refuses another.
     pub fn set_kv_cache(

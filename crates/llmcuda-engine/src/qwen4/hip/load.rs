@@ -312,6 +312,45 @@ impl Qwen4Model {
         )
     }
 
+    /// Slots a host layer's expert cache may have: none, or a multiple of
+    /// 32 up to the kernel's block that holds a step's experts.
+    pub fn expert_cache_takes(&self, slots: usize) -> bool {
+        let moe = self.config.moe().expect("checked at load");
+        slots == 0
+            || (slots.is_multiple_of(32)
+                && slots <= GqKernels::CACHE_MAX_SLOTS.min(moe.num_experts as usize)
+                && slots >= moe.experts_per_token as usize)
+    }
+
+    /// Give every layer whose routed experts are in host memory a cache of
+    /// `slots` of them on the device (`ExpertCache`), or with 0 none: a
+    /// decode step then reads across the bus only the experts the layer
+    /// has not selected lately. What the model computes is the same, bit
+    /// for bit. Returns the device bytes the caches take.
+    pub fn cache_host_experts(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        slots: usize,
+    ) -> Result<usize, Qwen4Error> {
+        if !self.expert_cache_takes(slots) {
+            return Err(err(format!(
+                "an expert cache of {slots} slots: 0, or a multiple of 32 up to {}",
+                GqKernels::CACHE_MAX_SLOTS
+            )));
+        }
+        let experts = self.config.moe().expect("checked at load").num_experts as usize;
+        let mut bytes = 0;
+        for w in &mut self.moe {
+            w.cache = None;
+            if w.host && slots > 0 {
+                let cache = super::ExpertCache::new(stream, w, experts, slots)?;
+                bytes += cache.bytes();
+                w.cache = Some(cache);
+            }
+        }
+        Ok(bytes)
+    }
+
     /// As [`Self::load`], with a configuration the caller has already read.
     pub fn load_with(
         ctx: &Arc<CudaContext>,
@@ -488,6 +527,7 @@ impl Qwen4Model {
                 shared_down: loader.mat(Role::MoeSharedDown, l)?,
                 shared_gate_inp: loader.mat(Role::MoeSharedGateInp, l)?,
                 host,
+                cache: None,
             };
             if w.gate.ty != w.up.ty || w.gate.rows != w.up.rows {
                 return Err(err(format!(

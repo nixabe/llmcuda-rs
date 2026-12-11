@@ -373,9 +373,12 @@ fn a_q8_0_cache_tracks_the_reference() {
 /// Routed experts held in host memory (`load_with_table`'s
 /// `host_expert_layers`, the server's `--host-expert-layers`) are the same
 /// bytes read by the same kernels: a pass of 40 positions, which copies a
-/// host layer's stacks to the device first, and two single-position steps,
-/// which read them in place, give the logits of the model with every
-/// expert on the device, bit for bit.
+/// host layer's stacks to the device first, and twelve single-position
+/// steps, which read them in place, give the logits of the model with every
+/// expert on the device, bit for bit. So do the steps of a model whose host
+/// layers each cache 32 experts on the device
+/// (`Qwen4Model::cache_host_experts`, the server's `--host-expert-cache`):
+/// twelve steps select up to 96 of a layer's experts, so slots are reused.
 #[test]
 fn host_resident_experts_change_nothing() {
     let _device = DEVICE
@@ -389,10 +392,10 @@ fn host_resident_experts_change_nothing() {
         return;
     };
     let (file, stream) = (Arc::new(file), Hip::default_stream(&ctx));
-    let tokens: Vec<u32> = (0..42u32).map(|i| (i * 7919 + 13) % 150_000).collect();
+    let tokens: Vec<u32> = (0..52u32).map(|i| (i * 7919 + 13) % 150_000).collect();
     let wide = 40;
-    let run = |host_layers: usize| -> Vec<Vec<f32>> {
-        let model = Qwen4Model::load_with_table(
+    let run = |host_layers: usize, cached: usize| -> Vec<Vec<f32>> {
+        let mut model = Qwen4Model::load_with_table(
             &ctx,
             &stream,
             &file,
@@ -401,6 +404,10 @@ fn host_resident_experts_change_nothing() {
             host_layers,
         )
         .expect("the model loads");
+        let held = model
+            .cache_host_experts(&stream, cached)
+            .expect("the caches are made");
+        assert_eq!(held > 0, cached > 0 && host_layers > 0);
         let vocab = model.config().vocab_size as usize;
         let mut pass = Qwen4Pass::new(&ctx, &stream, &model, wide).expect("a pass");
         let mut step = Qwen4Pass::new(&ctx, &stream, &model, 1).expect("a step");
@@ -422,16 +429,20 @@ fn host_resident_experts_change_nothing() {
         }
         out
     };
-    let device = run(0);
-    let host = run(6);
-    for (i, (a, b)) in host.iter().zip(&device).enumerate() {
-        let r = compare(a, b);
+    let device = run(0, 0);
+    for (what, host) in [
+        ("in host memory", run(6, 0)),
+        ("in host memory, 32 cached", run(6, 32)),
+    ] {
+        let mut worst = 0.0f32;
+        for (i, (a, b)) in host.iter().zip(&device).enumerate() {
+            worst = worst.max(compare(a, b).max_abs_error);
+            assert_eq!(a, b, "six layers' experts {what}: output {i} differs");
+        }
         println!(
-            "{}: six layers' experts in host memory against none: max-abs {:e}",
-            if i == 0 { "pass of 40" } else { "step" },
-            r.max_abs_error
+            "a pass of 40 and {} steps, six layers' experts {what} against none: max-abs {worst:e}",
+            host.len() - 1
         );
-        assert_eq!(a, b, "output {i} differs");
     }
 }
 

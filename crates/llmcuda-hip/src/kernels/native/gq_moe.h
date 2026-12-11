@@ -350,6 +350,111 @@ __device__ __forceinline__ void gq_moe_down_rows(const uint8_t* __restrict__ vx,
                            dst, nrows, kblocks);                                                \
   }
 
+// ---- a cache of experts held in host memory ---------------------------------
+
+// A layer whose routed stacks are in host memory keeps the experts its
+// steps used last in `C` device slots: a step's bus traffic is then the
+// experts it has not seen lately, not the eight it selects.
+//
+// gq_cache_admit gives each of a step's `k` distinct expert `ids` a slot:
+// the one that holds it, or the slot least recently used (the lowest of
+// equals) among those no id of this step has, whose expert it replaces.
+// `slot_of[E]` is an expert's slot or -1, `expert_of[C]` a slot's expert or
+// -1, `stamp[C]` the step a slot was last used in and `clock[0]` the last
+// step. Writes `slot_ids[k]`, the ids' slots, and the `ncopy[0]` (slot,
+// expert) pairs of `copies` that gq_cache_fill is to copy in.
+// One block of `C` threads, a multiple of 32 no less than `k`: a thread a
+// slot. `llmcuda_kernels::moe::ExpertCache::admit`.
+extern "C" __global__ void gq_cache_admit(const int* __restrict__ ids, int k,
+                                          int* __restrict__ slot_of, int* __restrict__ expert_of,
+                                          int* __restrict__ stamp, int* __restrict__ clock, int C,
+                                          int* __restrict__ slot_ids, int* __restrict__ copies,
+                                          int* __restrict__ ncopy) {
+  __shared__ int wave_stamp[8];
+  __shared__ int wave_slot[8];
+  const int slot = threadIdx.x;
+  const int lane = slot & 31, wave = slot >> 5;
+  const int now = clock[0] + 1;
+  int mine = stamp[slot];
+  int holds = expert_of[slot];
+  for (int i = 0; i < k; ++i) {
+    if (holds >= 0 && ids[i] == holds) {
+      mine = now;
+      slot_ids[i] = slot;
+    }
+  }
+  int n = 0;
+  for (int i = 0; i < k; ++i) {
+    const int e = ids[i];
+    // The same for every thread: an id's entry changes only where a thread
+    // takes the id in, below, and an expert put out is no id of this step.
+    if (slot_of[e] >= 0) continue;
+    int bs = mine == now ? 0x7fffffff : mine, bi = slot;
+    for (int o = 16; o > 0; o >>= 1) {
+      const int os = __shfl_xor_sync(0xffffffffu, bs, o);
+      const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+      if (os < bs || (os == bs && oi < bi)) {
+        bs = os;
+        bi = oi;
+      }
+    }
+    if (lane == 0) {
+      wave_stamp[wave] = bs;
+      wave_slot[wave] = bi;
+    }
+    __syncthreads();
+    int vs = 0x7fffffff, v = 0x7fffffff;
+    for (int w = 0; w < C / 32; ++w) {
+      if (wave_stamp[w] < vs || (wave_stamp[w] == vs && wave_slot[w] < v)) {
+        vs = wave_stamp[w];
+        v = wave_slot[w];
+      }
+    }
+    __syncthreads();
+    if (slot == v) {
+      if (holds >= 0) slot_of[holds] = -1;
+      holds = e;
+      mine = now;
+      slot_of[e] = v;
+      slot_ids[i] = v;
+      copies[2 * n] = v;
+      copies[2 * n + 1] = e;
+    }
+    ++n;
+  }
+  stamp[slot] = mine;
+  expert_of[slot] = holds;
+  if (slot == 0) {
+    ncopy[0] = n;
+    clock[0] = now;
+  }
+}
+
+// Copy the experts gq_cache_admit listed from a stack `src` of
+// `expert_bytes` an expert into their slots of `dst`. Block
+// (`blockIdx.x`, `blockIdx.y`) is 64 bytes a thread of pair `blockIdx.y`;
+// pairs past `ncopy[0]` return. The loads are issued together and are of
+// no alignment: a stack is where the file put it.
+extern "C" __global__ void gq_cache_fill(const uint8_t* __restrict__ src,
+                                         uint8_t* __restrict__ dst, long long expert_bytes,
+                                         const int* __restrict__ copies,
+                                         const int* __restrict__ ncopy) {
+  const int j = blockIdx.y;
+  if (j >= ncopy[0]) return;
+  const int slot = copies[2 * j], e = copies[2 * j + 1];
+  const long long at = ((long long)blockIdx.x * blockDim.x + threadIdx.x) * 64;
+  if (at >= expert_bytes) return;
+  const uint8_t* s = src + (long long)e * expert_bytes + at;
+  uint8_t* d = dst + (long long)slot * expert_bytes + at;
+  if (at + 64 <= expert_bytes) {
+    unsigned long long v[8];
+    __builtin_memcpy(v, s, 64);
+    __builtin_memcpy(d, v, 64);
+  } else {
+    for (long long b = 0; at + b < expert_bytes; ++b) d[b] = s[b];
+  }
+}
+
 // `out[t] = sum_k weights[t][k] * expert[t * k_ + k] + sigmoid(gate[t]) *
 // shared[t]`, `n` wide. `shared` may be null (no shared expert); `gate`
 // may be null (an ungated shared expert).

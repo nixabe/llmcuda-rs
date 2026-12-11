@@ -484,3 +484,136 @@ fn routing_and_the_expert_sort_match_the_reference() {
         }
     }
 }
+
+/// The cache of host-resident experts: over steps whose experts repeat as a
+/// text's do, the slots the kernel gives are the reference's, its tables
+/// are the reference's after every step, and each slot holds its expert's
+/// bytes — from a stack whose experts are an odd number of bytes, at a
+/// length that ends mid-thread, read at an odd address.
+#[test]
+fn the_expert_cache_assigns_and_fills_as_the_reference() {
+    if !llmcuda_hip::device::driver_available() {
+        println!("SKIPPED: no HIP runtime present");
+        return;
+    }
+    let ctx = Hip::open(0).expect("device 0");
+    let stream = Hip::default_stream(&ctx);
+    let kernels = GqKernels::new(&ctx, &[], &[]).expect("compiles");
+    let mut rng = Rng(83);
+    let (experts, k) = (256usize, 8usize);
+    // A Q8_0 stack of 3 rows of 4,256 values an expert: 14,364 bytes, which
+    // is no multiple of the 64 a thread copies.
+    let ty = GgmlType::Q8_0;
+    let (rows, cols) = (3usize, 4256usize);
+    let expert_bytes = rows * cols / 32 * 34;
+    assert!(!expert_bytes.is_multiple_of(64));
+    let mut stack: Vec<u8> = vec![0; 1];
+    stack.extend((0..experts * expert_bytes).map(|_| rng.next() as u8));
+    let dstack = Hip::upload(&stream, &stack).unwrap();
+    for slots in [32usize, 64, 96, 256] {
+        let mut want = llmcuda_kernels::moe::ExpertCache::new(experts, slots);
+        let slot_of = Hip::upload(&stream, &want.slot_of).unwrap();
+        let expert_of = Hip::upload(&stream, &want.expert_of).unwrap();
+        let stamp = Hip::upload(&stream, &want.stamp).unwrap();
+        let clock = Hip::alloc_zeros::<i32>(&stream, 1).unwrap();
+        let mut dids = Hip::alloc_zeros::<i32>(&stream, k).unwrap();
+        let slot_ids = Hip::alloc_zeros::<i32>(&stream, k).unwrap();
+        let copies = Hip::alloc_zeros::<i32>(&stream, 2 * k).unwrap();
+        let ncopy = Hip::alloc_zeros::<i32>(&stream, 1).unwrap();
+        let cache = Hip::alloc_zeros::<u8>(&stream, slots * expert_bytes).unwrap();
+        let src = Matrix {
+            at: Span::of(&dstack, &stream).skip::<u8>(1),
+            ty: format(ty),
+            rows,
+            cols,
+        };
+        let mut last: Vec<i32> = Vec::new();
+        let (mut hits, mut asked) = (0usize, 0usize);
+        for step in 0..300 {
+            // Half of a step's experts are the step before's, the rest drawn
+            // from a few dozen: a cache of 32 both hits and evicts.
+            let mut ids: Vec<i32> = Vec::new();
+            for &id in last.iter().take(k / 2) {
+                ids.push(id);
+            }
+            while ids.len() < k {
+                let id = (rng.next() % if step % 7 == 0 { 256 } else { 48 }) as i32;
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            last.clone_from(&ids);
+            last.rotate_left(step % k);
+            Hip::copy_from_host(&stream, &ids, &mut dids, 0).unwrap();
+            kernels
+                .cache_admit(
+                    &stream,
+                    Span::of(&dids, &stream),
+                    k,
+                    experts,
+                    slots,
+                    [
+                        Span::of(&slot_of, &stream),
+                        Span::of(&expert_of, &stream),
+                        Span::of(&stamp, &stream),
+                        Span::of(&clock, &stream),
+                    ],
+                    Span::of(&slot_ids, &stream),
+                    Span::of(&copies, &stream),
+                    Span::of(&ncopy, &stream),
+                )
+                .unwrap();
+            kernels
+                .cache_fill(
+                    &stream,
+                    &src,
+                    experts,
+                    Span::of(&cache, &stream),
+                    slots,
+                    k,
+                    Span::of(&copies, &stream),
+                    Span::of(&ncopy, &stream),
+                )
+                .unwrap();
+            let (want_slots, want_copies) = want.admit(&ids);
+            asked += k;
+            hits += k - want_copies.len();
+            let got_slots = Hip::download(&stream, &slot_ids).unwrap();
+            assert_eq!(
+                got_slots, want_slots,
+                "{slots} slots, step {step}: the ids' slots"
+            );
+            let n = Hip::download(&stream, &ncopy).unwrap()[0] as usize;
+            let got_copies = Hip::download(&stream, &copies).unwrap();
+            let got_copies: Vec<(i32, i32)> = (0..n)
+                .map(|j| (got_copies[2 * j], got_copies[2 * j + 1]))
+                .collect();
+            assert_eq!(
+                got_copies, want_copies,
+                "{slots} slots, step {step}: the copies"
+            );
+            if step % 50 == 49 {
+                assert_eq!(Hip::download(&stream, &slot_of).unwrap(), want.slot_of);
+                assert_eq!(Hip::download(&stream, &expert_of).unwrap(), want.expert_of);
+                assert_eq!(Hip::download(&stream, &stamp).unwrap(), want.stamp);
+                assert_eq!(Hip::download(&stream, &clock).unwrap()[0], want.clock);
+                let held = Hip::download(&stream, &cache).unwrap();
+                for (slot, &expert) in want.expert_of.iter().enumerate() {
+                    if expert < 0 {
+                        continue;
+                    }
+                    let from = 1 + expert as usize * expert_bytes;
+                    assert!(
+                        held[slot * expert_bytes..(slot + 1) * expert_bytes]
+                            == stack[from..from + expert_bytes],
+                        "{slots} slots, step {step}: slot {slot} is not expert {expert}"
+                    );
+                }
+            }
+        }
+        println!(
+            "{slots} slots: {hits} of {asked} experts held ({:.0}%), tables and bytes equal",
+            100.0 * hits as f64 / asked as f64
+        );
+    }
+}

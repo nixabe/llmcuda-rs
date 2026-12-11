@@ -396,6 +396,104 @@ impl GqKernels {
         Ok(())
     }
 
+    /// Most slots a cache of experts has ([`Self::cache_admit`]): a block
+    /// of the kernel, a thread a slot.
+    pub const CACHE_MAX_SLOTS: usize = 256;
+
+    /// Give each of a step's `k` distinct expert `ids` (each below
+    /// `experts`) a slot of a cache of `slots` experts — a multiple of 32,
+    /// no less than `k` and no more than [`Self::CACHE_MAX_SLOTS`]: the
+    /// slot that holds it, or the one least recently used, whose expert it
+    /// replaces. `tables` are the cache's: `slot_of` (`experts` ints, -1
+    /// for an expert not held), `expert_of` (`slots` ints, -1 for an empty
+    /// slot), `stamp` (`slots` ints) and `clock` (one). Writes `slot_ids`
+    /// (`k` ints), and the experts to copy in ([`Self::cache_fill`]) into
+    /// `copies` (`2 * k` ints) and `ncopy` (one).
+    #[allow(clippy::too_many_arguments)]
+    pub fn cache_admit(
+        &self,
+        stream: &Arc<CudaStream>,
+        ids: Span<'_>,
+        k: usize,
+        experts: usize,
+        slots: usize,
+        tables: [Span<'_>; 4],
+        slot_ids: Span<'_>,
+        copies: Span<'_>,
+        ncopy: Span<'_>,
+    ) -> Result<(), GqError> {
+        if k == 0 || slots < k || !slots.is_multiple_of(32) || slots > Self::CACHE_MAX_SLOTS {
+            return Err(GqError::Shape(format!(
+                "an expert cache of {slots} slots for {k} experts a step"
+            )));
+        }
+        let [slot_of, expert_of, stamp, clock] = tables;
+        let ids = ids.ints("cache: the expert ids", k)?;
+        let slot_of = slot_of.ints("cache: the experts' slots", experts)?;
+        let expert_of = expert_of.ints("cache: the slots' experts", slots)?;
+        let stamp = stamp.ints("cache: the slots' stamps", slots)?;
+        let clock = clock.ints("cache: the clock", 1)?;
+        let slot_ids = slot_ids.ints("cache: the ids' slots", k)?;
+        let copies = copies.ints("cache: the copies", 2 * k)?;
+        let ncopy = ncopy.ints("cache: the copy count", 1)?;
+        let (k32, c32) = (k as i32, slots as i32);
+        let mut l = Cuda::launch(stream, &self.cache_admit);
+        l.arg(&ids)
+            .arg(&k32)
+            .arg(&slot_of)
+            .arg(&expert_of)
+            .arg(&stamp)
+            .arg(&clock)
+            .arg(&c32)
+            .arg(&slot_ids)
+            .arg(&copies)
+            .arg(&ncopy);
+        // SAFETY: ten arguments in the kernel's order; one block of a
+        // thread a slot, reading the `k` ids and its slot's entries,
+        // writing those, the entries of the ids' experts (below `experts`,
+        // as the router writes them) and of experts the tables hold, the
+        // ids' slots and at most `k` copies: the extents checked above.
+        unsafe { l.launch(grid(1, 1, 1, slots, 0)) }?;
+        Ok(())
+    }
+
+    /// Copy the experts [`Self::cache_admit`] listed in `copies` and
+    /// `ncopy` (for `k` ids) from the stack `src` into their slots of
+    /// `dst`, a cache of `slots` experts of `src`'s shape.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cache_fill(
+        &self,
+        stream: &Arc<CudaStream>,
+        src: &Matrix<'_>,
+        experts: usize,
+        dst: Span<'_>,
+        slots: usize,
+        k: usize,
+        copies: Span<'_>,
+        ncopy: Span<'_>,
+    ) -> Result<(), GqError> {
+        let expert_bytes = src.row_bytes() * src.rows;
+        if expert_bytes == 0 || k == 0 {
+            return Ok(());
+        }
+        let from = src
+            .at
+            .hold::<u8>("cache: an expert stack", experts * expert_bytes)?;
+        let to = dst.hold::<u8>("cache: the slots", slots * expert_bytes)?;
+        let copies = copies.ints("cache: the copies", 2 * k)?;
+        let ncopy = ncopy.ints("cache: the copy count", 1)?;
+        let eb = expert_bytes as i64;
+        let mut l = Cuda::launch(stream, &self.cache_fill);
+        l.arg(&from).arg(&to).arg(&eb).arg(&copies).arg(&ncopy);
+        // SAFETY: five arguments in the kernel's order. A block is a run
+        // of one listed pair's bytes below `expert_bytes`: read from an
+        // expert below `experts` of the stack and written to a slot below
+        // `slots`, as the admission wrote the pair: the extents checked
+        // above.
+        unsafe { l.launch(grid(expert_bytes.div_ceil(64 * 256), k, 1, 256, 0)) }?;
+        Ok(())
+    }
+
     /// Whether expert stacks of `w`'s format have wave-matrix products in
     /// this set.
     pub fn has_mma_experts(&self, w: &Matrix<'_>) -> bool {

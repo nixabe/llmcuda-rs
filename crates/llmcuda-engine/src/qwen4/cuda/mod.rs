@@ -58,7 +58,9 @@ use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream};
 use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::hgemm::{HalfWeight, bf16_half_exponent};
-use llmcuda_cuda::kernels::lm_head::{HeadFormat, HeadTensor, LmHeadGeometry, LmHeadKernels};
+use llmcuda_cuda::kernels::lm_head::{
+    ARGMAX_BLOCKS, HeadFormat, HeadTensor, LmHeadGeometry, LmHeadKernels,
+};
 use llmcuda_cuda::kernels::qwen4::{EngramShape, Indexer, Qwen4Kernels, Streams};
 use llmcuda_cuda::kernels::qwen4_attn::{self, MaskedAttention};
 use llmcuda_cuda::kernels::qwen4_step::{
@@ -898,6 +900,65 @@ struct BatchHead {
     lm_head: LmHeadKernels,
     /// `[tokens][vocab]`.
     logits: CudaSlice<f32>,
+    greedy: Greedy,
+}
+
+/// The device argmax's scratch and result for `rows` rows of logits.
+struct Greedy {
+    /// `[rows][ARGMAX_BLOCKS]`, a block's best value and its index.
+    values: CudaSlice<f32>,
+    indices: CudaSlice<i32>,
+    /// `[rows]`.
+    out: CudaSlice<i32>,
+}
+
+impl Greedy {
+    fn new(stream: &Arc<CudaStream>, rows: usize) -> Result<Self, Qwen4Error> {
+        Ok(Self {
+            values: Cuda::alloc_zeros::<f32>(stream, rows * ARGMAX_BLOCKS).map_err(err)?,
+            indices: Cuda::alloc_zeros::<i32>(stream, rows * ARGMAX_BLOCKS).map_err(err)?,
+            out: Cuda::alloc_zeros::<i32>(stream, rows).map_err(err)?,
+        })
+    }
+
+    /// `host[i] = argmax(logits[i])` for the first `host.len()` rows of
+    /// `[rows][vocab]`, ties to the lower id.
+    fn choose(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        kernels: &LmHeadKernels,
+        logits: &CudaSlice<f32>,
+        vocab: usize,
+        host: &mut [i32],
+    ) -> Result<(), Qwen4Error> {
+        for i in 0..host.len() {
+            // SAFETY: row `i` of `logits`, of the two `[rows][ARGMAX_BLOCKS]`
+            // scratch arrays and of `out`, all owned by the pass and none
+            // used whole while the views are.
+            let row = unsafe { crate::viewslice::subslice(stream, logits, i * vocab, vocab) };
+            let mut values = unsafe {
+                crate::viewslice::subslice(stream, &self.values, i * ARGMAX_BLOCKS, ARGMAX_BLOCKS)
+            };
+            let mut indices = unsafe {
+                crate::viewslice::subslice(stream, &self.indices, i * ARGMAX_BLOCKS, ARGMAX_BLOCKS)
+            };
+            let mut out = unsafe { crate::viewslice::subslice(stream, &self.out, i, 1) };
+            kernels
+                .argmax(stream, &row, vocab, &mut values, &mut indices, &mut out)
+                .map_err(err)?;
+        }
+        Cuda::copy_to_host(stream, &self.out, 0, host).map_err(err)
+    }
+}
+
+/// Which buffer a combine adds to the streams.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlockOut {
+    /// The token embedding, at unit weight.
+    Embedding,
+    Gdn,
+    Attention,
+    Ffn,
 }
 
 /// The kernels and scratch for passes of exactly `tokens` positions.
@@ -978,6 +1039,9 @@ pub struct Qwen4Pass {
     engram_gated: CudaSlice<f32>,
     engram_normalized: CudaSlice<f32>,
     engram_conv: CudaSlice<f32>,
+    greedy: Greedy,
+    /// A block output not yet added to the streams ([`Self::combine`]).
+    pending: Option<BlockOut>,
 
     /// The MTP block's rows before its projection,
     /// `[tokens][streams][2 * hidden]`, and the trunk residual each reads,
@@ -1169,6 +1233,8 @@ impl Qwen4Pass {
             engram_gated: zeros(engram_wide.max(1))?,
             engram_normalized: zeros(engram_wide.max(1))?,
             engram_conv: zeros(engram_wide.max(1))?,
+            greedy: Greedy::new(stream, 1)?,
+            pending: None,
             mtp_cols: zeros(if model.has_mtp() {
                 tokens * 2 * wide
             } else {
@@ -1232,8 +1298,47 @@ impl Qwen4Pass {
             )
             .map_err(err)?,
             logits: Cuda::alloc_zeros::<f32>(stream, self.tokens * vocab).map_err(err)?,
+            greedy: Greedy::new(stream, self.tokens)?,
         });
         Ok(())
+    }
+
+    /// Whether this forward chooses a greedy token on the device
+    /// ([`Self::greedy`], [`Self::greedy_batch`]).
+    pub const CHOOSES_GREEDY: bool = true;
+
+    /// The most likely token of [`Self::logits`], ties to the lower id,
+    /// chosen on the device: the token the host's argmax over the row
+    /// chooses, for four bytes read back in place of the row.
+    pub fn greedy(&mut self, stream: &Arc<CudaStream>) -> Result<i32, Qwen4Error> {
+        let mut token = [0i32];
+        let vocab = self.logits.len();
+        self.greedy
+            .choose(stream, &self.lm_head, &self.logits, vocab, &mut token)?;
+        Ok(token[0])
+    }
+
+    /// [`Self::greedy`] for every row of [`Self::batch_logits`]: `out[i]`
+    /// is the choice for the sequence [`Self::run_batch`] was given `i`-th.
+    pub fn greedy_batch(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        out: &mut [i32],
+    ) -> Result<(), Qwen4Error> {
+        let t = self.tokens;
+        let head = self
+            .batch
+            .as_mut()
+            .ok_or_else(|| err("greedy_batch was called before enable_batch"))?;
+        if out.len() != t {
+            return Err(err(format!(
+                "this pass steps {t} sequences, got room for {} choices",
+                out.len()
+            )));
+        }
+        let vocab = head.logits.len() / t;
+        head.greedy
+            .choose(stream, &head.lm_head, &head.logits, vocab, out)
     }
 
     /// The logits of the last batched step, `[tokens][vocab]`, row `i` the
@@ -1483,18 +1588,8 @@ impl Qwen4Pass {
         on("model.input_embed", NO_LAYER, &self.embedding);
         // The residual starts as `streams` copies of the embedding: a combine
         // of the embedding into zeros at weight `2 * sigmoid(0) = 1`.
-        let unit = Streams { rank: 0, ..g };
         Cuda::copy_all(stream, &self.zero_wide, &mut self.residual).map_err(err)?;
-        self.q4
-            .combine(
-                stream,
-                unit,
-                &mut self.residual,
-                &self.embedding,
-                &self.zero_inject,
-                t,
-            )
-            .map_err(err)?;
+        self.combine(stream, g, BlockOut::Embedding, fused)?;
 
         // The mixer blocks take their row count from their input's length:
         // hand them the run's rows of the two buffers they read and write.
@@ -1510,6 +1605,7 @@ impl Qwen4Pass {
         for layer in 0..config.num_layers {
             let l = layer as usize;
             if let Some(e) = model.engram.as_ref().filter(|e| e.config.layer == layer) {
+                self.settle(stream, g)?;
                 self.engram(stream, model, e, state, tokens, l, on)?;
             }
 
@@ -1529,9 +1625,7 @@ impl Qwen4Pass {
                         .map_err(err)?;
                     let out = self.gdn.projected().expect("the forward just ran");
                     on("linear_attn_out", l, out);
-                    self.q4
-                        .combine(stream, unit, &mut self.residual, out, &self.inject, t)
-                        .map_err(err)?;
+                    self.combine(stream, g, BlockOut::Gdn, fused)?;
                     gdn_slot += 1;
                 }
                 LayerKind::GatedAttention => {
@@ -1544,6 +1638,7 @@ impl Qwen4Pass {
                         &mixed,
                         &mut discard,
                         on,
+                        fused,
                     )?;
                     attn_slot += 1;
                 }
@@ -1616,14 +1711,8 @@ impl Qwen4Pass {
         mixed: &CudaSlice<f32>,
         discard: &mut CudaSlice<f32>,
         on: Waypoint<'_>,
+        defer: bool,
     ) -> Result<(), Qwen4Error> {
-        let (t, unit) = (
-            self.rows,
-            Streams {
-                rank: 0,
-                ..model.streams
-            },
-        );
         let sparse = self.index(stream, model, state, slot, l, on)?;
         if sparse {
             self.attention[slot]
@@ -1677,10 +1766,7 @@ impl Qwen4Pass {
         }
         let out = self.attn_scratch.projected();
         on("attn_output", l, out);
-        self.q4
-            .combine(stream, unit, &mut self.residual, out, &self.inject, t)
-            .map_err(err)?;
-        Ok(())
+        self.combine(stream, model.streams, BlockOut::Attention, defer)
     }
 
     /// Layer `l`'s feed-forward: its mixer, its routed experts, and the
@@ -1693,13 +1779,7 @@ impl Qwen4Pass {
         on: Waypoint<'_>,
         fused: bool,
     ) -> Result<(), Qwen4Error> {
-        let (t, unit) = (
-            self.rows,
-            Streams {
-                rank: 0,
-                ..model.streams
-            },
-        );
+        let t = self.rows;
         self.mix(stream, model, &model.mixers[l][1], l, on, fused)?;
         self.moe
             .forward(
@@ -1712,16 +1792,7 @@ impl Qwen4Pass {
             )
             .map_err(err)?;
         on("ffn_out", l, &self.ffn_out);
-        self.q4
-            .combine(
-                stream,
-                unit,
-                &mut self.residual,
-                &self.ffn_out,
-                &self.inject,
-                t,
-            )
-            .map_err(err)?;
+        self.combine(stream, model.streams, BlockOut::Ffn, fused)?;
         on("hc_combine", l, &self.residual);
         on("l_last", l, &self.residual);
         Ok(())
@@ -1793,24 +1864,15 @@ impl Qwen4Pass {
             Cuda::copy_from_host(stream, &[pos, pos], &mut state.d_position, 0).map_err(err)?;
         }
         self.embed(stream, model)?;
-        let unit = Streams { rank: 0, ..g };
         Cuda::copy_all(stream, &self.zero_wide, &mut self.residual).map_err(err)?;
-        self.q4
-            .combine(
-                stream,
-                unit,
-                &mut self.residual,
-                &self.embedding,
-                &self.zero_inject,
-                t,
-            )
-            .map_err(err)?;
+        self.combine(stream, g, BlockOut::Embedding, true)?;
 
         // --- the layers ---------------------------------------------------
         let (mut gdn_slot, mut attn_slot) = (0usize, 0usize);
         for layer in 0..config.num_layers {
             let l = layer as usize;
             if let Some(e) = model.engram.as_ref().filter(|e| e.config.layer == layer) {
+                self.settle(stream, g)?;
                 self.engram_batch(stream, model, e, states, tokens)?;
             }
 
@@ -1829,10 +1891,7 @@ impl Qwen4Pass {
                             &mut self.discard,
                         )
                         .map_err(err)?;
-                    let out = self.gdn.projected().expect("the forward just ran");
-                    self.q4
-                        .combine(stream, unit, &mut self.residual, out, &self.inject, t)
-                        .map_err(err)?;
+                    self.combine(stream, g, BlockOut::Gdn, true)?;
                     gdn_slot += 1;
                 }
                 LayerKind::GatedAttention => {
@@ -1875,10 +1934,7 @@ impl Qwen4Pass {
                             },
                         )
                         .map_err(err)?;
-                    let out = self.attn_scratch.projected();
-                    self.q4
-                        .combine(stream, unit, &mut self.residual, out, &self.inject, t)
-                        .map_err(err)?;
+                    self.combine(stream, g, BlockOut::Attention, true)?;
                     attn_slot += 1;
                 }
             }
@@ -1894,16 +1950,7 @@ impl Qwen4Pass {
                     &mut self.discard,
                 )
                 .map_err(err)?;
-            self.q4
-                .combine(
-                    stream,
-                    unit,
-                    &mut self.residual,
-                    &self.ffn_out,
-                    &self.inject,
-                    t,
-                )
-                .map_err(err)?;
+            self.combine(stream, g, BlockOut::Ffn, true)?;
         }
 
         // --- the head, over every row --------------------------------------
@@ -2297,6 +2344,53 @@ impl Qwen4Pass {
         Ok(true)
     }
 
+    /// Add a block's output to every stream of `self.residual`
+    /// (`Qwen4Kernels::combine`), or with `defer` leave it to the mixer that
+    /// normalizes them next, whose launch does both
+    /// (`Qwen4Kernels::combine_norm`). Whatever reads the residual before
+    /// that mixer calls [`Self::settle`] first.
+    fn combine(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        g: Streams,
+        which: BlockOut,
+        defer: bool,
+    ) -> Result<(), Qwen4Error> {
+        self.settle(stream, g)?;
+        self.pending = Some(which);
+        if defer {
+            return Ok(());
+        }
+        self.settle(stream, g)
+    }
+
+    /// Apply a deferred [`Self::combine`] now.
+    fn settle(&mut self, stream: &Arc<CudaStream>, g: Streams) -> Result<(), Qwen4Error> {
+        let Some(which) = self.pending.take() else {
+            return Ok(());
+        };
+        let output: &CudaSlice<f32> = match which {
+            BlockOut::Embedding => &self.embedding,
+            BlockOut::Gdn => self.gdn.projected().expect("the forward ran"),
+            BlockOut::Attention => self.attn_scratch.projected(),
+            BlockOut::Ffn => &self.ffn_out,
+        };
+        let inject = match which {
+            BlockOut::Embedding => &self.zero_inject,
+            _ => &self.inject,
+        };
+        self.q4
+            .combine(
+                stream,
+                Streams { rank: 0, ..g },
+                &mut self.residual,
+                output,
+                inject,
+                self.rows,
+            )
+            .map_err(err)
+    }
+
     /// One stream mixer: `self.residual` into `self.mixed`, and for a layer's
     /// mixer the injection weights into `self.inject`.
     ///
@@ -2313,17 +2407,46 @@ impl Qwen4Pass {
     ) -> Result<(), Qwen4Error> {
         let (t, g) = (self.rows, model.streams);
         let wide = g.wide();
-        self.q4
-            .stream_norm(
-                stream,
-                g,
-                &self.residual,
-                &w.norm,
-                &mut self.normalized,
-                t,
-                model.eps,
-            )
-            .map_err(err)?;
+        match self.pending.take() {
+            // The block output a combine left to this launch.
+            Some(which) => {
+                let output: &CudaSlice<f32> = match which {
+                    BlockOut::Embedding => &self.embedding,
+                    BlockOut::Gdn => self.gdn.projected().expect("the forward ran"),
+                    BlockOut::Attention => self.attn_scratch.projected(),
+                    BlockOut::Ffn => &self.ffn_out,
+                };
+                let inject = match which {
+                    BlockOut::Embedding => &self.zero_inject,
+                    _ => &self.inject,
+                };
+                self.q4
+                    .combine_norm(
+                        stream,
+                        Streams { rank: 0, ..g },
+                        &mut self.residual,
+                        output,
+                        inject,
+                        &w.norm,
+                        &mut self.normalized,
+                        t,
+                        model.eps,
+                    )
+                    .map_err(err)?;
+            }
+            None => self
+                .q4
+                .stream_norm(
+                    stream,
+                    g,
+                    &self.residual,
+                    &w.norm,
+                    &mut self.normalized,
+                    t,
+                    model.eps,
+                )
+                .map_err(err)?,
+        }
         on("hc_norm", layer, &self.normalized);
         let inject = match &w.inject {
             None => Some(None),

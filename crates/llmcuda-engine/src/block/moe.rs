@@ -1320,6 +1320,9 @@ impl MoeBlock {
     }
 
     /// `attn_post_norm-N`: the post-mixer RMSNorm output, `[max_tokens][hidden]`.
+    ///
+    /// Not written by a layer with no norm of its own (`qwen4exp`), which
+    /// reads its input in place.
     pub fn normed(&self) -> &CudaSlice<f32> {
         &self.normed
     }
@@ -1418,8 +1421,12 @@ impl MoeBlock {
         //    just the live ones, so the launch shape is the geometry's: a row
         //    of zeros normalizes to zeros rather than to a NaN, since the
         //    epsilon keeps the divisor positive.
-        match &w.post_norm {
-            Some(post_norm) => self.layer_ops.rms_norm(
+        //    `qwen4exp` has none: the input is the stream mixer's output,
+        //    already normalized, and is read where it is. Its `ffn_out` is
+        //    what the caller reads; `l_out` is this input plus that, which
+        //    that architecture does not use.
+        if let Some(post_norm) = &w.post_norm {
+            self.layer_ops.rms_norm(
                 stream,
                 residual,
                 post_norm,
@@ -1427,15 +1434,15 @@ impl MoeBlock {
                 g.max_tokens,
                 g.hidden,
                 self.eps,
-            )?,
-            // `qwen4exp`: the input is the stream mixer's output, already
-            // normalized. Its `ffn_out` is what the caller reads; `l_out` is
-            // this input plus that, which that architecture does not use.
-            None => Cuda::copy(stream, residual, 0, &mut self.normed, 0, n)?,
+            )?;
         }
 
         // 2. router logits, then softmax + top-k + renormalize on the device.
-        self.launch_router(stream, &w.router, None)?;
+        self.launch_router(stream, &w.router, w.post_norm.is_none().then_some(residual))?;
+        let normed: &CudaSlice<f32> = match &w.post_norm {
+            Some(_) => &self.normed,
+            None => residual,
+        };
 
         self.moe.route_and_dispatch(
             stream,
@@ -1500,21 +1507,15 @@ impl MoeBlock {
                 shared_gate,
                 shared_up,
                 shared_down,
-                &self.normed,
+                normed,
                 &mut self.shexp,
             )?
         } else {
             false
         };
         if !fused {
-            self.moe.grouped_forward_partial(
-                stream,
-                &mut self.buffers,
-                gate,
-                up,
-                down,
-                &self.normed,
-            )?;
+            self.moe
+                .grouped_forward_partial(stream, &mut self.buffers, gate, up, down, normed)?;
 
             // The shared expert, ungated — the kernel implements `expert_mlp`
             // and nothing else.
@@ -1523,7 +1524,7 @@ impl MoeBlock {
                     stream,
                     &mut self.buffers,
                     i8w,
-                    &self.normed,
+                    normed,
                     &mut self.shexp,
                 )?,
                 None => {
@@ -1533,7 +1534,7 @@ impl MoeBlock {
                         shared_gate,
                         shared_up,
                         shared_down,
-                        &self.normed,
+                        normed,
                         &mut self.shexp,
                     )?;
                 }
@@ -1569,7 +1570,7 @@ impl MoeBlock {
         let mut builder = Cuda::launch(stream, &self.combine_fn);
         builder
             .arg(&w.shared_gate_inp)
-            .arg(&self.normed)
+            .arg(normed)
             .arg(self.buffers.partial())
             .arg(&self.shexp)
             .arg(residual)

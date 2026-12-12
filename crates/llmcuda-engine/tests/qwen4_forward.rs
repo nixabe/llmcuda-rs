@@ -205,6 +205,10 @@ fn run(budget: Option<u32>) {
             .expect("a step");
     }
     let stepped = Cuda::download(&stream, one.logits()).expect("read back");
+    // The device's choice is the host's: the first of the row's maxima.
+    let first_max = |x: &[f32]| x.iter().position(|&v| v == x[argmax(x)]).unwrap() as i32;
+    assert_eq!(one.greedy(&stream).expect("a choice"), first_max(&stepped));
+    assert_eq!(pass.greedy(&stream).expect("a choice"), first_max(&logits));
     let r = compare(&stepped, &logits);
     println!(
         "one position at a time against one pass: max_abs {:.3e} cos {:.8} argmax {}",

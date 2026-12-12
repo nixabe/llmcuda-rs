@@ -204,7 +204,7 @@ Two consequences, both load-bearing:
 
 - A dequantization prologue that hard-codes Q6_K reads every expert down
   projection as garbage. The format must travel with the pointer — see
-  `QuantTensor` in `crates/llmcuda-cuda/src/kernels/moe.rs`.
+  `QuantTensor` in `crates/llmcuda-cuda/src/kernels/moe/`.
 - Nothing may assume a uniform format *per layer* either. Block 39 is the
   counterexample, and it sits between two blocks that do match the pattern, so
   a spot check on layers 0 and 20 would miss it.
@@ -1156,7 +1156,10 @@ over that, so a step's attention does not grow with the context.
   for a width; one of 64 rows or more also runs any piece from 64 rows up
   to it.
 - **Precision follows the width.** A pass under 64 rows — every decode step
-  — is fp32 throughout, against the file's own values. A wider one takes
+  — is fp32 throughout, against the file's own values, but for its routed
+  experts in Q4_K, Q5_K and IQ4_XS: those are integer dot products against
+  activations rounded to 22 bits a block of 32, which the fp32 gates hold
+  to the fp32 kernels' own error (`kernels::moe_kq`). A wider one takes
   the tensor cores: the attention block's projections and the routed
   experts with activations quantized to int8 (the experts in the file's
   own K-quant and IQ4_XS formats, `kernels::moe_kq`), the Gated DeltaNet's

@@ -198,6 +198,13 @@ fn resume_point(
 }
 
 impl Sequence {
+    /// Whether this sequence takes the likeliest token of the unmasked row,
+    /// which the device can choose without the row crossing to the host —
+    /// on a forward that chooses there ([`Qwen4Pass::CHOOSES_GREEDY`]).
+    fn greedy(&self) -> bool {
+        Qwen4Pass::CHOOSES_GREEDY && self.sampler.is_none() && self.constraint.is_none()
+    }
+
     /// Pick a token from a row of logits, the grammar applied first.
     fn choose(&mut self, logits: &mut [f32], scratch: &mut Vec<(f32, u32)>) -> i32 {
         if let Some(constraint) = self.constraint.as_mut() {
@@ -773,6 +780,9 @@ impl Qwen4Runtime {
         if !choose {
             return Ok(None);
         }
+        if seq.greedy() {
+            return Ok(Some(pass.greedy(stream)?));
+        }
         Cuda::copy_to_host(stream, pass.logits(), 0, host_logits)?;
         Ok(Some(seq.choose(host_logits, scratch)))
     }
@@ -1113,17 +1123,33 @@ impl Qwen4Runtime {
                 pass.run_batch(&self.stream, &self.model, &mut states, &self.pass_tokens)
             };
             let mut outcome = ran.map_err(RuntimeError::from);
+            // The device chooses for the greedy sequences; a sampled or
+            // constrained one has its row copied to the host.
+            let mut greedy: SmallVec<[i32; 8]> = SmallVec::new();
+            if outcome.is_ok() && taken.iter().any(|(_, seq)| seq.greedy()) {
+                greedy.resize(taken.len(), 0);
+                outcome = pass
+                    .greedy_batch(&self.stream, &mut greedy)
+                    .map_err(RuntimeError::from);
+            }
             if outcome.is_ok() {
                 let logits = pass.batch_logits().expect("a batch pass has a head");
                 let vocab = self.host_logits.len();
                 for (row, ((id, seq), &(_, token))) in taken.iter_mut().zip(group).enumerate() {
-                    if let Err(e) =
-                        Cuda::copy_to_host(&self.stream, logits, row * vocab, &mut self.host_logits)
-                    {
-                        outcome = Err(e.into());
-                        break;
-                    }
-                    let chosen = seq.choose(&mut self.host_logits, &mut self.scratch);
+                    let chosen = if seq.greedy() {
+                        greedy[row]
+                    } else {
+                        if let Err(e) = Cuda::copy_to_host(
+                            &self.stream,
+                            logits,
+                            row * vocab,
+                            &mut self.host_logits,
+                        ) {
+                            outcome = Err(e.into());
+                            break;
+                        }
+                        seq.choose(&mut self.host_logits, &mut self.scratch)
+                    };
                     seq.tokens.push(token);
                     if let Err(e) = Self::checkpoint(
                         &self.stream,

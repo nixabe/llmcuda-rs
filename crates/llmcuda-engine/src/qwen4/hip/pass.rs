@@ -63,6 +63,25 @@ impl Qwen4Pass {
         ))
     }
 
+    /// Whether this forward chooses a greedy token on the device: it does
+    /// not, and the serving runtime reads the row and chooses on the host.
+    pub const CHOOSES_GREEDY: bool = false;
+
+    /// A greedy token chosen on the device: refused, as
+    /// [`Self::CHOOSES_GREEDY`] says.
+    pub fn greedy(&mut self, _stream: &Arc<CudaStream>) -> Result<i32, Qwen4Error> {
+        Err(err("this build's qwen4exp forward chooses on the host"))
+    }
+
+    /// [`Self::greedy`] for a batched step: refused, as it is.
+    pub fn greedy_batch(
+        &mut self,
+        _stream: &Arc<CudaStream>,
+        _out: &mut [i32],
+    ) -> Result<(), Qwen4Error> {
+        Err(err("this build's qwen4exp forward chooses on the host"))
+    }
+
     /// No batched step ran: none.
     pub fn batch_logits(&self) -> Option<&CudaSlice<f32>> {
         None

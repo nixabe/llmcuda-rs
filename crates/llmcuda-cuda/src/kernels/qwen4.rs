@@ -238,6 +238,7 @@ pub struct Qwen4Kernels {
     mix_bottleneck: CudaFunction,
     mix_gate: CudaFunction,
     combine: CudaFunction,
+    combine_norm: CudaFunction,
     rms_norm_sigmoid: CudaFunction,
     engram_gather: CudaFunction,
     engram_gate: CudaFunction,
@@ -258,6 +259,7 @@ impl Qwen4Kernels {
             mix_bottleneck: Cuda::kernel(&rust, "q4_mix_bottleneck")?,
             mix_gate: Cuda::kernel(&rust, "q4_mix_gate")?,
             combine: Cuda::kernel(&rust, "q4_combine")?,
+            combine_norm: Cuda::kernel(&rust, "q4_combine_norm")?,
             rms_norm_sigmoid: Cuda::kernel(&rust, "q4_rms_norm_sigmoid_rows")?,
             engram_gather: Cuda::kernel(&rust, "q4_engram_gather")?,
             engram_gate: Cuda::kernel(&rust, "q4_engram_gate")?,
@@ -378,6 +380,57 @@ impl Qwen4Kernels {
         // SAFETY: element `i < n` reads `streams` elements of the two wide
         // buffers inside position `i / hidden`, checked above.
         unsafe { builder.launch(elementwise_cfg(n)) }?;
+        Ok(())
+    }
+
+    /// [`Self::combine`], then [`Self::stream_norm`] of the residual it
+    /// leaves into `out`, in one launch: the two kernels' arithmetic in
+    /// their order, a block a stream's row.
+    #[allow(clippy::too_many_arguments)]
+    pub fn combine_norm(
+        &self,
+        stream: &Arc<CudaStream>,
+        g: Streams,
+        residual: &mut CudaSlice<f32>,
+        output: &CudaSlice<f32>,
+        bottleneck: &CudaSlice<f32>,
+        weight: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        positions: usize,
+        eps: f32,
+    ) -> Result<(), Qwen4Error> {
+        let n = positions * g.wide();
+        need("combine residual", n, residual.len())?;
+        need("combine output", positions * g.hidden, output.len())?;
+        need(
+            "combine bottleneck",
+            positions * g.bottleneck_row(),
+            bottleneck.len(),
+        )?;
+        need("stream norm weight", g.wide(), weight.len())?;
+        need("stream norm out", n, out.len())?;
+        if positions == 0 {
+            return Ok(());
+        }
+        let (width, streams) = (g.hidden as i32, g.streams as i32);
+        let (stride, offset) = (g.bottleneck_row() as i32, g.rank as i32);
+        let mut builder = Cuda::launch(stream, &self.combine_norm);
+        builder
+            .arg(residual)
+            .arg(output)
+            .arg(bottleneck)
+            .arg(weight)
+            .arg(out)
+            .arg(&width)
+            .arg(&streams)
+            .arg(&stride)
+            .arg(&offset)
+            .arg(&eps);
+        // SAFETY: one block per (position, stream) row of `hidden` floats,
+        // as `stream_norm`; a row reads its position's `hidden` outputs and
+        // one of its `streams` weights at `rank..rank + streams` of a
+        // `rank + streams` row, as `combine`. All checked above.
+        unsafe { builder.launch(row_cfg(positions * g.streams, g.hidden)) }?;
         Ok(())
     }
 

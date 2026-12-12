@@ -149,8 +149,12 @@ impl Qwen4Pass {
             &mixed,
             &mut discard,
             &mut |_, _, _| {},
+            true,
         )?;
-        self.feed_forward(stream, model, l, &mut |_, _, _| {}, true)
+        self.feed_forward(stream, model, l, &mut |_, _, _| {}, true)?;
+        // Callers read the block's residual, and the next pass starts its
+        // own: nothing stays deferred past the block.
+        self.settle(stream, g)
     }
 
     /// Give the block the rows of the pass the trunk has just run — its

@@ -139,6 +139,51 @@ pub unsafe fn q4_combine(
     }
 }
 
+/// [`q4_combine`] and the [`q4_stream_norm`] of what it leaves, in one
+/// launch: a block adds the output to its stream's row of the residual, then
+/// normalizes that row. A thread reads back only the elements it wrote, and
+/// both halves are the two kernels' own arithmetic in their own order.
+///
+/// # Safety
+/// As `q4_combine` over `gridDim.x * width` floats of residual and
+/// `q4_stream_norm` from them into out; out does not alias residual.
+#[kernel]
+pub unsafe fn q4_combine_norm(
+    residual: *mut f32,
+    output: *const f32,
+    inject: *const f32,
+    weight: *const f32,
+    out: *mut f32,
+    width: i32,
+    streams: i32,
+    inject_stride: i32,
+    inject_offset: i32,
+    eps: f32,
+) {
+    unsafe {
+        let row = thread::blockIdx_x() as usize;
+        let t = row / streams as usize;
+        let s = row % streams as usize;
+        let base = row * width as usize;
+        let from = t * width as usize;
+        let w = *inject.add(t * inject_stride as usize + inject_offset as usize + s);
+        let w = 2.0 * (1.0 / (1.0 + (-w).exp()));
+        let mut j = thread::threadIdx_x() as i32;
+        while j < width {
+            *residual.add(base + j as usize) += *output.add(from + j as usize) * w;
+            j += thread::blockDim_x() as i32;
+        }
+        let inv = inverse_rms(residual, width, eps);
+        let gain = s * width as usize;
+        let mut j = thread::threadIdx_x() as i32;
+        while j < width {
+            *out.add(base + j as usize) =
+                *residual.add(base + j as usize) * inv * *weight.add(gain + j as usize);
+            j += thread::blockDim_x() as i32;
+        }
+    }
+}
+
 /// RMSNorm and the sigmoid gate that consumes it, in one launch:
 /// `rms_norm_swiglu_rows` with `sigmoid(gate)` where that has `silu(gate)`.
 /// Qwen4's Gated DeltaNet output gate.
@@ -743,6 +788,40 @@ pub unsafe fn q4_gather_rows(
         let mut w = thread::threadIdx_x() as i32;
         while w < row_words {
             *dst.add(w as usize) = *src.add(w as usize);
+            w += thread::blockDim_x() as i32;
+        }
+    }
+}
+
+/// The union of a query tile's rows' bitmaps, a row of words a tile, behind
+/// the rows' own: `mask[rows + tile]`.
+///
+/// grid: (tiles,).
+///
+/// # Safety
+/// mask covers (rows + gridDim.x) * words u32, and gridDim.x is
+/// `ceil(rows / tile_rows)`.
+#[kernel]
+pub unsafe fn q4_block_union(mask: *mut u32, rows: i32, words: i32, tile_rows: i32) {
+    unsafe {
+        let tile = thread::blockIdx_x() as i32;
+        let out = mask.add((rows + tile) as usize * words as usize);
+        let from = tile * tile_rows;
+        let to = if from + tile_rows < rows { from + tile_rows } else { rows };
+        let first = mask.add(from as usize * words as usize);
+        let mut w = thread::threadIdx_x() as i32;
+        while w < words {
+            // Walk a pointer down the column: an index product here is a
+            // 64-bit multiply a row.
+            let mut u = 0u32;
+            let mut p = first.add(w as usize) as *const u32;
+            let mut r = from;
+            while r < to {
+                u |= *p;
+                p = p.add(words as usize);
+                r += 1;
+            }
+            *out.add(w as usize) = u;
             w += thread::blockDim_x() as i32;
         }
     }

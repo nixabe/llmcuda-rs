@@ -1,6 +1,6 @@
 // The generic attention kernel set's decode entry points, for this backend.
 //
-// `llmcuda-cuda/src/kernels/attention.rs` launches these; its own source is
+// `llmcuda-cuda/src/kernels/attention/` launches these; its own source is
 // CUDA C++ on tensor-core `mma` and inline PTX. What is here is the part of
 // that set a one-row call takes at more than one query head a KV head —
 // flash decoding, which is what the `inkling2_loop` drafter runs its blocks

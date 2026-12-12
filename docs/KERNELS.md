@@ -204,7 +204,7 @@ decode batch of three.
 
 ### As landed, and where the plan above was wrong
 
-`crates/llmcuda-cuda/src/kernels/moe.rs`. The routed-expert path is not one
+`crates/llmcuda-cuda/src/kernels/moe/`. The routed-expert path is not one
 kernel; it is a family selected by token width, because the right shape at
 2,048 tokens and at three tokens are different kernels rather than different
 constants of one:

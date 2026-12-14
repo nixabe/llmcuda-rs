@@ -1131,8 +1131,8 @@ pub struct MaskedRead<'a> {
     pub mask: &'a mut CudaSlice<u32>,
     /// Bitmap words a row.
     pub words: usize,
-    /// Step over the key tiles no row of a query tile reads.
-    pub skip: bool,
+    /// How the keys before a query tile's open block are walked.
+    pub walk: llmcuda_cuda::kernels::qwen4_attn::Walk,
 }
 
 /// A batched decode step's sparse reads: which of its sequences read
@@ -2127,6 +2127,7 @@ impl GatedAttentionBlock {
                 positions,
                 t,
                 read.words,
+                read.walk,
             )?;
             read.kernels.forward(
                 stream,
@@ -2140,7 +2141,7 @@ impl GatedAttentionBlock {
                 t,
                 cache.max_seq,
                 positions,
-                read.skip,
+                read.walk,
             )?;
         } else if let Some(SparseRead {
             indexer,

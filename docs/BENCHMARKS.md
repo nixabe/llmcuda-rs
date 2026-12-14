@@ -2091,6 +2091,81 @@ read, so a warp that asked for a key as it reached it waited two loads
 with nothing to do; asked for a key ahead, the read is 47 → 42 us a launch
 (nsys, one sequence at 30,720 positions), the same bits.
 
+At prefill a key tile is still more than the rows read of it. A tile is
+eight keys, two blocks, and a step reads it whole for one block that one
+row of sixteen chose, and at depth the rows of a query tile choose
+differently enough that many of the blocks a step stages are read by none
+of them. A query tile can walk a list of the blocks its rows chose
+(`q4_block_list`, from the union bitmap), two a step whichever key tiles
+they lie in, and scan only from its first row's open block on
+(`LLMCUDA_QWEN4_SKIP=2`): `bench_qwen4`, three sequences in 2,048-row passes
+from 8,192 to 28,672 positions, against stepping key tiles, three rounds of
+one process, **2,569–2,573 → 2,653–2,694 tok/s**.
+
+That is still every row of the tile worked for every block any of them
+chose, and they do not choose alike: at 26,624 positions a row reads 512
+blocks and a tile of sixteen adjacent rows 1,800 to 2,100 between them
+(counted on the bench's prompt, layers 3, 19 and 39), so three products in
+four are of a row with a key it does not read. No regrouping of a pass's
+rows mends that (WHY NOT). What does is giving the tensor cores' eight
+columns to the eight query heads of one row in place of eight keys, and
+their sixteen rows to sixteen keys in place of sixteen query rows
+(`q4_attn_rows`): a warp is then a query row, and a warp whose row reads
+none of the staged keys does nothing for them. The block still stages each
+key once for its sixteen rows. Two things made that worth having:
+
+- **The tile's list in the order of its readers.** Four blocks are staged
+  at a time, and a row works a window if it reads any of the four. With the
+  list ascending a row works 54 to 58% of a deep tile's windows; ordered by
+  the first and the last row that read each block (`q4_block_list_rows`, a
+  counting sort a tile), 35 to 39%, where reading nothing it did not choose
+  would be 24 to 28%.
+- **The warps that skip a window stage the next.** A warp that worked its
+  sums and then loaded its share of the next keys took 2 us at each, one
+  after the other, while two warps in three waited at the barrier for it:
+  a launch was 3.6 ms with the arithmetic removed, 3.6 with the loads
+  removed and 6.9 with both. With two staged windows in shared memory the
+  rows that read window `w` work it from one while the rows that do not
+  load `w + 1` into the other, at most four keys each: **5.6 ms**, where
+  the list walk is 8.4 and stepping key tiles 11.2 (2,048 rows at 26,624
+  positions on a layer's own selections,
+  `what_each_walk_of_the_masked_read_costs_at_depth`).
+
+In the model, `bench_qwen4`, one sequence in 2,048-row passes, one process
+with `LLMCUDA_QWEN4_SKIP=2` alternating over three rounds: **2,692–2,738 →
+2,801–2,872 tok/s** from 8,192 to 28,672 positions, and 2,763–2,818 →
+2,803–2,897 from 1,024 to 8,192. What is left of the kernel is its
+traffic: a launch at that depth stages 2.1 GB of keys and values, at the
+card's rate 3.6 ms of the 5.6.
+
+Neither the list walk nor a warp a row is the scan's bits: the keys are the
+same, but a step's or a window's are other keys, and a probability is
+rounded to binary16 against the running maximum of the group it falls in.
+Against the fp32 reference all three are as far (max_abs 9.0e-5, 9.0e-5 and
+1.0e-4 on the narrow case of
+`the_masked_read_attends_over_each_rows_own_blocks`, 1.8e-4 for each on the
+next) and up to 1.5e-4 from each other, and the tokens generated after a
+deep prefill differ between them. `LLMCUDA_QWEN4_SKIP=1` is the scan.
+
+At depth the three are as far from fp32 again: 300 rows at 26,624 positions
+with a query that leans on a few keys, max_abs 1.40e-4 the scan, 1.40e-4
+the list and 1.38e-4 a warp a row, the list 2e-5 from the scan and a warp a
+row 1.8e-4, its groups being no part of the scan's; and with a query of
+zeros each is the mean of its row's values to 3e-8, where a key missed or
+read twice is 4.9e-4 (`the_masked_read_at_depth_reads_each_rows_keys_once`).
+In the model, the 2,994-token prompt of `qwen4_long.rs` in passes of 512
+against the fp32 reference (`the_device_matches_the_reference_past_the_budget`,
+one run a walk): as served, mean cosine of the hidden states **0.99021 the
+scan, 0.99028 the list, 0.99025 a warp a row**, the worst position 0.757,
+0.807 and 0.764 and the logits 0.99962, 0.99963 and 0.99958; with the
+projections in fp32, 0.99680, 0.99680 and 0.99665, the median over the
+positions that choose 0.99782, 0.99782 and 0.99748. Against llama.cpp's
+hidden states over those positions, 0.98526, 0.98493 and 0.98490 in
+serving's cut and 0.98475, 0.98490 and 0.98420 in passes of 512. A walk is
+a draw of the same rounding, and a position whose selection turns on it
+moves several hundredths either way; the list's draw is nearly the scan's and a warp a
+row's is its own.
+
 ## `qwen4exp`: what belongs to a sequence is a plane of one launch
 
 A batched step reads the weights once for all its sequences, but what is a
@@ -2236,6 +2311,10 @@ Each row gives the decisive measurement and why it lost.
 
 | Attempt | Result |
 | --- | --- |
+| `qwen4exp` masked prefill read with a pass's query rows regrouped into tiles of sixteen that chose alike, in place of sixteen adjacent rows | Counted on the selections of a prefill at 26,624 positions (2,048 rows, 7,168 blocks, layers 3, 19 and 39), blocks read by a tile's rows between them: **2,118, 1,799 and 1,901** adjacent; 3,589, 3,493 and 3,857 in random tiles; 2,619, 2,139 and 2,566 sorted by four min-hashes of a row's blocks; 2,729, 2,509 and 2,758 sorted along the selections' first principal component; **1,799, 1,559 and 1,740** built greedily, each tile taking in turn the row that adds the fewest blocks. Adjacent rows already share most of what any sixteen rows share, and the greedy 13% is a sequential pass over 2,048 rows a layer. The rows' blocks are a property of each row; a warp a row reads only its own (WHY). |
+| `qwen4exp` `q4_attn_rows` with the staged keys and values laid out a lane's operands consecutive, one 16-byte load for four steps of `Q K^T` and one for an output tile of `P V` | Kernel alone, 2,048 rows at 26,624 positions: **7.18 ms** a launch against 6.86 with a word a load. The loads were not what a window waited for; the eight words in flight were registers the accumulators had. The same of four steps' loads issued ahead of their `mma`s: 5.59–5.61 against 5.58. |
+| `qwen4exp` `q4_attn_rows` with a head's dot products in four accumulators summed at the end, in place of one chain of 32 `mma`s | Same harness: 6.90 ms against 6.86 before the stage was double, **5.93 against 5.58** after. Twelve more registers at the ceiling. |
+| `qwen4exp` `q4_attn_rows` with a staging warp's four keys loaded together before any is stored | Same harness: **5.99 ms** against 5.58 storing each as it lands: 156 bytes of spills. A warp's share of two keys or of eight: 5.62 and 5.77. |
 | `qwen4exp` decode experts with activations quantized to int8, a scale a block of 32, contracted with `__dp4a` — llama.cpp's Q8_1 form (`ggml/src/ggml-cuda/vecdotq.cuh`) in the narrow kernels' load pattern, all four formats, gate, up and down | Faster by less than the gap and off the fp32 contract. `bench_moe_mma` under nsys, three sequences: Q4_K gate and up **105.4 → 89.4 us**, Q5_K 113.4 → 97.4, Q5_K down 75.1 → 57.0, Q6_K down 72.4 → 54.8; a layer's experts 0.167–0.192 → 0.152–0.160 ms, two interleaved pairs agreeing to 0.001. In the model (`bench_qwen4`, 512 positions): **139.0–140.1 → 144.2–146.1 tok/s** at three sequences over two pairs, 79.4 → 81.3 at one, one pair. `qwen4_forward` on the 19-token captures: logits at cosine **0.9962 and 0.9973** of the fp32 reference (max_abs 1.35 and 1.19) against 1.00000000, the last layer's hidden state 0.9931 and 0.9967, and further from llama.cpp than fp32 is (0.99170 against 0.99254, 0.99686 against 0.99831). The kernel is bound by its loads (WHY), so four multiplies an instruction buy 15–25% of it, and 4% of a step. |
 | Gated DeltaNet split-layout projections (`gdn_proj_split_*`, the `qkv` and gate pair and the output projection) at one to four tokens contracted as integers: the activation at 22 bits a block of 32 in three byte planes, three `dp4a` a weight word, as the `qwen4exp` narrow experts are (WHY) | `bench_qwen4`, 512 positions, `LLMCUDA_GDN_INT_PROJ` alternating over two pairs of processes: **180.8 and 179.2 tok/s** in fp32 against **180.8 and 179.9** at three sequences, **93.2 and 93.4** against **92.8 and 92.9** at one. The pair is 50 us a launch at one token and 60 at three (nsys): 25 MB of weights at 75% of the card's streaming rate, and the tokens' arithmetic is not what it waits for. Not measured on `qwen35moe`. |
 | `qwen4exp` integer narrow expert kernels reading a thread's activations as one record: `kq_quant16` writing each row as the sixteen words a Q4_K or Q5_K thread reads a trip (eight for IQ4_XS) — its bytes of the three planes, its blocks' scales and sums — so that a trip's sixteen scalar loads of the planes are four 16-byte loads | `bench_qwen4`, 512 positions, three sequences, three alternating pairs of processes: **180.4, 179.1, 178.7 tok/s** with the planes against **179.4, 179.4, 178.1** with the records, the same tokens; `moe_quant_formats_differential` passed. The activations are a few kilobytes a token that every block reads from the cache; how many instructions fetch them is not what the kernel waits for. |

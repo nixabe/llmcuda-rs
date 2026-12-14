@@ -13,7 +13,7 @@
 
 use std::sync::Arc;
 
-use cudarc::driver::CudaContext;
+use cudarc::driver::{CudaContext, CudaSlice};
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::device::{DeviceInfo, driver_available};
@@ -87,6 +87,53 @@ fn rms(x: &[f32], weight: &[f32]) -> Vec<f32> {
     x.iter().zip(weight).map(|(v, w)| v * scale * w).collect()
 }
 
+/// What the masked read is of: each row's softmax over the blocks it chose
+/// and its own open block, written out in fp32.
+fn masked_reference(
+    ix: Indexer,
+    first: usize,
+    chosen: &[Vec<usize>],
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    (q_heads, kv_heads): (usize, usize),
+) -> Vec<f32> {
+    let head_dim = q.len() / (chosen.len() * q_heads);
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    let mut want = vec![0f32; q.len()];
+    for (r, pick) in chosen.iter().enumerate() {
+        let p = first + r;
+        let keys: Vec<usize> = pick
+            .iter()
+            .flat_map(|&b| b * ix.block..(b + 1) * ix.block)
+            .chain(ix.tail_start(p)..=p)
+            .collect();
+        assert_eq!(keys.len(), ix.rows_read(p));
+        for h in 0..q_heads {
+            let kvh = h / (q_heads / kv_heads);
+            let qv = &q[(r * q_heads + h) * head_dim..][..head_dim];
+            let scores: Vec<f32> = keys
+                .iter()
+                .map(|&j| {
+                    let kv = &k[(j * kv_heads + kvh) * head_dim..][..head_dim];
+                    qv.iter().zip(kv).map(|(a, b)| a * b).sum::<f32>() * scale
+                })
+                .collect();
+            let top = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let weights: Vec<f32> = scores.iter().map(|s| (s - top).exp()).collect();
+            let total: f32 = weights.iter().sum();
+            let out = &mut want[(r * q_heads + h) * head_dim..][..head_dim];
+            for (&j, w) in keys.iter().zip(&weights) {
+                let vv = &v[(j * kv_heads + kvh) * head_dim..][..head_dim];
+                for (o, x) in out.iter_mut().zip(vv) {
+                    *o += x * w / total;
+                }
+            }
+        }
+    }
+    want
+}
+
 /// The one-launch sparse read (`kernels::qwen4_attn`): each query row attends
 /// over the blocks its selection names and its own open block, and nothing
 /// else — against that sum written out on the host.
@@ -98,7 +145,7 @@ fn rms(x: &[f32], weight: &[f32]) -> Vec<f32> {
 /// for every row, which is the dense read.
 #[test]
 fn the_masked_read_attends_over_each_rows_own_blocks() {
-    use llmcuda_cuda::kernels::qwen4_attn::MaskedAttention;
+    use llmcuda_cuda::kernels::qwen4_attn::{MaskedAttention, Walk};
     use llmcuda_kernels::f16::{round_through_f16, to_f16_bits};
 
     let Some(ctx) = setup() else { return };
@@ -110,7 +157,6 @@ fn the_masked_read_attends_over_each_rows_own_blocks() {
     };
     let (first, rows) = (203usize, 37usize);
     let n_keys = first + rows;
-    let scale = 1.0 / (head_dim as f32).sqrt();
 
     let mut rng = Xorshift64Star::new(0x005B_A5E0);
     let q = rng.vec_f32(rows * q_heads * head_dim, -1.0, 1.0);
@@ -163,23 +209,32 @@ fn the_masked_read_attends_over_each_rows_own_blocks() {
         let ix = Indexer { keep: stride, ..ix };
         let d_blocks = Cuda::upload(&stream, &flat).unwrap();
         let mut d_mask =
-            Cuda::alloc_zeros::<u32>(&stream, MaskedAttention::mask_len(rows, words)).unwrap();
+            Cuda::alloc_zeros::<u32>(&stream, MaskedAttention::mask_len(ix, rows, words)).unwrap();
         masked
-            .build_mask(&stream, ix, &d_blocks, &mut d_mask, &d_first, rows, words)
+            .build_mask(
+                &stream,
+                ix,
+                &d_blocks,
+                &mut d_mask,
+                &d_first,
+                rows,
+                words,
+                Walk::List,
+            )
             .expect("mask");
         // Scanning every key tile, and stepping over the ones no row of a
         // query tile reads: the same bits.
-        let read = |skip: bool| {
+        let read = |walk: Walk, d_mask: &CudaSlice<u32>| {
             let mut d_out = Cuda::alloc_zeros::<f32>(&stream, q.len()).unwrap();
             masked
                 .forward(
-                    &stream, ix, &d_q, &d_k, &d_v, &mut d_out, &d_mask, words, rows, n_keys,
-                    &d_first, skip,
+                    &stream, ix, &d_q, &d_k, &d_v, &mut d_out, d_mask, words, rows, n_keys,
+                    &d_first, walk,
                 )
                 .expect("masked read");
             Cuda::download(&stream, &d_out).unwrap()
         };
-        let (scanned, got) = (read(false), read(true));
+        let (scanned, got) = (read(Walk::Scan, &d_mask), read(Walk::Skip, &d_mask));
         let differing = scanned
             .iter()
             .zip(&got)
@@ -187,50 +242,434 @@ fn the_masked_read_attends_over_each_rows_own_blocks() {
             .count();
         assert_eq!(differing, 0, "skipping unread key tiles changed the read");
 
-        let mut want = vec![0f32; q.len()];
-        for r in 0..rows {
+        let want = masked_reference(ix, first, &chosen, &q, &k, &v, (q_heads, kv_heads));
+        // The query and the softmax weights are rounded to binary16 on the
+        // way into the tensor cores, as the dense kernel rounds them.
+        let tolerance = Tolerance {
+            max_abs_error: 5e-4,
+            max_rel_error: f32::INFINITY,
+            min_cosine_similarity: 1.0 - 1e-5,
+            allow_non_finite: false,
+        };
+        report(&format!("masked read, {label}"), &got, &want, &tolerance);
+        // Walking each query tile's list of blocks, two a step: the same
+        // keys in other groups, so the reference's read and not the scan's
+        // bits.
+        assert!(MaskedAttention::lists(ix));
+        let listed = read(Walk::List, &d_mask);
+        report(
+            &format!("masked read from a list, {label}"),
+            &listed,
+            &want,
+            &tolerance,
+        );
+        let apart = listed
+            .iter()
+            .zip(&got)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        println!("  the list's read and the scan's are at most {apart:e} apart");
+        // A warp a query row, over the tile's list in its own order: the
+        // reference's read again, in a third grouping.
+        assert!(MaskedAttention::rows(ix, words));
+        masked
+            .build_mask(
+                &stream,
+                ix,
+                &d_blocks,
+                &mut d_mask,
+                &d_first,
+                rows,
+                words,
+                Walk::Rows,
+            )
+            .expect("mask for a warp a row");
+        let by_row = read(Walk::Rows, &d_mask);
+        report(
+            &format!("masked read a warp a row, {label}"),
+            &by_row,
+            &want,
+            &tolerance,
+        );
+        let apart = by_row
+            .iter()
+            .zip(&got)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        println!("  a warp a row and the scan are at most {apart:e} apart");
+    }
+}
+
+/// `q4_block_list_rows` against the order it documents, at a depth where a
+/// tile's list is thousands of blocks: every block some row of the tile
+/// chose before the tile's first open block, by the first row that chose
+/// it, then the last, then ascending.
+#[test]
+fn a_tiles_list_for_a_warp_a_row_is_ordered_by_the_rows_that_read_each_block() {
+    use llmcuda_cuda::kernels::qwen4_attn::{MaskedAttention, Walk};
+
+    let Some(ctx) = setup() else { return };
+    let stream = ctx.default_stream();
+    let Some(masked) = MaskedAttention::new(&ctx, 16, 2, 256).expect("compiles") else {
+        panic!("the shipped geometry is one the masked kernel serves");
+    };
+    let ix = Indexer { keep: 512, ..IX };
+    let mut rng = Xorshift64Star::new(0x0715_7ED0);
+    for (first, rows) in [(20_011usize, 50usize), (2_100, 33), (40_000, 16)] {
+        let words = MaskedAttention::mask_words(ix, first + rows);
+        assert!(MaskedAttention::rows(ix, words));
+        // A row keeps most of the row before it's blocks, as adjacent
+        // queries do, so the (first, last) pairs are of every width.
+        let chosen = selections(&mut rng, ix, first, rows, 0.8);
+        let flat = flat_selections(ix, &chosen);
+        let d_blocks = Cuda::upload(&stream, &flat).unwrap();
+        let d_first = Cuda::upload(&stream, &[first as i32]).unwrap();
+        let mut d_mask =
+            Cuda::alloc_zeros::<u32>(&stream, MaskedAttention::mask_len(ix, rows, words)).unwrap();
+        masked
+            .build_mask(
+                &stream,
+                ix,
+                &d_blocks,
+                &mut d_mask,
+                &d_first,
+                rows,
+                words,
+                Walk::Rows,
+            )
+            .expect("mask");
+        let mask = Cuda::download(&stream, &d_mask).unwrap();
+        let tiles = rows.div_ceil(16);
+        let stride = MaskedAttention::list_stride(ix, words);
+        for t in 0..tiles {
+            let tile = &chosen[t * 16..rows.min(t * 16 + 16)];
+            let tail = (first + t * 16 + 1) / ix.block;
+            let mut want: Vec<(usize, usize, usize)> = Vec::new();
+            for b in 0..tail {
+                let readers: Vec<usize> = (0..tile.len())
+                    .filter(|&r| tile[r].binary_search(&b).is_ok())
+                    .collect();
+                if let (Some(&from), Some(&to)) = (readers.first(), readers.last()) {
+                    want.push((from, to, b));
+                }
+            }
+            want.sort_unstable();
+            let list = &mask[(rows + tiles) * words + t * stride..][..stride];
+            assert_eq!(list[0] as usize, want.len(), "tile {t} at {first}: count");
+            let got: Vec<usize> = list[1..=want.len()].iter().map(|&b| b as usize).collect();
+            let want: Vec<usize> = want.into_iter().map(|(_, _, b)| b).collect();
+            assert_eq!(got, want, "tile {t} at {first}: order");
+        }
+        println!("{rows} rows at {first}: {tiles} lists in the order of their rows");
+    }
+}
+
+/// A pass's selections at depth: each row's blocks ascending, a row keeping
+/// `kept` of the row before it's and drawing the rest of what it reads from
+/// every block it can see.
+fn selections(
+    rng: &mut Xorshift64Star,
+    ix: Indexer,
+    first: usize,
+    rows: usize,
+    kept: f32,
+) -> Vec<Vec<usize>> {
+    let mut chosen: Vec<Vec<usize>> = Vec::with_capacity(rows);
+    for r in 0..rows {
+        let p = first + r;
+        let (visible, want) = (ix.visible(p), ix.blocks_read(p));
+        let mut pick: Vec<usize> = match chosen.last() {
+            Some(last) => last
+                .iter()
+                .copied()
+                .filter(|_| rng.vec_f32(1, 0.0, 1.0)[0] < kept)
+                .collect(),
+            None => Vec::new(),
+        };
+        pick.truncate(want);
+        let mut has = vec![false; visible];
+        for &b in &pick {
+            has[b] = true;
+        }
+        // The blocks not yet taken, dealt from the front: a row under the
+        // budget reads all of them, and drawing with replacement would
+        // wait on the last.
+        let mut rest: Vec<usize> = (0..visible).filter(|&b| !has[b]).collect();
+        while pick.len() < want {
+            let at =
+                ((rng.vec_f32(1, 0.0, 1.0)[0] * rest.len() as f32) as usize).min(rest.len() - 1);
+            pick.push(rest.swap_remove(at));
+        }
+        pick.sort_unstable();
+        chosen.push(pick);
+    }
+    chosen
+}
+
+/// `chosen` as the kernels take it: `keep` block numbers a row.
+fn flat_selections(ix: Indexer, chosen: &[Vec<usize>]) -> Vec<i32> {
+    chosen
+        .iter()
+        .flat_map(|pick| {
+            let mut row: Vec<i32> = pick.iter().map(|&b| b as i32).collect();
+            row.resize(ix.keep, 0);
+            row
+        })
+        .collect()
+}
+
+/// The masked read at the depth a prefill reaches, where a query tile's
+/// list is thousands of blocks and the warp-a-row walk's windows, shares
+/// and two stages are all in play: which keys a row reads, and with whose
+/// values.
+///
+/// With a query of zeros every key a row reads weighs the same, so the read
+/// is the mean of its keys' values, and a key missed, read twice or staged
+/// with another's value is a part in two thousand of one. With a query
+/// that leans on a few keys, against the fp32 sum: a key staged with
+/// another's key vector weighs wrongly, and each walk's rounding is in the
+/// one place it is largest.
+#[test]
+fn the_masked_read_at_depth_reads_each_rows_keys_once() {
+    use llmcuda_cuda::kernels::qwen4_attn::{MaskedAttention, Walk};
+    use llmcuda_kernels::f16::{round_through_f16, to_f16_bits};
+
+    let Some(ctx) = setup() else { return };
+    let stream = ctx.default_stream();
+    let (q_heads, kv_heads, head_dim) = (16usize, 2usize, 256usize);
+    let Some(masked) = MaskedAttention::new(&ctx, q_heads, kv_heads, head_dim).expect("compiles")
+    else {
+        panic!("the shipped geometry is one the masked kernel serves");
+    };
+    let ix = Indexer { keep: 512, ..IX };
+    let mut rng = Xorshift64Star::new(0x00DE_E9ED);
+    // Adjacent rows that choose alike, as a prompt's do; rows that share
+    // nothing, a list near its capacity; and a pass that crosses the budget,
+    // whose first rows read every block. Each ends in a ragged tile.
+    for (label, first, rows, kept) in [
+        ("rows that choose alike", 26_624usize, 300usize, 0.8f32),
+        ("rows that share nothing", 26_624, 100, 0.0),
+        ("across the budget", 2_040, 40, 0.8),
+    ] {
+        let n_keys = first + rows;
+        let words = MaskedAttention::mask_words(ix, n_keys);
+        assert!(MaskedAttention::rows(ix, words));
+        let chosen = selections(&mut rng, ix, first, rows, kept);
+        let cache = |rng: &mut Xorshift64Star| -> Vec<f32> {
+            rng.vec_f32(n_keys * kv_heads * head_dim, -1.0, 1.0)
+                .into_iter()
+                .map(round_through_f16)
+                .collect()
+        };
+        let (k, v) = (cache(&mut rng), cache(&mut rng));
+        let bits = |x: &[f32]| -> Vec<u16> { x.iter().map(|&f| to_f16_bits(f)).collect() };
+        let d_k = Cuda::upload(&stream, &bits(&k)).unwrap();
+        let d_v = Cuda::upload(&stream, &bits(&v)).unwrap();
+        let d_first = Cuda::upload(&stream, &[first as i32]).unwrap();
+        let d_blocks = Cuda::upload(&stream, &flat_selections(ix, &chosen)).unwrap();
+        let mut d_mask =
+            Cuda::alloc_zeros::<u32>(&stream, MaskedAttention::mask_len(ix, rows, words)).unwrap();
+        let len = rows * q_heads * head_dim;
+        // Rounded as the kernels round it on the way into the tensor
+        // cores, so that what is left is the walks' own.
+        let leaning: Vec<f32> = rng
+            .vec_f32(len, -12.0, 12.0)
+            .into_iter()
+            .map(round_through_f16)
+            .collect();
+        let want = masked_reference(ix, first, &chosen, &leaning, &k, &v, (q_heads, kv_heads));
+        let d_zero = Cuda::upload(&stream, &vec![0f32; len]).unwrap();
+        let d_leaning = Cuda::upload(&stream, &leaning).unwrap();
+
+        // The mean of each row's keys' values, a KV head's the same for
+        // each of its query heads.
+        let mut mean = vec![0f32; len];
+        for (r, pick) in chosen.iter().enumerate() {
             let p = first + r;
-            let keys: Vec<usize> = chosen[r]
+            let keys: Vec<usize> = pick
                 .iter()
                 .flat_map(|&b| b * ix.block..(b + 1) * ix.block)
                 .chain(ix.tail_start(p)..=p)
                 .collect();
             assert_eq!(keys.len(), ix.rows_read(p));
-            for h in 0..q_heads {
-                let kvh = h / (q_heads / kv_heads);
-                let qv = &q[(r * q_heads + h) * head_dim..][..head_dim];
-                let scores: Vec<f32> = keys
-                    .iter()
-                    .map(|&j| {
-                        let kv = &k[(j * kv_heads + kvh) * head_dim..][..head_dim];
-                        qv.iter().zip(kv).map(|(a, b)| a * b).sum::<f32>() * scale
-                    })
-                    .collect();
-                let top = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                let weights: Vec<f32> = scores.iter().map(|s| (s - top).exp()).collect();
-                let total: f32 = weights.iter().sum();
-                let out = &mut want[(r * q_heads + h) * head_dim..][..head_dim];
-                for (&j, w) in keys.iter().zip(&weights) {
+            for kvh in 0..kv_heads {
+                let mut sum = vec![0f64; head_dim];
+                for &j in &keys {
                     let vv = &v[(j * kv_heads + kvh) * head_dim..][..head_dim];
-                    for (o, x) in out.iter_mut().zip(vv) {
-                        *o += x * w / total;
+                    for (s, x) in sum.iter_mut().zip(vv) {
+                        *s += f64::from(*x);
+                    }
+                }
+                for h in (0..q_heads).filter(|h| h / (q_heads / kv_heads) == kvh) {
+                    let out = &mut mean[(r * q_heads + h) * head_dim..][..head_dim];
+                    for (o, s) in out.iter_mut().zip(&sum) {
+                        *o = (*s / keys.len() as f64) as f32;
                     }
                 }
             }
         }
-        // The query and the softmax weights are rounded to binary16 on the
-        // way into the tensor cores, as the dense kernel rounds them.
-        report(
-            &format!("masked read, {label}"),
-            &got,
-            &want,
-            &Tolerance {
+        // A key's share of a mean is 1/2051 of a value of up to 1: 4.9e-4
+        // where the value is large, against sums that agree to 3e-8.
+        let exact = Tolerance {
+            max_abs_error: 2e-6,
+            max_rel_error: f32::INFINITY,
+            min_cosine_similarity: 1.0 - 1e-6,
+            allow_non_finite: false,
+        };
+        let mut scanned = Vec::new();
+        for walk in [Walk::Scan, Walk::List, Walk::Rows] {
+            let build = if matches!(walk, Walk::Rows) {
+                Walk::Rows
+            } else {
+                Walk::List
+            };
+            masked
+                .build_mask(
+                    &stream,
+                    ix,
+                    &d_blocks,
+                    &mut d_mask,
+                    &d_first,
+                    rows,
+                    words,
+                    build,
+                )
+                .expect("mask");
+            let read = |d_q: &CudaSlice<f32>| {
+                let mut d_out = Cuda::alloc_zeros::<f32>(&stream, len).unwrap();
+                masked
+                    .forward(
+                        &stream, ix, d_q, &d_k, &d_v, &mut d_out, &d_mask, words, rows, n_keys,
+                        &d_first, walk,
+                    )
+                    .expect("masked read");
+                Cuda::download(&stream, &d_out).unwrap()
+            };
+            report(
+                &format!("{label}, {rows} rows at {first}, {walk:?}, every key alike"),
+                &read(&d_zero),
+                &mean,
+                &exact,
+            );
+            // A key holds up to a tenth of a row's weight here, and a
+            // probability is rounded to binary16 against the maximum of
+            // whichever group its key falls in: the small case's tolerance.
+            // A key weighed by another's vector is 1e-2 and more.
+            let leant = read(&d_leaning);
+            let rounded = Tolerance {
                 max_abs_error: 5e-4,
                 max_rel_error: f32::INFINITY,
                 min_cosine_similarity: 1.0 - 1e-5,
                 allow_non_finite: false,
-            },
-        );
+            };
+            report(
+                &format!("{label}, {rows} rows at {first}, {walk:?}, a query that leans"),
+                &leant,
+                &want,
+                &rounded,
+            );
+            if matches!(walk, Walk::Scan) {
+                scanned = leant;
+            } else {
+                let apart = leant
+                    .iter()
+                    .zip(&scanned)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                println!("  {walk:?} and the scan are at most {apart:e} apart");
+            }
+        }
+    }
+}
+
+/// What each walk of the masked read costs at depth, on selections a real
+/// prefill made: `LLMCUDA_QWEN4_SELECTIONS` names a file of `[rows][512]`
+/// little-endian block numbers, the pass's first position the number after
+/// `_p` in its name. Prints; asserts nothing.
+#[test]
+#[ignore = "diagnostic; needs a file of selections, prints, asserts nothing"]
+fn what_each_walk_of_the_masked_read_costs_at_depth() {
+    use llmcuda_cuda::kernels::qwen4_attn::{MaskedAttention, Walk};
+
+    let Ok(path) = std::env::var("LLMCUDA_QWEN4_SELECTIONS") else {
+        println!("SKIPPED: LLMCUDA_QWEN4_SELECTIONS is not set");
+        return;
+    };
+    let Some(ctx) = setup() else { return };
+    let stream = ctx.default_stream();
+    let (q_heads, kv_heads, head_dim) = (16usize, 2usize, 256usize);
+    let masked = MaskedAttention::new(&ctx, q_heads, kv_heads, head_dim)
+        .expect("compiles")
+        .expect("served");
+    let ix = Indexer { keep: 512, ..IX };
+    let bytes = std::fs::read(&path).expect("selections");
+    let flat: Vec<i32> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| i32::from_le_bytes(*b))
+        .collect();
+    let rows = flat.len() / ix.keep;
+    let first: usize = path
+        .rsplit("_p")
+        .next()
+        .and_then(|s| s.split('_').next())
+        .and_then(|s| s.parse().ok())
+        .expect("a first position in the file's name");
+    let n_keys = first + rows;
+    let words = MaskedAttention::mask_words(ix, n_keys);
+    let mut rng = Xorshift64Star::new(0x00C0_57ED);
+    let d_q = Cuda::upload(&stream, &rng.vec_f32(rows * q_heads * head_dim, -1.0, 1.0)).unwrap();
+    let cache = |rng: &mut Xorshift64Star| -> Vec<u16> {
+        rng.vec_f32(n_keys * kv_heads * head_dim, -1.0, 1.0)
+            .into_iter()
+            .map(llmcuda_kernels::f16::to_f16_bits)
+            .collect()
+    };
+    let d_k = Cuda::upload(&stream, &cache(&mut rng)).unwrap();
+    let d_v = Cuda::upload(&stream, &cache(&mut rng)).unwrap();
+    let d_first = Cuda::upload(&stream, &[first as i32]).unwrap();
+    let d_blocks = Cuda::upload(&stream, &flat).unwrap();
+    let mut d_mask =
+        Cuda::alloc_zeros::<u32>(&stream, MaskedAttention::mask_len(ix, rows, words)).unwrap();
+    let mut d_out = Cuda::alloc_zeros::<f32>(&stream, rows * q_heads * head_dim).unwrap();
+    println!("{rows} rows at {first}");
+    for round in 0..3 {
+        for walk in [Walk::Skip, Walk::List, Walk::Rows] {
+            let mut time = |build: bool, read: bool| {
+                stream.synchronize().unwrap();
+                let start = std::time::Instant::now();
+                for _ in 0..10 {
+                    if build {
+                        masked
+                            .build_mask(
+                                &stream,
+                                ix,
+                                &d_blocks,
+                                &mut d_mask,
+                                &d_first,
+                                rows,
+                                words,
+                                walk,
+                            )
+                            .expect("mask");
+                    }
+                    if read {
+                        masked
+                            .forward(
+                                &stream, ix, &d_q, &d_k, &d_v, &mut d_out, &d_mask, words, rows,
+                                n_keys, &d_first, walk,
+                            )
+                            .expect("read");
+                    }
+                }
+                stream.synchronize().unwrap();
+                start.elapsed().as_secs_f64() * 100.0
+            };
+            let build = time(true, false);
+            let read = time(false, true);
+            println!("round {round} {walk:?}: mask and list {build:.3} ms, read {read:.3} ms");
+        }
     }
 }
 

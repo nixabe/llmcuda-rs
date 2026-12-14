@@ -1099,10 +1099,13 @@ pub struct Qwen4Pass {
     masked: Option<MaskedAttention>,
     index_mask: CudaSlice<u32>,
     mask_words: usize,
-    /// Whether the masked read steps over the key tiles no row of a query
-    /// tile reads. On; `LLMCUDA_QWEN4_SKIP=0` scans them, for A/B. The two
-    /// are the same bits (`qwen4_cuda_kernels_differential.rs`).
-    skip_unread: bool,
+    /// How the masked read walks the keys before a query tile's open
+    /// block: the blocks some row of the tile reads, two a step.
+    /// `LLMCUDA_QWEN4_SKIP=1` steps a key tile at a time over the ones no
+    /// row reads, and `=0` scans every one, for A/B; those two are the
+    /// same bits, and the list the same sums in other groups
+    /// (`qwen4_cuda_kernels_differential.rs`).
+    mask_walk: qwen4_attn::Walk,
 
     engram_rows: CudaSlice<i32>,
     engram_emb: CudaSlice<f32>,
@@ -1330,7 +1333,15 @@ impl Qwen4Pass {
             },
             index_mask: Cuda::alloc_zeros::<u32>(stream, 1).map_err(err)?,
             mask_words: 0,
-            skip_unread: std::env::var("LLMCUDA_QWEN4_SKIP").as_deref() != Ok("0"),
+            mask_walk: match std::env::var("LLMCUDA_QWEN4_SKIP").as_deref() {
+                Ok("0") => qwen4_attn::Walk::Scan,
+                Ok("1") => qwen4_attn::Walk::Skip,
+                Ok("2") if MaskedAttention::lists(model.indexer) => qwen4_attn::Walk::List,
+                // Whether a warp can take a row depends on the sequence's
+                // length too: settled in `reserve`.
+                _ if MaskedAttention::lists(model.indexer) => qwen4_attn::Walk::Rows,
+                _ => qwen4_attn::Walk::Skip,
+            },
             engram_rows: Cuda::alloc_zeros::<i32>(stream, (tokens * heads).max(1)).map_err(err)?,
             engram_emb: zeros((tokens * emb).max(1))?,
             engram_key: zeros(engram_wide.max(1))?,
@@ -1486,9 +1497,16 @@ impl Qwen4Pass {
                 }
                 if self.masked.is_some() {
                     self.mask_words = MaskedAttention::mask_words(ix, max_seq);
+                    // A sequence whose block numbers pass sixteen bits
+                    // keeps the tile's list ascending.
+                    if self.mask_walk == qwen4_attn::Walk::Rows
+                        && !MaskedAttention::rows(ix, self.mask_words)
+                    {
+                        self.mask_walk = qwen4_attn::Walk::List;
+                    }
                     self.index_mask = Cuda::alloc_zeros::<u32>(
                         stream,
-                        MaskedAttention::mask_len(self.tokens, self.mask_words),
+                        MaskedAttention::mask_len(ix, self.tokens, self.mask_words),
                     )
                     .map_err(err)?;
                 }
@@ -1853,7 +1871,7 @@ impl Qwen4Pass {
                                 kernels,
                                 mask: &mut self.index_mask,
                                 words: self.mask_words,
-                                skip: self.skip_unread,
+                                walk: self.mask_walk,
                             }),
                             None => None,
                         },

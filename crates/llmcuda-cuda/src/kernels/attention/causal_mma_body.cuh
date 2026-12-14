@@ -139,8 +139,10 @@ __device__ __forceinline__ float mma_softmax_pair(
 // each query row may read (`qwen4exp`'s sparse attention; see
 // `kernels::qwen4_attn`). Undefined, every hunk it guards is absent.
 #ifdef ATTN_QMASK
-#define ATTN_QMASK_PARAMS , const unsigned* __restrict__ qmask, int mask_words, int mask_shift, int mask_skip
-#define ATTN_QMASK_ARGS , qmask, mask_words, mask_shift, mask_skip
+#define ATTN_QMASK_PARAMS , const unsigned* __restrict__ qmask, int mask_words, int mask_shift, int mask_skip, int list_stride
+#define ATTN_QMASK_ARGS , qmask, mask_words, mask_shift, mask_skip, list_stride
+// A key no row reads: past any cache.
+#define MMA_NO_KEY (1LL << 40)
 // The first key tile at or after `j` that some row of the query tile reads:
 // one whose blocks the tile's union bitmap `u` names, or the tile `tail`
 // begins, from which every key is in some row's open block. Past `tail`
@@ -162,6 +164,29 @@ __device__ __forceinline__ long long mma_next_live(
         j = ((mb | 31) + 1) << shift;
     }
     return tail;
+}
+// Step `i` of a query tile that walks its list (`mask_skip` 2): the first
+// keys of the two blocks it reads. A tile's list is the blocks before
+// `tail` that some row of it reads, ascending, behind their count; the
+// steps take them two at a time, and after them the key tiles from `tail`
+// on, as the scan takes those. Half a key tile is a block.
+//
+// A scan steps over a key tile no row reads, but reads one whole for a
+// single block of it. Two blocks a step whichever tiles they lie in is as
+// many steps as the tile has blocks to read, halved.
+__device__ __forceinline__ void mma_list_step(
+    long long i, const int* __restrict__ list, long long tail, int shift,
+    long long* a, long long* b
+) {
+    long long n = list[0];
+    long long steps = (n + 1) >> 1;
+    if (i < steps) {
+        *a = (long long)list[1 + 2 * i] << shift;
+        *b = 2 * i + 1 < n ? (long long)list[2 + 2 * i] << shift : MMA_NO_KEY;
+    } else {
+        *a = tail + (i - steps) * MMA_KT;
+        *b = *a + (MMA_KT >> 1);
+    }
 }
 #else
 #define ATTN_QMASK_PARAMS
@@ -319,27 +344,43 @@ __device__ void attn_flash_causal_mma_body(
     // multiple of 32, so all 32 lanes would hit one bank.
 #ifdef ATTN_QMASK
     // A key octet starts on a multiple of 8, so the blocks it covers start at
-    // an even bit and sit in one word, whatever the block size.
-#define MMA_PREFETCH_MASK(jj)                                                  \
+    // an even bit and sit in one word, whatever the block size. A step of a
+    // listed tile reads two blocks from anywhere: a bit each, the first
+    // block's and then the second's, which is where a scanned octet's two
+    // blocks of four have theirs.
+#define MMA_PREFETCH_MASK                                                      \
         if (tid < MMA_QT) {                                                    \
             long long mr = qi0 + tid;                                          \
-            long long mb = (jj) >> mask_shift;                                 \
-            mreg = mr < (long long)n_query                                     \
-                ? qmask[mr * (long long)mask_words + (mb >> 5)] >> (mb & 31)   \
-                : 0u;                                                          \
+            const unsigned* mrow = qmask + mr * (long long)mask_words;         \
+            long long mb = pf_a >> mask_shift;                                 \
+            long long mc = pf_b >> mask_shift;                                 \
+            if (mr >= (long long)n_query) mreg = 0u;                           \
+            else if (mask_skip != 2) mreg = mrow[mb >> 5] >> (mb & 31);        \
+            else mreg = ((mrow[mb >> 5] >> (mb & 31)) & 1u)                    \
+                | (pf_b < n_visible                                            \
+                    ? ((mrow[mc >> 5] >> (mc & 31)) & 1u) << 1 : 0u);          \
         }
+    // The first keys of a step's two halves: an octet's are four apart.
+#define MMA_KEY_ROW(r) \
+    ((((r) < (MMA_KT >> 1)) ? pf_a : pf_b) + ((r) & ((MMA_KT >> 1) - 1)))
+#define MMA_KEY_PAIR(p) \
+    ((((p) < (MMA_KT >> 2)) ? pf_a : pf_b) + 2 * ((p) & ((MMA_KT >> 2) - 1)))
 #else
-#define MMA_PREFETCH_MASK(jj)
+#define MMA_PREFETCH_MASK
+#define MMA_KEY_ROW(r) (pf_a + (r))
+#define MMA_KEY_PAIR(p) (pf_a + 2 * (p))
 #endif
-#define MMA_PREFETCH(jj)                                                       \
+#define MMA_PREFETCH(jj_a, jj_b)                                               \
     do {                                                                       \
+        long long pf_a = (jj_a), pf_b = (jj_b);                                \
+        (void)pf_b;                                                            \
         _Pragma("unroll")                                                      \
         for (int i = 0; i < KREGN; ++i) {                                      \
             int t = tid + i * nthr;                                            \
             kreg[i] = make_uint4(0u, 0u, 0u, 0u);                              \
             if (t < MMA_KT * kw4) {                                            \
                 int r = t / kw4;                                               \
-                long long key = (jj) + r;                                      \
+                long long key = MMA_KEY_ROW(r);                                \
                 if (key < n_visible) {                                         \
                     const uint4* kp = (const uint4*)(                          \
                         k + (key * (long long)kv_heads + kvh)                  \
@@ -357,7 +398,7 @@ __device__ void attn_flash_causal_mma_body(
                 bool ok = col && vactive && kk0 < (MMA_KT >> 1);               \
                 _Pragma("unroll")                                              \
                 for (int u = 0; u < MMA_VB; ++u) {                             \
-                    long long k0 = (jj) + 2 * (kk0 + u);                       \
+                    long long k0 = MMA_KEY_PAIR(kk0 + u);                      \
                     vlo[c][i][u] = (ok && k0 < n_visible)                      \
                         ? vd[k0 * vrow + c * nthr] : (unsigned short)0;        \
                     vhi[c][i][u] = (ok && k0 + 1 < n_visible)                  \
@@ -365,7 +406,7 @@ __device__ void attn_flash_causal_mma_body(
                 }                                                              \
             }                                                                  \
         }                                                                      \
-        MMA_PREFETCH_MASK(jj)                                                  \
+        MMA_PREFETCH_MASK                                                      \
     } while (0)
 
 #ifdef ATTN_QMASK
@@ -375,13 +416,25 @@ __device__ void attn_flash_causal_mma_body(
     long long tail_tile =
         (((((long long)(*key_offset) + qi0 + 1) >> mask_shift) << mask_shift) / MMA_KT) * MMA_KT;
 #define MMA_NEXT(jv) (mask_skip ? mma_next_live((jv), tail_tile, qunion, mask_shift) : (jv))
-    long long j0 = MMA_NEXT(0LL);
-    MMA_PREFETCH(j0);
+    // A listed tile counts its steps; a scanned one finds its next octet.
+    // The lists follow the unions, `list_stride` words a tile.
+    const int* list = (const int*)(qmask
+        + ((long long)n_query + gridDim.x) * (long long)mask_words
+        + (long long)blockIdx.x * (long long)list_stride);
+    long long step = 0;
+    long long j0, j0b;
+    if (mask_skip == 2) {
+        mma_list_step(0, list, tail_tile, mask_shift, &j0, &j0b);
+    } else {
+        j0 = MMA_NEXT(0LL);
+        j0b = j0 + (MMA_KT >> 1);
+    }
+    MMA_PREFETCH(j0, j0b);
 
     while (j0 < n_visible) {
-        long long jnext;
+        long long jnext, jnextb;
 #else
-    MMA_PREFETCH(0);
+    MMA_PREFETCH(0, 0);
 
     for (long long j0 = 0; j0 < n_visible; j0 += MMA_KT) {
 #endif
@@ -424,13 +477,18 @@ __device__ void attn_flash_causal_mma_body(
         // `kreg`/`vlo`/`vhi`, so they stay in flight through `Q K^T`, the
         // softmax and `P V`.
 #ifdef ATTN_QMASK
-        jnext = MMA_NEXT(j0 + MMA_KT);
+        if (mask_skip == 2) {
+            mma_list_step(++step, list, tail_tile, mask_shift, &jnext, &jnextb);
+        } else {
+            jnext = MMA_NEXT(j0 + MMA_KT);
+            jnextb = jnext + (MMA_KT >> 1);
+        }
         if (jnext < n_visible) {
-            MMA_PREFETCH(jnext);
+            MMA_PREFETCH(jnext, jnextb);
         }
 #else
         if (j0 + MMA_KT < n_visible) {
-            MMA_PREFETCH(j0 + MMA_KT);
+            MMA_PREFETCH(j0 + MMA_KT, 0);
         }
 #endif
 
@@ -450,7 +508,11 @@ __device__ void attn_flash_causal_mma_body(
         // the multiply can fuse with exp2's subtraction into an FMA.
         s0 = __fmul_rn(s0, scale2); s1 = __fmul_rn(s1, scale2);
         s2 = __fmul_rn(s2, scale2); s3 = __fmul_rn(s3, scale2);
+#ifdef ATTN_QMASK
+        long long key = ((tg < (MMA_KT >> 2)) ? j0 : j0b) + 2 * (tg & ((MMA_KT >> 2) - 1));
+#else
         long long key = j0 + 2 * tg;
+#endif
         long long limit = (long long)(*key_offset) + qi0 + g;
 #ifdef ATTN_QMASK
         // A row reads the blocks its bitmap names and, whole, the open block
@@ -501,6 +563,7 @@ __device__ void attn_flash_causal_mma_body(
         }
 #ifdef ATTN_QMASK
         j0 = jnext;
+        j0b = jnextb;
 #endif
     }
 

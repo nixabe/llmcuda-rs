@@ -955,17 +955,24 @@ impl Qwen4Runtime {
         for link in 0..chain {
             let fed = window[link] as u32;
             step.draft(stream, model, &mut seq.state, fed, link)?;
-            Cuda::copy_to_host(stream, step.logits(), 0, host_logits)?;
-            let draft = crate::runtime::argmax(host_logits);
-            // A link the block is unsure of ends the chain: what follows it
-            // would be drafted from a guess.
-            if p_min > 0.0 {
-                let top = host_logits[draft as usize];
-                let mass: f32 = host_logits.iter().map(|&l| (l - top).exp()).sum();
-                if mass.recip() < p_min {
-                    break;
+            // The block's most likely token. Where no probability is asked
+            // of it the device chooses, and the row stays there.
+            let draft = if Qwen4Pass::CHOOSES_GREEDY && p_min <= 0.0 {
+                step.greedy(stream)?
+            } else {
+                Cuda::copy_to_host(stream, step.logits(), 0, host_logits)?;
+                let draft = crate::runtime::argmax(host_logits);
+                // A link the block is unsure of ends the chain: what
+                // follows it would be drafted from a guess.
+                if p_min > 0.0 {
+                    let top = host_logits[draft as usize];
+                    let mass: f32 = host_logits.iter().map(|&l| (l - top).exp()).sum();
+                    if mass.recip() < p_min {
+                        break;
+                    }
                 }
-            }
+                draft
+            };
             window.push(draft);
         }
         if !drafting {
@@ -989,6 +996,14 @@ impl Qwen4Runtime {
         let ran = pass.run_rows(stream, model, &mut seq.state, pass_tokens);
         model.want_features(false);
         ran?;
+        // A greedy sequence's choices are made on the device, every row's
+        // in one launch, as a batched step's are; a sampled or constrained
+        // one has each row copied to the host.
+        let mut greedy: SmallVec<[i32; 32]> = SmallVec::new();
+        if seq.greedy() {
+            greedy.resize(window.len(), 0);
+            pass.greedy_batch(stream, &mut greedy)?;
+        }
         let rows = pass
             .row_logits()
             .ok_or_else(|| RuntimeError::Qwen4("the window left no logits".into()))?;
@@ -997,8 +1012,12 @@ impl Qwen4Runtime {
         // draft the next row was fed.
         let mut kept = 0usize;
         for row in 0..window.len() {
-            Cuda::copy_to_host(stream, rows, row * vocab, host_logits)?;
-            let chosen = seq.choose(host_logits, scratch);
+            let chosen = if seq.greedy() {
+                greedy[row]
+            } else {
+                Cuda::copy_to_host(stream, rows, row * vocab, host_logits)?;
+                seq.choose(host_logits, scratch)
+            };
             kept = row + 1;
             Self::emit(eos, id, chosen, seq, generated, stopped);
             if seq.emitted >= seq.max_output || window.get(row + 1) != Some(&chosen) {

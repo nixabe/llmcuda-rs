@@ -1244,12 +1244,22 @@ over that, so a step's attention does not grow with the context.
   is undone from a device copy of the carried state and its kept rows run
   again ([CLI.md](CLI.md#qwen4exp-1)). The residual the block reads next
   and its open indexer block are part of a checkpoint. On CUDA the block's
-  layer runs through the trunk's own attention and feed-forward code, its
-  input projection through the GEMV a row at a time (a catch-up of a
-  2,048-row prefill pass is 8,192 of them), and a window's head over every
-  row is the batched step's, made at load for each pass a window can take.
-  A drafting sequence steps alone, so with `draft-mtp` the CUDA build
-  decodes no sequences together. The input kernel is held to
+  layer runs through the trunk's own attention and feed-forward code, and
+  a window's head over every row is the batched step's, made at load for
+  each pass a window can take. The file stores the block's attention and
+  input projections as Q5_K where the trunk's are Q8_0, a format the
+  attention's kernels read only a row at a time and its tensor-core path
+  not at all; the CUDA build re-encodes them as Q8_0 at load — each weight
+  moves by at most 1/254 of its block of 32's largest, in the drafter
+  only, where a token the trunk does not choose is never emitted — and so
+  runs the block as it runs a trunk layer at every width
+  (`LLMCUDA_QWEN4_MTP_EXACT=1` keeps the file's formats and the generic
+  kernels). Catch-up is the block's keys alone: a committed position's
+  row is projected to its key, value and indexer key and appended, and
+  the query, the read and the feed-forward, whose output nothing reads,
+  are not run (`LLMCUDA_QWEN4_MTP_FULL_CATCHUP=1` runs them). A drafting
+  sequence steps alone, so with `draft-mtp` the CUDA build decodes no
+  sequences together. The input kernel is held to
   `llmcuda_kernels::qwen4::mtp_input` by `gq_differential` on HIP and
   `qwen4_cuda_kernels_differential.rs` on CUDA; the CPU reference has no MTP
   block, so the block as a whole has no differential, only the check that

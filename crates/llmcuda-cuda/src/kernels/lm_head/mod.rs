@@ -748,12 +748,17 @@ impl LmHeadKernels {
                 max_tokens: g.max_tokens,
             });
         }
-        check_len(
-            "hidden states",
-            g.max_tokens * g.hidden,
-            hidden_states.len(),
-        )?;
-        check_len("logits", g.max_tokens * g.vocab, logits.len())?;
+        // Either buffer may hold just the `tokens` rows of a piece narrower
+        // than the pass these kernels were built for; no launch below reads
+        // or writes past row `tokens - 1`.
+        for (what, row, len) in [
+            ("hidden states", g.hidden, hidden_states.len()),
+            ("logits", g.vocab, logits.len()),
+        ] {
+            if len != g.max_tokens * row && len != tokens * row {
+                check_len(what, g.max_tokens * row, len)?;
+            }
+        }
 
         let hidden_dim = g.hidden as i32;
         let vocab = g.vocab as i32;

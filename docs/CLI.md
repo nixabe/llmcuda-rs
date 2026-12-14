@@ -472,8 +472,29 @@ chat reply, where the trunk keeps seven drafts in ten — a two-row window
 costs that card a third more than a step, and a draft not kept costs a
 step again. The numbers, for one to three drafts and for the block as
 Unsloth re-released it on 2026-12-07, are in
-[TOOLCHAIN.md](TOOLCHAIN.md#qwen4exp-on-this-card). **Not run** on the
-CUDA build.
+[TOOLCHAIN.md](TOOLCHAIN.md#qwen4exp-on-this-card).
+
+On the CUDA build, one Quadro RTX 8000 and `UD-Q4_K_M`, **draft one
+token** (`--spec-draft-n-max 1`): the default of three is slower than not
+drafting. Four greedy requests of 256 tokens through the server, three
+essays and a Python function, each generating the text it generates
+without drafting:
+
+| | Essay | Essay | Essay | Code |
+| --- | --- | --- | --- | --- |
+| Not drafting, tok/s | 102.7 | 97.7 | 97.7 | 97.2 |
+| One draft, tok/s | 115.9 | 95.4 | 113.9 | 118.6 |
+| One draft, drafts kept | 82% | 71% | 86% | 90% |
+| Three drafts, tok/s | 74.7 | 59.0 | 68.9 | 69.7 |
+| Three drafts, drafts kept | 50% | 38% | 50% | 55% |
+
+One session each, so differences of a few percent are not resolved. The
+block's first draft is kept seven to nine times in ten and its second and
+third much less often, and a window not kept whole costs its kept rows
+again: by the windows counted and the rates above, a two-row window is
+about 14 ms against a step's 10, and a draft not kept about 11 more. A drafting sequence steps alone, so this is for
+one request at a time — three requests decoding together without drafting
+are faster than three drafting in turn.
 
 ### `spec-dflash`
 

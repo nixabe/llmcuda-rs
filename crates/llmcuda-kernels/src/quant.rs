@@ -1636,6 +1636,37 @@ pub fn dequantize_tensor(
     }
 }
 
+/// A tensor of any format [`dequantize_tensor`] reads, encoded again as
+/// Q8_0 in the file's layout: 34 bytes a block of 32 values.
+///
+/// This is a requantization, and so a change to the weights: each value
+/// moves by at most half a Q8_0 step, which is `1 / 254` of its block's
+/// largest magnitude. For a 5-bit K-quant, whose sub-block of 32 has 32
+/// levels across its range, that is about a sixteenth of one of its own
+/// steps. It is for a tensor whose exact values the caller has decided it
+/// can give up to reach the kernels that read Q8_0 — not for one a reference
+/// is compared against.
+pub fn requantize_q8_0(
+    ty: llmcuda_gguf::GgmlType,
+    bytes: &[u8],
+) -> Result<Vec<u8>, BlockSizeError> {
+    let values = dequantize_tensor(ty, bytes)?;
+    if !values.len().is_multiple_of(QK8_0) {
+        return Err(BlockSizeError {
+            format: "q8_0 requantization",
+            expected: QK8_0,
+            found: values.len() % QK8_0,
+        });
+    }
+    let mut out = Vec::with_capacity(values.len() / QK8_0 * BLOCK_Q8_0_BYTES);
+    for block in values.as_chunks::<QK8_0>().0 {
+        let q = quantize_q8_0(block);
+        out.extend_from_slice(&q.d.to_le_bytes());
+        out.extend(q.qs.iter().map(|&v| v as u8));
+    }
+    Ok(out)
+}
+
 /// The sixteen values a 4-bit IQ4 index selects, shared by IQ4_NL and
 /// IQ4_XS: a fixed non-linear grid, denser near zero.
 ///
@@ -1813,6 +1844,35 @@ mod low_bit_tests {
 #[cfg(test)]
 mod row_tests {
     use super::*;
+
+    /// A Q5_K tensor encoded again as Q8_0 moves no value by more than half
+    /// a Q8_0 step of its block, and a Q8_0 one comes back as it was.
+    #[test]
+    fn requantizing_to_q8_0_keeps_values_within_half_a_step() {
+        use llmcuda_gguf::GgmlType;
+        let x: [f32; QK_K] = std::array::from_fn(|i| ((i * 37 % 101) as f32 - 50.0) * 0.013);
+        let q5 = quantize_q5_k(&x).to_bytes();
+        let want = dequantize_row_q5_k(&q5).unwrap();
+        let q8 = requantize_q8_0(GgmlType::Q5K, &q5).unwrap();
+        assert_eq!(q8.len(), QK_K / QK8_0 * BLOCK_Q8_0_BYTES);
+        let got = dequantize_row_q8_0(&q8).unwrap();
+        for (block, (got, want)) in got
+            .as_chunks::<QK8_0>()
+            .0
+            .iter()
+            .zip(want.as_chunks::<QK8_0>().0)
+            .enumerate()
+        {
+            let amax = want.iter().fold(0.0f32, |a, v| a.max(v.abs()));
+            // Half a step, and the step's own rounding to fp16.
+            let bound = amax / 254.0 * 1.01;
+            for (g, w) in got.iter().zip(want) {
+                assert!((g - w).abs() <= bound, "block {block}: {g} against {w}");
+            }
+        }
+        assert_eq!(requantize_q8_0(GgmlType::Q8_0, &q8).unwrap(), q8);
+        assert!(requantize_q8_0(GgmlType::F32, &[0u8; 4 * 31]).is_err());
+    }
 
     #[test]
     fn nvfp4_decodes_scales_and_nibble_order() {

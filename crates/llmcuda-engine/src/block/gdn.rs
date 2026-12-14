@@ -2414,6 +2414,12 @@ impl GdnBlock {
         Ok(())
     }
 
+    /// Whether the prefill-width projections run on the fp16 tensor cores
+    /// ([`Self::enable_half_gemm`]).
+    pub fn half_gemm_enabled(&self) -> bool {
+        self.half.is_some()
+    }
+
     /// Grow the fp16 path's buffers for a projection that is not one of the
     /// block's own ([`Self::project_repacked`]): `n_rows x k` over up to
     /// `max_tokens` tokens. Nothing to do on the integer path.
@@ -2647,6 +2653,27 @@ impl GdnBlock {
             }
         }
         Ok(())
+    }
+
+    /// One projection of `x` (`[tokens][k_dim]`) over a repacked Q8_0
+    /// matrix in fp32, whatever the row count: the split GEMV and its token
+    /// tile, which [`Self::project_repacked`] takes below the tensor-core
+    /// width. For rows that are not a pass's positions — the MTP block's
+    /// input is a row a stream — and so are not what that width is about.
+    /// `k_dim` must be a multiple of 512 and `n_rows` of 4.
+    #[allow(clippy::too_many_arguments)]
+    pub fn project_split(
+        &self,
+        stream: &Arc<CudaStream>,
+        wq: &CudaSlice<i8>,
+        ws: &CudaSlice<u16>,
+        x: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        k_dim: usize,
+        n_rows: usize,
+        tokens: usize,
+    ) -> Result<(), GdnBlockError> {
+        self.launch_split_proj(stream, wq, ws, x, None, out, k_dim, n_rows, tokens)
     }
 
     /// Whether a batch of `tokens` should take the integer tensor-core path.

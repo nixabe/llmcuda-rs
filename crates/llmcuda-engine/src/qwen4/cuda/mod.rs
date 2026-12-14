@@ -50,6 +50,7 @@ mod mtp;
 
 pub use dflash2::{Dflash2, Dflash2Context};
 
+use std::borrow::Cow;
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
 
@@ -453,10 +454,14 @@ impl Qwen4Model {
         };
         let wide = streams.wide();
 
+        // The MTP block drafts and nothing else, so its projections give up
+        // the file's K-quant values for the Q8_0 kernels the trunk runs.
+        let mtp_q8_0 = with_mtp && !mtp_as_stored();
         let loader = Loader {
             stream,
             file,
             directory: &directory,
+            as_q8_0: mtp_q8_0.then_some(config.num_layers),
         };
 
         // --- the globals --------------------------------------------------
@@ -493,7 +498,7 @@ impl Qwen4Model {
             let (up, up_split) = up_of(Role::HcHeadUp, None)?;
             MixerWeights {
                 norm: loader.floats(Role::HcHeadNorm, None)?,
-                down: Matrix::load(&repacker, stream, bytes, ty, streams.rank * wide)?,
+                down: Matrix::load(&repacker, stream, &bytes, ty, streams.rank * wide)?,
                 inject: None,
                 up,
                 up_split,
@@ -590,8 +595,13 @@ impl Qwen4Model {
                         q_norm: loader.floats(Role::IndexerQNorm, l)?,
                         k_norm: loader.floats(Role::IndexerKNorm, l)?,
                     });
+                    let build = if mtp_q8_0 && layer == config.num_layers {
+                        GatedAttentionBlock::new_as_q8_0
+                    } else {
+                        GatedAttentionBlock::new
+                    };
                     attention.push(
-                        GatedAttentionBlock::new(
+                        build(
                             Arc::clone(&attn_kernels),
                             stream,
                             &arena,
@@ -626,6 +636,7 @@ impl Qwen4Model {
                     dilation: e.ngram as usize,
                 };
                 let (table_bytes, table_ty) = loader.raw(Role::EngramTable, None)?;
+                let table_bytes: &[u8] = &table_bytes;
                 if table_ty != GgmlType::Iq4Nl
                     || table_bytes.len() as u64 != e.table_rows * shape.row_bytes() as u64
                 {
@@ -654,7 +665,7 @@ impl Qwen4Model {
                 // The kernel is stored `[kernel, wide]` in whatever float
                 // type the converter kept; the convolution reads fp32.
                 let (conv_bytes, conv_ty) = loader.raw(Role::EngramConv1d, l)?;
-                let conv = quant::dequantize_tensor(conv_ty, conv_bytes).map_err(err)?;
+                let conv = quant::dequantize_tensor(conv_ty, &conv_bytes).map_err(err)?;
                 if conv.len() != wide * shape.kernel {
                     return Err(err("the n-gram convolution kernel has the wrong shape"));
                 }
@@ -676,16 +687,19 @@ impl Qwen4Model {
             let l = Some(config.num_layers);
             let (bytes, ty) = loader.raw(Role::MtpHcHeadDown, l)?;
             let (up, up_split) = up_of(Role::MtpHcHeadUp, l)?;
-            let eh_proj = loader.proj(Role::MtpEhProj, l)?;
-            // The projection reads it through the GEMV's view.
-            eh_proj.view()?;
+            let (eh_bytes, eh_ty) = loader.raw(Role::MtpEhProj, l)?;
+            let eh_proj = Matrix::load(&repacker, stream, &eh_bytes, eh_ty, hidden * 2 * hidden)?;
+            if let Matrix::Stored(stored) = &eh_proj {
+                // The projection reads it through the GEMV's view.
+                stored.view()?;
+            }
             Some(mtp::MtpWeights {
                 eh_proj,
                 enorm: loader.floats(Role::MtpENorm, l)?,
                 hnorm: loader.floats(Role::MtpHNorm, l)?,
                 head: MixerWeights {
                     norm: loader.floats(Role::MtpHcHeadNorm, l)?,
-                    down: Matrix::load(&repacker, stream, bytes, ty, streams.rank * wide)?,
+                    down: Matrix::load(&repacker, stream, &bytes, ty, streams.rank * wide)?,
                     inject: None,
                     up,
                     up_split,
@@ -762,26 +776,49 @@ struct Loader<'a> {
     stream: &'a Arc<CudaStream>,
     file: &'a GgufFile,
     directory: &'a Directory<'a>,
+    /// The layer whose quantized projections are encoded again as Q8_0 as
+    /// they are read: the MTP block's, unless it is kept as stored
+    /// ([`mtp_as_stored`]).
+    as_q8_0: Option<u32>,
+}
+
+/// `LLMCUDA_QWEN4_MTP_EXACT=1`: read the MTP block's projections in the
+/// formats the file stores them in, for A/B against the Q8_0 encoding.
+fn mtp_as_stored() -> bool {
+    std::env::var("LLMCUDA_QWEN4_MTP_EXACT").as_deref() == Ok("1")
 }
 
 impl<'a> Loader<'a> {
-    fn raw(&self, role: Role, layer: Option<u32>) -> Result<(&'a [u8], GgmlType), Qwen4Error> {
+    /// A tensor's bytes and format: the file's, or for a quantized
+    /// projection of the layer in `as_q8_0`, Q8_0
+    /// (`quant::requantize_q8_0`).
+    fn raw(&self, role: Role, layer: Option<u32>) -> Result<(Cow<'a, [u8]>, GgmlType), Qwen4Error> {
         let missing = || err(format!("missing tensor {role} (layer {layer:?})"));
         let entry = self.directory.find(role, layer).ok_or_else(missing)?;
         let bytes = self
             .file
             .tensor_bytes(&entry.spec.name)
             .ok_or_else(missing)?;
-        Ok((bytes, entry.info.ggml_type))
+        let ty = entry.info.ggml_type;
+        let dense = matches!(
+            ty,
+            GgmlType::Q8_0 | GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16
+        );
+        if layer.is_some() && layer == self.as_q8_0 && !dense {
+            let q8 = quant::requantize_q8_0(ty, bytes)
+                .map_err(|e| err(format!("{role} (layer {layer:?}) as Q8_0: {e}")))?;
+            return Ok((Cow::Owned(q8), GgmlType::Q8_0));
+        }
+        Ok((Cow::Borrowed(bytes), ty))
     }
 
     fn proj(&self, role: Role, layer: Option<u32>) -> Result<Proj, Qwen4Error> {
         let (bytes, ty) = self.raw(role, layer)?;
         Ok(Proj {
-            bytes: Cuda::upload(self.stream, bytes).map_err(err)?,
+            bytes: Cuda::upload(self.stream, &bytes[..]).map_err(err)?,
             ty,
             half_exponent: if ty == GgmlType::Bf16 {
-                bf16_half_exponent(bytes)
+                bf16_half_exponent(&bytes)
             } else {
                 0
             },
@@ -1079,6 +1116,11 @@ impl Qwen4Pass {
             gdn.enable_half_gemm(ctx).map_err(err)?;
             for (rows, k) in [(g.rank, wide), (g.streams, wide), (wide, g.rank)] {
                 gdn.reserve_half(stream, tokens, rows, k).map_err(err)?;
+            }
+            // The MTP block's input projection: a row a position and stream.
+            if model.has_mtp() {
+                gdn.reserve_half(stream, tokens * g.streams, n, 2 * n)
+                    .map_err(err)?;
             }
         }
         let attn_kernels = Arc::new(AttentionKernelSet::new(ctx, config, tokens).map_err(err)?);
@@ -1713,7 +1755,7 @@ impl Qwen4Pass {
         on: Waypoint<'_>,
         defer: bool,
     ) -> Result<(), Qwen4Error> {
-        let sparse = self.index(stream, model, state, slot, l, on)?;
+        let sparse = self.index(stream, model, state, slot, l, on, true)?;
         if sparse {
             self.attention[slot]
                 .forward_sparse(
@@ -1767,6 +1809,37 @@ impl Qwen4Pass {
         let out = self.attn_scratch.projected();
         on("attn_output", l, out);
         self.combine(stream, model.streams, BlockOut::Attention, defer)
+    }
+
+    /// What [`Self::attention_layer`] leaves in the sequence's caches, and
+    /// nothing else: the rows' indexer keys folded into the layer's block
+    /// keys, and their keys and values appended to the cache in `slot`. No
+    /// block is selected, nothing is read back and the residual is not
+    /// written.
+    fn attention_keys(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &Qwen4Model,
+        state: &mut Qwen4State,
+        slot: usize,
+        l: usize,
+        mixed: &CudaSlice<f32>,
+    ) -> Result<(), Qwen4Error> {
+        self.index(stream, model, state, slot, l, &mut |_, _, _| {}, false)?;
+        self.attention[slot]
+            .write_cache(
+                stream,
+                &mut self.attn_scratch,
+                mixed,
+                &mut state.kv[slot],
+                state.position,
+                &state.slot_view,
+                match &state.images {
+                    Some(images) => RopeSource::PerToken(&images.d_rows),
+                    None => RopeSource::Scalar(&state.rope_view),
+                },
+            )
+            .map_err(err)
     }
 
     /// Layer `l`'s feed-forward: its mixer, its routed experts, and the
@@ -2190,6 +2263,7 @@ impl Qwen4Pass {
     /// pass's positions into the sequence's block keys, and when any query
     /// of the pass sees more blocks than it keeps, choose each query's
     /// blocks into `self.index_blocks`. Whether it chose.
+    #[allow(clippy::too_many_arguments)]
     fn index(
         &mut self,
         stream: &Arc<CudaStream>,
@@ -2198,6 +2272,7 @@ impl Qwen4Pass {
         slot: usize,
         layer: usize,
         on: Waypoint<'_>,
+        select: bool,
     ) -> Result<bool, Qwen4Error> {
         let (t, ix, n) = (self.rows, model.indexer, model.streams.hidden);
         let w = &model.indexers[slot];
@@ -2272,7 +2347,7 @@ impl Qwen4Pass {
                 )
                 .map_err(err)?;
         }
-        if ix.is_dense(state.position + t - 1) {
+        if !select || ix.is_dense(state.position + t - 1) {
             return Ok(false);
         }
         if state.max_seq > self.max_positions {

@@ -43,18 +43,26 @@ use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::lm_head::HeadTensor;
 
-use super::{MixerWeights, NO_LAYER, Proj, Qwen4Error, Qwen4Model, Qwen4Pass, Qwen4State, err};
+use super::{Matrix, MixerWeights, NO_LAYER, Qwen4Error, Qwen4Model, Qwen4Pass, Qwen4State, err};
 
 /// What the block reads besides a layer's weights, which are held with the
 /// trunk's at index `num_layers`.
 pub(super) struct MtpWeights {
-    /// `[hidden][2 * hidden]`.
-    pub(super) eh_proj: Proj,
+    /// `[hidden][2 * hidden]`: repacked when it is Q8_0 — as it is unless
+    /// the block is kept as the file stores it — and otherwise as stored.
+    pub(super) eh_proj: Matrix,
     pub(super) enorm: CudaSlice<f32>,
     /// `[streams][hidden]`.
     pub(super) hnorm: CudaSlice<f32>,
     /// The block's own final mixer.
     pub(super) head: MixerWeights,
+}
+
+/// `LLMCUDA_QWEN4_MTP_FULL_CATCHUP=1`: run the whole block over the rows
+/// the trunk keeps, as a draft link runs it, for A/B against writing their
+/// cache rows alone. The drafts are the same either way.
+fn mtp_full_catch_up() -> bool {
+    std::env::var("LLMCUDA_QWEN4_MTP_FULL_CATCHUP").as_deref() == Ok("1")
 }
 
 /// Where a row's `h` is read from.
@@ -111,18 +119,50 @@ impl Qwen4Pass {
             )
             .map_err(err)?;
         // A (position, stream) row a projection row: the output is the
-        // residual's layout, `[t][streams][hidden]`.
-        self.gdn
-            .project(
-                stream,
-                w.eh_proj.view()?,
-                &self.mtp_cols,
-                &mut self.residual,
-                2 * n,
-                n,
-                t * g.streams,
-            )
-            .map_err(err)?;
+        // residual's layout, `[t][streams][hidden]`. A wide pass takes the
+        // fp16 tensor cores for it as it does for its mixers; a narrow one
+        // stays in fp32 however many rows its streams make of it, and so
+        // does a wide one on the integer path, whose activation scratch is
+        // a row a position.
+        let rows = t * g.streams;
+        match &w.eh_proj {
+            Matrix::Split(m) if self.gdn.takes_tensor_cores(t) && self.gdn.half_gemm_enabled() => {
+                self.gdn
+                    .project_repacked(
+                        stream,
+                        &self.mtp_cols,
+                        2 * n,
+                        rows,
+                        &mut [(&m.q, &m.s, &mut self.residual, n)],
+                    )
+                    .map_err(err)?
+            }
+            Matrix::Split(m) => self
+                .gdn
+                .project_split(
+                    stream,
+                    &m.q,
+                    &m.s,
+                    &self.mtp_cols,
+                    &mut self.residual,
+                    2 * n,
+                    n,
+                    rows,
+                )
+                .map_err(err)?,
+            Matrix::Stored(stored) => self
+                .gdn
+                .project(
+                    stream,
+                    stored.view()?,
+                    &self.mtp_cols,
+                    &mut self.residual,
+                    2 * n,
+                    n,
+                    rows,
+                )
+                .map_err(err)?,
+        }
 
         // The block's weights follow the trunk's layers', its caches the
         // trunk's attention layers'.
@@ -140,6 +180,12 @@ impl Qwen4Pass {
             &mut |_, _, _| {},
             true,
         )?;
+        // Catch-up's rows are read by nothing: what a later chain reads of
+        // them is their cache rows and block keys, so those are all that
+        // is made — no query, no read of the cache, no feed-forward.
+        if matches!(source, Source::Rows) && !mtp_full_catch_up() {
+            return self.attention_keys(stream, model, state, slot, l, &mixed);
+        }
         self.attention_layer(
             stream,
             model,

@@ -200,8 +200,8 @@ impl std::fmt::Display for AttentionBlockError {
             }
             Self::WrongQuant { role, layer, found } => write!(
                 f,
-                "blk.{layer} `{role}` is {found:?}; this block unpacks Q8_0 and bf16 \
-                 projections and f32 norms only",
+                "blk.{layer} `{role}` is {found:?}; this block unpacks Q8_0, bf16, f16, \
+                 Q4_0, Q4_K, Q5_K and Q6_K projections and f32 norms only",
             ),
             Self::WrongShape {
                 role,
@@ -1415,7 +1415,32 @@ impl GatedAttentionBlock {
         rope_theta: f32,
     ) -> Result<Self, AttentionBlockError> {
         let shared = Arc::new(Self::load_weights(
-            stream, weights, file, directory, config, layer,
+            stream, weights, file, directory, config, layer, false,
+        )?);
+        Self::from_shared(
+            kernels, stream, shared, config, layer, tokens, rms_eps, rope_theta,
+        )
+    }
+
+    /// [`Self::new`], with every projection the file holds in a quantized
+    /// format other than Q8_0 encoded again as Q8_0 at load: for a layer
+    /// whose exact values the caller gives up for the Q8_0 kernels, as
+    /// `qwen4exp`'s draft block is (`qwen4/cuda/mtp.rs`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_as_q8_0(
+        kernels: Arc<AttentionKernelSet>,
+        stream: &Arc<CudaStream>,
+        weights: &DeviceWeights,
+        file: &GgufFile,
+        directory: &Directory<'_>,
+        config: &ModelConfig,
+        layer: u32,
+        tokens: usize,
+        rms_eps: f32,
+        rope_theta: f32,
+    ) -> Result<Self, AttentionBlockError> {
+        let shared = Arc::new(Self::load_weights(
+            stream, weights, file, directory, config, layer, true,
         )?);
         Self::from_shared(
             kernels, stream, shared, config, layer, tokens, rms_eps, rope_theta,
@@ -1432,6 +1457,7 @@ impl GatedAttentionBlock {
         directory: &Directory<'_>,
         config: &ModelConfig,
         layer: u32,
+        as_q8_0: bool,
     ) -> Result<AttentionLayerWeights, AttentionBlockError> {
         let a = config.attention;
         let hidden = config.hidden_size as usize;
@@ -1451,7 +1477,7 @@ impl GatedAttentionBlock {
         let w_q_norm = f32_weight(weights, stream, Role::AttnQNorm, layer, &[head_dim as u64])?;
         let w_k_norm = f32_weight(weights, stream, Role::AttnKNorm, layer, &[head_dim as u64])?;
         let projection = |role: Role, dims: &[u64]| {
-            projection_weight(file, directory, stream, role, layer, dims)
+            projection_weight(file, directory, stream, role, layer, dims, as_q8_0)
         };
         let (w_qgate, f_qgate, e_qgate) = projection(Role::AttnQGate, &[h, 2 * q_dim as u64])?;
         let (w_k, f_k, e_k) = projection(Role::AttnK, &[h, kv_dim as u64])?;
@@ -1699,6 +1725,151 @@ impl GatedAttentionBlock {
             t,
             Some(sparse),
         )
+    }
+
+    /// The cache half of [`Self::forward`] alone: the rows' keys and values
+    /// projected, the keys normed and rotated, and both appended to `cache`
+    /// at the rows' positions — steps 1, 5, 6, 7 (for the key) and 8, each
+    /// the launch [`Self::forward`] makes for it, so the rows written are
+    /// the rows it would write. Nothing is read from the cache and no
+    /// output is made.
+    ///
+    /// For a layer whose output over these rows nothing reads and whose
+    /// cache something later does: `qwen4exp`'s draft block given the
+    /// positions its trunk has kept (`qwen4/cuda/mtp.rs`).
+    ///
+    /// `hidden_state` may hold fewer than [`Self::tokens`] rows, as
+    /// [`Self::forward`]'s may.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_cache(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        sc: &mut AttnScratch,
+        hidden_state: &CudaSlice<f32>,
+        cache: &mut KvCache,
+        pos_offset: usize,
+        positions: &CudaSlice<i32>,
+        rope: RopeSource<'_>,
+    ) -> Result<(), AttentionBlockError> {
+        let t = hidden_state.len() / self.hidden;
+        if t == 0 || t > self.tokens {
+            expect_len("block input", hidden_state.len(), self.tokens * self.hidden)?;
+        }
+        if t == self.tokens || sc.tokens != self.tokens {
+            return self.write_cache_rows(
+                stream,
+                sc,
+                hidden_state,
+                cache,
+                pos_offset,
+                positions,
+                rope,
+                t,
+            );
+        }
+        let mut narrowed = sc.narrowed(stream, t);
+        self.write_cache_rows(
+            stream,
+            narrowed.scratch(),
+            hidden_state,
+            cache,
+            pos_offset,
+            positions,
+            rope,
+            t,
+        )
+    }
+
+    /// [`Self::write_cache`] over `t` rows, against scratch sized for
+    /// exactly `t`.
+    #[allow(clippy::too_many_arguments)]
+    fn write_cache_rows(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        sc: &mut AttnScratch,
+        hidden_state: &CudaSlice<f32>,
+        cache: &mut KvCache,
+        pos_offset: usize,
+        positions: &CudaSlice<i32>,
+        rope: RopeSource<'_>,
+        t: usize,
+    ) -> Result<(), AttentionBlockError> {
+        expect_len("block input", hidden_state.len(), t * self.hidden)?;
+        if pos_offset + t > cache.max_seq {
+            return Err(AttentionBlockError::CacheExhausted {
+                position: pos_offset,
+                tokens: t,
+                max_seq: cache.max_seq,
+            });
+        }
+        let k = Arc::clone(&self.kernels);
+        self.normalize_input(&k, stream, hidden_state, &mut sc.normed, t)?;
+        if self.stages_normed(sc) {
+            self.stage_activations(stream, sc, ScratchPick::Normed, t, self.hidden)?;
+        }
+        self.project_one(
+            &k,
+            stream,
+            sc.half.as_mut(),
+            sc.xq.as_ref(),
+            &sc.normed,
+            Proj::K,
+            &mut sc.key,
+            t,
+        )?;
+        self.project_one(
+            &k,
+            stream,
+            sc.half.as_mut(),
+            sc.xq.as_ref(),
+            &sc.normed,
+            Proj::V,
+            &mut sc.value,
+            t,
+        )?;
+        k.ops.rms_norm(
+            stream,
+            &sc.key,
+            &self.weights.w_k_norm,
+            &mut sc.key_normed,
+            t * self.kv_heads,
+            self.head_dim,
+            self.rms_eps,
+        )?;
+        match rope {
+            RopeSource::Scalar(base) => k.mixer.rope(
+                stream,
+                &sc.key_normed,
+                &mut sc.key_roped,
+                t,
+                self.kv_heads,
+                self.rope_dim,
+                base,
+                self.rope_theta,
+            )?,
+            RopeSource::PerToken(mrope) => k.mixer.rope_imrope(
+                stream,
+                &sc.key_normed,
+                &mut sc.key_roped,
+                t,
+                self.kv_heads,
+                self.rope_dim,
+                mrope,
+                llmcuda_kernels::mrope::QWEN3_6_SECTIONS,
+                self.rope_theta,
+            )?,
+        }
+        k.mixer.append_kv(
+            stream,
+            &sc.key_roped,
+            &sc.value,
+            &mut cache.k,
+            &mut cache.v,
+            t,
+            cache.max_seq,
+            positions,
+        )?;
+        Ok(())
     }
 
     /// Step 1 of every pass: RMSNorm over the block input, or a copy of it
@@ -2800,6 +2971,11 @@ impl GatedAttentionBlock {
 ///
 /// Uploaded straight from the mapped file: this is the tensor's only copy
 /// on the device, so the arena is not consulted and need not hold it.
+///
+/// With `as_q8_0`, a tensor in any other quantized format is encoded again
+/// as Q8_0 on its way up (`llmcuda_kernels::quant::requantize_q8_0`), so
+/// that it takes the tensor cores at prefill width: a change to its values,
+/// which only a caller that has decided to give them up asks for.
 fn projection_weight(
     file: &GgufFile,
     directory: &Directory<'_>,
@@ -2807,15 +2983,38 @@ fn projection_weight(
     role: Role,
     layer: u32,
     dims: &[u64],
+    as_q8_0: bool,
 ) -> Result<(CudaSlice<u8>, HeadFormat, i32), AttentionBlockError> {
     let entry = directory
         .find(role, Some(layer))
         .ok_or(AttentionBlockError::MissingWeight { role, layer })?;
+    let found = entry.info.ggml_type;
+    if as_q8_0 && !matches!(found, GgmlType::Q8_0 | GgmlType::Bf16 | GgmlType::F16) {
+        if entry.info.dims != dims {
+            return Err(AttentionBlockError::WrongShape {
+                role,
+                layer,
+                expected: dims.to_vec(),
+                found: entry.info.dims.clone(),
+            });
+        }
+        let bytes = file
+            .tensor_bytes(&entry.spec.name)
+            .ok_or(AttentionBlockError::MissingWeight { role, layer })?;
+        let q8 = llmcuda_kernels::quant::requantize_q8_0(found, bytes)
+            .map_err(|_| AttentionBlockError::WrongQuant { role, layer, found })?;
+        return Ok((Cuda::upload(stream, q8.as_slice())?, HeadFormat::Q8_0, 0));
+    }
     let format = match entry.info.ggml_type {
         GgmlType::Q8_0 => HeadFormat::Q8_0,
         GgmlType::Bf16 => HeadFormat::Bf16,
         GgmlType::Q6K => HeadFormat::Q6K,
         GgmlType::F16 => HeadFormat::F16,
+        // The projection kernels' fallback body reads these as it reads
+        // Q6_K: in fp32 at every width, with no tensor-core form.
+        GgmlType::Q4_0 => HeadFormat::Q4_0,
+        GgmlType::Q4K => HeadFormat::Q4K,
+        GgmlType::Q5K => HeadFormat::Q5K,
         found => {
             return Err(AttentionBlockError::WrongQuant { role, layer, found });
         }

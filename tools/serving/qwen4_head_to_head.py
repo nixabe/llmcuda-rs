@@ -11,9 +11,16 @@ is a reload, and the model's first load is cold on a slow disk: ignore
 `load_s`.
 
 A decode rate is the difference of two requests with one prompt, one asking
-for 1 token and one for 1 + N, so the prefill cancels. Neither server may
-reuse a prefix between them: llama-server runs with prompt caching off, and
-llmcuda's qwen4exp runtime keeps none.
+for 1 token and one for 1 + N, so the prefill cancels. Three sequences at
+depth are streamed instead and timed while all three decode: their prefills
+are thirty seconds that a difference of two would not cancel to a decode's
+resolution. Neither server may reuse a prefix between them: llama-server
+runs with prompt caching off (`--no-cache-prompt`), and llmcuda with no
+checkpoints (`--cache-ram 0`) — with them a repeated prompt resumes at its
+last retention boundary, and a prefill cell would time the tail. After the
+cells a session takes N=1, N=3 and one sequence at depth again as streams
+(`streamed`): at depth a difference is 1.5 s between two requests of 10 and
+reads low, and the stream is the figure to compare across depths.
 
 llama-server is run at its best settings, not its defaults (`-fa on`,
 `-ub 4096`, backend sampling): docs/BENCHMARKS.md, "The baseline was
@@ -56,14 +63,16 @@ ENGINES = {
         port=8765,
         env={"LD_LIBRARY_PATH": CUDA_LIB},
         cmd=[f"{REPO}/target/release/llmcuda", "-m", MODEL, "--host", "127.0.0.1",
-             "--port", "8765", "-c", str(CTX), "-s", str(SLOTS), "--engram", "device"],
+             "--port", "8765", "-c", str(CTX), "-s", str(SLOTS), "--engram", "device",
+             "--cache-ram", "0"],
     ),
     # The n-gram table in host memory, as llama.cpp keeps it.
     "llmcuda-host": dict(
         port=8765,
         env={"LD_LIBRARY_PATH": CUDA_LIB},
         cmd=[f"{REPO}/target/release/llmcuda", "-m", MODEL, "--host", "127.0.0.1",
-             "--port", "8765", "-c", str(CTX), "-s", str(SLOTS), "--engram", "host"],
+             "--port", "8765", "-c", str(CTX), "-s", str(SLOTS), "--engram", "host",
+             "--cache-ram", "0"],
     ),
     "llama.cpp": dict(
         port=8766,
@@ -82,7 +91,7 @@ SHORT = [
     f"The following is a very long and detailed essay about the history of {x}.\n\n"
     for x in ("the steam engine", "written language", "ocean navigation")
 ]
-N_DECODE, N_DEEP = 256, 128
+N_DECODE, N_DEEP, N_DEEP_3 = 256, 128, 384
 
 
 def post(port, prompt, max_tokens):
@@ -93,6 +102,42 @@ def post(port, prompt, max_tokens):
     start = time.perf_counter()
     reply = json.load(urllib.request.urlopen(request, timeout=3600))
     return time.perf_counter() - start, reply["usage"]
+
+
+def stream(port, prompt, max_tokens, stamps):
+    """A streamed completion: when each chunk that carries text arrived."""
+    body = json.dumps({"model": "x", "prompt": prompt, "max_tokens": max_tokens,
+                       "temperature": 0, "cache_prompt": False, "stream": True}).encode()
+    request = urllib.request.Request(f"http://127.0.0.1:{port}/v1/completions", body,
+                                     {"content-type": "application/json"})
+    with urllib.request.urlopen(request, timeout=3600) as reply:
+        for line in reply:
+            if not line.startswith(b"data: {"):
+                continue
+            choices = json.loads(line[6:]).get("choices") or [{}]
+            if choices[0].get("text"):
+                stamps.append(time.perf_counter())
+
+
+def steady(port, prompts, max_tokens):
+    """Tokens a second while every one of `prompts` is decoding.
+
+    From the last sequence's first token to the first sequence's last, so
+    neither the prefills nor a tail decoded by fewer sequences is in it. A
+    chunk is counted as a token: both servers send one a token, short of a
+    character split across two.
+    """
+    stamps = [[] for _ in prompts]
+    threads = [threading.Thread(target=stream, args=(port, prompt, max_tokens, stamps[i]))
+               for i, prompt in enumerate(prompts)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    start, end = max(s[0] for s in stamps), min(s[-1] for s in stamps)
+    inside = sum(1 for s in stamps for t in s if start < t <= end)
+    return {"chunks": [len(s) for s in stamps], "window_s": round(end - start, 3),
+            "tok_s": round(inside / (end - start), 2)}
 
 
 def vram_mib():
@@ -162,7 +207,27 @@ def session(name, log):
         rec["decode_deep_n1"] = {"completion": usage["completion_tokens"],
                                  "tok_s": round((usage["completion_tokens"] - 1) / (b - a), 2)}
 
+        # Three sequences at depth: their own first lines, so that no two
+        # share a prefix in either server.
+        try:
+            rec["decode_deep_n3"] = steady(
+                port, [f"{x}\n\n{PDEEP}" for x in ("Alpha.", "Beta.", "Gamma.")], N_DEEP_3)
+        except Exception as error:  # the cells before it are still a session
+            rec["decode_deep_n3"] = {"error": repr(error)}
+
         rec["vram_mib_end"] = vram_mib()
+
+        # The decode cells again as streams, each a rate between tokens: what
+        # a difference of two requests cannot give at depth, where it is 1.5 s
+        # between two prefills of 10.
+        try:
+            rec["streamed"] = {
+                "n1": steady(port, SHORT[:1], N_DECODE),
+                "n3": steady(port, SHORT, N_DECODE),
+                "deep_n1": steady(port, [PDEEP], N_DEEP_3),
+            }
+        except Exception as error:
+            rec["streamed"] = {"error": repr(error)}
         line = json.dumps(rec)
         print(line, flush=True)
         log.write(line + "\n")

@@ -442,6 +442,101 @@ fn the_step_indexer_writes_what_the_wide_one_writes() {
     }
 }
 
+/// A wide pass's block keys made a block of the grid each
+/// (`Qwen4SelectKernels::index_pool`) against the one-block kernel that
+/// walks them: the same keys and the same carry to the bit, over passes
+/// that start inside a block, end inside one, complete none, and follow
+/// one another so that each reads the carry the last left.
+#[test]
+fn the_wide_pool_writes_what_the_one_block_kernel_writes() {
+    use llmcuda_cuda::kernels::qwen4_step::Qwen4SelectKernels;
+
+    let Some(ctx) = setup() else { return };
+    let stream = ctx.default_stream();
+    let kernels = Qwen4Kernels::new(&ctx).expect("kernels load");
+    let select = Qwen4SelectKernels::new(&ctx).expect("selection kernels compile");
+    let ix = IX;
+    // A pass that completes none, ragged ones, and one of 2,048 rows.
+    let passes = [
+        2usize,
+        1,
+        2 * ix.block + 1,
+        3,
+        512 * ix.block,
+        64 * ix.block - 2,
+        6,
+    ];
+    let total: usize = passes.iter().sum();
+    // The last pass leaves a block open, so the carry it leaves is compared
+    // as something other than the zeros a completed block resets it to.
+    assert!(!total.is_multiple_of(ix.block));
+    let mut rng = Xorshift64Star::new(0x9001_B10C);
+    let raw = rng.vec_f32(total * ix.dim, -1.0, 1.0);
+    let k_norm = rng.vec_f32(ix.dim, 0.5, 1.5);
+    let d_k_norm = Cuda::upload(&stream, &k_norm).unwrap();
+
+    let run = |wide: bool| -> (Vec<f32>, Vec<f32>) {
+        let mut pooled = Cuda::alloc_zeros::<f32>(&stream, (total / ix.block) * ix.dim).unwrap();
+        let mut partial = Cuda::alloc_zeros::<f32>(&stream, ix.dim).unwrap();
+        let mut p = 0usize;
+        for &t in &passes {
+            let d_raw = Cuda::upload(&stream, &raw[p * ix.dim..][..t * ix.dim]).unwrap();
+            let d_p = Cuda::upload(&stream, &[p as i32]).unwrap();
+            if wide {
+                select
+                    .index_pool(
+                        &stream,
+                        ix,
+                        &d_raw,
+                        &mut partial,
+                        &mut pooled,
+                        &d_k_norm,
+                        &d_p,
+                        p,
+                        t,
+                    )
+                    .unwrap();
+            } else {
+                kernels
+                    .index_pool(
+                        &stream,
+                        ix,
+                        &d_raw,
+                        &mut partial,
+                        &mut pooled,
+                        &d_k_norm,
+                        &d_p,
+                        p,
+                        t,
+                    )
+                    .unwrap();
+            }
+            p += t;
+        }
+        (
+            Cuda::download(&stream, &pooled).unwrap(),
+            Cuda::download(&stream, &partial).unwrap(),
+        )
+    };
+    let (wide, serial) = (run(true), run(false));
+    for (what, a, b) in [
+        ("block keys", &wide.0, &serial.0),
+        ("carry", &wide.1, &serial.1),
+    ] {
+        let differing = a
+            .iter()
+            .zip(b)
+            .filter(|(x, y)| x.to_bits() != y.to_bits())
+            .count();
+        println!(
+            "{what}: {differing} of {} elements differ in any bit",
+            a.len()
+        );
+        assert_eq!(differing, 0, "{what}");
+        assert!(a.iter().any(|v| *v != 0.0), "{what} are all zero");
+    }
+}
+
 /// The two-launch selection (`Qwen4SelectKernels`) against the one-block
 /// kernel it stands in for: the same scores to the bit and the same blocks,
 /// at the model's own indexer over a few thousand blocks, for one row and
@@ -458,7 +553,9 @@ fn the_two_launch_selection_picks_what_the_one_block_kernel_picks() {
     let ix = Indexer { keep: 512, ..IX };
     assert!(Qwen4SelectKernels::serves(ix));
     let mut rng = Xorshift64Star::new(0x5E1E_C7ED);
-    let blocks = 3001;
+    // Past 8,192 blocks a thread of the selection no longer holds its
+    // chunk in registers.
+    let blocks = 20_011;
     let stride = blocks + 7;
     let mut pooled = rng.vec_f32(blocks * ix.dim, -1.0, 1.0);
     // Every seventh key repeats the one before it: equal scores, in runs.
@@ -477,6 +574,13 @@ fn the_two_launch_selection_picks_what_the_one_block_kernel_picks() {
         (blocks * ix.block - 40, 37, false),
         (ix.keep * ix.block - 6, 19, false),
         (blocks * ix.block - 40, 5, true),
+        // A chunk of exactly sixteen keys a thread, of seventeen, and a
+        // pass that crosses from one to the other.
+        (8192 * ix.block - 1, 1, false),
+        (8193 * ix.block - 1, 1, false),
+        (8192 * ix.block - 3, 9, false),
+        (3001 * ix.block - 1, 1, false),
+        (7000 * ix.block + 2, 3, true),
     ]
     .iter()
     .enumerate()
@@ -543,6 +647,131 @@ fn the_two_launch_selection_picks_what_the_one_block_kernel_picks() {
             one.1.len()
         );
         assert_eq!(differing, 0, "case {case}: scores");
+        assert_eq!(picked, 0, "case {case}: selection");
+    }
+}
+
+/// A wide pass's selection from tensor-core scores, settled in fp32 where
+/// the rounded score is within the rounding's reach of the threshold,
+/// against the selection over fp32 scores: the same blocks, row for row.
+///
+/// The keys repeat in runs (equal scores, which the rounded pass must not
+/// reorder), sit a hair apart (scores the rounding cannot tell apart), and
+/// in one case are small enough to round to binary16's subnormals; one
+/// pass's queries are zero, so that every block ties and every one is
+/// settled in fp32, past what a row lists.
+#[test]
+fn the_settled_selection_picks_what_the_fp32_scores_pick() {
+    use llmcuda_cuda::kernels::qwen4_step::Qwen4SelectKernels;
+
+    let Some(ctx) = setup() else { return };
+    let stream = ctx.default_stream();
+    let select = Qwen4SelectKernels::new(&ctx).expect("selection kernels compile");
+    let ix = Indexer { keep: 512, ..IX };
+    assert!(Qwen4SelectKernels::settles(ix, 64));
+    let mut rng = Xorshift64Star::new(0x5E77_1ED5);
+    let blocks = 20_011;
+    let stride = blocks + 7;
+    let width = ix.heads * ix.dim;
+
+    // (first position, rows, the keys' scale, the queries' scale).
+    for (case, &(p0, rows, key_scale, query_scale)) in [
+        (blocks * ix.block - 150, 150, 1.0f32, 1.0f32),
+        (ix.keep * ix.block - 30, 97, 1.0, 1.0),
+        (8192 * ix.block - 40, 80, 1.0, 3.0),
+        (7000 * ix.block + 1, 64, 1.0, 0.0),
+        (6000 * ix.block + 2, 70, 3.0e-5, 1.0),
+        (9000 * ix.block + 3, 66, 20.0, 0.05),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut pooled = rng.vec_f32(blocks * ix.dim, -key_scale, key_scale);
+        for b in (7..blocks).step_by(7) {
+            // A repeat of the key before it, and after that a key a few
+            // parts in a hundred thousand away from it.
+            let (head, tail) = pooled.split_at_mut(b * ix.dim);
+            tail[..ix.dim].copy_from_slice(&head[(b - 1) * ix.dim..]);
+            for j in 0..ix.dim {
+                tail[ix.dim + j] = tail[j] * (1.0 + 3.0e-5 * ((j % 5) as f32 - 2.0));
+            }
+        }
+        let key_bound = pooled
+            .chunks(ix.dim)
+            .map(|k| k.iter().map(|x| x * x).sum::<f32>().sqrt())
+            .fold(0.0f32, f32::max)
+            * 1.0001;
+        let d_pooled = Cuda::upload(&stream, &pooled).unwrap();
+        let queries = rng.vec_f32(rows * width, -query_scale, query_scale);
+        let d_q = Cuda::upload(&stream, &queries).unwrap();
+        let d_p = Cuda::upload(&stream, &[p0 as i32]).unwrap();
+
+        let mut scores = Cuda::alloc_zeros::<f32>(&stream, rows * stride).unwrap();
+        let mut out = Cuda::upload(&stream, &vec![-1i32; rows * ix.keep]).unwrap();
+        select
+            .index_select(
+                &stream,
+                ix,
+                &d_q,
+                &d_pooled,
+                &mut scores,
+                &mut out,
+                &d_p,
+                p0,
+                rows,
+                stride,
+            )
+            .unwrap();
+        let want = Cuda::download(&stream, &out).unwrap();
+        let exact = Cuda::download(&stream, &scores).unwrap();
+
+        let mut scores = Cuda::alloc_zeros::<f32>(&stream, rows * stride).unwrap();
+        let mut out = Cuda::upload(&stream, &vec![-1i32; rows * ix.keep]).unwrap();
+        let mut half =
+            Cuda::alloc_zeros::<u32>(&stream, Qwen4SelectKernels::half_len(ix, blocks)).unwrap();
+        select
+            .index_select_settled(
+                &stream,
+                ix,
+                &d_q,
+                &d_pooled,
+                &mut half,
+                &mut scores,
+                &mut out,
+                &d_p,
+                p0,
+                rows,
+                stride,
+                key_bound,
+            )
+            .unwrap();
+        let got = Cuda::download(&stream, &out).unwrap();
+        let rounded = Cuda::download(&stream, &scores).unwrap();
+
+        // The scores the selection was made over are the tensor cores'
+        // where a row's threads held them (a row of at most 8,192 blocks,
+        // or 16,384 in the wider block): how many are not the fp32 ones
+        // says the two selections agree on other numbers.
+        let (mut seen, mut apart) = (0usize, 0usize);
+        for row in 0..rows {
+            let visible = ix.visible(p0 + row);
+            if visible <= ix.keep {
+                continue;
+            }
+            for b in 0..visible {
+                seen += 1;
+                apart += usize::from(
+                    rounded[row * stride + b].to_bits() != exact[row * stride + b].to_bits(),
+                );
+            }
+        }
+        let picked = want.iter().zip(&got).filter(|(a, b)| a != b).count();
+        println!(
+            "case {case} (position {p0}, {rows} rows, keys x{key_scale}, queries x{query_scale}): \
+             {picked} of {} selected blocks differ; {apart} of {seen} scores it was left with \
+             are not the fp32 ones",
+            want.len()
+        );
         assert_eq!(picked, 0, "case {case}: selection");
     }
 }

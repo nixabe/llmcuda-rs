@@ -1971,11 +1971,12 @@ at. This model feeds its experts a stream mixer's output, not an
 RMS-normalized residual, and at 19 rows the int8 rounding moved the logits
 to cosine 0.9978 of the fp32 pass (WHY NOT).
 
-## `qwen4exp`: the indexer was three different bounds
+## `qwen4exp`: the indexer was a different bound in every kernel
 
 Past 2,048 positions every query scores every block key of its sequence
-and keeps the best 512. Three kernels of that were each bound by
-something other than their arithmetic, and each fix is the same bits.
+and keeps the best 512. Each kernel of that was bound by something other
+than its arithmetic, and each fix chooses the same blocks — the same bits
+wherever a score is still taken.
 
 - **One multiprocessor.** The selection was a block a query row, scoring
   and picking. A decode step is one row, so one block on one SM walked the
@@ -1991,8 +1992,70 @@ something other than their arithmetic, and each fix is the same bits.
 - **One thread.** A key's or query's rotation is 32 double-precision
   powers, sines and cosines, walked by one thread: 5.5 ms a launch for a
   2,048-row pass's queries. Dealt across a block's threads, under 1.
+- **One block, again.** A pass's block keys were made by one block
+  walking them — the mean of four positions, a norm, a rotation, 512
+  times over for a 2,048-row pass: 1.19 ms a launch, ten a pass, on one
+  multiprocessor of 72. A block of the grid a key, the first writing the
+  open block's carry as well: `bench_qwen4`, 2,048-row passes, one process
+  with `LLMCUDA_QWEN4_POOL_SERIAL` alternating over three rounds, **3,105–
+  3,124 → 3,154–3,183 tok/s** to 2,048 positions and 2,866–2,893 →
+  2,911–2,932 from there to 6,144.
+- **Memory, thirty-two times over.** The pick bisected the threshold a bit
+  a pass, each of a block's 512 threads reading its chunk of the scores
+  from memory every pass, and then one thread walked all 512 for their
+  places in the output: 23 us a launch at 3,072 positions and **95 at
+  30,720**, ten a decode step — most of what a step lost to depth once the
+  read was a block list. A thread now holds its chunk in registers (sixteen
+  keys to 32,768 positions, sixty-four to four times that), tests two bits
+  a pass, stops when exactly 512 keys are left above the candidate, and
+  takes its place from a scan: **17.5 us at 3,072 and 19.9 at 30,720**
+  (nsys, one sequence, one session each).
+- **A load a dimension.** A decode step's scoring thread walked its key a
+  float at a time, each load waited for before the four sums it feeds: 13.5
+  us a launch at 3,072 positions, 22.9 at 30,720, and 58.7 for three
+  sequences. Sixteen dimensions a trip, four 16-byte loads issued together,
+  the sums in the order they had: **7.1 and 11.3 us** for one sequence
+  (three not profiled again).
+- **The wrong cores.** A 2,048-row pass scores 2,048 rows × four heads
+  against every block key: 7.2e9 products a layer at 27,648 positions, and
+  in fp32 summed in index order **7.95 ms a launch**, ten a pass, growing
+  with the context — at 27,648 positions a tenth of the pass. The same
+  products from binary16 operands on the tensor cores are **0.42 ms**, and
+  are not the same scores. But a score that is off by at most `e` moves the
+  512th best by at most `e`: a block whose rounded score clears the rounded
+  threshold by `2e` is kept whatever its fp32 score, one that misses it by
+  `2e` is not, and only the blocks between need the fp32 sum
+  (`qwen4_step/score.cuh`; `e` is 1.5e-3 of `|q||k|/sqrt(d)` summed over the
+  heads, half as much again as two binary16 roundings a product). On random
+  keys that is one to three blocks in a hundred (the test's count; not
+  counted on text), which the row's block ranks among themselves. The
+  selection is the fp32 one, block
+  for block (`the_settled_selection_picks_what_the_fp32_scores_pick`), and
+  a prefill generates the same tokens after it: `bench_qwen4`, 2,048-row
+  passes from 8,192 to 28,672 positions, one process with
+  `LLMCUDA_QWEN4_SCORE_FP32` alternating over three rounds, **2,583–2,627 →
+  2,690–2,764 tok/s**; 2,743–2,797 → 2,767–2,859 from 1,024 to 8,192.
 
-## `qwen4exp`: sparse attention is a mask at prefill and a gather at decode
+- **A multiprocessor a row.** Settling a 2,048-row pass's selection was a
+  block of sixteen warps a row, one to a multiprocessor: 1.0 ms a launch for
+  rows of 1,000 blocks and 1.6 for rows of 7,000, so most of a row's cost
+  was its passes' barriers and reductions and not its scores. A row is now
+  four warps holding sixty-four scores a thread, four rows to a
+  multiprocessor, and nothing of it is written back: a block the rounded
+  scores settle becomes the largest float or zero in its thread's
+  register, and a band block's fp32 score returns through the list's own
+  slot, where the row was rewritten in memory and loaded again. The same
+  blocks: `bench_qwen4`, `LLMCUDA_QWEN4_PICK_WIDE` alternating over three
+  rounds of one process, **2,789–2,840 → 2,797–2,883 tok/s** from 8,192 to
+  28,672 positions, ahead in each round by 0.3 to 1.5%.
+
+With these a decode step no longer grows past the budget: one sequence,
+`bench_qwen4`, three rounds of one process, **89.8–91.3 tok/s at 8,192
+positions and 89.5–90.8 at 28,672**, against 94.6–96.4 at 1,024 where the
+read is dense and there is no selection to make; three sequences, 181.7–
+184.5 at 8,192 and 180.1–181.3 at 28,672 against 189.7–193.3.
+
+## `qwen4exp`: sparse attention is a mask at prefill and a block list at decode
 
 A query past the budget reads 512 blocks of four positions and its own
 open block. Gathering those rows and attending over the run is three

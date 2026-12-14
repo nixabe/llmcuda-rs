@@ -59,7 +59,12 @@ const INDEX_THREADS: usize = 128;
 /// hundred.
 pub const INDEX_POOL_MAX_POSITIONS: usize = 8;
 
-const STEP_SRC: &str = concat!("\n", include_str!("mix.cuh"), include_str!("index.cuh"),);
+const STEP_SRC: &str = concat!(
+    "\n",
+    include_str!("mix.cuh"),
+    include_str!("index.cuh"),
+    include_str!("score.cuh"),
+);
 
 /// A Q8_0 matrix in the split layout: quants `[rows][k]`, scales
 /// `[rows][k / 32]`.
@@ -82,8 +87,31 @@ pub struct Qwen4StepKernels {
 const SCORE_THREADS: usize = 128;
 /// Threads of a `q4s_index_pick` block. Mirrors the kernel's arrays.
 const PICK_THREADS: usize = 512;
-/// Its shared words: two warp-count arrays, two per-thread arrays, a scalar.
-const PICK_SHARED_WORDS: usize = 2 * 16 + 2 * PICK_THREADS + 1;
+/// Its shared words: two arrays of a 64-bit count a warp, and two of a
+/// word a warp.
+const PICK_SHARED_WORDS: usize = 2 * 16 * 2 + 2 * 16;
+/// Threads of a `q4s_index_keys_half` block.
+const HALF_THREADS: usize = 256;
+/// Eight-wide steps of a head `q4s_index_score_mma` holds. Mirrors
+/// `Q4S_MMA_STEPS`.
+const MMA_STEPS: usize = 16;
+/// Blocks a row of `q4s_index_pick_settled` lists. Mirrors `Q4S_BAND_CAP`.
+const BAND_CAP: usize = 2048;
+/// Blocks it ranks. Mirrors `Q4S_BAND_RANKED`.
+const BAND_RANKED: usize = 384;
+/// Fewest rows the tensor-core selection is for: a warp carries sixteen.
+const SETTLED_MIN_ROWS: usize = 64;
+/// Threads of a row's block in `q4s_index_pick_settled_narrow`, and the
+/// keys each holds. Mirrors `Q4S_SETTLED_HELD_NARROW`.
+const SETTLED_NARROW_THREADS: usize = 128;
+const SETTLED_NARROW_HELD: usize = 64;
+/// Key octets a warp of `q4s_index_score_mma` should walk at least, and the
+/// most key slices its grid is cut into.
+const MMA_MIN_WALK: usize = 32;
+const MMA_MAX_SLICES: usize = 8;
+/// The largest key norm bound the binary16 operands are trusted under: far
+/// inside binary16's range.
+const HALF_KEY_LIMIT: f32 = 1.0e3;
 
 /// The indexer's selection at any width, in two launches: every visible
 /// block scored across the card, then the best `keep` picked a row.
@@ -97,7 +125,18 @@ pub struct Qwen4SelectKernels {
     /// One query row a block, and [`SCORE_ROWS`] of them.
     score: [CudaFunction; 2],
     pick: CudaFunction,
+    /// A wide pass's selection: the block keys rounded to binary16, scored
+    /// on the tensor cores, and picked with the fp32 score taken where the
+    /// rounded one does not decide.
+    keys_half: CudaFunction,
+    score_mma: CudaFunction,
+    pick_settled: CudaFunction,
+    pick_settled_narrow: CudaFunction,
+    /// `LLMCUDA_QWEN4_PICK_WIDE=1`: a row of the settled selection always a
+    /// block of sixteen warps, for A/B.
+    pick_wide: bool,
     query: CudaFunction,
+    pool: CudaFunction,
     mrope: CudaFunction,
     mtp_input: CudaFunction,
 }
@@ -124,7 +163,13 @@ impl Qwen4SelectKernels {
                 Cuda::kernel(&module, "q4s_index_score_r8")?,
             ],
             pick: Cuda::kernel(&module, "q4s_index_pick")?,
+            keys_half: Cuda::kernel(&module, "q4s_index_keys_half")?,
+            score_mma: Cuda::kernel(&module, "q4s_index_score_mma")?,
+            pick_settled: Cuda::kernel(&module, "q4s_index_pick_settled")?,
+            pick_settled_narrow: Cuda::kernel(&module, "q4s_index_pick_settled_narrow")?,
+            pick_wide: std::env::var("LLMCUDA_QWEN4_PICK_WIDE").is_ok_and(|v| v == "1"),
             query: Cuda::kernel(&module, "q4s_index_query")?,
+            pool: Cuda::kernel(&module, "q4s_index_pool_wide")?,
             mrope: Cuda::kernel(&module, "q4s_mrope_rotate")?,
             mtp_input: Cuda::kernel(&module, "q4s_mtp_input")?,
         })
@@ -133,7 +178,74 @@ impl Qwen4SelectKernels {
     /// Whether the kernels serve this indexer: a head's sum each in a
     /// register, and the row's queries in a block's shared memory.
     pub fn serves(ix: Indexer) -> bool {
-        ix.heads <= SCORE_HEADS && ix.heads * ix.dim * SCORE_ROWS <= 8192 && ix.block > 0
+        // A key's dimensions are loaded four to a 16-byte request.
+        ix.heads <= SCORE_HEADS
+            && ix.heads * ix.dim * SCORE_ROWS <= 8192
+            && ix.block > 0
+            && ix.dim.is_multiple_of(4)
+    }
+
+    /// [`super::qwen4::Qwen4Kernels::index_pool`] at any width, with the
+    /// same contract and the same result: a block of the grid for each
+    /// block of positions the pass completes, where that kernel walks them
+    /// on one.
+    #[allow(clippy::too_many_arguments)]
+    pub fn index_pool(
+        &self,
+        stream: &Arc<CudaStream>,
+        ix: Indexer,
+        raw: &CudaSlice<f32>,
+        partial: &mut CudaSlice<f32>,
+        pooled: &mut CudaSlice<f32>,
+        weight: &CudaSlice<f32>,
+        first_position: &CudaSlice<i32>,
+        host_position: usize,
+        positions: usize,
+    ) -> Result<(), Qwen4Error> {
+        if ix.block == 0 {
+            return Err(Qwen4Error::UnsupportedShape {
+                what: "positions in an indexer block",
+                value: 0,
+            });
+        }
+        let end = host_position + positions;
+        need("indexer raw keys", positions * ix.dim, raw.len())?;
+        need("indexer carry", ix.dim, partial.len())?;
+        need("indexer norm weight", ix.dim, weight.len())?;
+        need("indexer block keys", end / ix.block * ix.dim, pooled.len())?;
+        need("indexer position", 1, first_position.len())?;
+        if positions == 0 {
+            return Ok(());
+        }
+        let (t, d, block, rotated) = (
+            positions as i32,
+            ix.dim as i32,
+            ix.block as i32,
+            ix.rope_dim as i32,
+        );
+        let cfg = LaunchDims {
+            grid_dim: ((positions / ix.block + 1) as u32, 1, 1),
+            block_dim: (INDEX_THREADS as u32, 1, 1),
+            shared_mem_bytes: size_of::<f32>() as u32,
+        };
+        let mut builder = Cuda::launch(stream, &self.pool);
+        builder
+            .arg(raw)
+            .arg(partial)
+            .arg(pooled)
+            .arg(weight)
+            .arg(first_position)
+            .arg(&t)
+            .arg(&d)
+            .arg(&block)
+            .arg(&ix.eps)
+            .arg(&rotated)
+            .arg(&ix.theta);
+        // SAFETY: block `i` of the grid writes the key of the `i`-th block
+        // the pass completes, inside `pooled` as checked above, and returns
+        // past the last; block 0 alone writes the carry.
+        unsafe { builder.launch(cfg) }?;
+        Ok(())
     }
 
     /// [`super::qwen4::Qwen4Kernels::index_select`], with the same contract
@@ -229,6 +341,183 @@ impl Qwen4SelectKernels {
             .arg(&stride);
         // SAFETY: one block a row, 512 threads as its arrays are sized,
         // reading the row's visible scores and writing its `keep` slots.
+        unsafe { builder.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// Whether [`Self::index_select_settled`] serves this indexer and a
+    /// pass of `positions` rows: eight dimensions a tensor-core step, a
+    /// head's steps in a lane's registers, and rows enough to fill them.
+    pub fn settles(ix: Indexer, positions: usize) -> bool {
+        Self::serves(ix)
+            && ix.dim.is_multiple_of(8)
+            && ix.dim <= 8 * MMA_STEPS
+            && positions >= SETTLED_MIN_ROWS
+    }
+
+    /// Whether block keys of norm at most `key_bound` are inside what the
+    /// binary16 operands are trusted for.
+    pub fn half_serves(key_bound: f32) -> bool {
+        key_bound.is_finite() && key_bound <= HALF_KEY_LIMIT
+    }
+
+    /// Words of binary16 block keys [`Self::index_select_settled`] needs
+    /// for a sequence of `blocks` blocks.
+    pub fn half_len(ix: Indexer, blocks: usize) -> usize {
+        blocks * (ix.dim / 2)
+    }
+
+    /// [`Self::index_select`]'s selection for a wide pass, block for block,
+    /// in a fraction of its arithmetic: the scores taken on the tensor
+    /// cores from binary16 operands, and the fp32 sum only for the blocks
+    /// whose rounded score is within the rounding's reach of the threshold.
+    ///
+    /// `key_bound` is at least every block key's Euclidean norm (a
+    /// normalized key's is at most its norm weight's largest magnitude
+    /// times `sqrt(dim)`); it sizes that reach. `scores` is left holding
+    /// what the selection ran over, which is not the fp32 scores: zero and
+    /// the largest float where the rounded score decided.
+    #[allow(clippy::too_many_arguments)]
+    pub fn index_select_settled(
+        &self,
+        stream: &Arc<CudaStream>,
+        ix: Indexer,
+        queries: &CudaSlice<f32>,
+        pooled: &CudaSlice<f32>,
+        half: &mut CudaSlice<u32>,
+        scores: &mut CudaSlice<f32>,
+        out: &mut CudaSlice<i32>,
+        first_position: &CudaSlice<i32>,
+        host_position: usize,
+        positions: usize,
+        stride: usize,
+        key_bound: f32,
+    ) -> Result<(), Qwen4Error> {
+        if !Self::settles(ix, positions) || !Self::half_serves(key_bound) {
+            return Err(Qwen4Error::UnsupportedShape {
+                what: "indexer geometry for the tensor-core selection",
+                value: ix.dim,
+            });
+        }
+        let visible = ix.visible(host_position + positions - 1);
+        need(
+            "indexer queries",
+            positions * ix.heads * ix.dim,
+            queries.len(),
+        )?;
+        need("indexer block keys", visible * ix.dim, pooled.len())?;
+        need(
+            "indexer binary16 block keys",
+            Self::half_len(ix, visible),
+            half.len(),
+        )?;
+        need("indexer score stride", visible, stride)?;
+        need("indexer scores", positions * stride, scores.len())?;
+        need("indexer selection", positions * ix.keep, out.len())?;
+        need("indexer position", 1, first_position.len())?;
+        let (heads, d, block, keep, stride, positions_i) = (
+            ix.heads as i32,
+            ix.dim as i32,
+            ix.block as i32,
+            ix.keep as i32,
+            stride as i32,
+            positions as i32,
+        );
+        if visible > ix.keep {
+            let cfg = LaunchDims {
+                grid_dim: (
+                    Self::half_len(ix, visible).div_ceil(HALF_THREADS) as u32,
+                    1,
+                    1,
+                ),
+                block_dim: (HALF_THREADS as u32, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut builder = Cuda::launch(stream, &self.keys_half);
+            builder
+                .arg(pooled)
+                .arg(&mut *half)
+                .arg(first_position)
+                .arg(&positions_i)
+                .arg(&d)
+                .arg(&block);
+            // SAFETY: a thread rounds one pair of the block keys the pass's
+            // last row sees, `visible` of them: inside `pooled` and `half`.
+            unsafe { builder.launch(cfg) }?;
+
+            // Key slices: enough that the card is full, few enough that a
+            // warp's walk repays loading its sixteen rows' queries.
+            let octets = visible.div_ceil(8);
+            let slices = (octets / (4 * MMA_MIN_WALK)).clamp(1, MMA_MAX_SLICES);
+            let cfg = LaunchDims {
+                grid_dim: (positions.div_ceil(16) as u32, slices as u32, 1),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut builder = Cuda::launch(stream, &self.score_mma);
+            builder
+                .arg(queries)
+                .arg(&*half)
+                .arg(&*scores)
+                .arg(first_position)
+                .arg(&heads)
+                .arg(&d)
+                .arg(&block)
+                .arg(&keep)
+                .arg(&stride)
+                .arg(&positions_i);
+            // SAFETY: a warp reads sixteen rows of `queries` below
+            // `positions` and the binary16 keys below the most blocks any
+            // of them sees, which the launch above wrote; a lane writes a
+            // row's score only below that row's own count, inside its
+            // `stride` scores.
+            unsafe { builder.launch(cfg) }?;
+        }
+        // A row a block of four warps while its threads can hold it.
+        let narrow = !self.pick_wide && visible <= SETTLED_NARROW_THREADS * SETTLED_NARROW_HELD;
+        let cfg = LaunchDims {
+            grid_dim: (positions as u32, 1, 1),
+            block_dim: (
+                if narrow {
+                    SETTLED_NARROW_THREADS
+                } else {
+                    PICK_THREADS
+                } as u32,
+                1,
+                1,
+            ),
+            shared_mem_bytes: ((PICK_SHARED_WORDS
+                + 64
+                + ix.heads * ix.dim
+                + BAND_CAP
+                + BAND_RANKED)
+                * size_of::<u32>()) as u32,
+        };
+        let mut builder = Cuda::launch(
+            stream,
+            if narrow {
+                &self.pick_settled_narrow
+            } else {
+                &self.pick_settled
+            },
+        );
+        builder
+            .arg(&*scores)
+            .arg(out)
+            .arg(queries)
+            .arg(pooled)
+            .arg(first_position)
+            .arg(&heads)
+            .arg(&d)
+            .arg(&block)
+            .arg(&keep)
+            .arg(&stride)
+            .arg(&key_bound);
+        // SAFETY: one block a row, of 512 threads or of 128 as its arrays
+        // are sized for either, reading (and, where its threads cannot hold
+        // them, rewriting) the row's visible scores, reading the
+        // row's queries and the visible block keys, and writing its `keep`
+        // slots.
         unsafe { builder.launch(cfg) }?;
         Ok(())
     }

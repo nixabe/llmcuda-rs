@@ -70,6 +70,51 @@ __global__ void q4s_index_pool(
     }
 }
 
+// `q4s_index_pool` for a pass of any width: a block of the grid a block of
+// positions the pass completes, where `q4_index_pool` and the kernel above
+// walk them one after another on one multiprocessor — 1.15 ms a launch for
+// the 512 a 2,048-row pass completes. The same sums in the same order, so
+// the same keys and carry.
+//
+// Block 0 also leaves the carry, after its own key: that key is the one
+// that reads the carry as it was, and a thread reads its element before it
+// writes it.
+//
+// grid: `t / block + 1`, which no alignment of the pass completes more than.
+__global__ void q4s_index_pool_wide(
+    const float* __restrict__ raw, float* partial, float* pooled,
+    const float* __restrict__ weight, const int* __restrict__ first_position,
+    int t, int d, int block, float eps, int rotated, float theta
+) {
+    int p0 = *first_position;
+    int first_block = p0 / block;
+    int complete = (p0 + t) / block - first_block;
+    int i = blockIdx.x;
+    if (i < complete) {
+        int b = first_block + i;
+        float* key = pooled + (long long)b * d;
+        for (int j = threadIdx.x; j < d; j += blockDim.x) {
+            float sum = i == 0 ? partial[j] : 0.0f;
+            for (int m = 0; m < block; ++m) {
+                int row = b * block + m - p0;
+                if (row >= 0) sum += raw[(long long)row * d + j];
+            }
+            key[j] = sum / (float)block;
+        }
+        __syncthreads();
+        q4s_normalize(key, weight, d, eps);
+        q4s_rotate(key, rotated / 2, (double)(b * block), theta);
+    }
+    if (i != 0) return;
+    int open = (first_block + complete) * block;
+    for (int j = threadIdx.x; j < d; j += blockDim.x) {
+        float sum = complete == 0 ? partial[j] : 0.0f;
+        for (int row = open > p0 ? open - p0 : 0; row < t; ++row)
+            sum += raw[(long long)row * d + j];
+        partial[j] = sum;
+    }
+}
+
 // `q4_index_query`: each head's row RMS-normalized and rotated to its
 // position, in place.
 //
@@ -176,6 +221,17 @@ __global__ void q4s_mtp_input(const float* __restrict__ e, const float* __restri
 // a time, a pass of 2,048 rows walked the sequence's block keys 2,048 times
 // over, and that traffic, not the arithmetic, was its cost. The rows'
 // queries are staged in shared memory.
+#define Q4S_SCORE_TRIP 16
+// Sixteen floats from a 16-byte-aligned address, as four loads.
+__device__ __forceinline__ void q4s_load_trip(const float* __restrict__ from, float* to) {
+    const float4* p = (const float4*)from;
+    float4 a = p[0], b = p[1], c = p[2], e = p[3];
+    to[0] = a.x; to[1] = a.y; to[2] = a.z; to[3] = a.w;
+    to[4] = b.x; to[5] = b.y; to[6] = b.z; to[7] = b.w;
+    to[8] = c.x; to[9] = c.y; to[10] = c.z; to[11] = c.w;
+    to[12] = e.x; to[13] = e.y; to[14] = e.z; to[15] = e.w;
+}
+
 template<int R>
 __device__ __forceinline__ void q4s_index_score_impl(
     const float* __restrict__ queries, const float* __restrict__ pooled,
@@ -201,7 +257,27 @@ __device__ __forceinline__ void q4s_index_score_impl(
         #pragma unroll
         for (int h = 0; h < Q4S_SCORE_HEADS; ++h) dot[r][h] = 0.0f;
     }
-    for (int j = 0; j < d; ++j) {
+    // Sixteen of the key's dimensions a trip, their four loads issued
+    // together: a load a dimension, each waited for before the sums it
+    // feeds, was most of a deep step's scoring. The sums keep their order.
+    int j = 0;
+    for (; j + Q4S_SCORE_TRIP <= d; j += Q4S_SCORE_TRIP) {
+        float kv[Q4S_SCORE_TRIP];
+        q4s_load_trip(key + j, kv);
+        #pragma unroll
+        for (int i = 0; i < Q4S_SCORE_TRIP; ++i) {
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {
+                #pragma unroll
+                for (int h = 0; h < Q4S_SCORE_HEADS; ++h) {
+                    if (r < nr && h < heads)
+                        dot[r][h] = Q4S_MAC(
+                            dot[r][h], q4s_shared[(r * heads + h) * d + j + i], kv[i]);
+                }
+            }
+        }
+    }
+    for (; j < d; ++j) {
         float kv = key[j];
         #pragma unroll
         for (int r = 0; r < R; ++r) {
@@ -248,30 +324,217 @@ __global__ void q4s_index_score_r8(
                             stride, rows);
 }
 
-// `q4_index_select`'s selection over the scores `q4s_index_score` wrote: the
-// `keep` best of a row's visible blocks, ascending, ties to the earlier.
+}  // extern "C"
+
+// A thread's contiguous chunk of a row's keys, held in `HELD` registers
+// while the selection bisects: read from memory every pass, the keys were
+// what a deep step's selection waited for — 95 us a launch at 30,720
+// positions against 23 at 3,072. `HELD` zero reads them from memory, for a
+// chunk no register file holds.
 //
-// The threshold is bisected on the score's bit pattern (no score is
-// negative). A thread counts its own contiguous chunk, a warp sums its
-// lanes, and every thread adds the warps' counts for itself from one of two
-// arrays that alternate by pass, so a pass is one barrier.
-//
-// grid: (rows,). block: 512 threads. shared: 2 * 16 + 2 * 512 + 1 words.
-__global__ void q4s_index_pick(
-    const float* __restrict__ scores, int* __restrict__ out,
-    const int* __restrict__ first_position,
-    int block, int keep, int stride
+// A slot past the chunk holds zero, and no candidate is zero.
+template<int HELD>
+struct Q4sChunk {
+    const unsigned* keys;
+    int lo, hi;
+    unsigned held[HELD > 0 ? HELD : 1];
+
+    __device__ __forceinline__ void load() {
+        #pragma unroll
+        for (int i = 0; i < HELD; ++i) held[i] = lo + i < hi ? keys[lo + i] : 0u;
+    }
+};
+
+// How many of a thread's keys are at or above each of three candidates, the
+// counts packed 21 bits each.
+template<int HELD>
+__device__ __forceinline__ unsigned long long q4s_pick_count(
+    const Q4sChunk<HELD>& chunk, unsigned c1, unsigned c2, unsigned c3
 ) {
-    unsigned* warp_count = (unsigned*)q4s_shared;          // [2][16]
-    unsigned* count_a = warp_count + 32;                    // [512]
-    unsigned* count_b = count_a + 512;                      // [512]
-    unsigned* shared_ties = count_b + 512;
-    int row = blockIdx.x;
+    unsigned n1 = 0u, n2 = 0u, n3 = 0u;
+    if (HELD > 0) {
+        #pragma unroll
+        for (int i = 0; i < HELD; ++i) {
+            unsigned key = chunk.held[i];
+            n1 += key >= c1 ? 1u : 0u;
+            n2 += key >= c2 ? 1u : 0u;
+            n3 += key >= c3 ? 1u : 0u;
+        }
+    } else {
+        for (int b = chunk.lo; b < chunk.hi; ++b) {
+            unsigned key = chunk.keys[b];
+            n1 += key >= c1 ? 1u : 0u;
+            n2 += key >= c2 ? 1u : 0u;
+            n3 += key >= c3 ? 1u : 0u;
+        }
+    }
+    return (unsigned long long)n1 | ((unsigned long long)n2 << 21)
+        | ((unsigned long long)n3 << 42);
+}
+
+// A bit pattern that the `keep` best of a thread block's keys reach and no
+// more than its ties do: the selection's threshold — the largest such, or
+// one that exactly `keep` keys reach, whichever the bisection meets first.
+// No score is negative, so a score's order is its bits'.
+//
+// Bisected two bits a pass: a thread counts its own chunk against the three
+// candidates those bits allow, a warp sums its lanes, and every warp adds
+// the warps' counts for itself from one of two arrays that alternate by
+// pass, so a pass is one barrier. The largest candidate that `keep` keys
+// reach is what two passes of one bit would have chosen.
+//
+// shared: the first 2 * 16 * 2 words.
+template<int HELD>
+__device__ __forceinline__ unsigned q4s_pick_threshold(
+    const Q4sChunk<HELD>& chunk, int visible, int keep
+) {
+    unsigned long long* warp_count = (unsigned long long*)q4s_shared;   // [2][16]
+    int warps = blockDim.x >> 5;
+    int lane = threadIdx.x & 31;
+    int warp = threadIdx.x >> 5;
+    const unsigned long long field = (1ull << 21) - 1ull;
+    unsigned threshold = 0u;
+    for (int bit = 30; bit >= 0; bit -= 2) {
+        unsigned c1 = threshold | (1u << bit);
+        unsigned c2 = threshold | (2u << bit);
+        unsigned c3 = threshold | (3u << bit);
+        unsigned long long n = q4s_pick_count(chunk, c1, c2, c3);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) n += __shfl_xor_sync(0xffffffff, n, off);
+        unsigned long long* mine = warp_count + ((bit >> 1) & 1) * 16;
+        if (lane == 0) mine[warp] = n;
+        __syncthreads();
+        // A lane a warp's count, summed across the lanes: sixteen loads a
+        // warp where a loop is sixteen a thread. A field holds any count of
+        // fewer than 2^21 blocks.
+        unsigned long long c = lane < warps ? mine[lane] : 0ull;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) c += __shfl_xor_sync(0xffffffff, c, off);
+        unsigned t1 = (unsigned)(c & field);
+        unsigned t2 = (unsigned)((c >> 21) & field);
+        unsigned t3 = (unsigned)(c >> 42);
+        unsigned reached = (unsigned)visible;
+        if (t3 >= (unsigned)keep) { threshold = c3; reached = t3; }
+        else if (t2 >= (unsigned)keep) { threshold = c2; reached = t2; }
+        else if (t1 >= (unsigned)keep) { threshold = c1; reached = t1; }
+        // Exactly `keep` keys at or above it: they are the selection, and
+        // the bits below cannot change which they are.
+        if (reached == (unsigned)keep) break;
+    }
+    return threshold;
+}
+
+// What the threads before this one counted, and what the whole block did:
+// `mine` summed over the earlier threads into `*before`, over all of them
+// into `*all`. Its warp's by a scan, the warps before it from their totals
+// in `totals`, sixteen words of shared memory. One barrier.
+__device__ __forceinline__ void q4s_pick_scan(
+    unsigned mine, unsigned* totals, unsigned* before, unsigned* all
+) {
+    int warps = blockDim.x >> 5;
+    int lane = threadIdx.x & 31;
+    int warp = threadIdx.x >> 5;
+    unsigned scan = mine;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        unsigned a = __shfl_up_sync(0xffffffff, scan, off);
+        if (lane >= off) scan += a;
+    }
+    if (lane == 31) totals[warp] = scan;
+    __syncthreads();
+    unsigned sum = 0u, earlier = scan - mine;
+    for (int w = 0; w < warps; ++w) {
+        unsigned a = totals[w];
+        sum += a;
+        if (w < warp) earlier += a;
+    }
+    *before = earlier;
+    *all = sum;
+}
+
+// The selection a threshold names, written ascending: everything above it,
+// and the earliest of those at it until `keep` are.
+//
+// Each thread's place in the output is a prefix sum over the threads
+// before it; one thread walking all 512 was most of what a shallow
+// selection cost.
+//
+// shared: words 64 to 96.
+template<int HELD>
+__device__ __forceinline__ void q4s_pick_write(
+    const Q4sChunk<HELD>& chunk, unsigned threshold, int keep, int* __restrict__ o
+) {
+    unsigned* warp_above = (unsigned*)q4s_shared + 64;                   // [16]
+    unsigned* warp_at = warp_above + 16;                                 // [16]
+    int lo = chunk.lo, hi = chunk.hi;
+    unsigned above = 0u, at = 0u;
+    if (HELD > 0) {
+        #pragma unroll
+        for (int i = 0; i < HELD; ++i) {
+            unsigned key = chunk.held[i];
+            above += key > threshold ? 1u : 0u;
+            at += (lo + i < hi && key == threshold) ? 1u : 0u;
+        }
+    } else {
+        for (int b = lo; b < hi; ++b) {
+            unsigned key = chunk.keys[b];
+            above += key > threshold ? 1u : 0u;
+            at += key == threshold ? 1u : 0u;
+        }
+    }
+    unsigned offset, all_above, before, all_at;
+    q4s_pick_scan(above, warp_above, &offset, &all_above);
+    q4s_pick_scan(at, warp_at, &before, &all_at);
+    // A thread's ties are taken until `ties` of them are: those the threads
+    // before it took are the ties before it, up to that many.
+    unsigned ties = (unsigned)keep - all_above;
+    offset += before < ties ? before : ties;
+    if (HELD > 0) {
+        #pragma unroll
+        for (int i = 0; i < HELD; ++i) {
+            if (lo + i < hi) {
+                unsigned key = chunk.held[i];
+                if (key > threshold || (key == threshold && before < ties)) o[offset++] = lo + i;
+                if (key == threshold) ++before;
+            }
+        }
+    } else {
+        for (int b = lo; b < hi; ++b) {
+            unsigned key = chunk.keys[b];
+            if (key > threshold || (key == threshold && before < ties)) o[offset++] = b;
+            if (key == threshold) ++before;
+        }
+    }
+}
+
+template<int HELD>
+__device__ __forceinline__ void q4s_pick_chunk(
+    const unsigned* keys, int* __restrict__ o, int lo, int hi, int visible, int keep
+) {
+    Q4sChunk<HELD> chunk;
+    chunk.keys = keys;
+    chunk.lo = lo;
+    chunk.hi = hi;
+    chunk.load();
+    unsigned threshold = q4s_pick_threshold(chunk, visible, keep);
+    q4s_pick_write(chunk, threshold, keep, o);
+}
+
+// Keys a thread holds: sixteen while a row has at most 8,192 blocks
+// (32,768 positions), sixty-four to four times that, and none past it.
+#define Q4S_PICK_HELD 16
+#define Q4S_PICK_HELD_WIDE 64
+
+// `q4_index_select`'s selection for one row over the scores
+// `q4s_index_score` wrote: the `keep` best of its `visible` blocks,
+// ascending, ties to the earlier. One block of 512 threads.
+//
+// shared: 96 words.
+__device__ __forceinline__ void q4s_pick_row(
+    const unsigned* keys, int* __restrict__ o, int visible, int keep
+) {
     int tid = threadIdx.x;
     int threads = blockDim.x;
-    int warps = threads >> 5;
-    int visible = (*first_position + row + 1) / block;
-    int* o = out + (long long)row * keep;
     if (visible <= keep) {
         for (int b = tid; b < visible; b += threads) o[b] = b;
         return;
@@ -281,58 +544,26 @@ __global__ void q4s_index_pick(
     int chunk = (visible + threads - 1) / threads;
     int lo = tid * chunk;
     int hi = lo + chunk < visible ? lo + chunk : visible;
-    const unsigned* keys = (const unsigned*)(scores + (long long)row * stride);
+    if (chunk <= Q4S_PICK_HELD) q4s_pick_chunk<Q4S_PICK_HELD>(keys, o, lo, hi, visible, keep);
+    else if (chunk <= Q4S_PICK_HELD_WIDE)
+        q4s_pick_chunk<Q4S_PICK_HELD_WIDE>(keys, o, lo, hi, visible, keep);
+    else q4s_pick_chunk<0>(keys, o, lo, hi, visible, keep);
+}
 
-    unsigned threshold = 0u;
-    for (int bit = 31; bit >= 0; --bit) {
-        unsigned candidate = threshold | (1u << bit);
-        unsigned n = 0u;
-        for (int b = lo; b < hi; ++b) n += keys[b] >= candidate ? 1u : 0u;
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) n += __shfl_xor_sync(0xffffffff, n, off);
-        unsigned* mine = warp_count + (bit & 1) * 16;
-        if ((tid & 31) == 0) mine[tid >> 5] = n;
-        __syncthreads();
-        unsigned total = 0u;
-        for (int w = 0; w < warps; ++w) total += mine[w];
-        if (total >= (unsigned)keep) threshold = candidate;
-    }
-    // Everything above the threshold is kept, and the earliest of those at
-    // it until `keep` are.
-    unsigned above = 0u, at = 0u;
-    for (int b = lo; b < hi; ++b) {
-        unsigned key = keys[b];
-        above += key > threshold ? 1u : 0u;
-        at += key == threshold ? 1u : 0u;
-    }
-    count_a[tid] = above;
-    count_b[tid] = at;
-    __syncthreads();
-    if (tid == 0) {
-        unsigned all_above = 0u;
-        for (int c = 0; c < threads; ++c) all_above += count_a[c];
-        unsigned ties = (unsigned)keep - all_above;
-        unsigned offset = 0u, before = 0u;
-        for (int c = 0; c < threads; ++c) {
-            unsigned a = count_a[c], e = count_b[c];
-            unsigned after = before + e;
-            unsigned taken = (after < ties ? after : ties) - (before < ties ? before : ties);
-            count_a[c] = offset;
-            count_b[c] = before;
-            offset += a + taken;
-            before = after;
-        }
-        *shared_ties = ties;
-    }
-    __syncthreads();
-    unsigned ties = *shared_ties;
-    unsigned offset = count_a[tid];
-    unsigned before = count_b[tid];
-    for (int b = lo; b < hi; ++b) {
-        unsigned key = keys[b];
-        if (key > threshold || (key == threshold && before < ties)) o[offset++] = b;
-        if (key == threshold) ++before;
-    }
+extern "C" {
+
+// `q4s_pick_row` for each row of a pass.
+//
+// grid: (rows,). block: 512 threads.
+__global__ void q4s_index_pick(
+    const float* __restrict__ scores, int* __restrict__ out,
+    const int* __restrict__ first_position,
+    int block, int keep, int stride
+) {
+    int row = blockIdx.x;
+    int visible = (*first_position + row + 1) / block;
+    q4s_pick_row((const unsigned*)(scores + (long long)row * stride),
+                 out + (long long)row * keep, visible, keep);
 }
 
 }  // extern "C"

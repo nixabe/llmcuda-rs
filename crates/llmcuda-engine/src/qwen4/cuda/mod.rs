@@ -279,6 +279,9 @@ struct IndexerWeights {
     k_proj: Proj,
     q_norm: CudaSlice<f32>,
     k_norm: CudaSlice<f32>,
+    /// At least every block key's Euclidean norm: a key is normalized to a
+    /// root mean square of one and scaled by `k_norm`, then rotated.
+    key_bound: f32,
 }
 
 /// One device's Qwen4 weights.
@@ -589,11 +592,16 @@ impl Qwen4Model {
                     gdn.push(w)
                 }
                 LayerKind::GatedAttention => {
+                    let largest = loader
+                        .host_floats(Role::IndexerKNorm, l)?
+                        .iter()
+                        .fold(0.0f32, |m, w| m.max(w.abs()));
                     indexers.push(IndexerWeights {
                         q_proj: loader.proj(Role::IndexerQProj, l)?,
                         k_proj: loader.proj(Role::IndexerKProj, l)?,
                         q_norm: loader.floats(Role::IndexerQNorm, l)?,
                         k_norm: loader.floats(Role::IndexerKNorm, l)?,
+                        key_bound: largest * (indexer.dim as f32).sqrt() * 1.0001,
                     });
                     let build = if mtp_q8_0 && layer == config.num_layers {
                         GatedAttentionBlock::new_as_q8_0
@@ -825,19 +833,22 @@ impl<'a> Loader<'a> {
         })
     }
 
-    fn floats(&self, role: Role, layer: Option<u32>) -> Result<CudaSlice<f32>, Qwen4Error> {
+    fn host_floats(&self, role: Role, layer: Option<u32>) -> Result<Vec<f32>, Qwen4Error> {
         let (bytes, ty) = self.raw(role, layer)?;
         if ty != GgmlType::F32 {
             return Err(err(format!("{role} is {}, expected f32", ty.name())));
         }
-        let values: Vec<f32> = bytes
+        Ok(bytes
             .as_chunks::<4>()
             .0
             .iter()
             .copied()
             .map(f32::from_le_bytes)
-            .collect();
-        Cuda::upload(self.stream, &values).map_err(err)
+            .collect())
+    }
+
+    fn floats(&self, role: Role, layer: Option<u32>) -> Result<CudaSlice<f32>, Qwen4Error> {
+        Cuda::upload(self.stream, &self.host_floats(role, layer)?).map_err(err)
     }
 }
 
@@ -1009,8 +1020,16 @@ pub struct Qwen4Pass {
     /// indexer's rotation across threads. `None` for a pass wide enough to
     /// take the tensor cores.
     step: Option<Qwen4StepKernels>,
-    /// The indexer's selection in two launches, scored across the card.
+    /// The indexer's selection in two launches, scored across the card,
+    /// and a wide pass's block keys a block of the grid each.
     select: Qwen4SelectKernels,
+    /// Whether a wide pass's block keys are made on one block instead
+    /// (`LLMCUDA_QWEN4_POOL_SERIAL=1`): the same keys.
+    pool_serial: bool,
+    /// Whether a wide pass scores every block in fp32 instead of on the
+    /// tensor cores with the near ones settled in fp32
+    /// (`LLMCUDA_QWEN4_SCORE_FP32=1`): the same blocks.
+    score_fp32: bool,
     /// The fp16 tensor-core GEMM for the bf16 projections — the n-gram
     /// embedding's two and the indexer's two — in a pass wide enough to
     /// take the tensor cores.
@@ -1053,6 +1072,9 @@ pub struct Qwen4Pass {
     index_keys: CudaSlice<f32>,
     index_queries: CudaSlice<f32>,
     index_scores: CudaSlice<f32>,
+    /// The sequence's block keys in binary16, for a wide pass's
+    /// tensor-core scoring: rewritten a layer.
+    index_half: CudaSlice<u32>,
     index_blocks: CudaSlice<i32>,
     index_last: CudaSlice<i32>,
     index_last_host: Vec<i32>,
@@ -1190,6 +1212,8 @@ impl Qwen4Pass {
                 None
             },
             select: Qwen4SelectKernels::new(ctx).map_err(err)?,
+            pool_serial: std::env::var("LLMCUDA_QWEN4_POOL_SERIAL").as_deref() == Ok("1"),
+            score_fp32: std::env::var("LLMCUDA_QWEN4_SCORE_FP32").as_deref() == Ok("1"),
             half: {
                 // What a wide pass projects through bf16 tensors: the
                 // n-gram embedding into its key and value, and the mixed
@@ -1247,6 +1271,7 @@ impl Qwen4Pass {
             index_keys: zeros(tokens * model.indexer.dim)?,
             index_queries: zeros(tokens * model.indexer.heads * model.indexer.dim)?,
             index_scores: zeros(1)?,
+            index_half: Cuda::alloc_zeros::<u32>(stream, 1).map_err(err)?,
             index_blocks: Cuda::alloc_zeros::<i32>(stream, tokens * model.indexer.keep)
                 .map_err(err)?,
             index_last: Cuda::alloc_zeros::<i32>(stream, tokens).map_err(err)?,
@@ -1413,6 +1438,13 @@ impl Qwen4Pass {
                 self.index_scores =
                     Cuda::alloc_zeros::<f32>(stream, self.tokens * (max_seq / ix.block))
                         .map_err(err)?;
+                if Qwen4SelectKernels::settles(ix, self.tokens) {
+                    self.index_half = Cuda::alloc_zeros::<u32>(
+                        stream,
+                        Qwen4SelectKernels::half_len(ix, max_seq / ix.block),
+                    )
+                    .map_err(err)?;
+                }
                 if self.masked.is_some() {
                     self.mask_words = MaskedAttention::mask_words(ix, max_seq);
                     self.index_mask = Cuda::alloc_zeros::<u32>(
@@ -2320,7 +2352,20 @@ impl Qwen4Pass {
                 state.position,
                 t,
             ),
-            None => self.q4.index_pool(
+            // A wide pass completes hundreds of blocks: a block of the grid
+            // each. `LLMCUDA_QWEN4_POOL_SERIAL=1` walks them on one, for A/B.
+            None if self.pool_serial => self.q4.index_pool(
+                stream,
+                pool_ix,
+                &self.index_keys,
+                partial,
+                pooled,
+                &w.k_norm,
+                &state.slot_view,
+                state.position,
+                t,
+            ),
+            None => self.select.index_pool(
                 stream,
                 pool_ix,
                 &self.index_keys,
@@ -2397,20 +2442,44 @@ impl Qwen4Pass {
                 )
                 .map_err(err)?;
         }
-        self.select
-            .index_select(
-                stream,
-                ix,
-                &self.index_queries,
-                pooled,
-                &mut self.index_scores,
-                &mut self.index_blocks,
-                &state.slot_view,
-                state.position,
-                t,
-                self.max_positions / ix.block,
-            )
-            .map_err(err)?;
+        let stride = self.max_positions / ix.block;
+        if !self.score_fp32
+            && Qwen4SelectKernels::settles(ix, t)
+            && Qwen4SelectKernels::half_serves(w.key_bound)
+            && self.index_half.len() >= Qwen4SelectKernels::half_len(ix, stride)
+        {
+            self.select
+                .index_select_settled(
+                    stream,
+                    ix,
+                    &self.index_queries,
+                    pooled,
+                    &mut self.index_half,
+                    &mut self.index_scores,
+                    &mut self.index_blocks,
+                    &state.slot_view,
+                    state.position,
+                    t,
+                    stride,
+                    w.key_bound,
+                )
+                .map_err(err)?;
+        } else {
+            self.select
+                .index_select(
+                    stream,
+                    ix,
+                    &self.index_queries,
+                    pooled,
+                    &mut self.index_scores,
+                    &mut self.index_blocks,
+                    &state.slot_view,
+                    state.position,
+                    t,
+                    stride,
+                )
+                .map_err(err)?;
+        }
         for (i, last) in self.index_last_host.iter_mut().enumerate() {
             *last = ix.rows_read(state.position + i) as i32 - 1;
         }

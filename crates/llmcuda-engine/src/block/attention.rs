@@ -1119,6 +1119,9 @@ pub struct SparseRead<'a> {
     /// The one-launch read a pass of at least a query tile takes instead of
     /// gathering, when the caller built it.
     pub masked: Option<MaskedRead<'a>>,
+    /// The narrower pass's read, its rows a launch together in place of a
+    /// gather and a read each, when the caller built it.
+    pub read: Option<BatchRead<'a>>,
 }
 
 /// The masked tensor-core read's kernels and its bitmap scratch,
@@ -1147,6 +1150,29 @@ pub struct SparseBatch<'a> {
     /// The gathered rows, reused by one sequence after another.
     pub keys: &'a mut CudaSlice<u16>,
     pub values: &'a mut CudaSlice<u16>,
+    /// Every sequence's read in one launch, in place of a gather and a read
+    /// a sequence, when the caller built it.
+    pub read: Option<BatchRead<'a>>,
+}
+
+/// The one-launch read of several query rows, each over the rows of a
+/// cache its block list names
+/// ([`Qwen4SelectKernels::read_batch_raw`](llmcuda_cuda::kernels::qwen4_step::Qwen4SelectKernels::read_batch_raw)):
+/// its kernels, what each row reads, and partials for a launch of them. The
+/// rows are a batched step's sequences, each with its own cache, or the
+/// rows of one sequence's narrow pass. Offer it only where
+/// [`GatedAttentionBlock::batch_read_geometry`] says the block takes it.
+pub struct BatchRead<'a> {
+    pub kernels: &'a llmcuda_cuda::kernels::qwen4_step::Qwen4SelectKernels,
+    /// `[rows][3]`: the cache rows a row's block list names, the cache row
+    /// the rest of its run starts at, and the rows it reads. A row that
+    /// reads densely names none and starts at zero.
+    pub shape: &'a CudaSlice<i32>,
+    /// `[rows a launch][splits][q_heads]` partials, for as many rows as a
+    /// launch carries
+    /// ([`BATCH_SLOTS`](llmcuda_cuda::kernels::qwen4_step::BATCH_SLOTS)) or
+    /// the pass has.
+    pub partials: &'a mut AttnDecodeScratch,
 }
 
 impl GatedAttentionBlock {
@@ -1668,6 +1694,27 @@ impl GatedAttentionBlock {
         )
     }
 
+    /// The geometry [`BatchRead`]'s kernel reads at, when it is the read
+    /// this block otherwise makes a row at a time: a binary16 cache in the
+    /// shape the split warp read takes, at every depth a row of `ix` reads
+    /// — its gathered run, or all of a sequence still short of its budget.
+    pub fn batch_read_geometry(
+        &self,
+        ix: llmcuda_cuda::kernels::qwen4::Indexer,
+    ) -> Option<llmcuda_cuda::kernels::qwen4_step::ReadGeometry> {
+        use llmcuda_cuda::kernels::qwen4_step::{Qwen4SelectKernels, ReadGeometry};
+        let mixer = &self.kernels.mixer;
+        let splits = mixer.warp_decode_splits(ix.max_rows_read())?;
+        let geometry = ReadGeometry {
+            q_heads: self.q_heads,
+            kv_heads: self.kv_heads,
+            head_dim: self.head_dim,
+            scale: mixer.scale(),
+            splits,
+        };
+        Qwen4SelectKernels::reads(ix, geometry).then_some(geometry)
+    }
+
     /// [`Self::forward`], with each query row reading only the cache rows
     /// `sparse` names for it instead of every earlier position (`qwen4exp`
     /// past its indexer's budget).
@@ -2095,6 +2142,74 @@ impl GatedAttentionBlock {
                 positions,
                 read.skip,
             )?;
+        } else if let Some(SparseRead {
+            indexer,
+            blocks,
+            read: Some(read),
+            ..
+        }) = sparse
+        {
+            // A launch for as many rows as it carries, each reading this
+            // cache through its own block list, and one for their merges.
+            use llmcuda_cuda::kernels::qwen4_step::BATCH_SLOTS;
+            let ix = indexer;
+            let geometry =
+                self.batch_read_geometry(ix)
+                    .ok_or(AttentionBlockError::BufferShape {
+                        what: "attention geometry for the one-launch read",
+                        expected: 0,
+                        actual: self.head_dim,
+                    })?;
+            let (k_at, v_at) = (
+                Cuda::address(&cache.k, stream).raw(),
+                Cuda::address(&cache.v, stream).raw(),
+            );
+            for first in (0..t).step_by(BATCH_SLOTS) {
+                let n = (t - first).min(BATCH_SLOTS);
+                // SAFETY: rows `first..first + n` of the `[t][q_dim]` query
+                // and output, of `[t][keep]` and of `[t][3]`, which the
+                // scratch sizes or the kernel's own length checks cover.
+                let (q_n, mut pregate_n, blocks_n, shape_n) = unsafe {
+                    (
+                        crate::viewslice::subslice(
+                            stream,
+                            &sc.query_roped,
+                            first * q_dim,
+                            n * q_dim,
+                        ),
+                        crate::viewslice::subslice(stream, &sc.pregate, first * q_dim, n * q_dim),
+                        crate::viewslice::subslice(stream, blocks, first * ix.keep, n * ix.keep),
+                        crate::viewslice::subslice(stream, read.shape, first * 3, n * 3),
+                    )
+                };
+                let (acc, m, l) = read.partials.partials_mut();
+                // SAFETY: the one cache, live and binary16, a slot a row;
+                // the rows its shapes and block lists name are at or below
+                // the pass's own positions, appended above.
+                unsafe {
+                    read.kernels.read_batch_raw(
+                        stream,
+                        ix,
+                        geometry,
+                        &q_n,
+                        acc,
+                        m,
+                        l,
+                        &blocks_n,
+                        &shape_n,
+                        &[k_at; BATCH_SLOTS][..n],
+                        &[v_at; BATCH_SLOTS][..n],
+                    )
+                }
+                .map_err(AttentionBlockError::Sparse)?;
+                k.mixer.decode_combine_batch(
+                    stream,
+                    read.partials,
+                    &mut pregate_n,
+                    n,
+                    geometry.splits,
+                )?;
+            }
         } else if let Some(sparse) = sparse {
             let ix = sparse.indexer;
             for i in 0..t {
@@ -2502,9 +2617,66 @@ impl GatedAttentionBlock {
             }
         }
 
+        // 9, for `qwen4exp`'s batched step: every sequence's read in one
+        // launch and their merges in another, each sequence a plane of the
+        // grid reading its own cache through its block list. A gather and a
+        // read a sequence, one after another, is what follows otherwise;
+        // the partials and so the output are the same.
+        let mut read_all = false;
+        if let Some(sp) = sparse.as_mut()
+            && let Some(read) = sp.read.as_mut()
+        {
+            let geometry = self
+                .batch_read_geometry(sp.indexer)
+                .filter(|_| batched_rope_append && secondary_streams.is_empty())
+                .ok_or(AttentionBlockError::BufferShape {
+                    what: "sequences the one-launch read carries",
+                    expected: llmcuda_cuda::kernels::attention::STEP_SLOTS,
+                    actual: n,
+                })?;
+            let k_ptrs: Vec<u64> = caches
+                .iter()
+                .map(|c| Cuda::address(&c.k, stream).raw())
+                .collect();
+            let v_ptrs: Vec<u64> = caches
+                .iter()
+                .map(|c| Cuda::address(&c.v, stream).raw())
+                .collect();
+            let (acc, m, l) = read.partials.partials_mut();
+            // SAFETY: each cache pointer is a live binary16 cache of
+            // `max_seq` rows, held mutably through `caches` for this call
+            // and checked above; the caller's shapes and block lists name
+            // rows up to the sequence's position, which the step's append
+            // has just written.
+            unsafe {
+                read.kernels.read_batch_raw(
+                    stream,
+                    sp.indexer,
+                    geometry,
+                    &sc.query_roped,
+                    acc,
+                    m,
+                    l,
+                    sp.blocks,
+                    read.shape,
+                    &k_ptrs,
+                    &v_ptrs,
+                )
+            }
+            .map_err(AttentionBlockError::Sparse)?;
+            k.mixer.decode_combine_batch(
+                stream,
+                read.partials,
+                &mut sc.pregate,
+                n,
+                geometry.splits,
+            )?;
+            read_all = true;
+        }
+
         debug_assert!(secondary_streams.is_empty() || secondary_streams.len() == n - 1);
         debug_assert_eq!(joins.len(), secondary_streams.len());
-        if let Some(fork) = fork.filter(|_| !secondary_streams.is_empty()) {
+        if let Some(fork) = fork.filter(|_| !secondary_streams.is_empty() && !read_all) {
             Cuda::record_event(fork, stream)?;
             for secondary in secondary_streams {
                 Cuda::wait_event(secondary, fork)?;
@@ -2514,7 +2686,7 @@ impl GatedAttentionBlock {
         // Queue auxiliary rows first so they are ready to issue as soon as
         // the main stream reaches the fork. Row zero is submitted last on
         // the already-busy main stream.
-        for i in (0..n).rev() {
+        for i in (0..if read_all { 0 } else { n }).rev() {
             let sequence_stream = if i == 0 || secondary_streams.is_empty() {
                 stream
             } else {
@@ -2638,7 +2810,7 @@ impl GatedAttentionBlock {
                 Cuda::record_event(&joins[i - 1], sequence_stream)?;
             }
         }
-        for join in joins {
+        for join in joins.iter().filter(|_| !read_all) {
             Cuda::wait_event(stream, join)?;
         }
 

@@ -58,6 +58,7 @@ use crate::block::half::HalfStage;
 use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream};
 use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
 use llmcuda_cuda::Cuda;
+use llmcuda_cuda::kernels::attention::AttnDecodeScratch;
 use llmcuda_cuda::kernels::hgemm::{HalfWeight, bf16_half_exponent};
 use llmcuda_cuda::kernels::lm_head::{
     ARGMAX_BLOCKS, HeadFormat, HeadTensor, LmHeadGeometry, LmHeadKernels,
@@ -65,7 +66,7 @@ use llmcuda_cuda::kernels::lm_head::{
 use llmcuda_cuda::kernels::qwen4::{EngramShape, Indexer, Qwen4Kernels, Streams};
 use llmcuda_cuda::kernels::qwen4_attn::{self, MaskedAttention};
 use llmcuda_cuda::kernels::qwen4_step::{
-    INDEX_POOL_MAX_POSITIONS, Qwen4SelectKernels, Qwen4StepKernels, SplitMatrix,
+    BATCH_SLOTS, INDEX_POOL_MAX_POSITIONS, Qwen4SelectKernels, Qwen4StepKernels, SplitMatrix,
 };
 use llmcuda_gguf::{GgmlType, GgufFile};
 use llmcuda_kernels::quant;
@@ -75,8 +76,8 @@ use llmcuda_model::{EngramConfig, ModelConfig};
 use smallvec::SmallVec;
 
 use crate::block::attention::{
-    AttentionKernelSet, AttentionLayerWeights, AttnScratch, GatedAttentionBlock, KvCache,
-    MaskedRead, RopeSource, SparseBatch, SparseRead,
+    AttentionKernelSet, AttentionLayerWeights, AttnScratch, BatchRead, GatedAttentionBlock,
+    KvCache, MaskedRead, RopeSource, SparseBatch, SparseRead,
 };
 use crate::block::gdn::{
     GdnBlock, GdnGeometry, GdnLayerInt8, GdnLayerWeights, GdnState, ProjQuant, Projection,
@@ -1065,6 +1066,19 @@ pub struct Qwen4Pass {
     batch: Option<BatchHead>,
     /// Which sequences of a batched step read sparsely at the layer running.
     batch_sparse: Vec<bool>,
+    /// Whether a batched step runs what belongs to a sequence — its
+    /// indexer's pool and selection, its attention read — a sequence at a
+    /// time (`LLMCUDA_QWEN4_BATCH_SERIAL=1`), where it otherwise runs each
+    /// for every sequence in one launch: the same tokens, for A/B.
+    batch_serial: bool,
+    /// The one-launch attention read of a narrow pass's rows or a batched
+    /// step's sequences (`Qwen4SelectKernels::read_batch_raw`), where the
+    /// attention blocks take it and `LLMCUDA_QWEN4_READ_SERIAL=1` does not
+    /// ask for a gather and a read a row: partials for a launch of rows,
+    /// and what each row reads, `[rows][3]` — the cache rows its block list
+    /// names, the row the rest start at, and the rows read.
+    read: Option<(AttnDecodeScratch, CudaSlice<i32>)>,
+    read_shape_host: Vec<i32>,
 
     /// Longest sequence the indexer's score scratch covers; see
     /// [`Self::reserve`].
@@ -1202,6 +1216,28 @@ impl Qwen4Pass {
         let emb = e.map_or(0, |e| e.embedding());
         let heads = e.map_or(0, |e| e.heads);
         let engram_wide = if e.is_some() { tokens * wide } else { 0 };
+        let read = {
+            let serial = std::env::var("LLMCUDA_QWEN4_READ_SERIAL").as_deref() == Ok("1");
+            // Wider passes read through the mask; the rows of a piece
+            // narrower than a query tile are what this serves.
+            let rows = tokens.min(qwen4_attn::MIN_ROWS);
+            match attention.first() {
+                Some(block) if !serial && block.batch_read_geometry(model.indexer).is_some() => {
+                    let a = config.attention;
+                    Some((
+                        AttnDecodeScratch::new_batch(
+                            stream,
+                            a.q_heads as usize,
+                            a.head_dim as usize,
+                            rows.min(BATCH_SLOTS),
+                        )
+                        .map_err(err)?,
+                        Cuda::alloc_zeros::<i32>(stream, rows * 3).map_err(err)?,
+                    ))
+                }
+                _ => None,
+            }
+        };
         Ok(Self {
             tokens,
             rows: tokens,
@@ -1267,6 +1303,9 @@ impl Qwen4Pass {
             logits: zeros(config.vocab_size as usize)?,
             batch: None,
             batch_sparse: Vec::with_capacity(tokens.min(64)),
+            batch_serial: std::env::var("LLMCUDA_QWEN4_BATCH_SERIAL").as_deref() == Ok("1"),
+            read,
+            read_shape_host: Vec::with_capacity(tokens.min(qwen4_attn::MIN_ROWS) * 3),
             max_positions: 0,
             index_keys: zeros(tokens * model.indexer.dim)?,
             index_queries: zeros(tokens * model.indexer.heads * model.indexer.dim)?,
@@ -1818,6 +1857,16 @@ impl Qwen4Pass {
                             }),
                             None => None,
                         },
+                        read: match self.read.as_mut() {
+                            Some((partials, shape)) if self.rows < qwen4_attn::MIN_ROWS => {
+                                Some(BatchRead {
+                                    kernels: &self.select,
+                                    shape,
+                                    partials,
+                                })
+                            }
+                            _ => None,
+                        },
                     },
                 )
                 .map_err(err)?;
@@ -1968,6 +2017,13 @@ impl Qwen4Pass {
             let pos = state.position as i32;
             Cuda::copy_from_host(stream, &[pos, pos], &mut state.d_position, 0).map_err(err)?;
         }
+        // What each sequence's attention reads this step is its position's
+        // to say, the same at every layer: once a step.
+        let batched = !self.batch_serial && t <= BATCH_SLOTS;
+        let read_together = batched && t < qwen4_attn::MIN_ROWS && self.read.is_some();
+        if read_together {
+            self.upload_read_shape(stream, model.indexer, states.iter().map(|s| s.position))?;
+        }
         self.embed(stream, model)?;
         Cuda::copy_all(stream, &self.zero_wide, &mut self.residual).map_err(err)?;
         self.combine(stream, g, BlockOut::Embedding, true)?;
@@ -2036,6 +2092,14 @@ impl Qwen4Pass {
                                 last_row: &self.index_last,
                                 keys: &mut self.gathered.k,
                                 values: &mut self.gathered.v,
+                                read: match self.read.as_mut().filter(|_| read_together) {
+                                    Some((partials, shape)) => Some(BatchRead {
+                                        kernels: &self.select,
+                                        shape,
+                                        partials,
+                                    }),
+                                    None => None,
+                                },
                             },
                         )
                         .map_err(err)?;
@@ -2172,6 +2236,9 @@ impl Qwen4Pass {
             )
             .map_err(err)?;
         self.batch_sparse.clear();
+        if !self.batch_serial && t <= BATCH_SLOTS {
+            return self.index_batch_together(stream, model, states, slot);
+        }
         for (i, state) in states.iter_mut().enumerate() {
             let Qwen4State {
                 index,
@@ -2247,6 +2314,104 @@ impl Qwen4Pass {
         }
         Cuda::copy_from_host(stream, &self.index_last_host, &mut self.index_last, 0)
             .map_err(err)?;
+        Ok(())
+    }
+
+    /// [`Self::index_batch`] after its key projection, with every
+    /// sequence's pool in one launch and, where any reads sparsely, their
+    /// query rotations in one, their scorings in one and their picks in
+    /// one: a sequence a plane of each grid, its block keys, carry and
+    /// position riding in as pointers. The same keys and the same blocks.
+    fn index_batch_together(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &Qwen4Model,
+        states: &mut [&mut Qwen4State],
+        slot: usize,
+    ) -> Result<(), Qwen4Error> {
+        let (t, ix, n) = (self.rows, model.indexer, model.streams.hidden);
+        let w = &model.indexers[slot];
+        let address = |buffer: &CudaSlice<f32>| Cuda::address(buffer, stream).raw();
+        type Slots = SmallVec<[u64; BATCH_SLOTS]>;
+        let (mut pooled, mut partial, mut positions) = (Slots::new(), Slots::new(), Slots::new());
+        let mut most_visible = 0usize;
+        for state in states.iter() {
+            if state.max_seq > self.max_positions {
+                return Err(err(format!(
+                    "this pass reserved score scratch for sequences of up to {} positions, not {}",
+                    self.max_positions, state.max_seq
+                )));
+            }
+            let (keys, carry) = &state.index[slot];
+            if keys.len() < ix.visible(state.position) * ix.dim || carry.len() < ix.dim {
+                return Err(err("a sequence's indexer keys are short of its position"));
+            }
+            pooled.push(address(keys));
+            partial.push(address(carry));
+            positions.push(Cuda::address(&*state.slot_view, stream).raw());
+            most_visible = most_visible.max(ix.visible(state.position));
+            self.batch_sparse.push(!ix.is_dense(state.position));
+        }
+        if self.read.is_none() {
+            // A gather and a read a sequence follow, and each read is told
+            // its query's place in the run gathered for it.
+            for (last, state) in self.index_last_host.iter_mut().zip(states.iter()) {
+                *last = ix.rows_read(state.position) as i32 - 1;
+            }
+            Cuda::copy_from_host(stream, &self.index_last_host, &mut self.index_last, 0)
+                .map_err(err)?;
+        }
+        // SAFETY: each pointer is a buffer of one of `states`, which are
+        // distinct sequences borrowed mutably for this call: its carry of
+        // `dim` floats, its block keys through the block its position
+        // completes (checked above), and its device position.
+        unsafe {
+            self.select.index_pool_batch_raw(
+                stream,
+                ix,
+                &self.index_keys,
+                &w.k_norm,
+                &partial,
+                &pooled,
+                &positions,
+            )
+        }
+        .map_err(err)?;
+        if !self.batch_sparse.contains(&true) {
+            return Ok(());
+        }
+        let width = ix.heads * ix.dim;
+        self.gdn
+            .project(
+                stream,
+                w.q_proj.view()?,
+                &self.mixed,
+                &mut self.index_queries,
+                n,
+                width,
+                t,
+            )
+            .map_err(err)?;
+        // SAFETY: as above; the scores are a row a sequence of this pass's
+        // scratch, sized for the longest sequence it was reserved for.
+        unsafe {
+            self.select
+                .index_query_batch_raw(stream, ix, &mut self.index_queries, &w.q_norm, &positions)
+                .map_err(err)?;
+            self.select
+                .index_select_batch_raw(
+                    stream,
+                    ix,
+                    &self.index_queries,
+                    &mut self.index_scores,
+                    &mut self.index_blocks,
+                    self.max_positions / ix.block,
+                    most_visible,
+                    &pooled,
+                    &positions,
+                )
+                .map_err(err)?;
+        }
         Ok(())
     }
 
@@ -2480,12 +2645,50 @@ impl Qwen4Pass {
                 )
                 .map_err(err)?;
         }
+        if t < qwen4_attn::MIN_ROWS && self.read.is_some() {
+            // The one-launch read takes each row's shape, not its place in
+            // a gathered run.
+            let first = state.position;
+            self.upload_read_shape(stream, ix, first..first + t)?;
+            return Ok(true);
+        }
         for (i, last) in self.index_last_host.iter_mut().enumerate() {
             *last = ix.rows_read(state.position + i) as i32 - 1;
         }
         Cuda::copy_from_host(stream, &self.index_last_host, &mut self.index_last, 0)
             .map_err(err)?;
         Ok(true)
+    }
+
+    /// What the query at each of `positions` reads, into the one-launch
+    /// read's shapes: nothing its block list names and all of its cache
+    /// while it reads densely, and its list's rows and the open block's
+    /// after.
+    fn upload_read_shape(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        ix: Indexer,
+        positions: impl Iterator<Item = usize>,
+    ) -> Result<(), Qwen4Error> {
+        self.read_shape_host.clear();
+        for p in positions {
+            self.read_shape_host.extend(if ix.is_dense(p) {
+                [0, 0, p as i32 + 1]
+            } else {
+                [
+                    (ix.blocks_read(p) * ix.block) as i32,
+                    ix.tail_start(p) as i32,
+                    ix.rows_read(p) as i32,
+                ]
+            });
+        }
+        let Some((_, shape)) = self.read.as_mut() else {
+            return Err(err("the one-launch read was not reserved for this pass"));
+        };
+        if self.read_shape_host.len() > shape.len() {
+            return Err(err("more rows than the one-launch read was reserved for"));
+        }
+        Cuda::copy_from_host(stream, &self.read_shape_host, shape, 0).map_err(err)
     }
 
     /// Add a block's output to every stream of `self.residual`

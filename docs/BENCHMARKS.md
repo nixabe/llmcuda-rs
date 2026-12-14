@@ -2079,7 +2079,43 @@ same bits. A 2,048-row pass at 24,576 positions 1,065 → 904 ms, its
 attention blocks 419 → 268; prefill from 8,192 to 24,576 positions 2,225
 → 2,471 tok/s (`bench_qwen4`, one pair).
 
-A decode step keeps the gather: one row, 2,052 keys whatever the depth.
+A decode step reads through its block list: one row, 2,052 keys whatever
+the depth, each key's cache row found from the list as the split read
+walks its slice. Gathering the rows into a run first was two launches a
+layer for the same partials; without them, one sequence past the budget
+(`bench_qwen4` at 4,096 positions, `LLMCUDA_QWEN4_READ_SERIAL` alternating
+over three rounds of one process) **87.1–87.5 → 88.4–89.4 tok/s**, the
+same tokens. A narrow pass's rows — an MTP window's — take the same read,
+eight rows a launch. A key's cache row is known only once the list is
+read, so a warp that asked for a key as it reached it waited two loads
+with nothing to do; asked for a key ahead, the read is 47 → 42 us a launch
+(nsys, one sequence at 30,720 positions), the same bits.
+
+## `qwen4exp`: what belongs to a sequence is a plane of one launch
+
+A batched step reads the weights once for all its sequences, but what is a
+sequence's own — its indexer's block keys and carry, its selection, its
+caches — was launched a sequence at a time: a pool, a query rotation, a
+scoring, a pick, two gathers, a split read and its merge, for each
+sequence at each of ten attention layers. None of them is short of
+multiprocessors alone (a pick is one block, a read 192 warps), so three in
+a row waited on each other for nothing, and past the budget they were the
+part of a step that grew with the batch.
+
+Each is now one launch for the step, a sequence a plane of the grid, its
+buffers riding in as pointer slots as the rotation-and-append kernel's
+already did (`qwen4_step/batch.cuh`). The arithmetic and its order are the
+one-sequence kernels': block keys, selections and attention outputs are
+the same bits (`qwen4_cuda_kernels_differential.rs`), and a step generates
+the same tokens. `bench_qwen4`, three sequences, one process with
+`LLMCUDA_QWEN4_BATCH_SERIAL` alternating over three rounds: **157.4–158.7
+→ 180.5–183.4 tok/s** at 4,096 positions, where every sequence chooses its
+blocks, **149.6–150.5 → 173.8–176.0** at 28,672 (`--engram host`), and
+**182.3–184.4 → 189.8–192.8** at 1,024, where the read is all of it.
+
+This is not the concurrent read that was rejected (WHY NOT): streams of
+their own cost a fork, joins and waits a layer; a plane of a grid costs
+nothing.
 
 ## `qwen4exp`: a mixer is two launches, and its wide projection wants fp16
 

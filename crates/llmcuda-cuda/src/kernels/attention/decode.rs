@@ -171,6 +171,68 @@ impl AttentionKernels {
         Ok(())
     }
 
+    /// The key slices the scalar warp decode read splits a row's window
+    /// into, when that is the read [`Self::forward`] makes of one row over
+    /// `depth` keys: this geometry and a binary16 cache, and no tensor-core
+    /// decode at that depth. What a caller that writes the same partials
+    /// itself must match.
+    pub fn warp_decode_splits(&self, depth: usize) -> Option<usize> {
+        (self.decode_split_is_available()
+            && self.decode_warp_is_available()
+            && !self.kv.is_quantized()
+            && self.active_decode_mma(depth).is_none())
+        .then_some(WARP_DECODE_SPLITS)
+    }
+
+    /// Merge the per-split partials of `sequences` one-row reads into `out`
+    /// (`[sequences][q_heads][head_dim]`), a sequence a plane of the grid:
+    /// [`Self::decode`]'s merge for each, in one launch. `dec` holds
+    /// `[sequences][splits][q_heads]` partials.
+    pub fn decode_combine_batch(
+        &self,
+        stream: &Arc<CudaStream>,
+        dec: &AttnDecodeScratch,
+        out: &mut CudaSlice<f32>,
+        sequences: usize,
+        splits: usize,
+    ) -> Result<(), AttentionError> {
+        let partials = sequences * splits * self.q_heads;
+        Self::expect_at_least(
+            "batch merge partial sums",
+            dec.acc.len(),
+            partials * self.head_dim,
+        )?;
+        Self::expect_at_least("batch merge partial maxima", dec.m.len(), partials)?;
+        Self::expect_at_least("batch merge partial normalizers", dec.l.len(), partials)?;
+        Self::expect_at_least(
+            "batch merge output",
+            out.len(),
+            sequences * self.q_heads * self.head_dim,
+        )?;
+        if sequences == 0 {
+            return Ok(());
+        }
+        let (qh, hd, splits) = (self.q_heads as i32, self.head_dim as i32, splits as i32);
+        let mut b = Cuda::launch(stream, &self.decode_combine_k2_batch);
+        b.arg(&dec.acc)
+            .arg(&dec.m)
+            .arg(&dec.l)
+            .arg(out)
+            .arg(&qh)
+            .arg(&hd)
+            .arg(&splits);
+        // SAFETY: one block a sequence and head, a thread a dimension,
+        // inside the partials and the output checked above.
+        unsafe {
+            b.launch(LaunchDims {
+                grid_dim: (self.q_heads as u32, sequences as u32, 1),
+                block_dim: (self.head_dim as u32, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }?;
+        Ok(())
+    }
+
     /// The cache formats this kernel set reads and writes.
     pub fn kv_formats(&self) -> KvFormats {
         self.kv

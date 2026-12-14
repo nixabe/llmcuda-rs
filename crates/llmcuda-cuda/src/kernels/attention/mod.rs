@@ -476,6 +476,19 @@ impl AttnDecodeScratch {
     pub fn bytes(&self) -> usize {
         (self.acc.len() + self.m.len() + self.l.len()) * size_of::<f32>()
     }
+
+    /// The partial sums, maxima and normalizers, for a split read that is
+    /// not one of [`AttentionKernels`]' to write and
+    /// [`AttentionKernels::decode_combine_batch`] to merge.
+    pub fn partials_mut(
+        &mut self,
+    ) -> (
+        &mut CudaSlice<f32>,
+        &mut CudaSlice<f32>,
+        &mut CudaSlice<f32>,
+    ) {
+        (&mut self.acc, &mut self.m, &mut self.l)
+    }
 }
 
 /// Compiled Gated Attention kernels for one head geometry.

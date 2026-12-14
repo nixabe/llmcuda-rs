@@ -537,6 +537,387 @@ fn the_wide_pool_writes_what_the_one_block_kernel_writes() {
     }
 }
 
+/// A batched step's indexer, a sequence a plane of each launch
+/// (`Qwen4SelectKernels::index_*_batch_raw`), against the one-sequence
+/// kernels run a sequence at a time: the same block keys and carry, the
+/// same rotated queries, the same scores and the same blocks, to the bit.
+/// Three sequences at unrelated positions: one whose position completes a
+/// block and reads sparsely, one mid-block and sparse, one still dense.
+#[test]
+fn the_batched_indexer_is_the_one_sequence_kernels_a_plane_each() {
+    use llmcuda_cuda::kernels::qwen4_step::{Qwen4SelectKernels, Qwen4StepKernels};
+
+    let Some(ctx) = setup() else { return };
+    let stream = ctx.default_stream();
+    let step = Qwen4StepKernels::new(&ctx).expect("step kernels compile");
+    let select = Qwen4SelectKernels::new(&ctx).expect("selection kernels compile");
+    let ix = Indexer { keep: 9, ..IX };
+    // The last position of a block far past the budget, the middle of one,
+    // and one with fewer blocks than are kept.
+    let positions = [50 * ix.block + 3, 131 * ix.block + 1, 4 * ix.block + 2];
+    let n = positions.len();
+    let stride = 512usize;
+    let width = ix.heads * ix.dim;
+    let mut rng = Xorshift64Star::new(0xBA7C_4ED1);
+    let raw = rng.vec_f32(n * ix.dim, -1.0, 1.0);
+    let queries = rng.vec_f32(n * width, -1.0, 1.0);
+    let k_norm = Cuda::upload(&stream, &rng.vec_f32(ix.dim, 0.5, 1.5)).unwrap();
+    let q_norm = Cuda::upload(&stream, &rng.vec_f32(ix.dim, 0.5, 1.5)).unwrap();
+    // Each sequence's block keys so far, with two equal so that a tie
+    // straddles the threshold, and its carry.
+    let keys: Vec<Vec<f32>> = positions
+        .iter()
+        .map(|&p| {
+            let blocks = ix.visible(p).max(1);
+            let mut keys = rng.vec_f32(blocks * ix.dim, -1.0, 1.0);
+            if blocks > 12 {
+                let (a, b) = (7 * ix.dim, 11 * ix.dim);
+                keys.copy_within(a..a + ix.dim, b);
+            }
+            keys
+        })
+        .collect();
+    let carries: Vec<Vec<f32>> = (0..n).map(|_| rng.vec_f32(ix.dim, -1.0, 1.0)).collect();
+    let d_raw = Cuda::upload(&stream, &raw).unwrap();
+    let d_pos: Vec<_> = positions
+        .iter()
+        .map(|&p| Cuda::upload(&stream, &[p as i32]).unwrap())
+        .collect();
+
+    // (block keys, carry) a sequence, the rotated queries, the scores of the
+    // sparse rows' visible blocks, and the blocks picked.
+    type Out = (
+        Vec<Vec<f32>>,
+        Vec<Vec<f32>>,
+        Vec<f32>,
+        Vec<Vec<f32>>,
+        Vec<i32>,
+    );
+    let run = |together: bool| -> Out {
+        let mut pooled: Vec<_> = keys
+            .iter()
+            .map(|k| Cuda::upload(&stream, k).unwrap())
+            .collect();
+        let mut partial: Vec<_> = carries
+            .iter()
+            .map(|c| Cuda::upload(&stream, c).unwrap())
+            .collect();
+        let mut d_q = Cuda::upload(&stream, &queries).unwrap();
+        let mut scores = Cuda::alloc_zeros::<f32>(&stream, n * stride).unwrap();
+        let mut blocks = Cuda::alloc_zeros::<i32>(&stream, n * ix.keep).unwrap();
+        if together {
+            let address = |b: &cudarc::driver::CudaSlice<f32>| Cuda::address(b, &stream).raw();
+            let pooled_at: Vec<u64> = pooled.iter().map(address).collect();
+            let partial_at: Vec<u64> = partial.iter().map(address).collect();
+            let pos_at: Vec<u64> = d_pos
+                .iter()
+                .map(|p| Cuda::address(p, &stream).raw())
+                .collect();
+            let most = positions.iter().map(|&p| ix.visible(p)).max().unwrap();
+            // SAFETY: every pointer is a live buffer of this closure, a
+            // distinct one a sequence, sized for its position.
+            unsafe {
+                select
+                    .index_pool_batch_raw(
+                        &stream,
+                        ix,
+                        &d_raw,
+                        &k_norm,
+                        &partial_at,
+                        &pooled_at,
+                        &pos_at,
+                    )
+                    .unwrap();
+                select
+                    .index_query_batch_raw(&stream, ix, &mut d_q, &q_norm, &pos_at)
+                    .unwrap();
+                select
+                    .index_select_batch_raw(
+                        &stream,
+                        ix,
+                        &d_q,
+                        &mut scores,
+                        &mut blocks,
+                        stride,
+                        most,
+                        &pooled_at,
+                        &pos_at,
+                    )
+                    .unwrap();
+            }
+        } else {
+            for (s, &p) in positions.iter().enumerate() {
+                let row = Cuda::upload(&stream, &raw[s * ix.dim..][..ix.dim]).unwrap();
+                step.index_pool(
+                    &stream,
+                    ix,
+                    &row,
+                    &mut partial[s],
+                    &mut pooled[s],
+                    &k_norm,
+                    &d_pos[s],
+                    p,
+                    1,
+                )
+                .unwrap();
+                let mut q = Cuda::upload(&stream, &queries[s * width..][..width]).unwrap();
+                select
+                    .index_query(&stream, ix, &mut q, &q_norm, &d_pos[s], 1)
+                    .unwrap();
+                Cuda::copy(&stream, &q, 0, &mut d_q, s * width, width).unwrap();
+                let mut row_scores = Cuda::alloc_zeros::<f32>(&stream, stride).unwrap();
+                let mut chosen = Cuda::alloc_zeros::<i32>(&stream, ix.keep).unwrap();
+                select
+                    .index_select(
+                        &stream,
+                        ix,
+                        &q,
+                        &pooled[s],
+                        &mut row_scores,
+                        &mut chosen,
+                        &d_pos[s],
+                        p,
+                        1,
+                        stride,
+                    )
+                    .unwrap();
+                Cuda::copy(&stream, &row_scores, 0, &mut scores, s * stride, stride).unwrap();
+                Cuda::copy(&stream, &chosen, 0, &mut blocks, s * ix.keep, ix.keep).unwrap();
+            }
+        }
+        let all_scores = Cuda::download(&stream, &scores).unwrap();
+        (
+            pooled
+                .iter()
+                .map(|b| Cuda::download(&stream, b).unwrap())
+                .collect(),
+            partial
+                .iter()
+                .map(|b| Cuda::download(&stream, b).unwrap())
+                .collect(),
+            Cuda::download(&stream, &d_q).unwrap(),
+            positions
+                .iter()
+                .enumerate()
+                .map(|(s, &p)| {
+                    let live = if ix.is_dense(p) { 0 } else { ix.visible(p) };
+                    all_scores[s * stride..][..live].to_vec()
+                })
+                .collect(),
+            Cuda::download(&stream, &blocks).unwrap(),
+        )
+    };
+    let (batched, serial) = (run(true), run(false));
+    let bits = |x: &[f32]| -> Vec<u32> { x.iter().map(|v| v.to_bits()).collect() };
+    for s in 0..n {
+        assert_eq!(bits(&batched.0[s]), bits(&serial.0[s]), "block keys {s}");
+        assert_eq!(bits(&batched.1[s]), bits(&serial.1[s]), "carry {s}");
+        assert_eq!(bits(&batched.3[s]), bits(&serial.3[s]), "scores {s}");
+        let read = ix.blocks_read(positions[s]);
+        assert_eq!(
+            batched.4[s * ix.keep..][..read],
+            serial.4[s * ix.keep..][..read],
+            "blocks {s}"
+        );
+    }
+    assert_eq!(bits(&batched.2), bits(&serial.2), "queries");
+    // The pool did something: the sequence that completed a block has a new
+    // key, and every carry moved.
+    assert_ne!(batched.0[0], keys[0], "no block key was written");
+    assert!(
+        (0..n).all(|s| batched.1[s] != carries[s]),
+        "a carry stood still"
+    );
+    println!(
+        "three sequences: keys, carries, queries, scores and blocks equal to the bit; \
+         sequence 1 picked {:?}",
+        &batched.4[ix.keep..2 * ix.keep]
+    );
+}
+
+/// A batched step's attention read (`Qwen4SelectKernels::read_batch_raw`
+/// and the batch merge) against what it stands in for, a sequence at a
+/// time: the rows its block list names gathered into a run
+/// (`Qwen4Kernels::gather_rows`) and the run read by the split decode
+/// kernels. The same output to the bit, at the model's own attention
+/// geometry, for a sequence that reads sparsely from a cache much longer
+/// than its run, one that reads the fewest sparse rows there are, and one
+/// that reads densely.
+#[test]
+fn the_batched_read_is_a_gather_and_a_read_a_plane_each() {
+    use llmcuda_cuda::kernels::attention::{AttentionKernels, AttnDecodeScratch};
+    use llmcuda_cuda::kernels::qwen4_step::{Qwen4SelectKernels, ReadGeometry};
+    use llmcuda_kernels::f16::to_f16_bits;
+
+    let Some(ctx) = setup() else { return };
+    let stream = ctx.default_stream();
+    let (q_heads, kv_heads, head_dim) = (16usize, 2usize, 256usize);
+    let attention = AttentionKernels::new(&ctx, q_heads, kv_heads, head_dim).expect("compiles");
+    let kernels = Qwen4Kernels::new(&ctx).expect("kernels load");
+    let select = Qwen4SelectKernels::new(&ctx).expect("selection kernels compile");
+    let ix = Indexer { keep: 40, ..IX };
+    let splits = attention
+        .warp_decode_splits(ix.max_rows_read())
+        .expect("the shipped geometry takes the warp read");
+    let geometry = ReadGeometry {
+        q_heads,
+        kv_heads,
+        head_dim,
+        scale: attention.scale(),
+        splits,
+    };
+    assert!(Qwen4SelectKernels::reads(ix, geometry));
+    let (row, q_dim) = (kv_heads * head_dim, q_heads * head_dim);
+    // Far past the budget and mid-block; the first position that is sparse;
+    // and one that still reads everything.
+    let positions = [977usize, (ix.keep + 1) * ix.block - 1, 2 * ix.block + 1];
+    assert!(!ix.is_dense(positions[0]) && !ix.is_dense(positions[1]));
+    assert!(ix.is_dense(positions[2]));
+    let n = positions.len();
+    let mut rng = Xorshift64Star::new(0x4EAD_BA7C);
+    let q = rng.vec_f32(n * q_dim, -1.0, 1.0);
+    let d_q = Cuda::upload(&stream, &q).unwrap();
+    let cache = |rng: &mut Xorshift64Star, rows: usize| {
+        let bits: Vec<u16> = rng
+            .vec_f32(rows * row, -1.0, 1.0)
+            .into_iter()
+            .map(to_f16_bits)
+            .collect();
+        Cuda::upload(&stream, &bits).unwrap()
+    };
+    let caches: Vec<_> = positions
+        .iter()
+        .map(|&p| (cache(&mut rng, p + 1), cache(&mut rng, p + 1)))
+        .collect();
+    // A sparse sequence's blocks: a pseudo-random subset of those it sees,
+    // ascending.
+    let mut blocks = vec![0i32; n * ix.keep];
+    let mut shape = Vec::new();
+    for (s, &p) in positions.iter().enumerate() {
+        if ix.is_dense(p) {
+            shape.extend([0, 0, p as i32 + 1]);
+            continue;
+        }
+        let mut visible: Vec<usize> = (0..ix.visible(p)).collect();
+        let mut pick = Vec::new();
+        for _ in 0..ix.blocks_read(p) {
+            let at = (rng.vec_f32(1, 0.0, 1.0)[0] * visible.len() as f32) as usize;
+            pick.push(visible.remove(at.min(visible.len() - 1)));
+        }
+        pick.sort_unstable();
+        for (i, b) in pick.into_iter().enumerate() {
+            blocks[s * ix.keep + i] = b as i32;
+        }
+        shape.extend([
+            (ix.blocks_read(p) * ix.block) as i32,
+            ix.tail_start(p) as i32,
+            ix.rows_read(p) as i32,
+        ]);
+    }
+    let d_blocks = Cuda::upload(&stream, &blocks).unwrap();
+    let d_shape = Cuda::upload(&stream, &shape).unwrap();
+
+    // A sequence at a time: gather, then the read `decode` makes of a run.
+    let mut want = Vec::new();
+    let mut one = AttnDecodeScratch::new(&stream, q_heads, head_dim).unwrap();
+    let mut run_k = Cuda::alloc_zeros::<u16>(&stream, ix.max_rows_read() * row).unwrap();
+    let mut run_v = Cuda::alloc_zeros::<u16>(&stream, ix.max_rows_read() * row).unwrap();
+    for (s, &p) in positions.iter().enumerate() {
+        let d_qs = Cuda::upload(&stream, &q[s * q_dim..][..q_dim]).unwrap();
+        let mut out = Cuda::alloc_zeros::<f32>(&stream, q_dim).unwrap();
+        if ix.is_dense(p) {
+            let at = Cuda::upload(&stream, &[p as i32]).unwrap();
+            attention
+                .forward(
+                    &stream,
+                    &mut one,
+                    &d_qs,
+                    &caches[s].0,
+                    &caches[s].1,
+                    &mut out,
+                    1,
+                    p + 1,
+                    p + 1,
+                    &at,
+                )
+                .expect("the dense read");
+        } else {
+            let chosen = Cuda::upload(&stream, &blocks[s * ix.keep..][..ix.keep]).unwrap();
+            let rows = ix.rows_read(p);
+            for (src, dst) in [(&caches[s].0, &mut run_k), (&caches[s].1, &mut run_v)] {
+                kernels
+                    .gather_rows(
+                        &stream,
+                        src,
+                        dst,
+                        &chosen,
+                        row,
+                        ix.blocks_read(p),
+                        ix.block,
+                        ix.tail_start(p),
+                        rows,
+                    )
+                    .expect("the gather");
+            }
+            let last = Cuda::upload(&stream, &[rows as i32 - 1]).unwrap();
+            attention
+                .forward(
+                    &stream,
+                    &mut one,
+                    &d_qs,
+                    &run_k,
+                    &run_v,
+                    &mut out,
+                    1,
+                    ix.max_rows_read(),
+                    rows,
+                    &last,
+                )
+                .expect("the read of the run");
+        }
+        want.extend(Cuda::download(&stream, &out).unwrap());
+    }
+
+    let mut parts = AttnDecodeScratch::new_batch(&stream, q_heads, head_dim, n).unwrap();
+    let mut out = Cuda::alloc_zeros::<f32>(&stream, n * q_dim).unwrap();
+    let k_at: Vec<u64> = caches
+        .iter()
+        .map(|c| Cuda::address(&c.0, &stream).raw())
+        .collect();
+    let v_at: Vec<u64> = caches
+        .iter()
+        .map(|c| Cuda::address(&c.1, &stream).raw())
+        .collect();
+    {
+        let (acc, m, l) = parts.partials_mut();
+        // SAFETY: each pointer is one of `caches`, live here, holding every
+        // row up to its sequence's position, which is all the shapes name.
+        unsafe {
+            select.read_batch_raw(
+                &stream, ix, geometry, &d_q, acc, m, l, &d_blocks, &d_shape, &k_at, &v_at,
+            )
+        }
+        .expect("the batched read");
+    }
+    attention
+        .decode_combine_batch(&stream, &parts, &mut out, n, splits)
+        .expect("the batch merge");
+    let got = Cuda::download(&stream, &out).unwrap();
+    assert!(got.iter().all(|v| v.is_finite()) && got.iter().any(|v| *v != 0.0));
+    for s in 0..n {
+        let differing = got[s * q_dim..][..q_dim]
+            .iter()
+            .zip(&want[s * q_dim..][..q_dim])
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        println!(
+            "sequence {s} at {}: {differing} of {q_dim} elements differ in any bit",
+            positions[s]
+        );
+        assert_eq!(differing, 0, "sequence {s}");
+    }
+}
+
 /// The two-launch selection (`Qwen4SelectKernels`) against the one-block
 /// kernel it stands in for: the same scores to the bit and the same blocks,
 /// at the model's own indexer over a few thousand blocks, for one row and

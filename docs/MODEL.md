@@ -1196,9 +1196,10 @@ over that, so a step's attention does not grow with the context.
   the caches, so there are never more of them, live ones included, than
   slots — one slot keeps one conversation. It is per worker: with several,
   a request finds its prefix only on the card that served it, and nothing
-  routes it there. Shared by both builds' forwards (`checkpoint.rs`);
-  **not run on the CUDA build**, whose carried-state walk has not been on
-  a device.
+  routes it there. Shared by both builds' forwards (`checkpoint.rs`). On
+  the CUDA build a prompt resumed mid-prompt, and one resumed from a
+  checkpoint taken while decoding, generate the tokens a cold prefill of
+  the same prompt does (`qwen4_serve.rs`, on a Quadro RTX 8000).
 - **Images**, on both builds (`qwen4/cuda/images.rs` and
   `qwen4/hip/images.rs`). The projector is the Qwen3.6 family's
   (`qwen3vl_merger`, 2,048 wide) and runs through the same tower
@@ -1221,9 +1222,15 @@ over that, so a step's attention does not grow with the context.
   sequence's keys and queries without rotating and `q4s_mrope_rotate`
   turns them, its differential against `apply_imrope` in
   `qwen4_cuda_kernels_differential.rs`. An image sequence steps alone, never in
-  a batched decode. **Not run**: the kernels' differentials for image
-  positions and a request with an image have not been run on a device, on
-  either build.
+  a batched decode. On the CUDA build that differential has run, and a
+  request whose prompt ends in an image generates other tokens than the
+  text alone and than the same prompt with another image
+  (`qwen4_serve.rs`), and a chat request through the server with a
+  448 × 448 picture — a red left half, a blue right half, a yellow disc
+  in the middle — described it as that, sides included. Neither is a
+  comparison with llama.cpp's output for the same image, which has not
+  been made. **Not run** on HIP: neither the
+  kernels' differentials for image positions nor a request with an image.
 - **MTP drafting**, on both builds (`qwen4/cuda/mtp.rs` and
   `qwen4/hip/mtp.rs`, with `--spec-type draft-mtp`). Block 40 is one more
   attention layer and
@@ -1267,8 +1274,10 @@ over that, so a step's attention does not grow with the context.
   found it (`qwen4_reference` on HIP, `qwen4_mtp.rs` on CUDA). On HIP that
   check and served requests have run, with the block as first released
   and as re-released on 2026-12-07
-  ([TOOLCHAIN.md](TOOLCHAIN.md#qwen4exp-on-this-card)). **Not run** on the
-  CUDA build: neither its device tests nor a request.
+  ([TOOLCHAIN.md](TOOLCHAIN.md#qwen4exp-on-this-card)). On the CUDA build
+  `qwen4_mtp.rs` has run on a Quadro RTX 8000, and two drafting requests
+  emitted the 48 tokens each that plain decoding emits, in 17 steps
+  against 48 (`qwen4_serve.rs`).
 - <a id="dflash2"></a>**DFlash2 drafting**, on the HIP build only
   (`qwen4/hip/dflash2.rs`, with `--spec-type spec-dflash`; the CUDA build
   refuses the file). The drafter is a separate GGUF

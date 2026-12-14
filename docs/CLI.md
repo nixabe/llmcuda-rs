@@ -235,6 +235,15 @@ Without `--cache-ram` it is a quarter of the host's available memory at
 most, and none when that cannot be read; `0` keeps nothing, and every
 request prefills its whole prompt.
 
+A kept sequence's caches are a slot's share of the context, so a request
+takes one over only if it fits there: **a conversation longer than a
+slot's share is prefilled whole each turn.** A prompt that needs more than
+a share is given caches of exactly its own length, and the next turn,
+which is longer, cannot use them. On the CUDA build (`-c 98304 -s 3`, a
+share of 32,768, one Quadro RTX 8000) a 26,871-token prompt took 11.6 s
+and the same prompt grown by a turn 0.57 s; a 41,781-token prompt took
+18.4 s, grown by a turn 18.8 s, and that request repeated 0.94 s.
+
 ## Speculative decoding
 
 `--spec-type` chooses how a decode step gets more than one token out of one

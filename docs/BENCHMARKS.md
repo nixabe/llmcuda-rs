@@ -659,7 +659,7 @@ What this does not say:
 ## Qwen4-35B-A3B (`qwen4exp`)
 
 **Ahead of llama.cpp in every cell: prefill, shallow and deep, and decode,
-one sequence, three together, and one at depth.** Nothing
+one sequence and three together, shallow and at depth.** Nothing
 here is comparable to the standing table: another model, one card of a
 one-card host, through each engine's HTTP server, timed by wall clock from
 the client.
@@ -677,24 +677,47 @@ python3 tools/serving/qwen4_head_to_head.py
 
 | Cell | Tokens | llama.cpp | llmcuda | llmcuda / llama.cpp |
 | --- | --- | --- | --- | --- |
-| Prefill, tok/s | 1,855 | 2,641–2,717 | 2,909–3,069 | 1.07–1.16 |
-| Prefill at depth, tok/s | 28,427 | 2,421–2,424 | 2,556–2,576 | 1.05–1.06 |
-| Decode N=1, tok/s | 256 | 83.4–86.1 | 95.1–96.4 | 1.10–1.16 |
-| Decode N=3, aggregate tok/s | 768 | 186.4–187.6 | 194.5–201.5 | 1.04–1.08 |
-| Decode N=1 after 28,427, tok/s | 128 | 73.1–74.9 | 79.4–81.6 | 1.06–1.12 |
-| VRAM in use after the last cell, GiB | | 25.7 | 25.6 | |
+| Prefill, tok/s | 1,855 | 2,702–2,722 | 3,121–3,124 | 1.15–1.16 |
+| Prefill at depth, tok/s | 28,533 | 2,418–2,431 | 2,909–2,913 | 1.20 |
+| Decode N=1, tok/s | 256 | 85.6–86.3 | 96.6–97.5 | 1.12–1.14 |
+| Decode N=3, aggregate tok/s | 768 | 182.5–190.3 | 197.7–200.1 | 1.05–1.10 |
+| Decode N=1 after 28,533, tok/s | 128 | 73.9–75.1 | 83.4–86.7 | 1.11–1.16 |
+| Decode N=3 after 28,533 each, aggregate tok/s | 1,152 | 162.1–163.9 | 180.2–180.3 | 1.10–1.11 |
+| VRAM in use after the last cell, GiB | | 25.7 | 26.6 | |
 
 A prefill cell is the faster of two identical requests asking for one token.
 A decode cell is the difference of two requests with one prompt, one asking
 for 1 token and one for 1 + N, so the prefill cancels; neither server reuses
-a prefix between them. VRAM is `nvidia-smi`'s figure for the card with the
-one server on it.
+a prefix between them. The last decode cell is three streamed requests,
+each the deep prompt behind a first line of its own: tokens a second from
+the last sequence's first token to the first sequence's last. VRAM is
+`nvidia-smi`'s figure for the card with the one server on it; llama.cpp
+takes its caches at load, the engine as its sequences fill them (24.2 GiB
+loaded).
+
+**What depth costs is the streamed figure, not the difference.** At depth a
+difference is 1.5 s of decoding between two requests of 10 s, and it reads
+low for both engines. Every decode shape as a stream, the same sessions
+(shallow, where both methods hold, a stream is within 4% of the difference
+for either engine):
+
+| Streamed decode, tok/s | llama.cpp | llmcuda |
+| --- | --- | --- |
+| N=1 | 82.8–83.3 | 95.8–96.1 |
+| N=1 after 28,533 | 77.9–78.1 | 88.6–89.0 |
+| N=3 | 183.8–184.8 | 191.4 |
+| N=3 after 28,533 each | 162.1–163.9 | 180.2–180.3 |
+
+Where the rest of it goes is in
+[WHY](#qwen4exp-the-indexer-was-a-different-bound-in-every-kernel).
 
 Both engines keep the n-gram table in host memory here: it is where
 llama.cpp keeps it, and `--engram host` is the engine's default.
-With the table on the device (`--engram device`), one session of an
-earlier build bought nothing measured in any cell and cost 10.7 GiB of
-the card; it has not been retaken.
+With the table on the device (`--engram device`), three sessions of an
+earlier build against three of the same build with it in host memory: the
+1,855-token prefill 3,119–3,145 tok/s against 3,048–3,050, three sequences
+decoding 193.1–195.6 against 196.4–201.3, the other cells overlapping, for
+10.7 GiB of the card. Not retaken on this build.
 
 Three things about the method:
 

@@ -150,6 +150,21 @@ impl Qwen4Pass {
                     rows,
                 )
                 .map_err(err)?,
+            Matrix::Stored(stored)
+                if self.gdn.takes_tensor_cores(t)
+                    && self.gdn.half_gemm_enabled()
+                    && stored.half().is_some() =>
+            {
+                self.gdn
+                    .project_half(
+                        stream,
+                        &self.mtp_cols,
+                        2 * n,
+                        rows,
+                        &mut [(stored.half().expect("checked above"), &mut self.residual, n)],
+                    )
+                    .map_err(err)?
+            }
             Matrix::Stored(stored) => self
                 .gdn
                 .project(

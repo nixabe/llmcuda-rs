@@ -255,3 +255,206 @@ fn run(budget: Option<u32>) {
     assert_eq!(argmax(&stepped), argmax(&logits));
     assert_eq!(argmax(&pieces), argmax(&logits));
 }
+
+/// Any `qwen4exp` model (no llama.cpp golden required): compare 1-token
+/// decode, a 4-token narrow pass, a 64-token wide fp32 pass, and a 64-token
+/// wide tensor-core pass against the exact CPU reference on the causal prefix.
+#[test]
+fn wide_and_decode_passes_match_the_reference_without_golden() {
+    let Some(path) = std::env::var_os("LLMCUDA_QWEN4_MODEL") else {
+        println!("SKIPPED: set LLMCUDA_QWEN4_MODEL to the first shard of a qwen4exp GGUF");
+        return;
+    };
+    if !driver_available() {
+        println!("SKIPPED: no CUDA driver present");
+        return;
+    }
+    let ctx = match Cuda::open(0) {
+        Ok(c) => c,
+        Err(e) => {
+            println!("SKIPPED: could not create a context on device 0: {e}");
+            return;
+        }
+    };
+    if !DeviceInfo::from_context(0, &ctx)
+        .expect("device properties readable")
+        .is_supported()
+    {
+        println!("SKIPPED: device 0 is below the sm_75 minimum");
+        return;
+    }
+    let stream = ctx.default_stream();
+    let file = Arc::new(llmcuda_gguf::GgufFile::open(&path).expect("the model parses"));
+    let h = qwen4_common::hparams(&file);
+    let n = h.config.hidden_size as usize;
+
+    // 4-token prefix checked against the CPU reference, extended to 64 tokens
+    // so the wide pass exercises every tensor-core path (K-quant/bf16 HGEMM,
+    // GDN half stage, attention half stage, mixer half stage) while causal
+    // masking keeps rows 0..4 identical to the 4-token prefix.
+    let prefix = [9707u32, 11, 1265, 374];
+    let mut wide_tokens = Vec::with_capacity(64);
+    wide_tokens.extend_from_slice(&prefix);
+    for i in 4..64u32 {
+        wide_tokens.push(1000 + i * 37);
+    }
+
+    let weights = qwen4_common::FileWeights::new(&file);
+    let ref_hidden = qwen4::hidden_states(&h, &weights, &prefix, &mut |_, _, _| {});
+    let ref_logits = qwen4::logits(&h, &weights, &ref_hidden[(prefix.len() - 1) * n..]);
+    drop(weights);
+
+    let model =
+        Qwen4Model::load(&ctx, &stream, &file, EngramPlacement::Mapped).expect("the model loads");
+
+    // 1. One token at a time (fused step mixers, t1 K-quant/split GDN, t1 bf16 gates).
+    let mut one = Qwen4Pass::new(&ctx, &stream, &model, 1).expect("t1 pass");
+    one.reserve(&stream, &model, 64).expect("reserve");
+    let mut state = one.new_state(&stream, &model, 64).expect("state");
+    let mut one_hidden = Vec::with_capacity(prefix.len() * n);
+    for &tok in &prefix {
+        one.run(&stream, &model, &mut state, &[tok]).expect("step");
+        one_hidden.extend_from_slice(&Cuda::download(&stream, one.final_hidden()).expect("read"));
+    }
+    let one_logits = Cuda::download(&stream, one.logits()).expect("read");
+    let r_one_h = compare(&one_hidden, &ref_hidden);
+    let r_one_l = compare(&one_logits, &ref_logits);
+    println!(
+        "t=1 decode vs ref: hidden cos {:.8} max_abs {:.3e}; logits cos {:.8} max_abs {:.3e}; argmax {} / {}",
+        r_one_h.cosine_similarity,
+        r_one_h.max_abs_error,
+        r_one_l.cosine_similarity,
+        r_one_l.max_abs_error,
+        argmax(&one_logits),
+        argmax(&ref_logits),
+    );
+
+    // 2. Four-token narrow pass (t4 step mixers, t4 K-quant/split GDN).
+    let mut four = Qwen4Pass::new(&ctx, &stream, &model, 4).expect("t4 pass");
+    four.reserve(&stream, &model, 64).expect("reserve");
+    let mut state = four.new_state(&stream, &model, 64).expect("state");
+    four.run(&stream, &model, &mut state, &prefix)
+        .expect("4-token pass");
+    let four_hidden = Cuda::download(&stream, four.final_hidden()).expect("read");
+    let four_logits = Cuda::download(&stream, four.logits()).expect("read");
+    let r_four_h = compare(&four_hidden, &ref_hidden);
+    let r_four_l = compare(&four_logits, &ref_logits);
+    println!(
+        "t=4 narrow vs ref: hidden cos {:.8} max_abs {:.3e}; logits cos {:.8} max_abs {:.3e}; argmax {} / {}",
+        r_four_h.cosine_similarity,
+        r_four_h.max_abs_error,
+        r_four_l.cosine_similarity,
+        r_four_l.max_abs_error,
+        argmax(&four_logits),
+        argmax(&ref_logits),
+    );
+
+    // 3. 64-token wide pass with tensor cores disabled (fp32 tiled K-quant/bf16).
+    let mut wide_fp32 = Qwen4Pass::new(&ctx, &stream, &model, 64).expect("wide fp32 pass");
+    wide_fp32.disable_tensor_cores();
+    wide_fp32.reserve(&stream, &model, 64).expect("reserve");
+    let mut state = wide_fp32.new_state(&stream, &model, 64).expect("state");
+    let watch = [
+        ("hc_mixed", 0usize),
+        ("linear_attn_out", 0),
+        ("ffn_out", 0),
+        ("attn_output", 3),
+        ("ffn_out", 3),
+        ("linear_attn_out", 36),
+    ];
+    let mut fp32_taps: HashMap<(String, usize), Vec<f32>> = HashMap::new();
+    wide_fp32
+        .run_with_waypoints(
+            &stream,
+            &model,
+            &mut state,
+            &wide_tokens,
+            &mut |name, layer, got| {
+                if watch.contains(&(name, layer)) {
+                    fp32_taps
+                        .entry((name.to_owned(), layer))
+                        .or_insert_with(|| Cuda::download(&stream, got).expect("read"));
+                }
+            },
+        )
+        .expect("wide fp32 run");
+    let fp32_hidden = Cuda::download(&stream, wide_fp32.final_hidden()).expect("read");
+    let fp32_logits = Cuda::download(&stream, wide_fp32.logits()).expect("read");
+    let r_fp32_h = compare(&fp32_hidden[..prefix.len() * n], &ref_hidden);
+    println!(
+        "t=64 fp32 prefix vs ref: hidden cos {:.8} max_abs {:.3e}",
+        r_fp32_h.cosine_similarity, r_fp32_h.max_abs_error,
+    );
+
+    // 4. 64-token wide pass with tensor cores enabled (fp16 HGEMM on K-quants, bf16, Q8_0).
+    let mut wide_tc = Qwen4Pass::new(&ctx, &stream, &model, 64).expect("wide tc pass");
+    wide_tc.reserve(&stream, &model, 64).expect("reserve");
+    let mut state = wide_tc.new_state(&stream, &model, 64).expect("state");
+    let mut tc_taps: HashMap<(String, usize), Vec<f32>> = HashMap::new();
+    wide_tc
+        .run_with_waypoints(
+            &stream,
+            &model,
+            &mut state,
+            &wide_tokens,
+            &mut |name, layer, got| {
+                if watch.contains(&(name, layer)) {
+                    tc_taps
+                        .entry((name.to_owned(), layer))
+                        .or_insert_with(|| Cuda::download(&stream, got).expect("read"));
+                }
+            },
+        )
+        .expect("wide tc run");
+    for (name, layer) in watch {
+        let key = (name.to_owned(), layer);
+        if let (Some(a), Some(b)) = (tc_taps.get(&key), fp32_taps.get(&key)) {
+            let r = compare(a, b);
+            println!(
+                "  tc vs fp32 {name}-{layer}: cos {:.8} max_abs {:.3e}",
+                r.cosine_similarity, r.max_abs_error
+            );
+        }
+    }
+    let tc_hidden = Cuda::download(&stream, wide_tc.final_hidden()).expect("read");
+    let tc_logits = Cuda::download(&stream, wide_tc.logits()).expect("read");
+    let r_tc_prefix = compare(&tc_hidden[..prefix.len() * n], &ref_hidden);
+    let r_tc_all_h = compare(&tc_hidden, &fp32_hidden);
+    let r_tc_all_l = compare(&tc_logits, &fp32_logits);
+    println!(
+        "t=64 tc prefix vs ref: hidden cos {:.8} max_abs {:.3e}",
+        r_tc_prefix.cosine_similarity, r_tc_prefix.max_abs_error,
+    );
+    println!(
+        "t=64 tc vs fp32 (all 64 rows): hidden cos {:.8}; last logits cos {:.8} argmax {} / {}",
+        r_tc_all_h.cosine_similarity,
+        r_tc_all_l.cosine_similarity,
+        argmax(&tc_logits),
+        argmax(&fp32_logits),
+    );
+
+    assert!(r_one_h.cosine_similarity >= 0.999_99);
+    assert!(r_one_l.cosine_similarity >= 0.999_99);
+    assert_eq!(argmax(&one_logits), argmax(&ref_logits));
+
+    assert!(r_four_h.cosine_similarity >= 0.999_99);
+    assert!(r_four_l.cosine_similarity >= 0.999_99);
+    assert_eq!(argmax(&four_logits), argmax(&ref_logits));
+
+    assert!(r_fp32_h.cosine_similarity >= 0.999_99);
+    // Layer-0 GDN (Q6_K/Q8_0) and mixer must match fp32 tightly before 40
+    // layers of MoE int8 routing accumulate.
+    let gdn0 = compare(
+        &tc_taps[&("linear_attn_out".to_owned(), 0)],
+        &fp32_taps[&("linear_attn_out".to_owned(), 0)],
+    );
+    assert!(
+        gdn0.cosine_similarity >= 0.999_9,
+        "layer-0 GDN tc vs fp32: {}",
+        gdn0.cosine_similarity
+    );
+    assert!(r_tc_prefix.cosine_similarity >= 0.99);
+    assert!(r_tc_all_h.cosine_similarity >= 0.99);
+    assert!(r_tc_all_l.cosine_similarity >= 0.975);
+    assert_eq!(argmax(&tc_logits), argmax(&fp32_logits));
+}

@@ -178,12 +178,24 @@ struct Proj {
 }
 
 impl Proj {
-    /// The tensor as the fp16 GEMM reads it, for a bf16 one.
+    /// The tensor as the fp16 GEMM reads it, for bf16 or K-quant weights.
     fn half(&self) -> Option<HalfWeight<'_>> {
-        (self.ty == GgmlType::Bf16).then_some(HalfWeight::Bf16 {
-            bytes: &self.bytes,
-            exponent: self.half_exponent,
-        })
+        match self.ty {
+            GgmlType::Bf16 => Some(HalfWeight::Bf16 {
+                bytes: &self.bytes,
+                exponent: self.half_exponent,
+            }),
+            GgmlType::Q6K if llmcuda_cuda::kernels::hgemm::K_QUANTS => {
+                Some(HalfWeight::Q6K { bytes: &self.bytes })
+            }
+            GgmlType::Q5K if llmcuda_cuda::kernels::hgemm::K_QUANTS => {
+                Some(HalfWeight::Q5K { bytes: &self.bytes })
+            }
+            GgmlType::Q4K if llmcuda_cuda::kernels::hgemm::K_QUANTS => {
+                Some(HalfWeight::Q4K { bytes: &self.bytes })
+            }
+            _ => None,
+        }
     }
 
     fn view(&self) -> Result<Projection<'_>, Qwen4Error> {
@@ -238,7 +250,11 @@ impl Matrix {
             Self::Stored(Proj {
                 bytes: stored,
                 ty,
-                half_exponent: 0,
+                half_exponent: if ty == GgmlType::Bf16 {
+                    bf16_half_exponent(bytes)
+                } else {
+                    0
+                },
             })
         })
     }
@@ -576,20 +592,29 @@ impl Qwen4Model {
             };
             match kind {
                 LayerKind::GatedDeltaNet => {
+                    type SplitPair = (CudaSlice<i8>, CudaSlice<u16>);
                     let mut w =
                         GdnLayerWeights::upload(stream, file, &directory, layer).map_err(err)?;
-                    let q8 = [w.qkv_fmt, w.gate_fmt, w.out_fmt]
-                        .iter()
-                        .all(|&fmt| fmt == ProjQuant::Q8_0);
-                    gdn_int8.push(if q8 {
-                        let int8 = repacker.repack(stream, &w).map_err(err)?;
-                        // Every width reads the repack; the file's layout
-                        // of the three is not kept beside it.
-                        (w.qkv, w.gate, w.out) = (None, None, None);
-                        Some(int8)
-                    } else {
-                        None
-                    });
+                    let repack_one = |role: Role,
+                                      slot: &mut Option<CudaSlice<u8>>,
+                                      fmt: ProjQuant|
+                     -> Result<Option<SplitPair>, Qwen4Error> {
+                        if fmt != ProjQuant::Q8_0 {
+                            return Ok(None);
+                        }
+                        let raw = slot.as_ref().expect("uploaded above");
+                        let repacked = repacker
+                            .repack_projection(stream, role, raw, fmt)
+                            .map_err(err)?;
+                        // Every width reads the repack; the file's layout is
+                        // not kept beside it.
+                        *slot = None;
+                        Ok(Some(repacked))
+                    };
+                    let qkv = repack_one(Role::GdnQkv, &mut w.qkv, w.qkv_fmt)?;
+                    let gate = repack_one(Role::GdnGate, &mut w.gate, w.gate_fmt)?;
+                    let out = repack_one(Role::GdnOut, &mut w.out, w.out_fmt)?;
+                    gdn_int8.push(GdnLayerInt8::from_options(qkv, gate, out));
                     gdn.push(w)
                 }
                 LayerKind::GatedAttention => {
@@ -1284,7 +1309,19 @@ impl Qwen4Pass {
             },
             gdn,
             attention,
-            attn_scratch: AttnScratch::new(stream, config, tokens).map_err(err)?,
+            attn_scratch: {
+                let mut sc = AttnScratch::new(stream, config, tokens).map_err(err)?;
+                if crate::block::half::enabled_for(true)
+                    && GdnBlock::uses_tensor_cores(tokens)
+                    && model
+                        .attention
+                        .iter()
+                        .any(|w| w.has_non_q8_half_projection())
+                {
+                    sc.enable_half_gemm(ctx, config).map_err(err)?;
+                }
+                sc
+            },
             moe,
             lm_head,
             embed_q8_0: Cuda::kernel(&rust, "embed_q8_0").map_err(err)?,
@@ -2844,8 +2881,43 @@ impl Qwen4Pass {
             .map_err(err)?;
             return Ok(());
         }
+        let inject_bf16 = match &w.inject {
+            None => Some(None),
+            Some(Matrix::Stored(rows)) if rows.ty == GgmlType::Bf16 => Some(Some(&rows.bytes)),
+            _ => None,
+        };
+        if let (true, Some(step), Matrix::Stored(down), Some(inject)) =
+            (fused, &self.step, &w.down, inject_bf16)
+            && down.ty == GgmlType::Bf16
+            && w.up.ty == GgmlType::Bf16
+        {
+            step.mix_down_bf16(
+                stream,
+                g,
+                &down.bytes,
+                inject,
+                &self.normalized,
+                &mut self.bottleneck,
+                &mut self.inject,
+                t,
+            )
+            .map_err(err)?;
+            step.mix_up_bf16(
+                stream,
+                g,
+                &w.up.bytes,
+                &self.bottleneck,
+                &self.normalized,
+                &mut self.mixed,
+                t,
+            )
+            .map_err(err)?;
+            return Ok(());
+        }
         // The bottleneck and the injection weights contract the same
-        // activation: repacked, they share one staging of it.
+        // activation: repacked or on the fp16 tensor cores, they share one
+        // staging of it.
+        let half_tc = self.gdn.takes_tensor_cores(t) && self.gdn.half_gemm_enabled();
         match (&w.down, &w.inject) {
             (Matrix::Split(down), Some(Matrix::Split(inject))) => self
                 .gdn
@@ -2860,6 +2932,24 @@ impl Qwen4Pass {
                     ],
                 )
                 .map_err(err)?,
+            (Matrix::Stored(down), Some(Matrix::Stored(inject)))
+                if half_tc && down.half().is_some() && inject.half().is_some() =>
+            {
+                let dh = down.half().expect("checked above");
+                let ih = inject.half().expect("checked above");
+                self.gdn
+                    .project_half(
+                        stream,
+                        &self.normalized,
+                        wide,
+                        t,
+                        &mut [
+                            (dh, &mut self.bottleneck, g.rank),
+                            (ih, &mut self.inject, g.streams),
+                        ],
+                    )
+                    .map_err(err)?;
+            }
             (down, inject) => {
                 for (matrix, out, rows) in [
                     (Some(down), &mut self.bottleneck, g.rank),
@@ -2875,6 +2965,16 @@ impl Qwen4Pass {
                                 wide,
                                 t,
                                 &mut [(&m.q, &m.s, out, rows)],
+                            )
+                            .map_err(err)?,
+                        Some(Matrix::Stored(m)) if half_tc && m.half().is_some() => self
+                            .gdn
+                            .project_half(
+                                stream,
+                                &self.normalized,
+                                wide,
+                                t,
+                                &mut [(m.half().expect("checked above"), out, rows)],
                             )
                             .map_err(err)?,
                         Some(Matrix::Stored(m)) => self
@@ -2909,6 +3009,16 @@ impl Qwen4Pass {
                     g.rank,
                     t,
                     &mut [(&up.q, &up.s, &mut self.gate, wide)],
+                )
+                .map_err(err)?,
+            None if half_tc && w.up.half().is_some() => self
+                .gdn
+                .project_half(
+                    stream,
+                    &self.bottleneck,
+                    g.rank,
+                    t,
+                    &mut [(w.up.half().expect("checked above"), &mut self.gate, wide)],
                 )
                 .map_err(err)?,
             None => self

@@ -572,6 +572,10 @@ pub struct GatedAttentionBlock {
     /// token would pay all of it to fill an eighth of a fragment.
     int8: Option<Arc<AttnInt8>>,
 
+    /// Keep every projection off both the integer and fp16 tensor cores; see
+    /// [`Self::disable_tensor_cores`].
+    no_tensor_cores: bool,
+
     /// Speculative verification must retain one-token arithmetic even when
     /// its total rows or per-sequence window reach a prefill threshold.
     exact_decode_regime: bool,
@@ -614,6 +618,21 @@ pub(crate) struct AttentionLayerWeights {
     /// every other format.
     bf16_exponents: [i32; 4],
     int8: Mutex<Option<Arc<AttnInt8>>>,
+}
+
+impl AttentionLayerWeights {
+    /// Whether any projection of this layer is stored in a format that reaches
+    /// tensor cores only through [`AttnScratch::enable_half_gemm`] (bf16 or
+    /// K-quants).
+    pub(crate) fn has_non_q8_half_projection(&self) -> bool {
+        let f = self.formats;
+        [f.qgate, f.k, f.v, f.out].iter().any(|fmt| {
+            matches!(
+                fmt,
+                HeadFormat::Bf16 | HeadFormat::Q6K | HeadFormat::Q5K | HeadFormat::Q4K
+            )
+        })
+    }
 }
 
 /// How each of the four projections is stored, read from the file.
@@ -1183,12 +1202,14 @@ impl GatedAttentionBlock {
         tokens >= MMA_SPLIT_TOKENS
     }
 
-    /// Drop this block's repacked int8 weights, forcing its four projections
-    /// back to the fp32 kernels. See [`crate::forward::Forward::disable_tensor_cores`].
+    /// Drop this block's repacked int8 weights and keep it off the fp16 tensor
+    /// cores, forcing its four projections back to the fp32 kernels. See
+    /// [`crate::forward::Forward::disable_tensor_cores`].
     pub fn disable_tensor_cores(&mut self) {
         // Deliberately leave `weights.int8` intact: another shape may still
         // use it, and disabling this block is a shape-local A/B decision.
         self.int8 = None;
+        self.no_tensor_cores = true;
     }
 
     pub(crate) fn enable_exact_decode(&mut self) {
@@ -1271,9 +1292,10 @@ impl GatedAttentionBlock {
     }
 
     /// Whether this pass stages fp16 operands rather than int8 ones: a
-    /// tensor-core shape (`int8` present) whose scratch carries the half stage.
+    /// tensor-core shape whose scratch carries the half stage and whose tensor
+    /// cores have not been disabled.
     fn half_active(&self, sc: &AttnScratch) -> bool {
-        self.int8.is_some() && sc.half.is_some()
+        !self.no_tensor_cores && Self::uses_tensor_cores(self.tokens) && sc.half.is_some()
     }
 
     /// Whether steps 2 and 5 need `normed` staged. On the half path every
@@ -1367,10 +1389,21 @@ impl GatedAttentionBlock {
                 &k.out,
             ),
         };
-        if let Some(h) = half.filter(|_| self.int8.is_some()) {
+        if let Some(h) =
+            half.filter(|_| !self.no_tensor_cores && Self::uses_tensor_cores(self.tokens))
+        {
             let hw = match (int8, format) {
                 (Some((_, q, scales)), _) => Some(HalfWeight::Q8_0 { q, scales }),
                 (None, HeadFormat::Bf16) => Some(HalfWeight::Bf16 { bytes, exponent }),
+                (None, HeadFormat::Q6K) if llmcuda_cuda::kernels::hgemm::K_QUANTS => {
+                    Some(HalfWeight::Q6K { bytes })
+                }
+                (None, HeadFormat::Q5K) if llmcuda_cuda::kernels::hgemm::K_QUANTS => {
+                    Some(HalfWeight::Q5K { bytes })
+                }
+                (None, HeadFormat::Q4K) if llmcuda_cuda::kernels::hgemm::K_QUANTS => {
+                    Some(HalfWeight::Q4K { bytes })
+                }
                 _ => None,
             };
             if let Some(hw) = hw {
@@ -1587,6 +1620,7 @@ impl GatedAttentionBlock {
             rope_theta,
             weights,
             int8,
+            no_tensor_cores: false,
             exact_decode_regime: false,
             batch_fork: if std::env::var_os("LLMCUDA_ATTN_PREFILL_SERIAL").is_some() {
                 None

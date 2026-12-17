@@ -460,9 +460,13 @@ __device__ __forceinline__ void q4s_pick_scan(
 // selection cost.
 //
 // shared: words 64 to 96.
+//
+// `map`, when a row was screened, is the block each of the chunk's slots
+// stands for.
 template<int HELD>
 __device__ __forceinline__ void q4s_pick_write(
-    const Q4sChunk<HELD>& chunk, unsigned threshold, int keep, int* __restrict__ o
+    const Q4sChunk<HELD>& chunk, unsigned threshold, int keep, int* __restrict__ o,
+    const unsigned short* __restrict__ map = 0
 ) {
     unsigned* warp_above = (unsigned*)q4s_shared + 64;                   // [16]
     unsigned* warp_at = warp_above + 16;                                 // [16]
@@ -494,14 +498,16 @@ __device__ __forceinline__ void q4s_pick_write(
         for (int i = 0; i < HELD; ++i) {
             if (lo + i < hi) {
                 unsigned key = chunk.held[i];
-                if (key > threshold || (key == threshold && before < ties)) o[offset++] = lo + i;
+                if (key > threshold || (key == threshold && before < ties))
+                    o[offset++] = map ? (int)map[lo + i] : lo + i;
                 if (key == threshold) ++before;
             }
         }
     } else {
         for (int b = lo; b < hi; ++b) {
             unsigned key = chunk.keys[b];
-            if (key > threshold || (key == threshold && before < ties)) o[offset++] = b;
+            if (key > threshold || (key == threshold && before < ties))
+                o[offset++] = map ? (int)map[b] : b;
             if (key == threshold) ++before;
         }
     }
@@ -521,15 +527,193 @@ __device__ __forceinline__ void q4s_pick_chunk(
 }
 
 // Keys a thread holds: sixteen while a row has at most 8,192 blocks
-// (32,768 positions), sixty-four to four times that, and none past it.
+// (32,768 positions). Past that a row is screened, and one the screen turns
+// away is held sixty-four a thread to four times that, and walked in memory
+// beyond.
 #define Q4S_PICK_HELD 16
 #define Q4S_PICK_HELD_WIDE 64
+
+// A row too long for its threads' registers, screened: the keys that can
+// still be among the `keep` best, staged in shared memory with the block
+// each stands for, ascending as the row has them.
+//
+// Any level that `keep` of the row's keys reach is a floor: nothing under
+// it is selected — nor, where the caller's keys are only within `slack` of
+// what it selects by, anything under it by more than `slack`. A level is
+// guessed from a sample, every `step`th key of the row with at most
+// `Q4S_SCREEN_SAMPLE` a thread: the sample's key that half as many again as
+// its share of `keep` reach. One read of the row counts what reaches the
+// level and what is to be staged, and so says whether the guess was a
+// floor; a second writes. Both go down the row a warp a stretch
+// (`q4s_screen_walk`). A guess `keep` keys do not reach is made again
+// three times as deep, once.
+//
+// A row bisected where it lies is read once a pass, seventeen times, and
+// one whose threads hold it compares every key it has every pass: at 50,000
+// blocks a row, 282 us a launch of a decode step's pick and 35 ms of a
+// 2,048-row pass's.
+//
+// Returns how many were staged, or -1 with nothing staged where no level
+// was found or more than `Q4S_SCREEN_CAP` keys are over it; the row is then
+// the caller's to walk. A block's number is staged in sixteen bits.
+//
+// block: 512 threads. shared: the first 80 words, and `vals` and `idx`.
+#define Q4S_SCREEN_SAMPLE 8
+#define Q4S_SCREEN_CAP 5632
+#define Q4S_SCREEN_BLOCKS 65536
+// A warp's stretch of a row, a lane a key: the row dealt to the warps in
+// order, and a warp's lanes reading thirty-two consecutive keys a step,
+// eight steps asked for together. A thread walking a chunk of its own has
+// its warp's lanes on thirty-two cache lines a load, and each load waited
+// for before the next: 30 us a read of a 50,000-block row.
+//
+// `each(key, block, valid)` is called a step with a lane's key, in step
+// order, the same steps in every lane.
+template<class Each>
+__device__ __forceinline__ void q4s_screen_walk(
+    const unsigned* __restrict__ keys, int visible, Each each
+) {
+    int lane = threadIdx.x & 31;
+    int warp = threadIdx.x >> 5;
+    int steps = (visible + (int)blockDim.x - 1) / (int)blockDim.x;
+    int base = warp * steps * 32 + lane;
+    int j = 0;
+    for (; j + 8 <= steps; j += 8) {
+        unsigned k[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            int b = base + (j + i) * 32;
+            k[i] = b < visible ? keys[b] : 0u;
+        }
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            int b = base + (j + i) * 32;
+            each(k[i], b, b < visible);
+        }
+    }
+    for (; j < steps; ++j) {
+        int b = base + j * 32;
+        each(b < visible ? keys[b] : 0u, b, b < visible);
+    }
+}
+__device__ __forceinline__ int q4s_screen(
+    const unsigned* __restrict__ keys, int visible, int keep, float slack,
+    unsigned* __restrict__ vals, unsigned short* __restrict__ idx
+) {
+    unsigned* totals = (unsigned*)q4s_shared + 64;                       // [16]
+    int threads = blockDim.x;
+    int warps = threads >> 5;
+    int lane = threadIdx.x & 31;
+    int warp = threadIdx.x >> 5;
+    int step = (visible + threads * Q4S_SCREEN_SAMPLE - 1) / (threads * Q4S_SCREEN_SAMPLE);
+    int sampled = (visible + step - 1) / step;
+    int share = (sampled + threads - 1) / threads;
+    Q4sChunk<Q4S_SCREEN_SAMPLE> sample;
+    sample.keys = keys;
+    sample.lo = 0;
+    sample.hi = Q4S_SCREEN_SAMPLE;
+    #pragma unroll
+    for (int i = 0; i < Q4S_SCREEN_SAMPLE; ++i) {
+        int at = (int)threadIdx.x * share + i;
+        sample.held[i] = (i < share && at < sampled) ? keys[(long long)at * step] : 0u;
+    }
+    int rank = (keep + keep / 2 + step - 1) / step + 4;
+    unsigned place = 0u, all = 0u, level = 0u;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (rank > sampled) rank = sampled;
+        unsigned guess = q4s_pick_threshold(sample, sampled, rank);
+        float under = __uint_as_float(guess) - slack;
+        level = under > 0.0f ? __float_as_uint(under) : 0u;
+        if (guess == 0u || level == 0u) return -1;
+        // What reaches the level in the low seventeen bits, and the guess
+        // above them: a row has at most 65,536 blocks, and a count of the
+        // second that passes its fifteen bits is of a first past the cap.
+        unsigned mine = 0u;
+        q4s_screen_walk(keys, visible, [&](unsigned key, int, bool valid) {
+            mine += (valid && key >= level ? 1u : 0u) + (valid && key >= guess ? 1u << 17 : 0u);
+        });
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) mine += __shfl_xor_sync(0xffffffff, mine, off);
+        if (lane == 0) totals[warp] = mine;
+        __syncthreads();
+        unsigned sum = 0u, before = 0u;
+        for (int w = 0; w < warps; ++w) {
+            unsigned a = totals[w];
+            sum += a;
+            if (w < warp) before += a;
+        }
+        place = before & 0x1ffffu;
+        all = sum & 0x1ffffu;
+        // The totals are read by every thread before any is written again.
+        __syncthreads();
+        if (all > Q4S_SCREEN_CAP) return -1;
+        if ((sum >> 17) >= (unsigned)keep) break;
+        if (attempt == 1 || rank == sampled) return -1;
+        rank *= 3;
+    }
+    // A step's lanes are consecutive blocks, and the steps before it the
+    // blocks before those: a key's place is its warp's, the steps' so far,
+    // and the lanes' before its own.
+    q4s_screen_walk(keys, visible, [&](unsigned key, int at, bool valid) {
+        bool staged = valid && key >= level;
+        unsigned lanes = __ballot_sync(0xffffffff, staged);
+        if (staged) {
+            unsigned to = place + __popc(lanes & ((1u << lane) - 1u));
+            vals[to] = key;
+            idx[to] = (unsigned short)at;
+        }
+        place += __popc(lanes);
+    });
+    __syncthreads();
+    return (int)all;
+}
+
+// A thread's share of a screened row: `staged` keys dealt in order.
+__device__ __forceinline__ void q4s_screened_share(int staged, int* lo, int* hi) {
+    int share = (staged + (int)blockDim.x - 1) / (int)blockDim.x;
+    int from = (int)threadIdx.x * share;
+    *lo = from;
+    *hi = from + share < staged ? from + share : staged;
+}
+
+// `q4s_pick_chunk` over what a screen staged, `HELD` of it a thread.
+template<int HELD>
+__device__ __forceinline__ void q4s_pick_staged(
+    const unsigned* vals, const unsigned short* idx, int* __restrict__ o, int staged, int keep
+) {
+    Q4sChunk<HELD> chunk;
+    chunk.keys = vals;
+    q4s_screened_share(staged, &chunk.lo, &chunk.hi);
+    chunk.load();
+    unsigned threshold = q4s_pick_threshold(chunk, staged, keep);
+    q4s_pick_write(chunk, threshold, keep, o, idx);
+}
+
+// `q4s_pick_chunk` for a row past what its threads hold of it cheaply.
+//
+// shared: 96 + Q4S_SCREEN_CAP * 3 / 2 words.
+__device__ __forceinline__ void q4s_pick_screened(
+    const unsigned* keys, int* __restrict__ o, int lo, int hi, int visible, int keep
+) {
+    unsigned* vals = (unsigned*)q4s_shared + 96;
+    unsigned short* idx = (unsigned short*)(vals + Q4S_SCREEN_CAP);
+    int threads = blockDim.x;
+    int staged = visible <= Q4S_SCREEN_BLOCKS
+        ? q4s_screen(keys, visible, keep, 0.0f, vals, idx) : -1;
+    if (staged < 0) {
+        if ((visible + threads - 1) / threads <= Q4S_PICK_HELD_WIDE)
+            q4s_pick_chunk<Q4S_PICK_HELD_WIDE>(keys, o, lo, hi, visible, keep);
+        else q4s_pick_chunk<0>(keys, o, lo, hi, visible, keep);
+    } else if (staged <= threads * 4) q4s_pick_staged<4>(vals, idx, o, staged, keep);
+    else if (staged <= threads * 8) q4s_pick_staged<8>(vals, idx, o, staged, keep);
+    else q4s_pick_staged<16>(vals, idx, o, staged, keep);
+}
 
 // `q4_index_select`'s selection for one row over the scores
 // `q4s_index_score` wrote: the `keep` best of its `visible` blocks,
 // ascending, ties to the earlier. One block of 512 threads.
 //
-// shared: 96 words.
+// shared: 96 + Q4S_SCREEN_CAP * 3 / 2 words.
 __device__ __forceinline__ void q4s_pick_row(
     const unsigned* keys, int* __restrict__ o, int visible, int keep
 ) {
@@ -545,9 +729,7 @@ __device__ __forceinline__ void q4s_pick_row(
     int lo = tid * chunk;
     int hi = lo + chunk < visible ? lo + chunk : visible;
     if (chunk <= Q4S_PICK_HELD) q4s_pick_chunk<Q4S_PICK_HELD>(keys, o, lo, hi, visible, keep);
-    else if (chunk <= Q4S_PICK_HELD_WIDE)
-        q4s_pick_chunk<Q4S_PICK_HELD_WIDE>(keys, o, lo, hi, visible, keep);
-    else q4s_pick_chunk<0>(keys, o, lo, hi, visible, keep);
+    else q4s_pick_screened(keys, o, lo, hi, visible, keep);
 }
 
 extern "C" {

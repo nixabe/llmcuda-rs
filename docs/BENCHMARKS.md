@@ -2071,6 +2071,32 @@ wherever a score is still taken.
   blocks: `bench_qwen4`, `LLMCUDA_QWEN4_PICK_WIDE` alternating over three
   rounds of one process, **2,789–2,840 → 2,797–2,883 tok/s** from 8,192 to
   28,672 positions, ahead in each round by 0.3 to 1.5%.
+- **Every key, every pass.** A thread holding its chunk compares all of it
+  each pass of the bisection, and past what registers hold the row was
+  read from memory each pass, seventeen times. At 200,000 positions a row
+  is 50,000 blocks: **35.5 ms** a launch of a 2,048-row pass's selection,
+  ten a pass — a third of the pass — and 282 us a launch of a decode
+  step's. But any level that 512 of a row's keys reach is a floor nothing
+  under it is selected from, and a level is cheap to guess: the key that
+  half as many again as their share of 512 reach among 4,096 keys sampled
+  at a fixed stride. One read of the row counts what reaches the guess, so
+  that it is known to be a floor and not assumed, a second stages those
+  keys with their block numbers in shared memory, and the selection that
+  was there runs over at most 5,632 staged keys in place of 50,000
+  (`q4s_screen`, `qwen4_step/index.cuh`). A settled row stages down to the
+  floor less the band's half-width, so the band is staged with it. A row
+  the guess fails twice, or that has more keys over it than are staged —
+  thousands of equal scores, every score zero — is selected from as before.
+  The two reads go down the row a warp a stretch, a lane a key: with a
+  chunk a thread, a warp's lanes are on thirty-two cache lines a load and
+  the same screen was 6.09 ms and 87 us. **2.96 ms and 40.6 us** (nsys,
+  three sequences, one session each). The same blocks, and the same tokens
+  at every depth: `bench_qwen4`, three sequences, 2,048-row passes, two
+  runs of a process a build, **1,984–1,985 → 2,575–2,576 tok/s** from
+  131,072 to 200,000 positions and 1,732–1,733 → 2,504–2,505 from there to
+  259,000; three sequences decoding at 259,000, 144.2–144.4 → 161.5–161.7.
+  A block's number is staged in sixteen bits, so a row past 65,536 blocks
+  is not screened.
 
 With these a decode step no longer grows past the budget: one sequence,
 `bench_qwen4`, three rounds of one process, **89.8–91.3 tok/s at 8,192
@@ -2334,6 +2360,7 @@ Each row gives the decisive measurement and why it lost.
 
 | Attempt | Result |
 | --- | --- |
+| `qwen4exp` screened selection (WHY) with its floor taken from the whole row: each thread keeping the best eight keys of its chunk in registers, the block's 512th best of those the floor, in place of a level guessed from a sample and checked by a count | Slower than the guess at every depth, the same tokens. nsys at 200,000 positions, three sequences, one session each: `q4s_index_pick_settled` **8.26 ms** a launch against 6.09 with the sampled level (35.5 unscreened), `q4s_index_pick_seqs` **142 us** against 87 (282). `bench_qwen4`, 2,048-row passes: 2,445 tok/s against 2,502 from 131,072 to 200,000 positions and 2,332 against 2,405 from there to 259,000; three sequences decoding at 200,000, 157.4 against 162.4. A row's block is one multiprocessor and what it costs is its operations a key: holding the best eight is eight compare-exchanges for each of 50,000 keys before anything is counted, and the sample is 4,096 keys whatever the row's length. The exact floor stages fewer keys, and the selection over 5,632 staged keys was never the cost. |
 | `qwen4exp` masked prefill read with a pass's query rows regrouped into tiles of sixteen that chose alike, in place of sixteen adjacent rows | Counted on the selections of a prefill at 26,624 positions (2,048 rows, 7,168 blocks, layers 3, 19 and 39), blocks read by a tile's rows between them: **2,118, 1,799 and 1,901** adjacent; 3,589, 3,493 and 3,857 in random tiles; 2,619, 2,139 and 2,566 sorted by four min-hashes of a row's blocks; 2,729, 2,509 and 2,758 sorted along the selections' first principal component; **1,799, 1,559 and 1,740** built greedily, each tile taking in turn the row that adds the fewest blocks. Adjacent rows already share most of what any sixteen rows share, and the greedy 13% is a sequential pass over 2,048 rows a layer. The rows' blocks are a property of each row; a warp a row reads only its own (WHY). |
 | `qwen4exp` `q4_attn_rows` with the staged keys and values laid out a lane's operands consecutive, one 16-byte load for four steps of `Q K^T` and one for an output tile of `P V` | Kernel alone, 2,048 rows at 26,624 positions: **7.18 ms** a launch against 6.86 with a word a load. The loads were not what a window waited for; the eight words in flight were registers the accumulators had. The same of four steps' loads issued ahead of their `mma`s: 5.59–5.61 against 5.58. |
 | `qwen4exp` `q4_attn_rows` with a head's dot products in four accumulators summed at the end, in place of one chain of 32 `mma`s | Same harness: 6.90 ms against 6.86 before the stage was double, **5.93 against 5.58** after. Twelve more registers at the ceiling. |

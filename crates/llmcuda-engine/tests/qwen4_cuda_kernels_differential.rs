@@ -1362,6 +1362,15 @@ fn the_batched_read_is_a_gather_and_a_read_a_plane_each() {
 /// at the model's own indexer over a few thousand blocks, for one row and
 /// for a pass of them, with duplicated keys so that ties straddle the
 /// threshold, and with every score zero.
+///
+/// And over rows past 8,192 blocks, which the pick screens before it
+/// selects: at the lengths either side of where it starts to and of where a
+/// block's number passes the sixteen bits it stages one in, with thousands
+/// of equal best scores in one stretch of the row — so that the selection
+/// is the earliest of a tie the screen staged whole — and with more of them
+/// than the screen stages or every score zero, which send the row back to
+/// the walk the screen stands in for: in registers to 32,768 blocks, in
+/// memory past that.
 #[test]
 fn the_two_launch_selection_picks_what_the_one_block_kernel_picks() {
     use llmcuda_cuda::kernels::qwen4_step::Qwen4SelectKernels;
@@ -1373,9 +1382,11 @@ fn the_two_launch_selection_picks_what_the_one_block_kernel_picks() {
     let ix = Indexer { keep: 512, ..IX };
     assert!(Qwen4SelectKernels::serves(ix));
     let mut rng = Xorshift64Star::new(0x5E1E_C7ED);
-    // Past 8,192 blocks a thread of the selection no longer holds its
-    // chunk in registers.
-    let blocks = 20_011;
+    // Past 8,192 blocks a row is screened, and past 65,536 it is not. A
+    // row the screen gives back is held sixty-four keys a thread to 32,768
+    // blocks and walked in memory past that.
+    let shallow = 20_011;
+    let blocks = 70_003;
     let stride = blocks + 7;
     let mut pooled = rng.vec_f32(blocks * ix.dim, -1.0, 1.0);
     // Every seventh key repeats the one before it: equal scores, in runs.
@@ -1383,33 +1394,75 @@ fn the_two_launch_selection_picks_what_the_one_block_kernel_picks() {
         let (head, tail) = pooled.split_at_mut(b * ix.dim);
         tail[..ix.dim].copy_from_slice(&head[(b - 1) * ix.dim..]);
     }
+    // Two stretches of one key each: 3,000 blocks, which a screened row
+    // stages, and 8,500, which it does not. A query along the key scores
+    // every block of its stretch alike and above the rest.
+    let stretches = [(40_000usize, 3_000usize), (52_000, 8_500)];
+    for (from, len) in stretches {
+        let key: Vec<f32> = pooled[from * ix.dim..][..ix.dim].to_vec();
+        for b in from..from + len {
+            pooled[b * ix.dim..][..ix.dim].copy_from_slice(&key);
+        }
+    }
     let d_pooled = Cuda::upload(&stream, &pooled).unwrap();
+    #[derive(Clone, Copy)]
+    enum Query {
+        Random,
+        Zero,
+        Along(usize),
+    }
+    use Query::{Along, Random, Zero};
 
     // (first position, rows): a decode step deep in, one just past the
     // budget, one still inside it, and passes that cross block boundaries.
-    for (case, &(p0, rows, zero)) in [
-        (blocks * ix.block - 1, 1, false),
-        (ix.keep * ix.block + 5, 1, false),
-        (ix.keep * ix.block - 9, 1, false),
-        (blocks * ix.block - 40, 37, false),
-        (ix.keep * ix.block - 6, 19, false),
-        (blocks * ix.block - 40, 5, true),
-        // A chunk of exactly sixteen keys a thread, of seventeen, and a
-        // pass that crosses from one to the other.
-        (8192 * ix.block - 1, 1, false),
-        (8193 * ix.block - 1, 1, false),
-        (8192 * ix.block - 3, 9, false),
-        (3001 * ix.block - 1, 1, false),
-        (7000 * ix.block + 2, 3, true),
+    for (case, &(p0, rows, query)) in [
+        (shallow * ix.block - 1, 1, Random),
+        (ix.keep * ix.block + 5, 1, Random),
+        (ix.keep * ix.block - 9, 1, Random),
+        (shallow * ix.block - 40, 37, Random),
+        (ix.keep * ix.block - 6, 19, Random),
+        (shallow * ix.block - 40, 5, Zero),
+        // A chunk of exactly sixteen keys a thread, the first row that is
+        // screened, and a pass that crosses from one to the other.
+        (8192 * ix.block - 1, 1, Random),
+        (8193 * ix.block - 1, 1, Random),
+        (8192 * ix.block - 3, 9, Random),
+        (3001 * ix.block - 1, 1, Random),
+        (7000 * ix.block + 2, 3, Zero),
+        // Either side of the longest row a thread holds sixty-four keys
+        // of, and a pass across the two.
+        (32_768 * ix.block - 1, 1, Random),
+        (32_769 * ix.block - 1, 1, Random),
+        (32_768 * ix.block - 3, 9, Random),
+        // Screened rows: one deep in, the longest whose blocks sixteen
+        // bits number, the first they do not, and the whole of the keys.
+        (50_000 * ix.block + 1, 3, Random),
+        (65_536 * ix.block - 1, 1, Random),
+        (65_537 * ix.block - 1, 1, Random),
+        (blocks * ix.block - 9, 5, Random),
+        // Every score zero: the screen has no floor. (The five rows near
+        // 20,011 blocks above are the same, held in registers.)
+        (50_000 * ix.block - 1, 2, Zero),
+        // A tie of 3,000 for the best, staged whole; one cut by the row's
+        // end; and one of 8,500, more than a row stages.
+        (50_000 * ix.block - 1, 2, Along(0)),
+        (40_300 * ix.block - 1, 2, Along(0)),
+        (65_000 * ix.block - 1, 2, Along(1)),
     ]
     .iter()
     .enumerate()
     {
         let width = ix.heads * ix.dim;
-        let queries = if zero {
-            vec![0.0f32; rows * width]
-        } else {
-            rng.vec_f32(rows * width, -1.0, 1.0)
+        let queries = match query {
+            Zero => vec![0.0f32; rows * width],
+            Random => rng.vec_f32(rows * width, -1.0, 1.0),
+            // Each head along the stretch's key.
+            Along(which) => {
+                let key = &pooled[stretches[which].0 * ix.dim..][..ix.dim];
+                (0..rows * ix.heads)
+                    .flat_map(|_| key.iter().copied())
+                    .collect()
+            }
         };
         let d_q = Cuda::upload(&stream, &queries).unwrap();
         let d_p = Cuda::upload(&stream, &[p0 as i32]).unwrap();
@@ -1480,6 +1533,14 @@ fn the_two_launch_selection_picks_what_the_one_block_kernel_picks() {
 /// in one case are small enough to round to binary16's subnormals; one
 /// pass's queries are zero, so that every block ties and every one is
 /// settled in fp32, past what a row lists.
+///
+/// Rows of more than 8,192 blocks are screened before they are settled, to
+/// 65,536: passes on either side of both, the small keys again past them,
+/// the zero queries — rows the screen gives back, to registers where they
+/// are of at most 16,384 blocks and to the walk in memory where longer —
+/// and a stretch of one key that every query lies along: 3,000 blocks tied
+/// for the best, more than a row lists but not more than it stages, and
+/// 8,500, more than it stages.
 #[test]
 fn the_settled_selection_picks_what_the_fp32_scores_pick() {
     use llmcuda_cuda::kernels::qwen4_step::Qwen4SelectKernels;
@@ -1490,24 +1551,35 @@ fn the_settled_selection_picks_what_the_fp32_scores_pick() {
     let ix = Indexer { keep: 512, ..IX };
     assert!(Qwen4SelectKernels::settles(ix, 64));
     let mut rng = Xorshift64Star::new(0x5E77_1ED5);
-    let blocks = 20_011;
-    let stride = blocks + 7;
     let width = ix.heads * ix.dim;
 
-    // (first position, rows, the keys' scale, the queries' scale).
-    for (case, &(p0, rows, key_scale, query_scale)) in [
-        (blocks * ix.block - 150, 150, 1.0f32, 1.0f32),
-        (ix.keep * ix.block - 30, 97, 1.0, 1.0),
-        (8192 * ix.block - 40, 80, 1.0, 3.0),
-        (7000 * ix.block + 1, 64, 1.0, 0.0),
-        (6000 * ix.block + 2, 70, 3.0e-5, 1.0),
-        (9000 * ix.block + 3, 66, 20.0, 0.05),
+    // (first position, rows, the keys' scale, the queries' scale, a
+    // stretch of one key that the queries lie along).
+    let none: Option<(usize, usize)> = None;
+    for (case, &(p0, rows, key_scale, query_scale, stretch)) in [
+        (20_011 * ix.block - 150, 150, 1.0f32, 1.0f32, none),
+        (ix.keep * ix.block - 30, 97, 1.0, 1.0, none),
+        (8192 * ix.block - 40, 80, 1.0, 3.0, none),
+        (7000 * ix.block + 1, 64, 1.0, 0.0, none),
+        (6000 * ix.block + 2, 70, 3.0e-5, 1.0, none),
+        (9000 * ix.block + 3, 66, 20.0, 0.05, none),
+        (16_384 * ix.block - 40, 80, 1.0, 1.0, none),
+        (50_000 * ix.block - 70, 70, 1.0, 1.0, none),
+        (65_536 * ix.block - 40, 80, 1.0, 3.0, none),
+        (40_000 * ix.block + 1, 64, 1.0, 0.0, none),
+        (12_000 * ix.block + 1, 64, 1.0, 0.0, none),
+        (30_000 * ix.block + 2, 66, 3.0e-5, 1.0, none),
+        (50_000 * ix.block + 3, 64, 1.0, 1.0, Some((31_000, 3_000))),
+        (33_000 * ix.block + 3, 64, 1.0, 1.0, Some((31_000, 3_000))),
+        (60_000 * ix.block + 3, 64, 1.0, 1.0, Some((41_000, 8_500))),
     ]
     .iter()
     .enumerate()
     {
+        let blocks = ix.visible(p0 + rows) + 11;
+        let stride = blocks + 7;
         let mut pooled = rng.vec_f32(blocks * ix.dim, -key_scale, key_scale);
-        for b in (7..blocks).step_by(7) {
+        for b in (7..blocks - 1).step_by(7) {
             // A repeat of the key before it, and after that a key a few
             // parts in a hundred thousand away from it.
             let (head, tail) = pooled.split_at_mut(b * ix.dim);
@@ -1521,8 +1593,23 @@ fn the_settled_selection_picks_what_the_fp32_scores_pick() {
             .map(|k| k.iter().map(|x| x * x).sum::<f32>().sqrt())
             .fold(0.0f32, f32::max)
             * 1.0001;
+        let mut queries = rng.vec_f32(rows * width, -query_scale, query_scale);
+        if let Some((from, len)) = stretch {
+            let key: Vec<f32> = pooled[from * ix.dim..][..ix.dim].to_vec();
+            // One case's rows end inside the stretch.
+            for b in from..(from + len).min(blocks) {
+                pooled[b * ix.dim..][..ix.dim].copy_from_slice(&key);
+            }
+            // Each row's heads along it, a row a little further than the
+            // one before.
+            for (i, q) in queries.chunks_mut(ix.dim).enumerate() {
+                let along = 1.0 + (i / ix.heads) as f32 * 0.01;
+                for (q, k) in q.iter_mut().zip(&key) {
+                    *q = k * along;
+                }
+            }
+        }
         let d_pooled = Cuda::upload(&stream, &pooled).unwrap();
-        let queries = rng.vec_f32(rows * width, -query_scale, query_scale);
         let d_q = Cuda::upload(&stream, &queries).unwrap();
         let d_p = Cuda::upload(&stream, &[p0 as i32]).unwrap();
 

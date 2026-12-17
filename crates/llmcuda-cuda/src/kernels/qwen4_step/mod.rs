@@ -91,6 +91,9 @@ const PICK_THREADS: usize = 512;
 /// Its shared words: two arrays of a 64-bit count a warp, and two of a
 /// word a warp.
 const PICK_SHARED_WORDS: usize = 2 * 16 * 2 + 2 * 16;
+/// Words a row too long for its threads' registers stages what is left of
+/// it in: `Q4S_SCREEN_CAP` scores and a sixteen-bit block number each.
+const SCREEN_SHARED_WORDS: usize = 5632 * 3 / 2;
 /// Threads of a `q4s_index_keys_half` block.
 const HALF_THREADS: usize = 256;
 /// Eight-wide steps of a head `q4s_index_score_mma` holds. Mirrors
@@ -443,7 +446,7 @@ impl Qwen4SelectKernels {
         let cfg = LaunchDims {
             grid_dim: (n as u32, 1, 1),
             block_dim: (PICK_THREADS as u32, 1, 1),
-            shared_mem_bytes: (PICK_SHARED_WORDS * size_of::<u32>()) as u32,
+            shared_mem_bytes: ((PICK_SHARED_WORDS + SCREEN_SHARED_WORDS) * size_of::<u32>()) as u32,
         };
         let mut builder = Cuda::launch(stream, &self.pick_seqs);
         builder
@@ -657,7 +660,7 @@ impl Qwen4SelectKernels {
         let cfg = LaunchDims {
             grid_dim: (positions as u32, 1, 1),
             block_dim: (PICK_THREADS as u32, 1, 1),
-            shared_mem_bytes: (PICK_SHARED_WORDS * size_of::<u32>()) as u32,
+            shared_mem_bytes: ((PICK_SHARED_WORDS + SCREEN_SHARED_WORDS) * size_of::<u32>()) as u32,
         };
         let mut builder = Cuda::launch(stream, &self.pick);
         builder
@@ -814,11 +817,13 @@ impl Qwen4SelectKernels {
                 1,
                 1,
             ),
+            // Only a block of sixteen warps screens a row.
             shared_mem_bytes: ((PICK_SHARED_WORDS
                 + 64
                 + ix.heads * ix.dim
                 + BAND_CAP
-                + BAND_RANKED)
+                + BAND_RANKED
+                + if narrow { 0 } else { SCREEN_SHARED_WORDS })
                 * size_of::<u32>()) as u32,
         };
         let mut builder = Cuda::launch(

@@ -187,32 +187,20 @@ __global__ void q4s_index_score_mma(
 
 }  // extern "C"
 
-// One row of `q4s_index_pick_settled`, its threads' chunks `HELD` keys in
-// registers.
-template<int HELD>
-__device__ __forceinline__ void q4s_pick_settled_chunk(
-    unsigned* keys, int* __restrict__ o,
-    const float* __restrict__ q, const float* __restrict__ pooled,
-    int lo, int hi, int visible, int heads, int d, int keep, float key_bound
+// The row's queries staged for the fp32 sums, and how far a rounded score
+// can be from its fp32 one: `e` of `q4s_index_pick_settled`'s account.
+//
+// shared: words 96 to 160 + heads * d.
+__device__ __forceinline__ float q4s_settle_slack(
+    const float* __restrict__ q, int heads, int d, float key_bound
 ) {
-    unsigned* warp_band = (unsigned*)q4s_shared + 64;        // [16], the write's too
     float* warp_sq = q4s_shared + 96;                        // [16][4]
     float* q_sh = warp_sq + 64;                              // [heads * d]
-    int* list = (int*)(q_sh + heads * d);                    // [Q4S_BAND_CAP]
-    unsigned* settled = (unsigned*)(list + Q4S_BAND_CAP);    // [Q4S_BAND_RANKED]
     int tid = threadIdx.x;
     int threads = blockDim.x;
     int warps = threads >> 5;
     int lane = tid & 31;
     int warp = tid >> 5;
-    Q4sChunk<HELD> chunk;
-    chunk.keys = keys;
-    chunk.lo = lo;
-    chunk.hi = hi;
-    chunk.load();
-    unsigned rounded = q4s_pick_threshold(chunk, visible, keep);
-
-    // The row's queries, staged for the fp32 sums, and each head's norm.
     float sq[Q4S_SCORE_HEADS];
     #pragma unroll
     for (int h = 0; h < Q4S_SCORE_HEADS; ++h) sq[h] = 0.0f;
@@ -244,6 +232,28 @@ __device__ __forceinline__ void q4s_pick_settled_chunk(
     // Queries too large for binary16 rounded to infinities: nothing their
     // scores say is trusted, and every block is settled in fp32.
     if (!(norms < 3.0e4f)) e = __int_as_float(0x7f800000);
+    return e;
+}
+
+// One row of `q4s_index_pick_settled`, its threads' chunks `HELD` keys in
+// registers.
+template<int HELD>
+__device__ __forceinline__ void q4s_pick_settled_chunk(
+    unsigned* keys, int* __restrict__ o, const float* __restrict__ pooled,
+    int lo, int hi, int visible, int heads, int d, int keep, float e
+) {
+    unsigned* warp_band = (unsigned*)q4s_shared + 64;        // [16], the write's too
+    float* q_sh = q4s_shared + 160;                          // [heads * d]
+    int* list = (int*)(q_sh + heads * d);                    // [Q4S_BAND_CAP]
+    unsigned* settled = (unsigned*)(list + Q4S_BAND_CAP);    // [Q4S_BAND_RANKED]
+    int tid = threadIdx.x;
+    int threads = blockDim.x;
+    Q4sChunk<HELD> chunk;
+    chunk.keys = keys;
+    chunk.lo = lo;
+    chunk.hi = hi;
+    chunk.load();
+    unsigned rounded = q4s_pick_threshold(chunk, visible, keep);
     float at = __uint_as_float(rounded);
     float below = at - 2.0f * e, above = at + 2.0f * e;
 
@@ -340,56 +350,22 @@ __device__ __forceinline__ void q4s_pick_settled_chunk(
 // blocks.
 template<int HELD>
 __device__ __forceinline__ void q4s_pick_settled_held(
-    const unsigned* __restrict__ keys, int* __restrict__ o,
-    const float* __restrict__ q, const float* __restrict__ pooled,
-    int lo, int hi, int visible, int heads, int d, int keep, float key_bound
+    const unsigned* __restrict__ keys, int* __restrict__ o, const float* __restrict__ pooled,
+    int lo, int hi, int visible, int heads, int d, int keep, float e,
+    const unsigned short* __restrict__ map = 0
 ) {
     unsigned* warp_band = (unsigned*)q4s_shared + 64;        // [16], the write's too
-    float* warp_sq = q4s_shared + 96;                        // [16][4]
-    float* q_sh = warp_sq + 64;                              // [heads * d]
+    float* q_sh = q4s_shared + 160;                          // [heads * d]
     int* list = (int*)(q_sh + heads * d);                    // [Q4S_BAND_CAP]
     unsigned* settled = (unsigned*)(list + Q4S_BAND_CAP);    // [Q4S_BAND_RANKED]
     int tid = threadIdx.x;
     int threads = blockDim.x;
-    int warps = threads >> 5;
-    int lane = tid & 31;
-    int warp = tid >> 5;
     Q4sChunk<HELD> chunk;
     chunk.keys = keys;
     chunk.lo = lo;
     chunk.hi = hi;
     chunk.load();
     unsigned rounded = q4s_pick_threshold(chunk, visible, keep);
-
-    float sq[Q4S_SCORE_HEADS];
-    #pragma unroll
-    for (int h = 0; h < Q4S_SCORE_HEADS; ++h) sq[h] = 0.0f;
-    for (int i = tid; i < heads * d; i += threads) {
-        float v = q[i];
-        q_sh[i] = v;
-        int head = i / d;
-        #pragma unroll
-        for (int h = 0; h < Q4S_SCORE_HEADS; ++h) {
-            if (h == head) sq[h] += v * v;
-        }
-    }
-    #pragma unroll
-    for (int h = 0; h < Q4S_SCORE_HEADS; ++h) {
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) sq[h] += __shfl_xor_sync(0xffffffff, sq[h], off);
-        if (lane == 0) warp_sq[warp * Q4S_SCORE_HEADS + h] = sq[h];
-    }
-    __syncthreads();
-    float norms = 0.0f;
-    #pragma unroll
-    for (int h = 0; h < Q4S_SCORE_HEADS; ++h) {
-        float sum = 0.0f;
-        for (int w = 0; w < warps; ++w) sum += warp_sq[w * Q4S_SCORE_HEADS + h];
-        norms += sqrtf(sum);
-    }
-    float scale = 1.0f / sqrtf((float)d);
-    float e = Q4S_SCORE_SLACK * scale * norms * key_bound + 1e-6f * (norms + key_bound);
-    if (!(norms < 3.0e4f)) e = __int_as_float(0x7f800000);
     float at = __uint_as_float(rounded);
     float below = at - 2.0f * e, above = at + 2.0f * e;
 
@@ -416,10 +392,11 @@ __device__ __forceinline__ void q4s_pick_settled_held(
         #pragma unroll
         for (int i = 0; i < HELD; ++i) {
             if ((open >> i) & 1ull) {
-                if (slot < Q4S_BAND_CAP) list[slot] = lo + i;
+                int block = map ? (int)map[lo + i] : lo + i;
+                if (slot < Q4S_BAND_CAP) list[slot] = block;
                 else {
                     chunk.held[i] = __float_as_uint(
-                        q4s_exact_score(q_sh, pooled + (long long)(lo + i) * d, heads, d));
+                        q4s_exact_score(q_sh, pooled + (long long)block * d, heads, d));
                     open &= ~(1ull << i);
                 }
                 ++slot;
@@ -458,7 +435,7 @@ __device__ __forceinline__ void q4s_pick_settled_held(
         }
     }
     unsigned threshold = ranked ? 0x7f7fffffu : q4s_pick_threshold(chunk, visible, keep);
-    q4s_pick_write(chunk, threshold, keep, o);
+    q4s_pick_write(chunk, threshold, keep, o, map);
 }
 
 // Keys a thread holds where a row has a block of four warps: sixteen times
@@ -488,7 +465,7 @@ extern "C" {
 // float are told apart, and need not be: there are fewer than `keep`.
 //
 // grid: (rows,). block: 512 threads. shared: 96 + 64 + heads * d +
-// Q4S_BAND_CAP + Q4S_BAND_RANKED words.
+// Q4S_BAND_CAP + Q4S_BAND_RANKED + Q4S_SCREEN_CAP * 3 / 2 words.
 __global__ void __launch_bounds__(512, 1) q4s_index_pick_settled(
     float* scores, int* __restrict__ out,
     const float* __restrict__ queries, const float* __restrict__ pooled,
@@ -505,19 +482,34 @@ __global__ void __launch_bounds__(512, 1) q4s_index_pick_settled(
         for (int b = tid; b < visible; b += threads) o[b] = b;
         return;
     }
-    const float* q = queries + (long long)row * heads * d;
+    float e = q4s_settle_slack(queries + (long long)row * heads * d, heads, d, key_bound);
     int chunk = (visible + threads - 1) / threads;
     int lo = tid * chunk;
     int hi = lo + chunk < visible ? lo + chunk : visible;
-    if (chunk <= Q4S_PICK_HELD)
-        q4s_pick_settled_held<Q4S_PICK_HELD>(
-            keys, o, q, pooled, lo, hi, visible, heads, d, keep, key_bound);
-    else if (chunk <= Q4S_SETTLED_HELD_WIDE)
-        q4s_pick_settled_held<Q4S_SETTLED_HELD_WIDE>(
-            keys, o, q, pooled, lo, hi, visible, heads, d, keep, key_bound);
-    else
-        q4s_pick_settled_chunk<0>(
-            keys, o, q, pooled, lo, hi, visible, heads, d, keep, key_bound);
+    if (chunk <= Q4S_PICK_HELD) {
+        q4s_pick_settled_held<Q4S_PICK_HELD>(keys, o, pooled, lo, hi, visible, heads, d, keep, e);
+        return;
+    }
+    // A longer row is screened: what is under the floor by more than the
+    // band's half-width is under the band, whatever the threshold turns out
+    // to be, so the band is among what is staged.
+    unsigned* vals = (unsigned*)(q4s_shared + 160 + heads * d) + Q4S_BAND_CAP + Q4S_BAND_RANKED;
+    unsigned short* idx = (unsigned short*)(vals + Q4S_SCREEN_CAP);
+    int staged = visible <= Q4S_SCREEN_BLOCKS
+        ? q4s_screen(keys, visible, keep, 2.0f * e, vals, idx) : -1;
+    if (staged < 0) {
+        if (chunk <= Q4S_SETTLED_HELD_WIDE)
+            q4s_pick_settled_held<Q4S_SETTLED_HELD_WIDE>(
+                keys, o, pooled, lo, hi, visible, heads, d, keep, e);
+        else q4s_pick_settled_chunk<0>(keys, o, pooled, lo, hi, visible, heads, d, keep, e);
+        return;
+    }
+    q4s_screened_share(staged, &lo, &hi);
+    if (staged <= threads * 4)
+        q4s_pick_settled_held<4>(vals, o, pooled, lo, hi, staged, heads, d, keep, e, idx);
+    else if (staged <= threads * 8)
+        q4s_pick_settled_held<8>(vals, o, pooled, lo, hi, staged, heads, d, keep, e, idx);
+    else q4s_pick_settled_held<16>(vals, o, pooled, lo, hi, staged, heads, d, keep, e, idx);
 }
 
 // The same, a row a block of four warps: a multiprocessor then runs four
@@ -526,7 +518,8 @@ __global__ void __launch_bounds__(512, 1) q4s_index_pick_settled(
 // a launch was 1.0 ms for 2,048 rows of 1,000 blocks and 1.6 for rows of
 // 7,000. For rows of at most `128 * Q4S_SETTLED_HELD_NARROW` blocks.
 //
-// grid: (rows,). block: 128 threads. shared: as `q4s_index_pick_settled`.
+// grid: (rows,). block: 128 threads. shared: as `q4s_index_pick_settled`,
+// less what a screened row stages.
 __global__ void __launch_bounds__(128, 4) q4s_index_pick_settled_narrow(
     float* scores, int* __restrict__ out,
     const float* __restrict__ queries, const float* __restrict__ pooled,
@@ -543,16 +536,15 @@ __global__ void __launch_bounds__(128, 4) q4s_index_pick_settled_narrow(
         for (int b = tid; b < visible; b += threads) o[b] = b;
         return;
     }
-    const float* q = queries + (long long)row * heads * d;
+    float e = q4s_settle_slack(queries + (long long)row * heads * d, heads, d, key_bound);
     int chunk = (visible + threads - 1) / threads;
     int lo = tid * chunk;
     int hi = lo + chunk < visible ? lo + chunk : visible;
     if (chunk <= Q4S_SETTLED_HELD_NARROW)
         q4s_pick_settled_held<Q4S_SETTLED_HELD_NARROW>(
-            keys, o, q, pooled, lo, hi, visible, heads, d, keep, key_bound);
+            keys, o, pooled, lo, hi, visible, heads, d, keep, e);
     else
-        q4s_pick_settled_chunk<0>(
-            keys, o, q, pooled, lo, hi, visible, heads, d, keep, key_bound);
+        q4s_pick_settled_chunk<0>(keys, o, pooled, lo, hi, visible, heads, d, keep, e);
 }
 
 }  // extern "C"

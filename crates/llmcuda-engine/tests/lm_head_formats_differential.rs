@@ -137,9 +137,9 @@ fn device() -> Option<(Arc<CudaContext>, DeviceInfo)> {
     Some((ctx, info))
 }
 
-fn geometry() -> LmHeadGeometry {
+fn geometry(hidden: usize) -> LmHeadGeometry {
     LmHeadGeometry {
-        hidden: HIDDEN,
+        hidden,
         vocab: ROWS,
         max_tokens: MAX_BATCH_TILE,
     }
@@ -149,6 +149,9 @@ fn geometry() -> LmHeadGeometry {
 ///
 /// The common source for every format below, so they are all compared on the
 /// same trained values rather than on separate random draws.
+///
+/// A narrower `g.hidden` keeps the first `g.hidden` columns of each row, so a
+/// geometry the real head does not have is still fed trained values.
 fn real_head_rows(file: &GgufFile, g: &LmHeadGeometry) -> Vec<f32> {
     let config = ModelConfig::qwen3_6_35b_a3b();
     let schema = WeightSchema::new(&config);
@@ -165,10 +168,14 @@ fn real_head_rows(file: &GgufFile, g: &LmHeadGeometry) -> Vec<f32> {
     let bytes = file
         .tensor_bytes(&entry.spec.name)
         .expect("tensor readable through the mmap");
-    let row_bytes = g.hidden / 32 * 34;
+    let row_bytes = HIDDEN / 32 * 34;
     let src = dequantize_row_q8_0(&bytes[..ROWS * row_bytes]).expect("reference q8_0 unpacking");
-    assert_eq!(src.len(), ROWS * g.hidden);
-    src
+    assert_eq!(src.len(), ROWS * HIDDEN);
+    assert!(g.hidden <= HIDDEN, "the real head is {HIDDEN} wide");
+    src.chunks(HIDDEN)
+        .flat_map(|row| &row[..g.hidden])
+        .copied()
+        .collect()
 }
 
 /// Pack `src` into `format` and dequantize it back with the scalar reference.
@@ -270,6 +277,12 @@ fn assert_argmax_agrees(label: &str, candidate: &[f32], reference: &[f32]) {
 /// and on a batch, exact argmax, and every tile bit-identical to the
 /// single-token path.
 fn check(format: HeadFormat, label: &str, seed: u64) {
+    check_with(format, label, seed, HIDDEN, Some(4));
+}
+
+/// [`check`] at a given contraction width and three-token row tile, for a
+/// format whose entry points depend on either.
+fn check_with(format: HeadFormat, label: &str, seed: u64, hidden: usize, row_tile: Option<usize>) {
     let Some((ctx, info)) = device() else { return };
     let path = model_path();
     if !path.exists() {
@@ -277,9 +290,12 @@ fn check(format: HeadFormat, label: &str, seed: u64) {
         return;
     }
     let file = GgufFile::open(&path).expect("valid GGUF v3");
-    println!("device: {}, format: {label}", info.name);
+    println!(
+        "device: {}, format: {label}, hidden {hidden}, row tile {row_tile:?}",
+        info.name
+    );
 
-    let g = geometry();
+    let g = geometry(hidden);
     let src = real_head_rows(&file, &g);
     let (packed, weights) = pack(format, &src);
     assert_eq!(weights.len(), g.vocab * g.hidden);
@@ -292,7 +308,8 @@ fn check(format: HeadFormat, label: &str, seed: u64) {
         bytes: &d_weight,
         format,
     };
-    let kernels = LmHeadKernels::new(&ctx, g).expect("compile the LM head kernels");
+    let kernels =
+        LmHeadKernels::with_row_tile(&ctx, g, row_tile).expect("compile the LM head kernels");
 
     let (xs, flat) = hidden_states(&g, seed, MAX_BATCH_TILE);
     let reference = gemv_batch(&weights, g.vocab, g.hidden, &xs);
@@ -351,9 +368,32 @@ fn check(format: HeadFormat, label: &str, seed: u64) {
     println!("{label}: all {MAX_BATCH_TILE} batch tiles bit-identical to the single-token path");
 }
 
+/// At the real width the staged body serves every tile, and the three-token
+/// tile through its four-row entry point.
 #[test]
 fn the_q6_k_head_body_matches_the_scalar_reference() {
     check(HeadFormat::Q6K, "q6_K", 0x51D6_C0DE);
+}
+
+/// The staged body's other two three-token entry points: untiled, and two
+/// rows a warp.
+#[test]
+fn the_q6_k_staged_row_tiles_match_the_scalar_reference() {
+    check_with(HeadFormat::Q6K, "q6_K untiled", 0x51D6_C0DE, HIDDEN, None);
+    check_with(HeadFormat::Q6K, "q6_K b3r2", 0x51D6_C0DE, HIDDEN, Some(2));
+}
+
+/// A width that is a multiple of 512 but not of 1,024 cannot be staged four
+/// superblocks at a time, and reaches the unstaged body.
+#[test]
+fn the_unstaged_q6_k_head_body_matches_the_scalar_reference() {
+    check_with(
+        HeadFormat::Q6K,
+        "q6_K unstaged",
+        0x51D6_C0DE,
+        1_536,
+        Some(4),
+    );
 }
 
 #[test]

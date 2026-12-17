@@ -152,6 +152,20 @@ const BF16_WARP_STEP: usize = 256;
 /// 256-element superblock, since the two 128-element halves are an inner
 /// unrolled pair. Mirrors the `hidden_dim >> 8` in `lm_head_rows_q6_k`.
 const Q6_K_WARP_STEP: usize = QK_K;
+/// Superblocks a warp of the staged Q6_K body stages a row at a time, and
+/// the bytes and elements that is. Mirrors `LM_HEAD_Q6_K_STAGE_U2` (105
+/// `uint2`). A `hidden` that is a multiple of the elements makes every stage
+/// of every row 8-byte aligned.
+const Q6_K_STAGE_SUPERBLOCKS: usize = 4;
+const Q6_K_STAGE_BYTES: usize = Q6_K_STAGE_SUPERBLOCKS * BLOCK_Q6_K_BYTES;
+const Q6_K_STAGE_ELEMENTS: usize = Q6_K_STAGE_SUPERBLOCKS * QK_K;
+
+/// The staged Q6_K entry points: a batch tile each, and the three-token row
+/// tile matching [`LmHeadKernels::b3_row_tile`].
+struct Q6kStaged {
+    tiles: [CudaFunction; MAX_BATCH_TILE],
+    b3_row_tile: Option<CudaFunction>,
+}
 
 /// Threads per block in both argmax passes.
 const ARGMAX_THREADS: u32 = 256;
@@ -428,9 +442,13 @@ pub struct LmHeadKernels {
     tiles: [CudaFunction; MAX_BATCH_TILE],
     /// The same, over a bf16 weight tensor.
     bf16_tiles: [CudaFunction; MAX_BATCH_TILE],
-    /// The same, over a Q6_K weight tensor. No row tile: the fallback body
-    /// has none.
+    /// The same, over a Q6_K weight tensor: the unstaged body, for a
+    /// `hidden` that is not a multiple of [`Q6_K_STAGE_ELEMENTS`].
     q6_k_tiles: [CudaFunction; MAX_BATCH_TILE],
+    /// The staged Q6_K body, loaded when `hidden` is a multiple of
+    /// [`Q6_K_STAGE_ELEMENTS`], with its three-token row tile when
+    /// [`Self::b3_row_tile`] is set.
+    q6_k_staged: Option<Q6kStaged>,
     /// The same, over an f16 weight tensor. No row tile, for the same reason.
     f16_tiles: [CudaFunction; MAX_BATCH_TILE],
     /// The three community-quant bodies, likewise untiled.
@@ -531,6 +549,27 @@ impl LmHeadKernels {
             Some((_, _)) => Some(Cuda::kernel(&module, "lm_head_bf16_b3r2")?),
             None => None,
         };
+        let q6_k_staged = if geometry.hidden.is_multiple_of(Q6_K_STAGE_ELEMENTS) {
+            Some(Q6kStaged {
+                tiles: [
+                    Cuda::kernel(&module, "lm_head_q6_k_staged_b1")?,
+                    Cuda::kernel(&module, "lm_head_q6_k_staged_b2")?,
+                    Cuda::kernel(&module, "lm_head_q6_k_staged_b3")?,
+                    Cuda::kernel(&module, "lm_head_q6_k_staged_b4")?,
+                    Cuda::kernel(&module, "lm_head_q6_k_staged_b5")?,
+                    Cuda::kernel(&module, "lm_head_q6_k_staged_b6")?,
+                    Cuda::kernel(&module, "lm_head_q6_k_staged_b7")?,
+                    Cuda::kernel(&module, "lm_head_q6_k_staged_b8")?,
+                ],
+                b3_row_tile: match &b3_row_tile {
+                    Some((_, 4)) => Some(Cuda::kernel(&module, "lm_head_q6_k_staged_b3r4")?),
+                    Some((_, _)) => Some(Cuda::kernel(&module, "lm_head_q6_k_staged_b3r2")?),
+                    None => None,
+                },
+            })
+        } else {
+            None
+        };
         Ok(Self {
             tiles: [
                 Cuda::kernel(&module, "lm_head_gemv_b1")?,
@@ -604,6 +643,7 @@ impl LmHeadKernels {
             ],
             bf16_b3_row_tile,
             b3_row_tile,
+            q6_k_staged,
             argmax_partial: Cuda::kernel(&rust, "argmax_partial")?,
             argmax_final: Cuda::kernel(&rust, "argmax_final")?,
             argmax_prob: Cuda::kernel(&rust, "argmax_prob")?,
@@ -794,60 +834,79 @@ impl LmHeadKernels {
                     ..cfg
                 }
             };
-            // Q6_K has no row-tiled instantiation — it is the fallback body,
-            // and a row tile is an optimization for the formats the shipped
-            // files actually use.
+            // Q6_K has its row tile in the staged body, dispatched below; the
+            // unstaged fallback has none.
             let row_tiled = self.b3_row_tile.as_ref().filter(|_| {
                 tile == 3 && matches!(weight.format, HeadFormat::Q8_0 | HeadFormat::Bf16)
             });
-            let (func, cfg) = match row_tiled {
-                Some((f, rt)) => {
-                    let rows_per_block = WARPS_PER_BLOCK as usize * rt;
-                    let rt_cfg = LaunchDims {
-                        grid_dim: (g.vocab.div_ceil(rows_per_block) as u32, 1, 1),
-                        block_dim: (WARP, WARPS_PER_BLOCK, 1),
-                        shared_mem_bytes: if staged {
-                            (WARPS_PER_BLOCK as usize * rt * STAGE_BLOCKS * BLOCK_Q8_0_BYTES) as u32
-                        } else {
-                            0
-                        },
-                    };
-                    // Exhaustive on the format, with no catch-all. Only
-                    // Q8_0 and bf16 have row-tiled entry points, and
-                    // `row_tiled` above admits only those two, so `_ => f`
-                    // would be correct today and silently wrong the moment
-                    // that filter grows an arm: the new format would take the
-                    // *Q8_0* kernel, which indexes a staging buffer this
-                    // launch may request zero bytes of. Spelling the formats
-                    // out makes adding a `HeadFormat` variant a compile error
-                    // here rather than an out-of-bounds read.
-                    let func = match weight.format {
-                        HeadFormat::Q8_0 => f,
-                        HeadFormat::Bf16 => self
-                            .bf16_b3_row_tile
-                            .as_ref()
-                            .expect("the bf16 row tile is loaded exactly when the Q8_0 one is"),
-                        HeadFormat::Q6K
-                        | HeadFormat::F16
-                        | HeadFormat::Q4_0
-                        | HeadFormat::Q4K
-                        | HeadFormat::Q5K => unreachable!(
-                            "{:?} has no row-tiled entry point and `row_tiled` \
+            let q6_k_staged = self
+                .q6_k_staged
+                .as_ref()
+                .filter(|_| weight.format == HeadFormat::Q6K);
+            let (func, cfg) = if let Some(staged) = q6_k_staged {
+                // A warp stages RT rows' four superblocks at a time.
+                let (func, rt) = match (&staged.b3_row_tile, &self.b3_row_tile) {
+                    (Some(f), Some((_, rt))) if tile == 3 => (f, *rt),
+                    _ => (&staged.tiles[tile - 1], 1),
+                };
+                let rows_per_block = WARPS_PER_BLOCK as usize * rt;
+                let q6_cfg = LaunchDims {
+                    grid_dim: (g.vocab.div_ceil(rows_per_block) as u32, 1, 1),
+                    block_dim: (WARP, WARPS_PER_BLOCK, 1),
+                    shared_mem_bytes: (rows_per_block * Q6_K_STAGE_BYTES) as u32,
+                };
+                (func, q6_cfg)
+            } else {
+                match row_tiled {
+                    Some((f, rt)) => {
+                        let rows_per_block = WARPS_PER_BLOCK as usize * rt;
+                        let rt_cfg = LaunchDims {
+                            grid_dim: (g.vocab.div_ceil(rows_per_block) as u32, 1, 1),
+                            block_dim: (WARP, WARPS_PER_BLOCK, 1),
+                            shared_mem_bytes: if staged {
+                                (WARPS_PER_BLOCK as usize * rt * STAGE_BLOCKS * BLOCK_Q8_0_BYTES)
+                                    as u32
+                            } else {
+                                0
+                            },
+                        };
+                        // Exhaustive on the format, with no catch-all. Only
+                        // Q8_0 and bf16 have row-tiled entry points, and
+                        // `row_tiled` above admits only those two, so `_ => f`
+                        // would be correct today and silently wrong the moment
+                        // that filter grows an arm: the new format would take the
+                        // *Q8_0* kernel, which indexes a staging buffer this
+                        // launch may request zero bytes of. Spelling the formats
+                        // out makes adding a `HeadFormat` variant a compile error
+                        // here rather than an out-of-bounds read.
+                        let func = match weight.format {
+                            HeadFormat::Q8_0 => f,
+                            HeadFormat::Bf16 => self
+                                .bf16_b3_row_tile
+                                .as_ref()
+                                .expect("the bf16 row tile is loaded exactly when the Q8_0 one is"),
+                            HeadFormat::Q6K
+                            | HeadFormat::F16
+                            | HeadFormat::Q4_0
+                            | HeadFormat::Q4K
+                            | HeadFormat::Q5K => unreachable!(
+                                "{:?} has no row-tiled entry point and `row_tiled` \
                              does not admit it",
-                            weight.format,
-                        ),
-                    };
-                    (func, rt_cfg)
+                                weight.format,
+                            ),
+                        };
+                        (func, rt_cfg)
+                    }
+                    None => match weight.format {
+                        HeadFormat::Q8_0 => (&self.tiles[tile - 1], cfg),
+                        HeadFormat::Bf16 => (&self.bf16_tiles[tile - 1], cfg),
+                        HeadFormat::Q6K => (&self.q6_k_tiles[tile - 1], cfg),
+                        HeadFormat::F16 => (&self.f16_tiles[tile - 1], cfg),
+                        HeadFormat::Q4_0 => (&self.q4_0_tiles[tile - 1], cfg),
+                        HeadFormat::Q4K => (&self.q4_k_tiles[tile - 1], cfg),
+                        HeadFormat::Q5K => (&self.q5_k_tiles[tile - 1], cfg),
+                    },
                 }
-                None => match weight.format {
-                    HeadFormat::Q8_0 => (&self.tiles[tile - 1], cfg),
-                    HeadFormat::Bf16 => (&self.bf16_tiles[tile - 1], cfg),
-                    HeadFormat::Q6K => (&self.q6_k_tiles[tile - 1], cfg),
-                    HeadFormat::F16 => (&self.f16_tiles[tile - 1], cfg),
-                    HeadFormat::Q4_0 => (&self.q4_0_tiles[tile - 1], cfg),
-                    HeadFormat::Q4K => (&self.q4_k_tiles[tile - 1], cfg),
-                    HeadFormat::Q5K => (&self.q5_k_tiles[tile - 1], cfg),
-                },
             };
             let mut builder = Cuda::launch(stream, func);
             builder
@@ -1093,6 +1152,24 @@ mod tests {
         let blocks = g.vocab.div_ceil(WARPS_PER_BLOCK as usize);
         assert_eq!(blocks, 31_040);
         assert!(blocks / SM_COUNT > 100);
+    }
+
+    #[test]
+    fn the_staged_q6_k_body_stages_what_the_host_reserves() {
+        // `LM_HEAD_Q6_K_STAGE_U2` uint2 a row a stage is four superblocks,
+        // exactly, and a stage that is a whole number of uint2 at a row
+        // stride that is a whole number of stages is what keeps every global
+        // weight load of the body 8-byte aligned.
+        assert!(LM_HEAD_SRC.contains("#define LM_HEAD_Q6_K_STAGE_U2 105\n"));
+        assert_eq!(Q6_K_STAGE_BYTES, 105 * 8);
+        assert_eq!(Q6_K_STAGE_ELEMENTS, 1024);
+        let g = qwen();
+        assert!(g.hidden.is_multiple_of(Q6_K_STAGE_ELEMENTS));
+        // The four-row tile's block stages 32 rows: it must fit the 48 KiB a
+        // Turing block gets without opting in.
+        let largest = WARPS_PER_BLOCK as usize * 4 * Q6_K_STAGE_BYTES;
+        assert_eq!(largest, 26_880);
+        assert!(largest <= 48 * 1024);
     }
 
     #[test]

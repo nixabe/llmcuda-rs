@@ -497,10 +497,11 @@ impl Qwen4SelectKernels {
         );
         let (pooled, positions) = (slots(pooled), slots(positions));
         if most_visible > ix.keep {
+            let stage_floats = SCORE_THREADS * 17;
             let cfg = LaunchDims {
                 grid_dim: (most_visible.div_ceil(SCORE_THREADS) as u32, n as u32, 1),
                 block_dim: (SCORE_THREADS as u32, 1, 1),
-                shared_mem_bytes: (ix.heads * ix.dim * size_of::<f32>()) as u32,
+                shared_mem_bytes: ((ix.heads * ix.dim + stage_floats) * size_of::<f32>()) as u32,
             };
             let mut builder = Cuda::launch(stream, &self.score_seqs);
             builder
@@ -706,6 +707,7 @@ impl Qwen4SelectKernels {
                 (&self.score[0], 1)
             };
             let positions_i = positions as i32;
+            let stage_floats = if group == 1 { SCORE_THREADS * 17 } else { 0 };
             let cfg = LaunchDims {
                 grid_dim: (
                     visible.div_ceil(SCORE_THREADS) as u32,
@@ -713,7 +715,8 @@ impl Qwen4SelectKernels {
                     1,
                 ),
                 block_dim: (SCORE_THREADS as u32, 1, 1),
-                shared_mem_bytes: (group * ix.heads * ix.dim * size_of::<f32>()) as u32,
+                shared_mem_bytes: ((group * ix.heads * ix.dim + stage_floats) * size_of::<f32>())
+                    as u32,
             };
             let mut builder = Cuda::launch(stream, kernel);
             builder

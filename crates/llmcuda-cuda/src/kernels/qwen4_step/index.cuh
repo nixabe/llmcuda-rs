@@ -249,42 +249,94 @@ __device__ __forceinline__ void q4s_index_score_impl(
     for (int i = threadIdx.x; i < nr * heads * d; i += blockDim.x) q4s_shared[i] = q[i];
     __syncthreads();
     int b = blockIdx.x * blockDim.x + threadIdx.x;
-    if (b >= visible) return;
-    const float* key = pooled + (long long)b * d;
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int b_warp = blockIdx.x * blockDim.x + warp * 32;
     float dot[R][Q4S_SCORE_HEADS];
     #pragma unroll
     for (int r = 0; r < R; ++r) {
         #pragma unroll
         for (int h = 0; h < Q4S_SCORE_HEADS; ++h) dot[r][h] = 0.0f;
     }
-    // Sixteen of the key's dimensions a trip, their four loads issued
-    // together: a load a dimension, each waited for before the sums it
-    // feeds, was most of a deep step's scoring. The sums keep their order.
     int j = 0;
-    for (; j + Q4S_SCORE_TRIP <= d; j += Q4S_SCORE_TRIP) {
-        float kv[Q4S_SCORE_TRIP];
-        q4s_load_trip(key + j, kv);
-        #pragma unroll
-        for (int i = 0; i < Q4S_SCORE_TRIP; ++i) {
+    if (R == 1) {
+        // Coalesced per-warp key staging: 4 lanes read 16 contiguous floats
+        // (64 bytes = 2 full 32B sectors) of one key per float4 load into
+        // stride-17 shared memory, then each lane walks its own key in exact
+        // ascending index order.
+        float* warp_k = q4s_shared + heads * d + warp * (32 * (Q4S_SCORE_TRIP + 1));
+        int k_in_w = lane >> 2;
+        int c4 = (lane & 3) * 4;
+        for (; j + Q4S_SCORE_TRIP <= d; j += Q4S_SCORE_TRIP) {
+            #pragma unroll
+            for (int st = 0; st < 4; ++st) {
+                int k = st * 8 + k_in_w;
+                int bk = b_warp + k;
+                float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                if (bk < visible) {
+                    const float* p = pooled + (long long)bk * d + j + c4;
+                    asm volatile("ld.global.nc.L2::128B.v4.f32 {%0,%1,%2,%3}, [%4];"
+                                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(p));
+                }
+                float* dst = warp_k + k * (Q4S_SCORE_TRIP + 1) + c4;
+                dst[0] = v.x; dst[1] = v.y; dst[2] = v.z; dst[3] = v.w;
+            }
+            __syncwarp();
+            if (b < visible) {
+                const float* kp = warp_k + lane * (Q4S_SCORE_TRIP + 1);
+                #pragma unroll
+                for (int i = 0; i < Q4S_SCORE_TRIP; ++i) {
+                    float kv = kp[i];
+                    #pragma unroll
+                    for (int h = 0; h < Q4S_SCORE_HEADS; ++h) {
+                        if (h < heads)
+                            dot[0][h] = Q4S_MAC(dot[0][h], q4s_shared[h * d + j + i], kv);
+                    }
+                }
+            }
+            __syncwarp();
+        }
+        if (b >= visible) return;
+        const float* key = pooled + (long long)b * d;
+        for (; j < d; ++j) {
+            float kv = key[j];
+            #pragma unroll
+            for (int h = 0; h < Q4S_SCORE_HEADS; ++h) {
+                if (h < heads)
+                    dot[0][h] = Q4S_MAC(dot[0][h], q4s_shared[h * d + j], kv);
+            }
+        }
+    } else {
+        if (b >= visible) return;
+        const float* key = pooled + (long long)b * d;
+        // Sixteen of the key's dimensions a trip, their four loads issued
+        // together: a load a dimension, each waited for before the sums it
+        // feeds, was most of a deep step's scoring. The sums keep their order.
+        for (; j + Q4S_SCORE_TRIP <= d; j += Q4S_SCORE_TRIP) {
+            float kv[Q4S_SCORE_TRIP];
+            q4s_load_trip(key + j, kv);
+            #pragma unroll
+            for (int i = 0; i < Q4S_SCORE_TRIP; ++i) {
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    #pragma unroll
+                    for (int h = 0; h < Q4S_SCORE_HEADS; ++h) {
+                        if (r < nr && h < heads)
+                            dot[r][h] = Q4S_MAC(
+                                dot[r][h], q4s_shared[(r * heads + h) * d + j + i], kv[i]);
+                    }
+                }
+            }
+        }
+        for (; j < d; ++j) {
+            float kv = key[j];
             #pragma unroll
             for (int r = 0; r < R; ++r) {
                 #pragma unroll
                 for (int h = 0; h < Q4S_SCORE_HEADS; ++h) {
                     if (r < nr && h < heads)
-                        dot[r][h] = Q4S_MAC(
-                            dot[r][h], q4s_shared[(r * heads + h) * d + j + i], kv[i]);
+                        dot[r][h] = Q4S_MAC(dot[r][h], q4s_shared[(r * heads + h) * d + j], kv);
                 }
-            }
-        }
-    }
-    for (; j < d; ++j) {
-        float kv = key[j];
-        #pragma unroll
-        for (int r = 0; r < R; ++r) {
-            #pragma unroll
-            for (int h = 0; h < Q4S_SCORE_HEADS; ++h) {
-                if (r < nr && h < heads)
-                    dot[r][h] = Q4S_MAC(dot[r][h], q4s_shared[(r * heads + h) * d + j], kv);
             }
         }
     }

@@ -749,6 +749,49 @@ What the thinnest cell is made of:
   in this engine, and that step was 9% slower at three sequences
   ([WHY](#sampling-select-on-the-way-past-and-land-the-row-in-pinned-memory)).
 
+### Three slots of 262,144 on the card
+
+**Three sequences of 262,144 positions each fit one Quadro RTX 8000, and a
+step of three at 259,000 positions decodes at nine tenths of what it does at
+32,768.** Not compared with llama.cpp at this depth: these are the engine's
+own figures. The checkpoint is `Swift-Qwen4-35B-A3B` `Q4_K_M`, a fine-tune
+with `UD-Q4_K_M`'s tensor formats, which the engine loads unchanged and
+serves at the table's rates (one session of the head-to-head above:
+3,104 and 2,899 tok/s prefill, 97.0 and 196.6 decode).
+
+```sh
+llmcuda -m <file> -c 786432 -s 3 --engram host
+```
+
+The plan is 40.30 GiB of the 47.27 the card has free, 6.96 to spare; the
+card holds 30.1 GiB loaded and **41.3 GiB** with three sequences of 250,000
+positions on it. One session through the server, greedy:
+
+| Cell | |
+| --- | --- |
+| Three prompts of about 250,000 tokens together, to the last one's first token | 297.7 s |
+| Decode N=3 after them, streamed, aggregate tok/s | 160.2 |
+| A turn appended to a conversation of 250,377 tokens, to its reply's end | 0.83 s |
+| One prompt of 238,687 tokens alone, tok/s | 2,599 |
+| Decode N=1 after it, streamed, tok/s | 83.2 |
+
+By depth, `bench_qwen4` with three sequences in 2,048-row passes over text
+that does not repeat, two runs of one process:
+
+| Positions | Prefill to there, tok/s | Decode N=3 there, aggregate tok/s |
+| --- | --- | --- |
+| 32,768 | 2,825–2,912 | 179.6–182.4 |
+| 131,072 | 2,669–2,681 | 171.0–171.2 |
+| 200,000 | 2,575–2,576 | 165.8–166.0 |
+| 259,000 | 2,504–2,505 | 161.5–161.7 |
+
+A prefill figure is the stretch from the row above. What a row loses to
+its depth is, largest first, the masked read's staging, the scoring of
+every block key and what is left of the selection, which was most of it
+([WHY](#qwen4exp-the-indexer-was-a-different-bound-in-every-kernel)).
+Past 262,144 positions a sequence the read and the selection fall back to
+kernels that were not measured there.
+
 ### On HIP: one Radeon RX 9070, `UD-IQ2_S`
 
 No ratio: llama.cpp has not been run on this card with this file. Device

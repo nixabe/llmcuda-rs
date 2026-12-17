@@ -237,9 +237,9 @@ impl MoeKernels {
         !self.force_community
             && g.max_tokens > 1
             && g.max_tokens < super::super::moe_kq::MIN_TOKENS
-            && gate == up
-            && gate.is_community()
+            && (gate.is_community() || up.is_community())
             && KqFormat::of(gate).is_some_and(|f| kq.lays_flat(f))
+            && KqFormat::of(up).is_some_and(|f| kq.lays_flat(f))
             && KqFormat::of(down).is_some_and(KqFormat::has_down_gemv)
             && buffers.kq_x.as_ref().is_some_and(|x| x.width() == g.hidden)
             && g.expert_block_capacity() >= g.max_flat_pairs()

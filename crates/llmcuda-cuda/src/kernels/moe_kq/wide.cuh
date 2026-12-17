@@ -2,7 +2,7 @@
 // quantized to int8 for the down projection, with its scales and sums.
 //
 // grid: (ceil(intermediate / KQ_ROWS), expert_block_capacity), 256 threads.
-template<int F, int M, int MF>
+template<int FG, int FU, int M, int MF>
 __device__ __forceinline__ void kq_ffn_impl(
     const unsigned char* __restrict__ gate_q,
     const unsigned char* __restrict__ up_q,
@@ -72,15 +72,15 @@ __device__ __forceinline__ void kq_ffn_impl(
             int n  = r0 + rq;
             int live = n < intermediate;
             long long idx = ebase + (long long)n * hidden + kc;
-            kq_stage<F>(gate_q, idx, c, live, swg + rq * KQ_STRIDE + c * 32, rg + rq * KQ_REC);
-            kq_stage<F>(up_q,   idx, c, live, swu + rq * KQ_STRIDE + c * 32, ru + rq * KQ_REC);
+            kq_stage<FG>(gate_q, idx, c, live, swg + rq * KQ_STRIDE + c * 32, rg + rq * KQ_REC);
+            kq_stage<FU>(up_q,   idx, c, live, swu + rq * KQ_STRIDE + c * 32, ru + rq * KQ_REC);
         }
         kq_stage_activations<M>(xq, xscale, xsum, rows, hidden, kc, sa, sas, sxs,
                                 tid, KQ_WARPS * 32);
         __syncthreads();
 
-        kq_contract<F, MF>(swg, rg, sa, sas, sxs, nload, arow, quad, ccol, accg);
-        kq_contract<F, MF>(swu, ru, sa, sas, sxs, nload, arow, quad, ccol, accu);
+        kq_contract<FG, MF>(swg, rg, sa, sas, sxs, nload, arow, quad, ccol, accg);
+        kq_contract<FU, MF>(swu, ru, sa, sas, sxs, nload, arow, quad, ccol, accu);
     }
 
     // The staging is dead from here; its allocation becomes one `[M][64]`

@@ -265,6 +265,29 @@ fn check_case(
     num_tokens: usize,
     int8: Option<&Tolerance>,
 ) {
+    check_triple_case(
+        quant,
+        quant,
+        down_quant,
+        label,
+        force_community,
+        g,
+        num_tokens,
+        int8,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_triple_case(
+    gate_quant: ExpertQuant,
+    up_quant: ExpertQuant,
+    down_quant: ExpertQuant,
+    label: &str,
+    force_community: bool,
+    g: MoeGeometry,
+    num_tokens: usize,
+    int8: Option<&Tolerance>,
+) {
     let Some(ctx) = device() else { return };
     let max_tokens = g.max_tokens;
     let stream = Cuda::default_stream(&ctx);
@@ -296,8 +319,8 @@ fn check_case(
     let up_src = stack(0x0BE0_0002, EXPERTS, INTERMEDIATE, HIDDEN);
     let down_src = stack(0xD0E0_0003, EXPERTS, HIDDEN, INTERMEDIATE);
 
-    let (gate_bytes, gate_ref) = pack(quant, &gate_src);
-    let (up_bytes, up_ref) = pack(quant, &up_src);
+    let (gate_bytes, gate_ref) = pack(gate_quant, &gate_src);
+    let (up_bytes, up_ref) = pack(up_quant, &up_src);
     let (down_bytes, down_ref) = pack(down_quant, &down_src);
 
     let amax = gate_ref.iter().fold(0.0f32, |m, v| m.max(v.abs()));
@@ -314,8 +337,9 @@ fn check_case(
          the serializer is wrong and every comparison below is vacuous",
     );
 
-    let d_gate = Cuda::upload(&stream, &to_device_layout(quant, &gate_bytes)).expect("upload gate");
-    let d_up = Cuda::upload(&stream, &to_device_layout(quant, &up_bytes)).expect("upload up");
+    let d_gate =
+        Cuda::upload(&stream, &to_device_layout(gate_quant, &gate_bytes)).expect("upload gate");
+    let d_up = Cuda::upload(&stream, &to_device_layout(up_quant, &up_bytes)).expect("upload up");
     let d_down =
         Cuda::upload(&stream, &to_device_layout(down_quant, &down_bytes)).expect("upload down");
 
@@ -344,7 +368,12 @@ fn check_case(
     // that a batch of two to four tokens in a community format got none, and
     // read a stale one.
     kernels
-        .route_and_dispatch(&stream, &mut buffers, &d_logits, [quant, quant, down_quant])
+        .route_and_dispatch(
+            &stream,
+            &mut buffers,
+            &d_logits,
+            [gate_quant, up_quant, down_quant],
+        )
         .expect("route");
 
     // --- device -----------------------------------------------------------
@@ -355,11 +384,11 @@ fn check_case(
             &mut buffers,
             QuantTensor {
                 bytes: &d_gate,
-                quant,
+                quant: gate_quant,
             },
             QuantTensor {
                 bytes: &d_up,
-                quant,
+                quant: up_quant,
             },
             QuantTensor {
                 bytes: &d_down,
@@ -636,5 +665,61 @@ fn k2_mixed_q4_q6_batches_match_the_scalar_reference() {
                 width,
             );
         }
+    }
+}
+
+/// Mixed gate/up expert formats (as `QUASAR-Q4_K_M` and `QUASAR-Q4_K_XL`
+/// store on several layers) take `moe_kq` at both narrow and wide widths.
+#[test]
+fn mixed_gate_up_formats_match_the_reference_narrow_and_wide() {
+    use ExpertQuant::{Iq4Xs, Q4K, Q5K, Q6K};
+    for (gate, up, down, label) in [
+        (Iq4Xs, Q4K, Q4K, "iq4_xs/q4_K/q4_K"),
+        (Q4K, Iq4Xs, Q4K, "q4_K/iq4_xs/q4_K"),
+        (Q5K, Iq4Xs, Q4K, "q5_K/iq4_xs/q4_K"),
+        (Iq4Xs, Q5K, Q4K, "iq4_xs/q5_K/q4_K"),
+        (Q4K, Q5K, Q5K, "q4_K/q5_K/q5_K"),
+        (Q5K, Q4K, Q5K, "q5_K/q4_K/q5_K"),
+    ] {
+        for (max_tokens, num_tokens) in [(1usize, 1usize), (3, 3), (8, 6)] {
+            check_triple_case(
+                gate,
+                up,
+                down,
+                &format!("{label} narrow n={num_tokens}/{max_tokens}"),
+                false,
+                geometry_at(max_tokens),
+                num_tokens,
+                None,
+            );
+        }
+        for (max_tokens, num_tokens, block_size) in [(64usize, 48usize, 32usize), (160, 140, 64)] {
+            check_triple_case(
+                gate,
+                up,
+                down,
+                &format!("{label} wide n={num_tokens}/{max_tokens} block {block_size}"),
+                false,
+                geometry_with(max_tokens, block_size),
+                num_tokens,
+                Some(&INT8_GATE),
+            );
+        }
+    }
+    // Mixed Q6_K + K-quant gate/up on the wide tensor-core path.
+    for (gate, up, down, label) in [
+        (Q4K, Q6K, Q4K, "q4_K/q6_K/q4_K"),
+        (Q6K, Q5K, Q5K, "q6_K/q5_K/q5_K"),
+    ] {
+        check_triple_case(
+            gate,
+            up,
+            down,
+            &format!("{label} wide n=64/64 block 32"),
+            false,
+            geometry_with(64, 32),
+            64,
+            Some(&INT8_GATE),
+        );
     }
 }

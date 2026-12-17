@@ -235,18 +235,20 @@ pub(crate) struct KqDispatch<'a> {
 
 /// The compiled kernels.
 pub(crate) struct MoeKqKernels {
-    /// `[format][slot tile]`.
+    /// `[gate * 4 + up][slot tile]`.
     ffn: Vec<[CudaFunction; 2]>,
     down: Vec<[CudaFunction; 2]>,
     block_sums: CudaFunction,
     /// Which slot tile the geometry's `block_size` takes.
     tile: usize,
-    /// The fp32 kernels of a narrow pass, `[Q4_K, Q5_K, IQ4_XS]`.
+    /// The fp32 kernels of a narrow pass: `ffn_gemv` is `[gate * 3 + up]` over
+    /// `[Q4_K, Q5_K, IQ4_XS]`, `down_gemv` is `[Q4_K, Q5_K, IQ4_XS, Q6_K]`.
     ffn_gemv: Vec<CudaFunction>,
     down_gemv: Vec<CudaFunction>,
     /// A narrow pass on integer dot products (`narrow_int.cuh`): the
-    /// activation quantizer and the kernels, `[Q4_K, Q5_K, IQ4_XS]`. Q6_K's
-    /// down projection has none.
+    /// activation quantizer and the kernels, `ffn16` over `[gate * 3 + up]`
+    /// and `down16` over `[Q4_K, Q5_K, IQ4_XS]`. Q6_K's down projection has
+    /// none.
     quant16: CudaFunction,
     /// The quantizer that also lays the dispatch table flat.
     quant16_flat: CudaFunction,
@@ -319,36 +321,50 @@ impl MoeKqKernels {
         let ptx = Cuda::compile(ctx, MOE_KQ_SRC, "moe_kq").map_err(MoeError::Compile)?;
         let module = Cuda::load(ctx, &ptx)?;
         let formats = [KqFormat::Q4K, KqFormat::Q5K, KqFormat::Q6K, KqFormat::Iq4Xs];
-        let pair = |stage: &str, f: KqFormat| -> Result<[CudaFunction; 2], DriverError> {
+        let down_pair = |f: KqFormat| -> Result<[CudaFunction; 2], DriverError> {
             Ok([
-                Cuda::kernel(&module, &format!("kq_{stage}_{}_m32", f.name()))?,
-                Cuda::kernel(&module, &format!("kq_{stage}_{}_m64", f.name()))?,
+                Cuda::kernel(&module, &format!("kq_down_{}_m32", f.name()))?,
+                Cuda::kernel(&module, &format!("kq_down_{}_m64", f.name()))?,
             ])
         };
+        let mut ffn = Vec::with_capacity(formats.len() * formats.len());
+        for &fg in &formats {
+            for &fu in &formats {
+                ffn.push([
+                    Cuda::kernel(&module, &format!("kq_ffn_{}_{}_m32", fg.name(), fu.name()))?,
+                    Cuda::kernel(&module, &format!("kq_ffn_{}_{}_m64", fg.name(), fu.name()))?,
+                ]);
+            }
+        }
+        let mut ffn_gemv = Vec::with_capacity(GEMV_FORMATS.len() * GEMV_FORMATS.len());
+        let mut ffn16 = Vec::with_capacity(GEMV_FORMATS.len() * GEMV_FORMATS.len());
+        for &fg in &GEMV_FORMATS {
+            for &fu in &GEMV_FORMATS {
+                ffn_gemv.push(Cuda::kernel(
+                    &module,
+                    &format!("kq_ffn_gemv_{}_{}", fg.name(), fu.name()),
+                )?);
+                ffn16.push(Cuda::kernel(
+                    &module,
+                    &format!("kq16_ffn_{}_{}", fg.name(), fu.name()),
+                )?);
+            }
+        }
         Ok(Self {
-            ffn: formats
-                .iter()
-                .map(|&f| pair("ffn", f))
-                .collect::<Result<_, _>>()?,
+            ffn,
             down: formats
                 .iter()
-                .map(|&f| pair("down", f))
+                .map(|&f| down_pair(f))
                 .collect::<Result<_, _>>()?,
             block_sums: Cuda::kernel(&module, "kq_block_sums")?,
             tile: usize::from(block_size > SLOT_TILES[0]),
-            ffn_gemv: GEMV_FORMATS
-                .iter()
-                .map(|f| Cuda::kernel(&module, &format!("kq_ffn_gemv_{}", f.name())))
-                .collect::<Result<_, _>>()?,
+            ffn_gemv,
             down_gemv: DOWN_GEMV_FORMATS
                 .iter()
                 .map(|f| Cuda::kernel(&module, &format!("kq_down_gemv_{}", f.name())))
                 .collect::<Result<_, _>>()?,
             quant16: Cuda::kernel(&module, "kq_quant16")?,
-            ffn16: GEMV_FORMATS
-                .iter()
-                .map(|f| Cuda::kernel(&module, &format!("kq16_ffn_{}", f.name())))
-                .collect::<Result<_, _>>()?,
+            ffn16,
             down16: GEMV_FORMATS
                 .iter()
                 .map(|f| Cuda::kernel(&module, &format!("kq16_down_{}", f.name())))
@@ -389,14 +405,15 @@ impl MoeKqKernels {
     /// Gate and up, SwiGLU, and the result quantized for [`Self::down`]:
     /// `iq`, `iq_scales` and `iq_sums`, a row a dispatch slot.
     ///
-    /// `gate` and `up` are both `format`. `xq`, `xscale` and `xsum` are the
-    /// block's input quantized a row a token, with [`Self::block_sums`] of
-    /// it.
+    /// `gate` is `gate_format` and `up` is `up_format` (which may differ).
+    /// `xq`, `xscale` and `xsum` are the block's input quantized a row a
+    /// token, with [`Self::block_sums`] of it.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn ffn(
         &self,
         stream: &Arc<CudaStream>,
-        format: KqFormat,
+        gate_format: KqFormat,
+        up_format: KqFormat,
         shape: KqShape,
         gate: &CudaSlice<u8>,
         up: &CudaSlice<u8>,
@@ -417,7 +434,10 @@ impl MoeKqKernels {
             block_dim: (WARPS * 32, 1, 1),
             shared_mem_bytes: ffn_shared_bytes(SLOT_TILES[self.tile]),
         };
-        let mut builder = Cuda::launch(stream, &self.ffn[format.index()][self.tile]);
+        let mut builder = Cuda::launch(
+            stream,
+            &self.ffn[gate_format.index() * 4 + up_format.index()][self.tile],
+        );
         builder
             .arg(gate)
             .arg(up)
@@ -584,12 +604,14 @@ impl MoeKqKernels {
     /// products where `act` is given, in fp32 otherwise. `quantized` says
     /// [`Self::quantize_flat`] has already filled `act` for this step.
     ///
-    /// `format` must be one [`KqFormat::has_gemv`] names.
+    /// `gate_format` and `up_format` must each be one [`KqFormat::has_gemv`]
+    /// names.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn ffn_gemv(
         &self,
         stream: &Arc<CudaStream>,
-        format: KqFormat,
+        gate_format: KqFormat,
+        up_format: KqFormat,
         shape: KqShape,
         gate: &CudaSlice<u8>,
         up: &CudaSlice<u8>,
@@ -599,6 +621,7 @@ impl MoeKqKernels {
         act: Option<&mut KqActivations>,
         quantized: bool,
     ) -> Result<(), DriverError> {
+        let pair_idx = gate_format.gemv_index() * GEMV_FORMATS.len() + up_format.gemv_index();
         if let Some(act) = act.filter(|a| self.integer && a.k == shape.hidden as usize) {
             if !quantized {
                 self.quantize16(stream, hidden_states, act, dispatch, shape.top_k, false)?;
@@ -612,7 +635,7 @@ impl MoeKqKernels {
                 block_dim: (WARPS16 * 32, 1, 1),
                 shared_mem_bytes: 0,
             };
-            let mut builder = Cuda::launch(stream, &self.ffn16[format.gemv_index()]);
+            let mut builder = Cuda::launch(stream, &self.ffn16[pair_idx]);
             builder
                 .arg(gate)
                 .arg(up)
@@ -643,9 +666,13 @@ impl MoeKqKernels {
                 1,
             ),
             block_dim: (GEMV_ROWS * 32, 1, 1),
-            shared_mem_bytes: gemv_shared_bytes(shape.hidden as usize),
+            shared_mem_bytes: if gate_format == up_format {
+                gemv_shared_bytes(shape.hidden as usize)
+            } else {
+                (2 * GEMV_LUT * 4) as u32
+            },
         };
-        let mut builder = Cuda::launch(stream, &self.ffn_gemv[format.gemv_index()]);
+        let mut builder = Cuda::launch(stream, &self.ffn_gemv[pair_idx]);
         builder
             .arg(gate)
             .arg(up)

@@ -227,7 +227,7 @@ __device__ __forceinline__ float kq_dot16(const unsigned char* __restrict__ p, i
 //
 // grid: (ceil(intermediate / (KQ16_WARPS * KQ16_FFN_RPW)),
 // expert_block_capacity). block: KQ16_WARPS warps. No shared memory.
-template<int F>
+template<int FG, int FU>
 __device__ __forceinline__ void kq16_ffn_impl(
     const unsigned char* __restrict__ gate_q, const unsigned char* __restrict__ up_q,
     const signed char* __restrict__ xh, const unsigned char* __restrict__ xm,
@@ -237,7 +237,8 @@ __device__ __forceinline__ void kq16_ffn_impl(
     const int* __restrict__ valid_tokens,
     int top_k, int block_size, int hidden, int intermediate, float* __restrict__ inter
 ) {
-    const int SB = F == KQ_Q4K ? 144 : F == KQ_Q5K ? 176 : 136;
+    const int SBG = FG == KQ_Q4K ? 144 : FG == KQ_Q5K ? 176 : 136;
+    const int SBU = FU == KQ_Q4K ? 144 : FU == KQ_Q5K ? 176 : 136;
     int blk = blockIdx.y;
     int e = expert_ids[blk];
     if (e < 0) return;
@@ -259,14 +260,37 @@ __device__ __forceinline__ void kq16_ffn_impl(
         float g[KQ16_FFN_RPW], u[KQ16_FFN_RPW];
         #pragma unroll
         for (int q = 0; q < KQ16_FFN_RPW; ++q) { g[q] = 0.0f; u[q] = 0.0f; }
-        for (int sbi = kq16_first<F>(lane); sbi < sbs; sbi += kq16_trip<F>()) {
-            KqAct16 a = kq_act16<F>(th, tm, tl, td, ts, sbi, lane);
-            #pragma unroll
-            for (int q = 0; q < KQ16_FFN_RPW; ++q) {
-                if (r0 + q < intermediate) {
-                    long long sb = ((long long)e * intermediate + r0 + q) * sbs + sbi;
-                    g[q] += kq_dot16<F>(gate_q + sb * SB, lane, a);
-                    u[q] += kq_dot16<F>(up_q + sb * SB, lane, a);
+        if constexpr ((FG == KQ_IQ4XS) == (FU == KQ_IQ4XS)) {
+            for (int sbi = kq16_first<FG>(lane); sbi < sbs; sbi += kq16_trip<FG>()) {
+                KqAct16 a = kq_act16<FG>(th, tm, tl, td, ts, sbi, lane);
+                #pragma unroll
+                for (int q = 0; q < KQ16_FFN_RPW; ++q) {
+                    if (r0 + q < intermediate) {
+                        long long sb = ((long long)e * intermediate + r0 + q) * sbs + sbi;
+                        g[q] += kq_dot16<FG>(gate_q + sb * SBG, lane, a);
+                        u[q] += kq_dot16<FU>(up_q + sb * SBU, lane, a);
+                    }
+                }
+            }
+        } else {
+            for (int sbi = kq16_first<FG>(lane); sbi < sbs; sbi += kq16_trip<FG>()) {
+                KqAct16 a = kq_act16<FG>(th, tm, tl, td, ts, sbi, lane);
+                #pragma unroll
+                for (int q = 0; q < KQ16_FFN_RPW; ++q) {
+                    if (r0 + q < intermediate) {
+                        long long sb = ((long long)e * intermediate + r0 + q) * sbs + sbi;
+                        g[q] += kq_dot16<FG>(gate_q + sb * SBG, lane, a);
+                    }
+                }
+            }
+            for (int sbi = kq16_first<FU>(lane); sbi < sbs; sbi += kq16_trip<FU>()) {
+                KqAct16 a = kq_act16<FU>(th, tm, tl, td, ts, sbi, lane);
+                #pragma unroll
+                for (int q = 0; q < KQ16_FFN_RPW; ++q) {
+                    if (r0 + q < intermediate) {
+                        long long sb = ((long long)e * intermediate + r0 + q) * sbs + sbi;
+                        u[q] += kq_dot16<FU>(up_q + sb * SBU, lane, a);
+                    }
                 }
             }
         }
@@ -427,7 +451,7 @@ __global__ void kq_quant16_flat(
 
 extern "C" {
 
-#define KQ16_FFN(NAME, F) \
+#define KQ16_FFN(NAME, FG, FU) \
     __global__ void NAME( \
         const unsigned char* __restrict__ gate_q, const unsigned char* __restrict__ up_q, \
         const signed char* __restrict__ xh, const unsigned char* __restrict__ xm, \
@@ -437,7 +461,7 @@ extern "C" {
         const int* __restrict__ valid_tokens, \
         int top_k, int block_size, int hidden, int intermediate, float* __restrict__ inter \
     ) { \
-        kq16_ffn_impl<F>(gate_q, up_q, xh, xm, xl, xd, xs, sorted_token_ids, expert_ids, \
+        kq16_ffn_impl<FG, FU>(gate_q, up_q, xh, xm, xl, xd, xs, sorted_token_ids, expert_ids, \
             valid_tokens, top_k, block_size, hidden, intermediate, inter); \
     }
 
@@ -456,9 +480,15 @@ extern "C" {
             valid_tokens, top_k, block_size, hidden, intermediate, partial); \
     }
 
-KQ16_FFN(kq16_ffn_q4k,   KQ_Q4K)
-KQ16_FFN(kq16_ffn_q5k,   KQ_Q5K)
-KQ16_FFN(kq16_ffn_iq4xs, KQ_IQ4XS)
+KQ16_FFN(kq16_ffn_q4k_q4k,     KQ_Q4K,   KQ_Q4K)
+KQ16_FFN(kq16_ffn_q4k_q5k,     KQ_Q4K,   KQ_Q5K)
+KQ16_FFN(kq16_ffn_q4k_iq4xs,   KQ_Q4K,   KQ_IQ4XS)
+KQ16_FFN(kq16_ffn_q5k_q4k,     KQ_Q5K,   KQ_Q4K)
+KQ16_FFN(kq16_ffn_q5k_q5k,     KQ_Q5K,   KQ_Q5K)
+KQ16_FFN(kq16_ffn_q5k_iq4xs,   KQ_Q5K,   KQ_IQ4XS)
+KQ16_FFN(kq16_ffn_iq4xs_q4k,   KQ_IQ4XS, KQ_Q4K)
+KQ16_FFN(kq16_ffn_iq4xs_q5k,   KQ_IQ4XS, KQ_Q5K)
+KQ16_FFN(kq16_ffn_iq4xs_iq4xs, KQ_IQ4XS, KQ_IQ4XS)
 KQ16_DOWN(kq16_down_q4k,   KQ_Q4K)
 KQ16_DOWN(kq16_down_q5k,   KQ_Q5K)
 KQ16_DOWN(kq16_down_iq4xs, KQ_IQ4XS)

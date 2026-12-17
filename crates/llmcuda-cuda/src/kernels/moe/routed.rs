@@ -99,12 +99,13 @@ impl MoeKernels {
             && !self.exact_regime
             && !self.force_community;
         let kq_down_format = KqFormat::of(down.quant).filter(|_| kq_wide);
-        let kq_ffn = KqFormat::of(gate.quant).filter(|_| {
-            kq_wide
-                && ffn_community
-                && gate.quant == up.quant
-                && (kq_down_format.is_some() || down.quant == ExpertQuant::Q8_0)
-        });
+        let kq_ffn = KqFormat::of(gate.quant)
+            .zip(KqFormat::of(up.quant))
+            .filter(|_| {
+                kq_wide
+                    && ffn_community
+                    && (kq_down_format.is_some() || down.quant == ExpertQuant::Q8_0)
+            });
         let kq_down = kq_down_format.filter(|_| down_community || kq_ffn.is_some());
         let kq_shape = KqShape {
             top_k,
@@ -122,7 +123,8 @@ impl MoeKernels {
             && !self.force_community
             && g.max_tokens < super::super::moe_kq::MIN_TOKENS;
         let ffn_gemv = KqFormat::of(gate.quant)
-            .filter(|f| kq_narrow && ffn_community && gate.quant == up.quant && f.has_gemv());
+            .zip(KqFormat::of(up.quant))
+            .filter(|&(fg, fu)| kq_narrow && ffn_community && fg.has_gemv() && fu.has_gemv());
         // The down projection takes them for a community format too, and
         // for Q6_K when it follows them at more than one token: the tuned
         // Q6_K kernel of that shape reads its input in slot order, which
@@ -137,7 +139,7 @@ impl MoeKernels {
         let flat =
             ffn_gemv.is_some() && self.lays_flat_table(buffers, [gate.quant, up.quant, down.quant]);
 
-        if let Some(format) = ffn_gemv {
+        if let Some((gate_format, up_format)) = ffn_gemv {
             let kq = self.kq.as_ref().expect("checked above");
             if flat {
                 kq.quantize_flat(
@@ -153,7 +155,8 @@ impl MoeKernels {
             }
             kq.ffn_gemv(
                 stream,
-                format,
+                gate_format,
+                up_format,
                 kq_shape,
                 gate.bytes,
                 up.bytes,
@@ -167,7 +170,7 @@ impl MoeKernels {
                 buffers.kq_x.as_mut(),
                 flat,
             )?;
-        } else if let Some(format) = kq_ffn {
+        } else if let Some((gate_format, up_format)) = kq_ffn {
             let (kq, mma) = (
                 self.kq.as_ref().expect("checked above"),
                 self.mma.as_ref().expect("checked above"),
@@ -181,7 +184,7 @@ impl MoeKernels {
                 g.hidden,
             )
             .map_err(MoeError::Mma)?;
-            if format.has_minimum() {
+            if gate_format.has_minimum() || up_format.has_minimum() {
                 kq.block_sums(
                     stream,
                     &buffers.xq,
@@ -192,7 +195,8 @@ impl MoeKernels {
             }
             kq.ffn(
                 stream,
-                format,
+                gate_format,
+                up_format,
                 kq_shape,
                 gate.bytes,
                 up.bytes,

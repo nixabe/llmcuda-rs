@@ -304,7 +304,7 @@ __device__ __forceinline__ float kq_warp_sum(float v) {
 #define KQ_DOWN_LB 4
 #define KQ_FFN_RPW 1
 #define KQ_DOWN_RPW 4
-template<int F>
+template<int FG, int FU>
 __device__ __forceinline__ void kq_ffn_gemv_impl(
     const unsigned char* __restrict__ gate_q,
     const unsigned char* __restrict__ up_q,
@@ -321,36 +321,66 @@ __device__ __forceinline__ void kq_ffn_gemv_impl(
     int blk = blockIdx.y;
     int e = expert_ids[blk];
     if (e < 0) return;
-    float* lut = (float*)kq_shared;
-    float* xs = lut + KQ_LUT;
-    kq_fill_lut<F>(lut);
 
     int numel = (*valid_tokens) * top_k;
     int lane = threadIdx.x & 31;
     int r0 = (blockIdx.x * KQ_GEMV_ROWS + (threadIdx.x >> 5)) * KQ_FFN_RPW;
 
-    // Dispatch pads only the tail of a run, so the first padding slot ends it.
-    for (int m = 0; m < block_size; ++m) {
-        int flat = sorted_token_ids[(long long)blk * block_size + m];
-        if (flat >= numel) break;
-        const float* x = hidden_states + (long long)(flat / top_k) * hidden;
-        kq_stage_x<F>(xs, x, hidden);
+    if constexpr (FG == FU) {
+        float* lut = (float*)kq_shared;
+        float* xs = lut + KQ_LUT;
+        kq_fill_lut<FG>(lut);
+
+        // Dispatch pads only the tail of a run, so the first padding slot ends it.
+        for (int m = 0; m < block_size; ++m) {
+            int flat = sorted_token_ids[(long long)blk * block_size + m];
+            if (flat >= numel) break;
+            const float* x = hidden_states + (long long)(flat / top_k) * hidden;
+            kq_stage_x<FG>(xs, x, hidden);
+            __syncthreads();
+            #pragma unroll
+            for (int q = 0; q < KQ_FFN_RPW; ++q) {
+                int r = r0 + q;
+                if (r >= intermediate) break;
+                long long row = ((long long)e * intermediate + r) * hidden;
+                float g, u;
+                kq_row_dot<FG, true, KQ_FFN_LB, true>(gate_q, up_q, row, hidden, xs, lut, lane, &g, &u);
+                g = kq_warp_sum(g);
+                u = kq_warp_sum(u);
+                if (lane == 0) {
+                    inter[((long long)blk * block_size + m) * intermediate + r] =
+                        (g / (1.0f + expf(-g))) * u;
+                }
+            }
+            __syncthreads();
+        }
+    } else {
+        float* lut_g = (float*)kq_shared;
+        float* lut_u = lut_g + KQ_LUT;
+        kq_fill_lut<FG>(lut_g);
+        kq_fill_lut<FU>(lut_u);
         __syncthreads();
-        #pragma unroll
-        for (int q = 0; q < KQ_FFN_RPW; ++q) {
-            int r = r0 + q;
-            if (r >= intermediate) break;
-            long long row = ((long long)e * intermediate + r) * hidden;
-            float g, u;
-            kq_row_dot<F, true, KQ_FFN_LB, true>(gate_q, up_q, row, hidden, xs, lut, lane, &g, &u);
-            g = kq_warp_sum(g);
-            u = kq_warp_sum(u);
-            if (lane == 0) {
-                inter[((long long)blk * block_size + m) * intermediate + r] =
-                    (g / (1.0f + expf(-g))) * u;
+
+        for (int m = 0; m < block_size; ++m) {
+            int flat = sorted_token_ids[(long long)blk * block_size + m];
+            if (flat >= numel) break;
+            const float* x = hidden_states + (long long)(flat / top_k) * hidden;
+            #pragma unroll
+            for (int q = 0; q < KQ_FFN_RPW; ++q) {
+                int r = r0 + q;
+                if (r >= intermediate) break;
+                long long row = ((long long)e * intermediate + r) * hidden;
+                float g, u, unused;
+                kq_row_dot<FG, false, KQ_FFN_LB, false>(gate_q, gate_q, row, hidden, x, lut_g, lane, &g, &unused);
+                kq_row_dot<FU, false, KQ_FFN_LB, false>(up_q, up_q, row, hidden, x, lut_u, lane, &u, &unused);
+                g = kq_warp_sum(g);
+                u = kq_warp_sum(u);
+                if (lane == 0) {
+                    inter[((long long)blk * block_size + m) * intermediate + r] =
+                        (g / (1.0f + expf(-g))) * u;
+                }
             }
         }
-        __syncthreads();
     }
 }
 

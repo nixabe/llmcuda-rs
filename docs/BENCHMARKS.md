@@ -749,6 +749,32 @@ What the thinnest cell is made of:
   in this engine, and that step was 9% slower at three sequences
   ([WHY](#sampling-select-on-the-way-past-and-land-the-row-in-pinned-memory)).
 
+### The QUASAR quants
+
+`Swift-Qwen4-35B-A3B-QUASAR-Q4_K_M` and `-Q4_K_XL` choose a format a
+tensor: Q6_K for the head, `token_embd`, ten layers' `attn_q` and the
+Gated DeltaNet's `attn_qkv_gate` on 22 layers of Q4_K_M and 11 of
+Q4_K_XL; bf16 for `ssm_beta_alpha`, `attn_k` and `attn_v`, and for both
+stream mixers of 40 of Q4_K_XL's 41 layers; and on a few layers an
+expert's gate and up in two formats. Every one of them has a kernel that names it
+([WHY](#qwen4exp-a-quasar-quant-chooses-a-format-a-tensor-so-every-reader-names-it)).
+Not compared with llama.cpp, nor with `UD-Q4_K_M` in the same session:
+the engine's own figures, `bench_qwen4` on one card, `--engram host`,
+2,048-row passes over `docs/*.md` through the file's vocabulary, three
+processes each. A `bench_qwen4` rate has no server around it, so read it
+apart from the head-to-head above.
+
+| Cell | Q4_K_M | Q4_K_XL |
+| --- | --- | --- |
+| Prefill to 2,048, tok/s | 3,409–3,540 | 3,526–3,642 |
+| Prefill 2,048 → 32,768, tok/s | 3,309–3,317 | 3,405–3,410 |
+| Prefill to 2,048, three sequences, tok/s | 3,656–3,697 | 3,716–3,762 |
+| Prefill 2,048 → 32,768, three sequences, tok/s | 3,248–3,250 | 3,327–3,334 |
+| Decode N=1 at 2,048, tok/s | 97.2–97.5 | 93.5–93.8 |
+| Decode N=1 at 32,768, tok/s | 94.1–94.4 | 91.3–91.7 |
+| Decode N=3 at 2,048, aggregate tok/s | 198.0–198.6 | 194.5–194.7 |
+| Decode N=3 at 32,768, aggregate tok/s | 185.3–185.9 | 182.3–182.5 |
+
 ### Three slots of 262,144 on the card
 
 **Three sequences of 262,144 positions each fit one Quadro RTX 8000, and a
@@ -1981,6 +2007,80 @@ a time, each dot summed in element order as the reference sums it (the
 selection is the reference's on every row): the indexer 8.3 s → 2.7 at
 64K and 69 → 16 over 200,704.
 
+## `qwen4exp`: a QUASAR quant chooses a format a tensor, so every reader names it
+
+Where `UD-Q4_K_M` is one format a role, the QUASAR files are one a tensor
+([the list](#the-quasar-quants)). A format no kernel named went to the
+generic path — fp32, a byte a load, untiled — and the first measurement
+was 280 and 357 tok/s prefill and 72.6 and 63.8 decode at one sequence,
+Q4_K_M and Q4_K_XL (`bench_qwen4`, 2,048 rows). What closed it was naming
+each format where it is read, not converting the file:
+
+- **Prefill projections read the K-quants raw on the fp16 tensor cores.**
+  `hgemm`'s Q6_K, Q5_K and Q4_K instantiations dequantize a staged tile of
+  the file's own superblocks: no repack, no second copy. bf16 takes the
+  same path under its power-of-two scale a tensor, so Turing's missing
+  bf16 MMA costs nothing. With Q4_K_XL's bf16 mixers fused into two
+  launches at decode, as the Q8_0 ones are: 280 → 2,826 and 357 → 2,754
+  tok/s at 2,048 rows, 72.6 → 87.1 and 63.8 → 88.0 decoding.
+- **An expert's gate and up may be two formats.** Four layers of Q4_K_M
+  and three of Q4_K_XL pair IQ4_XS with Q4_K or Q5_K, or Q4_K with Q5_K,
+  and `moe_kq` took one format for both, so those layers ran fp32 at every
+  width. Templated on the two apart, layer 17: 23.8 → 6.9 ms at 2,048 rows
+  (Q4_K_M) and 24.3 → 7.9 (Q4_K_XL), 0.45 → 0.13 and 0.43 → 0.12 at three.
+- **Wide, the routed experts want fp16, not int8.** The integer kernels
+  paid a scale and a minimum every 32 elements inside the contraction,
+  spilled at 64 rows and sustained 13–18 TOP/s. Dequantized to fp16 once a
+  staged tile and contracted with `mma.m16n8k8`, as `hgemm` is: a layer at
+  2,048 rows 5.7–6.8 → 4.1 ms (Q4_K), 6.3–7.6 → 4.2 (Q4_K gate with Q5_K),
+  5.4–5.9 → 4.4 (IQ4_XS), and a 2,048-row pass +11 to +23% over three
+  interleaved rounds. `LLMCUDA_KQ_INT8=1` keeps the integer kernels.
+
+## `qwen4exp`: a narrow pass reads a word a lane, and Q6_K four superblocks at a time
+
+With every format named, a QUASAR decode step still read three things
+badly that `UD-Q4_K_M` reads differently or not at all:
+
+- **Q6_K, a byte at a time.** A 210-byte superblock defeats the aligned
+  loads the Q8_0 bodies are built on, so the head's and the Gated
+  DeltaNet projection's Q6_K bodies read codes and scales as single bytes
+  and converted each with `I2F`, a quarter-rate instruction on Turing.
+  Four superblocks are 840 bytes, a multiple of eight: a row whose
+  contraction is a multiple of 1,024 stages in `uint2` loads, the next
+  four superblocks in flight in registers, and its codes and scales become
+  floats through the mantissa of 2^23, exactly. The head (248,320 rows,
+  417 MB): 1.00–1.06 → 0.73–0.76 ms a step (attributed). The projection
+  keeps every rounding of the tiled body — a lane's elements in ascending
+  order, `(d * sc) * code`, one `warp_reduce_sum` — so it is still
+  `gdn_proj_f32`'s bits. 22 layers of an 8,192-row and a 4,096-row launch,
+  as Q4_K_M's Q6_K layers are, at one, three and eight tokens: 1.30–1.60
+  → 1.23–1.46, 1.96–2.46 → 1.54–1.86 and 3.9–4.9 → 2.6–2.7 ms. One token
+  gains least: that order leaves the dequantization a per-element cost.
+- **The Q8_0 mixer's wide projection, 32 bytes apart.** A lane owned a
+  scale block and read its eight words in turn, so one load instruction
+  touched 32 sectors for 128 bytes. With a scale block's words dealt to
+  eight lanes, a warp's load is one 128-byte run, and a block of four
+  warps owns one output row: 12.4 → 9.0 us a launch at one position and
+  21.5 → 15.8 at three, 81 launches a step. Its up projection reads a
+  lane's eight weights as one 8-byte load, four warps a block, with one-
+  and three-position entry points: 9.75 → 9.07 and 16.5 → 14.9 us.
+- **The bf16 mixer's wide projection**, two rows and four warps a block in
+  place of four and eight: 12.3–13.0 → 11.1 us at one position, and 15.8–
+  16.0 → 16.1–17.0 at three, a little slower. A warp count is the
+  summation order, so it is one for every position count; a row count
+  need not be. Four warps and one row is 10.1 at one position and 17.3 at
+  three; eight warps' best at three, four rows, is 13.0 at one.
+
+In the model (`bench_qwen4`, three interleaved pairs of processes against
+the build before, 2,048 and 32,768 positions): Q4_K_M decode **+7.3 to
++8.5%** at one sequence and **+13.2 to +14.9%** at three; Q4_K_XL, whose
+mixers are bf16 and whose Q6_K projections are half as many, **+3.2 to
++4.3%** and **+8.7 to +9.4%**. Prefill, which takes none of these paths,
+did not move. The Q8_0 mixer and the staged head sum in another order than
+the kernels they replace, so the logits are not the earlier build's bits:
+64 greedy steps matched the earlier build's at 2,048 positions, one
+sequence or three, and parted from them at 32,768.
+
 # WHY NOT
 
 Everything below was built or derived far enough to measure, and rejected. It is recorded so it is not re-attempted; several have been proposed twice.
@@ -2333,6 +2433,11 @@ processes): **143.9–146.8 → 149.2–150.5 tok/s** at three sequences, +2.5 t
 +3.8% a pair. A step of one keeps the interleaved form, which is faster
 there (10.1 us against 11.3), and is unchanged at 85.4 and 85.2.
 
+The block has since changed shape — a lane a word, a block a row
+([WHY](#qwen4exp-a-narrow-pass-reads-a-word-a-lane-and-q6_k-four-superblocks-at-a-time)) —
+and what carries over is the order: a step's positions' activations are
+all loaded before its word is contracted against them.
+
 ## `qwen4exp`: a narrow pass's experts are bound by instructions, so count in integers
 
 A step of three sequences reads 24 experts a layer where a step of one
@@ -2421,9 +2526,9 @@ Each row gives the decisive measurement and why it lost.
 | `qwen4exp` narrow expert kernel (`kq_row_dot`, Q4_K and Q5_K) with each trip's index words, fifth bits and sixteen header bytes loaded a trip ahead of their use, as the mixer's batched block loads ahead (WHY) | `bench_moe_mma`, layer 10 (Q4_K gate and up, Q5_K down), three alternating pairs of processes: **0.085–0.086 ms** a layer at one sequence against 0.077, **0.212–0.213** at three against 0.186. Loading only the header ahead of the trip's sums: 0.076–0.077 and 0.185–0.186, no change. The kernel is not waiting on its weight loads; a trip's worth of words held across the loop is registers the nibble arithmetic had. |
 | `qwen4exp` narrow expert kernel with one table load a byte: 256 pairs of floats indexed by the whole index byte, in place of two loads from a 16-entry table and the nibble arithmetic | `bench_moe_mma` under nsys, one sequence, Q4_K gate and up: **64.6 us** a layer against 43.0. Sixteen entries have a bank each; 256 share the 32, and a warp's 32 lookups queue. |
 | The same kernel with eight or sixteen index bytes a lane, to unpack a row's scales four or two times instead of eight | **42.3** and **55.3 us** against 42.7 at four. Unpacking is 11 us of the kernel (32.3 without it) but fewer unpackings buy nothing: past four bytes a lane a warp's load is no longer one run. Two or four rows a warp on one staging of the activations: 43.4 and 45.5 against 43.0. Staging the down projection's 512 activations: 31.4 against 30.0. |
-| `qwen4exp` mixer's up projection with each word's positions loaded ahead of their arithmetic, as its down projection is (WHY) | Micro-benchmark, 81 weight sets in turn, warm: **9.8, 12.6, 16.0 and 18.6 us** a launch at one to four positions against 8.1, 10.6, 13.3 and 16.4. Its activations are a position's 256-float bottleneck, which every block reads from the cache whichever order they are issued in; the hoist only lengthens the registers' lives. |
+| `qwen4exp` mixer's up projection with each word's positions loaded ahead of their arithmetic, as its down projection is (WHY), a lane's two weight words read one at a time, eight warps a block | Micro-benchmark, 81 weight sets in turn, warm: **9.8, 12.6, 16.0 and 18.6 us** a launch at one to four positions against 8.1, 10.6, 13.3 and 16.4. Its activations are a position's 256-float bottleneck, which every block reads from the cache whichever order they are issued in; the hoist only lengthens the registers' lives. With the two words one 8-byte load and four warps a block it is the faster form (WHY). |
 | The same hoist in the down projection's block of one position | **11.3 us** against 10.1: one position's activations are a third of the bytes and were not what it waited on. It keeps the interleaved loop. |
-| `qwen4exp` mixer's wide projection with 1, 2, 8 or 16 output rows a block in place of 4 | nsys, decode at 512 positions: **14.5, 12.4, 12.6 and 30.6 us** a launch for one sequence against 10.3, and 39.6, 26.4, 36.4 and 63.3 for three against 25.8. Fewer rows a block is more blocks each reading the 8,192 activations again; more is more registers than a thread has. |
+| `qwen4exp` mixer's wide projection with 1, 2, 8 or 16 output rows a block in place of 4, a lane owning a whole scale block | nsys, decode at 512 positions: **14.5, 12.4, 12.6 and 30.6 us** a launch for one sequence against 10.3, and 39.6, 26.4, 36.4 and 63.3 for three against 25.8. Fewer rows a block is more blocks each reading the 8,192 activations again; more is more registers than a thread has. A scale block dealt to eight lanes, a word each, makes one row a block the faster (WHY): the rows were not what it was waiting on. |
 | `qwen4exp` routed experts on the integer tensor cores from 8 rows, where the Q6_K path starts | `qwen4_forward`, the 19-token capture as one pass: logits at cosine **0.9978** of the fp32 reference against 1.00000000 with the experts in fp32. This model's experts read a stream mixer's output, not a normalized residual, and its int8 rounding costs more than Qwen3.6's does at that width. The tensor-core form starts at 64 rows; narrower passes are fp32. |
 | `qwen4exp` mixer gate projection a thread an output channel, each walking its four 256-wide rows alone, the bottleneck staged in shared memory | nsys, 816 decode steps: **41.5 us** a launch, 3.3 ms a step, against 8.4 + 2.5 us for the projection and the gated mean it replaced. A thread's 32 words a row are 32 loads no other thread shares. A warp a channel, a lane eight inputs of each of the four rows: **9.0 us**. |
 | `qwen4exp` attention block's four projections on the fp16 tensor cores at prefill, as the Gated DeltaNet's and the mixers' are | `bench_qwen4`, 2,048 rows in 512-row passes, one session each: **2,193 tok/s** against 2,174 on the integer path, attention blocks 52.5 ms against 54.4. Inside what one session resolves; the integer path stays. |

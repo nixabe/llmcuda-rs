@@ -345,3 +345,85 @@ fn a_mixed_format_gate_pair_is_rejected() {
         "the error should say the formats must agree; got {text}",
     );
 }
+
+/// Round fp32 values to bf16 bytes (round-to-nearest-even) and widen them
+/// back to the exact fp32 values those bytes denote.
+fn encode_bf16(values: &[f32]) -> (Vec<u8>, Vec<f32>) {
+    let mut bytes = Vec::with_capacity(values.len() * 2);
+    let mut reference = Vec::with_capacity(values.len());
+    for &v in values {
+        let bits = v.to_bits();
+        let rounded = bits.wrapping_add(0x7FFF + ((bits >> 16) & 1));
+        let bf = (rounded >> 16) as u16;
+        bytes.extend_from_slice(&bf.to_le_bytes());
+        reference.push(f32::from_bits(u32::from(bf) << 16));
+    }
+    (bytes, reference)
+}
+
+/// `gdn_alpha_beta_gates_bf16{,_t1}` matches the f32 gate kernel bit for bit
+/// on the exact values the bf16 bytes encode, across both token tiles.
+#[test]
+fn the_bf16_gate_kernel_matches_the_f32_one_on_the_values_it_encodes() {
+    let Some((ctx, file, config)) = setup() else {
+        return;
+    };
+    let stream = Cuda::default_stream(&ctx);
+    let schema = WeightSchema::new(&config);
+    let directory = schema.resolve(&file).expect("schema resolves");
+    let geometry = GdnGeometry::from_config(&config, 8, 1e-6);
+    let block = GdnBlock::new(&ctx, geometry).expect("kernels compile");
+    let weights =
+        GdnLayerWeights::upload(&stream, &file, &directory, LAYER).expect("weights upload");
+
+    let (GateProjection::F32(alpha_f32), GateProjection::F32(beta_f32)) =
+        (&weights.alpha, &weights.beta)
+    else {
+        panic!("expected fixture to store ssm_alpha/ssm_beta as f32");
+    };
+
+    let hidden = geometry.hidden;
+    let heads = geometry.value_heads;
+    let (packed_alpha, ref_alpha) = encode_bf16(&dtoh(&stream, alpha_f32));
+    let (packed_beta, ref_beta) = encode_bf16(&dtoh(&stream, beta_f32));
+
+    let w_bf16_alpha =
+        GateProjection::Bf16(Cuda::upload(&stream, &packed_alpha).expect("upload alpha"));
+    let w_bf16_beta =
+        GateProjection::Bf16(Cuda::upload(&stream, &packed_beta).expect("upload beta"));
+    let w_f32_alpha =
+        GateProjection::F32(Cuda::upload(&stream, &ref_alpha).expect("upload alpha f32"));
+    let w_f32_beta =
+        GateProjection::F32(Cuda::upload(&stream, &ref_beta).expect("upload beta f32"));
+
+    for tokens in [1usize, 2, 7, 8, 9, 17] {
+        let mut rng = Xorshift64Star::new(0x_BF16_6A1E ^ tokens as u64);
+        let x_host = rng.vec_f32(tokens * hidden, -1.0, 1.0);
+        let x = Cuda::upload(&stream, &x_host).expect("upload x");
+
+        let candidate = run_gates(
+            &block,
+            &stream,
+            &w_bf16_alpha,
+            &w_bf16_beta,
+            &x,
+            &weights.dt_bias,
+            &weights.a,
+            heads,
+            tokens,
+        );
+        let reference = run_gates(
+            &block,
+            &stream,
+            &w_f32_alpha,
+            &w_f32_beta,
+            &x,
+            &weights.dt_bias,
+            &weights.a,
+            heads,
+            tokens,
+        );
+        assert_identical(&format!("bf16 tokens={tokens}"), &candidate, &reference);
+        println!("tokens={tokens}: bf16 gates bit-identical to f32 across all five outputs");
+    }
+}

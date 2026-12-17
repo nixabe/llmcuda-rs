@@ -209,10 +209,9 @@ fn check(fmt: ProjQuant, label: &str) {
     let d_packed = Cuda::upload(&stream, &packed).expect("packed up");
     let d_reference = Cuda::upload(&stream, &reference).expect("reference up");
 
-    // One token exercises a single-block grid; several exercise `blockIdx.y`
-    // and the `t * k_dim` / `t * n_rows` strides, which no single-token run
-    // can distinguish from ignoring `t` entirely.
-    for tokens in [1usize, 2, 5] {
+    // One token exercises `t1`; 2, 3, 4, 5, 8, 9 cover every token tile
+    // width (`t2`, `t3`, `t4`, `t8`) both exact and ragged across `blockIdx.y`.
+    for tokens in [1usize, 2, 3, 4, 5, 8, 9] {
         let mut rng = Xorshift64Star::new(0x_9C0F_1200 ^ tokens as u64);
         let x_host = rng.vec_f32(tokens * k, -1.0, 1.0);
         let x = Cuda::upload(&stream, &x_host).expect("x up");

@@ -249,6 +249,43 @@ fn split_tile_for(tokens: usize) -> (usize, u32, u32) {
     (i, tt, rt)
 }
 
+/// Token tile widths of the coalesced K-quant and bf16 projection families,
+/// ascending. Same selection rule as `split_tile_for` (smallest tile that
+/// covers `tokens` in one slice, else widest).
+const QUANT_TILES: [u32; 5] = [1, 2, 3, 4, 8];
+
+fn quant_tile_for(tokens: usize) -> (usize, u32) {
+    let i = QUANT_TILES
+        .iter()
+        .position(|&t| tokens <= t as usize)
+        .unwrap_or(QUANT_TILES.len() - 1);
+    (i, QUANT_TILES[i])
+}
+
+/// Map a GDN projection to the fp16 tensor-core weight view when either its
+/// Q8_0 split repack is present or the raw bytes are a K-quant served by
+/// `HgemmKernels`.
+fn gdn_half_weight<'a>(
+    split: Option<(&'a CudaSlice<i8>, &'a CudaSlice<u16>)>,
+    raw: Option<&'a CudaSlice<u8>>,
+    fmt: ProjQuant,
+) -> Option<llmcuda_cuda::kernels::hgemm::HalfWeight<'a>> {
+    use llmcuda_cuda::kernels::hgemm::{HalfWeight, K_QUANTS};
+    if let Some((q, scales)) = split {
+        return Some(HalfWeight::Q8_0 { q, scales });
+    }
+    let bytes = raw?;
+    if !K_QUANTS {
+        return None;
+    }
+    match fmt {
+        ProjQuant::Q6K => Some(HalfWeight::Q6K { bytes }),
+        ProjQuant::Q5K => Some(HalfWeight::Q5K { bytes }),
+        ProjQuant::Q4K => Some(HalfWeight::Q4K { bytes }),
+        _ => None,
+    }
+}
+
 /// Threads per block for the elementwise kernels.
 const ELEMENTWISE_BLOCK: u32 = 256;
 
@@ -504,6 +541,266 @@ GDN_PROJ_QUANT(gdn_proj_qgeneric_q4_k, gdn_dq_q4_k, (long long)(k_dim / 256) * 1
 GDN_PROJ_QUANT(gdn_proj_qgeneric_q5_k, gdn_dq_q5_k, (long long)(k_dim / 256) * 176)
 GDN_PROJ_QUANT(gdn_proj_qgeneric_f16,  gdn_dq_f16,  (long long)k_dim * 2)
 GDN_PROJ_QUANT(gdn_proj_qgeneric_bf16, gdn_dq_bf16, (long long)k_dim * 2)
+
+// Coalesced, token-tiled projections for Q6_K, Q5_K, Q4_K and bf16.
+//
+// Each lane walks `i = lane, lane + 32, ...` in strictly ascending order and
+// evaluates the identical per-element dequantization formula as
+// `gdn_proj_qgeneric_*`, so every output is bit-identical to `gdn_proj_f32`
+// while hoisting superblock headers (`d`, `dmin`, `ql`, `qh`, `qs`) once per
+// superblock and reusing each weight across `TT` tokens.
+#define GDN_PROJ_Q6K_TILED(NAME, TT)                                          \
+__global__ void NAME(                                                         \
+    const unsigned char* __restrict__ weight,                                 \
+    const float* __restrict__ x,                                              \
+    float* __restrict__ out,                                                  \
+    int k_dim,                                                                \
+    int n_rows,                                                               \
+    int n_tokens                                                              \
+) {                                                                           \
+    int lane = threadIdx.x;                                                   \
+    int n    = blockIdx.x * blockDim.y + threadIdx.y;                         \
+    if (n >= n_rows) return;                                                  \
+    int t0 = blockIdx.y * (TT);                                               \
+    if (t0 >= n_tokens) return;                                               \
+                                                                              \
+    int sbs = k_dim >> 8;                                                     \
+    const unsigned char* row = weight + (long long)n * sbs * 210;             \
+    int sc_base = lane >> 4;                                                  \
+    float acc[TT];                                                            \
+    _Pragma("unroll")                                                         \
+    for (int u = 0; u < (TT); ++u) acc[u] = 0.0f;                             \
+                                                                              \
+    if (t0 + (TT) <= n_tokens) {                                              \
+        for (int b = 0; b < sbs; ++b) {                                       \
+            const unsigned char* sb = row + (long long)b * 210;               \
+            float d = load_half_le(sb + 208);                                 \
+            _Pragma("unroll")                                                 \
+            for (int half = 0; half < 2; ++half) {                            \
+                const unsigned char* ql = sb + half * 64;                     \
+                const unsigned char* qh = sb + 128 + half * 32;               \
+                const signed char* sc =                                       \
+                    (const signed char*)(sb + 192 + half * 8);                \
+                unsigned int ql0 = ql[lane];                                  \
+                unsigned int ql1 = ql[lane + 32];                             \
+                unsigned int qhb = qh[lane];                                  \
+                _Pragma("unroll")                                             \
+                for (int grp = 0; grp < 4; ++grp) {                           \
+                    unsigned int q = (grp & 1) ? ql1 : ql0;                   \
+                    int lo = (grp < 2) ? (int)(q & 0xFu) : (int)(q >> 4);     \
+                    int code = lo | ((int)((qhb >> (2 * grp)) & 3u) << 4);    \
+                    float w = d * (float)sc[sc_base + 2 * grp]                \
+                            * (float)(code - 32);                             \
+                    int kidx = b * 256 + half * 128 + grp * 32 + lane;        \
+                    _Pragma("unroll")                                         \
+                    for (int u = 0; u < (TT); ++u) {                          \
+                        acc[u] += w * x[(long long)(t0 + u) * k_dim + kidx];  \
+                    }                                                         \
+                }                                                             \
+            }                                                                 \
+        }                                                                     \
+    } else {                                                                  \
+        for (int b = 0; b < sbs; ++b) {                                       \
+            const unsigned char* sb = row + (long long)b * 210;               \
+            float d = load_half_le(sb + 208);                                 \
+            _Pragma("unroll")                                                 \
+            for (int half = 0; half < 2; ++half) {                            \
+                const unsigned char* ql = sb + half * 64;                     \
+                const unsigned char* qh = sb + 128 + half * 32;               \
+                const signed char* sc =                                       \
+                    (const signed char*)(sb + 192 + half * 8);                \
+                unsigned int ql0 = ql[lane];                                  \
+                unsigned int ql1 = ql[lane + 32];                             \
+                unsigned int qhb = qh[lane];                                  \
+                _Pragma("unroll")                                             \
+                for (int grp = 0; grp < 4; ++grp) {                           \
+                    unsigned int q = (grp & 1) ? ql1 : ql0;                   \
+                    int lo = (grp < 2) ? (int)(q & 0xFu) : (int)(q >> 4);     \
+                    int code = lo | ((int)((qhb >> (2 * grp)) & 3u) << 4);    \
+                    float w = d * (float)sc[sc_base + 2 * grp]                \
+                            * (float)(code - 32);                             \
+                    int kidx = b * 256 + half * 128 + grp * 32 + lane;        \
+                    _Pragma("unroll")                                         \
+                    for (int u = 0; u < (TT); ++u) {                          \
+                        float xv = (t0 + u < n_tokens)                        \
+                            ? x[(long long)(t0 + u) * k_dim + kidx]           \
+                            : 0.0f;                                           \
+                        acc[u] += w * xv;                                     \
+                    }                                                         \
+                }                                                             \
+            }                                                                 \
+        }                                                                     \
+    }                                                                         \
+    _Pragma("unroll")                                                         \
+    for (int u = 0; u < (TT); ++u) {                                          \
+        float sum = warp_reduce_sum(acc[u]);                                  \
+        if (lane == 0 && t0 + u < n_tokens) {                                 \
+            out[(long long)(t0 + u) * n_rows + n] = sum;                      \
+        }                                                                     \
+    }                                                                         \
+}
+
+#define GDN_PROJ_K_AFFINE_TILED(NAME, HIGH, TT)                               \
+__global__ void NAME(                                                         \
+    const unsigned char* __restrict__ weight,                                 \
+    const float* __restrict__ x,                                              \
+    float* __restrict__ out,                                                  \
+    int k_dim,                                                                \
+    int n_rows,                                                               \
+    int n_tokens                                                              \
+) {                                                                           \
+    int lane = threadIdx.x;                                                   \
+    int n    = blockIdx.x * blockDim.y + threadIdx.y;                         \
+    if (n >= n_rows) return;                                                  \
+    int t0 = blockIdx.y * (TT);                                               \
+    if (t0 >= n_tokens) return;                                               \
+                                                                              \
+    int sbs = k_dim >> 8;                                                     \
+    int sbb = (HIGH) ? 176 : 144;                                             \
+    int qsb = (HIGH) ? 48 : 16;                                               \
+    const unsigned char* row = weight + (long long)n * sbs * sbb;             \
+    float acc[TT];                                                            \
+    _Pragma("unroll")                                                         \
+    for (int u = 0; u < (TT); ++u) acc[u] = 0.0f;                             \
+                                                                              \
+    if (t0 + (TT) <= n_tokens) {                                              \
+        for (int b = 0; b < sbs; ++b) {                                       \
+            const unsigned char* sb = row + (long long)b * sbb;               \
+            float d = load_half_le(sb);                                       \
+            float dmin = load_half_le(sb + 2);                                \
+            unsigned int qhb = (HIGH) ? sb[16 + lane] : 0u;                   \
+            _Pragma("unroll")                                                 \
+            for (int g = 0; g < 4; ++g) {                                     \
+                unsigned int qbyte = sb[qsb + g * 32 + lane];                 \
+                _Pragma("unroll")                                             \
+                for (int sub = 0; sub < 2; ++sub) {                           \
+                    int js = 2 * g + sub;                                     \
+                    int sc, m;                                                \
+                    gdn_scale_min_k4(js, sb + 4, &sc, &m);                    \
+                    int code = (int)(sub ? (qbyte >> 4) : (qbyte & 0xFu));    \
+                    if (HIGH) code |= (int)((qhb >> js) & 1u) << 4;           \
+                    float w = gdn_affine(d * (float)sc, code,                 \
+                                         dmin * (float)m);                    \
+                    int kidx = b * 256 + g * 64 + sub * 32 + lane;            \
+                    _Pragma("unroll")                                         \
+                    for (int u = 0; u < (TT); ++u) {                          \
+                        acc[u] += w * x[(long long)(t0 + u) * k_dim + kidx];  \
+                    }                                                         \
+                }                                                             \
+            }                                                                 \
+        }                                                                     \
+    } else {                                                                  \
+        for (int b = 0; b < sbs; ++b) {                                       \
+            const unsigned char* sb = row + (long long)b * sbb;               \
+            float d = load_half_le(sb);                                       \
+            float dmin = load_half_le(sb + 2);                                \
+            unsigned int qhb = (HIGH) ? sb[16 + lane] : 0u;                   \
+            _Pragma("unroll")                                                 \
+            for (int g = 0; g < 4; ++g) {                                     \
+                unsigned int qbyte = sb[qsb + g * 32 + lane];                 \
+                _Pragma("unroll")                                             \
+                for (int sub = 0; sub < 2; ++sub) {                           \
+                    int js = 2 * g + sub;                                     \
+                    int sc, m;                                                \
+                    gdn_scale_min_k4(js, sb + 4, &sc, &m);                    \
+                    int code = (int)(sub ? (qbyte >> 4) : (qbyte & 0xFu));    \
+                    if (HIGH) code |= (int)((qhb >> js) & 1u) << 4;           \
+                    float w = gdn_affine(d * (float)sc, code,                 \
+                                         dmin * (float)m);                    \
+                    int kidx = b * 256 + g * 64 + sub * 32 + lane;            \
+                    _Pragma("unroll")                                         \
+                    for (int u = 0; u < (TT); ++u) {                          \
+                        float xv = (t0 + u < n_tokens)                        \
+                            ? x[(long long)(t0 + u) * k_dim + kidx]           \
+                            : 0.0f;                                           \
+                        acc[u] += w * xv;                                     \
+                    }                                                         \
+                }                                                             \
+            }                                                                 \
+        }                                                                     \
+    }                                                                         \
+    _Pragma("unroll")                                                         \
+    for (int u = 0; u < (TT); ++u) {                                          \
+        float sum = warp_reduce_sum(acc[u]);                                  \
+        if (lane == 0 && t0 + u < n_tokens) {                                 \
+            out[(long long)(t0 + u) * n_rows + n] = sum;                      \
+        }                                                                     \
+    }                                                                         \
+}
+
+#define GDN_PROJ_BF16_TILED(NAME, TT)                                         \
+__global__ void NAME(                                                         \
+    const unsigned char* __restrict__ weight,                                 \
+    const float* __restrict__ x,                                              \
+    float* __restrict__ out,                                                  \
+    int k_dim,                                                                \
+    int n_rows,                                                               \
+    int n_tokens                                                              \
+) {                                                                           \
+    int lane = threadIdx.x;                                                   \
+    int n    = blockIdx.x * blockDim.y + threadIdx.y;                         \
+    if (n >= n_rows) return;                                                  \
+    int t0 = blockIdx.y * (TT);                                               \
+    if (t0 >= n_tokens) return;                                               \
+                                                                              \
+    const unsigned short* row =                                               \
+        (const unsigned short*)(weight + (long long)n * k_dim * 2);           \
+    float acc[TT];                                                            \
+    _Pragma("unroll")                                                         \
+    for (int u = 0; u < (TT); ++u) acc[u] = 0.0f;                             \
+                                                                              \
+    if (t0 + (TT) <= n_tokens) {                                              \
+        for (int i = lane; i < k_dim; i += 32) {                              \
+            float w = __uint_as_float((unsigned int)row[i] << 16);            \
+            _Pragma("unroll")                                                 \
+            for (int u = 0; u < (TT); ++u) {                                  \
+                acc[u] += w * x[(long long)(t0 + u) * k_dim + i];             \
+            }                                                                 \
+        }                                                                     \
+    } else {                                                                  \
+        for (int i = lane; i < k_dim; i += 32) {                              \
+            float w = __uint_as_float((unsigned int)row[i] << 16);            \
+            _Pragma("unroll")                                                 \
+            for (int u = 0; u < (TT); ++u) {                                  \
+                float xv = (t0 + u < n_tokens)                                \
+                    ? x[(long long)(t0 + u) * k_dim + i]                      \
+                    : 0.0f;                                                   \
+                acc[u] += w * xv;                                             \
+            }                                                                 \
+        }                                                                     \
+    }                                                                         \
+    _Pragma("unroll")                                                         \
+    for (int u = 0; u < (TT); ++u) {                                          \
+        float sum = warp_reduce_sum(acc[u]);                                  \
+        if (lane == 0 && t0 + u < n_tokens) {                                 \
+            out[(long long)(t0 + u) * n_rows + n] = sum;                      \
+        }                                                                     \
+    }                                                                         \
+}
+
+GDN_PROJ_Q6K_TILED(gdn_proj_q6_k_t1, 1)
+GDN_PROJ_Q6K_TILED(gdn_proj_q6_k_t2, 2)
+GDN_PROJ_Q6K_TILED(gdn_proj_q6_k_t3, 3)
+GDN_PROJ_Q6K_TILED(gdn_proj_q6_k_t4, 4)
+GDN_PROJ_Q6K_TILED(gdn_proj_q6_k_t8, 8)
+
+GDN_PROJ_K_AFFINE_TILED(gdn_proj_q4_k_t1, 0, 1)
+GDN_PROJ_K_AFFINE_TILED(gdn_proj_q4_k_t2, 0, 2)
+GDN_PROJ_K_AFFINE_TILED(gdn_proj_q4_k_t3, 0, 3)
+GDN_PROJ_K_AFFINE_TILED(gdn_proj_q4_k_t4, 0, 4)
+GDN_PROJ_K_AFFINE_TILED(gdn_proj_q4_k_t8, 0, 8)
+
+GDN_PROJ_K_AFFINE_TILED(gdn_proj_q5_k_t1, 1, 1)
+GDN_PROJ_K_AFFINE_TILED(gdn_proj_q5_k_t2, 1, 2)
+GDN_PROJ_K_AFFINE_TILED(gdn_proj_q5_k_t3, 1, 3)
+GDN_PROJ_K_AFFINE_TILED(gdn_proj_q5_k_t4, 1, 4)
+GDN_PROJ_K_AFFINE_TILED(gdn_proj_q5_k_t8, 1, 8)
+
+GDN_PROJ_BF16_TILED(gdn_proj_bf16_t1, 1)
+GDN_PROJ_BF16_TILED(gdn_proj_bf16_t2, 2)
+GDN_PROJ_BF16_TILED(gdn_proj_bf16_t3, 3)
+GDN_PROJ_BF16_TILED(gdn_proj_bf16_t4, 4)
+GDN_PROJ_BF16_TILED(gdn_proj_bf16_t8, 8)
 
 // The same projection, tiled over tokens.
 //
@@ -946,6 +1243,77 @@ __global__ void NAME(                                                           
 
 GDN_GATES_Q6K(gdn_alpha_beta_gates_q6k,    8)
 GDN_GATES_Q6K(gdn_alpha_beta_gates_q6k_t1, 1)
+
+// The same fused gate, over bf16 `ssm_alpha` / `ssm_beta` (`ssm_beta_alpha`).
+//
+// `Swift-Qwen4-35B-A3B-QUASAR` stores `ssm_beta_alpha.weight` as bf16. Each
+// bf16 element widens to fp32 by shifting its 16 bits left by 16 -- exact, no
+// rounding -- and the loop walks the same lane-strided offsets in the same
+// order as `GDN_GATES`, so the outputs are bit-identical to widening the
+// tensor on the host while keeping half the weight footprint and traffic.
+// Separate entry points so the f32, Q8_0 and Q6_K kernels' codegen does not
+// move.
+#define GDN_GATES_BF16(NAME, TT)                                                \
+__global__ void NAME(                                                           \
+    const unsigned char* __restrict__ w_alpha,                                  \
+    const unsigned char* __restrict__ w_beta,                                   \
+    const float* __restrict__ x,                                                \
+    const float* __restrict__ dt_bias,                                          \
+    const float* __restrict__ ssm_a,                                            \
+    float* __restrict__ alpha,                                                  \
+    float* __restrict__ beta_raw,                                               \
+    float* __restrict__ a_softplus,                                             \
+    float* __restrict__ log_decay,                                              \
+    float* __restrict__ beta,                                                   \
+    int k_dim,                                                                  \
+    int heads,                                                                  \
+    int tokens                                                                  \
+) {                                                                             \
+    int lane = threadIdx.x;                                                     \
+    int n    = blockIdx.x * blockDim.y + threadIdx.y;                           \
+    if (n >= heads) return;                                                     \
+    int t0 = blockIdx.y * TT;                                                   \
+                                                                                \
+    const unsigned short* ra = (const unsigned short*)w_alpha + (long long)n * k_dim; \
+    const unsigned short* rb = (const unsigned short*)w_beta  + (long long)n * k_dim; \
+                                                                                \
+    float aa[TT];                                                               \
+    float bb[TT];                                                               \
+    _Pragma("unroll")                                                           \
+    for (int u = 0; u < TT; ++u) { aa[u] = 0.0f; bb[u] = 0.0f; }                \
+                                                                                \
+    for (int i = lane; i < k_dim; i += 32) {                                    \
+        float av = __uint_as_float((unsigned int)ra[i] << 16);                  \
+        float bv = __uint_as_float((unsigned int)rb[i] << 16);                  \
+        _Pragma("unroll")                                                       \
+        for (int u = 0; u < TT; ++u) {                                          \
+            int t = t0 + u;                                                     \
+            float xv = t < tokens ? x[(long long)t * k_dim + i] : 0.0f;         \
+            aa[u] += av * xv;                                                   \
+            bb[u] += bv * xv;                                                   \
+        }                                                                       \
+    }                                                                           \
+                                                                                \
+    _Pragma("unroll")                                                           \
+    for (int u = 0; u < TT; ++u) {                                              \
+        float a_sum = warp_reduce_sum(aa[u]);                                   \
+        float b_sum = warp_reduce_sum(bb[u]);                                   \
+        int t = t0 + u;                                                         \
+        if (lane == 0 && t < tokens) {                                          \
+            long long i = (long long)t * heads + n;                             \
+            alpha[i] = a_sum;                                                   \
+            beta_raw[i] = b_sum;                                                \
+            float a = a_sum + dt_bias[n];                                       \
+            float sp = (a > 20.0f) ? a : logf(1.0f + expf(a));                  \
+            a_softplus[i] = sp;                                                 \
+            log_decay[i] = sp * ssm_a[n];                                       \
+            beta[i] = 1.0f / (1.0f + expf(-b_sum));                             \
+        }                                                                       \
+    }                                                                           \
+}
+
+GDN_GATES_BF16(gdn_alpha_beta_gates_bf16,    8)
+GDN_GATES_BF16(gdn_alpha_beta_gates_bf16_t1, 1)
 
 }
 
@@ -1542,12 +1910,13 @@ pub enum GateProjection {
     Q8_0(CudaSlice<u8>),
     /// Stored Q6_K — what a uniform community quant holds these as.
     Q6K(CudaSlice<u8>),
+    /// Stored bf16, widened in the kernel's inner loop.
+    Bf16(CudaSlice<u8>),
 }
 
 /// Which of [`GateProjection`]'s forms a pair is in.
 ///
-/// A three-way tag: the gate kernel has an instantiation per format and per
-/// token tile.
+/// The gate kernel has an instantiation per format and per token tile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GateFormat {
     /// `gdn_alpha_beta_gates{,_t1}`.
@@ -1556,6 +1925,8 @@ pub enum GateFormat {
     Q8_0,
     /// `gdn_alpha_beta_gates_q6k{,_t1}`.
     Q6K,
+    /// `gdn_alpha_beta_gates_bf16{,_t1}`.
+    Bf16,
 }
 
 impl GateProjection {
@@ -1565,6 +1936,7 @@ impl GateProjection {
             Self::F32(v) => v.len(),
             Self::Q8_0(v) => v.len() / 34 * 32,
             Self::Q6K(v) => v.len() / 210 * 256,
+            Self::Bf16(v) => v.len() / 2,
         }
     }
 
@@ -1574,6 +1946,7 @@ impl GateProjection {
             Self::F32(_) => GateFormat::F32,
             Self::Q8_0(_) => GateFormat::Q8_0,
             Self::Q6K(_) => GateFormat::Q6K,
+            Self::Bf16(_) => GateFormat::Bf16,
         }
     }
 
@@ -1587,6 +1960,7 @@ impl GateProjection {
             Self::F32(v) => Projection::F32(v),
             Self::Q8_0(v) => Projection::Q8_0(v),
             Self::Q6K(v) => Projection::Quant(v, ProjQuant::Q6K),
+            Self::Bf16(v) => Projection::Quant(v, ProjQuant::Bf16),
         }
     }
 }
@@ -1604,12 +1978,9 @@ impl GateProjection {
 /// tensors kept out of the arena and this is their only resident form (see
 /// [`GdnLayerWeights`]). Built once at construction rather than per pass.
 pub struct GdnLayerInt8 {
-    qkv_q: CudaSlice<i8>,
-    qkv_s: CudaSlice<u16>,
-    gate_q: CudaSlice<i8>,
-    gate_s: CudaSlice<u16>,
-    out_q: CudaSlice<i8>,
-    out_s: CudaSlice<u16>,
+    qkv: Option<(CudaSlice<i8>, CudaSlice<u16>)>,
+    gate: Option<(CudaSlice<i8>, CudaSlice<u16>)>,
+    out: Option<(CudaSlice<i8>, CudaSlice<u16>)>,
 }
 
 impl GdnLayerInt8 {
@@ -1621,20 +1992,47 @@ impl GdnLayerInt8 {
         out: (CudaSlice<i8>, CudaSlice<u16>),
     ) -> Self {
         Self {
-            qkv_q: qkv.0,
-            qkv_s: qkv.1,
-            gate_q: gate.0,
-            gate_s: gate.1,
-            out_q: out.0,
-            out_s: out.1,
+            qkv: Some(qkv),
+            gate: Some(gate),
+            out: Some(out),
         }
+    }
+
+    /// Assemble a layer where only the Q8_0 projections were repacked.
+    /// Returns `None` when none of the three is Q8_0.
+    pub fn from_options(
+        qkv: Option<(CudaSlice<i8>, CudaSlice<u16>)>,
+        gate: Option<(CudaSlice<i8>, CudaSlice<u16>)>,
+        out: Option<(CudaSlice<i8>, CudaSlice<u16>)>,
+    ) -> Option<Self> {
+        if qkv.is_none() && gate.is_none() && out.is_none() {
+            return None;
+        }
+        Some(Self { qkv, gate, out })
     }
 
     /// Device bytes held.
     pub fn bytes(&self) -> u64 {
-        let q = self.qkv_q.len() + self.gate_q.len() + self.out_q.len();
-        let s = self.qkv_s.len() + self.gate_s.len() + self.out_s.len();
-        (q + s * size_of::<u16>()) as u64
+        let one = |p: &Option<(CudaSlice<i8>, CudaSlice<u16>)>| -> usize {
+            p.as_ref()
+                .map_or(0, |(q, s)| q.len() + s.len() * size_of::<u16>())
+        };
+        (one(&self.qkv) + one(&self.gate) + one(&self.out)) as u64
+    }
+
+    /// The repacked qkv projection, if `attn_qkv` is Q8_0.
+    pub fn qkv_opt(&self) -> Option<(&CudaSlice<i8>, &CudaSlice<u16>)> {
+        self.qkv.as_ref().map(|(q, s)| (q, s))
+    }
+
+    /// The repacked output gate projection, if `attn_gate` is Q8_0.
+    pub fn gate_opt(&self) -> Option<(&CudaSlice<i8>, &CudaSlice<u16>)> {
+        self.gate.as_ref().map(|(q, s)| (q, s))
+    }
+
+    /// The repacked output projection, if `ssm_out` is Q8_0.
+    pub fn out_opt(&self) -> Option<(&CudaSlice<i8>, &CudaSlice<u16>)> {
+        self.out.as_ref().map(|(q, s)| (q, s))
     }
 
     /// The repacked qkv projection: split-layout quants and one fp16 scale
@@ -1644,17 +2042,18 @@ impl GdnLayerInt8 {
     /// [`GdnBlock::project_split_gemv`] directly, outside the
     /// `run`/`run_batch_decode` dispatch that otherwise owns these buffers.
     pub fn qkv(&self) -> (&CudaSlice<i8>, &CudaSlice<u16>) {
-        (&self.qkv_q, &self.qkv_s)
+        self.qkv_opt().expect("qkv projection is repacked as Q8_0")
     }
 
     /// As [`Self::qkv`], for the output gate projection.
     pub fn gate(&self) -> (&CudaSlice<i8>, &CudaSlice<u16>) {
-        (&self.gate_q, &self.gate_s)
+        self.gate_opt()
+            .expect("gate projection is repacked as Q8_0")
     }
 
     /// As [`Self::qkv`], for the output projection.
     pub fn out(&self) -> (&CudaSlice<i8>, &CudaSlice<u16>) {
-        (&self.out_q, &self.out_s)
+        self.out_opt().expect("out projection is repacked as Q8_0")
     }
 }
 
@@ -1728,6 +2127,7 @@ impl GdnLayerWeights {
                 GgmlType::F32 => Ok(GateProjection::F32(floats(role)?)),
                 GgmlType::Q8_0 => Ok(GateProjection::Q8_0(bytes_of(role)?)),
                 GgmlType::Q6K => Ok(GateProjection::Q6K(bytes_of(role)?)),
+                GgmlType::Bf16 => Ok(GateProjection::Bf16(bytes_of(role)?)),
                 found => Err(GdnBlockError::UnsupportedQuant {
                     role,
                     found,
@@ -1777,6 +2177,7 @@ impl GdnLayerWeights {
                 match ba_ty {
                     GgmlType::Q8_0 => Ok(GateProjection::Q8_0(Cuda::upload(stream, bytes)?)),
                     GgmlType::Q6K => Ok(GateProjection::Q6K(Cuda::upload(stream, bytes)?)),
+                    GgmlType::Bf16 => Ok(GateProjection::Bf16(Cuda::upload(stream, bytes)?)),
                     GgmlType::F32 => {
                         let values: Vec<f32> = bytes
                             .as_chunks::<4>()
@@ -2160,6 +2561,11 @@ pub struct GdnBlock {
     proj_f32: CudaFunction,
     /// `gdn_proj_qgeneric_*`, indexed by [`ProjQuant::index`].
     proj_quant: [CudaFunction; 7],
+    /// Coalesced, token-tiled K-quant and bf16 projections (`QUANT_TILES`).
+    proj_q6_k_tiled: [CudaFunction; 5],
+    proj_q4_k_tiled: [CudaFunction; 5],
+    proj_q5_k_tiled: [CudaFunction; 5],
+    proj_bf16_tiled: [CudaFunction; 5],
     alpha_beta_gates: CudaFunction,
     alpha_beta_gates_t1: CudaFunction,
     norm_alpha_beta_gates: CudaFunction,
@@ -2167,6 +2573,8 @@ pub struct GdnBlock {
     alpha_beta_gates_q8_t1: CudaFunction,
     alpha_beta_gates_q6k: CudaFunction,
     alpha_beta_gates_q6k_t1: CudaFunction,
+    alpha_beta_gates_bf16: CudaFunction,
+    alpha_beta_gates_bf16_t1: CudaFunction,
     silu: CudaFunction,
     split: CudaFunction,
     silu_split: CudaFunction,
@@ -2343,6 +2751,34 @@ impl GdnBlock {
                 Cuda::kernel(&module, "gdn_proj_qgeneric_f16")?,
                 Cuda::kernel(&module, "gdn_proj_qgeneric_bf16")?,
             ],
+            proj_q6_k_tiled: [
+                Cuda::kernel(&module, "gdn_proj_q6_k_t1")?,
+                Cuda::kernel(&module, "gdn_proj_q6_k_t2")?,
+                Cuda::kernel(&module, "gdn_proj_q6_k_t3")?,
+                Cuda::kernel(&module, "gdn_proj_q6_k_t4")?,
+                Cuda::kernel(&module, "gdn_proj_q6_k_t8")?,
+            ],
+            proj_q4_k_tiled: [
+                Cuda::kernel(&module, "gdn_proj_q4_k_t1")?,
+                Cuda::kernel(&module, "gdn_proj_q4_k_t2")?,
+                Cuda::kernel(&module, "gdn_proj_q4_k_t3")?,
+                Cuda::kernel(&module, "gdn_proj_q4_k_t4")?,
+                Cuda::kernel(&module, "gdn_proj_q4_k_t8")?,
+            ],
+            proj_q5_k_tiled: [
+                Cuda::kernel(&module, "gdn_proj_q5_k_t1")?,
+                Cuda::kernel(&module, "gdn_proj_q5_k_t2")?,
+                Cuda::kernel(&module, "gdn_proj_q5_k_t3")?,
+                Cuda::kernel(&module, "gdn_proj_q5_k_t4")?,
+                Cuda::kernel(&module, "gdn_proj_q5_k_t8")?,
+            ],
+            proj_bf16_tiled: [
+                Cuda::kernel(&module, "gdn_proj_bf16_t1")?,
+                Cuda::kernel(&module, "gdn_proj_bf16_t2")?,
+                Cuda::kernel(&module, "gdn_proj_bf16_t3")?,
+                Cuda::kernel(&module, "gdn_proj_bf16_t4")?,
+                Cuda::kernel(&module, "gdn_proj_bf16_t8")?,
+            ],
             alpha_beta_gates: Cuda::kernel(&module, "gdn_alpha_beta_gates")?,
             alpha_beta_gates_t1: Cuda::kernel(&module, "gdn_alpha_beta_gates_t1")?,
             norm_alpha_beta_gates: Cuda::kernel(&rust, "gdn_norm_alpha_beta_gates")?,
@@ -2350,6 +2786,8 @@ impl GdnBlock {
             alpha_beta_gates_q8_t1: Cuda::kernel(&module, "gdn_alpha_beta_gates_q8_t1")?,
             alpha_beta_gates_q6k: Cuda::kernel(&module, "gdn_alpha_beta_gates_q6k")?,
             alpha_beta_gates_q6k_t1: Cuda::kernel(&module, "gdn_alpha_beta_gates_q6k_t1")?,
+            alpha_beta_gates_bf16: Cuda::kernel(&module, "gdn_alpha_beta_gates_bf16")?,
+            alpha_beta_gates_bf16_t1: Cuda::kernel(&module, "gdn_alpha_beta_gates_bf16_t1")?,
             silu: Cuda::kernel(&rust, "gdn_silu")?,
             split: Cuda::kernel(&rust, "gdn_split_qkv")?,
             silu_split: Cuda::kernel(&rust, "gdn_silu_split_qkv")?,
@@ -2651,6 +3089,40 @@ impl GdnBlock {
             for (wq, ws, out, n_rows) in outs.iter_mut() {
                 self.launch_split_proj(stream, wq, ws, x, None, out, k_dim, *n_rows, tokens)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Several projections of one activation `x` (`[tokens][k_dim]`) on the
+    /// fp16 tensor cores, staging `x` once for all of them.
+    ///
+    /// Requires [`Self::enable_half_gemm`] to have been called and every shape
+    /// reserved through [`Self::reserve_half`].
+    pub fn project_half(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        x: &CudaSlice<f32>,
+        k_dim: usize,
+        tokens: usize,
+        outs: &mut [(
+            llmcuda_cuda::kernels::hgemm::HalfWeight<'_>,
+            &mut CudaSlice<f32>,
+            usize,
+        )],
+    ) -> Result<(), GdnBlockError> {
+        if x.len() < tokens * k_dim {
+            check_len("project half x", tokens * k_dim, x.len())?;
+        }
+        let half = self.half.as_mut().ok_or(GdnBlockError::ShapeMismatch {
+            what: "project_half called without half GEMM enabled",
+            expected: 1,
+            got: 0,
+        })?;
+        half.stage(stream, x, tokens * k_dim)
+            .map_err(GdnBlockError::Half)?;
+        for (weight, out, n_rows) in outs.iter_mut() {
+            half.project(stream, *weight, out, k_dim, *n_rows, tokens)
+                .map_err(GdnBlockError::Half)?;
         }
         Ok(())
     }
@@ -2966,6 +3438,276 @@ impl GdnBlock {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn project_qkv_gate(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        w: &GdnLayerWeights,
+        tc: Option<&GdnLayerInt8>,
+        s: &mut Scratch,
+        tokens: usize,
+    ) -> Result<(), GdnBlockError> {
+        let g = self.geometry;
+        let wide = self.takes_tensor_cores(tokens);
+        let qkv_i8 = tc.and_then(|t| t.qkv_opt());
+        let gate_i8 = tc.and_then(|t| t.gate_opt());
+
+        if wide && self.half.is_some() {
+            let qkv_hw = gdn_half_weight(qkv_i8, w.qkv.as_ref(), w.qkv_fmt);
+            let gate_hw = gdn_half_weight(gate_i8, w.gate.as_ref(), w.gate_fmt);
+            if (qkv_hw.is_some() || gate_hw.is_some())
+                && let Some(h) = self.half.as_mut()
+            {
+                h.stage(stream, &s.normed, tokens * g.hidden)
+                    .map_err(GdnBlockError::Half)?;
+            }
+            match (qkv_hw, self.half.as_mut()) {
+                (Some(hw), Some(h)) => h
+                    .project(stream, hw, &mut s.qkv, g.hidden, g.conv_dim(), tokens)
+                    .map_err(GdnBlockError::Half)?,
+                _ => self.project(
+                    stream,
+                    w.qkv_projection()?,
+                    &s.normed,
+                    &mut s.qkv,
+                    g.hidden,
+                    g.conv_dim(),
+                    tokens,
+                )?,
+            }
+            match (gate_hw, self.half.as_mut()) {
+                (Some(hw), Some(h)) => h
+                    .project(stream, hw, &mut s.z, g.hidden, g.value_dim(), tokens)
+                    .map_err(GdnBlockError::Half)?,
+                _ => self.project(
+                    stream,
+                    w.gate_projection()?,
+                    &s.normed,
+                    &mut s.z,
+                    g.hidden,
+                    g.value_dim(),
+                    tokens,
+                )?,
+            }
+            return Ok(());
+        }
+
+        if wide {
+            if qkv_i8.is_some() || gate_i8.is_some() {
+                self.quantize_activations(stream, &s.normed, tokens, g.hidden)?;
+            }
+            if let Some((wq, ws)) = qkv_i8 {
+                self.project_staged(stream, wq, ws, &mut s.qkv, g.hidden, g.conv_dim(), tokens)?;
+            } else {
+                self.project(
+                    stream,
+                    w.qkv_projection()?,
+                    &s.normed,
+                    &mut s.qkv,
+                    g.hidden,
+                    g.conv_dim(),
+                    tokens,
+                )?;
+            }
+            if let Some((wq, ws)) = gate_i8 {
+                self.project_staged(stream, wq, ws, &mut s.z, g.hidden, g.value_dim(), tokens)?;
+            } else {
+                self.project(
+                    stream,
+                    w.gate_projection()?,
+                    &s.normed,
+                    &mut s.z,
+                    g.hidden,
+                    g.value_dim(),
+                    tokens,
+                )?;
+            }
+            return Ok(());
+        }
+
+        if let (Some((qkv_q, qkv_s)), Some((gate_q, gate_s))) = (qkv_i8, gate_i8) {
+            self.project_split_pair(
+                stream,
+                (qkv_q, qkv_s, &mut s.qkv, g.conv_dim()),
+                (gate_q, gate_s, &mut s.z, g.value_dim()),
+                &s.normed,
+                g.hidden,
+                tokens,
+            )?;
+            return Ok(());
+        }
+        if let Some((wq, ws)) = qkv_i8 {
+            self.launch_split_proj(
+                stream,
+                wq,
+                ws,
+                &s.normed,
+                None,
+                &mut s.qkv,
+                g.hidden,
+                g.conv_dim(),
+                tokens,
+            )?;
+        } else {
+            self.project(
+                stream,
+                w.qkv_projection()?,
+                &s.normed,
+                &mut s.qkv,
+                g.hidden,
+                g.conv_dim(),
+                tokens,
+            )?;
+        }
+        if let Some((wq, ws)) = gate_i8 {
+            self.launch_split_proj(
+                stream,
+                wq,
+                ws,
+                &s.normed,
+                None,
+                &mut s.z,
+                g.hidden,
+                g.value_dim(),
+                tokens,
+            )?;
+        } else {
+            self.project(
+                stream,
+                w.gate_projection()?,
+                &s.normed,
+                &mut s.z,
+                g.hidden,
+                g.value_dim(),
+                tokens,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn project_out_residual(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        w: &GdnLayerWeights,
+        tc: Option<&GdnLayerInt8>,
+        hidden: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        s: &mut Scratch,
+        tokens: usize,
+        staged: bool,
+        fuse_residual_narrow: bool,
+    ) -> Result<(), GdnBlockError> {
+        let g = self.geometry;
+        let wide = self.takes_tensor_cores(tokens);
+        let out_i8 = tc.and_then(|t| t.out_opt());
+
+        if wide && self.half.is_some() {
+            match (
+                gdn_half_weight(out_i8, w.out.as_ref(), w.out_fmt),
+                self.half.as_mut(),
+            ) {
+                (Some(hw), Some(h)) => {
+                    h.stage(stream, &s.final_output, tokens * g.value_dim())
+                        .map_err(GdnBlockError::Half)?;
+                    h.project(
+                        stream,
+                        hw,
+                        &mut s.projected,
+                        g.value_dim(),
+                        g.hidden,
+                        tokens,
+                    )
+                    .map_err(GdnBlockError::Half)?;
+                }
+                _ => self.project(
+                    stream,
+                    w.out_projection()?,
+                    &s.final_output,
+                    &mut s.projected,
+                    g.value_dim(),
+                    g.hidden,
+                    tokens,
+                )?,
+            }
+            self.layer_ops
+                .add(stream, &s.projected, hidden, out, tokens * g.hidden)?;
+            return Ok(());
+        }
+
+        if wide {
+            if let Some((wq, ws)) = out_i8 {
+                if !staged {
+                    self.quantize_activations(stream, &s.final_output, tokens, g.value_dim())?;
+                }
+                self.project_staged(
+                    stream,
+                    wq,
+                    ws,
+                    &mut s.projected,
+                    g.value_dim(),
+                    g.hidden,
+                    tokens,
+                )?;
+            } else {
+                self.project(
+                    stream,
+                    w.out_projection()?,
+                    &s.final_output,
+                    &mut s.projected,
+                    g.value_dim(),
+                    g.hidden,
+                    tokens,
+                )?;
+            }
+            self.layer_ops
+                .add(stream, &s.projected, hidden, out, tokens * g.hidden)?;
+            return Ok(());
+        }
+
+        if let Some((wq, ws)) = out_i8 {
+            if fuse_residual_narrow {
+                self.project_split_add(
+                    stream,
+                    wq,
+                    ws,
+                    &s.final_output,
+                    hidden,
+                    &mut s.projected,
+                    out,
+                    g.value_dim(),
+                    g.hidden,
+                    tokens,
+                )?;
+                return Ok(());
+            }
+            self.launch_split_proj(
+                stream,
+                wq,
+                ws,
+                &s.final_output,
+                None,
+                &mut s.projected,
+                g.value_dim(),
+                g.hidden,
+                tokens,
+            )?;
+        } else {
+            self.project(
+                stream,
+                w.out_projection()?,
+                &s.final_output,
+                &mut s.projected,
+                g.value_dim(),
+                g.hidden,
+                tokens,
+            )?;
+        }
+        self.layer_ops
+            .add(stream, &s.projected, hidden, out, tokens * g.hidden)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn run_batch_prefill(
         &mut self,
         stream: &Arc<CudaStream>,
@@ -2979,69 +3721,10 @@ impl GdnBlock {
     ) -> Result<(), GdnBlockError> {
         let g = self.geometry;
         let tokens = states.len() * chunk_tokens;
-        let gemv = tc.filter(|_| tokens == 1);
-        let split_tiled = tc.filter(|_| tokens > 1 && !Self::uses_tensor_cores(tokens));
-        let tc = tc.filter(|_| Self::uses_tensor_cores(tokens));
+        let wide = self.takes_tensor_cores(tokens);
 
         let gates_ready = self.normalize_input(stream, hidden, w, s, tokens)?;
-        if let Some(i8w) = tc {
-            self.stage_activations(stream, &s.normed, tokens, g.hidden)?;
-            self.project_staged(
-                stream,
-                &i8w.qkv_q,
-                &i8w.qkv_s,
-                &mut s.qkv,
-                g.hidden,
-                g.conv_dim(),
-                tokens,
-            )?;
-            self.project_staged(
-                stream,
-                &i8w.gate_q,
-                &i8w.gate_s,
-                &mut s.z,
-                g.hidden,
-                g.value_dim(),
-                tokens,
-            )?;
-        } else if let Some(i8w) = gemv {
-            self.project_split_pair(
-                stream,
-                (&i8w.qkv_q, &i8w.qkv_s, &mut s.qkv, g.conv_dim()),
-                (&i8w.gate_q, &i8w.gate_s, &mut s.z, g.value_dim()),
-                &s.normed,
-                g.hidden,
-                1,
-            )?;
-        } else if let Some(i8w) = split_tiled {
-            self.project_split_pair(
-                stream,
-                (&i8w.qkv_q, &i8w.qkv_s, &mut s.qkv, g.conv_dim()),
-                (&i8w.gate_q, &i8w.gate_s, &mut s.z, g.value_dim()),
-                &s.normed,
-                g.hidden,
-                tokens,
-            )?;
-        } else {
-            self.project(
-                stream,
-                w.qkv_projection()?,
-                &s.normed,
-                &mut s.qkv,
-                g.hidden,
-                g.conv_dim(),
-                tokens,
-            )?;
-            self.project(
-                stream,
-                w.gate_projection()?,
-                &s.normed,
-                &mut s.z,
-                g.hidden,
-                g.value_dim(),
-                tokens,
-            )?;
-        }
+        self.project_qkv_gate(stream, w, tc, s, tokens)?;
 
         // At prefill width the convolution, the SiLU with its split, the q/k
         // normalization and the scan's decay are one launch
@@ -3252,57 +3935,13 @@ impl GdnBlock {
         // At tensor-core width the norm writes the output projection's int8
         // operand itself and `core_norm` and `final_output` are not written:
         // see `rms_norm_swiglu_q8_rows`.
-        let staged = tc.is_some() && self.norm_swiglu_staged(stream, w, s, tokens)?;
+        let staged = wide
+            && tc.and_then(|t| t.out_opt()).is_some()
+            && self.norm_swiglu_staged(stream, w, s, tokens)?;
         if !staged {
             self.output_gate(stream, w, s, tokens)?;
         }
-        if let Some(i8w) = tc {
-            if !staged {
-                self.stage_activations(stream, &s.final_output, tokens, g.value_dim())?;
-            }
-            self.project_staged(
-                stream,
-                &i8w.out_q,
-                &i8w.out_s,
-                &mut s.projected,
-                g.value_dim(),
-                g.hidden,
-                tokens,
-            )?;
-        } else if let Some(i8w) = gemv {
-            self.project_split_gemv(
-                stream,
-                &i8w.out_q,
-                &i8w.out_s,
-                &s.final_output,
-                &mut s.projected,
-                g.value_dim(),
-                g.hidden,
-            )?;
-        } else if let Some(i8w) = split_tiled {
-            self.project_split_tiled(
-                stream,
-                &i8w.out_q,
-                &i8w.out_s,
-                &s.final_output,
-                &mut s.projected,
-                g.value_dim(),
-                g.hidden,
-                tokens,
-            )?;
-        } else {
-            self.project(
-                stream,
-                w.out_projection()?,
-                &s.final_output,
-                &mut s.projected,
-                g.value_dim(),
-                g.hidden,
-                tokens,
-            )?;
-        }
-        self.layer_ops
-            .add(stream, &s.projected, hidden, out, tokens * g.hidden)?;
+        self.project_out_residual(stream, w, tc, hidden, out, s, tokens, staged, false)?;
         Ok(())
     }
 
@@ -3319,30 +3958,6 @@ impl GdnBlock {
     ) -> Result<(), GdnBlockError> {
         let g = self.geometry;
         let tokens = states.len();
-        // `gdn_proj_split_gemv` writes `out[n]` with no token axis at all --
-        // wrong for `tokens > 1`, where a real per-token axis exists even
-        // though each token is a different sequence's single step. At
-        // exactly one sequence, though, "no token axis" and "the batch's
-        // one token" are the same buffer layout, so `run`'s own `gemv` path
-        // applies unchanged. Measured with `nsys --cuda-graph-trace=node`:
-        // without this, batch(1)'s qkv/gate/out projections took the generic
-        // tiled path's `tokens == 1` fallback (`gdn_proj_q8_0`, the untiled
-        // kernel with no split-layout repack) at 38,608.3 ns/call average
-        // against `gdn_proj_split_gemv`/`_add`'s 24,967 ns/call blended
-        // average in `run` -- 94.7% of the entire measured N=1 batch-vs-
-        // single-stream gap, 1.23 ms of 1.30 ms/step. See
-        // `docs/BENCHMARKS.md` for the nsys-diff
-        // that found it kernel by kernel rather than assuming it.
-        //
-        // Below the tensor-core tile, `1 < tokens < MMA_SPLIT_TOKENS` takes
-        // `split_tiled`: the GEMV's own grouping, amortized across those
-        // tokens, so batch(N) and single-stream share a reduction order.
-        // `gdn_proj_q8_0_t*` — the *standard* Q8_0 layout — groups per lane
-        // differently, and that pairing is what the divergence audit
-        // measured as GDN's first disagreeing FMA at layer 0.
-        let gemv = tc.filter(|_| tokens == 1);
-        let split_tiled = tc.filter(|_| tokens > 1 && !Self::uses_tensor_cores(tokens));
-        let tc = tc.filter(|_| Self::uses_tensor_cores(tokens));
 
         // 1. attn_norm-N, over every sequence's row.
         let gates_ready = self.normalize_input(stream, hidden, w, s, tokens)?;
@@ -3351,64 +3966,7 @@ impl GdnBlock {
         //    the batched form `run` already has for a multi-token prefill —
         //    the weight is read once for the whole batch regardless of how
         //    many distinct sequences the tokens belong to.
-        if let Some(i8w) = tc {
-            self.stage_activations(stream, &s.normed, tokens, g.hidden)?;
-            self.project_staged(
-                stream,
-                &i8w.qkv_q,
-                &i8w.qkv_s,
-                &mut s.qkv,
-                g.hidden,
-                g.conv_dim(),
-                tokens,
-            )?;
-            self.project_staged(
-                stream,
-                &i8w.gate_q,
-                &i8w.gate_s,
-                &mut s.z,
-                g.hidden,
-                g.value_dim(),
-                tokens,
-            )?;
-        } else if let Some(i8w) = gemv {
-            self.project_split_pair(
-                stream,
-                (&i8w.qkv_q, &i8w.qkv_s, &mut s.qkv, g.conv_dim()),
-                (&i8w.gate_q, &i8w.gate_s, &mut s.z, g.value_dim()),
-                &s.normed,
-                g.hidden,
-                1,
-            )?;
-        } else if let Some(i8w) = split_tiled {
-            self.project_split_pair(
-                stream,
-                (&i8w.qkv_q, &i8w.qkv_s, &mut s.qkv, g.conv_dim()),
-                (&i8w.gate_q, &i8w.gate_s, &mut s.z, g.value_dim()),
-                &s.normed,
-                g.hidden,
-                tokens,
-            )?;
-        } else {
-            self.project(
-                stream,
-                w.qkv_projection()?,
-                &s.normed,
-                &mut s.qkv,
-                g.hidden,
-                g.conv_dim(),
-                tokens,
-            )?;
-            self.project(
-                stream,
-                w.gate_projection()?,
-                &s.normed,
-                &mut s.z,
-                g.hidden,
-                g.value_dim(),
-                tokens,
-            )?;
-        }
+        self.project_qkv_gate(stream, w, tc, s, tokens)?;
 
         // 3. conv_output_raw-N. The short causal convolution reads and
         //    advances *each sequence's own* window, so it cannot batch over
@@ -3570,65 +4128,7 @@ impl GdnBlock {
 
         // 8/9. linear_attn_out-N, then attn_residual-N. No state, batches the
         //      same way step 2 does.
-        if let Some(i8w) = tc {
-            self.stage_activations(stream, &s.final_output, tokens, g.value_dim())?;
-            self.project_staged(
-                stream,
-                &i8w.out_q,
-                &i8w.out_s,
-                &mut s.projected,
-                g.value_dim(),
-                g.hidden,
-                tokens,
-            )?;
-            self.layer_ops
-                .add(stream, &s.projected, hidden, out, tokens * g.hidden)?;
-        } else if let Some(i8w) = gemv {
-            // The residual add rides out of the projection's own warp, as in
-            // `run` -- at one token/one sequence, `hidden` and `out` are
-            // exactly the buffers `project_split_gemv_add`'s `residual` and
-            // `summed` expect: `n_rows` long, no token axis, because there
-            // is only one token in the whole call.
-            self.project_split_gemv_add(
-                stream,
-                &i8w.out_q,
-                &i8w.out_s,
-                &s.final_output,
-                hidden,
-                &mut s.projected,
-                out,
-                g.value_dim(),
-                g.hidden,
-            )?;
-        } else if let Some(i8w) = split_tiled {
-            // The residual rides out of the projection's own warp at every
-            // width, exactly as the one-token path below; `s.projected`
-            // stays written because it is a captured waypoint.
-            self.project_split_add(
-                stream,
-                &i8w.out_q,
-                &i8w.out_s,
-                &s.final_output,
-                hidden,
-                &mut s.projected,
-                out,
-                g.value_dim(),
-                g.hidden,
-                tokens,
-            )?;
-        } else {
-            self.project(
-                stream,
-                w.out_projection()?,
-                &s.final_output,
-                &mut s.projected,
-                g.value_dim(),
-                g.hidden,
-                tokens,
-            )?;
-            self.layer_ops
-                .add(stream, &s.projected, hidden, out, tokens * g.hidden)?;
-        }
+        self.project_out_residual(stream, w, tc, hidden, out, s, tokens, false, true)?;
         Ok(())
     }
 
@@ -3645,82 +4145,13 @@ impl GdnBlock {
         tokens: usize,
     ) -> Result<(), GdnBlockError> {
         let g = self.geometry;
-        // One token over the repacked layout is a GEMV, and a *different*
-        // reason to want the repack than the tensor cores are: the split
-        // layout's contiguous quants are worth having even when the
-        // arithmetic stays fp32. See `gdn_proj_split_gemv`.
-        let gemv = tc.filter(|_| tokens == 1);
-        // 2..63 tokens take the split tile, as the batch paths do at the
-        // same widths: it is the GEMV's own grouping and reduction order,
-        // and it is the only resident form of a Q8_0 projection under the
-        // engine's load (`GdnLayerWeights`). The standard-layout tile
-        // below it now serves the other formats.
         let wide = self.takes_tensor_cores(tokens);
-        let split_tiled = tc.filter(|_| tokens > 1 && !wide);
-        let tc = tc.filter(|_| wide);
 
         // 1. attn_norm-N
         let gates_ready = self.normalize_input(stream, hidden, w, s, tokens)?;
 
         // 2. linear_attn_qkv_mixed-N, and the output gate z-N alongside it.
-        if let Some(i8w) = tc {
-            self.stage_activations(stream, &s.normed, tokens, g.hidden)?;
-            self.project_staged(
-                stream,
-                &i8w.qkv_q,
-                &i8w.qkv_s,
-                &mut s.qkv,
-                g.hidden,
-                g.conv_dim(),
-                tokens,
-            )?;
-            self.project_staged(
-                stream,
-                &i8w.gate_q,
-                &i8w.gate_s,
-                &mut s.z,
-                g.hidden,
-                g.value_dim(),
-                tokens,
-            )?;
-        } else if let Some(i8w) = gemv {
-            self.project_split_pair(
-                stream,
-                (&i8w.qkv_q, &i8w.qkv_s, &mut s.qkv, g.conv_dim()),
-                (&i8w.gate_q, &i8w.gate_s, &mut s.z, g.value_dim()),
-                &s.normed,
-                g.hidden,
-                1,
-            )?;
-        } else if let Some(i8w) = split_tiled {
-            self.project_split_pair(
-                stream,
-                (&i8w.qkv_q, &i8w.qkv_s, &mut s.qkv, g.conv_dim()),
-                (&i8w.gate_q, &i8w.gate_s, &mut s.z, g.value_dim()),
-                &s.normed,
-                g.hidden,
-                tokens,
-            )?;
-        } else {
-            self.project(
-                stream,
-                w.qkv_projection()?,
-                &s.normed,
-                &mut s.qkv,
-                g.hidden,
-                g.conv_dim(),
-                tokens,
-            )?;
-            self.project(
-                stream,
-                w.gate_projection()?,
-                &s.normed,
-                &mut s.z,
-                g.hidden,
-                g.value_dim(),
-                tokens,
-            )?;
-        }
+        self.project_qkv_gate(stream, w, tc, s, tokens)?;
 
         // 3-7 in two launches at more than one token: `gdn_scan_prelude`
         // convolves, activates, splits and normalizes, and the scan follows.
@@ -3854,7 +4285,9 @@ impl GdnBlock {
         // At tensor-core width the norm writes the output projection's int8
         // operand itself and `core_norm` and `final_output` are not written:
         // see `rms_norm_swiglu_q8_rows`.
-        let staged = tc.is_some() && self.norm_swiglu_staged(stream, w, s, tokens)?;
+        let staged = wide
+            && tc.and_then(|t| t.out_opt()).is_some()
+            && self.norm_swiglu_staged(stream, w, s, tokens)?;
         if !staged {
             self.output_gate(stream, w, s, tokens)?;
         }
@@ -3864,61 +4297,7 @@ impl GdnBlock {
         // This contracts over `value_dim`, not `hidden`, and reads the gated
         // core output rather than the normed input — so it re-quantizes rather
         // than reusing what step 2 produced.
-        if let Some(i8w) = tc {
-            if !staged {
-                self.stage_activations(stream, &s.final_output, tokens, g.value_dim())?;
-            }
-            self.project_staged(
-                stream,
-                &i8w.out_q,
-                &i8w.out_s,
-                &mut s.projected,
-                g.value_dim(),
-                g.hidden,
-                tokens,
-            )?;
-            self.layer_ops
-                .add(stream, &s.projected, hidden, out, tokens * g.hidden)?;
-        } else if let Some(i8w) = gemv {
-            // The residual add rides out of the projection's own warp: at one
-            // token it was a 1.8 us launch over 2,048 floats.
-            self.project_split_gemv_add(
-                stream,
-                &i8w.out_q,
-                &i8w.out_s,
-                &s.final_output,
-                hidden,
-                &mut s.projected,
-                out,
-                g.value_dim(),
-                g.hidden,
-            )?;
-        } else if let Some(i8w) = split_tiled {
-            self.project_split_add(
-                stream,
-                &i8w.out_q,
-                &i8w.out_s,
-                &s.final_output,
-                hidden,
-                &mut s.projected,
-                out,
-                g.value_dim(),
-                g.hidden,
-                tokens,
-            )?;
-        } else {
-            self.project(
-                stream,
-                w.out_projection()?,
-                &s.final_output,
-                &mut s.projected,
-                g.value_dim(),
-                g.hidden,
-                tokens,
-            )?;
-            self.layer_ops
-                .add(stream, &s.projected, hidden, out, tokens * g.hidden)?;
-        }
+        self.project_out_residual(stream, w, tc, hidden, out, s, tokens, staged, true)?;
         Ok(())
     }
 
@@ -4473,20 +4852,53 @@ impl GdnBlock {
                         got: bytes.len(),
                     });
                 }
-                let mut builder = Cuda::launch(stream, &self.proj_quant[fmt.index()]);
-                builder
-                    .arg(bytes)
-                    .arg(x)
-                    .arg(&mut *out)
-                    .arg(&k_i32)
-                    .arg(&n_i32);
-                // SAFETY: one warp per output row over a grid covering `n_rows`
-                // and returning above it, so the last byte any lane reads is
-                // inside `n_rows * row_bytes(k_dim)` -- the length checked
-                // immediately above, against the same `row_bytes` the kernel
-                // strides by. There is no token tile, so `x` and `out` are
-                // indexed exactly as the untiled Q8_0 kernel indexes them.
-                unsafe { builder.launch(cfg) }?;
+                let tiled_family = match fmt {
+                    ProjQuant::Q6K => Some(&self.proj_q6_k_tiled),
+                    ProjQuant::Q4K => Some(&self.proj_q4_k_tiled),
+                    ProjQuant::Q5K => Some(&self.proj_q5_k_tiled),
+                    ProjQuant::Bf16 => Some(&self.proj_bf16_tiled),
+                    _ => None,
+                };
+                if let Some(family) = tiled_family {
+                    let (slot, tile) = quant_tile_for(tokens);
+                    let tiled_cfg = LaunchDims {
+                        grid_dim: (
+                            (n_rows as u32).div_ceil(PROJ_WARPS),
+                            (tokens as u32).div_ceil(tile),
+                            1,
+                        ),
+                        block_dim: (32, PROJ_WARPS, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut builder = Cuda::launch(stream, &family[slot]);
+                    builder
+                        .arg(bytes)
+                        .arg(x)
+                        .arg(&mut *out)
+                        .arg(&k_i32)
+                        .arg(&n_i32)
+                        .arg(&t_i32);
+                    // SAFETY: `k_dim` is a whole number of `fmt` blocks and
+                    // `bytes.len() == n_rows * fmt.row_bytes(k_dim)` were
+                    // checked above; `grid_dim.y` covers `tokens` with out-of-
+                    // bounds token slots guarded against `n_tokens`.
+                    unsafe { builder.launch(tiled_cfg) }?;
+                } else {
+                    let mut builder = Cuda::launch(stream, &self.proj_quant[fmt.index()]);
+                    builder
+                        .arg(bytes)
+                        .arg(x)
+                        .arg(&mut *out)
+                        .arg(&k_i32)
+                        .arg(&n_i32);
+                    // SAFETY: one warp per output row over a grid covering `n_rows`
+                    // and returning above it, so the last byte any lane reads is
+                    // inside `n_rows * row_bytes(k_dim)` -- the length checked
+                    // immediately above, against the same `row_bytes` the kernel
+                    // strides by. There is no token tile, so `x` and `out` are
+                    // indexed exactly as the untiled Q8_0 kernel indexes them.
+                    unsafe { builder.launch(cfg) }?;
+                }
             }
         }
         Ok(())
@@ -4768,6 +5180,8 @@ impl GdnBlock {
             (GateFormat::Q8_0, false) => (&self.alpha_beta_gates_q8, GATE_TT),
             (GateFormat::Q6K, true) => (&self.alpha_beta_gates_q6k_t1, 1),
             (GateFormat::Q6K, false) => (&self.alpha_beta_gates_q6k, GATE_TT),
+            (GateFormat::Bf16, true) => (&self.alpha_beta_gates_bf16_t1, 1),
+            (GateFormat::Bf16, false) => (&self.alpha_beta_gates_bf16, GATE_TT),
         };
         let cfg = LaunchDims {
             grid_dim: (
@@ -4788,6 +5202,9 @@ impl GdnBlock {
                 builder.arg(a).arg(b);
             }
             (GateProjection::Q6K(a), GateProjection::Q6K(b)) => {
+                builder.arg(a).arg(b);
+            }
+            (GateProjection::Bf16(a), GateProjection::Bf16(b)) => {
                 builder.arg(a).arg(b);
             }
             // Rejected above.

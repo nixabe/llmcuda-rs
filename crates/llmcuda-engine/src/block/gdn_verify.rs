@@ -413,15 +413,15 @@ pub fn run_layer_with_snapshots_batch(
     // weight residency: Q8_0 can exist only in this split layout. Keep using
     // the exact-width slices below regardless of the total window size.
     let split = int8;
-    if let Some(i8w) = split {
+    let qkv_i8 = split.and_then(|i| i.qkv_opt());
+    let gate_i8 = split.and_then(|i| i.gate_opt());
+    if let (Some((qkv_q, qkv_s)), Some((gate_q, gate_s))) = (qkv_i8, gate_i8) {
         // In slices of at most `SPLIT_PROJ_EXACT_TOKENS` rows: the wider
         // split tiles change the per-output accumulation order, and a
         // verify window's floats must land exactly where a chain of
         // one-token decodes would — see that constant's docs. The extra
         // launches are weight-cache-warm repeats of the same matrix, a few
         // per layer, dwarfed by the per-position state loop below.
-        let (qkv_q, qkv_s) = i8w.qkv();
-        let (gate_q, gate_s) = i8w.gate();
         for start in (0..tokens).step_by(crate::block::gdn::SPLIT_PROJ_EXACT_TOKENS) {
             let piece = (tokens - start).min(crate::block::gdn::SPLIT_PROJ_EXACT_TOKENS);
             let normed_i =
@@ -440,24 +440,52 @@ pub fn run_layer_with_snapshots_batch(
             )?;
         }
     } else {
-        gdn.project(
-            stream,
-            weights.qkv_projection()?,
-            &scratch.normed,
-            &mut scratch.qkv,
-            g.hidden,
-            conv_dim,
-            tokens,
-        )?;
-        gdn.project(
-            stream,
-            weights.gate_projection()?,
-            &scratch.normed,
-            &mut scratch.z,
-            g.hidden,
-            value_dim,
-            tokens,
-        )?;
+        if let Some((qkv_q, qkv_s)) = qkv_i8 {
+            for start in (0..tokens).step_by(crate::block::gdn::SPLIT_PROJ_EXACT_TOKENS) {
+                let piece = (tokens - start).min(crate::block::gdn::SPLIT_PROJ_EXACT_TOKENS);
+                let normed_i = unsafe {
+                    subslice(stream, &scratch.normed, start * g.hidden, piece * g.hidden)
+                };
+                let mut qkv_i =
+                    unsafe { subslice(stream, &scratch.qkv, start * conv_dim, piece * conv_dim) };
+                gdn.project_split_tiled(
+                    stream, qkv_q, qkv_s, &normed_i, &mut qkv_i, g.hidden, conv_dim, piece,
+                )?;
+            }
+        } else {
+            gdn.project(
+                stream,
+                weights.qkv_projection()?,
+                &scratch.normed,
+                &mut scratch.qkv,
+                g.hidden,
+                conv_dim,
+                tokens,
+            )?;
+        }
+        if let Some((gate_q, gate_s)) = gate_i8 {
+            for start in (0..tokens).step_by(crate::block::gdn::SPLIT_PROJ_EXACT_TOKENS) {
+                let piece = (tokens - start).min(crate::block::gdn::SPLIT_PROJ_EXACT_TOKENS);
+                let normed_i = unsafe {
+                    subslice(stream, &scratch.normed, start * g.hidden, piece * g.hidden)
+                };
+                let mut z_i =
+                    unsafe { subslice(stream, &scratch.z, start * value_dim, piece * value_dim) };
+                gdn.project_split_tiled(
+                    stream, gate_q, gate_s, &normed_i, &mut z_i, g.hidden, value_dim, piece,
+                )?;
+            }
+        } else {
+            gdn.project(
+                stream,
+                weights.gate_projection()?,
+                &scratch.normed,
+                &mut scratch.z,
+                g.hidden,
+                value_dim,
+                tokens,
+            )?;
+        }
     }
 
     // 6. alpha/beta gates. Reads `w.alpha`/`w.beta` — `[hidden, value_heads]`,
@@ -564,9 +592,8 @@ pub fn run_layer_with_snapshots_batch(
     //       Same split-vs-standard pairing as step 2: the out projection
     //       has no fused token-axis residual form, so this is always
     //       project-then-add, matching `run_batch_decode` at this width.
-    if let Some(i8w) = split {
+    if let Some((out_q, out_s)) = split.and_then(|i| i.out_opt()) {
         // Same slicing as step 2, same reason.
-        let (out_q, out_s) = i8w.out();
         for start in (0..tokens).step_by(crate::block::gdn::SPLIT_PROJ_EXACT_TOKENS) {
             let piece = (tokens - start).min(crate::block::gdn::SPLIT_PROJ_EXACT_TOKENS);
             let final_i = unsafe {

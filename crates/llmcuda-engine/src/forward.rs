@@ -4057,6 +4057,9 @@ fn alias_gate_proj(
         GgmlType::Q6K => Ok(GateProjection::Q6K(ManuallyDrop::into_inner(
             alias_projection(weights, stream, role, Some(layer))?.0,
         ))),
+        GgmlType::Bf16 => Ok(GateProjection::Bf16(ManuallyDrop::into_inner(
+            alias_projection(weights, stream, role, Some(layer))?.0,
+        ))),
         found => Err(ForwardError::WrongQuant {
             role,
             layer: Some(layer),

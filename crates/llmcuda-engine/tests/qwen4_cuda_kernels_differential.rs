@@ -791,6 +791,108 @@ fn the_step_mixer_matches_the_reference_in_two_launches() {
     }
 }
 
+/// Round each value to bfloat16 (round-to-nearest-even): the raw bytes as
+/// stored in GGUF and the exact f32 values they represent.
+fn bf16(values: &[f32]) -> (Vec<u8>, Vec<f32>) {
+    let mut bytes = Vec::with_capacity(values.len() * 2);
+    let mut back = Vec::with_capacity(values.len());
+    for &v in values {
+        let bits = v.to_bits();
+        let lsb = (bits >> 16) & 1;
+        let rounded = bits.wrapping_add(0x7fff + lsb);
+        let h = (rounded >> 16) as u16;
+        bytes.extend_from_slice(&h.to_le_bytes());
+        back.push(f32::from_bits((h as u32) << 16));
+    }
+    (bytes, back)
+}
+
+/// The fused bfloat16 step mixer (`mix_down_bf16` + `mix_up_bf16`), across
+/// every token tile (`t1`, `t3` exact & ragged, `t4` exact & ragged), with and
+/// without injection rows, against `llmcuda_kernels::qwen4::stream_mix`.
+#[test]
+fn the_bf16_step_mixer_matches_the_reference_in_two_launches() {
+    use llmcuda_cuda::kernels::qwen4_step::Qwen4StepKernels;
+
+    let Some(ctx) = setup() else { return };
+    let stream = ctx.default_stream();
+    let kernels = Qwen4Kernels::new(&ctx).expect("kernels load");
+    let step = Qwen4StepKernels::new(&ctx).expect("step kernels compile");
+    assert!(Qwen4StepKernels::serves(G));
+    let mut rng = Xorshift64Star::new(0xBF16_57E9);
+    let max_positions = 6;
+    let (n, wide, row) = (G.hidden, G.wide(), G.bottleneck_row());
+
+    let mut residual = rng.vec_f32(max_positions * wide, -1.0, 1.0);
+    for (i, v) in residual.iter_mut().enumerate() {
+        *v *= 0.5 + (i / n % G.streams) as f32;
+    }
+    let norm = rng.vec_f32(wide, 0.5, 1.5);
+    let (down_bytes, down) = bf16(&rng.vec_f32(row * wide, -0.05, 0.05));
+    let (up_bytes, up) = bf16(&rng.vec_f32(wide * G.rank, -0.2, 0.2));
+
+    let row_bytes = wide * 2;
+    let d_down = Cuda::upload(&stream, &down_bytes[..G.rank * row_bytes]).expect("upload");
+    let d_inj = Cuda::upload(&stream, &down_bytes[G.rank * row_bytes..]).expect("upload");
+    let d_up = Cuda::upload(&stream, &up_bytes).expect("upload");
+    let d_norm = Cuda::upload(&stream, &norm).expect("upload");
+
+    for positions in [1usize, 2, 3, 4, 6] {
+        let res_slice = &residual[..positions * wide];
+        let d_residual = Cuda::upload(&stream, res_slice).expect("upload");
+        let mut d_xn = Cuda::alloc_zeros::<f32>(&stream, positions * wide).expect("alloc");
+        kernels
+            .stream_norm(&stream, G, &d_residual, &d_norm, &mut d_xn, positions, EPS)
+            .expect("stream norm");
+
+        for with_inject in [true, false] {
+            let want: Vec<_> = res_slice
+                .chunks(wide)
+                .map(|r| {
+                    let rows = if with_inject { row } else { G.rank };
+                    stream_mix(r, &norm, &down[..rows * wide], &up, n, EPS)
+                })
+                .collect();
+            let mut d_lo = Cuda::alloc_zeros::<f32>(&stream, positions * G.rank).expect("alloc");
+            let mut d_inject =
+                Cuda::alloc_zeros::<f32>(&stream, positions * G.streams).expect("alloc");
+            let mut d_mixed = Cuda::alloc_zeros::<f32>(&stream, positions * n).expect("alloc");
+            step.mix_down_bf16(
+                &stream,
+                G,
+                &d_down,
+                with_inject.then_some(&d_inj),
+                &d_xn,
+                &mut d_lo,
+                &mut d_inject,
+                positions,
+            )
+            .expect("mix down bf16");
+            step.mix_up_bf16(&stream, G, &d_up, &d_lo, &d_xn, &mut d_mixed, positions)
+                .expect("mix up bf16");
+            let label = if with_inject { "layer" } else { "head" };
+            if with_inject {
+                let inject = Cuda::download(&stream, &d_inject).expect("read back");
+                let want: Vec<f32> = want.iter().flat_map(|m| m.inject.clone()).collect();
+                report(
+                    &format!("bf16 {label} p={positions} inject"),
+                    &inject,
+                    &want,
+                    &THROUGH_ZERO,
+                );
+            }
+            let mixed = Cuda::download(&stream, &d_mixed).expect("read back");
+            let want: Vec<f32> = want.iter().flat_map(|m| m.input.clone()).collect();
+            report(
+                &format!("bf16 {label} p={positions} mixed"),
+                &mixed,
+                &want,
+                &THROUGH_ZERO,
+            );
+        }
+    }
+}
+
 /// The narrow pass's indexer kernels are the wide pass's with the rotation
 /// dealt across threads: the same block keys, carry and queries, one
 /// position at a time over a run that completes blocks and leaves one open.

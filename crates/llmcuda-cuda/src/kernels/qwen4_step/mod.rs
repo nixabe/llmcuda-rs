@@ -80,6 +80,9 @@ pub struct Qwen4StepKernels {
     /// A block of up to four positions, of one, and of up to three.
     mix_down: [CudaFunction; 3],
     mix_up: CudaFunction,
+    /// The same fused mixers over bfloat16 weights.
+    mix_down_bf16: [CudaFunction; 3],
+    mix_up_bf16: [CudaFunction; 3],
     index_pool: CudaFunction,
     index_query: CudaFunction,
 }
@@ -1055,6 +1058,16 @@ impl Qwen4StepKernels {
                 Cuda::kernel(&module, "q4s_mix_down_t3")?,
             ],
             mix_up: Cuda::kernel(&module, "q4s_mix_up")?,
+            mix_down_bf16: [
+                Cuda::kernel(&module, "q4s_mix_down_bf16")?,
+                Cuda::kernel(&module, "q4s_mix_down_bf16_t1")?,
+                Cuda::kernel(&module, "q4s_mix_down_bf16_t3")?,
+            ],
+            mix_up_bf16: [
+                Cuda::kernel(&module, "q4s_mix_up_bf16")?,
+                Cuda::kernel(&module, "q4s_mix_up_bf16_t1")?,
+                Cuda::kernel(&module, "q4s_mix_up_bf16_t3")?,
+            ],
             index_pool: Cuda::kernel(&module, "q4s_index_pool")?,
             index_query: Cuda::kernel(&module, "q4s_index_query")?,
         })
@@ -1213,6 +1226,142 @@ impl Qwen4StepKernels {
         // SAFETY: a warp owns one channel of one position: `streams` rows
         // of `up`, one element of each stream of `normalized`, one of
         // `mixed`, all inside the lengths checked above.
+        unsafe { builder.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// [`Self::mix_down`] over little-endian bfloat16 weights: `down` is
+    /// `[rank][wide]` (`2` bytes per element) and `inject_rows` is
+    /// `[streams][wide]` (or `None` for the head's mixer).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mix_down_bf16(
+        &self,
+        stream: &Arc<CudaStream>,
+        g: Streams,
+        down: &CudaSlice<u8>,
+        inject_rows: Option<&CudaSlice<u8>>,
+        normalized: &CudaSlice<f32>,
+        bottleneck: &mut CudaSlice<f32>,
+        inject: &mut CudaSlice<f32>,
+        positions: usize,
+    ) -> Result<(), Qwen4Error> {
+        if !Self::serves(g) {
+            return Err(Qwen4Error::UnsupportedShape {
+                what: "mixer width for the fused step",
+                value: g.wide(),
+            });
+        }
+        let wide = g.wide();
+        let streams = if inject_rows.is_some() { g.streams } else { 0 };
+        need("mix down bf16", g.rank * wide * 2, down.len())?;
+        need("mix down input", positions * wide, normalized.len())?;
+        need("mix down bottleneck", positions * g.rank, bottleneck.len())?;
+        if let Some(rows) = inject_rows {
+            need("mix inject bf16", streams * wide * 2, rows.len())?;
+            need("mix inject out", positions * streams, inject.len())?;
+        }
+        if positions == 0 {
+            return Ok(());
+        }
+        let rows = inject_rows.unwrap_or(down);
+        let (wide_i, rank, streams_i) = (wide as i32, g.rank as i32, streams as i32);
+        let positions_i = positions as i32;
+        let inv = 1.0 / g.streams as f32;
+        let (kernel, group) = if positions == 1 {
+            (&self.mix_down_bf16[1], 1)
+        } else if positions <= 3 {
+            (&self.mix_down_bf16[2], 3)
+        } else {
+            (&self.mix_down_bf16[0], MIX_TOKENS)
+        };
+        let cfg = LaunchDims {
+            grid_dim: (
+                (g.rank + streams).div_ceil(DOWN_ROWS) as u32,
+                positions.div_ceil(group) as u32,
+                1,
+            ),
+            block_dim: ((DOWN_WARPS * 32) as u32, 1, 1),
+            shared_mem_bytes: (DOWN_WARPS * DOWN_ROWS * group * size_of::<f32>()) as u32,
+        };
+        let mut builder = Cuda::launch(stream, kernel);
+        builder
+            .arg(down)
+            .arg(rows)
+            .arg(normalized)
+            .arg(bottleneck)
+            .arg(inject)
+            .arg(&wide_i)
+            .arg(&rank)
+            .arg(&streams_i)
+            .arg(&inv)
+            .arg(&positions_i);
+        // SAFETY: `wide` is a multiple of 256 (`serves`), so every row is a
+        // multiple of 512 bytes and 16-byte aligned for `uint4` loads; every
+        // accessed row and position is inside the lengths checked above.
+        unsafe { builder.launch(cfg) }?;
+        Ok(())
+    }
+
+    /// [`Self::mix_up`] over little-endian bfloat16 weights: `up` is
+    /// `[wide][rank]` (`2` bytes per element).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mix_up_bf16(
+        &self,
+        stream: &Arc<CudaStream>,
+        g: Streams,
+        up: &CudaSlice<u8>,
+        bottleneck: &CudaSlice<f32>,
+        normalized: &CudaSlice<f32>,
+        mixed: &mut CudaSlice<f32>,
+        positions: usize,
+    ) -> Result<(), Qwen4Error> {
+        if !Self::serves(g) {
+            return Err(Qwen4Error::UnsupportedShape {
+                what: "mixer width for the fused step",
+                value: g.wide(),
+            });
+        }
+        let wide = g.wide();
+        need("mix up bf16", wide * g.rank * 2, up.len())?;
+        need("mix up bottleneck", positions * g.rank, bottleneck.len())?;
+        need("mix up input", positions * wide, normalized.len())?;
+        need("mix up mixed", positions * g.hidden, mixed.len())?;
+        if positions == 0 {
+            return Ok(());
+        }
+        let (hidden, streams, rank) = (g.hidden as i32, g.streams as i32, g.rank as i32);
+        let positions_i = positions as i32;
+        let inv = 1.0 / g.streams as f32;
+        let (kernel, group) = if positions == 1 {
+            (&self.mix_up_bf16[1], 1)
+        } else if positions <= 3 {
+            (&self.mix_up_bf16[2], 3)
+        } else {
+            (&self.mix_up_bf16[0], MIX_TOKENS)
+        };
+        let cfg = LaunchDims {
+            grid_dim: (
+                g.hidden.div_ceil(UP_WARPS) as u32,
+                positions.div_ceil(group) as u32,
+                1,
+            ),
+            block_dim: ((UP_WARPS * 32) as u32, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut builder = Cuda::launch(stream, kernel);
+        builder
+            .arg(up)
+            .arg(bottleneck)
+            .arg(normalized)
+            .arg(mixed)
+            .arg(&hidden)
+            .arg(&streams)
+            .arg(&rank)
+            .arg(&inv)
+            .arg(&positions_i);
+        // SAFETY: `rank` is a multiple of 128 (`serves`), so every row is a
+        // multiple of 256 bytes and 16-byte aligned for `uint4` loads; every
+        // accessed row and position is inside the lengths checked above.
         unsafe { builder.launch(cfg) }?;
         Ok(())
     }

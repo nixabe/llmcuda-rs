@@ -536,21 +536,49 @@ __device__ __forceinline__ void router_logits_wide_impl(
         for (int v = 0; v < 8; ++v) acc[u][v] = 0.0f;
 
     for (int k0 = 0; k0 < hidden; k0 += ROUTER_WIDE_KC) {
-        // This warp's own expert tile.
-        #pragma unroll
-        for (int s = 0; s < ROUTER_WIDE_ET / 2; ++s) {
-            int q = s + 16 * half;
-            int e = e0 + (q & 3) * 8 + (q >> 2);
-            sw[q * ROUTER_WIDE_STRIDE + col] = w[(long long)e * hidden + k0 + col];
-        }
-        // The token tile, its 32 row pairs dealt round the block's warps.
-        #pragma unroll
-        for (int i = 0; i < ROUTER_WIDE_TT / 2 / EW; ++i) {
-            int s = wi + i * EW;
-            int p = (s < 16 ? s : s + 16) + 16 * half;
-            int t = t0 + (p & 7) * 8 + (p >> 3);
-            if (t >= max_tokens) t = max_tokens - 1;
-            sx[p * ROUTER_WIDE_STRIDE + col] = x[(long long)t * hidden + k0 + col];
+        if (EW == 4) {
+            int row_in_w = lane >> 2;
+            int col4     = (lane & 3) * 4;
+            #pragma unroll
+            for (int s = 0; s < ROUTER_WIDE_ET / 8; ++s) {
+                int q = s * 8 + row_in_w;
+                int e = e0 + (q & 3) * 8 + (q >> 2);
+                float4 v = *(const float4*)(w + (long long)e * hidden + k0 + col4);
+                float* dst = sw + q * ROUTER_WIDE_STRIDE + col4;
+                dst[0] = v.x;
+                dst[1] = v.y;
+                dst[2] = v.z;
+                dst[3] = v.w;
+            }
+            #pragma unroll
+            for (int i = 0; i < ROUTER_WIDE_TT / 8 / EW; ++i) {
+                int p = (wi + i * EW) * 8 + row_in_w;
+                int t = t0 + (p & 7) * 8 + (p >> 3);
+                if (t >= max_tokens) t = max_tokens - 1;
+                float4 v = *(const float4*)(x + (long long)t * hidden + k0 + col4);
+                float* dst = sx + p * ROUTER_WIDE_STRIDE + col4;
+                dst[0] = v.x;
+                dst[1] = v.y;
+                dst[2] = v.z;
+                dst[3] = v.w;
+            }
+        } else {
+            // This warp's own expert tile.
+            #pragma unroll
+            for (int s = 0; s < ROUTER_WIDE_ET / 2; ++s) {
+                int q = s + 16 * half;
+                int e = e0 + (q & 3) * 8 + (q >> 2);
+                sw[q * ROUTER_WIDE_STRIDE + col] = w[(long long)e * hidden + k0 + col];
+            }
+            // The token tile, its 32 row pairs dealt round the block's warps.
+            #pragma unroll
+            for (int i = 0; i < ROUTER_WIDE_TT / 2 / EW; ++i) {
+                int s = wi + i * EW;
+                int p = (s < 16 ? s : s + 16) + 16 * half;
+                int t = t0 + (p & 7) * 8 + (p >> 3);
+                if (t >= max_tokens) t = max_tokens - 1;
+                sx[p * ROUTER_WIDE_STRIDE + col] = x[(long long)t * hidden + k0 + col];
+            }
         }
         if (EW == 1) __syncwarp(); else __syncthreads();
 
@@ -609,6 +637,7 @@ __global__ void __launch_bounds__(32 * EW) NAME(                               \
 // row is read from global memory once a launch instead of eight times, which
 // is what the one-warp shape is bound by at depth.
 ROUTER_LOGITS_WIDE(moe_block_router_logits_wide,    1)
+ROUTER_LOGITS_WIDE(moe_block_router_logits_wide_w4, 4)
 ROUTER_LOGITS_WIDE(moe_block_router_logits_wide_w8, 8)
 
 }
@@ -1042,7 +1071,7 @@ pub struct MoeBlock {
     router_logits_fn: CudaFunction,
     router_logits_t3_fn: CudaFunction,
     router_logits_t1_fn: CudaFunction,
-    router_logits_wide_fn: [CudaFunction; 2],
+    router_logits_wide_fn: [CudaFunction; 3],
     router_wide_min_tokens: usize,
     router_wide_full_min_tokens: usize,
     combine_fn: CudaFunction,
@@ -1113,6 +1142,7 @@ impl MoeBlock {
             router_logits_t1_fn: Cuda::kernel(&module, "moe_block_router_logits_t1")?,
             router_logits_wide_fn: [
                 Cuda::kernel(&module, "moe_block_router_logits_wide")?,
+                Cuda::kernel(&module, "moe_block_router_logits_wide_w4")?,
                 Cuda::kernel(&module, "moe_block_router_logits_wide_w8")?,
             ],
             router_wide_min_tokens: router_wide_min_tokens_from_env(),
@@ -1202,8 +1232,14 @@ impl MoeBlock {
     fn router_wide_warps(&self) -> u32 {
         let g = self.geometry;
         let full = ROUTER_WIDE_ET as usize * ROUTER_WIDE_FULL_WARPS as usize;
+        let half = ROUTER_WIDE_ET as usize * 4;
         if g.max_tokens >= self.router_wide_full_min_tokens && g.num_experts.is_multiple_of(full) {
             ROUTER_WIDE_FULL_WARPS
+        } else if g.max_tokens >= 1536
+            && g.max_tokens < self.router_wide_full_min_tokens
+            && g.num_experts.is_multiple_of(half)
+        {
+            4
         } else {
             1
         }
@@ -1260,7 +1296,11 @@ impl MoeBlock {
                     * (ROUTER_WIDE_ET * warps + ROUTER_WIDE_TT) as usize
                     * size_of::<f32>()) as u32,
             };
-            let f = &self.router_logits_wide_fn[usize::from(warps != 1)];
+            let f = &self.router_logits_wide_fn[match warps {
+                1 => 0,
+                4 => 1,
+                _ => 2,
+            }];
             (f, cfg)
         } else {
             let cfg = LaunchDims {

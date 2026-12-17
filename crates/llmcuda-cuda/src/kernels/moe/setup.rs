@@ -57,6 +57,10 @@ impl MoeKernels {
             && g.max_tokens < super::super::moe_kq::MIN_TOKENS
             && g.hidden.is_multiple_of(256)
             && g.intermediate.is_multiple_of(256);
+        let kq_fp16 = scope == BufferScope::Routed
+            && mma
+            && self.kq.is_some()
+            && g.max_tokens >= super::super::moe_kq::MIN_TOKENS;
         Ok(MoeBuffers {
             scope,
             topk_ids: Cuda::alloc_zeros::<i32>(stream, routed(g.max_flat_pairs()))?,
@@ -96,6 +100,18 @@ impl MoeKernels {
             iq_sums: Cuda::alloc_zeros::<f32>(
                 stream,
                 routed(g.sorted_capacity() * g.intermediate / 32),
+            )?,
+            xh: Cuda::alloc_zeros::<u16>(
+                stream,
+                if kq_fp16 { g.max_tokens * g.hidden } else { 0 },
+            )?,
+            ih: Cuda::alloc_zeros::<u16>(
+                stream,
+                if kq_fp16 {
+                    g.sorted_capacity() * g.intermediate
+                } else {
+                    0
+                },
             )?,
             shared_gate_out: Cuda::alloc_zeros::<f32>(
                 stream,

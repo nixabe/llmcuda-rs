@@ -289,15 +289,20 @@ fn wide_and_decode_passes_match_the_reference_without_golden() {
     let n = h.config.hidden_size as usize;
 
     // 4-token prefix checked against the CPU reference, extended to 64 tokens
-    // so the wide pass exercises every tensor-core path (K-quant/bf16 HGEMM,
-    // GDN half stage, attention half stage, mixer half stage) while causal
-    // masking keeps rows 0..4 identical to the 4-token prefix.
+    // with real prose/markdown tokens so the wide pass exercises every
+    // tensor-core path (K-quant/bf16 HGEMM, GDN half stage, attention half
+    // stage, mixer half stage, FP16 moe_kq) while causal masking keeps rows
+    // 0..4 identical to the 4-token prefix.
     let prefix = [9707u32, 11, 1265, 374];
+    let continuation: [u32; 60] = [
+        63, 636, 12518, 7800, 3667, 82, 63, 16545, 2943, 9191, 35141, 303, 2250, 1622, 40874, 82,
+        11, 660, 198, 1371, 290, 539, 799, 4560, 321, 799, 5904, 8978, 6297, 25, 271, 91, 45693,
+        735, 63921, 431, 735, 43320, 735, 198, 91, 12091, 735, 12091, 735, 12091, 735, 198, 91,
+        1510, 2852, 593, 85, 16, 24297, 13973, 82, 63, 735, 5097,
+    ];
     let mut wide_tokens = Vec::with_capacity(64);
     wide_tokens.extend_from_slice(&prefix);
-    for i in 4..64u32 {
-        wide_tokens.push(1000 + i * 37);
-    }
+    wide_tokens.extend_from_slice(&continuation);
 
     let weights = qwen4_common::FileWeights::new(&file);
     let ref_hidden = qwen4::hidden_states(&h, &weights, &prefix, &mut |_, _, _| {});
@@ -442,8 +447,7 @@ fn wide_and_decode_passes_match_the_reference_without_golden() {
     assert_eq!(argmax(&four_logits), argmax(&ref_logits));
 
     assert!(r_fp32_h.cosine_similarity >= 0.999_99);
-    // Layer-0 GDN (Q6_K/Q8_0) and mixer must match fp32 tightly before 40
-    // layers of MoE int8 routing accumulate.
+    // Layer-0 GDN (Q6_K/Q8_0) and MoE (FP16 K-quant) must match fp32 tightly.
     let gdn0 = compare(
         &tc_taps[&("linear_attn_out".to_owned(), 0)],
         &fp32_taps[&("linear_attn_out".to_owned(), 0)],
@@ -453,8 +457,17 @@ fn wide_and_decode_passes_match_the_reference_without_golden() {
         "layer-0 GDN tc vs fp32: {}",
         gdn0.cosine_similarity
     );
-    assert!(r_tc_prefix.cosine_similarity >= 0.99);
+    let ffn0 = compare(
+        &tc_taps[&("ffn_out".to_owned(), 0)],
+        &fp32_taps[&("ffn_out".to_owned(), 0)],
+    );
+    assert!(
+        ffn0.cosine_similarity >= 0.999_9,
+        "layer-0 MoE tc vs fp32: {}",
+        ffn0.cosine_similarity
+    );
+    assert!(r_tc_prefix.cosine_similarity >= 0.995);
     assert!(r_tc_all_h.cosine_similarity >= 0.99);
-    assert!(r_tc_all_l.cosine_similarity >= 0.975);
+    assert!(r_tc_all_l.cosine_similarity >= 0.98);
     assert_eq!(argmax(&tc_logits), argmax(&fp32_logits));
 }

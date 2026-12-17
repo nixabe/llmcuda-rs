@@ -111,10 +111,16 @@ const fn down_shared_bytes(m: usize) -> u32 {
     ((ROWS as usize) * (STRIDE + REC) + m * STRIDE + 2 * m * (KC / 32) * 4 + 2 * m * 4) as u32
 }
 
+/// Output rows a block covers in the fp16 tensor-core kernels (`fp16.cuh`).
+/// Mirror `KQ_FP16_FFN_BN` and `KQ_FP16_DOWN_BN`.
+const FP16_FFN_BN: u32 = 64;
+const FP16_DOWN_BN: u32 = 128;
+
 pub(crate) const MOE_KQ_SRC: &str = concat!(
     "\n",
     include_str!("stage.cuh"),
     include_str!("wide.cuh"),
+    include_str!("fp16.cuh"),
     include_str!("narrow.cuh"),
     include_str!("entries.cuh"),
     include_str!("narrow_int.cuh"),
@@ -238,6 +244,16 @@ pub(crate) struct MoeKqKernels {
     /// `[gate * 4 + up][slot tile]`.
     ffn: Vec<[CudaFunction; 2]>,
     down: Vec<[CudaFunction; 2]>,
+    /// Wide fp16 tensor-core kernels (`fp16.cuh`): activation cast, fused
+    /// gate/up (`[format][m32, m64]` for matched gate/up + `ffn_fp16_dyn` for
+    /// mixed pairs), and down (`[format][m32, m64]`).
+    f32_to_f16: CudaFunction,
+    ffn_fp16: Vec<[CudaFunction; 2]>,
+    ffn_fp16_dyn: [CudaFunction; 2],
+    down_fp16: Vec<[CudaFunction; 2]>,
+    /// Whether wide K-quant passes use the fp16 tensor-core kernels.
+    /// `LLMCUDA_KQ_INT8` keeps the int8 kernels for A/B comparison.
+    fp16: bool,
     block_sums: CudaFunction,
     /// Which slot tile the geometry's `block_size` takes.
     tile: usize,
@@ -350,12 +366,35 @@ impl MoeKqKernels {
                 )?);
             }
         }
+        let mut ffn_fp16 = Vec::with_capacity(formats.len());
+        for &f in &formats {
+            ffn_fp16.push([
+                Cuda::kernel(&module, &format!("kq_ffn_fp16_{}_m32", f.name()))?,
+                Cuda::kernel(&module, &format!("kq_ffn_fp16_{}_m64", f.name()))?,
+            ]);
+        }
+        let ffn_fp16_dyn = [
+            Cuda::kernel(&module, "kq_ffn_fp16_dyn_m32")?,
+            Cuda::kernel(&module, "kq_ffn_fp16_dyn_m64")?,
+        ];
+        let mut down_fp16 = Vec::with_capacity(formats.len());
+        for &f in &formats {
+            down_fp16.push([
+                Cuda::kernel(&module, &format!("kq_down_fp16_{}_m32", f.name()))?,
+                Cuda::kernel(&module, &format!("kq_down_fp16_{}_m64", f.name()))?,
+            ]);
+        }
         Ok(Self {
             ffn,
             down: formats
                 .iter()
                 .map(|&f| down_pair(f))
                 .collect::<Result<_, _>>()?,
+            f32_to_f16: Cuda::kernel(&module, "kq_f32_to_f16")?,
+            ffn_fp16,
+            ffn_fp16_dyn,
+            down_fp16,
+            fp16: std::env::var_os("LLMCUDA_KQ_INT8").is_none(),
             block_sums: Cuda::kernel(&module, "kq_block_sums")?,
             tile: usize::from(block_size > SLOT_TILES[0]),
             ffn_gemv,
@@ -373,6 +412,128 @@ impl MoeKqKernels {
             flat: std::env::var_os("LLMCUDA_KQ_BUCKETED").is_none(),
             quant16_flat: Cuda::kernel(&module, "kq_quant16_flat")?,
         })
+    }
+
+    /// Whether wide K-quant passes use the fp16 tensor-core kernels.
+    pub(crate) fn uses_fp16(&self) -> bool {
+        self.fp16
+    }
+
+    /// Convert `n` fp32 activations to fp16 (`n` a multiple of 4).
+    pub(crate) fn f32_to_f16(
+        &self,
+        stream: &Arc<CudaStream>,
+        src: &CudaSlice<f32>,
+        dst: &mut CudaSlice<u16>,
+        n: usize,
+    ) -> Result<(), DriverError> {
+        assert!(n.is_multiple_of(4) && src.len() >= n && dst.len() >= n);
+        if n == 0 {
+            return Ok(());
+        }
+        let n4 = (n / 4) as i64;
+        let cfg = LaunchDims {
+            grid_dim: ((n / 4).div_ceil(256).clamp(1, 2048) as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut builder = Cuda::launch(stream, &self.f32_to_f16);
+        builder.arg(src).arg(dst).arg(&n4);
+        // SAFETY: grid-stride walk over `n4` float4/uint2 elements, checked
+        // against `src` and `dst` above.
+        unsafe { builder.launch(cfg) }
+    }
+
+    /// Fused gate + up + SwiGLU on the fp16 tensor cores, writing fp16
+    /// intermediates into `ih` (one row per dispatch slot).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ffn_fp16(
+        &self,
+        stream: &Arc<CudaStream>,
+        gate_format: KqFormat,
+        up_format: KqFormat,
+        shape: KqShape,
+        gate: &CudaSlice<u8>,
+        up: &CudaSlice<u8>,
+        xh: &CudaSlice<u16>,
+        dispatch: &KqDispatch<'_>,
+        ih: &mut CudaSlice<u16>,
+    ) -> Result<(), DriverError> {
+        let fg = gate_format.index() as i32;
+        let fu = up_format.index() as i32;
+        let cfg = LaunchDims {
+            grid_dim: (
+                (shape.intermediate as u32).div_ceil(FP16_FFN_BN),
+                shape.expert_blocks,
+                1,
+            ),
+            block_dim: (WARPS * 32, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let func = if gate_format == up_format {
+            &self.ffn_fp16[gate_format.index()][self.tile]
+        } else {
+            &self.ffn_fp16_dyn[self.tile]
+        };
+        let mut builder = Cuda::launch(stream, func);
+        builder
+            .arg(gate)
+            .arg(up)
+            .arg(&fg)
+            .arg(&fu)
+            .arg(xh)
+            .arg(dispatch.sorted_token_ids)
+            .arg(dispatch.expert_ids)
+            .arg(dispatch.valid_tokens)
+            .arg(&shape.top_k)
+            .arg(&shape.block_size)
+            .arg(&shape.hidden)
+            .arg(&shape.intermediate)
+            .arg(ih);
+        // SAFETY: same buffer and dispatch invariants as `Self::ffn`, with
+        // `xh` holding `max_tokens * hidden` fp16 values and `ih` holding
+        // `sorted_capacity * intermediate` fp16 values.
+        unsafe { builder.launch(cfg) }
+    }
+
+    /// Down projection from fp16 `ih` on the fp16 tensor cores, weighted into
+    /// `partial`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn down_fp16(
+        &self,
+        stream: &Arc<CudaStream>,
+        format: KqFormat,
+        shape: KqShape,
+        down: &CudaSlice<u8>,
+        ih: &CudaSlice<u16>,
+        topk_weights: &CudaSlice<f32>,
+        dispatch: &KqDispatch<'_>,
+        partial: &mut CudaSlice<f32>,
+    ) -> Result<(), DriverError> {
+        let cfg = LaunchDims {
+            grid_dim: (
+                (shape.hidden as u32).div_ceil(FP16_DOWN_BN),
+                shape.expert_blocks,
+                1,
+            ),
+            block_dim: (WARPS * 32, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut builder = Cuda::launch(stream, &self.down_fp16[format.index()][self.tile]);
+        builder
+            .arg(down)
+            .arg(ih)
+            .arg(topk_weights)
+            .arg(dispatch.sorted_token_ids)
+            .arg(dispatch.expert_ids)
+            .arg(dispatch.valid_tokens)
+            .arg(&shape.top_k)
+            .arg(&shape.block_size)
+            .arg(&shape.hidden)
+            .arg(&shape.intermediate)
+            .arg(partial);
+        // SAFETY: as `Self::down`, reading fp16 slot rows from `ih`.
+        unsafe { builder.launch(cfg) }
     }
 
     /// `sums[b] = scales[b] * sum(q[32 b .. 32 b + 32])` over `blocks`

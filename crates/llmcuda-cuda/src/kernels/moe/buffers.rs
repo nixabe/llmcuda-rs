@@ -81,6 +81,10 @@ pub struct MoeBuffers {
     pub(super) iq_scales: CudaSlice<f32>,
     /// As `xq_sums`, of `iq`.
     pub(super) iq_sums: CudaSlice<f32>,
+    /// FP16 activation and intermediate staging for `moe_kq`'s fp16
+    /// tensor-core path (zero-length for narrow/decode and shared-only passes).
+    pub(super) xh: CudaSlice<u16>,
+    pub(super) ih: CudaSlice<u16>,
     /// The shared expert's gate projection, held until `up` is ready to be
     /// combined with it. The fp32 kernel needs no such buffer because it
     /// computes both halves in one block and fuses the SwiGLU inline.
@@ -186,6 +190,7 @@ impl MoeBuffers {
                 * size_of::<f32>()
             + self.kq_x.as_ref().map_or(0, KqActivations::bytes)
             + self.kq_inter.as_ref().map_or(0, KqActivations::bytes)
+            + (self.xh.len() + self.ih.len()) * size_of::<u16>()
             + self.xq.len()
             + self.iq.len()
             + self.siq.len()

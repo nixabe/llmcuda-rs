@@ -135,6 +135,49 @@ impl MoeKernels {
                 && (down_community || (ffn_gemv.is_some() && g.max_tokens > 1))
         });
 
+        // Wide K-quant pass on Turing's fp16 tensor cores: dequantize weights
+        // directly to fp16 in shared memory and contract against fp16
+        // activations with zero per-block scaling in the inner loop.
+        if let (Some((gate_format, up_format)), Some(down_format)) = (kq_ffn, kq_down) {
+            let kq = self.kq.as_ref().expect("checked above");
+            if kq.uses_fp16() && !buffers.xh.is_empty() && !buffers.ih.is_empty() {
+                kq.f32_to_f16(
+                    stream,
+                    hidden_states,
+                    &mut buffers.xh,
+                    g.max_tokens * g.hidden,
+                )?;
+                let dispatch = KqDispatch {
+                    sorted_token_ids: &buffers.sorted_token_ids,
+                    expert_ids: &buffers.expert_ids,
+                    valid_tokens: &buffers.valid_tokens,
+                };
+                kq.ffn_fp16(
+                    stream,
+                    gate_format,
+                    up_format,
+                    kq_shape,
+                    gate.bytes,
+                    up.bytes,
+                    &buffers.xh,
+                    &dispatch,
+                    &mut buffers.ih,
+                )?;
+                Cuda::zero(stream, &mut buffers.partial)?;
+                kq.down_fp16(
+                    stream,
+                    down_format,
+                    kq_shape,
+                    down.bytes,
+                    &buffers.ih,
+                    &buffers.topk_weights,
+                    &dispatch,
+                    &mut buffers.partial,
+                )?;
+                return Ok(());
+            }
+        }
+
         // Whether the table is one pair a block, laid by the quantizer.
         let flat =
             ffn_gemv.is_some() && self.lays_flat_table(buffers, [gate.quant, up.quant, down.quant]);

@@ -176,6 +176,9 @@ impl Bench {
 /// them: a wide pass that runs any piece of `MIN_PARTIAL_ROWS` rows or
 /// more, under that a pass a power of two, the one-row step, and for
 /// sequences decoded together a pass of a row each.
+///
+/// Boxed where it is made: a set is 52 KB, and the two arms of an A/B held
+/// by value were a fifth of a megabyte of `run`'s frame.
 struct Passes {
     wide: Qwen4Pass,
     narrow: Vec<Qwen4Pass>,
@@ -191,7 +194,7 @@ impl Passes {
         width: usize,
         seqs: usize,
         max_seq: usize,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
+    ) -> Result<Box<Self>, Box<dyn std::error::Error>> {
         let mut wide = Qwen4Pass::new(ctx, stream, model, width)?;
         let mut narrow: Vec<Qwen4Pass> = Vec::new();
         let mut n = width.min(MIN_PARTIAL_ROWS);
@@ -213,12 +216,12 @@ impl Passes {
         for pass in &mut narrow {
             pass.reserve(stream, model, max_seq)?;
         }
-        Ok(Self {
+        Ok(Box::new(Self {
             wide,
             narrow,
             step,
             batch,
-        })
+        }))
     }
 }
 
@@ -290,7 +293,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // read their switches when they are built, so the two arms differ by
     // the variable alone and share the model, the card and the load.
     let ab = std::env::var("LLMCUDA_BENCH_AB").ok();
-    let mut arms: Vec<(String, Passes)> = Vec::new();
+    let mut arms: Vec<(String, Box<Passes>)> = Vec::new();
     match &ab {
         None => arms.push((
             String::new(),
@@ -354,7 +357,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 narrow,
                 step,
                 batch,
-            } = passes;
+            } = &mut **passes;
             let mut states: Vec<Qwen4State> = (0..seqs)
                 .map(|_| wide.new_state(&stream, &bench.model, max_seq))
                 .collect::<Result<_, _>>()?;

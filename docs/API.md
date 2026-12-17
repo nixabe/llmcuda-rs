@@ -128,6 +128,23 @@ With reasoning off the prompt hands the model a closed, empty think block, so
 it answers directly. That is the model template's own mechanism, not a filter
 over its output.
 
+A chat completion can also name how hard to think, where the model's
+template has levels for it (`qwen4exp`'s are `xhigh`, `high`, `low` and
+`off`, and `high` when a request names none):
+
+```jsonc
+{"reasoning_effort": "xhigh"}                           // OpenAI's field
+{"chat_template_kwargs": {"reasoning_effort": "xhigh"}} // vLLM's spelling
+```
+
+`none` or `off` is no thinking, and any other level is thinking whatever
+`--no-reasoning` says, unless the request's `enable_thinking` says
+otherwise. A level the template does not know — OpenAI's `medium`, say —
+is rendered at the template's default, with a warning in the log, so a
+client that sends OpenAI's levels to every model is not refused. A template
+with no named levels ignores the field. `/v1/messages` and `/v1/responses`
+do not pass a level through; there is no server-wide default level.
+
 The `thinking` blocks this server emits carry an empty `signature`. The real
 Anthropic API signs them so they can be verified when replayed; there is
 nothing to verify here, and clients that round-trip a block still need the

@@ -48,6 +48,10 @@ pub(crate) struct ChatTemplate {
     /// The template has a `reasoning_effort` level and no `enable_thinking`
     /// switch, so "thinking off" has to be said as an effort.
     effort_is_the_switch: bool,
+    /// The template has both: `enable_thinking` and a named
+    /// `reasoning_effort` level beside it (`qwen4exp`'s `xhigh`, `high`,
+    /// `low`, `off`), which a request may choose.
+    takes_effort_levels: bool,
     /// The template writes a tool result under a header that names the
     /// function (Inkling's `<|message_tool|>NAME`).
     names_tool_results: bool,
@@ -76,6 +80,8 @@ impl ChatTemplate {
             .replace("{%- endgeneration -%}", "{{- '' -}}");
         let effort_is_the_switch =
             source.contains("reasoning_effort") && !source.contains("enable_thinking");
+        let takes_effort_levels =
+            source.contains("reasoning_effort") && source.contains("enable_thinking");
         let names_tool_results = source.contains("<|message_tool|>");
         let image_parts = source.contains(super::vision::INKLING_IMAGE_BLOCK);
         let mut env = Environment::new();
@@ -99,6 +105,7 @@ impl ChatTemplate {
         Ok(Arc::new(Self {
             env,
             effort_is_the_switch,
+            takes_effort_levels,
             names_tool_results,
             image_parts,
         }))
@@ -109,10 +116,49 @@ impl ChatTemplate {
     /// `thinking` is the template's own `enable_thinking`, which is what
     /// decides whether the `<think>` block is left open for the model or
     /// handed back already closed.
+    #[cfg(test)]
     pub(crate) fn render(
         &self,
         conversation: &Conversation,
         thinking: bool,
+    ) -> Result<String, String> {
+        self.render_at(conversation, thinking, None)
+    }
+
+    /// [`Self::render_at`], at the template's own default when it refuses
+    /// the level and renders without one: the prompt, and whether the level
+    /// was refused. OpenAI's clients send levels of OpenAI's (`medium`,
+    /// `minimal`) to whatever model is behind the endpoint, and a request
+    /// that rendered before this server read the field still does.
+    pub(crate) fn render_at_or_default(
+        &self,
+        conversation: &Conversation,
+        thinking: bool,
+        effort: Option<&str>,
+    ) -> Result<(String, bool), String> {
+        match self.render_at(conversation, thinking, effort) {
+            Ok(prompt) => Ok((prompt, false)),
+            Err(failure) if effort.is_some() => self
+                .render_at(conversation, thinking, None)
+                .map(|prompt| (prompt, true))
+                .map_err(|_| failure),
+            Err(failure) => Err(failure),
+        }
+    }
+
+    /// [`Self::render`] at a reasoning effort the request chose.
+    ///
+    /// `effort` reaches the template only while it is thinking and only
+    /// where the template has named levels beside `enable_thinking`; which
+    /// names it knows is the template's to say, and one it does not know
+    /// fails the render with the template's own message. A template whose
+    /// effort is a number that is also its switch (Inkling's) keeps its
+    /// default, and one with no levels ignores the request's.
+    pub(crate) fn render_at(
+        &self,
+        conversation: &Conversation,
+        thinking: bool,
+        effort: Option<&str>,
     ) -> Result<String, String> {
         // A system turn that is not one of the leading ones is dropped by
         // this family of templates — their message loop skips every
@@ -154,6 +200,9 @@ impl ChatTemplate {
                 // (K2's) takes a present `none` for a level and fails.
                 ..if self.effort_is_the_switch && !thinking {
                     context! { reasoning_effort => 0.0 }
+                } else if let Some(level) = effort.filter(|_| thinking && self.takes_effort_levels)
+                {
+                    context! { reasoning_effort => level }
                 } else {
                     context! {}
                 }
@@ -699,6 +748,64 @@ mod tests {
         .unwrap();
         assert_eq!(numeric.render(&conversation, true).unwrap(), "0.9");
         assert_eq!(numeric.render(&conversation, false).unwrap(), "0.0");
+    }
+
+    /// A request's effort reaches a template that has named levels beside
+    /// its switch, while it thinks; the level is the template's to know.
+    #[test]
+    fn a_requests_effort_reaches_a_template_with_named_levels() {
+        let mut conversation = Conversation::default();
+        conversation.turns.push(Turn::User("Hello".into()));
+        let levels = ChatTemplate::compile(
+            "{%- set effort = reasoning_effort | default('high') -%}\
+             {%- if effort not in ('xhigh', 'high', 'low') -%}\
+             {{- raise_exception('Unexpected reasoning effort ' ~ effort) -}}{%- endif -%}\
+             {%- if enable_thinking is false -%}off{%- else -%}{{ 'think ' + effort }}{%- endif -%}"
+                .to_owned(),
+        )
+        .unwrap();
+        let at = |thinking, effort| levels.render_at(&conversation, thinking, effort);
+        assert_eq!(at(true, Some("xhigh")).unwrap(), "think xhigh");
+        assert_eq!(at(true, None).unwrap(), "think high");
+        // Not thinking, the level is not said: this family of templates
+        // raises on a level beside `enable_thinking = false`.
+        assert_eq!(at(false, Some("xhigh")).unwrap(), "off");
+        let failure = at(true, Some("maximum")).unwrap_err();
+        assert!(
+            failure.contains("Unexpected reasoning effort maximum"),
+            "{failure}"
+        );
+        // Served, a level the template refuses is its default, and said so.
+        let served = |effort| levels.render_at_or_default(&conversation, true, effort);
+        assert_eq!(
+            served(Some("medium")).unwrap(),
+            ("think high".to_owned(), true)
+        );
+        assert_eq!(
+            served(Some("low")).unwrap(),
+            ("think low".to_owned(), false)
+        );
+        assert_eq!(served(None).unwrap(), ("think high".to_owned(), false));
+        // A numeric effort that is the switch keeps its default.
+        let numeric = ChatTemplate::compile(
+            "{{- reasoning_effort if reasoning_effort is defined else 0.9 -}}".to_owned(),
+        )
+        .unwrap();
+        assert_eq!(
+            numeric
+                .render_at(&conversation, true, Some("xhigh"))
+                .unwrap(),
+            "0.9"
+        );
+        // A template with no levels ignores one.
+        let plain = ChatTemplate::compile(
+            "{%- if enable_thinking -%}think{%- else -%}off{%- endif -%}".to_owned(),
+        )
+        .unwrap();
+        assert_eq!(
+            plain.render_at(&conversation, true, Some("xhigh")).unwrap(),
+            "think"
+        );
     }
 
     #[test]

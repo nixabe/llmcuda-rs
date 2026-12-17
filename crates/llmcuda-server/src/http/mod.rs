@@ -153,9 +153,31 @@ impl AppState {
         thinking: bool,
         dialect: error::Dialect,
     ) -> Result<String, error::ApiError> {
+        self.render_at(conversation, thinking, None, dialect)
+    }
+
+    /// [`Self::render`] at the reasoning effort a request named, where the
+    /// model's template has levels to name (`ChatTemplate::render_at`). A
+    /// level the template refuses is its default, with a warning.
+    fn render_at(
+        &self,
+        conversation: &chat::Conversation,
+        thinking: bool,
+        effort: Option<&str>,
+        dialect: error::Dialect,
+    ) -> Result<String, error::ApiError> {
         match &self.chat_template {
             Some(template) => template
-                .render(conversation, thinking)
+                .render_at_or_default(conversation, thinking, effort)
+                .map(|(prompt, refused)| {
+                    if refused {
+                        warn!(
+                            "reasoning_effort {effort:?} is not a level of this model's chat \
+                             template; rendered at the template's default"
+                        );
+                    }
+                    prompt
+                })
                 .map_err(|failure| error::ApiError::bad_request(dialect, failure)),
             None => Ok(conversation.render(thinking)),
         }

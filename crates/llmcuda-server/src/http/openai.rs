@@ -366,6 +366,9 @@ struct ChatTemplateKwargs {
     /// vLLM's spelling of the model template's own `enable_thinking`.
     #[serde(default)]
     enable_thinking: Option<bool>,
+    /// The template's own `reasoning_effort`, as vLLM passes it.
+    #[serde(default)]
+    reasoning_effort: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -392,8 +395,34 @@ struct ChatRequest {
     tool_choice: Option<Value>,
     #[serde(default)]
     chat_template_kwargs: Option<ChatTemplateKwargs>,
+    /// OpenAI's field. The levels are the model's template's; `none` and
+    /// `off` ask for no thinking, as they do of llama.cpp's server.
+    #[serde(default)]
+    reasoning_effort: Option<String>,
     #[serde(flatten)]
     sampling: SamplingFields,
+}
+
+/// Whether a chat request thinks, and at what effort.
+///
+/// `chat_template_kwargs.enable_thinking` decides whether, when it is
+/// there. Otherwise a named effort does: `none` or `off` is no thinking
+/// (llama.cpp's reading, `tools/server/server-common.cpp`), any other level
+/// is thinking, whatever the server's default. The effort is OpenAI's
+/// top-level field, or the template argument of the same name.
+fn reasoning(
+    kwargs: Option<&ChatTemplateKwargs>,
+    effort: Option<String>,
+    default: bool,
+) -> (bool, Option<String>) {
+    let effort = effort.or_else(|| kwargs.and_then(|kwargs| kwargs.reasoning_effort.clone()));
+    let off = matches!(effort.as_deref(), Some("none" | "off"));
+    let thinking = kwargs
+        .and_then(|kwargs| kwargs.enable_thinking)
+        .unwrap_or(if effort.is_some() { !off } else { default });
+    // `none` is not a level of any template here; with thinking asked for
+    // beside it, `off` is left for the template to refuse.
+    (thinking, effort.filter(|level| level != "none"))
 }
 
 /// Fold OpenAI chat messages into a conversation.
@@ -506,11 +535,11 @@ pub(crate) async fn chat_completions(
 ) -> Result<Response, ApiError> {
     let request: ChatRequest = parse_body(&body, DIALECT)?;
     reject_shape_changing(request.n, None)?;
-    let thinking = request
-        .chat_template_kwargs
-        .as_ref()
-        .and_then(|kwargs| kwargs.enable_thinking)
-        .unwrap_or(state.default_reasoning);
+    let (thinking, effort) = reasoning(
+        request.chat_template_kwargs.as_ref(),
+        request.reasoning_effort,
+        state.default_reasoning,
+    );
     let mut conversation = conversation(request.messages)?;
     if tools_offered(request.tool_choice.as_ref())? {
         let offered = OfferedTools::from_openai(request.tools.as_deref().unwrap_or_default())
@@ -525,7 +554,7 @@ pub(crate) async fn chat_completions(
     // parameter name the schema does not declare, and does.
     let constraint = super::tools::grammar(&conversation.tools, &state.grammar_vocab)
         .map(|grammar| Box::new(llmcuda_grammar::ToolConstraint::new(grammar)));
-    let prompt = state.render(&conversation, thinking, DIALECT)?;
+    let prompt = state.render_at(&conversation, thinking, effort.as_deref(), DIALECT)?;
     let encoding = state
         .tokenizer
         .encode(prompt, false)
@@ -665,6 +694,35 @@ pub(crate) async fn chat_completions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whether a chat request thinks and at what effort: the template
+    /// argument decides whether when it is there, a named effort otherwise,
+    /// and the server's default when the request names neither.
+    #[test]
+    fn a_named_effort_decides_thinking_unless_the_switch_is_given() {
+        let kwargs = |json: &str| serde_json::from_str::<ChatTemplateKwargs>(json).unwrap();
+        let level = |s: &str| Some(s.to_owned());
+        assert_eq!(reasoning(None, None, true), (true, None));
+        assert_eq!(reasoning(None, None, false), (false, None));
+        assert_eq!(
+            reasoning(None, level("xhigh"), false),
+            (true, level("xhigh"))
+        );
+        assert_eq!(reasoning(None, level("none"), true), (false, None));
+        assert_eq!(reasoning(None, level("off"), true), (false, level("off")));
+        let both = kwargs(r#"{"enable_thinking": false, "reasoning_effort": "low"}"#);
+        assert_eq!(reasoning(Some(&both), None, true), (false, level("low")));
+        // OpenAI's field is read before the template argument.
+        assert_eq!(
+            reasoning(Some(&both), level("xhigh"), true),
+            (false, level("xhigh"))
+        );
+        let level_only = kwargs(r#"{"reasoning_effort": "xhigh"}"#);
+        assert_eq!(
+            reasoning(Some(&level_only), None, false),
+            (true, level("xhigh"))
+        );
+    }
 
     fn message(role: &str, content: &str) -> ChatMessage {
         ChatMessage {

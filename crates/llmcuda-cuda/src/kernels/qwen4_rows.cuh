@@ -93,16 +93,42 @@
 
 extern "C" {
 
-// Block `b` of window `i`: the tile's listed blocks four at a time, then the
-// blocks from its first row's open one on.
+__device__ __forceinline__ uint4 q4r_ldg16(const void* p) {
+    uint4 v;
+    asm volatile("ld.global.nc.L2::128B.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+}
+
+// Block `b` of window `i`: the tile's listed blocks four at a time (each
+// entry carries `block_id` in its low 16 bits and its 16-bit row mask in its
+// high 16 bits), then the blocks from its first row's open one on.
 __device__ __forceinline__ int q4r_window_block(
     long long i, int b, const int* __restrict__ list, int listed, long long list_steps,
     int tail_block
 ) {
     if (i < list_steps) {
         long long at = Q4R_BLOCKS * i + b;
-        return at < (long long)listed ? list[1 + at] : Q4R_NO_BLOCK;
+        return at < (long long)listed ? (int)((unsigned)list[1 + at] & 0xffffu) : Q4R_NO_BLOCK;
     }
+    return tail_block + (int)(Q4R_BLOCKS * (i - list_steps)) + b;
+}
+
+__device__ __forceinline__ int q4r_window_block_mask(
+    long long i, int b, const int* __restrict__ list, int listed, long long list_steps,
+    int tail_block, unsigned& rmask
+) {
+    if (i < list_steps) {
+        long long at = Q4R_BLOCKS * i + b;
+        if (at < (long long)listed) {
+            unsigned e = (unsigned)list[1 + at];
+            rmask = e >> 16;
+            return (int)(e & 0xffffu);
+        }
+        rmask = 0u;
+        return Q4R_NO_BLOCK;
+    }
+    rmask = 0xffffu;
     return tail_block + (int)(Q4R_BLOCKS * (i - list_steps)) + b;
 }
 
@@ -202,50 +228,69 @@ __global__ void __launch_bounds__(32 * Q4R_ROWS, 1) q4_attn_rows(
     // Key `slot` of window `win` into stage `to`, by one warp: sixteen bytes
     // of the key a lane, and of the value, whose eight dimensions go a
     // binary16 each to their rows. The warp that stages slot zero also
-    // reads the window's blocks and each row's bits for them.
+    // records the window's four block ids and their packed 16-bit row masks
+    // directly from `list`, without touching `qmask`.
+#define Q4R_LOAD_KV(win, slot, kq_out, vq_out)                                 \
+    do {                                                                       \
+        int _sb = Q4R_BLOCK_OF((win), (slot) >> 2);                            \
+        long long _skey = ((long long)_sb << 2) + ((slot) & 3);                \
+        (kq_out) = make_uint4(0u, 0u, 0u, 0u);                                 \
+        (vq_out) = make_uint4(0u, 0u, 0u, 0u);                                 \
+        if (_sb != Q4R_NO_BLOCK && _skey < n_visible) {                        \
+            long long _at = _skey * krow + (long long)kvh * Q4R_DIM;           \
+            (kq_out) = q4r_ldg16((const uint4*)(k + _at) + lane);              \
+            (vq_out) = q4r_ldg16((const uint4*)(v + _at) + lane);              \
+        }                                                                      \
+    } while (0)
+#define Q4R_STORE_KV(win, slot, to, kq_in, vq_in)                              \
+    do {                                                                       \
+        long long _pw = (win);                                                 \
+        int _ps = (slot);                                                      \
+        unsigned* _pk = stage_sh + (to) * Q4R_STAGE_WORDS;                     \
+        unsigned* _pv = _pk + Q4R_KEYS * Q4R_KSTRIDE;                          \
+        unsigned* _pm = _pv + Q4R_VROWS * Q4R_VSTRIDE;                         \
+        *(uint4*)(_pk + _ps * Q4R_KSTRIDE + 4 * lane) = (kq_in);               \
+        unsigned short* _vh = (unsigned short*)(_pv                            \
+            + ((_ps >> 3) * 32 + ((_ps >> 1) & 3) * 8) * Q4R_VSTRIDE + lane)   \
+            + (_ps & 1);                                                       \
+        _vh[0 * 2 * Q4R_VSTRIDE] = (unsigned short)(vq_in).x;                  \
+        _vh[1 * 2 * Q4R_VSTRIDE] = (unsigned short)((vq_in).x >> 16);          \
+        _vh[2 * 2 * Q4R_VSTRIDE] = (unsigned short)(vq_in).y;                  \
+        _vh[3 * 2 * Q4R_VSTRIDE] = (unsigned short)((vq_in).y >> 16);          \
+        _vh[4 * 2 * Q4R_VSTRIDE] = (unsigned short)(vq_in).z;                  \
+        _vh[5 * 2 * Q4R_VSTRIDE] = (unsigned short)((vq_in).z >> 16);          \
+        _vh[6 * 2 * Q4R_VSTRIDE] = (unsigned short)(vq_in).w;                  \
+        _vh[7 * 2 * Q4R_VSTRIDE] = (unsigned short)((vq_in).w >> 16);          \
+        if (_ps == 0) {                                                        \
+            if (_pw < list_steps) {                                            \
+                if (lane < Q4R_BLOCKS) {                                       \
+                    unsigned _rmask = 0u;                                      \
+                    int _mb = q4r_window_block_mask(                           \
+                        _pw, lane, list, listed, list_steps, tail_block, _rmask); \
+                    ((int*)_pm)[Q4R_ROWS + lane] = _mb;                        \
+                    _pm[Q4R_ROWS + Q4R_BLOCKS + lane] = _rmask;                \
+                }                                                              \
+            } else {                                                           \
+                unsigned _mreg = 0u;                                           \
+                long long _mr = qi0 + lane;                                    \
+                const unsigned* _mrow = qmask + _mr * (long long)mask_words;   \
+                _Pragma("unroll")                                              \
+                for (int _b = 0; _b < Q4R_BLOCKS; ++_b) {                      \
+                    int _mb = Q4R_BLOCK_OF(_pw, _b);                           \
+                    if (lane < Q4R_ROWS && _mr < (long long)n_query            \
+                        && _mb != Q4R_NO_BLOCK && (_mb >> 5) < mask_words)     \
+                        _mreg |= ((_mrow[_mb >> 5] >> (_mb & 31)) & 1u) << _b; \
+                }                                                              \
+                if (lane < Q4R_ROWS) _pm[lane] = _mreg;                        \
+                if (lane < Q4R_BLOCKS) ((int*)_pm)[Q4R_ROWS + lane] = Q4R_BLOCK_OF(_pw, lane); \
+            }                                                                  \
+        }                                                                      \
+    } while (0)
 #define Q4R_STAGE(win, slot, to)                                               \
     do {                                                                       \
-        long long pw = (win);                                                  \
-        int ps = (slot);                                                       \
-        unsigned* pk = stage_sh + (to) * Q4R_STAGE_WORDS;                      \
-        unsigned* pv = pk + Q4R_KEYS * Q4R_KSTRIDE;                            \
-        unsigned* pm = pv + Q4R_VROWS * Q4R_VSTRIDE;                           \
-        int sb = Q4R_BLOCK_OF(pw, ps >> 2);                                    \
-        long long skey = ((long long)sb << 2) + (ps & 3);                      \
-        uint4 kq = make_uint4(0u, 0u, 0u, 0u), vq = make_uint4(0u, 0u, 0u, 0u); \
-        if (sb != Q4R_NO_BLOCK && skey < n_visible) {                          \
-            long long at = skey * krow + (long long)kvh * Q4R_DIM;             \
-            kq = ((const uint4*)(k + at))[lane];                               \
-            vq = ((const uint4*)(v + at))[lane];                               \
-        }                                                                      \
-        *(uint4*)(pk + ps * Q4R_KSTRIDE + 4 * lane) = kq;                      \
-        unsigned short* vh = (unsigned short*)(pv                              \
-            + ((ps >> 3) * 32 + ((ps >> 1) & 3) * 8) * Q4R_VSTRIDE + lane)     \
-            + (ps & 1);                                                        \
-        vh[0 * 2 * Q4R_VSTRIDE] = (unsigned short)vq.x;                        \
-        vh[1 * 2 * Q4R_VSTRIDE] = (unsigned short)(vq.x >> 16);                \
-        vh[2 * 2 * Q4R_VSTRIDE] = (unsigned short)vq.y;                        \
-        vh[3 * 2 * Q4R_VSTRIDE] = (unsigned short)(vq.y >> 16);                \
-        vh[4 * 2 * Q4R_VSTRIDE] = (unsigned short)vq.z;                        \
-        vh[5 * 2 * Q4R_VSTRIDE] = (unsigned short)(vq.z >> 16);                \
-        vh[6 * 2 * Q4R_VSTRIDE] = (unsigned short)vq.w;                        \
-        vh[7 * 2 * Q4R_VSTRIDE] = (unsigned short)(vq.w >> 16);                \
-        if (ps == 0) {                                                         \
-            unsigned mreg = 0u;                                                \
-            long long mr = qi0 + lane;                                         \
-            const unsigned* mrow = qmask + mr * (long long)mask_words;         \
-            _Pragma("unroll")                                                  \
-            for (int b = 0; b < Q4R_BLOCKS; ++b) {                             \
-                int mb = Q4R_BLOCK_OF(pw, b);                                  \
-                if (lane < Q4R_ROWS && mr < (long long)n_query                 \
-                    && mb != Q4R_NO_BLOCK && (mb >> 5) < mask_words)           \
-                    mreg |= ((mrow[mb >> 5] >> (mb & 31)) & 1u) << b;          \
-            }                                                                  \
-            unsigned any = __ballot_sync(0xffffffff, mreg != 0u);              \
-            if (lane < Q4R_ROWS) pm[lane] = mreg;                              \
-            if (lane < Q4R_BLOCKS) ((int*)pm)[Q4R_ROWS + lane] = Q4R_BLOCK_OF(pw, lane); \
-            if (lane == 0) pm[Q4R_ROWS + Q4R_BLOCKS] = any;                    \
-        }                                                                      \
+        uint4 _kq, _vq;                                                        \
+        Q4R_LOAD_KV((win), (slot), _kq, _vq);                                  \
+        Q4R_STORE_KV((win), (slot), (to), _kq, _vq);                           \
     } while (0)
 
     Q4R_STAGE(0LL, warp, 0);
@@ -257,28 +302,46 @@ __global__ void __launch_bounds__(32 * Q4R_ROWS, 1) q4_attn_rows(
         const unsigned* v_sh = k_sh + Q4R_KEYS * Q4R_KSTRIDE;
         const unsigned* m_sh = v_sh + Q4R_VROWS * Q4R_VSTRIDE;
         const int* w_sh = (const int*)(m_sh + Q4R_ROWS);
+        unsigned rm0 = m_sh[Q4R_ROWS + Q4R_BLOCKS + 0];
+        unsigned rm1 = m_sh[Q4R_ROWS + Q4R_BLOCKS + 1];
+        unsigned rm2 = m_sh[Q4R_ROWS + Q4R_BLOCKS + 2];
+        unsigned rm3 = m_sh[Q4R_ROWS + Q4R_BLOCKS + 3];
         // The rows that read this window: from the first open block on,
         // every row is asked.
-        unsigned reading = (w < list_steps ? m_sh[Q4R_ROWS + Q4R_BLOCKS] : 0xffffu) & rows_mask;
+        unsigned reading = (w < list_steps ? (rm0 | rm1 | rm2 | rm3) : 0xffffu) & rows_mask;
         unsigned idle = ~reading & 0xffffu;
         bool reads = (reading >> warp) & 1u;
         bool more = w + 1 < windows;
         // The next window's keys are dealt between the warps that skip
-        // this one, at most `Q4R_SHARE` each — a warp waits for each key it
-        // loads before the next, and sixteen in a row are longer than the
-        // sums beside them. What that leaves, the working warps take one
-        // each after their sums.
+        // this one, at most `Q4R_SHARE` each, issuing two slots' global
+        // loads in flight at a time so DRAM latencies overlap.
         int skipping = __popc(idle);
         int dealt = Q4R_SHARE * skipping < Q4R_KEYS ? Q4R_SHARE * skipping : Q4R_KEYS;
         if (more && !reads) {
-            for (int slot = __popc(idle & ((1u << warp) - 1u)); slot < dealt; slot += skipping)
+            int slot = __popc(idle & ((1u << warp) - 1u));
+            while (slot + skipping < dealt) {
+                int s1 = slot + skipping;
+                uint4 kq0, vq0, kq1, vq1;
+                Q4R_LOAD_KV(w + 1, slot, kq0, vq0);
+                Q4R_LOAD_KV(w + 1, s1, kq1, vq1);
+                Q4R_STORE_KV(w + 1, slot, cur ^ 1, kq0, vq0);
+                Q4R_STORE_KV(w + 1, s1, cur ^ 1, kq1, vq1);
+                slot += 2 * skipping;
+            }
+            if (slot < dealt) {
                 Q4R_STAGE(w + 1, slot, cur ^ 1);
+            }
         }
         if (reads) {
             // A row that reads none of the window's blocks leaves its sums
             // as they are: its probabilities would be zero and its rescale
             // one.
-            unsigned mw = m_sh[warp];
+            unsigned mw = w < list_steps
+                ? (((rm0 >> warp) & 1u)
+                   | (((rm1 >> warp) & 1u) << 1)
+                   | (((rm2 >> warp) & 1u) << 2)
+                   | (((rm3 >> warp) & 1u) << 3))
+                : m_sh[warp];
             float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
             #pragma unroll
             for (int s = 0; s < Q4R_QSTEPS; ++s) {

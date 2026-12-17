@@ -212,7 +212,18 @@ extern "C" __global__ void q4_block_list_rows(
         for (unsigned j = c * part; j < a; ++j) rank += keys[j] == key ? 1u : 0u;
         unsigned x = cnt[c * 128u + (key >> 1)];
         unsigned base = (key & 1u) ? x >> 16 : x & 0xffffu;
-        out[1 + offs[key] + base + rank] = (int)ids[a];
+        unsigned id = (unsigned)ids[a];
+        unsigned from = key >> 4;
+        unsigned to = key & 15u;
+        unsigned rmask = (1u << from) | (1u << to);
+        if (to > from + 1u) {
+            unsigned w = id >> 5;
+            unsigned bit = id & 31u;
+            for (unsigned r = from + 1u; r < to; ++r) {
+                if ((m0[(long long)r * words + w] >> bit) & 1u) rmask |= 1u << r;
+            }
+        }
+        out[1 + offs[key] + base + rank] = (int)(id | (rmask << 16));
     }
 }
 "#;

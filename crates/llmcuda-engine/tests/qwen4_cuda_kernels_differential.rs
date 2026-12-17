@@ -344,21 +344,25 @@ fn a_tiles_list_for_a_warp_a_row_is_ordered_by_the_rows_that_read_each_block() {
         for t in 0..tiles {
             let tile = &chosen[t * 16..rows.min(t * 16 + 16)];
             let tail = (first + t * 16 + 1) / ix.block;
-            let mut want: Vec<(usize, usize, usize)> = Vec::new();
+            let mut want: Vec<(usize, usize, usize, u32)> = Vec::new();
             for b in 0..tail {
                 let readers: Vec<usize> = (0..tile.len())
                     .filter(|&r| tile[r].binary_search(&b).is_ok())
                     .collect();
                 if let (Some(&from), Some(&to)) = (readers.first(), readers.last()) {
-                    want.push((from, to, b));
+                    let rmask: u32 = readers.iter().fold(0u32, |m, &r| m | (1u32 << r));
+                    want.push((from, to, b, rmask));
                 }
             }
             want.sort_unstable();
             let list = &mask[(rows + tiles) * words + t * stride..][..stride];
             assert_eq!(list[0] as usize, want.len(), "tile {t} at {first}: count");
-            let got: Vec<usize> = list[1..=want.len()].iter().map(|&b| b as usize).collect();
-            let want: Vec<usize> = want.into_iter().map(|(_, _, b)| b).collect();
-            assert_eq!(got, want, "tile {t} at {first}: order");
+            let got: Vec<(usize, u32)> = list[1..=want.len()]
+                .iter()
+                .map(|&e| ((e & 0xffff) as usize, e >> 16))
+                .collect();
+            let want: Vec<(usize, u32)> = want.into_iter().map(|(_, _, b, m)| (b, m)).collect();
+            assert_eq!(got, want, "tile {t} at {first}: order and row mask");
         }
         println!("{rows} rows at {first}: {tiles} lists in the order of their rows");
     }

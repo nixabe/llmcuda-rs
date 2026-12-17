@@ -38,6 +38,18 @@ __device__ __forceinline__ void hg_dequant4(unsigned q, unsigned s2, unsigned& l
     asm("mul.rn.f16x2 %0, %0, %1;" : "+r"(hi) : "r"(s2));
 }
 
+// Four unsigned 6-bit codes in 0..63 to two fp16 pairs: `(u - 32) * s2`.
+// Splicing each byte under 0x64 gives 1024 + u exactly; subtracting 1056
+// (0x6420) leaves u - 32 in fp16; the multiply is the one rounding.
+__device__ __forceinline__ void hg_dequant4_u6(unsigned u, unsigned s2, unsigned& lo, unsigned& hi) {
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(lo) : "r"(u), "r"(0x64646464u), "r"(0x5150u));
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(hi) : "r"(u), "r"(0x64646464u), "r"(0x5352u));
+    asm("sub.rn.f16x2 %0, %0, %1;" : "+r"(lo) : "r"(0x64206420u));
+    asm("sub.rn.f16x2 %0, %0, %1;" : "+r"(hi) : "r"(0x64206420u));
+    asm("mul.rn.f16x2 %0, %0, %1;" : "+r"(lo) : "r"(s2));
+    asm("mul.rn.f16x2 %0, %0, %1;" : "+r"(hi) : "r"(s2));
+}
+
 // Four unsigned codes in 0..31 to two fp16 pairs: `code * d2 + m2`, where
 // `d2` holds fp16(d * sc) and `m2` holds fp16(-(dmin * mn)). Splicing an
 // unsigned byte under 0x64 gives 1024 + code exactly; subtracting 1024
@@ -150,6 +162,11 @@ __device__ __forceinline__ uint2 hg_ldg8(const void* p) {
 __device__ __forceinline__ unsigned hg_ldg2(const unsigned short* p) {
     unsigned short v;
     asm volatile("ld.global.nc.L2::128B.u16 %0, [%1];" : "=h"(v) : "l"(p));
+    return v;
+}
+__device__ __forceinline__ unsigned hg_ldg1(const unsigned char* p) {
+    unsigned short v;
+    asm volatile("ld.global.nc.L2::128B.u8 %0, [%1];" : "=h"(v) : "l"(p));
     return v;
 }
 // 16 bytes from any 2-byte-aligned address inside a Q6_K superblock's ql

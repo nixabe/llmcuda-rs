@@ -181,24 +181,28 @@ __device__ __forceinline__ void hg_gemm(
                 } else if (FMT == 5) {
                     // Q6_K: 210 bytes per 256 elements. Each 32-element stage
                     // is one (half, grp); `w_sub` 0/1 owns elements 0..15 /
-                    // 16..31. Cache `qh` in `rsv[i]` across all four groups of
-                    // a half and `d` in the low 16 bits of `rs[i]` across all
-                    // eight stages of a superblock (`kb0` is a multiple of 8);
-                    // defer bit-packing and `d * sc` into `store()` so loads
-                    // overlap with the MMA loop.
+                    // 16..31. The outer loop walks each half's groups in order
+                    // 0, 2, 1, 3 so `grp` 2 reuses `rw[i]` (`ql_0`) from `grp`
+                    // 0 and `grp` 3 reuses `rw[i]` (`ql_1`) from `grp` 1,
+                    // halving `ql` loads without extra registers. Cache `qh`
+                    // in `rsv[i]` across all four groups of a half and `d` in
+                    // the low 16 bits of `rs[i]` across all eight stages of a
+                    // superblock (`kb0` is a multiple of 8).
                     const int kb = k0 >> 5;
                     const int sb = kb >> 3;
                     const int half = (kb >> 2) & 1;
                     const int grp = kb & 3;
                     const unsigned char* p = w + ((long long)n * (K >> 8) + sb) * 210;
-                    rw[i] = hg_ldg16_u2(p + half * 64 + (grp & 1) * 32 + w_sub * 16);
+                    if (grp < 2) {
+                        rw[i] = hg_ldg16_u2(p + half * 64 + grp * 32 + w_sub * 16);
+                    }
                     if (grp == 0) {
                         rsv[i] = hg_ldg16_u2(p + 128 + half * 32 + w_sub * 16);
                     }
                     const unsigned d_bits = (kb & 7) == 0
                         ? hg_ldg2((const unsigned short*)(p + 208))
                         : (rs[i] & 0xFFFFu);
-                    const unsigned sc_byte = (unsigned)p[192 + half * 8 + grp * 2 + w_sub];
+                    const unsigned sc_byte = hg_ldg1(p + 192 + half * 8 + grp * 2 + w_sub);
                     rs[i] = d_bits | (sc_byte << 16);
                 } else if (FMT == 6 || FMT == 7) {
                     // Q5_K (176 B) and Q4_K (144 B): both 16-byte aligned per
@@ -219,21 +223,23 @@ __device__ __forceinline__ void hg_gemm(
                         rsv[i] = hg_ldg16(p + 16 + w_sub * 16);
                     }
                     const uint4 hdr = hg_ldg16(p);
-                    int sc, mn;
+                    unsigned sc, mn;
                     if (js < 4) {
                         const int sh8 = js * 8;
-                        sc = (int)((hdr.y >> sh8) & 63u);
-                        mn = (int)((hdr.z >> sh8) & 63u);
+                        sc = (hdr.y >> sh8) & 63u;
+                        mn = (hdr.z >> sh8) & 63u;
                     } else {
                         const int sh8 = (js - 4) * 8;
                         const unsigned q8 = (hdr.w >> sh8) & 0xFFu;
                         const unsigned q0 = (hdr.y >> sh8) & 0xFFu;
                         const unsigned q4 = (hdr.z >> sh8) & 0xFFu;
-                        sc = (int)((q8 & 0x0Fu) | ((q0 >> 6) << 4));
-                        mn = (int)((q8 >> 4) | ((q4 >> 6) << 4));
+                        sc = (q8 & 0x0Fu) | ((q0 >> 6) << 4);
+                        mn = (q8 >> 4) | ((q4 >> 6) << 4);
                     }
-                    const float d1 = hg_half_to_float((unsigned short)(hdr.x & 0xFFFFu)) * (float)sc;
-                    const float m1 = -hg_half_to_float((unsigned short)(hdr.x >> 16)) * (float)mn;
+                    const float sc_f = __uint_as_float(0x4B000000u | sc) - 8388608.0f;
+                    const float mn_f = __uint_as_float(0x4B000000u | mn) - 8388608.0f;
+                    const float d1 = hg_half_to_float((unsigned short)(hdr.x & 0xFFFFu)) * sc_f;
+                    const float m1 = -hg_half_to_float((unsigned short)(hdr.x >> 16)) * mn_f;
                     unsigned short sh_d, sh_m;
                     asm("cvt.rn.f16.f32 %0, %1;" : "=h"(sh_d) : "f"(d1));
                     asm("cvt.rn.f16.f32 %0, %1;" : "=h"(sh_m) : "f"(m1));
@@ -270,20 +276,19 @@ __device__ __forceinline__ void hg_gemm(
                 const int ls = (grp & 2) * 2;
                 const int hs = grp * 2;
                 auto pack6 = [&](unsigned v, unsigned h) -> unsigned {
-                    const unsigned u = ((v >> ls) & 0x0F0F0F0Fu)
-                                     | (((h >> hs) & 0x03030303u) << 4);
-                    return (u + 0x60606060u) ^ 0x80808080u;
+                    return ((v >> ls) & 0x0F0F0F0Fu) | (((h >> hs) & 0x03030303u) << 4);
                 };
-                const float step = hg_half_to_float((unsigned short)(rs[i] & 0xFFFFu))
-                                 * (float)(signed char)(rs[i] >> 16);
+                const float sc_f =
+                    __uint_as_float(0x4B000000u | (((rs[i] >> 16) & 0xFFu) ^ 0x80u)) - 8388736.0f;
+                const float step = hg_half_to_float((unsigned short)(rs[i] & 0xFFFFu)) * sc_f;
                 unsigned short sh;
                 asm("cvt.rn.f16.f32 %0, %1;" : "=h"(sh) : "f"(step));
                 const unsigned s2 = (unsigned)sh | ((unsigned)sh << 16);
                 uint4 h0, h1;
-                hg_dequant4(pack6(rw[i].x, rsv[i].x), s2, h0.x, h0.y);
-                hg_dequant4(pack6(rw[i].y, rsv[i].y), s2, h0.z, h0.w);
-                hg_dequant4(pack6(rw[i].z, rsv[i].z), s2, h1.x, h1.y);
-                hg_dequant4(pack6(rw[i].w, rsv[i].w), s2, h1.z, h1.w);
+                hg_dequant4_u6(pack6(rw[i].x, rsv[i].x), s2, h0.x, h0.y);
+                hg_dequant4_u6(pack6(rw[i].y, rsv[i].y), s2, h0.z, h0.w);
+                hg_dequant4_u6(pack6(rw[i].z, rsv[i].z), s2, h1.x, h1.y);
+                hg_dequant4_u6(pack6(rw[i].w, rsv[i].w), s2, h1.z, h1.w);
                 *(uint4*)(&Ws[s][hg_sw(r, w_sub * 2)]) = h0;
                 *(uint4*)(&Ws[s][hg_sw(r, w_sub * 2 + 1)]) = h1;
             } else if (FMT == 6 || FMT == 7) {
@@ -345,14 +350,23 @@ __device__ __forceinline__ void hg_gemm(
         b_off[kh] = (unsigned)(((kh * 2 + (lj & 1)) ^ sw) << 4);
     }
 
-    load(kb0 * HG_BK);
-    store(0, kb0);
+    auto kb_of = [&](int kt) -> int {
+        if (FMT == 5) {
+            return (kt & ~3) | ((kt & 1) << 1) | ((kt >> 1) & 1);
+        }
+        return kt;
+    };
+
+    const int kb_first = kb_of(kb0);
+    load(kb_first * HG_BK);
+    store(0, kb_first);
     __syncthreads();
 
     for (int kt = kb0; kt < kb1; ++kt) {
         const int s = (kt - kb0) & 1;
         const bool next = kt + 1 < kb1;
-        if (next) load((kt + 1) * HG_BK);
+        const int kb_next = next ? kb_of(kt + 1) : 0;
+        if (next) load(kb_next * HG_BK);
 
         const unsigned a_base = hg_smem_addr(&As[s][0]) + a_lane;
         const unsigned b_base = hg_smem_addr(&Ws[s][0]) + b_lane;
@@ -373,7 +387,7 @@ __device__ __forceinline__ void hg_gemm(
                     hg_mma(acc[mt][nt], a[mt][2], a[mt][3], b[nt >> 1][(nt & 1) * 2 + 1]);
                 }
         }
-        if (next) store(s ^ 1, kt + 1);
+        if (next) store(s ^ 1, kb_next);
         __syncthreads();
     }
 

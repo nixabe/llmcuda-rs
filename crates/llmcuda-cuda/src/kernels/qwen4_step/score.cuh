@@ -108,29 +108,38 @@ __global__ void q4s_index_keys_half(
 // keys an instruction's worth, the operands rounded to binary16 and the
 // sums the tensor cores'.
 //
-// A warp owns sixteen rows — every head's queries in its registers for the
-// whole walk — and every `4 * gridDim.y`th key octet from its own. It reads
-// the keys where `q4s_index_keys_half` left them and shares nothing with
-// the block's other warps, so there is no barrier in it.
+// Each of the block's four warps owns sixteen distinct query rows (64 rows a
+// block), holding its queries in registers for the whole walk, while all four
+// warps share each 32-key tile staged into shared memory via coalesced 16-byte
+// loads — cutting `half` DRAM traffic 4x (and sector traffic 8x) at deep
+// context with the exact same fp16 MMA arithmetic.
 //
-// grid: (ceil(rows / 16), key slices). block: four warps.
+// grid: (ceil(rows / 64), key slices). block: four warps.
+// shared: 32 * (d / 2 + 4) words.
 __global__ void q4s_index_score_mma(
     const float* __restrict__ queries, const unsigned* __restrict__ half,
     float* __restrict__ scores, const int* __restrict__ first_position,
     int heads, int d, int block, int keep, int stride, int rows
 ) {
-    int lane = threadIdx.x & 31;
-    int warp = threadIdx.x >> 5;
+    int tid = threadIdx.x;
+    int lane = tid & 31;
+    int warp = tid >> 5;
     int g = lane >> 2;
     int tg = lane & 3;
-    int r0 = blockIdx.x * 16;
-    int nr = rows - r0 < 16 ? rows - r0 : 16;
+    int r_blk = blockIdx.x * 64;
+    int nr_blk = rows - r_blk < 64 ? rows - r_blk : 64;
     int p0 = *first_position;
-    // The most blocks any row of the sixteen sees: its last row's.
-    int visible = (p0 + r0 + nr) / block;
+    // The most blocks any row of the 64 sees: its last row's.
+    int visible = (p0 + r_blk + nr_blk) / block;
     if (visible <= keep) return;
+    int r0 = r_blk + warp * 16;
+    int nr = rows - r0 < 16 ? (rows - r0 > 0 ? rows - r0 : 0) : 16;
     int steps = d >> 3;
     int words = d >> 1;
+    int k_stride = words + 4;
+    int vecs = words >> 2;
+    int total_vecs = 32 * vecs;
+    unsigned* k_sh = (unsigned*)q4s_shared;
 
     unsigned qa0[Q4S_SCORE_HEADS][Q4S_MMA_STEPS], qa1[Q4S_SCORE_HEADS][Q4S_MMA_STEPS];
     #pragma unroll
@@ -155,33 +164,61 @@ __global__ void q4s_index_score_mma(
     if (visible8 <= keep) visible8 = 0;
     float* out0 = scores + (long long)row0 * stride;
     float* out8 = scores + (long long)row8 * stride;
+    bool aligned_out = (stride & 1) == 0;
 
-    int stride_keys = 8 * 4 * gridDim.y;
-    for (int j0 = 8 * (4 * blockIdx.y + warp); j0 < visible; j0 += stride_keys) {
-        unsigned b[Q4S_MMA_STEPS];
-        const unsigned* kp = j0 + g < visible ? half + (long long)(j0 + g) * words : 0;
+    int stride_tiles = 32 * gridDim.y;
+    for (int j_tile = 32 * blockIdx.y; j_tile < visible; j_tile += stride_tiles) {
+        // Coalesced 16-byte staging of up to 32 keys for all 4 warps.
+        for (int idx = tid; idx < total_vecs; idx += 128) {
+            int k_idx = idx / vecs;
+            int vc = idx - k_idx * vecs;
+            int gk = j_tile + k_idx;
+            uint4 v = make_uint4(0u, 0u, 0u, 0u);
+            if (gk < visible) {
+                v = q4s_ldg16(half + (long long)gk * words + vc * 4);
+            }
+            *(uint4*)(k_sh + k_idx * k_stride + vc * 4) = v;
+        }
+        __syncthreads();
+
         #pragma unroll
-        for (int s = 0; s < Q4S_MMA_STEPS; ++s) b[s] = (kp && s < steps) ? kp[4 * s + tg] : 0u;
-        float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
-        #pragma unroll
-        for (int h = 0; h < Q4S_SCORE_HEADS; ++h) {
-            if (h < heads) {
-                float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-                #pragma unroll
-                for (int s = 0; s < Q4S_MMA_STEPS; ++s) {
-                    if (s < steps) q4s_mma_m16n8k8(s0, s1, s2, s3, qa0[h][s], qa1[h][s], b[s]);
+        for (int oct = 0; oct < 4; ++oct) {
+            int j0 = j_tile + oct * 8;
+            if (j0 >= visible) break;
+            unsigned b[Q4S_MMA_STEPS];
+            const unsigned* kp = k_sh + (oct * 8 + g) * k_stride;
+            #pragma unroll
+            for (int s = 0; s < Q4S_MMA_STEPS; ++s) b[s] = s < steps ? kp[4 * s + tg] : 0u;
+            float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+            #pragma unroll
+            for (int h = 0; h < Q4S_SCORE_HEADS; ++h) {
+                if (h < heads) {
+                    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+                    #pragma unroll
+                    for (int s = 0; s < Q4S_MMA_STEPS; ++s) {
+                        if (s < steps) q4s_mma_m16n8k8(s0, s1, s2, s3, qa0[h][s], qa1[h][s], b[s]);
+                    }
+                    t0 += fmaxf(s0, 0.0f) * scale;
+                    t1 += fmaxf(s1, 0.0f) * scale;
+                    t2 += fmaxf(s2, 0.0f) * scale;
+                    t3 += fmaxf(s3, 0.0f) * scale;
                 }
-                t0 += fmaxf(s0, 0.0f) * scale;
-                t1 += fmaxf(s1, 0.0f) * scale;
-                t2 += fmaxf(s2, 0.0f) * scale;
-                t3 += fmaxf(s3, 0.0f) * scale;
+            }
+            int key = j0 + 2 * tg;
+            if (aligned_out && key + 1 < visible0) {
+                *(float2*)(out0 + key) = make_float2(t0, t1);
+            } else {
+                if (key < visible0) out0[key] = t0;
+                if (key + 1 < visible0) out0[key + 1] = t1;
+            }
+            if (aligned_out && key + 1 < visible8) {
+                *(float2*)(out8 + key) = make_float2(t2, t3);
+            } else {
+                if (key < visible8) out8[key] = t2;
+                if (key + 1 < visible8) out8[key + 1] = t3;
             }
         }
-        int key = j0 + 2 * tg;
-        if (key < visible0) out0[key] = t0;
-        if (key + 1 < visible0) out0[key + 1] = t1;
-        if (key < visible8) out8[key] = t2;
-        if (key + 1 < visible8) out8[key + 1] = t3;
+        __syncthreads();
     }
 }
 

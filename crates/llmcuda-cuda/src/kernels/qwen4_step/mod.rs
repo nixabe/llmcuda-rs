@@ -856,13 +856,13 @@ impl Qwen4SelectKernels {
             unsafe { builder.launch(cfg) }?;
 
             // Key slices: enough that the card is full, few enough that a
-            // warp's walk repays loading its sixteen rows' queries.
-            let octets = visible.div_ceil(8);
-            let slices = (octets / (4 * MMA_MIN_WALK)).clamp(1, MMA_MAX_SLICES);
+            // block's walk repays loading its 64 rows' queries.
+            let tiles = visible.div_ceil(32);
+            let slices = (tiles / MMA_MIN_WALK).clamp(1, MMA_MAX_SLICES);
             let cfg = LaunchDims {
-                grid_dim: (positions.div_ceil(16) as u32, slices as u32, 1),
+                grid_dim: (positions.div_ceil(64) as u32, slices as u32, 1),
                 block_dim: (128, 1, 1),
-                shared_mem_bytes: 0,
+                shared_mem_bytes: (32 * (ix.dim / 2 + 4) * size_of::<u32>()) as u32,
             };
             let mut builder = Cuda::launch(stream, &self.score_mma);
             builder

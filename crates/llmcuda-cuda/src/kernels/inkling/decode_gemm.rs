@@ -31,6 +31,9 @@ fn dg_format(w: &HalfWeight<'_>, rows: usize, k: usize) -> (usize, f32, f32, i64
             (rows * k / 64 * super::super::hgemm::Q2_0_BLOCK_BYTES) as i64,
             0,
         ),
+        HalfWeight::Q6K { .. } | HalfWeight::Q5K { .. } | HalfWeight::Q4K { .. } => {
+            (usize::MAX, 1.0, 1.0, 0, 0)
+        }
     }
 }
 
@@ -101,7 +104,10 @@ impl DecodeGemm {
             // No other entry point reads `ws`.
             HalfWeight::Bf16 { bytes, .. }
             | HalfWeight::Nvfp4 { bytes, .. }
-            | HalfWeight::Q2_0 { bytes, .. } => b.arg(bytes).arg(x),
+            | HalfWeight::Q2_0 { bytes, .. }
+            | HalfWeight::Q6K { bytes }
+            | HalfWeight::Q5K { bytes }
+            | HalfWeight::Q4K { bytes } => b.arg(bytes).arg(x),
         };
         b.arg(x).arg(&out);
         match ids {
@@ -169,6 +175,19 @@ impl DecodeGemm {
         let planes = 1 + usize::from(b1 < rows) + usize::from(b2 < rows);
         need("dg x", x.len(), (planes - 1) * plane_rows * k + tokens * k)?;
         need("dg out", out.len(), (tokens - 1) * ldo + rows)?;
+        match w {
+            HalfWeight::Q8_0 { .. } | HalfWeight::Q8Records { .. } | HalfWeight::Bf16 { .. } => {}
+            HalfWeight::Nvfp4 { .. }
+            | HalfWeight::Iq2S { .. }
+            | HalfWeight::Q2_0 { .. }
+            | HalfWeight::Q6K { .. }
+            | HalfWeight::Q5K { .. }
+            | HalfWeight::Q4K { .. } => {
+                return Err(InklingError::Shape(
+                    "no dense decode GEMM for this weight format",
+                ));
+            }
+        }
         let (format, alpha, wscale, _, _) = dg_format(&w, rows, k);
         let mut func = &self.dense[format];
         match w {
@@ -186,11 +205,12 @@ impl DecodeGemm {
                 need("dg q8 record scales", scales.len(), padded * k / 32)?;
             }
             HalfWeight::Bf16 { bytes, .. } => need("dg bf16 weights", bytes.len(), rows * k * 2)?,
-            HalfWeight::Nvfp4 { .. } | HalfWeight::Iq2S { .. } | HalfWeight::Q2_0 { .. } => {
-                return Err(InklingError::Shape(
-                    "no dense decode GEMM for a tile-major format",
-                ));
-            }
+            HalfWeight::Nvfp4 { .. }
+            | HalfWeight::Iq2S { .. }
+            | HalfWeight::Q2_0 { .. }
+            | HalfWeight::Q6K { .. }
+            | HalfWeight::Q5K { .. }
+            | HalfWeight::Q4K { .. } => unreachable!("rejected above"),
         }
         let ptr = Cuda::address(out, stream).raw();
         self.launch(
@@ -398,6 +418,9 @@ impl DecodeGemm {
                     stack * rows * k / 64 * super::super::hgemm::Q2_0_BLOCK_BYTES,
                 )
             }
+            HalfWeight::Q6K { .. } | HalfWeight::Q5K { .. } | HalfWeight::Q4K { .. } => Err(
+                InklingError::Shape("no expert decode GEMM for K-quant weights"),
+            ),
         }
     }
 }

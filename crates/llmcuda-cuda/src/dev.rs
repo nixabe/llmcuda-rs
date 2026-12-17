@@ -68,6 +68,10 @@ pub const GROUPED_GEMM_TAKES_SLOTS: bool = false;
 /// read split Q8_0 row-major.
 pub const Q8_RECORDS: bool = false;
 
+/// Whether the fp16 GEMMs here contract raw GGUF K-quants (`Q6_K`, `Q5_K`,
+/// `Q4_K`): they do, staging each 32-element slice to fp16 in shared memory.
+pub const K_QUANTS: bool = true;
+
 /// Token slots a tile of a grouped GEMM may hold on this backend
 /// (`kernels::hgemm::HgemmKernels::gemm_grouped_packed`): the block's 128
 /// and nothing else.

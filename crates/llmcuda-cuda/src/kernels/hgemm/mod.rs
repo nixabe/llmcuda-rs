@@ -56,6 +56,9 @@ pub const HGEMM_BK: usize = 32;
 /// Whether this backend contracts [`HalfWeight::Q8Records`]. Where it does,
 /// a dense Q8_0 matrix is better held that way ([`q8_records`]).
 pub const Q8_RECORDS: bool = crate::dev::Q8_RECORDS;
+/// Whether this backend contracts raw GGUF K-quants (`Q6_K`, `Q5_K`, `Q4_K`)
+/// through [`HgemmKernels::gemm`].
+pub const K_QUANTS: bool = crate::dev::K_QUANTS;
 /// Rows of a tile of [`HalfWeight::Q8Records`].
 pub const Q8_RECORD_ROWS: usize = 16;
 
@@ -188,6 +191,15 @@ pub enum HalfWeight<'a> {
         scale: f32,
         partner: usize,
     },
+    /// Raw GGUF Q6_K `[N][K]` (210 bytes per 256 elements, `K % 256 == 0`).
+    /// Dense launches only, on backends where [`K_QUANTS`] is true.
+    Q6K { bytes: &'a CudaSlice<u8> },
+    /// Raw GGUF Q5_K `[N][K]` (176 bytes per 256 elements, `K % 256 == 0`).
+    /// Dense launches only, on backends where [`K_QUANTS`] is true.
+    Q5K { bytes: &'a CudaSlice<u8> },
+    /// Raw GGUF Q4_K `[N][K]` (144 bytes per 256 elements, `K % 256 == 0`).
+    /// Dense launches only, on backends where [`K_QUANTS`] is true.
+    Q4K { bytes: &'a CudaSlice<u8> },
 }
 
 /// Split Q8_0 (`q` int8 `[rows][k]`, `scales` `[rows][k / 32]`) as
@@ -385,6 +397,8 @@ pub struct HgemmKernels {
     nv_128: CudaFunction,
     /// Q8_0 in records, `[wide]`, where the backend has the entries.
     q8_records: Option<[CudaFunction; 2]>,
+    /// Raw GGUF K-quants, `[Q6_K, Q5_K, Q4_K][wide]`, where [`K_QUANTS`] is true.
+    k_quants: Option<[[CudaFunction; 2]; 3]>,
     /// Grouped entries, `[format][wide]`: Q8_0, bf16, NVFP4, IQ2_S, Q2_0.
     grouped: [[CudaFunction; 2]; 5],
     to_half: CudaFunction,
@@ -419,6 +433,24 @@ impl HgemmKernels {
                 Some([
                     Cuda::kernel(&module, "hg_q8r_128")?,
                     Cuda::kernel(&module, "hg_q8r_256")?,
+                ])
+            } else {
+                None
+            },
+            k_quants: if K_QUANTS {
+                Some([
+                    [
+                        Cuda::kernel(&module, "hg_q6k_128")?,
+                        Cuda::kernel(&module, "hg_q6k_256")?,
+                    ],
+                    [
+                        Cuda::kernel(&module, "hg_q5k_128")?,
+                        Cuda::kernel(&module, "hg_q5k_256")?,
+                    ],
+                    [
+                        Cuda::kernel(&module, "hg_q4k_128")?,
+                        Cuda::kernel(&module, "hg_q4k_256")?,
+                    ],
                 ])
             } else {
                 None
@@ -730,6 +762,39 @@ impl HgemmKernels {
                     "IQ2_S and Q2_0 weights are contracted by the grouped and decode GEMMs only",
                 ));
             }
+            HalfWeight::Q6K { bytes } => {
+                if self.k_quants.is_none() {
+                    return Err(HgemmError::Unsupported(
+                        "K-quant hgemm is not contracted on this backend",
+                    ));
+                }
+                if !k.is_multiple_of(256) {
+                    return Err(HgemmError::RaggedContraction { k });
+                }
+                need("gemm q6_k weights", bytes.len(), n_rows * (k / 256) * 210)?;
+            }
+            HalfWeight::Q5K { bytes } => {
+                if self.k_quants.is_none() {
+                    return Err(HgemmError::Unsupported(
+                        "K-quant hgemm is not contracted on this backend",
+                    ));
+                }
+                if !k.is_multiple_of(256) {
+                    return Err(HgemmError::RaggedContraction { k });
+                }
+                need("gemm q5_k weights", bytes.len(), n_rows * (k / 256) * 176)?;
+            }
+            HalfWeight::Q4K { bytes } => {
+                if self.k_quants.is_none() {
+                    return Err(HgemmError::Unsupported(
+                        "K-quant hgemm is not contracted on this backend",
+                    ));
+                }
+                if !k.is_multiple_of(256) {
+                    return Err(HgemmError::RaggedContraction { k });
+                }
+                need("gemm q4_k weights", bytes.len(), n_rows * (k / 256) * 144)?;
+            }
         }
         if tokens == 0 || n_rows == 0 {
             return Ok(());
@@ -770,6 +835,18 @@ impl HgemmKernels {
             (HalfWeight::Bf16 { exponent, .. }, false) => (&self.bf16_128, exponent),
             (HalfWeight::Nvfp4 { .. }, true) => (&self.nv_256, 0),
             (HalfWeight::Nvfp4 { .. }, false) => (&self.nv_128, 0),
+            (HalfWeight::Q6K { .. }, wide) => match &self.k_quants {
+                Some(entries) => (&entries[0][usize::from(wide)], 0),
+                None => unreachable!("rejected above"),
+            },
+            (HalfWeight::Q5K { .. }, wide) => match &self.k_quants {
+                Some(entries) => (&entries[1][usize::from(wide)], 0),
+                None => unreachable!("rejected above"),
+            },
+            (HalfWeight::Q4K { .. }, wide) => match &self.k_quants {
+                Some(entries) => (&entries[2][usize::from(wide)], 0),
+                None => unreachable!("rejected above"),
+            },
             (HalfWeight::Iq2S { .. } | HalfWeight::Q2_0 { .. }, _) => {
                 unreachable!("rejected above")
             }
@@ -803,7 +880,10 @@ impl HgemmKernels {
                 HalfWeight::Bf16 { bytes, .. }
                 | HalfWeight::Nvfp4 { bytes, .. }
                 | HalfWeight::Iq2S { bytes, .. }
-                | HalfWeight::Q2_0 { bytes, .. } => b.arg(bytes).arg(x),
+                | HalfWeight::Q2_0 { bytes, .. }
+                | HalfWeight::Q6K { bytes }
+                | HalfWeight::Q5K { bytes }
+                | HalfWeight::Q4K { bytes } => b.arg(bytes).arg(x),
             };
             b.arg(x).arg(&mut *out);
             // Unsplit launches never touch `part`; any device pointer will do.
@@ -1023,6 +1103,11 @@ impl HgemmKernels {
                 need("grouped gemm q2_0 weights", bytes.len(), stack * per)?;
                 (4, 0, scale, per, partner)
             }
+            HalfWeight::Q6K { .. } | HalfWeight::Q5K { .. } | HalfWeight::Q4K { .. } => {
+                return Err(HgemmError::Unsupported(
+                    "K-quant weights have no grouped hgemm",
+                ));
+            }
         };
         if tiles == 0 || n_rows == 0 {
             return Ok(());
@@ -1048,7 +1133,10 @@ impl HgemmKernels {
             // No other entry point reads `ws`.
             HalfWeight::Bf16 { bytes, .. }
             | HalfWeight::Nvfp4 { bytes, .. }
-            | HalfWeight::Q2_0 { bytes, .. } => b.arg(bytes).arg(x),
+            | HalfWeight::Q2_0 { bytes, .. }
+            | HalfWeight::Q6K { bytes }
+            | HalfWeight::Q5K { bytes }
+            | HalfWeight::Q4K { bytes } => b.arg(bytes).arg(x),
         };
         b.arg(x).arg(&mut *out).arg(owners);
         match scales {

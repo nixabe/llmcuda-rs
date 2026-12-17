@@ -89,6 +89,10 @@ pub const GROUPED_GEMM_TAKES_SLOTS: bool = true;
 /// (`native/weights.h`).
 pub const Q8_RECORDS: bool = true;
 
+/// Whether the fp16 GEMMs here contract raw GGUF K-quants (`Q6_K`, `Q5_K`,
+/// `Q4_K`): not here (`gq` owns K-quant contractions on HIP).
+pub const K_QUANTS: bool = false;
+
 /// Token slots a tile of a grouped GEMM may hold on this backend
 /// (`kernels::hgemm::HgemmKernels::gemm_grouped_packed`): the CUDA block's
 /// 128, as eight waves, or 32 as four (`native/hgemm.h`).

@@ -5,7 +5,9 @@
 // any per-matrix scale left to `alpha`. FMT 3 is IQ2_S and FMT 4 Q2_0, both
 // tile-major (`iq2s_tile_major`, `q2_0_tile_major`): each becomes sixteen
 // int8 and one fp16 scale a thread and is staged as Q8_0 is. For IQ2_S `ws`
-// is the codebook, 1,024 entries of eight magnitude bytes. WN is the warp
+// is the codebook, 1,024 entries of eight magnitude bytes. FMT 5 is raw GGUF
+// Q6_K (210 B / 256), FMT 6 is raw GGUF Q5_K (176 B / 256), FMT 7 is raw GGUF
+// Q4_K (144 B / 256), each K a multiple of 256. WN is the warp
 // tile's weight rows (64 or 32); a block is 2 x 4 warps, 128 tokens by 4 * WN
 // rows. K must be a multiple of 32; M and N are masked.
 //
@@ -176,6 +178,66 @@ __device__ __forceinline__ void hg_gemm(
                         rw[i].w = hg_q2x4(v >> 24);
                         rs[i] = *(const unsigned short*)(tb + 256 + ((r & 7) * 2 + hb) * 2);
                     }
+                } else if (FMT == 5) {
+                    // Q6_K: 210 bytes per 256 elements. Each 32-element stage
+                    // is one (half, grp); `w_sub` 0/1 owns elements 0..15 /
+                    // 16..31. Cache `qh` in `rsv[i]` across all four groups of
+                    // a half and `d` in the low 16 bits of `rs[i]` across all
+                    // eight stages of a superblock (`kb0` is a multiple of 8);
+                    // defer bit-packing and `d * sc` into `store()` so loads
+                    // overlap with the MMA loop.
+                    const int kb = k0 >> 5;
+                    const int sb = kb >> 3;
+                    const int half = (kb >> 2) & 1;
+                    const int grp = kb & 3;
+                    const unsigned char* p = w + ((long long)n * (K >> 8) + sb) * 210;
+                    rw[i] = hg_ldg16_u2(p + half * 64 + (grp & 1) * 32 + w_sub * 16);
+                    if (grp == 0) {
+                        rsv[i] = hg_ldg16_u2(p + 128 + half * 32 + w_sub * 16);
+                    }
+                    const unsigned d_bits = (kb & 7) == 0
+                        ? hg_ldg2((const unsigned short*)(p + 208))
+                        : (rs[i] & 0xFFFFu);
+                    const unsigned sc_byte = (unsigned)p[192 + half * 8 + grp * 2 + w_sub];
+                    rs[i] = d_bits | (sc_byte << 16);
+                } else if (FMT == 6 || FMT == 7) {
+                    // Q5_K (176 B) and Q4_K (144 B): both 16-byte aligned per
+                    // 256-element superblock. Cache `qs` across the pair of
+                    // 32-element sub-blocks (`kb & 1`), cache `qh` in `rsv[i]`
+                    // across the whole superblock (`kb & 7`), and read the
+                    // 16-byte `(d, dmin, scales[12])` header in one load;
+                    // defer nibble/high-bit unpacking into `store()`.
+                    const int kb = k0 >> 5;
+                    const int sb = kb >> 3;
+                    const int js = kb & 7;
+                    const int g = js >> 1;
+                    const unsigned char* p = w + ((long long)n * (K >> 8) + sb) * (FMT == 6 ? 176 : 144);
+                    if ((js & 1) == 0) {
+                        rw[i] = hg_ldg16(p + (FMT == 6 ? 48 : 16) + g * 32 + w_sub * 16);
+                    }
+                    if (FMT == 6 && js == 0) {
+                        rsv[i] = hg_ldg16(p + 16 + w_sub * 16);
+                    }
+                    const uint4 hdr = hg_ldg16(p);
+                    int sc, mn;
+                    if (js < 4) {
+                        const int sh8 = js * 8;
+                        sc = (int)((hdr.y >> sh8) & 63u);
+                        mn = (int)((hdr.z >> sh8) & 63u);
+                    } else {
+                        const int sh8 = (js - 4) * 8;
+                        const unsigned q8 = (hdr.w >> sh8) & 0xFFu;
+                        const unsigned q0 = (hdr.y >> sh8) & 0xFFu;
+                        const unsigned q4 = (hdr.z >> sh8) & 0xFFu;
+                        sc = (int)((q8 & 0x0Fu) | ((q0 >> 6) << 4));
+                        mn = (int)((q8 >> 4) | ((q4 >> 6) << 4));
+                    }
+                    const float d1 = hg_half_to_float((unsigned short)(hdr.x & 0xFFFFu)) * (float)sc;
+                    const float m1 = -hg_half_to_float((unsigned short)(hdr.x >> 16)) * (float)mn;
+                    unsigned short sh_d, sh_m;
+                    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(sh_d) : "f"(d1));
+                    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(sh_m) : "f"(m1));
+                    rs[i] = (unsigned)sh_d | ((unsigned)sh_m << 16);
                 } else {
                     rw[i] = hg_ldg16(w + ((long long)n * K + k0 + w_sub * 8) * 2);
                 }
@@ -201,6 +263,44 @@ __device__ __forceinline__ void hg_gemm(
                 hg_dequant4(rw[i].y, s2, h0.z, h0.w);
                 hg_dequant4(rw[i].z, s2, h1.x, h1.y);
                 hg_dequant4(rw[i].w, s2, h1.z, h1.w);
+                *(uint4*)(&Ws[s][hg_sw(r, w_sub * 2)]) = h0;
+                *(uint4*)(&Ws[s][hg_sw(r, w_sub * 2 + 1)]) = h1;
+            } else if (FMT == 5) {
+                const int grp = kb & 3;
+                const int ls = (grp & 2) * 2;
+                const int hs = grp * 2;
+                auto pack6 = [&](unsigned v, unsigned h) -> unsigned {
+                    const unsigned u = ((v >> ls) & 0x0F0F0F0Fu)
+                                     | (((h >> hs) & 0x03030303u) << 4);
+                    return (u + 0x60606060u) ^ 0x80808080u;
+                };
+                const float step = hg_half_to_float((unsigned short)(rs[i] & 0xFFFFu))
+                                 * (float)(signed char)(rs[i] >> 16);
+                unsigned short sh;
+                asm("cvt.rn.f16.f32 %0, %1;" : "=h"(sh) : "f"(step));
+                const unsigned s2 = (unsigned)sh | ((unsigned)sh << 16);
+                uint4 h0, h1;
+                hg_dequant4(pack6(rw[i].x, rsv[i].x), s2, h0.x, h0.y);
+                hg_dequant4(pack6(rw[i].y, rsv[i].y), s2, h0.z, h0.w);
+                hg_dequant4(pack6(rw[i].z, rsv[i].z), s2, h1.x, h1.y);
+                hg_dequant4(pack6(rw[i].w, rsv[i].w), s2, h1.z, h1.w);
+                *(uint4*)(&Ws[s][hg_sw(r, w_sub * 2)]) = h0;
+                *(uint4*)(&Ws[s][hg_sw(r, w_sub * 2 + 1)]) = h1;
+            } else if (FMT == 6 || FMT == 7) {
+                const int js = kb & 7;
+                const int sh = (js & 1) * 4;
+                auto unpack_k = [&](unsigned qs, unsigned qh) -> unsigned {
+                    unsigned q = (qs >> sh) & 0x0F0F0F0Fu;
+                    if (FMT == 6) q |= ((qh >> js) & 0x01010101u) << 4;
+                    return q;
+                };
+                const unsigned sd = rs[i] & 0xFFFFu, sm = rs[i] >> 16;
+                const unsigned d2 = sd | (sd << 16), m2 = sm | (sm << 16);
+                uint4 h0, h1;
+                hg_dequant4_affine(unpack_k(rw[i].x, rsv[i].x), d2, m2, h0.x, h0.y);
+                hg_dequant4_affine(unpack_k(rw[i].y, rsv[i].y), d2, m2, h0.z, h0.w);
+                hg_dequant4_affine(unpack_k(rw[i].z, rsv[i].z), d2, m2, h1.x, h1.y);
+                hg_dequant4_affine(unpack_k(rw[i].w, rsv[i].w), d2, m2, h1.z, h1.w);
                 *(uint4*)(&Ws[s][hg_sw(r, w_sub * 2)]) = h0;
                 *(uint4*)(&Ws[s][hg_sw(r, w_sub * 2 + 1)]) = h1;
             } else if (FMT == 2) {
@@ -331,6 +431,12 @@ HG_ENTRY(hg_bf16_256, 1, 64, 1)
 HG_ENTRY(hg_bf16_128, 1, 32, 2)
 HG_ENTRY(hg_nv_256, 2, 64, 1)
 HG_ENTRY(hg_nv_128, 2, 32, 2)
+HG_ENTRY(hg_q6k_256, 5, 64, 1)
+HG_ENTRY(hg_q6k_128, 5, 32, 2)
+HG_ENTRY(hg_q5k_256, 6, 64, 1)
+HG_ENTRY(hg_q5k_128, 6, 32, 2)
+HG_ENTRY(hg_q4k_256, 7, 64, 1)
+HG_ENTRY(hg_q4k_128, 7, 32, 2)
 HG_ENTRY_G(hg_q8_g256, 0, 64, 1)
 HG_ENTRY_G(hg_q8_g128, 0, 32, 2)
 HG_ENTRY_G(hg_bf16_g256, 1, 64, 1)

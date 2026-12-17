@@ -1138,3 +1138,191 @@ fn the_bf16_exponent_keeps_the_max_under_fp16s_top_binade() {
     assert_eq!(bf16_half_exponent(&bytes), 16);
     assert_eq!(bf16_half_exponent(&[0, 0, 0, 0]), 0);
 }
+
+fn k_quant_weights(kind: u8, rows: usize, k: usize, seed: u64) -> (Vec<u8>, Vec<f32>) {
+    use llmcuda_kernels::quant::{QK_K, quantize_q4_k, quantize_q5_k, quantize_q6_k};
+    let mut rng = Xorshift64Star::new(seed);
+    let mut bytes = Vec::new();
+    let mut staged = Vec::with_capacity(rows * k);
+    for r in 0..rows {
+        for _ in 0..k / QK_K {
+            let scale = 0.02 + (r % 7) as f32 * 0.04;
+            let mut block = [0.0f32; QK_K];
+            for v in &mut block {
+                *v = rng.next_f32_range(-scale, scale);
+            }
+            match kind {
+                6 => {
+                    let b = quantize_q6_k(&block);
+                    let raw = b.to_bytes();
+                    bytes.extend_from_slice(&raw);
+                    let d = b.d.to_f32();
+                    for half in 0..2 {
+                        let ql = &raw[half * 64..];
+                        let qh = &raw[128 + half * 32..];
+                        let sc = &raw[192 + half * 8..];
+                        for grp in 0..4 {
+                            for l in 0..32 {
+                                let lo_byte = ql[(grp & 1) * 32 + l];
+                                let lo = if grp < 2 { lo_byte & 0xF } else { lo_byte >> 4 };
+                                let hi = (qh[l] >> (2 * grp)) & 3;
+                                let code = i32::from(lo | (hi << 4)) - 32;
+                                let s = sc[grp * 2 + (l >> 4)] as i8;
+                                let step = round_through_f16(d * f32::from(s));
+                                staged.push(round_through_f16((code as f32) * step));
+                            }
+                        }
+                    }
+                }
+                5 | 4 => {
+                    let raw: Vec<u8> = if kind == 5 {
+                        quantize_q5_k(&block).to_bytes().to_vec()
+                    } else {
+                        quantize_q4_k(&block).to_bytes().to_vec()
+                    };
+                    bytes.extend_from_slice(&raw);
+                    let d = half::f16::from_le_bytes([raw[0], raw[1]]).to_f32();
+                    let dmin = half::f16::from_le_bytes([raw[2], raw[3]]).to_f32();
+                    let scales = &raw[4..16];
+                    let qs = if kind == 5 { &raw[48..] } else { &raw[16..] };
+                    let qh = &raw[16..48];
+                    for g in 0..4 {
+                        for sub in 0..2 {
+                            let js = g * 2 + sub;
+                            let (sc, mn) = if js < 4 {
+                                (scales[js] & 63, scales[js + 4] & 63)
+                            } else {
+                                (
+                                    (scales[js + 4] & 0xF) | ((scales[js - 4] >> 6) << 4),
+                                    (scales[js + 4] >> 4) | ((scales[js] >> 6) << 4),
+                                )
+                            };
+                            let d1 = round_through_f16(d * f32::from(sc));
+                            let neg_m1 = round_through_f16(-(dmin * f32::from(mn)));
+                            for l in 0..32 {
+                                let b = qs[g * 32 + l];
+                                let mut code = if sub == 0 { b & 0xF } else { b >> 4 };
+                                if kind == 5 {
+                                    code |= ((qh[l] >> js) & 1) << 4;
+                                }
+                                // `fma.rn.f16`: single rounding of `code * d1 + neg_m1`.
+                                staged
+                                    .push(round_through_f16((f32::from(code)).mul_add(d1, neg_m1)));
+                            }
+                        }
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+    (bytes, staged)
+}
+
+#[test]
+fn k_quant_half_gemm_matches_its_rounding_contract() {
+    if !llmcuda_cuda::kernels::hgemm::K_QUANTS {
+        println!("SKIPPED: K_QUANTS is false on this backend");
+        return;
+    }
+    let Some(ctx) = device() else { return };
+    let stream = Cuda::default_stream(&ctx);
+    let hg = HgemmKernels::new(&ctx).expect("fp16 GEMM kernels compile");
+    // Odd and even superblock counts (256, 768, 1280, 2048) exercise both 0
+    // and 2 mod 4 addresses on 210-byte Q6_K superblocks.
+    let shapes = [
+        (1, 8, 256, 8, false),
+        (1, 1, 256, 2, true),
+        (37, 130, 768, 130, false),
+        (129, 257, 512, 260, true),
+        (300, 513, 2048, 514, false),
+    ];
+    let split_shapes = [
+        (37, 130, 1280, 130, false),
+        (129, 258, 1024, 260, true),
+        (300, 512, 2048, 512, false),
+    ];
+    let mut seed = 901u64;
+    for (kind, name) in [(6u8, "q6_k"), (5, "q5_k"), (4, "q4_k")] {
+        for wide in [false, true] {
+            for (splits, list) in [
+                (1usize, &shapes[..]),
+                (2, &split_shapes[..]),
+                (3, &split_shapes[..]),
+            ] {
+                let plan = HgemmPlan { wide, splits };
+                for &(tokens, rows, k, ldo, accumulate) in list {
+                    let mut rng = Xorshift64Star::new(seed ^ 0x5eed);
+                    let x = rng.vec_f32(tokens * k, -3.0, 3.0);
+                    let prior = rng.vec_f32(tokens * ldo, -1.0, 1.0);
+                    let xd = Cuda::upload(&stream, &x).unwrap();
+                    let mut xh = Cuda::alloc_zeros::<u16>(&stream, tokens * k).unwrap();
+                    hg.to_half(&stream, &xd, &mut xh, tokens * k).unwrap();
+                    let mut out = Cuda::upload(&stream, &prior).unwrap();
+                    let mut workspace =
+                        Cuda::alloc_zeros::<f32>(&stream, (splits * tokens * rows).max(1)).unwrap();
+                    let (bytes, deq) = k_quant_weights(kind, rows, k, seed);
+                    let dev = Cuda::upload(&stream, &bytes).unwrap();
+                    let w = match kind {
+                        6 => HalfWeight::Q6K { bytes: &dev },
+                        5 => HalfWeight::Q5K { bytes: &dev },
+                        4 => HalfWeight::Q4K { bytes: &dev },
+                        _ => unreachable!(),
+                    };
+                    hg.gemm_with_plan(
+                        &stream,
+                        w,
+                        &xh,
+                        &mut out,
+                        Some(&mut workspace),
+                        tokens,
+                        rows,
+                        k,
+                        ldo,
+                        accumulate,
+                        plan,
+                    )
+                    .unwrap();
+                    let got = Cuda::download(&stream, &out).unwrap();
+                    let mut magnitude = 0.0f64;
+                    let mut worst = 0.0f64;
+                    for t in 0..tokens {
+                        for c in rows..ldo {
+                            assert_eq!(got[t * ldo + c].to_bits(), prior[t * ldo + c].to_bits());
+                        }
+                        for r in 0..rows {
+                            let mut s = 0.0f64;
+                            let mut m = 0.0f64;
+                            for i in 0..k {
+                                let p = f64::from(round_through_f16(x[t * k + i]))
+                                    * f64::from(deq[r * k + i]);
+                                s += p;
+                                m += p.abs();
+                            }
+                            magnitude = magnitude.max(m);
+                            let base = if accumulate {
+                                f64::from(prior[t * ldo + r])
+                            } else {
+                                0.0
+                            };
+                            let want = (base + s) as f32;
+                            let g = got[t * ldo + r];
+                            assert!(g.is_finite());
+                            worst = worst.max((f64::from(g) - f64::from(want)).abs());
+                        }
+                    }
+                    let bound = 2.0 * (k as f64) * magnitude * 2f64.powi(-24) + 1e-6;
+                    println!(
+                        "{name} {plan:?} tokens {tokens:4} rows {rows:5} k {k:5} ldo {ldo:5} acc \
+                         {accumulate:5}: max_abs {worst:.3e} (bound {bound:.3e})"
+                    );
+                    assert!(
+                        worst <= bound,
+                        "{name} {plan:?}: max_abs {worst} exceeds {bound}"
+                    );
+                    seed += 1;
+                }
+            }
+        }
+    }
+}

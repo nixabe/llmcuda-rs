@@ -184,6 +184,13 @@ fn pack(fmt: ProjQuant, values: &[f32], rows: usize, k: usize) -> (Vec<u8>, Vec<
 }
 
 fn check(fmt: ProjQuant, label: &str) {
+    check_at(fmt, label, None);
+}
+
+/// [`check`] over the first `k` columns of the real `attn_qkv` instead of all
+/// of them, for a format whose kernel family depends on the contraction
+/// width.
+fn check_at(fmt: ProjQuant, label: &str, columns: Option<usize>) {
     let Some((ctx, file, config)) = setup() else {
         return;
     };
@@ -195,7 +202,9 @@ fn check(fmt: ProjQuant, label: &str) {
     let weights =
         GdnLayerWeights::upload(&stream, &file, &directory, LAYER).expect("weights upload");
 
-    let k = geometry.hidden;
+    let full = geometry.hidden;
+    let k = columns.unwrap_or(full);
+    assert!(k <= full);
     let rows = geometry.conv_dim();
 
     // The file's own `attn_qkv`, dequantized: real weights, real magnitudes.
@@ -203,7 +212,12 @@ fn check(fmt: ProjQuant, label: &str) {
         Cuda::download(&stream, weights.qkv.as_ref().expect("uploaded")).expect("qkv back");
     Cuda::synchronize(&stream).expect("sync");
     let dense = dequantize_row_q8_0(&q8_bytes).expect("a whole number of Q8_0 blocks");
-    assert_eq!(dense.len(), rows * k, "attn_qkv is [hidden, conv_dim]");
+    assert_eq!(dense.len(), rows * full, "attn_qkv is [hidden, conv_dim]");
+    let dense: Vec<f32> = dense
+        .chunks(full)
+        .flat_map(|row| &row[..k])
+        .copied()
+        .collect();
 
     let (packed, reference) = pack(fmt, &dense, rows, k);
     let d_packed = Cuda::upload(&stream, &packed).expect("packed up");
@@ -263,9 +277,17 @@ fn the_generic_projection_reads_q4_0() {
     check(ProjQuant::Q4_0, "q4_0");
 }
 
+/// At the real width, a multiple of 1,024, Q6_K takes the staged family.
 #[test]
 fn the_generic_projection_reads_q6_k() {
     check(ProjQuant::Q6K, "q6_K");
+}
+
+/// A width that is not a multiple of 1,024 cannot be staged four
+/// superblocks at a time, and takes the unstaged tiled family.
+#[test]
+fn the_unstaged_projection_reads_q6_k() {
+    check_at(ProjQuant::Q6K, "q6_K unstaged", Some(1_536));
 }
 
 #[test]

@@ -568,5 +568,122 @@ __global__ void q4s_mix_up_bf16_t1(
     q4s_mix_up_bf16_impl<1>(uw, lo, xn, mixed, hidden, streams, rank, inv, tokens);
 }
 
+// Fused combine + stream RMSNorm + fp16 staging for wide prefill passes:
+// updates `residual` in place, writes fp32 `out` (for `q4_mix_gate`) and
+// fp16 `out_half` (directly into `HalfStage`'s staged buffer, eliminating the
+// subsequent `hg_to_half` pass over `[tokens, streams * hidden]`).
+//
+// grid: (tokens * streams), block: 512 (or <= 1024). When `width % 4 == 0`
+// and `width <= blockDim.x * 4` (the shipped `hidden = 2048` with 512 threads),
+// each thread holds its four floats in registers across the reduction so
+// `residual` is read and written once.
+__global__ void q4s_combine_norm_f16(
+    float* __restrict__ residual,
+    const float* __restrict__ output,
+    const float* __restrict__ inject,
+    const float* __restrict__ weight,
+    float* __restrict__ out,
+    unsigned short* __restrict__ out_half,
+    int width,
+    int streams,
+    int inject_stride,
+    int inject_offset,
+    float eps
+) {
+    int row = blockIdx.x;
+    int t = row / streams;
+    int s = row % streams;
+    long long base = (long long)row * width;
+    long long from = (long long)t * width;
+    long long gain = (long long)s * width;
+    int tid = threadIdx.x;
+    int lane = tid & 31;
+    int warp = tid >> 5;
+    int warps = blockDim.x >> 5;
+
+    float w_raw = inject[(long long)t * inject_stride + inject_offset + s];
+    float w = 2.0f * (1.0f / (1.0f + expf(-w_raw)));
+
+    if ((width & 3) == 0 && width <= blockDim.x * 4) {
+        int j4 = tid * 4;
+        float4 r = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float sq = 0.0f;
+        if (j4 < width) {
+            r = *(const float4*)(residual + base + j4);
+            float4 o = *(const float4*)(output + from + j4);
+            r.x += o.x * w;
+            r.y += o.y * w;
+            r.z += o.z * w;
+            r.w += o.w * w;
+            *(float4*)(residual + base + j4) = r;
+            sq = r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            sq += __shfl_xor_sync(0xffffffff, sq, off);
+        if (lane == 0) q4s_shared[warp] = sq;
+        __syncthreads();
+        float total = 0.0f;
+        if (warp == 0) {
+            float v = lane < warps ? q4s_shared[lane] : 0.0f;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1)
+                v += __shfl_xor_sync(0xffffffff, v, off);
+            if (lane == 0) q4s_shared[0] = rsqrtf(v / (float)width + eps);
+        }
+        __syncthreads();
+        float inv = q4s_shared[0];
+        if (j4 < width) {
+            float4 g = *(const float4*)(weight + gain + j4);
+            float4 n = make_float4(
+                r.x * inv * g.x,
+                r.y * inv * g.y,
+                r.z * inv * g.z,
+                r.w * inv * g.w
+            );
+            *(float4*)(out + base + j4) = n;
+            unsigned short h0, h1, h2, h3;
+            asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h0) : "f"(n.x));
+            asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h1) : "f"(n.y));
+            asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h2) : "f"(n.z));
+            asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h3) : "f"(n.w));
+            uint2 hp = make_uint2(
+                (unsigned int)h0 | ((unsigned int)h1 << 16),
+                (unsigned int)h2 | ((unsigned int)h3 << 16)
+            );
+            *(uint2*)(out_half + base + j4) = hp;
+        }
+        return;
+    }
+
+    float sq = 0.0f;
+    for (int j = tid; j < width; j += blockDim.x) {
+        float r = residual[base + j] + output[from + j] * w;
+        residual[base + j] = r;
+        sq += r * r;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        sq += __shfl_xor_sync(0xffffffff, sq, off);
+    if (lane == 0) q4s_shared[warp] = sq;
+    __syncthreads();
+    if (warp == 0) {
+        float v = lane < warps ? q4s_shared[lane] : 0.0f;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            v += __shfl_xor_sync(0xffffffff, v, off);
+        if (lane == 0) q4s_shared[0] = rsqrtf(v / (float)width + eps);
+    }
+    __syncthreads();
+    float inv = q4s_shared[0];
+    for (int j = tid; j < width; j += blockDim.x) {
+        float n = residual[base + j] * inv * weight[gain + j];
+        out[base + j] = n;
+        unsigned short h;
+        asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(n));
+        out_half[base + j] = h;
+    }
+}
+
 }  // extern "C"
 

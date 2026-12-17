@@ -2006,3 +2006,115 @@ fn the_mtp_input_matches_the_reference() {
     let got = Cuda::download(&stream, &d_out).unwrap();
     report("mtp input", &got, &want, &THROUGH_ZERO);
 }
+
+/// `Qwen4SelectKernels::combine_norm_f16` updates the residual and writes both
+/// fp32 and fp16 normalized rows in one launch, matching `combine_norm` +
+/// `HgemmKernels::to_half` on both the vectorized (`hidden = 2048`) and scalar
+/// fallback (`hidden = 258`) paths.
+#[test]
+fn the_fused_combine_norm_f16_matches_combine_norm_and_to_half() {
+    use llmcuda_cuda::kernels::hgemm::HgemmKernels;
+    use llmcuda_cuda::kernels::qwen4_step::Qwen4SelectKernels;
+
+    let Some(ctx) = setup() else { return };
+    let stream = ctx.default_stream();
+    let kernels = Qwen4Kernels::new(&ctx).expect("kernels load");
+    let select = Qwen4SelectKernels::new(&ctx).expect("select kernels compile");
+    let hg = HgemmKernels::new(&ctx).expect("hgemm kernels compile");
+
+    let mut rng = Xorshift64Star::new(0xC0B1_1E16);
+    for (label, hidden) in [("vec2048", 2048usize), ("scalar258", 258usize)] {
+        let g = Streams {
+            hidden,
+            streams: 4,
+            rank: 0,
+        };
+        let positions = 7;
+        let wide = g.wide();
+        let residual = rng.vec_f32(positions * wide, -1.0, 1.0);
+        let output = rng.vec_f32(positions * hidden, -1.0, 1.0);
+        let inject = rng.vec_f32(positions * g.streams, -2.0, 2.0);
+        let weight = rng.vec_f32(wide, 0.5, 1.5);
+
+        let d_out_blk = Cuda::upload(&stream, &output).unwrap();
+        let d_inj = Cuda::upload(&stream, &inject).unwrap();
+        let d_w = Cuda::upload(&stream, &weight).unwrap();
+
+        let mut ref_res = Cuda::upload(&stream, &residual).unwrap();
+        let mut ref_norm = Cuda::alloc_zeros::<f32>(&stream, positions * wide).unwrap();
+        let mut ref_half = Cuda::alloc_zeros::<u16>(&stream, positions * wide).unwrap();
+        kernels
+            .combine_norm(
+                &stream,
+                g,
+                &mut ref_res,
+                &d_out_blk,
+                &d_inj,
+                &d_w,
+                &mut ref_norm,
+                positions,
+                EPS,
+            )
+            .unwrap();
+        hg.to_half(&stream, &ref_norm, &mut ref_half, positions * wide)
+            .unwrap();
+
+        let mut got_res = Cuda::upload(&stream, &residual).unwrap();
+        let mut got_norm = Cuda::alloc_zeros::<f32>(&stream, positions * wide).unwrap();
+        let mut got_half = Cuda::alloc_zeros::<u16>(&stream, positions * wide).unwrap();
+        select
+            .combine_norm_f16(
+                &stream,
+                g,
+                &mut got_res,
+                &d_out_blk,
+                &d_inj,
+                &d_w,
+                &mut got_norm,
+                &mut got_half,
+                positions,
+                EPS,
+            )
+            .unwrap();
+
+        let ref_res_h = Cuda::download(&stream, &ref_res).unwrap();
+        let got_res_h = Cuda::download(&stream, &got_res).unwrap();
+        report(
+            &format!("combine_norm_f16 {label} residual"),
+            &got_res_h,
+            &ref_res_h,
+            &THROUGH_ZERO,
+        );
+
+        let ref_norm_h = Cuda::download(&stream, &ref_norm).unwrap();
+        let got_norm_h = Cuda::download(&stream, &got_norm).unwrap();
+        report(
+            &format!("combine_norm_f16 {label} fp32"),
+            &got_norm_h,
+            &ref_norm_h,
+            &THROUGH_ZERO,
+        );
+
+        let got_half_h = Cuda::download(&stream, &got_half).unwrap();
+        let half_diff = got_half_h
+            .iter()
+            .zip(&got_norm_h)
+            .filter(|&(&h, &f)| h != half::f16::from_f32(f).to_bits())
+            .count();
+        assert_eq!(
+            half_diff, 0,
+            "{label}: fp16 output differs from f16::from_f32(fp32) in {half_diff} elems"
+        );
+        let ref_half_h = Cuda::download(&stream, &ref_half).unwrap();
+        let max_ulp = got_half_h
+            .iter()
+            .zip(&ref_half_h)
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_ulp <= 1,
+            "{label}: fp16 output differs from reference by {max_ulp} ULP"
+        );
+    }
+}

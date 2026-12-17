@@ -158,6 +158,7 @@ pub struct Qwen4SelectKernels {
     score_seqs: CudaFunction,
     pick_seqs: CudaFunction,
     read_seqs: CudaFunction,
+    combine_norm_f16: CudaFunction,
 }
 
 /// Sequences one launch of the batched step's kernels carries: their
@@ -221,6 +222,7 @@ impl Qwen4SelectKernels {
             read_seqs: Cuda::kernel(&module, "q4s_decode_rows_seqs")?,
             mrope: Cuda::kernel(&module, "q4s_mrope_rotate")?,
             mtp_input: Cuda::kernel(&module, "q4s_mtp_input")?,
+            combine_norm_f16: Cuda::kernel(&module, "q4s_combine_norm_f16")?,
         })
     }
 
@@ -232,6 +234,73 @@ impl Qwen4SelectKernels {
             && ix.heads * ix.dim * SCORE_ROWS <= 8192
             && ix.block > 0
             && ix.dim.is_multiple_of(4)
+    }
+
+    /// Fused [`super::qwen4::Qwen4Kernels::combine_norm`] that also writes the
+    /// normalized rows as fp16 into `out_half` (e.g. `HalfStage`'s staged
+    /// activation buffer), avoiding a separate `hg_to_half` pass over
+    /// `[positions, streams * hidden]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn combine_norm_f16(
+        &self,
+        stream: &Arc<CudaStream>,
+        g: Streams,
+        residual: &mut CudaSlice<f32>,
+        output: &CudaSlice<f32>,
+        inject: &CudaSlice<f32>,
+        weight: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        out_half: &mut CudaSlice<u16>,
+        positions: usize,
+        eps: f32,
+    ) -> Result<(), Qwen4Error> {
+        let rows = positions * g.streams;
+        let elems = positions * g.wide();
+        need("combine_norm_f16 residual", elems, residual.len())?;
+        need(
+            "combine_norm_f16 output",
+            positions * g.hidden,
+            output.len(),
+        )?;
+        need(
+            "combine_norm_f16 inject",
+            positions * g.bottleneck_row(),
+            inject.len(),
+        )?;
+        need("combine_norm_f16 weight", g.wide(), weight.len())?;
+        need("combine_norm_f16 out", elems, out.len())?;
+        need("combine_norm_f16 out_half", elems, out_half.len())?;
+        let block = if g.hidden.is_multiple_of(4) && g.hidden <= 4096 {
+            (g.hidden / 4).next_multiple_of(32).clamp(32, 1024)
+        } else {
+            g.hidden.next_multiple_of(32).clamp(32, 1024)
+        };
+        let cfg = LaunchDims {
+            grid_dim: (rows as u32, 1, 1),
+            block_dim: (block as u32, 1, 1),
+            shared_mem_bytes: (block.div_ceil(32) * size_of::<f32>()) as u32,
+        };
+        let width = g.hidden as i32;
+        let streams = g.streams as i32;
+        let stride = g.bottleneck_row() as i32;
+        let offset = g.rank as i32;
+        let mut builder = Cuda::launch(stream, &self.combine_norm_f16);
+        builder
+            .arg(residual)
+            .arg(output)
+            .arg(inject)
+            .arg(weight)
+            .arg(out)
+            .arg(out_half)
+            .arg(&width)
+            .arg(&streams)
+            .arg(&stride)
+            .arg(&offset)
+            .arg(&eps);
+        // SAFETY: every buffer covers `positions` rows of its geometry, as
+        // checked above; `out` and `out_half` do not alias `residual`.
+        unsafe { builder.launch(cfg) }?;
+        Ok(())
     }
 
     /// [`super::qwen4::Qwen4Kernels::index_pool`] at any width, with the

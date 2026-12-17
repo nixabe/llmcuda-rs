@@ -3331,6 +3331,72 @@ impl GdnBlock {
         Ok(())
     }
 
+    /// Length of the fp16 activation staging buffer, or 0 if half GEMM is off.
+    pub fn half_stage_buf_len(&self) -> usize {
+        self.half
+            .as_ref()
+            .map_or(0, crate::block::half::HalfStage::staged_len)
+    }
+
+    /// Mutable access to the fp16 activation staging buffer for fused producers.
+    pub fn half_stage_buf_mut(&mut self) -> Option<&mut CudaSlice<u16>> {
+        self.half
+            .as_mut()
+            .and_then(crate::block::half::HalfStage::staged_mut)
+    }
+
+    /// Disjoint borrow of `projected()` and the fp16 activation staging buffer.
+    pub fn projected_and_half_stage_buf_mut(
+        &mut self,
+    ) -> Option<(&CudaSlice<f32>, &mut CudaSlice<u16>)> {
+        let proj = self.scratch.as_ref().map(|s| &s.projected)?;
+        let half = self
+            .half
+            .as_mut()
+            .and_then(crate::block::half::HalfStage::staged_mut)?;
+        Some((proj, half))
+    }
+
+    /// Like [`Self::project_repacked`], assuming `half` is enabled and its
+    /// fp16 activation buffer was already populated for `tokens * k_dim`.
+    pub fn project_repacked_prestaged(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        k_dim: usize,
+        tokens: usize,
+        outs: &mut [RepackedProjection<'_>],
+    ) -> Result<(), GdnBlockError> {
+        for (wq, ws, out, n_rows) in outs.iter_mut() {
+            self.project_staged(stream, wq, ws, out, k_dim, *n_rows, tokens)?;
+        }
+        Ok(())
+    }
+
+    /// Like [`Self::project_half`], assuming `half`'s fp16 activation buffer
+    /// was already populated for `tokens * k_dim`.
+    pub fn project_half_prestaged(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        k_dim: usize,
+        tokens: usize,
+        outs: &mut [(
+            llmcuda_cuda::kernels::hgemm::HalfWeight<'_>,
+            &mut CudaSlice<f32>,
+            usize,
+        )],
+    ) -> Result<(), GdnBlockError> {
+        let half = self.half.as_mut().ok_or(GdnBlockError::ShapeMismatch {
+            what: "project_half_prestaged called without half GEMM enabled",
+            expected: 1,
+            got: 0,
+        })?;
+        for (weight, out, n_rows) in outs.iter_mut() {
+            half.project(stream, *weight, out, k_dim, *n_rows, tokens)
+                .map_err(GdnBlockError::Half)?;
+        }
+        Ok(())
+    }
+
     /// One projection of `x` (`[tokens][k_dim]`) over a repacked Q8_0
     /// matrix in fp32, whatever the row count: the split GEMV and its token
     /// tile, which [`Self::project_repacked`] takes below the tensor-core

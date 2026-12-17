@@ -99,6 +99,18 @@ impl HalfStage {
         self.kernels.to_half(stream, x, buf, elements)
     }
 
+    /// Length of the pre-allocated fp16 activation buffer, or 0 if not reserved.
+    pub fn staged_len(&self) -> usize {
+        self.x.as_ref().map_or(0, CudaSlice::len)
+    }
+
+    /// Mutable access to the pre-allocated fp16 activation buffer so an
+    /// upstream kernel (e.g. fused combine+norm) can write fp16 activations
+    /// directly and skip [`Self::stage`].
+    pub fn staged_mut(&mut self) -> Option<&mut CudaSlice<u16>> {
+        self.x.as_mut()
+    }
+
     /// `out[t][n] = sum_k staged[t][k] * w[n][k]` for `t < tokens`, `out`
     /// rows `n_rows` apart.
     #[allow(clippy::too_many_arguments)]

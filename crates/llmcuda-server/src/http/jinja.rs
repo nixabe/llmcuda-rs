@@ -111,11 +111,7 @@ impl ChatTemplate {
         }))
     }
 
-    /// Render a conversation, ending with the assistant's generation prompt.
-    ///
-    /// `thinking` is the template's own `enable_thinking`, which is what
-    /// decides whether the `<think>` block is left open for the model or
-    /// handed back already closed.
+    /// [`Self::render_at`] with no reasoning effort named.
     #[cfg(test)]
     pub(crate) fn render(
         &self,
@@ -146,7 +142,12 @@ impl ChatTemplate {
         }
     }
 
-    /// [`Self::render`] at a reasoning effort the request chose.
+    /// Render a conversation, ending with the assistant's generation prompt,
+    /// at a reasoning effort the request chose.
+    ///
+    /// `thinking` is the template's own `enable_thinking`, which is what
+    /// decides whether the `<think>` block is left open for the model or
+    /// handed back already closed.
     ///
     /// `effort` reaches the template only while it is thinking and only
     /// where the template has named levels beside `enable_thinking`; which

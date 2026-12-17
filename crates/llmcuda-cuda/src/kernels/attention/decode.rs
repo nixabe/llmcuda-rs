@@ -186,7 +186,7 @@ impl AttentionKernels {
 
     /// Merge the per-split partials of `sequences` one-row reads into `out`
     /// (`[sequences][q_heads][head_dim]`), a sequence a plane of the grid:
-    /// [`Self::decode`]'s merge for each, in one launch. `dec` holds
+    /// `decode`'s merge for each, in one launch. `dec` holds
     /// `[sequences][splits][q_heads]` partials.
     pub fn decode_combine_batch(
         &self,

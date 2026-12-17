@@ -40,6 +40,12 @@ const DEFAULT_ALIGNMENT: u32 = 32;
 
 const GGUF_VERSION: u32 = 3;
 
+/// Bytes [`GgufFile::preload`] asks for and reads at once.
+const PRELOAD_PIECE: usize = 64 << 20;
+
+/// Step at which [`GgufFile::preload`] reads a piece: no page is smaller.
+const PRELOAD_STRIDE: usize = 4096;
+
 /// The byte source backing a parsed file: a memory map for real files, or an
 /// owned buffer for in-memory round-trip tests. Parsing is identical either
 /// way — only how the bytes got there differs.
@@ -261,6 +267,39 @@ impl GgufFile {
         }
         #[cfg(windows)]
         prefetch_ranges(&batch[..queued]);
+    }
+
+    /// Read `range` of the file into the OS's file cache now, not at the
+    /// first touch of each page, and leave it out of this process's resident
+    /// set ([`Self::release_range`]).
+    ///
+    /// For a table a server reads a few scattered rows at a time through the
+    /// mapping: read cold, the first requests to touch it wait on the disk a
+    /// page at a time. Read here, those reads are soft faults on the file
+    /// cache, which every process and every mapping of the same file shares
+    /// — one copy however many map it. The cache is the OS's: under memory
+    /// pressure it may drop the pages again, and a later read goes back to
+    /// the disk. Read a piece at a time, each piece asked for whole first
+    /// ([`Self::prefetch`]), so the reads are large and concurrent and the
+    /// pages never pile up in the working set. A range not wholly inside one
+    /// of the file's mappings is ignored. Allocates nothing.
+    pub fn preload(&self, range: &[u8]) {
+        if !self.shards.iter().any(|b| b.offset_of(range).is_some()) {
+            return;
+        }
+        for piece in range.chunks(PRELOAD_PIECE) {
+            self.prefetch([piece]);
+            // One read a page: a step no larger than the smallest page
+            // touches every page it crosses, and the last byte the page
+            // the steps end short of.
+            for at in (0..piece.len()).step_by(PRELOAD_STRIDE) {
+                std::hint::black_box(piece[at]);
+            }
+            if let Some(last) = piece.last() {
+                std::hint::black_box(*last);
+            }
+            self.release_range(piece);
+        }
     }
 
     /// Memory-map and parse the GGUF file at `path`.
@@ -1120,6 +1159,13 @@ mod tests {
         f.release_range(&elsewhere);
         f.release_resident();
         assert!(table.iter().all(|&b| b == 0xAB));
+        // A preload reads the range in and leaves the bytes as they were; a
+        // range in no mapping, or empty, is ignored.
+        f.preload(table);
+        f.preload(row);
+        f.preload(&elsewhere);
+        f.preload(&[]);
+        assert!(table.iter().all(|&b| b == 0xAB));
         drop(f);
         std::fs::remove_dir_all(dir).unwrap();
         // A file parsed from memory has no mapping to hint at.
@@ -1128,6 +1174,7 @@ mod tests {
         let t = memory.tensor_bytes("t").unwrap();
         assert!(memory.shards[0].offset_of(t).is_none());
         memory.prefetch([t]);
+        memory.preload(t);
         memory.release_range(t);
         memory.release_resident();
     }

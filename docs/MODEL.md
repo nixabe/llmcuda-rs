@@ -1103,6 +1103,13 @@ held while serving:
   from the page cache or the disk; nothing copied at load. For a host with
   too little free memory to copy the table and an SSD: on a slow disk a row
   outside the page cache costs a seek, sixteen times a token.
+- `mapped-preload`: `mapped`, with the whole table read into the page cache
+  at load (`GgufFile::preload`, a 64 MiB piece at a time, each out of the
+  process's working set once read), so that the first prompts do not wait on
+  the disk. The page cache is the OS's and shared: every worker and every
+  server process that maps the same file reads one copy, where `host` pins
+  one a worker. It is not locked — under memory pressure the OS may drop
+  pages again, and a row read after that comes from the disk.
 
 `host` is the default because it costs nothing that was measured: every
 cell of the CUDA head-to-head came out the same with the table on the host

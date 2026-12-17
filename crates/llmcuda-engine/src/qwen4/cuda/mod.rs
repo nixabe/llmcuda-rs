@@ -22,9 +22,10 @@
 //!
 //! The table is a third of the file (10.7 GiB at IQ4_NL) and a position
 //! reads sixteen 72-byte rows of it. [`EngramPlacement`] says where those
-//! rows come from: device memory, host memory, or the file's mapping. The
-//! last is for tests and tools: on a host whose disk is slow a row that is
-//! not in the page cache costs a seek, sixteen times a token.
+//! rows come from: device memory, host memory, or the file's mapping. On a
+//! host whose disk is slow a mapped row that is not in the page cache costs
+//! a seek, sixteen times a token; [`Qwen4Model::preload_engram`] reads the
+//! whole table into the page cache ahead of the first pass.
 //!
 //! # Sparse attention
 //!
@@ -784,6 +785,22 @@ impl Qwen4Model {
     /// forwards share.
     pub(super) fn engram_geometry(&self) -> Option<(EngramConfig, EngramShape)> {
         self.engram.as_ref().map(|e| (e.config, e.shape))
+    }
+
+    /// Read an n-gram table held in the file's mapping
+    /// ([`EngramPlacement::Mapped`]) into the OS's file cache now, where the
+    /// first passes would otherwise read it from the disk a row at a time
+    /// (`GgufFile::preload`). Returns the bytes read: none for a table held
+    /// any other way, or a model without one.
+    pub fn preload_engram(&self) -> u64 {
+        let Some(EngramTable::Mapped(file)) = self.engram.as_ref().map(|e| &e.table) else {
+            return 0;
+        };
+        let table = file
+            .tensor_bytes(Role::EngramTable.suffix())
+            .expect("checked at load");
+        file.preload(table);
+        table.len() as u64
     }
 
     /// One position's gathered n-gram embedding rows, dequantized on the

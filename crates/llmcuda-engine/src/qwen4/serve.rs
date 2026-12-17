@@ -301,7 +301,7 @@ impl Qwen4Runtime {
             Some(q4) => match q4.engram_store {
                 EngramStore::Device => EngramPlacement::Device,
                 EngramStore::Host => EngramPlacement::Host,
-                EngramStore::Mapped => EngramPlacement::Mapped,
+                EngramStore::Mapped | EngramStore::MappedPreload => EngramPlacement::Mapped,
             },
             None => return Err(refuse("a model that is not qwen4exp")),
         };
@@ -329,6 +329,19 @@ impl Qwen4Runtime {
             runtime.mtp_drafts > 0,
         )?;
         model.cache_host_experts(&stream, runtime.host_expert_cache)?;
+        if config
+            .qwen4
+            .is_some_and(|q4| q4.engram_store == EngramStore::MappedPreload)
+        {
+            let started = std::time::Instant::now();
+            let bytes = model.preload_engram();
+            tracing::info!(
+                "device {device_ordinal} qwen4exp: n-gram table read into the page cache, \
+                 {:.2} GiB in {:.1} s",
+                bytes as f64 / (1u64 << 30) as f64,
+                started.elapsed().as_secs_f64(),
+            );
+        }
         model.set_kv_cache(config.kv_cache)?;
         let widest = runtime.prefill_chunk.min(SERVING_PASS_ROWS);
         // Before the passes: their scratch holds the rows it reads.

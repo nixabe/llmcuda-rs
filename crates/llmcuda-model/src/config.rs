@@ -539,6 +539,11 @@ pub enum EngramStore {
     /// the disk on a miss. Costs no memory of its own, so a table larger
     /// than the host's free memory can serve from an SSD.
     Mapped,
+    /// As [`Self::Mapped`], with the whole table read into the page cache
+    /// at load rather than a page at a time by the first requests. The page
+    /// cache is shared, so every worker and process that maps the same
+    /// file reads one copy; the OS may still drop it under memory pressure.
+    MappedPreload,
 }
 
 impl Qwen4Config {

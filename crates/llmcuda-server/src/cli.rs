@@ -32,6 +32,10 @@ pub enum EngramHome {
     /// Read through the model file's memory mapping: from the page cache,
     /// or the disk on a miss. Needs neither VRAM nor RAM of its own.
     Mapped,
+    /// As `mapped`, with the whole table read into the page cache at
+    /// startup instead of by the first requests. Every worker and process
+    /// mapping the same file shares that one copy.
+    MappedPreload,
 }
 
 /// Which speculative decoder to run.
@@ -173,7 +177,11 @@ pub struct Args {
     /// load and uploads each position's rows; `device` holds it in VRAM and
     /// gathers rows with a kernel; `mapped` reads the rows through the
     /// file's memory mapping, from the page cache or the disk — for a host
-    /// with too little free memory to copy the table, and a fast SSD.
+    /// with too little free memory to copy the table, and a fast SSD;
+    /// `mapped-preload` is `mapped` with the whole table read into the page
+    /// cache at startup, so that the first requests do not wait on the disk
+    /// — one copy in RAM, shared by every worker and process that maps the
+    /// same file, which the OS may drop again under memory pressure.
     /// `host` and `device` read nothing from the disk while serving and
     /// measured the same speed on the CUDA build, so the default is the one
     /// that leaves the VRAM free. The HIP build has no room for the table on

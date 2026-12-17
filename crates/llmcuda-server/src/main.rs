@@ -742,6 +742,7 @@ fn main() -> std::process::ExitCode {
             EngramHome::Device => llmcuda_model::config::EngramStore::Device,
             EngramHome::Host => llmcuda_model::config::EngramStore::Host,
             EngramHome::Mapped => llmcuda_model::config::EngramStore::Mapped,
+            EngramHome::MappedPreload => llmcuda_model::config::EngramStore::MappedPreload,
         };
         if let Some(path) = &args.engram_table {
             let refusal = if cfg!(feature = "qwen") {
@@ -1202,7 +1203,9 @@ fn main() -> std::process::ExitCode {
         info!(
             "\nengram           {:.2} GiB n-gram table {}",
             size::gib(table),
-            if engram_store == Some(llmcuda_model::config::EngramStore::Mapped) {
+            if engram_store == Some(llmcuda_model::config::EngramStore::MappedPreload) {
+                "read through the file mapping, read into the page cache at load"
+            } else if engram_store == Some(llmcuda_model::config::EngramStore::Mapped) {
                 "read through the file mapping"
             } else {
                 "held in host memory"

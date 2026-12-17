@@ -360,6 +360,27 @@ impl Qwen4Model {
         self.engram.as_ref().map(|e| (e.config, e.shape))
     }
 
+    /// Read an n-gram table held in the file's mapping
+    /// ([`EngramPlacement::Mapped`]) into the OS's file cache now, where the
+    /// first passes would otherwise read it from the disk a row at a time
+    /// (`GgufFile::preload`). Returns the bytes read: none for a table held
+    /// any other way, or a model without one.
+    pub fn preload_engram(&self) -> u64 {
+        let Some(e) = self
+            .engram
+            .as_ref()
+            .filter(|e| matches!(e.table, EngramTable::Mapped))
+        else {
+            return 0;
+        };
+        let table = e
+            .table_file
+            .tensor_bytes(&e.table_name)
+            .expect("checked at load");
+        e.table_file.preload(table);
+        table.len() as u64
+    }
+
     /// Hold the attention caches of every sequence made from here on in
     /// `kv`: binary16 (the default), or q8_0 for both halves, 53% of the
     /// bytes. A sequence keeps the format it was made with.

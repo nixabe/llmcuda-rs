@@ -734,9 +734,13 @@ fn the_step_mixer_matches_the_reference_in_two_launches() {
         .stream_norm(&stream, G, &d_residual, &d_norm, &mut d_xn, positions, EPS)
         .expect("stream norm");
 
-    for with_inject in [true, false] {
+    for (positions, with_inject) in [1usize, 2, 3, 4, 6]
+        .into_iter()
+        .flat_map(|p| [(p, true), (p, false)])
+    {
         let want: Vec<_> = residual
             .chunks(wide)
+            .take(positions)
             .map(|r| {
                 let rows = if with_inject { row } else { G.rank };
                 stream_mix(r, &norm, &down[..rows * wide], &up, n, EPS)
@@ -776,9 +780,9 @@ fn the_step_mixer_matches_the_reference_in_two_launches() {
         )
         .expect("mix up");
         let label = if with_inject {
-            "a layer's"
+            format!("a layer's p={positions}")
         } else {
-            "the head's"
+            format!("the head's p={positions}")
         };
         if with_inject {
             let inject = Cuda::download(&stream, &d_inject).expect("read back");

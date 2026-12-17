@@ -1,6 +1,7 @@
 extern __shared__ __align__(16) float q4s_shared[];
 
-#define Q4S_ROWS 4
+#define Q4S_DOWN_ROWS_Q8 1
+#define Q4S_DOWN_ROWS_BF16 2
 // One step of a sum the reference takes in index order: the product rounded,
 // then the sum, never contracted.
 #define Q4S_MAC(acc, a, b) __fadd_rn((acc), __fmul_rn((a), (b)))
@@ -11,6 +12,26 @@ extern __shared__ __align__(16) float q4s_shared[];
 // Most heads the selection's scoring carries a sum for, a query row.
 #define Q4S_SCORE_HEADS 4
 #define Q4S_UP_STREAMS 4
+
+__device__ __forceinline__ unsigned int q4s_ldg4(const void* p) {
+    unsigned int v;
+    asm volatile("ld.global.nc.L2::128B.u32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ uint2 q4s_ldg8(const void* p) {
+    uint2 v;
+    asm volatile("ld.global.nc.L2::128B.v2.u32 {%0,%1}, [%2];"
+                 : "=r"(v.x), "=r"(v.y) : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ uint4 q4s_ldg16(const void* p) {
+    uint4 v;
+    asm volatile("ld.global.nc.L2::128B.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+}
 
 __device__ __forceinline__ float q4s_half(unsigned short bits) {
     float f;
@@ -26,10 +47,10 @@ __device__ __forceinline__ float q4s_i8(unsigned int biased) {
 }
 
 // Four int8 of one word against four floats.
-__device__ __forceinline__ float q4s_dot4(unsigned int q, const float* __restrict__ x) {
+__device__ __forceinline__ float q4s_dot4(unsigned int q, float4 v) {
     q ^= 0x80808080u;
-    return q4s_i8(q & 255u) * x[0] + q4s_i8((q >> 8) & 255u) * x[1]
-         + q4s_i8((q >> 16) & 255u) * x[2] + q4s_i8(q >> 24) * x[3];
+    return q4s_i8(q & 255u) * v.x + q4s_i8((q >> 8) & 255u) * v.y
+         + q4s_i8((q >> 16) & 255u) * v.z + q4s_i8(q >> 24) * v.w;
 }
 
 // Eight little-endian bfloat16 weights in one 16-byte load against eight
@@ -52,13 +73,12 @@ extern "C" {
 // output are `silu(inv * down . x)` and rows `[rank, rank + streams)` are
 // `inv * inject . x`.
 //
-// grid: (ceil((rank + streams) / Q4S_ROWS), ceil(tokens / TOK)), TOK the
-// positions the entry point's block takes: one, three or Q4S_TOKENS.
-// block: 8 warps. A warp owns an eighth of the `wide` inputs, in 32-element
-// scale blocks dealt to its lanes; the warps' sums meet in shared memory, in
-// warp order. A block contracts its rows against up to TOK positions
-// at once, so a batched step loads a weight word once for all of them; each
-// position's sum is taken in the order a block of one position takes it.
+// grid: (rank + streams, ceil(tokens / TOK)), TOK the positions the entry
+// point's block takes: one, three or Q4S_TOKENS.
+// block: 4 warps. Each warp owns a quarter of the `wide` inputs; 8 consecutive
+// lanes share one 32-element scale block (4 contiguous int8 bytes each -> 128
+// contiguous bytes per warp load, 100% coalesced). Each position's sum is
+// taken in the exact same order across TOK = 1, 3, 4.
 }  // extern "C"
 
 template<int TOK>
@@ -70,136 +90,64 @@ __device__ __forceinline__ void q4s_mix_down_impl(
     int wide, int rank, int streams, float inv, int tokens
 ) {
     int t0 = blockIdx.y * TOK;
-    int r0 = blockIdx.x * Q4S_ROWS;
+    int n = blockIdx.x;
+    int rows = rank + streams;
+    if (n >= rows) return;
     int warp = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
     int warps = blockDim.x >> 5;
-    int rows = rank + streams;
     int kblocks = wide >> 5;
     int per = kblocks / warps;          // scale blocks a warp owns
+    int blk_in_w = lane >> 3;           // 0..3: 4 scale blocks per warp step
+    int sub = (lane & 7) * 4;           // 0, 4, ..., 28: 4 consecutive bytes
 
-    const signed char* wq[Q4S_ROWS];
-    const unsigned short* ws[Q4S_ROWS];
-    #pragma unroll
-    for (int j = 0; j < Q4S_ROWS; ++j) {
-        int n = r0 + j;
-        wq[j] = 0;
-        ws[j] = 0;
-        if (n < rank) {
-            wq[j] = dq + (long long)n * wide;
-            ws[j] = ds + (long long)n * kblocks;
-        } else if (n < rows) {
-            wq[j] = jq + (long long)(n - rank) * wide;
-            ws[j] = js + (long long)(n - rank) * kblocks;
-        }
-    }
+    const signed char* wq = n < rank
+        ? dq + (long long)n * wide
+        : jq + (long long)(n - rank) * wide;
+    const unsigned short* ws = n < rank
+        ? ds + (long long)n * kblocks
+        : js + (long long)(n - rank) * kblocks;
 
-    float acc[Q4S_ROWS][TOK];
+    float acc[TOK];
     #pragma unroll
-    for (int j = 0; j < Q4S_ROWS; ++j) {
-        #pragma unroll
-        for (int k = 0; k < TOK; ++k) acc[j][k] = 0.0f;
-    }
-    for (int b = warp * per + lane; b < (warp + 1) * per; b += 32) {
-        float sum[Q4S_ROWS][TOK];
-        #pragma unroll
-        for (int j = 0; j < Q4S_ROWS; ++j) {
-            #pragma unroll
-            for (int k = 0; k < TOK; ++k) sum[j][k] = 0.0f;
-        }
-        if (TOK == 1) {
-            #pragma unroll
-            for (int w = 0; w < 8; ++w) {
-                unsigned int q[Q4S_ROWS];
-                #pragma unroll
-                for (int j = 0; j < Q4S_ROWS; ++j) {
-                    q[j] = wq[j] ? *(const unsigned int*)(wq[j] + b * 32 + 4 * w) : 0x80808080u;
-                }
-                #pragma unroll
-                for (int k = 0; k < TOK; ++k) {
-                    if (t0 + k < tokens) {
-                        float4 v = *(const float4*)(x + (long long)(t0 + k) * wide + b * 32 + 4 * w);
-                        const float xv[4] = {v.x, v.y, v.z, v.w};
-                        #pragma unroll
-                        for (int j = 0; j < Q4S_ROWS; ++j) {
-                            if (wq[j]) sum[j][k] += q4s_dot4(q[j], xv);
-                        }
-                    }
-                }
-            }
-        } else {
-            // A batched block issues every load of the scale block before
-            // any of its arithmetic. A thread waits on a load where it first
-            // uses it, and read a word at a time the positions' activations
-            // arrive one after another: 24.5 us a launch at three positions
-            // against 15.5 with them in flight together (and 20.4 against
-            // 14.2 at two). The sums are taken in the same order. One
-            // position reads a third as much and is faster as it was, 10.1
-            // us against 11.3.
-            unsigned int qa[8][Q4S_ROWS];
-            float4 xa[8][TOK];
-            #pragma unroll
-            for (int w = 0; w < 8; ++w) {
-                #pragma unroll
-                for (int j = 0; j < Q4S_ROWS; ++j) {
-                    qa[w][j] = wq[j] ? *(const unsigned int*)(wq[j] + b * 32 + 4 * w) : 0x80808080u;
-                }
-                // A position past the last reads the last's, so that the
-                // load is not behind a branch; its sums are never taken.
-                #pragma unroll
-                for (int k = 0; k < TOK; ++k) {
-                    int tk = t0 + k < tokens ? t0 + k : tokens - 1;
-                    xa[w][k] = *(const float4*)(x + (long long)tk * wide + b * 32 + 4 * w);
-                }
-            }
-            #pragma unroll
-            for (int w = 0; w < 8; ++w) {
-                #pragma unroll
-                for (int k = 0; k < TOK; ++k) {
-                    if (t0 + k < tokens) {
-                        float4 v = xa[w][k];
-                        const float xv[4] = {v.x, v.y, v.z, v.w};
-                        #pragma unroll
-                        for (int j = 0; j < Q4S_ROWS; ++j) {
-                            if (wq[j]) sum[j][k] += q4s_dot4(qa[w][j], xv);
-                        }
-                    }
-                }
-            }
-        }
-        #pragma unroll
-        for (int j = 0; j < Q4S_ROWS; ++j) {
-            if (wq[j]) {
-                float scale = q4s_half(ws[j][b]);
-                #pragma unroll
-                for (int k = 0; k < TOK; ++k) acc[j][k] += scale * sum[j][k];
-            }
-        }
-    }
-    #pragma unroll
-    for (int j = 0; j < Q4S_ROWS; ++j) {
+    for (int k = 0; k < TOK; ++k) acc[k] = 0.0f;
+
+    int b0 = warp * per;
+    int b1 = b0 + per;
+    for (int b = b0 + blk_in_w; b < b1; b += 4) {
+        int kidx = b * 32 + sub;
+        unsigned int q = q4s_ldg4(wq + kidx);
+        float sc = q4s_half(ws[b]);
+        float4 xv[TOK];
         #pragma unroll
         for (int k = 0; k < TOK; ++k) {
-            float a = acc[j][k];
-            #pragma unroll
-            for (int off = 16; off > 0; off >>= 1)
-                a += __shfl_xor_sync(0xffffffff, a, off);
-            if (lane == 0) q4s_shared[(warp * Q4S_ROWS + j) * TOK + k] = a;
+            int tk = t0 + k < tokens ? t0 + k : tokens - 1;
+            xv[k] = *(const float4*)(x + (long long)tk * wide + kidx);
+        }
+        #pragma unroll
+        for (int k = 0; k < TOK; ++k) {
+            if (t0 + k < tokens) acc[k] += sc * q4s_dot4(q, xv[k]);
         }
     }
+    #pragma unroll
+    for (int k = 0; k < TOK; ++k) {
+        float a = acc[k];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            a += __shfl_xor_sync(0xffffffff, a, off);
+        if (lane == 0) q4s_shared[warp * TOK + k] = a;
+    }
     __syncthreads();
-    if (threadIdx.x < Q4S_ROWS * TOK) {
-        int j = threadIdx.x / TOK;
-        int k = threadIdx.x % TOK;
-        int n = r0 + j;
+    if (threadIdx.x < TOK) {
+        int k = threadIdx.x;
         int t = t0 + k;
         if (t >= tokens) return;
         float total = 0.0f;
-        for (int w = 0; w < warps; ++w) total += q4s_shared[(w * Q4S_ROWS + j) * TOK + k];
+        for (int w = 0; w < warps; ++w) total += q4s_shared[w * TOK + k];
         float v = total * inv;
         if (n < rank) {
             bottleneck[(long long)t * rank + n] = v / (1.0f + expf(-v));
-        } else if (n < rows) {
+        } else {
             inject[(long long)t * streams + (n - rank)] = v;
         }
     }
@@ -244,49 +192,92 @@ __global__ void q4s_mix_down_t1(
                          tokens);
 }
 
+}  // extern "C"
+
 // The mixer's output: channel `i` of a position is the mean over streams of
 // `xn[s][i] * sigmoid(up[s * hidden + i] . lo)`.
 //
-// grid: (ceil(hidden / 8), ceil(tokens / Q4S_TOKENS)). block: 8 warps, a
-// warp an output channel. A lane owns `rank / 32` consecutive inputs — eight
-// at the model's rank — of each of the channel's `streams` rows, so a warp's
-// loads of a row are one contiguous run and a lane's inputs share one scale;
-// it contracts them against up to Q4S_TOKENS positions' bottlenecks.
-__global__ void q4s_mix_up(
+// grid: (ceil(hidden / 4), ceil(tokens / TOK)). block: 4 warps, a warp an
+// output channel. When `rank == 256` (`epl == 8`, the shipped geometry), each
+// lane loads 8 consecutive int8 bytes in one `ldg8` (256 contiguous bytes per
+// warp, 100% coalesced).
+template<int TOK>
+__device__ __forceinline__ void q4s_mix_up_impl(
     const signed char* __restrict__ uq, const unsigned short* __restrict__ us,
     const float* __restrict__ lo, const float* __restrict__ xn,
     float* __restrict__ mixed,
     int hidden, int streams, int rank, float inv, int tokens
 ) {
-    int t0 = blockIdx.y * Q4S_TOKENS;
+    int t0 = blockIdx.y * TOK;
     int lane = threadIdx.x & 31;
     int i = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     if (i >= hidden) return;
     int epl = rank >> 5;
     int k0 = lane * epl;
+    int sb = k0 >> 5;
 
-    float sum[Q4S_UP_STREAMS][Q4S_TOKENS];
+    if (epl == 8) {
+        uint2 q[Q4S_UP_STREAMS];
+        float scale[Q4S_UP_STREAMS];
+        #pragma unroll
+        for (int s = 0; s < Q4S_UP_STREAMS; ++s) {
+            if (s < streams) {
+                q[s] = q4s_ldg8(uq + ((long long)s * hidden + i) * rank + k0);
+                scale[s] = q4s_half(us[((long long)s * hidden + i) * (rank >> 5) + sb]);
+            }
+        }
+        float4 lo0[TOK], lo1[TOK];
+        #pragma unroll
+        for (int k = 0; k < TOK; ++k) {
+            int tk = t0 + k < tokens ? t0 + k : tokens - 1;
+            const float* lp = lo + (long long)tk * rank + k0;
+            lo0[k] = *(const float4*)(lp);
+            lo1[k] = *(const float4*)(lp + 4);
+        }
+        #pragma unroll
+        for (int k = 0; k < TOK; ++k) {
+            int t = t0 + k;
+            if (t >= tokens) break;
+            float acc = 0.0f;
+            #pragma unroll
+            for (int s = 0; s < Q4S_UP_STREAMS; ++s) {
+                if (s < streams) {
+                    float gate = scale[s] * (q4s_dot4(q[s].x, lo0[k]) + q4s_dot4(q[s].y, lo1[k]));
+                    #pragma unroll
+                    for (int off = 16; off > 0; off >>= 1)
+                        gate += __shfl_xor_sync(0xffffffff, gate, off);
+                    if (lane == 0) {
+                        float x = xn[((long long)t * streams + s) * hidden + i];
+                        acc += x * (1.0f / (1.0f + expf(-gate)));
+                    }
+                }
+            }
+            if (lane == 0) mixed[(long long)t * hidden + i] = acc * inv;
+        }
+        return;
+    }
+
+    float sum[Q4S_UP_STREAMS][TOK];
     #pragma unroll
     for (int s = 0; s < Q4S_UP_STREAMS; ++s) {
         #pragma unroll
-        for (int k = 0; k < Q4S_TOKENS; ++k) sum[s][k] = 0.0f;
+        for (int k = 0; k < TOK; ++k) sum[s][k] = 0.0f;
     }
     for (int w = 0; w < epl; w += 4) {
         unsigned int q[Q4S_UP_STREAMS];
         #pragma unroll
         for (int s = 0; s < Q4S_UP_STREAMS; ++s) {
             q[s] = s < streams
-                ? *(const unsigned int*)(uq + ((long long)s * hidden + i) * rank + k0 + w)
+                ? q4s_ldg4(uq + ((long long)s * hidden + i) * rank + k0 + w)
                 : 0x80808080u;
         }
         #pragma unroll
-        for (int k = 0; k < Q4S_TOKENS; ++k) {
+        for (int k = 0; k < TOK; ++k) {
             if (t0 + k < tokens) {
                 float4 v = *(const float4*)(lo + (long long)(t0 + k) * rank + k0 + w);
-                const float bv[4] = {v.x, v.y, v.z, v.w};
                 #pragma unroll
                 for (int s = 0; s < Q4S_UP_STREAMS; ++s) {
-                    if (s < streams) sum[s][k] += q4s_dot4(q[s], bv);
+                    if (s < streams) sum[s][k] += q4s_dot4(q[s], v);
                 }
             }
         }
@@ -295,11 +286,11 @@ __global__ void q4s_mix_up(
     #pragma unroll
     for (int s = 0; s < Q4S_UP_STREAMS; ++s) {
         scale[s] = s < streams
-            ? q4s_half(us[((long long)s * hidden + i) * (rank >> 5) + (k0 >> 5)])
+            ? q4s_half(us[((long long)s * hidden + i) * (rank >> 5) + sb])
             : 0.0f;
     }
     #pragma unroll
-    for (int k = 0; k < Q4S_TOKENS; ++k) {
+    for (int k = 0; k < TOK; ++k) {
         int t = t0 + k;
         if (t >= tokens) break;
         float acc = 0.0f;
@@ -310,12 +301,43 @@ __global__ void q4s_mix_up(
                 #pragma unroll
                 for (int off = 16; off > 0; off >>= 1)
                     gate += __shfl_xor_sync(0xffffffff, gate, off);
-                float x = xn[((long long)t * streams + s) * hidden + i];
-                acc += x * (1.0f / (1.0f + expf(-gate)));
+                if (lane == 0) {
+                    float x = xn[((long long)t * streams + s) * hidden + i];
+                    acc += x * (1.0f / (1.0f + expf(-gate)));
+                }
             }
         }
         if (lane == 0) mixed[(long long)t * hidden + i] = acc * inv;
     }
+}
+
+extern "C" {
+
+__global__ void q4s_mix_up(
+    const signed char* __restrict__ uq, const unsigned short* __restrict__ us,
+    const float* __restrict__ lo, const float* __restrict__ xn,
+    float* __restrict__ mixed,
+    int hidden, int streams, int rank, float inv, int tokens
+) {
+    q4s_mix_up_impl<Q4S_TOKENS>(uq, us, lo, xn, mixed, hidden, streams, rank, inv, tokens);
+}
+
+__global__ void q4s_mix_up_t3(
+    const signed char* __restrict__ uq, const unsigned short* __restrict__ us,
+    const float* __restrict__ lo, const float* __restrict__ xn,
+    float* __restrict__ mixed,
+    int hidden, int streams, int rank, float inv, int tokens
+) {
+    q4s_mix_up_impl<3>(uq, us, lo, xn, mixed, hidden, streams, rank, inv, tokens);
+}
+
+__global__ void q4s_mix_up_t1(
+    const signed char* __restrict__ uq, const unsigned short* __restrict__ us,
+    const float* __restrict__ lo, const float* __restrict__ xn,
+    float* __restrict__ mixed,
+    int hidden, int streams, int rank, float inv, int tokens
+) {
+    q4s_mix_up_impl<1>(uq, us, lo, xn, mixed, hidden, streams, rank, inv, tokens);
 }
 
 }  // extern "C"
@@ -328,7 +350,7 @@ __device__ __forceinline__ void q4s_mix_down_bf16_impl(
     int wide, int rank, int streams, float inv, int tokens
 ) {
     int t0 = blockIdx.y * TOK;
-    int r0 = blockIdx.x * Q4S_ROWS;
+    int r0 = blockIdx.x * Q4S_DOWN_ROWS_BF16;
     int warp = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
     int warps = blockDim.x >> 5;
@@ -336,9 +358,9 @@ __device__ __forceinline__ void q4s_mix_down_bf16_impl(
     int chunks = wide >> 3;
     int per = chunks / warps;
 
-    const unsigned char* wp[Q4S_ROWS];
+    const unsigned char* wp[Q4S_DOWN_ROWS_BF16];
     #pragma unroll
-    for (int j = 0; j < Q4S_ROWS; ++j) {
+    for (int j = 0; j < Q4S_DOWN_ROWS_BF16; ++j) {
         int n = r0 + j;
         wp[j] = 0;
         if (n < rank) {
@@ -348,23 +370,23 @@ __device__ __forceinline__ void q4s_mix_down_bf16_impl(
         }
     }
 
-    float acc[Q4S_ROWS][TOK];
+    float acc[Q4S_DOWN_ROWS_BF16][TOK];
     #pragma unroll
-    for (int j = 0; j < Q4S_ROWS; ++j) {
+    for (int j = 0; j < Q4S_DOWN_ROWS_BF16; ++j) {
         #pragma unroll
         for (int k = 0; k < TOK; ++k) acc[j][k] = 0.0f;
     }
     for (int c = warp * per + lane; c < (warp + 1) * per; c += 32) {
-        uint4 w[Q4S_ROWS];
+        uint4 w[Q4S_DOWN_ROWS_BF16];
         #pragma unroll
-        for (int j = 0; j < Q4S_ROWS; ++j) {
-            w[j] = wp[j] ? *(const uint4*)(wp[j] + (long long)c * 16) : make_uint4(0, 0, 0, 0);
+        for (int j = 0; j < Q4S_DOWN_ROWS_BF16; ++j) {
+            w[j] = wp[j] ? q4s_ldg16(wp[j] + (long long)c * 16) : make_uint4(0, 0, 0, 0);
         }
         if (TOK == 1) {
             float4 x0 = *(const float4*)(x + (long long)t0 * wide + c * 8);
             float4 x1 = *(const float4*)(x + (long long)t0 * wide + c * 8 + 4);
             #pragma unroll
-            for (int j = 0; j < Q4S_ROWS; ++j) {
+            for (int j = 0; j < Q4S_DOWN_ROWS_BF16; ++j) {
                 if (wp[j]) acc[j][0] += q4s_bf16_dot8(w[j], x0, x1);
             }
         } else {
@@ -379,7 +401,7 @@ __device__ __forceinline__ void q4s_mix_down_bf16_impl(
             for (int k = 0; k < TOK; ++k) {
                 if (t0 + k < tokens) {
                     #pragma unroll
-                    for (int j = 0; j < Q4S_ROWS; ++j) {
+                    for (int j = 0; j < Q4S_DOWN_ROWS_BF16; ++j) {
                         if (wp[j]) acc[j][k] += q4s_bf16_dot8(w[j], x0[k], x1[k]);
                     }
                 }
@@ -387,25 +409,26 @@ __device__ __forceinline__ void q4s_mix_down_bf16_impl(
         }
     }
     #pragma unroll
-    for (int j = 0; j < Q4S_ROWS; ++j) {
+    for (int j = 0; j < Q4S_DOWN_ROWS_BF16; ++j) {
         #pragma unroll
         for (int k = 0; k < TOK; ++k) {
             float a = acc[j][k];
             #pragma unroll
             for (int off = 16; off > 0; off >>= 1)
                 a += __shfl_xor_sync(0xffffffff, a, off);
-            if (lane == 0) q4s_shared[(warp * Q4S_ROWS + j) * TOK + k] = a;
+            if (lane == 0) q4s_shared[(warp * Q4S_DOWN_ROWS_BF16 + j) * TOK + k] = a;
         }
     }
     __syncthreads();
-    if (threadIdx.x < Q4S_ROWS * TOK) {
+    if (threadIdx.x < Q4S_DOWN_ROWS_BF16 * TOK) {
         int j = threadIdx.x / TOK;
         int k = threadIdx.x % TOK;
         int n = r0 + j;
         int t = t0 + k;
         if (t >= tokens) return;
         float total = 0.0f;
-        for (int w = 0; w < warps; ++w) total += q4s_shared[(w * Q4S_ROWS + j) * TOK + k];
+        for (int w = 0; w < warps; ++w)
+            total += q4s_shared[(w * Q4S_DOWN_ROWS_BF16 + j) * TOK + k];
         float v = total * inv;
         if (n < rank) {
             bottleneck[(long long)t * rank + n] = v / (1.0f + expf(-v));

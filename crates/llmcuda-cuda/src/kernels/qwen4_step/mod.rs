@@ -40,12 +40,16 @@ use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
 use super::qwen4::{Indexer, Qwen4Error, Streams};
 use crate::backend::Cuda;
 
-/// Output rows one block of `q4s_mix_down` owns. Mirrors `Q4S_ROWS`.
-const DOWN_ROWS: usize = 4;
-/// Warps of that block, each an equal slice of the inputs.
-const DOWN_WARPS: usize = 8;
-/// Warps of a `q4s_mix_up` block, a channel each.
-const UP_WARPS: usize = 8;
+/// Output rows one block of `q4s_mix_down` (Q8_0) owns. Mirrors `Q4S_DOWN_ROWS_Q8`.
+const DOWN_ROWS_Q8: usize = 1;
+/// Output rows one block of `q4s_mix_down_bf16` owns. Mirrors `Q4S_DOWN_ROWS_BF16`.
+const DOWN_ROWS_BF16: usize = 2;
+/// Warps of a `mix_down` block, each an equal slice of the inputs.
+const DOWN_WARPS: usize = 4;
+/// Warps of a `q4s_mix_up` (Q8_0) block, a channel each.
+const UP_WARPS_Q8: usize = 4;
+/// Warps of a `q4s_mix_up_bf16` block, a channel each.
+const UP_WARPS_BF16: usize = 8;
 /// Most streams `q4s_mix_up` carries a sum for. Mirrors `Q4S_UP_STREAMS`.
 const UP_STREAMS: usize = 4;
 /// Positions a mixer block contracts at once. Mirrors `Q4S_TOKENS`.
@@ -79,7 +83,7 @@ pub struct SplitMatrix<'a> {
 pub struct Qwen4StepKernels {
     /// A block of up to four positions, of one, and of up to three.
     mix_down: [CudaFunction; 3],
-    mix_up: CudaFunction,
+    mix_up: [CudaFunction; 3],
     /// The same fused mixers over bfloat16 weights.
     mix_down_bf16: [CudaFunction; 3],
     mix_up_bf16: [CudaFunction; 3],
@@ -1057,7 +1061,11 @@ impl Qwen4StepKernels {
                 Cuda::kernel(&module, "q4s_mix_down_t1")?,
                 Cuda::kernel(&module, "q4s_mix_down_t3")?,
             ],
-            mix_up: Cuda::kernel(&module, "q4s_mix_up")?,
+            mix_up: [
+                Cuda::kernel(&module, "q4s_mix_up")?,
+                Cuda::kernel(&module, "q4s_mix_up_t1")?,
+                Cuda::kernel(&module, "q4s_mix_up_t3")?,
+            ],
             mix_down_bf16: [
                 Cuda::kernel(&module, "q4s_mix_down_bf16")?,
                 Cuda::kernel(&module, "q4s_mix_down_bf16_t1")?,
@@ -1078,7 +1086,7 @@ impl Qwen4StepKernels {
     /// bottleneck a warp's lanes share out in whole words with one scale a
     /// lane.
     pub fn serves(g: Streams) -> bool {
-        g.wide().is_multiple_of(32 * DOWN_WARPS)
+        g.wide().is_multiple_of(256)
             && g.rank.is_multiple_of(128)
             && g.rank > 0
             && g.rank <= 1024
@@ -1139,12 +1147,12 @@ impl Qwen4StepKernels {
         };
         let cfg = LaunchDims {
             grid_dim: (
-                (g.rank + streams).div_ceil(DOWN_ROWS) as u32,
+                (g.rank + streams).div_ceil(DOWN_ROWS_Q8) as u32,
                 positions.div_ceil(group) as u32,
                 1,
             ),
             block_dim: ((DOWN_WARPS * 32) as u32, 1, 1),
-            shared_mem_bytes: (DOWN_WARPS * DOWN_ROWS * group * size_of::<f32>()) as u32,
+            shared_mem_bytes: (DOWN_WARPS * DOWN_ROWS_Q8 * group * size_of::<f32>()) as u32,
         };
         let mut builder = Cuda::launch(stream, kernel);
         builder
@@ -1202,16 +1210,23 @@ impl Qwen4StepKernels {
         let (hidden, streams, rank) = (g.hidden as i32, g.streams as i32, g.rank as i32);
         let positions_i = positions as i32;
         let inv = 1.0 / g.streams as f32;
+        let (kernel, group) = if positions == 1 {
+            (&self.mix_up[1], 1)
+        } else if positions <= 3 {
+            (&self.mix_up[2], 3)
+        } else {
+            (&self.mix_up[0], MIX_TOKENS)
+        };
         let cfg = LaunchDims {
             grid_dim: (
-                g.hidden.div_ceil(UP_WARPS) as u32,
-                positions.div_ceil(MIX_TOKENS) as u32,
+                g.hidden.div_ceil(UP_WARPS_Q8) as u32,
+                positions.div_ceil(group) as u32,
                 1,
             ),
-            block_dim: ((UP_WARPS * 32) as u32, 1, 1),
+            block_dim: ((UP_WARPS_Q8 * 32) as u32, 1, 1),
             shared_mem_bytes: 0,
         };
-        let mut builder = Cuda::launch(stream, &self.mix_up);
+        let mut builder = Cuda::launch(stream, kernel);
         builder
             .arg(up.quants)
             .arg(up.scales)
@@ -1276,12 +1291,12 @@ impl Qwen4StepKernels {
         };
         let cfg = LaunchDims {
             grid_dim: (
-                (g.rank + streams).div_ceil(DOWN_ROWS) as u32,
+                (g.rank + streams).div_ceil(DOWN_ROWS_BF16) as u32,
                 positions.div_ceil(group) as u32,
                 1,
             ),
             block_dim: ((DOWN_WARPS * 32) as u32, 1, 1),
-            shared_mem_bytes: (DOWN_WARPS * DOWN_ROWS * group * size_of::<f32>()) as u32,
+            shared_mem_bytes: (DOWN_WARPS * DOWN_ROWS_BF16 * group * size_of::<f32>()) as u32,
         };
         let mut builder = Cuda::launch(stream, kernel);
         builder
@@ -1341,11 +1356,11 @@ impl Qwen4StepKernels {
         };
         let cfg = LaunchDims {
             grid_dim: (
-                g.hidden.div_ceil(UP_WARPS) as u32,
+                g.hidden.div_ceil(UP_WARPS_BF16) as u32,
                 positions.div_ceil(group) as u32,
                 1,
             ),
-            block_dim: ((UP_WARPS * 32) as u32, 1, 1),
+            block_dim: ((UP_WARPS_BF16 * 32) as u32, 1, 1),
             shared_mem_bytes: 0,
         };
         let mut builder = Cuda::launch(stream, kernel);
@@ -1445,5 +1460,23 @@ impl Qwen4StepKernels {
             first_position,
             positions,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_mixer_block_shapes_are_the_ones_the_kernels_define() {
+        // The launches size their grids and shared memory from these; the
+        // kernels index rows and shared slots from the defines.
+        assert!(STEP_SRC.contains(&format!("#define Q4S_DOWN_ROWS_Q8 {DOWN_ROWS_Q8}\n")));
+        assert!(STEP_SRC.contains(&format!("#define Q4S_DOWN_ROWS_BF16 {DOWN_ROWS_BF16}\n")));
+        assert!(STEP_SRC.contains(&format!("#define Q4S_UP_STREAMS {UP_STREAMS}\n")));
+        assert!(STEP_SRC.contains(&format!("#define Q4S_TOKENS {MIX_TOKENS}\n")));
+        // `serves` asks `wide` for a multiple of 256: every down warp must
+        // own a whole number of 32-element scale blocks.
+        assert!(256usize.is_multiple_of(32 * DOWN_WARPS));
     }
 }

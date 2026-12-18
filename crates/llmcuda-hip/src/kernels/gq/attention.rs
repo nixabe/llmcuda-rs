@@ -60,7 +60,11 @@ impl GqKernels {
         q8: bool,
         mrope: Option<Mrope<'_>>,
     ) -> Result<(), GqError> {
-        if head_dim > 1024 || head_dim % 32 != 0 || rope_dim > head_dim || rope_dim % 2 != 0 {
+        if head_dim > 1024
+            || head_dim % 32 != 0
+            || rope_dim > head_dim
+            || !rope_dim.is_multiple_of(2)
+        {
             return Err(GqError::Shape(format!(
                 "qk_prep: head_dim {head_dim}, rope_dim {rope_dim}"
             )));

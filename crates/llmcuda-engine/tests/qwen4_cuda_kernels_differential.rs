@@ -1250,11 +1250,11 @@ fn the_batched_indexer_is_the_one_sequence_kernels_a_plane_each() {
     };
     let (batched, serial) = (run(true), run(false));
     let bits = |x: &[f32]| -> Vec<u32> { x.iter().map(|v| v.to_bits()).collect() };
-    for s in 0..n {
+    for (s, &position) in positions.iter().enumerate().take(n) {
         assert_eq!(bits(&batched.0[s]), bits(&serial.0[s]), "block keys {s}");
         assert_eq!(bits(&batched.1[s]), bits(&serial.1[s]), "carry {s}");
         assert_eq!(bits(&batched.3[s]), bits(&serial.3[s]), "scores {s}");
-        let read = ix.blocks_read(positions[s]);
+        let read = ix.blocks_read(position);
         assert_eq!(
             batched.4[s * ix.keep..][..read],
             serial.4[s * ix.keep..][..read],

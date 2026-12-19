@@ -219,6 +219,22 @@ impl MuseDraftContext {
     }
 }
 
+/// Most sequences one injection serves.
+pub const MAX_RUNS: usize = MMA_MAX_ROWS;
+
+/// A run of a pass's feature rows given to one sequence's context
+/// ([`MuseDflash2::inject_many`]).
+pub struct Injection<'a> {
+    /// The sequence's context.
+    pub ctx: &'a mut MuseDraftContext,
+    /// The run's first feature row.
+    pub first: usize,
+    /// Its rows; none gives nothing.
+    pub rows: usize,
+    /// The position of its first row: where `ctx` ends.
+    pub pos: usize,
+}
+
 /// The drafter on one device: weights, kernels and step scratch, shared by
 /// every sequence.
 pub struct MuseDflash2 {
@@ -480,7 +496,7 @@ impl MuseDflash2 {
             .map(|(rows, k)| hg.workspace_elems(wide, rows, k))
             .max()
             .unwrap_or(0);
-        let positions = 2 + block;
+        let positions = 2 * MAX_RUNS + block;
         Ok(Self {
             file: Arc::clone(file),
             target: Arc::clone(target),
@@ -689,14 +705,41 @@ impl MuseDflash2 {
         rows: usize,
         pos: usize,
     ) -> Res<()> {
-        if rows == 0 {
+        self.inject_many(
+            stream,
+            model,
+            &mut [Injection {
+                ctx,
+                first: 0,
+                rows,
+                pos,
+            }],
+        )
+    }
+
+    /// [`Self::inject`] for several sequences at once: each run's feature
+    /// rows become its own context, every matrix applied to all the runs'
+    /// rows in one product. At most [`MAX_RUNS`] runs.
+    pub fn inject_many(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &MuseModel,
+        runs: &mut [Injection<'_>],
+    ) -> Res<()> {
+        let total = runs
+            .iter()
+            .filter(|r| r.rows > 0)
+            .map(|r| r.first + r.rows)
+            .max()
+            .unwrap_or(0);
+        if total == 0 {
             return Ok(());
         }
-        if pos != ctx.end {
-            return Err(err("drafter context is injected in order, without gaps"));
+        if total > self.max_rows || runs.len() > MAX_RUNS {
+            return Err(err("more rows or runs than one drafter injection takes"));
         }
-        if rows > self.max_rows {
-            return Err(err("more rows than one drafter injection takes"));
+        if runs.iter().any(|r| r.rows > 0 && r.pos != r.ctx.end) {
+            return Err(err("drafter context is injected in order, without gaps"));
         }
         let c = &self.config;
         let n = c.hidden_size as usize;
@@ -707,18 +750,24 @@ impl MuseDflash2 {
         );
         let (eps, theta) = (c.rms_eps, c.rope_theta);
 
-        ctx.make_room(stream, pos, rows, kv)?;
-        self.host_positions[0] = pos as i32;
-        self.host_positions[1] = (pos - ctx.base) as i32;
-        Cuda::copy_from_host(stream, &self.host_positions[..2], &mut self.positions, 0)
-            .map_err(err)?;
-        // SAFETY (every view below): a prefix or an element of a buffer
-        // this struct owns, sized for `max_rows` rows.
-        let at = unsafe { subslice(stream, &self.positions, 0, 1) };
-        let row = unsafe { subslice(stream, &self.positions, 1, 1) };
+        for (i, r) in runs.iter_mut().enumerate() {
+            if r.rows == 0 {
+                continue;
+            }
+            r.ctx.make_room(stream, r.pos, r.rows, kv)?;
+            self.host_positions[2 * i] = r.pos as i32;
+            self.host_positions[2 * i + 1] = (r.pos - r.ctx.base) as i32;
+        }
+        Cuda::copy_from_host(
+            stream,
+            &self.host_positions[..2 * runs.len()],
+            &mut self.positions,
+            0,
+        )
+        .map_err(err)?;
         // A prefill piece's rows through the fp16 GEMM, a verify pass's
         // few through the integer product.
-        let narrow = rows <= MMA_MAX_ROWS;
+        let narrow = total <= MMA_MAX_ROWS;
         let k = &model.kernels;
         if narrow {
             k.norm(
@@ -727,13 +776,14 @@ impl MuseDflash2 {
                 &self.enc_norm,
                 None,
                 Some(&mut self.normed),
-                rows,
+                total,
                 n,
                 eps,
             )
             .map_err(err)?;
-            let g = unsafe { subslice(stream, &self.normed, 0, rows * n) };
-            k.quantize(stream, &g, &mut self.act, rows, n)
+            // SAFETY: a prefix of a buffer sized for a whole block.
+            let g = unsafe { subslice(stream, &self.normed, 0, total * n) };
+            k.quantize(stream, &g, &mut self.act, total, n)
                 .map_err(err)?;
         } else {
             k.norm(
@@ -742,17 +792,18 @@ impl MuseDflash2 {
                 &self.enc_norm,
                 Some(&mut self.g16),
                 None,
-                rows,
+                total,
                 n,
                 eps,
             )
             .map_err(err)?;
         }
         let hg = &model.hgemm;
-        for (layer, (k_cache, v_cache)) in self.layers.iter().zip(&mut ctx.layers) {
+        for (li, layer) in self.layers.iter().enumerate() {
             for (w, out) in [(&layer.wk, &mut self.ctx_k), (&layer.wv, &mut self.ctx_v)] {
                 if narrow {
-                    k.mma(stream, w, &self.act, out, rows, kv, n).map_err(err)?;
+                    k.mma(stream, w, &self.act, out, total, kv, n)
+                        .map_err(err)?;
                     continue;
                 }
                 hg.gemm(
@@ -761,7 +812,7 @@ impl MuseDflash2 {
                     &self.g16,
                     out,
                     Some(&mut self.hg_ws),
-                    rows,
+                    total,
                     kv,
                     n,
                     kv,
@@ -769,32 +820,50 @@ impl MuseDflash2 {
                 )
                 .map_err(err)?;
             }
+            // SAFETY (every view below): a range of a buffer this struct
+            // owns, sized for `max_rows` rows, or an element of
+            // `positions`, sized for `MAX_RUNS` runs.
             {
-                let src = unsafe { subslice(stream, &self.ctx_k, 0, rows * kv) };
-                let mut dst = unsafe { subslice(stream, &self.ctx_k_normed, 0, rows * kv) };
+                let src = unsafe { subslice(stream, &self.ctx_k, 0, total * kv) };
+                let mut dst = unsafe { subslice(stream, &self.ctx_k_normed, 0, total * kv) };
                 self.ops
                     .rms_norm(
                         stream,
                         &src,
                         &layer.k_norm,
                         &mut dst,
-                        rows * kv_heads,
+                        total * kv_heads,
                         dim,
                         eps,
                     )
                     .map_err(err)?;
-                let mut roped = unsafe { subslice(stream, &self.ctx_k_roped, 0, rows * kv) };
+            }
+            for (i, r) in runs.iter_mut().enumerate() {
+                if r.rows == 0 {
+                    continue;
+                }
+                let at = unsafe { subslice(stream, &self.positions, 2 * i, 1) };
+                let row = unsafe { subslice(stream, &self.positions, 2 * i + 1, 1) };
+                let normed =
+                    unsafe { subslice(stream, &self.ctx_k_normed, r.first * kv, r.rows * kv) };
+                let mut roped =
+                    unsafe { subslice(stream, &self.ctx_k_roped, r.first * kv, r.rows * kv) };
                 self.attn
-                    .rope(stream, &dst, &mut roped, rows, kv_heads, dim, &at, theta)
+                    .rope(
+                        stream, &normed, &mut roped, r.rows, kv_heads, dim, &at, theta,
+                    )
+                    .map_err(err)?;
+                let value = unsafe { subslice(stream, &self.ctx_v, r.first * kv, r.rows * kv) };
+                let cap = r.ctx.cap;
+                let (k_cache, v_cache) = &mut r.ctx.layers[li];
+                self.attn
+                    .append_kv(stream, &roped, &value, k_cache, v_cache, r.rows, cap, &row)
                     .map_err(err)?;
             }
-            let key = unsafe { subslice(stream, &self.ctx_k_roped, 0, rows * kv) };
-            let value = unsafe { subslice(stream, &self.ctx_v, 0, rows * kv) };
-            self.attn
-                .append_kv(stream, &key, &value, k_cache, v_cache, rows, ctx.cap, &row)
-                .map_err(err)?;
         }
-        ctx.end = pos + rows;
+        for r in runs.iter_mut().filter(|r| r.rows > 0) {
+            r.ctx.end = r.pos + r.rows;
+        }
         Ok(())
     }
 

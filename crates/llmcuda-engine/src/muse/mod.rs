@@ -1011,6 +1011,20 @@ impl MusePass {
         states: &mut [&mut MuseState],
         tokens: &[u32],
     ) -> Res<()> {
+        self.decode_tapped(stream, model, states, tokens, None)
+    }
+
+    /// [`Self::decode`], with `tap`, if given, shown the residual stream
+    /// after each layer, a row a sequence: what keeps the drafters'
+    /// contexts of sequences that step together without drafting.
+    pub fn decode_tapped(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &MuseModel,
+        states: &mut [&mut MuseState],
+        tokens: &[u32],
+        tap: Option<Tap<'_>>,
+    ) -> Res<()> {
         let m = tokens.len();
         if m == 0 || m != states.len() || m > MAX_BATCHED_DECODES {
             return Err(err(format!(
@@ -1030,7 +1044,7 @@ impl MusePass {
                 states.iter().map(|s| &**s).collect();
             self.table(stream, model, &view)?;
         }
-        self.rows(stream, model, tokens, &positions[..m], None)?;
+        self.rows(stream, model, tokens, &positions[..m], tap)?;
         for s in states.iter_mut() {
             s.advance(1);
         }

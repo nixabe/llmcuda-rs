@@ -13,7 +13,9 @@
 //!   enough to be accepted. Again over a long sequence in narrow passes,
 //!   whose drafter context starts where the prompt's last window does,
 //!   slides along its buffers as the sequence grows, and stops at a
-//!   retention boundary.
+//!   retention boundary; and again with three requests at once, which
+//!   step together without drafting until one is left, and that one
+//!   drafts on the context its plain steps kept.
 //!
 //! Every test loads the model, so they take turns (`RESIDENT_MODEL`).
 //! Needs a device and the model, the second the drafter
@@ -175,9 +177,20 @@ fn served() -> Option<(PathBuf, ModelConfig, PathBuf, Vec<i32>)> {
 }
 
 fn engine(path: &std::path::Path, model: &ModelConfig, serving: ServingConfig) -> Engine {
+    engine_slots(path, model, serving, 1)
+}
+
+/// One card serving the model with `slots` sequences at once, seven drafts
+/// a step.
+fn engine_slots(
+    path: &std::path::Path,
+    model: &ModelConfig,
+    serving: ServingConfig,
+    slots: u32,
+) -> Engine {
     let cache = CacheConfig::with_defaults(model.clone()).expect("cache configuration");
     let block = cache.attention_block_size();
-    let sched = SchedulerConfig::new(4096, block, 1, DEFAULT_WATERMARK_FRACTION, 7)
+    let sched = SchedulerConfig::new(4096, block, slots, DEFAULT_WATERMARK_FRACTION, 7)
         .expect("scheduler configuration")
         .with_prefill_slice(cache.gdn_retention_interval());
     let engine = Engine::new(
@@ -185,7 +198,7 @@ fn engine(path: &std::path::Path, model: &ModelConfig, serving: ServingConfig) -
         cache,
         sched,
         16_384 / block,
-        1,
+        slots,
         RouterConfig::balanced(),
     );
     engine
@@ -219,6 +232,60 @@ fn serve(engine: &mut Engine, prompt: &[i32], output: u32) -> (Vec<i32>, usize) 
         }
     }
     (tokens, steps)
+}
+
+/// Serve `requests` — a prompt and an output length each — placed
+/// together, as requests `first`, `first + 1`, ...: each one's tokens, and
+/// the steps until the last completed.
+fn serve_together(
+    engine: &mut Engine,
+    requests: &[(Vec<i32>, u32)],
+    first: u64,
+) -> (Vec<Vec<i32>>, usize) {
+    for (i, (prompt, output)) in requests.iter().enumerate() {
+        engine
+            .place_tokens(
+                NewRequest {
+                    id: RequestId(first + i as u64),
+                    prompt_tokens: prompt.len() as u32,
+                    max_output_tokens: *output,
+                },
+                prompt.clone(),
+                Vec::new(),
+                SamplingParams::GREEDY,
+                None,
+            )
+            .unwrap_or_else(|failure| panic!("a request was not placed: {failure}"));
+    }
+    let mut tokens = vec![Vec::new(); requests.len()];
+    let (mut steps, mut done) = (0usize, 0);
+    while done < requests.len() {
+        steps += 1;
+        assert!(steps < 1000, "the requests did not complete");
+        for (_, step) in engine.step_devices().expect("the step runs") {
+            for (id, token) in step.generated {
+                tokens[(id.0 - first) as usize].push(token);
+            }
+            done += step.completed.len();
+        }
+    }
+    (tokens, steps)
+}
+
+/// Three requests: the capture's prompt, whose list a drafter follows,
+/// asked for the most, and two of the same tokens from other starting
+/// points, which share no prefix with it, asked for less.
+fn three(capture: &[i32]) -> Vec<(Vec<i32>, u32)> {
+    let from = |by: usize| -> Vec<i32> {
+        capture
+            .iter()
+            .cycle()
+            .skip(by)
+            .take(capture.len())
+            .copied()
+            .collect()
+    };
+    vec![(capture.to_vec(), 128), (from(5), 24), (from(11), 48)]
 }
 
 #[test]
@@ -313,6 +380,51 @@ fn a_drafter_keeps_its_window_through_a_long_sequence() {
     assert!(
         drafted.1 * 4 < plain.1 * 3,
         "the drafter saved fewer than a quarter of the steps ({} against {})",
+        drafted.1,
+        plain.1
+    );
+}
+
+/// Three requests at once with a drafter: while two or three decode they
+/// step together without drafting, tapped, and the last one left drafts
+/// on the context those plain steps kept. Every token is plain decoding's,
+/// and the drafted engine takes fewer steps.
+#[test]
+fn sequences_decoding_together_draft_only_when_one_is_left() {
+    let _resident = RESIDENT_MODEL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((model_path, model, drafter, capture)) = served() else {
+        return;
+    };
+    let requests = three(&capture);
+    let serving = |speculation, dflash_gguf| ServingConfig {
+        snapshot_slots: SnapshotArenaSize::NONE,
+        speculation,
+        dflash_gguf,
+        ..ServingConfig::new(2048)
+    };
+    let plain = {
+        let mut engine = engine_slots(&model_path, &model, serving(Speculation::None, None), 3);
+        serve_together(&mut engine, &requests, 1)
+    };
+    let drafted = {
+        let mut engine = engine_slots(
+            &model_path,
+            &model,
+            serving(Speculation::DFlash, Some(drafter)),
+            3,
+        );
+        serve_together(&mut engine, &requests, 1)
+    };
+    println!(
+        "three requests of {:?} tokens: {} steps plain, {} with a drafter",
+        plain.0.iter().map(Vec::len).collect::<Vec<_>>(),
+        plain.1,
+        drafted.1
+    );
+    assert_eq!(drafted.0, plain.0, "the drafter changed the tokens");
+    assert!(
+        drafted.1 * 10 < plain.1 * 9,
+        "the last request left saved too few steps ({} against {})",
         drafted.1,
         plain.1
     );

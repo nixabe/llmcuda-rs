@@ -307,6 +307,67 @@ pub fn dequantize_q4_k(block: &BlockQ4K) -> [f32; QK_K] {
     y
 }
 
+/// `q * d1 + m1` rounded once to binary16, to nearest with ties to even, as
+/// `fma.rn.f16` does. Every binary16 is a whole number of its smallest step,
+/// 2^-24, so the exact sum is one too, and it is rounded as an integer:
+/// to `11` significant bits, or none lost below 2^-14. A zero is `-0` only
+/// when both addends are.
+fn fma_f16(q: u8, d1: f16, m1: f16) -> f16 {
+    assert!(
+        d1.is_finite() && m1.is_finite(),
+        "a Q4_K scale is not finite"
+    );
+    let units = |h: f16| (f64::from(h.to_f32()) * 16_777_216.0) as i64;
+    let n = i64::from(q) * units(d1) + units(m1);
+    if n == 0 {
+        let negative = d1.is_sign_negative() && m1.is_sign_negative();
+        return if negative { f16::NEG_ZERO } else { f16::ZERO };
+    }
+    let mag = n.unsigned_abs();
+    let shift = (64 - mag.leading_zeros()).saturating_sub(11);
+    let mut kept = mag >> shift;
+    if shift > 0 {
+        let rest = mag & ((1u64 << shift) - 1);
+        let half = 1u64 << (shift - 1);
+        if rest > half || (rest == half && kept & 1 == 1) {
+            kept += 1;
+        }
+    }
+    // A binary16 value, so exact in f32 and through the conversion.
+    let value = (kept << shift) as f64 / 16_777_216.0;
+    let h = f16::from_f32((if n < 0 { -value } else { value }) as f32);
+    assert!(h.is_finite(), "a Q4_K value overflows binary16");
+    h
+}
+
+/// A whole Q4_K row as the binary16 values the tensor-core GEMMs stage it
+/// as: each 32-element group's `d * sc` and `-dmin * m` formed in fp32 and
+/// rounded to binary16, then `q * d1 + m1` as one binary16 fused
+/// multiply-add — one rounding of the exact value.
+pub fn half_row_q4_k(bytes: &[u8]) -> Result<Vec<f32>, BlockSizeError> {
+    whole_blocks(bytes, BLOCK_Q4_K_BYTES, "q4_K row")?;
+    let mut out = Vec::with_capacity(bytes.len() / BLOCK_Q4_K_BYTES * QK_K);
+    for raw in bytes.as_chunks::<BLOCK_Q4_K_BYTES>().0 {
+        let block = BlockQ4K::from_bytes(raw)?;
+        let (d, dmin) = (block.d.to_f32(), block.dmin.to_f32());
+        let mut y = [0.0f32; QK_K];
+        for g in 0..4 {
+            let q = &block.qs[g * 32..g * 32 + 32];
+            for sub in 0..2 {
+                let (sc, m) = get_scale_min_k4(2 * g + sub, &block.scales);
+                let d1 = f16::from_f32(d * f32::from(sc));
+                let m1 = f16::from_f32(-dmin * f32::from(m));
+                for l in 0..32 {
+                    let code = if sub == 0 { q[l] & 0x0F } else { q[l] >> 4 };
+                    y[g * 64 + sub * 32 + l] = fma_f16(code, d1, m1).to_f32();
+                }
+            }
+        }
+        out.extend_from_slice(&y);
+    }
+    Ok(out)
+}
+
 /// A Q5_K superblock: as Q4_K plus one extra high bit per element, in a
 /// separate 32-byte plane.
 ///
@@ -576,6 +637,44 @@ mod tests {
     use super::*;
     use crate::compare::compare;
     use crate::rng::Xorshift64Star;
+
+    /// `fma_f16` is the binary16 nearest the exact `q * d1 + m1`, ties to
+    /// even, over random binary16 operands of every binade (subnormals,
+    /// sums that carry into the next binade, addends far apart): against the
+    /// nearest of the three neighbours of a twice-rounded guess.
+    #[test]
+    fn the_staged_q4_k_fma_rounds_once() {
+        let mut rng = Xorshift64Star::new(0x4b16);
+        let mut checked = 0;
+        while checked < 200_000 {
+            let d1 = f16::from_bits((rng.next_u64() & 0x7bff) as u16);
+            let m1 = f16::from_bits((rng.next_u64() & 0xfbff) as u16);
+            let q = (rng.next_u64() & 15) as u8;
+            let exact = f64::from(q) * f64::from(d1.to_f32()) + f64::from(m1.to_f32());
+            if exact.abs() >= 65504.0 {
+                continue;
+            }
+            let guess = f16::from_f32(exact as f32).to_bits() as i32;
+            let best = (guess - 1..=guess + 1)
+                .filter(|&b| (0..=0xffff).contains(&b))
+                .map(|b| f16::from_bits(b as u16))
+                .filter(|h| h.is_finite() && (h.to_f32() >= 0.0) == (exact >= 0.0))
+                .min_by(|a, b| {
+                    let da = (f64::from(a.to_f32()) - exact).abs();
+                    let db = (f64::from(b.to_f32()) - exact).abs();
+                    da.total_cmp(&db)
+                        .then((a.to_bits() & 1).cmp(&(b.to_bits() & 1)))
+                })
+                .unwrap();
+            let got = fma_f16(q, d1, m1);
+            assert_eq!(
+                got.to_f32(),
+                best.to_f32(),
+                "{q} * {d1} + {m1} = {exact}: {got} against {best}"
+            );
+            checked += 1;
+        }
+    }
 
     #[test]
     fn q8_0_round_trip_stays_within_the_formats_quantization_step() {

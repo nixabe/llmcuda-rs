@@ -2,8 +2,9 @@
 //! (`llmcuda_kernels::muse`, `::norm`, `::quant`): the embedding and its
 //! norm, the norms and residuals between the products, the head norms with
 //! the rotation and the cache append, SwiGLU, the logit cap, the decode
-//! Q4_K product, and attention at prefill and decode width, on linear and
-//! ring caches, with and without a window.
+//! Q4_K product, the Q4_K weights in binary16 for the prefill GEMM, and
+//! attention at prefill and decode width, on linear and ring caches, with
+//! and without a window.
 //!
 //! Attention is held to the rounding of binary16 probabilities; the norms
 //! and the product to fp32 reassociation. The decode product and the decode
@@ -469,6 +470,56 @@ fn the_decode_product_matches_and_is_batch_invariant() {
                 );
             }
         }
+    }
+}
+
+/// The Q4_K weights in binary16 for the library GEMM are, bit for bit, the
+/// values the tensor-core GEMM stages (`quant::half_row_q4_k`): quantizer
+/// output, and raw bytes whose scales and minima take every six-bit value
+/// and both halves of the packing.
+#[test]
+fn q4k_in_binary16_is_what_the_gemm_stages() {
+    let Some(ctx) = device() else { return };
+    let stream = Cuda::default_stream(&ctx);
+    let k = MuseKernels::new(&ctx).expect("kernels compile");
+    let mut rng = Xorshift64Star::new(0x3e5e_0017);
+    let (n_rows, kk) = (40usize, 6656usize);
+    let (mut bytes, values) = q4k_matrix(&mut rng, n_rows - 8, kk);
+    for _ in 0..8 * kk / 256 {
+        let d = half::f16::from_f32(rng.next_f32_range(1e-4, 2e-2)).to_bits();
+        let dmin = half::f16::from_f32(rng.next_f32_range(1e-4, 2e-2)).to_bits();
+        bytes.extend_from_slice(&d.to_le_bytes());
+        bytes.extend_from_slice(&dmin.to_le_bytes());
+        bytes.extend((0..140).map(|_| rng.next_u64() as u8));
+    }
+    let want = quant::half_row_q4_k(&bytes).expect("whole blocks");
+    // The staging is the dequantization to within binary16 rounding of the
+    // scale, the minimum and the sum: an ulp of the larger of each 32-block's
+    // terms, which is the block's largest magnitude, not the value's own.
+    for (hs, vs) in want.chunks(32).zip(values.chunks(32)) {
+        let scale = vs.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        for (h, v) in hs.iter().zip(vs) {
+            assert!((h - v).abs() <= 2e-3 * scale, "{h} against {v}");
+        }
+    }
+    let d_w = Cuda::upload(&stream, &bytes).unwrap();
+    let mut out = Cuda::alloc_zeros::<u16>(&stream, n_rows * kk).unwrap();
+    // Whole, and as the two halves a library call takes it in.
+    for (row0, rows) in [(0, n_rows), (0, n_rows / 2), (n_rows / 2, n_rows / 2)] {
+        k.q4k_half(&stream, &d_w, row0, &mut out, rows, kk).unwrap();
+        let got = Cuda::download(&stream, &out).unwrap();
+        let want = &want[row0 * kk..(row0 + rows) * kk];
+        let wrong = got[..rows * kk]
+            .iter()
+            .zip(want)
+            .filter(|&(g, w)| *g != to_f16_bits(*w))
+            .count();
+        assert_eq!(
+            wrong,
+            0,
+            "rows {row0}..: {wrong} of {} weights differ",
+            want.len()
+        );
     }
 }
 

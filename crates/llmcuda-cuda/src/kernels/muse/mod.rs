@@ -1,8 +1,9 @@
 //! Launchers for the `muse-glimmer` kernels (Muse Glimmer 1.5).
 //!
-//! The model's contractions at prefill width run on [`super::hgemm`]; what
-//! is here is everything between them, the decode-width Q4_K product, and
-//! attention. The CPU references are `llmcuda_kernels::muse`,
+//! The model's contractions at prefill width run on [`super::hgemm`], or on
+//! the vendor library over the binary16 a Q4_K matrix becomes here
+//! ([`MuseKernels::q4k_half`]); what is here besides is everything between
+//! them, the decode-width Q4_K product, and attention. The CPU references are `llmcuda_kernels::muse`,
 //! `llmcuda_kernels::norm` and `llmcuda_kernels::quant`; each method names
 //! what it computes. Shapes are row-major `[rows][width]` unless said
 //! otherwise.
@@ -82,7 +83,8 @@ const SRC: &str = concat!(
     "\n",
     include_str!("ops.cuh"),
     include_str!("attn.cuh"),
-    include_str!("gemv.cuh")
+    include_str!("gemv.cuh"),
+    include_str!("half.cuh")
 );
 
 /// Keys one split of the decode attention takes at `visible` keys: a
@@ -189,6 +191,7 @@ pub struct MuseKernels {
     attn_prefill: CudaFunction,
     attn_decode: CudaFunction,
     attn_combine: CudaFunction,
+    q4k_half: CudaFunction,
 }
 
 fn opt_out<'a, T>(o: &'a Option<&mut CudaSlice<T>>, null: &'a u64) -> OptArg<'a, T> {
@@ -283,6 +286,7 @@ impl MuseKernels {
             attn_prefill: k("muse_attn_prefill")?,
             attn_decode: k("muse_attn_decode")?,
             attn_combine: k("muse_attn_combine")?,
+            q4k_half: k("muse_q4k_half")?,
         })
     }
 
@@ -569,6 +573,39 @@ impl MuseKernels {
         // SAFETY: a block a row below `rows`, inside the lengths checked
         // above.
         unsafe { l.launch(cfg((rows, 1, 1), ROW_THREADS, 0)) }?;
+        Ok(())
+    }
+
+    /// Rows `row0 .. row0 + n_rows` of a Q4_K matrix `w` `[..][k]`, the
+    /// file's layout, as binary16 `out` `[n_rows][k]`: the values the
+    /// tensor-core GEMM (`hgemm`) stages them as, for a library GEMM to
+    /// contract. `k` is a multiple of 256.
+    #[allow(clippy::too_many_arguments)]
+    pub fn q4k_half(
+        &self,
+        stream: &Arc<CudaStream>,
+        w: &CudaSlice<u8>,
+        row0: usize,
+        out: &mut CudaSlice<u16>,
+        n_rows: usize,
+        k: usize,
+    ) -> Result<(), InklingError> {
+        if !k.is_multiple_of(256) {
+            return Err(InklingError::Shape("a Q4_K row is whole superblocks"));
+        }
+        need("q4k_half w", w.len(), (row0 + n_rows) * k / 256 * 144)?;
+        need("q4k_half out", out.len(), n_rows * k)?;
+        let subblocks = n_rows * k / 32;
+        if subblocks == 0 {
+            return Ok(());
+        }
+        let (row0_i, sub_i, k_i) = (row0 as i64, subblocks as i64, k as i32);
+        let mut l = Cuda::launch(stream, &self.q4k_half);
+        l.arg(w).arg(&mut *out).arg(&row0_i).arg(&sub_i).arg(&k_i);
+        // SAFETY: a thread a sub-block below `subblocks`, each reading its
+        // superblock of rows `row0 ..` and writing its 32 outputs, inside the
+        // lengths checked above.
+        unsafe { l.launch(cfg((subblocks.div_ceil(256), 1, 1), 256, 0)) }?;
         Ok(())
     }
 

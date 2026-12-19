@@ -1337,3 +1337,107 @@ over that, so a step's attention does not grow with the context.
   [BENCHMARKS.md](BENCHMARKS.md#qwen4-35b-a3b-qwen4exp) has the table and
   what the remaining gaps are made of.
 
+
+# Muse Glimmer 1.5 30B (`muse-glimmer`)
+
+[`unsloth/Muse-Glimmer-1.5-30B-GGUF`](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF),
+`general.architecture = muse-glimmer`, in `UD-Q4_K_XL` (14.60 GiB of
+tensors). A dense transformer whose layers alternate a sliding window with
+full attention. It has its own forward (`llmcuda_engine::muse`), kernels
+(`llmcuda_cuda::kernels::muse`) and serving runtime, behind the shared
+scheduler, pager and HTTP surface. The arithmetic follows llama.cpp's
+`src/models/muse-glimmer.cpp` at `79513e8`. **Qwen3.6 remains the
+engine's target.** How it compares with llama.cpp is in
+[BENCHMARKS.md](BENCHMARKS.md#muse-glimmer-15-30b-muse-glimmer).
+
+## Structure
+
+| Property | Value |
+| --- | --- |
+| Layers | 52: three sliding-window layers, then one full-attention layer, repeating (13 full) |
+| Hidden / FFN | 6,656 / 19,968, one SwiGLU MLP per layer |
+| Attention | 32 Q heads, 2 KV heads, head dim 128; an RMS norm on each query and key head; the output gated by `sigmoid` of a projection of its own (`attn_gate`) |
+| Sliding layers | a window of 2,048 positions, its own included; RoPE `NORM` (adjacent pairs) over the whole head, base 500,000 |
+| Full layers | every earlier position, and **no position embedding** at all |
+| Norms | sandwich: a pre-norm (eps 1e-5) and a post-norm (eps 1e-8, not the file's) around both the attention and the MLP; the token embedding is RMS-normalized with no weight |
+| Head | untied `output.weight`; logits times 0.19611613 (`1/sqrt(26)`), then soft-capped at 20 |
+| Context | 1,048,576 trained |
+| Vocabulary | 202,048; BOS `<\|begin_of_text\|>`, end of turn `<\|eot\|>` |
+
+`ModelConfig::from_gguf` returns the usual configuration with
+[`MuseConfig`](../crates/llmcuda-model/src/muse.rs) in `muse`; the sliding
+pattern is the file's `attention.sliding_window_pattern`, one bool a layer.
+
+## Formats
+
+Every matrix of `UD-Q4_K_XL` is Q4_K, the norms F32. The forward reads
+Q4_K and nothing else, and refuses another matrix format at load. The
+query, gate, key and value projections are stacked into one matrix at
+load, and the MLP's gate and up into another; the bytes are the file's.
+
+Prefill contracts the projections on the tensor cores in fp16 with fp32
+sums: a piece of 512 rows or more through cuBLASLt, each weight first
+turned into the binary16 `hgemm` would stage it as, in one 254 MiB scratch
+(`muse::library`); a narrower one through `kernels::hgemm`, shared with
+the other dense models. Attention is fp16 with fp32 accumulation. A
+decode step contracts the projections on integer dot products against
+activations rounded to 22 bits a block of 32 (`muse/gemv.cuh`, the form
+of `kernels::moe_kq`'s narrow pass), and its attention on the tensor
+cores. The caches are fp16; a q8_0 cache is refused.
+
+**Precision follows the route.** A decode row's bits do not depend on the
+rows beside it. A prefill row's do depend on the piece's width, by the
+summation order the library or `hgemm`'s split chooses for that shape; a
+prompt cut into the same pieces gives the same bits, which is what prefix
+reuse relies on.
+
+## Three sequences of half a million on one card
+
+Only a full layer's cache grows with the sequence: 13 layers × 2 KV heads
+× 128 × 2 (key, value) × 2 bytes = **13 KiB a position**. A sliding layer
+keeps a ring of the window plus a pass's rows, 156 MiB a sequence for all
+39. So three sequences of 524,288 positions want 19.5 GiB of linear cache
+and 0.5 GiB of rings beside 14.6 GiB of weights:
+
+```sh
+llmcuda -m Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf -c 1572864 -s 3
+```
+
+plans 37.25 GiB of the 47.27 a Quadro RTX 8000 has free, and pins about
+25 GiB of host memory, sized from what the host has available, for the
+checkpoints prefix reuse restores from.
+What it was run with is in
+[BENCHMARKS.md](BENCHMARKS.md#three-sequences-of-524288-on-the-card).
+
+Positions past 500,000 on a sliding layer rotate by angles of about 5e5
+radians in its fastest pair; the rotation is computed so that the phase
+survives there (`muse_qk`, tested at position 600,123).
+
+## Chat format
+
+The file's template is a harmony-like header format, rendered by the
+server's Jinja (`--no-jinja` is refused):
+`<|start|>assistant to=R<|message|>…<|eom|>`, the turn closed by `<|eot|>`.
+The recipient routes the text: `to=self` is reasoning, `to=user` (or none)
+and `to=commentary` are content, and any other recipient, when tools were
+offered, is a tool call whose body is ATEM markup
+(`<atem:invoke name="…"><atem:parameter name="…">…`), typed by the tool's
+schema (`http::tools::parse_atem_call`). Reasoning effort is the
+template's `reasoning_effort` (low, medium, high, xhigh — its default);
+turning thinking off sends `low`, the least it has, since the template has
+no off. The template writes the BOS itself.
+
+## What exists, and what does not
+
+- **Forward**: `MuseModel`, `MusePass` and `MuseState`. A prefill pass is
+  built for a width and runs any piece up to it; a decode step advances up
+  to eight sequences as rows of one pass, and a row's arithmetic does not
+  depend on the rows beside it.
+- **Serving**: `llmcuda_engine::muse::serve`, the device thread's runtime
+  for this architecture. Prefix reuse by `qwen4exp`'s route: an ended
+  sequence stays resident, with host checkpoints of its rings at the
+  retention boundaries it passed.
+- **Not implemented**, and refused at startup or admission rather than
+  approximated: speculative decoding (no drafter; `--spec-type none`),
+  images (`--mmproj`), a quantized KV cache, the shared prefix tree's
+  snapshots, decision requests, and every matrix format but Q4_K.

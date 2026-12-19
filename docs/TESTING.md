@@ -501,6 +501,38 @@ from there, the same over sparse positions as dense. The reference against
 llama.cpp at that depth is 0.990 at the logits, so most of the device's
 distance from llama.cpp there is llama.cpp's.
 
+## The sliding-window architecture (`muse-glimmer`)
+
+Muse Glimmer has kernels of its own (`llmcuda_cuda::kernels::muse`), a CPU
+reference for each (`llmcuda_kernels::muse`), and a forward checked against
+llama.cpp layer by layer.
+
+| Test | What it asserts | Needs |
+| --- | --- | --- |
+| `llmcuda-kernels` `muse` unit tests, and `quant`'s `the_staged_q4_k_fma_rounds_once` | The reference's NORM rotation (adjacent pairs, norms kept, scores that depend on distance alone), its window, and the logit cap; the binary16 fused multiply-add the Q4_K staging reference rounds with, once, against the nearest binary16 over 200,000 operand sets of every binade | nothing |
+| `llmcuda-model/tests/real_muse_config.rs` | The file's geometry, sliding pattern, epsilons, logit scale and cap, and every tensor at the shape the configuration predicts | the model |
+| `llmcuda-engine/tests/muse_kernels_differential.rs` | Every kernel against its reference: the embedding gather and norm; the norms and the sandwich residual; head norms with the rotation and the cache append — on a linear cache, a ring that wraps, and at position 600,123, where fp32 angles would have lost the phase; SwiGLU, the logit cap and the argmax; the decode GEMV at one to eight rows (max-abs within 2e-5 of the output's scale, row 0's bits the same at every width), including a block of zeros and one outlier block; that SwiGLU and the attention combine leave exactly the planes `quantize` makes of their fp32 output; a Q4_K matrix in binary16 for the library GEMM, every weight's bits the reference's (`quant::half_row_q4_k`), whole and in halves, over quantizer output and raw bytes whose scales and minima take every value; prefill attention on linear and ring caches, with and without a window; decode attention from 1 to 547 splits a row, against the reference and bit for bit alone against in a batch | a device |
+| `llmcuda-engine/tests/muse_forward.rs` | The device forward against a llama.cpp capture at every layer's output (cosine at least 0.9995) and the logits (0.9999, the same argmax); a prompt in three pieces and its last four tokens as decode steps against one pass; three sequences at different depths decoding together against each alone, bit for bit; a 700-row piece through the library GEMM against the same piece through `hgemm` at five layers and the logits (0.99999, the same argmax) | a device, the model and its capture |
+| `llmcuda-engine/tests/muse_serve.rs` | Requests through `Engine`: two copies of the capture prompt and a stranger served together — the first token llama.cpp's argmax, the copies alike, each the same alone as in company; a prompt that shares 2,100 tokens with a longer one resumes at the checkpoint that one left at 2,048 and generates a cold prefill's tokens bit for bit; a conversation's next turn resumes in place and goes on as the first sequence did | a device, the model; its capture for the first |
+| `llmcuda-server` `muse_template_renders_tools_a_call_and_its_named_result`, `an_atem_call_is_typed_by_its_schema` | The file's template through the server's Jinja with tools, an assistant tool call and its result; an ATEM call parsed into arguments typed by the tool's schema | the model (the first), nothing (the second) |
+
+`LLMCUDA_MUSE_MODEL` overrides the model path; the capture is
+`.golden/muse-golden.bin`, made with `tools/oracle/capture` against a
+llama.cpp that knows the architecture (`79513e8` or later) — the command is
+at the top of `muse_forward.rs`.
+
+What these gates do not say: llama.cpp quantizes activations to int8 in its
+quantized matmuls and the engine's prefill rounds them to fp16, so the
+layer outputs agree at a cosine near 0.99999, not to the bit. The decode
+step is not compared with llama.cpp directly; it is compared with the
+engine's own prefill, which is. The capture is 19 tokens, so the
+llama.cpp comparison runs `hgemm` only; the library route is held to
+`hgemm`, not to llama.cpp. The chat format through a live HTTP server
+was tried by hand, not checked by a test: reasoning comes back apart from
+the answer, and a tool call came back as `tool_calls` with its arguments
+typed, then its result fed back was answered from — one weather tool,
+greedy.
+
 ## Serving acceptance status
 
 Stated plainly, because a gap you know about is manageable and one you assume

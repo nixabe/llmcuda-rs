@@ -13,6 +13,7 @@ behind it, and two durable lists: **WHY** and **WHY NOT**.
 | Model | `Qwen3.6-35B-A3B-UD-Q6_K_XL.gguf` — 30.36 GiB, 35.51 B params |
 | Second model | `Qwen3.8-27B-UD-Q8_K_XL.gguf` (`qwen35`, dense) — 29.30 GiB, 26.90 B params |
 | Third model | `Inkling-2-Mini-UD-Q4_K_XL.gguf` (`inkling2_loop`) — its own section below |
+| Fourth model | `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` (`muse-glimmer`, dense) — 14.60 GiB, its own section below |
 
 llama.cpp at its own best settings, three parallel sequences, one card:
 
@@ -854,6 +855,92 @@ step: 1.0 ms against 0.7 at the card's 640 GB/s) and the LM head (Q5_K,
 0.35 GB: 0.85 ms against 0.55); the routed experts are about 2 ms of
 device time a step for about 0.35 GB of weights. Enqueuing a step costs the host
 about 1.9 ms of the 9–10, so the step is the device's.
+
+## Muse Glimmer 1.5 30B (`muse-glimmer`)
+
+**Ahead of llama.cpp in every cell measured: prefill 1.5–1.7×, decode
+1.03–1.12×.** The decode margins at one sequence are thin: parity to keep,
+not headroom. Another model, so nothing here is comparable to the standing
+table.
+
+`UD-Q4_K_XL`, GPU 0 of the three (GPUs 1 and 2 held an idle server),
+llama.cpp `79513e8` built for sm_75, all in one hour. The engine is
+`bench_muse` at `9938230`; llama.cpp is `llama-bench` and `llama-batched-bench` at
+`-fa 1 -ub 2048 -b 2048`, its best here (a 2,048-token prompt is one
+ubatch at any larger `-ub`). Three rounds alternating, the range over
+rounds; a cell marked *once* ran once, for its cost.
+
+```sh
+bench_muse 2048 64 1,3 [depth]          # LLMCUDA_BENCH_FAKE_DEPTH=1 claims the depth
+bench_muse 32768 64 3                   # three prompts prefilled for real
+llama-bench -m <file> -ngl 99 -fa 1 -ub 2048 -b 2048 -p 2048 -n 64 [-d depth]
+llama-batched-bench -m <file> -ngl 99 -fa on -ub 2048 -b 2048 -npp 2048 -ntg 64 -npl 1,3
+llama-batched-bench -m <file> -ngl 99 -fa on -ub 2048 -b 2048 -c 98688 -npp 32768 -ntg 64 -npl 3
+```
+
+| Cell | llmcuda | llama.cpp | ratio |
+| --- | ---: | ---: | ---: |
+| Prefill 2,048, N=1, tok/s | 1,363–1,417 | 882–891 | 1.53–1.61 |
+| Prefill 2,048 each, N=3, aggregate | 1,303–1,362 | 839–863 | 1.51–1.62 |
+| Decode N=1 after 2,048 | 34.78–35.03 | 33.70–33.73 | 1.03–1.04 |
+| Decode N=3 after 2,048 each, aggregate | 77.9–80.6 | 72.1–72.4 | 1.08–1.12 |
+| Prefill 2,048 at 32,768 | 1,122–1,123 | 675–680 | 1.65–1.66 |
+| Decode N=1 at 32,768 | 33.63–33.65 | 32.29–32.38 | 1.04 |
+| Prefill 3 × 32,768 from empty, aggregate | 1,166–1,167 | 726–733 | 1.59–1.61 |
+| Decode N=3 after 32,768 each, aggregate | 73.75–73.78 | 66.81–66.95 | 1.10 |
+| Prefill 2,048 at 131,072 | 765–784 | 482 *once* | 1.59–1.63 |
+| Decode N=1 at 131,072 | 31.24–31.31 | 29.60 *once* | 1.06 |
+| Decode N=3 at 131,072 each, aggregate | 64.85–64.98 | not measured | |
+
+- Of llama.cpp's two tools, the better is quoted: `llama-batched-bench`'s
+  prefill (882–891 against `llama-bench`'s 861–867) and `llama-bench`'s
+  decode (33.70–33.73 against 33.51–33.59).
+- At 32,768 and 131,072 the engine claims the depth
+  (`LLMCUDA_BENCH_FAKE_DEPTH`) rather than prefilling it: what a step costs
+  does not depend on what the cached keys hold. `llama-bench` prefills its
+  depth. The engine's decode follows its 2,048-token prefill, so it runs
+  2,048 positions deeper than `llama-bench`'s.
+- The 3 × 32,768 rows prefill for real on both sides, from empty, in
+  pieces (engine) and ubatches (llama.cpp) of 2,048.
+
+The prefill margin is the library GEMM's (WHY, "a wide prefill is the
+library's") and, at depth, the attention's: what 131,072 positions add
+to a 2,048-token pass (13 full layers, 5.8e13 floating-point
+operations) takes 1.17 s here and 1.89 in llama.cpp (`llama-bench`'s two
+depths), about 49 TFLOP/s against 30. A decode step at one sequence reads
+its 14.9 GB of weights in 28.6 ms, 521 GB/s, 86% of the card's measured
+604.5; what is left of that margin is small (WHY, "a decode step is one
+row of a dense model").
+
+### Three sequences of 524,288 on the card
+
+**Three sequences of 524,288 positions fit one Quadro RTX 8000, and three
+prompts of 511,000 tokens each, prefilled together, each return the one
+sentence placed 5% of the way in.** Not compared with llama.cpp at this
+depth: these are the engine's own figures, one session through the
+server, the engine at `201af15`.
+
+```sh
+llmcuda -m <file> -c 1572864 -s 3
+python3 tools/serving/long_needles.py --port <port> --tokens 515000
+```
+
+The plan is 37.25 GiB of the 47.27 the card has free; the card holds
+**35.7 GiB** with the three sequences on it (`nvidia-smi`). Greedy,
+`reasoning_effort` low:
+
+| Cell | |
+| --- | --- |
+| Prompts | 511,798, 511,703 and 511,383 tokens, nothing reused |
+| Prefill of all three together, to the first token | 3,142 s, 488 tok/s aggregate |
+| Decode N=3 after them, streamed, each | 15.13–15.21 tok/s, 45.5 aggregate |
+| Passphrases returned | 3 of 3, the answer the passphrase alone |
+
+A pass of three 2,048-token pieces took 12.6 s on average here (3,142 s
+over 250), against 4.5–4.7 s from empty: at this depth most of prefill is
+the full layers' attention, which the library route does not touch. A
+decode step reads 20.4 GB of cache (1,534,884 positions at 13 KiB) and
+14.9 GB of weights in 66 ms, 536 GB/s, 89% of the card's measured 604.5.
 
 ## Serving concurrent sessions
 
@@ -2081,6 +2168,71 @@ the kernels they replace, so the logits are not the earlier build's bits:
 64 greedy steps matched the earlier build's at 2,048 positions, one
 sequence or three, and parted from them at 32,768.
 
+## `muse-glimmer`: a decode step is one row of a dense model, so contract it as integers and feed it from shared memory
+
+The decode GEMV turned each four-bit code into a float and multiplied it
+into fp32 activations, a warp an output row: about seven instructions a
+weight, 70–72 ms a step at one sequence and 181 at three — the step of
+three 2.5 times the step of one, so it was bound by instructions, not by
+the 14.9 GB it reads. It now has `kernels::moe_kq`'s narrow form, which is
+llama.cpp's `vec_dot_q4_K_q8_1` at 22 bits where that has 8: activations
+rounded a block of 32 to three byte planes, three `dp4a` for four weights,
+exact integer sums; 31.0 and 39.5 ms.
+
+Then three things the per-kernel profile showed, each an ablation before
+it was a change:
+
+- **The activations were read more than the weights.** Every warp read the
+  planes for its own rows from L2: 100 MB a step for the down
+  projection's 75 MB of weights at one row. A trip's two superblocks are
+  the same for all four warps of a block, so the one-row kernel stages them
+  in shared memory, double buffered by hand: the down projection 141 → 130
+  us a layer, the step 29.5 → 28.7 ms. Past one row the kernel is bound by
+  its instructions again and the barrier costs more than the reads (WHY
+  NOT).
+- **The decode attention's splits stored from fragment order.** 64 scalar
+  stores a lane, each touching 32 lines, were more than half the kernel at
+  2,048 positions. A block's four splits now merge in shared memory, in
+  split order, and leave with whole-line stores: 17.9 → 9.9 us a layer at
+  one sequence, 37.8 → 17.0 at three.
+- **A row kernel at one row is one block.** `muse_post` ran its two
+  reductions on one SM of 72; 1,024 threads of eight values where 256 held
+  32 took it 12.6 → 6.2 us, a hundred and four times a step. For the same
+  reason it does not write the GEMV's planes itself (WHY NOT); SwiGLU and
+  the attention combine, many blocks a row, do.
+
+A row's arithmetic does not depend on the rows beside it, and every one of
+these keeps that: a tile's shape and the staging may change with the width,
+the order a row's sums are taken in may not, which is what ruled out
+splitting `k` across a block's warps (WHY NOT).
+
+## `muse-glimmer`: a wide prefill is the library's, once the weight is binary16
+
+A 2,048-row prefill pass was 89% one kernel, `hg_q4k_256`: the Q4_K
+tensor-core GEMM ran the four projections at 54–59 TFLOP/s, its ceiling on
+the 27B's shapes as well. cuBLASLt runs the same shapes at 86–95 over
+binary16 weights, fp16 in and fp32 sums and out, as `hgemm`'s. The weights
+are 14.6 GiB of Q4_K, which as binary16 would not fit beside the caches
+(Clef's opt-in keeps resident copies; it is 9 B). But a matrix turned into
+binary16 just before its contraction costs its bytes once at 490 GB/s, and
+the contraction reads them 2,048 times over.
+
+So a piece of 512 rows or more has each weight turned into binary16 in one
+254 MiB scratch, the values `hgemm` would stage bit for bit
+(`MuseKernels::q4k_half`), and contracted by the library, gate and up as
+their two halves. `bench_muse_gemm`, a layer's four projections with the
+conversion counted: 0.78× at 256 rows, 1.05× at 512, 1.35× at 1,024, 1.41×
+at 2,048. In the model (`bench_muse`, three interleaved pairs): prefill
+1.33–1.35× at one sequence and 1.40–1.42× at three from empty, 1.35× at
+32K, 1.22× at 128K, where attention is a larger part of the pass.
+
+Every plan is made with the pass, for every width a piece is padded to, a
+multiple of 64 rows, so nothing is planned or allocated while it runs. The
+library picks its summation order by shape, so a prefill row's bits depend
+on its piece's width; on ordinary text the two routes agree at cosine
+0.9999999 at every layer, as `hgemm` agrees with itself across a cut
+(`a_wide_piece_through_the_library_follows_hgemm`).
+
 # WHY NOT
 
 Everything below was built or derived far enough to measure, and rejected. It is recorded so it is not re-attempted; several have been proposed twice.
@@ -2686,6 +2838,12 @@ Each row gives the decisive measurement and why it lost.
 | Split-K wherever wave arithmetic said it pays | Splitting any ragged-last-wave grid lost in the harness: 10,240×5,120 split 2/3/4 **1.02 / 1.11 / 1.15 ms** against **0.98** unsplit; 12,288×5,120 split 3 **1.26** against **1.11**. Splitting only under 1.25 waves at an 8% price won all six interleaved pairs on GPU 1: 512 tokens **834.0 → 845.0 tok/s**, 1,536 tokens **774.3 → 821.8**. |
 | TensorRT 11.4 as the prefill trunk on sm_75 | Probed with `trt_probe` on GPU 0. `IAttention` refuses to build below compute capability 8.0, decomposable or not, so TensorRT has no attention to offer these cards. Blockwise INT4 dequantize is rejected ("requires int8 or fp8e4m3 or fp4e2m1"). INT8 block-32 and INT4 per-channel dequantize build and are correct, but each runs as its own kernel ahead of an fp16 GEMM, so the fp16 weight is rebuilt every pass. That leaves TensorRT GEMMs between plugins over the engine's own kernels; the next row measures them. |
 | TensorRT-native fp16 projections (`bench_trt_gemm`) | Fast, but outside the fp16 GEMM contract. Summed over the 130 Q8_0 mixer projections of a pass (GPU 0, five rotated rounds, medians): **84.5 / 233.2 ms** at 2,048 / 6,144 tokens with exact-shape profiles and **79.3 / 234.2** with one dynamic profile, against the int8 split path's **143.0 / 414.2** and `hgemm`'s **107.8 / 297.3**. A strongly typed MatMul writes fp16, so `attn_k`/`attn_v` miss the contract on every TensorRT arm (**3.09e-2** against **2.52e-2**), and with fp16 weights so do `attn_gate` (**4.64e-2** against **2.54e-2**) and `attn_qkv` (**2.81e-2** exact, **6.61e-2** dynamic, against **2.52e-2**). Which fp16-weight arms miss moved between two runs of the bench, since the builder picks its tactics by timing; `attn_k`/`attn_v` missed in both. Exact profiles also change a row's result with batch width on all four shapes. Dequantized weights are slower than fp16 ones (INT8 block **88.1**, INT4 per-channel **89.0 ms** at 2,048), and INT4 costs cosine **0.9975**. The projections are **26%** of kernel time in an N=3 2K pass and **20%** across a 32K prefill, so even the fastest arm could have returned only about 12% of a 2K pass and 10% at 32K. The engine's own `hgemm` already returns 3.6–5.5% end to end, with no second runtime (WHY, "on dense projections, fp16 tensor cores beat integer ones"). |
+| `muse-glimmer` decode GEMV with `k` split across a block's warps (two or four warps sharing a group of output rows, their sums added in warp order); the split must be a function of the matrix, not of the width, for a row's bits to stay the same in any batch | nsys, a layer, four warps: at one row the down projection **141 → 130 us** but the qkvg projection 60 → 62; at three rows every narrow shape slower — down **169 → 188**, qkvg **77 → 93**. Whole steps at 16 positions: 28.8 against 29.1–29.3 ms at one row, **38.6 against 35.7–36.6** at three; two warps, no gain at one row and slower at three. Three rows are bound by instructions and L1, not by memory parallelism. The one-row gain is had by staging the activations instead (WHY). |
+| `muse-glimmer` decode GEMV with its activations staged in shared memory (WHY) at two and three rows | nsys, a layer: at two rows the down projection **144.7 → 180.7 us**, gate and up 268 → 295; at three, down 169.0 → 186.5, gate and up 310 → 345, the head 1,476 → 1,650 — every shape slower. Past one row the kernel is bound by its instructions; a barrier a trip leaves a block's warps nothing to hide each other's latency with. The same bits either way, so the form is chosen by width. |
+| `muse-glimmer` decode GEMV tiles other than four output rows a warp at one row and eight past it | nsys, a layer, one row (gate and up / down / qkvg / head): **one** 480 / 248 / 108 / 2,410 us, **two** 294 / 155 / 69 / 1,463, **four** 261 / 142 / 60 / 1,283, **eight** 285 / 157 / 64 / 1,368; three rows: **two** 741 / 385 / 169 / 3,715, **four** 442 / 231 / 105 / 2,195, **eight** 311 / 170 / 77 / 1,482. A tile changes no row's bits, so each width takes its best. |
+| `muse-glimmer` norms writing the decode GEMV's planes themselves, as SwiGLU and the attention combine do (WHY) | nsys, one row: `muse_post` **11.6 us** with the planes against 6.2 without — at one row it is one block, and the quantization `muse_quant22` spreads over the card is then one SM's. Three interleaved rounds: **30.54–30.56 ms** a step with every producer fused against 30.33–30.38 with none, and 30.14–30.16 with only the many-block producers. |
+| `muse-glimmer` decode attention with shorter or longer splits than 64 keys | nsys, a layer at 2,048 positions, one sequence: before the merge (WHY), splits of 16 keys **30.4 us** and of 32 **18.7** against 17.9 at 64 (at three sequences 86.7 and 50.0 against 37.8); after it, 128 keys **17.2** and 256 **23.8** against 13.7. A split's fixed cost dominates one way and a split's length the other. |
+| `muse-glimmer` prefill pieces under 512 rows through the library (WHY) | `bench_muse_gemm`, a layer's four projections, binary16 conversion counted: **6.02 ms against 4.67** through `hgemm` at 256 rows (gate and up 3.39 against 2.38, down 1.62 against 1.27), 8.73 against 9.15 at 512. The conversion is a fixed 2.5 ms a layer, the matrices' bytes at 490 GB/s, which a narrow piece's contraction does not pay back. |
 
 ## Rejected on arithmetic, before building
 

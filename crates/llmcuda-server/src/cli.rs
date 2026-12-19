@@ -91,6 +91,14 @@ pub struct Args {
     #[arg(long, env = "LLMCUDA_DFLASH")]
     pub spec_dflash: Option<PathBuf>,
 
+    /// muse-glimmer with spec-dflash only: draft for every decoding sequence
+    /// and check all their drafts in one pass on the integer tensor cores.
+    /// Without it a sequence drafts only while it decodes alone. A
+    /// request's tokens are then that product's, which may differ from
+    /// plain decoding's where two tokens nearly tie
+    #[arg(long, env = "LLMCUDA_DFLASH_BATCHED")]
+    pub spec_dflash_batched: bool,
+
     /// inkling2_loop and qwen4exp only: hold the vision
     /// tower's device memory only while a request's images are encoded, not
     /// between them. For qwen4exp the tower is built from the mapped file

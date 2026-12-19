@@ -16,6 +16,10 @@
 //!   retention boundary; and again with three requests at once, which
 //!   step together without drafting until one is left, and that one
 //!   drafts on the context its plain steps kept.
+//! - **A tensor-core verify pass gives a row its own bits.** Rows of three
+//!   sequences in one [`MusePass::verify_many`] are, row for row, what
+//!   one-row passes of it give, keys included; and batched drafting serves
+//!   a request the same tokens with two others beside it as alone.
 //!
 //! Every test loads the model, so they take turns (`RESIDENT_MODEL`).
 //! Needs a device and the model, the second the drafter
@@ -33,7 +37,7 @@ use llmcuda_backend::Backend;
 use llmcuda_cache::CacheConfig;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::device::driver_available;
-use llmcuda_engine::muse::{MuseModel, MusePass, MuseState};
+use llmcuda_engine::muse::{MAX_VERIFY_ROWS, MuseModel, MusePass, MuseState};
 use llmcuda_engine::{
     Engine, RouterConfig, SamplingParams, ServingConfig, SnapshotArenaSize, Speculation,
 };
@@ -427,5 +431,209 @@ fn sequences_decoding_together_draft_only_when_one_is_left() {
         "the last request left saved too few steps ({} against {})",
         drafted.1,
         plain.1
+    );
+}
+
+/// Rows of three sequences in one tensor-core verify pass, runs of 5, 3
+/// and 8 at three depths past the rings' wrap, are row for row the bits
+/// of one-row passes of the same kind; after the second run is taken back
+/// to its first row, a further pass of a row each is too, so the keys
+/// each row left are its own. The decode step sums in another order: how
+/// often its choice is the same is printed, not held.
+#[test]
+fn a_tensor_core_verify_pass_gives_each_row_its_own_bits() {
+    let _resident = RESIDENT_MODEL.lock().unwrap_or_else(|e| e.into_inner());
+    if !driver_available() {
+        println!("SKIPPED: no CUDA driver present");
+        return;
+    }
+    let Some(model_path) = path("LLMCUDA_MUSE_MODEL", DEFAULT_MODEL, "Muse model") else {
+        return;
+    };
+    let file = GgufFile::open(&model_path).expect("the model parses");
+    let ctx = Cuda::open(0).expect("device 0");
+    let stream = Cuda::default_stream(&ctx);
+    let model = MuseModel::load(&ctx, &stream, &file).expect("the model loads");
+    let vocab = model.vocab();
+    let mut pass = MusePass::with_rows(&stream, &model, 512, 8192, MAX_VERIFY_ROWS).unwrap();
+    let starts: Vec<Vec<u32>> = [(2300, 0), (4400, 17), (2700, 29)]
+        .into_iter()
+        .map(|(len, shift)| {
+            prompt(len)
+                .into_iter()
+                .map(|t| (t + shift) % 100_000)
+                .collect()
+        })
+        .collect();
+    let counts = [5usize, 3, 8];
+    let windows: Vec<Vec<u32>> = counts
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| {
+            (0..c as u32)
+                .map(|j| 4321 + 977 * j + 31 * i as u32)
+                .collect()
+        })
+        .collect();
+    let tokens: Vec<u32> = windows.concat();
+    assert_eq!(tokens.len(), MAX_VERIFY_ROWS);
+    let fresh = |pass: &mut MusePass| -> Vec<MuseState> {
+        starts
+            .iter()
+            .map(|start| {
+                let mut state = MuseState::new(&stream, &model, 8192).unwrap();
+                for piece in start.chunks(512) {
+                    pass.prefill(&stream, &model, &mut state, piece, false, None)
+                        .unwrap();
+                }
+                state
+            })
+            .collect()
+    };
+    let logits = |pass: &MusePass, rows: usize| -> Vec<f32> {
+        let mut got = vec![0.0f32; rows * vocab];
+        Cuda::copy_to_host(&stream, pass.logits(), 0, &mut got).unwrap();
+        got
+    };
+
+    let mut together = fresh(&mut pass);
+    {
+        let mut refs: Vec<&mut MuseState> = together.iter_mut().collect();
+        pass.verify_many(&stream, &model, &mut refs, &tokens, &counts, None)
+            .unwrap();
+    }
+    let got = logits(&pass, tokens.len());
+    let mut alone = fresh(&mut pass);
+    let mut row = 0;
+    for (i, state) in alone.iter_mut().enumerate() {
+        for &token in &windows[i] {
+            pass.verify_many(&stream, &model, &mut [&mut *state], &[token], &[1], None)
+                .unwrap();
+            assert_eq!(
+                bits(&got[row * vocab..][..vocab]),
+                bits(&logits(&pass, 1)),
+                "row {row} (sequence {i}) of a pass of three sequences is not its own"
+            );
+            row += 1;
+        }
+    }
+
+    // The second run taken back to its first row, in both; then a row each.
+    let back = starts[1].len() + 1;
+    assert!(together[1].rewind_in_place(&model, back));
+    assert!(alone[1].rewind_in_place(&model, back));
+    let next = [7001u32, 7002, 7003];
+    {
+        let mut refs: Vec<&mut MuseState> = together.iter_mut().collect();
+        pass.verify_many(&stream, &model, &mut refs, &next, &[1, 1, 1], None)
+            .unwrap();
+    }
+    let got = logits(&pass, 3);
+    for (i, state) in alone.iter_mut().enumerate() {
+        pass.verify_many(
+            &stream,
+            &model,
+            &mut [&mut *state],
+            &next[i..=i],
+            &[1],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            bits(&got[i * vocab..][..vocab]),
+            bits(&logits(&pass, 1)),
+            "sequence {i}'s row after a taken-back run is not its own"
+        );
+    }
+
+    // The decode step's rows at the same positions.
+    let mut stepped = fresh(&mut pass);
+    let mut agree = 0;
+    let mut worst = 0.0f32;
+    let mut row = 0;
+    let all = {
+        let mut verified = fresh(&mut pass);
+        let mut refs: Vec<&mut MuseState> = verified.iter_mut().collect();
+        pass.verify_many(&stream, &model, &mut refs, &tokens, &counts, None)
+            .unwrap();
+        logits(&pass, tokens.len())
+    };
+    for (i, state) in stepped.iter_mut().enumerate() {
+        for &token in &windows[i] {
+            pass.decode(&stream, &model, &mut [&mut *state], &[token])
+                .unwrap();
+            let want = logits(&pass, 1);
+            let got = &all[row * vocab..][..vocab];
+            let argmax = |x: &[f32]| {
+                x.iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .map(|(i, _)| i)
+            };
+            agree += usize::from(argmax(got) == argmax(&want));
+            for (a, b) in got.iter().zip(&want) {
+                worst = worst.max((a - b).abs());
+            }
+            row += 1;
+        }
+    }
+    println!(
+        "a pass of 16 rows of three sequences: every row its own bits; against the decode \
+         step, {agree} of {row} choices the same, logits within {worst:.3e}"
+    );
+}
+
+/// Batched drafting serves a request the same tokens with two others
+/// beside it as alone: every row of a verify pass is the tensor-core
+/// product's at its position, whatever else the pass holds and however
+/// many drafts each sequence had room for.
+#[test]
+fn batched_drafting_gives_a_request_its_tokens_at_any_concurrency() {
+    let _resident = RESIDENT_MODEL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((model_path, model, drafter, capture)) = served() else {
+        return;
+    };
+    let requests = three(&capture);
+    let batched = ServingConfig {
+        snapshot_slots: SnapshotArenaSize::NONE,
+        speculation: Speculation::DFlash,
+        dflash_gguf: Some(drafter),
+        dflash_batched: true,
+        ..ServingConfig::new(2048)
+    };
+    let together = {
+        let mut engine = engine_slots(&model_path, &model, batched.clone(), 3);
+        serve_together(&mut engine, &requests, 1)
+    };
+    let mut alone = Vec::new();
+    let mut steps_alone = Vec::new();
+    {
+        let mut engine = engine_slots(&model_path, &model, batched, 3);
+        for (i, request) in requests.iter().enumerate() {
+            let (mut tokens, steps) =
+                serve_together(&mut engine, std::slice::from_ref(request), 10 + i as u64);
+            alone.push(tokens.remove(0));
+            steps_alone.push(steps);
+        }
+    }
+    println!(
+        "three requests of {:?} tokens: {} steps together, {:?} alone",
+        together.0.iter().map(Vec::len).collect::<Vec<_>>(),
+        together.1,
+        steps_alone
+    );
+    assert_eq!(
+        together.0, alone,
+        "a request's tokens depend on what is beside it"
+    );
+    assert_eq!(
+        together.0[0].len(),
+        128,
+        "the longest request stopped early"
+    );
+    assert!(
+        together.1 * 4 < 128 * 3,
+        "three requests drafting together took {} steps for 128 tokens",
+        together.1
     );
 }

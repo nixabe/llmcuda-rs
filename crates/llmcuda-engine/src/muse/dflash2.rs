@@ -219,7 +219,7 @@ impl MuseDraftContext {
     }
 }
 
-/// Most sequences one injection serves.
+/// Most sequences one injection or one draft pass serves.
 pub const MAX_RUNS: usize = MMA_MAX_ROWS;
 
 /// A run of a pass's feature rows given to one sequence's context
@@ -233,6 +233,18 @@ pub struct Injection<'a> {
     pub rows: usize,
     /// The position of its first row: where `ctx` ends.
     pub pos: usize,
+}
+
+/// One sequence's block in [`MuseDflash2::draft_many`].
+pub struct DraftBlock<'a> {
+    /// The sequence's context.
+    pub ctx: &'a mut MuseDraftContext,
+    /// The committed token: the block's first row.
+    pub id_last: i32,
+    /// Its position.
+    pub position: usize,
+    /// Tokens to draft after it, fewer than a block; none drafts nothing.
+    pub n_draft: usize,
 }
 
 /// The drafter on one device: weights, kernels and step scratch, shared by
@@ -883,18 +895,48 @@ impl MuseDflash2 {
         p_min: f32,
         out: &mut Vec<i32>,
     ) -> Res<()> {
-        out.clear();
-        let t = n_draft + 1;
-        let c = &self.config;
-        if n_draft == 0 || t > c.block_size as usize {
+        if n_draft == 0 || n_draft >= self.config.block_size as usize {
             return Err(err("a draft is between one token and the block less one"));
         }
-        if !ctx.reaches(position) {
-            return Ok(());
+        let mut outs = [std::mem::take(out)];
+        let drafted = self.draft_many(
+            stream,
+            model,
+            &mut [DraftBlock {
+                ctx,
+                id_last,
+                position,
+                n_draft,
+            }],
+            p_min,
+            &mut outs,
+        );
+        *out = std::mem::take(&mut outs[0]);
+        drafted
+    }
+
+    /// [`Self::draft`] for several sequences in one pass: block `b`'s
+    /// drafts into `outs[b]`, every matrix applied to all the blocks' rows
+    /// in one product and each block's rows read its own context and one
+    /// another. A block whose context does not reach its position, or that
+    /// asks for nothing, drafts nothing. The blocks' rows, a token and its
+    /// drafts each, are at most a block's.
+    pub fn draft_many(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &MuseModel,
+        blocks: &mut [DraftBlock<'_>],
+        p_min: f32,
+        outs: &mut [Vec<i32>],
+    ) -> Res<()> {
+        if outs.len() != blocks.len() {
+            return Err(err("a draft output a block"));
         }
-        if id_last < 0 || id_last as u32 >= c.vocab_size {
-            return Err(err("the committed token is outside the vocabulary"));
+        for out in outs.iter_mut() {
+            out.clear();
         }
+        let c = &self.config;
+        let block_size = c.block_size as usize;
         let n = c.hidden_size as usize;
         let (heads, kv_heads, dim) = (
             c.num_q_heads as usize,
@@ -911,47 +953,92 @@ impl MuseDflash2 {
         let window = c.sliding_window as usize;
         let (eps, theta) = (c.rms_eps, c.rope_theta);
 
-        // Where the block's rows go, and for each row where its keys start
+        // The blocks that draft, and their first rows.
+        let mut live = [0usize; MAX_RUNS];
+        let mut first = [0usize; MAX_RUNS];
+        let mut lives = 0;
+        let mut t = 0;
+        for (b, block) in blocks.iter().enumerate() {
+            if block.n_draft == 0 || !block.ctx.reaches(block.position) {
+                continue;
+            }
+            if block.n_draft >= block_size {
+                return Err(err("a draft is between one token and the block less one"));
+            }
+            if block.id_last < 0 || block.id_last as u32 >= c.vocab_size {
+                return Err(err("the committed token is outside the vocabulary"));
+            }
+            if lives == MAX_RUNS || t + block.n_draft + 1 > block_size {
+                return Err(err("more rows than one draft pass takes"));
+            }
+            live[lives] = b;
+            first[lives] = t;
+            lives += 1;
+            t += block.n_draft + 1;
+        }
+        if lives == 0 {
+            return Ok(());
+        }
+        let live = &live[..lives];
+        let rows_of = |a: usize, blocks: &[DraftBlock<'_>]| blocks[live[a]].n_draft + 1;
+
+        // Where each block's rows go, and for each row where its keys start
         // and its deepest key from there: a row reads the context its
-        // window reaches and every row of the block.
-        ctx.make_room(stream, position, t, kv)?;
-        self.host_positions[0] = position as i32;
-        self.host_positions[1] = (position - ctx.base) as i32;
+        // window reaches and every row of its block. Positions hold a
+        // block's position and write row, then a row's deepest key.
         let mut starts = [0usize; MMA_MAX_ROWS];
-        for (j, start) in starts.iter_mut().enumerate().take(t) {
-            *start = ctx
-                .start
-                .max(ctx.base)
-                .max((position + j + 1).saturating_sub(window));
-            self.host_positions[2 + j] = (position + t - 1 - *start) as i32;
+        let mut owner = [0usize; MMA_MAX_ROWS];
+        for (a, &b) in live.iter().enumerate() {
+            let block = &mut blocks[b];
+            let rows = block.n_draft + 1;
+            block.ctx.make_room(stream, block.position, rows, kv)?;
+            self.host_positions[2 * a] = block.position as i32;
+            self.host_positions[2 * a + 1] = (block.position - block.ctx.base) as i32;
+            for j in 0..rows {
+                let r = first[a] + j;
+                starts[r] = block
+                    .ctx
+                    .start
+                    .max(block.ctx.base)
+                    .max((block.position + j + 1).saturating_sub(window));
+                self.host_positions[2 * lives + r] = (block.position + rows - 1 - starts[r]) as i32;
+                owner[r] = a;
+            }
         }
         Cuda::copy_from_host(
             stream,
-            &self.host_positions[..2 + t],
+            &self.host_positions[..2 * lives + t],
             &mut self.positions,
             0,
         )
         .map_err(err)?;
-        // SAFETY (every view below): a prefix, a row or an element of a
-        // buffer this struct owns, sized at construction for a whole block.
-        let at = unsafe { subslice(stream, &self.positions, 0, 1) };
-        let row = unsafe { subslice(stream, &self.positions, 1, 1) };
 
-        // The committed token's embedding, then the mask's a slot: the
-        // trunk's table, raw.
+        // Each block's committed token's embedding, then the mask's a slot:
+        // the trunk's table, raw.
         let table = self
             .target
             .tensor_bytes("token_embd.weight")
             .ok_or_else(|| err("the trunk's token embedding is missing"))?;
-        embedding_row(table, n, id_last as u32, &mut self.host_embd)?;
-        Cuda::copy_from_host(stream, &self.host_embd, &mut self.x, 0).map_err(err)?;
-        for slot in 1..t {
-            Cuda::copy(stream, &self.mask_embd, 0, &mut self.x, slot * n, n).map_err(err)?;
+        for (a, &b) in live.iter().enumerate() {
+            embedding_row(table, n, blocks[b].id_last as u32, &mut self.host_embd)?;
+            Cuda::copy_from_host(stream, &self.host_embd, &mut self.x, first[a] * n)
+                .map_err(err)?;
+            for slot in 1..rows_of(a, blocks) {
+                Cuda::copy(
+                    stream,
+                    &self.mask_embd,
+                    0,
+                    &mut self.x,
+                    (first[a] + slot) * n,
+                    n,
+                )
+                .map_err(err)?;
+            }
         }
 
         let k = &model.kernels;
         let hg = &model.hgemm;
-        for (layer, (k_cache, v_cache)) in self.layers.iter().zip(&mut ctx.layers) {
+        for (li, layer) in self.layers.iter().enumerate() {
             // --- attention, inside its convolution ------------------------
             k.norm(
                 stream,
@@ -977,19 +1064,29 @@ impl MuseDflash2 {
                 false,
             )
             .map_err(err)?;
-            self.glue
-                .conv(
-                    stream,
-                    &self.normed,
-                    &self.dynamic,
-                    &layer.attn_conv_base,
-                    &mut self.conv_in,
-                    t,
-                    n,
-                    group,
-                    0,
-                )
-                .map_err(err)?;
+            // The convolution runs along a block, never across two.
+            // SAFETY (every view below): a row range, a row or an element
+            // of a buffer this struct owns, sized at construction for a
+            // whole block; or a range of a context's caches.
+            for (a, &f) in first[..lives].iter().enumerate() {
+                let rows = rows_of(a, blocks);
+                let x = unsafe { subslice(stream, &self.normed, f * n, rows * n) };
+                let d = unsafe { subslice(stream, &self.dynamic, f * conv, rows * conv) };
+                let mut o = unsafe { subslice(stream, &self.conv_in, f * n, rows * n) };
+                self.glue
+                    .conv(
+                        stream,
+                        &x,
+                        &d,
+                        &layer.attn_conv_base,
+                        &mut o,
+                        rows,
+                        n,
+                        group,
+                        0,
+                    )
+                    .map_err(err)?;
+            }
             k.quantize(stream, &self.conv_in, &mut self.act, t, n)
                 .map_err(err)?;
             k.mma(stream, &layer.wq, &self.act, &mut self.q, t, qd, n)
@@ -1004,10 +1101,6 @@ impl MuseDflash2 {
                 self.ops
                     .rms_norm(stream, &src, &layer.q_norm, &mut dst, t * heads, dim, eps)
                     .map_err(err)?;
-                let mut roped = unsafe { subslice(stream, &self.q_roped, 0, t * qd) };
-                self.attn
-                    .rope(stream, &dst, &mut roped, t, heads, dim, &at, theta)
-                    .map_err(err)?;
                 let src = unsafe { subslice(stream, &self.k, 0, t * kv) };
                 let mut dst = unsafe { subslice(stream, &self.k_normed, 0, t * kv) };
                 self.ops
@@ -1021,29 +1114,49 @@ impl MuseDflash2 {
                         eps,
                     )
                     .map_err(err)?;
-                let mut roped = unsafe { subslice(stream, &self.k_roped, 0, t * kv) };
-                self.attn
-                    .rope(stream, &dst, &mut roped, t, kv_heads, dim, &at, theta)
-                    .map_err(err)?;
             }
-            // The block's own keys and values join the cache at its
-            // positions, so every row reads every row; the next injection
+            // Each block's rows rotate from its own position, and its keys
+            // and values join its context's cache at their positions, so
+            // every row of the block reads every row; the next injection
             // overwrites them with the context that followed.
-            {
-                let key = unsafe { subslice(stream, &self.k_roped, 0, t * kv) };
-                let value = unsafe { subslice(stream, &self.v, 0, t * kv) };
+            for (a, &b) in live.iter().enumerate() {
+                let rows = rows_of(a, blocks);
+                let at = unsafe { subslice(stream, &self.positions, 2 * a, 1) };
+                let row = unsafe { subslice(stream, &self.positions, 2 * a + 1, 1) };
+                let qn = unsafe { subslice(stream, &self.q_normed, first[a] * qd, rows * qd) };
+                let mut qr = unsafe { subslice(stream, &self.q_roped, first[a] * qd, rows * qd) };
                 self.attn
-                    .append_kv(stream, &key, &value, k_cache, v_cache, t, ctx.cap, &row)
+                    .rope(stream, &qn, &mut qr, rows, heads, dim, &at, theta)
+                    .map_err(err)?;
+                let kn = unsafe { subslice(stream, &self.k_normed, first[a] * kv, rows * kv) };
+                let mut kr = unsafe { subslice(stream, &self.k_roped, first[a] * kv, rows * kv) };
+                self.attn
+                    .rope(stream, &kn, &mut kr, rows, kv_heads, dim, &at, theta)
+                    .map_err(err)?;
+                let value = unsafe { subslice(stream, &self.v, first[a] * kv, rows * kv) };
+                let ctx = &mut *blocks[b].ctx;
+                let cap = ctx.cap;
+                let (k_cache, v_cache) = &mut ctx.layers[li];
+                self.attn
+                    .append_kv(stream, &kr, &value, k_cache, v_cache, rows, cap, &row)
                     .map_err(err)?;
             }
-            for (j, &start) in starts.iter().enumerate().take(t) {
-                let first = start - ctx.base;
-                let keys = unsafe { subslice(stream, k_cache, first * kv, (ctx.cap - first) * kv) };
-                let values =
-                    unsafe { subslice(stream, v_cache, first * kv, (ctx.cap - first) * kv) };
-                let deepest = unsafe { subslice(stream, &self.positions, 2 + j, 1) };
-                let q = unsafe { subslice(stream, &self.q_roped, j * qd, qd) };
-                let mut o = unsafe { subslice(stream, &self.attn_out, j * qd, qd) };
+            for (r, &start) in starts.iter().enumerate().take(t) {
+                let a = owner[r];
+                let block = &blocks[live[a]];
+                let rows = block.n_draft + 1;
+                let ctx = &*block.ctx;
+                let first_key = start - ctx.base;
+                let (k_cache, v_cache) = &ctx.layers[li];
+                let keys = unsafe {
+                    subslice(stream, k_cache, first_key * kv, (ctx.cap - first_key) * kv)
+                };
+                let values = unsafe {
+                    subslice(stream, v_cache, first_key * kv, (ctx.cap - first_key) * kv)
+                };
+                let deepest = unsafe { subslice(stream, &self.positions, 2 * lives + r, 1) };
+                let q = unsafe { subslice(stream, &self.q_roped, r * qd, qd) };
+                let mut o = unsafe { subslice(stream, &self.attn_out, r * qd, qd) };
                 self.attn
                     .forward(
                         stream,
@@ -1053,8 +1166,8 @@ impl MuseDflash2 {
                         &values,
                         &mut o,
                         1,
-                        ctx.cap - first,
-                        position + t - start,
+                        ctx.cap - first_key,
+                        block.position + rows - start,
                         &deepest,
                     )
                     .map_err(err)?;
@@ -1063,19 +1176,25 @@ impl MuseDflash2 {
                 .map_err(err)?;
             k.mma(stream, &layer.wo, &self.act, &mut self.proj, t, n, qd)
                 .map_err(err)?;
-            self.glue
-                .conv(
-                    stream,
-                    &self.proj,
-                    &self.dynamic,
-                    &layer.attn_conv_base,
-                    &mut self.conv_out,
-                    t,
-                    n,
-                    group,
-                    1,
-                )
-                .map_err(err)?;
+            for (a, &f) in first[..lives].iter().enumerate() {
+                let rows = rows_of(a, blocks);
+                let x = unsafe { subslice(stream, &self.proj, f * n, rows * n) };
+                let d = unsafe { subslice(stream, &self.dynamic, f * conv, rows * conv) };
+                let mut o = unsafe { subslice(stream, &self.conv_out, f * n, rows * n) };
+                self.glue
+                    .conv(
+                        stream,
+                        &x,
+                        &d,
+                        &layer.attn_conv_base,
+                        &mut o,
+                        rows,
+                        n,
+                        group,
+                        1,
+                    )
+                    .map_err(err)?;
+            }
             {
                 let o = unsafe { subslice(stream, &self.conv_out, 0, t * n) };
                 let a = unsafe { subslice(stream, &self.x, 0, t * n) };
@@ -1108,19 +1227,25 @@ impl MuseDflash2 {
                 false,
             )
             .map_err(err)?;
-            self.glue
-                .conv(
-                    stream,
-                    &self.normed,
-                    &self.dynamic,
-                    &layer.ffn_conv_base,
-                    &mut self.conv_in,
-                    t,
-                    n,
-                    group,
-                    0,
-                )
-                .map_err(err)?;
+            for (a, &f) in first[..lives].iter().enumerate() {
+                let rows = rows_of(a, blocks);
+                let x = unsafe { subslice(stream, &self.normed, f * n, rows * n) };
+                let d = unsafe { subslice(stream, &self.dynamic, f * conv, rows * conv) };
+                let mut o = unsafe { subslice(stream, &self.conv_in, f * n, rows * n) };
+                self.glue
+                    .conv(
+                        stream,
+                        &x,
+                        &d,
+                        &layer.ffn_conv_base,
+                        &mut o,
+                        rows,
+                        n,
+                        group,
+                        0,
+                    )
+                    .map_err(err)?;
+            }
             k.quantize(stream, &self.conv_in, &mut self.act, t, n)
                 .map_err(err)?;
             k.mma(
@@ -1137,19 +1262,25 @@ impl MuseDflash2 {
                 .map_err(err)?;
             k.mma(stream, &layer.down, &self.act, &mut self.proj, t, n, ffn)
                 .map_err(err)?;
-            self.glue
-                .conv(
-                    stream,
-                    &self.proj,
-                    &self.dynamic,
-                    &layer.ffn_conv_base,
-                    &mut self.conv_out,
-                    t,
-                    n,
-                    group,
-                    1,
-                )
-                .map_err(err)?;
+            for (a, &f) in first[..lives].iter().enumerate() {
+                let rows = rows_of(a, blocks);
+                let x = unsafe { subslice(stream, &self.proj, f * n, rows * n) };
+                let d = unsafe { subslice(stream, &self.dynamic, f * conv, rows * conv) };
+                let mut o = unsafe { subslice(stream, &self.conv_out, f * n, rows * n) };
+                self.glue
+                    .conv(
+                        stream,
+                        &x,
+                        &d,
+                        &layer.ffn_conv_base,
+                        &mut o,
+                        rows,
+                        n,
+                        group,
+                        1,
+                    )
+                    .map_err(err)?;
+            }
             {
                 let o = unsafe { subslice(stream, &self.conv_out, 0, t * n) };
                 let a = unsafe { subslice(stream, &self.x, 0, t * n) };
@@ -1158,8 +1289,9 @@ impl MuseDflash2 {
             }
         }
 
-        // The output norm, then over the masked rows the trunk's head, raw,
-        // the selector's gate and the head's largest candidates.
+        // The output norm; each block's masked rows gathered, the committed
+        // tokens' left out; over them the trunk's head, raw, the selector's
+        // gate and the head's largest candidates.
         k.norm(
             stream,
             &self.x,
@@ -1171,28 +1303,53 @@ impl MuseDflash2 {
             eps,
         )
         .map_err(err)?;
+        let mut gathered = [0usize; MAX_RUNS];
+        let mut masked = 0;
+        for (a, at) in gathered.iter_mut().enumerate().take(lives) {
+            let rows = rows_of(a, blocks) - 1;
+            let from = (first[a] + 1) * n;
+            Cuda::copy(
+                stream,
+                &self.normed,
+                from,
+                &mut self.conv_out,
+                masked * n,
+                rows * n,
+            )
+            .map_err(err)?;
+            Cuda::copy(
+                stream,
+                &self.normed16,
+                from,
+                &mut self.g16,
+                masked * n,
+                rows * n,
+            )
+            .map_err(err)?;
+            *at = masked;
+            masked += rows;
+        }
         {
-            let masked = unsafe { subslice(stream, &self.normed, n, n_draft * n) };
-            k.quantize(stream, &masked, &mut self.act, n_draft, n)
+            let x = unsafe { subslice(stream, &self.conv_out, 0, masked * n) };
+            k.quantize(stream, &x, &mut self.act, masked, n)
                 .map_err(err)?;
             k.mma(
                 stream,
                 &model.output,
                 &self.act,
                 &mut self.logits,
-                n_draft,
+                masked,
                 vocab,
                 n,
             )
             .map_err(err)?;
-            let masked = unsafe { subslice(stream, &self.normed16, n, n_draft * n) };
             hg.gemm(
                 stream,
                 self.selector_hidden.weight(),
-                &masked,
+                &self.g16,
                 &mut self.selector_gate,
                 Some(&mut self.hg_ws),
-                n_draft,
+                masked,
                 rank,
                 n,
                 rank,
@@ -1203,7 +1360,7 @@ impl MuseDflash2 {
         k.top_k(
             stream,
             &self.logits,
-            n_draft,
+            masked,
             vocab,
             top_k,
             &mut self.top_scratch_values,
@@ -1217,11 +1374,8 @@ impl MuseDflash2 {
         Cuda::copy_to_host(stream, &self.selector_gate, 0, &mut self.host_gate).map_err(err)?;
         Cuda::synchronize(stream).map_err(err)?;
 
-        // The selector's walk: a candidate's logit and its pairing with the
-        // token chosen before it.
-        self.host_candidates.clear();
-        self.host_candidates
-            .extend(self.host_ids[..n_draft * top_k].iter().map(|&id| id as u32));
+        // Each block's selector walk: a candidate's logit and its pairing
+        // with the token chosen before it.
         let table = |name: &str| {
             self.file
                 .tensor_bytes(name)
@@ -1231,20 +1385,30 @@ impl MuseDflash2 {
             table("selector_predecessor.weight")?,
             table("selector_successor.weight")?,
         );
-        self.picked.clear();
-        llmcuda_kernels::dflash2::select(
-            id_last as u32,
-            &self.host_candidates,
-            &self.host_values[..n_draft * top_k],
-            &self.host_gate[..n_draft * rank],
-            top_k,
-            rank,
-            &mut |token, into| selector_row(prev, token, into),
-            &mut |token, into| selector_row(next, token, into),
-            p_min,
-            &mut self.picked,
-        );
-        out.extend(self.picked.iter().map(|&token| token as i32));
+        for (a, &b) in live.iter().enumerate() {
+            let rows = blocks[b].n_draft;
+            let (from, to) = (gathered[a], gathered[a] + rows);
+            self.host_candidates.clear();
+            self.host_candidates.extend(
+                self.host_ids[from * top_k..to * top_k]
+                    .iter()
+                    .map(|&id| id as u32),
+            );
+            self.picked.clear();
+            llmcuda_kernels::dflash2::select(
+                blocks[b].id_last as u32,
+                &self.host_candidates,
+                &self.host_values[from * top_k..to * top_k],
+                &self.host_gate[from * rank..to * rank],
+                top_k,
+                rank,
+                &mut |token, into| selector_row(prev, token, into),
+                &mut |token, into| selector_row(next, token, into),
+                p_min,
+                &mut self.picked,
+            );
+            outs[b].extend(self.picked.iter().map(|&token| token as i32));
+        }
         Ok(())
     }
 }

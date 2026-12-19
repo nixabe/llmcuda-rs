@@ -123,6 +123,11 @@ pub struct ServingConfig {
     /// the first token whose probability under the drafter's own head
     /// falls below this. Zero disables the gate.
     pub draft_p_min: f32,
+    /// `muse-glimmer` with a DFlash2 drafter: every decoding sequence
+    /// drafts, and their drafts are checked together in one pass on the
+    /// integer tensor cores. Without it a sequence drafts only while it
+    /// decodes alone, checked in the decode step's own arithmetic.
+    pub dflash_batched: bool,
     /// Vision tower (mmproj) GGUF, or `None` for text-only serving.
     pub mmproj: Option<std::path::PathBuf>,
     /// qwen4exp: a GGUF whose n-gram table replaces the model file's own.
@@ -150,6 +155,7 @@ impl ServingConfig {
             dflash_gguf: None,
             draft_n_min: 0,
             draft_p_min: 0.0,
+            dflash_batched: false,
             mmproj: None,
             engram_table: None,
             host_expert_layers: 0,
@@ -436,6 +442,7 @@ impl Worker {
                     )
                 })?,
                 drafts,
+                batched: serving.dflash_batched,
             }),
             _ => None,
         };

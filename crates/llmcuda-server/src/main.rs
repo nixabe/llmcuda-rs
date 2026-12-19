@@ -744,6 +744,13 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     }
+    if args.spec_dflash_batched && !(is_muse && matches!(args.spec_type, SpecType::SpecDflash)) {
+        error!(
+            "speculation      FAIL — --spec-dflash-batched is muse-glimmer's, with --spec-type \
+             spec-dflash"
+        );
+        return std::process::ExitCode::FAILURE;
+    }
     let is_qwen4 = model.qwen4.is_some();
     if let Some(q4) = model.qwen4.as_mut() {
         // What its runtime does not do is refused here, by flag, rather
@@ -1409,8 +1416,18 @@ fn main() -> std::process::ExitCode {
         let context = u64::from(args.slots_per_worker.max(1)) * shape.context_bytes(rows);
         let tapped =
             rows as u64 * (8 * u64::from(shape.hidden_size) + 16 * u64::from(shape.kv_dim()));
+        // Batched, the trunk's pass holds sixteen rows, not eight: eight
+        // more rows of logits and of decode attention's split workspace, at
+        // its most (1,024 splits, four to a part, of sixteen heads' outputs
+        // and two scalars each, both key-value heads).
+        let batched = if args.spec_dflash_batched {
+            let workspace = 2 * 256 * 16 * (128 + 2) * 4;
+            8 * (u64::from(model.vocab_size) * 4 + workspace)
+        } else {
+            0
+        };
         vram.weights_bytes += weights;
-        vram.compute_buffer_bytes += context + tapped;
+        vram.compute_buffer_bytes += context + tapped + batched;
         info!(
             "dflash2          {:.2} GiB drafter, {:.2} GiB of context windows and tapped rows",
             size::gib(weights),
@@ -1597,6 +1614,7 @@ fn main() -> std::process::ExitCode {
         snapshot_slots: arena,
         speculation,
         dflash_gguf: args.spec_dflash.clone(),
+        dflash_batched: args.spec_dflash_batched,
         draft_n_min: args.spec_draft_n_min as usize,
         draft_p_min: args.spec_draft_p_min,
         mmproj: args.mmproj.clone(),

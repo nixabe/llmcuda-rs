@@ -165,6 +165,10 @@ pub struct DFlashServing {
     /// Tokens drafted per step (the scheduler's count, bounded by the
     /// drafter's trained block).
     pub drafts: usize,
+    /// `muse-glimmer` only: every decoding sequence drafts, verified
+    /// together on the integer tensor cores
+    /// ([`crate::ServingConfig::dflash_batched`]).
+    pub batched: bool,
 }
 
 #[derive(Debug)]

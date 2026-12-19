@@ -42,7 +42,7 @@ use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::hgemm::{HalfWeight, HgemmKernels};
 use llmcuda_cuda::kernels::muse::{
-    Act22, AttnShape, GEMV_MAX_ROWS, Gate, HEAD_DIM, MuseKernels, QkShape, QkvLayout,
+    Act22, AttnShape, GEMV_MAX_ROWS, Gate, HEAD_DIM, MMA_MAX_ROWS, MuseKernels, QkShape, QkvLayout,
     decode_splits, decode_workspace, prefill_workspace,
 };
 use llmcuda_gguf::{GgmlType, GgufFile};
@@ -53,6 +53,41 @@ use smallvec::SmallVec;
 pub const SERVING_PASS_ROWS: usize = MuseConfig::SERVING_PASS_ROWS as usize;
 /// Most sequences one decode step advances together.
 pub const MAX_BATCHED_DECODES: usize = GEMV_MAX_ROWS;
+/// Most rows of a verify pass on the integer tensor cores
+/// ([`MusePass::verify_many`]), which holds several sequences' drafts.
+pub const MAX_VERIFY_ROWS: usize = MMA_MAX_ROWS;
+
+/// Which product a pass of a few rows contracts on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Product {
+    /// The `dp4a` GEMV, at most [`MAX_BATCHED_DECODES`] rows: the decode
+    /// step's.
+    Gemv,
+    /// The integer tensor cores, at most [`MAX_VERIFY_ROWS`] rows.
+    Mma,
+}
+
+impl Product {
+    /// `out = act w^T` over `rows` rows, `w` a Q4_K `[n_rows][k]`.
+    #[allow(clippy::too_many_arguments)]
+    fn run(
+        self,
+        k: &MuseKernels,
+        stream: &Arc<CudaStream>,
+        w: &CudaSlice<u8>,
+        act: &Act22,
+        out: &mut CudaSlice<f32>,
+        rows: usize,
+        n_rows: usize,
+        k_in: usize,
+    ) -> Res<()> {
+        match self {
+            Self::Gemv => k.gemv(stream, w, act, out, rows, n_rows, k_in),
+            Self::Mma => k.mma(stream, w, act, out, rows, n_rows, k_in),
+        }
+        .map_err(err)
+    }
+}
 
 /// Something the `muse-glimmer` forward could not do.
 #[derive(Debug)]
@@ -565,6 +600,8 @@ impl MuseState {
 /// Scratch for a pass: the widest prefill piece and the widest decode batch.
 pub struct MusePass {
     width: usize,
+    /// Rows of a decode or verify pass: segments of the cache table.
+    rows: usize,
     h: CudaSlice<f32>,
     x16: CudaSlice<u16>,
     x32: CudaSlice<f32>,
@@ -641,13 +678,31 @@ impl MusePass {
         width: usize,
         max_seq: usize,
     ) -> Res<Self> {
+        Self::with_rows(stream, model, width, max_seq, MAX_BATCHED_DECODES)
+    }
+
+    /// As [`Self::new`], with room for `rows` rows a decode or verify pass,
+    /// from [`MAX_BATCHED_DECODES`] to [`MAX_VERIFY_ROWS`]: what
+    /// [`Self::verify_many`] takes past the decode step's.
+    pub fn with_rows(
+        stream: &Arc<CudaStream>,
+        model: &MuseModel,
+        width: usize,
+        max_seq: usize,
+        rows: usize,
+    ) -> Res<Self> {
         if width == 0 || width > SERVING_PASS_ROWS {
             return Err(err(format!(
                 "a pass of {width} rows; the rings are made for at most {SERVING_PASS_ROWS}"
             )));
         }
+        if !(MAX_BATCHED_DECODES..=MAX_VERIFY_ROWS).contains(&rows) {
+            return Err(err(format!(
+                "decode passes of {rows} rows; from {MAX_BATCHED_DECODES} to {MAX_VERIFY_ROWS}"
+            )));
+        }
         let (hd, q, ffn) = (model.hidden, model.q_heads * HEAD_DIM, model.ffn);
-        let b = MAX_BATCHED_DECODES;
+        let b = rows;
         let wide = width.max(b);
         let a = |n: usize| Cuda::alloc_zeros::<f32>(stream, n.max(1)).map_err(err);
         let a16 = |n: usize| Cuda::alloc_zeros::<u16>(stream, n.max(1)).map_err(err);
@@ -662,9 +717,10 @@ impl MusePass {
         .max()
         .unwrap_or(0);
         let splits = decode_splits(max_seq.max(1));
-        let segments = MAX_BATCHED_DECODES;
+        let segments = rows;
         Ok(Self {
             width,
+            rows,
             h: a(wide * hd)?,
             x16: a16(width * hd)?,
             x32: a(b * hd)?,
@@ -727,7 +783,7 @@ impl MusePass {
         if splits > self.attn_splits {
             self.attn_ws = Cuda::alloc_zeros::<f32>(
                 stream,
-                decode_workspace(MAX_BATCHED_DECODES, model.kv_heads, splits),
+                decode_workspace(self.rows, model.kv_heads, splits),
             )
             .map_err(err)?;
             self.attn_splits = splits;
@@ -748,7 +804,7 @@ impl MusePass {
         model: &MuseModel,
         states: &[&MuseState],
     ) -> Res<()> {
-        let segments = MAX_BATCHED_DECODES;
+        let segments = self.rows;
         for (layer, _) in model.layers.iter().enumerate() {
             for (s, state) in states.iter().enumerate() {
                 let (k, v) = &state.caches[layer];
@@ -801,7 +857,7 @@ impl MusePass {
         let (hd, q, ffn) = (model.hidden, model.q_heads * HEAD_DIM, model.ffn);
         let eps = model.muse.rms_eps();
         let post_eps = MuseConfig::POST_NORM_EPS;
-        let segments = MAX_BATCHED_DECODES;
+        let segments = self.rows;
         k.embed(stream, &model.embed, &self.tokens, &mut self.h, n, hd, eps)
             .map_err(err)?;
         k.norm(
@@ -973,16 +1029,23 @@ impl MusePass {
                 .kernels
                 .quantize(stream, &self.x32, &mut self.act, 1, hd)
                 .map_err(err)?;
-            self.head(stream, model, 1)?;
+            self.head(stream, model, 1, Product::Gemv)?;
         }
         Ok(())
     }
 
-    /// The head over the first `rows` rows of the GEMV's planes: logits,
-    /// scaled and capped.
-    fn head(&mut self, stream: &Arc<CudaStream>, model: &MuseModel, rows: usize) -> Res<()> {
+    /// The head over the first `rows` rows of the planes: logits, scaled
+    /// and capped.
+    fn head(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &MuseModel,
+        rows: usize,
+        product: Product,
+    ) -> Res<()> {
         let k = &model.kernels;
-        k.gemv(
+        product.run(
+            k,
             stream,
             &model.output,
             &self.act,
@@ -990,8 +1053,7 @@ impl MusePass {
             rows,
             model.vocab,
             model.hidden,
-        )
-        .map_err(err)?;
+        )?;
         k.cap(
             stream,
             &mut self.logits,
@@ -1044,11 +1106,11 @@ impl MusePass {
                 states.iter().map(|s| &**s).collect();
             self.table(stream, model, &view)?;
         }
-        self.rows(stream, model, tokens, &positions[..m], tap)?;
+        self.rows(stream, model, tokens, &positions[..m], tap, Product::Gemv)?;
         for s in states.iter_mut() {
             s.advance(1);
         }
-        self.head(stream, model, m)
+        self.head(stream, model, m, Product::Gemv)
     }
 
     /// `tokens` at `state`'s next positions, a row each, by the decode
@@ -1093,14 +1155,80 @@ impl MusePass {
                 (0..m).map(|_| &*state).collect();
             self.table(stream, model, &view)?;
         }
-        self.rows(stream, model, tokens, &positions[..m], tap)?;
+        self.rows(stream, model, tokens, &positions[..m], tap, Product::Gemv)?;
         state.advance(m);
-        self.head(stream, model, m)
+        self.head(stream, model, m, Product::Gemv)
+    }
+
+    /// Several sequences' rows in one pass on the integer tensor cores:
+    /// `counts[i]` of `tokens`, in order, at `states[i]`'s next positions —
+    /// the verify pass of several sequences' drafts at once. A row's
+    /// logits, scaled and capped, are the bits a pass of this kind gives at
+    /// its position whatever rows are beside it, and the keys it leaves are
+    /// too; they are not the decode step's ([`Self::verify`]), whose
+    /// products sum in another order. At most the pass's rows
+    /// ([`Self::with_rows`]).
+    ///
+    /// Every state advances past its rows, and a caller that keeps fewer
+    /// takes them back with [`MuseState::rewind_in_place`]. `tap`, if
+    /// given, sees the residual stream after each layer, a row a token.
+    pub fn verify_many(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &MuseModel,
+        states: &mut [&mut MuseState],
+        tokens: &[u32],
+        counts: &[usize],
+        tap: Option<Tap<'_>>,
+    ) -> Res<()> {
+        let m = tokens.len();
+        if m == 0
+            || m > self.rows
+            || counts.len() != states.len()
+            || counts.contains(&0)
+            || counts.iter().sum::<usize>() != m
+        {
+            return Err(err(format!(
+                "a verify pass of {m} rows in {} runs of {counts:?}; at most {}",
+                states.len(),
+                self.rows
+            )));
+        }
+        let mut positions = [0usize; MAX_VERIFY_ROWS];
+        let mut row = 0;
+        for (s, &c) in states.iter().zip(counts) {
+            if s.position + c > s.max_seq {
+                return Err(err(format!(
+                    "{} positions past a sequence of {}",
+                    s.position + c,
+                    s.max_seq
+                )));
+            }
+            for j in 0..c {
+                positions[row] = s.position + j;
+                row += 1;
+            }
+        }
+        // A segment a row, each its sequence's caches; every row's keys are
+        // written before any row's attention reads.
+        {
+            let view: SmallVec<[&MuseState; MAX_VERIFY_ROWS]> = states
+                .iter()
+                .zip(counts)
+                .flat_map(|(s, &c)| std::iter::repeat_n(&**s, c))
+                .collect();
+            self.table(stream, model, &view)?;
+        }
+        self.rows(stream, model, tokens, &positions[..m], tap, Product::Mma)?;
+        for (s, &c) in states.iter_mut().zip(counts) {
+            s.advance(c);
+        }
+        self.head(stream, model, m, Product::Mma)
     }
 
     /// The layers over `tokens`, row `i` at `positions[i]` of the caches
-    /// the table's segment `i` names: the decode step's body. Leaves the
-    /// output norm's planes for the head.
+    /// the table's segment `i` names, contracted on `product`: the decode
+    /// step's body. Leaves the output norm's planes for the head.
     fn rows(
         &mut self,
         stream: &Arc<CudaStream>,
@@ -1108,15 +1236,26 @@ impl MusePass {
         tokens: &[u32],
         positions: &[usize],
         mut tap: Option<Tap<'_>>,
+        product: Product,
     ) -> Res<()> {
         let m = tokens.len();
+        let most = match product {
+            Product::Gemv => MAX_BATCHED_DECODES,
+            Product::Mma => MAX_VERIFY_ROWS,
+        };
+        if m == 0 || m > most.min(self.rows) || positions.len() != m {
+            return Err(err(format!(
+                "{m} rows in a pass of {}",
+                most.min(self.rows)
+            )));
+        }
         let deepest = positions.iter().map(|&p| p + 1).max().unwrap_or(1);
         let splits = decode_splits(deepest);
         if splits > self.attn_splits {
             return Err(err("a sequence deeper than the pass was reserved for"));
         }
-        let mut ids = [0i32; MAX_BATCHED_DECODES];
-        let mut at = [0i32; MAX_BATCHED_DECODES];
+        let mut ids = [0i32; MAX_VERIFY_ROWS];
+        let mut at = [0i32; MAX_VERIFY_ROWS];
         for (i, (&t, &p)) in tokens.iter().zip(positions).enumerate() {
             ids[i] = t as i32;
             at[i] = p as i32;
@@ -1133,7 +1272,7 @@ impl MusePass {
         let (hd, q, ffn) = (model.hidden, model.q_heads * HEAD_DIM, model.ffn);
         let eps = model.muse.rms_eps();
         let post_eps = MuseConfig::POST_NORM_EPS;
-        let segments = MAX_BATCHED_DECODES;
+        let segments = self.rows;
         k.embed(stream, &model.embed, &self.tokens, &mut self.h, m, hd, eps)
             .map_err(err)?;
         k.norm(
@@ -1151,7 +1290,8 @@ impl MusePass {
             .map_err(err)?;
         let last_layer = model.layers.len() - 1;
         for (li, layer) in model.layers.iter().enumerate() {
-            k.gemv(
+            product.run(
+                k,
                 stream,
                 &layer.qkvg,
                 &self.act,
@@ -1159,8 +1299,7 @@ impl MusePass {
                 m,
                 model.qkvg_rows(),
                 hd,
-            )
-            .map_err(err)?;
+            )?;
             // SAFETY: segment `i` of the table is the caches row `i` reads,
             // and `positions[i]` is below their `max_seq`, as the callers
             // checked.
@@ -1220,8 +1359,7 @@ impl MusePass {
                 )
             }
             .map_err(err)?;
-            k.gemv(stream, &layer.o, &self.act, &mut self.o, m, hd, q)
-                .map_err(err)?;
+            product.run(k, stream, &layer.o, &self.act, &mut self.o, m, hd, q)?;
             k.post(
                 stream,
                 &mut self.h,
@@ -1237,7 +1375,8 @@ impl MusePass {
             .map_err(err)?;
             k.quantize(stream, &self.x32, &mut self.act, m, hd)
                 .map_err(err)?;
-            k.gemv(
+            product.run(
+                k,
                 stream,
                 &layer.gate_up,
                 &self.act,
@@ -1245,12 +1384,10 @@ impl MusePass {
                 m,
                 2 * ffn,
                 hd,
-            )
-            .map_err(err)?;
+            )?;
             k.swiglu(stream, &self.gu, None, None, Some(&mut self.act), m, ffn)
                 .map_err(err)?;
-            k.gemv(stream, &layer.down, &self.act, &mut self.o, m, hd, ffn)
-                .map_err(err)?;
+            product.run(k, stream, &layer.down, &self.act, &mut self.o, m, hd, ffn)?;
             let next = if li < last_layer {
                 &model.layers[li + 1].attn_norm
             } else {

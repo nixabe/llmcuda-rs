@@ -217,6 +217,8 @@ pub enum RuntimeError {
     Inkling(String),
     /// The `qwen4exp` runtime refused a request or its forward failed.
     Qwen4(String),
+    /// The `muse-glimmer` runtime refused a request or its forward failed.
+    Muse(String),
 }
 
 impl core::fmt::Display for RuntimeError {
@@ -233,6 +235,7 @@ impl core::fmt::Display for RuntimeError {
             Self::Schema(e) => write!(f, "model schema mismatch: {e}"),
             Self::Inkling(e) => write!(f, "inkling2_loop: {e}"),
             Self::Qwen4(e) => write!(f, "qwen4exp: {e}"),
+            Self::Muse(e) => write!(f, "muse-glimmer: {e}"),
             #[cfg(feature = "qwen")]
             Self::Load(e) => write!(f, "weight load failed: {e}"),
             #[cfg(feature = "qwen")]
@@ -772,6 +775,9 @@ impl DeviceRuntimeHandle {
         if config.qwen4.is_some() {
             return Self::spawn_qwen4(device_ordinal, model_path, config, runtime);
         }
+        if config.muse.is_some() {
+            return Self::spawn_muse(device_ordinal, model_path, config, runtime);
+        }
         let (commands, receiver) = sync_channel::<RuntimeCommand>(1);
         let (ready_tx, ready_rx) = sync_channel::<Result<SnapshotSlots, RuntimeError>>(0);
         let thread = std::thread::Builder::new()
@@ -936,6 +942,81 @@ impl DeviceRuntimeHandle {
             .spawn(move || {
                 let mut runtime =
                     match Qwen4Runtime::load(device_ordinal, &model_path, config, runtime) {
+                        Ok(runtime) => runtime,
+                        Err(error) => {
+                            let _ = ready_tx.send(Err(error));
+                            return;
+                        }
+                    };
+                if ready_tx.send(Ok(runtime.slots())).is_err() {
+                    return;
+                }
+                while let Ok(command) = receiver.recv() {
+                    match command {
+                        RuntimeCommand::Admit {
+                            req,
+                            prompt,
+                            images,
+                            snapshot,
+                            sampling,
+                            constraint,
+                            decision,
+                            reply,
+                        } => {
+                            let result = if decision.is_some() {
+                                Err(refuse("decision requests"))
+                            } else if snapshot.is_some() {
+                                Err(refuse("resuming from a snapshot"))
+                            } else {
+                                runtime.admit(req, prompt, images, sampling, constraint)
+                            };
+                            let _ = reply.send(result);
+                        }
+                        RuntimeCommand::Remove { id, reply } => {
+                            let _ = reply.send(runtime.remove(id));
+                        }
+                        RuntimeCommand::Execute { batch, reply } => {
+                            let _ = reply.send(runtime.execute(batch));
+                        }
+                        RuntimeCommand::Snapshot { reply, .. } => {
+                            let _ = reply.send(Err(refuse("snapshots")));
+                        }
+                        RuntimeCommand::Stop => break,
+                    }
+                }
+            })
+            .map_err(|_| RuntimeError::RuntimeStopped)?;
+        let slots = ready_rx
+            .recv()
+            .map_err(|_| RuntimeError::RuntimeStopped)??;
+        Ok(Self {
+            commands,
+            thread: Some(thread),
+            slots,
+        })
+    }
+
+    /// [`Self::spawn`] for `muse-glimmer`: the same thread, channel and
+    /// commands over [`crate::muse::serve::MuseRuntime`]. Like `qwen4exp`'s
+    /// it publishes no snapshots and resumes only sequences it kept itself,
+    /// so a resume from a snapshot, a decision and a snapshot request are
+    /// answered with an error rather than run.
+    #[cfg(feature = "qwen")]
+    fn spawn_muse(
+        device_ordinal: usize,
+        model_path: PathBuf,
+        config: ModelConfig,
+        runtime: RuntimeConfig,
+    ) -> Result<Self, RuntimeError> {
+        use crate::muse::serve::MuseRuntime;
+        let refuse = |what: &str| RuntimeError::Muse(format!("muse-glimmer does not serve {what}"));
+        let (commands, receiver) = sync_channel::<RuntimeCommand>(1);
+        let (ready_tx, ready_rx) = sync_channel::<Result<SnapshotSlots, RuntimeError>>(0);
+        let thread = std::thread::Builder::new()
+            .name(format!("llmcuda-gpu-{device_ordinal}"))
+            .spawn(move || {
+                let mut runtime =
+                    match MuseRuntime::load(device_ordinal, &model_path, config, runtime) {
                         Ok(runtime) => runtime,
                         Err(error) => {
                             let _ = ready_tx.send(Err(error));

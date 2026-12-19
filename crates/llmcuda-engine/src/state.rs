@@ -512,6 +512,23 @@ impl SnapshotLayout {
                 recurrent_elements: k.sliding_window as usize * ring_row,
             };
         }
+        // `muse-glimmer` has no recurrent layers either: its full layers'
+        // keys and values are the per-interval half, and what a resume needs
+        // of a sliding layer is its ring's last window, keys and values
+        // together in binary16 units, as `inkling2_loop`'s rings above.
+        if let Some(m) = config.muse.as_ref() {
+            let layers = config.num_layers;
+            let kv = config.attention.kv_heads as usize * config.attention.head_dim as usize;
+            return Self {
+                attention_layers: m.full_count(layers) as usize,
+                positions: retention_interval,
+                k_row: kv,
+                v_row: kv,
+                gdn_layers: m.sliding_count(layers) as usize,
+                conv_elements: 0,
+                recurrent_elements: m.sliding_window as usize * kv,
+            };
+        }
         // The cache formats of any other model are its attention block's to
         // say, and a build without that block serves only `qwen4exp`, whose
         // HIP forward keeps binary16 caches.

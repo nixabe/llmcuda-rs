@@ -31,6 +31,8 @@
 //! decode attention's split workspace there too when the sequence is
 //! deeper than any before it ([`MusePass::reserve`]).
 
+pub mod serve;
+
 use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};

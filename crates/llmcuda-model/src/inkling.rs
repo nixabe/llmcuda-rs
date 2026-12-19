@@ -351,6 +351,7 @@ pub(crate) fn load(file: &GgufFile) -> Result<ModelConfig, ConfigLoadError> {
         decision: None,
         inkling: Some(inkling),
         qwen4: None,
+        muse: None,
         kv_cache: KvCacheTypes::F16,
     };
     crate::verify::check_config(&config).map_err(|e| ConfigLoadError(e.to_string()))?;

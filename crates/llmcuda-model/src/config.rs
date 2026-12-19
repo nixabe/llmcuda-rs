@@ -628,6 +628,9 @@ pub struct ModelConfig {
     /// Hyper-connection streams, sparse attention and the n-gram embedding
     /// (`qwen4exp`).
     pub qwen4: Option<Qwen4Config>,
+    /// The sliding/full attention pattern, rotary base and logit soft cap
+    /// (`muse-glimmer`).
+    pub muse: Option<crate::muse::MuseConfig>,
     /// The attention cache's element format. A serving choice; see
     /// [`KvCacheTypes`].
     pub kv_cache: KvCacheTypes,
@@ -674,6 +677,7 @@ impl ModelConfig {
             decision: None,
             inkling: None,
             qwen4: None,
+            muse: None,
             kv_cache: KvCacheTypes::F16,
         }
     }
@@ -734,6 +738,7 @@ impl ModelConfig {
             decision: None,
             inkling: None,
             qwen4: None,
+            muse: None,
             kv_cache: KvCacheTypes::F16,
         }
     }
@@ -790,6 +795,7 @@ impl ModelConfig {
             decision: None,
             inkling: None,
             qwen4: None,
+            muse: None,
             kv_cache: KvCacheTypes::F16,
         }
     }
@@ -901,6 +907,9 @@ impl ModelConfig {
     /// application; how many of them grow is
     /// [`Self::kv_cache_bytes_per_token`]'s business.
     pub const fn num_attention_layers(&self) -> u32 {
+        if let Some(m) = &self.muse {
+            return m.full_count(self.num_layers);
+        }
         match &self.inkling {
             Some(k) => k.slots(self.num_layers),
             None => self.num_layers / self.pattern_period,
@@ -909,6 +918,9 @@ impl ModelConfig {
 
     /// Number of layers holding fixed-size recurrent state.
     pub const fn num_gdn_layers(&self) -> u32 {
+        if self.muse.is_some() {
+            return 0;
+        }
         match &self.inkling {
             Some(_) => 0,
             None => self.num_layers - self.num_attention_layers(),
@@ -934,6 +946,8 @@ impl ModelConfig {
     /// [`Self::gdn_state_bytes_per_sequence`].
     pub const fn kv_cache_bytes_per_token(&self) -> u64 {
         let row = self.attention.kv_heads as u64 * self.attention.head_dim as u64;
+        // `muse-glimmer`'s are its full layers, which
+        // `num_attention_layers` already counts alone.
         let growing = match &self.inkling {
             Some(k) => k.full_slots(self.num_layers),
             None => self.num_attention_layers(),
@@ -951,6 +965,12 @@ impl ModelConfig {
     /// slot a different page size from an attention block, which is what
     /// the two groups are for.
     pub const fn gdn_state_bytes_per_sequence(&self) -> u64 {
+        // `muse-glimmer`'s second group is its sliding layers' rings, in
+        // binary16 whatever `kv_cache` says.
+        if let Some(m) = &self.muse {
+            let row = self.attention.kv_heads as u64 * self.attention.head_dim as u64;
+            return m.ring_bytes(self.num_layers, row);
+        }
         match &self.inkling {
             Some(k) => {
                 // The rings' format is their own: binary16 whatever

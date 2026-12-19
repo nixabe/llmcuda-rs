@@ -25,6 +25,7 @@ pub mod gguf;
 pub mod inkling;
 pub mod inkling_vision;
 mod metadata;
+pub mod muse;
 pub mod verify;
 pub mod vision;
 pub mod weights;
@@ -38,6 +39,7 @@ pub use dflash2::Dflash2Config;
 pub use dspark::DSparkConfig;
 pub use inkling::InklingConfig;
 pub use inkling_vision::InklingVisionConfig;
+pub use muse::MuseConfig;
 pub use vision::VisionConfig;
 pub use weights::{Directory, Role, Section, TensorSpec, WeightError, WeightSchema};
 

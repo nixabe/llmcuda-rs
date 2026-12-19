@@ -57,6 +57,37 @@ fn q4k_matrix(rng: &mut Xorshift64Star, rows: usize, k: usize) -> (Vec<u8>, Vec<
     (bytes, values)
 }
 
+/// `planes`, which a producer wrote beside its fp32 output `x` `[rows][k]`,
+/// are the bits [`MuseKernels::quantize`] makes of `x`: the decode GEMV over
+/// sixteen random Q4_K rows gives the same bits from both.
+fn planes_are_quantize_of(
+    stream: &Arc<CudaStream>,
+    k: &MuseKernels,
+    what: &str,
+    planes: &Act22,
+    x: &CudaSlice<f32>,
+    rows: usize,
+    kk: usize,
+) {
+    let mut rng = Xorshift64Star::new(0x3e5e_0016);
+    let (bytes, _) = q4k_matrix(&mut rng, 16, kk);
+    let d_w = Cuda::upload(stream, &bytes).unwrap();
+    let mut mine = Act22::new(stream, rows * kk).unwrap();
+    k.quantize(stream, x, &mut mine, rows, kk).unwrap();
+    let mut a = Cuda::alloc_zeros::<f32>(stream, rows * 16).unwrap();
+    let mut b = Cuda::alloc_zeros::<f32>(stream, rows * 16).unwrap();
+    k.gemv(stream, &d_w, planes, &mut a, rows, 16, kk).unwrap();
+    k.gemv(stream, &d_w, &mine, &mut b, rows, 16, kk).unwrap();
+    let (a, b) = (
+        Cuda::download(stream, &a).unwrap(),
+        Cuda::download(stream, &b).unwrap(),
+    );
+    assert!(
+        a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()),
+        "{what}: the planes it wrote are not the quantized output"
+    );
+}
+
 fn assert_close(what: &str, got: &[f32], want: &[f32], max_abs: f32, min_cos: f32) {
     let c = compare(got, want);
     println!(
@@ -327,8 +358,18 @@ fn swiglu_cap_and_argmax_match_the_reference() {
     let gu = rng.vec_f32(rows * 2 * n, -12.0, 12.0);
     let d_gu = Cuda::upload(&stream, &gu).unwrap();
     let mut out = Cuda::alloc_zeros::<f32>(&stream, rows * n).unwrap();
-    k.swiglu(&stream, &d_gu, None, Some(&mut out), rows, n)
-        .unwrap();
+    let mut planes = Act22::new(&stream, rows * n).unwrap();
+    k.swiglu(
+        &stream,
+        &d_gu,
+        None,
+        Some(&mut out),
+        Some(&mut planes),
+        rows,
+        n,
+    )
+    .unwrap();
+    planes_are_quantize_of(&stream, &k, "swiglu", &planes, &out, rows, n);
     let mut want = Vec::new();
     for r in 0..rows {
         want.extend(norm::swiglu(
@@ -403,7 +444,8 @@ fn the_decode_product_matches_and_is_batch_invariant() {
         let mut y = Cuda::alloc_zeros::<f32>(&stream, 8 * n_rows).unwrap();
         let mut first = Vec::new();
         for rows in 1..=8usize {
-            k.gemv(&stream, &d_w, &d_x, &mut act, &mut y, rows, n_rows, kk)
+            k.quantize(&stream, &d_x, &mut act, rows, kk).unwrap();
+            k.gemv(&stream, &d_w, &act, &mut y, rows, n_rows, kk)
                 .unwrap();
             let got = Cuda::download(&stream, &y).unwrap();
             let want = muse::matmul(&x[..rows * kk], &w, rows, n_rows, kk);
@@ -631,6 +673,7 @@ fn decode_attention_matches_and_is_batch_invariant() {
         let mut ws =
             Cuda::alloc_zeros::<f32>(&stream, decode_workspace(3, kh, max_splits)).unwrap();
         let mut out = Cuda::alloc_zeros::<f32>(&stream, 3 * qh * d).unwrap();
+        let mut planes = Act22::new(&stream, 3 * qh * d).unwrap();
         let mask = if window == 0 { -1 } else { (slots - 1) as i32 };
         let shape = AttnShape {
             q_heads: qh,
@@ -654,11 +697,13 @@ fn decode_attention_matches_and_is_batch_invariant() {
                 None,
                 None,
                 Some(&mut out),
+                Some(&mut planes),
                 3,
                 shape,
             )
         }
         .unwrap();
+        planes_are_quantize_of(&stream, &kern, "decode attn", &planes, &out, 3, qh * d);
         let got = Cuda::download(&stream, &out).unwrap();
         assert_close(
             &format!("decode attn window {window} at {positions:?}"),
@@ -690,6 +735,7 @@ fn decode_attention_matches_and_is_batch_invariant() {
                     None,
                     None,
                     Some(&mut o1),
+                    None,
                     1,
                     shape,
                 )

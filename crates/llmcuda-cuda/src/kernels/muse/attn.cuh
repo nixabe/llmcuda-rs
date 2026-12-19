@@ -456,7 +456,7 @@ extern "C" __global__ void __launch_bounds__(128) muse_attn_decode(
 extern "C" __global__ void muse_attn_combine(
     const float* __restrict__ ws, const int* __restrict__ positions, int max_splits,
     const float* __restrict__ gate, int gate_stride, unsigned short* __restrict__ out16,
-    float* __restrict__ out32, int q_heads, int kv_heads, int window) {
+    float* __restrict__ out32, MUSE_Q22_PARAMS, int q_heads, int kv_heads, int window) {
     const int h = blockIdx.x, row = blockIdx.y, d = threadIdx.x;
     const int group = q_heads / kv_heads;
     const int kvh = h / group, hl = h - kvh * group;
@@ -482,4 +482,5 @@ extern "C" __global__ void muse_attn_combine(
     const long long at = (long long)row * q_heads * MA_D + col;
     if (out16) out16[at] = muse_f2h(y);
     if (out32) out32[at] = y;
+    MUSE_Q22_PUT(at, y);
 }

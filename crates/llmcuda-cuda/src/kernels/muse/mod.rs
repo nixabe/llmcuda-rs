@@ -203,6 +203,36 @@ enum OptArg<'a, T> {
     Null(&'a u64),
 }
 
+/// The GEMV's planes as a producer's five arguments, or five nulls.
+fn push_planes<'a>(
+    l: &mut crate::backend::CudaLaunch<'a>,
+    q: &'a Option<&mut Act22>,
+    null: &'a u64,
+) {
+    match q {
+        Some(a) => {
+            l.arg(&a.hi).arg(&a.mid).arg(&a.lo).arg(&a.d).arg(&a.sum);
+        }
+        None => {
+            for _ in 0..5 {
+                l.arg(null);
+            }
+        }
+    }
+}
+
+/// Room in `q` for `elements` activations of rows `k` wide: `k` a multiple
+/// of 32, so a warp of a producer is a block of the planes.
+fn need_planes(q: &Option<&mut Act22>, elements: usize, k: usize) -> Result<(), InklingError> {
+    if let Some(a) = q {
+        if !k.is_multiple_of(32) {
+            return Err(InklingError::Shape("planes for rows a multiple of 32 wide"));
+        }
+        need("planes", a.elements, elements)?;
+    }
+    Ok(())
+}
+
 fn push<'a, T>(l: &mut crate::backend::CudaLaunch<'a>, a: OptArg<'a, T>) {
     match a {
         OptArg::Buf(b) => {
@@ -457,17 +487,21 @@ impl MuseKernels {
         Ok(())
     }
 
-    /// `silu(gu[:, :n]) * gu[:, n:]` a row, `gu` `[rows][2 n]`.
+    /// `silu(gu[:, :n]) * gu[:, n:]` a row, `gu` `[rows][2 n]`, as binary16,
+    /// fp32 and/or the GEMV's planes (`n` then a multiple of 32).
+    #[allow(clippy::too_many_arguments)]
     pub fn swiglu(
         &self,
         stream: &Arc<CudaStream>,
         gu: &CudaSlice<f32>,
         out16: Option<&mut CudaSlice<u16>>,
         out32: Option<&mut CudaSlice<f32>>,
+        planes: Option<&mut Act22>,
         rows: usize,
         n: usize,
     ) -> Result<(), InklingError> {
         need("swiglu gu", gu.len(), rows * 2 * n)?;
+        need_planes(&planes, rows * n, n)?;
         if let Some(o) = &out16 {
             need("swiglu out16", o.len(), rows * n)?;
         }
@@ -483,6 +517,7 @@ impl MuseKernels {
         l.arg(gu);
         push(&mut l, opt_out(&out16, &null));
         push(&mut l, opt_out(&out32, &null));
+        push_planes(&mut l, &planes, &null);
         l.arg(&rows_i).arg(&n_i);
         // SAFETY: a thread an element below `rows * n`, inside the lengths
         // checked above.
@@ -535,19 +570,47 @@ impl MuseKernels {
         Ok(())
     }
 
+    /// `x` `[rows][k]` into the GEMV's planes. The producers that feed a
+    /// GEMV write them themselves; this is for activations from anywhere
+    /// else.
+    pub fn quantize(
+        &self,
+        stream: &Arc<CudaStream>,
+        x: &CudaSlice<f32>,
+        planes: &mut Act22,
+        rows: usize,
+        k: usize,
+    ) -> Result<(), InklingError> {
+        need("quantize x", x.len(), rows * k)?;
+        let q = Some(planes);
+        need_planes(&q, rows * k, k)?;
+        if rows == 0 || k == 0 {
+            return Ok(());
+        }
+        let null = 0u64;
+        let k_i = k as i32;
+        let mut l = Cuda::launch(stream, &self.quant22);
+        l.arg(x);
+        push_planes(&mut l, &q, &null);
+        l.arg(&k_i);
+        // SAFETY: a warp a block of 32 of a row below `rows`, inside the
+        // lengths checked above.
+        unsafe { l.launch(cfg(((k / 32).div_ceil(8), rows, 1), 256, 0)) }?;
+        Ok(())
+    }
+
     /// `y[r][n] = sum_k x[r][k] w[n][k]` for `rows` (at most eight) rows of
-    /// fp32 activations and a Q4_K matrix `w` `[n_rows][k]`, the file's
-    /// layout: `x` is quantized into `act` (22-bit integers a block of 32,
-    /// `gemv.cuh`), then contracted on integer dot products. A row's
-    /// result does not depend on the rows beside it. `n_rows` is a multiple
-    /// of [`GEMV_ROWS`].
+    /// activations, as `planes` holds them (a producer's, or
+    /// [`Self::quantize`]'s), and a Q4_K matrix `w` `[n_rows][k]`, the
+    /// file's layout, contracted on integer dot products (`gemv.cuh`). A
+    /// row's result does not depend on the rows beside it. `n_rows` is a
+    /// multiple of [`GEMV_ROWS`].
     #[allow(clippy::too_many_arguments)]
     pub fn gemv(
         &self,
         stream: &Arc<CudaStream>,
         w: &CudaSlice<u8>,
-        x: &CudaSlice<f32>,
-        act: &mut Act22,
+        planes: &Act22,
         y: &mut CudaSlice<f32>,
         rows: usize,
         n_rows: usize,
@@ -559,32 +622,20 @@ impl MuseKernels {
             ));
         }
         need("gemv w", w.len(), n_rows * (k / 256) * 144)?;
-        need("gemv x", x.len(), rows * k)?;
+        need("gemv planes", planes.elements, rows * k)?;
         need("gemv y", y.len(), rows * n_rows)?;
-        need("gemv act", act.elements, rows * k)?;
         if rows == 0 || n_rows == 0 {
             return Ok(());
         }
         let (n_i, k_i) = (n_rows as i32, k as i32);
-        let mut l = Cuda::launch(stream, &self.quant22);
-        l.arg(x)
-            .arg(&mut act.hi)
-            .arg(&mut act.mid)
-            .arg(&mut act.lo)
-            .arg(&mut act.d)
-            .arg(&mut act.sum)
-            .arg(&k_i);
-        // SAFETY: a warp a block of 32 of a row below `rows`, inside the
-        // lengths checked above.
-        unsafe { l.launch(cfg(((k / 32).div_ceil(8), rows, 1), 256, 0)) }?;
         let (f, rpw) = &self.gemv[rows - 1];
         let mut l = Cuda::launch(stream, f);
         l.arg(w)
-            .arg(&act.hi)
-            .arg(&act.mid)
-            .arg(&act.lo)
-            .arg(&act.d)
-            .arg(&act.sum)
+            .arg(&planes.hi)
+            .arg(&planes.mid)
+            .arg(&planes.lo)
+            .arg(&planes.d)
+            .arg(&planes.sum)
             .arg(&mut *y)
             .arg(&n_i)
             .arg(&k_i);
@@ -688,7 +739,8 @@ impl MuseKernels {
     /// and value already appended. `ws` holds
     /// [`decode_workspace`]`(rows, kv_heads, max_splits)` floats, where
     /// `max_splits` is at least [`decode_splits`] of every row's visible
-    /// keys. The output is that of [`Self::attn_prefill`].
+    /// keys. The output is that of [`Self::attn_prefill`], and with
+    /// `planes` also the GEMV's planes of it.
     ///
     /// # Safety
     /// As [`Self::qk`] for the table, and `positions` (on the device) must
@@ -707,6 +759,7 @@ impl MuseKernels {
         gate: Option<Gate<'_>>,
         out16: Option<&mut CudaSlice<u16>>,
         out32: Option<&mut CudaSlice<f32>>,
+        planes: Option<&mut Act22>,
         rows: usize,
         shape: AttnShape,
     ) -> Result<(), InklingError> {
@@ -739,6 +792,7 @@ impl MuseKernels {
         if let Some(o) = &out32 {
             need("attn out32", o.len(), rows * width)?;
         }
+        need_planes(&planes, rows * width, width)?;
         if rows == 0 {
             return Ok(());
         }
@@ -786,6 +840,7 @@ impl MuseKernels {
         c.arg(&gate_stride);
         push(&mut c, opt_out(&out16, &null));
         push(&mut c, opt_out(&out32, &null));
+        push_planes(&mut c, &planes, &null);
         c.arg(&ints[3]).arg(&ints[4]).arg(&ints[5]);
         // SAFETY: a block a (head, row) and a thread a dimension; it reads
         // the splits its row wrote and writes its row's output, inside the

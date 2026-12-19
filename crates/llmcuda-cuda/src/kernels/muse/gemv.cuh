@@ -5,9 +5,10 @@
 // The activations are quantized a block of 32 to 22-bit integers, held as
 // three byte planes — a signed high byte of six bits and two unsigned bytes
 // under it — with the block's scale and the scaled sum of its integers
-// (`muse_quant22`). A weight's four-bit code is contracted against each
-// plane by `dp4a`: three instructions for four weights. The integer sums
-// are exact; an activation is rounded at 2^-21 of its block's largest.
+// (`muse_q22_put`, by the kernel that produces them). A weight's four-bit
+// code is contracted against each plane by `dp4a`: three instructions for
+// four weights. The integer sums are exact; an activation is rounded at
+// 2^-21 of its block's largest.
 // The fp32 form it replaced, a warp an output row turning each code into a
 // float, spent about seven instructions a weight: 14.6 tok/s at one
 // sequence and 16.7 at three, against 33.2 and 80.3 for this.
@@ -40,39 +41,18 @@ __device__ __forceinline__ float muse_small(unsigned int v) {
     return __uint_as_float(0x4B000000u | v) - 8388608.0f;
 }
 
-// `x` `[rows][k]` into the planes, a warp a block of 32. grid: (ceil(k /
-// 256), rows); block: 256.
-extern "C" __global__ void muse_quant22(const float* __restrict__ x, signed char* __restrict__ hi,
-                                        unsigned char* __restrict__ mid,
-                                        unsigned char* __restrict__ lo, float* __restrict__ d,
-                                        float* __restrict__ fsum, int k) {
+// `x` `[rows][k]` into the planes (`muse_q22_put`), a warp a block of 32.
+// grid: (ceil(k / 256), rows); block: 256. The producers that feed a GEMV
+// write the planes themselves; this is for the rest.
+extern "C" __global__ void muse_quant22(const float* __restrict__ x, MUSE_Q22_PARAMS, int k) {
     const long long row = blockIdx.y;
-    const int lane = threadIdx.x & 31;
     const int b = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     if (b >= (k >> 5)) return;
-    const long long at = row * k + b * 32 + lane;
-    const float v = x[at];
-    float mx = fabsf(v);
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, o));
-    const float dd = mx * (1.0f / 2097151.0f);
-    const float id = dd > 0.0f ? 1.0f / dd : 0.0f;
-    // The largest may round a step past the range.
-    int xi = (int)rintf(v * id);
-    xi = xi > 2097151 ? 2097151 : xi < -2097151 ? -2097151 : xi;
-    hi[at] = (signed char)(xi >> 16);
-    mid[at] = (unsigned char)((xi >> 8) & 255);
-    lo[at] = (unsigned char)(xi & 255);
-    int s = xi;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffff, s, o);
-    if (lane == 0) {
-        d[row * (k >> 5) + b] = dd;
-        fsum[row * (k >> 5) + b] = dd * (float)s;
-    }
+    const long long at = row * k + b * 32 + (threadIdx.x & 31);
+    muse_q22_put(q_hi, q_mid, q_lo, q_d, q_sum, at, x[at]);
 }
 
-// y[r][n] = sum_k x[r][k] * w[n][k], `x` as `muse_quant22` left it. grid:
+// y[r][n] = sum_k x[r][k] * w[n][k], `x` in the planes. grid:
 // (n_rows / (MUSE_IWARPS * RPW)); block: MUSE_IWARPS warps.
 // `n_rows % RPW == 0`.
 template <int R, int RPW>
@@ -162,11 +142,11 @@ __device__ __forceinline__ void muse_gemv_q4k_impl(
 // it eight (37.3 ms a step at three rows, against 51.0 at four).
 #define MUSE_GEMV_I22(R, RPW)                                                                    \
     extern "C" __global__ void __launch_bounds__(MUSE_IWARPS * 32)                               \
-        muse_gemv_q4k_r##R##_w##RPW(const unsigned char* w, const signed char* xh,           \
-                                        const unsigned char* xm, const unsigned char* xl,        \
-                                        const float* xd, const float* xs, float* y, int n_rows,  \
-                                        int k) {                                                 \
-        muse_gemv_q4k_impl<R, RPW>(w, xh, xm, xl, xd, xs, y, n_rows, k);                     \
+        muse_gemv_q4k_r##R##_w##RPW(const unsigned char* w, const signed char* xh,               \
+                                    const unsigned char* xm, const unsigned char* xl,            \
+                                    const float* xd, const float* xs, float* y, int n_rows,      \
+                                    int k) {                                                     \
+        muse_gemv_q4k_impl<R, RPW>(w, xh, xm, xl, xd, xs, y, n_rows, k);                         \
     }
 MUSE_GEMV_I22(1, 4)
 MUSE_GEMV_I22(2, 8)

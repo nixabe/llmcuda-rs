@@ -46,6 +46,47 @@ __device__ __forceinline__ float muse_block_sum(float v, float* scratch) {
     return total;
 }
 
+// Where a producer leaves the GEMV's activations (`gemv.cuh`): 22-bit
+// integers in three byte planes — a signed high byte of six bits and two
+// unsigned bytes under it — and each block of 32's scale and scaled sum.
+// Called by all 32 lanes of a warp, lane `l` holding element `at` of a
+// `[rows][k]` matrix with `at % 32 == l` and `k` a multiple of 32, so a
+// warp is a block. An activation is rounded at 2^-21 of its block's
+// largest.
+__device__ __forceinline__ void muse_q22_put(signed char* __restrict__ hi,
+                                             unsigned char* __restrict__ mid,
+                                             unsigned char* __restrict__ lo,
+                                             float* __restrict__ d, float* __restrict__ fsum,
+                                             long long at, float v) {
+    float mx = fabsf(v);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, o));
+    const float dd = mx * (1.0f / 2097151.0f);
+    const float id = dd > 0.0f ? 1.0f / dd : 0.0f;
+    // The largest may round a step past the range.
+    int xi = (int)rintf(v * id);
+    xi = xi > 2097151 ? 2097151 : xi < -2097151 ? -2097151 : xi;
+    hi[at] = (signed char)(xi >> 16);
+    mid[at] = (unsigned char)((xi >> 8) & 255);
+    lo[at] = (unsigned char)(xi & 255);
+    int s = xi;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffff, s, o);
+    if ((threadIdx.x & 31) == 0) {
+        d[at >> 5] = dd;
+        fsum[at >> 5] = dd * (float)s;
+    }
+}
+
+// A producer's planes, null `q_hi` for none; and its store of element `at`.
+// Every lane of a warp reaches the store or none does. Only producers of
+// many blocks a row write them: see `muse_post`.
+#define MUSE_Q22_PARAMS                                                                        \
+    signed char *__restrict__ q_hi, unsigned char *__restrict__ q_mid,                         \
+        unsigned char *__restrict__ q_lo, float *__restrict__ q_d, float *__restrict__ q_sum
+#define MUSE_Q22_PUT(at, v)                                                                     \
+    if (q_hi) muse_q22_put(q_hi, q_mid, q_lo, q_d, q_sum, (at), (v))
+
 // Sub-block `j`'s six-bit scale and minimum of a Q4_K superblock:
 // llama.cpp's `get_scale_min_k4`.
 __device__ __forceinline__ void muse_q4k_scale_min(const unsigned char* s, int j, int& sc, int& m) {
@@ -139,6 +180,11 @@ extern "C" __global__ void __launch_bounds__(MUSE_THREADS) muse_norm(const float
 //   h += rms_norm(o, w_post, eps_post)
 // then, with `w_next`, the next pre-norm of the new stream into `out16` /
 // `out32`: rms_norm(h, w_next, eps_next).
+//
+// It does not write the GEMV's planes, though its output feeds one: a decode
+// step's row is one block, and the quantization is a block's work a row
+// where `muse_quant22` spreads it over the card. Measured at one row, 11.6
+// us with the planes against 6.2 without, more than the launch it saves.
 extern "C" __global__ void __launch_bounds__(MUSE_THREADS) muse_post(float* __restrict__ h, const float* __restrict__ o,
                           const float* __restrict__ w_post, const float* __restrict__ w_next,
                           unsigned short* __restrict__ out16, float* __restrict__ out32,
@@ -277,7 +323,7 @@ extern "C" __global__ void __launch_bounds__(MUSE_THREADS) muse_qk(const float* 
 // `out = silu(gu[:, :n]) * gu[:, n:]` a row, `gu` `[rows][2 n]`, into
 // binary16 and/or fp32. SiLU is ggml's `x / (1 + exp(-x))`.
 extern "C" __global__ void muse_swiglu(const float* __restrict__ gu, unsigned short* __restrict__ out16,
-                            float* __restrict__ out32, int rows, int n) {
+                            float* __restrict__ out32, MUSE_Q22_PARAMS, int rows, int n) {
     const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (long long)rows * n) return;
     const long long r = i / n, c = i - r * n;
@@ -286,6 +332,7 @@ extern "C" __global__ void muse_swiglu(const float* __restrict__ gu, unsigned sh
     const float y = (g / (1.0f + expf(-g))) * u;
     if (out16) out16[i] = muse_f2h(y);
     if (out32) out32[i] = y;
+    MUSE_Q22_PUT(i, y);
 }
 
 // The logit transform, in place: `cap * tanh(scale * x / cap)`, or

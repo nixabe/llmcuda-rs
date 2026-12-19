@@ -553,11 +553,9 @@ pub struct MusePass {
     qkv: CudaSlice<f32>,
     q16: CudaSlice<u16>,
     a16: CudaSlice<u16>,
-    a32: CudaSlice<f32>,
     o: CudaSlice<f32>,
     gu: CudaSlice<f32>,
     act16: CudaSlice<u16>,
-    act32: CudaSlice<f32>,
     /// The decode GEMV's activations, quantized.
     act: Act22,
     hg_ws: CudaSlice<f32>,
@@ -613,11 +611,9 @@ impl MusePass {
             qkv: a(wide * model.qkvg_rows())?,
             q16: a16(wide * q)?,
             a16: a16(width * q)?,
-            a32: a(b * q)?,
             o: a(wide * hd)?,
             gu: a(wide * 2 * ffn)?,
             act16: a16(width * ffn)?,
-            act32: a(b * ffn)?,
             act: Act22::new(stream, b * hd.max(q).max(ffn)).map_err(err)?,
             hg_ws: a(hg_ws)?,
             attn_ws: a(decode_workspace(b, model.kv_heads, splits))?,
@@ -841,7 +837,7 @@ impl MusePass {
                 false,
             )
             .map_err(err)?;
-            k.swiglu(stream, &self.gu, Some(&mut self.act16), None, n, ffn)
+            k.swiglu(stream, &self.gu, Some(&mut self.act16), None, None, n, ffn)
                 .map_err(err)?;
             hg.gemm(
                 stream,
@@ -893,20 +889,23 @@ impl MusePass {
         state.position += n;
         if logits {
             Cuda::copy(stream, &self.qkv, (n - 1) * hd, &mut self.x32, 0, hd).map_err(err)?;
+            model
+                .kernels
+                .quantize(stream, &self.x32, &mut self.act, 1, hd)
+                .map_err(err)?;
             self.head(stream, model, 1)?;
         }
         Ok(())
     }
 
-    /// The head over the first `rows` rows of `x32`: logits, scaled and
-    /// capped.
+    /// The head over the first `rows` rows of the GEMV's planes: logits,
+    /// scaled and capped.
     fn head(&mut self, stream: &Arc<CudaStream>, model: &MuseModel, rows: usize) -> Res<()> {
         let k = &model.kernels;
         k.gemv(
             stream,
             &model.output,
-            &self.x32,
-            &mut self.act,
+            &self.act,
             &mut self.logits,
             rows,
             model.vocab,
@@ -983,13 +982,14 @@ impl MusePass {
             eps,
         )
         .map_err(err)?;
+        k.quantize(stream, &self.x32, &mut self.act, m, hd)
+            .map_err(err)?;
         let last_layer = model.layers.len() - 1;
         for (li, layer) in model.layers.iter().enumerate() {
             k.gemv(
                 stream,
                 &layer.qkvg,
-                &self.x32,
-                &mut self.act,
+                &self.act,
                 &mut self.qkv,
                 m,
                 model.qkvg_rows(),
@@ -1047,23 +1047,15 @@ impl MusePass {
                         offset: model.gate_offset(),
                     }),
                     None,
-                    Some(&mut self.a32),
+                    None,
+                    Some(&mut self.act),
                     m,
                     shape,
                 )
             }
             .map_err(err)?;
-            k.gemv(
-                stream,
-                &layer.o,
-                &self.a32,
-                &mut self.act,
-                &mut self.o,
-                m,
-                hd,
-                q,
-            )
-            .map_err(err)?;
+            k.gemv(stream, &layer.o, &self.act, &mut self.o, m, hd, q)
+                .map_err(err)?;
             k.post(
                 stream,
                 &mut self.h,
@@ -1077,30 +1069,22 @@ impl MusePass {
                 hd,
             )
             .map_err(err)?;
+            k.quantize(stream, &self.x32, &mut self.act, m, hd)
+                .map_err(err)?;
             k.gemv(
                 stream,
                 &layer.gate_up,
-                &self.x32,
-                &mut self.act,
+                &self.act,
                 &mut self.gu,
                 m,
                 2 * ffn,
                 hd,
             )
             .map_err(err)?;
-            k.swiglu(stream, &self.gu, None, Some(&mut self.act32), m, ffn)
+            k.swiglu(stream, &self.gu, None, None, Some(&mut self.act), m, ffn)
                 .map_err(err)?;
-            k.gemv(
-                stream,
-                &layer.down,
-                &self.act32,
-                &mut self.act,
-                &mut self.o,
-                m,
-                hd,
-                ffn,
-            )
-            .map_err(err)?;
+            k.gemv(stream, &layer.down, &self.act, &mut self.o, m, hd, ffn)
+                .map_err(err)?;
             let next = if li < last_layer {
                 &model.layers[li + 1].attn_norm
             } else {
@@ -1119,6 +1103,8 @@ impl MusePass {
                 hd,
             )
             .map_err(err)?;
+            k.quantize(stream, &self.x32, &mut self.act, m, hd)
+                .map_err(err)?;
         }
         for s in states.iter_mut() {
             s.position += 1;

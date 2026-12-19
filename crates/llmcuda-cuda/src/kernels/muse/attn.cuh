@@ -1,0 +1,485 @@
+// `muse-glimmer` attention on the tensor cores: head_dim 128, sixteen query
+// heads to a KV head, a sliding window over a ring cache on three layers in
+// four and the whole linear cache on the fourth. CPU reference:
+// `llmcuda_kernels::muse::attention`.
+//
+// Caches are binary16 `[slot][kv_heads][128]`; position `p` lives in slot
+// `p & mask` (`mask` -1 for a linear cache). Key `j` is visible to a query at
+// position `p` when `j <= p` and, with a window `W`, `p - j < W`.
+//
+// `mma.sync.m16n8k8.row.col.f32.f16.f16.f32` fragments, with
+// `g = lane >> 2`, `t = lane & 3`:
+//   A (16x8): a0 = {A[g][2t], A[g][2t+1]}, a1 = {A[g+8][2t], A[g+8][2t+1]}
+//   B (8x8):  b0 = {B[2t][g], B[2t+1][g]}
+//   C (16x8): c0,c1 = C[g][2t], C[g][2t+1]; c2,c3 = C[g+8][2t], C[g+8][2t+1]
+
+#define MA_D 128
+#define MA_LOG2E 1.4426950408889634f
+
+__device__ __forceinline__ unsigned ma_pack(float lo, float hi) {
+    unsigned r;
+    asm("{ .reg .f16 a, b;\n"
+        "  cvt.rn.f16.f32 a, %1;\n"
+        "  cvt.rn.f16.f32 b, %2;\n"
+        "  mov.b32 %0, {a, b}; }\n"
+        : "=r"(r) : "f"(lo), "f"(hi));
+    return r;
+}
+
+__device__ __forceinline__ void ma_mma(float* d, unsigned a0, unsigned a1, unsigned b0) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(b0));
+}
+
+__device__ __forceinline__ unsigned ma_smem(const void* p) {
+    unsigned a;
+    asm("{ .reg .u64 t; cvta.to.shared.u64 t, %1; cvt.u32.u64 %0, t; }" : "=r"(a) : "l"(p));
+    return a;
+}
+
+__device__ __forceinline__ void ma_ldsm4(unsigned* r, const void* p) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(ma_smem(p)));
+}
+
+__device__ __forceinline__ void ma_ldsm4t(unsigned* r, const void* p) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(ma_smem(p)));
+}
+
+__device__ __forceinline__ float ma_sigmoid(float x) {
+    return 1.0f / (1.0f + expf(-x));
+}
+
+// ---------------------------------------------------------------------------
+// Prefill: one sequence's rows `[rows][q_heads][128]` binary16 at positions
+// `first ..`, already written to the caches.
+//
+// grid: (ceil(rows / 16), q_heads / 8). block: 8 warps, a warp a query head,
+// sixteen rows each; the eight heads of a block share a KV head, whose keys
+// and values are staged 32 at a time in shared and read by all eight. The
+// stage is double buffered: a trip issues the next tile's loads to
+// registers, computes on the current tile, then stores. A row keeps a
+// running maximum and normalizer, updated once a tile.
+//
+// Output: `out16` and/or `out32` `[rows][q_heads * 128]`, multiplied by
+// `sigmoid(gate[row * gate_stride + h * 128 + d])` when `gate` is given.
+#define MP_QT 16
+#define MP_HPB 8
+#define MP_KT 32
+#define MP_ROW 136   // halves a staged row: 128 and 8 of padding (272 bytes)
+#define MP_BUF (2 * MP_KT * MP_ROW)
+
+extern "C" __global__ void __launch_bounds__(256, 1) muse_attn_prefill(
+    const unsigned short* __restrict__ q, const unsigned short* __restrict__ kc,
+    const unsigned short* __restrict__ vc, const float* __restrict__ gate, int gate_stride,
+    unsigned short* __restrict__ out16, float* __restrict__ out32,
+    int rows, int first, int q_heads, int kv_heads, int window, int mask, float scale) {
+    __shared__ __align__(16) unsigned short sh[2 * MP_BUF];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int g = lane >> 2, t = lane & 3;
+    const int r0 = blockIdx.x * MP_QT;
+    const int h = blockIdx.y * MP_HPB + warp;
+    const int kvh = (blockIdx.y * MP_HPB) / (q_heads / kv_heads);
+    const float sl2 = scale * MA_LOG2E;
+
+    // This warp's queries in the A layout, for the whole key loop.
+    unsigned qa[16][2];
+    {
+        const int ra = r0 + g, rb = r0 + g + 8;
+        const unsigned* pa = (const unsigned*)(q + ((long long)ra * q_heads + h) * MA_D);
+        const unsigned* pb = (const unsigned*)(q + ((long long)rb * q_heads + h) * MA_D);
+#pragma unroll
+        for (int s = 0; s < 16; ++s) {
+            qa[s][0] = ra < rows ? pa[4 * s + t] : 0u;
+            qa[s][1] = rb < rows ? pb[4 * s + t] : 0u;
+        }
+    }
+    float o[16][4];
+#pragma unroll
+    for (int n = 0; n < 16; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.0f;
+    float mx0 = MUSE_NEG_INF, mx1 = MUSE_NEG_INF, l0 = 0.0f, l1 = 0.0f;
+
+    const int last_row = min(r0 + MP_QT, rows) - 1;
+    const int p_first = first + r0, p_last = first + last_row;
+    const int pa = first + r0 + g, pb = first + r0 + g + 8;
+    int lo = window > 0 ? max(0, p_first - window + 1) : 0;
+    lo &= ~(MP_KT - 1);
+    const int tiles = (p_last - lo) / MP_KT + 1;
+
+    // Staging: a tile is 32 keys and 32 values of 256 bytes; thread `tid`
+    // carries 16 bytes of each at row `tid >> 4` and `(tid >> 4) + 16`.
+    const int srow = tid >> 4, scol = (tid & 15) * 8;
+    const long long rstride = (long long)kv_heads * MA_D;
+    const unsigned short* kbase = kc + (long long)kvh * MA_D + scol;
+    const unsigned short* vbase = vc + (long long)kvh * MA_D + scol;
+    uint4 pk[2], pv[2];
+    auto load = [&](int tile) {
+        const int j0 = lo + tile * MP_KT;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            // A tile can run past the last written position; on a linear
+            // cache that can be past the allocation. Such keys are masked.
+            const long long slot = (long long)(min(j0 + srow + 16 * i, p_last) & mask);
+            pk[i] = *(const uint4*)(kbase + slot * rstride);
+            pv[i] = *(const uint4*)(vbase + slot * rstride);
+        }
+    };
+    auto store = [&](int buf) {
+        unsigned short* ks = sh + buf * MP_BUF;
+        unsigned short* vs = ks + MP_KT * MP_ROW;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            *(uint4*)(ks + (srow + 16 * i) * MP_ROW + scol) = pk[i];
+            *(uint4*)(vs + (srow + 16 * i) * MP_ROW + scol) = pv[i];
+        }
+    };
+    load(0);
+    store(0);
+    __syncthreads();
+
+    for (int tile = 0; tile < tiles; ++tile) {
+        const int buf = tile & 1;
+        if (tile + 1 < tiles) load(tile + 1);
+        const unsigned short* ks = sh + buf * MP_BUF;
+        const unsigned short* vs = ks + MP_KT * MP_ROW;
+        const int j0 = lo + tile * MP_KT;
+
+        // Scores: four key octets, sixteen dimension steps.
+        float s[4][4];
+#pragma unroll
+        for (int n = 0; n < 4; ++n) {
+            s[n][0] = s[n][1] = s[n][2] = s[n][3] = 0.0f;
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                // Four dimension steps of key octet n: matrix i is dims
+                // 32c + 8i .. of keys 8n ..; lane l addresses its row l & 7.
+                unsigned b[4];
+                ma_ldsm4(b, ks + (8 * n + (lane & 7)) * MP_ROW + 32 * c + 8 * (lane >> 3));
+#pragma unroll
+                for (int i = 0; i < 4; ++i) ma_mma(s[n], qa[4 * c + i][0], qa[4 * c + i][1], b[i]);
+            }
+        }
+        // Mask, then the tile's maxima.
+        float m0 = MUSE_NEG_INF, m1 = MUSE_NEG_INF;
+#pragma unroll
+        for (int n = 0; n < 4; ++n) {
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                const int j = j0 + 8 * n + 2 * t + e;
+                const bool va = j <= pa && (window <= 0 || pa - j < window);
+                const bool vb = j <= pb && (window <= 0 || pb - j < window);
+                s[n][e] = va ? s[n][e] * sl2 : MUSE_NEG_INF;
+                s[n][2 + e] = vb ? s[n][2 + e] * sl2 : MUSE_NEG_INF;
+                m0 = fmaxf(m0, s[n][e]);
+                m1 = fmaxf(m1, s[n][2 + e]);
+            }
+        }
+        m0 = fmaxf(m0, __shfl_xor_sync(0xffffffff, m0, 1));
+        m0 = fmaxf(m0, __shfl_xor_sync(0xffffffff, m0, 2));
+        m1 = fmaxf(m1, __shfl_xor_sync(0xffffffff, m1, 1));
+        m1 = fmaxf(m1, __shfl_xor_sync(0xffffffff, m1, 2));
+        const float n0 = fmaxf(mx0, m0), n1 = fmaxf(mx1, m1);
+        const float c0 = n0 == MUSE_NEG_INF ? 1.0f : exp2f(mx0 - n0);
+        const float c1 = n1 == MUSE_NEG_INF ? 1.0f : exp2f(mx1 - n1);
+        float sum0 = 0.0f, sum1 = 0.0f;
+        unsigned pa_[4][2];
+#pragma unroll
+        for (int n = 0; n < 4; ++n) {
+            const float e0 = n0 == MUSE_NEG_INF ? 0.0f : exp2f(s[n][0] - n0);
+            const float e1 = n0 == MUSE_NEG_INF ? 0.0f : exp2f(s[n][1] - n0);
+            const float e2 = n1 == MUSE_NEG_INF ? 0.0f : exp2f(s[n][2] - n1);
+            const float e3 = n1 == MUSE_NEG_INF ? 0.0f : exp2f(s[n][3] - n1);
+            sum0 += e0 + e1;
+            sum1 += e2 + e3;
+            pa_[n][0] = ma_pack(e0, e1);
+            pa_[n][1] = ma_pack(e2, e3);
+        }
+        sum0 += __shfl_xor_sync(0xffffffff, sum0, 1);
+        sum0 += __shfl_xor_sync(0xffffffff, sum0, 2);
+        sum1 += __shfl_xor_sync(0xffffffff, sum1, 1);
+        sum1 += __shfl_xor_sync(0xffffffff, sum1, 2);
+        l0 = l0 * c0 + sum0;
+        l1 = l1 * c1 + sum1;
+        mx0 = n0;
+        mx1 = n1;
+#pragma unroll
+        for (int n = 0; n < 16; ++n) {
+            o[n][0] *= c0; o[n][1] *= c0;
+            o[n][2] *= c1; o[n][3] *= c1;
+        }
+        // Values: four key steps, sixteen dimension octets. Matrix i of a
+        // transposed load is dims 8 (4 d + i) .. of keys 8 n ..
+#pragma unroll
+        for (int n = 0; n < 4; ++n) {
+#pragma unroll
+            for (int d = 0; d < 4; ++d) {
+                unsigned b[4];
+                ma_ldsm4t(b, vs + (8 * n + (lane & 7)) * MP_ROW + 32 * d + 8 * (lane >> 3));
+#pragma unroll
+                for (int i = 0; i < 4; ++i) ma_mma(o[4 * d + i], pa_[n][0], pa_[n][1], b[i]);
+            }
+        }
+        if (tile + 1 < tiles) store(buf ^ 1);
+        __syncthreads();
+    }
+
+    const float inv0 = l0 > 0.0f ? 1.0f / l0 : 0.0f;
+    const float inv1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;
+    const int ra = r0 + g, rb = r0 + g + 8;
+#pragma unroll
+    for (int n = 0; n < 16; ++n) {
+        const int d = 8 * n + 2 * t;
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const int r = half ? rb : ra;
+            if (r >= rows) continue;
+            const float inv = half ? inv1 : inv0;
+            float y0 = o[n][2 * half] * inv, y1 = o[n][2 * half + 1] * inv;
+            const long long col = (long long)h * MA_D + d;
+            if (gate) {
+                const float* gp = gate + (long long)r * gate_stride + col;
+                y0 *= ma_sigmoid(gp[0]);
+                y1 *= ma_sigmoid(gp[1]);
+            }
+            const long long at = (long long)r * q_heads * MA_D + col;
+            if (out16) *(unsigned*)(out16 + at) = ma_pack(y0, y1);
+            if (out32) {
+                out32[at] = y0;
+                out32[at + 1] = y1;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Decode: one query row a sequence, `rows` of them, each against its own
+// cache. A KV head's sixteen query heads are the sixteen rows of one MMA
+// tile, so a key is read once for all of them.
+//
+// The keys a row sees are cut into splits of `muse_decode_chunk(visible)`
+// keys -- a function of the row's own depth only, so a row computes the
+// same bits whatever else is in the batch. A warp is a split: it streams its
+// keys from global sixteen at a time, prefetching the next sixteen, and
+// leaves its unnormalized output, maximum and normalizer in `ws`. A second
+// launch combines the splits in order.
+//
+// The dimension order is permuted where that makes loads whole: for the
+// scores, dimension step `4 c + w`, lane column `t` is dimensions
+// `32 c + 8 t + 2 w ..` (a lane reads 16 contiguous bytes of a key); for the
+// values, output column `n` of dimension octet `i` is dimension `16 n + i`
+// (a lane reads 32 contiguous bytes of a value), so lane `t` ends holding
+// dimensions `32 t ..` of its two heads.
+//
+// grid: (ceil(max_splits / 4), kv_heads, rows). block: 4 warps.
+// ws: `[rows][kv_heads][max_splits][16 heads][128 + 2]` floats.
+#define MD_KEYS 16
+#define MD_WARPS 4
+#define MD_MAX_SPLITS 1024
+#define MD_SPLIT_FLOATS (16 * (MA_D + 2))
+
+__device__ __forceinline__ int muse_decode_chunk(int visible) {
+    // At least 64 keys a split, and at most MD_MAX_SPLITS splits.
+    int c = (visible + MD_MAX_SPLITS - 1) / MD_MAX_SPLITS;
+    c = (c + 63) & ~63;
+    return c < 64 ? 64 : c;
+}
+
+extern "C" __global__ void __launch_bounds__(128) muse_attn_decode(
+    const unsigned short* __restrict__ q, const unsigned long long* __restrict__ kv,
+    int layer, int max_segments, const int* __restrict__ positions, float* __restrict__ ws,
+    int max_splits, int q_heads, int kv_heads, int window, int mask, float scale) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int g = lane >> 2, t = lane & 3;
+    const int row = blockIdx.z, kvh = blockIdx.y;
+    const int split = blockIdx.x * MD_WARPS + warp;
+    const int p = positions[row];
+    const int lo = window > 0 ? max(0, p - window + 1) : 0;
+    const int visible = p - lo + 1;
+    const int chunk = muse_decode_chunk(visible);
+    const int splits = (visible + chunk - 1) / chunk;
+    if (split >= splits) return;
+    const int j_begin = lo + split * chunk;
+    const int j_end = min(j_begin + chunk, p + 1);
+    const int group = q_heads / kv_heads;
+    const unsigned short* kc =
+        (const unsigned short*)kv[((long long)layer * max_segments + row) * 2];
+    const unsigned short* vc =
+        (const unsigned short*)kv[((long long)layer * max_segments + row) * 2 + 1];
+    const float sl2 = scale * MA_LOG2E;
+
+    // Queries, A layout under the score permutation: rows are heads
+    // `kvh * 16 + g` and `+ 8`; step `4 c + w` reads dimension pair
+    // `32 c + 8 t + 2 w`.
+    unsigned qa[16][2];
+    {
+        const unsigned short* qr = q + (long long)row * q_heads * MA_D;
+        const uint4* q0 = (const uint4*)(qr + (long long)(kvh * group + g) * MA_D);
+        const uint4* q1 = (const uint4*)(qr + (long long)(kvh * group + g + 8) * MA_D);
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const uint4 a = q0[4 * c + t], b = q1[4 * c + t];
+            qa[4 * c + 0][0] = a.x; qa[4 * c + 1][0] = a.y; qa[4 * c + 2][0] = a.z; qa[4 * c + 3][0] = a.w;
+            qa[4 * c + 0][1] = b.x; qa[4 * c + 1][1] = b.y; qa[4 * c + 2][1] = b.z; qa[4 * c + 3][1] = b.w;
+        }
+    }
+    float o[16][4];
+#pragma unroll
+    for (int n = 0; n < 16; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.0f;
+    float mx0 = MUSE_NEG_INF, mx1 = MUSE_NEG_INF, l0 = 0.0f, l1 = 0.0f;
+
+    const long long rstride = (long long)kv_heads * MA_D;
+    const unsigned short* kh = kc + (long long)kvh * MA_D;
+    const unsigned short* vh = vc + (long long)kvh * MA_D;
+    // A step's loads: for key octet `o8`, keys `8 o8 + g` (64 bytes at
+    // `32 c + 8 t`, c = 0..3), and values `8 o8 + 2 t`, `+ 1` (32 bytes at
+    // `16 g`).
+    uint4 kr[2][4], vr[2][4];
+    auto load = [&](int j0) {
+#pragma unroll
+        for (int o8 = 0; o8 < 2; ++o8) {
+            const int jk = min(j0 + 8 * o8 + g, j_end - 1);
+            const uint4* kp = (const uint4*)(kh + (long long)(jk & mask) * rstride);
+#pragma unroll
+            for (int c = 0; c < 4; ++c) kr[o8][c] = kp[4 * c + t];
+            const int jv0 = min(j0 + 8 * o8 + 2 * t, j_end - 1);
+            const int jv1 = min(j0 + 8 * o8 + 2 * t + 1, j_end - 1);
+            const uint4* v0 = (const uint4*)(vh + (long long)(jv0 & mask) * rstride + 16 * g);
+            const uint4* v1 = (const uint4*)(vh + (long long)(jv1 & mask) * rstride + 16 * g);
+            vr[o8][0] = v0[0]; vr[o8][1] = v0[1];
+            vr[o8][2] = v1[0]; vr[o8][3] = v1[1];
+        }
+    };
+    load(j_begin);
+    for (int j0 = j_begin; j0 < j_end; j0 += MD_KEYS) {
+        uint4 kn[2][4], vn[2][4];
+#pragma unroll
+        for (int o8 = 0; o8 < 2; ++o8)
+#pragma unroll
+            for (int c = 0; c < 4; ++c) { kn[o8][c] = kr[o8][c]; vn[o8][c] = vr[o8][c]; }
+        if (j0 + MD_KEYS < j_end) load(j0 + MD_KEYS);
+
+        float s[2][4];
+#pragma unroll
+        for (int o8 = 0; o8 < 2; ++o8) {
+            s[o8][0] = s[o8][1] = s[o8][2] = s[o8][3] = 0.0f;
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const uint4 b = kn[o8][c];
+                ma_mma(s[o8], qa[4 * c + 0][0], qa[4 * c + 0][1], b.x);
+                ma_mma(s[o8], qa[4 * c + 1][0], qa[4 * c + 1][1], b.y);
+                ma_mma(s[o8], qa[4 * c + 2][0], qa[4 * c + 2][1], b.z);
+                ma_mma(s[o8], qa[4 * c + 3][0], qa[4 * c + 3][1], b.w);
+            }
+        }
+        float m0 = MUSE_NEG_INF, m1 = MUSE_NEG_INF;
+#pragma unroll
+        for (int o8 = 0; o8 < 2; ++o8) {
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                const bool live = j0 + 8 * o8 + 2 * t + e < j_end;
+                s[o8][e] = live ? s[o8][e] * sl2 : MUSE_NEG_INF;
+                s[o8][2 + e] = live ? s[o8][2 + e] * sl2 : MUSE_NEG_INF;
+                m0 = fmaxf(m0, s[o8][e]);
+                m1 = fmaxf(m1, s[o8][2 + e]);
+            }
+        }
+        m0 = fmaxf(m0, __shfl_xor_sync(0xffffffff, m0, 1));
+        m0 = fmaxf(m0, __shfl_xor_sync(0xffffffff, m0, 2));
+        m1 = fmaxf(m1, __shfl_xor_sync(0xffffffff, m1, 1));
+        m1 = fmaxf(m1, __shfl_xor_sync(0xffffffff, m1, 2));
+        const float n0 = fmaxf(mx0, m0), n1 = fmaxf(mx1, m1);
+        const float c0 = exp2f(mx0 - n0), c1 = exp2f(mx1 - n1);
+        float sum0 = 0.0f, sum1 = 0.0f;
+        unsigned pa_[2][2];
+#pragma unroll
+        for (int o8 = 0; o8 < 2; ++o8) {
+            const float e0 = exp2f(s[o8][0] - n0), e1 = exp2f(s[o8][1] - n0);
+            const float e2 = exp2f(s[o8][2] - n1), e3 = exp2f(s[o8][3] - n1);
+            sum0 += e0 + e1;
+            sum1 += e2 + e3;
+            pa_[o8][0] = ma_pack(e0, e1);
+            pa_[o8][1] = ma_pack(e2, e3);
+        }
+        sum0 += __shfl_xor_sync(0xffffffff, sum0, 1);
+        sum0 += __shfl_xor_sync(0xffffffff, sum0, 2);
+        sum1 += __shfl_xor_sync(0xffffffff, sum1, 1);
+        sum1 += __shfl_xor_sync(0xffffffff, sum1, 2);
+        l0 = l0 * c0 + sum0;
+        l1 = l1 * c1 + sum1;
+        mx0 = n0;
+        mx1 = n1;
+#pragma unroll
+        for (int n = 0; n < 16; ++n) {
+            o[n][0] *= c0; o[n][1] *= c0;
+            o[n][2] *= c1; o[n][3] *= c1;
+        }
+        // Values: B for octet `i` is {V[2t][16 g + i], V[2t + 1][16 g + i]}.
+#pragma unroll
+        for (int o8 = 0; o8 < 2; ++o8) {
+            const unsigned a[8] = {vn[o8][0].x, vn[o8][0].y, vn[o8][0].z, vn[o8][0].w,
+                                   vn[o8][1].x, vn[o8][1].y, vn[o8][1].z, vn[o8][1].w};
+            const unsigned b[8] = {vn[o8][2].x, vn[o8][2].y, vn[o8][2].z, vn[o8][2].w,
+                                   vn[o8][3].x, vn[o8][3].y, vn[o8][3].z, vn[o8][3].w};
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                ma_mma(o[2 * w], pa_[o8][0], pa_[o8][1], __byte_perm(a[w], b[w], 0x5410));
+                ma_mma(o[2 * w + 1], pa_[o8][0], pa_[o8][1], __byte_perm(a[w], b[w], 0x7632));
+            }
+        }
+    }
+
+    // Lane (g, t) holds dimensions 32 t + n (columns 2 t of octet n) and
+    // 32 t + 16 + n (column 2 t + 1) of heads g and g + 8.
+    float* base = ws + (((long long)row * kv_heads + kvh) * max_splits + split) * MD_SPLIT_FLOATS;
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        float* hp = base + (g + 8 * half) * (MA_D + 2);
+#pragma unroll
+        for (int n = 0; n < 16; ++n) {
+            hp[32 * t + n] = o[n][2 * half];
+            hp[32 * t + 16 + n] = o[n][2 * half + 1];
+        }
+        if (t == 0) {
+            hp[MA_D] = half ? mx1 : mx0;
+            hp[MA_D + 1] = half ? l1 : l0;
+        }
+    }
+}
+
+// The splits of each (row, head), in order: `out = sum_s 2^(m_s - M) o_s /
+// sum_s 2^(m_s - M) l_s`, then the output gate. grid: (q_heads, rows).
+// block: 128 threads, a dimension each.
+extern "C" __global__ void muse_attn_combine(
+    const float* __restrict__ ws, const int* __restrict__ positions, int max_splits,
+    const float* __restrict__ gate, int gate_stride, unsigned short* __restrict__ out16,
+    float* __restrict__ out32, int q_heads, int kv_heads, int window) {
+    const int h = blockIdx.x, row = blockIdx.y, d = threadIdx.x;
+    const int group = q_heads / kv_heads;
+    const int kvh = h / group, hl = h - kvh * group;
+    const int p = positions[row];
+    const int lo = window > 0 ? max(0, p - window + 1) : 0;
+    const int visible = p - lo + 1;
+    const int chunk = muse_decode_chunk(visible);
+    const int splits = (visible + chunk - 1) / chunk;
+    const float* base = ws + ((long long)row * kv_heads + kvh) * max_splits * MD_SPLIT_FLOATS
+                      + hl * (MA_D + 2);
+    float m = MUSE_NEG_INF;
+    for (int s = 0; s < splits; ++s) m = fmaxf(m, base[(long long)s * MD_SPLIT_FLOATS + MA_D]);
+    float acc = 0.0f, l = 0.0f;
+    for (int s = 0; s < splits; ++s) {
+        const float* sp = base + (long long)s * MD_SPLIT_FLOATS;
+        const float w = exp2f(sp[MA_D] - m);
+        acc += w * sp[d];
+        l += w * sp[MA_D + 1];
+    }
+    float y = acc / l;
+    const long long col = (long long)h * MA_D + d;
+    if (gate) y *= ma_sigmoid(gate[(long long)row * gate_stride + col]);
+    const long long at = (long long)row * q_heads * MA_D + col;
+    if (out16) out16[at] = muse_f2h(y);
+    if (out32) out32[at] = y;
+}

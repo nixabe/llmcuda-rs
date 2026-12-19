@@ -1,0 +1,718 @@
+//! Launchers for the `muse-glimmer` kernels (Muse Glimmer 1.5).
+//!
+//! The model's contractions at prefill width run on [`super::hgemm`]; what
+//! is here is everything between them, the decode-width Q4_K product, and
+//! attention. The CPU references are `llmcuda_kernels::muse`,
+//! `llmcuda_kernels::norm` and `llmcuda_kernels::quant`; each method names
+//! what it computes. Shapes are row-major `[rows][width]` unless said
+//! otherwise.
+//!
+//! Key and value caches are binary16 `[slot][kv_heads][128]`, position `p`
+//! in slot `p & mask`: a ring for a sliding layer, `mask` -1 for a linear
+//! cache. They are reached through a table of device addresses,
+//! `[layer][max_segments][2]` (key, value), so one launch serves rows of
+//! several sequences.
+//!
+//! CUDA only: nothing here goes through `crate::dev`'s other backends.
+
+use crate::dev::{Cuda, CudaContext, CudaFunction, CudaSlice, CudaStream};
+use llmcuda_backend::{Backend, DeviceAddress, KernelLaunch, PushArg};
+use std::sync::Arc;
+
+use super::inkling::{InklingError, cfg, need};
+
+/// Threads of a row kernel. Mirrors `MUSE_THREADS`.
+const ROW_THREADS: u32 = 256;
+/// Widest row a row kernel holds in registers. Mirrors `MUSE_THREADS *
+/// MUSE_PER_THREAD`.
+pub const MAX_ROW: usize = 256 * 32;
+/// The head dimension every attention kernel here is built for.
+pub const HEAD_DIM: usize = 128;
+/// Query heads a KV head serves in the decode attention: one MMA tile.
+pub const DECODE_GROUP: usize = 16;
+/// Most rows one decode GEMV launch contracts.
+pub const GEMV_MAX_ROWS: usize = 8;
+/// Query rows a prefill attention block covers. Mirrors `MP_QT`.
+const PREFILL_ROWS: usize = 16;
+/// Query heads a prefill attention block covers. Mirrors `MP_HPB`.
+const PREFILL_HEADS: usize = 8;
+/// Splits a decode attention block runs. Mirrors `MD_WARPS`.
+const DECODE_WARPS: usize = 4;
+/// Most splits a row's keys are cut into. Mirrors `MD_MAX_SPLITS`.
+pub const DECODE_MAX_SPLITS: usize = 1024;
+/// Floats one split leaves for its sixteen heads. Mirrors
+/// `MD_SPLIT_FLOATS`.
+const DECODE_SPLIT_FLOATS: usize = 16 * (HEAD_DIM + 2);
+
+const SRC: &str = concat!("\n", include_str!("ops.cuh"), include_str!("attn.cuh"));
+
+/// Keys one split of the decode attention takes at `visible` keys: a
+/// function of the row's own depth only. Mirrors `muse_decode_chunk`.
+pub const fn decode_chunk(visible: usize) -> usize {
+    let c = visible.div_ceil(DECODE_MAX_SPLITS).next_multiple_of(64);
+    if c < 64 { 64 } else { c }
+}
+
+/// Splits the decode attention cuts `visible` keys into.
+pub const fn decode_splits(visible: usize) -> usize {
+    visible.div_ceil(decode_chunk(visible))
+}
+
+/// Floats of decode attention workspace for `rows` rows of at most
+/// `max_splits` splits.
+pub const fn decode_workspace(rows: usize, kv_heads: usize, max_splits: usize) -> usize {
+    rows * kv_heads * max_splits * DECODE_SPLIT_FLOATS
+}
+
+/// Where the fused attention projection's output keeps each part: a row of
+/// `stride` floats with queries at `q`, keys at `k`, values at `v`.
+#[derive(Debug, Clone, Copy)]
+pub struct QkvLayout {
+    /// Floats a row.
+    pub stride: usize,
+    /// First query float.
+    pub q: usize,
+    /// First key float.
+    pub k: usize,
+    /// First value float.
+    pub v: usize,
+}
+
+/// A head-norm, rotation and cache-append launch's geometry.
+#[derive(Debug, Clone, Copy)]
+pub struct QkShape {
+    /// Query heads.
+    pub q_heads: usize,
+    /// KV heads.
+    pub kv_heads: usize,
+    /// Rotate (a sliding layer) or not.
+    pub rope: bool,
+    /// Rotary base.
+    pub base: f32,
+    /// Head-norm epsilon.
+    pub eps: f32,
+    /// Slot mask of the layer's caches: ring rows - 1, or -1.
+    pub mask: i32,
+}
+
+/// Attention geometry shared by the prefill and decode launches.
+#[derive(Debug, Clone, Copy)]
+pub struct AttnShape {
+    /// Query heads.
+    pub q_heads: usize,
+    /// KV heads.
+    pub kv_heads: usize,
+    /// Sliding window in keys, 0 for none.
+    pub window: usize,
+    /// Slot mask of the caches: ring rows - 1, or -1.
+    pub mask: i32,
+    /// Score scale.
+    pub scale: f32,
+}
+
+impl AttnShape {
+    fn check(&self) -> Result<(), InklingError> {
+        if self.kv_heads == 0
+            || !self.q_heads.is_multiple_of(self.kv_heads)
+            || !self.q_heads.is_multiple_of(PREFILL_HEADS)
+            || !(self.q_heads / self.kv_heads).is_multiple_of(PREFILL_HEADS)
+        {
+            return Err(InklingError::Shape(
+                "query heads in whole groups of eight a KV head",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The output gate the attention epilogue applies: `sigmoid` of the fused
+/// projection's gate part, `[rows][stride]` floats from `offset`.
+pub struct Gate<'a> {
+    /// The projection output.
+    pub buf: &'a CudaSlice<f32>,
+    /// Floats a row.
+    pub stride: usize,
+    /// First gate float of a row.
+    pub offset: usize,
+}
+
+/// The `muse-glimmer` kernel set.
+pub struct MuseKernels {
+    embed: CudaFunction,
+    norm: CudaFunction,
+    post: CudaFunction,
+    qk: CudaFunction,
+    swiglu: CudaFunction,
+    cap: CudaFunction,
+    argmax: CudaFunction,
+    gemv: [CudaFunction; GEMV_MAX_ROWS],
+    attn_prefill: CudaFunction,
+    attn_decode: CudaFunction,
+    attn_combine: CudaFunction,
+}
+
+fn opt_out<'a, T>(o: &'a Option<&mut CudaSlice<T>>, null: &'a u64) -> OptArg<'a, T> {
+    match o {
+        Some(s) => OptArg::Buf(s),
+        None => OptArg::Null(null),
+    }
+}
+
+enum OptArg<'a, T> {
+    Buf(&'a CudaSlice<T>),
+    Null(&'a u64),
+}
+
+fn push<'a, T>(l: &mut crate::backend::CudaLaunch<'a>, a: OptArg<'a, T>) {
+    match a {
+        OptArg::Buf(b) => {
+            l.arg(b);
+        }
+        OptArg::Null(n) => {
+            l.arg(n);
+        }
+    }
+}
+
+impl MuseKernels {
+    /// Compile and load.
+    pub fn new(ctx: &Arc<CudaContext>) -> Result<Self, InklingError> {
+        let m = Cuda::load(
+            ctx,
+            &Cuda::compile(ctx, crate::dev::source("muse", SRC), "muse")
+                .map_err(|_| InklingError::Shape("the muse kernels failed to compile"))?,
+        )?;
+        let k = |name: &str| Cuda::kernel(&m, name);
+        Ok(Self {
+            embed: k("muse_embed")?,
+            norm: k("muse_norm")?,
+            post: k("muse_post")?,
+            qk: k("muse_qk")?,
+            swiglu: k("muse_swiglu")?,
+            cap: k("muse_cap")?,
+            argmax: k("muse_argmax")?,
+            gemv: [
+                k("muse_gemv_q4k_r1")?,
+                k("muse_gemv_q4k_r2")?,
+                k("muse_gemv_q4k_r3")?,
+                k("muse_gemv_q4k_r4")?,
+                k("muse_gemv_q4k_r5")?,
+                k("muse_gemv_q4k_r6")?,
+                k("muse_gemv_q4k_r7")?,
+                k("muse_gemv_q4k_r8")?,
+            ],
+            attn_prefill: k("muse_attn_prefill")?,
+            attn_decode: k("muse_attn_decode")?,
+            attn_combine: k("muse_attn_combine")?,
+        })
+    }
+
+    /// `h[r] = rms_norm(dequantize(table[tokens[r]]), eps)` with no weight:
+    /// the embedding lookup and its norm. `table` is Q4_K `[vocab][n]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn embed(
+        &self,
+        stream: &Arc<CudaStream>,
+        table: &CudaSlice<u8>,
+        tokens: &CudaSlice<i32>,
+        h: &mut CudaSlice<f32>,
+        rows: usize,
+        n: usize,
+        eps: f32,
+    ) -> Result<(), InklingError> {
+        if !n.is_multiple_of(256) || n > MAX_ROW {
+            return Err(InklingError::Shape("an embedding row of whole Q4_K blocks"));
+        }
+        need("embed tokens", tokens.len(), rows)?;
+        need("embed h", h.len(), rows * n)?;
+        if rows == 0 {
+            return Ok(());
+        }
+        let (n_i, eps_f) = (n as i32, eps);
+        let mut l = Cuda::launch(stream, &self.embed);
+        l.arg(table).arg(tokens).arg(&mut *h).arg(&n_i).arg(&eps_f);
+        // SAFETY: a block a row below `rows`; it reads the table row of its
+        // token, which the caller keeps inside the vocabulary (the table's
+        // length is the vocabulary's rows), and writes its row of `h`.
+        unsafe { l.launch(cfg((rows, 1, 1), ROW_THREADS, 0)) }?;
+        Ok(())
+    }
+
+    /// `rms_norm(x, w, eps)` a row, into `out16` (binary16) and/or `out32`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn norm(
+        &self,
+        stream: &Arc<CudaStream>,
+        x: &CudaSlice<f32>,
+        w: &CudaSlice<f32>,
+        out16: Option<&mut CudaSlice<u16>>,
+        out32: Option<&mut CudaSlice<f32>>,
+        rows: usize,
+        n: usize,
+        eps: f32,
+    ) -> Result<(), InklingError> {
+        if n > MAX_ROW {
+            return Err(InklingError::Shape("a row the norm holds in registers"));
+        }
+        need("norm x", x.len(), rows * n)?;
+        need("norm w", w.len(), n)?;
+        if let Some(o) = &out16 {
+            need("norm out16", o.len(), rows * n)?;
+        }
+        if let Some(o) = &out32 {
+            need("norm out32", o.len(), rows * n)?;
+        }
+        if rows == 0 {
+            return Ok(());
+        }
+        let null = 0u64;
+        let (n_i, eps_f) = (n as i32, eps);
+        let mut l = Cuda::launch(stream, &self.norm);
+        l.arg(x).arg(w);
+        push(&mut l, opt_out(&out16, &null));
+        push(&mut l, opt_out(&out32, &null));
+        l.arg(&n_i).arg(&eps_f);
+        // SAFETY: a block a row below `rows`, inside the lengths checked
+        // above; a null output is skipped by the kernel.
+        unsafe { l.launch(cfg((rows, 1, 1), ROW_THREADS, 0)) }?;
+        Ok(())
+    }
+
+    /// The residual add of a branch with its own norm, then the next
+    /// pre-norm: `h += rms_norm(o, w_post, eps_post)`, and with `next`
+    /// `(w, eps)`, `rms_norm(h, w, eps)` into `out16` and/or `out32`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn post(
+        &self,
+        stream: &Arc<CudaStream>,
+        h: &mut CudaSlice<f32>,
+        o: &CudaSlice<f32>,
+        w_post: &CudaSlice<f32>,
+        eps_post: f32,
+        next: Option<(&CudaSlice<f32>, f32)>,
+        out16: Option<&mut CudaSlice<u16>>,
+        out32: Option<&mut CudaSlice<f32>>,
+        rows: usize,
+        n: usize,
+    ) -> Result<(), InklingError> {
+        if n > MAX_ROW {
+            return Err(InklingError::Shape("a row the norm holds in registers"));
+        }
+        need("post h", h.len(), rows * n)?;
+        need("post o", o.len(), rows * n)?;
+        need("post w", w_post.len(), n)?;
+        if let Some((w, _)) = next {
+            need("post next w", w.len(), n)?;
+        }
+        if let Some(b) = &out16 {
+            need("post out16", b.len(), rows * n)?;
+        }
+        if let Some(b) = &out32 {
+            need("post out32", b.len(), rows * n)?;
+        }
+        if rows == 0 {
+            return Ok(());
+        }
+        let null = 0u64;
+        let n_i = n as i32;
+        let eps_next = next.map_or(0.0, |(_, e)| e);
+        let mut l = Cuda::launch(stream, &self.post);
+        l.arg(&mut *h).arg(o).arg(w_post);
+        match next {
+            Some((w, _)) => l.arg(w),
+            None => l.arg(&null),
+        };
+        push(&mut l, opt_out(&out16, &null));
+        push(&mut l, opt_out(&out32, &null));
+        l.arg(&n_i).arg(&eps_post).arg(&eps_next);
+        // SAFETY: a block a row below `rows`, inside the lengths checked
+        // above; null pointers are skipped by the kernel.
+        unsafe { l.launch(cfg((rows, 1, 1), ROW_THREADS, 0)) }?;
+        Ok(())
+    }
+
+    /// Head norms, the rotation on a sliding layer, and the cache append.
+    ///
+    /// Rows lie in `segments` runs: `seg` is `[segments][2]` (first row,
+    /// first position). A row's queries go to `q16` `[rows][q_heads][128]`;
+    /// its key and value to slot `position & mask` of its segment's caches
+    /// in `kv` (`[layer][max_segments][2]` addresses).
+    ///
+    /// # Safety
+    /// Every address `kv` holds for `layer` and the first `segments`
+    /// segments must be a live cache of at least `(max position & mask) + 1`
+    /// slots of `kv_heads * 128` binary16, and the positions in `seg` must
+    /// be non-negative.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn qk(
+        &self,
+        stream: &Arc<CudaStream>,
+        qkv: &CudaSlice<f32>,
+        layout: QkvLayout,
+        q_norm: &CudaSlice<f32>,
+        k_norm: &CudaSlice<f32>,
+        q16: &mut CudaSlice<u16>,
+        kv: &CudaSlice<u64>,
+        layer: usize,
+        max_segments: usize,
+        seg: &CudaSlice<i32>,
+        segments: usize,
+        rows: usize,
+        shape: QkShape,
+    ) -> Result<(), InklingError> {
+        need("qk qkv", qkv.len(), rows * layout.stride)?;
+        need("qk q16", q16.len(), rows * shape.q_heads * HEAD_DIM)?;
+        need("qk norms", q_norm.len().min(k_norm.len()), HEAD_DIM)?;
+        need("qk kv", kv.len(), (layer + 1) * max_segments * 2)?;
+        need("qk seg", seg.len(), 2 * segments)?;
+        if segments == 0 || segments > max_segments {
+            return Err(InklingError::Shape("between one segment and the table's"));
+        }
+        if rows == 0 {
+            return Ok(());
+        }
+        let args = [
+            layout.stride as i32,
+            layout.q as i32,
+            layout.k as i32,
+            layout.v as i32,
+        ];
+        let (layer_i, ms_i, seg_i) = (layer as i32, max_segments as i32, segments as i32);
+        let (qh, kh, rope) = (
+            shape.q_heads as i32,
+            shape.kv_heads as i32,
+            i32::from(shape.rope),
+        );
+        let mut l = Cuda::launch(stream, &self.qk);
+        l.arg(qkv)
+            .arg(&args[0])
+            .arg(&args[1])
+            .arg(&args[2])
+            .arg(&args[3])
+            .arg(q_norm)
+            .arg(k_norm)
+            .arg(&mut *q16)
+            .arg(kv)
+            .arg(&layer_i)
+            .arg(&ms_i)
+            .arg(seg)
+            .arg(&seg_i)
+            .arg(&qh)
+            .arg(&kh)
+            .arg(&rope)
+            .arg(&shape.base)
+            .arg(&shape.eps)
+            .arg(&shape.mask);
+        // SAFETY: a block a row below `rows`; it reads its row of `qkv` and
+        // writes its queries, both checked above, and its key and value to
+        // the caches the caller vouches for.
+        unsafe { l.launch(cfg((rows, 1, 1), ROW_THREADS, 0)) }?;
+        Ok(())
+    }
+
+    /// `silu(gu[:, :n]) * gu[:, n:]` a row, `gu` `[rows][2 n]`.
+    pub fn swiglu(
+        &self,
+        stream: &Arc<CudaStream>,
+        gu: &CudaSlice<f32>,
+        out16: Option<&mut CudaSlice<u16>>,
+        out32: Option<&mut CudaSlice<f32>>,
+        rows: usize,
+        n: usize,
+    ) -> Result<(), InklingError> {
+        need("swiglu gu", gu.len(), rows * 2 * n)?;
+        if let Some(o) = &out16 {
+            need("swiglu out16", o.len(), rows * n)?;
+        }
+        if let Some(o) = &out32 {
+            need("swiglu out32", o.len(), rows * n)?;
+        }
+        if rows == 0 {
+            return Ok(());
+        }
+        let null = 0u64;
+        let (rows_i, n_i) = (rows as i32, n as i32);
+        let mut l = Cuda::launch(stream, &self.swiglu);
+        l.arg(gu);
+        push(&mut l, opt_out(&out16, &null));
+        push(&mut l, opt_out(&out32, &null));
+        l.arg(&rows_i).arg(&n_i);
+        // SAFETY: a thread an element below `rows * n`, inside the lengths
+        // checked above.
+        unsafe { l.launch(cfg(((rows * n).div_ceil(256), 1, 1), 256, 0)) }?;
+        Ok(())
+    }
+
+    /// The logit transform in place over `n` values: `cap * tanh(scale x /
+    /// cap)`, or `scale x` with `cap` 0.
+    pub fn cap(
+        &self,
+        stream: &Arc<CudaStream>,
+        x: &mut CudaSlice<f32>,
+        n: usize,
+        scale: f32,
+        cap: f32,
+    ) -> Result<(), InklingError> {
+        need("cap x", x.len(), n)?;
+        if n == 0 {
+            return Ok(());
+        }
+        let n_i = n as i64;
+        let mut l = Cuda::launch(stream, &self.cap);
+        l.arg(&mut *x).arg(&n_i).arg(&scale).arg(&cap);
+        // SAFETY: a thread an element below `n`, checked above.
+        unsafe { l.launch(cfg((n.div_ceil(256), 1, 1), 256, 0)) }?;
+        Ok(())
+    }
+
+    /// Each row's largest value's index, the lowest among equals.
+    pub fn argmax(
+        &self,
+        stream: &Arc<CudaStream>,
+        x: &CudaSlice<f32>,
+        rows: usize,
+        n: usize,
+        out: &mut CudaSlice<i32>,
+    ) -> Result<(), InklingError> {
+        need("argmax x", x.len(), rows * n)?;
+        need("argmax out", out.len(), rows)?;
+        if rows == 0 {
+            return Ok(());
+        }
+        let n_i = n as i32;
+        let mut l = Cuda::launch(stream, &self.argmax);
+        l.arg(x).arg(&n_i).arg(&mut *out);
+        // SAFETY: a block a row below `rows`, inside the lengths checked
+        // above.
+        unsafe { l.launch(cfg((rows, 1, 1), ROW_THREADS, 0)) }?;
+        Ok(())
+    }
+
+    /// `y[r][n] = sum_k x[r][k] * w[n][k]` for at most [`GEMV_MAX_ROWS`]
+    /// rows of fp32 activations against a Q4_K matrix `[n_rows][k]` in the
+    /// file's layout. A row's result does not depend on `rows`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv(
+        &self,
+        stream: &Arc<CudaStream>,
+        w: &CudaSlice<u8>,
+        x: &CudaSlice<f32>,
+        y: &mut CudaSlice<f32>,
+        rows: usize,
+        n_rows: usize,
+        k: usize,
+    ) -> Result<(), InklingError> {
+        if rows > GEMV_MAX_ROWS || !k.is_multiple_of(256) {
+            return Err(InklingError::Shape(
+                "at most eight rows against whole Q4_K blocks",
+            ));
+        }
+        need("gemv w", w.len(), n_rows * (k / 256) * 144)?;
+        need("gemv x", x.len(), rows * k)?;
+        need("gemv y", y.len(), rows * n_rows)?;
+        if rows == 0 || n_rows == 0 {
+            return Ok(());
+        }
+        let (n_i, k_i) = (n_rows as i32, k as i32);
+        let mut l = Cuda::launch(stream, &self.gemv[rows - 1]);
+        l.arg(w).arg(x).arg(&mut *y).arg(&n_i).arg(&k_i);
+        // SAFETY: a warp an output row below `n_rows`; it reads that row of
+        // `w` and every activation row, and writes its column of `y`, all
+        // inside the lengths checked above.
+        unsafe { l.launch(cfg((n_rows.div_ceil(8), 1, 1), 256, 0)) }?;
+        Ok(())
+    }
+
+    /// Prefill attention for one sequence's `rows` rows at positions
+    /// `first ..`, whose keys and values are already in the caches `k` and
+    /// `v`. `q` is binary16 `[rows][q_heads][128]`; the output, `[rows]
+    /// [q_heads * 128]`, is multiplied by `sigmoid` of `gate` when given.
+    ///
+    /// # Safety
+    /// `k` and `v` must be live caches of `kv_heads * 128` binary16 a slot
+    /// holding every slot `p & shape.mask` for `p` in `0 ..= first + rows -
+    /// 1` the window reaches.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn attn_prefill(
+        &self,
+        stream: &Arc<CudaStream>,
+        q: &CudaSlice<u16>,
+        k: DeviceAddress,
+        v: DeviceAddress,
+        gate: Option<Gate<'_>>,
+        out16: Option<&mut CudaSlice<u16>>,
+        out32: Option<&mut CudaSlice<f32>>,
+        rows: usize,
+        first: usize,
+        shape: AttnShape,
+    ) -> Result<(), InklingError> {
+        shape.check()?;
+        let width = shape.q_heads * HEAD_DIM;
+        need("attn q", q.len(), rows * width)?;
+        if let Some(g) = &gate {
+            need(
+                "attn gate",
+                g.buf.len(),
+                (rows.max(1) - 1) * g.stride + g.offset + width,
+            )?;
+        }
+        if let Some(o) = &out16 {
+            need("attn out16", o.len(), rows * width)?;
+        }
+        if let Some(o) = &out32 {
+            need("attn out32", o.len(), rows * width)?;
+        }
+        if rows == 0 {
+            return Ok(());
+        }
+        let null = 0u64;
+        let gate_addr = gate
+            .as_ref()
+            .map(|g| Cuda::address(g.buf, stream).byte_add(4 * g.offset));
+        let gate_stride = gate.as_ref().map_or(0, |g| g.stride as i32);
+        let ints = [
+            rows as i32,
+            first as i32,
+            shape.q_heads as i32,
+            shape.kv_heads as i32,
+            shape.window as i32,
+        ];
+        let mut l = Cuda::launch(stream, &self.attn_prefill);
+        l.arg(q).arg(&k).arg(&v);
+        match &gate_addr {
+            Some(a) => l.arg(a),
+            None => l.arg(&null),
+        };
+        l.arg(&gate_stride);
+        push(&mut l, opt_out(&out16, &null));
+        push(&mut l, opt_out(&out32, &null));
+        l.arg(&ints[0])
+            .arg(&ints[1])
+            .arg(&ints[2])
+            .arg(&ints[3])
+            .arg(&ints[4])
+            .arg(&shape.mask)
+            .arg(&shape.scale);
+        let grid = (
+            rows.div_ceil(PREFILL_ROWS),
+            shape.q_heads / PREFILL_HEADS,
+            1,
+        );
+        // SAFETY: a block a (16-row tile, eight heads); it reads its rows'
+        // queries and gates and writes their outputs, inside the lengths
+        // checked above, and reads cache slots the caller vouches for.
+        unsafe { l.launch(cfg(grid, 256, 0)) }?;
+        Ok(())
+    }
+
+    /// Decode attention: row `r` is the query at `positions[r]` of the
+    /// sequence whose caches are segment `r` of `kv` for `layer`, its key
+    /// and value already appended. `ws` holds
+    /// [`decode_workspace`]`(rows, kv_heads, max_splits)` floats, where
+    /// `max_splits` is at least [`decode_splits`] of every row's visible
+    /// keys. The output is that of [`Self::attn_prefill`].
+    ///
+    /// # Safety
+    /// As [`Self::qk`] for the table, and `positions` (on the device) must
+    /// hold the positions the host computed `max_splits` from.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn attn_decode(
+        &self,
+        stream: &Arc<CudaStream>,
+        q: &CudaSlice<u16>,
+        kv: &CudaSlice<u64>,
+        layer: usize,
+        max_segments: usize,
+        positions: &CudaSlice<i32>,
+        ws: &mut CudaSlice<f32>,
+        max_splits: usize,
+        gate: Option<Gate<'_>>,
+        out16: Option<&mut CudaSlice<u16>>,
+        out32: Option<&mut CudaSlice<f32>>,
+        rows: usize,
+        shape: AttnShape,
+    ) -> Result<(), InklingError> {
+        shape.check()?;
+        if shape.q_heads / shape.kv_heads != DECODE_GROUP {
+            return Err(InklingError::Shape("sixteen query heads a KV head"));
+        }
+        if max_splits == 0 || max_splits > DECODE_MAX_SPLITS {
+            return Err(InklingError::Shape("between one split and the most"));
+        }
+        let width = shape.q_heads * HEAD_DIM;
+        need("attn q", q.len(), rows * width)?;
+        need("attn kv", kv.len(), (layer + 1) * max_segments * 2)?;
+        need("attn positions", positions.len(), rows)?;
+        need(
+            "attn ws",
+            ws.len(),
+            decode_workspace(rows, shape.kv_heads, max_splits),
+        )?;
+        if let Some(g) = &gate {
+            need(
+                "attn gate",
+                g.buf.len(),
+                (rows.max(1) - 1) * g.stride + g.offset + width,
+            )?;
+        }
+        if let Some(o) = &out16 {
+            need("attn out16", o.len(), rows * width)?;
+        }
+        if let Some(o) = &out32 {
+            need("attn out32", o.len(), rows * width)?;
+        }
+        if rows == 0 {
+            return Ok(());
+        }
+        if rows > max_segments {
+            return Err(InklingError::Shape("a segment a decode row"));
+        }
+        let null = 0u64;
+        let ints = [
+            layer as i32,
+            max_segments as i32,
+            max_splits as i32,
+            shape.q_heads as i32,
+            shape.kv_heads as i32,
+            shape.window as i32,
+        ];
+        let mut l = Cuda::launch(stream, &self.attn_decode);
+        l.arg(q)
+            .arg(kv)
+            .arg(&ints[0])
+            .arg(&ints[1])
+            .arg(positions)
+            .arg(&mut *ws)
+            .arg(&ints[2])
+            .arg(&ints[3])
+            .arg(&ints[4])
+            .arg(&ints[5])
+            .arg(&shape.mask)
+            .arg(&shape.scale);
+        let grid = (max_splits.div_ceil(DECODE_WARPS), shape.kv_heads, rows);
+        // SAFETY: a warp a (split, KV head, row); a split past its row's
+        // count exits. It reads its row's queries and cache slots up to
+        // its position, and writes its own slice of `ws`, checked above.
+        unsafe { l.launch(cfg(grid, 32 * DECODE_WARPS as u32, 0)) }?;
+
+        let gate_addr = gate
+            .as_ref()
+            .map(|g| Cuda::address(g.buf, stream).byte_add(4 * g.offset));
+        let gate_stride = gate.as_ref().map_or(0, |g| g.stride as i32);
+        let mut c = Cuda::launch(stream, &self.attn_combine);
+        c.arg(&*ws).arg(positions).arg(&ints[2]);
+        match &gate_addr {
+            Some(a) => c.arg(a),
+            None => c.arg(&null),
+        };
+        c.arg(&gate_stride);
+        push(&mut c, opt_out(&out16, &null));
+        push(&mut c, opt_out(&out32, &null));
+        c.arg(&ints[3]).arg(&ints[4]).arg(&ints[5]);
+        // SAFETY: a block a (head, row) and a thread a dimension; it reads
+        // the splits its row wrote and writes its row's output, inside the
+        // lengths checked above.
+        unsafe { c.launch(cfg((shape.q_heads, rows, 1), HEAD_DIM as u32, 0)) }?;
+        Ok(())
+    }
+}

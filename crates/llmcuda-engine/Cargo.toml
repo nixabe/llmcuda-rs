@@ -386,6 +386,10 @@ name = "moe_quant_formats_differential"
 required-features = ["cuda"]
 
 [[test]]
+name = "muse_kernels_differential"
+required-features = ["cuda"]
+
+[[test]]
 name = "mtp_block_smoke"
 required-features = ["cuda"]
 

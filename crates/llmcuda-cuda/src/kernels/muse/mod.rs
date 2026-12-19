@@ -54,9 +54,14 @@ pub const fn top_k_scratch(rows: usize, n: usize, k: usize) -> usize {
 
 /// Most rows of activations [`MuseKernels::mma`] takes.
 pub const MMA_MAX_ROWS: usize = 16;
-/// Warps a block of the tensor-core product, eight output rows each.
-/// Mirrors `MUSE_MWARPS`.
-const MMA_WARPS: usize = 4;
+/// Warps a block of the tensor-core product, eight output rows each: its
+/// two forms (`mma.cuh`).
+const MMA_WARPS: [usize; 2] = [4, 8];
+/// Past this many rows, a matrix of at least [`MMA_WIDE_OUTPUTS`] outputs
+/// takes the wide block.
+const MMA_WIDE_ROWS: usize = 4;
+/// Outputs from which a matrix fills the card in wide blocks.
+const MMA_WIDE_OUTPUTS: usize = 8192;
 /// Bytes of shared memory the product stages a row of activations in.
 /// Mirrors `muse_mma_stage_bytes`.
 const MMA_STAGE_ROW: usize = 3 * 288 + 64;
@@ -261,7 +266,8 @@ pub struct MuseKernels {
     gemv: [(CudaFunction, usize); GEMV_MAX_ROWS],
     /// `[mt - 1]`: the tensor-core product at up to `8 mt` rows of
     /// activations.
-    mma: [CudaFunction; 2],
+    /// By block (four warps, eight), then by tiles of eight rows.
+    mma: [[CudaFunction; 2]; 2],
     attn_prefill: CudaFunction,
     attn_prefill_combine: CudaFunction,
     attn_decode: CudaFunction,
@@ -366,12 +372,13 @@ impl MuseKernels {
                 // The stage is dynamic: asking for the carveout up front is
                 // what lets the scheduler place a block an SM past the
                 // default ceiling's count (four at one row, against seven).
-                let f = |mt: usize| -> Result<CudaFunction, InklingError> {
-                    let f = k(&format!("muse_mma_q4k_m{mt}"))?;
+                let f = |mt: usize, w: usize| -> Result<CudaFunction, InklingError> {
+                    let f = k(&format!("muse_mma_q4k_m{mt}_w{w}"))?;
                     Cuda::reserve_dynamic_shared_memory(&f, (8 * mt * MMA_STAGE_ROW) as u32)?;
                     Ok(f)
                 };
-                [f(1)?, f(2)?]
+                let [narrow, wide] = MMA_WARPS;
+                [[f(1, narrow)?, f(2, narrow)?], [f(1, wide)?, f(2, wide)?]]
             },
             attn_prefill: k("muse_attn_prefill")?,
             attn_prefill_combine: k("muse_attn_prefill_combine")?,
@@ -878,7 +885,10 @@ impl MuseKernels {
             return Ok(());
         }
         let (rows_i, n_i, k_i) = (rows as i32, n_rows as i32, k as i32);
-        let mut l = Cuda::launch(stream, &self.mma[rows.div_ceil(8) - 1]);
+        // A function of the shape, never of the rows' contents.
+        let form = usize::from(rows > MMA_WIDE_ROWS && n_rows >= MMA_WIDE_OUTPUTS);
+        let warps = MMA_WARPS[form];
+        let mut l = Cuda::launch(stream, &self.mma[form][rows.div_ceil(8) - 1]);
         l.arg(w)
             .arg(&planes.hi)
             .arg(&planes.mid)
@@ -895,8 +905,8 @@ impl MuseKernels {
         // above.
         unsafe {
             l.launch(cfg(
-                (n_rows.div_ceil(8 * MMA_WARPS), 1, 1),
-                32 * MMA_WARPS as u32,
+                (n_rows.div_ceil(8 * warps), 1, 1),
+                32 * warps as u32,
                 (rows * MMA_STAGE_ROW) as u32,
             ))
         }?;

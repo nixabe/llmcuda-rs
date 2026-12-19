@@ -477,15 +477,17 @@ fn the_decode_product_matches_and_is_batch_invariant() {
 
 /// The planes are `quantize22`'s, and the tensor-core product over them is
 /// `q4k_planes_product`'s bit for bit, at every width up to sixteen rows
-/// and on matrices whose rows end inside a block of four warps: so a row's
-/// result is the same whatever runs beside it.
+/// and on matrices whose rows end inside a block of four warps — and, of
+/// 8,200 rows and an odd count of superblocks, inside the block of eight
+/// that a matrix that wide takes past four rows: so a row's result is the
+/// same whatever runs beside it.
 #[test]
 fn the_tensor_core_product_is_the_reference_bit_for_bit() {
     let Some(ctx) = device() else { return };
     let stream = Cuda::default_stream(&ctx);
     let k = MuseKernels::new(&ctx).expect("kernels compile");
     let mut rng = Xorshift64Star::new(0x3e5e_0019);
-    for (n_rows, kk) in [(296usize, 6656usize), (64, 19968), (40, 4096)] {
+    for (n_rows, kk) in [(296usize, 6656usize), (64, 19968), (40, 4096), (8200, 768)] {
         let (bytes, _) = q4k_matrix(&mut rng, n_rows, kk);
         let rows = MMA_MAX_ROWS;
         let mut x = rng.vec_f32(rows * kk, -2.0, 2.0);

@@ -30,15 +30,20 @@
 // superblocks go out together, 288 bytes of each row: one superblock's at a
 // time streamed at 430-460.
 //
-// The block's four warps take the superblocks in step, so the block stages
-// a superblock's activations in shared memory once for them, the next one
-// in registers during a superblock's arithmetic, the live rows only. One
+// The block's warps take the superblocks in step, so the block stages a
+// superblock's activations in shared memory once for them, the next one in
+// registers during a superblock's arithmetic, the live rows only. One
 // buffer and two barriers a superblock measured faster than two buffers and
 // one at every width (by up to 26% at sixteen rows, where two left room
 // for one block an SM).
+//
+// A block is `W` warps, four or eight. Past four rows the stage is what a
+// wide matrix pays for: each block reads every row's activations again for
+// its 8 W outputs, and eight warps halve that (gate and up 0.76-0.78 of
+// four's time at nine to sixteen rows). A matrix of few outputs is then
+// too few blocks to fill the card, and one row stages little, so those
+// keep four. The warp count changes no output's operations.
 // ---------------------------------------------------------------------------
-
-#define MUSE_MWARPS 4
 // Bytes a staged activation row of one plane takes: 256 and 32 of padding,
 // so that lanes `(g, t)` reading eight bytes at `32 b + 8 t` of row `g`
 // meet no bank twice in a half-warp.
@@ -65,19 +70,18 @@ __host__ __device__ __forceinline__ int muse_mma_stage_bytes(int rows) {
 }
 
 // y[r][n] = sum_k x[r][k] w[n][k] for `rows <= 8 MT`. grid:
-// (ceil(n_rows / (8 MUSE_MWARPS))); block: MUSE_MWARPS warps; dynamic
-// shared memory: muse_mma_stage_bytes(rows). `n_rows % 8 == 0`,
-// `k % 256 == 0`.
-template <int MT>
+// (ceil(n_rows / (8 W))); block: W warps; dynamic shared memory:
+// muse_mma_stage_bytes(rows). `n_rows % 8 == 0`, `k % 256 == 0`.
+template <int MT, int W>
 __device__ __forceinline__ void muse_mma_q4k_impl(
     const unsigned char* __restrict__ w, const signed char* __restrict__ xh,
     const unsigned char* __restrict__ xm, const unsigned char* __restrict__ xl,
     const float* __restrict__ xd, const float* __restrict__ xs, float* __restrict__ y, int rows,
     int n_rows, int k) {
     extern __shared__ __align__(16) unsigned char sx[];
-    __shared__ __align__(16) unsigned char sw[MUSE_MWARPS][8 * MUSE_WROW];
+    __shared__ __align__(16) unsigned char sw[W][8 * MUSE_WROW];
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    const int n0 = (blockIdx.x * MUSE_MWARPS + warp) * 8;
+    const int n0 = (blockIdx.x * W + warp) * 8;
     // A warp past the last row stages activations and meets every barrier.
     const bool idle = n0 >= n_rows;
     const int nsb = k >> 8;
@@ -99,14 +103,14 @@ __device__ __forceinline__ void muse_mma_q4k_impl(
     unsigned char* slice = sw[warp];
 
     // The activations: thread i of the block loads sixteen-byte pieces
-    // `i + 128 j` of a superblock's stage: the planes, sixteen a row, then
+    // `i + 32 W j` of a superblock's stage: the planes, sixteen a row, then
     // each row's scales and sums, four.
-    constexpr int AN = (8 * MT * 52 + MUSE_MWARPS * 32 - 1) / (MUSE_MWARPS * 32);
+    constexpr int AN = (8 * MT * 52 + W * 32 - 1) / (W * 32);
     const unsigned char* asrc[AN];
     int adst[AN];
 #pragma unroll
     for (int j = 0; j < AN; ++j) {
-        const int e = threadIdx.x + j * MUSE_MWARPS * 32;
+        const int e = threadIdx.x + j * W * 32;
         if (e < 48 * rows) {
             const int pl = e / (16 * rows), rem = e - pl * 16 * rows, r = rem >> 4, c = rem & 15;
             const unsigned char* base = pl == 0   ? (const unsigned char*)xh
@@ -286,15 +290,17 @@ __device__ __forceinline__ void muse_mma_q4k_impl(
         }
 }
 
-#define MUSE_MMA_Q4K(MT)                                                                         \
-    extern "C" __global__ void __launch_bounds__(MUSE_MWARPS * 32)                               \
-        muse_mma_q4k_m##MT(const unsigned char* __restrict__ w,                                  \
+#define MUSE_MMA_Q4K(MT, W)                                                                      \
+    extern "C" __global__ void __launch_bounds__(W * 32)                                         \
+        muse_mma_q4k_m##MT##_w##W(const unsigned char* __restrict__ w,                           \
                            const signed char* __restrict__ xh,                                   \
                            const unsigned char* __restrict__ xm,                                 \
                            const unsigned char* __restrict__ xl, const float* __restrict__ xd,   \
                            const float* __restrict__ xs, float* __restrict__ y, int rows,        \
                            int n_rows, int k) {                                                  \
-        muse_mma_q4k_impl<MT>(w, xh, xm, xl, xd, xs, y, rows, n_rows, k);                        \
+        muse_mma_q4k_impl<MT, W>(w, xh, xm, xl, xd, xs, y, rows, n_rows, k);                     \
     }
-MUSE_MMA_Q4K(1)
-MUSE_MMA_Q4K(2)
+MUSE_MMA_Q4K(1, 4)
+MUSE_MMA_Q4K(2, 4)
+MUSE_MMA_Q4K(1, 8)
+MUSE_MMA_Q4K(2, 8)

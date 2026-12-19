@@ -108,6 +108,9 @@ struct AppState {
     /// The block tokens of a model whose reply is a list of typed blocks
     /// (`inkling2_loop`), when the vocabulary has them.
     block_markup: Option<BlockMarkup>,
+    /// The message tokens of a model whose reply is a list of messages to
+    /// recipients (`muse-glimmer`), when its template writes them.
+    header_markup: Option<HeaderMarkup>,
     model: Arc<str>,
     default_max_tokens: u32,
     default_reasoning: bool,
@@ -447,6 +450,48 @@ impl BlockMarkup {
     }
 }
 
+/// The tokens that frame a `muse-glimmer` reply. The model writes its turn
+/// as messages, each a header naming a recipient, `<|message|>`, the
+/// content, and `<|eom|>` — or `<|eot|>`, which ends the turn:
+///
+/// ```text
+/// <|start|>assistant to=self<|message|>...<|eom|>
+/// <|start|>assistant to=user<|message|>...<|eot|>
+/// <|start|>assistant to=NAME<|message|><atem:function_calls>...<|eom|>
+/// ```
+///
+/// The generation prompt ends `<|start|>assistant`, so a reply begins
+/// inside its first header. `self` is reasoning, `user` (or none) the
+/// answer, and any other recipient a tool call. (llama.cpp
+/// `common/parsers/muse-glimmer.cpp`, `common_chat_params_init_muse_glimmer`.)
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HeaderMarkup {
+    pub(crate) start: i32,
+    pub(crate) message: i32,
+    pub(crate) eom: i32,
+}
+
+impl HeaderMarkup {
+    /// The tokens, for a template that writes messages this way: chosen by
+    /// what the template renders, not by the model's name.
+    fn from_template(tokenizer: &Tokenizer, template: Option<&str>) -> Option<Self> {
+        let template = template?;
+        if !(template.contains("<|start|>assistant to=") && template.contains("<|eom|>")) {
+            return None;
+        }
+        let id = |token: &str| {
+            tokenizer
+                .token_to_id(token)
+                .and_then(|id| i32::try_from(id).ok())
+        };
+        Some(Self {
+            start: id("<|start|>")?,
+            message: id("<|message|>")?,
+            eom: id("<|eom|>")?,
+        })
+    }
+}
+
 /// Bring up the HTTP surface over an already-loaded engine.
 pub async fn serve(
     engine: Engine,
@@ -459,7 +504,8 @@ pub async fn serve(
         .or_else(|| tokenizer.token_to_id("</ifm|think>"))
         .and_then(|id| i32::try_from(id).ok());
     let block_markup = BlockMarkup::from_tokenizer(&tokenizer);
-    if think_close_token.is_none() && block_markup.is_none() {
+    let header_markup = HeaderMarkup::from_template(&tokenizer, config.chat_template.as_deref());
+    if think_close_token.is_none() && block_markup.is_none() && header_markup.is_none() {
         // Without it, everything the model emits is reported as answer text,
         // reasoning included. That is a visible quality difference, so it is
         // said out loud rather than discovered in the output.
@@ -538,6 +584,7 @@ pub async fn serve(
         api_key: config.api_key.map(Arc::from),
         think_close_token,
         block_markup,
+        header_markup,
         model: Arc::from(config.model.as_str()),
         default_max_tokens: config.default_max_tokens,
         default_reasoning: config.default_reasoning,

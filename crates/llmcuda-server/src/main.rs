@@ -534,6 +534,18 @@ fn qwen_model_config(
     file: &llmcuda_gguf::GgufFile,
     config: ModelConfig,
 ) -> Result<(ModelConfig, Option<String>, bool, u64), String> {
+    // `muse-glimmer` has its own loader and no entry in the serving schema.
+    // It uploads every tensor as the file stores it, the four input
+    // projections of a layer stacked into one matrix: the file's tensors.
+    if config.muse.is_some() {
+        let weights_bytes = file.tensors().iter().map(|t| t.n_bytes).sum();
+        return Ok((
+            config,
+            file.get_str("general.name").map(str::to_owned),
+            false,
+            weights_bytes,
+        ));
+    }
     let mtp_available = config.mtp_available(file);
     // Resident weights from the file's own tensor directory: a single
     // constant per architecture would over-reserve a small file and
@@ -711,6 +723,24 @@ fn main() -> std::process::ExitCode {
         };
         if let Some(why) = refusal {
             error!("model            FAIL — inkling2_loop: {why}");
+            return std::process::ExitCode::FAILURE;
+        }
+    }
+    let is_muse = model.muse.is_some();
+    if is_muse {
+        // What its runtime does not do is refused here, by flag, rather
+        // than at the first request.
+        let refusal = if args.no_jinja {
+            Some("its chat format is its own template; --no-jinja is unsupported")
+        } else if !matches!(args.spec_type, SpecType::None) {
+            Some("it has no drafter; use --spec-type none")
+        } else if args.mmproj.is_some() {
+            Some("it is served as a text model; --mmproj is unsupported")
+        } else {
+            None
+        };
+        if let Some(why) = refusal {
+            error!("model            FAIL — muse-glimmer: {why}");
             return std::process::ExitCode::FAILURE;
         }
     }
@@ -1356,7 +1386,7 @@ fn main() -> std::process::ExitCode {
         size::gib(usable),
         headroom as f64 / (1024.0 * 1024.0 * 1024.0)
     );
-    if is_qwen4 {
+    if is_qwen4 || is_muse {
         // Counted, or said not to be, above.
     } else if args.mmproj.is_some() {
         info!("                 (excludes the mmproj vision tower, loaded per worker)");
@@ -1431,8 +1461,10 @@ fn main() -> std::process::ExitCode {
         _ if decisions => SnapshotArenaSize::NONE,
         // qwen4exp publishes no snapshots: it keeps its sequences on the
         // device and checkpoints of their recurrent state here, which is
-        // all the arena's states are to it (`qwen4::serve`).
-        _ if is_qwen4 => SnapshotArenaSize {
+        // all the arena's states are to it (`qwen4::serve`). muse-glimmer
+        // likewise, its sliding layers' last windows in place of recurrent
+        // state (`muse::serve`).
+        _ if is_qwen4 || is_muse => SnapshotArenaSize {
             intervals: 0,
             states: checkpoints_for(
                 args.cache_ram,
@@ -1457,7 +1489,7 @@ fn main() -> std::process::ExitCode {
             full_coverage,
         ),
     };
-    if is_qwen4 {
+    if is_qwen4 || is_muse {
         report_checkpoints(
             arena.states,
             sequences,
@@ -1574,7 +1606,7 @@ fn main() -> std::process::ExitCode {
     // the process. On the default it is a preference: the hand-written ChatML
     // serves instead, and the reason is said out loud rather than left to be
     // inferred from the output.
-    let jinja_required = args.jinja || is_k2 || is_inkling;
+    let jinja_required = args.jinja || is_k2 || is_inkling || is_muse;
     let chat_template = if args.no_jinja {
         None
     } else {

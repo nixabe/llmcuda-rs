@@ -5,7 +5,7 @@
 //! becomes text: incremental detokenization, stop sequences, and the split
 //! between the model's reasoning span and its answer.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -19,7 +19,7 @@ use tracing::debug;
 
 use super::AppState;
 use super::error::{ApiError, Dialect};
-use super::tools::{ParsedToolCall, ToolCallParser, ToolEvent};
+use super::tools::{ParsedToolCall, ToolCallParser, ToolEvent, parse_atem_call};
 
 /// What the scheduler thread sends to a waiting client.
 pub(crate) enum ClientEvent {
@@ -300,6 +300,13 @@ pub(crate) struct Generation {
     /// Set for a model that frames its reply in typed blocks; then the
     /// block tokens open and close the reasoning span, and are not text.
     blocks: Option<super::BlockMarkup>,
+    /// Set for a model that frames its reply as messages to recipients;
+    /// then the message tokens open and close spans, and a header names the
+    /// span the message's text belongs to.
+    headers: Option<super::HeaderMarkup>,
+    /// With tools offered to a header model: each tool's parameters and
+    /// whether each is a string, which its calls' values are typed by.
+    header_schemas: Option<HashMap<String, HashMap<String, bool>>>,
     /// Tools were offered to a block model: its tool call blocks are
     /// parsed rather than passed through as text.
     block_tools: bool,
@@ -382,20 +389,33 @@ impl Generation {
         // block router reads; the text scanner and the grammar built for
         // `<tool_call>` markup have nothing to find in its output.
         let mut spec = spec;
-        let block_tools = match state.block_markup {
-            Some(blocks) if spec.tool_parser.is_some() => {
-                if blocks.invoke.is_none() {
-                    return Err(ApiError::bad_request(
-                        dialect,
-                        "this model's vocabulary has no tool call block",
-                    ));
-                }
-                spec.tool_parser = None;
+        // A header model writes a tool call as a message to the tool, which
+        // the header router reads, typing values by the offered schemas.
+        let header_schemas = match (state.header_markup, spec.tool_parser.take()) {
+            (Some(_), Some(parser)) => {
                 spec.constraint = None;
-                true
+                Some(parser.schemas().clone())
             }
-            _ => false,
+            (_, parser) => {
+                spec.tool_parser = parser;
+                None
+            }
         };
+        let block_tools = header_schemas.is_some()
+            || match state.block_markup {
+                Some(blocks) if spec.tool_parser.is_some() => {
+                    if blocks.invoke.is_none() {
+                        return Err(ApiError::bad_request(
+                            dialect,
+                            "this model's vocabulary has no tool call block",
+                        ));
+                    }
+                    spec.tool_parser = None;
+                    spec.constraint = None;
+                    true
+                }
+                _ => false,
+            };
         if spec.max_tokens == 0 {
             return Err(ApiError::bad_request(
                 dialect,
@@ -477,11 +497,20 @@ impl Generation {
             pending: String::new(),
             think_close: state.think_close_token,
             blocks: state.block_markup,
+            headers: state.header_markup,
+            header_schemas,
             block_tools,
-            block: BlockState::Content,
-            // A block-framed reply says which span it is in; nothing is
-            // open until it does.
+            // A header model's reply begins inside its first header: the
+            // prompt ends `<|start|>assistant`.
+            block: if state.header_markup.is_some() {
+                BlockState::Header(String::new())
+            } else {
+                BlockState::Content
+            },
+            // A block- or header-framed reply says which span it is in;
+            // nothing is open until it does.
             reasoning_open: state.block_markup.is_none()
+                && state.header_markup.is_none()
                 && spec.thinking
                 && state.think_close_token.is_some(),
             trim_spans: spec.trim_spans,
@@ -608,6 +637,13 @@ impl Generation {
                         EngineFinish::Eos => Finish::EndOfTurn,
                         EngineFinish::Length => Finish::Length,
                     });
+                    // A header model's last call ends with the turn.
+                    if self.headers.is_some()
+                        && let Some(call) = self.take_header_call()
+                    {
+                        self.tool_calls += 1;
+                        self.queued.push_back(Chunk::ToolCall(call));
+                    }
                     // A tool call cut short is not a call: what there is of
                     // it goes out as the text it was.
                     if let Some(raw) = self.block.take_raw() {
@@ -636,6 +672,66 @@ impl Generation {
                 }
             };
             self.completion_tokens += 1;
+
+            // A message token is markup: `<|start|>` ends the message in
+            // progress and opens a header, `<|message|>` ends the header,
+            // whose recipient says which span the text belongs to, and
+            // `<|eom|>` ends the message.
+            if let Some(headers) = self.headers {
+                if token == headers.start || token == headers.eom {
+                    if let Some(call) = self.take_header_call() {
+                        self.tool_calls += 1;
+                        self.block = if token == headers.start {
+                            BlockState::Header(String::new())
+                        } else {
+                            BlockState::Content
+                        };
+                        return Ok(Some(Chunk::ToolCall(call)));
+                    }
+                    if let Some(raw) = self.block.take_raw() {
+                        self.pending.push_str(&raw);
+                    }
+                    if token == headers.start {
+                        self.block = BlockState::Header(String::new());
+                    }
+                    let tail = std::mem::take(&mut self.pending);
+                    if let Some(flushed) = self.chunk(tail) {
+                        return Ok(Some(flushed));
+                    }
+                    continue;
+                }
+                if token == headers.message {
+                    if let BlockState::Header(text) =
+                        std::mem::replace(&mut self.block, BlockState::Content)
+                    {
+                        let recipient = text
+                            .split_once("to=")
+                            .map_or("", |(_, r)| r.trim())
+                            .to_owned();
+                        match recipient.as_str() {
+                            "self" => self.reasoning_open = true,
+                            "" | "user" | "commentary" => self.reasoning_open = false,
+                            _ if self.header_schemas.is_some() => {
+                                self.reasoning_open = false;
+                                self.block = BlockState::ToolBody {
+                                    name: String::new(),
+                                    body: String::new(),
+                                };
+                            }
+                            _ => self.reasoning_open = false,
+                        }
+                        self.trim_span_start = self.trim_spans;
+                    }
+                    continue;
+                }
+                match &mut self.block {
+                    BlockState::Header(text) | BlockState::ToolBody { body: text, .. } => {
+                        text.push_str(&self.detokenizer.push(token as u32));
+                        continue;
+                    }
+                    BlockState::Content => {}
+                }
+            }
 
             // A block token is markup: it ends the span in progress, and a
             // content-type token says which span the next text belongs to.
@@ -721,7 +817,7 @@ impl Generation {
             }
             self.pending.push_str(&delta);
 
-            if self.reasoning_open {
+            if self.reasoning_open && self.headers.is_none() {
                 if let Some((pos, close_len)) = self
                     .pending
                     .find("</think>")
@@ -773,7 +869,7 @@ impl Generation {
                 return Ok(self.chunk(text));
             }
 
-            let held = if self.reasoning_open {
+            let held = if self.reasoning_open && self.headers.is_none() {
                 held_back_len(&self.pending, &self.stop).max(held_back_len(
                     &self.pending,
                     &["</think>", "</ifm|think>", "<tool_call>", "<ifm|tool_call>"],
@@ -789,6 +885,18 @@ impl Generation {
                 }
             }
         }
+    }
+
+    /// The tool call a header model's message body holds, if the router is
+    /// in one and it parses; the router is back between messages after.
+    fn take_header_call(&mut self) -> Option<ParsedToolCall> {
+        let schemas = self.header_schemas.as_ref()?;
+        let BlockState::ToolBody { body, .. } = &self.block else {
+            return None;
+        };
+        let call = parse_atem_call(body, schemas)?;
+        self.block = BlockState::Content;
+        Some(call)
     }
 
     /// Run to completion, accumulating the reasoning span, the answer, and

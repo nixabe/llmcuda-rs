@@ -470,6 +470,12 @@ impl ToolCallParser {
     }
 
     /// Feed decoded text; parsed events append to `events`.
+    /// Each offered tool's parameters and whether each is a string: what a
+    /// parser of another tool-call markup types values by.
+    pub(crate) fn schemas(&self) -> &HashMap<String, HashMap<String, bool>> {
+        &self.schemas
+    }
+
     pub(crate) fn push(&mut self, text: &str, events: &mut Vec<ToolEvent>) {
         self.pending.push_str(text);
         loop {
@@ -621,6 +627,72 @@ fn held_back_len(text: &str, needles: &[String]) -> usize {
         }
     }
     held
+}
+
+/// The text of an attribute the Muse template escaped (`esc_attr`).
+fn unescape_attr(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
+}
+
+/// One `muse-glimmer` tool call message's body:
+///
+/// ```text
+/// <atem:function_calls>
+/// <atem:invoke name="NAME">
+/// <atem:parameter name="KEY">VALUE</atem:parameter>
+/// </atem:invoke>
+/// </atem:function_calls>
+/// ```
+///
+/// Values are typed as llama.cpp's parser types them
+/// (`common/parsers/muse-glimmer.cpp`): verbatim where the tool's schema
+/// says string, JSON otherwise, the raw text kept when it does not parse.
+/// `None` means the body does not follow the format, or names a tool that
+/// was not offered, and should be shown as text.
+pub(crate) fn parse_atem_call(
+    raw: &str,
+    schemas: &HashMap<String, HashMap<String, bool>>,
+) -> Option<ParsedToolCall> {
+    let mut rest = raw
+        .trim()
+        .strip_prefix("<atem:function_calls>")?
+        .trim_start();
+    rest = rest.strip_prefix("<atem:invoke name=\"")?;
+    let name_end = rest.find("\">")?;
+    let name = unescape_attr(&rest[..name_end]);
+    rest = &rest[name_end + 2..];
+    let string_params = schemas.get(&name)?;
+    let mut arguments = Map::new();
+    loop {
+        rest = rest.trim_start();
+        if let Some(after) = rest.strip_prefix("</atem:invoke>") {
+            let after = after.trim_start().strip_prefix("</atem:function_calls>")?;
+            if !after.trim().is_empty() {
+                return None;
+            }
+            return Some(ParsedToolCall { name, arguments });
+        }
+        rest = rest.strip_prefix("<atem:parameter name=\"")?;
+        let key_end = rest.find("\">")?;
+        let key = unescape_attr(&rest[..key_end]);
+        rest = &rest[key_end + 2..];
+        let value_end = rest.find("</atem:parameter>")?;
+        let value = &rest[..value_end];
+        rest = &rest[value_end + "</atem:parameter>".len()..];
+        let is_string = string_params.get(&key).copied().unwrap_or(false);
+        let parsed = if is_string {
+            Value::String(value.to_owned())
+        } else {
+            serde_json::from_str(value.trim()).unwrap_or_else(|_| Value::String(value.to_owned()))
+        };
+        if arguments.insert(key, parsed).is_some() {
+            return None;
+        }
+    }
 }
 
 /// Parse the inside of one `<tool_call>` block, `<function=...>` included.
@@ -913,6 +985,29 @@ mod tests {
             got,
             vec![call("get_weather", json!({ "city": "Paris", "days": 3 }))]
         );
+    }
+
+    #[test]
+    fn an_atem_call_is_typed_by_its_schema() {
+        let schemas: HashMap<String, HashMap<String, bool>> = [(
+            "get_weather".to_owned(),
+            [("city".to_owned(), true), ("days".to_owned(), false)]
+                .into_iter()
+                .collect(),
+        )]
+        .into_iter()
+        .collect();
+        let raw = "<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n\
+                   <atem:parameter name=\"city\">42</atem:parameter>\n\
+                   <atem:parameter name=\"days\">3</atem:parameter>\n\
+                   </atem:invoke>\n</atem:function_calls>";
+        let call = super::parse_atem_call(raw, &schemas).expect("parses");
+        assert_eq!(call.name, "get_weather");
+        assert_eq!(call.arguments["city"], serde_json::json!("42"));
+        assert_eq!(call.arguments["days"], serde_json::json!(3));
+        // An unoffered tool, or a body cut short, is text.
+        assert!(super::parse_atem_call(&raw.replace("get_weather", "other"), &schemas).is_none());
+        assert!(super::parse_atem_call(&raw[..raw.len() - 5], &schemas).is_none());
     }
 
     #[test]

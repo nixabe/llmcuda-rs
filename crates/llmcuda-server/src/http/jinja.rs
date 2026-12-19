@@ -52,8 +52,13 @@ pub(crate) struct ChatTemplate {
     /// `reasoning_effort` level beside it (`qwen4exp`'s `xhigh`, `high`,
     /// `low`, `off`), which a request may choose.
     takes_effort_levels: bool,
+    /// The template names its levels in a table and has no level that turns
+    /// thinking off (Muse-Glimmer's `low` through `xhigh`): "thinking off"
+    /// is said as its least level, and a request may choose any.
+    least_effort: Option<&'static str>,
     /// The template writes a tool result under a header that names the
-    /// function (Inkling's `<|message_tool|>NAME`).
+    /// function (Inkling's `<|message_tool|>NAME`, Muse-Glimmer's
+    /// `<|start|>tool NAME`).
     names_tool_results: bool,
     /// The template renders an image from a content part of its own
     /// (Inkling's `<|content_image|>` block), not from markup inside the
@@ -73,16 +78,31 @@ impl ChatTemplate {
     pub(crate) fn compile(source: String) -> Result<Arc<Self>, String> {
         // Hugging Face's generation tags annotate assistant-token masks.
         // They emit no text; preserve their whitespace controls for prompting.
-        let source = source
-            .replace("{% generation %}", "")
-            .replace("{% endgeneration %}", "")
-            .replace("{%- generation -%}", "{{- '' -}}")
-            .replace("{%- endgeneration -%}", "{{- '' -}}");
-        let effort_is_the_switch =
-            source.contains("reasoning_effort") && !source.contains("enable_thinking");
-        let takes_effort_levels =
-            source.contains("reasoning_effort") && source.contains("enable_thinking");
-        let names_tool_results = source.contains("<|message_tool|>");
+        // Every whitespace control either side: Muse-Glimmer's template
+        // writes `{%- generation %}`.
+        let mut source = source;
+        for tag in ["generation", "endgeneration"] {
+            for open in ["", "-"] {
+                for close in ["", "-"] {
+                    source = source.replace(
+                        &format!("{{%{open} {tag} {close}%}}"),
+                        &format!("{{{{{open} '' {close}}}}}"),
+                    );
+                }
+            }
+        }
+        let least_effort = source
+            .contains("reasoning_effort_map = {'low'")
+            .then_some("low");
+        let effort_is_the_switch = source.contains("reasoning_effort")
+            && !source.contains("enable_thinking")
+            && least_effort.is_none();
+        let takes_effort_levels = source.contains("reasoning_effort")
+            && (source.contains("enable_thinking") || least_effort.is_some());
+        // Inkling's `<|message_tool|>NAME` and Muse-Glimmer's
+        // `<|start|>tool NAME`, which refuses a result it cannot name.
+        let names_tool_results =
+            source.contains("<|message_tool|>") || source.contains("<|start|>tool ");
         let image_parts = source.contains(super::vision::INKLING_IMAGE_BLOCK);
         let mut env = Environment::new();
         env.set_unknown_method_callback(python_method);
@@ -91,6 +111,20 @@ impl ChatTemplate {
         // after separators and preserves characters such as '<' in tool schemas.
         env.add_filter("tojson", prompt_tojson);
         env.add_filter("string", prompt_string);
+        // The current local time, formatted (llama.cpp `common/jinja/value.cpp`,
+        // `strftime_now`). A template that checks `strftime_now is defined`
+        // writes the date into its system prompt only when it is.
+        env.add_function("strftime_now", |format: String| -> Result<String, Error> {
+            use std::fmt::Write;
+            let mut text = String::new();
+            write!(text, "{}", chrono::Local::now().format(&format)).map_err(|_| {
+                Error::new(
+                    ErrorKind::InvalidOperation,
+                    format!("strftime_now: cannot format `{format}`"),
+                )
+            })?;
+            Ok(text)
+        });
         // Templates call this to reject inputs they cannot render — a system
         // message holding an image, say. It has to fail the render, not
         // return a string.
@@ -106,6 +140,7 @@ impl ChatTemplate {
             env,
             effort_is_the_switch,
             takes_effort_levels,
+            least_effort,
             names_tool_results,
             image_parts,
         }))
@@ -201,6 +236,8 @@ impl ChatTemplate {
                 // (K2's) takes a present `none` for a level and fails.
                 ..if self.effort_is_the_switch && !thinking {
                     context! { reasoning_effort => 0.0 }
+                } else if let Some(least) = self.least_effort.filter(|_| !thinking) {
+                    context! { reasoning_effort => least }
                 } else if let Some(level) = effort.filter(|_| thinking && self.takes_effort_levels)
                 {
                     context! { reasoning_effort => level }
@@ -690,6 +727,58 @@ mod tests {
         let off = template.render(&conversation(), false).unwrap();
         assert!(off.contains("Thinking effort level: 0<|end_message|>"));
         assert!(rendered.contains("Thinking effort level: 0.9<|end_message|>"));
+    }
+
+    /// The Muse-Glimmer template from the file itself, with tools, a call
+    /// and its result: reasoning as a message to `self`, the call as a
+    /// message to the tool in ATEM markup, the result under the tool's
+    /// name; and its one-sided `{%- generation %}` tags compile.
+    #[test]
+    fn muse_template_renders_tools_a_call_and_its_named_result() {
+        let path = std::env::var_os("LLMCUDA_MUSE_MODEL")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+                    "../../models/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+                )
+            });
+        if !path.exists() {
+            eprintln!("SKIPPED: {} is not on this host", path.display());
+            return;
+        }
+        let source = crate::tokenizer::chat_template_from_gguf(&path)
+            .unwrap()
+            .unwrap();
+        let template = ChatTemplate::compile(source).unwrap();
+        let rendered = template.render(&conversation(), true).unwrap();
+        assert!(rendered.starts_with("<|start|>system<|message|>"));
+        assert!(rendered.contains(concat!(
+            "<|start|>assistant to=self<|message|>thinking<|eom|>",
+            "<|start|>assistant to=read<|message|><atem:function_calls>\n",
+            "<atem:invoke name=\"read\">\n",
+            "<atem:parameter name=\"filePath\">a.rs</atem:parameter>\n",
+            "</atem:invoke>\n</atem:function_calls><|eot|>",
+            "<|start|>tool read<|message|><tool_output name=\"read\">\ncontents\n</tool_output><|eot|>",
+        )));
+        assert!(rendered.ends_with("<|start|>assistant"));
+        // It dates its system prompt.
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        assert!(rendered.contains(&format!("Current date: {today}.")));
+        // Its default is `xhigh`; thinking off is its least level, and a
+        // level of its own renders.
+        assert!(rendered.contains("Reasoning strength: 512."));
+        let off = template.render(&conversation(), false).unwrap();
+        assert!(off.contains("Reasoning strength: 8."));
+        let high = template
+            .render_at(&conversation(), true, Some("high"))
+            .unwrap();
+        assert!(high.contains("Reasoning strength: 256."));
+        // A level it does not have falls back to its default.
+        let (fallback, refused) = template
+            .render_at_or_default(&conversation(), true, Some("minimal"))
+            .unwrap();
+        assert!(refused);
+        assert_eq!(fallback, rendered);
     }
 
     /// An image in a user turn reaches the Inkling template as a content

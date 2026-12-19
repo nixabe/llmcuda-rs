@@ -48,6 +48,7 @@ llmcuda-sched.workspace = true
 llmcuda-engine = { package = "llmcuda-engine-hip", path = "../llmcuda-engine-hip" }
 llmcuda-grammar.workspace = true
 minijinja = { version = "2", features = ["json", "preserve_order"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 llmcuda-cuda = { package = "llmcuda-hip", path = "../llmcuda-hip" }
 llmcuda-backend.workspace = true
 llmcuda-gguf.workspace = true

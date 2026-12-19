@@ -43,6 +43,7 @@ cuda = [
     "dep:llmcuda-sched",
     "dep:llmcuda-grammar",
     "dep:minijinja",
+    "dep:chrono",
     "dep:llmcuda-backend",
     "dep:llmcuda-gguf",
     "dep:llmcuda-kernels",
@@ -81,6 +82,9 @@ llmcuda-grammar = { workspace = true, optional = true }
 # The model's own `tokenizer.chat_template`, behind `--jinja`. `preserve_order`
 # so a rendered tool schema keeps the key order the caller sent.
 minijinja = { version = "2", optional = true, features = ["json", "preserve_order"] }
+# `strftime_now` for templates that date their system prompt, in local time
+# as llama.cpp's `common/jinja` formats it.
+chrono = { version = "0.4", optional = true, default-features = false, features = ["clock"] }
 llmcuda-cuda = { workspace = true, optional = true }
 llmcuda-backend = { workspace = true, optional = true }
 # The same spec as llmcuda-engine's, for `kv_quality`'s context and stream.

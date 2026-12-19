@@ -1,0 +1,1103 @@
+//! `muse-glimmer` (Muse Glimmer 1.5) on one device: the weights, a
+//! sequence's caches, and the passes that advance it.
+//!
+//! The model is dense and attention-only: three sliding-window layers in
+//! four (window 2048, rotary) and a full-attention layer in four (no
+//! position embedding), each with a sigmoid output gate on attention and
+//! sandwich norms around both branches; the embedding is normalized, and
+//! the logits are scaled and soft-capped. `docs/MODEL.md` has the delta from
+//! the Qwen family. The CPU reference is `llmcuda_kernels::muse`, and
+//! `tests/muse_forward.rs` gates this forward against llama.cpp's.
+//!
+//! **Caches.** A sequence holds, a full layer, a linear key and value cache
+//! of its whole length, and, a sliding layer, a ring of
+//! [`MuseConfig::ring_rows`] slots: the window and the widest pass, so the
+//! rows a pass appends never overwrite a key one of its own rows reads.
+//! Nothing else is carried from a position to the next, so a
+//! [`MuseCheckpoint`] — what resuming at a position needs — is the rings'
+//! last window and nothing of the linear caches, whose later rows are
+//! simply written again.
+//!
+//! **Passes.** One [`MusePass`] holds the scratch of the widest prefill
+//! piece ([`SERVING_PASS_ROWS`]) and of the widest decode batch
+//! ([`MAX_BATCHED_DECODES`]); every kernel takes its row count, so nothing
+//! is built per width. A prefill piece is one sequence's rows, its
+//! contractions on the fp16 tensor-core GEMM over the file's Q4_K bytes. A
+//! decode step is one row a sequence, its contractions on the Q4_K GEMV,
+//! whose result for a row does not depend on the rows beside it — so a
+//! request generates the same tokens batched as alone.
+//!
+//! Nothing is allocated on a pass: a sequence's caches at admission, and
+//! decode attention's split workspace there too when the sequence is
+//! deeper than any before it ([`MusePass::reserve`]).
+
+use std::sync::Arc;
+
+use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
+use llmcuda_cuda::kernels::hgemm::{HalfWeight, HgemmKernels};
+use llmcuda_cuda::kernels::muse::{
+    AttnShape, GEMV_MAX_ROWS, Gate, HEAD_DIM, MuseKernels, QkShape, QkvLayout, decode_splits,
+    decode_workspace,
+};
+use llmcuda_gguf::{GgmlType, GgufFile};
+use llmcuda_model::{ModelConfig, MuseConfig};
+
+/// Rows of the widest prefill piece.
+pub const SERVING_PASS_ROWS: usize = MuseConfig::SERVING_PASS_ROWS as usize;
+/// Most sequences one decode step advances together.
+pub const MAX_BATCHED_DECODES: usize = GEMV_MAX_ROWS;
+
+/// Something the `muse-glimmer` forward could not do.
+#[derive(Debug)]
+pub struct MuseError(pub String);
+
+impl core::fmt::Display for MuseError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl core::error::Error for MuseError {}
+
+fn err(e: impl core::fmt::Display) -> MuseError {
+    MuseError(e.to_string())
+}
+
+type Res<T> = Result<T, MuseError>;
+
+/// What [`MusePass::prefill`] shows the residual stream to after each
+/// layer: the layer's index and the stream, `[rows][hidden]`.
+pub type Tap<'a> = &'a mut dyn FnMut(usize, &CudaSlice<f32>) -> Result<(), MuseError>;
+
+/// One layer's weights. The attention projections are one Q4_K matrix,
+/// queries, gate, keys, values; the feed-forward's gate and up are another.
+struct Layer {
+    attn_norm: CudaSlice<f32>,
+    q_norm: CudaSlice<f32>,
+    k_norm: CudaSlice<f32>,
+    post_attn_norm: CudaSlice<f32>,
+    ffn_norm: CudaSlice<f32>,
+    post_ffw_norm: CudaSlice<f32>,
+    qkvg: CudaSlice<u8>,
+    o: CudaSlice<u8>,
+    gate_up: CudaSlice<u8>,
+    down: CudaSlice<u8>,
+}
+
+/// The model's weights on one device, and the kernels that run it.
+pub struct MuseModel {
+    config: ModelConfig,
+    muse: MuseConfig,
+    kernels: MuseKernels,
+    hgemm: HgemmKernels,
+    embed: CudaSlice<u8>,
+    output: CudaSlice<u8>,
+    output_norm: CudaSlice<f32>,
+    layers: Vec<Layer>,
+    hidden: usize,
+    q_heads: usize,
+    kv_heads: usize,
+    ffn: usize,
+    vocab: usize,
+    weight_bytes: usize,
+}
+
+fn f32_tensor(
+    stream: &Arc<CudaStream>,
+    file: &GgufFile,
+    name: &str,
+    len: usize,
+) -> Res<CudaSlice<f32>> {
+    let info = file
+        .tensor(name)
+        .ok_or_else(|| err(format!("tensor {name} missing")))?;
+    if info.ggml_type != GgmlType::F32 {
+        return Err(err(format!("{name} is {:?}, not f32", info.ggml_type)));
+    }
+    let bytes = file
+        .tensor_bytes(name)
+        .ok_or_else(|| err(format!("tensor {name} has no data")))?;
+    if bytes.len() != 4 * len {
+        return Err(err(format!(
+            "{name}: {} bytes, expected {}",
+            bytes.len(),
+            4 * len
+        )));
+    }
+    let values: Vec<f32> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&b| f32::from_le_bytes(b))
+        .collect();
+    Cuda::upload(stream, &values).map_err(err)
+}
+
+/// Q4_K matrices `[rows][k]`, stacked along their rows into one.
+fn q4k_stack(
+    stream: &Arc<CudaStream>,
+    file: &GgufFile,
+    parts: &[(&str, usize)],
+    k: usize,
+) -> Res<CudaSlice<u8>> {
+    let row_bytes = k / 256 * 144;
+    let total: usize = parts.iter().map(|&(_, rows)| rows * row_bytes).sum();
+    // SAFETY: every byte is written by the copies below before any read.
+    let mut out = unsafe { Cuda::alloc_uninit::<u8>(stream, total) }.map_err(err)?;
+    let mut at = 0;
+    for &(name, rows) in parts {
+        let info = file
+            .tensor(name)
+            .ok_or_else(|| err(format!("tensor {name} missing")))?;
+        if info.ggml_type != GgmlType::Q4K {
+            return Err(err(format!(
+                "{name} is {:?}; this forward reads Q4_K matrices only",
+                info.ggml_type
+            )));
+        }
+        let bytes = file
+            .tensor_bytes(name)
+            .ok_or_else(|| err(format!("tensor {name} has no data")))?;
+        if bytes.len() != rows * row_bytes {
+            return Err(err(format!(
+                "{name}: {} bytes, expected {} rows of {row_bytes}",
+                bytes.len(),
+                rows
+            )));
+        }
+        Cuda::copy_from_host(stream, bytes, &mut out, at).map_err(err)?;
+        at += bytes.len();
+    }
+    Ok(out)
+}
+
+impl MuseModel {
+    /// Read the model's weights onto the device `stream` is on.
+    pub fn load(ctx: &Arc<CudaContext>, stream: &Arc<CudaStream>, file: &GgufFile) -> Res<Self> {
+        let config = ModelConfig::from_gguf(file).map_err(err)?;
+        let muse = config
+            .muse
+            .ok_or_else(|| err("the file is not muse-glimmer"))?;
+        let hidden = config.hidden_size as usize;
+        let q_heads = config.attention.q_heads as usize;
+        let kv_heads = config.attention.kv_heads as usize;
+        let head_dim = config.attention.head_dim as usize;
+        let ffn = config
+            .ffn
+            .dense()
+            .ok_or_else(|| err("no dense FFN"))?
+            .intermediate as usize;
+        let vocab = config.vocab_size as usize;
+        if head_dim != HEAD_DIM {
+            return Err(err(format!(
+                "head_dim {head_dim}; the kernels are built for {HEAD_DIM}"
+            )));
+        }
+        let kernels = MuseKernels::new(ctx).map_err(err)?;
+        let hgemm = HgemmKernels::new(ctx).map_err(err)?;
+        let q_rows = q_heads * head_dim;
+        let kv_rows = kv_heads * head_dim;
+        let mut layers = Vec::with_capacity(config.num_layers as usize);
+        for l in 0..config.num_layers as usize {
+            let n = |s: &str| format!("blk.{l}.{s}.weight");
+            layers.push(Layer {
+                attn_norm: f32_tensor(stream, file, &n("attn_norm"), hidden)?,
+                q_norm: f32_tensor(stream, file, &n("attn_q_norm"), head_dim)?,
+                k_norm: f32_tensor(stream, file, &n("attn_k_norm"), head_dim)?,
+                post_attn_norm: f32_tensor(stream, file, &n("post_attention_norm"), hidden)?,
+                ffn_norm: f32_tensor(stream, file, &n("ffn_norm"), hidden)?,
+                post_ffw_norm: f32_tensor(stream, file, &n("post_ffw_norm"), hidden)?,
+                qkvg: q4k_stack(
+                    stream,
+                    file,
+                    &[
+                        (&n("attn_q"), q_rows),
+                        (&n("attn_gate"), q_rows),
+                        (&n("attn_k"), kv_rows),
+                        (&n("attn_v"), kv_rows),
+                    ],
+                    hidden,
+                )?,
+                o: q4k_stack(stream, file, &[(&n("attn_output"), hidden)], q_rows)?,
+                gate_up: q4k_stack(
+                    stream,
+                    file,
+                    &[(&n("ffn_gate"), ffn), (&n("ffn_up"), ffn)],
+                    hidden,
+                )?,
+                down: q4k_stack(stream, file, &[(&n("ffn_down"), hidden)], ffn)?,
+            });
+        }
+        let embed = q4k_stack(stream, file, &[("token_embd.weight", vocab)], hidden)?;
+        let output = q4k_stack(stream, file, &[("output.weight", vocab)], hidden)?;
+        let output_norm = f32_tensor(stream, file, "output_norm.weight", hidden)?;
+        let weight_bytes = embed.len()
+            + output.len()
+            + layers
+                .iter()
+                .map(|l| l.qkvg.len() + l.o.len() + l.gate_up.len() + l.down.len())
+                .sum::<usize>();
+        Ok(Self {
+            config,
+            muse,
+            kernels,
+            hgemm,
+            embed,
+            output,
+            output_norm,
+            layers,
+            hidden,
+            q_heads,
+            kv_heads,
+            ffn,
+            vocab,
+            weight_bytes,
+        })
+    }
+
+    /// The configuration the file describes.
+    pub fn config(&self) -> &ModelConfig {
+        &self.config
+    }
+
+    /// Bytes of the matrices on the device.
+    pub fn weight_bytes(&self) -> usize {
+        self.weight_bytes
+    }
+
+    /// Vocabulary rows of the head.
+    pub fn vocab(&self) -> usize {
+        self.vocab
+    }
+
+    fn layer_count(&self) -> usize {
+        self.layers.len()
+    }
+
+    fn kv_row(&self) -> usize {
+        self.kv_heads * HEAD_DIM
+    }
+
+    /// Floats a row of the fused attention projection.
+    fn qkvg_rows(&self) -> usize {
+        2 * self.q_heads * HEAD_DIM + 2 * self.kv_row()
+    }
+
+    fn layout(&self) -> QkvLayout {
+        let q = self.q_heads * HEAD_DIM;
+        QkvLayout {
+            stride: self.qkvg_rows(),
+            q: 0,
+            k: 2 * q,
+            v: 2 * q + self.kv_row(),
+        }
+    }
+
+    fn gate_offset(&self) -> usize {
+        self.q_heads * HEAD_DIM
+    }
+
+    fn mask(&self, layer: usize) -> i32 {
+        if self.muse.is_sliding(layer as u32) {
+            self.muse.ring_rows() as i32 - 1
+        } else {
+            -1
+        }
+    }
+
+    fn attn_shape(&self, layer: usize) -> AttnShape {
+        AttnShape {
+            q_heads: self.q_heads,
+            kv_heads: self.kv_heads,
+            window: if self.muse.is_sliding(layer as u32) {
+                self.muse.sliding_window as usize
+            } else {
+                0
+            },
+            mask: self.mask(layer),
+            scale: 1.0 / (HEAD_DIM as f32).sqrt(),
+        }
+    }
+
+    fn qk_shape(&self, layer: usize) -> QkShape {
+        QkShape {
+            q_heads: self.q_heads,
+            kv_heads: self.kv_heads,
+            rope: self.muse.is_sliding(layer as u32),
+            base: self.muse.rope_base(),
+            eps: self.muse.rms_eps(),
+            mask: self.mask(layer),
+        }
+    }
+
+    /// Positions a sequence can read past a point and still go back to it
+    /// with its rings as they stand: the ring less the window.
+    pub fn ring_slack(&self) -> usize {
+        (self.muse.ring_rows() - self.muse.sliding_window) as usize
+    }
+
+    /// Floats a [`MuseCheckpoint`] holds: each sliding layer's window of
+    /// keys and values.
+    pub fn checkpoint_halves(&self) -> usize {
+        let sliding = self.muse.sliding_count(self.layer_count() as u32) as usize;
+        sliding * 2 * self.muse.sliding_window as usize * self.kv_row()
+    }
+}
+
+/// One sequence's caches and how far it has read.
+pub struct MuseState {
+    position: usize,
+    max_seq: usize,
+    /// A layer's key and value caches: a ring on a sliding layer, the whole
+    /// length on a full one.
+    caches: Vec<(CudaSlice<u16>, CudaSlice<u16>)>,
+}
+
+impl MuseState {
+    /// Caches for a sequence of at most `max_seq` positions.
+    pub fn new(stream: &Arc<CudaStream>, model: &MuseModel, max_seq: usize) -> Res<Self> {
+        let row = model.kv_row();
+        let ring = model.muse.ring_rows() as usize;
+        let mut caches = Vec::with_capacity(model.layer_count());
+        for layer in 0..model.layer_count() {
+            let slots = if model.muse.is_sliding(layer as u32) {
+                ring
+            } else {
+                max_seq.max(1)
+            };
+            caches.push((
+                Cuda::alloc_zeros::<u16>(stream, slots * row).map_err(err)?,
+                Cuda::alloc_zeros::<u16>(stream, slots * row).map_err(err)?,
+            ));
+        }
+        Ok(Self {
+            position: 0,
+            max_seq,
+            caches,
+        })
+    }
+
+    /// Positions consumed.
+    pub fn position(&self) -> usize {
+        self.position
+    }
+
+    /// The most positions this sequence holds.
+    pub fn max_seq(&self) -> usize {
+        self.max_seq
+    }
+
+    /// Device bytes of the caches.
+    pub fn bytes(&self) -> usize {
+        self.caches
+            .iter()
+            .map(|(k, v)| 2 * (k.len() + v.len()))
+            .sum()
+    }
+
+    /// Start over at position 0, keeping the caches.
+    pub fn reset(&mut self) {
+        self.position = 0;
+    }
+}
+
+/// What resuming a sequence at a position needs: each sliding layer's last
+/// window of keys and values, in host memory. Allocated once and written
+/// over each time it is given a new position.
+pub struct MuseCheckpoint {
+    position: usize,
+    halves: Vec<u16>,
+}
+
+impl MuseCheckpoint {
+    /// Room for one position of one of `model`'s sequences.
+    pub fn new(model: &MuseModel) -> Self {
+        Self {
+            position: 0,
+            halves: vec![0; model.checkpoint_halves()],
+        }
+    }
+
+    /// The position this resumes at.
+    pub fn position(&self) -> usize {
+        self.position
+    }
+}
+
+/// The ring runs holding positions `[at - w, at)`: one, or two where they
+/// wrap. `(first slot, slots)`.
+fn ring_runs(at: usize, w: usize, ring: usize) -> [(usize, usize); 2] {
+    let start = (at - w) % ring;
+    if start + w <= ring {
+        [(start, w), (0, 0)]
+    } else {
+        [(start, ring - start), (0, w - (ring - start))]
+    }
+}
+
+impl MuseState {
+    /// Copy what resuming at this state's position needs into `into`.
+    pub fn save(
+        &self,
+        stream: &Arc<CudaStream>,
+        model: &MuseModel,
+        into: &mut MuseCheckpoint,
+    ) -> Res<()> {
+        let row = model.kv_row();
+        let w = (model.muse.sliding_window as usize).min(self.position);
+        let ring = model.muse.ring_rows() as usize;
+        let per = model.muse.sliding_window as usize * row;
+        let mut at = 0;
+        for (layer, (k, v)) in self.caches.iter().enumerate() {
+            if !model.muse.is_sliding(layer as u32) {
+                continue;
+            }
+            for cache in [k, v] {
+                let mut o = at;
+                for (slot, n) in ring_runs(self.position, w, ring) {
+                    if n > 0 {
+                        Cuda::copy_to_host(
+                            stream,
+                            cache,
+                            slot * row,
+                            &mut into.halves[o..o + n * row],
+                        )
+                        .map_err(err)?;
+                        o += n * row;
+                    }
+                }
+                at += per;
+            }
+        }
+        into.position = self.position;
+        Ok(())
+    }
+
+    /// Go back to the position `to` was saved at, from this state or one that
+    /// held the same tokens up to there. The linear caches keep every row
+    /// before it; the rings get their window back.
+    pub fn rewind(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &MuseModel,
+        to: &MuseCheckpoint,
+    ) -> Res<()> {
+        if to.position > self.max_seq {
+            return Err(err(format!(
+                "a checkpoint at {} for a sequence of {}",
+                to.position, self.max_seq
+            )));
+        }
+        let row = model.kv_row();
+        let w = (model.muse.sliding_window as usize).min(to.position);
+        let ring = model.muse.ring_rows() as usize;
+        let per = model.muse.sliding_window as usize * row;
+        let mut at = 0;
+        for (layer, (k, v)) in self.caches.iter_mut().enumerate() {
+            if !model.muse.is_sliding(layer as u32) {
+                continue;
+            }
+            for cache in [k, v] {
+                let mut o = at;
+                for (slot, n) in ring_runs(to.position, w, ring) {
+                    if n > 0 {
+                        Cuda::copy_from_host(stream, &to.halves[o..o + n * row], cache, slot * row)
+                            .map_err(err)?;
+                        o += n * row;
+                    }
+                }
+                at += per;
+            }
+        }
+        self.position = to.position;
+        Ok(())
+    }
+
+    /// Go back to `position` with no checkpoint: possible while the rings
+    /// still hold the window before it, which is when this state has read
+    /// no more than `ring - window` positions past it.
+    pub fn rewind_in_place(&mut self, model: &MuseModel, position: usize) -> bool {
+        let slack = model.ring_slack();
+        if position > self.position || self.position - position > slack {
+            return false;
+        }
+        self.position = position;
+        true
+    }
+}
+
+/// Scratch for a pass: the widest prefill piece and the widest decode batch.
+pub struct MusePass {
+    width: usize,
+    h: CudaSlice<f32>,
+    x16: CudaSlice<u16>,
+    x32: CudaSlice<f32>,
+    qkv: CudaSlice<f32>,
+    q16: CudaSlice<u16>,
+    a16: CudaSlice<u16>,
+    a32: CudaSlice<f32>,
+    o: CudaSlice<f32>,
+    gu: CudaSlice<f32>,
+    act16: CudaSlice<u16>,
+    act32: CudaSlice<f32>,
+    hg_ws: CudaSlice<f32>,
+    attn_ws: CudaSlice<f32>,
+    attn_splits: usize,
+    logits: CudaSlice<f32>,
+    ids: CudaSlice<i32>,
+    tokens: CudaSlice<i32>,
+    table: CudaSlice<u64>,
+    seg: CudaSlice<i32>,
+    positions: CudaSlice<i32>,
+    host_table: Vec<u64>,
+    host_seg: Vec<i32>,
+    host_ids: Vec<i32>,
+}
+
+impl MusePass {
+    /// Scratch for prefill pieces of up to `width` rows and decode batches
+    /// of up to [`MAX_BATCHED_DECODES`] sequences of up to `max_seq`.
+    pub fn new(
+        stream: &Arc<CudaStream>,
+        model: &MuseModel,
+        width: usize,
+        max_seq: usize,
+    ) -> Res<Self> {
+        if width == 0 || width > SERVING_PASS_ROWS {
+            return Err(err(format!(
+                "a pass of {width} rows; the rings are made for at most {SERVING_PASS_ROWS}"
+            )));
+        }
+        let (hd, q, ffn) = (model.hidden, model.q_heads * HEAD_DIM, model.ffn);
+        let b = MAX_BATCHED_DECODES;
+        let wide = width.max(b);
+        let a = |n: usize| Cuda::alloc_zeros::<f32>(stream, n.max(1)).map_err(err);
+        let a16 = |n: usize| Cuda::alloc_zeros::<u16>(stream, n.max(1)).map_err(err);
+        let hg = &model.hgemm;
+        let hg_ws = [
+            hg.workspace_elems(width, model.qkvg_rows(), hd),
+            hg.workspace_elems(width, hd, q),
+            hg.workspace_elems(width, 2 * ffn, hd),
+            hg.workspace_elems(width, hd, ffn),
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(0);
+        let splits = decode_splits(max_seq.max(1));
+        let segments = MAX_BATCHED_DECODES;
+        Ok(Self {
+            width,
+            h: a(wide * hd)?,
+            x16: a16(width * hd)?,
+            x32: a(b * hd)?,
+            qkv: a(wide * model.qkvg_rows())?,
+            q16: a16(wide * q)?,
+            a16: a16(width * q)?,
+            a32: a(b * q)?,
+            o: a(wide * hd)?,
+            gu: a(wide * 2 * ffn)?,
+            act16: a16(width * ffn)?,
+            act32: a(b * ffn)?,
+            hg_ws: a(hg_ws)?,
+            attn_ws: a(decode_workspace(b, model.kv_heads, splits))?,
+            attn_splits: splits,
+            logits: a(b * model.vocab)?,
+            ids: Cuda::alloc_zeros::<i32>(stream, b).map_err(err)?,
+            tokens: Cuda::alloc_zeros::<i32>(stream, wide).map_err(err)?,
+            table: Cuda::alloc_zeros::<u64>(stream, model.layer_count() * segments * 2)
+                .map_err(err)?,
+            seg: Cuda::alloc_zeros::<i32>(stream, 2 * segments).map_err(err)?,
+            positions: Cuda::alloc_zeros::<i32>(stream, segments).map_err(err)?,
+            host_table: vec![0; model.layer_count() * segments * 2],
+            host_seg: Vec::with_capacity(2 * segments),
+            host_ids: vec![0; b],
+        })
+    }
+
+    /// Rows of the widest prefill piece.
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    /// Make room for decode attention over sequences of up to `max_seq`:
+    /// the one allocation a deeper request can cause, at its admission.
+    pub fn reserve(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &MuseModel,
+        max_seq: usize,
+    ) -> Res<()> {
+        let splits = decode_splits(max_seq.max(1));
+        if splits > self.attn_splits {
+            self.attn_ws = Cuda::alloc_zeros::<f32>(
+                stream,
+                decode_workspace(MAX_BATCHED_DECODES, model.kv_heads, splits),
+            )
+            .map_err(err)?;
+            self.attn_splits = splits;
+        }
+        Ok(())
+    }
+
+    /// The logits of the last pass: one row after a prefill piece, a row a
+    /// sequence after a decode step. Scaled and soft-capped.
+    pub fn logits(&self) -> &CudaSlice<f32> {
+        &self.logits
+    }
+
+    /// Fill the cache table for `states` (segment `i` is `states[i]`).
+    fn table(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &MuseModel,
+        states: &[&MuseState],
+    ) -> Res<()> {
+        let segments = MAX_BATCHED_DECODES;
+        for (layer, _) in model.layers.iter().enumerate() {
+            for (s, state) in states.iter().enumerate() {
+                let (k, v) = &state.caches[layer];
+                let at = (layer * segments + s) * 2;
+                self.host_table[at] = Cuda::address(k, stream).raw();
+                self.host_table[at + 1] = Cuda::address(v, stream).raw();
+            }
+        }
+        Cuda::copy_from_host(stream, &self.host_table, &mut self.table, 0).map_err(err)
+    }
+
+    /// Run `tokens` through `state` as one prefill piece; with `logits`, the
+    /// last row's logits into [`Self::logits`]. `tap`, if given, sees the
+    /// residual stream after each layer.
+    pub fn prefill(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &MuseModel,
+        state: &mut MuseState,
+        tokens: &[u32],
+        logits: bool,
+        mut tap: Option<Tap<'_>>,
+    ) -> Res<()> {
+        let n = tokens.len();
+        if n == 0 {
+            return Ok(());
+        }
+        if n > self.width {
+            return Err(err(format!(
+                "a piece of {n} rows in a pass of {}",
+                self.width
+            )));
+        }
+        if state.position + n > state.max_seq {
+            return Err(err(format!(
+                "{} positions past a sequence of {}",
+                state.position + n,
+                state.max_seq
+            )));
+        }
+        let first = state.position;
+        let ids: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
+        Cuda::copy_from_host(stream, &ids, &mut self.tokens, 0).map_err(err)?;
+        self.table(stream, model, &[&*state])?;
+        self.host_seg.clear();
+        self.host_seg.extend([0, first as i32]);
+        Cuda::copy_from_host(stream, &self.host_seg, &mut self.seg, 0).map_err(err)?;
+
+        let k = &model.kernels;
+        let (hd, q, ffn) = (model.hidden, model.q_heads * HEAD_DIM, model.ffn);
+        let eps = model.muse.rms_eps();
+        let post_eps = MuseConfig::POST_NORM_EPS;
+        let segments = MAX_BATCHED_DECODES;
+        k.embed(stream, &model.embed, &self.tokens, &mut self.h, n, hd, eps)
+            .map_err(err)?;
+        k.norm(
+            stream,
+            &self.h,
+            &model.layers[0].attn_norm,
+            Some(&mut self.x16),
+            None,
+            n,
+            hd,
+            eps,
+        )
+        .map_err(err)?;
+        let last_layer = model.layers.len() - 1;
+        for (li, layer) in model.layers.iter().enumerate() {
+            let hg = &model.hgemm;
+            hg.gemm(
+                stream,
+                HalfWeight::Q4K { bytes: &layer.qkvg },
+                &self.x16,
+                &mut self.qkv,
+                Some(&mut self.hg_ws),
+                n,
+                model.qkvg_rows(),
+                hd,
+                model.qkvg_rows(),
+                false,
+            )
+            .map_err(err)?;
+            // SAFETY: the table's segment 0 is `state`'s caches, made for
+            // `max_seq` positions (linear) or the ring, and every position
+            // here is below `max_seq`, checked above.
+            unsafe {
+                k.qk(
+                    stream,
+                    &self.qkv,
+                    model.layout(),
+                    &layer.q_norm,
+                    &layer.k_norm,
+                    &mut self.q16,
+                    &self.table,
+                    li,
+                    segments,
+                    &self.seg,
+                    1,
+                    n,
+                    model.qk_shape(li),
+                )
+            }
+            .map_err(err)?;
+            let (kc, vc) = &state.caches[li];
+            let (ka, va) = (Cuda::address(kc, stream), Cuda::address(vc, stream));
+            // SAFETY: `kc`/`vc` are this layer's caches, holding every
+            // position up to `first + n - 1` the window reaches.
+            unsafe {
+                k.attn_prefill(
+                    stream,
+                    &self.q16,
+                    ka,
+                    va,
+                    Some(Gate {
+                        buf: &self.qkv,
+                        stride: model.qkvg_rows(),
+                        offset: model.gate_offset(),
+                    }),
+                    Some(&mut self.a16),
+                    None,
+                    n,
+                    first,
+                    model.attn_shape(li),
+                )
+            }
+            .map_err(err)?;
+            hg.gemm(
+                stream,
+                HalfWeight::Q4K { bytes: &layer.o },
+                &self.a16,
+                &mut self.o,
+                Some(&mut self.hg_ws),
+                n,
+                hd,
+                q,
+                hd,
+                false,
+            )
+            .map_err(err)?;
+            k.post(
+                stream,
+                &mut self.h,
+                &self.o,
+                &layer.post_attn_norm,
+                post_eps,
+                Some((&layer.ffn_norm, eps)),
+                Some(&mut self.x16),
+                None,
+                n,
+                hd,
+            )
+            .map_err(err)?;
+            hg.gemm(
+                stream,
+                HalfWeight::Q4K {
+                    bytes: &layer.gate_up,
+                },
+                &self.x16,
+                &mut self.gu,
+                Some(&mut self.hg_ws),
+                n,
+                2 * ffn,
+                hd,
+                2 * ffn,
+                false,
+            )
+            .map_err(err)?;
+            k.swiglu(stream, &self.gu, Some(&mut self.act16), None, n, ffn)
+                .map_err(err)?;
+            hg.gemm(
+                stream,
+                HalfWeight::Q4K { bytes: &layer.down },
+                &self.act16,
+                &mut self.o,
+                Some(&mut self.hg_ws),
+                n,
+                hd,
+                ffn,
+                hd,
+                false,
+            )
+            .map_err(err)?;
+            if li < last_layer {
+                k.post(
+                    stream,
+                    &mut self.h,
+                    &self.o,
+                    &layer.post_ffw_norm,
+                    post_eps,
+                    Some((&model.layers[li + 1].attn_norm, eps)),
+                    Some(&mut self.x16),
+                    None,
+                    n,
+                    hd,
+                )
+                .map_err(err)?;
+            } else {
+                // The output norm, fp32, into the projection's scratch.
+                k.post(
+                    stream,
+                    &mut self.h,
+                    &self.o,
+                    &layer.post_ffw_norm,
+                    post_eps,
+                    Some((&model.output_norm, eps)),
+                    None,
+                    Some(&mut self.qkv),
+                    n,
+                    hd,
+                )
+                .map_err(err)?;
+            }
+            if let Some(tap) = tap.as_mut() {
+                tap(li, &self.h)?;
+            }
+        }
+        state.position += n;
+        if logits {
+            Cuda::copy(stream, &self.qkv, (n - 1) * hd, &mut self.x32, 0, hd).map_err(err)?;
+            self.head(stream, model, 1)?;
+        }
+        Ok(())
+    }
+
+    /// The head over the first `rows` rows of `x32`: logits, scaled and
+    /// capped.
+    fn head(&mut self, stream: &Arc<CudaStream>, model: &MuseModel, rows: usize) -> Res<()> {
+        let k = &model.kernels;
+        k.gemv(
+            stream,
+            &model.output,
+            &self.x32,
+            &mut self.logits,
+            rows,
+            model.vocab,
+            model.hidden,
+        )
+        .map_err(err)?;
+        k.cap(
+            stream,
+            &mut self.logits,
+            rows * model.vocab,
+            model.muse.logit_scale(),
+            model.muse.softcap(),
+        )
+        .map_err(err)
+    }
+
+    /// One decode step: `tokens[i]` is the next token of `states[i]`, each
+    /// a different sequence. Leaves a row of logits a sequence.
+    pub fn decode(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &MuseModel,
+        states: &mut [&mut MuseState],
+        tokens: &[u32],
+    ) -> Res<()> {
+        let m = tokens.len();
+        if m == 0 || m != states.len() || m > MAX_BATCHED_DECODES {
+            return Err(err(format!(
+                "a decode step of {m} tokens for {} sequences",
+                states.len()
+            )));
+        }
+        let mut deepest = 0;
+        for s in states.iter() {
+            if s.position >= s.max_seq {
+                return Err(err("a sequence at its last position"));
+            }
+            let full = s.position + 1;
+            deepest = deepest.max(full);
+        }
+        let splits = decode_splits(deepest);
+        if splits > self.attn_splits {
+            return Err(err("a sequence deeper than the pass was reserved for"));
+        }
+        let ids: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
+        Cuda::copy_from_host(stream, &ids, &mut self.tokens, 0).map_err(err)?;
+        {
+            let view: Vec<&MuseState> = states.iter().map(|s| &**s).collect();
+            self.table(stream, model, &view)?;
+        }
+        self.host_seg.clear();
+        for (i, s) in states.iter().enumerate() {
+            self.host_seg.extend([i as i32, s.position as i32]);
+        }
+        Cuda::copy_from_host(stream, &self.host_seg, &mut self.seg, 0).map_err(err)?;
+        let positions: Vec<i32> = states.iter().map(|s| s.position as i32).collect();
+        Cuda::copy_from_host(stream, &positions, &mut self.positions, 0).map_err(err)?;
+
+        let k = &model.kernels;
+        let (hd, q, ffn) = (model.hidden, model.q_heads * HEAD_DIM, model.ffn);
+        let eps = model.muse.rms_eps();
+        let post_eps = MuseConfig::POST_NORM_EPS;
+        let segments = MAX_BATCHED_DECODES;
+        k.embed(stream, &model.embed, &self.tokens, &mut self.h, m, hd, eps)
+            .map_err(err)?;
+        k.norm(
+            stream,
+            &self.h,
+            &model.layers[0].attn_norm,
+            None,
+            Some(&mut self.x32),
+            m,
+            hd,
+            eps,
+        )
+        .map_err(err)?;
+        let last_layer = model.layers.len() - 1;
+        for (li, layer) in model.layers.iter().enumerate() {
+            k.gemv(
+                stream,
+                &layer.qkvg,
+                &self.x32,
+                &mut self.qkv,
+                m,
+                model.qkvg_rows(),
+                hd,
+            )
+            .map_err(err)?;
+            // SAFETY: segment `i` of the table is `states[i]`'s caches, and
+            // each position is below its `max_seq`, checked above.
+            unsafe {
+                k.qk(
+                    stream,
+                    &self.qkv,
+                    model.layout(),
+                    &layer.q_norm,
+                    &layer.k_norm,
+                    &mut self.q16,
+                    &self.table,
+                    li,
+                    segments,
+                    &self.seg,
+                    m,
+                    m,
+                    model.qk_shape(li),
+                )
+            }
+            .map_err(err)?;
+            let shape = model.attn_shape(li);
+            let visible = |p: usize| {
+                if shape.window > 0 {
+                    (p + 1).min(shape.window)
+                } else {
+                    p + 1
+                }
+            };
+            let max_splits = states
+                .iter()
+                .map(|s| decode_splits(visible(s.position)))
+                .max()
+                .unwrap_or(1);
+            // SAFETY: as above; `positions` holds the positions `max_splits`
+            // was computed from.
+            unsafe {
+                k.attn_decode(
+                    stream,
+                    &self.q16,
+                    &self.table,
+                    li,
+                    segments,
+                    &self.positions,
+                    &mut self.attn_ws,
+                    max_splits,
+                    Some(Gate {
+                        buf: &self.qkv,
+                        stride: model.qkvg_rows(),
+                        offset: model.gate_offset(),
+                    }),
+                    None,
+                    Some(&mut self.a32),
+                    m,
+                    shape,
+                )
+            }
+            .map_err(err)?;
+            k.gemv(stream, &layer.o, &self.a32, &mut self.o, m, hd, q)
+                .map_err(err)?;
+            k.post(
+                stream,
+                &mut self.h,
+                &self.o,
+                &layer.post_attn_norm,
+                post_eps,
+                Some((&layer.ffn_norm, eps)),
+                None,
+                Some(&mut self.x32),
+                m,
+                hd,
+            )
+            .map_err(err)?;
+            k.gemv(
+                stream,
+                &layer.gate_up,
+                &self.x32,
+                &mut self.gu,
+                m,
+                2 * ffn,
+                hd,
+            )
+            .map_err(err)?;
+            k.swiglu(stream, &self.gu, None, Some(&mut self.act32), m, ffn)
+                .map_err(err)?;
+            k.gemv(stream, &layer.down, &self.act32, &mut self.o, m, hd, ffn)
+                .map_err(err)?;
+            let next = if li < last_layer {
+                &model.layers[li + 1].attn_norm
+            } else {
+                &model.output_norm
+            };
+            k.post(
+                stream,
+                &mut self.h,
+                &self.o,
+                &layer.post_ffw_norm,
+                post_eps,
+                Some((next, eps)),
+                None,
+                Some(&mut self.x32),
+                m,
+                hd,
+            )
+            .map_err(err)?;
+        }
+        for s in states.iter_mut() {
+            s.position += 1;
+        }
+        self.head(stream, model, m)
+    }
+
+    /// The likeliest token of each of the first `rows` rows of logits.
+    pub fn greedy(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &MuseModel,
+        rows: usize,
+    ) -> Res<&[i32]> {
+        model
+            .kernels
+            .argmax(stream, &self.logits, rows, model.vocab, &mut self.ids)
+            .map_err(err)?;
+        Cuda::copy_to_host(stream, &self.ids, 0, &mut self.host_ids[..rows]).map_err(err)?;
+        Ok(&self.host_ids[..rows])
+    }
+}

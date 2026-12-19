@@ -71,6 +71,9 @@ pub mod image;
 pub mod inkling;
 #[cfg(feature = "device")]
 pub(crate) mod prefix;
+// `muse-glimmer`: the CUDA forward only.
+#[cfg(feature = "qwen")]
+pub mod muse;
 // `qwen4exp`: the CUDA forward with `qwen`, the HIP one with `qwen4-hip`.
 #[cfg(any(feature = "qwen", feature = "qwen4-hip"))]
 pub mod qwen4;

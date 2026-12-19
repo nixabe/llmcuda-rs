@@ -2,7 +2,8 @@
 //! (`llmcuda_kernels::muse`, `::norm`, `::quant`): the embedding and its
 //! norm, the norms and residuals between the products, the head norms with
 //! the rotation and the cache append, SwiGLU, the logit cap, the decode
-//! Q4_K product, the Q4_K weights in binary16 for the prefill GEMM, and
+//! Q4_K product, a drafter's candidates (the largest logits of a row), the
+//! Q4_K weights in binary16 for the prefill GEMM, and
 //! attention at prefill and decode width, on linear and ring caches, with
 //! and without a window.
 //!
@@ -20,12 +21,12 @@ use llmcuda_cuda::Cuda;
 use llmcuda_cuda::device::{DeviceInfo, driver_available};
 use llmcuda_cuda::kernels::muse::{
     Act22, AttnShape, Gate, MMA_MAX_ROWS, MuseKernels, PREFILL_MAX_RUNS, QkShape, QkvLayout,
-    decode_splits, decode_workspace, prefill_workspace,
+    decode_splits, decode_workspace, prefill_workspace, top_k_scratch,
 };
 use llmcuda_kernels::compare::compare;
 use llmcuda_kernels::f16::{from_f16_bits, round_through_f16, to_f16_bits};
 use llmcuda_kernels::rng::Xorshift64Star;
-use llmcuda_kernels::{muse, norm, quant};
+use llmcuda_kernels::{dflash2, muse, norm, quant};
 use std::sync::Arc;
 
 fn device() -> Option<Arc<CudaContext>> {
@@ -530,6 +531,68 @@ fn the_tensor_core_product_is_the_reference_bit_for_bit() {
                 got[width * n_rows..].iter().all(|v| v.is_nan()),
                 "mma width {width} wrote past its rows"
             );
+        }
+    }
+}
+
+/// A row's largest values, picked in parts and merged, are the one-pass
+/// pick's (`dflash2::top_k`), bit for bit and in order: at the
+/// vocabulary's width, at widths that leave a short last part, with the
+/// largest value several times over in different parts, a run of equals
+/// across a part's edge, and -inf.
+#[test]
+fn the_candidates_are_the_reference_s_in_order_ties_included() {
+    let Some(ctx) = device() else { return };
+    let stream = Cuda::default_stream(&ctx);
+    let kernels = MuseKernels::new(&ctx).expect("kernels compile");
+    let mut rng = Xorshift64Star::new(0x70b_4e11);
+    for (rows, n, k) in [
+        (7usize, 202_048usize, 16usize),
+        (3, 202_048, 1),
+        (2, 202_048, 64),
+        (4, 4097, 16),
+        (2, 2049, 64),
+        (1, 64, 64),
+    ] {
+        let mut x = rng.vec_f32(rows * n, -20.0, 20.0);
+        if n > 4000 {
+            // The largest three times over, in three parts; a run of equals
+            // over a part's edge; and a row's tail at -inf.
+            for i in [5usize, n / 2, n - 1] {
+                x[i] = 25.0;
+            }
+            for i in 2040..2056 {
+                x[n + i] = 24.5;
+            }
+            x[(rows - 1) * n..][n - 300..n].fill(f32::NEG_INFINITY);
+        }
+        let d_x = Cuda::upload(&stream, &x).unwrap();
+        let scratch = top_k_scratch(rows, n, k);
+        let mut sv = Cuda::alloc_zeros::<f32>(&stream, scratch).unwrap();
+        let mut si = Cuda::alloc_zeros::<i32>(&stream, scratch).unwrap();
+        let mut ids = Cuda::alloc_zeros::<i32>(&stream, rows * k).unwrap();
+        let mut values = Cuda::alloc_zeros::<f32>(&stream, rows * k).unwrap();
+        kernels
+            .top_k(
+                &stream,
+                &d_x,
+                rows,
+                n,
+                k,
+                &mut sv,
+                &mut si,
+                &mut ids,
+                &mut values,
+            )
+            .expect("the pick launches");
+        let ids = Cuda::download(&stream, &ids).unwrap();
+        let values = Cuda::download(&stream, &values).unwrap();
+        for row in 0..rows {
+            let want = dflash2::top_k(&x[row * n..][..n], k);
+            let got: Vec<(u32, f32)> = (0..k)
+                .map(|a| (ids[row * k + a] as u32, values[row * k + a]))
+                .collect();
+            assert_eq!(got, want, "row {row} of {rows} of {n}, {k} candidates");
         }
     }
 }

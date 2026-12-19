@@ -372,3 +372,99 @@ extern "C" __global__ void __launch_bounds__(MUSE_THREADS) muse_argmax(const flo
     }
     if (threadIdx.x == 0) out[blockIdx.x] = bi[0];
 }
+
+// ---------------------------------------------------------------------------
+// The `k` largest of each row's `n` values, largest first and the lowest
+// index first among equals, in two launches: each part of a row (2,048
+// values) leaves its own `k` largest, and a block a row picks the `k`
+// largest of those. An element among its row's `k` largest is among its
+// part's, so the two give what one pick over the row gives, bit for bit.
+// `llmcuda_cuda::kernels::dflash2`'s `df2_top_k` is that one pick, a block
+// a row: at a drafter's two or three rows of 202,048 it ran on two or three
+// SMs, 883 us a call.
+//
+// A pick `j` is the best of what orders after pick `j - 1` (`muse_after`),
+// found by a butterfly in each warp and then across the warps. Neither
+// comparison admits a NaN, so a NaN is never picked; a pick with nothing
+// left is -inf at index 0x7fffffff, as `df2_top_k`'s.
+// ---------------------------------------------------------------------------
+
+#define MUSE_TOPK_THREADS 256
+#define MUSE_TOPK_PART 2048
+
+__device__ __forceinline__ bool muse_after(float x, int i, float pv, int pid) {
+    return x < pv || (x == pv && i > pid);
+}
+__device__ __forceinline__ void muse_better(float& v, int& id, float x, int i) {
+    if (x > v || (x == v && i < id)) { v = x; id = i; }
+}
+__device__ __forceinline__ void muse_topk_warp(float& v, int& id) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float x = __shfl_xor_sync(0xffffffffu, v, o);
+        const int i = __shfl_xor_sync(0xffffffffu, id, o);
+        muse_better(v, id, x, i);
+    }
+}
+
+// The `k` largest of `m` candidates, block-wide: values `v`, and indices
+// `ids`, or with `ids` null `base` plus the position. Into `ov`, `oi`.
+__device__ void muse_topk_pick(const float* __restrict__ v, const int* __restrict__ ids, int base,
+                               int m, int k, float* __restrict__ ov, int* __restrict__ oi) {
+    __shared__ float wv[MUSE_TOPK_THREADS / 32];
+    __shared__ int wi[MUSE_TOPK_THREADS / 32];
+    __shared__ float sv;
+    __shared__ int si;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    float pv = __int_as_float(0x7f800000);
+    int pid = -1;
+    for (int j = 0; j < k; ++j) {
+        float bv = MUSE_NEG_INF;
+        int bi = 0x7fffffff;
+        for (int c = threadIdx.x; c < m; c += MUSE_TOPK_THREADS) {
+            const float x = v[c];
+            const int i = ids ? ids[c] : base + c;
+            if (muse_after(x, i, pv, pid)) muse_better(bv, bi, x, i);
+        }
+        muse_topk_warp(bv, bi);
+        if (lane == 0) {
+            wv[warp] = bv;
+            wi[warp] = bi;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            bv = lane < MUSE_TOPK_THREADS / 32 ? wv[lane] : MUSE_NEG_INF;
+            bi = lane < MUSE_TOPK_THREADS / 32 ? wi[lane] : 0x7fffffff;
+            muse_topk_warp(bv, bi);
+            if (lane == 0) {
+                sv = bv;
+                si = bi;
+                ov[j] = bv;
+                oi[j] = bi;
+            }
+        }
+        __syncthreads();
+        pv = sv;
+        pid = si;
+    }
+}
+
+// Each part's `k` largest: grid (parts, rows), `parts = ceil(n /
+// MUSE_TOPK_PART)`; into `cv`, `ci` `[rows][parts][k]`.
+extern "C" __global__ void __launch_bounds__(MUSE_TOPK_THREADS)
+    muse_top_k_part(const float* __restrict__ x, int n, int k, float* __restrict__ cv,
+                    int* __restrict__ ci) {
+    const int base = blockIdx.x * MUSE_TOPK_PART;
+    const long long out = ((long long)blockIdx.y * gridDim.x + blockIdx.x) * k;
+    muse_topk_pick(x + (long long)blockIdx.y * n + base, nullptr, base,
+                   min(MUSE_TOPK_PART, n - base), k, cv + out, ci + out);
+}
+
+// The `k` largest of a row's parts': grid (rows).
+extern "C" __global__ void __launch_bounds__(MUSE_TOPK_THREADS)
+    muse_top_k_merge(const float* __restrict__ cv, const int* __restrict__ ci, int parts, int k,
+                     int* __restrict__ ids, float* __restrict__ values) {
+    const long long in = (long long)blockIdx.x * parts * k;
+    muse_topk_pick(cv + in, ci + in, 0, parts * k, k, values + (long long)blockIdx.x * k,
+                   ids + (long long)blockIdx.x * k);
+}

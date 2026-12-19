@@ -41,6 +41,17 @@ pub const GEMV_ROWS: usize = 8;
 /// Warps a block of the GEMV. Mirrors `MUSE_IWARPS`.
 const GEMV_WARPS: usize = 4;
 
+/// Values a part of [`MuseKernels::top_k`] takes. Mirrors `MUSE_TOPK_PART`.
+const TOP_K_PART: usize = 2048;
+/// Most candidates [`MuseKernels::top_k`] picks a row.
+pub const MAX_TOP_K: usize = 64;
+
+/// Floats (and as many indices) of the scratch [`MuseKernels::top_k`]
+/// takes for `rows` rows of `n` values and `k` candidates.
+pub const fn top_k_scratch(rows: usize, n: usize, k: usize) -> usize {
+    rows * n.div_ceil(TOP_K_PART) * k
+}
+
 /// Most rows of activations [`MuseKernels::mma`] takes.
 pub const MMA_MAX_ROWS: usize = 16;
 /// Warps a block of the tensor-core product, eight output rows each.
@@ -245,6 +256,7 @@ pub struct MuseKernels {
     swiglu: CudaFunction,
     cap: CudaFunction,
     argmax: CudaFunction,
+    top_k: [CudaFunction; 2],
     quant22: CudaFunction,
     gemv: [(CudaFunction, usize); GEMV_MAX_ROWS],
     /// `[mt - 1]`: the tensor-core product at up to `8 mt` rows of
@@ -330,6 +342,7 @@ impl MuseKernels {
             swiglu: k("muse_swiglu")?,
             cap: k("muse_cap")?,
             argmax: k("muse_argmax")?,
+            top_k: [k("muse_top_k_part")?, k("muse_top_k_merge")?],
             quant22: k("muse_quant22")?,
             gemv: {
                 let tile = |r: usize| -> Result<(CudaFunction, usize), InklingError> {
@@ -656,6 +669,68 @@ impl MuseKernels {
         // SAFETY: a block a row below `rows`, inside the lengths checked
         // above.
         unsafe { l.launch(cfg((rows, 1, 1), ROW_THREADS, 0)) }?;
+        Ok(())
+    }
+
+    /// The `k` largest of each of `rows` rows of `n` values, largest first
+    /// and the lowest index first among equals — `ids` and `values`
+    /// `[rows][k]`, as `llmcuda_kernels::dflash2::top_k` — through scratch
+    /// of [`top_k_scratch`] floats and indices.
+    #[allow(clippy::too_many_arguments)]
+    pub fn top_k(
+        &self,
+        stream: &Arc<CudaStream>,
+        x: &CudaSlice<f32>,
+        rows: usize,
+        n: usize,
+        k: usize,
+        scratch_values: &mut CudaSlice<f32>,
+        scratch_ids: &mut CudaSlice<i32>,
+        ids: &mut CudaSlice<i32>,
+        values: &mut CudaSlice<f32>,
+    ) -> Result<(), InklingError> {
+        if k == 0 || k > MAX_TOP_K || k > n || n > i32::MAX as usize {
+            return Err(InklingError::Shape(
+                "between one candidate and the most this kernel picks",
+            ));
+        }
+        need("top_k x", x.len(), rows * n)?;
+        need(
+            "top_k scratch",
+            scratch_values.len(),
+            top_k_scratch(rows, n, k),
+        )?;
+        need(
+            "top_k scratch ids",
+            scratch_ids.len(),
+            top_k_scratch(rows, n, k),
+        )?;
+        need("top_k ids", ids.len(), rows * k)?;
+        need("top_k values", values.len(), rows * k)?;
+        if rows == 0 {
+            return Ok(());
+        }
+        let parts = n.div_ceil(TOP_K_PART);
+        let (n_i, k_i, parts_i) = (n as i32, k as i32, parts as i32);
+        let mut l = Cuda::launch(stream, &self.top_k[0]);
+        l.arg(x)
+            .arg(&n_i)
+            .arg(&k_i)
+            .arg(&mut *scratch_values)
+            .arg(&mut *scratch_ids);
+        // SAFETY: a block a part of a row below `rows`; it reads its part
+        // and writes its `k` candidates, inside the lengths checked above.
+        unsafe { l.launch(cfg((parts, rows, 1), 256, 0)) }?;
+        let mut l = Cuda::launch(stream, &self.top_k[1]);
+        l.arg(&*scratch_values)
+            .arg(&*scratch_ids)
+            .arg(&parts_i)
+            .arg(&k_i)
+            .arg(&mut *ids)
+            .arg(&mut *values);
+        // SAFETY: a block a row below `rows`; it reads the row's candidates
+        // and writes its `k` picks, inside the lengths checked above.
+        unsafe { l.launch(cfg((rows, 1, 1), 256, 0)) }?;
         Ok(())
     }
 

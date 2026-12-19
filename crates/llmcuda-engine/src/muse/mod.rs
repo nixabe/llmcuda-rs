@@ -46,6 +46,7 @@ use llmcuda_cuda::kernels::muse::{
 };
 use llmcuda_gguf::{GgmlType, GgufFile};
 use llmcuda_model::{ModelConfig, MuseConfig};
+use smallvec::SmallVec;
 
 /// Rows of the widest prefill piece.
 pub const SERVING_PASS_ROWS: usize = MuseConfig::SERVING_PASS_ROWS as usize;
@@ -352,6 +353,11 @@ impl MuseModel {
 /// One sequence's caches and how far it has read.
 pub struct MuseState {
     position: usize,
+    /// One past the furthest position a pass has written: past
+    /// [`Self::position`] after a verify pass whose last rows were not
+    /// kept ([`MusePass::verify`]), whose keys sit in the rings over older
+    /// positions.
+    written: usize,
     max_seq: usize,
     /// A layer's key and value caches: a ring on a sliding layer, the whole
     /// length on a full one.
@@ -377,6 +383,7 @@ impl MuseState {
         }
         Ok(Self {
             position: 0,
+            written: 0,
             max_seq,
             caches,
         })
@@ -403,6 +410,13 @@ impl MuseState {
     /// Start over at position 0, keeping the caches.
     pub fn reset(&mut self) {
         self.position = 0;
+        self.written = 0;
+    }
+
+    /// `n` positions read.
+    fn advance(&mut self, n: usize) {
+        self.position += n;
+        self.written = self.written.max(self.position);
     }
 
     /// Claim the first `position` tokens are cached without computing
@@ -416,6 +430,7 @@ impl MuseState {
             return false;
         }
         self.position = position;
+        self.written = position;
         true
     }
 }
@@ -529,15 +544,16 @@ impl MuseState {
             }
         }
         self.position = to.position;
+        self.written = to.position;
         Ok(())
     }
 
     /// Go back to `position` with no checkpoint: possible while the rings
-    /// still hold the window before it, which is when this state has read
-    /// no more than `ring - window` positions past it.
+    /// still hold the window before it, which is when no pass has written
+    /// more than `ring - window` positions past it.
     pub fn rewind_in_place(&mut self, model: &MuseModel, position: usize) -> bool {
         let slack = model.ring_slack();
-        if position > self.position || self.position - position > slack {
+        if position > self.position || self.written - position > slack {
             return false;
         }
         self.position = position;
@@ -949,7 +965,7 @@ impl MusePass {
                 tap(li, &self.h)?;
             }
         }
-        state.position += n;
+        state.advance(n);
         if logits {
             Cuda::copy(stream, &self.qkv, (n - 1) * hd, &mut self.x32, 0, hd).map_err(err)?;
             model
@@ -1001,31 +1017,102 @@ impl MusePass {
                 states.len()
             )));
         }
-        let mut deepest = 0;
-        for s in states.iter() {
+        let mut positions = [0usize; MAX_BATCHED_DECODES];
+        for (s, at) in states.iter().zip(&mut positions) {
             if s.position >= s.max_seq {
                 return Err(err("a sequence at its last position"));
             }
-            let full = s.position + 1;
-            deepest = deepest.max(full);
+            *at = s.position;
         }
+        {
+            let view: SmallVec<[&MuseState; MAX_BATCHED_DECODES]> =
+                states.iter().map(|s| &**s).collect();
+            self.table(stream, model, &view)?;
+        }
+        self.rows(stream, model, tokens, &positions[..m], None)?;
+        for s in states.iter_mut() {
+            s.advance(1);
+        }
+        self.head(stream, model, m)
+    }
+
+    /// `tokens` at `state`'s next positions, a row each, by the decode
+    /// step's arithmetic: every row's logits, scaled and capped, are the
+    /// bits a decode step at its position gives — the verify pass of a
+    /// speculative step, whose rows are a sequence's token and the drafts
+    /// after it. At most [`MAX_BATCHED_DECODES`] rows.
+    ///
+    /// The state advances past every row; a caller that keeps fewer takes
+    /// it back with [`MuseState::rewind_in_place`], which the rows written
+    /// past the kept ones are inside the rings' slack for. `tap`, if given,
+    /// sees the residual stream after each layer, a row a token.
+    pub fn verify(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &MuseModel,
+        state: &mut MuseState,
+        tokens: &[u32],
+        tap: Option<Tap<'_>>,
+    ) -> Res<()> {
+        let m = tokens.len();
+        if m == 0 || m > MAX_BATCHED_DECODES {
+            return Err(err(format!(
+                "a verify pass of {m} rows; at most {MAX_BATCHED_DECODES}"
+            )));
+        }
+        if state.position + m > state.max_seq {
+            return Err(err(format!(
+                "{} positions past a sequence of {}",
+                state.position + m,
+                state.max_seq
+            )));
+        }
+        let mut positions = [0usize; MAX_BATCHED_DECODES];
+        for (i, at) in positions.iter_mut().enumerate().take(m) {
+            *at = state.position + i;
+        }
+        // Every row reads and writes the one sequence's caches; a row's
+        // keys are written, every row's, before any row's attention reads.
+        {
+            let view: SmallVec<[&MuseState; MAX_BATCHED_DECODES]> =
+                (0..m).map(|_| &*state).collect();
+            self.table(stream, model, &view)?;
+        }
+        self.rows(stream, model, tokens, &positions[..m], tap)?;
+        state.advance(m);
+        self.head(stream, model, m)
+    }
+
+    /// The layers over `tokens`, row `i` at `positions[i]` of the caches
+    /// the table's segment `i` names: the decode step's body. Leaves the
+    /// output norm's planes for the head.
+    fn rows(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &MuseModel,
+        tokens: &[u32],
+        positions: &[usize],
+        mut tap: Option<Tap<'_>>,
+    ) -> Res<()> {
+        let m = tokens.len();
+        let deepest = positions.iter().map(|&p| p + 1).max().unwrap_or(1);
         let splits = decode_splits(deepest);
         if splits > self.attn_splits {
             return Err(err("a sequence deeper than the pass was reserved for"));
         }
-        let ids: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
-        Cuda::copy_from_host(stream, &ids, &mut self.tokens, 0).map_err(err)?;
-        {
-            let view: Vec<&MuseState> = states.iter().map(|s| &**s).collect();
-            self.table(stream, model, &view)?;
+        let mut ids = [0i32; MAX_BATCHED_DECODES];
+        let mut at = [0i32; MAX_BATCHED_DECODES];
+        for (i, (&t, &p)) in tokens.iter().zip(positions).enumerate() {
+            ids[i] = t as i32;
+            at[i] = p as i32;
         }
+        Cuda::copy_from_host(stream, &ids[..m], &mut self.tokens, 0).map_err(err)?;
         self.host_seg.clear();
-        for (i, s) in states.iter().enumerate() {
-            self.host_seg.extend([i as i32, s.position as i32]);
+        for (i, &p) in at[..m].iter().enumerate() {
+            self.host_seg.extend([i as i32, p]);
         }
         Cuda::copy_from_host(stream, &self.host_seg, &mut self.seg, 0).map_err(err)?;
-        let positions: Vec<i32> = states.iter().map(|s| s.position as i32).collect();
-        Cuda::copy_from_host(stream, &positions, &mut self.positions, 0).map_err(err)?;
+        Cuda::copy_from_host(stream, &at[..m], &mut self.positions, 0).map_err(err)?;
 
         let k = &model.kernels;
         let (hd, q, ffn) = (model.hidden, model.q_heads * HEAD_DIM, model.ffn);
@@ -1059,8 +1146,9 @@ impl MusePass {
                 hd,
             )
             .map_err(err)?;
-            // SAFETY: segment `i` of the table is `states[i]`'s caches, and
-            // each position is below its `max_seq`, checked above.
+            // SAFETY: segment `i` of the table is the caches row `i` reads,
+            // and `positions[i]` is below their `max_seq`, as the callers
+            // checked.
             unsafe {
                 k.qk(
                     stream,
@@ -1087,9 +1175,9 @@ impl MusePass {
                     p + 1
                 }
             };
-            let max_splits = states
+            let max_splits = positions
                 .iter()
-                .map(|s| decode_splits(visible(s.position)))
+                .map(|&p| decode_splits(visible(p)))
                 .max()
                 .unwrap_or(1);
             // SAFETY: as above; `positions` holds the positions `max_splits`
@@ -1168,11 +1256,11 @@ impl MusePass {
             .map_err(err)?;
             k.quantize(stream, &self.x32, &mut self.act, m, hd)
                 .map_err(err)?;
+            if let Some(tap) = tap.as_mut() {
+                tap(li, &self.h)?;
+            }
         }
-        for s in states.iter_mut() {
-            s.position += 1;
-        }
-        self.head(stream, model, m)
+        Ok(())
     }
 
     /// The likeliest token of each of the first `rows` rows of logits.

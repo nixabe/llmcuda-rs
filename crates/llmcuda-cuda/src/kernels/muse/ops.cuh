@@ -8,10 +8,13 @@
 // on how many rows a launch carries, so a row's bits are the same in a pass
 // of one and of many.
 
-#define MUSE_THREADS 256
+#define MUSE_THREADS 1024
 #define MUSE_WARPS (MUSE_THREADS / 32)
 // Values of a row one thread keeps in registers: rows up to 8,192 wide.
-#define MUSE_PER_THREAD 32
+// A decode step's row is one block, so the block is as wide as a block
+// goes: at 256 threads of 32 values `muse_post` took 12.6 us a row, at
+// 1,024 of eight 6.2. The row kernels are bounded to 64 registers by it.
+#define MUSE_PER_THREAD 8
 #define MUSE_NEG_INF __int_as_float(0xff800000)
 
 #define Q4K_BYTES 144
@@ -77,7 +80,7 @@ __device__ __forceinline__ float muse_q4k_element(const unsigned char* blk, int 
 
 // Gather a token's row of the Q4_K embedding table and normalize it with no
 // weight: `h = rms_norm(embed(token), eps)`. A block a row.
-extern "C" __global__ void muse_embed(const unsigned char* __restrict__ table, const int* __restrict__ tokens,
+extern "C" __global__ void __launch_bounds__(MUSE_THREADS) muse_embed(const unsigned char* __restrict__ table, const int* __restrict__ tokens,
                            float* __restrict__ h, int n, float eps) {
     __shared__ float scratch[MUSE_WARPS];
     const int row = blockIdx.x;
@@ -106,7 +109,7 @@ extern "C" __global__ void muse_embed(const unsigned char* __restrict__ table, c
 
 // `out = rms_norm(x, w, eps)` a row, as binary16 (`out16`) and/or fp32
 // (`out32`); either may be null.
-extern "C" __global__ void muse_norm(const float* __restrict__ x, const float* __restrict__ w,
+extern "C" __global__ void __launch_bounds__(MUSE_THREADS) muse_norm(const float* __restrict__ x, const float* __restrict__ w,
                           unsigned short* __restrict__ out16, float* __restrict__ out32,
                           int n, float eps) {
     __shared__ float scratch[MUSE_WARPS];
@@ -136,7 +139,7 @@ extern "C" __global__ void muse_norm(const float* __restrict__ x, const float* _
 //   h += rms_norm(o, w_post, eps_post)
 // then, with `w_next`, the next pre-norm of the new stream into `out16` /
 // `out32`: rms_norm(h, w_next, eps_next).
-extern "C" __global__ void muse_post(float* __restrict__ h, const float* __restrict__ o,
+extern "C" __global__ void __launch_bounds__(MUSE_THREADS) muse_post(float* __restrict__ h, const float* __restrict__ o,
                           const float* __restrict__ w_post, const float* __restrict__ w_next,
                           unsigned short* __restrict__ out16, float* __restrict__ out32,
                           int n, float eps_post, float eps_next) {
@@ -210,7 +213,7 @@ __device__ __forceinline__ void muse_rope_table(float* cs, float* sn, int pos, i
 // at `v_off` (kv_heads heads each). The queries go to `q16`
 // `[rows][q_heads][128]`; keys and values go to the row's segment's caches
 // at row `position & mask`, binary16. A block a row.
-extern "C" __global__ void muse_qk(const float* __restrict__ qkv, int stride, int q_off, int k_off, int v_off,
+extern "C" __global__ void __launch_bounds__(MUSE_THREADS) muse_qk(const float* __restrict__ qkv, int stride, int q_off, int k_off, int v_off,
                         const float* __restrict__ q_norm, const float* __restrict__ k_norm,
                         unsigned short* __restrict__ q16,
                         const unsigned long long* __restrict__ kv, int layer, int max_segments,
@@ -296,7 +299,7 @@ extern "C" __global__ void muse_cap(float* __restrict__ x, long long n, float sc
 }
 
 // The largest logit of each row and its lowest index: a block a row.
-extern "C" __global__ void muse_argmax(const float* __restrict__ x, int n, int* __restrict__ out) {
+extern "C" __global__ void __launch_bounds__(MUSE_THREADS) muse_argmax(const float* __restrict__ x, int n, int* __restrict__ out) {
     __shared__ float bv[MUSE_THREADS];
     __shared__ int bi[MUSE_THREADS];
     const float* row = x + (long long)blockIdx.x * n;

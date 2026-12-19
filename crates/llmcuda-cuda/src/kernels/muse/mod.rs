@@ -22,10 +22,10 @@ use std::sync::Arc;
 use super::inkling::{InklingError, cfg, need};
 
 /// Threads of a row kernel. Mirrors `MUSE_THREADS`.
-const ROW_THREADS: u32 = 256;
+const ROW_THREADS: u32 = 1024;
 /// Widest row a row kernel holds in registers. Mirrors `MUSE_THREADS *
 /// MUSE_PER_THREAD`.
-pub const MAX_ROW: usize = 256 * 32;
+pub const MAX_ROW: usize = 1024 * 8;
 /// The head dimension every attention kernel here is built for.
 pub const HEAD_DIM: usize = 128;
 /// Query heads a KV head serves in the decode attention: one MMA tile.

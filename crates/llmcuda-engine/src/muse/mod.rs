@@ -40,8 +40,8 @@ use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::hgemm::{HalfWeight, HgemmKernels};
 use llmcuda_cuda::kernels::muse::{
-    AttnShape, GEMV_MAX_ROWS, Gate, HEAD_DIM, MuseKernels, QkShape, QkvLayout, decode_splits,
-    decode_workspace,
+    Act22, AttnShape, GEMV_MAX_ROWS, Gate, HEAD_DIM, MuseKernels, QkShape, QkvLayout,
+    decode_splits, decode_workspace,
 };
 use llmcuda_gguf::{GgmlType, GgufFile};
 use llmcuda_model::{ModelConfig, MuseConfig};
@@ -558,6 +558,8 @@ pub struct MusePass {
     gu: CudaSlice<f32>,
     act16: CudaSlice<u16>,
     act32: CudaSlice<f32>,
+    /// The decode GEMV's activations, quantized.
+    act: Act22,
     hg_ws: CudaSlice<f32>,
     attn_ws: CudaSlice<f32>,
     attn_splits: usize,
@@ -616,6 +618,7 @@ impl MusePass {
             gu: a(wide * 2 * ffn)?,
             act16: a16(width * ffn)?,
             act32: a(b * ffn)?,
+            act: Act22::new(stream, b * hd.max(q).max(ffn)).map_err(err)?,
             hg_ws: a(hg_ws)?,
             attn_ws: a(decode_workspace(b, model.kv_heads, splits))?,
             attn_splits: splits,
@@ -903,6 +906,7 @@ impl MusePass {
             stream,
             &model.output,
             &self.x32,
+            &mut self.act,
             &mut self.logits,
             rows,
             model.vocab,
@@ -985,6 +989,7 @@ impl MusePass {
                 stream,
                 &layer.qkvg,
                 &self.x32,
+                &mut self.act,
                 &mut self.qkv,
                 m,
                 model.qkvg_rows(),
@@ -1048,8 +1053,17 @@ impl MusePass {
                 )
             }
             .map_err(err)?;
-            k.gemv(stream, &layer.o, &self.a32, &mut self.o, m, hd, q)
-                .map_err(err)?;
+            k.gemv(
+                stream,
+                &layer.o,
+                &self.a32,
+                &mut self.act,
+                &mut self.o,
+                m,
+                hd,
+                q,
+            )
+            .map_err(err)?;
             k.post(
                 stream,
                 &mut self.h,
@@ -1067,6 +1081,7 @@ impl MusePass {
                 stream,
                 &layer.gate_up,
                 &self.x32,
+                &mut self.act,
                 &mut self.gu,
                 m,
                 2 * ffn,
@@ -1075,8 +1090,17 @@ impl MusePass {
             .map_err(err)?;
             k.swiglu(stream, &self.gu, None, Some(&mut self.act32), m, ffn)
                 .map_err(err)?;
-            k.gemv(stream, &layer.down, &self.act32, &mut self.o, m, hd, ffn)
-                .map_err(err)?;
+            k.gemv(
+                stream,
+                &layer.down,
+                &self.act32,
+                &mut self.act,
+                &mut self.o,
+                m,
+                hd,
+                ffn,
+            )
+            .map_err(err)?;
             let next = if li < last_layer {
                 &model.layers[li + 1].attn_norm
             } else {

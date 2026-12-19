@@ -32,6 +32,40 @@ pub const HEAD_DIM: usize = 128;
 pub const DECODE_GROUP: usize = 16;
 /// Most rows one decode GEMV launch contracts.
 pub const GEMV_MAX_ROWS: usize = 8;
+/// Output rows a warp of the GEMV takes, by rows of activations: what
+/// `gemv.cuh` instantiates.
+const GEMV_TILES: [usize; GEMV_MAX_ROWS] = [4, 8, 8, 8, 8, 8, 8, 8];
+/// Every count of output rows the GEMV takes is a multiple of this.
+pub const GEMV_ROWS: usize = 8;
+/// Warps a block of the GEMV. Mirrors `MUSE_IWARPS`.
+const GEMV_WARPS: usize = 4;
+
+/// Activations as [`MuseKernels::gemv`] reads them: 22-bit integers in
+/// three byte planes, and each block of 32's scale and scaled sum.
+pub struct Act22 {
+    hi: CudaSlice<u8>,
+    mid: CudaSlice<u8>,
+    lo: CudaSlice<u8>,
+    d: CudaSlice<f32>,
+    sum: CudaSlice<f32>,
+    elements: usize,
+}
+
+impl Act22 {
+    /// Room for `elements` activations, a multiple of 32.
+    pub fn new(stream: &Arc<CudaStream>, elements: usize) -> Result<Self, InklingError> {
+        let blocks = elements.div_ceil(32);
+        let n = blocks * 32;
+        Ok(Self {
+            hi: Cuda::alloc_zeros::<u8>(stream, n.max(1))?,
+            mid: Cuda::alloc_zeros::<u8>(stream, n.max(1))?,
+            lo: Cuda::alloc_zeros::<u8>(stream, n.max(1))?,
+            d: Cuda::alloc_zeros::<f32>(stream, blocks.max(1))?,
+            sum: Cuda::alloc_zeros::<f32>(stream, blocks.max(1))?,
+            elements: n,
+        })
+    }
+}
 /// Query rows a prefill attention block covers. Mirrors `MP_QT`.
 const PREFILL_ROWS: usize = 16;
 /// Query heads a prefill attention block covers. Mirrors `MP_HPB`.
@@ -44,7 +78,12 @@ pub const DECODE_MAX_SPLITS: usize = 1024;
 /// `MD_SPLIT_FLOATS`.
 const DECODE_SPLIT_FLOATS: usize = 16 * (HEAD_DIM + 2);
 
-const SRC: &str = concat!("\n", include_str!("ops.cuh"), include_str!("attn.cuh"));
+const SRC: &str = concat!(
+    "\n",
+    include_str!("ops.cuh"),
+    include_str!("attn.cuh"),
+    include_str!("gemv.cuh")
+);
 
 /// Keys one split of the decode attention takes at `visible` keys: a
 /// function of the row's own depth only. Mirrors `muse_decode_chunk`.
@@ -145,7 +184,8 @@ pub struct MuseKernels {
     swiglu: CudaFunction,
     cap: CudaFunction,
     argmax: CudaFunction,
-    gemv: [CudaFunction; GEMV_MAX_ROWS],
+    quant22: CudaFunction,
+    gemv: [(CudaFunction, usize); GEMV_MAX_ROWS],
     attn_prefill: CudaFunction,
     attn_decode: CudaFunction,
     attn_combine: CudaFunction,
@@ -191,16 +231,23 @@ impl MuseKernels {
             swiglu: k("muse_swiglu")?,
             cap: k("muse_cap")?,
             argmax: k("muse_argmax")?,
-            gemv: [
-                k("muse_gemv_q4k_r1")?,
-                k("muse_gemv_q4k_r2")?,
-                k("muse_gemv_q4k_r3")?,
-                k("muse_gemv_q4k_r4")?,
-                k("muse_gemv_q4k_r5")?,
-                k("muse_gemv_q4k_r6")?,
-                k("muse_gemv_q4k_r7")?,
-                k("muse_gemv_q4k_r8")?,
-            ],
+            quant22: k("muse_quant22")?,
+            gemv: {
+                let tile = |r: usize| -> Result<(CudaFunction, usize), InklingError> {
+                    let rpw = GEMV_TILES[r - 1];
+                    Ok((k(&format!("muse_gemv_q4k_r{r}_w{rpw}"))?, rpw))
+                };
+                [
+                    tile(1)?,
+                    tile(2)?,
+                    tile(3)?,
+                    tile(4)?,
+                    tile(5)?,
+                    tile(6)?,
+                    tile(7)?,
+                    tile(8)?,
+                ]
+            },
             attn_prefill: k("muse_attn_prefill")?,
             attn_decode: k("muse_attn_decode")?,
             attn_combine: k("muse_attn_combine")?,
@@ -488,38 +535,69 @@ impl MuseKernels {
         Ok(())
     }
 
-    /// `y[r][n] = sum_k x[r][k] * w[n][k]` for at most [`GEMV_MAX_ROWS`]
-    /// rows of fp32 activations against a Q4_K matrix `[n_rows][k]` in the
-    /// file's layout. A row's result does not depend on `rows`.
+    /// `y[r][n] = sum_k x[r][k] w[n][k]` for `rows` (at most eight) rows of
+    /// fp32 activations and a Q4_K matrix `w` `[n_rows][k]`, the file's
+    /// layout: `x` is quantized into `act` (22-bit integers a block of 32,
+    /// `gemv.cuh`), then contracted on integer dot products. A row's
+    /// result does not depend on the rows beside it. `n_rows` is a multiple
+    /// of [`GEMV_ROWS`].
     #[allow(clippy::too_many_arguments)]
     pub fn gemv(
         &self,
         stream: &Arc<CudaStream>,
         w: &CudaSlice<u8>,
         x: &CudaSlice<f32>,
+        act: &mut Act22,
         y: &mut CudaSlice<f32>,
         rows: usize,
         n_rows: usize,
         k: usize,
     ) -> Result<(), InklingError> {
-        if rows > GEMV_MAX_ROWS || !k.is_multiple_of(256) {
+        if rows > GEMV_MAX_ROWS || !k.is_multiple_of(256) || !n_rows.is_multiple_of(GEMV_ROWS) {
             return Err(InklingError::Shape(
-                "at most eight rows against whole Q4_K blocks",
+                "at most eight rows against whole Q4_K blocks, a multiple of eight of them",
             ));
         }
         need("gemv w", w.len(), n_rows * (k / 256) * 144)?;
         need("gemv x", x.len(), rows * k)?;
         need("gemv y", y.len(), rows * n_rows)?;
+        need("gemv act", act.elements, rows * k)?;
         if rows == 0 || n_rows == 0 {
             return Ok(());
         }
         let (n_i, k_i) = (n_rows as i32, k as i32);
-        let mut l = Cuda::launch(stream, &self.gemv[rows - 1]);
-        l.arg(w).arg(x).arg(&mut *y).arg(&n_i).arg(&k_i);
-        // SAFETY: a warp an output row below `n_rows`; it reads that row of
-        // `w` and every activation row, and writes its column of `y`, all
-        // inside the lengths checked above.
-        unsafe { l.launch(cfg((n_rows.div_ceil(8), 1, 1), 256, 0)) }?;
+        let mut l = Cuda::launch(stream, &self.quant22);
+        l.arg(x)
+            .arg(&mut act.hi)
+            .arg(&mut act.mid)
+            .arg(&mut act.lo)
+            .arg(&mut act.d)
+            .arg(&mut act.sum)
+            .arg(&k_i);
+        // SAFETY: a warp a block of 32 of a row below `rows`, inside the
+        // lengths checked above.
+        unsafe { l.launch(cfg(((k / 32).div_ceil(8), rows, 1), 256, 0)) }?;
+        let (f, rpw) = &self.gemv[rows - 1];
+        let mut l = Cuda::launch(stream, f);
+        l.arg(w)
+            .arg(&act.hi)
+            .arg(&act.mid)
+            .arg(&act.lo)
+            .arg(&act.d)
+            .arg(&act.sum)
+            .arg(&mut *y)
+            .arg(&n_i)
+            .arg(&k_i);
+        // SAFETY: a warp `rpw` output rows below `n_rows`, a multiple of it;
+        // it reads those rows of `w` and every activation row, and writes
+        // their columns of `y`, inside the lengths checked above.
+        unsafe {
+            l.launch(cfg(
+                (n_rows.div_ceil(rpw * GEMV_WARPS), 1, 1),
+                32 * GEMV_WARPS as u32,
+                0,
+            ))
+        }?;
         Ok(())
     }
 

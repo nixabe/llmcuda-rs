@@ -401,6 +401,20 @@ impl MuseState {
     pub fn reset(&mut self) {
         self.position = 0;
     }
+
+    /// Claim the first `position` tokens are cached without computing
+    /// them: the caches hold whatever they held. What a step costs at a
+    /// depth does not depend on the keys' values, so a benchmark can
+    /// measure a step half a million positions deep without prefilling to
+    /// it. Never for serving. `false`, and nothing changed, past
+    /// [`Self::max_seq`].
+    pub fn assume_position(&mut self, position: usize) -> bool {
+        if position > self.max_seq {
+            return false;
+        }
+        self.position = position;
+        true
+    }
 }
 
 /// What resuming a sequence at a position needs: each sliding layer's last

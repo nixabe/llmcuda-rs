@@ -265,7 +265,9 @@ impl MuseKernels {
             gemv: {
                 let tile = |r: usize| -> Result<(CudaFunction, usize), InklingError> {
                     let rpw = GEMV_TILES[r - 1];
-                    Ok((k(&format!("muse_gemv_q4k_r{r}_w{rpw}"))?, rpw))
+                    // One row stages its activations (`gemv.cuh`).
+                    let tag = if r == 1 { "_staged" } else { "" };
+                    Ok((k(&format!("muse_gemv_q4k_r{r}_w{rpw}{tag}"))?, rpw))
                 };
                 [
                     tile(1)?,
@@ -604,7 +606,7 @@ impl MuseKernels {
     /// [`Self::quantize`]'s), and a Q4_K matrix `w` `[n_rows][k]`, the
     /// file's layout, contracted on integer dot products (`gemv.cuh`). A
     /// row's result does not depend on the rows beside it. `n_rows` is a
-    /// multiple of [`GEMV_ROWS`].
+    /// multiple of [`GEMV_ROWS`], and `k` of 512 (a trip's two superblocks).
     #[allow(clippy::too_many_arguments)]
     pub fn gemv(
         &self,
@@ -616,9 +618,9 @@ impl MuseKernels {
         n_rows: usize,
         k: usize,
     ) -> Result<(), InklingError> {
-        if rows > GEMV_MAX_ROWS || !k.is_multiple_of(256) || !n_rows.is_multiple_of(GEMV_ROWS) {
+        if rows > GEMV_MAX_ROWS || !k.is_multiple_of(512) || !n_rows.is_multiple_of(GEMV_ROWS) {
             return Err(InklingError::Shape(
-                "at most eight rows against whole Q4_K blocks, a multiple of eight of them",
+                "at most eight rows against pairs of Q4_K blocks, a multiple of eight of them",
             ));
         }
         need("gemv w", w.len(), n_rows * (k / 256) * 144)?;

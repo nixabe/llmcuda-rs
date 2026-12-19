@@ -751,7 +751,9 @@ mod tests {
             .unwrap();
         let template = ChatTemplate::compile(source).unwrap();
         let rendered = template.render(&conversation(), true).unwrap();
-        assert!(rendered.starts_with("<|start|>system<|message|>"));
+        // Its own BOS, which the template writes and llama.cpp strips to
+        // add again when it tokenizes (`common/chat.cpp`): one either way.
+        assert!(rendered.starts_with("<|begin_of_text|><|start|>system<|message|>"));
         assert!(rendered.contains(concat!(
             "<|start|>assistant to=self<|message|>thinking<|eom|>",
             "<|start|>assistant to=read<|message|><atem:function_calls>\n",

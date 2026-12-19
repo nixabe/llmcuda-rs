@@ -98,9 +98,9 @@ pub const fn decode_splits(visible: usize) -> usize {
 }
 
 /// Floats of decode attention workspace for `rows` rows of at most
-/// `max_splits` splits.
+/// `max_splits` splits: a part of four splits, merged on the way out.
 pub const fn decode_workspace(rows: usize, kv_heads: usize, max_splits: usize) -> usize {
-    rows * kv_heads * max_splits * DECODE_SPLIT_FLOATS
+    rows * kv_heads * max_splits.div_ceil(DECODE_WARPS) * DECODE_SPLIT_FLOATS
 }
 
 /// Where the fused attention projection's output keeps each part: a row of

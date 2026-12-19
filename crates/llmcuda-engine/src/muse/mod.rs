@@ -31,6 +31,7 @@
 //! decode attention's split workspace there too when the sequence is
 //! deeper than any before it ([`MusePass::reserve`]).
 
+mod library;
 pub mod serve;
 
 use std::sync::Arc;
@@ -559,6 +560,8 @@ pub struct MusePass {
     /// The decode GEMV's activations, quantized.
     act: Act22,
     hg_ws: CudaSlice<f32>,
+    /// The projections of a piece of [`library::MIN_ROWS`] rows or more.
+    lib: Option<library::LibraryGemm>,
     attn_ws: CudaSlice<f32>,
     attn_splits: usize,
     logits: CudaSlice<f32>,
@@ -570,6 +573,44 @@ pub struct MusePass {
     host_table: Vec<u64>,
     host_seg: Vec<i32>,
     host_ids: Vec<i32>,
+}
+
+/// `out[t][..rows] = x[t] w^T` for a prefill piece of `n` rows, `w` a Q4_K
+/// `[rows][k]` stacked as `parts` matrices: through the library when the
+/// pass has it and the piece is wide enough (`library`), else `hgemm`.
+#[allow(clippy::too_many_arguments)]
+fn project(
+    stream: &Arc<CudaStream>,
+    hg: &HgemmKernels,
+    kernels: &MuseKernels,
+    lib: &mut Option<library::LibraryGemm>,
+    hg_ws: &mut CudaSlice<f32>,
+    (w, parts): (&CudaSlice<u8>, usize),
+    x: &CudaSlice<u16>,
+    out: &mut CudaSlice<f32>,
+    n: usize,
+    rows: usize,
+    k: usize,
+) -> Res<()> {
+    match lib {
+        Some(lib) if n >= library::MIN_ROWS => {
+            lib.project(stream, kernels, w, parts, x, out, n, rows, k)
+        }
+        _ => hg
+            .gemm(
+                stream,
+                HalfWeight::Q4K { bytes: w },
+                x,
+                out,
+                Some(hg_ws),
+                n,
+                rows,
+                k,
+                rows,
+                false,
+            )
+            .map_err(err),
+    }
 }
 
 impl MusePass {
@@ -616,6 +657,16 @@ impl MusePass {
             act16: a16(width * ffn)?,
             act: Act22::new(stream, b * hd.max(q).max(ffn)).map_err(err)?,
             hg_ws: a(hg_ws)?,
+            lib: library::LibraryGemm::new(
+                stream,
+                width,
+                &[
+                    (model.qkvg_rows(), hd, 1),
+                    (hd, q, 1),
+                    (2 * ffn, hd, 2),
+                    (hd, ffn, 1),
+                ],
+            )?,
             attn_ws: a(decode_workspace(b, model.kv_heads, splits))?,
             attn_splits: splits,
             logits: a(b * model.vocab)?,
@@ -634,6 +685,14 @@ impl MusePass {
     /// Rows of the widest prefill piece.
     pub fn width(&self) -> usize {
         self.width
+    }
+
+    /// The same pass with every projection through `hgemm`, at every width,
+    /// and the library's scratch given back: what the library route is
+    /// held to.
+    pub fn without_library(mut self) -> Self {
+        self.lib = None;
+        self
     }
 
     /// Make room for decode attention over sequences of up to `max_seq`:
@@ -739,19 +798,19 @@ impl MusePass {
         let last_layer = model.layers.len() - 1;
         for (li, layer) in model.layers.iter().enumerate() {
             let hg = &model.hgemm;
-            hg.gemm(
+            project(
                 stream,
-                HalfWeight::Q4K { bytes: &layer.qkvg },
+                hg,
+                k,
+                &mut self.lib,
+                &mut self.hg_ws,
+                (&layer.qkvg, 1),
                 &self.x16,
                 &mut self.qkv,
-                Some(&mut self.hg_ws),
                 n,
                 model.qkvg_rows(),
                 hd,
-                model.qkvg_rows(),
-                false,
-            )
-            .map_err(err)?;
+            )?;
             // SAFETY: the table's segment 0 is `state`'s caches, made for
             // `max_seq` positions (linear) or the ring, and every position
             // here is below `max_seq`, checked above.
@@ -796,19 +855,19 @@ impl MusePass {
                 )
             }
             .map_err(err)?;
-            hg.gemm(
+            project(
                 stream,
-                HalfWeight::Q4K { bytes: &layer.o },
+                hg,
+                k,
+                &mut self.lib,
+                &mut self.hg_ws,
+                (&layer.o, 1),
                 &self.a16,
                 &mut self.o,
-                Some(&mut self.hg_ws),
                 n,
                 hd,
                 q,
-                hd,
-                false,
-            )
-            .map_err(err)?;
+            )?;
             k.post(
                 stream,
                 &mut self.h,
@@ -822,36 +881,34 @@ impl MusePass {
                 hd,
             )
             .map_err(err)?;
-            hg.gemm(
+            project(
                 stream,
-                HalfWeight::Q4K {
-                    bytes: &layer.gate_up,
-                },
+                hg,
+                k,
+                &mut self.lib,
+                &mut self.hg_ws,
+                (&layer.gate_up, 2),
                 &self.x16,
                 &mut self.gu,
-                Some(&mut self.hg_ws),
                 n,
                 2 * ffn,
                 hd,
-                2 * ffn,
-                false,
-            )
-            .map_err(err)?;
+            )?;
             k.swiglu(stream, &self.gu, Some(&mut self.act16), None, None, n, ffn)
                 .map_err(err)?;
-            hg.gemm(
+            project(
                 stream,
-                HalfWeight::Q4K { bytes: &layer.down },
+                hg,
+                k,
+                &mut self.lib,
+                &mut self.hg_ws,
+                (&layer.down, 1),
                 &self.act16,
                 &mut self.o,
-                Some(&mut self.hg_ws),
                 n,
                 hd,
                 ffn,
-                hd,
-                false,
-            )
-            .map_err(err)?;
+            )?;
             if li < last_layer {
                 k.post(
                     stream,

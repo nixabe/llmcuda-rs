@@ -16,7 +16,7 @@
 mod golden;
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use cudarc::driver::{CudaContext, CudaStream};
 use llmcuda_backend::Backend;
@@ -41,15 +41,26 @@ const L_OUT_COSINE: f32 = 0.9995;
 /// Floor on the last position's logits. Measured: 0.999988, max-abs 0.22
 /// on logits capped at 20. The argmax is asserted equal.
 const LOGIT_COSINE: f32 = 0.9999;
+/// Floor on a layer, and the logits, through the library against through
+/// `hgemm`: the same operands summed in another order.
+const LIBRARY_COSINE: f32 = 0.99999;
+
+/// Held by each test while its model is resident: the weights are 14.6
+/// GiB and the card 47.3, so four tests at once fail out of memory instead
+/// of running slower.
+static RESIDENT_MODEL: Mutex<()> = Mutex::new(());
 
 struct Setup {
     ctx: Arc<CudaContext>,
     stream: Arc<CudaStream>,
     model: MuseModel,
     golden: golden::Golden,
+    // Last, so it is released after the model is freed.
+    _resident: MutexGuard<'static, ()>,
 }
 
 fn setup() -> Option<Setup> {
+    let resident = RESIDENT_MODEL.lock().unwrap_or_else(|e| e.into_inner());
     if !driver_available() {
         println!("SKIPPED: no CUDA driver present");
         return None;
@@ -76,6 +87,7 @@ fn setup() -> Option<Setup> {
         stream,
         model,
         golden,
+        _resident: resident,
     })
 }
 
@@ -197,6 +209,70 @@ fn pieces_and_decode_steps_agree_with_one_pass() {
     );
     assert!(c.cosine_similarity >= 0.999);
     assert_eq!(argmax(&got), argmax(&want));
+}
+
+/// A piece wide enough for the library GEMM (`muse::library`) against the
+/// same piece with every projection through `hgemm`: the two contract the
+/// same binary16 weights in fp32 and differ only in summation order, so
+/// they agree at every layer to that order's rounding.
+///
+/// The prompt is ordinary tokens that do not repeat. The capture's 19
+/// tokens cycled to the same length make a prompt that amplifies any
+/// rounding: there `hgemm` alone, cutting the piece in two, parts from
+/// itself to cosine 0.9993 by layer 38, and the library no further.
+#[test]
+fn a_wide_piece_through_the_library_follows_hgemm() {
+    let Some(s) = setup() else { return };
+    // Past the library's narrowest piece, not a multiple of its padding.
+    let tokens: Vec<u32> = (0..700u32).map(|i| 1000 + (i * 7919) % 90_000).collect();
+    let n = tokens.len();
+    let hidden = s.model.config().hidden_size as usize;
+    let watched = [0usize, 12, 25, 38, 51];
+    let run = |pass: &mut MusePass| {
+        let mut state = MuseState::new(&s.stream, &s.model, 4096).unwrap();
+        let mut seen: Vec<Vec<f32>> = Vec::new();
+        let stream = s.stream.clone();
+        let mut tap = |layer: usize, h: &cudarc::driver::CudaSlice<f32>| {
+            if watched.contains(&layer) {
+                let mut got = vec![0.0f32; n * hidden];
+                Cuda::copy_to_host(&stream, h, 0, &mut got).unwrap();
+                seen.push(got);
+            }
+            Ok(())
+        };
+        pass.prefill(
+            &s.stream,
+            &s.model,
+            &mut state,
+            &tokens,
+            true,
+            Some(&mut tap),
+        )
+        .unwrap();
+        (seen, logits(&s, pass, 1))
+    };
+    let mut library = MusePass::new(&s.stream, &s.model, 2048, 4096).unwrap();
+    let (lib_layers, lib_logits) = run(&mut library);
+    drop(library);
+    let mut plain = MusePass::new(&s.stream, &s.model, 2048, 4096)
+        .unwrap()
+        .without_library();
+    let (hg_layers, hg_logits) = run(&mut plain);
+    for ((layer, got), want) in watched.iter().zip(&lib_layers).zip(&hg_layers) {
+        let c = compare(got, want);
+        println!(
+            "l_out-{layer}: cos {:.8} max_abs {:.3e}",
+            c.cosine_similarity, c.max_abs_error
+        );
+        assert!(c.cosine_similarity >= LIBRARY_COSINE, "layer {layer}");
+    }
+    let c = compare(&lib_logits, &hg_logits);
+    println!(
+        "logits: cos {:.8} max_abs {:.3e}",
+        c.cosine_similarity, c.max_abs_error
+    );
+    assert!(c.cosine_similarity >= LIBRARY_COSINE);
+    assert_eq!(argmax(&lib_logits), argmax(&hg_logits));
 }
 
 #[test]

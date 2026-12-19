@@ -1,28 +1,55 @@
-//! `muse-glimmer`'s verify pass, which a drafted step is checked by.
+//! `muse-glimmer` with its DFlash2 drafter: the verify pass a drafted step
+//! is checked by, and serving with the drafter against serving without.
 //!
-//! **The verify pass is the decode step.** Rows `[token, drafts..]` of one
-//! sequence through [`MusePass::verify`] give, row for row, the bits
-//! decode steps at those positions give — logits and the keys left for the
-//! next step — and a step after a window whose last rows were not kept is
-//! the step that follows the kept ones.
+//! - **The verify pass is the decode step.** Rows `[token, drafts..]` of
+//!   one sequence through [`MusePass::verify`] give, row for row, the bits
+//!   decode steps at those positions give — logits and the keys left for
+//!   the next step — and a step after a window whose last rows were not
+//!   kept is the step that follows the kept ones.
+//! - **A drafter changes no token.** One engine serves a prompt with the
+//!   drafter and one without; the tokens are the same, and the drafted
+//!   engine emits them in fewer steps: the drafter's reading of the trunk
+//!   (its taps, the block's mask, its rotation, its selector) is right
+//!   enough to be accepted. Again over a long sequence in narrow passes,
+//!   whose drafter context starts where the prompt's last window does,
+//!   slides along its buffers as the sequence grows, and stops at a
+//!   retention boundary.
 //!
 //! Every test loads the model, so they take turns (`RESIDENT_MODEL`).
-//! Needs a device and the model; SKIPS without them.
+//! Needs a device and the model, the second the drafter
+//! (`LLMCUDA_MUSE_DFLASH2`) and the capture (`muse_forward.rs` says how to
+//! make it); SKIPS without them.
 #![cfg(feature = "cuda")]
+
+#[path = "golden.rs"]
+mod golden;
 
 use std::path::PathBuf;
 use std::sync::Mutex;
 
 use llmcuda_backend::Backend;
+use llmcuda_cache::CacheConfig;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::device::driver_available;
 use llmcuda_engine::muse::{MuseModel, MusePass, MuseState};
+use llmcuda_engine::{
+    Engine, RouterConfig, SamplingParams, ServingConfig, SnapshotArenaSize, Speculation,
+};
 use llmcuda_gguf::GgufFile;
+use llmcuda_model::ModelConfig;
+use llmcuda_sched::SchedulerConfig;
+use llmcuda_sched::config::DEFAULT_WATERMARK_FRACTION;
+use llmcuda_sched::request::{NewRequest, RequestId};
 
 const DEFAULT_MODEL: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../models/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf"
 );
+const DEFAULT_DRAFTER: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../models/Muse-Glimmer-1.5-30B-GGUF/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf"
+);
+const DEFAULT_GOLDEN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.golden/muse-golden.bin");
 
 /// Held by each test while its model is resident.
 static RESIDENT_MODEL: Mutex<()> = Mutex::new(());
@@ -128,5 +155,165 @@ fn a_verify_pass_is_the_decode_step_bit_for_bit() {
     println!(
         "verify passes of 1, 2, 5 and 8 rows and a taken-back window: every row the decode \
          step's bits"
+    );
+}
+
+/// The capture's prompt, the model, and the drafter; None, having said
+/// why, without them.
+fn served() -> Option<(PathBuf, ModelConfig, PathBuf, Vec<i32>)> {
+    if !driver_available() {
+        println!("SKIPPED: no CUDA driver present");
+        return None;
+    }
+    let model_path = path("LLMCUDA_MUSE_MODEL", DEFAULT_MODEL, "Muse model")?;
+    let drafter = path("LLMCUDA_MUSE_DFLASH2", DEFAULT_DRAFTER, "Muse drafter")?;
+    let gpath = path("LLMCUDA_MUSE_GOLDEN", DEFAULT_GOLDEN, "Muse capture")?;
+    let golden = golden::Golden::load(gpath).expect("the capture loads");
+    let file = GgufFile::open(&model_path).expect("the model parses");
+    let model = ModelConfig::from_gguf(&file).expect("the configuration reads");
+    Some((model_path, model, drafter, golden.tokens().to_vec()))
+}
+
+fn engine(path: &std::path::Path, model: &ModelConfig, serving: ServingConfig) -> Engine {
+    let cache = CacheConfig::with_defaults(model.clone()).expect("cache configuration");
+    let block = cache.attention_block_size();
+    let sched = SchedulerConfig::new(4096, block, 1, DEFAULT_WATERMARK_FRACTION, 7)
+        .expect("scheduler configuration")
+        .with_prefill_slice(cache.gdn_retention_interval());
+    let engine = Engine::new(
+        &[0],
+        cache,
+        sched,
+        16_384 / block,
+        1,
+        RouterConfig::balanced(),
+    );
+    engine
+        .bind_devices(path, model.clone(), serving)
+        .unwrap_or_else(|(worker, failure)| panic!("{worker} failed to bind: {failure}"));
+    engine
+}
+
+/// Serve `prompt` alone: its tokens, and the steps it took.
+fn serve(engine: &mut Engine, prompt: &[i32], output: u32) -> (Vec<i32>, usize) {
+    engine
+        .place_tokens(
+            NewRequest {
+                id: RequestId(1),
+                prompt_tokens: prompt.len() as u32,
+                max_output_tokens: output,
+            },
+            prompt.to_vec(),
+            Vec::new(),
+            SamplingParams::GREEDY,
+            None,
+        )
+        .unwrap_or_else(|failure| panic!("the request was not placed: {failure}"));
+    let (mut tokens, mut steps, mut done) = (Vec::new(), 0usize, false);
+    while !done {
+        steps += 1;
+        assert!(steps < 500, "the request did not complete");
+        for (_, step) in engine.step_devices().expect("the step runs") {
+            tokens.extend(step.generated.iter().map(|&(_, t)| t));
+            done |= !step.completed.is_empty();
+        }
+    }
+    (tokens, steps)
+}
+
+#[test]
+fn a_drafter_changes_no_token_and_saves_steps() {
+    let _resident = RESIDENT_MODEL.lock().unwrap_or_else(|e| e.into_inner());
+    // "The capital of France is Paris. ... The capital of Japan is": a list
+    // the trunk goes on with, which a drafter can follow.
+    let Some((model_path, model, drafter, capture)) = served() else {
+        return;
+    };
+    const OUTPUT: u32 = 64;
+
+    let plain = {
+        let mut engine = engine(
+            &model_path,
+            &model,
+            ServingConfig {
+                snapshot_slots: SnapshotArenaSize::NONE,
+                ..ServingConfig::new(2048)
+            },
+        );
+        serve(&mut engine, &capture, OUTPUT)
+    };
+    let drafted = {
+        let mut engine = engine(
+            &model_path,
+            &model,
+            ServingConfig {
+                snapshot_slots: SnapshotArenaSize::NONE,
+                speculation: Speculation::DFlash,
+                dflash_gguf: Some(drafter),
+                ..ServingConfig::new(2048)
+            },
+        );
+        serve(&mut engine, &capture, OUTPUT)
+    };
+    println!(
+        "{} tokens: {} steps plain, {} drafted\n{:?}",
+        plain.0.len(),
+        plain.1,
+        drafted.1,
+        plain.0
+    );
+    assert_eq!(drafted.0, plain.0, "the drafter changed the tokens");
+    assert!(
+        drafted.1 * 4 < plain.1 * 3,
+        "the drafter saved fewer than a quarter of the steps ({} against {})",
+        drafted.1,
+        plain.1
+    );
+}
+
+/// Over a long sequence in passes of 64 rows: a prompt of 4,000 tokens,
+/// of which only the last window's (from 1,952) is tapped; 256 tokens
+/// after it, which cross the retention boundary at 4,096 — no verify pass
+/// spans one — and outgrow the drafter's buffers (2,048 positions and two
+/// passes' rows, 2,208), which slide.
+#[test]
+fn a_drafter_keeps_its_window_through_a_long_sequence() {
+    let _resident = RESIDENT_MODEL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((model_path, model, drafter, capture)) = served() else {
+        return;
+    };
+    const OUTPUT: u32 = 256;
+    let long: Vec<i32> = capture.iter().copied().cycle().take(4000).collect();
+    let serving = |speculation, dflash_gguf| ServingConfig {
+        snapshot_slots: SnapshotArenaSize::dense(6),
+        speculation,
+        dflash_gguf,
+        ..ServingConfig::new(64)
+    };
+    let plain = {
+        let mut engine = engine(&model_path, &model, serving(Speculation::None, None));
+        serve(&mut engine, &long, OUTPUT)
+    };
+    let drafted = {
+        let mut engine = engine(
+            &model_path,
+            &model,
+            serving(Speculation::DFlash, Some(drafter)),
+        );
+        serve(&mut engine, &long, OUTPUT)
+    };
+    println!(
+        "{} tokens after 4,000: {} steps plain, {} drafted",
+        plain.0.len(),
+        plain.1,
+        drafted.1
+    );
+    assert_eq!(plain.0.len(), OUTPUT as usize, "the sequence stopped early");
+    assert_eq!(drafted.0, plain.0, "the drafter changed the tokens");
+    assert!(
+        drafted.1 * 4 < plain.1 * 3,
+        "the drafter saved fewer than a quarter of the steps ({} against {})",
+        drafted.1,
+        plain.1
     );
 }

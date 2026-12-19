@@ -732,8 +732,8 @@ fn main() -> std::process::ExitCode {
         // than at the first request.
         let refusal = if args.no_jinja {
             Some("its chat format is its own template; --no-jinja is unsupported")
-        } else if !matches!(args.spec_type, SpecType::None) {
-            Some("it has no drafter; use --spec-type none")
+        } else if !matches!(args.spec_type, SpecType::None | SpecType::SpecDflash) {
+            Some("it drafts only with a DFlash2 drafter; use --spec-type spec-dflash or none")
         } else if args.mmproj.is_some() {
             Some("it is served as a text model; --mmproj is unsupported")
         } else {
@@ -1377,6 +1377,45 @@ fn main() -> std::process::ExitCode {
                 );
             }
         }
+    }
+    // muse-glimmer's DFlash2 drafter: its weights but the selector's two
+    // tables, which are read from the file's mapping, a window of keys and
+    // values a layer for each sequence, and a prefill piece's tapped rows.
+    if let (true, Speculation::DFlash, Some(path)) = (is_muse, speculation, &args.spec_dflash) {
+        let shape = llmcuda_gguf::GgufFile::open(path)
+            .map_err(|e| e.to_string())
+            .and_then(|f| {
+                let shape = llmcuda_model::Dflash2Config::from_gguf(&f, &model)
+                    .map_err(|e| e.to_string())?;
+                let weights: u64 = f
+                    .tensors()
+                    .iter()
+                    .filter(|t| !t.name.starts_with("selector_predecessor"))
+                    .filter(|t| !t.name.starts_with("selector_successor"))
+                    .map(|t| t.n_bytes)
+                    .sum();
+                Ok((shape, weights))
+            });
+        let (shape, weights) = match shape {
+            Ok(found) => found,
+            Err(why) => {
+                error!("speculation      FAIL — {}: {why}", path.display());
+                return std::process::ExitCode::FAILURE;
+            }
+        };
+        let rows = args
+            .prefill_chunk
+            .min(llmcuda_model::MuseConfig::SERVING_PASS_ROWS as usize);
+        let context = u64::from(args.slots_per_worker.max(1)) * shape.context_bytes(rows);
+        let tapped =
+            rows as u64 * (8 * u64::from(shape.hidden_size) + 16 * u64::from(shape.kv_dim()));
+        vram.weights_bytes += weights;
+        vram.compute_buffer_bytes += context + tapped;
+        info!(
+            "dflash2          {:.2} GiB drafter, {:.2} GiB of context windows and tapped rows",
+            size::gib(weights),
+            size::gib(context + tapped)
+        );
     }
     let usable = devices[0].total_memory;
     let headroom = vram.headroom_bytes(usable);

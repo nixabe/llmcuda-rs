@@ -31,6 +31,7 @@
 //! decode attention's split workspace there too when the sequence is
 //! deeper than any before it ([`MusePass::reserve`]).
 
+pub mod dflash2;
 mod library;
 pub mod serve;
 

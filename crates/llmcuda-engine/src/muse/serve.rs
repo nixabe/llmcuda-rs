@@ -8,13 +8,25 @@
 //! or constrained one, grammar applied first.
 //!
 //! What it does not do, each refused where it is asked for: the shared
-//! prefix tree's snapshots, decision requests, drafting, and images.
+//! prefix tree's snapshots, decision requests, drafting other than by a
+//! DFlash2 drafter, and images.
 //!
 //! **Decode.** A step advances its sequences together, one row each of one
 //! pass ([`MusePass::decode`]), so the weights are read once a step; past
 //! [`MAX_BATCHED_DECODES`] a step runs in groups of that many. A row's
 //! arithmetic does not depend on the rows beside it, so a request generates
 //! the tokens it generates alone.
+//!
+//! **Drafting**, with a DFlash2 drafter (`--spec-type spec-dflash`,
+//! [`MuseDflash2`]): a sequence steps alone. The drafter proposes a block
+//! after the sequence's token, and the token and the block are one verify
+//! pass ([`MusePass::verify`]) — the decode step's arithmetic, a row a
+//! position — whose rows are kept for as long as each row's choice is the
+//! draft the next was fed; the rows past those are taken back. Every kept
+//! row is the row a decode step would have made, so a request generates
+//! the tokens it generates without a drafter, bit for bit. The pass taps
+//! the trunk's residual stream for the drafter's context, and a prompt's
+//! last window is tapped as it is prefilled.
 //!
 //! **Prefix reuse**, by `qwen4exp`'s route (`qwen4::serve`). A sequence that
 //! ends stays on the device, a resident, with host copies of its rings'
@@ -35,7 +47,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use cudarc::driver::CudaStream;
+use cudarc::driver::{CudaSlice, CudaStream};
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_gguf::GgufFile;
@@ -44,6 +56,7 @@ use llmcuda_model::ModelConfig;
 use llmcuda_sched::request::{BatchDescription, NewRequest, RequestId};
 use smallvec::SmallVec;
 
+use super::dflash2::{MuseDflash2, MuseDraftContext};
 use super::{MAX_BATCHED_DECODES, MuseCheckpoint, MuseError, MuseModel, MusePass, MuseState};
 use crate::image::SequenceImage;
 use crate::runtime::{RuntimeConfig, RuntimeError, RuntimeStep};
@@ -70,6 +83,13 @@ struct Sequence {
     constraint: Option<Box<ToolConstraint>>,
     /// Where this sequence can be resumed, ascending.
     checkpoints: Vec<MuseCheckpoint>,
+    /// The drafter's context, with a drafter.
+    dflash: Option<MuseDraftContext>,
+    /// Tokens drafted for this sequence, how many of them the trunk chose
+    /// too, and the windows they were verified in.
+    drafted: u32,
+    accepted: u32,
+    windows: u32,
 }
 
 impl Sequence {
@@ -187,6 +207,14 @@ pub(crate) struct MuseRuntime {
     /// Sequences this runtime serves at once.
     width: usize,
     clock: u64,
+    /// A DFlash2 drafter, the most tokens it drafts a step, the fewest
+    /// worth a verify pass and the least probability a draft continues at;
+    /// and where a block's drafts are left.
+    dflash: Option<MuseDflash2>,
+    dflash_drafts: usize,
+    draft_n_min: usize,
+    draft_p_min: f32,
+    draft_tokens: Vec<i32>,
 }
 
 impl MuseRuntime {
@@ -203,8 +231,10 @@ impl MuseRuntime {
         if runtime.max_batch == 0 {
             return Err(RuntimeError::ZeroBatchWidth);
         }
-        if runtime.spec.is_some() || runtime.mtp_drafts > 0 || runtime.dflash.is_some() {
-            return Err(refuse("speculative decoding"));
+        if runtime.spec.is_some() || runtime.mtp_drafts > 0 {
+            return Err(refuse(
+                "speculative decoding other than a DFlash2 drafter's",
+            ));
         }
         if runtime.mmproj.is_some() {
             return Err(refuse("images"));
@@ -223,12 +253,38 @@ impl MuseRuntime {
         };
         let mib = |bytes: u64| bytes as f64 / (1u64 << 20) as f64;
         let at_start = used()?;
-        let file = GgufFile::open(model_path)?;
+        let file = Arc::new(GgufFile::open(model_path)?);
         let model = MuseModel::load(&ctx, &stream, &file)?;
         let after_weights = used()?;
         let width = runtime.prefill_chunk.min(super::SERVING_PASS_ROWS);
         let pass = MusePass::new(&stream, &model, width, runtime.sequence_ceiling.max(1))?;
         Cuda::synchronize(&stream)?;
+        let (dflash, dflash_drafts) = match &runtime.dflash {
+            Some(serving) if serving.drafts > 0 => {
+                let before = used()?;
+                let drafter = Arc::new(GgufFile::open(&serving.gguf)?);
+                if !llmcuda_model::Dflash2Config::is_dflash2(&drafter) {
+                    return Err(refuse("a drafter that is not DFlash2"));
+                }
+                let dflash = MuseDflash2::load(&ctx, &stream, &drafter, &file, &model, width)?;
+                Cuda::synchronize(&stream)?;
+                // A verify pass is at most a decode step's rows.
+                let drafts = serving
+                    .drafts
+                    .min(dflash.max_drafts())
+                    .min(MAX_BATCHED_DECODES - 1);
+                tracing::info!(
+                    "device {device_ordinal} muse-glimmer DFlash2 drafter: up to {drafts} tokens \
+                     a step, weights {:.0} MiB ({:.0} MiB by the device's count), {:.1} MiB of \
+                     context a sequence",
+                    mib(dflash.weight_bytes() as u64),
+                    mib(used()?.saturating_sub(before)),
+                    mib(dflash.context_bytes()),
+                );
+                (Some(dflash), drafts)
+            }
+            _ => (None, 0),
+        };
         let checkpoints = runtime.snapshot_slots.states;
         let spare: Vec<MuseCheckpoint> = (0..checkpoints)
             .map(|_| MuseCheckpoint::new(&model))
@@ -286,6 +342,11 @@ impl MuseRuntime {
             ceiling: runtime.sequence_ceiling,
             width: runtime.max_batch,
             clock: 0,
+            dflash,
+            dflash_drafts,
+            draft_n_min: runtime.draft_n_min,
+            draft_p_min: runtime.draft_p_min,
+            draft_tokens: Vec::with_capacity(16),
         })
     }
 
@@ -393,6 +454,10 @@ impl MuseRuntime {
         };
         let prefilled = state.position();
         let prompt_len = prompt.len();
+        let dflash = match &self.dflash {
+            Some(dflash) => Some(dflash.new_context(&self.stream)?),
+            None => None,
+        };
         let mut tokens = prompt;
         tokens.reserve(req.max_output_tokens as usize);
         self.sequences.insert(
@@ -408,6 +473,10 @@ impl MuseRuntime {
                 sampler: (!sampling.is_greedy()).then(|| Sampler::new(sampling)),
                 constraint,
                 checkpoints,
+                dflash,
+                drafted: 0,
+                accepted: 0,
+                windows: 0,
             },
         );
         Ok(prefilled as u32)
@@ -590,6 +659,152 @@ impl MuseRuntime {
         outcome
     }
 
+    /// How many tokens are drafted for `seq` this step: as many as asked
+    /// for, short of the request's last token, of the next retention
+    /// boundary (a pass never crosses one) and of the sequence's end. None
+    /// when its drafter's context does not reach its position, or when
+    /// fewer than are worth a verify pass.
+    fn draft_room(&self, seq: &Sequence) -> usize {
+        let at = seq.state.position();
+        if !seq.dflash.as_ref().is_some_and(|c| c.reaches(at)) {
+            return 0;
+        }
+        let mut room = self
+            .dflash_drafts
+            .min(seq.max_output.saturating_sub(seq.emitted).saturating_sub(1) as usize)
+            .min(seq.state.max_seq().saturating_sub(at + 1));
+        if self.retain > 0 {
+            room = room.min(self.retain - at % self.retain - 1);
+        }
+        if room < self.draft_n_min { 0 } else { room }
+    }
+
+    /// One decode step of a sequence with a drafter: its token and the
+    /// block drafted after it as one verify pass, the rows kept for as long
+    /// as each row's choice is the draft the next row was fed, and the kept
+    /// rows given to the drafter's context. With nothing drafted the pass
+    /// is the token's alone, which is still tapped.
+    fn step_drafted(
+        &mut self,
+        id: RequestId,
+        token: i32,
+        generated: &mut SmallVec<[(RequestId, i32); 16]>,
+        stopped: &mut SmallVec<[RequestId; 3]>,
+    ) -> Result<(), RuntimeError> {
+        let mut seq = self.sequences.remove(&id).expect("looked up by the caller");
+        let outcome = self.verify_drafts(id, token, &mut seq, generated, stopped);
+        self.sequences.insert(id, seq);
+        outcome
+    }
+
+    fn verify_drafts(
+        &mut self,
+        id: RequestId,
+        token: i32,
+        seq: &mut Sequence,
+        generated: &mut SmallVec<[(RequestId, i32); 16]>,
+        stopped: &mut SmallVec<[RequestId; 3]>,
+    ) -> Result<(), RuntimeError> {
+        let drafts = self.draft_room(seq);
+        let at = seq.state.position();
+        let dflash = self
+            .dflash
+            .as_mut()
+            .expect("a sequence with a context has a drafter");
+        let context = seq
+            .dflash
+            .as_mut()
+            .expect("a drafted sequence has a context");
+        self.draft_tokens.clear();
+        if drafts > 0 {
+            dflash.draft(
+                &self.stream,
+                &self.model,
+                context,
+                token,
+                drafts,
+                at,
+                self.draft_p_min,
+                &mut self.draft_tokens,
+            )?;
+        }
+        let mut window: SmallVec<[i32; MAX_BATCHED_DECODES]> = SmallVec::new();
+        window.push(token);
+        window.extend(
+            self.draft_tokens
+                .iter()
+                .copied()
+                .take(MAX_BATCHED_DECODES - 1),
+        );
+        let rows = window.len();
+        self.pass_tokens.clear();
+        self.pass_tokens.extend(window.iter().map(|&t| t as u32));
+        {
+            let (stream, model) = (&self.stream, &self.model);
+            let mut tap =
+                |layer: usize, h: &CudaSlice<f32>| dflash.tap(stream, model, layer, h, 0, rows);
+            self.pass.verify(
+                stream,
+                model,
+                &mut seq.state,
+                &self.pass_tokens,
+                Some(&mut tap),
+            )?;
+        }
+        // A greedy sequence's choices are made on the device, every row's
+        // in one launch; a sampled or constrained one has each row copied
+        // to the host.
+        let mut greedy: SmallVec<[i32; MAX_BATCHED_DECODES]> = SmallVec::new();
+        if seq.greedy() {
+            greedy.extend_from_slice(self.pass.greedy(&self.stream, &self.model, rows)?);
+        }
+        let vocab = self.host_logits.len();
+        let mut kept = 0usize;
+        for row in 0..rows {
+            let chosen = if seq.greedy() {
+                greedy[row]
+            } else {
+                Cuda::copy_to_host(
+                    &self.stream,
+                    self.pass.logits(),
+                    row * vocab,
+                    &mut self.host_logits,
+                )?;
+                seq.choose(&mut self.host_logits, &mut self.scratch)
+            };
+            kept = row + 1;
+            Self::emit(&self.eos, id, chosen, seq, generated, stopped);
+            if seq.emitted >= seq.max_output || window.get(row + 1) != Some(&chosen) {
+                break;
+            }
+        }
+        seq.tokens.extend_from_slice(&window[..kept]);
+        if kept < rows && !seq.state.rewind_in_place(&self.model, at + kept) {
+            return Err(MuseError("a verify pass wider than the rings' slack".into()).into());
+        }
+        seq.drafted += (rows - 1) as u32;
+        seq.accepted += (kept - 1) as u32;
+        seq.windows += u32::from(rows > 1);
+        // The kept rows' taps become the drafter's context there. Context
+        // that does not reach the window starts over at it.
+        let context = seq
+            .dflash
+            .as_mut()
+            .expect("a drafted sequence has a context");
+        if context.end() != at {
+            context.restart(at);
+        }
+        dflash.inject(&self.stream, &self.model, context, kept, at)?;
+        Self::checkpoint(
+            &self.stream,
+            &self.model,
+            &mut self.spare,
+            self.retain,
+            self.per_sequence,
+            seq,
+        )
+    }
+
     pub(crate) fn execute(
         &mut self,
         scheduled: BatchDescription,
@@ -597,8 +812,9 @@ impl MuseRuntime {
         let mut generated = SmallVec::new();
         let mut stopped = SmallVec::new();
 
-        // Decodes first, together.
+        // Decodes first: a sequence with a drafter alone, the rest together.
         let mut live: SmallVec<[(RequestId, i32); 8]> = SmallVec::new();
+        let mut drafted: SmallVec<[(RequestId, i32); 8]> = SmallVec::new();
         for item in &scheduled.decodes {
             let seq = self
                 .sequences
@@ -607,8 +823,15 @@ impl MuseRuntime {
             // Without a token to feed the request is finished, and this
             // step's sweep will collect it.
             if let Some(token) = seq.next_token.filter(|_| seq.emitted < seq.max_output) {
-                live.push((item.id, token));
+                if seq.dflash.is_some() {
+                    drafted.push((item.id, token));
+                } else {
+                    live.push((item.id, token));
+                }
             }
+        }
+        for (id, token) in drafted {
+            self.step_drafted(id, token, &mut generated, &mut stopped)?;
         }
         for group in live.chunks(MAX_BATCHED_DECODES) {
             self.step_group(group, &mut generated, &mut stopped)?;
@@ -634,14 +857,44 @@ impl MuseRuntime {
                 self.pass_tokens.clear();
                 self.pass_tokens
                     .extend(seq.tokens[seq.prefilled..end].iter().map(|&t| t as u32));
-                self.pass.prefill(
-                    &self.stream,
-                    &self.model,
-                    &mut seq.state,
-                    &self.pass_tokens,
-                    first,
-                    None,
-                )?;
+                // A drafter reads the prompt's last window: this piece's
+                // rows from there are tapped, and become its context.
+                let window = self.dflash.as_ref().map_or(0, MuseDflash2::window);
+                let skip = seq
+                    .prompt_len
+                    .saturating_sub(window)
+                    .saturating_sub(seq.prefilled);
+                let (stream, model) = (&self.stream, &self.model);
+                match (self.dflash.as_mut(), seq.dflash.as_mut()) {
+                    (Some(dflash), Some(context)) if skip < rows => {
+                        {
+                            let mut tap = |layer: usize, h: &CudaSlice<f32>| {
+                                dflash.tap(stream, model, layer, h, skip, rows - skip)
+                            };
+                            self.pass.prefill(
+                                stream,
+                                model,
+                                &mut seq.state,
+                                &self.pass_tokens,
+                                first,
+                                Some(&mut tap),
+                            )?;
+                        }
+                        let at = seq.prefilled + skip;
+                        if context.end() != at {
+                            context.restart(at);
+                        }
+                        dflash.inject(stream, model, context, rows - skip, at)?;
+                    }
+                    _ => self.pass.prefill(
+                        stream,
+                        model,
+                        &mut seq.state,
+                        &self.pass_tokens,
+                        first,
+                        None,
+                    )?,
+                }
                 seq.prefilled = end;
                 left -= rows;
                 Self::checkpoint(
@@ -678,6 +931,15 @@ impl MuseRuntime {
             .collect();
         for id in &completed {
             if let Some(seq) = self.sequences.remove(id) {
+                if seq.drafted > 0 {
+                    tracing::info!(
+                        "muse-glimmer: request {} kept {} of {} drafted tokens in {} windows",
+                        id.0,
+                        seq.accepted,
+                        seq.drafted,
+                        seq.windows,
+                    );
+                }
                 self.retire(seq);
             }
         }

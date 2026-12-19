@@ -41,6 +41,15 @@ pub const GEMV_ROWS: usize = 8;
 /// Warps a block of the GEMV. Mirrors `MUSE_IWARPS`.
 const GEMV_WARPS: usize = 4;
 
+/// Most rows of activations [`MuseKernels::mma`] takes.
+pub const MMA_MAX_ROWS: usize = 16;
+/// Warps a block of the tensor-core product, eight output rows each.
+/// Mirrors `MUSE_MWARPS`.
+const MMA_WARPS: usize = 4;
+/// Bytes of shared memory the product stages a row of activations in.
+/// Mirrors `muse_mma_stage_bytes`.
+const MMA_STAGE_ROW: usize = 3 * 288 + 64;
+
 /// Activations as [`MuseKernels::gemv`] reads them: 22-bit integers in
 /// three byte planes, and each block of 32's scale and scaled sum.
 pub struct Act22 {
@@ -66,6 +75,44 @@ impl Act22 {
             elements: n,
         })
     }
+
+    /// The first `elements` activations, from the device: what a test
+    /// compares with `llmcuda_kernels::muse::quantize22`.
+    pub fn download(
+        &self,
+        stream: &Arc<CudaStream>,
+        elements: usize,
+    ) -> Result<Act22Host, InklingError> {
+        need("planes", self.elements, elements)?;
+        let blocks = elements.div_ceil(32);
+        let mut hi = vec![0u8; elements];
+        let mut mid = vec![0u8; elements];
+        let mut lo = vec![0u8; elements];
+        let mut d = vec![0.0f32; blocks];
+        let mut sum = vec![0.0f32; blocks];
+        Cuda::copy_to_host(stream, &self.hi, 0, &mut hi)?;
+        Cuda::copy_to_host(stream, &self.mid, 0, &mut mid)?;
+        Cuda::copy_to_host(stream, &self.lo, 0, &mut lo)?;
+        Cuda::copy_to_host(stream, &self.d, 0, &mut d)?;
+        Cuda::copy_to_host(stream, &self.sum, 0, &mut sum)?;
+        Ok(Act22Host {
+            hi: hi.into_iter().map(|b| b as i8).collect(),
+            mid,
+            lo,
+            d,
+            sum,
+        })
+    }
+}
+
+/// [`Act22`] on the host, as [`Act22::download`] returns it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Act22Host {
+    pub hi: Vec<i8>,
+    pub mid: Vec<u8>,
+    pub lo: Vec<u8>,
+    pub d: Vec<f32>,
+    pub sum: Vec<f32>,
 }
 /// Query rows a prefill attention block covers. Mirrors `MP_QT`.
 const PREFILL_ROWS: usize = 16;
@@ -95,7 +142,8 @@ const SRC: &str = concat!(
     include_str!("ops.cuh"),
     include_str!("attn.cuh"),
     include_str!("gemv.cuh"),
-    include_str!("half.cuh")
+    include_str!("half.cuh"),
+    include_str!("mma.cuh")
 );
 
 /// Keys one split of the decode attention takes at `visible` keys: a
@@ -199,6 +247,9 @@ pub struct MuseKernels {
     argmax: CudaFunction,
     quant22: CudaFunction,
     gemv: [(CudaFunction, usize); GEMV_MAX_ROWS],
+    /// `[mt - 1]`: the tensor-core product at up to `8 mt` rows of
+    /// activations.
+    mma: [CudaFunction; 2],
     attn_prefill: CudaFunction,
     attn_prefill_combine: CudaFunction,
     attn_decode: CudaFunction,
@@ -297,6 +348,17 @@ impl MuseKernels {
                     tile(7)?,
                     tile(8)?,
                 ]
+            },
+            mma: {
+                // The stage is dynamic: asking for the carveout up front is
+                // what lets the scheduler place a block an SM past the
+                // default ceiling's count (four at one row, against seven).
+                let f = |mt: usize| -> Result<CudaFunction, InklingError> {
+                    let f = k(&format!("muse_mma_q4k_m{mt}"))?;
+                    Cuda::reserve_dynamic_shared_memory(&f, (8 * mt * MMA_STAGE_ROW) as u32)?;
+                    Ok(f)
+                };
+                [f(1)?, f(2)?]
             },
             attn_prefill: k("muse_attn_prefill")?,
             attn_prefill_combine: k("muse_attn_prefill_combine")?,
@@ -707,6 +769,60 @@ impl MuseKernels {
                 (n_rows.div_ceil(rpw * GEMV_WARPS), 1, 1),
                 32 * GEMV_WARPS as u32,
                 0,
+            ))
+        }?;
+        Ok(())
+    }
+
+    /// `y[r][n] = sum_k x[r][k] w[n][k]` for `rows` (at most
+    /// [`MMA_MAX_ROWS`]) rows of activations in `planes` and a Q4_K matrix
+    /// `w` `[n_rows][k]`, on integer tensor cores (`mma.cuh`):
+    /// `llmcuda_kernels::muse::q4k_planes_product` bit for bit, so a row's
+    /// result does not depend on the rows beside it. `n_rows` is a multiple
+    /// of eight and `k` of 256.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mma(
+        &self,
+        stream: &Arc<CudaStream>,
+        w: &CudaSlice<u8>,
+        planes: &Act22,
+        y: &mut CudaSlice<f32>,
+        rows: usize,
+        n_rows: usize,
+        k: usize,
+    ) -> Result<(), InklingError> {
+        if rows > MMA_MAX_ROWS || !k.is_multiple_of(256) || !n_rows.is_multiple_of(8) {
+            return Err(InklingError::Shape(
+                "at most sixteen rows against whole Q4_K blocks, a multiple of eight of them",
+            ));
+        }
+        need("mma w", w.len(), n_rows * (k / 256) * 144)?;
+        need("mma planes", planes.elements, rows * k)?;
+        need("mma y", y.len(), rows * n_rows)?;
+        if rows == 0 || n_rows == 0 {
+            return Ok(());
+        }
+        let (rows_i, n_i, k_i) = (rows as i32, n_rows as i32, k as i32);
+        let mut l = Cuda::launch(stream, &self.mma[rows.div_ceil(8) - 1]);
+        l.arg(w)
+            .arg(&planes.hi)
+            .arg(&planes.mid)
+            .arg(&planes.lo)
+            .arg(&planes.d)
+            .arg(&planes.sum)
+            .arg(&mut *y)
+            .arg(&rows_i)
+            .arg(&n_i)
+            .arg(&k_i);
+        // SAFETY: a warp eight output rows, clamped to `n_rows` for reads
+        // and bounded for writes; it reads activation rows below `rows`
+        // only, into a stage of `rows` rows, and every length is checked
+        // above.
+        unsafe {
+            l.launch(cfg(
+                (n_rows.div_ceil(8 * MMA_WARPS), 1, 1),
+                32 * MMA_WARPS as u32,
+                (rows * MMA_STAGE_ROW) as u32,
             ))
         }?;
         Ok(())

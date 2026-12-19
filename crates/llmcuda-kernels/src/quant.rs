@@ -230,7 +230,7 @@ pub const K_SCALE_SIZE: usize = 12;
 /// scales that are plausible but too small by a factor of up to 4, which
 /// shows up as a quietly duller model rather than as garbage — the exact
 /// failure mode `AGENTS.md` calls the highest-likelihood risk here.
-fn get_scale_min_k4(j: usize, q: &[u8; K_SCALE_SIZE]) -> (u8, u8) {
+pub(crate) fn get_scale_min_k4(j: usize, q: &[u8; K_SCALE_SIZE]) -> (u8, u8) {
     if j < 4 {
         (q[j] & 63, q[j + 4] & 63)
     } else {

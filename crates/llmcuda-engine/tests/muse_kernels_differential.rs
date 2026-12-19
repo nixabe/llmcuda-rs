@@ -19,8 +19,8 @@ use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::device::{DeviceInfo, driver_available};
 use llmcuda_cuda::kernels::muse::{
-    Act22, AttnShape, Gate, MuseKernels, PREFILL_MAX_RUNS, QkShape, QkvLayout, decode_splits,
-    decode_workspace, prefill_workspace,
+    Act22, AttnShape, Gate, MMA_MAX_ROWS, MuseKernels, PREFILL_MAX_RUNS, QkShape, QkvLayout,
+    decode_splits, decode_workspace, prefill_workspace,
 };
 use llmcuda_kernels::compare::compare;
 use llmcuda_kernels::f16::{from_f16_bits, round_through_f16, to_f16_bits};
@@ -470,6 +470,66 @@ fn the_decode_product_matches_and_is_batch_invariant() {
                     "gemv row 0 changed with {rows} rows"
                 );
             }
+        }
+    }
+}
+
+/// The planes are `quantize22`'s, and the tensor-core product over them is
+/// `q4k_planes_product`'s bit for bit, at every width up to sixteen rows
+/// and on matrices whose rows end inside a block of four warps: so a row's
+/// result is the same whatever runs beside it.
+#[test]
+fn the_tensor_core_product_is_the_reference_bit_for_bit() {
+    let Some(ctx) = device() else { return };
+    let stream = Cuda::default_stream(&ctx);
+    let k = MuseKernels::new(&ctx).expect("kernels compile");
+    let mut rng = Xorshift64Star::new(0x3e5e_0019);
+    for (n_rows, kk) in [(296usize, 6656usize), (64, 19968), (40, 4096)] {
+        let (bytes, _) = q4k_matrix(&mut rng, n_rows, kk);
+        let rows = MMA_MAX_ROWS;
+        let mut x = rng.vec_f32(rows * kk, -2.0, 2.0);
+        x[..32].fill(0.0);
+        x[64..96].fill(1e-3);
+        x[70] = 50.0;
+        x[kk + 5] = -80.0;
+        let d_w = Cuda::upload(&stream, &bytes).unwrap();
+        let d_x = Cuda::upload(&stream, &x).unwrap();
+        let mut act = Act22::new(&stream, rows * kk).unwrap();
+        k.quantize(&stream, &d_x, &mut act, rows, kk).unwrap();
+        let got = act.download(&stream, rows * kk).unwrap();
+        let planes = muse::quantize22(&x);
+        let same = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits());
+        assert!(
+            got.hi == planes.hi
+                && got.mid == planes.mid
+                && got.lo == planes.lo
+                && same(&got.d, &planes.d)
+                && same(&got.sum, &planes.sum),
+            "the device's planes are not quantize22's"
+        );
+        let want = muse::q4k_planes_product(&bytes, &planes, rows, n_rows, kk);
+        let mut y = Cuda::alloc_zeros::<f32>(&stream, rows * n_rows).unwrap();
+        for width in [1usize, 2, 3, 7, 8, 9, 13, 16] {
+            let fill = vec![f32::NAN; rows * n_rows];
+            Cuda::copy_from_host(&stream, &fill, &mut y, 0).unwrap();
+            k.mma(&stream, &d_w, &act, &mut y, width, n_rows, kk)
+                .unwrap();
+            let got = Cuda::download(&stream, &y).unwrap();
+            let bad = got[..width * n_rows]
+                .iter()
+                .zip(&want[..width * n_rows])
+                .position(|(a, b)| a.to_bits() != b.to_bits());
+            assert!(
+                bad.is_none(),
+                "mma {n_rows}x{kk} width {width}: output {} is {} not {}",
+                bad.unwrap(),
+                got[bad.unwrap()],
+                want[bad.unwrap()]
+            );
+            assert!(
+                got[width * n_rows..].iter().all(|v| v.is_nan()),
+                "mma width {width} wrote past its rows"
+            );
         }
     }
 }

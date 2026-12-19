@@ -167,10 +167,148 @@ pub fn matmul(x: &[f32], w: &[f32], rows: usize, n: usize, k: usize) -> Vec<f32>
     out
 }
 
+/// The largest magnitude of a 22-bit activation: a block's largest maps to
+/// it.
+const Q22_MAX: f32 = 2_097_151.0;
+
+/// Activations as the decode products read them: each block of 32 rounded
+/// to 22-bit integers at its largest magnitude, held as three byte planes
+/// (a signed high byte of six bits and two unsigned bytes under it), with
+/// each block's scale `d` and the scaled sum of its integers. `x = d *
+/// (65536 hi + 256 mid + lo)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Planes {
+    pub hi: Vec<i8>,
+    pub mid: Vec<u8>,
+    pub lo: Vec<u8>,
+    pub d: Vec<f32>,
+    pub sum: Vec<f32>,
+}
+
+impl Planes {
+    /// Element `i`'s integer.
+    pub fn value(&self, i: usize) -> i32 {
+        i32::from(self.hi[i]) * 65536 + i32::from(self.mid[i]) * 256 + i32::from(self.lo[i])
+    }
+}
+
+/// `x` into [`Planes`], as `muse_q22_put` does it, bit for bit: the scale
+/// is the block's largest magnitude over 2^21 - 1, an element its
+/// quotient rounded half to even and clamped.
+pub fn quantize22(x: &[f32]) -> Planes {
+    assert!(x.len().is_multiple_of(32));
+    let n = x.len();
+    let mut p = Planes {
+        hi: vec![0; n],
+        mid: vec![0; n],
+        lo: vec![0; n],
+        d: vec![0.0; n / 32],
+        sum: vec![0.0; n / 32],
+    };
+    for (b, block) in x.as_chunks::<32>().0.iter().enumerate() {
+        let mx = block.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let dd = mx * (1.0 / Q22_MAX);
+        let id = if dd > 0.0 { 1.0 / dd } else { 0.0 };
+        let mut s = 0i32;
+        for (e, &v) in block.iter().enumerate() {
+            let xi = ((v * id).round_ties_even() as i32).clamp(-2_097_151, 2_097_151);
+            let at = b * 32 + e;
+            p.hi[at] = (xi >> 16) as i8;
+            p.mid[at] = ((xi >> 8) & 255) as u8;
+            p.lo[at] = (xi & 255) as u8;
+            s += xi;
+        }
+        p.d[b] = dd;
+        p.sum[b] = dd * s as f32;
+    }
+    p
+}
+
+/// `y[r][n] = sum_k x[r][k] w[n][k]` as the integer tensor-core product
+/// computes it (`muse/mma.cuh`), bit for bit: `x` `rows` rows of
+/// [`Planes`], `w` a Q4_K matrix `[n_rows][k]` in the file's layout.
+///
+/// A sub-block of 32's dot product is an exact integer. Each is scaled into
+/// fp32 sums of the superblock, in sub-block order, by fused multiply-adds:
+/// `sumd += dot * (d8 * scale)`, `summ += sum8 * min`; the superblock adds
+/// `d * sumd - dmin * summ` to the row's total, again as two fused steps.
+pub fn q4k_planes_product(w: &[u8], x: &Planes, rows: usize, n_rows: usize, k: usize) -> Vec<f32> {
+    assert!(k.is_multiple_of(256));
+    let (nsb, nb) = (k / 256, k / 32);
+    assert_eq!(w.len(), n_rows * nsb * 144);
+    assert!(x.d.len() >= rows * nb);
+    let mut out = vec![0.0f32; rows * n_rows];
+    for r in 0..rows {
+        for j in 0..n_rows {
+            let mut acc = 0.0f32;
+            for sb in 0..nsb {
+                let blk = &w[(j * nsb + sb) * 144..][..144];
+                let d = half::f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+                let dmin = half::f16::from_le_bytes([blk[2], blk[3]]).to_f32();
+                let scales: &[u8; 12] = blk[4..16].try_into().expect("twelve bytes");
+                let qs = &blk[16..];
+                let (mut sumd, mut summ) = (0.0f32, 0.0f32);
+                for s in 0..8 {
+                    let (sc, mn) = crate::quant::get_scale_min_k4(s, scales);
+                    let b = sb * 8 + s;
+                    let base = r * k + b * 32;
+                    let mut dot = 0i32;
+                    for e in 0..32 {
+                        let q = (qs[32 * (s / 2) + e] >> (4 * (s & 1))) & 15;
+                        dot += i32::from(q) * x.value(base + e);
+                    }
+                    sumd = (dot as f32).mul_add(x.d[r * nb + b] * f32::from(sc), sumd);
+                    summ = x.sum[r * nb + b].mul_add(f32::from(mn), summ);
+                }
+                acc = d.mul_add(sumd, acc);
+                acc = (-dmin).mul_add(summ, acc);
+            }
+            out[r * n_rows + j] = acc;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::rng::Xorshift64Star;
+
+    #[test]
+    fn the_planes_hold_each_activation_to_its_block_s_step() {
+        let mut rng = Xorshift64Star::new(0x22);
+        let mut x = rng.vec_f32(256, -3.0, 3.0);
+        x[..32].fill(0.0);
+        x[40] = -1e4;
+        let p = quantize22(&x);
+        for (i, &v) in x.iter().enumerate() {
+            let back = p.d[i / 32] * p.value(i) as f32;
+            assert!(
+                (back - v).abs() <= p.d[i / 32] * 0.5 + v.abs() * 1e-6,
+                "{i}: {v} {back}"
+            );
+        }
+        assert!(p.d[0] == 0.0 && p.sum[0] == 0.0);
+        assert_eq!(p.value(40), -2_097_151);
+    }
+
+    #[test]
+    fn the_planes_product_is_the_dequantized_product_to_rounding() {
+        let mut rng = Xorshift64Star::new(0x23);
+        let (rows, n, k) = (3, 5, 512);
+        let mut w = Vec::new();
+        for _ in 0..n * k / 256 {
+            let v: [f32; 256] = std::array::from_fn(|_| rng.next_f32_range(-0.5, 0.5));
+            w.extend_from_slice(&crate::quant::quantize_q4_k(&v).to_bytes());
+        }
+        let wf = crate::quant::dequantize_row_q4_k(&w).expect("whole blocks");
+        let x = rng.vec_f32(rows * k, -2.0, 2.0);
+        let got = q4k_planes_product(&w, &quantize22(&x), rows, n, k);
+        let want = matmul(&x, &wf, rows, n, k);
+        for (g, w) in got.iter().zip(&want) {
+            assert!((g - w).abs() < 1e-4 * w.abs().max(1.0), "{g} {w}");
+        }
+    }
 
     #[test]
     fn rope_norm_rotates_adjacent_pairs_and_keeps_norms() {

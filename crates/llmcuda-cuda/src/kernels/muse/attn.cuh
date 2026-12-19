@@ -50,6 +50,14 @@ __device__ __forceinline__ void ma_ldsm4t(unsigned* r, const void* p) {
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(ma_smem(p)));
 }
 
+// 2^x by the special-function unit alone: `exp2f` adds a range fix-up for
+// results under 2^-126, which a softmax term there does not need.
+__device__ __forceinline__ float ma_ex2(float x) {
+    float y;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+}
+
 __device__ __forceinline__ float ma_sigmoid(float x) {
     return 1.0f / (1.0f + expf(-x));
 }
@@ -67,6 +75,15 @@ __device__ __forceinline__ float ma_sigmoid(float x) {
 //
 // Output: `out16` and/or `out32` `[rows][q_heads * 128]`, multiplied by
 // `sigmoid(gate[row * gate_stride + h * 128 + d])` when `gate` is given.
+//
+// With `ws`, a block's keys are cut into `gridDim.z` consecutive runs of
+// tiles, block `z` taking run `z`, and each leaves its rows' unnormalized
+// output, maximum and normalizer in `ws` `[z][rows][q_heads][128 + 2]`;
+// `muse_attn_prefill_combine` merges the runs in order. That is for a
+// launch whose blocks would fill the card's last wave poorly: at depth every
+// block of a full layer costs the same, and 2,048 rows' 512 blocks are 7.1
+// waves of 72. Heavier row tiles -- later ones, under the causal mask --
+// are launched first.
 #define MP_QT 16
 #define MP_HPB 8
 #define MP_KT 32
@@ -76,12 +93,12 @@ __device__ __forceinline__ float ma_sigmoid(float x) {
 extern "C" __global__ void __launch_bounds__(256, 1) muse_attn_prefill(
     const unsigned short* __restrict__ q, const unsigned short* __restrict__ kc,
     const unsigned short* __restrict__ vc, const float* __restrict__ gate, int gate_stride,
-    unsigned short* __restrict__ out16, float* __restrict__ out32,
+    unsigned short* __restrict__ out16, float* __restrict__ out32, float* __restrict__ ws,
     int rows, int first, int q_heads, int kv_heads, int window, int mask, float scale) {
     __shared__ __align__(16) unsigned short sh[2 * MP_BUF];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int g = lane >> 2, t = lane & 3;
-    const int r0 = blockIdx.x * MP_QT;
+    const int r0 = (gridDim.x - 1 - blockIdx.x) * MP_QT;
     const int h = blockIdx.y * MP_HPB + warp;
     const int kvh = (blockIdx.y * MP_HPB) / (q_heads / kv_heads);
     const float sl2 = scale * MA_LOG2E;
@@ -108,7 +125,12 @@ extern "C" __global__ void __launch_bounds__(256, 1) muse_attn_prefill(
     const int pa = first + r0 + g, pb = first + r0 + g + 8;
     int lo = window > 0 ? max(0, p_first - window + 1) : 0;
     lo &= ~(MP_KT - 1);
-    const int tiles = (p_last - lo) / MP_KT + 1;
+    const int all_tiles = (p_last - lo) / MP_KT + 1;
+    // This block's run of them.
+    const int t_beg = (int)((long long)all_tiles * blockIdx.z / gridDim.z);
+    const int t_end = (int)((long long)all_tiles * (blockIdx.z + 1) / gridDim.z);
+    lo += t_beg * MP_KT;
+    const int tiles = t_end - t_beg;
 
     // Staging: a tile is 32 keys and 32 values of 256 bytes; thread `tid`
     // carries 16 bytes of each at row `tid >> 4` and `(tid >> 4) + 16`.
@@ -137,8 +159,10 @@ extern "C" __global__ void __launch_bounds__(256, 1) muse_attn_prefill(
             *(uint4*)(vs + (srow + 16 * i) * MP_ROW + scol) = pv[i];
         }
     };
-    load(0);
-    store(0);
+    if (tiles > 0) {
+        load(0);
+        store(0);
+    }
     __syncthreads();
 
     for (int tile = 0; tile < tiles; ++tile) {
@@ -163,17 +187,23 @@ extern "C" __global__ void __launch_bounds__(256, 1) muse_attn_prefill(
                 for (int i = 0; i < 4; ++i) ma_mma(s[n], qa[4 * c + i][0], qa[4 * c + i][1], b[i]);
             }
         }
-        // Mask, then the tile's maxima.
+        // Mask, then the tile's maxima, of the unscaled scores: the scale
+        // is positive, so it is applied with the exponent's subtraction,
+        // one fused multiply-add. A tile every row of the block sees whole
+        // -- at depth, all but the last few -- is not masked.
+        const bool whole = j0 + MP_KT - 1 <= p_first && (window <= 0 || p_last - j0 < window);
         float m0 = MUSE_NEG_INF, m1 = MUSE_NEG_INF;
 #pragma unroll
         for (int n = 0; n < 4; ++n) {
 #pragma unroll
             for (int e = 0; e < 2; ++e) {
-                const int j = j0 + 8 * n + 2 * t + e;
-                const bool va = j <= pa && (window <= 0 || pa - j < window);
-                const bool vb = j <= pb && (window <= 0 || pb - j < window);
-                s[n][e] = va ? s[n][e] * sl2 : MUSE_NEG_INF;
-                s[n][2 + e] = vb ? s[n][2 + e] * sl2 : MUSE_NEG_INF;
+                if (!whole) {
+                    const int j = j0 + 8 * n + 2 * t + e;
+                    const bool va = j <= pa && (window <= 0 || pa - j < window);
+                    const bool vb = j <= pb && (window <= 0 || pb - j < window);
+                    s[n][e] = va ? s[n][e] : MUSE_NEG_INF;
+                    s[n][2 + e] = vb ? s[n][2 + e] : MUSE_NEG_INF;
+                }
                 m0 = fmaxf(m0, s[n][e]);
                 m1 = fmaxf(m1, s[n][2 + e]);
             }
@@ -182,17 +212,20 @@ extern "C" __global__ void __launch_bounds__(256, 1) muse_attn_prefill(
         m0 = fmaxf(m0, __shfl_xor_sync(0xffffffff, m0, 2));
         m1 = fmaxf(m1, __shfl_xor_sync(0xffffffff, m1, 1));
         m1 = fmaxf(m1, __shfl_xor_sync(0xffffffff, m1, 2));
-        const float n0 = fmaxf(mx0, m0), n1 = fmaxf(mx1, m1);
-        const float c0 = n0 == MUSE_NEG_INF ? 1.0f : exp2f(mx0 - n0);
-        const float c1 = n1 == MUSE_NEG_INF ? 1.0f : exp2f(mx1 - n1);
+        const float n0 = fmaxf(mx0, m0 * sl2), n1 = fmaxf(mx1, m1 * sl2);
+        const float c0 = n0 == MUSE_NEG_INF ? 1.0f : ma_ex2(mx0 - n0);
+        const float c1 = n1 == MUSE_NEG_INF ? 1.0f : ma_ex2(mx1 - n1);
+        // A row whose maximum is masked out has no term yet.
+        const float z0 = n0 == MUSE_NEG_INF ? 0.0f : -n0;
+        const float z1 = n1 == MUSE_NEG_INF ? 0.0f : -n1;
         float sum0 = 0.0f, sum1 = 0.0f;
         unsigned pa_[4][2];
 #pragma unroll
         for (int n = 0; n < 4; ++n) {
-            const float e0 = n0 == MUSE_NEG_INF ? 0.0f : exp2f(s[n][0] - n0);
-            const float e1 = n0 == MUSE_NEG_INF ? 0.0f : exp2f(s[n][1] - n0);
-            const float e2 = n1 == MUSE_NEG_INF ? 0.0f : exp2f(s[n][2] - n1);
-            const float e3 = n1 == MUSE_NEG_INF ? 0.0f : exp2f(s[n][3] - n1);
+            const float e0 = ma_ex2(fmaf(s[n][0], sl2, z0));
+            const float e1 = ma_ex2(fmaf(s[n][1], sl2, z0));
+            const float e2 = ma_ex2(fmaf(s[n][2], sl2, z1));
+            const float e3 = ma_ex2(fmaf(s[n][3], sl2, z1));
             sum0 += e0 + e1;
             sum1 += e2 + e3;
             pa_[n][0] = ma_pack(e0, e1);
@@ -206,10 +239,14 @@ extern "C" __global__ void __launch_bounds__(256, 1) muse_attn_prefill(
         l1 = l1 * c1 + sum1;
         mx0 = n0;
         mx1 = n1;
+        // Multiplying by one is the identity: skipped when no row's maximum
+        // moved, which at depth is most tiles.
+        if (!__all_sync(0xffffffff, c0 == 1.0f && c1 == 1.0f)) {
 #pragma unroll
-        for (int n = 0; n < 16; ++n) {
-            o[n][0] *= c0; o[n][1] *= c0;
-            o[n][2] *= c1; o[n][3] *= c1;
+            for (int n = 0; n < 16; ++n) {
+                o[n][0] *= c0; o[n][1] *= c0;
+                o[n][2] *= c1; o[n][3] *= c1;
+            }
         }
         // Values: four key steps, sixteen dimension octets. Matrix i of a
         // transposed load is dims 8 (4 d + i) .. of keys 8 n ..
@@ -227,9 +264,27 @@ extern "C" __global__ void __launch_bounds__(256, 1) muse_attn_prefill(
         __syncthreads();
     }
 
+    const int ra = r0 + g, rb = r0 + g + 8;
+    if (ws) {
+        // A run's part: the output unnormalized, with its row's maximum
+        // (scaled, base 2) and normalizer.
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const int r = half ? rb : ra;
+            if (r >= rows) continue;
+            float* part = ws + (((long long)blockIdx.z * rows + r) * q_heads + h) * (MA_D + 2);
+#pragma unroll
+            for (int n = 0; n < 16; ++n)
+                *(float2*)(part + 8 * n + 2 * t) = make_float2(o[n][2 * half], o[n][2 * half + 1]);
+            if (t == 0) {
+                part[MA_D] = half ? mx1 : mx0;
+                part[MA_D + 1] = half ? l1 : l0;
+            }
+        }
+        return;
+    }
     const float inv0 = l0 > 0.0f ? 1.0f / l0 : 0.0f;
     const float inv1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;
-    const int ra = r0 + g, rb = r0 + g + 8;
 #pragma unroll
     for (int n = 0; n < 16; ++n) {
         const int d = 8 * n + 2 * t;
@@ -253,6 +308,36 @@ extern "C" __global__ void __launch_bounds__(256, 1) muse_attn_prefill(
             }
         }
     }
+}
+
+// The runs of `muse_attn_prefill` merged, in run order, into its output.
+// grid: (rows, q_heads / 2); block: 2 heads of 128 dimensions.
+extern "C" __global__ void __launch_bounds__(256) muse_attn_prefill_combine(
+    const float* __restrict__ ws, int runs, const float* __restrict__ gate, int gate_stride,
+    unsigned short* __restrict__ out16, float* __restrict__ out32, int rows, int q_heads) {
+    const int r = blockIdx.x, h = blockIdx.y * 2 + (threadIdx.x >> 7), d = threadIdx.x & 127;
+    const long long run = (long long)rows * q_heads * (MA_D + 2);
+    const float* part = ws + ((long long)r * q_heads + h) * (MA_D + 2);
+    float m = MUSE_NEG_INF;
+    for (int z = 0; z < runs; ++z) m = fmaxf(m, part[z * run + MA_D]);
+    float l = 0.0f, y = 0.0f;
+    if (m != MUSE_NEG_INF) {
+        for (int z = 0; z < runs; ++z) {
+            const float* p = part + z * run;
+            const float c = p[MA_D] == MUSE_NEG_INF ? 0.0f : ma_ex2(p[MA_D] - m);
+            l = fmaf(p[MA_D + 1], c, l);
+            y = fmaf(p[d], c, y);
+        }
+    }
+    y = l > 0.0f ? y * (1.0f / l) : 0.0f;
+    const long long col = (long long)h * MA_D + d;
+    if (gate) y *= ma_sigmoid(gate[(long long)r * gate_stride + col]);
+    const long long at = (long long)r * q_heads * MA_D + col;
+    if (out16) {
+        const float other = __shfl_xor_sync(0xffffffff, y, 1);
+        if ((d & 1) == 0) *(unsigned*)(out16 + at) = ma_pack(y, other);
+    }
+    if (out32) out32[at] = y;
 }
 
 // ---------------------------------------------------------------------------

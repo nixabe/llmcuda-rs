@@ -42,7 +42,7 @@ use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::hgemm::{HalfWeight, HgemmKernels};
 use llmcuda_cuda::kernels::muse::{
     Act22, AttnShape, GEMV_MAX_ROWS, Gate, HEAD_DIM, MuseKernels, QkShape, QkvLayout,
-    decode_splits, decode_workspace,
+    decode_splits, decode_workspace, prefill_workspace,
 };
 use llmcuda_gguf::{GgmlType, GgufFile};
 use llmcuda_model::{ModelConfig, MuseConfig};
@@ -564,6 +564,8 @@ pub struct MusePass {
     lib: Option<library::LibraryGemm>,
     attn_ws: CudaSlice<f32>,
     attn_splits: usize,
+    /// Prefill attention's runs' parts (`MuseKernels::prefill_runs`).
+    attn_runs: CudaSlice<f32>,
     logits: CudaSlice<f32>,
     ids: CudaSlice<i32>,
     tokens: CudaSlice<i32>,
@@ -669,6 +671,7 @@ impl MusePass {
             )?,
             attn_ws: a(decode_workspace(b, model.kv_heads, splits))?,
             attn_splits: splits,
+            attn_runs: a(prefill_workspace(width, model.q_heads))?,
             logits: a(b * model.vocab)?,
             ids: Cuda::alloc_zeros::<i32>(stream, b).map_err(err)?,
             tokens: Cuda::alloc_zeros::<i32>(stream, wide).map_err(err)?,
@@ -834,6 +837,8 @@ impl MusePass {
             .map_err(err)?;
             let (kc, vc) = &state.caches[li];
             let (ka, va) = (Cuda::address(kc, stream), Cuda::address(vc, stream));
+            let shape = model.attn_shape(li);
+            let runs = k.prefill_runs(n, first, shape);
             // SAFETY: `kc`/`vc` are this layer's caches, holding every
             // position up to `first + n - 1` the window reaches.
             unsafe {
@@ -849,9 +854,10 @@ impl MusePass {
                     }),
                     Some(&mut self.a16),
                     None,
+                    (runs > 1).then_some((&mut self.attn_runs, runs)),
                     n,
                     first,
-                    model.attn_shape(li),
+                    shape,
                 )
             }
             .map_err(err)?;

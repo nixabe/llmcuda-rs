@@ -71,6 +71,17 @@ impl Act22 {
 const PREFILL_ROWS: usize = 16;
 /// Query heads a prefill attention block covers. Mirrors `MP_HPB`.
 const PREFILL_HEADS: usize = 8;
+/// Most runs a prefill attention block's keys are cut into.
+pub const PREFILL_MAX_RUNS: usize = 4;
+/// Floats one run leaves a row and head. Mirrors `MA_D + 2`.
+const PREFILL_PART_FLOATS: usize = HEAD_DIM + 2;
+
+/// Floats of prefill attention workspace for pieces of up to `rows` rows:
+/// [`PREFILL_MAX_RUNS`] runs' parts.
+pub const fn prefill_workspace(rows: usize, q_heads: usize) -> usize {
+    PREFILL_MAX_RUNS * rows * q_heads * PREFILL_PART_FLOATS
+}
+
 /// Splits a decode attention block runs. Mirrors `MD_WARPS`.
 const DECODE_WARPS: usize = 4;
 /// Most splits a row's keys are cut into. Mirrors `MD_MAX_SPLITS`.
@@ -189,9 +200,13 @@ pub struct MuseKernels {
     quant22: CudaFunction,
     gemv: [(CudaFunction, usize); GEMV_MAX_ROWS],
     attn_prefill: CudaFunction,
+    attn_prefill_combine: CudaFunction,
     attn_decode: CudaFunction,
     attn_combine: CudaFunction,
     q4k_half: CudaFunction,
+    /// The card's multiprocessors, which set how many runs a prefill
+    /// attention launch is cut into.
+    sms: usize,
 }
 
 fn opt_out<'a, T>(o: &'a Option<&mut CudaSlice<T>>, null: &'a u64) -> OptArg<'a, T> {
@@ -284,9 +299,15 @@ impl MuseKernels {
                 ]
             },
             attn_prefill: k("muse_attn_prefill")?,
+            attn_prefill_combine: k("muse_attn_prefill_combine")?,
             attn_decode: k("muse_attn_decode")?,
             attn_combine: k("muse_attn_combine")?,
             q4k_half: k("muse_q4k_half")?,
+            sms: ctx
+                .attribute(
+                    cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
+                )
+                .map_or(1, |n| n.max(1) as usize),
         })
     }
 
@@ -691,10 +712,38 @@ impl MuseKernels {
         Ok(())
     }
 
+    /// Runs a prefill attention launch of `rows` rows at `first` cuts each
+    /// block's keys into: what balances the card's waves, against what the
+    /// merge costs. A function of the shape and the card only, so a piece
+    /// gives the same bits wherever it is cut the same way.
+    pub fn prefill_runs(&self, rows: usize, first: usize, shape: AttnShape) -> usize {
+        let blocks = rows.div_ceil(PREFILL_ROWS) * (shape.q_heads / PREFILL_HEADS).max(1);
+        let mean = first + rows / 2;
+        let keys = if shape.window > 0 {
+            mean.min(shape.window)
+        } else {
+            mean
+        };
+        let tiles = keys / 32 + 1;
+        // In tiles a block works through: whole waves of one block an SM,
+        // and the merge, whose traffic is about a tile of a wave for every
+        // 32 rows a run.
+        let cost = |runs: usize| {
+            let waves = (blocks * runs).div_ceil(self.sms);
+            let merge = if runs > 1 { runs * rows / 32 } else { 0 };
+            waves * (tiles.div_ceil(runs) + 2) + merge
+        };
+        (1..=PREFILL_MAX_RUNS).min_by_key(|&r| cost(r)).unwrap_or(1)
+    }
+
     /// Prefill attention for one sequence's `rows` rows at positions
     /// `first ..`, whose keys and values are already in the caches `k` and
     /// `v`. `q` is binary16 `[rows][q_heads][128]`; the output, `[rows]
     /// [q_heads * 128]`, is multiplied by `sigmoid` of `gate` when given.
+    /// With `runs`, a workspace of [`prefill_workspace`] floats for at
+    /// least `rows` and a count up to [`PREFILL_MAX_RUNS`] (what
+    /// [`Self::prefill_runs`] picks), the keys are cut into that many runs,
+    /// merged by a second launch.
     ///
     /// # Safety
     /// `k` and `v` must be live caches of `kv_heads * 128` binary16 a slot
@@ -710,6 +759,7 @@ impl MuseKernels {
         gate: Option<Gate<'_>>,
         out16: Option<&mut CudaSlice<u16>>,
         out32: Option<&mut CudaSlice<f32>>,
+        runs: Option<(&mut CudaSlice<f32>, usize)>,
         rows: usize,
         first: usize,
         shape: AttnShape,
@@ -717,6 +767,20 @@ impl MuseKernels {
         shape.check()?;
         let width = shape.q_heads * HEAD_DIM;
         need("attn q", q.len(), rows * width)?;
+        let (mut ws, runs) = match runs {
+            Some((w, r)) => {
+                if r == 0 || r > PREFILL_MAX_RUNS {
+                    return Err(InklingError::Shape("between one run and the most"));
+                }
+                need(
+                    "attn prefill ws",
+                    w.len(),
+                    prefill_workspace(rows, shape.q_heads),
+                )?;
+                (Some(w), r)
+            }
+            None => (None, 1),
+        };
         if let Some(g) = &gate {
             need(
                 "attn gate",
@@ -752,8 +816,17 @@ impl MuseKernels {
             None => l.arg(&null),
         };
         l.arg(&gate_stride);
-        push(&mut l, opt_out(&out16, &null));
-        push(&mut l, opt_out(&out32, &null));
+        if runs > 1 {
+            l.arg(&null).arg(&null);
+            match &mut ws {
+                Some(w) => l.arg(&mut **w),
+                None => l.arg(&null),
+            };
+        } else {
+            push(&mut l, opt_out(&out16, &null));
+            push(&mut l, opt_out(&out32, &null));
+            l.arg(&null);
+        }
         l.arg(&ints[0])
             .arg(&ints[1])
             .arg(&ints[2])
@@ -764,12 +837,33 @@ impl MuseKernels {
         let grid = (
             rows.div_ceil(PREFILL_ROWS),
             shape.q_heads / PREFILL_HEADS,
-            1,
+            runs,
         );
-        // SAFETY: a block a (16-row tile, eight heads); it reads its rows'
-        // queries and gates and writes their outputs, inside the lengths
-        // checked above, and reads cache slots the caller vouches for.
+        // SAFETY: a block a (16-row tile, eight heads, run of keys); it reads
+        // its rows' queries and gates and writes their outputs, or its run's
+        // part of `ws`, inside the lengths checked above, and reads cache
+        // slots the caller vouches for.
         unsafe { l.launch(cfg(grid, 256, 0)) }?;
+        if runs > 1 {
+            let (runs_i, rows_i, heads_i) = (runs as i32, rows as i32, shape.q_heads as i32);
+            let mut c = Cuda::launch(stream, &self.attn_prefill_combine);
+            match &ws {
+                Some(w) => c.arg(&**w),
+                None => c.arg(&null),
+            };
+            c.arg(&runs_i);
+            match &gate_addr {
+                Some(a) => c.arg(a),
+                None => c.arg(&null),
+            };
+            c.arg(&gate_stride);
+            push(&mut c, opt_out(&out16, &null));
+            push(&mut c, opt_out(&out32, &null));
+            c.arg(&rows_i).arg(&heads_i);
+            // SAFETY: a block a row and two heads, reading their parts of
+            // `ws`, written above, and writing their output columns.
+            unsafe { c.launch(cfg((rows, shape.q_heads / 2, 1), 256, 0)) }?;
+        }
         Ok(())
     }
 

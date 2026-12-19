@@ -19,7 +19,8 @@ use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::device::{DeviceInfo, driver_available};
 use llmcuda_cuda::kernels::muse::{
-    Act22, AttnShape, Gate, MuseKernels, QkShape, QkvLayout, decode_splits, decode_workspace,
+    Act22, AttnShape, Gate, MuseKernels, PREFILL_MAX_RUNS, QkShape, QkvLayout, decode_splits,
+    decode_workspace, prefill_workspace,
 };
 use llmcuda_kernels::compare::compare;
 use llmcuda_kernels::f16::{from_f16_bits, round_through_f16, to_f16_bits};
@@ -589,6 +590,9 @@ fn prefill_attention_matches_on_linear_and_ring_caches() {
         let d_gate = Cuda::upload(&stream, &gate).unwrap();
         let mut out = Cuda::alloc_zeros::<f32>(&stream, rows * qh * d).unwrap();
         let mut gated = Cuda::alloc_zeros::<f32>(&stream, rows * qh * d).unwrap();
+        let mut in_runs = Cuda::alloc_zeros::<u16>(&stream, rows * qh * d).unwrap();
+        let mut gated_runs = Cuda::alloc_zeros::<f32>(&stream, rows * qh * d).unwrap();
+        let mut ws = Cuda::alloc_zeros::<f32>(&stream, prefill_workspace(rows, qh)).unwrap();
         let mask = if window == 0 { -1 } else { (slots - 1) as i32 };
         let shape = AttnShape {
             q_heads: qh,
@@ -609,6 +613,7 @@ fn prefill_attention_matches_on_linear_and_ring_caches() {
                 None,
                 None,
                 Some(&mut out),
+                None,
                 rows,
                 first,
                 shape,
@@ -626,6 +631,40 @@ fn prefill_attention_matches_on_linear_and_ring_caches() {
                 }),
                 None,
                 Some(&mut gated),
+                None,
+                rows,
+                first,
+                shape,
+            )
+            .unwrap();
+            // The keys in three runs, merged: binary16 out, and gated fp32.
+            kern.attn_prefill(
+                &stream,
+                &d_q,
+                ka,
+                va,
+                None,
+                Some(&mut in_runs),
+                None,
+                Some((&mut ws, 3)),
+                rows,
+                first,
+                shape,
+            )
+            .unwrap();
+            kern.attn_prefill(
+                &stream,
+                &d_q,
+                ka,
+                va,
+                Some(Gate {
+                    buf: &d_gate,
+                    stride: qh * d,
+                    offset: 0,
+                }),
+                None,
+                Some(&mut gated_runs),
+                Some((&mut ws, PREFILL_MAX_RUNS)),
                 rows,
                 first,
                 shape,
@@ -655,6 +694,21 @@ fn prefill_attention_matches_on_linear_and_ring_caches() {
         assert_close(
             &format!("prefill attn gated first {first}"),
             &Cuda::download(&stream, &gated).unwrap(),
+            &want_gated,
+            4e-3,
+            1.0 - 2e-5,
+        );
+        let runs = floats(&Cuda::download(&stream, &in_runs).unwrap());
+        assert_close(
+            &format!("prefill attn in three runs first {first} rows {rows} window {window}"),
+            &runs,
+            &want,
+            6e-3,
+            1.0 - 2e-5,
+        );
+        assert_close(
+            &format!("prefill attn gated in four runs first {first}"),
+            &Cuda::download(&stream, &gated_runs).unwrap(),
             &want_gated,
             4e-3,
             1.0 - 2e-5,

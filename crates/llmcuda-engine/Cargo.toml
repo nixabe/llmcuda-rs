@@ -121,6 +121,10 @@ name = "bench_muse_gemm"
 required-features = ["cuda"]
 
 [[bin]]
+name = "bench_muse_attn"
+required-features = ["cuda"]
+
+[[bin]]
 name = "bench_inkling"
 required-features = ["cuda"]
 

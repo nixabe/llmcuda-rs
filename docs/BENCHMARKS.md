@@ -858,14 +858,17 @@ about 1.9 ms of the 9–10, so the step is the device's.
 
 ## Muse Glimmer 1.5 30B (`muse-glimmer`)
 
-**Ahead of llama.cpp in every cell measured: prefill 1.5–1.7×, decode
+**Ahead of llama.cpp in every cell measured: prefill 1.5–1.8×, decode
 1.03–1.12×.** The decode margins at one sequence are thin: parity to keep,
-not headroom. Another model, so nothing here is comparable to the standing
-table.
+not headroom. With its DFlash2 drafter one sequence decodes 1.29–1.78× as
+fast, the same tokens to the bit, ahead of llama.cpp's own DFlash2
+([below](#dflash2-at-one-sequence)). Another model, so nothing here is
+comparable to the standing table.
 
 `UD-Q4_K_XL`, GPU 0 of the three (GPUs 1 and 2 held an idle server),
-llama.cpp `79513e8` built for sm_75, all in one hour. The engine is
-`bench_muse` at `9938230`; llama.cpp is `llama-bench` and `llama-batched-bench` at
+llama.cpp `79513e8` built for sm_75, all in one hour but the engine's side
+of the prefill at 131,072, which is `10134d1`'s, measured later. The
+engine is `bench_muse` at `9938230`; llama.cpp is `llama-bench` and `llama-batched-bench` at
 `-fa 1 -ub 2048 -b 2048`, its best here (a 2,048-token prompt is one
 ubatch at any larger `-ub`). Three rounds alternating, the range over
 rounds; a cell marked *once* ran once, for its cost.
@@ -888,7 +891,7 @@ llama-batched-bench -m <file> -ngl 99 -fa on -ub 2048 -b 2048 -c 98688 -npp 3276
 | Decode N=1 at 32,768 | 33.63–33.65 | 32.29–32.38 | 1.04 |
 | Prefill 3 × 32,768 from empty, aggregate | 1,166–1,167 | 726–733 | 1.59–1.61 |
 | Decode N=3 after 32,768 each, aggregate | 73.75–73.78 | 66.81–66.95 | 1.10 |
-| Prefill 2,048 at 131,072 | 765–784 | 482 *once* | 1.59–1.63 |
+| Prefill 2,048 at 131,072 | 873–876 | 482 *once* | 1.81–1.82 |
 | Decode N=1 at 131,072 | 31.24–31.31 | 29.60 *once* | 1.06 |
 | Decode N=3 at 131,072 each, aggregate | 64.85–64.98 | not measured | |
 
@@ -906,11 +909,70 @@ llama-batched-bench -m <file> -ngl 99 -fa on -ub 2048 -b 2048 -c 98688 -npp 3276
 The prefill margin is the library GEMM's (WHY, "a wide prefill is the
 library's") and, at depth, the attention's: what 131,072 positions add
 to a 2,048-token pass (13 full layers, 5.8e13 floating-point
-operations) takes 1.17 s here and 1.89 in llama.cpp (`llama-bench`'s two
-depths), about 49 TFLOP/s against 30. A decode step at one sequence reads
+operations) takes 0.87 s here and 1.89 in llama.cpp (`llama-bench`'s two
+depths), about 67 TFLOP/s against 30 (WHY, "at depth a prefill pass is
+its full layers' attention"). A decode step at one sequence reads
 its 14.9 GB of weights in 28.6 ms, 521 GB/s, 86% of the card's measured
 604.5; what is left of that margin is small (WHY, "a decode step is one
 row of a dense model").
+
+### DFlash2 at one sequence
+
+**With its DFlash2 drafter, one sequence decodes 1.29–1.78× as fast as
+without it, the same tokens to the bit, and 1.05–1.27× as fast as
+llama.cpp's own DFlash2 at that one's best draft count**, whose tokens are
+not its plain decoding's. `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`, the
+engine at two drafts a step (WHY, "a drafted step is verified in the
+decode step's own arithmetic"), servers on GPU 0 side by side and taken in
+turn, the engine at the tip of this change. `tools/serving/spec_decode.py`:
+five chat prompts, one at a time, 256 tokens each, greedy, reasoning
+effort low; the rate is tokens after the first over the time from the
+first streamed to the last. Three rounds alternating, the range over
+rounds.
+
+```sh
+llmcuda -m <file> -c 32768 -s 1 [--spec-type spec-dflash --spec-dflash <drafter> --spec-draft-n-max 2]
+llama-server -m <file> -ngl 99 -fa on -c 32768 -np 1 --jinja -md <drafter> -ngld 99 \
+  --spec-type draft-dflash2 --spec-draft-n-max 3
+python3 tools/serving/spec_decode.py --port <port> --max-tokens 256 [--context docs/BENCHMARKS.md]
+```
+
+| Prompt | plain, tok/s | drafted | ratio | drafts kept | llama.cpp drafted | drafted / llama.cpp |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| code | 34.93–34.97 | 50.39–51.55 | 1.44–1.48 | 143 of 222 | 46.51–48.06 | 1.08–1.12 |
+| arithmetic | 34.91–34.99 | 55.97–56.00 | 1.60 | 151 of 205 | 52.52–53.28 | 1.05–1.07 |
+| summary | 34.91–34.93 | 61.99–62.06 | 1.77–1.78 | 162 of 185 | 56.07–56.93 | 1.09–1.11 |
+| list | 34.92–34.96 | 55.55–55.75 | 1.59–1.60 | 151 of 207 | 46.05–49.35 | 1.13–1.21 |
+| prose | 34.87–34.97 | 45.09–45.36 | 1.29–1.30 | 127 of 254 | 35.98–36.90 | 1.24–1.27 |
+| code, 39,936 deep | 27.56–33.48 | 47.07–48.83 | 1.46–1.71 | 142–144 of 222–224 | | |
+| arithmetic, 39,918 deep | 33.39–33.45 | 56.17–56.72 | 1.68–1.70 | 159 of 192 | | |
+| summary, 40,020 deep | 33.30–33.44 | 59.51–59.55 | 1.78–1.79 | 164 of 180 | | |
+| list, 39,910 deep | 33.38–33.41 | 53.23–53.30 | 1.59–1.60 | 153 of 203 | | |
+| prose, 39,906 deep | 33.37–33.40 | 55.09–55.12 | 1.65 | 157 of 196 | | |
+
+- Plain against drafted and drafted against llama.cpp are two sessions of
+  three pairs; the engine's drafted rates in the second were 51.76–52.01,
+  55.88–56.20, 62.27–62.33, 55.88–55.95 and 45.29–45.58, and each ratio is
+  taken within its pair. The deep rows are two pairs, the prompts after
+  the first 120,000 characters of this file; the first pair's plain code
+  run, 27.56, was not seen again (33.48 in the second).
+- Every drafted text is the plain one, byte for byte, at both depths.
+  llama.cpp's drafted text differs from its own plain text on four of the
+  five prompts at every draft count tried.
+- llama.cpp's best: its five rates summed are highest at three drafts
+  (2, 3, 4 and 7 tried once each). Each prompt's own best of the four is
+  49.99 (code, 3), 54.91 (arithmetic, 3), 59.92 (summary, 4), 50.65
+  (list, 2) and 39.79 (prose, 2); against those single runs the engine's
+  drafted rates are 1.01–1.15×. Its plain decoding ran 33.44–33.83 in that
+  hour, the engine's 34.87–34.99, as the standing table has it.
+- Each verify row reads its own position's cache, so at 40,000 positions
+  a two-draft step reads the full layers' caches three times, 1.6 GB
+  against a plain step's 0.53; the drafter's cost does not grow, its
+  windows sliding over 2,048 positions. The deep prompts are other
+  prompts — a document before each — and their answers other text, so a
+  deep ratio is not the shallow one's to compare.
+- Not measured: three sequences drafting together (each drafts and
+  verifies in turn), and 131,072.
 
 ### Three sequences of 524,288 on the card
 
@@ -2233,6 +2295,72 @@ on its piece's width; on ordinary text the two routes agree at cosine
 0.9999999 at every layer, as `hgemm` agrees with itself across a cut
 (`a_wide_piece_through_the_library_follows_hgemm`).
 
+## `muse-glimmer`: at depth a prefill pass is its full layers' attention, so skip what a whole tile does not need and fill the last wave
+
+At 131,072 positions a full layer's 2,048-row prefill attention was 87.6
+ms at 50–52 TFLOP/s, 1,200 ms of a 2,650 ms pass; at 524,288 it is most
+of the pass. Two causes, each measured on the kernel alone
+(`bench_muse_attn`):
+
+- **The softmax was the masked one everywhere.** Every score of every
+  tile was masked, scaled and exponentiated through `exp2f`'s range
+  fix-up, and the 64 output accumulators were rescaled every 32 keys. A
+  tile every row of the block sees whole — at depth, all but the last few
+  — now skips the mask; the scale rides the exponent's subtraction as one
+  `fma`; `ex2.approx.ftz` is the exponent; and the rescale is skipped when
+  no row's maximum moved, a multiplication by exactly one. A full layer
+  86.7–88.0 → 73.8–74.9 ms at 131,072.
+- **The last wave.** 2,048 rows are 512 blocks, one an SM, 7.1 waves of
+  72, and at depth every block costs the same: 2,304 rows took 3.4% longer
+  than 2,048 for 12.5% more work. A block's keys are now cut into up to
+  four runs, each leaving its rows' unnormalized output, maximum and
+  normalizer, merged in run order by a second launch; how many is a
+  function of the shape and the SM count (`MuseKernels::prefill_runs`),
+  whole waves against the merge's traffic: 70.8, 68.3, 67.2 and 66.9 ms
+  for one to four. Sliding layers keep one run.
+
+Together a full layer is 87.6 → 67.1 ms at 131,072 (66 TFLOP/s) and 353.9
+→ 271.5 at 524,288; in the model (`bench_muse 2048 32 1,3 131072`, three
+interleaved pairs) prefill 770–774 → 873–876 tok/s at one sequence and
+746–759 → 840 at three.
+
+## `muse-glimmer`: a drafted step is verified in the decode step's own arithmetic
+
+A DFlash2 block is checked by running `[token, drafts]` through the
+trunk. Here that pass is a decode step's (`MusePass::verify`): the rows go
+through the decode GEMV and the decode attention, which give a row the
+same bits whatever rows are beside it, and each row's table segment
+points at the one sequence's caches at its own position. A verify row's
+logits are the bits a decode step there gives, so the drafter cannot
+change a token — the same bits, not the same argmax within a tolerance
+(`muse_dflash2.rs`). llama.cpp verifies in a batch that is not its decode
+step's arithmetic, and its drafted text differs from its plain text on
+four prompts of five.
+
+The cost is the GEMV's, and it sets the draft count. A step's products —
+52 layers' four and the head — are 26.3 ms at one row (`bench_muse_mma`,
+best of three rounds of ten); at m rows against that, 1.07 at two, 1.20
+at three, 1.75 at four, then 2.14, 2.65, 2.98, and 3.30 at eight. The
+fourth row costs more than the second and third together, and no other
+tile helps there (WHY NOT), so two drafts a step beat three and seven on
+every prompt, and gating them on the drafter's confidence gained
+nothing. The tensor-core product contracts eight rows at 1.66 of the
+GEMV's one row (its own one row costs 1.10), but in another summation
+order: a step verified through it would not be the plain step's bits. It is the drafter's product, not the verifier's.
+
+The drafter's share is small. nsys over a drafted code request at two
+drafts (the 35 of its 112 windows the trace kept): a window — draft, verify, inject — is 40.5 ms of kernels, of which
+the verify pass's GEMV is 31.8 and the rest of the pass 2.3; the drafter's
+products on the integer tensor cores 4.8; its bf16 projections and the
+selector's gate on the fp16 GEMM 0.9; its attention and glue 0.6; its
+candidates 0.04. Two of those were the fp16 GEMM first and cost more than
+they compute (WHY NOT): the narrow taps, keys and values (2.2 ms a window)
+and a top-k of one block a row (0.9). A block is a row's
+`[token, drafts]` only: the drafter's context is a sliding window over
+2,048 positions of tapped rows, so its cost does not grow with the
+sequence; a request that resumes a kept sequence starts it where it
+resumes, since a prefix snapshot does not hold it.
+
 # WHY NOT
 
 Everything below was built or derived far enough to measure, and rejected. It is recorded so it is not re-attempted; several have been proposed twice.
@@ -2840,10 +2968,13 @@ Each row gives the decisive measurement and why it lost.
 | TensorRT-native fp16 projections (`bench_trt_gemm`) | Fast, but outside the fp16 GEMM contract. Summed over the 130 Q8_0 mixer projections of a pass (GPU 0, five rotated rounds, medians): **84.5 / 233.2 ms** at 2,048 / 6,144 tokens with exact-shape profiles and **79.3 / 234.2** with one dynamic profile, against the int8 split path's **143.0 / 414.2** and `hgemm`'s **107.8 / 297.3**. A strongly typed MatMul writes fp16, so `attn_k`/`attn_v` miss the contract on every TensorRT arm (**3.09e-2** against **2.52e-2**), and with fp16 weights so do `attn_gate` (**4.64e-2** against **2.54e-2**) and `attn_qkv` (**2.81e-2** exact, **6.61e-2** dynamic, against **2.52e-2**). Which fp16-weight arms miss moved between two runs of the bench, since the builder picks its tactics by timing; `attn_k`/`attn_v` missed in both. Exact profiles also change a row's result with batch width on all four shapes. Dequantized weights are slower than fp16 ones (INT8 block **88.1**, INT4 per-channel **89.0 ms** at 2,048), and INT4 costs cosine **0.9975**. The projections are **26%** of kernel time in an N=3 2K pass and **20%** across a 32K prefill, so even the fastest arm could have returned only about 12% of a 2K pass and 10% at 32K. The engine's own `hgemm` already returns 3.6–5.5% end to end, with no second runtime (WHY, "on dense projections, fp16 tensor cores beat integer ones"). |
 | `muse-glimmer` decode GEMV with `k` split across a block's warps (two or four warps sharing a group of output rows, their sums added in warp order); the split must be a function of the matrix, not of the width, for a row's bits to stay the same in any batch | nsys, a layer, four warps: at one row the down projection **141 → 130 us** but the qkvg projection 60 → 62; at three rows every narrow shape slower — down **169 → 188**, qkvg **77 → 93**. Whole steps at 16 positions: 28.8 against 29.1–29.3 ms at one row, **38.6 against 35.7–36.6** at three; two warps, no gain at one row and slower at three. Three rows are bound by instructions and L1, not by memory parallelism. The one-row gain is had by staging the activations instead (WHY). |
 | `muse-glimmer` decode GEMV with its activations staged in shared memory (WHY) at two and three rows | nsys, a layer: at two rows the down projection **144.7 → 180.7 us**, gate and up 268 → 295; at three, down 169.0 → 186.5, gate and up 310 → 345, the head 1,476 → 1,650 — every shape slower. Past one row the kernel is bound by its instructions; a barrier a trip leaves a block's warps nothing to hide each other's latency with. The same bits either way, so the form is chosen by width. |
-| `muse-glimmer` decode GEMV tiles other than four output rows a warp at one row and eight past it | nsys, a layer, one row (gate and up / down / qkvg / head): **one** 480 / 248 / 108 / 2,410 us, **two** 294 / 155 / 69 / 1,463, **four** 261 / 142 / 60 / 1,283, **eight** 285 / 157 / 64 / 1,368; three rows: **two** 741 / 385 / 169 / 3,715, **four** 442 / 231 / 105 / 2,195, **eight** 311 / 170 / 77 / 1,482. A tile changes no row's bits, so each width takes its best. |
+| `muse-glimmer` decode GEMV tiles other than four output rows a warp at one row and eight past it | nsys, a layer, one row (gate and up / down / qkvg / head): **one** 480 / 248 / 108 / 2,410 us, **two** 294 / 155 / 69 / 1,463, **four** 261 / 142 / 60 / 1,283, **eight** 285 / 157 / 64 / 1,368; three rows: **two** 741 / 385 / 169 / 3,715, **four** 442 / 231 / 105 / 2,195, **eight** 311 / 170 / 77 / 1,482. At four to eight rows, a verify pass's (`bench_muse_mma`, CUDA events, gate and up / down / QKV and gate / head): **four** a warp 635 / 250 / 150 / 2,863 us at four rows against eight's 476 / 237 / 115 / 2,124, and 1,030 / 509 / 283 / 5,195 at eight against 790 / 411 / 219 / 4,030; **sixteen** 483 / 240 / 128 / 2,335 at four and 3,256 / 1,740 / 791 / 16,893 at eight. A tile changes no row's bits, so each width takes its best. |
 | `muse-glimmer` norms writing the decode GEMV's planes themselves, as SwiGLU and the attention combine do (WHY) | nsys, one row: `muse_post` **11.6 us** with the planes against 6.2 without — at one row it is one block, and the quantization `muse_quant22` spreads over the card is then one SM's. Three interleaved rounds: **30.54–30.56 ms** a step with every producer fused against 30.33–30.38 with none, and 30.14–30.16 with only the many-block producers. |
 | `muse-glimmer` decode attention with shorter or longer splits than 64 keys | nsys, a layer at 2,048 positions, one sequence: before the merge (WHY), splits of 16 keys **30.4 us** and of 32 **18.7** against 17.9 at 64 (at three sequences 86.7 and 50.0 against 37.8); after it, 128 keys **17.2** and 256 **23.8** against 13.7. A split's fixed cost dominates one way and a split's length the other. |
 | `muse-glimmer` prefill pieces under 512 rows through the library (WHY) | `bench_muse_gemm`, a layer's four projections, binary16 conversion counted: **6.02 ms against 4.67** through `hgemm` at 256 rows (gate and up 3.39 against 2.38, down 1.62 against 1.27), 8.73 against 9.15 at 512. The conversion is a fixed 2.5 ms a layer, the matrices' bytes at 490 GB/s, which a narrow piece's contraction does not pay back. |
+| `muse-glimmer` DFlash2's narrow products on the fp16 GEMM | nsys over a drafted request at two drafts: a verify pass's five taps and an injection's keys and values (three rows) through `hgemm`, the Q4_K matrix converted to binary16 every call, **144 us a call, 2.16 ms of a 43.3 ms window**; on `MuseKernels::mma` over the same rows, 0.06 ms of fp16 GEMM left (prefill pieces) and 0.6 ms more of the tensor-core product. The conversion is the matrix's bytes at full width, which three rows do not pay back. |
+| `muse-glimmer` DFlash2 candidates by `df2_top_k`, one block a row | nsys: **883 us a call**, a block of two or three rows on as many SMs walking 202,048 logits; `MuseKernels::top_k`'s parts of 2,048 over (parts, rows) and a merge, 26 + 18 us, the same candidates in the same order (`muse_kernels_differential`). |
+| `muse-glimmer` DFlash2 at more than two drafts a step, or ended early by the selector's confidence (`--spec-draft-p-min`) | `spec_decode.py`, single runs, speedup over one plain run on code / arithmetic / summary / list / prose: **two drafts 1.52–1.56 / 1.64–1.69 / 1.81–1.87 / 1.61–1.66 / 1.30–1.34** (three runs, summed 7.88–8.12); three 1.46 / 1.60 / 1.71 / 1.42 / 1.16 (7.35); two at p-min 0.5 1.58 / 1.65 / 1.80 / 1.61 / 1.27 (7.91); three at 0.7 1.58 / 1.64 / 1.72 / 1.54 / 1.24 (7.72); seven at 0.9 1.39 / 1.59 / 1.69 / 1.42 / 1.01 (7.10). Seven ungated, on a build whose drafter still ran its narrow products on the fp16 GEMM: 0.94 / 1.16 / 1.46 / 0.95 / 0.70, against two's 1.47 / 1.60 / 1.76 / 1.57 / 1.26 on that build. A verify pass's fourth row costs 0.55 of a one-row step's products and the fifth to eighth 1.55 more (WHY); a draft past the second is kept too seldom to pay for its row. The gate won code by 0.02 over two drafts' best run, inside two's own spread, and lost or tied elsewhere: nothing to turn on by default. |
 
 ## Rejected on arithmetic, before building
 

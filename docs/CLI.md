@@ -258,7 +258,7 @@ weight-read pass. It ships as `none`.
 | `ngram-map-k` | llama.cpp's key-n-gram map, drafting from the newest key match | works; see below |
 | `ngram-map-k4v` | as `ngram-map-k`, but tracking four continuations per key and drafting only a dominant one | works; see below |
 | `draft-mtp` | the model's own multi-token-prediction head | works; see below |
-| `spec-dflash` | a trained block drafter in a separate GGUF (`--spec-dflash`): DFlash for `qwen35moe`, DSpark for `inkling2_loop`, DFlash2 for `qwen4exp` (HIP build) | works; see below |
+| `spec-dflash` | a trained block drafter in a separate GGUF (`--spec-dflash`): DFlash for `qwen35moe`, DSpark for `inkling2_loop`, DFlash2 for `qwen4exp` (HIP build) and `muse-glimmer` | works; see below |
 
 Whatever the type, **the output is the same**. A drafted token is accepted
 only if it equals the token the target model itself chose there — its argmax
@@ -602,6 +602,41 @@ llmcuda-hip -m Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf --spec-type spec-dflas
   level on code and 10–15% behind on prose; without the gate it is behind
   on everything but the copy. See
   [TOOLCHAIN.md](TOOLCHAIN.md#qwen4exp-on-this-card).
+
+**On `muse-glimmer` the drafter is DFlash2 too**, on the CUDA build
+(`dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`, from the model's own
+repository): the same five-layer form, its block seeing itself whole
+rather than causally. It is the only decoder this model takes.
+[MODEL.md](MODEL.md#drafting-dflash2) describes it.
+
+```sh
+llmcuda -m Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf --spec-type spec-dflash \
+  --spec-dflash dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf --spec-draft-n-max 2
+```
+
+- **Two drafts a step is the setting.** The trunk checks a block in the
+  decode step's own arithmetic, whose cost jumps at the fourth row: 3 and
+  7 were slower on every prompt measured. A `--spec-draft-p-min` (0.5 at
+  two drafts, 0.7 at three, 0.9 at seven) gained nothing over two drafts
+  without it. The default of 3 works and is slower. Most it takes is 7.
+- **It changes no token.** Each row of the verify pass has the logits a
+  decode step at its position has, to the bit, not merely the same argmax,
+  so a drafted request emits what a plain one does.
+- Each sequence's verify pass is its own, so sequences that draft step
+  one after another, not as rows of one pass; it was measured at one
+  sequence only.
+- A prefix snapshot does not hold the drafter's context. A request that
+  resumes a kept sequence starts the drafter's context where it resumes,
+  with nothing before it.
+- It costs 1.55 GiB of weights (the selector's two tables are read from
+  the file's mapping), 121 MiB a sequence, and a pass's tapped rows, 136
+  MiB at 2,048-row prefill pieces; preflight counts all three. Its layers'
+  windows slide over the last 2,048 positions, so the drafter costs the
+  same at any depth and only a prompt's last window is given to it.
+
+With it, one sequence decodes 1.29–1.78× as fast on the prompts measured,
+1.46–1.79× at 40,000 positions, and ahead of llama.cpp's DFlash2 at its
+best draft count: [BENCHMARKS.md](BENCHMARKS.md#dflash2-at-one-sequence).
 
 ## Validation happens at preflight, not at first request
 

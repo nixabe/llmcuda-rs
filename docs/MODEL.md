@@ -1437,7 +1437,54 @@ no off. The template writes the BOS itself.
   for this architecture. Prefix reuse by `qwen4exp`'s route: an ended
   sequence stays resident, with host checkpoints of its rings at the
   retention boundaries it passed.
+- **Drafting**: a DFlash2 drafter (below), `llmcuda_engine::muse::dflash2`.
 - **Not implemented**, and refused at startup or admission rather than
-  approximated: speculative decoding (no drafter; `--spec-type none`),
+  approximated: speculative decoding by anything but the DFlash2 drafter,
   images (`--mmproj`), a quantized KV cache, the shared prefix tree's
   snapshots, decision requests, and every matrix format but Q4_K.
+
+## Drafting (DFlash2)
+
+`dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` (`general.architecture =
+dflash` with a `selector_hidden` tensor, `llmcuda_model::dflash2`) is the
+[`qwen4exp` drafter](#dflash2)'s form at this model's width: five layers,
+6,656 wide, 32 query and 8 key-value heads of 128, an FFN of 19,968,
+every window sliding over 2,048 positions, NEOX rotation with base
+500,000 over the whole head. Three things differ:
+
+- **Its taps are layer inputs.** `target_layers` is `[2, 14, 26, 38,
+  50]`, and llama.cpp's `muse-glimmer` graph names a tap
+  `t_layer_inp[il] = inpL`: what the layer reads, the residual stream
+  after the layer before it. `fc` (Q4_K) is cut into its five taps'
+  columns at load, and each is applied after trunk layer `il - 1`.
+- **Its block sees itself whole** (`dflash.attention.causal = false`):
+  every row of `[last token, mask × n]` reads every row of the block and
+  the context its window reaches, as llama.cpp's mask for this file does.
+  `Dflash2Config` requires this form of a `muse-glimmer` drafter and the
+  causal one of a `qwen4exp` drafter.
+- **Its logits are raw.** The trunk's logits are scaled and soft-capped;
+  the file carries neither key, and llama.cpp applies a drafter's own, so
+  the trunk's output matrix is applied to the block's rows without them.
+
+The products of a block's rows (sixteen at most) and of the trunk's head
+over them are the integer tensor-core product, `MuseKernels::mma`; so are a
+verify pass's taps and its rows' keys and values. A prefill piece's are
+the fp16 GEMM. The two convolution projections and the selector's gate,
+which the file stores in bf16, are the fp16 GEMM at any width. Attention
+is the generic decode kernel at the drafter's geometry, a call a row; the
+candidates are `MuseKernels::top_k`, and the selector's walk is the
+`qwen4exp` drafter's, on the host.
+
+**The trunk checks a block in the decode step's arithmetic.**
+`MusePass::verify` runs `[token, drafts]` of one sequence as the rows of a
+decode step, each row's table segment the sequence's own caches at its
+position: the GEMV and the decode attention give a row the same bits
+whatever rows are beside it, so every row's logits are the ones a decode
+step there would give. The rows not kept are taken back in place
+(`MuseState::rewind_in_place`); `MuseState` keeps how far it has written,
+so a ring slot a rejected row overwrote counts against the rings' slack.
+A drafted step never spans a retention boundary.
+
+Measured: [BENCHMARKS.md](BENCHMARKS.md#dflash2-at-one-sequence).
+Tested: the verify pass against decode steps, and served tokens with the
+drafter against without (`muse_dflash2.rs`).

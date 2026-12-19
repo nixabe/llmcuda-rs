@@ -1,5 +1,5 @@
-//! The DFlash2 drafter trained for Qwen4-35B-A3B: the shape this engine
-//! reads from its GGUF.
+//! The DFlash2 drafters trained for Qwen4-35B-A3B and for Muse Glimmer 1.5:
+//! the shape this engine reads from their GGUFs.
 //!
 //! DFlash2 is a block drafter of the DFlash family ([`crate::dflash`]): a
 //! small dense transformer reads `[last token, mask x n]` over a context it
@@ -7,7 +7,10 @@
 //! own hidden states — and proposes the block in one pass. It differs from
 //! the first DFlash in three ways:
 //!
-//! - its attention is causal, and every layer's window slides;
+//! - every layer's window slides, and its attention may be causal (the
+//!   Qwen4 drafter's) or see the whole block (the Muse drafter's,
+//!   `dflash.attention.causal = false`: a row reads every row of its block
+//!   and the context its window reaches);
 //! - each layer's attention and feed-forward are wrapped in a *dynamic
 //!   convolution* over the block: a projection of the sublayer's normalized
 //!   input (`attn_conv_proj`, `ffn_conv_proj`) gives every position a
@@ -31,14 +34,20 @@
 //! (`common_speculative_impl_draft_dflash2`). Which of the target's rows a
 //! tap names is from unslothai/llama.cpp PR 544: for Qwen4-35B-A3B the
 //! mixed rows a tapped layer's block reads (`attn_mix.cur`), not the mean
-//! of its streams.
+//! of its streams. For `muse-glimmer` a tap is a layer's input, the residual
+//! stream (llama.cpp `79513e8`, `src/models/muse-glimmer.cpp`:
+//! `t_layer_inp[il] = inpL`), and the file
+//! (`dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`) has no
+//! `dflash.rope.dimension_count`: the rotation is over all of a head, as
+//! llama.cpp's `n_rot` defaults.
 
 use llmcuda_gguf::GgufFile;
 
 use crate::ConfigLoadError;
 use crate::metadata::Metadata;
 
-/// Configuration of a DFlash2 drafter for a `qwen4exp` target.
+/// Configuration of a DFlash2 drafter for a `qwen4exp` or `muse-glimmer`
+/// target.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Dflash2Config {
     /// Dense transformer blocks.
@@ -59,6 +68,9 @@ pub struct Dflash2Config {
     pub rope_theta: f32,
     /// A row attends keys fewer than this many positions behind it.
     pub sliding_window: u32,
+    /// Whether a row of the block reads only the rows before it; without,
+    /// it reads all of them.
+    pub causal: bool,
     /// The target layers whose block input the drafter reads, in the order
     /// the shared projection (`fc`) takes them.
     pub target_layers: Vec<u32>,
@@ -86,19 +98,21 @@ impl Dflash2Config {
             && file.tensor("selector_hidden.weight").is_some()
     }
 
-    /// Read the drafter and check it against the `qwen4exp` target it will
-    /// draft for. Refuses every variant this engine has no path for rather
-    /// than drafting wrongly from it.
+    /// Read the drafter and check it against the target it will draft for:
+    /// `qwen4exp`, whose path runs the causal block, or `muse-glimmer`,
+    /// whose path runs the block that sees itself whole. Refuses every
+    /// variant this engine has no path for rather than drafting wrongly
+    /// from it.
     pub fn from_gguf(
         file: &GgufFile,
         target: &crate::ModelConfig,
     ) -> Result<Self, ConfigLoadError> {
         let m = Metadata(file);
         m.text("general.architecture", crate::dflash::DFLASH_ARCHITECTURE)?;
-        if target.qwen4.is_none() {
+        if target.qwen4.is_none() && target.muse.is_none() {
             return Err(Metadata::error(
                 "general.architecture",
-                "this DFlash2 path drafts for a qwen4exp target",
+                "DFlash2 drafts here for a qwen4exp or muse-glimmer target",
             ));
         }
         // Variants with no path here, named by what marks them.
@@ -130,10 +144,7 @@ impl Dflash2Config {
             "blk.0.attn_v.weight",
         ] {
             if file.tensor(name).is_none() {
-                return Err(Metadata::error(
-                    name,
-                    "missing: this path reads the Qwen4 DFlash2 layout",
-                ));
+                return Err(Metadata::error(name, "missing: not the DFlash2 layout"));
             }
         }
         // Scales and caps this path does not apply: refused unless they
@@ -163,13 +174,24 @@ impl Dflash2Config {
         {
             return Err(Metadata::error("dflash.hidden_act", "expected silu"));
         }
-        if !matches!(
-            file.get("dflash.attention.causal"),
-            Some(llmcuda_gguf::GgufValue::Bool(true))
-        ) {
+        let causal = match file.get("dflash.attention.causal") {
+            Some(llmcuda_gguf::GgufValue::Bool(causal)) => *causal,
+            _ => {
+                return Err(Metadata::error(
+                    "dflash.attention.causal",
+                    "required bool missing or malformed",
+                ));
+            }
+        };
+        // Each target's path runs one form of the block.
+        if causal != target.qwen4.is_some() {
             return Err(Metadata::error(
                 "dflash.attention.causal",
-                "this path runs the causal DFlash2 block",
+                if causal {
+                    "this target's path runs the block that sees itself whole"
+                } else {
+                    "this target's path runs the causal block"
+                },
             ));
         }
         let swa = file
@@ -215,6 +237,7 @@ impl Dflash2Config {
             rms_eps: m.float("dflash.attention.layer_norm_rms_epsilon")?,
             rope_theta: m.float("dflash.rope.freq_base")?,
             sliding_window: m.positive("dflash.attention.sliding_window")?,
+            causal,
             target_layers,
             block_size: m.positive("dflash.block_size")?,
             conv_kernel: m.positive("dflash.conv_kernel_size")?,
@@ -241,9 +264,13 @@ impl Dflash2Config {
                 "invalid block size, target taps or mask token, or a layer whose window does not slide",
             ));
         }
+        let rotated = match file.get("dflash.rope.dimension_count") {
+            None => c.head_dim,
+            Some(_) => m.positive("dflash.rope.dimension_count")?,
+        };
         if !c.num_q_heads.is_multiple_of(c.num_kv_heads)
             || c.head_dim != m.positive("dflash.attention.value_length")?
-            || c.head_dim != m.positive("dflash.rope.dimension_count")?
+            || c.head_dim != rotated
             || !c.head_dim.is_multiple_of(2)
         {
             return Err(Metadata::error(
@@ -317,6 +344,7 @@ mod tests {
             rms_eps: 1e-6,
             rope_theta: 1e7,
             sliding_window: 2048,
+            causal: true,
             target_layers: vec![20, 24, 28, 32, 36],
             block_size: 8,
             conv_kernel: 2,
@@ -339,5 +367,36 @@ mod tests {
         assert_eq!(c.cache_rows(512), 2048 + 1040);
         // Five layers of binary16 keys and values, 1 KiB a position.
         assert_eq!(c.context_bytes(512), 5 * 3088 * 1024);
+    }
+
+    /// The shipped `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`, transcribed.
+    #[test]
+    fn the_muse_drafter_s_derived_shapes() {
+        let c = Dflash2Config {
+            num_layers: 5,
+            hidden_size: 6656,
+            num_q_heads: 32,
+            num_kv_heads: 8,
+            head_dim: 128,
+            ffn_size: 19968,
+            rms_eps: 1e-5,
+            rope_theta: 5e5,
+            sliding_window: 2048,
+            causal: false,
+            target_layers: vec![2, 14, 26, 38, 50],
+            block_size: 16,
+            conv_kernel: 2,
+            conv_group: 16,
+            selector_rank: 256,
+            selector_top_k: 16,
+            mask_token: 201_818,
+            vocab_size: 202_048,
+        };
+        assert_eq!(c.q_dim(), 4096);
+        assert_eq!(c.kv_dim(), 1024);
+        assert_eq!(c.max_draft_tokens(), 15);
+        assert_eq!(c.conv_dim(), 1664);
+        // Five layers of binary16 keys and values, 4 KiB a position.
+        assert_eq!(c.context_bytes(2048), 5 * (2048 + 2 * 2064) * 4096);
     }
 }

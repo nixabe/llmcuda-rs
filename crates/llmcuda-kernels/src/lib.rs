@@ -55,6 +55,7 @@ pub mod iq_grids;
 pub mod mma;
 pub mod moe;
 pub mod mrope;
+pub mod muse;
 pub mod norm;
 pub mod quant;
 pub mod qwen4;

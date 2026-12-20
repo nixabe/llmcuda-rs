@@ -1,9 +1,10 @@
 //! Launchers for the `muse-glimmer` kernels (Muse Glimmer 1.5).
 //!
 //! The model's contractions at prefill width run on [`super::hgemm`], or on
-//! the vendor library over the binary16 a Q4_K matrix becomes here
-//! ([`MuseKernels::q4k_half`]); what is here besides is everything between
-//! them, the decode-width Q4_K product, and attention. The CPU references are `llmcuda_kernels::muse`,
+//! the vendor library over the binary16 a Q4_K or IQ4_XS matrix becomes
+//! here ([`MuseKernels::half`]); what is here besides is everything between
+//! them, the decode-width products over either format ([`MuseWeight`]),
+//! and attention. The CPU references are `llmcuda_kernels::muse`,
 //! `llmcuda_kernels::norm` and `llmcuda_kernels::quant`; each method names
 //! what it computes. Shapes are row-major `[rows][width]` unless said
 //! otherwise.
@@ -157,6 +158,7 @@ const SRC: &str = concat!(
     "\n",
     include_str!("ops.cuh"),
     include_str!("attn.cuh"),
+    include_str!("../iq4.cuh"),
     include_str!("gemv.cuh"),
     include_str!("half.cuh"),
     include_str!("mma.cuh")
@@ -252,6 +254,33 @@ pub struct Gate<'a> {
     pub offset: usize,
 }
 
+/// A matrix the decode and verify products and [`MuseKernels::half`] take,
+/// by format. A bare byte slice is a Q4_K matrix.
+#[derive(Debug, Clone, Copy)]
+pub enum MuseWeight<'a> {
+    /// Q4_K `[rows][k]`, the file's layout (144 bytes per 256 weights).
+    Q4K(&'a CudaSlice<u8>),
+    /// IQ4_XS `[rows][k]` (136 bytes per 256 weights) with each
+    /// sub-block's indices in sequence order
+    /// ([`super::hgemm::iq4xs_sequential`]).
+    Iq4Xs(&'a CudaSlice<u8>),
+}
+
+impl<'a> From<&'a CudaSlice<u8>> for MuseWeight<'a> {
+    fn from(bytes: &'a CudaSlice<u8>) -> Self {
+        Self::Q4K(bytes)
+    }
+}
+
+impl<'a> MuseWeight<'a> {
+    fn parts(self) -> (&'a CudaSlice<u8>, usize, usize) {
+        match self {
+            Self::Q4K(b) => (b, 0, 144),
+            Self::Iq4Xs(b) => (b, 1, super::hgemm::IQ4_XS_BYTES),
+        }
+    }
+}
+
 /// The `muse-glimmer` kernel set.
 pub struct MuseKernels {
     embed: CudaFunction,
@@ -263,16 +292,18 @@ pub struct MuseKernels {
     argmax: CudaFunction,
     top_k: [CudaFunction; 2],
     quant22: CudaFunction,
-    gemv: [(CudaFunction, usize); GEMV_MAX_ROWS],
-    /// `[mt - 1]`: the tensor-core product at up to `8 mt` rows of
-    /// activations.
-    /// By block (four warps, eight), then by tiles of eight rows.
-    mma: [[CudaFunction; 2]; 2],
+    /// By format (Q4_K, IQ4_XS), then by rows of activations.
+    gemv: [[(CudaFunction, usize); GEMV_MAX_ROWS]; 2],
+    /// The tensor-core product: by format (Q4_K, IQ4_XS), by block (four
+    /// warps, eight), then by tiles of eight rows (`[mt - 1]`, up to `8 mt`
+    /// rows of activations).
+    mma: [[[CudaFunction; 2]; 2]; 2],
     attn_prefill: CudaFunction,
     attn_prefill_combine: CudaFunction,
     attn_decode: CudaFunction,
     attn_combine: CudaFunction,
-    q4k_half: CudaFunction,
+    /// By format (Q4_K, IQ4_XS).
+    half: [CudaFunction; 2],
     /// The card's multiprocessors, which set how many runs a prefill
     /// attention launch is cut into.
     sms: usize,
@@ -351,40 +382,49 @@ impl MuseKernels {
             top_k: [k("muse_top_k_part")?, k("muse_top_k_merge")?],
             quant22: k("muse_quant22")?,
             gemv: {
-                let tile = |r: usize| -> Result<(CudaFunction, usize), InklingError> {
+                let tile = |f: &str, r: usize| -> Result<(CudaFunction, usize), InklingError> {
                     let rpw = GEMV_TILES[r - 1];
                     // One row stages its activations (`gemv.cuh`).
                     let tag = if r == 1 { "_staged" } else { "" };
-                    Ok((k(&format!("muse_gemv_q4k_r{r}_w{rpw}{tag}"))?, rpw))
+                    Ok((k(&format!("muse_gemv_{f}_r{r}_w{rpw}{tag}"))?, rpw))
                 };
-                [
-                    tile(1)?,
-                    tile(2)?,
-                    tile(3)?,
-                    tile(4)?,
-                    tile(5)?,
-                    tile(6)?,
-                    tile(7)?,
-                    tile(8)?,
-                ]
+                let set = |f: &str| -> Result<[(CudaFunction, usize); GEMV_MAX_ROWS], InklingError> {
+                    Ok([
+                        tile(f, 1)?,
+                        tile(f, 2)?,
+                        tile(f, 3)?,
+                        tile(f, 4)?,
+                        tile(f, 5)?,
+                        tile(f, 6)?,
+                        tile(f, 7)?,
+                        tile(f, 8)?,
+                    ])
+                };
+                [set("q4k")?, set("iq4")?]
             },
             mma: {
                 // The stage is dynamic: asking for the carveout up front is
                 // what lets the scheduler place a block an SM past the
                 // default ceiling's count (four at one row, against seven).
-                let f = |mt: usize, w: usize| -> Result<CudaFunction, InklingError> {
-                    let f = k(&format!("muse_mma_q4k_m{mt}_w{w}"))?;
+                let f = |q: &str, mt: usize, w: usize| -> Result<CudaFunction, InklingError> {
+                    let f = k(&format!("muse_mma_{q}_m{mt}_w{w}"))?;
                     Cuda::reserve_dynamic_shared_memory(&f, (8 * mt * MMA_STAGE_ROW) as u32)?;
                     Ok(f)
                 };
                 let [narrow, wide] = MMA_WARPS;
-                [[f(1, narrow)?, f(2, narrow)?], [f(1, wide)?, f(2, wide)?]]
+                let set = |q: &str| -> Result<[[CudaFunction; 2]; 2], InklingError> {
+                    Ok([
+                        [f(q, 1, narrow)?, f(q, 2, narrow)?],
+                        [f(q, 1, wide)?, f(q, 2, wide)?],
+                    ])
+                };
+                [set("q4k")?, set("iq4")?]
             },
             attn_prefill: k("muse_attn_prefill")?,
             attn_prefill_combine: k("muse_attn_prefill_combine")?,
             attn_decode: k("muse_attn_decode")?,
             attn_combine: k("muse_attn_combine")?,
-            q4k_half: k("muse_q4k_half")?,
+            half: [k("muse_q4k_half")?, k("muse_iq4xs_half")?],
             sms: ctx
                 .attribute(
                     cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
@@ -741,31 +781,32 @@ impl MuseKernels {
         Ok(())
     }
 
-    /// Rows `row0 .. row0 + n_rows` of a Q4_K matrix `w` `[..][k]`, the
-    /// file's layout, as binary16 `out` `[n_rows][k]`: the values the
-    /// tensor-core GEMM (`hgemm`) stages them as, for a library GEMM to
-    /// contract. `k` is a multiple of 256.
+    /// Rows `row0 .. row0 + n_rows` of a matrix `w` `[..][k]` as binary16
+    /// `out` `[n_rows][k]`: the values the tensor-core GEMM (`hgemm`)
+    /// stages them as, for a library GEMM to contract. `k` is a multiple
+    /// of 256.
     #[allow(clippy::too_many_arguments)]
-    pub fn q4k_half(
+    pub fn half<'a>(
         &self,
         stream: &Arc<CudaStream>,
-        w: &CudaSlice<u8>,
+        w: impl Into<MuseWeight<'a>>,
         row0: usize,
         out: &mut CudaSlice<u16>,
         n_rows: usize,
         k: usize,
     ) -> Result<(), InklingError> {
+        let (w, format, block) = w.into().parts();
         if !k.is_multiple_of(256) {
-            return Err(InklingError::Shape("a Q4_K row is whole superblocks"));
+            return Err(InklingError::Shape("a row of whole superblocks"));
         }
-        need("q4k_half w", w.len(), (row0 + n_rows) * k / 256 * 144)?;
-        need("q4k_half out", out.len(), n_rows * k)?;
+        need("half w", w.len(), (row0 + n_rows) * k / 256 * block)?;
+        need("half out", out.len(), n_rows * k)?;
         let subblocks = n_rows * k / 32;
         if subblocks == 0 {
             return Ok(());
         }
         let (row0_i, sub_i, k_i) = (row0 as i64, subblocks as i64, k as i32);
-        let mut l = Cuda::launch(stream, &self.q4k_half);
+        let mut l = Cuda::launch(stream, &self.half[format]);
         l.arg(w).arg(&mut *out).arg(&row0_i).arg(&sub_i).arg(&k_i);
         // SAFETY: a thread a sub-block below `subblocks`, each reading its
         // superblock of rows `row0 ..` and writing its 32 outputs, inside the
@@ -805,34 +846,35 @@ impl MuseKernels {
 
     /// `y[r][n] = sum_k x[r][k] w[n][k]` for `rows` (at most eight) rows of
     /// activations, as `planes` holds them (a producer's, or
-    /// [`Self::quantize`]'s), and a Q4_K matrix `w` `[n_rows][k]`, the
-    /// file's layout, contracted on integer dot products (`gemv.cuh`). A
-    /// row's result does not depend on the rows beside it. `n_rows` is a
-    /// multiple of [`GEMV_ROWS`], and `k` of 512 (a trip's two superblocks).
+    /// [`Self::quantize`]'s), and a matrix `w` `[n_rows][k]`, contracted on
+    /// integer dot products (`gemv.cuh`). A row's result does not depend on
+    /// the rows beside it. `n_rows` is a multiple of [`GEMV_ROWS`], and `k`
+    /// of 512 (a trip's two superblocks).
     #[allow(clippy::too_many_arguments)]
-    pub fn gemv(
+    pub fn gemv<'a>(
         &self,
         stream: &Arc<CudaStream>,
-        w: &CudaSlice<u8>,
+        w: impl Into<MuseWeight<'a>>,
         planes: &Act22,
         y: &mut CudaSlice<f32>,
         rows: usize,
         n_rows: usize,
         k: usize,
     ) -> Result<(), InklingError> {
+        let (w, format, block) = w.into().parts();
         if rows > GEMV_MAX_ROWS || !k.is_multiple_of(512) || !n_rows.is_multiple_of(GEMV_ROWS) {
             return Err(InklingError::Shape(
-                "at most eight rows against pairs of Q4_K blocks, a multiple of eight of them",
+                "at most eight rows against pairs of superblocks, a multiple of eight of them",
             ));
         }
-        need("gemv w", w.len(), n_rows * (k / 256) * 144)?;
+        need("gemv w", w.len(), n_rows * (k / 256) * block)?;
         need("gemv planes", planes.elements, rows * k)?;
         need("gemv y", y.len(), rows * n_rows)?;
         if rows == 0 || n_rows == 0 {
             return Ok(());
         }
         let (n_i, k_i) = (n_rows as i32, k as i32);
-        let (f, rpw) = &self.gemv[rows - 1];
+        let (f, rpw) = &self.gemv[format][rows - 1];
         let mut l = Cuda::launch(stream, f);
         l.arg(w)
             .arg(&planes.hi)
@@ -857,28 +899,30 @@ impl MuseKernels {
     }
 
     /// `y[r][n] = sum_k x[r][k] w[n][k]` for `rows` (at most
-    /// [`MMA_MAX_ROWS`]) rows of activations in `planes` and a Q4_K matrix
-    /// `w` `[n_rows][k]`, on integer tensor cores (`mma.cuh`):
-    /// `llmcuda_kernels::muse::q4k_planes_product` bit for bit, so a row's
-    /// result does not depend on the rows beside it. `n_rows` is a multiple
-    /// of eight and `k` of 256.
+    /// [`MMA_MAX_ROWS`]) rows of activations in `planes` and a matrix `w`
+    /// `[n_rows][k]`, on integer tensor cores (`mma.cuh`):
+    /// `llmcuda_kernels::muse::q4k_planes_product`, or
+    /// `iq4xs_planes_product`, bit for bit, so a row's result does not
+    /// depend on the rows beside it. `n_rows` is a multiple of eight and `k`
+    /// of 256.
     #[allow(clippy::too_many_arguments)]
-    pub fn mma(
+    pub fn mma<'a>(
         &self,
         stream: &Arc<CudaStream>,
-        w: &CudaSlice<u8>,
+        w: impl Into<MuseWeight<'a>>,
         planes: &Act22,
         y: &mut CudaSlice<f32>,
         rows: usize,
         n_rows: usize,
         k: usize,
     ) -> Result<(), InklingError> {
+        let (w, format, block) = w.into().parts();
         if rows > MMA_MAX_ROWS || !k.is_multiple_of(256) || !n_rows.is_multiple_of(8) {
             return Err(InklingError::Shape(
-                "at most sixteen rows against whole Q4_K blocks, a multiple of eight of them",
+                "at most sixteen rows against whole superblocks, a multiple of eight of them",
             ));
         }
-        need("mma w", w.len(), n_rows * (k / 256) * 144)?;
+        need("mma w", w.len(), n_rows * (k / 256) * block)?;
         need("mma planes", planes.elements, rows * k)?;
         need("mma y", y.len(), rows * n_rows)?;
         if rows == 0 || n_rows == 0 {
@@ -888,7 +932,7 @@ impl MuseKernels {
         // A function of the shape, never of the rows' contents.
         let form = usize::from(rows > MMA_WIDE_ROWS && n_rows >= MMA_WIDE_OUTPUTS);
         let warps = MMA_WARPS[form];
-        let mut l = Cuda::launch(stream, &self.mma[form][rows.div_ceil(8) - 1]);
+        let mut l = Cuda::launch(stream, &self.mma[format][form][rows.div_ceil(8) - 1]);
         l.arg(w)
             .arg(&planes.hi)
             .arg(&planes.mid)

@@ -66,3 +66,58 @@ extern "C" __global__ void __launch_bounds__(256) muse_q4k_half(
         o[2 * h + 1] = b;
     }
 }
+
+// ---- IQ4_XS to binary16 --------------------------------------------------
+//
+// A thread a 32-element sub-block, indices in sequence order (`iq4.cuh`):
+// the step `d * (ls - 32)` rounded once to fp16, then each table value
+// times it -- `hgemm`'s FMT 8 staging, through `hg_dequant4`'s
+// instructions (copied here), so a weight is the same fp16 value through
+// either path.
+
+__device__ __forceinline__ void muse_dequant4(unsigned q, unsigned s2, unsigned& lo, unsigned& hi) {
+    q ^= 0x80808080u;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(lo) : "r"(q), "r"(0x64646464u), "r"(0x5150u));
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(hi) : "r"(q), "r"(0x64646464u), "r"(0x5352u));
+    asm("sub.rn.f16x2 %0, %0, %1;" : "+r"(lo) : "r"(0x64806480u));
+    asm("sub.rn.f16x2 %0, %0, %1;" : "+r"(hi) : "r"(0x64806480u));
+    asm("mul.rn.f16x2 %0, %0, %1;" : "+r"(lo) : "r"(s2));
+    asm("mul.rn.f16x2 %0, %0, %1;" : "+r"(hi) : "r"(s2));
+}
+
+extern "C" __global__ void __launch_bounds__(256) muse_iq4xs_half(
+    const unsigned char* __restrict__ w,
+    unsigned short* __restrict__ out,
+    long long row0,
+    long long subblocks,
+    int k
+) {
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= subblocks) return;
+    const int per_row = k >> 5;
+    const long long n = i / per_row;
+    const int kb = (int)(i - n * per_row);
+    const int js = kb & 7;
+    const unsigned char* p = w + ((row0 + n) * (k >> 8) + (kb >> 3)) * 136;
+    const uint2 hd = *(const uint2*)p;
+    const float dl = muse_h2f(hd.x & 0xFFFFu) * (float)iq4_scale(hd.x, hd.y, js);
+    unsigned short sh;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(sh) : "f"(dl));
+    const unsigned s2 = (unsigned)sh | ((unsigned)sh << 16);
+    const uint2* qs = (const uint2*)(p + 8 + 16 * js);
+    uint4* o = (uint4*)(out + n * k + kb * 32);
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const uint2 v = qs[h];
+        unsigned c0, c1, c2, c3;
+        iq4_lookup8(v.x, c0, c1);
+        iq4_lookup8(v.y, c2, c3);
+        uint4 a, b;
+        muse_dequant4(c0, s2, a.x, a.y);
+        muse_dequant4(c1, s2, a.z, a.w);
+        muse_dequant4(c2, s2, b.x, b.y);
+        muse_dequant4(c3, s2, b.z, b.w);
+        o[2 * h] = a;
+        o[2 * h + 1] = b;
+    }
+}

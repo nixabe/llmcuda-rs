@@ -319,3 +319,175 @@ MUSE_GEMV_I22(5, 8)
 MUSE_GEMV_I22(6, 8)
 MUSE_GEMV_I22(7, 8)
 MUSE_GEMV_I22(8, 8)
+
+// ---------------------------------------------------------------------------
+// The same product over IQ4_XS, its indices in sequence order (`iq4.cuh`).
+//
+// A thread takes sixteen adjacent weights, half a sub-block: lanes `2 j`
+// and `2 j + 1` of a half-warp share sub-block `j` of a superblock, and a
+// warp two superblocks a trip, as above. Its eight index bytes become four
+// words of table values once, for every row of activations; a row's
+// planes are then one 16-byte load each, against twelve 4-byte loads for
+// Q4_K, whose thread spans two sub-blocks sixteen elements apart. The
+// format has one scale a sub-block and no minimum, so a thread scales one
+// dot product a row and the planes' sums go unread.
+//
+// Sixteen products of table values up to 127 with 22-bit activations can
+// pass 2^31, so the dot is formed as `fma(h, 65536, 256 m + l)` in fp32 from
+// the high plane's sum and the two lower planes' (each exact), the second
+// rounded first -- `llmcuda_kernels::muse::iq4xs_planes_product`'s form,
+// here over half a sub-block.
+// ---------------------------------------------------------------------------
+
+__device__ __forceinline__ float muse_iq4_dot(const unsigned (&c)[4], uint4 uh, uint4 um, uint4 ul) {
+    const int h = muse_dp4a_ss(c[3], uh.w, muse_dp4a_ss(c[2], uh.z,
+                  muse_dp4a_ss(c[1], uh.y, muse_dp4a_ss(c[0], uh.x, 0))));
+    const int m = muse_dp4a_su(c[3], um.w, muse_dp4a_su(c[2], um.z,
+                  muse_dp4a_su(c[1], um.y, muse_dp4a_su(c[0], um.x, 0))));
+    const int l = muse_dp4a_su(c[3], ul.w, muse_dp4a_su(c[2], ul.z,
+                  muse_dp4a_su(c[1], ul.y, muse_dp4a_su(c[0], ul.x, 0))));
+    return __fmaf_rn(__int2float_rn(h), 65536.0f, __int2float_rn(m * 256 + l));
+}
+
+// A row's sixteen weights of a superblock as table values, and the
+// sub-block's step `d * (ls - 32)`.
+__device__ __forceinline__ void muse_iq4_codes(const unsigned char* p, int j, int hh,
+                                               unsigned (&c)[4], float& ds) {
+    const uint2 hd = *(const uint2*)p;
+    const uint2 q = *(const uint2*)(p + 8 + 16 * j + 8 * hh);
+    iq4_lookup8(q.x, c[0], c[1]);
+    iq4_lookup8(q.y, c[2], c[3]);
+    ds = muse_h2f(hd.x & 0xffff) * (float)iq4_scale(hd.x, hd.y, j);
+}
+
+template <int R, int RPW>
+__device__ __forceinline__ void muse_gemv_iq4_impl(
+    const unsigned char* __restrict__ w, const signed char* __restrict__ xh,
+    const unsigned char* __restrict__ xm, const unsigned char* __restrict__ xl,
+    const float* __restrict__ xd, float* __restrict__ y, int n_rows, int k) {
+    const int lane = threadIdx.x & 31;
+    const int n0 = (blockIdx.x * MUSE_IWARPS + (threadIdx.x >> 5)) * RPW;
+    if (n0 >= n_rows) return;
+    const int nsb = k >> 8, nb = k >> 5;
+    const int j = (lane & 15) >> 1, hh = lane & 1;
+    float acc[RPW][R];
+#pragma unroll
+    for (int a = 0; a < RPW; ++a)
+#pragma unroll
+        for (int r = 0; r < R; ++r) acc[a][r] = 0.0f;
+    for (int sb = lane >> 4; sb < nsb; sb += 2) {
+        unsigned c[RPW][4];
+        float ds[RPW];
+#pragma unroll
+        for (int a = 0; a < RPW; ++a)
+            muse_iq4_codes(w + ((long long)(n0 + a) * nsb + sb) * 136, j, hh, c[a], ds[a]);
+        const int s0 = sb * 8 + j;
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const long long xo = (long long)r * k + s0 * 32 + 16 * hh;
+            const uint4 uh = *(const uint4*)(xh + xo);
+            const uint4 um = *(const uint4*)(xm + xo);
+            const uint4 ul = *(const uint4*)(xl + xo);
+            const float d8 = xd[r * nb + s0];
+#pragma unroll
+            for (int a = 0; a < RPW; ++a)
+                acc[a][r] = __fmaf_rn(muse_iq4_dot(c[a], uh, um, ul), ds[a] * d8, acc[a][r]);
+        }
+    }
+#pragma unroll
+    for (int a = 0; a < RPW; ++a)
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            float v = acc[a][r];
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o);
+            if (lane == 0) y[(long long)r * n_rows + n0 + a] = v;
+        }
+}
+
+// One row, the activations staged as `muse_gemv_q4k_staged_impl` stages
+// them (the sums too, unread). `k % 512 == 0`.
+template <int R, int RPW>
+__device__ __forceinline__ void muse_gemv_iq4_staged_impl(
+    const unsigned char* __restrict__ w, const signed char* __restrict__ xh,
+    const unsigned char* __restrict__ xm, const unsigned char* __restrict__ xl,
+    const float* __restrict__ xd, const float* __restrict__ xs, float* __restrict__ y, int n_rows,
+    int k) {
+    __shared__ __align__(16) unsigned char sx[2][R * MUSE_XROW];
+    const int lane = threadIdx.x & 31;
+    const int n0 = (blockIdx.x * MUSE_IWARPS + (threadIdx.x >> 5)) * RPW;
+    const bool active = n0 < n_rows;
+    const int nsb = k >> 8, trips = k >> 9;
+    const int j = (lane & 15) >> 1, hh = lane & 1;
+    float acc[RPW][R];
+#pragma unroll
+    for (int a = 0; a < RPW; ++a)
+#pragma unroll
+        for (int r = 0; r < R; ++r) acc[a][r] = 0.0f;
+    uint4 st[MuseStage<R>::N];
+    muse_stage_load<R>(st, xh, xm, xl, xd, xs, k, 0);
+    muse_stage_store<R>(st, sx[0]);
+    __syncthreads();
+    for (int trip = 0; trip < trips; ++trip) {
+        if (trip + 1 < trips) muse_stage_load<R>(st, xh, xm, xl, xd, xs, k, trip + 1);
+        const int sb = 2 * trip + (lane >> 4);
+        if (active && sb < nsb) {
+            unsigned c[RPW][4];
+            float ds[RPW];
+#pragma unroll
+            for (int a = 0; a < RPW; ++a)
+                muse_iq4_codes(w + ((long long)(n0 + a) * nsb + sb) * 136, j, hh, c[a], ds[a]);
+            const int s0 = (lane >> 4) * 8 + j;
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const unsigned char* xr = sx[trip & 1] + r * MUSE_XROW;
+                const int xo = s0 * 32 + 16 * hh;
+                const uint4 uh = *(const uint4*)(xr + xo);
+                const uint4 um = *(const uint4*)(xr + 512 + xo);
+                const uint4 ul = *(const uint4*)(xr + 1024 + xo);
+                const float d8 = ((const float*)(xr + 1536))[s0];
+#pragma unroll
+                for (int a = 0; a < RPW; ++a)
+                    acc[a][r] = __fmaf_rn(muse_iq4_dot(c[a], uh, um, ul), ds[a] * d8, acc[a][r]);
+            }
+        }
+        if (trip + 1 < trips) muse_stage_store<R>(st, sx[(trip + 1) & 1]);
+        __syncthreads();
+    }
+    if (!active) return;
+#pragma unroll
+    for (int a = 0; a < RPW; ++a)
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            float v = acc[a][r];
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o);
+            if (lane == 0) y[(long long)r * n_rows + n0 + a] = v;
+        }
+}
+
+// The Q4_K entries' arguments, the sums unread.
+#define MUSE_GEMV_IQ4(R, RPW)                                                                    \
+    extern "C" __global__ void __launch_bounds__(MUSE_IWARPS * 32)                               \
+        muse_gemv_iq4_r##R##_w##RPW(const unsigned char* w, const signed char* xh,               \
+                                    const unsigned char* xm, const unsigned char* xl,            \
+                                    const float* xd, const float* xs, float* y, int n_rows,      \
+                                    int k) {                                                     \
+        muse_gemv_iq4_impl<R, RPW>(w, xh, xm, xl, xd, y, n_rows, k);                             \
+    }
+#define MUSE_GEMV_IQ4_STAGED(R, RPW)                                                             \
+    extern "C" __global__ void __launch_bounds__(MUSE_IWARPS * 32)                               \
+        muse_gemv_iq4_r##R##_w##RPW##_staged(const unsigned char* w, const signed char* xh,      \
+                                             const unsigned char* xm, const unsigned char* xl,   \
+                                             const float* xd, const float* xs, float* y,         \
+                                             int n_rows, int k) {                                \
+        muse_gemv_iq4_staged_impl<R, RPW>(w, xh, xm, xl, xd, xs, y, n_rows, k);                  \
+    }
+MUSE_GEMV_IQ4_STAGED(1, 4)
+MUSE_GEMV_IQ4(2, 8)
+MUSE_GEMV_IQ4(3, 8)
+MUSE_GEMV_IQ4(4, 8)
+MUSE_GEMV_IQ4(5, 8)
+MUSE_GEMV_IQ4(6, 8)
+MUSE_GEMV_IQ4(7, 8)
+MUSE_GEMV_IQ4(8, 8)

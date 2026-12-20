@@ -1,6 +1,6 @@
 //! Muse Glimmer's four prefill projections, both ways the forward can
 //! contract them (`muse::library`): the Q4_K tensor-core GEMM (`hgemm`), and
-//! the matrix turned into binary16 (`MuseKernels::q4k_half`) then cuBLASLt's
+//! the matrix turned into binary16 (`MuseKernels::half`) then cuBLASLt's
 //! fp16 GEMM into fp32 — the feed-forward's gate and up as their two
 //! halves, through one scratch, as the forward runs them.
 //!
@@ -135,7 +135,7 @@ fn run() -> Result<()> {
                 })?);
                 l.push(measure(&ctx, &stream, || {
                     for p in 0..parts {
-                        muse.q4k_half(&stream, &wb, p * part, &mut w16, part, k)?;
+                        muse.half(&stream, &wb, p * part, &mut w16, part, k)?;
                         let a = Cuda::address(&w16, &stream);
                         let b = Cuda::address(&xh, &stream);
                         let c = Cuda::address(&out, &stream).element::<f32>(p * part);
@@ -149,7 +149,7 @@ fn run() -> Result<()> {
                 })?);
                 d.push(measure(&ctx, &stream, || {
                     for p in 0..parts {
-                        muse.q4k_half(&stream, &wb, p * part, &mut w16, part, k)?;
+                        muse.half(&stream, &wb, p * part, &mut w16, part, k)?;
                     }
                     Ok(())
                 })?);

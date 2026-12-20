@@ -2,10 +2,10 @@
 //! (`llmcuda_kernels::muse`, `::norm`, `::quant`): the embedding and its
 //! norm, the norms and residuals between the products, the head norms with
 //! the rotation and the cache append, SwiGLU, the logit cap, the decode
-//! Q4_K product, a drafter's candidates (the largest logits of a row), the
-//! Q4_K weights in binary16 for the prefill GEMM, and
-//! attention at prefill and decode width, on linear and ring caches, with
-//! and without a window.
+//! products over Q4_K and IQ4_XS, a drafter's candidates (the largest
+//! logits of a row), the weights of both in binary16 for the prefill GEMM,
+//! and attention at prefill and decode width, on linear and ring caches,
+//! with and without a window.
 //!
 //! Attention is held to the rounding of binary16 probabilities; the norms
 //! and the product to fp32 reassociation. The decode product and the decode
@@ -19,9 +19,10 @@ use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::device::{DeviceInfo, driver_available};
+use llmcuda_cuda::kernels::hgemm::iq4xs_sequential;
 use llmcuda_cuda::kernels::muse::{
-    Act22, AttnShape, Gate, MMA_MAX_ROWS, MuseKernels, PREFILL_MAX_RUNS, QkShape, QkvLayout,
-    decode_splits, decode_workspace, prefill_workspace, top_k_scratch,
+    Act22, AttnShape, Gate, MMA_MAX_ROWS, MuseKernels, MuseWeight, PREFILL_MAX_RUNS, QkShape,
+    QkvLayout, decode_splits, decode_workspace, prefill_workspace, top_k_scratch,
 };
 use llmcuda_kernels::compare::compare;
 use llmcuda_kernels::f16::{from_f16_bits, round_through_f16, to_f16_bits};
@@ -632,7 +633,7 @@ fn q4k_in_binary16_is_what_the_gemm_stages() {
     let mut out = Cuda::alloc_zeros::<u16>(&stream, n_rows * kk).unwrap();
     // Whole, and as the two halves a library call takes it in.
     for (row0, rows) in [(0, n_rows), (0, n_rows / 2), (n_rows / 2, n_rows / 2)] {
-        k.q4k_half(&stream, &d_w, row0, &mut out, rows, kk).unwrap();
+        k.half(&stream, &d_w, row0, &mut out, rows, kk).unwrap();
         let got = Cuda::download(&stream, &out).unwrap();
         let want = &want[row0 * kk..(row0 + rows) * kk];
         let wrong = got[..rows * kk]
@@ -981,5 +982,180 @@ fn decode_attention_matches_and_is_batch_invariant() {
             );
         }
         drop(caches);
+    }
+}
+
+/// IQ4_XS bytes, in the file's layout, of `rows` random rows of width `k`,
+/// and their values; every fourth superblock is raw bytes under a small
+/// scale, so the sub-block scales take every six-bit value. Row 0's second
+/// sub-block is all index 0 (-127), against which an activation block at
+/// the planes' full scale makes a dot product no 32-bit integer holds.
+fn iq4xs_matrix(rng: &mut Xorshift64Star, rows: usize, k: usize) -> (Vec<u8>, Vec<f32>) {
+    let mut bytes = Vec::with_capacity(rows * k / 256 * 136);
+    for b in 0..rows * k / 256 {
+        if b % 4 == 3 {
+            let d = half::f16::from_f32(rng.next_f32_range(1e-4, 4e-4)).to_bits();
+            bytes.extend_from_slice(&d.to_le_bytes());
+            bytes.extend((0..134).map(|_| rng.next_u64() as u8));
+        } else {
+            let x: [f32; 256] = std::array::from_fn(|_| rng.next_f32_range(-0.5, 0.5));
+            bytes.extend_from_slice(&quant::quantize_iq4_xs(&x));
+        }
+    }
+    bytes[8 + 16..8 + 32].fill(0);
+    let values = quant::dequantize_row_iq4_xs(&bytes).expect("whole blocks");
+    (bytes, values)
+}
+
+/// `bytes` in the order the kernels read IQ4_XS, on the device.
+fn iq4xs_upload(stream: &Arc<CudaStream>, bytes: &[u8]) -> CudaSlice<u8> {
+    let mut seq = bytes.to_vec();
+    iq4xs_sequential(&mut seq);
+    Cuda::upload(stream, &seq).unwrap()
+}
+
+/// The decode GEMV over IQ4_XS, as the Q4_K one is held: within 2e-5 of
+/// the reference's scale, row 0's bits the same at every width.
+#[test]
+fn the_iq4_xs_decode_product_matches_and_is_batch_invariant() {
+    let Some(ctx) = device() else { return };
+    let stream = Cuda::default_stream(&ctx);
+    let k = MuseKernels::new(&ctx).expect("kernels compile");
+    let mut rng = Xorshift64Star::new(0x3e5e_001a);
+    for (n_rows, kk) in [(296usize, 6656usize), (64, 19968), (32, 4096)] {
+        let (bytes, w) = iq4xs_matrix(&mut rng, n_rows, kk);
+        let mut x = rng.vec_f32(8 * kk, -2.0, 2.0);
+        x[..32].fill(0.0);
+        x[32..64].fill(3.0);
+        x[64..96].fill(1e-3);
+        x[70] = 50.0;
+        let d_w = iq4xs_upload(&stream, &bytes);
+        let d_x = Cuda::upload(&stream, &x).unwrap();
+        let mut act = Act22::new(&stream, 8 * kk).unwrap();
+        let mut y = Cuda::alloc_zeros::<f32>(&stream, 8 * n_rows).unwrap();
+        let mut first = Vec::new();
+        for rows in 1..=8usize {
+            k.quantize(&stream, &d_x, &mut act, rows, kk).unwrap();
+            k.gemv(
+                &stream,
+                MuseWeight::Iq4Xs(&d_w),
+                &act,
+                &mut y,
+                rows,
+                n_rows,
+                kk,
+            )
+            .unwrap();
+            let got = Cuda::download(&stream, &y).unwrap();
+            let want = muse::matmul(&x[..rows * kk], &w, rows, n_rows, kk);
+            let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            assert_close(
+                &format!("iq4_xs gemv {n_rows}x{kk} rows {rows}"),
+                &got[..rows * n_rows],
+                &want,
+                2e-5 * scale.max(1.0),
+                1.0 - 1e-7,
+            );
+            if rows == 1 {
+                first = got[..n_rows].to_vec();
+            } else {
+                assert!(
+                    got[..n_rows]
+                        .iter()
+                        .zip(&first)
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "iq4_xs gemv row 0 changed with {rows} rows"
+                );
+            }
+        }
+    }
+}
+
+/// The tensor-core product over IQ4_XS is `iq4xs_planes_product`'s bit for
+/// bit, at every width up to sixteen rows, in both blocks.
+#[test]
+fn the_iq4_xs_tensor_core_product_is_the_reference_bit_for_bit() {
+    let Some(ctx) = device() else { return };
+    let stream = Cuda::default_stream(&ctx);
+    let k = MuseKernels::new(&ctx).expect("kernels compile");
+    let mut rng = Xorshift64Star::new(0x3e5e_001b);
+    for (n_rows, kk) in [(296usize, 6656usize), (64, 19968), (40, 4096), (8200, 768)] {
+        let (bytes, _) = iq4xs_matrix(&mut rng, n_rows, kk);
+        let rows = MMA_MAX_ROWS;
+        let mut x = rng.vec_f32(rows * kk, -2.0, 2.0);
+        x[..32].fill(0.0);
+        x[32..64].fill(3.0);
+        x[64..96].fill(1e-3);
+        x[70] = 50.0;
+        x[kk + 5] = -80.0;
+        let d_w = iq4xs_upload(&stream, &bytes);
+        let d_x = Cuda::upload(&stream, &x).unwrap();
+        let mut act = Act22::new(&stream, rows * kk).unwrap();
+        k.quantize(&stream, &d_x, &mut act, rows, kk).unwrap();
+        let want = muse::iq4xs_planes_product(&bytes, &muse::quantize22(&x), rows, n_rows, kk);
+        let mut y = Cuda::alloc_zeros::<f32>(&stream, rows * n_rows).unwrap();
+        for width in [1usize, 2, 3, 7, 8, 9, 13, 16] {
+            let fill = vec![f32::NAN; rows * n_rows];
+            Cuda::copy_from_host(&stream, &fill, &mut y, 0).unwrap();
+            k.mma(
+                &stream,
+                MuseWeight::Iq4Xs(&d_w),
+                &act,
+                &mut y,
+                width,
+                n_rows,
+                kk,
+            )
+            .unwrap();
+            let got = Cuda::download(&stream, &y).unwrap();
+            let bad = got[..width * n_rows]
+                .iter()
+                .zip(&want[..width * n_rows])
+                .position(|(a, b)| a.to_bits() != b.to_bits());
+            assert!(
+                bad.is_none(),
+                "iq4_xs mma {n_rows}x{kk} width {width}: output {} is {} not {}",
+                bad.unwrap(),
+                got[bad.unwrap()],
+                want[bad.unwrap()]
+            );
+            assert!(
+                got[width * n_rows..].iter().all(|v| v.is_nan()),
+                "iq4_xs mma width {width} wrote past its rows"
+            );
+        }
+    }
+}
+
+/// The IQ4_XS weights in binary16 for the library GEMM are, bit for bit,
+/// the values `hgemm` stages (`quant::half_row_iq4_xs`), whole and as the
+/// halves a library call takes.
+#[test]
+fn iq4_xs_in_binary16_is_what_the_gemm_stages() {
+    let Some(ctx) = device() else { return };
+    let stream = Cuda::default_stream(&ctx);
+    let k = MuseKernels::new(&ctx).expect("kernels compile");
+    let mut rng = Xorshift64Star::new(0x3e5e_001c);
+    let (n_rows, kk) = (40usize, 6656usize);
+    let (bytes, _) = iq4xs_matrix(&mut rng, n_rows, kk);
+    let want = quant::half_row_iq4_xs(&bytes).expect("whole blocks");
+    let d_w = iq4xs_upload(&stream, &bytes);
+    let mut out = Cuda::alloc_zeros::<u16>(&stream, n_rows * kk).unwrap();
+    for (row0, rows) in [(0, n_rows), (0, n_rows / 2), (n_rows / 2, n_rows / 2)] {
+        k.half(&stream, MuseWeight::Iq4Xs(&d_w), row0, &mut out, rows, kk)
+            .unwrap();
+        let got = Cuda::download(&stream, &out).unwrap();
+        let want = &want[row0 * kk..(row0 + rows) * kk];
+        let wrong = got[..rows * kk]
+            .iter()
+            .zip(want)
+            .filter(|&(g, w)| *g != to_f16_bits(*w))
+            .count();
+        assert_eq!(
+            wrong,
+            0,
+            "rows {row0}..: {wrong} of {} weights differ",
+            want.len()
+        );
     }
 }

@@ -5,7 +5,7 @@
 //! than that loop does, by more than turning a whole matrix into binary16
 //! first costs (`docs/BENCHMARKS.md`, WHY). So a piece of at least
 //! [`MIN_ROWS`] rows has each weight turned into binary16 in one scratch —
-//! the values `hgemm` stages, bit for bit (`MuseKernels::q4k_half`) — and
+//! the values `hgemm` stages, bit for bit (`MuseKernels::half`) — and
 //! contracted there: fp16 operands, fp32 sums and output, as `hgemm`'s.
 //!
 //! The scratch holds the largest matrix but the feed-forward's gate and up,
@@ -149,7 +149,7 @@ impl LibraryGemm {
             .ok_or_else(|| err(format!("no plan for {shape:?} at {t} rows")))?;
         for part in 0..parts {
             kernels
-                .q4k_half(stream, w, part * shape.rows, w16, shape.rows, k)
+                .half(stream, w, part * shape.rows, w16, shape.rows, k)
                 .map_err(err)?;
             let a = Cuda::address(&*w16, stream);
             let b = Cuda::address(x, stream);

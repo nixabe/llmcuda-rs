@@ -304,3 +304,209 @@ MUSE_MMA_Q4K(1, 4)
 MUSE_MMA_Q4K(2, 4)
 MUSE_MMA_Q4K(1, 8)
 MUSE_MMA_Q4K(2, 8)
+
+// ---------------------------------------------------------------------------
+// The same product over IQ4_XS, its indices in sequence order (`iq4.cuh`).
+//
+// The activations are staged and laid into A fragments exactly as above:
+// lane `(g, t)` holds elements `8 t .. 8 t + 7` of a sub-block, step `h`
+// the four from `8 t + 4 h`. In sequence order those are word `t` of the
+// sub-block's indices, so a B fragment is that word's table values, step 0
+// the low word of the lookup and step 1 the high: one lookup a sub-block a
+// lane. A warp's eight rows of a superblock (1,088 bytes) are loaded eight
+// bytes a lane, 136-byte superblocks being eight-byte aligned only, into
+// rows 144 bytes apart, so lanes `(g, t)` reading word `t` of row `g` meet
+// no bank twice.
+//
+// A sub-block's dot is `fma(h, 65536, 256 m + l)` from the three planes'
+// exact sums -- 32 table values against 22-bit activations can pass 2^31 --
+// scaled in by `sumd += dot * (d8 * (ls - 32))` in sub-block order, and the
+// superblock by `acc += d * sumd`: `llmcuda_kernels::muse::iq4xs_planes_product`
+// bit for bit.
+// ---------------------------------------------------------------------------
+#define MUSE_WROW4 144
+
+template <int MT, int W>
+__device__ __forceinline__ void muse_mma_iq4_impl(
+    const unsigned char* __restrict__ w, const signed char* __restrict__ xh,
+    const unsigned char* __restrict__ xm, const unsigned char* __restrict__ xl,
+    const float* __restrict__ xd, const float* __restrict__ xs, float* __restrict__ y, int rows,
+    int n_rows, int k) {
+    extern __shared__ __align__(16) unsigned char sx[];
+    __shared__ __align__(16) unsigned char sw[W][8 * MUSE_WROW4];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int n0 = (blockIdx.x * W + warp) * 8;
+    const bool idle = n0 >= n_rows;
+    const int nsb = k >> 8;
+    const int g = lane >> 2, t = lane & 3;
+    const long long row_bytes = (long long)nsb * 136;
+    const int plane = rows * MUSE_MROW;
+
+    // The codes: lane l loads eight-byte pieces `l + 32 j` of the warp's
+    // superblock, seventeen a row.
+    const unsigned char* bsrc[5];
+    int bdst[5];
+#pragma unroll
+    for (int j = 0; j < 5; ++j) {
+        const int u = min(lane + 32 * j, 135);
+        bsrc[j] = w + (long long)min(n0 + u / 17, n_rows - 1) * row_bytes + 8 * (u % 17);
+        bdst[j] = (u / 17) * MUSE_WROW4 + 8 * (u % 17);
+    }
+    const bool fifth = lane < 8;  // piece 128 + lane exists
+    unsigned char* slice = sw[warp];
+
+    constexpr int AN = (8 * MT * 52 + W * 32 - 1) / (W * 32);
+    const unsigned char* asrc[AN];
+    int adst[AN];
+#pragma unroll
+    for (int j = 0; j < AN; ++j) {
+        const int e = threadIdx.x + j * W * 32;
+        if (e < 48 * rows) {
+            const int pl = e / (16 * rows), rem = e - pl * 16 * rows, r = rem >> 4, c = rem & 15;
+            const unsigned char* base = pl == 0   ? (const unsigned char*)xh
+                                        : pl == 1 ? xm
+                                                  : xl;
+            asrc[j] = base + (long long)r * k + 16 * c;
+            adst[j] = pl * plane + r * MUSE_MROW + 16 * c;
+        } else if (e < 52 * rows) {
+            const int q = e - 48 * rows, r = q >> 2, h = q & 3;
+            asrc[j] = (const unsigned char*)((h < 2 ? xd : xs) + (long long)r * (k >> 5) + 4 * (h & 1));
+            adst[j] = 3 * plane + r * 64 + 16 * h;
+        } else {
+            asrc[j] = nullptr;
+            adst[j] = -1;
+        }
+    }
+    auto a_load = [&](uint4 (&st)[AN], int sb) {
+#pragma unroll
+        for (int j = 0; j < AN; ++j)
+            if (adst[j] >= 0)
+                st[j] = *(const uint4*)(asrc[j] + (adst[j] < 3 * plane ? 256 : 32) * sb);
+    };
+    auto a_store = [&](const uint4 (&st)[AN], unsigned char* to) {
+#pragma unroll
+        for (int j = 0; j < AN; ++j)
+            if (adst[j] >= 0) *(uint4*)(to + adst[j]) = st[j];
+    };
+
+    float acc[MT][2];
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) acc[mt][0] = acc[mt][1] = 0.0f;
+
+    uint2 bst[2][5];
+    {
+        uint4 st[AN];
+        a_load(st, 0);
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const long long o = (long long)min(p, nsb - 1) * 136;
+#pragma unroll
+            for (int j = 0; j < 5; ++j)
+                if (!idle && (j < 4 || fifth)) bst[p][j] = *(const uint2*)(bsrc[j] + o);
+        }
+        a_store(st, sx);
+    }
+    __syncthreads();
+
+    auto step = [&](int sb, int p) {
+        const bool more = sb + 1 < nsb;
+        uint4 st[AN];
+        if (more) a_load(st, sb + 1);
+        unsigned bw[8];
+        uint2 hd[2];
+        if (!idle) {
+            __syncwarp();
+#pragma unroll
+            for (int j = 0; j < 5; ++j)
+                if (j < 4 || fifth) *(uint2*)(slice + bdst[j]) = bst[p][j];
+            __syncwarp();
+#pragma unroll
+            for (int s = 0; s < 8; ++s)
+                bw[s] = *(const unsigned*)(slice + g * MUSE_WROW4 + 8 + 16 * s + 4 * t);
+#pragma unroll
+            for (int e = 0; e < 2; ++e) hd[e] = *(const uint2*)(slice + (2 * t + e) * MUSE_WROW4);
+            if (p == 1) {
+#pragma unroll
+                for (int q = 0; q < 2; ++q)
+                    if (sb + 1 + q < nsb) {
+                        const long long o = (long long)(sb + 1 + q) * 136;
+#pragma unroll
+                        for (int j = 0; j < 5; ++j)
+                            if (j < 4 || fifth) bst[q][j] = *(const uint2*)(bsrc[j] + o);
+                    }
+            }
+        }
+        if (!idle) {
+            float sumd[MT][2];
+#pragma unroll
+            for (int mt = 0; mt < MT; ++mt) sumd[mt][0] = sumd[mt][1] = 0.0f;
+#pragma unroll
+            for (int s = 0; s < 8; ++s) {
+                unsigned b0, b1;
+                iq4_lookup8(bw[s], b0, b1);
+                const float sc[2] = {(float)iq4_scale(hd[0].x, hd[0].y, s),
+                                     (float)iq4_scale(hd[1].x, hd[1].y, s)};
+#pragma unroll
+                for (int mt = 0; mt < MT; ++mt) {
+                    const int r = 8 * mt + g;
+                    const bool live = r < rows;
+                    const unsigned char* row = sx + r * MUSE_MROW + 8 * t + 32 * s;
+                    const uint2 z = make_uint2(0u, 0u);
+                    const uint2 ah = live ? *(const uint2*)row : z;
+                    const uint2 am = live ? *(const uint2*)(row + plane) : z;
+                    const uint2 al = live ? *(const uint2*)(row + 2 * plane) : z;
+                    const float d8 = live ? ((const float*)(sx + 3 * plane + r * 64))[s] : 0.0f;
+                    int h0 = 0, h1 = 0, m0 = 0, m1 = 0, l0 = 0, l1 = 0;
+                    muse_imma_ss(h0, h1, ah.x, b0);
+                    muse_imma_ss(h0, h1, ah.y, b1);
+                    muse_imma_us(m0, m1, am.x, b0);
+                    muse_imma_us(m0, m1, am.y, b1);
+                    muse_imma_us(l0, l1, al.x, b0);
+                    muse_imma_us(l0, l1, al.y, b1);
+                    const float dot[2] = {
+                        __fmaf_rn(__int2float_rn(h0), 65536.0f, __int2float_rn(m0 * 256 + l0)),
+                        __fmaf_rn(__int2float_rn(h1), 65536.0f, __int2float_rn(m1 * 256 + l1))};
+#pragma unroll
+                    for (int e = 0; e < 2; ++e)
+                        sumd[mt][e] = __fmaf_rn(dot[e], __fmul_rn(d8, sc[e]), sumd[mt][e]);
+                }
+            }
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                const float d = muse_h2f(hd[e].x & 0xffff);
+#pragma unroll
+                for (int mt = 0; mt < MT; ++mt) acc[mt][e] = __fmaf_rn(d, sumd[mt][e], acc[mt][e]);
+            }
+        }
+        __syncthreads();
+        if (more) a_store(st, sx);
+        __syncthreads();
+    };
+    for (int sb = 0; sb < nsb; sb += 2) {
+        step(sb, 0);
+        if (sb + 1 < nsb) step(sb + 1, 1);
+    }
+    if (idle) return;
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+            const int r = 8 * mt + g, n = n0 + 2 * t + e;
+            if (r < rows && n < n_rows) y[(long long)r * n_rows + n] = acc[mt][e];
+        }
+}
+
+#define MUSE_MMA_IQ4(MT, W)                                                                      \
+    extern "C" __global__ void __launch_bounds__(W * 32)                                         \
+        muse_mma_iq4_m##MT##_w##W(const unsigned char* __restrict__ w,                           \
+                           const signed char* __restrict__ xh,                                   \
+                           const unsigned char* __restrict__ xm,                                 \
+                           const unsigned char* __restrict__ xl, const float* __restrict__ xd,   \
+                           const float* __restrict__ xs, float* __restrict__ y, int rows,        \
+                           int n_rows, int k) {                                                  \
+        muse_mma_iq4_impl<MT, W>(w, xh, xm, xl, xd, xs, y, rows, n_rows, k);                     \
+    }
+MUSE_MMA_IQ4(1, 4)
+MUSE_MMA_IQ4(2, 4)
+MUSE_MMA_IQ4(1, 8)
+MUSE_MMA_IQ4(2, 8)

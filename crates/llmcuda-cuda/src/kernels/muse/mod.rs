@@ -1155,8 +1155,10 @@ impl MuseKernels {
             .arg(&ints[5])
             .arg(&shape.mask)
             .arg(&shape.scale);
-        let grid = (max_splits.div_ceil(DECODE_WARPS), shape.kv_heads, rows);
-        // SAFETY: a warp a (split, KV head, row); a split past its row's
+        // Rows innermost: one sequence's rows of a verify pass read the
+        // same keys, and blocks launched side by side share them in L2.
+        let grid = (rows, max_splits.div_ceil(DECODE_WARPS), shape.kv_heads);
+        // SAFETY: a warp a (row, split, KV head); a split past its row's
         // count exits. It reads its row's queries and cache slots up to
         // its position, and writes its own slice of `ws`, checked above.
         unsafe { l.launch(cfg(grid, 32 * DECODE_WARPS as u32, 0)) }?;

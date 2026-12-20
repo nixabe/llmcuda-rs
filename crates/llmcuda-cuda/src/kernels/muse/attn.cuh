@@ -367,7 +367,12 @@ extern "C" __global__ void __launch_bounds__(256) muse_attn_prefill_combine(
 // (a lane reads 32 contiguous bytes of a value), so lane `t` ends holding
 // dimensions `32 t ..` of its two heads.
 //
-// grid: (ceil(max_splits / 4), kv_heads, rows). block: 4 warps.
+// The rows are the grid's fastest dimension. A verify pass's rows are one
+// sequence's consecutive positions, which read the same keys split for
+// split; launched side by side, their blocks find them in L2, where with
+// the rows outermost each row read the whole cache from memory again.
+//
+// grid: (rows, ceil(max_splits / 4), kv_heads). block: 4 warps.
 // ws: `[rows][kv_heads][ceil(max_splits / 4)][16 heads][128 + 2]` floats.
 #define MD_KEYS 16
 #define MD_WARPS 4
@@ -393,15 +398,15 @@ extern "C" __global__ void __launch_bounds__(128) muse_attn_decode(
     int max_splits, int q_heads, int kv_heads, int window, int mask, float scale) {
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int g = lane >> 2, t = lane & 3;
-    const int row = blockIdx.z, kvh = blockIdx.y;
-    const int split = blockIdx.x * MD_WARPS + warp;
+    const int row = blockIdx.x, kvh = blockIdx.z, part = blockIdx.y;
+    const int split = part * MD_WARPS + warp;
     const int p = positions[row];
     const int lo = window > 0 ? max(0, p - window + 1) : 0;
     const int visible = p - lo + 1;
     const int chunk = muse_decode_chunk(visible);
     const int splits = (visible + chunk - 1) / chunk;
-    if (blockIdx.x * MD_WARPS >= splits) return;
-    const int live = min(MD_WARPS, splits - (int)blockIdx.x * MD_WARPS);
+    if (part * MD_WARPS >= splits) return;
+    const int live = min(MD_WARPS, splits - part * MD_WARPS);
     __shared__ float sh[MD_WARPS * MD_SH_WARP];
     if (split < splits) {
         const int j_begin = lo + split * chunk;
@@ -573,7 +578,7 @@ extern "C" __global__ void __launch_bounds__(128) muse_attn_decode(
         coef[hh][MD_WARPS + 1] = l;
     }
     __syncthreads();
-    const int part = blockIdx.x, parts = (max_splits + MD_WARPS - 1) / MD_WARPS;
+    const int parts = (max_splits + MD_WARPS - 1) / MD_WARPS;
     float* base = ws + (((long long)row * kv_heads + kvh) * parts + part) * MD_SPLIT_FLOATS;
     const int d = threadIdx.x, at = 33 * (d >> 5) + (d & 31);
 #pragma unroll

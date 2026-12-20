@@ -99,6 +99,7 @@ opt-in Responses loop.
 | `--spec-draft-p-min <P>` | — | `0` | `draft-mtp`/`spec-dflash`: stop drafting at the first token whose probability under the drafter's own head falls below this; `0` disables the gate. |
 | `--spec-draft-p-split <P>` | — | `0.1` | Accepted for llama.cpp flag compatibility; no current speculative decoder uses a split probability (llama.cpp's ignore it too). |
 | `--spec-dflash <PATH>` | `LLMCUDA_DFLASH` | — | `spec-dflash`: the trained drafter GGUF. Required by that type. |
+| `--spec-dflash-batched` | `LLMCUDA_DFLASH_BATCHED` | off | `muse-glimmer` with `spec-dflash` only: every decoding sequence drafts, and all their drafts are checked in one pass on the integer tensor cores. A request's tokens are that product's: the same at any concurrency, not guaranteed to be plain decoding's. See [below](#spec-dflash). |
 | `-cd, --ctx-size-draft <N>` | `LLMCUDA_CTX_SIZE_DRAFT` | `0` | `inkling2_loop` with `spec-dflash` only: positions of context the DSpark drafter's full-attention layer keeps for a sequence; `0` keeps every position (4 KiB each, 1 GiB at 262,144). Fewer truncates what that one drafter layer sees, which changes how many drafts are accepted and never what is generated. Fewer is also less to read every step: at 188,518 tokens on a 16 GiB Radeon RX 9070, 8,192 decoded at 56.1 tok/s and 32,768 at 30.5 ([TOOLCHAIN.md](TOOLCHAIN.md#200k-context-with-the-drafter-and-the-vision-tower)). |
 | `--watermark <F>` | — | `0.01` | Fraction of the KV pool held back as admission headroom, in `[0, 1)`. Raise it if admission thrashes under load. |
 
@@ -614,17 +615,32 @@ llmcuda -m Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf --spec-type spec-dflash \
   --spec-dflash dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf --spec-draft-n-max 2
 ```
 
-- **Two drafts a step is the setting.** The trunk checks a block in the
-  decode step's own arithmetic, whose cost jumps at the fourth row: 3 and
-  7 were slower on every prompt measured. A `--spec-draft-p-min` (0.5 at
-  two drafts, 0.7 at three, 0.9 at seven) gained nothing over two drafts
-  without it. The default of 3 works and is slower. Most it takes is 7.
-- **It changes no token.** Each row of the verify pass has the logits a
-  decode step at its position has, to the bit, not merely the same argmax,
-  so a drafted request emits what a plain one does.
-- Each sequence's verify pass is its own, so sequences that draft step
-  one after another, not as rows of one pass; it was measured at one
-  sequence only.
+- **Two drafts a step is the setting**, unbatched. The trunk checks a
+  block in the decode step's own arithmetic, whose cost jumps at the
+  fourth row: 3 and 7 were slower on every prompt measured. A
+  `--spec-draft-p-min` (0.5 at two drafts, 0.7 at three, 0.9 at seven)
+  gained nothing over two drafts without it. The default of 3 works and
+  is slower. Most it takes is 7 (batched, below: 15, in an even share of
+  sixteen rows).
+- **It changes no token**, unbatched. Each row of the verify pass has the
+  logits a decode step at its position has, to the bit, not merely the
+  same argmax, so a drafted request emits what a plain one does.
+- **A sequence drafts only while it decodes alone.** Sequences decoding
+  together step as one plain decode pass, a row each, which keeps each
+  one's drafter context going; the last one left drafts. Three requests
+  decode at 0.96–0.99 of plain decoding's aggregate, in the same tokens
+  ([BENCHMARKS.md](BENCHMARKS.md#dflash2-at-three-sequences)).
+- **`--spec-dflash-batched` drafts every sequence at once**: one drafter
+  pass for all their blocks, and one verify pass for all their rows on
+  the integer tensor cores — at most sixteen, so three sequences take up
+  to four drafts each under `--spec-draft-n-max`. At
+  `--spec-draft-n-max 3`, three requests decode at 1.24–1.55× plain
+  decoding's aggregate and one at 1.14–1.26× the two-draft default. The
+  tensor-core product sums in another order from the decode step, so the
+  tokens are its own. They are the same whatever is served beside a
+  request, and were plain decoding's on every prompt measured, but are
+  not guaranteed to be where two tokens nearly tie. Three drafts is its
+  setting: four were slower at three sequences.
 - A prefix snapshot does not hold the drafter's context. A request that
   resumes a kept sequence starts the drafter's context where it resumes,
   with nothing before it.

@@ -862,7 +862,10 @@ about 1.9 ms of the 9–10, so the step is the device's.
 1.03–1.12×.** The decode margins at one sequence are thin: parity to keep,
 not headroom. With its DFlash2 drafter one sequence decodes 1.29–1.78× as
 fast, the same tokens to the bit, ahead of llama.cpp's own DFlash2
-([below](#dflash2-at-one-sequence)). Another model, so nothing here is
+([below](#dflash2-at-one-sequence)); three decode at 0.96–0.99 of plain
+decoding's aggregate, the same tokens, or with `--spec-dflash-batched` at
+1.24–1.55× it, in tokens that are not guaranteed to be plain decoding's
+([below](#dflash2-at-three-sequences)). Another model, so nothing here is
 comparable to the standing table.
 
 `UD-Q4_K_XL`, GPU 0 of the three (GPUs 1 and 2 held an idle server),
@@ -971,8 +974,66 @@ python3 tools/serving/spec_decode.py --port <port> --max-tokens 256 [--context d
   windows sliding over 2,048 positions. The deep prompts are other
   prompts — a document before each — and their answers other text, so a
   deep ratio is not the shallow one's to compare.
-- Not measured: three sequences drafting together (each drafts and
-  verifies in turn), and 131,072.
+- With `--spec-dflash-batched --spec-draft-n-max 3` a sequence's drafts
+  are verified on the integer tensor cores (WHY), which take a third draft
+  that the GEMV cannot afford: 59.36–59.69, 74.46–74.86, 74.10–74.25,
+  63.82–63.97 and 51.85–51.93 tok/s, 1.14–1.26× the two-draft rates above
+  in the session that measured both. Its tokens were plain decoding's on
+  these prompts; that is not guaranteed ([below](#dflash2-at-three-sequences)).
+- Not measured: 131,072.
+
+### DFlash2 at three sequences
+
+**Three sequences decoding together with the drafter run at 0.96–0.99 of
+plain decoding's aggregate, in the same tokens; with
+`--spec-dflash-batched`, at 1.24–1.55× it, in tokens that are the
+tensor-core product's.** By default a sequence drafts only while it
+decodes alone, and sequences decoding together step as one plain pass
+(WHY, "a drafted step is verified in the decode step's own arithmetic").
+Before that rule, three drafted sequences took turns, at 0.61–0.71 of plain
+(WHY NOT). Batched, every sequence drafts three tokens, and one pass on the
+integer tensor cores checks them all.
+
+`tools/serving/spec_decode.py --parallel 3`: the five prompts above in
+groups of three sent at once (consecutive, the fifth wrapping to the
+first), 256 tokens each, greedy. The rate is every request's tokens after
+its first, over the span from the group's first streamed token to its
+last. Servers on GPU 0 one at a time, GPUs 1 and 2 holding an idle server;
+three rounds alternating, the range over rounds.
+
+```sh
+llmcuda -m <file> -c 98304 -s 3 [--spec-type spec-dflash --spec-dflash <drafter> --spec-draft-n-max 2]
+llmcuda -m <file> -c 98304 -s 3 --spec-type spec-dflash --spec-dflash <drafter> \
+  --spec-draft-n-max 3 --spec-dflash-batched
+python3 tools/serving/spec_decode.py --port <port> --max-tokens 256 --parallel 3
+```
+
+| Prompts at once | plain, tok/s | drafted | ratio | batched | ratio |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| code, arithmetic, summary | 84.3 | 82.8–83.0 | 0.98 | 129.2–129.5 | 1.53–1.54 |
+| arithmetic, summary, list | 81.7–82.0 | 78.4–80.7 | 0.96–0.98 | 122.1–126.5 | 1.49–1.55 |
+| summary, list, prose | 80.8–81.0 | 78.8–79.7 | 0.97–0.99 | 103.5–104.3 | 1.28–1.29 |
+| list, prose, code | 80.3–80.4 | 78.8–79.1 | 0.98–0.99 | 99.4–101.2 | 1.24–1.26 |
+| prose, code, arithmetic | 79.6–79.9 | 78.4–78.7 | 0.98–0.99 | 100.5–102.5 | 1.26–1.29 |
+| mean of the five | 81.4–81.5 | 79.7–80.1 | | 111.0–112.4 | |
+
+- Plain and drafted are one session's three rounds, alternating with the
+  turn-taking build (`f421284`). Batched is a second session's three pairs
+  against its build before the tensor-core product's wide block (WHY), so
+  its ratios are across sessions. That earlier build's mean was
+  104.8–105.6 in the first session and 105.4–108.7 in the second.
+- Every text was plain decoding's, alone and in groups, drafted, batched
+  and turn-taking alike. For batched that is what these prompts showed,
+  not what the mode guarantees: its logits differ from the decode step's
+  by up to 2.3e-3 (`muse_dflash2.rs`), so a near tie can fall the other
+  way. Batched, a request's tokens do not depend on what is served
+  beside it.
+- Batched drafts kept, a round of the five groups: 2,430–2,448 of
+  4,098–4,150 drafted, in 1,372–1,390 windows, about 1.8 of a window's
+  three.
+- What the drafted column pays is the taps and the injection that keep
+  each sequence's drafter context whole while it is not drafting: about
+  0.5 ms of a 36 ms step (nsys).
 
 ### Three sequences of 524,288 on the card
 
@@ -2346,7 +2407,48 @@ tile helps there (WHY NOT), so two drafts a step beat three and seven on
 every prompt, and gating them on the drafter's confidence gained
 nothing. The tensor-core product contracts eight rows at 1.66 of the
 GEMV's one row (its own one row costs 1.10), but in another summation
-order: a step verified through it would not be the plain step's bits. It is the drafter's product, not the verifier's.
+order: a step verified through it would not be the plain step's bits. By
+default it is the drafter's product, not the verifier's.
+
+**Sequences that decode together do not draft.** Three sequences
+verifying two drafts each would be nine rows, past the GEMV's eight, whose
+eighth already costs 3.30 times one row's products. Taking turns, as each
+sequence's own verify pass did at first, ran three sequences at 0.61–0.71
+of plain decoding (WHY NOT). So a sequence drafts only while it is the one
+sequence decoding. The others
+step as one plain decode pass (`MusePass::decode_tapped`), tapped, and
+each row's features go to its own sequence's drafter context
+(`MuseDflash2::inject_many`, every matrix one product over all the rows).
+The sequence that is left alone drafts on a context with no gap. The taps
+and the injection are about fifteen narrow tensor-core products a step,
+0.5 ms of 36: three sequences decode at 0.96–0.99 of plain, in the same
+tokens.
+
+**Batched, the tensor-core product verifies, and the decode step's bits
+are given up for it** (`--spec-dflash-batched`). Every sequence drafts:
+the blocks are one drafter pass (`MuseDflash2::draft_many`, each block
+masking, convolving and reading only its own rows and context), and every
+sequence's token and drafts are one trunk pass on the tensor cores
+(`MusePass::verify_many`, up to 16 rows, a table segment a row). That
+product is the reference's bit for bit at any width, so a request's
+tokens do not depend on what is beside it. But they are that product's,
+which can break a near tie the other way from the GEMV. Its cost is what
+makes it pay: a pass's products at four rows are 1.23 of a GEMV row
+against the GEMV's 1.75, and at twelve rows 54–59 ms. Three sequences
+with three drafts each decode at 1.24–1.55× plain, and one sequence at
+three drafts 1.14–1.26× faster than two on the GEMV
+([above](#dflash2-at-three-sequences)). It stays opt-in because it
+changes what a request generates against plain decoding.
+
+The tensor-core product (`mma.cuh`) stages every activation row of a
+superblock in shared memory for each block's outputs. Past four rows that
+staging is what a wide matrix pays for, so a matrix of at least 8,192
+outputs takes blocks of eight warps there, staging once for 64 outputs
+rather than 32. Over three interleaved pairs a pass's products took
+0.86–0.95 of four warps' time at fifteen and sixteen rows and 0.90–1.01 at
+twelve, the head 0.87–0.93 from eight rows; in the model, three batched
+sequences (twelve-row passes) decoded 1.01–1.10× faster. o and down,
+6,656 outputs, keep four (WHY NOT).
 
 The drafter's share is small. nsys over a drafted code request at two
 drafts (the 35 of its 112 windows the trace kept): a window — draft, verify, inject — is 40.5 ms of kernels, of which
@@ -2975,6 +3077,9 @@ Each row gives the decisive measurement and why it lost.
 | `muse-glimmer` DFlash2's narrow products on the fp16 GEMM | nsys over a drafted request at two drafts: a verify pass's five taps and an injection's keys and values (three rows) through `hgemm`, the Q4_K matrix converted to binary16 every call, **144 us a call, 2.16 ms of a 43.3 ms window**; on `MuseKernels::mma` over the same rows, 0.06 ms of fp16 GEMM left (prefill pieces) and 0.6 ms more of the tensor-core product. The conversion is the matrix's bytes at full width, which three rows do not pay back. |
 | `muse-glimmer` DFlash2 candidates by `df2_top_k`, one block a row | nsys: **883 us a call**, a block of two or three rows on as many SMs walking 202,048 logits; `MuseKernels::top_k`'s parts of 2,048 over (parts, rows) and a merge, 26 + 18 us, the same candidates in the same order (`muse_kernels_differential`). |
 | `muse-glimmer` DFlash2 at more than two drafts a step, or ended early by the selector's confidence (`--spec-draft-p-min`) | `spec_decode.py`, single runs, speedup over one plain run on code / arithmetic / summary / list / prose: **two drafts 1.52–1.56 / 1.64–1.69 / 1.81–1.87 / 1.61–1.66 / 1.30–1.34** (three runs, summed 7.88–8.12); three 1.46 / 1.60 / 1.71 / 1.42 / 1.16 (7.35); two at p-min 0.5 1.58 / 1.65 / 1.80 / 1.61 / 1.27 (7.91); three at 0.7 1.58 / 1.64 / 1.72 / 1.54 / 1.24 (7.72); seven at 0.9 1.39 / 1.59 / 1.69 / 1.42 / 1.01 (7.10). Seven ungated, on a build whose drafter still ran its narrow products on the fp16 GEMM: 0.94 / 1.16 / 1.46 / 0.95 / 0.70, against two's 1.47 / 1.60 / 1.76 / 1.57 / 1.26 on that build. A verify pass's fourth row costs 0.55 of a one-row step's products and the fifth to eighth 1.55 more (WHY); a draft past the second is kept too seldom to pay for its row. The gate won code by 0.02 over two drafts' best run, inside two's own spread, and lost or tied elsewhere: nothing to turn on by default. |
+| `muse-glimmer` DFlash2 with each drafted sequence verifying alone, in turn, three at once | `spec_decode.py --parallel 3`, three alternating rounds, five groups: **53.5–54.0 tok/s** aggregate against plain decoding's 81.4–81.5, **0.61–0.71** by group; one sequence's rates unchanged. Each sequence's window is a three-row GEMV pass, about what the plain step of all three costs (1.20 of one row's products), for about 2.3 tokens: three windows in turn are three such passes for seven tokens, where the plain step is one for three. Replaced by drafting only while one sequence decodes (WHY): 0.96–0.99. |
+| `muse-glimmer` batched DFlash2 at four drafts a sequence at N=3 (`--spec-draft-n-max 6`, which three sequences' even share of sixteen rows caps at four) | Same session, three alternating rounds: **97.6–98.2 tok/s** aggregate against three drafts' **104.8–105.6**, every group slower (84.2–116.8 against 93.1–121.9); one sequence at six drafts 1.24–2.29× plain against three's 1.46–2.16, ahead on summary, level on arithmetic, behind on code, list and prose. A fifteen-row pass's products are 74.6 ms against twelve's 63.1 (`bench_muse_mma`, before the wide block); the fourth draft is kept too seldom for that. One round each of fewer: two drafts 78.8–106.3, one 96.8–112.9 (a mean of 103.4 against three's 105.5 in its round, and at one sequence 41.0–49.7 against 51.4–74.9). |
+| `muse-glimmer` tensor-core product in blocks of eight warps for o and down (6,656 outputs), and at four rows or fewer | `bench_muse_mma`, one run each form: o and down **1.02–1.05×** four warps' time at nine to twelve rows and 0.96 at sixteen; at one row o **1.13×**, gate and up 1.05×; at four, 0.94–1.06×. Few outputs in big blocks leave the card short of blocks, and a narrow stage costs little. Those keep four warps (WHY). |
 
 ## Rejected on arithmetic, before building
 

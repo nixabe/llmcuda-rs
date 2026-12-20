@@ -1485,6 +1485,27 @@ step there would give. The rows not kept are taken back in place
 so a ring slot a rejected row overwrote counts against the rings' slack.
 A drafted step never spans a retention boundary.
 
-Measured: [BENCHMARKS.md](BENCHMARKS.md#dflash2-at-one-sequence).
-Tested: the verify pass against decode steps, and served tokens with the
-drafter against without (`muse_dflash2.rs`).
+**Only a sequence decoding alone drafts.** Sequences decoding together
+step as one decode pass (`MusePass::decode_tapped`) whose taps give each
+row's features to its own sequence's context (`MuseDflash2::inject_many`,
+each matrix one product over every run's rows). A context has no gap
+when its sequence comes to decode alone. Each sequence has its own
+context, made at admission.
+
+**Batched drafting** (`--spec-dflash-batched`) drafts for every decoding
+sequence. `MuseDflash2::draft_many` runs up to three sequences' blocks as
+one drafter pass: a block's rows attend within it and to its own context
+only, its convolutions run over its own rows, and its candidates and
+selector walk are its own. `MusePass::verify_many` then runs every
+sequence's `[token, drafts]` on `MuseKernels::mma`, a table segment a
+row, in a pass built for sixteen rows (`MusePass::with_rows`). Each
+sequence keeps its rows as a single sequence's verify does, and the rest
+are taken back in place. A row's bits do not depend on the rows beside
+it, but they are the tensor-core product's, not the decode step's.
+
+Measured: [BENCHMARKS.md](BENCHMARKS.md#dflash2-at-one-sequence), and
+[three sequences](BENCHMARKS.md#dflash2-at-three-sequences).
+Tested: the verify pass against decode steps; served tokens with the
+drafter against without, alone and three at once; the tensor-core verify
+pass of three sequences row for row against one-row passes; and batched
+drafting's tokens together against alone (`muse_dflash2.rs`).

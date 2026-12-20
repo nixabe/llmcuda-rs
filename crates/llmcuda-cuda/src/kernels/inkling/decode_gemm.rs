@@ -31,9 +31,10 @@ fn dg_format(w: &HalfWeight<'_>, rows: usize, k: usize) -> (usize, f32, f32, i64
             (rows * k / 64 * super::super::hgemm::Q2_0_BLOCK_BYTES) as i64,
             0,
         ),
-        HalfWeight::Q6K { .. } | HalfWeight::Q5K { .. } | HalfWeight::Q4K { .. } => {
-            (usize::MAX, 1.0, 1.0, 0, 0)
-        }
+        HalfWeight::Q6K { .. }
+        | HalfWeight::Q5K { .. }
+        | HalfWeight::Q4K { .. }
+        | HalfWeight::Iq4Xs { .. } => (usize::MAX, 1.0, 1.0, 0, 0),
     }
 }
 
@@ -107,7 +108,8 @@ impl DecodeGemm {
             | HalfWeight::Q2_0 { bytes, .. }
             | HalfWeight::Q6K { bytes }
             | HalfWeight::Q5K { bytes }
-            | HalfWeight::Q4K { bytes } => b.arg(bytes).arg(x),
+            | HalfWeight::Q4K { bytes }
+            | HalfWeight::Iq4Xs { bytes } => b.arg(bytes).arg(x),
         };
         b.arg(x).arg(&out);
         match ids {
@@ -182,7 +184,8 @@ impl DecodeGemm {
             | HalfWeight::Q2_0 { .. }
             | HalfWeight::Q6K { .. }
             | HalfWeight::Q5K { .. }
-            | HalfWeight::Q4K { .. } => {
+            | HalfWeight::Q4K { .. }
+            | HalfWeight::Iq4Xs { .. } => {
                 return Err(InklingError::Shape(
                     "no dense decode GEMM for this weight format",
                 ));
@@ -210,7 +213,8 @@ impl DecodeGemm {
             | HalfWeight::Q2_0 { .. }
             | HalfWeight::Q6K { .. }
             | HalfWeight::Q5K { .. }
-            | HalfWeight::Q4K { .. } => unreachable!("rejected above"),
+            | HalfWeight::Q4K { .. }
+            | HalfWeight::Iq4Xs { .. } => unreachable!("rejected above"),
         }
         let ptr = Cuda::address(out, stream).raw();
         self.launch(
@@ -418,9 +422,12 @@ impl DecodeGemm {
                     stack * rows * k / 64 * super::super::hgemm::Q2_0_BLOCK_BYTES,
                 )
             }
-            HalfWeight::Q6K { .. } | HalfWeight::Q5K { .. } | HalfWeight::Q4K { .. } => Err(
-                InklingError::Shape("no expert decode GEMM for K-quant weights"),
-            ),
+            HalfWeight::Q6K { .. }
+            | HalfWeight::Q5K { .. }
+            | HalfWeight::Q4K { .. }
+            | HalfWeight::Iq4Xs { .. } => Err(InklingError::Shape(
+                "no expert decode GEMM for K-quant weights",
+            )),
         }
     }
 }

@@ -26,7 +26,8 @@ use std::sync::Arc;
 use cudarc::driver::{CudaContext, CudaStream};
 use llmcuda_cuda::device::{DeviceInfo, driver_available};
 use llmcuda_cuda::kernels::hgemm::{
-    HalfWeight, HgemmKernels, HgemmPlan, bf16_half_exponent, nv4_tile_major, nv4_tiles_fit,
+    HalfWeight, HgemmKernels, HgemmPlan, bf16_half_exponent, iq4xs_sequential, nv4_tile_major,
+    nv4_tiles_fit,
 };
 use llmcuda_cuda::kernels::q8_repack::Q8Repack;
 use llmcuda_kernels::f16::round_through_f16;
@@ -1212,6 +1213,13 @@ fn k_quant_weights(kind: u8, rows: usize, k: usize, seed: u64) -> (Vec<u8>, Vec<
                         }
                     }
                 }
+                8 => {
+                    // The file's layout; the staged values are the CPU
+                    // reference's (`quant::half_row_iq4_xs`).
+                    let raw = llmcuda_kernels::quant::quantize_iq4_xs(&block);
+                    bytes.extend_from_slice(&raw);
+                    staged.extend(llmcuda_kernels::quant::half_row_iq4_xs(&raw).unwrap());
+                }
                 _ => unreachable!(),
             }
         }
@@ -1243,7 +1251,7 @@ fn k_quant_half_gemm_matches_its_rounding_contract() {
         (300, 512, 2048, 512, false),
     ];
     let mut seed = 901u64;
-    for (kind, name) in [(6u8, "q6_k"), (5, "q5_k"), (4, "q4_k")] {
+    for (kind, name) in [(6u8, "q6_k"), (5, "q5_k"), (4, "q4_k"), (8, "iq4_xs")] {
         for wide in [false, true] {
             for (splits, list) in [
                 (1usize, &shapes[..]),
@@ -1261,12 +1269,16 @@ fn k_quant_half_gemm_matches_its_rounding_contract() {
                     let mut out = Cuda::upload(&stream, &prior).unwrap();
                     let mut workspace =
                         Cuda::alloc_zeros::<f32>(&stream, (splits * tokens * rows).max(1)).unwrap();
-                    let (bytes, deq) = k_quant_weights(kind, rows, k, seed);
+                    let (mut bytes, deq) = k_quant_weights(kind, rows, k, seed);
+                    if kind == 8 {
+                        iq4xs_sequential(&mut bytes);
+                    }
                     let dev = Cuda::upload(&stream, &bytes).unwrap();
                     let w = match kind {
                         6 => HalfWeight::Q6K { bytes: &dev },
                         5 => HalfWeight::Q5K { bytes: &dev },
                         4 => HalfWeight::Q4K { bytes: &dev },
+                        8 => HalfWeight::Iq4Xs { bytes: &dev },
                         _ => unreachable!(),
                     };
                     hg.gemm_with_plan(

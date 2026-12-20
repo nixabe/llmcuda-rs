@@ -56,13 +56,18 @@ pub const HGEMM_BK: usize = 32;
 /// Whether this backend contracts [`HalfWeight::Q8Records`]. Where it does,
 /// a dense Q8_0 matrix is better held that way ([`q8_records`]).
 pub const Q8_RECORDS: bool = crate::dev::Q8_RECORDS;
-/// Whether this backend contracts raw GGUF K-quants (`Q6_K`, `Q5_K`, `Q4_K`)
-/// through [`HgemmKernels::gemm`].
+/// Whether this backend contracts raw GGUF K-quants (`Q6_K`, `Q5_K`, `Q4_K`),
+/// and IQ4_XS in sequence order, through [`HgemmKernels::gemm`].
 pub const K_QUANTS: bool = crate::dev::K_QUANTS;
 /// Rows of a tile of [`HalfWeight::Q8Records`].
 pub const Q8_RECORD_ROWS: usize = 16;
 
-const HGEMM_SRC: &str = concat!("\n", include_str!("helpers.cuh"), include_str!("gemm.cuh"),);
+const HGEMM_SRC: &str = concat!(
+    "\n",
+    include_str!("helpers.cuh"),
+    include_str!("../iq4.cuh"),
+    include_str!("gemm.cuh"),
+);
 
 /// Errors from the weight-only GEMM.
 #[derive(Debug)]
@@ -200,6 +205,12 @@ pub enum HalfWeight<'a> {
     /// Raw GGUF Q4_K `[N][K]` (144 bytes per 256 elements, `K % 256 == 0`).
     /// Dense launches only, on backends where [`K_QUANTS`] is true.
     Q4K { bytes: &'a CudaSlice<u8> },
+    /// IQ4_XS `[N][K]` (136 bytes per 256 elements, `K % 256 == 0`) with
+    /// each sub-block's indices in sequence order ([`iq4xs_sequential`]).
+    /// Staged as `fp16(value * fp16(step))`, the step being the
+    /// sub-block's `d * (ls - 32)`. Dense launches only, on backends where
+    /// [`K_QUANTS`] is true.
+    Iq4Xs { bytes: &'a CudaSlice<u8> },
 }
 
 /// Split Q8_0 (`q` int8 `[rows][k]`, `scales` `[rows][k / 32]`) as
@@ -377,6 +388,40 @@ pub fn nv4_tile_major(src: &[u8], dst: &mut [u8], rows: usize, k: usize, partner
     }
 }
 
+/// Bytes of an IQ4_XS superblock of 256 weights.
+pub const IQ4_XS_BYTES: usize = 136;
+
+/// IQ4_XS superblocks, as the file stores them, into the order the
+/// kernels read (`iq4.cuh`), in place: within each sub-block's 16 index
+/// bytes, byte `b` comes to hold elements `2 b` and `2 b + 1` (low nibble
+/// first) where the file's holds `b` and `b + 16`. The scales are untouched
+/// and the length is the same, so a matrix stays `[rows][k / 256]`
+/// superblocks.
+///
+/// # Panics
+///
+/// If `bytes` is not whole superblocks.
+pub fn iq4xs_sequential(bytes: &mut [u8]) {
+    assert!(
+        bytes.len().is_multiple_of(IQ4_XS_BYTES),
+        "{} bytes are not whole IQ4_XS superblocks",
+        bytes.len()
+    );
+    for block in bytes.as_chunks_mut::<IQ4_XS_BYTES>().0 {
+        for sub in block[8..].as_chunks_mut::<16>().0 {
+            let e = |i: usize| {
+                if i < 16 {
+                    sub[i] & 15
+                } else {
+                    sub[i - 16] >> 4
+                }
+            };
+            let seq: [u8; 16] = std::array::from_fn(|b| e(2 * b) | (e(2 * b + 1) << 4));
+            *sub = seq;
+        }
+    }
+}
+
 /// How one launch is shaped: the weight-row tile and the split-K factor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HgemmPlan {
@@ -397,8 +442,9 @@ pub struct HgemmKernels {
     nv_128: CudaFunction,
     /// Q8_0 in records, `[wide]`, where the backend has the entries.
     q8_records: Option<[CudaFunction; 2]>,
-    /// Raw GGUF K-quants, `[Q6_K, Q5_K, Q4_K][wide]`, where [`K_QUANTS`] is true.
-    k_quants: Option<[[CudaFunction; 2]; 3]>,
+    /// Raw GGUF K-quants and IQ4_XS, `[Q6_K, Q5_K, Q4_K, IQ4_XS][wide]`,
+    /// where [`K_QUANTS`] is true.
+    k_quants: Option<[[CudaFunction; 2]; 4]>,
     /// Grouped entries, `[format][wide]`: Q8_0, bf16, NVFP4, IQ2_S, Q2_0.
     grouped: [[CudaFunction; 2]; 5],
     to_half: CudaFunction,
@@ -450,6 +496,10 @@ impl HgemmKernels {
                     [
                         Cuda::kernel(&module, "hg_q4k_128")?,
                         Cuda::kernel(&module, "hg_q4k_256")?,
+                    ],
+                    [
+                        Cuda::kernel(&module, "hg_iq4xs_128")?,
+                        Cuda::kernel(&module, "hg_iq4xs_256")?,
                     ],
                 ])
             } else {
@@ -795,6 +845,21 @@ impl HgemmKernels {
                 }
                 need("gemm q4_k weights", bytes.len(), n_rows * (k / 256) * 144)?;
             }
+            HalfWeight::Iq4Xs { bytes } => {
+                if self.k_quants.is_none() {
+                    return Err(HgemmError::Unsupported(
+                        "IQ4_XS hgemm is not contracted on this backend",
+                    ));
+                }
+                if !k.is_multiple_of(256) {
+                    return Err(HgemmError::RaggedContraction { k });
+                }
+                need(
+                    "gemm iq4_xs weights",
+                    bytes.len(),
+                    n_rows * (k / 256) * IQ4_XS_BYTES,
+                )?;
+            }
         }
         if tokens == 0 || n_rows == 0 {
             return Ok(());
@@ -847,6 +912,10 @@ impl HgemmKernels {
                 Some(entries) => (&entries[2][usize::from(wide)], 0),
                 None => unreachable!("rejected above"),
             },
+            (HalfWeight::Iq4Xs { .. }, wide) => match &self.k_quants {
+                Some(entries) => (&entries[3][usize::from(wide)], 0),
+                None => unreachable!("rejected above"),
+            },
             (HalfWeight::Iq2S { .. } | HalfWeight::Q2_0 { .. }, _) => {
                 unreachable!("rejected above")
             }
@@ -883,7 +952,8 @@ impl HgemmKernels {
                 | HalfWeight::Q2_0 { bytes, .. }
                 | HalfWeight::Q6K { bytes }
                 | HalfWeight::Q5K { bytes }
-                | HalfWeight::Q4K { bytes } => b.arg(bytes).arg(x),
+                | HalfWeight::Q4K { bytes }
+                | HalfWeight::Iq4Xs { bytes } => b.arg(bytes).arg(x),
             };
             b.arg(x).arg(&mut *out);
             // Unsplit launches never touch `part`; any device pointer will do.
@@ -1103,9 +1173,12 @@ impl HgemmKernels {
                 need("grouped gemm q2_0 weights", bytes.len(), stack * per)?;
                 (4, 0, scale, per, partner)
             }
-            HalfWeight::Q6K { .. } | HalfWeight::Q5K { .. } | HalfWeight::Q4K { .. } => {
+            HalfWeight::Q6K { .. }
+            | HalfWeight::Q5K { .. }
+            | HalfWeight::Q4K { .. }
+            | HalfWeight::Iq4Xs { .. } => {
                 return Err(HgemmError::Unsupported(
-                    "K-quant weights have no grouped hgemm",
+                    "K-quant and IQ4_XS weights have no grouped hgemm",
                 ));
             }
         };
@@ -1136,7 +1209,8 @@ impl HgemmKernels {
             | HalfWeight::Q2_0 { bytes, .. }
             | HalfWeight::Q6K { bytes }
             | HalfWeight::Q5K { bytes }
-            | HalfWeight::Q4K { bytes } => b.arg(bytes).arg(x),
+            | HalfWeight::Q4K { bytes }
+            | HalfWeight::Iq4Xs { bytes } => b.arg(bytes).arg(x),
         };
         b.arg(x).arg(&mut *out).arg(owners);
         match scales {
@@ -1213,5 +1287,29 @@ mod tile_major_tests {
             }
         }
         assert!(!nv4_tiles_fit(130, 8) && !nv4_tiles_fit(32, 4));
+    }
+
+    /// Element `e` of a sub-block, read where the file keeps it (byte `e %
+    /// 16`, high nibble from 16), is the nibble `e` of the sequential
+    /// layout (byte `e / 2`, high nibble if odd); the scales do not move.
+    #[test]
+    fn iq4xs_sequential_puts_each_index_at_its_element() {
+        use super::{IQ4_XS_BYTES, iq4xs_sequential};
+        let src: Vec<u8> = (0..3 * IQ4_XS_BYTES)
+            .map(|i| (i * 97 + i / 13) as u8)
+            .collect();
+        let mut dst = src.clone();
+        iq4xs_sequential(&mut dst);
+        for (a, b) in src.chunks(IQ4_XS_BYTES).zip(dst.chunks(IQ4_XS_BYTES)) {
+            assert_eq!(a[..8], b[..8]);
+            for s in 0..8 {
+                let (fa, fb) = (&a[8 + 16 * s..][..16], &b[8 + 16 * s..][..16]);
+                for e in 0..32 {
+                    let file = if e < 16 { fa[e] & 15 } else { fa[e - 16] >> 4 };
+                    let seq = (fb[e / 2] >> (4 * (e % 2))) & 15;
+                    assert_eq!(file, seq, "sub-block {s} element {e}");
+                }
+            }
+        }
     }
 }

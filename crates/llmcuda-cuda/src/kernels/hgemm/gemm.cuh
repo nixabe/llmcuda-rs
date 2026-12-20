@@ -7,7 +7,9 @@
 // int8 and one fp16 scale a thread and is staged as Q8_0 is. For IQ2_S `ws`
 // is the codebook, 1,024 entries of eight magnitude bytes. FMT 5 is raw GGUF
 // Q6_K (210 B / 256), FMT 6 is raw GGUF Q5_K (176 B / 256), FMT 7 is raw GGUF
-// Q4_K (144 B / 256), each K a multiple of 256. WN is the warp
+// Q4_K (144 B / 256), each K a multiple of 256; FMT 8 is IQ4_XS (136 B /
+// 256) with its indices in sequence order (`iq4.cuh`), staged as Q8_0 is
+// from its table values and an fp16 step a sub-block. WN is the warp
 // tile's weight rows (64 or 32); a block is 2 x 4 warps, 128 tokens by 4 * WN
 // rows. K must be a multiple of 32; M and N are masked.
 //
@@ -244,6 +246,19 @@ __device__ __forceinline__ void hg_gemm(
                     asm("cvt.rn.f16.f32 %0, %1;" : "=h"(sh_d) : "f"(d1));
                     asm("cvt.rn.f16.f32 %0, %1;" : "=h"(sh_m) : "f"(m1));
                     rs[i] = (unsigned)sh_d | ((unsigned)sh_m << 16);
+                } else if (FMT == 8) {
+                    // IQ4_XS in sequence order (`iq4.cuh`): a thread's
+                    // sixteen adjacent weights are eight bytes of indices;
+                    // the superblock's first eight bytes carry the step.
+                    // Looked up in `store()`, after the stage's arithmetic.
+                    const int kb = k0 >> 5;
+                    const unsigned char* p = w + ((long long)n * (K >> 8) + (kb >> 3)) * 136;
+                    const uint2 q = hg_ldg8(p + 8 + 16 * (kb & 7) + 8 * w_sub);
+                    const uint2 hd = hg_ldg8(p);
+                    rw[i].x = q.x;
+                    rw[i].y = q.y;
+                    rsv[i].x = hd.x;
+                    rsv[i].y = hd.y;
                 } else {
                     rw[i] = hg_ldg16(w + ((long long)n * K + k0 + w_sub * 8) * 2);
                 }
@@ -306,6 +321,24 @@ __device__ __forceinline__ void hg_gemm(
                 hg_dequant4_affine(unpack_k(rw[i].y, rsv[i].y), d2, m2, h0.z, h0.w);
                 hg_dequant4_affine(unpack_k(rw[i].z, rsv[i].z), d2, m2, h1.x, h1.y);
                 hg_dequant4_affine(unpack_k(rw[i].w, rsv[i].w), d2, m2, h1.z, h1.w);
+                *(uint4*)(&Ws[s][hg_sw(r, w_sub * 2)]) = h0;
+                *(uint4*)(&Ws[s][hg_sw(r, w_sub * 2 + 1)]) = h1;
+            } else if (FMT == 8) {
+                // `d * (ls - 32)`, exact in fp32, rounded to fp16; then each
+                // table value times it, the second rounding.
+                const float dl = hg_half_to_float(rsv[i].x & 0xFFFFu) *
+                                 (float)iq4_scale(rsv[i].x, rsv[i].y, kb & 7);
+                unsigned short sh;
+                asm("cvt.rn.f16.f32 %0, %1;" : "=h"(sh) : "f"(dl));
+                const unsigned s2 = (unsigned)sh | ((unsigned)sh << 16);
+                unsigned c0, c1, c2, c3;
+                iq4_lookup8(rw[i].x, c0, c1);
+                iq4_lookup8(rw[i].y, c2, c3);
+                uint4 h0, h1;
+                hg_dequant4(c0, s2, h0.x, h0.y);
+                hg_dequant4(c1, s2, h0.z, h0.w);
+                hg_dequant4(c2, s2, h1.x, h1.y);
+                hg_dequant4(c3, s2, h1.z, h1.w);
                 *(uint4*)(&Ws[s][hg_sw(r, w_sub * 2)]) = h0;
                 *(uint4*)(&Ws[s][hg_sw(r, w_sub * 2 + 1)]) = h1;
             } else if (FMT == 2) {
@@ -451,6 +484,8 @@ HG_ENTRY(hg_q5k_256, 6, 64, 1)
 HG_ENTRY(hg_q5k_128, 6, 32, 2)
 HG_ENTRY(hg_q4k_256, 7, 64, 1)
 HG_ENTRY(hg_q4k_128, 7, 32, 2)
+HG_ENTRY(hg_iq4xs_256, 8, 64, 1)
+HG_ENTRY(hg_iq4xs_128, 8, 32, 2)
 HG_ENTRY_G(hg_q8_g256, 0, 64, 1)
 HG_ENTRY_G(hg_q8_g128, 0, 32, 2)
 HG_ENTRY_G(hg_bf16_g256, 1, 64, 1)

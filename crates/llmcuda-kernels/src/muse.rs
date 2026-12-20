@@ -269,6 +269,63 @@ pub fn q4k_planes_product(w: &[u8], x: &Planes, rows: usize, n_rows: usize, k: u
     out
 }
 
+/// [`q4k_planes_product`] for an IQ4_XS matrix `w` `[n_rows][k]` in the
+/// file's layout, bit for bit as the integer tensor-core product computes
+/// it (`muse/mma.cuh`).
+///
+/// A sub-block's dot product with the table values can pass 2^31, so it is
+/// not formed as one integer: the high plane's sum `h` and the two lower
+/// planes' `ml = sum code * (256 mid + lo)` are each exact, and the dot is
+/// `fma(h, 65536, ml)` in fp32, `ml` rounded first. Each is scaled into the
+/// superblock's fp32 sum, in sub-block order, by a fused multiply-add,
+/// `sumd += dot * (d8 * (ls - 32))`, and the superblock adds `d * sumd` to
+/// the row's total. The format has no minimum, so the planes' sums go
+/// unread.
+pub fn iq4xs_planes_product(
+    w: &[u8],
+    x: &Planes,
+    rows: usize,
+    n_rows: usize,
+    k: usize,
+) -> Vec<f32> {
+    use crate::quant::{BLOCK_IQ4_XS_BYTES, iq4_codes};
+    assert!(k.is_multiple_of(256));
+    let (nsb, nb) = (k / 256, k / 32);
+    assert_eq!(w.len(), n_rows * nsb * BLOCK_IQ4_XS_BYTES);
+    assert!(x.d.len() >= rows * nb);
+    let mut out = vec![0.0f32; rows * n_rows];
+    for r in 0..rows {
+        for j in 0..n_rows {
+            let mut acc = 0.0f32;
+            for sb in 0..nsb {
+                let blk = &w[(j * nsb + sb) * BLOCK_IQ4_XS_BYTES..][..BLOCK_IQ4_XS_BYTES];
+                let d = half::f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+                let scales_h = u16::from_le_bytes([blk[2], blk[3]]);
+                let mut sumd = 0.0f32;
+                for s in 0..8 {
+                    let ls = ((blk[4 + s / 2] >> (4 * (s % 2))) & 0xF)
+                        | ((((scales_h >> (2 * s)) & 3) as u8) << 4);
+                    let sc = f32::from(i16::from(ls) - 32);
+                    let codes = iq4_codes(blk[8 + 16 * s..][..16].try_into().expect("16 bytes"));
+                    let b = sb * 8 + s;
+                    let base = r * k + b * 32;
+                    let (mut h, mut ml) = (0i32, 0i32);
+                    for (e, &c) in codes.iter().enumerate() {
+                        let c = i32::from(c);
+                        h += c * i32::from(x.hi[base + e]);
+                        ml += c * (256 * i32::from(x.mid[base + e]) + i32::from(x.lo[base + e]));
+                    }
+                    let dot = (h as f32).mul_add(65536.0, ml as f32);
+                    sumd = dot.mul_add(x.d[r * nb + b] * sc, sumd);
+                }
+                acc = d.mul_add(sumd, acc);
+            }
+            out[r * n_rows + j] = acc;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,6 +361,29 @@ mod tests {
         let wf = crate::quant::dequantize_row_q4_k(&w).expect("whole blocks");
         let x = rng.vec_f32(rows * k, -2.0, 2.0);
         let got = q4k_planes_product(&w, &quantize22(&x), rows, n, k);
+        let want = matmul(&x, &wf, rows, n, k);
+        for (g, w) in got.iter().zip(&want) {
+            assert!((g - w).abs() < 1e-4 * w.abs().max(1.0), "{g} {w}");
+        }
+    }
+
+    #[test]
+    fn the_iq4_xs_planes_product_is_the_dequantized_product_to_rounding() {
+        let mut rng = Xorshift64Star::new(0x24);
+        let (rows, n, k) = (3, 5, 512);
+        let mut w = Vec::new();
+        for _ in 0..n * k / 256 {
+            let v: [f32; 256] = std::array::from_fn(|_| rng.next_f32_range(-0.5, 0.5));
+            w.extend_from_slice(&crate::quant::quantize_iq4_xs(&v));
+        }
+        // Row 0's second sub-block all at the table's end, against a block
+        // of activations all at the planes' full scale: a dot product of
+        // 32 * -127 * (2^21 - 1), which no 32-bit integer holds.
+        w[8 + 16..8 + 32].fill(0);
+        let wf = crate::quant::dequantize_row_iq4_xs(&w).expect("whole blocks");
+        let mut x = rng.vec_f32(rows * k, -2.0, 2.0);
+        x[32..64].fill(3.0);
+        let got = iq4xs_planes_product(&w, &quantize22(&x), rows, n, k);
         let want = matmul(&x, &wf, rows, n, k);
         for (g, w) in got.iter().zip(&want) {
             assert!((g - w).abs() < 1e-4 * w.abs().max(1.0), "{g} {w}");

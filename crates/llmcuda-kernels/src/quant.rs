@@ -1884,6 +1884,29 @@ pub fn dequantize_row_iq4_xs(bytes: &[u8]) -> Result<Vec<f32>, BlockSizeError> {
     Ok(out)
 }
 
+/// A whole IQ4_XS row as the binary16 values the tensor-core GEMMs stage:
+/// each sub-block's `d * (ls - 32)`, exact in fp32, rounded to binary16,
+/// and its product with the table value rounded again — the two roundings
+/// the kernels perform, as for IQ2_S ([`half_row_iq2_s`]).
+pub fn half_row_iq4_xs(bytes: &[u8]) -> Result<Vec<f32>, BlockSizeError> {
+    whole_blocks(bytes, BLOCK_IQ4_XS_BYTES, "iq4_xs row")?;
+    let mut out = Vec::with_capacity(bytes.len() / BLOCK_IQ4_XS_BYTES * QK_K);
+    for block in bytes.as_chunks::<BLOCK_IQ4_XS_BYTES>().0 {
+        let scales = iq4_xs_scales(block);
+        let qs = &block[4 + QK_K / 64..];
+        for (ib, &dl) in scales.iter().enumerate() {
+            let step = f16::from_f32(dl).to_f32();
+            let codes = iq4_codes(qs[ib * 16..][..16].try_into().expect("16 index bytes"));
+            out.extend(
+                codes
+                    .iter()
+                    .map(|&c| f16::from_f32(f32::from(c) * step).to_f32()),
+            );
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod low_bit_tests {
     use super::*;
@@ -2336,5 +2359,31 @@ mod row_tests {
             // Adjacent table values are at most 24 apart.
             assert!((a - b).abs() <= 13.0 * scales[i / 32].abs(), "element {i}");
         }
+    }
+
+    #[test]
+    fn iq4_xs_staged_values_are_binary16_within_two_roundings_of_the_row() {
+        let mut block = [0u8; BLOCK_IQ4_XS_BYTES];
+        for (i, b) in block.iter_mut().enumerate() {
+            *b = (i * 53 + 7) as u8;
+        }
+        // A scale whose multiples are not all binary16: the step rounds.
+        block[..2].copy_from_slice(&f16::from_f32(0.000_917).to_bits().to_le_bytes());
+        let staged = half_row_iq4_xs(&block).unwrap();
+        let exact = dequantize_row_iq4_xs(&block).unwrap();
+        for (i, (s, e)) in staged.iter().zip(&exact).enumerate() {
+            assert_eq!(
+                f16::from_f32(*s).to_f32(),
+                *s,
+                "element {i} is not binary16"
+            );
+            // Two roundings of at most half an ulp each, relative 2^-11.
+            assert!(
+                (s - e).abs() <= e.abs() * 2.0f32.powi(-10),
+                "element {i}: {s} {e}"
+            );
+        }
+        assert!(staged.iter().zip(&exact).any(|(s, e)| s != e));
+        assert!(half_row_iq4_xs(&block[1..]).is_err());
     }
 }

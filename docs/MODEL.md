@@ -1423,6 +1423,22 @@ Positions past 500,000 on a sliding layer rotate by angles of about 5e5
 radians in its fastest pair; the rotation is computed so that the phase
 survives there (`muse_qk`, tested at position 600,123).
 
+## One sequence of a million
+
+The trained context, 1,048,576 positions, is one slot's:
+
+```sh
+llmcuda -m Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf -c 1048576 -s 1 \
+  --spec-type spec-dflash --spec-dflash dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf --spec-draft-n-max 2
+```
+
+plans 32.25 GiB of the card's 47.27: 13 GiB of linear cache beside the
+weights, the rings, a pass's scratch and the drafter. A decode step there
+reads about as much cache as weights, so its attention is half the step;
+a verify pass's rows read the cache about once between them
+([Drafting](#drafting-dflash2)). What it was run with is in
+[BENCHMARKS.md](BENCHMARKS.md#one-sequence-of-1048576-on-the-card).
+
 ## Chat format
 
 The file's template is a harmony-like header format, rendered by the
@@ -1490,10 +1506,12 @@ candidates are `MuseKernels::top_k`, and the selector's walk is the
 decode step, each row's table segment the sequence's own caches at its
 position: the GEMV and the decode attention give a row the same bits
 whatever rows are beside it, so every row's logits are the ones a decode
-step there would give. The rows not kept are taken back in place
-(`MuseState::rewind_in_place`); `MuseState` keeps how far it has written,
-so a ring slot a rejected row overwrote counts against the rings' slack.
-A drafted step never spans a retention boundary.
+step there would give. The decode attention launches every row's block
+for a run of keys side by side, so the rows of one sequence read its keys
+from memory about once, not once a row. The rows not kept are taken back
+in place (`MuseState::rewind_in_place`); `MuseState` keeps how far it has
+written, so a ring slot a rejected row overwrote counts against the rings'
+slack. A drafted step never spans a retention boundary.
 
 **Only a sequence decoding alone drafts.** Sequences decoding together
 step as one decode pass (`MusePass::decode_tapped`) whose taps give each

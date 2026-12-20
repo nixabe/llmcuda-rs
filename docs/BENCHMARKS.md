@@ -1065,6 +1065,43 @@ the full layers' attention, which the library route does not touch. A
 decode step reads 20.4 GB of cache (1,534,884 positions at 13 KiB) and
 14.9 GB of weights in 66 ms, 536 GB/s, 89% of the card's measured 604.5.
 
+### One sequence of 1,048,576 on the card
+
+**One slot holds the trained context, and a prompt of 1,033,233 tokens
+returns each of eight like passphrases placed from 2% to 98% of the way
+in; drafted, it decodes at 28.1 tok/s there.** The engine's own figures,
+not compared with llama.cpp: two sessions through the server on GPU 0
+(GPUs 1 and 2 holding an idle server), the engine at `7bd89bf`, and one
+before it.
+
+```sh
+llmcuda -m <file> -c 1048576 -s 1 --spec-type spec-dflash --spec-dflash <drafter> --spec-draft-n-max 2
+python3 tools/serving/long_needles.py --port <port> --tokens 1040000 --needles 8
+```
+
+The plan is 32.25 GiB of the 47.27 the card has free. Greedy,
+`reasoning_effort` low; each question after the first resumes from the
+cached prompt:
+
+| Cell | |
+| --- | --- |
+| Prompt | 1,033,233 tokens, nothing reused |
+| Prefill, to the first token | 2,843 and 2,882 s, 359–363 tok/s |
+| Passphrases returned, asked one at a time | 8 of 8, the answer the passphrase alone; the eight together, 8 of 8 |
+| A later question | resumed at 1,033,222; 2.6–5.3 s to its first token |
+| Decode, drafted, a 512-token answer | **28.07 tok/s**, 256 of 509 drafts kept |
+| Decode, plain, at 1,046,528 (`bench_muse`, claimed depth) | 19.1 tok/s, 52.3 ms a step |
+
+Both sessions returned every answer to the token. The first ran a server
+built before `7bd89bf`, whose verify pass read the cache once a row: it
+decoded the same 512 tokens at 16.46 tok/s, slower than plain decoding
+(WHY, "a drafted step is verified in the decode step's own arithmetic").
+A 2,048-token piece at 1,044,480 takes 8.2 s against 2.3 at 131,072
+(`bench_muse`): the prefill is mostly the full layers' attention. An
+11-token piece there takes 0.32 s, so most of a later question's wait is
+not its pass; what it is was not measured. A plain step reads 13.9 GB of
+cache and 14.9 GB of weights, 551 GB/s, 91% of the card's 604.5.
+
 ### Quantizations of the weights
 
 **The published `UD-Q4_K_XL` was quantized without an importance matrix,
@@ -2446,6 +2483,22 @@ nothing. The tensor-core product contracts eight rows at 1.66 of the
 GEMV's one row (its own one row costs 1.10), but in another summation
 order: a step verified through it would not be the plain step's bits. By
 default it is the drafter's product, not the verifier's.
+
+**Deep, the verify pass's rows share their keys in L2.** Each row of a
+verify pass is a row of the decode attention, its splits a function of
+its own depth; the rows of one pass, consecutive positions of one
+sequence, read the same keys split for split. Launched row after row,
+each read the sequence's full-layer cache from memory again: at
+1,046,528 positions, 13.9 GB a row, so a pass of three rows took
+103.3–103.4 ms against a decode step's 52.3, and a drafted request
+there decoded at 16.46 tok/s against plain decoding's 19.1. The rows are
+the grid's fastest dimension now, a part's blocks for every row launched
+side by side, and three rows take 62.8–62.9 ms (1.20× a step, about what
+they cost shallow), two 54.9–55.1; at 133,120, three rows 44.8–45.2 →
+40.9–41.0. A block's arithmetic is unchanged, and so are the bits
+(`bench_muse` with `LLMCUDA_BENCH_VERIFY`, three interleaved pairs, equal
+logits checksums); the same request decodes the same 512 tokens at 28.07
+tok/s ([one sequence of 1,048,576](#one-sequence-of-1048576-on-the-card)).
 
 **Sequences that decode together do not draft.** Three sequences
 verifying two drafts each would be nine rows, past the GEMV's eight, whose

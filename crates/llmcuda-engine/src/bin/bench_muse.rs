@@ -11,7 +11,10 @@
 //! whole phases with the stream synchronized; `LLMCUDA_BENCH_ROUNDS`
 //! (default 3) rounds, the first reported as a warm-up.
 //! `LLMCUDA_BENCH_CHECKSUM` hashes the last step's logits by their bits;
-//! the warm-up's is the one to compare.
+//! the warm-up's is the one to compare. `LLMCUDA_BENCH_VERIFY=<m>[,...]`
+//! then times, at `N` = 1, verify passes of `m` rows of the one sequence
+//! after its prefill, each taken back before the next: a drafted step's
+//! trunk at that depth.
 use std::time::Instant;
 
 use llmcuda_backend::Backend;
@@ -133,6 +136,49 @@ fn run(args: &[String]) -> Result<()> {
                 (n * pp) as f64 / t_pp,
                 (n * tg) as f64 / t_tg,
                 t_tg / tg as f64 * 1e3,
+            );
+        }
+        if n == 1 {
+            verify_steps(&stream, &model, &mut pass, &mut states[0], depth + pp, tg)?;
+        }
+    }
+    Ok(())
+}
+
+/// `LLMCUDA_BENCH_VERIFY=<m>[,<m>...]`: `tg` verify passes of `m` rows of
+/// one sequence at `at`, each taken back before the next, so every pass is
+/// as deep as the first — what a drafted step's trunk costs there.
+fn verify_steps(
+    stream: &std::sync::Arc<cudarc::driver::CudaStream>,
+    model: &MuseModel,
+    pass: &mut MusePass,
+    state: &mut MuseState,
+    at: usize,
+    tg: usize,
+) -> Result<()> {
+    let Some(list) = std::env::var("LLMCUDA_BENCH_VERIFY").ok() else {
+        return Ok(());
+    };
+    let widths: Vec<usize> = list
+        .split(',')
+        .map(str::parse)
+        .collect::<std::result::Result<_, _>>()?;
+    for round in 0..2 {
+        for &m in &widths {
+            assert!(state.assume_position(at));
+            let tokens: Vec<u32> = (0..m as u32).map(|i| 1000 + 17 * i).collect();
+            Cuda::synchronize(stream)?;
+            let t0 = Instant::now();
+            for _ in 0..tg {
+                pass.verify(stream, model, state, &tokens, None)?;
+                assert!(state.rewind_in_place(model, at));
+            }
+            Cuda::synchronize(stream)?;
+            let t = t0.elapsed().as_secs_f64() / tg as f64;
+            info!(
+                "{} verify at {at}: {m} rows {:.2} ms/pass",
+                if round == 0 { "warm-up " } else { "measured" },
+                t * 1e3,
             );
         }
     }

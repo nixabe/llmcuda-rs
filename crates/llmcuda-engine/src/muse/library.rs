@@ -1,6 +1,6 @@
 //! A wide prefill piece's projections through the vendor library GEMM.
 //!
-//! `hgemm` turns each Q4_K tile into binary16 inside its own tensor-core
+//! `hgemm` turns each weight tile into binary16 inside its own tensor-core
 //! loop. On this model's shapes cuBLASLt contracts binary16 weights faster
 //! than that loop does, by more than turning a whole matrix into binary16
 //! first costs (`docs/BENCHMARKS.md`, WHY). So a piece of at least
@@ -22,7 +22,7 @@ use std::sync::Arc;
 use cudarc::driver::{CudaSlice, CudaStream};
 use llmcuda_backend::{Backend, DType, Gemm, GemmOperand, GemmSpec};
 use llmcuda_cuda::Cuda;
-use llmcuda_cuda::kernels::muse::MuseKernels;
+use llmcuda_cuda::kernels::muse::{MuseKernels, MuseWeight};
 
 use super::{Res, err};
 
@@ -55,7 +55,7 @@ pub(super) struct LibraryGemm {
 
 impl LibraryGemm {
     /// For pieces of up to `width` rows through `projections`, each `(rows,
-    /// k, parts)`: a Q4_K matrix `[rows][k]` contracted as `parts` equal
+    /// k, parts)`: a matrix `[rows][k]` contracted as `parts` equal
     /// stacks of rows. `None` when no piece is wide enough to take it.
     pub(super) fn new(
         stream: &Arc<CudaStream>,
@@ -114,7 +114,7 @@ impl LibraryGemm {
     }
 
     /// `out[t][..rows] = x[t] w^T` for a piece of `n` rows (at least
-    /// [`MIN_ROWS`]), `w` a Q4_K `[rows][k]` in `parts` stacks, as planned.
+    /// [`MIN_ROWS`]), `w` `[rows][k]` in `parts` stacks, as planned.
     /// The rows past `n` up to the padded width are computed too, from
     /// whatever `x` holds there: `x` and `out` must reach them.
     #[allow(clippy::too_many_arguments)]
@@ -122,7 +122,7 @@ impl LibraryGemm {
         &mut self,
         stream: &Arc<CudaStream>,
         kernels: &MuseKernels,
-        w: &CudaSlice<u8>,
+        w: MuseWeight<'_>,
         parts: usize,
         x: &CudaSlice<u16>,
         out: &mut CudaSlice<f32>,

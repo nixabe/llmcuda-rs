@@ -407,17 +407,28 @@ pub fn iq4xs_sequential(bytes: &mut [u8]) {
         "{} bytes are not whole IQ4_XS superblocks",
         bytes.len()
     );
+    // Eight bytes each holding one index in its low nibble, packed in
+    // order two to a byte.
+    fn pack(v: u64) -> u32 {
+        let t = (v | (v >> 4)) & 0x00FF_00FF_00FF_00FF;
+        let t = (t | (t >> 8)) & 0x0000_FFFF_0000_FFFF;
+        (t | (t >> 16)) as u32
+    }
+    const LOW: u64 = 0x0F0F_0F0F_0F0F_0F0F;
     for block in bytes.as_chunks_mut::<IQ4_XS_BYTES>().0 {
         for sub in block[8..].as_chunks_mut::<16>().0 {
-            let e = |i: usize| {
-                if i < 16 {
-                    sub[i] & 15
-                } else {
-                    sub[i - 16] >> 4
-                }
-            };
-            let seq: [u8; 16] = std::array::from_fn(|b| e(2 * b) | (e(2 * b + 1) << 4));
-            *sub = seq;
+            let a = u64::from_le_bytes(sub[..8].try_into().expect("eight bytes"));
+            let b = u64::from_le_bytes(sub[8..].try_into().expect("eight bytes"));
+            // Elements 0..15 are the low nibbles, 16..31 the high.
+            let words = [
+                pack(a & LOW),
+                pack(b & LOW),
+                pack((a >> 4) & LOW),
+                pack((b >> 4) & LOW),
+            ];
+            for (o, w) in sub.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+                *o = w.to_le_bytes();
+            }
         }
     }
 }

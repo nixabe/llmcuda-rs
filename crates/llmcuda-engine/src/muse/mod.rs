@@ -22,10 +22,14 @@
 //! piece ([`SERVING_PASS_ROWS`]) and of the widest decode batch
 //! ([`MAX_BATCHED_DECODES`]); every kernel takes its row count, so nothing
 //! is built per width. A prefill piece is one sequence's rows, its
-//! contractions on the fp16 tensor-core GEMM over the file's Q4_K bytes. A
-//! decode step is one row a sequence, its contractions on the Q4_K GEMV,
-//! whose result for a row does not depend on the rows beside it — so a
-//! request generates the same tokens batched as alone.
+//! contractions on the fp16 tensor-core GEMM over the matrices' bytes. A
+//! decode step is one row a sequence, its contractions on the integer
+//! GEMV, whose result for a row does not depend on the rows beside it — so
+//! a request generates the same tokens batched as alone.
+//!
+//! **Formats.** A matrix is Q4_K as the file stores it or IQ4_XS, its
+//! indices put in sequence order at load (`Matrix`); the matrices stacked
+//! into one share a format. The embedding is Q4_K.
 //!
 //! Nothing is allocated on a pass: a sequence's caches at admission, and
 //! decode attention's split workspace there too when the sequence is
@@ -40,10 +44,10 @@ use std::sync::Arc;
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
-use llmcuda_cuda::kernels::hgemm::{HalfWeight, HgemmKernels};
+use llmcuda_cuda::kernels::hgemm::{HalfWeight, HgemmKernels, IQ4_XS_BYTES, iq4xs_sequential};
 use llmcuda_cuda::kernels::muse::{
-    Act22, AttnShape, GEMV_MAX_ROWS, Gate, HEAD_DIM, MMA_MAX_ROWS, MuseKernels, QkShape, QkvLayout,
-    decode_splits, decode_workspace, prefill_workspace,
+    Act22, AttnShape, GEMV_MAX_ROWS, Gate, HEAD_DIM, MMA_MAX_ROWS, MuseKernels, MuseWeight,
+    QkShape, QkvLayout, decode_splits, decode_workspace, prefill_workspace,
 };
 use llmcuda_gguf::{GgmlType, GgufFile};
 use llmcuda_model::{ModelConfig, MuseConfig};
@@ -68,13 +72,13 @@ enum Product {
 }
 
 impl Product {
-    /// `out = act w^T` over `rows` rows, `w` a Q4_K `[n_rows][k]`.
+    /// `out = act w^T` over `rows` rows, `w` `[n_rows][k]`.
     #[allow(clippy::too_many_arguments)]
     fn run(
         self,
         k: &MuseKernels,
         stream: &Arc<CudaStream>,
-        w: &CudaSlice<u8>,
+        w: &Matrix,
         act: &Act22,
         out: &mut CudaSlice<f32>,
         rows: usize,
@@ -111,7 +115,45 @@ type Res<T> = Result<T, MuseError>;
 /// layer: the layer's index and the stream, `[rows][hidden]`.
 pub type Tap<'a> = &'a mut dyn FnMut(usize, &CudaSlice<f32>) -> Result<(), MuseError>;
 
-/// One layer's weights. The attention projections are one Q4_K matrix,
+/// A matrix on the device: Q4_K as the file stores it, or IQ4_XS with its
+/// indices in sequence order (`iq4xs_sequential`, at load).
+pub(crate) struct Matrix {
+    bytes: CudaSlice<u8>,
+    iq4: bool,
+}
+
+impl Matrix {
+    /// The matrix as the decode and verify products take it.
+    pub(crate) fn weight(&self) -> MuseWeight<'_> {
+        if self.iq4 {
+            MuseWeight::Iq4Xs(&self.bytes)
+        } else {
+            MuseWeight::Q4K(&self.bytes)
+        }
+    }
+
+    /// The matrix as `hgemm` takes it.
+    fn half(&self) -> HalfWeight<'_> {
+        if self.iq4 {
+            HalfWeight::Iq4Xs { bytes: &self.bytes }
+        } else {
+            HalfWeight::Q4K { bytes: &self.bytes }
+        }
+    }
+
+    /// Bytes on the device.
+    fn len(&self) -> usize {
+        self.bytes.len()
+    }
+}
+
+impl<'a> From<&'a Matrix> for MuseWeight<'a> {
+    fn from(m: &'a Matrix) -> Self {
+        m.weight()
+    }
+}
+
+/// One layer's weights. The attention projections are one matrix,
 /// queries, gate, keys, values; the feed-forward's gate and up are another.
 struct Layer {
     attn_norm: CudaSlice<f32>,
@@ -120,10 +162,10 @@ struct Layer {
     post_attn_norm: CudaSlice<f32>,
     ffn_norm: CudaSlice<f32>,
     post_ffw_norm: CudaSlice<f32>,
-    qkvg: CudaSlice<u8>,
-    o: CudaSlice<u8>,
-    gate_up: CudaSlice<u8>,
-    down: CudaSlice<u8>,
+    qkvg: Matrix,
+    o: Matrix,
+    gate_up: Matrix,
+    down: Matrix,
 }
 
 /// The model's weights on one device, and the kernels that run it.
@@ -133,7 +175,7 @@ pub struct MuseModel {
     kernels: MuseKernels,
     hgemm: HgemmKernels,
     embed: CudaSlice<u8>,
-    output: CudaSlice<u8>,
+    output: Matrix,
     output_norm: CudaSlice<f32>,
     layers: Vec<Layer>,
     hidden: usize,
@@ -175,26 +217,41 @@ fn f32_tensor(
     Cuda::upload(stream, &values).map_err(err)
 }
 
-/// Q4_K matrices `[rows][k]`, stacked along their rows into one.
-fn q4k_stack(
+/// Matrices `[rows][k]` of one format, Q4_K or IQ4_XS, stacked along their
+/// rows into one. IQ4_XS is put in sequence order on the way.
+fn stack(
     stream: &Arc<CudaStream>,
     file: &GgufFile,
     parts: &[(&str, usize)],
     k: usize,
-) -> Res<CudaSlice<u8>> {
-    let row_bytes = k / 256 * 144;
+) -> Res<Matrix> {
+    let tensor = |name: &str| {
+        file.tensor(name)
+            .ok_or_else(|| err(format!("tensor {name} missing")))
+    };
+    let (first, _) = parts[0];
+    let format = tensor(first)?.ggml_type;
+    let (iq4, block) = match format {
+        GgmlType::Q4K => (false, 144),
+        GgmlType::Iq4Xs => (true, IQ4_XS_BYTES),
+        other => {
+            return Err(err(format!(
+                "{first} is {other:?}; this forward reads Q4_K and IQ4_XS matrices only"
+            )));
+        }
+    };
+    let row_bytes = k / 256 * block;
     let total: usize = parts.iter().map(|&(_, rows)| rows * row_bytes).sum();
     // SAFETY: every byte is written by the copies below before any read.
     let mut out = unsafe { Cuda::alloc_uninit::<u8>(stream, total) }.map_err(err)?;
     let mut at = 0;
+    let mut sequential = Vec::new();
     for &(name, rows) in parts {
-        let info = file
-            .tensor(name)
-            .ok_or_else(|| err(format!("tensor {name} missing")))?;
-        if info.ggml_type != GgmlType::Q4K {
+        let got = tensor(name)?.ggml_type;
+        if got != format {
             return Err(err(format!(
-                "{name} is {:?}; this forward reads Q4_K matrices only",
-                info.ggml_type
+                "{name} is {got:?} where {first} is {format:?}; the matrices stacked with it \
+                 must share its format"
             )));
         }
         let bytes = file
@@ -207,10 +264,34 @@ fn q4k_stack(
                 rows
             )));
         }
-        Cuda::copy_from_host(stream, bytes, &mut out, at).map_err(err)?;
+        if iq4 {
+            sequential.clear();
+            sequential.extend_from_slice(bytes);
+            iq4xs_sequential(&mut sequential);
+            Cuda::copy_from_host(stream, &sequential, &mut out, at).map_err(err)?;
+        } else {
+            Cuda::copy_from_host(stream, bytes, &mut out, at).map_err(err)?;
+        }
         at += bytes.len();
     }
-    Ok(out)
+    Ok(Matrix { bytes: out, iq4 })
+}
+
+/// [`stack`] for a reader of Q4_K only, such as the drafter's.
+fn q4k_stack(
+    stream: &Arc<CudaStream>,
+    file: &GgufFile,
+    parts: &[(&str, usize)],
+    k: usize,
+) -> Res<CudaSlice<u8>> {
+    let m = stack(stream, file, parts, k)?;
+    if m.iq4 {
+        return Err(err(format!(
+            "{} is IQ4_XS; this reader takes Q4_K only",
+            parts[0].0
+        )));
+    }
+    Ok(m.bytes)
 }
 
 impl MuseModel {
@@ -249,7 +330,7 @@ impl MuseModel {
                 post_attn_norm: f32_tensor(stream, file, &n("post_attention_norm"), hidden)?,
                 ffn_norm: f32_tensor(stream, file, &n("ffn_norm"), hidden)?,
                 post_ffw_norm: f32_tensor(stream, file, &n("post_ffw_norm"), hidden)?,
-                qkvg: q4k_stack(
+                qkvg: stack(
                     stream,
                     file,
                     &[
@@ -260,18 +341,18 @@ impl MuseModel {
                     ],
                     hidden,
                 )?,
-                o: q4k_stack(stream, file, &[(&n("attn_output"), hidden)], q_rows)?,
-                gate_up: q4k_stack(
+                o: stack(stream, file, &[(&n("attn_output"), hidden)], q_rows)?,
+                gate_up: stack(
                     stream,
                     file,
                     &[(&n("ffn_gate"), ffn), (&n("ffn_up"), ffn)],
                     hidden,
                 )?,
-                down: q4k_stack(stream, file, &[(&n("ffn_down"), hidden)], ffn)?,
+                down: stack(stream, file, &[(&n("ffn_down"), hidden)], ffn)?,
             });
         }
         let embed = q4k_stack(stream, file, &[("token_embd.weight", vocab)], hidden)?;
-        let output = q4k_stack(stream, file, &[("output.weight", vocab)], hidden)?;
+        let output = stack(stream, file, &[("output.weight", vocab)], hidden)?;
         let output_norm = f32_tensor(stream, file, "output_norm.weight", hidden)?;
         let weight_bytes = embed.len()
             + output.len()
@@ -631,7 +712,7 @@ pub struct MusePass {
     host_ids: Vec<i32>,
 }
 
-/// `out[t][..rows] = x[t] w^T` for a prefill piece of `n` rows, `w` a Q4_K
+/// `out[t][..rows] = x[t] w^T` for a prefill piece of `n` rows, `w`
 /// `[rows][k]` stacked as `parts` matrices: through the library when the
 /// pass has it and the piece is wide enough (`library`), else `hgemm`.
 #[allow(clippy::too_many_arguments)]
@@ -641,7 +722,7 @@ fn project(
     kernels: &MuseKernels,
     lib: &mut Option<library::LibraryGemm>,
     hg_ws: &mut CudaSlice<f32>,
-    (w, parts): (&CudaSlice<u8>, usize),
+    (w, parts): (&Matrix, usize),
     x: &CudaSlice<u16>,
     out: &mut CudaSlice<f32>,
     n: usize,
@@ -650,12 +731,12 @@ fn project(
 ) -> Res<()> {
     match lib {
         Some(lib) if n >= library::MIN_ROWS => {
-            lib.project(stream, kernels, w, parts, x, out, n, rows, k)
+            lib.project(stream, kernels, w.weight(), parts, x, out, n, rows, k)
         }
         _ => hg
             .gemm(
                 stream,
-                HalfWeight::Q4K { bytes: w },
+                w.half(),
                 x,
                 out,
                 Some(hg_ws),

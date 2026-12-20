@@ -1375,6 +1375,16 @@ Q4_K and nothing else, and refuses another matrix format at load. The
 query, gate, key and value projections are stacked into one matrix at
 load, and the MLP's gate and up into another; the bytes are the file's.
 
+The published file was quantized without an importance matrix. The same
+format made with the repository's own, from its Q8_0, diverges from Q8_0
+half as much and runs at the same speed
+([BENCHMARKS.md](BENCHMARKS.md#quantizations-of-the-weights)):
+
+```sh
+llama-quantize --allow-requantize --pure --imatrix imatrix_unsloth.gguf_file \
+  Muse-Glimmer-1.5-30B-Q8_0.gguf Muse-Glimmer-1.5-30B-Q4_K-imatrix.gguf Q4_K
+```
+
 Prefill contracts the projections on the tensor cores in fp16 with fp32
 sums: a piece of 512 rows or more through cuBLASLt, each weight first
 turned into the binary16 `hgemm` would stage it as, in one 254 MiB scratch

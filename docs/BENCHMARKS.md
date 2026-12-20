@@ -1065,6 +1065,43 @@ the full layers' attention, which the library route does not touch. A
 decode step reads 20.4 GB of cache (1,534,884 positions at 13 KiB) and
 14.9 GB of weights in 66 ms, 536 GB/s, 89% of the card's measured 604.5.
 
+### Quantizations of the weights
+
+**The published `UD-Q4_K_XL` was quantized without an importance matrix,
+and requantized with the repository's own it diverges from Q8_0 half as
+much, in the same format, at the same speed.** The file has no
+`quantize.imatrix.*` keys (`general.file_type` 14, Q4_K_S, every matrix
+Q4_K). Each candidate below was made from the repository's Q8_0 with
+`imatrix_unsloth.gguf_file` by llama.cpp `79513e8`'s `llama-quantize
+--allow-requantize --pure`, the types named given with `--tensor-type`,
+the rest Q4_K; Q8_0 is the reference. `llama-perplexity` over 20 chunks of
+2,048 of wikitext-2's test set (Q8_0's PPL 5.8107), and `llama-bench -fa
+1 -ub 2048` on GPU 0 for llama.cpp's speed of each, three repetitions:
+
+| Weights | GiB | KL from Q8_0 | KL 99% | same top token | PPL / Q8_0's | llama.cpp prefill 2,048 | llama.cpp decode |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `UD-Q4_K_XL`, as published | 14.61 | 0.0511 | 0.606 | 91.24% | 1.0356 | 874 | 33.77 |
+| Q4_K, requantized | 14.61 | **0.0232** | 0.271 | 94.11% | 1.0152 | 870 | 33.73 |
+| Q4_K, head Q6_K, embedding Q8_0 | 15.56 | 0.0215 | 0.250 | 94.29% | 1.0137 | 875 | 33.04 |
+| IQ4_XS, head and embedding Q4_K | 13.88 | 0.0272 | 0.313 | 93.40% | 1.0204 | 992 | 35.72 |
+| FFN gate and up Q3_K | 12.90 | 0.0620 | 0.697 | 90.68% | 1.0619 | 780 | 30.45 |
+| FFN gate and up IQ3_S | 12.90 | 0.0446 | 0.509 | 91.76% | 1.0289 | 845 | 26.31 |
+| gate and up Q3_K, head Q6_K, embedding Q8_0 | 13.85 | 0.0601 | 0.685 | 90.97% | 1.0595 | 781 | 29.97 |
+
+The perplexity, scored against the text and not the reference, says the
+same: 6.014 as published, 5.899 requantized. The requantized Q4_K is read
+by the engine as the published file is: the same speed over three
+interleaved pairs (`bench_muse 2048 64 1,3`: prefill 1,386–1,390 against
+1,388–1,390 tok/s, decode 34.82–34.84 against 34.82–34.91, three
+sequences 77.79–77.93 against 78.06–79.51), `muse_serve` and
+`muse_dflash2` pass on it, and the drafter keeps about as many of its
+drafts (`spec_decode.py`, 0.97–1.06× the drafted rate by prompt, three
+alternating rounds).
+`muse_forward`'s layer-by-layer capture is the published file's. A step
+reads the weights at 86% of the card's ceiling, so a format speeds decode
+only by its bytes: what each saves, and why the 3-bit ones do not pay on
+this card, is in WHY NOT ("Rejected on arithmetic").
+
 ## Serving concurrent sessions
 
 End-to-end HTTP through `/v1/chat/completions`, streamed: **not comparable to
@@ -3091,6 +3128,7 @@ Each row gives the decisive measurement and why it lost.
 | Shared-memory double-buffering in the MoE MMA kernels | `3 × 21,760 = 65,280` of 65,536 B | any double buffer admits one block per SM, the register prefetch's lost trade 3× worse |
 | Split-K in the LM head | 248,320 warps vs 2,304 resident (107×) | adds a launch, a `vocab × K` buffer and a split-dependent sum order for no occupancy gain; a unit test asserts it |
 | `mma.m16n8k16` | — | NVRTC emits PTX at `compute_75`, `ptxas` rejects it (sm_80+); hand-decompose to `m16n8k8` / `m8n8k16` |
+| `muse-glimmer`'s FFN gate and up at 3.44 bits (Q3_K or IQ3_S) to cut a decode step's bytes | 12% fewer bytes a step; measured in llama.cpp only ([Quantizations](#quantizations-of-the-weights)): decode **30.45** (Q3_K) and **26.31** (IQ3_S) against 33.77 for all Q4_K, KL from Q8_0 0.062 and 0.045 against a requantized Q4_K's 0.023 | on Turing these formats are bound by their unpacking, not their bytes: llama.cpp's kernels, which contract 8-bit activations in one `dp4a` per four weights, are slower than Q4_K's with 12% less to read. The engine's GEMV spends three `dp4a` per four weights on its 22-bit activations, so it has less room, not more. IQ4_XS (5% fewer bytes, KL 0.027, llama.cpp 1.06× decode) is the format that reads faster here |
 
 ## Diagnoses that were right about the fact and wrong about the cost
 

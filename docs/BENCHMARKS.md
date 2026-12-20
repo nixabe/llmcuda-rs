@@ -1106,7 +1106,9 @@ cache and 14.9 GB of weights, 551 GB/s, 91% of the card's 604.5.
 
 **The published `UD-Q4_K_XL` was quantized without an importance matrix,
 and requantized with the repository's own it diverges from Q8_0 half as
-much, in the same format, at the same speed.** The file has no
+much, in the same format, at the same speed. IQ4_XS made the same way
+diverges a little more than that, and the engine decodes it 1.05× as fast
+at one sequence and 1.24× at three.** The file has no
 `quantize.imatrix.*` keys (`general.file_type` 14, Q4_K_S, every matrix
 Q4_K). Each candidate below was made from the repository's Q8_0 with
 `imatrix_unsloth.gguf_file` by llama.cpp `79513e8`'s `llama-quantize
@@ -1135,9 +1137,46 @@ sequences 77.79–77.93 against 78.06–79.51), `muse_serve` and
 drafts (`spec_decode.py`, 0.97–1.06× the drafted rate by prompt, three
 alternating rounds).
 `muse_forward`'s layer-by-layer capture is the published file's. A step
-reads the weights at 86% of the card's ceiling, so a format speeds decode
-only by its bytes: what each saves, and why the 3-bit ones do not pay on
-this card, is in WHY NOT ("Rejected on arithmetic").
+at one sequence reads the weights at 86% of the card's ceiling, so there a
+format speeds decode only by its bytes: what each saves, and why the 3-bit
+ones do not pay on this card, is in WHY NOT ("Rejected on arithmetic").
+
+The engine reads IQ4_XS too. It is faster than its bytes alone would make
+it once a step has more than one row, because past one row the GEMV is
+bound by its instructions (WHY, "past one row a decode step is
+instructions"). Against the requantized Q4_K, three interleaved pairs of
+`bench_muse`:
+
+| Cell | Q4_K, requantized | IQ4_XS |
+| --- | ---: | ---: |
+| Prefill 2,048, N=1, tok/s | 1,368–1,389 | 1,377–1,393 |
+| Decode N=1 after 2,048 | 34.68–34.79 | 36.32–36.40 |
+| Decode N=3 after 2,048 each, aggregate | 77.65–77.85 | 96.40–96.77 |
+| Decode N=1 at 524,288 | 24.62–24.72 | 25.39–25.42 |
+| Decode N=3 at 524,288 each, aggregate | 42.68–42.80 | 45.53–45.60 |
+| A verify pass of 3 rows at 526,336, ms | 49.23–50.46 | 44.47–44.62 |
+
+Deep cells claim their depth (`LLMCUDA_BENCH_FAKE_DEPTH`).
+
+- **Drafting.** With the DFlash2 drafter at `-c 32768`, `spec_decode.py`
+  runs 1.10–1.42× as fast on IQ4_XS by prompt, over three alternating
+  rounds with both servers on the card. It keeps as many drafts: 1.77 a
+  window against 1.82.
+- **Against llama.cpp on the same IQ4_XS file**, same hour, three
+  alternating rounds, the commands of the
+  [table above](#muse-glimmer-15-30b-muse-glimmer):
+  - prefill 2,048: 1,378–1,407 against 990.7–993.2 (1.39–1.42), and at
+    three sequences 1,302–1,357 against 965–977 (1.33–1.41);
+  - decode at one sequence: 36.40–36.52 against 35.53–35.57
+    (**1.02–1.03**);
+  - decode at three: 95.75–97.23 against 73.32–73.45 (1.30–1.33).
+
+  llama.cpp's prefill gains more from the format than the engine's, which
+  stays on the library GEMM over binary16, so the prefill margin is
+  narrower than on Q4_K.
+- **Accuracy.** `muse_forward` against a llama.cpp capture of the IQ4_XS
+  file gives a worst layer cosine of 0.999889 and logits of 0.999989, with
+  the same argmax. `muse_serve` and `muse_dflash2` pass on it.
 
 ## Serving concurrent sessions
 
@@ -2403,6 +2442,33 @@ these keeps that: a tile's shape and the staging may change with the width,
 the order a row's sums are taken in may not, which is what ruled out
 splitting `k` across a block's warps (WHY NOT).
 
+## `muse-glimmer`: past one row a decode step is instructions, and IQ4_XS takes fewer
+
+IQ4_XS is 5.3% fewer bytes than Q4_K, and at one sequence a step gains
+about that: 34.7 → 36.4 tok/s. At three it gains 24% (77.7 → 96.6
+aggregate), a three-row verify pass at 524,288 is 50.0 → 44.5 ms, and the
+DFlash2 drafter runs 1.10–1.42× as fast, keeping as many of its drafts.
+Past one row the GEMV is bound by its instructions, not by its bytes
+(above), and IQ4_XS's thread needs fewer:
+
+- Its indices are put in sequence order at load, so a thread's sixteen
+  adjacent weights are two words. They become int8 table values with three
+  `prmt` a word, once, for every row of the tile.
+- A row's three activation planes are then one 16-byte load each. A Q4_K
+  thread spans two sub-blocks sixteen elements apart, which takes twelve
+  4-byte loads.
+- A sub-block has one scale and no minimum, so a row costs one
+  multiply-add, and the planes' sums go unread.
+
+32 table values of up to 127 against 22-bit activations can pass 2^31, so
+the dot is the exact per-plane sums joined in fp32,
+`fma(h, 65536, 256 m + l)`. That fixes its rounding, which is what the
+verify MMA shares with it bit for bit.
+
+The same file is less accurate than a requantized Q4_K (KL from Q8_0
+0.0272 against 0.0232) and more accurate than the published one (0.0511).
+The table is in [Quantizations](#quantizations-of-the-weights).
+
 ## `muse-glimmer`: a wide prefill is the library's, once the weight is binary16
 
 A 2,048-row prefill pass was 89% one kernel, `hg_q4k_256`: the Q4_K
@@ -3181,7 +3247,7 @@ Each row gives the decisive measurement and why it lost.
 | Shared-memory double-buffering in the MoE MMA kernels | `3 × 21,760 = 65,280` of 65,536 B | any double buffer admits one block per SM, the register prefetch's lost trade 3× worse |
 | Split-K in the LM head | 248,320 warps vs 2,304 resident (107×) | adds a launch, a `vocab × K` buffer and a split-dependent sum order for no occupancy gain; a unit test asserts it |
 | `mma.m16n8k16` | — | NVRTC emits PTX at `compute_75`, `ptxas` rejects it (sm_80+); hand-decompose to `m16n8k8` / `m8n8k16` |
-| `muse-glimmer`'s FFN gate and up at 3.44 bits (Q3_K or IQ3_S) to cut a decode step's bytes | 12% fewer bytes a step; measured in llama.cpp only ([Quantizations](#quantizations-of-the-weights)): decode **30.45** (Q3_K) and **26.31** (IQ3_S) against 33.77 for all Q4_K, KL from Q8_0 0.062 and 0.045 against a requantized Q4_K's 0.023 | on Turing these formats are bound by their unpacking, not their bytes: llama.cpp's kernels, which contract 8-bit activations in one `dp4a` per four weights, are slower than Q4_K's with 12% less to read. The engine's GEMV spends three `dp4a` per four weights on its 22-bit activations, so it has less room, not more. IQ4_XS (5% fewer bytes, KL 0.027, llama.cpp 1.06× decode) is the format that reads faster here |
+| `muse-glimmer`'s FFN gate and up at 3.44 bits (Q3_K or IQ3_S) to cut a decode step's bytes | 12% fewer bytes a step; measured in llama.cpp only ([Quantizations](#quantizations-of-the-weights)): decode **30.45** (Q3_K) and **26.31** (IQ3_S) against 33.77 for all Q4_K, KL from Q8_0 0.062 and 0.045 against a requantized Q4_K's 0.023 | on Turing these formats are bound by their unpacking, not their bytes: llama.cpp's kernels, which contract 8-bit activations in one `dp4a` per four weights, are slower than Q4_K's with 12% less to read. The engine's GEMV spends three `dp4a` per four weights on its 22-bit activations, so it has less room, not more. IQ4_XS (5% fewer bytes, KL 0.027) is the format that reads faster here, and in the engine fewer instructions too (WHY, "past one row a decode step is instructions") |
 
 ## Diagnoses that were right about the fact and wrong about the cost
 

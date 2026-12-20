@@ -1370,19 +1370,29 @@ pattern is the file's `attention.sliding_window_pattern`, one bool a layer.
 
 ## Formats
 
-Every matrix of `UD-Q4_K_XL` is Q4_K, the norms F32. The forward reads
-Q4_K and nothing else, and refuses another matrix format at load. The
-query, gate, key and value projections are stacked into one matrix at
-load, and the MLP's gate and up into another; the bytes are the file's.
+Every matrix of `UD-Q4_K_XL` is Q4_K, the norms F32. The forward reads a
+block matrix or the head in Q4_K or IQ4_XS, and refuses another format at
+load; the embedding is Q4_K. The query, gate, key and value projections
+are stacked into one matrix at load, and the MLP's gate and up into
+another, so each stack's parts must share a format. Q4_K's bytes are the
+file's; IQ4_XS's indices are put in sequence order on the way
+(`hgemm::iq4xs_sequential`), so that a word of them is eight adjacent
+weights.
 
-The published file was quantized without an importance matrix. The same
-format made with the repository's own, from its Q8_0, diverges from Q8_0
-half as much and runs at the same speed
+The published file was quantized without an importance matrix. Made with
+the repository's own, from its Q8_0, the same format diverges from Q8_0
+half as much at the same speed, and IQ4_XS a little more than that, in 5%
+fewer bytes and faster
 ([BENCHMARKS.md](BENCHMARKS.md#quantizations-of-the-weights)):
 
 ```sh
 llama-quantize --allow-requantize --pure --imatrix imatrix_unsloth.gguf_file \
   Muse-Glimmer-1.5-30B-Q8_0.gguf Muse-Glimmer-1.5-30B-Q4_K-imatrix.gguf Q4_K
+llama-quantize --allow-requantize --pure --imatrix imatrix_unsloth.gguf_file \
+  --tensor-type attn_q=iq4_xs --tensor-type attn_k=iq4_xs --tensor-type attn_v=iq4_xs \
+  --tensor-type attn_gate=iq4_xs --tensor-type attn_output=iq4_xs \
+  --tensor-type ffn_gate=iq4_xs --tensor-type ffn_up=iq4_xs --tensor-type ffn_down=iq4_xs \
+  Muse-Glimmer-1.5-30B-Q8_0.gguf Muse-Glimmer-1.5-30B-IQ4_XS-imatrix.gguf Q4_K
 ```
 
 Prefill contracts the projections on the tensor cores in fp16 with fp32

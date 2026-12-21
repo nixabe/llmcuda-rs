@@ -1197,6 +1197,22 @@ what was verified and served is in
 | A piece of 512 / a step, 131,072 positions claimed, q8_0 caches | 1.64–1.76 s / 35.2–35.7 ms, two runs |
 | The server at 262,144 (`-s 1`, q8_0 caches, chunk 512), a 248,578-token prompt | first token 849.6 s (293 tok/s), then 29.7–30.2 tok/s; one request |
 
+Which 3-bit file: UD-IQ3_M against a requantization of the repository's
+Q8_0 for this card, with `imatrix_unsloth.gguf_file` and llama.cpp
+b13574's `llama-quantize --allow-requantize --pure`: `attn_q`, `attn_gate`
+and `attn_output` IQ4_XS, `attn_k` and `attn_v` Q8_0, the FFN IQ3_S, head
+and embedding Q4_K. KL from Q8_0 by b13574's Vulkan `llama-perplexity`
+over 20 chunks of 2,048 of wikitext-2's test set (Q8_0's PPL 5.8096, 22
+of its layers on the card), the candidates whole on the card; speed by
+`bench_muse 512 32 1`, two interleaved runs each:
+
+| Weights | GiB on the card | KL from Q8_0 | KL 99% | same top token | PPL / Q8_0's | prefill 512 | decode |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `UD-IQ3_M`, as published | 11.71 | **0.0381** | 0.423 | **92.37%** | 1.028 | **420–421 tok/s** | 30.74–30.75 ms |
+| requantized, IQ3_S FFN | 11.28 | 0.0592 | 0.722 | 90.65% | 1.043 | 385 tok/s | 30.12 ms |
+
+The published file is the one for this card (WHY NOT has the requant).
+
 ## Serving concurrent sessions
 
 End-to-end HTTP through `/v1/chat/completions`, streamed: **not comparable to
@@ -2641,6 +2657,24 @@ resumes, since a prefix snapshot does not hold it.
 # WHY NOT
 
 Everything below was built or derived far enough to measure, and rejected. It is recorded so it is not re-attempted; several have been proposed twice.
+
+## `muse-glimmer` on HIP: requantizing for the card is not a better 3-bit file
+
+On CUDA, requantizing the published `UD-Q4_K_XL` with the repository's
+importance matrix halved its divergence from Q8_0, because that file had
+been quantized without one. Unsloth's 3-bit files carry an importance
+matrix of their own (`quantize.imatrix.file = imatrix_g15.gguf`), and a
+requantization for the RX 9070 did worse than theirs: IQ4_XS attention,
+Q8_0 keys and values, IQ3_S for the whole FFN, 0.43 GiB smaller on the
+card than `UD-IQ3_M`, diverged from Q8_0 by a mean KL of 0.0592 against
+0.0381, kept the top token at 90.65% against 92.37%, and prefilled 9%
+slower on the HIP forward (IQ3_S costs more to decode in the wave-matrix
+product than the K formats `UD-IQ3_M` gives a third of its FFN), for a
+decode step 2% faster. Figures under "On HIP: one Radeon RX 9070,
+`UD-IQ3_M`". UD-IQ3_M spends its bits on the FFN (Q4_K on 12 layers' gate
+and up, 20 layers' down) and saves on attention (IQ3_XXS and IQ3_S gates
+and outputs); the requant did the opposite. A mix of the same size that
+follows Unsloth's per-layer choice was not tried.
 
 ## `qwen4exp`: a pass pays for an expert once, so make the pass wide
 

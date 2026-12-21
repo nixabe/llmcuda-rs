@@ -463,6 +463,13 @@ positions fit; the rings stay binary16.
 | Serving | `llmcuda-hip -m <file> -c 262144 -s 1 --cache-type-k q8_0 --cache-type-v q8_0 --prefill-chunk 512` plans 14.30 GiB of 15.92 (the pass 0.20 GiB, as `MusePass::scratch_bytes` counts it and the device's count agrees: 204 MiB), and held 14,381 MiB by the OS counter during a long prefill, 13 MiB of shared memory beside it: nothing paged. A prompt of 248,578 tokens (`tools/serving/long_needles.py --tokens 250000 --needles 3`, Firefox and the desktop running) gave its first token after 849.6 s (293 tok/s over the whole prompt), recalled all three passphrases, at 2%, 50% and 98% of its depth, and decoded at 29.7–30.2 tok/s there; each later question resumed from the cached prefix and answered in 0.67 s, and the last, the three in order and a story of 300 tokens, at 27.4 tok/s. One request each, not a soak |
 | Speed | `bench_muse 512 32 1`, `LLMCUDA_BENCH_CHUNK=512`, wall clock: prefill 1.29–1.39 s a piece of 512 (369–396 tok/s), decode 32.0–33.2 ms a step after it; with 32,768 positions claimed in q8_0 caches, a piece 1.43 s and a step 33.6 ms; with 131,072, 1.64–1.76 s and 35.2–35.7 ms (two runs). Prefill is the `gq` wave-matrix products', bound by decoding the low-bit weights (["What bounds a kernel here"](#what-bounds-a-kernel-here)) |
 
+The file is Unsloth's: a requantization for this card from the Q8_0
+diverged from Q8_0 more than it does (mean KL 0.0592 against 0.0381) and
+prefilled slower ([BENCHMARKS.md](BENCHMARKS.md#on-hip-one-radeon-rx-9070-ud-iq3_m)).
+llama.cpp b13574's ROCm build for Windows sees no device on this host
+(`--list-devices`: none); its Vulkan build sees the card and made the KL
+measurements.
+
 Not done: llama.cpp's speed on this card and file, more than one slot at
 depth, and the drafter (refused).
 

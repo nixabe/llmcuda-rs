@@ -25,6 +25,7 @@ use tracing::warn;
 
 use super::error::{ApiError, Dialect};
 use super::tools::{ParsedToolCall, ToolDefinition};
+use super::video::{VIDEO_MARKER, decode_video_url};
 use super::vision::{DecodedImage, IMAGE_MARKER, decode_base64_image, decode_image_url};
 
 const IM_START: &str = "<|im_start|>";
@@ -86,6 +87,39 @@ pub(crate) enum KnownPart {
         #[serde(default)]
         image_url: Option<String>,
     },
+    /// A clip, as llama.cpp's server takes one:
+    /// `{"type":"video_url","video_url":{"url":"data:..."}}`.
+    #[serde(rename = "video_url")]
+    VideoUrl { video_url: VideoField },
+    /// The same as `{"type":"input_video","input_video":{"data":"data:..."}}`.
+    #[serde(rename = "input_video")]
+    InputVideo { input_video: VideoField },
+}
+
+/// A video part's field: the URL, or an object with it as `url` or `data`
+/// (llama.cpp's server reads `data` first).
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum VideoField {
+    Url(String),
+    Object {
+        #[serde(default)]
+        data: Option<String>,
+        #[serde(default)]
+        url: Option<String>,
+    },
+}
+
+impl VideoField {
+    fn url(&self) -> Result<&str, String> {
+        match self {
+            Self::Url(url) => Ok(url),
+            Self::Object { data, url } => data
+                .as_deref()
+                .or(url.as_deref())
+                .ok_or_else(|| "a video part needs a `url` or `data`".to_owned()),
+        }
+    }
 }
 
 /// OpenAI's `image_url` field: the documented object, or the bare string
@@ -242,11 +276,9 @@ const CONTENT_THIS_SERVER_CANNOT_READ: &[&str] = &[
     "audio",
     "output_audio",
     "container_upload",
-    // Video is out of scope for this engine, not merely unimplemented, so a
-    // video part is content it will never read rather than one it might.
+    // No dialect's video part but `video_url` and `input_video`, which are
+    // read (for a model that takes video).
     "video",
-    "video_url",
-    "input_video",
 ];
 
 impl Content {
@@ -295,6 +327,15 @@ impl Content {
                 )?;
                 folded.images.push(decode_image_url(url)?);
                 (&mut folded.text, IMAGE_MARKER)
+            }
+            Part::Known(
+                KnownPart::VideoUrl { video_url: field }
+                | KnownPart::InputVideo { input_video: field },
+            ) => {
+                folded
+                    .images
+                    .push(DecodedImage::video(decode_video_url(field.url()?)?));
+                (&mut folded.text, VIDEO_MARKER)
             }
             Part::Other(value) => {
                 let kind = value
@@ -1144,12 +1185,33 @@ mod tests {
     fn an_unknown_part_is_refused_by_name() {
         // Serde would report only that no variant of an untagged enum
         // matched, which does not tell the caller what this server refused.
-        let content: Content =
-            serde_json::from_str(r#"[{"type":"video_url","video_url":{"url":"x"}}]"#)
-                .expect("an unknown part should still parse");
-        let failure = content.split().expect_err("a video part should be refused");
-        assert!(failure.contains("`video_url`"), "{failure}");
+        let content: Content = serde_json::from_str(r#"[{"type":"input_file","file_id":"x"}]"#)
+            .expect("an unknown part should still parse");
+        let failure = content.split().expect_err("a file part should be refused");
+        assert!(failure.contains("`input_file`"), "{failure}");
         assert!(failure.contains("not supported"), "{failure}");
+    }
+
+    #[test]
+    fn a_video_part_folds_to_its_marker() {
+        // Its URL is checked as it folds; it is decoded when expanded.
+        for part in [
+            r#"{"type":"video_url","video_url":{"url":"data:video/mp4;base64,AAAA"}}"#,
+            r#"{"type":"input_video","input_video":{"data":"data:video/mp4;base64,AAAA"}}"#,
+        ] {
+            let content: Content =
+                serde_json::from_str(&format!("[{part}]")).expect("the part parses");
+            let folded = content.fold().expect("a video folds");
+            assert_eq!(folded.text, crate::http::video::VIDEO_MARKER, "{part}");
+            assert_eq!(folded.images.len(), 1);
+            assert!(folded.images[0].video.is_some());
+        }
+        let remote: Content = serde_json::from_str(
+            r#"[{"type":"video_url","video_url":{"url":"https://example.com/a.mp4"}}]"#,
+        )
+        .expect("the part parses");
+        let failure = remote.fold().expect_err("a remote clip is refused");
+        assert!(failure.contains("data:"), "{failure}");
     }
 
     #[test]

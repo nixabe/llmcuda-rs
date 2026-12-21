@@ -389,22 +389,32 @@ fn write_json(value: &Value, sort: bool, item: &str, key: &str, out: &mut String
 
 /// A user or tool message's content for the template: its text, or - for a
 /// template that renders images from content parts - the text cut at each
-/// image into a list of text and image parts, in order. The request's
-/// images were folded into the text as [`super::vision::IMAGE_MARKER`]s, one each.
+/// image or video into a list of text, image and video parts, in order.
+/// The request's images and videos were folded into the text as
+/// [`super::vision::IMAGE_MARKER`]s and [`super::video::VIDEO_MARKER`]s,
+/// one each.
 fn content_of(text: &str, image_parts: bool) -> Value {
+    use super::video::VIDEO_MARKER;
     use super::vision::IMAGE_MARKER;
-    if !image_parts || !text.contains(IMAGE_MARKER) {
+    if !image_parts || !(text.contains(IMAGE_MARKER) || text.contains(VIDEO_MARKER)) {
         return json!(text.trim());
     }
     let mut parts = Vec::new();
-    let mut pieces = text.split(IMAGE_MARKER).peekable();
-    while let Some(piece) = pieces.next() {
+    let mut rest = text;
+    loop {
+        let next = [(IMAGE_MARKER, "image"), (VIDEO_MARKER, "video")]
+            .into_iter()
+            .filter_map(|(marker, kind)| rest.find(marker).map(|at| (at, marker, kind)))
+            .min_by_key(|&(at, ..)| at);
+        let piece = next.map_or(rest, |(at, ..)| &rest[..at]);
         if !piece.trim().is_empty() {
             parts.push(json!({ "type": "text", "text": piece.trim() }));
         }
-        if pieces.peek().is_some() {
-            parts.push(json!({ "type": "image" }));
-        }
+        let Some((at, marker, kind)) = next else {
+            break;
+        };
+        parts.push(json!({ "type": kind }));
+        rest = &rest[at + marker.len()..];
     }
     Value::Array(parts)
 }
@@ -585,6 +595,21 @@ fn trim(text: &str, chars: Option<&str>, start: bool, end: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn images_and_videos_become_parts_in_their_order() {
+        use crate::http::video::VIDEO_MARKER;
+        use crate::http::vision::IMAGE_MARKER;
+        let text = format!("look {IMAGE_MARKER} then {VIDEO_MARKER}{IMAGE_MARKER} end");
+        let kinds: Vec<String> = content_of(&text, true)
+            .as_array()
+            .expect("parts")
+            .iter()
+            .map(|p| p["type"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(kinds, ["text", "image", "text", "video", "image", "text"]);
+        assert_eq!(content_of(&text, false), json!(text.trim()));
+    }
     use crate::http::tools::{OfferedTools, ParsedToolCall};
 
     /// A stand-in for the shape of the real template, small enough to read.

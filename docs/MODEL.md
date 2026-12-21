@@ -1474,15 +1474,15 @@ no off. The template writes the BOS itself.
   sequence stays resident, with host checkpoints of its rings at the
   retention boundaries it passed.
 - **Drafting**: a DFlash2 drafter (below), `llmcuda_engine::muse::dflash2`.
-- **Images**: the perception encoder of
+- **Images and video**: the perception encoder of
   `mmproj-Muse-Glimmer-1.5-30B-BF16.gguf` behind `--mmproj` (below),
   `llmcuda_engine::muse::vision`.
 - **Not implemented**, and refused at startup or admission rather than
   approximated: speculative decoding by anything but the DFlash2 drafter,
-  video, a quantized KV cache, the shared prefix tree's snapshots,
+  a quantized KV cache, the shared prefix tree's snapshots,
   decision requests, and every matrix format but Q4_K.
 
-## Images (`--mmproj`)
+## Images and video (`--mmproj`)
 
 `mmproj-Muse-Glimmer-1.5-30B-BF16.gguf` (`clip.projector_type =
 muse-glimmer-1.5`, `llmcuda_model::MuseVisionConfig`) is a ViT of 50
@@ -1523,6 +1523,25 @@ A kept sequence holds a key from each image's content hash at its
 positions, so a request is resumed only as far as its images match.
 Resident, the encoder holds 4.2 GiB; `--mmproj-on-demand` keeps its
 weights on the host and uploads them for each request with images.
+
+**Video** is a `video_url` or `input_video` part holding a base64 `data:`
+URI, which the template renders as `<|video|>`. The server decodes it as
+llama.cpp's `mtmd-helper` does, with the `ffmpeg` and `ffprobe` on its
+`PATH` (they are not in the Docker image; without them a video is a
+400), except that it reads the probe from `-show_streams`: the
+`-show_entries` list llama.cpp asks for names a section ffprobe before
+5.0 lacks, so there every clip fails to open. Frames at their displayed
+size, two a second, at least two and at
+most 600, an even count, frame `i` of `n` the clip's `trunc(i (N - 1) /
+(n - 1))`. Each pair of frames is one encoder input, a frame through each
+convolution, on a grid of 56-pixel cells (at most 256 rows a pair) pooled
+2×2 before the shuffle. The prompt holds `<|vid_start|>`, then for each
+pair `Time: X.Xs` (its first frame's time, after `<|vid_frame_separator|>`
+for all but the first) and its rows, then `<|vid_end|>`. A clip's pairs
+are encoded at admission like images, all of them before the request's
+first prefill piece, on the device thread: a minute of video at 720p, 60
+pairs of 252 rows at 373 ms a pair, is about 22 s of encoding during
+which that card's other sequences do not step, and 0.2 GB of rows held.
 
 ## Drafting (DFlash2)
 

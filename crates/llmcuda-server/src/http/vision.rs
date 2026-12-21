@@ -23,6 +23,7 @@ use llmcuda_kernels::vision::{PreprocessedImage, preprocess_bounded, smart_resiz
 use llmcuda_model::{InklingVisionConfig, MuseVisionConfig, VisionConfig};
 
 use super::error::{ApiError, Dialect};
+use super::video::{self, EncodedVideo};
 
 /// The markup one image renders as, exactly as the model's chat template
 /// spells it. The middle token is the one [`expand_images`] expands.
@@ -97,6 +98,30 @@ pub struct VisionServingConfig {
     pub max_tokens: u32,
 }
 
+/// Tokenizes text, special tokens read as such.
+pub(crate) type Tokenize = std::sync::Arc<dyn Fn(&str) -> Vec<u32> + Send + Sync>;
+
+/// The tokens a video expands into, for a tower that takes video
+/// (`muse-glimmer`), and the tokenizer for the text between its pairs.
+pub(crate) struct VideoMarkup {
+    /// What the template renders a video as.
+    pub(crate) pad: u32,
+    pub(crate) start: u32,
+    pub(crate) end: u32,
+    /// Tokenize a pair's `Time: X.Xs`, special tokens read as such.
+    pub(crate) stamp: Tokenize,
+}
+
+impl std::fmt::Debug for VideoMarkup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VideoMarkup")
+            .field("pad", &self.pad)
+            .field("start", &self.start)
+            .field("end", &self.end)
+            .finish_non_exhaustive()
+    }
+}
+
 /// The resolved serving state: the configuration plus the pad token id the
 /// expansion matches on.
 #[derive(Debug)]
@@ -107,14 +132,32 @@ pub(crate) struct VisionServing {
     /// Tokens the expansion puts before and after an image's pads, for a
     /// tower whose template renders the pad alone (`muse-glimmer`).
     pub(crate) wrap: Option<(u32, u32)>,
+    /// For a tower that takes video.
+    pub(crate) video: Option<VideoMarkup>,
 }
 
-/// An image decoded to interleaved RGB8, dialect differences already gone.
+/// An image decoded to interleaved RGB8, dialect differences already gone;
+/// or a video, still encoded (`video`, and no pixels here), which is
+/// decoded when it is expanded, where the tower that sizes its frames is
+/// known.
 #[derive(Debug, Clone)]
 pub(crate) struct DecodedImage {
     pub(crate) rgb: Vec<u8>,
     pub(crate) width: u32,
     pub(crate) height: u32,
+    pub(crate) video: Option<EncodedVideo>,
+}
+
+impl DecodedImage {
+    /// A video part.
+    pub(crate) fn video(video: EncodedVideo) -> Self {
+        Self {
+            rgb: Vec::new(),
+            width: 0,
+            height: 0,
+            video: Some(video),
+        }
+    }
 }
 
 fn decode_bytes(bytes: &[u8]) -> Result<DecodedImage, String> {
@@ -132,6 +175,7 @@ fn decode_bytes(bytes: &[u8]) -> Result<DecodedImage, String> {
         rgb: rgb.into_raw(),
         width,
         height,
+        video: None,
     })
 }
 
@@ -260,11 +304,13 @@ pub(crate) fn expand_images_with(
     let Some(vision) = vision else {
         return Err(vision_disabled(dialect));
     };
+    let video_markup = video_markup(vision, dialect, images)?;
     let mut expanded = Vec::with_capacity(tokens.len());
     let mut sequence_images = Vec::with_capacity(images.len());
     let mut next = 0usize;
     for &token in &tokens {
-        if token != vision.image_pad {
+        let is_video = video_markup.is_some_and(|(markup, _)| token == markup.pad);
+        if token != vision.image_pad && !is_video {
             expanded.push(token);
             continue;
         }
@@ -278,6 +324,46 @@ pub(crate) fn expand_images_with(
                 ),
             ));
         };
+        match (&image.video, video_markup) {
+            (None, _) if !is_video => {}
+            (Some(clip), Some((markup, cfg))) if is_video => {
+                let pairs = video::decode(cfg, clip)
+                    .map_err(|e| ApiError::bad_request(dialect, format!("video {next}: {e}")))?;
+                next += 1;
+                let cell = cfg.video_cell() / cfg.patch_size;
+                expanded.push(markup.start);
+                for pair in pairs {
+                    expanded.extend((markup.stamp)(&pair.stamp));
+                    let preprocessed = PreprocessedImage {
+                        patches: pair.image.patches,
+                        grid_h: pair.image.grid_h,
+                        grid_w: pair.image.grid_w,
+                    };
+                    let placement = ImagePlacement {
+                        start: expanded.len(),
+                        grid_h: preprocessed.grid_h / cell,
+                        grid_w: preprocessed.grid_w / cell,
+                        content_hash: content_hash(&preprocessed),
+                    };
+                    expanded.extend(std::iter::repeat_n(vision.image_pad, placement.tokens()));
+                    sequence_images.push(SequenceImage {
+                        placement,
+                        image: preprocessed,
+                        video: true,
+                    });
+                }
+                expanded.push(markup.end);
+                continue;
+            }
+            _ => {
+                return Err(ApiError::bad_request(
+                    dialect,
+                    "the rendered prompt's image and video placeholders are not in the order \
+                     of the request's images and videos; literal placeholder text is not \
+                     supported alongside media parts",
+                ));
+            }
+        }
         let preprocessed = preprocess(vision, image)
             .map_err(|e| ApiError::bad_request(dialect, format!("image {next}: {e}")))?;
         next += 1;
@@ -316,8 +402,30 @@ pub(crate) fn expand_images_with(
     Ok((expanded, sequence_images))
 }
 
+/// The video markup and encoder geometry of a request that carries a
+/// video; `None` for one that carries none. A video on a tower that does
+/// not take video is a 400.
+fn video_markup<'a>(
+    vision: &'a VisionServing,
+    dialect: Dialect,
+    images: &[DecodedImage],
+) -> Result<Option<(&'a VideoMarkup, &'a MuseVisionConfig)>, ApiError> {
+    if images.iter().all(|image| image.video.is_none()) {
+        return Ok(None);
+    }
+    match (&vision.video, &vision.config) {
+        (Some(markup), VisionTower::Muse(cfg)) => Ok(Some((markup, cfg))),
+        _ => Err(ApiError::bad_request(
+            dialect,
+            "this request carries a video, but this model's vision tower takes images \
+             only; video input is served for muse-glimmer",
+        )),
+    }
+}
+
 /// The token count [`expand_images`] would produce, without preprocessing
-/// any pixels — what `count_tokens` prices a prompt with.
+/// any pixels — what `count_tokens` prices a prompt with. A video is
+/// probed (`ffprobe`), not decoded.
 pub(crate) fn expanded_token_count(
     vision: Option<&VisionServing>,
     dialect: Dialect,
@@ -330,8 +438,20 @@ pub(crate) fn expanded_token_count(
     let Some(vision) = vision else {
         return Err(vision_disabled(dialect));
     };
+    let video_markup = video_markup(vision, dialect, images)?;
     let mut count = token_count;
     for (index, image) in images.iter().enumerate() {
+        if let (Some(clip), Some((markup, cfg))) = (&image.video, video_markup) {
+            let plan = video::Plan::of(cfg, clip)
+                .map_err(|e| ApiError::bad_request(dialect, format!("video {index}: {e}")))?;
+            let stamps: usize = (0..plan.pairs())
+                .map(|p| (markup.stamp)(&plan.stamp(p)).len())
+                .sum();
+            // The one pad becomes the start, the stamps, every pair's
+            // rows and the end.
+            count += 1 + stamps + plan.pairs() * plan.pair_tokens(cfg);
+            continue;
+        }
         // The single rendered pad becomes one pad per merged patch.
         let tokens = match &vision.config {
             VisionTower::Qwen(config) => {
@@ -369,6 +489,7 @@ mod tests {
             max_tokens: 1024,
             image_pad: 7,
             wrap: None,
+            video: None,
         }
     }
 
@@ -377,6 +498,7 @@ mod tests {
             rgb: vec![128u8; (width * height * 3) as usize],
             width,
             height,
+            video: None,
         }
     }
 

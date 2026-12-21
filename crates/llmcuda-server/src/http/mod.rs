@@ -27,6 +27,7 @@ mod openai;
 mod responses;
 mod systemone;
 mod tools;
+mod video;
 mod vision;
 
 use std::collections::HashMap;
@@ -558,11 +559,39 @@ pub async fn serve(
                     .map(|[start, end]: [u32; 2]| (start, end)),
                 _ => None,
             };
+            // Video is muse-glimmer's, and its markup must be the vocabulary's
+            // own tokens as images' is.
+            let video = match &serving.config {
+                vision::VisionTower::Muse(_) => {
+                    let id = |spelling: &str| {
+                        tokenizer.token_to_id(spelling).ok_or_else(|| {
+                            format!(
+                                "--mmproj was given, but the tokenizer has no `{spelling}` token"
+                            )
+                        })
+                    };
+                    id(video::MUSE_VIDEO_SEPARATOR)?;
+                    let stamps = tokenizer.clone();
+                    Some(vision::VideoMarkup {
+                        pad: id(video::MUSE_VIDEO_PAD)?,
+                        start: id(video::MUSE_VIDEO_START)?,
+                        end: id(video::MUSE_VIDEO_END)?,
+                        stamp: Arc::new(move |text: &str| {
+                            stamps
+                                .encode(text, false)
+                                .map(|e| e.get_ids().to_vec())
+                                .unwrap_or_default()
+                        }),
+                    })
+                }
+                _ => None,
+            };
             Ok(Arc::new(vision::VisionServing {
                 config: serving.config,
                 max_tokens: serving.max_tokens,
                 image_pad,
                 wrap,
+                video,
             }))
         })
         .transpose()?;

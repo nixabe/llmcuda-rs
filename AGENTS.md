@@ -11,8 +11,9 @@ less prescription.
 
 It is not CUDA-only. A second device backend, HIP (ROCm), runs on AMD
 hardware — one Radeon RX 9070 (`gfx1201`, 16 GiB) — and serves
-`inkling2_loop` there, and `qwen4exp` (Qwen4-35B-A3B at a 2-bit quant) on
-a forward of its own; no other Qwen architecture runs on it. CUDA is still the
+`inkling2_loop` there, and `qwen4exp` (Qwen4-35B-A3B at a 2-bit quant) and
+`muse-glimmer` (Muse Glimmer 1.5 30B at a 3-bit quant) on forwards of their
+own; no other Qwen architecture runs on it. CUDA is still the
 target every rule and number below is about. See "Device backends are
 features" under the crate map.
 
@@ -130,7 +131,7 @@ it runs.
 | `llmcuda-grammar` | Tool-call grammar, vocabulary mask for constrained decoding | — |
 | `llmcuda-backend` | The device backend contract (device, stream, alloc, kernel launch, graph capture, library GEMM) and its conformance checks | — |
 | `llmcuda-cuda` | Driver API, streams, graphs, device probe; the CUDA implementation of the backend contract | `llmcuda-backend` |
-| `llmcuda-hip` | HIP runtime, comgr compilation, kernel dialect header; the HIP implementation of the backend contract, the `inkling2_loop` kernel sets on it, and `qwen4exp`'s ggml-format products (`gq`) | `llmcuda-backend` |
+| `llmcuda-hip` | HIP runtime, comgr compilation, kernel dialect header; the HIP implementation of the backend contract, the `inkling2_loop` kernel sets on it, the ggml-format products (`gq`) `qwen4exp` and `muse-glimmer` run on, and `muse-glimmer`'s attention and row kernels (`gq::GqMuse`) | `llmcuda-backend` |
 | `llmcuda-engine` | Worker, cache-aware router, orchestration | all of the above |
 | `llmcuda-engine-hip` | No source: `llmcuda-engine`'s, built against `llmcuda-hip` | as the engine, `llmcuda-hip` for `llmcuda-cuda` |
 | `llmcuda-server` | HTTP surface, admission queue; its command line (`cli`, feature `cli`) for programs that launch it | `llmcuda-engine` |
@@ -161,7 +162,10 @@ by default, and `hip`. They are independent — either, both or neither.
   `qwen4exp` on the same card, through `llmcuda-engine/src/qwen4/hip`
   (feature `qwen4-hip`, on in `llmcuda-engine-hip`), a forward of its own
   over llama.cpp-format weights, not the CUDA one beside it in
-  `qwen4/cuda`; the two share `qwen4`'s serving runtime. No other Qwen
+  `qwen4/cuda`; the two share `qwen4`'s serving runtime. `muse-glimmer`
+  runs there the same way, through `llmcuda-engine/src/muse/hip` (feature
+  `muse-hip`, on in `llmcuda-engine-hip`) beside the CUDA forward in
+  `muse/cuda`, without its drafter. No other Qwen
   architecture runs there. Status and what was verified are in
   [docs/TOOLCHAIN.md](docs/TOOLCHAIN.md#hip-the-amd-backend). A change that
   helps HIP at CUDA's expense is a regression.

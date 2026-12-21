@@ -162,10 +162,12 @@ non-zero; the test skips with a printed message.
 
 ## HIP: the AMD backend
 
-`llmcuda-hip` answers the backend contract with AMD's HIP runtime. **One
-model is served from it, on one card:** `inkling2_loop` (Inkling 2 Mini) on a
-Radeon RX 9070, with its DSpark drafter (`--spec-type spec-dflash`) and its
-vision tower (`--mmproj`). The Qwen architectures have no kernels here.
+`llmcuda-hip` answers the backend contract with AMD's HIP runtime. **Three
+models are served from it, on one card**, a Radeon RX 9070: `inkling2_loop`
+(Inkling 2 Mini), with its DSpark drafter (`--spec-type spec-dflash`) and
+its vision tower (`--mmproj`); `qwen4exp` ([below](#qwen4exp-on-this-card));
+and `muse-glimmer` ([below](#muse-glimmer-on-this-card)), each of the last
+two on a forward of its own. The Qwen3 architectures have no kernels here.
 Everything above this section is about CUDA and is unchanged by it.
 
 ### What it needs
@@ -426,6 +428,44 @@ to 36.5 ms of device time, the device waiting for the host. A product's
 cost was measured instead by running it ten extra times a step and
 differencing the unprofiled wall time `bench_qwen4` prints last.
 
+### `muse-glimmer` on this card
+
+`Muse-Glimmer-1.5-30B-UD-IQ3_M` (12.44 GiB; Unsloth's), the largest of
+that set that leaves room for a quarter-million positions: 11.71 GiB of
+matrices on the card (12,031 MiB by the device's count), the token
+embedding (0.70 GiB of Q4_K) read through the file's mapping, a row a
+position. `UD-Q4_K_XL`, which the CUDA forward is measured on, is 14.61
+GiB and does not fit beside the desktop's share. The forward is
+`llmcuda-engine/src/muse/hip`, not the CUDA one in `muse/cuda`: the
+quants that fit mix IQ2_S, IQ3_XXS, IQ3_S and the K formats within one
+layer (`attn_q` Q4_K beside `attn_gate` IQ3_XXS), which the CUDA
+forward's load-time stacking and its Q4_K/IQ4_XS kernels cannot take. So
+every projection is one `gq` product in its own format — the vector dots
+over q8_1 activations for a decode step, the wave matrix multiply over
+binary16 ones for a piece of 16 rows or more — and the rest of a layer
+is `gq::GqMuse` (`native/gq_muse.h`): the row norms and the heads' norms
+and rotation (the CUDA set's arithmetic), and an attention of its own.
+A wave of it takes one key-value head of one row and scores the sixteen
+query heads of its group against sixteen keys a step on the wave matrix
+multiply, so each key is read once a group; a row's keys are cut into
+spans by its own position, so prefill and decode are one kernel and a
+row's attention is the same bits beside any other rows. The full layers'
+caches may be q8_0 (`--cache-type-k q8_0 --cache-type-v q8_0`, 7,072
+bytes a position for the thirteen of them), which is what lets 262,144
+positions fit; the rings stay binary16.
+
+| | |
+| --- | --- |
+| Kernel differentials | `gq_muse_differential`: the row norms and the post-norm residual (max-abs within 8e-7 of the scale), the heads' norms and rotation at position 600,121 with the ring append and at a q8_0 linear cache (the queries within one binary16 step, the cache rows exact), the attention of a 40-row prefill piece across the ring's wrap and of a decode step's rows of three sequences at depths 1, 300 and 5,000, binary16 and q8_0 (within 3.3e-4 of the scale), each decode row the same bits launched alone, and the cap and argmax |
+| Forward against the CPU reference | `muse_reference`: a prefill piece of 24 (the wave matrix multiply) and four decode steps (the vector dots) against `llmcuda_kernels::muse` over the file's matrices dequantized to fp32, free-running from the embedding: the residual stream after every one of the 52 layers at cosine 0.99997 at worst, every position's logits at 0.99949 or better, the argmax the same at all five |
+| Batched decode | Two sequences a row each of one step, against each alone: every step's logits at cosine 0.99985 or better while the two contexts agree. A sequence's tokens are not bit for bit its tokens alone — the vector dots contract one column with more waves than two — and one of the two took the other branch of a near-tie at its eighth step |
+| q8_0 caches | Twelve greedy tokens the same as with binary16 caches; the first step's logits at cosine 0.99996 |
+| Serving | `llmcuda-hip -m <file> -c 262144 -s 1 --cache-type-k q8_0 --cache-type-v q8_0 --prefill-chunk 512` plans 14.30 GiB of 15.92 (the pass 0.20 GiB, as `MusePass::scratch_bytes` counts it and the device's count agrees: 204 MiB), and held 14,381 MiB by the OS counter during a long prefill, 13 MiB of shared memory beside it: nothing paged. A prompt of 248,578 tokens (`tools/serving/long_needles.py --tokens 250000 --needles 3`, Firefox and the desktop running) gave its first token after 849.6 s (293 tok/s over the whole prompt), recalled all three passphrases, at 2%, 50% and 98% of its depth, and decoded at 29.7–30.2 tok/s there; each later question resumed from the cached prefix and answered in 0.67 s, and the last, the three in order and a story of 300 tokens, at 27.4 tok/s. One request each, not a soak |
+| Speed | `bench_muse 512 32 1`, `LLMCUDA_BENCH_CHUNK=512`, wall clock: prefill 1.29–1.39 s a piece of 512 (369–396 tok/s), decode 32.0–33.2 ms a step after it; with 32,768 positions claimed in q8_0 caches, a piece 1.43 s and a step 33.6 ms; with 131,072, 1.64–1.76 s and 35.2–35.7 ms (two runs). Prefill is the `gq` wave-matrix products', bound by decoding the low-bit weights (["What bounds a kernel here"](#what-bounds-a-kernel-here)) |
+
+Not done: llama.cpp's speed on this card and file, more than one slot at
+depth, and the drafter (refused).
+
 ### What bounds a kernel here
 
 Measured on the one card above. Each of these decided a kernel's shape, and
@@ -516,6 +556,19 @@ not from the roofline.
   12.1 / 14.3 / 16.5 / 27.2 (`bench_qwen4 --windows 10`, two interleaved
   rounds, a step 8.6–8.7 and a 512-row pass unchanged), and to 11.6 /
   13.8 / 16.0 / 26.3 with the last row's logits no longer made twice.
+- **A wave-matrix product over low-bit weights is bound by decoding
+  them.** `gq`'s dense product (`gq_mma_dense`) has each lane decode
+  eight values of a weight row to binary16 for every sixteen `k`, and a
+  wave contract them with its tokens; IQ3_S's codebook lookups are many
+  instructions a value, the multiply one a sixteen, so what a wave costs
+  is its decoding, and that is once for all of its tokens. At 64 tokens a
+  wave a `muse-glimmer` prefill piece of 512 (UD-IQ3_M) took 2.12–2.21 s;
+  at 128, 1.29–1.39 (two runs of each, `bench_muse 512 8 1`); at 256,
+  2.72, its sixteen accumulators and their operands past a wave's
+  registers. Each output's sum runs over `k` in the same order at any
+  width: the step's logits hash the same at 64, 128 and 256. `qwen4exp`'s
+  dense products are the same kernel; its prefill was not re-measured, its
+  file not being on this host since.
 - **What a step reads across the bus, it reads again next step.** See
   "Host experts, cached" above: the experts a layer selects repeat, so 32
   slots a layer take two-thirds of the bus out of a step.
@@ -559,9 +612,13 @@ Measured and not kept:
 - **The Qwen3 architectures.** The MoE dispatch and the int8 GEMMs are
   not ported, and `Qwen3.6-35B-A3B` at the target file's quantization is
   29.6 GiB of weights against this card's 16. `llmcuda-hip` refuses any
-  model but `inkling2_loop` and `qwen4exp` at preflight. `qwen4exp` runs
-  on the Gated DeltaNet sets (`gdn`, `gdn_chunked`), its own operations
-  (`qwen4`) and `gq`, above.
+  model but `inkling2_loop`, `qwen4exp` and `muse-glimmer` at preflight.
+  `qwen4exp` runs on the Gated DeltaNet sets (`gdn`, `gdn_chunked`), its
+  own operations (`qwen4`) and `gq`, above; `muse-glimmer` on `gq` and
+  `gq::GqMuse`.
+- **`muse-glimmer`'s drafter.** The DFlash2 drafter is the CUDA forward's
+  (`muse/cuda/dflash2.rs`, on that backend's tensor-core kernels over
+  Q4_K); here `--spec-type spec-dflash` is refused at preflight.
 - **Every bound has to be re-established.** The WHY and WHY NOT lists in
   [BENCHMARKS.md](BENCHMARKS.md) were measured on sm_75. Which of those
   entries carry over to `gfx1201` is unmeasured, except where "What bounds

@@ -1181,6 +1181,22 @@ Deep cells claim their depth (`LLMCUDA_BENCH_FAKE_DEPTH`).
   file gives a worst layer cosine of 0.999889 and logits of 0.999989, with
   the same argmax. `muse_serve` and `muse_dflash2` pass on it.
 
+### On HIP: one Radeon RX 9070, `UD-IQ3_M`
+
+No ratio: llama.cpp's speed has not been measured on this card with this
+file. The HIP forward (`muse/hip`), `bench_muse 512 32 1` with
+`LLMCUDA_BENCH_CHUNK=512`, wall clock, RX 9070 driving the desktop as well;
+what was verified and served is in
+[TOOLCHAIN.md](TOOLCHAIN.md#muse-glimmer-on-this-card).
+
+| Cell | |
+| --- | --- |
+| Prefill, a piece of 512 | 1.22–1.39 s (369–421 tok/s) over runs |
+| Decode a step after 512 | 30.7–33.2 ms over runs |
+| A piece of 512 / a step, 32,768 positions claimed, q8_0 caches | 1.43 s / 33.6 ms |
+| A piece of 512 / a step, 131,072 positions claimed, q8_0 caches | 1.64–1.76 s / 35.2–35.7 ms, two runs |
+| The server at 262,144 (`-s 1`, q8_0 caches, chunk 512), a 248,578-token prompt | first token 849.6 s (293 tok/s), then 29.7–30.2 tok/s; one request |
+
 ## Serving concurrent sessions
 
 End-to-end HTTP through `/v1/chat/completions`, streamed: **not comparable to

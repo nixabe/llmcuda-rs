@@ -14,6 +14,7 @@ LLAMA_BUILD ?= $(LLAMA)/build
 OUT   ?= capture
 BENCH_OUT ?= bench_decode
 VISION_OUT ?= capture_inkling2v
+MUSE_VISION_OUT ?= capture_muse_vision
 
 $(OUT): capture.cpp
 	g++ -O2 -std=c++17 capture.cpp -o $(OUT) \
@@ -37,7 +38,14 @@ $(VISION_OUT): capture_inkling2v.cpp
 	    -L$(LLAMA_BUILD)/bin -lmtmd -lllama -lggml-base -lggml \
 	    -Wl,-rpath,$(LLAMA_BUILD)/bin
 
+# The same for Muse Glimmer 1.5's encoder (`muse-glimmer-1.5`).
+$(MUSE_VISION_OUT): capture_muse_vision.cpp
+	g++ -O2 -std=c++17 -Wno-deprecated-declarations capture_muse_vision.cpp -o $(MUSE_VISION_OUT) \
+	    -I$(LLAMA)/include -I$(LLAMA)/ggml/include -I$(LLAMA)/tools/mtmd \
+	    -L$(LLAMA_BUILD)/bin -lmtmd -lllama -lggml-base -lggml \
+	    -Wl,-rpath,$(LLAMA_BUILD)/bin
+
 clean:
-	rm -f $(OUT) $(BENCH_OUT) $(VISION_OUT)
+	rm -f $(OUT) $(BENCH_OUT) $(VISION_OUT) $(MUSE_VISION_OUT)
 
 .PHONY: clean

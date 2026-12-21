@@ -261,9 +261,7 @@ impl MuseRuntime {
         if config.muse.is_none() {
             return Err(refuse("a model that is not muse-glimmer"));
         }
-        if config.kv_cache.is_quantized() {
-            return Err(refuse("a q8_0 cache; its caches are f16"));
-        }
+        MuseModel::check_kv_cache(config.kv_cache)?;
         let ctx = Cuda::open(device_ordinal)?;
         let stream = Cuda::default_stream(&ctx);
         let used = || -> Result<u64, RuntimeError> {
@@ -273,7 +271,10 @@ impl MuseRuntime {
         let mib = |bytes: u64| bytes as f64 / (1u64 << 20) as f64;
         let at_start = used()?;
         let file = Arc::new(GgufFile::open(model_path)?);
-        let model = MuseModel::load(&ctx, &stream, &file)?;
+        let mut model = MuseModel::load(&ctx, &stream, &file)?;
+        // The forward says which cache formats it keeps: binary16 on CUDA,
+        // q8_0 full-attention caches too on HIP.
+        model.set_kv_cache(config.kv_cache)?;
         let after_weights = used()?;
         let width = runtime.prefill_chunk.min(super::SERVING_PASS_ROWS);
         let batched = runtime

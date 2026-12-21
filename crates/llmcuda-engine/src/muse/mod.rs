@@ -711,6 +711,25 @@ pub struct MusePass {
     host_table: Vec<u64>,
     host_seg: Vec<i32>,
     host_ids: Vec<i32>,
+    /// A norm weight of ones: the embedding's norm has none.
+    ones: CudaSlice<f32>,
+}
+
+/// Rows a prefill piece takes in place of token embeddings: an image's or
+/// a video's, as the vision encoder made them. Rows `row .. row + count`
+/// of the piece become `src`'s rows from `src_row`, each normalized as a
+/// token's embedding is (llama.cpp's `embd_norm` follows its embedding
+/// input, whether looked up or given).
+#[derive(Clone, Copy)]
+pub struct EmbedRows<'a> {
+    /// First row of the piece.
+    pub row: usize,
+    /// Rows.
+    pub count: usize,
+    /// `[..][hidden]` fp32 rows.
+    pub src: &'a CudaSlice<f32>,
+    /// First row of `src` taken.
+    pub src_row: usize,
 }
 
 /// `out[t][..rows] = x[t] w^T` for a prefill piece of `n` rows, `w`
@@ -837,6 +856,7 @@ impl MusePass {
             host_table: vec![0; model.layer_count() * segments * 2],
             host_seg: Vec::with_capacity(2 * segments),
             host_ids: vec![0; b],
+            ones: Cuda::upload(stream, &vec![1.0f32; hd]).map_err(err)?,
         })
     }
 
@@ -908,6 +928,23 @@ impl MusePass {
         state: &mut MuseState,
         tokens: &[u32],
         logits: bool,
+        tap: Option<Tap<'_>>,
+    ) -> Res<()> {
+        self.prefill_with_rows(stream, model, state, tokens, &[], logits, tap)
+    }
+
+    /// [`Self::prefill`] with some rows' embeddings given rather than
+    /// looked up: see [`EmbedRows`]. Those rows' tokens are still read, and
+    /// must be inside the vocabulary.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefill_with_rows(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &MuseModel,
+        state: &mut MuseState,
+        tokens: &[u32],
+        given: &[EmbedRows<'_>],
+        logits: bool,
         mut tap: Option<Tap<'_>>,
     ) -> Res<()> {
         let n = tokens.len();
@@ -942,6 +979,42 @@ impl MusePass {
         let segments = self.rows;
         k.embed(stream, &model.embed, &self.tokens, &mut self.h, n, hd, eps)
             .map_err(err)?;
+        for rows in given {
+            if rows.row + rows.count > n || (rows.src_row + rows.count) * hd > rows.src.len() {
+                return Err(err(format!(
+                    "given rows {}..{} of a piece of {n}, from row {} of {}",
+                    rows.row,
+                    rows.row + rows.count,
+                    rows.src_row,
+                    rows.src.len() / hd
+                )));
+            }
+            // SAFETY: both views lie inside their buffers, checked above,
+            // and are used only by the launch below, ordered on `stream`
+            // while both buffers are borrowed.
+            let (src, mut dst) = unsafe {
+                (
+                    crate::viewslice::subslice(
+                        stream,
+                        rows.src,
+                        rows.src_row * hd,
+                        rows.count * hd,
+                    ),
+                    crate::viewslice::subslice(stream, &self.h, rows.row * hd, rows.count * hd),
+                )
+            };
+            k.norm(
+                stream,
+                &src,
+                &self.ones,
+                None,
+                Some(&mut dst),
+                rows.count,
+                hd,
+                eps,
+            )
+            .map_err(err)?;
+        }
         k.norm(
             stream,
             &self.h,

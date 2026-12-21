@@ -60,6 +60,10 @@ pub struct MuseConfig {
     /// configuration starts at, and less when the server is asked for a
     /// narrower prefill chunk. See [`Self::ring_rows`].
     pub serving_pass_rows: u32,
+    /// Whether the perception encoder, with `--mmproj`, holds its weights on
+    /// the device only while it encodes (`--mmproj-on-demand`), rather than
+    /// for the server's life. The file says nothing of it; false there.
+    pub vision_on_demand: bool,
 }
 
 impl MuseConfig {
@@ -252,6 +256,7 @@ pub(crate) fn load(file: &GgufFile) -> Result<ModelConfig, ConfigLoadError> {
         logit_scale_bits: positive("logit_scale")?.to_bits(),
         softcap_bits: float("final_logit_softcapping")?.unwrap_or(0.0).to_bits(),
         serving_pass_rows: MuseConfig::SERVING_PASS_ROWS,
+        vision_on_demand: false,
     };
     if muse.full_count(layers) == 0 {
         return Err(invalid(
@@ -317,6 +322,7 @@ mod tests {
             logit_scale_bits: 0.196_116_13f32.to_bits(),
             softcap_bits: 20f32.to_bits(),
             serving_pass_rows: MuseConfig::SERVING_PASS_ROWS,
+            vision_on_demand: false,
         }
     }
 

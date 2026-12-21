@@ -315,3 +315,158 @@ fn a_decode_row_is_the_same_bits_batched_or_alone() {
         );
     }
 }
+
+/// Rows given in place of token embeddings (`MusePass::prefill_with_rows`,
+/// what an image's or a video's rows take) are normalized as a token's
+/// embedding is, and land where they are given whichever piece they fall
+/// in.
+///
+/// - Given each token's own embedding, read from the file and dequantized
+///   on the host, a prefill is the prefill of the tokens alone: the given
+///   rows' norm is the embedding's.
+/// - Given other rows over positions 5..12, a prompt cut into pieces at 7
+///   and 12 (so the span straddles a cut) gives the logits one piece
+///   gives, to the bound `pieces_and_decode_steps_agree_with_one_pass`
+///   holds plain pieces to; and those logits are not the plain prompt's.
+#[test]
+fn given_rows_stand_in_for_embeddings_in_any_piece() {
+    use llmcuda_engine::muse::EmbedRows;
+    use llmcuda_gguf::GgmlType;
+    use llmcuda_kernels::quant;
+
+    let Some(s) = setup() else { return };
+    let tokens: Vec<u32> = s.golden.tokens().iter().map(|&t| t as u32).collect();
+    let n = tokens.len();
+    let hidden = s.model.config().hidden_size as usize;
+    let mut pass = MusePass::new(&s.stream, &s.model, 64, 4096).unwrap();
+    let mut plain = MuseState::new(&s.stream, &s.model, 4096).unwrap();
+    pass.prefill(&s.stream, &s.model, &mut plain, &tokens, true, None)
+        .unwrap();
+    let want_plain = logits(&s, &pass, 1);
+
+    // The file's own embedding rows for the prompt.
+    let path =
+        std::env::var_os("LLMCUDA_MUSE_MODEL").map_or_else(|| DEFAULT_MODEL.into(), PathBuf::from);
+    let file = GgufFile::open(&path).expect("the model parses");
+    let info = file
+        .tensor("token_embd.weight")
+        .expect("an embedding table");
+    let bytes = file.tensor_bytes("token_embd.weight").expect("its bytes");
+    let row_bytes = bytes.len() / info.dims[1] as usize;
+    let mut own = Vec::with_capacity(n * hidden);
+    for &t in &tokens {
+        let row = &bytes[t as usize * row_bytes..(t as usize + 1) * row_bytes];
+        own.extend(match info.ggml_type {
+            GgmlType::F16 => quant::dequantize_row_f16(row),
+            GgmlType::Bf16 => quant::dequantize_row_bf16(row),
+            GgmlType::Q8_0 => quant::dequantize_row_q8_0(row).unwrap(),
+            GgmlType::Q6K => quant::dequantize_row_q6_k(row).unwrap(),
+            GgmlType::Q5K => quant::dequantize_row_q5_k(row).unwrap(),
+            GgmlType::Q4K => quant::dequantize_row_q4_k(row).unwrap(),
+            other => panic!("an embedding table of {other:?}: no host dequantizer here"),
+        });
+    }
+    let own = Cuda::upload(&s.stream, &own).unwrap();
+    let mut given = MuseState::new(&s.stream, &s.model, 4096).unwrap();
+    pass.prefill_with_rows(
+        &s.stream,
+        &s.model,
+        &mut given,
+        &tokens,
+        &[EmbedRows {
+            row: 0,
+            count: n,
+            src: &own,
+            src_row: 0,
+        }],
+        true,
+        None,
+    )
+    .unwrap();
+    let got = logits(&s, &pass, 1);
+    let c = compare(&got, &want_plain);
+    println!(
+        "own embeddings given: cos {:.8} max_abs {:.3e} ({:?})",
+        c.cosine_similarity, c.max_abs_error, info.ggml_type
+    );
+    assert!(c.cosine_similarity >= LIBRARY_COSINE);
+    assert_eq!(argmax(&got), argmax(&want_plain));
+
+    // Other rows over 5..12: smooth, of the embeddings' scale, and unlike
+    // any token's.
+    let (from, to) = (5usize, 12usize);
+    let rows: Vec<f32> = (0..(to - from) * hidden)
+        .map(|i| 0.02 * ((i as f32) * 0.37).sin())
+        .collect();
+    let rows = Cuda::upload(&s.stream, &rows).unwrap();
+    let span = |row: usize, count: usize, src_row: usize| EmbedRows {
+        row,
+        count,
+        src: &rows,
+        src_row,
+    };
+    let mut whole = MuseState::new(&s.stream, &s.model, 4096).unwrap();
+    pass.prefill_with_rows(
+        &s.stream,
+        &s.model,
+        &mut whole,
+        &tokens,
+        &[span(from, to - from, 0)],
+        true,
+        None,
+    )
+    .unwrap();
+    let want = logits(&s, &pass, 1);
+    let c = compare(&want, &want_plain);
+    println!("given rows against none: cos {:.6}", c.cosine_similarity);
+    assert!(
+        c.cosine_similarity < 0.9999,
+        "seven given rows changed nothing"
+    );
+
+    let mut cut = MuseState::new(&s.stream, &s.model, 4096).unwrap();
+    pass.prefill_with_rows(
+        &s.stream,
+        &s.model,
+        &mut cut,
+        &tokens[..7],
+        &[span(from, 7 - from, 0)],
+        false,
+        None,
+    )
+    .unwrap();
+    pass.prefill_with_rows(
+        &s.stream,
+        &s.model,
+        &mut cut,
+        &tokens[7..12],
+        &[span(0, 12 - 7, 7 - from)],
+        false,
+        None,
+    )
+    .unwrap();
+    pass.prefill(&s.stream, &s.model, &mut cut, &tokens[12..], true, None)
+        .unwrap();
+    let got = logits(&s, &pass, 1);
+    let c = compare(&got, &want);
+    println!(
+        "given rows across pieces: cos {:.7} max_abs {:.3e}",
+        c.cosine_similarity, c.max_abs_error
+    );
+    assert!(c.cosine_similarity >= 0.9999);
+    assert_eq!(argmax(&got), argmax(&want));
+
+    // Rows past the piece are refused, not read.
+    assert!(
+        pass.prefill_with_rows(
+            &s.stream,
+            &s.model,
+            &mut MuseState::new(&s.stream, &s.model, 4096).unwrap(),
+            &tokens[..4],
+            &[span(2, 3, 0)],
+            false,
+            None,
+        )
+        .is_err()
+    );
+}

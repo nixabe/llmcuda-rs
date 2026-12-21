@@ -265,6 +265,7 @@ pub(crate) fn expand_images_with(
         sequence_images.push(SequenceImage {
             placement,
             image: preprocessed,
+            video: false,
         });
     }
     // An image whose placeholder never reached the token stream would be

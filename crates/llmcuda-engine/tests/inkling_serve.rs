@@ -683,7 +683,11 @@ fn an_images_rows_stand_in_the_prompt() {
                     max_output_tokens: OUTPUT,
                 },
                 prompt.clone(),
-                vec![SequenceImage { placement, image }],
+                vec![SequenceImage {
+                    placement,
+                    image,
+                    video: false,
+                }],
                 SamplingParams::GREEDY,
                 None,
             )

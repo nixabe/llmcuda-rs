@@ -61,6 +61,10 @@ pub struct SequenceImage {
     pub placement: ImagePlacement,
     /// Normalized patches in cell order (see `llmcuda_kernels::vision`).
     pub image: llmcuda_kernels::vision::PreprocessedImage,
+    /// Whether `image` is two consecutive video frames rather than one
+    /// image: their patches one frame after the other, `grid_h × grid_w`
+    /// each. Only `muse-glimmer`'s encoder takes frame pairs.
+    pub video: bool,
 }
 
 /// The rotary-base offset in force at prompt position `pos`.

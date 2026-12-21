@@ -321,3 +321,139 @@ fn a_served_prefix_is_resumed_and_changes_no_token() {
         &want_short[10..],
     );
 }
+
+/// An image served through the engine: encoded at admission, its rows in
+/// place of its placeholders through prefill pieces that cut it, and the
+/// kept sequences matched on its content.
+///
+/// Passes of 256 rows, and the image's 77 rows start at 231, so the first
+/// piece ends inside them. Image A twice gives one answer; image B in the
+/// same prompt another. B served after A's sequence ended - kept, sharing
+/// its text and its placeholder tokens but not its image - is what B
+/// served cold is: the kept sequence is resumed no further than the
+/// image's first row.
+#[test]
+fn an_images_rows_stand_in_the_prompt() {
+    use llmcuda_engine::image::{ImagePlacement, SequenceImage};
+    use llmcuda_kernels::muse_vision::preprocess_image;
+    use llmcuda_kernels::vision::PreprocessedImage;
+    use llmcuda_model::MuseVisionConfig;
+
+    let _resident = RESIDENT_MODEL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((path, model)) = served() else {
+        return;
+    };
+    let mmproj = std::env::var_os("LLMCUDA_MUSE_MMPROJ").map_or_else(
+        || path.with_file_name("mmproj-Muse-Glimmer-1.5-30B-BF16.gguf"),
+        PathBuf::from,
+    );
+    if !mmproj.exists() {
+        println!("SKIPPED: no Muse projector at {}", mmproj.display());
+        return;
+    }
+    let tower = MuseVisionConfig::from_gguf(
+        &GgufFile::open(&mmproj).expect("the projector parses"),
+        &model,
+    )
+    .expect("the encoder's configuration reads");
+    let mut engine = engine_with(
+        &path,
+        &model,
+        ServingConfig {
+            snapshot_slots: SnapshotArenaSize::dense(6),
+            mmproj: Some(mmproj),
+            max_image_patches: 4096,
+            ..ServingConfig::new(256)
+        },
+    );
+
+    // 333x207 pixels: 22x14 patches, 77 tokens.
+    let (w, h) = (333u32, 207u32);
+    let picture = |seed: u32| {
+        let rgb: Vec<u8> = (0..(w * h) as usize)
+            .flat_map(|i| {
+                let (x, y) = ((i % w as usize) as u32, (i / w as usize) as u32);
+                match seed {
+                    1 => [230, 20 + (x * 40 / w) as u8, 20 + (y * 40 / h) as u8],
+                    _ => [if (x / 24 + y / 24) % 2 == 0 { 240 } else { 15 }; 3],
+                }
+            })
+            .collect();
+        let pre = preprocess_image(&tower, &rgb, w, h, 1024).expect("preprocess");
+        PreprocessedImage {
+            patches: pre.patches,
+            grid_h: pre.grid_h,
+            grid_w: pre.grid_w,
+        }
+    };
+    const IMAGE_START: i32 = 200_080;
+    const IMAGE_END: i32 = 200_081;
+    const PATCH: i32 = 200_092;
+    let token = |seed: usize, i: usize| ((seed * 104_729 + i * 7919 + 1234) % 100_000) as i32;
+    let mut prompt: Vec<i32> = (0..230).map(|i| token(1, i)).collect();
+    prompt.push(IMAGE_START);
+    let start = prompt.len();
+    prompt.extend([PATCH; 77]);
+    // The prompt ends on the image, so what follows is the image's to
+    // decide.
+    prompt.push(IMAGE_END);
+    let strangers: Vec<Vec<i32>> = (4..7)
+        .map(|seed| (0..40).map(|i| token(seed, i)).collect())
+        .collect();
+
+    let mut next_id = 100u64;
+    let mut serve = |engine: &mut Engine, seed: u32| {
+        let image = picture(seed);
+        let placement = ImagePlacement {
+            start,
+            grid_h: image.grid_h / 2,
+            grid_w: image.grid_w / 2,
+            content_hash: u64::from(seed),
+        };
+        assert_eq!(placement.tokens(), 77);
+        next_id += 1;
+        engine
+            .place_tokens(
+                NewRequest {
+                    id: RequestId(next_id),
+                    prompt_tokens: prompt.len() as u32,
+                    max_output_tokens: OUTPUT,
+                },
+                prompt.clone(),
+                vec![SequenceImage {
+                    placement,
+                    image,
+                    video: false,
+                }],
+                SamplingParams::GREEDY,
+                None,
+            )
+            .unwrap_or_else(|failure| panic!("request {next_id} was not placed: {failure}"));
+        run(engine, &[next_id]).remove(&next_id).expect("served")
+    };
+    let mut forget_id = 1000u64;
+    let mut forget = |engine: &mut Engine| {
+        let ids: Vec<u64> = (0..3).map(|i| forget_id + i).collect();
+        forget_id += 3;
+        for (id, stranger) in ids.iter().zip(&strangers) {
+            place(engine, *id, stranger, 2);
+        }
+        run(engine, &ids);
+    };
+
+    let a = serve(&mut engine, 1);
+    let again = serve(&mut engine, 1);
+    forget(&mut engine);
+    let b_cold = serve(&mut engine, 2);
+    forget(&mut engine);
+    let _ = serve(&mut engine, 1);
+    let b_after_a = serve(&mut engine, 2);
+    println!("image A: {a:?}; again: {again:?}; image B: {b_cold:?}; after A: {b_after_a:?}");
+    assert_eq!(a.len(), OUTPUT as usize);
+    assert_eq!(a, again, "one image, one prompt, two answers");
+    assert_ne!(a, b_cold, "another image changed nothing");
+    assert_eq!(
+        b_after_a, b_cold,
+        "a kept sequence was resumed past where its image differs"
+    );
+}

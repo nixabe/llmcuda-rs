@@ -8,8 +8,17 @@
 //! or constrained one, grammar applied first.
 //!
 //! What it does not do, each refused where it is asked for: the shared
-//! prefix tree's snapshots, decision requests, drafting other than by a
-//! DFlash2 drafter, and images.
+//! prefix tree's snapshots, decision requests, and drafting other than by a
+//! DFlash2 drafter.
+//!
+//! **Images and video**, with `--mmproj` ([`MuseVisionForward`]): a
+//! request's images and frame pairs are encoded at its admission into one
+//! binary16 buffer it holds, and each prefill piece takes their rows in
+//! place of the placeholder tokens' embeddings. The positions are plain
+//! (llama.cpp's `MTMD_POS_TYPE_NORMAL` for this model). In the prompt the
+//! runtime keeps, an image position holds a key from the image's content
+//! hash and its offset in place of the placeholder, never a token (it is
+//! negative), so a resident is resumed only as far as its images match.
 //!
 //! **Decode.** A step advances its sequences together, one row each of one
 //! pass ([`MusePass::decode`]), so the weights are read once a step; past
@@ -61,19 +70,23 @@ use std::path::Path;
 use std::sync::Arc;
 
 use cudarc::driver::{CudaSlice, CudaStream};
+use half::f16;
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_gguf::GgufFile;
 use llmcuda_grammar::ToolConstraint;
-use llmcuda_model::ModelConfig;
+use llmcuda_kernels::muse_vision::{MuseVisionWeights, PreprocessedMuseImage};
+use llmcuda_model::{ModelConfig, MuseVisionConfig};
 use llmcuda_sched::request::{BatchDescription, NewRequest, RequestId};
 use smallvec::SmallVec;
 
 use super::dflash2::{DraftBlock, Injection, MuseDflash2, MuseDraftContext};
+use super::vision::MuseVisionForward;
 use super::{
-    MAX_BATCHED_DECODES, MAX_VERIFY_ROWS, MuseCheckpoint, MuseError, MuseModel, MusePass, MuseState,
+    EmbedRows, MAX_BATCHED_DECODES, MAX_VERIFY_ROWS, MuseCheckpoint, MuseError, MuseModel,
+    MusePass, MuseState,
 };
-use crate::image::SequenceImage;
+use crate::image::{SequenceImage, validate_placements};
 use crate::runtime::{RuntimeConfig, RuntimeError, RuntimeStep};
 use crate::sampling::{Sampler, SamplingParams};
 use crate::state::{SnapshotArena, SnapshotArenaSize, SnapshotSlots};
@@ -105,6 +118,18 @@ struct Sequence {
     drafted: u32,
     accepted: u32,
     windows: u32,
+    /// Image spans still to prefill, `(start, tokens, first row)` in
+    /// `image_rows`, ascending.
+    images: SmallVec<[(usize, usize, usize); 2]>,
+    /// Their encoded rows, `[..][hidden]` binary16.
+    image_rows: Option<CudaSlice<f16>>,
+}
+
+/// What `tokens` holds at an image position: the image's lane at that
+/// offset with the sign bit set, so it is never a token and two images
+/// differ in it (see [`crate::image::ImagePlacement::lane`]).
+fn image_key(lane: u32) -> i32 {
+    (lane | 0x8000_0000) as i32
 }
 
 impl Sequence {
@@ -234,6 +259,10 @@ pub(crate) struct MuseRuntime {
     /// cores; and where each one's drafts are left.
     dflash_batched: bool,
     draft_outs: Vec<Vec<i32>>,
+    /// The perception encoder, with `--mmproj`; and where a piece's image
+    /// rows are widened for the pass.
+    vision: Option<MuseVisionForward>,
+    image_scratch: Option<CudaSlice<f32>>,
 }
 
 impl MuseRuntime {
@@ -255,12 +284,9 @@ impl MuseRuntime {
                 "speculative decoding other than a DFlash2 drafter's",
             ));
         }
-        if runtime.mmproj.is_some() {
-            return Err(refuse("images"));
-        }
-        if config.muse.is_none() {
+        let Some(muse_config) = config.muse else {
             return Err(refuse("a model that is not muse-glimmer"));
-        }
+        };
         if config.kv_cache.is_quantized() {
             return Err(refuse("a q8_0 cache; its caches are f16"));
         }
@@ -321,6 +347,45 @@ impl MuseRuntime {
                 (Some(dflash), drafts)
             }
             _ => (None, 0),
+        };
+        let (vision, image_scratch) = match runtime.mmproj.as_deref() {
+            Some(path) => {
+                let before = used()?;
+                let failed = |e: String| RuntimeError::Vision(e);
+                let projector = GgufFile::open(path).map_err(|e| failed(e.to_string()))?;
+                let encoder = MuseVisionConfig::from_gguf(&projector, &config)
+                    .map_err(|e| failed(e.to_string()))?;
+                let weights = MuseVisionWeights::from_gguf(&projector, &encoder)
+                    .map_err(|e| failed(e.to_string()))?;
+                // An image's patches under the server's ceiling, or a frame
+                // pair's, whichever is more.
+                let pair = (encoder.video_pair_tokens * encoder.merge_factor() * 4) as usize;
+                let patches = runtime
+                    .max_image_patches
+                    .max(pair)
+                    .next_multiple_of(encoder.merge_factor() as usize);
+                let build = if muse_config.vision_on_demand {
+                    MuseVisionForward::on_demand
+                } else {
+                    MuseVisionForward::new
+                };
+                let tower = build(&ctx, stream.clone(), &encoder, &weights, patches, true)
+                    .map_err(|e| failed(e.to_string()))?;
+                let scratch = Cuda::alloc_zeros::<f32>(&stream, width * model.hidden)?;
+                Cuda::synchronize(&stream)?;
+                tracing::info!(
+                    "device {device_ordinal} muse-glimmer perception encoder: up to {patches} \
+                     patches a frame, images and video, {:.0} MiB on the device{}",
+                    mib(used()?.saturating_sub(before)),
+                    if muse_config.vision_on_demand {
+                        "; its weights only while it encodes"
+                    } else {
+                        ""
+                    },
+                );
+                (Some(tower), Some(scratch))
+            }
+            None => (None, None),
         };
         let checkpoints = runtime.snapshot_slots.states;
         let spare: Vec<MuseCheckpoint> = (0..checkpoints)
@@ -388,6 +453,8 @@ impl MuseRuntime {
             draft_outs: (0..MAX_BATCHED_DECODES)
                 .map(|_| Vec::with_capacity(MAX_VERIFY_ROWS))
                 .collect(),
+            vision,
+            image_scratch,
         })
     }
 
@@ -406,7 +473,7 @@ impl MuseRuntime {
         if self.sequences.contains_key(&req.id) {
             return Err(RuntimeError::DuplicateRequest(req.id));
         }
-        if !images.is_empty() {
+        if !images.is_empty() && self.vision.is_none() {
             return Err(RuntimeError::VisionNotEnabled);
         }
         if prompt.len() != req.prompt_tokens as usize {
@@ -424,6 +491,16 @@ impl MuseRuntime {
                 vocab: self.vocab,
             });
         }
+        let placements: SmallVec<[_; 2]> = images.iter().map(|i| i.placement).collect();
+        validate_placements(&placements, prompt.len()).map_err(RuntimeError::ImagePlacement)?;
+        // Image positions keyed by content, for the residents' matching and
+        // this sequence's own.
+        let mut prompt = prompt;
+        for placement in &placements {
+            for offset in 0..placement.tokens() {
+                prompt[placement.start + offset] = image_key(placement.lane(offset));
+            }
+        }
         // The whole sequence's cache, reserved for its whole life.
         let full = req.full_seq_len() as usize;
         let slack = self.model.ring_slack();
@@ -438,6 +515,12 @@ impl MuseRuntime {
                 Some((index, how, at))
             })
             .max_by_key(|&(_, _, at)| at);
+        // The images the prefill has still to read, encoded before any
+        // cache is taken or made: an encoder on demand needs the room, and
+        // a refusal here has nothing to undo. Their buffer is the one
+        // device allocation they make.
+        let (image_spans, image_rows) =
+            self.encode_images(&images, resume.map_or(0, |(_, _, at)| at))?;
         let (state, checkpoints) = match resume {
             Some((index, how, at)) => {
                 let mut resident = self.residents.swap_remove(index);
@@ -518,9 +601,66 @@ impl MuseRuntime {
                 drafted: 0,
                 accepted: 0,
                 windows: 0,
+                images: image_spans,
+                image_rows,
             },
         );
         Ok(prefilled as u32)
+    }
+
+    /// Encode the images a prefill from `prefilled` reads into one binary16
+    /// buffer, rows in prompt order, and say where each span's rows start.
+    #[allow(clippy::type_complexity)]
+    fn encode_images(
+        &mut self,
+        images: &[SequenceImage],
+        prefilled: usize,
+    ) -> Result<(SmallVec<[(usize, usize, usize); 2]>, Option<CudaSlice<f16>>), RuntimeError> {
+        let mut spans = SmallVec::new();
+        let needed: SmallVec<[&SequenceImage; 2]> = images
+            .iter()
+            .filter(|image| image.placement.end() > prefilled)
+            .collect();
+        if needed.is_empty() {
+            return Ok((spans, None));
+        }
+        let vision = self.vision.as_mut().ok_or(RuntimeError::VisionNotEnabled)?;
+        let cfg = *vision.config();
+        let hidden = cfg.projection_dim as usize;
+        let total: usize = needed.iter().map(|i| i.placement.tokens()).sum();
+        let mut rows = Cuda::alloc_zeros::<f16>(&self.stream, total * hidden)?;
+        let mut row = 0usize;
+        for image in needed {
+            let pre = PreprocessedMuseImage {
+                patches: image.image.patches.clone(),
+                grid_w: image.image.grid_w,
+                grid_h: image.image.grid_h,
+                video: image.video,
+            };
+            let tokens = image.placement.tokens();
+            if pre.tokens(&cfg) != tokens {
+                return Err(RuntimeError::ImagePlacement(format!(
+                    "a placement of {tokens} tokens for an input of {}",
+                    pre.tokens(&cfg)
+                )));
+            }
+            let out = vision
+                .encode_half(&pre)
+                .map_err(|e| RuntimeError::Vision(e.to_string()))?;
+            Cuda::copy(
+                &self.stream,
+                out,
+                0,
+                &mut rows,
+                row * hidden,
+                tokens * hidden,
+            )?;
+            spans.push((image.placement.start, tokens, row));
+            row += tokens;
+        }
+        Cuda::synchronize(&self.stream)?;
+        vision.release();
+        Ok((spans, Some(rows)))
     }
 
     pub(crate) fn remove(&mut self, id: RequestId) -> bool {
@@ -1116,9 +1256,49 @@ impl MuseRuntime {
                 let end = seq.prefilled + rows;
                 // The prompt's last row yields the first output token.
                 let first = end == seq.prompt_len && seq.max_output > 0;
+                // An image position's key is no token: any will do there, as
+                // its row replaces the embedding.
                 self.pass_tokens.clear();
-                self.pass_tokens
-                    .extend(seq.tokens[seq.prefilled..end].iter().map(|&t| t as u32));
+                self.pass_tokens.extend(
+                    seq.tokens[seq.prefilled..end]
+                        .iter()
+                        .map(|&t| if t < 0 { 0 } else { t as u32 }),
+                );
+                // The rows of the images this piece overlaps, widened into
+                // the scratch at their rows of the piece.
+                let mut given: SmallVec<[EmbedRows<'_>; 2]> = SmallVec::new();
+                if let (Some(vision), Some(scratch), Some(rows_buf)) = (
+                    self.vision.as_ref(),
+                    self.image_scratch.as_mut(),
+                    seq.image_rows.as_ref(),
+                ) {
+                    let hidden = self.model.hidden;
+                    let mut spans: SmallVec<[(usize, usize); 2]> = SmallVec::new();
+                    for &(start, tokens, row) in &seq.images {
+                        let (from, to) = (start.max(seq.prefilled), (start + tokens).min(end));
+                        if from >= to {
+                            continue;
+                        }
+                        let at = from - seq.prefilled;
+                        vision
+                            .widen(
+                                rows_buf,
+                                (row + from - start) * hidden,
+                                scratch,
+                                at * hidden,
+                                (to - from) * hidden,
+                            )
+                            .map_err(|e| RuntimeError::Vision(e.to_string()))?;
+                        spans.push((at, to - from));
+                    }
+                    let scratch = &*scratch;
+                    given.extend(spans.into_iter().map(|(at, count)| EmbedRows {
+                        row: at,
+                        count,
+                        src: scratch,
+                        src_row: at,
+                    }));
+                }
                 // A drafter reads the prompt's last window: this piece's
                 // rows from there are tapped, and become its context.
                 let window = self.dflash.as_ref().map_or(0, MuseDflash2::window);
@@ -1133,11 +1313,12 @@ impl MuseRuntime {
                             let mut tap = |layer: usize, h: &CudaSlice<f32>| {
                                 dflash.tap(stream, model, layer, h, skip, rows - skip)
                             };
-                            self.pass.prefill(
+                            self.pass.prefill_with_rows(
                                 stream,
                                 model,
                                 &mut seq.state,
                                 &self.pass_tokens,
+                                &given,
                                 first,
                                 Some(&mut tap),
                             )?;
@@ -1148,16 +1329,25 @@ impl MuseRuntime {
                         }
                         dflash.inject(stream, model, context, rows - skip, at)?;
                     }
-                    _ => self.pass.prefill(
+                    _ => self.pass.prefill_with_rows(
                         stream,
                         model,
                         &mut seq.state,
                         &self.pass_tokens,
+                        &given,
                         first,
                         None,
                     )?,
                 }
+                drop(given);
                 seq.prefilled = end;
+                // The rows of images now wholly behind the prefill are not
+                // read again.
+                seq.images
+                    .retain(|&mut (start, tokens, _)| start + tokens > end);
+                if seq.images.is_empty() {
+                    seq.image_rows = None;
+                }
                 left -= rows;
                 Self::checkpoint(
                     &self.stream,

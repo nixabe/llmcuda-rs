@@ -105,6 +105,64 @@ struct Sequence {
     drafted: u32,
     accepted: u32,
     windows: u32,
+    /// Each image's first prompt position and its rows from the tower,
+    /// `[tokens][hidden]`; the prompt holds a key of the image's content at
+    /// each of its positions (`image_key`), never a token.
+    images: Vec<(usize, Vec<f32>)>,
+}
+
+/// What the prompt holds at row `offset` of an image whose content hashes
+/// to `hash`: a negative number, never a token, so that a prefix is reused
+/// only where its images are the same.
+#[cfg(not(feature = "qwen"))]
+fn image_key(hash: u64, offset: usize) -> i32 {
+    let mixed = hash.wrapping_add((offset as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    -1 - ((mixed ^ (mixed >> 31)) & 0x3fff_ffff) as i32
+}
+
+/// The rows of `images` that piece `[from, to)` of the prompt reads, as
+/// `(row of the piece, the row's values)`.
+fn image_rows(
+    images: &[(usize, Vec<f32>)],
+    hidden: usize,
+    from: usize,
+    to: usize,
+) -> Vec<(usize, &[f32])> {
+    let mut rows = Vec::new();
+    for (start, values) in images {
+        let end = start + values.len() / hidden;
+        for p in (*start).max(from)..end.min(to) {
+            rows.push((
+                p - from,
+                &values[(p - start) * hidden..(p - start + 1) * hidden],
+            ));
+        }
+    }
+    rows
+}
+
+/// A prefill piece, with `rows` in place of their positions' embeddings.
+/// The CUDA forward has no tower, and is never given an image.
+#[allow(clippy::too_many_arguments)]
+fn prefill_piece(
+    pass: &mut MusePass,
+    stream: &Arc<CudaStream>,
+    model: &MuseModel,
+    state: &mut MuseState,
+    tokens: &[u32],
+    rows: &[(usize, &[f32])],
+    logits: bool,
+    tap: Option<super::Tap<'_>>,
+) -> Result<(), MuseError> {
+    #[cfg(not(feature = "qwen"))]
+    return pass.prefill_with_rows(stream, model, state, tokens, rows, logits, tap);
+    #[cfg(feature = "qwen")]
+    {
+        if !rows.is_empty() {
+            return Err(MuseError("images on the CUDA forward".into()));
+        }
+        pass.prefill(stream, model, state, tokens, logits, tap)
+    }
 }
 
 impl Sequence {
@@ -234,6 +292,9 @@ pub(crate) struct MuseRuntime {
     /// cores; and where each one's drafts are left.
     dflash_batched: bool,
     draft_outs: Vec<Vec<i32>>,
+    /// The vision tower, with `--mmproj`: the HIP forward's only.
+    #[cfg(not(feature = "qwen"))]
+    vision: Option<super::vision::MuseVision>,
 }
 
 impl MuseRuntime {
@@ -255,8 +316,9 @@ impl MuseRuntime {
                 "speculative decoding other than a DFlash2 drafter's",
             ));
         }
+        #[cfg(feature = "qwen")]
         if runtime.mmproj.is_some() {
-            return Err(refuse("images"));
+            return Err(refuse("images on the CUDA forward"));
         }
         if config.muse.is_none() {
             return Err(refuse("a model that is not muse-glimmer"));
@@ -295,6 +357,34 @@ impl MuseRuntime {
             rows,
         )?;
         Cuda::synchronize(&stream)?;
+        #[cfg(not(feature = "qwen"))]
+        let vision = match &runtime.mmproj {
+            Some(path) => {
+                let before = used()?;
+                let file = GgufFile::open(path)?;
+                let tower = super::vision::MuseVision::load(
+                    &ctx,
+                    &stream,
+                    &file,
+                    runtime.max_image_patches,
+                )?;
+                Cuda::synchronize(&stream)?;
+                if tower.config().out != config.hidden_size as usize {
+                    return Err(refuse("a projector whose rows are not the model's width"));
+                }
+                tracing::info!(
+                    "device {device_ordinal} muse-glimmer vision tower: {} layers, images up to \
+                     {} patches ({} rows), weights {:.0} MiB, {:.0} MiB by the device's count",
+                    tower.config().layers,
+                    tower.max_patches(),
+                    tower.max_patches() / 4,
+                    mib(tower.weight_bytes() as u64),
+                    mib(used()?.saturating_sub(before)),
+                );
+                Some(tower)
+            }
+            None => None,
+        };
         let (dflash, dflash_drafts) = match &runtime.dflash {
             Some(serving) if serving.drafts > 0 => {
                 let before = used()?;
@@ -389,6 +479,8 @@ impl MuseRuntime {
             draft_outs: (0..MAX_BATCHED_DECODES)
                 .map(|_| Vec::with_capacity(MAX_VERIFY_ROWS))
                 .collect(),
+            #[cfg(not(feature = "qwen"))]
+            vision,
         })
     }
 
@@ -407,6 +499,7 @@ impl MuseRuntime {
         if self.sequences.contains_key(&req.id) {
             return Err(RuntimeError::DuplicateRequest(req.id));
         }
+        #[cfg(feature = "qwen")]
         if !images.is_empty() {
             return Err(RuntimeError::VisionNotEnabled);
         }
@@ -424,6 +517,38 @@ impl MuseRuntime {
                 token,
                 vocab: self.vocab,
             });
+        }
+        // Each image through the tower, and its positions keyed by its
+        // content: the prefix a request resumes from holds the same images.
+        #[cfg_attr(feature = "qwen", allow(unused_mut))]
+        let mut prompt = prompt;
+        #[cfg_attr(feature = "qwen", allow(unused_mut))]
+        let mut encoded: Vec<(usize, Vec<f32>)> = Vec::new();
+        #[cfg(not(feature = "qwen"))]
+        if !images.is_empty() {
+            let Some(tower) = self.vision.as_mut() else {
+                return Err(RuntimeError::VisionNotEnabled);
+            };
+            for image in &images {
+                let placement = image.placement;
+                let (start, n) = (placement.start, placement.tokens());
+                if start + n > prompt.len() {
+                    return Err(MuseError("an image past the prompt's end".into()).into());
+                }
+                let mut rows = Vec::new();
+                tower.encode(&self.stream, &image.image, &mut rows)?;
+                if rows.len() != n * self.model.config().hidden_size as usize {
+                    return Err(MuseError(format!(
+                        "an image placed over {n} positions made {} rows",
+                        rows.len() / self.model.config().hidden_size as usize
+                    ))
+                    .into());
+                }
+                for (offset, token) in prompt[start..start + n].iter_mut().enumerate() {
+                    *token = image_key(placement.content_hash, offset);
+                }
+                encoded.push((start, rows));
+            }
         }
         // The whole sequence's cache, reserved for its whole life.
         let full = req.full_seq_len() as usize;
@@ -519,6 +644,7 @@ impl MuseRuntime {
                 drafted: 0,
                 accepted: 0,
                 windows: 0,
+                images: encoded,
             },
         );
         Ok(prefilled as u32)
@@ -1118,8 +1244,15 @@ impl MuseRuntime {
                 // The prompt's last row yields the first output token.
                 let first = end == seq.prompt_len && seq.max_output > 0;
                 self.pass_tokens.clear();
-                self.pass_tokens
-                    .extend(seq.tokens[seq.prefilled..end].iter().map(|&t| t as u32));
+                // An image's positions read its rows; their token is
+                // never embedded.
+                self.pass_tokens.extend(
+                    seq.tokens[seq.prefilled..end]
+                        .iter()
+                        .map(|&t| if t < 0 { 0 } else { t as u32 }),
+                );
+                let hidden = self.model.config().hidden_size as usize;
+                let rows_in = image_rows(&seq.images, hidden, seq.prefilled, end);
                 // A drafter reads the prompt's last window: this piece's
                 // rows from there are tapped, and become its context.
                 let window = self.dflash.as_ref().map_or(0, MuseDflash2::window);
@@ -1134,11 +1267,13 @@ impl MuseRuntime {
                             let mut tap = |layer: usize, h: &CudaSlice<f32>| {
                                 dflash.tap(stream, model, layer, h, skip, rows - skip)
                             };
-                            self.pass.prefill(
+                            prefill_piece(
+                                &mut self.pass,
                                 stream,
                                 model,
                                 &mut seq.state,
                                 &self.pass_tokens,
+                                &rows_in,
                                 first,
                                 Some(&mut tap),
                             )?;
@@ -1149,11 +1284,13 @@ impl MuseRuntime {
                         }
                         dflash.inject(stream, model, context, rows - skip, at)?;
                     }
-                    _ => self.pass.prefill(
+                    _ => prefill_piece(
+                        &mut self.pass,
                         stream,
                         model,
                         &mut seq.state,
                         &self.pass_tokens,
+                        &rows_in,
                         first,
                         None,
                     )?,

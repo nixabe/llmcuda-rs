@@ -49,6 +49,7 @@
 //! sequence's caches at its admission.
 
 pub mod dflash2;
+pub mod vision;
 
 use std::cell::Cell;
 use std::sync::Arc;
@@ -1035,6 +1036,22 @@ impl MusePass {
         logits: bool,
         tap: Option<Tap<'_>>,
     ) -> Res<()> {
+        self.prefill_with_rows(stream, model, state, tokens, &[], logits, tap)
+    }
+
+    /// [`Self::prefill`], the embeddings of the piece's rows `rows` names
+    /// given in place of their tokens': an image's rows, from its tower.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefill_with_rows(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &MuseModel,
+        state: &mut MuseState,
+        tokens: &[u32],
+        rows: &[(usize, &[f32])],
+        logits: bool,
+        tap: Option<Tap<'_>>,
+    ) -> Res<()> {
         let n = tokens.len();
         if n == 0 {
             return Ok(());
@@ -1055,7 +1072,15 @@ impl MusePass {
         let first = state.position;
         self.table(stream, model, &[&*state])?;
         self.segments(stream, &[(0, first)])?;
-        self.layers(stream, model, tokens, 1, prefill_spans(self.width), tap)?;
+        self.layers(
+            stream,
+            model,
+            tokens,
+            rows,
+            1,
+            prefill_spans(self.width),
+            tap,
+        )?;
         state.advance(n);
         if logits {
             self.head(stream, model, n - 1, 1)?;
@@ -1252,17 +1277,19 @@ impl MusePass {
                 most.min(self.rows)
             )));
         }
-        self.layers(stream, model, tokens, segments, DECODE_SPANS, tap)
+        self.layers(stream, model, tokens, &[], segments, DECODE_SPANS, tap)
     }
 
     /// Every layer over `tokens`, a row each, the rows' segments and the
     /// table set: the body of every pass. Leaves the output norm's planes
     /// in `x` for the head.
+    #[allow(clippy::too_many_arguments)]
     fn layers(
         &mut self,
         stream: &Arc<CudaStream>,
         model: &MuseModel,
         tokens: &[u32],
+        rows: &[(usize, &[f32])],
         segments: usize,
         spans: Spans,
         mut tap: Option<Tap<'_>>,
@@ -1278,6 +1305,15 @@ impl MusePass {
         let sp = spans_of(stream);
 
         model.embed_rows(tokens, &mut self.host_rows)?;
+        // An image's rows stand in for its positions' embeddings, and are
+        // normed with them (llama.cpp `muse-glimmer.cpp`: the weightless
+        // norm follows `build_inp_embd`).
+        for &(row, values) in rows {
+            if row >= n || values.len() != hd {
+                return Err(err("an input row outside the pass or not the hidden width"));
+            }
+            self.host_rows[row * hd..(row + 1) * hd].copy_from_slice(values);
+        }
         Cuda::copy_from_host(stream, &self.host_rows, &mut self.h, 0).map_err(err)?;
         k.norm(stream, sp(&self.h), None, sp(&self.h), n, hd, eps)
             .map_err(err)?;

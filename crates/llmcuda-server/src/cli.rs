@@ -99,12 +99,13 @@ pub struct Args {
     #[arg(long, env = "LLMCUDA_DFLASH_BATCHED")]
     pub spec_dflash_batched: bool,
 
-    /// inkling2_loop and qwen4exp only: hold the vision
+    /// inkling2_loop, qwen4exp and muse-glimmer only: hold the vision
     /// tower's device memory only while a request's images are encoded, not
     /// between them. For qwen4exp the tower is built from the mapped file
-    /// for each request with images. For inkling2_loop its weights stay
-    /// in host memory, converted, and are uploaded for each request that
-    /// carries an image (0.6 GB). What it gives back is the tower's
+    /// for each request with images. For inkling2_loop and muse-glimmer its
+    /// weights stay in host memory, converted, and are uploaded for each
+    /// request that carries an image (0.6 GB for inkling2_loop, 3.6 GB for
+    /// muse-glimmer). What it gives back is the tower's
     /// weights and the activations `--image-max-tokens` sizes: about 1 GiB
     /// at the default 1,024 tokens
     #[arg(long, env = "LLMCUDA_MMPROJ_ON_DEMAND")]

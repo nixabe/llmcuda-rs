@@ -734,8 +734,6 @@ fn main() -> std::process::ExitCode {
             Some("its chat format is its own template; --no-jinja is unsupported")
         } else if !matches!(args.spec_type, SpecType::None | SpecType::SpecDflash) {
             Some("it drafts only with a DFlash2 drafter; use --spec-type spec-dflash or none")
-        } else if args.mmproj.is_some() {
-            Some("it is served as a text model; --mmproj is unsupported")
         } else {
             None
         };
@@ -743,6 +741,9 @@ fn main() -> std::process::ExitCode {
             error!("model            FAIL — muse-glimmer: {why}");
             return std::process::ExitCode::FAILURE;
         }
+    }
+    if let Some(m) = model.muse.as_mut() {
+        m.vision_on_demand = args.mmproj_on_demand;
     }
     if args.spec_dflash_batched && !(is_muse && matches!(args.spec_type, SpecType::SpecDflash)) {
         error!(
@@ -931,6 +932,10 @@ fn main() -> std::process::ExitCode {
                 llmcuda_model::InklingVisionConfig::from_gguf(&file, &model)
                     .map(http::VisionTower::Inkling)
                     .map_err(|e| e.to_string())
+            } else if model.muse.is_some() {
+                llmcuda_model::MuseVisionConfig::from_gguf(&file, &model)
+                    .map(http::VisionTower::Muse)
+                    .map_err(|e| e.to_string())
             } else {
                 llmcuda_model::VisionConfig::from_gguf(&file, &model)
                     .map(http::VisionTower::Qwen)
@@ -971,10 +976,10 @@ fn main() -> std::process::ExitCode {
             args.cache_type_swa, model.architecture
         );
         return std::process::ExitCode::FAILURE;
-    } else if args.mmproj_on_demand && !is_qwen4 {
+    } else if args.mmproj_on_demand && !is_qwen4 && model.muse.is_none() {
         error!(
-            "model            FAIL — --mmproj-on-demand is implemented for inkling2_loop and \
-             qwen4exp only; {} keeps its vision tower on the device",
+            "model            FAIL — --mmproj-on-demand is implemented for inkling2_loop, \
+             qwen4exp and muse-glimmer only; {} keeps its vision tower on the device",
             model.architecture
         );
         return std::process::ExitCode::FAILURE;
@@ -1433,6 +1438,25 @@ fn main() -> std::process::ExitCode {
             size::gib(weights),
             size::gib(context + tapped)
         );
+    }
+    // Its perception encoder shares the card as well: the projector's
+    // weights, which it holds in binary16 at the size the file's BF16 has.
+    // Its activations, which `--image-max-tokens` sizes, are not counted.
+    if let (true, Some(path)) = (is_muse, &args.mmproj) {
+        let tower = std::fs::metadata(path).map_or(0, |m| m.len());
+        if args.mmproj_on_demand {
+            info!(
+                "vision           {:.2} GiB encoder on the device only while a request's \
+                 images are encoded: not counted, and needed as headroom then",
+                size::gib(tower)
+            );
+        } else {
+            vram.weights_bytes += tower;
+            info!(
+                "vision           {:.2} GiB encoder on the device (its activations not counted)",
+                size::gib(tower)
+            );
+        }
     }
     let usable = devices[0].total_memory;
     let headroom = vram.headroom_bytes(usable);

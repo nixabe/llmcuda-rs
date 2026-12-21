@@ -103,7 +103,9 @@ impl ChatTemplate {
         // `<|start|>tool NAME`, which refuses a result it cannot name.
         let names_tool_results =
             source.contains("<|message_tool|>") || source.contains("<|start|>tool ");
-        let image_parts = source.contains(super::vision::INKLING_IMAGE_BLOCK);
+        // Inkling's `<|content_image|>` and Muse-Glimmer's `<|patch|>`.
+        let image_parts = source.contains(super::vision::INKLING_IMAGE_BLOCK)
+            || source.contains(super::vision::MUSE_IMAGE_PAD);
         let mut env = Environment::new();
         env.set_unknown_method_callback(python_method);
         // This is a model prompt, not HTML. Minijinja's built-in emits

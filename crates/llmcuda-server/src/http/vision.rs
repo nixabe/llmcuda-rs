@@ -20,7 +20,7 @@ use std::hash::{Hash, Hasher};
 
 use llmcuda_engine::image::{ImagePlacement, SequenceImage};
 use llmcuda_kernels::vision::{PreprocessedImage, preprocess_bounded, smart_resize_bounded};
-use llmcuda_model::{InklingVisionConfig, VisionConfig};
+use llmcuda_model::{InklingVisionConfig, MuseVisionConfig, VisionConfig};
 
 use super::error::{ApiError, Dialect};
 
@@ -42,6 +42,13 @@ const MAX_DECODED_PIXELS: u64 = 8192 * 8192;
 pub(crate) const INKLING_IMAGE_PAD: &str = "<|unused_200054|>";
 pub(crate) const INKLING_IMAGE_BLOCK: &str = "<|content_image|>";
 
+/// What a `muse-glimmer` image renders as in its template, and the tokens
+/// the expansion puts around its rows, as llama.cpp's `mtmd_tokenize` does
+/// (`img_beg`, `img_end` for `PROJECTOR_TYPE_MUSE_GLIMMER_1_5`).
+pub(crate) const MUSE_IMAGE_PAD: &str = "<|patch|>";
+pub(crate) const MUSE_IMAGE_START: &str = "<|image_start|>";
+pub(crate) const MUSE_IMAGE_END: &str = "<|image_end|>";
+
 /// Which vision tower the projector file holds: its geometry, and with it
 /// how an image is sized and laid out.
 #[derive(Debug, Clone)]
@@ -50,6 +57,8 @@ pub enum VisionTower {
     Qwen(VisionConfig),
     /// `inkling2v`.
     Inkling(InklingVisionConfig),
+    /// `muse-glimmer-1.5`.
+    Muse(MuseVisionConfig),
 }
 
 impl VisionTower {
@@ -58,6 +67,7 @@ impl VisionTower {
         match self {
             Self::Qwen(config) => config.spatial_merge,
             Self::Inkling(config) => config.spatial_merge,
+            Self::Muse(config) => config.spatial_merge,
         }
     }
 
@@ -70,7 +80,7 @@ impl VisionTower {
     pub(crate) fn qwen(&self) -> Option<&VisionConfig> {
         match self {
             Self::Qwen(config) => Some(config),
-            Self::Inkling(_) => None,
+            Self::Inkling(_) | Self::Muse(_) => None,
         }
     }
 }
@@ -94,6 +104,9 @@ pub(crate) struct VisionServing {
     pub(crate) config: VisionTower,
     pub(crate) max_tokens: u32,
     pub(crate) image_pad: u32,
+    /// Tokens the expansion puts before and after an image's pads, for a
+    /// tower whose template renders the pad alone (`muse-glimmer`).
+    pub(crate) wrap: Option<(u32, u32)>,
 }
 
 /// An image decoded to interleaved RGB8, dialect differences already gone.
@@ -212,6 +225,20 @@ pub(crate) fn expand_images(
                 grid_w: pre.grid_w,
             })
             .map_err(|e| e.to_string()),
+            // Raster patches too, one frame.
+            VisionTower::Muse(config) => llmcuda_kernels::muse_vision::preprocess_image(
+                config,
+                &image.rgb,
+                image.width,
+                image.height,
+                vision.max_tokens,
+            )
+            .map(|pre| PreprocessedImage {
+                patches: pre.patches,
+                grid_h: pre.grid_h,
+                grid_w: pre.grid_w,
+            })
+            .map_err(|e| e.to_string()),
         }
     })
 }
@@ -255,6 +282,9 @@ pub(crate) fn expand_images_with(
             .map_err(|e| ApiError::bad_request(dialect, format!("image {next}: {e}")))?;
         next += 1;
         let merge = vision.config.spatial_merge();
+        if let Some((start, _)) = vision.wrap {
+            expanded.push(start);
+        }
         let placement = ImagePlacement {
             start: expanded.len(),
             grid_h: preprocessed.grid_h / merge,
@@ -262,6 +292,9 @@ pub(crate) fn expand_images_with(
             content_hash: content_hash(&preprocessed),
         };
         expanded.extend(std::iter::repeat_n(token, placement.tokens()));
+        if let Some((_, end)) = vision.wrap {
+            expanded.push(end);
+        }
         sequence_images.push(SequenceImage {
             placement,
             image: preprocessed,
@@ -314,8 +347,14 @@ pub(crate) fn expanded_token_count(
                 vision.max_tokens,
             )
             .map_err(|e| ApiError::bad_request(dialect, format!("image {index}: {e}")))?,
+            VisionTower::Muse(config) => llmcuda_kernels::muse_vision::image_tokens(
+                config,
+                image.width,
+                image.height,
+                vision.max_tokens,
+            ),
         };
-        count += tokens.saturating_sub(1);
+        count += tokens.saturating_sub(1) + if vision.wrap.is_some() { 2 } else { 0 };
     }
     Ok(count)
 }
@@ -329,6 +368,7 @@ mod tests {
             config: VisionTower::Qwen(VisionConfig::qwen3_6_35b_a3b()),
             max_tokens: 1024,
             image_pad: 7,
+            wrap: None,
         }
     }
 

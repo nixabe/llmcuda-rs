@@ -1474,10 +1474,55 @@ no off. The template writes the BOS itself.
   sequence stays resident, with host checkpoints of its rings at the
   retention boundaries it passed.
 - **Drafting**: a DFlash2 drafter (below), `llmcuda_engine::muse::dflash2`.
+- **Images**: the perception encoder of
+  `mmproj-Muse-Glimmer-1.5-30B-BF16.gguf` behind `--mmproj` (below),
+  `llmcuda_engine::muse::vision`.
 - **Not implemented**, and refused at startup or admission rather than
   approximated: speculative decoding by anything but the DFlash2 drafter,
-  images (`--mmproj`), a quantized KV cache, the shared prefix tree's
-  snapshots, decision requests, and every matrix format but Q4_K.
+  video, a quantized KV cache, the shared prefix tree's snapshots,
+  decision requests, and every matrix format but Q4_K.
+
+## Images (`--mmproj`)
+
+`mmproj-Muse-Glimmer-1.5-30B-BF16.gguf` (`clip.projector_type =
+muse-glimmer-1.5`, `llmcuda_model::MuseVisionConfig`) is a ViT of 50
+blocks, 1,536 wide with 16 heads of 96 and a GELU MLP of 8,960, ported
+from llama.cpp's `tools/mtmd/models/muse-glimmer.cpp` at `79513e8`:
+
+- **Preprocessing** is llama.cpp's to the bit: a Pillow Lanczos resize to
+  a grid of 28-pixel cells under `--image-max-tokens` (default 1,024, as
+  llama.cpp's), 14-pixel patches, each channel `(v/255 - 0.5)/0.5`.
+- **Patches** are embedded by two convolutions (an image's one frame
+  through both, summed), given a learned 32×32 position grid resized
+  bilinearly, and grouped into windows of 32×32 patches. Blocks 3, 7, …,
+  47 and 49 attend over every patch, the rest within their window; every
+  block rotates query and key by the patch's 2D position (θ 10,000).
+- **Out**: each 2×2 cell of patches becomes one row of 6,144 (the pixel
+  shuffle), and a three-layer GELU adapter takes it to the trunk's 6,656.
+- **In the prompt**: `<|image_start|>`, a `<|patch|>` a row, `<|image_end|>`,
+  where the template renders `<|patch|>` alone. The rows stand in for the
+  placeholders' embeddings and are RMS-normalized as an embedding is
+  (llama.cpp's `embd_norm` reads its input either way). Positions are
+  plain: llama.cpp gives this model `MTMD_POS_TYPE_NORMAL`.
+
+The device encoder works in binary16 with fp32 accumulation. From block
+33 two channels carry massive activations, about 194,000 in the last
+block's residual; binary16 holds them because the residual stream is
+scaled by 1/16, folded into the weights that write it and the norms that
+read it. Those blocks amplify any arithmetic difference — llama.cpp's own
+CPU reference parts from an fp32 one by `1 - cosine` 5.8e-3 at the output
+— so the device is held to the CPU reference (`muse_vision::encode`,
+tested node by node against llama.cpp captures in
+`llmcuda-kernels/tests/muse_vision_golden.rs`) to `1 - cosine` 1e-4 on
+its worst patch through block 32 (measured 5e-5), and to `1 - cosine`
+1e-2 at the output (worst measured 2.6e-3 against llama.cpp). A 1,000×600 image (735 tokens) encodes in 274 ms.
+
+A request's images are encoded at its admission, before any cache is
+taken, into one binary16 buffer it holds until its prefill has read them.
+A kept sequence holds a key from each image's content hash at its
+positions, so a request is resumed only as far as its images match.
+Resident, the encoder holds 4.2 GiB; `--mmproj-on-demand` keeps its
+weights on the host and uploads them for each request with images.
 
 ## Drafting (DFlash2)
 

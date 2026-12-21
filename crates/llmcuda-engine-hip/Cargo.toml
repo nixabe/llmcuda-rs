@@ -100,3 +100,9 @@ name = "bench_qwen4"
 path = "src/bin/bench_qwen4.rs"
 required-features = ["qwen4-hip"]
 doc = false
+
+[dev-dependencies]
+# `tests/muse_dflash2.rs` tokenizes its prompt with the server's tokenizer,
+# included by path.
+tokenizers = "0.22"
+serde_json = "1"

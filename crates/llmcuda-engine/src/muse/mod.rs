@@ -13,8 +13,8 @@
 //!   products, one product a projection in its own format, sized for one
 //!   16 GiB card: the quants that fit one mix IQ2_S, IQ3_XXS, IQ3_S and the
 //!   K formats within a layer. Its attention and row kernels are
-//!   `gq::GqMuse`. It has no drafter: [`dflash2`]'s drafter is refused at
-//!   load there.
+//!   `gq::GqMuse`. Its DFlash2 drafter ([`dflash2`]) runs on the same
+//!   products.
 //!
 //! Neither runs the other's kernels. Exactly one is built; the `cuda` one
 //! if both features are on.

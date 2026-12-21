@@ -40,8 +40,10 @@
 //! own, but its products are not: the vector dots contract one column with
 //! more waves than several, so a sequence decoded beside others is not, bit
 //! for bit, the sequence decoded alone. A step of several rows gives each
-//! the same bits as any other step of that many. No DFlash2 drafter
-//! ([`dflash2`]).
+//! the same bits as any other step of that many. The same holds of a
+//! verify pass against the steps it stands for, so with the DFlash2
+//! drafter ([`dflash2`]) a drafted sequence is the plain one only up to
+//! near-ties.
 //!
 //! Nothing is allocated on a pass: the scratch is made with the pass, a
 //! sequence's caches at its admission.
@@ -761,12 +763,25 @@ fn product(
     dst: Span<'_>,
     dst_stride: usize,
 ) -> Res<()> {
+    product_to(gq, stream, w, input, ncols, dst, dst_stride, false)
+}
+
+/// [`product`], adding into `dst` with `add`.
+#[allow(clippy::too_many_arguments)]
+fn product_to(
+    gq: &GqKernels,
+    stream: &Arc<CudaStream>,
+    w: &Mat,
+    input: &Input<'_>,
+    ncols: usize,
+    dst: Span<'_>,
+    dst_stride: usize,
+    add: bool,
+) -> Res<()> {
     let m = w.matrix(stream);
     if w.is_float() {
         return gq
-            .matmul_float(
-                stream, &m, input.x, input.ldx, ncols, dst, dst_stride, false,
-            )
+            .matmul_float(stream, &m, input.x, input.ldx, ncols, dst, dst_stride, add)
             .map_err(err);
     }
     let mma = ncols >= MMA_MIN_COLUMNS && w.rows >= MMA_MIN_ROWS && gq.has_mma(&m);
@@ -777,7 +792,7 @@ fn product(
                 stride: input.ldx,
             };
             return gq
-                .matmul_mma(stream, &m, x, ncols, dst, dst_stride, false)
+                .matmul_mma(stream, &m, x, ncols, dst, dst_stride, add)
                 .map_err(err);
         }
         if input.copied.get() != Copied::Half {
@@ -792,7 +807,7 @@ fn product(
             ncols,
             dst,
             dst_stride,
-            false,
+            add,
         )
         .map_err(err)
     } else {
@@ -801,7 +816,7 @@ fn product(
                 .map_err(err)?;
             input.copied.set(Copied::Q8);
         }
-        gq.matmul_q8(stream, &m, input.copy, ncols, dst, dst_stride, false)
+        gq.matmul_q8(stream, &m, input.copy, ncols, dst, dst_stride, add)
             .map_err(err)
     }
 }

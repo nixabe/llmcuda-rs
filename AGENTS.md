@@ -131,7 +131,7 @@ it runs.
 | `llmcuda-grammar` | Tool-call grammar, vocabulary mask for constrained decoding | — |
 | `llmcuda-backend` | The device backend contract (device, stream, alloc, kernel launch, graph capture, library GEMM) and its conformance checks | — |
 | `llmcuda-cuda` | Driver API, streams, graphs, device probe; the CUDA implementation of the backend contract | `llmcuda-backend` |
-| `llmcuda-hip` | HIP runtime, comgr compilation, kernel dialect header; the HIP implementation of the backend contract, the `inkling2_loop` kernel sets on it, the ggml-format products (`gq`) `qwen4exp` and `muse-glimmer` run on, and `muse-glimmer`'s attention and row kernels (`gq::GqMuse`) | `llmcuda-backend` |
+| `llmcuda-hip` | HIP runtime, comgr compilation, kernel dialect header; the HIP implementation of the backend contract, the `inkling2_loop` kernel sets on it, the ggml-format products (`gq`) `qwen4exp` and `muse-glimmer` run on, and `muse-glimmer`'s attention and row kernels (`gq::GqMuse`) and vision tower kernels (`gq::GqMuseVision`) | `llmcuda-backend` |
 | `llmcuda-engine` | Worker, cache-aware router, orchestration | all of the above |
 | `llmcuda-engine-hip` | No source: `llmcuda-engine`'s, built against `llmcuda-hip` | as the engine, `llmcuda-hip` for `llmcuda-cuda` |
 | `llmcuda-server` | HTTP surface, admission queue; its command line (`cli`, feature `cli`) for programs that launch it | `llmcuda-engine` |
@@ -165,7 +165,7 @@ by default, and `hip`. They are independent — either, both or neither.
   `qwen4/cuda`; the two share `qwen4`'s serving runtime. `muse-glimmer`
   runs there the same way, through `llmcuda-engine/src/muse/hip` (feature
   `muse-hip`, on in `llmcuda-engine-hip`) beside the CUDA forward in
-  `muse/cuda`, with its DFlash2 drafter. No other Qwen
+  `muse/cuda`, with its DFlash2 drafter and its vision tower. No other Qwen
   architecture runs there. Status and what was verified are in
   [docs/TOOLCHAIN.md](docs/TOOLCHAIN.md#hip-the-amd-backend). A change that
   helps HIP at CUDA's expense is a regression.

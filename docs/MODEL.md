@@ -1488,9 +1488,16 @@ no off. The template writes the BOS itself.
   stay binary16. The DFlash2 drafter runs on the same products
   (`muse/hip/dflash2.rs`); a drafted sequence is the plain one only up to
   near-ties there, a verify pass's rows not being a decode step's bits.
+  Images (`--mmproj`, projector type `muse-glimmer-1.5`) run on HIP only:
+  the tower is `muse/hip/vision.rs` on `gq::GqMuseVision`, its reference
+  `llmcuda_kernels::muse_vision` (llama.cpp b13574's mtmd path). An image
+  is resized to a grid of 28-pixel cells under `--image-max-tokens`
+  (Pillow's Lanczos), and its rows sit between `<|image_start|>` and
+  `<|image_end|>`, a position each, normed like a token's embedding and
+  attended causally, as llama.cpp does.
 - **Not implemented**, and refused at startup or admission rather than
   approximated: speculative decoding by anything but the DFlash2 drafter,
-  images (`--mmproj`), a quantized KV cache on CUDA,
+  images on CUDA (`--mmproj`), a quantized KV cache on CUDA,
   the shared prefix tree's snapshots, decision requests, and on CUDA every
   matrix format but Q4_K and IQ4_XS.
 

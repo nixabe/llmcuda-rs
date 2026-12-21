@@ -1198,6 +1198,7 @@ RX 9070 driving the desktop as well. What was verified and served is in
 | Decode at 32,768, q8_0 caches | 33.6 ms | 27.1 ms (36.96 tok/s), two repetitions | **0.81×** |
 | A piece of 512 / a step at 131,072, q8_0 caches | 1.64–1.76 s / 35.2–35.7 ms | not run | |
 | The server at 262,144 (`-s 1`, q8_0 caches, chunk 512), a 248,578-token prompt | first token 849.6 s (293 tok/s), then 29.7–30.2 tok/s; one request | not run | |
+| Decode with the DFlash2 drafter, 2 drafts a step, `-c 131072`, `spec_decode.py`'s five prompts, one run | 41.3–59.8 tok/s (plain 32.8–33.0: 1.26–1.81×) | not run | |
 
 Which 3-bit file: UD-IQ3_M against a requantization of the repository's
 Q8_0 for this card, with `imatrix_unsloth.gguf_file` and llama.cpp

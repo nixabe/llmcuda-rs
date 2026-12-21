@@ -1485,10 +1485,12 @@ no off. The template writes the BOS itself.
   the file's mapping. The full layers' caches may be q8_0, both halves
   together (`--cache-type-k q8_0 --cache-type-v q8_0`), 7,072 bytes a
   position for the thirteen layers against binary16's 13,312; the rings
-  stay binary16. No drafter.
+  stay binary16. The DFlash2 drafter runs on the same products
+  (`muse/hip/dflash2.rs`); a drafted sequence is the plain one only up to
+  near-ties there, a verify pass's rows not being a decode step's bits.
 - **Not implemented**, and refused at startup or admission rather than
-  approximated: speculative decoding by anything but the DFlash2 drafter
-  (and on HIP by any), images (`--mmproj`), a quantized KV cache on CUDA,
+  approximated: speculative decoding by anything but the DFlash2 drafter,
+  images (`--mmproj`), a quantized KV cache on CUDA,
   the shared prefix tree's snapshots, decision requests, and on CUDA every
   matrix format but Q4_K and IQ4_XS.
 

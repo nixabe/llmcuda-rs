@@ -462,6 +462,7 @@ positions fit; the rings stay binary16.
 | q8_0 caches | Twelve greedy tokens the same as with binary16 caches; the first step's logits at cosine 0.99996 |
 | Serving | `llmcuda-hip -m <file> -c 262144 -s 1 --cache-type-k q8_0 --cache-type-v q8_0 --prefill-chunk 512` plans 14.30 GiB of 15.92 (the pass 0.20 GiB, as `MusePass::scratch_bytes` counts it and the device's count agrees: 204 MiB), and held 14,381 MiB by the OS counter during a long prefill, 13 MiB of shared memory beside it: nothing paged. A prompt of 248,578 tokens (`tools/serving/long_needles.py --tokens 250000 --needles 3`, Firefox and the desktop running) gave its first token after 849.6 s (293 tok/s over the whole prompt), recalled all three passphrases, at 2%, 50% and 98% of its depth, and decoded at 29.7–30.2 tok/s there; each later question resumed from the cached prefix and answered in 0.67 s, and the last, the three in order and a story of 300 tokens, at 27.4 tok/s. One request each, not a soak |
 | Speed | `bench_muse 512 32 1`, `LLMCUDA_BENCH_CHUNK=512`, wall clock: prefill 1.29–1.39 s a piece of 512 (369–396 tok/s), decode 32.0–33.2 ms a step after it; with 32,768 positions claimed in q8_0 caches, a piece 1.43 s and a step 33.6 ms; with 131,072, 1.64–1.76 s and 35.2–35.7 ms (two runs). Prefill is the `gq` wave-matrix products', bound by decoding the low-bit weights (["What bounds a kernel here"](#what-bounds-a-kernel-here)) |
+| DFlash2 drafter | `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` through `muse/hip/dflash2.rs`. `muse_dflash2` (llmcuda-engine-hip), 64 greedy tokens of a list of capitals: 64 of 64 tokens the plain run's in 13 steps against 64; three requests with `--spec-dflash-batched`, each 64 of 64, 19 steps against 64. Served at `-c 131072 -s 1`, q8_0 caches (15.08 GiB planned of 15.92), `tools/serving/spec_decode.py --max-tokens 256`, one run each: plain 32.8–33.0 tok/s; at `--spec-draft-n-max 2` 52.5 / 54.3 / 59.8 / 50.3 / 41.3 (code / arithmetic / summary / list / prose, 1.26–1.81×), keeping 152 of 205 / 156 of 197 / 166 of 178 / 149 of 211 / 126 of 256 drafts; at 3, 1.15–1.96×; at 7, 0.64–1.77×, a verify pass of eight rows costing several steps on the vector dots. Four of the five texts part from the plain ones at a near-tie ("allow digits." / "allow digits only."): a verify pass's rows are not a decode step's bits here |
 
 The file is Unsloth's: a requantization for this card from the Q8_0
 diverged from Q8_0 more than it does (mean KL 0.0592 against 0.0381) and
@@ -470,7 +471,7 @@ llama.cpp b13574's ROCm build for Windows sees no device on this host
 (`--list-devices`: none); its Vulkan build sees the card and made the KL
 measurements.
 
-Not done: more than one slot at depth, and the drafter (refused).
+Not done: more than one slot at depth, and the drafter at depth.
 
 ### What bounds a kernel here
 

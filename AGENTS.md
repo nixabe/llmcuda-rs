@@ -165,7 +165,7 @@ by default, and `hip`. They are independent — either, both or neither.
   `qwen4/cuda`; the two share `qwen4`'s serving runtime. `muse-glimmer`
   runs there the same way, through `llmcuda-engine/src/muse/hip` (feature
   `muse-hip`, on in `llmcuda-engine-hip`) beside the CUDA forward in
-  `muse/cuda`, without its drafter. No other Qwen
+  `muse/cuda`, with its DFlash2 drafter. No other Qwen
   architecture runs there. Status and what was verified are in
   [docs/TOOLCHAIN.md](docs/TOOLCHAIN.md#hip-the-amd-backend). A change that
   helps HIP at CUDA's expense is a regression.

@@ -260,7 +260,7 @@ impl Field {
         let id = self.id.as_str();
         Some(match id {
             "spec_type" => return None,
-            "spec_dflash" | "ctx_size_draft" => &["spec-dflash"],
+            "spec_dflash" | "spec_dflash_batched" | "ctx_size_draft" => &["spec-dflash"],
             "spec_draft_n_max" | "spec_draft_p_min" => &["draft-mtp", "spec-dflash"],
             "spec_draft_n_min" | "spec_draft_p_split" => DRAFTING,
             _ if id.starts_with("spec_ngram_simple_") => &["ngram-simple"],

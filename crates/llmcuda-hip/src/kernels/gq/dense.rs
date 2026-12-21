@@ -6,8 +6,8 @@ use std::sync::Arc;
 use llmcuda_backend::{Backend, KernelLaunch, PushArg};
 
 use super::{
-    FLOAT_ROWS_PER_BLOCK, GqError, GqKernels, MMA_ROWS, MMA_TOKENS, Matrix, Q8_1_BLOCK, Q8_1_BYTES,
-    Span, block_lanes, dense_waves, grid, strided,
+    FLOAT_ROWS_PER_BLOCK, GqError, GqKernels, MMA_ROWS, MMA_THREADS, MMA_TOKENS, Matrix,
+    Q8_1_BLOCK, Q8_1_BYTES, Span, block_lanes, dense_waves, grid, strided,
 };
 use crate::dev::{Cuda, CudaStream};
 
@@ -343,15 +343,15 @@ impl GqKernels {
             .arg(&k)
             .arg(&add)
             .arg(&f32x);
-        // SAFETY: eleven arguments in the kernel's order; four waves a block,
-        // over the rows below `n` and the columns below `m`: the extents
-        // checked above.
+        // SAFETY: eleven arguments in the kernel's order; a wave a sixteen
+        // rows of a block's, over the rows below `n` and the columns below
+        // `m`: the extents checked above.
         unsafe {
             l.launch(grid(
                 w.rows.div_ceil(MMA_ROWS),
                 ncols.div_ceil(MMA_TOKENS),
                 1,
-                128,
+                MMA_THREADS,
                 0,
             ))
         }?;

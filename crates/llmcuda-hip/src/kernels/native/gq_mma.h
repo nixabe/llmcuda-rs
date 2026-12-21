@@ -21,8 +21,8 @@
 // IQ1 pair has one.
 //
 // Two shapes:
-//   gq_mma_dense_T     dst[m][n] (+)= sum_k x[m][k] w[n][k], a block 64
-//                      tokens by 128 rows, four waves of 64 by 32;
+//   gq_mma_dense_T     dst[m][n] (+)= sum_k x[m][k] w[n][k], a block 128
+//                      tokens by 128 rows, four waves of 128 by 32;
 //   gq_mma_{gate_up,down}_T
 //                      the routed experts over the sort's chunks at width
 //                      64: a block one chunk by 64 rows of two stacks or
@@ -31,7 +31,8 @@
 //                      pair as gq.h's expert kernels store.
 
 #define GQ_MMA_ROWS 128   // weight rows a block
-#define GQ_MMA_TOKENS 64  // tokens a dense block
+#define GQ_MMA_TOKENS 128  // tokens a dense block, and each of its waves' (gq/mod.rs)
+#define GQ_MMA_NT 2        // sixteen-row weight operands a wave of the dense product
 #define GQ_MMA_CHUNK 64   // pairs a chunk of the grouped products, at most
 
 __device__ __forceinline__ float gq_h2f(half h) { return (float)h; }
@@ -276,7 +277,7 @@ __device__ __forceinline__ void gq_mma_dense(const uint8_t* __restrict__ w, long
                                              const void* __restrict__ x, long long ldx,
                                              float* __restrict__ dst, long long ldd, int M,
                                              int N, int K, int add, int f32x) {
-  constexpr int MT = 4, NT = 2;
+  constexpr int MT = GQ_MMA_TOKENS / 16, NT = GQ_MMA_NT;
   const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
   const int line = wm_line(lane), half_ = wm_half(lane);
   const int m0 = blockIdx.y * GQ_MMA_TOKENS;

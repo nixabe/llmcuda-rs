@@ -69,8 +69,21 @@ pub const fn q8_cache_row_bytes(kv_heads: usize, head_dim: usize) -> usize {
 }
 /// Weight rows a block of the wave-matrix products.
 pub const MMA_ROWS: usize = 128;
-/// Tokens a block of the dense wave-matrix product.
-const MMA_TOKENS: usize = 64;
+/// Tokens a block of the dense wave-matrix product, and every wave's:
+/// `GQ_MMA_TOKENS` in `native/gq_mma.h`. A wave decodes its weight rows
+/// once a step of sixteen `k` for all of them, and decoding is most of what
+/// the low-bit formats cost, so a wider wave decodes less a product: at 128
+/// a muse-glimmer prefill piece of 512 (UD-IQ3_M) took 1.31 s where it took
+/// 2.21 at 64, and 2.72 at 256, whose accumulators do not fit a wave's
+/// registers beside its operands. Each output's sum runs over `k` in the
+/// same order at any width, so the products' bits do not change with it.
+const MMA_TOKENS: usize = 128;
+/// Sixteen-row weight operands a wave of the dense product holds:
+/// `GQ_MMA_NT`.
+const MMA_NT: usize = 2;
+/// Threads a block of the dense wave-matrix product: a wave a `16 *
+/// MMA_NT` rows of a block's [`MMA_ROWS`].
+const MMA_THREADS: usize = MMA_ROWS / (16 * MMA_NT) * 32;
 
 /// Columns an instance of the dense product handles at once: one for
 /// decode, and for a pass on the vector dots the narrowest that holds its

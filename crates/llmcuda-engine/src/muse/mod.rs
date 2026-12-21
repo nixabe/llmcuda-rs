@@ -1,10 +1,23 @@
 //! `muse-glimmer` (Muse Glimmer 1.5): one model, a forward a backend.
 //!
-//! The forward is `cuda/` (feature `qwen`): [`MuseModel`], [`MusePass`],
-//! [`MuseState`], [`MuseCheckpoint`]. It reads its matrices in Q4_K or
-//! IQ4_XS, stacks a layer's input projections at load, and contracts them
-//! on its own tensor-core and `dp4a` kernels (`llmcuda_cuda::kernels::muse`),
-//! tuned for Turing. It carries the DFlash2 drafter.
+//! The two forwards have one API — [`MuseModel`], [`MusePass`],
+//! [`MuseState`], [`MuseCheckpoint`] — and differ in what their layers
+//! launch:
+//!
+//! - `cuda/` (feature `qwen`) reads its matrices in Q4_K or IQ4_XS, stacks
+//!   a layer's input projections at load, and contracts them on its own
+//!   tensor-core and `dp4a` kernels (`llmcuda_cuda::kernels::muse`), tuned
+//!   for Turing. It carries the DFlash2 drafter.
+//! - `hip/` (feature `muse-hip`, on in `llmcuda-engine-hip`) reads every
+//!   matrix in the file's own block layout through `llmcuda_hip`'s `gq`
+//!   products, one product a projection in its own format, sized for one
+//!   16 GiB card: the quants that fit one mix IQ2_S, IQ3_XXS, IQ3_S and the
+//!   K formats within a layer. Its attention and row kernels are
+//!   `gq::GqMuse`. It has no drafter: [`dflash2`]'s drafter is refused at
+//!   load there.
+//!
+//! Neither runs the other's kernels. Exactly one is built; the `cuda` one
+//! if both features are on.
 //!
 //! What does not depend on the forward is here, written against that API:
 //! the serving runtime (`serve.rs`) and the error type. The CPU reference
@@ -17,6 +30,11 @@ pub mod serve;
 mod cuda;
 #[cfg(feature = "qwen")]
 pub use cuda::*;
+
+#[cfg(all(feature = "muse-hip", not(feature = "qwen")))]
+mod hip;
+#[cfg(all(feature = "muse-hip", not(feature = "qwen")))]
+pub use hip::*;
 
 /// Something the `muse-glimmer` forward could not do.
 #[derive(Debug)]

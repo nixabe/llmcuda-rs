@@ -14,7 +14,15 @@
 //! the warm-up's is the one to compare. `LLMCUDA_BENCH_VERIFY=<m>[,...]`
 //! then times, at `N` = 1, verify passes of `m` rows of the one sequence
 //! after its prefill, each taken back before the next: a drafted step's
-//! trunk at that depth.
+//! trunk at that depth. `LLMCUDA_BENCH_CHUNK` caps the prefill pieces
+//! (the pass's width) below 2048, as the server's `--prefill-chunk`;
+//! `LLMCUDA_CACHE_TYPE_K` and `LLMCUDA_CACHE_TYPE_V` set the cache format
+//! as its `--cache-type-k` and `--cache-type-v` do (q8_0 on the HIP forward
+//! only).
+//!
+//! The same source is `llmcuda-engine-hip`'s `bench_muse`, on the HIP
+//! forward.
+use std::sync::Arc;
 use std::time::Instant;
 
 use llmcuda_backend::Backend;
@@ -40,12 +48,18 @@ fn run(args: &[String]) -> Result<()> {
         .map(|s| s.parse())
         .transpose()?
         .unwrap_or(3);
+    let chunk: usize = std::env::var("LLMCUDA_BENCH_CHUNK")
+        .ok()
+        .map(|s| s.parse())
+        .transpose()?
+        .unwrap_or(SERVING_PASS_ROWS);
     let path = std::env::var("LLMCUDA_MODEL")?;
-    let file = llmcuda_gguf::GgufFile::open(&path)?;
+    let file = Arc::new(llmcuda_gguf::GgufFile::open(&path)?);
     let ctx = Cuda::open(0)?;
     let stream = Cuda::default_stream(&ctx);
     let started = Instant::now();
-    let model = MuseModel::load(&ctx, &stream, &file)?;
+    let mut model = MuseModel::load(&ctx, &stream, &file)?;
+    model.set_kv_cache(llmcuda_model::config::KvCacheTypes::from_env()?)?;
     info!(
         "loaded {:.2} GiB in {:.1} s",
         model.weight_bytes() as f64 / (1u64 << 30) as f64,
@@ -53,7 +67,7 @@ fn run(args: &[String]) -> Result<()> {
     );
     let vocab = model.vocab();
     let token = |i: usize| (((i as u64 * 2_654_435_761) >> 7) % (vocab as u64 - 1000)) as u32;
-    let width = pp.clamp(1, SERVING_PASS_ROWS);
+    let width = pp.clamp(1, chunk.clamp(1, SERVING_PASS_ROWS));
     let max_seq = depth + pp + tg + 1;
     let mut pass = MusePass::new(&stream, &model, width, max_seq)?;
 

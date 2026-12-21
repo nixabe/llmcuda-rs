@@ -38,6 +38,7 @@
 pub mod dflash2;
 mod library;
 pub mod serve;
+pub mod vision;
 
 use std::sync::Arc;
 

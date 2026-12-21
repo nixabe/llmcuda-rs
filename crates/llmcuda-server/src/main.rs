@@ -751,8 +751,8 @@ fn main() -> std::process::ExitCode {
             Some("its chat format is its own template; --no-jinja is unsupported")
         } else if !matches!(args.spec_type, SpecType::None | SpecType::SpecDflash) {
             Some("it drafts only with a DFlash2 drafter; use --spec-type spec-dflash or none")
-        } else if args.mmproj.is_some() {
-            Some("it is served as a text model; --mmproj is unsupported")
+        } else if args.mmproj.is_some() && cfg!(feature = "qwen") {
+            Some("its CUDA forward is served as a text model; its vision tower is the HIP build's")
         } else {
             None
         };
@@ -948,6 +948,9 @@ fn main() -> std::process::ExitCode {
                 llmcuda_model::InklingVisionConfig::from_gguf(&file, &model)
                     .map(http::VisionTower::Inkling)
                     .map_err(|e| e.to_string())
+            } else if model.muse.is_some() {
+                llmcuda_kernels::muse_vision::MuseVisionConfig::from_gguf(&file)
+                    .map(http::VisionTower::Muse)
             } else {
                 llmcuda_model::VisionConfig::from_gguf(&file, &model)
                     .map(http::VisionTower::Qwen)
@@ -1256,6 +1259,25 @@ fn main() -> std::process::ExitCode {
             "\npass             {:.2} GiB of scratch, prefill pieces of {width} rows",
             size::gib(scratch)
         );
+        // Its vision tower: the projector's matrices as the file holds them
+        // (the position table stays on the host), and the scratch of an
+        // image of `--image-max-tokens` rows.
+        if let (Some(path), Some(http::VisionTower::Muse(tower))) =
+            (&args.mmproj, vision_config.as_ref())
+        {
+            let weights = std::fs::metadata(path).map_or(0, |m| m.len());
+            let patches = args.image_max_tokens as usize * 4;
+            let scratch = llmcuda_engine::muse::vision::scratch_bytes(tower, patches);
+            vram.weights_bytes += weights;
+            vram.compute_buffer_bytes += scratch;
+            info!(
+                "vision           {:.2} GiB tower, {:.2} GiB of scratch for images of up to {} \
+                 rows ({patches} patches)",
+                size::gib(weights),
+                size::gib(scratch),
+                args.image_max_tokens
+            );
+        }
     }
     // The HIP build (without `qwen`) holds a `device` table in host memory:
     // its card has no room for it.

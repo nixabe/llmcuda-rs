@@ -531,6 +531,10 @@ pub async fn serve(
                     &[vision::INKLING_IMAGE_BLOCK][..],
                     vision::INKLING_IMAGE_PAD,
                 ),
+                vision::VisionTower::Muse(_) => (
+                    &[vision::MUSE_IMAGE_START, vision::MUSE_IMAGE_END][..],
+                    vision::MUSE_IMAGE_PAD,
+                ),
             };
             for spelling in around {
                 if tokenizer.token_to_id(spelling).is_none() {
@@ -542,10 +546,17 @@ pub async fn serve(
             let image_pad = tokenizer.token_to_id(pad).ok_or_else(|| {
                 format!("--mmproj was given, but the tokenizer has no `{pad}` token")
             })?;
+            let wrap = match &serving.config {
+                vision::VisionTower::Muse(_) => tokenizer
+                    .token_to_id(vision::MUSE_IMAGE_START)
+                    .zip(tokenizer.token_to_id(vision::MUSE_IMAGE_END)),
+                _ => None,
+            };
             Ok(Arc::new(vision::VisionServing {
                 config: serving.config,
                 max_tokens: serving.max_tokens,
                 image_pad,
+                wrap,
             }))
         })
         .transpose()?;

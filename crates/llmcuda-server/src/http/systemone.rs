@@ -596,6 +596,7 @@ mod tests {
             ),
             max_tokens: 1024,
             image_pad: id(IMAGE_PAD) as u32,
+            wrap: None,
         };
         // The processor's 64-token floor grows both: 96x96 -> 256x256, 8x8
         // merged tokens; 128x64 -> 384x192, 12x6.

@@ -520,8 +520,25 @@ fn qwen_model_config(
             weights_bytes,
         ));
     }
+    // `muse-glimmer` on the HIP engine, which uploads every tensor as the
+    // file stores it but the token embedding, read from the file mapping.
+    if config.muse.is_some() {
+        let weights_bytes = file
+            .tensors()
+            .iter()
+            .filter(|t| t.name != "token_embd.weight")
+            .map(|t| t.n_bytes)
+            .sum();
+        return Ok((
+            config,
+            file.get_str("general.name").map(str::to_owned),
+            false,
+            weights_bytes,
+        ));
+    }
     Err(format!(
-        "{}: this build of the server serves inkling2_loop and qwen4exp only, and the model is `{}`",
+        "{}: this build of the server serves inkling2_loop, qwen4exp and muse-glimmer only, and \
+         the model is `{}`",
         path.display(),
         config.architecture
     ))
@@ -734,6 +751,8 @@ fn main() -> std::process::ExitCode {
             Some("its chat format is its own template; --no-jinja is unsupported")
         } else if !matches!(args.spec_type, SpecType::None | SpecType::SpecDflash) {
             Some("it drafts only with a DFlash2 drafter; use --spec-type spec-dflash or none")
+        } else if cfg!(not(feature = "qwen")) && matches!(args.spec_type, SpecType::SpecDflash) {
+            Some("its HIP forward has no drafter; use --spec-type none")
         } else if args.mmproj.is_some() {
             Some("it is served as a text model; --mmproj is unsupported")
         } else {
@@ -986,18 +1005,20 @@ fn main() -> std::process::ExitCode {
         );
         return std::process::ExitCode::FAILURE;
     }
-    // qwen4exp's q8_0 cache is the HIP forward's; the CUDA one reads f16.
-    let qwen4_q8 = model.qwen4.is_some() && !cfg!(feature = "qwen");
-    if model.kv_cache.is_quantized() && !is_k2 && model.inkling.is_none() && !qwen4_q8 {
+    // qwen4exp's and muse-glimmer's q8_0 caches are the HIP forwards'; the
+    // CUDA ones read f16.
+    let hip_q8 = (model.qwen4.is_some() || is_muse) && !cfg!(feature = "qwen");
+    if model.kv_cache.is_quantized() && !is_k2 && model.inkling.is_none() && !hip_q8 {
         error!(
             "cache            FAIL — --cache-type-k {} --cache-type-v {}: a q8_0 KV cache is \
-             implemented for k2-horizon, inkling2_loop and (in the HIP build) qwen4exp only; \
-             {} reads its cache as f16 here",
+             implemented for k2-horizon, inkling2_loop and (in the HIP build) qwen4exp and \
+             muse-glimmer only; {} reads its cache as f16 here",
             args.cache_type_k, args.cache_type_v, model.architecture
         );
         return std::process::ExitCode::FAILURE;
     }
-    if (model.inkling.is_some() || model.qwen4.is_some()) && args.cache_type_k != args.cache_type_v
+    if (model.inkling.is_some() || model.qwen4.is_some() || is_muse)
+        && args.cache_type_k != args.cache_type_v
     {
         error!(
             "cache            FAIL — --cache-type-k {} --cache-type-v {}: {} takes the two \
@@ -1215,6 +1236,25 @@ fn main() -> std::process::ExitCode {
                 return std::process::ExitCode::FAILURE;
             }
         }
+    }
+    // muse-glimmer on the HIP engine: its pass's scratch as the forward
+    // allocates it, for the pieces it is built for, in place of the generic
+    // allowance (which is the Qwen-family engine's, and unmeasured).
+    #[cfg(not(feature = "qwen"))]
+    if is_muse {
+        let width = args
+            .prefill_chunk
+            .min(llmcuda_model::MuseConfig::SERVING_PASS_ROWS as usize);
+        let scratch = llmcuda_engine::muse::MusePass::scratch_bytes(
+            &model,
+            width,
+            llmcuda_engine::muse::MAX_BATCHED_DECODES,
+        );
+        vram.compute_buffer_bytes = scratch;
+        info!(
+            "\npass             {:.2} GiB of scratch, prefill pieces of {width} rows",
+            size::gib(scratch)
+        );
     }
     // The HIP build (without `qwen`) holds a `device` table in host memory:
     // its card has no room for it.

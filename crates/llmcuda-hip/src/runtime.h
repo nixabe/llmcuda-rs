@@ -172,6 +172,7 @@ __device__ __attribute__((const)) float __ocml_log_f32(float);
 __device__ __attribute__((const)) float __ocml_log2_f32(float);
 __device__ __attribute__((const)) float __ocml_log1p_f32(float);
 __device__ __attribute__((const)) float __ocml_tanh_f32(float);
+__device__ __attribute__((const)) float __ocml_erf_f32(float);
 __device__ __attribute__((const)) float __ocml_pow_f32(float, float);
 __device__ __attribute__((const)) float __ocml_sin_f32(float);
 __device__ __attribute__((const)) float __ocml_cos_f32(float);
@@ -187,6 +188,7 @@ __device__ __forceinline__ float logf(float x) { return __ocml_log_f32(x); }
 __device__ __forceinline__ float log2f(float x) { return __ocml_log2_f32(x); }
 __device__ __forceinline__ float log1pf(float x) { return __ocml_log1p_f32(x); }
 __device__ __forceinline__ float tanhf(float x) { return __ocml_tanh_f32(x); }
+__device__ __forceinline__ float erff(float x) { return __ocml_erf_f32(x); }
 __device__ __forceinline__ float powf(float x, float y) { return __ocml_pow_f32(x, y); }
 __device__ __forceinline__ float sinf(float x) { return __ocml_sin_f32(x); }
 __device__ __forceinline__ float cosf(float x) { return __ocml_cos_f32(x); }

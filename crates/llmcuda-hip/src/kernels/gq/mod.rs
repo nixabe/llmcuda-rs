@@ -42,6 +42,7 @@ mod index;
 mod mixer;
 mod moe;
 mod muse;
+mod muse_vision;
 
 pub use attention::SparseRows;
 pub use dense::Activations;
@@ -52,6 +53,7 @@ pub use muse::{
     GqMuse, MUSE_HEAD, MUSE_MAX_GROUP, MUSE_PART_FLOATS, MUSE_Q8_HEAD_BYTES, MuseAttn, MuseRows,
     Spans, muse_cache_row_bytes, muse_source,
 };
+pub use muse_vision::{Bias, GqMuseVision, VISION_HEAD, muse_vision_source};
 
 /// Values a q8_1 activation block quantizes.
 pub const Q8_1_BLOCK: usize = 32;

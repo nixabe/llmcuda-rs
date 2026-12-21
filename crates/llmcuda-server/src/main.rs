@@ -751,8 +751,6 @@ fn main() -> std::process::ExitCode {
             Some("its chat format is its own template; --no-jinja is unsupported")
         } else if !matches!(args.spec_type, SpecType::None | SpecType::SpecDflash) {
             Some("it drafts only with a DFlash2 drafter; use --spec-type spec-dflash or none")
-        } else if cfg!(not(feature = "qwen")) && matches!(args.spec_type, SpecType::SpecDflash) {
-            Some("its HIP forward has no drafter; use --spec-type none")
         } else if args.mmproj.is_some() {
             Some("it is served as a text model; --mmproj is unsupported")
         } else {
@@ -1245,11 +1243,14 @@ fn main() -> std::process::ExitCode {
         let width = args
             .prefill_chunk
             .min(llmcuda_model::MuseConfig::SERVING_PASS_ROWS as usize);
-        let scratch = llmcuda_engine::muse::MusePass::scratch_bytes(
-            &model,
-            width,
-            llmcuda_engine::muse::MAX_BATCHED_DECODES,
-        );
+        // Batched drafting verifies every sequence's block in one pass of
+        // sixteen rows.
+        let rows = if args.spec_dflash_batched && matches!(args.spec_type, SpecType::SpecDflash) {
+            llmcuda_engine::muse::MAX_VERIFY_ROWS
+        } else {
+            llmcuda_engine::muse::MAX_BATCHED_DECODES
+        };
+        let scratch = llmcuda_engine::muse::MusePass::scratch_bytes(&model, width, rows);
         vram.compute_buffer_bytes = scratch;
         info!(
             "\npass             {:.2} GiB of scratch, prefill pieces of {width} rows",
@@ -1454,13 +1455,18 @@ fn main() -> std::process::ExitCode {
             .prefill_chunk
             .min(llmcuda_model::MuseConfig::SERVING_PASS_ROWS as usize);
         let context = u64::from(args.slots_per_worker.max(1)) * shape.context_bytes(rows);
+        // A row: the CUDA drafter's binary16 copy, features and normed
+        // copy; the HIP drafter's features, normed rows and binary16 copy.
+        // Then the keys three ways and the values, fp32.
+        let per_row = if cfg!(feature = "qwen") { 8 } else { 10 };
         let tapped =
-            rows as u64 * (8 * u64::from(shape.hidden_size) + 16 * u64::from(shape.kv_dim()));
-        // Batched, the trunk's pass holds sixteen rows, not eight: eight
+            rows as u64 * (per_row * u64::from(shape.hidden_size) + 16 * u64::from(shape.kv_dim()));
+        // Batched, the CUDA trunk's pass holds sixteen rows, not eight: eight
         // more rows of logits and of decode attention's split workspace, at
         // its most (1,024 splits, four to a part, of sixteen heads' outputs
-        // and two scalars each, both key-value heads).
-        let batched = if args.spec_dflash_batched {
+        // and two scalars each, both key-value heads). The HIP pass's is in
+        // its scratch, counted at sixteen rows.
+        let batched = if args.spec_dflash_batched && cfg!(feature = "qwen") {
             let workspace = 2 * 256 * 16 * (128 + 2) * 4;
             8 * (u64::from(model.vocab_size) * 4 + workspace)
         } else {

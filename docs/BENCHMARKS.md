@@ -1183,19 +1183,21 @@ Deep cells claim their depth (`LLMCUDA_BENCH_FAKE_DEPTH`).
 
 ### On HIP: one Radeon RX 9070, `UD-IQ3_M`
 
-No ratio: llama.cpp's speed has not been measured on this card with this
-file. The HIP forward (`muse/hip`), `bench_muse 512 32 1` with
-`LLMCUDA_BENCH_CHUNK=512`, wall clock, RX 9070 driving the desktop as well;
-what was verified and served is in
+**Behind llama.cpp on both cells.** The HIP forward (`muse/hip`),
+`bench_muse 512 32 1` with `LLMCUDA_BENCH_CHUNK=512`, wall clock, against
+llama.cpp b13574's Vulkan build (its ROCm build lists no device on this
+Windows host), `llama-bench -ngl 99 -fa 1 -ub 512`, three repetitions;
+RX 9070 driving the desktop as well. What was verified and served is in
 [TOOLCHAIN.md](TOOLCHAIN.md#muse-glimmer-on-this-card).
 
-| Cell | |
-| --- | --- |
-| Prefill, a piece of 512 | 1.22–1.39 s (369–421 tok/s) over runs |
-| Decode a step after 512 | 30.7–33.2 ms over runs |
-| A piece of 512 / a step, 32,768 positions claimed, q8_0 caches | 1.43 s / 33.6 ms |
-| A piece of 512 / a step, 131,072 positions claimed, q8_0 caches | 1.64–1.76 s / 35.2–35.7 ms, two runs |
-| The server at 262,144 (`-s 1`, q8_0 caches, chunk 512), a 248,578-token prompt | first token 849.6 s (293 tok/s), then 29.7–30.2 tok/s; one request |
+| Cell | llmcuda-rs | llama.cpp | ratio |
+| --- | ---: | ---: | ---: |
+| Prefill, 512 | 369–421 tok/s | 1,170 tok/s (`pp512`; `pp2048 -ub 2048` 1,163) | **0.36×** |
+| Decode at 512 | 30.7–33.2 ms a step | 25.1 ms (`tg128`, 39.9 tok/s) | **0.82×** |
+| Prefill 512 at 32,768, q8_0 caches | 358 tok/s (1.43 s) | 872 tok/s, two repetitions | **0.41×** |
+| Decode at 32,768, q8_0 caches | 33.6 ms | 27.1 ms (36.96 tok/s), two repetitions | **0.81×** |
+| A piece of 512 / a step at 131,072, q8_0 caches | 1.64–1.76 s / 35.2–35.7 ms | not run | |
+| The server at 262,144 (`-s 1`, q8_0 caches, chunk 512), a 248,578-token prompt | first token 849.6 s (293 tok/s), then 29.7–30.2 tok/s; one request | not run | |
 
 Which 3-bit file: UD-IQ3_M against a requantization of the repository's
 Q8_0 for this card, with `imatrix_unsloth.gguf_file` and llama.cpp

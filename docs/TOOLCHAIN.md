@@ -470,8 +470,7 @@ llama.cpp b13574's ROCm build for Windows sees no device on this host
 (`--list-devices`: none); its Vulkan build sees the card and made the KL
 measurements.
 
-Not done: llama.cpp's speed on this card and file, more than one slot at
-depth, and the drafter (refused).
+Not done: more than one slot at depth, and the drafter (refused).
 
 ### What bounds a kernel here
 

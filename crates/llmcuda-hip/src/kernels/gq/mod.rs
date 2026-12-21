@@ -41,12 +41,17 @@ mod gdn;
 mod index;
 mod mixer;
 mod moe;
+mod muse;
 
 pub use attention::SparseRows;
 pub use dense::Activations;
 pub use index::INDEX_LISTED_ROWS;
 pub use mixer::Injection;
 pub use moe::Chunks;
+pub use muse::{
+    GqMuse, MUSE_HEAD, MUSE_MAX_GROUP, MUSE_PART_FLOATS, MUSE_Q8_HEAD_BYTES, MuseAttn, MuseRows,
+    Spans, muse_cache_row_bytes, muse_source,
+};
 
 /// Values a q8_1 activation block quantizes.
 pub const Q8_1_BLOCK: usize = 32;

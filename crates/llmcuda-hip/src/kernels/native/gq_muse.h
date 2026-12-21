@@ -1,0 +1,537 @@
+// `muse-glimmer` (Muse Glimmer 1.5) on this backend: everything its layers
+// launch but the products, which are `gq`'s. CPU references:
+// `llmcuda_kernels::muse` and `llmcuda_kernels::norm`.
+//
+// The row kernels are the CUDA set's (`llmcuda-cuda/src/kernels/muse/
+// ops.cuh`) in this backend's spelling: a row of activations is one block
+// of GM_THREADS threads, and every block reduction is the same fixed tree
+// (lane butterflies, then the warps' sums added in warp order), so nothing
+// here depends on how many rows a launch carries.
+//
+// The attention is this backend's own, on the wave matrix multiply
+// (`wmma.h`), written from the scan of `inkling_attention.h` without its
+// relative bias and sink. A wave takes one key-value head of one row and
+// scores all sixteen query heads of its group against sixteen keys a step,
+// the group's heads being the sixteen queries of the product, so a key is
+// read once for the group. One kernel serves prefill and decode: a row is
+// a query at its own position against its own sequence's cache, which a
+// table of device addresses names ([`gm_segment`]), and its keys are cut
+// into spans by its own position alone (`gm_spans`), merged afterwards.
+//
+// Caches, `[slots][kv_heads][128]` a layer: binary16, or q8_0 — a
+// position's row is every head's 128 int8 codes, then every head's four
+// binary16 scales, one a run of 32 (`kv_heads * 136` bytes), llama.cpp's
+// `block_q8_0` arithmetic. Position `j` is cache row `j & mask`: a ring of
+// a power of two of rows, or with `mask` -1 a linear cache.
+
+#define GM_THREADS 1024
+#define GM_WARPS (GM_THREADS / 32)
+// Values of a row one thread keeps: rows up to 8,192 wide.
+#define GM_PER_THREAD 8
+#define GM_NEG_INF __int_as_float(0xff800000)
+#define GM_LOWEST (-1.0e30f)
+#define GM_HEAD 128
+// The bytes of one head's q8_0 row: 128 codes and four binary16 scales.
+#define GM_Q8_HEAD 136
+
+#define GM_ROW_KERNEL __attribute__((amdgpu_flat_work_group_size(1, GM_THREADS)))
+// The attention launches a wave a block; said, the compiler budgets the
+// scan's registers for one wave rather than for blocks of 1,024 threads.
+#define GM_ONE_WAVE __attribute__((amdgpu_flat_work_group_size(1, 32)))
+
+// Sum over the block, the same tree in every block. `scratch` holds
+// GM_WARPS floats; every thread gets the total.
+__device__ __forceinline__ float gm_block_sum(float v, float* scratch) {
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+  __syncthreads();
+  if (lane == 0) scratch[warp] = v;
+  __syncthreads();
+  float total = 0.0f;
+  for (int w = 0; w < GM_WARPS; ++w) total += scratch[w];
+  return total;
+}
+
+// `out = rms_norm(x, w, eps)` a row of `n`, `w` null for no weight (the
+// embedding norm). `out` may be `x`: a thread reads its values before the
+// reduction and writes them after.
+extern "C" __global__ GM_ROW_KERNEL void gm_norm(const float* x, const float* __restrict__ w,
+                                                 float* out, int n, float eps) {
+  __shared__ float scratch[GM_WARPS];
+  const long long base = (long long)blockIdx.x * n;
+  float v[GM_PER_THREAD];
+  float sq = 0.0f;
+  for (int i = 0; i < GM_PER_THREAD; ++i) {
+    const int e = threadIdx.x + i * GM_THREADS;
+    v[i] = e < n ? x[base + e] : 0.0f;
+    sq += v[i] * v[i];
+  }
+  const float total = gm_block_sum(sq, scratch);
+  const float scale = 1.0f / sqrtf(total / (float)n + eps);
+  for (int i = 0; i < GM_PER_THREAD; ++i) {
+    const int e = threadIdx.x + i * GM_THREADS;
+    if (e < n) out[base + e] = w ? (v[i] * scale) * w[e] : v[i] * scale;
+  }
+}
+
+// The residual add after a branch, whose norm sits on the branch:
+//   h += rms_norm(o, w_post, eps_post)
+// then, with `w_next`, the next pre-norm of the new stream into `out`:
+// rms_norm(h, w_next, eps_next).
+extern "C" __global__ GM_ROW_KERNEL void gm_post(float* __restrict__ h,
+                                                 const float* __restrict__ o,
+                                                 const float* __restrict__ w_post,
+                                                 const float* __restrict__ w_next,
+                                                 float* __restrict__ out, int n, float eps_post,
+                                                 float eps_next) {
+  __shared__ float scratch[GM_WARPS];
+  const long long base = (long long)blockIdx.x * n;
+  float v[GM_PER_THREAD];
+  float sq = 0.0f;
+  for (int i = 0; i < GM_PER_THREAD; ++i) {
+    const int e = threadIdx.x + i * GM_THREADS;
+    v[i] = e < n ? o[base + e] : 0.0f;
+    sq += v[i] * v[i];
+  }
+  const float total = gm_block_sum(sq, scratch);
+  const float scale = 1.0f / sqrtf(total / (float)n + eps_post);
+  float sq2 = 0.0f;
+  for (int i = 0; i < GM_PER_THREAD; ++i) {
+    const int e = threadIdx.x + i * GM_THREADS;
+    if (e < n) {
+      const float y = h[base + e] + (v[i] * scale) * w_post[e];
+      h[base + e] = y;
+      v[i] = y;
+      sq2 += y * y;
+    }
+  }
+  if (w_next == nullptr) return;
+  const float total2 = gm_block_sum(sq2, scratch);
+  const float scale2 = 1.0f / sqrtf(total2 / (float)n + eps_next);
+  for (int i = 0; i < GM_PER_THREAD; ++i) {
+    const int e = threadIdx.x + i * GM_THREADS;
+    if (e < n) out[base + e] = (v[i] * scale2) * w_next[e];
+  }
+}
+
+// Where a pass's rows go: `segments` runs of consecutive positions, each of
+// one sequence. Row `r` is in the last segment whose first row is <= r.
+// `seg[2 s]` is segment s's first row and `seg[2 s + 1]` its first
+// position; `table[(layer * max_segments + s) * 2 + {0, 1}]` are the device
+// addresses of that layer's key and value caches for the segment.
+__device__ __forceinline__ int gm_segment(const int* seg, int segments, int row) {
+  int s = 0;
+  for (int i = 1; i < segments; ++i)
+    if (seg[2 * i] <= row) s = i;
+  return s;
+}
+
+__device__ __forceinline__ int gm_position(const int* seg, int s, int row) {
+  return seg[2 * s + 1] + (row - seg[2 * s]);
+}
+
+// Rotary pairs of a 128-wide head, angles for one position, in double
+// precision and reduced to [-pi, pi] before the sine:
+// `llmcuda_kernels::muse::rope_angle`.
+__device__ __forceinline__ void gm_rope_table(float* cs, float* sn, int pos, float base) {
+  for (int i = threadIdx.x; i < 64; i += blockDim.x) {
+    const double freq = pow((double)base, -2.0 * (double)i / 128.0);
+    double theta = (double)pos * freq;
+    const double tau = 6.283185307179586476925286766559;
+    theta -= __builtin_rint(theta / tau) * tau;
+    cs[i] = (float)cos(theta);
+    sn[i] = (float)sin(theta);
+  }
+}
+
+// Four consecutive values of one head (`4 lane` to `4 lane + 3`) stored at
+// `row` of a cache: binary16, or q8_0, whose runs of 32 are eight lanes'.
+__device__ __forceinline__ void gm_cache_store(void* cache, long long row, int kv_heads, int head,
+                                               int lane, bool q8, float x0, float x1, float x2,
+                                               float x3) {
+  if (!q8) {
+    unsigned short* dst =
+        (unsigned short*)cache + (row * kv_heads + head) * GM_HEAD + 4 * lane;
+    dst[0] = __llmcuda_f2h(x0);
+    dst[1] = __llmcuda_f2h(x1);
+    dst[2] = __llmcuda_f2h(x2);
+    dst[3] = __llmcuda_f2h(x3);
+    return;
+  }
+  float amax = fmaxf(fmaxf(fabsf(x0), fabsf(x1)), fmaxf(fabsf(x2), fabsf(x3)));
+  for (int o = 1; o < 8; o <<= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+  const float d = amax / 127.0f;
+  const float id = d != 0.0f ? 1.0f / d : 0.0f;
+  unsigned char* base = (unsigned char*)cache + row * (long long)(kv_heads * GM_Q8_HEAD);
+  unsigned char* codes = base + head * GM_HEAD + 4 * lane;
+  codes[0] = (unsigned char)(signed char)(int)roundf(x0 * id);
+  codes[1] = (unsigned char)(signed char)(int)roundf(x1 * id);
+  codes[2] = (unsigned char)(signed char)(int)roundf(x2 * id);
+  codes[3] = (unsigned char)(signed char)(int)roundf(x3 * id);
+  if ((lane & 7) == 0) {
+    const unsigned short dh = __llmcuda_f2h(d);
+    __builtin_memcpy(base + kv_heads * GM_HEAD + (head * 4 + (lane >> 3)) * 2, &dh, 2);
+  }
+}
+
+// The query and key head norms, the rotation on a sliding layer, and the
+// cache append. `qkv` is a row of `stride` floats a row with the queries at
+// `q_off` (q_heads heads), keys at `k_off` and values at `v_off` (kv_heads
+// heads each). The queries go to `q16` `[rows][q_heads][128]`, binary16;
+// keys and values go to the row's segment's caches at row `position &
+// mask`, binary16 or with `q8` q8_0. A block a row.
+extern "C" __global__ GM_ROW_KERNEL void gm_qk(
+    const float* __restrict__ qkv, int stride, int q_off, int k_off, int v_off,
+    const float* __restrict__ q_norm, const float* __restrict__ k_norm,
+    unsigned short* __restrict__ q16, const unsigned long long* __restrict__ table, int layer,
+    int max_segments, const int* __restrict__ seg, int segments, int q_heads, int kv_heads,
+    int rope, float base, float eps, int mask, int q8) {
+  __shared__ float cs[64], sn[64];
+  const int row = blockIdx.x;
+  const int s = gm_segment(seg, segments, row);
+  const int pos = gm_position(seg, s, row);
+  if (rope) gm_rope_table(cs, sn, pos, base);
+  __syncthreads();
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  void* kc = (void*)table[((long long)layer * max_segments + s) * 2];
+  void* vc = (void*)table[((long long)layer * max_segments + s) * 2 + 1];
+  const long long slot = (long long)(pos & mask);
+  const float* src = qkv + (long long)row * stride;
+  const int heads = q_heads + 2 * kv_heads;
+  for (int h = warp; h < heads; h += GM_WARPS) {
+    if (h >= q_heads + kv_heads) {
+      // A value head: stored as computed.
+      const int vh = h - q_heads - kv_heads;
+      const float4 x = *(const float4*)(src + v_off + vh * GM_HEAD + 4 * lane);
+      gm_cache_store(vc, slot, kv_heads, vh, lane, q8 != 0, x.x, x.y, x.z, x.w);
+      continue;
+    }
+    const bool is_q = h < q_heads;
+    const float* in = is_q ? src + q_off + h * GM_HEAD : src + k_off + (h - q_heads) * GM_HEAD;
+    const float* w = is_q ? q_norm : k_norm;
+    float4 x = *(const float4*)(in + 4 * lane);
+    float sq = x.x * x.x + x.y * x.y + x.z * x.z + x.w * x.w;
+    for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+    const float scale = 1.0f / sqrtf(sq / 128.0f + eps);
+    const float4 wv = *(const float4*)(w + 4 * lane);
+    x.x = (x.x * scale) * wv.x;
+    x.y = (x.y * scale) * wv.y;
+    x.z = (x.z * scale) * wv.z;
+    x.w = (x.w * scale) * wv.w;
+    if (rope) {
+      // A lane holds dims 4l..4l+3: pairs 2l and 2l+1.
+      const int p0 = 2 * lane, p1 = 2 * lane + 1;
+      const float a0 = x.x * cs[p0] - x.y * sn[p0];
+      const float b0 = x.x * sn[p0] + x.y * cs[p0];
+      const float a1 = x.z * cs[p1] - x.w * sn[p1];
+      const float b1 = x.z * sn[p1] + x.w * cs[p1];
+      x.x = a0;
+      x.y = b0;
+      x.z = a1;
+      x.w = b1;
+    }
+    if (is_q) {
+      unsigned short* dst = q16 + ((long long)row * q_heads + h) * GM_HEAD + 4 * lane;
+      dst[0] = __llmcuda_f2h(x.x);
+      dst[1] = __llmcuda_f2h(x.y);
+      dst[2] = __llmcuda_f2h(x.z);
+      dst[3] = __llmcuda_f2h(x.w);
+    } else {
+      gm_cache_store(kc, slot, kv_heads, h - q_heads, lane, q8 != 0, x.x, x.y, x.z, x.w);
+    }
+  }
+}
+
+// ---- attention ---------------------------------------------------------------
+
+// The keys a row at position `p` reads, from `lo` (0, or the window's
+// first), and how they are cut: spans of `len` from `first0` (`lo` rounded
+// down to eight), `live` of them, as many as `min_keys` a span allows and
+// at most `max_spans`. A function of the row's own position and the
+// launch's two constants, so that a row's spans, and with them its bits,
+// do not depend on the rows beside it.
+__device__ __forceinline__ void gm_spans(int p, int window, int min_keys, int max_spans, int& lo,
+                                         int& first0, int& len, int& live) {
+  lo = (window > 0 && p + 1 > window) ? p + 1 - window : 0;
+  first0 = lo & ~7;
+  const int span = p + 1 - first0;
+  int n = (span + min_keys - 1) / min_keys;
+  n = min(max(n, 1), max_spans);
+  len = (span + n - 1) / n;
+  len = (len + 15) & ~15;
+  live = (span + len - 1) / len;
+}
+
+struct gm_cache {
+  const void* keys;
+  const void* values;
+  int kv_heads, kv, mask;
+};
+
+// Dims [64 half, 64 half + 64) of the key at position `j`, as the eight
+// operands of a score: one run of the row as stored.
+template <bool Q8>
+__device__ __forceinline__ void gm_keys64(const gm_cache& c, int j, int half, wm_v8h out[8]) {
+  const long long row = j & c.mask;
+  if (Q8) {
+    const unsigned char* base =
+        (const unsigned char*)c.keys + row * (long long)(c.kv_heads * GM_Q8_HEAD);
+    wm_v8i8 q[8];
+    __builtin_memcpy(q, base + c.kv * GM_HEAD + 64 * half, 64);
+    unsigned short d[2];
+    __builtin_memcpy(d, base + c.kv_heads * GM_HEAD + (c.kv * 4 + 2 * half) * 2, 4);
+    for (int s = 0; s < 8; ++s) out[s] = wm_scale_i8(q[s], d[s >> 2]);
+    return;
+  }
+  __builtin_memcpy(out,
+                   (const unsigned short*)c.keys + row * ((long long)c.kv_heads * GM_HEAD) +
+                       c.kv * GM_HEAD + 64 * half,
+                   128);
+}
+
+// Dims [8 line, 8 line + 8) of the value at position `j`, as binary16.
+template <bool Q8>
+__device__ __forceinline__ wm_v8h gm_values8(const gm_cache& c, int j, int line) {
+  const long long row = j & c.mask;
+  if (Q8) {
+    const unsigned char* base =
+        (const unsigned char*)c.values + row * (long long)(c.kv_heads * GM_Q8_HEAD);
+    wm_v8i8 q;
+    __builtin_memcpy(&q, base + c.kv * GM_HEAD + 8 * line, 8);
+    unsigned short d;
+    __builtin_memcpy(&d, base + c.kv_heads * GM_HEAD + (c.kv * 4 + (line >> 2)) * 2, 2);
+    return wm_scale_i8(q, d);
+  }
+  return wm_load_h8((const unsigned short*)c.values + row * ((long long)c.kv_heads * GM_HEAD) +
+                    c.kv * GM_HEAD + 8 * line);
+}
+
+// The scan of positions [first, last] for this lane's query (head), which
+// sees keys `lo <= j <= p`. On return `top` is the running maximum logit,
+// `total` this query's sum of exp(logit - top) (both lanes of a query hold
+// the whole of it) and `acc[d][e]` the same sum times dim 8 line + d of
+// the values, for query 8 half + e.
+//
+//   scores  C[key 16][query 16] = K Q^T. The keys are the A operand, so a
+//           lane's share of a key row is consecutive dims as stored; the
+//           queries, binary16 as the CUDA forward rounds them, are the B
+//           operand and live in registers for the whole scan. The head
+//           dimension is contracted in a permuted order — the lanes holding
+//           the first half of a step's sixteen dims walk dims [0, 64) and
+//           the others [64, 128) — so that a lane's share is one 64-dim run.
+//   softmax in fp32, online, a running maximum a query. A lane of the score
+//           product holds eight keys of one query, so a query's state is
+//           two lanes'.
+//   values  O[query 16][dim 16] += P V, eight times for the 128 dims, the
+//           probabilities in binary16 where the score product left them.
+//
+// A lane with no key of its own reads the last one and contracts zeros; no
+// load is behind a test of the lane's own.
+template <bool Q8>
+__device__ __forceinline__ void gm_scan(const gm_cache& cache, bool ok, int p, int lo,
+                                        const wm_v8h qh[8], float scale, int first, int last,
+                                        float& top, float& total, wm_v8f acc[8]) {
+  const int lane = threadIdx.x & 31;
+  const int line = wm_line(lane), half = wm_half(lane);
+  for (int j0 = first; j0 <= last; j0 += 16) {
+    wm_v8h keys[8];
+    const int jk = j0 + line;
+    gm_keys64<Q8>(cache, min(jk, last), half, keys);
+    wm_v8h vals[8];
+    for (int e = 0; e < 8; ++e) vals[e] = gm_values8<Q8>(cache, min(j0 + 8 * half + e, last), line);
+    if (jk > last) {
+      for (int d = 0; d < 8; ++d) keys[d] = wm_zero_h8();
+    }
+    wm_v8f c;
+    for (int e = 0; e < 8; ++e) c[e] = 0.0f;
+    for (int d = 0; d < 8; ++d) c = wm_mma(keys[d], qh[d], c);
+
+    // c[e]: this lane's query against key j0 + 8 half + e.
+    wm_v8f s;
+    float x = GM_LOWEST;
+    for (int e = 0; e < 8; ++e) {
+      const int j = j0 + 8 * half + e;
+      const bool live = ok && j <= p && j >= lo && j <= last;
+      s[e] = live ? c[e] * scale : GM_LOWEST;
+      x = fmaxf(x, s[e]);
+    }
+    x = fmaxf(x, __shfl_xor_sync(0xffffffffu, x, 16));
+    const float now = fmaxf(top, x);
+    const float f = now != top ? expf(top - now) : 1.0f;
+    top = now;
+    wm_v8f pr;
+    float sum = 0.0f;
+    for (int e = 0; e < 8; ++e) {
+      pr[e] = s[e] > GM_LOWEST ? expf(s[e] - now) : 0.0f;
+      sum += pr[e];
+    }
+    total = total * f + sum;
+
+    // An accumulator lane holds eight queries; each is rescaled by its own.
+    wm_v8f fv;
+    for (int e = 0; e < 8; ++e) fv[e] = __shfl_sync(0xffffffffu, f, 8 * half + e);
+    const wm_v8h ph = __builtin_convertvector(pr, wm_v8h);
+    for (int e = 0; e < 8; ++e) {
+      if (j0 + 8 * half + e > last) vals[e] = wm_zero_h8();
+    }
+    for (int d = 0; d < 8; ++d) {
+      // Dim 8 line + d of the eight keys.
+      wm_v8h v;
+      for (int e = 0; e < 8; ++e) v[e] = vals[e][d];
+      acc[d] = acc[d] * fv;
+      acc[d] = wm_mma(ph, v, acc[d]);
+    }
+  }
+  total += __shfl_xor_sync(0xffffffffu, total, 16);
+}
+
+// Partial attention of one row's query heads of one key-value head over
+// span `blockIdx.z` of the keys the row reads (`gm_spans`). Writes, a
+// (row, head, span), `[max logit, sum exp(logit - max), dim sums of
+// exp(logit - max) * value]`, 130 floats at `part + ((row * q_heads + h) *
+// gridDim.z + z) * 130`; `gm_attn_merge` joins the spans. A span past the
+// row's keys writes nothing, and the merge does not read it.
+//
+// `q16` `[rows][q_heads][128]`, binary16. A row is a query at its own
+// position against its own segment's caches (`gm_segment`): the rows of a
+// prefill piece, of one sequence, or the rows of a decode step, a sequence
+// each. Every row's keys must be in the cache before any row's attention:
+// `gm_qk` runs over all of them first. The group (`q_heads / kv_heads`) is
+// at most sixteen. grid: (kv_heads, rows, max_spans), 32 threads.
+template <bool Q8>
+__device__ __forceinline__ void gm_attn_impl(const unsigned short* __restrict__ q16,
+                                             const unsigned long long* __restrict__ table,
+                                             int layer, int max_segments,
+                                             const int* __restrict__ seg, int segments,
+                                             float* __restrict__ part, int q_heads, int kv_heads,
+                                             int window, int mask, int min_keys, float scale) {
+  const int lane = threadIdx.x & 31;
+  const int line = wm_line(lane), half = wm_half(lane);
+  const int kv = blockIdx.x, row = blockIdx.y, z = blockIdx.z, nz = gridDim.z;
+  const int group = q_heads / kv_heads;
+  const int s = gm_segment(seg, segments, row);
+  const int p = gm_position(seg, s, row);
+  int lo, first0, len, live;
+  gm_spans(p, window, min_keys, nz, lo, first0, len, live);
+  if (z >= live) return;
+  const int first = first0 + z * len;
+  const int last = min(p, first + len - 1);
+
+  gm_cache cache;
+  cache.keys = (const void*)table[((long long)layer * max_segments + s) * 2];
+  cache.values = (const void*)table[((long long)layer * max_segments + s) * 2 + 1];
+  cache.kv_heads = kv_heads;
+  cache.kv = kv;
+  cache.mask = mask;
+
+  // This lane's query is head `kv * group + line`; a lane past the group
+  // reads the group's first and scores nothing with it.
+  const bool ok = line < group;
+  const int h = kv * group + (ok ? line : 0);
+  wm_v8h qh[8];
+  __builtin_memcpy(qh, q16 + ((long long)row * q_heads + h) * GM_HEAD + 64 * half, 128);
+
+  wm_v8f acc[8];
+  for (int d = 0; d < 8; ++d)
+    for (int e = 0; e < 8; ++e) acc[d][e] = 0.0f;
+  float top = GM_LOWEST, total = 0.0f;
+  gm_scan<Q8>(cache, ok, p, lo, qh, scale, first, last, top, total, acc);
+
+  // acc[d][e]: dims 8 line + d of query 8 half + e.
+  const long long per_head = (long long)nz * 130;
+  float* base = part + (((long long)row * q_heads + kv * group) * nz + z) * 130;
+  for (int e = 0; e < 8; ++e) {
+    const int qn = 8 * half + e;
+    if (qn >= group) break;
+    for (int d = 0; d < 8; ++d) base[qn * per_head + 2 + 8 * line + d] = acc[d][e];
+  }
+  if (half == 0 && ok) {
+    base[line * per_head] = top;
+    base[line * per_head + 1] = total;
+  }
+}
+
+#define GM_ATTN_ENTRY(NAME, Q8)                                                                \
+  extern "C" __global__ GM_ONE_WAVE void NAME(                                                 \
+      const unsigned short* __restrict__ q16, const unsigned long long* __restrict__ table,    \
+      int layer, int max_segments, const int* __restrict__ seg, int segments,                  \
+      float* __restrict__ part, int q_heads, int kv_heads, int window, int mask, int min_keys, \
+      float scale) {                                                                           \
+    gm_attn_impl<Q8>(q16, table, layer, max_segments, seg, segments, part, q_heads, kv_heads,  \
+                     window, mask, min_keys, scale);                                           \
+  }
+GM_ATTN_ENTRY(gm_attn, false)
+GM_ATTN_ENTRY(gm_attn_q8, true)
+
+// The spans of `gm_attn` joined, normalized and gated:
+// `out[row][h][d] = (sum_z e^(m_z - M) o_z[d]) / (sum_z e^(m_z - M) l_z) *
+// sigmoid(gate[row][gate_off + h * 128 + d])`, fp32, `out` `[rows][q_heads]
+// [128]`. The spans that hold keys are recomputed from the row's position
+// as `gm_attn` cut them. grid: (q_heads, rows), 128 threads.
+extern "C" __global__ void gm_attn_merge(const float* __restrict__ part,
+                                         const float* __restrict__ gate, int gate_stride,
+                                         int gate_off, const int* __restrict__ seg, int segments,
+                                         float* __restrict__ out, int window, int min_keys,
+                                         int max_spans) {
+  const int d = threadIdx.x, h = blockIdx.x, row = blockIdx.y, q_heads = gridDim.x;
+  const int s = gm_segment(seg, segments, row);
+  const int p = gm_position(seg, s, row);
+  int lo, first0, len, live;
+  gm_spans(p, window, min_keys, max_spans, lo, first0, len, live);
+  const float* base = part + ((long long)row * q_heads + h) * max_spans * 130;
+  float top = GM_LOWEST;
+  for (int z = 0; z < live; ++z) top = fmaxf(top, base[z * 130]);
+  float total = 0.0f, acc = 0.0f;
+  for (int z = 0; z < live; ++z) {
+    const float* b = base + z * 130;
+    const float w = expf(b[0] - top);
+    total = fmaf(b[1], w, total);
+    acc = fmaf(b[2 + d], w, acc);
+  }
+  const float g = gate[(long long)row * gate_stride + gate_off + h * GM_HEAD + d];
+  out[((long long)row * q_heads + h) * GM_HEAD + d] = (acc / total) * (1.0f / (1.0f + expf(-g)));
+}
+
+// ---- the head ----------------------------------------------------------------
+
+// The logit transform, in place: `cap * tanh(scale * x / cap)`, or
+// `scale * x` with no cap. Each step rounded as llama.cpp's graph does.
+extern "C" __global__ void gm_cap(float* __restrict__ x, long long n, float scale, float cap) {
+  const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  float v = x[i] * scale;
+  if (cap > 0.0f) v = tanhf(v * (1.0f / cap)) * cap;
+  x[i] = v;
+}
+
+// The largest value of each row and its lowest index: a block a row.
+extern "C" __global__ GM_ROW_KERNEL void gm_argmax(const float* __restrict__ x, int n,
+                                                   int* __restrict__ out) {
+  __shared__ float bv[GM_THREADS];
+  __shared__ int bi[GM_THREADS];
+  const float* row = x + (long long)blockIdx.x * n;
+  float v = GM_NEG_INF;
+  int id = 0x7fffffff;
+  for (int i = threadIdx.x; i < n; i += GM_THREADS) {
+    const float y = row[i];
+    if (y > v) {
+      v = y;
+      id = i;
+    }
+  }
+  bv[threadIdx.x] = v;
+  bi[threadIdx.x] = id;
+  __syncthreads();
+  for (int half = GM_THREADS / 2; half > 0; half >>= 1) {
+    if (threadIdx.x < half) {
+      const float o = bv[threadIdx.x + half];
+      const int oi = bi[threadIdx.x + half];
+      if (o > bv[threadIdx.x] || (o == bv[threadIdx.x] && oi < bi[threadIdx.x])) {
+        bv[threadIdx.x] = o;
+        bi[threadIdx.x] = oi;
+      }
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) out[blockIdx.x] = bi[0];
+}

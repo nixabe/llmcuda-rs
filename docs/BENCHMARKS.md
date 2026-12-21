@@ -1158,10 +1158,13 @@ instructions"). Against the requantized Q4_K, three interleaved pairs of
 
 Deep cells claim their depth (`LLMCUDA_BENCH_FAKE_DEPTH`).
 
-- **Drafting.** With the DFlash2 drafter at `-c 32768`, `spec_decode.py`
-  runs 1.10–1.42× as fast on IQ4_XS by prompt, over three alternating
-  rounds with both servers on the card. It keeps as many drafts: 1.77 a
-  window against 1.82.
+- **Drafting.** With the DFlash2 drafter at `-c 32768`, one sequence
+  decodes IQ4_XS at 48.3–71.7 tok/s by prompt, against plain decoding's
+  36.6–37.1 on the same file: 1.32× (prose) to 1.95× (summary), the
+  same tokens on every prompt. That is 1.10–1.42× the drafted rate on the
+  requantized Q4_K, which keeps as many drafts (1.82 a window against
+  1.77). `spec_decode.py`, prompts of 176–290 tokens and 256 generated,
+  three alternating rounds with both servers on the card.
 - **Against llama.cpp on the same IQ4_XS file**, same hour, three
   alternating rounds, the commands of the
   [table above](#muse-glimmer-15-30b-muse-glimmer):

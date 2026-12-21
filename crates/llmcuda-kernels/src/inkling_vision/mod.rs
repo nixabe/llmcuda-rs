@@ -23,8 +23,9 @@ pub mod preprocess;
 pub mod tower;
 
 pub use preprocess::{
-    InklingImageError, InklingImagePlan, MAX_RESIZE_EDGE, PAD_RAW_VALUE, PreprocessedInklingImage,
-    calc_size_preserved_ratio, normalize, plan, preprocess, resize_bicubic_pillow, token_count,
+    InklingImageError, InklingImagePlan, MAX_RESIZE_EDGE, PAD_RAW_VALUE, PillowFilter,
+    PreprocessedInklingImage, calc_size_preserved_ratio, normalize, plan, preprocess,
+    resize_bicubic_pillow, resize_pillow, token_count,
 };
 pub use tower::{
     InklingVisionBlockWeights, InklingVisionLoadError, InklingVisionNumerics, InklingVisionTap,

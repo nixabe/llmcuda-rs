@@ -202,6 +202,51 @@ pub fn token_count(
 /// accumulator, 8-bit pixels, two bits of headroom.
 const PRECISION_BITS: u32 = 32 - 8 - 2;
 
+/// The kernel a Pillow resample convolves with: `resample_filter` in
+/// `img_tool::resize_pillow`, of the two that llama.cpp's towers here use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PillowFilter {
+    /// Bicubic, `a = -0.5`, support 2.
+    Bicubic,
+    /// Lanczos, `sinc(x) sinc(x / 3)`, support 3.
+    Lanczos,
+}
+
+impl PillowFilter {
+    /// Half-width of the kernel before it is widened for a shrink.
+    fn support(self) -> f64 {
+        match self {
+            Self::Bicubic => 2.0,
+            Self::Lanczos => 3.0,
+        }
+    }
+
+    /// The kernel's weight at `x`.
+    fn weight(self, x: f64) -> f64 {
+        match self {
+            Self::Bicubic => bicubic_filter(x),
+            Self::Lanczos => lanczos_filter(x),
+        }
+    }
+}
+
+/// Pillow's Lanczos kernel, as `resample_filter` evaluates it: the window
+/// is `-3 <= x < 3`, asymmetric as written there.
+fn lanczos_filter(x: f64) -> f64 {
+    if !(-3.0..3.0).contains(&x) {
+        return 0.0;
+    }
+    let sinc = |v: f64| {
+        if v == 0.0 {
+            1.0
+        } else {
+            let pi_v = v * std::f64::consts::PI;
+            pi_v.sin() / pi_v
+        }
+    };
+    sinc(x) * sinc(x / 3.0)
+}
+
 /// Pillow's bicubic kernel (`a = -0.5`), as `resample_filter` in
 /// `img_tool::resize_pillow` evaluates it.
 fn bicubic_filter(x: f64) -> f64 {
@@ -226,13 +271,12 @@ struct AxisWeights {
 }
 
 /// `precompute_weights` in `img_tool::resize_pillow`, without the
-/// torchvision int16 variant this tower does not use.
-fn precompute_weights(in_size: u32, out_size: u32) -> AxisWeights {
-    const FILTER_SUPPORT: f64 = 2.0;
+/// torchvision int16 variant no tower here uses.
+fn precompute_weights(in_size: u32, out_size: u32, filter: PillowFilter) -> AxisWeights {
     let scale = f64::from(in_size) / f64::from(out_size);
     // Widen the kernel when shrinking (antialiasing), never narrow it.
     let filterscale = scale.max(1.0);
-    let support = FILTER_SUPPORT * filterscale;
+    let support = filter.support() * filterscale;
     let ksize = support.ceil() as usize * 2 + 1;
     let ss = 1.0 / filterscale;
 
@@ -248,7 +292,7 @@ fn precompute_weights(in_size: u32, out_size: u32) -> AxisWeights {
 
         let mut total = 0.0f64;
         for (x, tap) in taps[..count].iter_mut().enumerate() {
-            *tap = bicubic_filter((x as f64 + xmin as f64 - center + 0.5) * ss);
+            *tap = filter.weight((x as f64 + xmin as f64 - center + 0.5) * ss);
             total += *tap;
         }
         for (tap, out) in taps[..count].iter().zip(&mut weights[xx * ksize..]) {
@@ -268,9 +312,20 @@ fn precompute_weights(in_size: u32, out_size: u32) -> AxisWeights {
 
 /// Resample interleaved RGB8 along x (`horizontal`) or y to `out` samples:
 /// `resample_horizontal` / `resample_vertical` in `img_tool::resize_pillow`.
-fn resample_axis(src: &[u8], in_w: u32, in_h: u32, out: u32, horizontal: bool) -> Vec<u8> {
+fn resample_axis(
+    src: &[u8],
+    in_w: u32,
+    in_h: u32,
+    out: u32,
+    horizontal: bool,
+    filter: PillowFilter,
+) -> Vec<u8> {
     let (in_w, in_h, out) = (in_w as usize, in_h as usize, out as usize);
-    let axis = precompute_weights(if horizontal { in_w } else { in_h } as u32, out as u32);
+    let axis = precompute_weights(
+        if horizontal { in_w } else { in_h } as u32,
+        out as u32,
+        filter,
+    );
     let (out_w, out_h) = if horizontal { (out, in_h) } else { (in_w, out) };
     let mut dst = vec![0u8; out_w * out_h * 3];
     for y in 0..out_h {
@@ -313,14 +368,32 @@ fn resample_axis(src: &[u8], in_w: u32, in_h: u32, out: u32, horizontal: bool) -
 ///
 /// If `src` is not `w * h * 3` bytes or any edge is zero.
 pub fn resize_bicubic_pillow(src: &[u8], w: u32, h: u32, tw: u32, th: u32) -> Vec<u8> {
+    resize_pillow(src, w, h, tw, th, PillowFilter::Bicubic)
+}
+
+/// [`resize_bicubic_pillow`] with a chosen kernel: `img_tool::resize_pillow`
+/// with `RESIZE_ALGO_BICUBIC` or `RESIZE_ALGO_LANCZOS`, which differ only in
+/// the kernel and its support.
+///
+/// # Panics
+///
+/// If `src` is not `w * h * 3` bytes or any edge is zero.
+pub fn resize_pillow(
+    src: &[u8],
+    w: u32,
+    h: u32,
+    tw: u32,
+    th: u32,
+    filter: PillowFilter,
+) -> Vec<u8> {
     assert!(w > 0 && h > 0 && tw > 0 && th > 0, "empty image");
     assert_eq!(src.len(), w as usize * h as usize * 3, "RGB8 buffer size");
     let mut cur = src.to_vec();
     if tw != w {
-        cur = resample_axis(&cur, w, h, tw, true);
+        cur = resample_axis(&cur, w, h, tw, true, filter);
     }
     if th != h {
-        cur = resample_axis(&cur, tw, h, th, false);
+        cur = resample_axis(&cur, tw, h, th, false, filter);
     }
     cur
 }

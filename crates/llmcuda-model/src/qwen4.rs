@@ -4,6 +4,7 @@
 use llmcuda_gguf::{GgufFile, GgufValue};
 
 use crate::ModelConfig;
+use crate::features::{CacheFormats, DeviceBackend, Drafters, Features, PrefixReuse};
 use crate::gguf::{ConfigLoadError, Keys, Trunk, check, invalid, trunk};
 use crate::settings::{ModelSettings, Settings};
 
@@ -180,6 +181,30 @@ impl Qwen4Config {
 }
 
 impl ModelSettings for Qwen4Config {}
+
+/// What it can be served with. The DFlash2 drafter, the q8_0 caches and the
+/// experts in host memory are the HIP forward's.
+pub(crate) fn features(backend: DeviceBackend) -> Option<Features> {
+    let hip = backend == DeviceBackend::Hip;
+    Some(Features {
+        vision_on_demand: true,
+        cache: if hip {
+            CacheFormats::Alike
+        } else {
+            CacheFormats::F16
+        },
+        ngram_table: true,
+        ngram_table_file: hip,
+        host_experts: hip,
+        drafters: Drafters {
+            ngram: false,
+            mtp: true,
+            trained: hip,
+        },
+        reuse: PrefixReuse::Checkpoints,
+        ..Features::QWEN35
+    })
+}
 
 pub(crate) fn load(file: &GgufFile) -> Result<ModelConfig, ConfigLoadError> {
     let mut config = trunk(&Keys::new(file, ARCHITECTURE), Trunk::HybridMoe)?;

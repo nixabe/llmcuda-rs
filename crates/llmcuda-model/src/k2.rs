@@ -4,6 +4,7 @@
 
 use llmcuda_gguf::{GgufFile, GgufValue};
 
+use crate::features::{CacheFormats, DeviceBackend, Features};
 use crate::gguf::{ConfigLoadError, Keys, Trunk, check, invalid, trunk};
 use crate::settings::{ModelSettings, Settings};
 use crate::{DenseFfnConfig, FfnConfig, ModelConfig};
@@ -67,6 +68,16 @@ impl ModelSettings for K2Config {
             * u64::from(config.hidden_size)
             * config.attention.kv_row()
     }
+}
+
+/// What it can be served with.
+pub(crate) fn features(backend: DeviceBackend) -> Option<Features> {
+    Some(Features {
+        images: false,
+        cache: CacheFormats::Apart,
+        needs_template: true,
+        ..Features::qwen35(backend)?
+    })
 }
 
 pub(crate) fn load(file: &GgufFile) -> Result<ModelConfig, ConfigLoadError> {

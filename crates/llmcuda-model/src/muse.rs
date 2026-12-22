@@ -26,6 +26,7 @@
 use llmcuda_gguf::{GgufFile, GgufValue};
 
 use crate::config::{AttentionConfig, DenseFfnConfig, FfnConfig, GdnConfig, KvCacheTypes};
+use crate::features::{CacheFormats, DeviceBackend, Drafters, Features, PrefixReuse};
 use crate::gguf::ConfigLoadError;
 use crate::settings::{ModelSettings, Settings};
 use crate::{KvCacheType, ModelConfig};
@@ -150,6 +151,30 @@ impl ModelSettings for MuseConfig {
 
 fn invalid(key: &str, reason: &str) -> ConfigLoadError {
     ConfigLoadError(format!("GGUF `{key}`: {reason}"))
+}
+
+/// What it can be served with. The CUDA forward reads video and can put
+/// its vision tower away; the HIP one keeps q8_0 caches.
+pub(crate) fn features(backend: DeviceBackend) -> Option<Features> {
+    let cuda = backend == DeviceBackend::Cuda;
+    Some(Features {
+        video: cuda,
+        vision_on_demand: cuda,
+        cache: if cuda {
+            CacheFormats::F16
+        } else {
+            CacheFormats::Alike
+        },
+        drafters: Drafters {
+            ngram: false,
+            mtp: false,
+            trained: true,
+        },
+        batched_drafts: true,
+        needs_template: true,
+        reuse: PrefixReuse::Checkpoints,
+        ..Features::QWEN35
+    })
 }
 
 pub(crate) fn load(file: &GgufFile) -> Result<ModelConfig, ConfigLoadError> {

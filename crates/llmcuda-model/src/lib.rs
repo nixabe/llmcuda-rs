@@ -23,6 +23,7 @@ pub mod config;
 pub mod dflash;
 pub mod dflash2;
 pub mod dspark;
+pub mod features;
 pub mod gguf;
 pub mod inkling;
 pub mod inkling_vision;
@@ -45,6 +46,7 @@ pub use config::{
 pub use dflash::DFlashConfig;
 pub use dflash2::Dflash2Config;
 pub use dspark::DSparkConfig;
+pub use features::{CacheFormats, DeviceBackend, Drafters, Features, PrefixReuse};
 pub use inkling::InklingConfig;
 pub use inkling_vision::InklingVisionConfig;
 pub use k2::K2Config;

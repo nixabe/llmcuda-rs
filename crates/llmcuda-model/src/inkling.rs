@@ -19,6 +19,7 @@ use llmcuda_gguf::{GgufFile, GgufValue};
 
 use crate::KvCacheType;
 use crate::config::{AttentionConfig, FfnConfig, GdnConfig, KvCacheTypes, ModelConfig, MoeConfig};
+use crate::features::{CacheFormats, DeviceBackend, Drafters, Features};
 use crate::gguf::ConfigLoadError;
 use crate::settings::{ModelSettings, Settings};
 
@@ -179,6 +180,26 @@ impl ModelSettings for InklingConfig {
 
 fn invalid(key: &str, reason: &str) -> ConfigLoadError {
     ConfigLoadError(format!("GGUF `{key}`: {reason}"))
+}
+
+/// What it can be served with, the same on both backends.
+pub(crate) fn features(_backend: DeviceBackend) -> Option<Features> {
+    Some(Features {
+        vision_on_demand: true,
+        cache: CacheFormats::Alike,
+        ring_q8: true,
+        host_embeddings: true,
+        drafters: Drafters {
+            ngram: true,
+            mtp: false,
+            trained: true,
+        },
+        draft_context: true,
+        needs_template: true,
+        // The widest decode step it builds.
+        max_slots: 8,
+        ..Features::QWEN35
+    })
 }
 
 pub(crate) fn load(file: &GgufFile) -> Result<ModelConfig, ConfigLoadError> {

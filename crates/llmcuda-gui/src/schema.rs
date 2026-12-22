@@ -8,6 +8,7 @@
 
 use clap::CommandFactory;
 use clap::builder::ArgAction;
+use llmcuda_model::{Architecture, DeviceBackend, Features, PrefixReuse};
 use llmcuda_server::cli::Args;
 use std::path::PathBuf;
 
@@ -282,72 +283,70 @@ impl Field {
     /// `target`; `None` for one it takes, and for any option while the
     /// model's architecture is not known.
     ///
-    /// These are the server's own preflight rules (`llmcuda-server`'s
-    /// `main.rs`) and its loaders', restated: the form greys an option out
-    /// and leaves it off the command line rather than start a server that
-    /// exits on it.
+    /// By the lists the server's own preflight reads
+    /// ([`llmcuda_model::Features`]): the form greys an option out and
+    /// leaves it off the command line rather than start a server that exits
+    /// on it.
     pub fn incompatible(&self, target: &Target) -> Option<&'static str> {
-        let arch = target.architecture.as_deref()?;
-        let (inkling, qwen4) = (arch == INKLING, arch == QWEN4);
+        let known = target.architecture()?;
         let id = self.id.as_str();
-        match id {
-            "mmproj_on_demand" if !inkling && !qwen4 => Some("inkling2_loop and qwen4exp only"),
-            "host_embeddings" | "cache_type_swa" | "ctx_size_draft" if !inkling => {
-                Some("inkling2_loop only")
-            }
-            "engram" | "engram_table" | "host_expert_layers" | "host_expert_cache" if !qwen4 => {
-                Some("qwen4exp only")
-            }
-            "engram_table" | "host_expert_layers" | "host_expert_cache"
-                if target.hip == Some(false) =>
-            {
-                Some("the HIP build only")
-            }
-            "decision_max_tokens" if arch != DECISION => Some("decision models only"),
-            "cache_ram" if arch == DECISION => Some("a decision model keeps no prefix cache"),
-            "no_jinja" if inkling || arch == K2 => Some("this model needs its chat template"),
-            // qwen4exp drafts with its own MTP block, on either build: the
-            // decoder is offered, and of its settings those the block's
-            // chain reads.
-            "spec_type" | "spec_draft_n_max" | "spec_draft_n_min" | "spec_draft_p_min" if qwen4 => {
-                None
-            }
-            // And on the HIP build with a DFlash2 drafter, a file of its
-            // own.
-            "spec_dflash" if qwen4 => (target.hip == Some(false))
-                .then_some("qwen4exp's DFlash2 drafter: the HIP build only"),
-            _ if qwen4 && self.spec_types().is_some() => {
-                Some("qwen4exp drafts with its MTP block or a DFlash2 drafter")
-            }
-            _ => None,
+        let takes: fn(&Features) -> bool = match id {
+            "mmproj" | "image_max_tokens" => |f| f.images,
+            "mmproj_on_demand" => |f| f.vision_on_demand,
+            "host_embeddings" => |f| f.host_embeddings,
+            "cache_type_swa" => |f| f.ring_q8,
+            "ctx_size_draft" => |f| f.draft_context,
+            "engram" => |f| f.ngram_table,
+            "engram_table" => |f| f.ngram_table_file,
+            "host_expert_layers" | "host_expert_cache" => |f| f.host_experts,
+            "decision_max_tokens" => |f| f.decisions,
+            "cache_ram" => |f| f.reuse != PrefixReuse::None,
+            "no_jinja" => |f| !f.needs_template,
+            "spec_dflash_batched" => |f| f.batched_drafts,
+            "spec_dflash" => |f| f.drafters.trained,
+            _ if id.starts_with("spec_ngram_") => |f| f.drafters.ngram,
+            _ => |_| true,
+        };
+        if target.takes(known, takes) {
+            return None;
         }
+        // Some other build's, or not this model's at all.
+        let elsewhere = [DeviceBackend::Cuda, DeviceBackend::Hip]
+            .into_iter()
+            .find(|&backend| known.features(backend).is_some_and(|f| takes(&f)));
+        Some(match (elsewhere, id) {
+            (Some(DeviceBackend::Hip), _) => "the HIP build only",
+            (Some(DeviceBackend::Cuda), _) => "the CUDA build only",
+            (None, "cache_ram") => "a decision model keeps no prefix cache",
+            (None, "no_jinja") => "this model needs its chat template",
+            (None, _) => "not an option of this model",
+        })
     }
 
     /// Why one value of a choice cannot be chosen for `target`, the field
     /// itself being one the server takes.
     pub fn choice_incompatible(&self, choice: &str, target: &Target) -> Option<&'static str> {
-        let arch = target.architecture.as_deref()?;
-        match (self.id.as_str(), choice) {
-            ("spec_type", "draft-mtp") if !target.mtp => Some("this model has no MTP head"),
-            ("spec_type", "spec-dflash") if arch == QWEN4 => (target.hip == Some(false))
-                .then_some("qwen4exp's DFlash2 drafter: the HIP build only"),
-            ("spec_type", choice) if arch == QWEN4 && !matches!(choice, "none" | "draft-mtp") => {
-                Some("qwen4exp drafts with its MTP block or a DFlash2 drafter")
+        let known = target.architecture()?;
+        let (takes, why): (fn(&Features) -> bool, _) = match (self.id.as_str(), choice) {
+            ("spec_type", "draft-mtp") => {
+                return (!target.mtp).then_some("this model has no MTP head");
             }
+            ("spec_type", "spec-dflash") => (
+                |f| f.drafters.trained,
+                "this model has no trained drafter in this build",
+            ),
+            ("spec_type", choice) if choice.contains("ngram") => (
+                |f| f.drafters.ngram,
+                "this model does not draft from its own n-grams",
+            ),
             ("cache_type_k" | "cache_type_v", "q8_0") => {
-                let takes =
-                    arch == K2 || arch == INKLING || (arch == QWEN4 && target.hip != Some(false));
-                (!takes).then_some("this model reads its cache as f16")
+                (|f| f.cache.quantized(), "this model reads its cache as f16")
             }
-            _ => None,
-        }
+            _ => return None,
+        };
+        (!target.takes(known, takes)).then_some(why)
     }
 }
-
-const INKLING: &str = "inkling2_loop";
-const QWEN4: &str = "qwen4exp";
-const DECISION: &str = "clef";
-const K2: &str = "k2-horizon";
 
 /// What a launch is aimed at, as far as the form knows: which options the
 /// server takes depends on it ([`Field::incompatible`]).
@@ -360,6 +359,29 @@ pub struct Target {
     /// Whether the binary is the HIP build; `None` for one that cannot be
     /// told, a custom binary's.
     pub hip: Option<bool>,
+}
+
+impl Target {
+    /// The model's architecture, when it is one the engine reads.
+    fn architecture(&self) -> Option<&'static Architecture> {
+        Architecture::named(self.architecture.as_deref()?)
+    }
+
+    /// Whether `architecture` has what `has` asks on the backend aimed at,
+    /// or on either while that cannot be told. A build that does not serve
+    /// the model at all says so itself: nothing is greyed out for it.
+    fn takes(&self, architecture: &Architecture, has: fn(&Features) -> bool) -> bool {
+        let backends = match self.hip {
+            Some(true) => &[DeviceBackend::Hip][..],
+            Some(false) => &[DeviceBackend::Cuda],
+            None => &[DeviceBackend::Cuda, DeviceBackend::Hip],
+        };
+        let mut lists = backends
+            .iter()
+            .filter_map(|&backend| architecture.features(backend))
+            .peekable();
+        lists.peek().is_none() || lists.any(|features| has(&features))
+    }
 }
 
 /// Every field of the server's command line, in page order: by section,

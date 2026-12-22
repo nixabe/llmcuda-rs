@@ -5,6 +5,7 @@
 use llmcuda_gguf::GgufFile;
 
 use crate::ModelConfig;
+use crate::features::{DeviceBackend, Features, PrefixReuse};
 use crate::gguf::{ConfigLoadError, Keys, Trunk, check, invalid, trunk};
 use crate::settings::{ModelSettings, Settings};
 
@@ -37,6 +38,17 @@ impl DecisionConfig {
 }
 
 impl ModelSettings for DecisionConfig {}
+
+/// What it can be served with. It scores a prompt and is done, and no
+/// request resumes from a prefix: a restored one has no final hidden states
+/// for the head to read.
+pub(crate) fn features(backend: DeviceBackend) -> Option<Features> {
+    Some(Features {
+        decisions: true,
+        reuse: PrefixReuse::None,
+        ..Features::qwen35(backend)?
+    })
+}
 
 pub(crate) fn load(file: &GgufFile) -> Result<ModelConfig, ConfigLoadError> {
     let keys = Keys::new(file, ARCHITECTURE);

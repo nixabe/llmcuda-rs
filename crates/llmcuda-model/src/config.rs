@@ -601,6 +601,12 @@ impl ModelConfig {
                 .all(|spec| file.tensor(&spec.name).is_some())
     }
 
+    /// What this model can be served with on `backend`; `None` where it does
+    /// not run.
+    pub fn features(&self, backend: crate::DeviceBackend) -> Option<crate::Features> {
+        crate::Architecture::named(self.architecture)?.features(backend)
+    }
+
     /// The full GGUF metadata key for an architecture-scoped hyperparameter.
     ///
     /// `cfg.hparam_key("rope.freq_base")` is `"qwen35moe.rope.freq_base"` for

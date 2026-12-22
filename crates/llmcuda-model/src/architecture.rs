@@ -4,6 +4,7 @@ use core::fmt;
 
 use llmcuda_gguf::GgufFile;
 
+use crate::features::{DeviceBackend, Features};
 use crate::{ConfigLoadError, ModelConfig};
 
 /// One `general.architecture`.
@@ -12,6 +13,9 @@ pub struct Architecture {
     pub name: &'static str,
     /// Its settings, from a file that declares it.
     pub(crate) load: fn(&GgufFile) -> Result<ModelConfig, ConfigLoadError>,
+    /// What it can be served with on a backend; `None` where it does not
+    /// run.
+    pub(crate) features: fn(DeviceBackend) -> Option<Features>,
 }
 
 /// Every architecture this engine reads.
@@ -19,30 +23,37 @@ pub static ARCHITECTURES: [Architecture; 7] = [
     Architecture {
         name: "qwen35moe",
         load: crate::gguf::load_qwen35moe,
+        features: Features::qwen35,
     },
     Architecture {
         name: "qwen35",
         load: crate::gguf::load_qwen35,
+        features: Features::qwen35,
     },
     Architecture {
         name: crate::k2::ARCHITECTURE,
         load: crate::k2::load,
+        features: crate::k2::features,
     },
     Architecture {
         name: crate::clef::ARCHITECTURE,
         load: crate::clef::load,
+        features: crate::clef::features,
     },
     Architecture {
         name: crate::qwen4::ARCHITECTURE,
         load: crate::qwen4::load,
+        features: crate::qwen4::features,
     },
     Architecture {
         name: crate::muse::ARCHITECTURE,
         load: crate::muse::load,
+        features: crate::muse::features,
     },
     Architecture {
         name: crate::inkling::ARCHITECTURE,
         load: crate::inkling::load,
+        features: crate::inkling::features,
     },
 ];
 

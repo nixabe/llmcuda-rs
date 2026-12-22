@@ -363,7 +363,7 @@ impl Qwen4Model {
     ) -> Result<Self, Qwen4Error> {
         refuse_hip_only(table, host_expert_layers)?;
         let mut config = ModelConfig::from_gguf(file).map_err(err)?;
-        if let Some(q4) = config.qwen4.as_mut() {
+        if let Some(q4) = config.get_mut::<llmcuda_model::Qwen4Config>() {
             q4.mtp_block = mtp;
         }
         Self::load_with(ctx, stream, file, config, placement)
@@ -440,7 +440,8 @@ impl Qwen4Model {
         placement: EngramPlacement,
     ) -> Result<Self, Qwen4Error> {
         let q4 = config
-            .qwen4
+            .get::<llmcuda_model::Qwen4Config>()
+            .copied()
             .ok_or_else(|| err(format!("`{}` is not qwen4exp", config.architecture)))?;
         // The MTP block is loaded only when it is to draft: its weights and
         // its own caches are nothing the trunk reads.

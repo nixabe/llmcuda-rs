@@ -194,7 +194,7 @@ impl MuseRuntime {
                 "speculative decoding other than a DFlash2 drafter's",
             ));
         }
-        if config.muse.is_none() {
+        if !config.has::<llmcuda_model::MuseConfig>() {
             return Err(refuse("a model that is not muse-glimmer"));
         }
         MuseModel::check_kv_cache(config.kv_cache)?;

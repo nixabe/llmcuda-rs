@@ -103,6 +103,7 @@ use llmcuda_cuda::kernels::lm_head::{
     ARGMAX_BLOCKS, HeadFormat, HeadTensor, LmHeadError, LmHeadGeometry, LmHeadKernels,
 };
 use llmcuda_gguf::{GgmlType, GgufFile};
+use llmcuda_model::K2Config;
 use llmcuda_model::config::{FfnConfig, LayerKind, ModelConfig};
 use llmcuda_model::weights::{Directory, Role};
 
@@ -540,7 +541,7 @@ pub fn arena_holds_for(ffn: FfnConfig, role: Role) -> bool {
 /// Architecture-aware residency filter: K2 owns all layer tensors outside the
 /// global arena and shares them across fixed-token shapes.
 pub fn arena_holds_model_entry(config: &ModelConfig, role: Role, ty: GgmlType) -> bool {
-    if config.k2.is_some() {
+    if config.has::<K2Config>() {
         role.is_global()
     } else {
         arena_holds_entry(config.ffn, role, ty)
@@ -558,7 +559,7 @@ pub fn arena_holds_model_entry(config: &ModelConfig, role: Role, ty: GgmlType) -
 /// model. Every model this engine serves has an untied LM head; a tied one
 /// would stream this table whole every step and must not be placed here.
 pub fn host_holds(config: &ModelConfig, role: Role) -> bool {
-    config.k2.is_some() && role == Role::TokenEmbedding
+    config.has::<K2Config>() && role == Role::TokenEmbedding
 }
 
 /// [`arena_holds_for`] at the routed architecture.
@@ -995,7 +996,7 @@ impl Forward {
         // Only K2's attention kernels read a q8_0 cache. Every other
         // architecture's kernels would read its rows as binary16, so the
         // combination is refused here rather than at the first launch.
-        if config.kv_cache.is_quantized() && config.k2.is_none() {
+        if config.kv_cache.is_quantized() && !config.has::<K2Config>() {
             return Err(ForwardError::Mixer(AttentionError::UnsupportedKvFormat {
                 kv: crate::block::attention::kv_formats(&config),
                 what: "a q8_0 KV cache is implemented for k2-horizon only",
@@ -1990,7 +1991,7 @@ impl Forward {
                 &self.w_output_norm,
                 &mut self.final_norm,
                 self.hidden,
-                self.config.k2.unwrap().norm_groups as usize,
+                self.config.get::<K2Config>().unwrap().norm_groups as usize,
                 self.rms_eps,
             )
             .map_err(MoeBlockError::from)?;
@@ -2463,7 +2464,7 @@ impl Forward {
                 &self.w_output_norm,
                 &mut self.final_norm,
                 self.hidden,
-                self.config.k2.unwrap().norm_groups as usize,
+                self.config.get::<K2Config>().unwrap().norm_groups as usize,
                 self.rms_eps,
             )
             .map_err(MoeBlockError::from)?;
@@ -2811,7 +2812,7 @@ impl Forward {
                 &self.w_output_norm,
                 &mut self.final_norm,
                 self.hidden,
-                self.config.k2.unwrap().norm_groups as usize,
+                self.config.get::<K2Config>().unwrap().norm_groups as usize,
                 self.rms_eps,
             )
             .map_err(MoeBlockError::from)?;
@@ -3127,7 +3128,7 @@ impl Forward {
                 &self.w_output_norm,
                 &mut self.final_norm,
                 self.hidden,
-                self.config.k2.unwrap().norm_groups as usize,
+                self.config.get::<K2Config>().unwrap().norm_groups as usize,
                 self.rms_eps,
             )
             .map_err(MoeBlockError::from)?;
@@ -3656,7 +3657,7 @@ impl Forward {
                 &self.w_output_norm,
                 &mut self.final_norm,
                 self.hidden,
-                self.config.k2.unwrap().norm_groups as usize,
+                self.config.get::<K2Config>().unwrap().norm_groups as usize,
                 self.rms_eps,
             )
             .map_err(MoeBlockError::from)?;
@@ -3700,7 +3701,7 @@ impl Forward {
         //    A decision model has no use for logits — its head reads
         //    `final_norm` — and llama.cpp's `clef` graph computes none, so the
         //    head's full read of the output matrix is skipped there.
-        if self.config.decision.is_none() {
+        if !self.config.has::<llmcuda_model::DecisionConfig>() {
             let last = (self.active - 1) * self.hidden;
             Cuda::copy(
                 stream,

@@ -1949,7 +1949,7 @@ impl GdnGeometry {
             chunk_len: config.gdn.chunk_len as usize,
             max_tokens,
             rms_eps,
-            sigmoid_gate: config.qwen4.is_some(),
+            sigmoid_gate: config.has::<llmcuda_model::Qwen4Config>(),
         }
     }
 

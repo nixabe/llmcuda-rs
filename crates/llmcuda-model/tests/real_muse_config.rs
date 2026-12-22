@@ -47,7 +47,10 @@ fn the_file_loads_as_the_published_geometry() {
         (32, 2, 128)
     );
     assert!(matches!(c.ffn, FfnConfig::Dense(d) if d.intermediate == 19_968));
-    let m: MuseConfig = c.muse.expect("muse configuration");
+    let m: MuseConfig = c
+        .get::<llmcuda_model::MuseConfig>()
+        .copied()
+        .expect("muse configuration");
     // [sliding, sliding, sliding, full] repeating, as the model card says.
     for layer in 0..52 {
         assert_eq!(m.is_sliding(layer), layer % 4 != 3, "layer {layer}");

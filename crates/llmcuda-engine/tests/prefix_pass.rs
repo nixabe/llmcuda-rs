@@ -130,7 +130,7 @@ fn a_prefix_run_is_the_pass_of_its_own_width() {
         .expect("weights load");
     let hidden = config.hidden_size as usize;
     let vocab = config.vocab_size as usize;
-    let logits = config.decision.is_none();
+    let logits = !config.has::<llmcuda_model::DecisionConfig>();
 
     let mut wide = Forward::new(
         &ctx,

@@ -95,7 +95,7 @@ impl DSparkConfig {
     ) -> Result<Self, ConfigLoadError> {
         let m = Metadata(file);
         m.text("general.architecture", crate::dflash::DFLASH_ARCHITECTURE)?;
-        let Some(inkling) = target.inkling else {
+        let Some(inkling) = target.get::<crate::InklingConfig>().copied() else {
             return Err(Metadata::error(
                 "general.architecture",
                 "this DSpark path drafts for an inkling2_loop target",

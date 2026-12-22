@@ -681,8 +681,11 @@ impl DeviceRuntime {
         if max_batch == 0 {
             return Err(RuntimeError::ZeroBatchWidth);
         }
-        let prefill_chunk =
-            widest_prefill_pass(prefill_chunk, retention_interval, config.decision.is_some());
+        let prefill_chunk = widest_prefill_pass(
+            prefill_chunk,
+            retention_interval,
+            config.has::<llmcuda_model::DecisionConfig>(),
+        );
         // An opened device orders work by stream submission and nothing
         // else, which graph capture needs: an ordering event the backend
         // inserted for itself would be recorded into the graph.
@@ -714,7 +717,7 @@ impl DeviceRuntime {
             if let Some(token) = file.get_u32("tokenizer.ggml.eos_token_id") {
                 eos_tokens.push(token as i32);
             }
-            if config.k2.is_some()
+            if config.has::<llmcuda_model::K2Config>()
                 && let Some(tokens) = file.get_string_array("tokenizer.ggml.tokens")
                 && let Some(id) = tokens.iter().position(|t| t == "<|ifm|im_end|>")
             {
@@ -1024,7 +1027,7 @@ impl DeviceRuntime {
             None => None,
         };
 
-        let decision_head = if config.decision.is_some() {
+        let decision_head = if config.has::<llmcuda_model::DecisionConfig>() {
             let head = crate::block::decision::DecisionHead::load(
                 &ctx,
                 &stream,

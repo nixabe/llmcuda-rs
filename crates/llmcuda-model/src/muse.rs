@@ -27,6 +27,7 @@ use llmcuda_gguf::{GgufFile, GgufValue};
 
 use crate::config::{AttentionConfig, DenseFfnConfig, FfnConfig, GdnConfig, KvCacheTypes};
 use crate::gguf::ConfigLoadError;
+use crate::settings::{ModelSettings, Settings};
 use crate::{KvCacheType, ModelConfig};
 
 /// The architecture string.
@@ -128,6 +129,22 @@ impl MuseConfig {
         2 * KvCacheType::F16.row_bytes(kv_row)
             * self.ring_rows() as u64
             * self.sliding_count(layers) as u64
+    }
+}
+
+impl ModelSettings for MuseConfig {
+    /// The full layers, the ones with a cache that grows.
+    fn attention_layers(&self, config: &ModelConfig) -> u32 {
+        self.full_count(config.num_layers)
+    }
+
+    fn recurrent_layers(&self, _config: &ModelConfig) -> u32 {
+        0
+    }
+
+    /// The sliding layers' rings, in binary16 whatever `kv_cache` says.
+    fn fixed_bytes(&self, config: &ModelConfig) -> u64 {
+        self.ring_bytes(config.num_layers, config.attention.kv_row())
     }
 }
 
@@ -295,11 +312,7 @@ pub(crate) fn load(file: &GgufFile) -> Result<ModelConfig, ConfigLoadError> {
         native_context,
         yarn_context: native_context,
         has_mtp: false,
-        k2: None,
-        decision: None,
-        inkling: None,
-        qwen4: None,
-        muse: Some(muse),
+        settings: Settings::new(muse),
         kv_cache: KvCacheTypes::F16,
     };
     crate::verify::check_config(&config).map_err(|e| ConfigLoadError(e.to_string()))?;
@@ -342,7 +355,7 @@ mod tests {
             intermediate: 19_968,
         });
         c.kv_cache = KvCacheTypes::F16;
-        c.muse = Some(glimmer());
+        c.settings = Settings::new(glimmer());
         c
     }
 

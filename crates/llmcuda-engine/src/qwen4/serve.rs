@@ -69,8 +69,8 @@ use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_gguf::GgufFile;
 use llmcuda_grammar::ToolConstraint;
+use llmcuda_model::EngramStore;
 use llmcuda_model::ModelConfig;
-use llmcuda_model::config::EngramStore;
 use llmcuda_sched::request::{BatchDescription, NewRequest, RequestId};
 use smallvec::SmallVec;
 
@@ -205,7 +205,7 @@ impl Qwen4Runtime {
         if runtime.mmproj.is_some() && !Qwen4Model::SERVES_IMAGES {
             return Err(refuse("images in this build"));
         }
-        let placement = match config.qwen4 {
+        let placement = match config.get::<llmcuda_model::Qwen4Config>().copied() {
             Some(q4) => match q4.engram_store {
                 EngramStore::Device => EngramPlacement::Device,
                 EngramStore::Host => EngramPlacement::Host,
@@ -238,7 +238,8 @@ impl Qwen4Runtime {
         )?;
         model.cache_host_experts(&stream, runtime.host_expert_cache)?;
         if config
-            .qwen4
+            .get::<llmcuda_model::Qwen4Config>()
+            .copied()
             .is_some_and(|q4| q4.engram_store == EngramStore::MappedPreload)
         {
             let started = std::time::Instant::now();
@@ -368,7 +369,10 @@ impl Qwen4Runtime {
                 path,
                 &config,
                 runtime.max_image_patches,
-                config.qwen4.is_some_and(|q4| q4.vision_on_demand),
+                config
+                    .get::<llmcuda_model::Qwen4Config>()
+                    .copied()
+                    .is_some_and(|q4| q4.vision_on_demand),
             )?),
             None => None,
         };
@@ -736,7 +740,7 @@ impl ModelRuntime for Qwen4Runtime {
             let expected = self
                 .model
                 .config()
-                .qwen4
+                .get::<llmcuda_model::Qwen4Config>()
                 .and_then(|q4| q4.engram)
                 .map(|engram| engram.image_token as i32);
             let held = |image: &ImagePlacement| {

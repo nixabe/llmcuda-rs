@@ -437,7 +437,7 @@ fn gate_mtp(args: &mut Args, available: bool) {
 /// head is bound. Zero for a model without a head.
 #[cfg(feature = "qwen")]
 fn decision_head_bytes(file: &llmcuda_gguf::GgufFile, config: &ModelConfig) -> u64 {
-    if config.decision.is_none() {
+    if !config.has::<llmcuda_model::DecisionConfig>() {
         return 0;
     }
     file.tensors()
@@ -471,7 +471,7 @@ fn model_config_for(
     // of one copy: measured 1.4% over the file, budgeted at 2%. With bf16
     // projections (UD-Q8_K_XL) the decode-shaped copies are separate:
     // measured 4.6%, budgeted at 6%.
-    if config.inkling.is_some() {
+    if config.has::<llmcuda_model::InklingConfig>() {
         let on_disk = std::fs::metadata(path)
             .map_err(|e| format!("{}: {e}", path.display()))?
             .len();
@@ -502,7 +502,7 @@ fn qwen_model_config(
     // `--spec-type draft-mtp`, which loads it. The token embedding stays in
     // the file mapping; the n-gram table's share is taken off later, with the
     // rest of where it is held.
-    if config.qwen4.is_some() {
+    if config.has::<llmcuda_model::Qwen4Config>() {
         let mtp = format!("blk.{}.", config.num_layers);
         let mtp_available = file
             .tensor_bytes(&format!("{mtp}nextn.eh_proj.weight"))
@@ -522,7 +522,7 @@ fn qwen_model_config(
     }
     // `muse-glimmer` on the HIP engine, which uploads every tensor as the
     // file stores it but the token embedding, read from the file mapping.
-    if config.muse.is_some() {
+    if config.has::<llmcuda_model::MuseConfig>() {
         let weights_bytes = file
             .tensors()
             .iter()
@@ -554,7 +554,7 @@ fn qwen_model_config(
     // `muse-glimmer` has its own loader and no entry in the serving schema.
     // It uploads every tensor as the file stores it, the four input
     // projections of a layer stacked into one matrix: the file's tensors.
-    if config.muse.is_some() {
+    if config.has::<llmcuda_model::MuseConfig>() {
         let weights_bytes = file.tensors().iter().map(|t| t.n_bytes).sum();
         return Ok((
             config,
@@ -571,7 +571,7 @@ fn qwen_model_config(
     let directory = schema
         .resolve(file)
         .map_err(|e| format!("{}: {e:?}", path.display()))?;
-    let weights_bytes = if config.k2.is_some() {
+    let weights_bytes = if config.has::<llmcuda_model::K2Config>() {
         llmcuda_engine::DeviceWeights::k2_required_bytes(&directory)
     } else {
         llmcuda_engine::DeviceWeights::required_bytes(&directory)
@@ -721,13 +721,13 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     };
-    let is_k2 = model.k2.is_some();
-    let decisions = model.decision.is_some();
+    let is_k2 = model.has::<llmcuda_model::K2Config>();
+    let decisions = model.has::<llmcuda_model::DecisionConfig>();
     if decisions && args.decision_max_tokens == 0 {
         error!("--decision-max-tokens must be positive");
         return std::process::ExitCode::FAILURE;
     }
-    let is_inkling = model.inkling.is_some();
+    let is_inkling = model.has::<llmcuda_model::InklingConfig>();
     if is_inkling {
         // What its runtime does not do is refused here, by flag, rather
         // than at the first request.
@@ -743,7 +743,7 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     }
-    let is_muse = model.muse.is_some();
+    let is_muse = model.has::<llmcuda_model::MuseConfig>();
     if is_muse {
         // What its runtime does not do is refused here, by flag, rather
         // than at the first request.
@@ -759,7 +759,7 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     }
-    if let Some(m) = model.muse.as_mut() {
+    if let Some(m) = model.get_mut::<llmcuda_model::MuseConfig>() {
         m.vision_on_demand = args.mmproj_on_demand;
     }
     if args.spec_dflash_batched && !(is_muse && matches!(args.spec_type, SpecType::SpecDflash)) {
@@ -769,8 +769,8 @@ fn main() -> std::process::ExitCode {
         );
         return std::process::ExitCode::FAILURE;
     }
-    let is_qwen4 = model.qwen4.is_some();
-    if let Some(q4) = model.qwen4.as_mut() {
+    let is_qwen4 = model.has::<llmcuda_model::Qwen4Config>();
+    if let Some(q4) = model.get_mut::<llmcuda_model::Qwen4Config>() {
         // What its runtime does not do is refused here, by flag, rather
         // than at the first request.
         let refusal = match args.spec_type {
@@ -794,10 +794,10 @@ fn main() -> std::process::ExitCode {
         }
         q4.vision_on_demand = args.mmproj_on_demand;
         q4.engram_store = match args.engram {
-            EngramHome::Device => llmcuda_model::config::EngramStore::Device,
-            EngramHome::Host => llmcuda_model::config::EngramStore::Host,
-            EngramHome::Mapped => llmcuda_model::config::EngramStore::Mapped,
-            EngramHome::MappedPreload => llmcuda_model::config::EngramStore::MappedPreload,
+            EngramHome::Device => llmcuda_model::EngramStore::Device,
+            EngramHome::Host => llmcuda_model::EngramStore::Host,
+            EngramHome::Mapped => llmcuda_model::EngramStore::Mapped,
+            EngramHome::MappedPreload => llmcuda_model::EngramStore::MappedPreload,
         };
         if let Some(path) = &args.engram_table {
             let refusal = if cfg!(feature = "qwen") {
@@ -854,7 +854,7 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::FAILURE;
     }
     if args.host_expert_layers > 0 {
-        let why = if model.qwen4.is_none() {
+        let why = if !model.has::<llmcuda_model::Qwen4Config>() {
             Some(format!(
                 "a qwen4exp model's routed experts; {} is not one",
                 model.architecture
@@ -949,7 +949,7 @@ fn main() -> std::process::ExitCode {
                 llmcuda_model::InklingVisionConfig::from_gguf(&file, &model)
                     .map(http::VisionTower::Inkling)
                     .map_err(|e| e.to_string())
-            } else if model.muse.is_some() {
+            } else if model.has::<llmcuda_model::MuseConfig>() {
                 llmcuda_model::MuseVisionConfig::from_gguf(&file, &model)
                     .map(http::VisionTower::Muse)
                     .map_err(|e| e.to_string())
@@ -978,7 +978,7 @@ fn main() -> std::process::ExitCode {
     };
     // An inkling2_loop sequence's ring caches are sized by the widest pass,
     // and the pager counts them at that size.
-    if let Some(k) = model.inkling.as_mut() {
+    if let Some(k) = model.get_mut::<llmcuda_model::InklingConfig>() {
         k.serving_pass_rows = u32::try_from(args.prefill_chunk)
             .unwrap_or(u32::MAX)
             .clamp(1, k.serving_pass_rows);
@@ -1011,8 +1011,12 @@ fn main() -> std::process::ExitCode {
     }
     // qwen4exp's and muse-glimmer's q8_0 caches are the HIP forwards'; the
     // CUDA ones read f16.
-    let hip_q8 = (model.qwen4.is_some() || is_muse) && !cfg!(feature = "qwen");
-    if model.kv_cache.is_quantized() && !is_k2 && model.inkling.is_none() && !hip_q8 {
+    let hip_q8 = (model.has::<llmcuda_model::Qwen4Config>() || is_muse) && !cfg!(feature = "qwen");
+    if model.kv_cache.is_quantized()
+        && !is_k2
+        && !model.has::<llmcuda_model::InklingConfig>()
+        && !hip_q8
+    {
         error!(
             "cache            FAIL — --cache-type-k {} --cache-type-v {}: a q8_0 KV cache is \
              implemented for k2-horizon, inkling2_loop and (in the HIP build) qwen4exp and \
@@ -1021,7 +1025,9 @@ fn main() -> std::process::ExitCode {
         );
         return std::process::ExitCode::FAILURE;
     }
-    if (model.inkling.is_some() || model.qwen4.is_some() || is_muse)
+    if (model.has::<llmcuda_model::InklingConfig>()
+        || model.has::<llmcuda_model::Qwen4Config>()
+        || is_muse)
         && args.cache_type_k != args.cache_type_v
     {
         error!(
@@ -1232,7 +1238,7 @@ fn main() -> std::process::ExitCode {
         args.slots_per_worker,
         weights_bytes,
     );
-    if let Some(k) = model.inkling {
+    if let Some(k) = model.get::<llmcuda_model::InklingConfig>().copied() {
         match inkling_budget(&args, &model, k, matches!(speculation, Speculation::DFlash)) {
             Ok(budget) => budget.apply(&mut vram),
             Err(e) => {
@@ -1293,9 +1299,12 @@ fn main() -> std::process::ExitCode {
     }
     // The HIP build (without `qwen`) holds a `device` table in host memory:
     // its card has no room for it.
-    let engram_store = model.qwen4.map(|q4| q4.engram_store);
+    let engram_store = model
+        .get::<llmcuda_model::Qwen4Config>()
+        .copied()
+        .map(|q4| q4.engram_store);
     let off_device = match engram_store {
-        Some(llmcuda_model::config::EngramStore::Device) => cfg!(not(feature = "qwen")),
+        Some(llmcuda_model::EngramStore::Device) => cfg!(not(feature = "qwen")),
         Some(_) => true,
         None => false,
     };
@@ -1315,15 +1324,15 @@ fn main() -> std::process::ExitCode {
         info!(
             "\nengram           {:.2} GiB n-gram table {}",
             size::gib(table),
-            if engram_store == Some(llmcuda_model::config::EngramStore::MappedPreload) {
+            if engram_store == Some(llmcuda_model::EngramStore::MappedPreload) {
                 "read through the file mapping, read into the page cache at load"
-            } else if engram_store == Some(llmcuda_model::config::EngramStore::Mapped) {
+            } else if engram_store == Some(llmcuda_model::EngramStore::Mapped) {
                 "read through the file mapping"
             } else {
                 "held in host memory"
             }
         );
-    } else if model.qwen4.is_some() {
+    } else if model.has::<llmcuda_model::Qwen4Config>() {
         info!("\nengram           n-gram table held on the device");
     }
     if args.host_expert_layers > 0 {
@@ -1355,7 +1364,7 @@ fn main() -> std::process::ExitCode {
             );
         }
     }
-    if let Some(q4) = model.qwen4 {
+    if let Some(q4) = model.get::<llmcuda_model::Qwen4Config>().copied() {
         // The sparse-attention indexer: a key a block and attention layer
         // for every position served, and a score a block for each of the
         // 64 queries chosen for at once, at the deepest slot.

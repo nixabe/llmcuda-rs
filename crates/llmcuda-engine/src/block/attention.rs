@@ -116,6 +116,7 @@ use llmcuda_cuda::kernels::lm_head::{
 };
 use llmcuda_cuda::kernels::mma::{MMA_SPLIT_TOKENS, MmaError, MmaKernels};
 use llmcuda_gguf::{GgmlType, GgufFile};
+use llmcuda_model::K2Config;
 use llmcuda_model::config::{KvCacheType, ModelConfig};
 use llmcuda_model::weights::{Directory, Role};
 
@@ -810,9 +811,11 @@ impl AttnScratch {
         // K2-Horizon's mixer (`block::k2`) projects query and gate separately
         // and norms in place, so it never reads these four; at its 2048-token
         // pass they were 136 MiB.
-        let gated_attention_only = |len: usize| if config.k2.is_some() { 1 } else { len };
+        let gated_attention_only = |len: usize| {
+            if config.has::<K2Config>() { 1 } else { len }
+        };
         Ok(Self {
-            k2: if config.k2.is_some() {
+            k2: if config.has::<K2Config>() {
                 Some(super::k2::K2ValueScratch::new(stream, config, tokens)?)
             } else {
                 None

@@ -722,7 +722,8 @@ impl InklingModel {
     ) -> Res<Self> {
         let config = ModelConfig::from_gguf(file).map_err(|e| bad(e.to_string()))?;
         let k = config
-            .inkling
+            .get::<llmcuda_model::InklingConfig>()
+            .copied()
             .ok_or_else(|| bad("not an inkling2_loop file"))?;
         let moe = config.moe().ok_or_else(|| bad("no routed experts"))?;
         let n = config.hidden_size as usize;
@@ -992,7 +993,7 @@ impl InklingModel {
     /// tensor-core attention alone, which the launches check.
     pub fn set_sliding_cache(&mut self, q8: bool) {
         self.k.sliding_q8 = q8;
-        if let Some(k) = self.config.inkling.as_mut() {
+        if let Some(k) = self.config.get_mut::<llmcuda_model::InklingConfig>() {
             k.sliding_q8 = q8;
         }
     }

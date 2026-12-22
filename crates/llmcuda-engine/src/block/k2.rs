@@ -17,7 +17,7 @@ use llmcuda_cuda::kernels::{
     moe::{ExpertQuant, MoeGeometry, to_device_layout},
 };
 use llmcuda_gguf::{GgmlType, GgufFile};
-use llmcuda_model::{Directory, ModelConfig, Role};
+use llmcuda_model::{Directory, K2Config, ModelConfig, Role};
 use std::sync::Arc;
 
 /// Copy `host` to a device buffer allocated outside the stream-ordered pool,
@@ -259,7 +259,7 @@ impl K2ValueScratch {
         c: &ModelConfig,
         t: usize,
     ) -> Result<Self, AttentionBlockError> {
-        let k = c.k2.expect("K2 config");
+        let k = c.get::<K2Config>().copied().expect("K2 config");
         let top = k.values_per_token as usize;
         let rows = (c.attention.kv_heads * c.attention.head_dim) as usize;
         Ok(Self {
@@ -323,7 +323,7 @@ impl K2AttentionWeights {
         c: &ModelConfig,
         layer: u32,
     ) -> Result<Self, MoeBlockError> {
-        let k = c.k2.expect("K2 config");
+        let k = c.get::<K2Config>().copied().expect("K2 config");
         let p = |r| Projection::upload(stream, file, d, r, layer);
         let router = if layer >= k.leading_dense_layers {
             Some((
@@ -430,7 +430,7 @@ impl K2AttentionBlock {
         x: &CudaSlice<f32>,
     ) -> Result<(), AttentionBlockError> {
         let c = &self.config;
-        let k = c.k2.unwrap();
+        let k = c.get::<K2Config>().copied().unwrap();
         let ops = &self.kernels.ops;
         let w = &self.weights;
         ops.norm(
@@ -1028,7 +1028,7 @@ impl K2FfnBlock {
         g: MoeGeometry,
         eps: f32,
     ) -> Result<Self, MoeBlockError> {
-        let dense = c.k2.unwrap().dense_intermediate as usize;
+        let dense = c.get::<K2Config>().unwrap().dense_intermediate as usize;
         Ok(Self {
             ops: K2Kernels::new(ctx)?,
             geometry: g,
@@ -1121,7 +1121,7 @@ impl K2FfnBlock {
         out: &mut CudaSlice<f32>,
     ) -> Result<(), MoeBlockError> {
         let c = &self.config;
-        let k = c.k2.unwrap();
+        let k = c.get::<K2Config>().copied().unwrap();
         let g = self.geometry;
         if tokens != g.max_tokens {
             return Err(MoeBlockError::FfnKindMismatch {

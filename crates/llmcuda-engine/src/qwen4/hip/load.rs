@@ -13,8 +13,8 @@ use llmcuda_cuda::kernels::qwen4::{EngramShape, Indexer, Qwen4Kernels, Streams};
 use llmcuda_gguf::{GgmlType, GgufFile};
 use llmcuda_kernels::quant;
 use llmcuda_model::ModelConfig;
-use llmcuda_model::config::{EngramConfig, LayerKind};
 use llmcuda_model::weights::{Directory, Role, WeightSchema};
+use llmcuda_model::{EngramConfig, LayerKind};
 
 use super::{
     AttnWeights, EngramPlacement, EngramTable, EngramWeights, GdnWeights, Kernels, Mat, Mixer,
@@ -298,7 +298,7 @@ impl Qwen4Model {
         mtp: bool,
     ) -> Result<Self, Qwen4Error> {
         let mut config = ModelConfig::from_gguf(file).map_err(err)?;
-        if let Some(q4) = config.qwen4.as_mut() {
+        if let Some(q4) = config.get_mut::<llmcuda_model::Qwen4Config>() {
             q4.mtp_block = mtp;
         }
         Self::load_inner(
@@ -372,7 +372,8 @@ impl Qwen4Model {
         host_expert_layers: usize,
     ) -> Result<Self, Qwen4Error> {
         let q4 = config
-            .qwen4
+            .get::<llmcuda_model::Qwen4Config>()
+            .copied()
             .ok_or_else(|| err(format!("`{}` is not qwen4exp", config.architecture)))?;
         let moe_config = config
             .moe()

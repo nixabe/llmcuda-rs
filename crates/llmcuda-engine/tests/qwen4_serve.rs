@@ -97,10 +97,13 @@ fn requests_prefill_decode_and_complete_through_the_engine() {
     let mut model = ModelConfig::from_gguf(&file).expect("the configuration reads");
     drop(file);
     let on_host = std::env::var("LLMCUDA_QWEN4_ENGRAM").is_ok_and(|v| v == "host");
-    model.qwen4.as_mut().expect("qwen4exp").engram_store = if on_host {
-        llmcuda_model::config::EngramStore::Host
+    model
+        .get_mut::<llmcuda_model::Qwen4Config>()
+        .expect("qwen4exp")
+        .engram_store = if on_host {
+        llmcuda_model::EngramStore::Host
     } else {
-        llmcuda_model::config::EngramStore::Device
+        llmcuda_model::EngramStore::Device
     };
     println!(
         "n-gram table {}",
@@ -205,10 +208,13 @@ fn served() -> Option<(PathBuf, ModelConfig)> {
     let file = qwen4_common::model()?;
     let mut model = ModelConfig::from_gguf(&file).expect("the configuration reads");
     let on_host = std::env::var("LLMCUDA_QWEN4_ENGRAM").is_ok_and(|v| v == "host");
-    model.qwen4.as_mut().expect("qwen4exp").engram_store = if on_host {
-        llmcuda_model::config::EngramStore::Host
+    model
+        .get_mut::<llmcuda_model::Qwen4Config>()
+        .expect("qwen4exp")
+        .engram_store = if on_host {
+        llmcuda_model::EngramStore::Host
     } else {
-        llmcuda_model::config::EngramStore::Device
+        llmcuda_model::EngramStore::Device
     };
     Some((path, model))
 }
@@ -533,7 +539,8 @@ fn an_images_rows_stand_in_the_prompt() {
         llmcuda_model::VisionConfig::from_gguf(&file, &model).expect("a projector for this model")
     };
     let image_token = model
-        .qwen4
+        .get::<llmcuda_model::Qwen4Config>()
+        .copied()
         .and_then(|q4| q4.engram)
         .expect("an n-gram embedding")
         .image_token as i32;

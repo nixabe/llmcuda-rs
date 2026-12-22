@@ -312,7 +312,7 @@ fn synthetic_file(seed: u64) -> (GgufFile, ModelConfig, Vec<(String, Vec<f32>)>)
         .collect();
     let config = ModelConfig {
         hidden_size: HIDDEN as u32,
-        decision: Some(DecisionConfig {
+        settings: llmcuda_model::Settings::new(DecisionConfig {
             routing_layers: ROUTING as u32,
             joint_layers: JOINT as u32,
             heads: HEADS as u32,

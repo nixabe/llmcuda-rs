@@ -439,7 +439,7 @@ impl InklingRuntime {
         let max_pass_rows = runtime
             .prefill_chunk
             .min(InklingConfig::SERVING_PASS_ROWS as usize);
-        if let Some(k) = &config.inkling
+        if let Some(k) = &config.get::<llmcuda_model::InklingConfig>().copied()
             && (k.serving_pass_rows as usize) < max_pass_rows
         {
             return Err(refuse(
@@ -458,13 +458,22 @@ impl InklingRuntime {
         let mib = |bytes: u64| bytes as f64 / (1u64 << 20) as f64;
         let at_start = used(&ctx)?;
         let file = GgufFile::open(model_path)?;
-        let mut model = if config.inkling.is_some_and(|k| k.host_embeddings) {
+        let mut model = if config
+            .get::<llmcuda_model::InklingConfig>()
+            .copied()
+            .is_some_and(|k| k.host_embeddings)
+        {
             InklingModel::load_embeddings_on_host(&ctx, &stream, &file)?
         } else {
             InklingModel::load(&ctx, &stream, &file)?
         };
         model.set_kv_cache(config.kv_cache)?;
-        model.set_sliding_cache(config.inkling.is_some_and(|k| k.sliding_q8));
+        model.set_sliding_cache(
+            config
+                .get::<llmcuda_model::InklingConfig>()
+                .copied()
+                .is_some_and(|k| k.sliding_q8),
+        );
         if let Some((_, shape, _)) = &drafter {
             model.keep_features(&shape.target_layers)?;
         }
@@ -516,7 +525,8 @@ impl InklingRuntime {
         let dspark = match &drafter {
             Some((file, _, _)) => {
                 let full_keep = config
-                    .inkling
+                    .get::<llmcuda_model::InklingConfig>()
+                    .copied()
                     .map(|k| k.draft_context as usize)
                     .filter(|keep| *keep > 0);
                 let dspark = DSpark::load(
@@ -549,7 +559,11 @@ impl InklingRuntime {
                     .max_image_patches
                     .next_multiple_of(tower.merge_factor() as usize)
                     .max(tower.merge_factor() as usize);
-                let build = if config.inkling.is_some_and(|k| k.vision_on_demand) {
+                let build = if config
+                    .get::<llmcuda_model::InklingConfig>()
+                    .copied()
+                    .is_some_and(|k| k.vision_on_demand)
+                {
                     InklingVisionForward::on_demand
                 } else {
                     InklingVisionForward::new

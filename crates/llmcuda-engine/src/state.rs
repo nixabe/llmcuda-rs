@@ -497,7 +497,7 @@ impl SnapshotLayout {
         // and of values its next rows can still reach (in the rings'
         // format, keys and values together counted here in the f32 words
         // the pinned buffer is made of: a row's binary16-sized units).
-        if let Some(k) = config.inkling.as_ref() {
+        if let Some(k) = config.get::<llmcuda_model::InklingConfig>() {
             let layers = config.num_layers;
             let kv = config.attention.kv_heads as usize * config.attention.head_dim as usize;
             let ring_row = if k.sliding_q8 {
@@ -520,7 +520,7 @@ impl SnapshotLayout {
         // keys and values are the per-interval half, and what a resume needs
         // of a sliding layer is its ring's last window, keys and values
         // together in binary16 units, as `inkling2_loop`'s rings above.
-        if let Some(m) = config.muse.as_ref() {
+        if let Some(m) = config.get::<llmcuda_model::MuseConfig>() {
             let layers = config.num_layers;
             let kv = config.attention.kv_heads as usize * config.attention.head_dim as usize;
             return Self {
@@ -538,7 +538,7 @@ impl SnapshotLayout {
         // HIP forward keeps binary16 caches.
         #[cfg(not(feature = "qwen"))]
         assert!(
-            config.qwen4.is_some(),
+            config.has::<llmcuda_model::Qwen4Config>(),
             "this build of the engine serves inkling2_loop and qwen4exp only: \
              no snapshot layout for `{}`",
             config.architecture

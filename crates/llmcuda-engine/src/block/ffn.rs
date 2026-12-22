@@ -16,6 +16,7 @@ use std::sync::Arc;
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use llmcuda_cuda::kernels::moe::MoeGeometry;
 use llmcuda_gguf::GgufFile;
+use llmcuda_model::K2Config;
 use llmcuda_model::config::{FfnConfig, ModelConfig};
 use llmcuda_model::weights::Directory;
 
@@ -66,7 +67,7 @@ impl FfnLayerWeights {
         config: &ModelConfig,
         geometry: &MoeGeometry,
     ) -> Result<Self, MoeBlockError> {
-        if config.k2.is_some() {
+        if config.has::<K2Config>() {
             return Ok(Self::K2(super::k2::K2FfnWeights::upload(
                 stream, file, directory, config, layer,
             )?));
@@ -131,7 +132,7 @@ impl FfnBlock {
         geometry: MoeGeometry,
         eps: f32,
     ) -> Result<Self, MoeBlockError> {
-        if config.k2.is_some() {
+        if config.has::<K2Config>() {
             return Ok(Self::K2(super::k2::K2FfnBlock::new(
                 ctx, stream, config, geometry, eps,
             )?));

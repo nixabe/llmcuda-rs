@@ -16,7 +16,9 @@
 //!
 //! Start at [`ModelConfig`].
 
+mod architecture;
 pub mod budget;
+pub mod clef;
 pub mod config;
 pub mod dflash;
 pub mod dflash2;
@@ -24,24 +26,32 @@ pub mod dspark;
 pub mod gguf;
 pub mod inkling;
 pub mod inkling_vision;
+pub mod k2;
 mod metadata;
 pub mod muse;
 pub mod muse_vision;
+pub mod qwen4;
+pub mod settings;
 pub mod verify;
 pub mod vision;
 pub mod weights;
 
+pub use architecture::{ARCHITECTURES, Architecture, UnknownArchitecture};
+pub use clef::DecisionConfig;
 pub use config::{
-    AttentionConfig, DecisionConfig, DenseFfnConfig, EngramConfig, FfnConfig, GdnConfig, K2Config,
-    KvCacheType, KvCacheTypes, LayerKind, ModelConfig, MoeConfig, Qwen4Config, UnknownArchitecture,
+    AttentionConfig, DenseFfnConfig, FfnConfig, GdnConfig, KvCacheType, KvCacheTypes, LayerKind,
+    ModelConfig, MoeConfig,
 };
 pub use dflash::DFlashConfig;
 pub use dflash2::Dflash2Config;
 pub use dspark::DSparkConfig;
 pub use inkling::InklingConfig;
 pub use inkling_vision::InklingVisionConfig;
+pub use k2::K2Config;
 pub use muse::MuseConfig;
 pub use muse_vision::MuseVisionConfig;
+pub use qwen4::{EngramConfig, EngramStore, Qwen4Config};
+pub use settings::{ModelSettings, Settings};
 pub use vision::VisionConfig;
 pub use weights::{Directory, Role, Section, TensorSpec, WeightError, WeightSchema};
 

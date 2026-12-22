@@ -12,6 +12,8 @@
 
 use core::fmt;
 
+use crate::settings::{ModelSettings, Settings};
+
 /// Which kind of token mixer a layer uses.
 ///
 /// The two variants have fundamentally different cache behaviour, and keeping
@@ -107,6 +109,11 @@ impl AttentionConfig {
     /// Both K and V are stored, hence the factor of two.
     pub const fn kv_bytes_per_token_per_layer(&self, elem_size: u64) -> u64 {
         2 * self.kv_heads as u64 * self.head_dim as u64 * elem_size
+    }
+
+    /// Elements of one position's keys, or of its values.
+    pub const fn kv_row(&self) -> u64 {
+        self.kv_heads as u64 * self.head_dim as u64
     }
 
     /// Fraction of each head's dimensions that receive rotary embedding.
@@ -232,30 +239,6 @@ impl FfnConfig {
     }
 }
 
-/// A GGUF whose `general.architecture` no [`ModelConfig`] describes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UnknownArchitecture {
-    /// What the file declared.
-    pub declared: String,
-}
-
-impl fmt::Display for UnknownArchitecture {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let known: Vec<&str> = ModelConfig::KNOWN
-            .iter()
-            .map(|b| b().architecture)
-            .collect();
-        write!(
-            f,
-            "architecture `{}` is not implemented; this engine serves {}",
-            self.declared,
-            known.join(" and "),
-        )
-    }
-}
-
-impl core::error::Error for UnknownArchitecture {}
-
 /// Element format of one half (K or V) of the attention cache.
 ///
 /// `F16` stores every element as binary16. `Q8_0` stores llama.cpp's
@@ -360,224 +343,6 @@ impl KvCacheTypes {
     }
 }
 
-/// K2-Horizon semantics, separate from Qwen's hybrid geometry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct K2Config {
-    /// Dense FFN layers before the routed layers.
-    pub leading_dense_layers: u32,
-    /// Intermediate width of those dense layers.
-    pub dense_intermediate: u32,
-    /// Contiguous groups in each residual-stream RMS normalization.
-    pub norm_groups: u32,
-    /// Number of value projections available to the attention router.
-    pub value_experts: u32,
-    /// Value projections evaluated for each token.
-    pub values_per_token: u32,
-    /// IEEE fp32 bits of the selected route scale (keeps config equality exact).
-    pub route_scale_bits: u32,
-}
-
-impl K2Config {
-    /// Scale applied after normalizing the selected, unbiased probabilities.
-    pub fn route_scale(self) -> f32 {
-        f32::from_bits(self.route_scale_bits)
-    }
-}
-
-/// Most n-gram orders a file may declare (llama.cpp's `LLAMA_MAX_PLE_NGRAM`).
-pub const ENGRAM_MAX_NGRAM: usize = 8;
-/// Most hash heads a file may declare (llama.cpp's `LLAMA_MAX_PLE_HEADS`).
-pub const ENGRAM_MAX_HEADS: usize = 64;
-
-/// The n-gram hash embedding Qwen4 adds to the residual at one layer, the
-/// table Qwen calls Engram and llama.cpp calls PLE (`per_layer_token_embd`).
-///
-/// Every position hashes its last `2..=ngram` tokens, `heads_per_ngram`
-/// times each, and gathers one `row_dim`-wide row of the table per hash:
-///
-/// ```text
-/// mixed_n = (t[p] * m[0]) ^ ... ^ (t[p - n + 1] * m[n - 1])     (u64, wrapping)
-/// row     = mixed_n % head_rows[h] + head_offsets[h]
-/// ```
-///
-/// Read from `qwen4exp.ple.*`, following
-/// `llama_model_qwen4exp::load_arch_hparams` and
-/// `llm_graph_input_qwen4exp_ple::set_input` in llama.cpp's
-/// `src/models/qwen4exp.cpp`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EngramConfig {
-    /// The one layer whose input the embedding is added to.
-    pub layer: u32,
-    /// Longest n-gram hashed; orders `2..=ngram` each get their own heads.
-    pub ngram: u32,
-    /// Hash heads per n-gram order.
-    pub heads_per_ngram: u32,
-    /// Taps of the causal depthwise convolution over the gated value, which
-    /// is dilated by `ngram`.
-    pub conv_kernel: u32,
-    /// The token that resets the n-gram window and stands in for positions
-    /// before the sequence start.
-    pub eos_token: u32,
-    /// The token an image position hashes as.
-    pub image_token: u32,
-    /// Width of one table row.
-    pub row_dim: u32,
-    /// Rows the file's table holds; converters pad it past [`Self::min_rows`].
-    pub table_rows: u64,
-    /// One multiplier per position of the window, newest token first.
-    pub multipliers: [u64; ENGRAM_MAX_NGRAM],
-    /// First table row of each head's range.
-    pub head_offsets: [u32; ENGRAM_MAX_HEADS],
-    /// Rows in each head's range, the modulus of its hash.
-    pub head_rows: [u32; ENGRAM_MAX_HEADS],
-}
-
-impl EngramConfig {
-    /// Hash heads in all: `(ngram - 1) * heads_per_ngram`.
-    pub const fn heads(&self) -> u32 {
-        (self.ngram - 1) * self.heads_per_ngram
-    }
-
-    /// Width of one position's gathered embedding, every head concatenated.
-    pub const fn embedding_dim(&self) -> u32 {
-        self.heads() * self.row_dim
-    }
-
-    /// Table rows the head ranges reach; the file's table may be padded past it.
-    pub fn min_rows(&self) -> u64 {
-        (0..self.heads() as usize)
-            .map(|h| u64::from(self.head_offsets[h]) + u64::from(self.head_rows[h]))
-            .max()
-            .unwrap_or(0)
-    }
-
-    /// Positions of convolution history a sequence carries:
-    /// `(conv_kernel - 1) * ngram`.
-    pub const fn conv_history(&self) -> u32 {
-        (self.conv_kernel - 1) * self.ngram
-    }
-
-    /// The table rows one position gathers, in head order.
-    ///
-    /// `window` is the position's own token followed by its predecessors,
-    /// newest first, `ngram` entries long; `None` is a position before the
-    /// sequence start. An end-of-sequence token among the predecessors hides
-    /// itself and everything older, which all read as that token; the
-    /// position's own token never cuts its window.
-    pub fn rows(&self, window: &[Option<u32>], out: &mut [u32]) {
-        let n = self.ngram as usize;
-        assert_eq!(window.len(), n, "one window entry per n-gram position");
-        assert_eq!(out.len(), self.heads() as usize, "one row per head");
-        let mut ctx = [0u64; ENGRAM_MAX_NGRAM];
-        ctx[0] = u64::from(window[0].expect("a position has its own token"));
-        let mut cut = false;
-        for s in 1..n {
-            cut = cut || window[s].is_none_or(|t| t == self.eos_token);
-            ctx[s] = u64::from(if cut {
-                self.eos_token
-            } else {
-                window[s].expect("checked above")
-            });
-        }
-        let per = self.heads_per_ngram as usize;
-        let mut mixed = ctx[0].wrapping_mul(self.multipliers[0]);
-        for order in 2..=n {
-            mixed ^= ctx[order - 1].wrapping_mul(self.multipliers[order - 1]);
-            for g in 0..per {
-                let h = (order - 2) * per + g;
-                out[h] = (mixed % u64::from(self.head_rows[h])) as u32 + self.head_offsets[h];
-            }
-        }
-    }
-}
-
-/// What `qwen4exp` adds to the Qwen3.5 hybrid layout.
-///
-/// Read from `qwen4exp.hyper_connection.*`, `qwen4exp.attention.indexer.*`
-/// and `qwen4exp.attention.compress_ratios`, following
-/// `llama_model_qwen4exp::load_arch_hparams`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Qwen4Config {
-    /// Parallel residual streams. Each block reads a gated mean of them and
-    /// writes its output back to every stream with a per-stream weight; there
-    /// are no layer norms and no output norm.
-    pub streams: u32,
-    /// Bottleneck width of the stream mixers.
-    pub mixer_rank: u32,
-    /// Query heads of the sparse-attention indexer, over one shared key head.
-    pub indexer_heads: u32,
-    /// Width of an indexer head.
-    pub indexer_head_dim: u32,
-    /// Most positions an attention layer reads besides its incomplete last
-    /// block: the indexer keeps the best `sparse_budget / sparse_block` blocks.
-    pub sparse_budget: u32,
-    /// Positions per indexer block, in sequence order.
-    pub sparse_block: u32,
-    /// The n-gram hash embedding, when the file has one.
-    pub engram: Option<EngramConfig>,
-    /// Where the n-gram table is held. A serving choice, not a property of
-    /// the file: the table is a third of the weights and a position reads
-    /// sixteen rows of it.
-    pub engram_store: EngramStore,
-    /// Whether the vision tower is put on the device only while a
-    /// request's images are encoded. A serving choice.
-    pub vision_on_demand: bool,
-    /// Whether the MTP block is loaded, to draft with. A serving choice:
-    /// it is weights and a cache the trunk does not need.
-    pub mtp_block: bool,
-}
-
-/// Where a `qwen4exp` model's n-gram table is held while serving.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum EngramStore {
-    /// In device memory, with the rest of the weights.
-    #[default]
-    Device,
-    /// Copied into host memory at load.
-    Host,
-    /// Read through the file's memory mapping: from the page cache, or from
-    /// the disk on a miss. Costs no memory of its own, so a table larger
-    /// than the host's free memory can serve from an SSD.
-    Mapped,
-    /// As [`Self::Mapped`], with the whole table read into the page cache
-    /// at load rather than a page at a time by the first requests. The page
-    /// cache is shared, so every worker and process that maps the same
-    /// file reads one copy; the OS may still drop it under memory pressure.
-    MappedPreload,
-}
-
-impl Qwen4Config {
-    /// Width of the residual: every stream side by side.
-    pub const fn residual_dim(&self, hidden: u32) -> u32 {
-        self.streams * hidden
-    }
-}
-
-/// A decision head over the backbone's final hidden states (Cloudflare's
-/// `clef`): no text is generated, every answer option gets one score.
-///
-/// Read from `clef.decision.*` and `clef.attention.layer_norm_epsilon`,
-/// following llama.cpp's `llama_model_clef::load_arch_hparams`. The head's
-/// width and feed-forward width are tensor shapes, checked when it loads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DecisionConfig {
-    /// Leading evidence-routing blocks (option queries read the prompt).
-    pub routing_layers: u32,
-    /// Joint decoder blocks after them (questions read each other and the prompt).
-    pub joint_layers: u32,
-    /// Attention heads inside the head.
-    pub heads: u32,
-    /// IEEE fp32 bits of the head's LayerNorm epsilon (keeps config equality exact).
-    pub layer_norm_eps_bits: u32,
-}
-
-impl DecisionConfig {
-    /// The head's `torch.nn.LayerNorm` epsilon.
-    pub fn layer_norm_eps(self) -> f32 {
-        f32::from_bits(self.layer_norm_eps_bits)
-    }
-}
-
 /// Complete structural description of the model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelConfig {
@@ -619,18 +384,9 @@ pub struct ModelConfig {
     pub yarn_context: u32,
     /// Whether the model ships a trained multi-token-prediction head.
     pub has_mtp: bool,
-    /// Architecture-specific MoVA and mixed-FFN semantics.
-    pub k2: Option<K2Config>,
-    /// A decision head in place of text generation (`clef`).
-    pub decision: Option<DecisionConfig>,
-    /// The looped architecture's geometry (`inkling2_loop`).
-    pub inkling: Option<crate::inkling::InklingConfig>,
-    /// Hyper-connection streams, sparse attention and the n-gram embedding
-    /// (`qwen4exp`).
-    pub qwen4: Option<Qwen4Config>,
-    /// The sliding/full attention pattern, rotary base and logit soft cap
-    /// (`muse-glimmer`).
-    pub muse: Option<crate::muse::MuseConfig>,
+    /// What this model adds to the geometry above, for the models that add
+    /// anything: read with [`Self::get`].
+    pub settings: Settings,
     /// The attention cache's element format. A serving choice; see
     /// [`KvCacheTypes`].
     pub kv_cache: KvCacheTypes,
@@ -673,11 +429,7 @@ impl ModelConfig {
             native_context: 262_144,
             yarn_context: 1_010_000,
             has_mtp: true,
-            k2: None,
-            decision: None,
-            inkling: None,
-            qwen4: None,
-            muse: None,
+            settings: Settings::NONE,
             kv_cache: KvCacheTypes::F16,
         }
     }
@@ -734,11 +486,7 @@ impl ModelConfig {
             native_context: 262_144,
             yarn_context: 1_010_000,
             has_mtp: true,
-            k2: None,
-            decision: None,
-            inkling: None,
-            qwen4: None,
-            muse: None,
+            settings: Settings::NONE,
             kv_cache: KvCacheTypes::F16,
         }
     }
@@ -751,7 +499,7 @@ impl ModelConfig {
     ];
 
     /// IFM's published K2-Horizon-MoVA-36B-A4B configuration.
-    pub const fn k2_horizon_36b_a4b() -> Self {
+    pub fn k2_horizon_36b_a4b() -> Self {
         Self {
             name: "K2-Horizon-MoVA-36B-A4B",
             architecture: "k2-horizon",
@@ -784,7 +532,7 @@ impl ModelConfig {
             native_context: 524_288,
             yarn_context: 524_288,
             has_mtp: false,
-            k2: Some(K2Config {
+            settings: Settings::new(crate::K2Config {
                 leading_dense_layers: 3,
                 dense_intermediate: 6144,
                 norm_groups: 2,
@@ -792,25 +540,28 @@ impl ModelConfig {
                 values_per_token: 4,
                 route_scale_bits: 2.5f32.to_bits(),
             }),
-            decision: None,
-            inkling: None,
-            qwen4: None,
-            muse: None,
             kv_cache: KvCacheTypes::F16,
         }
     }
 
     /// Feed-forward geometry at a particular trunk layer.
-    pub const fn ffn_for_layer(&self, layer: u32) -> FfnConfig {
-        if let Some(k) = self.k2
-            && layer < k.leading_dense_layers
-        {
-            FfnConfig::Dense(DenseFfnConfig {
-                intermediate: k.dense_intermediate,
-            })
-        } else {
-            self.ffn
-        }
+    pub fn ffn_for_layer(&self, layer: u32) -> FfnConfig {
+        self.settings.model().ffn_for_layer(self, layer)
+    }
+
+    /// This model's own settings, if they are a `T`.
+    pub fn get<T: ModelSettings>(&self) -> Option<&T> {
+        self.settings.get()
+    }
+
+    /// As [`Self::get`], to change a serving choice among them.
+    pub fn get_mut<T: ModelSettings>(&mut self) -> Option<&mut T> {
+        self.settings.get_mut()
+    }
+
+    /// Whether this model's own settings are a `T`.
+    pub fn has<T: ModelSettings>(&self) -> bool {
+        self.get::<T>().is_some()
     }
 
     /// The reference preset for an architecture, for examples and tests.
@@ -903,35 +654,23 @@ impl ModelConfig {
     ///
     /// Only these count toward per-token cache capacity.
     ///
-    /// For `inkling2_loop` these are its cache slots, one per layer
-    /// application; how many of them grow is
+    /// A model that runs a layer more than once counts it as often: one per
+    /// cache it holds. How many of them grow is
     /// [`Self::kv_cache_bytes_per_token`]'s business.
-    pub const fn num_attention_layers(&self) -> u32 {
-        if let Some(m) = &self.muse {
-            return m.full_count(self.num_layers);
-        }
-        match &self.inkling {
-            Some(k) => k.slots(self.num_layers),
-            None => self.num_layers / self.pattern_period,
-        }
+    pub fn num_attention_layers(&self) -> u32 {
+        self.settings.model().attention_layers(self)
     }
 
     /// Number of layers holding fixed-size recurrent state.
-    pub const fn num_gdn_layers(&self) -> u32 {
-        if self.muse.is_some() {
-            return 0;
-        }
-        match &self.inkling {
-            Some(_) => 0,
-            None => self.num_layers - self.num_attention_layers(),
-        }
+    pub fn num_gdn_layers(&self) -> u32 {
+        self.settings.model().recurrent_layers(self)
     }
 
     /// Bytes of KV cache consumed per token across all attention layers.
     ///
     /// At f16 this is 20,480 B/token — the term that comes to dominate decode
     /// bandwidth past roughly 100K context. See `docs/MODEL.md`.
-    pub const fn kv_bytes_per_token(&self, elem_size: u64) -> u64 {
+    pub fn kv_bytes_per_token(&self, elem_size: u64) -> u64 {
         self.attention.kv_bytes_per_token_per_layer(elem_size) * self.num_attention_layers() as u64
     }
 
@@ -941,18 +680,12 @@ impl ModelConfig {
     /// Equal to `kv_bytes_per_token(2)` when both halves are binary16; with
     /// both at `Q8_0` it is 17/32 of that.
     ///
-    /// For `inkling2_loop` only the full-attention slots grow with the
-    /// sequence; the sliding ones are rings, counted per sequence by
-    /// [`Self::gdn_state_bytes_per_sequence`].
-    pub const fn kv_cache_bytes_per_token(&self) -> u64 {
-        let row = self.attention.kv_heads as u64 * self.attention.head_dim as u64;
-        // `muse-glimmer`'s are its full layers, which
-        // `num_attention_layers` already counts alone.
-        let growing = match &self.inkling {
-            Some(k) => k.full_slots(self.num_layers),
-            None => self.num_attention_layers(),
-        };
-        (self.kv_cache.k.row_bytes(row) + self.kv_cache.v.row_bytes(row)) * growing as u64
+    /// Only the caches that grow with the sequence: one of fixed size is
+    /// counted per sequence by [`Self::gdn_state_bytes_per_sequence`].
+    pub fn kv_cache_bytes_per_token(&self) -> u64 {
+        let row = self.attention.kv_row();
+        (self.kv_cache.k.row_bytes(row) + self.kv_cache.v.row_bytes(row))
+            * u64::from(self.settings.model().growing_layers(self))
     }
 
     /// Bytes of recurrent state held per sequence across all GDN layers.
@@ -960,40 +693,18 @@ impl ModelConfig {
     /// Constant in sequence length: about 60 MiB per slot.
     ///
     /// This is the cache's second group: what a sequence holds whatever its
-    /// length. `inkling2_loop` has no recurrent layers, and its second
-    /// group is the sliding slots' ring caches — fixed, and at ~16 MiB a
-    /// slot a different page size from an attention block, which is what
-    /// the two groups are for.
-    pub const fn gdn_state_bytes_per_sequence(&self) -> u64 {
-        // `muse-glimmer`'s second group is its sliding layers' rings, in
-        // binary16 whatever `kv_cache` says.
-        if let Some(m) = &self.muse {
-            let row = self.attention.kv_heads as u64 * self.attention.head_dim as u64;
-            return m.ring_bytes(self.num_layers, row);
-        }
-        match &self.inkling {
-            Some(k) => {
-                // The rings' format is their own: binary16 whatever
-                // `kv_cache` says, unless `sliding_q8`.
-                let row = self.attention.kv_heads as u64 * self.attention.head_dim as u64;
-                let format = if k.sliding_q8 {
-                    KvCacheType::Q8_0
-                } else {
-                    KvCacheType::F16
-                };
-                2 * format.row_bytes(row)
-                    * k.ring_rows() as u64
-                    * k.sliding_slots(self.num_layers) as u64
-            }
-            None => self.gdn.state_bytes_per_layer() * self.num_gdn_layers() as u64,
-        }
+    /// length. A model without recurrent layers may still have one, the ring
+    /// caches of its sliding-window layers, at a different page size from an
+    /// attention block, which is what the two groups are for.
+    pub fn gdn_state_bytes_per_sequence(&self) -> u64 {
+        self.settings.model().fixed_bytes(self)
     }
 
     /// Total parameters held in feed-forward weights across all layers.
     ///
     /// The bulk of either model: about 32.2B of 34.2B on Qwen3.6-35B-A3B,
     /// about 17.1B of 26.9B on Qwen3.8-27B.
-    pub const fn total_ffn_params(&self) -> u64 {
+    pub fn total_ffn_params(&self) -> u64 {
         {
             let mut total = 0;
             let mut layer = 0;
@@ -1015,7 +726,7 @@ impl ModelConfig {
     /// whole design exploits — and the entire MLP on the dense one, which is
     /// why the dense model reads roughly 6x the FFN weight per token despite
     /// being the smaller file.
-    pub const fn active_ffn_params(&self) -> u64 {
+    pub fn active_ffn_params(&self) -> u64 {
         {
             let mut total = 0;
             let mut layer = 0;
@@ -1067,24 +778,7 @@ impl ModelConfig {
                     let conv = (2 * qk_dim + v_dim) * u64::from(g.conv_kernel);
                     proj + gates + conv
                 }
-                LayerKind::GatedAttention => {
-                    let a = &self.attention;
-                    let q_dim = u64::from(a.q_heads) * u64::from(a.head_dim);
-                    let kv_dim = u64::from(a.kv_heads) * u64::from(a.head_dim);
-                    // q, k, v, output projections, plus the output gate.
-                    if let Some(k) = self.k2 {
-                        let values = if layer < k.leading_dense_layers {
-                            1
-                        } else {
-                            u64::from(k.value_experts)
-                        };
-                        h * (2 * q_dim + kv_dim + values * kv_dim)
-                            + q_dim * h
-                            + if values > 1 { h * values } else { 0 }
-                    } else {
-                        h * (q_dim + 2 * kv_dim) + q_dim * h + h * q_dim
-                    }
-                }
+                LayerKind::GatedAttention => self.settings.model().attention_params(self, layer),
             };
             // MoE router: hidden -> num_experts, on every layer. The dense
             // model has no router at all, not a router of width one.
@@ -1106,14 +800,7 @@ impl ModelConfig {
     /// Active experts, the LM head, and all projections — the numerator of the
     /// weight-bandwidth term in `docs/MODEL.md`.
     pub fn active_params_per_token(&self) -> u64 {
-        let mut projections = self.projection_params();
-        if let Some(k) = self.k2 {
-            // All value experts are resident, but each token reads only top-k.
-            projections -= u64::from(self.num_layers - k.leading_dense_layers)
-                * u64::from(k.value_experts - k.values_per_token)
-                * u64::from(self.hidden_size)
-                * u64::from(self.attention.kv_heads * self.attention.head_dim);
-        }
+        let projections = self.projection_params() - self.settings.model().idle_params(self);
         self.active_ffn_params() + self.lm_head_params() + projections
     }
 }

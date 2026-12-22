@@ -109,7 +109,7 @@ impl Dflash2Config {
     ) -> Result<Self, ConfigLoadError> {
         let m = Metadata(file);
         m.text("general.architecture", crate::dflash::DFLASH_ARCHITECTURE)?;
-        if target.qwen4.is_none() && target.muse.is_none() {
+        if !target.has::<crate::Qwen4Config>() && !target.has::<crate::MuseConfig>() {
             return Err(Metadata::error(
                 "general.architecture",
                 "DFlash2 drafts here for a qwen4exp or muse-glimmer target",
@@ -184,7 +184,7 @@ impl Dflash2Config {
             }
         };
         // Each target's path runs one form of the block.
-        if causal != target.qwen4.is_some() {
+        if causal != target.has::<crate::Qwen4Config>() {
             return Err(Metadata::error(
                 "dflash.attention.causal",
                 if causal {

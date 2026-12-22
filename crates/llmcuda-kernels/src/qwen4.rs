@@ -61,7 +61,10 @@ impl Hparams {
     }
 
     fn streams(&self) -> usize {
-        self.config.qwen4.expect("a qwen4exp config").streams as usize
+        self.config
+            .get::<llmcuda_model::Qwen4Config>()
+            .expect("a qwen4exp config")
+            .streams as usize
     }
 }
 
@@ -452,7 +455,12 @@ impl Run<'_> {
     /// `build_qsa_sel`: what each position reads.
     fn selection(&self, layer: usize, x: &[f32], tap: Tap<'_>) -> Vec<Vec<usize>> {
         let n = self.h.n();
-        let q4 = self.h.config.qwen4.expect("a qwen4exp config");
+        let q4 = self
+            .h
+            .config
+            .get::<llmcuda_model::Qwen4Config>()
+            .copied()
+            .expect("a qwen4exp config");
         let (heads, d) = (q4.indexer_heads as usize, q4.indexer_head_dim as usize);
         let (block, budget) = (q4.sparse_block as usize, q4.sparse_budget as usize);
         let t = self.tokens;
@@ -656,7 +664,11 @@ pub fn layer(
     tap: Tap<'_>,
 ) {
     let n = h.n();
-    let q4 = h.config.qwen4.expect("a qwen4exp config");
+    let q4 = h
+        .config
+        .get::<llmcuda_model::Qwen4Config>()
+        .copied()
+        .expect("a qwen4exp config");
     let run = Run {
         h,
         w,
@@ -809,10 +821,10 @@ mod tests {
     }
 
     fn engram_config() -> EngramConfig {
-        let mut multipliers = [0u64; llmcuda_model::config::ENGRAM_MAX_NGRAM];
+        let mut multipliers = [0u64; llmcuda_model::qwen4::ENGRAM_MAX_NGRAM];
         multipliers[..3].copy_from_slice(&[7, 11, 13]);
-        let mut head_offsets = [0u32; llmcuda_model::config::ENGRAM_MAX_HEADS];
-        let mut head_rows = [0u32; llmcuda_model::config::ENGRAM_MAX_HEADS];
+        let mut head_offsets = [0u32; llmcuda_model::qwen4::ENGRAM_MAX_HEADS];
+        let mut head_rows = [0u32; llmcuda_model::qwen4::ENGRAM_MAX_HEADS];
         head_offsets[..2].copy_from_slice(&[0, 100]);
         head_rows[..2].copy_from_slice(&[97, 89]);
         EngramConfig {

@@ -31,7 +31,7 @@ fn served_config(file: &llmcuda_gguf::GgufFile) -> ModelConfig {
     let mut model = ModelConfig::from_gguf(file).expect("the configuration reads");
     model.kv_cache = llmcuda_model::KvCacheTypes::from_env().expect("cache types parse");
     if let (Some(k), Ok(swa)) = (
-        model.inkling.as_mut(),
+        model.get_mut::<llmcuda_model::InklingConfig>(),
         std::env::var("LLMCUDA_CACHE_TYPE_SWA"),
     ) {
         let swa: llmcuda_model::KvCacheType = swa.parse().expect("LLMCUDA_CACHE_TYPE_SWA");
@@ -557,8 +557,7 @@ fn a_trained_drafter_emits_the_tokens_plain_decoding_does() {
     let plain = serve(&model, Speculation::None, 0, &prompts, TOKENS);
     let mut bounded = model.clone();
     bounded
-        .inkling
-        .as_mut()
+        .get_mut::<llmcuda_model::InklingConfig>()
         .expect("an inkling2_loop model")
         .draft_context = 24;
     for (name, config) in [("every position", &model), ("24 positions", &bounded)] {

@@ -506,7 +506,8 @@ impl DecisionHead {
         config: &ModelConfig,
     ) -> Result<HeadWeights, DecisionHeadError> {
         let decision = config
-            .decision
+            .get::<llmcuda_model::DecisionConfig>()
+            .copied()
             .ok_or_else(|| weights_err("the model declares no decision head"))?;
         let hidden = config.hidden_size as usize;
         let heads = decision.heads as usize;

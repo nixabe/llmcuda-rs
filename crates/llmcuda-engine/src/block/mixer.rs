@@ -7,7 +7,7 @@ use super::k2::{K2AttentionBlock, K2AttentionKernels, K2AttentionWeights};
 use crate::DeviceWeights;
 use cudarc::driver::{CudaContext, CudaEvent, CudaSlice, CudaStream};
 use llmcuda_gguf::GgufFile;
-use llmcuda_model::{Directory, ModelConfig};
+use llmcuda_model::{Directory, K2Config, ModelConfig};
 use std::sync::Arc;
 
 pub(crate) enum MixerKernelSet {
@@ -20,7 +20,7 @@ impl MixerKernelSet {
         c: &ModelConfig,
         tokens: usize,
     ) -> Result<Self, AttentionBlockError> {
-        if c.k2.is_some() {
+        if c.has::<K2Config>() {
             Ok(Self::K2(Arc::new(K2AttentionKernels::new(ctx, c)?)))
         } else {
             Ok(Self::Qwen(Arc::new(AttentionKernelSet::new(

@@ -58,7 +58,7 @@ fn served() -> Option<(PathBuf, ModelConfig)> {
     let file = GgufFile::open(&path).expect("the model parses");
     let model = ModelConfig::from_gguf(&file).expect("the configuration reads");
     assert!(
-        model.muse.is_some(),
+        model.has::<llmcuda_model::MuseConfig>(),
         "{} is not muse-glimmer",
         path.display()
     );

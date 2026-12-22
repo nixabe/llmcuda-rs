@@ -134,7 +134,10 @@ fn floats(file: &GgufFile, name: &str) -> Vec<f32> {
 /// stream after each layer, `[layers][t][hidden]`, and the logits, `[t]
 /// [vocab]`, scaled and capped.
 fn reference(file: &GgufFile, config: &ModelConfig, tokens: &[u32]) -> (Vec<Vec<f32>>, Vec<f32>) {
-    let m: MuseConfig = config.muse.expect("muse-glimmer");
+    let m: MuseConfig = config
+        .get::<llmcuda_model::MuseConfig>()
+        .copied()
+        .expect("muse-glimmer");
     let hd = config.hidden_size as usize;
     let (qh, kvh) = (
         config.attention.q_heads as usize,

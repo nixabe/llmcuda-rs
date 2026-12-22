@@ -17,8 +17,10 @@
 
 use llmcuda_gguf::{GgufFile, GgufValue};
 
+use crate::KvCacheType;
 use crate::config::{AttentionConfig, FfnConfig, GdnConfig, KvCacheTypes, ModelConfig, MoeConfig};
 use crate::gguf::ConfigLoadError;
+use crate::settings::{ModelSettings, Settings};
 
 /// The architecture string.
 pub const ARCHITECTURE: &str = "inkling2_loop";
@@ -143,6 +145,35 @@ impl InklingConfig {
         } else {
             self.loop_start + (slot - layers) % (self.loop_end - self.loop_start)
         }
+    }
+}
+
+impl ModelSettings for InklingConfig {
+    /// The cache slots, one per layer application.
+    fn attention_layers(&self, config: &ModelConfig) -> u32 {
+        self.slots(config.num_layers)
+    }
+
+    /// The full-attention slots; the sliding ones are rings.
+    fn growing_layers(&self, config: &ModelConfig) -> u32 {
+        self.full_slots(config.num_layers)
+    }
+
+    fn recurrent_layers(&self, _config: &ModelConfig) -> u32 {
+        0
+    }
+
+    /// The sliding slots' ring caches, whose format is their own: binary16
+    /// whatever `kv_cache` says, unless `sliding_q8`.
+    fn fixed_bytes(&self, config: &ModelConfig) -> u64 {
+        let format = if self.sliding_q8 {
+            KvCacheType::Q8_0
+        } else {
+            KvCacheType::F16
+        };
+        2 * format.row_bytes(config.attention.kv_row())
+            * u64::from(self.ring_rows())
+            * u64::from(self.sliding_slots(config.num_layers))
     }
 }
 
@@ -347,11 +378,7 @@ pub(crate) fn load(file: &GgufFile) -> Result<ModelConfig, ConfigLoadError> {
         native_context,
         yarn_context: native_context,
         has_mtp: false,
-        k2: None,
-        decision: None,
-        inkling: Some(inkling),
-        qwen4: None,
-        muse: None,
+        settings: Settings::new(inkling),
         kv_cache: KvCacheTypes::F16,
     };
     crate::verify::check_config(&config).map_err(|e| ConfigLoadError(e.to_string()))?;
@@ -445,7 +472,7 @@ mod tests {
             rope_dim: 0,
         };
         c.kv_cache = KvCacheTypes::F16;
-        c.inkling = Some(mini());
+        c.settings = Settings::new(mini());
         assert_eq!(c.num_attention_layers(), 48);
         assert_eq!(c.num_gdn_layers(), 0);
         // 8 KV heads x 128 x 2 bytes, keys and values, eight slots.
@@ -453,7 +480,7 @@ mod tests {
         assert_eq!(c.gdn_state_bytes_per_sequence(), 40 * 4096 * 4096);
         assert_eq!(c.gdn_state_bytes_per_sequence(), 640 << 20);
         // q8_0 rings: 1,088 bytes a row of eight heads, 17/32 of that.
-        c.inkling = Some(InklingConfig {
+        c.settings = Settings::new(InklingConfig {
             sliding_q8: true,
             ..mini()
         });

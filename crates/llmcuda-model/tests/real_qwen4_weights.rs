@@ -108,7 +108,10 @@ fn the_qwen4_geometry_is_what_the_model_card_states() {
     assert_eq!(c.native_context, 1_048_576);
     assert!(c.has_mtp);
 
-    let q = c.qwen4.expect("qwen4exp additions");
+    let q = c
+        .get::<llmcuda_model::Qwen4Config>()
+        .copied()
+        .expect("qwen4exp additions");
     assert_eq!((q.streams, q.mixer_rank), (4, 256));
     assert_eq!((q.indexer_heads, q.indexer_head_dim), (4, 128));
     assert_eq!((q.sparse_budget, q.sparse_block), (2048, 4));

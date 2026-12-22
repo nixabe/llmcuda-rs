@@ -450,7 +450,7 @@ impl WeightSchema {
 
         // Qwen4 keeps `streams` residual streams side by side and mixes them
         // through a `rank`-wide bottleneck before every block and the head.
-        let q4 = config.qwen4;
+        let q4 = config.get::<crate::Qwen4Config>().copied();
         let wide = q4.map_or(0, |q| u64::from(q.residual_dim(config.hidden_size)));
         let rank = q4.map_or(0, |q| u64::from(q.mixer_rank));
         let streams = q4.map_or(0, |q| u64::from(q.streams));
@@ -498,7 +498,7 @@ impl WeightSchema {
             } else {
                 push(Role::InputNorm, l, vec![hidden]);
                 push(
-                    if config.k2.is_some() {
+                    if config.has::<crate::K2Config>() {
                         Role::K2FfnNorm
                     } else {
                         Role::PostMixerNorm
@@ -532,7 +532,7 @@ impl WeightSchema {
                 LayerKind::GatedAttention => {
                     // Packed query + output gate: two `head_dim` slices per
                     // head, interleaved. See the module docs.
-                    if let Some(k) = config.k2 {
+                    if let Some(k) = config.get::<crate::K2Config>().copied() {
                         push(Role::AttnQ, l, vec![hidden, q_dim]);
                         push(Role::AttnGate, l, vec![hidden, q_dim]);
                         if layer >= k.leading_dense_layers {
@@ -604,7 +604,7 @@ impl WeightSchema {
                     push(Role::MoeGateExps, l, vec![hidden, ff, experts]);
                     push(Role::MoeUpExps, l, vec![hidden, ff, experts]);
                     push(Role::MoeDownExps, l, vec![ff, hidden, experts]);
-                    if config.k2.is_some() {
+                    if config.has::<crate::K2Config>() {
                         push(Role::MoeRouterBias, l, vec![experts]);
                     } else {
                         push(Role::MoeSharedGateInp, l, vec![hidden]);

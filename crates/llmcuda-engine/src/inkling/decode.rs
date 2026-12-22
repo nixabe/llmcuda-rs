@@ -128,7 +128,10 @@ impl DecodeLayer {
     }
 
     pub(super) fn load(l: &mut Loader<'_>, layer: u32, config: &ModelConfig) -> Res<Self> {
-        let k = config.inkling.expect("an inkling2_loop configuration");
+        let k = config
+            .get::<llmcuda_model::InklingConfig>()
+            .copied()
+            .expect("an inkling2_loop configuration");
         let n = config.hidden_size as usize;
         let (heads, kv_heads, dim) = (
             config.attention.q_heads as usize,

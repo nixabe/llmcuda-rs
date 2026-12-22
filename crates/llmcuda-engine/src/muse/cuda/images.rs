@@ -61,7 +61,10 @@ impl MuseImages {
         max_patches: usize,
         width: usize,
     ) -> Result<(Self, String), RuntimeError> {
-        let on_demand = config.muse.is_some_and(|m| m.vision_on_demand);
+        let on_demand = config
+            .get::<llmcuda_model::MuseConfig>()
+            .copied()
+            .is_some_and(|m| m.vision_on_demand);
         let projector = GgufFile::open(path).map_err(failed)?;
         let cfg = MuseVisionConfig::from_gguf(&projector, config).map_err(failed)?;
         let weights = MuseVisionWeights::from_gguf(&projector, &cfg).map_err(failed)?;

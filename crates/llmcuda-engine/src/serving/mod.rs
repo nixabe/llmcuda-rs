@@ -54,15 +54,15 @@ macro_rules! load {
 
 /// What loads the model `config` describes, in this build.
 fn loader(config: &ModelConfig) -> Result<Load, RuntimeError> {
-    if config.inkling.is_some() {
+    if config.has::<llmcuda_model::InklingConfig>() {
         return Ok(load!(crate::inkling::serve::InklingRuntime));
     }
     #[cfg(any(feature = "qwen", feature = "qwen4-hip"))]
-    if config.qwen4.is_some() {
+    if config.has::<llmcuda_model::Qwen4Config>() {
         return Ok(load!(crate::qwen4::serve::Qwen4Runtime));
     }
     #[cfg(any(feature = "qwen", feature = "muse-hip"))]
-    if config.muse.is_some() {
+    if config.has::<llmcuda_model::MuseConfig>() {
         return Ok(load!(crate::muse::serve::MuseRuntime));
     }
     #[cfg(feature = "qwen")]

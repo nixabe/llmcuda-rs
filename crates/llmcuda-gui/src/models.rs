@@ -104,7 +104,7 @@ pub fn describe(path: &Path) -> ModelFile {
     }
     match ModelConfig::from_gguf(&file) {
         Ok(config) => {
-            out.mtp = config.inkling.is_none() && config.mtp_available(&file);
+            out.mtp = !config.has::<llmcuda_model::InklingConfig>() && config.mtp_available(&file);
             let ffn = match config.ffn {
                 FfnConfig::Moe(moe) => format!("{} experts", moe.num_experts),
                 FfnConfig::Dense(dense) => format!("dense FFN {}", dense.intermediate),

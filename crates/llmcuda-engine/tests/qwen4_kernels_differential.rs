@@ -46,7 +46,7 @@ use llmcuda_kernels::qwen4::{
 };
 use llmcuda_kernels::rng::Xorshift64Star;
 use llmcuda_model::EngramConfig;
-use llmcuda_model::config::{ENGRAM_MAX_HEADS, ENGRAM_MAX_NGRAM};
+use llmcuda_model::qwen4::{ENGRAM_MAX_HEADS, ENGRAM_MAX_NGRAM};
 
 const EPS: f32 = 1e-6;
 

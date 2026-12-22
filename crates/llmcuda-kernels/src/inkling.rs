@@ -84,7 +84,10 @@ impl Hparams {
     ///
     /// If `config` is another architecture.
     pub fn from_config(config: &llmcuda_model::ModelConfig) -> Self {
-        let k = config.inkling.expect("an inkling2_loop configuration");
+        let k = config
+            .get::<llmcuda_model::InklingConfig>()
+            .copied()
+            .expect("an inkling2_loop configuration");
         let moe = config.moe().expect("a routed feed-forward block");
         let f = f32::from_bits;
         Self {

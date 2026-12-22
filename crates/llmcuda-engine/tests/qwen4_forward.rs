@@ -93,7 +93,10 @@ fn run(budget: Option<u32>) {
     // --- the reference, free-running, every tap kept ----------------------
     let mut h = qwen4_common::hparams(&file);
     if let Some(budget) = budget {
-        h.config.qwen4.as_mut().expect("qwen4exp").sparse_budget = budget;
+        h.config
+            .get_mut::<llmcuda_model::Qwen4Config>()
+            .expect("qwen4exp")
+            .sparse_budget = budget;
     }
     let weights = qwen4_common::FileWeights::new(&file);
     let mut reference: HashMap<String, Vec<Vec<f32>>> = HashMap::new();

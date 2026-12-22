@@ -285,7 +285,8 @@ impl MuseModel {
     pub fn load(ctx: &Arc<CudaContext>, stream: &Arc<CudaStream>, file: &GgufFile) -> Res<Self> {
         let config = ModelConfig::from_gguf(file).map_err(err)?;
         let muse = config
-            .muse
+            .get::<llmcuda_model::MuseConfig>()
+            .copied()
             .ok_or_else(|| err("the file is not muse-glimmer"))?;
         let hidden = config.hidden_size as usize;
         let q_heads = config.attention.q_heads as usize;

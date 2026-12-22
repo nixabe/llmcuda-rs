@@ -50,7 +50,7 @@ fn fixture(c: &ModelConfig) -> Vec<(String, Value)> {
         }
         FfnConfig::Dense(d) => add("feed_forward_length", d.intermediate),
     }
-    if let Some(k) = c.k2 {
+    if let Some(k) = c.get::<llmcuda_model::K2Config>().copied() {
         for (key, n) in [
             ("feed_forward_length", k.dense_intermediate),
             ("leading_dense_block_count", k.leading_dense_layers),
@@ -398,7 +398,7 @@ fn clef_values() -> (ModelConfig, Vec<(String, Value)>) {
         c.hparam_key("attention.layer_norm_epsilon"),
         Value::Float(1e-5),
     ));
-    c.decision = Some(llmcuda_model::DecisionConfig {
+    c.settings = llmcuda_model::Settings::new(llmcuda_model::DecisionConfig {
         routing_layers: 2,
         joint_layers: 4,
         heads: 16,
@@ -416,7 +416,14 @@ fn clef_reads_a_dense_trunk_and_its_decision_head() {
         loaded.dense_ffn().is_some(),
         "clef's trunk is dense, not MoE"
     );
-    assert_eq!(loaded.decision.unwrap().layer_norm_eps(), 1e-5);
+    assert_eq!(
+        loaded
+            .get::<llmcuda_model::DecisionConfig>()
+            .copied()
+            .unwrap()
+            .layer_norm_eps(),
+        1e-5
+    );
 }
 
 #[test]

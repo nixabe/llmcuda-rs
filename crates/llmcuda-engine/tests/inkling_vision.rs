@@ -15,7 +15,7 @@ use llmcuda_cuda::Cuda;
 use std::path::PathBuf;
 
 use llmcuda_cuda::device::driver_available;
-use llmcuda_engine::inkling::vision::InklingVisionForward;
+use llmcuda_engine::models::inkling2_loop::vision::InklingVisionForward;
 use llmcuda_gguf::GgufFile;
 use llmcuda_kernels::compare::compare;
 use llmcuda_kernels::inkling_vision::{InklingVisionWeights, encode, preprocess};

@@ -1,0 +1,276 @@
+//! What the server asks of it before it is loaded.
+
+use std::path::Path;
+
+use llmcuda_gguf::GgufFile;
+use llmcuda_model::{DeviceBackend, EngramStore, ModelConfig, Qwen4Config, qwen4};
+
+use crate::models::images::ImageInput;
+use crate::models::spec::{dflash2, gib, open, plan_tower};
+use crate::models::{ModelSpec, ServingOptions, VramPlan};
+use crate::serving::worker::Speculation;
+
+/// The n-gram table's tensor.
+const NGRAM_TABLE: &str = "per_layer_token_embd.weight";
+
+pub(crate) struct Qwen4Exp;
+
+impl ModelSpec for Qwen4Exp {
+    fn architecture(&self) -> &'static str {
+        qwen4::ARCHITECTURE
+    }
+
+    fn image_input(
+        &self,
+        file: &GgufFile,
+        config: &ModelConfig,
+    ) -> Result<Box<dyn ImageInput>, String> {
+        crate::models::qwen35moe::input::image_input(file, config)
+    }
+
+    #[cfg(feature = "qwen")]
+    fn weight_bytes(
+        &self,
+        _path: &Path,
+        file: &GgufFile,
+        config: &ModelConfig,
+    ) -> Result<u64, String> {
+        crate::models::qwen35moe::spec::resident_bytes(
+            file,
+            config,
+            crate::DeviceWeights::required_bytes,
+        )
+    }
+
+    /// The HIP forward uploads the file's tensors as the file stores them.
+    /// The MTP block is left out here and counted when it is loaded to draft
+    /// with. The token embedding stays in the file mapping; the n-gram
+    /// table's share is taken off with the rest of where it is held.
+    #[cfg(not(feature = "qwen"))]
+    fn weight_bytes(
+        &self,
+        _path: &Path,
+        file: &GgufFile,
+        config: &ModelConfig,
+    ) -> Result<u64, String> {
+        let mtp = format!("blk.{}.", config.num_layers);
+        Ok(file
+            .tensors()
+            .iter()
+            .filter(|t| !t.name.starts_with(&mtp) && t.name != "token_embd.weight")
+            .map(|t| t.n_bytes)
+            .sum())
+    }
+
+    #[cfg(not(feature = "qwen"))]
+    fn has_mtp(&self, file: &GgufFile, config: &ModelConfig) -> bool {
+        file.tensor_bytes(&format!("blk.{}.nextn.eh_proj.weight", config.num_layers))
+            .is_some()
+    }
+
+    fn configure(
+        &self,
+        config: &mut ModelConfig,
+        options: &ServingOptions,
+        notes: &mut Vec<String>,
+    ) -> Result<(), String> {
+        let q4: &mut Qwen4Config = config.get_mut().expect("a qwen4exp configuration");
+        q4.vision_on_demand = options.vision_on_demand;
+        q4.engram_store = options.ngram_table;
+        if let Some(path) = &options.ngram_table_file {
+            let want = q4.engram.map(|e| [u64::from(e.row_dim), e.table_rows]);
+            let format = check_table(path, want).map_err(|why| format!("--engram-table: {why}"))?;
+            notes.push(format!(
+                "engram table     {} ({format}, in place of the model's)",
+                path.display()
+            ));
+        }
+        Ok(())
+    }
+
+    fn plan_vram(
+        &self,
+        config: &ModelConfig,
+        options: &ServingOptions,
+        plan: &mut VramPlan,
+    ) -> Result<(), String> {
+        let q4: &Qwen4Config = config.get().expect("a qwen4exp configuration");
+        plan_table(q4.engram_store, options, plan);
+        plan_experts(config, options, plan);
+        // The sparse-attention indexer: a key a block and attention layer
+        // for every position served, and a score a block for each of the
+        // 64 queries chosen for at once, at the deepest slot.
+        let blocks = u64::from(options.total_context / q4.sparse_block.max(1));
+        let per_slot = blocks / options.slots();
+        let keys =
+            blocks * u64::from(config.num_attention_layers()) * u64::from(q4.indexer_head_dim) * 4;
+        let scores = per_slot * 64 * 4;
+        plan.budget.compute_buffer_bytes += keys + scores;
+        plan.notes.push(format!(
+            "indexer          {:.2} GiB of block keys and score scratch",
+            gib(keys + scores)
+        ));
+        if options.speculation == Speculation::Mtp {
+            plan_mtp(config, q4, options, keys, plan);
+        }
+        if let Some(path) = options.trained_drafter() {
+            plan_drafter(path, config, options, plan)?;
+        }
+        // Its vision tower shares the one card. Its activations, which
+        // `--image-max-tokens` sizes, are not counted.
+        plan_tower(options, plan);
+        Ok(())
+    }
+}
+
+/// The format of the n-gram table in `path`, if it can replace one of the
+/// `want` dimensions.
+fn check_table(path: &Path, want: Option<[u64; 2]>) -> Result<&'static str, String> {
+    let file = open(path)?;
+    let want = want.ok_or("the model has no n-gram table to replace")?;
+    let table = file
+        .tensor(NGRAM_TABLE)
+        .or(match file.tensors() {
+            [only] => Some(only),
+            _ => None,
+        })
+        .ok_or_else(|| format!("{} holds no n-gram table", path.display()))?;
+    if table.dims[..] != want[..] {
+        return Err(format!(
+            "{}'s table is {:?}, the model's {want:?}",
+            path.display(),
+            table.dims
+        ));
+    }
+    Ok(table.ggml_type.name())
+}
+
+/// The n-gram table, taken off the card where it is held elsewhere.
+fn plan_table(store: EngramStore, options: &ServingOptions, plan: &mut VramPlan) {
+    // The HIP forward holds a `device` table in host memory: its card has no
+    // room for it.
+    if store == EngramStore::Device && options.backend == DeviceBackend::Cuda {
+        plan.notes
+            .push("\nengram           n-gram table held on the device".to_owned());
+        return;
+    }
+    let file = options.ngram_table_file.as_ref().unwrap_or(&options.model);
+    let table = GgufFile::open(file)
+        .ok()
+        .and_then(|f| {
+            f.tensor_bytes(NGRAM_TABLE)
+                .or_else(|| match f.tensors() {
+                    [only] => f.tensor_bytes(&only.name),
+                    _ => None,
+                })
+                .map(<[u8]>::len)
+        })
+        .unwrap_or(0) as u64;
+    plan.budget.weights_bytes = plan.budget.weights_bytes.saturating_sub(table);
+    plan.notes.push(format!(
+        "\nengram           {:.2} GiB n-gram table {}",
+        gib(table),
+        match store {
+            EngramStore::MappedPreload =>
+                "read through the file mapping, read into the page cache at load",
+            EngramStore::Mapped => "read through the file mapping",
+            EngramStore::Device | EngramStore::Host => "held in host memory",
+        }
+    ));
+}
+
+/// The routed expert stacks of the first layers, in host memory.
+fn plan_experts(config: &ModelConfig, options: &ServingOptions, plan: &mut VramPlan) {
+    if options.host_expert_layers == 0 {
+        return;
+    }
+    let host: u64 = GgufFile::open(&options.model)
+        .map(|f| {
+            (0..options.host_expert_layers)
+                .flat_map(|l| {
+                    ["gate", "up", "down"].map(|m| format!("blk.{l}.ffn_{m}_exps.weight"))
+                })
+                .filter_map(|name| f.tensor_bytes(&name).map(<[u8]>::len))
+                .sum::<usize>() as u64
+        })
+        .unwrap_or(0);
+    // Of which each layer keeps some on the device: a slot an expert.
+    let experts = u64::from(config.moe().map_or(1, |moe| moe.num_experts).max(1));
+    let cached = host * u64::from(options.host_expert_cache) / experts;
+    plan.budget.weights_bytes = plan.budget.weights_bytes.saturating_sub(host) + cached;
+    plan.notes.push(format!(
+        "experts          {:.2} GiB of routed experts, layers 0..{}, in host memory",
+        gib(host),
+        options.host_expert_layers
+    ));
+    if cached > 0 {
+        plan.notes.push(format!(
+            "                 {:.2} GiB of them cached on the device, {} experts a layer",
+            gib(cached),
+            options.host_expert_cache
+        ));
+    }
+}
+
+/// The MTP block, loaded to draft with: its weights, one more attention
+/// layer's caches, a pass's rows of its input, and a copy of what a sequence
+/// carries, held across a window.
+fn plan_mtp(
+    config: &ModelConfig,
+    q4: &Qwen4Config,
+    options: &ServingOptions,
+    keys: u64,
+    plan: &mut VramPlan,
+) {
+    let prefix = format!("blk.{}.", config.num_layers);
+    let block: u64 = GgufFile::open(&options.model)
+        .map(|f| {
+            f.tensors()
+                .iter()
+                .filter(|t| t.name.starts_with(&prefix))
+                .map(|t| t.n_bytes)
+                .sum()
+        })
+        .unwrap_or(0);
+    let budget = &mut plan.budget;
+    let layers = u64::from(config.num_attention_layers()).max(1);
+    let cache = budget.kv_pool_bytes / layers + keys / layers;
+    let rows = options
+        .prefill_chunk
+        .min(crate::models::qwen4exp::SERVING_PASS_ROWS) as u64;
+    let scratch = rows * 3 * u64::from(config.hidden_size) * u64::from(q4.streams) * 4;
+    let held = budget.gdn_state_bytes;
+    budget.weights_bytes += block;
+    budget.kv_pool_bytes += cache;
+    budget.compute_buffer_bytes += scratch + held;
+    plan.notes.push(format!(
+        "mtp              {:.2} GiB block, {:.2} GiB of caches, {:.2} GiB of scratch and held state",
+        gib(block),
+        gib(cache),
+        gib(scratch + held)
+    ));
+}
+
+/// A DFlash2 drafter in the MTP block's place: its weights and a window of
+/// keys and values a layer for each sequence.
+fn plan_drafter(
+    path: &Path,
+    config: &ModelConfig,
+    options: &ServingOptions,
+    plan: &mut VramPlan,
+) -> Result<(), String> {
+    let (shape, weights) = dflash2(path, config)?;
+    let rows = options.prefill_chunk.min(512);
+    let context = options.slots() * shape.context_bytes(rows);
+    let features = 4 * rows as u64 * u64::from(config.hidden_size) * 4;
+    let held = plan.budget.gdn_state_bytes;
+    plan.budget.weights_bytes += weights;
+    plan.budget.compute_buffer_bytes += context + features + held;
+    plan.notes.push(format!(
+        "dflash2          {:.2} GiB drafter, {:.2} GiB of context windows, feature rows and held \
+         state",
+        gib(weights),
+        gib(context + features + held)
+    ));
+    Ok(())
+}

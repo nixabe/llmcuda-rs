@@ -35,7 +35,7 @@ use llmcuda_cuda::arena::memory_info;
 use llmcuda_cuda::device::{DeviceInfo, driver_available};
 use llmcuda_engine::DeviceWeights;
 use llmcuda_engine::SequenceState;
-use llmcuda_engine::forward::{Forward, WaypointStage, arena_holds_for};
+use llmcuda_engine::models::qwen35moe::forward::{Forward, WaypointStage, arena_holds_for};
 use llmcuda_gguf::GgufFile;
 use llmcuda_model::config::{LayerKind, ModelConfig};
 use llmcuda_model::weights::WeightSchema;

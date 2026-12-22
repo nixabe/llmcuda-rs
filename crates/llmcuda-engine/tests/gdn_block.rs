@@ -78,7 +78,9 @@ use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use llmcuda_cuda::device::{DeviceInfo, driver_available};
-use llmcuda_engine::block::gdn::{GdnBlock, GdnGeometry, GdnLayerWeights, Mixer};
+use llmcuda_engine::models::qwen35moe::block::gdn::{
+    GdnBlock, GdnGeometry, GdnLayerWeights, Mixer,
+};
 use llmcuda_gguf::{GgmlType, GgufFile};
 use llmcuda_kernels::compare::{ComparisonResult, Tolerance, ToleranceCheck, check, compare};
 use llmcuda_model::config::ModelConfig;

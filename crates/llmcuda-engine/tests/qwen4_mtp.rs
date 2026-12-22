@@ -26,7 +26,7 @@ use std::sync::Arc;
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::device::driver_available;
-use llmcuda_engine::qwen4::{EngramPlacement, Qwen4Model, Qwen4Pass};
+use llmcuda_engine::models::qwen4exp::{EngramPlacement, Qwen4Model, Qwen4Pass};
 
 /// Floor on a window row's logits against the step's: a pass of four and
 /// four steps differ by their summation orders and the experts those flip.

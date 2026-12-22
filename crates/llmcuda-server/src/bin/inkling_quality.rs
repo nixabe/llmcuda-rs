@@ -33,7 +33,7 @@ mod tokenizer;
 
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
-use llmcuda_engine::inkling::{InklingModel, InklingPass, InklingState, Segment};
+use llmcuda_engine::models::inkling2_loop::{InklingModel, InklingPass, InklingState, Segment};
 use llmcuda_gguf::GgufFile;
 use llmcuda_model::{KvCacheType, KvCacheTypes};
 use std::sync::Arc;

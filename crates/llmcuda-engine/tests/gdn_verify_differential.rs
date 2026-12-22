@@ -30,8 +30,8 @@ use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use llmcuda_cuda::device::{DeviceInfo, driver_available};
-use llmcuda_engine::block::gdn::{GdnBlock, GdnGeometry, GdnLayerWeights};
-use llmcuda_engine::block::gdn_verify::{
+use llmcuda_engine::models::qwen35moe::block::gdn::{GdnBlock, GdnGeometry, GdnLayerWeights};
+use llmcuda_engine::models::qwen35moe::block::gdn_verify::{
     GdnSnapshotRing, GdnVerifyScratch, run_layer_with_snapshots,
 };
 use llmcuda_gguf::GgufFile;
@@ -319,7 +319,7 @@ fn committing_a_partial_ring_slot_matches_a_recurrent_prefix() {
 
 #[test]
 fn wide_repacked_verify_matches_single_token_outputs_and_rollback_bit_for_bit() {
-    use llmcuda_engine::block::gdn_verify::run_layer_with_snapshots_batch;
+    use llmcuda_engine::models::qwen35moe::block::gdn_verify::run_layer_with_snapshots_batch;
 
     let Some(fx) = setup() else { return };
     let dir = directory(&fx.file, &fx.config);

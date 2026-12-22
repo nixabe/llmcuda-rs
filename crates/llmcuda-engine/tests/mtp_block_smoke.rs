@@ -18,9 +18,9 @@ use llmcuda_cuda::Cuda;
 use std::path::PathBuf;
 
 use llmcuda_cuda::device::{DeviceInfo, driver_available};
-use llmcuda_engine::block::attention::KvCache;
-use llmcuda_engine::block::mtp::MtpBlock;
-use llmcuda_engine::weights::DeviceWeights;
+use llmcuda_engine::models::qwen35moe::block::attention::KvCache;
+use llmcuda_engine::models::qwen35moe::block::mtp::MtpBlock;
+use llmcuda_engine::models::qwen35moe::weights::DeviceWeights;
 use llmcuda_gguf::GgufFile;
 use llmcuda_model::config::ModelConfig;
 use llmcuda_model::weights::WeightSchema;

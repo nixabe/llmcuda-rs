@@ -1,191 +1,108 @@
-//! `muse-glimmer` (Muse Glimmer 1.5 30B).
+//! `muse-glimmer` (Muse Glimmer 1.5): one model, a forward a backend.
+//!
+//! The two forwards have one API — [`MuseModel`], [`MusePass`],
+//! [`MuseState`], [`MuseCheckpoint`] — and differ in what their layers
+//! launch:
+//!
+//! - `cuda/` (feature `qwen`) reads its matrices in Q4_K or IQ4_XS, stacks
+//!   a layer's input projections at load, and contracts them on its own
+//!   tensor-core and `dp4a` kernels (`llmcuda_cuda::kernels::muse`), tuned
+//!   for Turing. It carries the DFlash2 drafter.
+//! - `hip/` (feature `muse-hip`, on in `llmcuda-engine-hip`) reads every
+//!   matrix in the file's own block layout through `llmcuda_hip`'s `gq`
+//!   products, one product a projection in its own format, sized for one
+//!   16 GiB card: the quants that fit one mix IQ2_S, IQ3_XXS, IQ3_S and the
+//!   K formats within a layer. Its attention and row kernels are
+//!   `gq::GqMuse`. Its DFlash2 drafter ([`dflash2`]) runs on the same
+//!   products.
+//!
+//! Neither runs the other's kernels. Exactly one is built; the `cuda` one
+//! if both features are on.
+//!
+//! What does not depend on the forward is here, written against that API:
+//! the serving runtime (`serve.rs`) and the error type. The CPU reference
+//! is `llmcuda_kernels::muse`; `docs/MODEL.md` has the model's delta from
+//! the Qwen family.
 
-mod images;
+use std::sync::Arc;
 
-pub(super) use images::MuseImages;
+use cudarc::driver::CudaStream;
 
-use std::path::Path;
+use crate::cache::{Saved, SequenceSave};
 
-use llmcuda_gguf::GgufFile;
-use llmcuda_model::{DeviceBackend, ModelConfig, MuseConfig, MuseVisionConfig, muse};
+pub(super) mod input;
+pub mod serve;
+pub(super) mod spec;
 
-use super::images::ImageInput;
-use super::spec::{dflash2, gib, plan_tower};
-use super::{ModelSpec, ServingOptions, SnapshotLayout, VramPlan};
+#[cfg(feature = "qwen")]
+mod cuda;
+#[cfg(feature = "qwen")]
+pub use cuda::*;
 
-pub(super) struct MuseGlimmer;
+#[cfg(all(feature = "muse-hip", not(feature = "qwen")))]
+mod hip;
+#[cfg(all(feature = "muse-hip", not(feature = "qwen")))]
+pub use hip::*;
 
-impl ModelSpec for MuseGlimmer {
-    fn architecture(&self) -> &'static str {
-        muse::ARCHITECTURE
+/// Something the `muse-glimmer` forward could not do.
+#[derive(Debug)]
+pub struct MuseError(pub String);
+
+impl core::fmt::Display for MuseError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl core::error::Error for MuseError {}
+
+fn err(e: impl core::fmt::Display) -> MuseError {
+    MuseError(e.to_string())
+}
+
+type Res<T> = Result<T, MuseError>;
+
+impl SequenceSave for MuseState {
+    type With<'a> = (&'a Arc<CudaStream>, &'a MuseModel);
+    type Saved = MuseCheckpoint;
+    type Error = MuseError;
+
+    fn position(&self) -> usize {
+        MuseState::position(self)
     }
 
-    fn image_input(
+    fn max_seq(&self) -> usize {
+        MuseState::max_seq(self)
+    }
+
+    fn save(
         &self,
-        file: &GgufFile,
-        config: &ModelConfig,
-    ) -> Result<Box<dyn ImageInput>, String> {
-        let tower = MuseVisionConfig::from_gguf(file, config).map_err(|e| e.to_string())?;
-        Ok(Box::new(MuseImages(tower)))
+        (stream, model): Self::With<'_>,
+        into: &mut MuseCheckpoint,
+    ) -> Result<(), MuseError> {
+        MuseState::save(self, stream, model, into)
     }
 
-    /// Every tensor is uploaded as the file stores it, on CUDA the four
-    /// input projections of a layer stacked into one matrix. The HIP forward
-    /// reads the token embedding from the file mapping.
-    fn weight_bytes(
-        &self,
-        _path: &Path,
-        file: &GgufFile,
-        _config: &ModelConfig,
-    ) -> Result<u64, String> {
-        let cuda = super::BACKEND == DeviceBackend::Cuda;
-        Ok(file
-            .tensors()
-            .iter()
-            .filter(|t| cuda || t.name != "token_embd.weight")
-            .map(|t| t.n_bytes)
-            .sum())
+    fn restore(
+        &mut self,
+        (stream, model): Self::With<'_>,
+        from: &MuseCheckpoint,
+    ) -> Result<(), MuseError> {
+        self.rewind(stream, model, from)
     }
 
-    fn has_mtp(&self, _file: &GgufFile, _config: &ModelConfig) -> bool {
-        false
-    }
-
-    fn configure(
-        &self,
-        config: &mut ModelConfig,
-        options: &ServingOptions,
-        _notes: &mut Vec<String>,
-    ) -> Result<(), String> {
-        let m: &mut MuseConfig = config.get_mut().expect("a muse-glimmer configuration");
-        m.vision_on_demand = options.vision_on_demand;
-        Ok(())
-    }
-
-    fn plan_vram(
-        &self,
-        config: &ModelConfig,
-        options: &ServingOptions,
-        plan: &mut VramPlan,
-    ) -> Result<(), String> {
-        let rows = options
-            .prefill_chunk
-            .min(MuseConfig::SERVING_PASS_ROWS as usize);
-        #[cfg(not(feature = "qwen"))]
-        plan_hip(config, options, rows, plan)?;
-        plan_drafter(config, options, rows, plan)?;
-        // The perception encoder shares the card, in binary16 at the size
-        // the file's BF16 has. The HIP build counted its own above.
-        if options.backend == DeviceBackend::Cuda {
-            plan_tower(options, plan);
-        }
-        plan.vision_noted = true;
-        Ok(())
-    }
-
-    /// No recurrent layers: the full layers' keys and values are the
-    /// per-interval half, and what a resume needs of a sliding layer is its
-    /// ring's last window, keys and values together in binary16 units.
-    fn snapshot_layout(&self, config: &ModelConfig, interval: usize) -> SnapshotLayout {
-        let m: &MuseConfig = config.get().expect("a muse-glimmer configuration");
-        let kv = config.attention.kv_row() as usize;
-        SnapshotLayout {
-            attention_layers: m.full_count(config.num_layers) as usize,
-            positions: interval,
-            k_row: kv,
-            v_row: kv,
-            gdn_layers: m.sliding_count(config.num_layers) as usize,
-            conv_elements: 0,
-            recurrent_elements: m.sliding_window as usize * kv,
+    /// Within the rings' slack.
+    fn go_back(&mut self, (_, model): Self::With<'_>, position: usize) -> Result<(), MuseError> {
+        if self.rewind_in_place(model, position) {
+            Ok(())
+        } else {
+            Err(err("a resume past the rings' slack"))
         }
     }
 }
 
-/// The HIP pass's scratch as the forward allocates it, for the pieces it is
-/// built for, in place of the generic allowance (which is the Qwen-family
-/// engine's, and unmeasured); and its vision tower.
-#[cfg(not(feature = "qwen"))]
-fn plan_hip(
-    config: &ModelConfig,
-    options: &ServingOptions,
-    width: usize,
-    plan: &mut VramPlan,
-) -> Result<(), String> {
-    use llmcuda_kernels::muse_vision::raster;
-
-    use super::spec::{file_bytes, open};
-
-    // Batched drafting verifies every sequence's block in one pass of
-    // sixteen rows.
-    let rows = if options.batched_drafts {
-        crate::muse::MAX_VERIFY_ROWS
-    } else {
-        crate::muse::MAX_BATCHED_DECODES
-    };
-    let scratch = crate::muse::MusePass::scratch_bytes(config, width, rows);
-    plan.budget.compute_buffer_bytes = scratch;
-    plan.notes.push(format!(
-        "\npass             {:.2} GiB of scratch, prefill pieces of {width} rows",
-        gib(scratch)
-    ));
-    // The projector's matrices as the file holds them (the position table
-    // stays on the host), and the scratch of an image of
-    // `--image-max-tokens` rows.
-    if let Some(path) = &options.mmproj {
-        let tower = raster::MuseVisionConfig::from_gguf(&open(path)?)?;
-        let weights = file_bytes(path);
-        let patches = options.image_max_tokens as usize * 4;
-        let scratch = crate::muse::vision::scratch_bytes(&tower, patches);
-        plan.budget.weights_bytes += weights;
-        plan.budget.compute_buffer_bytes += scratch;
-        plan.notes.push(format!(
-            "vision           {:.2} GiB tower, {:.2} GiB of scratch for images of up to {} rows \
-             ({patches} patches)",
-            gib(weights),
-            gib(scratch),
-            options.image_max_tokens
-        ));
+impl Saved for MuseCheckpoint {
+    fn position(&self) -> usize {
+        MuseCheckpoint::position(self)
     }
-    Ok(())
-}
-
-/// A DFlash2 drafter: its weights, a window of keys and values a layer for
-/// each sequence, and a prefill piece's tapped rows.
-fn plan_drafter(
-    config: &ModelConfig,
-    options: &ServingOptions,
-    rows: usize,
-    plan: &mut VramPlan,
-) -> Result<(), String> {
-    let Some(path) = options.trained_drafter() else {
-        return Ok(());
-    };
-    let cuda = options.backend == DeviceBackend::Cuda;
-    let (shape, weights) = dflash2(path, config)?;
-    let context = options.slots() * shape.context_bytes(rows);
-    // A row: the CUDA drafter's binary16 copy, features and normed copy; the
-    // HIP drafter's features, normed rows and binary16 copy. Then the keys
-    // three ways and the values, fp32.
-    let per_row = if cuda { 8 } else { 10 };
-    let tapped =
-        rows as u64 * (per_row * u64::from(shape.hidden_size) + 16 * u64::from(shape.kv_dim()));
-    // Batched, the CUDA trunk's pass holds sixteen rows, not eight: eight
-    // more rows of logits and of decode attention's split workspace, at its
-    // most (1,024 splits, four to a part, of sixteen heads' outputs and two
-    // scalars each, both key-value heads). The HIP pass's is in its scratch,
-    // counted at sixteen rows.
-    let batched = if options.batched_drafts && cuda {
-        let workspace = 2 * 256 * 16 * (128 + 2) * 4;
-        8 * (u64::from(config.vocab_size) * 4 + workspace)
-    } else {
-        0
-    };
-    plan.budget.weights_bytes += weights;
-    plan.budget.compute_buffer_bytes += context + tapped + batched;
-    plan.notes.push(format!(
-        "dflash2          {:.2} GiB drafter, {:.2} GiB of context windows and tapped rows",
-        gib(weights),
-        gib(context + tapped)
-    ));
-    Ok(())
 }

@@ -9,7 +9,7 @@ use llmcuda_cuda::Cuda;
 use llmcuda_cuda::device::driver_available;
 use llmcuda_engine::{
     DeviceWeights,
-    forward::{Forward, arena_holds_model_entry, host_holds},
+    models::qwen35moe::forward::{Forward, arena_holds_model_entry, host_holds},
 };
 use llmcuda_gguf::GgufFile;
 use llmcuda_kernels::compare::compare;

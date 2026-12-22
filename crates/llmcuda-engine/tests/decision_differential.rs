@@ -34,7 +34,7 @@ use std::sync::Arc;
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use llmcuda_cuda::device::driver_available;
 use llmcuda_cuda::kernels::lm_head::{HeadFormat, HeadTensor};
-use llmcuda_engine::block::decision::{DecisionHead, DecisionLimits};
+use llmcuda_engine::models::clef::head::{DecisionHead, DecisionLimits};
 use llmcuda_gguf::GgufFile;
 use llmcuda_kernels::decision::{
     Attention, HeadWeights, LayerNorm, Linear, OptionSpan, QuestionSpan, QuestionType,
@@ -715,9 +715,7 @@ fn requests_outside_the_limits_are_refused() {
     let refused = |r: Result<(), _>| {
         matches!(
             r,
-            Err(llmcuda_engine::block::decision::DecisionHeadError::Request(
-                _
-            ))
+            Err(llmcuda_engine::models::clef::head::DecisionHeadError::Request(_))
         )
     };
     // Too many positions.

@@ -6,7 +6,7 @@
 //! Batched decode packs `N` sequences' one-token activations into a single
 //! `[N][width]` scratch buffer so the weight-bound projections can read that
 //! buffer once and amortize the weight fetch across all `N` sequences — see
-//! `crate::forward::Forward::run_batch_decode`. Two steps in the Gated
+//! `crate::models::qwen35moe::forward::Forward::run_batch_decode`. Two steps in the Gated
 //! DeltaNet mixer do not amortize at all: the causal convolution and the
 //! delta-rule recurrent update both read and write **one sequence's own
 //! state**, so they must run once per sequence rather than once over the
@@ -14,7 +14,7 @@
 //! sequence's row of the batch buffer, and every kernel wrapper in this
 //! workspace takes `&CudaSlice<T>` by reference to a whole allocation, not a
 //! byte range within one — the same obstacle
-//! [`crate::weights::ResidentTensor`] exists to work around for the weight
+//! [`crate::models::qwen35moe::weights::ResidentTensor`] exists to work around for the weight
 //! arena.
 //!
 //! This is that same technique, applied to scratch instead of weights:

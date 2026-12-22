@@ -21,7 +21,7 @@ use std::sync::Arc;
 use cudarc::driver::CudaStream;
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
-use llmcuda_engine::muse::{MAX_VERIFY_ROWS, MuseModel, MusePass, MuseState};
+use llmcuda_engine::models::muse_glimmer::{MAX_VERIFY_ROWS, MuseModel, MusePass, MuseState};
 
 const PROMPT: usize = 40;
 const STEPS: usize = 8;

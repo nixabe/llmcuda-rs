@@ -15,7 +15,7 @@
 //!    driver padding to reason about.
 //!
 //! This module holds no model knowledge — it does not know what a layer or an
-//! expert is. See `llmcuda_engine::weights` for what puts tensors into it.
+//! expert is. See `llmcuda_engine::models::qwen35moe::weights` for what puts tensors into it.
 
 use crate::backend::Cuda;
 use llmcuda_backend::Backend;

@@ -17,7 +17,9 @@ use llmcuda_cuda::Cuda;
 use std::sync::Arc;
 use std::time::Instant;
 
-use llmcuda_engine::inkling::{InklingDecode, InklingModel, InklingPass, InklingState, Segment};
+use llmcuda_engine::models::inkling2_loop::{
+    InklingDecode, InklingModel, InklingPass, InklingState, Segment,
+};
 use tracing::{error, info};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;

@@ -24,7 +24,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use cudarc::driver::CudaContext;
-use llmcuda_engine::vision::{VisionForward, load_vision_weights};
+use llmcuda_engine::models::qwen35moe::vision::{VisionForward, load_vision_weights};
 use llmcuda_kernels::compare::compare;
 use llmcuda_kernels::rng::Xorshift64Star;
 use llmcuda_kernels::vision::tower::{VisionBlockWeights, VisionWeights, encode};

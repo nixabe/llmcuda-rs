@@ -48,8 +48,8 @@ use cudarc::driver::{CudaContext, CudaStream};
 use tracing::{error, info, warn};
 
 use llmcuda_cuda::device::{DeviceInfo, driver_available};
-use llmcuda_engine::block::dense_ffn::{DenseFfnBlock, DenseFfnLayerWeights};
-use llmcuda_engine::forward::moe_block_size;
+use llmcuda_engine::models::qwen35moe::block::dense_ffn::{DenseFfnBlock, DenseFfnLayerWeights};
+use llmcuda_engine::models::qwen35moe::forward::moe_block_size;
 use llmcuda_gguf::GgufFile;
 use llmcuda_model::config::ModelConfig;
 use llmcuda_model::weights::WeightSchema;
@@ -233,7 +233,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         &directory,
         layer,
         &geom_of(1),
-        llmcuda_engine::block::dense_ffn::DENSE_REPACK_INT8,
+        llmcuda_engine::models::qwen35moe::block::dense_ffn::DENSE_REPACK_INT8,
     )?;
     let resident = weights.bytes();
     info!(

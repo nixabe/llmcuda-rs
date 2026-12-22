@@ -1,6 +1,6 @@
 //! Gated Attention block against the llama.cpp capture, step by step.
 //!
-//! [`llmcuda_engine::block::attention`] assembles ten of Qwen3.6's forty layers.
+//! [`llmcuda_engine::models::qwen35moe::block::attention`] assembles ten of Qwen3.6's forty layers.
 //! This is its gate: the real block, on the real Q8_0 weights, over the real
 //! 19-token prompt `docs/ORACLE.md` describes, compared against **every**
 //! intermediate llama.cpp recorded (at least blocks 3 and 39) — not just the block
@@ -78,10 +78,10 @@ use std::time::Instant;
 
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use llmcuda_cuda::device::{DeviceInfo, driver_available};
-use llmcuda_engine::block::attention::{
+use llmcuda_engine::models::qwen35moe::block::attention::{
     AttentionKernelSet, AttnScratch, GatedAttentionBlock, KvCache, attention_layers,
 };
-use llmcuda_engine::weights::DeviceWeights;
+use llmcuda_engine::models::qwen35moe::weights::DeviceWeights;
 use llmcuda_gguf::{GgufFile, GgufValue};
 use llmcuda_kernels::attention::{causal_attention_streaming, kv_head_for_query_head};
 use llmcuda_kernels::gemv::gemv_batch;
@@ -1051,7 +1051,7 @@ fn the_gated_attention_block_reproduces_every_captured_intermediate_of_blocks_3_
                 &mut cache,
                 0,
                 &positions,
-                llmcuda_engine::block::attention::RopeSource::Scalar(&positions),
+                llmcuda_engine::models::qwen35moe::block::attention::RopeSource::Scalar(&positions),
                 &mut d_out,
             )
             .expect("block forward launches");

@@ -25,7 +25,7 @@
 //! The engine proper — workers, forward pass, device state — is written
 //! against the CUDA backend by name and is therefore the `cuda` feature.
 //! Without it this crate is [`backends`] and the modules that never touch a
-//! device: [`serving::decision`], [`image`] and [`sampling`].
+//! device: [`image`] and [`sampling`].
 //!
 //! ## What `cuda` is made of
 //!
@@ -35,19 +35,25 @@
 //! - `cuda-deps` links the crates the device-backed engine is written
 //!   against. It gates no source.
 //! - `device` is what needs a backend under the names `llmcuda_cuda` and
-//!   `cudarc` and, of its kernel sets, only `inkling2_loop`'s: [`inkling`],
-//!   and the orchestration around a device runtime — [`serving::engine`], [`serving::router`],
-//!   [`serving::worker`], the command handle in [`serving::runtime`] and the snapshot arena in
-//!   [`cache::snapshots`].
-//! - `qwen` is everything that needs more kernel sets than that: [`forward`],
-//!   [`block`], [`drafting::dflash`], [`drafting::speculative`], [`weights`], [`vision`], and the
-//!   Qwen-family halves of [`serving::runtime`] and [`cache::snapshots`]. Without it
-//!   `serving::DeviceRuntimeHandle::spawn` refuses any model but
-//!   `inkling2_loop`.
-//! - `inkling-vision` is `inkling2_loop`'s image input, [`inkling::vision`].
-//!   Without it a build has that module's types and no tower: loading one is
-//!   an error. Its tower runs on the vision kernel set and reports through
-//!   [`vision`]'s error type, so it brings [`vision`] with it.
+//!   `cudarc` and, of its kernel sets, only `inkling2_loop`'s:
+//!   [`models::inkling2_loop`], and the orchestration around a device
+//!   runtime.
+//! - `qwen` is everything that needs more kernel sets than that:
+//!   [`models::qwen35moe`] and the models on its runtime, the CUDA forwards
+//!   of `qwen4exp` and `muse-glimmer`, and the drafters. Without it
+//!   [`models::find`] refuses the models it leaves out.
+//! - `inkling-vision` is `inkling2_loop`'s image input,
+//!   [`models::inkling2_loop::vision`]. Without it a build has that module's
+//!   types and no tower: loading one is an error.
+//!
+//! ## Where things are
+//!
+//! - [`models`]: a folder a model, and the registry of them.
+//! - [`serving`]: the engine, the router, the workers and their device
+//!   threads. It knows no model by name.
+//! - [`cache`]: what is kept of sequences so that a later one need not
+//!   compute it again.
+//! - [`drafting`] and [`sampling`]: proposing tokens, and choosing them.
 
 // The device-backed source names its backend twice: the backend crate, and
 // the driver wrapper whose handle types it holds. A build that links another
@@ -57,40 +63,24 @@
 extern crate llmcuda_cuda as cudarc;
 
 pub mod backends;
-#[cfg(feature = "qwen")]
-pub mod block;
 #[cfg(feature = "device")]
 pub mod cache;
 #[cfg(feature = "device")]
 pub mod drafting;
-#[cfg(feature = "qwen")]
-pub mod forward;
 pub mod image;
-#[cfg(feature = "device")]
-pub mod inkling;
 #[cfg(feature = "device")]
 pub mod models;
 // Device time by stage of the HIP forwards, which mark it.
+pub mod sampling;
+#[cfg(feature = "device")]
+pub mod serving;
 #[cfg(all(
     any(feature = "muse-hip", feature = "qwen4-hip"),
     not(feature = "qwen")
 ))]
 mod stage_profile;
-// `muse-glimmer`: the CUDA forward with `qwen`, the HIP one with `muse-hip`.
-#[cfg(any(feature = "qwen", feature = "muse-hip"))]
-pub mod muse;
-// `qwen4exp`: the CUDA forward with `qwen`, the HIP one with `qwen4-hip`.
-#[cfg(any(feature = "qwen", feature = "qwen4-hip"))]
-pub mod qwen4;
-pub mod sampling;
-#[cfg(feature = "device")]
-pub mod serving;
 #[cfg(feature = "device")]
 pub(crate) mod viewslice;
-#[cfg(any(feature = "qwen", feature = "inkling-vision", feature = "qwen4-hip"))]
-pub mod vision;
-#[cfg(feature = "qwen")]
-pub mod weights;
 
 #[cfg(feature = "device")]
 pub use cache::snapshots::{
@@ -99,6 +89,8 @@ pub use cache::snapshots::{
 };
 #[cfg(feature = "qwen")]
 pub use models::qwen35moe::state::SequenceState;
+#[cfg(feature = "qwen")]
+pub use models::qwen35moe::weights::{DeviceWeights, LoadError, LoadReport, TensorPlacement};
 pub use sampling::{Sampler, SamplingParams};
 #[cfg(feature = "device")]
 pub use serving::decision::DecisionSpans;
@@ -112,5 +104,3 @@ pub use serving::runtime::{
 };
 #[cfg(feature = "device")]
 pub use serving::worker::{ServingConfig, Speculation, Worker, WorkerExecutionError, WorkerId};
-#[cfg(feature = "qwen")]
-pub use weights::{DeviceWeights, LoadError, LoadReport, TensorPlacement};

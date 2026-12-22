@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use cudarc::driver::{CudaContext, CudaStream};
 use llmcuda_cuda::device::{DeviceInfo, driver_available};
-use llmcuda_engine::forward::{Forward, arena_holds};
+use llmcuda_engine::models::qwen35moe::forward::{Forward, arena_holds};
 use llmcuda_engine::{DeviceWeights, SequenceState};
 use llmcuda_gguf::GgufFile;
 use llmcuda_model::config::ModelConfig;
@@ -271,7 +271,7 @@ fn audit_where_the_wide_flattened_prefill_first_diverges() {
     let mut serial_state = serial.new_state(&stream, wide_chunk).expect("state");
     let mut reference: Vec<(
         Option<u32>,
-        llmcuda_engine::forward::WaypointStage,
+        llmcuda_engine::models::qwen35moe::forward::WaypointStage,
         Vec<f32>,
     )> = Vec::new();
     serial

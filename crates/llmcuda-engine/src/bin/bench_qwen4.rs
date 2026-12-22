@@ -47,7 +47,7 @@ use std::time::Instant;
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::device::driver_available;
-use llmcuda_engine::qwen4::{
+use llmcuda_engine::models::qwen4exp::{
     EngramPlacement, MIN_PARTIAL_ROWS, Qwen4Model, Qwen4Pass, Qwen4State, next_piece,
 };
 use llmcuda_gguf::GgufFile;

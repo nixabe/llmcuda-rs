@@ -14,13 +14,13 @@ use smallvec::SmallVec;
 #[cfg(feature = "qwen")]
 use crate::LoadError;
 use crate::StateError;
-#[cfg(feature = "qwen")]
-use crate::block::mtp::MtpBlockError;
 use crate::cache::snapshots::SequenceSnapshot;
 #[cfg(feature = "qwen")]
 use crate::drafting::dflash::DFlashError;
 #[cfg(feature = "qwen")]
-use crate::forward::ForwardError;
+use crate::models::qwen35moe::block::mtp::MtpBlockError;
+#[cfg(feature = "qwen")]
+use crate::models::qwen35moe::forward::ForwardError;
 
 /// Pinned snapshot capacity per worker when no budget is given: this many
 /// attention intervals and a recurrent state for each. One such pair at the

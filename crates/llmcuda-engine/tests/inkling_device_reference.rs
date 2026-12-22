@@ -24,7 +24,7 @@ use llmcuda_cuda::Cuda;
 use std::sync::Arc;
 
 use llmcuda_cuda::device::driver_available;
-use llmcuda_engine::inkling::{InklingModel, InklingPass, InklingState, Segment};
+use llmcuda_engine::models::inkling2_loop::{InklingModel, InklingPass, InklingState, Segment};
 use llmcuda_kernels::compare::compare;
 use llmcuda_kernels::inkling;
 

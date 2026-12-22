@@ -26,7 +26,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use llmcuda_cuda::device::{DeviceInfo, driver_available};
-use llmcuda_engine::block::moe::{DEFAULT_RMS_EPS, MoeBlock};
+use llmcuda_engine::models::qwen35moe::block::moe::{DEFAULT_RMS_EPS, MoeBlock};
 use llmcuda_model::config::ModelConfig;
 use tracing::{error, info, warn};
 
@@ -100,7 +100,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     for tokens in widths() {
         let g = MoeBlock::geometry_for(
             &config,
-            llmcuda_engine::forward::moe_block_size(tokens),
+            llmcuda_engine::models::qwen35moe::forward::moe_block_size(tokens),
             tokens,
         )
         .ok_or("the routed model has a MoE geometry")?;

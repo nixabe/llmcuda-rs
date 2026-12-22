@@ -1,8 +1,8 @@
 //! Everything about one sequence that outlives a single forward pass.
 //!
 //! A forward pass is built for a fixed number of positions — see the module
-//! docs on [`crate::block::attention`] for why — so prefill and decode are two
-//! differently-shaped [`Forward`](crate::forward::Forward) objects. What makes
+//! docs on [`crate::models::qwen35moe::block::attention`] for why — so prefill and decode are two
+//! differently-shaped [`Forward`](crate::models::qwen35moe::forward::Forward) objects. What makes
 //! the second a *continuation* of the first rather than a new sequence is that
 //! they share one of these.
 //!
@@ -55,10 +55,10 @@ use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_model::config::ModelConfig;
 
-use crate::block::attention::KvCache;
-use crate::block::gdn::{GdnBlock, GdnState};
 use crate::cache::SequenceSave;
 use crate::cache::snapshots::{SequenceSnapshot, StateError};
+use crate::models::qwen35moe::block::attention::KvCache;
+use crate::models::qwen35moe::block::gdn::{GdnBlock, GdnState};
 
 /// One sequence's carried state: 30 recurrent states, 10 key/value caches, and
 /// the position they are all filled to.

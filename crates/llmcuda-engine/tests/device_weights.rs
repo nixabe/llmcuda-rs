@@ -28,7 +28,7 @@ use std::sync::Arc;
 
 use cudarc::driver::CudaContext;
 use llmcuda_cuda::device::{DeviceInfo, driver_available};
-use llmcuda_engine::weights::DeviceWeights;
+use llmcuda_engine::models::qwen35moe::weights::DeviceWeights;
 use llmcuda_gguf::GgufFile;
 use llmcuda_model::config::ModelConfig;
 use llmcuda_model::weights::{Role, WeightSchema};

@@ -85,7 +85,7 @@ use std::time::Instant;
 use cudarc::driver::{CudaContext, CudaStream};
 use llmcuda_cuda::device::{DeviceInfo, driver_available};
 use llmcuda_cuda::kernels::moe::ExpertQuant;
-use llmcuda_engine::block::moe::{MoeBlock, MoeLayerWeights};
+use llmcuda_engine::models::qwen35moe::block::moe::{MoeBlock, MoeLayerWeights};
 use llmcuda_gguf::{GgmlType, GgufFile};
 use llmcuda_kernels::compare::{ComparisonResult, compare};
 use llmcuda_kernels::moe::gemm::{ExpertWeights, naive_forward};

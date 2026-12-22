@@ -40,7 +40,9 @@ use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use llmcuda_cuda::device::{DeviceInfo, driver_available};
-use llmcuda_engine::block::gdn::{GateProjection, GdnBlock, GdnGeometry, GdnLayerWeights};
+use llmcuda_engine::models::qwen35moe::block::gdn::{
+    GateProjection, GdnBlock, GdnGeometry, GdnLayerWeights,
+};
 use llmcuda_gguf::GgufFile;
 use llmcuda_kernels::quant::{BLOCK_Q6_K_BYTES, QK_K, dequantize_row_q6_k, quantize_q6_k};
 use llmcuda_kernels::rng::Xorshift64Star;

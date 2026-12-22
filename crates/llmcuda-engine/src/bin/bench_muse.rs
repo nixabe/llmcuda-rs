@@ -34,7 +34,7 @@ use std::time::Instant;
 
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
-use llmcuda_engine::muse::{MuseModel, MusePass, MuseState, SERVING_PASS_ROWS};
+use llmcuda_engine::models::muse_glimmer::{MuseModel, MusePass, MuseState, SERVING_PASS_ROWS};
 use tracing::{error, info};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -197,7 +197,10 @@ fn profile(
     let steps = tg.min(16);
     let width = pass.width();
     let passes = prompt.len().div_ceil(width).max(steps);
-    *pass.profile() = Some(llmcuda_engine::muse::Profile::new(ctx, 800 * passes + 8)?);
+    *pass.profile() = Some(llmcuda_engine::models::muse_glimmer::Profile::new(
+        ctx,
+        800 * passes + 8,
+    )?);
     let report = |what: &str, pass: &mut MusePass, over: usize| -> Result<()> {
         let Some(p) = pass.profile() else {
             return Ok(());

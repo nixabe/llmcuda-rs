@@ -152,7 +152,7 @@ impl SnapshotLayout {
         // snapshots hold no attention rows, or that say their own.
         #[cfg(feature = "qwen")]
         let (k_row, v_row) = {
-            let formats = crate::block::attention::kv_formats(config);
+            let formats = crate::models::qwen35moe::block::attention::kv_formats(config);
             (formats.k.row_words(kv), formats.v.row_words(kv))
         };
         #[cfg(not(feature = "qwen"))]

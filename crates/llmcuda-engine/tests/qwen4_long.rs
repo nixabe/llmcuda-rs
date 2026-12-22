@@ -27,7 +27,7 @@ use std::sync::Arc;
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::device::driver_available;
-use llmcuda_engine::qwen4::{EngramPlacement, Qwen4Model, Qwen4Pass};
+use llmcuda_engine::models::qwen4exp::{EngramPlacement, Qwen4Model, Qwen4Pass};
 use llmcuda_kernels::compare::compare;
 use llmcuda_kernels::qwen4::Weights as _;
 use qwen4_common::golden::Golden;
@@ -107,7 +107,7 @@ fn a_prompt_past_the_budget_matches_llama_cpp() {
         let mut cosines: Vec<f32> = Vec::with_capacity(t);
         while at < t {
             let (i, w) = if first_pass == 2048 {
-                let w = llmcuda_engine::qwen4::next_piece(t - at, 2048);
+                let w = llmcuda_engine::models::qwen4exp::next_piece(t - at, 2048);
                 let i = passes
                     .iter()
                     .position(|(_, pass)| pass.takes(w))

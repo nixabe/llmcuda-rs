@@ -29,7 +29,7 @@ use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_engine::{
     DeviceWeights,
-    forward::{Forward, arena_holds_model_entry},
+    models::qwen35moe::forward::{Forward, arena_holds_model_entry},
 };
 use llmcuda_gguf::GgufFile;
 use llmcuda_model::{KvCacheType, KvCacheTypes, ModelConfig, WeightSchema};

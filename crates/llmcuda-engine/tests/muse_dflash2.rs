@@ -37,7 +37,7 @@ use llmcuda_backend::Backend;
 use llmcuda_cache::CacheConfig;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::device::driver_available;
-use llmcuda_engine::muse::{MAX_VERIFY_ROWS, MuseModel, MusePass, MuseState};
+use llmcuda_engine::models::muse_glimmer::{MAX_VERIFY_ROWS, MuseModel, MusePass, MuseState};
 use llmcuda_engine::{
     Engine, RouterConfig, SamplingParams, ServingConfig, SnapshotArenaSize, Speculation,
 };

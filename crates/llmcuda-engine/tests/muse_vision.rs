@@ -34,7 +34,7 @@ use std::path::{Path, PathBuf};
 use llmcuda_backend::{Backend, EventKind};
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::device::driver_available;
-use llmcuda_engine::muse::vision::MuseVisionForward;
+use llmcuda_engine::models::muse_glimmer::vision::MuseVisionForward;
 use llmcuda_gguf::GgufFile;
 use llmcuda_kernels::compare::compare;
 use llmcuda_kernels::muse_vision::{

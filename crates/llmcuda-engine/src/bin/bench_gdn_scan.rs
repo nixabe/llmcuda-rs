@@ -27,7 +27,7 @@ use std::time::Instant;
 use cudarc::driver::CudaSlice;
 use llmcuda_cuda::device::{DeviceInfo, driver_available};
 use llmcuda_cuda::kernels::gdn_chunked::GdnChunkedKernels;
-use llmcuda_engine::block::gdn::{GdnBlock, GdnGeometry};
+use llmcuda_engine::models::qwen35moe::block::gdn::{GdnBlock, GdnGeometry};
 use llmcuda_model::config::ModelConfig;
 use tracing::{error, info, warn};
 

@@ -15,7 +15,7 @@ extern crate llmcuda_engine_hip as llmcuda_engine;
 
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Hip;
-use llmcuda_engine::muse::vision::MuseVision;
+use llmcuda_engine::models::muse_glimmer::vision::MuseVision;
 use llmcuda_gguf::GgufFile;
 use llmcuda_kernels::muse_vision::raster as mv;
 use llmcuda_kernels::vision::PreprocessedImage;

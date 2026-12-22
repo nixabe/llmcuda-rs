@@ -61,8 +61,8 @@ use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use llmcuda_cuda::arena::memory_info;
 use llmcuda_cuda::device::{DeviceInfo, driver_available};
 use llmcuda_engine::DeviceWeights;
-use llmcuda_engine::block::gdn::GdnBlock;
-use llmcuda_engine::forward::{Forward, arena_holds};
+use llmcuda_engine::models::qwen35moe::block::gdn::GdnBlock;
+use llmcuda_engine::models::qwen35moe::forward::{Forward, arena_holds};
 use llmcuda_gguf::GgufFile;
 use llmcuda_model::config::ModelConfig;
 use llmcuda_model::weights::WeightSchema;
@@ -387,7 +387,7 @@ fn a_decode_step_cannot_run_past_the_end_of_its_cache() {
     // `position % max_seq` would answer the next query from a different
     // prompt's keys. Checked without a device, on the error type itself, so it
     // runs everywhere.
-    use llmcuda_engine::block::attention::AttentionBlockError;
+    use llmcuda_engine::models::qwen35moe::block::attention::AttentionBlockError;
     let e = AttentionBlockError::CacheExhausted {
         position: 4096,
         tokens: 8,

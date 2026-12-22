@@ -51,7 +51,7 @@ use tracing::{debug, error, info, warn};
 use llmcuda_cuda::arena::memory_info;
 use llmcuda_cuda::device::{DeviceInfo, driver_available};
 use llmcuda_engine::DeviceWeights;
-use llmcuda_engine::forward::{Forward, arena_holds_model_entry, host_holds};
+use llmcuda_engine::models::qwen35moe::forward::{Forward, arena_holds_model_entry, host_holds};
 use llmcuda_gguf::GgufFile;
 use llmcuda_model::config::ModelConfig;
 use llmcuda_model::weights::WeightSchema;

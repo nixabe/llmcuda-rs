@@ -12,7 +12,9 @@ use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, CudaStream};
 use llmcuda_cuda::device::driver_available;
-use llmcuda_engine::inkling::{InklingDecode, InklingModel, InklingPass, InklingState, Segment};
+use llmcuda_engine::models::inkling2_loop::{
+    InklingDecode, InklingModel, InklingPass, InklingState, Segment,
+};
 use llmcuda_kernels::compare::compare;
 
 /// Floor on a layer output's cosine against llama.cpp; see

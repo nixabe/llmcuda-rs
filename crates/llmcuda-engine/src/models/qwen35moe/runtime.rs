@@ -1,25 +1,27 @@
 //! The runtime of the Qwen3.6 family: `qwen35moe`, `qwen35`, `k2-horizon`
 //! and `clef`, on one card.
 
-use crate::block::attention::KvCache;
-use crate::block::gdn_verify::GdnSnapshotRing;
-use crate::block::mtp::{MtpBlock, MtpBlockError};
 use crate::cache::snapshots::SequenceSnapshot;
 use crate::cache::snapshots::SnapshotArena;
 use crate::cache::snapshots::SnapshotSlots;
 use crate::cache::{SequenceSave, trail::Trail};
 use crate::drafting::dflash::{DFlashDraftCache, DFlashError, DFlashForward, load_dflash_weights};
-use crate::forward::{BatchStepGraph, Forward, WaypointStage, arena_holds_model_entry, host_holds};
 use crate::image::SequenceImage;
 use crate::image::{
     ImagePlacement, chunk_overlaps_images, fill_mrope_triples, rope_delta_at, validate_placements,
 };
+use crate::models::qwen35moe::block::attention::KvCache;
+use crate::models::qwen35moe::block::gdn_verify::GdnSnapshotRing;
+use crate::models::qwen35moe::block::mtp::{MtpBlock, MtpBlockError};
+use crate::models::qwen35moe::forward::{
+    BatchStepGraph, Forward, WaypointStage, arena_holds_model_entry, host_holds,
+};
+use crate::models::qwen35moe::vision::VisionForward;
 use crate::sampling::Sampler;
 use crate::sampling::{SamplingParams, picker::argmax};
 use crate::serving::ModelRuntime;
 use crate::serving::decision::DecisionSpans;
 use crate::serving::runtime::{RuntimeConfig, RuntimeError, RuntimeStep};
-use crate::vision::VisionForward;
 use crate::{DeviceWeights, SequenceState};
 use cudarc::driver::{CudaContext, CudaStream};
 use llmcuda_backend::Backend;
@@ -219,7 +221,7 @@ fn widest_prefill_pass(prefill_chunk: usize, retention_interval: usize, decision
 
 /// The prebuilt pass for a `width`-token prefill piece — over split borrows
 /// so a caller can hold other runtime fields (the MTP scratch, a sequence's
-/// draft cache) at the same time. [`DeviceRuntime::prefill_pass`] is the
+/// draft cache) at the same time. [`Qwen35MoeRuntime::prefill_pass`] is the
 /// whole-`self` convenience over this.
 fn prefill_pass_in<'a>(
     prefill: &'a mut Forward,
@@ -249,7 +251,7 @@ fn prefill_pass_in<'a>(
 }
 
 /// One card's context, stream, weights, prebuilt shapes, and sequence states.
-pub(crate) struct DeviceRuntime {
+pub(crate) struct Qwen35MoeRuntime {
     /// Held, never read: what everything below was made in.
     _ctx: Arc<CudaContext>,
     stream: Arc<CudaStream>,
@@ -291,7 +293,7 @@ pub(crate) struct DeviceRuntime {
     /// One logits row copied back for host-side sampling, and the candidate
     /// scratch the sampler filters in. Both are pre-sized at load so the
     /// sampling path allocates nothing per token (AGENTS.md rule 6).
-    host_logits: crate::forward::HostLogits,
+    host_logits: crate::models::qwen35moe::forward::HostLogits,
     sample_scratch: Vec<(f32, u32)>,
     eos_tokens: SmallVec<[i32; 2]>,
     /// The vision tower, present iff an mmproj was configured.
@@ -302,7 +304,7 @@ pub(crate) struct DeviceRuntime {
     /// Residual stream width.
     hidden: usize,
     /// The decision head, present iff the model declares one (`clef`).
-    decision_head: Option<crate::block::decision::DecisionHead>,
+    decision_head: Option<crate::models::clef::head::DecisionHead>,
 }
 
 /// Questions a decision request may carry.
@@ -311,7 +313,7 @@ pub const DECISION_MAX_QUESTIONS: usize = 256;
 /// Options across all questions of a decision request.
 pub const DECISION_MAX_OPTIONS: usize = 4096;
 
-impl DeviceRuntime {
+impl Qwen35MoeRuntime {
     // An unoptimized build of this function keeps every pass, cache and
     // drafter it constructs in its own frame slot before moving it into
     // `Self`, about 0.8 MB in all. It runs once, on the thread that starts
@@ -540,8 +542,9 @@ impl DeviceRuntime {
         // narrow catch-up remainders, which is why they exist even though
         // drafting itself only ever uses the scheduled decode width).
         let mtp = if mtp_drafts > 0 {
-            let eps_key = config.hparam_key(crate::forward::RMS_EPS_SUFFIX);
-            let rope_key = config.hparam_key(crate::forward::ROPE_FREQ_BASE_SUFFIX);
+            let eps_key = config.hparam_key(crate::models::qwen35moe::forward::RMS_EPS_SUFFIX);
+            let rope_key =
+                config.hparam_key(crate::models::qwen35moe::forward::ROPE_FREQ_BASE_SUFFIX);
             let rms_eps = file
                 .get_f32(&eps_key)
                 .ok_or_else(|| RuntimeError::Schema(eps_key.clone()))?;
@@ -676,8 +679,11 @@ impl DeviceRuntime {
                 let vision_file = GgufFile::open(path)?;
                 let vision_cfg = llmcuda_model::VisionConfig::from_gguf(&vision_file, &config)
                     .map_err(|e| RuntimeError::Vision(e.to_string()))?;
-                let vision_weights = crate::vision::load_vision_weights(&vision_file, &vision_cfg)
-                    .map_err(RuntimeError::Vision)?;
+                let vision_weights = crate::models::qwen35moe::vision::load_vision_weights(
+                    &vision_file,
+                    &vision_cfg,
+                )
+                .map_err(RuntimeError::Vision)?;
                 let tower = VisionForward::new(
                     &ctx,
                     Arc::clone(&stream),
@@ -698,12 +704,12 @@ impl DeviceRuntime {
         };
 
         let decision_head = if config.has::<llmcuda_model::DecisionConfig>() {
-            let head = crate::block::decision::DecisionHead::load(
+            let head = crate::models::clef::head::DecisionHead::load(
                 &ctx,
                 &stream,
                 &file,
                 &config,
-                crate::block::decision::DecisionLimits {
+                crate::models::clef::head::DecisionLimits {
                     max_positions: decision_max_positions,
                     max_questions: DECISION_MAX_QUESTIONS,
                     max_options: DECISION_MAX_OPTIONS,
@@ -721,7 +727,10 @@ impl DeviceRuntime {
             None
         };
 
-        let host_logits = crate::forward::HostLogits::new(&stream, config.vocab_size as usize)?;
+        let host_logits = crate::models::qwen35moe::forward::HostLogits::new(
+            &stream,
+            config.vocab_size as usize,
+        )?;
         let mut this = Self {
             _ctx: ctx,
             stream,
@@ -1962,7 +1971,7 @@ impl DeviceRuntime {
     }
 }
 
-impl ModelRuntime for DeviceRuntime {
+impl ModelRuntime for Qwen35MoeRuntime {
     /// Never asked: this runtime serves every kind of request, a decision
     /// by a model without a decision head refused by name.
     fn refuse(&self, what: &str) -> RuntimeError {

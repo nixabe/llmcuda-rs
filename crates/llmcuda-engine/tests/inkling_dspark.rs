@@ -31,8 +31,10 @@ use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, CudaStream};
 use llmcuda_cuda::device::driver_available;
-use llmcuda_engine::inkling::dspark::DSpark;
-use llmcuda_engine::inkling::{InklingDecode, InklingModel, InklingPass, InklingState, Segment};
+use llmcuda_engine::models::inkling2_loop::dspark::DSpark;
+use llmcuda_engine::models::inkling2_loop::{
+    InklingDecode, InklingModel, InklingPass, InklingState, Segment,
+};
 use llmcuda_gguf::GgufFile;
 use llmcuda_kernels::compare::compare;
 use llmcuda_kernels::rng::Xorshift64Star;

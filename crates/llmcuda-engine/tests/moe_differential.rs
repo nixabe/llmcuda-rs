@@ -1771,7 +1771,7 @@ fn shared_gemv_and_tiled_isolate_the_one_live_token_case() {
 /// shipped broken at exactly this width. See `docs/TESTING.md`.
 #[test]
 fn router_t1_and_tiled_isolate_the_same_row() {
-    use llmcuda_engine::block::moe::{MoeBlock, MoeLayerWeights};
+    use llmcuda_engine::models::qwen35moe::block::moe::{MoeBlock, MoeLayerWeights};
 
     let Some((ctx, file)) = device_and_model() else {
         return;
@@ -1863,7 +1863,7 @@ fn router_t1_and_tiled_isolate_the_same_row() {
 /// two families are not meant to agree to the last bit.
 #[test]
 fn the_wide_router_is_the_hosts_mul_add_chain_bit_for_bit() {
-    use llmcuda_engine::block::moe::{DEFAULT_RMS_EPS, MoeBlock};
+    use llmcuda_engine::models::qwen35moe::block::moe::{DEFAULT_RMS_EPS, MoeBlock};
 
     let Some(ctx) = device() else { return };
     let stream = Cuda::default_stream(&ctx);
@@ -1991,7 +1991,7 @@ fn the_wide_router_is_the_hosts_mul_add_chain_bit_for_bit() {
 /// anything.
 #[test]
 fn the_combine_is_the_same_bits_with_one_block_a_token_or_eight() {
-    use llmcuda_engine::block::moe::{MoeBlock, MoeLayerWeights};
+    use llmcuda_engine::models::qwen35moe::block::moe::{MoeBlock, MoeLayerWeights};
 
     let Some((ctx, file)) = device_and_model() else {
         return;

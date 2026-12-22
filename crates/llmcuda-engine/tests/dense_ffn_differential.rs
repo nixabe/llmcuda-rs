@@ -46,8 +46,8 @@ use std::sync::Arc;
 
 use cudarc::driver::CudaContext;
 use llmcuda_cuda::device::{DeviceInfo, driver_available};
-use llmcuda_engine::block::dense_ffn::{DenseFfnBlock, DenseFfnLayerWeights};
-use llmcuda_engine::block::moe::MoeBlock;
+use llmcuda_engine::models::qwen35moe::block::dense_ffn::{DenseFfnBlock, DenseFfnLayerWeights};
+use llmcuda_engine::models::qwen35moe::block::moe::MoeBlock;
 use llmcuda_gguf::{GgmlType, GgufFile};
 use llmcuda_kernels::compare::{Tolerance, assert_matches, compare};
 use llmcuda_kernels::moe::gemm::{ExpertWeights, expert_mlp};

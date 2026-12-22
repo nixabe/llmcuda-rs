@@ -6,20 +6,20 @@
 //! `llmcuda-model`'s. Shared code asks these, and names no model.
 
 #[cfg(feature = "qwen")]
-mod clef;
+pub mod clef;
 pub mod images;
-mod inkling2_loop;
+pub mod inkling2_loop;
 #[cfg(feature = "qwen")]
-mod k2_horizon;
+pub mod k2_horizon;
 #[cfg(any(feature = "qwen", feature = "muse-hip"))]
-mod muse_glimmer;
+pub mod muse_glimmer;
 #[cfg(feature = "qwen")]
 mod qwen35;
-// Its image input is also qwen4exp's, on either backend.
-#[cfg(any(feature = "qwen", feature = "qwen4-hip"))]
+// Its vision tower and image input are other models' too.
+#[cfg(any(feature = "qwen", feature = "inkling-vision", feature = "qwen4-hip"))]
 pub mod qwen35moe;
 #[cfg(any(feature = "qwen", feature = "qwen4-hip"))]
-mod qwen4exp;
+pub mod qwen4exp;
 mod spec;
 
 use std::path::Path;
@@ -71,28 +71,37 @@ macro_rules! model {
 static MODELS: &[Model] = &[
     #[cfg(feature = "qwen")]
     model!(
-        qwen35moe::Qwen35Moe,
-        crate::models::qwen35moe::runtime::DeviceRuntime
+        qwen35moe::spec::Qwen35Moe,
+        crate::models::qwen35moe::runtime::Qwen35MoeRuntime
     ),
     #[cfg(feature = "qwen")]
     model!(
-        qwen35::Qwen35,
-        crate::models::qwen35moe::runtime::DeviceRuntime
+        qwen35::spec::Qwen35,
+        crate::models::qwen35moe::runtime::Qwen35MoeRuntime
     ),
     #[cfg(feature = "qwen")]
     model!(
-        k2_horizon::K2Horizon,
-        crate::models::qwen35moe::runtime::DeviceRuntime
+        k2_horizon::spec::K2Horizon,
+        crate::models::qwen35moe::runtime::Qwen35MoeRuntime
     ),
     #[cfg(feature = "qwen")]
-    model!(clef::Clef, crate::models::qwen35moe::runtime::DeviceRuntime),
+    model!(
+        clef::spec::Clef,
+        crate::models::qwen35moe::runtime::Qwen35MoeRuntime
+    ),
     #[cfg(any(feature = "qwen", feature = "qwen4-hip"))]
-    model!(qwen4exp::Qwen4Exp, crate::qwen4::serve::Qwen4Runtime),
-    #[cfg(any(feature = "qwen", feature = "muse-hip"))]
-    model!(muse_glimmer::MuseGlimmer, crate::muse::serve::MuseRuntime),
     model!(
-        inkling2_loop::Inkling2Loop,
-        crate::inkling::serve::InklingRuntime
+        qwen4exp::spec::Qwen4Exp,
+        crate::models::qwen4exp::serve::Qwen4ExpRuntime
+    ),
+    #[cfg(any(feature = "qwen", feature = "muse-hip"))]
+    model!(
+        muse_glimmer::spec::MuseGlimmer,
+        crate::models::muse_glimmer::serve::MuseGlimmerRuntime
+    ),
+    model!(
+        inkling2_loop::spec::Inkling2Loop,
+        crate::models::inkling2_loop::serve::Inkling2LoopRuntime
     ),
 ];
 
@@ -113,11 +122,11 @@ pub(crate) fn loader(architecture: &str) -> Result<Load, String> {
 pub fn published_projector(kind: &str) -> Option<Box<dyn images::ImageInput>> {
     match kind {
         #[cfg(any(feature = "qwen", feature = "qwen4-hip"))]
-        "qwen3vl_merger" => Some(Box::new(qwen35moe::images::QwenImages(
+        "qwen3vl_merger" => Some(Box::new(qwen35moe::input::QwenImages(
             llmcuda_model::VisionConfig::qwen3_6_35b_a3b(),
         ))),
         #[cfg(any(feature = "qwen", feature = "muse-hip"))]
-        "muse-glimmer-1.5" => Some(Box::new(muse_glimmer::MuseImages(
+        "muse-glimmer-1.5" => Some(Box::new(muse_glimmer::input::MuseImages(
             llmcuda_model::MuseVisionConfig::muse_glimmer_1_5(),
         ))),
         _ => None,

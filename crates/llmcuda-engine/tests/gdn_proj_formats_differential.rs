@@ -42,7 +42,9 @@ use std::sync::Arc;
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use half::{bf16, f16};
 use llmcuda_cuda::device::{DeviceInfo, driver_available};
-use llmcuda_engine::block::gdn::{GdnBlock, GdnGeometry, GdnLayerWeights, ProjQuant, Projection};
+use llmcuda_engine::models::qwen35moe::block::gdn::{
+    GdnBlock, GdnGeometry, GdnLayerWeights, ProjQuant, Projection,
+};
 use llmcuda_gguf::GgufFile;
 use llmcuda_kernels::quant::{
     QK_K, QK4_0, QK8_0, dequantize_row_bf16, dequantize_row_f16, dequantize_row_q4_0,

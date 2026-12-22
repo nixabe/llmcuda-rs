@@ -22,10 +22,10 @@ use crate::cache::Saved;
 use crate::models::{self, SnapshotLayout};
 
 #[cfg(feature = "qwen")]
-use crate::block::attention::AttentionBlockError;
+use crate::models::qwen35moe::block::attention::AttentionBlockError;
 
 #[cfg(feature = "qwen")]
-use crate::block::gdn::GdnBlockError;
+use crate::models::qwen35moe::block::gdn::GdnBlockError;
 
 /// Something went wrong allocating or resetting sequence state.
 #[derive(Debug)]

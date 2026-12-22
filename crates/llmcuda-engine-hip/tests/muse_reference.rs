@@ -28,7 +28,7 @@ use std::sync::Arc;
 
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Hip;
-use llmcuda_engine_hip::muse::{MuseModel, MusePass, MuseState};
+use llmcuda_engine_hip::models::muse_glimmer::{MuseModel, MusePass, MuseState};
 use llmcuda_gguf::{GgmlType, GgufFile};
 use llmcuda_kernels::compare::compare;
 use llmcuda_kernels::{muse, norm, quant};

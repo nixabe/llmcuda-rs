@@ -1,8 +1,8 @@
 //! MTP speculative decode — the draft/verify/accept/rollback driver.
 //!
-//! Wires the three pieces built for it together: [`crate::block::mtp::MtpBlock`] drafts, [`crate::forward::
+//! Wires the three pieces built for it together: [`crate::models::qwen35moe::block::mtp::MtpBlock`] drafts, [`crate::models::qwen35moe::forward::
 //! Forward::run_verify`] verifies `1 + d` positions in one weight-read pass,
-//! and [`crate::block::gdn_verify`]'s window-local snapshot ring commits the
+//! and [`crate::models::qwen35moe::block::gdn_verify`]'s window-local snapshot ring commits the
 //! Gated DeltaNet state to exactly the accepted prefix at zero extra
 //! weight-read cost.
 //!
@@ -19,7 +19,7 @@
 //! # The two hidden-state chains
 //!
 //! Two different `h` chains feed the draft head, and mixing them up drafts
-//! from the wrong context without ever erroring — see `crate::block::mtp`'s
+//! from the wrong context without ever erroring — see `crate::models::qwen35moe::block::mtp`'s
 //! module docs:
 //!
 //! - **Prompt catch-up** ([`SpeculativeSession::new`]): the draft head's own
@@ -36,7 +36,7 @@
 //! # What "accepted" commits, and what stays free
 //!
 //! A verify step's window is `[id_last, draft_1, .., draft_d]`. Row `i` of
-//! [`crate::forward::Forward::run_verify`]'s output is the target's argmax
+//! [`crate::models::qwen35moe::forward::Forward::run_verify`]'s output is the target's argmax
 //! *after* `window[i]`; comparing rows `0..d` against `window[1..=d]` finds
 //! the accepted prefix `k` (`0 <= k <= d`) and row `k` is always a valid
 //! "bonus" token — the target's own choice, never a draft. `k + 1`
@@ -58,14 +58,14 @@ use llmcuda_gguf::GgufFile;
 use llmcuda_model::config::ModelConfig;
 use llmcuda_model::weights::Directory;
 
-use crate::block::attention::{AttentionBlockError, KvCache};
-use crate::block::gdn::GdnGeometry;
-use crate::block::gdn_verify::GdnSnapshotRing;
-use crate::block::mtp::{MtpBlock, MtpBlockError};
 use crate::cache::snapshots::StateError;
-use crate::forward::{Forward, ForwardError};
+use crate::models::qwen35moe::block::attention::{AttentionBlockError, KvCache};
+use crate::models::qwen35moe::block::gdn::GdnGeometry;
+use crate::models::qwen35moe::block::gdn_verify::GdnSnapshotRing;
+use crate::models::qwen35moe::block::mtp::{MtpBlock, MtpBlockError};
+use crate::models::qwen35moe::forward::{Forward, ForwardError};
 use crate::models::qwen35moe::state::SequenceState;
-use crate::weights::DeviceWeights;
+use crate::models::qwen35moe::weights::DeviceWeights;
 
 /// Something went wrong building or running a speculative session.
 #[derive(Debug)]

@@ -38,7 +38,9 @@ use std::sync::Arc;
 
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Hip;
-use llmcuda_engine_hip::qwen4::{EngramPlacement, Qwen4Checkpoint, Qwen4Model, Qwen4Pass};
+use llmcuda_engine_hip::models::qwen4exp::{
+    EngramPlacement, Qwen4Checkpoint, Qwen4Model, Qwen4Pass,
+};
 use llmcuda_kernels::compare::compare;
 use llmcuda_kernels::qwen4;
 

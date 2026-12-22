@@ -27,8 +27,8 @@ use std::sync::{Arc, Mutex};
 
 use cudarc::driver::{CudaContext, CudaStream};
 use llmcuda_cuda::device::{DeviceInfo, driver_available};
-use llmcuda_engine::forward::Forward;
-use llmcuda_engine::weights::DeviceWeights;
+use llmcuda_engine::models::qwen35moe::forward::Forward;
+use llmcuda_engine::models::qwen35moe::weights::DeviceWeights;
 use llmcuda_gguf::GgufFile;
 use llmcuda_model::config::ModelConfig;
 use llmcuda_model::weights::{Directory, WeightSchema};
@@ -187,7 +187,7 @@ fn twin_sequences_stay_identical_through_every_stage() {
         &fx.stream,
         &fx.file,
         &dir,
-        llmcuda_engine::forward::arena_holds,
+        llmcuda_engine::models::qwen35moe::forward::arena_holds,
     )
     .expect("weight load");
 
@@ -344,7 +344,7 @@ fn check_batched_verify(n_seq: usize, draft_tokens: usize, acceptance_counts: &[
         &fx.stream,
         &fx.file,
         &dir,
-        llmcuda_engine::forward::arena_holds,
+        llmcuda_engine::models::qwen35moe::forward::arena_holds,
     )
     .expect("weight load");
     println!(

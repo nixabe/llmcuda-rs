@@ -60,7 +60,7 @@ const LAYER: u32 = 0;
 
 /// Chunk widths a real prefill actually launches at 8,192-token chunking,
 /// plus the 512 row bench_attention and bench_mma already use. Each gets its
-/// own dispatch tile width from `llmcuda_engine::forward::moe_block_size` --
+/// own dispatch tile width from `llmcuda_engine::models::qwen35moe::forward::moe_block_size` --
 /// the engine's own choice, not a fixed constant, since 512 and 8,192 now
 /// take different compiled kernels.
 const TOKEN_COUNTS: [usize; 2] = [512, 8192];
@@ -205,7 +205,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             experts_per_token: moe.experts_per_token as usize,
             hidden: config.hidden_size as usize,
             intermediate: moe.expert_intermediate as usize,
-            block_size: llmcuda_engine::forward::moe_block_size(tokens),
+            block_size: llmcuda_engine::models::qwen35moe::forward::moe_block_size(tokens),
             max_tokens: tokens,
         };
         let kernels = MoeKernels::new(&ctx, g)?;

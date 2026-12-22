@@ -108,7 +108,7 @@ fn window_rows(passes: &[(usize, Qwen4Pass)], most: usize) -> usize {
 
 impl From<Qwen4Error> for RuntimeError {
     fn from(error: Qwen4Error) -> Self {
-        Self::Qwen4(error.0)
+        Self::Model(llmcuda_model::qwen4::ARCHITECTURE, error.0)
     }
 }
 
@@ -187,7 +187,12 @@ impl Qwen4Runtime {
         config: ModelConfig,
         runtime: RuntimeConfig,
     ) -> Result<Self, RuntimeError> {
-        let refuse = |what: &str| RuntimeError::Qwen4(format!("qwen4exp does not serve {what}"));
+        let refuse = |what: &str| {
+            RuntimeError::Model(
+                llmcuda_model::qwen4::ARCHITECTURE,
+                format!("qwen4exp does not serve {what}"),
+            )
+        };
         if runtime.prefill_chunk == 0 {
             return Err(RuntimeError::ZeroPrefillChunk);
         }
@@ -645,9 +650,12 @@ impl Qwen4Runtime {
             greedy.resize(window.len(), 0);
             pass.greedy_batch(stream, &mut greedy)?;
         }
-        let rows = pass
-            .row_logits()
-            .ok_or_else(|| RuntimeError::Qwen4("the window left no logits".into()))?;
+        let rows = pass.row_logits().ok_or_else(|| {
+            RuntimeError::Model(
+                llmcuda_model::qwen4::ARCHITECTURE,
+                "the window left no logits".into(),
+            )
+        })?;
 
         // The sequence's own choice at each row, for as long as it is the
         // draft the next row was fed.
@@ -709,7 +717,10 @@ impl Qwen4Runtime {
 
 impl ModelRuntime for Qwen4Runtime {
     fn refuse(&self, what: &str) -> RuntimeError {
-        RuntimeError::Qwen4(format!("qwen4exp does not serve {what}"))
+        RuntimeError::Model(
+            llmcuda_model::qwen4::ARCHITECTURE,
+            format!("qwen4exp does not serve {what}"),
+        )
     }
 
     fn slots(&self) -> SnapshotSlots {

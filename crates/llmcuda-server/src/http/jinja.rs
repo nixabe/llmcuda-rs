@@ -105,8 +105,9 @@ impl ChatTemplate {
             source.contains("<|message_tool|>") || source.contains("<|start|>tool ");
         // A template that renders an image part itself: Inkling's block,
         // Muse-Glimmer's `<|patch|>`.
-        let image_parts = source.contains(super::vision::INKLING_IMAGE_BLOCK)
-            || source.contains(super::vision::MUSE_IMAGE_PAD);
+        let image_parts = ["<|content_image|>", "<|patch|>"]
+            .iter()
+            .any(|token| source.contains(token));
         let mut env = Environment::new();
         env.set_unknown_method_callback(python_method);
         // This is a model prompt, not HTML. Minijinja's built-in emits

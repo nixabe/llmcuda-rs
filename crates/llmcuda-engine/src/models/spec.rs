@@ -6,6 +6,7 @@ use llmcuda_gguf::GgufFile;
 use llmcuda_model::budget::VramBudget;
 use llmcuda_model::{DeviceBackend, EngramStore, KvCacheTypes, ModelConfig};
 
+use super::images::ImageInput;
 use crate::worker::Speculation;
 
 /// What a server was asked for, as far as a model's settings and its share
@@ -109,6 +110,14 @@ pub trait ModelSpec: Sync {
     ) -> Result<(), String> {
         Ok(())
     }
+
+    /// The image input of the projector in `file`, checked against the
+    /// model.
+    fn image_input(
+        &self,
+        file: &GgufFile,
+        config: &ModelConfig,
+    ) -> Result<Box<dyn ImageInput>, String>;
 
     /// The shape of a sequence's save, one retention interval long.
     fn snapshot_layout(&self, config: &ModelConfig, interval: usize) -> SnapshotLayout {

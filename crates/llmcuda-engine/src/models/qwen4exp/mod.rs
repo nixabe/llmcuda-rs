@@ -5,6 +5,7 @@ use std::path::Path;
 use llmcuda_gguf::GgufFile;
 use llmcuda_model::{DeviceBackend, EngramStore, ModelConfig, Qwen4Config, qwen4};
 
+use super::images::ImageInput;
 use super::spec::{dflash2, gib, open, plan_tower};
 use super::{ModelSpec, ServingOptions, VramPlan};
 use crate::worker::Speculation;
@@ -17,6 +18,14 @@ pub(super) struct Qwen4Exp;
 impl ModelSpec for Qwen4Exp {
     fn architecture(&self) -> &'static str {
         qwen4::ARCHITECTURE
+    }
+
+    fn image_input(
+        &self,
+        file: &GgufFile,
+        config: &ModelConfig,
+    ) -> Result<Box<dyn ImageInput>, String> {
+        super::qwen35moe::images::image_input(file, config)
     }
 
     #[cfg(feature = "qwen")]

@@ -1,10 +1,15 @@
 //! `inkling2_loop` (Inkling 2 Mini).
 
+mod images;
+
 use std::path::Path;
 
 use llmcuda_gguf::{GgmlType, GgufFile};
-use llmcuda_model::{DSparkConfig, InklingConfig, KvCacheType, ModelConfig, inkling};
+use llmcuda_model::{
+    DSparkConfig, InklingConfig, InklingVisionConfig, KvCacheType, ModelConfig, inkling,
+};
 
+use super::images::ImageInput;
 use super::spec::{file_bytes, open};
 use super::{ModelSpec, ServingOptions, SnapshotLayout, VramPlan};
 use crate::worker::Speculation;
@@ -14,6 +19,15 @@ pub(super) struct Inkling2Loop;
 impl ModelSpec for Inkling2Loop {
     fn architecture(&self) -> &'static str {
         inkling::ARCHITECTURE
+    }
+
+    fn image_input(
+        &self,
+        file: &GgufFile,
+        config: &ModelConfig,
+    ) -> Result<Box<dyn ImageInput>, String> {
+        let tower = InklingVisionConfig::from_gguf(file, config).map_err(|e| e.to_string())?;
+        Ok(Box::new(images::InklingImages(tower)))
     }
 
     /// The file's tensors and what the loader lays out again for the decode

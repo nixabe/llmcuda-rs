@@ -1,10 +1,15 @@
 //! `muse-glimmer` (Muse Glimmer 1.5 30B).
 
+mod images;
+
+pub(super) use images::MuseImages;
+
 use std::path::Path;
 
 use llmcuda_gguf::GgufFile;
-use llmcuda_model::{DeviceBackend, ModelConfig, MuseConfig, muse};
+use llmcuda_model::{DeviceBackend, ModelConfig, MuseConfig, MuseVisionConfig, muse};
 
+use super::images::ImageInput;
 use super::spec::{dflash2, gib, plan_tower};
 use super::{ModelSpec, ServingOptions, SnapshotLayout, VramPlan};
 
@@ -13,6 +18,15 @@ pub(super) struct MuseGlimmer;
 impl ModelSpec for MuseGlimmer {
     fn architecture(&self) -> &'static str {
         muse::ARCHITECTURE
+    }
+
+    fn image_input(
+        &self,
+        file: &GgufFile,
+        config: &ModelConfig,
+    ) -> Result<Box<dyn ImageInput>, String> {
+        let tower = MuseVisionConfig::from_gguf(file, config).map_err(|e| e.to_string())?;
+        Ok(Box::new(MuseImages(tower)))
     }
 
     /// Every tensor is uploaded as the file stores it, on CUDA the four
@@ -97,7 +111,7 @@ fn plan_hip(
     width: usize,
     plan: &mut VramPlan,
 ) -> Result<(), String> {
-    use llmcuda_kernels::muse_vision::raster::MuseVisionConfig;
+    use llmcuda_kernels::muse_vision::raster;
 
     use super::spec::{file_bytes, open};
 
@@ -118,7 +132,7 @@ fn plan_hip(
     // stays on the host), and the scratch of an image of
     // `--image-max-tokens` rows.
     if let Some(path) = &options.mmproj {
-        let tower = MuseVisionConfig::from_gguf(&open(path)?)?;
+        let tower = raster::MuseVisionConfig::from_gguf(&open(path)?)?;
         let weights = file_bytes(path);
         let patches = options.image_max_tokens as usize * 4;
         let scratch = crate::muse::vision::scratch_bytes(&tower, patches);

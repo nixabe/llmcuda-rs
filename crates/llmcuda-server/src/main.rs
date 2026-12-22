@@ -630,19 +630,7 @@ fn main() -> std::process::ExitCode {
         .as_ref()
         .map(|path| {
             let file = llmcuda_gguf::GgufFile::open(path).map_err(|e| e.to_string())?;
-            if model.has::<llmcuda_model::InklingConfig>() {
-                llmcuda_model::InklingVisionConfig::from_gguf(&file, &model)
-                    .map(http::VisionTower::Inkling)
-                    .map_err(|e| e.to_string())
-            } else if model.has::<llmcuda_model::MuseConfig>() {
-                llmcuda_model::MuseVisionConfig::from_gguf(&file, &model)
-                    .map(http::VisionTower::Muse)
-                    .map_err(|e| e.to_string())
-            } else {
-                llmcuda_model::VisionConfig::from_gguf(&file, &model)
-                    .map(http::VisionTower::Qwen)
-                    .map_err(|e| e.to_string())
-            }
+            spec.image_input(&file, &model)
         })
         .transpose()
     {
@@ -1059,8 +1047,8 @@ fn main() -> std::process::ExitCode {
         },
         // The runtime's encode buffers are sized in pre-merge patches; the
         // serving ceiling is in post-merge tokens.
-        max_image_patches: vision_config.as_ref().map_or(0, |c| {
-            args.image_max_tokens as usize * c.merge_factor() as usize
+        max_image_patches: vision_config.as_ref().map_or(0, |images| {
+            args.image_max_tokens as usize * (images.merge() * images.merge()) as usize
         }),
         decision_max_positions: args.decision_max_tokens as usize,
     };
@@ -1151,8 +1139,8 @@ fn main() -> std::process::ExitCode {
             min_p: args.min_p,
             top_k: args.top_k,
         },
-        vision: vision_config.map(|config| http::VisionServingConfig {
-            config,
+        vision: vision_config.map(|images| http::VisionServingConfig {
+            images: images.into(),
             max_tokens: args.image_max_tokens,
         }),
         grammar_vocab,

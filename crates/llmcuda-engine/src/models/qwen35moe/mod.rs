@@ -1,19 +1,38 @@
 //! `qwen35moe` (Qwen3.6-35B-A3B), and what its siblings on the same runtime
 //! share.
 
+pub(super) mod images;
+
+#[cfg(feature = "qwen")]
 use std::path::Path;
 
+#[cfg(feature = "qwen")]
 use llmcuda_gguf::GgufFile;
+#[cfg(feature = "qwen")]
 use llmcuda_model::{Directory, ModelConfig, WeightSchema};
 
+#[cfg(feature = "qwen")]
 use super::ModelSpec;
+#[cfg(feature = "qwen")]
+use super::images::ImageInput;
+#[cfg(feature = "qwen")]
 use crate::DeviceWeights;
 
+#[cfg(feature = "qwen")]
 pub(super) struct Qwen35Moe;
 
+#[cfg(feature = "qwen")]
 impl ModelSpec for Qwen35Moe {
     fn architecture(&self) -> &'static str {
         "qwen35moe"
+    }
+
+    fn image_input(
+        &self,
+        file: &GgufFile,
+        config: &ModelConfig,
+    ) -> Result<Box<dyn ImageInput>, String> {
+        images::image_input(file, config)
     }
 
     fn weight_bytes(
@@ -26,6 +45,7 @@ impl ModelSpec for Qwen35Moe {
     }
 }
 
+#[cfg(feature = "qwen")]
 /// Weights on the device by `size`, from the file's own tensor directory: a
 /// constant an architecture would over-reserve a small file and
 /// under-reserve a larger one.

@@ -33,7 +33,6 @@ use llmcuda_engine::image::SequenceImage;
 
 use super::AppState;
 use super::error::{ApiError, Dialect};
-use llmcuda_kernels::vision::preprocess_hf;
 
 use super::vision::{
     DecodedImage, IMAGE_MARKER, VisionServing, decode_image_url, expand_images_with,
@@ -251,12 +250,7 @@ pub(crate) fn media(
         encoding.get_ids().to_vec(),
         images,
         |vision, image| {
-            let config = vision
-                .config
-                .qwen()
-                .ok_or("the decision endpoint needs a qwen3vl_merger projector")?;
-            preprocess_hf(
-                config,
+            vision.images.preprocess_for_decision(
                 &image.rgb,
                 image.width,
                 image.height,
@@ -536,7 +530,9 @@ async fn systemone_inner(state: &AppState, body: &[u8]) -> Result<Value, ApiErro
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::http::vision::{IMAGE_PAD, VISION_END, VISION_START};
+    const IMAGE_PAD: &str = "<|image_pad|>";
+    const VISION_START: &str = "<|vision_start|>";
+    const VISION_END: &str = "<|vision_end|>";
 
     /// A 1x1 red PNG.
     const PNG_1X1: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ\
@@ -592,9 +588,9 @@ mod tests {
         let tok = crate::tokenizer::from_gguf(std::path::Path::new(&path)).expect("tokenizer");
         let id = |s: &str| tok.token_to_id(s).expect("vision token") as i32;
         let vision = VisionServing {
-            config: crate::http::vision::VisionTower::Qwen(
-                llmcuda_model::VisionConfig::qwen3_6_35b_a3b(),
-            ),
+            images: llmcuda_engine::models::published_projector("qwen3vl_merger")
+                .expect("a known projector")
+                .into(),
             max_tokens: 1024,
             image_pad: id(IMAGE_PAD) as u32,
             wrap: None,

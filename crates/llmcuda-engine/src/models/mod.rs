@@ -7,6 +7,7 @@
 
 #[cfg(feature = "qwen")]
 mod clef;
+pub mod images;
 mod inkling2_loop;
 #[cfg(feature = "qwen")]
 mod k2_horizon;
@@ -14,13 +15,19 @@ mod k2_horizon;
 mod muse_glimmer;
 #[cfg(feature = "qwen")]
 mod qwen35;
-#[cfg(feature = "qwen")]
+// Its image input is also qwen4exp's, on either backend.
+#[cfg(any(feature = "qwen", feature = "qwen4-hip"))]
 mod qwen35moe;
 #[cfg(any(feature = "qwen", feature = "qwen4-hip"))]
 mod qwen4exp;
 mod spec;
 
-use llmcuda_model::DeviceBackend;
+use std::path::Path;
+
+use llmcuda_model::{DeviceBackend, ModelConfig};
+
+use crate::runtime::{RuntimeConfig, RuntimeError};
+use crate::serving::ModelRuntime;
 
 pub use spec::{ModelSpec, ServingOptions, SnapshotLayout, VramPlan};
 
@@ -31,32 +38,92 @@ pub const BACKEND: DeviceBackend = if cfg!(feature = "qwen") {
     DeviceBackend::Hip
 };
 
-/// Every model this build serves.
-static MODELS: &[&dyn ModelSpec] = &[
+/// Load a model onto a device, on the thread that will own it.
+pub(crate) type Load =
+    fn(usize, &Path, ModelConfig, RuntimeConfig) -> Result<Box<dyn ModelRuntime>, RuntimeError>;
+
+/// One registry entry: a model, and what serves it.
+struct Model {
+    spec: &'static dyn ModelSpec,
+    load: Load,
+}
+
+/// `$spec` served by `$runtime`.
+macro_rules! model {
+    ($spec:expr, $runtime:path) => {
+        Model {
+            spec: &$spec,
+            load: |device_ordinal, path, config, runtime| {
+                use $runtime as Runtime;
+                Ok(Box::new(Runtime::load(
+                    device_ordinal,
+                    path,
+                    config,
+                    runtime,
+                )?))
+            },
+        }
+    };
+}
+
+/// Every model this build serves. A new one is a folder and an entry here,
+/// and its settings and features in `llmcuda-model`.
+static MODELS: &[Model] = &[
     #[cfg(feature = "qwen")]
-    &qwen35moe::Qwen35Moe,
+    model!(qwen35moe::Qwen35Moe, crate::runtime::DeviceRuntime),
     #[cfg(feature = "qwen")]
-    &qwen35::Qwen35,
+    model!(qwen35::Qwen35, crate::runtime::DeviceRuntime),
     #[cfg(feature = "qwen")]
-    &k2_horizon::K2Horizon,
+    model!(k2_horizon::K2Horizon, crate::runtime::DeviceRuntime),
     #[cfg(feature = "qwen")]
-    &clef::Clef,
+    model!(clef::Clef, crate::runtime::DeviceRuntime),
     #[cfg(any(feature = "qwen", feature = "qwen4-hip"))]
-    &qwen4exp::Qwen4Exp,
+    model!(qwen4exp::Qwen4Exp, crate::qwen4::serve::Qwen4Runtime),
     #[cfg(any(feature = "qwen", feature = "muse-hip"))]
-    &muse_glimmer::MuseGlimmer,
-    &inkling2_loop::Inkling2Loop,
+    model!(muse_glimmer::MuseGlimmer, crate::muse::serve::MuseRuntime),
+    model!(
+        inkling2_loop::Inkling2Loop,
+        crate::inkling::serve::InklingRuntime
+    ),
 ];
 
 /// The model a file calls `architecture`, or why this build does not serve
 /// it.
 pub fn find(architecture: &str) -> Result<&'static dyn ModelSpec, String> {
+    entry(architecture).map(|model| model.spec)
+}
+
+/// What loads the model a file calls `architecture`.
+pub(crate) fn loader(architecture: &str) -> Result<Load, String> {
+    entry(architecture).map(|model| model.load)
+}
+
+/// A projector's image input at its published geometry, without its file:
+/// for tests of what serves images.
+#[doc(hidden)]
+pub fn published_projector(kind: &str) -> Option<Box<dyn images::ImageInput>> {
+    match kind {
+        #[cfg(any(feature = "qwen", feature = "qwen4-hip"))]
+        "qwen3vl_merger" => Some(Box::new(qwen35moe::images::QwenImages(
+            llmcuda_model::VisionConfig::qwen3_6_35b_a3b(),
+        ))),
+        #[cfg(any(feature = "qwen", feature = "muse-hip"))]
+        "muse-glimmer-1.5" => Some(Box::new(muse_glimmer::MuseImages(
+            llmcuda_model::MuseVisionConfig::muse_glimmer_1_5(),
+        ))),
+        _ => None,
+    }
+}
+
+fn entry(architecture: &str) -> Result<&'static Model, String> {
     MODELS
         .iter()
-        .copied()
-        .find(|model| model.architecture() == architecture)
+        .find(|model| model.spec.architecture() == architecture)
         .ok_or_else(|| {
-            let names: Vec<&str> = MODELS.iter().map(|model| model.architecture()).collect();
+            let names: Vec<&str> = MODELS
+                .iter()
+                .map(|model| model.spec.architecture())
+                .collect();
             format!(
                 "this build of the engine serves {}, and the model is `{architecture}`",
                 names.join(", ")

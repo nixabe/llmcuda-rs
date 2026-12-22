@@ -46,7 +46,7 @@ use llmcuda_sched::spec::{SelfSpecFactory, SelfSpeculator};
 
 impl From<InklingRunError> for RuntimeError {
     fn from(error: InklingRunError) -> Self {
-        Self::Inkling(error.0)
+        Self::Model(llmcuda_model::inkling::ARCHITECTURE, error.0)
     }
 }
 
@@ -398,8 +398,12 @@ impl InklingRuntime {
         config: ModelConfig,
         runtime: RuntimeConfig,
     ) -> Result<Self, RuntimeError> {
-        let refuse =
-            |what: &str| RuntimeError::Inkling(format!("inkling2_loop does not serve {what}"));
+        let refuse = |what: &str| {
+            RuntimeError::Model(
+                llmcuda_model::inkling::ARCHITECTURE,
+                format!("inkling2_loop does not serve {what}"),
+            )
+        };
         if runtime.prefill_chunk == 0 {
             return Err(RuntimeError::ZeroPrefillChunk);
         }
@@ -421,8 +425,12 @@ impl InklingRuntime {
         let drafter = match &runtime.dflash {
             Some(serving) => {
                 let file = GgufFile::open(&serving.gguf)?;
-                let shape = DSparkConfig::from_gguf(&file, &config)
-                    .map_err(|e| RuntimeError::Inkling(format!("drafter: {e}")))?;
+                let shape = DSparkConfig::from_gguf(&file, &config).map_err(|e| {
+                    RuntimeError::Model(
+                        llmcuda_model::inkling::ARCHITECTURE,
+                        format!("drafter: {e}"),
+                    )
+                })?;
                 let drafts = serving.drafts.min(shape.max_draft_tokens() as usize);
                 Some((file, shape, drafts))
             }
@@ -1130,7 +1138,10 @@ impl InklingRuntime {
 
 impl ModelRuntime for InklingRuntime {
     fn refuse(&self, what: &str) -> RuntimeError {
-        RuntimeError::Inkling(format!("inkling2_loop does not serve {what}"))
+        RuntimeError::Model(
+            llmcuda_model::inkling::ARCHITECTURE,
+            format!("inkling2_loop does not serve {what}"),
+        )
     }
 
     fn slots(&self) -> SnapshotSlots {

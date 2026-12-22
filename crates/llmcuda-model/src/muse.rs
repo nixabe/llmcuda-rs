@@ -155,7 +155,7 @@ fn invalid(key: &str, reason: &str) -> ConfigLoadError {
 
 /// What it can be served with. The CUDA forward reads video and can put
 /// its vision tower away; the HIP one keeps q8_0 caches.
-pub(crate) fn features(backend: DeviceBackend) -> Option<Features> {
+pub fn features(backend: DeviceBackend) -> Option<Features> {
     let cuda = backend == DeviceBackend::Cuda;
     Some(Features {
         video: cuda,

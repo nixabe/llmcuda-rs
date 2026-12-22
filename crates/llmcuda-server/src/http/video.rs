@@ -1,6 +1,6 @@
-//! Video input, for `muse-glimmer`'s perception encoder only: decoding a
-//! clip with `ffmpeg` and `ffprobe`, sampling its frames, and pairing them
-//! as the encoder takes them.
+//! Video input, for a model whose projector takes it ([`VideoInput`]):
+//! decoding a clip with `ffmpeg` and `ffprobe`, sampling its frames, and
+//! pairing them as the encoder takes them.
 //!
 //! Every choice follows llama.cpp's `tools/mtmd/mtmd-helper.cpp` and
 //! `mtmd-helper-video-ffmpeg.cpp` at `79513e8`, so a clip becomes the same
@@ -34,19 +34,11 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine as _;
-use llmcuda_kernels::muse_vision::{PreprocessedMuseImage, pair_tokens, preprocess_pair};
-use llmcuda_model::MuseVisionConfig;
+use llmcuda_engine::models::images::{PreprocessedImage, VideoInput};
 
 /// The markup one video renders as before its template sees it; see
 /// [`super::vision::IMAGE_MARKER`].
 pub(crate) const VIDEO_MARKER: &str = "<|vision_start|><|video_pad|><|vision_end|>";
-
-/// What a `muse-glimmer` video renders as in its template, and the tokens
-/// the expansion puts around and between its pairs.
-pub(crate) const MUSE_VIDEO_PAD: &str = "<|video|>";
-pub(crate) const MUSE_VIDEO_START: &str = "<|vid_start|>";
-pub(crate) const MUSE_VIDEO_END: &str = "<|vid_end|>";
-pub(crate) const MUSE_VIDEO_SEPARATOR: &str = "<|vid_frame_separator|>";
 
 /// Frames sampled a second.
 const SAMPLE_FPS: f64 = 2.0;
@@ -275,7 +267,7 @@ fn probe(path: &Path) -> Result<Probe, String> {
 
 /// The source frames sampled from a clip of `frames` at `fps`, at most
 /// `max_frames` of them: `mtmd_video_config_init` and
-/// `mtmd_helper_video_seq::configure` for `muse-glimmer`.
+/// `mtmd_helper_video_seq::configure`, as they pair frames.
 pub(crate) fn sample(frames: u32, fps: f64, max_frames: u32) -> Vec<u32> {
     let (src_n, max_frames) = (frames as i64, max_frames as i64);
     let mut n = (src_n as f64 * SAMPLE_FPS / fps) as i64;
@@ -290,12 +282,12 @@ pub(crate) fn sample(frames: u32, fps: f64, max_frames: u32) -> Vec<u32> {
 }
 
 /// What goes before pair `p` whose first frame is source frame `frame`.
-pub(crate) fn stamp(p: usize, frame: u32, fps: f64) -> String {
+pub(crate) fn stamp(separator: &str, p: usize, frame: u32, fps: f64) -> String {
     let at = f64::from(frame) / fps;
     if p == 0 {
         format!("Time: {at:.1}s")
     } else {
-        format!("{MUSE_VIDEO_SEPARATOR}Time: {at:.1}s")
+        format!("{separator}Time: {at:.1}s")
     }
 }
 
@@ -304,14 +296,19 @@ pub(crate) struct Plan {
     pub(crate) probe: Probe,
     /// Source frame of each sampled frame.
     pub(crate) picks: Vec<u32>,
+    separator: &'static str,
 }
 
 impl Plan {
-    pub(crate) fn of(cfg: &MuseVisionConfig, video: &EncodedVideo) -> Result<Self, String> {
+    pub(crate) fn of(input: &dyn VideoInput, video: &EncodedVideo) -> Result<Self, String> {
         let clip = ClipFile::write(&video.bytes)?;
         let probe = probe(&clip.0)?;
-        let picks = sample(probe.frames, probe.fps, cfg.video_max_frames);
-        Ok(Self { probe, picks })
+        let picks = sample(probe.frames, probe.fps, input.max_frames());
+        Ok(Self {
+            probe,
+            picks,
+            separator: input.markup().separator,
+        })
     }
 
     /// Pairs of frames.
@@ -320,28 +317,29 @@ impl Plan {
     }
 
     /// Tokens of each pair's rows.
-    pub(crate) fn pair_tokens(&self, cfg: &MuseVisionConfig) -> usize {
-        pair_tokens(cfg, self.probe.width, self.probe.height)
+    pub(crate) fn pair_tokens(&self, input: &dyn VideoInput) -> usize {
+        input.pair_tokens(self.probe.width, self.probe.height)
     }
 
     /// The text before pair `p`.
     pub(crate) fn stamp(&self, p: usize) -> String {
-        stamp(p, self.picks[2 * p], self.probe.fps)
+        stamp(self.separator, p, self.picks[2 * p], self.probe.fps)
     }
 }
 
 /// One encoder input of a clip: the text before it and its two frames.
 pub(crate) struct Pair {
     pub(crate) stamp: String,
-    pub(crate) image: PreprocessedMuseImage,
+    pub(crate) image: PreprocessedImage,
 }
 
 /// Decode a clip into its pairs, each preprocessed as it completes.
-pub(crate) fn decode(cfg: &MuseVisionConfig, video: &EncodedVideo) -> Result<Vec<Pair>, String> {
+pub(crate) fn decode(input: &dyn VideoInput, video: &EncodedVideo) -> Result<Vec<Pair>, String> {
     let clip = ClipFile::write(&video.bytes)?;
     let probe = probe(&clip.0)?;
-    let picks = sample(probe.frames, probe.fps, cfg.video_max_frames);
+    let picks = sample(probe.frames, probe.fps, input.max_frames());
     let (w, h) = (probe.width, probe.height);
+    let separator = input.markup().separator;
     let mut command = Command::new("ffmpeg");
     command.args(["-nostdin", "-i"]).arg(&clip.0);
     if (w, h) != (probe.stored_width, probe.stored_height) {
@@ -401,10 +399,11 @@ pub(crate) fn decode(cfg: &MuseVisionConfig, video: &EncodedVideo) -> Result<Vec
                 held.clone_from(&frame);
             } else {
                 let p = i / 2;
-                let image = preprocess_pair(cfg, &held, &frame, w, h)
+                let image = input
+                    .preprocess_pair(&held, &frame, w, h)
                     .map_err(|e| format!("frame pair {p}: {e}"))?;
                 pairs.push(Pair {
-                    stamp: stamp(p, picks[2 * p], probe.fps),
+                    stamp: stamp(separator, p, picks[2 * p], probe.fps),
                     image,
                 });
             }
@@ -438,10 +437,14 @@ mod tests {
 
     #[test]
     fn stamps_are_tenths_of_seconds() {
-        assert_eq!(stamp(0, 0, 30.0), "Time: 0.0s");
-        assert_eq!(stamp(1, 15, 30.0), "<|vid_frame_separator|>Time: 0.5s");
+        let separator = "<|vid_frame_separator|>";
+        assert_eq!(stamp(separator, 0, 0, 30.0), "Time: 0.0s");
         assert_eq!(
-            stamp(3, 1001, 30_000.0 / 1001.0),
+            stamp(separator, 1, 15, 30.0),
+            "<|vid_frame_separator|>Time: 0.5s"
+        );
+        assert_eq!(
+            stamp(separator, 3, 1001, 30_000.0 / 1001.0),
             "<|vid_frame_separator|>Time: 33.4s"
         );
     }

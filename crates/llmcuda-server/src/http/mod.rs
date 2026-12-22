@@ -46,7 +46,7 @@ use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
 pub use generate::SamplingDefaults;
-pub use vision::{VisionServingConfig, VisionTower};
+pub use vision::VisionServingConfig;
 
 use generate::{ClientEvent, EngineFinish};
 
@@ -521,22 +521,8 @@ pub async fn serve(
     let vision = config
         .vision
         .map(|serving| {
-            // The tokens an image renders as differ by tower; the pad is
-            // the one that is expanded into the image's rows.
-            let (around, pad) = match &serving.config {
-                vision::VisionTower::Qwen(_) => (
-                    &[vision::VISION_START, vision::VISION_END][..],
-                    vision::IMAGE_PAD,
-                ),
-                vision::VisionTower::Inkling(_) => (
-                    &[vision::INKLING_IMAGE_BLOCK][..],
-                    vision::INKLING_IMAGE_PAD,
-                ),
-                vision::VisionTower::Muse(_) => (
-                    &[vision::MUSE_IMAGE_START, vision::MUSE_IMAGE_END][..],
-                    vision::MUSE_IMAGE_PAD,
-                ),
-            };
+            let markup = serving.images.markup();
+            let (around, pad) = (markup.around, markup.pad);
             for spelling in around {
                 if tokenizer.token_to_id(spelling).is_none() {
                     return Err(format!(
@@ -547,35 +533,25 @@ pub async fn serve(
             let image_pad = tokenizer.token_to_id(pad).ok_or_else(|| {
                 format!("--mmproj was given, but the tokenizer has no `{pad}` token")
             })?;
-            // Muse's template renders the pad alone; the expansion adds
-            // what surrounds it.
-            let wrap = match &serving.config {
-                vision::VisionTower::Muse(_) => around
-                    .iter()
-                    .filter_map(|spelling| tokenizer.token_to_id(spelling))
-                    .collect::<Vec<_>>()
-                    .try_into()
-                    .ok()
-                    .map(|[start, end]: [u32; 2]| (start, end)),
-                _ => None,
+            let id = |spelling: &str| {
+                tokenizer.token_to_id(spelling).ok_or_else(|| {
+                    format!("--mmproj was given, but the tokenizer has no `{spelling}` token")
+                })
             };
-            // Video is muse-glimmer's, on the CUDA forward, and its markup
-            // must be the vocabulary's own tokens as images' is.
-            let video = match &serving.config {
-                vision::VisionTower::Muse(_) if cfg!(feature = "qwen") => {
-                    let id = |spelling: &str| {
-                        tokenizer.token_to_id(spelling).ok_or_else(|| {
-                            format!(
-                                "--mmproj was given, but the tokenizer has no `{spelling}` token"
-                            )
-                        })
-                    };
-                    id(video::MUSE_VIDEO_SEPARATOR)?;
+            let wrap = match markup.wrap {
+                Some((start, end)) => Some((id(start)?, id(end)?)),
+                None => None,
+            };
+            // A video's markup must be the vocabulary's own tokens as
+            // images' is.
+            let video = match serving.images.video().map(|video| video.markup()) {
+                Some(markup) => {
+                    id(markup.separator)?;
                     let stamps = tokenizer.clone();
                     Some(vision::VideoMarkup {
-                        pad: id(video::MUSE_VIDEO_PAD)?,
-                        start: id(video::MUSE_VIDEO_START)?,
-                        end: id(video::MUSE_VIDEO_END)?,
+                        pad: id(markup.pad)?,
+                        start: id(markup.start)?,
+                        end: id(markup.end)?,
                         stamp: Arc::new(move |text: &str| {
                             stamps
                                 .encode(text, false)
@@ -584,10 +560,10 @@ pub async fn serve(
                         }),
                     })
                 }
-                _ => None,
+                None => None,
             };
             Ok(Arc::new(vision::VisionServing {
-                config: serving.config,
+                images: serving.images,
                 max_tokens: serving.max_tokens,
                 image_pad,
                 wrap,

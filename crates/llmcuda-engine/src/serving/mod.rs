@@ -9,7 +9,7 @@
 mod admission;
 mod model_runtime;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread::JoinHandle;
@@ -23,65 +23,10 @@ pub(crate) use model_runtime::ModelRuntime;
 
 use crate::decision::DecisionSpans;
 use crate::image::SequenceImage;
+use crate::models;
 use crate::runtime::{RuntimeConfig, RuntimeError, RuntimeStep};
 use crate::sampling::SamplingParams;
 use crate::state::{SequenceSnapshot, SnapshotSlots};
-
-/// Load a model onto a device, on the thread that will own it.
-type Load =
-    fn(usize, &Path, ModelConfig, RuntimeConfig) -> Result<Box<dyn ModelRuntime>, RuntimeError>;
-
-/// `$runtime::load`, boxed.
-macro_rules! load {
-    ($runtime:path) => {{
-        fn load(
-            device_ordinal: usize,
-            model_path: &Path,
-            config: ModelConfig,
-            runtime: RuntimeConfig,
-        ) -> Result<Box<dyn ModelRuntime>, RuntimeError> {
-            use $runtime as Runtime;
-            Ok(Box::new(Runtime::load(
-                device_ordinal,
-                model_path,
-                config,
-                runtime,
-            )?))
-        }
-        load
-    }};
-}
-
-/// What loads the model `config` describes, in this build.
-fn loader(config: &ModelConfig) -> Result<Load, RuntimeError> {
-    if config.has::<llmcuda_model::InklingConfig>() {
-        return Ok(load!(crate::inkling::serve::InklingRuntime));
-    }
-    #[cfg(any(feature = "qwen", feature = "qwen4-hip"))]
-    if config.has::<llmcuda_model::Qwen4Config>() {
-        return Ok(load!(crate::qwen4::serve::Qwen4Runtime));
-    }
-    #[cfg(any(feature = "qwen", feature = "muse-hip"))]
-    if config.has::<llmcuda_model::MuseConfig>() {
-        return Ok(load!(crate::muse::serve::MuseRuntime));
-    }
-    #[cfg(feature = "qwen")]
-    return Ok(load!(crate::runtime::DeviceRuntime));
-    #[cfg(not(feature = "qwen"))]
-    {
-        let also: &[&str] = &[
-            #[cfg(feature = "qwen4-hip")]
-            "qwen4exp",
-            #[cfg(feature = "muse-hip")]
-            "muse-glimmer",
-        ];
-        Err(RuntimeError::Schema(format!(
-            "this build of the engine serves inkling2_loop{} only, and the model is `{}`",
-            also.iter().map(|a| format!(" and {a}")).collect::<String>(),
-            config.architecture
-        )))
-    }
-}
 
 /// Answer commands until the handle stops the thread or is gone.
 fn serve(runtime: &mut dyn ModelRuntime, commands: &Receiver<RuntimeCommand>) {
@@ -166,7 +111,7 @@ impl DeviceRuntimeHandle {
         config: ModelConfig,
         runtime: RuntimeConfig,
     ) -> Result<Self, RuntimeError> {
-        let load = loader(&config)?;
+        let load = models::loader(config.architecture).map_err(RuntimeError::Schema)?;
         let (commands, receiver) = sync_channel::<RuntimeCommand>(1);
         let (ready_tx, ready_rx) = sync_channel::<Result<SnapshotSlots, RuntimeError>>(0);
         let thread = std::thread::Builder::new()

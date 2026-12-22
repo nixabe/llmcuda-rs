@@ -7,7 +7,8 @@ use llmcuda_gguf::GgufFile;
 use llmcuda_model::{ModelConfig, clef};
 
 use super::ModelSpec;
-use super::qwen35moe::resident_bytes;
+use super::images::ImageInput;
+use super::qwen35moe::{self, resident_bytes};
 use crate::DeviceWeights;
 
 pub(super) struct Clef;
@@ -15,6 +16,14 @@ pub(super) struct Clef;
 impl ModelSpec for Clef {
     fn architecture(&self) -> &'static str {
         clef::ARCHITECTURE
+    }
+
+    fn image_input(
+        &self,
+        file: &GgufFile,
+        config: &ModelConfig,
+    ) -> Result<Box<dyn ImageInput>, String> {
+        qwen35moe::images::image_input(file, config)
     }
 
     fn weight_bytes(

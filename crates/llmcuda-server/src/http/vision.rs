@@ -17,10 +17,10 @@
 
 use base64::Engine as _;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 use llmcuda_engine::image::{ImagePlacement, SequenceImage};
-use llmcuda_kernels::vision::{PreprocessedImage, preprocess_bounded, smart_resize_bounded};
-use llmcuda_model::{InklingVisionConfig, MuseVisionConfig, VisionConfig};
+use llmcuda_engine::models::images::{ImageInput, PreprocessedImage, VideoInput};
 
 use super::error::{ApiError, Dialect};
 use super::video::{self, EncodedVideo};
@@ -29,80 +29,29 @@ use super::video::{self, EncodedVideo};
 /// spells it. The middle token is the one [`expand_images`] expands.
 pub(crate) const IMAGE_MARKER: &str = "<|vision_start|><|image_pad|><|vision_end|>";
 
-/// The vocabulary spellings resolved against the tokenizer at startup.
-pub(crate) const IMAGE_PAD: &str = "<|image_pad|>";
-pub(crate) const VISION_START: &str = "<|vision_start|>";
-pub(crate) const VISION_END: &str = "<|vision_end|>";
+/// The token of it that is expanded, as a refusal names it.
+const IMAGE_PAD: &str = "<|image_pad|>";
 
 /// Decoded pixels cap. A compressed image expands ~3 bytes per pixel here;
 /// this bounds a small upload from decompressing into gigabytes of RGB.
 const MAX_DECODED_PIXELS: u64 = 8192 * 8192;
 
-/// The placeholder an `inkling2v` image renders as, and the token the
-/// template puts before it: `<|content_image|><|unused_200054|>`.
-pub(crate) const INKLING_IMAGE_PAD: &str = "<|unused_200054|>";
-pub(crate) const INKLING_IMAGE_BLOCK: &str = "<|content_image|>";
-/// The placeholder a `muse-glimmer-1.5` image renders as in its template,
-/// and the tokens llama.cpp puts around the image's rows in its place
-/// (`tools/mtmd/mtmd.cpp`): `<|image_start|>`, a row a position,
-/// `<|image_end|>`.
-pub(crate) const MUSE_IMAGE_PAD: &str = "<|patch|>";
-pub(crate) const MUSE_IMAGE_START: &str = "<|image_start|>";
-pub(crate) const MUSE_IMAGE_END: &str = "<|image_end|>";
-
-/// Which vision tower the projector file holds: its geometry, and with it
-/// how an image is sized and laid out.
-#[derive(Debug, Clone)]
-pub enum VisionTower {
-    /// `qwen3vl_merger`.
-    Qwen(VisionConfig),
-    /// `inkling2v`.
-    Inkling(InklingVisionConfig),
-    /// `muse-glimmer-1.5`.
-    Muse(MuseVisionConfig),
-}
-
-impl VisionTower {
-    /// Patches along one edge of the cell that becomes one token.
-    fn spatial_merge(&self) -> u32 {
-        match self {
-            Self::Qwen(config) => config.spatial_merge,
-            Self::Inkling(config) => config.spatial_merge,
-            Self::Muse(config) => config.spatial_merge,
-        }
-    }
-
-    /// Patches that become one token.
-    pub fn merge_factor(&self) -> u32 {
-        self.spatial_merge() * self.spatial_merge()
-    }
-
-    /// The `qwen3vl_merger` geometry, for the paths only that tower has.
-    pub(crate) fn qwen(&self) -> Option<&VisionConfig> {
-        match self {
-            Self::Qwen(config) => Some(config),
-            Self::Inkling(_) | Self::Muse(_) => None,
-        }
-    }
-}
-
 /// What `--mmproj` and `--image-max-tokens` configure, before the tokenizer
 /// exists.
 #[derive(Debug, Clone)]
 pub struct VisionServingConfig {
-    /// The vision tower's geometry — patch size, merge factor, pixel
-    /// normalization.
-    pub config: VisionTower,
+    /// How the loaded projector reads an image.
+    pub images: Arc<dyn ImageInput>,
     /// The most language-model tokens one image may occupy; larger images
     /// are resized down to fit.
     pub max_tokens: u32,
 }
 
 /// Tokenizes text, special tokens read as such.
-pub(crate) type Tokenize = std::sync::Arc<dyn Fn(&str) -> Vec<u32> + Send + Sync>;
+pub(crate) type Tokenize = Arc<dyn Fn(&str) -> Vec<u32> + Send + Sync>;
 
-/// The tokens a video expands into, for a tower that takes video
-/// (`muse-glimmer`), and the tokenizer for the text between its pairs.
+/// The tokens a video expands into, for a tower that takes video,
+/// and the tokenizer for the text between its pairs.
 pub(crate) struct VideoMarkup {
     /// What the template renders a video as.
     pub(crate) pad: u32,
@@ -126,11 +75,11 @@ impl std::fmt::Debug for VideoMarkup {
 /// expansion matches on.
 #[derive(Debug)]
 pub(crate) struct VisionServing {
-    pub(crate) config: VisionTower,
+    pub(crate) images: Arc<dyn ImageInput>,
     pub(crate) max_tokens: u32,
     pub(crate) image_pad: u32,
     /// Tokens the expansion puts before and after an image's pads, for a
-    /// tower whose template renders the pad alone (`muse-glimmer`).
+    /// tower whose template renders the pad alone.
     pub(crate) wrap: Option<(u32, u32)>,
     /// For a tower that takes video.
     pub(crate) video: Option<VideoMarkup>,
@@ -246,44 +195,9 @@ pub(crate) fn expand_images(
     images: &[DecodedImage],
 ) -> Result<(Vec<u32>, Vec<SequenceImage>), ApiError> {
     expand_images_with(vision, dialect, tokens, images, |vision, image| {
-        match &vision.config {
-            VisionTower::Qwen(config) => Ok(preprocess_bounded(
-                config,
-                &image.rgb,
-                image.width,
-                image.height,
-                vision.max_tokens,
-            )),
-            // Raster patches under the same type: the Inkling runtime knows
-            // what its own tower was given.
-            VisionTower::Inkling(config) => llmcuda_kernels::inkling_vision::preprocess(
-                config,
-                &image.rgb,
-                image.width,
-                image.height,
-                vision.max_tokens,
-            )
-            .map(|pre| PreprocessedImage {
-                patches: pre.patches,
-                grid_h: pre.grid_h,
-                grid_w: pre.grid_w,
-            })
-            .map_err(|e| e.to_string()),
-            // Raster patches too, one frame.
-            VisionTower::Muse(config) => llmcuda_kernels::muse_vision::preprocess_image(
-                config,
-                &image.rgb,
-                image.width,
-                image.height,
-                vision.max_tokens,
-            )
-            .map(|pre| PreprocessedImage {
-                patches: pre.patches,
-                grid_h: pre.grid_h,
-                grid_w: pre.grid_w,
-            })
-            .map_err(|e| e.to_string()),
-        }
+        vision
+            .images
+            .preprocess(&image.rgb, image.width, image.height, vision.max_tokens)
     })
 }
 
@@ -326,19 +240,15 @@ pub(crate) fn expand_images_with(
         };
         match (&image.video, video_markup) {
             (None, _) if !is_video => {}
-            (Some(clip), Some((markup, cfg))) if is_video => {
-                let pairs = video::decode(cfg, clip)
+            (Some(clip), Some((markup, input))) if is_video => {
+                let pairs = video::decode(input, clip)
                     .map_err(|e| ApiError::bad_request(dialect, format!("video {next}: {e}")))?;
                 next += 1;
-                let cell = cfg.video_cell() / cfg.patch_size;
+                let cell = input.merge();
                 expanded.push(markup.start);
                 for pair in pairs {
                     expanded.extend((markup.stamp)(&pair.stamp));
-                    let preprocessed = PreprocessedImage {
-                        patches: pair.image.patches,
-                        grid_h: pair.image.grid_h,
-                        grid_w: pair.image.grid_w,
-                    };
+                    let preprocessed = pair.image;
                     let placement = ImagePlacement {
                         start: expanded.len(),
                         grid_h: preprocessed.grid_h / cell,
@@ -367,7 +277,7 @@ pub(crate) fn expand_images_with(
         let preprocessed = preprocess(vision, image)
             .map_err(|e| ApiError::bad_request(dialect, format!("image {next}: {e}")))?;
         next += 1;
-        let merge = vision.config.spatial_merge();
+        let merge = vision.images.merge();
         if let Some((start, _)) = vision.wrap {
             expanded.push(start);
         }
@@ -409,16 +319,16 @@ fn video_markup<'a>(
     vision: &'a VisionServing,
     dialect: Dialect,
     images: &[DecodedImage],
-) -> Result<Option<(&'a VideoMarkup, &'a MuseVisionConfig)>, ApiError> {
+) -> Result<Option<(&'a VideoMarkup, &'a dyn VideoInput)>, ApiError> {
     if images.iter().all(|image| image.video.is_none()) {
         return Ok(None);
     }
-    match (&vision.video, &vision.config) {
-        (Some(markup), VisionTower::Muse(cfg)) => Ok(Some((markup, cfg))),
+    match (&vision.video, vision.images.video()) {
+        (Some(markup), Some(input)) => Ok(Some((markup, input))),
         _ => Err(ApiError::bad_request(
             dialect,
             "this request carries a video, but this model's vision tower takes images \
-             only; video input is served for muse-glimmer",
+             only",
         )),
     }
 }
@@ -441,39 +351,22 @@ pub(crate) fn expanded_token_count(
     let video_markup = video_markup(vision, dialect, images)?;
     let mut count = token_count;
     for (index, image) in images.iter().enumerate() {
-        if let (Some(clip), Some((markup, cfg))) = (&image.video, video_markup) {
-            let plan = video::Plan::of(cfg, clip)
+        if let (Some(clip), Some((markup, input))) = (&image.video, video_markup) {
+            let plan = video::Plan::of(input, clip)
                 .map_err(|e| ApiError::bad_request(dialect, format!("video {index}: {e}")))?;
             let stamps: usize = (0..plan.pairs())
                 .map(|p| (markup.stamp)(&plan.stamp(p)).len())
                 .sum();
             // The one pad becomes the start, the stamps, every pair's
             // rows and the end.
-            count += 1 + stamps + plan.pairs() * plan.pair_tokens(cfg);
+            count += 1 + stamps + plan.pairs() * plan.pair_tokens(input);
             continue;
         }
         // The single rendered pad becomes one pad per merged patch.
-        let tokens = match &vision.config {
-            VisionTower::Qwen(config) => {
-                let (width, height) =
-                    smart_resize_bounded(config, image.width, image.height, vision.max_tokens);
-                let patch = config.patch_size;
-                config.output_tokens(height / patch, width / patch) as usize
-            }
-            VisionTower::Inkling(config) => llmcuda_kernels::inkling_vision::token_count(
-                config,
-                image.width,
-                image.height,
-                vision.max_tokens,
-            )
-            .map_err(|e| ApiError::bad_request(dialect, format!("image {index}: {e}")))?,
-            VisionTower::Muse(config) => llmcuda_kernels::muse_vision::image_tokens(
-                config,
-                image.width,
-                image.height,
-                vision.max_tokens,
-            ),
-        };
+        let tokens = vision
+            .images
+            .tokens(image.width, image.height, vision.max_tokens)
+            .map_err(|e| ApiError::bad_request(dialect, format!("image {index}: {e}")))?;
         count += tokens.saturating_sub(1) + if vision.wrap.is_some() { 2 } else { 0 };
     }
     Ok(count)
@@ -483,9 +376,15 @@ pub(crate) fn expanded_token_count(
 mod tests {
     use super::*;
 
+    fn projector(kind: &str) -> Arc<dyn ImageInput> {
+        llmcuda_engine::models::published_projector(kind)
+            .expect("a known projector")
+            .into()
+    }
+
     fn serving() -> VisionServing {
         VisionServing {
-            config: VisionTower::Qwen(VisionConfig::qwen3_6_35b_a3b()),
+            images: projector("qwen3vl_merger"),
             max_tokens: 1024,
             image_pad: 7,
             wrap: None,
@@ -496,7 +395,7 @@ mod tests {
     /// The `muse-glimmer-1.5` tower's geometry, as its projector holds it.
     fn muse() -> VisionServing {
         VisionServing {
-            config: VisionTower::Muse(MuseVisionConfig::muse_glimmer_1_5()),
+            images: projector("muse-glimmer-1.5"),
             max_tokens: 1024,
             image_pad: 7,
             wrap: Some((100, 101)),

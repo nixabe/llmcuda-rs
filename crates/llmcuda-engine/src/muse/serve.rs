@@ -94,7 +94,7 @@ use crate::state::{SnapshotArena, SnapshotArenaSize, SnapshotSlots};
 
 impl From<MuseError> for RuntimeError {
     fn from(error: MuseError) -> Self {
-        Self::Muse(error.0)
+        Self::Model(llmcuda_model::muse::ARCHITECTURE, error.0)
     }
 }
 
@@ -182,7 +182,12 @@ impl MuseRuntime {
         config: ModelConfig,
         runtime: RuntimeConfig,
     ) -> Result<Self, RuntimeError> {
-        let refuse = |what: &str| RuntimeError::Muse(format!("muse-glimmer does not serve {what}"));
+        let refuse = |what: &str| {
+            RuntimeError::Model(
+                llmcuda_model::muse::ARCHITECTURE,
+                format!("muse-glimmer does not serve {what}"),
+            )
+        };
         if runtime.prefill_chunk == 0 {
             return Err(RuntimeError::ZeroPrefillChunk);
         }
@@ -781,7 +786,10 @@ impl MuseRuntime {
 
 impl ModelRuntime for MuseRuntime {
     fn refuse(&self, what: &str) -> RuntimeError {
-        RuntimeError::Muse(format!("muse-glimmer does not serve {what}"))
+        RuntimeError::Model(
+            llmcuda_model::muse::ARCHITECTURE,
+            format!("muse-glimmer does not serve {what}"),
+        )
     }
 
     fn slots(&self) -> SnapshotSlots {

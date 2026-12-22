@@ -134,12 +134,12 @@ pub struct RuntimeConfig {
     /// with it prefix sharing: a sequence that cannot check one out simply
     /// stops snapshotting and serves normally.
     ///
-    /// qwen4exp publishes no snapshots and reads `states` alone: how many
-    /// checkpoints of a sequence's recurrent state it keeps in host memory
-    /// (`qwen4::serve`), none disabling its resumption.
+    /// A model that reuses prefixes from checkpoints publishes no snapshots
+    /// and reads `states` alone: how many checkpoints of its sequences it
+    /// keeps in host memory, none disabling their resumption.
     pub snapshot_slots: crate::state::SnapshotArenaSize,
     /// Most positions a slot's sequence may reserve: its share of the
-    /// context. qwen4exp makes a sequence it will keep for this many.
+    /// context. A runtime that keeps ended sequences makes them this long.
     pub sequence_ceiling: usize,
     /// Whether the end-of-turn token ends a sequence. A fixed-width
     /// throughput benchmark sets this false so its measurement cannot
@@ -149,15 +149,15 @@ pub struct RuntimeConfig {
     /// in which case nothing vision-related is allocated and every request
     /// carrying images is refused.
     pub mmproj: Option<PathBuf>,
-    /// qwen4exp: a GGUF holding the n-gram table to serve in place of the
+    /// A GGUF holding the n-gram table to serve in place of the
     /// model file's own (one of the tables published beside a quant in
     /// another format), or `None` for the model's.
     pub engram_table: Option<PathBuf>,
-    /// qwen4exp: how many layers, from the first, keep their routed experts
+    /// How many layers, from the first, keep their routed experts
     /// in host memory for the device to read across the bus. 0 holds every
     /// one on the device.
     pub host_expert_layers: usize,
-    /// qwen4exp: experts each of those layers keeps on the device, the
+    /// Experts each of those layers keeps on the device, the
     /// ones its decode steps selected last. 0 keeps none.
     pub host_expert_cache: usize,
     /// Patch budget the vision tower is pre-allocated for (4 patches per
@@ -176,7 +176,7 @@ pub struct DFlashServing {
     /// Tokens drafted per step (the scheduler's count, bounded by the
     /// drafter's trained block).
     pub drafts: usize,
-    /// `muse-glimmer` only: every decoding sequence drafts, verified
+    /// Every decoding sequence drafts, verified
     /// together on the integer tensor cores
     /// ([`crate::ServingConfig::dflash_batched`]).
     pub batched: bool,
@@ -228,12 +228,9 @@ pub enum RuntimeError {
     ImagePlacement(String),
     /// A decision request is malformed, or the decision head failed.
     Decision(String),
-    /// The `inkling2_loop` runtime refused a request or its forward failed.
-    Inkling(String),
-    /// The `qwen4exp` runtime refused a request or its forward failed.
-    Qwen4(String),
-    /// The `muse-glimmer` runtime refused a request or its forward failed.
-    Muse(String),
+    /// The runtime of a model, by its architecture, refused a request or its
+    /// forward failed.
+    Model(&'static str, String),
 }
 
 impl core::fmt::Display for RuntimeError {
@@ -248,9 +245,7 @@ impl core::fmt::Display for RuntimeError {
             Self::Decision(e) => write!(f, "decision: {e}"),
             Self::Gguf(e) => write!(f, "GGUF error: {e}"),
             Self::Schema(e) => write!(f, "model schema mismatch: {e}"),
-            Self::Inkling(e) => write!(f, "inkling2_loop: {e}"),
-            Self::Qwen4(e) => write!(f, "qwen4exp: {e}"),
-            Self::Muse(e) => write!(f, "muse-glimmer: {e}"),
+            Self::Model(architecture, e) => write!(f, "{architecture}: {e}"),
             #[cfg(feature = "qwen")]
             Self::Load(e) => write!(f, "weight load failed: {e}"),
             #[cfg(feature = "qwen")]

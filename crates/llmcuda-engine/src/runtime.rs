@@ -739,8 +739,8 @@ pub struct DeviceRuntimeHandle {
 
 impl DeviceRuntimeHandle {
     /// [`Self::spawn`] in a build without the Qwen-family runtime: it serves
-    /// `inkling2_loop`, and `qwen4exp` where the HIP build carries it, and
-    /// refuses any other model.
+    /// `inkling2_loop`, and `qwen4exp` and `muse-glimmer` where the HIP build
+    /// carries them, and refuses any other model.
     #[cfg(not(feature = "qwen"))]
     pub fn spawn(
         device_ordinal: usize,
@@ -755,13 +755,19 @@ impl DeviceRuntimeHandle {
         if config.qwen4.is_some() {
             return Self::spawn_qwen4(device_ordinal, model_path, config, runtime);
         }
+        #[cfg(feature = "muse-hip")]
+        if config.muse.is_some() {
+            return Self::spawn_muse(device_ordinal, model_path, config, runtime);
+        }
+        let also: &[&str] = &[
+            #[cfg(feature = "qwen4-hip")]
+            "qwen4exp",
+            #[cfg(feature = "muse-hip")]
+            "muse-glimmer",
+        ];
         Err(RuntimeError::Schema(format!(
             "this build of the engine serves inkling2_loop{} only, and the model is `{}`",
-            if cfg!(feature = "qwen4-hip") {
-                " and qwen4exp"
-            } else {
-                ""
-            },
+            also.iter().map(|a| format!(" and {a}")).collect::<String>(),
             config.architecture
         )))
     }
@@ -1005,7 +1011,7 @@ impl DeviceRuntimeHandle {
     /// it publishes no snapshots and resumes only sequences it kept itself,
     /// so a resume from a snapshot, a decision and a snapshot request are
     /// answered with an error rather than run.
-    #[cfg(feature = "qwen")]
+    #[cfg(any(feature = "qwen", feature = "muse-hip"))]
     fn spawn_muse(
         device_ordinal: usize,
         model_path: PathBuf,

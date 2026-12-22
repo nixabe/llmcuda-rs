@@ -48,7 +48,7 @@ does not quietly become "accept every caller".
 | Flag | Env | Default | Meaning |
 | --- | --- | --- | --- |
 | `-m, --model <PATH>` | `LLMCUDA_MODEL` | `models/Qwen3.6-35B-A3B-GGUF/Qwen3.6-35B-A3B-UD-Q6_K_XL.gguf`, relative to the working directory | GGUF model file to load. The architecture comes from the file's own `general.architecture`: `qwen35moe` (Qwen3.6-35B-A3B), `qwen35` (Qwen3.8-27B), `k2-horizon` (K2-Horizon-MoVA-36B-A4B, Q4_K_M or Q6_K) and `clef` (Clef-Flash, a decision model served on `/v1/systemone` only) are implemented, and anything else is refused at preflight by name rather than guessed at. Other quantizations of the two Qwen models are fine. |
-| `--mmproj <PATH>` | `LLMCUDA_MMPROJ` | none | Multimodal projector GGUF (the `mmproj-*.gguf` shipped beside the model). Loads the vision tower on every worker and enables image input; without it the server is text-only and image parts get a 400. See [API.md](API.md#image-input). |
+| `--mmproj <PATH>` | `LLMCUDA_MMPROJ` | none | Multimodal projector GGUF (the `mmproj-*.gguf` shipped beside the model). Loads the vision tower on every worker and enables image input; without it the server is text-only and image parts get a 400. See [API.md](API.md#image-input). `muse-glimmer` takes one in the HIP build only. |
 | `--mmproj-on-demand` | `LLMCUDA_MMPROJ_ON_DEMAND` | off | `inkling2_loop` and `qwen4exp`: keep the vision tower's weights in host memory and put it on the device only while a request's images are encoded, giving it back after. For `qwen4exp` the projector file stays mapped and the tower is built for each request with images; the plan then leaves the tower out and says so, and its 0.84 GiB has to be free at that moment. The resident tower holds its weights and activations sized for `--image-max-tokens`: on a Radeon RX 9070 at the default 1,024, the server measured 0.84 GiB less loaded and idle on demand, and a request with a 512×512 image took 1.7 s either way. Rejected for other architectures. |
 | `--image-max-tokens <N>` | — | `1024` | Most prompt tokens one image may occupy; larger images are resized down to fit. Bounded by the model's own `[8, 4096]` budget. On `/v1/systemone` an image smaller than 64 tokens is grown to 64, as Clef's processor does, and the processor itself would keep up to 16,384. Note this is a *ceiling*; the llama.cpp baseline's `--image-min-tokens 1024` is a floor, so at defaults the two spend image tokens differently. |
 | `--host <HOST>` | `LLMCUDA_HOST` | `127.0.0.1` | Host the HTTP server binds. |
@@ -67,7 +67,7 @@ opt-in Responses loop.
 | `-tb, --token-budget <N>` | — | `4096`; a decision model: slots × prefill chunk | Per-step token budget for the scheduler. Must exceed `block_size + max_concurrent_decodes`; see below. A decision model serves no decodes, so its default holds every slot's whole prompt in one step. |
 | `-s, --slots-per-worker <N>` | — | `3` | Concurrent request slots per worker. The default matches the llama.cpp baseline's `-np 3` (see [DEVELOPMENT.md](DEVELOPMENT.md)). |
 | `-c, --total-context <N>` | — | `393216` | Total context tokens across all slots, used to size the KV pool and the VRAM budget. The default matches the baseline's `-c 393216`. |
-| `-ctk, --cache-type-k <TYPE>` | `LLMCUDA_CACHE_TYPE_K` | `f16` | KV cache format for keys: `f16`, or `q8_0` — llama.cpp's `block_q8_0` arithmetic (32 int8 codes sharing one binary16 scale), 17/32 of `f16`'s bytes. `q8_0` is implemented for `k2-horizon` and for `inkling2_loop` (whose full-attention caches take it, both halves together) and refused at preflight for any other architecture. The VRAM budget, the attention page size and prefix-snapshot sizes all follow it; preflight prints the resulting bytes per token. What it costs in model output and speed is measured in [BENCHMARKS.md](BENCHMARKS.md#kv-cache-q8_0-is-capacity-not-a-default). |
+| `-ctk, --cache-type-k <TYPE>` | `LLMCUDA_CACHE_TYPE_K` | `f16` | KV cache format for keys: `f16`, or `q8_0` — llama.cpp's `block_q8_0` arithmetic (32 int8 codes sharing one binary16 scale), 17/32 of `f16`'s bytes. `q8_0` is implemented for `k2-horizon`, for `inkling2_loop` (whose full-attention caches take it, both halves together), and in the HIP build for `qwen4exp` and `muse-glimmer` (whose full-attention layers' caches take it, both halves together; its sliding layers' rings stay `f16`), and refused at preflight for any other architecture. The VRAM budget, the attention page size and prefix-snapshot sizes all follow it; preflight prints the resulting bytes per token. What it costs in model output and speed is measured in [BENCHMARKS.md](BENCHMARKS.md#kv-cache-q8_0-is-capacity-not-a-default). |
 | `-ctv, --cache-type-v <TYPE>` | `LLMCUDA_CACHE_TYPE_V` | `f16` | The same for values, chosen independently of keys. |
 | `--cache-type-swa <TYPE>` | `LLMCUDA_CACHE_TYPE_SWA` | `f16` | `inkling2_loop` only: format of the sliding-window layers' ring caches, `f16` or `q8_0`, independent of `--cache-type-k`/`-v` (which set the full-attention caches). `q8_0` is 17/32 the bytes: 150 MiB less a sequence at prefill passes of up to 1,024 rows. On the IQ2_S file it adds about 0.002 to the mean KL divergence against binary16 caches and costs about 1% of prefill and decode speed ([MODEL.md](MODEL.md#fitting-256k-positions-in-16-gib)). Refused for other architectures. |
 | `-pc, --prefill-chunk <N>` | — | `4096` | Widest prefill pass, in tokens. A pass never straddles a snapshot retention boundary, so outside a decision model a value above the retention interval (2048) changes nothing and builds no wider pass; preflight says so. A decision model runs each prompt whole and uses the full width. |
@@ -604,7 +604,7 @@ llmcuda-hip -m Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf --spec-type spec-dflas
   on everything but the copy. See
   [TOOLCHAIN.md](TOOLCHAIN.md#qwen4exp-on-this-card).
 
-**On `muse-glimmer` the drafter is DFlash2 too**, on the CUDA build
+**On `muse-glimmer` the drafter is DFlash2 too**
 (`dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`, from the model's own
 repository): the same five-layer form, its block seeing itself whole
 rather than causally. It is the only decoder this model takes.
@@ -622,6 +622,10 @@ llmcuda -m Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf --spec-type spec-dflash \
   gained nothing over two drafts without it. The default of 3 works and
   is slower. Most it takes is 7 (batched, below: 15, in an even share of
   sixteen rows).
+- **On the HIP build three drafts, the default, is the setting**: 1.44–2.26
+  times plain decoding on UD-IQ3_M at two rounds of the same prompts
+  against 1.42–1.94 at two, and it changes no token, batched or not
+  ([TOOLCHAIN.md](TOOLCHAIN.md#muse-glimmer-on-this-card)).
 - **It changes no token**, unbatched. Each row of the verify pass has the
   logits a decode step at its position has, to the bit, not merely the
   same argmax, so a drafted request emits what a plain one does.

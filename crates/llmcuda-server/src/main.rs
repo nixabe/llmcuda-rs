@@ -520,8 +520,25 @@ fn qwen_model_config(
             weights_bytes,
         ));
     }
+    // `muse-glimmer` on the HIP engine, which uploads every tensor as the
+    // file stores it but the token embedding, read from the file mapping.
+    if config.muse.is_some() {
+        let weights_bytes = file
+            .tensors()
+            .iter()
+            .filter(|t| t.name != "token_embd.weight")
+            .map(|t| t.n_bytes)
+            .sum();
+        return Ok((
+            config,
+            file.get_str("general.name").map(str::to_owned),
+            false,
+            weights_bytes,
+        ));
+    }
     Err(format!(
-        "{}: this build of the server serves inkling2_loop and qwen4exp only, and the model is `{}`",
+        "{}: this build of the server serves inkling2_loop, qwen4exp and muse-glimmer only, and \
+         the model is `{}`",
         path.display(),
         config.architecture
     ))
@@ -976,10 +993,11 @@ fn main() -> std::process::ExitCode {
             args.cache_type_swa, model.architecture
         );
         return std::process::ExitCode::FAILURE;
-    } else if args.mmproj_on_demand && !is_qwen4 && model.muse.is_none() {
+    } else if args.mmproj_on_demand && !is_qwen4 && !(is_muse && cfg!(feature = "qwen")) {
         error!(
             "model            FAIL — --mmproj-on-demand is implemented for inkling2_loop, \
-             qwen4exp and muse-glimmer only; {} keeps its vision tower on the device",
+             qwen4exp and (in the CUDA build) muse-glimmer only; {} keeps its vision tower on \
+             the device here",
             model.architecture
         );
         return std::process::ExitCode::FAILURE;
@@ -991,18 +1009,20 @@ fn main() -> std::process::ExitCode {
         );
         return std::process::ExitCode::FAILURE;
     }
-    // qwen4exp's q8_0 cache is the HIP forward's; the CUDA one reads f16.
-    let qwen4_q8 = model.qwen4.is_some() && !cfg!(feature = "qwen");
-    if model.kv_cache.is_quantized() && !is_k2 && model.inkling.is_none() && !qwen4_q8 {
+    // qwen4exp's and muse-glimmer's q8_0 caches are the HIP forwards'; the
+    // CUDA ones read f16.
+    let hip_q8 = (model.qwen4.is_some() || is_muse) && !cfg!(feature = "qwen");
+    if model.kv_cache.is_quantized() && !is_k2 && model.inkling.is_none() && !hip_q8 {
         error!(
             "cache            FAIL — --cache-type-k {} --cache-type-v {}: a q8_0 KV cache is \
-             implemented for k2-horizon, inkling2_loop and (in the HIP build) qwen4exp only; \
-             {} reads its cache as f16 here",
+             implemented for k2-horizon, inkling2_loop and (in the HIP build) qwen4exp and \
+             muse-glimmer only; {} reads its cache as f16 here",
             args.cache_type_k, args.cache_type_v, model.architecture
         );
         return std::process::ExitCode::FAILURE;
     }
-    if (model.inkling.is_some() || model.qwen4.is_some()) && args.cache_type_k != args.cache_type_v
+    if (model.inkling.is_some() || model.qwen4.is_some() || is_muse)
+        && args.cache_type_k != args.cache_type_v
     {
         error!(
             "cache            FAIL — --cache-type-k {} --cache-type-v {}: {} takes the two \
@@ -1221,6 +1241,56 @@ fn main() -> std::process::ExitCode {
             }
         }
     }
+    // muse-glimmer on the HIP engine: its pass's scratch as the forward
+    // allocates it, for the pieces it is built for, in place of the generic
+    // allowance (which is the Qwen-family engine's, and unmeasured).
+    #[cfg(not(feature = "qwen"))]
+    if is_muse {
+        let width = args
+            .prefill_chunk
+            .min(llmcuda_model::MuseConfig::SERVING_PASS_ROWS as usize);
+        // Batched drafting verifies every sequence's block in one pass of
+        // sixteen rows.
+        let rows = if args.spec_dflash_batched && matches!(args.spec_type, SpecType::SpecDflash) {
+            llmcuda_engine::muse::MAX_VERIFY_ROWS
+        } else {
+            llmcuda_engine::muse::MAX_BATCHED_DECODES
+        };
+        let scratch = llmcuda_engine::muse::MusePass::scratch_bytes(&model, width, rows);
+        vram.compute_buffer_bytes = scratch;
+        info!(
+            "\npass             {:.2} GiB of scratch, prefill pieces of {width} rows",
+            size::gib(scratch)
+        );
+        // Its vision tower: the projector's matrices as the file holds them
+        // (the position table stays on the host), and the scratch of an
+        // image of `--image-max-tokens` rows.
+        if let Some(path) = &args.mmproj {
+            let tower = match llmcuda_gguf::GgufFile::open(path)
+                .map_err(|e| e.to_string())
+                .and_then(|file| {
+                    llmcuda_kernels::muse_vision::raster::MuseVisionConfig::from_gguf(&file)
+                }) {
+                Ok(tower) => tower,
+                Err(e) => {
+                    error!("vision           FAIL — {e}");
+                    return std::process::ExitCode::FAILURE;
+                }
+            };
+            let weights = std::fs::metadata(path).map_or(0, |m| m.len());
+            let patches = args.image_max_tokens as usize * 4;
+            let scratch = llmcuda_engine::muse::vision::scratch_bytes(&tower, patches);
+            vram.weights_bytes += weights;
+            vram.compute_buffer_bytes += scratch;
+            info!(
+                "vision           {:.2} GiB tower, {:.2} GiB of scratch for images of up to {} \
+                 rows ({patches} patches)",
+                size::gib(weights),
+                size::gib(scratch),
+                args.image_max_tokens
+            );
+        }
+    }
     // The HIP build (without `qwen`) holds a `device` table in host memory:
     // its card has no room for it.
     let engram_store = model.qwen4.map(|q4| q4.engram_store);
@@ -1419,13 +1489,18 @@ fn main() -> std::process::ExitCode {
             .prefill_chunk
             .min(llmcuda_model::MuseConfig::SERVING_PASS_ROWS as usize);
         let context = u64::from(args.slots_per_worker.max(1)) * shape.context_bytes(rows);
+        // A row: the CUDA drafter's binary16 copy, features and normed
+        // copy; the HIP drafter's features, normed rows and binary16 copy.
+        // Then the keys three ways and the values, fp32.
+        let per_row = if cfg!(feature = "qwen") { 8 } else { 10 };
         let tapped =
-            rows as u64 * (8 * u64::from(shape.hidden_size) + 16 * u64::from(shape.kv_dim()));
-        // Batched, the trunk's pass holds sixteen rows, not eight: eight
+            rows as u64 * (per_row * u64::from(shape.hidden_size) + 16 * u64::from(shape.kv_dim()));
+        // Batched, the CUDA trunk's pass holds sixteen rows, not eight: eight
         // more rows of logits and of decode attention's split workspace, at
         // its most (1,024 splits, four to a part, of sixteen heads' outputs
-        // and two scalars each, both key-value heads).
-        let batched = if args.spec_dflash_batched {
+        // and two scalars each, both key-value heads). The HIP pass's is in
+        // its scratch, counted at sixteen rows.
+        let batched = if args.spec_dflash_batched && cfg!(feature = "qwen") {
             let workspace = 2 * 256 * 16 * (128 + 2) * 4;
             8 * (u64::from(model.vocab_size) * 4 + workspace)
         } else {
@@ -1439,10 +1514,10 @@ fn main() -> std::process::ExitCode {
             size::gib(context + tapped)
         );
     }
-    // Its perception encoder shares the card as well: the projector's
-    // weights, which it holds in binary16 at the size the file's BF16 has.
+    // Its perception encoder shares the card as well (the HIP build counted
+    // its own above): the projector's weights, which it holds in binary16 at the size the file's BF16 has.
     // Its activations, which `--image-max-tokens` sizes, are not counted.
-    if let (true, Some(path)) = (is_muse, &args.mmproj) {
+    if let (true, Some(path)) = (is_muse && cfg!(feature = "qwen"), &args.mmproj) {
         let tower = std::fs::metadata(path).map_or(0, |m| m.len());
         if args.mmproj_on_demand {
             info!(

@@ -50,6 +50,10 @@ inkling-vision = ["device"]
 # which the CUDA crate does not have: on only in `llmcuda-engine-hip`, and
 # without `qwen`, whose `qwen4` module it stands in for.
 qwen4-hip = ["device"]
+# `muse-glimmer` on the HIP backend's own kernel sets (`llmcuda_hip::kernels::
+# gq`'s products and `GqMuse`): on only in `llmcuda-engine-hip`, and without
+# `qwen`, whose `muse` forward it stands in for.
+muse-hip = ["device"]
 # The HIP backend for AMD GPUs, for `backends`' device inventory. The engine
 # on HIP is not this feature: it is this crate's source built as the package
 # `llmcuda-engine-hip`, with the HIP crate linked under the backend's name.

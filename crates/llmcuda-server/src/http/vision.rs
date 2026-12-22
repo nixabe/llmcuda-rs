@@ -42,10 +42,10 @@ const MAX_DECODED_PIXELS: u64 = 8192 * 8192;
 /// template puts before it: `<|content_image|><|unused_200054|>`.
 pub(crate) const INKLING_IMAGE_PAD: &str = "<|unused_200054|>";
 pub(crate) const INKLING_IMAGE_BLOCK: &str = "<|content_image|>";
-
-/// What a `muse-glimmer` image renders as in its template, and the tokens
-/// the expansion puts around its rows, as llama.cpp's `mtmd_tokenize` does
-/// (`img_beg`, `img_end` for `PROJECTOR_TYPE_MUSE_GLIMMER_1_5`).
+/// The placeholder a `muse-glimmer-1.5` image renders as in its template,
+/// and the tokens llama.cpp puts around the image's rows in its place
+/// (`tools/mtmd/mtmd.cpp`): `<|image_start|>`, a row a position,
+/// `<|image_end|>`.
 pub(crate) const MUSE_IMAGE_PAD: &str = "<|patch|>";
 pub(crate) const MUSE_IMAGE_START: &str = "<|image_start|>";
 pub(crate) const MUSE_IMAGE_END: &str = "<|image_end|>";
@@ -491,6 +491,45 @@ mod tests {
             wrap: None,
             video: None,
         }
+    }
+
+    /// The `muse-glimmer-1.5` tower's geometry, as its projector holds it.
+    fn muse() -> VisionServing {
+        VisionServing {
+            config: VisionTower::Muse(MuseVisionConfig::muse_glimmer_1_5()),
+            max_tokens: 1024,
+            image_pad: 7,
+            wrap: Some((100, 101)),
+            video: None,
+        }
+    }
+
+    #[test]
+    fn a_muse_image_is_its_rows_between_its_start_and_end() {
+        // 640 x 420 is 23 x 15 cells of 28 pixels (llama.cpp's
+        // `muse_glimmer_grid_size`: 15 x 23 is nearer the aspect than 15 x
+        // 22): 345 rows.
+        let serving = muse();
+        let image = gray(640, 420);
+        let (tokens, images) = expand_images(
+            Some(&serving),
+            Dialect::OpenAi,
+            vec![1, 7, 2],
+            std::slice::from_ref(&image),
+        )
+        .expect("expands");
+        assert_eq!(tokens.len(), 3 + 345 + 1);
+        assert_eq!(&tokens[..2], &[1, 100]);
+        assert!(tokens[2..2 + 345].iter().all(|&t| t == 7));
+        assert_eq!(&tokens[2 + 345..], &[101, 2]);
+        let placement = images[0].placement;
+        assert_eq!((placement.start, placement.tokens()), (2, 345));
+        assert_eq!((images[0].image.grid_w, images[0].image.grid_h), (46, 30));
+        assert_eq!(images[0].image.patches.len(), 46 * 30 * 588);
+        assert_eq!(
+            expanded_token_count(Some(&serving), Dialect::OpenAi, 3, &[image]).unwrap(),
+            tokens.len()
+        );
     }
 
     fn gray(width: u32, height: u32) -> DecodedImage {

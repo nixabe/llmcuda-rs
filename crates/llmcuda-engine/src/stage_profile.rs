@@ -1,5 +1,6 @@
-//! Device time by stage, for a bench.
+//! Device time by stage, for a bench: what the HIP forwards mark.
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
@@ -7,25 +8,26 @@ use cudarc::driver::{CudaContext, CudaStream};
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 
-use super::{Qwen4Error, err};
-
 /// Device time by stage, for a bench: events recorded between a pass's
 /// stages and summed by label. A pass run without one records nothing.
 pub struct Profile {
     events: Vec<<Cuda as Backend>::Event>,
-    labels: RefCell<Vec<&'static str>>,
+    labels: RefCell<Vec<Cow<'static, str>>>,
     used: Cell<usize>,
 }
 
 impl Profile {
-    /// Room for `capacity` marks; a 40-layer pass makes about 330.
-    pub fn new(ctx: &Arc<CudaContext>, capacity: usize) -> Result<Self, Qwen4Error> {
+    /// Room for `capacity` marks; a `qwen4exp` pass makes about 330, a
+    /// `muse-glimmer` one about 750.
+    pub fn new(ctx: &Arc<CudaContext>, capacity: usize) -> Result<Self, String> {
         let events = (0..capacity)
-            .map(|_| Cuda::new_event(ctx, llmcuda_backend::EventKind::Timing).map_err(err))
+            .map(|_| {
+                Cuda::new_event(ctx, llmcuda_backend::EventKind::Timing).map_err(|e| e.to_string())
+            })
             .collect::<Result<_, _>>()?;
         Ok(Self {
             events,
-            labels: RefCell::new(vec![""; capacity]),
+            labels: RefCell::new(vec![Cow::Borrowed(""); capacity]),
             used: Cell::new(0),
         })
     }
@@ -37,37 +39,38 @@ impl Profile {
 
     /// A mark at this point of `stream`'s queue. Takes the profile shared:
     /// a pass marks between launches whose buffers it still holds.
-    pub(super) fn mark(
+    pub(crate) fn mark(
         &self,
         stream: &Arc<CudaStream>,
-        label: &'static str,
-    ) -> Result<(), Qwen4Error> {
+        label: impl Into<Cow<'static, str>>,
+    ) -> Result<(), String> {
         let used = self.used.get();
         let Some(event) = self.events.get(used) else {
-            return Err(err("the profile is out of events"));
+            return Err("the profile is out of events".to_owned());
         };
-        Cuda::record_event(event, stream).map_err(err)?;
-        self.labels.borrow_mut()[used] = label;
+        Cuda::record_event(event, stream).map_err(|e| e.to_string())?;
+        self.labels.borrow_mut()[used] = label.into();
         self.used.set(used + 1);
         Ok(())
     }
 
     /// Milliseconds by label, in first-seen order: each span between two
     /// marks belongs to the later mark's label. Waits for the last mark.
-    pub fn totals(&self) -> Result<Vec<(&'static str, f32)>, Qwen4Error> {
-        let mut out: Vec<(&'static str, f32)> = Vec::new();
+    pub fn totals(&self) -> Result<Vec<(String, f32)>, String> {
+        let mut out: Vec<(String, f32)> = Vec::new();
         let used = self.used.get();
         if used < 2 {
             return Ok(out);
         }
-        Cuda::synchronize_event(&self.events[used - 1]).map_err(err)?;
+        Cuda::synchronize_event(&self.events[used - 1]).map_err(|e| e.to_string())?;
         let labels = self.labels.borrow();
         for i in 1..used {
-            let ms = Cuda::elapsed_ms(&self.events[i - 1], &self.events[i]).map_err(err)?;
-            let label = labels[i];
-            match out.iter_mut().find(|(l, _)| *l == label) {
+            let ms = Cuda::elapsed_ms(&self.events[i - 1], &self.events[i])
+                .map_err(|e| e.to_string())?;
+            let label = &labels[i];
+            match out.iter_mut().find(|(l, _)| l == label) {
                 Some(entry) => entry.1 += ms,
-                None => out.push((label, ms)),
+                None => out.push((label.to_string(), ms)),
             }
         }
         Ok(out)

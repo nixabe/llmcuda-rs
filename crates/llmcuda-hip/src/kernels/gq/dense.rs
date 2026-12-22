@@ -3,11 +3,11 @@
 
 use std::sync::Arc;
 
-use llmcuda_backend::{Backend, KernelLaunch, PushArg};
+use llmcuda_backend::{Backend, DeviceAddress, KernelLaunch, PushArg};
 
 use super::{
-    FLOAT_ROWS_PER_BLOCK, GqError, GqKernels, MMA_ROWS, MMA_TOKENS, Matrix, Q8_1_BLOCK, Q8_1_BYTES,
-    Span, block_lanes, dense_waves, grid, strided,
+    FLOAT_ROWS_PER_BLOCK, GqError, GqKernels, MMA_NT, MMA_RW, MMA_TOKENS, MMA_TW, Matrix,
+    Q8_1_BLOCK, Q8_1_BYTES, Span, WIDE_WAVES, block_lanes, dense_waves, grid, strided,
 };
 use crate::dev::{Cuda, CudaStream};
 
@@ -100,9 +100,14 @@ impl GqKernels {
         let nc = super::fit_width(ncols);
         // One column against rows too short for a block of waves: a group of
         // lanes a row, several rows a block.
-        let waves = dense_waves(code, nc);
+        let waves = dense_waves(code, 1);
         let lanes = (w.cols / qk) * block_lanes(code);
-        if nc == 1 && waves > 1 && lanes < 32 * waves {
+        // Of the formats the wide product reads, rows of under sixteen
+        // superblocks.
+        let short = waves > 1
+            && lanes < 32 * waves
+            && (w.cols < 16 * 256 || super::wide_rows(self.wide_formats, code, nc).is_none());
+        if nc == 1 && short {
             let g = if lanes <= 16 { 16 } else { 32 };
             if let Some(f) = self.rows.get(&(code, g)) {
                 let (row_bytes, nrows, kblocks, add32) = (
@@ -126,12 +131,23 @@ impl GqKernels {
                 return Ok(());
             }
         }
-        let f = self.dense.get(&(code, nc)).ok_or_else(|| {
-            GqError::Format(format!(
-                "the set was not built for dense {} weights",
-                w.ty.name()
-            ))
-        })?;
+        // Such a row is not the wide product's at more columns either: that
+        // one sums in an order of its own, and a row's bits are to be the
+        // same whatever the width of its pass.
+        let wide = self
+            .wide
+            .get(&(code, nc))
+            .zip(super::wide_rows(self.wide_formats, code, nc))
+            .filter(|_| !short);
+        let f = match wide {
+            Some((f, _)) => f,
+            None => self.dense.get(&(code, nc)).ok_or_else(|| {
+                GqError::Format(format!(
+                    "the set was not built for dense {} weights",
+                    w.ty.name()
+                ))
+            })?,
+        };
         let (row_bytes, y_stride) = (w.row_bytes() as i64, (w.cols / Q8_1_BLOCK) as i64);
         let (ncols32, ds, nrows, kblocks, add32) = (
             ncols as i32,
@@ -152,11 +168,16 @@ impl GqKernels {
             .arg(&kblocks)
             .arg(&add32);
         let threads = 32 * dense_waves(code, nc);
-        // SAFETY: ten arguments in the kernel's order. A block reads one
-        // row below `nrows` and its group's columns below `ncols` (one past
+        // SAFETY: ten arguments in the kernel's order, the two kernels'
+        // alike. A block, or a wave of the wide product's, reads its rows
+        // below `nrows` and its group's columns below `ncols` (one past
         // them reads column 0 and stores nothing), and writes those
         // columns' element of the row: the extents checked above.
-        unsafe { l.launch(grid(w.rows, ncols.div_ceil(nc), 1, threads, 0)) }?;
+        let (blocks, threads) = match wide {
+            Some((_, rows)) => (w.rows.div_ceil(rows * WIDE_WAVES), 32 * WIDE_WAVES),
+            None => (w.rows, threads),
+        };
+        unsafe { l.launch(grid(blocks, ncols.div_ceil(nc), 1, threads, 0)) }?;
         Ok(())
     }
 
@@ -292,7 +313,11 @@ impl GqKernels {
         add: bool,
     ) -> Result<(), GqError> {
         let code = w.ty.quantized().unwrap_or(u32::MAX);
-        let f = self.mma_dense.get(&code).ok_or_else(|| {
+        let set = match x {
+            Activations::Half(_) => &self.mma_dense,
+            Activations::F32 { .. } => &self.mma_dense_f32,
+        };
+        let f = set.get(&code).ok_or_else(|| {
             GqError::Format(format!(
                 "the set has no wave-matrix product for {} weights",
                 w.ty.name()
@@ -309,16 +334,14 @@ impl GqKernels {
             return Ok(());
         }
         let at = w.whole()?;
-        let (x, ldx, f32x) = match x {
+        let (x, ldx) = match x {
             Activations::Half(x) => (
                 x.hold::<u16>("a product's binary16 activations", ncols * w.cols)?,
                 w.cols,
-                0i32,
             ),
             Activations::F32 { x, stride } => (
                 x.floats("a product's activations", strided(ncols, stride, w.cols))?,
                 stride,
-                1,
             ),
         };
         let dst = dst.floats("a product's output", strided(ncols, dst_stride, w.rows))?;
@@ -341,20 +364,57 @@ impl GqKernels {
             .arg(&m)
             .arg(&n)
             .arg(&k)
-            .arg(&add)
-            .arg(&f32x);
-        // SAFETY: eleven arguments in the kernel's order; four waves a block,
-        // over the rows below `n` and the columns below `m`: the extents
-        // checked above.
+            .arg(&add);
+        // SAFETY: ten arguments in the kernel's order; a block its
+        // tiles of tokens and of rows, over the rows below `n` and the columns below
+        // `m`: the extents checked above.
         unsafe {
             l.launch(grid(
-                w.rows.div_ceil(MMA_ROWS),
-                ncols.div_ceil(MMA_TOKENS),
+                w.rows.div_ceil(16 * MMA_NT * MMA_RW),
+                ncols.div_ceil(MMA_TOKENS * MMA_TW),
                 1,
-                128,
+                32 * MMA_TW * MMA_RW,
                 0,
             ))
         }?;
+        Ok(())
+    }
+
+    /// `gate = silu(gate) * up` in place over `rows` rows of `k`, a row
+    /// every `stride` floats of `x` with its gate first and its up after
+    /// it: what a gate and an up projection stacked into one matrix leave.
+    /// With `quantized`, the result's q8_1 as well, as [`Self::quantize`]
+    /// makes it.
+    pub fn swiglu_rows(
+        &self,
+        stream: &Arc<CudaStream>,
+        x: Span<'_>,
+        k: usize,
+        stride: usize,
+        rows: usize,
+        quantized: Option<Span<'_>>,
+    ) -> Result<(), GqError> {
+        if !k.is_multiple_of(Q8_1_BLOCK) || stride < 2 * k {
+            return Err(GqError::Shape(format!(
+                "swiglu: rows of {k} and {k} every {stride}"
+            )));
+        }
+        if rows == 0 || k == 0 {
+            return Ok(());
+        }
+        let x = x.floats("swiglu: the gate and up", strided(rows, stride, 2 * k))?;
+        let blocks = rows * k / Q8_1_BLOCK;
+        let y = match quantized {
+            Some(y) => y.hold::<u8>("swiglu: the q8_1 output", blocks * Q8_1_BYTES)?,
+            None => DeviceAddress::from_raw(0),
+        };
+        let (k32, stride64, rows32) = (k as i32, stride as i64, rows as i32);
+        let mut l = Cuda::launch(stream, &self.swiglu_rows);
+        l.arg(&x).arg(&k32).arg(&stride64).arg(&rows32).arg(&y);
+        // SAFETY: five arguments in the kernel's order. A wave reads the 32
+        // gates and ups of its block of a row and writes that block, here
+        // and in `y`, within the extents checked above.
+        unsafe { l.launch(grid(blocks.div_ceil(8), 1, 1, 256, 0)) }?;
         Ok(())
     }
 

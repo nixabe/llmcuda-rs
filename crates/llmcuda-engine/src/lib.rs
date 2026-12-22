@@ -71,8 +71,14 @@ pub mod image;
 pub mod inkling;
 #[cfg(feature = "device")]
 pub(crate) mod prefix;
-// `muse-glimmer`: the CUDA forward only.
-#[cfg(feature = "qwen")]
+// Device time by stage of the HIP forwards, which mark it.
+#[cfg(all(
+    any(feature = "muse-hip", feature = "qwen4-hip"),
+    not(feature = "qwen")
+))]
+mod stage_profile;
+// `muse-glimmer`: the CUDA forward with `qwen`, the HIP one with `muse-hip`.
+#[cfg(any(feature = "qwen", feature = "muse-hip"))]
 pub mod muse;
 // `qwen4exp`: the CUDA forward with `qwen`, the HIP one with `qwen4-hip`.
 #[cfg(any(feature = "qwen", feature = "qwen4-hip"))]

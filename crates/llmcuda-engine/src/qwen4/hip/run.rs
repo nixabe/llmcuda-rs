@@ -17,7 +17,7 @@ impl Run<'_> {
     /// The end of a stage, when profiling.
     pub(super) fn mark(&self, label: &'static str) -> Result<(), Qwen4Error> {
         match self.profile {
-            Some(p) => p.mark(self.stream, label),
+            Some(p) => p.mark(self.stream, label).map_err(err),
             None => Ok(()),
         }
     }

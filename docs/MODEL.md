@@ -1345,7 +1345,10 @@ over that, so a step's attention does not grow with the context.
 tensors). A dense transformer whose layers alternate a sliding window with
 full attention. It has its own forward (`llmcuda_engine::muse`), kernels
 (`llmcuda_cuda::kernels::muse`) and serving runtime, behind the shared
-scheduler, pager and HTTP surface. The arithmetic follows llama.cpp's
+scheduler, pager and HTTP surface. On HIP it has a second forward
+(`muse/hip`), over a 3-bit quant that fits a 16 GiB card, behind the same
+runtime ([TOOLCHAIN.md](TOOLCHAIN.md#muse-glimmer-on-this-card)); what
+follows is the CUDA forward's unless it says otherwise. The arithmetic follows llama.cpp's
 `src/models/muse-glimmer.cpp` at `79513e8`. **Qwen3.6 remains the
 engine's target.** How it compares with llama.cpp is in
 [BENCHMARKS.md](BENCHMARKS.md#muse-glimmer-15-30b-muse-glimmer).
@@ -1474,13 +1477,30 @@ no off. The template writes the BOS itself.
   sequence stays resident, with host checkpoints of its rings at the
   retention boundaries it passed.
 - **Drafting**: a DFlash2 drafter (below), `llmcuda_engine::muse::dflash2`.
-- **Images and video**: the perception encoder of
+- **Images and video** (on CUDA): the perception encoder of
   `mmproj-Muse-Glimmer-1.5-30B-BF16.gguf` behind `--mmproj` (below),
   `llmcuda_engine::muse::vision`.
+- **On HIP**: `llmcuda_engine::muse` is the HIP forward (`muse/hip`),
+  with the same API. Every matrix is read in the file's own format by
+  `gq`'s products (the quants that fit 16 GiB mix formats within a layer,
+  so only neighbours of one format are stacked), its attention and
+  row kernels are `gq::GqMuse`, and the token embedding is read through
+  the file's mapping. The full layers' caches may be q8_0, both halves
+  together (`--cache-type-k q8_0 --cache-type-v q8_0`), 7,072 bytes a
+  position for the thirteen layers against binary16's 13,312; the rings
+  stay binary16. The DFlash2 drafter runs on the same products
+  (`muse/hip/dflash2.rs`); a drafted sequence is the plain one where every
+  matrix is Q4_K, Q5_K, IQ3_XXS or IQ3_S, as in UD-IQ3_M, and otherwise up
+  to near-ties.
+  Images (`--mmproj`) run on a tower of its own, `muse/hip/vision.rs` on
+  `gq::GqMuseVision`, which reads the projector in its own formats; its
+  reference is `llmcuda_kernels::muse_vision::raster` (llama.cpp b13574's
+  mtmd path). It takes no video.
 - **Not implemented**, and refused at startup or admission rather than
   approximated: speculative decoding by anything but the DFlash2 drafter,
-  a quantized KV cache, the shared prefix tree's snapshots,
-  decision requests, and every matrix format but Q4_K.
+  a quantized KV cache on CUDA, video on HIP, the shared prefix tree's
+  snapshots, decision requests, and on CUDA every matrix format but Q4_K
+  and IQ4_XS.
 
 ## Images and video (`--mmproj`)
 

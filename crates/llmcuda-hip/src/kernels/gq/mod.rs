@@ -41,12 +41,19 @@ mod gdn;
 mod index;
 mod mixer;
 mod moe;
+mod muse;
+mod muse_vision;
 
 pub use attention::SparseRows;
 pub use dense::Activations;
 pub use index::INDEX_LISTED_ROWS;
 pub use mixer::Injection;
 pub use moe::Chunks;
+pub use muse::{
+    GqMuse, MUSE_HEAD, MUSE_MAX_GROUP, MUSE_PART_FLOATS, MUSE_Q8_HEAD_BYTES, MuseAttn, MuseRows,
+    Spans, muse_cache_row_bytes, muse_source, top_k_scratch,
+};
+pub use muse_vision::{Bias, GqMuseVision, VISION_HEAD, muse_vision_source};
 
 /// Values a q8_1 activation block quantizes.
 pub const Q8_1_BLOCK: usize = 32;
@@ -62,10 +69,26 @@ pub const MMA_CHUNK: usize = 64;
 pub const fn q8_cache_row_bytes(kv_heads: usize, head_dim: usize) -> usize {
     kv_heads * head_dim + kv_heads * head_dim / 16
 }
-/// Weight rows a block of the wave-matrix products.
+/// Weight rows a block of the wave-matrix expert products, and the most
+/// rows of a dense matrix whose activations are read as fp32
+/// ([`Activations::F32`]).
 pub const MMA_ROWS: usize = 128;
-/// Tokens a block of the dense wave-matrix product.
+/// Tokens a wave of the dense wave-matrix product contracts:
+/// `GQ_MMA_TOKENS` in `native/gq_mma.h`. With [`MMA_NT`] this is sixteen
+/// accumulators, which is what a wave's registers hold beside its operands.
 const MMA_TOKENS: usize = 64;
+/// Sixteen-row weight operands a wave of the dense product holds:
+/// `GQ_MMA_NT`.
+const MMA_NT: usize = 4;
+/// Token tiles a block of the dense product: waves that share one decoding
+/// of their weight rows, `GQ_MMA_TW`. Decoding is most of what a low-bit
+/// product costs, so a block decodes a row once for `MMA_TW * MMA_TOKENS`
+/// tokens. Each output's sum runs over `k` in the same order at any shape,
+/// so the products' bits do not change with it.
+const MMA_TW: usize = 8;
+/// Row tiles a block of the dense product, `GQ_MMA_RW`: two waves read a
+/// token's activations beside each other.
+const MMA_RW: usize = 2;
 
 /// Columns an instance of the dense product handles at once: one for
 /// decode, and for a pass on the vector dots the narrowest that holds its
@@ -116,10 +139,13 @@ impl Format {
             16 => ("iq2_xxs", 256, 66, true),
             17 => ("iq2_xs", 256, 74, true),
             18 => ("iq3_xxs", 256, 98, true),
+            19 => ("iq1_s", 256, 50, true),
             20 => ("iq4_nl", 32, 18, true),
             21 => ("iq3_s", 256, 110, true),
             22 => ("iq2_s", 256, 82, true),
             23 => ("iq4_xs", 256, 136, true),
+            29 => ("iq1_m", 256, 56, true),
+            42 => ("q2_0", 64, 18, true),
             _ => return None,
         })
     }
@@ -150,10 +176,17 @@ impl Format {
     }
 
     /// Whether the wave-matrix products (`gq_mma.h`) decode this format:
-    /// every quantized one but the IQ1 pair.
+    /// every quantized one.
     pub fn has_mma(self) -> bool {
+        self.quantized().is_some()
+    }
+
+    /// Whether the set has llama.cpp's vector dot (`gq_vecdot.h`) for this
+    /// format, which its narrow and its expert products are made of. The
+    /// IQ1 pair and Q2_0 are read by the wide product alone.
+    fn has_vec_dot(self) -> bool {
         self.quantized()
-            .is_some_and(|code| !matches!(code, 19 | 29))
+            .is_some_and(|code| !matches!(code, 19 | 29 | 42))
     }
 
     fn float(self) -> Option<&'static str> {
@@ -161,9 +194,22 @@ impl Format {
     }
 }
 
+/// Which formats' dense products the wide vector-dot product
+/// (`gq_wide.h`) computes. It and the narrow ones add a row's floats in
+/// different orders, so a model's choice is part of its numerics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WideFormats {
+    /// The ones it is faster in at one column: Q4_K, Q5_K, IQ3_XXS and
+    /// IQ3_S. And those with no other product: the IQ1 pair and Q2_0.
+    Usual,
+    /// Every one it reads, so that a row's bits do not depend on the width
+    /// of its pass whatever mix of formats a file is in.
+    All,
+}
+
 /// The source of the set: the shared definitions, then an instance a
 /// (format, width) asked for.
-pub fn source(dense: &[Format], experts: &[Format]) -> String {
+pub fn source(dense: &[Format], experts: &[Format], wide: WideFormats) -> String {
     let mut src = String::new();
     src.push_str(include_str!("../native/gq_common.h"));
     src.push_str(include_str!("../native/iq2s_grid.h"));
@@ -176,7 +222,13 @@ pub fn source(dense: &[Format], experts: &[Format]) -> String {
     src.push_str(include_str!("../native/gq_index.h"));
     src.push_str(include_str!("../native/gq_mixer.h"));
     src.push_str(include_str!("../native/wmma.h"));
+    let _ = writeln!(
+        src,
+        "#define GQ_MMA_TW {MMA_TW}\n#define GQ_MMA_RW {MMA_RW}\n\
+         #define GQ_MMA_NT {MMA_NT}\n#define GQ_MMA_TOKENS {MMA_TOKENS}"
+    );
     src.push_str(include_str!("../native/gq_mma.h"));
+    src.push_str(include_str!("../native/gq_wide.h"));
     let mut seen = Vec::new();
     for &ty in dense {
         if let Some(code) = ty.quantized()
@@ -184,7 +236,12 @@ pub fn source(dense: &[Format], experts: &[Format]) -> String {
         {
             seen.push(code);
             for nc in WIDTHS {
-                let _ = writeln!(src, "GQ_DENSE({code}, {nc})");
+                if ty.has_vec_dot() {
+                    let _ = writeln!(src, "GQ_DENSE({code}, {nc})");
+                }
+                if let Some(rows) = wide_rows(wide, code, nc) {
+                    let _ = writeln!(src, "GQ_WIDE({code}, {nc}, {rows})");
+                }
             }
             if dense_waves(code, 1) > 1 {
                 for g in ROW_GROUPS {
@@ -419,6 +476,7 @@ pub struct GqKernels {
     gdn_gates: CudaFunction,
     gdn_norm_gate: CudaFunction,
     swiglu: CudaFunction,
+    swiglu_rows: CudaFunction,
     to_half: CudaFunction,
     index_query: CudaFunction,
     index_pool: CudaFunction,
@@ -428,6 +486,9 @@ pub struct GqKernels {
     index_shortlist: CudaFunction,
     index_pick_listed: CudaFunction,
     dense: HashMap<(u32, usize), CudaFunction>,
+    /// The wide vector-dot products, by format and columns.
+    wide: HashMap<(u32, usize), CudaFunction>,
+    wide_formats: WideFormats,
     rows: HashMap<(u32, usize), CudaFunction>,
     gate_up: HashMap<(u32, usize), CudaFunction>,
     down: HashMap<(u32, usize), CudaFunction>,
@@ -435,6 +496,8 @@ pub struct GqKernels {
     float: HashMap<(&'static str, usize), CudaFunction>,
     float_row: HashMap<&'static str, CudaFunction>,
     mma_dense: HashMap<u32, CudaFunction>,
+    /// The same over fp32 activations ([`Activations::F32`]).
+    mma_dense_f32: HashMap<u32, CudaFunction>,
     mma_gate_up: HashMap<u32, CudaFunction>,
     mma_down: HashMap<u32, CudaFunction>,
 }
@@ -476,6 +539,30 @@ fn expert_block_lanes(code: u32) -> Option<usize> {
     }
 }
 
+/// Rows a wave of the wide vector-dot product (`gq_wide.h`) holds at `nc`
+/// columns, for the formats that have one: each width's best over the steps
+/// of `muse-glimmer` UD-IQ3_M on an RX 9070, where one more or fewer costs
+/// one to four per cent. The bits do not depend on it.
+fn wide_rows(wide: WideFormats, code: u32, nc: usize) -> Option<usize> {
+    let (one, two, few) = match code {
+        12 | 13 => (2, 2, 4),
+        18 | 21 => (3, 2, 4),
+        // Over the steps of the GSQ-RCO IQ3_XXS file.
+        19 | 29 | 42 => (3, 3, 3),
+        8 | 10 | 11 | 16 | 17 | 22 | 23 if wide == WideFormats::All => (3, 3, 3),
+        _ => return None,
+    };
+    Some(match nc {
+        1 => one,
+        2 => two,
+        3 | 4 => few,
+        _ => 4,
+    })
+}
+
+/// Waves a block of it, which share a codebook in shared memory.
+const WIDE_WAVES: usize = 8;
+
 /// Waves a block of the dense product, as `gq_waves` in `gq.h` picks them.
 fn dense_waves(code: u32, nc: usize) -> usize {
     if nc != 1 {
@@ -495,6 +582,16 @@ impl GqKernels {
         dense: &[Format],
         experts: &[Format],
     ) -> Result<Self, GqError> {
+        Self::with_wide(ctx, dense, experts, WideFormats::Usual)
+    }
+
+    /// [`Self::new`], with the wide product's formats chosen.
+    pub fn with_wide(
+        ctx: &Arc<CudaContext>,
+        dense: &[Format],
+        experts: &[Format],
+        wide: WideFormats,
+    ) -> Result<Self, GqError> {
         for &ty in dense.iter().chain(experts) {
             if ty.quantized().is_none() && ty.float().is_none() {
                 return Err(GqError::Format(format!(
@@ -503,7 +600,16 @@ impl GqKernels {
                 )));
             }
         }
-        let src = source(dense, experts);
+        if let Some(ty) = experts
+            .iter()
+            .find(|ty| ty.quantized().is_some() && !ty.has_vec_dot())
+        {
+            return Err(GqError::Format(format!(
+                "the expert products do not read {}",
+                ty.name()
+            )));
+        }
+        let src = source(dense, experts, wide);
         let image = Cuda::compile(ctx, &src, "ggml-format products")
             .map_err(|why| GqError::Driver(DriverError::Kernels(why)))?;
         let module = Cuda::load(ctx, &image)?;
@@ -530,6 +636,7 @@ impl GqKernels {
             gdn_gates: k("gq_gdn_gates")?,
             gdn_norm_gate: k("gq_gdn_norm_gate")?,
             swiglu: k("gq_swiglu")?,
+            swiglu_rows: k("gq_swiglu_rows")?,
             to_half: k("gq_to_half")?,
             index_query: k("gq_index_query")?,
             index_pool: k("gq_index_pool")?,
@@ -539,6 +646,8 @@ impl GqKernels {
             index_shortlist: k("gq_index_shortlist")?,
             index_pick_listed: k("gq_index_pick_listed")?,
             dense: HashMap::new(),
+            wide_formats: wide,
+            wide: HashMap::new(),
             rows: HashMap::new(),
             gate_up: HashMap::new(),
             down: HashMap::new(),
@@ -546,6 +655,7 @@ impl GqKernels {
             float: HashMap::new(),
             float_row: HashMap::new(),
             mma_dense: HashMap::new(),
+            mma_dense_f32: HashMap::new(),
             mma_gate_up: HashMap::new(),
             mma_down: HashMap::new(),
         };
@@ -560,8 +670,14 @@ impl GqKernels {
         for &ty in dense {
             if let Some(code) = ty.quantized() {
                 for nc in WIDTHS {
-                    out.dense
-                        .insert((code, nc), k(&format!("gq_mv_{code}_{nc}"))?);
+                    if ty.has_vec_dot() {
+                        out.dense
+                            .insert((code, nc), k(&format!("gq_mv_{code}_{nc}"))?);
+                    }
+                    if wide_rows(wide, code, nc).is_some() {
+                        out.wide
+                            .insert((code, nc), k(&format!("gq_mvw_{code}_{nc}"))?);
+                    }
                 }
                 if dense_waves(code, 1) > 1 {
                     for g in ROW_GROUPS {
@@ -572,6 +688,8 @@ impl GqKernels {
                 if ty.has_mma() {
                     out.mma_dense
                         .insert(code, k(&format!("gq_mma_dense_{code}"))?);
+                    out.mma_dense_f32
+                        .insert(code, k(&format!("gq_mma_dense_f32_{code}"))?);
                 }
             }
         }

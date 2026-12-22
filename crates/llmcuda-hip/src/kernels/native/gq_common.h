@@ -203,6 +203,20 @@ struct block_iq3_s {
   uint8_t signs[QK_K / 8];
   uint8_t scales[IQ3S_N_SCALE];
 };
+struct block_iq1_s {
+  half d;
+  uint8_t qs[QK_K / 8];
+  uint16_t qh[QK_K / 32];
+};
+struct block_iq1_m {
+  uint8_t qs[QK_K / 8];
+  uint8_t qh[QK_K / 16];
+  uint16_t sc[QK_K / 64];
+};
+struct block_q2_0 {
+  half d;
+  uint8_t qs[16];
+};
 struct block_iq4_nl {
   half d;
   uint8_t qs[QK4_NL / 2];
@@ -230,6 +244,9 @@ static_assert(sizeof(block_iq2_xs) == 74, "block_iq2_xs");
 static_assert(sizeof(block_iq2_s) == 82, "block_iq2_s");
 static_assert(sizeof(block_iq3_xxs) == 98, "block_iq3_xxs");
 static_assert(sizeof(block_iq3_s) == 110, "block_iq3_s");
+static_assert(sizeof(block_iq1_s) == 50, "block_iq1_s");
+static_assert(sizeof(block_iq1_m) == 56, "block_iq1_m");
+static_assert(sizeof(block_q2_0) == 18, "block_q2_0");
 static_assert(sizeof(block_iq4_nl) == 18, "block_iq4_nl");
 static_assert(sizeof(block_iq4_xs) == 136, "block_iq4_xs");
 

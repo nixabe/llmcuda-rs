@@ -12,8 +12,13 @@
 //! mmproj, node by node, in `tests/muse_vision_golden.rs`.
 //!
 //! Ported from llama.cpp at 79513e8; each submodule cites its sources.
+//!
+//! [`raster`] is a second, whole reference of the image path, in raster
+//! patch order over the projector's own formats, which the HIP tower is
+//! held to. Its preprocessing is this one's: `raster`'s tests compare them.
 
 pub mod preprocess;
+pub mod raster;
 pub mod tower;
 
 pub use preprocess::{

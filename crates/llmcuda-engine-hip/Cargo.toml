@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "llmcuda-engine's source built against the HIP backend: the inkling2_loop and qwen4exp engines on AMD GPUs"
+description = "llmcuda-engine's source built against the HIP backend: the inkling2_loop, qwen4exp and muse-glimmer engines on AMD GPUs"
 
 # This package has no source of its own. It is `llmcuda-engine`'s, compiled a
 # second time with the HIP crate linked under the name the source calls its
@@ -22,7 +22,7 @@ path = "../llmcuda-engine/src/lib.rs"
 doc = false
 
 [features]
-default = ["device", "inkling-vision", "qwen4-hip"]
+default = ["device", "inkling-vision", "qwen4-hip", "muse-hip"]
 # The inkling2_loop engine and the orchestration around a device runtime: the
 # part of the source that needs nothing but the kernel sets this backend has.
 device = []
@@ -30,6 +30,9 @@ device = []
 inkling-vision = ["device"]
 # qwen4exp, on this backend's ggml-format products (`src/qwen4/hip`).
 qwen4-hip = ["device"]
+# muse-glimmer, on this backend's ggml-format products and its own attention
+# (`src/muse/hip`).
+muse-hip = ["device"]
 # Named by the source and never on here: the Qwen-family engine needs
 # kernel sets the HIP backend does not have, and the rest select
 # dependencies this package does not link.
@@ -79,6 +82,14 @@ name = "bench_inkling_dg"
 path = "bin/bench_inkling_dg.rs"
 doc = false
 
+# muse-glimmer's HIP forward: the engine's `bench_muse`, whose source names
+# only the forward's shared API.
+[[bin]]
+name = "bench_muse"
+path = "bin/bench_muse.rs"
+required-features = ["muse-hip"]
+doc = false
+
 # qwen4exp on this backend's own forward (`src/qwen4/hip`): prefill and
 # decode throughput and device time by stage. This one is this package's,
 # not a build of the engine's `bench_qwen4`, which drives the CUDA forward
@@ -89,3 +100,9 @@ name = "bench_qwen4"
 path = "src/bin/bench_qwen4.rs"
 required-features = ["qwen4-hip"]
 doc = false
+
+[dev-dependencies]
+# `tests/muse_dflash2.rs` tokenizes its prompt with the server's tokenizer,
+# included by path.
+tokenizers = "0.22"
+serde_json = "1"

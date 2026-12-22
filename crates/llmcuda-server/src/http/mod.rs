@@ -559,10 +559,10 @@ pub async fn serve(
                     .map(|[start, end]: [u32; 2]| (start, end)),
                 _ => None,
             };
-            // Video is muse-glimmer's, and its markup must be the vocabulary's
-            // own tokens as images' is.
+            // Video is muse-glimmer's, on the CUDA forward, and its markup
+            // must be the vocabulary's own tokens as images' is.
             let video = match &serving.config {
-                vision::VisionTower::Muse(_) => {
+                vision::VisionTower::Muse(_) if cfg!(feature = "qwen") => {
                     let id = |spelling: &str| {
                         tokenizer.token_to_id(spelling).ok_or_else(|| {
                             format!(

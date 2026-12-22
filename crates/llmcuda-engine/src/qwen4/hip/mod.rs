@@ -36,12 +36,11 @@ mod images;
 mod load;
 mod mtp;
 mod pass;
-mod profile;
 mod run;
 mod scratch;
 
+pub use crate::stage_profile::Profile;
 pub use dflash2::{Dflash2, Dflash2Context};
-pub use profile::Profile;
 
 use std::cell::RefCell;
 use std::sync::Arc;

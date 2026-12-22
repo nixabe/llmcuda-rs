@@ -1183,22 +1183,24 @@ Deep cells claim their depth (`LLMCUDA_BENCH_FAKE_DEPTH`).
 
 ### On HIP: one Radeon RX 9070, `UD-IQ3_M`
 
-**Behind llama.cpp on both cells.** The HIP forward (`muse/hip`),
-`bench_muse 512 32 1` with `LLMCUDA_BENCH_CHUNK=512`, wall clock, against
+**Ahead of llama.cpp on every cell measured.** The HIP forward (`muse/hip`),
+`bench_muse 512 128 1` with `LLMCUDA_BENCH_CHUNK=512`, wall clock, against
 llama.cpp b13574's Vulkan build (its ROCm build lists no device on this
-Windows host), `llama-bench -ngl 99 -fa 1 -ub 512`, three repetitions;
-RX 9070 driving the desktop as well. What was verified and served is in
+Windows host), `llama-bench -ngl 99 -fa 1 -ub 512`, three interleaved
+pairs at 512 and one of each at the others; RX 9070 driving the desktop as
+well. The deep cells claim their depth. What was verified and served is in
 [TOOLCHAIN.md](TOOLCHAIN.md#muse-glimmer-on-this-card).
 
 | Cell | llmcuda-rs | llama.cpp | ratio |
 | --- | ---: | ---: | ---: |
-| Prefill, 512 | 369–421 tok/s | 1,170 tok/s (`pp512`; `pp2048 -ub 2048` 1,163) | **0.36×** |
-| Decode at 512 | 30.7–33.2 ms a step | 25.1 ms (`tg128`, 39.9 tok/s) | **0.82×** |
-| Prefill 512 at 32,768, q8_0 caches | 358 tok/s (1.43 s) | 872 tok/s, two repetitions | **0.41×** |
-| Decode at 32,768, q8_0 caches | 33.6 ms | 27.1 ms (36.96 tok/s), two repetitions | **0.81×** |
-| A piece of 512 / a step at 131,072, q8_0 caches | 1.64–1.76 s / 35.2–35.7 ms | not run | |
-| The server at 262,144 (`-s 1`, q8_0 caches, chunk 512), a 248,578-token prompt | first token 849.6 s (293 tok/s), then 29.7–30.2 tok/s; one request | not run | |
-| Decode with the DFlash2 drafter, 2 drafts a step, `-c 131072`, `spec_decode.py`'s five prompts, one run | 41.3–59.8 tok/s (plain 32.8–33.0: 1.26–1.81×) | not run | |
+| Prefill, 512 | 1,343–1,352 tok/s | 1,148 tok/s (`pp512`) | **1.17×** |
+| Prefill, 2,048 in one piece | 1,385–1,387 tok/s | 1,150 tok/s (`pp2048 -ub 2048`) | **1.20×** |
+| Decode at 512 | 23.5 ms a step (42.6 tok/s) | 25.3 ms (`tg128`, 39.6 tok/s) | **1.07×** |
+| Prefill 512 at 32,768, q8_0 caches | 1,056–1,057 tok/s | 862 tok/s, two repetitions | **1.23×** |
+| Decode at 32,768, q8_0 caches | 24.3 ms | 26.9 ms (37.2 tok/s), two repetitions | **1.11×** |
+| A piece of 512 / a step at 131,072, q8_0 caches | 0.76 s (675 tok/s) / 25.9 ms | not run | |
+| The server at 262,144 (`-s 1`, q8_0 caches, chunk 512), a 248,578-token prompt | first token after 391.4 s (635 tok/s), then 36.3–38.3 tok/s; one request | not run | |
+| Decode with the DFlash2 drafter, `-c 131072`, `spec_decode.py`'s five prompts, two rounds | 59.8–82.5 tok/s at 2 drafts a step, 60.6–96.3 at 3 (plain 42.1–42.5: 1.42–1.94× and 1.44–2.26×), every text the plain one | not run | |
 
 Which 3-bit file: UD-IQ3_M against a requantization of the repository's
 Q8_0 for this card, with `imatrix_unsloth.gguf_file` and llama.cpp
@@ -1211,8 +1213,8 @@ of its layers on the card), the candidates whole on the card; speed by
 
 | Weights | GiB on the card | KL from Q8_0 | KL 99% | same top token | PPL / Q8_0's | prefill 512 | decode |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `UD-IQ3_M`, as published | 11.71 | **0.0381** | 0.423 | **92.37%** | 1.028 | **420–421 tok/s** | 30.74–30.75 ms |
-| requantized, IQ3_S FFN | 11.28 | 0.0592 | 0.722 | 90.65% | 1.043 | 385 tok/s | 30.12 ms |
+| `UD-IQ3_M`, as published | 11.71 | **0.0381** | 0.423 | **92.37%** | 1.028 | **1,323–1,334 tok/s** | 23.5–23.6 ms |
+| requantized, IQ3_S FFN | 11.28 | 0.0592 | 0.722 | 90.65% | 1.043 | 1,193–1,199 tok/s | **22.8–23.0 ms** |
 
 The published file is the one for this card (WHY NOT has the requant).
 
@@ -2661,6 +2663,32 @@ resumes, since a prefix snapshot does not hold it.
 
 Everything below was built or derived far enough to measure, and rejected. It is recorded so it is not re-attempted; several have been proposed twice.
 
+## `muse-glimmer` on HIP: a low-bit product is its decoding, so decode once and in few instructions
+
+The HIP forward began behind llama.cpp on UD-IQ3_M, prefill by far the
+most, and neither half was bound by memory (the standing is under "On HIP:
+one Radeon RX 9070, `UD-IQ3_M`"). Events around every stage
+(`LLMCUDA_BENCH_PROFILE`) put 97% of a prefill in the matrix products, at
+11 T multiply-accumulates a second in any format where the card does 80,
+and showed a step reading its IQ3_S matrices at 425 GB/s beside Q4_K's 600.
+
+- **Prefill: a block decodes a row once for 512 tokens.** Each wave had
+  decoded its rows for its own 128. Eight waves of 64 tokens now share the
+  decoding through shared memory, a lane 32 values of one row at a time:
+  1.21 s → 0.41 for a piece of 512, the same bits.
+- **Decode: the negation was the bound.** Neither rows a wave, waves a
+  block nor the codebook in shared memory moved IQ3_S from 430–440 GB/s.
+  Its signs did: negating bytes one by one is about a dozen instructions,
+  where `Σ ±g·y = dot(g ^ m, y) + dot(ones, y)` is one dot more. 30.4 ms a
+  step → 24.8 with that kernel (`native/gq_wide.h`).
+- **A launch costs a one-row step 5 to 10 µs**, whatever it does. Kernels
+  that write their output's q8_1 themselves, k and v stacked with q, gate
+  with up, and the rotary pairs made once a pass took a layer's launches
+  from sixteen to eleven and a step to 23.5 ms.
+- **One order of summation at every width.** A row's bits in the wide
+  product do not depend on the rows beside it, so a drafted or a batched
+  text is the plain one, where four of five parted before.
+
 ## `muse-glimmer` on HIP: requantizing for the card is not a better 3-bit file
 
 On CUDA, requantizing the published `UD-Q4_K_XL` with the repository's
@@ -2670,10 +2698,10 @@ matrix of their own (`quantize.imatrix.file = imatrix_g15.gguf`), and a
 requantization for the RX 9070 did worse than theirs: IQ4_XS attention,
 Q8_0 keys and values, IQ3_S for the whole FFN, 0.43 GiB smaller on the
 card than `UD-IQ3_M`, diverged from Q8_0 by a mean KL of 0.0592 against
-0.0381, kept the top token at 90.65% against 92.37%, and prefilled 9%
+0.0381, kept the top token at 90.65% against 92.37%, and prefilled 10%
 slower on the HIP forward (IQ3_S costs more to decode in the wave-matrix
 product than the K formats `UD-IQ3_M` gives a third of its FFN), for a
-decode step 2% faster. Figures under "On HIP: one Radeon RX 9070,
+decode step 3% faster. Figures under "On HIP: one Radeon RX 9070,
 `UD-IQ3_M`". UD-IQ3_M spends its bits on the FFN (Q4_K on 12 layers' gate
 and up, 20 layers' down) and saves on attention (IQ3_XXS and IQ3_S gates
 and outputs); the requant did the opposite. A mix of the same size that

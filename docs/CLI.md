@@ -604,7 +604,7 @@ llmcuda-hip -m Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf --spec-type spec-dflas
   on everything but the copy. See
   [TOOLCHAIN.md](TOOLCHAIN.md#qwen4exp-on-this-card).
 
-**On `muse-glimmer` the drafter is DFlash2 too**, on the CUDA build
+**On `muse-glimmer` the drafter is DFlash2 too**
 (`dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`, from the model's own
 repository): the same five-layer form, its block seeing itself whole
 rather than causally. It is the only decoder this model takes.
@@ -622,6 +622,10 @@ llmcuda -m Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf --spec-type spec-dflash \
   gained nothing over two drafts without it. The default of 3 works and
   is slower. Most it takes is 7 (batched, below: 15, in an even share of
   sixteen rows).
+- **On the HIP build three drafts, the default, is the setting**: 1.44–2.26
+  times plain decoding on UD-IQ3_M at two rounds of the same prompts
+  against 1.42–1.94 at two, and it changes no token, batched or not
+  ([TOOLCHAIN.md](TOOLCHAIN.md#muse-glimmer-on-this-card)).
 - **It changes no token**, unbatched. Each row of the verify pass has the
   logits a decode step at its position has, to the bit, not merely the
   same argmax, so a drafted request emits what a plain one does.

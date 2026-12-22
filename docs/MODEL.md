@@ -1479,15 +1479,16 @@ no off. The template writes the BOS itself.
 - **Drafting**: a DFlash2 drafter (below), `llmcuda_engine::muse::dflash2`.
 - **On HIP**: `llmcuda_engine::muse` is the HIP forward (`muse/hip`),
   with the same API. Every matrix is read in the file's own format by
-  `gq`'s products, one product a projection (nothing is stacked: the
-  quants that fit 16 GiB mix formats within a layer), its attention and
+  `gq`'s products (the quants that fit 16 GiB mix formats within a layer,
+  so only neighbours of one format are stacked), its attention and
   row kernels are `gq::GqMuse`, and the token embedding is read through
   the file's mapping. The full layers' caches may be q8_0, both halves
   together (`--cache-type-k q8_0 --cache-type-v q8_0`), 7,072 bytes a
   position for the thirteen layers against binary16's 13,312; the rings
   stay binary16. The DFlash2 drafter runs on the same products
-  (`muse/hip/dflash2.rs`); a drafted sequence is the plain one only up to
-  near-ties there, a verify pass's rows not being a decode step's bits.
+  (`muse/hip/dflash2.rs`); a drafted sequence is the plain one where every
+  matrix is Q4_K, Q5_K, IQ3_XXS or IQ3_S, as in UD-IQ3_M, and otherwise up
+  to near-ties.
   Images (`--mmproj`, projector type `muse-glimmer-1.5`) run on HIP only:
   the tower is `muse/hip/vision.rs` on `gq::GqMuseVision`, its reference
   `llmcuda_kernels::muse_vision` (llama.cpp b13574's mtmd path). An image

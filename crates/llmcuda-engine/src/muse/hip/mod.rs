@@ -37,14 +37,16 @@
 //! dequantized on the host, a row a position: 0.7 GiB that never reaches
 //! the card. Every other tensor is uploaded as the file holds it.
 //!
-//! **Not the CUDA forward's guarantees.** A decode row's attention is its
-//! own, but its products are not: the vector dots contract one column with
-//! more waves than several, so a sequence decoded beside others is not, bit
-//! for bit, the sequence decoded alone. A step of several rows gives each
-//! the same bits as any other step of that many. The same holds of a
-//! verify pass against the steps it stands for, so with the DFlash2
-//! drafter ([`dflash2`]) a drafted sequence is the plain one only up to
-//! near-ties.
+//! **A row's bits are its own.** A decode row's attention reads its own
+//! caches in spans cut by its own position, and a product of up to
+//! [`MAX_VERIFY_ROWS`] rows gives each the bits it has alone, in the
+//! formats the wide vector-dot product reads (`gq_wide.h`: Q4_K, Q5_K,
+//! IQ3_XXS and IQ3_S, all of UD-IQ3_M). So a sequence decoded beside others
+//! is the sequence decoded alone, and one drafted by DFlash2 ([`dflash2`])
+//! the plain one (`tests/muse_steps.rs`). A file with matrices in other
+//! formats keeps neither: their dots contract one column with more waves
+//! than several, and drafted and plain may part at a near-tie. A prefill
+//! piece of [`MMA_MIN_COLUMNS`] rows is another arithmetic in any file.
 //!
 //! Nothing is allocated on a pass: the scratch is made with the pass, a
 //! sequence's caches at its admission.
@@ -79,8 +81,12 @@ pub const MAX_BATCHED_DECODES: usize = 8;
 pub const MAX_VERIFY_ROWS: usize = 16;
 
 /// Columns from which a quantized projection runs on the wave matrix
-/// multiply rather than the integer vector dots, as `qwen4exp`'s forward.
-const MMA_MIN_COLUMNS: usize = 16;
+/// multiply rather than the integer vector dots. A pass on it decodes every
+/// weight whatever its width, about 150 ms of UD-IQ3_M on an RX 9070 up to
+/// 64 rows, where the dots cost about 5 a row. Above [`MAX_VERIFY_ROWS`], so
+/// that every verify pass is the decode step's arithmetic.
+const MMA_MIN_COLUMNS: usize = 25;
+const _: () = assert!(MMA_MIN_COLUMNS > MAX_VERIFY_ROWS);
 /// Rows below which a projection stays on the vector dots: a block of the
 /// wave-matrix product is 128 rows.
 const MMA_MIN_ROWS: usize = 64;

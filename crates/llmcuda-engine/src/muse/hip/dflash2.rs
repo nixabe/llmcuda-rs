@@ -28,10 +28,10 @@
 //! the glue is `llmcuda_cuda::kernels::dflash2`.
 //!
 //! Drafts are proposals the trunk verifies, so nothing here changes what is
-//! emitted, only how many rows of a step are kept. On this backend a
-//! verify pass of several rows does not give the bits a one-row decode step
-//! does (see the forward's notes), so a drafted sequence is the undrafted
-//! one only up to near-ties.
+//! emitted, only how many rows of a step are kept. A verify pass gives each
+//! row the bits its decode step would, in a file whose matrices are all in
+//! the wide vector-dot product's formats (see the forward's notes), so a
+//! drafted sequence is the undrafted one; in another file, up to near-ties.
 //!
 //! # Context windows
 //!

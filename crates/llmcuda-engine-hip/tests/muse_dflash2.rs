@@ -2,11 +2,10 @@
 //! through the engine: drafting against not drafting.
 //!
 //! - **A drafter keeps the tokens and saves steps.** One engine serves a
-//!   prompt with the drafter and one without. On this backend a verify pass
-//!   of several rows does not give a row the bits a one-row decode step
-//!   does (the forward's notes say why), so the two may part at a near-tie;
-//!   up to there they must agree, and that must be most of the output.
-//!   The drafted engine must take fewer steps: the drafter's reading of the
+//!   prompt with the drafter and one without. A verify pass gives each row
+//!   the bits its decode step does (`muse_steps`), in a file whose matrices
+//!   are all in the wide product's formats, as UD-IQ3_M's are, so every
+//!   token must agree. The drafted engine must take fewer steps: the drafter's reading of the
 //!   trunk — its taps, the block's mask, its rotation, its selector — is
 //!   right enough for its drafts to be accepted.
 //! - **Batched drafting** does the same for three requests at once.
@@ -152,9 +151,8 @@ fn agreed(a: &[i32], b: &[i32]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
-/// The drafted run against the plain one: they agree on at least
-/// three-quarters of the output before they part, and the drafted one
-/// takes no more than three-quarters of the steps.
+/// The drafted run against the plain one: the same tokens, in no more than
+/// three-quarters of the steps.
 fn check(plain: &(Vec<Vec<i32>>, usize), drafted: &(Vec<Vec<i32>>, usize)) {
     for (p, d) in plain.0.iter().zip(&drafted.0) {
         let same = agreed(p, d);
@@ -163,7 +161,7 @@ fn check(plain: &(Vec<Vec<i32>>, usize), drafted: &(Vec<Vec<i32>>, usize)) {
             p.len()
         );
         assert!(
-            same * 4 >= p.len() * 3,
+            same == p.len() && same == d.len(),
             "the drafted tokens parted from the plain ones at {same} of {}",
             p.len()
         );

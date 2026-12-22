@@ -45,9 +45,9 @@ const STREAM_COSINE: f32 = 0.9995;
 /// prefill's last position and four steps.
 const LOGIT_COSINE: f32 = 0.995;
 
-/// Past the 16 rows from which a pass contracts on the wave matrix
+/// Past the 25 rows from which a pass contracts on the wave matrix
 /// multiply.
-const PROMPT: usize = 24;
+const PROMPT: usize = 32;
 const STEPS: usize = 4;
 
 fn model_file() -> Option<Arc<GgufFile>> {

@@ -23,7 +23,9 @@
 //! `LLMCUDA_BENCH_PROFILE`, on the HIP forward, then runs one more round
 //! with every stage's end marked by an event and reports the device time
 //! by stage, products by matrix and format; the marks cost the round a
-//! little, so its totals are read against each other, not as the speed.
+//! little, so its totals are read against each other, not as the speed. In
+//! a step the head's product, the last before the host waits, is charged
+//! to the last `post` before it (seen on the Windows runtime).
 //!
 //! The same source is `llmcuda-engine-hip`'s `bench_muse`, on the HIP
 //! forward.

@@ -839,9 +839,9 @@ fn real_head_matches_the_scalar_reference() {
     let mib = |b: usize| b as f64 / (1 << 20) as f64;
     {
         let defaults = DecisionLimits {
-            max_positions: llmcuda_engine::runtime::DEFAULT_DECISION_MAX_POSITIONS,
-            max_questions: llmcuda_engine::runtime::DECISION_MAX_QUESTIONS,
-            max_options: llmcuda_engine::runtime::DECISION_MAX_OPTIONS,
+            max_positions: llmcuda_engine::serving::runtime::DEFAULT_DECISION_MAX_POSITIONS,
+            max_questions: llmcuda_engine::models::qwen35moe::runtime::DECISION_MAX_QUESTIONS,
+            max_options: llmcuda_engine::models::qwen35moe::runtime::DECISION_MAX_OPTIONS,
         };
         let head = DecisionHead::from_weights(&ctx, &stream, &host, defaults).expect("head");
         let (weights, total) = head.device_bytes();

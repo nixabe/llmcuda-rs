@@ -3,19 +3,21 @@
 //!
 //! Two traits say what a model has to offer:
 //!
-//! - [`SequenceSave`]: how a sequence's state is saved at a position and put
+//! - `SequenceSave`: how a sequence's state is saved at a position and put
 //!   back there. What a save holds is the model's choice. `muse-glimmer`
 //!   and `qwen4exp` save what they carry from one position to the next and
-//!   leave the caches on the device ([`residents`]); the Qwen3.6 family and
+//!   leave the caches on the device (`residents`); the Qwen3.6 family and
 //!   `inkling2_loop` save the caches too, into the pinned arena, where any
-//!   card can read them ([`trail`]).
-//! - [`PrefixCache`]: how much of a prompt a cache holds, and where a
+//!   card can read them (`trail`).
+//! - `PrefixCache`: how much of a prompt a cache holds, and where a
 //!   request can resume it. Both kinds of cache answer it.
 //!
 //! Neither is called inside a pass.
 
+pub(crate) mod prefix;
 pub(crate) mod residents;
 pub(crate) mod shared;
+pub mod snapshots;
 pub(crate) mod trail;
 
 use llmcuda_cache::radix::BlockHash;

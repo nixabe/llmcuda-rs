@@ -18,7 +18,7 @@ use smallvec::SmallVec;
 use super::vision::MuseVisionForward;
 use super::{EmbedRows, MuseError, MuseModel, MusePass, MuseState, Tap};
 use crate::image::SequenceImage;
-use crate::runtime::RuntimeError;
+use crate::serving::runtime::RuntimeError;
 
 fn failed(e: impl core::fmt::Display) -> RuntimeError {
     RuntimeError::Vision(e.to_string())

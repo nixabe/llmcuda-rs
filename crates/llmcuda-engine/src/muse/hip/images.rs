@@ -13,7 +13,7 @@ use llmcuda_model::ModelConfig;
 use super::vision::MuseVision;
 use super::{MuseError, MuseModel, MusePass, MuseState, Tap};
 use crate::image::SequenceImage;
-use crate::runtime::RuntimeError;
+use crate::serving::runtime::RuntimeError;
 
 /// The vision tower.
 pub(crate) struct MuseImages {

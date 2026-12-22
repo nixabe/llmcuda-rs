@@ -26,7 +26,7 @@
 //! worker warmed it first, and two cards idled. `resident_sequences` is the
 //! term that actually balances: it counts requests.
 
-use crate::worker::WorkerId;
+use crate::serving::worker::WorkerId;
 
 /// Weights for the routing score.
 ///

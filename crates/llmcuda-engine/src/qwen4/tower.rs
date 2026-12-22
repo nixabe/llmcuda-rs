@@ -18,7 +18,7 @@ use llmcuda_gguf::GgufFile;
 use llmcuda_model::{ModelConfig, VisionConfig};
 
 use crate::image::SequenceImage;
-use crate::runtime::RuntimeError;
+use crate::serving::runtime::RuntimeError;
 use crate::vision::{VisionForward, load_vision_weights};
 
 // One a runtime: nothing is saved by boxing the larger.

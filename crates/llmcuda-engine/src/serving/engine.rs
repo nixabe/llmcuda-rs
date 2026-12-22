@@ -2,7 +2,7 @@
 //!
 //! This is the type that makes three GPUs one engine rather than three
 //! independent servers. The whole of that difference lives here and in
-//! [`crate::router`] — below this layer, workers are entirely independent and
+//! [`crate::serving::router`] — below this layer, workers are entirely independent and
 //! never touch each other's device memory.
 
 use std::collections::HashMap;
@@ -20,14 +20,14 @@ use llmcuda_sched::config::SchedulerConfig;
 use llmcuda_sched::error::AdmissionError;
 use llmcuda_sched::request::{NewRequest, RequestId};
 
+use crate::cache::prefix::SequenceChain;
 use crate::cache::shared::SharedPrefixes;
+use crate::cache::snapshots::SequenceSnapshot;
 use crate::cache::{PrefixCache, Prompt};
-use crate::prefix::SequenceChain;
-use crate::router::{Routed, RouterConfig, RoutingError, WorkerLoad, route};
-use crate::runtime::{DeviceStep, RuntimeError};
 use crate::sampling::SamplingParams;
-use crate::state::SequenceSnapshot;
-use crate::worker::{ServingConfig, Worker, WorkerExecutionError, WorkerId};
+use crate::serving::router::{Routed, RouterConfig, RoutingError, WorkerLoad, route};
+use crate::serving::runtime::{DeviceStep, RuntimeError};
+use crate::serving::worker::{ServingConfig, Worker, WorkerExecutionError, WorkerId};
 use llmcuda_grammar::ToolConstraint;
 
 #[derive(Debug)]
@@ -486,7 +486,7 @@ impl Engine {
         req: NewRequest,
         prompt: Vec<i32>,
         images: Vec<crate::image::SequenceImage>,
-        spans: crate::decision::DecisionSpans,
+        spans: crate::serving::decision::DecisionSpans,
     ) -> Result<Placement, EngineExecutionError> {
         debug_assert_eq!(req.max_output_tokens, 0, "a decision generates nothing");
         debug_assert!(

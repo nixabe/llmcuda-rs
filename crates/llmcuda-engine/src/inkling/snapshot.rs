@@ -19,7 +19,7 @@ use cudarc::driver::{CudaSlice, CudaStream};
 
 use super::{InklingModel, InklingState};
 use crate::cache::SequenceSave;
-use crate::state::{SequenceSnapshot, StateError};
+use crate::cache::snapshots::{SequenceSnapshot, StateError};
 
 /// Rows `[first, end)` by position of a cache of `kv`-wide rows that holds
 /// position `j` at row `j % ring`, as runs of contiguous cache rows:

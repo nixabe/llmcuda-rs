@@ -120,7 +120,7 @@ use llmcuda_model::K2Config;
 use llmcuda_model::config::{KvCacheType, ModelConfig};
 use llmcuda_model::weights::{Directory, Role};
 
-use crate::state::HostKvPrefix;
+use crate::cache::snapshots::HostKvPrefix;
 use crate::weights::DeviceWeights;
 
 /// Something went wrong building or running a Gated Attention block.

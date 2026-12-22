@@ -37,7 +37,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use llmcuda_cache::CacheConfig;
-use llmcuda_engine::worker::Speculation;
+use llmcuda_engine::serving::worker::Speculation;
 use llmcuda_engine::{SamplingParams, ServingConfig, Worker, WorkerId};
 use llmcuda_gguf::GgufFile;
 use llmcuda_model::ModelConfig;

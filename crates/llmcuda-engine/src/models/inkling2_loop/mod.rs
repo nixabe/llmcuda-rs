@@ -12,7 +12,7 @@ use llmcuda_model::{
 use super::images::ImageInput;
 use super::spec::{file_bytes, open};
 use super::{ModelSpec, ServingOptions, SnapshotLayout, VramPlan};
-use crate::worker::Speculation;
+use crate::serving::worker::Speculation;
 
 pub(super) struct Inkling2Loop;
 

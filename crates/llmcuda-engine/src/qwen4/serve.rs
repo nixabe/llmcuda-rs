@@ -83,12 +83,12 @@ use super::{
 use super::{MAX_BATCHED_DECODES, SERVING_GROUP_PASSES, SERVING_PASS_ROWS};
 use crate::cache::Prompt;
 use crate::cache::residents::{Residents, Retention, log_resume};
+use crate::cache::snapshots::{SnapshotArena, SnapshotArenaSize, SnapshotSlots};
 use crate::image::{ImagePlacement, SequenceImage, validate_placements};
-use crate::runtime::{RuntimeConfig, RuntimeError, RuntimeStep};
 use crate::sampling::SamplingParams;
 use crate::sampling::picker::{Generated, Output, Stopped, TokenPicker, argmax, end_tokens};
+use crate::serving::runtime::{RuntimeConfig, RuntimeError, RuntimeStep};
 use crate::serving::{ModelRuntime, check_prompt};
-use crate::state::{SnapshotArena, SnapshotArenaSize, SnapshotSlots};
 
 /// Most positions one prefill piece holds, a group's included: inline room
 /// for a piece's tokens, copied out of the sequence for the pass.

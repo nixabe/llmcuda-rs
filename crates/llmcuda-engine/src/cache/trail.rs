@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use super::SequenceSave;
-use crate::state::{SequenceSnapshot, SnapshotArena, StateError};
+use crate::cache::snapshots::{SequenceSnapshot, SnapshotArena, StateError};
 
 /// One sequence's newest snapshot and whether it takes more.
 pub(crate) struct Trail {

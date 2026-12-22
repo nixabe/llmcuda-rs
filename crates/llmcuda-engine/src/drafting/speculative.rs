@@ -44,7 +44,7 @@
 //! real: [`GdnSnapshotRing::commit`] at slot `k + 1` on every layer, and
 //! [`SequenceState`]'s position advances by `k + 1`. The attention
 //! key/value caches and the draft head's own cache need no explicit
-//! truncation — see `crate::state`'s module docs on why a reset does not
+//! truncation — see `crate::cache::snapshots`'s module docs on why a reset does not
 //! clear them; the same reasoning is why simply not advancing past `k + 1`
 //! positions is already correct.
 
@@ -62,8 +62,9 @@ use crate::block::attention::{AttentionBlockError, KvCache};
 use crate::block::gdn::GdnGeometry;
 use crate::block::gdn_verify::GdnSnapshotRing;
 use crate::block::mtp::{MtpBlock, MtpBlockError};
+use crate::cache::snapshots::StateError;
 use crate::forward::{Forward, ForwardError};
-use crate::state::{SequenceState, StateError};
+use crate::models::qwen35moe::state::SequenceState;
 use crate::weights::DeviceWeights;
 
 /// Something went wrong building or running a speculative session.

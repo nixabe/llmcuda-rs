@@ -11,9 +11,9 @@ use std::sync::Arc;
 
 use llmcuda_cache::radix::{BlockHash, ROOT_HASH, hash_block};
 
+use crate::cache::snapshots::SequenceSnapshot;
 use crate::image::ImagePlacement;
-use crate::state::SequenceSnapshot;
-use crate::worker::WorkerId;
+use crate::serving::worker::WorkerId;
 
 /// The chained block hashes naming a sequence's complete blocks, extended as
 /// the sequence generates.

@@ -5,11 +5,11 @@ use std::sync::Arc;
 use llmcuda_grammar::ToolConstraint;
 use llmcuda_sched::request::{BatchDescription, NewRequest, RequestId};
 
-use crate::decision::DecisionSpans;
+use crate::cache::snapshots::{SequenceSnapshot, SnapshotSlots};
 use crate::image::SequenceImage;
-use crate::runtime::{RuntimeError, RuntimeStep};
 use crate::sampling::SamplingParams;
-use crate::state::{SequenceSnapshot, SnapshotSlots};
+use crate::serving::decision::DecisionSpans;
+use crate::serving::runtime::{RuntimeError, RuntimeStep};
 
 /// One card's loaded model and its live sequences.
 ///

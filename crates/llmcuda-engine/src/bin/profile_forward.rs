@@ -51,7 +51,7 @@ use llmcuda_cuda::arena::memory_info;
 use llmcuda_cuda::device::{DeviceInfo, driver_available};
 use llmcuda_engine::block::moe::MoeBlock;
 use llmcuda_engine::forward::{Forward, Stage, arena_holds, moe_block_size};
-use llmcuda_engine::state::SequenceState;
+use llmcuda_engine::models::qwen35moe::state::SequenceState;
 use llmcuda_engine::weights::DeviceWeights;
 use llmcuda_gguf::GgufFile;
 use llmcuda_model::config::{LayerKind, ModelConfig};

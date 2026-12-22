@@ -19,7 +19,7 @@
 //!
 //! The GEMMs are the target's fp16 tensor-core GEMM over the drafter's
 //! Q8_0 and bf16 matrices, the attention is the generic decode kernel at
-//! the drafter's geometry (as `crate::dflash` uses it: a block's rows
+//! the drafter's geometry (as `crate::drafting::dflash` uses it: a block's rows
 //! appended to the cache, then one call a row over the keys through the
 //! block's end), and the glue is `llmcuda_cuda::kernels::dspark`.
 //!

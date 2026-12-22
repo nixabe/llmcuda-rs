@@ -2,7 +2,7 @@
 
 use llmcuda_sched::request::NewRequest;
 
-use crate::runtime::RuntimeError;
+use crate::serving::runtime::RuntimeError;
 
 /// Refuse a prompt that is not the length the request declares, or holds a
 /// token outside the vocabulary.

@@ -367,7 +367,7 @@ fn serve_with(
     prompts: &[Vec<i32>],
     tokens: usize,
 ) -> Served {
-    use llmcuda_engine::worker::{Worker, WorkerId};
+    use llmcuda_engine::serving::worker::{Worker, WorkerId};
     let cache = CacheConfig::with_defaults(model.clone()).expect("cache configuration");
     let block = cache.attention_block_size();
     let scheduler = SchedulerConfig::new(

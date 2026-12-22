@@ -3,7 +3,7 @@
 //! Workers are symmetric. Each holds a complete copy of the model, so any
 //! request can be served by any worker and the answer is identical. What
 //! differs between them is only cost — what they already have cached and how
-//! loaded they are — which is what [`crate::router`] scores.
+//! loaded they are — which is what [`crate::serving::router`] scores.
 //!
 //! Workers never touch each other's device memory. No P2P, no NCCL, nothing
 //! crosses PCIe on the decode path. What makes them one engine is the shared
@@ -30,11 +30,11 @@ use llmcuda_model::ModelConfig;
 use llmcuda_sched::request::{BatchDescription, NewRequest, RequestId};
 use llmcuda_sched::scheduler::Scheduler;
 
-use crate::router::WorkerLoad;
-use crate::runtime::{DeviceStep, RuntimeConfig, RuntimeError};
+use crate::cache::snapshots::{SequenceSnapshot, SnapshotSlots};
 use crate::sampling::SamplingParams;
 use crate::serving::DeviceRuntimeHandle;
-use crate::state::{SequenceSnapshot, SnapshotSlots};
+use crate::serving::router::WorkerLoad;
+use crate::serving::runtime::{DeviceStep, RuntimeConfig, RuntimeError};
 use llmcuda_grammar::ToolConstraint;
 use tracing::debug;
 
@@ -112,7 +112,7 @@ pub struct ServingConfig {
     pub prefill_chunk: usize,
     /// This worker's pinned snapshot arena. No intervals disables retention,
     /// and with it prefix sharing.
-    pub snapshot_slots: crate::state::SnapshotArenaSize,
+    pub snapshot_slots: crate::cache::snapshots::SnapshotArenaSize,
     /// Which speculative decoder to run.
     pub speculation: Speculation,
     /// DFlash drafter GGUF; required by [`Speculation::DFlash`], ignored
@@ -149,8 +149,8 @@ impl ServingConfig {
     pub fn new(prefill_chunk: usize) -> Self {
         Self {
             prefill_chunk,
-            snapshot_slots: crate::state::SnapshotArenaSize::dense(
-                crate::runtime::DEFAULT_SNAPSHOT_SLOTS_PER_WORKER,
+            snapshot_slots: crate::cache::snapshots::SnapshotArenaSize::dense(
+                crate::serving::runtime::DEFAULT_SNAPSHOT_SLOTS_PER_WORKER,
             ),
             speculation: Speculation::None,
             dflash_gguf: None,
@@ -161,8 +161,8 @@ impl ServingConfig {
             engram_table: None,
             host_expert_layers: 0,
             host_expert_cache: 0,
-            max_image_patches: crate::runtime::DEFAULT_MAX_IMAGE_PATCHES,
-            decision_max_positions: crate::runtime::DEFAULT_DECISION_MAX_POSITIONS,
+            max_image_patches: crate::serving::runtime::DEFAULT_MAX_IMAGE_PATCHES,
+            decision_max_positions: crate::serving::runtime::DEFAULT_DECISION_MAX_POSITIONS,
         }
     }
 }
@@ -238,10 +238,10 @@ struct PendingSequence {
     images: Vec<crate::image::SequenceImage>,
     /// The snapshot to resume from, its recurrent state held until this
     /// sequence has restored it or is dropped without doing so.
-    snapshot: Option<crate::state::ResumeHold>,
+    snapshot: Option<crate::cache::snapshots::ResumeHold>,
     sampling: SamplingParams,
     constraint: Option<Box<ToolConstraint>>,
-    decision: Option<crate::decision::DecisionSpans>,
+    decision: Option<crate::serving::decision::DecisionSpans>,
 }
 
 impl Worker {
@@ -436,7 +436,7 @@ impl Worker {
             _ => 0,
         };
         let dflash = match serving.speculation {
-            Speculation::DFlash if drafts > 0 => Some(crate::runtime::DFlashServing {
+            Speculation::DFlash if drafts > 0 => Some(crate::serving::runtime::DFlashServing {
                 gguf: serving.dflash_gguf.clone().ok_or_else(|| {
                     RuntimeError::Schema(
                         "--spec-type dflash needs a drafter GGUF (dflash_gguf)".into(),
@@ -526,7 +526,7 @@ impl Worker {
         req: NewRequest,
         prompt: Vec<i32>,
         images: Vec<crate::image::SequenceImage>,
-        spans: crate::decision::DecisionSpans,
+        spans: crate::serving::decision::DecisionSpans,
     ) -> Result<RequestId, WorkerExecutionError> {
         self.validate_pending(req, &prompt, None)?;
         let id = self
@@ -553,7 +553,7 @@ impl Worker {
         req: NewRequest,
         prompt: Vec<i32>,
         images: Vec<crate::image::SequenceImage>,
-        snapshot: crate::state::ResumeHold,
+        snapshot: crate::cache::snapshots::ResumeHold,
         sampling: SamplingParams,
         constraint: Option<Box<ToolConstraint>>,
     ) -> Result<RequestId, WorkerExecutionError> {

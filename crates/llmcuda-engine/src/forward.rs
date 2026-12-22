@@ -122,7 +122,8 @@ use crate::block::mixer::{
     MixerLayerWeights as AttentionLayerWeights,
 };
 use crate::block::moe::MoeBlockError;
-use crate::state::{SequenceState, StateError};
+use crate::cache::snapshots::StateError;
+use crate::models::qwen35moe::state::SequenceState;
 
 /// One vocabulary row of logits on the host, in page-locked memory.
 ///
@@ -2687,7 +2688,7 @@ impl Forward {
     /// no separate rollback — a rejected tail's cache entries sit at
     /// positions `state.position() + k ..` and are simply never read again
     /// until a later pass overwrites them at exactly those positions; see
-    /// `crate::state`'s module docs on why a reset does not clear the cache.
+    /// `crate::cache::snapshots`'s module docs on why a reset does not clear the cache.
     ///
     /// [`Self::enable_verify`] and [`Self::enable_batch_decode`] must both
     /// already have been called — the first allocates the per-layer

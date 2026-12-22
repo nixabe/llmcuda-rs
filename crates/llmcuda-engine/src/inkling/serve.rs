@@ -34,13 +34,13 @@ use super::vision::InklingVisionForward;
 use super::{
     GivenRows, InklingDecode, InklingModel, InklingPass, InklingRunError, InklingState, Segment,
 };
+use crate::cache::snapshots::{SequenceSnapshot, SnapshotArena, SnapshotSlots};
 use crate::cache::{SequenceSave, trail::Trail};
 use crate::image::{SequenceImage, validate_placements};
-use crate::runtime::{RuntimeConfig, RuntimeError, RuntimeStep};
 use crate::sampling::SamplingParams;
 use crate::sampling::picker::{TokenPicker, argmax, end_tokens};
+use crate::serving::runtime::{RuntimeConfig, RuntimeError, RuntimeStep};
 use crate::serving::{ModelRuntime, check_prompt};
-use crate::state::{SequenceSnapshot, SnapshotArena, SnapshotSlots};
 use crate::viewslice::subslice;
 use llmcuda_sched::spec::{SelfSpecFactory, SelfSpeculator};
 

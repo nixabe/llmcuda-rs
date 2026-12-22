@@ -2,6 +2,10 @@
 //! share.
 
 pub(super) mod images;
+#[cfg(feature = "qwen")]
+pub mod runtime;
+#[cfg(feature = "qwen")]
+pub mod state;
 
 #[cfg(feature = "qwen")]
 use std::path::Path;

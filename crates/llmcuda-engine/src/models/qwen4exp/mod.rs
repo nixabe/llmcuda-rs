@@ -8,7 +8,7 @@ use llmcuda_model::{DeviceBackend, EngramStore, ModelConfig, Qwen4Config, qwen4}
 use super::images::ImageInput;
 use super::spec::{dflash2, gib, open, plan_tower};
 use super::{ModelSpec, ServingOptions, VramPlan};
-use crate::worker::Speculation;
+use crate::serving::worker::Speculation;
 
 /// The n-gram table's tensor.
 const NGRAM_TABLE: &str = "per_layer_token_embd.weight";

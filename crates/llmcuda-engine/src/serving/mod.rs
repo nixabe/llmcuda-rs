@@ -2,12 +2,17 @@
 //! serves, and the bounded channel the worker commands it through.
 //!
 //! The thread and its loop are the same for every model. What differs is
-//! behind [`ModelRuntime`], one object a card, called once a command and
+//! behind `ModelRuntime`, one object a card, called once a command and
 //! never inside a layer loop; the thread that made it is the only one that
 //! touches it, or its device context.
 
 mod admission;
+pub mod decision;
+pub mod engine;
 mod model_runtime;
+pub mod router;
+pub mod runtime;
+pub mod worker;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -21,12 +26,12 @@ use llmcuda_sched::request::{BatchDescription, NewRequest, RequestId};
 pub(crate) use admission::check_prompt;
 pub(crate) use model_runtime::ModelRuntime;
 
-use crate::decision::DecisionSpans;
+use crate::cache::snapshots::{SequenceSnapshot, SnapshotSlots};
 use crate::image::SequenceImage;
 use crate::models;
-use crate::runtime::{RuntimeConfig, RuntimeError, RuntimeStep};
 use crate::sampling::SamplingParams;
-use crate::state::{SequenceSnapshot, SnapshotSlots};
+use crate::serving::decision::DecisionSpans;
+use crate::serving::runtime::{RuntimeConfig, RuntimeError, RuntimeStep};
 
 /// Answer commands until the handle stops the thread or is gone.
 fn serve(runtime: &mut dyn ModelRuntime, commands: &Receiver<RuntimeCommand>) {

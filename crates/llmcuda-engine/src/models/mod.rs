@@ -17,7 +17,7 @@ mod muse_glimmer;
 mod qwen35;
 // Its image input is also qwen4exp's, on either backend.
 #[cfg(any(feature = "qwen", feature = "qwen4-hip"))]
-mod qwen35moe;
+pub mod qwen35moe;
 #[cfg(any(feature = "qwen", feature = "qwen4-hip"))]
 mod qwen4exp;
 mod spec;
@@ -26,8 +26,8 @@ use std::path::Path;
 
 use llmcuda_model::{DeviceBackend, ModelConfig};
 
-use crate::runtime::{RuntimeConfig, RuntimeError};
 use crate::serving::ModelRuntime;
+use crate::serving::runtime::{RuntimeConfig, RuntimeError};
 
 pub use spec::{ModelSpec, ServingOptions, SnapshotLayout, VramPlan};
 
@@ -70,13 +70,22 @@ macro_rules! model {
 /// and its settings and features in `llmcuda-model`.
 static MODELS: &[Model] = &[
     #[cfg(feature = "qwen")]
-    model!(qwen35moe::Qwen35Moe, crate::runtime::DeviceRuntime),
+    model!(
+        qwen35moe::Qwen35Moe,
+        crate::models::qwen35moe::runtime::DeviceRuntime
+    ),
     #[cfg(feature = "qwen")]
-    model!(qwen35::Qwen35, crate::runtime::DeviceRuntime),
+    model!(
+        qwen35::Qwen35,
+        crate::models::qwen35moe::runtime::DeviceRuntime
+    ),
     #[cfg(feature = "qwen")]
-    model!(k2_horizon::K2Horizon, crate::runtime::DeviceRuntime),
+    model!(
+        k2_horizon::K2Horizon,
+        crate::models::qwen35moe::runtime::DeviceRuntime
+    ),
     #[cfg(feature = "qwen")]
-    model!(clef::Clef, crate::runtime::DeviceRuntime),
+    model!(clef::Clef, crate::models::qwen35moe::runtime::DeviceRuntime),
     #[cfg(any(feature = "qwen", feature = "qwen4-hip"))]
     model!(qwen4exp::Qwen4Exp, crate::qwen4::serve::Qwen4Runtime),
     #[cfg(any(feature = "qwen", feature = "muse-hip"))]

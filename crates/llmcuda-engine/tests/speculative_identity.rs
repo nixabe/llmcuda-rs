@@ -35,8 +35,8 @@ use std::sync::{Arc, Mutex};
 
 use cudarc::driver::{CudaContext, CudaStream};
 use llmcuda_cuda::device::{DeviceInfo, driver_available};
+use llmcuda_engine::drafting::speculative::SpeculativeSession;
 use llmcuda_engine::forward::Forward;
-use llmcuda_engine::speculative::SpeculativeSession;
 use llmcuda_engine::weights::DeviceWeights;
 use llmcuda_gguf::GgufFile;
 use llmcuda_model::config::ModelConfig;

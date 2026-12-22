@@ -85,12 +85,12 @@ use super::{
 };
 use crate::cache::Prompt;
 use crate::cache::residents::{Residents, Retention, log_resume};
+use crate::cache::snapshots::{SnapshotArena, SnapshotArenaSize, SnapshotSlots};
 use crate::image::{ImagePlacement, SequenceImage, validate_placements};
-use crate::runtime::{RuntimeConfig, RuntimeError, RuntimeStep};
 use crate::sampling::SamplingParams;
 use crate::sampling::picker::{Generated, Output, Stopped, TokenPicker, end_tokens};
+use crate::serving::runtime::{RuntimeConfig, RuntimeError, RuntimeStep};
 use crate::serving::{ModelRuntime, check_prompt};
-use crate::state::{SnapshotArena, SnapshotArenaSize, SnapshotSlots};
 
 impl From<MuseError> for RuntimeError {
     fn from(error: MuseError) -> Self {

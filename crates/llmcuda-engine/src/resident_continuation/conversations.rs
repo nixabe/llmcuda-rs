@@ -26,8 +26,9 @@ use tokenizers::{AddedToken, SplitDelimiterBehavior, Tokenizer};
 use super::{ResidentSlots, Scope};
 use crate::DeviceWeights;
 use crate::cache::SequenceSave;
+use crate::cache::snapshots::{SequenceSnapshot, SnapshotArena};
 use crate::forward::{Forward, arena_holds_model_entry};
-use crate::state::{SequenceSnapshot, SequenceState, SnapshotArena};
+use crate::models::qwen35moe::state::SequenceState;
 
 const CAPACITY: usize = 16_384;
 const MAX_REPLY: usize = 256;
@@ -424,7 +425,7 @@ fn agent_conversations() {
         &ctx,
         &config,
         CAPACITY,
-        crate::state::SnapshotArenaSize::dense(2),
+        crate::cache::snapshots::SnapshotArenaSize::dense(2),
     )
     .unwrap();
     println!(

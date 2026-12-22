@@ -7,7 +7,7 @@
 //!
 //! What makes them one engine rather than three servers lives entirely in this
 //! crate: one admission path ([`Engine::place`]), one scoring function
-//! ([`router`]), and one prefix radix tree shared across all three
+//! ([`serving::router`]), and one prefix radix tree shared across all three
 //! ([`Engine::prefix_tree`]). That last one is the project's only unqualified
 //! architectural claim — see `docs/ARCHITECTURE.md`.
 //!
@@ -25,7 +25,7 @@
 //! The engine proper — workers, forward pass, device state — is written
 //! against the CUDA backend by name and is therefore the `cuda` feature.
 //! Without it this crate is [`backends`] and the modules that never touch a
-//! device: [`decision`], [`image`] and [`sampling`].
+//! device: [`serving::decision`], [`image`] and [`sampling`].
 //!
 //! ## What `cuda` is made of
 //!
@@ -36,12 +36,12 @@
 //!   against. It gates no source.
 //! - `device` is what needs a backend under the names `llmcuda_cuda` and
 //!   `cudarc` and, of its kernel sets, only `inkling2_loop`'s: [`inkling`],
-//!   and the orchestration around a device runtime — [`engine`], [`router`],
-//!   [`worker`], the command handle in [`runtime`] and the snapshot arena in
-//!   [`state`].
+//!   and the orchestration around a device runtime — [`serving::engine`], [`serving::router`],
+//!   [`serving::worker`], the command handle in [`serving::runtime`] and the snapshot arena in
+//!   [`cache::snapshots`].
 //! - `qwen` is everything that needs more kernel sets than that: [`forward`],
-//!   [`block`], [`dflash`], [`speculative`], [`weights`], [`vision`], and the
-//!   Qwen-family halves of [`runtime`] and [`state`]. Without it
+//!   [`block`], [`drafting::dflash`], [`drafting::speculative`], [`weights`], [`vision`], and the
+//!   Qwen-family halves of [`serving::runtime`] and [`cache::snapshots`]. Without it
 //!   `serving::DeviceRuntimeHandle::spawn` refuses any model but
 //!   `inkling2_loop`.
 //! - `inkling-vision` is `inkling2_loop`'s image input, [`inkling::vision`].
@@ -60,12 +60,9 @@ pub mod backends;
 #[cfg(feature = "qwen")]
 pub mod block;
 #[cfg(feature = "device")]
-pub(crate) mod cache;
-pub mod decision;
-#[cfg(feature = "qwen")]
-pub mod dflash;
+pub mod cache;
 #[cfg(feature = "device")]
-pub mod engine;
+pub mod drafting;
 #[cfg(feature = "qwen")]
 pub mod forward;
 pub mod image;
@@ -73,8 +70,6 @@ pub mod image;
 pub mod inkling;
 #[cfg(feature = "device")]
 pub mod models;
-#[cfg(feature = "device")]
-pub(crate) mod prefix;
 // Device time by stage of the HIP forwards, which mark it.
 #[cfg(all(
     any(feature = "muse-hip", feature = "qwen4-hip"),
@@ -87,42 +82,35 @@ pub mod muse;
 // `qwen4exp`: the CUDA forward with `qwen`, the HIP one with `qwen4-hip`.
 #[cfg(any(feature = "qwen", feature = "qwen4-hip"))]
 pub mod qwen4;
-#[cfg(feature = "device")]
-pub mod router;
-#[cfg(feature = "device")]
-pub mod runtime;
 pub mod sampling;
 #[cfg(feature = "device")]
-pub(crate) mod serving;
-#[cfg(feature = "qwen")]
-pub mod speculative;
-#[cfg(feature = "device")]
-pub mod state;
+pub mod serving;
 #[cfg(feature = "device")]
 pub(crate) mod viewslice;
 #[cfg(any(feature = "qwen", feature = "inkling-vision", feature = "qwen4-hip"))]
 pub mod vision;
 #[cfg(feature = "qwen")]
 pub mod weights;
-#[cfg(feature = "device")]
-pub mod worker;
 
-pub use decision::DecisionSpans;
 #[cfg(feature = "device")]
-pub use engine::{Engine, EngineExecutionError, Placement, PlacementError};
-#[cfg(feature = "device")]
-pub use router::{Routed, RouterConfig, RoutingError, WorkerLoad, route};
-#[cfg(feature = "device")]
-pub use runtime::{DEFAULT_SNAPSHOT_SLOTS_PER_WORKER, DeviceStep, RuntimeConfig, RuntimeError};
-pub use sampling::{Sampler, SamplingParams};
-#[cfg(feature = "qwen")]
-pub use state::SequenceState;
-#[cfg(feature = "device")]
-pub use state::{
+pub use cache::snapshots::{
     ResumeHold, SNAPSHOT_STATES_PER_SEQUENCE, SequenceSnapshot, SnapshotArenaSize, SnapshotSlots,
     StateError, snapshot_bytes_per_interval, snapshot_bytes_per_state,
 };
 #[cfg(feature = "qwen")]
-pub use weights::{DeviceWeights, LoadError, LoadReport, TensorPlacement};
+pub use models::qwen35moe::state::SequenceState;
+pub use sampling::{Sampler, SamplingParams};
 #[cfg(feature = "device")]
-pub use worker::{ServingConfig, Speculation, Worker, WorkerExecutionError, WorkerId};
+pub use serving::decision::DecisionSpans;
+#[cfg(feature = "device")]
+pub use serving::engine::{Engine, EngineExecutionError, Placement, PlacementError};
+#[cfg(feature = "device")]
+pub use serving::router::{Routed, RouterConfig, RoutingError, WorkerLoad, route};
+#[cfg(feature = "device")]
+pub use serving::runtime::{
+    DEFAULT_SNAPSHOT_SLOTS_PER_WORKER, DeviceStep, RuntimeConfig, RuntimeError,
+};
+#[cfg(feature = "device")]
+pub use serving::worker::{ServingConfig, Speculation, Worker, WorkerExecutionError, WorkerId};
+#[cfg(feature = "qwen")]
+pub use weights::{DeviceWeights, LoadError, LoadReport, TensorPlacement};

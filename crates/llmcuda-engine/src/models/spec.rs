@@ -7,7 +7,7 @@ use llmcuda_model::budget::VramBudget;
 use llmcuda_model::{DeviceBackend, EngramStore, KvCacheTypes, ModelConfig};
 
 use super::images::ImageInput;
-use crate::worker::Speculation;
+use crate::serving::worker::Speculation;
 
 /// What a server was asked for, as far as a model's settings and its share
 /// of the card depend on it.

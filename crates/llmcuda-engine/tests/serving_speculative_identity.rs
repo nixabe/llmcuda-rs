@@ -20,7 +20,7 @@ use std::sync::Mutex;
 use llmcuda_cache::CacheConfig;
 use llmcuda_cuda::device::{DeviceInfo, driver_available};
 use llmcuda_engine::sampling::SamplingParams;
-use llmcuda_engine::worker::{ServingConfig, Speculation, Worker, WorkerId};
+use llmcuda_engine::serving::worker::{ServingConfig, Speculation, Worker, WorkerId};
 use llmcuda_model::config::ModelConfig;
 use llmcuda_sched::config::{DEFAULT_WATERMARK_FRACTION, SchedulerConfig};
 use llmcuda_sched::request::{NewRequest, RequestId};

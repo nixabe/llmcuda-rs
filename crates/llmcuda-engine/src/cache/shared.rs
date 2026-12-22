@@ -8,9 +8,9 @@ use llmcuda_cache::radix::{BlockHash, PrefixBlock, RadixTree};
 use parking_lot::RwLock;
 
 use super::{Held, PrefixCache, Prompt};
-use crate::prefix::SharedSnapshots;
-use crate::state::{ResumeHold, SequenceSnapshot};
-use crate::worker::WorkerId;
+use crate::cache::prefix::SharedSnapshots;
+use crate::cache::snapshots::{ResumeHold, SequenceSnapshot};
+use crate::serving::worker::WorkerId;
 
 /// The shared prefix cache.
 ///

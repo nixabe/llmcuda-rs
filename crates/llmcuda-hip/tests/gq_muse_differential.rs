@@ -564,6 +564,46 @@ fn attention_matches_the_reference() {
         compare("prefill, sliding ring", &got, &want, 0.9999, 2e-2);
     }
 
+    // Prefill pieces of a full layer, binary16 and q8_0: not whole blocks of
+    // rows, from the first position and from one whose keys take every
+    // span.
+    for (q8, first, rows) in [(false, 0usize, 40usize), (true, 0, 40), (true, 2500, 70)] {
+        let seq = sequence(s, &mut rng, first + rows, kvh, first + rows, -1, q8);
+        let q = f16_round(&rng.vec(rows * q_rows));
+        let gate = rng.vec(rows * q_rows);
+        let attn = MuseAttn {
+            q_heads: qh,
+            kv_heads: kvh,
+            window: 0,
+            mask: -1,
+            q8,
+        };
+        let segs = [(0, first)];
+        let got = run_attention(
+            &d,
+            &[&seq],
+            &segs,
+            rows,
+            &f16_bits(&q),
+            &gate,
+            attn,
+            prefill,
+        );
+        let want: Vec<f32> = (0..rows)
+            .flat_map(|r| {
+                let of = |v: &'_ [f32]| v[r * q_rows..][..q_rows].to_vec();
+                reference_row(&seq, &of(&q), &of(&gate), first + r, (qh, kvh), 0)
+            })
+            .collect();
+        compare(
+            &format!("prefill, full layer, q8_0 {q8}, from {first}"),
+            &got,
+            &want,
+            0.9999,
+            2e-2,
+        );
+    }
+
     // A decode step's rows, a sequence each at its own depth, on a full
     // layer: binary16 and q8_0 caches. And each row alone, to the bit.
     for q8 in [false, true] {

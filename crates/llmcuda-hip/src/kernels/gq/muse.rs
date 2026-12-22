@@ -44,6 +44,11 @@ pub const MUSE_Q8_HEAD_BYTES: usize = 136;
 
 /// Widest row the row kernels take: 1,024 threads of eight values.
 const ROW_MAX: usize = 8192;
+/// Rows a block of the prefill attention takes, `GM_WR`.
+const WIDE_ROWS: usize = 16;
+/// Rows from which a launch of one sequence's takes it: past a verify
+/// pass's, whose rows must have a decode step's bits.
+const WIDE_MIN_ROWS: usize = 25;
 /// Threads a row kernel's block.
 const ROW_THREADS: usize = 1024;
 
@@ -133,6 +138,8 @@ pub struct GqMuse {
     qk: CudaFunction,
     attn: CudaFunction,
     attn_q8: CudaFunction,
+    attn_wide: CudaFunction,
+    attn_wide_q8: CudaFunction,
     merge: CudaFunction,
     cap: CudaFunction,
     argmax: CudaFunction,
@@ -182,6 +189,8 @@ impl GqMuse {
             qk: k("gm_qk")?,
             attn: k("gm_attn")?,
             attn_q8: k("gm_attn_q8")?,
+            attn_wide: k("gm_attn_wide")?,
+            attn_wide_q8: k("gm_attn_wide_q8")?,
             merge: k("gm_attn_merge")?,
             cap: k("gm_cap")?,
             argmax: k("gm_argmax")?,
@@ -452,7 +461,15 @@ impl GqMuse {
         let (window, min_keys, max_spans) =
             (attn.window as i32, spans.min_keys as i32, spans.max as i32);
         let scale = 1.0f32 / (MUSE_HEAD as f32).sqrt();
-        let kernel = if attn.q8 { &self.attn_q8 } else { &self.attn };
+        // A piece of one sequence's rows: a block of them decodes a key once.
+        let wide = rows.segments == 1 && n >= WIDE_MIN_ROWS;
+        let kernel = match (wide, attn.q8) {
+            (true, true) => &self.attn_wide_q8,
+            (true, false) => &self.attn_wide,
+            (false, true) => &self.attn_q8,
+            (false, false) => &self.attn,
+        };
+        let segs = if wide { n as i32 } else { segs };
         let mut l = Cuda::launch(stream, kernel);
         l.arg(&q16)
             .arg(&table)
@@ -471,8 +488,15 @@ impl GqMuse {
         // value head, row, span), reading its row's queries and the cache
         // rows its span covers and writing its partials: the extents
         // checked above, and the caches the caller's.
-        unsafe { l.launch(grid(attn.kv_heads, n, spans.max, 32, 0)) }?;
+        let (blocks, threads) = if wide {
+            (n.div_ceil(WIDE_ROWS), 32 * WIDE_ROWS)
+        } else {
+            (n, 32)
+        };
+        unsafe { l.launch(grid(attn.kv_heads, blocks, spans.max, threads, 0)) }?;
         drop(l);
+        let segs = rows.segments as i32;
+        let wide_rows = if wide { n as i32 } else { 0 };
         let (gs, go) = (gate_stride as i32, gate_off as i32);
         let mut l = Cuda::launch(stream, &self.merge);
         l.arg(&part)
@@ -485,8 +509,9 @@ impl GqMuse {
             .arg(&window)
             .arg(&min_keys)
             .arg(&max_spans)
-            .arg(&y);
-        // SAFETY: eleven arguments in the kernel's order; a block a (head,
+            .arg(&y)
+            .arg(&wide_rows);
+        // SAFETY: twelve arguments in the kernel's order; a block a (head,
         // row), a thread an element, reading the partials of the spans that
         // hold keys and writing the row's head: the extents checked above.
         unsafe { l.launch(grid(attn.q_heads, n, 1, MUSE_HEAD, 0)) }?;

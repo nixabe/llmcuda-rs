@@ -139,10 +139,13 @@ impl Format {
             16 => ("iq2_xxs", 256, 66, true),
             17 => ("iq2_xs", 256, 74, true),
             18 => ("iq3_xxs", 256, 98, true),
+            19 => ("iq1_s", 256, 50, true),
             20 => ("iq4_nl", 32, 18, true),
             21 => ("iq3_s", 256, 110, true),
             22 => ("iq2_s", 256, 82, true),
             23 => ("iq4_xs", 256, 136, true),
+            29 => ("iq1_m", 256, 56, true),
+            42 => ("q2_0", 64, 18, true),
             _ => return None,
         })
     }
@@ -173,10 +176,17 @@ impl Format {
     }
 
     /// Whether the wave-matrix products (`gq_mma.h`) decode this format:
-    /// every quantized one but the IQ1 pair.
+    /// every quantized one.
     pub fn has_mma(self) -> bool {
+        self.quantized().is_some()
+    }
+
+    /// Whether the set has llama.cpp's vector dot (`gq_vecdot.h`) for this
+    /// format, which its narrow and its expert products are made of. The
+    /// IQ1 pair and Q2_0 are read by the wide product alone.
+    fn has_vec_dot(self) -> bool {
         self.quantized()
-            .is_some_and(|code| !matches!(code, 19 | 29))
+            .is_some_and(|code| !matches!(code, 19 | 29 | 42))
     }
 
     fn float(self) -> Option<&'static str> {
@@ -184,9 +194,22 @@ impl Format {
     }
 }
 
+/// Which formats' dense products the wide vector-dot product
+/// (`gq_wide.h`) computes. It and the narrow ones add a row's floats in
+/// different orders, so a model's choice is part of its numerics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WideFormats {
+    /// The ones it is faster in at one column: Q4_K, Q5_K, IQ3_XXS and
+    /// IQ3_S. And those with no other product: the IQ1 pair and Q2_0.
+    Usual,
+    /// Every one it reads, so that a row's bits do not depend on the width
+    /// of its pass whatever mix of formats a file is in.
+    All,
+}
+
 /// The source of the set: the shared definitions, then an instance a
 /// (format, width) asked for.
-pub fn source(dense: &[Format], experts: &[Format]) -> String {
+pub fn source(dense: &[Format], experts: &[Format], wide: WideFormats) -> String {
     let mut src = String::new();
     src.push_str(include_str!("../native/gq_common.h"));
     src.push_str(include_str!("../native/iq2s_grid.h"));
@@ -213,8 +236,10 @@ pub fn source(dense: &[Format], experts: &[Format]) -> String {
         {
             seen.push(code);
             for nc in WIDTHS {
-                let _ = writeln!(src, "GQ_DENSE({code}, {nc})");
-                if let Some(rows) = wide_rows(code, nc) {
+                if ty.has_vec_dot() {
+                    let _ = writeln!(src, "GQ_DENSE({code}, {nc})");
+                }
+                if let Some(rows) = wide_rows(wide, code, nc) {
                     let _ = writeln!(src, "GQ_WIDE({code}, {nc}, {rows})");
                 }
             }
@@ -463,6 +488,7 @@ pub struct GqKernels {
     dense: HashMap<(u32, usize), CudaFunction>,
     /// The wide vector-dot products, by format and columns.
     wide: HashMap<(u32, usize), CudaFunction>,
+    wide_formats: WideFormats,
     rows: HashMap<(u32, usize), CudaFunction>,
     gate_up: HashMap<(u32, usize), CudaFunction>,
     down: HashMap<(u32, usize), CudaFunction>,
@@ -517,10 +543,11 @@ fn expert_block_lanes(code: u32) -> Option<usize> {
 /// columns, for the formats that have one: each width's best over the steps
 /// of `muse-glimmer` UD-IQ3_M on an RX 9070, where one more or fewer costs
 /// one to four per cent. The bits do not depend on it.
-fn wide_rows(code: u32, nc: usize) -> Option<usize> {
+fn wide_rows(wide: WideFormats, code: u32, nc: usize) -> Option<usize> {
     let ones = match code {
-        12 | 13 => 2,
+        12 | 13 | 19 | 29 | 42 => 2,
         18 | 21 => 3,
+        8 | 10 | 11 | 16 | 17 | 22 | 23 if wide == WideFormats::All => 2,
         _ => return None,
     };
     Some(match nc {
@@ -552,6 +579,16 @@ impl GqKernels {
         dense: &[Format],
         experts: &[Format],
     ) -> Result<Self, GqError> {
+        Self::with_wide(ctx, dense, experts, WideFormats::Usual)
+    }
+
+    /// [`Self::new`], with the wide product's formats chosen.
+    pub fn with_wide(
+        ctx: &Arc<CudaContext>,
+        dense: &[Format],
+        experts: &[Format],
+        wide: WideFormats,
+    ) -> Result<Self, GqError> {
         for &ty in dense.iter().chain(experts) {
             if ty.quantized().is_none() && ty.float().is_none() {
                 return Err(GqError::Format(format!(
@@ -560,7 +597,16 @@ impl GqKernels {
                 )));
             }
         }
-        let src = source(dense, experts);
+        if let Some(ty) = experts
+            .iter()
+            .find(|ty| ty.quantized().is_some() && !ty.has_vec_dot())
+        {
+            return Err(GqError::Format(format!(
+                "the expert products do not read {}",
+                ty.name()
+            )));
+        }
+        let src = source(dense, experts, wide);
         let image = Cuda::compile(ctx, &src, "ggml-format products")
             .map_err(|why| GqError::Driver(DriverError::Kernels(why)))?;
         let module = Cuda::load(ctx, &image)?;
@@ -597,6 +643,7 @@ impl GqKernels {
             index_shortlist: k("gq_index_shortlist")?,
             index_pick_listed: k("gq_index_pick_listed")?,
             dense: HashMap::new(),
+            wide_formats: wide,
             wide: HashMap::new(),
             rows: HashMap::new(),
             gate_up: HashMap::new(),
@@ -620,9 +667,11 @@ impl GqKernels {
         for &ty in dense {
             if let Some(code) = ty.quantized() {
                 for nc in WIDTHS {
-                    out.dense
-                        .insert((code, nc), k(&format!("gq_mv_{code}_{nc}"))?);
-                    if wide_rows(code, nc).is_some() {
+                    if ty.has_vec_dot() {
+                        out.dense
+                            .insert((code, nc), k(&format!("gq_mv_{code}_{nc}"))?);
+                    }
+                    if wide_rows(wide, code, nc).is_some() {
                         out.wide
                             .insert((code, nc), k(&format!("gq_mvw_{code}_{nc}"))?);
                     }

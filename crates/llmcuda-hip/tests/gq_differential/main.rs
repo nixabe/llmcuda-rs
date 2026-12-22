@@ -18,7 +18,7 @@ use llmcuda_backend::Backend;
 use llmcuda_gguf::GgmlType;
 use llmcuda_hip::Hip;
 use llmcuda_hip::kernels::gq::{
-    Activations, Format, GqKernels, Matrix, Mrope, Q8_1_BYTES, Span, SparseRows,
+    Activations, Format, GqKernels, Matrix, Mrope, Q8_1_BYTES, Span, SparseRows, WideFormats,
 };
 use llmcuda_kernels::quant;
 
@@ -55,6 +55,15 @@ fn random_blocks(ty: GgmlType, rows: usize, cols: usize, rng: &mut Rng) -> Vec<u
     let blocks = rows * cols / qk;
     let mut out: Vec<u8> = (0..blocks * bytes).map(|_| rng.next() as u8).collect();
     for b in 0..blocks {
+        if ty == GgmlType::Iq1M {
+            // Its scale is the top nibbles of its last four words.
+            let v = half::f16::from_f32(0.002 + 0.01 * (rng.uniform() * 0.5 + 0.5)).to_bits();
+            for i in 0..4 {
+                let high = &mut out[b * bytes + 49 + 2 * i];
+                *high = (*high & 0xF) | (((v >> (4 * i)) & 0xF) as u8) << 4;
+            }
+            continue;
+        }
         for &at in half_fields(ty) {
             let v = half::f16::from_f32(0.002 + 0.01 * (rng.uniform() * 0.5 + 0.5));
             out[b * bytes + at..b * bytes + at + 2].copy_from_slice(&v.to_le_bytes());
@@ -62,6 +71,9 @@ fn random_blocks(ty: GgmlType, rows: usize, cols: usize, rng: &mut Rng) -> Vec<u
     }
     out
 }
+
+/// The formats of the dense products alone: no expert stack comes in them.
+const DENSE_ONLY: [GgmlType; 3] = [GgmlType::Iq1S, GgmlType::Iq1M, GgmlType::Q2_0];
 
 const FORMATS: [GgmlType; 17] = [
     GgmlType::Q4_0,

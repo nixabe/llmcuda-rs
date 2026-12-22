@@ -2,9 +2,15 @@
 
 use super::*;
 
+/// Every format the dense products read.
+fn dense_formats() -> Vec<Format> {
+    FORMATS.into_iter().chain(DENSE_ONLY).map(format).collect()
+}
+
 #[test]
 fn the_source_compiles_for_every_format() {
-    let src = llmcuda_hip::kernels::gq::source(&FORMATS.map(format), &FORMATS.map(format));
+    let src =
+        llmcuda_hip::kernels::gq::source(&dense_formats(), &FORMATS.map(format), WideFormats::All);
     match llmcuda_hip::comgr::compile("gfx1201", &src, "gq every format") {
         Ok(image) => assert!(!image.is_empty()),
         Err(e) if e.contains("comgr is not available") => {
@@ -22,65 +28,67 @@ fn dense_products_match_the_reference_in_every_format() {
     }
     let ctx = Hip::open(0).expect("device 0");
     let stream = Hip::default_stream(&ctx);
-    let kernels = GqKernels::new(&ctx, &FORMATS.map(format), &[]).expect("compiles");
-    let mut rng = Rng(7);
-    // Rows of one superblock and of four take the single-column product's
-    // short-row kernel (a group of lanes a row) for the formats whose
-    // product is otherwise eight waves a row; rows of 8,192 take that one.
-    let shapes: [(usize, usize, &[usize]); 3] = [
-        // Every instance's width, one short of the widest, and past it.
-        (96, 1024, &[1, 2, 3, 4, 7, 8, 11]),
-        (97, 256, &[1]),
-        (40, 8192, &[1]),
-    ];
-    for ty in FORMATS {
-        for &(rows, cols, widths) in &shapes {
-            if !(cols as u64).is_multiple_of(ty.block_size()) {
-                continue;
-            }
-            let bytes = random_blocks(ty, rows, cols, &mut rng);
-            let w = llmcuda_kernels::quant::dequantize_tensor(ty, &bytes).expect("decodes");
-            let dw = Hip::upload(&stream, &bytes).expect("upload");
-            for &ncols in widths {
-                let x: Vec<f32> = (0..ncols * cols).map(|_| rng.uniform()).collect();
-                let dx = Hip::upload(&stream, &x).expect("upload");
-                let dy = Hip::alloc_zeros::<u8>(&stream, ncols * cols / 32 * Q8_1_BYTES)
-                    .expect("allocate");
-                let dout = Hip::alloc_zeros::<f32>(&stream, ncols * rows).expect("allocate");
-                let m = Matrix {
-                    at: Span::of(&dw, &stream),
-                    ty: format(ty),
-                    rows,
-                    cols,
-                };
-                kernels
-                    .quantize(
-                        &stream,
-                        Span::of(&dx, &stream),
-                        cols,
-                        cols,
-                        ncols,
-                        Span::of(&dy, &stream),
-                    )
-                    .expect("quantize");
-                kernels
-                    .matmul_q8(
-                        &stream,
-                        &m,
-                        Span::of(&dy, &stream),
-                        ncols,
-                        Span::of(&dout, &stream),
+    for wide in [WideFormats::Usual, WideFormats::All] {
+        let kernels = GqKernels::with_wide(&ctx, &dense_formats(), &[], wide).expect("compiles");
+        let mut rng = Rng(7);
+        // Rows of one superblock and of four take the single-column product's
+        // short-row kernel (a group of lanes a row) for the formats whose
+        // product is otherwise eight waves a row; rows of 8,192 take that one.
+        let shapes: [(usize, usize, &[usize]); 3] = [
+            // Every instance's width, one short of the widest, and past it.
+            (96, 1024, &[1, 2, 3, 4, 7, 8, 11]),
+            (97, 256, &[1]),
+            (40, 8192, &[1]),
+        ];
+        for ty in FORMATS.into_iter().chain(DENSE_ONLY) {
+            for &(rows, cols, widths) in &shapes {
+                if !(cols as u64).is_multiple_of(ty.block_size()) {
+                    continue;
+                }
+                let bytes = random_blocks(ty, rows, cols, &mut rng);
+                let w = llmcuda_kernels::quant::dequantize_tensor(ty, &bytes).expect("decodes");
+                let dw = Hip::upload(&stream, &bytes).expect("upload");
+                for &ncols in widths {
+                    let x: Vec<f32> = (0..ncols * cols).map(|_| rng.uniform()).collect();
+                    let dx = Hip::upload(&stream, &x).expect("upload");
+                    let dy = Hip::alloc_zeros::<u8>(&stream, ncols * cols / 32 * Q8_1_BYTES)
+                        .expect("allocate");
+                    let dout = Hip::alloc_zeros::<f32>(&stream, ncols * rows).expect("allocate");
+                    let m = Matrix {
+                        at: Span::of(&dw, &stream),
+                        ty: format(ty),
                         rows,
-                        false,
-                    )
-                    .expect("product");
-                let got = Hip::download(&stream, &dout).expect("download");
-                let want = reference(&w, &x, rows, cols, ncols);
-                compare(
-                    &format!("{} {rows}x{cols} x {ncols}", ty.name()),
-                    &got,
-                    &want,
-                );
+                        cols,
+                    };
+                    kernels
+                        .quantize(
+                            &stream,
+                            Span::of(&dx, &stream),
+                            cols,
+                            cols,
+                            ncols,
+                            Span::of(&dy, &stream),
+                        )
+                        .expect("quantize");
+                    kernels
+                        .matmul_q8(
+                            &stream,
+                            &m,
+                            Span::of(&dy, &stream),
+                            ncols,
+                            Span::of(&dout, &stream),
+                            rows,
+                            false,
+                        )
+                        .expect("product");
+                    let got = Hip::download(&stream, &dout).expect("download");
+                    let want = reference(&w, &x, rows, cols, ncols);
+                    compare(
+                        &format!("{} {rows}x{cols} x {ncols}", ty.name()),
+                        &got,
+                        &want,
+                    );
+                }
             }
         }
     }
@@ -247,12 +255,23 @@ fn a_wide_product_does_not_depend_on_its_width() {
     let ctx = Hip::open(0).expect("device 0");
     let stream = Hip::default_stream(&ctx);
     let formats = [
+        GgmlType::Q8_0,
+        GgmlType::Q2K,
+        GgmlType::Q3K,
         GgmlType::Q4K,
         GgmlType::Q5K,
+        GgmlType::Iq1S,
+        GgmlType::Iq1M,
+        GgmlType::Q2_0,
+        GgmlType::Iq2Xxs,
+        GgmlType::Iq2Xs,
+        GgmlType::Iq2S,
         GgmlType::Iq3Xxs,
         GgmlType::Iq3S,
+        GgmlType::Iq4Xs,
     ];
-    let kernels = GqKernels::new(&ctx, &formats.map(format), &[]).expect("compiles");
+    let kernels =
+        GqKernels::with_wide(&ctx, &formats.map(format), &[], WideFormats::All).expect("compiles");
     let mut rng = Rng(37);
     let (rows, most) = (97usize, 11usize);
     for cols in [2048usize, 4096] {
@@ -309,6 +328,7 @@ fn wave_matrix_products_match_the_reference_in_every_format() {
     let stream = Hip::default_stream(&ctx);
     let formats: Vec<GgmlType> = FORMATS
         .into_iter()
+        .chain(DENSE_ONLY)
         .filter(|&ty| format(ty).has_mma())
         .collect();
     let all: Vec<Format> = formats.iter().map(|&ty| format(ty)).collect();

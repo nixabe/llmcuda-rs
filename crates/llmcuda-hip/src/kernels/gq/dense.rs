@@ -102,7 +102,11 @@ impl GqKernels {
         // lanes a row, several rows a block.
         let waves = dense_waves(code, 1);
         let lanes = (w.cols / qk) * block_lanes(code);
-        let short = waves > 1 && lanes < 32 * waves;
+        // Of the formats the wide product reads, rows of under sixteen
+        // superblocks.
+        let short = waves > 1
+            && lanes < 32 * waves
+            && (w.cols < 16 * 256 || super::wide_rows(self.wide_formats, code, nc).is_none());
         if nc == 1 && short {
             let g = if lanes <= 16 { 16 } else { 32 };
             if let Some(f) = self.rows.get(&(code, g)) {
@@ -133,7 +137,7 @@ impl GqKernels {
         let wide = self
             .wide
             .get(&(code, nc))
-            .zip(super::wide_rows(code, nc))
+            .zip(super::wide_rows(self.wide_formats, code, nc))
             .filter(|_| !short);
         let f = match wide {
             Some((f, _)) => f,

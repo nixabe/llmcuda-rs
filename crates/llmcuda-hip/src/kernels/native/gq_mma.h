@@ -232,6 +232,8 @@ __device__ __forceinline__ void gq_deq8(const uint8_t* __restrict__ row, int k, 
       const int i = i0 + j;
       v[j] = dl * (float)kvalues_iq4nl[i < 16 ? qs[i] & 0xF : qs[i - 16] >> 4];
     }
+  } else {  // read by gq_codes32<T> alone
+    static_assert(T < 0, "a format gq_deq8 does not read");
   }
 }
 
@@ -337,6 +339,345 @@ struct gq_codes32<18> {  // IQ3_XXS
       const unsigned signs = s7 | ((__builtin_popcount(s7) & 1) << 7);
       out[l] = gq_grid8(hg_iq3xxs_grid[q & 0xFF], hg_iq3xxs_grid[(q >> 8) & 0xFF], signs, mul2, d2);
     }
+  }
+};
+
+// The IQ2 grids are eight magnitudes an entry, IQ3_XXS's signs where the
+// format keeps seven. A scale `s` is (1 + 2 s) / 8: a magnitude's product
+// with it (43 * 31 at most) is an eighth of an integer below 2,048.
+__device__ __forceinline__ unsigned gq_signs7(unsigned s7) {
+  return s7 | ((__builtin_popcount(s7) & 1) << 7);
+}
+__device__ __forceinline__ gq_h2 gq_eighths(int n) {
+  const _Float16 v = (_Float16)n * (_Float16)0.125f;
+  return (gq_h2){v, v};
+}
+
+template <>
+struct gq_codes32<16> {  // IQ2_XXS
+  unsigned qs, aux;
+  _Float16 d;
+  __device__ __forceinline__ void load(const uint8_t* __restrict__ row, int k) {
+    const block_iq2_xxs* b = (const block_iq2_xxs*)row + k / QK_K;
+    unsigned w[2];
+    __builtin_memcpy(w, b->qs + 4 * ((k % QK_K) / 32), 8);
+    qs = w[0];
+    aux = w[1];
+    d = b->d;
+  }
+  __device__ __forceinline__ int index(int l) const { return (qs >> (8 * l)) & 0xFF; }
+  __device__ __forceinline__ unsigned signs(int l) const {
+    return gq_signs7((aux >> (7 * l)) & 127);
+  }
+  __device__ __forceinline__ int scale(int) const { return 1 + 2 * (int)(aux >> 28); }
+  __device__ __forceinline__ void unpack(wm_v8h* out) const {
+    const gq_h2 mul = gq_eighths(scale(0)), d2 = {d, d};
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+      const unsigned long long g = hg_iq2xxs_grid[index(l)];
+      out[l] = gq_grid8((unsigned)g, (unsigned)(g >> 32), signs(l), mul, d2);
+    }
+  }
+};
+
+template <>
+struct gq_codes32<17> {  // IQ2_XS
+  unsigned qs[2], sc;
+  _Float16 d;
+  __device__ __forceinline__ void load(const uint8_t* __restrict__ row, int k) {
+    const block_iq2_xs* b = (const block_iq2_xs*)row + k / QK_K;
+    const int ib32 = (k % QK_K) / 32;
+    __builtin_memcpy(qs, b->qs + 4 * ib32, 8);
+    sc = b->scales[ib32];
+    d = b->d;
+  }
+  __device__ __forceinline__ int index(int l) const {
+    return (qs[l / 2] >> (16 * (l & 1))) & 511;
+  }
+  __device__ __forceinline__ unsigned signs(int l) const {
+    return gq_signs7((qs[l / 2] >> (16 * (l & 1) + 9)) & 127);
+  }
+  __device__ __forceinline__ int scale(int half_) const {
+    return 1 + 2 * (int)((sc >> (4 * half_)) & 0xF);
+  }
+  __device__ __forceinline__ void unpack(wm_v8h* out) const {
+    const gq_h2 mul[2] = {gq_eighths(scale(0)), gq_eighths(scale(1))}, d2 = {d, d};
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+      const unsigned long long g = hg_iq2xs_grid[index(l)];
+      out[l] = gq_grid8((unsigned)g, (unsigned)(g >> 32), signs(l), mul[l / 2], d2);
+    }
+  }
+};
+
+template <>
+struct gq_codes32<22> {  // IQ2_S
+  unsigned qs, sg, h, sc;
+  _Float16 d;
+  __device__ __forceinline__ void load(const uint8_t* __restrict__ row, int k) {
+    const block_iq2_s* b = (const block_iq2_s*)row + k / QK_K;
+    const int ib32 = (k % QK_K) / 32;
+    qs = gq_u32(b->qs + 4 * ib32);
+    sg = gq_u32(b->qs + QK_K / 8 + 4 * ib32);
+    h = b->qh[ib32];
+    sc = b->scales[ib32];
+    d = b->d;
+  }
+  __device__ __forceinline__ int index(int l) const {
+    return ((qs >> (8 * l)) & 0xFF) | ((h << (8 - 2 * l)) & 0x300);
+  }
+  __device__ __forceinline__ unsigned signs(int l) const { return sg >> (8 * l); }
+  __device__ __forceinline__ int scale(int half_) const {
+    return 1 + 2 * (int)((sc >> (4 * half_)) & 0xF);
+  }
+  __device__ __forceinline__ void unpack(wm_v8h* out) const {
+    const gq_h2 mul[2] = {gq_eighths(scale(0)), gq_eighths(scale(1))}, d2 = {d, d};
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+      const unsigned long long g = hg_iq2s_grid[index(l)];
+      out[l] = gq_grid8((unsigned)g, (unsigned)(g >> 32), signs(l), mul[l / 2], d2);
+    }
+  }
+};
+
+// Eight values `scale * code`, the codes signed bytes of `lo` and `hi`.
+// `scale` times a code is exact in fp32: the conversion is the one rounding.
+__device__ __forceinline__ wm_v8h gq_bytes8(unsigned lo, unsigned hi, float scale) {
+  wm_v8h v;
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    const int q = (int)((j < 4 ? lo : hi) << (24 - 8 * (j & 3))) >> 24;
+    v[j] = (_Float16)(scale * (float)q);
+  }
+  return v;
+}
+
+// IQ1's grid is eight of -1, 0 and 1 an entry, and a value is
+// `d (1 + 2 s) (g + delta)`, `delta` an eighth, either way.
+template <>
+struct gq_codes32<19> {  // IQ1_S: one scale and delta a run
+  unsigned qs, h;
+  _Float16 d;
+  __device__ __forceinline__ void load(const uint8_t* __restrict__ row, int k) {
+    const block_iq1_s* b = (const block_iq1_s*)row + k / QK_K;
+    const int ib = (k % QK_K) / 32;
+    qs = gq_u32(b->qs + 4 * ib);
+    h = b->qh[ib];
+    d = b->d;
+  }
+  __device__ __forceinline__ int index(int l) const {
+    return ((qs >> (8 * l)) & 0xFF) | (((h >> (3 * l)) & 7) << 8);
+  }
+  __device__ __forceinline__ int scale(int) const { return 2 * (int)((h >> 12) & 7) + 1; }
+  __device__ __forceinline__ int delta(int) const { return (h & 0x8000u) ? -1 : 1; }
+  __device__ __forceinline__ void unpack(wm_v8h* out) const;
+};
+
+template <>
+struct gq_codes32<29> {  // IQ1_M: a scale each sixteen values, a delta each eight
+  unsigned qs, h, sc;
+  _Float16 d;
+  __device__ __forceinline__ void load(const uint8_t* __restrict__ row, int k) {
+    const block_iq1_m* b = (const block_iq1_m*)row + k / QK_K;
+    const int ib = (k % QK_K) / 32;
+    qs = gq_u32(b->qs + 4 * ib);
+    h = (unsigned)b->qh[2 * ib] | ((unsigned)b->qh[2 * ib + 1] << 8);
+    unsigned s[2];
+    __builtin_memcpy(s, b->sc, 8);
+    // The superblock's scale is the top nibble of each scale word.
+    const unsigned bits = ((s[0] >> 12) & 0xFu) | ((s[0] >> 24) & 0xF0u) |
+                          ((s[1] >> 4) & 0xF00u) | ((s[1] >> 16) & 0xF000u);
+    d = __builtin_bit_cast(_Float16, (unsigned short)bits);
+    sc = ((ib >= 4 ? s[1] : s[0]) >> (16 * ((ib / 2) & 1) + 6 * (ib & 1))) & 63;
+  }
+  __device__ __forceinline__ int index(int l) const {
+    return ((qs >> (8 * l)) & 0xFF) | (((h >> (4 * l)) & 7) << 8);
+  }
+  __device__ __forceinline__ int scale(int half_) const {
+    return 2 * (int)((sc >> (3 * half_)) & 7) + 1;
+  }
+  __device__ __forceinline__ int delta(int l) const { return ((h >> (4 * l + 3)) & 1) ? -1 : 1; }
+  __device__ __forceinline__ void unpack(wm_v8h* out) const;
+};
+
+template <class C>
+__device__ __forceinline__ void gq_iq1_unpack(const C& c, wm_v8h* out) {
+#pragma unroll
+  for (int l = 0; l < 4; ++l) {
+    const unsigned long long g = hg_iq1s_grid[c.index(l)];
+    const float dl = gq_h2f(c.d) * (float)c.scale(l / 2), e = 0.125f * (float)c.delta(l);
+    wm_v8h v;
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+      v[j] = (_Float16)(dl * ((float)(signed char)(g >> (8 * j)) + e));
+    out[l] = v;
+  }
+}
+__device__ __forceinline__ void gq_codes32<19>::unpack(wm_v8h* out) const {
+  gq_iq1_unpack(*this, out);
+}
+__device__ __forceinline__ void gq_codes32<29>::unpack(wm_v8h* out) const {
+  gq_iq1_unpack(*this, out);
+}
+
+template <>
+struct gq_codes32<42> {  // Q2_0: codes 0 to 3 for -1 to 2, four a byte
+  unsigned qs[2];
+  _Float16 d;
+  __device__ __forceinline__ void load(const uint8_t* __restrict__ row, int k) {
+    const block_q2_0* b = (const block_q2_0*)row + k / 64;
+    __builtin_memcpy(qs, b->qs + 8 * ((k % 64) / 32), 8);
+    d = b->d;
+  }
+  // Codes `4 i` to `4 i + 3`, a byte each.
+  __device__ __forceinline__ unsigned codes(int i) const {
+    unsigned q = (qs[i / 4] >> (8 * (i & 3))) & 0xFFu;
+    q = (q | (q << 12)) & 0x000F000Fu;
+    return (q | (q << 6)) & 0x03030303u;
+  }
+  __device__ __forceinline__ void unpack(wm_v8h* out) const {
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+      wm_v8h v;
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        const unsigned q = codes(2 * l + i);
+        for (int e = 0; e < 4; ++e)
+          v[4 * i + e] = (_Float16)(gq_h2f(d) * ((float)((q >> (8 * e)) & 0xFF) - 1.0f));
+      }
+      out[l] = v;
+    }
+  }
+};
+
+// Q2_K and Q3_K: a run is two bits of each of 32 bytes, in Q3_K with a
+// third each from 32 more, and has a scale each sixteen values.
+template <>
+struct gq_codes32<10> {  // Q2_K
+  unsigned qs[8], sc;
+  int jj;
+  half2 dm;
+  __device__ __forceinline__ void load(const uint8_t* __restrict__ row, int k) {
+    const block_q2_K* b = (const block_q2_K*)row + k / QK_K;
+    const int run = (k % QK_K) / 32;
+    jj = run & 3;
+    __builtin_memcpy(qs, b->qs + 32 * (run >> 2), 32);
+    sc = (unsigned)b->scales[2 * run] | ((unsigned)b->scales[2 * run + 1] << 8);
+    dm = b->dm;
+  }
+  __device__ __forceinline__ unsigned codes(int i) const {
+    return (qs[i] >> (2 * jj)) & 0x03030303u;
+  }
+  __device__ __forceinline__ int scale(int half_) const { return (sc >> (8 * half_)) & 0xF; }
+  __device__ __forceinline__ int min_(int half_) const { return (sc >> (8 * half_ + 4)) & 0xF; }
+  __device__ __forceinline__ void unpack(wm_v8h* out) const {
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+      const float dl = gq_h2f(dm.x) * (float)scale(l / 2);
+      const float ml = gq_h2f(dm.y) * (float)min_(l / 2);
+      wm_v8h v;
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        const unsigned q = codes(2 * l + i);
+        for (int e = 0; e < 4; ++e)
+          v[4 * i + e] = (_Float16)(dl * (float)((q >> (8 * e)) & 0xFF) - ml);
+      }
+      out[l] = v;
+    }
+  }
+};
+
+template <>
+struct gq_codes32<11> {  // Q3_K
+  unsigned qs[8], hm[8], sc[3];
+  int run;
+  _Float16 d;
+  __device__ __forceinline__ void load(const uint8_t* __restrict__ row, int k) {
+    const block_q3_K* b = (const block_q3_K*)row + k / QK_K;
+    run = (k % QK_K) / 32;
+    __builtin_memcpy(qs, b->qs + 32 * (run >> 2), 32);
+    __builtin_memcpy(hm, b->hmask, 32);
+    __builtin_memcpy(sc, b->scales, 12);
+    d = b->d;
+  }
+  // Four more than the values' multiples.
+  __device__ __forceinline__ unsigned codes(int i) const {
+    return ((qs[i] >> (2 * (run & 3))) & 0x03030303u) | (((hm[i] >> run) & 0x01010101u) << 2);
+  }
+  // Six bits: sub-block `is`'s low four a nibble of the first eight bytes,
+  // its top two in the last four.
+  __device__ __forceinline__ int scale(int half_) const {
+    const int is = 2 * run + half_, w = is >> 2, b = 8 * (is & 3);
+    const unsigned lo = (((w & 1) ? sc[1] : sc[0]) >> (b + 4 * (w >> 1))) & 0xF;
+    const unsigned hi = (sc[2] >> (b + 2 * w)) & 3;
+    return (int)(lo | (hi << 4)) - 32;
+  }
+  __device__ __forceinline__ void unpack(wm_v8h* out) const {
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+      const float dl = gq_h2f(d) * (float)scale(l / 2);
+      wm_v8h v;
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        const unsigned q = codes(2 * l + i);
+        for (int e = 0; e < 4; ++e)
+          v[4 * i + e] = (_Float16)(dl * ((float)((q >> (8 * e)) & 0xFF) - 4.0f));
+      }
+      out[l] = v;
+    }
+  }
+};
+
+// Four of IQ4's sixteen values, by the nibbles in the bytes of `n`: a byte
+// permute over each half of the table, and the half by the top bit.
+__device__ __forceinline__ unsigned gq_nl4(unsigned n) {
+  const unsigned at = n & 0x07070707u;
+  const unsigned a = __builtin_amdgcn_perm(0xF6EADDCFu, 0xBFAD9881u, at);
+  const unsigned b = __builtin_amdgcn_perm(0x71594535u, 0x26190D01u, at);
+  const unsigned top = (n >> 3) & 0x01010101u;
+  unsigned high = top << 8;
+  __asm__("" : "+v"(high));
+  const unsigned m = high - top;
+  return (b & m) | (a & ~m);
+}
+
+template <>
+struct gq_codes32<23> {  // IQ4_XS
+  unsigned qs[4];
+  int ls;
+  _Float16 d;
+  __device__ __forceinline__ void load(const uint8_t* __restrict__ row, int k) {
+    const block_iq4_xs* b = (const block_iq4_xs*)row + k / QK_K;
+    const int ib = (k % QK_K) / 32;
+    __builtin_memcpy(qs, b->qs + 16 * ib, 16);
+    ls = (int)(((b->scales_l[ib / 2] >> (4 * (ib & 1))) & 0xF) |
+               (((b->scales_h >> (2 * ib)) & 3) << 4)) -
+         32;
+    d = b->d;
+  }
+  __device__ __forceinline__ unsigned codes(int i) const {
+    return gq_nl4((qs[i & 3] >> (i & 4)) & 0x0F0F0F0Fu);
+  }
+  __device__ __forceinline__ void unpack(wm_v8h* out) const {
+    const float dl = gq_h2f(d) * (float)ls;
+#pragma unroll
+    for (int l = 0; l < 4; ++l) out[l] = gq_bytes8(codes(2 * l), codes(2 * l + 1), dl);
+  }
+};
+
+template <>
+struct gq_codes32<8> {  // Q8_0
+  unsigned qs[8];
+  _Float16 d;
+  __device__ __forceinline__ void load(const uint8_t* __restrict__ row, int k) {
+    const block_q8_0* b = (const block_q8_0*)row + k / 32;
+    __builtin_memcpy(qs, b->qs, 32);
+    d = b->d;
+  }
+  __device__ __forceinline__ unsigned codes(int i) const { return qs[i]; }
+  __device__ __forceinline__ void unpack(wm_v8h* out) const {
+#pragma unroll
+    for (int l = 0; l < 4; ++l) out[l] = gq_bytes8(qs[2 * l], qs[2 * l + 1], gq_h2f(d));
   }
 };
 

@@ -18,18 +18,22 @@
 //! fails preflight instead of serving. The arguments are documented in
 //! `docs/CLI.md`.
 
+mod checks;
 mod http;
 mod tokenizer;
 
 use clap::{CommandFactory, FromArgMatches};
 use llmcuda_cache::config::CacheConfig;
 use llmcuda_cuda::{check_gate, device};
+use llmcuda_engine::models::{self, BACKEND, ModelSpec, ServingOptions, VramPlan};
 use llmcuda_engine::{
     DEFAULT_SNAPSHOT_SLOTS_PER_WORKER, Engine, RouterConfig, ServingConfig, SnapshotArenaSize,
     Speculation, snapshot_bytes_per_interval, snapshot_bytes_per_state,
 };
 use llmcuda_model::budget;
-use llmcuda_model::{KvCacheType, KvCacheTypes, ModelConfig, verify};
+use llmcuda_model::{
+    EngramStore, Features, KvCacheType, KvCacheTypes, ModelConfig, PrefixReuse, verify,
+};
 use llmcuda_sched::config::SchedulerConfig;
 use llmcuda_server::cli::{Args, EngramHome, SpecType};
 use llmcuda_server::size;
@@ -127,8 +131,7 @@ fn default_arena(
     .at_most(full_coverage)
 }
 
-/// How many checkpoints of a `qwen4exp` sequence's recurrent state a worker
-/// keeps in host memory: what `--cache-ram` buys at `bytes_each`, or without
+/// How many checkpoints of its sequences' state a worker keeps in host memory: what `--cache-ram` buys at `bytes_each`, or without
 /// one a share of what the host can spare, and never more than `full`, one
 /// for every retention boundary of every slot.
 fn checkpoints_for(
@@ -147,7 +150,7 @@ fn checkpoints_for(
     full.min(usize::try_from(bought).unwrap_or(usize::MAX))
 }
 
-/// The preflight's account of `qwen4exp`'s prefix reuse: what the budget
+/// The preflight's account of prefix reuse from checkpoints: what the budget
 /// bought, and how far apart that leaves the places a request can resume.
 fn report_checkpoints(
     checkpoints: usize,
@@ -431,239 +434,78 @@ fn gate_mtp(args: &mut Args, available: bool) {
     }
 }
 
-/// A decision head's weights as they sit on the device: every `decision.*`,
-/// `dec.blk.*` and `token_types` tensor, dequantized to f32 at load. Its
-/// workspace scales with `--decision-max-tokens` and is reported when the
-/// head is bound. Zero for a model without a head.
-#[cfg(feature = "qwen")]
-fn decision_head_bytes(file: &llmcuda_gguf::GgufFile, config: &ModelConfig) -> u64 {
-    if !config.has::<llmcuda_model::DecisionConfig>() {
-        return 0;
-    }
-    file.tensors()
-        .iter()
-        .filter(|t| {
-            t.name.starts_with("decision.")
-                || t.name.starts_with("dec.blk.")
-                || t.name.starts_with("token_types")
-        })
-        .map(|t| t.n_elements * 4)
-        .sum()
+/// The model at a path: its settings, and what they are served with.
+struct Model {
+    spec: &'static dyn ModelSpec,
+    features: Features,
+    config: ModelConfig,
+    /// The file's own name, for `/v1/models`. `ModelConfig::name` is the
+    /// name of the *architecture's* transcribed configuration, which is the
+    /// right thing for a shape check and the wrong thing to serve: a second
+    /// checkpoint of the same architecture would advertise itself as the
+    /// first. See the `qwen35moe` note in docs/MODEL.md.
+    name: Option<String>,
+    has_mtp: bool,
+    weight_bytes: u64,
 }
 
-/// The transcribed configuration for whatever `path` declares itself to be.
+/// Read the model at `path`, whatever it declares itself to be.
 ///
 /// Opening the GGUF here costs an mmap and a header parse; the alternative —
-/// defaulting to one architecture and letting `WeightSchema::resolve` object
-/// — produces a hundred shape mismatches for what is one fact.
-fn model_config_for(
-    path: &std::path::Path,
-) -> Result<(ModelConfig, Option<String>, bool, u64), String> {
+/// defaulting to one architecture and letting the weight schema object —
+/// produces a hundred shape mismatches for what is one fact.
+fn read_model(path: &std::path::Path) -> Result<Model, String> {
     if !path.is_file() {
         return Err(format!("{} is not a file", path.display()));
     }
-    let file =
-        llmcuda_gguf::GgufFile::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let config = ModelConfig::from_gguf(&file).map_err(|e| format!("{}: {e}", path.display()))?;
-    // `inkling2_loop` has its own loader and no entry in the serving schema.
-    // Its resident size is the file's tensors and what the loader lays out
-    // again for the decode kernels. With Q8_0 projections those are views
-    // of one copy: measured 1.4% over the file, budgeted at 2%. With bf16
-    // projections (UD-Q8_K_XL) the decode-shaped copies are separate:
-    // measured 4.6%, budgeted at 6%.
-    if config.has::<llmcuda_model::InklingConfig>() {
-        let on_disk = std::fs::metadata(path)
-            .map_err(|e| format!("{}: {e}", path.display()))?
-            .len();
-        let shared = file
-            .tensor("blk.0.attn_q.weight")
-            .is_some_and(|t| t.ggml_type == llmcuda_gguf::GgmlType::Q8_0);
-        let over = if shared { 2 } else { 6 };
-        return Ok((
-            config,
-            file.get_str("general.name").map(str::to_owned),
-            false,
-            on_disk + on_disk * over / 100,
-        ));
-    }
-    qwen_model_config(path, &file, config)
-}
-
-/// [`model_config_for`] for every architecture but `inkling2_loop`, in a
-/// build without the engine that serves them.
-#[cfg(not(feature = "qwen"))]
-fn qwen_model_config(
-    path: &std::path::Path,
-    file: &llmcuda_gguf::GgufFile,
-    config: ModelConfig,
-) -> Result<(ModelConfig, Option<String>, bool, u64), String> {
-    // `qwen4exp` on the HIP engine, which uploads the file's tensors as the
-    // file stores them. The MTP block is left out here and counted with
-    // `--spec-type draft-mtp`, which loads it. The token embedding stays in
-    // the file mapping; the n-gram table's share is taken off later, with the
-    // rest of where it is held.
-    if config.has::<llmcuda_model::Qwen4Config>() {
-        let mtp = format!("blk.{}.", config.num_layers);
-        let mtp_available = file
-            .tensor_bytes(&format!("{mtp}nextn.eh_proj.weight"))
-            .is_some();
-        let weights_bytes = file
-            .tensors()
-            .iter()
-            .filter(|t| !t.name.starts_with(&mtp) && t.name != "token_embd.weight")
-            .map(|t| t.n_bytes)
-            .sum();
-        return Ok((
-            config,
-            file.get_str("general.name").map(str::to_owned),
-            mtp_available,
-            weights_bytes,
-        ));
-    }
-    // `muse-glimmer` on the HIP engine, which uploads every tensor as the
-    // file stores it but the token embedding, read from the file mapping.
-    if config.has::<llmcuda_model::MuseConfig>() {
-        let weights_bytes = file
-            .tensors()
-            .iter()
-            .filter(|t| t.name != "token_embd.weight")
-            .map(|t| t.n_bytes)
-            .sum();
-        return Ok((
-            config,
-            file.get_str("general.name").map(str::to_owned),
-            false,
-            weights_bytes,
-        ));
-    }
-    Err(format!(
-        "{}: this build of the server serves inkling2_loop, qwen4exp and muse-glimmer only, and \
-         the model is `{}`",
-        path.display(),
-        config.architecture
-    ))
-}
-
-/// [`model_config_for`] for every architecture but `inkling2_loop`.
-#[cfg(feature = "qwen")]
-fn qwen_model_config(
-    path: &std::path::Path,
-    file: &llmcuda_gguf::GgufFile,
-    config: ModelConfig,
-) -> Result<(ModelConfig, Option<String>, bool, u64), String> {
-    // `muse-glimmer` has its own loader and no entry in the serving schema.
-    // It uploads every tensor as the file stores it, the four input
-    // projections of a layer stacked into one matrix: the file's tensors.
-    if config.has::<llmcuda_model::MuseConfig>() {
-        let weights_bytes = file.tensors().iter().map(|t| t.n_bytes).sum();
-        return Ok((
-            config,
-            file.get_str("general.name").map(str::to_owned),
-            false,
-            weights_bytes,
-        ));
-    }
-    let mtp_available = config.mtp_available(file);
-    // Resident weights from the file's own tensor directory: a single
-    // constant per architecture would over-reserve a small file and
-    // under-reserve a larger one.
-    let schema = llmcuda_model::WeightSchema::new(&config);
-    let directory = schema
-        .resolve(file)
-        .map_err(|e| format!("{}: {e:?}", path.display()))?;
-    let weights_bytes = if config.has::<llmcuda_model::K2Config>() {
-        llmcuda_engine::DeviceWeights::k2_required_bytes(&directory)
-    } else {
-        llmcuda_engine::DeviceWeights::required_bytes(&directory)
-    } + decision_head_bytes(file, &config);
-    Ok((
+    let named = |e: String| format!("{}: {e}", path.display());
+    let file = llmcuda_gguf::GgufFile::open(path).map_err(|e| named(e.to_string()))?;
+    let config = ModelConfig::from_gguf(&file).map_err(|e| named(e.to_string()))?;
+    let spec = models::find(config.architecture).map_err(named)?;
+    let features = config
+        .features(BACKEND)
+        .ok_or_else(|| named(format!("{} does not run here", config.architecture)))?;
+    Ok(Model {
+        spec,
+        features,
+        name: file.get_str("general.name").map(str::to_owned),
+        has_mtp: spec.has_mtp(&file, &config),
+        weight_bytes: spec.weight_bytes(path, &file, &config).map_err(named)?,
         config,
-        // The file's own name, for `/v1/models`. `ModelConfig::name` is the
-        // name of the *architecture's* transcribed configuration, which is the
-        // right thing for a shape check and the wrong thing to serve: a second
-        // checkpoint of the same architecture would advertise itself as the
-        // first. See the `qwen35moe` note in docs/MODEL.md.
-        file.get_str("general.name").map(str::to_owned),
-        mtp_available,
-        weights_bytes,
-    ))
-}
-
-/// What an `inkling2_loop` worker holds besides its weights and caches,
-/// where the generic budget has unmeasured allowances.
-struct InklingBudget {
-    /// Prebuilt prefill passes and decode steps.
-    scratch: u64,
-    /// The driver's context and the kernels' modules.
-    context: u64,
-    /// The embedding table, when it stays on the host.
-    host_embeddings: u64,
-    /// A DSpark drafter's weights and every slot's context caches.
-    drafter: u64,
-}
-
-impl InklingBudget {
-    fn apply(&self, vram: &mut budget::VramBudget) {
-        vram.compute_buffer_bytes = self.scratch + self.drafter;
-        vram.cuda_context_overhead_bytes = self.context;
-        vram.weights_bytes = vram.weights_bytes.saturating_sub(self.host_embeddings);
-    }
-}
-
-/// Measured on a Quadro RTX 8000 with the driver's own free-memory count
-/// (docs/MODEL.md, "Fitting 256K positions in 16 GiB"), each rounded up:
-/// a bare context with every kernel module loaded is 168 MiB; the prefill
-/// passes take 172 MiB and a further 1 MiB a row of the widest (428 MiB at
-/// 256 rows, 684 at 512, 2,124 at 2,048), less the tenth of a MiB a row
-/// (ten planes of the hidden width and one of the heads', in fp32) that a
-/// pass has since shared between stages; a decode step takes 20 MiB, and
-/// there is one a batch width, or eight when a drafter makes steps of
-/// windows. A drafter is its file and, a slot, its context caches.
-fn inkling_budget(
-    args: &Args,
-    model: &ModelConfig,
-    k: llmcuda_model::InklingConfig,
-    drafting: bool,
-) -> Result<InklingBudget, String> {
-    const MIB: u64 = 1 << 20;
-    let slots = u64::from(args.slots_per_worker.max(1));
-    let pass_rows = u64::from(k.serving_pass_rows);
-    let steps = if drafting || !matches!(args.spec_type, SpecType::None) {
-        8
-    } else {
-        slots
-    };
-    let host_embeddings = if k.host_embeddings {
-        let file = llmcuda_gguf::GgufFile::open(&args.model)
-            .map_err(|e| format!("{}: {e}", args.model.display()))?;
-        file.tensor_bytes("token_embd.weight")
-            .map_or(0, |bytes| bytes.len() as u64)
-    } else {
-        0
-    };
-    let drafter = match (&args.spec_dflash, drafting) {
-        (Some(path), true) => {
-            let file = llmcuda_gguf::GgufFile::open(path)
-                .map_err(|e| format!("{}: {e}", path.display()))?;
-            let shape = llmcuda_model::DSparkConfig::from_gguf(&file, model)
-                .map_err(|e| format!("{}: {e}", path.display()))?;
-            let on_disk = std::fs::metadata(path)
-                .map_err(|e| format!("{}: {e}", path.display()))?
-                .len();
-            let positions = (args.total_context / args.slots_per_worker.max(1)) as usize;
-            let full_keep = (k.draft_context > 0).then_some(k.draft_context as usize);
-            // The widest injection: a prefill pass, or a step of windows.
-            let max_rows = (pass_rows as usize).max(8);
-            on_disk + slots * shape.context_bytes(positions, max_rows, full_keep)
-        }
-        _ => 0,
-    };
-    Ok(InklingBudget {
-        scratch: (172 + pass_rows - pass_rows / 10 + 20 * steps) * MIB,
-        context: 192 * MIB,
-        host_embeddings,
-        drafter,
     })
+}
+
+/// What `args` ask of the model itself.
+fn serving_options(args: &Args, speculation: Speculation) -> ServingOptions {
+    ServingOptions {
+        backend: BACKEND,
+        model: args.model.clone(),
+        slots: args.slots_per_worker,
+        total_context: args.total_context,
+        prefill_chunk: args.prefill_chunk,
+        kv_cache: KvCacheTypes {
+            k: args.cache_type_k,
+            v: args.cache_type_v,
+        },
+        ring_q8: args.cache_type_swa == KvCacheType::Q8_0,
+        host_embeddings: args.host_embeddings,
+        mmproj: args.mmproj.clone(),
+        image_max_tokens: args.image_max_tokens,
+        vision_on_demand: args.mmproj_on_demand,
+        ngram_table: match args.engram {
+            EngramHome::Device => EngramStore::Device,
+            EngramHome::Host => EngramStore::Host,
+            EngramHome::Mapped => EngramStore::Mapped,
+            EngramHome::MappedPreload => EngramStore::MappedPreload,
+        },
+        ngram_table_file: args.engram_table.clone(),
+        host_expert_layers: args.host_expert_layers,
+        host_expert_cache: args.host_expert_cache,
+        speculation,
+        drafter: args.spec_dflash.clone(),
+        batched_drafts: args.spec_dflash_batched,
+        draft_context: args.ctx_size_draft,
+    }
 }
 
 fn main() -> std::process::ExitCode {
@@ -714,181 +556,26 @@ fn main() -> std::process::ExitCode {
     //    have the same tensor *names* for the mixer and would otherwise fail
     //    deep in the weight resolver with a wall of shape mismatches instead
     //    of one line naming the architecture.
-    let (mut model, file_name, mtp_available, weights_bytes) = match model_config_for(&args.model) {
-        Ok(m) => m,
+    let Model {
+        spec,
+        features,
+        config: mut model,
+        name: file_name,
+        has_mtp,
+        weight_bytes,
+    } = match read_model(&args.model) {
+        Ok(model) => model,
         Err(e) => {
             error!("model            FAIL — {e}");
             return std::process::ExitCode::FAILURE;
         }
     };
-    let is_k2 = model.has::<llmcuda_model::K2Config>();
-    let decisions = model.has::<llmcuda_model::DecisionConfig>();
-    if decisions && args.decision_max_tokens == 0 {
-        error!("--decision-max-tokens must be positive");
+    if let Some(refusal) = checks::refusal(&args, &model, &features, BACKEND) {
+        error!("{:<16} FAIL — {}", refusal.section, refusal.why);
         return std::process::ExitCode::FAILURE;
     }
-    let is_inkling = model.has::<llmcuda_model::InklingConfig>();
-    if is_inkling {
-        // What its runtime does not do is refused here, by flag, rather
-        // than at the first request.
-        let refusal = if args.no_jinja {
-            Some("its chat format is its own template; --no-jinja is unsupported")
-        } else if args.slots_per_worker > 8 {
-            Some("its decode step advances at most eight sequences; use -s 8 or fewer")
-        } else {
-            None
-        };
-        if let Some(why) = refusal {
-            error!("model            FAIL — inkling2_loop: {why}");
-            return std::process::ExitCode::FAILURE;
-        }
-    }
-    let is_muse = model.has::<llmcuda_model::MuseConfig>();
-    if is_muse {
-        // What its runtime does not do is refused here, by flag, rather
-        // than at the first request.
-        let refusal = if args.no_jinja {
-            Some("its chat format is its own template; --no-jinja is unsupported")
-        } else if !matches!(args.spec_type, SpecType::None | SpecType::SpecDflash) {
-            Some("it drafts only with a DFlash2 drafter; use --spec-type spec-dflash or none")
-        } else {
-            None
-        };
-        if let Some(why) = refusal {
-            error!("model            FAIL — muse-glimmer: {why}");
-            return std::process::ExitCode::FAILURE;
-        }
-    }
-    if let Some(m) = model.get_mut::<llmcuda_model::MuseConfig>() {
-        m.vision_on_demand = args.mmproj_on_demand;
-    }
-    if args.spec_dflash_batched && !(is_muse && matches!(args.spec_type, SpecType::SpecDflash)) {
-        error!(
-            "speculation      FAIL — --spec-dflash-batched is muse-glimmer's, with --spec-type \
-             spec-dflash"
-        );
-        return std::process::ExitCode::FAILURE;
-    }
-    let is_qwen4 = model.has::<llmcuda_model::Qwen4Config>();
-    if let Some(q4) = model.get_mut::<llmcuda_model::Qwen4Config>() {
-        // What its runtime does not do is refused here, by flag, rather
-        // than at the first request.
-        let refusal = match args.spec_type {
-            SpecType::None | SpecType::DraftMtp => None,
-            // The DFlash2 drafter is the HIP forward's.
-            SpecType::SpecDflash if !cfg!(feature = "qwen") => None,
-            SpecType::SpecDflash => Some(
-                "its DFlash2 drafter runs in the HIP build only; this one drafts with the \
-                 MTP block (--spec-type draft-mtp)"
-                    .to_owned(),
-            ),
-            _ => Some(
-                "it drafts with its own MTP block or a DFlash2 drafter; use --spec-type \
-                 draft-mtp, spec-dflash or none"
-                    .to_owned(),
-            ),
-        };
-        if let Some(why) = refusal {
-            error!("model            FAIL — qwen4exp: {why}");
-            return std::process::ExitCode::FAILURE;
-        }
-        q4.vision_on_demand = args.mmproj_on_demand;
-        q4.engram_store = match args.engram {
-            EngramHome::Device => llmcuda_model::EngramStore::Device,
-            EngramHome::Host => llmcuda_model::EngramStore::Host,
-            EngramHome::Mapped => llmcuda_model::EngramStore::Mapped,
-            EngramHome::MappedPreload => llmcuda_model::EngramStore::MappedPreload,
-        };
-        if let Some(path) = &args.engram_table {
-            let refusal = if cfg!(feature = "qwen") {
-                Some("this build reads the n-gram table from the model file only".to_owned())
-            } else {
-                match llmcuda_gguf::GgufFile::open(path) {
-                    Err(e) => Some(format!("{}: {e}", path.display())),
-                    Ok(file) => {
-                        let info =
-                            file.tensor("per_layer_token_embd.weight")
-                                .or(match file.tensors() {
-                                    [only] => Some(only),
-                                    _ => None,
-                                });
-                        let want = q4.engram.map(|e| [u64::from(e.row_dim), e.table_rows]);
-                        match (info, want) {
-                            (_, None) => Some("the model has no n-gram table to replace".into()),
-                            (None, _) => Some(format!("{} holds no n-gram table", path.display())),
-                            (Some(i), Some(w)) if i.dims[..] != w[..] => Some(format!(
-                                "{}'s table is {:?}, the model's {w:?}",
-                                path.display(),
-                                i.dims
-                            )),
-                            (Some(i), Some(_)) => {
-                                info!(
-                                    "engram table     {} ({}, in place of the model's)",
-                                    path.display(),
-                                    i.ggml_type.name()
-                                );
-                                None
-                            }
-                        }
-                    }
-                }
-            };
-            if let Some(why) = refusal {
-                error!("model            FAIL — --engram-table: {why}");
-                return std::process::ExitCode::FAILURE;
-            }
-        }
-    } else if args.engram_table.is_some() {
-        error!(
-            "model            FAIL — --engram-table replaces the n-gram table of a qwen4exp model; \
-             {} has none",
-            model.architecture
-        );
-        return std::process::ExitCode::FAILURE;
-    } else if args.engram != EngramHome::Host {
-        error!(
-            "model            FAIL — --engram places the n-gram table of a qwen4exp model; \
-             {} has none",
-            model.architecture
-        );
-        return std::process::ExitCode::FAILURE;
-    }
-    if args.host_expert_layers > 0 {
-        let why = if !model.has::<llmcuda_model::Qwen4Config>() {
-            Some(format!(
-                "a qwen4exp model's routed experts; {} is not one",
-                model.architecture
-            ))
-        } else if cfg!(feature = "qwen") {
-            Some("the HIP build's; this one holds every routed expert on the device".to_owned())
-        } else if args.host_expert_layers > model.num_layers {
-            Some(format!("the model has {} layers", model.num_layers))
-        } else {
-            None
-        };
-        if let Some(why) = why {
-            error!(
-                "model            FAIL — --host-expert-layers {} places {why}",
-                args.host_expert_layers
-            );
-            return std::process::ExitCode::FAILURE;
-        }
-        let cache = args.host_expert_cache;
-        let experts = model.moe().map_or(0, |moe| moe.num_experts);
-        if cache != 0 && (!cache.is_multiple_of(32) || cache > experts.min(256)) {
-            error!(
-                "model            FAIL — --host-expert-cache {cache}: 0, or a multiple of 32 \
-                 up to {}",
-                experts.min(256) / 32 * 32
-            );
-            return std::process::ExitCode::FAILURE;
-        }
-    }
-    if is_k2 && args.no_jinja {
-        error!("K2-Horizon requires its IFM chat template; --no-jinja is unsupported");
-        return std::process::ExitCode::FAILURE;
-    }
-    gate_mtp(&mut args, mtp_available);
+    let decisions = features.decisions;
+    gate_mtp(&mut args, has_mtp);
     let (draft_tokens, speculation) = match resolve_speculation(&args) {
         Ok(resolved) => resolved,
         Err(failure) => {
@@ -896,20 +583,18 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     };
-    if is_inkling && matches!(speculation, Speculation::Mtp) {
-        error!(
-            "speculation      FAIL — inkling2_loop has no MTP head; its trained drafter is \
-             DSpark (--spec-type spec-dflash --spec-dflash <dspark.gguf>), and the n-gram \
-             types work (--spec-type ngram, ngram-simple, ngram-mod, ngram-map-k, ngram-map-k4v)"
-        );
+    // The serving choices the model keeps among its settings, the KV formats
+    // first: page bytes, the VRAM budget, snapshot sizes and every worker's
+    // cache all follow `model.kv_cache`.
+    let options = serving_options(&args, speculation);
+    model.kv_cache = options.kv_cache;
+    let mut notes = Vec::new();
+    if let Err(why) = spec.configure(&mut model, &options, &mut notes) {
+        error!("model            FAIL — {}: {why}", model.architecture);
         return std::process::ExitCode::FAILURE;
     }
-    if args.ctx_size_draft > 0 && !(is_inkling && matches!(speculation, Speculation::DFlash)) {
-        error!(
-            "speculation      FAIL — --ctx-size-draft bounds the DSpark drafter of an \
-             inkling2_loop model (--spec-type spec-dflash); nothing here reads it"
-        );
-        return std::process::ExitCode::FAILURE;
+    for note in &notes {
+        info!("{note}");
     }
 
     // `--alias`, else what the file calls itself, else the architecture's
@@ -945,7 +630,7 @@ fn main() -> std::process::ExitCode {
         .as_ref()
         .map(|path| {
             let file = llmcuda_gguf::GgufFile::open(path).map_err(|e| e.to_string())?;
-            if is_inkling {
+            if model.has::<llmcuda_model::InklingConfig>() {
                 llmcuda_model::InklingVisionConfig::from_gguf(&file, &model)
                     .map(http::VisionTower::Inkling)
                     .map_err(|e| e.to_string())
@@ -969,74 +654,7 @@ fn main() -> std::process::ExitCode {
     };
 
     // 2. Cache geometry. Construction enforces that the retention interval is
-    //    block-aligned; the two page sizes are never unified. The KV formats
-    //    are set first: page bytes, the VRAM budget, snapshot sizes and every
-    //    worker's cache all follow `model.kv_cache`.
-    model.kv_cache = KvCacheTypes {
-        k: args.cache_type_k,
-        v: args.cache_type_v,
-    };
-    // An inkling2_loop sequence's ring caches are sized by the widest pass,
-    // and the pager counts them at that size.
-    if let Some(k) = model.get_mut::<llmcuda_model::InklingConfig>() {
-        k.serving_pass_rows = u32::try_from(args.prefill_chunk)
-            .unwrap_or(u32::MAX)
-            .clamp(1, k.serving_pass_rows);
-        k.host_embeddings = args.host_embeddings;
-        k.draft_context = args.ctx_size_draft;
-        k.vision_on_demand = args.mmproj_on_demand;
-        k.sliding_q8 = args.cache_type_swa == KvCacheType::Q8_0;
-    } else if args.cache_type_swa != KvCacheType::F16 {
-        error!(
-            "cache            FAIL — --cache-type-swa {}: ring caches are inkling2_loop's; {} has \
-             no sliding-window layers",
-            args.cache_type_swa, model.architecture
-        );
-        return std::process::ExitCode::FAILURE;
-    } else if args.mmproj_on_demand && !is_qwen4 && !(is_muse && cfg!(feature = "qwen")) {
-        error!(
-            "model            FAIL — --mmproj-on-demand is implemented for inkling2_loop, \
-             qwen4exp and (in the CUDA build) muse-glimmer only; {} keeps its vision tower on \
-             the device here",
-            model.architecture
-        );
-        return std::process::ExitCode::FAILURE;
-    } else if args.host_embeddings {
-        error!(
-            "model            FAIL — --host-embeddings is implemented for inkling2_loop only; \
-             {} keeps its embedding table on the device",
-            model.architecture
-        );
-        return std::process::ExitCode::FAILURE;
-    }
-    // qwen4exp's and muse-glimmer's q8_0 caches are the HIP forwards'; the
-    // CUDA ones read f16.
-    let hip_q8 = (model.has::<llmcuda_model::Qwen4Config>() || is_muse) && !cfg!(feature = "qwen");
-    if model.kv_cache.is_quantized()
-        && !is_k2
-        && !model.has::<llmcuda_model::InklingConfig>()
-        && !hip_q8
-    {
-        error!(
-            "cache            FAIL — --cache-type-k {} --cache-type-v {}: a q8_0 KV cache is \
-             implemented for k2-horizon, inkling2_loop and (in the HIP build) qwen4exp and \
-             muse-glimmer only; {} reads its cache as f16 here",
-            args.cache_type_k, args.cache_type_v, model.architecture
-        );
-        return std::process::ExitCode::FAILURE;
-    }
-    if (model.has::<llmcuda_model::InklingConfig>()
-        || model.has::<llmcuda_model::Qwen4Config>()
-        || is_muse)
-        && args.cache_type_k != args.cache_type_v
-    {
-        error!(
-            "cache            FAIL — --cache-type-k {} --cache-type-v {}: {} takes the two \
-             together, both f16 or both q8_0",
-            args.cache_type_k, args.cache_type_v, model.architecture
-        );
-        return std::process::ExitCode::FAILURE;
-    }
+    //    block-aligned; the two page sizes are never unified.
     let cache = match CacheConfig::with_defaults(model.clone()) {
         Ok(c) => c,
         Err(e) => {
@@ -1232,316 +850,24 @@ fn main() -> std::process::ExitCode {
     );
 
     // 5. VRAM budget, against this card's measured memory.
-    let mut vram = budget::vram_budget(
-        &model,
-        u64::from(args.total_context),
-        args.slots_per_worker,
-        weights_bytes,
-    );
-    if let Some(k) = model.get::<llmcuda_model::InklingConfig>().copied() {
-        match inkling_budget(&args, &model, k, matches!(speculation, Speculation::DFlash)) {
-            Ok(budget) => budget.apply(&mut vram),
-            Err(e) => {
-                error!("vram             FAIL — {e}");
-                return std::process::ExitCode::FAILURE;
-            }
-        }
-    }
-    // muse-glimmer on the HIP engine: its pass's scratch as the forward
-    // allocates it, for the pieces it is built for, in place of the generic
-    // allowance (which is the Qwen-family engine's, and unmeasured).
-    #[cfg(not(feature = "qwen"))]
-    if is_muse {
-        let width = args
-            .prefill_chunk
-            .min(llmcuda_model::MuseConfig::SERVING_PASS_ROWS as usize);
-        // Batched drafting verifies every sequence's block in one pass of
-        // sixteen rows.
-        let rows = if args.spec_dflash_batched && matches!(args.spec_type, SpecType::SpecDflash) {
-            llmcuda_engine::muse::MAX_VERIFY_ROWS
-        } else {
-            llmcuda_engine::muse::MAX_BATCHED_DECODES
-        };
-        let scratch = llmcuda_engine::muse::MusePass::scratch_bytes(&model, width, rows);
-        vram.compute_buffer_bytes = scratch;
-        info!(
-            "\npass             {:.2} GiB of scratch, prefill pieces of {width} rows",
-            size::gib(scratch)
-        );
-        // Its vision tower: the projector's matrices as the file holds them
-        // (the position table stays on the host), and the scratch of an
-        // image of `--image-max-tokens` rows.
-        if let Some(path) = &args.mmproj {
-            let tower = match llmcuda_gguf::GgufFile::open(path)
-                .map_err(|e| e.to_string())
-                .and_then(|file| {
-                    llmcuda_kernels::muse_vision::raster::MuseVisionConfig::from_gguf(&file)
-                }) {
-                Ok(tower) => tower,
-                Err(e) => {
-                    error!("vision           FAIL — {e}");
-                    return std::process::ExitCode::FAILURE;
-                }
-            };
-            let weights = std::fs::metadata(path).map_or(0, |m| m.len());
-            let patches = args.image_max_tokens as usize * 4;
-            let scratch = llmcuda_engine::muse::vision::scratch_bytes(&tower, patches);
-            vram.weights_bytes += weights;
-            vram.compute_buffer_bytes += scratch;
-            info!(
-                "vision           {:.2} GiB tower, {:.2} GiB of scratch for images of up to {} \
-                 rows ({patches} patches)",
-                size::gib(weights),
-                size::gib(scratch),
-                args.image_max_tokens
-            );
-        }
-    }
-    // The HIP build (without `qwen`) holds a `device` table in host memory:
-    // its card has no room for it.
-    let engram_store = model
-        .get::<llmcuda_model::Qwen4Config>()
-        .copied()
-        .map(|q4| q4.engram_store);
-    let off_device = match engram_store {
-        Some(llmcuda_model::EngramStore::Device) => cfg!(not(feature = "qwen")),
-        Some(_) => true,
-        None => false,
+    let mut plan = VramPlan {
+        budget: budget::vram_budget(
+            &model,
+            u64::from(args.total_context),
+            args.slots_per_worker,
+            weight_bytes,
+        ),
+        notes: Vec::new(),
+        vision_noted: false,
     };
-    if off_device {
-        let table = llmcuda_gguf::GgufFile::open(args.engram_table.as_ref().unwrap_or(&args.model))
-            .ok()
-            .and_then(|f| {
-                f.tensor_bytes("per_layer_token_embd.weight")
-                    .or_else(|| match f.tensors() {
-                        [only] => f.tensor_bytes(&only.name),
-                        _ => None,
-                    })
-                    .map(<[u8]>::len)
-            })
-            .unwrap_or(0) as u64;
-        vram.weights_bytes = vram.weights_bytes.saturating_sub(table);
-        info!(
-            "\nengram           {:.2} GiB n-gram table {}",
-            size::gib(table),
-            if engram_store == Some(llmcuda_model::EngramStore::MappedPreload) {
-                "read through the file mapping, read into the page cache at load"
-            } else if engram_store == Some(llmcuda_model::EngramStore::Mapped) {
-                "read through the file mapping"
-            } else {
-                "held in host memory"
-            }
-        );
-    } else if model.has::<llmcuda_model::Qwen4Config>() {
-        info!("\nengram           n-gram table held on the device");
+    if let Err(e) = spec.plan_vram(&model, &options, &mut plan) {
+        error!("vram             FAIL — {e}");
+        return std::process::ExitCode::FAILURE;
     }
-    if args.host_expert_layers > 0 {
-        // The routed expert stacks of the first N layers, in host memory.
-        let host: u64 = llmcuda_gguf::GgufFile::open(&args.model)
-            .map(|f| {
-                (0..args.host_expert_layers)
-                    .flat_map(|l| {
-                        ["gate", "up", "down"].map(|m| format!("blk.{l}.ffn_{m}_exps.weight"))
-                    })
-                    .filter_map(|name| f.tensor_bytes(&name).map(<[u8]>::len))
-                    .sum::<usize>() as u64
-            })
-            .unwrap_or(0);
-        // Of which each layer keeps some on the device: a slot an expert.
-        let experts = u64::from(model.moe().map_or(1, |moe| moe.num_experts).max(1));
-        let cached = host * u64::from(args.host_expert_cache) / experts;
-        vram.weights_bytes = vram.weights_bytes.saturating_sub(host) + cached;
-        info!(
-            "experts          {:.2} GiB of routed experts, layers 0..{}, in host memory",
-            size::gib(host),
-            args.host_expert_layers
-        );
-        if cached > 0 {
-            info!(
-                "                 {:.2} GiB of them cached on the device, {} experts a layer",
-                size::gib(cached),
-                args.host_expert_cache
-            );
-        }
+    for note in &plan.notes {
+        info!("{note}");
     }
-    if let Some(q4) = model.get::<llmcuda_model::Qwen4Config>().copied() {
-        // The sparse-attention indexer: a key a block and attention layer
-        // for every position served, and a score a block for each of the
-        // 64 queries chosen for at once, at the deepest slot.
-        let blocks = u64::from(args.total_context / q4.sparse_block.max(1));
-        let per_slot = blocks / u64::from(args.slots_per_worker.max(1));
-        let keys =
-            blocks * u64::from(model.num_attention_layers()) * u64::from(q4.indexer_head_dim) * 4;
-        let scores = per_slot * 64 * 4;
-        vram.compute_buffer_bytes += keys + scores;
-        info!(
-            "indexer          {:.2} GiB of block keys and score scratch",
-            size::gib(keys + scores)
-        );
-        // The MTP block, loaded to draft with: its weights, one more
-        // attention layer's caches, a pass's rows of its input, and a copy
-        // of what a sequence carries, held across a window.
-        if matches!(speculation, Speculation::Mtp) {
-            let prefix = format!("blk.{}.", model.num_layers);
-            let block: u64 = llmcuda_gguf::GgufFile::open(&args.model)
-                .map(|f| {
-                    f.tensors()
-                        .iter()
-                        .filter(|t| t.name.starts_with(&prefix))
-                        .map(|t| t.n_bytes)
-                        .sum()
-                })
-                .unwrap_or(0);
-            let layers = u64::from(model.num_attention_layers()).max(1);
-            let cache = vram.kv_pool_bytes / layers + keys / layers;
-            // The widest pass, each forward's `SERVING_PASS_ROWS`: the
-            // CUDA one's 2,048, the HIP one's 512.
-            let widest = if cfg!(feature = "qwen") { 2048 } else { 512 };
-            let rows = args.prefill_chunk.min(widest) as u64;
-            let scratch = rows * 3 * u64::from(model.hidden_size) * u64::from(q4.streams) * 4;
-            let held = vram.gdn_state_bytes;
-            vram.weights_bytes += block;
-            vram.kv_pool_bytes += cache;
-            vram.compute_buffer_bytes += scratch + held;
-            info!(
-                "mtp              {:.2} GiB block, {:.2} GiB of caches, {:.2} GiB of scratch and \
-                 held state",
-                size::gib(block),
-                size::gib(cache),
-                size::gib(scratch + held)
-            );
-        }
-        // A DFlash2 drafter in its place: its weights but the selector's two
-        // tables, which are read from the file's mapping, and a window of
-        // keys and values a layer for each sequence.
-        if let (Speculation::DFlash, Some(path)) = (speculation, &args.spec_dflash) {
-            let shape = llmcuda_gguf::GgufFile::open(path)
-                .map_err(|e| e.to_string())
-                .and_then(|f| {
-                    let shape = llmcuda_model::Dflash2Config::from_gguf(&f, &model)
-                        .map_err(|e| e.to_string())?;
-                    let weights: u64 = f
-                        .tensors()
-                        .iter()
-                        .filter(|t| !t.name.starts_with("selector_predecessor"))
-                        .filter(|t| !t.name.starts_with("selector_successor"))
-                        .map(|t| t.n_bytes)
-                        .sum();
-                    Ok((shape, weights))
-                });
-            let (shape, weights) = match shape {
-                Ok(found) => found,
-                Err(why) => {
-                    error!("speculation      FAIL — {}: {why}", path.display());
-                    return std::process::ExitCode::FAILURE;
-                }
-            };
-            let rows = args.prefill_chunk.min(512) as usize;
-            let context = u64::from(args.slots_per_worker.max(1)) * shape.context_bytes(rows);
-            let features = 4 * rows as u64 * u64::from(model.hidden_size) * 4;
-            let held = vram.gdn_state_bytes;
-            vram.weights_bytes += weights;
-            vram.compute_buffer_bytes += context + features + held;
-            info!(
-                "dflash2          {:.2} GiB drafter, {:.2} GiB of context windows, feature rows \
-                 and held state",
-                size::gib(weights),
-                size::gib(context + features + held)
-            );
-        }
-        // Its vision tower shares the one card: the projector's weights as
-        // the file holds them. Its activations, which `--image-max-tokens`
-        // sizes, are not counted.
-        if let Some(path) = &args.mmproj {
-            let tower = std::fs::metadata(path).map_or(0, |m| m.len());
-            if args.mmproj_on_demand {
-                info!(
-                    "vision           {:.2} GiB tower on the device only while a request's \
-                     images are encoded: not counted, and needed as headroom then",
-                    size::gib(tower)
-                );
-            } else {
-                vram.weights_bytes += tower;
-                info!(
-                    "vision           {:.2} GiB tower on the device (its activations not counted)",
-                    size::gib(tower)
-                );
-            }
-        }
-    }
-    // muse-glimmer's DFlash2 drafter: its weights but the selector's two
-    // tables, which are read from the file's mapping, a window of keys and
-    // values a layer for each sequence, and a prefill piece's tapped rows.
-    if let (true, Speculation::DFlash, Some(path)) = (is_muse, speculation, &args.spec_dflash) {
-        let shape = llmcuda_gguf::GgufFile::open(path)
-            .map_err(|e| e.to_string())
-            .and_then(|f| {
-                let shape = llmcuda_model::Dflash2Config::from_gguf(&f, &model)
-                    .map_err(|e| e.to_string())?;
-                let weights: u64 = f
-                    .tensors()
-                    .iter()
-                    .filter(|t| !t.name.starts_with("selector_predecessor"))
-                    .filter(|t| !t.name.starts_with("selector_successor"))
-                    .map(|t| t.n_bytes)
-                    .sum();
-                Ok((shape, weights))
-            });
-        let (shape, weights) = match shape {
-            Ok(found) => found,
-            Err(why) => {
-                error!("speculation      FAIL — {}: {why}", path.display());
-                return std::process::ExitCode::FAILURE;
-            }
-        };
-        let rows = args
-            .prefill_chunk
-            .min(llmcuda_model::MuseConfig::SERVING_PASS_ROWS as usize);
-        let context = u64::from(args.slots_per_worker.max(1)) * shape.context_bytes(rows);
-        // A row: the CUDA drafter's binary16 copy, features and normed
-        // copy; the HIP drafter's features, normed rows and binary16 copy.
-        // Then the keys three ways and the values, fp32.
-        let per_row = if cfg!(feature = "qwen") { 8 } else { 10 };
-        let tapped =
-            rows as u64 * (per_row * u64::from(shape.hidden_size) + 16 * u64::from(shape.kv_dim()));
-        // Batched, the CUDA trunk's pass holds sixteen rows, not eight: eight
-        // more rows of logits and of decode attention's split workspace, at
-        // its most (1,024 splits, four to a part, of sixteen heads' outputs
-        // and two scalars each, both key-value heads). The HIP pass's is in
-        // its scratch, counted at sixteen rows.
-        let batched = if args.spec_dflash_batched && cfg!(feature = "qwen") {
-            let workspace = 2 * 256 * 16 * (128 + 2) * 4;
-            8 * (u64::from(model.vocab_size) * 4 + workspace)
-        } else {
-            0
-        };
-        vram.weights_bytes += weights;
-        vram.compute_buffer_bytes += context + tapped + batched;
-        info!(
-            "dflash2          {:.2} GiB drafter, {:.2} GiB of context windows and tapped rows",
-            size::gib(weights),
-            size::gib(context + tapped)
-        );
-    }
-    // Its perception encoder shares the card as well (the HIP build counted
-    // its own above): the projector's weights, which it holds in binary16 at the size the file's BF16 has.
-    // Its activations, which `--image-max-tokens` sizes, are not counted.
-    if let (true, Some(path)) = (is_muse && cfg!(feature = "qwen"), &args.mmproj) {
-        let tower = std::fs::metadata(path).map_or(0, |m| m.len());
-        if args.mmproj_on_demand {
-            info!(
-                "vision           {:.2} GiB encoder on the device only while a request's \
-                 images are encoded: not counted, and needed as headroom then",
-                size::gib(tower)
-            );
-        } else {
-            vram.weights_bytes += tower;
-            info!(
-                "vision           {:.2} GiB encoder on the device (its activations not counted)",
-                size::gib(tower)
-            );
-        }
-    }
+    let vram = plan.budget;
     let usable = devices[0].total_memory;
     let headroom = vram.headroom_bytes(usable);
     info!(
@@ -1550,7 +876,7 @@ fn main() -> std::process::ExitCode {
         size::gib(usable),
         headroom as f64 / (1024.0 * 1024.0 * 1024.0)
     );
-    if is_qwen4 || is_muse {
+    if plan.vision_noted {
         // Counted, or said not to be, above.
     } else if args.mmproj.is_some() {
         info!("                 (excludes the mmproj vision tower, loaded per worker)");
@@ -1622,13 +948,11 @@ fn main() -> std::process::ExitCode {
         // A decision model scores a prompt and is done, and its requests never
         // resume from a prefix (a restored prefix has no final hidden states
         // for the head to read), so an arena would pin host RAM nothing reads.
-        _ if decisions => SnapshotArenaSize::NONE,
-        // qwen4exp publishes no snapshots: it keeps its sequences on the
-        // device and checkpoints of their recurrent state here, which is
-        // all the arena's states are to it (`qwen4::serve`). muse-glimmer
-        // likewise, its sliding layers' last windows in place of recurrent
-        // state (`muse::serve`).
-        _ if is_qwen4 || is_muse => SnapshotArenaSize {
+        _ if features.reuse == PrefixReuse::None => SnapshotArenaSize::NONE,
+        // Such a model publishes no snapshots: it keeps its sequences on the
+        // device and checkpoints of what their caches do not hold here,
+        // which is all the arena's states are to it.
+        _ if features.reuse == PrefixReuse::Checkpoints => SnapshotArenaSize {
             intervals: 0,
             states: checkpoints_for(
                 args.cache_ram,
@@ -1653,7 +977,7 @@ fn main() -> std::process::ExitCode {
             full_coverage,
         ),
     };
-    if is_qwen4 || is_muse {
+    if features.reuse == PrefixReuse::Checkpoints {
         report_checkpoints(
             arena.states,
             sequences,
@@ -1771,7 +1095,7 @@ fn main() -> std::process::ExitCode {
     // the process. On the default it is a preference: the hand-written ChatML
     // serves instead, and the reason is said out loud rather than left to be
     // inferred from the output.
-    let jinja_required = args.jinja || is_k2 || is_inkling || is_muse;
+    let jinja_required = args.jinja || features.needs_template;
     let chat_template = if args.no_jinja {
         None
     } else {

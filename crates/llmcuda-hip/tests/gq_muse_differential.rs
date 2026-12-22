@@ -15,7 +15,7 @@
 use llmcuda_backend::Backend;
 use llmcuda_hip::Hip;
 use llmcuda_hip::kernels::gq::{
-    GqMuse, MUSE_HEAD, MUSE_Q8_HEAD_BYTES, MuseAttn, MuseRows, Span, Spans,
+    GqMuse, MUSE_HEAD, MUSE_Q8_HEAD_BYTES, MuseAttn, MuseRows, Span, Spans, top_k_scratch,
 };
 use llmcuda_kernels::{muse, norm, quant};
 
@@ -680,7 +680,9 @@ fn cap_and_argmax_match_the_reference() {
     muse::cap_logits(&mut want, scale, cap);
     compare("cap", &got, &want, 0.999_999, 1e-5);
     let ids = Hip::alloc_zeros::<i32>(s, rows).unwrap();
-    d.k.argmax(s, Span::of(&dx, s), rows, n, Span::of(&ids, s))
+    let scratch = Hip::alloc_zeros::<f32>(s, top_k_scratch(rows, n, 20)).unwrap();
+    let scratch = Span::of(&scratch, s);
+    d.k.argmax(s, Span::of(&dx, s), rows, n, scratch, Span::of(&ids, s))
         .unwrap();
     let got = Hip::download(s, &ids).unwrap();
     for (r, &id) in got.iter().enumerate() {
@@ -696,5 +698,45 @@ fn cap_and_argmax_match_the_reference() {
             "argmax: row {r} chose {id}, the largest is at {}",
             best.0
         );
+    }
+
+    // The pick against the reference's, values and indices, over rows with
+    // many equal values, some across parts, and one no longer than a part.
+    for (rows, n, k) in [
+        (3usize, 202_048usize, 20usize),
+        (2, 6_000, 7),
+        (1, 1_500, 20),
+        (3, 202_048, 1),
+    ] {
+        let x: Vec<f32> = rng
+            .vec(rows * n)
+            .iter()
+            .map(|v| (v * 40.0).round())
+            .collect();
+        let dx = Hip::upload(s, &x).unwrap();
+        let ids = Hip::alloc_zeros::<i32>(s, rows * k).unwrap();
+        let values = Hip::alloc_zeros::<f32>(s, rows * k).unwrap();
+        d.k.top_k(
+            s,
+            Span::of(&dx, s),
+            rows,
+            n,
+            k,
+            scratch,
+            Span::of(&ids, s),
+            Some(Span::of(&values, s)),
+        )
+        .unwrap();
+        let (ids, values) = (
+            Hip::download(s, &ids).unwrap(),
+            Hip::download(s, &values).unwrap(),
+        );
+        for r in 0..rows {
+            let want = llmcuda_kernels::dflash2::top_k(&x[r * n..][..n], k);
+            let got: Vec<(u32, f32)> = (0..k)
+                .map(|j| (ids[r * k + j] as u32, values[r * k + j]))
+                .collect();
+            assert_eq!(got, want, "the {k} largest of row {r} of {n}");
+        }
     }
 }

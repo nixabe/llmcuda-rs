@@ -1599,6 +1599,8 @@ impl MusePass {
                 Span::of(&self.logits, stream),
                 rows,
                 model.vocab,
+                // Nothing of the attention's is wanted by now.
+                Span::of(&self.part, stream),
                 Span::of(&self.ids, stream),
             )
             .map_err(err)?;

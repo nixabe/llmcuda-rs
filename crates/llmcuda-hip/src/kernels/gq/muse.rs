@@ -51,6 +51,14 @@ const WIDE_ROWS: usize = 16;
 const WIDE_MIN_ROWS: usize = 25;
 /// Most spans a row: what the merge holds the weights of, `GM_MAX_SPANS`.
 const MAX_SPANS: usize = 1024;
+/// Values of a row a block of the pick reads, `GM_TOP_PART`.
+const TOP_PART: usize = 2048;
+
+/// Words (of four bytes) of the scratch [`GqMuse::top_k`] takes for `rows`
+/// rows of `n` values and `k` candidates; [`GqMuse::argmax`] for one.
+pub const fn top_k_scratch(rows: usize, n: usize, k: usize) -> usize {
+    2 * rows * n.div_ceil(TOP_PART) * k
+}
 /// Threads a row kernel's block.
 const ROW_THREADS: usize = 1024;
 
@@ -144,7 +152,7 @@ pub struct GqMuse {
     attn_wide_q8: CudaFunction,
     merge: CudaFunction,
     cap: CudaFunction,
-    argmax: CudaFunction,
+    top: [CudaFunction; 2],
 }
 
 /// The set's source.
@@ -195,7 +203,7 @@ impl GqMuse {
             attn_wide_q8: k("gm_attn_wide_q8")?,
             merge: k("gm_attn_merge")?,
             cap: k("gm_cap")?,
-            argmax: k("gm_argmax")?,
+            top: [k("gm_top_part")?, k("gm_top_merge")?],
         })
     }
 
@@ -544,26 +552,70 @@ impl GqMuse {
     }
 
     /// The largest value of each of `rows` rows of `n`, and its lowest
-    /// index among equals, into `out`.
+    /// index among equals, into `out`; `scratch` as [`top_k_scratch`].
     pub fn argmax(
         &self,
         stream: &Arc<CudaStream>,
         x: Span<'_>,
         rows: usize,
         n: usize,
+        scratch: Span<'_>,
         out: Span<'_>,
     ) -> Result<(), GqError> {
-        if rows == 0 || n == 0 {
+        self.top_k(stream, x, rows, n, 1, scratch, out, None)
+    }
+
+    /// The `k` largest of each of `rows` rows of `n` values, largest first
+    /// and the lowest index first among equals: `ids`, and with `values`
+    /// theirs, `[rows][k]`, as `llmcuda_kernels::dflash2::top_k`. `scratch`
+    /// holds [`top_k_scratch`] words.
+    #[allow(clippy::too_many_arguments)]
+    pub fn top_k(
+        &self,
+        stream: &Arc<CudaStream>,
+        x: Span<'_>,
+        rows: usize,
+        n: usize,
+        k: usize,
+        scratch: Span<'_>,
+        ids: Span<'_>,
+        values: Option<Span<'_>>,
+    ) -> Result<(), GqError> {
+        if rows == 0 || n == 0 || k == 0 {
             return Ok(());
         }
-        let x = x.floats("argmax: the rows", rows * n)?;
-        let out = out.ints("argmax: the indices", rows)?;
-        let n32 = n as i32;
-        let mut l = Cuda::launch(stream, &self.argmax);
-        l.arg(&x).arg(&n32).arg(&out);
-        // SAFETY: three arguments in the kernel's order; a block a row:
-        // the extents checked above.
-        unsafe { l.launch(grid(rows, 1, 1, ROW_THREADS, 0)) }?;
+        if k > n || k > TOP_PART || n > i32::MAX as usize {
+            return Err(GqError::Shape(format!("the {k} largest of rows of {n}")));
+        }
+        let x = x.floats("top_k: the rows", rows * n)?;
+        let half = top_k_scratch(rows, n, k) / 2;
+        let cv = scratch.floats("top_k: the parts' values", half)?;
+        let ci = scratch
+            .skip::<f32>(half)
+            .ints("top_k: the parts' indices", half)?;
+        let ids = ids.ints("top_k: the indices", rows * k)?;
+        let values = match values {
+            Some(v) => v.floats("top_k: the values", rows * k)?,
+            None => DeviceAddress::from_raw(0),
+        };
+        let parts = n.div_ceil(TOP_PART);
+        let (n32, k32, parts32) = (n as i32, k as i32, parts as i32);
+        let mut l = Cuda::launch(stream, &self.top[0]);
+        l.arg(&x).arg(&n32).arg(&k32).arg(&cv).arg(&ci);
+        // SAFETY: five arguments in the kernel's order; a block a part of a
+        // row, writing its `k` candidates: the extents checked above.
+        unsafe { l.launch(grid(parts, rows, 1, 256, 0)) }?;
+        let mut l = Cuda::launch(stream, &self.top[1]);
+        l.arg(&cv)
+            .arg(&ci)
+            .arg(&parts32)
+            .arg(&k32)
+            .arg(&ids)
+            .arg(&values);
+        // SAFETY: six arguments in the kernel's order; a block a row,
+        // reading its candidates and writing its `k`: the extents checked
+        // above.
+        unsafe { l.launch(grid(rows, 1, 1, 256, 0)) }?;
         Ok(())
     }
 }

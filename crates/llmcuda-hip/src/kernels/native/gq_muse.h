@@ -758,34 +758,81 @@ extern "C" __global__ void gm_cap(float* __restrict__ x, long long n, float scal
   x[i] = v;
 }
 
-// The largest value of each row and its lowest index: a block a row.
-extern "C" __global__ GM_ROW_KERNEL void gm_argmax(const float* __restrict__ x, int n,
-                                                   int* __restrict__ out) {
-  __shared__ float bv[GM_THREADS];
-  __shared__ int bi[GM_THREADS];
-  const float* row = x + (long long)blockIdx.x * n;
-  float v = GM_NEG_INF;
-  int id = 0x7fffffff;
-  for (int i = threadIdx.x; i < n; i += GM_THREADS) {
-    const float y = row[i];
-    if (y > v) {
-      v = y;
-      id = i;
-    }
+// The `k` largest of each row's `n` values, largest first and the lowest
+// index first among equals, in two launches, as `muse_top_k_part` and
+// `muse_top_k_merge` of llmcuda-cuda's `muse/ops.cuh`: each part of a row
+// leaves its own `k` largest, and a block a row picks among those. An
+// element among its row's largest is among its part's, so the two give what
+// one pick over the row gives. One block for the whole of a row of 202,048
+// is one workgroup processor's work of the card's 28.
+//
+// Pick `j` is the best of what orders after pick `j - 1`. Neither
+// comparison admits a NaN, so none is picked; a pick with nothing left is
+// -inf at index 0x7fffffff.
+#define GM_TOP_THREADS 256
+#define GM_TOP_WAVES (GM_TOP_THREADS / 32)
+#define GM_TOP_PART 2048
+#define GM_TOP_KERNEL __attribute__((amdgpu_flat_work_group_size(1, GM_TOP_THREADS)))
+
+__device__ __forceinline__ void gm_better(float& v, int& id, float x, int i) {
+  if (x > v || (x == v && i < id)) {
+    v = x;
+    id = i;
   }
-  bv[threadIdx.x] = v;
-  bi[threadIdx.x] = id;
-  __syncthreads();
-  for (int half = GM_THREADS / 2; half > 0; half >>= 1) {
-    if (threadIdx.x < half) {
-      const float o = bv[threadIdx.x + half];
-      const int oi = bi[threadIdx.x + half];
-      if (o > bv[threadIdx.x] || (o == bv[threadIdx.x] && oi < bi[threadIdx.x])) {
-        bv[threadIdx.x] = o;
-        bi[threadIdx.x] = oi;
-      }
+}
+
+// The `k` largest of `m` candidates: values `v`, and indices `ids`, or with
+// `ids` null `base` plus the position. Into `ov` (unless null) and `oi`.
+__device__ __forceinline__ void gm_top_pick(const float* __restrict__ v,
+                                            const int* __restrict__ ids, int base, int m, int k,
+                                            float* __restrict__ ov, int* __restrict__ oi) {
+  __shared__ float wv[GM_TOP_WAVES];
+  __shared__ int wi[GM_TOP_WAVES];
+  const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+  float pv = -GM_NEG_INF;
+  int pid = -1;
+  for (int j = 0; j < k; ++j) {
+    float bv = GM_NEG_INF;
+    int bi = 0x7fffffff;
+    for (int c = threadIdx.x; c < m; c += GM_TOP_THREADS) {
+      const float x = v[c];
+      const int i = ids ? ids[c] : base + c;
+      if (x < pv || (x == pv && i > pid)) gm_better(bv, bi, x, i);
+    }
+    for (int o = 16; o > 0; o >>= 1)
+      gm_better(bv, bi, __shfl_xor_sync(0xffffffffu, bv, o), __shfl_xor_sync(0xffffffffu, bi, o));
+    if (lane == 0) {
+      wv[wave] = bv;
+      wi[wave] = bi;
     }
     __syncthreads();
+    // Every thread joins the waves' for itself.
+    for (int w = 0; w < GM_TOP_WAVES; ++w) gm_better(bv, bi, wv[w], wi[w]);
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      if (ov) ov[j] = bv;
+      oi[j] = bi;
+    }
+    pv = bv;
+    pid = bi;
   }
-  if (threadIdx.x == 0) out[blockIdx.x] = bi[0];
+}
+
+// Each part's: grid (parts, rows); into `cv`, `ci` `[rows][parts][k]`.
+extern "C" __global__ GM_TOP_KERNEL void gm_top_part(const float* __restrict__ x, int n, int k,
+                                                     float* __restrict__ cv,
+                                                     int* __restrict__ ci) {
+  const int base = blockIdx.x * GM_TOP_PART;
+  const long long out = ((long long)blockIdx.y * gridDim.x + blockIdx.x) * k;
+  gm_top_pick(x + (long long)blockIdx.y * n + base, nullptr, base, min(GM_TOP_PART, n - base), k,
+              cv + out, ci + out);
+}
+
+// The parts' joined: grid (rows). `values` may be null.
+extern "C" __global__ GM_TOP_KERNEL void gm_top_merge(const float* __restrict__ cv,
+                                                      const int* __restrict__ ci, int parts,
+                                                      int k, int* __restrict__ ids,
+                                                      float* __restrict__ values) {
+  const long long in = (long long)blockIdx.x * parts * k, out = (long long)blockIdx.x * k;
+  gm_top_pick(cv + in, ci + in, 0, parts * k, k, values ? values + out : nullptr, ids + out);
 }

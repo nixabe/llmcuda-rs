@@ -47,13 +47,14 @@ use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::attention::{AttentionKernels, AttnDecodeScratch};
 use llmcuda_cuda::kernels::dflash2::Dflash2Kernels;
-use llmcuda_cuda::kernels::gq::{Format, GqKernels, Q8_1_BLOCK, Q8_1_BYTES, Span};
+use llmcuda_cuda::kernels::gq::{Format, GqKernels, Q8_1_BLOCK, Q8_1_BYTES, Span, top_k_scratch};
 use llmcuda_cuda::kernels::layer_ops::LayerOpsKernels;
 use llmcuda_gguf::{GgmlType, GgufFile};
 use llmcuda_kernels::quant;
 use llmcuda_model::Dflash2Config;
+use smallvec::SmallVec;
 
-use super::{Input, Mat, MuseModel, Res, err, product, product_to};
+use super::{Copied, Input, Mat, MuseModel, Res, err, product, product_to, stacked};
 use crate::viewslice::subslice;
 
 struct Layer {
@@ -71,8 +72,9 @@ struct Layer {
     wk: Mat,
     wv: Mat,
     wo: Mat,
-    gate: Mat,
-    up: Mat,
+    /// The gate and the up projection, one matrix where they are of one
+    /// format. With each, where its rows sit in a row of `gate_up`.
+    gate_up: SmallVec<[(Mat, usize); 4]>,
     down: Mat,
 }
 
@@ -221,8 +223,6 @@ pub struct MuseDflash2 {
     output_norm: CudaSlice<f32>,
     /// `[rank][hidden]`.
     selector_hidden: Mat,
-    /// The mask token's embedding.
-    mask_embd: CudaSlice<f32>,
     bytes: usize,
     /// Rows one tap or injection takes at most.
     max_rows: usize,
@@ -253,12 +253,12 @@ pub struct MuseDflash2 {
     v: CudaSlice<f32>,
     attn_out: CudaSlice<f32>,
     proj: CudaSlice<f32>,
-    gate: CudaSlice<f32>,
-    up: CudaSlice<f32>,
+    gate_up: CudaSlice<f32>,
     logits: CudaSlice<f32>,
     selector_gate: CudaSlice<f32>,
     top_ids: CudaSlice<i32>,
     top_values: CudaSlice<f32>,
+    top_scratch: CudaSlice<f32>,
     /// Device scalars: each block's position and write row, then each
     /// row's deepest key from where its window starts.
     positions: CudaSlice<i32>,
@@ -427,13 +427,22 @@ impl MuseDflash2 {
                 m("attn_v", kv, n)?,
                 m("attn_output", n, qd)?,
             );
-            let (gate, up, down) = (
-                m("ffn_gate", ffn, n)?,
-                m("ffn_up", ffn, n)?,
-                m("ffn_down", n, ffn)?,
-            );
+            let down = m("ffn_down", n, ffn)?;
             let (attn_conv_proj, ffn_conv_proj) =
                 (m("attn_conv_proj", conv, n)?, m("ffn_conv_proj", conv, n)?);
+            let gate_up = stacked(
+                stream,
+                file,
+                &[(name("ffn_gate"), ffn), (name("ffn_up"), ffn)],
+                n,
+            )?;
+            for (w, _) in &gate_up {
+                bytes += w.len();
+                let format = Format(w.ty as u32);
+                if !w.is_float() && !formats.contains(&format) {
+                    formats.push(format);
+                }
+            }
             let mut f =
                 |name: &str, elements: usize| floats(stream, file, name, elements, &mut bytes);
             layers.push(Layer {
@@ -449,8 +458,7 @@ impl MuseDflash2 {
                 wk,
                 wv,
                 wo,
-                gate,
-                up,
+                gate_up,
                 down,
             });
         }
@@ -527,10 +535,7 @@ impl MuseDflash2 {
             }
         }
 
-        // The mask token's embedding, from the trunk's table.
-        let mut host_embd = Vec::with_capacity(n);
-        model.embed_rows(&[config.mask_token], &mut host_embd)?;
-        let mask_embd = Cuda::upload(stream, &host_embd).map_err(err)?;
+        let host_embd = Vec::with_capacity(block * n);
 
         let f = |len: usize| Cuda::alloc_zeros::<f32>(stream, len.max(1)).map_err(err);
         // The widest thing a product reads, in q8_1 or in binary16.
@@ -549,7 +554,6 @@ impl MuseDflash2 {
             enc_norm: floats(stream, file, "enc.output_norm.weight", n, &mut bytes)?,
             output_norm: floats(stream, file, "output_norm.weight", n, &mut bytes)?,
             selector_hidden,
-            mask_embd,
             bytes,
             max_rows,
             copy: Cuda::alloc_zeros::<u8>(stream, copy).map_err(err)?,
@@ -574,12 +578,12 @@ impl MuseDflash2 {
             v: f(block * kv)?,
             attn_out: f(block * qd)?,
             proj: f(block * n)?,
-            gate: f(block * ffn)?,
-            up: f(block * ffn)?,
+            gate_up: f(block * 2 * ffn)?,
             logits: f((block - 1) * vocab)?,
             selector_gate: f((block - 1) * rank)?,
             top_ids: Cuda::alloc_zeros::<i32>(stream, (block - 1) * top_k).map_err(err)?,
             top_values: f((block - 1) * top_k)?,
+            top_scratch: f(top_k_scratch(block - 1, vocab, top_k))?,
             positions: Cuda::alloc_zeros::<i32>(stream, positions).map_err(err)?,
             host_positions: vec![0; positions],
             host_ids: vec![0; (block - 1) * top_k],
@@ -962,23 +966,15 @@ impl MuseDflash2 {
         )
         .map_err(err)?;
 
-        // Each block's committed token's embedding, then the mask's a slot.
+        // Each block's committed token's embedding, then the mask's a slot,
+        // in one copy: the live blocks' rows follow one another.
+        let mut tokens: SmallVec<[u32; MAX_RUNS]> = SmallVec::new();
         for (a, &b) in live.iter().enumerate() {
-            model.embed_rows(&[blocks[b].id_last as u32], &mut self.host_embd)?;
-            Cuda::copy_from_host(stream, &self.host_embd, &mut self.x, first[a] * n)
-                .map_err(err)?;
-            for slot in 1..rows_of(a, blocks) {
-                Cuda::copy(
-                    stream,
-                    &self.mask_embd,
-                    0,
-                    &mut self.x,
-                    (first[a] + slot) * n,
-                    n,
-                )
-                .map_err(err)?;
-            }
+            tokens.push(blocks[b].id_last as u32);
+            tokens.resize(first[a] + rows_of(a, blocks), c.mask_token);
         }
+        model.embed_rows(&tokens, &mut self.host_embd)?;
+        Cuda::copy_from_host(stream, &self.host_embd, &mut self.x, 0).map_err(err)?;
 
         let gq = &self.gq;
         let copy = Span::of(&self.copy, stream);
@@ -1183,33 +1179,15 @@ impl MuseDflash2 {
                     .map_err(err)?;
             }
             let input = Input::new(Span::of(&self.conv_in, stream), n, copy);
-            product(
-                gq,
-                stream,
-                &layer.gate,
-                &input,
-                t,
-                Span::of(&self.gate, stream),
-                ffn,
-            )?;
-            product(
-                gq,
-                stream,
-                &layer.up,
-                &input,
-                t,
-                Span::of(&self.up, stream),
-                ffn,
-            )?;
-            gq.swiglu(
-                stream,
-                Span::of(&self.gate, stream),
-                Span::of(&self.up, stream),
-                Span::of(&self.gate, stream),
-                t * ffn,
-            )
-            .map_err(err)?;
-            let act = Input::new(Span::of(&self.gate, stream), ffn, copy);
+            // As the trunk's: the gated rows' q8_1, which `down` reads, is
+            // made with them.
+            let gate_up = Span::of(&self.gate_up, stream);
+            for (w, at) in &layer.gate_up {
+                product(gq, stream, w, &input, t, gate_up.skip::<f32>(*at), 2 * ffn)?;
+            }
+            gq.swiglu_rows(stream, gate_up, ffn, 2 * ffn, t, Some(copy))
+                .map_err(err)?;
+            let act = Input::made(gate_up, 2 * ffn, ffn, copy, Copied::Q8);
             product(
                 gq,
                 stream,
@@ -1291,15 +1269,17 @@ impl MuseDflash2 {
             Span::of(&self.selector_gate, stream),
             rank,
         )?;
-        self.glue
+        model
+            .k
             .top_k(
                 stream,
-                &self.logits,
+                Span::of(&self.logits, stream),
                 masked,
                 vocab,
                 top_k,
-                &mut self.top_ids,
-                &mut self.top_values,
+                Span::of(&self.top_scratch, stream),
+                Span::of(&self.top_ids, stream),
+                Some(Span::of(&self.top_values, stream)),
             )
             .map_err(err)?;
         Cuda::copy_to_host(stream, &self.top_ids, 0, &mut self.host_ids).map_err(err)?;

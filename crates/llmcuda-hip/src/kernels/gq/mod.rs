@@ -51,7 +51,7 @@ pub use mixer::Injection;
 pub use moe::Chunks;
 pub use muse::{
     GqMuse, MUSE_HEAD, MUSE_MAX_GROUP, MUSE_PART_FLOATS, MUSE_Q8_HEAD_BYTES, MuseAttn, MuseRows,
-    Spans, muse_cache_row_bytes, muse_source,
+    Spans, muse_cache_row_bytes, muse_source, top_k_scratch,
 };
 pub use muse_vision::{Bias, GqMuseVision, VISION_HEAD, muse_vision_source};
 

@@ -24,6 +24,12 @@
 //! is `llmcuda_kernels::muse`; `docs/MODEL.md` has the model's delta from
 //! the Qwen family.
 
+use std::sync::Arc;
+
+use cudarc::driver::CudaStream;
+
+use crate::cache::{Saved, SequenceSave};
+
 pub mod serve;
 
 #[cfg(feature = "qwen")]
@@ -54,7 +60,46 @@ fn err(e: impl core::fmt::Display) -> MuseError {
 
 type Res<T> = Result<T, MuseError>;
 
-impl crate::cache::residents::AtPosition for MuseCheckpoint {
+impl SequenceSave for MuseState {
+    type With<'a> = (&'a Arc<CudaStream>, &'a MuseModel);
+    type Saved = MuseCheckpoint;
+    type Error = MuseError;
+
+    fn position(&self) -> usize {
+        MuseState::position(self)
+    }
+
+    fn max_seq(&self) -> usize {
+        MuseState::max_seq(self)
+    }
+
+    fn save(
+        &self,
+        (stream, model): Self::With<'_>,
+        into: &mut MuseCheckpoint,
+    ) -> Result<(), MuseError> {
+        MuseState::save(self, stream, model, into)
+    }
+
+    fn restore(
+        &mut self,
+        (stream, model): Self::With<'_>,
+        from: &MuseCheckpoint,
+    ) -> Result<(), MuseError> {
+        self.rewind(stream, model, from)
+    }
+
+    /// Within the rings' slack.
+    fn go_back(&mut self, (_, model): Self::With<'_>, position: usize) -> Result<(), MuseError> {
+        if self.rewind_in_place(model, position) {
+            Ok(())
+        } else {
+            Err(err("a resume past the rings' slack"))
+        }
+    }
+}
+
+impl Saved for MuseCheckpoint {
     fn position(&self) -> usize {
         MuseCheckpoint::position(self)
     }

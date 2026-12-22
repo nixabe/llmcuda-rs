@@ -15,55 +15,42 @@
 
 use llmcuda_sched::request::RequestId;
 
+use super::{Held, PrefixCache, Prompt, Saved, SequenceSave};
 use crate::image::ImagePlacement;
 
-/// Saved at one position of a sequence.
-pub(crate) trait AtPosition {
-    /// How many tokens the sequence had consumed.
-    fn position(&self) -> usize;
-}
-
-/// A sequence's prompt, or as much of a sequence as it consumed: its tokens
-/// and where its images are.
-#[derive(Clone, Copy)]
-pub(crate) struct Consumed<'a> {
-    pub tokens: &'a [i32],
-    pub images: &'a [ImagePlacement],
-}
-
-impl Consumed<'_> {
-    /// How many positions `self` and `other` begin with alike.
-    ///
-    /// An image is the same token at every one of its positions whatever the
-    /// picture, so the two share nothing from the first image that is not in
-    /// both, at the same place, with the same content.
-    fn shared(self, other: Consumed<'_>) -> usize {
-        let shared = self
-            .tokens
-            .iter()
-            .zip(other.tokens)
-            .take_while(|(a, b)| a == b)
-            .count();
-        for at in 0..self.images.len().max(other.images.len()) {
-            let (a, b) = (self.images.get(at), other.images.get(at));
-            if a != b {
-                let starts = a.into_iter().chain(b).map(|image| image.start);
-                return shared.min(starts.min().unwrap_or(shared));
-            }
+/// How many positions two sequences of tokens and images begin with alike.
+///
+/// An image is the same token at every one of its positions whatever the
+/// picture, so the two share nothing from the first image that is not in
+/// both, at the same place, with the same content.
+fn shared(
+    (tokens, images): (&[i32], &[ImagePlacement]),
+    (other_tokens, other_images): (&[i32], &[ImagePlacement]),
+) -> usize {
+    let shared = tokens
+        .iter()
+        .zip(other_tokens)
+        .take_while(|(a, b)| a == b)
+        .count();
+    for at in 0..images.len().max(other_images.len()) {
+        let (a, b) = (images.get(at), other_images.get(at));
+        if a != b {
+            let starts = a.into_iter().chain(b).map(|image| image.start);
+            return shared.min(starts.min().unwrap_or(shared));
         }
-        shared
     }
+    shared
 }
 
 /// An ended sequence, its state still on the device for a request that
 /// begins as it did.
-pub(crate) struct Resident<S, C, D> {
+pub(crate) struct Resident<S: SequenceSave, D> {
     pub state: S,
     /// The tokens the state consumed, one a position.
     tokens: Vec<i32>,
     images: Vec<ImagePlacement>,
     /// Where it can be resumed, ascending.
-    pub checkpoints: Vec<C>,
+    pub checkpoints: Vec<S::Saved>,
     /// Its drafter's context, for a model whose drafter can go back too.
     pub drafter: Option<D>,
     /// When it ended, on the runtime's clock: the oldest gives way first.
@@ -76,6 +63,8 @@ pub(crate) struct Resident<S, C, D> {
 struct ResumePoint {
     checkpoint: Option<usize>,
     position: usize,
+    /// Positions the two share.
+    shared: usize,
 }
 
 /// A resident a request may resume, and at which position.
@@ -84,6 +73,7 @@ pub(crate) struct Found {
     resident: usize,
     checkpoint: Option<usize>,
     pub position: usize,
+    shared: usize,
 }
 
 /// How a runtime keeps sequences.
@@ -105,11 +95,11 @@ pub(crate) struct Retention {
 ///
 /// With the live sequences, which the runtime holds, never more than
 /// [`Retention::width`]: each has a whole sequence's caches.
-pub(crate) struct Residents<S, C, D = ()> {
+pub(crate) struct Residents<S: SequenceSave, D = ()> {
     retention: Retention,
-    kept: Vec<Resident<S, C, D>>,
+    kept: Vec<Resident<S, D>>,
     /// Checkpoint buffers no sequence holds.
-    spare: Vec<C>,
+    spare: Vec<S::Saved>,
     /// Most checkpoints one sequence takes before it thins its own.
     per_sequence: usize,
     clock: u64,
@@ -143,14 +133,13 @@ fn thinned(positions: impl Iterator<Item = usize>, incoming: usize) -> Option<us
 /// the last checkpoint there (at `positions` ascending) and, when the state
 /// can go back that far in place, the shared length itself.
 fn resume_point(
-    held: Consumed<'_>,
-    prompt: Consumed<'_>,
+    held: (&[i32], &[ImagePlacement]),
+    prompt: (&[i32], &[ImagePlacement]),
     positions: impl Iterator<Item = usize>,
     in_place: Option<usize>,
 ) -> Option<ResumePoint> {
-    let limit = held
-        .shared(prompt)
-        .min(prompt.tokens.len().saturating_sub(1));
+    let shared = shared(held, prompt);
+    let limit = shared.min(prompt.0.len().saturating_sub(1));
     let checkpoint = positions
         .enumerate()
         .take_while(|&(_, at)| at <= limit)
@@ -158,12 +147,14 @@ fn resume_point(
         .map(|(index, position)| ResumePoint {
             checkpoint: Some(index),
             position,
+            shared,
         });
     let in_place = in_place
-        .filter(|&slack| limit > 0 && held.tokens.len() - limit <= slack)
+        .filter(|&slack| limit > 0 && held.0.len() - limit <= slack)
         .map(|_| ResumePoint {
             checkpoint: None,
             position: limit,
+            shared,
         });
     match (checkpoint, in_place) {
         (Some(c), Some(i)) => Some(if i.position > c.position { i } else { c }),
@@ -171,10 +162,10 @@ fn resume_point(
     }
 }
 
-impl<S, C: AtPosition, D> Residents<S, C, D> {
+impl<S: SequenceSave, D> Residents<S, D> {
     /// Keep sequences by `retention`, with `buffers` to save checkpoints in.
     /// Without a buffer no checkpoint is taken, whatever the interval.
-    pub(crate) fn new(mut retention: Retention, buffers: Vec<C>) -> Self {
+    pub(crate) fn new(mut retention: Retention, buffers: Vec<S::Saved>) -> Self {
         retention.interval = if buffers.is_empty() {
             0
         } else {
@@ -209,48 +200,42 @@ impl<S, C: AtPosition, D> Residents<S, C, D> {
     }
 
     /// Checkpoints for a new sequence: none yet, with room for its share.
-    pub(crate) fn no_checkpoints(&self) -> Vec<C> {
+    pub(crate) fn no_checkpoints(&self) -> Vec<S::Saved> {
         Vec::with_capacity(self.per_sequence)
     }
 
     /// The resident `prompt` shares the most restorable positions with, of
-    /// those whose state holds `full` positions (`max_seq` says how many
-    /// one does).
-    pub(crate) fn find(
-        &self,
-        prompt: Consumed<'_>,
-        full: usize,
-        max_seq: impl Fn(&S) -> usize,
-    ) -> Option<Found> {
+    /// those whose state holds `full` positions.
+    pub(crate) fn find(&self, prompt: Prompt<'_>, full: usize) -> Option<Found> {
         self.kept
             .iter()
             .enumerate()
-            .filter(|(_, resident)| max_seq(&resident.state) >= full)
+            .filter(|(_, resident)| resident.state.max_seq() >= full)
             .filter_map(|(index, resident)| {
-                let held = Consumed {
-                    tokens: &resident.tokens,
-                    images: &resident.images,
-                };
-                let positions = resident.checkpoints.iter().map(C::position);
-                let at = resume_point(held, prompt, positions, self.retention.in_place)?;
+                let at = resume_point(
+                    (&resident.tokens, &resident.images),
+                    (prompt.tokens, prompt.images),
+                    resident.checkpoints.iter().map(Saved::position),
+                    self.retention.in_place,
+                )?;
                 Some(Found {
                     resident: index,
                     checkpoint: at.checkpoint,
                     position: at.position,
+                    shared: at.shared,
                 })
             })
             .max_by_key(|found| found.position)
     }
 
-    /// Take over the resident `found` names, whose state `restore` then puts
-    /// back at `found.position`: from the checkpoint it is given or, given
-    /// none, in place. The checkpoints past that position go back to the spare buffers, and all
-    /// of them if the state cannot be restored.
-    pub(crate) fn take<E>(
+    /// Take over the resident `found` names, its state put back at
+    /// `found.position`. The checkpoints past that position go back to the
+    /// spare buffers, and all of them if the state cannot be restored.
+    pub(crate) fn take(
         &mut self,
         found: Found,
-        restore: impl FnOnce(&mut S, Option<&C>) -> Result<(), E>,
-    ) -> Result<Resident<S, C, D>, E> {
+        with: S::With<'_>,
+    ) -> Result<Resident<S, D>, S::Error> {
         let mut resident = self.kept.swap_remove(found.resident);
         let keep = resident
             .checkpoints
@@ -258,8 +243,11 @@ impl<S, C: AtPosition, D> Residents<S, C, D> {
             .take_while(|c| c.position() <= found.position)
             .count();
         self.spare.extend(resident.checkpoints.drain(keep..));
-        let at = found.checkpoint.map(|index| &resident.checkpoints[index]);
-        match restore(&mut resident.state, at) {
+        let restored = match found.checkpoint {
+            Some(index) => resident.state.restore(with, &resident.checkpoints[index]),
+            None => resident.state.go_back(with, found.position),
+        };
+        match restored {
             Ok(()) => Ok(resident),
             Err(error) => {
                 self.spare.append(&mut resident.checkpoints);
@@ -282,17 +270,15 @@ impl<S, C: AtPosition, D> Residents<S, C, D> {
         true
     }
 
-    /// Keep a sequence that has ended, `live` others still running, its
-    /// state at `position`. Not one nothing could resume.
-    #[allow(clippy::too_many_arguments)]
+    /// Keep a sequence that has ended, `live` others still running. Not one
+    /// nothing could resume.
     pub(crate) fn keep(
         &mut self,
         live: usize,
         state: S,
-        position: usize,
         mut tokens: Vec<i32>,
         images: Vec<ImagePlacement>,
-        mut checkpoints: Vec<C>,
+        mut checkpoints: Vec<S::Saved>,
         drafter: Option<D>,
     ) {
         let Retention {
@@ -309,7 +295,7 @@ impl<S, C: AtPosition, D> Residents<S, C, D> {
             return;
         }
         // A cancelled prefill consumed less than its prompt.
-        tokens.truncate(position);
+        tokens.truncate(state.position());
         self.clock += 1;
         self.kept.push(Resident {
             state,
@@ -321,15 +307,16 @@ impl<S, C: AtPosition, D> Residents<S, C, D> {
         });
     }
 
-    /// Save a sequence standing at `at` with `save` when that is a retention
-    /// boundary: into a spare buffer or, the sequence having its share, into
-    /// the one of its own `checkpoints` that [`thinned`] gives up.
-    pub(crate) fn checkpoint<E>(
+    /// Save `state` when it stands on a retention boundary: into a spare
+    /// buffer or, the sequence having its share, into the one of its own
+    /// `checkpoints` that [`thinned`] gives up.
+    pub(crate) fn checkpoint(
         &mut self,
-        at: usize,
-        checkpoints: &mut Vec<C>,
-        save: impl FnOnce(&mut C) -> Result<(), E>,
-    ) -> Result<(), E> {
+        state: &S,
+        with: S::With<'_>,
+        checkpoints: &mut Vec<S::Saved>,
+    ) -> Result<(), S::Error> {
+        let at = state.position();
         let interval = self.retention.interval;
         if interval == 0 || at == 0 || !at.is_multiple_of(interval) {
             return Ok(());
@@ -338,12 +325,12 @@ impl<S, C: AtPosition, D> Residents<S, C, D> {
             && let Some(buffer) = self.spare.pop()
         {
             buffer
-        } else if let Some(index) = thinned(checkpoints.iter().map(C::position), at) {
+        } else if let Some(index) = thinned(checkpoints.iter().map(Saved::position), at) {
             checkpoints.remove(index)
         } else {
             return Ok(());
         };
-        match save(&mut buffer) {
+        match state.save(with, &mut buffer) {
             Ok(()) => {
                 checkpoints.push(buffer);
                 Ok(())
@@ -353,6 +340,16 @@ impl<S, C: AtPosition, D> Residents<S, C, D> {
                 Err(error)
             }
         }
+    }
+}
+
+impl<S: SequenceSave, D> PrefixCache for Residents<S, D> {
+    fn held(&self, prompt: Prompt<'_>, full: usize) -> Held {
+        self.find(prompt, full)
+            .map_or_else(Held::default, |found| Held {
+                matched: found.shared,
+                resume: found.position,
+            })
     }
 }
 
@@ -411,18 +408,15 @@ mod tests {
         }
     }
 
-    fn text(tokens: &[i32]) -> Consumed<'_> {
-        Consumed {
-            tokens,
-            images: &[],
-        }
+    fn text(tokens: &[i32]) -> (&[i32], &[ImagePlacement]) {
+        (tokens, &[])
     }
 
     /// The checkpoint and position `prompt` resumes `held` at, with
     /// checkpoints at 20, 40, 60 and 80.
     fn at(
-        held: Consumed<'_>,
-        prompt: Consumed<'_>,
+        held: (&[i32], &[ImagePlacement]),
+        prompt: (&[i32], &[ImagePlacement]),
         in_place: Option<usize>,
     ) -> Option<(Option<usize>, usize)> {
         resume_point(held, prompt, [20, 40, 60, 80].into_iter(), in_place)
@@ -487,11 +481,7 @@ mod tests {
             .map(|i| if (30..46).contains(&i) { 7 } else { i })
             .collect();
         let at = |held: &[ImagePlacement], new: &[ImagePlacement], in_place| {
-            let of = |images| Consumed {
-                tokens: &tokens,
-                images,
-            };
-            at(of(held), of(new), in_place)
+            at((&tokens, held), (&tokens, new), in_place)
         };
         let last = Some((Some(3), 80));
         // The same picture in the same place: as far as the tokens go.
@@ -516,13 +506,48 @@ mod tests {
     #[derive(Debug, Default, Clone, PartialEq)]
     struct Mark(usize);
 
-    impl AtPosition for Mark {
+    impl Saved for Mark {
         fn position(&self) -> usize {
             self.0
         }
     }
 
-    fn store(width: usize, buffers: usize, in_place: Option<usize>) -> Residents<usize, Mark> {
+    /// A state that is its position alone.
+    struct Counter {
+        at: usize,
+        broken: bool,
+    }
+
+    impl SequenceSave for Counter {
+        type With<'a> = ();
+        type Saved = Mark;
+        type Error = ();
+
+        fn position(&self) -> usize {
+            self.at
+        }
+
+        fn max_seq(&self) -> usize {
+            100
+        }
+
+        fn save(&self, (): (), into: &mut Mark) -> Result<(), ()> {
+            into.0 = self.at;
+            Ok(())
+        }
+
+        fn restore(&mut self, (): (), from: &Mark) -> Result<(), ()> {
+            self.at = from.0;
+            if self.broken { Err(()) } else { Ok(()) }
+        }
+
+        fn go_back(&mut self, (): (), position: usize) -> Result<(), ()> {
+            self.at = position;
+            Ok(())
+        }
+    }
+
+    fn store(width: usize, buffers: usize, in_place: Option<usize>) -> Residents<Counter> {
         Residents::new(
             Retention {
                 interval: 10,
@@ -536,23 +561,31 @@ mod tests {
 
     /// Run a sequence of `len` tokens of `token` through `store`, room made
     /// for it first and its boundaries saved, and keep it.
-    fn run(store: &mut Residents<usize, Mark>, live: usize, token: i32, len: usize) {
+    fn run(store: &mut Residents<Counter>, live: usize, token: i32, len: usize) {
         store.make_room(live);
         let mut own = store.no_checkpoints();
+        let mut state = Counter {
+            at: 0,
+            broken: token < 0,
+        };
         for at in 1..=len {
-            store
-                .checkpoint(at, &mut own, |mark| {
-                    mark.0 = at;
-                    Ok::<(), ()>(())
-                })
-                .unwrap();
+            state.at = at;
+            store.checkpoint(&state, (), &mut own).unwrap();
         }
-        store.keep(live, len, len, vec![token; len], Vec::new(), own, None);
+        store.keep(live, state, vec![token; len], Vec::new(), own, None);
     }
 
-    fn position(store: &Residents<usize, Mark>, token: i32) -> Option<usize> {
+    fn prompt(tokens: &[i32]) -> Prompt<'_> {
+        Prompt {
+            tokens,
+            images: &[],
+            blocks: &[],
+        }
+    }
+
+    fn position(store: &Residents<Counter>, token: i32) -> Option<usize> {
         store
-            .find(text(&[token; 90]), 90, |_| 100)
+            .find(prompt(&[token; 90]), 90)
             .map(|found| found.position)
     }
 
@@ -580,26 +613,34 @@ mod tests {
     fn taking_a_sequence_over_returns_what_lies_past_the_resume() {
         let mut store = store(2, 8, None);
         run(&mut store, 0, 1, 45);
-        let mut prompt = vec![1; 90];
-        prompt[25] = 9;
-        let found = store.find(text(&prompt), 90, |_| 100).expect("shares 25");
-        assert_eq!(found.position, 20);
-        let Ok(resident) = store.take(found, |_, at| {
-            assert_eq!(at, Some(&Mark(20)));
-            Ok::<(), ()>(())
-        }) else {
+        let mut tokens = vec![1; 90];
+        tokens[25] = 9;
+        let asked = Held {
+            matched: 25,
+            resume: 20,
+        };
+        assert_eq!(store.held(prompt(&tokens), 90), asked);
+        let found = store.find(prompt(&tokens), 90).expect("shares 25");
+        let Ok(resident) = store.take(found, ()) else {
             panic!("restored without an error");
         };
+        assert_eq!(resident.state.at, 20);
         assert_eq!(resident.checkpoints, [Mark(10), Mark(20)]);
         assert_eq!(store.spare.len(), 6);
         // Too short for the request: not found at all.
         run(&mut store, 0, 1, 45);
-        assert!(store.find(text(&prompt), 101, |_| 100).is_none());
-        // A state that cannot be restored is dropped, its buffers kept.
-        let found = store.find(text(&prompt), 90, |_| 100).expect("shares 25");
-        assert!(store.take(found, |_, _| Err(())).is_err());
-        assert!(store.find(text(&prompt), 90, |_| 100).is_none());
-        assert_eq!(store.spare.len(), 6);
+        assert_eq!(store.held(prompt(&tokens), 101), Held::default());
+    }
+
+    #[test]
+    fn a_state_that_cannot_be_restored_is_dropped_and_its_buffers_kept() {
+        let mut store = store(2, 8, None);
+        run(&mut store, 0, -5, 45);
+        let tokens = [-5; 90];
+        let found = store.find(prompt(&tokens), 90).expect("shares it all");
+        assert!(store.take(found, ()).is_err());
+        assert!(store.find(prompt(&tokens), 90).is_none());
+        assert_eq!(store.spare.len(), 8);
     }
 
     #[test]

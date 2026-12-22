@@ -19,6 +19,8 @@ use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_model::config::LayerKind;
 
+use crate::cache::{Saved, SequenceSave};
+
 use super::{Qwen4Error, Qwen4Model, Qwen4State, err};
 
 /// One position's carried state, in host memory. Allocated once, for a
@@ -147,7 +149,38 @@ impl Qwen4State {
     }
 }
 
-impl crate::cache::residents::AtPosition for Qwen4Checkpoint {
+impl SequenceSave for Qwen4State {
+    type With<'a> = &'a Arc<CudaStream>;
+    type Saved = Qwen4Checkpoint;
+    type Error = Qwen4Error;
+
+    fn position(&self) -> usize {
+        self.position
+    }
+
+    fn max_seq(&self) -> usize {
+        Qwen4State::max_seq(self)
+    }
+
+    fn save(&self, stream: &Arc<CudaStream>, into: &mut Qwen4Checkpoint) -> Result<(), Qwen4Error> {
+        Qwen4State::save(self, stream, into)
+    }
+
+    fn restore(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        from: &Qwen4Checkpoint,
+    ) -> Result<(), Qwen4Error> {
+        self.rewind(stream, from)
+    }
+
+    /// Its recurrent layers cannot.
+    fn go_back(&mut self, _: &Arc<CudaStream>, _: usize) -> Result<(), Qwen4Error> {
+        Err(err("a recurrent state resumed without a checkpoint"))
+    }
+}
+
+impl Saved for Qwen4Checkpoint {
     fn position(&self) -> usize {
         self.position
     }

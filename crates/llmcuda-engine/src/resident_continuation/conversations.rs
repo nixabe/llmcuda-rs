@@ -25,6 +25,7 @@ use tokenizers::{AddedToken, SplitDelimiterBehavior, Tokenizer};
 
 use super::{ResidentSlots, Scope};
 use crate::DeviceWeights;
+use crate::cache::SequenceSave;
 use crate::forward::{Forward, arena_holds_model_entry};
 use crate::state::{SequenceSnapshot, SequenceState, SnapshotArena};
 
@@ -215,7 +216,8 @@ impl Harness {
         // The last predicted token (normally EOS) was emitted but not consumed.
         let consumed = state.position();
         assert_eq!(consumed + 1, history.len());
-        let snapshot = state.snapshot(&self.stream, &self.arena, None).unwrap();
+        let mut snapshot = self.arena.lease(state.position(), None).unwrap();
+        state.save(&self.stream, &mut snapshot).unwrap();
         let snapshot_bytes = snapshot.attention_bytes() + snapshot.gdn_bytes();
         checkpoint.snapshot = Some(snapshot);
         checkpoint.tokens.clear();

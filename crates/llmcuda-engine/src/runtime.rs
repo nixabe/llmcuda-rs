@@ -46,6 +46,8 @@ use crate::block::gdn_verify::GdnSnapshotRing;
 #[cfg(feature = "qwen")]
 use crate::block::mtp::{MtpBlock, MtpBlockError};
 #[cfg(feature = "qwen")]
+use crate::cache::{SequenceSave, trail::Trail};
+#[cfg(feature = "qwen")]
 use crate::decision::DecisionSpans;
 #[cfg(feature = "qwen")]
 use crate::dflash::{DFlashDraftCache, DFlashError, DFlashForward, load_dflash_weights};
@@ -405,12 +407,7 @@ struct RuntimeSequence {
     draft: Vec<i32>,
     emitted: u32,
     max_output: u32,
-    last_snapshot_position: usize,
-    last_snapshot: Option<Arc<SequenceSnapshot>>,
-    /// Whether `last_snapshot` was taken by this sequence, rather than being
-    /// the one it resumed from — which belongs to whoever published it.
-    last_snapshot_own: bool,
-    retention_disabled: bool,
+    trail: Trail,
     /// `None` is greedy argmax, decided entirely on the device. `Some` pays a
     /// host round-trip per emitted token, only for this sequence.
     sampler: Option<Sampler>,
@@ -429,35 +426,6 @@ struct RuntimeSequence {
     decision: Option<DecisionSequence>,
 }
 
-/// The fields [`RuntimeSequence::retain`] moves, borrowed apart from the
-/// rest of the sequence so the prefill loop can retain while it still reads
-/// the prompt.
-#[cfg(feature = "qwen")]
-struct Retention<'a> {
-    prompt_len: usize,
-    position: &'a mut usize,
-    newest: &'a mut Option<Arc<SequenceSnapshot>>,
-    own: &'a mut bool,
-}
-
-#[cfg(feature = "qwen")]
-impl Retention<'_> {
-    fn advance(self, snapshot: &Arc<SequenceSnapshot>, interval: usize) {
-        if *self.own
-            && let Some(previous) = self.newest.as_ref()
-        {
-            let interval = interval.max(1);
-            let prompt_tail = self.prompt_len / interval * interval;
-            if previous.position() != prompt_tail {
-                previous.yield_state();
-            }
-        }
-        *self.position = snapshot.position();
-        *self.newest = Some(Arc::clone(snapshot));
-        *self.own = true;
-    }
-}
-
 /// A decision request's device-side state: the spans its head reads and
 /// `[prompt][hidden]` f32 of final RMS-normed hidden states. Allocated at
 /// admission like image embeddings — never on the per-step path.
@@ -469,28 +437,6 @@ struct DecisionSequence {
 
 #[cfg(feature = "qwen")]
 impl RuntimeSequence {
-    /// Make `snapshot` this sequence's newest, and let the one before it
-    /// give up its recurrent state when the arena needs one.
-    ///
-    /// Restoring reads the recurrent state of the snapshot resumed from and
-    /// of no other, so the state behind this sequence's newest is only ever
-    /// read by a request that diverges from it before the next boundary.
-    /// That is likely at one place — the last boundary inside the prompt,
-    /// where the conversation's next turn forks, because the chat template
-    /// re-renders the reply (`docs/CACHE.md`) — and that state is kept. A
-    /// state passed during decode, or deeper inside the prompt, is yielded:
-    /// still resumable while it lasts, first to go when the pool is empty.
-    /// (The engine holds one more, where the prompt left a cached prefix.)
-    fn retain(&mut self, snapshot: &Arc<SequenceSnapshot>, interval: usize) {
-        Retention {
-            prompt_len: self.prompt.len(),
-            position: &mut self.last_snapshot_position,
-            newest: &mut self.last_snapshot,
-            own: &mut self.last_snapshot_own,
-        }
-        .advance(snapshot, interval);
-    }
-
     /// Whether this sequence's next token has to be picked on the host
     /// rather than taken from the device argmax: because it is sampled,
     /// because the grammar has to mask first, or because a constraint is
@@ -1270,15 +1216,13 @@ impl DeviceRuntime {
             // capping the draft at the next retention boundary means the
             // step can land exactly on it but never skip it, so retained
             // snapshots keep their every-`retention_interval` cadence.
-            if self.retention_interval > 0 && !seq.retention_disabled {
-                let position = seq
-                    .state
-                    .as_ref()
-                    .expect("resident sequence has state")
-                    .position();
-                let to_boundary = self.retention_interval - position % self.retention_interval;
-                seq.draft.truncate(to_boundary.saturating_sub(1));
-            }
+            let position = seq
+                .state
+                .as_ref()
+                .expect("resident sequence has state")
+                .position();
+            seq.draft
+                .truncate(seq.trail.before_boundary(position, usize::MAX) - 1);
             // llama.cpp's n_min, applied to what actually survived every
             // truncation: a window this short is not worth its verify pass.
             if seq.draft.len() < self.draft_n_min {
@@ -1416,42 +1360,16 @@ impl DeviceRuntime {
             {
                 let (id, seq) = &mut owned[index];
                 seq.state = Some(state);
-                let position = seq
-                    .state
-                    .as_ref()
-                    .expect("state was restored above")
-                    .position();
-                if self.retention_interval > 0
-                    && !seq.retention_disabled
-                    && position > seq.last_snapshot_position
-                    && position.is_multiple_of(self.retention_interval)
-                {
-                    let snapshot = seq
-                        .state
-                        .as_ref()
-                        .expect("state was restored above")
-                        .snapshot(
-                            &self.stream,
-                            &self.snapshot_arena,
-                            seq.last_snapshot.clone(),
-                        );
-                    match snapshot {
-                        Ok(mut snapshot) => {
-                            // A sampled token is this sequence's own draw;
-                            // recording it would let another request inherit
-                            // it as a first output token. See `snapshot()`.
-                            if seq.sampler.is_none() {
-                                snapshot.set_next_token(output);
-                            }
-                            let snapshot = Arc::new(snapshot);
-                            seq.retain(&snapshot, self.retention_interval);
-                            retained.push((*id, snapshot));
-                        }
-                        Err(StateError::SnapshotArenaExhausted) => {
-                            seq.retention_disabled = true;
-                        }
-                        Err(error) => return Err(error.into()),
-                    }
+                let state = seq.state.as_ref().expect("state was restored above");
+                if seq.trail.due(state.position()) {
+                    // A sampled token is this sequence's own draw; recording
+                    // it would let another request inherit it as a first
+                    // output token. See `snapshot()`.
+                    let next = seq.sampler.is_none().then_some(output);
+                    let taken = seq
+                        .trail
+                        .take(state, &self.stream, &self.snapshot_arena, next)?;
+                    retained.extend(taken.map(|snapshot| (*id, snapshot)));
                 }
                 seq.next_token = Some(output);
                 if self.eos_tokens.contains(&output) {
@@ -1877,24 +1795,10 @@ impl DeviceRuntime {
             // can land exactly on a boundary but never cross it, so the
             // every-interval cadence holds. Same rules as the plain path:
             // sampled sequences record no next token on the snapshot.
-            let position = state.position();
-            if self.retention_interval > 0
-                && !seq.retention_disabled
-                && position > seq.last_snapshot_position
-                && position.is_multiple_of(self.retention_interval)
-            {
-                match state.snapshot(&stream, &self.snapshot_arena, seq.last_snapshot.clone()) {
-                    Ok(mut snapshot) => {
-                        if seq.sampler.is_none() {
-                            snapshot.set_next_token(last);
-                        }
-                        let snapshot = Arc::new(snapshot);
-                        seq.retain(&snapshot, self.retention_interval);
-                        retained.push((*id, snapshot));
-                    }
-                    Err(StateError::SnapshotArenaExhausted) => {
-                        seq.retention_disabled = true;
-                    }
+            if seq.trail.due(state.position()) {
+                let next = seq.sampler.is_none().then_some(last);
+                match seq.trail.take(&state, &stream, &self.snapshot_arena, next) {
+                    Ok(taken) => retained.extend(taken.map(|snapshot| (*id, snapshot))),
                     Err(error) => {
                         result = Err(error.into());
                         seq.state = Some(state);
@@ -2297,11 +2201,7 @@ impl DeviceRuntime {
                 .as_ref()
                 .expect("resident sequence has state")
                 .position();
-            if self.retention_interval > 0
-                && !seq.retention_disabled
-                && position > seq.last_snapshot_position
-                && position.is_multiple_of(self.retention_interval)
-            {
+            if seq.trail.due(position) {
                 // Inside the prompt this token is a greedy *prediction*,
                 // recorded so a full-prefix resume knows what followed. At a
                 // boundary that is also the end of the prompt it is the first
@@ -2318,36 +2218,13 @@ impl DeviceRuntime {
                     let stream = Arc::clone(&self.stream);
                     self.prefill_pass(width).sample_argmax(&stream)?
                 };
-                let snapshot = seq
-                    .state
-                    .as_ref()
-                    .expect("resident sequence has state")
-                    .snapshot(
-                        &self.stream,
-                        &self.snapshot_arena,
-                        seq.last_snapshot.clone(),
-                    );
                 seq.next_token = Some(next);
-                match snapshot {
-                    Ok(mut snapshot) => {
-                        if !sample_here {
-                            snapshot.set_next_token(next);
-                        }
-                        let snapshot = Arc::new(snapshot);
-                        Retention {
-                            prompt_len: seq.prompt.len(),
-                            position: &mut seq.last_snapshot_position,
-                            newest: &mut seq.last_snapshot,
-                            own: &mut seq.last_snapshot_own,
-                        }
-                        .advance(&snapshot, self.retention_interval);
-                        retained.push((id, snapshot));
-                    }
-                    Err(StateError::SnapshotArenaExhausted) => {
-                        seq.retention_disabled = true;
-                    }
-                    Err(error) => return Err(error.into()),
-                }
+                let state = seq.state.as_ref().expect("resident sequence has state");
+                let next = (!sample_here).then_some(next);
+                let taken = seq
+                    .trail
+                    .take(state, &self.stream, &self.snapshot_arena, next)?;
+                retained.extend(taken.map(|snapshot| (id, snapshot)));
             }
         }
         seq.prefilled = end;
@@ -2371,7 +2248,7 @@ impl DeviceRuntime {
             let at_retained_boundary = seq
                 .state
                 .as_ref()
-                .is_some_and(|state| state.position() == seq.last_snapshot_position);
+                .is_some_and(|state| state.position() == seq.trail.position());
             let next = if work.is_empty() || at_retained_boundary {
                 // For a sampled sequence this token was drawn at the boundary
                 // above; the work-is-empty case cannot be a sampled sequence,
@@ -2504,10 +2381,7 @@ impl ModelRuntime for DeviceRuntime {
                 draft,
                 emitted: 0,
                 max_output: req.max_output_tokens,
-                last_snapshot_position: 0,
-                last_snapshot: None,
-                last_snapshot_own: false,
-                retention_disabled: false,
+                trail: Trail::new(self.retention_interval, req.prompt_tokens as usize),
                 sampler: (!sampling.is_greedy()).then(|| Sampler::new(sampling)),
                 constraint,
                 images: placements,
@@ -2560,10 +2434,7 @@ impl ModelRuntime for DeviceRuntime {
             .as_mut()
             .expect("resident request has state")
             .set_rope_delta(delta);
-        seq.last_snapshot_position = prefix;
-        seq.last_snapshot = Some(Arc::clone(&snapshot));
-        seq.last_snapshot_own = false;
-        seq.retention_disabled = false;
+        seq.trail.resume(Arc::clone(&snapshot));
         // Snapshots restore the target's state only; the draft-side caches
         // over the restored prefix were computed by whoever produced the
         // snapshot and are gone. Drafting over that hole would propose from
@@ -2613,7 +2484,7 @@ impl ModelRuntime for DeviceRuntime {
             .sequences
             .get_mut(&req.id)
             .expect("admit inserted the request");
-        seq.retention_disabled = true;
+        seq.trail.stop();
         // Neither drafter has anything to draft for a sequence that never
         // decodes, and both would cost a catch-up pass per chunk.
         seq.mtp = None;
@@ -2672,15 +2543,11 @@ impl ModelRuntime for DeviceRuntime {
             .sequences
             .get(&id)
             .ok_or(RuntimeError::UnknownRequest(id))?;
-        let mut snapshot = seq
-            .state
-            .as_ref()
-            .ok_or(RuntimeError::UnknownRequest(id))?
-            .snapshot(
-                &self.stream,
-                &self.snapshot_arena,
-                seq.last_snapshot.clone(),
-            )?;
+        let state = seq.state.as_ref().ok_or(RuntimeError::UnknownRequest(id))?;
+        let mut snapshot = self
+            .snapshot_arena
+            .lease(state.position(), seq.trail.newest().cloned())?;
+        state.save(&self.stream, &mut snapshot)?;
         // A sampled sequence's pending token was drawn from *its* RNG; naming
         // it on the snapshot would hand that draw to whichever request resumes
         // here. Leave it unset — a consumer whose prompt ends exactly at this

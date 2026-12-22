@@ -34,12 +34,13 @@ use super::vision::InklingVisionForward;
 use super::{
     GivenRows, InklingDecode, InklingModel, InklingPass, InklingRunError, InklingState, Segment,
 };
+use crate::cache::{SequenceSave, trail::Trail};
 use crate::image::{SequenceImage, validate_placements};
 use crate::runtime::{RuntimeConfig, RuntimeError, RuntimeStep};
 use crate::sampling::SamplingParams;
 use crate::sampling::picker::{TokenPicker, argmax, end_tokens};
 use crate::serving::{ModelRuntime, check_prompt};
-use crate::state::{SequenceSnapshot, SnapshotArena, SnapshotSlots, StateError};
+use crate::state::{SequenceSnapshot, SnapshotArena, SnapshotSlots};
 use crate::viewslice::subslice;
 use llmcuda_sched::spec::{SelfSpecFactory, SelfSpeculator};
 
@@ -293,14 +294,7 @@ struct Sequence {
     emitted: u32,
     max_output: u32,
     picker: TokenPicker,
-    /// The newest snapshot of this sequence's prefix, taken here or resumed
-    /// from, and the parent of the next one.
-    last_snapshot: Option<Arc<SequenceSnapshot>>,
-    last_snapshot_position: usize,
-    /// Whether this sequence took `last_snapshot` itself.
-    last_snapshot_own: bool,
-    /// Set when the arena ran out: this sequence retains nothing more.
-    retention_disabled: bool,
+    trail: Trail,
     /// Resumed from a snapshot of its whole prompt: the first output token
     /// is the snapshot's, emitted on the first grant.
     first_from_snapshot: bool,
@@ -344,59 +338,6 @@ impl Sequence {
                 1e3 * self.draft_seconds / f64::from(self.steps.max(1)),
             );
         }
-    }
-
-    /// Whether a snapshot is due at the position the state has reached.
-    fn at_boundary(&self, interval: usize) -> bool {
-        let position = self.state.position();
-        interval > 0
-            && !self.retention_disabled
-            && position > self.last_snapshot_position
-            && position.is_multiple_of(interval)
-    }
-
-    /// Take a snapshot at the current position, recording `next` as what
-    /// follows it when `record`. An exhausted arena ends this sequence's
-    /// retention and is not an error. As `DeviceRuntime`'s `Retention`: the
-    /// snapshot before gives up its fixed-size state unless it is the
-    /// prompt's last boundary, which a later request is likeliest to want.
-    #[allow(clippy::too_many_arguments)]
-    fn retain(
-        &mut self,
-        stream: &Arc<CudaStream>,
-        model: &InklingModel,
-        arena: &SnapshotArena,
-        interval: usize,
-        next: i32,
-        record: bool,
-    ) -> Result<Option<Arc<SequenceSnapshot>>, RuntimeError> {
-        let snapshot = self
-            .state
-            .snapshot(stream, model, arena, self.last_snapshot.clone());
-        let mut snapshot = match snapshot {
-            Ok(snapshot) => snapshot,
-            Err(StateError::SnapshotArenaExhausted) => {
-                self.retention_disabled = true;
-                return Ok(None);
-            }
-            Err(error) => return Err(error.into()),
-        };
-        if record {
-            snapshot.set_next_token(next);
-        }
-        let snapshot = Arc::new(snapshot);
-        if self.last_snapshot_own
-            && let Some(previous) = self.last_snapshot.as_ref()
-        {
-            let prompt_tail = self.prompt.len() / interval * interval;
-            if previous.position() != prompt_tail {
-                previous.yield_state();
-            }
-        }
-        self.last_snapshot_position = snapshot.position();
-        self.last_snapshot = Some(Arc::clone(&snapshot));
-        self.last_snapshot_own = true;
-        Ok(Some(snapshot))
     }
 }
 
@@ -734,10 +675,7 @@ impl InklingRuntime {
                 emitted: 0,
                 max_output: req.max_output_tokens,
                 picker: TokenPicker::new(sampling, constraint),
-                last_snapshot: None,
-                last_snapshot_position: 0,
-                last_snapshot_own: false,
-                retention_disabled: false,
+                trail: Trail::new(self.retention_interval, req.prompt_tokens as usize),
                 first_from_snapshot: false,
                 spec: self.spec.as_ref().map(SelfSpecFactory::new_speculator),
                 emitted_tokens: Vec::with_capacity(match dspark {
@@ -900,11 +838,7 @@ impl InklingRuntime {
         for (_, seq) in &mut self.stepping {
             seq.draft.clear();
             let mut room = (seq.max_output - seq.emitted).saturating_sub(1) as usize;
-            if self.retention_interval > 0 && !seq.retention_disabled {
-                let position = seq.state.position();
-                let to_boundary = self.retention_interval - position % self.retention_interval;
-                room = room.min(to_boundary - 1);
-            }
+            room = seq.trail.before_boundary(seq.state.position(), room + 1) - 1;
             if let Some(spec) = seq.spec.as_mut() {
                 spec.propose_into(&mut seq.draft);
             } else if let (Some(dspark), Some(context)) =
@@ -1071,18 +1005,11 @@ impl InklingRuntime {
             let chosen = &self.window_chosen[at..at + kept];
             at += kept;
             let last = *chosen.last().expect("a window keeps a row");
-            if seq.at_boundary(self.retention_interval) {
-                let record = !seq.picker.samples();
-                if let Some(snapshot) = seq.retain(
-                    &self.stream,
-                    &self.model,
-                    &self.arena,
-                    self.retention_interval,
-                    last,
-                    record,
-                )? {
-                    retained.push((*id, snapshot));
-                }
+            if seq.trail.due(seq.state.position()) {
+                let next = (!seq.picker.samples()).then_some(last);
+                let with = (&self.stream, &*self.model);
+                let taken = seq.trail.take(&seq.state, with, &self.arena, next)?;
+                retained.extend(taken.map(|snapshot| (*id, snapshot)));
             }
             for token in chosen {
                 Self::emit(&self.eos, *id, *token, seq, generated, stopped);
@@ -1175,18 +1102,11 @@ impl InklingRuntime {
             )?;
             // The token just chosen is what follows the prefix the state
             // now holds.
-            if seq.at_boundary(self.retention_interval) {
-                let record = !seq.picker.samples();
-                if let Some(snapshot) = seq.retain(
-                    &self.stream,
-                    &self.model,
-                    &self.arena,
-                    self.retention_interval,
-                    token,
-                    record,
-                )? {
-                    retained.push((*id, snapshot));
-                }
+            if seq.trail.due(seq.state.position()) {
+                let next = (!seq.picker.samples()).then_some(token);
+                let with = (&self.stream, &*self.model);
+                let taken = seq.trail.take(&seq.state, with, &self.arena, next)?;
+                retained.extend(taken.map(|snapshot| (*id, snapshot)));
             }
             Self::emit(&self.eos, *id, token, seq, generated, stopped);
         }
@@ -1238,12 +1158,11 @@ impl ModelRuntime for InklingRuntime {
             .sequences
             .get_mut(&req.id)
             .expect("admit inserted the request");
-        if let Err(error) = seq.state.restore(&self.stream, &self.model, &snapshot) {
+        if let Err(error) = seq.state.restore((&self.stream, &self.model), &snapshot) {
             self.sequences.remove(&req.id);
             return Err(error.into());
         }
         seq.prefilled = prefix;
-        seq.last_snapshot_position = prefix;
         // A snapshot restores the model's state, not the drafter's: its
         // context is the last sequence's up to here if this prompt begins
         // as that one did, and starts over here if not (`admit_at`).
@@ -1254,7 +1173,7 @@ impl ModelRuntime for InklingRuntime {
             seq.next_token = snapshot.next_token();
             seq.first_from_snapshot = true;
         }
-        seq.last_snapshot = Some(snapshot);
+        seq.trail.resume(snapshot);
         Ok(())
     }
 
@@ -1321,11 +1240,7 @@ impl ModelRuntime for InklingRuntime {
             }
             while left > 0 {
                 // A piece ends at a retention boundary, never across one.
-                let reach = match self.retention_interval {
-                    0 => left,
-                    _ if seq.retention_disabled => left,
-                    interval => left.min(interval - seq.prefilled % interval),
-                };
+                let reach = seq.trail.before_boundary(seq.prefilled, left);
                 let (rows, pass) = self
                     .passes
                     .iter_mut()
@@ -1385,7 +1300,7 @@ impl ModelRuntime for InklingRuntime {
                 // prediction, recorded so that a request resuming there
                 // with nothing left to prefill knows what follows.
                 let first = seq.prefilled == seq.prompt.len() && seq.max_output > 0;
-                let boundary = seq.at_boundary(self.retention_interval);
+                let boundary = seq.trail.due(seq.state.position());
                 if !first && !boundary {
                     continue;
                 }
@@ -1408,17 +1323,11 @@ impl ModelRuntime for InklingRuntime {
                     Cuda::copy_to_host(&self.stream, &*view, 0, &mut self.host_logits)?;
                     (argmax(&self.host_logits), true)
                 };
-                if boundary
-                    && let Some(snapshot) = seq.retain(
-                        &self.stream,
-                        &self.model,
-                        &self.arena,
-                        self.retention_interval,
-                        token,
-                        record,
-                    )?
-                {
-                    retained.push((item.id, snapshot));
+                if boundary {
+                    let next = record.then_some(token);
+                    let with = (&self.stream, &*self.model);
+                    let taken = seq.trail.take(&seq.state, with, &self.arena, next)?;
+                    retained.extend(taken.map(|snapshot| (item.id, snapshot)));
                 }
                 if first {
                     Self::emit(&self.eos, item.id, token, seq, &mut generated, &mut stopped);

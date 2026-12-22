@@ -18,7 +18,8 @@ use std::sync::Arc;
 use cudarc::driver::{CudaSlice, CudaStream};
 
 use super::{InklingModel, InklingState};
-use crate::state::{SequenceSnapshot, SnapshotArena, StateError};
+use crate::cache::SequenceSave;
+use crate::state::{SequenceSnapshot, StateError};
 
 /// Rows `[first, end)` by position of a cache of `kv`-wide rows that holds
 /// position `j` at row `j % ring`, as runs of contiguous cache rows:
@@ -56,21 +57,36 @@ impl InklingState {
             &slot.ffn_carry,
         ]
     }
+}
+
+impl SequenceSave for InklingState {
+    type With<'a> = (&'a Arc<CudaStream>, &'a InklingModel);
+    type Saved = SequenceSnapshot;
+    type Error = StateError;
+
+    fn position(&self) -> usize {
+        self.position
+    }
+
+    fn max_seq(&self) -> usize {
+        self.capacity
+    }
 
     /// Copy what a resume at this position needs into page-locked host
-    /// memory, chained to `parent` (an earlier snapshot of this same
-    /// prefix) for the full slots' rows before it.
-    pub(crate) fn snapshot(
+    /// memory; the full slots' rows before `into`'s interval are its
+    /// parent's.
+    fn save(
         &self,
-        stream: &Arc<CudaStream>,
-        model: &InklingModel,
-        arena: &SnapshotArena,
-        parent: Option<Arc<SequenceSnapshot>>,
-    ) -> Result<SequenceSnapshot, StateError> {
+        (stream, model): Self::With<'_>,
+        into: &mut SequenceSnapshot,
+    ) -> Result<(), StateError> {
         let window = model.k.sliding_window as usize;
         let layers = model.config.num_layers;
         let position = self.position;
-        arena.capture(position, parent, |start, intervals, states| {
+        if into.position() != position {
+            return Err(StateError::SnapshotShape);
+        }
+        into.write(|start, intervals, states| {
             if states.len() != self.slots.len() {
                 return Err(StateError::SnapshotShape);
             }
@@ -134,10 +150,9 @@ impl InklingState {
 
     /// Become the prefix `snapshot` holds. It may come from another worker's
     /// device, and from a sequence whose rings were another size.
-    pub(crate) fn restore(
+    fn restore(
         &mut self,
-        stream: &Arc<CudaStream>,
-        model: &InklingModel,
+        (stream, model): Self::With<'_>,
         snapshot: &SequenceSnapshot,
     ) -> Result<(), StateError> {
         let window = model.k.sliding_window as usize;
@@ -226,6 +241,11 @@ impl InklingState {
         )?;
         self.position = position;
         Ok(())
+    }
+
+    /// Its convolution carries cannot.
+    fn go_back(&mut self, _: Self::With<'_>, _: usize) -> Result<(), StateError> {
+        Err(StateError::SnapshotShape)
     }
 }
 

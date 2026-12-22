@@ -83,7 +83,8 @@ use super::{
     MAX_BATCHED_DECODES, MAX_VERIFY_ROWS, MuseCheckpoint, MuseError, MuseModel, MusePass,
     MuseState, Tap,
 };
-use crate::cache::residents::{Consumed, Residents, Retention, log_resume};
+use crate::cache::Prompt;
+use crate::cache::residents::{Residents, Retention, log_resume};
 use crate::image::{ImagePlacement, SequenceImage, validate_placements};
 use crate::runtime::{RuntimeConfig, RuntimeError, RuntimeStep};
 use crate::sampling::SamplingParams;
@@ -157,7 +158,7 @@ pub(crate) struct MuseRuntime {
     /// Holds nothing: this runtime publishes no snapshots.
     arena: SnapshotArena,
     /// Ended sequences a request may resume, and their checkpoints.
-    residents: Residents<MuseState, MuseCheckpoint>,
+    residents: Residents<MuseState>,
     /// A DFlash2 drafter, the most tokens it drafts a step, the fewest
     /// worth a verify pass and the least probability a draft continues at;
     /// and where a block's drafts are left.
@@ -340,11 +341,9 @@ impl MuseRuntime {
 
     /// Keep an ended sequence for a request that begins as it did.
     fn retire(&mut self, seq: Sequence) {
-        let position = seq.state.position();
         self.residents.keep(
             self.sequences.len(),
             seq.state,
-            position,
             seq.tokens,
             seq.images,
             seq.checkpoints,
@@ -356,13 +355,11 @@ impl MuseRuntime {
     fn checkpoint(
         stream: &Arc<CudaStream>,
         model: &MuseModel,
-        residents: &mut Residents<MuseState, MuseCheckpoint>,
+        residents: &mut Residents<MuseState>,
         seq: &mut Sequence,
     ) -> Result<(), RuntimeError> {
-        let state = &seq.state;
-        residents.checkpoint(state.position(), &mut seq.checkpoints, |into| {
-            Ok(state.save(stream, model, into)?)
-        })
+        residents.checkpoint(&seq.state, (stream, model), &mut seq.checkpoints)?;
+        Ok(())
     }
 
     /// One decode step for a group of at most [`MAX_BATCHED_DECODES`]
@@ -811,12 +808,12 @@ impl ModelRuntime for MuseRuntime {
         // The whole sequence's cache, reserved for its whole life.
         let full = req.full_seq_len() as usize;
         let resume = self.residents.find(
-            Consumed {
+            Prompt {
                 tokens: &prompt,
                 images: &placements,
+                blocks: &[],
             },
             full,
-            MuseState::max_seq,
         );
         // The images the prefill has still to read, encoded before any
         // cache is taken or made: an encoder on demand needs the room, and
@@ -830,15 +827,7 @@ impl ModelRuntime for MuseRuntime {
         let (state, checkpoints) = match resume {
             Some(found) => {
                 let at = found.position;
-                let (stream, model) = (&self.stream, &self.model);
-                let resident = self.residents.take(found, |state, checkpoint| {
-                    match checkpoint {
-                        Some(checkpoint) => state.rewind(stream, model, checkpoint)?,
-                        None if state.rewind_in_place(model, at) => {}
-                        None => return Err(MuseError("a resume past the rings' slack".into())),
-                    }
-                    Ok(())
-                })?;
+                let resident = self.residents.take(found, (&self.stream, &self.model))?;
                 log_resume("muse-glimmer", req.id, at, prompt.len());
                 (resident.state, resident.checkpoints)
             }

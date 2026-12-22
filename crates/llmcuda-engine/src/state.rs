@@ -59,6 +59,10 @@ use cudarc::driver::{CudaSlice, CudaStream};
 
 use llmcuda_model::config::ModelConfig;
 
+use crate::cache::Saved;
+#[cfg(feature = "qwen")]
+use crate::cache::SequenceSave;
+
 #[cfg(feature = "qwen")]
 use crate::block::attention::{AttentionBlockError, KvCache};
 #[cfg(feature = "qwen")]
@@ -743,23 +747,20 @@ impl SnapshotArena {
         self.layout.gdn_bytes()
     }
 
-    /// A snapshot at `position` whose buffers `fill` writes: the interval
-    /// `[start, position)` of every growing cache (`start` is the parent's
-    /// position, or zero) and the fixed-size state. For a sequence type
-    /// other than [`SequenceState`], which captures itself.
-    ///
-    /// `fill` must have its copies complete before it returns.
-    pub(crate) fn capture(
+    /// Room for a snapshot at `position`, chained to `parent` for the rows
+    /// before it: the interval `[start, position)` of every growing cache
+    /// (`start` is the parent's position, or zero) and the fixed-size state.
+    /// It holds nothing until a sequence is saved into it.
+    pub(crate) fn lease(
         &self,
         position: usize,
         parent: Option<Arc<SequenceSnapshot>>,
-        fill: impl FnOnce(usize, &mut [HostKvPrefix], &mut [HostGdnState]) -> Result<(), StateError>,
     ) -> Result<SequenceSnapshot, StateError> {
         let start = parent.as_ref().map_or(0, |snapshot| snapshot.position);
         if start > position || position - start > self.layout.positions {
             return Err(StateError::SnapshotShape);
         }
-        let mut buffers = self
+        let buffers = self
             .slots
             .checkout()
             .ok_or(StateError::SnapshotArenaExhausted)?;
@@ -767,16 +768,10 @@ impl SnapshotArena {
             .states
             .take()
             .ok_or(StateError::SnapshotArenaExhausted)?;
-        {
-            // Nothing else can reach this claim yet; see `snapshot`.
-            let mut held = claim.held.lock().expect("snapshot state poisoned");
-            let host = held.state.as_mut().expect("a fresh claim holds its state");
-            fill(start, &mut buffers.attention, &mut host.gdn)?;
-        }
         Ok(SequenceSnapshot {
             position,
             start,
-            row_words: self.layout.k_row + self.layout.v_row,
+            row_words: (self.layout.k_row, self.layout.v_row),
             buffers,
             state: claim,
             states: Arc::clone(&self.states),
@@ -813,8 +808,8 @@ pub(crate) type IntervalVisitor<'a> =
 pub struct SequenceSnapshot {
     position: usize,
     start: usize,
-    /// `u16` words per position across both halves of one layer.
-    row_words: usize,
+    /// `u16` words per position of one layer's keys and of its values.
+    row_words: (usize, usize),
     buffers: Lease<SnapshotBuffers>,
     /// The recurrent state at `position`, until it is given up.
     state: Arc<StateClaim<Lease<StateBuffers>>>,
@@ -827,6 +822,20 @@ pub struct SequenceSnapshot {
 impl SequenceSnapshot {
     pub fn position(&self) -> usize {
         self.position
+    }
+
+    /// Write a leased snapshot: `fill` is given where its interval starts,
+    /// the interval's rows for every growing cache and the fixed-size half.
+    /// It must have its copies complete before it returns.
+    pub(crate) fn write(
+        &mut self,
+        fill: impl FnOnce(usize, &mut [HostKvPrefix], &mut [HostGdnState]) -> Result<(), StateError>,
+    ) -> Result<(), StateError> {
+        // Nothing else can reach this claim yet: it has not been published,
+        // and only a yielded claim is reassigned.
+        let mut held = self.state.held.lock().expect("snapshot state poisoned");
+        let host = held.state.as_mut().expect("a fresh claim holds its state");
+        fill(self.start, &mut self.buffers.attention, &mut host.gdn)
     }
 
     /// Read this snapshot back: `interval(start, end, rows)` for each
@@ -867,7 +876,7 @@ impl SequenceSnapshot {
     pub fn attention_bytes(&self) -> usize {
         let own = self.buffers.attention.len()
             * (self.position - self.start)
-            * self.row_words
+            * (self.row_words.0 + self.row_words.1)
             * size_of::<u16>();
         own + self
             .parent
@@ -1022,117 +1031,6 @@ impl SequenceState {
         Ok(())
     }
 
-    /// Copy the filled prefix and recurrent state into page-locked host RAM.
-    pub(crate) fn snapshot(
-        &self,
-        stream: &Arc<CudaStream>,
-        arena: &SnapshotArena,
-        parent: Option<Arc<SequenceSnapshot>>,
-    ) -> Result<SequenceSnapshot, StateError> {
-        let start = parent.as_ref().map_or(0, |snapshot| snapshot.position);
-        if start > self.position {
-            return Err(StateError::SnapshotShape);
-        }
-        if self.position - start > arena.layout.positions
-            || self
-                .kv
-                .first()
-                .is_some_and(|cache| cache.row_words() != (arena.layout.k_row, arena.layout.v_row))
-        {
-            return Err(StateError::SnapshotShape);
-        }
-        let mut buffers = arena
-            .slots
-            .checkout()
-            .ok_or(StateError::SnapshotArenaExhausted)?;
-        let claim = arena
-            .states
-            .take()
-            .ok_or(StateError::SnapshotArenaExhausted)?;
-        if buffers.attention.len() != self.kv.len() {
-            return Err(StateError::SnapshotShape);
-        }
-        for (cache, prefix) in self.kv.iter().zip(&mut buffers.attention) {
-            cache.snapshot_range_into(stream, start, self.position, prefix)?;
-        }
-        {
-            // Nothing else can reach this claim yet: it was created above and
-            // has not been published, and only a yielded claim is reassigned.
-            let mut held = claim.held.lock().expect("snapshot state poisoned");
-            let host = held.state.as_mut().expect("a fresh claim holds its state");
-            if host.gdn.len() != self.gdn.len() {
-                return Err(StateError::SnapshotShape);
-            }
-            for (state, host) in self.gdn.iter().zip(&mut host.gdn) {
-                let conv = Cuda::host_len(&host.conv);
-                Cuda::copy_to_pinned(stream, &state.conv, 0, &mut host.conv, 0, conv)?;
-                let recurrent = Cuda::host_len(&host.recurrent);
-                Cuda::copy_to_pinned(
-                    stream,
-                    &state.recurrent,
-                    0,
-                    &mut host.recurrent,
-                    0,
-                    recurrent,
-                )?;
-            }
-            Cuda::synchronize(stream)?;
-        }
-        Ok(SequenceSnapshot {
-            position: self.position,
-            start,
-            row_words: arena.layout.k_row + arena.layout.v_row,
-            buffers,
-            state: claim,
-            states: Arc::clone(&arena.states),
-            gdn_bytes: arena.layout.gdn_bytes(),
-            next_token: None,
-            parent,
-        })
-    }
-
-    /// Restore a snapshot created on this or another CUDA context.
-    pub fn restore(
-        &mut self,
-        stream: &Arc<CudaStream>,
-        snapshot: &SequenceSnapshot,
-    ) -> Result<(), StateError> {
-        if snapshot.position > self.max_seq || snapshot.buffers.attention.len() != self.kv.len() {
-            return Err(StateError::SnapshotShape);
-        }
-        // The lock is held across the copies and the synchronize that
-        // completes them, so the pinned buffers cannot be handed to another
-        // snapshot while the driver is still reading them.
-        let held = snapshot.state.held.lock().expect("snapshot state poisoned");
-        let host = held
-            .state
-            .as_ref()
-            .ok_or(StateError::SnapshotStateReleased)?;
-        if host.gdn.len() != self.gdn.len() {
-            return Err(StateError::SnapshotShape);
-        }
-        self.restore_attention_chain(stream, snapshot)?;
-        for (state, host) in self.gdn.iter_mut().zip(&host.gdn) {
-            let (conv, recurrent) = (Cuda::host_len(&host.conv), Cuda::host_len(&host.recurrent));
-            if state.conv.len() != conv || state.recurrent.len() != recurrent {
-                return Err(StateError::SnapshotShape);
-            }
-            Cuda::copy_from_pinned(stream, &host.conv, 0, &mut state.conv, 0, conv)?;
-            Cuda::copy_from_pinned(
-                stream,
-                &host.recurrent,
-                0,
-                &mut state.recurrent,
-                0,
-                recurrent,
-            )?;
-        }
-        self.position = snapshot.position;
-        self.publish_position(stream)?;
-        Cuda::synchronize(stream)?;
-        Ok(())
-    }
-
     fn restore_attention_chain(
         &mut self,
         stream: &Arc<CudaStream>,
@@ -1219,6 +1117,110 @@ impl SequenceState {
     /// claiming positions that no cache actually holds.
     pub(crate) fn advance(&mut self, tokens: usize) {
         self.position += tokens;
+    }
+}
+
+impl Saved for SequenceSnapshot {
+    fn position(&self) -> usize {
+        self.position
+    }
+}
+
+#[cfg(feature = "qwen")]
+impl SequenceSave for SequenceState {
+    type With<'a> = &'a Arc<CudaStream>;
+    type Saved = SequenceSnapshot;
+    type Error = StateError;
+
+    fn position(&self) -> usize {
+        self.position
+    }
+
+    fn max_seq(&self) -> usize {
+        self.max_seq
+    }
+
+    /// Copy the filled prefix and recurrent state into page-locked host RAM.
+    fn save(
+        &self,
+        stream: &Arc<CudaStream>,
+        into: &mut SequenceSnapshot,
+    ) -> Result<(), StateError> {
+        let position = self.position;
+        let mut rows = self.kv.iter().map(KvCache::row_words);
+        if into.position != position || rows.any(|words| words != into.row_words) {
+            return Err(StateError::SnapshotShape);
+        }
+        into.write(|start, attention, states| {
+            if attention.len() != self.kv.len() || states.len() != self.gdn.len() {
+                return Err(StateError::SnapshotShape);
+            }
+            for (cache, prefix) in self.kv.iter().zip(attention) {
+                cache.snapshot_range_into(stream, start, position, prefix)?;
+            }
+            for (state, host) in self.gdn.iter().zip(states) {
+                let conv = Cuda::host_len(&host.conv);
+                Cuda::copy_to_pinned(stream, &state.conv, 0, &mut host.conv, 0, conv)?;
+                let recurrent = Cuda::host_len(&host.recurrent);
+                Cuda::copy_to_pinned(
+                    stream,
+                    &state.recurrent,
+                    0,
+                    &mut host.recurrent,
+                    0,
+                    recurrent,
+                )?;
+            }
+            Cuda::synchronize(stream)?;
+            Ok(())
+        })
+    }
+
+    /// Restore a snapshot created on this or another CUDA context.
+    fn restore(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        snapshot: &SequenceSnapshot,
+    ) -> Result<(), StateError> {
+        if snapshot.position > self.max_seq || snapshot.buffers.attention.len() != self.kv.len() {
+            return Err(StateError::SnapshotShape);
+        }
+        // The lock is held across the copies and the synchronize that
+        // completes them, so the pinned buffers cannot be handed to another
+        // snapshot while the driver is still reading them.
+        let held = snapshot.state.held.lock().expect("snapshot state poisoned");
+        let host = held
+            .state
+            .as_ref()
+            .ok_or(StateError::SnapshotStateReleased)?;
+        if host.gdn.len() != self.gdn.len() {
+            return Err(StateError::SnapshotShape);
+        }
+        self.restore_attention_chain(stream, snapshot)?;
+        for (state, host) in self.gdn.iter_mut().zip(&host.gdn) {
+            let (conv, recurrent) = (Cuda::host_len(&host.conv), Cuda::host_len(&host.recurrent));
+            if state.conv.len() != conv || state.recurrent.len() != recurrent {
+                return Err(StateError::SnapshotShape);
+            }
+            Cuda::copy_from_pinned(stream, &host.conv, 0, &mut state.conv, 0, conv)?;
+            Cuda::copy_from_pinned(
+                stream,
+                &host.recurrent,
+                0,
+                &mut state.recurrent,
+                0,
+                recurrent,
+            )?;
+        }
+        self.position = snapshot.position;
+        self.publish_position(stream)?;
+        Cuda::synchronize(stream)?;
+        Ok(())
+    }
+
+    /// Its recurrent layers cannot.
+    fn go_back(&mut self, _: &Arc<CudaStream>, _: usize) -> Result<(), StateError> {
+        Err(StateError::SnapshotShape)
     }
 }
 

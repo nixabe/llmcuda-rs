@@ -81,7 +81,8 @@ use super::{
     Qwen4State, next_piece, serving_widths,
 };
 use super::{MAX_BATCHED_DECODES, SERVING_GROUP_PASSES, SERVING_PASS_ROWS};
-use crate::cache::residents::{Consumed, Residents, Retention, log_resume};
+use crate::cache::Prompt;
+use crate::cache::residents::{Residents, Retention, log_resume};
 use crate::image::{ImagePlacement, SequenceImage, validate_placements};
 use crate::runtime::{RuntimeConfig, RuntimeError, RuntimeStep};
 use crate::sampling::SamplingParams;
@@ -165,7 +166,7 @@ pub(crate) struct Qwen4Runtime {
     /// Holds nothing: this runtime publishes no snapshots.
     arena: SnapshotArena,
     /// Ended sequences a request may resume, and their checkpoints.
-    residents: Residents<Qwen4State, Qwen4Checkpoint, Dflash2Context>,
+    residents: Residents<Qwen4State, Dflash2Context>,
     /// Tokens the MTP block drafts a decode step, none without it.
     drafts: usize,
     /// Fewest drafts worth a window, and the least probability the block
@@ -400,11 +401,9 @@ impl Qwen4Runtime {
 
     /// Keep an ended sequence for a request that begins as it did.
     fn retire(&mut self, seq: Sequence) {
-        let position = seq.state.position();
         self.residents.keep(
             self.sequences.len(),
             seq.state,
-            position,
             seq.tokens,
             seq.images,
             seq.checkpoints,
@@ -415,13 +414,11 @@ impl Qwen4Runtime {
     /// Save `seq`'s carried state when it stands on a retention boundary.
     fn checkpoint(
         stream: &Arc<CudaStream>,
-        residents: &mut Residents<Qwen4State, Qwen4Checkpoint, Dflash2Context>,
+        residents: &mut Residents<Qwen4State, Dflash2Context>,
         seq: &mut Sequence,
     ) -> Result<(), RuntimeError> {
-        let state = &seq.state;
-        residents.checkpoint(state.position(), &mut seq.checkpoints, |into| {
-            Ok(state.save(stream, into)?)
-        })
+        residents.checkpoint(&seq.state, stream, &mut seq.checkpoints)?;
+        Ok(())
     }
 
     /// Run `tokens` through the pass built for exactly that many — or for a
@@ -757,21 +754,17 @@ impl ModelRuntime for Qwen4Runtime {
         // The whole sequence's cache, reserved for its whole life.
         let full = req.full_seq_len() as usize;
         let resume = self.residents.find(
-            Consumed {
+            Prompt {
                 tokens: &prompt,
                 images: &placements,
+                blocks: &[],
             },
             full,
-            Qwen4State::max_seq,
         );
         let (state, checkpoints, kept_context) = match resume {
             Some(found) => {
                 let at = found.position;
-                let stream = &self.stream;
-                let mut resident = self.residents.take(found, |state, checkpoint| {
-                    let checkpoint = checkpoint.expect("this model resumes at checkpoints only");
-                    state.rewind(stream, checkpoint)
-                })?;
+                let mut resident = self.residents.take(found, &self.stream)?;
                 log_resume("qwen4exp", req.id, at, prompt.len());
                 // The drafter's context for the positions before it, which
                 // a checkpoint does not hold; one that cannot go back is

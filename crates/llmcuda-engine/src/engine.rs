@@ -9,23 +9,24 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use parking_lot::{Mutex, MutexGuard, RwLock};
+use parking_lot::{Mutex, MutexGuard};
 use smallvec::SmallVec;
 use tracing::{debug, warn};
 
 use llmcuda_cache::config::CacheConfig;
-use llmcuda_cache::pool::BlockId;
-use llmcuda_cache::radix::{BlockHash, PrefixBlock, RadixTree};
+use llmcuda_cache::radix::{BlockHash, RadixTree};
 use llmcuda_model::ModelConfig;
 use llmcuda_sched::config::SchedulerConfig;
 use llmcuda_sched::error::AdmissionError;
 use llmcuda_sched::request::{NewRequest, RequestId};
 
-use crate::prefix::{SequenceChain, SharedSnapshots};
+use crate::cache::shared::SharedPrefixes;
+use crate::cache::{PrefixCache, Prompt};
+use crate::prefix::SequenceChain;
 use crate::router::{Routed, RouterConfig, RoutingError, WorkerLoad, route};
 use crate::runtime::{DeviceStep, RuntimeError};
 use crate::sampling::SamplingParams;
-use crate::state::{ResumeHold, SequenceSnapshot};
+use crate::state::SequenceSnapshot;
 use crate::worker::{ServingConfig, Worker, WorkerExecutionError, WorkerId};
 use llmcuda_grammar::ToolConstraint;
 
@@ -114,15 +115,9 @@ pub struct Engine {
     /// was unchanged at 12.1 ms, which is why this went unnoticed for so
     /// long — the cost is entirely in the tail. See `docs/BENCHMARKS.md`.
     workers: Vec<Mutex<Worker>>,
-    /// The shared prefix cache.
-    ///
-    /// This is the project's one structural advantage over three separate
-    /// `llama-server` processes: a radix tree in one address space, behind an
-    /// `RwLock`, with no serialization format, no filenames, and no tmpfs.
-    /// See `docs/ARCHITECTURE.md`.
-    prefix_tree: Arc<RadixTree>,
+    /// What every worker can resume from.
+    prefixes: SharedPrefixes,
     router: RouterConfig,
-    snapshots: RwLock<SharedSnapshots>,
     /// What names each live sequence's blocks, extended as it generates.
     ///
     /// Keyed by worker as well as request, so a driver thread only ever
@@ -145,11 +140,7 @@ pub struct Engine {
     /// This is held across scoring and admission only. It never covers a GPU
     /// step, so the driver loops never wait on it.
     placement: Mutex<()>,
-    max_prefix_nodes: usize,
     block_size: u32,
-    /// Tokens between retention boundaries, the only places a recurrent
-    /// state is ever taken.
-    retention_interval: u32,
     /// Snapshot slots each worker must keep free for its own live sequences.
     ///
     /// One per concurrent sequence, which is exactly enough that every live
@@ -171,8 +162,6 @@ impl Engine {
         gdn_slots_per_worker: u32,
         router: RouterConfig,
     ) -> Self {
-        let prefix_tree = Arc::new(RadixTree::new(cache.attention_block_size()));
-
         let workers = device_ordinals
             .iter()
             .enumerate()
@@ -190,15 +179,16 @@ impl Engine {
 
         Self {
             workers,
-            prefix_tree,
+            prefixes: SharedPrefixes::new(
+                cache.attention_block_size(),
+                cache.gdn_retention_interval(),
+                attention_blocks_per_worker as usize,
+            ),
             router,
-            snapshots: RwLock::new(SharedSnapshots::default()),
             request_chains: Mutex::new(HashMap::new()),
             request_refs: Mutex::new(HashMap::new()),
             placement: Mutex::new(()),
-            max_prefix_nodes: attention_blocks_per_worker as usize,
             block_size: cache.attention_block_size(),
-            retention_interval: cache.gdn_retention_interval(),
             slot_reserve: gdn_slots_per_worker as usize,
         }
     }
@@ -210,7 +200,7 @@ impl Engine {
 
     /// The shared prefix cache.
     pub fn prefix_tree(&self) -> &Arc<RadixTree> {
-        &self.prefix_tree
+        self.prefixes.tree()
     }
 
     /// Lock one worker.
@@ -228,71 +218,24 @@ impl Engine {
     /// inspected and logged. The prefix match is looked up once, in the shared
     /// tree, and is already truncated to a retention boundary.
     pub fn score_workers(&self, req: &NewRequest, block_hashes: &[BlockHash]) -> Vec<WorkerLoad> {
-        let matched = self.prefix_tree.match_prefix(block_hashes);
-        // Credit the resume point, not `matched_tokens`. The attention match
-        // may run further, but recurrent state is only resumable where a
-        // snapshot still holds one, and 30 of 40 layers hold recurrent
-        // state — so prefill genuinely restarts there. Scoring the longer
-        // attention match would overstate the saving and route toward a
-        // worker that cannot actually deliver it. See `docs/CACHE.md`.
-        let usable = {
-            let snapshots = self.snapshots.read();
-            self.resume_candidates(block_hashes, matched.blocks.len())
-                .find(|&(_, hash)| snapshots.peek(hash).is_some_and(|s| s.has_state()))
-                .map_or(0, |(tokens, _)| tokens)
+        let prompt = Prompt {
+            tokens: &[],
+            images: &[],
+            blocks: block_hashes,
         };
+        let usable = self
+            .prefixes
+            .held(prompt, req.full_seq_len() as usize)
+            .resume;
+        self.worker_loads(usable, req)
+    }
+
+    /// Every worker's load for a request that resumes at `usable`.
+    fn worker_loads(&self, usable: usize, req: &NewRequest) -> Vec<WorkerLoad> {
         self.workers
             .iter()
-            .map(|worker| worker.lock().load_for(usable, req))
+            .map(|worker| worker.lock().load_for(usable as u32, req))
             .collect()
-    }
-
-    fn retention_floor(&self, tokens: u32) -> u32 {
-        match self.retention_interval {
-            0 => 0,
-            interval => tokens / interval * interval,
-        }
-    }
-
-    /// Every place a request matching `matched_blocks` of `hashes` could
-    /// resume, deepest first, as `(tokens, hash of the block ending there)`.
-    ///
-    /// The tree marks the snapshot each publication ended on, but a snapshot
-    /// keeps its attention rows longer than its recurrent state, and the
-    /// deepest marked node is often one that has given its state up. Walking
-    /// the boundaries back finds the deepest that has not, rather than
-    /// treating one stale marker as no match at all.
-    fn resume_candidates<'a>(
-        &self,
-        hashes: &'a [BlockHash],
-        matched_blocks: usize,
-    ) -> impl Iterator<Item = (u32, BlockHash)> + 'a {
-        let block = self.block_size.max(1);
-        let interval = self.retention_interval;
-        (1..=matched_blocks.min(hashes.len()))
-            .rev()
-            .map(move |blocks| (blocks as u32 * block, hashes[blocks - 1]))
-            .filter(move |&(tokens, _)| interval > 0 && tokens.is_multiple_of(interval))
-    }
-
-    /// Claim the deepest snapshot this prompt can resume from, holding its
-    /// recurrent state so it can be neither reassigned nor released before
-    /// the restore — which happens when the worker starts the request, not
-    /// when it is admitted.
-    fn claim_resume_point(
-        &self,
-        hashes: &[BlockHash],
-        matched_blocks: usize,
-    ) -> Option<ResumeHold> {
-        let mut snapshots = self.snapshots.write();
-        self.resume_candidates(hashes, matched_blocks)
-            .find_map(|(_, hash)| {
-                // Held before it is counted as use: a snapshot without its
-                // state is not a hit, and must not look recently used.
-                let hold = ResumeHold::new(Arc::clone(snapshots.peek(hash)?))?;
-                snapshots.take_for_reuse(hash);
-                Some(hold)
-            })
     }
 
     /// Cap a caller's speculative output ceiling at one slot's share.
@@ -473,9 +416,15 @@ impl Engine {
         // choosing a worker, so it is inside the routing lock too: two
         // handlers that both matched the same prefix must not both take it.
         let _routing = self.placement.lock();
-        let matched = self.prefix_tree.match_prefix(chain.hashes());
+        let asked = Prompt {
+            tokens: &prompt,
+            images: &placements,
+            blocks: chain.hashes(),
+        };
+        let held = self.prefixes.held(asked, req.full_seq_len() as usize);
         let snapshot = self
-            .claim_resume_point(chain.hashes(), matched.blocks.len())
+            .prefixes
+            .claim(chain.hashes())
             // A snapshot covering the *whole* prompt supplies the first
             // output token through its recorded `next_token`. That inherited
             // token is only right when this request is greedy and the
@@ -491,9 +440,9 @@ impl Engine {
         let resumed = snapshot
             .as_ref()
             .map_or(0, |hold| hold.snapshot().position());
-        let shared = self.retention_floor(matched.matched_tokens) as usize;
+        let shared = self.prefixes.retention_floor(held.matched);
         chain.set_junction((shared > resumed).then_some(shared));
-        let loads = self.score_workers(&req, chain.hashes());
+        let loads = self.worker_loads(held.resume, &req);
         let Routed {
             worker,
             score,
@@ -514,7 +463,7 @@ impl Engine {
         let referenced = matched_tokens as usize / self.block_size as usize;
         if referenced > 0 {
             let hashes = chain.hashes()[..referenced].to_vec();
-            self.prefix_tree.incr_ref_chain(&hashes);
+            self.prefixes.tree().incr_ref_chain(&hashes);
             self.request_refs.lock().insert((worker, request), hashes);
         }
         self.request_chains.lock().insert((worker, request), chain);
@@ -586,7 +535,7 @@ impl Engine {
         };
         self.request_chains.lock().remove(&(worker, request));
         if let Some(hashes) = self.request_refs.lock().remove(&(worker, request)) {
-            self.prefix_tree.decr_ref_chain(&hashes);
+            self.prefixes.tree().decr_ref_chain(&hashes);
         }
         self.worker(worker)
             .is_some_and(|mut worker| worker.cancel(request))
@@ -661,16 +610,10 @@ impl Engine {
         // that sequence's retention off permanently.
         if let Some(slots) = slots {
             let reserve = self.slot_reserve;
-            if !self.snapshots.write().reclaim_for(
-                worker,
-                reserve,
-                || slots.available(),
-                // An entry leaving the cache is one nothing resumes from
-                // again, but a later snapshot of the same sequence may keep
-                // it alive for its attention rows. Its recurrent state is
-                // what the next live sequence is waiting for.
-                |dropped| dropped.release_state(),
-            ) {
+            if !self
+                .prefixes
+                .reclaim_for(worker, reserve, || slots.available())
+            {
                 return Ok(false);
             }
         }
@@ -678,29 +621,7 @@ impl Engine {
             snapshot.keep_state();
         }
 
-        let blocks = hashes.len();
-        let prefix: Vec<PrefixBlock> = hashes
-            .iter()
-            .enumerate()
-            .map(|(index, &hash)| PrefixBlock {
-                hash,
-                block: BlockId(index as u32),
-                gdn_snapshot: (index + 1 == blocks).then_some(BlockId(0)),
-            })
-            .collect();
-        let leaf = prefix.last().expect("non-zero snapshot has a leaf").hash;
-        self.prefix_tree.insert(&prefix);
-        self.snapshots.write().publish(leaf, worker, snapshot);
-        let excess = self.prefix_tree.len().saturating_sub(self.max_prefix_nodes);
-        if excess > 0 {
-            let evicted = self.prefix_tree.evict_unreferenced_entries(excess);
-            let mut snapshots = self.snapshots.write();
-            for entry in evicted {
-                if let Some(dropped) = snapshots.remove(entry.hash) {
-                    dropped.release_state();
-                }
-            }
-        }
+        self.prefixes.publish(hashes, worker, snapshot);
         Ok(true)
     }
 
@@ -773,7 +694,7 @@ impl Engine {
             self.request_chains.lock().remove(&(worker, *request));
             let hashes = self.request_refs.lock().remove(&(worker, *request));
             if let Some(hashes) = hashes {
-                self.prefix_tree.decr_ref_chain(&hashes);
+                self.prefixes.tree().decr_ref_chain(&hashes);
             }
         }
         Ok(())
@@ -812,8 +733,8 @@ impl core::fmt::Debug for Engine {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Engine")
             .field("workers", &self.workers.len())
-            .field("prefix_tree_nodes", &self.prefix_tree.len())
-            .field("shared_snapshots", &self.snapshots.read().len())
+            .field("prefix_tree_nodes", &self.prefixes.tree().len())
+            .field("shared_snapshots", &self.prefixes.snapshot_count())
             .field("router", &self.router)
             .finish()
     }
@@ -822,6 +743,8 @@ impl core::fmt::Debug for Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use llmcuda_cache::pool::BlockId;
+    use llmcuda_cache::radix::PrefixBlock;
     use llmcuda_model::ModelConfig;
 
     /// A small pool, so capacity limits are reachable in a test.
@@ -1006,17 +929,17 @@ mod tests {
     fn cancellation_removes_a_waiting_request_from_its_worker() {
         let e = engine(1024);
         let hash = 11;
-        e.prefix_tree.insert(&[PrefixBlock {
+        e.prefix_tree().insert(&[PrefixBlock {
             hash,
             block: BlockId(0),
             gdn_snapshot: None,
         }]);
         let placement = e.place(req(77, 2048, 16), &[]).unwrap();
-        e.prefix_tree.incr_ref_chain(&[hash]);
+        e.prefix_tree().incr_ref_chain(&[hash]);
         e.request_refs
             .lock()
             .insert((placement.worker, placement.request), vec![hash]);
-        assert_eq!(e.prefix_tree.ref_count(hash), 1);
+        assert_eq!(e.prefix_tree().ref_count(hash), 1);
         assert!(
             e.worker(placement.worker)
                 .unwrap()
@@ -1024,7 +947,7 @@ mod tests {
                 .is_waiting(placement.request)
         );
         assert!(e.cancel(placement.request));
-        assert_eq!(e.prefix_tree.ref_count(hash), 0);
+        assert_eq!(e.prefix_tree().ref_count(hash), 0);
         assert!(
             !e.worker(placement.worker)
                 .unwrap()

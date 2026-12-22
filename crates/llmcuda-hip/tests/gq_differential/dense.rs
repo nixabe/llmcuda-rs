@@ -193,9 +193,16 @@ fn wave_matrix_products_match_the_reference_in_every_format() {
     let all: Vec<Format> = formats.iter().map(|&ty| format(ty)).collect();
     let kernels = GqKernels::new(&ctx, &all, &[]).expect("compiles");
     let mut rng = Rng(29);
-    // Neither a whole number of row blocks (128) nor of token blocks (64).
-    let (rows, cols) = (200, 512);
+    // Neither a whole number of row blocks (128) nor of token tiles (64),
+    // past one block of tokens (512), and where the format's block allows
+    // it, not a whole number of the kernel's turns (128 `k`).
+    let rows = 200;
     for ty in formats {
+        let cols = if format(ty).block_size() == 32 {
+            480
+        } else {
+            512
+        };
         let bytes = random_blocks(ty, rows, cols, &mut rng);
         let w = llmcuda_kernels::quant::dequantize_tensor(ty, &bytes).expect("decodes");
         let dw = Hip::upload(&stream, &bytes).expect("upload");
@@ -206,7 +213,7 @@ fn wave_matrix_products_match_the_reference_in_every_format() {
             cols,
         };
         assert!(kernels.has_mma(&m));
-        for ncols in [9usize, 70] {
+        for ncols in [9usize, 70, 530] {
             let x: Vec<f32> = (0..ncols * cols).map(|_| rng.uniform()).collect();
             let dx = Hip::upload(&stream, &x).expect("upload");
             // Accumulated into what is there, a column every rows + 3.

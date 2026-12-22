@@ -3,9 +3,9 @@
 // The prefill counterpart of gq.h's vector dots. gq.h reads a weight row
 // once a column it is contracted with, a wave a row: right for a decode
 // step's one column, and a pass of 512 columns reads each row 64 times. Here
-// each lane decodes eight consecutive values of one weight row to binary16
-// (the B operand of `wm_mma`, wmma.h) and one wave contracts them with 64
-// tokens' activations in binary16 (the A operand), into fp32. The
+// a block decodes its weight rows to binary16 (the B operand of `wm_mma`,
+// wmma.h) once and its waves contract them with up to 512 tokens'
+// activations in binary16 (the A operand), into fp32. The
 // activations are not quantized: these products agree with a float GEMM
 // over the dequantized weight to binary16 rounding of each operand, where
 // gq.h's agree with llama.cpp's int8 arithmetic.
@@ -21,8 +21,8 @@
 // IQ1 pair has one.
 //
 // Two shapes:
-//   gq_mma_dense_T     dst[m][n] (+)= sum_k x[m][k] w[n][k], a block 128
-//                      tokens by 128 rows, four waves of 128 by 32;
+//   gq_mma_dense_T     dst[m][n] (+)= sum_k x[m][k] w[n][k], a block 512
+//                      tokens by 128 rows, sixteen waves of 64 by 64;
 //   gq_mma_{gate_up,down}_T
 //                      the routed experts over the sort's chunks at width
 //                      64: a block one chunk by 64 rows of two stacks or
@@ -30,9 +30,11 @@
 //                      time, `silu(gate) * up` or the product, stored by
 //                      pair as gq.h's expert kernels store.
 
-#define GQ_MMA_ROWS 128   // weight rows a block
-#define GQ_MMA_TOKENS 128  // tokens a dense block, and each of its waves' (gq/mod.rs)
-#define GQ_MMA_NT 2        // sixteen-row weight operands a wave of the dense product
+// The dense block's shape comes before this file (gq/mod.rs):
+//   GQ_MMA_TW      token tiles, the waves that share a row's decoding
+//   GQ_MMA_RW      row tiles
+//   GQ_MMA_TOKENS  tokens a wave
+//   GQ_MMA_NT      sixteen-row weight operands a wave
 #define GQ_MMA_CHUNK 64   // pairs a chunk of the grouped products, at most
 
 __device__ __forceinline__ float gq_h2f(half h) { return (float)h; }
@@ -242,6 +244,145 @@ __device__ __forceinline__ wm_v8h gq_weights8(const uint8_t* __restrict__ row, i
   return h;
 }
 
+// Two binary16 values, and the packed arithmetic on them.
+typedef _Float16 gq_h2 __attribute__((ext_vector_type(2)));
+
+// Eight signed grid magnitudes times `mul` times `d`, as binary16. The
+// magnitudes are bytes of `g` (at most 62), negated where `signs` has a
+// bit; `mag * mul` is an integer below 2,048, so exact in binary16, and
+// the product with `d` is the one rounding: what gq_deq8's fp32 product,
+// exact there, rounds to.
+__device__ __forceinline__ wm_v8h gq_grid8(unsigned lo, unsigned hi, unsigned signs, gq_h2 mul,
+                                           gq_h2 d) {
+  const gq_h2 bias = {(_Float16)1024.0f, (_Float16)1024.0f};
+  unsigned out[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const unsigned g = i < 2 ? lo : hi;
+    // A byte `u` under 0x64 is the binary16 1024 + u.
+    const unsigned u = __builtin_amdgcn_perm(0x64646464u, g, (i & 1) ? 0x04030402u : 0x04010400u);
+    const gq_h2 v = (__builtin_bit_cast(gq_h2, u) - bias) * mul * d;
+    const unsigned b = signs >> (2 * i);
+    out[i] = __builtin_bit_cast(unsigned, v) ^ (((b & 1u) << 15) | ((b & 2u) << 30));
+  }
+  return __builtin_bit_cast(wm_v8h, out);
+}
+
+// The thirty-two values `row[k..k + 32]`, `k` a multiple of 32, as four
+// operands' eights: the same values as four of gq_weights8. In two halves,
+// `load` the codes and `unpack` them, so that a kernel can have the next
+// codes on their way while it contracts the last. A format without its
+// own reads as it unpacks.
+template <int T>
+struct gq_codes32 {
+  const uint8_t* row;
+  int k;
+  __device__ __forceinline__ void load(const uint8_t* __restrict__ r, int k_) {
+    row = r;
+    k = k_;
+  }
+  __device__ __forceinline__ void unpack(wm_v8h* out) const {
+#pragma unroll
+    for (int l = 0; l < 4; ++l) out[l] = gq_weights8<T>(row, k / 32 * 32 + 8 * l);
+  }
+};
+
+template <>
+struct gq_codes32<21> {  // IQ3_S
+  unsigned qs[2], signs, h, sc, ib32;
+  _Float16 d;
+  __device__ __forceinline__ void load(const uint8_t* __restrict__ row, int k) {
+    const block_iq3_s* b = (const block_iq3_s*)row + k / QK_K;
+    ib32 = (k % QK_K) / 32;
+    __builtin_memcpy(qs, b->qs + 8 * ib32, 8);
+    signs = gq_u32(b->signs + 4 * ib32);
+    h = b->qh[ib32];
+    sc = b->scales[ib32 / 2];
+    d = b->d;
+  }
+  __device__ __forceinline__ void unpack(wm_v8h* out) const {
+    const _Float16 mul = (_Float16)(int)(1 + 2 * ((sc >> (4 * (ib32 % 2))) & 0xF));
+    const gq_h2 mul2 = {mul, mul}, d2 = {d, d};
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+      const unsigned q = qs[l / 2] >> (16 * (l & 1));
+      const unsigned i1 = (q & 0xFF) | ((h << (8 - 2 * l)) & 256);
+      const unsigned i2 = ((q >> 8) & 0xFF) | ((h << (7 - 2 * l)) & 256);
+      out[l] = gq_grid8(hg_iq3s_grid[i1], hg_iq3s_grid[i2], signs >> (8 * l), mul2, d2);
+    }
+  }
+};
+
+template <>
+struct gq_codes32<18> {  // IQ3_XXS
+  unsigned qs[2], aux;
+  _Float16 d;
+  __device__ __forceinline__ void load(const uint8_t* __restrict__ row, int k) {
+    const block_iq3_xxs* b = (const block_iq3_xxs*)row + k / QK_K;
+    const int ib32 = (k % QK_K) / 32;
+    __builtin_memcpy(qs, b->qs + 8 * ib32, 8);
+    aux = gq_u32(b->qs + QK_K / 4 + 4 * ib32);
+    d = b->d;
+  }
+  __device__ __forceinline__ void unpack(wm_v8h* out) const {
+    // (0.5 + s) * 0.5 = (1 + 2 s) / 4, and a magnitude's product with it
+    // is a quarter of an integer below 2,048: still exact.
+    const _Float16 mul = (_Float16)(int)(1 + 2 * (aux >> 28)) * (_Float16)0.25f;
+    const gq_h2 mul2 = {mul, mul}, d2 = {d, d};
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+      const unsigned q = qs[l / 2] >> (16 * (l & 1));
+      const unsigned s7 = (aux >> (7 * l)) & 127;
+      // hg_ksigns_iq2xs: the seven bits, and their parity as the eighth.
+      const unsigned signs = s7 | ((__builtin_popcount(s7) & 1) << 7);
+      out[l] = gq_grid8(hg_iq3xxs_grid[q & 0xFF], hg_iq3xxs_grid[(q >> 8) & 0xFF], signs, mul2, d2);
+    }
+  }
+};
+
+template <>
+struct gq_codes32<12> {  // Q4_K
+  unsigned qs[8], sc[3];
+  int g, sub;
+  half2 dm;
+  __device__ __forceinline__ void load(const uint8_t* __restrict__ row, int k) {
+    const block_q4_K* b = (const block_q4_K*)row + k / QK_K;
+    const int e = k % QK_K;
+    g = e / 64;
+    sub = (e % 64) / 32;
+    __builtin_memcpy(qs, b->qs + 32 * g, 32);
+    __builtin_memcpy(sc, b->scales, 12);
+    dm = b->dm;
+  }
+  __device__ __forceinline__ void unpack(wm_v8h* out) const {
+    // The eight 6-bit (scale, min) pairs, by words: four pairs' low six
+    // bits a word, the last four pairs' split between nibbles and tops.
+    const int j = 2 * g + sub, sh = 8 * (j & 3);
+    unsigned s6, m6;
+    if (j < 4) {
+      s6 = (sc[0] >> sh) & 63;
+      m6 = (sc[1] >> sh) & 63;
+    } else {
+      s6 = ((sc[2] >> sh) & 0xF) | (((sc[0] >> (sh + 6)) & 3) << 4);
+      m6 = ((sc[2] >> (sh + 4)) & 0xF) | (((sc[1] >> (sh + 6)) & 3) << 4);
+    }
+    const float d1 = gq_h2f(dm.x) * (float)s6, m1 = gq_h2f(dm.y) * (float)m6;
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+      wm_v8h v;
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        const unsigned q = (qs[2 * l + i] >> (4 * sub)) & 0x0F0F0F0Fu;
+        v[4 * i] = (_Float16)(d1 * (float)(q & 0xFF) - m1);
+        v[4 * i + 1] = (_Float16)(d1 * (float)((q >> 8) & 0xFF) - m1);
+        v[4 * i + 2] = (_Float16)(d1 * (float)((q >> 16) & 0xFF) - m1);
+        v[4 * i + 3] = (_Float16)(d1 * (float)((q >> 24) & 0xFF) - m1);
+      }
+      out[l] = v;
+    }
+  }
+};
+
 // `ncols` columns of `K` fp32 values, one every `ldx`, rounded to binary16
 // into `h`, a column every `K`. A thread eight values; `K` a multiple of 8.
 extern "C" __global__ void gq_to_half(const float* __restrict__ x, long long ldx, int K,
@@ -268,6 +409,18 @@ __device__ __forceinline__ wm_v8h gq_act8(const float* __restrict__ x) {
 
 // dst[m][n] (+)= sum_k x[m][k] w[n][k] for M tokens and N rows of K.
 //
+// Decoding the weights is what a low-bit product costs, so a block decodes
+// each of its rows once for all of its tokens. Its waves are GQ_MMA_TW
+// token tiles by GQ_MMA_RW row tiles; of every GQ_MMA_TW steps of sixteen
+// `k`, the waves of a row tile decode one each into shared memory, and
+// then each contracts all of them with its own tokens. There are two
+// buffers, so that a barrier a turn is enough: what a turn writes was last
+// read in the turn before the last barrier. A wave with no tokens of its
+// own decodes its share and contracts nothing.
+//
+// Each output's sum runs over `k` in order whatever the block's shape, so
+// its bits do not depend on it.
+//
 // `x` is binary16, or with `f32x` the fp32 values themselves, rounded here
 // as gq_to_half rounds them: for a matrix of one block of rows, whose
 // input no wave would convert twice, and a pass to convert it first is a
@@ -277,32 +430,67 @@ __device__ __forceinline__ void gq_mma_dense(const uint8_t* __restrict__ w, long
                                              const void* __restrict__ x, long long ldx,
                                              float* __restrict__ dst, long long ldd, int M,
                                              int N, int K, int add, int f32x) {
-  constexpr int MT = GQ_MMA_TOKENS / 16, NT = GQ_MMA_NT;
+  constexpr int MT = GQ_MMA_TOKENS / 16, NT = GQ_MMA_NT, TW = GQ_MMA_TW, RW = GQ_MMA_RW;
+  __shared__ wm_v8h dec[2][TW][RW][NT][32];
   const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+  const int tw = wave % TW, rw = wave / TW;
   const int line = wm_line(lane), half_ = wm_half(lane);
-  const int m0 = blockIdx.y * GQ_MMA_TOKENS;
-  const int n0 = blockIdx.x * GQ_MMA_ROWS + wave * 16 * NT;
-  if (n0 >= N) return;
+  const int m0 = (blockIdx.y * TW + tw) * GQ_MMA_TOKENS;
+  const int n0 = (blockIdx.x * RW + rw) * 16 * NT;
+  const bool live = m0 < M && n0 < N;
   const char* xr[MT];
-  const uint8_t* wr[NT];
   const int es = f32x ? 4 : 2;
   for (int i = 0; i < MT; ++i)
     xr[i] = static_cast<const char*>(x) + (long long)min(m0 + i * 16 + line, M - 1) * ldx * es;
-  for (int j = 0; j < NT; ++j) wr[j] = w + (long long)min(n0 + j * 16 + line, N - 1) * row_bytes;
+  // What this lane decodes: thirty-two `k` of a row, of the row tile's
+  // 16 * NT rows by TW / 2 such chunks a turn, one each.
+  static_assert(TW * 32 == 16 * NT * (TW / 2), "a lane a chunk of a row");
+  const int unit = tw * 32 + lane, chunk = unit / (16 * NT), row_tile = unit / 16 % NT;
+  const int row = n0 + unit % (16 * NT);
+  const uint8_t* wd = w + (long long)min(row, N - 1) * row_bytes;
   wm_v8f acc[MT][NT];
   for (int i = 0; i < MT; ++i)
     for (int j = 0; j < NT; ++j)
       for (int e = 0; e < 8; ++e) acc[i][j][e] = 0.0f;
-  for (int k16 = 0; k16 < K; k16 += 16) {
-    const int k = k16 + half_ * 8;
-    wm_v8h a[MT], b[NT];
-    for (int j = 0; j < NT; ++j) b[j] = gq_weights8<T>(wr[j], k);
-    for (int i = 0; i < MT; ++i)
-      a[i] = f32x ? gq_act8(reinterpret_cast<const float*>(xr[i] + k * 4))
-                  : wm_load_h8(xr[i] + k * 2);
-    for (int i = 0; i < MT; ++i)
-      for (int j = 0; j < NT; ++j) acc[i][j] = wm_mma(a[i], b[j], acc[i][j]);
+  // The codes of the next turn are loaded before this turn's contraction
+  // and unpacked after it.
+  gq_codes32<T> codes;
+  const bool decodes = row < N;
+  auto unpack = [&](int to) {
+    wm_v8h v[4];
+    codes.unpack(v);
+#pragma unroll
+    for (int l = 0; l < 4; ++l)
+      dec[to][2 * chunk + l / 2][rw][row_tile][(l & 1) * 16 + (row & 15)] = v[l];
+  };
+  if (decodes && chunk * 32 < K) {
+    codes.load(wd, chunk * 32);
+    unpack(0);
   }
+  __syncthreads();
+  int turn = 0;
+  for (int k0 = 0; k0 < K; k0 += 16 * TW, turn ^= 1) {
+    const int kd = k0 + 16 * TW + chunk * 32;
+    const bool more = decodes && kd < K;
+    if (more) codes.load(wd, kd);
+    if (live) {
+#pragma unroll
+      for (int s = 0; s < TW; ++s) {
+        const int k = k0 + s * 16 + half_ * 8;
+        if (k0 + s * 16 >= K) break;
+        wm_v8h a[MT], b[NT];
+        for (int i = 0; i < MT; ++i)
+          a[i] = f32x ? gq_act8(reinterpret_cast<const float*>(xr[i] + k * 4))
+                      : wm_load_h8(xr[i] + k * 2);
+        for (int j = 0; j < NT; ++j) b[j] = dec[turn][s][rw][j][lane];
+        for (int i = 0; i < MT; ++i)
+          for (int j = 0; j < NT; ++j) acc[i][j] = wm_mma(a[i], b[j], acc[i][j]);
+      }
+    }
+    if (more) unpack(turn ^ 1);
+    __syncthreads();
+  }
+  if (!live) return;
   for (int j = 0; j < NT; ++j) {
     const int n = n0 + j * 16 + line;
     if (n >= N) continue;

@@ -69,23 +69,26 @@ pub const MMA_CHUNK: usize = 64;
 pub const fn q8_cache_row_bytes(kv_heads: usize, head_dim: usize) -> usize {
     kv_heads * head_dim + kv_heads * head_dim / 16
 }
-/// Weight rows a block of the wave-matrix products.
+/// Weight rows a block of the wave-matrix expert products, and the most
+/// rows of a dense matrix whose activations are read as fp32
+/// ([`Activations::F32`]).
 pub const MMA_ROWS: usize = 128;
-/// Tokens a block of the dense wave-matrix product, and every wave's:
-/// `GQ_MMA_TOKENS` in `native/gq_mma.h`. A wave decodes its weight rows
-/// once a step of sixteen `k` for all of them, and decoding is most of what
-/// the low-bit formats cost, so a wider wave decodes less a product: at 128
-/// a muse-glimmer prefill piece of 512 (UD-IQ3_M) took 1.31 s where it took
-/// 2.21 at 64, and 2.72 at 256, whose accumulators do not fit a wave's
-/// registers beside its operands. Each output's sum runs over `k` in the
-/// same order at any width, so the products' bits do not change with it.
-const MMA_TOKENS: usize = 128;
+/// Tokens a wave of the dense wave-matrix product contracts:
+/// `GQ_MMA_TOKENS` in `native/gq_mma.h`. With [`MMA_NT`] this is sixteen
+/// accumulators, which is what a wave's registers hold beside its operands.
+const MMA_TOKENS: usize = 64;
 /// Sixteen-row weight operands a wave of the dense product holds:
 /// `GQ_MMA_NT`.
-const MMA_NT: usize = 2;
-/// Threads a block of the dense wave-matrix product: a wave a `16 *
-/// MMA_NT` rows of a block's [`MMA_ROWS`].
-const MMA_THREADS: usize = MMA_ROWS / (16 * MMA_NT) * 32;
+const MMA_NT: usize = 4;
+/// Token tiles a block of the dense product: waves that share one decoding
+/// of their weight rows, `GQ_MMA_TW`. Decoding is most of what a low-bit
+/// product costs, so a block decodes a row once for `MMA_TW * MMA_TOKENS`
+/// tokens. Each output's sum runs over `k` in the same order at any shape,
+/// so the products' bits do not change with it.
+const MMA_TW: usize = 8;
+/// Row tiles a block of the dense product, `GQ_MMA_RW`: two waves read a
+/// token's activations beside each other.
+const MMA_RW: usize = 2;
 
 /// Columns an instance of the dense product handles at once: one for
 /// decode, and for a pass on the vector dots the narrowest that holds its
@@ -196,6 +199,11 @@ pub fn source(dense: &[Format], experts: &[Format]) -> String {
     src.push_str(include_str!("../native/gq_index.h"));
     src.push_str(include_str!("../native/gq_mixer.h"));
     src.push_str(include_str!("../native/wmma.h"));
+    let _ = writeln!(
+        src,
+        "#define GQ_MMA_TW {MMA_TW}\n#define GQ_MMA_RW {MMA_RW}\n\
+         #define GQ_MMA_NT {MMA_NT}\n#define GQ_MMA_TOKENS {MMA_TOKENS}"
+    );
     src.push_str(include_str!("../native/gq_mma.h"));
     let mut seen = Vec::new();
     for &ty in dense {

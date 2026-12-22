@@ -544,15 +544,18 @@ fn expert_block_lanes(code: u32) -> Option<usize> {
 /// of `muse-glimmer` UD-IQ3_M on an RX 9070, where one more or fewer costs
 /// one to four per cent. The bits do not depend on it.
 fn wide_rows(wide: WideFormats, code: u32, nc: usize) -> Option<usize> {
-    let ones = match code {
-        12 | 13 | 19 | 29 | 42 => 2,
-        18 | 21 => 3,
-        8 | 10 | 11 | 16 | 17 | 22 | 23 if wide == WideFormats::All => 2,
+    let (one, two, few) = match code {
+        12 | 13 => (2, 2, 4),
+        18 | 21 => (3, 2, 4),
+        // Over the steps of the GSQ-RCO IQ3_XXS file.
+        19 | 29 | 42 => (3, 3, 3),
+        8 | 10 | 11 | 16 | 17 | 22 | 23 if wide == WideFormats::All => (3, 3, 3),
         _ => return None,
     };
     Some(match nc {
-        1 => ones,
-        2 => 2,
+        1 => one,
+        2 => two,
+        3 | 4 => few,
         _ => 4,
     })
 }

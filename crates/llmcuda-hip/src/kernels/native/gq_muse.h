@@ -684,6 +684,10 @@ GM_ATTN_WIDE_ENTRY(gm_attn_wide_q8, true)
 GM_ATTN_ENTRY(gm_attn, false)
 GM_ATTN_ENTRY(gm_attn_q8, true)
 
+// Most spans a row, `MAX_SPANS` in gq/muse.rs.
+#define GM_MAX_SPANS 1024
+typedef float float2_u __attribute__((ext_vector_type(2)));
+
 // The spans of `gm_attn` joined, normalized and gated:
 // `out[row][h][d] = (sum_z e^(m_z - M) o_z[d]) / (sum_z e^(m_z - M) l_z) *
 // sigmoid(gate[row][gate_off + h * 128 + d])`, fp32, `out` `[rows][q_heads]
@@ -708,14 +712,32 @@ extern "C" __global__ void gm_attn_merge(const float* __restrict__ part,
     gm_spans(p, window, min_keys, max_spans, lo, first0, len, live);
   }
   const float* base = part + ((long long)row * q_heads + h) * max_spans * 130;
+  // The spans' weights, once a head: a thread a span at a time.
+  __shared__ float tops[GM_MAX_SPANS], sums[GM_MAX_SPANS];
   float top = GM_LOWEST;
-  for (int z = 0; z < live; ++z) top = fmaxf(top, base[z * 130]);
+  for (int z = d; z < live; z += GM_HEAD) {
+    float2_u b;
+    __builtin_memcpy(&b, base + z * 130, 8);
+    tops[z] = b[0];
+    sums[z] = b[1];
+  }
+  __syncthreads();
+  for (int z = d & 31; z < live; z += 32) top = fmaxf(top, tops[z]);
+  for (int o = 16; o > 0; o >>= 1) top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, o));
+  // Eight spans' values asked for together: one at a time, a thread waits
+  // for memory once a span.
   float total = 0.0f, acc = 0.0f;
-  for (int z = 0; z < live; ++z) {
-    const float* b = base + z * 130;
-    const float w = expf(b[0] - top);
-    total = fmaf(b[1], w, total);
-    acc = fmaf(b[2 + d], w, acc);
+  for (int z0 = 0; z0 < live; z0 += 8) {
+    float v[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) v[i] = base[min(z0 + i, live - 1) * 130 + 2 + d];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      if (z0 + i >= live) break;
+      const float w = expf(tops[z0 + i] - top);
+      total = fmaf(sums[z0 + i], w, total);
+      acc = fmaf(v[i], w, acc);
+    }
   }
   const float g = gate[(long long)row * gate_stride + gate_off + h * GM_HEAD + d];
   const long long head = (long long)row * q_heads + h;

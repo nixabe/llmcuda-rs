@@ -92,15 +92,15 @@ const _: () = assert!(MMA_MIN_COLUMNS > MAX_VERIFY_ROWS);
 const MMA_MIN_ROWS: usize = 64;
 
 /// How a decode or verify row's keys are cut: spans of at least 256 keys,
-/// at most 256 of them, so that a row half a million deep is 256 spans of
-/// its two key-value heads.
+/// at most 128 of them: at 131,072 positions 256 cost the step 0.1 ms more
+/// and 512 a millisecond, joining them being most of a span's price.
 pub const DECODE_SPANS: Spans = Spans {
     min_keys: 256,
-    max: 256,
+    max: 128,
 };
 
 /// Rows times spans the attention's partials hold, prefill's spans shrinking
-/// as its pieces widen: what [`DECODE_SPANS`] needs for eight rows.
+/// as its pieces widen: four a row at 512.
 const PART_ROWS: usize = MAX_BATCHED_DECODES * 256;
 
 /// How a prefill piece's rows' keys are cut, in a pass of `width` rows:

@@ -49,6 +49,8 @@ const WIDE_ROWS: usize = 16;
 /// Rows from which a launch of one sequence's takes it: past a verify
 /// pass's, whose rows must have a decode step's bits.
 const WIDE_MIN_ROWS: usize = 25;
+/// Most spans a row: what the merge holds the weights of, `GM_MAX_SPANS`.
+const MAX_SPANS: usize = 1024;
 /// Threads a row kernel's block.
 const ROW_THREADS: usize = 1024;
 
@@ -431,7 +433,7 @@ impl GqMuse {
                 attn.q_heads, attn.kv_heads
             )));
         }
-        if spans.min_keys == 0 || spans.max == 0 || spans.max > 65_535 {
+        if spans.min_keys == 0 || spans.max == 0 || spans.max > MAX_SPANS {
             return Err(GqError::Shape(format!("attention: spans {spans:?}")));
         }
         if n == 0 {

@@ -17,20 +17,23 @@
 // sixteen superblocks of a K format are `gq_mv_rows`' at one column, whose
 // order is its own, so `matmul_q8` keeps them from here at every width.)
 
-// sum_j (+-g[j]) y[j] over four values, `g` the grid's magnitudes, negated
-// where bit `j` of `s` is set. A byte's negation is its complement and one:
-// the one is a dot product of its own, where adding it to each byte is a
-// dozen instructions.
-__device__ __forceinline__ int gq_grid_dot4(unsigned g, unsigned s, int y, int acc) {
+// Four values of a grid, `g` their magnitudes, negated where bit `j` of `s`
+// is set. A byte's negation is its complement and one, and the one is an
+// addition of the four at once: no magnitude is zero, so none carries.
+__device__ __forceinline__ int gq_grid_signed4(unsigned g, unsigned s) {
   const unsigned ones = ((s & 0xFu) * 0x00204081u) & 0x01010101u;
-  const unsigned m = (ones << 8) - ones;
-  return ggml_cuda_dp4a((int)ones, y, ggml_cuda_dp4a((int)(g ^ m), y, acc));
+  // Left to itself the compiler makes one multiply by 255 of the next two,
+  // of the full width and four times the price.
+  unsigned high = ones << 8;
+  __asm__("" : "+v"(high));
+  return (int)((g ^ (high - ones)) + ones);
 }
 
-// The same over eight.
-__device__ __forceinline__ int gq_grid_dot8(unsigned g0, unsigned g1, unsigned signs, int y0,
-                                            int y1, int acc) {
-  return gq_grid_dot4(g1, signs >> 4, y1, gq_grid_dot4(g0, signs, y0, acc));
+// `a b` for factors of 24 bits, said so that the compiler takes the 24-bit
+// multiply, a quarter of the full one's price. A run's sum of 32 products
+// is below 2^19, its scale below 2^6.
+__device__ __forceinline__ int gq_mul24(int a, int b) {
+  return ((a << 8) >> 8) * ((b << 8) >> 8);
 }
 
 template <int T> struct gq_wide;
@@ -50,11 +53,13 @@ struct gq_wide<21> {  // IQ3_S
       const unsigned q = c.qs[l / 2] >> (16 * (l & 1));
       const unsigned g0 = grid[(q & 0xFF) | ((c.h << (8 - 2 * l)) & 256)];
       const unsigned g1 = grid[((q >> 8) & 0xFF) | ((c.h << (7 - 2 * l)) & 256)];
+      const unsigned sg = c.signs >> (8 * l);
+      const int v0 = gq_grid_signed4(g0, sg), v1 = gq_grid_signed4(g1, sg >> 4);
       for (int j = 0; j < NC; ++j)
-        sum[j] = gq_grid_dot8(g0, g1, c.signs >> (8 * l), y[j][2 * l], y[j][2 * l + 1], sum[j]);
+        sum[j] = ggml_cuda_dp4a(v1, y[j][2 * l + 1], ggml_cuda_dp4a(v0, y[j][2 * l], sum[j]));
     }
     const int ls = 1 + 2 * ((c.sc >> (4 * (c.ib32 % 2))) & 0xF);
-    for (int j = 0; j < NC; ++j) acc[j] += ((float)c.d * yd[j]) * (float)(sum[j] * ls);
+    for (int j = 0; j < NC; ++j) acc[j] += ((float)c.d * yd[j]) * (float)gq_mul24(sum[j], ls);
   }
 };
 
@@ -74,12 +79,14 @@ struct gq_wide<18> {  // IQ3_XXS
       const unsigned s7 = (c.aux >> (7 * l)) & 127;
       const unsigned signs = s7 | ((__builtin_popcount(s7) & 1) << 7);
       const unsigned g0 = grid[q & 0xFF], g1 = grid[(q >> 8) & 0xFF];
+      const unsigned sg = signs;
+      const int v0 = gq_grid_signed4(g0, sg), v1 = gq_grid_signed4(g1, sg >> 4);
       for (int j = 0; j < NC; ++j)
-        sum[j] = gq_grid_dot8(g0, g1, signs, y[j][2 * l], y[j][2 * l + 1], sum[j]);
+        sum[j] = ggml_cuda_dp4a(v1, y[j][2 * l + 1], ggml_cuda_dp4a(v0, y[j][2 * l], sum[j]));
     }
     const int ls = 1 + 2 * (int)(c.aux >> 28);
     for (int j = 0; j < NC; ++j)
-      acc[j] += ((float)c.d * yd[j]) * (float)(sum[j] * ls) * 0.25f;
+      acc[j] += ((float)c.d * yd[j]) * (float)gq_mul24(sum[j], ls) * 0.25f;
   }
 };
 
@@ -101,7 +108,7 @@ struct gq_wide_k {  // Q4_K, Q5_K
     c.scale_min(s6, m6);
     const float d = (float)c.dm.x, m = (float)c.dm.y * (float)m6;
     for (int j = 0; j < NC; ++j)
-      acc[j] += (d * yd[j]) * (float)(sum[j] * (int)s6) - m * ys[j];
+      acc[j] += (d * yd[j]) * (float)gq_mul24(sum[j], (int)s6) - m * ys[j];
   }
 };
 

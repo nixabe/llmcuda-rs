@@ -1195,12 +1195,12 @@ well. The deep cells claim their depth. What was verified and served is in
 | --- | ---: | ---: | ---: |
 | Prefill, 512 | 1,409–1,413 tok/s | 1,148 tok/s (`pp512`) | **1.23×** |
 | Prefill, 2,048 in one piece | 1,401–1,402 tok/s | 1,150 tok/s (`pp2048 -ub 2048`) | **1.22×** |
-| Decode at 512 | 23.5–23.9 ms a step (41.8–42.6 tok/s) | 25.3 ms (`tg128`, 39.6 tok/s) | **1.07×** |
+| Decode at 512 | 22.9–23.0 ms a step (43.5–43.7 tok/s) | 25.3 ms (`tg128`, 39.6 tok/s) | **1.10×** |
 | Prefill 512 at 32,768, q8_0 caches | 1,256–1,258 tok/s | 862 tok/s, two repetitions | **1.46×** |
 | Decode at 32,768, q8_0 caches | 24.1–24.2 ms | 26.9 ms (37.2 tok/s), two repetitions | **1.11×** |
 | A piece of 512 / a step at 131,072, q8_0 caches | 0.52 s (985 tok/s) / 25.2–25.3 ms | not run | |
 | The server at 262,144 (`-s 1`, q8_0 caches, chunk 512), a 248,578-token prompt | first token after 266.1 s (934 tok/s), then 37.2–39.4 tok/s; one request | not run | |
-| Decode with the DFlash2 drafter, `-c 131072`, `spec_decode.py`'s five prompts, two rounds | 59.8–82.5 tok/s at 2 drafts a step, 60.6–96.3 at 3 (plain 42.1–42.5: 1.42–1.94× and 1.44–2.26×), every text the plain one | not run | |
+| Decode with the DFlash2 drafter, `-c 131072`, `spec_decode.py`'s five prompts, two rounds | 60.5–92.4 tok/s at 2 drafts a step, 60.3–111.6 at 3 (plain 43.6–43.7: 1.39–2.11× and 1.39–2.55×), every text the plain one | not run | |
 
 Which 3-bit file: UD-IQ3_M against a requantization of the repository's
 Q8_0 for this card, with `imatrix_unsloth.gguf_file` and llama.cpp
@@ -2688,6 +2688,10 @@ and showed a step reading its IQ3_S matrices at 425 GB/s beside Q4_K's 600.
 - **An fp32 activation path is a kernel of its own.** As a run-time branch
   in the prefill product it put its conversions in the binary16 loop:
   1,695 instructions to 781 without it, for the same 128 multiplies.
+- **A 3-bit weight's sign is applied once, not once a token.** The wide
+  product took a negated byte's one as a dot product for every column. No
+  grid magnitude is zero, so the ones are an addition to four bytes that
+  cannot carry: a verify pass of four rows is 27.0 ms where it was 29.8.
 - **Joining a decode row's spans is a cost of its own.** The merge read a
   span at a time, a memory wait each; it now asks for eight together and
   weighs the spans once a head, and 128 spans a row beat 256.

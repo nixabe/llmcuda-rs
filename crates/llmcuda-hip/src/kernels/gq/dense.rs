@@ -17,7 +17,7 @@ pub enum Activations<'a> {
     /// binary16, a column every `cols` values: [`GqKernels::to_half`]'s.
     Half(Span<'a>),
     /// fp32, a column every `stride` floats, rounded to binary16 as they
-    /// are read. For a matrix of no more than [`MMA_ROWS`] rows, which no
+    /// are read. For a matrix of no more than `MMA_ROWS` rows, which no
     /// wave reads twice.
     F32 { x: Span<'a>, stride: usize },
 }

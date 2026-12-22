@@ -11,7 +11,7 @@
 //! prefix tree's snapshots, decision requests, and drafting other than by a
 //! DFlash2 drafter.
 //!
-//! **Images**, and video on CUDA, with `--mmproj` ([`MuseImages`], the
+//! **Images**, and video on CUDA, with `--mmproj` (`MuseImages`, the
 //! forward's own): a request's images and frame pairs are encoded at its
 //! admission into rows it holds, and each prefill piece takes them in
 //! place of the placeholder tokens' embeddings. The positions are plain

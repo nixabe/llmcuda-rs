@@ -244,8 +244,9 @@ The exception is content belonging to the *caller* rather than the provider:
 `input_file`, `document`, `input_audio`, `video` and their spellings are
 refused by name. This server cannot read any of them, and skipping one means
 answering about something it never saw — a wrong answer, where the 400 is
-merely an unsupported one. Video is out of scope for the engine rather than
-unimplemented, so it belongs on that list permanently.
+merely an unsupported one. A video is read only as a `video_url` or
+`input_video` part, and only by `muse-glimmer` on CUDA with `--mmproj`
+([MODEL.md](MODEL.md#images-and-video---mmproj)); any other model refuses it.
 
 **A `reasoning` input item is accepted and replayed.** Continuing a reasoning
 conversation means handing the previous `output` back as `input`, reasoning
@@ -399,8 +400,8 @@ question than the one asked:
 | `previous_response_id` | Responses are not stored, so the reference cannot be resolved; the model would answer without context the caller believed it had sent. |
 | A batch of prompts in `/v1/completions` | One prompt per request. |
 
-Video parts are refused as unknown part types, and images are refused
-whenever the rules in [Image input](#image-input) are not met — no
+Video is refused by every model but `muse-glimmer` on CUDA, and images are
+refused whenever the rules in [Image input](#image-input) are not met — no
 `--mmproj`, a remote URL, or an image in a system or assistant message.
 
 ## Conversation rendering

@@ -470,6 +470,8 @@ pub struct GqKernels {
     float: HashMap<(&'static str, usize), CudaFunction>,
     float_row: HashMap<&'static str, CudaFunction>,
     mma_dense: HashMap<u32, CudaFunction>,
+    /// The same over fp32 activations ([`Activations::F32`]).
+    mma_dense_f32: HashMap<u32, CudaFunction>,
     mma_gate_up: HashMap<u32, CudaFunction>,
     mma_down: HashMap<u32, CudaFunction>,
 }
@@ -603,6 +605,7 @@ impl GqKernels {
             float: HashMap::new(),
             float_row: HashMap::new(),
             mma_dense: HashMap::new(),
+            mma_dense_f32: HashMap::new(),
             mma_gate_up: HashMap::new(),
             mma_down: HashMap::new(),
         };
@@ -633,6 +636,8 @@ impl GqKernels {
                 if ty.has_mma() {
                     out.mma_dense
                         .insert(code, k(&format!("gq_mma_dense_{code}"))?);
+                    out.mma_dense_f32
+                        .insert(code, k(&format!("gq_mma_dense_f32_{code}"))?);
                 }
             }
         }

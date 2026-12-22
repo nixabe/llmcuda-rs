@@ -435,15 +435,16 @@ __device__ __forceinline__ wm_v8h gq_act8(const float* __restrict__ x) {
 // Each output's sum runs over `k` in order whatever the block's shape, so
 // its bits do not depend on it.
 //
-// `x` is binary16, or with `f32x` the fp32 values themselves, rounded here
+// `x` is binary16, or with `F32X` the fp32 values themselves, rounded here
 // as gq_to_half rounds them: for a matrix of one block of rows, whose
 // input no wave would convert twice, and a pass to convert it first is a
-// pass more.
-template <int T>
+// pass more. An instance each: the conversions and the test, in the loop of
+// the binary16 one, are registers it wants for its operands.
+template <int T, bool F32X>
 __device__ __forceinline__ void gq_mma_dense(const uint8_t* __restrict__ w, long long row_bytes,
                                              const void* __restrict__ x, long long ldx,
                                              float* __restrict__ dst, long long ldd, int M,
-                                             int N, int K, int add, int f32x) {
+                                             int N, int K, int add) {
   constexpr int MT = GQ_MMA_TOKENS / 16, NT = GQ_MMA_NT, TW = GQ_MMA_TW, RW = GQ_MMA_RW;
   __shared__ wm_v8h dec[2][TW][RW][NT][32];
   const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
@@ -453,7 +454,7 @@ __device__ __forceinline__ void gq_mma_dense(const uint8_t* __restrict__ w, long
   const int n0 = (blockIdx.x * RW + rw) * 16 * NT;
   const bool live = m0 < M && n0 < N;
   const char* xr[MT];
-  const int es = f32x ? 4 : 2;
+  const int es = F32X ? 4 : 2;
   for (int i = 0; i < MT; ++i)
     xr[i] = static_cast<const char*>(x) + (long long)min(m0 + i * 16 + line, M - 1) * ldx * es;
   // What this lane decodes: thirty-two `k` of a row, of the row tile's
@@ -492,13 +493,16 @@ __device__ __forceinline__ void gq_mma_dense(const uint8_t* __restrict__ w, long
       for (int s = 0; s < TW; ++s) {
         const int k = k0 + s * 16 + half_ * 8;
         if (k0 + s * 16 >= K) break;
-        wm_v8h a[MT], b[NT];
+        wm_v8h a[MT];
         for (int i = 0; i < MT; ++i)
-          a[i] = f32x ? gq_act8(reinterpret_cast<const float*>(xr[i] + k * 4))
+          a[i] = F32X ? gq_act8(reinterpret_cast<const float*>(xr[i] + k * 4))
                       : wm_load_h8(xr[i] + k * 2);
-        for (int j = 0; j < NT; ++j) b[j] = dec[turn][s][rw][j][lane];
-        for (int i = 0; i < MT; ++i)
-          for (int j = 0; j < NT; ++j) acc[i][j] = wm_mma(a[i], b[j], acc[i][j]);
+#pragma unroll
+        for (int j = 0; j < NT; ++j) {
+          const wm_v8h b = dec[turn][s][rw][j][lane];
+#pragma unroll
+          for (int i = 0; i < MT; ++i) acc[i][j] = wm_mma(a[i], b, acc[i][j]);
+        }
       }
     }
     if (more) unpack(turn ^ 1);
@@ -611,9 +615,13 @@ __device__ __forceinline__ void gq_mma_moe(const uint8_t* __restrict__ vx,
 #define GQ_MMA(T)                                                                               \
   extern "C" __global__ void gq_mma_dense_##T(                                                  \
       const uint8_t* __restrict__ w, long long row_bytes, const void* __restrict__ x,           \
-      long long ldx, float* __restrict__ dst, long long ldd, int M, int N, int K, int add,     \
-      int f32x) {                                                                               \
-    gq_mma_dense<T>(w, row_bytes, x, ldx, dst, ldd, M, N, K, add, f32x);                        \
+      long long ldx, float* __restrict__ dst, long long ldd, int M, int N, int K, int add) {    \
+    gq_mma_dense<T, false>(w, row_bytes, x, ldx, dst, ldd, M, N, K, add);                       \
+  }                                                                                             \
+  extern "C" __global__ void gq_mma_dense_f32_##T(                                              \
+      const uint8_t* __restrict__ w, long long row_bytes, const void* __restrict__ x,           \
+      long long ldx, float* __restrict__ dst, long long ldd, int M, int N, int K, int add) {    \
+    gq_mma_dense<T, true>(w, row_bytes, x, ldx, dst, ldd, M, N, K, add);                        \
   }
 
 #define GQ_MMA_MOE(T)                                                                           \

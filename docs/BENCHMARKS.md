@@ -1193,12 +1193,12 @@ well. The deep cells claim their depth. What was verified and served is in
 
 | Cell | llmcuda-rs | llama.cpp | ratio |
 | --- | ---: | ---: | ---: |
-| Prefill, 512 | 1,343–1,352 tok/s | 1,148 tok/s (`pp512`) | **1.17×** |
-| Prefill, 2,048 in one piece | 1,385–1,387 tok/s | 1,150 tok/s (`pp2048 -ub 2048`) | **1.20×** |
-| Decode at 512 | 23.5 ms a step (42.6 tok/s) | 25.3 ms (`tg128`, 39.6 tok/s) | **1.07×** |
-| Prefill 512 at 32,768, q8_0 caches | 1,174 tok/s, one run | 862 tok/s, two repetitions | **1.36×** |
-| Decode at 32,768, q8_0 caches | 24.3 ms | 26.9 ms (37.2 tok/s), two repetitions | **1.11×** |
-| A piece of 512 / a step at 131,072, q8_0 caches | 0.55–0.57 s (897–931 tok/s) / 25.2–25.3 ms | not run | |
+| Prefill, 512 | 1,409–1,413 tok/s | 1,148 tok/s (`pp512`) | **1.23×** |
+| Prefill, 2,048 in one piece | 1,401–1,402 tok/s | 1,150 tok/s (`pp2048 -ub 2048`) | **1.22×** |
+| Decode at 512 | 23.5–23.9 ms a step (41.8–42.6 tok/s) | 25.3 ms (`tg128`, 39.6 tok/s) | **1.07×** |
+| Prefill 512 at 32,768, q8_0 caches | 1,256–1,258 tok/s | 862 tok/s, two repetitions | **1.46×** |
+| Decode at 32,768, q8_0 caches | 24.1–24.2 ms | 26.9 ms (37.2 tok/s), two repetitions | **1.11×** |
+| A piece of 512 / a step at 131,072, q8_0 caches | 0.52 s (985 tok/s) / 25.2–25.3 ms | not run | |
 | The server at 262,144 (`-s 1`, q8_0 caches, chunk 512), a 248,578-token prompt | first token after 391.4 s (635 tok/s), then 36.3–38.3 tok/s; one request, at `99f1738`, before a block of rows shared its keys (WHY) | not run | |
 | Decode with the DFlash2 drafter, `-c 131072`, `spec_decode.py`'s five prompts, two rounds | 59.8–82.5 tok/s at 2 drafts a step, 60.6–96.3 at 3 (plain 42.1–42.5: 1.42–1.94× and 1.44–2.26×), every text the plain one | not run | |
 
@@ -2685,6 +2685,9 @@ and showed a step reading its IQ3_S matrices at 425 GB/s beside Q4_K's 600.
   that write their output's q8_1 themselves, k and v stacked with q, gate
   with up, and the rotary pairs made once a pass took a layer's launches
   from sixteen to eleven and a step to 23.5 ms.
+- **An fp32 activation path is a kernel of its own.** As a run-time branch
+  in the prefill product it put its conversions in the binary16 loop:
+  1,695 instructions to 781 without it, for the same 128 multiplies.
 - **Joining a decode row's spans is a cost of its own.** The merge read a
   span at a time, a memory wait each; it now asks for eight together and
   weighs the spans once a head, and 128 spans a row beat 256.

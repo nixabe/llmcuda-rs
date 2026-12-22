@@ -301,7 +301,11 @@ impl GqKernels {
         add: bool,
     ) -> Result<(), GqError> {
         let code = w.ty.quantized().unwrap_or(u32::MAX);
-        let f = self.mma_dense.get(&code).ok_or_else(|| {
+        let set = match x {
+            Activations::Half(_) => &self.mma_dense,
+            Activations::F32 { .. } => &self.mma_dense_f32,
+        };
+        let f = set.get(&code).ok_or_else(|| {
             GqError::Format(format!(
                 "the set has no wave-matrix product for {} weights",
                 w.ty.name()
@@ -318,16 +322,14 @@ impl GqKernels {
             return Ok(());
         }
         let at = w.whole()?;
-        let (x, ldx, f32x) = match x {
+        let (x, ldx) = match x {
             Activations::Half(x) => (
                 x.hold::<u16>("a product's binary16 activations", ncols * w.cols)?,
                 w.cols,
-                0i32,
             ),
             Activations::F32 { x, stride } => (
                 x.floats("a product's activations", strided(ncols, stride, w.cols))?,
                 stride,
-                1,
             ),
         };
         let dst = dst.floats("a product's output", strided(ncols, dst_stride, w.rows))?;
@@ -350,9 +352,8 @@ impl GqKernels {
             .arg(&m)
             .arg(&n)
             .arg(&k)
-            .arg(&add)
-            .arg(&f32x);
-        // SAFETY: eleven arguments in the kernel's order; a block its
+            .arg(&add);
+        // SAFETY: ten arguments in the kernel's order; a block its
         // tiles of tokens and of rows, over the rows below `n` and the columns below
         // `m`: the extents checked above.
         unsafe {

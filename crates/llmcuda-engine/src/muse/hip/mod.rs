@@ -62,7 +62,7 @@ use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::gq::{
     Activations, Format, GqKernels, GqMuse, MMA_ROWS, MUSE_HEAD, MUSE_MAX_GROUP, Matrix, MuseAttn,
-    MuseRows, Span, Spans, muse_cache_row_bytes,
+    MuseRows, Span, Spans, WideFormats, muse_cache_row_bytes,
 };
 use llmcuda_gguf::{GgmlType, GgufFile};
 use llmcuda_kernels::quant;
@@ -417,7 +417,9 @@ impl MuseModel {
             layer.matrices().for_each(&mut note);
         }
         note(&output);
-        let gq = GqKernels::new(ctx, &formats, &[]).map_err(err)?;
+        // A verify pass's rows are to have their decode steps' bits, in a
+        // file of any mix of formats.
+        let gq = GqKernels::with_wide(ctx, &formats, &[], WideFormats::All).map_err(err)?;
         let k = GqMuse::new(ctx).map_err(err)?;
         let weight_bytes = output.len()
             + layers

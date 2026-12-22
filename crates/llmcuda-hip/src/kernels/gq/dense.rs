@@ -100,9 +100,10 @@ impl GqKernels {
         let nc = super::fit_width(ncols);
         // One column against rows too short for a block of waves: a group of
         // lanes a row, several rows a block.
-        let waves = dense_waves(code, nc);
+        let waves = dense_waves(code, 1);
         let lanes = (w.cols / qk) * block_lanes(code);
-        if nc == 1 && waves > 1 && lanes < 32 * waves {
+        let short = waves > 1 && lanes < 32 * waves;
+        if nc == 1 && short {
             let g = if lanes <= 16 { 16 } else { 32 };
             if let Some(f) = self.rows.get(&(code, g)) {
                 let (row_bytes, nrows, kblocks, add32) = (
@@ -126,7 +127,14 @@ impl GqKernels {
                 return Ok(());
             }
         }
-        let wide = self.wide.get(&(code, nc)).zip(super::wide_rows(code, nc));
+        // Such a row is not the wide product's at more columns either: that
+        // one sums in an order of its own, and a row's bits are to be the
+        // same whatever the width of its pass.
+        let wide = self
+            .wide
+            .get(&(code, nc))
+            .zip(super::wide_rows(code, nc))
+            .filter(|_| !short);
         let f = match wide {
             Some((f, _)) => f,
             None => self.dense.get(&(code, nc)).ok_or_else(|| {

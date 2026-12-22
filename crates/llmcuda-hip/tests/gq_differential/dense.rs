@@ -234,9 +234,10 @@ fn swiglu_over_stacked_rows_matches_the_reference_and_quantizes_it() {
 }
 
 /// A row's product with a column is the same bits whatever columns are
-/// beside it, in the formats the wide product reads and rows too long for
-/// the short-row kernel (sixteen superblocks): what makes a drafted
-/// or batched `muse-glimmer` step the plain one.
+/// beside it, in the formats the wide product reads, over rows it takes and
+/// rows short enough for the short-row kernel (under sixteen superblocks of
+/// a K format): what makes a drafted or batched `muse-glimmer` step the
+/// plain one, and a `qwen4exp` window the pass it stands for.
 #[test]
 fn a_wide_product_does_not_depend_on_its_width() {
     if !llmcuda_hip::device::driver_available() {
@@ -253,40 +254,47 @@ fn a_wide_product_does_not_depend_on_its_width() {
     ];
     let kernels = GqKernels::new(&ctx, &formats.map(format), &[]).expect("compiles");
     let mut rng = Rng(37);
-    let (rows, cols, most) = (97usize, 4096usize, 11usize);
-    let x: Vec<f32> = (0..most * cols).map(|_| rng.uniform()).collect();
-    let dx = Hip::upload(&stream, &x).unwrap();
-    let dy = Hip::alloc_zeros::<u8>(&stream, most * cols / 32 * Q8_1_BYTES).unwrap();
-    kernels
-        .quantize(
-            &stream,
-            Span::of(&dx, &stream),
-            cols,
-            cols,
-            most,
-            Span::of(&dy, &stream),
-        )
-        .unwrap();
-    for ty in formats {
-        let dw = Hip::upload(&stream, &random_blocks(ty, rows, cols, &mut rng)).unwrap();
-        let product = |ncols: usize| -> Vec<u32> {
-            let dout = Hip::alloc_zeros::<f32>(&stream, ncols * rows).unwrap();
-            let m = Matrix {
-                at: Span::of(&dw, &stream),
-                ty: format(ty),
-                rows,
+    let (rows, most) = (97usize, 11usize);
+    for cols in [2048usize, 4096] {
+        let x: Vec<f32> = (0..most * cols).map(|_| rng.uniform()).collect();
+        let dx = Hip::upload(&stream, &x).unwrap();
+        let dy = Hip::alloc_zeros::<u8>(&stream, most * cols / 32 * Q8_1_BYTES).unwrap();
+        kernels
+            .quantize(
+                &stream,
+                Span::of(&dx, &stream),
                 cols,
+                cols,
+                most,
+                Span::of(&dy, &stream),
+            )
+            .unwrap();
+        for ty in formats {
+            let dw = Hip::upload(&stream, &random_blocks(ty, rows, cols, &mut rng)).unwrap();
+            let product = |ncols: usize| -> Vec<u32> {
+                let dout = Hip::alloc_zeros::<f32>(&stream, ncols * rows).unwrap();
+                let m = Matrix {
+                    at: Span::of(&dw, &stream),
+                    ty: format(ty),
+                    rows,
+                    cols,
+                };
+                let y = Span::of(&dy, &stream);
+                kernels
+                    .matmul_q8(&stream, &m, y, ncols, Span::of(&dout, &stream), rows, false)
+                    .unwrap();
+                let out = Hip::download(&stream, &dout).unwrap();
+                out[..rows].iter().map(|v| v.to_bits()).collect()
             };
-            let y = Span::of(&dy, &stream);
-            kernels
-                .matmul_q8(&stream, &m, y, ncols, Span::of(&dout, &stream), rows, false)
-                .unwrap();
-            let out = Hip::download(&stream, &dout).unwrap();
-            out[..rows].iter().map(|v| v.to_bits()).collect()
-        };
-        let alone = product(1);
-        for ncols in [2, 3, 4, 8, most] {
-            assert_eq!(product(ncols), alone, "{} beside {ncols}", ty.name());
+            let alone = product(1);
+            for ncols in [2, 3, 4, 8, most] {
+                assert_eq!(
+                    product(ncols),
+                    alone,
+                    "{} of {cols} beside {ncols}",
+                    ty.name()
+                );
+            }
         }
     }
 }

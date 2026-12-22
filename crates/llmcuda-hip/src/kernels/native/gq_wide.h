@@ -15,7 +15,7 @@
 // and the same at every `NC` and `NR`: a row's product with a column has
 // the same bits however many columns or rows are beside it. (Rows of under
 // sixteen superblocks of a K format are `gq_mv_rows`' at one column, whose
-// order is its own.)
+// order is its own, so `matmul_q8` keeps them from here at every width.)
 
 // sum_j (+-g[j]) y[j] over four values, `g` the grid's magnitudes, negated
 // where bit `j` of `s` is set. A byte's negation is its complement and one:

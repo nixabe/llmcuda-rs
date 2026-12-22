@@ -20,6 +20,11 @@
 //! as its `--cache-type-k` and `--cache-type-v` do (q8_0 on the HIP forward
 //! only).
 //!
+//! `LLMCUDA_BENCH_PROFILE`, on the HIP forward, then runs one more round
+//! with every stage's end marked by an event and reports the device time
+//! by stage, products by matrix and format; the marks cost the round a
+//! little, so its totals are read against each other, not as the speed.
+//!
 //! The same source is `llmcuda-engine-hip`'s `bench_muse`, on the HIP
 //! forward.
 use std::sync::Arc;
@@ -152,10 +157,83 @@ fn run(args: &[String]) -> Result<()> {
                 t_tg / tg as f64 * 1e3,
             );
         }
+        #[cfg(all(feature = "muse-hip", not(feature = "qwen")))]
+        if n == 1 && std::env::var_os("LLMCUDA_BENCH_PROFILE").is_some() {
+            let pieces: Vec<u32> = (0..pp).map(|i| token(depth + i)).collect();
+            profile(
+                &ctx,
+                &stream,
+                &model,
+                &mut pass,
+                &mut states[0],
+                depth,
+                &pieces,
+                tg,
+            )?;
+        }
         if n == 1 {
             verify_steps(&stream, &model, &mut pass, &mut states[0], depth + pp, tg)?;
         }
     }
+    Ok(())
+}
+
+/// `LLMCUDA_BENCH_PROFILE`: the prefill of `prompt` at `depth`, then `tg`
+/// steps after it, their device time by stage.
+#[cfg(all(feature = "muse-hip", not(feature = "qwen")))]
+#[allow(clippy::too_many_arguments)]
+fn profile(
+    ctx: &std::sync::Arc<cudarc::driver::CudaContext>,
+    stream: &std::sync::Arc<cudarc::driver::CudaStream>,
+    model: &MuseModel,
+    pass: &mut MusePass,
+    state: &mut MuseState,
+    depth: usize,
+    prompt: &[u32],
+    tg: usize,
+) -> Result<()> {
+    let steps = tg.min(16);
+    let width = pass.width();
+    let passes = prompt.len().div_ceil(width).max(steps);
+    *pass.profile() = Some(llmcuda_engine::muse::Profile::new(ctx, 800 * passes + 8)?);
+    let report = |what: &str, pass: &mut MusePass, over: usize| -> Result<()> {
+        let Some(p) = pass.profile() else {
+            return Ok(());
+        };
+        let mut totals = p.totals()?;
+        p.clear();
+        totals.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let sum: f32 = totals.iter().map(|t| t.1).sum();
+        info!(
+            "{what}, device ms by stage: {:.3} in all",
+            sum / over as f32
+        );
+        for (label, ms) in totals {
+            info!(
+                "  {label:<22} {:>9.3}  {:>5.1}%",
+                ms / over as f32,
+                100.0 * ms / sum
+            );
+        }
+        Ok(())
+    };
+    assert!(state.assume_position(depth));
+    for (i, piece) in prompt.chunks(width).enumerate() {
+        let last = (i + 1) * width >= prompt.len();
+        pass.prefill(stream, model, state, piece, last, None)?;
+    }
+    report("prefill", pass, 1)?;
+    for step in 0..steps {
+        pass.decode(
+            stream,
+            model,
+            &mut [&mut *state],
+            &[1000 + 17 * step as u32],
+        )?;
+        pass.greedy(stream, model, 1)?;
+    }
+    report("a decode step", pass, steps)?;
+    *pass.profile() = None;
     Ok(())
 }
 

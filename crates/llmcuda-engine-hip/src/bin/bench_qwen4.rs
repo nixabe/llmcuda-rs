@@ -161,8 +161,8 @@ fn main() {
         all_in,
         all_in - at_start
     );
-    let mut sum: Vec<(&'static str, f32)> = Vec::new();
-    let add = |profile: &Profile, sum: &mut Vec<(&'static str, f32)>| {
+    let mut sum: Vec<(String, f32)> = Vec::new();
+    let add = |profile: &Profile, sum: &mut Vec<(String, f32)>| {
         for (label, ms) in profile.totals().expect("the events complete") {
             match sum.iter_mut().find(|(l, _)| *l == label) {
                 Some(entry) => entry.1 += ms,

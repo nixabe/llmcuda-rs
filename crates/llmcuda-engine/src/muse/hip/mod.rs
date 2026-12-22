@@ -69,6 +69,7 @@ use llmcuda_model::{ModelConfig, MuseConfig};
 use smallvec::SmallVec;
 
 use super::{MuseError, Res, err};
+pub use crate::stage_profile::Profile;
 
 /// Rows of the widest prefill piece.
 pub const SERVING_PASS_ROWS: usize = MuseConfig::SERVING_PASS_ROWS as usize;
@@ -947,6 +948,8 @@ pub struct MusePass {
     uploaded_table: Vec<u64>,
     host_seg: Vec<i32>,
     host_ids: Vec<i32>,
+    /// Marks every stage of every pass, when a bench asks.
+    profile: Option<Profile>,
 }
 
 impl MusePass {
@@ -1009,6 +1012,7 @@ impl MusePass {
             host_table,
             host_seg: Vec::with_capacity(2 * rows),
             host_ids: vec![0; rows],
+            profile: None,
         })
     }
 
@@ -1018,6 +1022,25 @@ impl MusePass {
         let z = Sizes::new(config, width, rows);
         let floats = 3 * z.stream + z.qkvg + z.queries + 2 * z.ffn + z.part + z.logits;
         (4 * floats + 2 * z.queries + z.copy + 8 * z.table + 4 * 3 * rows) as u64
+    }
+
+    /// The profile every pass marks its stages in, for a bench to set,
+    /// clear and read. A product's label is its matrix and its format.
+    pub fn profile(&mut self) -> &mut Option<Profile> {
+        &mut self.profile
+    }
+
+    /// The end of a stage, when profiling; `w` is the matrix a product
+    /// stage read.
+    fn mark(&self, stream: &Arc<CudaStream>, stage: &'static str, w: Option<&Mat>) -> Res<()> {
+        let Some(profile) = &self.profile else {
+            return Ok(());
+        };
+        match w {
+            Some(w) => profile.mark(stream, format!("{stage} {}", Format(w.ty as u32).name())),
+            None => profile.mark(stream, stage),
+        }
+        .map_err(err)
     }
 
     /// Rows of the widest prefill piece.
@@ -1160,6 +1183,7 @@ impl MusePass {
             Span::of(&self.logits, stream),
             model.vocab,
         )?;
+        self.mark(stream, "head", Some(&model.output))?;
         model
             .k
             .cap(
@@ -1365,6 +1389,7 @@ impl MusePass {
             }
             self.host_rows[row * hd..(row + 1) * hd].copy_from_slice(values);
         }
+        self.mark(stream, "between passes", None)?;
         Cuda::copy_from_host(stream, &self.host_rows, &mut self.h, 0).map_err(err)?;
         k.norm(stream, sp(&self.h), None, sp(&self.h), n, hd, eps)
             .map_err(err)?;
@@ -1378,6 +1403,7 @@ impl MusePass {
             eps,
         )
         .map_err(err)?;
+        self.mark(stream, "embedding", None)?;
         let stride = model.qkvg_rows();
         let (q_off, k_off, v_off) = model.qkv_offsets();
         let gate_off = model.gate_offset();
@@ -1390,6 +1416,12 @@ impl MusePass {
                 let out = sp(&self.qkvg);
                 for (w, at) in &layer.inputs {
                     product(gq, stream, w, &input, n, out.skip::<f32>(*at), stride)?;
+                    let name = if *at == gate_off {
+                        "attn_gate"
+                    } else {
+                        "attn_qkv"
+                    };
+                    self.mark(stream, name, Some(w))?;
                 }
             }
             let attn = model.attn(li);
@@ -1423,6 +1455,7 @@ impl MusePass {
                 )
             }
             .map_err(err)?;
+            self.mark(stream, "qk", None)?;
             // SAFETY: as above, and `qk` has written every row's keys.
             unsafe {
                 k.attention(
@@ -1440,9 +1473,16 @@ impl MusePass {
                 )
             }
             .map_err(err)?;
+            let kind = if model.is_sliding(li) {
+                "attention, sliding"
+            } else {
+                "attention, full"
+            };
+            self.mark(stream, kind, None)?;
             {
                 let input = Input::new(sp(&self.attn), q, copy);
                 product(gq, stream, &layer.o, &input, n, sp(&self.o), hd)?;
+                self.mark(stream, "attn_output", Some(&layer.o))?;
             }
             k.post(
                 stream,
@@ -1456,10 +1496,13 @@ impl MusePass {
                 hd,
             )
             .map_err(err)?;
+            self.mark(stream, "post", None)?;
             {
                 let input = Input::new(sp(&self.x), hd, copy);
                 product(gq, stream, &layer.ffn_gate, &input, n, sp(&self.gate), ffn)?;
+                self.mark(stream, "ffn_gate", Some(&layer.ffn_gate))?;
                 product(gq, stream, &layer.ffn_up, &input, n, sp(&self.up), ffn)?;
+                self.mark(stream, "ffn_up", Some(&layer.ffn_up))?;
             }
             gq.swiglu(
                 stream,
@@ -1469,9 +1512,11 @@ impl MusePass {
                 n * ffn,
             )
             .map_err(err)?;
+            self.mark(stream, "swiglu", None)?;
             {
                 let input = Input::new(sp(&self.gate), ffn, copy);
                 product(gq, stream, &layer.ffn_down, &input, n, sp(&self.o), hd)?;
+                self.mark(stream, "ffn_down", Some(&layer.ffn_down))?;
             }
             let next = if li < last {
                 &model.layers[li + 1].attn_norm
@@ -1490,6 +1535,7 @@ impl MusePass {
                 hd,
             )
             .map_err(err)?;
+            self.mark(stream, "post", None)?;
             if let Some(tap) = tap.as_mut() {
                 tap(li, &self.h)?;
             }

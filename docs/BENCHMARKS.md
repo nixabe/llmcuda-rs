@@ -1214,9 +1214,38 @@ of its layers on the card), the candidates whole on the card; speed by
 | Weights | GiB on the card | KL from Q8_0 | KL 99% | same top token | PPL / Q8_0's | prefill 512 | decode |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `UD-IQ3_M`, as published | 11.71 | **0.0381** | 0.423 | **92.37%** | 1.028 | **1,323–1,334 tok/s** | 23.5–23.6 ms |
-| requantized, IQ3_S FFN | 11.28 | 0.0592 | 0.722 | 90.65% | 1.043 | 1,193–1,199 tok/s | **22.8–23.0 ms** |
+| requantized, IQ3_S FFN | 11.28 | 0.0592 | 0.722 | 90.65% | 1.043 | 1,193–1,199 tok/s | 22.8–23.0 ms |
 
-The published file is the one for this card (WHY NOT has the requant).
+Unsloth's file is the better of the two (WHY NOT has the requant).
+
+ISTA-DASLab's `GSQ-RCO` files are smaller, a format a tensor out of
+fourteen. The same KL measurement; speed by `bench_muse 512 64 1` with
+`LLMCUDA_BENCH_VERIFY=2,4,8`, three runs of IQ3_XXS, two of IQ2_S, one of
+UD-IQ3_M; a verify pass of four rows is what the drafter's default costs:
+
+| Weights | GiB on the card | KL from Q8_0 | KL 99% | same top token | PPL / Q8_0's | prefill 512 | decode | four rows |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `UD-IQ3_M` | 11.71 | **0.0381** | 0.423 | **92.37%** | 1.028 | **1,418 tok/s** | 23.2 ms | 27.2 ms |
+| `GSQ-RCO-IQ3_XXS` | 9.24 | 0.1227 | 1.629 | 87.24% | 1.093 | 1,366–1,371 tok/s | 20.6–21.0 ms | 26.3–26.5 ms |
+| `GSQ-RCO-IQ2_S` | 8.47 | 0.1646 | 2.104 | 85.46% | 1.118 | 1,378–1,381 tok/s | **19.4–19.5 ms** | **25.4–25.5 ms** |
+
+Three to four times the KL on encyclopedia text did not show in tasks.
+Served with the DFlash2 drafter at `reasoning_effort` medium, Python
+functions graded by running them against a reference on 40 to 250 random
+inputs, and summaries checked for a list of the document's facts and for
+numbers not in it:
+
+| Weights | 20 functions, greedy | 7 longer programs, greedy and twice at temperature 0.7 | facts kept, six summaries |
+| --- | ---: | ---: | ---: |
+| `UD-IQ3_M` | 18 | 21 of 21 | 76 of 77 |
+| `GSQ-RCO-IQ3_XXS` | 19 | 20 of 21 | 77 of 77 |
+| `GSQ-RCO-IQ2_S` | 20 | 20 of 21 | 74 of 77 |
+
+The coding columns do not separate the three. No summary held an invented
+number; IQ2_S's got one fact wrong (which ironclads fought first) and ran
+past the length asked for in two of six. The tasks are few and short: this
+says nothing of long agentic work or other languages. What fits with each
+file is in [TOOLCHAIN.md](TOOLCHAIN.md#muse-glimmer-on-this-card).
 
 ## Serving concurrent sessions
 

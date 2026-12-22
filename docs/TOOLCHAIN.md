@@ -459,7 +459,7 @@ positions fit; the rings stay binary16.
 | --- | --- |
 | Kernel differentials | `gq_muse_differential`: the row norms and the post-norm residual (max-abs within 8e-7 of the scale), the heads' norms and rotation at position 600,121 with the ring append and at a q8_0 linear cache (the queries within one binary16 step, the cache rows exact), the attention of a 40-row prefill piece across the ring's wrap and of a decode step's rows of three sequences at depths 1, 300 and 5,000, binary16 and q8_0 (within 3.3e-4 of the scale), each decode row the same bits launched alone, and the cap and argmax |
 | Forward against the CPU reference | `muse_reference`: a prefill piece of 32 (the wave matrix multiply) and four decode steps (the vector dots) against `llmcuda_kernels::muse` over the file's matrices dequantized to fp32, free-running from the embedding: the residual stream after every one of the 52 layers at cosine 0.99998 at worst, every position's logits at 0.99888 or better, the argmax the same at all five |
-| A row's bits | `muse_steps`: eight steps of one sequence, against the same tokens as the rows of verify passes of 2, 3, 4 and 8, as eight of the sixteen rows of a pass over two sequences, and decoded beside two others: every row's logits the plain step's, bit for bit. It holds for a file whose matrices are all in the wide vector-dot product's formats (Q4_K, Q5_K, IQ3_XXS, IQ3_S), as UD-IQ3_M's are |
+| A row's bits | `muse_steps`: eight steps of one sequence, against the same tokens as the rows of verify passes of 2, 3, 4 and 8, as eight of the sixteen rows of a pass over two sequences, and decoded beside two others: every row's logits the plain step's, bit for bit. Run on UD-IQ3_M and on both GSQ-RCO files: this forward asks for the wide vector-dot product in every format it reads (`WideFormats::All`) |
 | q8_0 caches | Twelve greedy tokens the same as with binary16 caches; the first step's logits at cosine 0.99996 |
 | Serving | `llmcuda-hip -m <file> -c 262144 -s 1 --cache-type-k q8_0 --cache-type-v q8_0 --prefill-chunk 512` plans 14.30 GiB of 15.92 (the pass 0.20 GiB, as `MusePass::scratch_bytes` counts it and the device's count agrees: 204 MiB), and held 14,381 MiB by the OS counter during a long prefill, 13 MiB of shared memory beside it: nothing paged. With other programs holding 2.2 GiB, 404 MiB of a 250,000-position `bench_muse` was in shared memory and a step took 43 ms. A prompt of 248,578 tokens (`tools/serving/long_needles.py --tokens 250000 --needles 3`, Firefox and the desktop running) gave its first token after 266.1 s (934 tok/s over the whole prompt), recalled all three passphrases, at 2%, 50% and 98% of its depth, and decoded at 39.2–39.4 tok/s there; each later question resumed from the cached prefix and gave its first token in 0.5–0.7 s, and the last, the three in order and a story, 300 tokens in all, ran at 37.2 tok/s. One request each, not a soak |
 | Speed | `bench_muse 512 32 1`, `LLMCUDA_BENCH_CHUNK=512`, wall clock: prefill 1.29–1.39 s a piece of 512 (369–396 tok/s), decode 32.0–33.2 ms a step after it; with 32,768 positions claimed in q8_0 caches, a piece 1.43 s and a step 33.6 ms; with 131,072, 1.64–1.76 s and 35.2–35.7 ms (two runs). Prefill is the `gq` wave-matrix products', bound by decoding the low-bit weights (["What bounds a kernel here"](#what-bounds-a-kernel-here)) |
@@ -473,7 +473,36 @@ llama.cpp b13574's ROCm build for Windows sees no device on this host
 (`--list-devices`: none); its Vulkan build sees the card and made the KL
 measurements.
 
-Not done: more than one slot at depth, and the drafter at depth.
+**The smaller files.** `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS` and
+`-IQ2_S` (ISTA-DASLab's) hold 9.24 and 8.47 GiB on the card and run on the
+same forward; they mix fourteen formats, among them IQ1_S, IQ1_M and Q2_0,
+and name their tokenizer's split `llama4`, the same split as `inkling2`.
+`muse_reference` on IQ3_XXS: worst residual cosine 0.99999, logits 0.99984,
+argmax the same at all five; not run on IQ2_S. What the room buys, by the
+server's own plan with `-s 1`, q8_0 caches, `--prefill-chunk 512` and the
+Q4_K_M drafter, of 15.92 GiB; every one that fits was started and answered
+a request:
+
+| | UD-IQ3_M | IQ3_XXS | IQ2_S |
+| --- | ---: | ---: | ---: |
+| 262,144 positions, drafter | 15.95, refused | 13.47 | 12.70 |
+| 131,072, drafter, images (Q8_0 tower) | 17.26, refused | 14.78 | 14.02 |
+| 262,144, drafter, images | 18.12, refused | 15.65 | 14.88 |
+
+IQ3_XXS at 262,144 with the drafter: `spec_decode.py --max-tokens 256`,
+two rounds, 60.2–103.7 tok/s; a prompt of 248,578 tokens, its three
+passphrases all recalled, the last request decoding at 58.4 tok/s there.
+Quality against UD-IQ3_M is in
+[BENCHMARKS.md](BENCHMARKS.md#on-hip-one-radeon-rx-9070-ud-iq3_m): further
+from Q8_0 by KL, level on the tasks tried.
+
+**Which formats go wide is the model's choice.** The wide product and the
+narrow ones add a row's floats in different orders. `GqKernels::new` keeps
+the four formats `qwen4exp` was verified with; sending its Q8_0 matrices
+wide as well failed two of `qwen4_reference`'s tests by rounding.
+
+Not done: more than one slot at depth, and images at 262,144 positions
+beyond one text request.
 
 ### What bounds a kernel here
 

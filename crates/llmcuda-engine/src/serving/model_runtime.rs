@@ -1,0 +1,73 @@
+//! What a card's device thread asks of the model it serves.
+
+use std::sync::Arc;
+
+use llmcuda_grammar::ToolConstraint;
+use llmcuda_sched::request::{BatchDescription, NewRequest, RequestId};
+
+use crate::decision::DecisionSpans;
+use crate::image::SequenceImage;
+use crate::runtime::{RuntimeError, RuntimeStep};
+use crate::sampling::SamplingParams;
+use crate::state::{SequenceSnapshot, SnapshotSlots};
+
+/// One card's loaded model and its live sequences.
+///
+/// The scheduler, the pager and the engine see a model only through this.
+/// A request a model has no path for is refused by the default methods with
+/// [`Self::refuse`]'s error.
+pub(crate) trait ModelRuntime {
+    /// The error for a request this model does not serve, `what` naming it.
+    fn refuse(&self, what: &str) -> RuntimeError;
+
+    /// How much room the pinned snapshot arena has left.
+    fn slots(&self) -> SnapshotSlots;
+
+    /// Admit a sequence. The count returned is how many of its prompt's
+    /// tokens the runtime already had computed and will not run again.
+    fn admit(
+        &mut self,
+        req: NewRequest,
+        prompt: Vec<i32>,
+        images: Vec<SequenceImage>,
+        sampling: SamplingParams,
+        constraint: Option<Box<ToolConstraint>>,
+    ) -> Result<u32, RuntimeError>;
+
+    /// Admit a sequence whose prompt begins with what `snapshot` holds.
+    fn admit_restored(
+        &mut self,
+        _req: NewRequest,
+        _prompt: Vec<i32>,
+        _images: Vec<SequenceImage>,
+        _snapshot: Arc<SequenceSnapshot>,
+        _sampling: SamplingParams,
+        _constraint: Option<Box<ToolConstraint>>,
+    ) -> Result<(), RuntimeError> {
+        Err(self.refuse("resuming from a snapshot"))
+    }
+
+    /// Admit a decision request: prefill only, scored by a decision head.
+    fn admit_decision(
+        &mut self,
+        _req: NewRequest,
+        _prompt: Vec<i32>,
+        _images: Vec<SequenceImage>,
+        _spans: DecisionSpans,
+    ) -> Result<(), RuntimeError> {
+        Err(self.refuse("decision requests"))
+    }
+
+    /// Drop a sequence. Whether there was one.
+    fn remove(&mut self, id: RequestId) -> bool;
+
+    /// Run one scheduler step.
+    fn execute(&mut self, batch: BatchDescription) -> Result<RuntimeStep, RuntimeError>;
+
+    /// A snapshot of a live sequence where it stands. The engine asks for
+    /// none itself: what a step passes a boundary with is in its
+    /// [`RuntimeStep::retained`].
+    fn snapshot(&self, _id: RequestId) -> Result<Arc<SequenceSnapshot>, RuntimeError> {
+        Err(self.refuse("snapshots"))
+    }
+}

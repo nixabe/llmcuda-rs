@@ -31,8 +31,9 @@ use llmcuda_sched::request::{BatchDescription, NewRequest, RequestId};
 use llmcuda_sched::scheduler::Scheduler;
 
 use crate::router::WorkerLoad;
-use crate::runtime::{DeviceRuntimeHandle, DeviceStep, RuntimeConfig, RuntimeError};
+use crate::runtime::{DeviceStep, RuntimeConfig, RuntimeError};
 use crate::sampling::SamplingParams;
+use crate::serving::DeviceRuntimeHandle;
 use crate::state::{SequenceSnapshot, SnapshotSlots};
 use llmcuda_grammar::ToolConstraint;
 use tracing::debug;
@@ -484,7 +485,7 @@ impl Worker {
     pub fn snapshot_slots(&self) -> Option<&SnapshotSlots> {
         self.runtime
             .as_ref()
-            .map(crate::runtime::DeviceRuntimeHandle::snapshot_slots)
+            .map(DeviceRuntimeHandle::snapshot_slots)
     }
 
     /// Admit both scheduler metadata and the actual prompt token ids.

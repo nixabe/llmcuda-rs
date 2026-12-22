@@ -1,5 +1,5 @@
 //! The serving runtime for `qwen4exp`: what a worker's device thread runs in
-//! place of [`crate::runtime::DeviceRuntime`] for this architecture.
+//! place of `DeviceRuntime` for this architecture.
 //!
 //! It answers the same commands — admit, remove, execute a scheduler step —
 //! and returns the same step record, so the scheduler, the pager and the
@@ -84,6 +84,7 @@ use super::{MAX_BATCHED_DECODES, SERVING_GROUP_PASSES, SERVING_PASS_ROWS};
 use crate::image::{ImagePlacement, SequenceImage, validate_placements};
 use crate::runtime::{RuntimeConfig, RuntimeError, RuntimeStep};
 use crate::sampling::{Sampler, SamplingParams};
+use crate::serving::ModelRuntime;
 use crate::state::{SnapshotArena, SnapshotArenaSize, SnapshotSlots};
 
 /// Most positions one prefill piece holds, a group's included: inline room
@@ -501,198 +502,6 @@ impl Qwen4Runtime {
         })
     }
 
-    pub(crate) fn slots(&self) -> SnapshotSlots {
-        self.arena.slots()
-    }
-
-    pub(crate) fn admit(
-        &mut self,
-        req: NewRequest,
-        prompt: Vec<i32>,
-        images: Vec<SequenceImage>,
-        sampling: SamplingParams,
-        constraint: Option<Box<ToolConstraint>>,
-    ) -> Result<u32, RuntimeError> {
-        if self.sequences.contains_key(&req.id) {
-            return Err(RuntimeError::DuplicateRequest(req.id));
-        }
-        if prompt.len() != req.prompt_tokens as usize {
-            return Err(RuntimeError::PromptLength {
-                declared: req.prompt_tokens,
-                actual: prompt.len(),
-            });
-        }
-        if let Some(&token) = prompt
-            .iter()
-            .find(|&&token| token < 0 || token as u32 >= self.vocab)
-        {
-            return Err(RuntimeError::TokenOutOfRange {
-                token,
-                vocab: self.vocab,
-            });
-        }
-        let placements: Vec<ImagePlacement> = images.iter().map(|i| i.placement).collect();
-        let image_rows = if images.is_empty() {
-            None
-        } else {
-            let tower = self.tower.as_mut().ok_or(RuntimeError::VisionNotEnabled)?;
-            validate_placements(&placements, prompt.len()).map_err(RuntimeError::ImagePlacement)?;
-            // The n-gram embedding reads an image position as the token
-            // the prompt holds there, which has to be the one it was
-            // trained to see.
-            let expected = self
-                .model
-                .config()
-                .qwen4
-                .and_then(|q4| q4.engram)
-                .map(|engram| engram.image_token as i32);
-            let held = |image: &ImagePlacement| {
-                expected.is_none_or(|token| {
-                    prompt[image.start..image.end()].iter().all(|&t| t == token)
-                })
-            };
-            if !placements.iter().all(held) {
-                return Err(RuntimeError::ImagePlacement(
-                    "an image's positions do not hold the model's image token".into(),
-                ));
-            }
-            Some(tower.encode(&self.ctx, &self.stream, &images)?)
-        };
-        // The whole sequence's cache, reserved for its whole life.
-        let full = req.full_seq_len() as usize;
-        // The resident this prompt shares the most restorable positions
-        // with, and which of its checkpoints that is.
-        let resume = self
-            .residents
-            .iter()
-            .enumerate()
-            .filter(|(_, resident)| resident.state.max_seq() >= full)
-            .filter_map(|(index, resident)| {
-                let positions = resident.checkpoints.iter().map(Qwen4Checkpoint::position);
-                let checkpoint = resume_point(
-                    (&resident.tokens, resident.state.image_placements()),
-                    (&prompt, &placements),
-                    positions,
-                )?;
-                Some((index, checkpoint))
-            })
-            .max_by_key(|&(index, checkpoint)| {
-                self.residents[index].checkpoints[checkpoint].position()
-            });
-        let (state, checkpoints, kept_context) = match resume {
-            Some((index, checkpoint)) => {
-                let mut resident = self.residents.swap_remove(index);
-                self.spare
-                    .extend(resident.checkpoints.drain(checkpoint + 1..));
-                let at = &resident.checkpoints[checkpoint];
-                if let Err(error) = resident.state.rewind(&self.stream, at) {
-                    self.spare.append(&mut resident.checkpoints);
-                    return Err(error.into());
-                }
-                tracing::info!(
-                    "qwen4exp: request {} resumes at {} of its {} prompt tokens",
-                    req.id.0,
-                    at.position(),
-                    prompt.len(),
-                );
-                // The drafter's context for the positions before it, which
-                // a checkpoint does not hold; one that cannot go back is
-                // started over at the first injection.
-                let at = at.position();
-                let context = resident
-                    .dflash
-                    .take()
-                    .filter(|_| resident.state.image_placements().is_empty())
-                    .map(|mut context| {
-                        context.rewind(at);
-                        context
-                    });
-                (resident.state, resident.checkpoints, context)
-            }
-            None => {
-                // A new sequence's caches take the place of the oldest kept.
-                while self.sequences.len() + self.residents.len() >= self.width
-                    && self.evict_oldest()
-                {}
-                // A kept sequence is made for a slot's whole share, so that
-                // a later, longer request can take it over.
-                let max_seq = if self.retain > 0 {
-                    full.max(self.ceiling)
-                } else {
-                    full
-                };
-                // The one device allocation a request can cause, here at
-                // admission: its caches, and score scratch for a sequence
-                // longer than any before it.
-                for (_, pass) in &mut self.passes {
-                    pass.reserve(&self.stream, &self.model, max_seq)?;
-                }
-                for pass in &mut self.batches {
-                    pass.reserve(&self.stream, &self.model, max_seq)?;
-                }
-                let state = self.passes[0]
-                    .1
-                    .new_state(&self.stream, &self.model, max_seq)?;
-                (state, Vec::with_capacity(self.per_sequence), None)
-            }
-        };
-        let mut state = state;
-        match image_rows {
-            Some(rows) => state.set_images(
-                &self.stream,
-                &self.model,
-                placements,
-                rows,
-                self.passes[0].0,
-            )?,
-            None => state.clear_images(),
-        }
-        let prefilled = state.position();
-        let prompt_len = prompt.len();
-        // An image sequence does not draft: a window's rows are text's.
-        let dflash = match (&self.dflash, kept_context) {
-            (Some(_), Some(context)) if state.image_placements().is_empty() => Some(context),
-            (Some(dflash), _) if state.image_placements().is_empty() => {
-                Some(dflash.new_context(&self.stream)?)
-            }
-            _ => None,
-        };
-        // Room for every token it may decode, so that recording one does
-        // not allocate.
-        let mut tokens = prompt;
-        tokens.reserve(req.max_output_tokens as usize);
-        self.sequences.insert(
-            req.id,
-            Sequence {
-                state,
-                tokens,
-                prompt_len,
-                prefilled,
-                next_token: None,
-                emitted: 0,
-                max_output: req.max_output_tokens,
-                sampler: (!sampling.is_greedy()).then(|| Sampler::new(sampling)),
-                constraint,
-                checkpoints,
-                drafted: 0,
-                accepted: 0,
-                windows: 0,
-                dflash,
-            },
-        );
-        Ok(prefilled as u32)
-    }
-
-    pub(crate) fn remove(&mut self, id: RequestId) -> bool {
-        match self.sequences.remove(&id) {
-            Some(seq) => {
-                self.retire(seq);
-                true
-            }
-            None => false,
-        }
-    }
-
     /// Give up the resident that ended longest ago: its caches are freed and
     /// its checkpoints' buffers are spare again. False when there is none.
     fn evict_oldest(&mut self) -> bool {
@@ -1077,11 +886,206 @@ impl Qwen4Runtime {
         }
         Ok(())
     }
+}
 
-    pub(crate) fn execute(
+impl ModelRuntime for Qwen4Runtime {
+    fn refuse(&self, what: &str) -> RuntimeError {
+        RuntimeError::Qwen4(format!("qwen4exp does not serve {what}"))
+    }
+
+    fn slots(&self) -> SnapshotSlots {
+        self.arena.slots()
+    }
+
+    fn admit(
         &mut self,
-        scheduled: BatchDescription,
-    ) -> Result<RuntimeStep, RuntimeError> {
+        req: NewRequest,
+        prompt: Vec<i32>,
+        images: Vec<SequenceImage>,
+        sampling: SamplingParams,
+        constraint: Option<Box<ToolConstraint>>,
+    ) -> Result<u32, RuntimeError> {
+        if self.sequences.contains_key(&req.id) {
+            return Err(RuntimeError::DuplicateRequest(req.id));
+        }
+        if prompt.len() != req.prompt_tokens as usize {
+            return Err(RuntimeError::PromptLength {
+                declared: req.prompt_tokens,
+                actual: prompt.len(),
+            });
+        }
+        if let Some(&token) = prompt
+            .iter()
+            .find(|&&token| token < 0 || token as u32 >= self.vocab)
+        {
+            return Err(RuntimeError::TokenOutOfRange {
+                token,
+                vocab: self.vocab,
+            });
+        }
+        let placements: Vec<ImagePlacement> = images.iter().map(|i| i.placement).collect();
+        let image_rows = if images.is_empty() {
+            None
+        } else {
+            let tower = self.tower.as_mut().ok_or(RuntimeError::VisionNotEnabled)?;
+            validate_placements(&placements, prompt.len()).map_err(RuntimeError::ImagePlacement)?;
+            // The n-gram embedding reads an image position as the token
+            // the prompt holds there, which has to be the one it was
+            // trained to see.
+            let expected = self
+                .model
+                .config()
+                .qwen4
+                .and_then(|q4| q4.engram)
+                .map(|engram| engram.image_token as i32);
+            let held = |image: &ImagePlacement| {
+                expected.is_none_or(|token| {
+                    prompt[image.start..image.end()].iter().all(|&t| t == token)
+                })
+            };
+            if !placements.iter().all(held) {
+                return Err(RuntimeError::ImagePlacement(
+                    "an image's positions do not hold the model's image token".into(),
+                ));
+            }
+            Some(tower.encode(&self.ctx, &self.stream, &images)?)
+        };
+        // The whole sequence's cache, reserved for its whole life.
+        let full = req.full_seq_len() as usize;
+        // The resident this prompt shares the most restorable positions
+        // with, and which of its checkpoints that is.
+        let resume = self
+            .residents
+            .iter()
+            .enumerate()
+            .filter(|(_, resident)| resident.state.max_seq() >= full)
+            .filter_map(|(index, resident)| {
+                let positions = resident.checkpoints.iter().map(Qwen4Checkpoint::position);
+                let checkpoint = resume_point(
+                    (&resident.tokens, resident.state.image_placements()),
+                    (&prompt, &placements),
+                    positions,
+                )?;
+                Some((index, checkpoint))
+            })
+            .max_by_key(|&(index, checkpoint)| {
+                self.residents[index].checkpoints[checkpoint].position()
+            });
+        let (state, checkpoints, kept_context) = match resume {
+            Some((index, checkpoint)) => {
+                let mut resident = self.residents.swap_remove(index);
+                self.spare
+                    .extend(resident.checkpoints.drain(checkpoint + 1..));
+                let at = &resident.checkpoints[checkpoint];
+                if let Err(error) = resident.state.rewind(&self.stream, at) {
+                    self.spare.append(&mut resident.checkpoints);
+                    return Err(error.into());
+                }
+                tracing::info!(
+                    "qwen4exp: request {} resumes at {} of its {} prompt tokens",
+                    req.id.0,
+                    at.position(),
+                    prompt.len(),
+                );
+                // The drafter's context for the positions before it, which
+                // a checkpoint does not hold; one that cannot go back is
+                // started over at the first injection.
+                let at = at.position();
+                let context = resident
+                    .dflash
+                    .take()
+                    .filter(|_| resident.state.image_placements().is_empty())
+                    .map(|mut context| {
+                        context.rewind(at);
+                        context
+                    });
+                (resident.state, resident.checkpoints, context)
+            }
+            None => {
+                // A new sequence's caches take the place of the oldest kept.
+                while self.sequences.len() + self.residents.len() >= self.width
+                    && self.evict_oldest()
+                {}
+                // A kept sequence is made for a slot's whole share, so that
+                // a later, longer request can take it over.
+                let max_seq = if self.retain > 0 {
+                    full.max(self.ceiling)
+                } else {
+                    full
+                };
+                // The one device allocation a request can cause, here at
+                // admission: its caches, and score scratch for a sequence
+                // longer than any before it.
+                for (_, pass) in &mut self.passes {
+                    pass.reserve(&self.stream, &self.model, max_seq)?;
+                }
+                for pass in &mut self.batches {
+                    pass.reserve(&self.stream, &self.model, max_seq)?;
+                }
+                let state = self.passes[0]
+                    .1
+                    .new_state(&self.stream, &self.model, max_seq)?;
+                (state, Vec::with_capacity(self.per_sequence), None)
+            }
+        };
+        let mut state = state;
+        match image_rows {
+            Some(rows) => state.set_images(
+                &self.stream,
+                &self.model,
+                placements,
+                rows,
+                self.passes[0].0,
+            )?,
+            None => state.clear_images(),
+        }
+        let prefilled = state.position();
+        let prompt_len = prompt.len();
+        // An image sequence does not draft: a window's rows are text's.
+        let dflash = match (&self.dflash, kept_context) {
+            (Some(_), Some(context)) if state.image_placements().is_empty() => Some(context),
+            (Some(dflash), _) if state.image_placements().is_empty() => {
+                Some(dflash.new_context(&self.stream)?)
+            }
+            _ => None,
+        };
+        // Room for every token it may decode, so that recording one does
+        // not allocate.
+        let mut tokens = prompt;
+        tokens.reserve(req.max_output_tokens as usize);
+        self.sequences.insert(
+            req.id,
+            Sequence {
+                state,
+                tokens,
+                prompt_len,
+                prefilled,
+                next_token: None,
+                emitted: 0,
+                max_output: req.max_output_tokens,
+                sampler: (!sampling.is_greedy()).then(|| Sampler::new(sampling)),
+                constraint,
+                checkpoints,
+                drafted: 0,
+                accepted: 0,
+                windows: 0,
+                dflash,
+            },
+        );
+        Ok(prefilled as u32)
+    }
+
+    fn remove(&mut self, id: RequestId) -> bool {
+        match self.sequences.remove(&id) {
+            Some(seq) => {
+                self.retire(seq);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn execute(&mut self, scheduled: BatchDescription) -> Result<RuntimeStep, RuntimeError> {
         let mut generated = SmallVec::new();
         let mut stopped = SmallVec::new();
 

@@ -1,5 +1,5 @@
 //! The serving runtime for `inkling2_loop`: what a worker's device thread
-//! runs in place of [`crate::runtime::DeviceRuntime`] for this architecture.
+//! runs in place of `DeviceRuntime` for this architecture.
 //!
 //! It answers the same commands — admit, remove, execute a scheduler step —
 //! and returns the same step record, so the scheduler, the pager and the
@@ -37,6 +37,7 @@ use super::{
 use crate::image::{SequenceImage, validate_placements};
 use crate::runtime::{RuntimeConfig, RuntimeError, RuntimeStep};
 use crate::sampling::{Sampler, SamplingParams};
+use crate::serving::ModelRuntime;
 use crate::state::{SequenceSnapshot, SnapshotArena, SnapshotSlots, StateError};
 use crate::viewslice::subslice;
 use llmcuda_sched::spec::{SelfSpecFactory, SelfSpeculator};
@@ -693,21 +694,6 @@ impl InklingRuntime {
         })
     }
 
-    pub(crate) fn slots(&self) -> SnapshotSlots {
-        self.arena.slots()
-    }
-
-    pub(crate) fn admit(
-        &mut self,
-        req: NewRequest,
-        prompt: Vec<i32>,
-        images: Vec<SequenceImage>,
-        sampling: SamplingParams,
-        constraint: Option<Box<ToolConstraint>>,
-    ) -> Result<(), RuntimeError> {
-        self.admit_at(req, prompt, images, sampling, constraint, 0)
-    }
-
     /// As [`Self::admit`], for a sequence that will resume at `prefix`:
     /// what its drafter context starts with.
     fn admit_at(
@@ -866,58 +852,6 @@ impl InklingRuntime {
         Cuda::synchronize(&self.stream)?;
         vision.release();
         Ok((spans, Some(rows)))
-    }
-
-    /// Admit a request whose prompt begins with the prefix `snapshot`
-    /// holds: the state is restored and prefill continues from there.
-    pub(crate) fn admit_restored(
-        &mut self,
-        req: NewRequest,
-        prompt: Vec<i32>,
-        images: Vec<SequenceImage>,
-        snapshot: Arc<SequenceSnapshot>,
-        sampling: SamplingParams,
-        constraint: Option<Box<ToolConstraint>>,
-    ) -> Result<(), RuntimeError> {
-        let prefix = snapshot.position();
-        if prefix > prompt.len() {
-            return Err(RuntimeError::SnapshotPrefix {
-                snapshot: prefix,
-                prompt: prompt.len(),
-            });
-        }
-        self.admit_at(req, prompt, images, sampling, constraint, prefix)?;
-        let seq = self
-            .sequences
-            .get_mut(&req.id)
-            .expect("admit inserted the request");
-        if let Err(error) = seq.state.restore(&self.stream, &self.model, &snapshot) {
-            self.sequences.remove(&req.id);
-            return Err(error.into());
-        }
-        seq.prefilled = prefix;
-        seq.last_snapshot_position = prefix;
-        // A snapshot restores the model's state, not the drafter's: its
-        // context is the last sequence's up to here if this prompt begins
-        // as that one did, and starts over here if not (`admit_at`).
-        if let Some(spec) = seq.spec.as_mut() {
-            spec.observe_all(&seq.prompt[..prefix]);
-        }
-        if prefix == seq.prompt.len() {
-            seq.next_token = snapshot.next_token();
-            seq.first_from_snapshot = true;
-        }
-        seq.last_snapshot = Some(snapshot);
-        Ok(())
-    }
-
-    pub(crate) fn remove(&mut self, id: RequestId) -> bool {
-        let Some(seq) = self.sequences.remove(&id) else {
-            return false;
-        };
-        self.log_drafts(id, &seq);
-        self.keep_context(seq);
-        true
     }
 
     /// Keep a leaving sequence's drafter context and the tokens it was
@@ -1303,11 +1237,82 @@ impl InklingRuntime {
         }
         Ok(())
     }
+}
 
-    pub(crate) fn execute(
+impl ModelRuntime for InklingRuntime {
+    fn refuse(&self, what: &str) -> RuntimeError {
+        RuntimeError::Inkling(format!("inkling2_loop does not serve {what}"))
+    }
+
+    fn slots(&self) -> SnapshotSlots {
+        self.arena.slots()
+    }
+
+    fn admit(
         &mut self,
-        scheduled: BatchDescription,
-    ) -> Result<RuntimeStep, RuntimeError> {
+        req: NewRequest,
+        prompt: Vec<i32>,
+        images: Vec<SequenceImage>,
+        sampling: SamplingParams,
+        constraint: Option<Box<ToolConstraint>>,
+    ) -> Result<u32, RuntimeError> {
+        self.admit_at(req, prompt, images, sampling, constraint, 0)?;
+        Ok(0)
+    }
+
+    /// Admit a request whose prompt begins with the prefix `snapshot`
+    /// holds: the state is restored and prefill continues from there.
+    fn admit_restored(
+        &mut self,
+        req: NewRequest,
+        prompt: Vec<i32>,
+        images: Vec<SequenceImage>,
+        snapshot: Arc<SequenceSnapshot>,
+        sampling: SamplingParams,
+        constraint: Option<Box<ToolConstraint>>,
+    ) -> Result<(), RuntimeError> {
+        let prefix = snapshot.position();
+        if prefix > prompt.len() {
+            return Err(RuntimeError::SnapshotPrefix {
+                snapshot: prefix,
+                prompt: prompt.len(),
+            });
+        }
+        self.admit_at(req, prompt, images, sampling, constraint, prefix)?;
+        let seq = self
+            .sequences
+            .get_mut(&req.id)
+            .expect("admit inserted the request");
+        if let Err(error) = seq.state.restore(&self.stream, &self.model, &snapshot) {
+            self.sequences.remove(&req.id);
+            return Err(error.into());
+        }
+        seq.prefilled = prefix;
+        seq.last_snapshot_position = prefix;
+        // A snapshot restores the model's state, not the drafter's: its
+        // context is the last sequence's up to here if this prompt begins
+        // as that one did, and starts over here if not (`admit_at`).
+        if let Some(spec) = seq.spec.as_mut() {
+            spec.observe_all(&seq.prompt[..prefix]);
+        }
+        if prefix == seq.prompt.len() {
+            seq.next_token = snapshot.next_token();
+            seq.first_from_snapshot = true;
+        }
+        seq.last_snapshot = Some(snapshot);
+        Ok(())
+    }
+
+    fn remove(&mut self, id: RequestId) -> bool {
+        let Some(seq) = self.sequences.remove(&id) else {
+            return false;
+        };
+        self.log_drafts(id, &seq);
+        self.keep_context(seq);
+        true
+    }
+
+    fn execute(&mut self, scheduled: BatchDescription) -> Result<RuntimeStep, RuntimeError> {
         let mut generated = SmallVec::new();
         let mut stopped = SmallVec::new();
         let mut retained: Retained = SmallVec::new();

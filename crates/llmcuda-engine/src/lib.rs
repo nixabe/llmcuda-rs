@@ -42,7 +42,7 @@
 //! - `qwen` is everything that needs more kernel sets than that: [`forward`],
 //!   [`block`], [`dflash`], [`speculative`], [`weights`], [`vision`], and the
 //!   Qwen-family halves of [`runtime`] and [`state`]. Without it
-//!   [`runtime::DeviceRuntimeHandle::spawn`] refuses any model but
+//!   `serving::DeviceRuntimeHandle::spawn` refuses any model but
 //!   `inkling2_loop`.
 //! - `inkling-vision` is `inkling2_loop`'s image input, [`inkling::vision`].
 //!   Without it a build has that module's types and no tower: loading one is
@@ -88,6 +88,8 @@ pub mod router;
 #[cfg(feature = "device")]
 pub mod runtime;
 pub mod sampling;
+#[cfg(feature = "device")]
+pub(crate) mod serving;
 #[cfg(feature = "qwen")]
 pub mod speculative;
 #[cfg(feature = "device")]
@@ -106,8 +108,6 @@ pub use decision::DecisionSpans;
 pub use engine::{Engine, EngineExecutionError, Placement, PlacementError};
 #[cfg(feature = "device")]
 pub use router::{Routed, RouterConfig, RoutingError, WorkerLoad, route};
-#[cfg(feature = "qwen")]
-pub use runtime::DeviceRuntime;
 #[cfg(feature = "device")]
 pub use runtime::{DEFAULT_SNAPSHOT_SLOTS_PER_WORKER, DeviceStep, RuntimeConfig, RuntimeError};
 pub use sampling::{Sampler, SamplingParams};

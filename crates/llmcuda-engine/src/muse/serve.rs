@@ -1,5 +1,5 @@
 //! The serving runtime for `muse-glimmer`: what a worker's device thread
-//! runs in place of [`crate::runtime::DeviceRuntime`] for this architecture.
+//! runs in place of `DeviceRuntime` for this architecture.
 //!
 //! It answers the same commands — admit, remove, execute a scheduler step —
 //! and returns the same step record, so the scheduler, the pager and the
@@ -87,6 +87,7 @@ use super::{
 use crate::image::{SequenceImage, validate_placements};
 use crate::runtime::{RuntimeConfig, RuntimeError, RuntimeStep};
 use crate::sampling::{Sampler, SamplingParams};
+use crate::serving::ModelRuntime;
 use crate::state::{SnapshotArena, SnapshotArenaSize, SnapshotSlots};
 
 impl From<MuseError> for RuntimeError {
@@ -453,168 +454,6 @@ impl MuseRuntime {
                 .collect(),
             vision,
         })
-    }
-
-    pub(crate) fn slots(&self) -> SnapshotSlots {
-        self.arena.slots()
-    }
-
-    pub(crate) fn admit(
-        &mut self,
-        req: NewRequest,
-        prompt: Vec<i32>,
-        images: Vec<SequenceImage>,
-        sampling: SamplingParams,
-        constraint: Option<Box<ToolConstraint>>,
-    ) -> Result<u32, RuntimeError> {
-        if self.sequences.contains_key(&req.id) {
-            return Err(RuntimeError::DuplicateRequest(req.id));
-        }
-        if !images.is_empty() && self.vision.is_none() {
-            return Err(RuntimeError::VisionNotEnabled);
-        }
-        if prompt.len() != req.prompt_tokens as usize {
-            return Err(RuntimeError::PromptLength {
-                declared: req.prompt_tokens,
-                actual: prompt.len(),
-            });
-        }
-        if let Some(&token) = prompt
-            .iter()
-            .find(|&&token| token < 0 || token as u32 >= self.vocab)
-        {
-            return Err(RuntimeError::TokenOutOfRange {
-                token,
-                vocab: self.vocab,
-            });
-        }
-        let placements: SmallVec<[_; 2]> = images.iter().map(|i| i.placement).collect();
-        validate_placements(&placements, prompt.len()).map_err(RuntimeError::ImagePlacement)?;
-        // Image positions keyed by content, for the residents' matching and
-        // this sequence's own.
-        let mut prompt = prompt;
-        for placement in &placements {
-            for offset in 0..placement.tokens() {
-                prompt[placement.start + offset] = image_key(placement.lane(offset));
-            }
-        }
-        // The whole sequence's cache, reserved for its whole life.
-        let full = req.full_seq_len() as usize;
-        let slack = self.model.ring_slack();
-        let resume = self
-            .residents
-            .iter()
-            .enumerate()
-            .filter(|(_, resident)| resident.state.max_seq() >= full)
-            .filter_map(|(index, resident)| {
-                let positions = resident.checkpoints.iter().map(MuseCheckpoint::position);
-                let (how, at) = resume_point(&resident.tokens, &prompt, positions, slack)?;
-                Some((index, how, at))
-            })
-            .max_by_key(|&(_, _, at)| at);
-        // The images the prefill has still to read, encoded before any
-        // cache is taken or made: an encoder on demand needs the room, and
-        // a refusal here has nothing to undo. Their buffer is the one
-        // device allocation they make.
-        let resumed = resume.map_or(0, |(_, _, at)| at);
-        let encoded = match self.vision.as_mut() {
-            Some(vision) => vision.encode(&self.stream, &images, resumed)?,
-            None => None,
-        };
-        let (state, checkpoints) = match resume {
-            Some((index, how, at)) => {
-                let mut resident = self.residents.swap_remove(index);
-                let resumed = match how {
-                    Resume::Checkpoint(c) => {
-                        self.spare.extend(resident.checkpoints.drain(c + 1..));
-                        resident
-                            .state
-                            .rewind(&self.stream, &self.model, &resident.checkpoints[c])
-                    }
-                    Resume::InPlace(position) => {
-                        let keep = resident
-                            .checkpoints
-                            .iter()
-                            .take_while(|c| c.position() <= position)
-                            .count();
-                        self.spare.extend(resident.checkpoints.drain(keep..));
-                        if resident.state.rewind_in_place(&self.model, position) {
-                            Ok(())
-                        } else {
-                            Err(MuseError("a resume past the rings' slack".into()))
-                        }
-                    }
-                };
-                if let Err(error) = resumed {
-                    self.spare.append(&mut resident.checkpoints);
-                    return Err(error.into());
-                }
-                tracing::info!(
-                    "muse-glimmer: request {} resumes at {at} of its {} prompt tokens",
-                    req.id.0,
-                    prompt.len(),
-                );
-                (resident.state, resident.checkpoints)
-            }
-            None => {
-                // A new sequence's caches take the place of the oldest kept.
-                while self.sequences.len() + self.residents.len() >= self.width
-                    && self.evict_oldest()
-                {}
-                // A kept sequence is made for a slot's whole share, so that
-                // a later, longer request can take it over.
-                let max_seq = if self.retain > 0 {
-                    full.max(self.ceiling)
-                } else {
-                    full
-                };
-                // The one device allocation a request can cause, here at
-                // admission: its caches, and split workspace for a sequence
-                // deeper than any before it.
-                self.pass.reserve(&self.stream, &self.model, max_seq)?;
-                let state = MuseState::new(&self.stream, &self.model, max_seq)?;
-                (state, Vec::with_capacity(self.per_sequence))
-            }
-        };
-        let prefilled = state.position();
-        let prompt_len = prompt.len();
-        let dflash = match &self.dflash {
-            Some(dflash) => Some(dflash.new_context(&self.stream)?),
-            None => None,
-        };
-        let mut tokens = prompt;
-        tokens.reserve(req.max_output_tokens as usize);
-        self.sequences.insert(
-            req.id,
-            Sequence {
-                state,
-                tokens,
-                prompt_len,
-                prefilled,
-                next_token: None,
-                emitted: 0,
-                max_output: req.max_output_tokens,
-                sampler: (!sampling.is_greedy()).then(|| Sampler::new(sampling)),
-                constraint,
-                checkpoints,
-                dflash,
-                drafted: 0,
-                accepted: 0,
-                windows: 0,
-                images: encoded,
-            },
-        );
-        Ok(prefilled as u32)
-    }
-
-    pub(crate) fn remove(&mut self, id: RequestId) -> bool {
-        match self.sequences.remove(&id) {
-            Some(seq) => {
-                self.retire(seq);
-                true
-            }
-            None => false,
-        }
     }
 
     /// Give up the resident that ended longest ago. False when there is
@@ -1146,11 +985,176 @@ impl MuseRuntime {
         }
         Ok(())
     }
+}
 
-    pub(crate) fn execute(
+impl ModelRuntime for MuseRuntime {
+    fn refuse(&self, what: &str) -> RuntimeError {
+        RuntimeError::Muse(format!("muse-glimmer does not serve {what}"))
+    }
+
+    fn slots(&self) -> SnapshotSlots {
+        self.arena.slots()
+    }
+
+    fn admit(
         &mut self,
-        scheduled: BatchDescription,
-    ) -> Result<RuntimeStep, RuntimeError> {
+        req: NewRequest,
+        prompt: Vec<i32>,
+        images: Vec<SequenceImage>,
+        sampling: SamplingParams,
+        constraint: Option<Box<ToolConstraint>>,
+    ) -> Result<u32, RuntimeError> {
+        if self.sequences.contains_key(&req.id) {
+            return Err(RuntimeError::DuplicateRequest(req.id));
+        }
+        if !images.is_empty() && self.vision.is_none() {
+            return Err(RuntimeError::VisionNotEnabled);
+        }
+        if prompt.len() != req.prompt_tokens as usize {
+            return Err(RuntimeError::PromptLength {
+                declared: req.prompt_tokens,
+                actual: prompt.len(),
+            });
+        }
+        if let Some(&token) = prompt
+            .iter()
+            .find(|&&token| token < 0 || token as u32 >= self.vocab)
+        {
+            return Err(RuntimeError::TokenOutOfRange {
+                token,
+                vocab: self.vocab,
+            });
+        }
+        let placements: SmallVec<[_; 2]> = images.iter().map(|i| i.placement).collect();
+        validate_placements(&placements, prompt.len()).map_err(RuntimeError::ImagePlacement)?;
+        // Image positions keyed by content, for the residents' matching and
+        // this sequence's own.
+        let mut prompt = prompt;
+        for placement in &placements {
+            for offset in 0..placement.tokens() {
+                prompt[placement.start + offset] = image_key(placement.lane(offset));
+            }
+        }
+        // The whole sequence's cache, reserved for its whole life.
+        let full = req.full_seq_len() as usize;
+        let slack = self.model.ring_slack();
+        let resume = self
+            .residents
+            .iter()
+            .enumerate()
+            .filter(|(_, resident)| resident.state.max_seq() >= full)
+            .filter_map(|(index, resident)| {
+                let positions = resident.checkpoints.iter().map(MuseCheckpoint::position);
+                let (how, at) = resume_point(&resident.tokens, &prompt, positions, slack)?;
+                Some((index, how, at))
+            })
+            .max_by_key(|&(_, _, at)| at);
+        // The images the prefill has still to read, encoded before any
+        // cache is taken or made: an encoder on demand needs the room, and
+        // a refusal here has nothing to undo. Their buffer is the one
+        // device allocation they make.
+        let resumed = resume.map_or(0, |(_, _, at)| at);
+        let encoded = match self.vision.as_mut() {
+            Some(vision) => vision.encode(&self.stream, &images, resumed)?,
+            None => None,
+        };
+        let (state, checkpoints) = match resume {
+            Some((index, how, at)) => {
+                let mut resident = self.residents.swap_remove(index);
+                let resumed = match how {
+                    Resume::Checkpoint(c) => {
+                        self.spare.extend(resident.checkpoints.drain(c + 1..));
+                        resident
+                            .state
+                            .rewind(&self.stream, &self.model, &resident.checkpoints[c])
+                    }
+                    Resume::InPlace(position) => {
+                        let keep = resident
+                            .checkpoints
+                            .iter()
+                            .take_while(|c| c.position() <= position)
+                            .count();
+                        self.spare.extend(resident.checkpoints.drain(keep..));
+                        if resident.state.rewind_in_place(&self.model, position) {
+                            Ok(())
+                        } else {
+                            Err(MuseError("a resume past the rings' slack".into()))
+                        }
+                    }
+                };
+                if let Err(error) = resumed {
+                    self.spare.append(&mut resident.checkpoints);
+                    return Err(error.into());
+                }
+                tracing::info!(
+                    "muse-glimmer: request {} resumes at {at} of its {} prompt tokens",
+                    req.id.0,
+                    prompt.len(),
+                );
+                (resident.state, resident.checkpoints)
+            }
+            None => {
+                // A new sequence's caches take the place of the oldest kept.
+                while self.sequences.len() + self.residents.len() >= self.width
+                    && self.evict_oldest()
+                {}
+                // A kept sequence is made for a slot's whole share, so that
+                // a later, longer request can take it over.
+                let max_seq = if self.retain > 0 {
+                    full.max(self.ceiling)
+                } else {
+                    full
+                };
+                // The one device allocation a request can cause, here at
+                // admission: its caches, and split workspace for a sequence
+                // deeper than any before it.
+                self.pass.reserve(&self.stream, &self.model, max_seq)?;
+                let state = MuseState::new(&self.stream, &self.model, max_seq)?;
+                (state, Vec::with_capacity(self.per_sequence))
+            }
+        };
+        let prefilled = state.position();
+        let prompt_len = prompt.len();
+        let dflash = match &self.dflash {
+            Some(dflash) => Some(dflash.new_context(&self.stream)?),
+            None => None,
+        };
+        let mut tokens = prompt;
+        tokens.reserve(req.max_output_tokens as usize);
+        self.sequences.insert(
+            req.id,
+            Sequence {
+                state,
+                tokens,
+                prompt_len,
+                prefilled,
+                next_token: None,
+                emitted: 0,
+                max_output: req.max_output_tokens,
+                sampler: (!sampling.is_greedy()).then(|| Sampler::new(sampling)),
+                constraint,
+                checkpoints,
+                dflash,
+                drafted: 0,
+                accepted: 0,
+                windows: 0,
+                images: encoded,
+            },
+        );
+        Ok(prefilled as u32)
+    }
+
+    fn remove(&mut self, id: RequestId) -> bool {
+        match self.sequences.remove(&id) {
+            Some(seq) => {
+                self.retire(seq);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn execute(&mut self, scheduled: BatchDescription) -> Result<RuntimeStep, RuntimeError> {
         let mut generated = SmallVec::new();
         let mut stopped = SmallVec::new();
 

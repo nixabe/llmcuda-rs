@@ -14,8 +14,6 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::mpsc::{SyncSender, sync_channel};
-use std::thread::JoinHandle;
 #[cfg(feature = "qwen")]
 use std::time::Instant;
 
@@ -25,11 +23,14 @@ use cudarc::driver::{CudaContext, CudaStream};
 use llmcuda_gguf::GgufError;
 #[cfg(feature = "qwen")]
 use llmcuda_gguf::GgufFile;
+#[cfg(feature = "qwen")]
 use llmcuda_model::ModelConfig;
 #[cfg(feature = "qwen")]
 use llmcuda_model::weights::WeightSchema;
 use llmcuda_sched::ngram::NgramConfigError;
-use llmcuda_sched::request::{BatchDescription, NewRequest, RequestId};
+#[cfg(feature = "qwen")]
+use llmcuda_sched::request::NewRequest;
+use llmcuda_sched::request::{BatchDescription, RequestId};
 use llmcuda_sched::spec::SelfSpecConfig;
 #[cfg(feature = "qwen")]
 use llmcuda_sched::spec::{SelfSpecFactory, SelfSpeculator};
@@ -44,6 +45,7 @@ use crate::block::attention::KvCache;
 use crate::block::gdn_verify::GdnSnapshotRing;
 #[cfg(feature = "qwen")]
 use crate::block::mtp::{MtpBlock, MtpBlockError};
+#[cfg(feature = "qwen")]
 use crate::decision::DecisionSpans;
 #[cfg(feature = "qwen")]
 use crate::dflash::{DFlashDraftCache, DFlashError, DFlashForward, load_dflash_weights};
@@ -51,6 +53,7 @@ use crate::dflash::{DFlashDraftCache, DFlashError, DFlashForward, load_dflash_we
 use crate::forward::{
     BatchStepGraph, Forward, ForwardError, WaypointStage, arena_holds_model_entry, host_holds,
 };
+#[cfg(feature = "qwen")]
 use crate::image::SequenceImage;
 #[cfg(feature = "qwen")]
 use crate::image::{
@@ -58,14 +61,20 @@ use crate::image::{
 };
 #[cfg(feature = "qwen")]
 use crate::sampling::Sampler;
+#[cfg(feature = "qwen")]
 use crate::sampling::SamplingParams;
 #[cfg(feature = "qwen")]
+use crate::serving::ModelRuntime;
+use crate::state::SequenceSnapshot;
+#[cfg(feature = "qwen")]
 use crate::state::SnapshotArena;
-use crate::state::{SequenceSnapshot, SnapshotSlots};
+#[cfg(feature = "qwen")]
+use crate::state::SnapshotSlots;
 #[cfg(feature = "qwen")]
 use crate::vision::VisionForward;
 #[cfg(feature = "qwen")]
 use crate::{DeviceWeights, LoadError, SequenceState};
+#[cfg(feature = "qwen")]
 use llmcuda_grammar::ToolConstraint;
 
 /// Pinned snapshot capacity per worker when no budget is given: this many
@@ -639,8 +648,9 @@ pub(crate) struct RuntimeStep {
 
 /// One card's context, stream, weights, prebuilt shapes, and sequence states.
 #[cfg(feature = "qwen")]
-pub struct DeviceRuntime {
-    ctx: Arc<CudaContext>,
+pub(crate) struct DeviceRuntime {
+    /// Held, never read: what everything below was made in.
+    _ctx: Arc<CudaContext>,
     stream: Arc<CudaStream>,
     prefill: Forward,
     retention_prefill: Option<Forward>,
@@ -667,7 +677,8 @@ pub struct DeviceRuntime {
     /// See [`RuntimeConfig::draft_n_min`] / [`RuntimeConfig::draft_p_min`].
     draft_n_min: usize,
     draft_p_min: f32,
-    weights: DeviceWeights,
+    /// Held, never read: the passes hold their own handles into it.
+    _weights: DeviceWeights,
     sequences: HashMap<RequestId, RuntimeSequence>,
     prefill_chunk: usize,
     max_batch: usize,
@@ -699,490 +710,6 @@ pub const DECISION_MAX_QUESTIONS: usize = 256;
 /// Options across all questions of a decision request.
 #[cfg(feature = "qwen")]
 pub const DECISION_MAX_OPTIONS: usize = 4096;
-
-enum RuntimeCommand {
-    Admit {
-        req: NewRequest,
-        prompt: Vec<i32>,
-        images: Vec<SequenceImage>,
-        snapshot: Option<Arc<SequenceSnapshot>>,
-        sampling: SamplingParams,
-        constraint: Option<Box<ToolConstraint>>,
-        decision: Option<DecisionSpans>,
-        /// How many of the prompt's tokens the runtime already had computed:
-        /// zero, but for qwen4exp resuming a sequence it kept.
-        reply: SyncSender<Result<u32, RuntimeError>>,
-    },
-    Remove {
-        id: RequestId,
-        reply: SyncSender<bool>,
-    },
-    Execute {
-        batch: BatchDescription,
-        reply: SyncSender<Result<RuntimeStep, RuntimeError>>,
-    },
-    Snapshot {
-        // Read by the Qwen-family runtime alone; inkling2_loop refuses.
-        #[cfg_attr(not(feature = "qwen"), expect(dead_code))]
-        id: RequestId,
-        reply: SyncSender<Result<Arc<SequenceSnapshot>, RuntimeError>>,
-    },
-    Stop,
-}
-
-/// Bounded command handle for a permanently thread-owned CUDA runtime.
-pub struct DeviceRuntimeHandle {
-    commands: SyncSender<RuntimeCommand>,
-    thread: Option<JoinHandle<()>>,
-    slots: SnapshotSlots,
-}
-
-impl DeviceRuntimeHandle {
-    /// [`Self::spawn`] in a build without the Qwen-family runtime: it serves
-    /// `inkling2_loop`, and `qwen4exp` and `muse-glimmer` where the HIP build
-    /// carries them, and refuses any other model.
-    #[cfg(not(feature = "qwen"))]
-    pub fn spawn(
-        device_ordinal: usize,
-        model_path: PathBuf,
-        config: ModelConfig,
-        runtime: RuntimeConfig,
-    ) -> Result<Self, RuntimeError> {
-        if config.inkling.is_some() {
-            return Self::spawn_inkling(device_ordinal, model_path, config, runtime);
-        }
-        #[cfg(feature = "qwen4-hip")]
-        if config.qwen4.is_some() {
-            return Self::spawn_qwen4(device_ordinal, model_path, config, runtime);
-        }
-        #[cfg(feature = "muse-hip")]
-        if config.muse.is_some() {
-            return Self::spawn_muse(device_ordinal, model_path, config, runtime);
-        }
-        let also: &[&str] = &[
-            #[cfg(feature = "qwen4-hip")]
-            "qwen4exp",
-            #[cfg(feature = "muse-hip")]
-            "muse-glimmer",
-        ];
-        Err(RuntimeError::Schema(format!(
-            "this build of the engine serves inkling2_loop{} only, and the model is `{}`",
-            also.iter().map(|a| format!(" and {a}")).collect::<String>(),
-            config.architecture
-        )))
-    }
-
-    #[cfg(feature = "qwen")]
-    pub fn spawn(
-        device_ordinal: usize,
-        model_path: PathBuf,
-        config: ModelConfig,
-        runtime: RuntimeConfig,
-    ) -> Result<Self, RuntimeError> {
-        if config.inkling.is_some() {
-            return Self::spawn_inkling(device_ordinal, model_path, config, runtime);
-        }
-        if config.qwen4.is_some() {
-            return Self::spawn_qwen4(device_ordinal, model_path, config, runtime);
-        }
-        if config.muse.is_some() {
-            return Self::spawn_muse(device_ordinal, model_path, config, runtime);
-        }
-        let (commands, receiver) = sync_channel::<RuntimeCommand>(1);
-        let (ready_tx, ready_rx) = sync_channel::<Result<SnapshotSlots, RuntimeError>>(0);
-        let thread = std::thread::Builder::new()
-            .name(format!("llmcuda-gpu-{device_ordinal}"))
-            .spawn(move || {
-                let runtime = DeviceRuntime::load(device_ordinal, &model_path, config, runtime);
-                match runtime {
-                    Ok(mut runtime) => {
-                        if ready_tx.send(Ok(runtime.snapshot_arena.slots())).is_err() {
-                            return;
-                        }
-                        while let Ok(command) = receiver.recv() {
-                            match command {
-                                RuntimeCommand::Admit {
-                                    req,
-                                    prompt,
-                                    images,
-                                    snapshot,
-                                    sampling,
-                                    constraint,
-                                    decision,
-                                    reply,
-                                } => {
-                                    let result = match (snapshot, decision) {
-                                        (_, Some(spans)) => {
-                                            runtime.admit_decision(req, prompt, images, spans)
-                                        }
-                                        (Some(snapshot), None) => runtime.admit_restored(
-                                            req, prompt, images, snapshot, sampling, constraint,
-                                        ),
-                                        (None, None) => {
-                                            runtime.admit(req, prompt, images, sampling, constraint)
-                                        }
-                                    };
-                                    let _ = reply.send(result.map(|()| 0));
-                                }
-                                RuntimeCommand::Remove { id, reply } => {
-                                    let _ = reply.send(runtime.remove(id));
-                                }
-                                RuntimeCommand::Execute { batch, reply } => {
-                                    let _ = reply.send(runtime.execute(batch));
-                                }
-                                RuntimeCommand::Snapshot { id, reply } => {
-                                    let _ = reply.send(runtime.snapshot(id));
-                                }
-                                RuntimeCommand::Stop => break,
-                            }
-                        }
-                    }
-                    Err(error) => {
-                        let _ = ready_tx.send(Err(error));
-                    }
-                }
-            })
-            .map_err(|_| RuntimeError::RuntimeStopped)?;
-        let slots = ready_rx
-            .recv()
-            .map_err(|_| RuntimeError::RuntimeStopped)??;
-        Ok(Self {
-            commands,
-            thread: Some(thread),
-            slots,
-        })
-    }
-
-    /// [`Self::spawn`] for `inkling2_loop`: the same thread, channel and
-    /// commands over [`crate::inkling::serve::InklingRuntime`]. That runtime
-    /// keeps no snapshots, so a resume, a decision and a snapshot request
-    /// are answered with an error rather than run.
-    fn spawn_inkling(
-        device_ordinal: usize,
-        model_path: PathBuf,
-        config: ModelConfig,
-        runtime: RuntimeConfig,
-    ) -> Result<Self, RuntimeError> {
-        use crate::inkling::serve::InklingRuntime;
-        let refuse =
-            |what: &str| RuntimeError::Inkling(format!("inkling2_loop does not serve {what}"));
-        let (commands, receiver) = sync_channel::<RuntimeCommand>(1);
-        let (ready_tx, ready_rx) = sync_channel::<Result<SnapshotSlots, RuntimeError>>(0);
-        let thread = std::thread::Builder::new()
-            .name(format!("llmcuda-gpu-{device_ordinal}"))
-            .spawn(move || {
-                let mut runtime =
-                    match InklingRuntime::load(device_ordinal, &model_path, config, runtime) {
-                        Ok(runtime) => runtime,
-                        Err(error) => {
-                            let _ = ready_tx.send(Err(error));
-                            return;
-                        }
-                    };
-                if ready_tx.send(Ok(runtime.slots())).is_err() {
-                    return;
-                }
-                while let Ok(command) = receiver.recv() {
-                    match command {
-                        RuntimeCommand::Admit {
-                            req,
-                            prompt,
-                            images,
-                            snapshot,
-                            sampling,
-                            constraint,
-                            decision,
-                            reply,
-                        } => {
-                            let result = if decision.is_some() {
-                                Err(refuse("decision requests"))
-                            } else if let Some(snapshot) = snapshot {
-                                runtime.admit_restored(
-                                    req, prompt, images, snapshot, sampling, constraint,
-                                )
-                            } else {
-                                runtime.admit(req, prompt, images, sampling, constraint)
-                            };
-                            let _ = reply.send(result.map(|()| 0));
-                        }
-                        RuntimeCommand::Remove { id, reply } => {
-                            let _ = reply.send(runtime.remove(id));
-                        }
-                        RuntimeCommand::Execute { batch, reply } => {
-                            let _ = reply.send(runtime.execute(batch));
-                        }
-                        RuntimeCommand::Snapshot { reply, .. } => {
-                            // Nothing in the engine asks for a snapshot
-                            // off a boundary; the runtime retains its own.
-                            let _ = reply.send(Err(refuse("snapshots on request")));
-                        }
-                        RuntimeCommand::Stop => break,
-                    }
-                }
-            })
-            .map_err(|_| RuntimeError::RuntimeStopped)?;
-        let slots = ready_rx
-            .recv()
-            .map_err(|_| RuntimeError::RuntimeStopped)??;
-        Ok(Self {
-            commands,
-            thread: Some(thread),
-            slots,
-        })
-    }
-
-    /// [`Self::spawn`] for `qwen4exp`: the same thread, channel and commands
-    /// over [`crate::qwen4::serve::Qwen4Runtime`]. That runtime publishes no
-    /// snapshots, so a resume from one, a decision and a snapshot request
-    /// are answered with an error rather than run; what it resumes is a
-    /// sequence it kept itself, and its admission says how far.
-    #[cfg(any(feature = "qwen", feature = "qwen4-hip"))]
-    fn spawn_qwen4(
-        device_ordinal: usize,
-        model_path: PathBuf,
-        config: ModelConfig,
-        runtime: RuntimeConfig,
-    ) -> Result<Self, RuntimeError> {
-        use crate::qwen4::serve::Qwen4Runtime;
-        let refuse = |what: &str| RuntimeError::Qwen4(format!("qwen4exp does not serve {what}"));
-        let (commands, receiver) = sync_channel::<RuntimeCommand>(1);
-        let (ready_tx, ready_rx) = sync_channel::<Result<SnapshotSlots, RuntimeError>>(0);
-        let thread = std::thread::Builder::new()
-            .name(format!("llmcuda-gpu-{device_ordinal}"))
-            .spawn(move || {
-                let mut runtime =
-                    match Qwen4Runtime::load(device_ordinal, &model_path, config, runtime) {
-                        Ok(runtime) => runtime,
-                        Err(error) => {
-                            let _ = ready_tx.send(Err(error));
-                            return;
-                        }
-                    };
-                if ready_tx.send(Ok(runtime.slots())).is_err() {
-                    return;
-                }
-                while let Ok(command) = receiver.recv() {
-                    match command {
-                        RuntimeCommand::Admit {
-                            req,
-                            prompt,
-                            images,
-                            snapshot,
-                            sampling,
-                            constraint,
-                            decision,
-                            reply,
-                        } => {
-                            let result = if decision.is_some() {
-                                Err(refuse("decision requests"))
-                            } else if snapshot.is_some() {
-                                Err(refuse("resuming from a snapshot"))
-                            } else {
-                                runtime.admit(req, prompt, images, sampling, constraint)
-                            };
-                            let _ = reply.send(result);
-                        }
-                        RuntimeCommand::Remove { id, reply } => {
-                            let _ = reply.send(runtime.remove(id));
-                        }
-                        RuntimeCommand::Execute { batch, reply } => {
-                            let _ = reply.send(runtime.execute(batch));
-                        }
-                        RuntimeCommand::Snapshot { reply, .. } => {
-                            let _ = reply.send(Err(refuse("snapshots")));
-                        }
-                        RuntimeCommand::Stop => break,
-                    }
-                }
-            })
-            .map_err(|_| RuntimeError::RuntimeStopped)?;
-        let slots = ready_rx
-            .recv()
-            .map_err(|_| RuntimeError::RuntimeStopped)??;
-        Ok(Self {
-            commands,
-            thread: Some(thread),
-            slots,
-        })
-    }
-
-    /// [`Self::spawn`] for `muse-glimmer`: the same thread, channel and
-    /// commands over [`crate::muse::serve::MuseRuntime`]. Like `qwen4exp`'s
-    /// it publishes no snapshots and resumes only sequences it kept itself,
-    /// so a resume from a snapshot, a decision and a snapshot request are
-    /// answered with an error rather than run.
-    #[cfg(any(feature = "qwen", feature = "muse-hip"))]
-    fn spawn_muse(
-        device_ordinal: usize,
-        model_path: PathBuf,
-        config: ModelConfig,
-        runtime: RuntimeConfig,
-    ) -> Result<Self, RuntimeError> {
-        use crate::muse::serve::MuseRuntime;
-        let refuse = |what: &str| RuntimeError::Muse(format!("muse-glimmer does not serve {what}"));
-        let (commands, receiver) = sync_channel::<RuntimeCommand>(1);
-        let (ready_tx, ready_rx) = sync_channel::<Result<SnapshotSlots, RuntimeError>>(0);
-        let thread = std::thread::Builder::new()
-            .name(format!("llmcuda-gpu-{device_ordinal}"))
-            .spawn(move || {
-                let mut runtime =
-                    match MuseRuntime::load(device_ordinal, &model_path, config, runtime) {
-                        Ok(runtime) => runtime,
-                        Err(error) => {
-                            let _ = ready_tx.send(Err(error));
-                            return;
-                        }
-                    };
-                if ready_tx.send(Ok(runtime.slots())).is_err() {
-                    return;
-                }
-                while let Ok(command) = receiver.recv() {
-                    match command {
-                        RuntimeCommand::Admit {
-                            req,
-                            prompt,
-                            images,
-                            snapshot,
-                            sampling,
-                            constraint,
-                            decision,
-                            reply,
-                        } => {
-                            let result = if decision.is_some() {
-                                Err(refuse("decision requests"))
-                            } else if snapshot.is_some() {
-                                Err(refuse("resuming from a snapshot"))
-                            } else {
-                                runtime.admit(req, prompt, images, sampling, constraint)
-                            };
-                            let _ = reply.send(result);
-                        }
-                        RuntimeCommand::Remove { id, reply } => {
-                            let _ = reply.send(runtime.remove(id));
-                        }
-                        RuntimeCommand::Execute { batch, reply } => {
-                            let _ = reply.send(runtime.execute(batch));
-                        }
-                        RuntimeCommand::Snapshot { reply, .. } => {
-                            let _ = reply.send(Err(refuse("snapshots")));
-                        }
-                        RuntimeCommand::Stop => break,
-                    }
-                }
-            })
-            .map_err(|_| RuntimeError::RuntimeStopped)?;
-        let slots = ready_rx
-            .recv()
-            .map_err(|_| RuntimeError::RuntimeStopped)??;
-        Ok(Self {
-            commands,
-            thread: Some(thread),
-            slots,
-        })
-    }
-
-    /// How much room this device's pinned snapshot arena has left.
-    pub fn snapshot_slots(&self) -> &SnapshotSlots {
-        &self.slots
-    }
-
-    fn request<T>(
-        &self,
-        build: impl FnOnce(SyncSender<T>) -> RuntimeCommand,
-    ) -> Result<T, RuntimeError> {
-        let (reply, receive) = sync_channel(0);
-        self.commands
-            .send(build(reply))
-            .map_err(|_| RuntimeError::RuntimeStopped)?;
-        receive.recv().map_err(|_| RuntimeError::RuntimeStopped)
-    }
-
-    /// Admit a sequence. The count returned is how many of its prompt's
-    /// tokens the runtime already had computed and will not run again.
-    pub fn admit(
-        &self,
-        req: NewRequest,
-        prompt: Vec<i32>,
-        images: Vec<SequenceImage>,
-        sampling: SamplingParams,
-        constraint: Option<Box<ToolConstraint>>,
-    ) -> Result<u32, RuntimeError> {
-        self.request(|reply| RuntimeCommand::Admit {
-            req,
-            prompt,
-            images,
-            snapshot: None,
-            sampling,
-            constraint,
-            decision: None,
-            reply,
-        })?
-    }
-
-    /// Admit a decision request: prefill only, scored by the decision head.
-    pub fn admit_decision(
-        &self,
-        req: NewRequest,
-        prompt: Vec<i32>,
-        images: Vec<SequenceImage>,
-        spans: DecisionSpans,
-    ) -> Result<(), RuntimeError> {
-        self.request(|reply| RuntimeCommand::Admit {
-            req,
-            prompt,
-            images,
-            snapshot: None,
-            sampling: SamplingParams::GREEDY,
-            constraint: None,
-            decision: Some(spans),
-            reply,
-        })?
-        .map(|_| ())
-    }
-
-    pub fn admit_restored(
-        &self,
-        req: NewRequest,
-        prompt: Vec<i32>,
-        images: Vec<SequenceImage>,
-        snapshot: Arc<SequenceSnapshot>,
-        sampling: SamplingParams,
-        constraint: Option<Box<ToolConstraint>>,
-    ) -> Result<(), RuntimeError> {
-        self.request(|reply| RuntimeCommand::Admit {
-            req,
-            prompt,
-            images,
-            snapshot: Some(snapshot),
-            sampling,
-            constraint,
-            decision: None,
-            reply,
-        })?
-        .map(|_| ())
-    }
-
-    pub fn remove(&self, id: RequestId) -> Result<bool, RuntimeError> {
-        self.request(|reply| RuntimeCommand::Remove { id, reply })
-    }
-
-    pub(crate) fn execute(&self, batch: BatchDescription) -> Result<RuntimeStep, RuntimeError> {
-        self.request(|reply| RuntimeCommand::Execute { batch, reply })?
-    }
-
-    pub fn snapshot(&self, id: RequestId) -> Result<Arc<SequenceSnapshot>, RuntimeError> {
-        self.request(|reply| RuntimeCommand::Snapshot { id, reply })?
-    }
-}
-
-impl Drop for DeviceRuntimeHandle {
-    fn drop(&mut self) {
-        let _ = self.commands.send(RuntimeCommand::Stop);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
 
 #[cfg(feature = "qwen")]
 impl DeviceRuntime {
@@ -1594,7 +1121,7 @@ impl DeviceRuntime {
 
         let host_logits = crate::forward::HostLogits::new(&stream, config.vocab_size as usize)?;
         let mut this = Self {
-            ctx,
+            _ctx: ctx,
             stream,
             prefill,
             retention_prefill,
@@ -1608,7 +1135,7 @@ impl DeviceRuntime {
             dflash,
             draft_n_min,
             draft_p_min,
-            weights,
+            _weights: weights,
             sequences: HashMap::with_capacity(max_batch),
             prefill_chunk,
             max_batch,
@@ -1639,152 +1166,6 @@ impl DeviceRuntime {
             }
         }
         Ok(this)
-    }
-
-    pub fn device_ordinal(&self) -> usize {
-        self.ctx.ordinal()
-    }
-
-    pub fn resident_weight_bytes(&self) -> usize {
-        self.weights.arena().used()
-    }
-
-    pub fn admit(
-        &mut self,
-        req: NewRequest,
-        prompt: Vec<i32>,
-        images: Vec<SequenceImage>,
-        sampling: SamplingParams,
-        constraint: Option<Box<ToolConstraint>>,
-    ) -> Result<(), RuntimeError> {
-        if self.sequences.contains_key(&req.id) {
-            return Err(RuntimeError::DuplicateRequest(req.id));
-        }
-        if prompt.len() != req.prompt_tokens as usize {
-            return Err(RuntimeError::PromptLength {
-                declared: req.prompt_tokens,
-                actual: prompt.len(),
-            });
-        }
-        if let Some(&token) = prompt
-            .iter()
-            .find(|&&token| token < 0 || token as u32 >= self.vocab)
-        {
-            return Err(RuntimeError::TokenOutOfRange {
-                token,
-                vocab: self.vocab,
-            });
-        }
-        let placements: Vec<ImagePlacement> = images.iter().map(|i| i.placement).collect();
-        validate_placements(&placements, prompt.len()).map_err(RuntimeError::ImagePlacement)?;
-        let image_embeds = self.encode_images(&images)?;
-        // The batched verify writes its whole fixed window of K/V rows
-        // before acceptance decides anything, so a drafting engine needs
-        // scratch slots past the last real token: a sequence one emission
-        // short of its output cap still runs a full-window verify. Without
-        // this slack that last verify is a CacheExhausted error.
-        let verify_slack = self.window.saturating_sub(1);
-        let state = self
-            .prefill
-            .new_state(&self.stream, req.full_seq_len() as usize + verify_slack)?;
-        let draft = Vec::with_capacity(self.window.saturating_sub(1));
-        let spec = self.spec.as_ref().map(SelfSpecFactory::new_speculator);
-        // The draft head's per-sequence state: its own KV cache and seed
-        // hidden state. Admission-time allocation, like image embeddings —
-        // never on the per-step path rule 6 governs. Image-bearing
-        // sequences are excluded: the draft head embeds prompt token ids,
-        // and image spans have no token ids to embed, only injected rows.
-        let mtp = match &self.mtp {
-            Some(rt) if images.is_empty() => Some(MtpSequence {
-                cache: KvCache::new(
-                    &self.stream,
-                    &rt.config,
-                    req.full_seq_len() as usize + rt.drafts,
-                )
-                .map_err(|e| RuntimeError::Mtp(MtpBlockError::Attention(e)))?,
-                pending_h: Cuda::alloc_zeros::<f32>(&self.stream, rt.hidden)?,
-            }),
-            _ => None,
-        };
-        // Same admission-time allocation for the DFlash drafter's caches;
-        // headroom for one full query block past the output cap, whose tail
-        // is truncated rather than run out of slots.
-        let dflash = match &self.dflash {
-            Some(rt) if images.is_empty() => Some(
-                rt.fwd
-                    .new_cache(&self.stream, req.full_seq_len() as usize + rt.drafts + 1)?,
-            ),
-            _ => None,
-        };
-        self.sequences.insert(
-            req.id,
-            RuntimeSequence {
-                state: Some(state),
-                prompt,
-                prefilled: 0,
-                next_token: None,
-                spec,
-                mtp,
-                dflash,
-                draft,
-                emitted: 0,
-                max_output: req.max_output_tokens,
-                last_snapshot_position: 0,
-                last_snapshot: None,
-                last_snapshot_own: false,
-                retention_disabled: false,
-                sampler: (!sampling.is_greedy()).then(|| Sampler::new(sampling)),
-                constraint,
-                images: placements,
-                image_embeds,
-                decision: None,
-            },
-        );
-        Ok(())
-    }
-
-    /// Admit a decision request: the prompt is prefilled with retention off,
-    /// every position's final hidden state is kept, and the decision head
-    /// scores the spans once the last chunk lands. Never decodes.
-    ///
-    /// `images` take the generation path's route — encoded here, injected
-    /// and rotated per token in prefill — and their positions' hidden states
-    /// enter the head's memory like any other; the reference reads every
-    /// unmasked position (`ClefModel.forward` in `joint_schema_model.py`).
-    pub fn admit_decision(
-        &mut self,
-        req: NewRequest,
-        prompt: Vec<i32>,
-        images: Vec<SequenceImage>,
-        spans: DecisionSpans,
-    ) -> Result<(), RuntimeError> {
-        if req.max_output_tokens != 0 {
-            return Err(RuntimeError::Decision(
-                "a decision request generates no tokens".into(),
-            ));
-        }
-        if self.decision_head.is_none() {
-            return Err(RuntimeError::Decision(
-                "this model has no decision head".into(),
-            ));
-        }
-        spans
-            .validate(prompt.len())
-            .map_err(RuntimeError::Decision)?;
-        let hidden = Cuda::alloc_zeros::<f32>(&self.stream, prompt.len() * self.hidden)?;
-        self.admit(req, prompt, images, SamplingParams::GREEDY, None)?;
-        let seq = self
-            .sequences
-            .get_mut(&req.id)
-            .expect("admit inserted the request");
-        seq.retention_disabled = true;
-        // Neither drafter has anything to draft for a sequence that never
-        // decodes, and both would cost a catch-up pass per chunk.
-        seq.mtp = None;
-        seq.dflash = None;
-        seq.spec = None;
-        seq.decision = Some(DecisionSequence { spans, hidden });
-        Ok(())
     }
 
     /// Encode a request's images through the vision tower into one device
@@ -1829,67 +1210,6 @@ impl DeviceRuntime {
         Ok(Some(embeds))
     }
 
-    /// Admit with a prefix restored from pinned host memory.
-    ///
-    /// A snapshot covering the *entire* prompt hands the sequence its first
-    /// output token via [`SequenceSnapshot::next_token`], which is only valid
-    /// for a greedy consumer inheriting from a greedy producer; the engine's
-    /// placement path is what guarantees a sampling request never gets here
-    /// with such a snapshot.
-    pub fn admit_restored(
-        &mut self,
-        req: NewRequest,
-        prompt: Vec<i32>,
-        images: Vec<SequenceImage>,
-        snapshot: Arc<SequenceSnapshot>,
-        sampling: SamplingParams,
-        constraint: Option<Box<ToolConstraint>>,
-    ) -> Result<(), RuntimeError> {
-        let prefix = snapshot.position();
-        if prefix > prompt.len() {
-            return Err(RuntimeError::SnapshotPrefix {
-                snapshot: prefix,
-                prompt: prompt.len(),
-            });
-        }
-        self.admit(req, prompt, images, sampling, constraint)?;
-        let seq = self
-            .sequences
-            .get_mut(&req.id)
-            .expect("admit inserted the request");
-        seq.state
-            .as_mut()
-            .expect("resident request has state")
-            .restore(&self.stream, &snapshot)?;
-        seq.prefilled = prefix;
-        // The restored prefix may cover image spans; the rotary base for
-        // whatever runs next lags the slot position by their accumulated
-        // delta. (The prefill loop re-derives this per chunk; this covers
-        // the full-restore case that goes straight to decode.)
-        let delta = rope_delta_at(&seq.images, prefix);
-        seq.state
-            .as_mut()
-            .expect("resident request has state")
-            .set_rope_delta(delta);
-        seq.last_snapshot_position = prefix;
-        seq.last_snapshot = Some(Arc::clone(&snapshot));
-        seq.last_snapshot_own = false;
-        seq.retention_disabled = false;
-        // Snapshots restore the target's state only; the draft-side caches
-        // over the restored prefix were computed by whoever produced the
-        // snapshot and are gone. Drafting over that hole would propose from
-        // zeroed attention slots, so this sequence decodes plain instead.
-        seq.mtp = None;
-        seq.dflash = None;
-        if prefix == seq.prompt.len() {
-            seq.next_token = snapshot.next_token();
-        }
-        if let Some(spec) = &mut seq.spec {
-            spec.observe_all(&seq.prompt[..prefix]);
-        }
-        Ok(())
-    }
-
     /// Score a fully prefilled decision request.
     fn run_decision_head(
         &mut self,
@@ -1913,79 +1233,6 @@ impl DeviceRuntime {
         )
         .map_err(|e| RuntimeError::Decision(e.to_string()))?;
         Ok(scores)
-    }
-
-    /// Capture a currently resident request at its exact computed position.
-    pub fn snapshot(&self, id: RequestId) -> Result<Arc<SequenceSnapshot>, RuntimeError> {
-        let seq = self
-            .sequences
-            .get(&id)
-            .ok_or(RuntimeError::UnknownRequest(id))?;
-        let mut snapshot = seq
-            .state
-            .as_ref()
-            .ok_or(RuntimeError::UnknownRequest(id))?
-            .snapshot(
-                &self.stream,
-                &self.snapshot_arena,
-                seq.last_snapshot.clone(),
-            )?;
-        // A sampled sequence's pending token was drawn from *its* RNG; naming
-        // it on the snapshot would hand that draw to whichever request resumes
-        // here. Leave it unset — a consumer whose prompt ends exactly at this
-        // snapshot is then refused the restore instead of inheriting it.
-        if seq.sampler.is_none()
-            && let Some(token) = seq.next_token
-        {
-            snapshot.set_next_token(token);
-        }
-        Ok(Arc::new(snapshot))
-    }
-
-    pub fn remove(&mut self, id: RequestId) -> bool {
-        self.sequences.remove(&id).is_some()
-    }
-
-    pub(crate) fn execute(
-        &mut self,
-        scheduled: BatchDescription,
-    ) -> Result<RuntimeStep, RuntimeError> {
-        let mut generated = SmallVec::new();
-        let mut retained = SmallVec::new();
-        let mut stopped = SmallVec::new();
-        let mut decisions = SmallVec::new();
-        self.execute_decodes(&scheduled, &mut generated, &mut retained, &mut stopped)?;
-        for item in &scheduled.prefills {
-            self.execute_prefill(
-                item.id,
-                item.tokens as usize,
-                &mut generated,
-                &mut retained,
-                &mut stopped,
-                &mut decisions,
-            )?;
-        }
-        // A generating sequence only reaches its output cap after its prompt
-        // is in, so the prefill clause changes nothing for it; it is what
-        // keeps a zero-output decision request alive until its last chunk.
-        let completed: SmallVec<[RequestId; 3]> = self
-            .sequences
-            .iter()
-            .filter_map(|(&id, seq)| {
-                (seq.prefilled == seq.prompt.len() && seq.emitted >= seq.max_output).then_some(id)
-            })
-            .collect();
-        for id in &completed {
-            self.sequences.remove(id);
-        }
-        Ok(RuntimeStep {
-            scheduled,
-            generated,
-            completed,
-            stopped,
-            retained,
-            decisions,
-        })
     }
 
     fn execute_decodes(
@@ -3179,6 +2426,288 @@ impl DeviceRuntime {
         }
         self.sequences.insert(id, seq);
         Ok(())
+    }
+}
+
+#[cfg(feature = "qwen")]
+impl ModelRuntime for DeviceRuntime {
+    /// Never asked: this runtime serves every kind of request, a decision
+    /// by a model without a decision head refused by name.
+    fn refuse(&self, what: &str) -> RuntimeError {
+        RuntimeError::Schema(format!("this model does not serve {what}"))
+    }
+
+    fn slots(&self) -> SnapshotSlots {
+        self.snapshot_arena.slots()
+    }
+
+    fn admit(
+        &mut self,
+        req: NewRequest,
+        prompt: Vec<i32>,
+        images: Vec<SequenceImage>,
+        sampling: SamplingParams,
+        constraint: Option<Box<ToolConstraint>>,
+    ) -> Result<u32, RuntimeError> {
+        if self.sequences.contains_key(&req.id) {
+            return Err(RuntimeError::DuplicateRequest(req.id));
+        }
+        if prompt.len() != req.prompt_tokens as usize {
+            return Err(RuntimeError::PromptLength {
+                declared: req.prompt_tokens,
+                actual: prompt.len(),
+            });
+        }
+        if let Some(&token) = prompt
+            .iter()
+            .find(|&&token| token < 0 || token as u32 >= self.vocab)
+        {
+            return Err(RuntimeError::TokenOutOfRange {
+                token,
+                vocab: self.vocab,
+            });
+        }
+        let placements: Vec<ImagePlacement> = images.iter().map(|i| i.placement).collect();
+        validate_placements(&placements, prompt.len()).map_err(RuntimeError::ImagePlacement)?;
+        let image_embeds = self.encode_images(&images)?;
+        // The batched verify writes its whole fixed window of K/V rows
+        // before acceptance decides anything, so a drafting engine needs
+        // scratch slots past the last real token: a sequence one emission
+        // short of its output cap still runs a full-window verify. Without
+        // this slack that last verify is a CacheExhausted error.
+        let verify_slack = self.window.saturating_sub(1);
+        let state = self
+            .prefill
+            .new_state(&self.stream, req.full_seq_len() as usize + verify_slack)?;
+        let draft = Vec::with_capacity(self.window.saturating_sub(1));
+        let spec = self.spec.as_ref().map(SelfSpecFactory::new_speculator);
+        // The draft head's per-sequence state: its own KV cache and seed
+        // hidden state. Admission-time allocation, like image embeddings —
+        // never on the per-step path rule 6 governs. Image-bearing
+        // sequences are excluded: the draft head embeds prompt token ids,
+        // and image spans have no token ids to embed, only injected rows.
+        let mtp = match &self.mtp {
+            Some(rt) if images.is_empty() => Some(MtpSequence {
+                cache: KvCache::new(
+                    &self.stream,
+                    &rt.config,
+                    req.full_seq_len() as usize + rt.drafts,
+                )
+                .map_err(|e| RuntimeError::Mtp(MtpBlockError::Attention(e)))?,
+                pending_h: Cuda::alloc_zeros::<f32>(&self.stream, rt.hidden)?,
+            }),
+            _ => None,
+        };
+        // Same admission-time allocation for the DFlash drafter's caches;
+        // headroom for one full query block past the output cap, whose tail
+        // is truncated rather than run out of slots.
+        let dflash = match &self.dflash {
+            Some(rt) if images.is_empty() => Some(
+                rt.fwd
+                    .new_cache(&self.stream, req.full_seq_len() as usize + rt.drafts + 1)?,
+            ),
+            _ => None,
+        };
+        self.sequences.insert(
+            req.id,
+            RuntimeSequence {
+                state: Some(state),
+                prompt,
+                prefilled: 0,
+                next_token: None,
+                spec,
+                mtp,
+                dflash,
+                draft,
+                emitted: 0,
+                max_output: req.max_output_tokens,
+                last_snapshot_position: 0,
+                last_snapshot: None,
+                last_snapshot_own: false,
+                retention_disabled: false,
+                sampler: (!sampling.is_greedy()).then(|| Sampler::new(sampling)),
+                constraint,
+                images: placements,
+                image_embeds,
+                decision: None,
+            },
+        );
+        Ok(0)
+    }
+
+    /// Admit with a prefix restored from pinned host memory.
+    ///
+    /// A snapshot covering the *entire* prompt hands the sequence its first
+    /// output token via [`SequenceSnapshot::next_token`], which is only valid
+    /// for a greedy consumer inheriting from a greedy producer; the engine's
+    /// placement path is what guarantees a sampling request never gets here
+    /// with such a snapshot.
+    fn admit_restored(
+        &mut self,
+        req: NewRequest,
+        prompt: Vec<i32>,
+        images: Vec<SequenceImage>,
+        snapshot: Arc<SequenceSnapshot>,
+        sampling: SamplingParams,
+        constraint: Option<Box<ToolConstraint>>,
+    ) -> Result<(), RuntimeError> {
+        let prefix = snapshot.position();
+        if prefix > prompt.len() {
+            return Err(RuntimeError::SnapshotPrefix {
+                snapshot: prefix,
+                prompt: prompt.len(),
+            });
+        }
+        self.admit(req, prompt, images, sampling, constraint)?;
+        let seq = self
+            .sequences
+            .get_mut(&req.id)
+            .expect("admit inserted the request");
+        seq.state
+            .as_mut()
+            .expect("resident request has state")
+            .restore(&self.stream, &snapshot)?;
+        seq.prefilled = prefix;
+        // The restored prefix may cover image spans; the rotary base for
+        // whatever runs next lags the slot position by their accumulated
+        // delta. (The prefill loop re-derives this per chunk; this covers
+        // the full-restore case that goes straight to decode.)
+        let delta = rope_delta_at(&seq.images, prefix);
+        seq.state
+            .as_mut()
+            .expect("resident request has state")
+            .set_rope_delta(delta);
+        seq.last_snapshot_position = prefix;
+        seq.last_snapshot = Some(Arc::clone(&snapshot));
+        seq.last_snapshot_own = false;
+        seq.retention_disabled = false;
+        // Snapshots restore the target's state only; the draft-side caches
+        // over the restored prefix were computed by whoever produced the
+        // snapshot and are gone. Drafting over that hole would propose from
+        // zeroed attention slots, so this sequence decodes plain instead.
+        seq.mtp = None;
+        seq.dflash = None;
+        if prefix == seq.prompt.len() {
+            seq.next_token = snapshot.next_token();
+        }
+        if let Some(spec) = &mut seq.spec {
+            spec.observe_all(&seq.prompt[..prefix]);
+        }
+        Ok(())
+    }
+
+    /// Admit a decision request: the prompt is prefilled with retention off,
+    /// every position's final hidden state is kept, and the decision head
+    /// scores the spans once the last chunk lands. Never decodes.
+    ///
+    /// `images` take the generation path's route — encoded here, injected
+    /// and rotated per token in prefill — and their positions' hidden states
+    /// enter the head's memory like any other; the reference reads every
+    /// unmasked position (`ClefModel.forward` in `joint_schema_model.py`).
+    fn admit_decision(
+        &mut self,
+        req: NewRequest,
+        prompt: Vec<i32>,
+        images: Vec<SequenceImage>,
+        spans: DecisionSpans,
+    ) -> Result<(), RuntimeError> {
+        if req.max_output_tokens != 0 {
+            return Err(RuntimeError::Decision(
+                "a decision request generates no tokens".into(),
+            ));
+        }
+        if self.decision_head.is_none() {
+            return Err(RuntimeError::Decision(
+                "this model has no decision head".into(),
+            ));
+        }
+        spans
+            .validate(prompt.len())
+            .map_err(RuntimeError::Decision)?;
+        let hidden = Cuda::alloc_zeros::<f32>(&self.stream, prompt.len() * self.hidden)?;
+        self.admit(req, prompt, images, SamplingParams::GREEDY, None)?;
+        let seq = self
+            .sequences
+            .get_mut(&req.id)
+            .expect("admit inserted the request");
+        seq.retention_disabled = true;
+        // Neither drafter has anything to draft for a sequence that never
+        // decodes, and both would cost a catch-up pass per chunk.
+        seq.mtp = None;
+        seq.dflash = None;
+        seq.spec = None;
+        seq.decision = Some(DecisionSequence { spans, hidden });
+        Ok(())
+    }
+
+    fn remove(&mut self, id: RequestId) -> bool {
+        self.sequences.remove(&id).is_some()
+    }
+
+    fn execute(&mut self, scheduled: BatchDescription) -> Result<RuntimeStep, RuntimeError> {
+        let mut generated = SmallVec::new();
+        let mut retained = SmallVec::new();
+        let mut stopped = SmallVec::new();
+        let mut decisions = SmallVec::new();
+        self.execute_decodes(&scheduled, &mut generated, &mut retained, &mut stopped)?;
+        for item in &scheduled.prefills {
+            self.execute_prefill(
+                item.id,
+                item.tokens as usize,
+                &mut generated,
+                &mut retained,
+                &mut stopped,
+                &mut decisions,
+            )?;
+        }
+        // A generating sequence only reaches its output cap after its prompt
+        // is in, so the prefill clause changes nothing for it; it is what
+        // keeps a zero-output decision request alive until its last chunk.
+        let completed: SmallVec<[RequestId; 3]> = self
+            .sequences
+            .iter()
+            .filter_map(|(&id, seq)| {
+                (seq.prefilled == seq.prompt.len() && seq.emitted >= seq.max_output).then_some(id)
+            })
+            .collect();
+        for id in &completed {
+            self.sequences.remove(id);
+        }
+        Ok(RuntimeStep {
+            scheduled,
+            generated,
+            completed,
+            stopped,
+            retained,
+            decisions,
+        })
+    }
+
+    /// Capture a currently resident request at its exact computed position.
+    fn snapshot(&self, id: RequestId) -> Result<Arc<SequenceSnapshot>, RuntimeError> {
+        let seq = self
+            .sequences
+            .get(&id)
+            .ok_or(RuntimeError::UnknownRequest(id))?;
+        let mut snapshot = seq
+            .state
+            .as_ref()
+            .ok_or(RuntimeError::UnknownRequest(id))?
+            .snapshot(
+                &self.stream,
+                &self.snapshot_arena,
+                seq.last_snapshot.clone(),
+            )?;
+        // A sampled sequence's pending token was drawn from *its* RNG; naming
+        // it on the snapshot would hand that draw to whichever request resumes
+        // here. Leave it unset — a consumer whose prompt ends exactly at this
+        // snapshot is then refused the restore instead of inheriting it.
+        if seq.sampler.is_none()
+            && let Some(token) = seq.next_token
+        {
+            snapshot.set_next_token(token);
+        }
+        Ok(Arc::new(snapshot))
     }
 }
 

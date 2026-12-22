@@ -205,6 +205,7 @@ pub fn source(dense: &[Format], experts: &[Format]) -> String {
          #define GQ_MMA_NT {MMA_NT}\n#define GQ_MMA_TOKENS {MMA_TOKENS}"
     );
     src.push_str(include_str!("../native/gq_mma.h"));
+    src.push_str(include_str!("../native/gq_wide.h"));
     let mut seen = Vec::new();
     for &ty in dense {
         if let Some(code) = ty.quantized()
@@ -213,6 +214,9 @@ pub fn source(dense: &[Format], experts: &[Format]) -> String {
             seen.push(code);
             for nc in WIDTHS {
                 let _ = writeln!(src, "GQ_DENSE({code}, {nc})");
+                if let Some(rows) = wide_rows(code, nc) {
+                    let _ = writeln!(src, "GQ_WIDE({code}, {nc}, {rows})");
+                }
             }
             if dense_waves(code, 1) > 1 {
                 for g in ROW_GROUPS {
@@ -456,6 +460,8 @@ pub struct GqKernels {
     index_shortlist: CudaFunction,
     index_pick_listed: CudaFunction,
     dense: HashMap<(u32, usize), CudaFunction>,
+    /// The wide vector-dot products, by format and columns.
+    wide: HashMap<(u32, usize), CudaFunction>,
     rows: HashMap<(u32, usize), CudaFunction>,
     gate_up: HashMap<(u32, usize), CudaFunction>,
     down: HashMap<(u32, usize), CudaFunction>,
@@ -503,6 +509,26 @@ fn expert_block_lanes(code: u32) -> Option<usize> {
         _ => None,
     }
 }
+
+/// Rows a wave of the wide vector-dot product (`gq_wide.h`) holds at `nc`
+/// columns, for the formats that have one: each width's best over the steps
+/// of `muse-glimmer` UD-IQ3_M on an RX 9070, where one more or fewer costs
+/// one to four per cent. The bits do not depend on it.
+fn wide_rows(code: u32, nc: usize) -> Option<usize> {
+    let ones = match code {
+        12 | 13 => 2,
+        18 | 21 => 3,
+        _ => return None,
+    };
+    Some(match nc {
+        1 => ones,
+        2 => 2,
+        _ => 4,
+    })
+}
+
+/// Waves a block of it, which share a codebook in shared memory.
+const WIDE_WAVES: usize = 8;
 
 /// Waves a block of the dense product, as `gq_waves` in `gq.h` picks them.
 fn dense_waves(code: u32, nc: usize) -> usize {
@@ -567,6 +593,7 @@ impl GqKernels {
             index_shortlist: k("gq_index_shortlist")?,
             index_pick_listed: k("gq_index_pick_listed")?,
             dense: HashMap::new(),
+            wide: HashMap::new(),
             rows: HashMap::new(),
             gate_up: HashMap::new(),
             down: HashMap::new(),
@@ -590,6 +617,10 @@ impl GqKernels {
                 for nc in WIDTHS {
                     out.dense
                         .insert((code, nc), k(&format!("gq_mv_{code}_{nc}"))?);
+                    if wide_rows(code, nc).is_some() {
+                        out.wide
+                            .insert((code, nc), k(&format!("gq_mvw_{code}_{nc}"))?);
+                    }
                 }
                 if dense_waves(code, 1) > 1 {
                     for g in ROW_GROUPS {

@@ -340,25 +340,33 @@ struct gq_codes32<18> {  // IQ3_XXS
   }
 };
 
-template <>
-struct gq_codes32<12> {  // Q4_K
-  unsigned qs[8], sc[3];
+// Q4_K and Q5_K: thirty-two codes are one nibble each of 32 bytes, in
+// Q5_K with a fifth bit each from 32 more.
+template <int T, class Block>
+struct gq_codes32_k {
+  unsigned qs[8], qh[T == 13 ? 8 : 1], sc[3];
   int g, sub;
   half2 dm;
   __device__ __forceinline__ void load(const uint8_t* __restrict__ row, int k) {
-    const block_q4_K* b = (const block_q4_K*)row + k / QK_K;
+    const Block* b = (const Block*)row + k / QK_K;
     const int e = k % QK_K;
     g = e / 64;
     sub = (e % 64) / 32;
     __builtin_memcpy(qs, b->qs + 32 * g, 32);
+    if constexpr (T == 13) __builtin_memcpy(qh, b->qh, 32);
     __builtin_memcpy(sc, b->scales, 12);
     dm = b->dm;
   }
-  __device__ __forceinline__ void unpack(wm_v8h* out) const {
-    // The eight 6-bit (scale, min) pairs, by words: four pairs' low six
-    // bits a word, the last four pairs' split between nibbles and tops.
+  // Codes `4 i` to `4 i + 3`, a byte each.
+  __device__ __forceinline__ unsigned codes(int i) const {
+    unsigned q = (qs[i] >> (4 * sub)) & 0x0F0F0F0Fu;
+    if constexpr (T == 13) q |= ((qh[i] >> (2 * g + sub)) & 0x01010101u) << 4;
+    return q;
+  }
+  // The run's 6-bit scale and min, of eight pairs by words: four pairs' low
+  // six bits a word, the last four pairs' split between nibbles and tops.
+  __device__ __forceinline__ void scale_min(unsigned& s6, unsigned& m6) const {
     const int j = 2 * g + sub, sh = 8 * (j & 3);
-    unsigned s6, m6;
     if (j < 4) {
       s6 = (sc[0] >> sh) & 63;
       m6 = (sc[1] >> sh) & 63;
@@ -366,22 +374,28 @@ struct gq_codes32<12> {  // Q4_K
       s6 = ((sc[2] >> sh) & 0xF) | (((sc[0] >> (sh + 6)) & 3) << 4);
       m6 = ((sc[2] >> (sh + 4)) & 0xF) | (((sc[1] >> (sh + 6)) & 3) << 4);
     }
+  }
+  __device__ __forceinline__ void unpack(wm_v8h* out) const {
+    unsigned s6, m6;
+    scale_min(s6, m6);
     const float d1 = gq_h2f(dm.x) * (float)s6, m1 = gq_h2f(dm.y) * (float)m6;
 #pragma unroll
     for (int l = 0; l < 4; ++l) {
       wm_v8h v;
 #pragma unroll
       for (int i = 0; i < 2; ++i) {
-        const unsigned q = (qs[2 * l + i] >> (4 * sub)) & 0x0F0F0F0Fu;
-        v[4 * i] = (_Float16)(d1 * (float)(q & 0xFF) - m1);
-        v[4 * i + 1] = (_Float16)(d1 * (float)((q >> 8) & 0xFF) - m1);
-        v[4 * i + 2] = (_Float16)(d1 * (float)((q >> 16) & 0xFF) - m1);
-        v[4 * i + 3] = (_Float16)(d1 * (float)((q >> 24) & 0xFF) - m1);
+        const unsigned q = codes(2 * l + i);
+#pragma unroll
+        for (int e = 0; e < 4; ++e)
+          v[4 * i + e] = (_Float16)(d1 * (float)((q >> (8 * e)) & 0xFF) - m1);
       }
       out[l] = v;
     }
   }
 };
+
+template <> struct gq_codes32<12> : gq_codes32_k<12, block_q4_K> {};
+template <> struct gq_codes32<13> : gq_codes32_k<13, block_q5_K> {};
 
 // `ncols` columns of `K` fp32 values, one every `ldx`, rounded to binary16
 // into `h`, a column every `K`. A thread eight values; `K` a multiple of 8.

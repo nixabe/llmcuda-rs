@@ -7,7 +7,7 @@ use llmcuda_backend::{Backend, KernelLaunch, PushArg};
 
 use super::{
     FLOAT_ROWS_PER_BLOCK, GqError, GqKernels, MMA_NT, MMA_RW, MMA_TOKENS, MMA_TW, Matrix,
-    Q8_1_BLOCK, Q8_1_BYTES, Span, block_lanes, dense_waves, grid, strided,
+    Q8_1_BLOCK, Q8_1_BYTES, Span, WIDE_WAVES, block_lanes, dense_waves, grid, strided,
 };
 use crate::dev::{Cuda, CudaStream};
 
@@ -126,12 +126,16 @@ impl GqKernels {
                 return Ok(());
             }
         }
-        let f = self.dense.get(&(code, nc)).ok_or_else(|| {
-            GqError::Format(format!(
-                "the set was not built for dense {} weights",
-                w.ty.name()
-            ))
-        })?;
+        let wide = self.wide.get(&(code, nc)).zip(super::wide_rows(code, nc));
+        let f = match wide {
+            Some((f, _)) => f,
+            None => self.dense.get(&(code, nc)).ok_or_else(|| {
+                GqError::Format(format!(
+                    "the set was not built for dense {} weights",
+                    w.ty.name()
+                ))
+            })?,
+        };
         let (row_bytes, y_stride) = (w.row_bytes() as i64, (w.cols / Q8_1_BLOCK) as i64);
         let (ncols32, ds, nrows, kblocks, add32) = (
             ncols as i32,
@@ -152,11 +156,16 @@ impl GqKernels {
             .arg(&kblocks)
             .arg(&add32);
         let threads = 32 * dense_waves(code, nc);
-        // SAFETY: ten arguments in the kernel's order. A block reads one
-        // row below `nrows` and its group's columns below `ncols` (one past
+        // SAFETY: ten arguments in the kernel's order, the two kernels'
+        // alike. A block, or a wave of the wide product's, reads its rows
+        // below `nrows` and its group's columns below `ncols` (one past
         // them reads column 0 and stores nothing), and writes those
         // columns' element of the row: the extents checked above.
-        unsafe { l.launch(grid(w.rows, ncols.div_ceil(nc), 1, threads, 0)) }?;
+        let (blocks, threads) = match wide {
+            Some((_, rows)) => (w.rows.div_ceil(rows * WIDE_WAVES), 32 * WIDE_WAVES),
+            None => (w.rows, threads),
+        };
+        unsafe { l.launch(grid(blocks, ncols.div_ceil(nc), 1, threads, 0)) }?;
         Ok(())
     }
 

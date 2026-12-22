@@ -178,6 +178,64 @@ fn swiglu_matches_the_reference_in_place() {
     compare("swiglu", &got, &want);
 }
 
+/// A row's product with a column is the same bits whatever columns are
+/// beside it, in the formats the wide product reads and rows too long for
+/// the short-row kernel (sixteen superblocks): what makes a drafted
+/// or batched `muse-glimmer` step the plain one.
+#[test]
+fn a_wide_product_does_not_depend_on_its_width() {
+    if !llmcuda_hip::device::driver_available() {
+        println!("SKIPPED: no HIP runtime present");
+        return;
+    }
+    let ctx = Hip::open(0).expect("device 0");
+    let stream = Hip::default_stream(&ctx);
+    let formats = [
+        GgmlType::Q4K,
+        GgmlType::Q5K,
+        GgmlType::Iq3Xxs,
+        GgmlType::Iq3S,
+    ];
+    let kernels = GqKernels::new(&ctx, &formats.map(format), &[]).expect("compiles");
+    let mut rng = Rng(37);
+    let (rows, cols, most) = (97usize, 4096usize, 11usize);
+    let x: Vec<f32> = (0..most * cols).map(|_| rng.uniform()).collect();
+    let dx = Hip::upload(&stream, &x).unwrap();
+    let dy = Hip::alloc_zeros::<u8>(&stream, most * cols / 32 * Q8_1_BYTES).unwrap();
+    kernels
+        .quantize(
+            &stream,
+            Span::of(&dx, &stream),
+            cols,
+            cols,
+            most,
+            Span::of(&dy, &stream),
+        )
+        .unwrap();
+    for ty in formats {
+        let dw = Hip::upload(&stream, &random_blocks(ty, rows, cols, &mut rng)).unwrap();
+        let product = |ncols: usize| -> Vec<u32> {
+            let dout = Hip::alloc_zeros::<f32>(&stream, ncols * rows).unwrap();
+            let m = Matrix {
+                at: Span::of(&dw, &stream),
+                ty: format(ty),
+                rows,
+                cols,
+            };
+            let y = Span::of(&dy, &stream);
+            kernels
+                .matmul_q8(&stream, &m, y, ncols, Span::of(&dout, &stream), rows, false)
+                .unwrap();
+            let out = Hip::download(&stream, &dout).unwrap();
+            out[..rows].iter().map(|v| v.to_bits()).collect()
+        };
+        let alone = product(1);
+        for ncols in [2, 3, 4, 8, most] {
+            assert_eq!(product(ncols), alone, "{} beside {ncols}", ty.name());
+        }
+    }
+}
+
 #[test]
 fn wave_matrix_products_match_the_reference_in_every_format() {
     if !llmcuda_hip::device::driver_available() {

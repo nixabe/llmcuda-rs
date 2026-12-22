@@ -185,7 +185,7 @@ pub fn chat_template_from_gguf(path: &Path) -> Result<Option<String>, TokenizerE
 }
 
 /// Load the GPT-2 byte-level BPE from a GGUF file, split by its
-/// `tokenizer.ggml.pre` (`qwen35`, `qwen4`, `k2-horizon` or `inkling2`).
+/// `tokenizer.ggml.pre` (`qwen35`, `qwen4`, `k2-horizon`, `inkling2` or `llama4`).
 pub fn from_gguf(path: &Path) -> Result<Tokenizer, TokenizerError> {
     let gguf = GgufFile::open(path)?;
     let tokens = gguf
@@ -202,6 +202,9 @@ pub fn from_gguf(path: &Path) -> Result<Tokenizer, TokenizerError> {
         Some("qwen4") => (QWEN35_PATTERN, true, true),
         Some("k2-horizon") => (K2_PATTERN, false, false),
         Some("inkling2") => (INKLING2_PATTERN, false, true),
+        // The same split under the name other `muse-glimmer` converters
+        // write; llama.cpp reads it without `ignore_merges`.
+        Some("llama4") => (INKLING2_PATTERN, false, false),
         _ => {
             return Err(TokenizerError::InvalidMetadata(
                 "unsupported GGUF pre-tokenizer".into(),
@@ -523,6 +526,33 @@ mod tests {
             live < 64,
             "only a parameter name may start here, got {live}"
         );
+    }
+
+    /// Two converters' files of one model name its split `inkling2` and
+    /// `llama4`; the text's tokens are the same. Needs both files
+    /// (`LLMCUDA_MUSE_MODEL`, `LLMCUDA_MUSE_LLAMA4_MODEL`).
+    #[test]
+    fn muse_glimmers_two_split_names_give_the_same_tokens() {
+        let file = |var| std::env::var_os(var).map(PathBuf::from);
+        let (Some(a), Some(b)) = (
+            file("LLMCUDA_MUSE_MODEL"),
+            file("LLMCUDA_MUSE_LLAMA4_MODEL"),
+        ) else {
+            eprintln!("SKIP: LLMCUDA_MUSE_MODEL and LLMCUDA_MUSE_LLAMA4_MODEL are not both set");
+            return;
+        };
+        let (a, b) = (from_gguf(&a).unwrap(), from_gguf(&b).unwrap());
+        let source = include_str!("tokenizer.rs");
+        for text in [
+            source,
+            "Ünïcode words, 12345.678 and 中文字\u{5b57}符 — it's we'LL\r\n\t//path/to\n\n  \u{1f680}!",
+        ] {
+            let (a, b) = (
+                a.encode(text, false).unwrap(),
+                b.encode(text, false).unwrap(),
+            );
+            assert_eq!(a.get_ids(), b.get_ids());
+        }
     }
 
     #[test]

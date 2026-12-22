@@ -1199,7 +1199,7 @@ well. The deep cells claim their depth. What was verified and served is in
 | Prefill 512 at 32,768, q8_0 caches | 1,256–1,258 tok/s | 862 tok/s, two repetitions | **1.46×** |
 | Decode at 32,768, q8_0 caches | 24.1–24.2 ms | 26.9 ms (37.2 tok/s), two repetitions | **1.11×** |
 | A piece of 512 / a step at 131,072, q8_0 caches | 0.52 s (985 tok/s) / 25.2–25.3 ms | not run | |
-| The server at 262,144 (`-s 1`, q8_0 caches, chunk 512), a 248,578-token prompt | first token after 391.4 s (635 tok/s), then 36.3–38.3 tok/s; one request, at `99f1738`, before a block of rows shared its keys (WHY) | not run | |
+| The server at 262,144 (`-s 1`, q8_0 caches, chunk 512), a 248,578-token prompt | first token after 266.1 s (934 tok/s), then 37.2–39.4 tok/s; one request | not run | |
 | Decode with the DFlash2 drafter, `-c 131072`, `spec_decode.py`'s five prompts, two rounds | 59.8–82.5 tok/s at 2 drafts a step, 60.6–96.3 at 3 (plain 42.1–42.5: 1.42–1.94× and 1.44–2.26×), every text the plain one | not run | |
 
 Which 3-bit file: UD-IQ3_M against a requantization of the repository's

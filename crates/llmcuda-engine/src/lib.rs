@@ -72,6 +72,8 @@ pub mod image;
 #[cfg(feature = "device")]
 pub mod inkling;
 #[cfg(feature = "device")]
+pub mod models;
+#[cfg(feature = "device")]
 pub(crate) mod prefix;
 // Device time by stage of the HIP forwards, which mark it.
 #[cfg(all(

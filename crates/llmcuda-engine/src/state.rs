@@ -62,6 +62,7 @@ use llmcuda_model::config::ModelConfig;
 use crate::cache::Saved;
 #[cfg(feature = "qwen")]
 use crate::cache::SequenceSave;
+use crate::models::{self, SnapshotLayout};
 
 #[cfg(feature = "qwen")]
 use crate::block::attention::{AttentionBlockError, KvCache};
@@ -473,114 +474,15 @@ impl<T> std::ops::DerefMut for Lease<T> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SnapshotLayout {
-    attention_layers: usize,
-    /// Positions one snapshot can carry: the retention interval.
-    positions: usize,
-    /// `u16` words one position occupies in the key and value halves, in
-    /// the model's cache formats (q8_0 rows are 17/32 of binary16's).
-    k_row: usize,
-    v_row: usize,
-    gdn_layers: usize,
-    conv_elements: usize,
-    recurrent_elements: usize,
-}
-
-impl SnapshotLayout {
-    fn new(config: &ModelConfig, retention_interval: usize) -> Self {
-        // `inkling2_loop` has no recurrent layers, and two kinds of cache:
-        // a full-attention slot's keys and values grow with the sequence
-        // and are the per-interval half; everything of fixed size is the
-        // per-state half, one entry a layer application - its four
-        // convolution carries and, on a sliding slot, the window of keys
-        // and of values its next rows can still reach (in the rings'
-        // format, keys and values together counted here in the f32 words
-        // the pinned buffer is made of: a row's binary16-sized units).
-        if let Some(k) = config.get::<llmcuda_model::InklingConfig>() {
-            let layers = config.num_layers;
-            let kv = config.attention.kv_heads as usize * config.attention.head_dim as usize;
-            let ring_row = if k.sliding_q8 {
-                llmcuda_model::KvCacheType::Q8_0.row_bytes(kv as u64) as usize / 2
-            } else {
-                kv
-            };
-            let carry = k.conv_taps as usize - 1;
-            return Self {
-                attention_layers: k.full_slots(layers) as usize,
-                positions: retention_interval,
-                k_row: kv,
-                v_row: kv,
-                gdn_layers: k.slots(layers) as usize,
-                conv_elements: carry * 2 * (kv + config.hidden_size as usize),
-                recurrent_elements: k.sliding_window as usize * ring_row,
-            };
-        }
-        // `muse-glimmer` has no recurrent layers either: its full layers'
-        // keys and values are the per-interval half, and what a resume needs
-        // of a sliding layer is its ring's last window, keys and values
-        // together in binary16 units, as `inkling2_loop`'s rings above.
-        if let Some(m) = config.get::<llmcuda_model::MuseConfig>() {
-            let layers = config.num_layers;
-            let kv = config.attention.kv_heads as usize * config.attention.head_dim as usize;
-            return Self {
-                attention_layers: m.full_count(layers) as usize,
-                positions: retention_interval,
-                k_row: kv,
-                v_row: kv,
-                gdn_layers: m.sliding_count(layers) as usize,
-                conv_elements: 0,
-                recurrent_elements: m.sliding_window as usize * kv,
-            };
-        }
-        // The cache formats of any other model are its attention block's to
-        // say, and a build without that block serves only `qwen4exp`, whose
-        // HIP forward keeps binary16 caches.
-        #[cfg(not(feature = "qwen"))]
-        assert!(
-            config.has::<llmcuda_model::Qwen4Config>(),
-            "this build of the engine serves inkling2_loop and qwen4exp only: \
-             no snapshot layout for `{}`",
-            config.architecture
-        );
-        {
-            let attention_layers = (0..config.num_layers)
-                .filter(|&layer| {
-                    config.layer_kind(layer) == llmcuda_model::config::LayerKind::GatedAttention
-                })
-                .count();
-            let gdn_layers = config.num_layers as usize - attention_layers;
-            let kv_dim = config.attention.kv_heads as usize * config.attention.head_dim as usize;
-            #[cfg(feature = "qwen")]
-            let (k_row, v_row) = {
-                let formats = crate::block::attention::kv_formats(config);
-                (formats.k.row_words(kv_dim), formats.v.row_words(kv_dim))
-            };
-            #[cfg(not(feature = "qwen"))]
-            let (k_row, v_row) = (kv_dim, kv_dim);
-            let conv_dim = (2 * config.gdn.qk_heads as usize + config.gdn.value_heads as usize)
-                * config.gdn.head_dim as usize;
-            Self {
-                attention_layers,
-                positions: retention_interval,
-                k_row,
-                v_row,
-                gdn_layers,
-                conv_elements: conv_dim * (config.gdn.conv_kernel as usize - 1),
-                recurrent_elements: config.gdn.value_heads as usize
-                    * config.gdn.head_dim as usize
-                    * config.gdn.head_dim as usize,
-            }
-        }
-    }
-
-    fn attention_bytes(self) -> usize {
-        self.attention_layers * self.positions * (self.k_row + self.v_row) * size_of::<u16>()
-    }
-
-    fn gdn_bytes(self) -> usize {
-        self.gdn_layers * (self.conv_elements + self.recurrent_elements) * size_of::<f32>()
-    }
+/// The shape of a snapshot of the model `config` describes.
+///
+/// # Panics
+///
+/// If this build does not serve it.
+fn layout(config: &ModelConfig, retention_interval: usize) -> SnapshotLayout {
+    models::find(config.architecture)
+        .unwrap_or_else(|why| panic!("no snapshot layout: {why}"))
+        .snapshot_layout(config, retention_interval)
 }
 
 /// Pinned host bytes of one retained attention interval.
@@ -589,13 +491,13 @@ impl SnapshotLayout {
 /// memory budget into a slot count — and report what that budget bought —
 /// during preflight, before any device is touched.
 pub fn snapshot_bytes_per_interval(config: &ModelConfig, retention_interval: usize) -> usize {
-    SnapshotLayout::new(config, retention_interval).attention_bytes()
+    layout(config, retention_interval).attention_bytes()
 }
 
 /// Pinned host bytes of one retained recurrent state. Independent of the
 /// retention interval: the state is the same size at any depth.
 pub fn snapshot_bytes_per_state(config: &ModelConfig) -> usize {
-    SnapshotLayout::new(config, 1).gdn_bytes()
+    layout(config, 1).gdn_bytes()
 }
 
 /// How many of each a worker's snapshot arena preallocates.
@@ -695,7 +597,7 @@ impl SnapshotArena {
         retention_interval: usize,
         size: SnapshotArenaSize,
     ) -> Result<Self, StateError> {
-        let layout = SnapshotLayout::new(config, retention_interval);
+        let layout = layout(config, retention_interval);
         let mut buffers = Vec::with_capacity(size.intervals);
         for _ in 0..size.intervals {
             let mut attention = Vec::with_capacity(layout.attention_layers);
@@ -1231,7 +1133,7 @@ mod snapshot_tests {
     #[cfg(feature = "qwen")]
     #[test]
     fn default_retention_slot_keeps_natural_groups_separate() {
-        let layout = SnapshotLayout::new(&ModelConfig::qwen3_6_35b_a3b(), 2048);
+        let layout = layout(&ModelConfig::qwen3_6_35b_a3b(), 2048);
         assert_eq!(layout.attention_bytes(), 40 * 1024 * 1024);
         assert_eq!(layout.gdn_bytes(), 65_863_680);
         assert_eq!(layout.attention_bytes() + layout.gdn_bytes(), 107_806_720);

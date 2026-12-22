@@ -81,10 +81,12 @@ use super::{
     Qwen4State, next_piece, serving_widths,
 };
 use super::{MAX_BATCHED_DECODES, SERVING_GROUP_PASSES, SERVING_PASS_ROWS};
+use crate::cache::residents::{Consumed, Residents, Retention, log_resume};
 use crate::image::{ImagePlacement, SequenceImage, validate_placements};
 use crate::runtime::{RuntimeConfig, RuntimeError, RuntimeStep};
-use crate::sampling::{Sampler, SamplingParams};
-use crate::serving::ModelRuntime;
+use crate::sampling::SamplingParams;
+use crate::sampling::picker::{Generated, Output, Stopped, TokenPicker, argmax, end_tokens};
+use crate::serving::{ModelRuntime, check_prompt};
 use crate::state::{SnapshotArena, SnapshotArenaSize, SnapshotSlots};
 
 /// Most positions one prefill piece holds, a group's included: inline room
@@ -114,13 +116,11 @@ struct Sequence {
     /// The prompt, then every decoded token the state has consumed.
     tokens: Vec<i32>,
     prompt_len: usize,
+    /// Where the prompt's images are.
+    images: Vec<ImagePlacement>,
     prefilled: usize,
-    /// The token the next decode step consumes: the last one emitted.
-    next_token: Option<i32>,
-    emitted: u32,
-    max_output: u32,
-    sampler: Option<Sampler>,
-    constraint: Option<Box<ToolConstraint>>,
+    output: Output,
+    picker: TokenPicker,
     /// Where this sequence can be resumed, ascending.
     checkpoints: Vec<Qwen4Checkpoint>,
     /// Tokens drafted for this sequence, how many of them the trunk chose
@@ -132,93 +132,12 @@ struct Sequence {
     dflash: Option<Dflash2Context>,
 }
 
-/// A sequence that has ended, its state still on the device for a request
-/// that begins as it did.
-struct Resident {
-    state: Qwen4State,
-    /// The tokens the state consumed, one a position.
-    tokens: Vec<i32>,
-    /// Ascending, and never empty: a sequence with none is not kept.
-    checkpoints: Vec<Qwen4Checkpoint>,
-    /// When it ended, on the runtime's clock: the oldest gives way first.
-    retired: u64,
-    /// Its drafter context, which holds the positions before any of its
-    /// checkpoints that are still in its window.
-    dflash: Option<Dflash2Context>,
-}
-
-/// Which of a sequence's checkpoints, at `positions` ascending, gives way to
-/// a new one at `incoming` when there is no buffer free: the one whose
-/// neighbours are closest together, the earliest of equals.
-///
-/// What is left is spaced evenly, at twice the distance each time the
-/// sequence outgrows its buffers, and always includes the newest — which is
-/// the one a conversation's next turn resumes from.
-fn thinned(positions: impl Iterator<Item = usize>, incoming: usize) -> Option<usize> {
-    let mut best: Option<(usize, usize)> = None;
-    let mut before = 0;
-    let mut positions = positions.enumerate().peekable();
-    while let Some((index, at)) = positions.next() {
-        let after = positions.peek().map_or(incoming, |&(_, next)| next);
-        let gap = after - before;
-        if best.is_none_or(|(least, _)| gap < least) {
-            best = Some((gap, index));
-        }
-        before = at;
-    }
-    best.map(|(_, index)| index)
-}
-
-/// Where a request for `prompt` resumes a sequence that consumed `held`:
-/// the last of its checkpoints, at `positions` ascending, inside what the
-/// two share, and before the prompt's last token — whose logits are the
-/// first output's, so it is always run.
-///
-/// An image is the same token at every one of its positions whatever the
-/// picture, so the two share nothing from the first image that is not in
-/// both, at the same place, with the same content.
-fn resume_point(
-    (held, held_images): (&[i32], &[ImagePlacement]),
-    (prompt, images): (&[i32], &[ImagePlacement]),
-    positions: impl Iterator<Item = usize>,
-) -> Option<usize> {
-    let mut shared = held.iter().zip(prompt).take_while(|(a, b)| a == b).count();
-    for at in 0..held_images.len().max(images.len()) {
-        let (a, b) = (held_images.get(at), images.get(at));
-        if a != b {
-            let starts = a.into_iter().chain(b).map(|image| image.start);
-            shared = shared.min(starts.min().unwrap_or(shared));
-            break;
-        }
-    }
-    let limit = shared.min(prompt.len().saturating_sub(1));
-    positions
-        .take_while(|&at| at <= limit)
-        .count()
-        .checked_sub(1)
-}
-
 impl Sequence {
     /// Whether this sequence takes the likeliest token of the unmasked row,
     /// which the device can choose without the row crossing to the host —
     /// on a forward that chooses there ([`Qwen4Pass::CHOOSES_GREEDY`]).
     fn greedy(&self) -> bool {
-        Qwen4Pass::CHOOSES_GREEDY && self.sampler.is_none() && self.constraint.is_none()
-    }
-
-    /// Pick a token from a row of logits, the grammar applied first.
-    fn choose(&mut self, logits: &mut [f32], scratch: &mut Vec<(f32, u32)>) -> i32 {
-        if let Some(constraint) = self.constraint.as_mut() {
-            constraint.mask(logits);
-        }
-        let token = match self.sampler.as_mut() {
-            Some(sampler) => sampler.sample(logits, scratch),
-            None => crate::runtime::argmax(logits),
-        };
-        if let Some(constraint) = self.constraint.as_mut() {
-            constraint.observe(token);
-        }
-        token
+        Qwen4Pass::CHOOSES_GREEDY && self.picker.greedy()
     }
 }
 
@@ -245,21 +164,8 @@ pub(crate) struct Qwen4Runtime {
     vocab: u32,
     /// Holds nothing: this runtime publishes no snapshots.
     arena: SnapshotArena,
-    /// Ended sequences a request may resume. With the live ones, never more
-    /// than `width`: each holds a whole sequence's caches.
-    residents: Vec<Resident>,
-    /// Checkpoint buffers no sequence holds.
-    spare: Vec<Qwen4Checkpoint>,
-    /// Positions between checkpoints, or zero: nothing is kept.
-    retain: usize,
-    /// Most checkpoints one sequence takes before it thins its own.
-    per_sequence: usize,
-    /// Positions a kept sequence's caches are made for: a slot's share of
-    /// the context, so that any request the slot admits can take it over.
-    ceiling: usize,
-    /// Sequences this runtime serves at once.
-    width: usize,
-    clock: u64,
+    /// Ended sequences a request may resume, and their checkpoints.
+    residents: Residents<Qwen4State, Qwen4Checkpoint, Dflash2Context>,
     /// Tokens the MTP block drafts a decode step, none without it.
     drafts: usize,
     /// Fewest drafts worth a window, and the least probability the block
@@ -411,9 +317,18 @@ impl Qwen4Runtime {
         }
         Cuda::synchronize(&stream)?;
         let checkpoints = runtime.snapshot_slots.states;
-        let spare: Vec<Qwen4Checkpoint> = (0..checkpoints)
+        let buffers = (0..checkpoints)
             .map(|_| Qwen4Checkpoint::new(&model))
             .collect();
+        let residents = Residents::new(
+            Retention {
+                interval: runtime.retention_interval,
+                width: runtime.max_batch,
+                ceiling: runtime.sequence_ceiling,
+                in_place: None,
+            },
+            buffers,
+        );
         tracing::info!(
             "device {device_ordinal} qwen4exp: weights {:.0} MiB (n-gram table {}), \
              {} passes up to {} rows and {} decode batches {:.0} MiB",
@@ -437,16 +352,7 @@ impl Qwen4Runtime {
             );
         }
 
-        let mut eos: SmallVec<[i32; 2]> = SmallVec::new();
-        if runtime.stop_on_eos {
-            for key in ["tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id"] {
-                if let Some(token) = file.get_u32(key)
-                    && !eos.contains(&(token as i32))
-                {
-                    eos.push(token as i32);
-                }
-            }
-        }
+        let eos = end_tokens(&file, runtime.stop_on_eos);
         let arena = SnapshotArena::new(
             &ctx,
             &config,
@@ -482,17 +388,7 @@ impl Qwen4Runtime {
             eos,
             vocab,
             arena,
-            residents: Vec::with_capacity(runtime.max_batch),
-            spare,
-            retain: if checkpoints > 0 {
-                runtime.retention_interval.max(1)
-            } else {
-                0
-            },
-            per_sequence: (checkpoints / runtime.max_batch).max(1),
-            ceiling: runtime.sequence_ceiling,
-            width: runtime.max_batch,
-            clock: 0,
+            residents,
             drafts: runtime.mtp_drafts,
             draft_n_min: runtime.draft_n_min,
             draft_p_min: runtime.draft_p_min,
@@ -502,79 +398,30 @@ impl Qwen4Runtime {
         })
     }
 
-    /// Give up the resident that ended longest ago: its caches are freed and
-    /// its checkpoints' buffers are spare again. False when there is none.
-    fn evict_oldest(&mut self) -> bool {
-        let oldest = self
-            .residents
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, resident)| resident.retired)
-            .map(|(index, _)| index);
-        match oldest {
-            Some(index) => {
-                let mut resident = self.residents.swap_remove(index);
-                self.spare.append(&mut resident.checkpoints);
-                true
-            }
-            None => false,
-        }
+    /// Keep an ended sequence for a request that begins as it did.
+    fn retire(&mut self, seq: Sequence) {
+        let position = seq.state.position();
+        self.residents.keep(
+            self.sequences.len(),
+            seq.state,
+            position,
+            seq.tokens,
+            seq.images,
+            seq.checkpoints,
+            seq.dflash,
+        );
     }
 
-    /// Keep an ended sequence for a request that begins as it did — if it
-    /// passed a retention boundary, without which nothing could resume it.
-    fn retire(&mut self, mut seq: Sequence) {
-        if seq.checkpoints.is_empty() {
-            return;
-        }
-        // A cancelled prefill consumed less than its prompt.
-        seq.tokens.truncate(seq.state.position());
-        while self.sequences.len() + self.residents.len() >= self.width && self.evict_oldest() {}
-        self.clock += 1;
-        self.residents.push(Resident {
-            state: seq.state,
-            tokens: seq.tokens,
-            checkpoints: seq.checkpoints,
-            retired: self.clock,
-            dflash: seq.dflash,
-        });
-    }
-
-    /// Save `seq`'s carried state when it stands on a retention boundary,
-    /// into a spare buffer or, the sequence having its share, into the one
-    /// of its own that [`thinned`] gives up.
+    /// Save `seq`'s carried state when it stands on a retention boundary.
     fn checkpoint(
         stream: &Arc<CudaStream>,
-        spare: &mut Vec<Qwen4Checkpoint>,
-        retain: usize,
-        per_sequence: usize,
+        residents: &mut Residents<Qwen4State, Qwen4Checkpoint, Dflash2Context>,
         seq: &mut Sequence,
     ) -> Result<(), RuntimeError> {
-        let at = seq.state.position();
-        if retain == 0 || !at.is_multiple_of(retain) {
-            return Ok(());
-        }
-        let mut buffer = if seq.checkpoints.len() < per_sequence
-            && let Some(buffer) = spare.pop()
-        {
-            buffer
-        } else if let Some(index) =
-            thinned(seq.checkpoints.iter().map(Qwen4Checkpoint::position), at)
-        {
-            seq.checkpoints.remove(index)
-        } else {
-            return Ok(());
-        };
-        match seq.state.save(stream, &mut buffer) {
-            Ok(()) => {
-                seq.checkpoints.push(buffer);
-                Ok(())
-            }
-            Err(error) => {
-                spare.push(buffer);
-                Err(error.into())
-            }
-        }
+        let state = &seq.state;
+        residents.checkpoint(state.position(), &mut seq.checkpoints, |into| {
+            Ok(state.save(stream, into)?)
+        })
     }
 
     /// Run `tokens` through the pass built for exactly that many — or for a
@@ -606,28 +453,7 @@ impl Qwen4Runtime {
             return Ok(Some(pass.greedy(stream)?));
         }
         Cuda::copy_to_host(stream, pass.logits(), 0, host_logits)?;
-        Ok(Some(seq.choose(host_logits, scratch)))
-    }
-
-    /// Record a chosen token: an end-of-sequence token ends the request and
-    /// is not emitted; anything else is, and feeds the next step.
-    fn emit(
-        eos: &[i32],
-        id: RequestId,
-        token: i32,
-        seq: &mut Sequence,
-        generated: &mut SmallVec<[(RequestId, i32); 16]>,
-        stopped: &mut SmallVec<[RequestId; 3]>,
-    ) {
-        if eos.contains(&token) {
-            seq.emitted = seq.max_output;
-            seq.next_token = None;
-            stopped.push(id);
-        } else {
-            generated.push((id, token));
-            seq.emitted += 1;
-            seq.next_token = Some(token);
-        }
+        Ok(Some(seq.picker.pick(host_logits, scratch)))
     }
 
     /// Whether `seq` decodes on the one-row pass even when others step
@@ -664,8 +490,8 @@ impl Qwen4Runtime {
         &mut self,
         id: RequestId,
         token: i32,
-        generated: &mut SmallVec<[(RequestId, i32); 16]>,
-        stopped: &mut SmallVec<[RequestId; 3]>,
+        generated: &mut Generated,
+        stopped: &mut Stopped,
     ) -> Result<(), RuntimeError> {
         let seq = self
             .sequences
@@ -697,14 +523,8 @@ impl Qwen4Runtime {
             at,
         )?;
         seq.tokens.push(token);
-        Self::checkpoint(
-            &self.stream,
-            &mut self.spare,
-            self.retain,
-            self.per_sequence,
-            seq,
-        )?;
-        Self::emit(&self.eos, id, chosen, seq, generated, stopped);
+        Self::checkpoint(&self.stream, &mut self.residents, seq)?;
+        seq.output.emit(&self.eos, id, chosen, generated, stopped);
         Ok(())
     }
 
@@ -727,12 +547,10 @@ impl Qwen4Runtime {
             return 0;
         }
         let mut room = most
-            .min((seq.max_output - seq.emitted).saturating_sub(1) as usize)
+            .min(seq.output.left().saturating_sub(1))
             .min(seq.state.max_seq().saturating_sub(at + 1))
             .min(self.passes[0].0 - 1);
-        if self.retain > 0 {
-            room = room.min(self.retain - at % self.retain - 1);
-        }
+        room = self.residents.before_boundary(at, room + 1) - 1;
         // The widest window of a whole pass.
         let room = window_rows(&self.passes, room + 1) - 1;
         if room < self.draft_n_min { 0 } else { room }
@@ -755,8 +573,8 @@ impl Qwen4Runtime {
         drafts: usize,
         p_min: f32,
         mut dflash: Option<(&mut Dflash2, &mut Vec<i32>)>,
-        generated: &mut SmallVec<[(RequestId, i32); 16]>,
-        stopped: &mut SmallVec<[RequestId; 3]>,
+        generated: &mut Generated,
+        stopped: &mut Stopped,
     ) -> Result<(), RuntimeError> {
         let vocab = host_logits.len();
         let step = &mut passes.last_mut().expect("the narrowest pass is one row").1;
@@ -783,7 +601,7 @@ impl Qwen4Runtime {
                 step.greedy(stream)?
             } else {
                 Cuda::copy_to_host(stream, step.logits(), 0, host_logits)?;
-                let draft = crate::runtime::argmax(host_logits);
+                let draft = argmax(host_logits);
                 // A link the block is unsure of ends the chain: what
                 // follows it would be drafted from a guess.
                 if p_min > 0.0 {
@@ -838,11 +656,11 @@ impl Qwen4Runtime {
                 greedy[row]
             } else {
                 Cuda::copy_to_host(stream, rows, row * vocab, host_logits)?;
-                seq.choose(host_logits, scratch)
+                seq.picker.pick(host_logits, scratch)
             };
             kept = row + 1;
-            Self::emit(eos, id, chosen, seq, generated, stopped);
-            if seq.emitted >= seq.max_output || window.get(row + 1) != Some(&chosen) {
+            seq.output.emit(eos, id, chosen, generated, stopped);
+            if seq.output.finished() || window.get(row + 1) != Some(&chosen) {
                 break;
             }
         }
@@ -908,21 +726,7 @@ impl ModelRuntime for Qwen4Runtime {
         if self.sequences.contains_key(&req.id) {
             return Err(RuntimeError::DuplicateRequest(req.id));
         }
-        if prompt.len() != req.prompt_tokens as usize {
-            return Err(RuntimeError::PromptLength {
-                declared: req.prompt_tokens,
-                actual: prompt.len(),
-            });
-        }
-        if let Some(&token) = prompt
-            .iter()
-            .find(|&&token| token < 0 || token as u32 >= self.vocab)
-        {
-            return Err(RuntimeError::TokenOutOfRange {
-                token,
-                vocab: self.vocab,
-            });
-        }
+        check_prompt(&req, &prompt, self.vocab)?;
         let placements: Vec<ImagePlacement> = images.iter().map(|i| i.placement).collect();
         let image_rows = if images.is_empty() {
             None
@@ -952,47 +756,28 @@ impl ModelRuntime for Qwen4Runtime {
         };
         // The whole sequence's cache, reserved for its whole life.
         let full = req.full_seq_len() as usize;
-        // The resident this prompt shares the most restorable positions
-        // with, and which of its checkpoints that is.
-        let resume = self
-            .residents
-            .iter()
-            .enumerate()
-            .filter(|(_, resident)| resident.state.max_seq() >= full)
-            .filter_map(|(index, resident)| {
-                let positions = resident.checkpoints.iter().map(Qwen4Checkpoint::position);
-                let checkpoint = resume_point(
-                    (&resident.tokens, resident.state.image_placements()),
-                    (&prompt, &placements),
-                    positions,
-                )?;
-                Some((index, checkpoint))
-            })
-            .max_by_key(|&(index, checkpoint)| {
-                self.residents[index].checkpoints[checkpoint].position()
-            });
+        let resume = self.residents.find(
+            Consumed {
+                tokens: &prompt,
+                images: &placements,
+            },
+            full,
+            Qwen4State::max_seq,
+        );
         let (state, checkpoints, kept_context) = match resume {
-            Some((index, checkpoint)) => {
-                let mut resident = self.residents.swap_remove(index);
-                self.spare
-                    .extend(resident.checkpoints.drain(checkpoint + 1..));
-                let at = &resident.checkpoints[checkpoint];
-                if let Err(error) = resident.state.rewind(&self.stream, at) {
-                    self.spare.append(&mut resident.checkpoints);
-                    return Err(error.into());
-                }
-                tracing::info!(
-                    "qwen4exp: request {} resumes at {} of its {} prompt tokens",
-                    req.id.0,
-                    at.position(),
-                    prompt.len(),
-                );
+            Some(found) => {
+                let at = found.position;
+                let stream = &self.stream;
+                let mut resident = self.residents.take(found, |state, checkpoint| {
+                    let checkpoint = checkpoint.expect("this model resumes at checkpoints only");
+                    state.rewind(stream, checkpoint)
+                })?;
+                log_resume("qwen4exp", req.id, at, prompt.len());
                 // The drafter's context for the positions before it, which
                 // a checkpoint does not hold; one that cannot go back is
                 // started over at the first injection.
-                let at = at.position();
                 let context = resident
-                    .dflash
+                    .drafter
                     .take()
                     .filter(|_| resident.state.image_placements().is_empty())
                     .map(|mut context| {
@@ -1003,16 +788,10 @@ impl ModelRuntime for Qwen4Runtime {
             }
             None => {
                 // A new sequence's caches take the place of the oldest kept.
-                while self.sequences.len() + self.residents.len() >= self.width
-                    && self.evict_oldest()
-                {}
+                self.residents.make_room(self.sequences.len());
                 // A kept sequence is made for a slot's whole share, so that
                 // a later, longer request can take it over.
-                let max_seq = if self.retain > 0 {
-                    full.max(self.ceiling)
-                } else {
-                    full
-                };
+                let max_seq = self.residents.capacity(full);
                 // The one device allocation a request can cause, here at
                 // admission: its caches, and score scratch for a sequence
                 // longer than any before it.
@@ -1025,7 +804,7 @@ impl ModelRuntime for Qwen4Runtime {
                 let state = self.passes[0]
                     .1
                     .new_state(&self.stream, &self.model, max_seq)?;
-                (state, Vec::with_capacity(self.per_sequence), None)
+                (state, self.residents.no_checkpoints(), None)
             }
         };
         let mut state = state;
@@ -1033,7 +812,7 @@ impl ModelRuntime for Qwen4Runtime {
             Some(rows) => state.set_images(
                 &self.stream,
                 &self.model,
-                placements,
+                placements.clone(),
                 rows,
                 self.passes[0].0,
             )?,
@@ -1060,11 +839,9 @@ impl ModelRuntime for Qwen4Runtime {
                 tokens,
                 prompt_len,
                 prefilled,
-                next_token: None,
-                emitted: 0,
-                max_output: req.max_output_tokens,
-                sampler: (!sampling.is_greedy()).then(|| Sampler::new(sampling)),
-                constraint,
+                images: placements,
+                output: Output::new(req.max_output_tokens),
+                picker: TokenPicker::new(sampling, constraint),
                 checkpoints,
                 drafted: 0,
                 accepted: 0,
@@ -1099,7 +876,7 @@ impl ModelRuntime for Qwen4Runtime {
                 .ok_or(RuntimeError::UnknownRequest(item.id))?;
             // Without a token to feed the request is finished, and this
             // step's sweep will collect it.
-            let Some(token) = seq.next_token.filter(|_| seq.emitted < seq.max_output) else {
+            let Some(token) = seq.output.next_token() else {
                 continue;
             };
             let drafts = self.draft_room(seq);
@@ -1129,13 +906,7 @@ impl ModelRuntime for Qwen4Runtime {
                 &mut generated,
                 &mut stopped,
             )?;
-            Self::checkpoint(
-                &self.stream,
-                &mut self.spare,
-                self.retain,
-                self.per_sequence,
-                seq,
-            )?;
+            Self::checkpoint(&self.stream, &mut self.residents, seq)?;
         }
         let widest = self.batches.len() + 1;
         for group in live.chunks(widest) {
@@ -1184,20 +955,15 @@ impl ModelRuntime for Qwen4Runtime {
                             outcome = Err(e.into());
                             break;
                         }
-                        seq.choose(&mut self.host_logits, &mut self.scratch)
+                        seq.picker.pick(&mut self.host_logits, &mut self.scratch)
                     };
                     seq.tokens.push(token);
-                    if let Err(e) = Self::checkpoint(
-                        &self.stream,
-                        &mut self.spare,
-                        self.retain,
-                        self.per_sequence,
-                        seq,
-                    ) {
+                    if let Err(e) = Self::checkpoint(&self.stream, &mut self.residents, seq) {
                         outcome = Err(e);
                         break;
                     }
-                    Self::emit(&self.eos, *id, chosen, seq, &mut generated, &mut stopped);
+                    seq.output
+                        .emit(&self.eos, *id, chosen, &mut generated, &mut stopped);
                 }
             }
             for (id, seq) in taken {
@@ -1215,10 +981,7 @@ impl ModelRuntime for Qwen4Runtime {
             while left > 0 {
                 // A pass ends at a retention boundary and never crosses one:
                 // the state there is what a checkpoint holds.
-                let fit = match self.retain {
-                    0 => left,
-                    retain => left.min(retain - seq.prefilled % retain),
-                };
+                let fit = self.residents.before_boundary(seq.prefilled, left);
                 let rows = next_piece(fit, self.passes[0].0);
                 let (_, pass) = self
                     .passes
@@ -1247,7 +1010,7 @@ impl ModelRuntime for Qwen4Runtime {
                 let at = seq.prefilled;
                 self.model.want_features(tapped);
                 // The prompt's last row yields the first output token.
-                let first = end == seq.prompt_len && seq.max_output > 0;
+                let first = end == seq.prompt_len && seq.output.wanted();
                 let piece: SmallVec<[i32; PIECE_ROWS]> = seq.tokens[seq.prefilled..end].into();
                 let chosen = Self::advance(
                     &self.stream,
@@ -1277,15 +1040,10 @@ impl ModelRuntime for Qwen4Runtime {
                 }
                 seq.prefilled = end;
                 left -= rows;
-                Self::checkpoint(
-                    &self.stream,
-                    &mut self.spare,
-                    self.retain,
-                    self.per_sequence,
-                    seq,
-                )?;
+                Self::checkpoint(&self.stream, &mut self.residents, seq)?;
                 if let Some(token) = chosen {
-                    Self::emit(&self.eos, item.id, token, seq, &mut generated, &mut stopped);
+                    seq.output
+                        .emit(&self.eos, item.id, token, &mut generated, &mut stopped);
                 }
             }
         }
@@ -1294,7 +1052,7 @@ impl ModelRuntime for Qwen4Runtime {
             .sequences
             .iter()
             .filter_map(|(&id, seq)| {
-                (seq.prefilled == seq.prompt_len && seq.emitted >= seq.max_output).then_some(id)
+                (seq.prefilled == seq.prompt_len && seq.output.finished()).then_some(id)
             })
             .collect();
         for id in &completed {
@@ -1319,107 +1077,5 @@ impl ModelRuntime for Qwen4Runtime {
             retained: SmallVec::new(),
             decisions: SmallVec::new(),
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{ImagePlacement, resume_point, thinned};
-
-    /// What a sequence holds after passing every boundary up to
-    /// `boundaries`, with `buffers` checkpoints to its name.
-    fn held(buffers: usize, boundaries: usize) -> Vec<usize> {
-        let mut positions: Vec<usize> = Vec::new();
-        for at in 1..=boundaries {
-            if positions.len() == buffers {
-                let index = thinned(positions.iter().copied(), at).expect("has some");
-                positions.remove(index);
-            }
-            positions.push(at);
-        }
-        positions
-    }
-
-    #[test]
-    fn a_sequence_with_buffers_to_spare_keeps_every_boundary() {
-        assert_eq!(held(8, 5), vec![1, 2, 3, 4, 5]);
-        assert_eq!(thinned(std::iter::empty(), 1), None);
-    }
-
-    #[test]
-    fn thinning_keeps_the_newest_and_spreads_the_rest() {
-        for (buffers, boundaries) in [(1, 9), (4, 40), (8, 100), (16, 98), (130, 98)] {
-            let positions = held(buffers, boundaries);
-            assert_eq!(positions.len(), buffers.min(boundaries));
-            assert_eq!(positions.last(), Some(&boundaries), "the newest is kept");
-            assert!(positions.is_sorted(), "{positions:?}");
-            // No stretch of the sequence is further from a checkpoint than
-            // four times what an even spread would leave.
-            let even = boundaries.div_ceil(buffers);
-            let widest = std::iter::once(0)
-                .chain(positions.iter().copied())
-                .zip(positions.iter().copied())
-                .map(|(before, at)| at - before)
-                .max()
-                .unwrap();
-            assert!(
-                widest <= 4 * even,
-                "{buffers} buffers over {boundaries}: {positions:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_request_resumes_at_the_last_checkpoint_inside_what_it_shares() {
-        let held: Vec<i32> = (0..100).collect();
-        let at = |prompt: &[i32]| {
-            resume_point((&held, &[]), (prompt, &[]), [20, 40, 60, 80].into_iter())
-        };
-        // A longer prompt that begins the same: the last checkpoint.
-        let longer: Vec<i32> = (0..150).collect();
-        assert_eq!(at(&longer), Some(3));
-        // One that parts ways at 50: the checkpoint at 40.
-        let mut parted = longer.clone();
-        parted[50] = -1;
-        assert_eq!(at(&parted), Some(1));
-        // One that differs before the first checkpoint: nowhere.
-        parted[19] = -1;
-        assert_eq!(at(&parted), None);
-        // A prompt that ends on a checkpoint still runs its last token.
-        assert_eq!(at(&held[..60]), Some(1));
-        assert_eq!(at(&held[..61]), Some(2));
-        assert_eq!(at(&[]), None);
-    }
-
-    #[test]
-    fn two_prompts_share_nothing_past_an_image_they_do_not_both_hold() {
-        // An image is one token repeated, whatever the picture.
-        let tokens: Vec<i32> = (0..100)
-            .map(|i| if (30..46).contains(&i) { 7 } else { i })
-            .collect();
-        let image = |start: usize, content_hash: u64| ImagePlacement {
-            start,
-            grid_h: 4,
-            grid_w: 4,
-            content_hash,
-        };
-        let at = |held: &[ImagePlacement], new: &[ImagePlacement]| {
-            resume_point(
-                (&tokens, held),
-                (&tokens, new),
-                [20, 40, 60, 80].into_iter(),
-            )
-        };
-        // The same picture in the same place: as far as the tokens go.
-        assert_eq!(at(&[image(30, 1)], &[image(30, 1)]), Some(3));
-        // Another picture there, or none: up to where it starts.
-        assert_eq!(at(&[image(30, 1)], &[image(30, 2)]), Some(0));
-        assert_eq!(at(&[image(30, 1)], &[]), Some(0));
-        assert_eq!(at(&[], &[image(30, 1)]), Some(0));
-        // A second picture that differs: past the first, short of it.
-        let second = |hash| [image(30, 1), image(70, hash)];
-        assert_eq!(at(&second(5), &second(6)), Some(2));
-        // An image before the first checkpoint: nowhere.
-        assert_eq!(at(&[image(10, 1)], &[image(10, 2)]), None);
     }
 }

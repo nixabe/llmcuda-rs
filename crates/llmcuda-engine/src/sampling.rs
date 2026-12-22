@@ -41,6 +41,9 @@
 //! conditional distribution given the tokens before it. Lower temperatures
 //! just accept fewer drafts.
 
+#[cfg(feature = "device")]
+pub(crate) mod picker;
+
 /// What a request asked the sampler to do.
 ///
 /// `temperature == 0` is greedy argmax — the caller-visible contract every

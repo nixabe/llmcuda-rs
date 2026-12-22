@@ -6,6 +6,7 @@
 //! never inside a layer loop; the thread that made it is the only one that
 //! touches it, or its device context.
 
+mod admission;
 mod model_runtime;
 
 use std::path::{Path, PathBuf};
@@ -17,6 +18,7 @@ use llmcuda_grammar::ToolConstraint;
 use llmcuda_model::ModelConfig;
 use llmcuda_sched::request::{BatchDescription, NewRequest, RequestId};
 
+pub(crate) use admission::check_prompt;
 pub(crate) use model_runtime::ModelRuntime;
 
 use crate::decision::DecisionSpans;

@@ -62,7 +62,7 @@ use crate::image::{
 #[cfg(feature = "qwen")]
 use crate::sampling::Sampler;
 #[cfg(feature = "qwen")]
-use crate::sampling::SamplingParams;
+use crate::sampling::{SamplingParams, picker::argmax};
 #[cfg(feature = "qwen")]
 use crate::serving::ModelRuntime;
 use crate::state::SequenceSnapshot;
@@ -526,23 +526,6 @@ impl RuntimeSequence {
             .as_ref()
             .is_some_and(|constraint| constraint.is_masking())
     }
-}
-
-/// The most likely token in a logits row.
-///
-/// The device kernel's verdict for an unconstrained sequence; this is the
-/// host copy, for a row the grammar has just masked. Non-finite logits lose
-/// to everything, which is exactly how a masked-out token should behave.
-pub(crate) fn argmax(logits: &[f32]) -> i32 {
-    let mut best = 0usize;
-    let mut best_logit = f32::NEG_INFINITY;
-    for (index, &logit) in logits.iter().enumerate() {
-        if logit > best_logit {
-            best_logit = logit;
-            best = index;
-        }
-    }
-    best as i32
 }
 
 #[cfg(feature = "qwen")]

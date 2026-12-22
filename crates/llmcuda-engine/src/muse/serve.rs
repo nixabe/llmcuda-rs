@@ -15,10 +15,9 @@
 //! forward's own): a request's images and frame pairs are encoded at its
 //! admission into rows it holds, and each prefill piece takes them in
 //! place of the placeholder tokens' embeddings. The positions are plain
-//! (llama.cpp's `MTMD_POS_TYPE_NORMAL` for this model). In the prompt the
-//! runtime keeps, an image position holds a key from the image's content
-//! hash and its offset in place of the placeholder, never a token (it is
-//! negative), so a resident is resumed only as far as its images match.
+//! (llama.cpp's `MTMD_POS_TYPE_NORMAL` for this model). A kept
+//! sequence is resumed only as far as its images are the request's
+//! (`cache::residents`).
 //!
 //! **Decode.** A step advances its sequences together, one row each of one
 //! pass ([`MusePass::decode`]), so the weights are read once a step; past
@@ -84,10 +83,12 @@ use super::{
     MAX_BATCHED_DECODES, MAX_VERIFY_ROWS, MuseCheckpoint, MuseError, MuseModel, MusePass,
     MuseState, Tap,
 };
-use crate::image::{SequenceImage, validate_placements};
+use crate::cache::residents::{Consumed, Residents, Retention, log_resume};
+use crate::image::{ImagePlacement, SequenceImage, validate_placements};
 use crate::runtime::{RuntimeConfig, RuntimeError, RuntimeStep};
-use crate::sampling::{Sampler, SamplingParams};
-use crate::serving::ModelRuntime;
+use crate::sampling::SamplingParams;
+use crate::sampling::picker::{Generated, Output, Stopped, TokenPicker, end_tokens};
+use crate::serving::{ModelRuntime, check_prompt};
 use crate::state::{SnapshotArena, SnapshotArenaSize, SnapshotSlots};
 
 impl From<MuseError> for RuntimeError {
@@ -102,12 +103,8 @@ struct Sequence {
     tokens: Vec<i32>,
     prompt_len: usize,
     prefilled: usize,
-    /// The token the next decode step consumes: the last one emitted.
-    next_token: Option<i32>,
-    emitted: u32,
-    max_output: u32,
-    sampler: Option<Sampler>,
-    constraint: Option<Box<ToolConstraint>>,
+    output: Output,
+    picker: TokenPicker,
     /// Where this sequence can be resumed, ascending.
     checkpoints: Vec<MuseCheckpoint>,
     /// The drafter's context, with a drafter.
@@ -117,15 +114,10 @@ struct Sequence {
     drafted: u32,
     accepted: u32,
     windows: u32,
-    /// Images still to prefill, encoded.
-    images: Option<EncodedImages>,
-}
-
-/// What `tokens` holds at an image position: the image's lane at that
-/// offset with the sign bit set, so it is never a token and two images
-/// differ in it (see [`crate::image::ImagePlacement::lane`]).
-fn image_key(lane: u32) -> i32 {
-    (lane | 0x8000_0000) as i32
+    /// Where the prompt's images are.
+    images: Vec<ImagePlacement>,
+    /// Those still to prefill, encoded.
+    image_rows: Option<EncodedImages>,
 }
 
 /// A prefill piece whose first row is prompt position `from`, with the rows
@@ -151,95 +143,6 @@ fn prefill_piece(
     }
 }
 
-impl Sequence {
-    /// Whether this sequence takes the likeliest token of the unmasked row,
-    /// which the device chooses without the row crossing to the host.
-    fn greedy(&self) -> bool {
-        self.sampler.is_none() && self.constraint.is_none()
-    }
-
-    /// Pick a token from a row of logits, the grammar applied first.
-    fn choose(&mut self, logits: &mut [f32], scratch: &mut Vec<(f32, u32)>) -> i32 {
-        if let Some(constraint) = self.constraint.as_mut() {
-            constraint.mask(logits);
-        }
-        let token = match self.sampler.as_mut() {
-            Some(sampler) => sampler.sample(logits, scratch),
-            None => crate::runtime::argmax(logits),
-        };
-        if let Some(constraint) = self.constraint.as_mut() {
-            constraint.observe(token);
-        }
-        token
-    }
-}
-
-/// A sequence that has ended, its caches still on the device for a request
-/// that begins as it did.
-struct Resident {
-    state: MuseState,
-    /// The tokens the state consumed, one a position.
-    tokens: Vec<i32>,
-    /// Ascending.
-    checkpoints: Vec<MuseCheckpoint>,
-    /// When it ended, on the runtime's clock: the oldest gives way first.
-    retired: u64,
-}
-
-/// Which of a sequence's checkpoints, at `positions` ascending, gives way to
-/// a new one at `incoming` when there is no buffer free: the one whose
-/// neighbours are closest together, the earliest of equals. As
-/// `qwen4::serve`'s.
-fn thinned(positions: impl Iterator<Item = usize>, incoming: usize) -> Option<usize> {
-    let mut best: Option<(usize, usize)> = None;
-    let mut before = 0;
-    let mut positions = positions.enumerate().peekable();
-    while let Some((index, at)) = positions.next() {
-        let after = positions.peek().map_or(incoming, |&(_, next)| next);
-        let gap = after - before;
-        if best.is_none_or(|(least, _)| gap < least) {
-            best = Some((gap, index));
-        }
-        before = at;
-    }
-    best.map(|(_, index)| index)
-}
-
-/// How a request resumes a resident: at one of its checkpoints, or in
-/// place at a position its rings still cover.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Resume {
-    Checkpoint(usize),
-    InPlace(usize),
-}
-
-/// Where a request for `prompt` resumes a resident that consumed `held`:
-/// inside what the two share and before the prompt's last token — whose
-/// logits are the first output's, so it is always run — at the furthest of
-/// the last checkpoint there (at `positions` ascending) and, when the
-/// resident read no more than `slack` positions past it, the shared length
-/// itself.
-fn resume_point(
-    held: &[i32],
-    prompt: &[i32],
-    positions: impl Iterator<Item = usize>,
-    slack: usize,
-) -> Option<(Resume, usize)> {
-    let shared = held.iter().zip(prompt).take_while(|(a, b)| a == b).count();
-    let limit = shared.min(prompt.len().saturating_sub(1));
-    let checkpoint = positions
-        .enumerate()
-        .take_while(|&(_, at)| at <= limit)
-        .last()
-        .map(|(index, at)| (Resume::Checkpoint(index), at));
-    let in_place =
-        (limit > 0 && held.len() - limit <= slack).then_some((Resume::InPlace(limit), limit));
-    match (checkpoint, in_place) {
-        (Some(c), Some(i)) => Some(if i.1 > c.1 { i } else { c }),
-        (c, i) => c.or(i),
-    }
-}
-
 /// One card's `muse-glimmer` model, its pass, and live sequences.
 pub(crate) struct MuseRuntime {
     stream: Arc<CudaStream>,
@@ -253,19 +156,8 @@ pub(crate) struct MuseRuntime {
     vocab: u32,
     /// Holds nothing: this runtime publishes no snapshots.
     arena: SnapshotArena,
-    residents: Vec<Resident>,
-    /// Checkpoint buffers no sequence holds.
-    spare: Vec<MuseCheckpoint>,
-    /// Positions between checkpoints, or zero: none are taken.
-    retain: usize,
-    /// Most checkpoints one sequence takes before it thins its own.
-    per_sequence: usize,
-    /// Positions a kept sequence's caches are made for: a slot's share of
-    /// the context, so that any request the slot admits can take it over.
-    ceiling: usize,
-    /// Sequences this runtime serves at once.
-    width: usize,
-    clock: u64,
+    /// Ended sequences a request may resume, and their checkpoints.
+    residents: Residents<MuseState, MuseCheckpoint>,
     /// A DFlash2 drafter, the most tokens it drafts a step, the fewest
     /// worth a verify pass and the least probability a draft continues at;
     /// and where a block's drafts are left.
@@ -387,9 +279,18 @@ impl MuseRuntime {
             None => None,
         };
         let checkpoints = runtime.snapshot_slots.states;
-        let spare: Vec<MuseCheckpoint> = (0..checkpoints)
+        let buffers = (0..checkpoints)
             .map(|_| MuseCheckpoint::new(&model))
             .collect();
+        let residents = Residents::new(
+            Retention {
+                interval: runtime.retention_interval,
+                width: runtime.max_batch,
+                ceiling: runtime.sequence_ceiling,
+                in_place: Some(model.ring_slack()),
+            },
+            buffers,
+        );
         tracing::info!(
             "device {device_ordinal} muse-glimmer: weights {:.0} MiB, a pass of {width} rows \
              {:.0} MiB",
@@ -404,16 +305,7 @@ impl MuseRuntime {
                 runtime.retention_interval.max(1),
             );
         }
-        let mut eos: SmallVec<[i32; 2]> = SmallVec::new();
-        if runtime.stop_on_eos {
-            for key in ["tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id"] {
-                if let Some(token) = file.get_u32(key)
-                    && !eos.contains(&(token as i32))
-                {
-                    eos.push(token as i32);
-                }
-            }
-        }
+        let eos = end_tokens(&file, runtime.stop_on_eos);
         let arena = SnapshotArena::new(
             &ctx,
             &config,
@@ -432,17 +324,7 @@ impl MuseRuntime {
             eos,
             vocab,
             arena,
-            residents: Vec::with_capacity(runtime.max_batch),
-            spare,
-            retain: if checkpoints > 0 {
-                runtime.retention_interval.max(1)
-            } else {
-                0
-            },
-            per_sequence: (checkpoints / runtime.max_batch).max(1),
-            ceiling: runtime.sequence_ceiling,
-            width: runtime.max_batch,
-            clock: 0,
+            residents,
             dflash,
             dflash_drafts,
             draft_n_min: runtime.draft_n_min,
@@ -456,97 +338,31 @@ impl MuseRuntime {
         })
     }
 
-    /// Give up the resident that ended longest ago. False when there is
-    /// none.
-    fn evict_oldest(&mut self) -> bool {
-        let oldest = self
-            .residents
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, resident)| resident.retired)
-            .map(|(index, _)| index);
-        match oldest {
-            Some(index) => {
-                let mut resident = self.residents.swap_remove(index);
-                self.spare.append(&mut resident.checkpoints);
-                true
-            }
-            None => false,
-        }
-    }
-
     /// Keep an ended sequence for a request that begins as it did.
-    fn retire(&mut self, mut seq: Sequence) {
-        if self.retain == 0 && self.ceiling == 0 {
-            return;
-        }
-        seq.tokens.truncate(seq.state.position());
-        while self.sequences.len() + self.residents.len() >= self.width && self.evict_oldest() {}
-        if self.sequences.len() + self.residents.len() >= self.width {
-            self.spare.append(&mut seq.checkpoints);
-            return;
-        }
-        self.clock += 1;
-        self.residents.push(Resident {
-            state: seq.state,
-            tokens: seq.tokens,
-            checkpoints: seq.checkpoints,
-            retired: self.clock,
-        });
+    fn retire(&mut self, seq: Sequence) {
+        let position = seq.state.position();
+        self.residents.keep(
+            self.sequences.len(),
+            seq.state,
+            position,
+            seq.tokens,
+            seq.images,
+            seq.checkpoints,
+            None,
+        );
     }
 
+    /// Save `seq`'s carried state when it stands on a retention boundary.
     fn checkpoint(
         stream: &Arc<CudaStream>,
         model: &MuseModel,
-        spare: &mut Vec<MuseCheckpoint>,
-        retain: usize,
-        per_sequence: usize,
+        residents: &mut Residents<MuseState, MuseCheckpoint>,
         seq: &mut Sequence,
     ) -> Result<(), RuntimeError> {
-        let at = seq.state.position();
-        if retain == 0 || at == 0 || !at.is_multiple_of(retain) {
-            return Ok(());
-        }
-        let mut buffer = if seq.checkpoints.len() < per_sequence
-            && let Some(buffer) = spare.pop()
-        {
-            buffer
-        } else if let Some(index) =
-            thinned(seq.checkpoints.iter().map(MuseCheckpoint::position), at)
-        {
-            seq.checkpoints.remove(index)
-        } else {
-            return Ok(());
-        };
-        match seq.state.save(stream, model, &mut buffer) {
-            Ok(()) => {
-                seq.checkpoints.push(buffer);
-                Ok(())
-            }
-            Err(error) => {
-                spare.push(buffer);
-                Err(error.into())
-            }
-        }
-    }
-
-    fn emit(
-        eos: &[i32],
-        id: RequestId,
-        token: i32,
-        seq: &mut Sequence,
-        generated: &mut SmallVec<[(RequestId, i32); 16]>,
-        stopped: &mut SmallVec<[RequestId; 3]>,
-    ) {
-        if eos.contains(&token) {
-            seq.emitted = seq.max_output;
-            seq.next_token = None;
-            stopped.push(id);
-        } else {
-            generated.push((id, token));
-            seq.emitted += 1;
-            seq.next_token = Some(token);
-        }
+        let state = &seq.state;
+        residents.checkpoint(state.position(), &mut seq.checkpoints, |into| {
+            Ok(state.save(stream, model, into)?)
+        })
     }
 
     /// One decode step for a group of at most [`MAX_BATCHED_DECODES`]
@@ -554,8 +370,8 @@ impl MuseRuntime {
     fn step_group(
         &mut self,
         group: &[(RequestId, i32)],
-        generated: &mut SmallVec<[(RequestId, i32); 16]>,
-        stopped: &mut SmallVec<[RequestId; 3]>,
+        generated: &mut Generated,
+        stopped: &mut Stopped,
     ) -> Result<(), RuntimeError> {
         // The sequences leave the table for the step, so that each can be
         // borrowed beside the others, and return to it after.
@@ -623,7 +439,7 @@ impl MuseRuntime {
             }
         }
         let mut greedy: SmallVec<[i32; 8]> = SmallVec::new();
-        if outcome.is_ok() && taken.iter().any(|(_, seq)| seq.greedy()) {
+        if outcome.is_ok() && taken.iter().any(|(_, seq)| seq.picker.greedy()) {
             match self.pass.greedy(&self.stream, &self.model, taken.len()) {
                 Ok(ids) => greedy.extend_from_slice(ids),
                 Err(e) => outcome = Err(e.into()),
@@ -632,7 +448,7 @@ impl MuseRuntime {
         if outcome.is_ok() {
             let vocab = self.host_logits.len();
             for (row, ((id, seq), &(_, token))) in taken.iter_mut().zip(group).enumerate() {
-                let chosen = if seq.greedy() {
+                let chosen = if seq.picker.greedy() {
                     greedy[row]
                 } else {
                     if let Err(e) = Cuda::copy_to_host(
@@ -644,21 +460,16 @@ impl MuseRuntime {
                         outcome = Err(e.into());
                         break;
                     }
-                    seq.choose(&mut self.host_logits, &mut self.scratch)
+                    seq.picker.pick(&mut self.host_logits, &mut self.scratch)
                 };
                 seq.tokens.push(token);
-                if let Err(e) = Self::checkpoint(
-                    &self.stream,
-                    &self.model,
-                    &mut self.spare,
-                    self.retain,
-                    self.per_sequence,
-                    seq,
-                ) {
+                if let Err(e) =
+                    Self::checkpoint(&self.stream, &self.model, &mut self.residents, seq)
+                {
                     outcome = Err(e);
                     break;
                 }
-                Self::emit(&self.eos, *id, chosen, seq, generated, stopped);
+                seq.output.emit(&self.eos, *id, chosen, generated, stopped);
             }
         }
         for (id, seq) in taken {
@@ -679,11 +490,9 @@ impl MuseRuntime {
         }
         let mut room = self
             .dflash_drafts
-            .min(seq.max_output.saturating_sub(seq.emitted).saturating_sub(1) as usize)
+            .min(seq.output.left().saturating_sub(1))
             .min(seq.state.max_seq().saturating_sub(at + 1));
-        if self.retain > 0 {
-            room = room.min(self.retain - at % self.retain - 1);
-        }
+        room = self.residents.before_boundary(at, room + 1) - 1;
         if room < self.draft_n_min { 0 } else { room }
     }
 
@@ -696,8 +505,8 @@ impl MuseRuntime {
         &mut self,
         id: RequestId,
         token: i32,
-        generated: &mut SmallVec<[(RequestId, i32); 16]>,
-        stopped: &mut SmallVec<[RequestId; 3]>,
+        generated: &mut Generated,
+        stopped: &mut Stopped,
     ) -> Result<(), RuntimeError> {
         let mut seq = self.sequences.remove(&id).expect("looked up by the caller");
         let outcome = self.verify_drafts(id, token, &mut seq, generated, stopped);
@@ -710,8 +519,8 @@ impl MuseRuntime {
         id: RequestId,
         token: i32,
         seq: &mut Sequence,
-        generated: &mut SmallVec<[(RequestId, i32); 16]>,
-        stopped: &mut SmallVec<[RequestId; 3]>,
+        generated: &mut Generated,
+        stopped: &mut Stopped,
     ) -> Result<(), RuntimeError> {
         let drafts = self.draft_room(seq);
         let at = seq.state.position();
@@ -763,13 +572,13 @@ impl MuseRuntime {
         // in one launch; a sampled or constrained one has each row copied
         // to the host.
         let mut greedy: SmallVec<[i32; MAX_BATCHED_DECODES]> = SmallVec::new();
-        if seq.greedy() {
+        if seq.picker.greedy() {
             greedy.extend_from_slice(self.pass.greedy(&self.stream, &self.model, rows)?);
         }
         let vocab = self.host_logits.len();
         let mut kept = 0usize;
         for row in 0..rows {
-            let chosen = if seq.greedy() {
+            let chosen = if seq.picker.greedy() {
                 greedy[row]
             } else {
                 Cuda::copy_to_host(
@@ -778,11 +587,11 @@ impl MuseRuntime {
                     row * vocab,
                     &mut self.host_logits,
                 )?;
-                seq.choose(&mut self.host_logits, &mut self.scratch)
+                seq.picker.pick(&mut self.host_logits, &mut self.scratch)
             };
             kept = row + 1;
-            Self::emit(&self.eos, id, chosen, seq, generated, stopped);
-            if seq.emitted >= seq.max_output || window.get(row + 1) != Some(&chosen) {
+            seq.output.emit(&self.eos, id, chosen, generated, stopped);
+            if seq.output.finished() || window.get(row + 1) != Some(&chosen) {
                 break;
             }
         }
@@ -803,14 +612,7 @@ impl MuseRuntime {
             context.restart(at);
         }
         dflash.inject(&self.stream, &self.model, context, kept, at)?;
-        Self::checkpoint(
-            &self.stream,
-            &self.model,
-            &mut self.spare,
-            self.retain,
-            self.per_sequence,
-            seq,
-        )
+        Self::checkpoint(&self.stream, &self.model, &mut self.residents, seq)
     }
 
     /// One step of sequences that all draft (`--spec-dflash-batched`):
@@ -820,8 +622,8 @@ impl MuseRuntime {
     fn step_batched(
         &mut self,
         group: &[(RequestId, i32)],
-        generated: &mut SmallVec<[(RequestId, i32); 16]>,
-        stopped: &mut SmallVec<[RequestId; 3]>,
+        generated: &mut Generated,
+        stopped: &mut Stopped,
     ) -> Result<(), RuntimeError> {
         let mut taken: SmallVec<[(RequestId, Sequence); 8]> = group
             .iter()
@@ -843,8 +645,8 @@ impl MuseRuntime {
         &mut self,
         group: &[(RequestId, i32)],
         taken: &mut [(RequestId, Sequence)],
-        generated: &mut SmallVec<[(RequestId, i32); 16]>,
-        stopped: &mut SmallVec<[RequestId; 3]>,
+        generated: &mut Generated,
+        stopped: &mut Stopped,
     ) -> Result<(), RuntimeError> {
         let m = group.len();
         // Each sequence's drafts, within an even share of the rows of the
@@ -916,7 +718,7 @@ impl MuseRuntime {
             )?;
         }
         let mut greedy: SmallVec<[i32; MAX_VERIFY_ROWS]> = SmallVec::new();
-        if taken.iter().any(|(_, seq)| seq.greedy()) {
+        if taken.iter().any(|(_, seq)| seq.picker.greedy()) {
             greedy.extend_from_slice(self.pass.greedy(&self.stream, &self.model, rows)?);
         }
         let vocab = self.host_logits.len();
@@ -925,7 +727,7 @@ impl MuseRuntime {
         for (i, (id, seq)) in taken.iter_mut().enumerate() {
             let window = &windows[first..first + counts[i]];
             for row in 0..counts[i] {
-                let chosen = if seq.greedy() {
+                let chosen = if seq.picker.greedy() {
                     greedy[first + row]
                 } else {
                     Cuda::copy_to_host(
@@ -934,11 +736,11 @@ impl MuseRuntime {
                         (first + row) * vocab,
                         &mut self.host_logits,
                     )?;
-                    seq.choose(&mut self.host_logits, &mut self.scratch)
+                    seq.picker.pick(&mut self.host_logits, &mut self.scratch)
                 };
                 kept[i] = row + 1;
-                Self::emit(&self.eos, *id, chosen, seq, generated, stopped);
-                if seq.emitted >= seq.max_output || window.get(row + 1) != Some(&chosen) {
+                seq.output.emit(&self.eos, *id, chosen, generated, stopped);
+                if seq.output.finished() || window.get(row + 1) != Some(&chosen) {
                     break;
                 }
             }
@@ -974,14 +776,7 @@ impl MuseRuntime {
             dflash.inject_many(&self.stream, &self.model, &mut runs)?;
         }
         for (_, seq) in taken.iter_mut() {
-            Self::checkpoint(
-                &self.stream,
-                &self.model,
-                &mut self.spare,
-                self.retain,
-                self.per_sequence,
-                seq,
-            )?;
+            Self::checkpoint(&self.stream, &self.model, &mut self.residents, seq)?;
         }
         Ok(())
     }
@@ -1010,107 +805,55 @@ impl ModelRuntime for MuseRuntime {
         if !images.is_empty() && self.vision.is_none() {
             return Err(RuntimeError::VisionNotEnabled);
         }
-        if prompt.len() != req.prompt_tokens as usize {
-            return Err(RuntimeError::PromptLength {
-                declared: req.prompt_tokens,
-                actual: prompt.len(),
-            });
-        }
-        if let Some(&token) = prompt
-            .iter()
-            .find(|&&token| token < 0 || token as u32 >= self.vocab)
-        {
-            return Err(RuntimeError::TokenOutOfRange {
-                token,
-                vocab: self.vocab,
-            });
-        }
-        let placements: SmallVec<[_; 2]> = images.iter().map(|i| i.placement).collect();
+        check_prompt(&req, &prompt, self.vocab)?;
+        let placements: Vec<ImagePlacement> = images.iter().map(|i| i.placement).collect();
         validate_placements(&placements, prompt.len()).map_err(RuntimeError::ImagePlacement)?;
-        // Image positions keyed by content, for the residents' matching and
-        // this sequence's own.
-        let mut prompt = prompt;
-        for placement in &placements {
-            for offset in 0..placement.tokens() {
-                prompt[placement.start + offset] = image_key(placement.lane(offset));
-            }
-        }
         // The whole sequence's cache, reserved for its whole life.
         let full = req.full_seq_len() as usize;
-        let slack = self.model.ring_slack();
-        let resume = self
-            .residents
-            .iter()
-            .enumerate()
-            .filter(|(_, resident)| resident.state.max_seq() >= full)
-            .filter_map(|(index, resident)| {
-                let positions = resident.checkpoints.iter().map(MuseCheckpoint::position);
-                let (how, at) = resume_point(&resident.tokens, &prompt, positions, slack)?;
-                Some((index, how, at))
-            })
-            .max_by_key(|&(_, _, at)| at);
+        let resume = self.residents.find(
+            Consumed {
+                tokens: &prompt,
+                images: &placements,
+            },
+            full,
+            MuseState::max_seq,
+        );
         // The images the prefill has still to read, encoded before any
         // cache is taken or made: an encoder on demand needs the room, and
         // a refusal here has nothing to undo. Their buffer is the one
         // device allocation they make.
-        let resumed = resume.map_or(0, |(_, _, at)| at);
+        let resumed = resume.map_or(0, |found| found.position);
         let encoded = match self.vision.as_mut() {
             Some(vision) => vision.encode(&self.stream, &images, resumed)?,
             None => None,
         };
         let (state, checkpoints) = match resume {
-            Some((index, how, at)) => {
-                let mut resident = self.residents.swap_remove(index);
-                let resumed = match how {
-                    Resume::Checkpoint(c) => {
-                        self.spare.extend(resident.checkpoints.drain(c + 1..));
-                        resident
-                            .state
-                            .rewind(&self.stream, &self.model, &resident.checkpoints[c])
+            Some(found) => {
+                let at = found.position;
+                let (stream, model) = (&self.stream, &self.model);
+                let resident = self.residents.take(found, |state, checkpoint| {
+                    match checkpoint {
+                        Some(checkpoint) => state.rewind(stream, model, checkpoint)?,
+                        None if state.rewind_in_place(model, at) => {}
+                        None => return Err(MuseError("a resume past the rings' slack".into())),
                     }
-                    Resume::InPlace(position) => {
-                        let keep = resident
-                            .checkpoints
-                            .iter()
-                            .take_while(|c| c.position() <= position)
-                            .count();
-                        self.spare.extend(resident.checkpoints.drain(keep..));
-                        if resident.state.rewind_in_place(&self.model, position) {
-                            Ok(())
-                        } else {
-                            Err(MuseError("a resume past the rings' slack".into()))
-                        }
-                    }
-                };
-                if let Err(error) = resumed {
-                    self.spare.append(&mut resident.checkpoints);
-                    return Err(error.into());
-                }
-                tracing::info!(
-                    "muse-glimmer: request {} resumes at {at} of its {} prompt tokens",
-                    req.id.0,
-                    prompt.len(),
-                );
+                    Ok(())
+                })?;
+                log_resume("muse-glimmer", req.id, at, prompt.len());
                 (resident.state, resident.checkpoints)
             }
             None => {
                 // A new sequence's caches take the place of the oldest kept.
-                while self.sequences.len() + self.residents.len() >= self.width
-                    && self.evict_oldest()
-                {}
+                self.residents.make_room(self.sequences.len());
                 // A kept sequence is made for a slot's whole share, so that
                 // a later, longer request can take it over.
-                let max_seq = if self.retain > 0 {
-                    full.max(self.ceiling)
-                } else {
-                    full
-                };
+                let max_seq = self.residents.capacity(full);
                 // The one device allocation a request can cause, here at
                 // admission: its caches, and split workspace for a sequence
                 // deeper than any before it.
                 self.pass.reserve(&self.stream, &self.model, max_seq)?;
                 let state = MuseState::new(&self.stream, &self.model, max_seq)?;
-                (state, Vec::with_capacity(self.per_sequence))
+                (state, self.residents.no_checkpoints())
             }
         };
         let prefilled = state.position();
@@ -1128,17 +871,15 @@ impl ModelRuntime for MuseRuntime {
                 tokens,
                 prompt_len,
                 prefilled,
-                next_token: None,
-                emitted: 0,
-                max_output: req.max_output_tokens,
-                sampler: (!sampling.is_greedy()).then(|| Sampler::new(sampling)),
-                constraint,
+                output: Output::new(req.max_output_tokens),
+                picker: TokenPicker::new(sampling, constraint),
                 checkpoints,
                 dflash,
                 drafted: 0,
                 accepted: 0,
                 windows: 0,
-                images: encoded,
+                images: placements,
+                image_rows: encoded,
             },
         );
         Ok(prefilled as u32)
@@ -1169,7 +910,7 @@ impl ModelRuntime for MuseRuntime {
                 .ok_or(RuntimeError::UnknownRequest(item.id))?;
             // Without a token to feed the request is finished, and this
             // step's sweep will collect it.
-            if let Some(token) = seq.next_token.filter(|_| seq.emitted < seq.max_output) {
+            if let Some(token) = seq.output.next_token() {
                 live.push((item.id, token));
             }
         }
@@ -1196,22 +937,14 @@ impl ModelRuntime for MuseRuntime {
             while left > 0 {
                 // A piece ends at a retention boundary and never crosses one:
                 // the state there is what a checkpoint holds.
-                let fit = match self.retain {
-                    0 => left,
-                    retain => left.min(retain - seq.prefilled % retain),
-                };
+                let fit = self.residents.before_boundary(seq.prefilled, left);
                 let rows = fit.min(self.pass.width());
                 let end = seq.prefilled + rows;
                 // The prompt's last row yields the first output token.
-                let first = end == seq.prompt_len && seq.max_output > 0;
+                let first = end == seq.prompt_len && seq.output.wanted();
                 self.pass_tokens.clear();
-                // An image position's key is no token: any will do there, as
-                // its row replaces the embedding.
-                self.pass_tokens.extend(
-                    seq.tokens[seq.prefilled..end]
-                        .iter()
-                        .map(|&t| if t < 0 { 0 } else { t as u32 }),
-                );
+                self.pass_tokens
+                    .extend(seq.tokens[seq.prefilled..end].iter().map(|&t| t as u32));
                 // A drafter reads the prompt's last window: this piece's
                 // rows from there are tapped, and become its context.
                 let window = self.dflash.as_ref().map_or(0, MuseDflash2::window);
@@ -1233,7 +966,7 @@ impl ModelRuntime for MuseRuntime {
                                 model,
                                 &mut seq.state,
                                 &self.pass_tokens,
-                                seq.images.as_ref(),
+                                seq.image_rows.as_ref(),
                                 seq.prefilled,
                                 first,
                                 Some(&mut tap),
@@ -1252,7 +985,7 @@ impl ModelRuntime for MuseRuntime {
                         model,
                         &mut seq.state,
                         &self.pass_tokens,
-                        seq.images.as_ref(),
+                        seq.image_rows.as_ref(),
                         seq.prefilled,
                         first,
                         None,
@@ -1261,20 +994,13 @@ impl ModelRuntime for MuseRuntime {
                 seq.prefilled = end;
                 // The rows of images now wholly behind the prefill are not
                 // read again.
-                if seq.images.as_mut().is_some_and(|i| !i.keep_from(end)) {
-                    seq.images = None;
+                if seq.image_rows.as_mut().is_some_and(|i| !i.keep_from(end)) {
+                    seq.image_rows = None;
                 }
                 left -= rows;
-                Self::checkpoint(
-                    &self.stream,
-                    &self.model,
-                    &mut self.spare,
-                    self.retain,
-                    self.per_sequence,
-                    seq,
-                )?;
+                Self::checkpoint(&self.stream, &self.model, &mut self.residents, seq)?;
                 if first {
-                    let token = if seq.greedy() {
+                    let token = if seq.picker.greedy() {
                         self.pass.greedy(&self.stream, &self.model, 1)?[0]
                     } else {
                         Cuda::copy_to_host(
@@ -1283,9 +1009,10 @@ impl ModelRuntime for MuseRuntime {
                             0,
                             &mut self.host_logits,
                         )?;
-                        seq.choose(&mut self.host_logits, &mut self.scratch)
+                        seq.picker.pick(&mut self.host_logits, &mut self.scratch)
                     };
-                    Self::emit(&self.eos, item.id, token, seq, &mut generated, &mut stopped);
+                    seq.output
+                        .emit(&self.eos, item.id, token, &mut generated, &mut stopped);
                 }
             }
         }
@@ -1294,7 +1021,7 @@ impl ModelRuntime for MuseRuntime {
             .sequences
             .iter()
             .filter_map(|(&id, seq)| {
-                (seq.prefilled == seq.prompt_len && seq.emitted >= seq.max_output).then_some(id)
+                (seq.prefilled == seq.prompt_len && seq.output.finished()).then_some(id)
             })
             .collect();
         for id in &completed {
@@ -1319,49 +1046,5 @@ impl ModelRuntime for MuseRuntime {
             retained: SmallVec::new(),
             decisions: SmallVec::new(),
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{Resume, resume_point, thinned};
-
-    #[test]
-    fn thinning_keeps_the_newest() {
-        let mut positions: Vec<usize> = Vec::new();
-        for at in 1..=40 {
-            if positions.len() == 4 {
-                let index = thinned(positions.iter().copied(), at).expect("has some");
-                positions.remove(index);
-            }
-            positions.push(at);
-        }
-        assert_eq!(positions.len(), 4);
-        assert_eq!(positions.last(), Some(&40));
-        assert!(positions.is_sorted());
-    }
-
-    #[test]
-    fn a_request_resumes_at_the_furthest_restorable_shared_position() {
-        let held: Vec<i32> = (0..100).collect();
-        let at = |prompt: &[i32], slack: usize| {
-            resume_point(&held, prompt, [20, 40, 60, 80].into_iter(), slack)
-        };
-        // A longer prompt that repeats the held tokens whole: in place, at
-        // the end, while the rings cover it.
-        let longer: Vec<i32> = (0..150).collect();
-        assert_eq!(at(&longer, 30), Some((Resume::InPlace(100), 100)));
-        // Parted at 50: in place only if the rings reach back that far.
-        let mut parted = longer.clone();
-        parted[50] = -1;
-        assert_eq!(at(&parted, 30), Some((Resume::Checkpoint(1), 40)));
-        assert_eq!(at(&parted, 60), Some((Resume::InPlace(50), 50)));
-        // Differs before everything kept, out of the rings' reach.
-        parted[19] = -1;
-        assert_eq!(at(&parted, 30), None);
-        // The prompt's last token is always run.
-        assert_eq!(at(&held[..60], 0), Some((Resume::Checkpoint(1), 40)));
-        assert_eq!(at(&held[..61], 0), Some((Resume::Checkpoint(2), 60)));
-        assert_eq!(at(&[], 1000), None);
     }
 }

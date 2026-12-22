@@ -36,8 +36,9 @@ use super::{
 };
 use crate::image::{SequenceImage, validate_placements};
 use crate::runtime::{RuntimeConfig, RuntimeError, RuntimeStep};
-use crate::sampling::{Sampler, SamplingParams};
-use crate::serving::ModelRuntime;
+use crate::sampling::SamplingParams;
+use crate::sampling::picker::{TokenPicker, argmax, end_tokens};
+use crate::serving::{ModelRuntime, check_prompt};
 use crate::state::{SequenceSnapshot, SnapshotArena, SnapshotSlots, StateError};
 use crate::viewslice::subslice;
 use llmcuda_sched::spec::{SelfSpecFactory, SelfSpeculator};
@@ -291,8 +292,7 @@ struct Sequence {
     next_token: Option<i32>,
     emitted: u32,
     max_output: u32,
-    sampler: Option<Sampler>,
-    constraint: Option<Box<ToolConstraint>>,
+    picker: TokenPicker,
     /// The newest snapshot of this sequence's prefix, taken here or resumed
     /// from, and the parent of the next one.
     last_snapshot: Option<Arc<SequenceSnapshot>>,
@@ -355,12 +355,6 @@ impl Sequence {
             && position.is_multiple_of(interval)
     }
 
-    /// Whether what this sequence picks next is the model's argmax and
-    /// nothing else, so that another request may inherit it.
-    fn picks_the_argmax(&self) -> bool {
-        self.sampler.is_none() && self.constraint.is_none()
-    }
-
     /// Take a snapshot at the current position, recording `next` as what
     /// follows it when `record`. An exhausted arena ends this sequence's
     /// retention and is not an error. As `DeviceRuntime`'s `Retention`: the
@@ -403,21 +397,6 @@ impl Sequence {
         self.last_snapshot = Some(Arc::clone(&snapshot));
         self.last_snapshot_own = true;
         Ok(Some(snapshot))
-    }
-
-    /// Pick a token from a row of logits, the grammar applied first.
-    fn choose(&mut self, logits: &mut [f32], scratch: &mut Vec<(f32, u32)>) -> i32 {
-        if let Some(constraint) = self.constraint.as_mut() {
-            constraint.mask(logits);
-        }
-        let token = match self.sampler.as_mut() {
-            Some(sampler) => sampler.sample(logits, scratch),
-            None => crate::runtime::argmax(logits),
-        };
-        if let Some(constraint) = self.constraint.as_mut() {
-            constraint.observe(token);
-        }
-        token
     }
 }
 
@@ -642,16 +621,7 @@ impl InklingRuntime {
             None => None,
         };
 
-        let mut eos: SmallVec<[i32; 2]> = SmallVec::new();
-        if runtime.stop_on_eos {
-            for key in ["tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id"] {
-                if let Some(token) = file.get_u32(key)
-                    && !eos.contains(&(token as i32))
-                {
-                    eos.push(token as i32);
-                }
-            }
-        }
+        let eos = end_tokens(&file, runtime.stop_on_eos);
         let arena = SnapshotArena::new(
             &ctx,
             &config,
@@ -708,21 +678,7 @@ impl InklingRuntime {
         if self.sequences.contains_key(&req.id) {
             return Err(RuntimeError::DuplicateRequest(req.id));
         }
-        if prompt.len() != req.prompt_tokens as usize {
-            return Err(RuntimeError::PromptLength {
-                declared: req.prompt_tokens,
-                actual: prompt.len(),
-            });
-        }
-        if let Some(&token) = prompt
-            .iter()
-            .find(|&&token| token < 0 || token as u32 >= self.vocab)
-        {
-            return Err(RuntimeError::TokenOutOfRange {
-                token,
-                vocab: self.vocab,
-            });
-        }
+        check_prompt(&req, &prompt, self.vocab)?;
         let (spans, image_rows) = self.encode_images(&images, prompt.len())?;
         // The whole sequence's cache, reserved for its whole life, and room
         // past its end for the drafts of its last step.
@@ -777,8 +733,7 @@ impl InklingRuntime {
                 next_token: None,
                 emitted: 0,
                 max_output: req.max_output_tokens,
-                sampler: (!sampling.is_greedy()).then(|| Sampler::new(sampling)),
-                constraint,
+                picker: TokenPicker::new(sampling, constraint),
                 last_snapshot: None,
                 last_snapshot_position: 0,
                 last_snapshot_own: false,
@@ -900,7 +855,7 @@ impl InklingRuntime {
         // SAFETY: the row lies inside `logits`, which outlives the view.
         let view = unsafe { subslice(stream, logits, row * vocab, vocab) };
         Cuda::copy_to_host(stream, &*view, 0, host)?;
-        Ok(seq.choose(host, scratch))
+        Ok(seq.picker.pick(host, scratch))
     }
 
     /// Record a chosen token: an end-of-sequence token ends the request and
@@ -1117,7 +1072,7 @@ impl InklingRuntime {
             at += kept;
             let last = *chosen.last().expect("a window keeps a row");
             if seq.at_boundary(self.retention_interval) {
-                let record = seq.sampler.is_none();
+                let record = !seq.picker.samples();
                 if let Some(snapshot) = seq.retain(
                     &self.stream,
                     &self.model,
@@ -1221,7 +1176,7 @@ impl InklingRuntime {
             // The token just chosen is what follows the prefix the state
             // now holds.
             if seq.at_boundary(self.retention_interval) {
-                let record = seq.sampler.is_none();
+                let record = !seq.picker.samples();
                 if let Some(snapshot) = seq.retain(
                     &self.stream,
                     &self.model,
@@ -1360,9 +1315,7 @@ impl ModelRuntime for InklingRuntime {
                         snapshot: seq.prefilled,
                         prompt: seq.prompt.len(),
                     })?;
-                    if let Some(constraint) = seq.constraint.as_mut() {
-                        constraint.observe(token);
-                    }
+                    seq.picker.observe(token);
                     Self::emit(&self.eos, item.id, token, seq, &mut generated, &mut stopped);
                 }
             }
@@ -1438,7 +1391,7 @@ impl ModelRuntime for InklingRuntime {
                 }
                 pass.logits(&self.stream, rows - 1, 1)?;
                 let (token, record) = if first {
-                    let record = seq.picks_the_argmax();
+                    let record = seq.picker.greedy();
                     let token = Self::choose_from(
                         &self.stream,
                         pass.head_logits(),
@@ -1453,7 +1406,7 @@ impl ModelRuntime for InklingRuntime {
                     // SAFETY: the first row of the pass's logits.
                     let view = unsafe { subslice(&self.stream, pass.head_logits(), 0, vocab) };
                     Cuda::copy_to_host(&self.stream, &*view, 0, &mut self.host_logits)?;
-                    (crate::runtime::argmax(&self.host_logits), true)
+                    (argmax(&self.host_logits), true)
                 };
                 if boundary
                     && let Some(snapshot) = seq.retain(

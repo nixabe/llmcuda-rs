@@ -146,3 +146,9 @@ impl Qwen4State {
         Ok(())
     }
 }
+
+impl crate::cache::residents::AtPosition for Qwen4Checkpoint {
+    fn position(&self) -> usize {
+        self.position
+    }
+}

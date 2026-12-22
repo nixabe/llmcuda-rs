@@ -53,3 +53,9 @@ fn err(e: impl core::fmt::Display) -> MuseError {
 }
 
 type Res<T> = Result<T, MuseError>;
+
+impl crate::cache::residents::AtPosition for MuseCheckpoint {
+    fn position(&self) -> usize {
+        MuseCheckpoint::position(self)
+    }
+}

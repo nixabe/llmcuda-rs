@@ -59,6 +59,8 @@ extern crate llmcuda_cuda as cudarc;
 pub mod backends;
 #[cfg(feature = "qwen")]
 pub mod block;
+#[cfg(feature = "device")]
+pub(crate) mod cache;
 pub mod decision;
 #[cfg(feature = "qwen")]
 pub mod dflash;

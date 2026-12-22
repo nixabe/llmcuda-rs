@@ -9,8 +9,9 @@
 //!
 //! **Products.** Every matrix stays in the file's own block layout and is
 //! one `gq` product in its own format, the quants that fit a 16 GiB card
-//! mixing IQ2_S, IQ3_XXS, IQ3_S and the K formats within a layer, so
-//! nothing is stacked at load. A pass of [`MMA_MIN_COLUMNS`] rows or more
+//! mixing IQ2_S, IQ3_XXS, IQ3_S and the K formats within a layer, so only
+//! the attention's input projections are stacked at load, those of one
+//! format that are neighbours. A pass of [`MMA_MIN_COLUMNS`] rows or more
 //! contracts on the wave matrix multiply over its activations rounded to
 //! binary16 (`GqKernels::matmul_mma`); a narrower one — a decode step — on
 //! llama.cpp's integer vector dots over q8_1 activations
@@ -155,14 +156,26 @@ struct Layer {
     post_attn_norm: CudaSlice<f32>,
     ffn_norm: CudaSlice<f32>,
     post_ffw_norm: CudaSlice<f32>,
-    q: Mat,
-    gate: Mat,
-    k: Mat,
-    v: Mat,
+    /// The projections of the attention's input, `q`, `k`, `v` and the
+    /// gate in that order, neighbours of one format stacked into one
+    /// matrix: one product, where `k` and `v` alone are too few rows to
+    /// fill the card. With each, where its rows sit in a row of `qkvg`.
+    inputs: SmallVec<[(Mat, usize); 4]>,
     o: Mat,
     ffn_gate: Mat,
     ffn_up: Mat,
     ffn_down: Mat,
+}
+
+impl Layer {
+    fn matrices(&self) -> impl Iterator<Item = &Mat> {
+        self.inputs.iter().map(|(m, _)| m).chain([
+            &self.o,
+            &self.ffn_gate,
+            &self.ffn_up,
+            &self.ffn_down,
+        ])
+    }
 }
 
 /// The model's weights on one device, and the kernels that run it.
@@ -217,6 +230,69 @@ fn matrix(
     rows: usize,
     cols: usize,
 ) -> Res<Mat> {
+    let (ty, bytes) = matrix_bytes(file, name, rows, cols)?;
+    file.prefetch([bytes]);
+    let uploaded = Cuda::upload(stream, bytes).map_err(err)?;
+    file.release_range(bytes);
+    Ok(Mat {
+        bytes: uploaded,
+        ty,
+        rows,
+        cols,
+    })
+}
+
+/// Matrices of `cols` columns, each a name and its rows, as few as their
+/// formats allow: neighbours of one format are one matrix. With each, the
+/// rows before it.
+fn stacked(
+    stream: &Arc<CudaStream>,
+    file: &GgufFile,
+    parts: &[(String, usize)],
+    cols: usize,
+) -> Res<SmallVec<[(Mat, usize); 4]>> {
+    let parts = parts
+        .iter()
+        .map(|(name, rows)| {
+            matrix_bytes(file, name, *rows, cols).map(|(ty, bytes)| (ty, bytes, *rows))
+        })
+        .collect::<Res<Vec<_>>>()?;
+    let mut out = SmallVec::new();
+    let mut before = 0;
+    for run in parts.chunk_by(|a, b| a.0 == b.0) {
+        let len = run.iter().map(|p| p.1.len()).sum();
+        let mut bytes = Cuda::alloc_zeros::<u8>(stream, len).map_err(err)?;
+        let (mut at, mut rows) = (0, 0);
+        for &(_, part, part_rows) in run {
+            file.prefetch([part]);
+            Cuda::copy_from_host(stream, part, &mut bytes, at).map_err(err)?;
+            file.release_range(part);
+            at += part.len();
+            rows += part_rows;
+        }
+        let ty = run[0].0;
+        out.push((
+            Mat {
+                bytes,
+                ty,
+                rows,
+                cols,
+            },
+            before,
+        ));
+        before += rows;
+    }
+    Ok(out)
+}
+
+/// The format and bytes of a matrix of `rows` rows of `cols` values, in a
+/// format the products read.
+fn matrix_bytes<'f>(
+    file: &'f GgufFile,
+    name: &str,
+    rows: usize,
+    cols: usize,
+) -> Res<(GgmlType, &'f [u8])> {
     let info = file
         .tensor(name)
         .ok_or_else(|| err(format!("tensor {name} missing")))?;
@@ -237,15 +313,7 @@ fn matrix(
     let bytes = file
         .tensor_bytes(name)
         .ok_or_else(|| err(format!("tensor {name} has no data")))?;
-    file.prefetch([bytes]);
-    let uploaded = Cuda::upload(stream, bytes).map_err(err)?;
-    file.release_range(bytes);
-    Ok(Mat {
-        bytes: uploaded,
-        ty,
-        rows,
-        cols,
-    })
+    Ok((ty, bytes))
 }
 
 impl MuseModel {
@@ -308,10 +376,17 @@ impl MuseModel {
                 post_attn_norm: f("post_attention_norm", hidden)?,
                 ffn_norm: f("ffn_norm", hidden)?,
                 post_ffw_norm: f("post_ffw_norm", hidden)?,
-                q: m("attn_q", q_rows, hidden)?,
-                gate: m("attn_gate", q_rows, hidden)?,
-                k: m("attn_k", kv_rows, hidden)?,
-                v: m("attn_v", kv_rows, hidden)?,
+                inputs: stacked(
+                    stream,
+                    file,
+                    &[
+                        (n("attn_q"), q_rows),
+                        (n("attn_k"), kv_rows),
+                        (n("attn_v"), kv_rows),
+                        (n("attn_gate"), q_rows),
+                    ],
+                    hidden,
+                )?,
                 o: m("attn_output", hidden, q_rows)?,
                 ffn_gate: m("ffn_gate", ffn, hidden)?,
                 ffn_up: m("ffn_up", ffn, hidden)?,
@@ -328,18 +403,7 @@ impl MuseModel {
             }
         };
         for layer in &layers {
-            for m in [
-                &layer.q,
-                &layer.gate,
-                &layer.k,
-                &layer.v,
-                &layer.o,
-                &layer.ffn_gate,
-                &layer.ffn_up,
-                &layer.ffn_down,
-            ] {
-                note(m);
-            }
+            layer.matrices().for_each(&mut note);
         }
         note(&output);
         let gq = GqKernels::new(ctx, &formats, &[]).map_err(err)?;
@@ -347,21 +411,8 @@ impl MuseModel {
         let weight_bytes = output.len()
             + layers
                 .iter()
-                .map(|l| {
-                    [
-                        &l.q,
-                        &l.gate,
-                        &l.k,
-                        &l.v,
-                        &l.o,
-                        &l.ffn_gate,
-                        &l.ffn_up,
-                        &l.ffn_down,
-                    ]
-                    .iter()
-                    .map(|m| m.len())
-                    .sum::<usize>()
-                })
+                .flat_map(Layer::matrices)
+                .map(Mat::len)
                 .sum::<usize>();
         Ok(Self {
             config,
@@ -433,8 +484,8 @@ impl MuseModel {
         self.kv_heads * MUSE_HEAD
     }
 
-    /// Floats a row of the attention projections' outputs: queries, gate,
-    /// keys, values.
+    /// Floats a row of the attention projections' outputs: queries, keys,
+    /// values, gate ([`Layer::inputs`]' order).
     fn qkvg_rows(&self) -> usize {
         2 * self.q_heads * MUSE_HEAD + 2 * self.kv_row()
     }
@@ -442,11 +493,11 @@ impl MuseModel {
     /// Where the queries, keys and values sit in a row of `qkvg`.
     fn qkv_offsets(&self) -> (usize, usize, usize) {
         let q = self.q_heads * MUSE_HEAD;
-        (0, 2 * q, 2 * q + self.kv_row())
+        (0, q, q + self.kv_row())
     }
 
     fn gate_offset(&self) -> usize {
-        self.q_heads * MUSE_HEAD
+        self.q_heads * MUSE_HEAD + 2 * self.kv_row()
     }
 
     fn is_sliding(&self, layer: usize) -> bool {
@@ -1337,13 +1388,8 @@ impl MusePass {
             {
                 let input = Input::new(sp(&self.x), hd, copy);
                 let out = sp(&self.qkvg);
-                for (w, at) in [
-                    (&layer.q, q_off),
-                    (&layer.gate, gate_off),
-                    (&layer.k, k_off),
-                    (&layer.v, v_off),
-                ] {
-                    product(gq, stream, w, &input, n, out.skip::<f32>(at), stride)?;
+                for (w, at) in &layer.inputs {
+                    product(gq, stream, w, &input, n, out.skip::<f32>(*at), stride)?;
                 }
             }
             let attn = model.attn(li);

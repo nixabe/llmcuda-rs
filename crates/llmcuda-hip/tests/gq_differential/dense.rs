@@ -178,6 +178,61 @@ fn swiglu_matches_the_reference_in_place() {
     compare("swiglu", &got, &want);
 }
 
+/// The gate and up of a row in one buffer, the output over the gate and
+/// its q8_1 beside it.
+#[test]
+fn swiglu_over_stacked_rows_matches_the_reference_and_quantizes_it() {
+    use llmcuda_kernels::norm::silu;
+    if !llmcuda_hip::device::driver_available() {
+        println!("SKIPPED: no HIP runtime present");
+        return;
+    }
+    let ctx = Hip::open(0).expect("device 0");
+    let stream = Hip::default_stream(&ctx);
+    let kernels = GqKernels::new(&ctx, &[], &[]).expect("compiles");
+    let mut rng = Rng(31);
+    let (rows, k, stride) = (3usize, 352usize, 2 * 352 + 5);
+    let x: Vec<f32> = (0..rows * stride).map(|_| 6.0 * rng.uniform()).collect();
+    let dx = Hip::upload(&stream, &x).unwrap();
+    let bytes = rows * k / 32 * Q8_1_BYTES;
+    let dy = Hip::alloc_zeros::<u8>(&stream, bytes).unwrap();
+    kernels
+        .swiglu_rows(
+            &stream,
+            Span::of(&dx, &stream),
+            k,
+            stride,
+            rows,
+            Some(Span::of(&dy, &stream)),
+        )
+        .unwrap();
+    let got = Hip::download(&stream, &dx).unwrap();
+    let mut out = Vec::new();
+    for (got, x) in got.chunks(stride).zip(x.chunks(stride)) {
+        let want: Vec<f32> = (0..k).map(|i| silu(x[i]) * x[k + i]).collect();
+        compare("swiglu, a stacked row", &got[..k], &want);
+        assert_eq!(got[k..], x[k..], "the up and past it are left");
+        out.extend_from_slice(&got[..k]);
+    }
+    // The pass that quantizes makes the same blocks of the same floats.
+    let dout = Hip::upload(&stream, &out).unwrap();
+    let dq = Hip::alloc_zeros::<u8>(&stream, bytes).unwrap();
+    kernels
+        .quantize(
+            &stream,
+            Span::of(&dout, &stream),
+            k,
+            k,
+            rows,
+            Span::of(&dq, &stream),
+        )
+        .unwrap();
+    assert_eq!(
+        Hip::download(&stream, &dy).unwrap(),
+        Hip::download(&stream, &dq).unwrap()
+    );
+}
+
 /// A row's product with a column is the same bits whatever columns are
 /// beside it, in the formats the wide product reads and rows too long for
 /// the short-row kernel (sixteen superblocks): what makes a drafted

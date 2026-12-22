@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use llmcuda_backend::{Backend, KernelLaunch, PushArg};
+use llmcuda_backend::{Backend, DeviceAddress, KernelLaunch, PushArg};
 
 use super::{
     FLOAT_ROWS_PER_BLOCK, GqError, GqKernels, MMA_NT, MMA_RW, MMA_TOKENS, MMA_TW, Matrix,
@@ -364,6 +364,44 @@ impl GqKernels {
                 0,
             ))
         }?;
+        Ok(())
+    }
+
+    /// `gate = silu(gate) * up` in place over `rows` rows of `k`, a row
+    /// every `stride` floats of `x` with its gate first and its up after
+    /// it: what a gate and an up projection stacked into one matrix leave.
+    /// With `quantized`, the result's q8_1 as well, as [`Self::quantize`]
+    /// makes it.
+    pub fn swiglu_rows(
+        &self,
+        stream: &Arc<CudaStream>,
+        x: Span<'_>,
+        k: usize,
+        stride: usize,
+        rows: usize,
+        quantized: Option<Span<'_>>,
+    ) -> Result<(), GqError> {
+        if !k.is_multiple_of(Q8_1_BLOCK) || stride < 2 * k {
+            return Err(GqError::Shape(format!(
+                "swiglu: rows of {k} and {k} every {stride}"
+            )));
+        }
+        if rows == 0 || k == 0 {
+            return Ok(());
+        }
+        let x = x.floats("swiglu: the gate and up", strided(rows, stride, 2 * k))?;
+        let blocks = rows * k / Q8_1_BLOCK;
+        let y = match quantized {
+            Some(y) => y.hold::<u8>("swiglu: the q8_1 output", blocks * Q8_1_BYTES)?,
+            None => DeviceAddress::from_raw(0),
+        };
+        let (k32, stride64, rows32) = (k as i32, stride as i64, rows as i32);
+        let mut l = Cuda::launch(stream, &self.swiglu_rows);
+        l.arg(&x).arg(&k32).arg(&stride64).arg(&rows32).arg(&y);
+        // SAFETY: five arguments in the kernel's order. A wave reads the 32
+        // gates and ups of its block of a row and writes that block, here
+        // and in `y`, within the extents checked above.
+        unsafe { l.launch(grid(blocks.div_ceil(8), 1, 1, 256, 0)) }?;
         Ok(())
     }
 

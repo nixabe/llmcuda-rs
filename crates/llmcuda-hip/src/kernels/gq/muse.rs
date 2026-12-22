@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 use llmcuda_backend::{Backend, DeviceAddress, KernelLaunch, PushArg};
 
-use super::{GqError, Span, grid};
+use super::{GqError, Q8_1_BLOCK, Q8_1_BYTES, Span, grid};
 use crate::dev::{Cuda, CudaContext, CudaFunction, CudaStream, DriverError};
 
 /// Values a head: the only head width the kernels are written for.
@@ -129,6 +129,7 @@ impl MuseRows<'_> {
 pub struct GqMuse {
     norm: CudaFunction,
     post: CudaFunction,
+    rope: CudaFunction,
     qk: CudaFunction,
     attn: CudaFunction,
     attn_q8: CudaFunction,
@@ -143,6 +144,19 @@ pub fn muse_source() -> String {
     src.push_str(include_str!("../native/wmma.h"));
     src.push_str(include_str!("../native/gq_muse.h"));
     src
+}
+
+/// Where a row kernel writes its `rows` rows of `n` as q8_1, or null.
+fn q8_1(what: &str, y: Option<Span<'_>>, rows: usize, n: usize) -> Result<DeviceAddress, GqError> {
+    let Some(y) = y else {
+        return Ok(DeviceAddress::from_raw(0));
+    };
+    if !n.is_multiple_of(Q8_1_BLOCK) {
+        return Err(GqError::Shape(format!(
+            "{what}: rows of {n} are not whole q8_1 blocks"
+        )));
+    }
+    y.hold::<u8>("the q8_1 rows", rows * n / Q8_1_BLOCK * Q8_1_BYTES)
 }
 
 fn row_shape(what: &str, n: usize) -> Result<(), GqError> {
@@ -164,6 +178,7 @@ impl GqMuse {
         Ok(Self {
             norm: k("gm_norm")?,
             post: k("gm_post")?,
+            rope: k("gm_rope")?,
             qk: k("gm_qk")?,
             attn: k("gm_attn")?,
             attn_q8: k("gm_attn_q8")?,
@@ -207,7 +222,8 @@ impl GqMuse {
 
     /// The residual add after a branch: `h += rms_norm(o, w_post,
     /// eps_post)` a row, then with `next = (w, eps)` the next pre-norm of
-    /// the new stream into `out`.
+    /// the new stream into `out`, and with `quantized` that norm's q8_1 as
+    /// well, as [`super::GqKernels::quantize`] makes it.
     #[allow(clippy::too_many_arguments)]
     pub fn post(
         &self,
@@ -218,6 +234,7 @@ impl GqMuse {
         eps_post: f32,
         next: Option<(Span<'_>, f32)>,
         out: Span<'_>,
+        quantized: Option<Span<'_>>,
         rows: usize,
         n: usize,
     ) -> Result<(), GqError> {
@@ -236,6 +253,7 @@ impl GqMuse {
             ),
             None => (DeviceAddress::from_raw(0), 0.0, DeviceAddress::from_raw(0)),
         };
+        let y = q8_1("post", quantized, rows, n)?;
         let n32 = n as i32;
         let mut l = Cuda::launch(stream, &self.post);
         l.arg(&h)
@@ -245,15 +263,41 @@ impl GqMuse {
             .arg(&out)
             .arg(&n32)
             .arg(&eps_post)
-            .arg(&eps_next);
-        // SAFETY: eight arguments in the kernel's order; a block a row,
+            .arg(&eps_next)
+            .arg(&y);
+        // SAFETY: nine arguments in the kernel's order; a block a row,
         // reading and writing that row: the extents checked above.
         unsafe { l.launch(grid(rows, 1, 1, ROW_THREADS, 0)) }?;
         Ok(())
     }
 
+    /// The rotary pairs of `n` rows' positions, base `base`: 64 cosines and
+    /// 64 sines a row into `out`, for every [`Self::qk`] of the pass that
+    /// rotates.
+    pub fn rope(
+        &self,
+        stream: &Arc<CudaStream>,
+        rows: &MuseRows<'_>,
+        n: usize,
+        base: f32,
+        out: Span<'_>,
+    ) -> Result<(), GqError> {
+        if n == 0 {
+            return Ok(());
+        }
+        let (_, seg) = rows.args("rope")?;
+        let out = out.floats("rope: the pairs", n * MUSE_HEAD)?;
+        let segs = rows.segments as i32;
+        let mut l = Cuda::launch(stream, &self.rope);
+        l.arg(&out).arg(&seg).arg(&segs).arg(&base);
+        // SAFETY: four arguments in the kernel's order; a block a row,
+        // writing its pairs: the extents checked above.
+        unsafe { l.launch(grid(n, 1, 1, MUSE_HEAD / 2, 0)) }?;
+        Ok(())
+    }
+
     /// The query and key head norms, the rotation (`rope`: a sliding
-    /// layer's, base `base`), and the cache append, a row each: `qkv`
+    /// layer's, [`Self::rope`]'s for the same rows), and the cache append, a row each: `qkv`
     /// holds a row every `stride` floats, the queries at `offsets.0`, the
     /// keys at `.1` and the values at `.2`; the queries go to `q16`
     /// `[rows][q_heads][128]` binary16, the keys and values to row
@@ -277,7 +321,7 @@ impl GqMuse {
         rows: &MuseRows<'_>,
         n: usize,
         attn: MuseAttn,
-        rope: Option<f32>,
+        rope: Option<Span<'_>>,
         eps: f32,
     ) -> Result<(), GqError> {
         let (q_off, k_off, v_off) = offsets;
@@ -308,7 +352,10 @@ impl GqMuse {
             rows.segments as i32,
         );
         let (qh, kvh) = (attn.q_heads as i32, attn.kv_heads as i32);
-        let (rope_on, base) = (i32::from(rope.is_some()), rope.unwrap_or(0.0));
+        let rope = match rope {
+            Some(rope) => rope.floats("qk: the rotary pairs", n * MUSE_HEAD)?,
+            None => DeviceAddress::from_raw(0),
+        };
         let q8 = i32::from(attn.q8);
         let mut l = Cuda::launch(stream, &self.qk);
         l.arg(&qkv)
@@ -326,12 +373,11 @@ impl GqMuse {
             .arg(&segs)
             .arg(&qh)
             .arg(&kvh)
-            .arg(&rope_on)
-            .arg(&base)
+            .arg(&rope)
             .arg(&eps)
             .arg(&attn.mask)
             .arg(&q8);
-        // SAFETY: twenty arguments in the kernel's order; a block a row,
+        // SAFETY: nineteen arguments in the kernel's order; a block a row,
         // reading its row of the projections and writing its queries and
         // its cache rows: the extents checked above, and the caches the
         // caller's.
@@ -344,7 +390,8 @@ impl GqMuse {
     /// every row of the launch), then the spans' merge and the output gate:
     /// `out[row][h] = attention * sigmoid(gate[row][gate_off + h])`, fp32,
     /// `[rows][q_heads][128]`, the gate a row every `gate_stride` floats.
-    /// `part` is scratch of [`Spans::part_floats`] for `n` rows.
+    /// `part` is scratch of [`Spans::part_floats`] for `n` rows. With
+    /// `quantized`, `out`'s q8_1 as well.
     ///
     /// # Safety
     ///
@@ -361,6 +408,7 @@ impl GqMuse {
         gate_stride: usize,
         gate_off: usize,
         out: Span<'_>,
+        quantized: Option<Span<'_>>,
         n: usize,
         attn: MuseAttn,
         spans: Spans,
@@ -394,6 +442,7 @@ impl GqMuse {
         )?;
         let gate = gate.floats("attention: the gate", (n - 1) * gate_stride + gate_stride)?;
         let out = out.floats("attention: the output", n * q_rows)?;
+        let y = q8_1("attention", quantized, n, q_rows)?;
         let (layer, max_seg, segs) = (
             rows.layer as i32,
             rows.max_segments as i32,
@@ -435,8 +484,9 @@ impl GqMuse {
             .arg(&out)
             .arg(&window)
             .arg(&min_keys)
-            .arg(&max_spans);
-        // SAFETY: ten arguments in the kernel's order; a block a (head,
+            .arg(&max_spans)
+            .arg(&y);
+        // SAFETY: eleven arguments in the kernel's order; a block a (head,
         // row), a thread an element, reading the partials of the spans that
         // hold keys and writing the row's head: the extents checked above.
         unsafe { l.launch(grid(attn.q_heads, n, 1, MUSE_HEAD, 0)) }?;

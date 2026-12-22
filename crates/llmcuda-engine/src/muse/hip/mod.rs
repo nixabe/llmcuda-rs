@@ -163,19 +163,19 @@ struct Layer {
     /// fill the card. With each, where its rows sit in a row of `qkvg`.
     inputs: SmallVec<[(Mat, usize); 4]>,
     o: Mat,
-    ffn_gate: Mat,
-    ffn_up: Mat,
+    /// The feed-forward's gate and up, one matrix where they are of one
+    /// format. With each, where its rows sit in a row of `gate_up`.
+    gate_up: SmallVec<[(Mat, usize); 4]>,
     ffn_down: Mat,
 }
 
 impl Layer {
     fn matrices(&self) -> impl Iterator<Item = &Mat> {
-        self.inputs.iter().map(|(m, _)| m).chain([
-            &self.o,
-            &self.ffn_gate,
-            &self.ffn_up,
-            &self.ffn_down,
-        ])
+        self.inputs
+            .iter()
+            .chain(&self.gate_up)
+            .map(|(m, _)| m)
+            .chain([&self.o, &self.ffn_down])
     }
 }
 
@@ -389,8 +389,12 @@ impl MuseModel {
                     hidden,
                 )?,
                 o: m("attn_output", hidden, q_rows)?,
-                ffn_gate: m("ffn_gate", ffn, hidden)?,
-                ffn_up: m("ffn_up", ffn, hidden)?,
+                gate_up: stacked(
+                    stream,
+                    file,
+                    &[(n("ffn_gate"), ffn), (n("ffn_up"), ffn)],
+                    hidden,
+                )?,
                 ffn_down: m("ffn_down", hidden, ffn)?,
             });
         }
@@ -792,12 +796,18 @@ enum Copied {
 
 impl<'a> Input<'a> {
     fn new(x: Span<'a>, cols: usize, copy: Span<'a>) -> Self {
+        Self::made(x, cols, cols, copy, Copied::Nothing)
+    }
+
+    /// Columns of `cols` values every `ldx` floats, whose copy is made
+    /// already if `made` says so.
+    fn made(x: Span<'a>, ldx: usize, cols: usize, copy: Span<'a>, made: Copied) -> Self {
         Self {
             x,
-            ldx: cols,
+            ldx,
             cols,
             copy,
-            copied: Cell::new(Copied::Nothing),
+            copied: Cell::new(made),
         }
     }
 }
@@ -882,10 +892,12 @@ struct Sizes {
     stream: usize,
     /// `[wide][2 q + 2 kv]` floats: the four input projections' outputs.
     qkvg: usize,
+    /// `[wide][128]` floats: the rotary pairs.
+    rope: usize,
     /// `[wide][q]`: the queries (binary16) and the gated attention (fp32).
     queries: usize,
-    /// `[wide][ffn]` floats: the feed-forward's gate or up.
-    ffn: usize,
+    /// `[wide][2 ffn]` floats: the feed-forward's gate and up.
+    gate_up: usize,
     /// Bytes of a product input's copy: the down projection's, binary16,
     /// the largest (two bytes a value, where q8_1 is 36 bytes a 32).
     copy: usize,
@@ -908,8 +920,9 @@ impl Sizes {
         Self {
             stream: wide * hd,
             qkvg: wide * (2 * q + 2 * kv),
+            rope: wide * MUSE_HEAD,
             queries: wide * q,
-            ffn: wide * ffn,
+            gate_up: wide * 2 * ffn,
             copy: wide * hd.max(q).max(ffn) * 2,
             part: DECODE_SPANS
                 .part_floats(rows, q_heads)
@@ -929,11 +942,12 @@ pub struct MusePass {
     h: CudaSlice<f32>,
     x: CudaSlice<f32>,
     qkvg: CudaSlice<f32>,
+    /// The pass's rotary pairs, a row a position.
+    rope: CudaSlice<f32>,
     q16: CudaSlice<u16>,
     attn: CudaSlice<f32>,
     o: CudaSlice<f32>,
-    gate: CudaSlice<f32>,
-    up: CudaSlice<f32>,
+    gate_up: CudaSlice<f32>,
     /// A product input's q8_1 or binary16 copy.
     copy: CudaSlice<u8>,
     part: CudaSlice<f32>,
@@ -996,11 +1010,11 @@ impl MusePass {
             h: a(z.stream)?,
             x: a(z.stream)?,
             qkvg: a(z.qkvg)?,
+            rope: a(z.rope)?,
             q16: Cuda::alloc_zeros::<u16>(stream, z.queries).map_err(err)?,
             attn: a(z.queries)?,
             o: a(z.stream)?,
-            gate: a(z.ffn)?,
-            up: a(z.ffn)?,
+            gate_up: a(z.gate_up)?,
             copy: Cuda::alloc_zeros::<u8>(stream, z.copy).map_err(err)?,
             part: a(z.part)?,
             logits: a(z.logits)?,
@@ -1020,7 +1034,7 @@ impl MusePass {
     /// what a server plans for the pass beside the weights and caches.
     pub fn scratch_bytes(config: &ModelConfig, width: usize, rows: usize) -> u64 {
         let z = Sizes::new(config, width, rows);
-        let floats = 3 * z.stream + z.qkvg + z.queries + 2 * z.ffn + z.part + z.logits;
+        let floats = 3 * z.stream + z.qkvg + z.rope + z.queries + z.gate_up + z.part + z.logits;
         (4 * floats + 2 * z.queries + z.copy + 8 * z.table + 4 * 3 * rows) as u64
     }
 
@@ -1157,23 +1171,28 @@ impl MusePass {
         )?;
         state.advance(n);
         if logits {
-            self.head(stream, model, n - 1, 1)?;
+            self.head(stream, model, n - 1, 1, n == 1)?;
         }
         Ok(())
     }
 
     /// The head over `rows` rows of the output norm's planes from row
-    /// `first`: logits, scaled and capped, into [`Self::logits`].
+    /// `first`: logits, scaled and capped, into [`Self::logits`]. With
+    /// `made`, the rows' q8_1 is in `copy` already.
     fn head(
         &mut self,
         stream: &Arc<CudaStream>,
         model: &MuseModel,
         first: usize,
         rows: usize,
+        made: bool,
     ) -> Res<()> {
         let hd = model.hidden;
         let x = Span::of(&self.x, stream).skip::<f32>(first * hd);
-        let input = Input::new(x, hd, Span::of(&self.copy, stream));
+        // A step's rows are all the head's, and the last layer's norm left
+        // their q8_1.
+        let made = if made { Copied::Q8 } else { Copied::Nothing };
+        let input = Input::made(x, hd, hd, Span::of(&self.copy, stream), made);
         product(
             &model.gq,
             stream,
@@ -1242,7 +1261,7 @@ impl MusePass {
         for s in states.iter_mut() {
             s.advance(1);
         }
-        self.head(stream, model, 0, m)
+        self.head(stream, model, 0, m, m < MMA_MIN_COLUMNS)
     }
 
     /// `tokens` at `state`'s next positions, a row each, by the decode
@@ -1275,7 +1294,7 @@ impl MusePass {
         self.segments(stream, &[(0, state.position)])?;
         self.rows_pass(stream, model, tokens, 1, Rows::Decode, tap)?;
         state.advance(m);
-        self.head(stream, model, 0, m)
+        self.head(stream, model, 0, m, m < MMA_MIN_COLUMNS)
     }
 
     /// Several sequences' rows in one pass: `counts[i]` of `tokens`, in
@@ -1327,7 +1346,7 @@ impl MusePass {
         for (s, &c) in states.iter_mut().zip(counts) {
             s.advance(c);
         }
-        self.head(stream, model, 0, m)
+        self.head(stream, model, 0, m, m < MMA_MIN_COLUMNS)
     }
 
     /// The layers over a decode or verify pass's rows, whose segments are
@@ -1403,6 +1422,15 @@ impl MusePass {
             eps,
         )
         .map_err(err)?;
+        let rows = MuseRows {
+            table: Span::of(&self.table, stream),
+            layer: 0,
+            max_segments: self.rows,
+            seg: Span::of(&self.seg, stream),
+            segments,
+        };
+        k.rope(stream, &rows, n, model.muse.rope_base(), sp(&self.rope))
+            .map_err(err)?;
         self.mark(stream, "embedding", None)?;
         let stride = model.qkvg_rows();
         let (q_off, k_off, v_off) = model.qkv_offsets();
@@ -1410,9 +1438,19 @@ impl MusePass {
         let last = model.layers.len() - 1;
         for (li, layer) in model.layers.iter().enumerate() {
             let copy = Span::of(&self.copy, stream);
+            // A step's products read their inputs' q8_1, which the kernel
+            // an input comes from writes with it: a pass to quantize it is
+            // a launch more, and at one row a launch costs its latency.
+            let (q8, made) = if n < MMA_MIN_COLUMNS {
+                (Some(copy), Copied::Q8)
+            } else {
+                (None, Copied::Nothing)
+            };
             // The four input projections, one copy of their input.
             {
-                let input = Input::new(sp(&self.x), hd, copy);
+                // The first layer's norm is `norm`'s, which does not.
+                let made = if li == 0 { Copied::Nothing } else { made };
+                let input = Input::made(sp(&self.x), hd, hd, copy, made);
                 let out = sp(&self.qkvg);
                 for (w, at) in &layer.inputs {
                     product(gq, stream, w, &input, n, out.skip::<f32>(*at), stride)?;
@@ -1432,7 +1470,7 @@ impl MusePass {
                 seg: Span::of(&self.seg, stream),
                 segments,
             };
-            let rope = model.is_sliding(li).then(|| model.muse.rope_base());
+            let rope = model.is_sliding(li).then(|| sp(&self.rope));
             // SAFETY: the table's segments in use are the caches of the
             // states the pass was given, made for this model: a ring on a
             // sliding layer, every position below `max_seq` on a full one,
@@ -1467,6 +1505,7 @@ impl MusePass {
                     stride,
                     gate_off,
                     sp(&self.attn),
+                    q8,
                     n,
                     attn,
                     spans,
@@ -1480,7 +1519,7 @@ impl MusePass {
             };
             self.mark(stream, kind, None)?;
             {
-                let input = Input::new(sp(&self.attn), q, copy);
+                let input = Input::made(sp(&self.attn), q, q, copy, made);
                 product(gq, stream, &layer.o, &input, n, sp(&self.o), hd)?;
                 self.mark(stream, "attn_output", Some(&layer.o))?;
             }
@@ -1492,29 +1531,25 @@ impl MusePass {
                 post_eps,
                 Some((sp(&layer.ffn_norm), eps)),
                 sp(&self.x),
+                q8,
                 n,
                 hd,
             )
             .map_err(err)?;
             self.mark(stream, "post", None)?;
             {
-                let input = Input::new(sp(&self.x), hd, copy);
-                product(gq, stream, &layer.ffn_gate, &input, n, sp(&self.gate), ffn)?;
-                self.mark(stream, "ffn_gate", Some(&layer.ffn_gate))?;
-                product(gq, stream, &layer.ffn_up, &input, n, sp(&self.up), ffn)?;
-                self.mark(stream, "ffn_up", Some(&layer.ffn_up))?;
+                let input = Input::made(sp(&self.x), hd, hd, copy, made);
+                let out = sp(&self.gate_up);
+                for (w, at) in &layer.gate_up {
+                    product(gq, stream, w, &input, n, out.skip::<f32>(*at), 2 * ffn)?;
+                    self.mark(stream, "ffn_gate_up", Some(w))?;
+                }
             }
-            gq.swiglu(
-                stream,
-                sp(&self.gate),
-                sp(&self.up),
-                sp(&self.gate),
-                n * ffn,
-            )
-            .map_err(err)?;
+            gq.swiglu_rows(stream, sp(&self.gate_up), ffn, 2 * ffn, n, q8)
+                .map_err(err)?;
             self.mark(stream, "swiglu", None)?;
             {
-                let input = Input::new(sp(&self.gate), ffn, copy);
+                let input = Input::made(sp(&self.gate_up), 2 * ffn, ffn, copy, made);
                 product(gq, stream, &layer.ffn_down, &input, n, sp(&self.o), hd)?;
                 self.mark(stream, "ffn_down", Some(&layer.ffn_down))?;
             }
@@ -1531,6 +1566,7 @@ impl MusePass {
                 post_eps,
                 Some((sp(next), eps)),
                 sp(&self.x),
+                q8,
                 n,
                 hd,
             )

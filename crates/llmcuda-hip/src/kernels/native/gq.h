@@ -152,6 +152,19 @@ __device__ __forceinline__ float gq_sigmoid(float x) { return 1.0f / (1.0f + exp
 
 // ---- activations -----------------------------------------------------------
 
+// A wave's 32 values as the q8_1 block `out`.
+__device__ __forceinline__ void gq_store_q8_1(block_q8_1* out, float xi) {
+  const int lane = threadIdx.x & 31;
+  const float amax = gq_wave_max(fabsf(xi));
+  const float sum = gq_wave_sum(xi);
+  const float d = amax / 127.0f;
+  out->qs[lane] = amax == 0.0f ? (int8_t)0 : (int8_t)roundf(xi / d);
+  if (lane == 0) {
+    out->ds.x = (half)d;
+    out->ds.y = (half)sum;
+  }
+}
+
 // `x` is `[ncols][ldx]` fp32; `y` is `[ncols][K / 32]` q8_1 blocks. One wave
 // a block of 32 values: `d = amax / 127`, `q = round(x / d)`, and the block
 // keeps `d` and the sum of the unquantized values, as llama.cpp's does.
@@ -164,16 +177,7 @@ extern "C" __global__ void gq_quantize_q8_1(const float* __restrict__ x, block_q
   const long long col = blk / per_col;
   const int b = (int)(blk % per_col);
   const float xi = x[col * ldx + (long long)b * QK8_1 + lane];
-  const float amax = gq_wave_max(fabsf(xi));
-  const float sum = gq_wave_sum(xi);
-  const float d = amax / 127.0f;
-  const int8_t q = amax == 0.0f ? (int8_t)0 : (int8_t)roundf(xi / d);
-  block_q8_1* out = y + col * per_col + b;
-  out->qs[lane] = q;
-  if (lane == 0) {
-    out->ds.x = (half)d;
-    out->ds.y = (half)sum;
-  }
+  gq_store_q8_1(y + col * per_col + b, xi);
 }
 
 // ---- dense ----------------------------------------------------------------
@@ -394,6 +398,21 @@ GQ_FLOAT(bf16, 2, 8)
 // ---- elementwise -------------------------------------------------------------
 
 // `out[i] = silu(gate[i]) * up[i]`, `n` values.
+// `gate = silu(gate) * up` in place over `ncols` rows of `K`, a row every
+// `stride` floats from `x` with its `up` at `x + K`; with `y`, the q8_1 of
+// the result as well, as gq_quantize_q8_1 makes it. A wave a run of 32.
+extern "C" __global__ void gq_swiglu_rows(float* __restrict__ x, int K, long long stride,
+                                          int ncols, block_q8_1* __restrict__ y) {
+  const int lane = threadIdx.x & 31;
+  const long long blk = (long long)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+  const int per_col = K / QK8_1;
+  if (blk >= (long long)per_col * ncols) return;
+  float* at = x + (blk / per_col) * stride + (blk % per_col) * QK8_1 + lane;
+  const float v = gq_silu(at[0]) * at[K];
+  at[0] = v;
+  if (y != nullptr) gq_store_q8_1(y + blk, v);
+}
+
 extern "C" __global__ void gq_swiglu(const float* __restrict__ gate, const float* __restrict__ up,
                                      float* __restrict__ out, long long n) {
   const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;

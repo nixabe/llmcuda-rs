@@ -163,6 +163,7 @@ fn rows_match_the_reference() {
     // The residual add, then the next pre-norm.
     Hip::copy_from_host(s, &x, &mut dh, 0).unwrap();
     let dof = Hip::upload(s, &o).unwrap();
+    let dy = Hip::alloc_zeros::<u8>(s, rows * n / 32 * 36).unwrap();
     d.k.post(
         s,
         Span::of(&dh, s),
@@ -171,6 +172,7 @@ fn rows_match_the_reference() {
         post_eps,
         Some((Span::of(&dw2, s), eps)),
         Span::of(&dout, s),
+        Some(Span::of(&dy, s)),
         rows,
         n,
     )
@@ -186,6 +188,34 @@ fn rows_match_the_reference() {
     }
     compare("post: the stream", &h_got, &h_want, 0.999_999, 1e-5);
     compare("post: the next norm", &out_got, &out_want, 0.999_999, 1e-5);
+    q8_1_is_of("post", &Hip::download(s, &dy).unwrap(), &out_got);
+}
+
+/// `y` holds the q8_1 of `x` as llama.cpp's `quantize_q8_1` makes it: the
+/// codes and the scale exact, the block's sum, which adds in another
+/// order, to rounding.
+fn q8_1_is_of(what: &str, y: &[u8], x: &[f32]) {
+    assert_eq!(y.len(), x.len() / 32 * 36, "{what}");
+    for (b, (y, x)) in y.chunks(36).zip(x.chunks(32)).enumerate() {
+        let half = |i: usize| half::f16::from_le_bytes([y[i], y[i + 1]]);
+        let amax = x.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let d = amax / 127.0;
+        assert_eq!(half(0), half::f16::from_f32(d), "{what}: block {b}'s scale");
+        for (i, (&q, &v)) in y[4..].iter().zip(x).enumerate() {
+            let want = if amax == 0.0 {
+                0
+            } else {
+                (v / d).round() as i8
+            };
+            assert_eq!(q as i8, want, "{what}: block {b}, value {i}");
+        }
+        let sum: f32 = x.iter().sum();
+        assert!(
+            (half(2).to_f32() - sum).abs() <= 2e-3 * (amax * 32.0),
+            "{what}: block {b}'s sum {} for {sum}",
+            half(2)
+        );
+    }
 }
 
 /// The table of one layer's caches, a segment each: `(keys, values)`.
@@ -263,6 +293,9 @@ fn heads_and_cache_append_match_the_reference() {
             seg: Span::of(&dseg, s),
             segments: 2,
         };
+        let drope = Hip::alloc_zeros::<f32>(s, rows * MUSE_HEAD).unwrap();
+        d.k.rope(s, &mrows, rows, base, Span::of(&drope, s))
+            .unwrap();
         // SAFETY: the table names four live caches of `slots` rows, and
         // every row's position is below `slots` or masked into the ring.
         unsafe {
@@ -277,7 +310,7 @@ fn heads_and_cache_append_match_the_reference() {
                 &mrows,
                 rows,
                 attn,
-                sliding.then_some(base),
+                sliding.then(|| Span::of(&drope, s)),
                 eps,
             )
         }
@@ -444,6 +477,7 @@ fn run_attention(
     let dgate = Hip::upload(s, gate).unwrap();
     let dpart = Hip::alloc_zeros::<f32>(s, spans.part_floats(rows, attn.q_heads)).unwrap();
     let dout = Hip::alloc_zeros::<f32>(s, rows * q_rows).unwrap();
+    let dy = Hip::alloc_zeros::<u8>(s, rows * q_rows / 32 * 36).unwrap();
     let mrows = MuseRows {
         table: Span::of(&dt, s),
         layer: 0,
@@ -463,13 +497,16 @@ fn run_attention(
             q_rows,
             0,
             Span::of(&dout, s),
+            Some(Span::of(&dy, s)),
             rows,
             attn,
             spans,
         )
     }
     .unwrap();
-    Hip::download(s, &dout).unwrap()
+    let out = Hip::download(s, &dout).unwrap();
+    q8_1_is_of("attention", &Hip::download(s, &dy).unwrap(), &out);
+    out
 }
 
 #[test]

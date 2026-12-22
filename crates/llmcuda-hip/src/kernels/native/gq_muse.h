@@ -52,6 +52,62 @@ __device__ __forceinline__ float gm_block_sum(float v, float* scratch) {
   return total;
 }
 
+// A thread's run of a row: values `8 t` to `8 t + 7`, read and written as
+// one access where the row holds all eight. Zeros past the row's end.
+typedef float gm_f8 __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ gm_f8 gm_load8(const float* __restrict__ row, int e0, int n) {
+  gm_f8 v = {0, 0, 0, 0, 0, 0, 0, 0};
+  if (e0 + 8 <= n) {
+    __builtin_memcpy(&v, row + e0, 32);
+  } else {
+    for (int i = 0; i < GM_PER_THREAD; ++i)
+      if (e0 + i < n) v[i] = row[e0 + i];
+  }
+  return v;
+}
+
+__device__ __forceinline__ void gm_store8(float* row, int e0, int n, gm_f8 v) {
+  if (e0 + 8 <= n) {
+    __builtin_memcpy(row + e0, &v, 32);
+  } else {
+    for (int i = 0; i < GM_PER_THREAD; ++i)
+      if (e0 + i < n) row[e0 + i] = v[i];
+  }
+}
+
+__device__ __forceinline__ float gm_square8(gm_f8 v) {
+  float sq = 0.0f;
+  for (int i = 0; i < GM_PER_THREAD; ++i) sq += v[i] * v[i];
+  return sq;
+}
+
+// `N` values of a run of 32, `32 / N` neighbouring lanes to a run, as
+// `gq_quantize_q8_1` (gq.h) stores them: the q8_1 block of the run at `y`,
+// a binary16 scale and sum and 32 codes. For a kernel whose output only
+// the vector-dot products read, which then need no pass to quantize it.
+template <int N>
+__device__ __forceinline__ void gm_q8_1_store(unsigned char* y, const float* v) {
+  const int sub = threadIdx.x % (32 / N);
+  float amax = 0.0f, sum = 0.0f;
+  for (int i = 0; i < N; ++i) {
+    amax = fmaxf(amax, fabsf(v[i]));
+    sum += v[i];
+  }
+  for (int o = 1; o < 32 / N; o <<= 1) {
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    sum += __shfl_xor_sync(0xffffffffu, sum, o);
+  }
+  const float d = amax / 127.0f;
+  signed char q[N];
+  for (int i = 0; i < N; ++i) q[i] = amax == 0.0f ? 0 : (signed char)roundf(v[i] / d);
+  __builtin_memcpy(y + 4 + sub * N, q, N);
+  if (sub == 0) {
+    const unsigned short ds[2] = {__llmcuda_f2h(d), __llmcuda_f2h(sum)};
+    __builtin_memcpy(y, ds, 4);
+  }
+}
+
 // `out = rms_norm(x, w, eps)` a row of `n`, `w` null for no weight (the
 // embedding norm). `out` may be `x`: a thread reads its values before the
 // reduction and writes them after.
@@ -59,58 +115,46 @@ extern "C" __global__ GM_ROW_KERNEL void gm_norm(const float* x, const float* __
                                                  float* out, int n, float eps) {
   __shared__ float scratch[GM_WARPS];
   const long long base = (long long)blockIdx.x * n;
-  float v[GM_PER_THREAD];
-  float sq = 0.0f;
-  for (int i = 0; i < GM_PER_THREAD; ++i) {
-    const int e = threadIdx.x + i * GM_THREADS;
-    v[i] = e < n ? x[base + e] : 0.0f;
-    sq += v[i] * v[i];
-  }
-  const float total = gm_block_sum(sq, scratch);
+  const int e0 = threadIdx.x * GM_PER_THREAD;
+  const gm_f8 v = gm_load8(x + base, e0, n);
+  const gm_f8 wv = w ? gm_load8(w, e0, n) : (gm_f8)1.0f;
+  const float total = gm_block_sum(gm_square8(v), scratch);
   const float scale = 1.0f / sqrtf(total / (float)n + eps);
-  for (int i = 0; i < GM_PER_THREAD; ++i) {
-    const int e = threadIdx.x + i * GM_THREADS;
-    if (e < n) out[base + e] = w ? (v[i] * scale) * w[e] : v[i] * scale;
-  }
+  gm_store8(out + base, e0, n, (v * scale) * wv);
 }
 
 // The residual add after a branch, whose norm sits on the branch:
 //   h += rms_norm(o, w_post, eps_post)
 // then, with `w_next`, the next pre-norm of the new stream into `out`:
-// rms_norm(h, w_next, eps_next).
+// rms_norm(h, w_next, eps_next). Everything a thread reads it asks for at
+// once, before the first reduction. With `y`, `out` is written as q8_1 as
+// well, a row every `n / 32` blocks (`n` then a multiple of 32).
 extern "C" __global__ GM_ROW_KERNEL void gm_post(float* __restrict__ h,
                                                  const float* __restrict__ o,
                                                  const float* __restrict__ w_post,
                                                  const float* __restrict__ w_next,
                                                  float* __restrict__ out, int n, float eps_post,
-                                                 float eps_next) {
+                                                 float eps_next, unsigned char* __restrict__ y) {
   __shared__ float scratch[GM_WARPS];
   const long long base = (long long)blockIdx.x * n;
-  float v[GM_PER_THREAD];
-  float sq = 0.0f;
-  for (int i = 0; i < GM_PER_THREAD; ++i) {
-    const int e = threadIdx.x + i * GM_THREADS;
-    v[i] = e < n ? o[base + e] : 0.0f;
-    sq += v[i] * v[i];
-  }
-  const float total = gm_block_sum(sq, scratch);
+  const int e0 = threadIdx.x * GM_PER_THREAD;
+  const gm_f8 v = gm_load8(o + base, e0, n);
+  const gm_f8 hv = gm_load8(h + base, e0, n);
+  const gm_f8 wp = gm_load8(w_post, e0, n);
+  const gm_f8 wn = w_next ? gm_load8(w_next, e0, n) : (gm_f8)0.0f;
+  const float total = gm_block_sum(gm_square8(v), scratch);
   const float scale = 1.0f / sqrtf(total / (float)n + eps_post);
-  float sq2 = 0.0f;
-  for (int i = 0; i < GM_PER_THREAD; ++i) {
-    const int e = threadIdx.x + i * GM_THREADS;
-    if (e < n) {
-      const float y = h[base + e] + (v[i] * scale) * w_post[e];
-      h[base + e] = y;
-      v[i] = y;
-      sq2 += y * y;
-    }
-  }
+  const gm_f8 sum = hv + (v * scale) * wp;
+  gm_store8(h + base, e0, n, sum);
   if (w_next == nullptr) return;
-  const float total2 = gm_block_sum(sq2, scratch);
+  const float total2 = gm_block_sum(gm_square8(sum), scratch);
   const float scale2 = 1.0f / sqrtf(total2 / (float)n + eps_next);
-  for (int i = 0; i < GM_PER_THREAD; ++i) {
-    const int e = threadIdx.x + i * GM_THREADS;
-    if (e < n) out[base + e] = (v[i] * scale2) * w_next[e];
+  const gm_f8 r = (sum * scale2) * wn;
+  gm_store8(out + base, e0, n, r);
+  if (y != nullptr && e0 < n) {
+    float f[8];
+    for (int i = 0; i < 8; ++i) f[i] = r[i];
+    gm_q8_1_store<8>(y + ((long long)blockIdx.x * (n / 32) + e0 / 32) * 36, f);
   }
 }
 
@@ -130,18 +174,21 @@ __device__ __forceinline__ int gm_position(const int* seg, int s, int row) {
   return seg[2 * s + 1] + (row - seg[2 * s]);
 }
 
-// Rotary pairs of a 128-wide head, angles for one position, in double
-// precision and reduced to [-pi, pi] before the sine:
-// `llmcuda_kernels::muse::rope_angle`.
-__device__ __forceinline__ void gm_rope_table(float* cs, float* sn, int pos, float base) {
-  for (int i = threadIdx.x; i < 64; i += blockDim.x) {
-    const double freq = pow((double)base, -2.0 * (double)i / 128.0);
-    double theta = (double)pos * freq;
-    const double tau = 6.283185307179586476925286766559;
-    theta -= __builtin_rint(theta / tau) * tau;
-    cs[i] = (float)cos(theta);
-    sn[i] = (float)sin(theta);
-  }
+// The rotary pairs of a 128-wide head at each row's position: `out[row]` is
+// 64 cosines, then 64 sines. Angles in double precision and reduced to
+// [-pi, pi] before the sine: `llmcuda_kernels::muse::rope_angle`. The same
+// for every layer that rotates, so a pass makes them once. A block a row,
+// 64 threads.
+extern "C" __global__ void gm_rope(float* __restrict__ out, const int* __restrict__ seg,
+                                   int segments, float base) {
+  const int row = blockIdx.x, i = threadIdx.x;
+  const int pos = gm_position(seg, gm_segment(seg, segments, row), row);
+  const double freq = pow((double)base, -2.0 * (double)i / 128.0);
+  double theta = (double)pos * freq;
+  const double tau = 6.283185307179586476925286766559;
+  theta -= __builtin_rint(theta / tau) * tau;
+  out[row * 128LL + i] = (float)cos(theta);
+  out[row * 128LL + 64 + i] = (float)sin(theta);
 }
 
 // Four consecutive values of one head (`4 lane` to `4 lane + 3`) stored at
@@ -174,8 +221,8 @@ __device__ __forceinline__ void gm_cache_store(void* cache, long long row, int k
   }
 }
 
-// The query and key head norms, the rotation on a sliding layer, and the
-// cache append. `qkv` is a row of `stride` floats a row with the queries at
+// The query and key head norms, the rotation on a sliding layer (`rope`:
+// `gm_rope`'s pairs, null for none), and the cache append. `qkv` is a row of `stride` floats a row with the queries at
 // `q_off` (q_heads heads), keys at `k_off` and values at `v_off` (kv_heads
 // heads each). The queries go to `q16` `[rows][q_heads][128]`, binary16;
 // keys and values go to the row's segment's caches at row `position &
@@ -185,14 +232,18 @@ extern "C" __global__ GM_ROW_KERNEL void gm_qk(
     const float* __restrict__ q_norm, const float* __restrict__ k_norm,
     unsigned short* __restrict__ q16, const unsigned long long* __restrict__ table, int layer,
     int max_segments, const int* __restrict__ seg, int segments, int q_heads, int kv_heads,
-    int rope, float base, float eps, int mask, int q8) {
-  __shared__ float cs[64], sn[64];
+    const float* __restrict__ rope, float eps, int mask, int q8) {
   const int row = blockIdx.x;
   const int s = gm_segment(seg, segments, row);
   const int pos = gm_position(seg, s, row);
-  if (rope) gm_rope_table(cs, sn, pos, base);
-  __syncthreads();
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  // A lane holds dims 4l..4l+3 of a head: pairs 2l and 2l+1.
+  float cs[2] = {1.0f, 1.0f}, sn[2] = {0.0f, 0.0f};
+  if (rope) {
+    const float* pairs = rope + row * 128LL + 2 * lane;
+    __builtin_memcpy(cs, pairs, 8);
+    __builtin_memcpy(sn, pairs + 64, 8);
+  }
   void* kc = (void*)table[((long long)layer * max_segments + s) * 2];
   void* vc = (void*)table[((long long)layer * max_segments + s) * 2 + 1];
   const long long slot = (long long)(pos & mask);
@@ -219,12 +270,10 @@ extern "C" __global__ GM_ROW_KERNEL void gm_qk(
     x.z = (x.z * scale) * wv.z;
     x.w = (x.w * scale) * wv.w;
     if (rope) {
-      // A lane holds dims 4l..4l+3: pairs 2l and 2l+1.
-      const int p0 = 2 * lane, p1 = 2 * lane + 1;
-      const float a0 = x.x * cs[p0] - x.y * sn[p0];
-      const float b0 = x.x * sn[p0] + x.y * cs[p0];
-      const float a1 = x.z * cs[p1] - x.w * sn[p1];
-      const float b1 = x.z * sn[p1] + x.w * cs[p1];
+      const float a0 = x.x * cs[0] - x.y * sn[0];
+      const float b0 = x.x * sn[0] + x.y * cs[0];
+      const float a1 = x.z * cs[1] - x.w * sn[1];
+      const float b1 = x.z * sn[1] + x.w * cs[1];
       x.x = a0;
       x.y = b0;
       x.z = a1;
@@ -467,12 +516,12 @@ GM_ATTN_ENTRY(gm_attn_q8, true)
 // `out[row][h][d] = (sum_z e^(m_z - M) o_z[d]) / (sum_z e^(m_z - M) l_z) *
 // sigmoid(gate[row][gate_off + h * 128 + d])`, fp32, `out` `[rows][q_heads]
 // [128]`. The spans that hold keys are recomputed from the row's position
-// as `gm_attn` cut them. grid: (q_heads, rows), 128 threads.
+// as `gm_attn` cut them. With `y`, `out` as q8_1 as well. grid: (q_heads, rows), 128 threads.
 extern "C" __global__ void gm_attn_merge(const float* __restrict__ part,
                                          const float* __restrict__ gate, int gate_stride,
                                          int gate_off, const int* __restrict__ seg, int segments,
                                          float* __restrict__ out, int window, int min_keys,
-                                         int max_spans) {
+                                         int max_spans, unsigned char* __restrict__ y) {
   const int d = threadIdx.x, h = blockIdx.x, row = blockIdx.y, q_heads = gridDim.x;
   const int s = gm_segment(seg, segments, row);
   const int p = gm_position(seg, s, row);
@@ -489,7 +538,10 @@ extern "C" __global__ void gm_attn_merge(const float* __restrict__ part,
     acc = fmaf(b[2 + d], w, acc);
   }
   const float g = gate[(long long)row * gate_stride + gate_off + h * GM_HEAD + d];
-  out[((long long)row * q_heads + h) * GM_HEAD + d] = (acc / total) * (1.0f / (1.0f + expf(-g)));
+  const long long head = (long long)row * q_heads + h;
+  const float v = (acc / total) * (1.0f / (1.0f + expf(-g)));
+  out[head * GM_HEAD + d] = v;
+  if (y != nullptr) gm_q8_1_store<1>(y + (head * (GM_HEAD / 32) + d / 32) * 36, &v);
 }
 
 // ---- the head ----------------------------------------------------------------

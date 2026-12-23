@@ -1,0 +1,306 @@
+//! The runtime, and loading a model onto its device.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+
+use llmcuda_backend::Backend;
+use llmcuda_gguf::GgufFile;
+use llmcuda_model::{EngramStore, ModelConfig};
+use llmcuda_sched::request::RequestId;
+use smallvec::SmallVec;
+
+use super::super::device::{Context, Device, Stream};
+use super::super::tower::Tower;
+use super::super::{
+    Dflash2, Dflash2Context, EngramPlacement, GROUP_MIN_ROWS, MAX_BATCHED_DECODES, Qwen4Checkpoint,
+    Qwen4Model, Qwen4Pass, Qwen4State, SERVING_GROUP_PASSES, SERVING_PASS_ROWS, serving_widths,
+};
+use super::sequence::Sequence;
+use crate::cache::residents::{Residents, Retention};
+use crate::cache::snapshots::{SnapshotArena, SnapshotArenaSize};
+use crate::sampling::picker::end_tokens;
+use crate::serving::runtime::{RuntimeConfig, RuntimeError};
+
+/// Most positions one prefill piece holds, a group's included: inline room
+/// for a piece's tokens, copied out of the sequence for the pass.
+pub(super) const PIECE_ROWS: usize = SERVING_PASS_ROWS * SERVING_GROUP_PASSES;
+
+/// The rows of the widest window of a whole pass, of at most `most`: the
+/// widest of `passes` that fits. A forward's pass widths are its own
+/// ([`serving_widths`]), and the narrowest is one row.
+pub(super) fn window_rows(passes: &[(usize, Qwen4Pass)], most: usize) -> usize {
+    passes
+        .iter()
+        .map(|&(rows, _)| rows)
+        .filter(|&rows| rows <= most)
+        .max()
+        .unwrap_or(1)
+}
+
+/// One card's `qwen4exp` model, prebuilt passes and live sequences.
+pub(crate) struct Qwen4ExpRuntime {
+    pub(super) ctx: Arc<Context>,
+    pub(super) stream: Arc<Stream>,
+    /// The vision tower, with `--mmproj`.
+    pub(super) tower: Option<Tower>,
+    pub(super) model: Qwen4Model,
+    /// Prefill passes, widest first, at the widths the forward names
+    /// ([`serving_widths`]), down to one, which is also the decode step.
+    pub(super) passes: Vec<(usize, Qwen4Pass)>,
+    /// Decode passes for two sequences, three, and so on up to the batch
+    /// width, each with a head over its rows. One sequence steps through the
+    /// one-row prefill pass.
+    pub(super) batches: Vec<Qwen4Pass>,
+    pub(super) sequences: HashMap<RequestId, Sequence>,
+    pub(super) host_logits: Vec<f32>,
+    pub(super) scratch: Vec<(f32, u32)>,
+    /// One pass's tokens, widened for the forward.
+    pub(super) pass_tokens: Vec<u32>,
+    pub(super) eos: SmallVec<[i32; 2]>,
+    pub(super) vocab: u32,
+    /// Holds nothing: this runtime publishes no snapshots.
+    pub(super) arena: SnapshotArena,
+    /// Ended sequences a request may resume, and their checkpoints.
+    pub(super) residents: Residents<Qwen4State, Dflash2Context>,
+    /// Tokens the MTP block drafts a decode step, none without it.
+    pub(super) drafts: usize,
+    /// Fewest drafts worth a window, and the least probability the block
+    /// gives a draft it goes on from.
+    pub(super) draft_n_min: usize,
+    pub(super) draft_p_min: f32,
+    /// A DFlash2 drafter in place of the MTP block, the tokens it drafts a
+    /// step, and where a block's drafts are left.
+    pub(super) dflash: Option<Dflash2>,
+    pub(super) dflash_drafts: usize,
+    pub(super) draft_tokens: Vec<i32>,
+}
+
+impl Qwen4ExpRuntime {
+    pub(crate) fn load(
+        device_ordinal: usize,
+        model_path: &Path,
+        config: ModelConfig,
+        runtime: RuntimeConfig,
+    ) -> Result<Self, RuntimeError> {
+        let refuse = |what: &str| {
+            RuntimeError::Model(
+                llmcuda_model::qwen4::ARCHITECTURE,
+                format!("qwen4exp does not serve {what}"),
+            )
+        };
+        if runtime.prefill_chunk == 0 {
+            return Err(RuntimeError::ZeroPrefillChunk);
+        }
+        if runtime.max_batch == 0 {
+            return Err(RuntimeError::ZeroBatchWidth);
+        }
+        if runtime.spec.is_some() {
+            return Err(refuse(
+                "the n-gram drafter; its MTP block and a DFlash2 drafter draft for it",
+            ));
+        }
+        if runtime.dflash.is_some() && runtime.mtp_drafts > 0 {
+            return Err(refuse("two drafters at once"));
+        }
+        if runtime.mmproj.is_some() && !Qwen4Model::SERVES_IMAGES {
+            return Err(refuse("images in this build"));
+        }
+        let placement = match config.get::<llmcuda_model::Qwen4Config>().copied() {
+            Some(q4) => match q4.engram_store {
+                EngramStore::Device => EngramPlacement::Device,
+                EngramStore::Host => EngramPlacement::Host,
+                EngramStore::Mapped | EngramStore::MappedPreload => EngramPlacement::Mapped,
+            },
+            None => return Err(refuse("a model that is not qwen4exp")),
+        };
+
+        let ctx = Device::open(device_ordinal)?;
+        let stream = Device::default_stream(&ctx);
+        let used = || -> Result<u64, RuntimeError> {
+            let (free, total) = super::super::device::memory_info(&ctx)?;
+            Ok(total - free)
+        };
+        let mib = |bytes: u64| bytes as f64 / (1u64 << 20) as f64;
+        let at_start = used()?;
+        let file = Arc::new(GgufFile::open(model_path)?);
+        let table = match &runtime.engram_table {
+            Some(path) => Some(Arc::new(GgufFile::open(path)?)),
+            None => None,
+        };
+        let mut model = Qwen4Model::load_serving(
+            &ctx,
+            &stream,
+            &file,
+            placement,
+            table.as_ref(),
+            runtime.host_expert_layers,
+            runtime.mtp_drafts > 0,
+        )?;
+        model.cache_host_experts(&stream, runtime.host_expert_cache)?;
+        if config
+            .get::<llmcuda_model::Qwen4Config>()
+            .copied()
+            .is_some_and(|q4| q4.engram_store == EngramStore::MappedPreload)
+        {
+            let started = std::time::Instant::now();
+            let bytes = model.preload_engram();
+            tracing::info!(
+                "device {device_ordinal} qwen4exp: n-gram table read into the page cache, \
+                 {:.2} GiB in {:.1} s",
+                bytes as f64 / (1u64 << 30) as f64,
+                started.elapsed().as_secs_f64(),
+            );
+        }
+        model.set_kv_cache(config.kv_cache)?;
+        let widest = runtime.prefill_chunk.min(SERVING_PASS_ROWS);
+        // Before the passes: their scratch holds the rows it reads.
+        let dflash = match &runtime.dflash {
+            Some(serving) if serving.drafts > 0 => {
+                let before = used()?;
+                let drafter = Arc::new(GgufFile::open(&serving.gguf)?);
+                let dflash = Dflash2::load(&ctx, &stream, &drafter, &mut model, widest)?;
+                Device::synchronize(&stream)?;
+                tracing::info!(
+                    "device {device_ordinal} qwen4exp DFlash2 drafter: up to {} tokens a step, \
+                     weights {:.0} MiB ({:.0} MiB by the device's count), {:.1} MiB of context \
+                     a sequence",
+                    serving.drafts.min(dflash.max_drafts()),
+                    mib(dflash.weight_bytes() as u64),
+                    mib(used()?.saturating_sub(before)),
+                    mib(dflash.context_bytes()),
+                );
+                Some(dflash)
+            }
+            _ => None,
+        };
+        let dflash_drafts = match (&dflash, &runtime.dflash) {
+            (Some(dflash), Some(serving)) => serving.drafts.min(dflash.max_drafts()),
+            _ => 0,
+        };
+        let after_weights = used()?;
+
+        // The prefill passes the forward runs a grant through, widest first;
+        // the narrowest is one row, which is also the decode step.
+        let mut passes = Vec::new();
+        for width in serving_widths(widest) {
+            passes.push((width, Qwen4Pass::new(&ctx, &stream, &model, width)?));
+        }
+        if SERVING_GROUP_PASSES > 1 && passes[0].0 >= GROUP_MIN_ROWS {
+            passes[0]
+                .1
+                .reserve_group(&stream, &model, SERVING_GROUP_PASSES)?;
+        }
+        // A draft window is one pass, the token and its drafts: a count of
+        // drafts that no prefill width holds gets a pass of its own, so that
+        // `--spec-draft-n-max 2` is a window of three rows and not of two.
+        let window = runtime.mtp_drafts.max(dflash_drafts) + 1;
+        if window > 1
+            && window < passes[0].0
+            && let Some(at) = passes.iter().position(|&(rows, _)| rows < window)
+            && passes[at - 1].0 != window
+        {
+            passes.insert(at, (window, Qwen4Pass::new(&ctx, &stream, &model, window)?));
+        }
+        // A draft window's head over every row, made here rather than at a
+        // sequence's first window.
+        if model.has_mtp() || dflash.is_some() {
+            let most = window_rows(&passes, runtime.mtp_drafts.max(dflash_drafts) + 1);
+            for (rows, pass) in &mut passes {
+                if *rows <= most {
+                    pass.prepare_rows(&stream, &model)?;
+                }
+            }
+        }
+        let mut batches = Vec::new();
+        for rows in 2..=runtime.max_batch.min(MAX_BATCHED_DECODES) {
+            let mut pass = Qwen4Pass::new(&ctx, &stream, &model, rows)?;
+            pass.enable_batch(&ctx, &stream, &model)?;
+            batches.push(pass);
+        }
+        Device::synchronize(&stream)?;
+        let checkpoints = runtime.snapshot_slots.states;
+        let buffers = (0..checkpoints)
+            .map(|_| Qwen4Checkpoint::new(&model))
+            .collect();
+        let residents = Residents::new(
+            Retention {
+                interval: runtime.retention_interval,
+                width: runtime.max_batch,
+                ceiling: runtime.sequence_ceiling,
+                in_place: None,
+            },
+            buffers,
+        );
+        tracing::info!(
+            "device {device_ordinal} qwen4exp: weights {:.0} MiB (n-gram table {}), \
+             {} passes up to {} rows and {} decode batches {:.0} MiB",
+            mib(after_weights - at_start),
+            match placement {
+                EngramPlacement::Device => "on the device",
+                EngramPlacement::Host => "in host memory",
+                EngramPlacement::Mapped => "in the file mapping",
+            },
+            passes.len(),
+            passes[0].0,
+            batches.len(),
+            mib(used()? - after_weights),
+        );
+        if checkpoints > 0 {
+            tracing::info!(
+                "device {device_ordinal} qwen4exp: {checkpoints} checkpoints of {:.1} MiB in \
+                 host memory, one every {} tokens",
+                mib(model.checkpoint_floats() as u64 * 4),
+                runtime.retention_interval.max(1),
+            );
+        }
+
+        let eos = end_tokens(&file, runtime.stop_on_eos);
+        let arena = SnapshotArena::new::<Device>(
+            &ctx,
+            &config,
+            runtime.retention_interval.max(1),
+            SnapshotArenaSize::NONE,
+        )?;
+        // After the passes: on a card this full, the model comes first.
+        let tower = match runtime.mmproj.as_deref() {
+            Some(path) => Some(Tower::load(
+                &ctx,
+                &stream,
+                path,
+                &config,
+                runtime.max_image_patches,
+                config
+                    .get::<llmcuda_model::Qwen4Config>()
+                    .copied()
+                    .is_some_and(|q4| q4.vision_on_demand),
+            )?),
+            None => None,
+        };
+        let vocab = config.vocab_size;
+        Ok(Self {
+            ctx,
+            stream,
+            tower,
+            model,
+            passes,
+            batches,
+            sequences: HashMap::with_capacity(runtime.max_batch * 4),
+            host_logits: vec![0.0; vocab as usize],
+            scratch: Vec::with_capacity(vocab as usize),
+            pass_tokens: Vec::with_capacity(
+                (widest * SERVING_GROUP_PASSES).max(MAX_BATCHED_DECODES),
+            ),
+            eos,
+            vocab,
+            arena,
+            residents,
+            drafts: runtime.mtp_drafts,
+            draft_n_min: runtime.draft_n_min,
+            draft_p_min: runtime.draft_p_min,
+            dflash,
+            dflash_drafts,
+            draft_tokens: Vec::with_capacity(16),
+        })
+    }
+}

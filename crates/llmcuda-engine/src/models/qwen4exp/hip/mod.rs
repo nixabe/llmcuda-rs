@@ -45,7 +45,7 @@ mod checkpoint;
 mod mtp_state;
 #[path = "../placements.rs"]
 mod placements;
-#[path = "../serve.rs"]
+#[path = "../serve/mod.rs"]
 pub(crate) mod serve;
 #[path = "../tower.rs"]
 mod tower;

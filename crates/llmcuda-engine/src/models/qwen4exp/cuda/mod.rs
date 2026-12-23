@@ -63,7 +63,7 @@ mod pass;
 mod piece_tests;
 #[path = "../placements.rs"]
 mod placements;
-#[path = "../serve.rs"]
+#[path = "../serve/mod.rs"]
 pub(crate) mod serve;
 mod state;
 mod streams;

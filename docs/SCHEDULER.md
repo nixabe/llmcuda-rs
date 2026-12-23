@@ -62,12 +62,19 @@ block.
   is two short passes, as is every one after it. Ending the grant at the
   boundary puts the prompt back on whole passes as soon as nobody decodes.
 
-- **A piece beside decodes is one pass where the runtime can do that.** Its
+- **A piece cut to the limit is one pass where the runtime can do that.** Its
   length is seldom a width there is a pass for, and split over several it pays
   a pass's fixed cost for each. Passes that take any length up to their own
   run it whole; so do `qwen35moe` and `qwen35` (`Forward::run_prefix`), but
   not `k2-horizon`, nor a sequence with a draft head or image rows in the
   piece.
+
+- **It costs repeatability.** The width of a pass decides how it rounds, and
+  a prompt cut to a time is not cut the same way twice. A greedy answer whose
+  prompt was loaded beside a session that was generating may so part, at a
+  near tie, from the one the same prompt got before. Loaded with nobody
+  generating it does not, and `--max-step-ms 0` cuts every prompt into whole
+  slices again.
 
 The limit is a target, not a guarantee: a step is not cut short once it runs,
 and one that carries a prompt deeper or a decode wider than the last few goes

@@ -279,8 +279,9 @@ impl Qwen35MoeRuntime {
         drawn
     }
 
-    /// Run the piece of a prompt that `item` grants. `paced`, others decode in
-    /// this step, and it is over the sooner the fewer passes the piece takes.
+    /// Run the piece of a prompt that `item` grants. `paced`, its length is
+    /// what the step limit left beside others' decodes, and the step is over
+    /// the sooner the fewer passes the piece takes.
     pub(super) fn execute_prefill(
         &mut self,
         item: &PrefillItem,
@@ -314,11 +315,10 @@ impl Qwen35MoeRuntime {
             // prebuilt widths, each of which costs a pass's fixed part
             // again. A decision prompt does: it is scored once and never
             // resumed, so it has no retention boundary to stop at either.
-            // So does a piece beside decodes, whose length is whatever keeps
-            // the step short and hardly ever a prebuilt width: of Qwen3.6's
-            // 128 ms for 256 tokens, 70 are that fixed part. A prompt nobody
-            // decodes beside keeps the prebuilt widths, and its tokens with them:
-            // they do not depend on who else was there.
+            // So does a paced piece, whose length is hardly ever a prebuilt
+            // width: of Qwen3.6's 128 ms for 256 tokens, 70 are that fixed
+            // part. Any other keeps the prebuilt widths, and a prompt its
+            // tokens with them, whoever else is there.
             //
             // A piece holding image rows takes the prebuilt widths always:
             // `run_prefix` refuses staged rows and per-token positions,

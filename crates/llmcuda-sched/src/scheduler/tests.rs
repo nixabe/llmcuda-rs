@@ -806,6 +806,24 @@ fn a_grant_ends_where_a_slice_does() {
     assert_eq!(granted, [1216, 2048, 2048, 2048, 1808]);
 }
 
+#[test]
+fn a_step_says_whether_its_prompt_was_held_to_the_limit() {
+    for (limit, held) in [(Duration::from_millis(300), true), (Duration::ZERO, false)] {
+        let mut s = paced(limit);
+        let of = |id, prompt_tokens| NewRequest {
+            id: RequestId(id),
+            prompt_tokens,
+            max_output_tokens: 64,
+        };
+        s.admit(of(101, 256)).unwrap();
+        assert!(!s.step().paced, "nobody decodes yet");
+        s.admit(of(102, 8000)).unwrap();
+        let beside = s.step();
+        assert!(!beside.decodes.is_empty() && beside.has_prefill());
+        assert_eq!(beside.paced, held);
+    }
+}
+
 fn paced(max_step: Duration) -> Scheduler {
     let config = SchedulerConfig::new(4096, 256, 3, 0.0, 0)
         .unwrap()

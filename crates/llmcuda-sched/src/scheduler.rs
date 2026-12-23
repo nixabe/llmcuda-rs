@@ -468,7 +468,9 @@ impl Scheduler {
         // least one block, so a budget that holds a block beside every
         // decode (rule 3) still does.
         let mut prompt_budget = self.config.token_budget();
-        if let Some(limit) = self.pace.prompt_limit(batch.decodes.len()) {
+        let limit = self.pace.prompt_limit(batch.decodes.len());
+        batch.paced = limit.is_some();
+        if let Some(limit) = limit {
             budget = budget.min(limit);
             prompt_budget = prompt_budget.min(limit);
         }

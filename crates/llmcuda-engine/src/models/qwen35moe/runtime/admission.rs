@@ -243,7 +243,7 @@ impl ModelRuntime for Qwen35MoeRuntime {
         for item in &scheduled.prefills {
             self.execute_prefill(
                 item,
-                !scheduled.decodes.is_empty(),
+                scheduled.paced,
                 &mut generated,
                 &mut retained,
                 &mut stopped,

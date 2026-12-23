@@ -60,6 +60,9 @@ pub struct BatchDescription {
     /// Prefill work this step, in schedule order. The last entry may be a
     /// partial chunk of a longer prompt if the token budget ran out.
     pub prefills: Vec<PrefillItem>,
+    /// The prompt work was held to the step limit, for the decodes beside it:
+    /// its lengths are what the time allows and not slices of a prompt.
+    pub paced: bool,
 }
 
 impl BatchDescription {
@@ -68,6 +71,7 @@ impl BatchDescription {
         Self {
             decodes: Vec::with_capacity(decodes),
             prefills: Vec::with_capacity(prefills),
+            paced: false,
         }
     }
 

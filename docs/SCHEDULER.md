@@ -29,6 +29,43 @@ The central knob. Smaller improves inter-token latency, because fewer prefills
 interrupt decodes; larger improves time-to-first-token. The llama.cpp
 baseline's `-ub 4096` is a reasonable starting equivalent.
 
+It bounds a step in tokens, which is a bound on memory and on the shapes a
+pass needs. What a session that is decoding waits for is time, and the same
+tokens take a different time on every model, card and depth. That bound is the
+next section's.
+
+### The step limit
+
+`--max-step-ms` (300 by default) is how long a step should take that carries
+prompt beside a session that is decoding. With nobody decoding there is no
+limit, and a prompt takes whole slices.
+
+[`pace`](../crates/llmcuda-sched/src/pace.rs) turns the limit into tokens. It
+keeps two estimates, each a running average over the last few steps:
+
+- what a step costs that only decodes, by how many sessions decode;
+- what one token of prompt adds to a step beside them.
+
+The next step may then carry `(limit − decode) / token` tokens of prompt,
+rounded down to a multiple of 64, across every session that is loading one.
+Nothing about the model is configured, and a prompt that gets dearer with depth
+is followed as it deepens. Before anything is measured, a step carries one
+block.
+
+- **It never goes below one block**, however long the decodes take. A limit
+  that could reach zero would be rule 3's starvation by another road.
+- **The steps it learns from are waited for.** A prompt piece that yields no
+  token is only enqueued when a runtime returns, so the worker asks the device
+  to finish such a step before it reads the clock. No other step is waited for.
+- **A grant ends where a slice does** (`to_slice_end`). Pieces cut to a time
+  leave a prompt between two retention boundaries, and a whole slice from there
+  is two short passes, as is every one after it. Ending the grant at the
+  boundary puts the prompt back on whole passes as soon as nobody decodes.
+
+The limit is a target, not a guarantee: a step is not cut short once it runs,
+and one that carries a prompt deeper or a decode wider than the last few goes
+over by what they did not show.
+
 ## Rule 3: the budget-versus-block trap
 
 **Never set the per-step token budget equal to the block size.**

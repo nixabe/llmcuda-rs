@@ -271,6 +271,19 @@ pub struct Args {
     #[arg(long)]
     pub prefill_slice: Option<u32>,
 
+    /// Longest a step may take, in milliseconds, that loads a prompt while
+    /// another session on the card is generating: the pause between two of
+    /// that session's tokens. How much prompt fits is measured as the server
+    /// runs, and is never less than one cache block. Shorter is smoother and
+    /// loads the prompt slower; a prompt loading with nobody generating is
+    /// not affected. 0 sets no limit
+    #[arg(
+        long,
+        env = "LLMCUDA_MAX_STEP_MS",
+        default_value_t = llmcuda_sched::pace::DEFAULT_MAX_STEP.as_millis() as u32
+    )]
+    pub max_step_ms: u32,
+
     /// Host RAM for the prefix cache's pinned snapshots, across all workers
     /// (e.g. 8GiB); `full` sizes it so every slot can restore anywhere in its
     /// context; 0 disables snapshot retention and prefix sharing. For qwen4exp

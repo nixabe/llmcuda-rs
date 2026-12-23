@@ -2,6 +2,7 @@
 //! report. One that fails says why and gives the process's exit code.
 
 use std::process::ExitCode;
+use std::time::Duration;
 
 use llmcuda_cache::config::CacheConfig;
 use llmcuda_engine::Speculation;
@@ -293,6 +294,7 @@ pub(crate) fn scheduler(
             cache.gdn_retention_interval()
         }
     }));
+    let sched = sched.with_max_step(Duration::from_millis(args.max_step_ms.into()));
     info!(
         "\nscheduler        token budget {} > block {} + decodes {} — accepted",
         sched.token_budget(),
@@ -318,6 +320,16 @@ pub(crate) fn scheduler(
             sched.prefill_slice(),
             args.slots_per_worker
         );
+    }
+    if !decisions {
+        if sched.max_step().is_zero() {
+            info!("                 no limit on a step that loads a prompt beside decodes");
+        } else {
+            info!(
+                "                 a step that loads a prompt beside decodes is kept near {} ms",
+                sched.max_step().as_millis()
+            );
+        }
     }
     info!(
         "                 {} tokens charged per decode step ({})",

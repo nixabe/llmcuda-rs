@@ -13,7 +13,7 @@ use parking_lot::{Mutex, MutexGuard};
 
 use crate::cache::prefix::SequenceChain;
 use crate::cache::shared::SharedPrefixes;
-use crate::serving::router::RouterConfig;
+use crate::serving::board::Board;
 use crate::serving::runtime::RuntimeError;
 use crate::serving::worker::{DeviceId, ServingConfig, Worker, WorkerId};
 
@@ -45,6 +45,8 @@ pub struct Engine {
     /// was unchanged at 12.1 ms, which is why this went unnoticed for so
     /// long — the cost is entirely in the tail. See `docs/BENCHMARKS.md`.
     pub(super) workers: Vec<Mutex<Worker>>,
+    /// How each worker stood after its last step, in their order.
+    pub(super) boards: Vec<Arc<Board>>,
     /// What the workers of each backend can resume from.
     ///
     /// Apart by backend: a snapshot is in the page-locked memory of the
@@ -52,7 +54,6 @@ pub struct Engine {
     pub(super) prefixes: Vec<(DeviceBackend, SharedPrefixes)>,
     /// Which of `prefixes` is each worker's.
     pub(super) group: Vec<usize>,
-    pub(super) router: RouterConfig,
     /// What names each live sequence's blocks, extended as it generates.
     ///
     /// Keyed by worker as well as request, so a driver thread only ever
@@ -60,20 +61,18 @@ pub struct Engine {
     /// across a GPU step.
     pub(super) request_chains: Mutex<HashMap<(WorkerId, RequestId), SequenceChain>>,
     pub(super) request_refs: Mutex<HashMap<(WorkerId, RequestId), Vec<BlockHash>>>,
-    /// Serializes the route-and-admit decision.
+    /// Serializes the routing decision.
     ///
-    /// Scoring reads every worker's load and then admits to the cheapest
-    /// one, which is only correct if no other handler admits in between.
-    /// One `Mutex<Engine>` used to provide that for free; per-worker locks
-    /// do not, and concurrent scorers all see the same least-loaded card and
-    /// all pile onto it. Measured with nine simultaneous 64K sessions on
-    /// three cards: placements came out 4/2/3 rather than 3/3/3, and the
-    /// fourth session on the oversubscribed card waited for a slot — a
-    /// 150 s first token against 113 s for its neighbours, and 269 s on a
-    /// worse split.
+    /// A decision reads every worker's board and then posts the request on
+    /// the chosen one's, which is only right if no other handler decides in
+    /// between: concurrent ones all see the same idle card and all pile onto
+    /// it. Measured with nine simultaneous 64K sessions on three cards:
+    /// placements came out 4/2/3 rather than 3/3/3, and the fourth session on
+    /// the oversubscribed card waited for a slot — a 150 s first token
+    /// against 113 s for its neighbours, and 269 s on a worse split.
     ///
-    /// This is held across scoring and admission only. It never covers a GPU
-    /// step, so the driver loops never wait on it.
+    /// Held for the decision only, not for the admission that follows, which
+    /// waits out the chosen card's step.
     pub(super) placement: Mutex<()>,
     pub(super) block_size: u32,
     /// Snapshot slots each worker must keep free for its own live sequences.
@@ -93,7 +92,6 @@ impl Engine {
         sched: SchedulerConfig,
         attention_blocks_per_worker: u32,
         gdn_slots_per_worker: u32,
-        router: RouterConfig,
     ) -> Self {
         let plan = |&device: &DeviceId| WorkerPlan {
             device,
@@ -102,7 +100,7 @@ impl Engine {
             attention_blocks: attention_blocks_per_worker,
             gdn_slots: gdn_slots_per_worker,
         };
-        Self::with_workers(devices.iter().map(plan).collect(), router)
+        Self::with_workers(devices.iter().map(plan).collect())
     }
 
     /// Build an engine of `plans`, a worker each.
@@ -114,7 +112,7 @@ impl Engine {
     ///
     /// If there are none, or they differ in block size: a request's blocks
     /// are named once, for every worker.
-    pub fn with_workers(plans: Vec<WorkerPlan>, router: RouterConfig) -> Self {
+    pub fn with_workers(plans: Vec<WorkerPlan>) -> Self {
         let block_size = plans[0].cache.attention_block_size();
         assert!(
             plans
@@ -147,26 +145,26 @@ impl Engine {
                 })
             })
             .collect();
-        let workers = plans
+        let workers: Vec<Worker> = plans
             .into_iter()
             .enumerate()
             .map(|(i, plan)| {
-                Mutex::new(Worker::new(
+                Worker::new(
                     WorkerId(i as u32),
                     plan.device,
                     plan.cache,
                     plan.sched,
                     plan.attention_blocks,
                     plan.gdn_slots,
-                ))
+                )
             })
             .collect();
 
         Self {
-            workers,
+            boards: workers.iter().map(|w| Arc::clone(w.board())).collect(),
+            workers: workers.into_iter().map(Mutex::new).collect(),
             prefixes,
             group,
-            router,
             request_chains: Mutex::new(HashMap::new()),
             request_refs: Mutex::new(HashMap::new()),
             placement: Mutex::new(()),
@@ -294,7 +292,6 @@ impl core::fmt::Debug for Engine {
             .field("workers", &self.workers.len())
             .field("prefix_tree_nodes", &total(|p| p.tree().len()))
             .field("shared_snapshots", &total(SharedPrefixes::snapshot_count))
-            .field("router", &self.router)
             .finish()
     }
 }

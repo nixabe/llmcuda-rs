@@ -1,7 +1,17 @@
-use super::*;
+use std::sync::Arc;
+
+use llmcuda_cache::config::CacheConfig;
 use llmcuda_cache::pool::BlockId;
 use llmcuda_cache::radix::PrefixBlock;
 use llmcuda_model::ModelConfig;
+use llmcuda_sched::config::SchedulerConfig;
+use llmcuda_sched::error::AdmissionError;
+use llmcuda_sched::request::{NewRequest, RequestId};
+
+use super::*;
+use crate::cache::prefix::SequenceChain;
+use crate::cache::{Held, PrefixCache, Prompt};
+use crate::serving::worker::{DeviceId, Worker, WorkerId};
 
 /// A small pool, so capacity limits are reachable in a test.
 fn engine(attention_blocks: u32) -> Engine {
@@ -15,7 +25,6 @@ fn engine(attention_blocks: u32) -> Engine {
         sched,
         attention_blocks,
         3,
-        RouterConfig::balanced(),
     )
 }
 
@@ -127,7 +136,7 @@ fn placement_reports_where_it_went_and_why() {
     let e = engine(1024);
     let p = e.place(req(1, 2048, 256), &[]).unwrap();
     assert_eq!(p.request, RequestId(1));
-    assert!(p.score.is_finite());
+    assert!(p.seconds.is_finite() && p.seconds > 0.0);
     // Empty tree, so nothing was reusable.
     assert_eq!(p.reusable_prefix_tokens, 0);
     assert!(
@@ -225,10 +234,7 @@ fn uneven() -> Engine {
         attention_blocks,
         gdn_slots: 2,
     };
-    Engine::with_workers(
-        vec![plan(DeviceId::cuda(0), 8), plan(DeviceId::hip(0), 32)],
-        RouterConfig::balanced(),
-    )
+    Engine::with_workers(vec![plan(DeviceId::cuda(0), 8), plan(DeviceId::hip(0), 32)])
 }
 
 #[test]
@@ -262,4 +268,79 @@ fn an_output_ceiling_is_capped_at_the_slot_of_the_card_it_lands_on() {
             Some(blocks)
         );
     }
+}
+
+/// A card that still has a sequence of this many tokens, whatever is asked.
+struct Keeps(usize);
+
+impl PrefixCache for Keeps {
+    fn held(&self, prompt: Prompt<'_>, _full: usize) -> Held {
+        let resume = self.0.min(prompt.tokens.len());
+        Held {
+            matched: resume,
+            resume,
+        }
+    }
+}
+
+/// Where a 20,000-token prompt goes, and how much of it is there.
+fn routed(e: &Engine, id: u64) -> (WorkerId, u32) {
+    let tokens = vec![1; 20_000];
+    let prompt = Prompt {
+        tokens: &tokens,
+        images: &[],
+        blocks: &[],
+    };
+    let r = req(id, 20_000, 256);
+    let candidates = e.candidates_for(prompt, &e.held(prompt, &r), &r);
+    let chosen = e.decide(&candidates, &r).unwrap();
+    let at = (chosen.worker, chosen.resume);
+    e.admit_on(at.0, &r, Worker::admit).unwrap();
+    at
+}
+
+#[test]
+fn a_conversation_goes_back_to_the_card_that_holds_it() {
+    let e = engine(1024);
+    e.boards[1].set_kept_here(Arc::new(Keeps(19_000)));
+    assert_eq!(routed(&e, 1), (WorkerId(1), 19_000));
+    // Again, though the others are idle: behind one more short prompt it is
+    // still sooner than computing 20,000 tokens.
+    assert_eq!(routed(&e, 2), (WorkerId(1), 19_000));
+}
+
+#[test]
+fn a_card_with_work_for_longer_than_the_prompt_takes_loses_the_conversation() {
+    let e = engine(1024);
+    e.boards[1].set_kept_here(Arc::new(Keeps(4_000)));
+    // Each takes from the other half of every step: 16,000 tokens to
+    // compute behind as many against 20,000 behind nothing.
+    e.worker(WorkerId(1))
+        .unwrap()
+        .admit(req(9, 60_000, 16))
+        .unwrap();
+    assert_eq!(routed(&e, 1), (WorkerId(0), 0));
+}
+
+#[test]
+fn a_request_on_its_way_counts_before_it_arrives() {
+    // Routed, and its worker in the middle of a step: the next request does
+    // not see an idle card there.
+    let e = engine(1024);
+    let r = req(1, 8000, 16);
+    let candidates = e.candidates(&r, &[]);
+    assert_eq!(e.decide(&candidates, &r).unwrap().worker, WorkerId(0));
+    let after = e.candidates(&req(2, 8000, 16), &[]);
+    assert_eq!(after[0].sessions, 1);
+    assert!(after[0].seconds > 1.9 * after[1].seconds);
+    // It arrives, and is counted once.
+    e.admit_on(WorkerId(0), &r, Worker::admit).unwrap();
+    assert_eq!(e.candidates(&req(2, 8000, 16), &[])[0].sessions, 1);
+    // Or does not.
+    let lost = req(3, 8000, 16);
+    let candidates = e.candidates(&lost, &[]);
+    let to = e.decide(&candidates, &lost).unwrap().worker;
+    let refuse = |_: &mut Worker, _| Err::<RequestId, ()>(());
+    assert!(e.admit_on(to, &lost, refuse).is_err());
+    assert_eq!(e.candidates(&lost, &[])[to.0 as usize].sessions, 0);
 }

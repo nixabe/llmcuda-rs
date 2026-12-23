@@ -6,7 +6,7 @@ use std::process::ExitCode;
 
 use llmcuda_cache::CacheConfig;
 use llmcuda_engine::DeviceId;
-use llmcuda_engine::{Engine, RouterConfig, SamplingParams, ServingConfig, WorkerId};
+use llmcuda_engine::{Engine, SamplingParams, ServingConfig, WorkerId};
 use llmcuda_model::ModelConfig;
 use llmcuda_sched::SchedulerConfig;
 use llmcuda_sched::request::{NewRequest, RequestId};
@@ -62,7 +62,6 @@ fn main() -> ExitCode {
         sched,
         393_216 / block_size,
         3,
-        RouterConfig::balanced(),
     );
     if let Err((worker, failure)) =
         engine.bind_devices(&path, model.clone(), ServingConfig::new(128))

@@ -26,7 +26,7 @@ use std::sync::Mutex;
 use llmcuda_cache::CacheConfig;
 use llmcuda_cuda::device::driver_available;
 use llmcuda_engine::DeviceId;
-use llmcuda_engine::{Engine, RouterConfig, SamplingParams, ServingConfig, SnapshotArenaSize};
+use llmcuda_engine::{Engine, SamplingParams, ServingConfig, SnapshotArenaSize};
 use llmcuda_gguf::GgufFile;
 use llmcuda_model::ModelConfig;
 use llmcuda_sched::SchedulerConfig;
@@ -74,14 +74,7 @@ fn engine_with(path: &std::path::Path, model: &ModelConfig, serving: ServingConf
     let sched = SchedulerConfig::with_defaults(4096, block, 3)
         .expect("scheduler configuration")
         .with_prefill_slice(cache.gdn_retention_interval());
-    let engine = Engine::new(
-        &[DeviceId::cuda(0)],
-        cache,
-        sched,
-        16_384 / block,
-        3,
-        RouterConfig::balanced(),
-    );
+    let engine = Engine::new(&[DeviceId::cuda(0)], cache, sched, 16_384 / block, 3);
     let started = std::time::Instant::now();
     engine
         .bind_devices(path, model.clone(), serving)

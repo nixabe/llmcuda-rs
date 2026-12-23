@@ -7,6 +7,7 @@
 //! touches it, or its device context.
 
 mod admission;
+pub(crate) mod board;
 pub mod decision;
 pub mod engine;
 mod model_runtime;
@@ -26,6 +27,7 @@ use llmcuda_sched::request::{BatchDescription, NewRequest, RequestId};
 pub(crate) use admission::check_prompt;
 pub(crate) use model_runtime::ModelRuntime;
 
+use crate::cache::PrefixCache;
 use crate::cache::snapshots::{SequenceSnapshot, SnapshotSlots};
 use crate::image::SequenceImage;
 use crate::models;
@@ -54,6 +56,9 @@ fn serve(runtime: &mut dyn ModelRuntime, commands: &Receiver<RuntimeCommand>) {
                         .map(|()| 0),
                     (Some(snapshot), None) => runtime
                         .admit_restored(req, prompt, images, snapshot, sampling, constraint)
+                        // Waited for, so that what it took is known: the
+                        // router weighs it against computing the prompt.
+                        .and_then(|()| runtime.settle())
                         .map(|()| 0),
                     (None, None) => runtime.admit(req, prompt, images, sampling, constraint),
                 };
@@ -116,6 +121,13 @@ pub struct DeviceRuntimeHandle {
     commands: SyncSender<RuntimeCommand>,
     thread: Option<JoinHandle<()>>,
     slots: SnapshotSlots,
+    kept_here: Option<Arc<dyn PrefixCache + Send + Sync>>,
+}
+
+/// What a loaded runtime shares with the threads above it.
+struct Ready {
+    slots: SnapshotSlots,
+    kept_here: Option<Arc<dyn PrefixCache + Send + Sync>>,
 }
 
 impl DeviceRuntimeHandle {
@@ -130,13 +142,17 @@ impl DeviceRuntimeHandle {
         let load =
             models::loader(config.architecture, device.backend).map_err(RuntimeError::Schema)?;
         let (commands, receiver) = sync_channel::<RuntimeCommand>(1);
-        let (ready_tx, ready_rx) = sync_channel::<Result<SnapshotSlots, RuntimeError>>(0);
+        let (ready_tx, ready_rx) = sync_channel::<Result<Ready, RuntimeError>>(0);
         let thread = std::thread::Builder::new()
             .name(format!("llmcuda-gpu-{}", device.ordinal))
             .spawn(
                 move || match load(device.ordinal, &model_path, config, runtime) {
                     Ok(mut runtime) => {
-                        if ready_tx.send(Ok(runtime.slots())).is_ok() {
+                        let ready = Ready {
+                            slots: runtime.slots(),
+                            kept_here: runtime.kept_here(),
+                        };
+                        if ready_tx.send(Ok(ready)).is_ok() {
                             serve(runtime.as_mut(), &receiver);
                         }
                     }
@@ -146,19 +162,25 @@ impl DeviceRuntimeHandle {
                 },
             )
             .map_err(|_| RuntimeError::RuntimeStopped)?;
-        let slots = ready_rx
+        let Ready { slots, kept_here } = ready_rx
             .recv()
             .map_err(|_| RuntimeError::RuntimeStopped)??;
         Ok(Self {
             commands,
             thread: Some(thread),
             slots,
+            kept_here,
         })
     }
 
     /// How much room this device's pinned snapshot arena has left.
     pub fn snapshot_slots(&self) -> &SnapshotSlots {
         &self.slots
+    }
+
+    /// The prefixes only this device can resume.
+    pub(crate) fn kept_here(&self) -> Option<&Arc<dyn PrefixCache + Send + Sync>> {
+        self.kept_here.as_ref()
     }
 
     fn request<T>(

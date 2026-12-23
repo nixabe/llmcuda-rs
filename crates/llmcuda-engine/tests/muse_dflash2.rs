@@ -39,9 +39,7 @@ use llmcuda_cuda::Cuda;
 use llmcuda_cuda::device::driver_available;
 use llmcuda_engine::DeviceId;
 use llmcuda_engine::models::muse_glimmer::cuda::{MAX_VERIFY_ROWS, MuseModel, MusePass, MuseState};
-use llmcuda_engine::{
-    Engine, RouterConfig, SamplingParams, ServingConfig, SnapshotArenaSize, Speculation,
-};
+use llmcuda_engine::{Engine, SamplingParams, ServingConfig, SnapshotArenaSize, Speculation};
 use llmcuda_gguf::GgufFile;
 use llmcuda_model::ModelConfig;
 use llmcuda_sched::SchedulerConfig;
@@ -198,14 +196,7 @@ fn engine_slots(
     let sched = SchedulerConfig::new(4096, block, slots, DEFAULT_WATERMARK_FRACTION, 7)
         .expect("scheduler configuration")
         .with_prefill_slice(cache.gdn_retention_interval());
-    let engine = Engine::new(
-        &[DeviceId::cuda(0)],
-        cache,
-        sched,
-        16_384 / block,
-        slots,
-        RouterConfig::balanced(),
-    );
+    let engine = Engine::new(&[DeviceId::cuda(0)], cache, sched, 16_384 / block, slots);
     engine
         .bind_devices(path, model.clone(), serving)
         .unwrap_or_else(|(worker, failure)| panic!("{worker} failed to bind: {failure}"));

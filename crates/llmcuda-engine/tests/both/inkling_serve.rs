@@ -15,9 +15,7 @@ use crate::inkling_common;
 use std::collections::BTreeMap;
 
 use llmcuda_cache::CacheConfig;
-use llmcuda_engine::{
-    Engine, RouterConfig, SamplingParams, ServingConfig, SnapshotArenaSize, Speculation,
-};
+use llmcuda_engine::{Engine, SamplingParams, ServingConfig, SnapshotArenaSize, Speculation};
 use llmcuda_model::ModelConfig;
 use llmcuda_sched::SchedulerConfig;
 use llmcuda_sched::request::{NewRequest, RequestId};
@@ -73,14 +71,7 @@ fn engine_with(model: &ModelConfig, arena: SnapshotArenaSize) -> Engine {
     let cache = CacheConfig::with_defaults(model.clone()).expect("cache configuration");
     let block = cache.attention_block_size();
     let sched = SchedulerConfig::with_defaults(4096, block, 3).expect("scheduler configuration");
-    let engine = Engine::new(
-        &[DEVICE],
-        cache,
-        sched,
-        16_384 / block,
-        3,
-        RouterConfig::balanced(),
-    );
+    let engine = Engine::new(&[DEVICE], cache, sched, 16_384 / block, 3);
     engine
         .bind_devices(
             &inkling_common::model_path(),
@@ -129,14 +120,7 @@ fn requests_prefill_decode_and_complete_through_the_engine() {
     let cache = CacheConfig::with_defaults(model.clone()).expect("cache configuration");
     let block = cache.attention_block_size();
     let sched = SchedulerConfig::with_defaults(4096, block, 3).expect("scheduler configuration");
-    let mut engine = Engine::new(
-        &[DEVICE],
-        cache,
-        sched,
-        16_384 / block,
-        3,
-        RouterConfig::balanced(),
-    );
+    let mut engine = Engine::new(&[DEVICE], cache, sched, 16_384 / block, 3);
     engine
         .bind_devices(
             &inkling_common::model_path(),
@@ -622,14 +606,7 @@ fn an_images_rows_stand_in_the_prompt() {
     let cache = CacheConfig::with_defaults(model.clone()).expect("cache configuration");
     let block = cache.attention_block_size();
     let sched = SchedulerConfig::with_defaults(4096, block, 3).expect("scheduler configuration");
-    let mut engine = Engine::new(
-        &[DEVICE],
-        cache,
-        sched,
-        16_384 / block,
-        3,
-        RouterConfig::balanced(),
-    );
+    let mut engine = Engine::new(&[DEVICE], cache, sched, 16_384 / block, 3);
     engine
         .bind_devices(
             &inkling_common::model_path(),

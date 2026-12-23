@@ -22,7 +22,9 @@ impl Worker {
 
     /// Advance one scheduling step.
     pub fn step(&mut self) -> BatchDescription {
-        self.scheduler.step()
+        let batch = self.scheduler.step();
+        self.post();
+        batch
     }
 
     /// Schedule and execute one live device step.
@@ -50,14 +52,19 @@ impl Worker {
                         pending.images,
                         pending.decision.expect("guarded by the arm"),
                     )?,
-                    Some(hold) => runtime.admit_restored(
-                        pending.request,
-                        pending.prompt,
-                        pending.images,
-                        Arc::clone(hold.snapshot()),
-                        pending.sampling,
-                        pending.constraint,
-                    )?,
+                    Some(hold) => {
+                        let started = Instant::now();
+                        runtime.admit_restored(
+                            pending.request,
+                            pending.prompt,
+                            pending.images,
+                            Arc::clone(hold.snapshot()),
+                            pending.sampling,
+                            pending.constraint,
+                        )?;
+                        let seconds = started.elapsed().as_secs_f64();
+                        self.board.restored(hold.snapshot().position(), seconds);
+                    }
                     None => {
                         let computed = runtime.admit(
                             pending.request,
@@ -98,6 +105,20 @@ impl Worker {
             .saturating_sub(not_run);
         self.scheduler
             .observe_step(step.scheduled.decodes.len(), prefill_tokens, elapsed);
+        // Prompt alone is not waited for a step at a time, but its last
+        // piece yields a token, which is: the run up to there is timed.
+        if step.scheduled.decodes.is_empty() {
+            let (began, before) = self.prompt_run.unwrap_or((started, 0));
+            let tokens = before + prefill_tokens;
+            self.prompt_run = if step.generated.is_empty() {
+                Some((began, tokens))
+            } else {
+                self.scheduler.observe_prompt_alone(tokens, began.elapsed());
+                None
+            };
+        } else {
+            self.prompt_run = None;
+        }
         for decode in &step.scheduled.decodes {
             let emitted = step
                 .generated
@@ -137,6 +158,7 @@ impl Worker {
             );
         }
         self.batch_scratch = std::mem::take(&mut step.scheduled);
+        self.post();
         Ok(DeviceStep {
             decode_items,
             prefill_items,

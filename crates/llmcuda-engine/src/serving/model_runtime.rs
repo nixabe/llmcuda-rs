@@ -5,6 +5,7 @@ use std::sync::Arc;
 use llmcuda_grammar::ToolConstraint;
 use llmcuda_sched::request::{BatchDescription, NewRequest, RequestId};
 
+use crate::cache::PrefixCache;
 use crate::cache::snapshots::{SequenceSnapshot, SnapshotSlots};
 use crate::image::SequenceImage;
 use crate::sampling::SamplingParams;
@@ -22,6 +23,12 @@ pub(crate) trait ModelRuntime {
 
     /// How much room the pinned snapshot arena has left.
     fn slots(&self) -> SnapshotSlots;
+
+    /// The prefixes only this card can resume, where the model keeps any:
+    /// its ended sequences, for the router to ask about from its own thread.
+    fn kept_here(&self) -> Option<Arc<dyn PrefixCache + Send + Sync>> {
+        None
+    }
 
     /// Admit a sequence. The count returned is how many of its prompt's
     /// tokens the runtime already had computed and will not run again.

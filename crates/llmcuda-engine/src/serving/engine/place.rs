@@ -5,15 +5,15 @@ use llmcuda_grammar::ToolConstraint;
 use llmcuda_sched::error::AdmissionError;
 use llmcuda_sched::request::{NewRequest, RequestId};
 use smallvec::SmallVec;
-use tracing::debug;
+use tracing::{debug, info};
 
 use super::error::{EngineExecutionError, PlacementError};
 use super::fleet::Engine;
 use crate::cache::prefix::SequenceChain;
 use crate::cache::{Held, PrefixCache, Prompt};
 use crate::sampling::SamplingParams;
-use crate::serving::router::{Routed, RoutingError, WorkerLoad, route};
-use crate::serving::worker::WorkerId;
+use crate::serving::router::{Candidate, RoutingError, choose, explain};
+use crate::serving::worker::{Worker, WorkerId};
 
 /// A placed request.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -24,64 +24,95 @@ pub struct Placement {
     pub request: RequestId,
     /// Prefix tokens this worker already held, so prefill can skip them.
     ///
-    /// Already truncated to a GDN retention boundary by the prefix tree.
+    /// Already truncated to where it can resume.
     pub reusable_prefix_tokens: u32,
-    /// Router score, retained so a placement can be explained rather than
-    /// merely observed.
-    pub score: f64,
+    /// Seconds to the first token, as the router estimated them.
+    pub seconds: f64,
 }
 
 impl Engine {
-    /// Score every worker against an incoming request.
+    /// How every worker would answer a request, in their order.
     ///
     /// Exposed separately from [`Self::place`] so routing decisions can be
-    /// inspected and logged. The prefix match is looked up once, in the shared
-    /// tree, and is already truncated to a retention boundary.
-    pub fn score_workers(&self, req: &NewRequest, block_hashes: &[BlockHash]) -> Vec<WorkerLoad> {
+    /// inspected.
+    pub fn candidates(&self, req: &NewRequest, block_hashes: &[BlockHash]) -> Vec<Candidate> {
         let prompt = Prompt {
             tokens: &[],
             images: &[],
             blocks: block_hashes,
         };
-        self.worker_loads(&self.held(prompt, req), req)
+        self.candidates_for(prompt, &self.held(prompt, req), req)
     }
 
-    /// What each backend's workers hold of `prompt`, in `prefixes`' order.
-    fn held(&self, prompt: Prompt<'_>, req: &NewRequest) -> SmallVec<[Held; 2]> {
+    /// What each backend's cards share of `prompt`, in `prefixes`' order.
+    pub(super) fn held(&self, prompt: Prompt<'_>, req: &NewRequest) -> SmallVec<[Held; 2]> {
         self.prefixes
             .iter()
             .map(|(_, prefixes)| prefixes.held(prompt, req.full_seq_len() as usize))
             .collect()
     }
 
-    /// Every worker's load for a request of which its backend holds `held`.
-    fn worker_loads(&self, held: &[Held], req: &NewRequest) -> Vec<WorkerLoad> {
-        self.workers
+    pub(super) fn candidates_for(
+        &self,
+        prompt: Prompt<'_>,
+        held: &[Held],
+        req: &NewRequest,
+    ) -> Vec<Candidate> {
+        self.boards
             .iter()
             .zip(&self.group)
-            .map(|(worker, &group)| worker.lock().load_for(held[group].resume as u32, req))
+            .map(|(board, &group)| board.candidate(prompt, held[group], req))
             .collect()
     }
 
-    /// Turn a routing refusal into the reason a worker actually gave.
-    ///
-    /// `AllWorkersSaturated` says only that every worker declined, which is
-    /// what a caller was left to guess from. A full queue is the reason if it
-    /// is anyone's, since it passes; else the largest worker's is, which no
-    /// other could have taken the request over.
-    fn routing_failure(&self, error: RoutingError, req: &NewRequest) -> PlacementError {
-        if matches!(error, RoutingError::AllWorkersSaturated) {
-            let refusals = self.workers.iter().filter_map(|worker| {
-                let worker = worker.lock();
-                let refusal = worker.scheduler().refusal_for(&worker.capped(req))?;
-                let passes = matches!(refusal, AdmissionError::WaitingQueueFull { .. });
-                Some(((passes, worker.capacity().attention_total_blocks), refusal))
-            });
-            if let Some((_, refusal)) = refusals.max_by_key(|(rank, _)| *rank) {
-                return PlacementError::Admission(refusal);
-            }
+    /// Choose between `candidates`, say why, and tell the chosen worker's
+    /// board that `req` is coming.
+    pub(super) fn decide<'a>(
+        &self,
+        candidates: &'a [Candidate],
+        req: &NewRequest,
+    ) -> Result<&'a Candidate, PlacementError> {
+        let index = choose(candidates).map_err(|error| refusal(error, candidates))?;
+        let chosen = &candidates[index];
+        if candidates.len() > 1 {
+            info!(
+                "request {} goes to {} ({}): {}",
+                req.id.0,
+                chosen.worker,
+                chosen.device,
+                explain(candidates, req.prompt_tokens)
+            );
         }
-        PlacementError::Routing(error)
+        self.boards[index].expect(req, req.prompt_tokens.saturating_sub(chosen.resume));
+        Ok(chosen)
+    }
+
+    /// Admit onto the worker a request was routed to, or take it off that
+    /// worker's board.
+    pub(super) fn admit_on<E>(
+        &self,
+        worker: WorkerId,
+        req: &NewRequest,
+        admit: impl FnOnce(&mut Worker, NewRequest) -> Result<RequestId, E>,
+    ) -> Result<RequestId, E> {
+        let mut target = self
+            .worker(worker)
+            .expect("router returned a worker that exists");
+        let capped = target.capped(req);
+        if capped.max_output_tokens < req.max_output_tokens {
+            debug!(
+                request = req.id.0,
+                requested = req.max_output_tokens,
+                capped_to = capped.max_output_tokens,
+                prompt_tokens = req.prompt_tokens,
+                "output ceiling exceeds one slot's share; capping the reservation"
+            );
+        }
+        let admitted = admit(&mut target, capped);
+        if admitted.is_err() {
+            target.board().forget(req.id, target.scheduler());
+        }
+        admitted
     }
 
     /// Route a request and admit it onto the chosen worker.
@@ -93,34 +124,18 @@ impl Engine {
         req: NewRequest,
         block_hashes: &[BlockHash],
     ) -> Result<Placement, PlacementError> {
-        let budget = self
-            .workers
-            .first()
-            .map(|worker| worker.lock().scheduler().config().token_budget())
-            .unwrap_or(0);
-
-        let _routing = self.placement.lock();
-        let loads = self.score_workers(&req, block_hashes);
-        let Routed {
-            worker,
-            score,
-            matched_tokens,
-        } = route(&self.router, &loads, req.prompt_tokens, budget)
-            .map_err(|error| self.routing_failure(error, &req))?;
-
-        let request = {
-            let mut target = self
-                .worker(worker)
-                .expect("router returned a worker that exists");
-            let req = target.capped(&req);
-            target.admit(req).map_err(PlacementError::Admission)?
-        };
-
+        let routing = self.placement.lock();
+        let candidates = self.candidates(&req, block_hashes);
+        let chosen = self.decide(&candidates, &req)?;
+        drop(routing);
+        let request = self
+            .admit_on(chosen.worker, &req, Worker::admit)
+            .map_err(PlacementError::Admission)?;
         Ok(Placement {
-            worker,
+            worker: chosen.worker,
             request,
-            reusable_prefix_tokens: matched_tokens,
-            score,
+            reusable_prefix_tokens: chosen.resume,
+            seconds: chosen.seconds,
         })
     }
 
@@ -145,16 +160,11 @@ impl Engine {
             crate::image::validate_placements(&placements, prompt.len()).is_ok(),
             "image placements must be validated at the server boundary"
         );
-        let budget = self
-            .workers
-            .first()
-            .map(|worker| worker.lock().scheduler().config().token_budget())
-            .unwrap_or(0);
         let mut chain = SequenceChain::new(self.block_size, &prompt, &placements);
         // Claiming a snapshot for reuse is part of the same decision as
         // choosing a worker, so it is inside the routing lock too: two
         // handlers that both matched the same prefix must not both take it.
-        let _routing = self.placement.lock();
+        let routing = self.placement.lock();
         let asked = Prompt {
             tokens: &prompt,
             images: &placements,
@@ -167,18 +177,19 @@ impl Engine {
             .iter()
             .map(|(_, prefixes)| prefixes.claim(chain.hashes()))
             .collect();
-        let loads = self.worker_loads(&held, &req);
-        let Routed {
-            worker,
-            score,
-            matched_tokens,
-        } = route(&self.router, &loads, req.prompt_tokens, budget)
-            .map_err(|error| EngineExecutionError::Placement(self.routing_failure(error, &req)))?;
+        let candidates = self.candidates_for(asked, &held, &req);
+        let chosen = self
+            .decide(&candidates, &req)
+            .map_err(EngineExecutionError::Placement)?;
+        drop(routing);
+        let worker = chosen.worker;
         let group = self.group[worker.0 as usize];
         let snapshot = claimed
             .into_iter()
             .nth(group)
             .flatten()
+            // Not where the card has as much of the prompt itself.
+            .filter(|_| chosen.restored)
             // A snapshot covering the *whole* prompt supplies the first
             // output token through its recorded `next_token`. That inherited
             // token is only right when this request is greedy and the
@@ -196,29 +207,14 @@ impl Engine {
             .map_or(0, |hold| hold.snapshot().position());
         let shared = self.prefixes(worker).retention_floor(held[group].matched);
         chain.set_junction((shared > resumed).then_some(shared));
-        let request = {
-            let mut target = self
-                .worker(worker)
-                .expect("router returned an existing worker");
-            let requested = req.max_output_tokens;
-            let req = target.capped(&req);
-            if req.max_output_tokens < requested {
-                debug!(
-                    request = req.id.0,
-                    requested,
-                    capped_to = req.max_output_tokens,
-                    prompt_tokens = req.prompt_tokens,
-                    "output ceiling exceeds one slot's share; capping the reservation"
-                );
-            }
-            if let Some(snapshot) = snapshot {
-                target.admit_tokens_restored(req, prompt, images, snapshot, sampling, constraint)
-            } else {
-                target.admit_tokens(req, prompt, images, sampling, constraint)
-            }
-        }
-        .map_err(|source| EngineExecutionError::Worker { worker, source })?;
-        let referenced = matched_tokens as usize / self.block_size as usize;
+        let request = self
+            .admit_on(worker, &req, |target, req| match snapshot {
+                Some(snapshot) => target
+                    .admit_tokens_restored(req, prompt, images, snapshot, sampling, constraint),
+                None => target.admit_tokens(req, prompt, images, sampling, constraint),
+            })
+            .map_err(|source| EngineExecutionError::Worker { worker, source })?;
+        let referenced = held[group].resume / self.block_size as usize;
         if referenced > 0 {
             let hashes = chain.hashes()[..referenced].to_vec();
             self.prefixes(worker).tree().incr_ref_chain(&hashes);
@@ -228,8 +224,8 @@ impl Engine {
         Ok(Placement {
             worker,
             request,
-            reusable_prefix_tokens: matched_tokens,
-            score,
+            reusable_prefix_tokens: chosen.resume,
+            seconds: chosen.seconds,
         })
     }
 
@@ -255,29 +251,42 @@ impl Engine {
             .is_ok(),
             "image placements must be validated at the server boundary"
         );
-        let budget = self
-            .workers
-            .first()
-            .map(|worker| worker.lock().scheduler().config().token_budget())
-            .unwrap_or(0);
-        let _routing = self.placement.lock();
-        let loads = self.score_workers(&req, &[]);
-        let Routed {
-            worker,
-            score,
-            matched_tokens,
-        } = route(&self.router, &loads, req.prompt_tokens, budget)
-            .map_err(|error| EngineExecutionError::Placement(self.routing_failure(error, &req)))?;
+        let routing = self.placement.lock();
+        let candidates = self.candidates(&req, &[]);
+        let chosen = self
+            .decide(&candidates, &req)
+            .map_err(EngineExecutionError::Placement)?;
+        drop(routing);
+        let worker = chosen.worker;
         let request = self
-            .worker(worker)
-            .expect("router returned an existing worker")
-            .admit_decision(req, prompt, images, spans)
+            .admit_on(worker, &req, |target, req| {
+                target.admit_decision(req, prompt, images, spans)
+            })
             .map_err(|source| EngineExecutionError::Worker { worker, source })?;
         Ok(Placement {
             worker,
             request,
-            reusable_prefix_tokens: matched_tokens,
-            score,
+            reusable_prefix_tokens: 0,
+            seconds: chosen.seconds,
         })
     }
+}
+
+/// Turn a routing refusal into the reason a worker actually gave.
+///
+/// `AllWorkersSaturated` says only that every worker declined, which is what
+/// a caller was left to guess from. A full queue is the reason if it is
+/// anyone's, since it passes; else the largest worker's is, which no other
+/// could have taken the request over.
+fn refusal(error: RoutingError, candidates: &[Candidate]) -> PlacementError {
+    let rank = |refusal: &AdmissionError| match refusal {
+        AdmissionError::WaitingQueueFull { .. } => u64::MAX,
+        AdmissionError::ExceedsTotalCapacity { total_blocks, .. } => u64::from(*total_blocks),
+        _ => 0,
+    };
+    candidates
+        .iter()
+        .filter_map(|c| c.refusal)
+        .max_by_key(rank)
+        .map_or(PlacementError::Routing(error), PlacementError::Admission)
 }

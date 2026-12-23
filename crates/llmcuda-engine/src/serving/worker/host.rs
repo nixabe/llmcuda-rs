@@ -2,6 +2,8 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
 
 use llmcuda_cache::config::{CacheConfig, CapacityReport};
 use llmcuda_cache::pool::{BlockId, BlockPool};
@@ -19,7 +21,7 @@ use super::config::{DeviceId, ServingConfig, Speculation, WorkerId};
 use crate::cache::snapshots::SnapshotSlots;
 use crate::sampling::SamplingParams;
 use crate::serving::DeviceRuntimeHandle;
-use crate::serving::router::WorkerLoad;
+use crate::serving::board::Board;
 use crate::serving::runtime::{RuntimeConfig, RuntimeError};
 
 /// One worker's host-side state.
@@ -38,6 +40,11 @@ pub struct Worker {
     pub(super) pending: HashMap<RequestId, PendingSequence>,
     pub(super) reservations: Vec<CacheReservation>,
     pub(super) vocab: Option<u32>,
+    /// Where it leaves how it stands, for the router.
+    pub(super) board: Arc<Board>,
+    /// A run of steps that carry prompt and decode nothing: when it began,
+    /// with the device idle, and the prompt tokens so far.
+    pub(super) prompt_run: Option<(Instant, u32)>,
 }
 
 pub(super) struct CacheReservation {
@@ -84,7 +91,10 @@ impl Worker {
                 gdn: None,
             })
             .collect();
+        let board = Arc::new(Board::new(id, device, &scheduler));
         Self {
+            board,
+            prompt_run: None,
             id,
             device,
             cache,
@@ -139,45 +149,14 @@ impl Worker {
         f64::from(used) / f64::from(total)
     }
 
-    /// Sequences assigned to this worker and not yet finished.
-    ///
-    /// Waiting and running both, because both will occupy a decode slot. This
-    /// is what the router balances on: [`Self::queued_tokens`] charges a
-    /// waiting request a whole token budget but a resident decoding one only
-    /// `tokens_per_decode_step`, so on its own it is nearly blind to a card
-    /// that is already busy generating.
-    pub fn resident_sequences(&self) -> u32 {
-        (self.scheduler.waiting_len() + self.scheduler.running_len()) as u32
+    /// Where this worker leaves how it stands.
+    pub(crate) fn board(&self) -> &Arc<Board> {
+        &self.board
     }
 
-    /// Tokens scheduled but not yet computed.
-    ///
-    /// Approximated as one step's worth of budget per running request, which
-    /// is what the router needs: a relative measure of backlog, not an exact
-    /// token count.
-    pub fn queued_tokens(&self) -> u32 {
-        let waiting = self.scheduler.waiting_len() as u32;
-        let running = self.scheduler.running_len() as u32;
-        waiting.saturating_mul(self.scheduler.config().token_budget())
-            + running.saturating_mul(self.scheduler.config().tokens_per_decode_step())
-    }
-
-    /// Describe this worker to the router for a specific incoming request.
-    ///
-    /// `matched_tokens` comes from the shared prefix tree and must already be
-    /// truncated to a GDN retention boundary — see `docs/CACHE.md`. This
-    /// method does not truncate it, because the tree is the only thing that
-    /// knows where snapshots were actually retained.
-    pub fn load_for(&self, matched_tokens: u32, req: &NewRequest) -> WorkerLoad {
-        let req = &self.capped(req);
-        WorkerLoad {
-            id: self.id,
-            matched_tokens,
-            queued_tokens: self.queued_tokens(),
-            kv_utilization: self.kv_utilization(),
-            resident_sequences: self.resident_sequences(),
-            can_admit: self.scheduler.can_admit(req),
-        }
+    /// Leave how it stands now.
+    pub(super) fn post(&self) {
+        self.board.post(&self.scheduler);
     }
 
     /// Create the CUDA half of this worker and prebuild every decode width.
@@ -282,6 +261,13 @@ impl Worker {
                 decision_max_positions: serving.decision_max_positions,
             },
         )?);
+        if let Some(kept) = self
+            .runtime
+            .as_ref()
+            .and_then(DeviceRuntimeHandle::kept_here)
+        {
+            self.board.set_kept_here(Arc::clone(kept));
+        }
         self.vocab = Some(vocab);
         Ok(())
     }

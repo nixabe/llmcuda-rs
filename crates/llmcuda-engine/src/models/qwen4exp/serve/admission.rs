@@ -1,5 +1,7 @@
 //! What the device thread asks of it: admission and steps.
 
+use std::sync::Arc;
+
 use llmcuda_backend::Backend;
 use llmcuda_grammar::ToolConstraint;
 use llmcuda_sched::request::{BatchDescription, NewRequest, RequestId};
@@ -9,9 +11,9 @@ use super::super::device::Device;
 use super::super::{GROUP_MIN_ROWS, Qwen4State, SERVING_GROUP_PASSES, next_piece};
 use super::load::{PIECE_ROWS, Qwen4ExpRuntime};
 use super::sequence::Sequence;
-use crate::cache::Prompt;
 use crate::cache::residents::log_resume;
 use crate::cache::snapshots::SnapshotSlots;
+use crate::cache::{PrefixCache, Prompt};
 use crate::drafting::DraftTally;
 use crate::image::{ImagePlacement, SequenceImage, validate_placements};
 use crate::sampling::SamplingParams;
@@ -29,6 +31,10 @@ impl ModelRuntime for Qwen4ExpRuntime {
 
     fn slots(&self) -> SnapshotSlots {
         self.arena.slots()
+    }
+
+    fn kept_here(&self) -> Option<Arc<dyn PrefixCache + Send + Sync>> {
+        Some(self.residents.index())
     }
 
     fn admit(

@@ -254,7 +254,8 @@ fn taking_a_sequence_over_returns_what_lies_past_the_resume() {
         matched: 25,
         resume: 20,
     };
-    assert_eq!(store.held(prompt(&tokens), 90), asked);
+    let index = store.index();
+    assert_eq!(index.held(prompt(&tokens), 90), asked);
     let found = store.find(prompt(&tokens), 90).expect("shares 25");
     let Ok(resident) = store.take(found, ()) else {
         panic!("restored without an error");
@@ -264,7 +265,7 @@ fn taking_a_sequence_over_returns_what_lies_past_the_resume() {
     assert_eq!(store.spare.len(), 6);
     // Too short for the request: not found at all.
     run(&mut store, 0, 1, 45);
-    assert_eq!(store.held(prompt(&tokens), 101), Held::default());
+    assert_eq!(index.held(prompt(&tokens), 101), Held::default());
 }
 
 #[test]

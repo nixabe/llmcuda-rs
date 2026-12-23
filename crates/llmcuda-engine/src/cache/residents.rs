@@ -13,7 +13,10 @@
 //! This is the bookkeeping alone, and touches no device: what a state or a
 //! checkpoint holds, and how one is copied to the other, is the model's.
 
+use std::sync::Arc;
+
 use llmcuda_sched::request::RequestId;
+use parking_lot::RwLock;
 
 use super::{Held, PrefixCache, Prompt, Saved, SequenceSave};
 use crate::image::ImagePlacement;
@@ -42,13 +45,67 @@ fn shared(
     shared
 }
 
+/// What a request is held against to find an ended sequence: all of it but
+/// what is on the device.
+#[derive(Debug)]
+struct Name {
+    /// The tokens the state consumed, one a position.
+    tokens: Vec<i32>,
+    images: Vec<ImagePlacement>,
+    /// Positions it has a checkpoint at, ascending.
+    checkpoints: Vec<usize>,
+    /// Positions its state can hold.
+    max_seq: usize,
+}
+
+impl Name {
+    /// Where a request for `prompt`, of `full` positions in all, resumes it.
+    fn resume(
+        &self,
+        prompt: Prompt<'_>,
+        full: usize,
+        in_place: Option<usize>,
+    ) -> Option<ResumePoint> {
+        if self.max_seq < full {
+            return None;
+        }
+        resume_point(
+            (&self.tokens, &self.images),
+            (prompt.tokens, prompt.images),
+            self.checkpoints.iter().copied(),
+            in_place,
+        )
+    }
+}
+
+/// The names of a card's ended sequences, for a thread other than the one
+/// that has the device: the router asks every card what it holds of a
+/// prompt, and must not wait out a pass for the answer.
+#[derive(Debug)]
+pub(crate) struct ResidentIndex {
+    in_place: Option<usize>,
+    names: RwLock<Vec<Arc<Name>>>,
+}
+
+impl PrefixCache for ResidentIndex {
+    fn held(&self, prompt: Prompt<'_>, full: usize) -> Held {
+        self.names
+            .read()
+            .iter()
+            .filter_map(|name| name.resume(prompt, full, self.in_place))
+            .max_by_key(|at| at.position)
+            .map_or_else(Held::default, |at| Held {
+                matched: at.shared,
+                resume: at.position,
+            })
+    }
+}
+
 /// An ended sequence, its state still on the device for a request that
 /// begins as it did.
 pub(crate) struct Resident<S: SequenceSave, D> {
     pub state: S,
-    /// The tokens the state consumed, one a position.
-    tokens: Vec<i32>,
-    images: Vec<ImagePlacement>,
+    name: Arc<Name>,
     /// Where it can be resumed, ascending.
     pub checkpoints: Vec<S::Saved>,
     /// Its drafter's context, for a model whose drafter can go back too.
@@ -73,7 +130,6 @@ pub(crate) struct Found {
     resident: usize,
     checkpoint: Option<usize>,
     pub position: usize,
-    shared: usize,
 }
 
 /// How a runtime keeps sequences.
@@ -98,6 +154,8 @@ pub(crate) struct Retention {
 pub(crate) struct Residents<S: SequenceSave, D = ()> {
     retention: Retention,
     kept: Vec<Resident<S, D>>,
+    /// The names of `kept`, as it is.
+    index: Arc<ResidentIndex>,
     /// Checkpoint buffers no sequence holds.
     spare: Vec<S::Saved>,
     /// Most checkpoints one sequence takes before it thins its own.
@@ -176,8 +234,24 @@ impl<S: SequenceSave, D> Residents<S, D> {
             per_sequence: (buffers.len() / retention.width).max(1),
             spare: buffers,
             clock: 0,
+            index: Arc::new(ResidentIndex {
+                in_place: retention.in_place,
+                names: RwLock::new(Vec::with_capacity(retention.width)),
+            }),
             retention,
         }
+    }
+
+    /// What is kept, for the router.
+    pub(crate) fn index(&self) -> Arc<ResidentIndex> {
+        Arc::clone(&self.index)
+    }
+
+    /// Bring the index up to what is kept.
+    fn reindex(&self) {
+        let mut names = self.index.names.write();
+        names.clear();
+        names.extend(self.kept.iter().map(|resident| Arc::clone(&resident.name)));
     }
 
     /// Of `left` positions to run from `at`, how many before the next
@@ -210,19 +284,14 @@ impl<S: SequenceSave, D> Residents<S, D> {
         self.kept
             .iter()
             .enumerate()
-            .filter(|(_, resident)| resident.state.max_seq() >= full)
             .filter_map(|(index, resident)| {
-                let at = resume_point(
-                    (&resident.tokens, &resident.images),
-                    (prompt.tokens, prompt.images),
-                    resident.checkpoints.iter().map(Saved::position),
-                    self.retention.in_place,
-                )?;
+                let at = resident
+                    .name
+                    .resume(prompt, full, self.retention.in_place)?;
                 Some(Found {
                     resident: index,
                     checkpoint: at.checkpoint,
                     position: at.position,
-                    shared: at.shared,
                 })
             })
             .max_by_key(|found| found.position)
@@ -237,6 +306,7 @@ impl<S: SequenceSave, D> Residents<S, D> {
         with: S::With<'_>,
     ) -> Result<Resident<S, D>, S::Error> {
         let mut resident = self.kept.swap_remove(found.resident);
+        self.reindex();
         let keep = resident
             .checkpoints
             .iter()
@@ -265,6 +335,7 @@ impl<S: SequenceSave, D> Residents<S, D> {
                 return false;
             };
             let mut resident = self.kept.swap_remove(index);
+            self.reindex();
             self.spare.append(&mut resident.checkpoints);
         }
         true
@@ -298,13 +369,18 @@ impl<S: SequenceSave, D> Residents<S, D> {
         tokens.truncate(state.position());
         self.clock += 1;
         self.kept.push(Resident {
+            name: Arc::new(Name {
+                tokens,
+                images,
+                checkpoints: checkpoints.iter().map(Saved::position).collect(),
+                max_seq: state.max_seq(),
+            }),
             state,
-            tokens,
-            images,
             checkpoints,
             drafter,
             retired: self.clock,
         });
+        self.reindex();
     }
 
     /// Save `state` when it stands on a retention boundary: into a spare
@@ -340,16 +416,6 @@ impl<S: SequenceSave, D> Residents<S, D> {
                 Err(error)
             }
         }
-    }
-}
-
-impl<S: SequenceSave, D> PrefixCache for Residents<S, D> {
-    fn held(&self, prompt: Prompt<'_>, full: usize) -> Held {
-        self.find(prompt, full)
-            .map_or_else(Held::default, |found| Held {
-                matched: found.shared,
-                resume: found.position,
-            })
     }
 }
 

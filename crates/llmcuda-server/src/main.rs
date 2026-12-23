@@ -25,7 +25,7 @@ mod tokenizer;
 
 use std::process::ExitCode;
 
-use llmcuda_engine::{Engine, RouterConfig};
+use llmcuda_engine::Engine;
 use startup::preflight::{self, Checked};
 use startup::{expand_two_letter_shorts, fleet, launch, parse_args};
 use tracing::{error, info};
@@ -49,7 +49,7 @@ fn run() -> Checked<()> {
 
     // One worker per card, those of one backend sharing one prefix tree.
     let workers = fleet::workers(&sides)?;
-    let engine = Engine::with_workers(workers.plans.clone(), RouterConfig::balanced());
+    let engine = Engine::with_workers(workers.plans.clone());
     info!("");
     for (index, plan) in workers.plans.iter().enumerate() {
         info!(

@@ -11,39 +11,17 @@ use crate::sampling::SamplingParams;
 use crate::serving::runtime::RuntimeError;
 
 impl Worker {
-    /// Cap a caller's speculative output ceiling at one slot's share.
-    ///
-    /// The request as this worker would take it.
-    ///
-    /// `max_output_tokens` is reserved in full, up front, and backed by real
-    /// pages — so an agent that asks for 65,536 tokens and emits fifty holds
-    /// 1.28 GiB of this card hostage for its whole life, and two of them are
-    /// enough to make the third session queue behind them. The cap is on the
-    /// reservation only: a sequence that genuinely runs that long stops on
-    /// it and reports `length`, which is what llama.cpp does when a slot's
-    /// context fills — it checks the prompt against the slot and treats
-    /// `n_predict` purely as a stopping condition
-    /// (`tools/server/server-context.cpp`, `slot.task->n_tokens() >=
-    /// slot.n_ctx` and `server_slot::n_remaining`).
-    ///
-    /// A prompt that is already longer than the ceiling keeps a floor of one
-    /// block, so this only ever lowers a speculative ceiling and never turns
-    /// an admissible request into one that cannot generate at all. A request
-    /// that asks for no output, a decision, is left as it is.
+    /// The request as this worker would take it: see
+    /// [`llmcuda_sched::Capacity::capped`].
     pub(crate) fn capped(&self, req: &NewRequest) -> NewRequest {
-        let ceiling = self.scheduler.per_slot_token_ceiling();
-        let headroom = ceiling
-            .saturating_sub(req.prompt_tokens)
-            .max(self.scheduler.config().block_size());
-        NewRequest {
-            max_output_tokens: req.max_output_tokens.min(headroom),
-            ..*req
-        }
+        self.scheduler.capacity().capped(req)
     }
 
     /// Admit a request onto this worker.
     pub fn admit(&mut self, req: NewRequest) -> Result<RequestId, AdmissionError> {
-        self.scheduler.admit(req)
+        let id = self.scheduler.admit(req)?;
+        self.post();
+        Ok(id)
     }
 
     /// Admit both scheduler metadata and the actual prompt token ids.
@@ -75,6 +53,7 @@ impl Worker {
                 decision: None,
             },
         );
+        self.post();
         Ok(id)
     }
 
@@ -103,6 +82,7 @@ impl Worker {
                 decision: Some(spans),
             },
         );
+        self.post();
         Ok(id)
     }
 
@@ -133,6 +113,7 @@ impl Worker {
                 decision: None,
             },
         );
+        self.post();
         Ok(id)
     }
 
@@ -185,6 +166,7 @@ impl Worker {
         if cancelled {
             self.release_cache(id);
         }
+        self.post();
         cancelled
     }
 

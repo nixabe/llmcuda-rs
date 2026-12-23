@@ -36,9 +36,7 @@ use std::path::PathBuf;
 use llmcuda_cache::CacheConfig;
 use llmcuda_cuda::device::driver_available;
 use llmcuda_engine::DeviceId;
-use llmcuda_engine::{
-    Engine, RouterConfig, SamplingParams, ServingConfig, SnapshotArenaSize, Speculation,
-};
+use llmcuda_engine::{Engine, SamplingParams, ServingConfig, SnapshotArenaSize, Speculation};
 use llmcuda_model::ModelConfig;
 use llmcuda_sched::SchedulerConfig;
 use llmcuda_sched::request::{NewRequest, RequestId};
@@ -118,14 +116,7 @@ fn requests_prefill_decode_and_complete_through_the_engine() {
     let cache = CacheConfig::with_defaults(model.clone()).expect("cache configuration");
     let block = cache.attention_block_size();
     let sched = SchedulerConfig::with_defaults(4096, block, 3).expect("scheduler configuration");
-    let mut engine = Engine::new(
-        &[DeviceId::cuda(0)],
-        cache,
-        sched,
-        16_384 / block,
-        3,
-        RouterConfig::balanced(),
-    );
+    let mut engine = Engine::new(&[DeviceId::cuda(0)], cache, sched, 16_384 / block, 3);
     let started = std::time::Instant::now();
     engine
         .bind_devices(
@@ -228,14 +219,7 @@ fn engine_with(path: &std::path::Path, model: &ModelConfig, serving: ServingConf
     let sched = SchedulerConfig::with_defaults(4096, block, 3)
         .expect("scheduler configuration")
         .with_prefill_slice(cache.gdn_retention_interval());
-    let engine = Engine::new(
-        &[DeviceId::cuda(0)],
-        cache,
-        sched,
-        16_384 / block,
-        3,
-        RouterConfig::balanced(),
-    );
+    let engine = Engine::new(&[DeviceId::cuda(0)], cache, sched, 16_384 / block, 3);
     let started = std::time::Instant::now();
     engine
         .bind_devices(path, model.clone(), serving)

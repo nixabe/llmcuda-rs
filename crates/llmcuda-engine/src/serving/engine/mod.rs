@@ -12,20 +12,6 @@ mod step;
 #[cfg(test)]
 mod tests;
 
-#[cfg(test)]
-use crate::cache::prefix::SequenceChain;
-#[cfg(test)]
-use crate::serving::router::RouterConfig;
-#[cfg(test)]
-use crate::serving::worker::{DeviceId, WorkerId};
 pub use error::{EngineExecutionError, PlacementError};
 pub use fleet::{Engine, WorkerPlan};
-#[cfg(test)]
-use llmcuda_cache::config::CacheConfig;
-#[cfg(test)]
-use llmcuda_sched::config::SchedulerConfig;
-#[cfg(test)]
-use llmcuda_sched::error::AdmissionError;
-#[cfg(test)]
-use llmcuda_sched::request::{NewRequest, RequestId};
 pub use place::Placement;

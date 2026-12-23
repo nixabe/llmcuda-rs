@@ -13,9 +13,9 @@ use super::super::images::{EncodedImages, MuseImages};
 use super::super::{MAX_BATCHED_DECODES, MuseModel, MusePass, MuseState, Tap};
 use super::load::MuseGlimmerRuntime;
 use super::sequence::Sequence;
-use crate::cache::Prompt;
 use crate::cache::residents::log_resume;
 use crate::cache::snapshots::SnapshotSlots;
+use crate::cache::{PrefixCache, Prompt};
 use crate::drafting::{DraftTally, Drafter, Kept};
 use crate::image::{ImagePlacement, SequenceImage, validate_placements};
 use crate::sampling::SamplingParams;
@@ -56,6 +56,10 @@ impl ModelRuntime for MuseGlimmerRuntime {
 
     fn slots(&self) -> SnapshotSlots {
         self.arena.slots()
+    }
+
+    fn kept_here(&self) -> Option<Arc<dyn PrefixCache + Send + Sync>> {
+        Some(self.residents.index())
     }
 
     fn admit(

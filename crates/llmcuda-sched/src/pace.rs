@@ -1,0 +1,189 @@
+//! How much prompt a step may carry beside sessions that are decoding.
+//!
+//! A decoding session gets its next token when the step ends, so a step's
+//! length is the pause between two of its tokens. A prompt piece sized for
+//! throughput makes that pause over a second on the slower models. The pace
+//! keeps such a step near a limit, in time and not in tokens: what a token of
+//! prompt costs is the model's, the card's and the depth's, and is measured
+//! here from the steps themselves.
+//!
+//! A step with nobody decoding is not limited: there is nobody to pause.
+
+use std::time::Duration;
+
+/// The step limit when none is given.
+pub const DEFAULT_MAX_STEP: Duration = Duration::from_millis(300);
+
+/// Prompt tokens beside decodes are a multiple of this. The passes the
+/// models prebuild for the end of a prompt are powers of two, and a piece of
+/// an odd length takes one for every bit of it.
+const QUANTUM: u32 = 64;
+
+/// The weight of a new measurement against those before it. Cost moves with
+/// depth and with who is decoding, so the last few steps are the estimate.
+const WEIGHT: f64 = 0.5;
+
+/// What steps have cost, and how much prompt the next may carry.
+#[derive(Debug, Clone)]
+pub struct Pace {
+    max_step: Duration,
+    /// The least prompt a step is given, however long its decodes take.
+    floor: u32,
+    /// Seconds of a step that decodes and nothing else, by how many decode:
+    /// `[n - 1]`.
+    decode: Vec<Option<f64>>,
+    /// Seconds a token of prompt adds to a step that also decodes.
+    prompt_token: Option<f64>,
+}
+
+impl Pace {
+    /// `max_step` of zero limits nothing. `floor` is the least prompt a step
+    /// carries, and `widest` the most sessions that decode at once.
+    pub fn new(max_step: Duration, floor: u32, widest: u32) -> Self {
+        Self {
+            max_step,
+            floor,
+            decode: vec![None; widest as usize],
+            prompt_token: None,
+        }
+    }
+
+    pub fn max_step(&self) -> Duration {
+        self.max_step
+    }
+
+    /// Seconds a step of `decodes` takes with no prompt beside them: as
+    /// measured, or at the nearest narrower width that was, or not known.
+    fn decode_seconds(&self, decodes: usize) -> Option<f64> {
+        let most = decodes.min(self.decode.len());
+        self.decode[..most].iter().rev().find_map(|cost| *cost)
+    }
+
+    /// The most prompt tokens a step decoding for `decodes` sessions may
+    /// carry, or none when it is not limited. Before anything was measured
+    /// that is the floor, which one step then measures.
+    pub fn prompt_limit(&self, decodes: usize) -> Option<u32> {
+        if decodes == 0 || self.max_step.is_zero() {
+            return None;
+        }
+        let Some(cost) = self.prompt_token else {
+            return Some(self.floor);
+        };
+        let left = self.max_step.as_secs_f64() - self.decode_seconds(decodes).unwrap_or(0.0);
+        // A negative or huge quotient saturates.
+        let tokens = (left / cost) as u32;
+        Some((tokens / QUANTUM * QUANTUM).max(self.floor))
+    }
+
+    /// Learn from a step that took `elapsed`, its device work waited for.
+    pub fn observe(&mut self, decodes: usize, prompt_tokens: u32, elapsed: Duration) {
+        if decodes == 0 || self.decode.is_empty() {
+            return;
+        }
+        let seconds = elapsed.as_secs_f64();
+        if prompt_tokens == 0 {
+            let width = decodes.min(self.decode.len());
+            learn(&mut self.decode[width - 1], seconds);
+            return;
+        }
+        // Less than the floor is the end of a prompt, whose few tokens carry
+        // a whole pass's fixed cost: no measure of a piece this size.
+        if prompt_tokens < self.floor {
+            return;
+        }
+        // The decodes of this step cost what such a step last did alone; one
+        // never seen alone leaves its time to the prompt, which errs towards
+        // shorter steps.
+        let beside = seconds - self.decode_seconds(decodes).unwrap_or(0.0);
+        if beside > 0.0 {
+            learn(&mut self.prompt_token, beside / f64::from(prompt_tokens));
+        }
+    }
+}
+
+fn learn(estimate: &mut Option<f64>, measured: f64) {
+    *estimate = Some(match *estimate {
+        Some(before) => before + WEIGHT * (measured - before),
+        None => measured,
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MS: f64 = 1e-3;
+
+    /// A card on which a decode step of `n` takes `10 + 2n` ms and a token
+    /// of prompt `per_token` ms.
+    fn step(pace: &mut Pace, decodes: usize, prompt: u32, per_token: f64) -> f64 {
+        let ms = 10.0 + 2.0 * decodes as f64 + per_token * f64::from(prompt);
+        pace.observe(decodes, prompt, Duration::from_secs_f64(ms * MS));
+        ms
+    }
+
+    #[test]
+    fn a_step_nobody_waits_on_is_not_limited() {
+        let mut pace = Pace::new(DEFAULT_MAX_STEP, 256, 3);
+        step(&mut pace, 1, 256, 0.7);
+        assert_eq!(pace.prompt_limit(0), None);
+        assert_eq!(Pace::new(Duration::ZERO, 256, 3).prompt_limit(2), None);
+    }
+
+    #[test]
+    fn steps_settle_under_the_limit_and_near_it() {
+        // Muse's speed, a card three times as fast and one five times
+        // slower: the limit is in time, so the tokens differ.
+        for (per_token, least) in [(0.7, 384), (0.23, 1216)] {
+            let mut pace = Pace::new(DEFAULT_MAX_STEP, 256, 3);
+            let mut last = 0.0;
+            let mut tokens = 0;
+            for _ in 0..12 {
+                step(&mut pace, 2, 0, per_token);
+                tokens = pace.prompt_limit(2).unwrap();
+                last = step(&mut pace, 2, tokens, per_token);
+            }
+            assert!(last <= 300.0, "{per_token}: {last} ms");
+            assert!(tokens >= least, "{per_token}: {tokens} tokens");
+            assert_eq!(tokens % 64, 0);
+        }
+    }
+
+    #[test]
+    fn a_prompt_always_moves() {
+        // A token costs so much that one block is over the limit, and a
+        // decode step is over it alone.
+        let mut pace = Pace::new(Duration::from_millis(20), 256, 3);
+        step(&mut pace, 3, 0, 0.0);
+        step(&mut pace, 3, 256, 5.0);
+        assert_eq!(pace.prompt_limit(3), Some(256));
+        pace.observe(1, 0, Duration::from_secs(1));
+        assert_eq!(pace.prompt_limit(1), Some(256));
+    }
+
+    #[test]
+    fn a_prompt_that_gets_dearer_with_depth_is_followed() {
+        let mut pace = Pace::new(DEFAULT_MAX_STEP, 64, 1);
+        step(&mut pace, 1, 0, 0.0);
+        let mut worst = 0.0f64;
+        for depth in 0..200 {
+            let per_token = 0.2 + 0.005 * f64::from(depth);
+            let tokens = pace.prompt_limit(1).unwrap();
+            let ms = step(&mut pace, 1, tokens, per_token);
+            if depth > 3 {
+                worst = worst.max(ms);
+            }
+        }
+        assert!(worst < 330.0, "{worst} ms");
+    }
+
+    #[test]
+    fn a_width_not_seen_alone_goes_by_a_narrower_one() {
+        let mut pace = Pace::new(DEFAULT_MAX_STEP, 64, 3);
+        step(&mut pace, 1, 0, 0.0);
+        assert_eq!(pace.decode_seconds(3), pace.decode_seconds(1));
+        step(&mut pace, 3, 0, 0.0);
+        assert!(pace.decode_seconds(3) > pace.decode_seconds(1));
+        assert_eq!(pace.decode_seconds(2), pace.decode_seconds(1));
+    }
+}

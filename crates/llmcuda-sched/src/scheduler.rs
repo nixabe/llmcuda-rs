@@ -19,9 +19,11 @@
 //! are noted again on the relevant methods below.
 
 use std::collections::VecDeque;
+use std::time::Duration;
 
 use crate::config::SchedulerConfig;
 use crate::error::AdmissionError;
+use crate::pace::Pace;
 use crate::request::{BatchDescription, DecodeItem, NewRequest, PrefillItem, RequestId};
 
 /// Scheduler-internal bookkeeping for one request. Not exposed directly —
@@ -65,6 +67,8 @@ pub struct Scheduler {
     /// Rotating start for phase 2, so a step that cannot cover every
     /// prefilling session shorts a different one each time.
     prefill_cursor: usize,
+    /// What steps have cost, for the prompt one may carry beside decodes.
+    pace: Pace,
 }
 
 /// How much of a step's token budget is held back for admission while a long
@@ -95,6 +99,11 @@ impl Scheduler {
             waiting: VecDeque::new(),
             running: Vec::new(),
             prefill_cursor: 0,
+            pace: Pace::new(
+                config.max_step(),
+                config.block_size(),
+                config.max_concurrent_decodes(),
+            ),
         }
     }
 
@@ -165,6 +174,19 @@ impl Scheduler {
             .saturating_add(tokens)
             .min(req.prompt_tokens);
         true
+    }
+
+    /// Whether the time of a step is worth waiting for the device to know:
+    /// one that carries prompt beside decodes, under a step limit.
+    pub fn paces(&self, batch: &BatchDescription) -> bool {
+        !self.config.max_step().is_zero() && !batch.decodes.is_empty() && batch.has_prefill()
+    }
+
+    /// Learn what a step cost, `prompt_tokens` of prompt actually run beside
+    /// `decodes` sessions, its device work waited for where [`Self::paces`]
+    /// asked that.
+    pub fn observe_step(&mut self, decodes: usize, prompt_tokens: u32, elapsed: Duration) {
+        self.pace.observe(decodes, prompt_tokens, elapsed);
     }
 
     fn attention_blocks_needed(&self, full_seq_len: u32) -> u32 {
@@ -441,6 +463,16 @@ impl Scheduler {
             budget -= cost;
         }
 
+        // What is left is prompt's, and the sessions just scheduled wait for
+        // it: no more than fits the step limit beside them. The limit is at
+        // least one block, so a budget that holds a block beside every
+        // decode (rule 3) still does.
+        let mut prompt_budget = self.config.token_budget();
+        if let Some(limit) = self.pace.prompt_limit(batch.decodes.len()) {
+            budget = budget.min(limit);
+            prompt_budget = prompt_budget.min(limit);
+        }
+
         // How much of this step to hold back so a waiting request can start.
         //
         // Zero unless phase 3 can actually spend it, and that is the whole
@@ -456,7 +488,7 @@ impl Scheduler {
         // large prompt happened to be in flight. Measured on a 63K-token
         // prompt, that was 0.0015 s idle against 29 s behind it.
         let admission_reserve = if self.admission_can_proceed() {
-            self.config.token_budget() / ADMISSION_RESERVE_FRACTION
+            prompt_budget / ADMISSION_RESERVE_FRACTION
         } else {
             0
         };

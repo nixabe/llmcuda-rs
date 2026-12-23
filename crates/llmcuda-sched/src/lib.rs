@@ -29,6 +29,7 @@ pub mod error;
 pub mod ngram;
 pub mod ngram_map;
 pub mod ngram_mod;
+pub mod pace;
 pub mod request;
 pub mod scheduler;
 pub mod spec;

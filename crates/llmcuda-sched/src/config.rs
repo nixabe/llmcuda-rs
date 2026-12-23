@@ -6,6 +6,8 @@
 //! watermark reserved for future admissions and a draft-token allowance for
 //! speculative decoding entering the budget calculation up front.
 
+use std::time::Duration;
+
 use crate::error::SchedulerConfigError;
 
 /// Both MTP and n-gram speculation commonly draft 2-3 tokens per step;
@@ -61,6 +63,10 @@ pub struct SchedulerConfig {
     /// tokens move at the same width, spread across sessions instead of
     /// stacked behind one. Zero means no cap.
     prefill_slice: u32,
+    /// How long a step may take that carries prompt beside a decoding
+    /// session, which waits for its next token until the step ends. Zero
+    /// means no limit. See [`crate::pace`].
+    max_step: Duration,
 }
 
 impl SchedulerConfig {
@@ -106,6 +112,7 @@ impl SchedulerConfig {
             max_waiting_requests: max_concurrent_decodes
                 .saturating_mul(DEFAULT_WAITING_REQUESTS_MULTIPLIER),
             prefill_slice: 0,
+            max_step: Duration::ZERO,
         })
     }
 
@@ -136,6 +143,19 @@ impl SchedulerConfig {
     #[must_use]
     pub fn with_prefill_slice(mut self, prefill_slice: u32) -> Self {
         self.prefill_slice = prefill_slice;
+        self
+    }
+
+    /// How long a step may take that carries prompt beside a decoding
+    /// session; zero means no limit.
+    pub fn max_step(&self) -> Duration {
+        self.max_step
+    }
+
+    /// Limit how long a prompt may hold up sessions that are decoding.
+    #[must_use]
+    pub fn with_max_step(mut self, max_step: Duration) -> Self {
+        self.max_step = max_step;
         self
     }
 

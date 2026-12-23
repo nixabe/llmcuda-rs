@@ -805,3 +805,84 @@ fn a_grant_ends_where_a_slice_does() {
         .collect();
     assert_eq!(granted, [1216, 2048, 2048, 2048, 1808]);
 }
+
+fn paced(max_step: Duration) -> Scheduler {
+    let config = SchedulerConfig::new(4096, 256, 3, 0.0, 0)
+        .unwrap()
+        .with_prefill_slice(2048)
+        .with_max_step(max_step);
+    Scheduler::new(config, 10_000)
+}
+
+/// Step `s`, on a device whose decodes take 20 ms and whose prompt tokens
+/// take 0.5 ms each.
+fn timed_step(s: &mut Scheduler) -> (usize, u32) {
+    let batch = s.step();
+    let prompt: u32 = batch.prefills.iter().map(|p| p.tokens).sum();
+    let ms = if batch.decodes.is_empty() { 0.0 } else { 20.0 } + 0.5 * f64::from(prompt);
+    s.observe_step(
+        batch.decodes.len(),
+        prompt,
+        Duration::from_secs_f64(ms / 1e3),
+    );
+    (batch.decodes.len(), prompt)
+}
+
+/// One session decodes, another brings a long prompt: the prompt's pieces
+/// settle at what fits the limit, and are whole again once nobody decodes.
+#[test]
+fn a_long_prompt_is_paced_only_while_somebody_decodes() {
+    let mut s = paced(Duration::from_millis(300));
+    s.admit(NewRequest {
+        id: RequestId(1),
+        prompt_tokens: 100,
+        max_output_tokens: 40,
+    })
+    .unwrap();
+    assert_eq!(timed_step(&mut s), (0, 100));
+    assert_eq!(timed_step(&mut s), (1, 0));
+    s.admit(NewRequest {
+        id: RequestId(2),
+        prompt_tokens: 60_000,
+        max_output_tokens: 16,
+    })
+    .unwrap();
+    // One block to measure with, then (300 - 20) / 0.5 less a remainder.
+    assert_eq!(timed_step(&mut s), (1, 256));
+    for _ in 0..5 {
+        let (decodes, prompt) = timed_step(&mut s);
+        assert_eq!(decodes, 1);
+        // The grant that reaches a slice's end stops there.
+        assert!((1..=512).contains(&prompt), "{prompt}");
+    }
+    assert!(s.finish_request(RequestId(1)));
+    let (_, catching_up) = timed_step(&mut s);
+    assert!(catching_up <= 2048);
+    assert_eq!(timed_step(&mut s), (0, 2048));
+}
+
+/// Rule 3 with the limit in force: however long the decodes take, a prompt
+/// beside them gets a block a step.
+#[test]
+fn a_step_over_its_limit_still_carries_a_block() {
+    let mut s = paced(Duration::from_millis(1));
+    for id in 1..=2 {
+        s.admit(NewRequest {
+            id: RequestId(id),
+            prompt_tokens: 100,
+            max_output_tokens: 400,
+        })
+        .unwrap();
+    }
+    timed_step(&mut s);
+    timed_step(&mut s);
+    s.admit(NewRequest {
+        id: RequestId(3),
+        prompt_tokens: 1024,
+        max_output_tokens: 16,
+    })
+    .unwrap();
+    for _ in 0..4 {
+        assert_eq!(timed_step(&mut s), (2, 256));
+    }
+}

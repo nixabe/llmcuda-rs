@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
-use llmcuda_sched::request::RequestId;
+use llmcuda_sched::request::{PrefillItem, RequestId};
 use smallvec::SmallVec;
 
 use super::load::Qwen35MoeRuntime;
@@ -279,20 +279,26 @@ impl Qwen35MoeRuntime {
         drawn
     }
 
+    /// Run the piece of a prompt that `item` grants. `paced`, others decode in
+    /// this step, and it is over the sooner the fewer passes the piece takes.
     pub(super) fn execute_prefill(
         &mut self,
-        id: RequestId,
-        tokens: usize,
+        item: &PrefillItem,
+        paced: bool,
         generated: &mut SmallVec<[(RequestId, i32); 16]>,
         retained: &mut SmallVec<[(RequestId, Arc<SequenceSnapshot>); 8]>,
         stopped: &mut SmallVec<[RequestId; 3]>,
         decisions: &mut SmallVec<[(RequestId, Vec<f32>); 2]>,
     ) -> Result<(), RuntimeError> {
+        let id = item.id;
         let mut seq = self
             .sequences
             .remove(&id)
             .ok_or(RuntimeError::UnknownRequest(id))?;
-        let end = seq.prefilled + tokens;
+        // Nothing of a draft head's reads a pass's rows by the pass's width.
+        let prefixes = seq.decision.is_some()
+            || paced && self.prefill.runs_prefixes() && seq.mtp.is_none() && seq.dflash.is_none();
+        let end = seq.prefilled + item.tokens as usize;
         let work = &seq.prompt[seq.prefilled..end];
         let mut offset = 0usize;
         let mut last_shape = 1usize;
@@ -303,16 +309,30 @@ impl Qwen35MoeRuntime {
                 .expect("resident sequence has state")
                 .position();
             let remaining = work.len() - offset;
-            // A decision prompt is scored once and never resumed, so it has
-            // no retention boundary to stop at and no reason to be cut into
-            // prebuilt widths: each piece runs whole, as a prefix of the
-            // narrowest pass that holds it (`Forward::run_prefix`). A piece
-            // holding image rows takes the prebuilt widths instead: those
-            // passes are the generation path's, and `run_prefix` refuses
-            // staged rows and per-token positions, which have not been
-            // checked at a partial width.
-            let whole = remaining.min(self.prefill_chunk);
-            let (width, pass_width) = if seq.decision.is_some()
+            // A piece may run whole, as a prefix of the narrowest pass that
+            // holds it (`Forward::run_prefix`), rather than cut into the
+            // prebuilt widths, each of which costs a pass's fixed part
+            // again. A decision prompt does: it is scored once and never
+            // resumed, so it has no retention boundary to stop at either.
+            // So does a piece beside decodes, whose length is whatever keeps
+            // the step short and hardly ever a prebuilt width: of Qwen3.6's
+            // 128 ms for 256 tokens, 70 are that fixed part. A prompt nobody
+            // decodes beside keeps the prebuilt widths, and its tokens with them:
+            // they do not depend on who else was there.
+            //
+            // A piece holding image rows takes the prebuilt widths always:
+            // `run_prefix` refuses staged rows and per-token positions,
+            // which have not been checked at a partial width.
+            let whole = if seq.decision.is_some() {
+                remaining.min(self.prefill_chunk)
+            } else {
+                let boundary = match self.retention_interval {
+                    0 => usize::MAX,
+                    interval => interval - position % interval,
+                };
+                remaining.min(self.prefill_chunk).min(boundary)
+            };
+            let (width, pass_width) = if prefixes
                 && self.prefix_pass_width(whole) != whole
                 && !chunk_overlaps_images(&seq.images, position, whole)
             {
@@ -426,7 +446,7 @@ impl Qwen35MoeRuntime {
                 rt.fwd.inject_context(&stream, 0, width, cache, position)?;
             }
             offset += width;
-            last_shape = width;
+            last_shape = pass_width;
             let position = seq
                 .state
                 .as_ref()
@@ -442,12 +462,12 @@ impl Qwen35MoeRuntime {
                 let sample_here = position == seq.prompt.len() && seq.sampler.is_some();
                 let next = if sample_here {
                     let mut sampler = seq.sampler.take().expect("sample_here checked it");
-                    let drawn = self.sample_prefill_output(&mut sampler, width);
+                    let drawn = self.sample_prefill_output(&mut sampler, pass_width);
                     seq.sampler = Some(sampler);
                     drawn?
                 } else {
                     let stream = Arc::clone(&self.stream);
-                    self.prefill_pass(width).sample_argmax(&stream)?
+                    self.prefill_pass(pass_width).sample_argmax(&stream)?
                 };
                 seq.next_token = Some(next);
                 let state = seq.state.as_ref().expect("resident sequence has state");

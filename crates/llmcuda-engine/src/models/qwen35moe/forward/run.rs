@@ -74,23 +74,25 @@ impl Forward {
     /// 877-token prompt costs eight passes, each re-reading every weight. Here
     /// every launch is sized to the piece: the gather, both mixers (handed
     /// exact-length views of their activations and scratch, so each length
-    /// check inside them still holds) and the dense feed-forward block (whose
-    /// device token count gates its launches, and whose fp16 projections take
-    /// the live rows). The state advances by the piece; [`Self::final_norm`]
+    /// check inside them still holds) and the feed-forward block (whose device
+    /// token count gates its launches, a mixture's as well as a dense one's,
+    /// and whose fp16 projections take the live rows). The state advances by the piece; [`Self::final_norm`]
     /// holds the piece's rows first, then stale ones; the logits are the
     /// piece's last row's.
     ///
     /// The piece runs with this pass's kernels. At `MMA_SPLIT_TOKENS` rows
     /// and above those are the kernels a pass of the piece's own width would
     /// take, and the result is that pass's to the bit (`tests/prefix_pass.rs`).
+    /// A mixture's narrower passes round differently from its wide ones; its
+    /// result is the full pass's first rows to the bit.
     /// Below it a pass built that narrow takes the small-batch GEMVs where
     /// this one takes the tensor cores: the same model at a different
     /// rounding, which is why the runtime decomposes such pieces instead.
     ///
-    /// Text-only, dense models only: a pass with image rows staged or
-    /// per-token rotary positions, a K2-Horizon pass, or a mixture of
-    /// experts is refused (those paths have not been checked at a partial
-    /// width), as is an empty piece or one longer than the pass.
+    /// Text only: a pass with image rows staged or per-token rotary
+    /// positions, or a K2-Horizon pass, is refused (those paths have not been
+    /// checked at a partial width), as is an empty piece or one longer than
+    /// the pass.
     pub fn run_prefix(
         &mut self,
         stream: &Arc<CudaStream>,
@@ -109,13 +111,18 @@ impl Forward {
                 "image rows or per-token positions",
             ));
         }
-        if self.k2_ops.is_some() || self.config.dense_ffn().is_none() {
-            return Err(ForwardError::PrefixUnsupported("not a dense text model"));
+        if !self.runs_prefixes() {
+            return Err(ForwardError::PrefixUnsupported("a K2-Horizon pass"));
         }
         self.active = n;
         let result = self.run_active(stream, state, token_ids, &mut |_, _, _| {});
         self.active = self.tokens;
         result
+    }
+
+    /// Whether [`Self::run_prefix`] covers this model.
+    pub fn runs_prefixes(&self) -> bool {
+        self.k2_ops.is_none()
     }
 
     fn run_tagged(

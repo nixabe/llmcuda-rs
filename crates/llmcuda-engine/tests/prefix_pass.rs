@@ -1,5 +1,11 @@
 //! A prompt piece run as the prefix of a wider pass (`Forward::run_prefix`)
-//! must be the pass of its own width, row for row.
+//! must be, row for row, for a dense model the pass of the piece's own
+//! width, and for a mixture of experts the full pass's first rows.
+//!
+//! Neither has the other's identity, with or without prefix runs. A mixture's
+//! passes under 1,024 rows take another router kernel and round otherwise. A
+//! dense model's rows round by how many run with them (seen on Clef-Flash:
+//! 64 rows of 2,048 differ by 0.03 at most).
 //!
 //! The prefix run sizes every launch to the piece and hands each block
 //! exact-length views of buffers built for more rows, so nothing about the
@@ -9,7 +15,7 @@
 //! computes them) — anything looser would hide a view that reads a stale row
 //! or a launch still sized to the buffer.
 //!
-//! Shapes: a cold piece that fills no tile evenly (877 of 1,024), a piece
+//! Shapes: a cold piece that fills no tile evenly (877 of 2,048), a piece
 //! continued by a second one through the same state (300 then 577 — the
 //! second attends to the first's keys and folds into its recurrent state),
 //! the smallest piece that is still on the tensor cores (`MMA_SPLIT_TOKENS`),
@@ -21,8 +27,8 @@
 //! to a cosine, not to the bit. The runtime never makes that trade — it
 //! decomposes such pieces — but the arithmetic is recorded here.
 //!
-//! Needs a dense model (`qwen35` or `clef`): `LLMCUDA_MODEL`, defaulting to
-//! Clef-Flash. SKIPS — reporting that it skipped — without a driver, a
+//! Any model of the family but K2-Horizon, a mixture of experts too:
+//! `LLMCUDA_MODEL`, defaulting to Clef-Flash. SKIPS — reporting that it skipped — without a driver, a
 //! supported device, or the file.
 
 use llmcuda_backend::Backend;
@@ -35,6 +41,7 @@ use llmcuda_cuda::device::{DeviceInfo, driver_available};
 use llmcuda_engine::DeviceWeights;
 use llmcuda_engine::models::qwen35moe::forward::{Forward, ForwardError, arena_holds_model_entry};
 use llmcuda_gguf::GgufFile;
+use llmcuda_model::K2Config;
 use llmcuda_model::config::ModelConfig;
 use llmcuda_model::weights::WeightSchema;
 
@@ -43,7 +50,7 @@ const DEFAULT_MODEL_PATH: &str = concat!(
     "/../../models/Clef-Flash-GGUF/Clef-Flash-Q8_0.gguf"
 );
 /// The wide pass every piece runs as a prefix of.
-const WIDTH: usize = 1024;
+const WIDTH: usize = 2048;
 
 fn setup() -> Option<(Arc<CudaContext>, GgufFile)> {
     if !driver_available() {
@@ -117,6 +124,7 @@ fn a_prefix_run_is_the_pass_of_its_own_width() {
     };
     let config = ModelConfig::from_gguf(&file).expect("a supported architecture");
     if config.dense_ffn().is_none() {
+        // Its narrower passes round differently: the test below is its gate.
         println!("SKIPPED: {} is not a dense model", config.architecture);
         return;
     }
@@ -144,7 +152,14 @@ fn a_prefix_run_is_the_pass_of_its_own_width() {
     .expect("wide pass");
 
     let tile = llmcuda_cuda::kernels::mma::MMA_SPLIT_TOKENS;
-    for pieces in [&[877][..], &[300, 577], &[tile], &[WIDTH], &[5]] {
+    for pieces in [
+        &[877][..],
+        &[300, 577],
+        &[640, 704, 704],
+        &[tile],
+        &[WIDTH],
+        &[5],
+    ] {
         let bitwise = pieces.iter().all(|&n| n >= tile);
         let total: usize = pieces.iter().sum();
         let ids = prompt(total, vocab);
@@ -202,8 +217,8 @@ fn a_prefix_run_refuses_what_it_does_not_cover() {
         return;
     };
     let config = ModelConfig::from_gguf(&file).expect("a supported architecture");
-    if config.dense_ffn().is_none() {
-        println!("SKIPPED: {} is not a dense model", config.architecture);
+    if config.has::<K2Config>() {
+        println!("SKIPPED: {} has no prefix run", config.architecture);
         return;
     }
     let stream = Cuda::default_stream(&ctx);
@@ -225,4 +240,57 @@ fn a_prefix_run_refuses_what_it_does_not_cover() {
         ));
     }
     assert_eq!(state.position(), 0, "a refused run advances nothing");
+}
+
+/// A partial run against the same rows of a full one, whose later rows are
+/// other tokens: rows only look back, so what follows them changes nothing
+/// but through the kernels.
+#[test]
+fn a_prefix_run_is_the_first_rows_of_the_full_pass() {
+    let Some((ctx, file)) = setup() else {
+        return;
+    };
+    let config = ModelConfig::from_gguf(&file).expect("a supported architecture");
+    if config.dense_ffn().is_some() || config.has::<K2Config>() {
+        println!("SKIPPED: {} is not such a mixture", config.architecture);
+        return;
+    }
+    let stream = Cuda::default_stream(&ctx);
+    let schema = WeightSchema::new(&config);
+    let directory = schema.resolve(&file).expect("schema resolves");
+    let (weights, _) =
+        DeviceWeights::load_where_entry(&ctx, &stream, &file, &directory, |role, ty| {
+            arena_holds_model_entry(&config, role, ty)
+        })
+        .expect("weights load");
+    let hidden = config.hidden_size as usize;
+    let vocab = config.vocab_size as usize;
+    let mut wide = Forward::new(
+        &ctx,
+        &stream,
+        &file,
+        &directory,
+        &weights,
+        config.clone(),
+        WIDTH,
+    )
+    .expect("wide pass");
+    let tile = llmcuda_cuda::kernels::mma::MMA_SPLIT_TOKENS;
+    let ids = prompt(WIDTH, vocab);
+    let mut state = wide.new_state(&stream, WIDTH).expect("state");
+    wide.run(&stream, &mut state, &ids, |_, _| {})
+        .expect("full run");
+    let full = read(&stream, wide.final_norm());
+    for n in [tile, 256, 640, 877, 1536, WIDTH - 1] {
+        let mut state = wide.new_state(&stream, WIDTH).expect("state");
+        wide.run_prefix(&stream, &mut state, &ids[..n])
+            .expect("prefix run");
+        let got = read(&stream, wide.final_norm());
+        let rows = n * hidden;
+        let (differ, max_abs) = compare(&got[..rows], &full[..rows]);
+        println!("{n} rows of {WIDTH}: {differ} of {rows} differ, max_abs {max_abs:.3e}");
+        assert_eq!(differ, 0, "the first {n} rows");
+        // What it left behind is a sequence of `n`: the rest goes on from it.
+        assert_eq!(state.position(), n);
+    }
 }

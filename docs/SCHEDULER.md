@@ -62,9 +62,30 @@ block.
   is two short passes, as is every one after it. Ending the grant at the
   boundary puts the prompt back on whole passes as soon as nobody decodes.
 
+- **A piece beside decodes is one pass where the runtime can do that.** Its
+  length is seldom a width there is a pass for, and split over several it pays
+  a pass's fixed cost for each. Passes that take any length up to their own
+  run it whole; so do `qwen35moe` and `qwen35` (`Forward::run_prefix`), but
+  not `k2-horizon`, nor a sequence with a draft head or image rows in the
+  piece.
+
 The limit is a target, not a guarantee: a step is not cut short once it runs,
 and one that carries a prompt deeper or a decode wider than the last few goes
 over by what they did not show.
+
+What the default buys and costs, on one RTX 8000: one session generates while
+another loads a prompt of 24,000–29,000 tokens, median of three.
+
+| Model | Pause between tokens, no limit | at 300 ms | Prompt loads, no limit | at 300 ms |
+| --- | --- | --- | --- | --- |
+| Qwen3.6-35B-A3B Q6_K_XL | 0.67 s, 0.92 at most | 0.29 s, 0.31 at most | 2,640 tok/s | 1,380 tok/s |
+| Swift-Qwen4 QUASAR Q4_K_M | 0.63 s, 0.71 at most | 0.29 s, 0.30 at most | 3,150 tok/s | 1,970 tok/s |
+| Muse Glimmer IQ4_XS | 1.8 s | 0.38 s, 0.43 at most | 1,150 tok/s | 650 tok/s |
+| Inkling 2 Mini Q4_K_XL | 1.4 s, 1.6 at most | 0.41 s, 0.77 at most | 1,360 tok/s | 620 tok/s |
+
+Muse and Inkling run at the floor: one block takes them longer than the
+limit. With nobody generating a prompt loads as fast with the limit as
+without.
 
 ## Rule 3: the budget-versus-block trap
 

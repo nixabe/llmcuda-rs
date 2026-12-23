@@ -603,13 +603,11 @@ cargo run -p llmcuda-cuda --bin probe    # device gate and milestone-00 spike
 cargo test --release -p llmcuda-hip                     # the HIP backend's conformance and kernel dialect
 ```
 
-`cargo test --workspace` builds the default features, which is the `cuda`
-engine and not the `hip` one. The engine's own tests under the other
-combinations are run by name — all of its integration tests belong to `cuda`
-and compile to nothing without it:
+`cargo test --workspace` builds the default features, which are both
+backends. The engine's own tests with one alone are run by name:
 
 ```sh
-cargo test --release -p llmcuda-engine --features hip --lib                # both backends in one build
+cargo test --release -p llmcuda-engine --no-default-features --features cuda
 cargo test --release -p llmcuda-engine --no-default-features --features hip
 ```
 

@@ -13,7 +13,7 @@ use tracing::warn;
 /// What the launched server is to serve on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum Backend {
-    /// CUDA when an NVIDIA driver answers, else HIP, as the server has it.
+    /// Every card that runs the model, as the server has it.
     #[default]
     Auto,
     /// `--backend cuda`.
@@ -254,7 +254,7 @@ pub fn resolve_binary(settings: &Profile) -> Result<PathBuf, String> {
         return sibling("llmcuda").ok_or_else(|| {
             format!(
                 "llmcuda{} is not beside the GUI; build it with `cargo build --release -p \
-                 llmcuda-server`, and for an AMD card add `--no-default-features --features hip`",
+                 llmcuda-server`",
                 std::env::consts::EXE_SUFFIX
             )
         });

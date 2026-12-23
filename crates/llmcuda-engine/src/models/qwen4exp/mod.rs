@@ -4,7 +4,7 @@
 //! `Qwen4State` — and differ in what their layers launch:
 //!
 //! - `cuda` reaches its projections, attention and
-//!   experts through the engine's blocks ([`crate::models::qwen35moe::block`]), tuned for
+//!   experts through the engine's blocks (`models::qwen35moe::block`), tuned for
 //!   Turing.
 //! - `hip` reads every
 //!   weight in the file's own block layout through `llmcuda_hip`'s `gq`

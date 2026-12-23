@@ -7,8 +7,7 @@ Zed's GPU-rendered UI framework, as published on crates.io (`gpui` and
 
 ```sh
 cargo build --release -p llmcuda-gui
-cargo build --release -p llmcuda-server                                        # CUDA host
-cargo build --release -p llmcuda-server --no-default-features --features hip   # AMD host
+cargo build --release -p llmcuda-server
 ./target/release/llmcuda-gui
 ```
 
@@ -29,8 +28,8 @@ GUI's executable for these reasons:
   and can start it again.
 - **Stopping frees everything.** The engine has no in-process shutdown that
   returns its VRAM and pinned host memory; ending the process does.
-- **One GUI for every build of the server.** Linking would mean a GUI built
-  for each choice of backends; launching means one that passes `--backend`.
+- **One GUI for every build of the server**, whichever backends it holds:
+  what the GUI chooses is `--backend`.
 - **The console is the real console.** What the GUI shows is exactly what
   `llmcuda` prints in a terminal, through `llmcuda_log`'s own formatting.
 

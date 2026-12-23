@@ -8,7 +8,10 @@ repository.workspace = true
 authors.workspace = true
 
 [features]
-default = ["cuda"]
+default = ["all"]
+# Every backend. Each finds its driver when the program runs, so one binary
+# serves on every host, and no vendor's SDK is needed to build it.
+all = ["cuda", "hip"]
 # The device backends, one feature each. They are independent: either, both
 # or neither may be on. A build serves each model on the backends that have
 # it (`models`), and with both a worker is on whichever its device is.

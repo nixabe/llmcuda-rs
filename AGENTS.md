@@ -143,12 +143,15 @@ edge.
 
 ### Device backends are features
 
-`llmcuda-engine` and `llmcuda-server` take one feature a backend: `cuda`, on
-by default, and `hip`. They are independent — either, both or neither.
+`llmcuda-engine` and `llmcuda-server` take one feature a backend, `cuda` and
+`hip`, and `all`, the default, is both. They are independent — either, both
+or neither. Which cards a build finds is asked when it runs, never when it
+is built.
 
-- **A backend is a choice per worker.** With both features on, one engine
-  can have workers on both; a worker's `DeviceId` says which it is on, and
-  `--backend` which the server uses. Nothing above the device thread asks:
+- **A backend is a choice per worker.** The server starts a worker on every
+  card whose backend runs the model, each sized for its own card
+  (`startup/fleet.rs`), or on one backend's with `--backend`. A worker's
+  `DeviceId` says which it is on, and nothing above the device thread asks:
   it holds the model through `ModelRuntime`. Workers of the two backends do
   not share prefixes.
 - **A model has a module a backend**: `models/<model>/{cuda,hip}`, each
@@ -178,7 +181,7 @@ by default, and `hip`. They are independent — either, both or neither.
 
   ```
   cargo clippy -p llmcuda-engine -p llmcuda-server --all-targets
-  cargo clippy -p llmcuda-engine -p llmcuda-server --all-targets --features hip
+  cargo clippy -p llmcuda-engine -p llmcuda-server --all-targets --no-default-features --features cuda
   cargo clippy -p llmcuda-engine -p llmcuda-server --all-targets --no-default-features --features hip
   cargo clippy -p llmcuda-engine -p llmcuda-server --all-targets --no-default-features
   ```

@@ -24,9 +24,12 @@ name = "kv_quality"
 required-features = ["cuda"]
 
 [features]
-default = ["cuda"]
+default = ["all"]
+# Every backend. Each finds its driver when the program runs, so one binary
+# serves on every host, and no vendor's SDK is needed to build it.
+all = ["cuda", "hip"]
 # The device backends, forwarded to the engine, where they are described.
-# Independent: with both, `--backend` picks one.
+# Independent: with both, the server takes the cards of both.
 cuda = ["serve", "llmcuda-engine/cuda", "dep:llmcuda-cuda", "dep:cudarc"]
 hip = ["serve", "llmcuda-engine/hip", "dep:llmcuda-hip"]
 # What serving on either backend needs: not to be turned on by itself.

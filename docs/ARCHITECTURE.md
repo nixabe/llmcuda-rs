@@ -105,10 +105,10 @@ types those calls pass around are unchanged. The contract is checked by
 
 A second implementation, `llmcuda-hip`'s `Hip`, answers the same contract
 with AMD's HIP runtime and runs the same conformance checks. Which backends a
-build holds is a feature each of `llmcuda-engine` and `llmcuda-server` —
-`cuda`, on by default, and `hip` — and the two are independent: either, both
-or neither. `llmcuda_engine::backends` lists every compiled-in backend's
-devices.
+build holds is a feature each of `llmcuda-engine` and `llmcuda-server`,
+`cuda` and `hip`, and the two are independent: either, both (`all`, the
+default) or neither. `llmcuda_engine::backends` lists every compiled-in
+backend's devices.
 
 One engine serves from either. A kernel set's launcher is one source in both
 kernel crates: `llmcuda-hip` supplies types of the CUDA driver's names
@@ -121,7 +121,16 @@ nothing is a backend's: a worker's `DeviceId` names the device, its thread
 holds the model as a `ModelRuntime`, and a snapshot's page-locked buffers
 are opened by the backend that took them. So a process may have workers on
 both; they share an engine, a router and an HTTP surface, and not their
-prefixes, which are filed apart by backend. Which models run on HIP is in
+prefixes, which are filed apart by backend.
+
+The server does that by itself (`llmcuda-server/src/startup/fleet.rs`). It
+asks every backend whose driver is on the host for its cards, reads the model
+as each of them would serve it, and leaves out, saying why, a backend that
+does not run the model or one of the options given, a card its kernels do not
+run on, and a card the weights do not fit. The cards that remain have a
+worker each, with a context of its own: the one asked for, or as much of it
+as the card holds where another holds it all. The router sends a request
+only where it fits. Which models run on HIP is in
 [TOOLCHAIN.md](TOOLCHAIN.md#hip-the-amd-backend).
 
 Four things still talk to the driver directly, each because it is about the

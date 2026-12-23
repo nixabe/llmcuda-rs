@@ -72,6 +72,37 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
 
+  # The workspace job builds the default, `all`: both device backends. Each
+  # alone, and neither, are builds of their own, whose gating is attributes
+  # and `required-features` and breaks without a sign in the default one.
+  backends:
+    name: backend ${{ matrix.backend }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [cuda, hip, none]
+    env:
+      FEATURES: --no-default-features ${{ matrix.backend != 'none' && format('--features {0}', matrix.backend) || '' }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rustfmt, clippy, rust-src
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: cargo clippy -p llmcuda-engine -p llmcuda-server --all-targets $FEATURES -- -D warnings
+
+      - name: Tests
+        run: cargo test --release -p llmcuda-engine -p llmcuda-server --lib --bins $FEATURES
+
+      - name: The server's binary
+        if: matrix.backend != 'none'
+        run: cargo build --release -p llmcuda-server --bin llmcuda $FEATURES
+
   # Local design drafts must never enter the tree; likewise
   # model weights, which are 32 GB.
   hygiene:

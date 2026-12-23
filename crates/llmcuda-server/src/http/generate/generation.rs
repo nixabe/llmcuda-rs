@@ -1,67 +1,28 @@
-//! The one generation path all three dialects go through.
-//!
-//! Everything above this file is a wire format. This is where a tokenized
-//! prompt becomes an admitted request, and where the scheduler's token stream
-//! becomes text: incremental detokenization, stop sequences, and the split
-//! between the model's reasoning span and its answer.
+//! One request, from its placement to its last chunk.
 
 use std::collections::{HashMap, VecDeque};
-use std::hash::{BuildHasher, Hasher, RandomState};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use axum::http::StatusCode;
 use llmcuda_engine::{Engine, SamplingParams};
 use llmcuda_sched::request::{NewRequest, RequestId};
-use tokenizers::Tokenizer;
 use tokio::sync::mpsc;
 use tracing::debug;
 
-use super::AppState;
-use super::error::{ApiError, Dialect};
-use super::tools::{ParsedToolCall, ToolCallParser, ToolEvent, parse_atem_call};
-
-/// What the scheduler thread sends to a waiting client.
-pub(crate) enum ClientEvent {
-    Token(i32),
-    /// A decision request's scores, one per option, sent before its `Done`.
-    Decision(Vec<f32>),
-    Done(EngineFinish),
-    Error(String),
-}
-
-/// Why the engine stopped generating. The engine knows about two reasons; a
-/// stop sequence is recognized here, above it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum EngineFinish {
-    Eos,
-    Length,
-}
-
-/// Why generation ended, as reported to the client.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Finish {
-    /// The model emitted its end-of-turn token.
-    EndOfTurn,
-    /// `max_tokens` was reached first.
-    Length,
-    /// One of the caller's stop sequences appeared in the output.
-    StopSequence(String),
-}
-
-/// A piece of decoded output, routed to the span it belongs to.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) enum Chunk {
-    Reasoning(String),
-    Text(String),
-    ToolCall(ParsedToolCall),
-}
+use super::super::AppState;
+use super::super::error::{ApiError, Dialect};
+use super::super::tools::{ParsedToolCall, ToolCallParser, ToolEvent, parse_atem_call};
+use super::events::{
+    BlockState, Chunk, ClientEvent, Collected, EngineFinish, Finish, parse_block_call,
+};
+use super::text::{Detokenizer, earliest_stop, held_back_len};
 
 /// A prompt that has already been templated and tokenized.
 pub(crate) struct GenerationSpec {
     pub(crate) prompt: Vec<u32>,
     /// Preprocessed images paired with their pad spans in `prompt`, built by
-    /// `super::vision::expand_images`. Empty for a text-only request.
+    /// `super::super::vision::expand_images`. Empty for a text-only request.
     pub(crate) images: Vec<llmcuda_engine::image::SequenceImage>,
     pub(crate) max_tokens: u32,
     pub(crate) stop: Vec<String>,
@@ -83,90 +44,18 @@ pub(crate) struct GenerationSpec {
     pub(crate) constraint: Option<Box<llmcuda_grammar::ToolConstraint>>,
 }
 
-/// The serving defaults a silent request samples with, set at startup by
-/// `--temperature`, `--top-p`, `--min-p`, and `--top-k`.
-#[derive(Debug, Clone, Copy)]
-pub struct SamplingDefaults {
-    pub temperature: f32,
-    pub top_p: f32,
-    pub min_p: f32,
-    pub top_k: u32,
-}
-
-/// Resolve a request's sampling fields against the server defaults,
-/// refusing values that cannot mean what the caller intended.
-///
-/// `top_p == 0` degenerates to argmax by the nucleus definition (the
-/// smallest set reaching zero mass is the single most likely token), and
-/// `min_p == 1` keeps only tokens as likely as the most likely one; both are
-/// what some clients mean by them, so they are accepted rather than refused
-/// and served on the greedy path.
-pub(crate) fn resolve_sampling(
-    dialect: Dialect,
-    defaults: SamplingDefaults,
-    temperature: Option<f32>,
-    top_p: Option<f32>,
-    top_k: Option<u32>,
-    min_p: Option<f32>,
-    seed: Option<i64>,
-) -> Result<SamplingParams, ApiError> {
-    let temperature = temperature.unwrap_or(defaults.temperature);
-    if !temperature.is_finite() || !(0.0..=2.0).contains(&temperature) {
-        return Err(ApiError::bad_request(
-            dialect,
-            format!("`temperature` must be between 0 and 2, got {temperature}"),
-        ));
-    }
-    let top_p = top_p.unwrap_or(defaults.top_p);
-    if !top_p.is_finite() || !(0.0..=1.0).contains(&top_p) {
-        return Err(ApiError::bad_request(
-            dialect,
-            format!("`top_p` must be between 0 and 1, got {top_p}"),
-        ));
-    }
-    let min_p = min_p.unwrap_or(defaults.min_p);
-    if !min_p.is_finite() || !(0.0..=1.0).contains(&min_p) {
-        return Err(ApiError::bad_request(
-            dialect,
-            format!("`min_p` must be between 0 and 1, got {min_p}"),
-        ));
-    }
-    let params = SamplingParams {
-        temperature,
-        top_k: top_k.unwrap_or(defaults.top_k),
-        top_p,
-        min_p,
-        // An unpinned seed still needs to differ between requests, or two
-        // identical prompts would stream identical "random" answers.
-        seed: seed.map(|seed| seed as u64).unwrap_or_else(|| {
-            let mut hasher = RandomState::new().build_hasher();
-            hasher.write_u64(0);
-            hasher.finish()
-        }),
-    };
-    // Normalize every greedy spelling to the one the engine's fast path
-    // matches on.
-    Ok(
-        if params.is_greedy() || params.top_p == 0.0 || params.min_p >= 1.0 {
-            SamplingParams::GREEDY
-        } else {
-            params
-        },
-    )
-}
-
 /// Cancels its request unless generation reached a terminal state first.
 ///
 /// This is what makes a dropped HTTP connection release engine capacity: the
 /// stream body owns the [`Generation`], which owns this.
-struct RequestGuard {
+pub(super) struct RequestGuard {
     id: RequestId,
     engine: Arc<Engine>,
     armed: bool,
 }
 
 impl RequestGuard {
-    fn new(id: RequestId, engine: Arc<Engine>) -> Self {
+    pub(super) fn new(id: RequestId, engine: Arc<Engine>) -> Self {
         Self {
             id,
             engine,
@@ -196,101 +85,14 @@ impl Drop for RequestGuard {
     }
 }
 
-/// Turns a token stream into a text stream, one token at a time.
-///
-/// A byte-level BPE token is not a string: a multi-byte character can span
-/// two tokens, and decoding each token alone yields replacement characters at
-/// the seam. So each step decodes a short window ending at the new token and
-/// emits only what that window added, which is the standard incremental
-/// scheme. The window bounds the work, so the cost per token does not grow
-/// with the length of the response.
-struct Detokenizer {
-    tokenizer: Arc<Tokenizer>,
-    tokens: Vec<u32>,
-    prefix_offset: usize,
-    read_offset: usize,
-}
-
-impl Detokenizer {
-    fn new(tokenizer: Arc<Tokenizer>, capacity: usize) -> Self {
-        Self {
-            tokenizer,
-            tokens: Vec::with_capacity(capacity),
-            prefix_offset: 0,
-            read_offset: 0,
-        }
-    }
-
-    fn decode(&self, range: std::ops::Range<usize>) -> String {
-        self.tokenizer
-            .decode(&self.tokens[range], false)
-            .unwrap_or_default()
-    }
-
-    fn push(&mut self, token: u32) -> String {
-        self.tokens.push(token);
-        let prefix = self.decode(self.prefix_offset..self.read_offset);
-        let whole = self.decode(self.prefix_offset..self.tokens.len());
-        // A trailing replacement character means the window ends mid-character
-        // and the next token will complete it; hold everything back until it
-        // does.
-        if whole.len() <= prefix.len() || whole.ends_with('\u{fffd}') {
-            return String::new();
-        }
-        let delta = whole
-            .strip_prefix(prefix.as_str())
-            .map_or(whole.clone(), str::to_owned);
-        self.prefix_offset = self.read_offset;
-        self.read_offset = self.tokens.len();
-        delta
-    }
-}
-
-/// The longest suffix of `text` that is a proper prefix of some stop
-/// sequence, and so cannot be emitted yet without risking a stop sequence
-/// being split across two chunks.
-fn held_back_len(text: &str, stop: &[impl AsRef<str>]) -> usize {
-    let mut held = 0;
-    for sequence in stop {
-        let sequence = sequence.as_ref();
-        for (end, _) in sequence.char_indices().skip(1) {
-            if text.len() >= end && text.is_char_boundary(text.len() - end) {
-                let candidate = &text[text.len() - end..];
-                if candidate == &sequence[..end] {
-                    held = held.max(end);
-                }
-            }
-        }
-    }
-    held
-}
-
-/// Where the earliest stop sequence begins in `text`, and which one it was.
-fn earliest_stop<'a>(text: &str, stop: &'a [String]) -> Option<(usize, &'a str)> {
-    stop.iter()
-        .filter_map(|sequence| {
-            text.find(sequence.as_str())
-                .map(|at| (at, sequence.as_str()))
-        })
-        .min_by_key(|&(at, _)| at)
-}
-
-/// Everything a completed, non-streaming response carries.
-#[derive(Debug, Default)]
-pub(crate) struct Collected {
-    pub(crate) reasoning: String,
-    pub(crate) text: String,
-    pub(crate) tool_calls: Vec<ParsedToolCall>,
-}
-
 /// One in-flight response.
 pub(crate) struct Generation {
     id: RequestId,
     guard: RequestGuard,
     receiver: mpsc::UnboundedReceiver<ClientEvent>,
     detokenizer: Detokenizer,
-    dialect: Dialect,
-    stop: Vec<String>,
+    pub(super) dialect: Dialect,
+    pub(super) stop: Vec<String>,
     /// Text decoded but not yet emitted, because it might turn out to be the
     /// beginning of a stop sequence.
     pending: String,
@@ -299,11 +101,11 @@ pub(crate) struct Generation {
     think_close: Option<i32>,
     /// Set for a model that frames its reply in typed blocks; then the
     /// block tokens open and close the reasoning span, and are not text.
-    blocks: Option<super::BlockMarkup>,
+    blocks: Option<super::super::BlockMarkup>,
     /// Set for a model that frames its reply as messages to recipients;
     /// then the message tokens open and close spans, and a header names the
     /// span the message's text belongs to.
-    headers: Option<super::HeaderMarkup>,
+    headers: Option<super::super::HeaderMarkup>,
     /// With tools offered to a header model: each tool's parameters and
     /// whether each is a string, which its calls' values are typed by.
     header_schemas: Option<HashMap<String, HashMap<String, bool>>>,
@@ -319,53 +121,14 @@ pub(crate) struct Generation {
     trim_span_start: bool,
     prompt_tokens: usize,
     completion_tokens: usize,
-    finish: Option<Finish>,
+    pub(super) finish: Option<Finish>,
     drained: bool,
     /// `Some` scans answer text for `<tool_call>` blocks; taken (and flushed)
     /// exactly once, when the token stream ends.
     tool_parser: Option<ToolCallParser>,
     /// Chunks the tool parser produced beyond the one being returned now.
     queued: VecDeque<Chunk>,
-    tool_calls: usize,
-}
-
-/// Where a block model's reply is, for the tool call block.
-enum BlockState {
-    /// In a thinking or text block, or between blocks.
-    Content,
-    /// After a block header, before its content type: a function name, if
-    /// the block turns out to be a tool call.
-    Header(String),
-    /// In a tool call's JSON body.
-    ToolBody { name: String, body: String },
-}
-
-impl BlockState {
-    /// What an unfinished tool call had produced, as the text it was.
-    fn take_raw(&mut self) -> Option<String> {
-        match std::mem::replace(self, Self::Content) {
-            Self::ToolBody { name, body } => Some(name + &body),
-            Self::Header(_) | Self::Content => None,
-        }
-    }
-}
-
-/// A tool call block's body: `{"name": NAME, "args": {..}}`. The name is
-/// the JSON's, as in llama.cpp's parser (common/parsers/inkling.cpp), not
-/// the one the header repeats.
-fn parse_block_call(body: &str) -> Option<ParsedToolCall> {
-    let serde_json::Value::Object(mut call) = serde_json::from_str(body.trim()).ok()? else {
-        return None;
-    };
-    let serde_json::Value::String(name) = call.remove("name")? else {
-        return None;
-    };
-    let arguments = match call.remove("args") {
-        Some(serde_json::Value::Object(arguments)) => arguments,
-        None => serde_json::Map::new(),
-        Some(_) => return None,
-    };
-    Some(ParsedToolCall { name, arguments })
+    pub(super) tool_calls: usize,
 }
 
 impl Generation {
@@ -913,6 +676,3 @@ impl Generation {
         Ok(collected)
     }
 }
-
-#[cfg(test)]
-mod tests;

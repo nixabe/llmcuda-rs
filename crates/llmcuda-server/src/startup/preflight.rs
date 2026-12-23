@@ -6,18 +6,17 @@ use std::time::Duration;
 
 use llmcuda_cache::config::CacheConfig;
 use llmcuda_engine::Speculation;
-use llmcuda_engine::backends::{self, Card};
+use llmcuda_engine::backends;
 use llmcuda_engine::models::images::ImageInput;
-use llmcuda_engine::models::{ModelSpec, ServingOptions, VramPlan};
-use llmcuda_model::{DeviceBackend, Features, ModelConfig, budget, verify};
+use llmcuda_engine::models::{ModelSpec, ServingOptions};
+use llmcuda_model::{DeviceBackend, Features, ModelConfig, verify};
 use llmcuda_sched::config::SchedulerConfig;
 use llmcuda_server::cli::{Args, SpecType};
-use llmcuda_server::size;
 use tracing::{error, info, warn};
 
 use super::arguments::{gate_mtp, resolve_speculation};
 use super::model::{Model, read_model, serving_options};
-use crate::checks;
+use crate::checks::{self, Refusal};
 
 /// `--token-budget` when it is not given, for every model but a decision one.
 const DEFAULT_TOKEN_BUDGET: u32 = 4096;
@@ -39,18 +38,27 @@ pub(crate) struct Served {
     pub(crate) name: String,
 }
 
-/// The backend to serve on.
-pub(crate) fn backend(args: &Args) -> Checked<DeviceBackend> {
-    let backend = args.backend.unwrap_or_else(backends::preferred);
-    if !backends::compiled().contains(&backend.flag()) {
+/// The backends to look for cards on: the one asked for, or every one of
+/// this build whose driver is on the host. Where none is, the first of the
+/// build, for the rest of the preflight to be read before the devices fail it.
+pub(crate) fn backends(args: &Args) -> Checked<Vec<DeviceBackend>> {
+    let Some(asked) = args.backend else {
+        let found = backends::available();
+        return Ok(if found.is_empty() {
+            vec![backends::preferred()]
+        } else {
+            found
+        });
+    };
+    if !backends::compiled().contains(&asked.flag()) {
         error!(
             "backend          FAIL — --backend {}: this build has {}",
-            backend.flag(),
+            asked.flag(),
             backends::compiled().join(", ")
         );
         return Err(ExitCode::FAILURE);
     }
-    Ok(backend)
+    Ok(vec![asked])
 }
 
 /// The arguments no model has a say in.
@@ -96,7 +104,8 @@ pub(crate) fn arguments(args: &Args) -> Checked<()> {
 
 /// Read the model and settle how it is served, or refuse what it does not
 /// take. An MTP drafter the file lacks is turned off in `args`.
-pub(crate) fn model(args: &mut Args, backend: DeviceBackend) -> Checked<Served> {
+pub(crate) fn model(args: &mut Args, backend: DeviceBackend) -> Result<Served, Refusal> {
+    let refuse = |section, why| Err(Refusal { section, why });
     // Read rather than assumed, because `qwen35moe` and `qwen35` have the
     // same tensor *names* for the mixer and would otherwise fail deep in the
     // weight resolver with a wall of shape mismatches instead of one line
@@ -110,22 +119,15 @@ pub(crate) fn model(args: &mut Args, backend: DeviceBackend) -> Checked<Served> 
         weight_bytes,
     } = match read_model(&args.model, backend) {
         Ok(model) => model,
-        Err(e) => {
-            error!("model            FAIL — {e}");
-            return Err(ExitCode::FAILURE);
-        }
+        Err(e) => return refuse("model", e),
     };
     if let Some(refusal) = checks::refusal(args, &model, &features, backend) {
-        error!("{:<16} FAIL — {}", refusal.section, refusal.why);
-        return Err(ExitCode::FAILURE);
+        return Err(refusal);
     }
     gate_mtp(args, has_mtp);
     let (draft_tokens, speculation) = match resolve_speculation(args) {
         Ok(resolved) => resolved,
-        Err(failure) => {
-            error!("speculation      FAIL — {failure}");
-            return Err(ExitCode::FAILURE);
-        }
+        Err(failure) => return refuse("speculation", failure),
     };
     // The serving choices the model keeps among its settings, the KV formats
     // first: page bytes, the VRAM budget, snapshot sizes and every worker's
@@ -134,8 +136,7 @@ pub(crate) fn model(args: &mut Args, backend: DeviceBackend) -> Checked<Served> 
     model.kv_cache = options.kv_cache;
     let mut notes = Vec::new();
     if let Err(why) = spec.configure(&mut model, &options, &mut notes) {
-        error!("model            FAIL — {}: {why}", model.architecture);
-        return Err(ExitCode::FAILURE);
+        return refuse("model", format!("{}: {why}", model.architecture));
     }
     for note in &notes {
         info!("{note}");
@@ -148,7 +149,9 @@ pub(crate) fn model(args: &mut Args, backend: DeviceBackend) -> Checked<Served> 
         .clone()
         .or(file_name)
         .unwrap_or_else(|| model.name.to_owned());
-    describe(&model)?;
+    if let Err(e) = verify::check_config(&model) {
+        return refuse("model", e.to_string());
+    }
     Ok(Served {
         spec,
         features,
@@ -161,18 +164,12 @@ pub(crate) fn model(args: &mut Args, backend: DeviceBackend) -> Checked<Served> 
     })
 }
 
-/// The model's shape, checked against itself.
-fn describe(model: &ModelConfig) -> Checked<()> {
-    match verify::check_config(model) {
-        Ok(()) => info!(
-            "model            {} ({}) — config self-consistent",
-            model.name, model.architecture
-        ),
-        Err(e) => {
-            error!("model            FAIL — {e}");
-            return Err(ExitCode::FAILURE);
-        }
-    }
+/// Report the model's shape, which [`model`] has checked against itself.
+pub(crate) fn describe(model: &ModelConfig) {
+    info!(
+        "model            {} ({}) — config self-consistent",
+        model.name, model.architecture
+    );
     info!(
         "                 {} layers ({} attention, {} GDN), {}, vocab {}",
         model.num_layers,
@@ -184,7 +181,6 @@ fn describe(model: &ModelConfig) -> Checked<()> {
         },
         model.vocab_size
     );
-    Ok(())
 }
 
 /// The image input of the projector given, if one is.
@@ -192,22 +188,18 @@ pub(crate) fn projector(
     args: &Args,
     backend: DeviceBackend,
     served: &Served,
-) -> Checked<Option<Box<dyn ImageInput>>> {
-    match args
-        .mmproj
+) -> Result<Option<Box<dyn ImageInput>>, Refusal> {
+    args.mmproj
         .as_ref()
         .map(|path| {
             let file = llmcuda_gguf::GgufFile::open(path).map_err(|e| e.to_string())?;
             served.spec.image_input(backend, &file, &served.model)
         })
         .transpose()
-    {
-        Ok(input) => Ok(input),
-        Err(e) => {
-            error!("vision           FAIL — {e}");
-            Err(ExitCode::FAILURE)
-        }
-    }
+        .map_err(|why| Refusal {
+            section: "vision",
+            why,
+        })
 }
 
 /// The cache's geometry. Construction enforces that the retention interval is
@@ -402,75 +394,4 @@ fn drafting(args: &Args, sched: &SchedulerConfig) -> String {
             sched.draft_tokens_per_step(),
         ),
     }
-}
-
-/// The devices, one worker each.
-pub(crate) fn devices(backend: DeviceBackend) -> Checked<Vec<Card>> {
-    info!("");
-    if !backends::driver_available(backend) {
-        warn!("devices          SKIPPED — no {backend} driver on this host");
-        warn!("\nPreflight incomplete: host-side configuration is valid, but the");
-        info!("device fleet was not checked. This is not a passing preflight.");
-        return Err(ExitCode::FAILURE);
-    }
-
-    let devices = match backends::cards(backend) {
-        Ok(cards) => cards,
-        Err(e) => {
-            error!("devices          FAIL — {e}");
-            return Err(ExitCode::FAILURE);
-        }
-    };
-    info!(
-        "devices          {} × {} ({})",
-        devices.len(),
-        devices[0].name,
-        devices[0].summary
-    );
-    Ok(devices)
-}
-
-/// The VRAM budget, against the card's measured memory.
-pub(crate) fn vram(args: &Args, served: &Served, card: &Card) -> Checked<()> {
-    let mut plan = VramPlan {
-        budget: budget::vram_budget(
-            &served.model,
-            u64::from(args.total_context),
-            args.slots_per_worker,
-            served.weight_bytes,
-        ),
-        notes: Vec::new(),
-        vision_noted: false,
-    };
-    if let Err(e) = served
-        .spec
-        .plan_vram(&served.model, &served.options, &mut plan)
-    {
-        error!("vram             FAIL — {e}");
-        return Err(ExitCode::FAILURE);
-    }
-    for note in &plan.notes {
-        info!("{note}");
-    }
-    let vram = plan.budget;
-    let usable = card.total_memory;
-    let headroom = vram.headroom_bytes(usable);
-    info!(
-        "\nvram             {:.2} GiB of {:.2} GiB measured — {:.2} GiB headroom",
-        size::gib(vram.total_bytes()),
-        size::gib(usable),
-        headroom as f64 / (1024.0 * 1024.0 * 1024.0)
-    );
-    if plan.vision_noted {
-        // Counted, or said not to be, above.
-    } else if args.mmproj.is_some() {
-        info!("                 (excludes the mmproj vision tower, loaded per worker)");
-    } else {
-        info!("                 (text-only; excludes the ~1.5 GiB vision encoder)");
-    }
-    if headroom < 0 {
-        error!("\nPreflight failed: this configuration does not fit in VRAM.");
-        return Err(ExitCode::FAILURE);
-    }
-    Ok(())
 }

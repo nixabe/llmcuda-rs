@@ -70,7 +70,7 @@ pub fn log_flag_help() -> String {
 // `--log-level` is absent on purpose: `init_from_args` in `llmcuda_log` strips it
 // from the argument list before clap runs, so every binary in the workspace
 // parses it identically. It is appended to `--help` via `log_flag_help`.
-#[derive(Parser)]
+#[derive(Clone, Parser)]
 #[command(
     name = "llmcuda",
     version,
@@ -82,8 +82,8 @@ pub struct Args {
     #[arg(short, long, env = "LLMCUDA_MODEL", default_value = DEFAULT_MODEL_PATH)]
     pub model: PathBuf,
 
-    /// Backend to serve on. Without it, the first of cuda and hip that this
-    /// build has and this host has a driver for
+    /// Serve on the cards of this backend alone. Without it, on every card
+    /// of the host that can run the model, NVIDIA's and AMD's together
     #[arg(long, env = "LLMCUDA_BACKEND", value_parser = backend_parser())]
     pub backend: Option<DeviceBackend>,
 

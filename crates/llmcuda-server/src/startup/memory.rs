@@ -164,12 +164,16 @@ cache ram        {:.2} GiB — per worker, {} checkpoints of a sequence's recurr
     }
 }
 
-/// The prefix cache's arena, from `--cache-ram` or what the host can spare.
+/// The prefix cache's arena of one of `workers`, with `total_context`
+/// positions, from `--cache-ram` or what the host can spare. With `report`,
+/// the preflight's account of it.
 pub(crate) fn prefix_arena(
     args: &Args,
     served: &Served,
+    total_context: u32,
     retention_interval: usize,
     workers: usize,
+    report: bool,
 ) -> SnapshotArenaSize {
     let decisions = served.features.decisions;
     // Sized before anything is allocated, so the preflight can say what the
@@ -195,7 +199,7 @@ pub(crate) fn prefix_arena(
     // re-prefills from zero. Measured with three growing conversations on one
     // card: 24 slots gave 0% prefix reuse on every request and 319 s of wall
     // clock; 119 slots gave 73-86% and 133 s.
-    let per_slot_context = (args.total_context / args.slots_per_worker.max(1)) as usize;
+    let per_slot_context = (total_context / args.slots_per_worker.max(1)) as usize;
     let full_coverage = SnapshotArenaSize::covering(
         sequences * per_slot_context.div_ceil(retention_interval.max(1)),
         sequences,
@@ -243,6 +247,9 @@ pub(crate) fn prefix_arena(
             full_coverage,
         ),
     };
+    if !report {
+        return arena;
+    }
     if served.features.reuse == PrefixReuse::Checkpoints {
         report_checkpoints(
             arena.states,

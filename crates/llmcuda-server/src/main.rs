@@ -4,18 +4,18 @@
 //! cargo run -p llmcuda-server -- --help
 //! ```
 //!
-//! Startup first runs the preflight: validate the model configuration, check
-//! the device fleet against the sm_75 gate, derive the VRAM and bandwidth
-//! budgets, construct the two-group cache geometry, and construct the
-//! scheduler — which is where the token-budget rule is enforced. Only then
-//! does the HTTP surface come up.
+//! Startup first runs the preflight, for each backend with a driver on the
+//! host: validate the model configuration, construct the two-group cache
+//! geometry and the scheduler — which is where the token-budget rule is
+//! enforced — and find the cards the engine's kernels run on. Then each card
+//! is given the context its memory holds. Only then does the HTTP surface
+//! come up.
 //!
-//! That ordering is the point. Three of the project's design rules are
+//! That ordering is the point. Two of the project's design rules are
 //! enforced by construction (`SchedulerConfig::new` rejects a budget at or
 //! below the block size; `CacheConfig::new` rejects a misaligned retention
-//! interval; the device gate rejects a heterogeneous fleet), so command-line
-//! arguments feed those constructors directly and an invalid combination
-//! fails preflight instead of serving. The arguments are documented in
+//! interval), so command-line arguments feed those constructors directly and
+//! an invalid combination fails preflight instead of serving. The arguments are documented in
 //! `docs/CLI.md`.
 
 mod checks;
@@ -25,9 +25,9 @@ mod tokenizer;
 
 use std::process::ExitCode;
 
-use llmcuda_engine::{DeviceId, Engine, RouterConfig};
+use llmcuda_engine::{Engine, RouterConfig};
 use startup::preflight::{self, Checked};
-use startup::{expand_two_letter_shorts, launch, parse_args, prefix_arena};
+use startup::{expand_two_letter_shorts, fleet, launch, parse_args};
 use tracing::{error, info};
 
 fn main() -> ExitCode {
@@ -40,48 +40,45 @@ fn main() -> ExitCode {
 /// The preflight, in the order its report reads, then the server.
 fn run() -> Checked<()> {
     let rest = llmcuda_log::init_from_args();
-    let mut args = parse_args(expand_two_letter_shorts(rest));
+    let args = parse_args(expand_two_letter_shorts(rest));
 
     info!("llmcuda preflight\n");
-    let backend = preflight::backend(&args)?;
+    let backends = preflight::backends(&args)?;
     preflight::arguments(&args)?;
-    let served = preflight::model(&mut args, backend)?;
-    let projector = preflight::projector(&args, backend, &served)?;
-    let cache = preflight::cache(&served.model)?;
-    let sched = preflight::scheduler(&args, &cache, &served)?;
-    // The only part that can be skipped, and before the VRAM budget, so
-    // headroom is computed against this card's measured memory rather than a
-    // hardcoded assumption.
-    let devices = preflight::devices(backend)?;
-    preflight::vram(&args, &served, &devices[0])?;
+    let sides = fleet::sides(&args, &backends)?;
 
-    // One worker per device, sharing one prefix tree.
-    let attention_blocks = args.total_context / cache.attention_block_size();
-    let retention_interval = cache.gdn_retention_interval() as usize;
-    let ids: Vec<DeviceId> = devices.iter().map(|card| card.id).collect();
-    let engine = Engine::new(
-        &ids,
-        cache,
-        sched,
-        attention_blocks,
-        args.slots_per_worker,
-        RouterConfig::balanced(),
-    );
-    info!(
-        "\nengine           {} workers, {} attention blocks each, one shared prefix tree",
-        engine.worker_count(),
-        attention_blocks
-    );
+    // One worker per card, those of one backend sharing one prefix tree.
+    let workers = fleet::workers(&sides)?;
+    let engine = Engine::with_workers(workers.plans.clone(), RouterConfig::balanced());
+    info!("");
+    for (index, plan) in workers.plans.iter().enumerate() {
+        info!(
+            "{:<16} worker {index} on {}, {} attention blocks",
+            if index == 0 { "engine" } else { "" },
+            plan.device,
+            plan.attention_blocks
+        );
+    }
 
-    let arena = prefix_arena(&args, &served, retention_interval, engine.worker_count());
     info!("\nloading           {}", args.model.display());
-    let serving = launch::serving(&args, &served, projector.as_deref(), arena);
-    if let Err((worker, failure)) = engine.bind_devices(&args.model, served.model, serving) {
+    if let Err((worker, failure)) = engine.bind_each(&args.model, workers.serving) {
         error!("worker {worker} failed to load: {failure}");
         return Err(ExitCode::FAILURE);
     }
+    // Of what the backends differ in, a request may ask only for what all of
+    // them serve: it can go to any card. That is video, among their projectors.
+    let served = &sides[0].served;
+    let (decisions, needs_template, name) = (
+        served.features.decisions,
+        served.features.needs_template,
+        served.name.clone(),
+    );
+    let projector = sides
+        .into_iter()
+        .filter_map(|side| side.projector)
+        .min_by_key(|projector| projector.video().is_some());
     let (tokenizer, grammar_vocab) = launch::vocabulary(&args.model)?;
-    let jinja_required = args.jinja || served.features.needs_template;
+    let jinja_required = args.jinja || needs_template;
     let chat_template = launch::chat_template(&args, jinja_required)?;
     let address = format!("{}:{}", args.host, args.port);
     let runtime = match tokio::runtime::Runtime::new() {
@@ -94,7 +91,7 @@ fn run() -> Checked<()> {
     let server = http::ServerConfig {
         api_key: args.api_key,
         mcp_config: args.mcp_servers_config,
-        model: served.name,
+        model: name,
         default_max_tokens: args.max_tokens,
         default_reasoning: !args.no_reasoning,
         sampling_defaults: http::SamplingDefaults {
@@ -110,7 +107,7 @@ fn run() -> Checked<()> {
         grammar_vocab,
         chat_template,
         jinja_required,
-        decisions: served.features.decisions,
+        decisions,
         decision_max_length: args.decision_max_tokens as usize,
     };
     match runtime.block_on(http::serve(engine, tokenizer, &address, server)) {

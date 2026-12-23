@@ -48,7 +48,7 @@ does not quietly become "accept every caller".
 | Flag | Env | Default | Meaning |
 | --- | --- | --- | --- |
 | `-m, --model <PATH>` | `LLMCUDA_MODEL` | `models/Qwen3.6-35B-A3B-GGUF/Qwen3.6-35B-A3B-UD-Q6_K_XL.gguf`, relative to the working directory | GGUF model file to load. The architecture comes from the file's own `general.architecture`: `qwen35moe` (Qwen3.6-35B-A3B), `qwen35` (Qwen3.8-27B), `k2-horizon` (K2-Horizon-MoVA-36B-A4B, Q4_K_M or Q6_K) and `clef` (Clef-Flash, a decision model served on `/v1/systemone` only) are implemented, and anything else is refused at preflight by name rather than guessed at. Other quantizations of the two Qwen models are fine. |
-| `--backend <cuda\|hip>` | `LLMCUDA_BACKEND` | the first of `cuda`, `hip` that the build has and the host has a driver for | Backend to serve on. One the build does not have is refused, with the ones it has |
+| `--backend <cuda\|hip>` | `LLMCUDA_BACKEND` | every card of the host that can run the model | Serve on the cards of one backend alone. One the build does not have is refused, with the ones it has. See [Which cards serve](#which-cards-serve). |
 | `--mmproj <PATH>` | `LLMCUDA_MMPROJ` | none | Multimodal projector GGUF (the `mmproj-*.gguf` shipped beside the model). Loads the vision tower on every worker and enables image input; without it the server is text-only and image parts get a 400. See [API.md](API.md#image-input). `muse-glimmer` takes one in the HIP build only. |
 | `--mmproj-on-demand` | `LLMCUDA_MMPROJ_ON_DEMAND` | off | `inkling2_loop` and `qwen4exp`: keep the vision tower's weights in host memory and put it on the device only while a request's images are encoded, giving it back after. For `qwen4exp` the projector file stays mapped and the tower is built for each request with images; the plan then leaves the tower out and says so, and its 0.84 GiB has to be free at that moment. The resident tower holds its weights and activations sized for `--image-max-tokens`: on a Radeon RX 9070 at the default 1,024, the server measured 0.84 GiB less loaded and idle on demand, and a request with a 512×512 image took 1.7 s either way. Rejected for other architectures. |
 | `--image-max-tokens <N>` | — | `1024` | Most prompt tokens one image may occupy; larger images are resized down to fit. Bounded by the model's own `[8, 4096]` budget. On `/v1/systemone` an image smaller than 64 tokens is grown to 64, as Clef's processor does, and the processor itself would keep up to 16,384. Note this is a *ceiling*; the llama.cpp baseline's `--image-min-tokens 1024` is a floor, so at defaults the two spend image tokens differently. |
@@ -586,7 +586,7 @@ each position's sixteen largest candidates given the token before.
 [MODEL.md](MODEL.md#dflash2) describes it.
 
 ```sh
-llmcuda-hip -m Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf --spec-type spec-dflash \
+llmcuda --backend hip -m Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf --spec-type spec-dflash \
   --spec-dflash dflash-Qwen4-35B-A3B-Q8_0.gguf --spec-draft-n-max 7 --spec-draft-p-min 0.7
 ```
 
@@ -660,6 +660,30 @@ With it, one sequence decodes 1.29–1.78× as fast on the prompts measured,
 1.46–1.79× at 40,000 positions, and ahead of llama.cpp's DFlash2 at its
 best draft count: [BENCHMARKS.md](BENCHMARKS.md#dflash2-at-one-sequence).
 
+## Which cards serve
+
+Every card found at startup has a worker, NVIDIA's and AMD's behind one
+router, without either going first. Left out, each with a line that says why:
+
+- a backend that does not run the model, or not with an option that was given
+  (Qwen3.6 runs on CUDA only; `--host-expert-layers` is HIP only);
+- a card the engine's kernels do not run on, and the graphics unit of a
+  processor beside a real card;
+- among the cards of one backend, those of another architecture than the ones
+  with the most memory: they would resume each other's prefixes, which has
+  been checked between cards of one architecture only;
+- a card the model's weights do not fit.
+
+If none is left, startup fails with every reason. `CUDA_VISIBLE_DEVICES` and
+`HIP_VISIBLE_DEVICES` hide cards from the server as from any other program.
+
+`--total-context` is what each card is asked to hold. A card with less memory
+beside one that holds it all takes as much of it as fits, and requests too
+long for it go to the others. Where no card holds it, startup fails, on one
+card as on several.
+
+Cards of different backends do not resume each other's prefixes.
+
 ## Validation happens at preflight, not at first request
 
 The values feed the same constructors the preflight checks, so an invalid
@@ -671,7 +695,7 @@ server never comes up. In particular:
   request starves prefill admission and execution serializes to batch 1. This
   is design rule 3 in [AGENTS.md](../AGENTS.md).
 - A configuration whose VRAM budget (weights + KV for `--total-context` +
-  activations) exceeds the card's measured memory fails preflight with the
+  activations) exceeds every card's measured memory fails preflight with the
   computed shortfall.
 - `--watermark` outside `[0, 1)` is rejected by `SchedulerConfig`.
 - A draft count high enough that a full house of decodes leaves less than one

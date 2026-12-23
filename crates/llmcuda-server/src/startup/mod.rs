@@ -2,6 +2,7 @@
 //! the memory it may take.
 
 mod arguments;
+pub(crate) mod fleet;
 pub(crate) mod launch;
 mod memory;
 mod model;
@@ -10,4 +11,3 @@ pub(crate) mod preflight;
 mod tests;
 
 pub(crate) use arguments::{expand_two_letter_shorts, parse_args};
-pub(crate) use memory::prefix_arena;

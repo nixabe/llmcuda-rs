@@ -1,130 +1,17 @@
-//! RMSNorm, partial rotary embedding, SwiGLU, sigmoid gating, tensor add,
-//! softplus, and the GDN short convolution.
-//!
-//! Every operation a forward pass needs that [`super::gdn`],
-//! [`super::gdn_chunked`], [`super::attention`] and [`super::moe`] do not
-//! already cover. They live here, as standalone tested kernels, rather than
-//! inline in the blocks that use them: an engine-side inline kernel is
-//! invisible to the kernel inventory and gets no differential test against the
-//! `llmcuda-kernels` oracle. Fusing one *into* a block is still legitimate — the
-//! GDN gate kernel computes softplus, the log-decay and beta's sigmoid in one
-//! pass — but the standalone op has to exist and be the thing a fused variant
-//! is checked against.
-//!
-//! References: `llmcuda_kernels::norm::rms_norm`,
-//! `llmcuda_kernels::rope::apply_rope`, `llmcuda_kernels::norm::swiglu`,
-//! `llmcuda_kernels::norm::sigmoid_gate`, `llmcuda_kernels::norm::residual_add`,
-//! `llmcuda_kernels::norm::softplus`,
-//! `llmcuda_kernels::conv::causal_depthwise_conv1d`.
-//!
-//! # Geometry is per launch, not per instance
-//!
-//! [`super::gdn`] fixes its geometry at construction because the model fixes
-//! it. These cannot: RMSNorm alone runs at three widths in one pass — hidden
-//! 2048 for the input, post-mixer and final norms; head_dim 256 for the
-//! attention layers' `attn_q_norm`/`attn_k_norm`; head_dim 128 for the GDN
-//! output norm. So the width is a launch argument, validated per launch. The
-//! sigmoid gate has the same problem in a sharper form: its gate is
-//! elementwise for the attention output gate and **one scalar per token** for
-//! the MoE shared expert, so the shape is a [`GateShape`] argument and the
-//! gate buffer's length is checked against it on every launch.
-//!
-//! # What is exact, and what cannot be
-//!
-//! - **The tensor add, the rotary tail, and the convolution are bit-exact**
-//!   and gated with `Tolerance::exact()`. The rotary tail is copied, not
-//!   computed — partial rotary is easy to accidentally rotate, truncate or
-//!   reorder past its boundary, and a tolerance would pass all three. The
-//!   convolution rounds each product before adding it (the Rust PTX is built
-//!   with multiply-add fusion off) because an FMA would round once where the
-//!   reference rounds twice, and a tolerance can hide a reversed tap order on
-//!   smooth input where exact equality cannot.
-//! - **RMSNorm, SwiGLU, the sigmoid gate and softplus cannot be.** RMSNorm
-//!   reduces 2048 squares in a shuffle tree where the reference sums
-//!   sequentially. The other three are elementwise, so their entire
-//!   disagreement is `expf` against `f32::exp` — about an ulp. All four are
-//!   gated on a measured tolerance sized for that, not on a matmul-era one.
-//!
-//! # One language
-//!
-//! Every kernel here is Rust, compiled ahead of time
-//! ([`RUST_KERNELS_PTX`](super::RUST_KERNELS_PTX)). The source is
-//! [`RUST_KERNELS_SRC`](super::RUST_KERNELS_SRC).
+//! The kernels: norms, rotation, gates, sums.
 
-use crate::dev::{Cuda, CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError};
-use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
 use std::sync::Arc;
 
-/// Widest convolution the launchers will service.
-///
-/// The fused Gated DeltaNet decode kernels stage `conv_kernel - 1` window
-/// values in a register array of this size (`GDN_MAX_CONV_KERNEL`), and a
-/// cache these launchers advance has to be one those kernels can read. The
-/// Rust convolution kernels here need no bound of their own.
-///
-/// Qwen3.6 needs 4 (`qwen35moe.ssm.conv_kernel`). 8 is headroom, not a
-/// surveyed requirement: llama.cpp reads `ssm_d_conv` from the file rather
-/// than hardcoding it per architecture. Anything wider is rejected at the
-/// launch path.
-pub const MAX_CONV_KERNEL: usize = 8;
+use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
+
+use super::error::{LayerOpsError, check_len};
+use crate::dev::{Cuda, CudaContext, CudaFunction, CudaSlice, CudaStream};
 
 /// Largest block the RMSNorm and rotary kernels will launch.
 ///
 /// One thread per head element for the rotary kernel, and the upper bound on
 /// the strided reduction for RMSNorm.
-const MAX_BLOCK: usize = 1024;
-
-/// Something went wrong loading or launching a layer-op kernel.
-#[derive(Debug)]
-pub enum LayerOpsError {
-    /// The driver failed.
-    Driver(DriverError),
-    /// A row width the kernel cannot service.
-    UnsupportedWidth { width: usize },
-    /// A head geometry the rotary kernel cannot service.
-    UnsupportedRotaryShape { head_dim: usize, rope_dim: usize },
-    /// A convolution width the kernel cannot service.
-    UnsupportedConvKernel { conv_kernel: usize },
-    /// A buffer is not the length the declared geometry requires.
-    ShapeMismatch {
-        what: &'static str,
-        expected: usize,
-        got: usize,
-    },
-}
-
-impl std::fmt::Display for LayerOpsError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Driver(e) => write!(f, "CUDA driver error: {e}"),
-            Self::UnsupportedWidth { width } => {
-                write!(f, "row width {width} must be non-zero")
-            }
-            Self::UnsupportedRotaryShape { head_dim, rope_dim } => write!(
-                f,
-                "rope_dim {rope_dim} must be even and at most head_dim {head_dim}, which must \
-                 itself be non-zero and at most 1024 (it is the block width)",
-            ),
-            Self::UnsupportedConvKernel { conv_kernel } => write!(
-                f,
-                "conv_kernel {conv_kernel} must be in 1..={MAX_CONV_KERNEL}",
-            ),
-            Self::ShapeMismatch {
-                what,
-                expected,
-                got,
-            } => write!(f, "{what} must hold {expected} floats, holds {got}"),
-        }
-    }
-}
-
-impl std::error::Error for LayerOpsError {}
-
-impl From<DriverError> for LayerOpsError {
-    fn from(e: DriverError) -> Self {
-        Self::Driver(e)
-    }
-}
+pub(super) const MAX_BLOCK: usize = 1024;
 
 /// The shape of the gate tensor [`LayerOpsKernels::sigmoid_gate`] is given.
 ///
@@ -154,7 +41,7 @@ impl GateShape {
     ///
     /// Also the length of the `sig` output, which is the gate's shape rather
     /// than `x`'s.
-    const fn gate_len(self, rows: usize, width: usize) -> usize {
+    pub(super) const fn gate_len(self, rows: usize, width: usize) -> usize {
         match self {
             Self::Elementwise => rows * width,
             Self::PerRow => rows,
@@ -172,19 +59,19 @@ pub struct LayerOpsKernels {
     sigmoid_gate: CudaFunction,
     add: CudaFunction,
     softplus: CudaFunction,
-    conv1d: CudaFunction,
-    conv1d_state: CudaFunction,
-    conv1d_step: CudaFunction,
-    conv1d_step_batch: CudaFunction,
+    pub(super) conv1d: CudaFunction,
+    pub(super) conv1d_state: CudaFunction,
+    pub(super) conv1d_step: CudaFunction,
+    pub(super) conv1d_step_batch: CudaFunction,
 }
 
 impl LayerOpsKernels {
     /// Load the layer ops from
-    /// [`RUST_KERNELS_PTX`](super::RUST_KERNELS_PTX).
+    /// [`RUST_KERNELS_PTX`](super::super::RUST_KERNELS_PTX).
     ///
     /// All loading happens before hot-path launches or graph capture.
     pub fn new(ctx: &Arc<CudaContext>) -> Result<Self, LayerOpsError> {
-        let rust = super::load_rust_kernels(ctx)?;
+        let rust = super::super::load_rust_kernels(ctx)?;
         Ok(Self {
             rms_norm: Cuda::kernel(&rust, "rms_norm_rows")?,
             rms_norm_swiglu: Cuda::kernel(&rust, "rms_norm_swiglu_rows")?,
@@ -254,7 +141,7 @@ impl LayerOpsKernels {
     }
 
     /// [`Self::rms_norm_swiglu`] followed by
-    /// [`super::mma::MmaKernels::quantize_rows`], in one launch that writes
+    /// [`super::super::mma::MmaKernels::quantize_rows`], in one launch that writes
     /// neither float intermediate.
     ///
     /// `q` receives `rows * width` int8 and `scales` one fp32 per 32 of them,
@@ -340,7 +227,7 @@ impl LayerOpsKernels {
     /// already overwritten.
     ///
     /// Eight plain arguments rather than a config struct, for the same reason
-    /// [`super::gdn_chunked::GdnChunkedKernels::prefill`] takes ten: every one
+    /// [`super::super::gdn_chunked::GdnChunkedKernels::prefill`] takes ten: every one
     /// is a distinct per-call tensor or shape, not related configuration that
     /// would be set once and reused.
     #[allow(clippy::too_many_arguments)]
@@ -453,7 +340,7 @@ impl LayerOpsKernels {
 
     /// `out = silu(gate) * up` over `n` elements.
     ///
-    /// The standalone form. [`super::moe`]'s grouped GEMM fuses the same
+    /// The standalone form. [`super::super::moe`]'s grouped GEMM fuses the same
     /// activation into its epilogue; this exists for the paths that do not go
     /// through it and as the thing the fused version is checked against.
     pub fn swiglu(
@@ -601,224 +488,6 @@ impl LayerOpsKernels {
         unsafe { builder.launch(elementwise_cfg(n)) }?;
         Ok(())
     }
-
-    /// One decode-step causal convolution over `n` sequences in one launch.
-    ///
-    /// `x` and `out` are `[n][channels]` batch scratch; `states` are the
-    /// per-sequence conv cache base addresses (`[channels][conv_kernel-1]`
-    /// f32 each), updated in place exactly as [`Self::conv1d`] at one token
-    /// updates its single cache.
-    ///
-    /// # Safety
-    ///
-    /// Each entry of `states` must be the base address of a live
-    /// `[channels][conv_kernel - 1]` f32 allocation, exclusively held by the
-    /// caller for this call, all distinct.
-    #[allow(clippy::too_many_arguments)]
-    pub unsafe fn conv1d_step_batch_raw(
-        &self,
-        stream: &Arc<CudaStream>,
-        x: &CudaSlice<f32>,
-        weight: &CudaSlice<f32>,
-        states: &[u64],
-        out: &mut CudaSlice<f32>,
-        channels: usize,
-        conv_kernel: usize,
-    ) -> Result<(), LayerOpsError> {
-        const MAX_BATCH: usize = 8;
-        let n = states.len();
-        assert!(
-            (1..=MAX_BATCH).contains(&n),
-            "conv step batch of {n} outside 1..={MAX_BATCH}"
-        );
-        if conv_kernel == 0 || conv_kernel > MAX_CONV_KERNEL {
-            return Err(LayerOpsError::UnsupportedConvKernel { conv_kernel });
-        }
-        if channels == 0 {
-            return Err(LayerOpsError::UnsupportedWidth { width: channels });
-        }
-        check_len("conv1d batch x", n * channels, x.len())?;
-        check_len("conv1d batch weight", channels * conv_kernel, weight.len())?;
-        check_len("conv1d batch out", n * channels, out.len())?;
-
-        const BLOCK: usize = 256;
-        let channels_i32 = channels as i32;
-        let conv_kernel_i32 = conv_kernel as i32;
-        let mut slots = [states[0]; MAX_BATCH];
-        slots[..n].copy_from_slice(states);
-        let cfg = LaunchDims {
-            grid_dim: (channels.div_ceil(BLOCK) as u32, n as u32, 1),
-            block_dim: (BLOCK as u32, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        let mut builder = Cuda::launch(stream, &self.conv1d_step_batch);
-        builder.arg(x).arg(weight);
-        for slot in &slots {
-            builder.arg(slot);
-        }
-        builder
-            .arg(&mut *out)
-            .arg(&channels_i32)
-            .arg(&conv_kernel_i32);
-        // SAFETY: threads past `channels` return before touching memory;
-        // `grid.y = n` bounds the pointer slots to the caller-asserted live
-        // ones, each indexed within `[ch * carry, ch * carry + carry)`; `x`
-        // and `out` were length-checked to `n * channels` above.
-        unsafe { builder.launch(cfg) }?;
-        Ok(())
-    }
-
-    /// The GDN short causal depthwise convolution, advancing `state`.
-    ///
-    /// `x` and `out` are `[seq_len][channels]` with channels contiguous;
-    /// `weight` is `[channels][conv_kernel]`, the `ssm_conv1d.weight` layout
-    /// verbatim; `state` is `[channels][conv_kernel - 1]` oldest-first and is
-    /// updated in place to the last `conv_kernel - 1` inputs.
-    ///
-    /// Two launches, not one: the state update must observe the *old* state,
-    /// which the convolution also reads, so they cannot be fused without
-    /// either a second state buffer or a grid-wide barrier.
-    ///
-    /// This is the pure convolution, matching `ggml_ssm_conv`'s boundary.
-    /// llama.cpp applies SiLU to the result as a separate op before slicing
-    /// q/k/v apart (`src/models/qwen35moe.cpp`, `conv_output_silu`); that is
-    /// the caller's job here too.
-    #[allow(clippy::too_many_arguments)]
-    pub fn conv1d(
-        &self,
-        stream: &Arc<CudaStream>,
-        x: &CudaSlice<f32>,
-        weight: &CudaSlice<f32>,
-        state: &mut CudaSlice<f32>,
-        out: &mut CudaSlice<f32>,
-        seq_len: usize,
-        channels: usize,
-        conv_kernel: usize,
-    ) -> Result<(), LayerOpsError> {
-        if conv_kernel == 0 || conv_kernel > MAX_CONV_KERNEL {
-            return Err(LayerOpsError::UnsupportedConvKernel { conv_kernel });
-        }
-        if channels == 0 {
-            return Err(LayerOpsError::UnsupportedWidth { width: channels });
-        }
-        check_len("conv1d x", seq_len * channels, x.len())?;
-        check_len("conv1d weight", channels * conv_kernel, weight.len())?;
-        check_len("conv1d state", channels * (conv_kernel - 1), state.len())?;
-        check_len("conv1d out", seq_len * channels, out.len())?;
-        if seq_len == 0 {
-            return Ok(());
-        }
-
-        const BLOCK: usize = 256;
-        let channels_i32 = channels as i32;
-        let conv_kernel_i32 = conv_kernel as i32;
-
-        // One token needs no batch-wide view of the window, so the output and
-        // the cache advance are one launch. See `conv1d_step`.
-        if seq_len == 1 {
-            let cfg = LaunchDims {
-                grid_dim: (channels.div_ceil(BLOCK) as u32, 1, 1),
-                block_dim: (BLOCK as u32, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            let mut builder = Cuda::launch(stream, &self.conv1d_step);
-            builder
-                .arg(x)
-                .arg(weight)
-                .arg(&mut *state)
-                .arg(&mut *out)
-                .arg(&channels_i32)
-                .arg(&conv_kernel_i32);
-            // SAFETY: threads past `channels` return before touching memory;
-            // `state` is indexed in `[ch * carry, ch * carry + carry)` and
-            // `weight` in `[ch * conv_kernel, ...)`, both length-checked
-            // above.
-            unsafe { builder.launch(cfg) }?;
-            return Ok(());
-        }
-
-        let cfg = LaunchDims {
-            grid_dim: (channels.div_ceil(BLOCK) as u32, seq_len as u32, 1),
-            block_dim: (BLOCK as u32, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        let mut builder = Cuda::launch(stream, &self.conv1d);
-        builder
-            .arg(x)
-            .arg(weight)
-            .arg(&*state)
-            .arg(&mut *out)
-            .arg(&channels_i32)
-            .arg(&conv_kernel_i32);
-        // SAFETY: threads past `channels` return before touching memory. The
-        // window position `t - (conv_kernel - 1) + i` is either in
-        // `[0, seq_len)` and indexes `x`, or in `[-(conv_kernel-1), 0)` and
-        // indexes `state` at `ch * carry + (u + carry)` which is in
-        // `[0, carry)`. Both buffers were length-checked above.
-        unsafe { builder.launch(cfg) }?;
-        self.launch_conv1d_state(stream, x, state, seq_len, channels, conv_kernel)
-    }
-
-    /// Advance a conv cache past `seq_len` tokens of `x` without convolving.
-    ///
-    /// The second half of [`Self::conv1d`], for a caller whose convolution
-    /// ran elsewhere (the GDN prefill prelude reads the old cache and leaves
-    /// it old). Same kernel, same lengths, so the cache lands on the same
-    /// floats either way.
-    pub fn conv1d_advance_state(
-        &self,
-        stream: &Arc<CudaStream>,
-        x: &CudaSlice<f32>,
-        state: &mut CudaSlice<f32>,
-        seq_len: usize,
-        channels: usize,
-        conv_kernel: usize,
-    ) -> Result<(), LayerOpsError> {
-        if conv_kernel == 0 || conv_kernel > MAX_CONV_KERNEL {
-            return Err(LayerOpsError::UnsupportedConvKernel { conv_kernel });
-        }
-        if channels == 0 {
-            return Err(LayerOpsError::UnsupportedWidth { width: channels });
-        }
-        check_len("conv1d x", seq_len * channels, x.len())?;
-        check_len("conv1d state", channels * (conv_kernel - 1), state.len())?;
-        if seq_len == 0 {
-            return Ok(());
-        }
-        self.launch_conv1d_state(stream, x, state, seq_len, channels, conv_kernel)
-    }
-
-    fn launch_conv1d_state(
-        &self,
-        stream: &Arc<CudaStream>,
-        x: &CudaSlice<f32>,
-        state: &mut CudaSlice<f32>,
-        seq_len: usize,
-        channels: usize,
-        conv_kernel: usize,
-    ) -> Result<(), LayerOpsError> {
-        const BLOCK: usize = 256;
-        let channels_i32 = channels as i32;
-        let conv_kernel_i32 = conv_kernel as i32;
-        let seq_len_i32 = seq_len as i32;
-        let state_cfg = LaunchDims {
-            grid_dim: (channels.div_ceil(BLOCK).min(1024) as u32, 1, 1),
-            block_dim: (BLOCK as u32, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        let mut builder = Cuda::launch(stream, &self.conv1d_state);
-        builder
-            .arg(x)
-            .arg(&mut *state)
-            .arg(&seq_len_i32)
-            .arg(&channels_i32)
-            .arg(&conv_kernel_i32);
-        // SAFETY: same index bounds as above; `seq_len >= 1` and the lengths
-        // were checked at the top of both callers, which are the only paths
-        // that launch it.
-        unsafe { builder.launch(state_cfg) }?;
-        Ok(())
-    }
 }
 
 /// Block width for a row of `width` elements: a whole number of warps, capped
@@ -827,7 +496,7 @@ impl LayerOpsKernels {
 /// A whole number of warps is required, not preferred: `block_reduce_sum`
 /// shuffles with a full `0xffffffff` mask, so every lane of every warp in the
 /// block must reach it. Threads past `width` contribute a zero partial.
-fn block_for_width(width: usize) -> usize {
+pub(super) fn block_for_width(width: usize) -> usize {
     width.next_multiple_of(32).clamp(32, MAX_BLOCK)
 }
 
@@ -838,89 +507,11 @@ fn block_for_width(width: usize) -> usize {
 /// be captured in a CUDA graph and replayed at a different `n` (`AGENTS.md`
 /// rule 5). The cap is what makes the shape *fixed*; without it the grid would
 /// track `n` and every new length would need a new capture.
-fn elementwise_cfg(n: usize) -> LaunchDims {
+pub(super) fn elementwise_cfg(n: usize) -> LaunchDims {
     const BLOCK: usize = 256;
     LaunchDims {
         grid_dim: (n.div_ceil(BLOCK).min(1024) as u32, 1, 1),
         block_dim: (BLOCK as u32, 1, 1),
         shared_mem_bytes: 0,
-    }
-}
-
-/// Rejects a buffer whose length disagrees with the declared geometry.
-fn check_len(what: &'static str, expected: usize, got: usize) -> Result<(), LayerOpsError> {
-    if got == expected {
-        Ok(())
-    } else {
-        Err(LayerOpsError::ShapeMismatch {
-            what,
-            expected,
-            got,
-        })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_gate_length_a_shape_demands_is_the_one_the_model_actually_has() {
-        // Qwen3.6's two gates, spelled as literals because this crate does not
-        // depend on `llmcuda-model`: attention q_heads 16 * head_dim 256 = 4096
-        // values per token, and the MoE shared expert exactly one.
-        const TOKENS: usize = 64;
-        assert_eq!(
-            GateShape::Elementwise.gate_len(TOKENS, 4096),
-            TOKENS * 4096,
-            "the attention output gate is elementwise over the q projection",
-        );
-        assert_eq!(
-            GateShape::PerRow.gate_len(TOKENS, 2048),
-            TOKENS,
-            "the shared expert's gate is one scalar per token",
-        );
-        // A degenerate row count must not smuggle in a non-empty gate.
-        assert_eq!(GateShape::Elementwise.gate_len(0, 4096), 0);
-        assert_eq!(GateShape::PerRow.gate_len(0, 2048), 0);
-    }
-
-    #[test]
-    fn the_elementwise_grid_is_capped_and_does_not_track_n() {
-        // Grid-stride over a fixed grid: AGENTS.md rule 5 wants the launch
-        // shape independent of a host-side length so it survives graph
-        // capture and replay at a different n.
-        for n in [1usize, 255, 256, 1 << 20, 1 << 28] {
-            let cfg = elementwise_cfg(n);
-            assert_eq!(cfg.block_dim, (256, 1, 1), "at n={n}");
-            assert!((1..=1024).contains(&cfg.grid_dim.0), "at n={n}");
-            assert_eq!(cfg.shared_mem_bytes, 0);
-        }
-        // Small launches still cover every element without the stride loop,
-        // and large ones saturate the cap.
-        assert_eq!(elementwise_cfg(1).grid_dim.0, 1);
-        assert_eq!(elementwise_cfg(1 << 28).grid_dim.0, 1024);
-    }
-
-    #[test]
-    fn the_block_width_is_always_a_whole_number_of_warps() {
-        // block_reduce_sum shuffles with a full mask, so a partial warp would
-        // hang or read garbage. Every width the model uses, plus the awkward
-        // ones.
-        for width in [1usize, 31, 32, 33, 128, 256, 2048, 4096, 8192] {
-            let block = block_for_width(width);
-            assert_eq!(block % 32, 0, "width {width} gave block {block}");
-            assert!((32..=MAX_BLOCK).contains(&block), "width {width}");
-        }
-        // The three widths RMSNorm actually runs at in one forward pass.
-        assert_eq!(block_for_width(2048), 1024);
-        assert_eq!(block_for_width(256), 256);
-        assert_eq!(block_for_width(128), 128);
-    }
-
-    #[test]
-    fn a_length_that_matches_the_geometry_is_accepted_and_one_that_does_not_is_not() {
-        assert!(check_len("x", 4, 4).is_ok());
-        assert!(check_len("x", 4, 5).is_err());
     }
 }

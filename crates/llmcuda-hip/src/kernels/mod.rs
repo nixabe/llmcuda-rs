@@ -83,7 +83,7 @@ pub mod inkling;
 pub mod k2_route;
 // Its documentation links to neighbours it has in the CUDA crate.
 #[allow(rustdoc::broken_intra_doc_links)]
-#[path = "../../../llmcuda-cuda/src/kernels/layer_ops.rs"]
+#[path = "../../../llmcuda-cuda/src/kernels/layer_ops/mod.rs"]
 pub mod layer_ops;
 // Its documentation links to neighbours it has in the CUDA crate.
 #[allow(rustdoc::broken_intra_doc_links)]

@@ -1,0 +1,367 @@
+//! What a request may hold, and the conversation in it.
+
+use std::collections::HashSet;
+
+use serde::Deserialize;
+use serde_json::Value;
+use tracing::warn;
+
+use super::super::chat::{
+    Content, Conversation, ToolResult, Turn, image_misplaced, is_content_blocks, unsupported_role,
+    unsupported_tool_choice,
+};
+use super::super::error::{ApiError, Dialect};
+use super::super::tools::{OfferedTools, ParsedToolCall};
+
+pub(super) const DIALECT: Dialect = Dialect::OpenAi;
+
+/// One entry of a structured `input` list: a `message`, or a replayed
+/// `function_call` / `function_call_output` pair.
+#[derive(Debug, Deserialize)]
+pub(super) struct InputItem {
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    pub(super) content: Option<Content>,
+    #[serde(default)]
+    pub(super) name: Option<String>,
+    #[serde(default)]
+    namespace: Option<String>,
+    #[serde(default)]
+    pub(super) arguments: Option<String>,
+    #[serde(default)]
+    pub(super) output: Option<Value>,
+    /// A `reasoning` item's summary parts, which is where some producers put
+    /// the text instead of in `content`.
+    #[serde(default)]
+    summary: Option<Content>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub(super) enum Input {
+    Text(String),
+    Items(Vec<InputItem>),
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct ReasoningOptions {
+    /// `"none"` and `"minimal"` are the Responses API's way of asking the
+    /// model not to think.
+    #[serde(default)]
+    effort: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct ResponsesRequest {
+    #[serde(default)]
+    pub(super) mcp: Option<llmcuda_server::agent::Options>,
+    input: Input,
+    #[serde(default)]
+    instructions: Option<String>,
+    #[serde(default)]
+    system: Option<String>,
+    #[serde(default)]
+    pub(super) max_output_tokens: Option<u32>,
+    #[serde(default)]
+    pub(super) stream: bool,
+    #[serde(default)]
+    pub(super) model: Option<String>,
+    #[serde(default)]
+    pub(super) reasoning: Option<ReasoningOptions>,
+    #[serde(default)]
+    pub(super) tools: Option<Vec<Value>>,
+    #[serde(default)]
+    pub(super) tool_choice: Option<Value>,
+    #[serde(default)]
+    pub(super) parallel_tool_calls: Option<bool>,
+    #[serde(default)]
+    pub(super) previous_response_id: Option<String>,
+    #[serde(default)]
+    pub(super) temperature: Option<f32>,
+    #[serde(default)]
+    pub(super) top_p: Option<f32>,
+    /// Not OpenAI's field, but llama.cpp-aimed clients send it here too.
+    #[serde(default)]
+    pub(super) min_p: Option<f32>,
+    #[serde(default)]
+    pub(super) top_k: Option<u32>,
+}
+
+impl ResponsesRequest {
+    /// Whether the caller's `tool_choice` lets the tools be offered at all.
+    pub(super) fn tools_offered(&self) -> Result<bool, ApiError> {
+        match &self.tool_choice {
+            None => Ok(true),
+            Some(Value::String(choice)) if choice == "auto" => Ok(true),
+            Some(Value::String(choice)) if choice == "none" => Ok(false),
+            Some(Value::String(choice)) => Err(unsupported_tool_choice(DIALECT, choice)),
+            Some(_) => Err(unsupported_tool_choice(DIALECT, "a named function")),
+        }
+    }
+
+    pub(super) fn tool_definitions(&self) -> Result<OfferedTools, ApiError> {
+        OfferedTools::from_responses(self.tools.as_deref().unwrap_or_default())
+            .map_err(|failure| ApiError::bad_request(DIALECT, failure))
+    }
+
+    /// The names of the `namespace` groups the caller offered.
+    ///
+    /// Kept so a served call can be split back into name and namespace; the
+    /// wire format carries them as separate fields.
+    pub(super) fn namespaces(&self) -> HashSet<String> {
+        self.tools
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .filter(|tool| tool.get("type").and_then(Value::as_str) == Some("namespace"))
+            .filter_map(|tool| tool.get("name").and_then(Value::as_str))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    pub(super) fn thinking_enabled(&self, default: bool) -> bool {
+        match self
+            .reasoning
+            .as_ref()
+            .and_then(|reasoning| reasoning.effort.as_deref())
+        {
+            Some("none" | "minimal") => false,
+            Some(_) => true,
+            None => default,
+        }
+    }
+
+    pub(super) fn conversation(&self) -> Result<Conversation, ApiError> {
+        let mut conversation = Conversation {
+            system: self.instructions.clone().or_else(|| self.system.clone()),
+            turns: Vec::new(),
+            tools: Vec::new(),
+            images: Vec::new(),
+        };
+        match &self.input {
+            Input::Text(text) => conversation.turns.push(Turn::User(text.clone())),
+            Input::Items(items) => {
+                for item in items {
+                    match item.kind.as_deref() {
+                        None | Some("message") => {}
+                        // A call this server made on a previous turn, being
+                        // replayed. It belongs to the assistant turn before
+                        // it, which is also where the template renders it.
+                        Some("function_call") => {
+                            let name = item
+                                .name
+                                .clone()
+                                .filter(|name| !name.is_empty())
+                                .ok_or_else(|| {
+                                    ApiError::bad_request(
+                                        DIALECT,
+                                        "a `function_call` item needs a `name`",
+                                    )
+                                })?;
+                            let name = match item.namespace.as_deref() {
+                                Some("") => {
+                                    return Err(ApiError::bad_request(
+                                        DIALECT,
+                                        "a tool namespace must not be empty",
+                                    ));
+                                }
+                                Some(namespace) => format!("{namespace}.{name}"),
+                                None => name,
+                            };
+                            let arguments = match item.arguments.as_deref() {
+                                None | Some("") => serde_json::Map::new(),
+                                Some(text) => serde_json::from_str::<Value>(text)
+                                    .ok()
+                                    .and_then(|parsed| parsed.as_object().cloned())
+                                    .ok_or_else(|| {
+                                        ApiError::bad_request(
+                                            DIALECT,
+                                            format!(
+                                                "function_call `{name}` has `arguments` that \
+                                                 are not a JSON object"
+                                            ),
+                                        )
+                                    })?,
+                            };
+                            let call = ParsedToolCall { name, arguments };
+                            if let Some(Turn::Assistant { tool_calls, .. }) =
+                                conversation.turns.last_mut()
+                            {
+                                tool_calls.push(call);
+                            } else {
+                                conversation.turns.push(Turn::Assistant {
+                                    reasoning: String::new(),
+                                    content: String::new(),
+                                    tool_calls: vec![call],
+                                });
+                            }
+                            continue;
+                        }
+                        Some("function_call_output") => {
+                            // `output` is free-form JSON, and anything that
+                            // is not content reaches the model as its JSON
+                            // spelling — but the API also lets it be a list
+                            // of content parts, which is how a tool returns
+                            // an image.
+                            let result = match &item.output {
+                                None => ToolResult::default(),
+                                Some(Value::String(text)) => ToolResult::text(text.clone()),
+                                Some(Value::Array(blocks)) if is_content_blocks(blocks) => {
+                                    Content::fold_blocks(blocks).map_err(|failure| {
+                                        ApiError::bad_request(DIALECT, failure)
+                                    })?
+                                }
+                                Some(other) => ToolResult::text(
+                                    serde_json::to_string(other).expect("JSON values serialize"),
+                                ),
+                            };
+                            conversation.push_tool_result(result);
+                            continue;
+                        }
+                        // The model's own prior thinking, handed back. This is
+                        // how a reasoning conversation is continued, and
+                        // refusing it would break every agentic loop that
+                        // replays what this server just emitted. It is folded
+                        // into the assistant turn rather than dropped, because
+                        // `Conversation::render` replays the reasoning that
+                        // came after the caller's last question — which is
+                        // exactly a tool-calling loop's, and is the chain the
+                        // model needs to keep across the call.
+                        Some("reasoning") => {
+                            let mut thinking = String::new();
+                            for part in [item.content.as_ref(), item.summary.as_ref()]
+                                .into_iter()
+                                .flatten()
+                            {
+                                let folded = part
+                                    .fold()
+                                    .map_err(|failure| ApiError::bad_request(DIALECT, failure))?;
+                                for piece in [folded.thinking, folded.text] {
+                                    if !piece.is_empty() {
+                                        if !thinking.is_empty() {
+                                            thinking.push('\n');
+                                        }
+                                        thinking.push_str(&piece);
+                                    }
+                                }
+                            }
+                            if !thinking.is_empty() {
+                                match conversation.turns.last_mut() {
+                                    Some(Turn::Assistant { reasoning, .. })
+                                        if reasoning.is_empty() =>
+                                    {
+                                        *reasoning = thinking;
+                                    }
+                                    _ => conversation.turns.push(Turn::Assistant {
+                                        reasoning: thinking,
+                                        content: String::new(),
+                                        tool_calls: Vec::new(),
+                                    }),
+                                }
+                            }
+                            continue;
+                        }
+                        // Traces of work a provider did on the model's behalf.
+                        // This server runs none of it, and cannot replay a
+                        // result it never produced — but the turns around them
+                        // are still a conversation, so they are skipped rather
+                        // than made fatal.
+                        Some(kind)
+                            if kind.ends_with("_call")
+                                || kind.ends_with("_call_output")
+                                || kind.starts_with("mcp_") =>
+                        {
+                            warn!("skipping input item of type `{kind}`: nothing here executed it");
+                            continue;
+                        }
+                        Some(kind) => {
+                            return Err(ApiError::bad_request(
+                                DIALECT,
+                                format!(
+                                    "input items of type `{kind}` are not supported; send \
+                                     `message`, `reasoning`, `function_call`, or \
+                                     `function_call_output` items"
+                                ),
+                            ));
+                        }
+                    }
+                    let folded = item
+                        .content
+                        .as_ref()
+                        .map(Content::fold)
+                        .transpose()
+                        .map_err(|failure| ApiError::bad_request(DIALECT, failure))?
+                        .unwrap_or_default();
+                    for result in folded.tool_results {
+                        conversation.push_tool_result(result);
+                    }
+                    if !folded.images.is_empty() && item.role.as_deref() != Some("user") {
+                        return Err(ApiError::bad_request(DIALECT, image_misplaced()));
+                    }
+                    let (text, thinking) = (folded.text, folded.thinking);
+                    match item.role.as_deref() {
+                        Some("system" | "developer") => {
+                            if conversation.turns.is_empty() {
+                                let system = conversation.system.get_or_insert_with(String::new);
+                                if !system.is_empty() {
+                                    system.push('\n');
+                                }
+                                system.push_str(&text);
+                            } else {
+                                conversation.turns.push(Turn::System(text));
+                            }
+                        }
+                        Some("user") => {
+                            conversation.images.extend(folded.images);
+                            if !text.is_empty() {
+                                conversation.turns.push(Turn::User(text));
+                            }
+                        }
+                        Some("assistant") => {
+                            if let Some(Turn::Assistant {
+                                reasoning,
+                                content,
+                                tool_calls,
+                            }) = conversation.turns.last_mut()
+                            {
+                                if reasoning.is_empty() {
+                                    *reasoning = thinking;
+                                }
+                                if !text.is_empty() {
+                                    if !content.is_empty() {
+                                        content.push('\n');
+                                    }
+                                    content.push_str(&text);
+                                }
+                                tool_calls.extend(folded.tool_calls);
+                            } else {
+                                conversation.turns.push(Turn::Assistant {
+                                    reasoning: thinking,
+                                    content: text,
+                                    tool_calls: folded.tool_calls,
+                                });
+                            }
+                        }
+                        Some(role) => return Err(unsupported_role(DIALECT, role)),
+                        None => {
+                            return Err(ApiError::bad_request(
+                                DIALECT,
+                                "every input item needs a `role`",
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if conversation.turns.is_empty() {
+            return Err(ApiError::bad_request(
+                DIALECT,
+                "`input` must contain at least one user or assistant item",
+            ));
+        }
+        Ok(conversation)
+    }
+}

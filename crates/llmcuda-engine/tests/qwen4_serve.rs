@@ -251,6 +251,11 @@ fn run_counting(engine: &mut Engine, id: u64, prompt: &[i32], output: u32) -> (V
 /// A sequence that ends is resumed by a request that begins as it did, and
 /// resuming changes no token.
 ///
+/// Twice: with checkpoints alone, which only this card's ended sequences are
+/// resumed from (what the HIP build serves with), and with whole snapshots in
+/// the shared arena, which resume a sequence the card has let go as well — so
+/// that "nothing kept" is then an engine of its own.
+///
 /// One engine, checkpoints every 2,048 positions. Each prompt is first
 /// served with nothing kept that it could resume — three short strangers
 /// served together push every kept sequence out, and are too short to be
@@ -270,9 +275,23 @@ fn run_counting(engine: &mut Engine, id: u64, prompt: &[i32], output: u32) -> (V
 ///   the token the first sequence went on with.
 #[test]
 fn a_served_prefix_is_resumed_and_changes_no_token() {
-    let Some((path, model)) = served() else {
+    let checkpoints = SnapshotArenaSize {
+        intervals: 0,
+        states: 4,
+    };
+    let Some(cold) = resumes(checkpoints, None) else {
         return;
     };
+    resumes(SnapshotArenaSize::dense(16), Some(cold));
+}
+
+/// The three prompts' tokens cold.
+type Cold = [Vec<i32>; 3];
+
+/// The test over one kind of `arena`, against `cold` or, without it, against
+/// what the same engine generates with nothing to resume.
+fn resumes(arena: SnapshotArenaSize, cold: Option<Cold>) -> Option<Cold> {
+    let (path, model) = served()?;
     const LONG_OUTPUT: u32 = 12;
     let token = |seed: usize, i: usize| {
         ((seed * 104_729 + i * 7919 + 1234) % (model.vocab_size as usize - 1000)) as i32
@@ -289,7 +308,7 @@ fn a_served_prefix_is_resumed_and_changes_no_token() {
         &path,
         &model,
         ServingConfig {
-            snapshot_slots: SnapshotArenaSize::dense(4),
+            snapshot_slots: arena,
             ..ServingConfig::new(2048)
         },
     );
@@ -304,22 +323,28 @@ fn a_served_prefix_is_resumed_and_changes_no_token() {
         run(engine, &ids);
     };
 
-    // Cold, each after nothing it could resume.
-    let (want_sibling, steps) = run_counting(&mut engine, 1, &sibling, LONG_OUTPUT);
-    assert!(steps > 1, "a 2,250-token prompt prefilled in one step");
-    forget(&mut engine);
-    let (want_short, _) = run_counting(&mut engine, 2, &short, LONG_OUTPUT);
-    assert_eq!(
-        want_short.len(),
-        LONG_OUTPUT as usize,
-        "the short prompt stopped early"
-    );
-    forget(&mut engine);
-    let mut continued = short.clone();
-    continued.extend(&want_short[..10]);
-    let (want_continued, steps) = run_counting(&mut engine, 3, &continued, LONG_OUTPUT);
-    assert!(steps > 1, "a 2,050-token prompt prefilled in one step");
-    forget(&mut engine);
+    let (want_sibling, want_short, want_continued) = match cold {
+        Some([sibling, short, continued]) => (sibling, short, continued),
+        // Cold, each after nothing it could resume.
+        None => {
+            let (sibling, steps) = run_counting(&mut engine, 1, &sibling, LONG_OUTPUT);
+            assert!(steps > 1, "a 2,250-token prompt prefilled in one step");
+            forget(&mut engine);
+            let (reply, _) = run_counting(&mut engine, 2, &short, LONG_OUTPUT);
+            assert_eq!(
+                reply.len(),
+                LONG_OUTPUT as usize,
+                "the short prompt stopped early"
+            );
+            forget(&mut engine);
+            let continued = [&short[..], &reply[..10]].concat();
+            let (continued, steps) = run_counting(&mut engine, 3, &continued, LONG_OUTPUT);
+            assert!(steps > 1, "a 2,050-token prompt prefilled in one step");
+            forget(&mut engine);
+            (sibling, reply, continued)
+        }
+    };
+    let continued = [&short[..], &want_short[..10]].concat();
 
     // Mid-prompt: the long prompt leaves a checkpoint at 2,048.
     let (_, steps) = run_counting(&mut engine, 11, &long, LONG_OUTPUT);
@@ -350,6 +375,7 @@ fn a_served_prefix_is_resumed_and_changes_no_token() {
             .count(),
         got.len(),
     );
+    Some([want_sibling, want_short, want_continued])
 }
 
 /// What one configuration generated, and how many steps it took.

@@ -452,6 +452,10 @@ name = "qwen4_serve"
 required-features = ["cuda"]
 
 [[test]]
+name = "qwen4_share"
+required-features = ["cuda"]
+
+[[test]]
 name = "serving_speculative_identity"
 required-features = ["cuda"]
 

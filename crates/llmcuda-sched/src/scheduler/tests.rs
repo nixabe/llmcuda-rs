@@ -782,3 +782,26 @@ fn an_uncapped_output_ceiling_starves_the_slots_beside_it() {
     let ceiling = Scheduler::new(config, 1024).per_slot_token_ceiling();
     assert_eq!(uncapped(ceiling - 20_000), 3, "capped, every slot fits");
 }
+
+/// A prompt cut short beside decodes goes back to whole slices, not to a
+/// slice's length from wherever it was left.
+#[test]
+fn a_grant_ends_where_a_slice_does() {
+    let config = SchedulerConfig::new(4096, 256, 3, 0.0, 0)
+        .unwrap()
+        .with_prefill_slice(2048);
+    let mut s = Scheduler::new(config, 10_000);
+    s.admit_with_prefix(
+        NewRequest {
+            id: RequestId(1),
+            prompt_tokens: 10_000,
+            max_output_tokens: 16,
+        },
+        832,
+    )
+    .unwrap();
+    let granted: Vec<u32> = (0..5)
+        .map(|_| s.step().prefills.iter().map(|p| p.tokens).sum())
+        .collect();
+    assert_eq!(granted, [1216, 2048, 2048, 2048, 1808]);
+}

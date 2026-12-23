@@ -489,10 +489,7 @@ impl Scheduler {
         // allocation-free path (rule 6) and three workers contending on the
         // host allocator produce latency spikes that read like GPU stalls.
         if !self.running.is_empty() {
-            let slice = match self.config.prefill_slice() {
-                0 => u32::MAX,
-                slice => slice,
-            };
+            let slice = self.config.prefill_slice();
             let count = self.running.len();
             let start = self.prefill_cursor % count;
             let mut granted = false;
@@ -512,7 +509,9 @@ impl Scheduler {
                     continue;
                 }
                 let remaining = req.prompt_tokens - req.computed_tokens;
-                let chunk = remaining.min(slice).min(spendable);
+                let chunk = remaining
+                    .min(to_slice_end(req.computed_tokens, slice))
+                    .min(spendable);
                 if chunk == 0 {
                     continue;
                 }
@@ -561,10 +560,7 @@ impl Scheduler {
             // Capped by the same slice the running sessions get, so a
             // newcomer's first chunk is one aligned pass rather than a grant
             // whose remainder the runtime has to spend 256 tokens at a time.
-            let slice = match self.config.prefill_slice() {
-                0 => u32::MAX,
-                slice => slice,
-            };
+            let slice = to_slice_end(req.computed_tokens, self.config.prefill_slice());
             let chunk = remaining.min(slice).min(budget);
             batch.prefills.push(PrefillItem {
                 id: req.id,
@@ -582,6 +578,21 @@ impl Scheduler {
                 break;
             }
         }
+    }
+}
+
+/// How many tokens from `computed` a grant may run: to the next multiple of
+/// `slice`, or without end when it is zero.
+///
+/// The slice is where a pass must stop whatever it was granted, so a grant
+/// that starts short of one and is a whole slice long runs as two short
+/// passes, and so does every one after it. A prompt that took smaller pieces
+/// beside decodes is back on whole slices one grant after they end.
+fn to_slice_end(computed: u32, slice: u32) -> u32 {
+    if slice == 0 {
+        u32::MAX
+    } else {
+        slice - computed % slice
     }
 }
 

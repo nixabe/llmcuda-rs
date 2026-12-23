@@ -251,6 +251,7 @@ impl Worker {
                 draft_p_min: serving.draft_p_min,
                 retention_interval: self.cache.gdn_retention_interval() as usize,
                 snapshot_slots: serving.snapshot_slots,
+                vram_checkpoints: serving.vram_checkpoints,
                 sequence_ceiling: self.scheduler.per_slot_token_ceiling() as usize,
                 stop_on_eos,
                 mmproj: serving.mmproj.clone(),

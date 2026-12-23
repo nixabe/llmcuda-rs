@@ -236,6 +236,17 @@ fn requests_prefill_decode_and_complete_through_the_engine() {
 ///   sequence went on with.
 #[test]
 fn a_served_prefix_is_resumed_and_changes_no_token() {
+    resumes(SnapshotArenaSize::dense(6), 0);
+}
+
+/// The same with the checkpoints in the card's own memory and none in the
+/// host's.
+#[test]
+fn a_served_prefix_is_resumed_from_a_checkpoint_on_the_card() {
+    resumes(SnapshotArenaSize::NONE, 6);
+}
+
+fn resumes(in_host: SnapshotArenaSize, vram_checkpoints: usize) {
     let _resident = RESIDENT_MODEL.lock().unwrap_or_else(|e| e.into_inner());
     let Some((path, model)) = served() else {
         return;
@@ -254,7 +265,8 @@ fn a_served_prefix_is_resumed_and_changes_no_token() {
         &path,
         &model,
         ServingConfig {
-            snapshot_slots: SnapshotArenaSize::dense(6),
+            snapshot_slots: in_host,
+            vram_checkpoints,
             ..ServingConfig::new(2048)
         },
     );

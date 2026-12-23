@@ -8,6 +8,7 @@ use llmcuda_hip::{Hip, HipBuffer, HipStream};
 
 use super::super::{Res, err};
 use super::model::MuseModel;
+use crate::cache::buffer::{Buffer, Home};
 
 /// One sequence's caches and how far it has read.
 pub struct MuseState {
@@ -95,16 +96,16 @@ impl MuseState {
 /// written over each time it is given a new position.
 pub struct MuseCheckpoint {
     pub(super) position: usize,
-    pub(super) bytes: Vec<u8>,
+    bytes: Buffer<Hip, u8>,
 }
 
 impl MuseCheckpoint {
     /// Room for one position of one of `model`'s sequences.
-    pub fn new(model: &MuseModel) -> Self {
-        Self {
+    pub fn new(stream: &Arc<HipStream>, model: &MuseModel, home: Home) -> Res<Self> {
+        Ok(Self {
             position: 0,
-            bytes: vec![0; 2 * model.checkpoint_halves()],
-        }
+            bytes: Buffer::new(stream, 2 * model.checkpoint_halves(), home).map_err(err)?,
+        })
     }
 
     /// The position this resumes at.
@@ -145,13 +146,9 @@ impl MuseState {
                 let mut o = at;
                 for (slot, n) in ring_runs(self.position, w, ring) {
                     if n > 0 {
-                        Hip::copy_to_host(
-                            stream,
-                            cache,
-                            slot * row,
-                            &mut into.bytes[o..o + n * row],
-                        )
-                        .map_err(err)?;
+                        into.bytes
+                            .save(stream, o, cache, slot * row, n * row)
+                            .map_err(err)?;
                         o += n * row;
                     }
                 }
@@ -190,7 +187,8 @@ impl MuseState {
                 let mut o = at;
                 for (slot, n) in ring_runs(to.position, w, ring) {
                     if n > 0 {
-                        Hip::copy_from_host(stream, &to.bytes[o..o + n * row], cache, slot * row)
+                        to.bytes
+                            .restore(stream, o, cache, slot * row, n * row)
                             .map_err(err)?;
                         o += n * row;
                     }

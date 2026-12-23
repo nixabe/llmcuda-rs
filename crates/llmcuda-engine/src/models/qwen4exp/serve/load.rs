@@ -17,6 +17,7 @@ use super::super::{
     Qwen4Model, Qwen4Pass, Qwen4State, SERVING_GROUP_PASSES, SERVING_PASS_ROWS, serving_widths,
 };
 use super::sequence::Sequence;
+use crate::cache::buffer::Home;
 use crate::cache::residents::{Residents, Retention};
 use crate::cache::snapshots::{SnapshotArena, SnapshotArenaSize};
 use crate::sampling::picker::end_tokens;
@@ -233,14 +234,15 @@ impl Qwen4ExpRuntime {
         let shares = runtime.snapshot_slots.intervals > 0
             && interval > 0
             && interval.is_multiple_of(model.indexer().block);
-        let checkpoints = if shares {
+        let in_host = if shares {
             0
         } else {
             runtime.snapshot_slots.states
         };
+        let (checkpoints, home) = Home::choose(runtime.vram_checkpoints, in_host);
         let buffers = (0..checkpoints)
-            .map(|_| Qwen4Checkpoint::new(&model))
-            .collect();
+            .map(|_| Qwen4Checkpoint::new(&stream, &model, home))
+            .collect::<Result<_, _>>()?;
         let residents = Residents::new(
             Retention {
                 interval: runtime.retention_interval,
@@ -268,8 +270,9 @@ impl Qwen4ExpRuntime {
         if checkpoints > 0 {
             tracing::info!(
                 "device {device_ordinal} qwen4exp: {checkpoints} checkpoints of {:.1} MiB in \
-                 host memory, one every {} tokens",
+                 {}, one every {} tokens",
                 mib(model.checkpoint_floats() as u64 * 4),
+                home.name(),
                 runtime.retention_interval.max(1),
             );
         }

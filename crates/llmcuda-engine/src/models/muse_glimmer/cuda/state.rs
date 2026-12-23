@@ -8,6 +8,7 @@ use llmcuda_cuda::Cuda;
 
 use super::super::{Res, err};
 use super::model::MuseModel;
+use crate::cache::buffer::{Buffer, Home};
 
 /// One sequence's caches and how far it has read.
 pub struct MuseState {
@@ -99,16 +100,16 @@ impl MuseState {
 /// over each time it is given a new position.
 pub struct MuseCheckpoint {
     pub(super) position: usize,
-    halves: Vec<u16>,
+    halves: Buffer<Cuda, u16>,
 }
 
 impl MuseCheckpoint {
     /// Room for one position of one of `model`'s sequences.
-    pub fn new(model: &MuseModel) -> Self {
-        Self {
+    pub fn new(stream: &Arc<CudaStream>, model: &MuseModel, home: Home) -> Res<Self> {
+        Ok(Self {
             position: 0,
-            halves: vec![0; model.checkpoint_halves()],
-        }
+            halves: Buffer::new(stream, model.checkpoint_halves(), home).map_err(err)?,
+        })
     }
 
     /// The position this resumes at.
@@ -149,13 +150,9 @@ impl MuseState {
                 let mut o = at;
                 for (slot, n) in ring_runs(self.position, w, ring) {
                     if n > 0 {
-                        Cuda::copy_to_host(
-                            stream,
-                            cache,
-                            slot * row,
-                            &mut into.halves[o..o + n * row],
-                        )
-                        .map_err(err)?;
+                        into.halves
+                            .save(stream, o, cache, slot * row, n * row)
+                            .map_err(err)?;
                         o += n * row;
                     }
                 }
@@ -194,7 +191,8 @@ impl MuseState {
                 let mut o = at;
                 for (slot, n) in ring_runs(to.position, w, ring) {
                     if n > 0 {
-                        Cuda::copy_from_host(stream, &to.halves[o..o + n * row], cache, slot * row)
+                        to.halves
+                            .restore(stream, o, cache, slot * row, n * row)
                             .map_err(err)?;
                         o += n * row;
                     }

@@ -1,4 +1,4 @@
-//! A sequence's recurrent state at one position, copied to host memory: what
+//! A sequence's recurrent state at one position, copied aside: what
 //! lets a later request resume there rather than at zero.
 //!
 //! A sequence's attention caches and its indexer's block keys are written a
@@ -16,19 +16,20 @@ use std::sync::Arc;
 
 use super::device::Device;
 use super::device::Stream;
-use llmcuda_backend::Backend;
 use llmcuda_model::config::LayerKind;
 
+use crate::cache::buffer::{Buffer, Home};
 use crate::cache::{Saved, SequenceSave};
 
 use super::{Qwen4Error, Qwen4Model, Qwen4State, err};
 
-/// One position's carried state, in host memory. Allocated once, for a
+/// One position's carried state. Allocated once, for a
 /// model, and written over as often as it is given a new position.
 pub struct Qwen4Checkpoint {
     position: usize,
     /// The carried buffers end to end, in `each_carried`'s order.
-    floats: Vec<f32>,
+    floats: Buffer<Device, f32>,
+    len: usize,
     /// The n-gram window: the tokens before `position` the next one hashes
     /// with.
     recent: Vec<u32>,
@@ -36,15 +37,17 @@ pub struct Qwen4Checkpoint {
 
 impl Qwen4Checkpoint {
     /// Room for one position of one of `model`'s sequences.
-    pub fn new(model: &Qwen4Model) -> Self {
+    pub fn new(stream: &Arc<Stream>, model: &Qwen4Model, home: Home) -> Result<Self, Qwen4Error> {
         let window = model
             .engram_geometry()
             .map_or(0, |(e, _)| e.ngram as usize - 1);
-        Self {
+        let len = model.checkpoint_floats();
+        Ok(Self {
             position: 0,
-            floats: vec![0.0; model.checkpoint_floats()],
+            floats: Buffer::new(stream, len, home).map_err(err)?,
+            len,
             recent: Vec::with_capacity(window),
-        }
+        })
     }
 
     /// The position this resumes at: how many tokens the state had consumed.
@@ -86,17 +89,19 @@ impl Qwen4State {
         let mut at = 0usize;
         self.each_carried(&mut |buffer| {
             let end = at + buffer.len();
-            let Some(host) = into.floats.get_mut(at..end) else {
+            if end > into.len {
                 return Err(err("a checkpoint smaller than the state it is given"));
-            };
-            Device::copy_to_host(stream, buffer, 0, host).map_err(err)?;
+            }
+            into.floats
+                .save(stream, at, buffer, 0, buffer.len())
+                .map_err(err)?;
             at = end;
             Ok(())
         })?;
-        if at != into.floats.len() {
+        if at != into.len {
             return Err(err(format!(
                 "a checkpoint of {} floats for a state that carries {at}",
-                into.floats.len()
+                into.len
             )));
         }
         into.position = self.position;
@@ -121,17 +126,18 @@ impl Qwen4State {
         let mut at = 0usize;
         self.each_carried_mut(&mut |buffer| {
             let end = at + buffer.len();
-            let Some(host) = to.floats.get(at..end) else {
+            if end > to.len {
                 return Err(err("a checkpoint smaller than the state it restores"));
-            };
-            Device::copy_from_host(stream, host, buffer, 0).map_err(err)?;
+            }
+            let len = buffer.len();
+            to.floats.restore(stream, at, buffer, 0, len).map_err(err)?;
             at = end;
             Ok(())
         })?;
-        if at != to.floats.len() {
+        if at != to.len {
             return Err(err(format!(
                 "a checkpoint of {} floats for a state that carries {at}",
-                to.floats.len()
+                to.len
             )));
         }
         self.position = to.position;

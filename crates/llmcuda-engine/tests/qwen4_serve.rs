@@ -251,10 +251,11 @@ fn run_counting(engine: &mut Engine, id: u64, prompt: &[i32], output: u32) -> (V
 /// A sequence that ends is resumed by a request that begins as it did, and
 /// resuming changes no token.
 ///
-/// Twice: with checkpoints alone, which only this card's ended sequences are
-/// resumed from (what the HIP build serves with), and with whole snapshots in
-/// the shared arena, which resume a sequence the card has let go as well — so
-/// that "nothing kept" is then an engine of its own.
+/// Four times: with checkpoints alone, which only this card's ended sequences
+/// are resumed from (what the HIP build serves with); with whole snapshots in
+/// the shared arena, which resume a sequence the card has let go as well, so
+/// that "nothing kept" is then an engine of its own; with checkpoints in the
+/// card's own memory and nothing in the host's; and with those and snapshots.
 ///
 /// One engine, checkpoints every 2,048 positions. Each prompt is first
 /// served with nothing kept that it could resume — three short strangers
@@ -279,10 +280,12 @@ fn a_served_prefix_is_resumed_and_changes_no_token() {
         intervals: 0,
         states: 4,
     };
-    let Some(cold) = resumes(checkpoints, None) else {
+    let Some(cold) = resumes(checkpoints, 0, None) else {
         return;
     };
-    resumes(SnapshotArenaSize::dense(16), Some(cold));
+    resumes(SnapshotArenaSize::dense(16), 0, Some(cold.clone()));
+    resumes(SnapshotArenaSize::NONE, 4, Some(cold.clone()));
+    resumes(SnapshotArenaSize::dense(16), 4, Some(cold));
 }
 
 /// The three prompts' tokens cold.
@@ -290,7 +293,7 @@ type Cold = [Vec<i32>; 3];
 
 /// The test over one kind of `arena`, against `cold` or, without it, against
 /// what the same engine generates with nothing to resume.
-fn resumes(arena: SnapshotArenaSize, cold: Option<Cold>) -> Option<Cold> {
+fn resumes(arena: SnapshotArenaSize, vram_checkpoints: usize, cold: Option<Cold>) -> Option<Cold> {
     let (path, model) = served()?;
     const LONG_OUTPUT: u32 = 12;
     let token = |seed: usize, i: usize| {
@@ -309,6 +312,7 @@ fn resumes(arena: SnapshotArenaSize, cold: Option<Cold>) -> Option<Cold> {
         &model,
         ServingConfig {
             snapshot_slots: arena,
+            vram_checkpoints,
             ..ServingConfig::new(2048)
         },
     );

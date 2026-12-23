@@ -77,6 +77,8 @@ pub struct ServingConfig {
     /// This worker's pinned snapshot arena. No intervals disables retention,
     /// and with it prefix sharing.
     pub snapshot_slots: crate::cache::snapshots::SnapshotArenaSize,
+    /// Checkpoints kept in the card's memory, for a model that takes them.
+    pub vram_checkpoints: usize,
     /// Which speculative decoder to run.
     pub speculation: Speculation,
     /// DFlash drafter GGUF; required by [`Speculation::DFlash`], ignored
@@ -116,6 +118,7 @@ impl ServingConfig {
             snapshot_slots: crate::cache::snapshots::SnapshotArenaSize::dense(
                 crate::serving::runtime::DEFAULT_SNAPSHOT_SLOTS_PER_WORKER,
             ),
+            vram_checkpoints: 0,
             speculation: Speculation::None,
             dflash_gguf: None,
             draft_n_min: 0,

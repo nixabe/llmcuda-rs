@@ -37,6 +37,7 @@ mod qwen4_common;
 use std::sync::Arc;
 
 use llmcuda_backend::Backend;
+use llmcuda_engine::cache::buffer::Home;
 use llmcuda_engine::models::qwen4exp::hip::{
     EngramPlacement, Qwen4Checkpoint, Qwen4Model, Qwen4Pass,
 };
@@ -570,9 +571,12 @@ fn a_rewound_sequence_continues_as_it_did() {
         step.run(&stream, &model, &mut state, &head[at..=at])
             .expect("the step runs");
     }
-    let mut checkpoint = Qwen4Checkpoint::new(&model);
-    state.save(&stream, &mut checkpoint).expect("saved");
-    assert_eq!(checkpoint.position(), head.len());
+    let [checkpoint, on_card] = [Home::Host, Home::Device].map(|home| {
+        let mut kept = Qwen4Checkpoint::new(&stream, &model, home).expect("a checkpoint");
+        state.save(&stream, &mut kept).expect("saved");
+        assert_eq!(kept.position(), head.len());
+        kept
+    });
 
     // What follows the checkpoint: six steps, then a pass.
     let mut follow = |state: &mut _, salt: u32| {
@@ -595,10 +599,11 @@ fn a_rewound_sequence_continues_as_it_did() {
     state.rewind(&stream, &checkpoint).expect("rewound");
     assert_eq!(state.position(), head.len());
     let again = follow(&mut state, 101);
-    // Back, other tokens over the same rows, back, and the same again.
+    // Back, other tokens over the same rows, back from the card's own copy,
+    // and the same again.
     state.rewind(&stream, &checkpoint).expect("rewound");
     let other = follow(&mut state, 977);
-    state.rewind(&stream, &checkpoint).expect("rewound");
+    state.rewind(&stream, &on_card).expect("rewound");
     let third = follow(&mut state, 101);
 
     assert_ne!(first.last(), other.last(), "other tokens, other logits");

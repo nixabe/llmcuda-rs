@@ -130,6 +130,8 @@ pub struct Features {
     /// Scores answer options in place of generating text.
     pub decisions: bool,
     pub reuse: PrefixReuse,
+    /// Checkpoints of its sequences in the card's own memory.
+    pub vram_checkpoints: bool,
     /// The most sequences a worker can hold.
     pub max_slots: u32,
 }
@@ -156,6 +158,7 @@ impl Features {
         needs_template: false,
         decisions: false,
         reuse: PrefixReuse::Snapshots,
+        vram_checkpoints: false,
         max_slots: u32::MAX,
     };
 

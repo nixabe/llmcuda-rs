@@ -173,6 +173,7 @@ pub fn features(backend: DeviceBackend) -> Option<Features> {
         batched_drafts: true,
         needs_template: true,
         reuse: PrefixReuse::Checkpoints,
+        vram_checkpoints: true,
         ..Features::QWEN35
     })
 }

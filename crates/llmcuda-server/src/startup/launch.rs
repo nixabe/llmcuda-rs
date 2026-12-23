@@ -24,6 +24,7 @@ pub(crate) fn serving(
     ServingConfig {
         prefill_chunk: args.prefill_chunk,
         snapshot_slots: arena,
+        vram_checkpoints: 0,
         speculation: served.speculation,
         dflash_gguf: args.spec_dflash.clone(),
         dflash_batched: args.spec_dflash_batched,

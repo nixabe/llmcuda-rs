@@ -17,6 +17,7 @@ use super::super::{
     MAX_BATCHED_DECODES, MAX_VERIFY_ROWS, MuseCheckpoint, MuseModel, MusePass, MuseState,
 };
 use super::sequence::Sequence;
+use crate::cache::buffer::Home;
 use crate::cache::residents::{Residents, Retention};
 use crate::cache::snapshots::{SnapshotArena, SnapshotArenaSize};
 use crate::sampling::picker::end_tokens;
@@ -161,10 +162,11 @@ impl MuseGlimmerRuntime {
             }
             None => None,
         };
-        let checkpoints = runtime.snapshot_slots.states;
+        let (checkpoints, home) =
+            Home::choose(runtime.vram_checkpoints, runtime.snapshot_slots.states);
         let buffers = (0..checkpoints)
-            .map(|_| MuseCheckpoint::new(&model))
-            .collect();
+            .map(|_| MuseCheckpoint::new(&stream, &model, home))
+            .collect::<Result<_, _>>()?;
         let residents = Residents::new(
             Retention {
                 interval: runtime.retention_interval,
@@ -184,8 +186,9 @@ impl MuseGlimmerRuntime {
         if checkpoints > 0 {
             tracing::info!(
                 "device {device_ordinal} muse-glimmer: {checkpoints} checkpoints of {:.1} MiB in \
-                 host memory, one every {} tokens",
+                 {}, one every {} tokens",
                 mib(model.checkpoint_halves() as u64 * 2),
+                home.name(),
                 runtime.retention_interval.max(1),
             );
         }

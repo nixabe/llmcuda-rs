@@ -4,10 +4,10 @@
 //! A model whose caches are written a position at a time and never revised
 //! can go back to an earlier position with little more than what it carries
 //! from one position to the next: that is a checkpoint, saved in host memory
-//! at every retention boundary a sequence passes. A request whose prompt
+//! or a part of the card's own at every retention boundary a sequence passes. A request whose prompt
 //! begins as an ended sequence did takes that sequence's caches over, goes
 //! back to the furthest position the two share that can be restored, and
-//! prefills the rest. Nothing leaves the device but the checkpoints, and a
+//! prefills the rest. At most the checkpoints leave the device, and a
 //! sequence is found only on the card that ran it.
 //!
 //! This is the bookkeeping alone, and touches no device: what a state or a

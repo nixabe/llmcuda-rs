@@ -116,6 +116,7 @@ impl Qwen35MoeRuntime {
             draft_p_min,
             retention_interval,
             snapshot_slots,
+            vram_checkpoints: _,
             sequence_ceiling: _,
             stop_on_eos,
             mmproj,

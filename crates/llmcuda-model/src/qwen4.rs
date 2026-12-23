@@ -211,6 +211,7 @@ pub(crate) fn features(backend: DeviceBackend) -> Option<Features> {
         } else {
             PrefixReuse::Snapshots
         },
+        vram_checkpoints: true,
         ..Features::QWEN35
     })
 }

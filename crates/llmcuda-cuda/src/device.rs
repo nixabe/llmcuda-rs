@@ -163,20 +163,16 @@ pub fn probe_all() -> Result<Vec<DeviceInfo>, DriverError> {
 /// Used by tests to decide between skipping and failing. A test that cannot
 /// find a GPU has not passed — it has not run, and it must say so.
 ///
-/// The `catch_unwind` is load-bearing, not defensive. `cudarc`'s
-/// `fallback-dynamic-loading` resolves `libcuda` on first use and *panics*
-/// from `panic_no_lib_found` when it finds none, so `device_count().is_ok()`
-/// never gets to answer `false` on a machine with no driver installed — the
-/// one machine this function exists to recognize. Every GPU-gated test in the
-/// workspace calls through here, so without this they all abort instead of
-/// skipping.
-///
-/// A driver that is present but unhappy still returns `Err` normally; only
-/// the library-not-found case unwinds. The panic message is written to
-/// stderr, which the test harness captures and discards for a test that goes
-/// on to pass.
+/// `cudarc`'s `fallback-dynamic-loading` resolves `libcuda` on first use and
+/// *panics* from `panic_no_lib_found` when it finds none, so the library is
+/// looked for first: a server built for both vendors asks this on every AMD
+/// host, where a panic's message on the console reads as a failure. The
+/// `catch_unwind` stays for a library that opens and lacks a symbol, which
+/// panics too. A driver that is present but unhappy returns `Err` normally.
 pub fn driver_available() -> bool {
-    std::panic::catch_unwind(|| CudaContext::device_count().is_ok()).unwrap_or(false)
+    // SAFETY: tries to open the driver's library, as the first call would.
+    let present = unsafe { sys::is_culib_present() };
+    present && std::panic::catch_unwind(|| CudaContext::device_count().is_ok()).unwrap_or(false)
 }
 
 /// Reasons a set of devices is unsuitable for this engine.

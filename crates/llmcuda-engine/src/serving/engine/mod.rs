@@ -19,7 +19,7 @@ use crate::serving::router::RouterConfig;
 #[cfg(test)]
 use crate::serving::worker::{DeviceId, WorkerId};
 pub use error::{EngineExecutionError, PlacementError};
-pub use fleet::Engine;
+pub use fleet::{Engine, WorkerPlan};
 #[cfg(test)]
 use llmcuda_cache::config::CacheConfig;
 #[cfg(test)]

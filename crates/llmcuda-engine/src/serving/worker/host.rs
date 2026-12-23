@@ -169,6 +169,7 @@ impl Worker {
     /// method does not truncate it, because the tree is the only thing that
     /// knows where snapshots were actually retained.
     pub fn load_for(&self, matched_tokens: u32, req: &NewRequest) -> WorkerLoad {
+        let req = &self.capped(req);
         WorkerLoad {
             id: self.id,
             matched_tokens,

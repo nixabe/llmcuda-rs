@@ -2,6 +2,7 @@
 
 use llmcuda_cache::radix::BlockHash;
 use llmcuda_grammar::ToolConstraint;
+use llmcuda_sched::error::AdmissionError;
 use llmcuda_sched::request::{NewRequest, RequestId};
 use smallvec::SmallVec;
 use tracing::debug;
@@ -62,53 +63,23 @@ impl Engine {
             .collect()
     }
 
-    /// Cap a caller's speculative output ceiling at one slot's share.
-    ///
-    /// Returns what `max_output_tokens` was, when it had to be lowered.
-    ///
-    /// `max_output_tokens` is reserved in full, up front, and backed by real
-    /// pages — so an agent that asks for 65,536 tokens and emits fifty holds
-    /// 1.28 GiB of this card hostage for its whole life, and two of them are
-    /// enough to make the third session queue behind them. The cap is on the
-    /// reservation only: a sequence that genuinely runs that long stops on
-    /// it and reports `length`, which is what llama.cpp does when a slot's
-    /// context fills — it checks the prompt against the slot and treats
-    /// `n_predict` purely as a stopping condition
-    /// (`tools/server/server-context.cpp`, `slot.task->n_tokens() >=
-    /// slot.n_ctx` and `server_slot::n_remaining`).
-    ///
-    /// A prompt that is already longer than the ceiling keeps a floor of one
-    /// block, so this only ever lowers a speculative ceiling and never turns
-    /// an admissible request into one that cannot generate at all.
-    fn cap_output_reservation(&self, req: &mut NewRequest) -> Option<u32> {
-        let worker = self.workers.first()?;
-        let (ceiling, floor) = {
-            let worker = worker.lock();
-            (
-                worker.scheduler().per_slot_token_ceiling(),
-                worker.scheduler().config().block_size(),
-            )
-        };
-        let headroom = ceiling.saturating_sub(req.prompt_tokens).max(floor);
-        (req.max_output_tokens > headroom).then(|| {
-            let requested = req.max_output_tokens;
-            req.max_output_tokens = headroom;
-            requested
-        })
-    }
-
     /// Turn a routing refusal into the reason a worker actually gave.
     ///
     /// `AllWorkersSaturated` says only that every worker declined, which is
-    /// what a caller was left to guess from. The workers share a
-    /// configuration, so the first one's refusal is the answer for all of
-    /// them.
+    /// what a caller was left to guess from. A full queue is the reason if it
+    /// is anyone's, since it passes; else the largest worker's is, which no
+    /// other could have taken the request over.
     fn routing_failure(&self, error: RoutingError, req: &NewRequest) -> PlacementError {
-        if matches!(error, RoutingError::AllWorkersSaturated)
-            && let Some(worker) = self.workers.first()
-            && let Some(refusal) = worker.lock().scheduler().refusal_for(req)
-        {
-            return PlacementError::Admission(refusal);
+        if matches!(error, RoutingError::AllWorkersSaturated) {
+            let refusals = self.workers.iter().filter_map(|worker| {
+                let worker = worker.lock();
+                let refusal = worker.scheduler().refusal_for(&worker.capped(req))?;
+                let passes = matches!(refusal, AdmissionError::WaitingQueueFull { .. });
+                Some(((passes, worker.capacity().attention_total_blocks), refusal))
+            });
+            if let Some((_, refusal)) = refusals.max_by_key(|(rank, _)| *rank) {
+                return PlacementError::Admission(refusal);
+            }
         }
         PlacementError::Routing(error)
     }
@@ -119,10 +90,9 @@ impl Engine {
     /// as produced by [`llmcuda_cache::radix::hash_block`].
     pub fn place(
         &self,
-        mut req: NewRequest,
+        req: NewRequest,
         block_hashes: &[BlockHash],
     ) -> Result<Placement, PlacementError> {
-        self.cap_output_reservation(&mut req);
         let budget = self
             .workers
             .first()
@@ -138,11 +108,13 @@ impl Engine {
         } = route(&self.router, &loads, req.prompt_tokens, budget)
             .map_err(|error| self.routing_failure(error, &req))?;
 
-        let request = self
-            .worker(worker)
-            .expect("router returned a worker that exists")
-            .admit(req)
-            .map_err(PlacementError::Admission)?;
+        let request = {
+            let mut target = self
+                .worker(worker)
+                .expect("router returned a worker that exists");
+            let req = target.capped(&req);
+            target.admit(req).map_err(PlacementError::Admission)?
+        };
 
         Ok(Placement {
             worker,
@@ -161,7 +133,7 @@ impl Engine {
     /// See `SequenceChain`.
     pub fn place_tokens(
         &self,
-        mut req: NewRequest,
+        req: NewRequest,
         prompt: Vec<i32>,
         images: Vec<crate::image::SequenceImage>,
         sampling: SamplingParams,
@@ -178,15 +150,6 @@ impl Engine {
             .first()
             .map(|worker| worker.lock().scheduler().config().token_budget())
             .unwrap_or(0);
-        if let Some(requested) = self.cap_output_reservation(&mut req) {
-            debug!(
-                request = req.id.0,
-                requested,
-                capped_to = req.max_output_tokens,
-                prompt_tokens = req.prompt_tokens,
-                "output ceiling exceeds one slot's share; capping the reservation"
-            );
-        }
         let mut chain = SequenceChain::new(self.block_size, &prompt, &placements);
         // Claiming a snapshot for reuse is part of the same decision as
         // choosing a worker, so it is inside the routing lock too: two
@@ -237,6 +200,17 @@ impl Engine {
             let mut target = self
                 .worker(worker)
                 .expect("router returned an existing worker");
+            let requested = req.max_output_tokens;
+            let req = target.capped(&req);
+            if req.max_output_tokens < requested {
+                debug!(
+                    request = req.id.0,
+                    requested,
+                    capped_to = req.max_output_tokens,
+                    prompt_tokens = req.prompt_tokens,
+                    "output ceiling exceeds one slot's share; capping the reservation"
+                );
+            }
             if let Some(snapshot) = snapshot {
                 target.admit_tokens_restored(req, prompt, images, snapshot, sampling, constraint)
             } else {

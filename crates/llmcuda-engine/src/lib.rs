@@ -71,7 +71,7 @@ pub use sampling::{Sampler, SamplingParams};
 #[cfg(feature = "device")]
 pub use serving::decision::DecisionSpans;
 #[cfg(feature = "device")]
-pub use serving::engine::{Engine, EngineExecutionError, Placement, PlacementError};
+pub use serving::engine::{Engine, EngineExecutionError, Placement, PlacementError, WorkerPlan};
 #[cfg(feature = "device")]
 pub use serving::router::{Routed, RouterConfig, RoutingError, WorkerLoad, route};
 #[cfg(feature = "device")]

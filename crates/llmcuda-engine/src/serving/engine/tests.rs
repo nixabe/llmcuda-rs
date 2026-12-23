@@ -212,3 +212,54 @@ fn cancellation_removes_a_waiting_request_from_its_worker() {
     );
     assert!(!e.cancel(placement.request));
 }
+
+/// A card with room for two sequences of 4,096 tokens beside one with room
+/// for two of 1,024.
+fn uneven() -> Engine {
+    let cache = CacheConfig::with_defaults(ModelConfig::qwen3_6_35b_a3b()).unwrap();
+    let sched = SchedulerConfig::new(4096, cache.attention_block_size(), 2, 0.0, 0).unwrap();
+    let plan = |device, attention_blocks| WorkerPlan {
+        device,
+        cache: cache.clone(),
+        sched,
+        attention_blocks,
+        gdn_slots: 2,
+    };
+    Engine::with_workers(
+        vec![plan(DeviceId::cuda(0), 8), plan(DeviceId::hip(0), 32)],
+        RouterConfig::balanced(),
+    )
+}
+
+#[test]
+fn a_request_goes_to_a_card_that_has_room_for_it() {
+    let e = uneven();
+    // The first card is as idle and comes first, but holds 2,048 tokens.
+    let long = e.place(req(1, 3000, 16), &[]).unwrap();
+    assert_eq!(long.worker, WorkerId(1));
+    let short = e.place(req(2, 500, 16), &[]).unwrap();
+    assert_eq!(short.worker, WorkerId(0));
+    // One no card can hold is refused by what the largest holds.
+    match e.place(req(3, 9000, 16), &[]) {
+        Err(PlacementError::Admission(AdmissionError::ExceedsTotalCapacity {
+            total_blocks,
+            ..
+        })) => assert_eq!(total_blocks, 32),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn an_output_ceiling_is_capped_at_the_slot_of_the_card_it_lands_on() {
+    let e = uneven();
+    for (id, worker, blocks) in [(1, 0, 4), (2, 1, 16)] {
+        let placed = e.place(req(id, 500, 60_000), &[]).unwrap();
+        assert_eq!(placed.worker, WorkerId(worker));
+        let mut worker = e.worker(placed.worker).unwrap();
+        worker.step();
+        assert_eq!(
+            worker.scheduler().reserved_attention_blocks(placed.request),
+            Some(blocks)
+        );
+    }
+}

@@ -17,7 +17,22 @@ use crate::serving::router::RouterConfig;
 use crate::serving::runtime::RuntimeError;
 use crate::serving::worker::{DeviceId, ServingConfig, Worker, WorkerId};
 
-/// Three workers, one router, one shared prefix cache.
+/// One worker of an engine, before it has a device.
+///
+/// Cards differ in memory, so each has its own sizes; what a prefix is named
+/// by, the block size, all of them share.
+#[derive(Debug, Clone)]
+pub struct WorkerPlan {
+    pub device: DeviceId,
+    pub cache: CacheConfig,
+    pub sched: SchedulerConfig,
+    /// Attention blocks its sequences share: its context.
+    pub attention_blocks: u32,
+    /// Sequences it holds at once.
+    pub gdn_slots: u32,
+}
+
+/// The workers, one router, and one shared prefix cache a backend.
 pub struct Engine {
     /// One lock per worker, which is what lets the three of them run at
     /// their own pace.
@@ -71,10 +86,7 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// Build an engine over `devices`, one worker per device.
-    ///
-    /// All workers of one backend share one prefix tree. They share nothing
-    /// else.
+    /// Build an engine over `devices`, one worker per device, all alike.
     pub fn new(
         devices: &[DeviceId],
         cache: CacheConfig,
@@ -83,35 +95,69 @@ impl Engine {
         gdn_slots_per_worker: u32,
         router: RouterConfig,
     ) -> Self {
+        let plan = |&device: &DeviceId| WorkerPlan {
+            device,
+            cache: cache.clone(),
+            sched,
+            attention_blocks: attention_blocks_per_worker,
+            gdn_slots: gdn_slots_per_worker,
+        };
+        Self::with_workers(devices.iter().map(plan).collect(), router)
+    }
+
+    /// Build an engine of `plans`, a worker each.
+    ///
+    /// All workers of one backend share one prefix tree. They share nothing
+    /// else.
+    ///
+    /// # Panics
+    ///
+    /// If there are none, or they differ in block size: a request's blocks
+    /// are named once, for every worker.
+    pub fn with_workers(plans: Vec<WorkerPlan>, router: RouterConfig) -> Self {
+        let block_size = plans[0].cache.attention_block_size();
+        assert!(
+            plans
+                .iter()
+                .all(|plan| plan.cache.attention_block_size() == block_size),
+            "workers of one engine have one block size"
+        );
+        let slot_reserve = plans.iter().map(|plan| plan.gdn_slots).max().unwrap_or(0) as usize;
         let mut prefixes: Vec<(DeviceBackend, SharedPrefixes)> = Vec::with_capacity(1);
-        let group = devices
+        let group = plans
             .iter()
-            .map(|device| {
-                let known = prefixes.iter().position(|(b, _)| *b == device.backend);
+            .map(|plan| {
+                let backend = plan.device.backend;
+                let known = prefixes.iter().position(|(b, _)| *b == backend);
                 known.unwrap_or_else(|| {
+                    let deepest = plans
+                        .iter()
+                        .filter(|other| other.device.backend == backend)
+                        .map(|other| other.attention_blocks)
+                        .max();
                     prefixes.push((
-                        device.backend,
+                        backend,
                         SharedPrefixes::new(
-                            cache.attention_block_size(),
-                            cache.gdn_retention_interval(),
-                            attention_blocks_per_worker as usize,
+                            block_size,
+                            plan.cache.gdn_retention_interval(),
+                            deepest.unwrap_or(0) as usize,
                         ),
                     ));
                     prefixes.len() - 1
                 })
             })
             .collect();
-        let workers = devices
-            .iter()
+        let workers = plans
+            .into_iter()
             .enumerate()
-            .map(|(i, &device)| {
+            .map(|(i, plan)| {
                 Mutex::new(Worker::new(
                     WorkerId(i as u32),
-                    device,
-                    cache.clone(),
-                    sched,
-                    attention_blocks_per_worker,
-                    gdn_slots_per_worker,
+                    plan.device,
+                    plan.cache,
+                    plan.sched,
+                    plan.attention_blocks,
+                    plan.gdn_slots,
                 ))
             })
             .collect();
@@ -124,8 +170,8 @@ impl Engine {
             request_chains: Mutex::new(HashMap::new()),
             request_refs: Mutex::new(HashMap::new()),
             placement: Mutex::new(()),
-            block_size: cache.attention_block_size(),
-            slot_reserve: gdn_slots_per_worker as usize,
+            block_size,
+            slot_reserve,
         }
     }
 
@@ -180,13 +226,28 @@ impl Engine {
         model: ModelConfig,
         serving: ServingConfig,
     ) -> Result<(), (WorkerId, RuntimeError)> {
+        let alike = vec![(model, serving); self.workers.len()];
+        self.bind_each(model_path, alike)
+    }
+
+    /// [`Self::bind_devices`] with each worker's own settings, in the
+    /// workers' order: backends differ in what they serve a model with.
+    ///
+    /// # Panics
+    ///
+    /// If there is not one for each worker.
+    pub fn bind_each(
+        &self,
+        model_path: &Path,
+        serving: Vec<(ModelConfig, ServingConfig)>,
+    ) -> Result<(), (WorkerId, RuntimeError)> {
+        assert_eq!(serving.len(), self.workers.len(), "one a worker");
         let outcomes: Vec<(WorkerId, Result<(), RuntimeError>)> = std::thread::scope(|scope| {
             let threads: Vec<_> = self
                 .workers
                 .iter()
-                .map(|worker| {
-                    let model = model.clone();
-                    let serving = serving.clone();
+                .zip(serving)
+                .map(|(worker, (model, serving))| {
                     scope.spawn(move || {
                         let mut worker = worker.lock();
                         let id = worker.id();

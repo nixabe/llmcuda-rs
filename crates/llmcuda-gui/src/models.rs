@@ -1,6 +1,6 @@
 //! Finding GGUF files and saying what each one is, from its own metadata:
 //! a model the server can load, a vision projector for `--mmproj`, or a
-//! drafter for `--spec-dflash`. The file's name is never consulted.
+//! drafter for `--spec-draft-model`. The file's name is never consulted.
 
 use llmcuda_gguf::GgufFile;
 use llmcuda_model::{FfnConfig, ModelConfig};
@@ -12,7 +12,7 @@ pub enum Role {
     Model { supported: bool },
     /// A multimodal projector (`clip`), for `--mmproj`.
     Projector,
-    /// A DFlash or DSpark drafter, for `--spec-dflash`.
+    /// A DFlash or DSpark drafter, for `--spec-draft-model`.
     Drafter,
     /// Not a GGUF this reader could open.
     Unreadable,

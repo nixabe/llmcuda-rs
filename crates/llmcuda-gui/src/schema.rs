@@ -136,7 +136,7 @@ impl Section {
                 Section::Memory,
                 &[
                     "cache_ram",
-                    "checkpoint_vram",
+                    "cache_vram",
                     "token_budget",
                     "prefill_chunk",
                     "prefill_slice",
@@ -193,7 +193,7 @@ fn label(id: &str, long: &str) -> String {
         "min_p" => "Min-p",
         "no_reasoning" => "Answer without reasoning",
         "cache_ram" => "Prefix cache RAM",
-        "checkpoint_vram" => "Checkpoints in VRAM",
+        "cache_vram" => "Prefix cache VRAM",
         "token_budget" => "Token budget per step",
         "prefill_chunk" => "Prefill chunk",
         "prefill_slice" => "Prefill slice",
@@ -210,7 +210,7 @@ fn label(id: &str, long: &str) -> String {
     if !known.is_empty() {
         return known.to_owned();
     }
-    // `spec-ngram-min` reads "Ngram min".
+    // `spec-ngram-n-max` reads "Ngram n max".
     let words = long.strip_prefix("spec-").unwrap_or(long).replace('-', " ");
     let mut chars = words.chars();
     chars
@@ -305,7 +305,7 @@ impl Field {
             "host_expert_layers" | "host_expert_cache" => |f| f.host_experts,
             "decision_max_tokens" => |f| f.decisions,
             "cache_ram" => |f| f.reuse != PrefixReuse::None,
-            "checkpoint_vram" => |f| f.vram_checkpoints,
+            "cache_vram" => |f| f.vram_checkpoints,
             "no_jinja" => |f| !f.needs_template,
             "spec_dflash_batched" => |f| f.batched_drafts,
             "spec_dflash" => |f| f.drafters.trained,

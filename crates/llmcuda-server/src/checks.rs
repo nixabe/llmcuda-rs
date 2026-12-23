@@ -86,10 +86,10 @@ pub(crate) fn refusal(
             |f| f.ngram_table_file,
         );
     }
-    if args.checkpoint_vram > 0 && !features.vram_checkpoints {
+    if args.cache_vram > 0 && !features.vram_checkpoints {
         return only(
             "cache",
-            "--checkpoint-vram",
+            "--cache-vram",
             "checkpoints in the card's memory",
             |f| f.vram_checkpoints,
         );
@@ -135,7 +135,7 @@ fn drafting(args: &Args, features: &Features, name: &str, only: Only<'_>) -> Opt
     if args.spec_dflash_batched && !(features.batched_drafts && trained) {
         return only(
             "speculation",
-            "--spec-dflash-batched",
+            "--spec-draft-batched",
             "verifying drafts together, with --spec-type spec-dflash",
             |f| f.batched_drafts,
         );
@@ -274,12 +274,7 @@ mod tests {
                 &["--cache-type-k", "q8_0"],
                 "together",
             ),
-            (
-                "qwen35moe",
-                Cuda,
-                &["--checkpoint-vram", "1GiB"],
-                "muse-glimmer",
-            ),
+            ("qwen35moe", Cuda, &["--cache-vram", "1GiB"], "muse-glimmer"),
             ("qwen4exp", Cuda, &["--spec-type", "ngram"], "MTP"),
             ("qwen4exp", Cuda, &["--host-expert-layers", "2"], "no model"),
             ("qwen4exp", Cuda, &["--engram-table", "x"], "no model"),
@@ -287,7 +282,7 @@ mod tests {
             (
                 "muse-glimmer",
                 Cuda,
-                &["--spec-dflash-batched"],
+                &["--spec-draft-batched"],
                 "spec-dflash",
             ),
             (
@@ -315,8 +310,8 @@ mod tests {
             ("qwen4exp", Hip, &["--spec-type", "spec-dflash"]),
             ("qwen4exp", Hip, &["--host-expert-layers", "2"]),
             ("muse-glimmer", Cuda, &["--mmproj-on-demand"]),
-            ("muse-glimmer", Cuda, &["--checkpoint-vram", "12GiB"]),
-            ("qwen4exp", Hip, &["--checkpoint-vram", "1GiB"]),
+            ("muse-glimmer", Cuda, &["--cache-vram", "12GiB"]),
+            ("qwen4exp", Hip, &["--cache-vram", "1GiB"]),
             ("qwen35", Cuda, &["--spec-type", "ngram-map-k"]),
         ] {
             assert_eq!(refused(architecture, backend, flags), None, "{flags:?}");

@@ -863,7 +863,7 @@ about 1.9 ms of the 9–10, so the step is the device's.
 not headroom. With its DFlash2 drafter one sequence decodes 1.29–1.78× as
 fast, the same tokens to the bit, ahead of llama.cpp's own DFlash2
 ([below](#dflash2-at-one-sequence)); three decode at 0.96–0.99 of plain
-decoding's aggregate, the same tokens, or with `--spec-dflash-batched` at
+decoding's aggregate, the same tokens, or with `--spec-draft-batched` at
 1.24–1.55× it, in tokens that are not guaranteed to be plain decoding's
 ([below](#dflash2-at-three-sequences)). Another model, so nothing here is
 comparable to the standing table.
@@ -934,7 +934,7 @@ first streamed to the last. Three rounds alternating, the range over
 rounds.
 
 ```sh
-llmcuda -m <file> -c 32768 -s 1 [--spec-type spec-dflash --spec-dflash <drafter> --spec-draft-n-max 2]
+llmcuda -m <file> -c 32768 -s 1 [--spec-type spec-dflash --spec-draft-model <drafter> --spec-draft-n-max 2]
 llama-server -m <file> -ngl 99 -fa on -c 32768 -np 1 --jinja -md <drafter> -ngld 99 \
   --spec-type draft-dflash2 --spec-draft-n-max 3
 python3 tools/serving/spec_decode.py --port <port> --max-tokens 256 [--context docs/BENCHMARKS.md]
@@ -974,7 +974,7 @@ python3 tools/serving/spec_decode.py --port <port> --max-tokens 256 [--context d
   windows sliding over 2,048 positions. The deep prompts are other
   prompts — a document before each — and their answers other text, so a
   deep ratio is not the shallow one's to compare.
-- With `--spec-dflash-batched --spec-draft-n-max 3` a sequence's drafts
+- With `--spec-draft-batched --spec-draft-n-max 3` a sequence's drafts
   are verified on the integer tensor cores (WHY), which take a third draft
   that the GEMV cannot afford: 59.36–59.69, 74.46–74.86, 74.10–74.25,
   63.82–63.97 and 51.85–51.93 tok/s, 1.14–1.26× the two-draft rates above
@@ -986,7 +986,7 @@ python3 tools/serving/spec_decode.py --port <port> --max-tokens 256 [--context d
 
 **Three sequences decoding together with the drafter run at 0.96–0.99 of
 plain decoding's aggregate, in the same tokens; with
-`--spec-dflash-batched`, at 1.24–1.55× it, in tokens that are the
+`--spec-draft-batched`, at 1.24–1.55× it, in tokens that are the
 tensor-core product's.** By default a sequence drafts only while it
 decodes alone, and sequences decoding together step as one plain pass
 (WHY, "a drafted step is verified in the decode step's own arithmetic").
@@ -1002,9 +1002,9 @@ last. Servers on GPU 0 one at a time, GPUs 1 and 2 holding an idle server;
 three rounds alternating, the range over rounds.
 
 ```sh
-llmcuda -m <file> -c 98304 -s 3 [--spec-type spec-dflash --spec-dflash <drafter> --spec-draft-n-max 2]
-llmcuda -m <file> -c 98304 -s 3 --spec-type spec-dflash --spec-dflash <drafter> \
-  --spec-draft-n-max 3 --spec-dflash-batched
+llmcuda -m <file> -c 98304 -s 3 [--spec-type spec-dflash --spec-draft-model <drafter> --spec-draft-n-max 2]
+llmcuda -m <file> -c 98304 -s 3 --spec-type spec-dflash --spec-draft-model <drafter> \
+  --spec-draft-n-max 3 --spec-draft-batched
 python3 tools/serving/spec_decode.py --port <port> --max-tokens 256 --parallel 3
 ```
 
@@ -1075,7 +1075,7 @@ not compared with llama.cpp: two sessions through the server on GPU 0
 before it.
 
 ```sh
-llmcuda -m <file> -c 1048576 -s 1 --spec-type spec-dflash --spec-dflash <drafter> --spec-draft-n-max 2
+llmcuda -m <file> -c 1048576 -s 1 --spec-type spec-dflash --spec-draft-model <drafter> --spec-draft-n-max 2
 python3 tools/serving/long_needles.py --port <port> --tokens 1040000 --needles 8
 ```
 
@@ -2034,7 +2034,7 @@ Rotary base and cache slot share one position buffer, M-RoPE is bit-exact with t
 
 ## The snapshot arena is all-or-nothing, so size it from the configuration
 
-Publishing yields rather than evicts when slots are scarce, so an undersized arena publishes nothing and the cache never hits. Three growing conversations on one card: 0% reuse against 73–86% once the arena covered the context; 319 s of wall clock against 132. The arena holds one attention interval per retention interval, per slot, across the slot's share of `--total-context`, capped at a quarter of `MemAvailable` because it is page-locked; `--cache-ram full` lifts the cap.
+Publishing yields rather than evicts when slots are scarce, so an undersized arena publishes nothing and the cache never hits. Three growing conversations on one card: 0% reuse against 73–86% once the arena covered the context; 319 s of wall clock against 132. The arena holds one attention interval per retention interval, per slot, across the slot's share of `--ctx-size`, capped at a quarter of `MemAvailable` because it is page-locked; `--cache-ram full` lifts the cap.
 
 Recurrent states are held apart from the intervals and are far fewer. A restore reads the attention rows of every snapshot behind the resume point and the recurrent state of that one point, so a state earns its 62.8 MiB only where a request resumes: a sequence's newest boundary, the last one inside its prompt (where the next turn forks), and a boundary two requests have both reached. Every other state is yielded to the next snapshot once the pool, eight per serving sequence, has none free. At one 6 GiB budget that doubled restore coverage and took a six-turn run from 303 s to 124 s; the price is that the second request to fork somewhere new recomputes the shared prefix once ([CACHE.md](CACHE.md#a-state-is-kept-where-a-request-can-resume-and-nowhere-else)). vLLM and SGLang keep recurrent state the same way (`MambaManager.reachable_block_mask`; `unified_cache/components/mamba.py`).
 
@@ -2650,7 +2650,7 @@ and the injection are about fifteen narrow tensor-core products a step,
 tokens.
 
 **Batched, the tensor-core product verifies, and the decode step's bits
-are given up for it** (`--spec-dflash-batched`). Every sequence drafts:
+are given up for it** (`--spec-draft-batched`). Every sequence drafts:
 the blocks are one drafter pass (`MuseDflash2::draft_many`, each block
 masking, convolving and reading only its own rows and context), and every
 sequence's token and drafts are one trunk pass on the tensor cores

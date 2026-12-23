@@ -299,12 +299,12 @@ fn vram_plan(side: &Side, context: u32) -> Result<VramPlan, String> {
         vision_noted: false,
     };
     served.spec.plan_vram(&served.model, &options, &mut plan)?;
-    if side.args.checkpoint_vram > 0 {
+    if side.args.cache_vram > 0 {
         let checkpoints = vram_checkpoints(side, context);
         let each = snapshot_bytes_per_state(&served.model) as u64;
         if checkpoints == 0 {
             return Err(format!(
-                "--checkpoint-vram holds no checkpoint: one is {:.2} MiB",
+                "--cache-vram holds no checkpoint: one is {:.2} MiB",
                 each as f64 / (1024.0 * 1024.0)
             ));
         }
@@ -327,11 +327,11 @@ fn boundaries(side: &Side, context: u32) -> usize {
     slots as usize * (context / slots).div_ceil(interval) as usize
 }
 
-/// Checkpoints `--checkpoint-vram` buys on a card with `context` positions:
+/// Checkpoints `--cache-vram` buys on a card with `context` positions:
 /// no more than there are places to take one.
 fn vram_checkpoints(side: &Side, context: u32) -> usize {
     let each = snapshot_bytes_per_state(&side.served.model).max(1) as u64;
-    let bought = side.args.checkpoint_vram / each;
+    let bought = side.args.cache_vram / each;
     usize::try_from(bought)
         .unwrap_or(usize::MAX)
         .min(boundaries(side, context))
@@ -469,7 +469,7 @@ mod tests {
     fn checkpoints_on_the_card_count_in_its_budget() {
         let with = |budget| {
             let mut side = on_cards(&[48]);
-            side.args.checkpoint_vram = budget;
+            side.args.cache_vram = budget;
             side
         };
         let bytes = |side: &Side| {
@@ -498,7 +498,7 @@ mod tests {
         let kept = |vram, ram| {
             let mut side = on_cards(&[48]);
             side.served.features.reuse = PrefixReuse::Checkpoints;
-            side.args.checkpoint_vram = vram;
+            side.args.cache_vram = vram;
             side.args.cache_ram = ram;
             let (_, serving) = workers(&[side]).unwrap().serving.remove(0);
             assert_eq!(serving.snapshot_slots.intervals, 0);

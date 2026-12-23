@@ -40,7 +40,7 @@
 //! stream for the drafters' contexts, and a prompt's last window is tapped
 //! as it is prefilled.
 //!
-//! **Batched drafting** (`--spec-dflash-batched`): every decoding sequence
+//! **Batched drafting** (`--spec-draft-batched`): every decoding sequence
 //! drafts, the blocks in one drafter pass ([`MuseDflash2::draft_many`](super::dflash2::MuseDflash2::draft_many)),
 //! and the trunk checks every sequence's token and drafts in one pass on
 //! the integer tensor cores ([`MusePass::verify_many`](super::MusePass::verify_many)), up to

@@ -90,7 +90,7 @@ For example:
 
 ```sh
 cargo run -p llmcuda-server --release -- --model /absolute/path/model.gguf \
-  --total-context 8192 --slots-per-worker 1 --prefill-chunk 64 --cache-ram 0
+  --ctx-size 8192 --slots-per-worker 1 --prefill-chunk 64 --cache-ram 0
 ```
 
 Chat uses the file's IFM template and special tokens; `--no-jinja` is rejected
@@ -790,7 +790,7 @@ switch, and the arithmetic of each is below.
 llmcuda -m Inkling-2-Mini-LV-IQ2_S.gguf -s 1 -c 262144 \
   --cache-type-k q8_0 --cache-type-v q8_0 \
   --host-embeddings --prefill-chunk 256 \
-  --spec-type spec-dflash --spec-dflash dspark-Inkling-2-Mini-Q8_0.gguf \
+  --spec-type spec-dflash --spec-draft-model dspark-Inkling-2-Mini-Q8_0.gguf \
   --spec-draft-n-max 7 --ctx-size-draft 32768
 ```
 
@@ -927,7 +927,7 @@ what fits, not a default: it changes what the model computes.
 `dspark-Inkling-2-Mini-Q8_0.gguf` (the model repository's
 `Mainline_Support/`) is a trained drafter for this model:
 `general.architecture = dflash` with a Markov head. `--spec-type spec-dflash
---spec-dflash <file>` serves it; the Qwen DFlash drafter and this one are
+--spec-draft-model <file>` serves it; the Qwen DFlash drafter and this one are
 told apart by their files.
 
 | Property | Value |
@@ -1444,7 +1444,7 @@ The trained context, 1,048,576 positions, is one slot's:
 
 ```sh
 llmcuda -m Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf -c 1048576 -s 1 \
-  --spec-type spec-dflash --spec-dflash dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf --spec-draft-n-max 2
+  --spec-type spec-dflash --spec-draft-model dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf --spec-draft-n-max 2
 ```
 
 plans 32.25 GiB of the card's 47.27: 13 GiB of linear cache beside the
@@ -1477,7 +1477,7 @@ no off. The template writes the BOS itself.
 - **Serving**: `llmcuda_engine::models::muse_glimmer::serve`, the device thread's runtime
   for this architecture. Prefix reuse by `qwen4exp`'s route: an ended
   sequence stays resident, with checkpoints of its rings at the retention
-  boundaries it passed, in host memory and, with `--checkpoint-vram`
+  boundaries it passed, in host memory and, with `--cache-vram`
   ([CLI.md](CLI.md#checkpoints)), on the card.
 - **Drafting**: a DFlash2 drafter (below), `llmcuda_engine::models::muse_glimmer::cuda::dflash2`.
 - **Images and video** (on CUDA): the perception encoder of
@@ -1617,7 +1617,7 @@ each matrix one product over every run's rows). A context has no gap
 when its sequence comes to decode alone. Each sequence has its own
 context, made at admission.
 
-**Batched drafting** (`--spec-dflash-batched`) drafts for every decoding
+**Batched drafting** (`--spec-draft-batched`) drafts for every decoding
 sequence. `MuseDflash2::draft_many` runs up to three sequences' blocks as
 one drafter pass: a block's rows attend within it and to its own context
 only, its convolutions run over its own rows, and its candidates and

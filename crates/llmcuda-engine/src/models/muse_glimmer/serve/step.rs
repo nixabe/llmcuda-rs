@@ -257,7 +257,7 @@ impl MuseGlimmerRuntime {
         Self::checkpoint(&self.stream, &self.model, &mut self.residents, seq)
     }
 
-    /// One step of sequences that all draft (`--spec-dflash-batched`):
+    /// One step of sequences that all draft (`--spec-draft-batched`):
     /// their blocks in one drafter pass, then every sequence's token and
     /// drafts in one verify pass on the tensor cores, each sequence's rows
     /// kept for as long as each row's choice is the draft the next was fed.

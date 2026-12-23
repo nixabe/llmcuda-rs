@@ -224,7 +224,7 @@ fn general_settings_sit_with_the_model_and_tuning_is_advanced() {
     assert!(get("spec_ngram_min").section.advanced());
     assert!(!get("spec_dflash").section.advanced());
     assert_eq!(get("total_context").label, "Context size");
-    assert_eq!(get("spec_ngram_min").label, "Ngram min");
+    assert_eq!(get("spec_ngram_min").label, "Ngram size min");
     // The model section opens with the model, in the listed order.
     let model: Vec<&str> = fields
         .iter()

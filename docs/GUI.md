@@ -140,7 +140,7 @@ the SDK for.
 - **Models** — scans a folder (four levels deep) for `.gguf` files and says
   what each one is from its own `general.architecture`: a model the engine
   serves, an unsupported model, a vision projector (`clip`) for `--mmproj`, or
-  a DFlash/DSpark drafter for `--spec-dflash`. "Use" puts the path in the
+  a DFlash/DSpark drafter for `--spec-draft-model`. "Use" puts the path in the
   right field, and for a drafter also selects `--spec-type spec-dflash`.
 - **Console** — the server's output, colour-coded by level, with the GUI's
   own lines (the command, the exit status) in blue. Keeps the last 100,000

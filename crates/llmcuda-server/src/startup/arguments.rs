@@ -7,12 +7,44 @@ use llmcuda_engine::Speculation;
 use llmcuda_server::cli::{Args, SpecType};
 use tracing::warn;
 
-/// Parse the command line, reading an empty `LLMCUDA_*` variable as unset.
+/// Variables that had another name, `(now, earlier)`.
+const EARLIER_ENV: [(&str, &str); 3] = [
+    ("LLMCUDA_SPEC_DRAFT_MODEL", "LLMCUDA_DFLASH"),
+    ("LLMCUDA_SPEC_DRAFT_BATCHED", "LLMCUDA_DFLASH_BATCHED"),
+    ("LLMCUDA_TEMPERATURE", "LLMCUDA_TEMP"),
+];
+
+/// Parse the command line, reading an empty `LLMCUDA_*` variable as unset and
+/// one by its earlier name as the one it is now.
 pub(crate) fn parse_args(argv: Vec<String>) -> Args {
-    let command = unset_empty_env(Args::command(), |name| std::env::var_os(name));
+    let var = |name: &OsStr| std::env::var_os(name);
+    let command = unset_empty_env(read_earlier_env(Args::command(), var), var);
     let mut matches = command.get_matches_from(argv);
     Args::from_arg_matches_mut(&mut matches)
         .unwrap_or_else(|e| e.format(&mut Args::command()).exit())
+}
+
+/// Attach a flag to its variable's earlier name where only that one is set.
+pub(super) fn read_earlier_env(
+    command: clap::Command,
+    var: impl Fn(&OsStr) -> Option<OsString>,
+) -> clap::Command {
+    let set = |name: &str| var(OsStr::new(name)).is_some_and(|value| !value.is_empty());
+    command.mut_args(|arg| {
+        let earlier = EARLIER_ENV
+            .iter()
+            .find(|(now, earlier)| {
+                arg.get_env() == Some(OsStr::new(now)) && !set(now) && set(earlier)
+            })
+            .map(|&(now, earlier)| {
+                warn!("{earlier} is now {now}; the earlier name still works");
+                earlier
+            });
+        match earlier {
+            Some(earlier) => arg.env(earlier),
+            None => arg,
+        }
+    })
 }
 
 /// Detach every flag whose variable is set but empty from that variable, so
@@ -110,13 +142,13 @@ pub(crate) fn resolve_speculation(args: &Args) -> Result<(u32, Speculation), Str
         SpecType::Ngram => {
             if args.spec_ngram_min == 0 || args.spec_ngram_min > args.spec_ngram_max {
                 return Err(format!(
-                    "--spec-ngram-min {} and --spec-ngram-max {} must satisfy 0 < min <= max",
+                    "--spec-ngram-size-min {} and --spec-ngram-size-max {} must satisfy 0 < min <= max",
                     args.spec_ngram_min, args.spec_ngram_max
                 ));
             }
             if args.spec_ngram_max >= args.total_context as usize {
                 return Err(format!(
-                    "--spec-ngram-max {} must be shorter than the {} token context it \
+                    "--spec-ngram-size-max {} must be shorter than the {} token context it \
                      matches within",
                     args.spec_ngram_max, args.total_context
                 ));
@@ -222,13 +254,16 @@ pub(crate) fn resolve_speculation(args: &Args) -> Result<(u32, Speculation), Str
             }
             let Some(path) = &args.spec_dflash else {
                 return Err(
-                    "--spec-type spec-dflash needs --spec-dflash <drafter.gguf> \
+                    "--spec-type spec-dflash needs --spec-draft-model <drafter.gguf> \
                      (the trained DFlash checkpoint)"
                         .to_owned(),
                 );
             };
             if !path.is_file() {
-                return Err(format!("--spec-dflash {} is not a file", path.display()));
+                return Err(format!(
+                    "--spec-draft-model {} is not a file",
+                    path.display()
+                ));
             }
             Ok((args.spec_draft_n_max, Speculation::DFlash))
         }

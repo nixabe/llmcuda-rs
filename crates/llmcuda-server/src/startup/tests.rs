@@ -5,7 +5,7 @@ use llmcuda_engine::{DEFAULT_SNAPSHOT_SLOTS_PER_WORKER, SnapshotArenaSize, Specu
 use llmcuda_server::cli::{Args, SpecType};
 use llmcuda_server::size;
 
-use super::arguments::{gate_mtp, resolve_speculation, unset_empty_env};
+use super::arguments::{gate_mtp, read_earlier_env, resolve_speculation, unset_empty_env};
 use super::memory::{checkpoints_for, default_arena, host_available_bytes};
 
 const MIB: usize = 1024 * 1024;
@@ -85,7 +85,7 @@ fn args(spec: SpecType) -> Args {
 #[test]
 fn an_empty_variable_reads_as_unset_except_the_api_key() {
     let blank = |name: &OsStr| {
-        ["LLMCUDA_MMPROJ", "LLMCUDA_TEMP", "LLMCUDA_API_KEY"]
+        ["LLMCUDA_MMPROJ", "LLMCUDA_TEMPERATURE", "LLMCUDA_API_KEY"]
             .iter()
             .any(|blanked| name == *blanked)
             .then(OsString::new)
@@ -101,7 +101,90 @@ fn an_empty_variable_reads_as_unset_except_the_api_key() {
     assert_eq!(env("mmproj"), None);
     assert_eq!(env("temperature"), None);
     assert_eq!(env("api_key"), Some("LLMCUDA_API_KEY".into()));
-    assert_eq!(env("spec_dflash"), Some("LLMCUDA_DFLASH".into()));
+    assert_eq!(env("spec_dflash"), Some("LLMCUDA_SPEC_DRAFT_MODEL".into()));
+}
+
+#[test]
+fn every_flag_has_the_variable_of_its_name() {
+    for arg in Args::command().get_arguments() {
+        let long = arg.get_long().expect("every option has a long flag");
+        if ["help", "version"].contains(&long) {
+            continue;
+        }
+        let expected = match long {
+            "alias" => "LLMCUDA_SERVED_MODEL_NAME".to_owned(),
+            _ => format!("LLMCUDA_{}", long.replace('-', "_").to_uppercase()),
+        };
+        let env = arg.get_env().and_then(|name| name.to_str());
+        assert_eq!(env, Some(expected.as_str()), "--{long}");
+    }
+}
+
+#[test]
+fn a_flag_without_a_value_is_switched_by_its_variable() {
+    // clap's own reading of the variables needs the process's, so the
+    // parsers are asked directly.
+    for arg in Args::command().get_arguments() {
+        if !matches!(arg.get_action(), clap::ArgAction::SetTrue) {
+            continue;
+        }
+        let read = |value: &str| {
+            let parser = arg.get_value_parser().clone();
+            let command = clap::Command::new("x").arg(
+                clap::Arg::new("v")
+                    .long("v")
+                    .action(clap::ArgAction::Set)
+                    .value_parser(parser),
+            );
+            let matches = command.try_get_matches_from(["x", "--v", value]).ok()?;
+            matches.get_one::<bool>("v").copied()
+        };
+        for (value, on) in [
+            ("1", true),
+            ("true", true),
+            ("yes", true),
+            ("0", false),
+            ("off", false),
+        ] {
+            assert_eq!(read(value), Some(on), "{}={value}", arg.get_id());
+        }
+    }
+}
+
+#[test]
+fn earlier_names_still_work() {
+    let args = Args::parse_from([
+        "--total-context",
+        "8192",
+        "--spec-dflash",
+        "d.gguf",
+        "--spec-dflash-batched",
+        "--spec-ngram-min",
+        "3",
+        "--spec-ngram-max",
+        "5",
+        "--served-model-name",
+        "m",
+    ]);
+    assert_eq!(args.total_context, 8192);
+    assert_eq!(args.spec_dflash, Some("d.gguf".into()));
+    assert!(args.spec_dflash_batched);
+    assert_eq!((args.spec_ngram_min, args.spec_ngram_max), (3, 5));
+    assert_eq!(args.alias.as_deref(), Some("m"));
+
+    let reads = |set: &'static [&str]| {
+        let var = |name: &OsStr| set.iter().any(|s| name == *s).then(|| OsString::from("x"));
+        let command = read_earlier_env(Args::command(), var);
+        let arg = command
+            .get_arguments()
+            .find(|a| a.get_id() == "spec_dflash");
+        arg.and_then(|a| a.get_env()).unwrap().to_owned()
+    };
+    assert_eq!(reads(&["LLMCUDA_DFLASH"]), "LLMCUDA_DFLASH");
+    assert_eq!(reads(&[]), "LLMCUDA_SPEC_DRAFT_MODEL");
+    // The name it has now wins.
+    let both = &["LLMCUDA_DFLASH", "LLMCUDA_SPEC_DRAFT_MODEL"];
+    assert_eq!(reads(both), "LLMCUDA_SPEC_DRAFT_MODEL");
 }
 
 #[test]

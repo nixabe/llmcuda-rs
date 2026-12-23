@@ -269,7 +269,7 @@ A request that resumes such a snapshot on the card that still has a sequence
 of the same tokens takes that sequence over and reads the fixed half alone:
 the caches are there. On any other card both halves are copied. So one store
 in host memory serves both, and there are no checkpoints beside it unless
-`--checkpoint-vram` gives them a part of the card's memory. The HIP
+`--cache-vram` gives them a part of the card's memory. The HIP
 build has the checkpoints and not the snapshots until the latter have been
 checked on that card.
 

@@ -26,7 +26,7 @@ services:
     # binary's own defaults — the rest are spelled out so the shape being
     # served is visible in `docker compose config` rather than implied.
     #
-    # -c is the one that repays reading. --total-context and
+    # -c is the one that repays reading. --ctx-size and
     # --slots-per-worker are *per worker*, and a worker divides its context
     # across slots as prompt **plus** output. 405504 / 3 = 135168 per slot: a
     # full 128K prompt (131072) with 4096 of output room. At the 393216
@@ -89,7 +89,7 @@ services:
       # undersized arena is worse than a small one, so read the coverage line
       # preflight prints rather than guessing. See docs/CLI.md#--cache-ram.
       LLMCUDA_CACHE_RAM: ${LLMCUDA_CACHE_RAM:-full}
-      LLMCUDA_CHECKPOINT_VRAM: ${LLMCUDA_CHECKPOINT_VRAM:-0}
+      LLMCUDA_CACHE_VRAM: ${LLMCUDA_CACHE_VRAM:-0}
       LLMCUDA_MAX_STEP_MS: ${LLMCUDA_MAX_STEP_MS:-300}
       RUST_BACKTRACE: "1"
 
@@ -99,7 +99,8 @@ services:
     # present an empty one.
     #
     #   LLMCUDA_API_KEY   require Authorization: Bearer / x-api-key
-    #   LLMCUDA_DFLASH    path to a DFlash drafter GGUF (--spec-type spec-dflash)
+    #   LLMCUDA_SPEC_DRAFT_MODEL   path to a DFlash drafter GGUF
+    #                              (--spec-type spec-dflash)
     env_file:
       - path: .env
         required: false

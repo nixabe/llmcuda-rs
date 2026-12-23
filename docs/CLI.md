@@ -18,16 +18,36 @@ The container image takes the same arguments — its entrypoint *is* this
 binary, and `command:` in `docker-compose.yml` is the argument list. See
 [DOCKER.md](DOCKER.md) for the configuration it ships with.
 
+## Environment variables and earlier names
+
+Every option reads an environment variable too: `LLMCUDA_` and the long
+flag's name, `--ctx-size` being `LLMCUDA_CTX_SIZE`. One is named otherwise,
+`LLMCUDA_SERVED_MODEL_NAME` for `--alias` (also `--served-model-name`), and
+`--log-level` is the logger's, whose variable is `RUST_LOG`. A flag without a
+value is set by `1`, `true`, `yes` or `on`, and left off by `0`, `false`, `no`
+or `off`.
+
+These had other names, which still work; a variable by its earlier name is
+read where the new one is not set, and startup says so:
+
+| Now | Earlier |
+| --- | --- |
+| `--ctx-size` | `--total-context` |
+| `--spec-draft-model`, `LLMCUDA_SPEC_DRAFT_MODEL` | `--spec-dflash`, `LLMCUDA_DFLASH` |
+| `--spec-draft-batched`, `LLMCUDA_SPEC_DRAFT_BATCHED` | `--spec-dflash-batched`, `LLMCUDA_DFLASH_BATCHED` |
+| `--spec-ngram-size-min`, `--spec-ngram-size-max` | `--spec-ngram-min`, `--spec-ngram-max` |
+| `LLMCUDA_TEMPERATURE` | `LLMCUDA_TEMP` |
+
 ## Precedence
 
-For options that also read an environment variable, the order is:
+The order is:
 
 1. the flag on the command line,
 2. the environment variable,
 3. the built-in default.
 
 A variable that is set but empty counts as unset, so `LLMCUDA_MMPROJ=""`
-serves text only and `LLMCUDA_TEMP=""` takes the default.
+serves text only and `LLMCUDA_TEMPERATURE=""` takes the default.
 `LLMCUDA_API_KEY` is the exception: an empty key is still a key (see below).
 
 `LLMCUDA_MODEL` selects the model when `--model` is absent. The combined
@@ -51,13 +71,13 @@ does not quietly become "accept every caller".
 | `--backend <cuda\|hip>` | `LLMCUDA_BACKEND` | every card of the host that can run the model | Serve on the cards of one backend alone. One the build does not have is refused, with the ones it has. See [Which cards serve](#which-cards-serve). |
 | `--mmproj <PATH>` | `LLMCUDA_MMPROJ` | none | Multimodal projector GGUF (the `mmproj-*.gguf` shipped beside the model). Loads the vision tower on every worker and enables image input; without it the server is text-only and image parts get a 400. See [API.md](API.md#image-input). `muse-glimmer` takes one in the HIP build only. |
 | `--mmproj-on-demand` | `LLMCUDA_MMPROJ_ON_DEMAND` | off | `inkling2_loop` and `qwen4exp`: keep the vision tower's weights in host memory and put it on the device only while a request's images are encoded, giving it back after. For `qwen4exp` the projector file stays mapped and the tower is built for each request with images; the plan then leaves the tower out and says so, and its 0.84 GiB has to be free at that moment. The resident tower holds its weights and activations sized for `--image-max-tokens`: on a Radeon RX 9070 at the default 1,024, the server measured 0.84 GiB less loaded and idle on demand, and a request with a 512×512 image took 1.7 s either way. Rejected for other architectures. |
-| `--image-max-tokens <N>` | — | `1024` | Most prompt tokens one image may occupy; larger images are resized down to fit. Bounded by the model's own `[8, 4096]` budget. On `/v1/systemone` an image smaller than 64 tokens is grown to 64, as Clef's processor does, and the processor itself would keep up to 16,384. Note this is a *ceiling*; the llama.cpp baseline's `--image-min-tokens 1024` is a floor, so at defaults the two spend image tokens differently. |
+| `--image-max-tokens <N>` | `LLMCUDA_IMAGE_MAX_TOKENS` | `1024` | Most prompt tokens one image may occupy; larger images are resized down to fit. Bounded by the model's own `[8, 4096]` budget. On `/v1/systemone` an image smaller than 64 tokens is grown to 64, as Clef's processor does, and the processor itself would keep up to 16,384. Note this is a *ceiling*; the llama.cpp baseline's `--image-min-tokens 1024` is a floor, so at defaults the two spend image tokens differently. |
 | `--host <HOST>` | `LLMCUDA_HOST` | `127.0.0.1` | Host the HTTP server binds. |
 | `--port <PORT>` | `LLMCUDA_PORT` | `8000` | Port the HTTP server binds. |
-| `--jinja` / `--no-jinja` | `LLMCUDA_NO_JINJA` | `--jinja` | Render prompts with the model's own `tokenizer.chat_template`, as llama.cpp does by default. The alternative is the hand-written ChatML in `http::chat`, which is a *copy* of that template and can drift from it silently; a test renders both ways against the served model's own template and requires them byte-identical, but only for the models it is run against. `--no-jinja` (or `LLMCUDA_NO_JINJA=1`) picks the hand-written renderer. A model file with no usable template falls back to the hand-written renderer with a warning — unless `--jinja` was passed by name, which turns the same situation into a startup failure. The template evaluation costs about 35 µs a request against the hand-written renderer's 1 µs, both far under the tokenization that follows. |
+| `--jinja` / `--no-jinja` | `LLMCUDA_JINJA` / `LLMCUDA_NO_JINJA` | `--jinja` | Render prompts with the model's own `tokenizer.chat_template`, as llama.cpp does by default. The alternative is the hand-written ChatML in `http::chat`, which is a *copy* of that template and can drift from it silently; a test renders both ways against the served model's own template and requires them byte-identical, but only for the models it is run against. `--no-jinja` (or `LLMCUDA_NO_JINJA=1`) picks the hand-written renderer. A model file with no usable template falls back to the hand-written renderer with a warning — unless `--jinja` was passed by name, which turns the same situation into a startup failure. The template evaluation costs about 35 µs a request against the hand-written renderer's 1 µs, both far under the tokenization that follows. |
 | `--api-key <KEY>` | `LLMCUDA_API_KEY` | none | Key callers must present, in `Authorization: Bearer <key>` or `x-api-key: <key>`. With none set the server is open. See [API.md](API.md#authentication). |
 
-`--mcp-servers-config <PATH>` enables configured MCP sessions and tool execution.
+`--mcp-servers-config <PATH>` (`LLMCUDA_MCP_SERVERS_CONFIG`) enables configured MCP sessions and tool execution.
 It requires an API key; see [Server-side MCP](MCP.md) for the configuration and
 opt-in Responses loop.
 
@@ -65,46 +85,46 @@ opt-in Responses loop.
 
 | Flag | Env | Default | Meaning |
 | --- | --- | --- | --- |
-| `-tb, --token-budget <N>` | — | `4096`; a decision model: slots × prefill chunk | Per-step token budget for the scheduler. Must exceed `block_size + max_concurrent_decodes`; see below. A decision model serves no decodes, so its default holds every slot's whole prompt in one step. |
-| `-s, --slots-per-worker <N>` | — | `3` | Concurrent request slots per worker. The default matches the llama.cpp baseline's `-np 3` (see [DEVELOPMENT.md](DEVELOPMENT.md)). |
-| `-c, --total-context <N>` | — | `393216` | Total context tokens across all slots, used to size the KV pool and the VRAM budget. The default matches the baseline's `-c 393216`. |
+| `-tb, --token-budget <N>` | `LLMCUDA_TOKEN_BUDGET` | `4096`; a decision model: slots × prefill chunk | Per-step token budget for the scheduler. Must exceed `block_size + max_concurrent_decodes`; see below. A decision model serves no decodes, so its default holds every slot's whole prompt in one step. |
+| `-s, --slots-per-worker <N>` | `LLMCUDA_SLOTS_PER_WORKER` | `3` | Concurrent request slots per worker. The default matches the llama.cpp baseline's `-np 3` (see [DEVELOPMENT.md](DEVELOPMENT.md)). |
+| `-c, --ctx-size <N>` | `LLMCUDA_CTX_SIZE` | `393216` | Total context tokens across all slots, used to size the KV pool and the VRAM budget. The default matches the baseline's `-c 393216`. |
 | `-ctk, --cache-type-k <TYPE>` | `LLMCUDA_CACHE_TYPE_K` | `f16` | KV cache format for keys: `f16`, or `q8_0` — llama.cpp's `block_q8_0` arithmetic (32 int8 codes sharing one binary16 scale), 17/32 of `f16`'s bytes. `q8_0` is implemented for `k2-horizon`, for `inkling2_loop` (whose full-attention caches take it, both halves together), and in the HIP build for `qwen4exp` and `muse-glimmer` (whose full-attention layers' caches take it, both halves together; its sliding layers' rings stay `f16`), and refused at preflight for any other architecture. The VRAM budget, the attention page size and prefix-snapshot sizes all follow it; preflight prints the resulting bytes per token. What it costs in model output and speed is measured in [BENCHMARKS.md](BENCHMARKS.md#kv-cache-q8_0-is-capacity-not-a-default). |
 | `-ctv, --cache-type-v <TYPE>` | `LLMCUDA_CACHE_TYPE_V` | `f16` | The same for values, chosen independently of keys. |
 | `--cache-type-swa <TYPE>` | `LLMCUDA_CACHE_TYPE_SWA` | `f16` | `inkling2_loop` only: format of the sliding-window layers' ring caches, `f16` or `q8_0`, independent of `--cache-type-k`/`-v` (which set the full-attention caches). `q8_0` is 17/32 the bytes: 150 MiB less a sequence at prefill passes of up to 1,024 rows. On the IQ2_S file it adds about 0.002 to the mean KL divergence against binary16 caches and costs about 1% of prefill and decode speed ([MODEL.md](MODEL.md#fitting-256k-positions-in-16-gib)). Refused for other architectures. |
-| `-pc, --prefill-chunk <N>` | — | `4096` | Widest prefill pass, in tokens. A pass never straddles a snapshot retention boundary, so outside a decision model a value above the retention interval (2048) changes nothing and builds no wider pass; preflight says so. A decision model runs each prompt whole and uses the full width. |
+| `-pc, --prefill-chunk <N>` | `LLMCUDA_PREFILL_CHUNK` | `4096` | Widest prefill pass, in tokens. A pass never straddles a snapshot retention boundary, so outside a decision model a value above the retention interval (2048) changes nothing and builds no wider pass; preflight says so. A decision model runs each prompt whole and uses the full width. |
 | `--host-embeddings` | `LLMCUDA_HOST_EMBEDDINGS` | off | `inkling2_loop` only: keep the token embedding table in host memory instead of on the device (0.46 GiB for a Q8_0 table). A step reads one row a token, widened on the host to the same values. Refused for other architectures. |
 | `--engram <WHERE>` | `LLMCUDA_ENGRAM` | `host` | `qwen4exp` only: where the n-gram embedding table is held — `host` (a page-locked copy in RAM, rows dequantized there and uploaded a pass), `device` (VRAM, rows gathered by a kernel; on the HIP build, which has no room for it, as `host`) `mapped` (rows read through the file's mapping, from the page cache or the disk) or `mapped-preload` (`mapped`, with the whole table read into the page cache at startup rather than by the first requests; one copy shared by every worker and process mapping the same file, which the OS may drop again under memory pressure). The table is 10.7 GiB of a `UD-Q4_K_M` file and the VRAM budget follows the choice; `host` and `device` read nothing from the disk while serving and serve at the same speed on the CUDA build ([BENCHMARKS.md](BENCHMARKS.md#qwen4-35b-a3b-qwen4exp)). `device` and `mapped` are refused for other architectures. See [MODEL.md](MODEL.md#engram-where-the-table-lives). |
 | `--host-expert-layers <N>` | `LLMCUDA_HOST_EXPERT_LAYERS` | `0` | `qwen4exp` on the HIP build only: keep the routed experts of the first N layers in host memory (0.26 GiB a layer of a `UD-IQ2_S` file), where the device reads the experts a decode step selects across the bus and copies a layer's in for a wide pass — for a context whose cache does not fit beside every expert. llama.cpp's `--n-cpu-moe` keeps them off the card the same way, but runs them on the processor. Refused for other architectures and on the CUDA build. |
 | `--host-expert-cache <N>` | `LLMCUDA_HOST_EXPERT_CACHE` | `32` | With `--host-expert-layers`: how many of its 256 experts each of those layers also keeps on the device — the ones its decode steps selected last, which text selects again and again, so a step reads across the bus only what a layer has not used lately. A multiple of 32 up to 256, or `0` for none; 32 is an eighth of what the layer would take on the device, and the plan counts it. Nothing computed changes. Measured in [TOOLCHAIN.md](TOOLCHAIN.md#qwen4exp-on-this-card): at 200K, ten host layers 81–84 tokens/s without, 92–96 at 32, 97–102 at 64; every layer in host memory with 64 cached, 86–90 in 9.4 GiB. |
-| `--prefill-slice <N>` | — | the GDN retention interval (2048); a decision model: the prefill chunk | Most prefill tokens one session is granted per step, so several sessions share a step; `0` gives the whole step to one session. A decision model keeps no snapshots, so nothing stops its pass at the retention interval. |
-| `--checkpoint-vram <SIZE\|full>` | `LLMCUDA_CHECKPOINT_VRAM` | `0` (host memory) | Memory of each card for checkpoints of its sequences; `--cache-ram`, if given too, holds the rest. `muse-glimmer` and `qwen4exp` only. Counted in the VRAM budget. See [Checkpoints](#checkpoints). |
+| `--prefill-slice <N>` | `LLMCUDA_PREFILL_SLICE` | the GDN retention interval (2048); a decision model: the prefill chunk | Most prefill tokens one session is granted per step, so several sessions share a step; `0` gives the whole step to one session. A decision model keeps no snapshots, so nothing stops its pass at the retention interval. |
+| `--cache-vram <SIZE\|full>` | `LLMCUDA_CACHE_VRAM` | `0` (host memory) | Memory of each card for checkpoints of its sequences; `--cache-ram`, if given too, holds the rest. `muse-glimmer` and `qwen4exp` only. Counted in the VRAM budget. See [Checkpoints](#checkpoints). |
 | `--max-step-ms <N>` | `LLMCUDA_MAX_STEP_MS` | `300` | Longest a step may take that loads a prompt while another session on the card is generating: the pause between two of that session's tokens. How much prompt fits is measured from the steps themselves, so the same limit suits any model and card, and is never less than one cache block (256 tokens). Shorter is smoother and loads the prompt slower; a prompt that loads with nobody generating is not affected. `0` sets no limit. See [SCHEDULER.md](SCHEDULER.md#the-step-limit). |
-| `--decision-max-tokens <N>` | — | `16384` | Decision models only: the longest `/v1/systemone` prompt. A longer one is truncated to fit, as the model's reference encoder does; the decision head's workspace is sized for this many positions. |
+| `--decision-max-tokens <N>` | `LLMCUDA_DECISION_MAX_TOKENS` | `16384` | Decision models only: the longest `/v1/systemone` prompt. A longer one is truncated to fit, as the model's reference encoder does; the decision head's workspace is sized for this many positions. |
 | `--cache-ram <SIZE\|full>` | `LLMCUDA_CACHE_RAM` | full coverage, capped at a quarter of the host's available memory | Host RAM the prefix cache may pin for retained snapshots, across all workers. See below. |
-| `--spec-type <TYPE>` | — | `none` | Speculative decoder: `none`, `ngram`, `ngram-simple`, `ngram-mod`, `ngram-map-k`, `ngram-map-k4v`, `draft-mtp`, or `spec-dflash`. See below. |
-| `--spec-ngram-n-max <N>` | — | `3` | `ngram`: most tokens proposed from one suffix match. |
-| `--spec-ngram-min <N>` | — | `2` | `ngram`: shortest suffix worth matching on. |
-| `--spec-ngram-max <N>` | — | `4` | `ngram`: longest suffix matched before giving up. |
-| `--spec-ngram-simple-size-n <N>` | — | `12` | `ngram-simple`: length of the lookup n-gram. |
-| `--spec-ngram-simple-size-m <N>` | — | `48` | `ngram-simple`: length of the draft m-gram, and so the per-step draft budget. |
-| `--spec-ngram-simple-min-hits <N>` | — | `1` | Accepted for llama.cpp flag compatibility; `ngram-simple` keeps no hit statistics (llama.cpp's ignores it too). |
-| `--spec-ngram-mod-n-match <N>` | — | `24` | `ngram-mod`: lookup n-gram length. |
-| `--spec-ngram-mod-n-min <N>` | — | `48` | `ngram-mod`: drop a draft whose chain breaks before this many tokens. |
-| `--spec-ngram-mod-n-max <N>` | — | `64` | `ngram-mod`: longest chain drafted per step, and so the per-step draft budget. |
-| `--spec-ngram-map-k-size-n <N>` | — | `12` | `ngram-map-k`: key n-gram length. |
-| `--spec-ngram-map-k-size-m <N>` | — | `48` | `ngram-map-k`: draft m-gram length, and so the per-step draft budget. |
-| `--spec-ngram-map-k-min-hits <N>` | — | `1` | Kept for llama.cpp flag parity; the key-only draft path ignores it, as llama.cpp's does. |
-| `--spec-ngram-map-k4v-size-n <N>` | — | `12` | `ngram-map-k4v`: key n-gram length. |
-| `--spec-ngram-map-k4v-size-m <N>` | — | `48` | `ngram-map-k4v`: draft m-gram length, and so the per-step draft budget. |
-| `--spec-ngram-map-k4v-min-hits <N>` | — | `1` | `ngram-map-k4v`: key hits required before a draft is proposed. |
-| `--spec-draft-n-max <N>` | — | `3` | `draft-mtp`/`spec-dflash`: most tokens the drafter proposes per step. |
-| `--spec-draft-n-min <N>` | — | `0` | Drop any draft that comes out shorter than this; `0` keeps every draft. |
-| `--spec-draft-p-min <P>` | — | `0` | `draft-mtp`/`spec-dflash`: stop drafting at the first token whose probability under the drafter's own head falls below this; `0` disables the gate. |
-| `--spec-draft-p-split <P>` | — | `0.1` | Accepted for llama.cpp flag compatibility; no current speculative decoder uses a split probability (llama.cpp's ignore it too). |
-| `--spec-dflash <PATH>` | `LLMCUDA_DFLASH` | — | `spec-dflash`: the trained drafter GGUF. Required by that type. |
-| `--spec-dflash-batched` | `LLMCUDA_DFLASH_BATCHED` | off | `muse-glimmer` with `spec-dflash` only: every decoding sequence drafts, and all their drafts are checked in one pass on the integer tensor cores. A request's tokens are that product's: the same at any concurrency, not guaranteed to be plain decoding's. See [below](#spec-dflash). |
+| `--spec-type <TYPE>` | `LLMCUDA_SPEC_TYPE` | `none` | Speculative decoder: `none`, `ngram`, `ngram-simple`, `ngram-mod`, `ngram-map-k`, `ngram-map-k4v`, `draft-mtp`, or `spec-dflash`. See below. |
+| `--spec-ngram-n-max <N>` | `LLMCUDA_SPEC_NGRAM_N_MAX` | `3` | `ngram`: most tokens proposed from one suffix match. |
+| `--spec-ngram-size-min <N>` | `LLMCUDA_SPEC_NGRAM_SIZE_MIN` | `2` | `ngram`: shortest suffix worth matching on. |
+| `--spec-ngram-size-max <N>` | `LLMCUDA_SPEC_NGRAM_SIZE_MAX` | `4` | `ngram`: longest suffix matched before giving up. |
+| `--spec-ngram-simple-size-n <N>` | `LLMCUDA_SPEC_NGRAM_SIMPLE_SIZE_N` | `12` | `ngram-simple`: length of the lookup n-gram. |
+| `--spec-ngram-simple-size-m <N>` | `LLMCUDA_SPEC_NGRAM_SIMPLE_SIZE_M` | `48` | `ngram-simple`: length of the draft m-gram, and so the per-step draft budget. |
+| `--spec-ngram-simple-min-hits <N>` | `LLMCUDA_SPEC_NGRAM_SIMPLE_MIN_HITS` | `1` | Accepted for llama.cpp flag compatibility; `ngram-simple` keeps no hit statistics (llama.cpp's ignores it too). |
+| `--spec-ngram-mod-n-match <N>` | `LLMCUDA_SPEC_NGRAM_MOD_N_MATCH` | `24` | `ngram-mod`: lookup n-gram length. |
+| `--spec-ngram-mod-n-min <N>` | `LLMCUDA_SPEC_NGRAM_MOD_N_MIN` | `48` | `ngram-mod`: drop a draft whose chain breaks before this many tokens. |
+| `--spec-ngram-mod-n-max <N>` | `LLMCUDA_SPEC_NGRAM_MOD_N_MAX` | `64` | `ngram-mod`: longest chain drafted per step, and so the per-step draft budget. |
+| `--spec-ngram-map-k-size-n <N>` | `LLMCUDA_SPEC_NGRAM_MAP_K_SIZE_N` | `12` | `ngram-map-k`: key n-gram length. |
+| `--spec-ngram-map-k-size-m <N>` | `LLMCUDA_SPEC_NGRAM_MAP_K_SIZE_M` | `48` | `ngram-map-k`: draft m-gram length, and so the per-step draft budget. |
+| `--spec-ngram-map-k-min-hits <N>` | `LLMCUDA_SPEC_NGRAM_MAP_K_MIN_HITS` | `1` | Kept for llama.cpp flag parity; the key-only draft path ignores it, as llama.cpp's does. |
+| `--spec-ngram-map-k4v-size-n <N>` | `LLMCUDA_SPEC_NGRAM_MAP_K4V_SIZE_N` | `12` | `ngram-map-k4v`: key n-gram length. |
+| `--spec-ngram-map-k4v-size-m <N>` | `LLMCUDA_SPEC_NGRAM_MAP_K4V_SIZE_M` | `48` | `ngram-map-k4v`: draft m-gram length, and so the per-step draft budget. |
+| `--spec-ngram-map-k4v-min-hits <N>` | `LLMCUDA_SPEC_NGRAM_MAP_K4V_MIN_HITS` | `1` | `ngram-map-k4v`: key hits required before a draft is proposed. |
+| `--spec-draft-n-max <N>` | `LLMCUDA_SPEC_DRAFT_N_MAX` | `3` | `draft-mtp`/`spec-dflash`: most tokens the drafter proposes per step. |
+| `--spec-draft-n-min <N>` | `LLMCUDA_SPEC_DRAFT_N_MIN` | `0` | Drop any draft that comes out shorter than this; `0` keeps every draft. |
+| `--spec-draft-p-min <P>` | `LLMCUDA_SPEC_DRAFT_P_MIN` | `0` | `draft-mtp`/`spec-dflash`: stop drafting at the first token whose probability under the drafter's own head falls below this; `0` disables the gate. |
+| `--spec-draft-p-split <P>` | `LLMCUDA_SPEC_DRAFT_P_SPLIT` | `0.1` | Accepted for llama.cpp flag compatibility; no current speculative decoder uses a split probability (llama.cpp's ignore it too). |
+| `--spec-draft-model <PATH>` | `LLMCUDA_SPEC_DRAFT_MODEL` | — | `spec-dflash`: the trained drafter GGUF. Required by that type. |
+| `--spec-draft-batched` | `LLMCUDA_SPEC_DRAFT_BATCHED` | off | `muse-glimmer` with `spec-dflash` only: every decoding sequence drafts, and all their drafts are checked in one pass on the integer tensor cores. A request's tokens are that product's: the same at any concurrency, not guaranteed to be plain decoding's. See [below](#spec-dflash). |
 | `-cd, --ctx-size-draft <N>` | `LLMCUDA_CTX_SIZE_DRAFT` | `0` | `inkling2_loop` with `spec-dflash` only: positions of context the DSpark drafter's full-attention layer keeps for a sequence; `0` keeps every position (4 KiB each, 1 GiB at 262,144). Fewer truncates what that one drafter layer sees, which changes how many drafts are accepted and never what is generated. Fewer is also less to read every step: at 188,518 tokens on a 16 GiB Radeon RX 9070, 8,192 decoded at 56.1 tok/s and 32,768 at 30.5 ([TOOLCHAIN.md](TOOLCHAIN.md#200k-context-with-the-drafter-and-the-vision-tower)). |
-| `--watermark <F>` | — | `0.01` | Fraction of the KV pool held back as admission headroom, in `[0, 1)`. Raise it if admission thrashes under load. |
+| `--watermark <F>` | `LLMCUDA_WATERMARK` | `0.01` | Fraction of the KV pool held back as admission headroom, in `[0, 1)`. Raise it if admission thrashes under load. |
 
 ### Serving defaults
 
@@ -114,9 +134,9 @@ can set its own without every client having to.
 | Flag | Env | Default | Meaning |
 | --- | --- | --- | --- |
 | `-a, --alias <NAME>` | `LLMCUDA_SERVED_MODEL_NAME` | the file's `general.name` | The name `/v1/models` reports and responses echo. The engine serves one model per process; this is a label, not a selector. Unset, it is what the GGUF calls itself — *not* the architecture's configuration name, which would advertise a second `qwen35moe` checkpoint as Qwen3.6-35B-A3B. Falls back to the configuration name only if the file has no `general.name`. |
-| `--max-tokens <N>` | — | `16` | Output limit for a request that sets none. OpenAI's historical 16 truncates most chat replies, so raise it if your clients rely on the default. Raise it with the *reservation* in mind: a request holds `prompt + max output` of KV for its whole life, so a large ceiling here — or from a client that sends one — is taken out of the other slots whether or not it is reached. Anything above one slot's share of the pool is capped to it, and a sequence that reaches the cap stops with `length`. |
-| `--no-reasoning` | — | off | Answer without extended thinking unless a request asks for it. A request that names a mode still wins, either way. See [API.md](API.md#reasoning). |
-| `--temperature <T>` (alias `--temp`) | `LLMCUDA_TEMP` | `1.0` | Sampling temperature for a request that sets none; `0` makes silent requests greedy, which is what this server always did before it had a sampler. See [API.md](API.md#sampling). |
+| `--max-tokens <N>` | `LLMCUDA_MAX_TOKENS` | `16` | Output limit for a request that sets none. OpenAI's historical 16 truncates most chat replies, so raise it if your clients rely on the default. Raise it with the *reservation* in mind: a request holds `prompt + max output` of KV for its whole life, so a large ceiling here — or from a client that sends one — is taken out of the other slots whether or not it is reached. Anything above one slot's share of the pool is capped to it, and a sequence that reaches the cap stops with `length`. |
+| `--no-reasoning` | `LLMCUDA_NO_REASONING` | off | Answer without extended thinking unless a request asks for it. A request that names a mode still wins, either way. See [API.md](API.md#reasoning). |
+| `--temperature <T>` (alias `--temp`) | `LLMCUDA_TEMPERATURE` | `1.0` | Sampling temperature for a request that sets none; `0` makes silent requests greedy, which is what this server always did before it had a sampler. See [API.md](API.md#sampling). |
 | `--top-p <P>` (alias `--top_p`) | `LLMCUDA_TOP_P` | `1.0` | Nucleus cutoff for a request that sets none; `1` disables the filter. |
 | `--min-p <P>` (alias `--min_p`) | `LLMCUDA_MIN_P` | `0` | Keep only tokens at least this likely relative to the most likely token, for a request that sets none; `0` disables the filter. |
 | `--top-k <N>` (alias `--top_k`) | `LLMCUDA_TOP_K` | `0` | Keep only this many top candidate tokens for a request that sets none; `0` disables the filter. |
@@ -142,7 +162,7 @@ llmcuda --cache-ram 0         # retain nothing; no prefix sharing
 `full` (spelled `max` or `-1` too, the last because llama.cpp's `-cram -1`
 means the same thing) sizes the arena from the serving configuration instead
 of a byte budget: `--slots-per-worker` slots, each needing one attention
-interval per retention interval of its share of `--total-context`, plus eight
+interval per retention interval of its share of `--ctx-size`, plus eight
 recurrent states per slot. That is what the
 default computes as well, capped at a quarter of the host's available
 memory (`MemAvailable` on Linux, available physical memory on Windows) so
@@ -246,11 +266,11 @@ Without `--cache-ram` it is a quarter of the host's available memory at
 most, and none when that cannot be read; `0` keeps nothing, and every
 request prefills its whole prompt.
 
-`--checkpoint-vram` keeps them in each card's own memory, for a host with
+`--cache-vram` keeps them in each card's own memory, for a host with
 less RAM to spare than its cards:
 
 ```
-llmcuda -m Muse-Glimmer-1.5-30B-IQ4_XS.gguf -c 1048576 -s 1 --checkpoint-vram 12GiB
+llmcuda -m Muse-Glimmer-1.5-30B-IQ4_XS.gguf -c 1048576 -s 1 --cache-vram 12GiB
 ```
 
 The budget is per card, holds as many checkpoints as fit in it and no more
@@ -260,7 +280,7 @@ A budget smaller than one checkpoint is refused as well. Alone, it is all
 there is: nothing is kept in host memory, and when it runs out the newest is
 kept and the earlier ones are thinned, as above. With `--cache-ram` as well,
 the card's are used first and host memory holds as many of the rest as its
-budget buys, so `--checkpoint-vram 8GiB --cache-ram full` covers every
+budget buys, so `--cache-vram 8GiB --cache-ram full` covers every
 boundary for 8 GiB less RAM a card. A sequence resumes from either alike.
 `qwen4exp` on CUDA has no checkpoints in host memory: `--cache-ram` is for its
 snapshots there, which are what another card resumes from.
@@ -285,7 +305,7 @@ weight-read pass. It ships as `none`.
 | `ngram-map-k` | llama.cpp's key-n-gram map, drafting from the newest key match | works; see below |
 | `ngram-map-k4v` | as `ngram-map-k`, but tracking four continuations per key and drafting only a dominant one | works; see below |
 | `draft-mtp` | the model's own multi-token-prediction head | works; see below |
-| `spec-dflash` | a trained block drafter in a separate GGUF (`--spec-dflash`): DFlash for `qwen35moe`, DSpark for `inkling2_loop`, DFlash2 for `qwen4exp` (HIP build) and `muse-glimmer` | works; see below |
+| `spec-dflash` | a trained block drafter in a separate GGUF (`--spec-draft-model`): DFlash for `qwen35moe`, DSpark for `inkling2_loop`, DFlash2 for `qwen4exp` (HIP build) and `muse-glimmer` | works; see below |
 
 Whatever the type, **the output is the same**. A drafted token is accepted
 only if it equals the token the target model itself chose there — its argmax
@@ -311,10 +331,10 @@ last time is proposed. It costs almost nothing to run and pays off on
 repetitive output — code, tables, quoted text — and very little on prose.
 
 ```sh
-llmcuda --spec-type ngram --spec-ngram-n-max 4 --spec-ngram-min 2 --spec-ngram-max 6
+llmcuda --spec-type ngram --spec-ngram-n-max 4 --spec-ngram-size-min 2 --spec-ngram-size-max 6
 ```
 
-`--spec-ngram-min` and `--spec-ngram-max` bound the suffix length tried;
+`--spec-ngram-size-min` and `--spec-ngram-size-max` bound the suffix length tried;
 `--spec-ngram-n-max` bounds how many tokens one match may propose.
 
 Drafted tokens are fed through one **batched verify pass**: every scheduled
@@ -414,7 +434,7 @@ and they differ in four ways that matter:
 
 | | `ngram` | `ngram-simple` |
 | --- | --- | --- |
-| Tail length | variable: tries `--spec-ngram-max` down to `--spec-ngram-min` (default 4 → 2), longest match wins | fixed at `--spec-ngram-simple-size-n` (default 12) |
+| Tail length | variable: tries `--spec-ngram-size-max` down to `--spec-ngram-size-min` (default 4 → 2), longest match wins | fixed at `--spec-ngram-simple-size-n` (default 12) |
 | Lookup | hash index per length, one probe, collision-verified against the history before drafting | backward linear scan of the whole history, newest match wins |
 | History | fixed-capacity ring; the oldest tokens are evicted | append-only, the whole context |
 | Short drafts | proposed — any length from 1 up to the cap | dropped entirely below `size-n` tokens |
@@ -544,10 +564,10 @@ directly into the drafter's KV caches. The query is
 the other types accepts.
 
 ```sh
-llmcuda --spec-type spec-dflash --spec-dflash qwen36-35b-a3b-dflash-Q8_0.gguf --spec-draft-n-max 3
+llmcuda --spec-type spec-dflash --spec-draft-model qwen36-35b-a3b-dflash-Q8_0.gguf --spec-draft-n-max 3
 ```
 
-- `--spec-dflash` names the drafter checkpoint and is required. The
+- `--spec-draft-model` names the drafter checkpoint and is required. The
   drafter's trained block bounds `--spec-draft-n-max` (15 for the shipped
   checkpoint); a larger ask is refused at startup.
 - Costs: the drafter's weights resident (~420 MB at Q8_0), six small KV
@@ -585,7 +605,7 @@ learned mask rows, and a recurrent Markov head over the drafted tokens.
 
 ```sh
 llmcuda -m Inkling-2-Mini-UD-Q4_K_XL.gguf --spec-type spec-dflash \
-  --spec-dflash dspark-Inkling-2-Mini-Q8_0.gguf --spec-draft-n-max 7
+  --spec-draft-model dspark-Inkling-2-Mini-Q8_0.gguf --spec-draft-n-max 7
 ```
 
 - `--spec-draft-n-max` is the most it drafts a step (7 for the shipped
@@ -611,7 +631,7 @@ each position's sixteen largest candidates given the token before.
 
 ```sh
 llmcuda --backend hip -m Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf --spec-type spec-dflash \
-  --spec-dflash dflash-Qwen4-35B-A3B-Q8_0.gguf --spec-draft-n-max 7 --spec-draft-p-min 0.7
+  --spec-draft-model dflash-Qwen4-35B-A3B-Q8_0.gguf --spec-draft-n-max 7 --spec-draft-p-min 0.7
 ```
 
 - `--spec-draft-n-max 7` is its trained block of 8, the last token and
@@ -638,7 +658,7 @@ rather than causally. It is the only decoder this model takes.
 
 ```sh
 llmcuda -m Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf --spec-type spec-dflash \
-  --spec-dflash dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf --spec-draft-n-max 2
+  --spec-draft-model dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf --spec-draft-n-max 2
 ```
 
 - **Two drafts a step is the setting**, unbatched. The trunk checks a
@@ -660,7 +680,7 @@ llmcuda -m Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf --spec-type spec-dflash \
   one's drafter context going; the last one left drafts. Three requests
   decode at 0.96–0.99 of plain decoding's aggregate, in the same tokens
   ([BENCHMARKS.md](BENCHMARKS.md#dflash2-at-three-sequences)).
-- **`--spec-dflash-batched` drafts every sequence at once**: one drafter
+- **`--spec-draft-batched` drafts every sequence at once**: one drafter
   pass for all their blocks, and one verify pass for all their rows on
   the integer tensor cores — at most sixteen, so three sequences take up
   to four drafts each under `--spec-draft-n-max`. At
@@ -701,7 +721,7 @@ router, without either going first. Left out, each with a line that says why:
 If none is left, startup fails with every reason. `CUDA_VISIBLE_DEVICES` and
 `HIP_VISIBLE_DEVICES` hide cards from the server as from any other program.
 
-`--total-context` is what each card is asked to hold. A card with less memory
+`--ctx-size` is what each card is asked to hold. A card with less memory
 beside one that holds it all takes as much of it as fits, and requests too
 long for it go to the others. Where no card holds it, startup fails, on one
 card as on several.
@@ -718,7 +738,7 @@ server never comes up. In particular:
   rejected by `SchedulerConfig` — at budget == block size a single decoding
   request starves prefill admission and execution serializes to batch 1. This
   is design rule 3 in [AGENTS.md](../AGENTS.md).
-- A configuration whose VRAM budget (weights + KV for `--total-context` +
+- A configuration whose VRAM budget (weights + KV for `--ctx-size` +
   activations) exceeds every card's measured memory fails preflight with the
   computed shortfall.
 - `--watermark` outside `[0, 1)` is rejected by `SchedulerConfig`.
@@ -732,8 +752,8 @@ server never comes up. In particular:
                    of a 4096 token budget, leaving less than one 256-token
                    block for prefill
   ```
-- `--spec-ngram-min`/`--spec-ngram-max` that do not satisfy `0 < min <= max`,
-  or a `max` at least as long as `--total-context`, are rejected by name.
+- `--spec-ngram-size-min`/`--spec-ngram-size-max` that do not satisfy `0 < min <= max`,
+  or a `max` at least as long as `--ctx-size`, are rejected by name.
 - `--spec-type draft-mtp` with `--spec-draft-n-max 0` is rejected by name
   (drafting nothing is `--spec-type none`).
 - `--cache-ram` with an unrecognised unit is rejected by clap, before

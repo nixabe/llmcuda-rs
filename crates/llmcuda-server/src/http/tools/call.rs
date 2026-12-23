@@ -1,0 +1,184 @@
+//! One call's body, in each model's spelling.
+
+use std::collections::HashMap;
+
+use llmcuda_server::sandbox::ToolCall as ParsedToolCall;
+use serde_json::{Map, Value};
+
+/// The text of an attribute the Muse template escaped (`esc_attr`).
+fn unescape_attr(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
+}
+
+/// One `muse-glimmer` tool call message's body:
+///
+/// ```text
+/// <atem:function_calls>
+/// <atem:invoke name="NAME">
+/// <atem:parameter name="KEY">VALUE</atem:parameter>
+/// </atem:invoke>
+/// </atem:function_calls>
+/// ```
+///
+/// Values are typed as llama.cpp's parser types them
+/// (`common/parsers/muse-glimmer.cpp`): verbatim where the tool's schema
+/// says string, JSON otherwise, the raw text kept when it does not parse.
+/// `None` means the body does not follow the format, or names a tool that
+/// was not offered, and should be shown as text.
+pub(crate) fn parse_atem_call(
+    raw: &str,
+    schemas: &HashMap<String, HashMap<String, bool>>,
+) -> Option<ParsedToolCall> {
+    let mut rest = raw
+        .trim()
+        .strip_prefix("<atem:function_calls>")?
+        .trim_start();
+    rest = rest.strip_prefix("<atem:invoke name=\"")?;
+    let name_end = rest.find("\">")?;
+    let name = unescape_attr(&rest[..name_end]);
+    rest = &rest[name_end + 2..];
+    let string_params = schemas.get(&name)?;
+    let mut arguments = Map::new();
+    loop {
+        rest = rest.trim_start();
+        if let Some(after) = rest.strip_prefix("</atem:invoke>") {
+            let after = after.trim_start().strip_prefix("</atem:function_calls>")?;
+            if !after.trim().is_empty() {
+                return None;
+            }
+            return Some(ParsedToolCall { name, arguments });
+        }
+        rest = rest.strip_prefix("<atem:parameter name=\"")?;
+        let key_end = rest.find("\">")?;
+        let key = unescape_attr(&rest[..key_end]);
+        rest = &rest[key_end + 2..];
+        let value_end = rest.find("</atem:parameter>")?;
+        let value = &rest[..value_end];
+        rest = &rest[value_end + "</atem:parameter>".len()..];
+        let is_string = string_params.get(&key).copied().unwrap_or(false);
+        let parsed = if is_string {
+            Value::String(value.to_owned())
+        } else {
+            serde_json::from_str(value.trim()).unwrap_or_else(|_| Value::String(value.to_owned()))
+        };
+        if arguments.insert(key, parsed).is_some() {
+            return None;
+        }
+    }
+}
+
+/// Parse the inside of one `<tool_call>` block, `<function=...>` included.
+///
+/// `None` means the block does not follow the format and should be shown to
+/// the caller as text.
+pub(super) fn parse_call(
+    raw: &str,
+    schemas: &HashMap<String, HashMap<String, bool>>,
+) -> Option<ParsedToolCall> {
+    let mut rest = raw.trim();
+    rest = rest.strip_prefix("<function=")?;
+    let name_end = rest.find('>')?;
+    let name = &rest[..name_end];
+    if name.is_empty() || name.contains(['<', '\n']) {
+        return None;
+    }
+    rest = &rest[name_end + 1..];
+    let string_params = schemas.get(name)?;
+
+    let mut arguments = Map::new();
+    loop {
+        rest = rest.trim_start();
+        if let Some(after) = rest.strip_prefix("</function>") {
+            if !after.trim().is_empty() {
+                return None;
+            }
+            return Some(ParsedToolCall {
+                name: name.to_owned(),
+                arguments,
+            });
+        }
+        rest = rest.strip_prefix("<parameter=")?;
+        let key_end = rest.find('>')?;
+        let key = rest[..key_end].to_owned();
+        if key.is_empty() || key.contains(['<', '\n']) {
+            return None;
+        }
+        rest = &rest[key_end + 1..];
+        // The template writes `<parameter=k>\n` value `\n</parameter>`; the
+        // newlines belong to the markup, not the value.
+        rest = rest.strip_prefix('\n').unwrap_or(rest);
+        let value_end = rest.find("</parameter>")?;
+        let value = rest[..value_end]
+            .strip_suffix('\n')
+            .unwrap_or(&rest[..value_end]);
+        rest = &rest[value_end + "</parameter>".len()..];
+
+        // Typing follows llama.cpp (`common/parsers/qwen3-coder.cpp`,
+        // `common_chat_params_init_qwen3_coder`): a schema that says
+        // `string` takes the text verbatim; anything else is JSON, with the
+        // raw text kept when it does not parse.
+        let is_string = string_params.get(&key).copied().unwrap_or(false);
+        let parsed = if is_string {
+            Value::String(value.to_owned())
+        } else {
+            serde_json::from_str(value.trim()).unwrap_or_else(|_| Value::String(value.to_owned()))
+        };
+        if arguments.insert(key, parsed).is_some() {
+            return None;
+        }
+    }
+}
+
+/// IFM's default XML tool-call format (and its JSON alternative).
+pub(super) fn parse_ifm_call(
+    raw: &str,
+    schemas: &HashMap<String, HashMap<String, bool>>,
+) -> Option<ParsedToolCall> {
+    let raw = raw.trim();
+    if raw.starts_with('{') {
+        let value: Value = serde_json::from_str(raw).ok()?;
+        let name = value.get("name")?.as_str()?;
+        schemas.get(name)?;
+        return Some(ParsedToolCall {
+            name: name.to_owned(),
+            arguments: value.get("arguments")?.as_object()?.clone(),
+        });
+    }
+    let end = raw.find('<').unwrap_or(raw.len());
+    let name = raw[..end].trim();
+    let types = schemas.get(name)?;
+    let mut rest = &raw[end..];
+    let mut arguments = Map::new();
+    while !rest.trim().is_empty() {
+        rest = rest.trim_start().strip_prefix("<ifm|arg_key>")?;
+        let end = rest.find("</ifm|arg_key>")?;
+        let key = rest[..end].trim().to_owned();
+        if key.is_empty() {
+            return None;
+        }
+        rest = rest[end + "</ifm|arg_key>".len()..].trim_start();
+        if let Some(after) = rest.strip_prefix("<ifm|arg_type>") {
+            rest = &after[after.find("</ifm|arg_type>")? + "</ifm|arg_type>".len()..];
+        }
+        rest = rest.trim_start().strip_prefix("<ifm|arg_value>")?;
+        let end = rest.find("</ifm|arg_value>")?;
+        let value = &rest[..end];
+        let value = if types.get(&key) == Some(&true) {
+            Value::String(value.to_owned())
+        } else {
+            serde_json::from_str(value.trim()).unwrap_or_else(|_| Value::String(value.to_owned()))
+        };
+        if arguments.insert(key, value).is_some() {
+            return None;
+        }
+        rest = &rest[end + "</ifm|arg_value>".len()..];
+    }
+    Some(ParsedToolCall {
+        name: name.to_owned(),
+        arguments,
+    })
+}

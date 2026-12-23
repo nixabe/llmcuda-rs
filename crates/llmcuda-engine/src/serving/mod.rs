@@ -62,8 +62,16 @@ fn serve(runtime: &mut dyn ModelRuntime, commands: &Receiver<RuntimeCommand>) {
             RuntimeCommand::Remove { id, reply } => {
                 let _ = reply.send(runtime.remove(id));
             }
-            RuntimeCommand::Execute { batch, reply } => {
-                let _ = reply.send(runtime.execute(batch));
+            RuntimeCommand::Execute {
+                batch,
+                settle,
+                reply,
+            } => {
+                let mut step = runtime.execute(batch);
+                if settle && let Ok(Err(error)) = step.as_ref().map(|_| runtime.settle()) {
+                    step = Err(error);
+                }
+                let _ = reply.send(step);
             }
             RuntimeCommand::Snapshot { id, reply } => {
                 let _ = reply.send(runtime.snapshot(id));
@@ -92,6 +100,8 @@ enum RuntimeCommand {
     },
     Execute {
         batch: BatchDescription,
+        /// Whether to answer only once the device is done with the step.
+        settle: bool,
         reply: SyncSender<Result<RuntimeStep, RuntimeError>>,
     },
     Snapshot {
@@ -231,8 +241,18 @@ impl DeviceRuntimeHandle {
         self.request(|reply| RuntimeCommand::Remove { id, reply })
     }
 
-    pub(crate) fn execute(&self, batch: BatchDescription) -> Result<RuntimeStep, RuntimeError> {
-        self.request(|reply| RuntimeCommand::Execute { batch, reply })?
+    /// Run one scheduler step; with `settle`, wait for all of its device
+    /// work and not only for what its tokens depend on.
+    pub(crate) fn execute(
+        &self,
+        batch: BatchDescription,
+        settle: bool,
+    ) -> Result<RuntimeStep, RuntimeError> {
+        self.request(|reply| RuntimeCommand::Execute {
+            batch,
+            settle,
+            reply,
+        })?
     }
 
     pub fn snapshot(&self, id: RequestId) -> Result<Arc<SequenceSnapshot>, RuntimeError> {

@@ -244,6 +244,10 @@ impl ModelRuntime for Inkling2LoopRuntime {
         true
     }
 
+    fn settle(&self) -> Result<(), RuntimeError> {
+        Ok(Device::synchronize(&self.stream)?)
+    }
+
     fn execute(&mut self, scheduled: BatchDescription) -> Result<RuntimeStep, RuntimeError> {
         let mut generated = SmallVec::new();
         let mut stopped = SmallVec::new();

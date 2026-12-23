@@ -230,6 +230,10 @@ impl ModelRuntime for Qwen35MoeRuntime {
         self.sequences.remove(&id).is_some()
     }
 
+    fn settle(&self) -> Result<(), RuntimeError> {
+        Ok(Cuda::synchronize(&self.stream)?)
+    }
+
     fn execute(&mut self, scheduled: BatchDescription) -> Result<RuntimeStep, RuntimeError> {
         let mut generated = SmallVec::new();
         let mut retained = SmallVec::new();

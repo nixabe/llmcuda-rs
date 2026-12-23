@@ -62,7 +62,13 @@ pub(crate) trait ModelRuntime {
     fn remove(&mut self, id: RequestId) -> bool;
 
     /// Run one scheduler step.
+    ///
+    /// A prompt piece that yields no token may still be running on the device
+    /// when this returns; [`Self::settle`] waits for it.
     fn execute(&mut self, batch: BatchDescription) -> Result<RuntimeStep, RuntimeError>;
+
+    /// Wait for the device to finish what it was given.
+    fn settle(&self) -> Result<(), RuntimeError>;
 
     /// A snapshot of a live sequence where it stands. The engine asks for
     /// none itself: what a step passes a boundary with is in its

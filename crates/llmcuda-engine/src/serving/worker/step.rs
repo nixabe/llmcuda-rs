@@ -1,6 +1,7 @@
 //! One scheduler step on the device.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use llmcuda_sched::request::{BatchDescription, RequestId};
 use tracing::debug;
@@ -30,6 +31,8 @@ impl Worker {
         if self.runtime.is_none() {
             return Err(WorkerExecutionError::NotBound);
         }
+        // Granted for prompt the runtime then said it already had.
+        let mut not_run = 0;
         for index in 0..self.batch_scratch.prefills.len() {
             let id = self.batch_scratch.prefills[index].id;
             if self.pending.contains_key(&id) {
@@ -39,6 +42,7 @@ impl Worker {
                     .remove(&id)
                     .expect("pending request was checked above");
                 let runtime = self.runtime.as_ref().expect("runtime was checked above");
+                let prompt_tokens = pending.request.prompt_tokens;
                 match pending.snapshot {
                     _ if pending.decision.is_some() => runtime.admit_decision(
                         pending.request,
@@ -67,18 +71,33 @@ impl Worker {
                         // already made, and counts the prefix from here.
                         if computed > 0 {
                             self.scheduler.credit_prefix(id, computed);
+                            let granted = self.batch_scratch.prefills[index].tokens;
+                            not_run +=
+                                granted.saturating_sub(prompt_tokens.saturating_sub(computed));
                         }
                     }
                 }
             }
         }
         let batch = std::mem::take(&mut self.batch_scratch);
+        let settle = self.scheduler.paces(&batch);
+        let started = Instant::now();
         let mut step = self
             .runtime
             .as_ref()
             .expect("runtime was checked above")
-            .execute(batch)
+            .execute(batch, settle)
             .map_err(WorkerExecutionError::Runtime)?;
+        let elapsed = started.elapsed();
+        let prefill_tokens = step
+            .scheduled
+            .prefills
+            .iter()
+            .map(|p| p.tokens)
+            .sum::<u32>()
+            .saturating_sub(not_run);
+        self.scheduler
+            .observe_step(step.scheduled.decodes.len(), prefill_tokens, elapsed);
         for decode in &step.scheduled.decodes {
             let emitted = step
                 .generated
@@ -104,12 +123,8 @@ impl Worker {
                 device = self.device.ordinal,
                 decodes = decode_items,
                 prefills = prefill_items,
-                prefill_tokens = step
-                    .scheduled
-                    .prefills
-                    .iter()
-                    .map(|p| p.tokens)
-                    .sum::<u32>(),
+                prefill_tokens,
+                ms = elapsed.as_secs_f64() * 1e3,
                 grants = ?step
                     .scheduled
                     .prefills

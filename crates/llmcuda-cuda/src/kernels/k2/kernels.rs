@@ -1,165 +1,17 @@
-//! K2-Horizon operations, following IFM's llama.cpp `src/models/k2-horizon.cpp`.
-//! Routing bias affects selection only; original sigmoid scores are normalized
-//! with ggml's 2^-14 floor, then scaled. Grids and buffers are fixed per shape.
-use super::k2_route::{K2Route, K2RouteError, ROUTE_SRC};
-use super::moe::{ExpertQuant, MoeError};
-use crate::dev::{Cuda, CudaContext, CudaFunction, CudaSlice, CudaStream};
-use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
+//! The kernels: norms, routing, products, combining.
+
 use std::sync::Arc;
+
+use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
+
+use super::super::k2_route::{K2Route, K2RouteError, ROUTE_SRC};
+use super::super::moe::{ExpertQuant, MoeError};
+use super::dispatch::K2Dispatch;
+use crate::dev::{Cuda, CudaContext, CudaFunction, CudaSlice, CudaStream};
 
 pub(crate) const K2_ROUTED_TILE: usize = 64;
 
-const SRC: &str = r#"
-extern "C" {
-// One warp per output row, four consecutive contraction elements per lane.
-// `quant=5` is a dense fp32 matrix, used by the FFN router.
-// Routed output is [token][topk][rows]; ids are consumed on-device.
-__global__ void k2_project(const unsigned char* w, int quant, const float* x, const int* ids,
-                           float* out, int inner, int rows, int topk, int routed) {
-    int row = blockIdx.x*4 + threadIdx.y, token = blockIdx.y / topk, slot = blockIdx.y % topk;
-    if (row >= rows) return;
-    int expert = routed ? ids[token*topk+slot] : 0;
-    long long start = ((long long)expert*rows + row)*inner;
-    float acc = 0.0f;
-    for (int j = 0; j < inner; j += 128) {
-        float v[4];
-        if (quant == 5) { for (int z=0; z<4; ++z) v[z] = ((const float*)w)[start+j+threadIdx.x*4+z]; }
-        else dequant_tile_community(w, quant, start+j, threadIdx.x, v);
-        for (int z=0; z<4; ++z) acc = fmaf(v[z], x[(long long)token*inner+j+threadIdx.x*4+z], acc);
-    }
-    for (int d=16; d>0; d>>=1) acc += __shfl_down_sync(0xffffffff, acc, d);
-    if (threadIdx.x == 0) out[((long long)token*topk+slot)*rows+row] = acc;
-}
-// Batched dense projections reuse the unpacked row across BT tokens. The
-// contraction and shuffle order of each row matches k2_project exactly.
-}
-template<int BT>
-__device__ void project_dense_tile(const unsigned char* w, int quant, const float* x,
-                                  float* out, int inner, int rows, int tokens) {
-    int row = blockIdx.x*4 + threadIdx.y, t0 = blockIdx.y*BT;
-    if (row >= rows) return;
-    long long start = (long long)row*inner;
-    float acc[BT];
-    #pragma unroll
-    for (int b=0; b<BT; ++b) acc[b]=0.0f;
-    for (int j=0; j<inner; j+=128) {
-        float v[4];
-        if (quant == 5) { for (int z=0; z<4; ++z) v[z]=((const float*)w)[start+j+threadIdx.x*4+z]; }
-        else dequant_tile_community(w, quant, start+j, threadIdx.x, v);
-        #pragma unroll
-        for (int b=0; b<BT; ++b) {
-            if (t0+b >= tokens) continue;
-            float4 xv=*(const float4*)(x+(long long)(t0+b)*inner+j+threadIdx.x*4);
-            acc[b]=fmaf(v[0],xv.x,acc[b]); acc[b]=fmaf(v[1],xv.y,acc[b]);
-            acc[b]=fmaf(v[2],xv.z,acc[b]); acc[b]=fmaf(v[3],xv.w,acc[b]);
-        }
-    }
-    #pragma unroll
-    for (int b=0; b<BT; ++b) {
-        for (int d=16; d>0; d>>=1) acc[b]+=__shfl_down_sync(0xffffffff,acc[b],d);
-        if (threadIdx.x==0 && t0+b<tokens) out[(long long)(t0+b)*rows+row]=acc[b];
-    }
-}
-// Four rows per warp share each token's activation loads. Every (row, token)
-// still accumulates its lane slice in project_dense_tile's order and reduces
-// through the same shuffle-down tree.
-template<int BT,int RPW>
-__device__ void project_dense_rows(const unsigned char* w, int quant, const float* x,
-                                   float* out, int inner, int rows, int tokens) {
-    int row0 = (blockIdx.x*blockDim.y + threadIdx.y)*RPW, t0 = blockIdx.y*BT;
-    if (row0 >= rows) return;
-    float acc[RPW][BT];
-    #pragma unroll
-    for (int r=0; r<RPW; ++r)
-        #pragma unroll
-        for (int b=0; b<BT; ++b) acc[r][b]=0.0f;
-    for (int j=0; j<inner; j+=128) {
-        float v[RPW][4];
-        #pragma unroll
-        for (int r=0; r<RPW; ++r) {
-            long long start = (long long)min(row0+r, rows-1)*inner;
-            if (quant == 5) { for (int z=0; z<4; ++z) v[r][z]=((const float*)w)[start+j+threadIdx.x*4+z]; }
-            else dequant_tile_community(w, quant, start+j, threadIdx.x, v[r]);
-        }
-        #pragma unroll
-        for (int b=0; b<BT; ++b) {
-            if (t0+b >= tokens) continue;
-            float4 xv=*(const float4*)(x+(long long)(t0+b)*inner+j+threadIdx.x*4);
-            #pragma unroll
-            for (int r=0; r<RPW; ++r) {
-                acc[r][b]=fmaf(v[r][0],xv.x,acc[r][b]); acc[r][b]=fmaf(v[r][1],xv.y,acc[r][b]);
-                acc[r][b]=fmaf(v[r][2],xv.z,acc[r][b]); acc[r][b]=fmaf(v[r][3],xv.w,acc[r][b]);
-            }
-        }
-    }
-    #pragma unroll
-    for (int r=0; r<RPW; ++r)
-        #pragma unroll
-        for (int b=0; b<BT; ++b) {
-            for (int d=16; d>0; d>>=1) acc[r][b]+=__shfl_down_sync(0xffffffff,acc[r][b],d);
-            if (threadIdx.x==0 && t0+b<tokens && row0+r<rows) out[(long long)(t0+b)*rows+row0+r]=acc[r][b];
-        }
-}
-extern "C" {
-__global__ void k2_project_b4(const unsigned char* w, int quant, const float* x,
-                             float* out, int inner, int rows, int tokens) {
-    project_dense_tile<4>(w,quant,x,out,inner,rows,tokens);
-}
-__global__ void k2_project_b8(const unsigned char* w, int quant, const float* x,
-                             float* out, int inner, int rows, int tokens) {
-    project_dense_rows<8,4>(w,quant,x,out,inner,rows,tokens);
-}
-// One thread per expert gathers flat (token, slot) ids in their original
-// order. Prefix offsets pack padded runs; unused runs carry expert=-1.
-// This follows moe_align_block_size's device-side counting and padding.
-__global__ void k2_dispatch(const int* ids, int* sorted, int* owners,
-                            int tokens, int topk, int experts, int capacity, int tile) {
-    __shared__ int counts[128], starts[128];
-    int e=threadIdx.x, pairs=tokens*topk;
-    for(int b=threadIdx.x;b<capacity;b+=blockDim.x) owners[b]=-1;
-    int count=0;
-    if(e<experts) for(int f=0;f<pairs;++f) count += ids[f]==e;
-    counts[e]=count;
-    __syncthreads();
-    if(e==0) {
-        int cursor=0;
-        for(int j=0;j<experts;++j) { starts[j]=cursor; cursor+=(counts[j]+tile-1)/tile*tile; }
-    }
-    __syncthreads();
-    if(e>=experts) return;
-    int cursor=starts[e];
-    for(int f=0;f<pairs;++f) if(ids[f]==e) sorted[cursor++]=f;
-    int end=starts[e]+(counts[e]+tile-1)/tile*tile;
-    for(int f=cursor;f<end;++f) sorted[f]=pairs;
-    for(int f=starts[e];f<end;f+=tile) owners[f/tile]=e;
-}
-__global__ void k2_project_grouped(const unsigned char* w, int quant, const float* x,
-                                  const int* sorted, const int* owners, float* out,
-                                  int inner, int rows, int tokens, int topk) {
-    int e=owners[blockIdx.y], row=blockIdx.x*4+threadIdx.y;
-    if(e<0 || row>=rows) return;
-    int flats[8]; float acc[8];
-    #pragma unroll
-    for(int b=0;b<8;++b) { flats[b]=sorted[blockIdx.y*8+b]; acc[b]=0.0f; }
-    long long start=((long long)e*rows+row)*inner;
-    for(int j=0;j<inner;j+=128) {
-        float v[4]; dequant_tile_community(w,quant,start+j,threadIdx.x,v);
-        #pragma unroll
-        for(int b=0;b<8;++b) {
-            if(flats[b]>=tokens*topk) continue;
-            float4 xv=*(const float4*)(x+(long long)(flats[b]/topk)*inner+j+threadIdx.x*4);
-            acc[b]=fmaf(v[0],xv.x,acc[b]); acc[b]=fmaf(v[1],xv.y,acc[b]);
-            acc[b]=fmaf(v[2],xv.z,acc[b]); acc[b]=fmaf(v[3],xv.w,acc[b]);
-        }
-    }
-    #pragma unroll
-    for(int b=0;b<8;++b) {
-        for(int d=16;d>0;d>>=1) acc[b]+=__shfl_down_sync(0xffffffff,acc[b],d);
-        if(threadIdx.x==0 && flats[b]<tokens*topk) out[(long long)flats[b]*rows+row]=acc[b];
-    }
-}
-}
-"#;
+const SRC: &str = include_str!("k2.cu");
 
 /// The quantized projection format code, shared with the MoE unpackers.
 pub fn quant_code(q: ExpertQuant) -> i32 {
@@ -170,67 +22,6 @@ pub fn quant_code(q: ExpertQuant) -> i32 {
         ExpertQuant::Q4K => 3,
         ExpertQuant::Q5K => 4,
         ExpertQuant::Iq4Xs => 5,
-    }
-}
-
-/// Fixed device dispatch workspace for selected projections. Natural token
-/// capacity plus at most one padded run per expert bounds every write.
-pub struct K2Dispatch {
-    counts: CudaSlice<i32>,
-    starts: CudaSlice<i32>,
-    pub(crate) direct: CudaSlice<i32>,
-    pub(crate) sorted: CudaSlice<i32>,
-    pub(crate) owners: CudaSlice<i32>,
-    pub(crate) tokens: usize,
-    pub(crate) topk: usize,
-    pub(crate) experts: usize,
-    pub(crate) tile: usize,
-}
-impl K2Dispatch {
-    /// Allocate once for a fixed projection shape, never during inference.
-    pub fn new(
-        stream: &Arc<CudaStream>,
-        tokens: usize,
-        topk: usize,
-        experts: usize,
-    ) -> Result<Self, MoeError> {
-        Self::with_tile(stream, tokens, topk, experts, 8)
-    }
-    /// Fixed 64-slot runs for tensor-core batching.
-    pub fn new_gemm(
-        stream: &Arc<CudaStream>,
-        tokens: usize,
-        topk: usize,
-        experts: usize,
-    ) -> Result<Self, MoeError> {
-        Self::with_tile(stream, tokens, topk, experts, K2_ROUTED_TILE)
-    }
-    fn with_tile(
-        stream: &Arc<CudaStream>,
-        tokens: usize,
-        topk: usize,
-        experts: usize,
-        tile: usize,
-    ) -> Result<Self, MoeError> {
-        if tokens == 0 || experts == 0 || experts > 128 || topk == 0 || topk > experts {
-            return Err(MoeError::WrongElementCount {
-                which: "K2 dispatch geometry",
-                expected: 128,
-                found: experts,
-            });
-        }
-        let capacity = (tokens * topk).div_ceil(tile) + experts;
-        Ok(Self {
-            counts: Cuda::alloc_zeros::<i32>(stream, experts * 128)?,
-            starts: Cuda::alloc_zeros::<i32>(stream, experts)?,
-            direct: Cuda::alloc_zeros::<i32>(stream, tokens * topk)?,
-            sorted: Cuda::alloc_zeros::<i32>(stream, capacity * tile)?,
-            owners: Cuda::alloc_zeros::<i32>(stream, capacity)?,
-            tokens,
-            topk,
-            experts,
-            tile,
-        })
     }
 }
 
@@ -250,15 +41,17 @@ pub struct K2Kernels {
     combine_residual: CudaFunction,
     gate: CudaFunction,
 }
+
 /// The compiled source: the quant unpackers `MOE_SRC` already has, the
 /// router, then the K2 kernels.
 pub(crate) fn source() -> String {
-    let prologue = super::moe::MOE_SRC
+    let prologue = super::super::moe::MOE_SRC
         .split("// The GEMM prologue, with the format")
         .next()
         .unwrap();
     format!("{prologue}\nextern \"C\" {{\n{ROUTE_SRC}}}\n{SRC}")
 }
+
 impl K2Kernels {
     /// Reuse the existing, tested quant unpackers; compile only their helpers.
     pub fn new(ctx: &Arc<CudaContext>) -> Result<Self, MoeError> {
@@ -266,7 +59,7 @@ impl K2Kernels {
             ctx,
             &Cuda::compile(ctx, &source(), "k2_horizon").map_err(MoeError::Compile)?,
         )?;
-        let rust = super::load_rust_kernels(ctx)?;
+        let rust = super::super::load_rust_kernels(ctx)?;
         Ok(Self {
             norm: Cuda::kernel(&rust, "k2_norm")?,
             route: K2Route::from_module(&module).map_err(route_error)?,
@@ -775,6 +568,7 @@ impl K2Kernels {
         Ok(())
     }
 }
+
 /// The router's errors, as this set reports them.
 fn route_error(e: K2RouteError) -> MoeError {
     match e {
@@ -791,6 +585,7 @@ fn route_error(e: K2RouteError) -> MoeError {
         },
     }
 }
+
 fn check(which: &'static str, expected: usize, found: usize) -> Result<(), MoeError> {
     if expected == found {
         Ok(())

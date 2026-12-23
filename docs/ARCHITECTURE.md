@@ -6,10 +6,9 @@
 +-- single process, one address space -------------------------+
 |   HTTP / admission queue                                     |
 |            |                                                 |
-|   cache-aware router  -- score(w) = a*prefix_match(w)        |
-|            |                       - b*queued_tokens(w)      |
-|            |                       - c*kv_utilization(w)     |
-|            |                       - d*resident_sequences(w) |
+|   cache-aware router  -- the card with the first token       |
+|            |             soonest: uncached prompt / measured |
+|            |             speed + work ahead + restore        |
 |      +-----+-----+                                           |
 |      v     v     v                                           |
 |   worker0 worker1 worker2   each: own CUDA context, stream,  |
@@ -198,8 +197,8 @@ Each worker owns one GPU and, on it:
 - a captured decode graph,
 - a chunked-prefill scheduler ([SCHEDULER.md](SCHEDULER.md)).
 
-Workers are symmetric. Any request can go to any worker; the router's job is
-only to pick the one where it will be cheapest.
+Any request that fits a worker can go to it; the router's job is only to pick
+the one that will answer soonest.
 
 ### Why decode is one graph replay
 
@@ -231,43 +230,44 @@ Graph capture also imposes a constraint the safe Rust wrapper does not survive
 
 ## The router
 
-Requests are scored per worker:
+A request goes to the worker expected to have its first token soonest
+(`serving/router.rs`). The estimate for each
+([`llmcuda-sched`'s `Outlook`](../crates/llmcuda-sched/src/outlook.rs)) is the
+sum of
+
+- **the part of the prompt it would compute**, at the speed its card has been
+  computing prompts. What it need not compute it either has itself, in a
+  sequence it still keeps (`qwen4exp`, `muse-glimmer`), or restores from the
+  tree every card of its backend shares; the runtime of a model says which
+  through `PrefixCache`, and the router asks no model by name;
+- **the work already there**: the prompts it is loading, each for no more than
+  an equal part, since a step is shared; and the slower pace of a prompt
+  beside sessions that are generating ([SCHEDULER.md](SCHEDULER.md#the-step-limit));
+- **a restore** from shared memory, at what restores have been taking;
+- **the wait for a slot** where it has none free, from how much of a typical
+  answer its sessions still have to generate.
+
+Speeds are measured as the server runs and are each card's own, so a slower
+card beside a faster one is sent less.
+
+A worker without a free slot or the cache space is passed over while another
+has both. Estimates within a twentieth of the best, or 30 ms, count as equal,
+and the worker with fewer requests is chosen among them. So a conversation
+returns to the card that holds it, unless that card is busy for longer than
+another would take to compute the prompt again; and requests that share a
+prefix every card can restore spread over the cards. The choice is logged at
+`INFO`, with each card's part in it:
 
 ```
-score(w) = a * prefix_match(w)
-         - b * queued_tokens(w)
-         - c * kv_utilization(w)
-         - d * resident_sequences(w)
+request 7 goes to worker1 (cuda device 1): worker0 holds none, 9.80 s; worker1 holds 30720 of 31002, 0.31 s
 ```
 
-Cache affinity pulls a request toward the worker that already holds its prefix;
-the load terms push back when that worker is busy. The coefficients are tuning
-parameters, not constants — they trade time-to-first-token against inter-token
-latency, and the right balance depends on traffic shape.
-
-**`d` is what balances, and the first three terms did not.** Queued tokens
-count work scheduled but not yet computed, so a sequence past prefill and into
-decode contributes almost nothing, and KV utilization moves too slowly to
-matter at the context sizes one card holds. Sibling agents sharing a system
-prompt therefore all scored highest on whichever worker warmed it first and
-piled onto that card while the others idled. `resident_sequences` counts
-requests — waiting and running alike, since a burst that arrives together has
-yet to run anything.
-
-It is a raw count rather than a fraction of slot capacity, which is the one
-place the router departs from normalizing its inputs. Normalizing would make
-one sequence worth `1 / slots`, so a larger `--slots-per-worker` would shrink
-the term back under cache affinity and the balance would silently depend on an
-unrelated flag. With `d` above `a + c`, one extra resident sequence outweighs
-any prefix and KV advantage: the least-loaded worker wins, and affinity breaks
-ties between equally loaded ones. `RouterConfig::balances_before_it_prefers_cache`
-states that relationship, and a hand-tuned config is free to fail it.
-
-**Migration on cold hit.** When the best-matching worker is saturated, the
-prefix is looked up in the host tree, copied to a less-loaded worker, and only
-the tail is prefilled. Staging goes through a pre-allocated pinned arena —
-pageable host-to-device transfers roughly halve effective bandwidth — on a
-dedicated low-priority stream per device so it never preempts decode.
+**The router reads boards, not workers.** A worker is held for the whole of a
+GPU step. Each leaves its state on a board after every step
+(`serving/board.rs`), with an index of the sequences its card keeps, and the
+router decides from those; only the admission that follows waits for the
+chosen card. A request that has been routed and not yet admitted is on the
+board already, so requests that arrive together see each other.
 
 **Pinned system prefix.** The platform's system prompt is prefilled once per
 worker at boot into an eviction-exempt slot. Three prefills at startup, zero at

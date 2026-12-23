@@ -51,9 +51,9 @@ against 9.7 s cold, 32× faster to first token.
 +-- single process, one address space -------------------------+
 |   HTTP / admission queue                                     |
 |            |                                                 |
-|   cache-aware router  -- score(w) = a*prefix_match(w)        |
-|            |                       - b*queued_tokens(w)      |
-|            |                       - c*kv_utilization(w)     |
+|   cache-aware router  -- the card with the first token       |
+|            |             soonest: uncached prompt / measured |
+|            |             speed + work ahead + restore        |
 |      +-----+-----+                                           |
 |      v     v     v                                           |
 |   worker0 worker1 worker2   each: own CUDA context, stream,  |

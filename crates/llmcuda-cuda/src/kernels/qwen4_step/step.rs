@@ -43,6 +43,7 @@ pub(super) const STEP_SRC: &str = concat!(
     "\n",
     include_str!("mix.cuh"),
     include_str!("index.cuh"),
+    include_str!("pick.cuh"),
     include_str!("score.cuh"),
     include_str!("batch.cuh"),
 );

@@ -2892,7 +2892,7 @@ wherever a score is still taken.
   that it is known to be a floor and not assumed, a second stages those
   keys with their block numbers in shared memory, and the selection that
   was there runs over at most 5,632 staged keys in place of 50,000
-  (`q4s_screen`, `qwen4_step/index.cuh`). A settled row stages down to the
+  (`q4s_screen`, `qwen4_step/pick.cuh`). A settled row stages down to the
   floor less the band's half-width, so the band is staged with it. A row
   the guess fails twice, or that has more keys over it than are staged —
   thousands of equal scores, every score zero — is selected from as before.

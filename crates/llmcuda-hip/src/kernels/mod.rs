@@ -144,6 +144,8 @@ const PORTED_SRC: &str = concat!(
     include_str!("ported/gemm.h"),
     include_str!("ported/inkling.h"),
     include_str!("ported/inkling_decode.h"),
+    include_str!("ported/inkling_decode_attn.h"),
+    include_str!("ported/inkling_decode_ffn.h"),
     include_str!("ported/k2_dispatch.h"),
     include_str!("ported/vision.h"),
     include_str!("ported/gdn.h"),

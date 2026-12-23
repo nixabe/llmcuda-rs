@@ -6,7 +6,7 @@
 // sixteen bits at a time, and a row reads the whole of its columns'
 // activations, two and a half times its own bytes. Here a lane takes
 // thirty-two values, a q8_1 block, at a time, reads the codes of `NR` rows
-// for it in whole words (`gq_codes32`, gq_mma.h), and contracts them all
+// for it in whole words (`gq_codes32`, gq_codes.h), and contracts them all
 // with the one load of the activations. The codebooks are looked up in
 // shared memory, where llama.cpp's Vulkan shaders keep them.
 //

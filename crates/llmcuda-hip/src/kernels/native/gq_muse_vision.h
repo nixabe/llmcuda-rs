@@ -133,7 +133,7 @@ extern "C" __global__ void gv_qkv(const float* __restrict__ q, const float* __re
 // Attention of one head over a tile of sixteen query rows: `out[row][h]
 // [96] = softmax(q k^T * scale) v` over the keys `range[row]` gives,
 // `[lo, hi)`, or every row with `range` null; fp32. The arithmetic is
-// gq_muse.h's `gm_scan` with the tile's sixteen queries in place of a
+// gq_muse_attn.h's `gm_scan` with the tile's sixteen queries in place of a
 // group's heads:
 //
 //   scores  C[key 16][query 16] = K Q^T, the keys the A operand and the

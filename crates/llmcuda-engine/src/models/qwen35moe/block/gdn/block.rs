@@ -18,7 +18,9 @@ use super::weights::{GateFormat, GateProjection, GdnLayerWeights};
 /// Threads per block for the elementwise kernels.
 const ELEMENTWISE_BLOCK: u32 = 256;
 
-/// The block's CUDA source.
+/// The block's CUDA source: one translation unit, cut at its kernel
+/// families — the scalar projections, the K-quant and bf16 ones, the
+/// token-tiled ones, the gates, and the split-layout projections.
 ///
 /// `pub(crate)` for one reason: [`crate::models::qwen35moe::block::dense_ffn`] carries a copy of
 /// the split-layout projection GEMV's template body, deliberately rather than
@@ -26,7 +28,13 @@ const ELEMENTWISE_BLOCK: u32 = 256;
 /// `the_split_gemv_weight_traversal_matches_the_gdn_blocks` is what keeps the
 /// two copies' weight traversal from drifting. That test has to be able to
 /// read this string.
-pub(crate) const GDN_BLOCK_SRC: &str = include_str!("gdn_block.cu");
+pub(crate) const GDN_BLOCK_SRC: &str = concat!(
+    include_str!("proj.cuh"),
+    include_str!("proj_k.cuh"),
+    include_str!("proj_tiled.cuh"),
+    include_str!("gates.cuh"),
+    include_str!("split.cuh"),
+);
 
 /// Which form of the delta rule a call used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

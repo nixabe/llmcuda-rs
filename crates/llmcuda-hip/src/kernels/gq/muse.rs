@@ -160,6 +160,7 @@ pub fn muse_source() -> String {
     let mut src = String::new();
     src.push_str(include_str!("../native/wmma.h"));
     src.push_str(include_str!("../native/gq_muse.h"));
+    src.push_str(include_str!("../native/gq_muse_attn.h"));
     src
 }
 

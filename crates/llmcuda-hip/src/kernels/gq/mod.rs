@@ -227,6 +227,7 @@ pub fn source(dense: &[Format], experts: &[Format], wide: WideFormats) -> String
         "#define GQ_MMA_TW {MMA_TW}\n#define GQ_MMA_RW {MMA_RW}\n\
          #define GQ_MMA_NT {MMA_NT}\n#define GQ_MMA_TOKENS {MMA_TOKENS}"
     );
+    src.push_str(include_str!("../native/gq_codes.h"));
     src.push_str(include_str!("../native/gq_mma.h"));
     src.push_str(include_str!("../native/gq_wide.h"));
     let mut seen = Vec::new();

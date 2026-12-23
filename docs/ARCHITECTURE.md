@@ -21,9 +21,9 @@
 +--------------------------------------------------------------+
 ```
 
-Three workers, one per GPU, each holding a complete copy of the model. Workers
-never touch each other's device memory: no P2P, no NCCL, nothing crosses PCIe
-on the decode path.
+One worker per GPU, each holding a complete copy of the model; the drawing is
+the target host, with three. Workers never touch each other's device memory: no
+P2P, no NCCL, and between workers nothing crosses PCIe on the decode path.
 
 What makes them one engine lives entirely above the device — one admission
 queue, one router, one radix tree.
@@ -59,12 +59,10 @@ now supported by one: resubmitting a 25,136-token prompt drops
 time-to-first-token from 9.7 s to 0.3 s, a 32× improvement that is currently
 confined to a single process.
 
-Everything else is a performance bet, and benchmarking has since resolved two
-of them against the project: fused MoE dispatch and graph capture are **already
-implemented in llama.cpp**, so they are the bar rather than the advantage. What
-remains is the measured 44.5% efficiency of the MoE weight path, and
-compile-time specialization on fixed shapes, which is still unmeasured. See
-[BENCHMARKS.md](BENCHMARKS.md).
+Everything else is a performance bet. Two of the original ones, fused MoE
+dispatch and graph capture, turned out to be **already implemented in
+llama.cpp**, so they are the bar rather than the advantage. What each bet
+measured is in [BENCHMARKS.md](BENCHMARKS.md).
 
 ## Crate boundaries
 
@@ -191,16 +189,19 @@ in what they read of a pass, which are the trait's associated types.
 
 Each worker owns one GPU and, on it:
 
-- a CUDA context and a small set of streams,
-- the full model weights in Q6_K (~29.6 GiB),
-- a two-group paged cache pool ([CACHE.md](CACHE.md)),
-- a captured decode graph,
+- a context and a small set of streams,
+- the full model weights,
+- its sequences' caches: for the Qwen3.6 family a two-group paged pool
+  ([CACHE.md](CACHE.md)), for the others the model's own,
+- for the Qwen3.6 family, a captured decode graph,
 - a chunked-prefill scheduler ([SCHEDULER.md](SCHEDULER.md)).
 
 Any request that fits a worker can go to it; the router's job is only to pick
 the one that will answer soonest.
 
 ### Why decode is one graph replay
+
+This is `qwen35moe`'s runtime, which `qwen35` and `k2-horizon` share.
 
 A decoded token naively costs 1,080 small GEMVs in the MoE blocks alone — nine
 active experts × three matrices × forty layers — plus attention, GDN, norms,
@@ -213,13 +214,10 @@ be built **on-device into fixed-size buffers**: anything sized by a host value
 makes the graph topology vary between replays, and the capture becomes
 worthless.
 
-> This was originally described as the largest single expected win.
-> Benchmarking showed **llama.cpp already captures graphs on every decode
-> step** — server logs report `graphs reused = 1195` over a 1,200-token
-> generation — and already fuses MoE dispatch. Graph capture is therefore the
-> bar to clear, not an advantage to claim. The measured headroom is elsewhere:
-> the MoE weight path runs at 44.5% of peak bandwidth against flash attention's
-> ~80%. See [BENCHMARKS.md](BENCHMARKS.md).
+> This was originally described as the largest single expected win. It is not:
+> llama.cpp captures graphs on every decode step too, and on Turing replay
+> saves host time rather than wall clock. See
+> [BENCHMARKS.md](BENCHMARKS.md#cuda-graph-capture-kept-for-the-host-not-for-throughput).
 
 The technique is to gate work on a `valid_tokens` scalar held in device memory,
 so the topology stays static while routing content varies freely. See
@@ -272,33 +270,35 @@ router decides from those; only the admission that follows waits for the
 chosen card. A request that has been routed and not yet admitted is on the
 board already, so requests that arrive together see each other.
 
-**Pinned system prefix.** The platform's system prompt is prefilled once per
-worker at boot into an eviction-exempt slot. Three prefills at startup, zero at
-steady state.
-
 ## Scope
 
-**Two model architectures.** The engine serves `qwen35moe`
-(Qwen3.6-35B-A3B) and `qwen35` (Qwen3.8-27B), chosen at startup from the
-file's own `general.architecture`. They share the hybrid
-Gated-DeltaNet/Gated-Attention layer pattern, the tokenizer, the two-group
-cache geometry and the vision tower; they differ in the feed-forward block —
-routed 256-expert MoE against one dense SwiGLU MLP — and in every width. See
-[MODEL.md](MODEL.md). Everything in this document that says "40 layers" or
-"2048 wide" is describing the routed model; the shape of the engine is the
-same either way.
+**Seven model architectures**, chosen at startup from the file's own
+`general.architecture`. What each takes on each backend is one table in the
+code, `llmcuda_model::Features`; this is its outline, and
+[MODEL.md](MODEL.md) has the detail.
 
-**Text, and images behind `--mmproj`.** The model's vision tower (the
-`mmproj-F16.gguf` shipped beside the weights) is implemented: a SigLIP
-encoder plus merger runs per worker on the device, image embeddings are
-injected over the `<|image_pad|>` positions after the token embedding, and
-attention layers switch to interleaved M-RoPE on image-bearing chunks. The
-prefix cache stays correct under images by substituting per-slot content-hash
-lanes for pad tokens when naming blocks. All of it is opt-in: without
-`--mmproj` nothing vision-related is allocated, decode graphs capture the
-scalar-rope path unchanged, and image requests are refused with a 400.
+| Architecture | Model | CUDA | HIP | Resumes a prefix from |
+| --- | --- | --- | --- | --- |
+| `qwen35moe` | Qwen3.6-35B-A3B | text, images | — | snapshots |
+| `qwen35` | Qwen3.8-27B | text, images | — | snapshots |
+| `k2-horizon` | K2-Horizon-MoVA-36B-A4B | text | — | snapshots |
+| `clef` | Clef-Flash | decisions, over text and images | — | nothing |
+| `inkling2_loop` | Inkling 2 Mini | text, images | text, images | snapshots |
+| `qwen4exp` | Qwen4-35B-A3B | text, images | text, images (not yet run there) | snapshots on CUDA, checkpoints on HIP |
+| `muse-glimmer` | Muse Glimmer 1.5 30B | text, images, video | text, images | checkpoints |
 
-Video stays out of scope, and so does fetching remote image URLs.
+*Snapshots* are in host memory and any card of the backend can resume them;
+*checkpoints* go with a sequence that stays on its card
+([CACHE.md](CACHE.md#a-card-that-still-has-the-sequence)). Where this document
+says "forty layers" it means `qwen35moe`, the model the engine is tuned for.
+
+**Images and video are behind `--mmproj`**, the projector file shipped beside
+the weights. Each worker runs the model's vision tower on its device, and the
+embeddings take the place of the prompt's image tokens. The prefix cache stays
+correct under images because blocks are named by the image's content and not by
+its pad tokens. Without `--mmproj` nothing of it is allocated, and a request
+with an image is refused with a 400. Fetching remote image URLs is out of
+scope.
 
 ## Reading order
 

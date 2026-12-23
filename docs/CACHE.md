@@ -171,7 +171,7 @@ Tests: `a_yielded_state_is_reassigned_only_when_none_is_free`,
 ## The prefix tree
 
 A radix tree over token-block hashes, held in host RAM behind an `RwLock` and
-shared by all three workers. Structure mirrors vLLM's block-hash-chain design:
+shared by every worker of a backend. Structure mirrors vLLM's block-hash-chain design:
 each node is keyed by a hash chaining its parent's hash with its own token
 block, so identical prefixes converge on identical node chains regardless of
 which worker inserted them.
@@ -184,9 +184,9 @@ which worker inserted them.
 | `pin_chain` / `unpin_chain` | Eviction exemption |
 | `evict_unreferenced` | LRU reclamation of unreferenced leaves |
 
-**Pinning** exists for the platform system prompt: prefilled once per worker at
-boot into an eviction-exempt slot. Three prefills at startup, zero at steady
-state.
+**Pinning** is in the tree and has a test; the server does not use it. A shared
+system prompt stays because it keeps being used, which is what eviction goes
+by.
 
 ### What names a sequence's blocks
 

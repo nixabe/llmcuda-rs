@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use llmcuda_gguf::GgufFile;
 use llmcuda_model::budget::VramBudget;
-use llmcuda_model::{DeviceBackend, EngramStore, KvCacheTypes, ModelConfig};
+use llmcuda_model::{DeviceBackend, EngramStore, KvCacheType, KvCacheTypes, ModelConfig};
 
 use super::images::ImageInput;
 use crate::serving::worker::Speculation;
@@ -76,17 +76,18 @@ pub trait ModelSpec: Sync {
     /// The `general.architecture` its files declare.
     fn architecture(&self) -> &'static str;
 
-    /// Bytes on the device of the weights in `file`, the one at `path`, as the loader lays them out
-    /// with every option at its default.
+    /// Bytes on a `backend` device of the weights in `file`, the one at
+    /// `path`, as the loader lays them out with every option at its default.
     fn weight_bytes(
         &self,
+        backend: DeviceBackend,
         path: &Path,
         file: &GgufFile,
         config: &ModelConfig,
     ) -> Result<u64, String>;
 
-    /// Whether `file` holds an MTP block to draft with.
-    fn has_mtp(&self, file: &GgufFile, config: &ModelConfig) -> bool {
+    /// Whether `file` holds an MTP block that `backend` drafts with.
+    fn has_mtp(&self, _backend: DeviceBackend, file: &GgufFile, config: &ModelConfig) -> bool {
         config.mtp_available(file)
     }
 
@@ -112,9 +113,10 @@ pub trait ModelSpec: Sync {
     }
 
     /// The image input of the projector in `file`, checked against the
-    /// model.
+    /// model, for a tower on `backend`.
     fn image_input(
         &self,
+        backend: DeviceBackend,
         file: &GgufFile,
         config: &ModelConfig,
     ) -> Result<Box<dyn ImageInput>, String>;
@@ -146,17 +148,9 @@ impl SnapshotLayout {
     /// convolution and delta-rule state of the recurrent layers between.
     fn hybrid(config: &ModelConfig, positions: usize) -> Self {
         let attention_layers = config.num_attention_layers() as usize;
-        let kv = config.attention.kv_row() as usize;
-        // The cache formats of the Qwen family are its attention block's to
-        // say; a build without that block serves only models whose
-        // snapshots hold no attention rows, or that say their own.
-        #[cfg(feature = "qwen")]
-        let (k_row, v_row) = {
-            let formats = crate::models::qwen35moe::block::attention::kv_formats(config);
-            (formats.k.row_words(kv), formats.v.row_words(kv))
-        };
-        #[cfg(not(feature = "qwen"))]
-        let (k_row, v_row) = (kv, kv);
+        let kv = config.attention.kv_row();
+        let words = |t: KvCacheType| t.row_bytes(kv) as usize / size_of::<u16>();
+        let (k_row, v_row) = (words(config.kv_cache.k), words(config.kv_cache.v));
         let gdn = config.gdn;
         let conv = (2 * gdn.qk_heads + gdn.value_heads) as usize * gdn.head_dim as usize;
         Self {
@@ -198,7 +192,6 @@ pub(crate) fn file_bytes(path: &Path) -> u64 {
 
 /// A DFlash2 drafter's shape, and its weights on the device: all but the
 /// selector's two tables, which are read from the file's mapping.
-#[cfg(any(feature = "qwen", feature = "muse-hip", feature = "qwen4-hip"))]
 pub(crate) fn dflash2(
     path: &Path,
     config: &ModelConfig,
@@ -217,7 +210,6 @@ pub(crate) fn dflash2(
 }
 
 /// Count a vision tower whose weights are held as the file holds them.
-#[cfg(any(feature = "qwen", feature = "muse-hip", feature = "qwen4-hip"))]
 pub(crate) fn plan_tower(options: &ServingOptions, plan: &mut VramPlan) {
     plan.vision_noted = true;
     let Some(path) = &options.mmproj else {

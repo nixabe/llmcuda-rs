@@ -2,7 +2,7 @@
 //! drafts a decode step from a five-layer dense transformer that reads the
 //! trunk's own residual stream.
 //!
-//! The CUDA forward's drafter (`muse/cuda/dflash2.rs`) with the same API
+//! The CUDA forward's drafter (`muse_glimmer/cuda/dflash2.rs`) with the same API
 //! and the same three operations, and the arithmetic its module notes give:
 //!
 //! - **The taps** ([`MuseDflash2::tap`]): the input of each tapped layer —
@@ -19,13 +19,13 @@
 //! The block **sees itself whole**: a row reads every row of its block and
 //! the context its window reaches (llama.cpp's `is_masked_swa`).
 //!
-//! What it launches is this backend's, as `qwen4/hip/dflash2.rs`'s is:
+//! What it launches is this backend's, as `qwen4exp/hip/dflash2.rs`'s is:
 //! every matrix in the file's own layout through `gq`'s products, routed
 //! as the trunk's are (the vector dots for a block, the wave matrix
 //! multiply for a prefill piece's taps and context), the bf16 convolution
 //! projections and selector gate through the float product; the attention
 //! is the generic decode kernel at the drafter's geometry, a call a row;
-//! the glue is `llmcuda_cuda::kernels::dflash2`.
+//! the glue is `llmcuda_hip::kernels::dflash2`.
 //!
 //! Drafts are proposals the trunk verifies, so nothing here changes what is
 //! emitted, only how many rows of a step are kept. A verify pass gives each
@@ -42,29 +42,29 @@
 
 use std::sync::Arc;
 
-use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use llmcuda_backend::Backend;
-use llmcuda_cuda::Cuda;
-use llmcuda_cuda::kernels::attention::{AttentionKernels, AttnDecodeScratch};
-use llmcuda_cuda::kernels::dflash2::Dflash2Kernels;
-use llmcuda_cuda::kernels::gq::{Format, GqKernels, Q8_1_BLOCK, Q8_1_BYTES, Span, top_k_scratch};
-use llmcuda_cuda::kernels::layer_ops::LayerOpsKernels;
 use llmcuda_gguf::{GgmlType, GgufFile};
+use llmcuda_hip::Hip;
+use llmcuda_hip::kernels::attention::{AttentionKernels, AttnDecodeScratch};
+use llmcuda_hip::kernels::dflash2::Dflash2Kernels;
+use llmcuda_hip::kernels::gq::{Format, GqKernels, Q8_1_BLOCK, Q8_1_BYTES, Span, top_k_scratch};
+use llmcuda_hip::kernels::layer_ops::LayerOpsKernels;
+use llmcuda_hip::{HipBuffer, HipDevice, HipStream};
 use llmcuda_kernels::quant;
 use llmcuda_model::Dflash2Config;
 use smallvec::SmallVec;
 
 use super::{Copied, Input, Mat, MuseModel, Res, err, product, product_to, stacked};
-use crate::device::viewslice::subslice;
+use crate::device::hip::viewslice::subslice;
 
 struct Layer {
-    attn_norm: CudaSlice<f32>,
-    ffn_norm: CudaSlice<f32>,
-    q_norm: CudaSlice<f32>,
-    k_norm: CudaSlice<f32>,
+    attn_norm: HipBuffer<f32>,
+    ffn_norm: HipBuffer<f32>,
+    q_norm: HipBuffer<f32>,
+    k_norm: HipBuffer<f32>,
     /// `[side][tap][hidden]`.
-    attn_conv_base: CudaSlice<f32>,
-    ffn_conv_base: CudaSlice<f32>,
+    attn_conv_base: HipBuffer<f32>,
+    ffn_conv_base: HipBuffer<f32>,
     /// `[conv_dim][hidden]` each.
     attn_conv_proj: Mat,
     ffn_conv_proj: Mat,
@@ -82,7 +82,7 @@ struct Layer {
 /// run of positions.
 pub struct MuseDraftContext {
     /// A layer's keys and values, binary16, `cap` rows of `[kv_heads][dim]`.
-    layers: Vec<(CudaSlice<u16>, CudaSlice<u16>)>,
+    layers: Vec<(HipBuffer<u16>, HipBuffer<u16>)>,
     /// Positions the buffers hold.
     cap: usize,
     /// Positions kept behind a write when the buffers slide.
@@ -138,7 +138,7 @@ impl MuseDraftContext {
     /// dropped.
     fn make_room(
         &mut self,
-        stream: &Arc<CudaStream>,
+        stream: &Arc<HipStream>,
         pos: usize,
         rows: usize,
         kv: usize,
@@ -164,7 +164,7 @@ impl MuseDraftContext {
                     // SAFETY: both ranges are inside the buffer and disjoint.
                     let src = unsafe { subslice(stream, buf, (shift + moved) * kv, piece * kv) };
                     let mut dst = unsafe { subslice(stream, buf, moved * kv, piece * kv) };
-                    Cuda::copy_all(stream, &*src, &mut *dst).map_err(err)?;
+                    Hip::copy_all(stream, &*src, &mut *dst).map_err(err)?;
                 }
                 moved += piece;
             }
@@ -219,8 +219,8 @@ pub struct MuseDflash2 {
     /// the tapped layers, with the trunk layer after which each is taken:
     /// the one before the tapped layer, whose output is its input.
     fc: Vec<(usize, Mat)>,
-    enc_norm: CudaSlice<f32>,
-    output_norm: CudaSlice<f32>,
+    enc_norm: HipBuffer<f32>,
+    output_norm: HipBuffer<f32>,
     /// `[rank][hidden]`.
     selector_hidden: Mat,
     bytes: usize,
@@ -228,40 +228,40 @@ pub struct MuseDflash2 {
     max_rows: usize,
 
     /// A product input's copy, q8_1 or binary16.
-    copy: CudaSlice<u8>,
+    copy: HipBuffer<u8>,
     // The context side, `max_rows` wide.
-    features: CudaSlice<f32>,
-    ctx_normed: CudaSlice<f32>,
-    ctx_k: CudaSlice<f32>,
-    ctx_k_normed: CudaSlice<f32>,
-    ctx_k_roped: CudaSlice<f32>,
-    ctx_v: CudaSlice<f32>,
+    features: HipBuffer<f32>,
+    ctx_normed: HipBuffer<f32>,
+    ctx_k: HipBuffer<f32>,
+    ctx_k_normed: HipBuffer<f32>,
+    ctx_k_roped: HipBuffer<f32>,
+    ctx_v: HipBuffer<f32>,
 
     // A block.
     host_embd: Vec<f32>,
-    x: CudaSlice<f32>,
-    normed: CudaSlice<f32>,
-    conv_in: CudaSlice<f32>,
-    conv_out: CudaSlice<f32>,
-    dynamic: CudaSlice<f32>,
-    q: CudaSlice<f32>,
-    q_normed: CudaSlice<f32>,
-    q_roped: CudaSlice<f32>,
-    k: CudaSlice<f32>,
-    k_normed: CudaSlice<f32>,
-    k_roped: CudaSlice<f32>,
-    v: CudaSlice<f32>,
-    attn_out: CudaSlice<f32>,
-    proj: CudaSlice<f32>,
-    gate_up: CudaSlice<f32>,
-    logits: CudaSlice<f32>,
-    selector_gate: CudaSlice<f32>,
-    top_ids: CudaSlice<i32>,
-    top_values: CudaSlice<f32>,
-    top_scratch: CudaSlice<f32>,
+    x: HipBuffer<f32>,
+    normed: HipBuffer<f32>,
+    conv_in: HipBuffer<f32>,
+    conv_out: HipBuffer<f32>,
+    dynamic: HipBuffer<f32>,
+    q: HipBuffer<f32>,
+    q_normed: HipBuffer<f32>,
+    q_roped: HipBuffer<f32>,
+    k: HipBuffer<f32>,
+    k_normed: HipBuffer<f32>,
+    k_roped: HipBuffer<f32>,
+    v: HipBuffer<f32>,
+    attn_out: HipBuffer<f32>,
+    proj: HipBuffer<f32>,
+    gate_up: HipBuffer<f32>,
+    logits: HipBuffer<f32>,
+    selector_gate: HipBuffer<f32>,
+    top_ids: HipBuffer<i32>,
+    top_values: HipBuffer<f32>,
+    top_scratch: HipBuffer<f32>,
     /// Device scalars: each block's position and write row, then each
     /// row's deepest key from where its window starts.
-    positions: CudaSlice<i32>,
+    positions: HipBuffer<i32>,
     host_positions: Vec<i32>,
     host_ids: Vec<i32>,
     host_values: Vec<f32>,
@@ -281,7 +281,7 @@ fn selector_row(table: &[u8], token: u32, into: &mut [f32]) {
 
 /// A weight of `file` by name, in its own layout: `rows` rows of `cols`.
 fn mat(
-    stream: &Arc<CudaStream>,
+    stream: &Arc<HipStream>,
     file: &GgufFile,
     name: &str,
     rows: usize,
@@ -309,7 +309,7 @@ fn mat(
 /// `raw`, `rows` rows of `cols` in format `ty`, onto the device; its format
 /// noted in `formats` when it is one the products compile for.
 fn upload(
-    stream: &Arc<CudaStream>,
+    stream: &Arc<HipStream>,
     raw: &[u8],
     ty: GgmlType,
     rows: usize,
@@ -323,7 +323,7 @@ fn upload(
         )));
     }
     let m = Mat {
-        bytes: Cuda::upload(stream, raw).map_err(err)?,
+        bytes: Hip::upload(stream, raw).map_err(err)?,
         ty,
         rows,
         cols,
@@ -336,12 +336,12 @@ fn upload(
 
 /// A float vector of `file` by name, `elements` long.
 fn floats(
-    stream: &Arc<CudaStream>,
+    stream: &Arc<HipStream>,
     file: &GgufFile,
     name: &str,
     elements: usize,
     bytes: &mut usize,
-) -> Res<CudaSlice<f32>> {
+) -> Res<HipBuffer<f32>> {
     let info = file
         .tensor(name)
         .ok_or_else(|| err(format!("the drafter has no {name}")))?;
@@ -356,7 +356,7 @@ fn floats(
         )));
     }
     *bytes += values.len() * 4;
-    Cuda::upload(stream, &values).map_err(err)
+    Hip::upload(stream, &values).map_err(err)
 }
 
 impl MuseDflash2 {
@@ -364,8 +364,8 @@ impl MuseDflash2 {
     /// file, which `model` already reads its embedding from. `max_rows`
     /// bounds one [`Self::tap`] and [`Self::inject`]: the widest pass.
     pub fn load(
-        ctx: &Arc<CudaContext>,
-        stream: &Arc<CudaStream>,
+        ctx: &Arc<HipDevice>,
+        stream: &Arc<HipStream>,
         file: &Arc<GgufFile>,
         _target: &Arc<GgufFile>,
         model: &MuseModel,
@@ -537,7 +537,7 @@ impl MuseDflash2 {
 
         let host_embd = Vec::with_capacity(block * n);
 
-        let f = |len: usize| Cuda::alloc_zeros::<f32>(stream, len.max(1)).map_err(err);
+        let f = |len: usize| Hip::alloc_zeros::<f32>(stream, len.max(1)).map_err(err);
         // The widest thing a product reads, in q8_1 or in binary16.
         let widest = (max_rows * n).max(block * ffn).max(block * qd);
         let copy = (widest.div_ceil(Q8_1_BLOCK) * Q8_1_BYTES).max(2 * widest);
@@ -556,7 +556,7 @@ impl MuseDflash2 {
             selector_hidden,
             bytes,
             max_rows,
-            copy: Cuda::alloc_zeros::<u8>(stream, copy).map_err(err)?,
+            copy: Hip::alloc_zeros::<u8>(stream, copy).map_err(err)?,
             features: f(max_rows * n)?,
             ctx_normed: f(max_rows * n)?,
             ctx_k: f(max_rows * kv)?,
@@ -581,10 +581,10 @@ impl MuseDflash2 {
             gate_up: f(block * 2 * ffn)?,
             logits: f((block - 1) * vocab)?,
             selector_gate: f((block - 1) * rank)?,
-            top_ids: Cuda::alloc_zeros::<i32>(stream, (block - 1) * top_k).map_err(err)?,
+            top_ids: Hip::alloc_zeros::<i32>(stream, (block - 1) * top_k).map_err(err)?,
             top_values: f((block - 1) * top_k)?,
             top_scratch: f(top_k_scratch(block - 1, vocab, top_k))?,
-            positions: Cuda::alloc_zeros::<i32>(stream, positions).map_err(err)?,
+            positions: Hip::alloc_zeros::<i32>(stream, positions).map_err(err)?,
             host_positions: vec![0; positions],
             host_ids: vec![0; (block - 1) * top_k],
             host_values: vec![0.0; (block - 1) * top_k],
@@ -623,14 +623,14 @@ impl MuseDflash2 {
     }
 
     /// A fresh context for a sequence.
-    pub fn new_context(&self, stream: &Arc<CudaStream>) -> Res<MuseDraftContext> {
+    pub fn new_context(&self, stream: &Arc<HipStream>) -> Res<MuseDraftContext> {
         let kv = self.config.kv_dim() as usize;
         let cap = self.config.cache_rows(self.max_rows);
         let mut layers = Vec::with_capacity(self.layers.len());
         for _ in 0..self.layers.len() {
             layers.push((
-                Cuda::alloc_zeros::<u16>(stream, cap * kv).map_err(err)?,
-                Cuda::alloc_zeros::<u16>(stream, cap * kv).map_err(err)?,
+                Hip::alloc_zeros::<u16>(stream, cap * kv).map_err(err)?,
+                Hip::alloc_zeros::<u16>(stream, cap * kv).map_err(err)?,
             ));
         }
         Ok(MuseDraftContext {
@@ -654,10 +654,10 @@ impl MuseDflash2 {
     /// tap is taken after `layer`.
     pub fn tap(
         &mut self,
-        stream: &Arc<CudaStream>,
+        stream: &Arc<HipStream>,
         _model: &MuseModel,
         layer: usize,
-        h: &CudaSlice<f32>,
+        h: &HipBuffer<f32>,
         skip: usize,
         rows: usize,
     ) -> Res<()> {
@@ -689,7 +689,7 @@ impl MuseDflash2 {
     /// the context ends.
     pub fn inject(
         &mut self,
-        stream: &Arc<CudaStream>,
+        stream: &Arc<HipStream>,
         model: &MuseModel,
         ctx: &mut MuseDraftContext,
         rows: usize,
@@ -712,7 +712,7 @@ impl MuseDflash2 {
     /// rows in one product. At most [`MAX_RUNS`] runs.
     pub fn inject_many(
         &mut self,
-        stream: &Arc<CudaStream>,
+        stream: &Arc<HipStream>,
         _model: &MuseModel,
         runs: &mut [Injection<'_>],
     ) -> Res<()> {
@@ -748,7 +748,7 @@ impl MuseDflash2 {
             self.host_positions[2 * i] = r.pos as i32;
             self.host_positions[2 * i + 1] = (r.pos - r.ctx.base) as i32;
         }
-        Cuda::copy_from_host(
+        Hip::copy_from_host(
             stream,
             &self.host_positions[..2 * runs.len()],
             &mut self.positions,
@@ -840,7 +840,7 @@ impl MuseDflash2 {
     #[allow(clippy::too_many_arguments)]
     pub fn draft(
         &mut self,
-        stream: &Arc<CudaStream>,
+        stream: &Arc<HipStream>,
         model: &MuseModel,
         ctx: &mut MuseDraftContext,
         id_last: i32,
@@ -877,7 +877,7 @@ impl MuseDflash2 {
     /// drafts each, are at most a block's.
     pub fn draft_many(
         &mut self,
-        stream: &Arc<CudaStream>,
+        stream: &Arc<HipStream>,
         model: &MuseModel,
         blocks: &mut [DraftBlock<'_>],
         p_min: f32,
@@ -958,7 +958,7 @@ impl MuseDflash2 {
                 owner[r] = a;
             }
         }
-        Cuda::copy_from_host(
+        Hip::copy_from_host(
             stream,
             &self.host_positions[..2 * lives + t],
             &mut self.positions,
@@ -974,7 +974,7 @@ impl MuseDflash2 {
             tokens.resize(first[a] + rows_of(a, blocks), c.mask_token);
         }
         model.embed_rows(&tokens, &mut self.host_embd)?;
-        Cuda::copy_from_host(stream, &self.host_embd, &mut self.x, 0).map_err(err)?;
+        Hip::copy_from_host(stream, &self.host_embd, &mut self.x, 0).map_err(err)?;
 
         let gq = &self.gq;
         let copy = Span::of(&self.copy, stream);
@@ -1238,7 +1238,7 @@ impl MuseDflash2 {
         let mut masked = 0;
         for (a, at) in gathered.iter_mut().enumerate().take(lives) {
             let rows = rows_of(a, blocks) - 1;
-            Cuda::copy(
+            Hip::copy(
                 stream,
                 &self.normed,
                 (first[a] + 1) * n,
@@ -1282,10 +1282,10 @@ impl MuseDflash2 {
                 Some(Span::of(&self.top_values, stream)),
             )
             .map_err(err)?;
-        Cuda::copy_to_host(stream, &self.top_ids, 0, &mut self.host_ids).map_err(err)?;
-        Cuda::copy_to_host(stream, &self.top_values, 0, &mut self.host_values).map_err(err)?;
-        Cuda::copy_to_host(stream, &self.selector_gate, 0, &mut self.host_gate).map_err(err)?;
-        Cuda::synchronize(stream).map_err(err)?;
+        Hip::copy_to_host(stream, &self.top_ids, 0, &mut self.host_ids).map_err(err)?;
+        Hip::copy_to_host(stream, &self.top_values, 0, &mut self.host_values).map_err(err)?;
+        Hip::copy_to_host(stream, &self.selector_gate, 0, &mut self.host_gate).map_err(err)?;
+        Hip::synchronize(stream).map_err(err)?;
 
         // Each block's selector walk: a candidate's logit and its pairing
         // with the token chosen before it.

@@ -11,8 +11,8 @@
 //! Whether the drafts are any good is not held here: that is the fraction
 //! of them a server's requests keep, which it logs.
 //!
-//! The same checks as the HIP forward's (`llmcuda-engine-hip`'s
-//! `qwen4_reference.rs`, `a_window_and_a_draft_chain_leave_a_sequence_as_steps_do`).
+//! The same checks as the HIP forward's (`hip_qwen4_reference.rs`,
+//! `a_window_and_a_draft_chain_leave_a_sequence_as_steps_do`).
 //!
 //! Needs the model (`LLMCUDA_QWEN4_MODEL`, the first shard, with its MTP
 //! block) and a CUDA device; SKIPS without either.
@@ -26,7 +26,7 @@ use std::sync::Arc;
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::device::driver_available;
-use llmcuda_engine::models::qwen4exp::{EngramPlacement, Qwen4Model, Qwen4Pass};
+use llmcuda_engine::models::qwen4exp::cuda::{EngramPlacement, Qwen4Model, Qwen4Pass};
 
 /// Floor on a window row's logits against the step's: a pass of four and
 /// four steps differ by their summation orders and the experts those flip.

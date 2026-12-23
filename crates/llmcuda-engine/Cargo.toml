@@ -10,20 +10,14 @@ authors.workspace = true
 [features]
 default = ["cuda"]
 # The device backends, one feature each. They are independent: either, both
-# or neither may be on, and `backends::probe` reports whichever were built.
-#
-# `cuda` is the CUDA backend and everything the engine can do on it — the
-# workers, the forward pass, every kernel set — because all of that is
-# written against the CUDA backend by name. Without it this crate is its
-# host-only parts and `backends`.
-cuda = ["cuda-deps", "device", "qwen", "inkling-vision"]
-# The crates the device-backed engine links. Apart from `cuda` only so the
-# split below can be checked: `--no-default-features --features
-# cuda-deps,device` is the inkling2_loop engine alone, on CUDA types.
-cuda-deps = [
-    "dep:llmcuda-cuda",
-    "dep:cudarc",
-    # Used by nothing but the code `device` gates.
+# or neither may be on. A build serves each model on the backends that have
+# it (`models`), and with both a worker is on whichever its device is.
+# Without either this crate is its host-only parts and `backends`.
+cuda = ["device", "dep:llmcuda-cuda", "dep:cudarc"]
+# AMD GPUs. See docs/TOOLCHAIN.md.
+hip = ["device", "dep:llmcuda-hip"]
+# What either backend needs: not to be turned on by itself.
+device = [
     "dep:llmcuda-model",
     "dep:llmcuda-gguf",
     "dep:llmcuda-cache",
@@ -33,32 +27,6 @@ cuda-deps = [
     "dep:half",
     "dep:smallvec",
 ]
-# What needs a device backend linked under the names `llmcuda_cuda` and
-# `cudarc`, and of its kernel sets only inkling2_loop's: the inkling2_loop
-# engine and the orchestration around a device runtime. It names no
-# dependency, so a package that links another backend under those names can
-# turn it on by itself.
-device = []
-# What needs kernel sets beyond inkling2_loop's: the Qwen-family forward pass
-# and its blocks, MTP, DFlash, the Qwen vision tower, the weights arena,
-# decision models, K2.
-qwen = ["device"]
-# inkling2_loop's image input, which needs the vision kernel set (and with
-# it, on CUDA, the vendor BLAS).
-inkling-vision = ["device"]
-# `qwen4exp` on the HIP backend's own kernel set (`llmcuda_hip::kernels::gq`),
-# which the CUDA crate does not have: on only in `llmcuda-engine-hip`, and
-# without `qwen`, whose `qwen4` module it stands in for.
-qwen4-hip = ["device"]
-# `muse-glimmer` on the HIP backend's own kernel sets (`llmcuda_hip::kernels::
-# gq`'s products and `GqMuse`): on only in `llmcuda-engine-hip`, and without
-# `qwen`, whose `muse` forward it stands in for.
-muse-hip = ["device"]
-# The HIP backend for AMD GPUs, for `backends`' device inventory. The engine
-# on HIP is not this feature: it is this crate's source built as the package
-# `llmcuda-engine-hip`, with the HIP crate linked under the backend's name.
-# See docs/TOOLCHAIN.md.
-hip = ["dep:llmcuda-hip"]
 # The optional TensorRT backend and its benches; off by default. See
 # crates/llmcuda-trt for what it needs at build and run time.
 tensorrt = ["cuda", "dep:llmcuda-trt", "llmcuda-trt/tensorrt"]
@@ -84,9 +52,11 @@ smallvec = { version = "1", optional = true }
 
 [dev-dependencies]
 tokenizers = "0.22"
+serde_json = "1"
 
-# Every binary but `backends` drives the CUDA engine. Cargo cannot gate a
-# binary from inside its source, so each says so here.
+# Cargo cannot gate a binary from inside its source, so each says here which
+# backend it drives. `device` is either: it runs on whichever is there, and
+# its source is under `src/bin/both`.
 
 [[bin]]
 name = "audit_batch_divergence"
@@ -134,19 +104,19 @@ required-features = ["cuda"]
 
 [[bin]]
 name = "bench_inkling"
-required-features = ["cuda"]
+required-features = ["device"]
 
 [[bin]]
 name = "bench_muse"
-required-features = ["cuda"]
+required-features = ["device"]
 
 [[bin]]
 name = "bench_inkling_attn"
-required-features = ["cuda"]
+required-features = ["device"]
 
 [[bin]]
 name = "bench_inkling_dg"
-required-features = ["cuda"]
+required-features = ["device"]
 
 [[bin]]
 name = "bench_k2"
@@ -167,6 +137,10 @@ required-features = ["cuda"]
 [[bin]]
 name = "bench_qwen4"
 required-features = ["cuda"]
+
+[[bin]]
+name = "bench_qwen4_hip"
+required-features = ["hip"]
 
 [[bin]]
 name = "bench_router"
@@ -200,10 +174,31 @@ required-features = ["cuda"]
 name = "bench_trt_gemm"
 required-features = ["tensorrt"]
 
-# Every integration test drives the CUDA engine. The requirement is here
-# rather than in an attribute at the top of each file so that a test's source
-# stays free of the backend it is built for: the kernel-level ones are also
-# compiled against the HIP backend, from `crates/llmcuda-hip/tests`.
+# As the binaries: `cuda` or `hip` is a test of that backend, `device` one of
+# each backend in the build, from a source under `tests/both`. The
+# requirement is here rather than in an attribute at the top of each file so
+# that the kernel-level ones stay free of the backend they are built for:
+# they are also compiled against HIP, from `crates/llmcuda-hip/tests`.
+
+[[test]]
+name = "hip_muse_dflash2"
+required-features = ["hip"]
+
+[[test]]
+name = "hip_muse_reference"
+required-features = ["hip"]
+
+[[test]]
+name = "hip_muse_steps"
+required-features = ["hip"]
+
+[[test]]
+name = "hip_muse_vision"
+required-features = ["hip"]
+
+[[test]]
+name = "hip_qwen4_reference"
+required-features = ["hip"]
 
 [[test]]
 name = "attention_block"
@@ -331,15 +326,15 @@ required-features = ["cuda"]
 
 [[test]]
 name = "inkling_dspark"
-required-features = ["cuda"]
+required-features = ["device"]
 
 [[test]]
 name = "inkling_device_reference"
-required-features = ["cuda"]
+required-features = ["device"]
 
 [[test]]
 name = "inkling_forward"
-required-features = ["cuda"]
+required-features = ["device"]
 
 [[test]]
 name = "inkling_reference"
@@ -347,11 +342,11 @@ required-features = ["cuda"]
 
 [[test]]
 name = "inkling_serve"
-required-features = ["cuda"]
+required-features = ["device"]
 
 [[test]]
 name = "inkling_vision"
-required-features = ["cuda"]
+required-features = ["device"]
 
 [[test]]
 name = "int8_forward"
@@ -463,4 +458,4 @@ required-features = ["cuda"]
 
 [[test]]
 name = "vision_differential"
-required-features = ["cuda"]
+required-features = ["device"]

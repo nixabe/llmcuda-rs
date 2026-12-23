@@ -22,37 +22,34 @@ impl ModelSpec for Qwen4Exp {
 
     fn image_input(
         &self,
+        _backend: DeviceBackend,
         file: &GgufFile,
         config: &ModelConfig,
     ) -> Result<Box<dyn ImageInput>, String> {
         crate::models::qwen35moe::input::image_input(file, config)
     }
 
-    #[cfg(feature = "qwen")]
+    /// The CUDA forward's are its loader's to say. The HIP forward uploads
+    /// the file's tensors as the file stores them. The MTP block is left out
+    /// here and counted when it is loaded to draft with. The token embedding
+    /// stays in the file mapping; the n-gram table's share is taken off with
+    /// the rest of where it is held.
     fn weight_bytes(
         &self,
+        backend: DeviceBackend,
         _path: &Path,
         file: &GgufFile,
         config: &ModelConfig,
     ) -> Result<u64, String> {
-        crate::models::qwen35moe::spec::resident_bytes(
-            file,
-            config,
-            crate::DeviceWeights::required_bytes,
-        )
-    }
-
-    /// The HIP forward uploads the file's tensors as the file stores them.
-    /// The MTP block is left out here and counted when it is loaded to draft
-    /// with. The token embedding stays in the file mapping; the n-gram
-    /// table's share is taken off with the rest of where it is held.
-    #[cfg(not(feature = "qwen"))]
-    fn weight_bytes(
-        &self,
-        _path: &Path,
-        file: &GgufFile,
-        config: &ModelConfig,
-    ) -> Result<u64, String> {
+        #[cfg(feature = "cuda")]
+        if backend == DeviceBackend::Cuda {
+            return crate::models::qwen35moe::spec::resident_bytes(
+                file,
+                config,
+                crate::DeviceWeights::required_bytes,
+            );
+        }
+        let _ = backend;
         let mtp = format!("blk.{}.", config.num_layers);
         Ok(file
             .tensors()
@@ -62,10 +59,13 @@ impl ModelSpec for Qwen4Exp {
             .sum())
     }
 
-    #[cfg(not(feature = "qwen"))]
-    fn has_mtp(&self, file: &GgufFile, config: &ModelConfig) -> bool {
-        file.tensor_bytes(&format!("blk.{}.nextn.eh_proj.weight", config.num_layers))
-            .is_some()
+    fn has_mtp(&self, backend: DeviceBackend, file: &GgufFile, config: &ModelConfig) -> bool {
+        match backend {
+            DeviceBackend::Cuda => config.mtp_available(file),
+            DeviceBackend::Hip => file
+                .tensor_bytes(&format!("blk.{}.nextn.eh_proj.weight", config.num_layers))
+                .is_some(),
+        }
     }
 
     fn configure(
@@ -212,6 +212,18 @@ fn plan_experts(config: &ModelConfig, options: &ServingOptions, plan: &mut VramP
     }
 }
 
+/// The widest prefill pass `backend`'s runtime builds, in rows.
+fn widest_pass(backend: DeviceBackend) -> usize {
+    match backend {
+        #[cfg(feature = "cuda")]
+        DeviceBackend::Cuda => super::cuda::SERVING_PASS_ROWS,
+        #[cfg(feature = "hip")]
+        DeviceBackend::Hip => super::hip::SERVING_PASS_ROWS,
+        #[allow(unreachable_patterns)]
+        _ => unreachable!("{backend} is not in this build"),
+    }
+}
+
 /// The MTP block, loaded to draft with: its weights, one more attention
 /// layer's caches, a pass's rows of its input, and a copy of what a sequence
 /// carries, held across a window.
@@ -235,9 +247,7 @@ fn plan_mtp(
     let budget = &mut plan.budget;
     let layers = u64::from(config.num_attention_layers()).max(1);
     let cache = budget.kv_pool_bytes / layers + keys / layers;
-    let rows = options
-        .prefill_chunk
-        .min(crate::models::qwen4exp::SERVING_PASS_ROWS) as u64;
+    let rows = options.prefill_chunk.min(widest_pass(options.backend)) as u64;
     let scratch = rows * 3 * u64::from(config.hidden_size) * u64::from(q4.streams) * 4;
     let held = budget.gdn_state_bytes;
     budget.weights_bytes += block;

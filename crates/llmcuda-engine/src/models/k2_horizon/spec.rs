@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use llmcuda_gguf::GgufFile;
-use llmcuda_model::{ModelConfig, k2};
+use llmcuda_model::{DeviceBackend, ModelConfig, k2};
 
 use crate::DeviceWeights;
 use crate::models::ModelSpec;
@@ -19,6 +19,7 @@ impl ModelSpec for K2Horizon {
 
     fn image_input(
         &self,
+        _backend: DeviceBackend,
         _file: &GgufFile,
         _config: &ModelConfig,
     ) -> Result<Box<dyn ImageInput>, String> {
@@ -27,6 +28,7 @@ impl ModelSpec for K2Horizon {
 
     fn weight_bytes(
         &self,
+        _backend: DeviceBackend,
         _path: &Path,
         file: &GgufFile,
         config: &ModelConfig,

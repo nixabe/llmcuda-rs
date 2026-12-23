@@ -35,8 +35,8 @@
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
 
-use crate::device::Device;
-use crate::device::{Buffer, Stream};
+use super::Device;
+use super::{Buffer, Stream};
 use llmcuda_backend::{Backend, Element};
 
 /// A view of `[offset, offset + len)` elements of `base`, usable anywhere a

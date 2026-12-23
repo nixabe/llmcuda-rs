@@ -19,6 +19,7 @@ use std::sync::Mutex;
 
 use llmcuda_cache::CacheConfig;
 use llmcuda_cuda::device::{DeviceInfo, driver_available};
+use llmcuda_engine::DeviceId;
 use llmcuda_engine::sampling::SamplingParams;
 use llmcuda_engine::serving::worker::{ServingConfig, Speculation, Worker, WorkerId};
 use llmcuda_model::config::ModelConfig;
@@ -118,7 +119,14 @@ fn run_serving(
     )
     .map_err(|e| e.to_string())?;
     let attention_blocks = TOTAL_CONTEXT / cache.attention_block_size();
-    let mut worker = Worker::new(WorkerId(0), 0, cache, scheduler, attention_blocks, WIDTH);
+    let mut worker = Worker::new(
+        WorkerId(0),
+        DeviceId::cuda(0),
+        cache,
+        scheduler,
+        attention_blocks,
+        WIDTH,
+    );
     let serving = ServingConfig {
         speculation,
         dflash_gguf: matches!(speculation, Speculation::DFlash).then(dflash_path),

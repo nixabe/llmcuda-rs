@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use llmcuda_cache::CacheConfig;
+use llmcuda_engine::DeviceId;
 use llmcuda_engine::{SamplingParams, ServingConfig, Worker, WorkerId};
 use llmcuda_model::ModelConfig;
 use llmcuda_sched::config::SchedulerConfig;
@@ -43,7 +44,14 @@ fn main() -> ExitCode {
     let sched = SchedulerConfig::with_defaults(4096, cache.attention_block_size(), width as u32)
         .expect("serving budget satisfies the starvation gate");
     let attention_blocks = 393_216 / cache.attention_block_size();
-    let mut worker = Worker::new(WorkerId(0), 0, cache, sched, attention_blocks, width as u32);
+    let mut worker = Worker::new(
+        WorkerId(0),
+        DeviceId::cuda(0),
+        cache,
+        sched,
+        attention_blocks,
+        width as u32,
+    );
     info!("binding worker0 to visible CUDA device 0");
     if let Err(error) = worker.bind_device(&path, model.clone(), ServingConfig::new(PROMPT)) {
         error!("worker binding failed: {error}");

@@ -7,17 +7,17 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
-# The server and both quality tools drive the CUDA engine; Cargo cannot gate
-# a binary from inside its source, so each says so here. Without `cuda` this
-# crate is its library alone.
+# Cargo cannot gate a binary from inside its source, so each says here what
+# it needs: `serve` is an engine on any backend. Without one this crate is
+# its library alone.
 [[bin]]
 name = "llmcuda"
 path = "src/main.rs"
-required-features = ["cuda"]
+required-features = ["serve"]
 
 [[bin]]
 name = "inkling_quality"
-required-features = ["cuda"]
+required-features = ["serve"]
 
 [[bin]]
 name = "kv_quality"
@@ -26,15 +26,13 @@ required-features = ["cuda"]
 [features]
 default = ["cuda"]
 # The device backends, forwarded to the engine, where they are described.
-# Independent: either, both or neither.
-cuda = [
+# Independent: with both, `--backend` picks one.
+cuda = ["serve", "llmcuda-engine/cuda", "dep:llmcuda-cuda", "dep:cudarc"]
+hip = ["serve", "llmcuda-engine/hip", "dep:llmcuda-hip"]
+# What serving on either backend needs: not to be turned on by itself.
+serve = [
     "cli",
-    "qwen",
     "dep:llmcuda-engine",
-    "llmcuda-engine/cuda",
-    "dep:llmcuda-cuda",
-    "dep:cudarc",
-    # Used by nothing but the binaries this feature gates.
     "dep:tokio-util",
     "dep:tracing",
     "dep:llmcuda-log",
@@ -58,16 +56,6 @@ cuda = [
 # The command line (`cli::Args`) and byte-size parsing, without the engine:
 # what `llmcuda-gui` builds its form from. Light crates only.
 cli = ["dep:clap", "dep:llmcuda-log", "dep:llmcuda-model", "dep:llmcuda-sched"]
-# What only the Qwen-family engine has, which the server's source asks for
-# by this name: `llmcuda-server-hip` builds the same source without it.
-qwen = []
-# Adds the HIP backend to the engine the `cuda` binaries link, for its device
-# inventory. It does not make them serve from it: the server on HIP is this
-# crate's source built as the package `llmcuda-server-hip`, because serving
-# from another backend means linking another engine, which a feature cannot
-# select. Since only the `cuda` binaries link the engine at all, on its own
-# this selects nothing.
-hip = ["llmcuda-engine?/hip"]
 
 [dependencies]
 llmcuda-mcp.workspace = true
@@ -85,7 +73,9 @@ minijinja = { version = "2", optional = true, features = ["json", "preserve_orde
 # `strftime_now` for templates that date their system prompt, in local time
 # as llama.cpp's `common/jinja` formats it.
 chrono = { version = "0.4", optional = true, default-features = false, features = ["clock"] }
+# For the quality tools, which drive a forward directly.
 llmcuda-cuda = { workspace = true, optional = true }
+llmcuda-hip = { workspace = true, optional = true }
 llmcuda-backend = { workspace = true, optional = true }
 # The same spec as llmcuda-engine's, for `kv_quality`'s context and stream.
 cudarc = { version = "0.19.9", optional = true, features = ["driver", "nvrtc", "fallback-dynamic-loading", "cuda-12040"] }

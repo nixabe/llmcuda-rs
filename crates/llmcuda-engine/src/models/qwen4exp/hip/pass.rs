@@ -3,9 +3,9 @@
 
 use std::sync::Arc;
 
-use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use llmcuda_backend::Backend;
-use llmcuda_cuda::Cuda;
+use llmcuda_hip::Hip;
+use llmcuda_hip::{HipBuffer, HipDevice, HipStream};
 use llmcuda_model::config::LayerKind;
 
 use super::{
@@ -17,8 +17,8 @@ impl Qwen4Pass {
     /// A pass of `tokens` positions: grows the model's shared scratch to
     /// cover it.
     pub fn new(
-        _ctx: &Arc<CudaContext>,
-        stream: &Arc<CudaStream>,
+        _ctx: &Arc<HipDevice>,
+        stream: &Arc<HipStream>,
         model: &Qwen4Model,
         tokens: usize,
     ) -> Result<Self, Qwen4Error> {
@@ -33,7 +33,7 @@ impl Qwen4Pass {
         }
         Ok(Self {
             tokens,
-            logits: Cuda::alloc_zeros::<f32>(stream, model.config.vocab_size as usize)
+            logits: Hip::alloc_zeros::<f32>(stream, model.config.vocab_size as usize)
                 .map_err(err)?,
             row_logits: None,
         })
@@ -54,8 +54,8 @@ impl Qwen4Pass {
     /// ([`super::MAX_BATCHED_DECODES`] is one), and refuses.
     pub fn enable_batch(
         &mut self,
-        _ctx: &Arc<CudaContext>,
-        _stream: &Arc<CudaStream>,
+        _ctx: &Arc<HipDevice>,
+        _stream: &Arc<HipStream>,
         _model: &Qwen4Model,
     ) -> Result<(), Qwen4Error> {
         Err(err(
@@ -69,21 +69,21 @@ impl Qwen4Pass {
 
     /// A greedy token chosen on the device: refused, as
     /// [`Self::CHOOSES_GREEDY`] says.
-    pub fn greedy(&mut self, _stream: &Arc<CudaStream>) -> Result<i32, Qwen4Error> {
+    pub fn greedy(&mut self, _stream: &Arc<HipStream>) -> Result<i32, Qwen4Error> {
         Err(err("this build's qwen4exp forward chooses on the host"))
     }
 
     /// [`Self::greedy`] for a batched step: refused, as it is.
     pub fn greedy_batch(
         &mut self,
-        _stream: &Arc<CudaStream>,
+        _stream: &Arc<HipStream>,
         _out: &mut [i32],
     ) -> Result<(), Qwen4Error> {
         Err(err("this build's qwen4exp forward chooses on the host"))
     }
 
     /// No batched step ran: none.
-    pub fn batch_logits(&self) -> Option<&CudaSlice<f32>> {
+    pub fn batch_logits(&self) -> Option<&HipBuffer<f32>> {
         None
     }
 
@@ -91,7 +91,7 @@ impl Qwen4Pass {
     /// [`Self::enable_batch`] is.
     pub fn run_batch(
         &mut self,
-        _stream: &Arc<CudaStream>,
+        _stream: &Arc<HipStream>,
         _model: &Qwen4Model,
         _states: &mut [&mut Qwen4State],
         _tokens: &[u32],
@@ -105,7 +105,7 @@ impl Qwen4Pass {
     /// `max_seq` positions. Grows, never shrinks.
     pub fn reserve(
         &mut self,
-        stream: &Arc<CudaStream>,
+        stream: &Arc<HipStream>,
         model: &Qwen4Model,
         max_seq: usize,
     ) -> Result<(), Qwen4Error> {
@@ -115,7 +115,7 @@ impl Qwen4Pass {
         let s = slot.as_mut().expect("a pass was built");
         if blocks > ix.keep && blocks > s.index_stride {
             let rows = s.tokens.min(super::INDEX_SCORE_ROWS);
-            s.index_scores = Cuda::alloc_zeros::<f32>(stream, rows * blocks).map_err(err)?;
+            s.index_scores = Hip::alloc_zeros::<f32>(stream, rows * blocks).map_err(err)?;
             s.index_stride = blocks;
         }
         Ok(())
@@ -124,7 +124,7 @@ impl Qwen4Pass {
     /// A fresh sequence of up to `max_seq` positions.
     pub fn new_state(
         &self,
-        stream: &Arc<CudaStream>,
+        stream: &Arc<HipStream>,
         model: &Qwen4Model,
         max_seq: usize,
     ) -> Result<Qwen4State, Qwen4Error> {
@@ -138,7 +138,7 @@ impl Qwen4Pass {
         let channels = 2 * kh * d + vh * d;
         let a = c.attention;
         let ix = model.indexer;
-        let f = |len: usize| Cuda::alloc_zeros::<f32>(stream, len).map_err(err);
+        let f = |len: usize| Hip::alloc_zeros::<f32>(stream, len).map_err(err);
         let (mut gdn, mut kv, mut index) = (Vec::new(), Vec::new(), Vec::new());
         // The MTP block is one more attention layer, after the trunk's.
         let kinds = (0..c.num_layers)
@@ -156,8 +156,8 @@ impl Qwen4Pass {
                         .row_bytes(u64::from(a.kv_heads) * u64::from(a.head_dim));
                     let cache = max_seq * row as usize;
                     kv.push((
-                        Cuda::alloc_zeros::<u8>(stream, cache).map_err(err)?,
-                        Cuda::alloc_zeros::<u8>(stream, cache).map_err(err)?,
+                        Hip::alloc_zeros::<u8>(stream, cache).map_err(err)?,
+                        Hip::alloc_zeros::<u8>(stream, cache).map_err(err)?,
                     ));
                     index.push((f((max_seq / ix.block).max(1) * ix.dim)?, f(ix.dim)?));
                 }
@@ -171,7 +171,7 @@ impl Qwen4Pass {
             gdn,
             kv,
             kv_q8: model.kv_q8(),
-            d_position: Cuda::alloc_zeros::<i32>(stream, 2 * MAX_GROUP).map_err(err)?,
+            d_position: Hip::alloc_zeros::<i32>(stream, 2 * MAX_GROUP).map_err(err)?,
             position: 0,
             max_seq,
             engram_history,
@@ -179,7 +179,7 @@ impl Qwen4Pass {
             index,
             images: None,
             mtp: match model.has_mtp() {
-                true => Some(crate::models::qwen4exp::mtp::MtpState::new(stream, model)?),
+                true => Some(super::mtp_state::MtpState::new(stream, model)?),
                 false => None,
             },
             held: Default::default(),
@@ -192,7 +192,7 @@ impl Qwen4Pass {
     }
 
     /// The logits of the last position of the last pass.
-    pub fn logits(&self) -> &CudaSlice<f32> {
+    pub fn logits(&self) -> &HipBuffer<f32> {
         &self.logits
     }
 
@@ -201,7 +201,7 @@ impl Qwen4Pass {
     /// [`Self::logits`].
     pub fn run(
         &mut self,
-        stream: &Arc<CudaStream>,
+        stream: &Arc<HipStream>,
         model: &Qwen4Model,
         state: &mut Qwen4State,
         tokens: &[u32],
@@ -218,10 +218,10 @@ impl Qwen4Pass {
     /// chunks the passes together fill where one pass leaves them mostly
     /// empty, and a host-memory layer's routed experts are copied to the
     /// device once, not once a pass. Only for passes of
-    /// [`MMA_MIN_EXPERT_POSITIONS`] or more; [`Self::reserve_group`] first.
+    /// `MMA_MIN_EXPERT_POSITIONS` or more; [`Self::reserve_group`] first.
     pub fn run_group(
         &mut self,
-        stream: &Arc<CudaStream>,
+        stream: &Arc<HipStream>,
         model: &Qwen4Model,
         state: &mut Qwen4State,
         tokens: &[u32],
@@ -232,7 +232,7 @@ impl Qwen4Pass {
     /// [`Self::run_group`], marking each stage's end in `profile`.
     pub fn run_group_profiled(
         &mut self,
-        stream: &Arc<CudaStream>,
+        stream: &Arc<HipStream>,
         model: &Qwen4Model,
         state: &mut Qwen4State,
         tokens: &[u32],
@@ -255,7 +255,7 @@ impl Qwen4Pass {
     /// shrinks.
     pub fn reserve_group(
         &mut self,
-        stream: &Arc<CudaStream>,
+        stream: &Arc<HipStream>,
         model: &Qwen4Model,
         passes: usize,
     ) -> Result<(), Qwen4Error> {
@@ -272,7 +272,7 @@ impl Qwen4Pass {
     /// produced.
     pub fn run_with_waypoints(
         &mut self,
-        stream: &Arc<CudaStream>,
+        stream: &Arc<HipStream>,
         model: &Qwen4Model,
         state: &mut Qwen4State,
         tokens: &[u32],
@@ -284,7 +284,7 @@ impl Qwen4Pass {
     /// [`Self::run`], marking each stage's end in `profile` when given one.
     pub fn run_profiled(
         &mut self,
-        stream: &Arc<CudaStream>,
+        stream: &Arc<HipStream>,
         model: &Qwen4Model,
         state: &mut Qwen4State,
         tokens: &[u32],
@@ -307,7 +307,7 @@ impl Qwen4Pass {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run_inner(
         &mut self,
-        stream: &Arc<CudaStream>,
+        stream: &Arc<HipStream>,
         model: &Qwen4Model,
         state: &mut Qwen4State,
         tokens: &[u32],

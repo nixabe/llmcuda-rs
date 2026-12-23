@@ -2,10 +2,10 @@
 
 use std::sync::Arc;
 
-use cudarc::driver::CudaStream;
 use llmcuda_backend::Backend;
-use llmcuda_cuda::Cuda;
-use llmcuda_cuda::kernels::gq::{GqKernels, MMA_CHUNK, Q8_1_BLOCK, Q8_1_BYTES};
+use llmcuda_hip::Hip;
+use llmcuda_hip::HipStream;
+use llmcuda_hip::kernels::gq::{GqKernels, MMA_CHUNK, Q8_1_BLOCK, Q8_1_BYTES};
 
 use super::{
     Copied, DOWN_PASSES, INDEX_SCORE_ROWS, MAX_GROUP, Qwen4Error, Qwen4Model, Scratch, err,
@@ -13,7 +13,7 @@ use super::{
 
 impl Scratch {
     pub(super) fn new(
-        stream: &Arc<CudaStream>,
+        stream: &Arc<HipStream>,
         model: &Qwen4Model,
         w: usize,
         index_stride: usize,
@@ -60,9 +60,9 @@ impl Scratch {
         // In q8_1, or in binary16 for the wave-matrix products: two bytes a
         // value, the larger.
         let q8 = ((w * quantized).div_ceil(Q8_1_BLOCK) * Q8_1_BYTES).max(2 * w * quantized);
-        let f = |len: usize| Cuda::alloc_zeros::<f32>(stream, len.max(1)).map_err(err);
-        let i = |len: usize| Cuda::alloc_zeros::<i32>(stream, len.max(1)).map_err(err);
-        let u8s = |len: usize| Cuda::alloc_zeros::<u8>(stream, len.max(1)).map_err(err);
+        let f = |len: usize| Hip::alloc_zeros::<f32>(stream, len.max(1)).map_err(err);
+        let i = |len: usize| Hip::alloc_zeros::<i32>(stream, len.max(1)).map_err(err);
+        let u8s = |len: usize| Hip::alloc_zeros::<u8>(stream, len.max(1)).map_err(err);
         let splits_rows = w.max(256);
         let max_chunks = GqKernels::max_chunks(pairs, e, GqKernels::moe_width(w).max(1))
             .max(GqKernels::max_chunks(pairs, e, 1));
@@ -140,7 +140,7 @@ impl Scratch {
     /// each pass after the first. Grows, never shrinks.
     pub(super) fn grow_group(
         &mut self,
-        stream: &Arc<CudaStream>,
+        stream: &Arc<HipStream>,
         model: &Qwen4Model,
         passes: usize,
     ) -> Result<(), Qwen4Error> {
@@ -156,8 +156,8 @@ impl Scratch {
         let (w, n) = (self.tokens, model.streams.hidden);
         let sh_inter = model.moe[0].shared_gate.rows;
         let pairs = passes * w * k;
-        let f = |len: usize| Cuda::alloc_zeros::<f32>(stream, len).map_err(err);
-        let i = |len: usize| Cuda::alloc_zeros::<i32>(stream, len).map_err(err);
+        let f = |len: usize| Hip::alloc_zeros::<f32>(stream, len).map_err(err);
+        let i = |len: usize| Hip::alloc_zeros::<i32>(stream, len).map_err(err);
         // The old buffer goes before its replacement comes: the card has
         // no room for both.
         self.ids = i(1)?;
@@ -185,12 +185,12 @@ impl Scratch {
         self.sort_work = i(1)?;
         self.sort_work = i(GqKernels::sort_work_len(pairs, e))?;
         let chunks =
-            GqKernels::max_chunks(pairs, e, MMA_CHUNK).max(Cuda::buffer_len(&self.chunks) / 3);
+            GqKernels::max_chunks(pairs, e, MMA_CHUNK).max(Hip::buffer_len(&self.chunks) / 3);
         self.chunks = i(1)?;
         self.chunks = i(3 * chunks)?;
         let (residual, bottleneck) = (
-            Cuda::buffer_len(&self.residual),
-            Cuda::buffer_len(&self.bottleneck),
+            Hip::buffer_len(&self.residual),
+            Hip::buffer_len(&self.bottleneck),
         );
         while self.group_residual.len() + 1 < passes {
             self.group_residual.push(f(residual)?);

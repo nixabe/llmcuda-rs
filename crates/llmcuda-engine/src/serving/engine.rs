@@ -15,7 +15,7 @@ use tracing::{debug, warn};
 
 use llmcuda_cache::config::CacheConfig;
 use llmcuda_cache::radix::{BlockHash, RadixTree};
-use llmcuda_model::ModelConfig;
+use llmcuda_model::{DeviceBackend, ModelConfig};
 use llmcuda_sched::config::SchedulerConfig;
 use llmcuda_sched::error::AdmissionError;
 use llmcuda_sched::request::{NewRequest, RequestId};
@@ -23,11 +23,11 @@ use llmcuda_sched::request::{NewRequest, RequestId};
 use crate::cache::prefix::SequenceChain;
 use crate::cache::shared::SharedPrefixes;
 use crate::cache::snapshots::SequenceSnapshot;
-use crate::cache::{PrefixCache, Prompt};
+use crate::cache::{Held, PrefixCache, Prompt};
 use crate::sampling::SamplingParams;
 use crate::serving::router::{Routed, RouterConfig, RoutingError, WorkerLoad, route};
 use crate::serving::runtime::{DeviceStep, RuntimeError};
-use crate::serving::worker::{ServingConfig, Worker, WorkerExecutionError, WorkerId};
+use crate::serving::worker::{DeviceId, ServingConfig, Worker, WorkerExecutionError, WorkerId};
 use llmcuda_grammar::ToolConstraint;
 
 #[derive(Debug)]
@@ -115,8 +115,13 @@ pub struct Engine {
     /// was unchanged at 12.1 ms, which is why this went unnoticed for so
     /// long — the cost is entirely in the tail. See `docs/BENCHMARKS.md`.
     workers: Vec<Mutex<Worker>>,
-    /// What every worker can resume from.
-    prefixes: SharedPrefixes,
+    /// What the workers of each backend can resume from.
+    ///
+    /// Apart by backend: a snapshot is in the page-locked memory of the
+    /// backend that took it, and in the layout of that backend's caches.
+    prefixes: Vec<(DeviceBackend, SharedPrefixes)>,
+    /// Which of `prefixes` is each worker's.
+    group: Vec<usize>,
     router: RouterConfig,
     /// What names each live sequence's blocks, extended as it generates.
     ///
@@ -151,24 +156,43 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// Build an engine over `device_ordinals`, one worker per device.
+    /// Build an engine over `devices`, one worker per device.
     ///
-    /// All workers share one prefix tree. They share nothing else.
+    /// All workers of one backend share one prefix tree. They share nothing
+    /// else.
     pub fn new(
-        device_ordinals: &[usize],
+        devices: &[DeviceId],
         cache: CacheConfig,
         sched: SchedulerConfig,
         attention_blocks_per_worker: u32,
         gdn_slots_per_worker: u32,
         router: RouterConfig,
     ) -> Self {
-        let workers = device_ordinals
+        let mut prefixes: Vec<(DeviceBackend, SharedPrefixes)> = Vec::with_capacity(1);
+        let group = devices
+            .iter()
+            .map(|device| {
+                let known = prefixes.iter().position(|(b, _)| *b == device.backend);
+                known.unwrap_or_else(|| {
+                    prefixes.push((
+                        device.backend,
+                        SharedPrefixes::new(
+                            cache.attention_block_size(),
+                            cache.gdn_retention_interval(),
+                            attention_blocks_per_worker as usize,
+                        ),
+                    ));
+                    prefixes.len() - 1
+                })
+            })
+            .collect();
+        let workers = devices
             .iter()
             .enumerate()
-            .map(|(i, &ordinal)| {
+            .map(|(i, &device)| {
                 Mutex::new(Worker::new(
                     WorkerId(i as u32),
-                    ordinal,
+                    device,
                     cache.clone(),
                     sched,
                     attention_blocks_per_worker,
@@ -179,11 +203,8 @@ impl Engine {
 
         Self {
             workers,
-            prefixes: SharedPrefixes::new(
-                cache.attention_block_size(),
-                cache.gdn_retention_interval(),
-                attention_blocks_per_worker as usize,
-            ),
+            prefixes,
+            group,
             router,
             request_chains: Mutex::new(HashMap::new()),
             request_refs: Mutex::new(HashMap::new()),
@@ -198,9 +219,18 @@ impl Engine {
         self.workers.len()
     }
 
-    /// The shared prefix cache.
-    pub fn prefix_tree(&self) -> &Arc<RadixTree> {
-        self.prefixes.tree()
+    /// The prefix tree `worker` shares with the others of its backend.
+    ///
+    /// # Panics
+    ///
+    /// If the engine has no such worker.
+    pub fn prefix_tree(&self, worker: WorkerId) -> &Arc<RadixTree> {
+        self.prefixes(worker).tree()
+    }
+
+    /// What `worker` can resume from.
+    fn prefixes(&self, worker: WorkerId) -> &SharedPrefixes {
+        &self.prefixes[self.group[worker.0 as usize]].1
     }
 
     /// Lock one worker.
@@ -223,18 +253,23 @@ impl Engine {
             images: &[],
             blocks: block_hashes,
         };
-        let usable = self
-            .prefixes
-            .held(prompt, req.full_seq_len() as usize)
-            .resume;
-        self.worker_loads(usable, req)
+        self.worker_loads(&self.held(prompt, req), req)
     }
 
-    /// Every worker's load for a request that resumes at `usable`.
-    fn worker_loads(&self, usable: usize, req: &NewRequest) -> Vec<WorkerLoad> {
+    /// What each backend's workers hold of `prompt`, in `prefixes`' order.
+    fn held(&self, prompt: Prompt<'_>, req: &NewRequest) -> SmallVec<[Held; 2]> {
+        self.prefixes
+            .iter()
+            .map(|(_, prefixes)| prefixes.held(prompt, req.full_seq_len() as usize))
+            .collect()
+    }
+
+    /// Every worker's load for a request of which its backend holds `held`.
+    fn worker_loads(&self, held: &[Held], req: &NewRequest) -> Vec<WorkerLoad> {
         self.workers
             .iter()
-            .map(|worker| worker.lock().load_for(usable as u32, req))
+            .zip(&self.group)
+            .map(|(worker, &group)| worker.lock().load_for(held[group].resume as u32, req))
             .collect()
     }
 
@@ -421,10 +456,25 @@ impl Engine {
             images: &placements,
             blocks: chain.hashes(),
         };
-        let held = self.prefixes.held(asked, req.full_seq_len() as usize);
-        let snapshot = self
+        let held = self.held(asked, &req);
+        // One a backend, held until the worker is chosen.
+        let claimed: SmallVec<[_; 2]> = self
             .prefixes
-            .claim(chain.hashes())
+            .iter()
+            .map(|(_, prefixes)| prefixes.claim(chain.hashes()))
+            .collect();
+        let loads = self.worker_loads(&held, &req);
+        let Routed {
+            worker,
+            score,
+            matched_tokens,
+        } = route(&self.router, &loads, req.prompt_tokens, budget)
+            .map_err(|error| EngineExecutionError::Placement(self.routing_failure(error, &req)))?;
+        let group = self.group[worker.0 as usize];
+        let snapshot = claimed
+            .into_iter()
+            .nth(group)
+            .flatten()
             // A snapshot covering the *whole* prompt supplies the first
             // output token through its recorded `next_token`. That inherited
             // token is only right when this request is greedy and the
@@ -440,15 +490,8 @@ impl Engine {
         let resumed = snapshot
             .as_ref()
             .map_or(0, |hold| hold.snapshot().position());
-        let shared = self.prefixes.retention_floor(held.matched);
+        let shared = self.prefixes(worker).retention_floor(held[group].matched);
         chain.set_junction((shared > resumed).then_some(shared));
-        let loads = self.worker_loads(held.resume, &req);
-        let Routed {
-            worker,
-            score,
-            matched_tokens,
-        } = route(&self.router, &loads, req.prompt_tokens, budget)
-            .map_err(|error| EngineExecutionError::Placement(self.routing_failure(error, &req)))?;
         let request = {
             let mut target = self
                 .worker(worker)
@@ -463,7 +506,7 @@ impl Engine {
         let referenced = matched_tokens as usize / self.block_size as usize;
         if referenced > 0 {
             let hashes = chain.hashes()[..referenced].to_vec();
-            self.prefixes.tree().incr_ref_chain(&hashes);
+            self.prefixes(worker).tree().incr_ref_chain(&hashes);
             self.request_refs.lock().insert((worker, request), hashes);
         }
         self.request_chains.lock().insert((worker, request), chain);
@@ -535,7 +578,7 @@ impl Engine {
         };
         self.request_chains.lock().remove(&(worker, request));
         if let Some(hashes) = self.request_refs.lock().remove(&(worker, request)) {
-            self.prefixes.tree().decr_ref_chain(&hashes);
+            self.prefixes(worker).tree().decr_ref_chain(&hashes);
         }
         self.worker(worker)
             .is_some_and(|mut worker| worker.cancel(request))
@@ -611,7 +654,7 @@ impl Engine {
         if let Some(slots) = slots {
             let reserve = self.slot_reserve;
             if !self
-                .prefixes
+                .prefixes(worker)
                 .reclaim_for(worker, reserve, || slots.available())
             {
                 return Ok(false);
@@ -621,7 +664,7 @@ impl Engine {
             snapshot.keep_state();
         }
 
-        self.prefixes.publish(hashes, worker, snapshot);
+        self.prefixes(worker).publish(hashes, worker, snapshot);
         Ok(true)
     }
 
@@ -694,7 +737,7 @@ impl Engine {
             self.request_chains.lock().remove(&(worker, *request));
             let hashes = self.request_refs.lock().remove(&(worker, *request));
             if let Some(hashes) = hashes {
-                self.prefixes.tree().decr_ref_chain(&hashes);
+                self.prefixes(worker).tree().decr_ref_chain(&hashes);
             }
         }
         Ok(())
@@ -731,10 +774,13 @@ impl Engine {
 
 impl core::fmt::Debug for Engine {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let total = |count: fn(&SharedPrefixes) -> usize| -> usize {
+            self.prefixes.iter().map(|(_, p)| count(p)).sum()
+        };
         f.debug_struct("Engine")
             .field("workers", &self.workers.len())
-            .field("prefix_tree_nodes", &self.prefixes.tree().len())
-            .field("shared_snapshots", &self.prefixes.snapshot_count())
+            .field("prefix_tree_nodes", &total(|p| p.tree().len()))
+            .field("shared_snapshots", &total(SharedPrefixes::snapshot_count))
             .field("router", &self.router)
             .finish()
     }
@@ -754,7 +800,7 @@ mod tests {
         // rule 3 requires.
         let sched = SchedulerConfig::with_defaults(4096, cache.attention_block_size(), 3).unwrap();
         Engine::new(
-            &[0, 1, 2],
+            &[DeviceId::cuda(0), DeviceId::cuda(1), DeviceId::cuda(2)],
             cache,
             sched,
             attention_blocks,
@@ -929,17 +975,17 @@ mod tests {
     fn cancellation_removes_a_waiting_request_from_its_worker() {
         let e = engine(1024);
         let hash = 11;
-        e.prefix_tree().insert(&[PrefixBlock {
+        e.prefix_tree(WorkerId(0)).insert(&[PrefixBlock {
             hash,
             block: BlockId(0),
             gdn_snapshot: None,
         }]);
         let placement = e.place(req(77, 2048, 16), &[]).unwrap();
-        e.prefix_tree().incr_ref_chain(&[hash]);
+        e.prefix_tree(WorkerId(0)).incr_ref_chain(&[hash]);
         e.request_refs
             .lock()
             .insert((placement.worker, placement.request), vec![hash]);
-        assert_eq!(e.prefix_tree().ref_count(hash), 1);
+        assert_eq!(e.prefix_tree(WorkerId(0)).ref_count(hash), 1);
         assert!(
             e.worker(placement.worker)
                 .unwrap()
@@ -947,7 +993,7 @@ mod tests {
                 .is_waiting(placement.request)
         );
         assert!(e.cancel(placement.request));
-        assert_eq!(e.prefix_tree().ref_count(hash), 0);
+        assert_eq!(e.prefix_tree(WorkerId(0)).ref_count(hash), 0);
         assert!(
             !e.worker(placement.worker)
                 .unwrap()

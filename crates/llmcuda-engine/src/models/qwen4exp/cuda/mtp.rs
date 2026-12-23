@@ -32,9 +32,9 @@
 //! A sequence with images has no MTP rows: its positions are not the
 //! block's to rotate, and it decodes a token a step.
 //!
-//! The same design as the HIP forward's (`qwen4/hip/mtp.rs`), whose shared
+//! The same design as the HIP forward's (`qwen4exp/hip/mtp.rs`), whose shared
 //! serving runtime drives both. A sequence's MTP state, and the copy a
-//! draft window is taken back to, are shared too (`qwen4/mtp.rs`).
+//! draft window is taken back to, are shared too (`qwen4exp/mtp_state.rs`).
 
 use std::sync::Arc;
 
@@ -185,9 +185,10 @@ impl Qwen4Pass {
         // SAFETY: as `run_inner`'s: prefixes of buffers this pass owns,
         // never freed, not outliving this call; `discard` has no other
         // alias in use while its view is.
-        let mixed = unsafe { crate::device::viewslice::subslice(stream, &self.mixed, 0, t * n) };
+        let mixed =
+            unsafe { crate::device::cuda::viewslice::subslice(stream, &self.mixed, 0, t * n) };
         let mut discard =
-            unsafe { crate::device::viewslice::subslice(stream, &self.discard, 0, t * n) };
+            unsafe { crate::device::cuda::viewslice::subslice(stream, &self.discard, 0, t * n) };
         self.mix(
             stream,
             model,

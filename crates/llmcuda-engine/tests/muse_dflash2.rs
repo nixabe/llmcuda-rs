@@ -37,7 +37,8 @@ use llmcuda_backend::Backend;
 use llmcuda_cache::CacheConfig;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::device::driver_available;
-use llmcuda_engine::models::muse_glimmer::{MAX_VERIFY_ROWS, MuseModel, MusePass, MuseState};
+use llmcuda_engine::DeviceId;
+use llmcuda_engine::models::muse_glimmer::cuda::{MAX_VERIFY_ROWS, MuseModel, MusePass, MuseState};
 use llmcuda_engine::{
     Engine, RouterConfig, SamplingParams, ServingConfig, SnapshotArenaSize, Speculation,
 };
@@ -198,7 +199,7 @@ fn engine_slots(
         .expect("scheduler configuration")
         .with_prefill_slice(cache.gdn_retention_interval());
     let engine = Engine::new(
-        &[0],
+        &[DeviceId::cuda(0)],
         cache,
         sched,
         16_384 / block,

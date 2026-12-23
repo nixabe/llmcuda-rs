@@ -2688,7 +2688,7 @@ impl Scratch {
             // SAFETY: `len <= b.len()` by the caller's `tokens <= self.tokens`,
             // and the whole result is sealed in a `ManuallyDrop` below.
             std::mem::ManuallyDrop::into_inner(unsafe {
-                crate::device::viewslice::subslice(stream, b, 0, len)
+                crate::device::cuda::viewslice::subslice(stream, b, 0, len)
             })
         };
         std::mem::ManuallyDrop::new(Self {
@@ -3589,7 +3589,7 @@ impl GdnBlock {
     /// that read and write a *sequence's own* state, so they cannot be
     /// batched into one kernel call without a device-side index into
     /// `states` that no kernel in this workspace has (see
-    /// `crate::device::viewslice`). They loop instead, one call per sequence, each
+    /// `crate::device::cuda::viewslice`). They loop instead, one call per sequence, each
     /// over a **one-token** slice of the batch buffer — [`GdnKernels::step`]
     /// is a fixed-size `O(value_heads * head_dim^2)` update with no weight
     /// traffic at all, so the loop costs `states.len()` small launches, not
@@ -4069,7 +4069,12 @@ impl GdnBlock {
                 // SAFETY: sequence-major layout partitions the flattened
                 // projection into `states.len()` disjoint chunks.
                 let x = unsafe {
-                    crate::device::viewslice::subslice(stream, &s.qkv, seq * conv_chunk, conv_chunk)
+                    crate::device::cuda::viewslice::subslice(
+                        stream,
+                        &s.qkv,
+                        seq * conv_chunk,
+                        conv_chunk,
+                    )
                 };
                 self.layer_ops.conv1d_advance_state(
                     stream,
@@ -4088,10 +4093,15 @@ impl GdnBlock {
                 // SAFETY: sequence-major layout partitions both flattened buffers
                 // into `states.len()` disjoint chunks of `conv_chunk` elements.
                 let x = unsafe {
-                    crate::device::viewslice::subslice(stream, &s.qkv, offset, conv_chunk)
+                    crate::device::cuda::viewslice::subslice(stream, &s.qkv, offset, conv_chunk)
                 };
                 let mut y = unsafe {
-                    crate::device::viewslice::subslice(stream, &s.conv_raw, offset, conv_chunk)
+                    crate::device::cuda::viewslice::subslice(
+                        stream,
+                        &s.conv_raw,
+                        offset,
+                        conv_chunk,
+                    )
                 };
                 self.layer_ops.conv1d(
                     stream,
@@ -4170,13 +4180,23 @@ impl GdnBlock {
                     // sequence's disjoint contiguous chunk in the flattened
                     // scratch.
                     let q = unsafe {
-                        crate::device::viewslice::subslice(stream, &s.q, seq * key_chunk, key_chunk)
+                        crate::device::cuda::viewslice::subslice(
+                            stream,
+                            &s.q,
+                            seq * key_chunk,
+                            key_chunk,
+                        )
                     };
                     let k = unsafe {
-                        crate::device::viewslice::subslice(stream, &s.k, seq * key_chunk, key_chunk)
+                        crate::device::cuda::viewslice::subslice(
+                            stream,
+                            &s.k,
+                            seq * key_chunk,
+                            key_chunk,
+                        )
                     };
                     let v = unsafe {
-                        crate::device::viewslice::subslice(
+                        crate::device::cuda::viewslice::subslice(
                             stream,
                             &s.v,
                             seq * value_chunk,
@@ -4184,7 +4204,7 @@ impl GdnBlock {
                         )
                     };
                     let decay = unsafe {
-                        crate::device::viewslice::subslice(
+                        crate::device::cuda::viewslice::subslice(
                             stream,
                             &s.log_decay,
                             seq * heads_chunk,
@@ -4192,7 +4212,7 @@ impl GdnBlock {
                         )
                     };
                     let beta = unsafe {
-                        crate::device::viewslice::subslice(
+                        crate::device::cuda::viewslice::subslice(
                             stream,
                             &s.beta,
                             seq * heads_chunk,
@@ -4200,7 +4220,7 @@ impl GdnBlock {
                         )
                     };
                     let mut core = unsafe {
-                        crate::device::viewslice::subslice(
+                        crate::device::cuda::viewslice::subslice(
                             stream,
                             &s.core,
                             seq * value_chunk,
@@ -4298,10 +4318,15 @@ impl GdnBlock {
                 // `s.conv_raw`'s per-token width, checked by `Scratch::new`
                 // against the same `tokens * conv_dim` this loop covers.
                 let x = unsafe {
-                    crate::device::viewslice::subslice(stream, &s.qkv, i * conv_dim, conv_dim)
+                    crate::device::cuda::viewslice::subslice(stream, &s.qkv, i * conv_dim, conv_dim)
                 };
                 let mut y = unsafe {
-                    crate::device::viewslice::subslice(stream, &s.conv_raw, i * conv_dim, conv_dim)
+                    crate::device::cuda::viewslice::subslice(
+                        stream,
+                        &s.conv_raw,
+                        i * conv_dim,
+                        conv_dim,
+                    )
                 };
                 self.layer_ops.conv1d(
                     stream,
@@ -4387,16 +4412,16 @@ impl GdnBlock {
                 // buffer's own per-token width, all checked by
                 // `Scratch::new` against `tokens * width`.
                 let q = unsafe {
-                    crate::device::viewslice::subslice(stream, &s.q, i * key_dim, key_dim)
+                    crate::device::cuda::viewslice::subslice(stream, &s.q, i * key_dim, key_dim)
                 };
                 let k = unsafe {
-                    crate::device::viewslice::subslice(stream, &s.k, i * key_dim, key_dim)
+                    crate::device::cuda::viewslice::subslice(stream, &s.k, i * key_dim, key_dim)
                 };
                 let v = unsafe {
-                    crate::device::viewslice::subslice(stream, &s.v, i * value_dim, value_dim)
+                    crate::device::cuda::viewslice::subslice(stream, &s.v, i * value_dim, value_dim)
                 };
                 let log_decay = unsafe {
-                    crate::device::viewslice::subslice(
+                    crate::device::cuda::viewslice::subslice(
                         stream,
                         &s.log_decay,
                         i * value_heads,
@@ -4404,7 +4429,7 @@ impl GdnBlock {
                     )
                 };
                 let beta = unsafe {
-                    crate::device::viewslice::subslice(
+                    crate::device::cuda::viewslice::subslice(
                         stream,
                         &s.beta,
                         i * value_heads,
@@ -4412,7 +4437,12 @@ impl GdnBlock {
                     )
                 };
                 let mut core_out = unsafe {
-                    crate::device::viewslice::subslice(stream, &s.core, i * value_dim, value_dim)
+                    crate::device::cuda::viewslice::subslice(
+                        stream,
+                        &s.core,
+                        i * value_dim,
+                        value_dim,
+                    )
                 };
                 self.recurrent.step(
                     stream,

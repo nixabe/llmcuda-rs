@@ -3,13 +3,23 @@
 use llmcuda_kernels::muse_vision::{
     PreprocessedMuseImage, image_tokens, pair_tokens, preprocess_image, preprocess_pair,
 };
-use llmcuda_model::{MuseVisionConfig, muse};
+use llmcuda_model::{DeviceBackend, MuseVisionConfig, muse};
 
-use crate::models::BACKEND;
 use crate::models::images::{ImageInput, ImageMarkup, PreprocessedImage, VideoInput, VideoMarkup};
 
 #[derive(Debug)]
-pub(crate) struct MuseImages(pub MuseVisionConfig);
+pub(crate) struct MuseImages {
+    pub(super) tower: MuseVisionConfig,
+    /// Whether the forward it feeds takes video.
+    pub(super) video: bool,
+}
+
+impl MuseImages {
+    pub(crate) fn new(tower: MuseVisionConfig, backend: DeviceBackend) -> Self {
+        let video = muse::features(backend).is_some_and(|features| features.video);
+        Self { tower, video }
+    }
+}
 
 /// Raster patches, under the shared type.
 fn shared(pre: PreprocessedMuseImage) -> PreprocessedImage {
@@ -33,7 +43,7 @@ impl ImageInput for MuseImages {
     }
 
     fn merge(&self) -> u32 {
-        self.0.spatial_merge
+        self.tower.spatial_merge
     }
 
     fn preprocess(
@@ -43,19 +53,17 @@ impl ImageInput for MuseImages {
         height: u32,
         max_tokens: u32,
     ) -> Result<PreprocessedImage, String> {
-        preprocess_image(&self.0, rgb, width, height, max_tokens)
+        preprocess_image(&self.tower, rgb, width, height, max_tokens)
             .map(shared)
             .map_err(|e| e.to_string())
     }
 
     fn tokens(&self, width: u32, height: u32, max_tokens: u32) -> Result<usize, String> {
-        Ok(image_tokens(&self.0, width, height, max_tokens))
+        Ok(image_tokens(&self.tower, width, height, max_tokens))
     }
 
     fn video(&self) -> Option<&dyn VideoInput> {
-        muse::features(BACKEND)
-            .is_some_and(|features| features.video)
-            .then_some(self)
+        self.video.then_some(self)
     }
 }
 
@@ -70,15 +78,15 @@ impl VideoInput for MuseImages {
     }
 
     fn max_frames(&self) -> u32 {
-        self.0.video_max_frames
+        self.tower.video_max_frames
     }
 
     fn merge(&self) -> u32 {
-        self.0.video_cell() / self.0.patch_size
+        self.tower.video_cell() / self.tower.patch_size
     }
 
     fn pair_tokens(&self, width: u32, height: u32) -> usize {
-        pair_tokens(&self.0, width, height)
+        pair_tokens(&self.tower, width, height)
     }
 
     fn preprocess_pair(
@@ -88,7 +96,7 @@ impl VideoInput for MuseImages {
         width: u32,
         height: u32,
     ) -> Result<PreprocessedImage, String> {
-        preprocess_pair(&self.0, first, second, width, height)
+        preprocess_pair(&self.tower, first, second, width, height)
             .map(shared)
             .map_err(|e| e.to_string())
     }

@@ -32,6 +32,7 @@ use crate::models;
 use crate::sampling::SamplingParams;
 use crate::serving::decision::DecisionSpans;
 use crate::serving::runtime::{RuntimeConfig, RuntimeError, RuntimeStep};
+use crate::serving::worker::DeviceId;
 
 /// Answer commands until the handle stops the thread or is gone.
 fn serve(runtime: &mut dyn ModelRuntime, commands: &Receiver<RuntimeCommand>) {
@@ -100,7 +101,7 @@ enum RuntimeCommand {
     Stop,
 }
 
-/// Bounded command handle for a permanently thread-owned CUDA runtime.
+/// Bounded command handle for a permanently thread-owned device runtime.
 pub struct DeviceRuntimeHandle {
     commands: SyncSender<RuntimeCommand>,
     thread: Option<JoinHandle<()>>,
@@ -111,18 +112,19 @@ impl DeviceRuntimeHandle {
     /// Start the device's thread and load the model on it. Returns once the
     /// model is loaded, or with why it could not be.
     pub fn spawn(
-        device_ordinal: usize,
+        device: DeviceId,
         model_path: PathBuf,
         config: ModelConfig,
         runtime: RuntimeConfig,
     ) -> Result<Self, RuntimeError> {
-        let load = models::loader(config.architecture).map_err(RuntimeError::Schema)?;
+        let load =
+            models::loader(config.architecture, device.backend).map_err(RuntimeError::Schema)?;
         let (commands, receiver) = sync_channel::<RuntimeCommand>(1);
         let (ready_tx, ready_rx) = sync_channel::<Result<SnapshotSlots, RuntimeError>>(0);
         let thread = std::thread::Builder::new()
-            .name(format!("llmcuda-gpu-{device_ordinal}"))
+            .name(format!("llmcuda-gpu-{}", device.ordinal))
             .spawn(
-                move || match load(device_ordinal, &model_path, config, runtime) {
+                move || match load(device.ordinal, &model_path, config, runtime) {
                     Ok(mut runtime) => {
                         if ready_tx.send(Ok(runtime.slots())).is_ok() {
                             serve(runtime.as_mut(), &receiver);

@@ -42,20 +42,34 @@
 //! # What is not here
 //!
 //! The shared prefix tree's snapshots (the runtime keeps its own
-//! checkpoints, `qwen4/checkpoint.rs`), a quantized KV cache, a replacement
+//! checkpoints, `checkpoint.rs`), a quantized KV cache, a replacement
 //! n-gram table and host-resident experts: those are the HIP forward's.
 
 mod dflash2;
 mod images;
 mod mtp;
 
+#[path = "../checkpoint.rs"]
+mod checkpoint;
+#[path = "../mtp_state.rs"]
+mod mtp_state;
+#[path = "../placements.rs"]
+mod placements;
+#[path = "../serve.rs"]
+pub(crate) mod serve;
+#[path = "../tower.rs"]
+mod tower;
+
+pub use checkpoint::Qwen4Checkpoint;
 pub use dflash2::{Dflash2, Dflash2Context};
 
 use std::borrow::Cow;
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
 
+use crate::device::cuda as device;
 use crate::models::qwen35moe::block::half::HalfStage;
+use crate::models::qwen35moe::vision::cuda as vision;
 use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream};
 use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
 use llmcuda_cuda::Cuda;
@@ -87,7 +101,8 @@ use crate::models::qwen35moe::block::moe::{MoeBlock, MoeLayerWeights};
 use crate::models::qwen35moe::forward::{RMS_EPS_SUFFIX, ROPE_FREQ_BASE_SUFFIX, moe_block_size};
 use crate::models::qwen35moe::weights::DeviceWeights;
 
-use super::{EngramPlacement, Qwen4Error, err};
+pub use super::EngramPlacement;
+use super::{Qwen4Error, err};
 
 enum EngramTable {
     Device(CudaSlice<u8>),
@@ -919,9 +934,9 @@ pub struct Qwen4State {
     images: Option<images::Images>,
     /// What the MTP block keeps for the sequence besides its caches, which
     /// are the last of `kv` and `index`; `None` without the block.
-    pub(super) mtp: Option<super::mtp::MtpState>,
-    /// What a draft window is taken back to (`qwen4/mtp.rs`).
-    pub(super) held: super::mtp::Held,
+    mtp: Option<mtp_state::MtpState>,
+    /// What a draft window is taken back to (`qwen4exp/mtp_state.rs`).
+    held: mtp_state::Held,
 }
 
 impl Qwen4State {
@@ -1027,10 +1042,11 @@ impl Greedy {
             // SAFETY: row `i` of `logits`, of the two `[rows][ARGMAX_BLOCKS]`
             // scratch arrays and of `out`, all owned by the pass and none
             // used whole while the views are.
-            let row =
-                unsafe { crate::device::viewslice::subslice(stream, logits, i * vocab, vocab) };
+            let row = unsafe {
+                crate::device::cuda::viewslice::subslice(stream, logits, i * vocab, vocab)
+            };
             let mut values = unsafe {
-                crate::device::viewslice::subslice(
+                crate::device::cuda::viewslice::subslice(
                     stream,
                     &self.values,
                     i * ARGMAX_BLOCKS,
@@ -1038,14 +1054,15 @@ impl Greedy {
                 )
             };
             let mut indices = unsafe {
-                crate::device::viewslice::subslice(
+                crate::device::cuda::viewslice::subslice(
                     stream,
                     &self.indices,
                     i * ARGMAX_BLOCKS,
                     ARGMAX_BLOCKS,
                 )
             };
-            let mut out = unsafe { crate::device::viewslice::subslice(stream, &self.out, i, 1) };
+            let mut out =
+                unsafe { crate::device::cuda::viewslice::subslice(stream, &self.out, i, 1) };
             kernels
                 .argmax(stream, &row, vocab, &mut values, &mut indices, &mut out)
                 .map_err(err)?;
@@ -1620,8 +1637,10 @@ impl Qwen4Pass {
         let d_position = Cuda::alloc_zeros::<i32>(stream, 2).map_err(err)?;
         // SAFETY: both views are inside the two-element buffer just
         // allocated and live exactly as long as the state that owns it.
-        let slot_view = unsafe { crate::device::viewslice::subslice(stream, &d_position, 0, 1) };
-        let rope_view = unsafe { crate::device::viewslice::subslice(stream, &d_position, 1, 1) };
+        let slot_view =
+            unsafe { crate::device::cuda::viewslice::subslice(stream, &d_position, 0, 1) };
+        let rope_view =
+            unsafe { crate::device::cuda::viewslice::subslice(stream, &d_position, 1, 1) };
         let engram_history = match &model.engram {
             Some(e) => Some(
                 Cuda::alloc_zeros::<f32>(stream, e.shape.history() * model.streams.wide())
@@ -1642,7 +1661,7 @@ impl Qwen4Pass {
             index,
             images: None,
             mtp: match model.has_mtp() {
-                true => Some(super::mtp::MtpState::new(stream, model)?),
+                true => Some(mtp_state::MtpState::new(stream, model)?),
                 false => None,
             },
             held: Default::default(),
@@ -1796,9 +1815,10 @@ impl Qwen4Pass {
         // never freed (`ManuallyDrop`), and do not outlive this call; no
         // other alias of `discard` is used while the view is, and `mixed` is
         // written only between the blocks' reads of its view.
-        let mixed = unsafe { crate::device::viewslice::subslice(stream, &self.mixed, 0, t * n) };
+        let mixed =
+            unsafe { crate::device::cuda::viewslice::subslice(stream, &self.mixed, 0, t * n) };
         let mut discard =
-            unsafe { crate::device::viewslice::subslice(stream, &self.discard, 0, t * n) };
+            unsafe { crate::device::cuda::viewslice::subslice(stream, &self.discard, 0, t * n) };
 
         // --- the layers ---------------------------------------------------
         let (mut gdn_slot, mut attn_slot) = (0usize, 0usize);
@@ -2273,7 +2293,7 @@ impl Qwen4Pass {
             // SAFETY: row `i` of five `[t][wide]` buffers this pass owns;
             // the views are dropped before the buffers are used whole again.
             let row = |b: &CudaSlice<f32>| unsafe {
-                crate::device::viewslice::subslice(stream, b, i * wide, wide)
+                crate::device::cuda::viewslice::subslice(stream, b, i * wide, wide)
             };
             let normalized = row(&self.engram_normalized);
             let gated = row(&self.engram_gated);
@@ -2336,7 +2356,12 @@ impl Qwen4Pass {
             let (pooled, partial) = &mut index[slot];
             // SAFETY: row `i` of `[t][dim]`.
             let raw = unsafe {
-                crate::device::viewslice::subslice(stream, &self.index_keys, i * ix.dim, ix.dim)
+                crate::device::cuda::viewslice::subslice(
+                    stream,
+                    &self.index_keys,
+                    i * ix.dim,
+                    ix.dim,
+                )
             };
             match &self.step {
                 Some(step) => step.index_pool(
@@ -2376,10 +2401,20 @@ impl Qwen4Pass {
             }
             // SAFETY: row `i` of `[t][heads * dim]` and of `[t][keep]`.
             let mut query = unsafe {
-                crate::device::viewslice::subslice(stream, &self.index_queries, i * width, width)
+                crate::device::cuda::viewslice::subslice(
+                    stream,
+                    &self.index_queries,
+                    i * width,
+                    width,
+                )
             };
             let mut chosen = unsafe {
-                crate::device::viewslice::subslice(stream, &self.index_blocks, i * ix.keep, ix.keep)
+                crate::device::cuda::viewslice::subslice(
+                    stream,
+                    &self.index_blocks,
+                    i * ix.keep,
+                    ix.keep,
+                )
             };
             self.select
                 .index_query(stream, ix, &mut query, &w.q_norm, &state.slot_view, 1)
@@ -2641,7 +2676,7 @@ impl Qwen4Pass {
                     images.first_block,
                     images.blocks,
                     1,
-                    super::images::SECTIONS,
+                    placements::SECTIONS,
                 )
                 .map_err(err)?;
         }
@@ -2691,7 +2726,7 @@ impl Qwen4Pass {
                     0,
                     t,
                     ix.heads,
-                    super::images::SECTIONS,
+                    placements::SECTIONS,
                 )
                 .map_err(err)?;
         }

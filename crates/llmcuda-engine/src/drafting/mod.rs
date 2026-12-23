@@ -1,6 +1,6 @@
 //! Drafting tokens for a target model to verify.
 
-#[cfg(feature = "qwen")]
+#[cfg(feature = "cuda")]
 pub mod dflash;
-#[cfg(feature = "qwen")]
+#[cfg(feature = "cuda")]
 pub mod speculative;

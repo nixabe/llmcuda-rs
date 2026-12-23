@@ -48,13 +48,13 @@ impl Trail {
     }
 
     /// Retain nothing more: a decision request, which nothing resumes.
-    #[cfg(feature = "qwen")]
+    #[cfg(feature = "cuda")]
     pub(crate) fn stop(&mut self) {
         self.stopped = true;
     }
 
     /// The newest snapshot, the parent of the next.
-    #[cfg(feature = "qwen")]
+    #[cfg(feature = "cuda")]
     pub(crate) fn newest(&self) -> Option<&Arc<SequenceSnapshot>> {
         self.newest.as_ref()
     }

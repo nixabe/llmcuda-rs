@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use llmcuda_gguf::GgufFile;
-use llmcuda_model::{ModelConfig, clef};
+use llmcuda_model::{DeviceBackend, ModelConfig, clef};
 
 use crate::DeviceWeights;
 use crate::models::ModelSpec;
@@ -20,6 +20,7 @@ impl ModelSpec for Clef {
 
     fn image_input(
         &self,
+        _backend: DeviceBackend,
         file: &GgufFile,
         config: &ModelConfig,
     ) -> Result<Box<dyn ImageInput>, String> {
@@ -28,6 +29,7 @@ impl ModelSpec for Clef {
 
     fn weight_bytes(
         &self,
+        _backend: DeviceBackend,
         _path: &Path,
         file: &GgufFile,
         config: &ModelConfig,

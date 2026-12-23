@@ -1,7 +1,7 @@
 //! The server as a child process: launch, stop, and its console.
 //!
-//! The GUI never links the engine. It runs the `llmcuda` (or `llmcuda-hip`)
-//! binary with the arguments the form produced, reads both of its streams
+//! The GUI never links the engine. It runs the `llmcuda` binary
+//! with the arguments the form produced, reads both of its streams
 //! line by line, and watches for it to exit. A preflight failure, a driver
 //! fault or a panic ends that process, not this one, and its log stays on
 //! screen; stopping it returns every byte of VRAM and pinned host memory to

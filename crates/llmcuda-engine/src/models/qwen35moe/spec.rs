@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use llmcuda_gguf::GgufFile;
-use llmcuda_model::{Directory, ModelConfig, WeightSchema};
+use llmcuda_model::{DeviceBackend, Directory, ModelConfig, WeightSchema};
 
 use crate::DeviceWeights;
 use crate::models::ModelSpec;
@@ -18,6 +18,7 @@ impl ModelSpec for Qwen35Moe {
 
     fn image_input(
         &self,
+        _backend: DeviceBackend,
         file: &GgufFile,
         config: &ModelConfig,
     ) -> Result<Box<dyn ImageInput>, String> {
@@ -26,6 +27,7 @@ impl ModelSpec for Qwen35Moe {
 
     fn weight_bytes(
         &self,
+        _backend: DeviceBackend,
         _path: &Path,
         file: &GgufFile,
         config: &ModelConfig,

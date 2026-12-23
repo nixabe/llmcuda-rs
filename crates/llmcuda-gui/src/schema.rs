@@ -310,13 +310,13 @@ impl Field {
         if target.takes(known, takes) {
             return None;
         }
-        // Some other build's, or not this model's at all.
+        // The other backend's, or not this model's at all.
         let elsewhere = [DeviceBackend::Cuda, DeviceBackend::Hip]
             .into_iter()
             .find(|&backend| known.features(backend).is_some_and(|f| takes(&f)));
         Some(match (elsewhere, id) {
-            (Some(DeviceBackend::Hip), _) => "the HIP build only",
-            (Some(DeviceBackend::Cuda), _) => "the CUDA build only",
+            (Some(DeviceBackend::Hip), _) => "HIP only",
+            (Some(DeviceBackend::Cuda), _) => "CUDA only",
             (None, "cache_ram") => "a decision model keeps no prefix cache",
             (None, "no_jinja") => "this model needs its chat template",
             (None, _) => "not an option of this model",
@@ -356,8 +356,8 @@ pub struct Target {
     pub architecture: Option<String>,
     /// Whether the model carries a complete MTP head.
     pub mtp: bool,
-    /// Whether the binary is the HIP build; `None` for one that cannot be
-    /// told, a custom binary's.
+    /// Whether it serves on HIP; `None` where that cannot be told, for a
+    /// custom binary.
     pub hip: Option<bool>,
 }
 
@@ -399,6 +399,8 @@ pub fn fields() -> Vec<Field> {
         .get_arguments()
         .filter(|arg| !matches!(arg.get_action(), ArgAction::Help | ArgAction::Version))
         .filter(|arg| !arg.is_hide_set())
+        // The page has its own control for it, beside the binary.
+        .filter(|arg| arg.get_id() != "backend")
         .filter_map(|arg| {
             let long = arg.get_long()?.to_owned();
             let id = arg.get_id().as_str().to_owned();

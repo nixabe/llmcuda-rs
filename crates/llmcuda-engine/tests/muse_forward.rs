@@ -22,7 +22,7 @@ use cudarc::driver::{CudaContext, CudaStream};
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::device::driver_available;
-use llmcuda_engine::models::muse_glimmer::{MuseModel, MusePass, MuseState};
+use llmcuda_engine::models::muse_glimmer::cuda::{MuseModel, MusePass, MuseState};
 use llmcuda_gguf::GgufFile;
 use llmcuda_kernels::compare::compare;
 
@@ -330,7 +330,7 @@ fn a_decode_row_is_the_same_bits_batched_or_alone() {
 ///   holds plain pieces to; and those logits are not the plain prompt's.
 #[test]
 fn given_rows_stand_in_for_embeddings_in_any_piece() {
-    use llmcuda_engine::models::muse_glimmer::EmbedRows;
+    use llmcuda_engine::models::muse_glimmer::cuda::EmbedRows;
     use llmcuda_gguf::GgmlType;
     use llmcuda_kernels::quant;
 

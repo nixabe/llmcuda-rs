@@ -3,14 +3,14 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 
-use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use llmcuda_backend::Backend;
-use llmcuda_cuda::Cuda;
-use llmcuda_cuda::kernels::gdn::GdnKernels;
-use llmcuda_cuda::kernels::gdn_chunked::GdnChunkedKernels;
-use llmcuda_cuda::kernels::gq::{Format, GqKernels};
-use llmcuda_cuda::kernels::qwen4::{EngramShape, Indexer, Qwen4Kernels, Streams};
 use llmcuda_gguf::{GgmlType, GgufFile};
+use llmcuda_hip::Hip;
+use llmcuda_hip::kernels::gdn::GdnKernels;
+use llmcuda_hip::kernels::gdn_chunked::GdnChunkedKernels;
+use llmcuda_hip::kernels::gq::{Format, GqKernels};
+use llmcuda_hip::kernels::qwen4::{EngramShape, Indexer, Qwen4Kernels, Streams};
+use llmcuda_hip::{HipBuffer, HipDevice, HipStream};
 use llmcuda_kernels::quant;
 use llmcuda_model::ModelConfig;
 use llmcuda_model::weights::{Directory, Role, WeightSchema};
@@ -22,7 +22,7 @@ use super::{
 };
 
 struct Loader<'a> {
-    stream: &'a Arc<CudaStream>,
+    stream: &'a Arc<HipStream>,
     file: &'a GgufFile,
     directory: &'a Directory<'a>,
 }
@@ -65,7 +65,7 @@ impl<'a> Loader<'a> {
         let cols = dims[0] as usize;
         let rows = dims[1..].iter().product::<u64>().max(1) as usize;
         self.fetch(bytes);
-        let uploaded = Cuda::upload(self.stream, bytes).map_err(err)?;
+        let uploaded = Hip::upload(self.stream, bytes).map_err(err)?;
         self.done(bytes);
         Ok(Mat {
             bytes: uploaded,
@@ -83,9 +83,9 @@ impl<'a> Loader<'a> {
         Self::check(role, ty)?;
         self.fetch(raw);
         let bytes = if host {
-            Cuda::upload_host_resident(self.stream, raw)
+            Hip::upload_host_resident(self.stream, raw)
         } else {
-            Cuda::upload(self.stream, raw)
+            Hip::upload(self.stream, raw)
         };
         self.done(raw);
         Ok(Mat {
@@ -114,9 +114,9 @@ impl<'a> Loader<'a> {
         values
     }
 
-    fn floats(&self, role: Role, layer: Option<u32>) -> Result<CudaSlice<f32>, Qwen4Error> {
+    fn floats(&self, role: Role, layer: Option<u32>) -> Result<HipBuffer<f32>, Qwen4Error> {
         let values = self.floats_host(role, layer)?;
-        Cuda::upload(self.stream, &values).map_err(err)
+        Hip::upload(self.stream, &values).map_err(err)
     }
 }
 
@@ -235,7 +235,7 @@ fn load_engram(
         norm_key: loader.floats(Role::EngramNormKey, l)?,
         norm_query: loader.floats(Role::EngramNormQuery, l)?,
         norm_conv: loader.floats(Role::EngramNormConv, l)?,
-        conv: Cuda::upload(stream, &conv).map_err(err)?,
+        conv: Hip::upload(stream, &conv).map_err(err)?,
     };
     note(dense, &w.key);
     note(dense, &w.value);
@@ -245,8 +245,8 @@ fn load_engram(
 impl Qwen4Model {
     /// Upload every tensor the trunk reads and compile the kernels.
     pub fn load(
-        ctx: &Arc<CudaContext>,
-        stream: &Arc<CudaStream>,
+        ctx: &Arc<HipDevice>,
+        stream: &Arc<HipStream>,
         file: &Arc<GgufFile>,
         placement: EngramPlacement,
     ) -> Result<Self, Qwen4Error> {
@@ -267,8 +267,8 @@ impl Qwen4Model {
     /// them on the processor; here the device reads them in place). A
     /// layer's stacks are about a fortieth of the weights.
     pub fn load_with_table(
-        ctx: &Arc<CudaContext>,
-        stream: &Arc<CudaStream>,
+        ctx: &Arc<HipDevice>,
+        stream: &Arc<HipStream>,
         file: &Arc<GgufFile>,
         placement: EngramPlacement,
         table: Option<&Arc<GgufFile>>,
@@ -289,8 +289,8 @@ impl Qwen4Model {
     /// [`Self::load_with_table`] for a server: with `mtp`, the MTP block is
     /// loaded too, to draft with ([`Qwen4Pass::draft`](super::Qwen4Pass::draft)).
     pub fn load_serving(
-        ctx: &Arc<CudaContext>,
-        stream: &Arc<CudaStream>,
+        ctx: &Arc<HipDevice>,
+        stream: &Arc<HipStream>,
         file: &Arc<GgufFile>,
         placement: EngramPlacement,
         table: Option<&Arc<GgufFile>>,
@@ -329,7 +329,7 @@ impl Qwen4Model {
     /// for bit. Returns the device bytes the caches take.
     pub fn cache_host_experts(
         &mut self,
-        stream: &Arc<CudaStream>,
+        stream: &Arc<HipStream>,
         slots: usize,
     ) -> Result<usize, Qwen4Error> {
         if !self.expert_cache_takes(slots) {
@@ -353,8 +353,8 @@ impl Qwen4Model {
 
     /// As [`Self::load`], with a configuration the caller has already read.
     pub fn load_with(
-        ctx: &Arc<CudaContext>,
-        stream: &Arc<CudaStream>,
+        ctx: &Arc<HipDevice>,
+        stream: &Arc<HipStream>,
         file: &Arc<GgufFile>,
         config: ModelConfig,
         placement: EngramPlacement,
@@ -363,8 +363,8 @@ impl Qwen4Model {
     }
 
     fn load_inner(
-        ctx: &Arc<CudaContext>,
-        stream: &Arc<CudaStream>,
+        ctx: &Arc<HipDevice>,
+        stream: &Arc<HipStream>,
         file: &Arc<GgufFile>,
         config: ModelConfig,
         placement: EngramPlacement,
@@ -647,7 +647,7 @@ impl Qwen4Model {
                     .max();
                 match bytes {
                     Some(b) => Some(RefCell::new(
-                        Cuda::alloc_zeros::<u8>(stream, b).map_err(err)?,
+                        Hip::alloc_zeros::<u8>(stream, b).map_err(err)?,
                     )),
                     None => None,
                 }

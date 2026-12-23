@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use llmcuda_cache::CacheConfig;
+use llmcuda_engine::DeviceId;
 use llmcuda_engine::{Engine, RouterConfig, SamplingParams, ServingConfig, WorkerId};
 use llmcuda_model::ModelConfig;
 use llmcuda_sched::SchedulerConfig;
@@ -56,7 +57,7 @@ fn main() -> ExitCode {
     let sched = SchedulerConfig::with_defaults(4096, block_size, 3)
         .expect("serving scheduler configuration is valid");
     let mut engine = Engine::new(
-        &[0, 1, 2],
+        &[DeviceId::cuda(0), DeviceId::cuda(1), DeviceId::cuda(2)],
         cache,
         sched,
         393_216 / block_size,

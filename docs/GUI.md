@@ -6,20 +6,21 @@ Zed's GPU-rendered UI framework, as published on crates.io (`gpui` and
 `gpui_platform` 0.3.0).
 
 ```sh
-cargo build --release -p llmcuda-gui -p llmcuda-server       # CUDA host
-cargo build --release -p llmcuda-gui -p llmcuda-server-hip   # AMD host (inkling2_loop and qwen4exp)
+cargo build --release -p llmcuda-gui
+cargo build --release -p llmcuda-server                                        # CUDA host
+cargo build --release -p llmcuda-server --no-default-features --features hip   # AMD host
 ./target/release/llmcuda-gui
 ```
 
-The crate is outside `default-members`, like the HIP packages: a bare
+The crate is outside `default-members`: a bare
 `cargo build` or `cargo test` does not compile GPUI. Its prerequisites are
 GPUI's: on Windows, the Windows SDK (a release build compiles its shaders with
 `fxc.exe`); on Linux, the X11 and Wayland development headers.
 
 ## The server runs as a child process
 
-The GUI does not link the engine. It runs the `llmcuda` (or `llmcuda-hip`)
-binary that sits beside it, with the arguments the form produces, and reads
+The GUI does not link the engine. It runs the `llmcuda` binary
+that sits beside it, with the arguments the form produces, and reads
 both of its output streams. That was chosen over building the engine into the
 GUI's executable for these reasons:
 
@@ -28,9 +29,8 @@ GUI's executable for these reasons:
   and can start it again.
 - **Stopping frees everything.** The engine has no in-process shutdown that
   returns its VRAM and pinned host memory; ending the process does.
-- **Both backends from one GUI.** The HIP server is a separate package because
-  a Cargo feature cannot rename a dependency (see AGENTS.md). Linking would
-  mean two GUI builds; launching means one GUI that runs either binary.
+- **One GUI for every build of the server.** Linking would mean a GUI built
+  for each choice of backends; launching means one that passes `--backend`.
 - **The console is the real console.** What the GUI shows is exactly what
   `llmcuda` prints in a terminal, through `llmcuda_log`'s own formatting.
 
@@ -199,10 +199,12 @@ use. A file from before profiles opens as one profile, `Default`.
 
 ## What has been verified
 
-On Windows 11 with a Radeon RX 9070, in a release build: the window renders;
-the form lists the server's flags and resolves `llmcuda-hip.exe` under Auto;
+On Windows 11 with a Radeon RX 9070, in a release build, when the HIP server
+was still a binary of its own (`llmcuda-hip.exe`; the GUI has not been run
+since it became `llmcuda.exe --backend hip`): the window renders;
+the form lists the server's flags and resolves the binary under Auto;
 the Models page classified a real model folder (two `inkling2_loop` models, a
-`clip` projector, a DSpark drafter); a launch ran `llmcuda-hip.exe` with the
+`clip` projector, a DSpark drafter); a launch ran it with the
 chosen model, streamed its preflight to the Console, and reported its exit
 (the preflight refused the default 393,216-token context as not fitting in
 16 GiB). GPU utilisation and memory from the Windows counters appear in the

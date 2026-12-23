@@ -11,14 +11,14 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::device::Device;
-use crate::device::{Buffer, Context, Stream};
+use super::device::Device;
+use super::device::{Buffer, Context, Stream};
 use llmcuda_backend::Backend;
 use llmcuda_gguf::GgufFile;
 use llmcuda_model::{ModelConfig, VisionConfig};
 
+use super::vision::{VisionForward, load_vision_weights};
 use crate::image::SequenceImage;
-use crate::models::qwen35moe::vision::{VisionForward, load_vision_weights};
 use crate::serving::runtime::RuntimeError;
 
 // One a runtime: nothing is saved by boxing the larger.

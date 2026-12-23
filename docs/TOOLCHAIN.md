@@ -250,13 +250,11 @@ Three mechanisms, each chosen so that CUDA's source is the source:
   whose launch fails by name (`dev::kernel`). A set whose CUDA source is
   plain dialect — the DSpark glue, the Gated DeltaNet scan and chunked
   form — is compiled as the launcher carries it.
-- **The engine and server are packages, not features.** Serving from another
-  backend means linking another engine under the names the source imports,
-  and a Cargo feature cannot rename a dependency. `llmcuda-engine-hip` and
-  `llmcuda-server-hip` have no source: they are `llmcuda-engine`'s and
-  `llmcuda-server`'s, built with `llmcuda-hip` linked in the CUDA crate's
-  place and without the `qwen` feature. The `hip` *feature* of the CUDA
-  engine and server is only the device inventory.
+- **The engine's sources name a device, not a backend.** What both backends
+  run — the whole of `inkling2_loop`, the serving runtimes of `qwen4exp` and
+  `muse-glimmer` — is compiled once for each in the build
+  (`llmcuda-engine/src/device/mod.rs`); the forwards those two have of their
+  own here import `llmcuda-hip` directly.
 
 ### What was run on the model
 
@@ -267,7 +265,7 @@ Three mechanisms, each chosen so that CUDA's source is the source:
 | --- | --- |
 | Kernel differentials | The engine's own test files for the layer ops, fp16 GEMM, low-bit expert GEMMs, Inkling attention and decode glue pass on the card |
 | Forward against the CPU reference | All 48 layer applications, the final state and the logits within the floors the CUDA device is held to; same argmax (`inkling_device_reference`) |
-| Serving | `llmcuda-hip -s 1 -c 200704 --cache-type-k q8_0 --cache-type-v q8_0 --host-embeddings --prefill-chunk 256` loads and answers; a 185,060-token prompt was prefilled and a fact from its first line recalled |
+| Serving | `llmcuda -s 1 -c 200704 --cache-type-k q8_0 --cache-type-v q8_0 --host-embeddings --prefill-chunk 256` loads and answers; a 185,060-token prompt was prefilled and a fact from its first line recalled |
 | Determinism | Greedy output identical across repeats, across a resumed prefix, and between prefill chunks of 256 and 96, on three prompts |
 | Memory | The server's own dedicated memory by the OS counter, at 200,704 positions, q8_0 caches, host embeddings, the drafter and `--mmproj-on-demand`, loaded and idle: 10,641 MiB at `--prefill-chunk 512`, a chunk of 256 156 MiB less and 1,024 321 more; the drafter's 98 MiB Markov table is in mapped host memory (`Backend::upload_host_resident`); 10.4 GiB after short requests, text or image, freed memory going back (`GPU_RESOURCE_CACHE_SIZE`, below). A sequence's caches are allocated at admission for its whole length: during a 188,518-token request the counter read 14.17 GiB in both drafter settings measured, 0.25 GiB apart in what they allocate, so it reads as a ceiling the OS set beside the desktop's 4.3 GiB rather than the process's size |
 | Speed, decode | `bench_inkling <depth> 64 1`, q8_0 caches, ms a step: 11.95–12.05 at 2,048 (three runs), 12.6–13.0 at 32,768, 19.9–20.2 at 196,608. Through the server, 400 tokens after a short prompt: 78.3–78.7 tok/s plain, measured before the commits that took the step from 13.0 ms to 12.0 |
@@ -370,8 +368,8 @@ the card once the n-gram table (10.7 GiB of IQ4_NL, all of the second
 shard) is held off it — `--engram mapped` reads a position's sixteen rows
 through the file's mapping, `host` copies the table into RAM. The next
 size up does not leave room for a cache beside the desktop's share of
-16 GiB. The forward is `llmcuda-engine/src/qwen4/hip`, not the CUDA
-one beside it in `qwen4/cuda`: the file's own block formats are read in place by `gq`,
+16 GiB. The forward is `llmcuda-engine/src/models/qwen4exp/hip`, not the CUDA
+one beside it in `qwen4exp/cuda`: the file's own block formats are read in place by `gq`,
 llama.cpp's `mmvq` / `vecdotq` ported over q8_1 activations for one
 position, and a gfx12 wave-matrix product over the same blocks decoded to
 binary16 for a pass of 16 or more (`gq_mma.h`).
@@ -379,12 +377,12 @@ binary16 for a pass of 16 or more (`gq_mma.h`).
 | | |
 | --- | --- |
 | Kernel differentials | `gq_differential`: the fused mixer steps bit for bit against the launches they replace; every format the set reads in the vector-dot and wave-matrix products, the routed mixture both ways, float products, routing and the expert sort at 256 and 600 experts, the indexer kernels against the ported ones to 36,706 positions |
-| Forward against the CPU reference | `qwen4_reference`: a prefill of 8 and four steps, the logits at cosine 0.983–0.998 to `llmcuda_kernels::qwen4`, argmax equal; 40 positions layer by layer (the wave-matrix paths), every operator at layer 0 to 1.00000, the residual 0.9927 at worst. The device's products round activations as llama.cpp's do and the reference does not |
+| Forward against the CPU reference | `hip_qwen4_reference`: a prefill of 8 and four steps, the logits at cosine 0.983–0.998 to `llmcuda_kernels::qwen4`, argmax equal; 40 positions layer by layer (the wave-matrix paths), every operator at layer 0 to 1.00000, the residual 0.9927 at worst. The device's products round activations as llama.cpp's do and the reference does not |
 | Serving | `llmcuda-hip -m <shard 1> --engram mapped -c 8192 -s 1` loads and answers; a needle at 7,748 tokens (sparse attention) was recalled. `--engram-table <gguf>` serves a table from another file |
 | Serving 200K | `llmcuda-hip -m <shard 1> -c 200704 -s 1 --cache-type-k q8_0 --cache-type-v q8_0 --host-expert-layers 11 --engram host` (plan 14.74 GiB of 15.92). A needle 700 notes into a 187,111-token prompt was recalled; streamed at 187,120 tokens, first token 189.3 s (988 tokens/s), then 72.3 tokens/s for 276 tokens of coherent text — measured before a grant's routed experts ran as one product, and not since. With `-c 131072 --host-expert-layers 8 --prefill-chunk 2048 --cache-ram 8GiB`, a needle 700 notes into a 118,743-token prompt was recalled: first token 79.3–79.5 s (1,494–1,498 tokens/s), then 90.1–90.6 tokens/s |
 | Speed | `bench_muse 512 128 1`, `LLMCUDA_BENCH_CHUNK=512`, wall clock: prefill 0.363 s a piece of 512 (1,409–1,413 tok/s), decode 22.9–23.0 ms a step after a piece of 64; with 32,768 positions claimed in q8_0 caches, a piece 0.41 s and a step 24.1–24.2 ms; with 131,072, 0.52 s and 25.2–25.3 ms. Verify passes of 2 / 3 / 4 / 8 rows 23.6 / 24.9 / 27.0 / 34.7 ms. Against llama.cpp: [BENCHMARKS.md](BENCHMARKS.md#on-hip-one-radeon-rx-9070-ud-iq3_m) |
-| Drafting | Ahead of plain decode where the text is predictable, behind it on prose. Greedy, 300 tokens (400 for copy), `-c 8192 -s 1 --engram mapped`, streamed tokens over the time from the first, two requests a launch, launches in turn; prompts story / chat / code / copy a passage twice / JSON extraction / summary of a 7,037-token document. No drafter, two launches: 117–128 / 121–128 / 122–128 / 127–128 / 122–128 / 116–120 tokens/s. MTP as re-released 2026-12-07, `--spec-draft-n-max 1`: 109–114 / 117–120 / 132–136 / 144 / 143 / 124–126, keeping 71 / 76 / 88 / 95 / 94 / 87% of its drafts; at 2: 95–99 / 106–108 / 116–119 / 168–169 / 131–133 / 120–121, keeping 55–96% (2.1–2.9 tokens a pass), and with `--spec-draft-p-min 0.7` 110–114 / 111–114 / 132–133 / 161 / 145–146 / 119–123; at 3 with p-min 0.7: 95–108 / 108–119 / 120–125 / 169–171 / 142–150 / 120–121. DFlash2, block of 8 (`--spec-draft-n-max 7`) with `--spec-draft-p-min 0.7`: 103–107 / 112 / 128–129 / 220–221 / 150–151 / 107, keeping 86–100% (1.7–6.0 tokens a pass); without the gate 64–65 / 59–60 / 77–78 / 199 / 101–103 / 72–73, keeping 22–89%. The block as first released was last measured before windows took the instance of their width (below), at 2 drafts 60–62 / 60–62 / 65–66 / 87–89 / 72–73 / 67–68 against 59–67 / 64–71 / 74–79 / 109 / 83–87 / 79–82 for the re-release then. Not measured since that change: a 13,795-token prompt at `-c 16384` (114–118 without, DFlash2 52–53 and 77–78 gated; the MTP block does not fit there, plan 16.01 GiB of 15.92) and a 70,656-token prompt at `-c 106496 --cache-type-k q8_0 --cache-type-v q8_0 --host-expert-layers 11` (83–85 without, DFlash2 65–70 gated, MTP at 2 drafts 77–79 gated). A window of 2 / 3 / 4 / 8 rows is 11.6 / 13.8 / 16.0 / 26.3 ms where a step is 8.6 (`bench_qwen4 --windows 10` after 2,048 positions, two runs), and a window with a draft the trunk does not keep is followed by a pass over the rows it does. A window's rows are a pass's, which differ from steps' by rounding (`qwen4_reference`: cosine 0.9948 at the fourth row), so drafted text is not plain decode's text: of the six prompts only the copy matched. The load log's device count: DFlash2 298 MiB and 15 MiB a sequence; the MTP block 466 MiB of weights and 48 MiB more of passes, besides its caches |
-| Host experts, cached | `--host-expert-cache N` keeps N of each host layer's 256 experts on the device, the ones its decode steps selected last (`GqKernels::cache_admit`, `cache_fill`; 33 MiB a layer at 32). The same 199,847-token prompt three times at `-c 200704 -s 1 --cache-type-k q8_0 --cache-type-v q8_0 --engram mapped`, tokens/s after the first token and the plan: 10 host layers and no cache 81–84, 14.81 GiB; 32 cached 92–96, 15.13; 64 cached 97–102, 15.45; 20 host layers with 64 cached 92–97, 13.53; all 40 with 64 cached 86–90, 9.37 GiB (first token after 146–148 s at 10 layers, 169 at 20, 175 at 40). A 70,656-token prompt at `-c 106496` with 11 host layers, two launches each: 83–85, 97–101 at 32 and 102–106 at 64. The text is the same in every one of them, and `qwen4_reference` holds a pass and twelve steps with six layers cached to the logits of the model with every expert on the device, bit for bit. Routing on text, 1,897 steps of the six prompts above: a layer's step repeats 29–49% of the experts of the step before (12% in layer 0, 21% in the last), and the 32 used last hold 56–81% of what layers 1–11 select, the 64 used last 75–91% (layer 0: 33 and 59%) |
+| Drafting | Ahead of plain decode where the text is predictable, behind it on prose. Greedy, 300 tokens (400 for copy), `-c 8192 -s 1 --engram mapped`, streamed tokens over the time from the first, two requests a launch, launches in turn; prompts story / chat / code / copy a passage twice / JSON extraction / summary of a 7,037-token document. No drafter, two launches: 117–128 / 121–128 / 122–128 / 127–128 / 122–128 / 116–120 tokens/s. MTP as re-released 2026-12-07, `--spec-draft-n-max 1`: 109–114 / 117–120 / 132–136 / 144 / 143 / 124–126, keeping 71 / 76 / 88 / 95 / 94 / 87% of its drafts; at 2: 95–99 / 106–108 / 116–119 / 168–169 / 131–133 / 120–121, keeping 55–96% (2.1–2.9 tokens a pass), and with `--spec-draft-p-min 0.7` 110–114 / 111–114 / 132–133 / 161 / 145–146 / 119–123; at 3 with p-min 0.7: 95–108 / 108–119 / 120–125 / 169–171 / 142–150 / 120–121. DFlash2, block of 8 (`--spec-draft-n-max 7`) with `--spec-draft-p-min 0.7`: 103–107 / 112 / 128–129 / 220–221 / 150–151 / 107, keeping 86–100% (1.7–6.0 tokens a pass); without the gate 64–65 / 59–60 / 77–78 / 199 / 101–103 / 72–73, keeping 22–89%. The block as first released was last measured before windows took the instance of their width (below), at 2 drafts 60–62 / 60–62 / 65–66 / 87–89 / 72–73 / 67–68 against 59–67 / 64–71 / 74–79 / 109 / 83–87 / 79–82 for the re-release then. Not measured since that change: a 13,795-token prompt at `-c 16384` (114–118 without, DFlash2 52–53 and 77–78 gated; the MTP block does not fit there, plan 16.01 GiB of 15.92) and a 70,656-token prompt at `-c 106496 --cache-type-k q8_0 --cache-type-v q8_0 --host-expert-layers 11` (83–85 without, DFlash2 65–70 gated, MTP at 2 drafts 77–79 gated). A window of 2 / 3 / 4 / 8 rows is 11.6 / 13.8 / 16.0 / 26.3 ms where a step is 8.6 (`bench_qwen4_hip --windows 10` after 2,048 positions, two runs), and a window with a draft the trunk does not keep is followed by a pass over the rows it does. A window's rows are a pass's, which differ from steps' by rounding (`hip_qwen4_reference`: cosine 0.9948 at the fourth row), so drafted text is not plain decode's text: of the six prompts only the copy matched. The load log's device count: DFlash2 298 MiB and 15 MiB a sequence; the MTP block 466 MiB of weights and 48 MiB more of passes, besides its caches |
+| Host experts, cached | `--host-expert-cache N` keeps N of each host layer's 256 experts on the device, the ones its decode steps selected last (`GqKernels::cache_admit`, `cache_fill`; 33 MiB a layer at 32). The same 199,847-token prompt three times at `-c 200704 -s 1 --cache-type-k q8_0 --cache-type-v q8_0 --engram mapped`, tokens/s after the first token and the plan: 10 host layers and no cache 81–84, 14.81 GiB; 32 cached 92–96, 15.13; 64 cached 97–102, 15.45; 20 host layers with 64 cached 92–97, 13.53; all 40 with 64 cached 86–90, 9.37 GiB (first token after 146–148 s at 10 layers, 169 at 20, 175 at 40). A 70,656-token prompt at `-c 106496` with 11 host layers, two launches each: 83–85, 97–101 at 32 and 102–106 at 64. The text is the same in every one of them, and `hip_qwen4_reference` holds a pass and twelve steps with six layers cached to the logits of the model with every expert on the device, bit for bit. Routing on text, 1,897 steps of the six prompts above: a layer's step repeats 29–49% of the experts of the step before (12% in layer 0, 21% in the last), and the 32 used last hold 56–81% of what layers 1–11 select, the 64 used last 75–91% (layer 0: 33 and 59%) |
 
 **200K on this card.** The trunk and a 200K sequence do not fit beside
 the desktop's ~3.2 GiB, so the configuration above takes the caches to
@@ -426,7 +424,7 @@ each stage of a pass; on this host a record costs the host enough that
 marking every product (about 450 events a step) took a 14.9 ms decode step
 to 36.5 ms of device time, the device waiting for the host. A product's
 cost was measured instead by running it ten extra times a step and
-differencing the unprofiled wall time `bench_qwen4` prints last.
+differencing the unprofiled wall time `bench_qwen4_hip` prints last.
 
 ### `muse-glimmer` on this card
 
@@ -436,7 +434,7 @@ matrices on the card (12,031 MiB by the device's count), the token
 embedding (0.70 GiB of Q4_K) read through the file's mapping, a row a
 position. `UD-Q4_K_XL`, which the CUDA forward is measured on, is 14.61
 GiB and does not fit beside the desktop's share. The forward is
-`llmcuda-engine/src/muse/hip`, not the CUDA one in `muse/cuda`: the
+`llmcuda-engine/src/models/muse_glimmer/hip`, not the CUDA one in `muse_glimmer/cuda`: the
 quants that fit mix IQ2_S, IQ3_XXS, IQ3_S and the K formats within one
 layer (`attn_q` Q4_K beside `attn_gate` IQ3_XXS), which the CUDA
 forward's load-time stacking and its Q4_K/IQ4_XS kernels cannot take. So
@@ -458,13 +456,13 @@ positions fit; the rings stay binary16.
 | | |
 | --- | --- |
 | Kernel differentials | `gq_muse_differential`: the row norms and the post-norm residual (max-abs within 8e-7 of the scale), the heads' norms and rotation at position 600,121 with the ring append and at a q8_0 linear cache (the queries within one binary16 step, the cache rows exact), the attention of a 40-row prefill piece across the ring's wrap and of a decode step's rows of three sequences at depths 1, 300 and 5,000, binary16 and q8_0 (within 3.3e-4 of the scale), each decode row the same bits launched alone, and the cap and argmax |
-| Forward against the CPU reference | `muse_reference`: a prefill piece of 32 (the wave matrix multiply) and four decode steps (the vector dots) against `llmcuda_kernels::muse` over the file's matrices dequantized to fp32, free-running from the embedding: the residual stream after every one of the 52 layers at cosine 0.99998 at worst, every position's logits at 0.99888 or better, the argmax the same at all five |
-| A row's bits | `muse_steps`: eight steps of one sequence, against the same tokens as the rows of verify passes of 2, 3, 4 and 8, as eight of the sixteen rows of a pass over two sequences, and decoded beside two others: every row's logits the plain step's, bit for bit. Run on UD-IQ3_M and on both GSQ-RCO files: this forward asks for the wide vector-dot product in every format it reads (`WideFormats::All`) |
+| Forward against the CPU reference | `hip_muse_reference`: a prefill piece of 32 (the wave matrix multiply) and four decode steps (the vector dots) against `llmcuda_kernels::muse` over the file's matrices dequantized to fp32, free-running from the embedding: the residual stream after every one of the 52 layers at cosine 0.99998 at worst, every position's logits at 0.99888 or better, the argmax the same at all five |
+| A row's bits | `hip_muse_steps`: eight steps of one sequence, against the same tokens as the rows of verify passes of 2, 3, 4 and 8, as eight of the sixteen rows of a pass over two sequences, and decoded beside two others: every row's logits the plain step's, bit for bit. Run on UD-IQ3_M and on both GSQ-RCO files: this forward asks for the wide vector-dot product in every format it reads (`WideFormats::All`) |
 | q8_0 caches | Twelve greedy tokens the same as with binary16 caches; the first step's logits at cosine 0.99996 |
 | Serving | `llmcuda-hip -m <file> -c 262144 -s 1 --cache-type-k q8_0 --cache-type-v q8_0 --prefill-chunk 512` plans 14.30 GiB of 15.92 (the pass 0.20 GiB, as `MusePass::scratch_bytes` counts it and the device's count agrees: 204 MiB), and held 14,381 MiB by the OS counter during a long prefill, 13 MiB of shared memory beside it: nothing paged. With other programs holding 2.2 GiB, 404 MiB of a 250,000-position `bench_muse` was in shared memory and a step took 43 ms. A prompt of 248,578 tokens (`tools/serving/long_needles.py --tokens 250000 --needles 3`, Firefox and the desktop running) gave its first token after 266.1 s (934 tok/s over the whole prompt), recalled all three passphrases, at 2%, 50% and 98% of its depth, and decoded at 39.2–39.4 tok/s there; each later question resumed from the cached prefix and gave its first token in 0.5–0.7 s, and the last, the three in order and a story, 300 tokens in all, ran at 37.2 tok/s. One request each, not a soak |
 | Speed | `bench_muse 512 32 1`, `LLMCUDA_BENCH_CHUNK=512`, wall clock: prefill 1.29–1.39 s a piece of 512 (369–396 tok/s), decode 32.0–33.2 ms a step after it; with 32,768 positions claimed in q8_0 caches, a piece 1.43 s and a step 33.6 ms; with 131,072, 1.64–1.76 s and 35.2–35.7 ms (two runs). Prefill is the `gq` wave-matrix products', bound by decoding the low-bit weights (["What bounds a kernel here"](#what-bounds-a-kernel-here)) |
-| DFlash2 drafter | `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` through `muse/hip/dflash2.rs`. `muse_dflash2` (llmcuda-engine-hip), 64 greedy tokens of a list of capitals: all the plain run's in 13 steps against 64; three requests with `--spec-dflash-batched`, all 64 each, 21 steps against 64. Served at `-c 131072 -s 1`, q8_0 caches, `tools/serving/spec_decode.py --max-tokens 256`, `--prefill-chunk 512` (without it the plan is 15.75 GiB and the driver pages: about a tenth slower), two rounds, tok/s for code / arithmetic / summary / list / prose: plain 43.7 for each; at `--spec-draft-n-max 2` 76.1 / 73.4 / 92.2 / 76.6 / 60.6 (1.39–2.11×); at 3, the default, 81.6 / 87.1 / 111.4 / 87.1 / 60.6 (1.39–2.55×); at 5, 75.7 / 85.1 / 125.3 / 83.5 / 53.0; at 7, 79.5 / 87.9 / 151.7 / 85.2 / 52.1 (1.19–3.48×). At `-c 32768`, with the split pick and the stacked gate and up, three drafts give medians of 82.4 / 88.4 / 112.3 / 88.2 / 61.3 over three servers; `--spec-draft-n-max 7 --spec-draft-p-min 0.5` gave 80.3 / 91.3 / 157.5 / 89.8 / 60.6 (one server), and a cut at 0.7, or five drafts at 0.6, less on every prompt. All twenty texts are the plain ones |
-| Vision tower | `mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf` or `-Q4_K_M`, through `muse/hip/vision.rs` (`gq::GqMuseVision` and `gq` products in the file's formats). Kernels (`gq_muse_vision_differential`): LayerNorm and biases within 5e-7, the rotated heads within a binary16 step, global and windowed attention over a 36 × 34 grid cosine 1.0000000 (max-abs 1.7e-4 of the largest), the merge exact. The tower (`muse_vision`, 34 × 12 patches) against the reference in fp32: Q8_0, 0.999957 whole, rows 0.999998 at the median and 0.990 at the worst; Q4_K_M, 0.999857 and 0.9985. The worst rows are where the tower's residual grows a few channels to ~2e5 and the last norm passes on rounding's choice; llama.cpp disagrees with itself there (flash attention on against off, a row at 0.37). An encode of 408 patches 79 ms (Q8_0), 129 ms (Q4_K_M). Served at `-c 65536`: a 640 × 420 picture of three coloured shapes and "HELLO 42" described right, shapes, colours, places and text, and again with red and blue swapped. Fits with one slot and q8_0 caches: 131,072 positions beside the Q8_0 projector (15.61 GiB planned), 196,608 beside Q4_K_M (15.68); not beside the drafter |
+| DFlash2 drafter | `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` through `muse_glimmer/hip/dflash2.rs`. `hip_muse_dflash2`, 64 greedy tokens of a list of capitals: all the plain run's in 13 steps against 64; three requests with `--spec-dflash-batched`, all 64 each, 21 steps against 64. Served at `-c 131072 -s 1`, q8_0 caches, `tools/serving/spec_decode.py --max-tokens 256`, `--prefill-chunk 512` (without it the plan is 15.75 GiB and the driver pages: about a tenth slower), two rounds, tok/s for code / arithmetic / summary / list / prose: plain 43.7 for each; at `--spec-draft-n-max 2` 76.1 / 73.4 / 92.2 / 76.6 / 60.6 (1.39–2.11×); at 3, the default, 81.6 / 87.1 / 111.4 / 87.1 / 60.6 (1.39–2.55×); at 5, 75.7 / 85.1 / 125.3 / 83.5 / 53.0; at 7, 79.5 / 87.9 / 151.7 / 85.2 / 52.1 (1.19–3.48×). At `-c 32768`, with the split pick and the stacked gate and up, three drafts give medians of 82.4 / 88.4 / 112.3 / 88.2 / 61.3 over three servers; `--spec-draft-n-max 7 --spec-draft-p-min 0.5` gave 80.3 / 91.3 / 157.5 / 89.8 / 60.6 (one server), and a cut at 0.7, or five drafts at 0.6, less on every prompt. All twenty texts are the plain ones |
+| Vision tower | `mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf` or `-Q4_K_M`, through `muse_glimmer/hip/vision.rs` (`gq::GqMuseVision` and `gq` products in the file's formats). Kernels (`gq_muse_vision_differential`): LayerNorm and biases within 5e-7, the rotated heads within a binary16 step, global and windowed attention over a 36 × 34 grid cosine 1.0000000 (max-abs 1.7e-4 of the largest), the merge exact. The tower (`hip_muse_vision`, 34 × 12 patches) against the reference in fp32: Q8_0, 0.999957 whole, rows 0.999998 at the median and 0.990 at the worst; Q4_K_M, 0.999857 and 0.9985. The worst rows are where the tower's residual grows a few channels to ~2e5 and the last norm passes on rounding's choice; llama.cpp disagrees with itself there (flash attention on against off, a row at 0.37). An encode of 408 patches 79 ms (Q8_0), 129 ms (Q4_K_M). Served at `-c 65536`: a 640 × 420 picture of three coloured shapes and "HELLO 42" described right, shapes, colours, places and text, and again with red and blue swapped. Fits with one slot and q8_0 caches: 131,072 positions beside the Q8_0 projector (15.61 GiB planned), 196,608 beside Q4_K_M (15.68); not beside the drafter |
 
 The file is Unsloth's: a requantization for this card from the Q8_0
 diverged from Q8_0 more than it does (mean KL 0.0592 against 0.0381) and
@@ -477,7 +475,7 @@ measurements.
 `-IQ2_S` (ISTA-DASLab's) hold 9.24 and 8.47 GiB on the card and run on the
 same forward; they mix fourteen formats, among them IQ1_S, IQ1_M and Q2_0,
 and name their tokenizer's split `llama4`, the same split as `inkling2`.
-`muse_reference` on IQ3_XXS: worst residual cosine 0.99999, logits 0.99984,
+`hip_muse_reference` on IQ3_XXS: worst residual cosine 0.99999, logits 0.99984,
 argmax the same at all five; not run on IQ2_S. What the room buys, by the
 server's own plan with `-s 1`, q8_0 caches, `--prefill-chunk 512` and the
 Q4_K_M drafter, of 15.92 GiB; every one that fits was started and answered
@@ -499,7 +497,7 @@ from Q8_0 by KL, level on the tasks tried.
 **Which formats go wide is the model's choice.** The wide product and the
 narrow ones add a row's floats in different orders. `GqKernels::new` keeps
 the four formats `qwen4exp` was verified with; sending its Q8_0 matrices
-wide as well failed two of `qwen4_reference`'s tests by rounding.
+wide as well failed two of `hip_qwen4_reference`'s tests by rounding.
 
 Not done: more than one slot at depth, and images at 262,144 positions
 beyond one text request.
@@ -591,7 +589,7 @@ not from the roofline.
   eight pairs that held one. At the narrowest of 1, 2, 3, 4 and 8 columns
   that holds the pass (`fit_width`), and a pair a chunk up to eight rows,
   a window of 2 / 3 / 4 / 8 rows went from 19.2 / 21.3 / 23.2 / 29.3 ms to
-  12.1 / 14.3 / 16.5 / 27.2 (`bench_qwen4 --windows 10`, two interleaved
+  12.1 / 14.3 / 16.5 / 27.2 (`bench_qwen4_hip --windows 10`, two interleaved
   rounds, a step 8.6–8.7 and a 512-row pass unchanged), and to 11.6 /
   13.8 / 16.0 / 26.3 with the last row's logits no longer made twice.
 - **A wave-matrix product over low-bit weights is bound by decoding
@@ -644,7 +642,7 @@ Measured and not kept:
 | 128 weight rows a wave (eight operands by two token tiles) for IQ2_S at 32-slot tiles | Gate and up 2.75 → 3.84 s over a prefill of 8,192 at chunk 1,024, two pairs: 26 scratch accesses, eight operands' unpacks past the register file, four at a time as well |
 | The grouped GEMM's activations stored tile-major, 16 slots by 16 elements contiguous, by the gather and the activation kernel | Gate and up 2.67 s against 2.68 and down 1.94 against 1.96, one run: those loads were in cache already |
 | The 256-row block at 128-slot tiles | IQ2_S gate and up 2.87–2.89 s against 2.84–2.88, and Q2_0 and NVFP4 down 2.99 against 1.59–1.61, chunk 2,048, two pairs |
-| `qwen4exp`'s dense wave-matrix product (`gq_mma_dense`, 64 tokens by 32 rows a wave) at 128 tokens by 16 rows, and at 32 by 64 | `bench_qwen4 --depth 4096 --pass 512 --group 4`, two interleaved pairs each: 1,867–1,877 positions/s and 1,747–1,749 against 1,958–1,964. Its loops' operands are in registers as it is |
+| `qwen4exp`'s dense wave-matrix product (`gq_mma_dense`, 64 tokens by 32 rows a wave) at 128 tokens by 16 rows, and at 32 by 64 | `bench_qwen4_hip --depth 4096 --pass 512 --group 4`, two interleaved pairs each: 1,867–1,877 positions/s and 1,747–1,749 against 1,958–1,964. Its loops' operands are in registers as it is |
 | `gq`'s shared-decode prefill block at other shapes (`bench_muse 512`, chunk 512, before the wider decoding: 0.439 s) | Four waves of 128 tokens by 32 rows 2.52 s, 64 tokens by 80 rows 2.66 (both spill); 64 by 48 0.55; four waves of 64 by 64, one or two row tiles, 0.55 and 0.49; sixteen of 32 by 64 0.45; one row tile 0.48. Sixteen waves of 64 over one row tile at 2,048 tokens, 2.24 s against 1.49 |
 | Activations in 16 by 16 tiles for it | 0.418 s against 0.406: faster into `attn_output`, slower into the small matrices |
 | `muse-glimmer`'s shared-decode prefill attention (`gm_attn_wide`) at other shapes, 250,000 positions, all thirteen full layers | Eight rows a block 351 ms, sixteen 306; sixteen, each step decoded twice, 345; two rows a wave 336–343, its accumulators past a wave's registers. It is bound by instructions: about 480 issue cycles a step a row, 256 of them the sixteen multiplies |
@@ -653,7 +651,7 @@ Measured and not kept:
 | A dense product's activations asked for a step ahead, or a turn's loads at constant offsets from one address | `bench_muse 512 4 1`, same bits: 930–936 tok/s ahead (971–973 with the weights loaded late) and 994–1,001 at constant offsets, against 1,405–1,421. The look-ahead's operands do not fit a wave's 192 registers and spill inside the loop (329–364 scratch instructions); why the offsets lose was not looked into |
 | `muse-glimmer`'s query and key kernel (`gm_qk`) as nine groups of four heads, not one of 36 | A step level, 23.33–23.46 ms against 23.34–23.51, three interleaved pairs. All the step's small kernels are 1.3 ms of it (each kind skipped in turn), an empty launch 1.2 µs of its 570 |
 | Two steps' activations loaded together in it | 0.93 s against 0.38: spills |
-| Two, four or eight waves a block in `gq`'s dense product at 2, 4 and 8 columns, as its one-column instance has eight | A window of 2 / 4 / 8 rows 12.5 / 17.3 / 30.4 ms at two waves, 13.4 / 18.9 / 32.8 at four and 14.7 / 20.0 / 35.8 at eight, against 12.6 / 17.2 / 28.9 at one (`bench_qwen4 --windows 10`, one run each beside two of the baseline) |
+| Two, four or eight waves a block in `gq`'s dense product at 2, 4 and 8 columns, as its one-column instance has eight | A window of 2 / 4 / 8 rows 12.5 / 17.3 / 30.4 ms at two waves, 13.4 / 18.9 / 32.8 at four and 14.7 / 20.0 / 35.8 at eight, against 12.6 / 17.2 / 28.9 at one (`bench_qwen4_hip --windows 10`, one run each beside two of the baseline) |
 | Expert chunks of two pairs, or of the window's rows, for a window of up to eight rows | 12.6 / 17.7 / 27.0 ms and 12.6 / 17.2 / 28.9 at 2 / 4 / 8 rows against 12.3 / 16.5 / 27.3 a pair a chunk: a window's pairs seldom share an expert |
 | Starting the drafter's context at the prompt's last `--ctx-size-draft` rows, the rows before them never computed | First token after 356 s against 320–367 at 188,518 tokens; the context's cost was not what made that prefill slow |
 
@@ -673,7 +671,7 @@ Measured and not kept:
   own operations (`qwen4`) and `gq`, above; `muse-glimmer` on `gq` and
   `gq::GqMuse`.
 - **`muse-glimmer`'s drafter.** The DFlash2 drafter is the CUDA forward's
-  (`muse/cuda/dflash2.rs`, on that backend's tensor-core kernels over
+  (`muse_glimmer/cuda/dflash2.rs`, on that backend's tensor-core kernels over
   Q4_K); here `--spec-type spec-dflash` is refused at preflight.
 - **Every bound has to be re-established.** The WHY and WHY NOT lists in
   [BENCHMARKS.md](BENCHMARKS.md) were measured on sm_75. Which of those
@@ -705,19 +703,19 @@ Measured and not kept:
 cargo test --release -p llmcuda-hip                                  # conformance, dialect and kernel differentials, on device 0
 cargo run --release -p llmcuda-hip --bin hip_probe                   # inventory and the streaming ceiling
 cargo run --release -p llmcuda-engine --bin backends --features hip  # every backend in the build, through the contract
-cargo build --release -p llmcuda-server-hip                          # the server: target/release/llmcuda-hip
-LLMCUDA_INKLING_MODEL=<file> cargo test --release -p llmcuda-engine-hip --test inkling_device_reference
+cargo build --release -p llmcuda-server --no-default-features --features hip   # the server: target/release/llmcuda
+LLMCUDA_INKLING_MODEL=<file> cargo test --release -p llmcuda-engine --no-default-features --features hip --test inkling_device_reference
 
 cargo run --release -p llmcuda-hip --bin hip_launch                  # what a launch, a wait, a replay and a small copy cost
 cargo run --release -p llmcuda-hip --bin hip_wmma                    # the wave matrix multiply alone, and with each operand loaded each way
 cargo run --release -p llmcuda-hip --bin hip_hgemm                   # the prefill GEMM over Q8_0 as stored and in records, every plan
-cargo build --release -p llmcuda-engine-hip --bins                   # bench_inkling, bench_inkling_dg, bench_inkling_attn on HIP
+cargo build --release -p llmcuda-engine --no-default-features --features hip --bins   # bench_inkling, bench_inkling_dg, bench_inkling_attn, bench_muse, bench_qwen4_hip
 LLMCUDA_MODEL=<file> LLMCUDA_CACHE_TYPE_K=q8_0 LLMCUDA_CACHE_TYPE_V=q8_0 LLMCUDA_HOST_EMBEDDINGS=1 \
   LLMCUDA_BENCH_CHUNK=256 target/release/bench_inkling 2048 64 1     # LLMCUDA_PROFILE=1 for the stages
 LLMCUDA_HIP_ASM_DIR=<dir> target/release/bench_inkling_dg            # and each kernel source's assembly in <dir>
 
-LLMCUDA_QWEN4_MODEL=<shard 1> cargo test --release -p llmcuda-engine-hip --test qwen4_reference
-target/release/bench_qwen4 <shard 1> --depth 4096 --pass 512 --steps 32 --engram mapped
+LLMCUDA_QWEN4_MODEL=<shard 1> cargo test --release -p llmcuda-engine --no-default-features --features hip --test hip_qwen4_reference
+target/release/bench_qwen4_hip <shard 1> --depth 4096 --pass 512 --steps 32 --engram mapped
 ```
 
 On a host with no HIP runtime the tests skip with a printed message and

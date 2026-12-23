@@ -1,7 +1,7 @@
 //! The n-gram hash embedding.
 
 use llmcuda_backend::Backend;
-use llmcuda_cuda::Cuda;
+use llmcuda_hip::Hip;
 
 use super::{EngramTable, EngramWeights, NO_LAYER, Qwen4Error, Qwen4Model, Qwen4State, Run, err};
 
@@ -69,7 +69,7 @@ impl Run<'_> {
             &rows,
             &mut self.s.host_rows,
         );
-        Cuda::copy_from_host(self.stream, &self.s.host_rows, &mut self.s.engram_emb, 0)
+        Hip::copy_from_host(self.stream, &self.s.host_rows, &mut self.s.engram_emb, 0)
             .map_err(err)?;
         (self.on)("ple_embd", NO_LAYER, &self.s.engram_emb);
 

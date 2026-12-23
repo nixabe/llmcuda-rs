@@ -36,7 +36,7 @@ use std::sync::Arc;
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::device::{DeviceInfo, driver_available};
-use llmcuda_engine::models::qwen4exp::{EngramPlacement, Qwen4Model, Qwen4Pass};
+use llmcuda_engine::models::qwen4exp::cuda::{EngramPlacement, Qwen4Model, Qwen4Pass};
 use llmcuda_kernels::compare::compare;
 use llmcuda_kernels::qwen4;
 

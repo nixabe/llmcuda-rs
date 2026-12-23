@@ -1,11 +1,11 @@
 //! One pass's launches: the products every block shares, the walk over
 //! the layers, and the stream mixers around each block.
 
-use cudarc::driver::CudaSlice;
 use llmcuda_backend::Backend;
-use llmcuda_cuda::Cuda;
-use llmcuda_cuda::kernels::gq::{Activations, Injection, MMA_ROWS, Span};
-use llmcuda_cuda::kernels::qwen4::Streams;
+use llmcuda_hip::Hip;
+use llmcuda_hip::HipBuffer;
+use llmcuda_hip::kernels::gq::{Activations, Injection, MMA_ROWS, Span};
+use llmcuda_hip::kernels::qwen4::Streams;
 use llmcuda_model::weights::Role;
 
 use super::{
@@ -25,7 +25,7 @@ impl Run<'_> {
     /// All of `b`, for a launch: borrowed from the buffer, not from the
     /// run, so that a launch can read one of the scratch's buffers while a
     /// shared kernel is handed another to write.
-    pub(super) fn a<'b, T: llmcuda_backend::Element>(&self, b: &'b CudaSlice<T>) -> Span<'b> {
+    pub(super) fn a<'b, T: llmcuda_backend::Element>(&self, b: &'b HipBuffer<T>) -> Span<'b> {
         Span::of(b, self.stream)
     }
 
@@ -140,7 +140,7 @@ impl Run<'_> {
         &mut self,
         state: &mut Qwen4State,
         tokens: &[u32],
-        logits: &mut CudaSlice<f32>,
+        logits: &mut HipBuffer<f32>,
         kept: bool,
     ) -> Result<(), Qwen4Error> {
         let (t, m) = (self.t, self.m);
@@ -151,7 +151,7 @@ impl Run<'_> {
             let p = (base + g * t) as i32;
             self.s.host_positions.extend_from_slice(&[p, p]);
         }
-        Cuda::copy_from_host(
+        Hip::copy_from_host(
             self.stream,
             &self.s.host_positions,
             &mut state.d_position,
@@ -269,7 +269,7 @@ impl Run<'_> {
             .ok_or_else(|| err("the token embedding is missing"))?;
         self.s.host_rows.clear();
         Qwen4Model::host_rows(table, m.embd_ty, n, tokens, &mut self.s.host_rows);
-        Cuda::copy_from_host(self.stream, &self.s.host_rows, &mut self.s.embedding, 0)
+        Hip::copy_from_host(self.stream, &self.s.host_rows, &mut self.s.embedding, 0)
             .map_err(err)?;
         if let Some(images) = &state.images {
             images.inject(self.stream, &mut self.s.embedding, at, t, n)?;
@@ -277,7 +277,7 @@ impl Run<'_> {
         // The residual starts as `streams` copies of the embedding: a combine
         // into zeros at weight `2 * sigmoid(0) = 1`.
         let unit = Streams { rank: 0, ..g };
-        Cuda::zero(self.stream, &mut self.s.residual).map_err(err)?;
+        Hip::zero(self.stream, &mut self.s.residual).map_err(err)?;
         self.k
             .q4
             .combine(
@@ -374,7 +374,7 @@ impl Run<'_> {
 
     /// The head's mixer over `residual`, and with `logits` the last
     /// position's logits.
-    fn head(&mut self, logits: Option<&mut CudaSlice<f32>>) -> Result<(), Qwen4Error> {
+    fn head(&mut self, logits: Option<&mut HipBuffer<f32>>) -> Result<(), Qwen4Error> {
         let (t, m) = (self.t, self.m);
         let n = m.streams.hidden;
         self.mark("mixers")?;

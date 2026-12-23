@@ -40,8 +40,14 @@ pub(crate) mod images;
 mod library;
 pub mod vision;
 
+#[path = "../save.rs"]
+mod save;
+#[path = "../serve.rs"]
+pub mod serve;
+
 use std::sync::Arc;
 
+use crate::device::cuda as device;
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
@@ -995,13 +1001,13 @@ impl MusePass {
             // while both buffers are borrowed.
             let (src, mut dst) = unsafe {
                 (
-                    crate::device::viewslice::subslice(
+                    crate::device::cuda::viewslice::subslice(
                         stream,
                         rows.src,
                         rows.src_row * hd,
                         rows.count * hd,
                     ),
-                    crate::device::viewslice::subslice(
+                    crate::device::cuda::viewslice::subslice(
                         stream,
                         &self.h,
                         rows.row * hd,

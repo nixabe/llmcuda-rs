@@ -461,9 +461,10 @@ impl MtpBlock {
         let probs = self.argmax_probs.as_ref().expect("built with lm_head");
         let vocab = lm_head.geometry().vocab;
         for i in 0..self.tokens {
-            let row =
-                unsafe { crate::device::viewslice::subslice(stream, logits, i * vocab, vocab) };
-            let mut out = unsafe { crate::device::viewslice::subslice(stream, probs, i, 1) };
+            let row = unsafe {
+                crate::device::cuda::viewslice::subslice(stream, logits, i * vocab, vocab)
+            };
+            let mut out = unsafe { crate::device::cuda::viewslice::subslice(stream, probs, i, 1) };
             lm_head.argmax_prob(stream, &row, vocab, &mut out)?;
         }
         let host = Cuda::download(stream, probs)?;
@@ -737,10 +738,11 @@ impl MtpBlock {
 
         let vocab = lm_head.geometry().vocab;
         for i in 0..t {
-            let row =
-                unsafe { crate::device::viewslice::subslice(stream, logits, i * vocab, vocab) };
+            let row = unsafe {
+                crate::device::cuda::viewslice::subslice(stream, logits, i * vocab, vocab)
+            };
             let mut values = unsafe {
-                crate::device::viewslice::subslice(
+                crate::device::cuda::viewslice::subslice(
                     stream,
                     self.argmax_values.as_ref().expect("built with lm_head"),
                     i * ARGMAX_BLOCKS,
@@ -748,7 +750,7 @@ impl MtpBlock {
                 )
             };
             let mut indices = unsafe {
-                crate::device::viewslice::subslice(
+                crate::device::cuda::viewslice::subslice(
                     stream,
                     self.argmax_indices.as_ref().expect("built with lm_head"),
                     i * ARGMAX_BLOCKS,
@@ -756,7 +758,7 @@ impl MtpBlock {
                 )
             };
             let mut out_one = unsafe {
-                crate::device::viewslice::subslice(
+                crate::device::cuda::viewslice::subslice(
                     stream,
                     self.argmax_out.as_ref().expect("built with lm_head"),
                     i,

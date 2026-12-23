@@ -1,9 +1,9 @@
 //! A gated attention layer and its sparse-attention indexer.
 
-use llmcuda_cuda::kernels::gq::{GqKernels, Span, SparseRows};
+use llmcuda_hip::kernels::gq::{GqKernels, Span, SparseRows};
 
 use llmcuda_backend::Backend;
-use llmcuda_cuda::Cuda;
+use llmcuda_hip::Hip;
 
 use super::{AttnWeights, INDEX_SCORE_ROWS, Input, Qwen4Error, Qwen4State, Run, err};
 
@@ -83,7 +83,7 @@ impl Run<'_> {
                 self.s
                     .host_tile_positions
                     .extend((0..t).step_by(run).map(|row| (pos + row) as i32));
-                Cuda::copy_from_host(
+                Hip::copy_from_host(
                     self.stream,
                     &self.s.host_tile_positions,
                     &mut self.s.index_tile_positions,

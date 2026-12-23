@@ -26,7 +26,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use llmcuda_model::ModelConfig;
+use llmcuda_model::{DeviceBackend, ModelConfig};
 use llmcuda_sched::request::{BatchDescription, NewRequest, RequestId};
 use llmcuda_sched::scheduler::Scheduler;
 
@@ -208,10 +208,40 @@ impl core::fmt::Display for WorkerId {
     }
 }
 
+/// A device a worker may have: a backend's, and which of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DeviceId {
+    pub backend: DeviceBackend,
+    /// The backend's own number for it.
+    pub ordinal: usize,
+}
+
+impl DeviceId {
+    pub const fn cuda(ordinal: usize) -> Self {
+        Self {
+            backend: DeviceBackend::Cuda,
+            ordinal,
+        }
+    }
+
+    pub const fn hip(ordinal: usize) -> Self {
+        Self {
+            backend: DeviceBackend::Hip,
+            ordinal,
+        }
+    }
+}
+
+impl core::fmt::Display for DeviceId {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{} device {}", self.backend, self.ordinal)
+    }
+}
+
 /// One worker's host-side state.
 pub struct Worker {
     id: WorkerId,
-    device_ordinal: usize,
+    device: DeviceId,
     cache: CacheConfig,
     /// Attention KV blocks — the group that grows with sequence position.
     attention_pool: BlockPool,
@@ -251,7 +281,7 @@ impl Worker {
     /// from `cache`. They are deliberately not derived from one another.
     pub fn new(
         id: WorkerId,
-        device_ordinal: usize,
+        device: DeviceId,
         cache: CacheConfig,
         sched: SchedulerConfig,
         attention_blocks: u32,
@@ -272,7 +302,7 @@ impl Worker {
             .collect();
         Self {
             id,
-            device_ordinal,
+            device,
             cache,
             attention_pool,
             gdn_pool,
@@ -449,7 +479,7 @@ impl Worker {
         };
         let vocab = model.vocab_size;
         self.runtime = Some(DeviceRuntimeHandle::spawn(
-            self.device_ordinal,
+            self.device,
             model_path.to_path_buf(),
             model,
             RuntimeConfig {
@@ -668,7 +698,7 @@ impl Worker {
         // serialized one was to infer it from client-side timings.
         if tracing::enabled!(tracing::Level::DEBUG) {
             debug!(
-                device = self.device_ordinal,
+                device = self.device.ordinal,
                 decodes = decode_items,
                 prefills = prefill_items,
                 prefill_tokens = step
@@ -803,7 +833,7 @@ impl core::fmt::Debug for Worker {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Worker")
             .field("id", &self.id)
-            .field("device_ordinal", &self.device_ordinal)
+            .field("device", &self.device)
             .field("kv_utilization", &self.kv_utilization())
             .field("waiting", &self.scheduler.waiting_len())
             .field("running", &self.scheduler.running_len())
@@ -821,7 +851,7 @@ mod tests {
         let model = ModelConfig::qwen3_6_35b_a3b();
         let cache = CacheConfig::with_defaults(model).unwrap();
         let sched = SchedulerConfig::with_defaults(4096, cache.attention_block_size(), 3).unwrap();
-        let mut worker = Worker::new(WorkerId(0), 0, cache, sched, 32, 3);
+        let mut worker = Worker::new(WorkerId(0), DeviceId::cuda(0), cache, sched, 32, 3);
         let id = RequestId(7);
         worker
             .admit(NewRequest {

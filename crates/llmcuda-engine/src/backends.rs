@@ -7,11 +7,91 @@
 //! same questions, and the only per-backend code is the list of which ones
 //! exist.
 //!
-//! This is an inventory, not a dispatcher. Holding a backend does not mean
-//! the engine can serve from it: the forward pass and its kernels are
-//! written for CUDA, and that is what the `cuda` feature gates.
+//! [`cards`] is the same question as a server asks it: the devices of one
+//! backend, refused where the engine's kernels would not run on them.
 
 use llmcuda_backend::{Backend, DeviceDescription, Gemm, GraphCapture};
+
+#[cfg(feature = "device")]
+use llmcuda_model::DeviceBackend;
+
+#[cfg(feature = "device")]
+use crate::serving::worker::DeviceId;
+
+/// The backends of this build, in the order one is picked in.
+#[cfg(feature = "device")]
+const BUILT: &[DeviceBackend] = &[
+    #[cfg(feature = "cuda")]
+    DeviceBackend::Cuda,
+    #[cfg(feature = "hip")]
+    DeviceBackend::Hip,
+];
+
+/// The backend to serve on where none is asked for: the first of this build
+/// whose driver is on the host, or the first of this build if none is.
+#[cfg(feature = "device")]
+pub fn preferred() -> DeviceBackend {
+    *BUILT
+        .iter()
+        .find(|&&backend| driver_available(backend))
+        .unwrap_or(&BUILT[0])
+}
+
+/// Whether `backend` is in this build and its driver on this host.
+#[cfg(feature = "device")]
+pub fn driver_available(backend: DeviceBackend) -> bool {
+    match backend {
+        #[cfg(feature = "cuda")]
+        DeviceBackend::Cuda => llmcuda_cuda::device::driver_available(),
+        #[cfg(feature = "hip")]
+        DeviceBackend::Hip => llmcuda_hip::runtime_available(),
+        #[allow(unreachable_patterns)]
+        _ => false,
+    }
+}
+
+/// One device a worker can have.
+#[cfg(feature = "device")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Card {
+    pub id: DeviceId,
+    /// Product name.
+    pub name: String,
+    /// Bytes.
+    pub total_memory: u64,
+    /// What a preflight says of it beside its name.
+    pub summary: String,
+}
+
+/// Every device of `backend`, or why the engine cannot serve on them.
+#[cfg(feature = "device")]
+pub fn cards(backend: DeviceBackend) -> Result<Vec<Card>, String> {
+    /// The two crates' `DeviceInfo` have these under the same names.
+    macro_rules! cards {
+        ($backend:ident) => {{
+            let devices = $backend::device::probe_all().map_err(|e| format!("{e:?}"))?;
+            $backend::check_gate(&devices).map_err(|e| e.to_string())?;
+            let card = |d: &$backend::DeviceInfo| Card {
+                id: DeviceId {
+                    backend,
+                    ordinal: d.ordinal,
+                },
+                name: d.name.clone(),
+                total_memory: d.total_memory,
+                summary: d.fleet_summary(),
+            };
+            Ok(devices.iter().map(card).collect())
+        }};
+    }
+    match backend {
+        #[cfg(feature = "cuda")]
+        DeviceBackend::Cuda => cards!(llmcuda_cuda),
+        #[cfg(feature = "hip")]
+        DeviceBackend::Hip => cards!(llmcuda_hip),
+        #[allow(unreachable_patterns)]
+        _ => Err(format!("this build does not have {backend}")),
+    }
+}
 
 /// What one compiled-in backend offers on this host.
 #[derive(Debug, Clone, PartialEq)]

@@ -10,8 +10,8 @@
 //! prefix tree's snapshots, decision requests, and drafting by anything but
 //! the model's own MTP block.
 //!
-//! The runtime is shared by both builds' forwards (`qwen4/cuda` and
-//! `qwen4/hip`). What differs between them is the shape of the
+//! The runtime is shared by both builds' forwards (`qwen4exp/cuda` and
+//! `qwen4exp/hip`). What differs between them is the shape of the
 //! passes it holds, which each forward names: [`SERVING_PASS_ROWS`],
 //! [`MAX_BATCHED_DECODES`], [`SERVING_GROUP_PASSES`], how a grant is cut
 //! ([`super::next_piece`]) and which pass runs a piece
@@ -64,8 +64,8 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::device::Device;
-use crate::device::{Context, Stream};
+use super::device::Device;
+use super::device::{Context, Stream};
 use llmcuda_backend::Backend;
 use llmcuda_gguf::GgufFile;
 use llmcuda_grammar::ToolConstraint;
@@ -77,8 +77,8 @@ use smallvec::SmallVec;
 use super::tower::Tower;
 use super::{Dflash2, Dflash2Context};
 use super::{
-    EngramPlacement, GROUP_MIN_ROWS, Qwen4Checkpoint, Qwen4Error, Qwen4Model, Qwen4Pass,
-    Qwen4State, next_piece, serving_widths,
+    EngramPlacement, GROUP_MIN_ROWS, Qwen4Checkpoint, Qwen4Model, Qwen4Pass, Qwen4State,
+    next_piece, serving_widths,
 };
 use super::{MAX_BATCHED_DECODES, SERVING_GROUP_PASSES, SERVING_PASS_ROWS};
 use crate::cache::Prompt;
@@ -104,12 +104,6 @@ fn window_rows(passes: &[(usize, Qwen4Pass)], most: usize) -> usize {
         .filter(|&rows| rows <= most)
         .max()
         .unwrap_or(1)
-}
-
-impl From<Qwen4Error> for RuntimeError {
-    fn from(error: Qwen4Error) -> Self {
-        Self::Model(llmcuda_model::qwen4::ARCHITECTURE, error.0)
-    }
 }
 
 struct Sequence {
@@ -222,7 +216,7 @@ impl Qwen4ExpRuntime {
         let ctx = Device::open(device_ordinal)?;
         let stream = Device::default_stream(&ctx);
         let used = || -> Result<u64, RuntimeError> {
-            let (free, total) = crate::device::memory_info(&ctx)?;
+            let (free, total) = super::device::memory_info(&ctx)?;
             Ok(total - free)
         };
         let mib = |bytes: u64| bytes as f64 / (1u64 << 20) as f64;

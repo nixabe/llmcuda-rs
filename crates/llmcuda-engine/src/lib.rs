@@ -20,31 +20,14 @@
 //! Which accelerators the crate can reach is chosen at build time, one
 //! feature a backend: `cuda` (on by default) and `hip`. They are independent
 //! and may both be on; [`backends`] reports what a build holds and what each
-//! backend sees on the host.
+//! backend sees on the host. Which of them a worker is on is its
+//! [`DeviceId`]'s to say, so one engine may have workers on both.
 //!
-//! The engine proper — workers, forward pass, device state — is written
-//! against the CUDA backend by name and is therefore the `cuda` feature.
-//! Without it this crate is [`backends`] and the modules that never touch a
-//! device: [`image`] and [`sampling`].
-//!
-//! ## What `cuda` is made of
-//!
-//! `cuda` is four features, and the source is gated on those rather than on
-//! `cuda` itself:
-//!
-//! - `cuda-deps` links the crates the device-backed engine is written
-//!   against. It gates no source.
-//! - `device` is what needs a backend under the names `llmcuda_cuda` and
-//!   `cudarc` and, of its kernel sets, only `inkling2_loop`'s:
-//!   [`models::inkling2_loop`], and the orchestration around a device
-//!   runtime.
-//! - `qwen` is everything that needs more kernel sets than that:
-//!   [`models::qwen35moe`] and the models on its runtime, the CUDA forwards
-//!   of `qwen4exp` and `muse-glimmer`, and the drafters. Without it
-//!   [`models::find`] refuses the models it leaves out.
-//! - `inkling-vision` is `inkling2_loop`'s image input,
-//!   [`models::inkling2_loop::vision`]. Without it a build has that module's
-//!   types and no tower: loading one is an error.
+//! What serves a model on a backend is in the model's folder, in a module
+//! named after the backend, which names that backend's crate directly. A
+//! source both run is compiled as a child of both modules: see `device`.
+//! With neither feature this crate is [`backends`] and the modules that
+//! never touch a device: [`image`] and [`sampling`].
 //!
 //! ## Where things are
 //!
@@ -55,12 +38,8 @@
 //!   compute it again.
 //! - [`drafting`] and [`sampling`]: proposing tokens, and choosing them.
 
-// The device-backed source names its backend twice: the backend crate, and
-// the driver wrapper whose handle types it holds. A build that links another
-// backend under the first name (`llmcuda-engine-hip`) takes the second from
-// it too.
-#[cfg(all(feature = "device", not(feature = "cuda-deps")))]
-extern crate llmcuda_cuda as cudarc;
+// A source that both backends run is a module of each: see `device`.
+#![allow(clippy::duplicate_mod)]
 
 pub mod backends;
 #[cfg(feature = "device")]
@@ -72,14 +51,11 @@ pub mod drafting;
 pub mod image;
 #[cfg(feature = "device")]
 pub mod models;
-// Device time by stage of the HIP forwards, which mark it.
 pub mod sampling;
 #[cfg(feature = "device")]
 pub mod serving;
-#[cfg(all(
-    any(feature = "muse-hip", feature = "qwen4-hip"),
-    not(feature = "qwen")
-))]
+// Device time by stage of the HIP forwards, which mark it.
+#[cfg(feature = "hip")]
 mod stage_profile;
 
 #[cfg(feature = "device")]
@@ -87,9 +63,9 @@ pub use cache::snapshots::{
     ResumeHold, SNAPSHOT_STATES_PER_SEQUENCE, SequenceSnapshot, SnapshotArenaSize, SnapshotSlots,
     StateError, snapshot_bytes_per_interval, snapshot_bytes_per_state,
 };
-#[cfg(feature = "qwen")]
+#[cfg(feature = "cuda")]
 pub use models::qwen35moe::state::SequenceState;
-#[cfg(feature = "qwen")]
+#[cfg(feature = "cuda")]
 pub use models::qwen35moe::weights::{DeviceWeights, LoadError, LoadReport, TensorPlacement};
 pub use sampling::{Sampler, SamplingParams};
 #[cfg(feature = "device")]
@@ -103,4 +79,6 @@ pub use serving::runtime::{
     DEFAULT_SNAPSHOT_SLOTS_PER_WORKER, DeviceStep, RuntimeConfig, RuntimeError,
 };
 #[cfg(feature = "device")]
-pub use serving::worker::{ServingConfig, Speculation, Worker, WorkerExecutionError, WorkerId};
+pub use serving::worker::{
+    DeviceId, ServingConfig, Speculation, Worker, WorkerExecutionError, WorkerId,
+};

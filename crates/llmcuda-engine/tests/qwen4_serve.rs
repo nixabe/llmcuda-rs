@@ -35,6 +35,7 @@ use std::path::PathBuf;
 
 use llmcuda_cache::CacheConfig;
 use llmcuda_cuda::device::driver_available;
+use llmcuda_engine::DeviceId;
 use llmcuda_engine::{
     Engine, RouterConfig, SamplingParams, ServingConfig, SnapshotArenaSize, Speculation,
 };
@@ -118,7 +119,7 @@ fn requests_prefill_decode_and_complete_through_the_engine() {
     let block = cache.attention_block_size();
     let sched = SchedulerConfig::with_defaults(4096, block, 3).expect("scheduler configuration");
     let mut engine = Engine::new(
-        &[0],
+        &[DeviceId::cuda(0)],
         cache,
         sched,
         16_384 / block,
@@ -228,7 +229,7 @@ fn engine_with(path: &std::path::Path, model: &ModelConfig, serving: ServingConf
         .expect("scheduler configuration")
         .with_prefill_slice(cache.gdn_retention_interval());
     let engine = Engine::new(
-        &[0],
+        &[DeviceId::cuda(0)],
         cache,
         sched,
         16_384 / block,
@@ -396,7 +397,7 @@ fn serve(
     .expect("scheduler configuration");
     let mut worker = Worker::new(
         WorkerId(0),
-        0,
+        DeviceId::cuda(0),
         cache,
         scheduler,
         16_384 / block,

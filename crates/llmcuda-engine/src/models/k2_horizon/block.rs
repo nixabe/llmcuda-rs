@@ -843,10 +843,20 @@ impl K2AttentionBlock {
                     // SAFETY: sequence slices are disjoint and inside the
                     // validated physical activation buffers.
                     let q = unsafe {
-                        crate::device::viewslice::subslice(stream, &sc.query_roped, i * qdim, qdim)
+                        crate::device::cuda::viewslice::subslice(
+                            stream,
+                            &sc.query_roped,
+                            i * qdim,
+                            qdim,
+                        )
                     };
                     let mut y = unsafe {
-                        crate::device::viewslice::subslice(stream, &sc.pregate, i * qdim, qdim)
+                        crate::device::cuda::viewslice::subslice(
+                            stream,
+                            &sc.pregate,
+                            i * qdim,
+                            qdim,
+                        )
                     };
                     a.forward_k2(
                         stream,
@@ -867,7 +877,7 @@ impl K2AttentionBlock {
         for i in 0..n {
             // SAFETY: all flattened buffers are shape-sized, and i < sequences.
             let q = unsafe {
-                crate::device::viewslice::subslice(
+                crate::device::cuda::viewslice::subslice(
                     stream,
                     &sc.query,
                     i * chunk * qdim,
@@ -875,10 +885,15 @@ impl K2AttentionBlock {
                 )
             };
             let key = unsafe {
-                crate::device::viewslice::subslice(stream, &sc.key, i * chunk * vdim, chunk * vdim)
+                crate::device::cuda::viewslice::subslice(
+                    stream,
+                    &sc.key,
+                    i * chunk * vdim,
+                    chunk * vdim,
+                )
             };
             let v = unsafe {
-                crate::device::viewslice::subslice(
+                crate::device::cuda::viewslice::subslice(
                     stream,
                     &sc.value,
                     i * chunk * vdim,
@@ -886,7 +901,7 @@ impl K2AttentionBlock {
                 )
             };
             let mut qr = unsafe {
-                crate::device::viewslice::subslice(
+                crate::device::cuda::viewslice::subslice(
                     stream,
                     &sc.query_roped,
                     i * chunk * qdim,
@@ -894,7 +909,7 @@ impl K2AttentionBlock {
                 )
             };
             let mut kr = unsafe {
-                crate::device::viewslice::subslice(
+                crate::device::cuda::viewslice::subslice(
                     stream,
                     &sc.key_roped,
                     i * chunk * vdim,
@@ -902,7 +917,7 @@ impl K2AttentionBlock {
                 )
             };
             let mut y = unsafe {
-                crate::device::viewslice::subslice(
+                crate::device::cuda::viewslice::subslice(
                     stream,
                     &sc.pregate,
                     i * chunk * qdim,

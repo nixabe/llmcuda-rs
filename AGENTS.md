@@ -132,10 +132,8 @@ it runs.
 | `llmcuda-backend` | The device backend contract (device, stream, alloc, kernel launch, graph capture, library GEMM) and its conformance checks | — |
 | `llmcuda-cuda` | Driver API, streams, graphs, device probe; the CUDA implementation of the backend contract | `llmcuda-backend` |
 | `llmcuda-hip` | HIP runtime, comgr compilation, kernel dialect header; the HIP implementation of the backend contract, the `inkling2_loop` kernel sets on it, the ggml-format products (`gq`) `qwen4exp` and `muse-glimmer` run on, and `muse-glimmer`'s attention and row kernels (`gq::GqMuse`) and vision tower kernels (`gq::GqMuseVision`) | `llmcuda-backend` |
-| `llmcuda-engine` | Worker, cache-aware router, orchestration | all of the above |
-| `llmcuda-engine-hip` | No source: `llmcuda-engine`'s, built against `llmcuda-hip` | as the engine, `llmcuda-hip` for `llmcuda-cuda` |
+| `llmcuda-engine` | Worker, cache-aware router, orchestration; the models, a folder each | all of the above |
 | `llmcuda-server` | HTTP surface, admission queue; its command line (`cli`, feature `cli`) for programs that launch it | `llmcuda-engine` |
-| `llmcuda-server-hip` | No source: `llmcuda-server`'s `main.rs`, built against `llmcuda-engine-hip`; the `llmcuda-hip` binary | `llmcuda-engine-hip`, `llmcuda-server` (library) |
 | `llmcuda-log` | `tracing` setup, `--log-level`, output format | — |
 | `llmcuda-gui` | Desktop launcher and monitor (GPUI): runs the server binary as a child process, form built from `llmcuda_server::cli`. Outside `default-members` | `llmcuda-server` (library, `cli` only), `llmcuda-gguf`, `llmcuda-model` |
 
@@ -148,36 +146,34 @@ edge.
 `llmcuda-engine` and `llmcuda-server` take one feature a backend: `cuda`, on
 by default, and `hip`. They are independent — either, both or neither.
 
-- **`cuda` is the engine.** The kernel sets and the engine call the contract
-  on `Cuda` by name, so the feature gates all of it. Nothing about the RTX
-  8000 target changes.
-- **`hip` is the device inventory, not an engine.** A feature cannot rename
-  a dependency, so the engine on HIP is two packages with no source of their
-  own, `llmcuda-engine-hip` and `llmcuda-server-hip`, which compile the
-  engine's and the server's source with `llmcuda-hip` linked under the CUDA
-  crate's name. They are outside `default-members`: build them with `-p` or
-  `--workspace`.
-- **What runs on HIP is narrow, and say so exactly.** `inkling2_loop` with
-  its DSpark drafter and its vision tower, on one Radeon RX 9070; and
-  `qwen4exp` on the same card, through `llmcuda-engine/src/qwen4/hip`
-  (feature `qwen4-hip`, on in `llmcuda-engine-hip`), a forward of its own
-  over llama.cpp-format weights, not the CUDA one beside it in
-  `qwen4/cuda`; the two share `qwen4`'s serving runtime. `muse-glimmer`
-  runs there the same way, through `llmcuda-engine/src/muse/hip` (feature
-  `muse-hip`, on in `llmcuda-engine-hip`) beside the CUDA forward in
-  `muse/cuda`, with its DFlash2 drafter and its vision tower. No other Qwen
-  architecture runs there. Status and what was verified are in
+- **A backend is a choice per worker.** With both features on, one engine
+  can have workers on both; a worker's `DeviceId` says which it is on, and
+  `--backend` which the server uses. Nothing above the device thread asks:
+  it holds the model through `ModelRuntime`. Workers of the two backends do
+  not share prefixes.
+- **A model has a module a backend**: `models/<model>/{cuda,hip}`, each
+  importing its own kernel crate by its own name. A source both backends
+  run — all of `inkling2_loop`, the serving runtimes of `muse-glimmer` and
+  `qwen4exp`, the Qwen vision tower — is compiled as a child of both, and
+  takes `Device`, `Buffer`, `Stream` and `kernels` from `super::device`; see
+  `llmcuda-engine/src/device/mod.rs`. So a CUDA-only type in such a file
+  breaks HIP, and only a build with `hip` says so.
+- **What runs on HIP is narrow, and say so exactly.** On one Radeon RX 9070:
+  `inkling2_loop` with its DSpark drafter and its vision tower; `qwen4exp`,
+  a forward of its own over llama.cpp-format weights
+  (`models/qwen4exp/hip`), not the CUDA one beside it; and `muse-glimmer`
+  the same way (`models/muse_glimmer/hip`), with its DFlash2 drafter and its
+  vision tower. No other Qwen architecture runs there. Status and what was
+  verified are in
   [docs/TOOLCHAIN.md](docs/TOOLCHAIN.md#hip-the-amd-backend). A change that
   helps HIP at CUDA's expense is a regression.
 - **A launcher under `llmcuda-cuda/src/kernels` may be compiled twice.** The
   ones `llmcuda-hip` includes by path take their backend and handle types
   from `crate::dev` and their source through `crate::dev::source`. Keep it
   that way when editing one, and build `-p llmcuda-hip` after: a CUDA-only
-  type in such a file breaks the other backend silently. The engine's
-  source is likewise built without the `qwen` feature by
-  `llmcuda-engine-hip`.
+  type in such a file breaks the other backend silently.
 - **A change to either manifest, or to what the engine's `lib.rs` exports,
-  must be clean under all four combinations and in the HIP packages**, not just the default — the
+  must be clean under all four combinations**, not just the default — the
   gating is attributes and `required-features`, and it rots silently:
 
   ```
@@ -185,12 +181,11 @@ by default, and `hip`. They are independent — either, both or neither.
   cargo clippy -p llmcuda-engine -p llmcuda-server --all-targets --features hip
   cargo clippy -p llmcuda-engine -p llmcuda-server --all-targets --no-default-features --features hip
   cargo clippy -p llmcuda-engine -p llmcuda-server --all-targets --no-default-features
-  cargo clippy -p llmcuda-engine-hip -p llmcuda-server-hip --all-targets
   ```
 
-  A new engine integration test starts with `#![cfg(feature = "cuda")]`; a
-  new engine or server binary that drives the engine gets a `[[bin]]` entry
-  with `required-features = ["cuda"]`.
+  A new engine integration test or binary gets a manifest entry with the
+  backend it drives as `required-features`; one for whichever backend is
+  there is a source under `both/`, as its neighbours are.
 - **Code that can be written against `B: Backend` should be.** That is how
   the gap closes; `llmcuda_engine::backends` is the first of it.
 

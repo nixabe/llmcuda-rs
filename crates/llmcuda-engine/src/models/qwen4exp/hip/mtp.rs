@@ -31,13 +31,13 @@
 //! block's to rotate, and it decodes a token a step.
 //!
 //! A sequence's MTP state, and the copy a draft window is taken back to,
-//! are both forwards' (`qwen4/mtp.rs`).
+//! are both forwards' (`qwen4exp/mtp_state.rs`).
 
 use std::sync::Arc;
 
-use cudarc::driver::{CudaSlice, CudaStream};
 use llmcuda_backend::Backend;
-use llmcuda_cuda::Cuda;
+use llmcuda_hip::Hip;
+use llmcuda_hip::{HipBuffer, HipStream};
 use llmcuda_model::weights::Role;
 
 use super::{Mat, MixerWeights, Qwen4Error, Qwen4Model, Qwen4Pass, Qwen4State, Run, err};
@@ -47,9 +47,9 @@ use super::{Mat, MixerWeights, Qwen4Error, Qwen4Model, Qwen4Pass, Qwen4State, Ru
 pub(super) struct MtpWeights {
     /// `[hidden][2 * hidden]`.
     pub(super) eh_proj: Mat,
-    pub(super) enorm: CudaSlice<f32>,
+    pub(super) enorm: HipBuffer<f32>,
     /// `[streams][hidden]`.
-    pub(super) hnorm: CudaSlice<f32>,
+    pub(super) hnorm: HipBuffer<f32>,
     /// The block's own final mixer.
     pub(super) head: MixerWeights,
 }
@@ -94,7 +94,7 @@ impl Run<'_> {
             .ok_or_else(|| err("the token embedding is missing"))?;
         self.s.host_rows.clear();
         Qwen4Model::host_rows(table, m.embd_ty, n, tokens, &mut self.s.host_rows);
-        Cuda::copy_from_host(self.stream, &self.s.host_rows, &mut self.s.embedding, 0)
+        Hip::copy_from_host(self.stream, &self.s.host_rows, &mut self.s.embedding, 0)
             .map_err(err)?;
         let h = match h {
             Source::Rows => self.a(&self.s.mtp_h),
@@ -144,12 +144,12 @@ impl Run<'_> {
         let Some(ms) = state.mtp.as_mut() else {
             return Err(err("the MTP block is not loaded"));
         };
-        Cuda::copy(self.stream, &ms.pending, 0, &mut self.s.mtp_h, 0, wide).map_err(err)?;
+        Hip::copy(self.stream, &ms.pending, 0, &mut self.s.mtp_h, 0, wide).map_err(err)?;
         if t > 1 {
             let (residual, rows) = (&self.s.residual, &mut self.s.mtp_h);
-            Cuda::copy(self.stream, residual, 0, rows, wide, (t - 1) * wide).map_err(err)?;
+            Hip::copy(self.stream, residual, 0, rows, wide, (t - 1) * wide).map_err(err)?;
         }
-        Cuda::copy(
+        Hip::copy(
             self.stream,
             &self.s.residual,
             (t - 1) * wide,
@@ -162,7 +162,7 @@ impl Run<'_> {
     }
 
     /// Every row's logits from `mixed`, as a head's mixer left it.
-    pub(super) fn head_rows(&mut self, logits: &CudaSlice<f32>) -> Result<(), Qwen4Error> {
+    pub(super) fn head_rows(&mut self, logits: &HipBuffer<f32>) -> Result<(), Qwen4Error> {
         let (t, m) = (self.t, self.m);
         let n = m.streams.hidden;
         self.project(
@@ -179,7 +179,7 @@ impl Run<'_> {
 
 impl Qwen4Pass {
     /// Every row's logits of the last [`Self::run_rows`], `[tokens][vocab]`.
-    pub fn row_logits(&self) -> Option<&CudaSlice<f32>> {
+    pub fn row_logits(&self) -> Option<&HipBuffer<f32>> {
         self.row_logits.as_ref()
     }
 
@@ -191,7 +191,7 @@ impl Qwen4Pass {
     /// [`Qwen4State::take_back`] and [`Self::run`] over those kept if not.
     pub fn run_rows(
         &mut self,
-        stream: &Arc<CudaStream>,
+        stream: &Arc<HipStream>,
         model: &Qwen4Model,
         state: &mut Qwen4State,
         tokens: &[u32],
@@ -207,12 +207,12 @@ impl Qwen4Pass {
     /// [`Self::run_rows`] has not: the runtime calls it at load.
     pub fn prepare_rows(
         &mut self,
-        stream: &Arc<CudaStream>,
+        stream: &Arc<HipStream>,
         model: &Qwen4Model,
     ) -> Result<(), Qwen4Error> {
         if self.row_logits.is_none() {
             let len = self.tokens * model.config.vocab_size as usize;
-            self.row_logits = Some(Cuda::alloc_zeros::<f32>(stream, len).map_err(err)?);
+            self.row_logits = Some(Hip::alloc_zeros::<f32>(stream, len).map_err(err)?);
         }
         Ok(())
     }
@@ -221,7 +221,7 @@ impl Qwen4Pass {
     /// over `tokens`, all of which are kept.
     pub fn catch_up(
         &mut self,
-        stream: &Arc<CudaStream>,
+        stream: &Arc<HipStream>,
         model: &Qwen4Model,
         state: &mut Qwen4State,
         tokens: &[u32],
@@ -255,7 +255,7 @@ impl Qwen4Pass {
     /// chain's last step.
     pub fn draft(
         &mut self,
-        stream: &Arc<CudaStream>,
+        stream: &Arc<HipStream>,
         model: &Qwen4Model,
         state: &mut Qwen4State,
         token: u32,
@@ -279,10 +279,10 @@ impl Qwen4Pass {
         if step == 0 {
             let ms = state.mtp.as_mut().expect("live");
             let open = &state.index[block].1;
-            Cuda::copy(stream, open, 0, &mut ms.carry, 0, open.len()).map_err(err)?;
+            Hip::copy(stream, open, 0, &mut ms.carry, 0, open.len()).map_err(err)?;
         }
         let p = at as i32;
-        Cuda::copy_from_host(stream, &[p, p], &mut state.d_position, 0).map_err(err)?;
+        Hip::copy_from_host(stream, &[p, p], &mut state.d_position, 0).map_err(err)?;
         let mut slot = model.scratch.borrow_mut();
         let s = slot.as_mut().expect("a pass was built");
         let mut run = Run {
@@ -304,7 +304,7 @@ impl Qwen4Pass {
         };
         run.mtp_block(state, &[token], at, h)?;
         let ms = state.mtp.as_mut().expect("live");
-        Cuda::copy(stream, &run.s.residual, 0, &mut ms.chain, 0, wide).map_err(err)?;
+        Hip::copy(stream, &run.s.residual, 0, &mut ms.chain, 0, wide).map_err(err)?;
         run.mix(&w.head, false)?;
         run.head_rows(&self.logits)
     }
@@ -313,7 +313,7 @@ impl Qwen4Pass {
     /// The rows the chain wrote are written again by catch-up.
     pub fn end_draft(
         &mut self,
-        stream: &Arc<CudaStream>,
+        stream: &Arc<HipStream>,
         state: &mut Qwen4State,
     ) -> Result<(), Qwen4Error> {
         let block = state.index.len() - 1;
@@ -321,6 +321,6 @@ impl Qwen4Pass {
             return Err(err("the MTP block is not loaded"));
         };
         let open = &mut state.index[block].1;
-        Cuda::copy(stream, &ms.carry, 0, open, 0, ms.carry.len()).map_err(err)
+        Hip::copy(stream, &ms.carry, 0, open, 0, ms.carry.len()).map_err(err)
     }
 }

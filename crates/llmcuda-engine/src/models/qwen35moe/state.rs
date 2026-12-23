@@ -133,9 +133,9 @@ impl SequenceState {
         // SAFETY: both views are inside the two-element buffer just
         // allocated, and live exactly as long as the struct that owns it.
         let slot_position_view =
-            unsafe { crate::device::viewslice::subslice(stream, &d_position, 0, 1) };
+            unsafe { crate::device::cuda::viewslice::subslice(stream, &d_position, 0, 1) };
         let rope_position_view =
-            unsafe { crate::device::viewslice::subslice(stream, &d_position, 1, 1) };
+            unsafe { crate::device::cuda::viewslice::subslice(stream, &d_position, 1, 1) };
         Ok(Self {
             gdn: gdn_states,
             kv,

@@ -10,17 +10,17 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use tracing::warn;
 
-/// Which build of the server to launch.
+/// What the launched server is to serve on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum Backend {
-    /// The CUDA build when an NVIDIA driver answers, else the HIP build.
+    /// CUDA when an NVIDIA driver answers, else HIP, as the server has it.
     #[default]
     Auto,
-    /// `llmcuda`, the CUDA engine.
+    /// `--backend cuda`.
     Cuda,
-    /// `llmcuda-hip`, the HIP engine (inkling2_loop and qwen4exp).
+    /// `--backend hip`.
     Hip,
-    /// A binary the user points at.
+    /// Whatever a binary the user points at has.
     Custom,
 }
 
@@ -30,9 +30,18 @@ impl Backend {
     pub fn label(self) -> &'static str {
         match self {
             Backend::Auto => "Auto",
-            Backend::Cuda => "CUDA (llmcuda)",
-            Backend::Hip => "HIP (llmcuda-hip)",
+            Backend::Cuda => "CUDA",
+            Backend::Hip => "HIP",
             Backend::Custom => "Custom binary",
+        }
+    }
+
+    /// What `--backend` is passed, if anything.
+    pub fn flag(self) -> Option<&'static str> {
+        match self {
+            Backend::Cuda => Some("cuda"),
+            Backend::Hip => Some("hip"),
+            Backend::Auto | Backend::Custom => None,
         }
     }
 }
@@ -240,38 +249,23 @@ pub fn sibling(name: &str) -> Option<PathBuf> {
 }
 
 /// The binary a launch with these settings runs.
-pub fn resolve_binary(settings: &Profile, nvidia_present: bool) -> Result<PathBuf, String> {
-    let cuda = sibling("llmcuda");
-    let hip = sibling("llmcuda-hip");
-    let missing = |name: &str, package: &str| {
-        format!(
-            "{name}{} is not beside the GUI; build it with `cargo build --release -p {package}`",
-            std::env::consts::EXE_SUFFIX
-        )
-    };
-    match settings.backend {
-        Backend::Cuda => cuda.ok_or_else(|| missing("llmcuda", "llmcuda-server")),
-        Backend::Hip => hip.ok_or_else(|| missing("llmcuda-hip", "llmcuda-server-hip")),
-        Backend::Custom => {
-            let path = PathBuf::from(settings.custom_binary.trim());
-            if settings.custom_binary.trim().is_empty() {
-                Err("choose the server binary to run".to_owned())
-            } else if path.is_file() {
-                Ok(path)
-            } else {
-                Err(format!("{} is not a file", path.display()))
-            }
-        }
-        Backend::Auto => match (cuda, hip) {
-            (Some(cuda), _) if nvidia_present => Ok(cuda),
-            (_, Some(hip)) => Ok(hip),
-            (Some(cuda), None) => Ok(cuda),
-            (None, None) => Err(format!(
-                "neither llmcuda{0} nor llmcuda-hip{0} is beside the GUI; build one with \
-                 `cargo build --release -p llmcuda-server` (CUDA) or `-p llmcuda-server-hip` (HIP)",
+pub fn resolve_binary(settings: &Profile) -> Result<PathBuf, String> {
+    if settings.backend != Backend::Custom {
+        return sibling("llmcuda").ok_or_else(|| {
+            format!(
+                "llmcuda{} is not beside the GUI; build it with `cargo build --release -p \
+                 llmcuda-server`, and for an AMD card add `--no-default-features --features hip`",
                 std::env::consts::EXE_SUFFIX
-            )),
-        },
+            )
+        });
+    }
+    let path = PathBuf::from(settings.custom_binary.trim());
+    if settings.custom_binary.trim().is_empty() {
+        Err("choose the server binary to run".to_owned())
+    } else if path.is_file() {
+        Ok(path)
+    } else {
+        Err(format!("{} is not a file", path.display()))
     }
 }
 

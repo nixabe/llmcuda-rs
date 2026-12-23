@@ -107,25 +107,28 @@ A second implementation, `llmcuda-hip`'s `Hip`, answers the same contract
 with AMD's HIP runtime and runs the same conformance checks. Which backends a
 build holds is a feature each of `llmcuda-engine` and `llmcuda-server` —
 `cuda`, on by default, and `hip` — and the two are independent: either, both
-or neither. The `hip` feature adds the backend's device inventory only:
-`llmcuda_engine::backends`, which lists every compiled-in backend's devices,
-is the engine code written against `B: Backend`.
+or neither. `llmcuda_engine::backends` lists every compiled-in backend's
+devices.
 
-The engine itself reaches a second backend another way. Its kernel sets and
-orchestration name the backend's types, so `llmcuda-hip` supplies types of
-the same names (`llmcuda_hip::dev`) and compiles the CUDA crate's launcher
-files against them, with its own kernels behind them; and
-`llmcuda-engine-hip` and `llmcuda-server-hip` are the engine's and the
-server's source built with that crate linked in the CUDA crate's place. A
-feature cannot do this — it cannot rename a dependency — which is why they
-are packages. Only `inkling2_loop` is served that way; what is and is not
-there is in [TOOLCHAIN.md](TOOLCHAIN.md#hip-the-amd-backend).
+One engine serves from either. A kernel set's launcher is one source in both
+kernel crates: `llmcuda-hip` supplies types of the CUDA driver's names
+(`llmcuda_hip::dev`) and compiles the CUDA crate's launcher files against
+them, with its own kernels behind them. The engine's model code imports the
+crate of the backend it is for, in a module named after it
+(`models/<model>/{cuda,hip}`), and a source both backends run is compiled as
+a child of both modules (`llmcuda-engine/src/device/mod.rs`). Above that,
+nothing is a backend's: a worker's `DeviceId` names the device, its thread
+holds the model as a `ModelRuntime`, and a snapshot's page-locked buffers
+are opened by the backend that took them. So a process may have workers on
+both; they share an engine, a router and an HTTP surface, and not their
+prefixes, which are filed apart by backend. Which models run on HIP is in
+[TOOLCHAIN.md](TOOLCHAIN.md#hip-the-amd-backend).
 
 Four things still talk to the driver directly, each because it is about the
 driver rather than through it: the toolchain spike (`llmcuda-cuda::spike`),
 which exists to test the wrapper; the low-VRAM weight slab in
-`llmcuda_engine::weights`, which is host memory mapped into the device's
-address space; `block::k2`'s unpooled staging allocation, which is there to
+`llmcuda_engine::models::qwen35moe::weights`, which is host memory mapped into the device's
+address space; `models::k2_horizon::block`'s unpooled staging allocation, which is there to
 step around the driver's memory pool; and the vision tower's batched cuBLASLt
 calls, whose batching and separate bias operand the contract's GEMM does not
 describe. `llmcuda-trt` is TensorRT and is outside the contract altogether.

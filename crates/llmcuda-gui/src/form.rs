@@ -123,13 +123,8 @@ impl LaunchForm {
             };
             fields.push(FieldState { field, control });
         }
-        let custom_binary = cx.new(|cx| {
-            TextInput::new(
-                cx,
-                "path to llmcuda or llmcuda-hip",
-                settings.custom_binary.clone(),
-            )
-        });
+        let custom_binary =
+            cx.new(|cx| TextInput::new(cx, "path to llmcuda", settings.custom_binary.clone()));
         let working_dir = cx.new(|cx| {
             TextInput::new(
                 cx,
@@ -217,23 +212,19 @@ impl LaunchForm {
     }
 
     /// What the launch is aimed at: the model's architecture, once its file
-    /// is read, and which build would serve it.
-    pub fn target(&self, cx: &App) -> Target {
+    /// is read, and which backend would serve it.
+    pub fn target(&self) -> Target {
         let model = self
             .described
             .get("model")
             .and_then(|(_, info)| info.as_ref());
-        let binary = settings::resolve_binary(&self.settings_snapshot(cx), self.nvidia_present);
-        let hip = binary.ok().and_then(|path| {
-            let stem = path.file_stem()?.to_str()?.to_ascii_lowercase();
-            match self.backend {
-                // Someone's own binary says which it is only by its name.
-                Backend::Custom if stem.contains("hip") => Some(true),
-                Backend::Custom if stem == "llmcuda" => Some(false),
-                Backend::Custom => None,
-                _ => Some(stem.contains("hip")),
-            }
-        });
+        let hip = match self.backend {
+            Backend::Auto => Some(!self.nvidia_present),
+            Backend::Cuda => Some(false),
+            Backend::Hip => Some(true),
+            // Someone's own binary does not say.
+            Backend::Custom => None,
+        };
         Target {
             architecture: model.and_then(|file| file.architecture.clone()),
             mtp: model.is_some_and(|file| file.mtp),
@@ -257,7 +248,7 @@ impl LaunchForm {
     pub fn spec_type(&self, cx: &App) -> String {
         let none = || "none".to_owned();
         let chosen = self.value("spec_type", cx).unwrap_or_else(none);
-        let target = self.target(cx);
+        let target = self.target();
         let refused = self.field("spec_type").is_some_and(|state| {
             state.field.incompatible(&target).is_some()
                 || state.field.choice_incompatible(&chosen, &target).is_some()
@@ -345,9 +336,12 @@ impl LaunchForm {
     /// The arguments and environment a launch passes, without validation.
     pub fn command_line(&self, cx: &App) -> (Vec<String>, Vec<(String, String)>) {
         let spec_type = self.spec_type(cx);
-        let target = self.target(cx);
+        let target = self.target();
         let mut args = Vec::new();
         let mut env = Vec::new();
+        if let Some(backend) = self.backend.flag() {
+            args.extend(["--backend".to_owned(), backend.to_owned()]);
+        }
         for state in &self.fields {
             let field = &state.field;
             // An option the server would refuse for this model is kept in
@@ -390,7 +384,7 @@ impl LaunchForm {
             args.push("--log-level".to_owned());
             args.push(self.log_level.clone());
         }
-        let binary = settings::resolve_binary(&self.settings_snapshot(cx), self.nvidia_present)?;
+        let binary = settings::resolve_binary(&self.settings_snapshot(cx))?;
         let working_dir = self.working_dir_path(cx);
         if let Some(dir) = &working_dir
             && !dir.is_dir()
@@ -784,7 +778,7 @@ impl LaunchForm {
     /// How many advanced settings differ from their defaults, the binary,
     /// working directory and log level included.
     fn advanced_changes(&self, spec_type: &str, cx: &App) -> usize {
-        let target = self.target(cx);
+        let target = self.target();
         let fields = self
             .fields
             .iter()
@@ -822,7 +816,7 @@ impl LaunchForm {
                 form.changed(None, cx);
             }))
         }));
-        let resolved = settings::resolve_binary(&self.settings_snapshot(cx), self.nvidia_present);
+        let resolved = settings::resolve_binary(&self.settings_snapshot(cx));
         let resolved = match resolved {
             Ok(path) => div()
                 .font_family(theme::mono())
@@ -851,15 +845,15 @@ impl LaunchForm {
         widgets::card()
             .child(widgets::card_header(
                 "Engine and logging",
-                "Which server build runs, where, and how much it says.",
+                "What the server runs on, where, and how much it says.",
             ))
             .child(beside(
                 label_block(
-                    "Engine binary",
+                    "Backend",
                     None,
                     None,
-                    "Auto runs the CUDA build when an NVIDIA driver answers, else the HIP build. \
-                     The HIP build serves inkling2_loop and qwen4exp only.",
+                    "Auto serves on CUDA when an NVIDIA driver answers, else on HIP. The server \
+                     must have been built with the backend it is to serve on.",
                 ),
                 backends,
             ))
@@ -1270,7 +1264,7 @@ impl LaunchForm {
         spec_type: &str,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
-        let target = self.target(cx);
+        let target = self.target();
         let rows: Vec<Div> = self
             .fields
             .iter()

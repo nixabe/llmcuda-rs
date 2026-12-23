@@ -20,9 +20,9 @@ Device figures above are measured, not quoted — run
 
 ## HIP host
 
-The AMD backend (`llmcuda-hip`) has its own machine. It serves
-`inkling2_loop` only; everything else in this document is about the CUDA
-host above.
+The AMD backend (`llmcuda-hip`) has its own machine. What it
+serves is in [TOOLCHAIN.md](TOOLCHAIN.md#hip-the-amd-backend); everything
+else in this document is about the CUDA host above.
 
 | | |
 | --- | --- |

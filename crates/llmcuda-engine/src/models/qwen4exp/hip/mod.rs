@@ -1,8 +1,8 @@
 //! `qwen4exp` (Qwen4-35B-A3B) on the HIP backend.
 //!
 //! The same model, state and pass as the CUDA forward beside it
-//! (`qwen4/cuda`), with the same API, so that the serving runtime above
-//! both (`qwen4/serve.rs`) runs unchanged on either. What
+//! (`qwen4exp/cuda`), with the same API, so that the serving runtime above
+//! both (`qwen4exp/serve.rs`) runs unchanged on either. What
 //! differs is what the layers launch. The CUDA module reaches its
 //! projections, attention and experts through the engine's blocks, which
 //! repack a file's weights at load into the few formats their kernels read;
@@ -39,25 +39,40 @@ mod pass;
 mod run;
 mod scratch;
 
+#[path = "../checkpoint.rs"]
+mod checkpoint;
+#[path = "../mtp_state.rs"]
+mod mtp_state;
+#[path = "../placements.rs"]
+mod placements;
+#[path = "../serve.rs"]
+pub(crate) mod serve;
+#[path = "../tower.rs"]
+mod tower;
+
 pub use crate::stage_profile::Profile;
+pub use checkpoint::Qwen4Checkpoint;
 pub use dflash2::{Dflash2, Dflash2Context};
 
 use std::cell::RefCell;
 use std::sync::Arc;
 
-use cudarc::driver::{CudaSlice, CudaStream};
 use llmcuda_backend::Backend;
-use llmcuda_cuda::Cuda;
-use llmcuda_cuda::kernels::gdn::{GdnKernels, GdnScratch};
-use llmcuda_cuda::kernels::gdn_chunked::{GdnChunkedKernels, GdnChunkedScratch};
-use llmcuda_cuda::kernels::gq::{Format, GqKernels, Matrix, Span};
-use llmcuda_cuda::kernels::qwen4::{EngramShape, Indexer, Qwen4Kernels, Streams};
 use llmcuda_gguf::{GgmlType, GgufFile};
+use llmcuda_hip::Hip;
+use llmcuda_hip::kernels::gdn::{GdnKernels, GdnScratch};
+use llmcuda_hip::kernels::gdn_chunked::{GdnChunkedKernels, GdnChunkedScratch};
+use llmcuda_hip::kernels::gq::{Format, GqKernels, Matrix, Span};
+use llmcuda_hip::kernels::qwen4::{EngramShape, Indexer, Qwen4Kernels, Streams};
+use llmcuda_hip::{HipBuffer, HipStream};
 use llmcuda_kernels::quant;
 use llmcuda_model::config::{KvCacheType, KvCacheTypes};
 use llmcuda_model::{EngramConfig, ModelConfig};
 
-use super::{EngramPlacement, Qwen4Error, err};
+pub use super::EngramPlacement;
+use super::{Qwen4Error, err};
+use crate::device::hip as device;
+use crate::models::qwen35moe::vision::hip as vision;
 
 enum EngramTable {
     Host(Vec<u8>),
@@ -66,14 +81,14 @@ enum EngramTable {
 
 /// A weight in the file's own layout: `rows` rows of `cols` values.
 struct Mat {
-    bytes: CudaSlice<u8>,
+    bytes: HipBuffer<u8>,
     ty: GgmlType,
     rows: usize,
     cols: usize,
 }
 
 impl Mat {
-    fn matrix(&self, stream: &Arc<CudaStream>) -> Matrix<'_> {
+    fn matrix(&self, stream: &Arc<HipStream>) -> Matrix<'_> {
         Matrix {
             at: Span::of(&self.bytes, stream),
             ty: Format(self.ty as u32),
@@ -89,7 +104,7 @@ impl Mat {
 
 /// One stream mixer's weights.
 struct MixerWeights {
-    norm: CudaSlice<f32>,
+    norm: HipBuffer<f32>,
     /// `[rank + streams][wide]` for a layer's mixer, as the file holds it:
     /// the bottleneck rows, then one injection row a stream. `[rank][wide]`
     /// for the head's, which injects nothing.
@@ -104,10 +119,10 @@ struct GdnWeights {
     /// `[beta | alpha][hidden]`.
     beta_alpha: Mat,
     /// `[channels][kernel]`.
-    conv: CudaSlice<f32>,
-    a: CudaSlice<f32>,
-    dt: CudaSlice<f32>,
-    norm: CudaSlice<f32>,
+    conv: HipBuffer<f32>,
+    a: HipBuffer<f32>,
+    dt: HipBuffer<f32>,
+    norm: HipBuffer<f32>,
     out: Mat,
 }
 
@@ -116,13 +131,13 @@ struct AttnWeights {
     q: Mat,
     k: Mat,
     v: Mat,
-    q_norm: CudaSlice<f32>,
-    k_norm: CudaSlice<f32>,
+    q_norm: HipBuffer<f32>,
+    k_norm: HipBuffer<f32>,
     out: Mat,
     index_q: Mat,
     index_k: Mat,
-    index_q_norm: CudaSlice<f32>,
-    index_k_norm: CudaSlice<f32>,
+    index_q_norm: HipBuffer<f32>,
+    index_k_norm: HipBuffer<f32>,
 }
 
 enum Mixer {
@@ -161,43 +176,43 @@ struct MoeWeights {
 /// they hold is weights.
 struct ExpertCache {
     slots: usize,
-    gate: CudaSlice<u8>,
-    up: CudaSlice<u8>,
-    down: CudaSlice<u8>,
+    gate: HipBuffer<u8>,
+    up: HipBuffer<u8>,
+    down: HipBuffer<u8>,
     /// An expert's slot or -1, `[experts]`.
-    slot_of: CudaSlice<i32>,
+    slot_of: HipBuffer<i32>,
     /// A slot's expert or -1, and the step it was last used in.
-    expert_of: CudaSlice<i32>,
-    stamp: CudaSlice<i32>,
-    clock: CudaSlice<i32>,
+    expert_of: HipBuffer<i32>,
+    stamp: HipBuffer<i32>,
+    clock: HipBuffer<i32>,
 }
 
 impl ExpertCache {
     fn new(
-        stream: &Arc<CudaStream>,
+        stream: &Arc<HipStream>,
         w: &MoeWeights,
         experts: usize,
         slots: usize,
     ) -> Result<Self, Qwen4Error> {
         let room = |stack: &Mat| {
-            let expert_bytes = Cuda::buffer_len(&stack.bytes) / experts;
-            Cuda::alloc_zeros::<u8>(stream, slots * expert_bytes).map_err(err)
+            let expert_bytes = Hip::buffer_len(&stack.bytes) / experts;
+            Hip::alloc_zeros::<u8>(stream, slots * expert_bytes).map_err(err)
         };
         Ok(Self {
             slots,
             gate: room(&w.gate)?,
             up: room(&w.up)?,
             down: room(&w.down)?,
-            slot_of: Cuda::upload(stream, &vec![-1i32; experts]).map_err(err)?,
-            expert_of: Cuda::upload(stream, &vec![-1i32; slots]).map_err(err)?,
-            stamp: Cuda::alloc_zeros::<i32>(stream, slots).map_err(err)?,
-            clock: Cuda::alloc_zeros::<i32>(stream, 1).map_err(err)?,
+            slot_of: Hip::upload(stream, &vec![-1i32; experts]).map_err(err)?,
+            expert_of: Hip::upload(stream, &vec![-1i32; slots]).map_err(err)?,
+            stamp: Hip::alloc_zeros::<i32>(stream, slots).map_err(err)?,
+            clock: Hip::alloc_zeros::<i32>(stream, 1).map_err(err)?,
         })
     }
 
     /// Device bytes of the slots.
     fn bytes(&self) -> usize {
-        Cuda::buffer_len(&self.gate) + Cuda::buffer_len(&self.up) + Cuda::buffer_len(&self.down)
+        Hip::buffer_len(&self.gate) + Hip::buffer_len(&self.up) + Hip::buffer_len(&self.down)
     }
 }
 
@@ -207,7 +222,7 @@ impl MoeWeights {
     /// rounded up to [`STAGE_ALIGN`]. The buffer holds a half at a time
     /// (`ffn.rs`).
     fn staged_bytes(&self) -> usize {
-        let bytes = |m: &Mat| Cuda::buffer_len(&m.bytes).next_multiple_of(STAGE_ALIGN);
+        let bytes = |m: &Mat| Hip::buffer_len(&m.bytes).next_multiple_of(STAGE_ALIGN);
         (bytes(&self.gate) + bytes(&self.up)).max(bytes(&self.down))
     }
 }
@@ -233,10 +248,10 @@ struct EngramWeights {
     table_name: String,
     key: Mat,
     value: Mat,
-    norm_key: CudaSlice<f32>,
-    norm_query: CudaSlice<f32>,
-    norm_conv: CudaSlice<f32>,
-    conv: CudaSlice<f32>,
+    norm_key: HipBuffer<f32>,
+    norm_query: HipBuffer<f32>,
+    norm_conv: HipBuffer<f32>,
+    conv: HipBuffer<f32>,
 }
 
 /// Every kernel set a pass launches, compiled once a model.
@@ -273,7 +288,7 @@ pub struct Qwen4Model {
     /// Device room for half of one host layer's routed stacks (the gate
     /// and up stacks, or the down stack), which a wide pass copies in
     /// before reading them; `None` with every expert on the device.
-    staging: Option<RefCell<CudaSlice<u8>>>,
+    staging: Option<RefCell<HipBuffer<u8>>>,
     /// The layer and half whose stacks `staging` holds, if any: the weights
     /// never change, so a half run over several passes in a row (a group,
     /// see [`Qwen4Pass::run_group`]) is copied in once.
@@ -418,29 +433,29 @@ impl Qwen4Model {
 pub struct Qwen4State {
     /// A Gated DeltaNet layer's recurrent state, `[value_heads][d][d]`, and
     /// its convolution's carried inputs, `[channels][kernel - 1]`.
-    gdn: Vec<(CudaSlice<f32>, CudaSlice<f32>)>,
+    gdn: Vec<(HipBuffer<f32>, HipBuffer<f32>)>,
     /// An attention layer's key and value caches, `max_seq` rows of
     /// `[kv_heads][256]`, binary16 or q8_0 as the model said when this was
     /// made.
-    kv: Vec<(CudaSlice<u8>, CudaSlice<u8>)>,
+    kv: Vec<(HipBuffer<u8>, HipBuffer<u8>)>,
     kv_q8: bool,
     /// `[position, position]` for each pass of a group (one for a single
     /// pass): the first position of the pass, as the indexer kernels read
     /// it.
-    d_position: CudaSlice<i32>,
+    d_position: HipBuffer<i32>,
     pub(super) position: usize,
     max_seq: usize,
-    engram_history: Option<CudaSlice<f32>>,
+    engram_history: Option<HipBuffer<f32>>,
     pub(super) recent: Vec<u32>,
     /// An attention layer's indexer block keys and open block's key sum.
-    index: Vec<(CudaSlice<f32>, CudaSlice<f32>)>,
+    index: Vec<(HipBuffer<f32>, HipBuffer<f32>)>,
     /// The sequence's images, none for text alone.
     images: Option<images::Images>,
     /// With the MTP block loaded: what a sequence keeps for it besides the
     /// last of `kv` and `index`, which are its caches.
-    pub(super) mtp: Option<crate::models::qwen4exp::mtp::MtpState>,
-    /// What a draft window is taken back to (`qwen4/mtp.rs`).
-    pub(super) held: crate::models::qwen4exp::mtp::Held,
+    mtp: Option<mtp_state::MtpState>,
+    /// What a draft window is taken back to (`qwen4exp/mtp_state.rs`).
+    held: mtp_state::Held,
 }
 
 impl Qwen4State {
@@ -461,7 +476,7 @@ impl Qwen4State {
     /// residual the MTP block reads next.
     pub(super) fn each_carried(
         &self,
-        f: &mut dyn FnMut(&CudaSlice<f32>) -> Result<(), Qwen4Error>,
+        f: &mut dyn FnMut(&HipBuffer<f32>) -> Result<(), Qwen4Error>,
     ) -> Result<(), Qwen4Error> {
         for (recurrent, conv) in &self.gdn {
             f(recurrent)?;
@@ -479,7 +494,7 @@ impl Qwen4State {
     /// As [`Self::each_carried`], to write them.
     pub(super) fn each_carried_mut(
         &mut self,
-        f: &mut dyn FnMut(&mut CudaSlice<f32>) -> Result<(), Qwen4Error>,
+        f: &mut dyn FnMut(&mut HipBuffer<f32>) -> Result<(), Qwen4Error>,
     ) -> Result<(), Qwen4Error> {
         for (recurrent, conv) in &mut self.gdn {
             f(recurrent)?;
@@ -506,11 +521,11 @@ struct Scratch {
     /// The residuals of a group's passes after the first, which swap with
     /// `residual` as each pass takes its turn at a layer; grown by
     /// [`Qwen4Pass::reserve_group`].
-    group_residual: Vec<CudaSlice<f32>>,
+    group_residual: Vec<HipBuffer<f32>>,
     /// The injection weights a pass's second mixer leaves its layer's last
     /// combine, for a group's passes after the first: they swap with
     /// `bottleneck` as the residuals do.
-    group_bottleneck: Vec<CudaSlice<f32>>,
+    group_bottleneck: Vec<HipBuffer<f32>>,
     /// Passes the feed-forward's buffers hold at once: one, or what
     /// [`Qwen4Pass::reserve_group`] grew them to. `ids`, `weights`,
     /// `sorted`, `act`, `sh_gate` and `sh_logit` are that many passes' end
@@ -518,90 +533,90 @@ struct Scratch {
     group: usize,
     /// Every pass's `mixed` of a group, end to end: what the experts' gate
     /// and up products read. Unused by a pass alone.
-    group_mixed: CudaSlice<f32>,
+    group_mixed: HipBuffer<f32>,
     /// Scratch of the sort in blocks (`GqKernels::sort_blocks`).
-    sort_work: CudaSlice<i32>,
+    sort_work: HipBuffer<i32>,
     /// What `qa` holds of `mixed` after a pass's routing.
     mixed_copy: Copied,
-    embedding: CudaSlice<f32>,
-    residual: CudaSlice<f32>,
-    normalized: CudaSlice<f32>,
+    embedding: HipBuffer<f32>,
+    residual: HipBuffer<f32>,
+    normalized: HipBuffer<f32>,
     /// A product input's copy, q8_1 or binary16 ([`Input`]): two, for the
     /// products whose input outlives a second copy.
-    qa: CudaSlice<u8>,
-    qb: CudaSlice<u8>,
+    qa: HipBuffer<u8>,
+    qb: HipBuffer<u8>,
     /// A mixer's bottleneck rows, `[positions][rank + streams]`: the
     /// bottleneck, then the injection weights the layer's combine reads.
-    bottleneck: CudaSlice<f32>,
-    zero_inject: CudaSlice<f32>,
-    gate: CudaSlice<f32>,
-    mixed: CudaSlice<f32>,
-    block_out: CudaSlice<f32>,
+    bottleneck: HipBuffer<f32>,
+    zero_inject: HipBuffer<f32>,
+    gate: HipBuffer<f32>,
+    mixed: HipBuffer<f32>,
+    block_out: HipBuffer<f32>,
 
-    qkvz: CudaSlice<f32>,
-    ba: CudaSlice<f32>,
-    gq: CudaSlice<f32>,
-    gk: CudaSlice<f32>,
-    gv: CudaSlice<f32>,
-    beta: CudaSlice<f32>,
-    decay: CudaSlice<f32>,
-    core: CudaSlice<f32>,
-    gated: CudaSlice<f32>,
+    qkvz: HipBuffer<f32>,
+    ba: HipBuffer<f32>,
+    gq: HipBuffer<f32>,
+    gk: HipBuffer<f32>,
+    gv: HipBuffer<f32>,
+    beta: HipBuffer<f32>,
+    decay: HipBuffer<f32>,
+    core: HipBuffer<f32>,
+    gated: HipBuffer<f32>,
     gdn_scratch: GdnScratch,
     chunked_scratch: GdnChunkedScratch,
 
-    qfull: CudaSlice<f32>,
-    kraw: CudaSlice<f32>,
-    vraw: CudaSlice<f32>,
-    q: CudaSlice<f32>,
-    attn: CudaSlice<f32>,
-    part_o: CudaSlice<f32>,
-    part_ml: CudaSlice<f32>,
-    index_keys: CudaSlice<f32>,
-    index_queries: CudaSlice<f32>,
+    qfull: HipBuffer<f32>,
+    kraw: HipBuffer<f32>,
+    vraw: HipBuffer<f32>,
+    q: HipBuffer<f32>,
+    attn: HipBuffer<f32>,
+    part_o: HipBuffer<f32>,
+    part_ml: HipBuffer<f32>,
+    index_keys: HipBuffer<f32>,
+    index_queries: HipBuffer<f32>,
     /// A score a block for each of [`INDEX_SCORE_ROWS`] queries, `stride`
     /// a row. Grown by [`Qwen4Pass::reserve`].
-    index_scores: CudaSlice<f32>,
+    index_scores: HipBuffer<f32>,
     index_stride: usize,
     /// The first position of each run of [`INDEX_SCORE_ROWS`] queries of a
     /// wider pass, as the selection's kernels read it.
-    index_tile_positions: CudaSlice<i32>,
+    index_tile_positions: HipBuffer<i32>,
     host_tile_positions: Vec<i32>,
-    index_blocks: CudaSlice<i32>,
+    index_blocks: HipBuffer<i32>,
     /// Where a short pass's selection shortlists its blocks
     /// (`GqKernels::index_select`).
-    index_lists: CudaSlice<i32>,
+    index_lists: HipBuffer<i32>,
 
-    logits: CudaSlice<f32>,
-    ids: CudaSlice<i32>,
-    weights: CudaSlice<f32>,
-    sorted: CudaSlice<i32>,
-    chunks: CudaSlice<i32>,
-    nchunks: CudaSlice<i32>,
+    logits: HipBuffer<f32>,
+    ids: HipBuffer<i32>,
+    weights: HipBuffer<f32>,
+    sorted: HipBuffer<i32>,
+    chunks: HipBuffer<i32>,
+    nchunks: HipBuffer<i32>,
     /// A step's experts as an expert cache's slots, and the experts to
     /// copy into it (`GqKernels::cache_admit`).
-    cache_ids: CudaSlice<i32>,
-    cache_copies: CudaSlice<i32>,
-    cache_count: CudaSlice<i32>,
-    act: CudaSlice<f32>,
-    expert_out: CudaSlice<f32>,
-    sh_gate: CudaSlice<f32>,
-    sh_up: CudaSlice<f32>,
-    shared: CudaSlice<f32>,
-    sh_logit: CudaSlice<f32>,
+    cache_ids: HipBuffer<i32>,
+    cache_copies: HipBuffer<i32>,
+    cache_count: HipBuffer<i32>,
+    act: HipBuffer<f32>,
+    expert_out: HipBuffer<f32>,
+    sh_gate: HipBuffer<f32>,
+    sh_up: HipBuffer<f32>,
+    shared: HipBuffer<f32>,
+    sh_logit: HipBuffer<f32>,
 
-    engram_emb: CudaSlice<f32>,
-    engram_gate: CudaSlice<f32>,
+    engram_emb: HipBuffer<f32>,
+    engram_gate: HipBuffer<f32>,
 
     /// With the MTP block: a pass's rows of the trunk's residual, each one
     /// position back, and the block's input columns,
     /// `[positions][streams][2 * hidden]`.
-    mtp_h: CudaSlice<f32>,
-    mtp_cols: CudaSlice<f32>,
+    mtp_h: HipBuffer<f32>,
+    mtp_cols: HipBuffer<f32>,
 
     /// With a drafter: a feature row a position, every pass of a group end
     /// to end, summed over the tapped layers as they run (`dflash2.rs`).
-    features: CudaSlice<f32>,
+    features: HipBuffer<f32>,
 }
 
 /// Passes whose routed experts' down products run as one. Their output is
@@ -614,17 +629,17 @@ pub(super) const DOWN_PASSES: usize = 4;
 /// (`llmcuda_kernels::qwen4`): the name, the layer (`usize::MAX` outside
 /// the layers) and the buffer, whose first positions-times-width values
 /// are the tensor.
-pub type Waypoint<'a> = &'a mut dyn FnMut(&str, usize, &CudaSlice<f32>);
+pub type Waypoint<'a> = &'a mut dyn FnMut(&str, usize, &HipBuffer<f32>);
 
 const NO_LAYER: usize = usize::MAX;
 
 /// A pass over exactly `tokens` positions.
 pub struct Qwen4Pass {
     tokens: usize,
-    logits: CudaSlice<f32>,
+    logits: HipBuffer<f32>,
     /// Every row's logits, for a pass that has run a window
     /// ([`Qwen4Pass::run_rows`]).
-    row_logits: Option<CudaSlice<f32>>,
+    row_logits: Option<HipBuffer<f32>>,
 }
 
 /// Columns from which a quantized projection runs on the wave matrix
@@ -676,7 +691,7 @@ impl<'a> Input<'a> {
 
 /// One pass's launches.
 struct Run<'a> {
-    stream: &'a Arc<CudaStream>,
+    stream: &'a Arc<HipStream>,
     m: &'a Qwen4Model,
     k: &'a Kernels,
     s: &'a mut Scratch,

@@ -72,7 +72,7 @@ use cudarc::driver::{CudaSlice, CudaStream, DriverError};
 
 use llmcuda_cuda::kernels::layer_ops::LayerOpsError;
 
-use crate::device::viewslice::subslice;
+use crate::device::cuda::viewslice::subslice;
 use crate::models::qwen35moe::block::gdn::{
     GdnBlock, GdnBlockError, GdnGeometry, GdnLayerInt8, GdnLayerWeights, GdnState,
 };

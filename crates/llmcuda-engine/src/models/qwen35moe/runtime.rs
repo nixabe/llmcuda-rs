@@ -16,7 +16,7 @@ use crate::models::qwen35moe::block::mtp::{MtpBlock, MtpBlockError};
 use crate::models::qwen35moe::forward::{
     BatchStepGraph, Forward, WaypointStage, arena_holds_model_entry, host_holds,
 };
-use crate::models::qwen35moe::vision::VisionForward;
+use crate::models::qwen35moe::vision::cuda::VisionForward;
 use crate::sampling::Sampler;
 use crate::sampling::{SamplingParams, picker::argmax};
 use crate::serving::ModelRuntime;
@@ -679,7 +679,7 @@ impl Qwen35MoeRuntime {
                 let vision_file = GgufFile::open(path)?;
                 let vision_cfg = llmcuda_model::VisionConfig::from_gguf(&vision_file, &config)
                     .map_err(|e| RuntimeError::Vision(e.to_string()))?;
-                let vision_weights = crate::models::qwen35moe::vision::load_vision_weights(
+                let vision_weights = crate::models::qwen35moe::vision::cuda::load_vision_weights(
                     &vision_file,
                     &vision_cfg,
                 )
@@ -811,9 +811,9 @@ impl Qwen35MoeRuntime {
             let n = img.placement.tokens() * hidden;
             // SAFETY: `out` holds at least `n` floats (the tower checked the
             // patch budget) and `embeds` was sized to the placement total.
-            let src = unsafe { crate::device::viewslice::subslice(&self.stream, out, 0, n) };
+            let src = unsafe { crate::device::cuda::viewslice::subslice(&self.stream, out, 0, n) };
             let mut dst = unsafe {
-                crate::device::viewslice::subslice(&self.stream, &embeds, row * hidden, n)
+                crate::device::cuda::viewslice::subslice(&self.stream, &embeds, row * hidden, n)
             };
             Cuda::copy_all(&self.stream, &*src, &mut *dst)?;
             row += img.placement.tokens();
@@ -1161,7 +1161,9 @@ impl Qwen35MoeRuntime {
             // allocated with; `w * hidden` is within `h`'s largest-shape
             // allocation.
             let pos_views: SmallVec<[_; 3]> = (0..w)
-                .map(|r| unsafe { crate::device::viewslice::subslice(&stream, positions, r, 1) })
+                .map(|r| unsafe {
+                    crate::device::cuda::viewslice::subslice(&stream, positions, r, 1)
+                })
                 .collect();
             let pos_refs: SmallVec<[&cudarc::driver::CudaSlice<i32>; 3]> =
                 pos_views.iter().map(|view| &**view).collect();
@@ -1177,7 +1179,7 @@ impl Qwen35MoeRuntime {
                 .collect();
             let sampled = {
                 let h_view =
-                    unsafe { crate::device::viewslice::subslice(&stream, h, 0, w * hidden) };
+                    unsafe { crate::device::cuda::viewslice::subslice(&stream, h, 0, w * hidden) };
                 block.forward_batch_decode(
                     &stream,
                     &toks,
@@ -1698,9 +1700,10 @@ impl Qwen35MoeRuntime {
         // SAFETY: element 0 of `positions` (len `max_batch >= 1`) and the
         // first `width * hidden` elements of `h` (sized for the largest
         // shape) — both in bounds by construction.
-        let mut pos0 = unsafe { crate::device::viewslice::subslice(stream, positions, 0, 1) };
+        let mut pos0 = unsafe { crate::device::cuda::viewslice::subslice(stream, positions, 0, 1) };
         Cuda::copy_from_host(stream, &[start as i32], &mut *pos0, 0)?;
-        let h_view = unsafe { crate::device::viewslice::subslice(stream, h, 0, width * hidden) };
+        let h_view =
+            unsafe { crate::device::cuda::viewslice::subslice(stream, h, 0, width * hidden) };
         let index = shapes
             .iter()
             .position(|(t, _)| *t == width)

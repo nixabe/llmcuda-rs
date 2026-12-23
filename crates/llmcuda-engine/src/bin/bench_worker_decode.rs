@@ -19,6 +19,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use llmcuda_cache::CacheConfig;
+use llmcuda_engine::DeviceId;
 use llmcuda_engine::{SamplingParams, ServingConfig, Worker, WorkerId};
 use llmcuda_gguf::GgufFile;
 use llmcuda_model::ModelConfig;
@@ -94,7 +95,7 @@ fn run_width(
     let attention_blocks = TOTAL_CONTEXT / cache.attention_block_size();
     let mut worker = Worker::new(
         WorkerId(0),
-        0,
+        DeviceId::cuda(0),
         cache,
         scheduler,
         attention_blocks,

@@ -24,17 +24,13 @@ pub(crate) fn refusal(
     backend: DeviceBackend,
 ) -> Option<Refusal> {
     let name = config.architecture;
-    let build = match backend {
-        DeviceBackend::Cuda => "CUDA",
-        DeviceBackend::Hip => "HIP",
-    };
     let refuse = |section, why| Some(Refusal { section, why });
     // `flag` is for the models `has` accepts, and this is not one of them.
     let only = &|section: &'static str, flag: &str, what: &str, has: fn(&Features) -> bool| {
         refuse(
             section,
             format!(
-                "{flag}: {what}, in the {build} build, is for {}; the model is {name}",
+                "{flag}: {what}, on {backend}, is for {}; the model is {name}",
                 Architecture::listing(backend, has)
             ),
         )

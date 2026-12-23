@@ -18,11 +18,12 @@ impl ModelSpec for MuseGlimmer {
 
     fn image_input(
         &self,
+        backend: DeviceBackend,
         file: &GgufFile,
         config: &ModelConfig,
     ) -> Result<Box<dyn ImageInput>, String> {
         let tower = MuseVisionConfig::from_gguf(file, config).map_err(|e| e.to_string())?;
-        Ok(Box::new(super::input::MuseImages(tower)))
+        Ok(Box::new(super::input::MuseImages::new(tower, backend)))
     }
 
     /// Every tensor is uploaded as the file stores it, on CUDA the four
@@ -30,11 +31,12 @@ impl ModelSpec for MuseGlimmer {
     /// reads the token embedding from the file mapping.
     fn weight_bytes(
         &self,
+        backend: DeviceBackend,
         _path: &Path,
         file: &GgufFile,
         _config: &ModelConfig,
     ) -> Result<u64, String> {
-        let cuda = crate::models::BACKEND == DeviceBackend::Cuda;
+        let cuda = backend == DeviceBackend::Cuda;
         Ok(file
             .tensors()
             .iter()
@@ -43,7 +45,7 @@ impl ModelSpec for MuseGlimmer {
             .sum())
     }
 
-    fn has_mtp(&self, _file: &GgufFile, _config: &ModelConfig) -> bool {
+    fn has_mtp(&self, _backend: DeviceBackend, _file: &GgufFile, _config: &ModelConfig) -> bool {
         false
     }
 
@@ -67,8 +69,10 @@ impl ModelSpec for MuseGlimmer {
         let rows = options
             .prefill_chunk
             .min(MuseConfig::SERVING_PASS_ROWS as usize);
-        #[cfg(not(feature = "qwen"))]
-        plan_hip(config, options, rows, plan)?;
+        #[cfg(feature = "hip")]
+        if options.backend == DeviceBackend::Hip {
+            plan_hip(config, options, rows, plan)?;
+        }
         plan_drafter(config, options, rows, plan)?;
         // The perception encoder shares the card, in binary16 at the size
         // the file's BF16 has. The HIP build counted its own above.
@@ -100,7 +104,7 @@ impl ModelSpec for MuseGlimmer {
 /// The HIP pass's scratch as the forward allocates it, for the pieces it is
 /// built for, in place of the generic allowance (which is the Qwen-family
 /// engine's, and unmeasured); and its vision tower.
-#[cfg(not(feature = "qwen"))]
+#[cfg(feature = "hip")]
 fn plan_hip(
     config: &ModelConfig,
     options: &ServingOptions,
@@ -109,16 +113,17 @@ fn plan_hip(
 ) -> Result<(), String> {
     use llmcuda_kernels::muse_vision::raster;
 
+    use super::hip::{MAX_BATCHED_DECODES, MAX_VERIFY_ROWS, MusePass, vision};
     use crate::models::spec::{file_bytes, open};
 
     // Batched drafting verifies every sequence's block in one pass of
     // sixteen rows.
     let rows = if options.batched_drafts {
-        crate::models::muse_glimmer::MAX_VERIFY_ROWS
+        MAX_VERIFY_ROWS
     } else {
-        crate::models::muse_glimmer::MAX_BATCHED_DECODES
+        MAX_BATCHED_DECODES
     };
-    let scratch = crate::models::muse_glimmer::MusePass::scratch_bytes(config, width, rows);
+    let scratch = MusePass::scratch_bytes(config, width, rows);
     plan.budget.compute_buffer_bytes = scratch;
     plan.notes.push(format!(
         "\npass             {:.2} GiB of scratch, prefill pieces of {width} rows",
@@ -131,7 +136,7 @@ fn plan_hip(
         let tower = raster::MuseVisionConfig::from_gguf(&open(path)?)?;
         let weights = file_bytes(path);
         let patches = options.image_max_tokens as usize * 4;
-        let scratch = crate::models::muse_glimmer::vision::scratch_bytes(&tower, patches);
+        let scratch = vision::scratch_bytes(&tower, patches);
         plan.budget.weights_bytes += weights;
         plan.budget.compute_buffer_bytes += scratch;
         plan.notes.push(format!(

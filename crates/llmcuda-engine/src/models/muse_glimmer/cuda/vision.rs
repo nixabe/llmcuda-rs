@@ -22,7 +22,7 @@
 //!   `mm.0` that reads a token's sixteen rows, each pooled group's four
 //!   columns a quarter of the one they replace. That copy is 4× the
 //!   first's size (201 MB), and is built only for a tower that takes video.
-//! - **Rotary layout.** As in [`crate::models::inkling2_loop::vision`]: llama.cpp rotates
+//! - **Rotary layout.** As in [`crate::models::inkling2_loop::cuda::vision`]: llama.cpp rotates
 //!   adjacent pairs, x in the first half of a head and y in the second;
 //!   `vision_rope_qk` rotates `(j, j + head_dim / 2)`, so the query and key
 //!   rows are permuted to match.
@@ -59,7 +59,7 @@ use llmcuda_kernels::inkling_vision::resized_position_embedding;
 use llmcuda_kernels::muse_vision::{MuseVisionWeights, PreprocessedMuseImage};
 use llmcuda_model::MuseVisionConfig;
 
-use crate::models::qwen35moe::vision::VisionForwardError;
+use crate::models::qwen35moe::vision::cuda::VisionForwardError;
 
 /// The factor the residual stream is carried at: see the module
 /// documentation.
@@ -141,7 +141,7 @@ pub struct MuseVisionForward {
 }
 
 /// Where dim `d` of a head goes so that `vision_rope_qk`'s pairs are
-/// llama.cpp's: see [`crate::models::inkling2_loop::vision`].
+/// llama.cpp's: see [`crate::models::inkling2_loop::cuda::vision`].
 fn rope_slot(d: usize, head_dim: usize) -> usize {
     let (half_dim, quarter) = (head_dim / 2, head_dim / 4);
     let (axis, within) = (d / half_dim, d % half_dim);
@@ -552,8 +552,8 @@ impl MuseVisionForward {
         // buffers are borrowed.
         let (from, mut to) = unsafe {
             (
-                crate::device::viewslice::subslice(&self.stream, src, src_at, n),
-                crate::device::viewslice::subslice(&self.stream, dst, dst_at, n),
+                crate::device::cuda::viewslice::subslice(&self.stream, src, src_at, n),
+                crate::device::cuda::viewslice::subslice(&self.stream, dst, dst_at, n),
             )
         };
         self.kernels.to_f32(&self.stream, &from, &mut to, n)?;
@@ -685,7 +685,7 @@ impl MuseVisionForward {
             // frames of `max_patches >= rows` patches, and is read only by
             // the launch below, ordered on `stream` with the buffer alive.
             let second = unsafe {
-                crate::device::viewslice::subslice(
+                crate::device::cuda::viewslice::subslice(
                     stream,
                     &d.patches_in,
                     rows * patch_len,

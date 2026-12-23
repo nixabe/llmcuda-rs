@@ -24,15 +24,16 @@ mod tokenizer;
 
 use clap::{CommandFactory, FromArgMatches};
 use llmcuda_cache::config::CacheConfig;
-use llmcuda_cuda::{check_gate, device};
-use llmcuda_engine::models::{self, BACKEND, ModelSpec, ServingOptions, VramPlan};
+use llmcuda_engine::backends;
+use llmcuda_engine::models::{self, ModelSpec, ServingOptions, VramPlan};
 use llmcuda_engine::{
-    DEFAULT_SNAPSHOT_SLOTS_PER_WORKER, Engine, RouterConfig, ServingConfig, SnapshotArenaSize,
-    Speculation, snapshot_bytes_per_interval, snapshot_bytes_per_state,
+    DEFAULT_SNAPSHOT_SLOTS_PER_WORKER, DeviceId, Engine, RouterConfig, ServingConfig,
+    SnapshotArenaSize, Speculation, snapshot_bytes_per_interval, snapshot_bytes_per_state,
 };
 use llmcuda_model::budget;
 use llmcuda_model::{
-    EngramStore, Features, KvCacheType, KvCacheTypes, ModelConfig, PrefixReuse, verify,
+    DeviceBackend, EngramStore, Features, KvCacheType, KvCacheTypes, ModelConfig, PrefixReuse,
+    verify,
 };
 use llmcuda_sched::config::SchedulerConfig;
 use llmcuda_server::cli::{Args, EngramHome, SpecType};
@@ -449,12 +450,13 @@ struct Model {
     weight_bytes: u64,
 }
 
-/// Read the model at `path`, whatever it declares itself to be.
+/// Read the model at `path`, whatever it declares itself to be, to serve on
+/// `backend`.
 ///
 /// Opening the GGUF here costs an mmap and a header parse; the alternative —
 /// defaulting to one architecture and letting the weight schema object —
 /// produces a hundred shape mismatches for what is one fact.
-fn read_model(path: &std::path::Path) -> Result<Model, String> {
+fn read_model(path: &std::path::Path, backend: DeviceBackend) -> Result<Model, String> {
     if !path.is_file() {
         return Err(format!("{} is not a file", path.display()));
     }
@@ -463,22 +465,28 @@ fn read_model(path: &std::path::Path) -> Result<Model, String> {
     let config = ModelConfig::from_gguf(&file).map_err(|e| named(e.to_string()))?;
     let spec = models::find(config.architecture).map_err(named)?;
     let features = config
-        .features(BACKEND)
-        .ok_or_else(|| named(format!("{} does not run here", config.architecture)))?;
+        .features(backend)
+        .ok_or_else(|| named(format!("{} does not run on {backend}", config.architecture)))?;
     Ok(Model {
         spec,
         features,
         name: file.get_str("general.name").map(str::to_owned),
-        has_mtp: spec.has_mtp(&file, &config),
-        weight_bytes: spec.weight_bytes(path, &file, &config).map_err(named)?,
+        has_mtp: spec.has_mtp(backend, &file, &config),
+        weight_bytes: spec
+            .weight_bytes(backend, path, &file, &config)
+            .map_err(named)?,
         config,
     })
 }
 
 /// What `args` ask of the model itself.
-fn serving_options(args: &Args, speculation: Speculation) -> ServingOptions {
+fn serving_options(
+    args: &Args,
+    backend: DeviceBackend,
+    speculation: Speculation,
+) -> ServingOptions {
     ServingOptions {
-        backend: BACKEND,
+        backend,
         model: args.model.clone(),
         slots: args.slots_per_worker,
         total_context: args.total_context,
@@ -513,6 +521,16 @@ fn main() -> std::process::ExitCode {
     let mut args = parse_args(expand_two_letter_shorts(rest));
 
     info!("llmcuda preflight\n");
+
+    let backend = args.backend.unwrap_or_else(backends::preferred);
+    if !backends::compiled().contains(&backend.flag()) {
+        error!(
+            "backend          FAIL — --backend {}: this build has {}",
+            backend.flag(),
+            backends::compiled().join(", ")
+        );
+        return std::process::ExitCode::FAILURE;
+    }
 
     // The sampling defaults stand in for per-request values, which are
     // range-checked at request time; a default outside that range would turn
@@ -563,14 +581,14 @@ fn main() -> std::process::ExitCode {
         name: file_name,
         has_mtp,
         weight_bytes,
-    } = match read_model(&args.model) {
+    } = match read_model(&args.model, backend) {
         Ok(model) => model,
         Err(e) => {
             error!("model            FAIL — {e}");
             return std::process::ExitCode::FAILURE;
         }
     };
-    if let Some(refusal) = checks::refusal(&args, &model, &features, BACKEND) {
+    if let Some(refusal) = checks::refusal(&args, &model, &features, backend) {
         error!("{:<16} FAIL — {}", refusal.section, refusal.why);
         return std::process::ExitCode::FAILURE;
     }
@@ -586,7 +604,7 @@ fn main() -> std::process::ExitCode {
     // The serving choices the model keeps among its settings, the KV formats
     // first: page bytes, the VRAM budget, snapshot sizes and every worker's
     // cache all follow `model.kv_cache`.
-    let options = serving_options(&args, speculation);
+    let options = serving_options(&args, backend, speculation);
     model.kv_cache = options.kv_cache;
     let mut notes = Vec::new();
     if let Err(why) = spec.configure(&mut model, &options, &mut notes) {
@@ -630,7 +648,7 @@ fn main() -> std::process::ExitCode {
         .as_ref()
         .map(|path| {
             let file = llmcuda_gguf::GgufFile::open(path).map_err(|e| e.to_string())?;
-            spec.image_input(&file, &model)
+            spec.image_input(backend, &file, &model)
         })
         .transpose()
     {
@@ -812,29 +830,25 @@ fn main() -> std::process::ExitCode {
     //    before the VRAM budget, so headroom is computed against this card's
     //    measured memory rather than a hardcoded assumption.
     info!("");
-    if !device::driver_available() {
-        warn!("devices          SKIPPED — no CUDA driver on this host");
+    if !backends::driver_available(backend) {
+        warn!("devices          SKIPPED — no {backend} driver on this host");
         warn!("\nPreflight incomplete: host-side configuration is valid, but the");
         info!("device fleet was not checked. This is not a passing preflight.");
         return std::process::ExitCode::FAILURE;
     }
 
-    let devices = match device::probe_all() {
-        Ok(d) => d,
+    let devices = match backends::cards(backend) {
+        Ok(cards) => cards,
         Err(e) => {
-            error!("devices          FAIL — {e:?}");
+            error!("devices          FAIL — {e}");
             return std::process::ExitCode::FAILURE;
         }
     };
-    if let Err(e) = check_gate(&devices) {
-        error!("devices          FAIL — {e}");
-        return std::process::ExitCode::FAILURE;
-    }
     info!(
         "devices          {} × {} ({})",
         devices.len(),
         devices[0].name,
-        devices[0].fleet_summary()
+        devices[0].summary
     );
 
     // 5. VRAM budget, against this card's measured memory.
@@ -879,9 +893,9 @@ fn main() -> std::process::ExitCode {
     // 6. Engine. One worker per device, sharing one prefix tree.
     let attention_blocks = args.total_context / cache.attention_block_size();
     let retention_interval = cache.gdn_retention_interval() as usize;
-    let ordinals: Vec<usize> = devices.iter().map(|d| d.ordinal).collect();
+    let ids: Vec<DeviceId> = devices.iter().map(|card| card.id).collect();
     let engine = Engine::new(
-        &ordinals,
+        &ids,
         cache,
         sched,
         attention_blocks,

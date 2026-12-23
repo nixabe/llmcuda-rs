@@ -1,6 +1,6 @@
 //! A Gated DeltaNet layer.
 
-use cudarc::driver::CudaSlice;
+use llmcuda_hip::HipBuffer;
 
 use super::{GdnWeights, Input, Qwen4Error, Run, err};
 
@@ -9,7 +9,7 @@ impl Run<'_> {
     pub(super) fn gdn(
         &mut self,
         w: &GdnWeights,
-        state: &mut (CudaSlice<f32>, CudaSlice<f32>),
+        state: &mut (HipBuffer<f32>, HipBuffer<f32>),
     ) -> Result<(), Qwen4Error> {
         let (t, c) = (self.t, &self.m.config);
         let n = self.m.streams.hidden;

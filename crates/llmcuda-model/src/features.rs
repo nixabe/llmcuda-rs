@@ -7,12 +7,44 @@
 
 use crate::{ARCHITECTURES, Architecture, KvCacheTypes};
 
-/// The device a build of the engine runs on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What a device is driven through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DeviceBackend {
     Cuda,
     /// ROCm.
     Hip,
+}
+
+impl DeviceBackend {
+    pub const ALL: [Self; 2] = [Self::Cuda, Self::Hip];
+
+    /// What the command line calls it.
+    pub const fn flag(self) -> &'static str {
+        match self {
+            Self::Cuda => "cuda",
+            Self::Hip => "hip",
+        }
+    }
+}
+
+impl core::str::FromStr for DeviceBackend {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|backend| backend.flag() == s)
+            .ok_or_else(|| format!("unknown backend `{s}`"))
+    }
+}
+
+impl core::fmt::Display for DeviceBackend {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Cuda => "CUDA",
+            Self::Hip => "HIP",
+        })
+    }
 }
 
 /// Which formats a growing attention cache can be held in.

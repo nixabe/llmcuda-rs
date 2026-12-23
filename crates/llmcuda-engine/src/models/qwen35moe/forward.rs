@@ -2010,7 +2010,7 @@ impl Forward {
         }
         for seq in 0..n {
             let source = unsafe {
-                crate::device::viewslice::subslice(
+                crate::device::cuda::viewslice::subslice(
                     stream,
                     &self.final_norm,
                     (seq * chunk_tokens + chunk_tokens - 1) * self.hidden,
@@ -2018,7 +2018,7 @@ impl Forward {
                 )
             };
             let mut destination = unsafe {
-                crate::device::viewslice::subslice(
+                crate::device::cuda::viewslice::subslice(
                     stream,
                     &self.mixer_out,
                     seq * self.hidden,
@@ -2029,7 +2029,7 @@ impl Forward {
         }
         let lm_head = self.batch_lm_head.as_ref().expect("checked above");
         let last_rows = unsafe {
-            crate::device::viewslice::subslice(stream, &self.mixer_out, 0, n * self.hidden)
+            crate::device::cuda::viewslice::subslice(stream, &self.mixer_out, 0, n * self.hidden)
         };
         lm_head.forward(
             stream,
@@ -2410,10 +2410,15 @@ impl Forward {
                         // [slot, rope] pairs — allocated by
                         // `enable_batch_decode`.
                         position_views.push(unsafe {
-                            crate::device::viewslice::subslice(stream, batch_positions, 2 * i, 1)
+                            crate::device::cuda::viewslice::subslice(
+                                stream,
+                                batch_positions,
+                                2 * i,
+                                1,
+                            )
                         });
                         rope_views.push(unsafe {
-                            crate::device::viewslice::subslice(
+                            crate::device::cuda::viewslice::subslice(
                                 stream,
                                 batch_positions,
                                 2 * i + 1,
@@ -2520,7 +2525,7 @@ impl Forward {
             // `batch_argmax_out` is `n`, all allocated by
             // `enable_batch_decode` to exactly those widths.
             let row = unsafe {
-                crate::device::viewslice::subslice(
+                crate::device::cuda::viewslice::subslice(
                     stream,
                     self.batch_logits.as_ref().expect("checked by the caller"),
                     i * vocab,
@@ -2528,7 +2533,7 @@ impl Forward {
                 )
             };
             let mut values = unsafe {
-                crate::device::viewslice::subslice(
+                crate::device::cuda::viewslice::subslice(
                     stream,
                     self.batch_argmax_values
                         .as_ref()
@@ -2538,7 +2543,7 @@ impl Forward {
                 )
             };
             let mut indices = unsafe {
-                crate::device::viewslice::subslice(
+                crate::device::cuda::viewslice::subslice(
                     stream,
                     self.batch_argmax_indices
                         .as_ref()
@@ -2548,7 +2553,7 @@ impl Forward {
                 )
             };
             let mut out_one = unsafe {
-                crate::device::viewslice::subslice(
+                crate::device::cuda::viewslice::subslice(
                     stream,
                     self.batch_argmax_out
                         .as_ref()
@@ -2587,7 +2592,7 @@ impl Forward {
         let vocab = self.vocab;
         for i in 0..rows {
             let row = unsafe {
-                crate::device::viewslice::subslice(
+                crate::device::cuda::viewslice::subslice(
                     stream,
                     self.batch_logits.as_ref().expect("batch output enabled"),
                     i * vocab,
@@ -2595,7 +2600,7 @@ impl Forward {
                 )
             };
             let mut values = unsafe {
-                crate::device::viewslice::subslice(
+                crate::device::cuda::viewslice::subslice(
                     stream,
                     self.batch_argmax_values
                         .as_ref()
@@ -2605,7 +2610,7 @@ impl Forward {
                 )
             };
             let mut indices = unsafe {
-                crate::device::viewslice::subslice(
+                crate::device::cuda::viewslice::subslice(
                     stream,
                     self.batch_argmax_indices
                         .as_ref()
@@ -2615,7 +2620,7 @@ impl Forward {
                 )
             };
             let mut output = unsafe {
-                crate::device::viewslice::subslice(
+                crate::device::cuda::viewslice::subslice(
                     stream,
                     self.batch_argmax_out
                         .as_ref()
@@ -2867,7 +2872,7 @@ impl Forward {
             // `batch_argmax_out` are all sized from `enable_batch_decode` to
             // exactly `n` (times `vocab` or `ARGMAX_BLOCKS` where relevant).
             let row = unsafe {
-                crate::device::viewslice::subslice(
+                crate::device::cuda::viewslice::subslice(
                     stream,
                     self.batch_logits.as_ref().expect("checked above"),
                     i * vocab,
@@ -2875,7 +2880,7 @@ impl Forward {
                 )
             };
             let mut values = unsafe {
-                crate::device::viewslice::subslice(
+                crate::device::cuda::viewslice::subslice(
                     stream,
                     self.batch_argmax_values.as_ref().expect("checked above"),
                     i * ARGMAX_BLOCKS,
@@ -2883,7 +2888,7 @@ impl Forward {
                 )
             };
             let mut indices = unsafe {
-                crate::device::viewslice::subslice(
+                crate::device::cuda::viewslice::subslice(
                     stream,
                     self.batch_argmax_indices.as_ref().expect("checked above"),
                     i * ARGMAX_BLOCKS,
@@ -2891,7 +2896,7 @@ impl Forward {
                 )
             };
             let mut out_one = unsafe {
-                crate::device::viewslice::subslice(
+                crate::device::cuda::viewslice::subslice(
                     stream,
                     self.batch_argmax_out.as_ref().expect("checked above"),
                     i,
@@ -3183,7 +3188,7 @@ impl Forward {
             // `enable_batch_decode` to exactly `rows` (times `vocab` or
             // `ARGMAX_BLOCKS` where relevant).
             let row = unsafe {
-                crate::device::viewslice::subslice(
+                crate::device::cuda::viewslice::subslice(
                     stream,
                     self.batch_logits.as_ref().expect("checked above"),
                     i * vocab,
@@ -3191,7 +3196,7 @@ impl Forward {
                 )
             };
             let mut values = unsafe {
-                crate::device::viewslice::subslice(
+                crate::device::cuda::viewslice::subslice(
                     stream,
                     self.batch_argmax_values.as_ref().expect("checked above"),
                     i * ARGMAX_BLOCKS,
@@ -3199,7 +3204,7 @@ impl Forward {
                 )
             };
             let mut indices = unsafe {
-                crate::device::viewslice::subslice(
+                crate::device::cuda::viewslice::subslice(
                     stream,
                     self.batch_argmax_indices.as_ref().expect("checked above"),
                     i * ARGMAX_BLOCKS,
@@ -3207,7 +3212,7 @@ impl Forward {
                 )
             };
             let mut out_one = unsafe {
-                crate::device::viewslice::subslice(
+                crate::device::cuda::viewslice::subslice(
                     stream,
                     self.batch_argmax_out.as_ref().expect("checked above"),
                     i,
@@ -3502,10 +3507,11 @@ impl Forward {
         }
         let h = self.hidden;
         // SAFETY: both views are inside their buffers by the checks above.
-        let src_view =
-            unsafe { crate::device::viewslice::subslice(stream, src, src_row * h, n_rows * h) };
+        let src_view = unsafe {
+            crate::device::cuda::viewslice::subslice(stream, src, src_row * h, n_rows * h)
+        };
         let mut dst_view = unsafe {
-            crate::device::viewslice::subslice(stream, stage, self.stage_used * h, n_rows * h)
+            crate::device::cuda::viewslice::subslice(stream, stage, self.stage_used * h, n_rows * h)
         };
         Cuda::copy_all(stream, &*src_view, &mut *dst_view)?;
         self.staged_rows.push((dst_token, self.stage_used, n_rows));
@@ -3571,10 +3577,15 @@ impl Forward {
             for &(dst_token, stage_row, n_rows) in &self.staged_rows {
                 // SAFETY: bounds were checked when the rows were staged.
                 let src = unsafe {
-                    crate::device::viewslice::subslice(stream, stage, stage_row * h, n_rows * h)
+                    crate::device::cuda::viewslice::subslice(
+                        stream,
+                        stage,
+                        stage_row * h,
+                        n_rows * h,
+                    )
                 };
                 let mut dst = unsafe {
-                    crate::device::viewslice::subslice(
+                    crate::device::cuda::viewslice::subslice(
                         stream,
                         &self.hidden_state,
                         dst_token * h,
@@ -3697,8 +3708,8 @@ impl Forward {
             // both views die at the end of this block.
             let (input, mut output) = unsafe {
                 (
-                    crate::device::viewslice::subslice(stream, &self.hidden_state, 0, rows),
-                    crate::device::viewslice::subslice(stream, &self.final_norm, 0, rows),
+                    crate::device::cuda::viewslice::subslice(stream, &self.hidden_state, 0, rows),
+                    crate::device::cuda::viewslice::subslice(stream, &self.final_norm, 0, rows),
                 )
             };
             self.layer_ops.rms_norm(
@@ -3761,8 +3772,8 @@ impl Forward {
         // floats; the views are dropped within the layer that uses them.
         unsafe {
             (
-                crate::device::viewslice::subslice(stream, &self.hidden_state, 0, rows),
-                crate::device::viewslice::subslice(stream, &self.mixer_out, 0, rows),
+                crate::device::cuda::viewslice::subslice(stream, &self.hidden_state, 0, rows),
+                crate::device::cuda::viewslice::subslice(stream, &self.mixer_out, 0, rows),
             )
         }
     }

@@ -16,23 +16,23 @@
 
 use std::sync::Arc;
 
-use cudarc::driver::{CudaSlice, CudaStream};
 use llmcuda_backend::Backend;
-use llmcuda_cuda::Cuda;
-use llmcuda_cuda::kernels::gq::{Mrope, Span};
+use llmcuda_hip::Hip;
+use llmcuda_hip::kernels::gq::{Mrope, Span};
+use llmcuda_hip::{HipBuffer, HipStream};
 
+use super::placements::SECTIONS;
 use super::{MAX_GROUP, Qwen4Error, Qwen4Model, Qwen4State, err};
 use crate::image::{ImagePlacement, fill_mrope_triples};
-use crate::models::qwen4exp::images::SECTIONS;
 
 /// One sequence's images.
 pub(super) struct Images {
     placements: Vec<ImagePlacement>,
     /// Their rows end to end in placement order, `[tokens][hidden]`.
-    rows: CudaSlice<f32>,
+    rows: HipBuffer<f32>,
     /// A group's passes' triples, `stride` `i32`s a pass: its rows', then
     /// those of the blocks it completes.
-    d_mrope: CudaSlice<i32>,
+    d_mrope: HipBuffer<i32>,
     host: Vec<i32>,
     piece: Vec<i32>,
     stride: usize,
@@ -46,10 +46,10 @@ impl Qwen4State {
     /// back to a checkpoint is given them again.
     pub fn set_images(
         &mut self,
-        stream: &Arc<CudaStream>,
+        stream: &Arc<HipStream>,
         model: &Qwen4Model,
         placements: Vec<ImagePlacement>,
-        rows: CudaSlice<f32>,
+        rows: HipBuffer<f32>,
         widest: usize,
     ) -> Result<(), Qwen4Error> {
         if !self.accept_images(model, &placements, rows.len())? {
@@ -60,7 +60,7 @@ impl Qwen4State {
         self.images = Some(Images {
             placements,
             rows,
-            d_mrope: Cuda::alloc_zeros::<i32>(stream, stride * MAX_GROUP).map_err(err)?,
+            d_mrope: Hip::alloc_zeros::<i32>(stream, stride * MAX_GROUP).map_err(err)?,
             host: Vec::with_capacity(stride * MAX_GROUP),
             piece: Vec::with_capacity(3 * widest),
             stride,
@@ -83,7 +83,7 @@ impl Images {
     /// Upload the triples of `group` passes of `t` positions from `base`.
     pub(super) fn place(
         &mut self,
-        stream: &Arc<CudaStream>,
+        stream: &Arc<HipStream>,
         base: usize,
         t: usize,
         group: usize,
@@ -107,11 +107,11 @@ impl Images {
             }
             self.host.resize((g + 1) * self.stride, 0);
         }
-        Cuda::copy_from_host(stream, &self.host, &mut self.d_mrope, 0).map_err(err)
+        Hip::copy_from_host(stream, &self.host, &mut self.d_mrope, 0).map_err(err)
     }
 
     /// Pass `pass`'s rows' positions, `t` of them.
-    pub(super) fn rows_mrope<'a>(&'a self, stream: &'a Arc<CudaStream>, pass: usize) -> Mrope<'a> {
+    pub(super) fn rows_mrope<'a>(&'a self, stream: &'a Arc<HipStream>, pass: usize) -> Mrope<'a> {
         Mrope {
             triples: Span::of(&self.d_mrope, stream).skip::<i32>(pass * self.stride),
             sections: SECTIONS,
@@ -121,7 +121,7 @@ impl Images {
     /// The positions of the blocks pass `pass`, of `t` positions, completes.
     pub(super) fn blocks_mrope<'a>(
         &'a self,
-        stream: &'a Arc<CudaStream>,
+        stream: &'a Arc<HipStream>,
         pass: usize,
         t: usize,
     ) -> Mrope<'a> {
@@ -135,8 +135,8 @@ impl Images {
     /// `embedding`, `[t][hidden]`.
     pub(super) fn inject(
         &self,
-        stream: &Arc<CudaStream>,
-        embedding: &mut CudaSlice<f32>,
+        stream: &Arc<HipStream>,
+        embedding: &mut HipBuffer<f32>,
         at: usize,
         t: usize,
         hidden: usize,
@@ -145,7 +145,7 @@ impl Images {
         for image in &self.placements {
             let (from, to) = (image.start.max(at), image.end().min(at + t));
             if from < to {
-                Cuda::copy(
+                Hip::copy(
                     stream,
                     &self.rows,
                     (first_row + from - image.start) * hidden,

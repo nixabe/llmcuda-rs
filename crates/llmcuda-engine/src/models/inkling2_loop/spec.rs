@@ -4,7 +4,8 @@ use std::path::Path;
 
 use llmcuda_gguf::{GgmlType, GgufFile};
 use llmcuda_model::{
-    DSparkConfig, InklingConfig, InklingVisionConfig, KvCacheType, ModelConfig, inkling,
+    DSparkConfig, DeviceBackend, InklingConfig, InklingVisionConfig, KvCacheType, ModelConfig,
+    inkling,
 };
 
 use crate::models::images::ImageInput;
@@ -21,6 +22,7 @@ impl ModelSpec for Inkling2Loop {
 
     fn image_input(
         &self,
+        _backend: DeviceBackend,
         file: &GgufFile,
         config: &ModelConfig,
     ) -> Result<Box<dyn ImageInput>, String> {
@@ -35,6 +37,7 @@ impl ModelSpec for Inkling2Loop {
     /// budgeted at 6%.
     fn weight_bytes(
         &self,
+        _backend: DeviceBackend,
         path: &Path,
         file: &GgufFile,
         _config: &ModelConfig,
@@ -47,7 +50,7 @@ impl ModelSpec for Inkling2Loop {
         Ok(on_disk + on_disk * over / 100)
     }
 
-    fn has_mtp(&self, _file: &GgufFile, _config: &ModelConfig) -> bool {
+    fn has_mtp(&self, _backend: DeviceBackend, _file: &GgufFile, _config: &ModelConfig) -> bool {
         false
     }
 

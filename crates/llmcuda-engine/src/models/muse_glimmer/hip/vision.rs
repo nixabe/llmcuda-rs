@@ -27,13 +27,13 @@
 
 use std::sync::Arc;
 
-use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use llmcuda_backend::Backend;
-use llmcuda_cuda::Cuda;
-use llmcuda_cuda::kernels::gq::{
+use llmcuda_gguf::{GgmlType, GgufFile};
+use llmcuda_hip::Hip;
+use llmcuda_hip::kernels::gq::{
     Bias, Format, GqKernels, GqMuseVision, Q8_1_BLOCK, Q8_1_BYTES, Span, VISION_HEAD,
 };
-use llmcuda_gguf::{GgmlType, GgufFile};
+use llmcuda_hip::{HipBuffer, HipDevice, HipStream};
 use llmcuda_kernels::muse_vision::raster::{MuseVisionConfig, position_embed};
 use llmcuda_kernels::quant;
 use llmcuda_kernels::vision::PreprocessedImage;
@@ -45,22 +45,22 @@ use super::{Input, Mat, Res, err, matrix, product, product_to};
 const MLP_ROWS: usize = 1024;
 
 struct Layer {
-    ln1_w: CudaSlice<f32>,
-    ln1_b: CudaSlice<f32>,
+    ln1_w: HipBuffer<f32>,
+    ln1_b: HipBuffer<f32>,
     q: Mat,
     k: Mat,
     v: Mat,
     o: Mat,
-    bq: CudaSlice<f32>,
-    bk: CudaSlice<f32>,
-    bv: CudaSlice<f32>,
-    bo: CudaSlice<f32>,
-    ln2_w: CudaSlice<f32>,
-    ln2_b: CudaSlice<f32>,
+    bq: HipBuffer<f32>,
+    bk: HipBuffer<f32>,
+    bv: HipBuffer<f32>,
+    bo: HipBuffer<f32>,
+    ln2_w: HipBuffer<f32>,
+    ln2_b: HipBuffer<f32>,
     up: Mat,
-    b_up: CudaSlice<f32>,
+    b_up: HipBuffer<f32>,
     down: Mat,
-    b_down: CudaSlice<f32>,
+    b_down: HipBuffer<f32>,
 }
 
 /// The tower on one device: weights, kernels and scratch.
@@ -72,31 +72,31 @@ pub struct MuseVision {
     patch: [Mat; 2],
     /// `[pos_side^2][width]`, on the host: resized a request.
     pos_table: Vec<f32>,
-    pre_w: CudaSlice<f32>,
-    pre_b: CudaSlice<f32>,
-    post_w: CudaSlice<f32>,
-    post_b: CudaSlice<f32>,
+    pre_w: HipBuffer<f32>,
+    pre_b: HipBuffer<f32>,
+    post_w: HipBuffer<f32>,
+    post_b: HipBuffer<f32>,
     layers: Vec<Layer>,
     mm: [Mat; 3],
     weight_bytes: usize,
     max_patches: usize,
 
-    patches: CudaSlice<f32>,
-    h: CudaSlice<f32>,
-    a: CudaSlice<f32>,
-    q: CudaSlice<f32>,
-    k_: CudaSlice<f32>,
-    v: CudaSlice<f32>,
-    att: CudaSlice<f32>,
-    tmp: CudaSlice<f32>,
-    q16: CudaSlice<u16>,
-    k16: CudaSlice<u16>,
-    v16: CudaSlice<u16>,
-    up: CudaSlice<f32>,
-    copy: CudaSlice<u8>,
+    patches: HipBuffer<f32>,
+    h: HipBuffer<f32>,
+    a: HipBuffer<f32>,
+    q: HipBuffer<f32>,
+    k_: HipBuffer<f32>,
+    v: HipBuffer<f32>,
+    att: HipBuffer<f32>,
+    tmp: HipBuffer<f32>,
+    q16: HipBuffer<u16>,
+    k16: HipBuffer<u16>,
+    v16: HipBuffer<u16>,
+    up: HipBuffer<f32>,
+    copy: HipBuffer<u8>,
     /// `[patches][2]` rotary positions, then `[patches][2]` key intervals,
     /// then the merge's sources, `[patches]`.
-    ints: CudaSlice<i32>,
+    ints: HipBuffer<i32>,
 
     host_patches: Vec<f32>,
     host_pos: Vec<f32>,
@@ -104,9 +104,9 @@ pub struct MuseVision {
 }
 
 /// A float vector of the projector by name, `n` long.
-fn floats(stream: &Arc<CudaStream>, file: &GgufFile, name: &str, n: usize) -> Res<CudaSlice<f32>> {
+fn floats(stream: &Arc<HipStream>, file: &GgufFile, name: &str, n: usize) -> Res<HipBuffer<f32>> {
     let values = host_floats(file, name, n)?;
-    Cuda::upload(stream, &values).map_err(err)
+    Hip::upload(stream, &values).map_err(err)
 }
 
 fn host_floats(file: &GgufFile, name: &str, n: usize) -> Res<Vec<f32>> {
@@ -145,8 +145,8 @@ impl MuseVision {
     /// Upload the projector in `file` for images of up to `max_patches`
     /// patches (four a row of the language model's).
     pub fn load(
-        ctx: &Arc<CudaContext>,
-        stream: &Arc<CudaStream>,
+        ctx: &Arc<HipDevice>,
+        stream: &Arc<HipStream>,
         file: &GgufFile,
         max_patches: usize,
     ) -> Res<Self> {
@@ -213,7 +213,7 @@ impl MuseVision {
             let values = host_floats(file, name, c * k_in)?;
             let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
             Ok(Mat {
-                bytes: Cuda::upload(stream, &bytes).map_err(err)?,
+                bytes: Hip::upload(stream, &bytes).map_err(err)?,
                 ty: GgmlType::F32,
                 rows: c,
                 cols: k_in,
@@ -232,8 +232,8 @@ impl MuseVision {
 
         let n = max_patches;
         let outs = n / 4;
-        let f = |len: usize| Cuda::alloc_zeros::<f32>(stream, len.max(1)).map_err(err);
-        let hf = |len: usize| Cuda::alloc_zeros::<u16>(stream, len.max(1)).map_err(err);
+        let f = |len: usize| Hip::alloc_zeros::<f32>(stream, len.max(1)).map_err(err);
+        let hf = |len: usize| Hip::alloc_zeros::<u16>(stream, len.max(1)).map_err(err);
         let mlp = MLP_ROWS.min(n);
         let widest = (n * c).max(mlp * ffn).max(outs * 4 * c);
         let copy = (widest.div_ceil(Q8_1_BLOCK) * Q8_1_BYTES).max(2 * widest);
@@ -262,8 +262,8 @@ impl MuseVision {
             k16: hf(n * c)?,
             v16: hf(n * c)?,
             up: f(mlp * ffn)?,
-            copy: Cuda::alloc_zeros::<u8>(stream, copy).map_err(err)?,
-            ints: Cuda::alloc_zeros::<i32>(stream, 5 * n).map_err(err)?,
+            copy: Hip::alloc_zeros::<u8>(stream, copy).map_err(err)?,
+            ints: Hip::alloc_zeros::<i32>(stream, 5 * n).map_err(err)?,
             host_patches: Vec::with_capacity(n * k_in),
             host_pos: Vec::with_capacity(n * c),
             host_ints: Vec::with_capacity(5 * n),
@@ -292,7 +292,7 @@ impl MuseVision {
     /// order, `x + 14 y + 196 c` each.
     pub fn encode(
         &mut self,
-        stream: &Arc<CudaStream>,
+        stream: &Arc<HipStream>,
         image: &PreprocessedImage,
         out: &mut Vec<f32>,
     ) -> Res<()> {
@@ -362,14 +362,14 @@ impl MuseVision {
                 }
             }
         }
-        Cuda::copy_from_host(stream, &self.host_patches, &mut self.patches, 0).map_err(err)?;
-        Cuda::copy_from_host(stream, &self.host_pos, &mut self.tmp, 0).map_err(err)?;
-        Cuda::copy_from_host(stream, &self.host_ints, &mut self.ints, 0).map_err(err)?;
+        Hip::copy_from_host(stream, &self.host_patches, &mut self.patches, 0).map_err(err)?;
+        Hip::copy_from_host(stream, &self.host_pos, &mut self.tmp, 0).map_err(err)?;
+        Hip::copy_from_host(stream, &self.host_ints, &mut self.ints, 0).map_err(err)?;
 
-        fn of<'b>(stream: &Arc<CudaStream>) -> impl Fn(&'b CudaSlice<f32>) -> Span<'b> {
+        fn of<'b>(stream: &Arc<HipStream>) -> impl Fn(&'b HipBuffer<f32>) -> Span<'b> {
             move |b| Span::of(b, stream)
         }
-        fn of16<'b>(stream: &Arc<CudaStream>) -> impl Fn(&'b CudaSlice<u16>) -> Span<'b> {
+        fn of16<'b>(stream: &Arc<HipStream>) -> impl Fn(&'b HipBuffer<u16>) -> Span<'b> {
             move |b| Span::of(b, stream)
         }
         let sp = of(stream);
@@ -533,7 +533,7 @@ impl MuseVision {
 
         out.clear();
         out.resize(outs * cfg.out, 0.0);
-        Cuda::copy_to_host(stream, &self.tmp, 0, &mut out[..]).map_err(err)?;
-        Cuda::synchronize(stream).map_err(err)
+        Hip::copy_to_host(stream, &self.tmp, 0, &mut out[..]).map_err(err)?;
+        Hip::synchronize(stream).map_err(err)
     }
 }

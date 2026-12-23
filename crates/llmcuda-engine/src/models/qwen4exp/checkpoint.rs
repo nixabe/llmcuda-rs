@@ -14,8 +14,8 @@
 
 use std::sync::Arc;
 
-use crate::device::Device;
-use crate::device::Stream;
+use super::device::Device;
+use super::device::Stream;
 use llmcuda_backend::Backend;
 use llmcuda_model::config::LayerKind;
 

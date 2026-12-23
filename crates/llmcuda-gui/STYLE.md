@@ -151,7 +151,7 @@ All in `widgets.rs` unless noted. Reach for these before writing a new
 
 - **Sentence case** for titles, labels and buttons: "Advanced settings",
   not "Advanced Settings".
-- **Say what will happen or what is true.** "Runs llmcuda-hip.exe with 12
+- **Say what will happen or what is true.** "Runs llmcuda.exe with 12
   flags". "Cannot start: --model is required". Not "Ready" or "Error".
 - **Help text comes from the server's own `--help`**, so the form and the
   command line never disagree. The GUI adds names ("Context size") and card

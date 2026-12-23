@@ -13,17 +13,13 @@ members = [
     "crates/llmcuda-trt",
     "crates/llmcuda-grammar",
     "crates/llmcuda-engine",
-    "crates/llmcuda-engine-hip",
     "crates/llmcuda-server",
-    "crates/llmcuda-server-hip",
     "crates/llmcuda-mcp",
     "crates/llmcuda-gui",
 ]
-# What a bare `cargo build` or `cargo test` covers: every member but the two
-# that are another member's source rebuilt for the HIP backend, and the GUI,
+# What a bare `cargo build` or `cargo test` covers: every member but the GUI,
 # whose GPUI dependency is large and has platform prerequisites of its own. A
-# build asks for those by name (`-p llmcuda-server-hip`, `-p llmcuda-gui`) or
-# with `--workspace`.
+# build asks for it by name (`-p llmcuda-gui`) or with `--workspace`.
 default-members = [
     "crates/llmcuda-gguf",
     "crates/llmcuda-model",

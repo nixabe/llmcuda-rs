@@ -1,7 +1,7 @@
 //! `llmcuda-gui` — a desktop launcher and monitor for the llmcuda server.
 //!
 //! ```sh
-//! cargo build --release -p llmcuda-gui -p llmcuda-server   # or -p llmcuda-server-hip
+//! cargo build --release -p llmcuda-gui -p llmcuda-server   # for AMD: --no-default-features --features hip
 //! ./target/release/llmcuda-gui
 //! ```
 //!

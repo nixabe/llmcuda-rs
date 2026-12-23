@@ -17,10 +17,10 @@
 
 use std::sync::Arc;
 
-use cudarc::driver::{CudaSlice, CudaStream};
 use llmcuda_backend::Backend;
-use llmcuda_cuda::Cuda;
-use llmcuda_cuda::kernels::gq::{Chunks, GqKernels, MMA_CHUNK, Matrix, Span};
+use llmcuda_hip::Hip;
+use llmcuda_hip::kernels::gq::{Chunks, GqKernels, MMA_CHUNK, Matrix, Span};
+use llmcuda_hip::{HipBuffer, HipStream};
 
 use super::{
     Copied, Input, MMA_MIN_EXPERT_POSITIONS, Mat, MoeWeights, Qwen4Error, Run, STAGE_ALIGN,
@@ -39,9 +39,9 @@ pub(super) enum Half {
 /// `stacks` as a pass reads them: one after another in `staging` when it
 /// reads them from there, in place otherwise.
 fn placed<'a, const N: usize>(
-    staging: Option<&'a CudaSlice<u8>>,
+    staging: Option<&'a HipBuffer<u8>>,
     stacks: [&'a Mat; N],
-    stream: &'a Arc<CudaStream>,
+    stream: &'a Arc<HipStream>,
 ) -> [Matrix<'a>; N] {
     let Some(staging) = staging else {
         return stacks.map(|stack| stack.matrix(stream));
@@ -52,7 +52,7 @@ fn placed<'a, const N: usize>(
             at: rest,
             ..stack.matrix(stream)
         };
-        let len = Cuda::buffer_len(&stack.bytes);
+        let len = Hip::buffer_len(&stack.bytes);
         rest = rest.skip::<u8>(len.next_multiple_of(STAGE_ALIGN));
         matrix
     })
@@ -113,8 +113,8 @@ impl Run<'_> {
         let mut staging = staging.borrow_mut();
         let mut at = 0;
         for stack in stacks {
-            let len = Cuda::buffer_len(&stack.bytes);
-            Cuda::copy(self.stream, &stack.bytes, 0, &mut *staging, at, len).map_err(err)?;
+            let len = Hip::buffer_len(&stack.bytes);
+            Hip::copy(self.stream, &stack.bytes, 0, &mut *staging, at, len).map_err(err)?;
             at += len.next_multiple_of(STAGE_ALIGN);
         }
         m.staged.set(Some((layer, half)));

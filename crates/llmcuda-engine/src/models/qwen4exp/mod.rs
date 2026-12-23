@@ -1,44 +1,31 @@
 //! `qwen4exp` (Qwen4-35B-A3B): one model, a forward a backend.
 //!
-//! The two forwards have one API — [`Qwen4Model`], [`Qwen4Pass`],
-//! [`Qwen4State`] — and differ in what their layers launch:
+//! The two forwards have one API — `Qwen4Model`, `Qwen4Pass`,
+//! `Qwen4State` — and differ in what their layers launch:
 //!
-//! - `cuda/` (feature `qwen`) reaches its projections, attention and
+//! - `cuda` reaches its projections, attention and
 //!   experts through the engine's blocks ([`crate::models::qwen35moe::block`]), tuned for
 //!   Turing.
-//! - `hip/` (feature `qwen4-hip`, on in `llmcuda-engine-hip`) reads every
+//! - `hip` reads every
 //!   weight in the file's own block layout through `llmcuda_hip`'s `gq`
 //!   products, sized for one 16 GiB card.
 //!
 //! Neither runs the other's kernels: each backend lacks the other's kernel
-//! sets, and the two serve different quants. Exactly one is built; the
-//! `cuda` one if both features are on.
+//! sets, and the two serve different quants.
 //!
-//! What does not depend on the forward is here, written against that API:
-//! the serving runtime (`serve.rs`), a sequence's host checkpoint
-//! ([`Qwen4Checkpoint`]), its MTP state and the draft window's copy of it
-//! (`mtp.rs`), the checks its images pass (`images.rs`), and the vision
-//! tower (`tower.rs`). The forwards give these
+//! What does not depend on the forward is written against that API and
+//! built as a child of each: the serving runtime (`serve.rs`), a sequence's
+//! host checkpoint (`checkpoint.rs`), its MTP state and the draft window's
+//! copy of it (`mtp_state.rs`), the checks its images pass
+//! (`placements.rs`), and the vision tower (`tower.rs`). The forwards give these
 //! the few fields they read `pub(super)`.
 
-mod checkpoint;
-mod images;
-mod mtp;
-pub(crate) mod serve;
 pub(super) mod spec;
-mod tower;
 
-#[cfg(feature = "qwen")]
-mod cuda;
-#[cfg(feature = "qwen")]
-pub use cuda::*;
-
-#[cfg(all(feature = "qwen4-hip", not(feature = "qwen")))]
-mod hip;
-#[cfg(all(feature = "qwen4-hip", not(feature = "qwen")))]
-pub use hip::*;
-
-pub use checkpoint::Qwen4Checkpoint;
+#[cfg(feature = "cuda")]
+pub mod cuda;
+#[cfg(feature = "hip")]
+pub mod hip;
 
 /// Something went wrong loading or running Qwen4.
 #[derive(Debug)]
@@ -51,6 +38,12 @@ impl std::fmt::Display for Qwen4Error {
 }
 
 impl std::error::Error for Qwen4Error {}
+
+impl From<Qwen4Error> for crate::serving::runtime::RuntimeError {
+    fn from(error: Qwen4Error) -> Self {
+        Self::Model(llmcuda_model::qwen4::ARCHITECTURE, error.0)
+    }
+}
 
 fn err(e: impl std::fmt::Display) -> Qwen4Error {
     Qwen4Error(e.to_string())

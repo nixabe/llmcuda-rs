@@ -16,7 +16,7 @@
 )]
 
 use clap::{Parser, ValueEnum};
-use llmcuda_model::KvCacheType;
+use llmcuda_model::{DeviceBackend, KvCacheType};
 use std::path::PathBuf;
 
 /// `--model` when it is not given, relative to the working directory.
@@ -65,7 +65,7 @@ pub fn log_flag_help() -> String {
     format!("Logging:\n{}", llmcuda_log::FLAG_HELP)
 }
 
-/// Single-process inference engine: CUDA, or HIP (ROCm) for `inkling2_loop`.
+/// Single-process inference engine for CUDA and HIP (ROCm) devices.
 //
 // `--log-level` is absent on purpose: `init_from_args` in `llmcuda_log` strips it
 // from the argument list before clap runs, so every binary in the workspace
@@ -81,6 +81,11 @@ pub struct Args {
     /// Path to the GGUF model file
     #[arg(short, long, env = "LLMCUDA_MODEL", default_value = DEFAULT_MODEL_PATH)]
     pub model: PathBuf,
+
+    /// Backend to serve on. Without it, the first of cuda and hip that this
+    /// build has and this host has a driver for
+    #[arg(long, env = "LLMCUDA_BACKEND", value_parser = backend_parser())]
+    pub backend: Option<DeviceBackend>,
 
     /// Path to the multimodal projector GGUF (the `mmproj-*.gguf` shipped
     /// beside the model); enables image input
@@ -437,4 +442,11 @@ pub fn kv_cache_type_parser() -> impl clap::builder::TypedValueParser<Value = Kv
     use clap::builder::TypedValueParser as _;
     clap::builder::PossibleValuesParser::new(KvCacheType::ALL.map(KvCacheType::name))
         .map(|name| name.parse::<KvCacheType>().expect("listed by name"))
+}
+
+/// `--backend` values.
+fn backend_parser() -> impl clap::builder::TypedValueParser<Value = DeviceBackend> {
+    use clap::builder::TypedValueParser as _;
+    clap::builder::PossibleValuesParser::new(DeviceBackend::ALL.map(DeviceBackend::flag))
+        .map(|name| name.parse::<DeviceBackend>().expect("listed by name"))
 }

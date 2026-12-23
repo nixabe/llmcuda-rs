@@ -10,16 +10,15 @@ use llmcuda_sched::request::{BatchDescription, RequestId};
 use llmcuda_sched::spec::SelfSpecConfig;
 use smallvec::SmallVec;
 
-#[cfg(feature = "qwen")]
+#[cfg(feature = "cuda")]
 use crate::LoadError;
 use crate::StateError;
 use crate::cache::snapshots::SequenceSnapshot;
-use crate::device::DeviceError;
-#[cfg(feature = "qwen")]
+#[cfg(feature = "cuda")]
 use crate::drafting::dflash::DFlashError;
-#[cfg(feature = "qwen")]
+#[cfg(feature = "cuda")]
 use crate::models::qwen35moe::block::mtp::MtpBlockError;
-#[cfg(feature = "qwen")]
+#[cfg(feature = "cuda")]
 use crate::models::qwen35moe::forward::ForwardError;
 
 /// Pinned snapshot capacity per worker when no budget is given: this many
@@ -130,9 +129,9 @@ pub enum RuntimeError {
     Driver(Box<dyn std::error::Error + Send + Sync>),
     Gguf(GgufError),
     Schema(String),
-    #[cfg(feature = "qwen")]
+    #[cfg(feature = "cuda")]
     Load(LoadError),
-    #[cfg(feature = "qwen")]
+    #[cfg(feature = "cuda")]
     Forward(ForwardError),
     State(StateError),
     ZeroPrefillChunk,
@@ -157,10 +156,10 @@ pub enum RuntimeError {
     },
     Speculation(NgramConfigError),
     /// Building or running the MTP draft head failed.
-    #[cfg(feature = "qwen")]
+    #[cfg(feature = "cuda")]
     Mtp(MtpBlockError),
     /// Building or running the DFlash drafter failed.
-    #[cfg(feature = "qwen")]
+    #[cfg(feature = "cuda")]
     DFlash(DFlashError),
     RuntimeStopped,
     /// The request carries images but this runtime loaded no mmproj.
@@ -189,15 +188,15 @@ impl core::fmt::Display for RuntimeError {
             Self::Gguf(e) => write!(f, "GGUF error: {e}"),
             Self::Schema(e) => write!(f, "model schema mismatch: {e}"),
             Self::Model(architecture, e) => write!(f, "{architecture}: {e}"),
-            #[cfg(feature = "qwen")]
+            #[cfg(feature = "cuda")]
             Self::Load(e) => write!(f, "weight load failed: {e}"),
-            #[cfg(feature = "qwen")]
+            #[cfg(feature = "cuda")]
             Self::Forward(e) => write!(f, "forward pass failed: {e}"),
             Self::State(e) => write!(f, "sequence state failed: {e}"),
             Self::Speculation(e) => write!(f, "speculative decoding: {e}"),
-            #[cfg(feature = "qwen")]
+            #[cfg(feature = "cuda")]
             Self::Mtp(e) => write!(f, "MTP draft head: {e}"),
-            #[cfg(feature = "qwen")]
+            #[cfg(feature = "cuda")]
             Self::DFlash(e) => write!(f, "DFlash drafter: {e}"),
             Self::ZeroPrefillChunk => write!(f, "prefill chunk must be non-zero"),
             Self::ZeroBatchWidth => write!(f, "maximum decode batch must be non-zero"),
@@ -225,20 +224,28 @@ impl core::fmt::Display for RuntimeError {
 
 impl core::error::Error for RuntimeError {}
 
-impl From<DeviceError> for RuntimeError {
-    fn from(value: DeviceError) -> Self {
+#[cfg(feature = "cuda")]
+impl From<crate::device::cuda::DeviceError> for RuntimeError {
+    fn from(value: crate::device::cuda::DeviceError) -> Self {
         Self::Driver(Box::new(value))
     }
 }
 
-#[cfg(feature = "qwen")]
+#[cfg(feature = "hip")]
+impl From<crate::device::hip::DeviceError> for RuntimeError {
+    fn from(value: crate::device::hip::DeviceError) -> Self {
+        Self::Driver(Box::new(value))
+    }
+}
+
+#[cfg(feature = "cuda")]
 impl From<MtpBlockError> for RuntimeError {
     fn from(value: MtpBlockError) -> Self {
         Self::Mtp(value)
     }
 }
 
-#[cfg(feature = "qwen")]
+#[cfg(feature = "cuda")]
 impl From<DFlashError> for RuntimeError {
     fn from(value: DFlashError) -> Self {
         Self::DFlash(value)
@@ -251,14 +258,14 @@ impl From<GgufError> for RuntimeError {
     }
 }
 
-#[cfg(feature = "qwen")]
+#[cfg(feature = "cuda")]
 impl From<LoadError> for RuntimeError {
     fn from(value: LoadError) -> Self {
         Self::Load(value)
     }
 }
 
-#[cfg(feature = "qwen")]
+#[cfg(feature = "cuda")]
 impl From<ForwardError> for RuntimeError {
     fn from(value: ForwardError) -> Self {
         Self::Forward(value)

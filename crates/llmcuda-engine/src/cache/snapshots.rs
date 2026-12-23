@@ -18,20 +18,20 @@ use crate::cache::pinned::Pinned;
 
 use crate::models::{self, SnapshotLayout};
 
-#[cfg(feature = "qwen")]
+#[cfg(feature = "cuda")]
 use crate::models::qwen35moe::block::attention::AttentionBlockError;
 
-#[cfg(feature = "qwen")]
+#[cfg(feature = "cuda")]
 use crate::models::qwen35moe::block::gdn::GdnBlockError;
 
 /// Something went wrong allocating or resetting sequence state.
 #[derive(Debug)]
 pub enum StateError {
     /// A Gated DeltaNet state could not be allocated or cleared.
-    #[cfg(feature = "qwen")]
+    #[cfg(feature = "cuda")]
     Gdn(GdnBlockError),
     /// A key/value cache could not be allocated.
-    #[cfg(feature = "qwen")]
+    #[cfg(feature = "cuda")]
     Attention(AttentionBlockError),
     /// The driver rejected a clear.
     Driver(Box<dyn std::error::Error + Send + Sync>),
@@ -49,9 +49,9 @@ pub enum StateError {
 impl std::fmt::Display for StateError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            #[cfg(feature = "qwen")]
+            #[cfg(feature = "cuda")]
             Self::Gdn(e) => write!(f, "Gated DeltaNet state: {e}"),
-            #[cfg(feature = "qwen")]
+            #[cfg(feature = "cuda")]
             Self::Attention(e) => write!(f, "key/value cache: {e}"),
             Self::Driver(e) => write!(f, "device driver error: {e}"),
             Self::OtherBackend => write!(f, "prefix snapshot is in another backend's memory"),
@@ -73,22 +73,30 @@ impl StateError {
     }
 }
 
-#[cfg(feature = "qwen")]
+#[cfg(feature = "cuda")]
 impl From<GdnBlockError> for StateError {
     fn from(e: GdnBlockError) -> Self {
         Self::Gdn(e)
     }
 }
 
-#[cfg(feature = "qwen")]
+#[cfg(feature = "cuda")]
 impl From<AttentionBlockError> for StateError {
     fn from(e: AttentionBlockError) -> Self {
         Self::Attention(e)
     }
 }
 
-impl From<crate::device::DeviceError> for StateError {
-    fn from(e: crate::device::DeviceError) -> Self {
+#[cfg(feature = "cuda")]
+impl From<crate::device::cuda::DeviceError> for StateError {
+    fn from(e: crate::device::cuda::DeviceError) -> Self {
+        Self::driver(e)
+    }
+}
+
+#[cfg(feature = "hip")]
+impl From<crate::device::hip::DeviceError> for StateError {
+    fn from(e: crate::device::hip::DeviceError) -> Self {
         Self::driver(e)
     }
 }
@@ -560,13 +568,13 @@ impl SnapshotArena {
     }
 
     /// Pinned bytes of one attention interval.
-    #[cfg(feature = "qwen")]
+    #[cfg(feature = "cuda")]
     pub(crate) fn bytes_per_interval(&self) -> usize {
         self.layout.attention_bytes()
     }
 
     /// Pinned bytes of one recurrent state.
-    #[cfg(feature = "qwen")]
+    #[cfg(feature = "cuda")]
     pub(crate) fn bytes_per_state(&self) -> usize {
         self.layout.gdn_bytes()
     }
@@ -649,7 +657,7 @@ impl SequenceSnapshot {
     }
 
     /// `u16` words per position of one layer's keys and of its values.
-    #[cfg(feature = "qwen")]
+    #[cfg(feature = "cuda")]
     pub(crate) fn row_words(&self) -> (usize, usize) {
         self.row_words
     }
@@ -789,7 +797,7 @@ impl Saved for SequenceSnapshot {
 mod snapshot_tests {
     use super::*;
 
-    #[cfg(feature = "qwen")]
+    #[cfg(feature = "cuda")]
     #[test]
     fn default_retention_slot_keeps_natural_groups_separate() {
         let layout = layout(&ModelConfig::qwen3_6_35b_a3b(), 2048);
@@ -798,7 +806,7 @@ mod snapshot_tests {
         assert_eq!(layout.attention_bytes() + layout.gdn_bytes(), 107_806_720);
     }
 
-    #[cfg(feature = "qwen")]
+    #[cfg(feature = "cuda")]
     #[test]
     fn q8_kv_snapshots_shrink_with_the_cache() {
         use llmcuda_model::{KvCacheType, KvCacheTypes};
@@ -817,7 +825,7 @@ mod snapshot_tests {
         assert_eq!(snapshot_bytes_per_interval(&q8, 2048), 48 * 2048 * 2 * 1088);
     }
 
-    #[cfg(feature = "qwen")]
+    #[cfg(feature = "cuda")]
     #[test]
     fn a_budget_buys_states_for_its_sequences_and_intervals_with_the_rest() {
         let config = ModelConfig::qwen3_6_35b_a3b();

@@ -15,7 +15,7 @@
 //! gate is that unit at the element's magnitude.
 //!
 //! The towers built on these are checked end to end by
-//! `llmcuda-engine-hip`'s `inkling_vision` and `vision_differential`.
+//! `llmcuda-engine`'s `inkling_vision` and `vision_differential`.
 //!
 //! Skips, and says so, with no HIP runtime.
 

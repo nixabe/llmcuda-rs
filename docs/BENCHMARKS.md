@@ -1183,7 +1183,7 @@ Deep cells claim their depth (`LLMCUDA_BENCH_FAKE_DEPTH`).
 
 ### On HIP: one Radeon RX 9070, `UD-IQ3_M`
 
-**Ahead of llama.cpp on every cell measured.** The HIP forward (`muse/hip`),
+**Ahead of llama.cpp on every cell measured.** The HIP forward (`muse_glimmer/hip`),
 `bench_muse 512 128 1` with `LLMCUDA_BENCH_CHUNK=512`, wall clock, against
 llama.cpp b13574's Vulkan build (its ROCm build lists no device on this
 Windows host), `llama-bench -ngl 99 -fa 1 -ub 512`, three interleaved

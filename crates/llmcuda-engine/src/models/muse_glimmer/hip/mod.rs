@@ -2,7 +2,7 @@
 //! sequence's caches, and the passes that advance it.
 //!
 //! The same model, state and pass as the CUDA forward beside it
-//! (`muse/cuda`), with the same API, so that the serving runtime above both
+//! (`muse_glimmer/cuda`), with the same API, so that the serving runtime above both
 //! (`muse/serve.rs`) runs unchanged on either. The arithmetic is the same
 //! model's — `llmcuda_kernels::muse` is the reference both are held to —
 //! but not the same bits: what differs is what the layers launch.
@@ -11,7 +11,7 @@
 //! one `gq` product in its own format, the quants that fit a 16 GiB card
 //! mixing IQ2_S, IQ3_XXS, IQ3_S and the K formats within a layer, so only
 //! the attention's input projections are stacked at load, those of one
-//! format that are neighbours. A pass of [`MMA_MIN_COLUMNS`] rows or more
+//! format that are neighbours. A pass of `MMA_MIN_COLUMNS` rows or more
 //! contracts on the wave matrix multiply over its activations rounded to
 //! binary16 (`GqKernels::matmul_mma`); a narrower one — a decode step — on
 //! llama.cpp's integer vector dots over q8_1 activations
@@ -46,7 +46,7 @@
 //! the plain one (`tests/muse_steps.rs`). A file with matrices in other
 //! formats keeps neither: their dots contract one column with more waves
 //! than several, and drafted and plain may part at a near-tie. A prefill
-//! piece of [`MMA_MIN_COLUMNS`] rows is another arithmetic in any file.
+//! piece of `MMA_MIN_COLUMNS` rows is another arithmetic in any file.
 //!
 //! Nothing is allocated on a pass: the scratch is made with the pass, a
 //! sequence's caches at its admission.
@@ -55,23 +55,29 @@ pub mod dflash2;
 pub(crate) mod images;
 pub mod vision;
 
+#[path = "../save.rs"]
+mod save;
+#[path = "../serve.rs"]
+pub mod serve;
+
 use std::cell::Cell;
 use std::sync::Arc;
 
-use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use llmcuda_backend::Backend;
-use llmcuda_cuda::Cuda;
-use llmcuda_cuda::kernels::gq::{
+use llmcuda_gguf::{GgmlType, GgufFile};
+use llmcuda_hip::Hip;
+use llmcuda_hip::kernels::gq::{
     Activations, Format, GqKernels, GqMuse, MMA_ROWS, MUSE_HEAD, MUSE_MAX_GROUP, Matrix, MuseAttn,
     MuseRows, Span, Spans, WideFormats, muse_cache_row_bytes,
 };
-use llmcuda_gguf::{GgmlType, GgufFile};
+use llmcuda_hip::{HipBuffer, HipDevice, HipStream};
 use llmcuda_kernels::quant;
 use llmcuda_model::config::{KvCacheType, KvCacheTypes};
 use llmcuda_model::{ModelConfig, MuseConfig};
 use smallvec::SmallVec;
 
 use super::{MuseError, Res, err};
+use crate::device::hip as device;
 pub use crate::stage_profile::Profile;
 
 /// Rows of the widest prefill piece.
@@ -127,18 +133,18 @@ enum Rows {
 
 /// What [`MusePass::prefill`] shows the residual stream to after each
 /// layer: the layer's index and the stream, `[rows][hidden]`.
-pub type Tap<'a> = &'a mut dyn FnMut(usize, &CudaSlice<f32>) -> Result<(), MuseError>;
+pub type Tap<'a> = &'a mut dyn FnMut(usize, &HipBuffer<f32>) -> Result<(), MuseError>;
 
 /// A weight in the file's own layout: `rows` rows of `cols` values.
 struct Mat {
-    bytes: CudaSlice<u8>,
+    bytes: HipBuffer<u8>,
     ty: GgmlType,
     rows: usize,
     cols: usize,
 }
 
 impl Mat {
-    fn matrix(&self, stream: &Arc<CudaStream>) -> Matrix<'_> {
+    fn matrix(&self, stream: &Arc<HipStream>) -> Matrix<'_> {
         Matrix {
             at: Span::of(&self.bytes, stream),
             ty: Format(self.ty as u32),
@@ -152,18 +158,18 @@ impl Mat {
     }
 
     fn len(&self) -> usize {
-        Cuda::buffer_len(&self.bytes)
+        Hip::buffer_len(&self.bytes)
     }
 }
 
 /// One layer's weights.
 struct Layer {
-    attn_norm: CudaSlice<f32>,
-    q_norm: CudaSlice<f32>,
-    k_norm: CudaSlice<f32>,
-    post_attn_norm: CudaSlice<f32>,
-    ffn_norm: CudaSlice<f32>,
-    post_ffw_norm: CudaSlice<f32>,
+    attn_norm: HipBuffer<f32>,
+    q_norm: HipBuffer<f32>,
+    k_norm: HipBuffer<f32>,
+    post_attn_norm: HipBuffer<f32>,
+    ffn_norm: HipBuffer<f32>,
+    post_ffw_norm: HipBuffer<f32>,
     /// The projections of the attention's input, `q`, `k`, `v` and the
     /// gate in that order, neighbours of one format stacked into one
     /// matrix: one product, where `k` and `v` alone are too few rows to
@@ -196,7 +202,7 @@ pub struct MuseModel {
     /// The token embedding's format; its rows are read from `file`.
     embed_ty: GgmlType,
     output: Mat,
-    output_norm: CudaSlice<f32>,
+    output_norm: HipBuffer<f32>,
     layers: Vec<Layer>,
     hidden: usize,
     q_heads: usize,
@@ -209,11 +215,11 @@ pub struct MuseModel {
 }
 
 fn f32_tensor(
-    stream: &Arc<CudaStream>,
+    stream: &Arc<HipStream>,
     file: &GgufFile,
     name: &str,
     len: usize,
-) -> Res<CudaSlice<f32>> {
+) -> Res<HipBuffer<f32>> {
     let info = file
         .tensor(name)
         .ok_or_else(|| err(format!("tensor {name} missing")))?;
@@ -227,12 +233,12 @@ fn f32_tensor(
             values.len()
         )));
     }
-    Cuda::upload(stream, &values).map_err(err)
+    Hip::upload(stream, &values).map_err(err)
 }
 
 /// A matrix of `rows` rows of `cols` values, uploaded as the file holds it.
 fn matrix(
-    stream: &Arc<CudaStream>,
+    stream: &Arc<HipStream>,
     file: &GgufFile,
     name: &str,
     rows: usize,
@@ -240,7 +246,7 @@ fn matrix(
 ) -> Res<Mat> {
     let (ty, bytes) = matrix_bytes(file, name, rows, cols)?;
     file.prefetch([bytes]);
-    let uploaded = Cuda::upload(stream, bytes).map_err(err)?;
+    let uploaded = Hip::upload(stream, bytes).map_err(err)?;
     file.release_range(bytes);
     Ok(Mat {
         bytes: uploaded,
@@ -254,7 +260,7 @@ fn matrix(
 /// formats allow: neighbours of one format are one matrix. With each, the
 /// rows before it.
 fn stacked(
-    stream: &Arc<CudaStream>,
+    stream: &Arc<HipStream>,
     file: &GgufFile,
     parts: &[(String, usize)],
     cols: usize,
@@ -269,11 +275,11 @@ fn stacked(
     let mut before = 0;
     for run in parts.chunk_by(|a, b| a.0 == b.0) {
         let len = run.iter().map(|p| p.1.len()).sum();
-        let mut bytes = Cuda::alloc_zeros::<u8>(stream, len).map_err(err)?;
+        let mut bytes = Hip::alloc_zeros::<u8>(stream, len).map_err(err)?;
         let (mut at, mut rows) = (0, 0);
         for &(_, part, part_rows) in run {
             file.prefetch([part]);
-            Cuda::copy_from_host(stream, part, &mut bytes, at).map_err(err)?;
+            Hip::copy_from_host(stream, part, &mut bytes, at).map_err(err)?;
             file.release_range(part);
             at += part.len();
             rows += part_rows;
@@ -327,11 +333,7 @@ fn matrix_bytes<'f>(
 impl MuseModel {
     /// Read the model's weights onto the device `stream` is on. The file
     /// stays open: the token embedding is read from it on every pass.
-    pub fn load(
-        ctx: &Arc<CudaContext>,
-        stream: &Arc<CudaStream>,
-        file: &Arc<GgufFile>,
-    ) -> Res<Self> {
+    pub fn load(ctx: &Arc<HipDevice>, stream: &Arc<HipStream>, file: &Arc<GgufFile>) -> Res<Self> {
         let config = ModelConfig::from_gguf(file).map_err(err)?;
         let muse = config
             .get::<llmcuda_model::MuseConfig>()
@@ -587,13 +589,13 @@ pub struct MuseState {
     max_seq: usize,
     /// A layer's key and value caches: a binary16 ring on a sliding layer,
     /// the whole length on a full one, binary16 or q8_0.
-    caches: Vec<(CudaSlice<u8>, CudaSlice<u8>)>,
+    caches: Vec<(HipBuffer<u8>, HipBuffer<u8>)>,
 }
 
 impl MuseState {
     /// Caches for a sequence of at most `max_seq` positions, the full
     /// layers' in the format the model holds them in now.
-    pub fn new(stream: &Arc<CudaStream>, model: &MuseModel, max_seq: usize) -> Res<Self> {
+    pub fn new(stream: &Arc<HipStream>, model: &MuseModel, max_seq: usize) -> Res<Self> {
         let ring = model.muse.ring_rows() as usize;
         let mut caches = Vec::with_capacity(model.layer_count());
         for layer in 0..model.layer_count() {
@@ -605,8 +607,8 @@ impl MuseState {
             };
             let bytes = slots * muse_cache_row_bytes(model.kv_heads, attn.q8);
             caches.push((
-                Cuda::alloc_zeros::<u8>(stream, bytes).map_err(err)?,
-                Cuda::alloc_zeros::<u8>(stream, bytes).map_err(err)?,
+                Hip::alloc_zeros::<u8>(stream, bytes).map_err(err)?,
+                Hip::alloc_zeros::<u8>(stream, bytes).map_err(err)?,
             ));
         }
         Ok(Self {
@@ -631,7 +633,7 @@ impl MuseState {
     pub fn bytes(&self) -> usize {
         self.caches
             .iter()
-            .map(|(k, v)| Cuda::buffer_len(k) + Cuda::buffer_len(v))
+            .map(|(k, v)| Hip::buffer_len(k) + Hip::buffer_len(v))
             .sum()
     }
 
@@ -697,7 +699,7 @@ impl MuseState {
     /// Copy what resuming at this state's position needs into `into`.
     pub fn save(
         &self,
-        stream: &Arc<CudaStream>,
+        stream: &Arc<HipStream>,
         model: &MuseModel,
         into: &mut MuseCheckpoint,
     ) -> Res<()> {
@@ -714,7 +716,7 @@ impl MuseState {
                 let mut o = at;
                 for (slot, n) in ring_runs(self.position, w, ring) {
                     if n > 0 {
-                        Cuda::copy_to_host(
+                        Hip::copy_to_host(
                             stream,
                             cache,
                             slot * row,
@@ -736,7 +738,7 @@ impl MuseState {
     /// before it; the rings get their window back.
     pub fn rewind(
         &mut self,
-        stream: &Arc<CudaStream>,
+        stream: &Arc<HipStream>,
         model: &MuseModel,
         to: &MuseCheckpoint,
     ) -> Res<()> {
@@ -759,7 +761,7 @@ impl MuseState {
                 let mut o = at;
                 for (slot, n) in ring_runs(to.position, w, ring) {
                     if n > 0 {
-                        Cuda::copy_from_host(stream, &to.bytes[o..o + n * row], cache, slot * row)
+                        Hip::copy_from_host(stream, &to.bytes[o..o + n * row], cache, slot * row)
                             .map_err(err)?;
                         o += n * row;
                     }
@@ -824,12 +826,12 @@ impl<'a> Input<'a> {
 
 /// `dst[c] = w x[c]` for `ncols` columns, `dst` a column every
 /// `dst_stride` floats: the wave matrix multiply for a pass of
-/// [`MMA_MIN_COLUMNS`] or more against a matrix of at least
+/// `MMA_MIN_COLUMNS` or more against a matrix of at least
 /// [`MMA_MIN_ROWS`] rows, the float product for a float weight, and
 /// otherwise the integer vector dots.
 fn product(
     gq: &GqKernels,
-    stream: &Arc<CudaStream>,
+    stream: &Arc<HipStream>,
     w: &Mat,
     input: &Input<'_>,
     ncols: usize,
@@ -843,7 +845,7 @@ fn product(
 #[allow(clippy::too_many_arguments)]
 fn product_to(
     gq: &GqKernels,
-    stream: &Arc<CudaStream>,
+    stream: &Arc<HipStream>,
     w: &Mat,
     input: &Input<'_>,
     ncols: usize,
@@ -949,22 +951,22 @@ pub struct MusePass {
     width: usize,
     /// Rows of a decode or verify pass: segments of the cache table.
     rows: usize,
-    h: CudaSlice<f32>,
-    x: CudaSlice<f32>,
-    qkvg: CudaSlice<f32>,
+    h: HipBuffer<f32>,
+    x: HipBuffer<f32>,
+    qkvg: HipBuffer<f32>,
     /// The pass's rotary pairs, a row a position.
-    rope: CudaSlice<f32>,
-    q16: CudaSlice<u16>,
-    attn: CudaSlice<f32>,
-    o: CudaSlice<f32>,
-    gate_up: CudaSlice<f32>,
+    rope: HipBuffer<f32>,
+    q16: HipBuffer<u16>,
+    attn: HipBuffer<f32>,
+    o: HipBuffer<f32>,
+    gate_up: HipBuffer<f32>,
     /// A product input's q8_1 or binary16 copy.
-    copy: CudaSlice<u8>,
-    part: CudaSlice<f32>,
-    logits: CudaSlice<f32>,
-    ids: CudaSlice<i32>,
-    table: CudaSlice<u64>,
-    seg: CudaSlice<i32>,
+    copy: HipBuffer<u8>,
+    part: HipBuffer<f32>,
+    logits: HipBuffer<f32>,
+    ids: HipBuffer<i32>,
+    table: HipBuffer<u64>,
+    seg: HipBuffer<i32>,
     host_rows: Vec<f32>,
     host_table: Vec<u64>,
     /// What `table` holds on the device, so that a pass whose sequences
@@ -982,7 +984,7 @@ impl MusePass {
     /// forward's argument; the attention's scratch here does not grow with
     /// the depth.
     pub fn new(
-        stream: &Arc<CudaStream>,
+        stream: &Arc<HipStream>,
         model: &MuseModel,
         width: usize,
         max_seq: usize,
@@ -993,7 +995,7 @@ impl MusePass {
     /// As [`Self::new`], with room for `rows` rows a decode or verify pass,
     /// from [`MAX_BATCHED_DECODES`] to [`MAX_VERIFY_ROWS`].
     pub fn with_rows(
-        stream: &Arc<CudaStream>,
+        stream: &Arc<HipStream>,
         model: &MuseModel,
         width: usize,
         _max_seq: usize,
@@ -1012,7 +1014,7 @@ impl MusePass {
             )));
         }
         let z = Sizes::new(&model.config, width, rows);
-        let a = |n: usize| Cuda::alloc_zeros::<f32>(stream, n.max(1)).map_err(err);
+        let a = |n: usize| Hip::alloc_zeros::<f32>(stream, n.max(1)).map_err(err);
         let host_table = vec![0; z.table];
         Ok(Self {
             width,
@@ -1021,16 +1023,16 @@ impl MusePass {
             x: a(z.stream)?,
             qkvg: a(z.qkvg)?,
             rope: a(z.rope)?,
-            q16: Cuda::alloc_zeros::<u16>(stream, z.queries).map_err(err)?,
+            q16: Hip::alloc_zeros::<u16>(stream, z.queries).map_err(err)?,
             attn: a(z.queries)?,
             o: a(z.stream)?,
             gate_up: a(z.gate_up)?,
-            copy: Cuda::alloc_zeros::<u8>(stream, z.copy).map_err(err)?,
+            copy: Hip::alloc_zeros::<u8>(stream, z.copy).map_err(err)?,
             part: a(z.part)?,
             logits: a(z.logits)?,
-            ids: Cuda::alloc_zeros::<i32>(stream, rows).map_err(err)?,
-            table: Cuda::alloc_zeros::<u64>(stream, z.table).map_err(err)?,
-            seg: Cuda::alloc_zeros::<i32>(stream, 2 * rows).map_err(err)?,
+            ids: Hip::alloc_zeros::<i32>(stream, rows).map_err(err)?,
+            table: Hip::alloc_zeros::<u64>(stream, z.table).map_err(err)?,
+            seg: Hip::alloc_zeros::<i32>(stream, 2 * rows).map_err(err)?,
             host_rows: Vec::with_capacity(z.stream),
             uploaded_table: vec![0; z.table],
             host_table,
@@ -1056,7 +1058,7 @@ impl MusePass {
 
     /// The end of a stage, when profiling; `w` is the matrix a product
     /// stage read.
-    fn mark(&self, stream: &Arc<CudaStream>, stage: &'static str, w: Option<&Mat>) -> Res<()> {
+    fn mark(&self, stream: &Arc<HipStream>, stage: &'static str, w: Option<&Mat>) -> Res<()> {
         let Some(profile) = &self.profile else {
             return Ok(());
         };
@@ -1076,7 +1078,7 @@ impl MusePass {
     /// nothing here, whose attention's scratch is cut by spans, not depth.
     pub fn reserve(
         &mut self,
-        _stream: &Arc<CudaStream>,
+        _stream: &Arc<HipStream>,
         _model: &MuseModel,
         _max_seq: usize,
     ) -> Res<()> {
@@ -1085,7 +1087,7 @@ impl MusePass {
 
     /// The logits of the last pass: one row after a prefill piece, a row a
     /// sequence after a decode step. Scaled and soft-capped.
-    pub fn logits(&self) -> &CudaSlice<f32> {
+    pub fn logits(&self) -> &HipBuffer<f32> {
         &self.logits
     }
 
@@ -1093,7 +1095,7 @@ impl MusePass {
     /// copy it to the device if it is not what is there.
     fn table(
         &mut self,
-        stream: &Arc<CudaStream>,
+        stream: &Arc<HipStream>,
         model: &MuseModel,
         states: &[&MuseState],
     ) -> Res<()> {
@@ -1102,24 +1104,24 @@ impl MusePass {
             for (s, state) in states.iter().enumerate() {
                 let (k, v) = &state.caches[layer];
                 let at = (layer * segments + s) * 2;
-                self.host_table[at] = Cuda::address(k, stream).raw();
-                self.host_table[at + 1] = Cuda::address(v, stream).raw();
+                self.host_table[at] = Hip::address(k, stream).raw();
+                self.host_table[at + 1] = Hip::address(v, stream).raw();
             }
         }
         if self.host_table != self.uploaded_table {
-            Cuda::copy_from_host(stream, &self.host_table, &mut self.table, 0).map_err(err)?;
+            Hip::copy_from_host(stream, &self.host_table, &mut self.table, 0).map_err(err)?;
             self.uploaded_table.copy_from_slice(&self.host_table);
         }
         Ok(())
     }
 
     /// The rows' segments: `(first row, first position)` each.
-    fn segments(&mut self, stream: &Arc<CudaStream>, segs: &[(usize, usize)]) -> Res<()> {
+    fn segments(&mut self, stream: &Arc<HipStream>, segs: &[(usize, usize)]) -> Res<()> {
         self.host_seg.clear();
         for &(row, position) in segs {
             self.host_seg.extend([row as i32, position as i32]);
         }
-        Cuda::copy_from_host(stream, &self.host_seg, &mut self.seg, 0).map_err(err)
+        Hip::copy_from_host(stream, &self.host_seg, &mut self.seg, 0).map_err(err)
     }
 
     /// Run `tokens` through `state` as one prefill piece; with `logits`, the
@@ -1127,7 +1129,7 @@ impl MusePass {
     /// residual stream after each layer.
     pub fn prefill(
         &mut self,
-        stream: &Arc<CudaStream>,
+        stream: &Arc<HipStream>,
         model: &MuseModel,
         state: &mut MuseState,
         tokens: &[u32],
@@ -1142,7 +1144,7 @@ impl MusePass {
     #[allow(clippy::too_many_arguments)]
     pub fn prefill_with_rows(
         &mut self,
-        stream: &Arc<CudaStream>,
+        stream: &Arc<HipStream>,
         model: &MuseModel,
         state: &mut MuseState,
         tokens: &[u32],
@@ -1191,7 +1193,7 @@ impl MusePass {
     /// `made`, the rows' q8_1 is in `copy` already.
     fn head(
         &mut self,
-        stream: &Arc<CudaStream>,
+        stream: &Arc<HipStream>,
         model: &MuseModel,
         first: usize,
         rows: usize,
@@ -1229,7 +1231,7 @@ impl MusePass {
     /// a different sequence. Leaves a row of logits a sequence.
     pub fn decode(
         &mut self,
-        stream: &Arc<CudaStream>,
+        stream: &Arc<HipStream>,
         model: &MuseModel,
         states: &mut [&mut MuseState],
         tokens: &[u32],
@@ -1241,7 +1243,7 @@ impl MusePass {
     /// after each layer, a row a sequence.
     pub fn decode_tapped(
         &mut self,
-        stream: &Arc<CudaStream>,
+        stream: &Arc<HipStream>,
         model: &MuseModel,
         states: &mut [&mut MuseState],
         tokens: &[u32],
@@ -1281,7 +1283,7 @@ impl MusePass {
     /// [`MuseState::rewind_in_place`].
     pub fn verify(
         &mut self,
-        stream: &Arc<CudaStream>,
+        stream: &Arc<HipStream>,
         model: &MuseModel,
         state: &mut MuseState,
         tokens: &[u32],
@@ -1312,7 +1314,7 @@ impl MusePass {
     /// ([`Self::with_rows`]). Every state advances past its rows.
     pub fn verify_many(
         &mut self,
-        stream: &Arc<CudaStream>,
+        stream: &Arc<HipStream>,
         model: &MuseModel,
         states: &mut [&mut MuseState],
         tokens: &[u32],
@@ -1363,7 +1365,7 @@ impl MusePass {
     /// set: the decode step's body.
     fn rows_pass(
         &mut self,
-        stream: &Arc<CudaStream>,
+        stream: &Arc<HipStream>,
         model: &MuseModel,
         tokens: &[u32],
         segments: usize,
@@ -1390,7 +1392,7 @@ impl MusePass {
     #[allow(clippy::too_many_arguments)]
     fn layers(
         &mut self,
-        stream: &Arc<CudaStream>,
+        stream: &Arc<HipStream>,
         model: &MuseModel,
         tokens: &[u32],
         rows: &[(usize, &[f32])],
@@ -1403,7 +1405,7 @@ impl MusePass {
         let eps = model.muse.rms_eps();
         let post_eps = MuseConfig::POST_NORM_EPS;
         let (gq, k) = (&model.gq, &model.k);
-        fn spans_of<'b>(stream: &Arc<CudaStream>) -> impl Fn(&'b CudaSlice<f32>) -> Span<'b> {
+        fn spans_of<'b>(stream: &Arc<HipStream>) -> impl Fn(&'b HipBuffer<f32>) -> Span<'b> {
             move |b| Span::of(b, stream)
         }
         let sp = spans_of(stream);
@@ -1419,7 +1421,7 @@ impl MusePass {
             self.host_rows[row * hd..(row + 1) * hd].copy_from_slice(values);
         }
         self.mark(stream, "between passes", None)?;
-        Cuda::copy_from_host(stream, &self.host_rows, &mut self.h, 0).map_err(err)?;
+        Hip::copy_from_host(stream, &self.host_rows, &mut self.h, 0).map_err(err)?;
         k.norm(stream, sp(&self.h), None, sp(&self.h), n, hd, eps)
             .map_err(err)?;
         k.norm(
@@ -1592,7 +1594,7 @@ impl MusePass {
     /// The likeliest token of each of the first `rows` rows of logits.
     pub fn greedy(
         &mut self,
-        stream: &Arc<CudaStream>,
+        stream: &Arc<HipStream>,
         model: &MuseModel,
         rows: usize,
     ) -> Res<&[i32]> {
@@ -1608,7 +1610,7 @@ impl MusePass {
                 Span::of(&self.ids, stream),
             )
             .map_err(err)?;
-        Cuda::copy_to_host(stream, &self.ids, 0, &mut self.host_ids[..rows]).map_err(err)?;
+        Hip::copy_to_host(stream, &self.ids, 0, &mut self.host_ids[..rows]).map_err(err)?;
         Ok(&self.host_ids[..rows])
     }
 }

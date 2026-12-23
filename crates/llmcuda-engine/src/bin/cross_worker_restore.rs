@@ -5,6 +5,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use llmcuda_cache::CacheConfig;
+use llmcuda_engine::DeviceId;
 use llmcuda_engine::{SamplingParams, SequenceSnapshot, ServingConfig, Worker, WorkerId};
 use llmcuda_model::ModelConfig;
 use llmcuda_sched::SchedulerConfig;
@@ -45,8 +46,15 @@ fn main() -> ExitCode {
     let sched = SchedulerConfig::with_defaults(4096, cache.attention_block_size(), 1)
         .expect("serving scheduler configuration is valid");
     let blocks = 131_072 / cache.attention_block_size();
-    let mut cold = Worker::new(WorkerId(0), 0, cache.clone(), sched, blocks, 1);
-    let mut restored = Worker::new(WorkerId(1), 1, cache, sched, blocks, 1);
+    let mut cold = Worker::new(
+        WorkerId(0),
+        DeviceId::cuda(0),
+        cache.clone(),
+        sched,
+        blocks,
+        1,
+    );
+    let mut restored = Worker::new(WorkerId(1), DeviceId::cuda(1), cache, sched, blocks, 1);
     if let Err(failure) = cold.bind_device(&path, model.clone(), ServingConfig::new(PROMPT)) {
         error!("cold worker failed to bind: {failure}");
         return ExitCode::FAILURE;

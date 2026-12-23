@@ -681,7 +681,7 @@ documented:
   and the step every slot's whole prompt. See "A decision prompt is one pass"
   in [BENCHMARKS.md](BENCHMARKS.md)'s WHY.
 
-The head runs on the device in fp32 (`block::decision::DecisionHead`, weights
+The head runs on the device in fp32 (`models::clef::head::DecisionHead`, weights
 dequantized at load): 464 MiB of weights, and a workspace sized by
 `--decision-max-tokens` (493 MiB at the default 16,384 positions). Its
 differential test against the scalar oracle in
@@ -976,7 +976,7 @@ compare.
 
 ## What exists, and what does not
 
-- **Forward**: `llmcuda_engine::inkling` — `InklingPass` (prefill, any
+- **Forward**: `llmcuda_engine::models::inkling2_loop` — `InklingPass` (prefill, any
   cut of a prompt into passes and any batch of sequences bit-identical to
   one pass) and `InklingDecode` (up to eight sequences a step). Numbers are
   in [BENCHMARKS.md](BENCHMARKS.md#inkling-2-mini-inkling2_loop); gates in
@@ -993,7 +993,7 @@ compare.
   computes the same bits: 32 KiB a token for the eight full applications
   plus 640 MiB of rings at passes of up to 2,048 rows. At 128K positions
   that is 4.6 GiB a sequence against 24.0.
-- **Serving**: `llmcuda_engine::inkling::serve` answers a worker's device
+- **Serving**: `llmcuda_engine::models::inkling2_loop::serve` answers a worker's device
   thread in place of the Qwen runtime — admit, remove, execute a scheduler
   step — so admission, the token budget and the pager are the shared ones.
   The pager's two groups are this model's two kinds of cache: 32 KiB a
@@ -1049,7 +1049,7 @@ compare.
 11.5 GB; `GgufFile::open` follows `split.count` from the first). It runs
 Qwen3.6's three blocks — the same Gated DeltaNet, gated attention and routed
 MoE code — inside a different residual, with its own forward
-(`llmcuda_engine::qwen4`) and device runtime behind the shared scheduler,
+(`llmcuda_engine::models::qwen4exp`) and device runtime behind the shared scheduler,
 pager and HTTP surface. The arithmetic follows llama.cpp's
 `src/models/qwen4exp.cpp` at `59b716523`. **Qwen3.6 remains the engine's
 target**: this model's forward has been tuned against llama.cpp on one card
@@ -1072,7 +1072,7 @@ not do is listed at the end.
 | Vocabulary | 248,320, GPT-2 BPE with the `qwen4` pre-tokenizer: the `qwen35` split with `ignore_merges` |
 
 `ModelConfig::from_gguf` returns the usual configuration with
-[`Qwen4Config`](../crates/llmcuda-model/src/config.rs) in `qwen4`.
+[`Qwen4Config`](../crates/llmcuda-model/src/qwen4.rs) among its settings.
 
 ## Formats
 
@@ -1177,7 +1177,7 @@ over that, so a step's attention does not grow with the context.
   llama.cpp — which quantizes activations in its own quantized matmuls —
   as the other. Gates are in
   [TESTING.md](TESTING.md#the-stream-architecture-qwen4exp).
-- **Serving**: `llmcuda_engine::qwen4::serve` answers the worker's device
+- **Serving**: `llmcuda_engine::models::qwen4exp::serve` answers the worker's device
   thread. One prefill pass of 2,048 rows is prebuilt (`--prefill-chunk`
   narrows it; its scratch is 1.4 MiB a row) and one at every power of two
   under 64; a prompt of 64 tokens or more is cut into wide pieces alone,
@@ -1207,10 +1207,10 @@ over that, so a step's attention does not grow with the context.
   the CUDA build a prompt resumed mid-prompt, and one resumed from a
   checkpoint taken while decoding, generate the tokens a cold prefill of
   the same prompt does (`qwen4_serve.rs`, on a Quadro RTX 8000).
-- **Images**, on both builds (`qwen4/cuda/images.rs` and
-  `qwen4/hip/images.rs`). The projector is the Qwen3.6 family's
+- **Images**, on both builds (`qwen4exp/cuda/images.rs` and
+  `qwen4exp/hip/images.rs`). The projector is the Qwen3.6 family's
   (`qwen3vl_merger`, 2,048 wide) and runs through the same tower
-  (`llmcuda_engine::vision`), at admission. An image position's input is
+  (`llmcuda_engine::models::qwen35moe::vision`), at admission. An image position's input is
   the tower's row in place of the token's embedding, before the streams are
   made; its cache row, indexer block and n-gram window are by row as text's
   are, the n-gram embedding reading the `<|image_pad|>` the prompt holds
@@ -1238,8 +1238,8 @@ over that, so a step's attention does not grow with the context.
   comparison with llama.cpp's output for the same image, which has not
   been made. **Not run** on HIP: neither the
   kernels' differentials for image positions nor a request with an image.
-- **MTP drafting**, on both builds (`qwen4/cuda/mtp.rs` and
-  `qwen4/hip/mtp.rs`, with `--spec-type draft-mtp`). Block 40 is one more
+- **MTP drafting**, on both builds (`qwen4exp/cuda/mtp.rs` and
+  `qwen4exp/hip/mtp.rs`, with `--spec-type draft-mtp`). Block 40 is one more
   attention layer and
   routed feed-forward with its own caches. A row of it is the token at
   position `p` and the trunk's wide residual at `p - 1` — the residual
@@ -1286,7 +1286,7 @@ over that, so a step's attention does not grow with the context.
   emitted the 48 tokens each that plain decoding emits, in 17 steps
   against 48 (`qwen4_serve.rs`).
 - <a id="dflash2"></a>**DFlash2 drafting**, on the HIP build only
-  (`qwen4/hip/dflash2.rs`, with `--spec-type spec-dflash`; the CUDA build
+  (`qwen4exp/hip/dflash2.rs`, with `--spec-type spec-dflash`; the CUDA build
   refuses the file). The drafter is a separate GGUF
   (`general.architecture = dflash` with a `selector_hidden` tensor;
   `llmcuda_model::dflash2`): five layers, 2,048 wide, 16 query and 2
@@ -1343,10 +1343,10 @@ over that, so a step's attention does not grow with the context.
 [`unsloth/Muse-Glimmer-1.5-30B-GGUF`](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF),
 `general.architecture = muse-glimmer`, in `UD-Q4_K_XL` (14.60 GiB of
 tensors). A dense transformer whose layers alternate a sliding window with
-full attention. It has its own forward (`llmcuda_engine::muse`), kernels
+full attention. It has its own forward (`llmcuda_engine::models::muse_glimmer`), kernels
 (`llmcuda_cuda::kernels::muse`) and serving runtime, behind the shared
 scheduler, pager and HTTP surface. On HIP it has a second forward
-(`muse/hip`), over a 3-bit quant that fits a 16 GiB card, behind the same
+(`muse_glimmer/hip`), over a 3-bit quant that fits a 16 GiB card, behind the same
 runtime ([TOOLCHAIN.md](TOOLCHAIN.md#muse-glimmer-on-this-card)); what
 follows is the CUDA forward's unless it says otherwise. The arithmetic follows llama.cpp's
 `src/models/muse-glimmer.cpp` at `79513e8`. **Qwen3.6 remains the
@@ -1472,15 +1472,15 @@ no off. The template writes the BOS itself.
   built for a width and runs any piece up to it; a decode step advances up
   to eight sequences as rows of one pass, and a row's arithmetic does not
   depend on the rows beside it.
-- **Serving**: `llmcuda_engine::muse::serve`, the device thread's runtime
+- **Serving**: `llmcuda_engine::models::muse_glimmer::serve`, the device thread's runtime
   for this architecture. Prefix reuse by `qwen4exp`'s route: an ended
   sequence stays resident, with host checkpoints of its rings at the
   retention boundaries it passed.
-- **Drafting**: a DFlash2 drafter (below), `llmcuda_engine::muse::dflash2`.
+- **Drafting**: a DFlash2 drafter (below), `llmcuda_engine::models::muse_glimmer::cuda::dflash2`.
 - **Images and video** (on CUDA): the perception encoder of
   `mmproj-Muse-Glimmer-1.5-30B-BF16.gguf` behind `--mmproj` (below),
-  `llmcuda_engine::muse::vision`.
-- **On HIP**: `llmcuda_engine::muse` is the HIP forward (`muse/hip`),
+  `llmcuda_engine::models::muse_glimmer::cuda::vision`.
+- **On HIP**: `llmcuda_engine::models::muse_glimmer::hip` is a forward of its own,
   with the same API. Every matrix is read in the file's own format by
   `gq`'s products (the quants that fit 16 GiB mix formats within a layer,
   so only neighbours of one format are stacked), its attention and
@@ -1489,10 +1489,10 @@ no off. The template writes the BOS itself.
   together (`--cache-type-k q8_0 --cache-type-v q8_0`), 7,072 bytes a
   position for the thirteen layers against binary16's 13,312; the rings
   stay binary16. The DFlash2 drafter runs on the same products
-  (`muse/hip/dflash2.rs`); a drafted sequence is the plain one where every
+  (`muse_glimmer/hip/dflash2.rs`); a drafted sequence is the plain one where every
   matrix is Q4_K, Q5_K, IQ3_XXS or IQ3_S, as in UD-IQ3_M, and otherwise up
   to near-ties.
-  Images (`--mmproj`) run on a tower of its own, `muse/hip/vision.rs` on
+  Images (`--mmproj`) run on a tower of its own, `muse_glimmer/hip/vision.rs` on
   `gq::GqMuseVision`, which reads the projector in its own formats; its
   reference is `llmcuda_kernels::muse_vision::raster` (llama.cpp b13574's
   mtmd path). It takes no video.

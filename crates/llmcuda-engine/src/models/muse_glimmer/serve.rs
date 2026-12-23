@@ -68,8 +68,8 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::device::Device;
-use crate::device::{Buffer, Stream};
+use super::device::Device;
+use super::device::{Buffer, Stream};
 use llmcuda_backend::Backend;
 use llmcuda_gguf::GgufFile;
 use llmcuda_grammar::ToolConstraint;
@@ -91,12 +91,6 @@ use crate::sampling::SamplingParams;
 use crate::sampling::picker::{Generated, Output, Stopped, TokenPicker, end_tokens};
 use crate::serving::runtime::{RuntimeConfig, RuntimeError, RuntimeStep};
 use crate::serving::{ModelRuntime, check_prompt};
-
-impl From<MuseError> for RuntimeError {
-    fn from(error: MuseError) -> Self {
-        Self::Model(llmcuda_model::muse::ARCHITECTURE, error.0)
-    }
-}
 
 struct Sequence {
     state: MuseState,
@@ -206,7 +200,7 @@ impl MuseGlimmerRuntime {
         let ctx = Device::open(device_ordinal)?;
         let stream = Device::default_stream(&ctx);
         let used = || -> Result<u64, RuntimeError> {
-            let (free, total) = crate::device::memory_info(&ctx)?;
+            let (free, total) = super::device::memory_info(&ctx)?;
             Ok(total - free)
         };
         let mib = |bytes: u64| bytes as f64 / (1u64 << 20) as f64;

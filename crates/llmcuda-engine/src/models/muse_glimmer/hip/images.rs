@@ -6,8 +6,8 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use cudarc::driver::{CudaContext, CudaStream};
 use llmcuda_gguf::GgufFile;
+use llmcuda_hip::{HipDevice, HipStream};
 use llmcuda_model::ModelConfig;
 
 use super::vision::MuseVision;
@@ -41,8 +41,8 @@ impl MuseImages {
     /// Load the tower in `path` for images of up to `max_patches` patches;
     /// and what it is, for the log. `_width` is the CUDA forward's.
     pub(crate) fn load(
-        ctx: &Arc<CudaContext>,
-        stream: &Arc<CudaStream>,
+        ctx: &Arc<HipDevice>,
+        stream: &Arc<HipStream>,
         path: &Path,
         config: &ModelConfig,
         max_patches: usize,
@@ -69,7 +69,7 @@ impl MuseImages {
     /// reads none.
     pub(crate) fn encode(
         &mut self,
-        stream: &Arc<CudaStream>,
+        stream: &Arc<HipStream>,
         images: &[SequenceImage],
         prefilled: usize,
     ) -> Result<Option<EncodedImages>, RuntimeError> {
@@ -107,7 +107,7 @@ impl MuseImages {
     pub(crate) fn prefill(
         &mut self,
         pass: &mut MusePass,
-        stream: &Arc<CudaStream>,
+        stream: &Arc<HipStream>,
         model: &MuseModel,
         state: &mut MuseState,
         tokens: &[u32],

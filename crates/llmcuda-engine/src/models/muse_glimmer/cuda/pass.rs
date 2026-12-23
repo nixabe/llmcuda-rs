@@ -1,0 +1,279 @@
+//! The pass: its scratch, and what a caller reads of it.
+
+use std::sync::Arc;
+
+use cudarc::driver::{CudaSlice, CudaStream};
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
+use llmcuda_cuda::kernels::muse::{
+    Act22, GEMV_MAX_ROWS, HEAD_DIM, MMA_MAX_ROWS, decode_splits, decode_workspace,
+    prefill_workspace,
+};
+use llmcuda_model::MuseConfig;
+
+use super::super::{MuseError, Res, err};
+use super::library;
+use super::model::MuseModel;
+use super::state::MuseState;
+use super::weights::Product;
+
+/// Rows of the widest prefill piece.
+pub const SERVING_PASS_ROWS: usize = MuseConfig::SERVING_PASS_ROWS as usize;
+
+/// Most sequences one decode step advances together.
+pub const MAX_BATCHED_DECODES: usize = GEMV_MAX_ROWS;
+
+/// Most rows of a verify pass on the integer tensor cores
+/// ([`MusePass::verify_many`]), which holds several sequences' drafts.
+pub const MAX_VERIFY_ROWS: usize = MMA_MAX_ROWS;
+
+/// What [`MusePass::prefill`] shows the residual stream to after each
+/// layer: the layer's index and the stream, `[rows][hidden]`.
+pub type Tap<'a> = &'a mut dyn FnMut(usize, &CudaSlice<f32>) -> Result<(), MuseError>;
+
+/// Scratch for a pass: the widest prefill piece and the widest decode batch.
+pub struct MusePass {
+    pub(super) width: usize,
+    /// Rows of a decode or verify pass: segments of the cache table.
+    pub(super) rows: usize,
+    pub(super) h: CudaSlice<f32>,
+    pub(super) x16: CudaSlice<u16>,
+    pub(super) x32: CudaSlice<f32>,
+    pub(super) qkv: CudaSlice<f32>,
+    pub(super) q16: CudaSlice<u16>,
+    pub(super) a16: CudaSlice<u16>,
+    pub(super) o: CudaSlice<f32>,
+    pub(super) gu: CudaSlice<f32>,
+    pub(super) act16: CudaSlice<u16>,
+    /// The decode GEMV's activations, quantized.
+    pub(super) act: Act22,
+    pub(super) hg_ws: CudaSlice<f32>,
+    /// The projections of a piece of [`library::MIN_ROWS`] rows or more.
+    pub(super) lib: Option<library::LibraryGemm>,
+    pub(super) attn_ws: CudaSlice<f32>,
+    pub(super) attn_splits: usize,
+    /// Prefill attention's runs' parts (`MuseKernels::prefill_runs`).
+    pub(super) attn_runs: CudaSlice<f32>,
+    pub(super) logits: CudaSlice<f32>,
+    pub(super) ids: CudaSlice<i32>,
+    pub(super) tokens: CudaSlice<i32>,
+    pub(super) table: CudaSlice<u64>,
+    pub(super) seg: CudaSlice<i32>,
+    pub(super) positions: CudaSlice<i32>,
+    host_table: Vec<u64>,
+    pub(super) host_seg: Vec<i32>,
+    pub(super) host_ids: Vec<i32>,
+    /// A norm weight of ones: the embedding's norm has none.
+    pub(super) ones: CudaSlice<f32>,
+}
+
+/// Rows a prefill piece takes in place of token embeddings: an image's or
+/// a video's, as the vision encoder made them. Rows `row .. row + count`
+/// of the piece become `src`'s rows from `src_row`, each normalized as a
+/// token's embedding is (llama.cpp's `embd_norm` follows its embedding
+/// input, whether looked up or given).
+#[derive(Clone, Copy)]
+pub struct EmbedRows<'a> {
+    /// First row of the piece.
+    pub row: usize,
+    /// Rows.
+    pub count: usize,
+    /// `[..][hidden]` fp32 rows.
+    pub src: &'a CudaSlice<f32>,
+    /// First row of `src` taken.
+    pub src_row: usize,
+}
+
+impl MusePass {
+    /// Scratch for prefill pieces of up to `width` rows and decode batches
+    /// of up to [`MAX_BATCHED_DECODES`] sequences of up to `max_seq`.
+    pub fn new(
+        stream: &Arc<CudaStream>,
+        model: &MuseModel,
+        width: usize,
+        max_seq: usize,
+    ) -> Res<Self> {
+        Self::with_rows(stream, model, width, max_seq, MAX_BATCHED_DECODES)
+    }
+
+    /// As [`Self::new`], with room for `rows` rows a decode or verify pass,
+    /// from [`MAX_BATCHED_DECODES`] to [`MAX_VERIFY_ROWS`]: what
+    /// [`Self::verify_many`] takes past the decode step's.
+    pub fn with_rows(
+        stream: &Arc<CudaStream>,
+        model: &MuseModel,
+        width: usize,
+        max_seq: usize,
+        rows: usize,
+    ) -> Res<Self> {
+        if width == 0 || width > SERVING_PASS_ROWS {
+            return Err(err(format!(
+                "a pass of {width} rows; the rings are made for at most {SERVING_PASS_ROWS}"
+            )));
+        }
+        if !(MAX_BATCHED_DECODES..=MAX_VERIFY_ROWS).contains(&rows) {
+            return Err(err(format!(
+                "decode passes of {rows} rows; from {MAX_BATCHED_DECODES} to {MAX_VERIFY_ROWS}"
+            )));
+        }
+        let (hd, q, ffn) = (model.hidden, model.q_heads * HEAD_DIM, model.ffn);
+        let b = rows;
+        let wide = width.max(b);
+        let a = |n: usize| Cuda::alloc_zeros::<f32>(stream, n.max(1)).map_err(err);
+        let a16 = |n: usize| Cuda::alloc_zeros::<u16>(stream, n.max(1)).map_err(err);
+        let hg = &model.hgemm;
+        let hg_ws = [
+            hg.workspace_elems(width, model.qkvg_rows(), hd),
+            hg.workspace_elems(width, hd, q),
+            hg.workspace_elems(width, 2 * ffn, hd),
+            hg.workspace_elems(width, hd, ffn),
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(0);
+        let splits = decode_splits(max_seq.max(1));
+        let segments = rows;
+        Ok(Self {
+            width,
+            rows,
+            h: a(wide * hd)?,
+            x16: a16(width * hd)?,
+            x32: a(b * hd)?,
+            qkv: a(wide * model.qkvg_rows())?,
+            q16: a16(wide * q)?,
+            a16: a16(width * q)?,
+            o: a(wide * hd)?,
+            gu: a(wide * 2 * ffn)?,
+            act16: a16(width * ffn)?,
+            act: Act22::new(stream, b * hd.max(q).max(ffn)).map_err(err)?,
+            hg_ws: a(hg_ws)?,
+            lib: library::LibraryGemm::new(
+                stream,
+                width,
+                &[
+                    (model.qkvg_rows(), hd, 1),
+                    (hd, q, 1),
+                    (2 * ffn, hd, 2),
+                    (hd, ffn, 1),
+                ],
+            )?,
+            attn_ws: a(decode_workspace(b, model.kv_heads, splits))?,
+            attn_splits: splits,
+            attn_runs: a(prefill_workspace(width, model.q_heads))?,
+            logits: a(b * model.vocab)?,
+            ids: Cuda::alloc_zeros::<i32>(stream, b).map_err(err)?,
+            tokens: Cuda::alloc_zeros::<i32>(stream, wide).map_err(err)?,
+            table: Cuda::alloc_zeros::<u64>(stream, model.layer_count() * segments * 2)
+                .map_err(err)?,
+            seg: Cuda::alloc_zeros::<i32>(stream, 2 * segments).map_err(err)?,
+            positions: Cuda::alloc_zeros::<i32>(stream, segments).map_err(err)?,
+            host_table: vec![0; model.layer_count() * segments * 2],
+            host_seg: Vec::with_capacity(2 * segments),
+            host_ids: vec![0; b],
+            ones: Cuda::upload(stream, &vec![1.0f32; hd]).map_err(err)?,
+        })
+    }
+
+    /// Rows of the widest prefill piece.
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    /// The same pass with every projection through `hgemm`, at every width,
+    /// and the library's scratch given back: what the library route is
+    /// held to.
+    pub fn without_library(mut self) -> Self {
+        self.lib = None;
+        self
+    }
+
+    /// Make room for decode attention over sequences of up to `max_seq`:
+    /// the one allocation a deeper request can cause, at its admission.
+    pub fn reserve(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &MuseModel,
+        max_seq: usize,
+    ) -> Res<()> {
+        let splits = decode_splits(max_seq.max(1));
+        if splits > self.attn_splits {
+            self.attn_ws = Cuda::alloc_zeros::<f32>(
+                stream,
+                decode_workspace(self.rows, model.kv_heads, splits),
+            )
+            .map_err(err)?;
+            self.attn_splits = splits;
+        }
+        Ok(())
+    }
+
+    /// The logits of the last pass: one row after a prefill piece, a row a
+    /// sequence after a decode step. Scaled and soft-capped.
+    pub fn logits(&self) -> &CudaSlice<f32> {
+        &self.logits
+    }
+
+    /// Fill the cache table for `states` (segment `i` is `states[i]`).
+    pub(super) fn table(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &MuseModel,
+        states: &[&MuseState],
+    ) -> Res<()> {
+        let segments = self.rows;
+        for (layer, _) in model.layers.iter().enumerate() {
+            for (s, state) in states.iter().enumerate() {
+                let (k, v) = &state.caches[layer];
+                let at = (layer * segments + s) * 2;
+                self.host_table[at] = Cuda::address(k, stream).raw();
+                self.host_table[at + 1] = Cuda::address(v, stream).raw();
+            }
+        }
+        Cuda::copy_from_host(stream, &self.host_table, &mut self.table, 0).map_err(err)
+    }
+
+    /// The head over the first `rows` rows of the planes: logits, scaled
+    /// and capped.
+    pub(super) fn head(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &MuseModel,
+        rows: usize,
+        product: Product,
+    ) -> Res<()> {
+        let k = &model.kernels;
+        product.run(
+            k,
+            stream,
+            &model.output,
+            &self.act,
+            &mut self.logits,
+            rows,
+            model.vocab,
+            model.hidden,
+        )?;
+        k.cap(
+            stream,
+            &mut self.logits,
+            rows * model.vocab,
+            model.muse.logit_scale(),
+            model.muse.softcap(),
+        )
+        .map_err(err)
+    }
+
+    /// The likeliest token of each of the first `rows` rows of logits.
+    pub fn greedy(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &MuseModel,
+        rows: usize,
+    ) -> Res<&[i32]> {
+        model
+            .kernels
+            .argmax(stream, &self.logits, rows, model.vocab, &mut self.ids)
+            .map_err(err)?;
+        Cuda::copy_to_host(stream, &self.ids, 0, &mut self.host_ids[..rows]).map_err(err)?;
+        Ok(&self.host_ids[..rows])
+    }
+}

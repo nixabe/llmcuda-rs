@@ -179,7 +179,7 @@ pub(super) fn selector_row(table: &[u8], token: u32, into: &mut [f32]) {
 impl MuseDflash2 {
     /// Upload the drafter in `file` for `model`, whose weights are
     /// `target`'s. `max_rows` bounds one [`Self::tap`] and
-    /// [`Self::inject`]: the widest pass.
+    /// [`Self::inject_many`]: the widest pass.
     pub fn load(
         ctx: &Arc<CudaContext>,
         stream: &Arc<CudaStream>,

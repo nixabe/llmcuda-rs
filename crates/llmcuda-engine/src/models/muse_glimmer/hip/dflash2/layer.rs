@@ -118,7 +118,7 @@ impl MuseDflash2 {
                 .rope(stream, &kn, &mut kr, rows, kv_heads, dim, &at, theta)
                 .map_err(err)?;
             let value = unsafe { subslice(stream, &self.v, first * kv, rows * kv) };
-            let ctx = &mut *blocks[at_rows.index].ctx;
+            let ctx = &mut *blocks[at_rows.index].context;
             let cap = ctx.cap;
             let (k_cache, v_cache) = &mut ctx.layers[li];
             self.attn
@@ -128,7 +128,7 @@ impl MuseDflash2 {
         for block_rows in live {
             let block = &blocks[block_rows.index];
             let (first, rows) = (block_rows.first, block_rows.rows);
-            let ctx = &*block.ctx;
+            let ctx = &*block.context;
             for (r, &start) in starts.iter().enumerate().skip(first).take(rows) {
                 let first_key = start - ctx.base;
                 let (k_cache, v_cache) = &ctx.layers[li];

@@ -11,10 +11,10 @@
 //!   before it — projected by that tap's slice of the shared `fc` and
 //!   summed into one feature row a position, in the order the trunk runs
 //!   the layers.
-//! - [`MuseDflash2::inject`]: a pass's feature rows become context keys
+//! - [`MuseDflash2::inject_many`]: a pass's feature rows become context keys
 //!   and values in a sequence's [`MuseDraftContext`] — normalize, project
 //!   with each layer's key and value matrices, norm and rotate the keys.
-//! - [`MuseDflash2::draft`]: `[last token, mask x n]` through the
+//! - [`MuseDflash2::draft_many`]: `[last token, mask x n]` through the
 //!   drafter's layers over that context, each sublayer wrapped in its
 //!   dynamic convolution; the trunk's own output matrix over the masked
 //!   rows, unscaled and uncapped; and the selector's greedy walk over each
@@ -50,6 +50,5 @@ mod draft;
 mod layer;
 mod load;
 
-pub use context::{Injection, MAX_RUNS, MuseDraftContext};
-pub use draft::DraftBlock;
+pub use context::{MAX_RUNS, MuseDraftContext};
 pub use load::MuseDflash2;

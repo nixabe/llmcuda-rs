@@ -12,6 +12,7 @@ use super::sequence::Sequence;
 use crate::cache::Prompt;
 use crate::cache::residents::log_resume;
 use crate::cache::snapshots::SnapshotSlots;
+use crate::drafting::DraftTally;
 use crate::image::{ImagePlacement, SequenceImage, validate_placements};
 use crate::sampling::SamplingParams;
 use crate::sampling::picker::{Output, TokenPicker};
@@ -154,9 +155,7 @@ impl ModelRuntime for Qwen4ExpRuntime {
                 output: Output::new(req.max_output_tokens),
                 picker: TokenPicker::new(sampling, constraint),
                 checkpoints,
-                drafted: 0,
-                accepted: 0,
-                windows: 0,
+                tally: DraftTally::default(),
                 dflash,
             },
         );
@@ -213,7 +212,8 @@ impl ModelRuntime for Qwen4ExpRuntime {
                 token,
                 drafts,
                 self.draft_p_min,
-                self.dflash.as_mut().map(|d| (d, &mut self.draft_tokens)),
+                self.dflash.as_mut(),
+                &mut self.draft_tokens,
                 &mut generated,
                 &mut stopped,
             )?;
@@ -368,15 +368,7 @@ impl ModelRuntime for Qwen4ExpRuntime {
             .collect();
         for id in &completed {
             if let Some(seq) = self.sequences.remove(id) {
-                if seq.drafted > 0 {
-                    tracing::info!(
-                        "qwen4exp: request {} kept {} of {} drafted tokens in {} windows",
-                        id.0,
-                        seq.accepted,
-                        seq.drafted,
-                        seq.windows,
-                    );
-                }
+                seq.tally.log("qwen4exp", *id);
                 self.retire(seq);
             }
         }

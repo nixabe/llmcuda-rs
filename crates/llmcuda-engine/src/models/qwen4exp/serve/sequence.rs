@@ -8,6 +8,7 @@ use super::super::device::{Device, Stream};
 use super::super::{Dflash2Context, Qwen4Checkpoint, Qwen4Model, Qwen4Pass, Qwen4State};
 use super::load::Qwen4ExpRuntime;
 use crate::cache::residents::Residents;
+use crate::drafting::DraftTally;
 use crate::image::ImagePlacement;
 use crate::sampling::picker::{Output, TokenPicker};
 use crate::serving::runtime::RuntimeError;
@@ -24,11 +25,7 @@ pub(super) struct Sequence {
     pub(super) picker: TokenPicker,
     /// Where this sequence can be resumed, ascending.
     pub(super) checkpoints: Vec<Qwen4Checkpoint>,
-    /// Tokens drafted for this sequence, how many of them the trunk chose
-    /// too, and the windows they were verified in.
-    pub(super) drafted: u32,
-    pub(super) accepted: u32,
-    pub(super) windows: u32,
+    pub(super) tally: DraftTally,
     /// With a DFlash2 drafter, for a sequence of text: its context.
     pub(super) dflash: Option<Dflash2Context>,
 }

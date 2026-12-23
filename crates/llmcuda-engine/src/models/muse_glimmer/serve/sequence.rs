@@ -8,6 +8,7 @@ use super::super::images::EncodedImages;
 use super::super::{MuseCheckpoint, MuseModel, MuseState};
 use super::load::MuseGlimmerRuntime;
 use crate::cache::residents::Residents;
+use crate::drafting::DraftTally;
 use crate::image::ImagePlacement;
 use crate::sampling::picker::{Output, TokenPicker};
 use crate::serving::runtime::RuntimeError;
@@ -24,11 +25,7 @@ pub(super) struct Sequence {
     pub(super) checkpoints: Vec<MuseCheckpoint>,
     /// The drafter's context, with a drafter.
     pub(super) dflash: Option<MuseDraftContext>,
-    /// Tokens drafted for this sequence, how many of them the trunk chose
-    /// too, and the windows they were verified in.
-    pub(super) drafted: u32,
-    pub(super) accepted: u32,
-    pub(super) windows: u32,
+    pub(super) tally: DraftTally,
     /// Where the prompt's images are.
     pub(super) images: Vec<ImagePlacement>,
     /// Those still to prefill, encoded.

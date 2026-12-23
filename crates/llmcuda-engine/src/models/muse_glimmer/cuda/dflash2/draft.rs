@@ -10,83 +10,37 @@ use super::super::{MuseModel, Res, err};
 use super::context::MuseDraftContext;
 use super::load::{MuseDflash2, embedding_row, selector_row};
 use crate::device::cuda::viewslice::subslice;
+use crate::drafting::Wanted;
 use crate::drafting::dflash2::{BlockLayout, DraftSizes, MAX_BLOCK_ROWS, WantedBlock};
 
 /// One sequence's block in [`MuseDflash2::draft_many`].
-pub struct DraftBlock<'a> {
-    /// The sequence's context.
-    pub ctx: &'a mut MuseDraftContext,
-    /// The committed token: the block's first row.
-    pub id_last: i32,
-    /// Its position.
-    pub position: usize,
-    /// Tokens to draft after it, fewer than a block; none drafts nothing.
-    pub n_draft: usize,
-}
+pub(super) type DraftBlock<'a> = Wanted<'a, MuseDraftContext>;
 
 impl MuseDflash2 {
-    /// Draft up to `n_draft` tokens to follow `id_last`, the token at
-    /// `position`, into `out`. Leaves `out` empty when the context does not
-    /// reach `position`. With `p_min` above zero the block ends before the
-    /// first token the selector gives less than that.
-    #[allow(clippy::too_many_arguments)]
-    pub fn draft(
-        &mut self,
-        stream: &Arc<CudaStream>,
-        model: &MuseModel,
-        ctx: &mut MuseDraftContext,
-        id_last: i32,
-        n_draft: usize,
-        position: usize,
-        p_min: f32,
-        out: &mut Vec<i32>,
-    ) -> Res<()> {
-        if n_draft == 0 || n_draft >= self.config.block_size as usize {
-            return Err(err("a draft is between one token and the block less one"));
-        }
-        let mut outs = [std::mem::take(out)];
-        let drafted = self.draft_many(
-            stream,
-            model,
-            &mut [DraftBlock {
-                ctx,
-                id_last,
-                position,
-                n_draft,
-            }],
-            p_min,
-            &mut outs,
-        );
-        *out = std::mem::take(&mut outs[0]);
-        drafted
-    }
-
-    /// [`Self::draft`] for several sequences in one pass: block `b`'s
-    /// drafts into `outs[b]`, every matrix applied to all the blocks' rows
-    /// in one product and each block's rows read its own context and one
-    /// another. A block whose context does not reach its position, or that
-    /// asks for nothing, drafts nothing. The blocks' rows, a token and its
-    /// drafts each, are at most a block's.
+    /// Draft for several sequences in one pass: up to `most` tokens to
+    /// follow each one's `last`, the token at its `position`, every matrix
+    /// applied to all the blocks' rows in one product and each block's rows
+    /// read its own context and one another. A block whose context does not
+    /// reach its position, or that asks for nothing, drafts nothing. The
+    /// blocks' rows, a token and its drafts each, are at most a block's.
+    /// With `p_min` above zero a block ends before the first token the
+    /// selector gives less than that.
     pub fn draft_many(
         &mut self,
         stream: &Arc<CudaStream>,
         model: &MuseModel,
         blocks: &mut [DraftBlock<'_>],
         p_min: f32,
-        outs: &mut [Vec<i32>],
     ) -> Res<()> {
-        if outs.len() != blocks.len() {
-            return Err(err("a draft output a block"));
-        }
-        for out in outs.iter_mut() {
-            out.clear();
+        for block in blocks.iter_mut() {
+            block.drafts.clear();
         }
         let layout = BlockLayout::new(
             &self.config,
             blocks.iter().map(|block| WantedBlock {
-                id_last: block.id_last,
-                n_draft: block.n_draft,
-                reached: block.ctx.reaches(block.position),
+                id_last: block.last,
+                n_draft: block.most,
+                reached: block.context.reaches(block.position),
             }),
         )
         .map_err(err)?;
@@ -101,7 +55,7 @@ impl MuseDflash2 {
             self.feed_forward(stream, model, li, &layout, sizes)?;
         }
         self.candidates(stream, model, &layout, sizes)?;
-        self.select(blocks, &layout, sizes, p_min, outs)
+        self.select(blocks, &layout, sizes, p_min)
     }
 
     /// Where each block's rows go, and for each row where its keys start,
@@ -121,15 +75,15 @@ impl MuseDflash2 {
         for (a, at) in live.iter().enumerate() {
             let block = &mut blocks[at.index];
             let rows = at.rows;
-            block.ctx.make_room(stream, block.position, rows, kv)?;
+            block.context.make_room(stream, block.position, rows, kv)?;
             self.host_positions[2 * a] = block.position as i32;
-            self.host_positions[2 * a + 1] = (block.position - block.ctx.base) as i32;
+            self.host_positions[2 * a + 1] = (block.position - block.context.base) as i32;
             for j in 0..rows {
                 let r = at.first + j;
                 starts[r] = block
-                    .ctx
+                    .context
                     .start
-                    .max(block.ctx.base)
+                    .max(block.context.base)
                     .max((block.position + j + 1).saturating_sub(window));
                 self.host_positions[2 * live.len() + r] =
                     (block.position + rows - 1 - starts[r]) as i32;
@@ -160,12 +114,7 @@ impl MuseDflash2 {
             .tensor_bytes("token_embd.weight")
             .ok_or_else(|| err("the trunk's token embedding is missing"))?;
         for at in layout.blocks() {
-            embedding_row(
-                table,
-                n,
-                blocks[at.index].id_last as u32,
-                &mut self.host_embd,
-            )?;
+            embedding_row(table, n, blocks[at.index].last as u32, &mut self.host_embd)?;
             Cuda::copy_from_host(stream, &self.host_embd, &mut self.x, at.first * n)
                 .map_err(err)?;
             for slot in 1..at.rows {
@@ -291,11 +240,10 @@ impl MuseDflash2 {
     /// the token chosen before it.
     fn select(
         &mut self,
-        blocks: &[DraftBlock<'_>],
+        blocks: &mut [DraftBlock<'_>],
         layout: &BlockLayout,
         sizes: &DraftSizes,
         p_min: f32,
-        outs: &mut [Vec<i32>],
     ) -> Res<()> {
         let DraftSizes { rank, top_k, .. } = *sizes;
         let table = |name: &str| {
@@ -309,7 +257,7 @@ impl MuseDflash2 {
         );
         let mut from = 0;
         for block in layout.blocks() {
-            let b = block.index;
+            let wanted = &mut blocks[block.index];
             let to = from + block.rows - 1;
             self.host_candidates.clear();
             self.host_candidates.extend(
@@ -319,7 +267,7 @@ impl MuseDflash2 {
             );
             self.picked.clear();
             llmcuda_kernels::dflash2::select(
-                blocks[b].id_last as u32,
+                wanted.last as u32,
                 &self.host_candidates,
                 &self.host_values[from * top_k..to * top_k],
                 &self.host_gate[from * rank..to * rank],
@@ -330,7 +278,9 @@ impl MuseDflash2 {
                 p_min,
                 &mut self.picked,
             );
-            outs[b].extend(self.picked.iter().map(|&token| token as i32));
+            wanted
+                .drafts
+                .extend(self.picked.iter().map(|&token| token as i32));
             from = to;
         }
         Ok(())

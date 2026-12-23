@@ -16,6 +16,7 @@
 //! (`inkling_forward.rs`). Decode steps are prebuilt at every width.
 
 mod admission;
+mod drafter;
 mod load;
 mod policy;
 mod sequence;

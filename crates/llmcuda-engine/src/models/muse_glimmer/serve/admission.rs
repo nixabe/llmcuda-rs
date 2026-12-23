@@ -16,6 +16,7 @@ use super::sequence::Sequence;
 use crate::cache::Prompt;
 use crate::cache::residents::log_resume;
 use crate::cache::snapshots::SnapshotSlots;
+use crate::drafting::{DraftTally, Drafter, Kept};
 use crate::image::{ImagePlacement, SequenceImage, validate_placements};
 use crate::sampling::SamplingParams;
 use crate::sampling::picker::{Output, TokenPicker};
@@ -133,9 +134,7 @@ impl ModelRuntime for MuseGlimmerRuntime {
                 picker: TokenPicker::new(sampling, constraint),
                 checkpoints,
                 dflash,
-                drafted: 0,
-                accepted: 0,
-                windows: 0,
+                tally: DraftTally::default(),
                 images: placements,
                 image_rows: encoded,
             },
@@ -230,11 +229,13 @@ impl ModelRuntime for MuseGlimmerRuntime {
                                 Some(&mut tap),
                             )?;
                         }
-                        let at = seq.prefilled + skip;
-                        if context.end() != at {
-                            context.restart(at);
-                        }
-                        dflash.inject(stream, model, context, rows - skip, at)?;
+                        let kept = Kept {
+                            context,
+                            first: 0,
+                            rows: rows - skip,
+                            position: seq.prefilled + skip,
+                        };
+                        dflash.keep((stream, model), (), &mut [kept])?;
                     }
                     _ => prefill_piece(
                         &mut self.pass,
@@ -284,15 +285,7 @@ impl ModelRuntime for MuseGlimmerRuntime {
             .collect();
         for id in &completed {
             if let Some(seq) = self.sequences.remove(id) {
-                if seq.drafted > 0 {
-                    tracing::info!(
-                        "muse-glimmer: request {} kept {} of {} drafted tokens in {} windows",
-                        id.0,
-                        seq.accepted,
-                        seq.drafted,
-                        seq.windows,
-                    );
-                }
+                seq.tally.log("muse-glimmer", *id);
                 self.retire(seq);
             }
         }

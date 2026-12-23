@@ -9,9 +9,9 @@
 //!   the residual stream after the layer before it — projected by that
 //!   tap's slice of the shared `fc` and summed into one feature row a
 //!   position, in the order the trunk runs the layers.
-//! - [`MuseDflash2::inject`]: a pass's feature rows become context keys
+//! - [`MuseDflash2::inject_many`]: a pass's feature rows become context keys
 //!   and values in a sequence's [`MuseDraftContext`].
-//! - [`MuseDflash2::draft`]: `[last token, mask x n]` through the
+//! - [`MuseDflash2::draft_many`]: `[last token, mask x n]` through the
 //!   drafter's layers over that context, each sublayer wrapped in its
 //!   dynamic convolution; the trunk's own head over the masked rows,
 //!   unscaled and uncapped; the selector's greedy walk on the host.
@@ -45,6 +45,5 @@ mod draft;
 mod layer;
 mod load;
 
-pub use context::{Injection, MAX_RUNS, MuseDraftContext};
-pub use draft::DraftBlock;
+pub use context::{MAX_RUNS, MuseDraftContext};
 pub use load::MuseDflash2;

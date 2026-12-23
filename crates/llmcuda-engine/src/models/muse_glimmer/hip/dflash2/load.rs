@@ -197,7 +197,7 @@ fn floats(
 impl MuseDflash2 {
     /// Upload the drafter in `file` for `model`. `target` is the trunk's
     /// file, which `model` already reads its embedding from. `max_rows`
-    /// bounds one [`Self::tap`] and [`Self::inject`]: the widest pass.
+    /// bounds one [`Self::tap`] and [`Self::inject_many`]: the widest pass.
     pub fn load(
         ctx: &Arc<HipDevice>,
         stream: &Arc<HipStream>,

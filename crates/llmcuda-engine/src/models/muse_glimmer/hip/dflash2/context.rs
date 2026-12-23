@@ -9,6 +9,7 @@ use llmcuda_hip::{Hip, HipBuffer, HipStream};
 use super::super::{Input, MuseModel, Res, err, product, product_to};
 use super::load::MuseDflash2;
 use crate::device::hip::viewslice::subslice;
+use crate::drafting::Kept;
 
 /// One sequence's drafter state: every layer's keys and values over one
 /// run of positions.
@@ -109,19 +110,6 @@ impl MuseDraftContext {
 /// Most sequences one injection or one draft pass serves: a block's rows.
 pub const MAX_RUNS: usize = 16;
 
-/// A run of a pass's feature rows given to one sequence's context
-/// ([`MuseDflash2::inject_many`]).
-pub struct Injection<'a> {
-    /// The sequence's context.
-    pub ctx: &'a mut MuseDraftContext,
-    /// The run's first feature row.
-    pub first: usize,
-    /// Its rows; none gives nothing.
-    pub rows: usize,
-    /// The position of its first row: where `ctx` ends.
-    pub pos: usize,
-}
-
 impl MuseDflash2 {
     /// Device bytes [`Self::new_context`] takes.
     pub fn context_bytes(&self) -> u64 {
@@ -190,37 +178,15 @@ impl MuseDflash2 {
         )
     }
 
-    /// The feature rows the last pass's taps left — `rows` of them —
-    /// become the context of positions `[pos, pos + rows)`; `pos` is where
-    /// the context ends.
-    pub fn inject(
-        &mut self,
-        stream: &Arc<HipStream>,
-        model: &MuseModel,
-        ctx: &mut MuseDraftContext,
-        rows: usize,
-        pos: usize,
-    ) -> Res<()> {
-        self.inject_many(
-            stream,
-            model,
-            &mut [Injection {
-                ctx,
-                first: 0,
-                rows,
-                pos,
-            }],
-        )
-    }
-
-    /// [`Self::inject`] for several sequences at once: each run's feature
-    /// rows become its own context, every matrix applied to all the runs'
-    /// rows in one product. At most [`MAX_RUNS`] runs.
+    /// Feature rows the last pass's taps left become context: each run's
+    /// that of its own sequence at the positions it says, which begin where
+    /// that context ends, every matrix applied to all the runs' rows in one
+    /// product. At most [`MAX_RUNS`] runs.
     pub fn inject_many(
         &mut self,
         stream: &Arc<HipStream>,
         _model: &MuseModel,
-        runs: &mut [Injection<'_>],
+        runs: &mut [Kept<'_, MuseDraftContext>],
     ) -> Res<()> {
         let total = runs
             .iter()
@@ -234,7 +200,10 @@ impl MuseDflash2 {
         if total > self.max_rows || runs.len() > MAX_RUNS {
             return Err(err("more rows or runs than one drafter injection takes"));
         }
-        if runs.iter().any(|r| r.rows > 0 && r.pos != r.ctx.end) {
+        if runs
+            .iter()
+            .any(|r| r.rows > 0 && r.position != r.context.end)
+        {
             return Err(err("drafter context is injected in order, without gaps"));
         }
         let c = &self.config;
@@ -250,9 +219,9 @@ impl MuseDflash2 {
             if r.rows == 0 {
                 continue;
             }
-            r.ctx.make_room(stream, r.pos, r.rows, kv)?;
-            self.host_positions[2 * i] = r.pos as i32;
-            self.host_positions[2 * i + 1] = (r.pos - r.ctx.base) as i32;
+            r.context.make_room(stream, r.position, r.rows, kv)?;
+            self.host_positions[2 * i] = r.position as i32;
+            self.host_positions[2 * i + 1] = (r.position - r.context.base) as i32;
         }
         Hip::copy_from_host(
             stream,
@@ -326,15 +295,15 @@ impl MuseDflash2 {
                     )
                     .map_err(err)?;
                 let value = unsafe { subslice(stream, &self.ctx_v, r.first * kv, r.rows * kv) };
-                let cap = r.ctx.cap;
-                let (k_cache, v_cache) = &mut r.ctx.layers[li];
+                let cap = r.context.cap;
+                let (k_cache, v_cache) = &mut r.context.layers[li];
                 self.attn
                     .append_kv(stream, &roped, &value, k_cache, v_cache, r.rows, cap, &row)
                     .map_err(err)?;
             }
         }
         for r in runs.iter_mut().filter(|r| r.rows > 0) {
-            r.ctx.end = r.pos + r.rows;
+            r.context.end = r.position + r.rows;
         }
         Ok(())
     }

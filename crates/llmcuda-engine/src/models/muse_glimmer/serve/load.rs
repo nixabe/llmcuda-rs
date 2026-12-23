@@ -38,16 +38,15 @@ pub(crate) struct MuseGlimmerRuntime {
     /// Ended sequences a request may resume, and their checkpoints.
     pub(super) residents: Residents<MuseState>,
     /// A DFlash2 drafter, the most tokens it drafts a step, the fewest
-    /// worth a verify pass and the least probability a draft continues at;
-    /// and where a block's drafts are left.
+    /// worth a verify pass and the least probability a draft continues at.
     pub(super) dflash: Option<MuseDflash2>,
     pub(super) dflash_drafts: usize,
     pub(super) draft_n_min: usize,
     pub(super) draft_p_min: f32,
-    pub(super) draft_tokens: Vec<i32>,
     /// Every decoding sequence drafts, verified together on the tensor
-    /// cores; and where each one's drafts are left.
+    /// cores.
     pub(super) dflash_batched: bool,
+    /// Where each sequence of a step's drafts are left.
     pub(super) draft_outs: Vec<Vec<i32>>,
     /// The vision tower, with `--mmproj`.
     pub(super) vision: Option<MuseImages>,
@@ -213,7 +212,6 @@ impl MuseGlimmerRuntime {
             dflash_drafts,
             draft_n_min: runtime.draft_n_min,
             draft_p_min: runtime.draft_p_min,
-            draft_tokens: Vec::with_capacity(16),
             dflash_batched: batched,
             draft_outs: (0..MAX_BATCHED_DECODES)
                 .map(|_| Vec::with_capacity(MAX_VERIFY_ROWS))

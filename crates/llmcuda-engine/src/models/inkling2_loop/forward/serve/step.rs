@@ -11,6 +11,7 @@ use super::super::device::viewslice::subslice;
 use super::super::device::{Buffer, Device, Stream};
 use super::load::Inkling2LoopRuntime;
 use super::sequence::{Retained, Sequence};
+use crate::drafting::{Drafter, Kept, Wanted, rows_kept};
 use crate::serving::runtime::RuntimeError;
 
 impl Inkling2LoopRuntime {
@@ -119,15 +120,15 @@ impl Inkling2LoopRuntime {
                     // The draft reads its tokens back, so this is the
                     // drafter's whole time and not its enqueueing.
                     let started = std::time::Instant::now();
-                    dspark.draft(
-                        &self.stream,
-                        &self.model,
+                    let block = Wanted {
                         context,
-                        seq.next_token.expect("a stepping sequence has a token"),
-                        wanted,
-                        seq.state.position(),
-                        &mut seq.draft,
-                    )?;
+                        last: seq.next_token.expect("a stepping sequence has a token"),
+                        position: seq.state.position(),
+                        most: wanted,
+                        drafts: &mut seq.draft,
+                    };
+                    let trunk = (&self.stream, &*self.model);
+                    dspark.propose(trunk, &mut [block], 0.0)?;
                     let seconds = started.elapsed().as_secs_f64();
                     seq.draft_seconds += seconds;
                     self.step_drafting += seconds;
@@ -205,8 +206,8 @@ impl Inkling2LoopRuntime {
         let mut row = 0;
         for (_, seq) in &mut self.stepping {
             let len = 1 + seq.draft.len();
-            let mut kept = 0;
-            for j in 0..len {
+            let window = &self.step_tokens[row..row + len];
+            let kept = rows_kept(window, |j| {
                 let token = Self::choose_from(
                     &self.stream,
                     decode.head_logits(),
@@ -216,11 +217,8 @@ impl Inkling2LoopRuntime {
                     seq,
                 )?;
                 self.window_chosen.push(token);
-                kept += 1;
-                if j + 1 == len || token != seq.draft[j] || self.eos.contains(&token) {
-                    break;
-                }
-            }
+                Ok::<_, RuntimeError>((token, self.eos.contains(&token)))
+            })?;
             if let Some(spec) = seq.spec.as_mut()
                 && !seq.draft.is_empty()
             {
@@ -253,16 +251,14 @@ impl Inkling2LoopRuntime {
                 .zip(&self.window_lens)
             {
                 if let Some(context) = seq.dspark.as_mut() {
-                    dspark.inject(
-                        &self.stream,
-                        &self.model,
-                        planes,
-                        rows,
-                        row,
-                        *kept,
+                    let run = Kept {
                         context,
-                        seq.state.position() - kept,
-                    )?;
+                        first: row,
+                        rows: *kept,
+                        position: seq.state.position() - kept,
+                    };
+                    let trunk = (&self.stream, &*self.model);
+                    dspark.keep(trunk, (planes, rows), &mut [run])?;
                 }
                 row += len;
             }
@@ -343,16 +339,14 @@ impl Inkling2LoopRuntime {
         if let (Some(dspark), Some(planes)) = (self.dspark.as_mut(), decode.features()) {
             for (row, (_, seq)) in self.stepping.iter_mut().enumerate() {
                 if let Some(context) = seq.dspark.as_mut() {
-                    dspark.inject(
-                        &self.stream,
-                        &self.model,
-                        planes,
-                        width,
-                        row,
-                        1,
+                    let run = Kept {
                         context,
-                        seq.state.position() - 1,
-                    )?;
+                        first: row,
+                        rows: 1,
+                        position: seq.state.position() - 1,
+                    };
+                    let trunk = (&self.stream, &*self.model);
+                    dspark.keep(trunk, (planes, width), &mut [run])?;
                 }
             }
         }

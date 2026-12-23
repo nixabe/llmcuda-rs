@@ -8,9 +8,11 @@ use smallvec::SmallVec;
 
 use super::super::device::{Device, Stream};
 use super::super::{Dflash2, Qwen4Model, Qwen4Pass};
+use super::drafter::MtpBlock;
 use super::load::{Qwen4ExpRuntime, window_rows};
 use super::sequence::Sequence;
-use crate::sampling::picker::{Generated, Stopped, argmax};
+use crate::drafting::{Drafter, Kept, Wanted, rows_kept};
+use crate::sampling::picker::{Generated, Stopped};
 use crate::serving::runtime::RuntimeError;
 
 impl Qwen4ExpRuntime {
@@ -35,10 +37,13 @@ impl Qwen4ExpRuntime {
         at: usize,
     ) -> Result<(), RuntimeError> {
         if let (Some(dflash), Some(context)) = (dflash, seq.dflash.as_mut()) {
-            if context.end() != at {
-                context.restart(at);
-            }
-            dflash.inject(stream, model, pass, rows, context, at)?;
+            let kept = Kept {
+                context,
+                first: 0,
+                rows,
+                position: at,
+            };
+            dflash.keep((stream, model), pass, &mut [kept])?;
         }
         Ok(())
     }
@@ -130,57 +135,48 @@ impl Qwen4ExpRuntime {
         token: i32,
         drafts: usize,
         p_min: f32,
-        mut dflash: Option<(&mut Dflash2, &mut Vec<i32>)>,
+        mut dflash: Option<&mut Dflash2>,
+        drafted: &mut Vec<i32>,
         generated: &mut Generated,
         stopped: &mut Stopped,
     ) -> Result<(), RuntimeError> {
         let vocab = host_logits.len();
-        let step = &mut passes.last_mut().expect("the narrowest pass is one row").1;
         let at = seq.state.position();
+        // A drafter's block, or the MTP block's chain.
+        let drafting = dflash.is_some() && seq.dflash.is_some();
+        match (dflash.as_deref_mut(), seq.dflash.as_mut()) {
+            (Some(dflash), Some(context)) => {
+                let wanted = Wanted {
+                    context,
+                    last: token,
+                    position: at,
+                    most: drafts,
+                    drafts: drafted,
+                };
+                dflash.propose((stream, model), &mut [wanted], p_min)?;
+            }
+            _ => {
+                let wanted = Wanted {
+                    context: &mut seq.state,
+                    last: token,
+                    position: at,
+                    most: drafts,
+                    drafts: drafted,
+                };
+                let mut block = MtpBlock {
+                    passes,
+                    host_logits,
+                };
+                block.propose((stream, model), &mut [wanted], p_min)?;
+            }
+        }
         let mut window: SmallVec<[i32; 8]> = SmallVec::new();
         window.push(token);
-        // A drafter's block, or the MTP block's chain: each link's most
-        // likely token is the next link's.
-        let chain = match (dflash.as_mut(), seq.dflash.as_mut()) {
-            (Some((dflash, block)), Some(context)) => {
-                dflash.draft(stream, model, context, token, drafts, at, p_min, block)?;
-                window.extend_from_slice(block);
-                0
-            }
-            _ => drafts,
-        };
-        let drafting = dflash.is_some() && seq.dflash.is_some();
-        for link in 0..chain {
-            let fed = window[link] as u32;
-            step.draft(stream, model, &mut seq.state, fed, link)?;
-            // The block's most likely token. Where no probability is asked
-            // of it the device chooses, and the row stays there.
-            let draft = if Qwen4Pass::CHOOSES_GREEDY && p_min <= 0.0 {
-                step.greedy(stream)?
-            } else {
-                Device::copy_to_host(stream, step.logits(), 0, host_logits)?;
-                let draft = argmax(host_logits);
-                // A link the block is unsure of ends the chain: what
-                // follows it would be drafted from a guess.
-                if p_min > 0.0 {
-                    let top = host_logits[draft as usize];
-                    let mass: f32 = host_logits.iter().map(|&l| (l - top).exp()).sum();
-                    if mass.recip() < p_min {
-                        break;
-                    }
-                }
-                draft
-            };
-            window.push(draft);
-        }
-        if !drafting {
-            step.end_draft(stream, &mut seq.state)?;
-        }
+        window.extend_from_slice(drafted);
         // A window is a whole pass: the drafts past the widest are let go.
         // A chain stopped at its first link leaves a window of the token
         // alone, which the one-row pass runs.
         window.truncate(window_rows(passes, window.len()));
-        let drafts = window.len() - 1;
 
         // The trunk over the window, every row's logits kept.
         let (_, pass) = passes
@@ -211,31 +207,34 @@ impl Qwen4ExpRuntime {
 
         // The sequence's own choice at each row, for as long as it is the
         // draft the next row was fed.
-        let mut kept = 0usize;
-        for row in 0..window.len() {
+        let kept = rows_kept(&window, |row| {
             let chosen = if seq.greedy() {
                 greedy[row]
             } else {
                 Device::copy_to_host(stream, rows, row * vocab, host_logits)?;
                 seq.picker.pick(host_logits, scratch)
             };
-            kept = row + 1;
             seq.output.emit(eos, id, chosen, generated, stopped);
-            if seq.output.finished() || window.get(row + 1) != Some(&chosen) {
-                break;
-            }
-        }
-        seq.drafted += drafts as u32;
-        seq.accepted += kept as u32 - 1;
-        seq.windows += 1;
+            Ok::<_, RuntimeError>((chosen, seq.output.finished()))
+        })?;
+        seq.tally.add(window.len(), kept);
         seq.tokens.extend_from_slice(&window[..kept]);
 
         if kept == window.len() {
             if drafting {
-                let dflash = dflash.as_mut().map(|(dflash, _)| &mut **dflash);
                 Self::inject(stream, model, dflash, seq, 0, kept, at)?;
             } else {
-                pass.catch_up(stream, model, &mut seq.state, pass_tokens)?;
+                let run = Kept {
+                    context: &mut seq.state,
+                    first: 0,
+                    rows: kept,
+                    position: at,
+                };
+                let mut block = MtpBlock {
+                    passes,
+                    host_logits,
+                };
+                block.keep((stream, model), pass_tokens, &mut [run])?;
             }
         } else {
             // Back to before the window, and the kept rows again: these
@@ -257,7 +256,7 @@ impl Qwen4ExpRuntime {
                 model.want_features(false);
                 ran?;
                 if drafting {
-                    let dflash = dflash.as_mut().map(|(dflash, _)| &mut **dflash);
+                    let dflash = dflash.as_deref_mut();
                     Self::inject(stream, model, dflash, seq, 0, *rows, at + done)?;
                 }
                 done += *rows;

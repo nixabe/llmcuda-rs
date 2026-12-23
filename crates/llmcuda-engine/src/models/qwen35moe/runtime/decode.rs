@@ -2,8 +2,6 @@
 
 use std::sync::Arc;
 
-use llmcuda_backend::Backend;
-use llmcuda_cuda::Cuda;
 use llmcuda_sched::request::{BatchDescription, RequestId};
 use smallvec::SmallVec;
 
@@ -12,6 +10,7 @@ use super::sequence::{DFlashRuntime, RuntimeSequence};
 use crate::SequenceState;
 use crate::cache::snapshots::SequenceSnapshot;
 use crate::drafting::dflash::DFlashError;
+use crate::drafting::{Drafter, Kept};
 use crate::models::qwen35moe::forward::WaypointStage;
 use crate::serving::runtime::RuntimeError;
 
@@ -52,12 +51,7 @@ impl Qwen35MoeRuntime {
         // The MTP head drafts for every eligible sequence in one chained
         // batch; the n-gram speculator proposes per sequence. The two are
         // mutually exclusive by configuration, so exactly one fills drafts.
-        if self.mtp.is_some() {
-            self.mtp_draft_chain(&mut owned)?;
-        }
-        if self.dflash.is_some() {
-            self.dflash_draft(&mut owned)?;
-        }
+        self.propose(&mut owned)?;
         for (_, seq) in &mut owned {
             if let Some(spec) = &mut seq.spec {
                 spec.propose_into(&mut seq.draft);
@@ -463,52 +457,35 @@ impl Qwen35MoeRuntime {
                 }
             }
 
-            // DFlash: the freshly committed positions' tap rows (staged by
-            // this verify pass) become real draft-cache context, replacing
-            // whatever query-block K/V the last draft left in those slots.
-            if let Some(cache) = seq.dflash.as_mut() {
-                let rt = self
-                    .dflash
-                    .as_mut()
-                    .expect("a sequence has draft caches only when DFlash is on");
-                if let Err(error) =
-                    rt.fwd
-                        .inject_context(&stream, s * window, commit_positions, cache, pos_before)
-                {
-                    result = Err(error.into());
-                    seq.state = Some(state);
-                    continue;
-                }
-            }
-
             let last = *emit.last().expect("a verify step always emits");
             seq.next_token = Some(last);
 
-            // The next draft chain's seed: the target's own hidden state at
-            // the window row that produced `last`. Exactness never depends
-            // on this — a stale seed can only cost acceptance rate — but
-            // this row is exact, which is the point of always routing MTP
-            // sequences through the verify step.
-            if let Some(sm) = seq.mtp.as_mut() {
-                let hidden = self
-                    .mtp
-                    .as_ref()
-                    .expect("a sequence has a draft head only when MTP is on")
-                    .hidden;
+            // The rows that stand, to the drafter that proposed for them.
+            let (first, rows) = (s * window, commit_positions);
+            let mut taken_in = Ok(());
+            if let (Some(dflash), Some(context)) = (self.dflash.as_mut(), seq.dflash.as_mut()) {
+                let run = Kept {
+                    context,
+                    first,
+                    rows,
+                    position: pos_before,
+                };
+                taken_in = dflash.keep(&stream, (), &mut [run]);
+            }
+            if let (Some(mtp), Some(context)) = (self.mtp.as_mut(), seq.mtp.as_mut()) {
                 let pass = self.verify[width].as_ref().expect("checked above");
-                let row = (s * window + emit.len() - 1) * hidden;
-                if let Err(error) = Cuda::copy(
-                    &stream,
-                    pass.final_norm(),
-                    row,
-                    &mut sm.pending_h,
-                    0,
-                    hidden,
-                ) {
-                    result = Err(error.into());
-                    seq.state = Some(state);
-                    continue;
-                }
+                let run = Kept {
+                    context,
+                    first,
+                    rows,
+                    position: pos_before,
+                };
+                taken_in = taken_in.and(mtp.keep(&stream, pass.final_norm(), &mut [run]));
+            }
+            if let Err(error) = taken_in {
+                result = Err(error);
+                seq.state = Some(state);
+                continue;
             }
 
             // Retention: the draft cap in `execute_decodes` means the step

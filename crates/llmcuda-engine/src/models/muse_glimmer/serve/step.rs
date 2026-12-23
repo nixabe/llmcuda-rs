@@ -5,10 +5,11 @@ use llmcuda_sched::request::RequestId;
 use smallvec::SmallVec;
 
 use super::super::device::{Buffer, Device};
-use super::super::dflash2::{DraftBlock, Injection};
+use super::super::dflash2::MuseDraftContext;
 use super::super::{MAX_BATCHED_DECODES, MAX_VERIFY_ROWS, MuseError, MuseState};
 use super::load::MuseGlimmerRuntime;
 use super::sequence::Sequence;
+use crate::drafting::{Drafter, Kept, Wanted, rows_kept};
 use crate::sampling::picker::{Generated, Stopped};
 use crate::serving::runtime::RuntimeError;
 
@@ -68,22 +69,20 @@ impl MuseGlimmerRuntime {
         if outcome.is_ok()
             && let Some(dflash) = self.dflash.as_mut()
         {
-            let mut runs: SmallVec<[Injection<'_>; MAX_BATCHED_DECODES]> = SmallVec::new();
+            let mut runs: SmallVec<[Kept<'_, MuseDraftContext>; MAX_BATCHED_DECODES]> =
+                SmallVec::new();
             for (row, (_, seq)) in taken.iter_mut().enumerate() {
-                if let Some(ctx) = seq.dflash.as_mut() {
-                    if ctx.end() != at[row] {
-                        ctx.restart(at[row]);
-                    }
-                    runs.push(Injection {
-                        ctx,
+                if let Some(context) = seq.dflash.as_mut() {
+                    runs.push(Kept {
+                        context,
                         first: row,
                         rows: 1,
-                        pos: at[row],
+                        position: at[row],
                     });
                 }
             }
-            if let Err(e) = dflash.inject_many(&self.stream, &self.model, &mut runs) {
-                outcome = Err(e.into());
+            if let Err(e) = dflash.keep((&self.stream, &self.model), (), &mut runs) {
+                outcome = Err(e);
             }
         }
         let mut greedy: SmallVec<[i32; 8]> = SmallVec::new();
@@ -176,27 +175,24 @@ impl MuseGlimmerRuntime {
             .dflash
             .as_mut()
             .expect("a sequence with a context has a drafter");
-        let context = seq
-            .dflash
-            .as_mut()
-            .expect("a drafted sequence has a context");
-        self.draft_tokens.clear();
-        if drafts > 0 {
-            dflash.draft(
-                &self.stream,
-                &self.model,
-                context,
-                token,
-                drafts,
-                at,
-                self.draft_p_min,
-                &mut self.draft_tokens,
-            )?;
-        }
+        dflash.propose(
+            (&self.stream, &self.model),
+            &mut [Wanted {
+                context: seq
+                    .dflash
+                    .as_mut()
+                    .expect("a drafted sequence has a context"),
+                last: token,
+                position: at,
+                most: drafts,
+                drafts: &mut self.draft_outs[0],
+            }],
+            self.draft_p_min,
+        )?;
         let mut window: SmallVec<[i32; MAX_BATCHED_DECODES]> = SmallVec::new();
         window.push(token);
         window.extend(
-            self.draft_tokens
+            self.draft_outs[0]
                 .iter()
                 .copied()
                 .take(MAX_BATCHED_DECODES - 1),
@@ -224,8 +220,7 @@ impl MuseGlimmerRuntime {
             greedy.extend_from_slice(self.pass.greedy(&self.stream, &self.model, rows)?);
         }
         let vocab = self.host_logits.len();
-        let mut kept = 0usize;
-        for row in 0..rows {
+        let kept = rows_kept(&window, |row| {
             let chosen = if seq.picker.greedy() {
                 greedy[row]
             } else {
@@ -237,29 +232,28 @@ impl MuseGlimmerRuntime {
                 )?;
                 seq.picker.pick(&mut self.host_logits, &mut self.scratch)
             };
-            kept = row + 1;
             seq.output.emit(&self.eos, id, chosen, generated, stopped);
-            if seq.output.finished() || window.get(row + 1) != Some(&chosen) {
-                break;
-            }
-        }
+            Ok::<_, RuntimeError>((chosen, seq.output.finished()))
+        })?;
         seq.tokens.extend_from_slice(&window[..kept]);
         if kept < rows && !seq.state.rewind_in_place(&self.model, at + kept) {
             return Err(MuseError("a verify pass wider than the rings' slack".into()).into());
         }
-        seq.drafted += (rows - 1) as u32;
-        seq.accepted += (kept - 1) as u32;
-        seq.windows += u32::from(rows > 1);
-        // The kept rows' taps become the drafter's context there. Context
-        // that does not reach the window starts over at it.
-        let context = seq
-            .dflash
-            .as_mut()
-            .expect("a drafted sequence has a context");
-        if context.end() != at {
-            context.restart(at);
-        }
-        dflash.inject(&self.stream, &self.model, context, kept, at)?;
+        seq.tally.add(rows, kept);
+        // The kept rows' taps become the drafter's context there.
+        dflash.keep(
+            (&self.stream, &self.model),
+            (),
+            &mut [Kept {
+                context: seq
+                    .dflash
+                    .as_mut()
+                    .expect("a drafted sequence has a context"),
+                first: 0,
+                rows: kept,
+                position: at,
+            }],
+        )?;
         Self::checkpoint(&self.stream, &self.model, &mut self.residents, seq)
     }
 
@@ -316,27 +310,23 @@ impl MuseGlimmerRuntime {
             .as_mut()
             .expect("batched drafting has a drafter");
         {
-            let mut blocks: SmallVec<[DraftBlock<'_>; MAX_BATCHED_DECODES]> = taken
+            let mut wanted: SmallVec<[Wanted<'_, MuseDraftContext>; MAX_BATCHED_DECODES]> = taken
                 .iter_mut()
                 .zip(group)
+                .zip(&mut self.draft_outs)
                 .enumerate()
-                .map(|(i, ((_, seq), &(_, token)))| DraftBlock {
-                    ctx: seq
+                .map(|(i, (((_, seq), &(_, token)), drafts))| Wanted {
+                    context: seq
                         .dflash
                         .as_mut()
                         .expect("a drafted sequence has a context"),
-                    id_last: token,
+                    last: token,
                     position: at[i],
-                    n_draft: rooms[i],
+                    most: rooms[i],
+                    drafts,
                 })
                 .collect();
-            dflash.draft_many(
-                &self.stream,
-                &self.model,
-                &mut blocks,
-                self.draft_p_min,
-                &mut self.draft_outs[..m],
-            )?;
+            dflash.propose((&self.stream, &self.model), &mut wanted, self.draft_p_min)?;
         }
         // One verify pass: each sequence's token and its drafts.
         let mut windows: SmallVec<[i32; MAX_VERIFY_ROWS]> = SmallVec::new();
@@ -374,7 +364,7 @@ impl MuseGlimmerRuntime {
         let mut first = 0;
         for (i, (id, seq)) in taken.iter_mut().enumerate() {
             let window = &windows[first..first + counts[i]];
-            for row in 0..counts[i] {
+            kept[i] = rows_kept(window, |row| {
                 let chosen = if seq.picker.greedy() {
                     greedy[first + row]
                 } else {
@@ -386,42 +376,34 @@ impl MuseGlimmerRuntime {
                     )?;
                     seq.picker.pick(&mut self.host_logits, &mut self.scratch)
                 };
-                kept[i] = row + 1;
                 seq.output.emit(&self.eos, *id, chosen, generated, stopped);
-                if seq.output.finished() || window.get(row + 1) != Some(&chosen) {
-                    break;
-                }
-            }
+                Ok::<_, RuntimeError>((chosen, seq.output.finished()))
+            })?;
             seq.tokens.extend_from_slice(&window[..kept[i]]);
             if kept[i] < counts[i] && !seq.state.rewind_in_place(&self.model, at[i] + kept[i]) {
                 return Err(MuseError("a verify pass wider than the rings' slack".into()).into());
             }
-            seq.drafted += (counts[i] - 1) as u32;
-            seq.accepted += (kept[i] - 1) as u32;
-            seq.windows += u32::from(counts[i] > 1);
+            seq.tally.add(counts[i], kept[i]);
             first += counts[i];
         }
         // Each sequence's kept rows become its drafter's context.
         {
-            let mut runs: SmallVec<[Injection<'_>; MAX_BATCHED_DECODES]> = SmallVec::new();
+            let mut runs: SmallVec<[Kept<'_, MuseDraftContext>; MAX_BATCHED_DECODES]> =
+                SmallVec::new();
             let mut first = 0;
             for (i, (_, seq)) in taken.iter_mut().enumerate() {
-                let ctx = seq
-                    .dflash
-                    .as_mut()
-                    .expect("a drafted sequence has a context");
-                if ctx.end() != at[i] {
-                    ctx.restart(at[i]);
-                }
-                runs.push(Injection {
-                    ctx,
+                runs.push(Kept {
+                    context: seq
+                        .dflash
+                        .as_mut()
+                        .expect("a drafted sequence has a context"),
                     first,
                     rows: kept[i],
-                    pos: at[i],
+                    position: at[i],
                 });
                 first += counts[i];
             }
-            dflash.inject_many(&self.stream, &self.model, &mut runs)?;
+            dflash.keep((&self.stream, &self.model), (), &mut runs)?;
         }
         for (_, seq) in taken.iter_mut() {
             Self::checkpoint(&self.stream, &self.model, &mut self.residents, seq)?;

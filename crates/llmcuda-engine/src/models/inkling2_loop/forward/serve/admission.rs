@@ -18,6 +18,7 @@ use super::sequence::{Retained, Sequence};
 use crate::cache::SequenceSave;
 use crate::cache::snapshots::{SequenceSnapshot, SnapshotSlots};
 use crate::cache::trail::Trail;
+use crate::drafting::{Drafter, Kept};
 use crate::image::{SequenceImage, validate_placements};
 use crate::sampling::SamplingParams;
 use crate::sampling::picker::{TokenPicker, argmax};
@@ -335,16 +336,14 @@ impl ModelRuntime for Inkling2LoopRuntime {
                     if let (Some(dspark), Some(context), Some(planes)) =
                         (self.dspark.as_mut(), seq.dspark.as_mut(), pass.features())
                     {
-                        dspark.inject(
-                            &self.stream,
-                            &self.model,
-                            planes,
-                            rows,
-                            0,
-                            rows,
+                        let kept = Kept {
                             context,
-                            seq.prefilled,
-                        )?;
+                            first: 0,
+                            rows,
+                            position: seq.prefilled,
+                        };
+                        let trunk = (&self.stream, &*self.model);
+                        dspark.keep(trunk, (planes, rows), &mut [kept])?;
                     }
                 }
                 if let Some(spec) = seq.spec.as_mut() {

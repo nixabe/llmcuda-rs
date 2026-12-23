@@ -152,6 +152,33 @@ The split that earns its keep is `llmcuda-kernels` knowing nothing about CUDA.
 Reference implementations are the oracle for every GPU kernel, and they must be
 runnable and debuggable on a machine with no GPU. See [TESTING.md](TESTING.md).
 
+## What a model brings
+
+Shared code — the engine, the router, the scheduler, the workers and the
+server — knows no model by name. A model is a folder under
+`llmcuda-engine/src/models/`, called after the `general.architecture` it
+serves, and meets the rest at five traits, each called once a step at most:
+
+| Trait | Answers | Where |
+| --- | --- | --- |
+| `ModelSpec` | What the model takes and does on each backend, the memory it needs, how to load it | `models/spec.rs`, listed in `models/mod.rs` |
+| `ModelRuntime` | Admit, step and drop the sequences of one card | `serving/model_runtime.rs` |
+| `PrefixCache` | Which kept sequence or checkpoint a prompt can go on from | `cache/mod.rs` |
+| `SequenceSave` | Copy a sequence's state out and back | `cache/mod.rs` |
+| `Drafter` | Propose tokens, and take in the rows that stood | `drafting/drafter.rs` |
+
+A new model is therefore its settings and features in `llmcuda-model`, a
+folder with a `spec.rs` and a runtime for each backend it runs on, and a line
+in the registry. A model close to one already served names that one's runtime
+instead of having its own, as `qwen35`, `k2_horizon` and `clef` do
+`qwen35moe`'s. A model on both backends has a `cuda` and a `hip` module with
+one API, and its serving code is written once against that.
+
+A drafted step is `Drafter::propose`, one pass of the trunk over the proposed
+window, `rows_kept` for how many of its rows stand, and `Drafter::keep` with
+those. The four trained drafters differ in what they keep of a sequence and
+in what they read of a pass, which are the trait's associated types.
+
 ## The worker
 
 Each worker owns one GPU and, on it:

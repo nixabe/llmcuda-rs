@@ -7,6 +7,7 @@ mod drafting;
 mod load;
 mod prefill;
 mod sequence;
+mod shapes;
 #[cfg(test)]
 mod tests;
 

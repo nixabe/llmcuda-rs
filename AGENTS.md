@@ -251,6 +251,10 @@ optimizations that were correct for the wrong bound and measured slower.
 - `cargo fmt --all` and `cargo clippy --workspace --all-targets` must be clean
   before you commit.
 - `cargo test --workspace` must pass before you commit.
+- **Keep source files under 500 lines of code, and never over 800 without
+  saying why.** Tests do not count. `tools/check_file_sizes.sh`, which CI runs,
+  lists the files over the limit; a file that must stay whole says so in a
+  comment that starts `Over 800 lines:`.
 - **Run tests in release builds only** (`cargo test --workspace --release`) — a debug-build test run is not a signal.
 - **Never `println!` outside a test.** Binaries and examples log through
   `tracing`; libraries emit events and never install a subscriber. Tool

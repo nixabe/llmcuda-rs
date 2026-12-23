@@ -4,6 +4,8 @@
 //! `ggml/src/ggml-common.h` (master, 2026-12-04); `iq2s_grid.rs` holds
 //! IQ2_S's. The device copies in `llmcuda-hip`'s `native/iq_grids.h` are
 //! generated from the same source and held to these by a test.
+//!
+//! Over 800 lines: generated tables, no code.
 
 /// IQ2_XXS: 256 entries of eight magnitudes (8, 25 or 43), element `j` in byte `j`.
 #[rustfmt::skip]

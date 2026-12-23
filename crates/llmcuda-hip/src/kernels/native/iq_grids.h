@@ -1,6 +1,8 @@
 // The IQ1, IQ2_XXS, IQ2_XS and IQ3 codebooks, as `llmcuda_kernels::iq_grids`
 // holds them: generated from llama.cpp's ggml-common.h, element j of an
 // entry in byte j. `tests/iq_grids.rs` holds this copy to that one.
+//
+// Over 800 lines: generated tables, no code.
 
 static constexpr unsigned long long hg_iq2xxs_grid[256] = {
     0x0808080808080808ull, 0x080808080808082bull, 0x0808080808081919ull, 0x0808080808082b08ull,

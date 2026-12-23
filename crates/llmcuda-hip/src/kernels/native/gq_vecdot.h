@@ -5,6 +5,8 @@
 // this backend does not read (Q1_0, Q2_0, MXFP4, NVFP4, IQ1_S, IQ1_M) and the
 // MMQ-only helpers, so a fix upstream applies here as a diff. The CUDA
 // spellings it uses are `gq_common.h`'s.
+//
+// Over 800 lines: it is one file upstream, and is compared with it as one.
 
 #define GGML_USE_HIP 1
 

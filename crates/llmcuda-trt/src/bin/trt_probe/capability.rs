@@ -2,6 +2,9 @@
 //! reading documentation. These are recorded, not gated:
 //! `Pass` means "yes, demonstrated", `Fail` means "no", with the reason
 //! TensorRT gave.
+//!
+//! Over 800 lines: seven independent probes. They compile only against the
+//! TensorRT SDK, so split them where that is installed.
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};

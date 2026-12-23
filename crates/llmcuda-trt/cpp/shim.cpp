@@ -1,4 +1,7 @@
 // Implementation of shim.h. See that file for the contract.
+//
+// Over 800 lines: one flat list of small C wrappers in shim.h's order. It
+// compiles only against the TensorRT SDK, so split it where that is installed.
 
 #include "shim.h"
 

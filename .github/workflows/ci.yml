@@ -88,6 +88,9 @@ jobs:
           fi
           echo "ok: local design drafts are not tracked"
 
+      - name: Source files within the size limit
+        run: ./tools/check_file_sizes.sh
+
       - name: No model weights or goldens committed
         run: |
           offenders=$(git ls-files | grep -E '\.(gguf|safetensors)$' || true)

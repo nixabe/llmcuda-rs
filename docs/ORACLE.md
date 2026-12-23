@@ -25,10 +25,10 @@ the signature documented below.
 | | |
 | --- | --- |
 | Model | `./models/Qwen3.6-35B-A3B-GGUF/Qwen3.6-35B-A3B-UD-Q6_K_XL.gguf` (31,843,777,504 B, the revision without the MTP block) |
-| llama.cpp | commit `ae6a7ad2c5754dd8db93d04c84fda70435864f6e`, `b12679-9-gae6a7ad2c` |
+| llama.cpp | commit `79513e8fbb9d1d668b5d5f085789576aa077b061`, `b13499` |
 | Built libraries | `/home/nixabe/llama.cpp/build/bin/libllama.so`, `libggml*.so` |
-| GPU | Quadro RTX 8000, sm_75, driver 595.99.02, `CUDA_VISIBLE_DEVICES=0` |
-| Compiler | g++ 13.3.0 |
+| GPU | Quadro RTX 8000, sm_75, driver 595.112.07, `CUDA_VISIBLE_DEVICES=0` |
+| Compiler | g++ 12.3.0 |
 | Context | `n_ctx = n_batch = n_ubatch = 4096`, `n_seq_max = 1` |
 | Attention | Flash Attention **enabled**, `type_k = type_v = f16` |
 | Offload | `n_gpu_layers = 99`, `split_mode = NONE` |
@@ -36,14 +36,14 @@ the signature documented below.
 The same facts are written to `.golden/meta.txt` at capture time, alongside a
 SHA-256 of the container.
 
-This is the llama.cpp build the † rows of [BENCHMARKS.md](BENCHMARKS.md)'s
-standing were measured against. **The capture has to come from a llama.cpp at
+This is a later build than any row of [BENCHMARKS.md](BENCHMARKS.md)'s
+standing was measured against. **The capture has to come from a llama.cpp at
 or after `5fdfa6282`**, which moved the Gated DeltaNet's q/k normalization
 from `ggml_l2_norm` to the reference's `x / sqrt(sum + eps)`; the kernels
 implement the reference's form, and `tests/gdn_block.rs` names an older
 capture as such instead of failing the mixer gates on it.
 
-Two things about this build shape the capture tool, and both are handled
+Three things about this build shape the capture tool, and all are handled
 there rather than in the reader, so the container is the one earlier builds
 produced:
 
@@ -55,12 +55,16 @@ produced:
   writes their last column under those names and the whole final norm as
   `h_nextn`, which is one tensor with `result_norm` when nothing is cropped
   between them. llama.cpp's own last-position logits differ slightly between
-  the two requests (winning logit 19.913748 with one output, 19.910334 with
-  nineteen).
+  the two requests (at `ae6a7ad2c`, winning logit 19.913748 with one output,
+  19.910334 with nineteen).
 - **`final_output-N` is read off the node that consumes it.** The graph no
   longer calls its callback on the gated-norm output, so the tool takes the
   activation operand of the `MUL_MAT` behind `linear_attn_out-N` while that
   node's callback runs.
+- **`gate_reshaped-N` and `gate_sigmoid-N` are joined over the heads.** Since
+  #35118 the graph gates the attention output through the strided view of the
+  packed projection, `[256, 16, 19]`, with no copy of it. The tool writes the
+  same floats in the same order as `[4096, 19]`.
 
 ### The prompt
 
@@ -85,7 +89,7 @@ visible without reading any floats.
 ```
 
 llama.cpp's argmax over the resulting logits is token **25358 `' Tokyo'`**,
-logit **19.910334**. `golden.rs` asserts that value, so a stale or corrupt
+logit **19.832977**. `golden.rs` asserts that token, so a stale or corrupt
 capture fails rather than silently comparing against nonsense.
 
 ---
@@ -167,9 +171,9 @@ CUDA_VISIBLE_DEVICES=2 tools/oracle/capture \
 Takes about 40 s including model load. Expected tail:
 
 ```
-captured result_norm                  type=f32   ne=[2048,1,1,1] n=2048 sum=-47.458713
-captured result_output                type=f32   ne=[248320,1,1,1] n=248320 sum=-573971.746130
-argmax token = 25358 ' Tokyo' logit = 19.910334
+captured result_norm                  type=f32   ne=[2048,1,1,1] n=2048 sum=-50.199869
+captured result_output                type=f32   ne=[248320,1,1,1] n=248320 sum=-572554.980281
+argmax token = 25358 ' Tokyo' logit = 19.832977
 records = 290 (callback matched 288)
 ```
 
@@ -415,28 +419,30 @@ is `[q_h0, gate_h0, q_h1, gate_h1, …]` at stride `head_dim * 2`, as
 
 ## 7. Fidelity of the capture
 
-Three properties were measured, not assumed. **The first two were measured on
-the `fd6863a69` capture and have not been repeated on the current one**; the
-third is asserted by `golden.rs` on every run. All three matter because the whole
-value of an oracle is that it is the same computation the engine must match.
+Three properties were measured on this capture, not assumed. They matter
+because the whole value of an oracle is that it is the same computation the
+engine must match.
 
-### The callback does not perturb the result
+### The callback perturbs the result a little
 
 `ggml_backend_sched_compute_splits` breaks the graph at every node the callback
 asks for, which can prevent op fusion inside a backend and change reduction
 order. So the capture was run twice: once with the full 288-node filter, once
 with a filter matching only `result_output` (a single break at the final node,
-which is equivalent to no callback at all).
+which is equivalent to no callback at all). The logits of the two:
 
-```
-result_output   BIT-IDENTICAL
-api.logits      BIT-IDENTICAL
-api.tokens      BIT-IDENTICAL
-```
+| | |
+| --- | --- |
+| 1 - cosine | 1.1e-4 |
+| largest difference | 0.214 |
+| winning logit | 19.832977 with the full filter, 19.859364 without |
+| argmax | the same |
 
-**No perturbation on this model and this build.** If a future filter set does
-perturb the logits, this comparison is how you would find out; re-run it after
-changing the filter.
+At `fd6863a69` the two were bit-identical, so this came with a later llama.cpp;
+which node does it was not looked into. It is of the size of the gap the
+`forward_pass` gate allows for llama.cpp's int8 activations, and every
+intermediate and the logits of one capture are still one execution. Compare
+them again after changing the filter or the build.
 
 ### The run is deterministic
 
@@ -821,6 +827,18 @@ static bool cb_eval(struct ggml_tensor * t, bool ask, void * user_data) {
         return true;
     }
 
+    // The output gate of an attention block, before and after its sigmoid, is
+    // `[head_dim * n_head, n_tokens]` in the container. llama.cpp stopped
+    // copying it out of the packed projection (#35118), so it arrives as the
+    // view, a row per head: the same floats in the same order, joined here.
+    const bool gate = name.rfind("gate_reshaped-", 0) == 0 || name.rfind("gate_sigmoid-", 0) == 0;
+    if (gate && st->n_tokens > 1 && ne[2] == st->n_tokens && ne[3] == 1) {
+        const int64_t joined[4] = { ne[0] * ne[1], ne[2], 1, 1 };
+        emit(st, name, ggml_type_name(t->type), joined, st->flat.data(), n_elem);
+        st->matched++;
+        return true;
+    }
+
     emit(st, name, ggml_type_name(t->type), ne, st->flat.data(), n_elem);
     st->matched++;
     return true;
@@ -854,7 +872,11 @@ int main(int argc, char ** argv) {
     llama_backend_init();
 
     llama_model_params mp = llama_model_default_params();
-    mp.n_gpu_layers = 99;
+    // LLMCUDA_CAPTURE_NGL=0 captures on the CPU backend, whose matmuls keep
+    // fp32 activations; the CUDA backend quantizes them to int8 against a
+    // quantized weight, which is ~1% of noise per projection.
+    const char * ngl = getenv("LLMCUDA_CAPTURE_NGL");
+    mp.n_gpu_layers = ngl ? atoi(ngl) : 99;
     mp.split_mode   = LLAMA_SPLIT_MODE_NONE;
     mp.main_gpu     = 0;   // relative to CUDA_VISIBLE_DEVICES
 
@@ -885,7 +907,18 @@ int main(int argc, char ** argv) {
     int32_t n = llama_tokenize(vocab, prompt, (int32_t) strlen(prompt),
                                tokens.data(), (int32_t) tokens.size(),
                                /*add_special =*/ true, /*parse_special =*/ true);
+    if (n < 0) {
+        // A negative count is the size the prompt needs.
+        tokens.resize((size_t) -n);
+        n = llama_tokenize(vocab, prompt, (int32_t) strlen(prompt),
+                           tokens.data(), (int32_t) tokens.size(),
+                           /*add_special =*/ true, /*parse_special =*/ true);
+    }
     if (n < 0) { fprintf(stderr, "tokenize failed (%d)\n", n); return 1; }
+    if (n > (int32_t) cp.n_ctx) {
+        fprintf(stderr, "prompt is %d tokens, the capture context holds %u\n", n, cp.n_ctx);
+        return 1;
+    }
     tokens.resize(n);
 
     printf("add_bos=%d n_tokens=%d\n", (int) llama_vocab_get_add_bos(vocab), n);

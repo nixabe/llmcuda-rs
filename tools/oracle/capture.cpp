@@ -220,6 +220,18 @@ static bool cb_eval(struct ggml_tensor * t, bool ask, void * user_data) {
         return true;
     }
 
+    // The output gate of an attention block, before and after its sigmoid, is
+    // `[head_dim * n_head, n_tokens]` in the container. llama.cpp stopped
+    // copying it out of the packed projection (#35118), so it arrives as the
+    // view, a row per head: the same floats in the same order, joined here.
+    const bool gate = name.rfind("gate_reshaped-", 0) == 0 || name.rfind("gate_sigmoid-", 0) == 0;
+    if (gate && st->n_tokens > 1 && ne[2] == st->n_tokens && ne[3] == 1) {
+        const int64_t joined[4] = { ne[0] * ne[1], ne[2], 1, 1 };
+        emit(st, name, ggml_type_name(t->type), joined, st->flat.data(), n_elem);
+        st->matched++;
+        return true;
+    }
+
     emit(st, name, ggml_type_name(t->type), ne, st->flat.data(), n_elem);
     st->matched++;
     return true;

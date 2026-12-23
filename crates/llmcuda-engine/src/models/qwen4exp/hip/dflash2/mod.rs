@@ -37,6 +37,7 @@
 
 mod context;
 mod draft;
+mod layer;
 mod load;
 
 pub use context::Dflash2Context;

@@ -12,6 +12,10 @@ use super::super::{Input, Qwen4Error, Qwen4Model, err};
 use super::context::Dflash2Context;
 use super::load::{Dflash2, product};
 use crate::device::hip::viewslice::subslice;
+use crate::drafting::dflash2::DraftSizes;
+
+/// Rows this path lays out at most.
+pub(super) const MAX_ROWS: usize = 64;
 
 impl Dflash2 {
     /// Draft up to `n_draft` tokens to follow `id_last`, the token at
@@ -42,29 +46,33 @@ impl Dflash2 {
         if id_last < 0 || id_last as u32 >= c.vocab_size {
             return Err(err("the committed token is outside the vocabulary"));
         }
-        let n = c.hidden_size as usize;
-        let (heads, kv_heads, dim) = (
-            c.num_q_heads as usize,
-            c.num_kv_heads as usize,
-            c.head_dim as usize,
-        );
-        let (qd, kv, ffn) = (c.q_dim() as usize, c.kv_dim() as usize, c.ffn_size as usize);
-        let (rank, top_k, vocab) = (
-            c.selector_rank as usize,
-            c.selector_top_k as usize,
-            c.vocab_size as usize,
-        );
-        let group = c.conv_group as usize;
-        let window = c.sliding_window as usize;
-        let (eps, theta) = (c.rms_eps, c.rope_theta);
+        let sizes = &DraftSizes::new(c);
+        let starts = self.place(stream, ctx, position, t, sizes)?;
+        self.embed(stream, model, id_last, t, sizes)?;
+        for li in 0..self.layers.len() {
+            self.attention(stream, li, ctx, position, t, &starts, sizes)?;
+            self.feed_forward(stream, li, t, sizes)?;
+        }
+        self.candidates(stream, model, n_draft, sizes)?;
+        self.select(id_last, n_draft, sizes, p_min, out)
+    }
 
-        // Where the block's rows go, and for each row where its keys start
-        // and its deepest key from there: a row reads the `window`
-        // positions that end with it.
+    /// Where the block's rows go, and for each row where its keys start,
+    /// which this gives, and its deepest key from there: a row reads the
+    /// `window` positions that end with it.
+    fn place(
+        &mut self,
+        stream: &Arc<HipStream>,
+        ctx: &mut Dflash2Context,
+        position: usize,
+        t: usize,
+        sizes: &DraftSizes,
+    ) -> Result<[usize; MAX_ROWS], Qwen4Error> {
+        let DraftSizes { kv, window, .. } = *sizes;
         ctx.make_room(stream, position, t, kv)?;
         self.host_positions[0] = position as i32;
         self.host_positions[1] = (position - ctx.base) as i32;
-        let mut starts = [0usize; 64];
+        let mut starts = [0usize; MAX_ROWS];
         if t > starts.len() {
             return Err(err("a wider block than this path lays out"));
         }
@@ -82,12 +90,19 @@ impl Dflash2 {
             0,
         )
         .map_err(err)?;
-        // SAFETY (every view below): a prefix, a row or an element of a
-        // buffer this struct owns, sized at construction for a whole block.
-        let at = unsafe { subslice(stream, &self.positions, 0, 1) };
-        let row = unsafe { subslice(stream, &self.positions, 1, 1) };
+        Ok(starts)
+    }
 
-        // The committed token's embedding, then the mask's a slot.
+    /// The committed token's embedding, then the mask's a slot.
+    fn embed(
+        &mut self,
+        stream: &Arc<HipStream>,
+        model: &Qwen4Model,
+        id_last: i32,
+        t: usize,
+        sizes: &DraftSizes,
+    ) -> Result<(), Qwen4Error> {
+        let DraftSizes { n, .. } = *sizes;
         let table = model
             .file
             .tensor_bytes(Role::TokenEmbedding.suffix())
@@ -104,255 +119,30 @@ impl Dflash2 {
         for slot in 1..t {
             Hip::copy(stream, &self.mask_embd, 0, &mut self.x, slot * n, n).map_err(err)?;
         }
+        Ok(())
+    }
 
+    /// The output norm, then over the masked rows the trunk's head, the
+    /// selector's gate and the head's largest candidates, brought to the
+    /// host.
+    fn candidates(
+        &mut self,
+        stream: &Arc<HipStream>,
+        model: &Qwen4Model,
+        n_draft: usize,
+        sizes: &DraftSizes,
+    ) -> Result<(), Qwen4Error> {
+        let DraftSizes {
+            n,
+            top_k,
+            vocab,
+            eps,
+            ..
+        } = *sizes;
+        let t = n_draft + 1;
         let gq = &self.gq;
         let copy = Span::of(&self.copy, stream);
-        for (layer, (k_cache, v_cache)) in self.layers.iter().zip(&mut ctx.layers) {
-            // --- attention, inside its convolution ------------------------
-            {
-                let x = unsafe { subslice(stream, &self.x, 0, t * n) };
-                let mut normed = unsafe { subslice(stream, &self.normed, 0, t * n) };
-                self.ops
-                    .rms_norm(stream, &x, &layer.attn_norm, &mut normed, t, n, eps)
-                    .map_err(err)?;
-            }
-            let normed = Input::new(Span::of(&self.normed, stream), n, n, copy);
-            product(
-                gq,
-                stream,
-                &layer.attn_conv_proj,
-                &normed,
-                t,
-                Span::of(&self.dynamic, stream),
-                false,
-            )?;
-            self.glue
-                .conv(
-                    stream,
-                    &self.normed,
-                    &self.dynamic,
-                    &layer.attn_conv_base,
-                    &mut self.conv_in,
-                    t,
-                    n,
-                    group,
-                    0,
-                )
-                .map_err(err)?;
-            let input = Input::new(Span::of(&self.conv_in, stream), n, n, copy);
-            product(
-                gq,
-                stream,
-                &layer.wq,
-                &input,
-                t,
-                Span::of(&self.q, stream),
-                false,
-            )?;
-            product(
-                gq,
-                stream,
-                &layer.wk,
-                &input,
-                t,
-                Span::of(&self.k, stream),
-                false,
-            )?;
-            product(
-                gq,
-                stream,
-                &layer.wv,
-                &input,
-                t,
-                Span::of(&self.v, stream),
-                false,
-            )?;
-            {
-                let src = unsafe { subslice(stream, &self.q, 0, t * qd) };
-                let mut dst = unsafe { subslice(stream, &self.q_normed, 0, t * qd) };
-                self.ops
-                    .rms_norm(stream, &src, &layer.q_norm, &mut dst, t * heads, dim, eps)
-                    .map_err(err)?;
-                let src = unsafe { subslice(stream, &self.k, 0, t * kv) };
-                let mut dst = unsafe { subslice(stream, &self.k_normed, 0, t * kv) };
-                self.ops
-                    .rms_norm(
-                        stream,
-                        &src,
-                        &layer.k_norm,
-                        &mut dst,
-                        t * kv_heads,
-                        dim,
-                        eps,
-                    )
-                    .map_err(err)?;
-            }
-            {
-                let src = unsafe { subslice(stream, &self.q_normed, 0, t * qd) };
-                let mut dst = unsafe { subslice(stream, &self.q_roped, 0, t * qd) };
-                self.attn
-                    .rope(stream, &src, &mut dst, t, heads, dim, &at, theta)
-                    .map_err(err)?;
-                let src = unsafe { subslice(stream, &self.k_normed, 0, t * kv) };
-                let mut dst = unsafe { subslice(stream, &self.k_roped, 0, t * kv) };
-                self.attn
-                    .rope(stream, &src, &mut dst, t, kv_heads, dim, &at, theta)
-                    .map_err(err)?;
-            }
-            // The block's own keys and values join the cache at its
-            // positions, so a row attends the rows before it; the next
-            // injection overwrites them with the context that followed.
-            {
-                let key = unsafe { subslice(stream, &self.k_roped, 0, t * kv) };
-                let value = unsafe { subslice(stream, &self.v, 0, t * kv) };
-                self.attn
-                    .append_kv(stream, &key, &value, k_cache, v_cache, t, ctx.cap, &row)
-                    .map_err(err)?;
-            }
-            for (j, &start) in starts.iter().enumerate().take(t) {
-                let first = start - ctx.base;
-                let keys = unsafe { subslice(stream, k_cache, first * kv, (ctx.cap - first) * kv) };
-                let values =
-                    unsafe { subslice(stream, v_cache, first * kv, (ctx.cap - first) * kv) };
-                let deepest = unsafe { subslice(stream, &self.positions, 2 + j, 1) };
-                let q = unsafe { subslice(stream, &self.q_roped, j * qd, qd) };
-                let mut o = unsafe { subslice(stream, &self.attn_out, j * qd, qd) };
-                self.attn
-                    .forward(
-                        stream,
-                        &mut self.dec,
-                        &q,
-                        &keys,
-                        &values,
-                        &mut o,
-                        1,
-                        ctx.cap - first,
-                        position + j + 1 - start,
-                        &deepest,
-                    )
-                    .map_err(err)?;
-            }
-            let attended = Input::new(Span::of(&self.attn_out, stream), qd, qd, copy);
-            product(
-                gq,
-                stream,
-                &layer.wo,
-                &attended,
-                t,
-                Span::of(&self.proj, stream),
-                false,
-            )?;
-            self.glue
-                .conv(
-                    stream,
-                    &self.proj,
-                    &self.dynamic,
-                    &layer.attn_conv_base,
-                    &mut self.conv_out,
-                    t,
-                    n,
-                    group,
-                    1,
-                )
-                .map_err(err)?;
-            {
-                let o = unsafe { subslice(stream, &self.conv_out, 0, t * n) };
-                let a = unsafe { subslice(stream, &self.x, 0, t * n) };
-                let mut b = unsafe { subslice(stream, &self.x, 0, t * n) };
-                self.ops.add(stream, &o, &a, &mut b, t * n).map_err(err)?;
-            }
-
-            // --- the feed-forward, inside its own -------------------------
-            {
-                let x = unsafe { subslice(stream, &self.x, 0, t * n) };
-                let mut normed = unsafe { subslice(stream, &self.normed, 0, t * n) };
-                self.ops
-                    .rms_norm(stream, &x, &layer.ffn_norm, &mut normed, t, n, eps)
-                    .map_err(err)?;
-            }
-            let normed = Input::new(Span::of(&self.normed, stream), n, n, copy);
-            product(
-                gq,
-                stream,
-                &layer.ffn_conv_proj,
-                &normed,
-                t,
-                Span::of(&self.dynamic, stream),
-                false,
-            )?;
-            self.glue
-                .conv(
-                    stream,
-                    &self.normed,
-                    &self.dynamic,
-                    &layer.ffn_conv_base,
-                    &mut self.conv_in,
-                    t,
-                    n,
-                    group,
-                    0,
-                )
-                .map_err(err)?;
-            let input = Input::new(Span::of(&self.conv_in, stream), n, n, copy);
-            product(
-                gq,
-                stream,
-                &layer.gate,
-                &input,
-                t,
-                Span::of(&self.gate, stream),
-                false,
-            )?;
-            product(
-                gq,
-                stream,
-                &layer.up,
-                &input,
-                t,
-                Span::of(&self.up, stream),
-                false,
-            )?;
-            gq.swiglu(
-                stream,
-                Span::of(&self.gate, stream),
-                Span::of(&self.up, stream),
-                Span::of(&self.gate, stream),
-                t * ffn,
-            )
-            .map_err(err)?;
-            let act = Input::new(Span::of(&self.gate, stream), ffn, ffn, copy);
-            product(
-                gq,
-                stream,
-                &layer.down,
-                &act,
-                t,
-                Span::of(&self.proj, stream),
-                false,
-            )?;
-            self.glue
-                .conv(
-                    stream,
-                    &self.proj,
-                    &self.dynamic,
-                    &layer.ffn_conv_base,
-                    &mut self.conv_out,
-                    t,
-                    n,
-                    group,
-                    1,
-                )
-                .map_err(err)?;
-            {
-                let o = unsafe { subslice(stream, &self.conv_out, 0, t * n) };
-                let a = unsafe { subslice(stream, &self.x, 0, t * n) };
-                let mut b = unsafe { subslice(stream, &self.x, 0, t * n) };
-                self.ops.add(stream, &o, &a, &mut b, t * n).map_err(err)?;
-            }
-        }
-
-        // The output norm, then over the masked rows the trunk's head, the
-        // selector's gate and the head's largest candidates.
+        // SAFETY: a prefix of buffers sized for a whole block.
         {
             let x = unsafe { subslice(stream, &self.x, 0, t * n) };
             let mut normed = unsafe { subslice(stream, &self.normed, 0, t * n) };
@@ -395,9 +185,20 @@ impl Dflash2 {
         Hip::copy_to_host(stream, &self.top_values, 0, &mut self.host_values).map_err(err)?;
         Hip::copy_to_host(stream, &self.selector_gate, 0, &mut self.host_gate).map_err(err)?;
         Hip::synchronize(stream).map_err(err)?;
+        Ok(())
+    }
 
-        // The selector's walk: a candidate's logit and its pairing with the
-        // token chosen before it.
+    /// The selector's walk: a candidate's logit and its pairing with the
+    /// token chosen before it.
+    fn select(
+        &mut self,
+        id_last: i32,
+        n_draft: usize,
+        sizes: &DraftSizes,
+        p_min: f32,
+        out: &mut Vec<i32>,
+    ) -> Result<(), Qwen4Error> {
+        let DraftSizes { rank, top_k, .. } = *sizes;
         self.host_candidates.clear();
         self.host_candidates
             .extend(self.host_ids[..n_draft * top_k].iter().map(|&id| id as u32));

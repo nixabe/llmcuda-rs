@@ -2,7 +2,7 @@
 //! drafts a decode step from a five-layer dense transformer that reads the
 //! trunk's own residual stream.
 //!
-//! The CUDA forward's drafter (`muse_glimmer/cuda/dflash2.rs`) with the same API
+//! The CUDA forward's drafter (`muse_glimmer/cuda/dflash2`) with the same API
 //! and the same three operations, and the arithmetic its module notes give:
 //!
 //! - **The taps** ([`MuseDflash2::tap`]): the input of each tapped layer —
@@ -19,7 +19,7 @@
 //! The block **sees itself whole**: a row reads every row of its block and
 //! the context its window reaches (llama.cpp's `is_masked_swa`).
 //!
-//! What it launches is this backend's, as `qwen4exp/hip/dflash2.rs`'s is:
+//! What it launches is this backend's, as `qwen4exp/hip/dflash2`'s is:
 //! every matrix in the file's own layout through `gq`'s products, routed
 //! as the trunk's are (the vector dots for a block, the wave matrix
 //! multiply for a prefill piece's taps and context), the bf16 convolution

@@ -3,7 +3,7 @@
 //! stream.
 //!
 //! `llmcuda_model::dflash2` owns the shape and names the upstream this
-//! follows; this module owns execution, as `qwen4exp/hip/dflash2.rs` does for
+//! follows; this module owns execution, as `qwen4exp/hip/dflash2` does for
 //! the Qwen4 drafter, whose structure this keeps. Three operations:
 //!
 //! - **The taps** ([`MuseDflash2::tap`]), taken as the trunk runs: the

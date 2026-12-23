@@ -22,7 +22,7 @@
 //! at the drafter's own 32/8/128 geometry) for rope, cache append and the
 //! per-row decode attention, `LayerOpsKernels` for norms and SwiGLU. The
 //! only new device code is tiny glue: a Q8_0 embedding gather
-//! (the same kernel `block/mtp.rs` carries) — the target's embedding table
+//! (the same kernel `block/mtp` carries) — the target's embedding table
 //! and LM head are aliased, not copied, exactly as the MTP head does.
 //!
 //! # Non-causal attention through the decode path

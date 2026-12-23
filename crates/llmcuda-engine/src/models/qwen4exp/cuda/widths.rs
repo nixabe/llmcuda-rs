@@ -16,7 +16,7 @@ pub const SERVING_PASS_ROWS: usize = 2048;
 pub const MAX_BATCHED_DECODES: usize = 8;
 
 /// Most passes the serving runtime runs as one group
-/// ([`Qwen4Pass::run_group`]): one, this forward sharing nothing across a
+/// ([`Qwen4Pass::run_group`](super::pass::Qwen4Pass::run_group)): one, this forward sharing nothing across a
 /// group; its wide pass takes a whole grant instead.
 pub const SERVING_GROUP_PASSES: usize = 1;
 

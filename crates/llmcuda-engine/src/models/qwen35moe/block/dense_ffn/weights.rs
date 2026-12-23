@@ -48,7 +48,7 @@ impl DenseFfnLayerWeights {
     ///
     /// `directory` must have been resolved against `file`.
     /// `repack_int8` asks for the integer tensor-core layout *instead of* the
-    /// Q8_0 one. The serving path passes [`DENSE_REPACK_INT8`] when the
+    /// Q8_0 one. The serving path passes [`DENSE_REPACK_INT8`](super::half::DENSE_REPACK_INT8) when the
     /// device has integer tensor cores; the differential test drives both
     /// values so both residencies stay gated.
     pub fn upload(

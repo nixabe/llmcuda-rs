@@ -11,7 +11,7 @@
 //!
 //! **Caches.** A sequence holds, a full layer, a linear key and value cache
 //! of its whole length, and, a sliding layer, a ring of
-//! [`MuseConfig::ring_rows`] slots: the window and the widest pass, so the
+//! [`MuseConfig::ring_rows`](llmcuda_model::muse::MuseConfig::ring_rows) slots: the window and the widest pass, so the
 //! rows a pass appends never overwrite a key one of its own rows reads.
 //! Nothing else is carried from a position to the next, so a
 //! [`MuseCheckpoint`] — what resuming at a position needs — is the rings'

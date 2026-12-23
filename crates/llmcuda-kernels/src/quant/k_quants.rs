@@ -318,7 +318,7 @@ impl BlockQ6K {
     /// Write this superblock in its on-disk representation.
     ///
     /// The exact inverse of [`Self::from_bytes`]; see
-    /// [`BlockQ8_0::to_bytes`] for why the harness needs it.
+    /// [`BlockQ8_0::to_bytes`](super::linear::BlockQ8_0::to_bytes) for why the harness needs it.
     pub fn to_bytes(&self) -> [u8; BLOCK_Q6_K_BYTES] {
         const QL: usize = QK_K / 2;
         const QH: usize = QK_K / 4;

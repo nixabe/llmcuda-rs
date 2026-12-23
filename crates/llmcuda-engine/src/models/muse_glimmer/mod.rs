@@ -18,7 +18,7 @@
 //! Neither runs the other's kernels.
 //!
 //! What does not depend on the forward is written against that API and
-//! built as a child of each: the serving runtime (`serve.rs`) and the
+//! built as a child of each: the serving runtime (`serve`) and the
 //! sequence's save (`save.rs`). The CPU reference
 //! is `llmcuda_kernels::muse`; `docs/MODEL.md` has the model's delta from
 //! the Qwen family.

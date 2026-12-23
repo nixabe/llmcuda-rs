@@ -258,7 +258,7 @@ impl InklingModel {
     /// drafter reads: the residual stream entering each of these layer
     /// visits (a looped layer is a visit a pass), or for the index one past
     /// the last visit the output norm's result. They are the planes of
-    /// [`InklingPass::features`], in this order.
+    /// [`InklingPass::features`](super::pass::InklingPass::features), in this order.
     pub fn keep_features(&mut self, taps: &[u32]) -> Res {
         let visits = self.slots() as u32;
         if taps.iter().any(|tap| *tap > visits) {

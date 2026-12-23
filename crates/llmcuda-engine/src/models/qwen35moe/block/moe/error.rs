@@ -39,7 +39,7 @@ pub enum MoeBlockError {
         expected: usize,
         found: usize,
     },
-    /// A buffer handed to [`MoeBlock::forward`] is the wrong length.
+    /// A buffer handed to [`MoeBlock::forward`](super::block::MoeBlock::forward) is the wrong length.
     BufferLength {
         what: &'static str,
         expected: usize,

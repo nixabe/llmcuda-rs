@@ -2,7 +2,7 @@
 //!
 //! The same model, state and pass as the CUDA forward beside it
 //! (`qwen4exp/cuda`), with the same API, so that the serving runtime above
-//! both (`qwen4exp/serve.rs`) runs unchanged on either. What
+//! both (`qwen4exp/serve`) runs unchanged on either. What
 //! differs is what the layers launch. The CUDA module reaches its
 //! projections, attention and experts through the engine's blocks, which
 //! repack a file's weights at load into the few formats their kernels read;
@@ -280,7 +280,7 @@ pub struct Qwen4Model {
     /// last of `mixers`, `layers` and `moe`, after the trunk's.
     mtp: Option<mtp::MtpWeights>,
     /// What a DFlash2 drafter has the passes keep for it, with one loaded
-    /// (`dflash2.rs`).
+    /// (`dflash2`).
     taps: Option<dflash2::Taps>,
     engram: Option<EngramWeights>,
     kernels: Kernels,
@@ -615,7 +615,7 @@ struct Scratch {
     mtp_cols: HipBuffer<f32>,
 
     /// With a drafter: a feature row a position, every pass of a group end
-    /// to end, summed over the tapped layers as they run (`dflash2.rs`).
+    /// to end, summed over the tapped layers as they run (`dflash2`).
     features: HipBuffer<f32>,
 }
 

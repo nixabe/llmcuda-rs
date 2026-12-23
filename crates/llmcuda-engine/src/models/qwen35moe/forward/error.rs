@@ -40,7 +40,7 @@ pub enum ForwardError {
     MissingWeight { role: Role, layer: Option<u32> },
     /// A Gated DeltaNet projection is resident only as its int8 repack, and
     /// the caller asked for a pass that reads the stored format instead
-    /// ([`Forward::disable_tensor_cores`]). `slot` indexes the GDN layers.
+    /// ([`Forward::disable_tensor_cores`](super::model::Forward::disable_tensor_cores)). `slot` indexes the GDN layers.
     ProjectionNotResident { role: Role, slot: usize },
     /// A resident tensor is stored in a format this pass does not unpack.
     WrongQuant {
@@ -68,7 +68,7 @@ pub enum ForwardError {
     /// Every block validates its buffer lengths exactly rather than accepting
     /// a prefix, so the token count is fixed at construction.
     WrongTokenCount { expected: usize, got: usize },
-    /// [`Forward::run_prefix`] on a pass it does not cover: one with image
+    /// [`Forward::run_prefix`](super::model::Forward::run_prefix) on a pass it does not cover: one with image
     /// rows staged or per-token rotary positions, a K2-Horizon pass, or a
     /// model whose feed-forward block is not dense.
     PrefixUnsupported(&'static str),
@@ -77,7 +77,7 @@ pub enum ForwardError {
     ImageInjectionNotEnabled,
     /// Sequence state could not be allocated or reset.
     State(StateError),
-    /// [`Forward::capture_step`] was called on a pass with stage profiling on.
+    /// [`Forward::capture_step`](super::model::Forward::capture_step) was called on a pass with stage profiling on.
     ///
     /// The profiler records CUDA events between stages, and an event recorded
     /// inside a capture belongs to the graph rather than to the wall clock —
@@ -104,7 +104,7 @@ pub enum ForwardError {
         got_gdn: usize,
         got_attention: usize,
     },
-    /// [`Forward::run_batch_decode`] was called before [`Forward::enable_batch_decode`].
+    /// [`Forward::run_batch_decode`](super::model::Forward::run_batch_decode) was called before [`Forward::enable_batch_decode`](super::model::Forward::enable_batch_decode).
     ///
     /// That method allocates the per-row LM head and argmax scratch batched
     /// decode needs, and `AGENTS.md` rule 6 makes allocating on this call a
@@ -112,7 +112,7 @@ pub enum ForwardError {
     /// states explicitly, once, rather than something this method does for
     /// them on its first call.
     BatchDecodeNotEnabled,
-    /// [`Forward::run_batch_prefill`] was called before its sequence-width
+    /// [`Forward::run_batch_prefill`](super::model::Forward::run_batch_prefill) was called before its sequence-width
     /// output and position scratch was allocated.
     BatchPrefillNotEnabled,
     /// A batched-decode pass or its per-sequence states disagree with the

@@ -208,7 +208,7 @@ pub(super) fn gelu_erf_all(x: &mut [f32]) {
 
 /// Patch embedding (spec §2): the still image through both temporal
 /// slices of the kt = 2 Conv3d, `conv(W0, img) + conv(W1, img)`, each a
-/// bias-free GEMM over [`patches`] and the two summed in fp32 — the
+/// bias-free GEMM over [`patches`](super::image::patches) and the two summed in fp32 — the
 /// `n_batch == 1` branch of `build_inp_temporal_merge`. Returns
 /// `[n][width]`, raster order.
 pub fn patch_embed(patches: &[f32], patch0: &[f32], patch1: &[f32], patch_len: usize) -> Vec<f32> {

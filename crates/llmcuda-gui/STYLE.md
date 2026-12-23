@@ -121,7 +121,7 @@ All in `widgets.rs` unless noted. Reach for these before writing a new
 
 - **`card`, `card_header`, `row`, `card_footer`.** The unit every page is
   built from. A footer is a sunken strip for notes about the whole card.
-- **Setting rows** (`form.rs`):
+- **Setting rows** (`form/`):
   - **`beside`:** the label block on the left and a compact control on the
     right. Use it for switches, short fields and segmented controls.
   - **`below`:** the control under the label. Use it for paths and long
@@ -129,7 +129,7 @@ All in `widgets.rs` unless noted. Reach for these before writing a new
   - **The label block:** the name in `ink`, then the `--flag` in mono
     `ink_muted`, the env variable in mono `ink_faint`, and the help under
     them.
-- **Collapsible card** (`form.rs`, `collapsible_header`): a title, a
+- **Collapsible card** (`form/`, `collapsible_header`): a title, a
   one-line summary and a chevron in a small square on the right. The whole
   header is the click target. Use it for things most people never open.
 - **`button`.** Primary, Secondary or Danger. The label is a short verb

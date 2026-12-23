@@ -12,18 +12,18 @@
 //!
 //! | Step | This module | Golden node |
 //! | --- | --- | --- |
-//! | RMSNorm over the residual stream | [`LayerOpsKernels::rms_norm`] | `attn_norm-N` |
-//! | packed query+gate projection | [`LmHeadKernels::forward`] | `Qcur_full-N` |
-//! | deinterleave query from gate | [`AttentionKernels::split_query_and_gate`] | `Qcur_reshaped-N` / `gate_reshaped-N` |
-//! | per-head RMSNorm on the query | [`LayerOpsKernels::rms_norm`] | `Qcur_normed-N` |
-//! | key and value projections | [`LmHeadKernels::forward`] | `Kcur-N` / `Vcur-N` (first) |
-//! | per-head RMSNorm on the key | [`LayerOpsKernels::rms_norm`] | `Kcur_normed-N` |
-//! | partial rotary on query and key | [`AttentionKernels::rope`] | `Qcur-N` / `Kcur-N` (second) |
+//! | RMSNorm over the residual stream | [`LayerOpsKernels::rms_norm`](llmcuda_cuda::kernels::layer_ops::LayerOpsKernels::rms_norm) | `attn_norm-N` |
+//! | packed query+gate projection | [`LmHeadKernels::forward`](llmcuda_cuda::kernels::lm_head::LmHeadKernels::forward) | `Qcur_full-N` |
+//! | deinterleave query from gate | [`AttentionKernels::split_query_and_gate`](llmcuda_cuda::kernels::attention::AttentionKernels::split_query_and_gate) | `Qcur_reshaped-N` / `gate_reshaped-N` |
+//! | per-head RMSNorm on the query | [`LayerOpsKernels::rms_norm`](llmcuda_cuda::kernels::layer_ops::LayerOpsKernels::rms_norm) | `Qcur_normed-N` |
+//! | key and value projections | [`LmHeadKernels::forward`](llmcuda_cuda::kernels::lm_head::LmHeadKernels::forward) | `Kcur-N` / `Vcur-N` (first) |
+//! | per-head RMSNorm on the key | [`LayerOpsKernels::rms_norm`](llmcuda_cuda::kernels::layer_ops::LayerOpsKernels::rms_norm) | `Kcur_normed-N` |
+//! | partial rotary on query and key | [`AttentionKernels::rope`](llmcuda_cuda::kernels::attention::AttentionKernels::rope) | `Qcur-N` / `Kcur-N` (second) |
 //! | append roped keys and raw values to the cache | [`KvCache`] | — |
-//! | causal GQA attention | [`AttentionKernels::forward`] | `attn_pregate-N` |
-//! | `sigmoid(gate)` and its product | [`LayerOpsKernels::sigmoid_gate`] | `gate_sigmoid-N` / `attn_gated-N` |
-//! | output projection | [`LmHeadKernels::forward`] | `attn_output-N` |
-//! | residual add | [`LayerOpsKernels::add`] | `attn_residual-N` |
+//! | causal GQA attention | [`AttentionKernels::forward`](llmcuda_cuda::kernels::attention::AttentionKernels::forward) | `attn_pregate-N` |
+//! | `sigmoid(gate)` and its product | [`LayerOpsKernels::sigmoid_gate`](llmcuda_cuda::kernels::layer_ops::LayerOpsKernels::sigmoid_gate) | `gate_sigmoid-N` / `attn_gated-N` |
+//! | output projection | [`LmHeadKernels::forward`](llmcuda_cuda::kernels::lm_head::LmHeadKernels::forward) | `attn_output-N` |
+//! | residual add | [`LayerOpsKernels::add`](llmcuda_cuda::kernels::layer_ops::LayerOpsKernels::add) | `attn_residual-N` |
 //!
 //! Every one of those tensors is exposed by an accessor on
 //! [`GatedAttentionBlock`] after [`GatedAttentionBlock::forward`], because
@@ -43,7 +43,7 @@
 //! valid, produces finite plausible activations, and is a **different model**:
 //! query heads 8..15 would be fed the gates of heads 0..7. The two readings
 //! agree exactly on head 0, so a spot check passes. This module never does
-//! the split itself — [`AttentionKernels::split_query_and_gate`] owns it, and
+//! the split itself — [`AttentionKernels::split_query_and_gate`](llmcuda_cuda::kernels::attention::AttentionKernels::split_query_and_gate) owns it, and
 //! `docs/ORACLE.md` §6.4 proves the layout from the capture (72,960 of 77,824
 //! elements disagree under the halves reading).
 //!
@@ -60,7 +60,7 @@
 //! unused fourth to 0, see `llm_graph_input_pos::set_input`). So every
 //! rotated dimension is rotated by the token's ordinary position, at
 //! `theta_base^(-2i/rope_dim)` — plain NEOX partial rotary, which is what
-//! [`AttentionKernels::rope`] implements.
+//! [`AttentionKernels::rope`](llmcuda_cuda::kernels::attention::AttentionKernels::rope) implements.
 //!
 //! That reduction is asserted from the model file's own metadata in
 //! `tests/attention_block.rs`, so a model whose sections do not collapse this
@@ -69,7 +69,7 @@
 //! # Fixed token count, and the KV cache that works with it
 //!
 //! A block is constructed for exactly `tokens` positions per call.
-//! [`LmHeadKernels::forward`] and [`AttentionKernels::forward`] both validate
+//! [`LmHeadKernels::forward`](llmcuda_cuda::kernels::lm_head::LmHeadKernels::forward) and [`AttentionKernels::forward`](llmcuda_cuda::kernels::attention::AttentionKernels::forward) both validate
 //! buffer lengths against the declared geometry *exactly* rather than
 //! accepting a prefix, and the two disagree about what that geometry is
 //! (`max_tokens` versus `n_query`), so one buffer cannot serve both at two
@@ -90,7 +90,7 @@
 //! same cache — which is what makes the second of those a continuation of the
 //! first rather than a separate sequence. The weights are not duplicated
 //! either: [`GatedAttentionBlock::new`] uploads a layer's four projections
-//! from the file and its norms out of [`DeviceWeights`] into a shared `Arc`,
+//! from the file and its norms out of [`DeviceWeights`](super::super::weights::DeviceWeights) into a shared `Arc`,
 //! and [`crate::models::qwen35moe::forward::Forward`] hands that same `Arc` — with its lazy
 //! split-layout repack — to every shape it builds, so a second full-model
 //! shape adds only shape-local kernels and scratch. The projections come

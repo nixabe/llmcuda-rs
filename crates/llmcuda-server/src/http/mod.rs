@@ -319,7 +319,7 @@ fn worker_loop(state: AppState, worker: WorkerId) {
             Ok(None) => std::thread::sleep(Duration::from_millis(1)),
             Ok(Some(step)) => {
                 // A client is registered *before* its request reaches the
-                // engine (see `generate.rs`), so a non-empty client map does
+                // engine (see `generate`), so a non-empty client map does
                 // not mean there is work to do. Between those two moments
                 // this loop would otherwise spin on the worker lock — and
                 // `parking_lot::Mutex` hands off eagerly, but a loop that

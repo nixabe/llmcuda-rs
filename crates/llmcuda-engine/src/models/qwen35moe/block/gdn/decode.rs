@@ -45,7 +45,7 @@ impl GdnBlock {
     /// batched into one kernel call without a device-side index into
     /// `states` that no kernel in this workspace has (see
     /// `crate::device::cuda::viewslice`). They loop instead, one call per sequence, each
-    /// over a **one-token** slice of the batch buffer — [`GdnKernels::step`]
+    /// over a **one-token** slice of the batch buffer — [`GdnKernels::step`](llmcuda_cuda::kernels::gdn::GdnKernels::step)
     /// is a fixed-size `O(value_heads * head_dim^2)` update with no weight
     /// traffic at all, so the loop costs `states.len()` small launches, not
     /// `states.len()` weight re-reads. Every call in the loop is captured

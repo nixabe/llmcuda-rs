@@ -1,4 +1,4 @@
-//! The DFlash2 drafter is the HIP forward's (`qwen4exp/hip/dflash2.rs`): this
+//! The DFlash2 drafter is the HIP forward's (`qwen4exp/hip/dflash2`): this
 //! forward has no taps for it, and refuses one at load. The types are here
 //! so that the serving runtime, which is both forwards', names one thing.
 

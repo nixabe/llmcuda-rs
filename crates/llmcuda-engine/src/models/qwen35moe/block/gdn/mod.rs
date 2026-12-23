@@ -76,7 +76,7 @@
 //!
 //! # Allocation
 //!
-//! [`LayerOpsKernels`] validates `rows * width == buffer.len()` exactly, so the
+//! [`LayerOpsKernels`](llmcuda_cuda::kernels::layer_ops::LayerOpsKernels) validates `rows * width == buffer.len()` exactly, so the
 //! scratch cannot be sized once for a maximum and reused at a shorter length.
 //! It is therefore sized to the live token count and cached: a decode loop at a
 //! constant batch size allocates on its first call and never again. The

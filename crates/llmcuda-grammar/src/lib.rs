@@ -14,7 +14,7 @@
 //! XML-parameter path, and Qwen3.6-35B-A3B's template holds all three. Its
 //! `<think>` block is handled on the same path — llama.cpp reads reasoning
 //! support off the template too, and ends the reasoning span at `</think>`
-//! or `<tool_call>`, which is what `generate.rs` does here.
+//! or `<tool_call>`, which is what the server's `generate` does here.
 //!
 //! Without it the model is free to invent, and does: a parameter named
 //! `file_path` where the schema says `filePath`, a tool that was never

@@ -9,7 +9,7 @@
 //! and the prompt — speculation changes how many weight reads it costs to
 //! produce it, never what it is. If this file ever fails, that is a bug in
 //! acceptance or in the Gated DeltaNet rollback
-//! (`crates/llmcuda-engine/src/block/gdn_verify.rs`), not a numerics question.
+//! (`crates/llmcuda-engine/src/models/qwen35moe/block/gdn_verify.rs`), not a numerics question.
 //!
 //! Two regimes:
 //!

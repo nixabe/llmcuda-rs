@@ -45,7 +45,7 @@ impl MtpBlock {
     /// The weight-bound projections (`eh_proj`, the attention projections,
     /// the MoE, the LM head) batch across sequences; only rope, the cache
     /// append and the attention mix loop per sequence — the same split
-    /// [`GatedAttentionBlock::forward_batch_decode`] makes for the target.
+    /// [`GatedAttentionBlock::forward_batch_decode`](super::super::attention::GatedAttentionBlock::forward_batch_decode) makes for the target.
     /// `positions` serves as both the cache-slot scalar and the rope
     /// position, matching the single-sequence path's `RopeSource::Scalar`
     /// (the draft head never applies an M-RoPE delta; see

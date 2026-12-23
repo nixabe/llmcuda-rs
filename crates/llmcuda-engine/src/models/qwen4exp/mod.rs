@@ -14,7 +14,7 @@
 //! sets, and the two serve different quants.
 //!
 //! What does not depend on the forward is written against that API and
-//! built as a child of each: the serving runtime (`serve.rs`), a sequence's
+//! built as a child of each: the serving runtime (`serve`), a sequence's
 //! host checkpoint (`checkpoint.rs`), its MTP state and the draft window's
 //! copy of it (`mtp_state.rs`), the checks its images pass
 //! (`placements.rs`), and the vision tower (`tower.rs`). The forwards give these

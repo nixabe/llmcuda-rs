@@ -11,7 +11,7 @@ use llmcuda_model::weights::{Directory, Role};
 use super::error::GdnBlockError;
 use super::tiles::{ProjQuant, Projection};
 
-/// One projection of [`GdnBlock::project_repacked`]: a repacked matrix's
+/// One projection of [`GdnBlock::project_repacked`](super::block::GdnBlock::project_repacked): a repacked matrix's
 /// quants and scales, where its output goes, and how many rows it has.
 pub type RepackedProjection<'a> = (
     &'a CudaSlice<i8>,
@@ -47,7 +47,7 @@ pub(super) fn gdn_half_weight<'a>(
 /// One Gated DeltaNet layer's weights, resident on the device.
 ///
 /// Held as owned allocations rather than as views into a
-/// [`crate::DeviceWeights`] arena because [`LayerOpsKernels`] takes
+/// [`crate::DeviceWeights`] arena because [`LayerOpsKernels`](llmcuda_cuda::kernels::layer_ops::LayerOpsKernels) takes
 /// `&CudaSlice<f32>` for its norm and convolution weights, which a byte-arena
 /// view cannot satisfy. The three large matrices stay quantized exactly as the
 /// file stores them; only the norm vectors, the convolution filters and the two
@@ -71,7 +71,7 @@ pub struct GdnLayerWeights {
     /// `attn_gate.weight`, `[hidden, value_dim]` — the output gate `z`.
     pub gate: Option<CudaSlice<u8>>,
     /// `ssm_conv1d.weight`, `[conv_kernel, conv_dim]`, i.e. `conv_dim` rows of
-    /// `conv_kernel` taps, which is what [`LayerOpsKernels::conv1d`] wants.
+    /// `conv_kernel` taps, which is what [`LayerOpsKernels::conv1d`](llmcuda_cuda::kernels::layer_ops::LayerOpsKernels::conv1d) wants.
     pub conv1d: CudaSlice<f32>,
     /// `ssm_alpha.weight`, `[hidden, value_heads]`.
     pub alpha: GateProjection,
@@ -230,7 +230,7 @@ pub struct GdnLayerInt8 {
 
 impl GdnLayerInt8 {
     /// Assemble a layer from three repacked projections, each a
-    /// [`GdnBlock::repack_projection`] result for the role named.
+    /// [`GdnBlock::repack_projection`](super::block::GdnBlock::repack_projection) result for the role named.
     pub fn from_parts(
         qkv: (CudaSlice<i8>, CudaSlice<u16>),
         gate: (CudaSlice<i8>, CudaSlice<u16>),
@@ -284,7 +284,7 @@ impl GdnLayerInt8 {
     /// per 32-element block — the file's own scale bits, moved rather than
     /// widened, so the layout costs Q8_0's 1.0625 bytes an element and not
     /// 1.125. Exposed for differential tests that need to drive
-    /// [`GdnBlock::project_split_gemv`] directly, outside the
+    /// [`GdnBlock::project_split_gemv`](super::block::GdnBlock::project_split_gemv) directly, outside the
     /// `run`/`run_batch_decode` dispatch that otherwise owns these buffers.
     pub fn qkv(&self) -> (&CudaSlice<i8>, &CudaSlice<u16>) {
         self.qkv_opt().expect("qkv projection is repacked as Q8_0")

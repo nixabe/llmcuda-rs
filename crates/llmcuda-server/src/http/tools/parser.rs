@@ -215,7 +215,7 @@ impl ToolCallParser {
 
 /// The longest suffix of `text` that is a proper prefix of some needle.
 ///
-/// The same scheme `generate.rs` uses for stop sequences, over byte-safe char
+/// The same scheme `generate` uses for stop sequences, over byte-safe char
 /// boundaries.
 fn held_back_len(text: &str, needles: &[String]) -> usize {
     let mut held = 0;

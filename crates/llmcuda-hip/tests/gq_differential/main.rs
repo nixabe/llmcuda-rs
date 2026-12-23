@@ -1,4 +1,4 @@
-//! The ggml-format products (`src/kernels/gq.rs`) against the CPU
+//! The ggml-format products (`src/kernels/gq`) against the CPU
 //! reference: every format they read, through the dense product at one and
 //! at several columns and through the routed-expert product, against
 //! `llmcuda_kernels::quant::dequantize_tensor` and an fp32 contraction.

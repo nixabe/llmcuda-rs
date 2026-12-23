@@ -13,7 +13,7 @@ use super::launch::CudaLaunch;
 use crate::device::DeviceInfo;
 
 /// The CUDA backend. A marker: every operation is an associated function of
-/// [`Backend`], [`GraphCapture`] or [`Gemm`].
+/// [`Backend`], [`GraphCapture`](llmcuda_backend::GraphCapture) or [`Gemm`](super::super::kernels::decision::Gemm).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cuda;
 

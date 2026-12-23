@@ -43,7 +43,7 @@
 //! already gates those kernels against the CPU reference.
 //!
 //! What it must *not* inherit is the routing half. A dense block allocated
-//! with [`MoeKernels::buffers`] would carry dispatch tables, a routed
+//! with [`MoeKernels::buffers`](llmcuda_cuda::kernels::moe::MoeKernels::buffers) would carry dispatch tables, a routed
 //! `partial`, and an `inter` sized by the dispatch-slot count — about 445 MiB
 //! per worker at a 4,096-token prefill and this model's FFN width, for tables
 //! no launch reads. It takes

@@ -20,15 +20,15 @@
 //! (`cache::residents`).
 //!
 //! **Decode.** A step advances its sequences together, one row each of one
-//! pass ([`MusePass::decode`]), so the weights are read once a step; past
-//! [`MAX_BATCHED_DECODES`] a step runs in groups of that many. A row's
+//! pass ([`MusePass::decode`](super::MusePass::decode)), so the weights are read once a step; past
+//! [`MAX_BATCHED_DECODES`](super::MAX_BATCHED_DECODES) a step runs in groups of that many. A row's
 //! arithmetic does not depend on the rows beside it, so a request generates
 //! the tokens it generates alone.
 //!
 //! **Drafting**, with a DFlash2 drafter (`--spec-type spec-dflash`,
-//! [`MuseDflash2`]): a sequence that decodes alone drafts. The drafter
+//! [`MuseDflash2`](super::dflash2::MuseDflash2)): a sequence that decodes alone drafts. The drafter
 //! proposes a block after the sequence's token, and the token and the
-//! block are one verify pass ([`MusePass::verify`]) — the decode step's
+//! block are one verify pass ([`MusePass::verify`](super::MusePass::verify)) — the decode step's
 //! arithmetic, a row a position — whose rows are kept for as long as each
 //! row's choice is the draft the next was fed; the rows past those are
 //! taken back. Every kept row is the row a decode step would have made, so
@@ -41,17 +41,17 @@
 //! as it is prefilled.
 //!
 //! **Batched drafting** (`--spec-dflash-batched`): every decoding sequence
-//! drafts, the blocks in one drafter pass ([`MuseDflash2::draft_many`]),
+//! drafts, the blocks in one drafter pass ([`MuseDflash2::draft_many`](super::dflash2::MuseDflash2::draft_many)),
 //! and the trunk checks every sequence's token and drafts in one pass on
-//! the integer tensor cores ([`MusePass::verify_many`]), up to
-//! [`MAX_VERIFY_ROWS`] rows. That product gives a row the same bits
+//! the integer tensor cores ([`MusePass::verify_many`](super::MusePass::verify_many)), up to
+//! [`MAX_VERIFY_ROWS`](super::MAX_VERIFY_ROWS) rows. That product gives a row the same bits
 //! whatever rows are beside it, so a request generates the same tokens at
 //! any concurrency; but it sums in another order than the GEMV, so they
 //! are not plain decoding's where two tokens nearly tie.
 //!
 //! **Prefix reuse**, by `qwen4exp`'s route (`qwen4::serve`). A sequence that
 //! ends stays on the device, a resident, with host copies of its rings'
-//! window at the retention boundaries it passed ([`MuseCheckpoint`]); a
+//! window at the retention boundaries it passed ([`MuseCheckpoint`](super::MuseCheckpoint)); a
 //! request whose prompt begins as that sequence did takes the caches over
 //! and starts at the furthest point the two share that the runtime can
 //! restore: a checkpoint, or — within the rings' slack past the shared

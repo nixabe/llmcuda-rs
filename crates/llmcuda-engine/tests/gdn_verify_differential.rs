@@ -5,7 +5,7 @@
 //! Gated DeltaNet recurrent state snapshotted at every position boundary
 //! inside the window, not just at the end, so a partially-accepted draft can
 //! roll back to exactly the right point without a second weight-read pass.
-//! `crates/llmcuda-engine/src/block/gdn_verify.rs` gets there by replicating
+//! `crates/llmcuda-engine/src/models/qwen35moe/block/gdn_verify.rs` gets there by replicating
 //! `GdnBlock::run`'s ten steps with the two state-touching ones (the
 //! convolution and the delta rule) unrolled to one token at a time — see
 //! that file's module docs for why that stays correct without changing

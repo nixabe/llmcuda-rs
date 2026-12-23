@@ -21,7 +21,7 @@ pub enum HgemmError {
     },
     /// `ldo` is narrower than the output rows it must hold, or misaligned.
     Stride { ldo: usize, n: usize },
-    /// cuBLASLt refused a call of the library path ([`HgemmKernels::enable_library`]).
+    /// cuBLASLt refused a call of the library path ([`HgemmKernels::enable_library`](super::kernels::HgemmKernels::enable_library)).
     Library(LibraryError),
     /// A weight format this launch has no kernel for.
     Unsupported(&'static str),

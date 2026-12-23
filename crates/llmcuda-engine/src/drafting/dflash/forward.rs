@@ -163,7 +163,7 @@ impl DFlashForward {
                 .ok_or_else(|| DFlashError::TargetWeight(format!("{role} not resident")))?;
             // SAFETY: sealed in a ManuallyDrop stored in Self and never taken
             // out; Self is used only while the target DeviceWeights lives —
-            // the same contract block/mtp.rs's aliases rely on.
+            // the same contract block/mtp's aliases rely on.
             Ok(ManuallyDrop::new(unsafe { alias.into_aliasing_slice() }))
         };
         let w_token_embd = alias(Role::TokenEmbedding)?;

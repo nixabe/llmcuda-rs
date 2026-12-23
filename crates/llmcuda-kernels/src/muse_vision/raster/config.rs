@@ -5,7 +5,7 @@ use llmcuda_gguf::{GgufArray, GgufFile, GgufValue};
 /// The `clip.vision.projector_type` this module implements.
 pub const PROJECTOR_TYPE: &str = "muse-glimmer-1.5";
 
-/// Pixel edge of one patch. [`grid_size`] and [`preprocess`] assume it;
+/// Pixel edge of one patch. [`grid_size`](super::image::grid_size) and [`preprocess`](super::image::preprocess) assume it;
 /// [`MuseVisionConfig::from_gguf`] rejects a file with another.
 pub const PATCH: usize = 14;
 
@@ -65,9 +65,9 @@ impl MuseVisionConfig {
     /// Read the configuration of a `muse-glimmer-1.5` mmproj.
     ///
     /// Fails on another projector type, on missing keys, on an image
-    /// normalization other than mean 0.5 / std 0.5 (which [`preprocess`]
+    /// normalization other than mean 0.5 / std 0.5 (which [`preprocess`](super::image::preprocess)
     /// hardcodes), and on a patch or merge size other than [`PATCH`] and
-    /// [`MERGE`] (which [`grid_size`] hardcodes).
+    /// [`MERGE`] (which [`grid_size`](super::image::grid_size) hardcodes).
     pub fn from_gguf(file: &GgufFile) -> Result<Self, String> {
         match file.get_str("clip.vision.projector_type") {
             Some(PROJECTOR_TYPE) => {}

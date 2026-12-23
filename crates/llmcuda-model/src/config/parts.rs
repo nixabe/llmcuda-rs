@@ -116,7 +116,7 @@ impl AttentionConfig {
 /// DeltaNet layers. There is no dense-layer shortcut *within* such a model —
 /// but the sibling `qwen35` architecture replaces the whole block with a
 /// single [`DenseFfnConfig`] MLP, which is why this hangs off [`FfnConfig`]
-/// rather than off [`ModelConfig`] directly.
+/// rather than off [`ModelConfig`](super::model::ModelConfig) directly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MoeConfig {
     /// Total number of routed experts to choose from.
@@ -293,7 +293,7 @@ impl core::str::FromStr for KvCacheType {
 ///
 /// A serving choice rather than a property of the file: `from_gguf` and every
 /// preset leave both halves at `F16`, and the server sets this from
-/// `--cache-type-k`/`--cache-type-v`. It lives on [`ModelConfig`] because that
+/// `--cache-type-k`/`--cache-type-v`. It lives on [`ModelConfig`](super::model::ModelConfig) because that
 /// is the one value already carried to every site that allocates, copies or
 /// reads the cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -311,7 +311,7 @@ impl KvCacheTypes {
 
     /// `LLMCUDA_CACHE_TYPE_K` / `LLMCUDA_CACHE_TYPE_V`, the server's own
     /// variables, each binary16 when unset: for the benches and tests that
-    /// build a [`ModelConfig`] without the server.
+    /// build a [`ModelConfig`](super::model::ModelConfig) without the server.
     pub fn from_env() -> Result<Self, String> {
         let half = |name: &str| match std::env::var(name) {
             Ok(value) => value

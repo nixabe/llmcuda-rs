@@ -12,7 +12,7 @@ use crate::dev::{Cuda, CudaSlice, CudaStream};
 /// Mirrors `muse_mma_stage_bytes`.
 pub(super) const MMA_STAGE_ROW: usize = 3 * 288 + 64;
 
-/// Activations as [`MuseKernels::gemv`] reads them: 22-bit integers in
+/// Activations as [`MuseKernels::gemv`](super::kernels::MuseKernels::gemv) reads them: 22-bit integers in
 /// three byte planes, and each block of 32's scale and scaled sum.
 pub struct Act22 {
     pub(super) hi: CudaSlice<u8>,
@@ -149,7 +149,7 @@ pub struct Gate<'a> {
     pub offset: usize,
 }
 
-/// A matrix the decode and verify products and [`MuseKernels::half`] take,
+/// A matrix the decode and verify products and [`MuseKernels::half`](super::kernels::MuseKernels::half) take,
 /// by format. A bare byte slice is a Q4_K matrix.
 #[derive(Debug, Clone, Copy)]
 pub enum MuseWeight<'a> {

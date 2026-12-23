@@ -74,7 +74,7 @@ impl GdnGeometry {
     /// Width of one token's query or key stream (2048).
     ///
     /// Half `value_dim`, because there are half as many query/key heads. This
-    /// is the width [`GdnBlock::split_qkv`] emits and both mixer kernels
+    /// is the width [`GdnBlock::split_qkv`](super::block::GdnBlock::split_qkv) emits and both mixer kernels
     /// expect.
     pub const fn key_dim(&self) -> usize {
         self.qk_heads * self.head_dim
@@ -104,7 +104,7 @@ pub struct GdnState {
     pub recurrent: CudaSlice<f32>,
 }
 
-/// Borrowed views of everything the last [`GdnBlock::forward`] computed.
+/// Borrowed views of everything the last [`GdnBlock::forward`](super::block::GdnBlock::forward) computed.
 ///
 /// This is what makes a wrong block bisectable rather than merely wrong: each
 /// field is one of the tensors `docs/ORACLE.md` captured, so a test can say

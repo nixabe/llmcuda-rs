@@ -76,8 +76,8 @@ pub const DENSE_FFN_OWNED_ROLES: [Role; 4] = [
 
 /// Whether the weight arena should hold `role`, for a model with `ffn`.
 ///
-/// Pass this to [`DeviceWeights::load_where`] before constructing a
-/// [`Forward`]: it is the other half of the arrangement the module docs
+/// Pass this to [`DeviceWeights::load_where`](super::super::weights::DeviceWeights::load_where) before constructing a
+/// [`Forward`](super::model::Forward): it is the other half of the arrangement the module docs
 /// describe, and loading the full model instead would put 28.3 GiB of expert
 /// weights (or 17.1B parameters of dense FFN) on the card that nothing ever
 /// reads.
@@ -103,7 +103,7 @@ pub fn arena_holds_model_entry(config: &ModelConfig, role: Role, ty: GgmlType) -
 }
 
 /// Whether the engine holds `role` in pinned host memory the device reads over
-/// PCIe ([`DeviceWeights::load_placed`]) instead of in VRAM.
+/// PCIe ([`DeviceWeights::load_placed`](super::super::weights::DeviceWeights::load_placed)) instead of in VRAM.
 ///
 /// Only K2-Horizon's input embedding. A pass gathers one row of it per token,
 /// so a decode step pays one PCIe round trip, about 20 us: inside K2's
@@ -128,7 +128,7 @@ pub fn arena_holds(role: Role) -> bool {
 }
 
 /// Whether the weight arena should hold `role` stored as `ty`: the filter
-/// the engine loads with, for [`DeviceWeights::load_where_entry`].
+/// the engine loads with, for [`DeviceWeights::load_where_entry`](super::super::weights::DeviceWeights::load_where_entry).
 ///
 /// [`arena_holds_for`], less the tensors a block holds in a form of its own
 /// and would otherwise hold twice:
@@ -138,7 +138,7 @@ pub fn arena_holds(role: Role) -> bool {
 ///   decode GEMV reads the stored layout, the tensor-core path a repack of
 ///   it), so the arena's copy was never read.
 /// - The three Gated DeltaNet projections **when stored Q8_0.** Every width
-///   reads the split int8 repack ([`GdnLayerInt8`]), which `Forward::new`
+///   reads the split int8 repack ([`GdnLayerInt8`](super::super::block::gdn::GdnLayerInt8)), which `Forward::new`
 ///   builds from a transient upload. Any other format has no repack: its
 ///   stored bytes are read in place by the generic kernels, so it stays.
 ///

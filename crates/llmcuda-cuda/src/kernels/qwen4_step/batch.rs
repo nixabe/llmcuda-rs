@@ -38,7 +38,7 @@ pub struct ReadGeometry {
 }
 
 impl Qwen4SelectKernels {
-    /// [`Qwen4StepKernels::index_pool`] for one position of each of
+    /// [`Qwen4StepKernels::index_pool`](super::step::Qwen4StepKernels::index_pool) for one position of each of
     /// several sequences in one launch: row `s` of `raw` (`[sequences][dim]`)
     /// into sequence `s`'s carry and block keys, at its position.
     ///

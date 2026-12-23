@@ -42,7 +42,7 @@ pub enum GdnBlockError {
     /// A projection has no resident copy in its stored format.
     ///
     /// A Q8_0 `attn_qkv`, `attn_gate` or `ssm_out` is held only as its split
-    /// int8 repack ([`GdnLayerInt8`]) once the arena stops carrying it; the
+    /// int8 repack ([`GdnLayerInt8`](super::weights::GdnLayerInt8)) once the arena stops carrying it; the
     /// path that asked for the file's own layout has nothing to read. Every
     /// shipped width reads the repack, so this names a construction with the
     /// int8 handles missing — the fp32 twin `Forward::disable_tensor_cores`

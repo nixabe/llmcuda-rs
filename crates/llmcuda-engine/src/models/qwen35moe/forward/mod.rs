@@ -55,7 +55,7 @@
 //!
 //! A pass is built for a fixed token count, so a 19-token prefill and a
 //! one-token decode step are two `Forward` objects — but they run the same
-//! forty blocks over one [`SequenceState`], which owns the KV caches and the
+//! forty blocks over one [`SequenceState`](super::state::SequenceState), which owns the KV caches and the
 //! recurrent states. Everything that makes a step a *continuation* lives in
 //! that state and nothing lives here.
 //!
@@ -67,7 +67,7 @@
 //! prefilling 18 and decoding 1, and prefilling 12 and decoding 7 all select
 //! the same token with cosine 1.000000000 between their logits.
 //!
-//! A pass over a fresh or [`SequenceState::reset`] state is a cold prefill:
+//! A pass over a fresh or [`SequenceState::reset`](super::state::SequenceState::reset) state is a cold prefill:
 //! position 0, zeroed recurrent state, which is exactly what the oracle
 //! captured (`state_predelta-N` is all zeros). That is what
 //! `tests/forward_pass.rs` requires, and it is why the reset is the caller's

@@ -10,7 +10,7 @@
 // launches: a block owns `RPB` weight rows for `NC` activation columns, its
 // `NW` waves split the row's blocks, and the partial sums are added in wave
 // order. Each entry point is one (format, columns) instance; the launcher
-// asks for the instances a model's formats need (`gq.rs`).
+// asks for the instances a model's formats need (`gq/mod.rs`).
 //
 // Products are those of quantized activations, as llama.cpp's are, so a
 // projection agrees with an fp32 one to the activations' quantization —

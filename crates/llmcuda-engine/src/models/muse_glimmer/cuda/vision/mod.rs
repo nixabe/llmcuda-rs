@@ -4,7 +4,7 @@
 //!
 //! The reference, and the encoder's provenance in llama.cpp, is
 //! [`llmcuda_kernels::muse_vision`]. This is that pipeline over
-//! [`VisionKernels`], with binary16 weights and activations. What the
+//! [`VisionKernels`](llmcuda_cuda::kernels::vision::VisionKernels), with binary16 weights and activations. What the
 //! reference does by moving rows, this does by choosing where rows sit, at
 //! load and per image:
 //!

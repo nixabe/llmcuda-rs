@@ -60,8 +60,8 @@ pub(crate) const ROPE_FREQ_BASE_SUFFIX: &str = "rope.freq_base";
 impl Forward {
     /// Build the whole stack for exactly `tokens` positions.
     ///
-    /// `weights` must have been loaded with [`arena_holds_model_entry`] (or
-    /// the role-only [`arena_holds`]) as the filter, and `directory` must be
+    /// `weights` must have been loaded with [`arena_holds_model_entry`](super::placement::arena_holds_model_entry) (or
+    /// the role-only [`arena_holds`](super::placement::arena_holds)) as the filter, and `directory` must be
     /// the one it was loaded from, resolved against `file`. The token count
     /// is fixed here rather than per call because every kernel in the chain
     /// validates its buffer lengths against the declared geometry exactly.
@@ -95,7 +95,7 @@ impl Forward {
     /// 1` is a few hundred MiB rather than thirty gigabytes.
     ///
     /// The two passes are still separate objects with separate buffers, so
-    /// they must be driven over one [`SequenceState`] to be one sequence.
+    /// they must be driven over one [`SequenceState`](super::super::state::SequenceState) to be one sequence.
     ///
     /// [`ForwardReport::moe_bytes`] on the result is zero: the weights are
     /// real but they are not this pass's, and counting them twice would make

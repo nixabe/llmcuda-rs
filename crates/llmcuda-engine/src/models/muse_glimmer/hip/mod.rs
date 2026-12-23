@@ -3,7 +3,7 @@
 //!
 //! The same model, state and pass as the CUDA forward beside it
 //! (`muse_glimmer/cuda`), with the same API, so that the serving runtime above both
-//! (`muse/serve.rs`) runs unchanged on either. The arithmetic is the same
+//! (`muse_glimmer/serve`) runs unchanged on either. The arithmetic is the same
 //! model's — `llmcuda_kernels::muse` is the reference both are held to —
 //! but not the same bits: what differs is what the layers launch.
 //!
@@ -43,7 +43,7 @@
 //! formats the wide vector-dot product reads (`gq_wide.h`: Q4_K, Q5_K,
 //! IQ3_XXS and IQ3_S, all of UD-IQ3_M). So a sequence decoded beside others
 //! is the sequence decoded alone, and one drafted by DFlash2 ([`dflash2`])
-//! the plain one (`tests/muse_steps.rs`). A file with matrices in other
+//! the plain one (`tests/hip_muse_steps.rs`). A file with matrices in other
 //! formats keeps neither: their dots contract one column with more waves
 //! than several, and drafted and plain may part at a near-tie. A prefill
 //! piece of `MMA_MIN_COLUMNS` rows is another arithmetic in any file.

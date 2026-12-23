@@ -8,7 +8,7 @@
 //! [`llmcuda_model::weights::WeightSchema::with_mtp`]) — then
 //! `shared_head_norm` and the same LM head the main trunk uses. This file's
 //! GGUF ships no `nextn.embed_tokens` / `nextn.shared_head_head`, so both are
-//! shared with the main trunk; `crates/llmcuda-model/src/weights.rs` only
+//! shared with the main trunk; `crates/llmcuda-model/src/weights` only
 //! defines the four `Mtp*` roles that are actually present
 //! (`gguf-dump`-confirmed against
 //! `Qwen3.6-35B-A3B-GGUF/Qwen3.6-35B-A3B-UD-Q6_K_XL.gguf`).

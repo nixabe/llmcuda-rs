@@ -1,6 +1,6 @@
 //! The MoE feed-forward block against llama.cpp's own intermediates.
 //!
-//! `crates/llmcuda-engine/src/block/moe.rs` assembles the 256-expert mixture that
+//! `crates/llmcuda-engine/src/models/qwen35moe/block/moe` assembles the 256-expert mixture that
 //! sits on **every one of the 40 transformer layers**. This is what says
 //! whether it is right, and it does not compare against a hand-derived
 //! expectation: it runs the real block on the real quantized weights for the

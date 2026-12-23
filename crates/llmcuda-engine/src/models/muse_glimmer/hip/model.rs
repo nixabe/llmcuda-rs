@@ -252,7 +252,7 @@ impl MuseModel {
         (self.muse.ring_rows() - self.muse.sliding_window) as usize
     }
 
-    /// binary16 values a [`MuseCheckpoint`] holds: each sliding layer's
+    /// binary16 values a [`MuseCheckpoint`](super::state::MuseCheckpoint) holds: each sliding layer's
     /// window of keys and values.
     pub fn checkpoint_halves(&self) -> usize {
         let sliding = self.muse.sliding_count(self.layer_count() as u32) as usize;

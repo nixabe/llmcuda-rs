@@ -99,7 +99,7 @@ pub(super) fn shape(msg: String) -> DecisionKernelError {
 pub type DevicePtr = u64;
 
 /// Per-row LayerNorm folded into a GEMM's X load: `stats` is `[M]` `(mean,
-/// rstd)` pairs from [`DecisionKernels::layer_norm`], `weight` and `bias` are
+/// rstd)` pairs from [`DecisionKernels::layer_norm`](super::kernels::DecisionKernels::layer_norm), `weight` and `bias` are
 /// `[K]`.
 #[derive(Debug, Clone, Copy)]
 pub struct RowNorm {

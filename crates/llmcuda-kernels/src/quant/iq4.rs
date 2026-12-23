@@ -128,7 +128,7 @@ pub fn dequantize_row_iq4_xs(bytes: &[u8]) -> Result<Vec<f32>, BlockSizeError> {
 /// A whole IQ4_XS row as the binary16 values the tensor-core GEMMs stage:
 /// each sub-block's `d * (ls - 32)`, exact in fp32, rounded to binary16,
 /// and its product with the table value rounded again — the two roundings
-/// the kernels perform, as for IQ2_S ([`half_row_iq2_s`]).
+/// the kernels perform, as for IQ2_S ([`half_row_iq2_s`](super::low_bit::half_row_iq2_s)).
 pub fn half_row_iq4_xs(bytes: &[u8]) -> Result<Vec<f32>, BlockSizeError> {
     whole_blocks(bytes, BLOCK_IQ4_XS_BYTES, "iq4_xs row")?;
     let mut out = Vec::with_capacity(bytes.len() / BLOCK_IQ4_XS_BYTES * QK_K);

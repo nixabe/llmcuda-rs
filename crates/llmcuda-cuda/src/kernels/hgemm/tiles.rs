@@ -6,15 +6,15 @@ pub const HGEMM_BM: usize = 128;
 /// Contraction elements per stage; also the Q8_0 block, so one scale a row.
 pub const HGEMM_BK: usize = 32;
 
-/// Whether this backend contracts [`HalfWeight::Q8Records`]. Where it does,
+/// Whether this backend contracts [`HalfWeight::Q8Records`](super::weight::HalfWeight::Q8Records). Where it does,
 /// a dense Q8_0 matrix is better held that way ([`q8_records`]).
 pub const Q8_RECORDS: bool = crate::dev::Q8_RECORDS;
 
-/// Rows of a tile of [`HalfWeight::Q8Records`].
+/// Rows of a tile of [`HalfWeight::Q8Records`](super::weight::HalfWeight::Q8Records).
 pub const Q8_RECORD_ROWS: usize = 16;
 
 /// Split Q8_0 (`q` int8 `[rows][k]`, `scales` `[rows][k / 32]`) as
-/// records, for [`HalfWeight::Q8Records`]: `[tiles][k / 32][16][32]` codes
+/// records, for [`HalfWeight::Q8Records`](super::weight::HalfWeight::Q8Records): `[tiles][k / 32][16][32]` codes
 /// and `[tiles][k / 32][16]` scales, `tiles` being `rows` over
 /// [`Q8_RECORD_ROWS`] rounded up, the rows past the last zero. Within a
 /// row's 32 codes the two middle groups of eight change places.

@@ -14,7 +14,7 @@
 // body `GdnBlock` runs for its own split projections — the one this project
 // already measured as the fastest form at these widths.
 //
-// **Copied rather than shared.** `block/gdn.rs` owns the original, it is on
+// **Copied rather than shared.** `block/gdn` owns the original, it is on
 // the measured path for the model this project's whole benchmark record is
 // about, and moving its source into a shared translation unit would move its
 // codegen for no reason. The same argument as `GDN_GATES_Q8`. The two copies'
@@ -78,7 +78,7 @@ __device__ __forceinline__ void dense_half2(unsigned int packed, float& a, float
 // Low byte first: the split repack keeps quants in element order, and
 // narrowing through `unsigned char` first makes the int8 sign-extend rather
 // than taking an implementation-defined conversion from a value above 127 —
-// the same idiom as `lm_head.rs`. `GdnBlock`'s copy of this GEMV writes the
+// the same idiom as `lm_head`. `GdnBlock`'s copy of this GEMV writes the
 // same eight lines out longhand.
 #define DENSE_UNPACK_EIGHT(W, CUR, D, U)                                     \
     do {                                                                     \

@@ -210,7 +210,7 @@ fn refuse_hip_only(
 
 impl Qwen4Model {
     /// [`Self::load_with_table`] for a server: with `mtp`, the MTP block is
-    /// loaded too, to draft with ([`Qwen4Pass::draft`]).
+    /// loaded too, to draft with ([`Qwen4Pass::draft`](super::pass::Qwen4Pass::draft)).
     pub fn load_serving(
         ctx: &Arc<CudaContext>,
         stream: &Arc<CudaStream>,

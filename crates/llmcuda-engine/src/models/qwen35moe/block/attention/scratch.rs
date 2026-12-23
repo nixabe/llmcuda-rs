@@ -25,7 +25,7 @@ pub(super) const ROW_DECODE_MAX_QUERY: usize = 16;
 /// The per-pass buffers every Gated Attention layer needs, owned once.
 ///
 /// These are pure scratch: each is written and consumed inside a single
-/// layer's [`GatedAttentionBlock::forward`] and carries nothing across layers.
+/// layer's [`GatedAttentionBlock::forward`](super::block::GatedAttentionBlock::forward) and carries nothing across layers.
 /// The ten layers run strictly in sequence, so one set serves all of them, and
 /// holding one set instead of ten is the difference between 1.68 MB and
 /// 0.17 MB of VRAM per token of context.

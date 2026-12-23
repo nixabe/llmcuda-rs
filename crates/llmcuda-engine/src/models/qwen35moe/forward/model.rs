@@ -200,7 +200,7 @@ impl Forward {
     /// Errs when a Gated DeltaNet projection has no stored-format copy to
     /// fall back to — the engine's own load (`arena_holds_entry`) keeps a
     /// Q8_0 one only as its repack. The twin needs a load filtered by
-    /// [`arena_holds`], which is what the test uses.
+    /// [`arena_holds`](super::placement::arena_holds), which is what the test uses.
     pub fn disable_tensor_cores(&mut self) -> Result<(), ForwardError> {
         if let Some((slot, w)) = self
             .gdn_weights

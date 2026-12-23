@@ -86,7 +86,7 @@ impl HeadFormat {
     }
 }
 
-/// A weight tensor for [`LmHeadKernels::forward`], with its storage format.
+/// A weight tensor for [`LmHeadKernels::forward`](super::kernels::LmHeadKernels::forward), with its storage format.
 #[derive(Clone, Copy)]
 pub struct HeadTensor<'a> {
     /// The tensor exactly as it appears in the file.
@@ -161,7 +161,7 @@ impl LmHeadGeometry {
     /// Passes over the weight tensor a batch of `tokens` costs.
     ///
     /// There is a compiled entry point for every tile from 1 to
-    /// [`MAX_BATCH_TILE`], so [`LmHeadKernels::forward`]'s decomposition is
+    /// [`MAX_BATCH_TILE`], so [`LmHeadKernels::forward`](super::kernels::LmHeadKernels::forward)'s decomposition is
     /// simply `ceil(tokens / MAX_BATCH_TILE)`: 37 prefill tokens cost five
     /// passes over the 540 MB tensor rather than thirty-seven.
     pub const fn weight_passes(&self, tokens: usize) -> usize {

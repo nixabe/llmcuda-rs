@@ -6,7 +6,7 @@
 //! harness — asks for a [`Role`] and a layer index rather than typing
 //! `"blk.7.ssm_conv1d.weight"` into a string literal of its own.
 //!
-//! The schema is *derived from* [`ModelConfig`] rather than written out, so a
+//! The schema is *derived from* [`ModelConfig`](super::config::ModelConfig) rather than written out, so a
 //! config that disagrees with the file cannot pass [`WeightSchema::resolve`]:
 //! every expected dimension is computed from `hidden_size`, head counts, and
 //! expert geometry. A wrong `hidden_size` fails on the first tensor.
@@ -28,7 +28,7 @@
 //!   `qwen35moe`. On `qwen35` every layer instead carries one dense SwiGLU
 //!   MLP (`ffn_gate` / `ffn_up` / `ffn_down`), with no router and no shared
 //!   expert; which set of names a schema expects comes from
-//!   [`ModelConfig::ffn`], so the two cannot be confused for one another.
+//!   [`ModelConfig::ffn`](super::config::ModelConfig::ffn), so the two cannot be confused for one another.
 
 mod role;
 mod schema;

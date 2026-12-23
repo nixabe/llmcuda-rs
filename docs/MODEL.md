@@ -1,7 +1,7 @@
 # Model structure and resource budgets
 
 Everything here derives from
-[`llmcuda_model::ModelConfig`](../crates/llmcuda-model/src/config.rs). Run the
+[`llmcuda_model::ModelConfig`](../crates/llmcuda-model/src/config/mod.rs). Run the
 tables yourself:
 
 ```sh
@@ -222,7 +222,7 @@ given GGUF loads.
 | --- | --- | --- |
 | MoE experts and shared expert (`kernels::moe`, `ExpertQuant`) | Q6_K, Q8_0, Q4_K, Q5_K, Q4_0 | f16, bf16, f32 |
 | LM head and attention projections at decode (`kernels::lm_head`, `HeadFormat`) | Q8_0, bf16, Q6_K, Q4_K, Q5_K, Q4_0, f16 | f32 |
-| Token embedding gather (`forward.rs`, `fwd_embed_*`) | Q8_0, Q6_K, Q4_K, Q5_K, Q4_0, f16 | **bf16** |
+| Token embedding gather (`forward/`, `fwd_embed_*`) | Q8_0, Q6_K, Q4_K, Q5_K, Q4_0, f16 | **bf16** |
 | GDN alpha/beta gates (`GateProjection`) | f32, Q8_0, Q6_K | Q4_K, Q5_K, Q4_0, f16, bf16 |
 | The GDN block's own projections (`Projection`: `attn_qkv`, `attn_gate`, `ssm_out`) | f32, Q8_0, Q6_K, Q4_K, Q5_K, Q4_0, f16, bf16 | — |
 | The split int8 tensor-core repack (`MmaKernels::repack`) | Q8_0 | everything else |
@@ -1286,7 +1286,7 @@ over that, so a step's attention does not grow with the context.
   emitted the 48 tokens each that plain decoding emits, in 17 steps
   against 48 (`qwen4_serve.rs`).
 - <a id="dflash2"></a>**DFlash2 drafting**, on the HIP build only
-  (`qwen4exp/hip/dflash2.rs`, with `--spec-type spec-dflash`; the CUDA build
+  (`qwen4exp/hip/dflash2/`, with `--spec-type spec-dflash`; the CUDA build
   refuses the file). The drafter is a separate GGUF
   (`general.architecture = dflash` with a `selector_hidden` tensor;
   `llmcuda_model::dflash2`): five layers, 2,048 wide, 16 query and 2
@@ -1489,7 +1489,7 @@ no off. The template writes the BOS itself.
   together (`--cache-type-k q8_0 --cache-type-v q8_0`), 7,072 bytes a
   position for the thirteen layers against binary16's 13,312; the rings
   stay binary16. The DFlash2 drafter runs on the same products
-  (`muse_glimmer/hip/dflash2.rs`); a drafted sequence is the plain one where every
+  (`muse_glimmer/hip/dflash2/`); a drafted sequence is the plain one where every
   matrix is Q4_K, Q5_K, IQ3_XXS or IQ3_S, as in UD-IQ3_M, and otherwise up
   to near-ties.
   Images (`--mmproj`) run on a tower of its own, `muse_glimmer/hip/vision.rs` on

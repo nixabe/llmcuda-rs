@@ -19,7 +19,7 @@
 //     covers the whole `uint4`.
 //   - **RT adjacent rows per warp.** The activation `float4`s are loaded
 //     once per step and feed all RT rows' FMAs from the same registers —
-//     the LM head's row tile (`lm_head.rs`), which reaches 89% of the
+//     the LM head's row tile (`lm_head`), which reaches 89% of the
 //     streaming roofline on this card, applied to the shape where this
 //     kernel was measured at 64%.
 //   - **The next step's weights are prefetched into registers.** The card
@@ -135,7 +135,7 @@ __device__ __forceinline__ void gdn_proj_split_rows(
                 // order, and narrowing through `unsigned char` first makes
                 // the int8 sign-extend rather than taking an
                 // implementation-defined conversion from a value above 127
-                // — the same idiom as `lm_head.rs`.
+                // — the same idiom as `lm_head`.
                 float w0 = (float)(signed char)(unsigned char)(wrd)       * d;
                 float w1 = (float)(signed char)(unsigned char)(wrd >> 8)  * d;
                 float w2 = (float)(signed char)(unsigned char)(wrd >> 16) * d;

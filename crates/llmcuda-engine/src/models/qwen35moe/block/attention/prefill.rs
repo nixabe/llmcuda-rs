@@ -3,15 +3,11 @@
 use std::sync::Arc;
 
 use cudarc::driver::{CudaSlice, CudaStream};
-use llmcuda_backend::Backend;
-use llmcuda_cuda::Cuda;
-use llmcuda_cuda::kernels::layer_ops::GateShape;
 
 use super::block::{GatedAttentionBlock, expect_len};
 use super::cache::KvCache;
 use super::error::AttentionBlockError;
-use super::project::Proj;
-use super::scratch::{AttnScratch, ROW_DECODE_MAX_QUERY, ScratchPick};
+use super::scratch::{AttnScratch, ScratchPick};
 use super::sparse::SparseRead;
 
 /// Where the rotary angle for one chunk comes from.
@@ -187,35 +183,7 @@ impl GatedAttentionBlock {
         if self.stages_normed(sc) {
             self.stage_activations(stream, sc, ScratchPick::Normed, t, self.hidden)?;
         }
-        self.project_one(
-            &k,
-            stream,
-            sc.half.as_mut(),
-            sc.xq.as_ref(),
-            &sc.normed,
-            Proj::K,
-            &mut sc.key,
-            t,
-        )?;
-        self.project_one(
-            &k,
-            stream,
-            sc.half.as_mut(),
-            sc.xq.as_ref(),
-            &sc.normed,
-            Proj::V,
-            &mut sc.value,
-            t,
-        )?;
-        k.ops.rms_norm(
-            stream,
-            &sc.key,
-            &self.weights.w_k_norm,
-            &mut sc.key_normed,
-            t * self.kv_heads,
-            self.head_dim,
-            self.rms_eps,
-        )?;
+        self.project_keys_and_values(&k, stream, sc, t)?;
         match rope {
             RopeSource::Scalar(base) => k.mixer.rope(
                 stream,
@@ -269,7 +237,6 @@ impl GatedAttentionBlock {
         sparse: Option<SparseRead<'_>>,
     ) -> Result<(), AttentionBlockError> {
         let hidden_elems = t * self.hidden;
-        let q_dim = self.q_heads * self.head_dim;
         expect_len("block input", hidden_state.len(), hidden_elems)?;
         expect_len("block output", out.len(), hidden_elems)?;
         if pos_offset + t > cache.max_seq {
@@ -280,81 +247,9 @@ impl GatedAttentionBlock {
             });
         }
 
-        // Cloned rather than borrowed: `quantize_activations` needs `&mut
-        // self`, and an outstanding `&self.kernels` would make that a conflict
-        // for the whole pass. The clone is one atomic increment on an `Arc`.
         let k = Arc::clone(&self.kernels);
-
-        // 1. RMSNorm over the residual stream.
-        self.normalize_input(&k, stream, hidden_state, &mut sc.normed, t)?;
-
-        // 2. The packed query+gate projection.
-        //
-        // Steps 2 and 5 all read `normed` and all contract over `hidden`, so
-        // one quantization serves three projections.
-        if self.stages_normed(sc) {
-            self.stage_activations(stream, sc, ScratchPick::Normed, t, self.hidden)?;
-        }
-        self.project_one(
-            &k,
-            stream,
-            sc.half.as_mut(),
-            sc.xq.as_ref(),
-            &sc.normed,
-            Proj::QGate,
-            &mut sc.packed,
-            t,
-        )?;
-
-        // 3. Deinterleave. See the module docs: this is the step that is a
-        //    different model if it is done as a halves split.
-        k.mixer
-            .split_query_and_gate(stream, &sc.packed, &mut sc.query, &mut sc.gate, t)?;
-
-        // 4. Per-head RMSNorm on the query.
-        k.ops.rms_norm(
-            stream,
-            &sc.query,
-            &self.weights.w_q_norm,
-            &mut sc.query_normed,
-            t * self.q_heads,
-            self.head_dim,
-            self.rms_eps,
-        )?;
-
-        // 5. Key and value projections, off the same normed input — and off
-        //    the same quantization of it that step 2 already paid for.
-        self.project_one(
-            &k,
-            stream,
-            sc.half.as_mut(),
-            sc.xq.as_ref(),
-            &sc.normed,
-            Proj::K,
-            &mut sc.key,
-            t,
-        )?;
-        self.project_one(
-            &k,
-            stream,
-            sc.half.as_mut(),
-            sc.xq.as_ref(),
-            &sc.normed,
-            Proj::V,
-            &mut sc.value,
-            t,
-        )?;
-
-        // 6. Per-head RMSNorm on the key. The value is not normed.
-        k.ops.rms_norm(
-            stream,
-            &sc.key,
-            &self.weights.w_k_norm,
-            &mut sc.key_normed,
-            t * self.kv_heads,
-            self.head_dim,
-            self.rms_eps,
-        )?;
+        // Steps 1 to 6.
+        self.project_inputs(&k, stream, sc, hidden_state, t)?;
 
         // 7. Partial rotary, on the query and the key only, before the GQA
         //    broadcast — hence two head counts.
@@ -405,287 +300,10 @@ impl GatedAttentionBlock {
         )?;
 
         // 9. Causal GQA attention over the whole cached window, not just this
-        //    batch. `n_keys` is the filled length; the cache buffer itself is
-        //    longer and the kernel reads none of the tail.
-        //
-        //    A few query rows go one at a time through the flash-decode
-        //    split instead of together through a prefill tile. The prefill
-        //    kernels take their parallelism from the query axis: at twelve
-        //    rows the GQA-shared kernel launches `kv_heads` blocks — two, on
-        //    a 72-SM card — and scans the whole window with them, measuring
-        //    433 us a layer where twelve decode launches take about 13 us
-        //    each. The split shape carries its own parallelism in the key
-        //    axis, which is the axis a verify pass actually has.
-        //
-        //    Row `i` sits at `pos_offset + i` and attends to `pos_offset + i
-        //    + 1` keys, which is the same causal bound the tiled kernels
-        //    apply; step 8 has already appended every row's K and V, so the
-        //    window each row reads is complete.
-        let masked = sparse.as_ref().is_some_and(|s| {
-            use llmcuda_cuda::kernels::qwen4_attn::{MIN_ROWS, MaskedAttention};
-            s.masked.is_some()
-                && t >= MIN_ROWS
-                && MaskedAttention::serves(s.indexer)
-                && !self.exact_decode_regime
-        });
-        if masked {
-            // One launch for the pass: every row scans the window the dense
-            // kernel scans and keeps the blocks its bitmap names.
-            let sparse = sparse.expect("checked above");
-            let read = sparse.masked.expect("checked above");
-            read.kernels.build_mask(
-                stream,
-                sparse.indexer,
-                sparse.blocks,
-                read.mask,
-                positions,
-                t,
-                read.words,
-                read.walk,
-            )?;
-            read.kernels.forward(
-                stream,
-                sparse.indexer,
-                &sc.query_roped,
-                &cache.k,
-                &cache.v,
-                &mut sc.pregate,
-                read.mask,
-                read.words,
-                t,
-                cache.max_seq,
-                positions,
-                read.walk,
-            )?;
-        } else if let Some(SparseRead {
-            indexer,
-            blocks,
-            read: Some(read),
-            ..
-        }) = sparse
-        {
-            // A launch for as many rows as it carries, each reading this
-            // cache through its own block list, and one for their merges.
-            use llmcuda_cuda::kernels::qwen4_step::BATCH_SLOTS;
-            let ix = indexer;
-            let geometry =
-                self.batch_read_geometry(ix)
-                    .ok_or(AttentionBlockError::BufferShape {
-                        what: "attention geometry for the one-launch read",
-                        expected: 0,
-                        actual: self.head_dim,
-                    })?;
-            let (k_at, v_at) = (
-                Cuda::address(&cache.k, stream).raw(),
-                Cuda::address(&cache.v, stream).raw(),
-            );
-            for first in (0..t).step_by(BATCH_SLOTS) {
-                let n = (t - first).min(BATCH_SLOTS);
-                // SAFETY: rows `first..first + n` of the `[t][q_dim]` query
-                // and output, of `[t][keep]` and of `[t][3]`, which the
-                // scratch sizes or the kernel's own length checks cover.
-                let (q_n, mut pregate_n, blocks_n, shape_n) = unsafe {
-                    (
-                        crate::device::cuda::viewslice::subslice(
-                            stream,
-                            &sc.query_roped,
-                            first * q_dim,
-                            n * q_dim,
-                        ),
-                        crate::device::cuda::viewslice::subslice(
-                            stream,
-                            &sc.pregate,
-                            first * q_dim,
-                            n * q_dim,
-                        ),
-                        crate::device::cuda::viewslice::subslice(
-                            stream,
-                            blocks,
-                            first * ix.keep,
-                            n * ix.keep,
-                        ),
-                        crate::device::cuda::viewslice::subslice(
-                            stream,
-                            read.shape,
-                            first * 3,
-                            n * 3,
-                        ),
-                    )
-                };
-                let (acc, m, l) = read.partials.partials_mut();
-                // SAFETY: the one cache, live and binary16, a slot a row;
-                // the rows its shapes and block lists name are at or below
-                // the pass's own positions, appended above.
-                unsafe {
-                    read.kernels.read_batch_raw(
-                        stream,
-                        ix,
-                        geometry,
-                        &q_n,
-                        acc,
-                        m,
-                        l,
-                        &blocks_n,
-                        &shape_n,
-                        &[k_at; BATCH_SLOTS][..n],
-                        &[v_at; BATCH_SLOTS][..n],
-                    )
-                }
-                .map_err(AttentionBlockError::Sparse)?;
-                k.mixer.decode_combine_batch(
-                    stream,
-                    read.partials,
-                    &mut pregate_n,
-                    n,
-                    geometry.splits,
-                )?;
-            }
-        } else if let Some(sparse) = sparse {
-            let ix = sparse.indexer;
-            for i in 0..t {
-                let p = pos_offset + i;
-                let (blocks, rows) = (ix.blocks_read(p), ix.rows_read(p));
-                // SAFETY: row `i` of `[t][keep]`, of `[t]`, and of the
-                // `[t][q_dim]` query and output, all checked by the kernels'
-                // own length checks or sized by the scratch.
-                let chosen = unsafe {
-                    crate::device::cuda::viewslice::subslice(
-                        stream,
-                        sparse.blocks,
-                        i * ix.keep,
-                        ix.keep,
-                    )
-                };
-                let last = unsafe {
-                    crate::device::cuda::viewslice::subslice(stream, sparse.last_row, i, 1)
-                };
-                for (src, dst, words) in [
-                    (&cache.k, &mut *sparse.keys, cache.k_row),
-                    (&cache.v, &mut *sparse.values, cache.v_row),
-                ] {
-                    sparse
-                        .kernels
-                        .gather_rows(
-                            stream,
-                            src,
-                            dst,
-                            &chosen,
-                            words,
-                            blocks,
-                            ix.block,
-                            ix.tail_start(p),
-                            rows,
-                        )
-                        .map_err(AttentionBlockError::Sparse)?;
-                }
-                let q_i = unsafe {
-                    crate::device::cuda::viewslice::subslice(
-                        stream,
-                        &sc.query_roped,
-                        i * q_dim,
-                        q_dim,
-                    )
-                };
-                let mut pregate_i = unsafe {
-                    crate::device::cuda::viewslice::subslice(stream, &sc.pregate, i * q_dim, q_dim)
-                };
-                // The query is the last row of its own run: it attends to
-                // `rows` keys, as a decode step at position `rows - 1`.
-                k.mixer.forward(
-                    stream,
-                    &mut sc.decode[0],
-                    &q_i,
-                    sparse.keys,
-                    sparse.values,
-                    &mut pregate_i,
-                    1,
-                    ix.max_rows_read(),
-                    rows,
-                    &last,
-                )?;
-            }
-        } else if t > 1
-            && (self.exact_decode_regime
-                || (t <= ROW_DECODE_MAX_QUERY && k.mixer.decode_split_is_available()))
-        {
-            k.mixer
-                .row_positions(stream, positions, &mut sc.row_positions, t)?;
-            for i in 0..t {
-                let q_i = unsafe {
-                    crate::device::cuda::viewslice::subslice(
-                        stream,
-                        &sc.query_roped,
-                        i * q_dim,
-                        q_dim,
-                    )
-                };
-                let pos_i = unsafe {
-                    crate::device::cuda::viewslice::subslice(stream, &sc.row_positions, i, 1)
-                };
-                let mut pregate_i = unsafe {
-                    crate::device::cuda::viewslice::subslice(stream, &sc.pregate, i * q_dim, q_dim)
-                };
-                k.mixer.forward(
-                    stream,
-                    &mut sc.decode[0],
-                    &q_i,
-                    &cache.k,
-                    &cache.v,
-                    &mut pregate_i,
-                    1,
-                    cache.max_seq,
-                    pos_offset + i + 1,
-                    &pos_i,
-                )?;
-            }
-        } else {
-            k.mixer.forward(
-                stream,
-                &mut sc.decode[0],
-                &sc.query_roped,
-                &cache.k,
-                &cache.v,
-                &mut sc.pregate,
-                t,
-                cache.max_seq,
-                pos_offset + t,
-                positions,
-            )?;
-        }
+        //    batch.
+        self.attend(&k, stream, sc, cache, pos_offset, positions, t, sparse)?;
 
-        // 10. The output gate.
-        k.ops.sigmoid_gate(
-            stream,
-            &sc.pregate,
-            &sc.gate,
-            &mut sc.gate_sigmoid,
-            &mut sc.gated,
-            t,
-            q_dim,
-            GateShape::Elementwise,
-        )?;
-
-        // 11. Output projection. Contracts over `q_dim`, not `hidden`, and
-        //     reads the gated core output — so it re-quantizes rather than
-        //     reusing what step 2 produced.
-        if self.stages_gated(sc) {
-            self.stage_activations(stream, sc, ScratchPick::Gated, t, q_dim)?;
-        }
-        self.project_one(
-            &k,
-            stream,
-            sc.half.as_mut(),
-            sc.xq.as_ref(),
-            &sc.gated,
-            Proj::Out,
-            &mut sc.projected,
-            t,
-        )?;
-
-        // 12. Residual.
-        k.ops
-            .add(stream, hidden_state, &sc.projected, out, hidden_elems)?;
-
-        Ok(())
+        // Steps 10 to 12.
+        self.project_output(&k, stream, sc, hidden_state, out, t)
     }
 }

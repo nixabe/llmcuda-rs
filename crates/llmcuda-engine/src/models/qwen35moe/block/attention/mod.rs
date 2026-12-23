@@ -98,6 +98,7 @@
 //! all (`crate::models::qwen35moe::forward::arena_holds_entry`); the block's copy is the only
 //! one.
 
+mod attend;
 mod batch_prefill;
 mod block;
 mod cache;

@@ -25,6 +25,9 @@ const QUANTUM: u32 = 64;
 /// depth and with who is decoding, so the last few steps are the estimate.
 const WEIGHT: f64 = 0.5;
 
+/// Prompt tokens that make a measurement of a prompt alone count that much.
+const WHOLE_WEIGHT_TOKENS: f64 = 2048.0;
+
 /// What steps have cost, and how much prompt the next may carry.
 #[derive(Debug, Clone)]
 pub struct Pace {
@@ -34,10 +37,16 @@ pub struct Pace {
     /// Seconds of a step that decodes and nothing else, by how many decode:
     /// `[n - 1]`.
     decode: Vec<Option<f64>>,
-    /// Seconds a token of prompt adds to a step that also decodes.
-    prompt_token: Option<f64>,
-    /// Seconds a token of prompt takes in steps that decode nothing.
-    prompt_token_alone: Option<f64>,
+    prompt: PromptCost,
+}
+
+/// Seconds a token of prompt has taken, where it was measured.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PromptCost {
+    /// Added to a step that also decodes.
+    pub beside: Option<f64>,
+    /// In steps that decode nothing.
+    pub alone: Option<f64>,
 }
 
 /// Seconds a token of prompt and a decode step are taken to cost before one
@@ -54,8 +63,7 @@ impl Pace {
             max_step,
             floor,
             decode: vec![None; widest as usize],
-            prompt_token: None,
-            prompt_token_alone: None,
+            prompt: PromptCost::default(),
         }
     }
 
@@ -74,12 +82,20 @@ impl Pace {
             max_step,
             floor,
             decode,
-            prompt_token,
-            prompt_token_alone,
+            prompt,
         } = self;
         (*max_step, *floor) = (other.max_step, other.floor);
-        (*prompt_token, *prompt_token_alone) = (other.prompt_token, other.prompt_token_alone);
+        *prompt = other.prompt;
         decode.clone_from(&other.decode);
+    }
+
+    pub fn prompt_cost(&self) -> PromptCost {
+        self.prompt
+    }
+
+    /// Go by `cost` from here on, as if it had been measured.
+    pub fn set_prompt_cost(&mut self, cost: PromptCost) {
+        self.prompt = cost;
     }
 
     /// Seconds a step takes that decodes for `decodes` sessions and carries
@@ -93,8 +109,9 @@ impl Pace {
     pub fn prompt_seconds(&self, tokens: u32, decodes: usize) -> f64 {
         let tokens = f64::from(tokens);
         let alone = self
-            .prompt_token_alone
-            .or(self.prompt_token)
+            .prompt
+            .alone
+            .or(self.prompt.beside)
             .unwrap_or(UNMEASURED_PROMPT_TOKEN);
         if decodes == 0 || tokens == 0.0 {
             return tokens * alone;
@@ -103,16 +120,21 @@ impl Pace {
             Some(limit) => (tokens / f64::from(limit)).max(1.0),
             None => 1.0,
         };
-        tokens * self.prompt_token.unwrap_or(alone) + steps * self.decode_step_seconds(decodes)
+        tokens * self.prompt.beside.unwrap_or(alone) + steps * self.decode_step_seconds(decodes)
     }
 
     /// Learn from `tokens` of prompt that took `elapsed` in steps that
     /// decoded nothing, from an idle device to a waited-for one.
+    ///
+    /// A short prompt carries a pass's fixed cost on few tokens and says
+    /// little of what a long one takes, where the estimate matters: a
+    /// measurement counts by its tokens.
     pub fn observe_alone(&mut self, tokens: u32, elapsed: Duration) {
         if tokens >= self.floor {
             learn(
-                &mut self.prompt_token_alone,
+                &mut self.prompt.alone,
                 elapsed.as_secs_f64() / f64::from(tokens),
+                1.0 - (1.0 - WEIGHT).powf(f64::from(tokens) / WHOLE_WEIGHT_TOKENS),
             );
         }
     }
@@ -135,7 +157,7 @@ impl Pace {
         if decodes == 0 || self.max_step.is_zero() {
             return None;
         }
-        let Some(cost) = self.prompt_token else {
+        let Some(cost) = self.prompt.beside else {
             return Some(self.floor);
         };
         let left = self.max_step.as_secs_f64() - self.decode_seconds(decodes).unwrap_or(0.0);
@@ -152,7 +174,7 @@ impl Pace {
         let seconds = elapsed.as_secs_f64();
         if prompt_tokens == 0 {
             let width = decodes.min(self.decode.len());
-            learn(&mut self.decode[width - 1], seconds);
+            learn(&mut self.decode[width - 1], seconds, WEIGHT);
             return;
         }
         // Less than the floor is the end of a prompt, whose few tokens carry
@@ -165,14 +187,18 @@ impl Pace {
         // shorter steps.
         let beside = seconds - self.decode_seconds(decodes).unwrap_or(0.0);
         if beside > 0.0 {
-            learn(&mut self.prompt_token, beside / f64::from(prompt_tokens));
+            learn(
+                &mut self.prompt.beside,
+                beside / f64::from(prompt_tokens),
+                WEIGHT,
+            );
         }
     }
 }
 
-fn learn(estimate: &mut Option<f64>, measured: f64) {
+fn learn(estimate: &mut Option<f64>, measured: f64, weight: f64) {
     *estimate = Some(match *estimate {
-        Some(before) => before + WEIGHT * (measured - before),
+        Some(before) => before + weight * (measured - before),
         None => measured,
     });
 }
@@ -244,6 +270,20 @@ mod tests {
             }
         }
         assert!(worst < 330.0, "{worst} ms");
+    }
+
+    #[test]
+    fn a_short_prompt_says_little_of_a_long_one() {
+        let mut pace = Pace::new(DEFAULT_MAX_STEP, 256, 1);
+        // 200 ms a pass and 0.25 ms a token.
+        let mut prompt = |tokens: u32| {
+            let ms = 200.0 + 0.25 * f64::from(tokens);
+            pace.observe_alone(tokens, Duration::from_secs_f64(ms * MS));
+            pace.prompt_seconds(20_480, 0)
+        };
+        let long = prompt(2048);
+        assert!(prompt(256) < 1.3 * long);
+        assert!(prompt(2048) < 1.2 * long);
     }
 
     #[test]

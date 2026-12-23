@@ -9,6 +9,7 @@ use std::sync::{Arc, OnceLock};
 
 use llmcuda_sched::Outlook;
 use llmcuda_sched::outlook::Session;
+use llmcuda_sched::pace::PromptCost;
 use llmcuda_sched::request::{NewRequest, RequestId};
 use llmcuda_sched::scheduler::Scheduler;
 use parking_lot::Mutex;
@@ -19,6 +20,38 @@ use crate::serving::worker::{DeviceId, WorkerId};
 
 /// How far one restore moves the estimate of what they take.
 const RESTORE_WEIGHT: f64 = 0.5;
+
+/// What a card has been measured to take.
+///
+/// A choice between cards of one kind goes by the mean of what each
+/// measured: what one happened to run last, a short prompt or a long one,
+/// would otherwise pass for a difference in speed, and send a conversation
+/// away from the card that has it.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Costs {
+    prompt: PromptCost,
+    /// Seconds a token of a restored prefix takes to come back.
+    restore_token: Option<f64>,
+}
+
+impl Costs {
+    pub(crate) fn mean(of: impl Iterator<Item = Self> + Clone) -> Self {
+        let mean = |part: fn(&Self) -> Option<f64>| {
+            let (mut sum, mut count) = (0.0, 0);
+            for seconds in of.clone().filter_map(|costs| part(&costs)) {
+                (sum, count) = (sum + seconds, count + 1);
+            }
+            (count > 0).then(|| sum / f64::from(count))
+        };
+        Self {
+            prompt: PromptCost {
+                beside: mean(|c| c.prompt.beside),
+                alone: mean(|c| c.prompt.alone),
+            },
+            restore_token: mean(|c| c.restore_token),
+        }
+    }
+}
 
 /// One worker's board.
 pub(crate) struct Board {
@@ -31,13 +64,14 @@ pub(crate) struct Board {
 }
 
 struct Posted {
+    /// Its prompt cost is whatever the last choice went by; what this card
+    /// measured is in `costs`.
     outlook: Outlook,
     /// Requests routed here that its scheduler does not have yet. They are
     /// in `outlook` too, so that the next request is not sent after them as
     /// if they were not coming.
     coming: Vec<(RequestId, Session)>,
-    /// Seconds a token of a restored prefix takes to come back.
-    restore_token: Option<f64>,
+    costs: Costs,
 }
 
 impl Board {
@@ -48,7 +82,7 @@ impl Board {
             posted: Mutex::new(Posted {
                 outlook: Outlook::idle(scheduler.capacity()),
                 coming: Vec::new(),
-                restore_token: None,
+                costs: Costs::default(),
             }),
             kept_here: OnceLock::new(),
         }
@@ -64,9 +98,12 @@ impl Board {
     pub(crate) fn post(&self, scheduler: &Scheduler) {
         let mut posted = self.posted.lock();
         let Posted {
-            outlook, coming, ..
+            outlook,
+            coming,
+            costs,
         } = &mut *posted;
         scheduler.outlook_into(outlook);
+        costs.prompt = outlook.pace.prompt_cost();
         coming.retain(|&(id, _)| !scheduler.is_waiting(id) && !scheduler.is_running(id));
         outlook.waiting.extend(coming.iter().map(|&(_, s)| s));
     }
@@ -92,10 +129,14 @@ impl Board {
         }
         let each = seconds / tokens as f64;
         let mut posted = self.posted.lock();
-        posted.restore_token = Some(match posted.restore_token {
+        posted.costs.restore_token = Some(match posted.costs.restore_token {
             Some(before) => before + RESTORE_WEIGHT * (each - before),
             None => each,
         });
+    }
+
+    pub(crate) fn costs(&self) -> Costs {
+        self.posted.lock().costs
     }
 
     /// What this card alone holds of `prompt`, for `req` as it would take it.
@@ -107,15 +148,17 @@ impl Board {
     }
 
     /// How this worker would answer `req`, of whose `prompt` its backend's
-    /// cards share `shared`.
+    /// cards share `shared`, at the `costs` of its kind of card.
     pub(crate) fn candidate(
         &self,
         prompt: Prompt<'_>,
         shared: Held,
         req: &NewRequest,
+        costs: Costs,
     ) -> Candidate {
         let kept = self.kept(prompt, req);
-        let posted = self.posted.lock();
+        let mut posted = self.posted.lock();
+        posted.outlook.pace.set_prompt_cost(costs.prompt);
         let req = posted.outlook.capacity.capped(req);
         // At least the prompt's last token is run, whose logits choose the
         // first output.
@@ -130,7 +173,7 @@ impl Board {
             // it was taken of, and then needs next to nothing of it; else
             // they are copied here, where that is sooner than computing them.
             let here = kept.matched >= shared.resume;
-            let copy = shared.resume as f64 * posted.restore_token.unwrap_or(0.0);
+            let copy = shared.resume as f64 * costs.restore_token.unwrap_or(0.0);
             let restored = after(shared.resume).seconds + if here { 0.0 } else { copy };
             if here || restored < seconds {
                 (resume, seconds) = (shared.resume, restored);

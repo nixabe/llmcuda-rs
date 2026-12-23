@@ -24,6 +24,9 @@ use crate::serving::worker::{DeviceId, ServingConfig, Worker, WorkerId};
 #[derive(Debug, Clone)]
 pub struct WorkerPlan {
     pub device: DeviceId,
+    /// The card's product name. Workers of one backend and name are taken to
+    /// be as fast as each other.
+    pub card: String,
     pub cache: CacheConfig,
     pub sched: SchedulerConfig,
     /// Attention blocks its sequences share: its context.
@@ -54,6 +57,8 @@ pub struct Engine {
     pub(super) prefixes: Vec<(DeviceBackend, SharedPrefixes)>,
     /// Which of `prefixes` is each worker's.
     pub(super) group: Vec<usize>,
+    /// The first worker on a card of the same kind, by worker.
+    pub(super) alike: Vec<usize>,
     /// What names each live sequence's blocks, extended as it generates.
     ///
     /// Keyed by worker as well as request, so a driver thread only ever
@@ -95,6 +100,7 @@ impl Engine {
     ) -> Self {
         let plan = |&device: &DeviceId| WorkerPlan {
             device,
+            card: String::new(),
             cache: cache.clone(),
             sched,
             attention_blocks: attention_blocks_per_worker,
@@ -145,6 +151,15 @@ impl Engine {
                 })
             })
             .collect();
+        let alike = plans
+            .iter()
+            .map(|plan| {
+                let same = |other: &WorkerPlan| {
+                    other.device.backend == plan.device.backend && other.card == plan.card
+                };
+                plans.iter().position(same).expect("itself at least")
+            })
+            .collect();
         let workers: Vec<Worker> = plans
             .into_iter()
             .enumerate()
@@ -165,6 +180,7 @@ impl Engine {
             workers: workers.into_iter().map(Mutex::new).collect(),
             prefixes,
             group,
+            alike,
             request_chains: Mutex::new(HashMap::new()),
             request_refs: Mutex::new(HashMap::new()),
             placement: Mutex::new(()),

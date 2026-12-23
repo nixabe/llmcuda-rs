@@ -63,6 +63,24 @@ fn between_estimates_alike_the_worker_with_fewer_requests_wins() {
 }
 
 #[test]
+fn between_workers_alike_the_card_that_has_the_caches_wins() {
+    let copied = Candidate {
+        resume: 4096,
+        from: Resume::Snapshot { copied: true },
+        ..candidate(0, 0.50)
+    };
+    let has = Candidate {
+        resume: 4096,
+        from: Resume::Snapshot { copied: false },
+        ..candidate(1, 0.52)
+    };
+    assert_eq!(choose(&[copied.clone(), has.clone()]), Ok(1));
+    // With one request more it is the slower of the two from here on.
+    let busier = Candidate { sessions: 1, ..has };
+    assert_eq!(choose(&[copied, busier]), Ok(0));
+}
+
+#[test]
 fn a_worker_without_room_is_only_for_when_none_has_any() {
     let full = |id, seconds| Candidate {
         room: false,

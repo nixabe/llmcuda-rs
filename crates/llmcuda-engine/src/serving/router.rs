@@ -69,9 +69,20 @@ impl core::fmt::Display for RoutingError {
 
 impl core::error::Error for RoutingError {}
 
+impl Candidate {
+    /// Prompt tokens whose caches are on its card already.
+    fn on_card(&self) -> u32 {
+        match self.from {
+            Resume::Snapshot { copied: true } => 0,
+            Resume::Kept | Resume::Snapshot { copied: false } => self.resume,
+        }
+    }
+}
+
 /// Estimates this close are alike: a twentieth, and a decode step or two.
 /// Between such workers the one with fewer requests is chosen, whose next
-/// tokens will come sooner as well.
+/// tokens will come sooner as well, and then the one whose card has more of
+/// the prompt, which leaves the others' caches for those they belong to.
 fn alike(seconds: f64, least: f64) -> bool {
     seconds <= 1.05 * least + 0.03
 }
@@ -99,7 +110,9 @@ pub fn choose(candidates: &[Candidate]) -> Result<usize, RoutingError> {
         .filter(|(_, c)| fit(c) && alike(c.seconds, least))
         // The first of equals, which keeps routing deterministic.
         .min_by(|(_, a), (_, b)| {
-            (a.sessions.cmp(&b.sessions)).then(a.seconds.total_cmp(&b.seconds))
+            (a.sessions.cmp(&b.sessions))
+                .then(b.on_card().cmp(&a.on_card()))
+                .then(a.seconds.total_cmp(&b.seconds))
         })
         .map(|(index, _)| index)
         .ok_or(RoutingError::AllWorkersSaturated)

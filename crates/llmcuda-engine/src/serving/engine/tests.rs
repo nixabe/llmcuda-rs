@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use llmcuda_cache::config::CacheConfig;
 use llmcuda_cache::pool::BlockId;
@@ -7,6 +8,7 @@ use llmcuda_model::ModelConfig;
 use llmcuda_sched::config::SchedulerConfig;
 use llmcuda_sched::error::AdmissionError;
 use llmcuda_sched::request::{NewRequest, RequestId};
+use llmcuda_sched::scheduler::Scheduler;
 
 use super::*;
 use crate::cache::prefix::SequenceChain;
@@ -229,6 +231,7 @@ fn uneven() -> Engine {
     let sched = SchedulerConfig::new(4096, cache.attention_block_size(), 2, 0.0, 0).unwrap();
     let plan = |device, attention_blocks| WorkerPlan {
         device,
+        card: String::new(),
         cache: cache.clone(),
         sched,
         attention_blocks,
@@ -320,6 +323,35 @@ fn a_card_with_work_for_longer_than_the_prompt_takes_loses_the_conversation() {
         .admit(req(9, 60_000, 16))
         .unwrap();
     assert_eq!(routed(&e, 1), (WorkerId(0), 0));
+}
+
+#[test]
+fn cards_of_one_kind_are_as_fast_as_each_other() {
+    let routed_with = |cards: [&str; 2]| {
+        let cache = CacheConfig::with_defaults(ModelConfig::qwen3_6_35b_a3b()).unwrap();
+        let sched = SchedulerConfig::new(4096, cache.attention_block_size(), 3, 0.0, 0).unwrap();
+        let plan = |(ordinal, card): (usize, &str)| WorkerPlan {
+            device: DeviceId::cuda(ordinal),
+            card: card.to_owned(),
+            cache: cache.clone(),
+            sched,
+            attention_blocks: 1024,
+            gdn_slots: 3,
+        };
+        let e = Engine::with_workers(cards.into_iter().enumerate().map(plan).collect());
+        // One last ran a long prompt, the other, which has some of the
+        // conversation, a short one.
+        for (board, (tokens, ms)) in e.boards.iter().zip([(2048, 700), (300, 300)]) {
+            let mut scheduler = Scheduler::new(sched, 1024);
+            scheduler.observe_prompt_alone(tokens, Duration::from_millis(ms));
+            board.post(&scheduler);
+        }
+        e.boards[1].set_kept_here(Arc::new(Keeps(6_000)));
+        routed(&e, 1)
+    };
+    assert_eq!(routed_with(["RTX", "RTX"]), (WorkerId(1), 6_000));
+    // Of two kinds the slower is slower.
+    assert_eq!(routed_with(["RTX", "GTX"]), (WorkerId(0), 0));
 }
 
 #[test]

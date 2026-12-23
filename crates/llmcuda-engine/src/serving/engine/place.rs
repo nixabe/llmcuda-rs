@@ -12,6 +12,7 @@ use super::fleet::Engine;
 use crate::cache::prefix::SequenceChain;
 use crate::cache::{Held, PrefixCache, Prompt};
 use crate::sampling::SamplingParams;
+use crate::serving::board::Costs;
 use crate::serving::router::{Candidate, Resume, RoutingError, choose, explain};
 use crate::serving::worker::{Worker, WorkerId};
 
@@ -58,10 +59,15 @@ impl Engine {
         held: &[Held],
         req: &NewRequest,
     ) -> Vec<Candidate> {
+        let measured: SmallVec<[Costs; 4]> = self.boards.iter().map(|b| b.costs()).collect();
+        let costs = |kind| {
+            let of_kind = self.alike.iter().zip(&measured);
+            Costs::mean(of_kind.filter(|(k, _)| **k == kind).map(|(_, c)| *c))
+        };
         self.boards
             .iter()
-            .zip(&self.group)
-            .map(|(board, &group)| board.candidate(prompt, held[group], req))
+            .zip(self.group.iter().zip(&self.alike))
+            .map(|(board, (&group, &kind))| board.candidate(prompt, held[group], req, costs(kind)))
             .collect()
     }
 

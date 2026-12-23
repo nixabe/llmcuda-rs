@@ -255,6 +255,7 @@ fn bind(sized: &[Sized<'_>]) -> Workers {
         let arena = prefix_arena(args, served, context, retention, count, first);
         workers.plans.push(WorkerPlan {
             device: card.id,
+            card: card.name.clone(),
             cache: cache.clone(),
             sched: *sched,
             attention_blocks: context / cache.attention_block_size(),

@@ -247,12 +247,15 @@ sum of
 - **the wait for a slot** where it has none free, from how much of a typical
   answer its sessions still have to generate.
 
-Speeds are measured as the server runs and are each card's own, so a slower
-card beside a faster one is sent less.
+Speeds are measured as the server runs and are averaged over the cards of one
+kind, by product name: a slower card beside a faster one is sent less, and
+what one of two alike happened to run last is not taken for a difference
+between them.
 
 A worker without a free slot or the cache space is passed over while another
 has both. Estimates within a twentieth of the best, or 30 ms, count as equal,
-and the worker with fewer requests is chosen among them. So a conversation
+and the worker with fewer requests is chosen among them, then the one with
+more of the prompt on its card already. So a conversation
 returns to the card that holds it, unless that card is busy for longer than
 another would take to compute the prompt again; and requests that share a
 prefix every card can restore spread over the cards. The choice is logged at

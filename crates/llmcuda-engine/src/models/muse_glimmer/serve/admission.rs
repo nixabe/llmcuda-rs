@@ -1,0 +1,308 @@
+//! What the device thread asks of it: admission and steps.
+
+use std::sync::Arc;
+
+use llmcuda_backend::Backend;
+use llmcuda_grammar::ToolConstraint;
+use llmcuda_sched::request::{BatchDescription, NewRequest, RequestId};
+use smallvec::SmallVec;
+
+use super::super::device::{Buffer, Device, Stream};
+use super::super::dflash2::MuseDflash2;
+use super::super::images::{EncodedImages, MuseImages};
+use super::super::{MAX_BATCHED_DECODES, MuseModel, MusePass, MuseState, Tap};
+use super::load::MuseGlimmerRuntime;
+use super::sequence::Sequence;
+use crate::cache::Prompt;
+use crate::cache::residents::log_resume;
+use crate::cache::snapshots::SnapshotSlots;
+use crate::image::{ImagePlacement, SequenceImage, validate_placements};
+use crate::sampling::SamplingParams;
+use crate::sampling::picker::{Output, TokenPicker};
+use crate::serving::runtime::{RuntimeError, RuntimeStep};
+use crate::serving::{ModelRuntime, check_prompt};
+
+/// A prefill piece whose first row is prompt position `from`, with the rows
+/// of `images` in place of their positions' embeddings.
+#[allow(clippy::too_many_arguments)]
+fn prefill_piece(
+    pass: &mut MusePass,
+    vision: Option<&mut MuseImages>,
+    stream: &Arc<Stream>,
+    model: &MuseModel,
+    state: &mut MuseState,
+    tokens: &[u32],
+    images: Option<&EncodedImages>,
+    from: usize,
+    logits: bool,
+    tap: Option<Tap<'_>>,
+) -> Result<(), RuntimeError> {
+    match (vision, images) {
+        (Some(vision), Some(images)) => vision.prefill(
+            pass, stream, model, state, tokens, images, from, logits, tap,
+        ),
+        _ => Ok(pass.prefill(stream, model, state, tokens, logits, tap)?),
+    }
+}
+
+impl ModelRuntime for MuseGlimmerRuntime {
+    fn refuse(&self, what: &str) -> RuntimeError {
+        RuntimeError::Model(
+            llmcuda_model::muse::ARCHITECTURE,
+            format!("muse-glimmer does not serve {what}"),
+        )
+    }
+
+    fn slots(&self) -> SnapshotSlots {
+        self.arena.slots()
+    }
+
+    fn admit(
+        &mut self,
+        req: NewRequest,
+        prompt: Vec<i32>,
+        images: Vec<SequenceImage>,
+        sampling: SamplingParams,
+        constraint: Option<Box<ToolConstraint>>,
+    ) -> Result<u32, RuntimeError> {
+        if self.sequences.contains_key(&req.id) {
+            return Err(RuntimeError::DuplicateRequest(req.id));
+        }
+        if !images.is_empty() && self.vision.is_none() {
+            return Err(RuntimeError::VisionNotEnabled);
+        }
+        check_prompt(&req, &prompt, self.vocab)?;
+        let placements: Vec<ImagePlacement> = images.iter().map(|i| i.placement).collect();
+        validate_placements(&placements, prompt.len()).map_err(RuntimeError::ImagePlacement)?;
+        // The whole sequence's cache, reserved for its whole life.
+        let full = req.full_seq_len() as usize;
+        let resume = self.residents.find(
+            Prompt {
+                tokens: &prompt,
+                images: &placements,
+                blocks: &[],
+            },
+            full,
+        );
+        // The images the prefill has still to read, encoded before any
+        // cache is taken or made: an encoder on demand needs the room, and
+        // a refusal here has nothing to undo. Their buffer is the one
+        // device allocation they make.
+        let resumed = resume.map_or(0, |found| found.position);
+        let encoded = match self.vision.as_mut() {
+            Some(vision) => vision.encode(&self.stream, &images, resumed)?,
+            None => None,
+        };
+        let (state, checkpoints) = match resume {
+            Some(found) => {
+                let at = found.position;
+                let resident = self.residents.take(found, (&self.stream, &self.model))?;
+                log_resume("muse-glimmer", req.id, at, prompt.len());
+                (resident.state, resident.checkpoints)
+            }
+            None => {
+                // A new sequence's caches take the place of the oldest kept.
+                self.residents.make_room(self.sequences.len());
+                // A kept sequence is made for a slot's whole share, so that
+                // a later, longer request can take it over.
+                let max_seq = self.residents.capacity(full);
+                // The one device allocation a request can cause, here at
+                // admission: its caches, and split workspace for a sequence
+                // deeper than any before it.
+                self.pass.reserve(&self.stream, &self.model, max_seq)?;
+                let state = MuseState::new(&self.stream, &self.model, max_seq)?;
+                (state, self.residents.no_checkpoints())
+            }
+        };
+        let prefilled = state.position();
+        let prompt_len = prompt.len();
+        let dflash = match &self.dflash {
+            Some(dflash) => Some(dflash.new_context(&self.stream)?),
+            None => None,
+        };
+        let mut tokens = prompt;
+        tokens.reserve(req.max_output_tokens as usize);
+        self.sequences.insert(
+            req.id,
+            Sequence {
+                state,
+                tokens,
+                prompt_len,
+                prefilled,
+                output: Output::new(req.max_output_tokens),
+                picker: TokenPicker::new(sampling, constraint),
+                checkpoints,
+                dflash,
+                drafted: 0,
+                accepted: 0,
+                windows: 0,
+                images: placements,
+                image_rows: encoded,
+            },
+        );
+        Ok(prefilled as u32)
+    }
+
+    fn remove(&mut self, id: RequestId) -> bool {
+        match self.sequences.remove(&id) {
+            Some(seq) => {
+                self.retire(seq);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn execute(&mut self, scheduled: BatchDescription) -> Result<RuntimeStep, RuntimeError> {
+        let mut generated = SmallVec::new();
+        let mut stopped = SmallVec::new();
+
+        // Decodes first. With a drafter, a sequence decoding alone drafts
+        // and the rest step together, a row each; batched, every one
+        // drafts, verified together.
+        let mut live: SmallVec<[(RequestId, i32); 8]> = SmallVec::new();
+        for item in &scheduled.decodes {
+            let seq = self
+                .sequences
+                .get(&item.id)
+                .ok_or(RuntimeError::UnknownRequest(item.id))?;
+            // Without a token to feed the request is finished, and this
+            // step's sweep will collect it.
+            if let Some(token) = seq.output.next_token() {
+                live.push((item.id, token));
+            }
+        }
+        if self.dflash.is_some() && self.dflash_batched {
+            for group in live.chunks(MAX_BATCHED_DECODES) {
+                self.step_batched(group, &mut generated, &mut stopped)?;
+            }
+        } else if let [(id, token)] = live[..]
+            && self.dflash.is_some()
+        {
+            self.step_drafted(id, token, &mut generated, &mut stopped)?;
+        } else {
+            for group in live.chunks(MAX_BATCHED_DECODES) {
+                self.step_group(group, &mut generated, &mut stopped)?;
+            }
+        }
+
+        for item in &scheduled.prefills {
+            let seq = self
+                .sequences
+                .get_mut(&item.id)
+                .ok_or(RuntimeError::UnknownRequest(item.id))?;
+            let mut left = (item.tokens as usize).min(seq.prompt_len - seq.prefilled);
+            while left > 0 {
+                // A piece ends at a retention boundary and never crosses one:
+                // the state there is what a checkpoint holds.
+                let fit = self.residents.before_boundary(seq.prefilled, left);
+                let rows = fit.min(self.pass.width());
+                let end = seq.prefilled + rows;
+                // The prompt's last row yields the first output token.
+                let first = end == seq.prompt_len && seq.output.wanted();
+                self.pass_tokens.clear();
+                self.pass_tokens
+                    .extend(seq.tokens[seq.prefilled..end].iter().map(|&t| t as u32));
+                // A drafter reads the prompt's last window: this piece's
+                // rows from there are tapped, and become its context.
+                let window = self.dflash.as_ref().map_or(0, MuseDflash2::window);
+                let skip = seq
+                    .prompt_len
+                    .saturating_sub(window)
+                    .saturating_sub(seq.prefilled);
+                let (stream, model) = (&self.stream, &self.model);
+                match (self.dflash.as_mut(), seq.dflash.as_mut()) {
+                    (Some(dflash), Some(context)) if skip < rows => {
+                        {
+                            let mut tap = |layer: usize, h: &Buffer<f32>| {
+                                dflash.tap(stream, model, layer, h, skip, rows - skip)
+                            };
+                            prefill_piece(
+                                &mut self.pass,
+                                self.vision.as_mut(),
+                                stream,
+                                model,
+                                &mut seq.state,
+                                &self.pass_tokens,
+                                seq.image_rows.as_ref(),
+                                seq.prefilled,
+                                first,
+                                Some(&mut tap),
+                            )?;
+                        }
+                        let at = seq.prefilled + skip;
+                        if context.end() != at {
+                            context.restart(at);
+                        }
+                        dflash.inject(stream, model, context, rows - skip, at)?;
+                    }
+                    _ => prefill_piece(
+                        &mut self.pass,
+                        self.vision.as_mut(),
+                        stream,
+                        model,
+                        &mut seq.state,
+                        &self.pass_tokens,
+                        seq.image_rows.as_ref(),
+                        seq.prefilled,
+                        first,
+                        None,
+                    )?,
+                }
+                seq.prefilled = end;
+                // The rows of images now wholly behind the prefill are not
+                // read again.
+                if seq.image_rows.as_mut().is_some_and(|i| !i.keep_from(end)) {
+                    seq.image_rows = None;
+                }
+                left -= rows;
+                Self::checkpoint(&self.stream, &self.model, &mut self.residents, seq)?;
+                if first {
+                    let token = if seq.picker.greedy() {
+                        self.pass.greedy(&self.stream, &self.model, 1)?[0]
+                    } else {
+                        Device::copy_to_host(
+                            &self.stream,
+                            self.pass.logits(),
+                            0,
+                            &mut self.host_logits,
+                        )?;
+                        seq.picker.pick(&mut self.host_logits, &mut self.scratch)
+                    };
+                    seq.output
+                        .emit(&self.eos, item.id, token, &mut generated, &mut stopped);
+                }
+            }
+        }
+
+        let completed: SmallVec<[RequestId; 3]> = self
+            .sequences
+            .iter()
+            .filter_map(|(&id, seq)| {
+                (seq.prefilled == seq.prompt_len && seq.output.finished()).then_some(id)
+            })
+            .collect();
+        for id in &completed {
+            if let Some(seq) = self.sequences.remove(id) {
+                if seq.drafted > 0 {
+                    tracing::info!(
+                        "muse-glimmer: request {} kept {} of {} drafted tokens in {} windows",
+                        id.0,
+                        seq.accepted,
+                        seq.drafted,
+                        seq.windows,
+                    );
+                }
+                self.retire(seq);
+            }
+        }
+        Ok(RuntimeStep {
+            scheduled,
+            generated,
+            completed,
+            stopped,
+            retained: SmallVec::new(),
+            decisions: SmallVec::new(),
+        })
+    }
+}

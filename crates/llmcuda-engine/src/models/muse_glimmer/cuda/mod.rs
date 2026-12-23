@@ -44,7 +44,7 @@ mod pass;
 mod prefill;
 #[path = "../save.rs"]
 mod save;
-#[path = "../serve.rs"]
+#[path = "../serve/mod.rs"]
 pub mod serve;
 mod state;
 pub mod vision;

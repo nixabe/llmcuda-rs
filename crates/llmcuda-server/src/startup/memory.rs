@@ -1,8 +1,15 @@
 //! How much host memory the prefix cache may take.
 
-use llmcuda_engine::{DEFAULT_SNAPSHOT_SLOTS_PER_WORKER, SnapshotArenaSize};
+use llmcuda_engine::{
+    DEFAULT_SNAPSHOT_SLOTS_PER_WORKER, SnapshotArenaSize, snapshot_bytes_per_interval,
+    snapshot_bytes_per_state,
+};
+use llmcuda_model::PrefixReuse;
+use llmcuda_server::cli::Args;
 use llmcuda_server::size;
 use tracing::{info, warn};
+
+use super::preflight::Served;
 
 /// Fraction of the host's *available* memory the prefix cache may claim when
 /// no `--cache-ram` is given: a quarter. The arena is page-locked, so it does
@@ -155,4 +162,147 @@ cache ram        {:.2} GiB — per worker, {} checkpoints of a sequence's recurr
             per_slot * retention_interval,
         );
     }
+}
+
+/// The prefix cache's arena, from `--cache-ram` or what the host can spare.
+pub(crate) fn prefix_arena(
+    args: &Args,
+    served: &Served,
+    retention_interval: usize,
+    workers: usize,
+) -> SnapshotArenaSize {
+    let decisions = served.features.decisions;
+    // Sized before anything is allocated, so the preflight can say what the
+    // budget actually bought — a slot count is the quantity that matters and
+    // a byte figure is what was asked for.
+    let bytes_per_interval = snapshot_bytes_per_interval(&served.model, retention_interval);
+    let bytes_per_state = snapshot_bytes_per_state(&served.model);
+    let workers = workers.max(1) as u64;
+    let sequences = args.slots_per_worker as usize;
+
+    // What "the cache always hits" actually costs. A snapshot's attention
+    // rows cover one retention interval, so a slot serving
+    // `per_slot_context` tokens needs that many intervals to be restorable
+    // everywhere in its context, and a worker needs that for every slot it
+    // serves. Recurrent states are needed only where a request resumes — a
+    // handful per sequence, whatever the depth — so they are counted apart
+    // (`SnapshotArenaSize`): at 65.9 MiB against an interval's 40, one per
+    // interval would be most of what full coverage costs.
+    //
+    // Below this the arena does not degrade gracefully: `reclaim_for` yields
+    // rather than publish when slots are scarce, so a worker that cannot hold
+    // its sessions' retention points publishes *nothing* and every turn
+    // re-prefills from zero. Measured with three growing conversations on one
+    // card: 24 slots gave 0% prefix reuse on every request and 319 s of wall
+    // clock; 119 slots gave 73-86% and 133 s.
+    let per_slot_context = (args.total_context / args.slots_per_worker.max(1)) as usize;
+    let full_coverage = SnapshotArenaSize::covering(
+        sequences * per_slot_context.div_ceil(retention_interval.max(1)),
+        sequences,
+    );
+    let for_budget = |bytes: u64| {
+        SnapshotArenaSize::for_budget(
+            bytes / workers,
+            sequences,
+            bytes_per_interval,
+            bytes_per_state,
+        )
+        .at_most(full_coverage)
+    };
+
+    let arena = match args.cache_ram {
+        // A decision model scores a prompt and is done, and its requests never
+        // resume from a prefix (a restored prefix has no final hidden states
+        // for the head to read), so an arena would pin host RAM nothing reads.
+        _ if served.features.reuse == PrefixReuse::None => SnapshotArenaSize::NONE,
+        // Such a model publishes no snapshots: it keeps its sequences on the
+        // device and checkpoints of what their caches do not hold here,
+        // which is all the arena's states are to it.
+        _ if served.features.reuse == PrefixReuse::Checkpoints => SnapshotArenaSize {
+            intervals: 0,
+            states: checkpoints_for(
+                args.cache_ram,
+                host_available_bytes(),
+                workers,
+                bytes_per_state,
+                sequences * per_slot_context.div_ceil(retention_interval.max(1)),
+            ),
+        },
+        Some(size::FULL_COVERAGE) => full_coverage,
+        Some(budget) => for_budget(budget),
+        // Default to full coverage, bounded by a share of what the host can
+        // spare. A fixed 24 covers only 16K per slot, which is under a single
+        // agent turn at this context; scaling with the configuration is what
+        // makes the shipped `-c 405504 -s 3` work rather than silently miss.
+        None => default_arena(
+            host_available_bytes(),
+            workers,
+            sequences,
+            bytes_per_interval,
+            bytes_per_state,
+            full_coverage,
+        ),
+    };
+    if served.features.reuse == PrefixReuse::Checkpoints {
+        report_checkpoints(
+            arena.states,
+            sequences,
+            workers,
+            bytes_per_state,
+            per_slot_context,
+            retention_interval,
+        );
+    } else {
+        let cache_ram = arena.bytes(bytes_per_interval, bytes_per_state) * workers;
+        info!(
+            "\ncache ram        {:.2} GiB pinned — per worker, {} intervals at {:.2} MiB and {} recurrent states at {:.2} MiB",
+            size::gib(cache_ram),
+            arena.intervals,
+            bytes_per_interval as f64 / (1024.0 * 1024.0),
+            arena.states,
+            bytes_per_state as f64 / (1024.0 * 1024.0),
+        );
+        // Coverage is the number that predicts whether a conversation keeps
+        // hitting: a slot can restore anywhere inside this many tokens, and
+        // re-prefills from zero beyond it.
+        let coverage_per_slot = arena.intervals / sequences.max(1) * retention_interval;
+        info!(
+            "                 {} tokens of restore coverage per slot, of {} served ({:.0}% of the context)",
+            coverage_per_slot,
+            per_slot_context,
+            100.0 * coverage_per_slot as f64 / per_slot_context.max(1) as f64,
+        );
+        if decisions {
+            info!("                 none kept — a decision model scores each prompt whole");
+            if args.cache_ram.is_some() {
+                warn!("                 --cache-ram is ignored for a decision model");
+            }
+        } else if arena.intervals == 0 {
+            warn!("                 no snapshots retained — prefix sharing is off");
+        } else if arena.intervals < full_coverage.intervals {
+            warn!(
+                "                 below full coverage — a conversation deeper than {} tokens re-prefills from zero on every turn",
+                coverage_per_slot
+            );
+            warn!(
+                "                 `--cache-ram full` would take {} intervals and {} states per worker ({:.2} GiB total)",
+                full_coverage.intervals,
+                full_coverage.states,
+                size::gib(full_coverage.bytes(bytes_per_interval, bytes_per_state) * workers),
+            );
+        }
+        if !decisions && arena.intervals.min(arena.states) < sequences {
+            // The engine keeps one slot per concurrent sequence free before it
+            // will publish anything, so below that line it publishes nothing at
+            // all — and whichever sequence loses the race for the remaining slots
+            // stops retaining for the rest of its life.
+            warn!(
+                "                 fewer snapshots than the {} concurrent sequences per worker — \
+                 nothing will be shared, and retention will switch off for whichever sequence \
+                 loses the race",
+                args.slots_per_worker
+            );
+        }
+    }
+    arena
 }

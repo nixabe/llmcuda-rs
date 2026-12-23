@@ -91,7 +91,7 @@ pub mod layer_ops;
 pub mod q8_repack;
 // Its documentation links to neighbours it has in the CUDA crate.
 #[allow(rustdoc::broken_intra_doc_links)]
-#[path = "../../../llmcuda-cuda/src/kernels/qwen4.rs"]
+#[path = "../../../llmcuda-cuda/src/kernels/qwen4/mod.rs"]
 pub mod qwen4;
 // Its documentation links to neighbours it has in the CUDA crate.
 #[allow(rustdoc::broken_intra_doc_links)]

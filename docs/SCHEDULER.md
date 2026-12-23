@@ -85,7 +85,7 @@ another loads a prompt of 24,000–29,000 tokens, median of three.
 
 | Model | Pause between tokens, no limit | at 300 ms | Prompt loads, no limit | at 300 ms |
 | --- | --- | --- | --- | --- |
-| Qwen3.6-35B-A3B Q6_K_XL | 0.67 s, 0.92 at most | 0.29 s, 0.31 at most | 2,640 tok/s | 1,380 tok/s |
+| Qwen3.6-35B-A3B Q6_K_XL | 0.67 s, 0.92 at most | 0.28 s, 0.31 at most | 2,640 tok/s | 1,510 tok/s |
 | Swift-Qwen4 QUASAR Q4_K_M | 0.63 s, 0.71 at most | 0.29 s, 0.30 at most | 3,150 tok/s | 1,970 tok/s |
 | Muse Glimmer IQ4_XS | 1.8 s | 0.38 s, 0.43 at most | 1,150 tok/s | 650 tok/s |
 | Inkling 2 Mini Q4_K_XL | 1.4 s, 1.6 at most | 0.41 s, 0.77 at most | 1,360 tok/s | 620 tok/s |

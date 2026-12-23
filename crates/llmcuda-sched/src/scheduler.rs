@@ -23,6 +23,7 @@ use std::time::Duration;
 
 use crate::config::SchedulerConfig;
 use crate::error::AdmissionError;
+use crate::outlook::{Capacity, Outlook, Session};
 use crate::pace::Pace;
 use crate::request::{BatchDescription, DecodeItem, NewRequest, PrefillItem, RequestId};
 
@@ -69,6 +70,8 @@ pub struct Scheduler {
     prefill_cursor: usize,
     /// What steps have cost, for the prompt one may carry beside decodes.
     pace: Pace,
+    /// Tokens requests lately generated before they ended.
+    typical_output: Option<u32>,
 }
 
 /// How much of a step's token budget is held back for admission while a long
@@ -99,11 +102,8 @@ impl Scheduler {
             waiting: VecDeque::new(),
             running: Vec::new(),
             prefill_cursor: 0,
-            pace: Pace::new(
-                config.max_step(),
-                config.block_size(),
-                config.max_concurrent_decodes(),
-            ),
+            pace: Pace::for_config(&config),
+            typical_output: None,
         }
     }
 
@@ -189,13 +189,47 @@ impl Scheduler {
         self.pace.observe(decodes, prompt_tokens, elapsed);
     }
 
+    /// What this can hold, whatever it holds now.
+    pub fn capacity(&self) -> Capacity {
+        Capacity {
+            config: self.config,
+            blocks: self.total_attention_blocks,
+        }
+    }
+
+    /// Leave `outlook` as this stands, without allocating.
+    pub fn outlook_into(&self, outlook: &mut Outlook) {
+        let session = |r: &TrackedRequest, blocks| Session {
+            prompt_left: r.prompt_tokens.saturating_sub(r.computed_tokens),
+            generated: r.computed_tokens.saturating_sub(r.prompt_tokens),
+            output_left: r
+                .full_seq_len()
+                .saturating_sub(r.computed_tokens.max(r.prompt_tokens)),
+            blocks,
+        };
+        outlook.capacity = self.capacity();
+        outlook.free_blocks = self.free_attention_blocks;
+        outlook.running.clear();
+        outlook
+            .running
+            .extend(self.running.iter().map(|r| session(r, r.blocks_reserved)));
+        outlook.waiting.clear();
+        outlook.waiting.extend(
+            self.waiting
+                .iter()
+                .map(|r| session(r, self.attention_blocks_needed(r.full_seq_len()))),
+        );
+        outlook.pace.copy_from(&self.pace);
+        outlook.typical_output = self.typical_output;
+    }
+
+    /// Learn what `tokens` of prompt cost in steps that decoded nothing.
+    pub fn observe_prompt_alone(&mut self, tokens: u32, elapsed: Duration) {
+        self.pace.observe_alone(tokens, elapsed);
+    }
+
     fn attention_blocks_needed(&self, full_seq_len: u32) -> u32 {
-        // Speculative decode's verify pass writes its whole fixed window of
-        // K/V rows before acceptance truncates anything, so a drafting
-        // engine's true per-sequence footprint is `full_seq_len` plus one
-        // draft window of scratch. Reserving it here keeps rule 4 honest:
-        // the blocks a sequence will actually touch are the blocks reserved.
-        (full_seq_len + self.config.draft_tokens_per_step()).div_ceil(self.config.block_size())
+        self.capacity().blocks_needed(full_seq_len)
     }
 
     /// Whether phase 3 of a step could actually admit somebody, checked
@@ -251,8 +285,7 @@ impl Scheduler {
     /// it, and it must not be a reimplementation of the rule: admission
     /// feasibility is AGENTS.md rule 4, and rule 4 lives here. Both this and
     /// [`Self::admit`] derive from
-    /// `Self::attention_blocks_needed` against total capacity, so they
-    /// cannot disagree.
+    /// [`Capacity::refusal`], so they cannot disagree.
     pub fn can_admit(&self, req: &NewRequest) -> bool {
         self.refusal_for(req).is_none()
     }
@@ -265,41 +298,12 @@ impl Scheduler {
     /// admission" and has to guess between a prompt that cannot fit and a
     /// queue that is full.
     pub fn refusal_for(&self, req: &NewRequest) -> Option<AdmissionError> {
-        let full_seq_len = req.full_seq_len();
-        let needed_blocks = self.attention_blocks_needed(full_seq_len);
-        if needed_blocks > self.total_attention_blocks {
-            return Some(AdmissionError::ExceedsTotalCapacity {
-                full_seq_len,
-                needed_blocks,
-                total_blocks: self.total_attention_blocks,
-            });
-        }
-        if (self.waiting.len() as u32) >= self.config.max_waiting_requests() {
-            return Some(AdmissionError::WaitingQueueFull {
-                capacity: self.config.max_waiting_requests(),
-            });
-        }
-        None
+        self.capacity().refusal(req, self.waiting.len())
     }
 
-    /// The longest sequence one slot may *speculatively* reserve: the pool
-    /// divided by the concurrent-decode width, less the drafting margin.
-    ///
-    /// A request reserves `prompt + max_output_tokens` of KV up front and
-    /// holds it for its whole life (rule 4), and the pool hands out real
-    /// pages for it — 5 MiB each on this model. `max_output_tokens` is a
-    /// caller's speculative ceiling, though, not a prediction: a client that
-    /// asks for 65,536 tokens "just in case" and then emits fifty has taken
-    /// 256 pages away from its neighbours for nothing. Capping what output
-    /// may reserve at one slot's share is what keeps every slot admissible
-    /// at once. It is a cap on the *reservation*, so a sequence that really
-    /// does run that long simply stops on it, the way llama.cpp stops when
-    /// a slot's context fills.
+    /// See [`Capacity::per_slot_token_ceiling`].
     pub fn per_slot_token_ceiling(&self) -> u32 {
-        let slots = self.config.max_concurrent_decodes().max(1);
-        let share = self.total_attention_blocks / slots;
-        (share.saturating_mul(self.config.block_size()))
-            .saturating_sub(self.config.draft_tokens_per_step())
+        self.capacity().per_slot_token_ceiling()
     }
 
     /// Admit a request into the waiting queue.
@@ -333,19 +337,8 @@ impl Scheduler {
                 prompt_tokens: req.prompt_tokens,
             });
         }
-        let full_seq_len = req.full_seq_len();
-        let needed_blocks = self.attention_blocks_needed(full_seq_len);
-        if needed_blocks > self.total_attention_blocks {
-            return Err(AdmissionError::ExceedsTotalCapacity {
-                full_seq_len,
-                needed_blocks,
-                total_blocks: self.total_attention_blocks,
-            });
-        }
-        if self.waiting.len() as u32 >= self.config.max_waiting_requests() {
-            return Err(AdmissionError::WaitingQueueFull {
-                capacity: self.config.max_waiting_requests(),
-            });
+        if let Some(refusal) = self.refusal_for(&req) {
+            return Err(refusal);
         }
         self.waiting.push_back(TrackedRequest {
             id: req.id,
@@ -364,6 +357,13 @@ impl Scheduler {
         if let Some(pos) = self.running.iter().position(|r| r.id == id) {
             let req = self.running.remove(pos);
             self.free_attention_blocks += req.blocks_reserved;
+            let generated = req.computed_tokens.saturating_sub(req.prompt_tokens);
+            if generated > 0 {
+                self.typical_output = Some(match self.typical_output {
+                    Some(before) => (3 * before + generated) / 4,
+                    None => generated,
+                });
+            }
             true
         } else {
             false

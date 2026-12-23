@@ -11,6 +11,8 @@
 
 use std::time::Duration;
 
+use crate::config::SchedulerConfig;
+
 /// The step limit when none is given.
 pub const DEFAULT_MAX_STEP: Duration = Duration::from_millis(300);
 
@@ -34,7 +36,15 @@ pub struct Pace {
     decode: Vec<Option<f64>>,
     /// Seconds a token of prompt adds to a step that also decodes.
     prompt_token: Option<f64>,
+    /// Seconds a token of prompt takes in steps that decode nothing.
+    prompt_token_alone: Option<f64>,
 }
+
+/// Seconds a token of prompt and a decode step are taken to cost before one
+/// was measured. Only ever compared with each other: an engine's workers
+/// have the same model, and none has measured either.
+const UNMEASURED_PROMPT_TOKEN: f64 = 0.5e-3;
+const UNMEASURED_DECODE_STEP: f64 = 0.02;
 
 impl Pace {
     /// `max_step` of zero limits nothing. `floor` is the least prompt a step
@@ -45,6 +55,65 @@ impl Pace {
             floor,
             decode: vec![None; widest as usize],
             prompt_token: None,
+            prompt_token_alone: None,
+        }
+    }
+
+    /// The pace of a scheduler of `config`.
+    pub fn for_config(config: &SchedulerConfig) -> Self {
+        Self::new(
+            config.max_step(),
+            config.block_size(),
+            config.max_concurrent_decodes(),
+        )
+    }
+
+    /// Become a copy of `other`, whose widths are the same, in place.
+    pub fn copy_from(&mut self, other: &Self) {
+        let Self {
+            max_step,
+            floor,
+            decode,
+            prompt_token,
+            prompt_token_alone,
+        } = self;
+        (*max_step, *floor) = (other.max_step, other.floor);
+        (*prompt_token, *prompt_token_alone) = (other.prompt_token, other.prompt_token_alone);
+        decode.clone_from(&other.decode);
+    }
+
+    /// Seconds a step takes that decodes for `decodes` sessions and carries
+    /// no prompt.
+    pub fn decode_step_seconds(&self, decodes: usize) -> f64 {
+        self.decode_seconds(decodes)
+            .unwrap_or(UNMEASURED_DECODE_STEP)
+    }
+
+    /// Seconds `tokens` of prompt take beside `decodes` decoding sessions.
+    pub fn prompt_seconds(&self, tokens: u32, decodes: usize) -> f64 {
+        let tokens = f64::from(tokens);
+        let alone = self
+            .prompt_token_alone
+            .or(self.prompt_token)
+            .unwrap_or(UNMEASURED_PROMPT_TOKEN);
+        if decodes == 0 || tokens == 0.0 {
+            return tokens * alone;
+        }
+        let steps = match self.prompt_limit(decodes) {
+            Some(limit) => (tokens / f64::from(limit)).max(1.0),
+            None => 1.0,
+        };
+        tokens * self.prompt_token.unwrap_or(alone) + steps * self.decode_step_seconds(decodes)
+    }
+
+    /// Learn from `tokens` of prompt that took `elapsed` in steps that
+    /// decoded nothing, from an idle device to a waited-for one.
+    pub fn observe_alone(&mut self, tokens: u32, elapsed: Duration) {
+        if tokens >= self.floor {
+            learn(
+                &mut self.prompt_token_alone,
+                elapsed.as_secs_f64() / f64::from(tokens),
+            );
         }
     }
 

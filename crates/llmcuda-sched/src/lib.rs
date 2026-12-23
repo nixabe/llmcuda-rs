@@ -29,6 +29,7 @@ pub mod error;
 pub mod ngram;
 pub mod ngram_map;
 pub mod ngram_mod;
+pub mod outlook;
 pub mod pace;
 pub mod request;
 pub mod scheduler;
@@ -36,5 +37,6 @@ pub mod spec;
 
 pub use config::SchedulerConfig;
 pub use error::{AdmissionError, SchedulerConfigError};
+pub use outlook::{Capacity, FirstToken, Outlook};
 pub use request::{BatchDescription, DecodeItem, NewRequest, PrefillItem, RequestId};
 pub use scheduler::Scheduler;

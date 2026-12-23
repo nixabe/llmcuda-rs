@@ -246,6 +246,13 @@ fn a_served_prefix_is_resumed_from_a_checkpoint_on_the_card() {
     resumes(SnapshotArenaSize::NONE, 6);
 }
 
+/// The same with one on the card and the rest in host memory, so that the
+/// long prompt's two are one of each.
+#[test]
+fn a_served_prefix_is_resumed_with_checkpoints_in_both_places() {
+    resumes(SnapshotArenaSize::dense(5), 1);
+}
+
 fn resumes(in_host: SnapshotArenaSize, vram_checkpoints: usize) {
     let _resident = RESIDENT_MODEL.lock().unwrap_or_else(|e| e.into_inner());
     let Some((path, model)) = served() else {

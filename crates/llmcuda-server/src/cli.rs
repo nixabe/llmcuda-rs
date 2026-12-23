@@ -292,11 +292,12 @@ pub struct Args {
     #[arg(long, env = "LLMCUDA_CACHE_RAM", value_parser = crate::size::parse_bytes)]
     pub cache_ram: Option<u64>,
 
-    /// Memory of each card for checkpoints of its sequences (e.g. 12GiB), in
-    /// place of host memory. muse-glimmer and qwen4exp only. It counts in
-    /// the VRAM budget; when it runs out a sequence keeps its newest
-    /// checkpoint and thins the earlier ones. 0, the default, keeps them in
-    /// host memory, out of --cache-ram
+    /// Memory of each card for checkpoints of its sequences (e.g. 12GiB).
+    /// muse-glimmer and qwen4exp only. It counts in the VRAM budget. Given
+    /// with --cache-ram, host memory holds those the card has no room for;
+    /// given alone, none are kept there. When both run out a sequence keeps
+    /// its newest checkpoint and thins the earlier ones. 0, the default,
+    /// keeps them all in host memory
     #[arg(
         long,
         env = "LLMCUDA_CHECKPOINT_VRAM",

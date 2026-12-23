@@ -12,21 +12,21 @@ pub enum Home {
 }
 
 impl Home {
-    /// How many checkpoints a runtime keeps and where: `device` of them on
-    /// the card, or where that is none `host` in host memory.
-    pub(crate) fn choose(device: usize, host: usize) -> (usize, Self) {
-        if device > 0 {
-            (device, Self::Device)
-        } else {
-            (host, Self::Host)
-        }
+    /// The home of each of a runtime's checkpoints, `device` of them on the
+    /// card and `host` in host memory. The card's come last, which is the end
+    /// `Residents` takes them from: host memory is for what the card has no
+    /// room for.
+    pub(crate) fn of_each(device: usize, host: usize) -> impl Iterator<Item = Self> {
+        let host = std::iter::repeat_n(Self::Host, host);
+        host.chain(std::iter::repeat_n(Self::Device, device))
     }
 
-    /// For a log line.
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Self::Host => "host memory",
-            Self::Device => "device memory",
+    /// Where those are, for a log line.
+    pub(crate) fn describe(device: usize, host: usize) -> String {
+        match (device, host) {
+            (device, 0) => format!("{device} in device memory"),
+            (0, host) => format!("{host} in host memory"),
+            (device, host) => format!("{device} in device memory and {host} in host memory"),
         }
     }
 }
@@ -89,9 +89,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_budget_on_the_card_takes_the_place_of_one_in_host_memory() {
-        assert_eq!(Home::choose(0, 24), (24, Home::Host));
-        assert_eq!(Home::choose(157, 24), (157, Home::Device));
-        assert_eq!(Home::choose(0, 0), (0, Home::Host));
+    fn the_cards_checkpoints_are_the_first_taken() {
+        let mut spare: Vec<Home> = Home::of_each(2, 3).collect();
+        assert_eq!(spare.len(), 5);
+        assert_eq!(spare.pop(), Some(Home::Device));
+        assert_eq!(spare.pop(), Some(Home::Device));
+        assert!(spare.iter().all(|&home| home == Home::Host));
+        assert_eq!(
+            Home::describe(2, 3),
+            "2 in device memory and 3 in host memory"
+        );
+        assert_eq!(Home::describe(2, 0), "2 in device memory");
+        assert_eq!(Home::describe(0, 3), "3 in host memory");
     }
 }

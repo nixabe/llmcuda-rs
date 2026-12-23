@@ -81,7 +81,7 @@ pub struct RuntimeConfig {
     /// keeps in host memory, none disabling their resumption.
     pub snapshot_slots: crate::cache::snapshots::SnapshotArenaSize,
     /// Checkpoints of its sequences a model that takes them keeps in the
-    /// card's own memory, and then none in host memory.
+    /// card's own memory, beside the states of `snapshot_slots` in the host's.
     pub vram_checkpoints: usize,
     /// Most positions a slot's sequence may reserve: its share of the
     /// context. A runtime that keeps ended sequences makes them this long.

@@ -239,9 +239,9 @@ impl Qwen4ExpRuntime {
         } else {
             runtime.snapshot_slots.states
         };
-        let (checkpoints, home) = Home::choose(runtime.vram_checkpoints, in_host);
-        let buffers = (0..checkpoints)
-            .map(|_| Qwen4Checkpoint::new(&stream, &model, home))
+        let on_card = runtime.vram_checkpoints;
+        let buffers = Home::of_each(on_card, in_host)
+            .map(|home| Qwen4Checkpoint::new(&stream, &model, home))
             .collect::<Result<_, _>>()?;
         let residents = Residents::new(
             Retention {
@@ -267,12 +267,12 @@ impl Qwen4ExpRuntime {
             batches.len(),
             mib(used()? - after_weights),
         );
-        if checkpoints > 0 {
+        if on_card + in_host > 0 {
             tracing::info!(
-                "device {device_ordinal} qwen4exp: {checkpoints} checkpoints of {:.1} MiB in \
-                 {}, one every {} tokens",
+                "device {device_ordinal} qwen4exp: checkpoints of {:.1} MiB, {}, one every {} \
+                 tokens",
                 mib(model.checkpoint_floats() as u64 * 4),
-                home.name(),
+                Home::describe(on_card, in_host),
                 runtime.retention_interval.max(1),
             );
         }

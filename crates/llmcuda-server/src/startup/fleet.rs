@@ -252,7 +252,15 @@ fn bind(sized: &[Sized<'_>]) -> Workers {
         let vram_checkpoints = vram_checkpoints(side, context);
         told.push((*backend, context));
         let retention = cache.gdn_retention_interval() as usize;
-        let arena = prefix_arena(args, served, context, retention, count, first);
+        let arena = prefix_arena(
+            args,
+            served,
+            context,
+            retention,
+            count,
+            vram_checkpoints,
+            first,
+        );
         workers.plans.push(WorkerPlan {
             device: card.id,
             card: card.name.clone(),
@@ -381,6 +389,7 @@ fn report(side: &Side, card: &Card, plan: &VramPlan) {
 mod tests {
     use clap::Parser;
     use llmcuda_engine::{DeviceId, Speculation, models};
+    use llmcuda_model::PrefixReuse;
 
     use super::super::model::serving_options;
     use super::*;
@@ -480,6 +489,28 @@ mod tests {
         assert_eq!(bytes(&all), bytes(&none) + 192 * each);
         // One that holds none is a mistake, not a way to keep none.
         assert!(vram_plan(&with(each - 1), 393_216).is_err());
+    }
+
+    #[test]
+    fn host_memory_holds_the_checkpoints_the_card_has_no_room_for() {
+        let each = snapshot_bytes_per_state(&on_cards(&[48]).served.model) as u64;
+        // On the card and in host memory, of the 192 there are places for.
+        let kept = |vram, ram| {
+            let mut side = on_cards(&[48]);
+            side.served.features.reuse = PrefixReuse::Checkpoints;
+            side.args.checkpoint_vram = vram;
+            side.args.cache_ram = ram;
+            let (_, serving) = workers(&[side]).unwrap().serving.remove(0);
+            assert_eq!(serving.snapshot_slots.intervals, 0);
+            (serving.vram_checkpoints, serving.snapshot_slots.states)
+        };
+        let full = Some(size::FULL_COVERAGE);
+        assert_eq!(kept(10 * each, full), (10, 182));
+        assert_eq!(kept(10 * each, Some(20 * each)), (10, 20));
+        assert_eq!(kept(10 * each, Some(0)), (10, 0));
+        assert_eq!(kept(0, full), (0, 192));
+        // Host memory is used beside the card's only if asked for.
+        assert_eq!(kept(10 * each, None), (10, 0));
     }
 
     #[test]

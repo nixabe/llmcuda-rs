@@ -118,10 +118,11 @@ pub(crate) fn checkpoints_for(
     full.min(usize::try_from(bought).unwrap_or(usize::MAX))
 }
 
-/// The preflight's account of prefix reuse from checkpoints: what the budget
-/// bought, and how far apart that leaves the places a request can resume.
+/// The preflight's account of prefix reuse from checkpoints, `on_card` and
+/// `in_host`: what the budget of host memory bought, and how far apart all of
+/// them leave the places a request can resume.
 pub(crate) fn report_checkpoints(
-    checkpoints: usize,
+    (on_card, in_host): (usize, usize),
     sequences: usize,
     workers: u64,
     bytes_each: usize,
@@ -129,13 +130,17 @@ pub(crate) fn report_checkpoints(
     retention_interval: usize,
 ) {
     let mib = bytes_each as f64 / (1024.0 * 1024.0);
+    let checkpoints = on_card + in_host;
     info!(
         "
 cache ram        {:.2} GiB — per worker, {} checkpoints of a sequence's recurrent state at {:.2} MiB",
-        size::gib(checkpoints as u64 * bytes_each as u64 * workers),
-        checkpoints,
+        size::gib(in_host as u64 * bytes_each as u64 * workers),
+        in_host,
         mib,
     );
+    if on_card > 0 {
+        info!("                 beside the {on_card} on the card, which are used first");
+    }
     if checkpoints == 0 {
         warn!("                 no checkpoints kept — every request prefills its whole prompt");
         return;
@@ -165,14 +170,16 @@ cache ram        {:.2} GiB — per worker, {} checkpoints of a sequence's recurr
 }
 
 /// The prefix cache's arena of one of `workers`, with `total_context`
-/// positions, from `--cache-ram` or what the host can spare. With `report`,
-/// the preflight's account of it.
+/// positions, from `--cache-ram` or what the host can spare, beside `on_card`
+/// checkpoints in the card's memory. With `report`, the preflight's account
+/// of it.
 pub(crate) fn prefix_arena(
     args: &Args,
     served: &Served,
     total_context: u32,
     retention_interval: usize,
     workers: usize,
+    on_card: usize,
     report: bool,
 ) -> SnapshotArenaSize {
     let decisions = served.features.decisions;
@@ -214,12 +221,6 @@ pub(crate) fn prefix_arena(
         .at_most(full_coverage)
     };
 
-    // Its checkpoints are on the card, in the VRAM budget, and nothing else
-    // is kept here.
-    if served.features.reuse == PrefixReuse::Checkpoints && args.checkpoint_vram > 0 {
-        return SnapshotArenaSize::NONE;
-    }
-
     let arena = match args.cache_ram {
         // A decision model scores a prompt and is done, and its requests never
         // resume from a prefix (a restored prefix has no final hidden states
@@ -230,13 +231,20 @@ pub(crate) fn prefix_arena(
         // which is all the arena's states are to it.
         _ if served.features.reuse == PrefixReuse::Checkpoints => SnapshotArenaSize {
             intervals: 0,
-            states: checkpoints_for(
-                args.cache_ram,
-                host_available_bytes(),
-                workers,
-                bytes_per_state,
-                sequences * per_slot_context.div_ceil(retention_interval.max(1)),
-            ),
+            // Those the card has room for are there, in its VRAM budget. The
+            // rest are here if host memory was asked for as well.
+            states: if on_card > 0 && args.cache_ram.is_none() {
+                0
+            } else {
+                let boundaries = sequences * per_slot_context.div_ceil(retention_interval.max(1));
+                checkpoints_for(
+                    args.cache_ram,
+                    host_available_bytes(),
+                    workers,
+                    bytes_per_state,
+                    boundaries.saturating_sub(on_card),
+                )
+            },
         },
         Some(size::FULL_COVERAGE) => full_coverage,
         Some(budget) => for_budget(budget),
@@ -258,7 +266,7 @@ pub(crate) fn prefix_arena(
     }
     if served.features.reuse == PrefixReuse::Checkpoints {
         report_checkpoints(
-            arena.states,
+            (on_card, arena.states),
             sequences,
             workers,
             bytes_per_state,

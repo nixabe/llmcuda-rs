@@ -162,10 +162,9 @@ impl MuseGlimmerRuntime {
             }
             None => None,
         };
-        let (checkpoints, home) =
-            Home::choose(runtime.vram_checkpoints, runtime.snapshot_slots.states);
-        let buffers = (0..checkpoints)
-            .map(|_| MuseCheckpoint::new(&stream, &model, home))
+        let (on_card, in_host) = (runtime.vram_checkpoints, runtime.snapshot_slots.states);
+        let buffers = Home::of_each(on_card, in_host)
+            .map(|home| MuseCheckpoint::new(&stream, &model, home))
             .collect::<Result<_, _>>()?;
         let residents = Residents::new(
             Retention {
@@ -183,12 +182,12 @@ impl MuseGlimmerRuntime {
             mib(after_weights - at_start),
             mib(used()? - after_weights),
         );
-        if checkpoints > 0 {
+        if on_card + in_host > 0 {
             tracing::info!(
-                "device {device_ordinal} muse-glimmer: {checkpoints} checkpoints of {:.1} MiB in \
-                 {}, one every {} tokens",
+                "device {device_ordinal} muse-glimmer: checkpoints of {:.1} MiB, {}, one every \
+                 {} tokens",
                 mib(model.checkpoint_halves() as u64 * 2),
-                home.name(),
+                Home::describe(on_card, in_host),
                 runtime.retention_interval.max(1),
             );
         }

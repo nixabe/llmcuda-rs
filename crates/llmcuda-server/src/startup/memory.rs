@@ -214,6 +214,12 @@ pub(crate) fn prefix_arena(
         .at_most(full_coverage)
     };
 
+    // Its checkpoints are on the card, in the VRAM budget, and nothing else
+    // is kept here.
+    if served.features.reuse == PrefixReuse::Checkpoints && args.checkpoint_vram > 0 {
+        return SnapshotArenaSize::NONE;
+    }
+
     let arena = match args.cache_ram {
         // A decision model scores a prompt and is done, and its requests never
         // resume from a prefix (a restored prefix has no final hidden states

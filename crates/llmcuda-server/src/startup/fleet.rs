@@ -7,7 +7,7 @@ use llmcuda_cache::config::CacheConfig;
 use llmcuda_engine::backends::{self, Card, Fleet};
 use llmcuda_engine::models::VramPlan;
 use llmcuda_engine::models::images::ImageInput;
-use llmcuda_engine::{ServingConfig, WorkerPlan};
+use llmcuda_engine::{ServingConfig, WorkerPlan, snapshot_bytes_per_state};
 use llmcuda_model::{DeviceBackend, ModelConfig, budget};
 use llmcuda_sched::config::SchedulerConfig;
 use llmcuda_server::cli::Args;
@@ -249,6 +249,7 @@ fn bind(sized: &[Sized<'_>]) -> Workers {
             ..
         } = side;
         let first = !told.contains(&(*backend, context));
+        let vram_checkpoints = vram_checkpoints(side, context);
         told.push((*backend, context));
         let retention = cache.gdn_retention_interval() as usize;
         let arena = prefix_arena(args, served, context, retention, count, first);
@@ -261,7 +262,13 @@ fn bind(sized: &[Sized<'_>]) -> Workers {
         });
         workers.serving.push((
             served.model.clone(),
-            launch::serving(args, served, side.projector.as_deref(), arena),
+            launch::serving(
+                args,
+                served,
+                side.projector.as_deref(),
+                arena,
+                vram_checkpoints,
+            ),
         ));
     }
     workers
@@ -283,7 +290,42 @@ fn vram_plan(side: &Side, context: u32) -> Result<VramPlan, String> {
         vision_noted: false,
     };
     served.spec.plan_vram(&served.model, &options, &mut plan)?;
+    if side.args.checkpoint_vram > 0 {
+        let checkpoints = vram_checkpoints(side, context);
+        let each = snapshot_bytes_per_state(&served.model) as u64;
+        if checkpoints == 0 {
+            return Err(format!(
+                "--checkpoint-vram holds no checkpoint: one is {:.2} MiB",
+                each as f64 / (1024.0 * 1024.0)
+            ));
+        }
+        plan.budget.compute_buffer_bytes += checkpoints as u64 * each;
+        plan.notes.push(format!(
+            "checkpoints      {:.2} GiB on the card — {checkpoints} at {:.2} MiB, of the {} that \
+             cover every slot's context",
+            size::gib(checkpoints as u64 * each),
+            each as f64 / (1024.0 * 1024.0),
+            boundaries(side, context),
+        ));
+    }
     Ok(plan)
+}
+
+/// Retention boundaries of every slot of a worker with `context` positions.
+fn boundaries(side: &Side, context: u32) -> usize {
+    let slots = side.args.slots_per_worker.max(1);
+    let interval = side.cache.gdn_retention_interval().max(1);
+    slots as usize * (context / slots).div_ceil(interval) as usize
+}
+
+/// Checkpoints `--checkpoint-vram` buys on a card with `context` positions:
+/// no more than there are places to take one.
+fn vram_checkpoints(side: &Side, context: u32) -> usize {
+    let each = snapshot_bytes_per_state(&side.served.model).max(1) as u64;
+    let bought = side.args.checkpoint_vram / each;
+    usize::try_from(bought)
+        .unwrap_or(usize::MAX)
+        .min(boundaries(side, context))
 }
 
 /// The most context under the one asked for that fits `card`, in whole
@@ -411,6 +453,32 @@ mod tests {
             plan.budget.headroom_bytes(36 * GIB) >= 0
         };
         assert!(fits(context) && !fits(context + 6144));
+    }
+
+    #[test]
+    fn checkpoints_on_the_card_count_in_its_budget() {
+        let with = |budget| {
+            let mut side = on_cards(&[48]);
+            side.args.checkpoint_vram = budget;
+            side
+        };
+        let bytes = |side: &Side| {
+            vram_plan(side, 393_216)
+                .map(|plan| plan.budget.total_bytes())
+                .unwrap()
+        };
+        let none = with(0);
+        let each = snapshot_bytes_per_state(&none.served.model) as u64;
+        assert_eq!(vram_checkpoints(&none, 393_216), 0);
+        // What the budget holds, and no more than there are boundaries.
+        let some = with(10 * each + 1);
+        assert_eq!(vram_checkpoints(&some, 393_216), 10);
+        assert_eq!(bytes(&some), bytes(&none) + 10 * each);
+        let all = with(size::FULL_COVERAGE);
+        assert_eq!(vram_checkpoints(&all, 393_216), 192);
+        assert_eq!(bytes(&all), bytes(&none) + 192 * each);
+        // One that holds none is a mistake, not a way to keep none.
+        assert!(vram_plan(&with(each - 1), 393_216).is_err());
     }
 
     #[test]

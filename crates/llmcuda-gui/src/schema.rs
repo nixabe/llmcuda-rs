@@ -136,6 +136,7 @@ impl Section {
                 Section::Memory,
                 &[
                     "cache_ram",
+                    "checkpoint_vram",
                     "token_budget",
                     "prefill_chunk",
                     "prefill_slice",
@@ -192,6 +193,7 @@ fn label(id: &str, long: &str) -> String {
         "min_p" => "Min-p",
         "no_reasoning" => "Answer without reasoning",
         "cache_ram" => "Prefix cache RAM",
+        "checkpoint_vram" => "Checkpoints in VRAM",
         "token_budget" => "Token budget per step",
         "prefill_chunk" => "Prefill chunk",
         "prefill_slice" => "Prefill slice",
@@ -303,6 +305,7 @@ impl Field {
             "host_expert_layers" | "host_expert_cache" => |f| f.host_experts,
             "decision_max_tokens" => |f| f.decisions,
             "cache_ram" => |f| f.reuse != PrefixReuse::None,
+            "checkpoint_vram" => |f| f.vram_checkpoints,
             "no_jinja" => |f| !f.needs_template,
             "spec_dflash_batched" => |f| f.batched_drafts,
             "spec_dflash" => |f| f.drafters.trained,

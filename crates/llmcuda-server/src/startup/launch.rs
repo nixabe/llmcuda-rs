@@ -20,11 +20,12 @@ pub(crate) fn serving(
     served: &Served,
     projector: Option<&dyn ImageInput>,
     arena: SnapshotArenaSize,
+    vram_checkpoints: usize,
 ) -> ServingConfig {
     ServingConfig {
         prefill_chunk: args.prefill_chunk,
         snapshot_slots: arena,
-        vram_checkpoints: 0,
+        vram_checkpoints,
         speculation: served.speculation,
         dflash_gguf: args.spec_dflash.clone(),
         dflash_batched: args.spec_dflash_batched,

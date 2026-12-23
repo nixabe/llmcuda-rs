@@ -1476,8 +1476,9 @@ no off. The template writes the BOS itself.
   depend on the rows beside it.
 - **Serving**: `llmcuda_engine::models::muse_glimmer::serve`, the device thread's runtime
   for this architecture. Prefix reuse by `qwen4exp`'s route: an ended
-  sequence stays resident, with host checkpoints of its rings at the
-  retention boundaries it passed.
+  sequence stays resident, with checkpoints of its rings at the retention
+  boundaries it passed, in host memory or, with `--checkpoint-vram`
+  ([CLI.md](CLI.md#checkpoints)), on the card.
 - **Drafting**: a DFlash2 drafter (below), `llmcuda_engine::models::muse_glimmer::cuda::dflash2`.
 - **Images and video** (on CUDA): the perception encoder of
   `mmproj-Muse-Glimmer-1.5-30B-BF16.gguf` behind `--mmproj` (below),

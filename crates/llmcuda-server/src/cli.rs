@@ -292,6 +292,19 @@ pub struct Args {
     #[arg(long, env = "LLMCUDA_CACHE_RAM", value_parser = crate::size::parse_bytes)]
     pub cache_ram: Option<u64>,
 
+    /// Memory of each card for checkpoints of its sequences (e.g. 12GiB), in
+    /// place of host memory. muse-glimmer and qwen4exp only. It counts in
+    /// the VRAM budget; when it runs out a sequence keeps its newest
+    /// checkpoint and thins the earlier ones. 0, the default, keeps them in
+    /// host memory, out of --cache-ram
+    #[arg(
+        long,
+        env = "LLMCUDA_CHECKPOINT_VRAM",
+        default_value = "0",
+        value_parser = crate::size::parse_bytes
+    )]
+    pub checkpoint_vram: u64,
+
     /// Speculative decoder to run
     #[arg(long, value_enum, default_value_t = SpecType::None)]
     pub spec_type: SpecType,

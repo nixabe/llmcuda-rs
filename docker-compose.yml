@@ -89,6 +89,7 @@ services:
       # undersized arena is worse than a small one, so read the coverage line
       # preflight prints rather than guessing. See docs/CLI.md#--cache-ram.
       LLMCUDA_CACHE_RAM: ${LLMCUDA_CACHE_RAM:-full}
+      LLMCUDA_CHECKPOINT_VRAM: ${LLMCUDA_CHECKPOINT_VRAM:-0}
       LLMCUDA_MAX_STEP_MS: ${LLMCUDA_MAX_STEP_MS:-300}
       RUST_BACKTRACE: "1"
 

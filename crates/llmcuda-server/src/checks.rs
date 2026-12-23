@@ -86,6 +86,14 @@ pub(crate) fn refusal(
             |f| f.ngram_table_file,
         );
     }
+    if args.checkpoint_vram > 0 && !features.vram_checkpoints {
+        return only(
+            "cache",
+            "--checkpoint-vram",
+            "checkpoints in the card's memory",
+            |f| f.vram_checkpoints,
+        );
+    }
     drafting(args, features, name, only)
         .or_else(|| experts(args, config, features, only))
         .or_else(|| caches(args, features, name, only))
@@ -266,6 +274,12 @@ mod tests {
                 &["--cache-type-k", "q8_0"],
                 "together",
             ),
+            (
+                "qwen35moe",
+                Cuda,
+                &["--checkpoint-vram", "1GiB"],
+                "muse-glimmer",
+            ),
             ("qwen4exp", Cuda, &["--spec-type", "ngram"], "MTP"),
             ("qwen4exp", Cuda, &["--host-expert-layers", "2"], "no model"),
             ("qwen4exp", Cuda, &["--engram-table", "x"], "no model"),
@@ -301,6 +315,8 @@ mod tests {
             ("qwen4exp", Hip, &["--spec-type", "spec-dflash"]),
             ("qwen4exp", Hip, &["--host-expert-layers", "2"]),
             ("muse-glimmer", Cuda, &["--mmproj-on-demand"]),
+            ("muse-glimmer", Cuda, &["--checkpoint-vram", "12GiB"]),
+            ("qwen4exp", Hip, &["--checkpoint-vram", "1GiB"]),
             ("qwen35", Cuda, &["--spec-type", "ngram-map-k"]),
         ] {
             assert_eq!(refused(architecture, backend, flags), None, "{flags:?}");

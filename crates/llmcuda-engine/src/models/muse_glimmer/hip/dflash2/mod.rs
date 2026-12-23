@@ -42,6 +42,7 @@
 
 mod context;
 mod draft;
+mod layer;
 mod load;
 
 pub use context::{Injection, MAX_RUNS, MuseDraftContext};

@@ -66,6 +66,8 @@ pub mod backends;
 #[cfg(feature = "device")]
 pub mod cache;
 #[cfg(feature = "device")]
+pub(crate) mod device;
+#[cfg(feature = "device")]
 pub mod drafting;
 pub mod image;
 #[cfg(feature = "device")]
@@ -79,8 +81,6 @@ pub mod serving;
     not(feature = "qwen")
 ))]
 mod stage_profile;
-#[cfg(feature = "device")]
-pub(crate) mod viewslice;
 
 #[cfg(feature = "device")]
 pub use cache::snapshots::{

@@ -185,8 +185,9 @@ impl Qwen4Pass {
         // SAFETY: as `run_inner`'s: prefixes of buffers this pass owns,
         // never freed, not outliving this call; `discard` has no other
         // alias in use while its view is.
-        let mixed = unsafe { crate::viewslice::subslice(stream, &self.mixed, 0, t * n) };
-        let mut discard = unsafe { crate::viewslice::subslice(stream, &self.discard, 0, t * n) };
+        let mixed = unsafe { crate::device::viewslice::subslice(stream, &self.mixed, 0, t * n) };
+        let mut discard =
+            unsafe { crate::device::viewslice::subslice(stream, &self.discard, 0, t * n) };
         self.mix(
             stream,
             model,

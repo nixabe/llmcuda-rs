@@ -9,15 +9,12 @@
 
 use llmcuda_backend::Backend;
 
-use llmcuda_cuda::{Cuda, CudaHostBuffer};
-
 use std::sync::{Arc, Mutex};
-
-use cudarc::driver::CudaContext;
 
 use llmcuda_model::config::ModelConfig;
 
 use crate::cache::Saved;
+use crate::cache::pinned::Pinned;
 
 use crate::models::{self, SnapshotLayout};
 
@@ -37,7 +34,9 @@ pub enum StateError {
     #[cfg(feature = "qwen")]
     Attention(AttentionBlockError),
     /// The driver rejected a clear.
-    Driver(cudarc::driver::DriverError),
+    Driver(Box<dyn std::error::Error + Send + Sync>),
+    /// The snapshot is in another backend's memory.
+    OtherBackend,
     /// A host snapshot belongs to a different model geometry or is too long.
     SnapshotShape,
     /// Every preallocated host snapshot slot is still retained.
@@ -54,7 +53,8 @@ impl std::fmt::Display for StateError {
             Self::Gdn(e) => write!(f, "Gated DeltaNet state: {e}"),
             #[cfg(feature = "qwen")]
             Self::Attention(e) => write!(f, "key/value cache: {e}"),
-            Self::Driver(e) => write!(f, "CUDA driver error: {e}"),
+            Self::Driver(e) => write!(f, "device driver error: {e}"),
+            Self::OtherBackend => write!(f, "prefix snapshot is in another backend's memory"),
             Self::SnapshotShape => write!(f, "prefix snapshot does not match sequence geometry"),
             Self::SnapshotArenaExhausted => write!(f, "pinned snapshot arena is exhausted"),
             Self::SnapshotStateReleased => {
@@ -65,6 +65,13 @@ impl std::fmt::Display for StateError {
 }
 
 impl std::error::Error for StateError {}
+
+impl StateError {
+    /// A failure of whichever backend's driver.
+    pub(crate) fn driver(e: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self::Driver(Box::new(e))
+    }
+}
 
 #[cfg(feature = "qwen")]
 impl From<GdnBlockError> for StateError {
@@ -80,22 +87,22 @@ impl From<AttentionBlockError> for StateError {
     }
 }
 
-impl From<cudarc::driver::DriverError> for StateError {
-    fn from(e: cudarc::driver::DriverError) -> Self {
-        Self::Driver(e)
+impl From<crate::device::DeviceError> for StateError {
+    fn from(e: crate::device::DeviceError) -> Self {
+        Self::driver(e)
     }
 }
 
 pub(crate) struct HostGdnState {
-    pub(crate) conv: CudaHostBuffer<f32>,
-    pub(crate) recurrent: CudaHostBuffer<f32>,
+    pub(crate) conv: Pinned<f32>,
+    pub(crate) recurrent: Pinned<f32>,
 }
 
 /// Capacity for one attention layer's retention-interval delta. A snapshot
 /// can use a shorter prefix; its start and position determine the live length.
 pub(crate) struct HostKvPrefix {
-    pub k: CudaHostBuffer<u16>,
-    pub v: CudaHostBuffer<u16>,
+    pub(crate) k: Pinned<u16>,
+    pub(crate) v: Pinned<u16>,
 }
 
 /// One retention interval of attention key/value rows, every layer.
@@ -502,8 +509,8 @@ pub(crate) struct SnapshotArena {
 }
 
 impl SnapshotArena {
-    pub(crate) fn new(
-        ctx: &Arc<CudaContext>,
+    pub(crate) fn new<B: Backend>(
+        device: &B::Device,
         config: &ModelConfig,
         retention_interval: usize,
         size: SnapshotArenaSize,
@@ -514,8 +521,10 @@ impl SnapshotArena {
             let mut attention = Vec::with_capacity(layout.attention_layers);
             for _ in 0..layout.attention_layers {
                 // SAFETY: capture initializes the used prefix before publication.
-                let k = unsafe { Cuda::alloc_host(ctx, layout.positions * layout.k_row)? };
-                let v = unsafe { Cuda::alloc_host(ctx, layout.positions * layout.v_row)? };
+                let k = unsafe { Pinned::new::<B>(device, layout.positions * layout.k_row) }
+                    .map_err(StateError::driver)?;
+                let v = unsafe { Pinned::new::<B>(device, layout.positions * layout.v_row) }
+                    .map_err(StateError::driver)?;
                 attention.push(HostKvPrefix { k, v });
             }
             buffers.push(SnapshotBuffers { attention });
@@ -525,8 +534,10 @@ impl SnapshotArena {
             let mut gdn = Vec::with_capacity(layout.gdn_layers);
             for _ in 0..layout.gdn_layers {
                 // SAFETY: capture initializes both buffers before publication.
-                let conv = unsafe { Cuda::alloc_host(ctx, layout.conv_elements)? };
-                let recurrent = unsafe { Cuda::alloc_host(ctx, layout.recurrent_elements)? };
+                let conv = unsafe { Pinned::new::<B>(device, layout.conv_elements) }
+                    .map_err(StateError::driver)?;
+                let recurrent = unsafe { Pinned::new::<B>(device, layout.recurrent_elements) }
+                    .map_err(StateError::driver)?;
                 gdn.push(HostGdnState { conv, recurrent });
             }
             states.push(StateBuffers { gdn });

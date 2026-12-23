@@ -11,11 +11,11 @@
 //! q8_0): the sequence that resumes may hold rings of another size, or
 //! none.
 
+use crate::device::Device;
 use llmcuda_backend::Backend;
-use llmcuda_cuda::Cuda;
 use std::sync::Arc;
 
-use cudarc::driver::{CudaSlice, CudaStream};
+use crate::device::{Buffer, Stream};
 
 use super::{InklingModel, InklingState};
 use crate::cache::SequenceSave;
@@ -49,7 +49,7 @@ const WORD: usize = size_of::<u16>();
 
 impl InklingState {
     /// The carries of one slot, in the order a snapshot stores them.
-    fn carries(slot: &super::SlotState) -> [&CudaSlice<f32>; 4] {
+    fn carries(slot: &super::SlotState) -> [&Buffer<f32>; 4] {
         [
             &slot.k_carry,
             &slot.v_carry,
@@ -60,7 +60,7 @@ impl InklingState {
 }
 
 impl SequenceSave for InklingState {
-    type With<'a> = (&'a Arc<CudaStream>, &'a InklingModel);
+    type With<'a> = (&'a Arc<Stream>, &'a InklingModel);
     type Saved = SequenceSnapshot;
     type Error = StateError;
 
@@ -93,36 +93,43 @@ impl SequenceSave for InklingState {
             let mut full = intervals.iter_mut();
             for (index, (slot, host)) in self.slots.iter().zip(states.iter_mut()).enumerate() {
                 let carries = Self::carries(slot);
-                if Cuda::host_len(&host.conv) != carries.iter().map(|c| c.len()).sum::<usize>() {
+                if host.conv.len() != carries.iter().map(|c| c.len()).sum::<usize>() {
                     return Err(StateError::SnapshotShape);
                 }
                 let mut at = 0;
                 for carry in carries {
-                    Cuda::copy_to_pinned(stream, carry, 0, &mut host.conv, at, carry.len())?;
+                    Device::copy_to_pinned(
+                        stream,
+                        carry,
+                        0,
+                        host.conv.on_mut::<Device>()?,
+                        at,
+                        carry.len(),
+                    )?;
                     at += carry.len();
                 }
                 // A cache row's width in binary16-sized units: q8_0 rows
                 // are narrower, and a snapshot holds them as the cache does.
                 let kv = slot.width;
                 if model.k.is_sliding(model.k.slot_layer(layers, index as u32)) {
-                    if Cuda::host_len(&host.recurrent) != window * kv {
+                    if host.recurrent.len() != window * kv {
                         return Err(StateError::SnapshotShape);
                     }
                     let first = position.saturating_sub(window);
                     // The f32 buffer is used as binary16-sized units: twice
                     // the length, the same bytes.
                     for (half, cache) in [&slot.k, &slot.v].into_iter().enumerate() {
-                        let rows = Cuda::address(cache, stream);
+                        let rows = Device::address(cache, stream);
                         for (row, at, len) in runs(slot.ring, first, position) {
                             assert!((row + len) * kv <= cache.len());
                             let to = (half * window + at - first) * kv;
                             // SAFETY: the run was just checked to lie inside
                             // `cache`, which outlives this stream's work.
                             unsafe {
-                                Cuda::copy_to_pinned_raw(
+                                Device::copy_to_pinned_raw(
                                     stream,
                                     rows.element::<u16>(row * kv),
-                                    &mut host.recurrent,
+                                    host.recurrent.on_mut::<Device>()?,
                                     to * WORD,
                                     len * kv * WORD,
                                 )
@@ -133,17 +140,24 @@ impl SequenceSave for InklingState {
                     let prefix = full.next().ok_or(StateError::SnapshotShape)?;
                     let elements = (position - start) * kv;
                     for (cache, host) in [(&slot.k, &mut prefix.k), (&slot.v, &mut prefix.v)] {
-                        if elements > Cuda::host_len(&*host) {
+                        if elements > host.len() {
                             return Err(StateError::SnapshotShape);
                         }
-                        Cuda::copy_to_pinned(stream, cache, start * kv, host, 0, elements)?;
+                        Device::copy_to_pinned(
+                            stream,
+                            cache,
+                            start * kv,
+                            host.on_mut::<Device>()?,
+                            0,
+                            elements,
+                        )?;
                     }
                 }
             }
             if full.next().is_some() {
                 return Err(StateError::SnapshotShape);
             }
-            Cuda::synchronize(stream)?;
+            Device::synchronize(stream)?;
             Ok(())
         })
     }
@@ -175,12 +189,19 @@ impl SequenceSave for InklingState {
                     let kv = slot.width;
                     let elements = (end - start) * kv;
                     for (cache, host) in [(&mut slot.k, &prefix.k), (&mut slot.v, &prefix.v)] {
-                        if elements > Cuda::host_len(host) || end * kv > cache.len() {
+                        if elements > host.len() || end * kv > cache.len() {
                             return Err(StateError::SnapshotShape);
                         }
                         // Capture initialized this prefix; the host buffer
                         // orders the read after it.
-                        Cuda::copy_from_pinned(stream, host, 0, cache, start * kv, elements)?;
+                        Device::copy_from_pinned(
+                            stream,
+                            host.on::<Device>()?,
+                            0,
+                            cache,
+                            start * kv,
+                            elements,
+                        )?;
                     }
                 }
                 if full.next().is_some() {
@@ -202,31 +223,38 @@ impl SequenceSave for InklingState {
                         &mut slot.ffn_carry,
                     ] {
                         let len = carry.len();
-                        if at + len > Cuda::host_len(&host.conv) {
+                        if at + len > host.conv.len() {
                             return Err(StateError::SnapshotShape);
                         }
-                        Cuda::copy_from_pinned(stream, &host.conv, at, carry, 0, len)?;
+                        Device::copy_from_pinned(
+                            stream,
+                            host.conv.on::<Device>()?,
+                            at,
+                            carry,
+                            0,
+                            len,
+                        )?;
                         at += len;
                     }
                     if !sliding(index) {
                         continue;
                     }
                     let kv = slot.width;
-                    if Cuda::host_len(&host.recurrent) != window * kv {
+                    if host.recurrent.len() != window * kv {
                         return Err(StateError::SnapshotShape);
                     }
                     let first = position.saturating_sub(window);
                     let ring = slot.ring;
                     for (half, cache) in [&mut slot.k, &mut slot.v].into_iter().enumerate() {
-                        let rows = Cuda::address(cache, stream);
+                        let rows = Device::address(cache, stream);
                         for (row, at, len) in runs(ring, first, position) {
                             assert!((row + len) * kv <= cache.len());
                             let from = (half * window + at - first) * kv;
                             // SAFETY: as in `snapshot`, for the destination.
                             unsafe {
-                                Cuda::copy_from_pinned_raw(
+                                Device::copy_from_pinned_raw(
                                     stream,
-                                    &host.recurrent,
+                                    host.recurrent.on::<Device>()?,
                                     from * WORD,
                                     rows.element::<u16>(row * kv),
                                     len * kv * WORD,
@@ -235,7 +263,7 @@ impl SequenceSave for InklingState {
                         }
                     }
                 }
-                Cuda::synchronize(stream)?;
+                Device::synchronize(stream)?;
                 Ok(())
             },
         )?;

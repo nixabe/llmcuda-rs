@@ -72,10 +72,10 @@ use cudarc::driver::{CudaSlice, CudaStream, DriverError};
 
 use llmcuda_cuda::kernels::layer_ops::LayerOpsError;
 
+use crate::device::viewslice::subslice;
 use crate::models::qwen35moe::block::gdn::{
     GdnBlock, GdnBlockError, GdnGeometry, GdnLayerInt8, GdnLayerWeights, GdnState,
 };
-use crate::viewslice::subslice;
 
 /// Something went wrong running a snapshotted Gated DeltaNet layer.
 #[derive(Debug)]

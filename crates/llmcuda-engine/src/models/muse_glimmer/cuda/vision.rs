@@ -552,8 +552,8 @@ impl MuseVisionForward {
         // buffers are borrowed.
         let (from, mut to) = unsafe {
             (
-                crate::viewslice::subslice(&self.stream, src, src_at, n),
-                crate::viewslice::subslice(&self.stream, dst, dst_at, n),
+                crate::device::viewslice::subslice(&self.stream, src, src_at, n),
+                crate::device::viewslice::subslice(&self.stream, dst, dst_at, n),
             )
         };
         self.kernels.to_f32(&self.stream, &from, &mut to, n)?;
@@ -685,7 +685,7 @@ impl MuseVisionForward {
             // frames of `max_patches >= rows` patches, and is read only by
             // the launch below, ordered on `stream` with the buffer alive.
             let second = unsafe {
-                crate::viewslice::subslice(
+                crate::device::viewslice::subslice(
                     stream,
                     &d.patches_in,
                     rows * patch_len,

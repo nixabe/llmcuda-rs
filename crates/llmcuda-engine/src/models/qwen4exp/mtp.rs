@@ -10,9 +10,9 @@
 
 use std::sync::Arc;
 
-use cudarc::driver::{CudaSlice, CudaStream};
+use crate::device::Device;
+use crate::device::{Buffer, Stream};
 use llmcuda_backend::Backend;
-use llmcuda_cuda::Cuda;
 
 use super::{Qwen4Error, Qwen4Model, Qwen4State, err};
 
@@ -20,11 +20,11 @@ use super::{Qwen4Error, Qwen4Model, Qwen4State, err};
 pub(super) struct MtpState {
     /// The trunk's residual at the last kept position: the next row's `h`.
     /// Carried, and checkpointed.
-    pub(super) pending: CudaSlice<f32>,
+    pub(super) pending: Buffer<f32>,
     /// A chain's last output residual.
-    pub(super) chain: CudaSlice<f32>,
+    pub(super) chain: Buffer<f32>,
     /// The block's open indexer block as a chain found it.
-    pub(super) carry: CudaSlice<f32>,
+    pub(super) carry: Buffer<f32>,
     /// Whether the block's caches hold every kept position.
     live: bool,
 }
@@ -33,14 +33,14 @@ pub(super) struct MtpState {
 /// the n-gram window.
 #[derive(Default)]
 pub(super) struct Held {
-    buffers: Vec<CudaSlice<f32>>,
+    buffers: Vec<Buffer<f32>>,
     position: usize,
     recent: Vec<u32>,
 }
 
 impl MtpState {
-    pub(super) fn new(stream: &Arc<CudaStream>, model: &Qwen4Model) -> Result<Self, Qwen4Error> {
-        let f = |len: usize| Cuda::alloc_zeros::<f32>(stream, len).map_err(err);
+    pub(super) fn new(stream: &Arc<Stream>, model: &Qwen4Model) -> Result<Self, Qwen4Error> {
+        let f = |len: usize| Device::alloc_zeros::<f32>(stream, len).map_err(err);
         let wide = model.streams().wide();
         Ok(Self {
             pending: f(wide)?,
@@ -72,10 +72,10 @@ impl Qwen4State {
     /// Make the copies [`Self::hold`] keeps, one a carried buffer: when the
     /// sequence is admitted, so that a step allocates nothing. For a state
     /// a drafter will run windows over; any other never holds.
-    pub(super) fn make_held(&mut self, stream: &Arc<CudaStream>) -> Result<(), Qwen4Error> {
+    pub(super) fn make_held(&mut self, stream: &Arc<Stream>) -> Result<(), Qwen4Error> {
         let mut held = Vec::new();
         self.each_carried(&mut |buffer| {
-            held.push(Cuda::alloc_zeros::<f32>(stream, buffer.len()).map_err(err)?);
+            held.push(Device::alloc_zeros::<f32>(stream, buffer.len()).map_err(err)?);
             Ok(())
         })?;
         self.held.buffers = held;
@@ -92,14 +92,14 @@ impl Qwen4State {
     /// it advances, to come back to with [`Self::take_back`]: before a
     /// pass over tokens that may not all be kept. The copies are made with
     /// the state (`make_held`).
-    pub fn hold(&mut self, stream: &Arc<CudaStream>) -> Result<(), Qwen4Error> {
+    pub fn hold(&mut self, stream: &Arc<Stream>) -> Result<(), Qwen4Error> {
         let mut held = std::mem::take(&mut self.held.buffers);
         let mut at = 0usize;
         let copied = self.each_carried(&mut |buffer| {
             if at == held.len() {
-                held.push(Cuda::alloc_zeros::<f32>(stream, buffer.len()).map_err(err)?);
+                held.push(Device::alloc_zeros::<f32>(stream, buffer.len()).map_err(err)?);
             }
-            Cuda::copy(stream, buffer, 0, &mut held[at], 0, buffer.len()).map_err(err)?;
+            Device::copy(stream, buffer, 0, &mut held[at], 0, buffer.len()).map_err(err)?;
             at += 1;
             Ok(())
         });
@@ -112,14 +112,14 @@ impl Qwen4State {
 
     /// Go back to what [`Self::hold`] kept. The caches keep their rows,
     /// which are written again as the sequence advances.
-    pub fn take_back(&mut self, stream: &Arc<CudaStream>) -> Result<(), Qwen4Error> {
+    pub fn take_back(&mut self, stream: &Arc<Stream>) -> Result<(), Qwen4Error> {
         let held = std::mem::take(&mut self.held.buffers);
         let mut at = 0usize;
         let copied = self.each_carried_mut(&mut |buffer| {
             let Some(from) = held.get(at) else {
                 return Err(err("nothing was held"));
             };
-            Cuda::copy(stream, from, 0, buffer, 0, from.len()).map_err(err)?;
+            Device::copy(stream, from, 0, buffer, 0, from.len()).map_err(err)?;
             at += 1;
             Ok(())
         });

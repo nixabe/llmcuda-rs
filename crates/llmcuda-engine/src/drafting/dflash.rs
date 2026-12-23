@@ -56,9 +56,9 @@ use llmcuda_gguf::{GgmlType, GgufFile};
 use llmcuda_model::dflash::{DFlashConfig, DFlashRole, DFlashWeightSchema};
 use llmcuda_model::weights::Role;
 
+use crate::device::viewslice::subslice;
 use crate::models::qwen35moe::block::attention::KvCache;
 use crate::models::qwen35moe::weights::DeviceWeights;
-use crate::viewslice::subslice;
 
 const EMBED_THREADS: u32 = 256;
 

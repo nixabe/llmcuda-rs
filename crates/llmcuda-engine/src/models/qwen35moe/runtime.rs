@@ -365,7 +365,7 @@ impl Qwen35MoeRuntime {
         let stream = Cuda::new_stream(&ctx)?;
 
         let snapshot_arena =
-            SnapshotArena::new(&ctx, &config, retention_interval.max(1), snapshot_slots)?;
+            SnapshotArena::new::<Cuda>(&ctx, &config, retention_interval.max(1), snapshot_slots)?;
         debug!(
             device = device_ordinal,
             intervals = snapshot_arena.capacity(),
@@ -795,8 +795,7 @@ impl Qwen35MoeRuntime {
         let merge = vision.config().spatial_merge;
         let hidden = vision.config().projection_dim as usize;
         let total: usize = images.iter().map(|i| i.placement.tokens()).sum();
-        let embeds =
-            Cuda::alloc_zeros::<f32>(&self.stream, total * hidden).map_err(RuntimeError::Driver)?;
+        let embeds = Cuda::alloc_zeros::<f32>(&self.stream, total * hidden)?;
         let mut row = 0usize;
         for img in images {
             let (mh, mw) = (img.image.grid_h / merge, img.image.grid_w / merge);
@@ -812,10 +811,11 @@ impl Qwen35MoeRuntime {
             let n = img.placement.tokens() * hidden;
             // SAFETY: `out` holds at least `n` floats (the tower checked the
             // patch budget) and `embeds` was sized to the placement total.
-            let src = unsafe { crate::viewslice::subslice(&self.stream, out, 0, n) };
-            let mut dst =
-                unsafe { crate::viewslice::subslice(&self.stream, &embeds, row * hidden, n) };
-            Cuda::copy_all(&self.stream, &*src, &mut *dst).map_err(RuntimeError::Driver)?;
+            let src = unsafe { crate::device::viewslice::subslice(&self.stream, out, 0, n) };
+            let mut dst = unsafe {
+                crate::device::viewslice::subslice(&self.stream, &embeds, row * hidden, n)
+            };
+            Cuda::copy_all(&self.stream, &*src, &mut *dst)?;
             row += img.placement.tokens();
         }
         Ok(Some(embeds))
@@ -1161,7 +1161,7 @@ impl Qwen35MoeRuntime {
             // allocated with; `w * hidden` is within `h`'s largest-shape
             // allocation.
             let pos_views: SmallVec<[_; 3]> = (0..w)
-                .map(|r| unsafe { crate::viewslice::subslice(&stream, positions, r, 1) })
+                .map(|r| unsafe { crate::device::viewslice::subslice(&stream, positions, r, 1) })
                 .collect();
             let pos_refs: SmallVec<[&cudarc::driver::CudaSlice<i32>; 3]> =
                 pos_views.iter().map(|view| &**view).collect();
@@ -1176,7 +1176,8 @@ impl Qwen35MoeRuntime {
                 })
                 .collect();
             let sampled = {
-                let h_view = unsafe { crate::viewslice::subslice(&stream, h, 0, w * hidden) };
+                let h_view =
+                    unsafe { crate::device::viewslice::subslice(&stream, h, 0, w * hidden) };
                 block.forward_batch_decode(
                     &stream,
                     &toks,
@@ -1697,9 +1698,9 @@ impl Qwen35MoeRuntime {
         // SAFETY: element 0 of `positions` (len `max_batch >= 1`) and the
         // first `width * hidden` elements of `h` (sized for the largest
         // shape) — both in bounds by construction.
-        let mut pos0 = unsafe { crate::viewslice::subslice(stream, positions, 0, 1) };
+        let mut pos0 = unsafe { crate::device::viewslice::subslice(stream, positions, 0, 1) };
         Cuda::copy_from_host(stream, &[start as i32], &mut *pos0, 0)?;
-        let h_view = unsafe { crate::viewslice::subslice(stream, h, 0, width * hidden) };
+        let h_view = unsafe { crate::device::viewslice::subslice(stream, h, 0, width * hidden) };
         let index = shapes
             .iter()
             .position(|(t, _)| *t == width)

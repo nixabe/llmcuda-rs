@@ -7,35 +7,35 @@
 //! or two projection packs, keys and values into the cache, attention, the
 //! output projection, everything up to the routing, the two expert
 //! projections, and the tail. The contractions are the decode GEMM
-//! ([`llmcuda_cuda::kernels::inkling::DecodeGemm`]): the arithmetic class of
+//! ([`crate::device::kernels::inkling::DecodeGemm`]): the arithmetic class of
 //! the prefill path — binary16 activations, the binary16 of each stored
 //! weight, fp32 accumulation — in a different summation order, so the two
 //! paths agree to rounding and not to the bit.
 
+use crate::device::Device;
 use llmcuda_backend::Backend;
-use llmcuda_cuda::Cuda;
 use std::sync::Arc;
 
-use cudarc::driver::{CudaSlice, CudaStream};
-use llmcuda_cuda::kernels::hgemm::{
+use crate::device::kernels::hgemm::{
     HalfWeight, Q8_RECORD_ROWS, Q8_RECORDS, bf16_half_exponent, q8_records,
 };
-use llmcuda_cuda::kernels::inkling::{
+use crate::device::kernels::inkling::{
     ControlWeights, DEC_ATTN_PARTS, DEC_ROW_POINTERS, DG_BLOCK_ROWS, DG_MAX_ROWS, DecodeWindow,
     ProjOffsets,
 };
+use crate::device::{Buffer, Stream};
 use llmcuda_gguf::GgmlType;
 use llmcuda_model::ModelConfig;
 
 use super::{Dense, ExpertStack, InklingModel, InklingState, Loader, Res, bad};
-use crate::viewslice::subslice;
+use crate::device::viewslice::subslice;
 
 /// The split-Q8_0 projections of one layer, stacked: `[rows][n]`, in
 /// records where the backend contracts them, each projection then starting
 /// a tile.
 struct PackQ8 {
-    q: CudaSlice<i8>,
-    scales: CudaSlice<u16>,
+    q: Buffer<i8>,
+    scales: Buffer<u16>,
     records: bool,
     rows: usize,
     b1: usize,
@@ -44,7 +44,7 @@ struct PackQ8 {
 
 /// The bf16 projections of one layer, stacked.
 struct PackBf16 {
-    bytes: CudaSlice<u8>,
+    bytes: Buffer<u8>,
     exponent: i32,
     rows: usize,
     b1: usize,
@@ -52,7 +52,7 @@ struct PackBf16 {
 }
 
 /// A loop controller's weights as fp32: down, gain, forget.
-type ControlF32 = [CudaSlice<f32>; 3];
+type ControlF32 = [Buffer<f32>; 3];
 
 /// One layer's attention projections packed for the decode GEMM, and the
 /// small tensors the fused kernels read in one piece.
@@ -69,7 +69,7 @@ pub(super) struct DecodeLayer {
     placed: Vec<(bool, usize)>,
     offsets: ProjOffsets,
     /// `[1 or 3][n]`.
-    norms: CudaSlice<f32>,
+    norms: Buffer<f32>,
     /// The Q, K and V controllers, each tensor the three concatenated.
     ctrl_qkv: Option<ControlF32>,
     ctrl_ffn: Option<ControlF32>,
@@ -91,7 +91,7 @@ impl DecodeLayer {
     /// projection is not in that pack.
     pub(super) fn q8_rows(
         &self,
-        stream: &Arc<CudaStream>,
+        stream: &Arc<Stream>,
         index: usize,
         rows: usize,
         n: usize,
@@ -238,8 +238,8 @@ impl DecodeLayer {
                 (q8_q, q8_s) = q8_records(&q8_q, &q8_s, q8_rows, n);
             }
             Some(PackQ8 {
-                q: Cuda::upload(l.stream, &q8_q)?,
-                scales: Cuda::upload(l.stream, &q8_s)?,
+                q: Device::upload(l.stream, &q8_q)?,
+                scales: Device::upload(l.stream, &q8_s)?,
                 records,
                 rows: q8_rows,
                 b1: q8_bounds[0],
@@ -251,7 +251,7 @@ impl DecodeLayer {
         let bf16 = if bf_rows > 0 {
             Some(PackBf16 {
                 exponent: bf16_half_exponent(&bf),
-                bytes: Cuda::upload(l.stream, &bf)?,
+                bytes: Device::upload(l.stream, &bf)?,
                 rows: bf_rows,
                 b1: bf_bounds[0],
                 b2: bf_bounds[1],
@@ -290,9 +290,9 @@ impl DecodeLayer {
             }
             l.bytes += parts.iter().map(|p| p.len() * 4).sum::<usize>();
             Ok([
-                Cuda::upload(l.stream, &parts[0])?,
-                Cuda::upload(l.stream, &parts[1])?,
-                Cuda::upload(l.stream, &parts[2])?,
+                Device::upload(l.stream, &parts[0])?,
+                Device::upload(l.stream, &parts[1])?,
+                Device::upload(l.stream, &parts[2])?,
             ])
         };
         let looped = (k.loop_start..k.loop_end).contains(&layer);
@@ -304,7 +304,7 @@ impl DecodeLayer {
             bf16,
             placed,
             offsets,
-            norms: Cuda::upload(l.stream, &norms)?,
+            norms: Device::upload(l.stream, &norms)?,
             ctrl_qkv,
             ctrl_ffn,
         })
@@ -320,7 +320,7 @@ fn control(c: &ControlF32, rank: usize) -> ControlWeights<'_> {
     }
 }
 
-fn stack_of(e: &super::Experts) -> (HalfWeight<'_>, Option<&CudaSlice<f32>>) {
+fn stack_of(e: &super::Experts) -> (HalfWeight<'_>, Option<&Buffer<f32>>) {
     e.half()
 }
 
@@ -412,17 +412,13 @@ struct Windows {
 
 impl InklingDecode {
     /// Allocate for steps of exactly `rows` sequences.
-    pub fn new(model: &Arc<InklingModel>, stream: &Arc<CudaStream>, rows: usize) -> Res<Self> {
+    pub fn new(model: &Arc<InklingModel>, stream: &Arc<Stream>, rows: usize) -> Res<Self> {
         Self::build(model, stream, rows, false, &mut super::Carve::Own)
     }
 
     /// Allocate for steps of exactly `rows` rows that may be several
     /// consecutive positions of one sequence ([`Self::step_windows`]).
-    pub fn with_windows(
-        model: &Arc<InklingModel>,
-        stream: &Arc<CudaStream>,
-        rows: usize,
-    ) -> Res<Self> {
+    pub fn with_windows(model: &Arc<InklingModel>, stream: &Arc<Stream>, rows: usize) -> Res<Self> {
         Self::build(model, stream, rows, true, &mut super::Carve::Own)
     }
 
@@ -437,7 +433,7 @@ impl InklingDecode {
     /// read, and a windowed step committed, before then. A server does.
     pub fn family(
         model: &Arc<InklingModel>,
-        stream: &Arc<CudaStream>,
+        stream: &Arc<Stream>,
         widest: usize,
         windows: bool,
     ) -> Res<Vec<Self>> {
@@ -449,7 +445,7 @@ impl InklingDecode {
 
     fn build(
         model: &Arc<InklingModel>,
-        stream: &Arc<CudaStream>,
+        stream: &Arc<Stream>,
         rows: usize,
         windows: bool,
         carve: &mut super::Carve<'_>,
@@ -575,7 +571,7 @@ impl InklingDecode {
         }
     }
 
-    fn mark(&mut self, stream: &Arc<CudaStream>, stage: &'static str) -> Res {
+    fn mark(&mut self, stream: &Arc<Stream>, stage: &'static str) -> Res {
         match self.profile.as_mut() {
             Some(p) => p.mark(stream, stage),
             None => Ok(()),
@@ -583,26 +579,26 @@ impl InklingDecode {
     }
 
     /// The final normalized hidden states of the last step, `[rows][n]`.
-    pub fn hidden(&self) -> &CudaSlice<f32> {
+    pub fn hidden(&self) -> &Buffer<f32> {
         &self.final_norm
     }
 
     /// The hidden states of the last step the model was told to keep
     /// (`InklingModel::keep_features`), `[taps][rows][n]`, a row a step
     /// row.
-    pub fn features(&self) -> Option<&CudaSlice<f32>> {
+    pub fn features(&self) -> Option<&Buffer<f32>> {
         self.features.as_deref()
     }
 
     /// The logits [`Self::logits`] last computed, `[rows][vocab]`.
-    pub fn head_logits(&self) -> &CudaSlice<f32> {
+    pub fn head_logits(&self) -> &Buffer<f32> {
         &self.head_logits
     }
 
     #[allow(clippy::too_many_lines)]
     fn layer(
         &mut self,
-        stream: &Arc<CudaStream>,
+        stream: &Arc<Stream>,
         slot: usize,
         layer_index: usize,
         live: &mut usize,
@@ -908,7 +904,7 @@ impl InklingDecode {
 
         self.mark(stream, "routing")?;
         if let Some(log) = self.route_log.as_mut() {
-            log.extend(Cuda::download(stream, &self.ids)?);
+            log.extend(Device::download(stream, &self.ids)?);
         }
         let pairs = rows * topk;
         let (w, escale) = stack_of(&layer.gate_up);
@@ -965,7 +961,7 @@ impl InklingDecode {
     /// hidden states in [`Self::hidden`].
     pub fn step(
         &mut self,
-        stream: &Arc<CudaStream>,
+        stream: &Arc<Stream>,
         states: &mut [&mut InklingState],
         tokens: &[i32],
     ) -> Res {
@@ -987,7 +983,7 @@ impl InklingDecode {
     /// past that are overwritten before anything reads them.
     pub fn step_windows(
         &mut self,
-        stream: &Arc<CudaStream>,
+        stream: &Arc<Stream>,
         states: &mut [&mut InklingState],
         lens: &[usize],
         tokens: &[i32],
@@ -1009,7 +1005,7 @@ impl InklingDecode {
     /// rows (at least one) and advances by that many positions.
     pub fn commit(
         &mut self,
-        stream: &Arc<CudaStream>,
+        stream: &Arc<Stream>,
         states: &mut [&mut InklingState],
         keep: &[usize],
     ) -> Res {
@@ -1032,7 +1028,7 @@ impl InklingDecode {
             w.host_keep[row] = *kept as i32;
             row += len;
         }
-        Cuda::copy_from_host(stream, &w.host_keep, &mut w.keep, 0)?;
+        Device::copy_from_host(stream, &w.host_keep, &mut w.keep, 0)?;
         model.dec.commit(
             stream,
             &self.ptrs,
@@ -1055,7 +1051,7 @@ impl InklingDecode {
     /// step in flight holds windows.
     fn window<'a>(
         windows: Option<&'a Windows>,
-        stream: &Arc<CudaStream>,
+        stream: &Arc<Stream>,
         slot: usize,
         rows: usize,
         kv: usize,
@@ -1064,7 +1060,7 @@ impl InklingDecode {
         let plane = (slot * rows * w.width * size_of::<f32>()) as u64;
         Some(DecodeWindow {
             offsets: &w.offsets,
-            save: Cuda::address(&w.save, stream).raw() + plane,
+            save: Device::address(&w.save, stream).raw() + plane,
             width: w.width,
             kv,
         })
@@ -1074,7 +1070,7 @@ impl InklingDecode {
     /// many consecutive rows of each. Positions are left where they were.
     fn run(
         &mut self,
-        stream: &Arc<CudaStream>,
+        stream: &Arc<Stream>,
         states: &mut [&mut InklingState],
         lens: Option<&[usize]>,
         tokens: &[i32],
@@ -1122,17 +1118,17 @@ impl InklingDecode {
                         ));
                     }
                     let at = (slot * rows + row) * DEC_ROW_POINTERS;
-                    self.host_ptrs[at] = Cuda::address(&s.k, stream).raw();
-                    self.host_ptrs[at + 1] = Cuda::address(&s.v, stream).raw();
-                    self.host_ptrs[at + 2] = Cuda::address(&s.k_carry, stream).raw();
-                    self.host_ptrs[at + 3] = Cuda::address(&s.v_carry, stream).raw();
-                    self.host_ptrs[at + 4] = Cuda::address(&s.attn_carry, stream).raw();
-                    self.host_ptrs[at + 5] = Cuda::address(&s.ffn_carry, stream).raw();
+                    self.host_ptrs[at] = Device::address(&s.k, stream).raw();
+                    self.host_ptrs[at + 1] = Device::address(&s.v, stream).raw();
+                    self.host_ptrs[at + 2] = Device::address(&s.k_carry, stream).raw();
+                    self.host_ptrs[at + 3] = Device::address(&s.v_carry, stream).raw();
+                    self.host_ptrs[at + 4] = Device::address(&s.attn_carry, stream).raw();
+                    self.host_ptrs[at + 5] = Device::address(&s.ffn_carry, stream).raw();
                     if s.q8 {
                         let stage = (row * kv_width * size_of::<u16>()) as u64;
-                        self.host_ptrs_w[at] = Cuda::address(&self.k_stage, stream).raw() + stage;
+                        self.host_ptrs_w[at] = Device::address(&self.k_stage, stream).raw() + stage;
                         self.host_ptrs_w[at + 1] =
-                            Cuda::address(&self.v_stage, stream).raw() + stage;
+                            Device::address(&self.v_stage, stream).raw() + stage;
                         self.host_ptrs_w[at + 2..at + 6]
                             .copy_from_slice(&self.host_ptrs[at + 2..at + 6]);
                     }
@@ -1156,13 +1152,14 @@ impl InklingDecode {
             for (state, &len) in states.iter().zip(lens) {
                 let mut at = 0;
                 while at < len {
-                    let keys = llmcuda_cuda::kernels::inkling::InklingDecodeKernels::full_span_keys(
-                        state.position + at,
-                    );
+                    let keys =
+                        crate::device::kernels::inkling::InklingDecodeKernels::full_span_keys(
+                            state.position + at,
+                        );
                     let mut count = 1;
                     while at + count < len
                         && count < cap
-                        && llmcuda_cuda::kernels::inkling::InklingDecodeKernels::full_span_keys(
+                        && crate::device::kernels::inkling::InklingDecodeKernels::full_span_keys(
                             state.position + at + count,
                         ) == keys
                     {
@@ -1173,25 +1170,25 @@ impl InklingDecode {
                 }
                 row += len;
             }
-            Cuda::copy_from_host(stream, &self.host_packs, &mut self.packs, 0)?;
+            Device::copy_from_host(stream, &self.host_packs, &mut self.packs, 0)?;
         }
         if let Some(w) = self.windows.as_mut() {
             // Marks the step in flight as one of windows for `layer`.
             w.lens.clear();
             if let Some(lens) = lens {
                 w.lens.extend_from_slice(lens);
-                Cuda::copy_from_host(stream, &w.host_offsets, &mut w.offsets, 0)?;
+                Device::copy_from_host(stream, &w.host_offsets, &mut w.offsets, 0)?;
             }
         }
         if let Some(p) = self.profile.as_mut() {
             p.restart(stream)?;
         }
-        Cuda::copy_from_host(stream, &self.host_ptrs, &mut self.ptrs, 0)?;
+        Device::copy_from_host(stream, &self.host_ptrs, &mut self.ptrs, 0)?;
         if self.q8.iter().any(|q| *q) {
-            Cuda::copy_from_host(stream, &self.host_ptrs_w, &mut self.ptrs_w, 0)?;
+            Device::copy_from_host(stream, &self.host_ptrs_w, &mut self.ptrs_w, 0)?;
         }
-        Cuda::copy_from_host(stream, &self.host_pos, &mut self.d_pos, 0)?;
-        Cuda::copy_from_host(stream, tokens, &mut self.d_tokens, 0)?;
+        Device::copy_from_host(stream, &self.host_pos, &mut self.d_pos, 0)?;
+        Device::copy_from_host(stream, tokens, &mut self.d_tokens, 0)?;
         model.embed(
             stream,
             tokens,
@@ -1220,7 +1217,7 @@ impl InklingDecode {
             visit += 1;
             self.layer(stream, layer, layer, &mut live, None)?;
         }
-        Cuda::copy_all(stream, &self.h, &mut self.prelude)?;
+        Device::copy_all(stream, &self.h, &mut self.prelude)?;
         let prelude_live = live;
         for layer in start..end {
             model.keep_feature(stream, visit, &self.h, self.features.as_deref_mut())?;
@@ -1239,11 +1236,11 @@ impl InklingDecode {
                     )
                 };
                 let mut dst = unsafe { subslice(stream, &self.bank, 0, banked * plane) };
-                Cuda::copy_all(stream, &*src, &mut *dst)?;
+                Device::copy_all(stream, &*src, &mut *dst)?;
                 let mut out = unsafe { subslice(stream, &self.bank, banked * plane, plane) };
-                Cuda::copy_all(stream, &self.h, &mut *out)?;
+                Device::copy_all(stream, &self.h, &mut *out)?;
             }
-            Cuda::copy_all(stream, &self.prelude, &mut self.h)?;
+            Device::copy_all(stream, &self.prelude, &mut self.h)?;
             live = prelude_live;
             // The bank is the pass's whole input, so every layer's messages
             // are known before the first of them runs: one launch.
@@ -1274,7 +1271,7 @@ impl InklingDecode {
 
         {
             let mut top = unsafe { subslice(stream, &self.blocks, live * plane, plane) };
-            Cuda::copy_all(stream, &self.h, &mut *top)?;
+            Device::copy_all(stream, &self.h, &mut *top)?;
         }
         model.kernels.mix(
             stream,
@@ -1307,7 +1304,7 @@ impl InklingDecode {
 
     /// Logits of every row of the last step over the real vocabulary,
     /// soft-capped, into [`Self::head_logits`].
-    pub fn logits(&mut self, stream: &Arc<CudaStream>) -> Res {
+    pub fn logits(&mut self, stream: &Arc<Stream>) -> Res {
         let model = self.model.clone();
         let n = model.config.hidden_size as usize;
         let vocab = model.config.vocab_size as usize;

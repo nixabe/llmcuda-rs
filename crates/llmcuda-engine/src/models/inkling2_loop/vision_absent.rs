@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 
-use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
+use crate::device::{Buffer, Context, Stream};
 use llmcuda_kernels::inkling_vision::{InklingVisionWeights, PreprocessedInklingImage};
 use llmcuda_model::InklingVisionConfig;
 
@@ -33,8 +33,8 @@ pub enum InklingVisionForward {}
 impl InklingVisionForward {
     /// Refuse: there is no tower to upload `weights` to.
     pub fn new(
-        _ctx: &Arc<CudaContext>,
-        _stream: Arc<CudaStream>,
+        _ctx: &Arc<Context>,
+        _stream: Arc<Stream>,
         _cfg: &InklingVisionConfig,
         _weights: &InklingVisionWeights,
         _max_patches: usize,
@@ -44,8 +44,8 @@ impl InklingVisionForward {
 
     /// Refuse, as [`Self::new`] does.
     pub fn on_demand(
-        _ctx: &Arc<CudaContext>,
-        _stream: Arc<CudaStream>,
+        _ctx: &Arc<Context>,
+        _stream: Arc<Stream>,
         _cfg: &InklingVisionConfig,
         _weights: &InklingVisionWeights,
         _max_patches: usize,
@@ -67,7 +67,7 @@ impl InklingVisionForward {
     pub fn encode(
         &mut self,
         _image: &PreprocessedInklingImage,
-    ) -> Result<&CudaSlice<f32>, InklingVisionAbsent> {
+    ) -> Result<&Buffer<f32>, InklingVisionAbsent> {
         match *self {}
     }
 }

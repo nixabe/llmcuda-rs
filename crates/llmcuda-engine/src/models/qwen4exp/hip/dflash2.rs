@@ -50,7 +50,7 @@ use llmcuda_model::Dflash2Config;
 use llmcuda_model::weights::Role;
 
 use super::{Copied, Input, MMA_MIN_COLUMNS, MMA_MIN_ROWS, Mat, Qwen4Error, Qwen4Model, Run, err};
-use crate::viewslice::subslice;
+use crate::device::viewslice::subslice;
 
 /// What the trunk's forward holds of a drafter: which layers it taps, and
 /// the projection each tap's rows take into a position's feature row.

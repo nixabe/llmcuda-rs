@@ -64,9 +64,9 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use cudarc::driver::{CudaContext, CudaStream};
+use crate::device::Device;
+use crate::device::{Context, Stream};
 use llmcuda_backend::Backend;
-use llmcuda_cuda::Cuda;
 use llmcuda_gguf::GgufFile;
 use llmcuda_grammar::ToolConstraint;
 use llmcuda_model::EngramStore;
@@ -144,8 +144,8 @@ impl Sequence {
 
 /// One card's `qwen4exp` model, prebuilt passes and live sequences.
 pub(crate) struct Qwen4ExpRuntime {
-    ctx: Arc<CudaContext>,
-    stream: Arc<CudaStream>,
+    ctx: Arc<Context>,
+    stream: Arc<Stream>,
     /// The vision tower, with `--mmproj`.
     tower: Option<Tower>,
     model: Qwen4Model,
@@ -219,10 +219,10 @@ impl Qwen4ExpRuntime {
             None => return Err(refuse("a model that is not qwen4exp")),
         };
 
-        let ctx = Cuda::open(device_ordinal)?;
-        let stream = Cuda::default_stream(&ctx);
+        let ctx = Device::open(device_ordinal)?;
+        let stream = Device::default_stream(&ctx);
         let used = || -> Result<u64, RuntimeError> {
-            let (free, total) = llmcuda_cuda::memory_info(&ctx)?;
+            let (free, total) = crate::device::memory_info(&ctx)?;
             Ok(total - free)
         };
         let mib = |bytes: u64| bytes as f64 / (1u64 << 20) as f64;
@@ -264,7 +264,7 @@ impl Qwen4ExpRuntime {
                 let before = used()?;
                 let drafter = Arc::new(GgufFile::open(&serving.gguf)?);
                 let dflash = Dflash2::load(&ctx, &stream, &drafter, &mut model, widest)?;
-                Cuda::synchronize(&stream)?;
+                Device::synchronize(&stream)?;
                 tracing::info!(
                     "device {device_ordinal} qwen4exp DFlash2 drafter: up to {} tokens a step, \
                      weights {:.0} MiB ({:.0} MiB by the device's count), {:.1} MiB of context \
@@ -322,7 +322,7 @@ impl Qwen4ExpRuntime {
             pass.enable_batch(&ctx, &stream, &model)?;
             batches.push(pass);
         }
-        Cuda::synchronize(&stream)?;
+        Device::synchronize(&stream)?;
         let checkpoints = runtime.snapshot_slots.states;
         let buffers = (0..checkpoints)
             .map(|_| Qwen4Checkpoint::new(&model))
@@ -360,7 +360,7 @@ impl Qwen4ExpRuntime {
         }
 
         let eos = end_tokens(&file, runtime.stop_on_eos);
-        let arena = SnapshotArena::new(
+        let arena = SnapshotArena::new::<Device>(
             &ctx,
             &config,
             runtime.retention_interval.max(1),
@@ -422,7 +422,7 @@ impl Qwen4ExpRuntime {
 
     /// Save `seq`'s carried state when it stands on a retention boundary.
     fn checkpoint(
-        stream: &Arc<CudaStream>,
+        stream: &Arc<Stream>,
         residents: &mut Residents<Qwen4State, Dflash2Context>,
         seq: &mut Sequence,
     ) -> Result<(), RuntimeError> {
@@ -435,7 +435,7 @@ impl Qwen4ExpRuntime {
     /// token that follows them.
     #[allow(clippy::too_many_arguments)]
     fn advance(
-        stream: &Arc<CudaStream>,
+        stream: &Arc<Stream>,
         model: &Qwen4Model,
         pass: &mut Qwen4Pass,
         pass_tokens: &mut Vec<u32>,
@@ -458,7 +458,7 @@ impl Qwen4ExpRuntime {
         if seq.greedy() {
             return Ok(Some(pass.greedy(stream)?));
         }
-        Cuda::copy_to_host(stream, pass.logits(), 0, host_logits)?;
+        Device::copy_to_host(stream, pass.logits(), 0, host_logits)?;
         Ok(Some(seq.picker.pick(host_logits, scratch)))
     }
 
@@ -474,7 +474,7 @@ impl Qwen4ExpRuntime {
     /// does not reach `at` starts over there: what is behind it was not
     /// kept.
     fn inject(
-        stream: &Arc<CudaStream>,
+        stream: &Arc<Stream>,
         model: &Qwen4Model,
         dflash: Option<&mut Dflash2>,
         seq: &mut Sequence,
@@ -566,7 +566,7 @@ impl Qwen4ExpRuntime {
     /// and the sequence's choice at each of its rows.
     #[allow(clippy::too_many_arguments)]
     fn step_drafted(
-        stream: &Arc<CudaStream>,
+        stream: &Arc<Stream>,
         model: &Qwen4Model,
         passes: &mut [(usize, Qwen4Pass)],
         pass_tokens: &mut Vec<u32>,
@@ -606,7 +606,7 @@ impl Qwen4ExpRuntime {
             let draft = if Qwen4Pass::CHOOSES_GREEDY && p_min <= 0.0 {
                 step.greedy(stream)?
             } else {
-                Cuda::copy_to_host(stream, step.logits(), 0, host_logits)?;
+                Device::copy_to_host(stream, step.logits(), 0, host_logits)?;
                 let draft = argmax(host_logits);
                 // A link the block is unsure of ends the chain: what
                 // follows it would be drafted from a guess.
@@ -664,7 +664,7 @@ impl Qwen4ExpRuntime {
             let chosen = if seq.greedy() {
                 greedy[row]
             } else {
-                Cuda::copy_to_host(stream, rows, row * vocab, host_logits)?;
+                Device::copy_to_host(stream, rows, row * vocab, host_logits)?;
                 seq.picker.pick(host_logits, scratch)
             };
             kept = row + 1;
@@ -954,7 +954,7 @@ impl ModelRuntime for Qwen4ExpRuntime {
                     let chosen = if seq.greedy() {
                         greedy[row]
                     } else {
-                        if let Err(e) = Cuda::copy_to_host(
+                        if let Err(e) = Device::copy_to_host(
                             &self.stream,
                             logits,
                             row * vocab,

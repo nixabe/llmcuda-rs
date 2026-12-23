@@ -15,13 +15,13 @@
 //! passes — and any cut of a prompt into passes is the same bits
 //! (`inkling_forward.rs`). Decode steps are prebuilt at every width.
 
+use crate::device::Device;
 use llmcuda_backend::Backend;
-use llmcuda_cuda::Cuda;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
+use crate::device::{Buffer, Context, Stream};
 use llmcuda_gguf::GgufFile;
 use llmcuda_grammar::ToolConstraint;
 use llmcuda_kernels::inkling_vision::{InklingVisionWeights, PreprocessedInklingImage};
@@ -36,12 +36,12 @@ use super::{
 };
 use crate::cache::snapshots::{SequenceSnapshot, SnapshotArena, SnapshotSlots};
 use crate::cache::{SequenceSave, trail::Trail};
+use crate::device::viewslice::subslice;
 use crate::image::{SequenceImage, validate_placements};
 use crate::sampling::SamplingParams;
 use crate::sampling::picker::{TokenPicker, argmax, end_tokens};
 use crate::serving::runtime::{RuntimeConfig, RuntimeError, RuntimeStep};
 use crate::serving::{ModelRuntime, check_prompt};
-use crate::viewslice::subslice;
 use llmcuda_sched::spec::{SelfSpecFactory, SelfSpeculator};
 
 impl From<InklingRunError> for RuntimeError {
@@ -321,7 +321,7 @@ struct Sequence {
     /// first row of `image_rows` that holds them.
     images: SmallVec<[(usize, usize, usize); 2]>,
     /// Every image's rows from the vision tower, encoded at admission.
-    image_rows: Option<CudaSlice<f32>>,
+    image_rows: Option<Buffer<f32>>,
 }
 
 impl Sequence {
@@ -346,7 +346,7 @@ type Retained = SmallVec<[(RequestId, Arc<SequenceSnapshot>); 8]>;
 
 /// One card's `inkling2_loop` model, prebuilt passes and live sequences.
 pub(crate) struct Inkling2LoopRuntime {
-    stream: Arc<CudaStream>,
+    stream: Arc<Stream>,
     model: Arc<InklingModel>,
     /// Prefill passes, widest first: every power of two up to the chunk.
     passes: Vec<(usize, InklingPass)>,
@@ -455,12 +455,12 @@ impl Inkling2LoopRuntime {
             ));
         }
 
-        let ctx = Cuda::open(device_ordinal)?;
-        let stream = Cuda::default_stream(&ctx);
+        let ctx = Device::open(device_ordinal)?;
+        let stream = Device::default_stream(&ctx);
         // What the driver says each stage of the build took, its own
         // rounding and context included.
-        let used = |ctx: &Arc<CudaContext>| -> Result<u64, RuntimeError> {
-            let (free, total) = llmcuda_cuda::memory_info(ctx)?;
+        let used = |ctx: &Arc<Context>| -> Result<u64, RuntimeError> {
+            let (free, total) = crate::device::memory_info(ctx)?;
             Ok(total - free)
         };
         let mib = |bytes: u64| bytes as f64 / (1u64 << 20) as f64;
@@ -585,7 +585,7 @@ impl Inkling2LoopRuntime {
         };
 
         let eos = end_tokens(&file, runtime.stop_on_eos);
-        let arena = SnapshotArena::new(
+        let arena = SnapshotArena::new::<Device>(
             &ctx,
             &config,
             runtime.retention_interval.max(1),
@@ -726,7 +726,7 @@ impl Inkling2LoopRuntime {
         &mut self,
         images: &[SequenceImage],
         prompt_len: usize,
-    ) -> Result<(SmallVec<[(usize, usize, usize); 2]>, Option<CudaSlice<f32>>), RuntimeError> {
+    ) -> Result<(SmallVec<[(usize, usize, usize); 2]>, Option<Buffer<f32>>), RuntimeError> {
         let mut spans = SmallVec::new();
         if images.is_empty() {
             return Ok((spans, None));
@@ -737,7 +737,7 @@ impl Inkling2LoopRuntime {
         let merge = vision.config().spatial_merge;
         let hidden = vision.config().projection_dim as usize;
         let total: usize = images.iter().map(|i| i.placement.tokens()).sum();
-        let rows = Cuda::alloc_zeros::<f32>(&self.stream, total * hidden)?;
+        let rows = Device::alloc_zeros::<f32>(&self.stream, total * hidden)?;
         let mut row = 0usize;
         for image in images {
             let (mh, mw) = (image.image.grid_h / merge, image.image.grid_w / merge);
@@ -760,11 +760,11 @@ impl Inkling2LoopRuntime {
             // SAFETY: both views lie inside their buffers.
             let src = unsafe { subslice(&self.stream, out, 0, tokens * hidden) };
             let mut dst = unsafe { subslice(&self.stream, &rows, row * hidden, tokens * hidden) };
-            Cuda::copy_all(&self.stream, &*src, &mut *dst)?;
+            Device::copy_all(&self.stream, &*src, &mut *dst)?;
             spans.push((image.placement.start, tokens, row));
             row += tokens;
         }
-        Cuda::synchronize(&self.stream)?;
+        Device::synchronize(&self.stream)?;
         vision.release();
         Ok((spans, Some(rows)))
     }
@@ -804,8 +804,8 @@ impl Inkling2LoopRuntime {
 
     /// Copy one row of logits to the host and let the sequence choose.
     fn choose_from(
-        stream: &Arc<CudaStream>,
-        logits: &cudarc::driver::CudaSlice<f32>,
+        stream: &Arc<Stream>,
+        logits: &Buffer<f32>,
         row: usize,
         host: &mut [f32],
         scratch: &mut Vec<(f32, u32)>,
@@ -814,7 +814,7 @@ impl Inkling2LoopRuntime {
         let vocab = host.len();
         // SAFETY: the row lies inside `logits`, which outlives the view.
         let view = unsafe { subslice(stream, logits, row * vocab, vocab) };
-        Cuda::copy_to_host(stream, &*view, 0, host)?;
+        Device::copy_to_host(stream, &*view, 0, host)?;
         Ok(seq.picker.pick(host, scratch))
     }
 
@@ -1345,7 +1345,7 @@ impl ModelRuntime for Inkling2LoopRuntime {
                     let vocab = self.host_logits.len();
                     // SAFETY: the first row of the pass's logits.
                     let view = unsafe { subslice(&self.stream, pass.head_logits(), 0, vocab) };
-                    Cuda::copy_to_host(&self.stream, &*view, 0, &mut self.host_logits)?;
+                    Device::copy_to_host(&self.stream, &*view, 0, &mut self.host_logits)?;
                     (argmax(&self.host_logits), true)
                 };
                 if boundary {

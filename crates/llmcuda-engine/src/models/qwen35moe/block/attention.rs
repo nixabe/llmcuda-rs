@@ -120,7 +120,7 @@ use llmcuda_model::K2Config;
 use llmcuda_model::config::{KvCacheType, ModelConfig};
 use llmcuda_model::weights::{Directory, Role};
 
-use crate::cache::snapshots::HostKvPrefix;
+use crate::cache::snapshots::{HostKvPrefix, StateError};
 use crate::models::qwen35moe::weights::DeviceWeights;
 
 /// Something went wrong building or running a Gated Attention block.
@@ -508,7 +508,7 @@ impl KvCache {
         start: usize,
         positions: usize,
         prefix: &mut HostKvPrefix,
-    ) -> Result<(), DriverError> {
+    ) -> Result<(), StateError> {
         assert!(start <= positions);
         assert!(positions <= self.max_seq);
         for (device, host, row) in [
@@ -517,10 +517,10 @@ impl KvCache {
         ] {
             // Whole rows: a q8_0 position's codes and scales are contiguous.
             let (first, elements) = (start * row, (positions - start) * row);
-            assert!(elements <= Cuda::host_len(&*host));
+            assert!(elements <= host.len());
             // A deferred copy: nothing here waits on the host. The buffer's
             // own record of it is what a later reader or restore waits on.
-            Cuda::copy_to_pinned(stream, device, first, host, 0, elements)?;
+            Cuda::copy_to_pinned(stream, device, first, host.on_mut::<Cuda>()?, 0, elements)?;
         }
         Ok(())
     }
@@ -531,7 +531,7 @@ impl KvCache {
         prefix: &HostKvPrefix,
         start: usize,
         positions: usize,
-    ) -> Result<(), DriverError> {
+    ) -> Result<(), StateError> {
         assert!(start <= positions);
         assert!(positions <= self.max_seq);
         for (device, host, row) in [
@@ -539,11 +539,11 @@ impl KvCache {
             (&mut self.v, &prefix.v, self.v_row),
         ] {
             let (first, elements) = (start * row, (positions - start) * row);
-            assert!(elements <= Cuda::host_len(host));
+            assert!(elements <= host.len());
             // Capture initialized exactly this prefix. The host buffer
             // orders this read after that capture, including across
             // streams, and records it in turn.
-            Cuda::copy_from_pinned(stream, host, 0, device, first, elements)?;
+            Cuda::copy_from_pinned(stream, host.on::<Cuda>()?, 0, device, first, elements)?;
         }
         Ok(())
     }
@@ -905,7 +905,9 @@ impl AttnScratch {
             // SAFETY: `len <= b.len()`, and the view never outlives `b`: the
             // guard swaps `b` back in, and forgets the view, before it lets go
             // of `self`.
-            ManuallyDrop::into_inner(unsafe { crate::viewslice::subslice(stream, b, 0, len) })
+            ManuallyDrop::into_inner(unsafe {
+                crate::device::viewslice::subslice(stream, b, 0, len)
+            })
         };
         let f32s = self.token_buffers().map(|b| {
             let v = view(b);
@@ -914,7 +916,7 @@ impl AttnScratch {
         // SAFETY: as above; `row_positions` holds `tokens.max(1) >= rows`
         // entries, one per row.
         let rows_view = ManuallyDrop::into_inner(unsafe {
-            crate::viewslice::subslice(stream, &self.row_positions, 0, rows)
+            crate::device::viewslice::subslice(stream, &self.row_positions, 0, rows)
         });
         let row_positions = std::mem::replace(&mut self.row_positions, rows_view);
         self.tokens = rows;
@@ -2211,15 +2213,25 @@ impl GatedAttentionBlock {
                 // scratch sizes or the kernel's own length checks cover.
                 let (q_n, mut pregate_n, blocks_n, shape_n) = unsafe {
                     (
-                        crate::viewslice::subslice(
+                        crate::device::viewslice::subslice(
                             stream,
                             &sc.query_roped,
                             first * q_dim,
                             n * q_dim,
                         ),
-                        crate::viewslice::subslice(stream, &sc.pregate, first * q_dim, n * q_dim),
-                        crate::viewslice::subslice(stream, blocks, first * ix.keep, n * ix.keep),
-                        crate::viewslice::subslice(stream, read.shape, first * 3, n * 3),
+                        crate::device::viewslice::subslice(
+                            stream,
+                            &sc.pregate,
+                            first * q_dim,
+                            n * q_dim,
+                        ),
+                        crate::device::viewslice::subslice(
+                            stream,
+                            blocks,
+                            first * ix.keep,
+                            n * ix.keep,
+                        ),
+                        crate::device::viewslice::subslice(stream, read.shape, first * 3, n * 3),
                     )
                 };
                 let (acc, m, l) = read.partials.partials_mut();
@@ -2259,9 +2271,10 @@ impl GatedAttentionBlock {
                 // `[t][q_dim]` query and output, all checked by the kernels'
                 // own length checks or sized by the scratch.
                 let chosen = unsafe {
-                    crate::viewslice::subslice(stream, sparse.blocks, i * ix.keep, ix.keep)
+                    crate::device::viewslice::subslice(stream, sparse.blocks, i * ix.keep, ix.keep)
                 };
-                let last = unsafe { crate::viewslice::subslice(stream, sparse.last_row, i, 1) };
+                let last =
+                    unsafe { crate::device::viewslice::subslice(stream, sparse.last_row, i, 1) };
                 for (src, dst, words) in [
                     (&cache.k, &mut *sparse.keys, cache.k_row),
                     (&cache.v, &mut *sparse.values, cache.v_row),
@@ -2282,10 +2295,11 @@ impl GatedAttentionBlock {
                         .map_err(AttentionBlockError::Sparse)?;
                 }
                 let q_i = unsafe {
-                    crate::viewslice::subslice(stream, &sc.query_roped, i * q_dim, q_dim)
+                    crate::device::viewslice::subslice(stream, &sc.query_roped, i * q_dim, q_dim)
                 };
-                let mut pregate_i =
-                    unsafe { crate::viewslice::subslice(stream, &sc.pregate, i * q_dim, q_dim) };
+                let mut pregate_i = unsafe {
+                    crate::device::viewslice::subslice(stream, &sc.pregate, i * q_dim, q_dim)
+                };
                 // The query is the last row of its own run: it attends to
                 // `rows` keys, as a decode step at position `rows - 1`.
                 k.mixer.forward(
@@ -2309,11 +2323,13 @@ impl GatedAttentionBlock {
                 .row_positions(stream, positions, &mut sc.row_positions, t)?;
             for i in 0..t {
                 let q_i = unsafe {
-                    crate::viewslice::subslice(stream, &sc.query_roped, i * q_dim, q_dim)
+                    crate::device::viewslice::subslice(stream, &sc.query_roped, i * q_dim, q_dim)
                 };
-                let pos_i = unsafe { crate::viewslice::subslice(stream, &sc.row_positions, i, 1) };
-                let mut pregate_i =
-                    unsafe { crate::viewslice::subslice(stream, &sc.pregate, i * q_dim, q_dim) };
+                let pos_i =
+                    unsafe { crate::device::viewslice::subslice(stream, &sc.row_positions, i, 1) };
+                let mut pregate_i = unsafe {
+                    crate::device::viewslice::subslice(stream, &sc.pregate, i * q_dim, q_dim)
+                };
                 k.mixer.forward(
                     stream,
                     &mut sc.decode[0],
@@ -2738,11 +2754,21 @@ impl GatedAttentionBlock {
             // per-token widths, and `kv_dim` is `sc.value`'s, all checked by
             // `AttnScratch::new` against `tokens * width`.
             let mut q_roped_i = unsafe {
-                crate::viewslice::subslice(sequence_stream, &sc.query_roped, i * q_dim, q_dim)
+                crate::device::viewslice::subslice(
+                    sequence_stream,
+                    &sc.query_roped,
+                    i * q_dim,
+                    q_dim,
+                )
             };
             if !batched_rope_append {
                 let q_normed_i = unsafe {
-                    crate::viewslice::subslice(sequence_stream, &sc.query_normed, i * q_dim, q_dim)
+                    crate::device::viewslice::subslice(
+                        sequence_stream,
+                        &sc.query_normed,
+                        i * q_dim,
+                        q_dim,
+                    )
                 };
                 k.mixer.rope(
                     sequence_stream,
@@ -2756,10 +2782,20 @@ impl GatedAttentionBlock {
                 )?;
 
                 let k_normed_i = unsafe {
-                    crate::viewslice::subslice(sequence_stream, &sc.key_normed, i * kv_dim, kv_dim)
+                    crate::device::viewslice::subslice(
+                        sequence_stream,
+                        &sc.key_normed,
+                        i * kv_dim,
+                        kv_dim,
+                    )
                 };
                 let mut k_roped_i = unsafe {
-                    crate::viewslice::subslice(sequence_stream, &sc.key_roped, i * kv_dim, kv_dim)
+                    crate::device::viewslice::subslice(
+                        sequence_stream,
+                        &sc.key_roped,
+                        i * kv_dim,
+                        kv_dim,
+                    )
                 };
                 k.mixer.rope(
                     sequence_stream,
@@ -2773,7 +2809,12 @@ impl GatedAttentionBlock {
                 )?;
 
                 let value_i = unsafe {
-                    crate::viewslice::subslice(sequence_stream, &sc.value, i * kv_dim, kv_dim)
+                    crate::device::viewslice::subslice(
+                        sequence_stream,
+                        &sc.value,
+                        i * kv_dim,
+                        kv_dim,
+                    )
                 };
                 k.mixer.append_kv(
                     sequence_stream,
@@ -2788,7 +2829,7 @@ impl GatedAttentionBlock {
             }
 
             let mut pregate_i = unsafe {
-                crate::viewslice::subslice(sequence_stream, &sc.pregate, i * q_dim, q_dim)
+                crate::device::viewslice::subslice(sequence_stream, &sc.pregate, i * q_dim, q_dim)
             };
             if let Some(sp) = sparse.as_mut().filter(|sp| sp.sparse[i]) {
                 let ix = sp.indexer;
@@ -2797,10 +2838,16 @@ impl GatedAttentionBlock {
                 // SAFETY: row `i` of `[n][keep]` and of `[n]`, both sized by
                 // the caller for `n` sequences.
                 let chosen = unsafe {
-                    crate::viewslice::subslice(sequence_stream, sp.blocks, i * ix.keep, ix.keep)
+                    crate::device::viewslice::subslice(
+                        sequence_stream,
+                        sp.blocks,
+                        i * ix.keep,
+                        ix.keep,
+                    )
                 };
-                let last =
-                    unsafe { crate::viewslice::subslice(sequence_stream, sp.last_row, i, 1) };
+                let last = unsafe {
+                    crate::device::viewslice::subslice(sequence_stream, sp.last_row, i, 1)
+                };
                 for (src, dst, words) in [
                     (&caches[i].k, &mut *sp.keys, caches[i].k_row),
                     (&caches[i].v, &mut *sp.values, caches[i].v_row),
@@ -3019,7 +3066,7 @@ impl GatedAttentionBlock {
             };
             let base = i * chunk_tokens;
             let qn = unsafe {
-                crate::viewslice::subslice(
+                crate::device::viewslice::subslice(
                     stream,
                     &sc.query_normed,
                     base * q_dim,
@@ -3027,7 +3074,7 @@ impl GatedAttentionBlock {
                 )
             };
             let mut qr = unsafe {
-                crate::viewslice::subslice(
+                crate::device::viewslice::subslice(
                     stream,
                     &sc.query_roped,
                     base * q_dim,
@@ -3035,7 +3082,7 @@ impl GatedAttentionBlock {
                 )
             };
             let kn = unsafe {
-                crate::viewslice::subslice(
+                crate::device::viewslice::subslice(
                     stream,
                     &sc.key_normed,
                     base * kv_dim,
@@ -3043,7 +3090,7 @@ impl GatedAttentionBlock {
                 )
             };
             let mut kr = unsafe {
-                crate::viewslice::subslice(
+                crate::device::viewslice::subslice(
                     stream,
                     &sc.key_roped,
                     base * kv_dim,
@@ -3071,7 +3118,12 @@ impl GatedAttentionBlock {
                 self.rope_theta,
             )?;
             let val = unsafe {
-                crate::viewslice::subslice(stream, &sc.value, base * kv_dim, chunk_tokens * kv_dim)
+                crate::device::viewslice::subslice(
+                    stream,
+                    &sc.value,
+                    base * kv_dim,
+                    chunk_tokens * kv_dim,
+                )
             };
             k.mixer.append_kv(
                 seq_stream,
@@ -3084,7 +3136,12 @@ impl GatedAttentionBlock {
                 positions[i],
             )?;
             let mut pg = unsafe {
-                crate::viewslice::subslice(stream, &sc.pregate, base * q_dim, chunk_tokens * q_dim)
+                crate::device::viewslice::subslice(
+                    stream,
+                    &sc.pregate,
+                    base * q_dim,
+                    chunk_tokens * q_dim,
+                )
             };
             // A narrow chunk is a speculative verify window, not a
             // prefill: see step 9 of `forward` for why those rows go one at
@@ -3100,15 +3157,23 @@ impl GatedAttentionBlock {
                         && k.mixer.decode_split_is_available()))
             {
                 let mut rows = unsafe {
-                    crate::viewslice::subslice(stream, &sc.row_positions, base, chunk_tokens)
+                    crate::device::viewslice::subslice(
+                        stream,
+                        &sc.row_positions,
+                        base,
+                        chunk_tokens,
+                    )
                 };
                 k.mixer
                     .row_positions(seq_stream, positions[i], &mut rows, chunk_tokens)?;
                 for j in 0..chunk_tokens {
-                    let q_j = unsafe { crate::viewslice::subslice(stream, &qr, j * q_dim, q_dim) };
-                    let pos_j = unsafe { crate::viewslice::subslice(stream, &rows, j, 1) };
-                    let mut pg_j =
-                        unsafe { crate::viewslice::subslice(stream, &pg, j * q_dim, q_dim) };
+                    let q_j = unsafe {
+                        crate::device::viewslice::subslice(stream, &qr, j * q_dim, q_dim)
+                    };
+                    let pos_j = unsafe { crate::device::viewslice::subslice(stream, &rows, j, 1) };
+                    let mut pg_j = unsafe {
+                        crate::device::viewslice::subslice(stream, &pg, j * q_dim, q_dim)
+                    };
                     k.mixer.forward(
                         seq_stream,
                         &mut sc.decode[i],
@@ -3311,6 +3376,7 @@ impl From<llmcuda_cuda::kernels::moe::MoeError> for AttentionBlockError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cache::pinned::Pinned;
     use llmcuda_model::config::LayerKind;
 
     #[test]
@@ -3342,8 +3408,8 @@ mod tests {
         // SAFETY: snapshot_range_into writes every element that is read.
         let mut prefix = unsafe {
             HostKvPrefix {
-                k: Cuda::alloc_host::<u16>(&ctx, max_seq * 17).unwrap(),
-                v: Cuda::alloc_host::<u16>(&ctx, max_seq * 32).unwrap(),
+                k: Pinned::new::<Cuda>(&ctx, max_seq * 17).unwrap(),
+                v: Pinned::new::<Cuda>(&ctx, max_seq * 32).unwrap(),
             }
         };
         let (start, positions) = (2, 7);
@@ -3387,13 +3453,17 @@ mod tests {
         // SAFETY: initialize all host elements before any access or transfer.
         let mut prefix = unsafe {
             HostKvPrefix {
-                k: Cuda::alloc_host::<u16>(&ctx, 64).unwrap(),
-                v: Cuda::alloc_host::<u16>(&ctx, 64).unwrap(),
+                k: Pinned::new::<Cuda>(&ctx, 64).unwrap(),
+                v: Pinned::new::<Cuda>(&ctx, 64).unwrap(),
             }
         };
         for (start, positions) in [(0, 0), (1, 4), (0, 8)] {
-            Cuda::host_slice_mut(&mut prefix.k).unwrap().fill(0x5a5a);
-            Cuda::host_slice_mut(&mut prefix.v).unwrap().fill(0x5a5a);
+            Cuda::host_slice_mut(prefix.k.on_mut::<Cuda>().unwrap())
+                .unwrap()
+                .fill(0x5a5a);
+            Cuda::host_slice_mut(prefix.v.on_mut::<Cuda>().unwrap())
+                .unwrap()
+                .fill(0x5a5a);
             Cuda::copy_from_host(&restore, &[0xcdabu16; 64], &mut destination.k, 0).unwrap();
             Cuda::copy_from_host(&restore, &[0xcdabu16; 64], &mut destination.v, 0).unwrap();
             source
@@ -3411,7 +3481,7 @@ mod tests {
                 (&prefix.k, &destination.k, &keys),
                 (&prefix.v, &destination.v, &values),
             ] {
-                let host = Cuda::host_slice(host).unwrap();
+                let host = Cuda::host_slice(host.on::<Cuda>().unwrap()).unwrap();
                 assert_eq!(&host[..elements], &expected[first..first + elements]);
                 assert!(host[elements..].iter().all(|&v| v == 0x5a5a));
                 let actual = Cuda::download(&restore, device).unwrap();

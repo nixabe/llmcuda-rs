@@ -6,7 +6,7 @@
 //!
 //! - `cuda/` (feature `qwen`) reads its matrices in Q4_K or IQ4_XS, stacks
 //!   a layer's input projections at load, and contracts them on its own
-//!   tensor-core and `dp4a` kernels (`llmcuda_cuda::kernels::muse`), tuned
+//!   tensor-core and `dp4a` kernels (`crate::device::kernels::muse`), tuned
 //!   for Turing. It carries the DFlash2 drafter.
 //! - `hip/` (feature `muse-hip`, on in `llmcuda-engine-hip`) reads every
 //!   matrix in the file's own block layout through `llmcuda_hip`'s `gq`
@@ -26,7 +26,7 @@
 
 use std::sync::Arc;
 
-use cudarc::driver::CudaStream;
+use crate::device::Stream;
 
 use crate::cache::{Saved, SequenceSave};
 
@@ -63,7 +63,7 @@ fn err(e: impl core::fmt::Display) -> MuseError {
 type Res<T> = Result<T, MuseError>;
 
 impl SequenceSave for MuseState {
-    type With<'a> = (&'a Arc<CudaStream>, &'a MuseModel);
+    type With<'a> = (&'a Arc<Stream>, &'a MuseModel);
     type Saved = MuseCheckpoint;
     type Error = MuseError;
 

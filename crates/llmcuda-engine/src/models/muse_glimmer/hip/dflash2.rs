@@ -55,7 +55,7 @@ use llmcuda_model::Dflash2Config;
 use smallvec::SmallVec;
 
 use super::{Copied, Input, Mat, MuseModel, Res, err, product, product_to, stacked};
-use crate::viewslice::subslice;
+use crate::device::viewslice::subslice;
 
 struct Layer {
     attn_norm: CudaSlice<f32>,

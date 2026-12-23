@@ -995,13 +995,18 @@ impl MusePass {
             // while both buffers are borrowed.
             let (src, mut dst) = unsafe {
                 (
-                    crate::viewslice::subslice(
+                    crate::device::viewslice::subslice(
                         stream,
                         rows.src,
                         rows.src_row * hd,
                         rows.count * hd,
                     ),
-                    crate::viewslice::subslice(stream, &self.h, rows.row * hd, rows.count * hd),
+                    crate::device::viewslice::subslice(
+                        stream,
+                        &self.h,
+                        rows.row * hd,
+                        rows.count * hd,
+                    ),
                 )
             };
             k.norm(

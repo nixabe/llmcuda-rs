@@ -421,7 +421,7 @@ fn agent_conversations() {
     }
     let state = passes[0].new_state(&stream, CAPACITY).unwrap();
     let state_bytes = state.bytes();
-    let arena = SnapshotArena::new(
+    let arena = SnapshotArena::new::<Cuda>(
         &ctx,
         &config,
         CAPACITY,

@@ -11,9 +11,9 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
+use crate::device::Device;
+use crate::device::{Buffer, Context, Stream};
 use llmcuda_backend::Backend;
-use llmcuda_cuda::Cuda;
 use llmcuda_gguf::GgufFile;
 use llmcuda_model::{ModelConfig, VisionConfig};
 
@@ -37,8 +37,8 @@ fn failed(e: impl std::fmt::Display) -> RuntimeError {
 }
 
 fn build(
-    ctx: &Arc<CudaContext>,
-    stream: &Arc<CudaStream>,
+    ctx: &Arc<Context>,
+    stream: &Arc<Stream>,
     file: &GgufFile,
     config: &VisionConfig,
     patches: usize,
@@ -51,8 +51,8 @@ impl Tower {
     /// Read the projector at `path` for `model`, for images of up to
     /// `max_patches` patches. Its configuration is checked here either way.
     pub(super) fn load(
-        ctx: &Arc<CudaContext>,
-        stream: &Arc<CudaStream>,
+        ctx: &Arc<Context>,
+        stream: &Arc<Stream>,
         path: &Path,
         model: &ModelConfig,
         max_patches: usize,
@@ -79,10 +79,10 @@ impl Tower {
     /// order, `[tokens][projection]`.
     pub(super) fn encode(
         &mut self,
-        ctx: &Arc<CudaContext>,
-        stream: &Arc<CudaStream>,
+        ctx: &Arc<Context>,
+        stream: &Arc<Stream>,
         images: &[SequenceImage],
-    ) -> Result<CudaSlice<f32>, RuntimeError> {
+    ) -> Result<Buffer<f32>, RuntimeError> {
         let mut built;
         let tower = match self {
             Self::Resident(tower) => &mut **tower,
@@ -98,7 +98,7 @@ impl Tower {
         let merge = tower.config().spatial_merge;
         let hidden = tower.config().projection_dim as usize;
         let total: usize = images.iter().map(|i| i.placement.tokens()).sum();
-        let mut rows = Cuda::alloc_zeros::<f32>(stream, total * hidden)?;
+        let mut rows = Device::alloc_zeros::<f32>(stream, total * hidden)?;
         let mut row = 0usize;
         for image in images {
             let (mh, mw) = (image.image.grid_h / merge, image.image.grid_w / merge);
@@ -110,11 +110,11 @@ impl Tower {
             }
             let out = tower.encode(&image.image).map_err(failed)?;
             let tokens = image.placement.tokens();
-            Cuda::copy(stream, out, 0, &mut rows, row * hidden, tokens * hidden)?;
+            Device::copy(stream, out, 0, &mut rows, row * hidden, tokens * hidden)?;
             row += tokens;
         }
         // The rows are whole before an on-demand tower's buffers go.
-        Cuda::synchronize(stream)?;
+        Device::synchronize(stream)?;
         Ok(rows)
     }
 }

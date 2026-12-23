@@ -4,7 +4,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use cudarc::driver::DriverError;
 use llmcuda_gguf::GgufError;
 use llmcuda_sched::ngram::NgramConfigError;
 use llmcuda_sched::request::{BatchDescription, RequestId};
@@ -15,6 +14,7 @@ use smallvec::SmallVec;
 use crate::LoadError;
 use crate::StateError;
 use crate::cache::snapshots::SequenceSnapshot;
+use crate::device::DeviceError;
 #[cfg(feature = "qwen")]
 use crate::drafting::dflash::DFlashError;
 #[cfg(feature = "qwen")]
@@ -127,7 +127,7 @@ pub struct DFlashServing {
 
 #[derive(Debug)]
 pub enum RuntimeError {
-    Driver(DriverError),
+    Driver(Box<dyn std::error::Error + Send + Sync>),
     Gguf(GgufError),
     Schema(String),
     #[cfg(feature = "qwen")]
@@ -179,7 +179,7 @@ pub enum RuntimeError {
 impl core::fmt::Display for RuntimeError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::Driver(e) => write!(f, "CUDA driver error: {e}"),
+            Self::Driver(e) => write!(f, "device driver error: {e}"),
             Self::VisionNotEnabled => {
                 write!(f, "request carries images but no --mmproj was loaded")
             }
@@ -225,9 +225,9 @@ impl core::fmt::Display for RuntimeError {
 
 impl core::error::Error for RuntimeError {}
 
-impl From<DriverError> for RuntimeError {
-    fn from(value: DriverError) -> Self {
-        Self::Driver(value)
+impl From<DeviceError> for RuntimeError {
+    fn from(value: DeviceError) -> Self {
+        Self::Driver(Box::new(value))
     }
 }
 

@@ -29,14 +29,14 @@
 //! the next [`InklingVisionForward::release`]: about a gigabyte of device
 //! memory, at 4,096 patches, that is not held between images.
 
+use crate::device::Device;
 use llmcuda_backend::Backend;
-use llmcuda_cuda::Cuda;
 use std::sync::Arc;
 
-use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
+use crate::device::{Buffer, Context, Stream};
 use half::f16;
 
-use llmcuda_cuda::kernels::vision::VisionKernels;
+use crate::device::kernels::vision::VisionKernels;
 use llmcuda_kernels::inkling_vision::{
     InklingVisionWeights, PreprocessedInklingImage, resized_position_embedding,
 };
@@ -74,27 +74,27 @@ struct Weights<T> {
 
 /// What the tower holds on the device: its weights and the activations of
 /// an image of up to `max_patches` patches.
-struct Device {
-    w: Weights<CudaSlice<f16>>,
-    patches_in: CudaSlice<f16>,
-    embedded: CudaSlice<f16>,
-    x: CudaSlice<f16>,
-    normed: CudaSlice<f16>,
-    qkv: CudaSlice<f16>,
-    attn: CudaSlice<f16>,
-    ffn: CudaSlice<f16>,
-    scores: CudaSlice<f16>,
-    pos_embed_img: CudaSlice<f16>,
-    positions: CudaSlice<i32>,
-    merged_mid: CudaSlice<f16>,
-    out_f16: CudaSlice<f16>,
-    out_f32: CudaSlice<f32>,
+struct Resident {
+    w: Weights<Buffer<f16>>,
+    patches_in: Buffer<f16>,
+    embedded: Buffer<f16>,
+    x: Buffer<f16>,
+    normed: Buffer<f16>,
+    qkv: Buffer<f16>,
+    attn: Buffer<f16>,
+    ffn: Buffer<f16>,
+    scores: Buffer<f16>,
+    pos_embed_img: Buffer<f16>,
+    positions: Buffer<i32>,
+    merged_mid: Buffer<f16>,
+    out_f16: Buffer<f16>,
+    out_f32: Buffer<f32>,
 }
 
 /// The tower on one device: resident, or on demand.
 pub struct InklingVisionForward {
     kernels: VisionKernels,
-    stream: Arc<CudaStream>,
+    stream: Arc<Stream>,
     cfg: InklingVisionConfig,
     max_patches: usize,
     head_chunk: usize,
@@ -103,7 +103,7 @@ pub struct InklingVisionForward {
     host: Option<Weights<Vec<f16>>>,
     /// Everything on the device: always present for a resident tower; for
     /// one on demand, from an encode to the next release.
-    device: Option<Device>,
+    device: Option<Resident>,
     /// The learned position grid, resized per image on the host.
     pos_embed_host: Vec<f32>,
     /// The class token's row: its embedding plus its position embedding.
@@ -129,8 +129,8 @@ impl InklingVisionForward {
     /// Upload `weights` and allocate for images of up to `max_patches`
     /// patches (`max_patches / 4` output rows).
     pub fn new(
-        ctx: &Arc<CudaContext>,
-        stream: Arc<CudaStream>,
+        ctx: &Arc<Context>,
+        stream: Arc<Stream>,
         cfg: &InklingVisionConfig,
         weights: &InklingVisionWeights,
         max_patches: usize,
@@ -145,8 +145,8 @@ impl InklingVisionForward {
     /// until an image is encoded, and [`Self::release`] gives all of it
     /// back. The weights are kept on the host, converted.
     pub fn on_demand(
-        ctx: &Arc<CudaContext>,
-        stream: Arc<CudaStream>,
+        ctx: &Arc<Context>,
+        stream: Arc<Stream>,
         cfg: &InklingVisionConfig,
         weights: &InklingVisionWeights,
         max_patches: usize,
@@ -263,11 +263,11 @@ impl InklingVisionForward {
     }
 
     /// Everything the device holds, from the weights on the host.
-    fn upload(&self) -> Result<Device, VisionForwardError> {
+    fn upload(&self) -> Result<Resident, VisionForwardError> {
         let host = self.host.as_ref().expect("the weights are on the host");
         let stream = &self.stream;
-        let up = |v: &Vec<f16>| -> Result<CudaSlice<f16>, VisionForwardError> {
-            Ok(Cuda::upload(stream, v)?)
+        let up = |v: &Vec<f16>| -> Result<Buffer<f16>, VisionForwardError> {
+            Ok(Device::upload(stream, v)?)
         };
         let cfg = &self.cfg;
         let hidden = cfg.hidden_size as usize;
@@ -298,7 +298,7 @@ impl InklingVisionForward {
                 })
             })
             .collect::<Result<Vec<_>, VisionForwardError>>()?;
-        Ok(Device {
+        Ok(Resident {
             w: Weights {
                 patch_embed: up(&host.patch_embed)?,
                 pre_ln_w: up(&host.pre_ln_w)?,
@@ -307,19 +307,19 @@ impl InklingVisionForward {
                 mm1_w: up(&host.mm1_w)?,
                 mm2_w: up(&host.mm2_w)?,
             },
-            patches_in: Cuda::alloc_zeros(stream, max_patches * patch_len)?,
-            embedded: Cuda::alloc_zeros(stream, rows * hidden)?,
-            x: Cuda::alloc_zeros(stream, rows * hidden)?,
-            normed: Cuda::alloc_zeros(stream, rows * hidden)?,
-            qkv: Cuda::alloc_zeros(stream, rows * 3 * hidden)?,
-            attn: Cuda::alloc_zeros(stream, rows * hidden)?,
-            ffn: Cuda::alloc_zeros(stream, rows * ffn)?,
-            scores: Cuda::alloc_zeros(stream, self.head_chunk * rows * rows)?,
-            pos_embed_img: Cuda::alloc_zeros(stream, max_patches * hidden)?,
-            positions: Cuda::alloc_zeros(stream, 2 * rows)?,
-            merged_mid: Cuda::alloc_zeros(stream, max_tokens * merged)?,
-            out_f16: Cuda::alloc_zeros(stream, max_tokens * proj)?,
-            out_f32: Cuda::alloc_zeros(stream, max_tokens * proj)?,
+            patches_in: Device::alloc_zeros(stream, max_patches * patch_len)?,
+            embedded: Device::alloc_zeros(stream, rows * hidden)?,
+            x: Device::alloc_zeros(stream, rows * hidden)?,
+            normed: Device::alloc_zeros(stream, rows * hidden)?,
+            qkv: Device::alloc_zeros(stream, rows * 3 * hidden)?,
+            attn: Device::alloc_zeros(stream, rows * hidden)?,
+            ffn: Device::alloc_zeros(stream, rows * ffn)?,
+            scores: Device::alloc_zeros(stream, self.head_chunk * rows * rows)?,
+            pos_embed_img: Device::alloc_zeros(stream, max_patches * hidden)?,
+            positions: Device::alloc_zeros(stream, 2 * rows)?,
+            merged_mid: Device::alloc_zeros(stream, max_tokens * merged)?,
+            out_f16: Device::alloc_zeros(stream, max_tokens * proj)?,
+            out_f32: Device::alloc_zeros(stream, max_tokens * proj)?,
         })
     }
 
@@ -342,7 +342,7 @@ impl InklingVisionForward {
     pub fn encode(
         &mut self,
         image: &PreprocessedInklingImage,
-    ) -> Result<&CudaSlice<f32>, VisionForwardError> {
+    ) -> Result<&Buffer<f32>, VisionForwardError> {
         let cfg = self.cfg;
         let hidden = cfg.hidden_size as usize;
         let heads = cfg.num_heads as usize;
@@ -395,7 +395,7 @@ impl InklingVisionForward {
                 *to = f16::from_f32(*v);
             }
         }
-        Cuda::copy_from_host(stream, stage_f16, &mut d.patches_in, 0)?;
+        Device::copy_from_host(stream, stage_f16, &mut d.patches_in, 0)?;
         let pos = resized_position_embedding(
             pos_embed_host,
             hidden,
@@ -411,7 +411,7 @@ impl InklingVisionForward {
                 *to = f16::from_f32(*v);
             }
         }
-        Cuda::copy_from_host(stream, stage_f16, &mut d.pos_embed_img, 0)?;
+        Device::copy_from_host(stream, stage_f16, &mut d.pos_embed_img, 0)?;
         stage_pos.clear();
         stage_pos.resize(2 * rows, 0);
         for raster in 0..patches {
@@ -419,7 +419,7 @@ impl InklingVisionForward {
             stage_pos[2 * at] = (raster as u32 % gw) as i32 + 1;
             stage_pos[2 * at + 1] = (raster as u32 / gw) as i32 + 1;
         }
-        Cuda::copy_from_host(stream, stage_pos, &mut d.positions, 0)?;
+        Device::copy_from_host(stream, stage_pos, &mut d.positions, 0)?;
 
         // Patch embedding (no bias) plus position embedding; the class row.
         kernels.proj(
@@ -434,7 +434,7 @@ impl InklingVisionForward {
         )?;
         kernels.add_assign(stream, &mut d.embedded, &d.pos_embed_img, patches * hidden)?;
         assert_eq!(class_row.len(), (rows - patches) * hidden);
-        Cuda::copy_from_host(stream, class_row, &mut d.embedded, patches * hidden)?;
+        Device::copy_from_host(stream, class_row, &mut d.embedded, patches * hidden)?;
         // The residual stream starts from the pre-norm's output.
         kernels.layer_norm(
             stream,
@@ -579,7 +579,7 @@ impl InklingVisionForward {
             0.0,
         )?;
         kernels.to_f32(stream, &d.out_f16, &mut d.out_f32, tokens * proj)?;
-        Cuda::synchronize(stream)?;
+        Device::synchronize(stream)?;
         Ok(&d.out_f32)
     }
 
@@ -593,7 +593,7 @@ impl InklingVisionForward {
         let stream = Arc::clone(&self.stream);
         let out = self.encode(image)?;
         let mut host = vec![0.0f32; len];
-        Cuda::copy_to_host(&stream, out, 0, &mut host)?;
+        Device::copy_to_host(&stream, out, 0, &mut host)?;
         Ok(host)
     }
 }

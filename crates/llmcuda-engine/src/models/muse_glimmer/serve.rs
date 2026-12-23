@@ -68,9 +68,9 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use cudarc::driver::{CudaSlice, CudaStream};
+use crate::device::Device;
+use crate::device::{Buffer, Stream};
 use llmcuda_backend::Backend;
-use llmcuda_cuda::Cuda;
 use llmcuda_gguf::GgufFile;
 use llmcuda_grammar::ToolConstraint;
 use llmcuda_model::ModelConfig;
@@ -127,7 +127,7 @@ struct Sequence {
 fn prefill_piece(
     pass: &mut MusePass,
     vision: Option<&mut MuseImages>,
-    stream: &Arc<CudaStream>,
+    stream: &Arc<Stream>,
     model: &MuseModel,
     state: &mut MuseState,
     tokens: &[u32],
@@ -146,7 +146,7 @@ fn prefill_piece(
 
 /// One card's `muse-glimmer` model, its pass, and live sequences.
 pub(crate) struct MuseGlimmerRuntime {
-    stream: Arc<CudaStream>,
+    stream: Arc<Stream>,
     model: MuseModel,
     pass: MusePass,
     sequences: HashMap<RequestId, Sequence>,
@@ -203,10 +203,10 @@ impl MuseGlimmerRuntime {
             return Err(refuse("a model that is not muse-glimmer"));
         }
         MuseModel::check_kv_cache(config.kv_cache)?;
-        let ctx = Cuda::open(device_ordinal)?;
-        let stream = Cuda::default_stream(&ctx);
+        let ctx = Device::open(device_ordinal)?;
+        let stream = Device::default_stream(&ctx);
         let used = || -> Result<u64, RuntimeError> {
-            let (free, total) = llmcuda_cuda::memory_info(&ctx)?;
+            let (free, total) = crate::device::memory_info(&ctx)?;
             Ok(total - free)
         };
         let mib = |bytes: u64| bytes as f64 / (1u64 << 20) as f64;
@@ -235,7 +235,7 @@ impl MuseGlimmerRuntime {
             runtime.sequence_ceiling.max(1),
             rows,
         )?;
-        Cuda::synchronize(&stream)?;
+        Device::synchronize(&stream)?;
         let (dflash, dflash_drafts) = match &runtime.dflash {
             Some(serving) if serving.drafts > 0 => {
                 let before = used()?;
@@ -244,7 +244,7 @@ impl MuseGlimmerRuntime {
                     return Err(refuse("a drafter that is not DFlash2"));
                 }
                 let dflash = MuseDflash2::load(&ctx, &stream, &drafter, &file, &model, width)?;
-                Cuda::synchronize(&stream)?;
+                Device::synchronize(&stream)?;
                 // A verify pass is at most a pass's rows.
                 let drafts = serving.drafts.min(dflash.max_drafts()).min(rows - 1);
                 tracing::info!(
@@ -275,7 +275,7 @@ impl MuseGlimmerRuntime {
                     runtime.max_image_patches,
                     width,
                 )?;
-                Cuda::synchronize(&stream)?;
+                Device::synchronize(&stream)?;
                 tracing::info!(
                     "device {device_ordinal} muse-glimmer {what}, {:.0} MiB by the device's count",
                     mib(used()?.saturating_sub(before)),
@@ -312,7 +312,7 @@ impl MuseGlimmerRuntime {
             );
         }
         let eos = end_tokens(&file, runtime.stop_on_eos);
-        let arena = SnapshotArena::new(
+        let arena = SnapshotArena::new::<Device>(
             &ctx,
             &config,
             runtime.retention_interval.max(1),
@@ -358,7 +358,7 @@ impl MuseGlimmerRuntime {
 
     /// Save `seq`'s carried state when it stands on a retention boundary.
     fn checkpoint(
-        stream: &Arc<CudaStream>,
+        stream: &Arc<Stream>,
         model: &MuseModel,
         residents: &mut Residents<MuseState>,
         seq: &mut Sequence,
@@ -402,7 +402,7 @@ impl MuseGlimmerRuntime {
                 // for when it next decodes alone.
                 Some(dflash) => {
                     let rows = group.len();
-                    let mut tap = |layer: usize, h: &CudaSlice<f32>| {
+                    let mut tap = |layer: usize, h: &Buffer<f32>| {
                         dflash.tap(stream, model, layer, h, 0, rows)
                     };
                     self.pass.decode_tapped(
@@ -453,7 +453,7 @@ impl MuseGlimmerRuntime {
                 let chosen = if seq.picker.greedy() {
                     greedy[row]
                 } else {
-                    if let Err(e) = Cuda::copy_to_host(
+                    if let Err(e) = Device::copy_to_host(
                         &self.stream,
                         self.pass.logits(),
                         row * vocab,
@@ -561,7 +561,7 @@ impl MuseGlimmerRuntime {
         {
             let (stream, model) = (&self.stream, &self.model);
             let mut tap =
-                |layer: usize, h: &CudaSlice<f32>| dflash.tap(stream, model, layer, h, 0, rows);
+                |layer: usize, h: &Buffer<f32>| dflash.tap(stream, model, layer, h, 0, rows);
             self.pass.verify(
                 stream,
                 model,
@@ -583,7 +583,7 @@ impl MuseGlimmerRuntime {
             let chosen = if seq.picker.greedy() {
                 greedy[row]
             } else {
-                Cuda::copy_to_host(
+                Device::copy_to_host(
                     &self.stream,
                     self.pass.logits(),
                     row * vocab,
@@ -707,7 +707,7 @@ impl MuseGlimmerRuntime {
         {
             let (stream, model) = (&self.stream, &self.model);
             let mut tap =
-                |layer: usize, h: &CudaSlice<f32>| dflash.tap(stream, model, layer, h, 0, rows);
+                |layer: usize, h: &Buffer<f32>| dflash.tap(stream, model, layer, h, 0, rows);
             let mut states: SmallVec<[&mut MuseState; MAX_BATCHED_DECODES]> =
                 taken.iter_mut().map(|(_, seq)| &mut seq.state).collect();
             self.pass.verify_many(
@@ -732,7 +732,7 @@ impl MuseGlimmerRuntime {
                 let chosen = if seq.picker.greedy() {
                     greedy[first + row]
                 } else {
-                    Cuda::copy_to_host(
+                    Device::copy_to_host(
                         &self.stream,
                         self.pass.logits(),
                         (first + row) * vocab,
@@ -953,7 +953,7 @@ impl ModelRuntime for MuseGlimmerRuntime {
                 match (self.dflash.as_mut(), seq.dflash.as_mut()) {
                     (Some(dflash), Some(context)) if skip < rows => {
                         {
-                            let mut tap = |layer: usize, h: &CudaSlice<f32>| {
+                            let mut tap = |layer: usize, h: &Buffer<f32>| {
                                 dflash.tap(stream, model, layer, h, skip, rows - skip)
                             };
                             prefill_piece(
@@ -1000,7 +1000,7 @@ impl ModelRuntime for MuseGlimmerRuntime {
                     let token = if seq.picker.greedy() {
                         self.pass.greedy(&self.stream, &self.model, 1)?[0]
                     } else {
-                        Cuda::copy_to_host(
+                        Device::copy_to_host(
                             &self.stream,
                             self.pass.logits(),
                             0,

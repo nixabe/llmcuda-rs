@@ -26,7 +26,7 @@ fn run(worker: &mut Worker) -> Result<(Vec<i32>, Option<Arc<SequenceSnapshot>>),
             .step_device()
             .map_err(|failure| failure.to_string())?;
         output.extend(step.generated.into_iter().map(|(_, token)| token));
-        if let Some((_, retained)) = step.retained.into_iter().last() {
+        if let Some((_, retained)) = step.retained.into_iter().next_back() {
             snapshot = Some(retained);
         }
         if !step.completed.is_empty() {

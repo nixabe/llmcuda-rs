@@ -21,7 +21,7 @@
 //! Q8_0 and bf16 matrices, the attention is the generic decode kernel at
 //! the drafter's geometry (as `crate::drafting::dflash` uses it: a block's rows
 //! appended to the cache, then one call a row over the keys through the
-//! block's end), and the glue is `llmcuda_cuda::kernels::dspark`.
+//! block's end), and the glue is `crate::device::kernels::dspark`.
 //!
 //! # Context windows
 //!
@@ -32,33 +32,33 @@
 //! positions when the caller asks, which truncates what that layer sees
 //! and nothing else.
 
+use crate::device::Device;
 use llmcuda_backend::Backend;
-use llmcuda_cuda::Cuda;
 use std::sync::Arc;
 
-use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
-use llmcuda_cuda::kernels::attention::{AttentionKernels, AttnDecodeScratch};
-use llmcuda_cuda::kernels::dspark::DSparkKernels;
-use llmcuda_cuda::kernels::q8_repack::Q8Repack;
+use crate::device::kernels::attention::{AttentionKernels, AttnDecodeScratch};
+use crate::device::kernels::dspark::DSparkKernels;
+use crate::device::kernels::q8_repack::Q8Repack;
+use crate::device::{Buffer, Context, Stream};
 use llmcuda_gguf::{GgmlType, GgufFile};
 use llmcuda_model::DSparkConfig;
 
 use super::{InklingModel, InklingPass, Loader, Matrix, Res, bad};
-use crate::viewslice::subslice;
+use crate::device::viewslice::subslice;
 
 struct Layer {
-    attn_norm: CudaSlice<f32>,
+    attn_norm: Buffer<f32>,
     wq: Matrix,
     wk: Matrix,
     wv: Matrix,
     wo: Matrix,
     wk_ctx: Matrix,
     wv_ctx: Matrix,
-    q_norm: CudaSlice<f32>,
-    k_norm: CudaSlice<f32>,
-    k_ctx_norm: CudaSlice<f32>,
-    ctx_norm: CudaSlice<f32>,
-    ffn_norm: CudaSlice<f32>,
+    q_norm: Buffer<f32>,
+    k_norm: Buffer<f32>,
+    k_ctx_norm: Buffer<f32>,
+    ctx_norm: Buffer<f32>,
+    ffn_norm: Buffer<f32>,
     gate: Matrix,
     up: Matrix,
     down: Matrix,
@@ -66,8 +66,8 @@ struct Layer {
 
 /// One drafter layer's keys and values over a run of positions.
 struct Window {
-    k: CudaSlice<u16>,
-    v: CudaSlice<u16>,
+    k: Buffer<u16>,
+    v: Buffer<u16>,
     /// Positions the buffers hold.
     cap: usize,
     /// Positions kept behind a write when the buffers slide.
@@ -82,7 +82,7 @@ impl Window {
     /// Room for rows `[pos, pos + rows)`: when they would not fit, the
     /// `keep` rows before `pos` move to the front and everything older is
     /// dropped.
-    fn make_room(&mut self, stream: &Arc<CudaStream>, pos: usize, rows: usize, kv: usize) -> Res {
+    fn make_room(&mut self, stream: &Arc<Stream>, pos: usize, rows: usize, kv: usize) -> Res {
         let rel = pos
             .checked_sub(self.base)
             .ok_or_else(|| bad("a drafter cache write behind its window"))?;
@@ -103,7 +103,7 @@ impl Window {
                 // SAFETY: both ranges are inside the buffer and disjoint.
                 let src = unsafe { subslice(stream, buf, (shift + moved) * kv, piece * kv) };
                 let mut dst = unsafe { subslice(stream, buf, moved * kv, piece * kv) };
-                Cuda::copy_all(stream, &*src, &mut *dst)?;
+                Device::copy_all(stream, &*src, &mut *dst)?;
             }
             moved += piece;
         }
@@ -116,7 +116,7 @@ impl Window {
 /// head's context row.
 pub struct DSparkContext {
     layers: Vec<Window>,
-    f_rnn: CudaSlice<f32>,
+    f_rnn: Buffer<f32>,
     /// Positions `[start, end)` hold injected context.
     start: usize,
     end: usize,
@@ -191,19 +191,19 @@ pub struct DSpark {
     attn: AttentionKernels,
     dec: AttnDecodeScratch,
     layers: Vec<Layer>,
-    tok_norm: CudaSlice<f32>,
-    output_norm: CudaSlice<f32>,
+    tok_norm: Buffer<f32>,
+    output_norm: Buffer<f32>,
     /// `[block - 1][n]`: the input of masked slot `k + 1` is row `k`.
-    mask_embd: CudaSlice<f32>,
+    mask_embd: Buffer<f32>,
     /// `[layers + 1][taps]`: a mix a layer, then the Markov head's.
-    mixes: CudaSlice<f32>,
-    markov_ctx_norm: CudaSlice<f32>,
+    mixes: Buffer<f32>,
+    markov_ctx_norm: Buffer<f32>,
     /// bf16, `[vocab][rank]`.
-    w1: CudaSlice<u16>,
+    w1: Buffer<u16>,
     w2: Matrix,
-    w2_bias: CudaSlice<f32>,
+    w2_bias: Buffer<f32>,
     joint: Matrix,
-    joint_bias: CudaSlice<f32>,
+    joint_bias: Buffer<f32>,
     bytes: usize,
     /// Positions of the full-attention layers a context keeps, when
     /// bounded.
@@ -211,43 +211,43 @@ pub struct DSpark {
 
     /// Rows one injection takes at most.
     max_rows: usize,
-    mixed: CudaSlice<f32>,
-    ctx_normed: CudaSlice<f32>,
-    ctx_k: CudaSlice<f32>,
-    ctx_k_normed: CudaSlice<f32>,
-    ctx_k_roped: CudaSlice<f32>,
-    ctx_v: CudaSlice<f32>,
+    mixed: Buffer<f32>,
+    ctx_normed: Buffer<f32>,
+    ctx_k: Buffer<f32>,
+    ctx_k_normed: Buffer<f32>,
+    ctx_k_roped: Buffer<f32>,
+    ctx_v: Buffer<f32>,
     /// Every GEMM's input, rounded to binary16.
-    half: CudaSlice<u16>,
+    half: Buffer<u16>,
 
-    d_id: CudaSlice<i32>,
-    anchor: CudaSlice<f32>,
+    d_id: Buffer<i32>,
+    anchor: Buffer<f32>,
     host_embd: Vec<f32>,
-    x: CudaSlice<f32>,
-    normed: CudaSlice<f32>,
-    q: CudaSlice<f32>,
-    q_normed: CudaSlice<f32>,
-    q_roped: CudaSlice<f32>,
-    k: CudaSlice<f32>,
-    k_normed: CudaSlice<f32>,
-    k_roped: CudaSlice<f32>,
-    v: CudaSlice<f32>,
-    attn_out: CudaSlice<f32>,
-    proj: CudaSlice<f32>,
-    gate: CudaSlice<f32>,
-    up: CudaSlice<f32>,
-    act: CudaSlice<f32>,
-    logits: CudaSlice<f32>,
-    state: CudaSlice<f32>,
-    joint_in: CudaSlice<f32>,
-    projected: CudaSlice<f32>,
-    markov: CudaSlice<f32>,
-    bias: CudaSlice<f32>,
+    x: Buffer<f32>,
+    normed: Buffer<f32>,
+    q: Buffer<f32>,
+    q_normed: Buffer<f32>,
+    q_roped: Buffer<f32>,
+    k: Buffer<f32>,
+    k_normed: Buffer<f32>,
+    k_roped: Buffer<f32>,
+    v: Buffer<f32>,
+    attn_out: Buffer<f32>,
+    proj: Buffer<f32>,
+    gate: Buffer<f32>,
+    up: Buffer<f32>,
+    act: Buffer<f32>,
+    logits: Buffer<f32>,
+    state: Buffer<f32>,
+    joint_in: Buffer<f32>,
+    projected: Buffer<f32>,
+    markov: Buffer<f32>,
+    bias: Buffer<f32>,
     /// The committed token, then the token drafted at each slot.
-    picks: CudaSlice<i32>,
+    picks: Buffer<i32>,
     /// Device scalars: the block's position, then each layer's write row
     /// and deepest key.
-    positions: CudaSlice<i32>,
+    positions: Buffer<i32>,
     host_positions: Vec<i32>,
     host_picks: Vec<i32>,
 }
@@ -257,8 +257,8 @@ impl DSpark {
     /// [`Self::inject`]; `full_keep` bounds the positions a full-attention
     /// layer's cache keeps (see the module docs), `None` for all of them.
     pub fn load(
-        ctx: &Arc<CudaContext>,
-        stream: &Arc<CudaStream>,
+        ctx: &Arc<Context>,
+        stream: &Arc<Stream>,
         file: &GgufFile,
         model: &InklingModel,
         max_rows: usize,
@@ -334,7 +334,7 @@ impl DSpark {
             // Inkling-2-Mini's vocabulary and rank. Counted as
             // loaded either way.
             l.bytes += elements * 2;
-            Cuda::upload_host_resident(stream, &words)?
+            Device::upload_host_resident(stream, &words)?
         };
         let mask_rows = {
             let (_, _, elements) = l.info("mask_embd.weight")?;
@@ -343,7 +343,7 @@ impl DSpark {
             }
             elements / n
         };
-        let f = |len: usize| Cuda::alloc_zeros::<f32>(stream, len);
+        let f = |len: usize| Device::alloc_zeros::<f32>(stream, len);
         let widest = n.max(qd).max(ffn);
         let half_len = (max_rows * n).max(block * widest).max(2 * rank + 2 * n);
         let attn =
@@ -357,7 +357,7 @@ impl DSpark {
             mask_embd: l.floats("mask_embd.weight", mask_rows * n)?,
             mixes: {
                 l.bytes += mixes.len() * 4;
-                Cuda::upload(stream, &mixes)?
+                Device::upload(stream, &mixes)?
             },
             markov_ctx_norm: l.floats("markov_ctx_norm.weight", n)?,
             w1,
@@ -378,8 +378,8 @@ impl DSpark {
             ctx_k_normed: f(max_rows * kv)?,
             ctx_k_roped: f(max_rows * kv)?,
             ctx_v: f(max_rows * kv)?,
-            half: Cuda::alloc_zeros::<u16>(stream, half_len)?,
-            d_id: Cuda::alloc_zeros::<i32>(stream, 1)?,
+            half: Device::alloc_zeros::<u16>(stream, half_len)?,
+            d_id: Device::alloc_zeros::<i32>(stream, 1)?,
             anchor: f(n)?,
             host_embd: Vec::with_capacity(n),
             x: f(block * n)?,
@@ -402,8 +402,8 @@ impl DSpark {
             projected: f(3 * rank)?,
             markov: f(rank)?,
             bias: f(vocab)?,
-            picks: Cuda::alloc_zeros::<i32>(stream, block)?,
-            positions: Cuda::alloc_zeros::<i32>(stream, 1 + 2 * config.num_layers as usize)?,
+            picks: Device::alloc_zeros::<i32>(stream, block)?,
+            positions: Device::alloc_zeros::<i32>(stream, 1 + 2 * config.num_layers as usize)?,
             host_positions: vec![0; 1 + 2 * config.num_layers as usize],
             host_picks: vec![0; block],
             config,
@@ -428,7 +428,7 @@ impl DSpark {
     }
 
     /// A fresh context for a sequence of at most `positions` positions.
-    pub fn new_context(&self, stream: &Arc<CudaStream>, positions: usize) -> Res<DSparkContext> {
+    pub fn new_context(&self, stream: &Arc<Stream>, positions: usize) -> Res<DSparkContext> {
         let kv = self.config.kv_dim() as usize;
         let capacity = positions + self.config.block_size as usize;
         let mut layers = Vec::with_capacity(self.layers.len());
@@ -437,8 +437,8 @@ impl DSpark {
                 .config
                 .cache_shape(l, capacity, self.max_rows, self.full_keep);
             layers.push(Window {
-                k: Cuda::alloc_zeros::<u16>(stream, cap * kv)?,
-                v: Cuda::alloc_zeros::<u16>(stream, cap * kv)?,
+                k: Device::alloc_zeros::<u16>(stream, cap * kv)?,
+                v: Device::alloc_zeros::<u16>(stream, cap * kv)?,
                 cap,
                 keep,
                 base: 0,
@@ -447,7 +447,7 @@ impl DSpark {
         }
         Ok(DSparkContext {
             layers,
-            f_rnn: Cuda::alloc_zeros::<f32>(stream, self.config.hidden_size as usize)?,
+            f_rnn: Device::alloc_zeros::<f32>(stream, self.config.hidden_size as usize)?,
             start: 0,
             end: 0,
             rnn_end: 0,
@@ -471,9 +471,9 @@ impl DSpark {
     #[allow(clippy::too_many_arguments)]
     pub fn inject(
         &mut self,
-        stream: &Arc<CudaStream>,
+        stream: &Arc<Stream>,
         model: &InklingModel,
-        planes: &CudaSlice<f32>,
+        planes: &Buffer<f32>,
         plane_rows: usize,
         row0: usize,
         rows: usize,
@@ -505,7 +505,7 @@ impl DSpark {
             w.make_room(stream, pos, rows, kv)?;
             self.host_positions[1 + l] = (pos - w.base) as i32;
         }
-        Cuda::copy_from_host(stream, &self.host_positions, &mut self.positions, 0)?;
+        Device::copy_from_host(stream, &self.host_positions, &mut self.positions, 0)?;
         // SAFETY (every view below): a prefix or an element range of a
         // buffer this struct owns, sized at construction for `max_rows`.
         let at = unsafe { subslice(stream, &self.positions, 0, 1) };
@@ -610,7 +610,7 @@ impl DSpark {
     #[allow(clippy::too_many_arguments)]
     pub fn draft(
         &mut self,
-        stream: &Arc<CudaStream>,
+        stream: &Arc<Stream>,
         model: &InklingModel,
         ctx: &mut DSparkContext,
         id_last: i32,
@@ -664,13 +664,13 @@ impl DSpark {
             self.host_positions[1 + l] = (position - w.base) as i32;
             self.host_positions[1 + layers + l] = (end - 1 - start) as i32;
         }
-        Cuda::copy_from_host(stream, &self.host_positions, &mut self.positions, 0)?;
+        Device::copy_from_host(stream, &self.host_positions, &mut self.positions, 0)?;
         // SAFETY (every view below): a prefix, a row or an element of a
         // buffer this struct owns, sized at construction for a whole block.
         let at = unsafe { subslice(stream, &self.positions, 0, 1) };
 
         // The committed token's normalized embedding, then the mask rows.
-        Cuda::copy_from_host(stream, &[id_last], &mut self.d_id, 0)?;
+        Device::copy_from_host(stream, &[id_last], &mut self.d_id, 0)?;
         model.embed(
             stream,
             &[id_last],
@@ -685,7 +685,7 @@ impl DSpark {
                 .rms_norm(stream, &self.anchor, &self.tok_norm, &mut first, 1, n, eps)?;
             let masks = unsafe { subslice(stream, &self.mask_embd, 0, n_draft * n) };
             let mut rest = unsafe { subslice(stream, &self.x, n, n_draft * n) };
-            Cuda::copy_all(stream, &*masks, &mut *rest)?;
+            Device::copy_all(stream, &*masks, &mut *rest)?;
         }
 
         for (l, layer) in self.layers.iter().enumerate() {
@@ -832,10 +832,10 @@ impl DSpark {
 
         // The Markov head along the block: each slot's logits biased by a
         // state the tokens before it moved, and its token the largest.
-        Cuda::zero(stream, &mut self.state)?;
+        Device::zero(stream, &mut self.state)?;
         {
             let mut first = unsafe { subslice(stream, &self.picks, 0, 1) };
-            Cuda::copy_from_host(stream, &[id_last], &mut *first, 0)?;
+            Device::copy_from_host(stream, &[id_last], &mut *first, 0)?;
         }
         for i in 1..=n_draft {
             let prev = unsafe { subslice(stream, &self.picks, i - 1, 1) };
@@ -886,8 +886,8 @@ impl DSpark {
                 &mut pick,
             )?;
         }
-        Cuda::copy_to_host(stream, &self.picks, 0, &mut self.host_picks)?;
-        Cuda::synchronize(stream)?;
+        Device::copy_to_host(stream, &self.picks, 0, &mut self.host_picks)?;
+        Device::synchronize(stream)?;
         out.extend_from_slice(&self.host_picks[1..=n_draft]);
         Ok(())
     }

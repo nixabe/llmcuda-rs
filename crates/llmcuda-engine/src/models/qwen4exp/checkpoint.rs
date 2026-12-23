@@ -14,9 +14,9 @@
 
 use std::sync::Arc;
 
-use cudarc::driver::CudaStream;
+use crate::device::Device;
+use crate::device::Stream;
 use llmcuda_backend::Backend;
-use llmcuda_cuda::Cuda;
 use llmcuda_model::config::LayerKind;
 
 use crate::cache::{Saved, SequenceSave};
@@ -82,18 +82,14 @@ impl Qwen4Model {
 
 impl Qwen4State {
     /// Copy what this state carries at its position into `into`.
-    pub fn save(
-        &self,
-        stream: &Arc<CudaStream>,
-        into: &mut Qwen4Checkpoint,
-    ) -> Result<(), Qwen4Error> {
+    pub fn save(&self, stream: &Arc<Stream>, into: &mut Qwen4Checkpoint) -> Result<(), Qwen4Error> {
         let mut at = 0usize;
         self.each_carried(&mut |buffer| {
             let end = at + buffer.len();
             let Some(host) = into.floats.get_mut(at..end) else {
                 return Err(err("a checkpoint smaller than the state it is given"));
             };
-            Cuda::copy_to_host(stream, buffer, 0, host).map_err(err)?;
+            Device::copy_to_host(stream, buffer, 0, host).map_err(err)?;
             at = end;
             Ok(())
         })?;
@@ -114,11 +110,7 @@ impl Qwen4State {
     ///
     /// Only for a checkpoint saved from this state, or from one that held
     /// the same tokens up to that position.
-    pub fn rewind(
-        &mut self,
-        stream: &Arc<CudaStream>,
-        to: &Qwen4Checkpoint,
-    ) -> Result<(), Qwen4Error> {
+    pub fn rewind(&mut self, stream: &Arc<Stream>, to: &Qwen4Checkpoint) -> Result<(), Qwen4Error> {
         if to.position > self.max_seq() {
             return Err(err(format!(
                 "a checkpoint at position {} for a sequence of {}",
@@ -132,7 +124,7 @@ impl Qwen4State {
             let Some(host) = to.floats.get(at..end) else {
                 return Err(err("a checkpoint smaller than the state it restores"));
             };
-            Cuda::copy_from_host(stream, host, buffer, 0).map_err(err)?;
+            Device::copy_from_host(stream, host, buffer, 0).map_err(err)?;
             at = end;
             Ok(())
         })?;
@@ -150,7 +142,7 @@ impl Qwen4State {
 }
 
 impl SequenceSave for Qwen4State {
-    type With<'a> = &'a Arc<CudaStream>;
+    type With<'a> = &'a Arc<Stream>;
     type Saved = Qwen4Checkpoint;
     type Error = Qwen4Error;
 
@@ -162,20 +154,16 @@ impl SequenceSave for Qwen4State {
         Qwen4State::max_seq(self)
     }
 
-    fn save(&self, stream: &Arc<CudaStream>, into: &mut Qwen4Checkpoint) -> Result<(), Qwen4Error> {
+    fn save(&self, stream: &Arc<Stream>, into: &mut Qwen4Checkpoint) -> Result<(), Qwen4Error> {
         Qwen4State::save(self, stream, into)
     }
 
-    fn restore(
-        &mut self,
-        stream: &Arc<CudaStream>,
-        from: &Qwen4Checkpoint,
-    ) -> Result<(), Qwen4Error> {
+    fn restore(&mut self, stream: &Arc<Stream>, from: &Qwen4Checkpoint) -> Result<(), Qwen4Error> {
         self.rewind(stream, from)
     }
 
     /// Its recurrent layers cannot.
-    fn go_back(&mut self, _: &Arc<CudaStream>, _: usize) -> Result<(), Qwen4Error> {
+    fn go_back(&mut self, _: &Arc<Stream>, _: usize) -> Result<(), Qwen4Error> {
         Err(err("a recurrent state resumed without a checkpoint"))
     }
 }

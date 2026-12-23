@@ -60,7 +60,7 @@ use llmcuda_kernels::quant::{BLOCK_Q4_K_BYTES, BlockQ4K, dequantize_q4_k};
 use llmcuda_model::Dflash2Config;
 
 use super::{MuseModel, Res, err, f32_tensor, q4k_stack};
-use crate::viewslice::subslice;
+use crate::device::viewslice::subslice;
 
 /// A bf16 matrix as the file stores it, and the power of two the GEMM
 /// stages it at ([`bf16_half_exponent`]).

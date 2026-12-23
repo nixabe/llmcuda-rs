@@ -132,8 +132,10 @@ impl SequenceState {
         let d_position = Cuda::alloc_zeros::<i32>(stream, 2)?;
         // SAFETY: both views are inside the two-element buffer just
         // allocated, and live exactly as long as the struct that owns it.
-        let slot_position_view = unsafe { crate::viewslice::subslice(stream, &d_position, 0, 1) };
-        let rope_position_view = unsafe { crate::viewslice::subslice(stream, &d_position, 1, 1) };
+        let slot_position_view =
+            unsafe { crate::device::viewslice::subslice(stream, &d_position, 0, 1) };
+        let rope_position_view =
+            unsafe { crate::device::viewslice::subslice(stream, &d_position, 1, 1) };
         Ok(Self {
             gdn: gdn_states,
             kv,
@@ -294,14 +296,14 @@ impl SequenceSave for SequenceState {
                 cache.snapshot_range_into(stream, start, position, prefix)?;
             }
             for (state, host) in self.gdn.iter().zip(states) {
-                let conv = Cuda::host_len(&host.conv);
-                Cuda::copy_to_pinned(stream, &state.conv, 0, &mut host.conv, 0, conv)?;
-                let recurrent = Cuda::host_len(&host.recurrent);
+                let conv = host.conv.len();
+                Cuda::copy_to_pinned(stream, &state.conv, 0, host.conv.on_mut::<Cuda>()?, 0, conv)?;
+                let recurrent = host.recurrent.len();
                 Cuda::copy_to_pinned(
                     stream,
                     &state.recurrent,
                     0,
-                    &mut host.recurrent,
+                    host.recurrent.on_mut::<Cuda>()?,
                     0,
                     recurrent,
                 )?;
@@ -336,15 +338,22 @@ impl SequenceSave for SequenceState {
                     return Err(StateError::SnapshotShape);
                 }
                 for (state, host) in gdn.iter_mut().zip(states) {
-                    let conv = Cuda::host_len(&host.conv);
-                    let recurrent = Cuda::host_len(&host.recurrent);
+                    let conv = host.conv.len();
+                    let recurrent = host.recurrent.len();
                     if state.conv.len() != conv || state.recurrent.len() != recurrent {
                         return Err(StateError::SnapshotShape);
                     }
-                    Cuda::copy_from_pinned(stream, &host.conv, 0, &mut state.conv, 0, conv)?;
                     Cuda::copy_from_pinned(
                         stream,
-                        &host.recurrent,
+                        host.conv.on::<Cuda>()?,
+                        0,
+                        &mut state.conv,
+                        0,
+                        conv,
+                    )?;
+                    Cuda::copy_from_pinned(
+                        stream,
+                        host.recurrent.on::<Cuda>()?,
                         0,
                         &mut state.recurrent,
                         0,

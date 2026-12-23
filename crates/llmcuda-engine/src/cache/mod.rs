@@ -14,6 +14,7 @@
 //!
 //! Neither is called inside a pass.
 
+pub(crate) mod pinned;
 pub(crate) mod prefix;
 pub(crate) mod residents;
 pub(crate) mod shared;

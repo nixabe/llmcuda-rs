@@ -1027,14 +1027,25 @@ impl Greedy {
             // SAFETY: row `i` of `logits`, of the two `[rows][ARGMAX_BLOCKS]`
             // scratch arrays and of `out`, all owned by the pass and none
             // used whole while the views are.
-            let row = unsafe { crate::viewslice::subslice(stream, logits, i * vocab, vocab) };
+            let row =
+                unsafe { crate::device::viewslice::subslice(stream, logits, i * vocab, vocab) };
             let mut values = unsafe {
-                crate::viewslice::subslice(stream, &self.values, i * ARGMAX_BLOCKS, ARGMAX_BLOCKS)
+                crate::device::viewslice::subslice(
+                    stream,
+                    &self.values,
+                    i * ARGMAX_BLOCKS,
+                    ARGMAX_BLOCKS,
+                )
             };
             let mut indices = unsafe {
-                crate::viewslice::subslice(stream, &self.indices, i * ARGMAX_BLOCKS, ARGMAX_BLOCKS)
+                crate::device::viewslice::subslice(
+                    stream,
+                    &self.indices,
+                    i * ARGMAX_BLOCKS,
+                    ARGMAX_BLOCKS,
+                )
             };
-            let mut out = unsafe { crate::viewslice::subslice(stream, &self.out, i, 1) };
+            let mut out = unsafe { crate::device::viewslice::subslice(stream, &self.out, i, 1) };
             kernels
                 .argmax(stream, &row, vocab, &mut values, &mut indices, &mut out)
                 .map_err(err)?;
@@ -1609,8 +1620,8 @@ impl Qwen4Pass {
         let d_position = Cuda::alloc_zeros::<i32>(stream, 2).map_err(err)?;
         // SAFETY: both views are inside the two-element buffer just
         // allocated and live exactly as long as the state that owns it.
-        let slot_view = unsafe { crate::viewslice::subslice(stream, &d_position, 0, 1) };
-        let rope_view = unsafe { crate::viewslice::subslice(stream, &d_position, 1, 1) };
+        let slot_view = unsafe { crate::device::viewslice::subslice(stream, &d_position, 0, 1) };
+        let rope_view = unsafe { crate::device::viewslice::subslice(stream, &d_position, 1, 1) };
         let engram_history = match &model.engram {
             Some(e) => Some(
                 Cuda::alloc_zeros::<f32>(stream, e.shape.history() * model.streams.wide())
@@ -1785,8 +1796,9 @@ impl Qwen4Pass {
         // never freed (`ManuallyDrop`), and do not outlive this call; no
         // other alias of `discard` is used while the view is, and `mixed` is
         // written only between the blocks' reads of its view.
-        let mixed = unsafe { crate::viewslice::subslice(stream, &self.mixed, 0, t * n) };
-        let mut discard = unsafe { crate::viewslice::subslice(stream, &self.discard, 0, t * n) };
+        let mixed = unsafe { crate::device::viewslice::subslice(stream, &self.mixed, 0, t * n) };
+        let mut discard =
+            unsafe { crate::device::viewslice::subslice(stream, &self.discard, 0, t * n) };
 
         // --- the layers ---------------------------------------------------
         let (mut gdn_slot, mut attn_slot) = (0usize, 0usize);
@@ -2261,7 +2273,7 @@ impl Qwen4Pass {
             // SAFETY: row `i` of five `[t][wide]` buffers this pass owns;
             // the views are dropped before the buffers are used whole again.
             let row = |b: &CudaSlice<f32>| unsafe {
-                crate::viewslice::subslice(stream, b, i * wide, wide)
+                crate::device::viewslice::subslice(stream, b, i * wide, wide)
             };
             let normalized = row(&self.engram_normalized);
             let gated = row(&self.engram_gated);
@@ -2323,8 +2335,9 @@ impl Qwen4Pass {
             } = &mut **state;
             let (pooled, partial) = &mut index[slot];
             // SAFETY: row `i` of `[t][dim]`.
-            let raw =
-                unsafe { crate::viewslice::subslice(stream, &self.index_keys, i * ix.dim, ix.dim) };
+            let raw = unsafe {
+                crate::device::viewslice::subslice(stream, &self.index_keys, i * ix.dim, ix.dim)
+            };
             match &self.step {
                 Some(step) => step.index_pool(
                     stream, ix, &raw, partial, pooled, &w.k_norm, slot_view, *position, 1,
@@ -2363,10 +2376,10 @@ impl Qwen4Pass {
             }
             // SAFETY: row `i` of `[t][heads * dim]` and of `[t][keep]`.
             let mut query = unsafe {
-                crate::viewslice::subslice(stream, &self.index_queries, i * width, width)
+                crate::device::viewslice::subslice(stream, &self.index_queries, i * width, width)
             };
             let mut chosen = unsafe {
-                crate::viewslice::subslice(stream, &self.index_blocks, i * ix.keep, ix.keep)
+                crate::device::viewslice::subslice(stream, &self.index_blocks, i * ix.keep, ix.keep)
             };
             self.select
                 .index_query(stream, ix, &mut query, &w.q_norm, &state.slot_view, 1)

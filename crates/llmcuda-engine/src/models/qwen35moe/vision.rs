@@ -1,7 +1,7 @@
 //! Device-resident vision tower: encodes preprocessed images into
 //! language-model embedding rows.
 //!
-//! Orchestrates [`llmcuda_cuda::kernels::vision::VisionKernels`] into the full
+//! Orchestrates [`crate::device::kernels::vision::VisionKernels`] into the full
 //! `qwen3vl_merger` pipeline whose reference and provenance live in
 //! [`llmcuda_kernels::vision`]. One instance per worker device, constructed at
 //! startup with every device and host buffer pre-allocated for
@@ -13,14 +13,14 @@
 //! either, and the decode graphs never see any of these buffers, which is
 //! what keeps this feature structurally off the text hot path.
 
+use crate::device::Device;
 use llmcuda_backend::Backend;
-use llmcuda_cuda::Cuda;
 use std::sync::Arc;
 
-use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
+use crate::device::{Buffer, Context, Stream};
 use half::f16;
 
-use llmcuda_cuda::kernels::vision::{VisionError, VisionKernels};
+use crate::device::kernels::vision::{VisionError, VisionKernels};
 use llmcuda_gguf::GgufFile;
 use llmcuda_kernels::quant::{QK8_0, dequantize_row_q8_0};
 use llmcuda_kernels::vision::tower::{VisionBlockWeights, VisionWeights, resized_pos_embed};
@@ -132,7 +132,7 @@ pub enum VisionForwardError {
     /// The kernels or a launch failed.
     Kernels(VisionError),
     /// The driver failed.
-    Driver(cudarc::driver::DriverError),
+    Driver(crate::device::DeviceError),
     /// An image exceeds the pre-allocated patch budget.
     TooManyPatches { patches: usize, max: usize },
     /// The weights disagree with the config's shapes.
@@ -161,32 +161,32 @@ impl From<VisionError> for VisionForwardError {
     }
 }
 
-impl From<cudarc::driver::DriverError> for VisionForwardError {
-    fn from(e: cudarc::driver::DriverError) -> Self {
+impl From<crate::device::DeviceError> for VisionForwardError {
+    fn from(e: crate::device::DeviceError) -> Self {
         Self::Driver(e)
     }
 }
 
 /// One block's device weights, f16.
 struct DeviceBlock {
-    ln1_w: CudaSlice<f16>,
-    ln1_b: CudaSlice<f16>,
-    qkv_w: CudaSlice<f16>,
-    qkv_b: CudaSlice<f16>,
-    out_w: CudaSlice<f16>,
-    out_b: CudaSlice<f16>,
-    ln2_w: CudaSlice<f16>,
-    ln2_b: CudaSlice<f16>,
-    up_w: CudaSlice<f16>,
-    up_b: CudaSlice<f16>,
-    down_w: CudaSlice<f16>,
-    down_b: CudaSlice<f16>,
+    ln1_w: Buffer<f16>,
+    ln1_b: Buffer<f16>,
+    qkv_w: Buffer<f16>,
+    qkv_b: Buffer<f16>,
+    out_w: Buffer<f16>,
+    out_b: Buffer<f16>,
+    ln2_w: Buffer<f16>,
+    ln2_b: Buffer<f16>,
+    up_w: Buffer<f16>,
+    up_b: Buffer<f16>,
+    down_w: Buffer<f16>,
+    down_b: Buffer<f16>,
 }
 
 /// The vision tower resident on one device.
 pub struct VisionForward {
     kernels: VisionKernels,
-    stream: Arc<CudaStream>,
+    stream: Arc<Stream>,
     cfg: VisionConfig,
     max_patches: usize,
     /// Heads whose score matrices are materialized at once; bounds the
@@ -194,31 +194,31 @@ pub struct VisionForward {
     head_chunk: usize,
 
     // Weights, f16.
-    patch_embed: CudaSlice<f16>,
-    patch_bias: CudaSlice<f16>,
+    patch_embed: Buffer<f16>,
+    patch_bias: Buffer<f16>,
     blocks: Vec<DeviceBlock>,
-    post_ln_w: CudaSlice<f16>,
-    post_ln_b: CudaSlice<f16>,
-    fc1_w: CudaSlice<f16>,
-    fc1_b: CudaSlice<f16>,
-    fc2_w: CudaSlice<f16>,
-    fc2_b: CudaSlice<f16>,
+    post_ln_w: Buffer<f16>,
+    post_ln_b: Buffer<f16>,
+    fc1_w: Buffer<f16>,
+    fc1_b: Buffer<f16>,
+    fc2_w: Buffer<f16>,
+    fc2_b: Buffer<f16>,
     /// Raw 48×48 grid kept on the host for per-image bilinear resize.
     pos_embed_host: Vec<f32>,
 
     // Activations, pre-sized to `max_patches`.
-    patches_in: CudaSlice<f16>,
-    x: CudaSlice<f16>,
-    normed: CudaSlice<f16>,
-    qkv: CudaSlice<f16>,
-    attn: CudaSlice<f16>,
-    ffn: CudaSlice<f16>,
-    scores: CudaSlice<f16>,
-    pos_embed_img: CudaSlice<f16>,
-    positions: CudaSlice<i32>,
-    merged_mid: CudaSlice<f16>,
-    out_f16: CudaSlice<f16>,
-    out_f32: CudaSlice<f32>,
+    patches_in: Buffer<f16>,
+    x: Buffer<f16>,
+    normed: Buffer<f16>,
+    qkv: Buffer<f16>,
+    attn: Buffer<f16>,
+    ffn: Buffer<f16>,
+    scores: Buffer<f16>,
+    pos_embed_img: Buffer<f16>,
+    positions: Buffer<i32>,
+    merged_mid: Buffer<f16>,
+    out_f16: Buffer<f16>,
+    out_f32: Buffer<f32>,
 
     // Reused host staging (rule 6: no per-image allocation).
     stage_f16: Vec<f16>,
@@ -234,8 +234,8 @@ impl VisionForward {
     /// Upload `weights` and pre-allocate every buffer for images up to
     /// `max_patches` patches (`max_patches / 4` output tokens).
     pub fn new(
-        ctx: &Arc<CudaContext>,
-        stream: Arc<CudaStream>,
+        ctx: &Arc<Context>,
+        stream: Arc<Stream>,
         cfg: &VisionConfig,
         weights: &VisionWeights,
         max_patches: usize,
@@ -267,8 +267,8 @@ impl VisionForward {
         check("blocks", weights.blocks.len(), cfg.num_layers as usize)?;
 
         let kernels = VisionKernels::new(ctx, stream.clone())?;
-        let up = |v: &[f32]| -> Result<CudaSlice<f16>, VisionForwardError> {
-            Ok(Cuda::upload(&stream, &to_f16(v))?)
+        let up = |v: &[f32]| -> Result<Buffer<f16>, VisionForwardError> {
+            Ok(Device::upload(&stream, &to_f16(v))?)
         };
 
         let blocks = weights
@@ -307,18 +307,18 @@ impl VisionForward {
             fc2_w: up(&weights.fc2_w)?,
             fc2_b: up(&weights.fc2_b)?,
             pos_embed_host: weights.pos_embed.clone(),
-            patches_in: Cuda::alloc_zeros(&stream, max_patches * patch_len)?,
-            x: Cuda::alloc_zeros(&stream, max_patches * hidden)?,
-            normed: Cuda::alloc_zeros(&stream, max_patches * hidden)?,
-            qkv: Cuda::alloc_zeros(&stream, max_patches * 3 * hidden)?,
-            attn: Cuda::alloc_zeros(&stream, max_patches * hidden)?,
-            ffn: Cuda::alloc_zeros(&stream, max_patches * ffn)?,
-            scores: Cuda::alloc_zeros(&stream, head_chunk * max_patches * max_patches)?,
-            pos_embed_img: Cuda::alloc_zeros(&stream, max_patches * hidden)?,
-            positions: Cuda::alloc_zeros(&stream, 2 * max_patches)?,
-            merged_mid: Cuda::alloc_zeros(&stream, max_tokens * merged)?,
-            out_f16: Cuda::alloc_zeros(&stream, max_tokens * proj)?,
-            out_f32: Cuda::alloc_zeros(&stream, max_tokens * proj)?,
+            patches_in: Device::alloc_zeros(&stream, max_patches * patch_len)?,
+            x: Device::alloc_zeros(&stream, max_patches * hidden)?,
+            normed: Device::alloc_zeros(&stream, max_patches * hidden)?,
+            qkv: Device::alloc_zeros(&stream, max_patches * 3 * hidden)?,
+            attn: Device::alloc_zeros(&stream, max_patches * hidden)?,
+            ffn: Device::alloc_zeros(&stream, max_patches * ffn)?,
+            scores: Device::alloc_zeros(&stream, head_chunk * max_patches * max_patches)?,
+            pos_embed_img: Device::alloc_zeros(&stream, max_patches * hidden)?,
+            positions: Device::alloc_zeros(&stream, 2 * max_patches)?,
+            merged_mid: Device::alloc_zeros(&stream, max_tokens * merged)?,
+            out_f16: Device::alloc_zeros(&stream, max_tokens * proj)?,
+            out_f32: Device::alloc_zeros(&stream, max_tokens * proj)?,
             stage_f16: Vec::with_capacity(max_patches * patch_len),
             stage_pos: Vec::with_capacity(2 * max_patches),
             stage_f32: Vec::with_capacity(max_tokens * proj),
@@ -349,7 +349,7 @@ impl VisionForward {
     pub fn encode(
         &mut self,
         image: &PreprocessedImage,
-    ) -> Result<&CudaSlice<f32>, VisionForwardError> {
+    ) -> Result<&Buffer<f32>, VisionForwardError> {
         let cfg = self.cfg;
         let hidden = cfg.hidden_size as usize;
         let heads = cfg.num_heads as usize;
@@ -372,7 +372,7 @@ impl VisionForward {
         self.stage_f16.clear();
         self.stage_f16
             .extend(image.patches.iter().map(|&v| f16::from_f32(v)));
-        Cuda::copy_from_host(stream, &self.stage_f16, &mut self.patches_in, 0)?;
+        Device::copy_from_host(stream, &self.stage_f16, &mut self.patches_in, 0)?;
 
         let pos = resized_pos_embed(
             &self.pos_embed_host,
@@ -383,7 +383,7 @@ impl VisionForward {
         );
         self.stage_f16.clear();
         self.stage_f16.extend(pos.iter().map(|&v| f16::from_f32(v)));
-        Cuda::copy_from_host(stream, &self.stage_f16, &mut self.pos_embed_img, 0)?;
+        Device::copy_from_host(stream, &self.stage_f16, &mut self.pos_embed_img, 0)?;
 
         self.stage_pos.clear();
         self.stage_pos.resize(2 * n, 0);
@@ -394,7 +394,7 @@ impl VisionForward {
                 self.stage_pos[2 * i + 1] = x as i32;
             }
         }
-        Cuda::copy_from_host(stream, &self.stage_pos, &mut self.positions, 0)?;
+        Device::copy_from_host(stream, &self.stage_pos, &mut self.positions, 0)?;
 
         // Patch embedding + position embedding.
         self.kernels.proj(
@@ -558,7 +558,7 @@ impl VisionForward {
         )?;
         self.kernels
             .to_f32(stream, &self.out_f16, &mut self.out_f32, tokens * proj_dim)?;
-        Cuda::synchronize(stream)?;
+        Device::synchronize(stream)?;
         Ok(&self.out_f32)
     }
 
@@ -573,8 +573,8 @@ impl VisionForward {
         self.encode(image)?;
         self.stage_f32.clear();
         self.stage_f32.resize(tokens * proj, 0.0);
-        Cuda::copy_to_host(&self.stream, &self.out_f32, 0, &mut self.stage_f32)?;
-        Cuda::synchronize(&self.stream)?;
+        Device::copy_to_host(&self.stream, &self.out_f32, 0, &mut self.stage_f32)?;
+        Device::synchronize(&self.stream)?;
         Ok(self.stage_f32.clone())
     }
 }

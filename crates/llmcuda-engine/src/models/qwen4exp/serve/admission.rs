@@ -8,12 +8,14 @@ use llmcuda_sched::request::{BatchDescription, NewRequest, RequestId};
 use smallvec::SmallVec;
 
 use super::super::device::Device;
+use super::super::share::Shared;
 use super::super::{GROUP_MIN_ROWS, Qwen4State, SERVING_GROUP_PASSES, next_piece};
 use super::load::{PIECE_ROWS, Qwen4ExpRuntime};
-use super::sequence::Sequence;
+use super::sequence::{Retained, Sequence};
 use crate::cache::residents::log_resume;
-use crate::cache::snapshots::SnapshotSlots;
-use crate::cache::{PrefixCache, Prompt};
+use crate::cache::snapshots::{SequenceSnapshot, SnapshotSlots};
+use crate::cache::trail::Trail;
+use crate::cache::{PrefixCache, Prompt, SequenceSave};
 use crate::drafting::DraftTally;
 use crate::image::{ImagePlacement, SequenceImage, validate_placements};
 use crate::sampling::SamplingParams;
@@ -21,30 +23,19 @@ use crate::sampling::picker::{Output, TokenPicker};
 use crate::serving::runtime::{RuntimeError, RuntimeStep};
 use crate::serving::{ModelRuntime, check_prompt};
 
-impl ModelRuntime for Qwen4ExpRuntime {
-    fn refuse(&self, what: &str) -> RuntimeError {
-        RuntimeError::Model(
-            llmcuda_model::qwen4::ARCHITECTURE,
-            format!("qwen4exp does not serve {what}"),
-        )
-    }
-
-    fn slots(&self) -> SnapshotSlots {
-        self.arena.slots()
-    }
-
-    fn kept_here(&self) -> Option<Arc<dyn PrefixCache + Send + Sync>> {
-        Some(self.residents.index())
-    }
-
-    fn admit(
+impl Qwen4ExpRuntime {
+    /// Admit a sequence, from `snapshot` if one holds the beginning of its
+    /// prompt. How much of the prompt is computed already, and whether the
+    /// caches of that were copied to this card for it.
+    fn begin(
         &mut self,
         req: NewRequest,
         prompt: Vec<i32>,
         images: Vec<SequenceImage>,
         sampling: SamplingParams,
         constraint: Option<Box<ToolConstraint>>,
-    ) -> Result<u32, RuntimeError> {
+        snapshot: Option<Arc<SequenceSnapshot>>,
+    ) -> Result<(u32, bool), RuntimeError> {
         if self.sequences.contains_key(&req.id) {
             return Err(RuntimeError::DuplicateRequest(req.id));
         }
@@ -78,18 +69,36 @@ impl ModelRuntime for Qwen4ExpRuntime {
         };
         // The whole sequence's cache, reserved for its whole life.
         let full = req.full_seq_len() as usize;
-        let resume = self.residents.find(
-            Prompt {
-                tokens: &prompt,
-                images: &placements,
-                blocks: &[],
+        let asked = Prompt {
+            tokens: &prompt,
+            images: &placements,
+            blocks: &[],
+        };
+        if snapshot
+            .as_ref()
+            .is_some_and(|s| s.position() > prompt.len())
+        {
+            return Err(RuntimeError::SnapshotPrefix {
+                snapshot: snapshot.map_or(0, |s| s.position()),
+                prompt: prompt.len(),
+            });
+        }
+        let kept = match &snapshot {
+            Some(snapshot) => self
+                .residents
+                .take_sharing(asked, snapshot.position(), full)
+                .map(|resident| (snapshot.position(), resident)),
+            None => match self.residents.find(asked, full) {
+                Some(found) => {
+                    let at = found.position;
+                    Some((at, self.residents.take(found, &self.stream)?))
+                }
+                None => None,
             },
-            full,
-        );
-        let (state, checkpoints, kept_context) = match resume {
-            Some(found) => {
-                let at = found.position;
-                let mut resident = self.residents.take(found, &self.stream)?;
+        };
+        let copied = snapshot.is_some() && kept.is_none();
+        let (state, checkpoints, kept_context) = match kept {
+            Some((at, mut resident)) => {
                 log_resume("qwen4exp", req.id, at, prompt.len());
                 // The drafter's context for the positions before it, which
                 // a checkpoint does not hold; one that cannot go back is
@@ -126,6 +135,21 @@ impl ModelRuntime for Qwen4ExpRuntime {
             }
         };
         let mut state = state;
+        let mut trail = Trail::new(self.retention_interval, prompt.len());
+        let mut first = None;
+        if let Some(snapshot) = snapshot {
+            let mut shared = Shared::new(&mut state, &self.model, &prompt);
+            if copied {
+                shared.restore(&self.stream, &snapshot)?;
+                log_resume("qwen4exp", req.id, snapshot.position(), prompt.len());
+            } else {
+                shared.restore_in_place(&self.stream, &snapshot)?;
+            }
+            if snapshot.position() == prompt.len() {
+                first = snapshot.next_token();
+            }
+            trail.resume(snapshot);
+        }
         match image_rows {
             Some(rows) => state.set_images(
                 &self.stream,
@@ -161,11 +185,57 @@ impl ModelRuntime for Qwen4ExpRuntime {
                 output: Output::new(req.max_output_tokens),
                 picker: TokenPicker::new(sampling, constraint),
                 checkpoints,
+                trail,
+                first,
                 tally: DraftTally::default(),
                 dflash,
             },
         );
-        Ok(prefilled as u32)
+        Ok((prefilled as u32, copied))
+    }
+}
+
+impl ModelRuntime for Qwen4ExpRuntime {
+    fn refuse(&self, what: &str) -> RuntimeError {
+        RuntimeError::Model(
+            llmcuda_model::qwen4::ARCHITECTURE,
+            format!("qwen4exp does not serve {what}"),
+        )
+    }
+
+    fn slots(&self) -> SnapshotSlots {
+        self.arena.slots()
+    }
+
+    fn kept_here(&self) -> Option<Arc<dyn PrefixCache + Send + Sync>> {
+        Some(self.residents.index())
+    }
+
+    fn admit(
+        &mut self,
+        req: NewRequest,
+        prompt: Vec<i32>,
+        images: Vec<SequenceImage>,
+        sampling: SamplingParams,
+        constraint: Option<Box<ToolConstraint>>,
+    ) -> Result<u32, RuntimeError> {
+        self.begin(req, prompt, images, sampling, constraint, None)
+            .map(|(prefilled, _)| prefilled)
+    }
+
+    /// From the caches this card still has of the same tokens, if it does,
+    /// and else from the snapshot's own.
+    fn admit_restored(
+        &mut self,
+        req: NewRequest,
+        prompt: Vec<i32>,
+        images: Vec<SequenceImage>,
+        snapshot: Arc<SequenceSnapshot>,
+        sampling: SamplingParams,
+        constraint: Option<Box<ToolConstraint>>,
+    ) -> Result<bool, RuntimeError> {
+        self.begin(req, prompt, images, sampling, constraint, Some(snapshot))
+            .map(|(_, copied)| copied)
     }
 
     fn remove(&mut self, id: RequestId) -> bool {
@@ -185,6 +255,7 @@ impl ModelRuntime for Qwen4ExpRuntime {
     fn execute(&mut self, scheduled: BatchDescription) -> Result<RuntimeStep, RuntimeError> {
         let mut generated = SmallVec::new();
         let mut stopped = SmallVec::new();
+        let mut retained: Retained = SmallVec::new();
 
         // Decodes first. A sequence the MTP block drafts for, or one with
         // images, steps alone; the rest step together.
@@ -205,7 +276,7 @@ impl ModelRuntime for Qwen4ExpRuntime {
                 continue;
             }
             if drafts == 0 {
-                self.step_alone(item.id, token, &mut generated, &mut stopped)?;
+                self.step_alone(item.id, token, &mut generated, &mut stopped, &mut retained)?;
                 continue;
             }
             let seq = self.sequences.get_mut(&item.id).expect("found above");
@@ -227,12 +298,20 @@ impl ModelRuntime for Qwen4ExpRuntime {
                 &mut generated,
                 &mut stopped,
             )?;
-            Self::checkpoint(&self.stream, &mut self.residents, seq)?;
+            Self::checkpoint(
+                &self.stream,
+                &self.model,
+                &self.arena,
+                &mut self.residents,
+                item.id,
+                seq,
+                &mut retained,
+            )?;
         }
         let widest = self.batches.len() + 1;
         for group in live.chunks(widest) {
             if let [(id, token)] = *group {
-                self.step_alone(id, token, &mut generated, &mut stopped)?;
+                self.step_alone(id, token, &mut generated, &mut stopped, &mut retained)?;
                 continue;
             }
             // The sequences leave the table for the step, so that each can
@@ -279,12 +358,21 @@ impl ModelRuntime for Qwen4ExpRuntime {
                         seq.picker.pick(&mut self.host_logits, &mut self.scratch)
                     };
                     seq.tokens.push(token);
-                    if let Err(e) = Self::checkpoint(&self.stream, &mut self.residents, seq) {
+                    seq.output
+                        .emit(&self.eos, *id, chosen, &mut generated, &mut stopped);
+                    let saved = Self::checkpoint(
+                        &self.stream,
+                        &self.model,
+                        &self.arena,
+                        &mut self.residents,
+                        *id,
+                        seq,
+                        &mut retained,
+                    );
+                    if let Err(e) = saved {
                         outcome = Err(e);
                         break;
                     }
-                    seq.output
-                        .emit(&self.eos, *id, chosen, &mut generated, &mut stopped);
                 }
             }
             for (id, seq) in taken {
@@ -299,6 +387,14 @@ impl ModelRuntime for Qwen4ExpRuntime {
                 .get_mut(&item.id)
                 .ok_or(RuntimeError::UnknownRequest(item.id))?;
             let mut left = (item.tokens as usize).min(seq.prompt_len - seq.prefilled);
+            // A whole prompt out of a snapshot has nothing to prefill.
+            if let Some(token) = seq.first.take()
+                && seq.output.wanted()
+            {
+                seq.picker.observe(token);
+                seq.output
+                    .emit(&self.eos, item.id, token, &mut generated, &mut stopped);
+            }
             while left > 0 {
                 // A pass ends at a retention boundary and never crosses one:
                 // the state there is what a checkpoint holds.
@@ -361,11 +457,19 @@ impl ModelRuntime for Qwen4ExpRuntime {
                 }
                 seq.prefilled = end;
                 left -= rows;
-                Self::checkpoint(&self.stream, &mut self.residents, seq)?;
                 if let Some(token) = chosen {
                     seq.output
                         .emit(&self.eos, item.id, token, &mut generated, &mut stopped);
                 }
+                Self::checkpoint(
+                    &self.stream,
+                    &self.model,
+                    &self.arena,
+                    &mut self.residents,
+                    item.id,
+                    seq,
+                    &mut retained,
+                )?;
             }
         }
 
@@ -387,7 +491,7 @@ impl ModelRuntime for Qwen4ExpRuntime {
             generated,
             completed,
             stopped,
-            retained: SmallVec::new(),
+            retained,
             decisions: SmallVec::new(),
         })
     }

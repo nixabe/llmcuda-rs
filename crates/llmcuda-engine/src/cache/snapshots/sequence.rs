@@ -29,6 +29,9 @@ pub struct SequenceSnapshot {
     pub(super) states: Arc<StatePool>,
     pub(super) gdn_bytes: usize,
     pub(super) next_token: Option<i32>,
+    /// Whether what the model's own drafter keeps of the sequence is in it
+    /// too, where the model has one.
+    pub(super) drafter_rows: bool,
     pub(super) parent: Option<Arc<SequenceSnapshot>>,
 }
 
@@ -90,6 +93,14 @@ impl SequenceSnapshot {
 
     pub(crate) fn set_next_token(&mut self, token: i32) {
         self.next_token = Some(token);
+    }
+
+    pub(crate) fn drafter_rows(&self) -> bool {
+        self.drafter_rows
+    }
+
+    pub(crate) fn set_drafter_rows(&mut self, held: bool) {
+        self.drafter_rows = held;
     }
 
     pub fn attention_bytes(&self) -> usize {

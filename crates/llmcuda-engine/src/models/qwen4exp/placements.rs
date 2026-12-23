@@ -46,9 +46,7 @@ impl Qwen4State {
         if placements.is_empty() {
             return Ok(false);
         }
-        if let Some(mtp) = self.mtp.as_mut() {
-            mtp.retire();
-        }
+        self.retire_mtp();
         Ok(true)
     }
 }

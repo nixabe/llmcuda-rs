@@ -1188,25 +1188,27 @@ over that, so a step's attention does not grow with the context.
   runs the widest in groups of up to four, layer by layer, and steps its
   sequences one after another. Tokens are chosen on the host, greedy or
   sampled, grammar first. A sequence that drafts or has images steps alone.
-- **Prefix reuse** is the runtime's own, not the shared prefix tree's. A
-  sequence that ends stays on the device, with host copies of what its
-  state overwrites as it advances — each Gated DeltaNet layer's recurrent
-  state and convolution inputs, each indexer's open block, the n-gram
-  history — taken at every retention boundary it passed. A request whose
-  prompt begins as that sequence did takes the state over and prefills from
-  the last boundary the two share; the caches are left as they are, rows
-  past that boundary and all, and written over as it advances. So a turn of
-  a growing conversation costs its new tokens and at most one retention
-  interval of old ones. `--cache-ram` buys the checkpoints
-  ([CLI.md](CLI.md#qwen4exp)); a sequence that outgrows its share keeps its
-  newest and thins the rest. A kept sequence holds a slot's whole share of
-  the caches, so there are never more of them, live ones included, than
-  slots — one slot keeps one conversation. It is per worker: with several,
-  a request finds its prefix only on the card that served it, and nothing
-  routes it there. Shared by both builds' forwards (`checkpoint.rs`). On
-  the CUDA build a prompt resumed mid-prompt, and one resumed from a
-  checkpoint taken while decoding, generate the tokens a cold prefill of
-  the same prompt does (`qwen4_serve.rs`, on a Quadro RTX 8000).
+- **Prefix reuse** has two forms. A sequence that ends stays on the device,
+  and what its state overwrites as it advances — each Gated DeltaNet
+  layer's recurrent state and convolution inputs, each indexer's open
+  block, the n-gram history — was copied to the host at every retention
+  boundary it passed. A request whose prompt begins as that sequence did
+  takes the state over and prefills from the last boundary the two share;
+  the caches are left as they are, rows past that boundary and all, and
+  written over as it advances. So a turn of a growing conversation costs
+  its new tokens and at most one retention interval of old ones.
+  On CUDA those host copies are snapshots in the shared tree and hold the
+  caches' rows too (`share.rs`), so any card resumes the conversation, and
+  so does this one after the sequence itself has given way
+  ([CACHE.md](CACHE.md#a-card-that-still-has-the-sequence)). On HIP they are
+  checkpoints of the overwritten state alone (`checkpoint.rs`), found only on
+  the card that served the sequence, and one that outgrows its share of
+  `--cache-ram` ([CLI.md](CLI.md#checkpoints)) keeps its newest and thins the
+  rest. A kept sequence holds a slot's whole share of the caches, so there
+  are never more of them, live ones included, than slots. On the CUDA build
+  a prompt resumed mid-prompt, one resumed from a boundary passed while
+  decoding, and one resumed by another worker generate the tokens a cold
+  prefill of the same prompt does (`qwen4_serve.rs`, `qwen4_share.rs`).
 - **Images**, on both builds (`qwen4exp/cuda/images.rs` and
   `qwen4exp/hip/images.rs`). The projector is the Qwen3.6 family's
   (`qwen3vl_merger`, 2,048 wide) and runs through the same tower

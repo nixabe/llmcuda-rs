@@ -171,6 +171,7 @@ impl MuseGlimmerRuntime {
                 width: runtime.max_batch,
                 ceiling: runtime.sequence_ceiling,
                 in_place: Some(model.ring_slack()),
+                snapshots: false,
             },
             buffers,
         );

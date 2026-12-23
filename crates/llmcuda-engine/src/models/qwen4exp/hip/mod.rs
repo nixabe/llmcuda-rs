@@ -47,6 +47,8 @@ mod mtp_state;
 mod placements;
 #[path = "../serve/mod.rs"]
 pub(crate) mod serve;
+#[path = "../share.rs"]
+mod share;
 #[path = "../tower.rs"]
 mod tower;
 
@@ -57,7 +59,7 @@ pub use dflash2::{Dflash2, Dflash2Context};
 use std::cell::RefCell;
 use std::sync::Arc;
 
-use llmcuda_backend::Backend;
+use llmcuda_backend::{Backend, DeviceAddress};
 use llmcuda_gguf::{GgmlType, GgufFile};
 use llmcuda_hip::Hip;
 use llmcuda_hip::kernels::gdn::{GdnKernels, GdnScratch};
@@ -467,6 +469,31 @@ impl Qwen4State {
     /// Most positions this state can hold.
     pub fn max_seq(&self) -> usize {
         self.max_seq
+    }
+
+    /// Attention layers with caches, the MTP block's last.
+    pub(super) fn cache_layers(&self) -> usize {
+        self.kv.len()
+    }
+
+    /// Bytes of a row of `layer`'s key, value and block key caches: one a
+    /// position of the first two, one a block of the third.
+    pub(super) fn row_bytes(&self, layer: usize) -> [usize; 3] {
+        let (k, v) = &self.kv[layer];
+        let (_, open) = &self.index[layer];
+        let row = |bytes: usize| bytes / self.max_seq;
+        [row(k.len()), row(v.len()), open.len() * size_of::<f32>()]
+    }
+
+    /// Where those caches start.
+    pub(super) fn caches(&self, layer: usize, stream: &Arc<HipStream>) -> [DeviceAddress; 3] {
+        let (k, v) = &self.kv[layer];
+        let (blocks, _) = &self.index[layer];
+        [
+            Hip::address(k, stream),
+            Hip::address(v, stream),
+            Hip::address(blocks, stream),
+        ]
     }
 
     /// Every buffer this state overwrites as it advances, in the order a

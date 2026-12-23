@@ -20,14 +20,15 @@ pub(crate) struct Pinned<T> {
 }
 
 impl<T: Element> Pinned<T> {
-    /// `len` elements allocated by `B`.
+    /// `len` elements allocated by `B`. None is a buffer too, for a half a
+    /// model has no use for.
     ///
     /// # Safety
     ///
     /// As [`Backend::alloc_host`]: the contents are not initialized.
     pub(crate) unsafe fn new<B: Backend>(device: &B::Device, len: usize) -> Result<Self, B::Error> {
         // SAFETY: the caller's.
-        let buffer = unsafe { B::alloc_host::<T>(device, len)? };
+        let buffer = unsafe { B::alloc_host::<T>(device, len.max(1))? };
         Ok(Self {
             buffer: Box::new(buffer),
             len,

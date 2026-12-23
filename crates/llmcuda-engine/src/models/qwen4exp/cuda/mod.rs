@@ -41,9 +41,8 @@
 //!
 //! # What is not here
 //!
-//! The shared prefix tree's snapshots (the runtime keeps its own
-//! checkpoints, `checkpoint.rs`), a quantized KV cache, a replacement
-//! n-gram table and host-resident experts: those are the HIP forward's.
+//! A quantized KV cache, a replacement n-gram table and host-resident
+//! experts: those are the HIP forward's.
 
 mod batch;
 #[path = "../checkpoint.rs"]
@@ -65,6 +64,8 @@ mod piece_tests;
 mod placements;
 #[path = "../serve/mod.rs"]
 pub(crate) mod serve;
+#[path = "../share.rs"]
+mod share;
 mod state;
 mod streams;
 #[path = "../tower.rs"]

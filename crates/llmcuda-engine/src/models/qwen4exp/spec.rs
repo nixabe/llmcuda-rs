@@ -3,11 +3,11 @@
 use std::path::Path;
 
 use llmcuda_gguf::GgufFile;
-use llmcuda_model::{DeviceBackend, EngramStore, ModelConfig, Qwen4Config, qwen4};
+use llmcuda_model::{DeviceBackend, EngramStore, KvCacheType, ModelConfig, Qwen4Config, qwen4};
 
 use crate::models::images::ImageInput;
 use crate::models::spec::{dflash2, gib, open, plan_tower};
-use crate::models::{ModelSpec, ServingOptions, VramPlan};
+use crate::models::{ModelSpec, ServingOptions, SnapshotLayout, VramPlan};
 use crate::serving::worker::Speculation;
 
 /// The n-gram table's tensor.
@@ -77,6 +77,7 @@ impl ModelSpec for Qwen4Exp {
         let q4: &mut Qwen4Config = config.get_mut().expect("a qwen4exp configuration");
         q4.vision_on_demand = options.vision_on_demand;
         q4.engram_store = options.ngram_table;
+        q4.mtp_loaded = options.speculation == Speculation::Mtp;
         if let Some(path) = &options.ngram_table_file {
             let want = q4.engram.map(|e| [u64::from(e.row_dim), e.table_rows]);
             let format = check_table(path, want).map_err(|why| format!("--engram-table: {why}"))?;
@@ -121,6 +122,47 @@ impl ModelSpec for Qwen4Exp {
         plan_tower(options, plan);
         Ok(())
     }
+
+    /// An attention layer's half has the indexer's block keys behind its
+    /// keys; everything a sequence overwrites as it advances is one buffer,
+    /// in the order `Qwen4State::each_carried` names it.
+    fn snapshot_layout(&self, config: &ModelConfig, interval: usize) -> SnapshotLayout {
+        let q4: &Qwen4Config = config.get().expect("a qwen4exp configuration");
+        let kv = config.attention.kv_row();
+        let words = |t: KvCacheType| t.row_bytes(kv) as usize / size_of::<u16>();
+        let key = q4.indexer_head_dim as usize * size_of::<f32>() / size_of::<u16>();
+        SnapshotLayout {
+            attention_layers: config.num_attention_layers() as usize + usize::from(q4.mtp_loaded),
+            positions: interval,
+            k_row: words(config.kv_cache.k) + key.div_ceil(q4.sparse_block as usize),
+            v_row: words(config.kv_cache.v),
+            gdn_layers: 1,
+            conv_elements: 0,
+            recurrent_elements: carried_floats(config, q4),
+        }
+    }
+}
+
+/// Floats a sequence carries from a position to the next besides its caches:
+/// `Qwen4Model::checkpoint_floats`, before there is a model.
+fn carried_floats(config: &ModelConfig, q4: &Qwen4Config) -> usize {
+    let gdn = config.gdn;
+    let head = gdn.head_dim as usize;
+    let channels = (2 * gdn.qk_heads + gdn.value_heads) as usize * head;
+    let recurrent = gdn.value_heads as usize * head * head;
+    let attention = config.num_attention_layers() as usize;
+    let recurrent_layers = config.num_layers as usize - attention;
+    let wide = (config.hidden_size * q4.streams) as usize;
+    let history = q4.engram.map_or(0, |e| e.conv_history() as usize * wide);
+    let mtp = if q4.mtp_loaded {
+        q4.indexer_head_dim as usize + wide
+    } else {
+        0
+    };
+    recurrent_layers * (recurrent + channels * (gdn.conv_kernel as usize - 1))
+        + attention * q4.indexer_head_dim as usize
+        + history
+        + mtp
 }
 
 /// The format of the n-gram table in `path`, if it can replace one of the

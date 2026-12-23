@@ -3,15 +3,23 @@
 use std::sync::Arc;
 
 use llmcuda_backend::Backend;
+use llmcuda_sched::request::RequestId;
+use smallvec::SmallVec;
 
 use super::super::device::{Device, Stream};
+use super::super::share::Shared;
 use super::super::{Dflash2Context, Qwen4Checkpoint, Qwen4Model, Qwen4Pass, Qwen4State};
 use super::load::Qwen4ExpRuntime;
 use crate::cache::residents::Residents;
+use crate::cache::snapshots::{SequenceSnapshot, SnapshotArena};
+use crate::cache::trail::Trail;
 use crate::drafting::DraftTally;
 use crate::image::ImagePlacement;
 use crate::sampling::picker::{Output, TokenPicker};
 use crate::serving::runtime::RuntimeError;
+
+/// Snapshots a step took, for the engine to file.
+pub(super) type Retained = SmallVec<[(RequestId, Arc<SequenceSnapshot>); 8]>;
 
 pub(super) struct Sequence {
     pub(super) state: Qwen4State,
@@ -25,6 +33,10 @@ pub(super) struct Sequence {
     pub(super) picker: TokenPicker,
     /// Where this sequence can be resumed, ascending.
     pub(super) checkpoints: Vec<Qwen4Checkpoint>,
+    /// The snapshots it leaves for any card.
+    pub(super) trail: Trail,
+    /// The first token, for a request whose whole prompt a snapshot held.
+    pub(super) first: Option<i32>,
     pub(super) tally: DraftTally,
     /// With a DFlash2 drafter, for a sequence of text: its context.
     pub(super) dflash: Option<Dflash2Context>,
@@ -52,13 +64,30 @@ impl Qwen4ExpRuntime {
         );
     }
 
-    /// Save `seq`'s carried state when it stands on a retention boundary.
+    /// Save `seq` when it stands on a retention boundary: its carried state
+    /// for this card, or all of it into the arena for every card. After a
+    /// step's token was emitted, which a snapshot records if any request
+    /// that ends there would choose it too.
     pub(super) fn checkpoint(
         stream: &Arc<Stream>,
+        model: &Qwen4Model,
+        arena: &SnapshotArena,
         residents: &mut Residents<Qwen4State, Dflash2Context>,
+        id: RequestId,
         seq: &mut Sequence,
+        retained: &mut Retained,
     ) -> Result<(), RuntimeError> {
         residents.checkpoint(&seq.state, stream, &mut seq.checkpoints)?;
+        let position = seq.state.position();
+        if seq.trail.due(position) {
+            let next = seq
+                .output
+                .next_token()
+                .filter(|_| position >= seq.prompt_len && seq.picker.greedy());
+            let state = Shared::new(&mut seq.state, model, &seq.tokens);
+            let taken = seq.trail.take(&state, stream, arena, next)?;
+            retained.extend(taken.map(|snapshot| (id, snapshot)));
+        }
         Ok(())
     }
 

@@ -12,7 +12,7 @@ use super::fleet::Engine;
 use crate::cache::prefix::SequenceChain;
 use crate::cache::{Held, PrefixCache, Prompt};
 use crate::sampling::SamplingParams;
-use crate::serving::router::{Candidate, RoutingError, choose, explain};
+use crate::serving::router::{Candidate, Resume, RoutingError, choose, explain};
 use crate::serving::worker::{Worker, WorkerId};
 
 /// A placed request.
@@ -175,7 +175,7 @@ impl Engine {
         let claimed: SmallVec<[_; 2]> = self
             .prefixes
             .iter()
-            .map(|(_, prefixes)| prefixes.claim(chain.hashes()))
+            .map(|(_, prefixes)| prefixes.claim(chain.hashes(), prompt.len(), sampling.is_greedy()))
             .collect();
         let candidates = self.candidates_for(asked, &held, &req);
         let chosen = self
@@ -188,18 +188,9 @@ impl Engine {
             .into_iter()
             .nth(group)
             .flatten()
-            // Not where the card has as much of the prompt itself.
-            .filter(|_| chosen.restored)
-            // A snapshot covering the *whole* prompt supplies the first
-            // output token through its recorded `next_token`. That inherited
-            // token is only right when this request is greedy and the
-            // recording sequence was too (a sampled producer records none) —
-            // otherwise fall back to prefilling, which recomputes the final
-            // logits so the token can be chosen properly.
-            .filter(|hold| {
-                hold.snapshot().position() < prompt.len()
-                    || (sampling.is_greedy() && hold.snapshot().next_token().is_some())
-            });
+            // Not where the card resumes as far by itself, or computes the
+            // prompt sooner than it copies it.
+            .filter(|_| matches!(chosen.from, Resume::Snapshot { .. }));
         // Where the attention match outruns the resume point, this sequence
         // is about to recompute a prefix someone else already had.
         let resumed = snapshot

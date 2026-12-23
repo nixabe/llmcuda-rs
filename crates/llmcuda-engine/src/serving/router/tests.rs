@@ -6,7 +6,7 @@ fn candidate(id: u32, seconds: f64) -> Candidate {
         worker: WorkerId(id),
         device: DeviceId::cuda(id as usize),
         resume: 0,
-        restored: false,
+        from: Resume::Kept,
         seconds,
         room: true,
         sessions: 0,
@@ -82,7 +82,7 @@ fn the_log_says_what_each_worker_had() {
         },
         Candidate {
             resume: 512,
-            restored: true,
+            from: Resume::Snapshot { copied: true },
             ..candidate(1, 0.4)
         },
         Candidate {

@@ -139,7 +139,7 @@ impl ModelRuntime for Qwen35MoeRuntime {
         snapshot: Arc<SequenceSnapshot>,
         sampling: SamplingParams,
         constraint: Option<Box<ToolConstraint>>,
-    ) -> Result<(), RuntimeError> {
+    ) -> Result<bool, RuntimeError> {
         let prefix = snapshot.position();
         if prefix > prompt.len() {
             return Err(RuntimeError::SnapshotPrefix {
@@ -179,7 +179,7 @@ impl ModelRuntime for Qwen35MoeRuntime {
         if let Some(spec) = &mut seq.spec {
             spec.observe_all(&seq.prompt[..prefix]);
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Admit a decision request: the prompt is prefilled with retention off,

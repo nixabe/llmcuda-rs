@@ -183,13 +183,11 @@ impl SnapshotArena {
     }
 
     /// Pinned bytes of one attention interval.
-    #[cfg(feature = "cuda")]
     pub(crate) fn bytes_per_interval(&self) -> usize {
         self.layout.attention_bytes()
     }
 
     /// Pinned bytes of one recurrent state.
-    #[cfg(feature = "cuda")]
     pub(crate) fn bytes_per_state(&self) -> usize {
         self.layout.gdn_bytes()
     }
@@ -224,6 +222,7 @@ impl SnapshotArena {
             states: Arc::clone(&self.states),
             gdn_bytes: self.layout.gdn_bytes(),
             next_token: None,
+            drafter_rows: true,
             parent,
         })
     }

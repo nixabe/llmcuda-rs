@@ -249,8 +249,28 @@ All six are artifacts of the replicas being separate OS processes. See
 
 ## Migration on cold hit
 
-When the best-matching worker is saturated, the prefix is looked up in the host
-tree, copied to a less-loaded worker, and only the tail is prefilled.
+A prefix in the host tree is every worker's of its backend. Where the router
+sends the request is a question of time ([ARCHITECTURE.md](ARCHITECTURE.md#the-router)):
+a worker that lacks the prefix copies it to its card and prefills only the
+tail, unless computing it again would be sooner. The copies are timed as they
+happen, and that is what the router reckons with.
+
+### A card that still has the sequence
+
+`qwen4exp` keeps ended sequences on the card, as `muse-glimmer` does, and on
+CUDA files snapshots in the tree as well (`models/qwen4exp/share.rs`). A
+snapshot's per-interval half is each attention layer's keys and values and the
+indexer's block keys behind them, the MTP block's layer included when it is
+loaded; its fixed half is everything a sequence overwrites as it advances: the
+recurrent states, the indexers' open blocks, the n-gram convolution's history
+and the MTP block's residual. The n-gram window itself is the prompt's.
+
+A request that resumes such a snapshot on the card that still has a sequence
+of the same tokens takes that sequence over and reads the fixed half alone:
+the caches are there. On any other card both halves are copied. So one store
+in host memory serves both, and there are no checkpoints beside it. The HIP
+build has the checkpoints and not the snapshots until the latter have been
+checked on that card.
 
 Staging goes through a **pre-allocated pinned arena** — pageable
 host-to-device transfers roughly halve effective bandwidth. The arena keeps
@@ -289,6 +309,11 @@ Stated rather than discovered later:
 - `llmcuda-cache` itself does not touch device memory. `llmcuda-engine` accounts the
   per-worker device pools during admission and owns the pinned migration arena.
   The cache crate's tests remain host-side logic.
+- A request takes the kept sequence it shares the most with, whatever that
+  sequence held past the shared part. One that shares only a system prompt with
+  a long conversation ends that conversation's stay on the card. With
+  snapshots the conversation comes back from host memory; with checkpoints
+  alone (`muse-glimmer`) it is computed again.
 - **A chat turn's reply is not on the next turn's path**, and no amount of
   prefix caching changes that. It is a property of this model's chat template,
   not of this cache. Turn one's sequence runs

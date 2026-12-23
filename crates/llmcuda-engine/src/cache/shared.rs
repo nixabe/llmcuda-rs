@@ -83,14 +83,29 @@ impl SharedPrefixes {
     /// recurrent state so it can be neither reassigned nor released before
     /// the restore — which happens when the worker starts the request, not
     /// when it is admitted.
-    pub(crate) fn claim(&self, hashes: &[BlockHash]) -> Option<ResumeHold> {
+    ///
+    /// One at the prompt's very end (`prompt_len`) supplies the first output
+    /// token through its recorded `next_token`, which is only right for a
+    /// request that is `greedy`, as the sequence that recorded it was: a
+    /// sampled one records none. Any other request runs its last tokens.
+    pub(crate) fn claim(
+        &self,
+        hashes: &[BlockHash],
+        prompt_len: usize,
+        greedy: bool,
+    ) -> Option<ResumeHold> {
         let matched = self.tree.match_prefix(hashes).blocks.len();
         let mut snapshots = self.snapshots.write();
         self.resume_candidates(hashes, matched)
             .find_map(|(_, hash)| {
                 // Held before it is counted as use: a snapshot without its
                 // state is not a hit, and must not look recently used.
-                let hold = ResumeHold::new(Arc::clone(snapshots.peek(hash)?))?;
+                let snapshot = snapshots.peek(hash)?;
+                if snapshot.position() >= prompt_len && !(greedy && snapshot.next_token().is_some())
+                {
+                    return None;
+                }
+                let hold = ResumeHold::new(Arc::clone(snapshot))?;
                 snapshots.take_for_reuse(hash);
                 Some(hold)
             })
@@ -164,7 +179,14 @@ impl PrefixCache for SharedPrefixes {
         let snapshots = self.snapshots.read();
         let resume = self
             .resume_candidates(prompt.blocks, matched.blocks.len())
-            .find(|&(_, hash)| snapshots.peek(hash).is_some_and(|s| s.has_state()))
+            .find(|&(tokens, hash)| {
+                // Where only the blocks are given, how long the prompt is
+                // is not known.
+                let whole = tokens as usize == prompt.tokens.len();
+                snapshots
+                    .peek(hash)
+                    .is_some_and(|s| s.has_state() && (!whole || s.next_token().is_some()))
+            })
             .map_or(0, |(tokens, _)| tokens as usize);
         Held {
             matched: matched.matched_tokens as usize,

@@ -14,7 +14,7 @@ use llmcuda_sched::scheduler::Scheduler;
 use parking_lot::Mutex;
 
 use crate::cache::{Held, PrefixCache, Prompt};
-use crate::serving::router::Candidate;
+use crate::serving::router::{Candidate, Resume};
 use crate::serving::worker::{DeviceId, WorkerId};
 
 /// How far one restore moves the estimate of what they take.
@@ -117,25 +117,33 @@ impl Board {
         let kept = self.kept(prompt, req);
         let posted = self.posted.lock();
         let req = posted.outlook.capacity.capped(req);
-        // Its own costs nothing to resume: ahead of a restore of as much.
-        let restored = shared.resume > kept.resume;
-        let resume = kept.resume.max(shared.resume) as u32;
-        let restore = if restored {
-            f64::from(resume) * posted.restore_token.unwrap_or(0.0)
-        } else {
-            0.0
+        // At least the prompt's last token is run, whose logits choose the
+        // first output.
+        let after = |resume: usize| {
+            let uncached = req.prompt_tokens.saturating_sub(resume as u32).max(1);
+            posted.outlook.first_token(&req, uncached)
         };
-        // At least its last token is run, whose logits choose the first
-        // output.
-        let uncached = req.prompt_tokens.saturating_sub(resume).max(1);
-        let first = posted.outlook.first_token(&req, uncached);
+        let own = after(kept.resume);
+        let (mut resume, mut from, mut seconds) = (kept.resume, Resume::Kept, own.seconds);
+        if shared.resume > kept.resume {
+            // A snapshot goes further. This card may still have the caches
+            // it was taken of, and then needs next to nothing of it; else
+            // they are copied here, where that is sooner than computing them.
+            let here = kept.matched >= shared.resume;
+            let copy = shared.resume as f64 * posted.restore_token.unwrap_or(0.0);
+            let restored = after(shared.resume).seconds + if here { 0.0 } else { copy };
+            if here || restored < seconds {
+                (resume, seconds) = (shared.resume, restored);
+                from = Resume::Snapshot { copied: !here };
+            }
+        }
         Candidate {
             worker: self.id,
             device: self.device,
-            resume,
-            restored,
-            seconds: first.seconds + restore,
-            room: first.room,
+            resume: resume as u32,
+            from,
+            seconds,
+            room: own.room,
             sessions: posted.outlook.sessions(),
             refusal: posted
                 .outlook

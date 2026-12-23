@@ -54,7 +54,7 @@ impl Worker {
                     )?,
                     Some(hold) => {
                         let started = Instant::now();
-                        runtime.admit_restored(
+                        let copied = runtime.admit_restored(
                             pending.request,
                             pending.prompt,
                             pending.images,
@@ -62,8 +62,10 @@ impl Worker {
                             pending.sampling,
                             pending.constraint,
                         )?;
-                        let seconds = started.elapsed().as_secs_f64();
-                        self.board.restored(hold.snapshot().position(), seconds);
+                        if copied {
+                            let seconds = started.elapsed().as_secs_f64();
+                            self.board.restored(hold.snapshot().position(), seconds);
+                        }
                     }
                     None => {
                         let computed = runtime.admit(

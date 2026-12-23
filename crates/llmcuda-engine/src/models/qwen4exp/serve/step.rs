@@ -10,7 +10,7 @@ use super::super::device::{Device, Stream};
 use super::super::{Dflash2, Qwen4Model, Qwen4Pass};
 use super::drafter::MtpBlock;
 use super::load::{Qwen4ExpRuntime, window_rows};
-use super::sequence::Sequence;
+use super::sequence::{Retained, Sequence};
 use crate::drafting::{Drafter, Kept, Wanted, rows_kept};
 use crate::sampling::picker::{Generated, Stopped};
 use crate::serving::runtime::RuntimeError;
@@ -55,6 +55,7 @@ impl Qwen4ExpRuntime {
         token: i32,
         generated: &mut Generated,
         stopped: &mut Stopped,
+        retained: &mut Retained,
     ) -> Result<(), RuntimeError> {
         let seq = self
             .sequences
@@ -86,9 +87,16 @@ impl Qwen4ExpRuntime {
             at,
         )?;
         seq.tokens.push(token);
-        Self::checkpoint(&self.stream, &mut self.residents, seq)?;
         seq.output.emit(&self.eos, id, chosen, generated, stopped);
-        Ok(())
+        Self::checkpoint(
+            &self.stream,
+            &self.model,
+            &self.arena,
+            &mut self.residents,
+            id,
+            seq,
+            retained,
+        )
     }
 
     /// How many tokens are drafted for `seq` this step, by the MTP block or

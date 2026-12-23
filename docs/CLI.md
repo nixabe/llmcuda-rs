@@ -214,20 +214,27 @@ policy.
 
 ### qwen4exp
 
-`qwen4exp` publishes no snapshots. Its sequences stay on the device when
-they end, and what `--cache-ram` buys for it is *checkpoints* of a
-sequence's recurrent state in ordinary host memory, one for each retention
-boundary a sequence passes; [MODEL.md](MODEL.md) has how a request resumes
-from one. Preflight prints the count:
+On CUDA `qwen4exp` files snapshots as the models above do, and the budget buys
+intervals and states of its own sizes, which preflight prints. Its ended
+sequences also stay on their card, so a conversation that returns there needs
+only a snapshot's state, and one that goes to another card, or whose sequence
+has given way to others, is restored from the snapshot whole
+([CACHE.md](CACHE.md#a-card-that-still-has-the-sequence)).
+
+### Checkpoints
+
+`muse-glimmer`, and `qwen4exp` on the HIP build, publish no snapshots. Their
+sequences stay on the device when they end, and what `--cache-ram` buys is
+*checkpoints* of what a sequence's caches do not hold, in ordinary host
+memory, one for each retention boundary a sequence passes;
+[MODEL.md](MODEL.md) has how a request resumes from one. Preflight prints the
+count:
 
 ```
 cache ram        6.01 GiB — per worker, 98 checkpoints of a sequence's recurrent state at 62.81 MiB
                  a sequence that ends stays on the device, and a request that begins as it did resumes at its last checkpoint
                  one every 2048 tokens, at any depth of a slot's 200000
 ```
-
-The size is the snapshot layout's figure for a recurrent state, which the
-count is bought at; the load line states what a checkpoint measures.
 
 `full` is one for every boundary of every slot's share of the context, and a
 size buys no more than that. With fewer, a sequence that runs out keeps its
@@ -242,10 +249,7 @@ A kept sequence's caches are a slot's share of the context, so a request
 takes one over only if it fits there: **a conversation longer than a
 slot's share is prefilled whole each turn.** A prompt that needs more than
 a share is given caches of exactly its own length, and the next turn,
-which is longer, cannot use them. On the CUDA build (`-c 98304 -s 3`, a
-share of 32,768, one Quadro RTX 8000) a 26,871-token prompt took 11.6 s
-and the same prompt grown by a turn 0.57 s; a 41,781-token prompt took
-18.4 s, grown by a turn 18.8 s, and that request repeated 0.94 s.
+which is longer, cannot use them.
 
 ## Speculative decoding
 

@@ -6,9 +6,8 @@
 //! engine above it are unchanged. Every token is chosen on the host from a
 //! row of logits, greedy or sampled, grammar applied first.
 //!
-//! What it does not do, each refused where it is asked for: the shared
-//! prefix tree's snapshots, decision requests, and drafting by anything but
-//! the model's own MTP block.
+//! What it does not do, each refused where it is asked for: decision
+//! requests, and drafting by anything but the model's own MTP block.
 //!
 //! The runtime is shared by both builds' forwards (`qwen4exp/cuda` and
 //! `qwen4exp/hip`). What differs between them is the shape of the
@@ -43,15 +42,16 @@
 //! reads their rows and positions (`cuda/images.rs`, and `hip/images.rs`
 //! on the HIP build). Such a sequence steps alone.
 //!
-//! **Prefix reuse.** A request does resume from an earlier one's cache, by
-//! its own route. A sequence that ends stays on the device, a [`Resident`],
-//! with host copies of its recurrent state at the retention boundaries it
-//! passed ([`Qwen4Checkpoint`]); a request whose prompt begins as that
-//! sequence did takes the state over and starts at the last such boundary
-//! the two share. The caches themselves never leave the device, which is
-//! what makes this affordable on one card: a checkpoint is the recurrent
-//! state alone. It is per runtime, so with several workers a request finds
-//! its prefix only on the worker that served it.
+//! **Prefix reuse.** A sequence that ends stays on the device, a
+//! [`Resident`](crate::cache::residents::Resident). Given an arena with room
+//! for whole snapshots, every sequence also files one at each retention
+//! boundary it passes (`share.rs`), which any card resumes: this one from its
+//! own caches and the snapshot's state where it still has a sequence of the
+//! same tokens, another from the snapshot whole. Without, a sequence keeps
+//! host copies of its recurrent state at those boundaries
+//! ([`Qwen4Checkpoint`]), and a request whose prompt begins as it did takes
+//! the state over and starts at the last such boundary the two share: found
+//! only on the worker that served it.
 //!
 //! Nothing is allocated per step. The prefill passes are prebuilt: on the
 //! CUDA build one of [`SERVING_PASS_ROWS`] rows, which runs any piece of 64

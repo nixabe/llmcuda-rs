@@ -59,6 +59,15 @@ struct Name {
 }
 
 impl Name {
+    /// How many positions it shares with `prompt`, for a request of `full`
+    /// positions in all. None that its state cannot hold.
+    fn shared(&self, prompt: Prompt<'_>, full: usize) -> usize {
+        if self.max_seq < full {
+            return 0;
+        }
+        shared((&self.tokens, &self.images), (prompt.tokens, prompt.images))
+    }
+
     /// Where a request for `prompt`, of `full` positions in all, resumes it.
     fn resume(
         &self,
@@ -89,15 +98,19 @@ pub(crate) struct ResidentIndex {
 
 impl PrefixCache for ResidentIndex {
     fn held(&self, prompt: Prompt<'_>, full: usize) -> Held {
-        self.names
-            .read()
+        let names = self.names.read();
+        let resume = names
             .iter()
             .filter_map(|name| name.resume(prompt, full, self.in_place))
-            .max_by_key(|at| at.position)
-            .map_or_else(Held::default, |at| Held {
-                matched: at.shared,
-                resume: at.position,
-            })
+            .map(|at| at.position);
+        Held {
+            matched: names
+                .iter()
+                .map(|name| name.shared(prompt, full))
+                .max()
+                .unwrap_or(0),
+            resume: resume.max().unwrap_or(0),
+        }
     }
 }
 
@@ -120,8 +133,6 @@ pub(crate) struct Resident<S: SequenceSave, D> {
 struct ResumePoint {
     checkpoint: Option<usize>,
     position: usize,
-    /// Positions the two share.
-    shared: usize,
 }
 
 /// A resident a request may resume, and at which position.
@@ -145,6 +156,10 @@ pub(crate) struct Retention {
     /// Positions a state can go back in place, without a checkpoint. `None`
     /// for a model that cannot, whose sequences are kept only with one.
     pub in_place: Option<usize>,
+    /// Whether the model also files snapshots of its sequences where every
+    /// card finds them ([`Residents::take_sharing`]). A sequence is then
+    /// kept without a checkpoint of its own.
+    pub snapshots: bool,
 }
 
 /// A card's ended sequences and its checkpoint buffers.
@@ -205,14 +220,12 @@ fn resume_point(
         .map(|(index, position)| ResumePoint {
             checkpoint: Some(index),
             position,
-            shared,
         });
     let in_place = in_place
         .filter(|&slack| limit > 0 && held.0.len() - limit <= slack)
         .map(|_| ResumePoint {
             checkpoint: None,
             position: limit,
-            shared,
         });
     match (checkpoint, in_place) {
         (Some(c), Some(i)) => Some(if i.position > c.position { i } else { c }),
@@ -224,7 +237,7 @@ impl<S: SequenceSave, D> Residents<S, D> {
     /// Keep sequences by `retention`, with `buffers` to save checkpoints in.
     /// Without a buffer no checkpoint is taken, whatever the interval.
     pub(crate) fn new(mut retention: Retention, buffers: Vec<S::Saved>) -> Self {
-        retention.interval = if buffers.is_empty() {
+        retention.interval = if buffers.is_empty() && !retention.snapshots {
             0
         } else {
             retention.interval.max(1)
@@ -326,6 +339,36 @@ impl<S: SequenceSave, D> Residents<S, D> {
         }
     }
 
+    /// Take over the resident whose caches hold the first `position` tokens
+    /// of `prompt`, for a request of `full` positions in all: the one that
+    /// shares the most. Its state is still at its own end, and the caller's
+    /// to put back at `position`.
+    pub(crate) fn take_sharing(
+        &mut self,
+        prompt: Prompt<'_>,
+        position: usize,
+        full: usize,
+    ) -> Option<Resident<S, D>> {
+        let (index, shared) = self
+            .kept
+            .iter()
+            .map(|resident| resident.name.shared(prompt, full))
+            .enumerate()
+            .max_by_key(|&(_, shared)| shared)?;
+        if shared < position {
+            return None;
+        }
+        let mut resident = self.kept.swap_remove(index);
+        self.reindex();
+        let keep = resident
+            .checkpoints
+            .iter()
+            .take_while(|c| c.position() <= position)
+            .count();
+        self.spare.extend(resident.checkpoints.drain(keep..));
+        Some(resident)
+    }
+
     /// Free the oldest residents until a sequence more than the `live` ones
     /// fits. Whether it does.
     pub(crate) fn make_room(&mut self, live: usize) -> bool {
@@ -356,9 +399,12 @@ impl<S: SequenceSave, D> Residents<S, D> {
             interval,
             ceiling,
             in_place,
+            snapshots,
             ..
         } = self.retention;
-        if (checkpoints.is_empty() && in_place.is_none()) || (interval == 0 && ceiling == 0) {
+        if (checkpoints.is_empty() && in_place.is_none() && !snapshots)
+            || (interval == 0 && ceiling == 0)
+        {
             return;
         }
         if !self.make_room(live) {

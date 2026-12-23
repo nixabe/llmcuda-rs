@@ -53,14 +53,24 @@ fn serve(runtime: &mut dyn ModelRuntime, commands: &Receiver<RuntimeCommand>) {
                 let result = match (snapshot, decision) {
                     (_, Some(spans)) => runtime
                         .admit_decision(req, prompt, images, spans)
-                        .map(|()| 0),
+                        .map(|()| Admitted::default()),
                     (Some(snapshot), None) => runtime
                         .admit_restored(req, prompt, images, snapshot, sampling, constraint)
                         // Waited for, so that what it took is known: the
                         // router weighs it against computing the prompt.
-                        .and_then(|()| runtime.settle())
-                        .map(|()| 0),
-                    (None, None) => runtime.admit(req, prompt, images, sampling, constraint),
+                        .and_then(|copied| {
+                            runtime.settle()?;
+                            Ok(Admitted {
+                                computed: 0,
+                                copied,
+                            })
+                        }),
+                    (None, None) => runtime
+                        .admit(req, prompt, images, sampling, constraint)
+                        .map(|computed| Admitted {
+                            computed,
+                            copied: false,
+                        }),
                 };
                 let _ = reply.send(result);
             }
@@ -86,6 +96,16 @@ fn serve(runtime: &mut dyn ModelRuntime, commands: &Receiver<RuntimeCommand>) {
     }
 }
 
+/// What became of an admission.
+#[derive(Clone, Copy, Default)]
+struct Admitted {
+    /// How many of the prompt's tokens the runtime already had computed:
+    /// zero, but for one resuming a sequence it kept.
+    computed: u32,
+    /// Whether a snapshot's caches were copied to the card.
+    copied: bool,
+}
+
 enum RuntimeCommand {
     Admit {
         req: NewRequest,
@@ -95,9 +115,7 @@ enum RuntimeCommand {
         sampling: SamplingParams,
         constraint: Option<Box<ToolConstraint>>,
         decision: Option<DecisionSpans>,
-        /// How many of the prompt's tokens the runtime already had computed:
-        /// zero, but for one resuming a sequence it kept.
-        reply: SyncSender<Result<u32, RuntimeError>>,
+        reply: SyncSender<Result<Admitted, RuntimeError>>,
     },
     Remove {
         id: RequestId,
@@ -214,6 +232,7 @@ impl DeviceRuntimeHandle {
             decision: None,
             reply,
         })?
+        .map(|admitted| admitted.computed)
     }
 
     /// Admit a decision request: prefill only, scored by the decision head.
@@ -237,6 +256,8 @@ impl DeviceRuntimeHandle {
         .map(|_| ())
     }
 
+    /// Admit a sequence from a snapshot. Whether its caches were copied to
+    /// the card, which still had them otherwise.
     pub fn admit_restored(
         &self,
         req: NewRequest,
@@ -245,7 +266,7 @@ impl DeviceRuntimeHandle {
         snapshot: Arc<SequenceSnapshot>,
         sampling: SamplingParams,
         constraint: Option<Box<ToolConstraint>>,
-    ) -> Result<(), RuntimeError> {
+    ) -> Result<bool, RuntimeError> {
         self.request(|reply| RuntimeCommand::Admit {
             req,
             prompt,
@@ -256,7 +277,7 @@ impl DeviceRuntimeHandle {
             decision: None,
             reply,
         })?
-        .map(|_| ())
+        .map(|admitted| admitted.copied)
     }
 
     pub fn remove(&self, id: RequestId) -> Result<bool, RuntimeError> {

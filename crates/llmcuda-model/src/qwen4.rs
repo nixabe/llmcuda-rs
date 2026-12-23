@@ -149,6 +149,9 @@ pub struct Qwen4Config {
     /// Whether the vision tower is put on the device only while a
     /// request's images are encoded. A serving choice.
     pub vision_on_demand: bool,
+    /// Whether the MTP block is loaded to draft with. A serving choice too:
+    /// a sequence then has caches for one attention layer more.
+    pub mtp_loaded: bool,
     /// Whether the MTP block is loaded, to draft with. A serving choice:
     /// it is weights and a cache the trunk does not need.
     pub mtp_block: bool,
@@ -201,7 +204,13 @@ pub(crate) fn features(backend: DeviceBackend) -> Option<Features> {
             mtp: true,
             trained: hip,
         },
-        reuse: PrefixReuse::Checkpoints,
+        // Its snapshots are written and read by code both forwards share, and
+        // checked on CUDA alone.
+        reuse: if hip {
+            PrefixReuse::Checkpoints
+        } else {
+            PrefixReuse::Snapshots
+        },
         ..Features::QWEN35
     })
 }
@@ -365,6 +374,7 @@ fn additions(file: &GgufFile, blocks: u32, period: u32) -> Result<Qwen4Config, C
         engram,
         engram_store: EngramStore::Device,
         vision_on_demand: false,
+        mtp_loaded: false,
         mtp_block: false,
     })
 }

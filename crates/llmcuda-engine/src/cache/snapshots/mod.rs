@@ -24,7 +24,6 @@ pub use arena::{
 pub use error::StateError;
 #[cfg(all(test, feature = "cuda"))]
 use llmcuda_model::config::ModelConfig;
-#[cfg(feature = "cuda")]
 pub(crate) use pools::HostKvPrefix;
 pub use pools::SnapshotSlots;
 #[cfg(test)]

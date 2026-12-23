@@ -59,8 +59,11 @@ pub(crate) struct Qwen4ExpRuntime {
     pub(super) pass_tokens: Vec<u32>,
     pub(super) eos: SmallVec<[i32; 2]>,
     pub(super) vocab: u32,
-    /// Holds nothing: this runtime publishes no snapshots.
+    /// Where snapshots of its sequences go for any card to resume, if the
+    /// arena was given intervals to hold their caches' rows.
     pub(super) arena: SnapshotArena,
+    /// Tokens between a sequence's snapshots; zero takes none.
+    pub(super) retention_interval: usize,
     /// Ended sequences a request may resume, and their checkpoints.
     pub(super) residents: Residents<Qwen4State, Dflash2Context>,
     /// Tokens the MTP block drafts a decode step, none without it.
@@ -80,7 +83,7 @@ impl Qwen4ExpRuntime {
     pub(crate) fn load(
         device_ordinal: usize,
         model_path: &Path,
-        config: ModelConfig,
+        mut config: ModelConfig,
         runtime: RuntimeConfig,
     ) -> Result<Self, RuntimeError> {
         let refuse = |what: &str| {
@@ -114,6 +117,10 @@ impl Qwen4ExpRuntime {
             },
             None => return Err(refuse("a model that is not qwen4exp")),
         };
+
+        if let Some(q4) = config.get_mut::<llmcuda_model::Qwen4Config>() {
+            q4.mtp_loaded = runtime.mtp_drafts > 0;
+        }
 
         let ctx = Device::open(device_ordinal)?;
         let stream = Device::default_stream(&ctx);
@@ -219,7 +226,18 @@ impl Qwen4ExpRuntime {
             batches.push(pass);
         }
         Device::synchronize(&stream)?;
-        let checkpoints = runtime.snapshot_slots.states;
+        // With room for whole snapshots a request resumes from those, on this
+        // card and on others; without, from checkpoints of its own ended
+        // sequences.
+        let interval = runtime.retention_interval;
+        let shares = runtime.snapshot_slots.intervals > 0
+            && interval > 0
+            && interval.is_multiple_of(model.indexer().block);
+        let checkpoints = if shares {
+            0
+        } else {
+            runtime.snapshot_slots.states
+        };
         let buffers = (0..checkpoints)
             .map(|_| Qwen4Checkpoint::new(&model))
             .collect();
@@ -229,6 +247,7 @@ impl Qwen4ExpRuntime {
                 width: runtime.max_batch,
                 ceiling: runtime.sequence_ceiling,
                 in_place: None,
+                snapshots: shares,
             },
             buffers,
         );
@@ -260,8 +279,35 @@ impl Qwen4ExpRuntime {
             &ctx,
             &config,
             runtime.retention_interval.max(1),
-            SnapshotArenaSize::NONE,
+            if shares {
+                runtime.snapshot_slots
+            } else {
+                SnapshotArenaSize::NONE
+            },
         )?;
+        if shares {
+            let floats = crate::models::SnapshotLayout::gdn_bytes(
+                crate::models::ModelSpec::snapshot_layout(
+                    &super::super::super::spec::Qwen4Exp,
+                    &config,
+                    interval,
+                ),
+            ) / size_of::<f32>();
+            if floats != model.checkpoint_floats() {
+                return Err(RuntimeError::Schema(format!(
+                    "a snapshot's state is laid out for {floats} floats, and a sequence carries {}",
+                    model.checkpoint_floats()
+                )));
+            }
+            tracing::info!(
+                "device {device_ordinal} qwen4exp: snapshots for {} intervals of {interval} \
+                 tokens at {:.1} MiB and {} states at {:.1} MiB, pinned",
+                arena.capacity(),
+                mib(arena.bytes_per_interval() as u64),
+                arena.state_capacity(),
+                mib(arena.bytes_per_state() as u64),
+            );
+        }
         // After the passes: on a card this full, the model comes first.
         let tower = match runtime.mmproj.as_deref() {
             Some(path) => Some(Tower::load(
@@ -294,6 +340,7 @@ impl Qwen4ExpRuntime {
             eos,
             vocab,
             arena,
+            retention_interval: if shares { interval } else { 0 },
             residents,
             drafts: runtime.mtp_drafts,
             draft_n_min: runtime.draft_n_min,

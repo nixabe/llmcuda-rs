@@ -73,7 +73,7 @@ pub use serving::decision::DecisionSpans;
 #[cfg(feature = "device")]
 pub use serving::engine::{Engine, EngineExecutionError, Placement, PlacementError, WorkerPlan};
 #[cfg(feature = "device")]
-pub use serving::router::{Candidate, RoutingError};
+pub use serving::router::{Candidate, Resume, RoutingError};
 #[cfg(feature = "device")]
 pub use serving::runtime::{
     DEFAULT_SNAPSHOT_SLOTS_PER_WORKER, DeviceStep, RuntimeConfig, RuntimeError,

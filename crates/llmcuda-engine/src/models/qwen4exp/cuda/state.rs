@@ -4,7 +4,7 @@ use std::mem::ManuallyDrop;
 use std::sync::Arc;
 
 use cudarc::driver::{CudaSlice, CudaStream};
-use llmcuda_backend::Backend;
+use llmcuda_backend::{Backend, DeviceAddress};
 use llmcuda_cuda::Cuda;
 use llmcuda_model::config::LayerKind;
 
@@ -52,6 +52,34 @@ impl Qwen4State {
     /// Most positions this state can hold.
     pub fn max_seq(&self) -> usize {
         self.max_seq
+    }
+
+    /// Attention layers with caches, the MTP block's last.
+    pub(crate) fn cache_layers(&self) -> usize {
+        self.kv.len()
+    }
+
+    /// Bytes of a row of `layer`'s key, value and block key caches: one a
+    /// position of the first two, one a block of the third.
+    pub(crate) fn row_bytes(&self, layer: usize) -> [usize; 3] {
+        let (k, v) = self.kv[layer].row_words();
+        let (_, open) = &self.index[layer];
+        [
+            k * size_of::<u16>(),
+            v * size_of::<u16>(),
+            open.len() * size_of::<f32>(),
+        ]
+    }
+
+    /// Where those caches start.
+    pub(crate) fn caches(&self, layer: usize, stream: &Arc<CudaStream>) -> [DeviceAddress; 3] {
+        let kv = &self.kv[layer];
+        let (blocks, _) = &self.index[layer];
+        [
+            Cuda::address(&kv.k, stream),
+            Cuda::address(&kv.v, stream),
+            Cuda::address(blocks, stream),
+        ]
     }
 
     /// Every buffer this state overwrites as it advances, in the order a

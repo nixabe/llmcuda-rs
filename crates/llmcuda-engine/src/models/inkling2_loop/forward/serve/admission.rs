@@ -203,7 +203,7 @@ impl ModelRuntime for Inkling2LoopRuntime {
         snapshot: Arc<SequenceSnapshot>,
         sampling: SamplingParams,
         constraint: Option<Box<ToolConstraint>>,
-    ) -> Result<(), RuntimeError> {
+    ) -> Result<bool, RuntimeError> {
         let prefix = snapshot.position();
         if prefix > prompt.len() {
             return Err(RuntimeError::SnapshotPrefix {
@@ -232,7 +232,7 @@ impl ModelRuntime for Inkling2LoopRuntime {
             seq.first_from_snapshot = true;
         }
         seq.trail.resume(snapshot);
-        Ok(())
+        Ok(true)
     }
 
     fn remove(&mut self, id: RequestId) -> bool {

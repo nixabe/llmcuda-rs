@@ -42,6 +42,7 @@ pub(crate) trait ModelRuntime {
     ) -> Result<u32, RuntimeError>;
 
     /// Admit a sequence whose prompt begins with what `snapshot` holds.
+    /// Whether that was copied to the card, or was still there.
     fn admit_restored(
         &mut self,
         _req: NewRequest,
@@ -50,7 +51,7 @@ pub(crate) trait ModelRuntime {
         _snapshot: Arc<SequenceSnapshot>,
         _sampling: SamplingParams,
         _constraint: Option<Box<ToolConstraint>>,
-    ) -> Result<(), RuntimeError> {
+    ) -> Result<bool, RuntimeError> {
         Err(self.refuse("resuming from a snapshot"))
     }
 

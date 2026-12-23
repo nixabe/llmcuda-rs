@@ -14,6 +14,17 @@ use llmcuda_sched::error::AdmissionError;
 
 use crate::serving::worker::{DeviceId, WorkerId};
 
+/// What a worker would resume a request from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resume {
+    /// A sequence only this card has, or nothing.
+    Kept,
+    /// A snapshot in the memory every card of its backend shares: with its
+    /// caches `copied` to this card, or only its state where the card still
+    /// has a sequence of the same tokens.
+    Snapshot { copied: bool },
+}
+
 /// How one worker would answer a request.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Candidate {
@@ -21,9 +32,8 @@ pub struct Candidate {
     pub device: DeviceId,
     /// Prompt tokens it need not compute.
     pub resume: u32,
-    /// Whether they come from the memory every card shares, rather than
-    /// from a sequence this card still has.
-    pub restored: bool,
+    /// Where they come from.
+    pub from: Resume,
     /// Seconds until the first token, estimated.
     pub seconds: f64,
     /// Whether it could start at once: a free slot, and cache space.
@@ -98,7 +108,8 @@ pub fn choose(candidates: &[Candidate]) -> Result<usize, RoutingError> {
 /// Each candidate's part of a choice, for the log.
 pub fn explain(candidates: &[Candidate], prompt_tokens: u32) -> String {
     let each = candidates.iter().map(|c| {
-        let kept = match (c.resume, c.restored) {
+        let copied = c.from == Resume::Snapshot { copied: true };
+        let kept = match (c.resume, copied) {
             (0, _) => "holds none".to_owned(),
             (n, true) => format!("restores {n} of {prompt_tokens}"),
             (n, false) => format!("holds {n} of {prompt_tokens}"),

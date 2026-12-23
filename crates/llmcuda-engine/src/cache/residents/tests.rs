@@ -189,6 +189,7 @@ fn store(width: usize, buffers: usize, in_place: Option<usize>) -> Residents<Cou
             width,
             ceiling: 100,
             in_place,
+            snapshots: false,
         },
         vec![Mark(0); buffers],
     )

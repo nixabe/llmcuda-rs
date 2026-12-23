@@ -88,6 +88,13 @@ impl Qwen4State {
         self.mtp.as_ref().is_some_and(|m| m.live)
     }
 
+    /// The MTP block's caches do not hold every position: no drafting.
+    pub(crate) fn retire_mtp(&mut self) {
+        if let Some(mtp) = self.mtp.as_mut() {
+            mtp.retire();
+        }
+    }
+
     /// Keep a copy, on the device, of everything this state overwrites as
     /// it advances, to come back to with [`Self::take_back`]: before a
     /// pass over tokens that may not all be kept. The copies are made with

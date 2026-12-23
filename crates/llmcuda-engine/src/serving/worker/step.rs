@@ -1,0 +1,135 @@
+//! One scheduler step on the device.
+
+use std::sync::Arc;
+
+use llmcuda_sched::request::{BatchDescription, RequestId};
+use tracing::debug;
+
+use super::error::WorkerExecutionError;
+use super::host::Worker;
+use crate::cache::snapshots::SequenceSnapshot;
+use crate::serving::runtime::DeviceStep;
+
+impl Worker {
+    pub fn snapshot(&self, id: RequestId) -> Result<Arc<SequenceSnapshot>, WorkerExecutionError> {
+        self.runtime
+            .as_ref()
+            .ok_or(WorkerExecutionError::NotBound)?
+            .snapshot(id)
+            .map_err(WorkerExecutionError::Runtime)
+    }
+
+    /// Advance one scheduling step.
+    pub fn step(&mut self) -> BatchDescription {
+        self.scheduler.step()
+    }
+
+    /// Schedule and execute one live device step.
+    pub fn step_device(&mut self) -> Result<DeviceStep, WorkerExecutionError> {
+        self.scheduler.step_into(&mut self.batch_scratch);
+        if self.runtime.is_none() {
+            return Err(WorkerExecutionError::NotBound);
+        }
+        for index in 0..self.batch_scratch.prefills.len() {
+            let id = self.batch_scratch.prefills[index].id;
+            if self.pending.contains_key(&id) {
+                self.reserve_cache(id)?;
+                let pending = self
+                    .pending
+                    .remove(&id)
+                    .expect("pending request was checked above");
+                let runtime = self.runtime.as_ref().expect("runtime was checked above");
+                match pending.snapshot {
+                    _ if pending.decision.is_some() => runtime.admit_decision(
+                        pending.request,
+                        pending.prompt,
+                        pending.images,
+                        pending.decision.expect("guarded by the arm"),
+                    )?,
+                    Some(hold) => runtime.admit_restored(
+                        pending.request,
+                        pending.prompt,
+                        pending.images,
+                        Arc::clone(hold.snapshot()),
+                        pending.sampling,
+                        pending.constraint,
+                    )?,
+                    None => {
+                        let computed = runtime.admit(
+                            pending.request,
+                            pending.prompt,
+                            pending.images,
+                            pending.sampling,
+                            pending.constraint,
+                        )?;
+                        // A runtime that resumed a sequence of its own: the
+                        // scheduler learns of it only now, its first grant
+                        // already made, and counts the prefix from here.
+                        if computed > 0 {
+                            self.scheduler.credit_prefix(id, computed);
+                        }
+                    }
+                }
+            }
+        }
+        let batch = std::mem::take(&mut self.batch_scratch);
+        let mut step = self
+            .runtime
+            .as_ref()
+            .expect("runtime was checked above")
+            .execute(batch)
+            .map_err(WorkerExecutionError::Runtime)?;
+        for decode in &step.scheduled.decodes {
+            let emitted = step
+                .generated
+                .iter()
+                .filter(|(id, _)| *id == decode.id)
+                .count() as u32;
+            if emitted > 1 {
+                self.scheduler.advance_speculative(decode.id, emitted - 1);
+            }
+        }
+        for &id in &step.completed {
+            self.scheduler.finish_request(id);
+            self.release_cache(id);
+        }
+        let decode_items = step.scheduled.decodes.len();
+        let prefill_items = step.scheduled.prefills.len();
+        // What the step actually carried. The scheduler's intent and the
+        // engine's behaviour diverged more than once while this was being
+        // tuned, and without this the only way to tell a shared step from a
+        // serialized one was to infer it from client-side timings.
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            debug!(
+                device = self.device.ordinal,
+                decodes = decode_items,
+                prefills = prefill_items,
+                prefill_tokens = step
+                    .scheduled
+                    .prefills
+                    .iter()
+                    .map(|p| p.tokens)
+                    .sum::<u32>(),
+                grants = ?step
+                    .scheduled
+                    .prefills
+                    .iter()
+                    .map(|p| (p.id.0, p.tokens))
+                    .collect::<Vec<_>>(),
+                running = self.scheduler.running_len(),
+                waiting = self.scheduler.waiting_len(),
+                "step"
+            );
+        }
+        self.batch_scratch = std::mem::take(&mut step.scheduled);
+        Ok(DeviceStep {
+            decode_items,
+            prefill_items,
+            generated: step.generated,
+            completed: step.completed,
+            stopped: step.stopped,
+            retained: step.retained,
+            decisions: step.decisions,
+        })
+    }
+}

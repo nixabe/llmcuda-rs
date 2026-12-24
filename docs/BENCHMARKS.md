@@ -827,13 +827,13 @@ sequence), RX 9070 driving the desktop as well:
 
 | Cell | |
 | --- | --- |
-| Prefill, 4,096 positions in passes of 512 | 1,576 positions/s, device time, one run |
-| Decode a step after 512 | 8.1 ms by the host clock, unprofiled (124 tok/s), one run |
-| Decode a step after 4,096 | 8.4 ms by the host clock, unprofiled (119 tok/s), one run |
-| Prefill, 200,704 positions in passes of 512 run four at a time (`--group 4`), the 200K configuration | 1,508 positions/s by the wall clock, 133.1 s, one run; 28 s of it attention, 19 routed experts, 18 the indexer, 14 the mixers |
-| Decode a step after 200,704, the 200K configuration | 12.3 ms by the host clock, unprofiled (81 tok/s), one run; about 5 ms of it routed experts, 1.9 the mixers, 1.1 the indexer |
-| Prefill, 129,024 positions, `--group 4`, the 131K configuration | 1,583 positions/s by the wall clock, 81.5 s, one run |
-| Decode a step after 129,024, the 131K configuration | 11.4 ms by the host clock, unprofiled (88 tok/s), one run |
+| Prefill, 4,096 positions in passes of 512 | 1,853–1,871 positions/s, device time, two runs; the first of the session 1,529 |
+| Decode a step after 512 | 8.2–8.3 ms by the host clock, unprofiled (121–123 tok/s), three runs |
+| Decode a step after 4,096 | 8.6–8.7 ms by the host clock, unprofiled (115–117 tok/s), three runs |
+| Prefill, 200,704 positions in passes of 512 run four at a time (`--group 4`), the 200K configuration | 1,687 positions/s by the wall clock, 119.0 s, two runs; 25 s of it attention, 18 routed experts, 17 the mixers, 16 the indexer |
+| Decode a step after 200,704, the 200K configuration | 12.5–12.8 ms by the host clock, unprofiled (78–80 tok/s), two runs; about 5 ms of it routed experts, 1.9 the mixers, 1.1 the indexer |
+| Prefill, 129,024 positions, `--group 4`, the 131K configuration | 1,769–1,770 positions/s by the wall clock, 72.9–73.0 s, two runs |
+| Decode a step after 129,024, the 131K configuration | 11.6–11.8 ms by the host clock, unprofiled (85–86 tok/s), two runs |
 | The server in the 131K configuration (`-c 131072 -s 1 --prefill-chunk 2048 --cache-ram 8GiB`), a 118,743-token prompt streamed | first token 79.3–79.5 s (1,494–1,498 tokens/s), then 90.1–90.6 tokens/s, three runs; the same prompt with another ending resumed at 116,736, first token 2.1 s |
 | The server at 200K (`-c 200704 -s 1 --cache-type-k q8_0 --cache-type-v q8_0 --engram mapped --host-expert-layers 10`), a 199,847-token prompt streamed three times | without `--host-expert-cache` 81–84 tokens/s after a first token at 146 s; 32 experts a layer cached 92–96; 64 cached 97–102; all 40 layers in host memory with 64 cached 86–90, 9.37 GiB planned against 14.81 |
 
@@ -845,10 +845,13 @@ eight layers in host memory and a sequence of 131,072: 12.53 GiB on the
 card, 16.5 GiB of host memory resident in the server. The 4,096-position
 cells have every expert on the card and binary16 caches. The bench's
 200K cells are without `--host-expert-cache`, which it leaves off unless
-asked; the server's row is with and without.
+asked; the server's row is with and without. The server's two rows are older
+than the bench's: they were not measured again after a prompt's pieces
+stopped at the last layer's caches
+([WHY](#qwen4exp-and-muse-glimmer-on-hip-a-piece-nobody-samples-from-stops-at-the-last-layers-caches)).
 
-Prefill at 4,096 is 27% routed experts on the wave-matrix product; at
-depth attention's share passes it (22% at 129,024 against 15%). A decode step is
+Prefill at 4,096 is 32% routed experts on the wave-matrix product; at
+depth attention's share passes it (22% at 129,024 against 16%). A decode step is
 spread thin: costs measured by repeating one product ten extra times a step
 after 512 positions, the largest the GDN input projection (Q4_K, 0.43 GB a
 step: 1.0 ms against 0.7 at the card's 640 GB/s) and the LM head (Q5_K,
@@ -2398,6 +2401,24 @@ workgroup reads a key once a tile, through shared memory 32 elements at
 a time, each dot summed in element order as the reference sums it (the
 selection is the reference's on every row): the indexer 8.3 s → 2.7 at
 64K and 69 → 16 over 200,704.
+
+## `qwen4exp` and `muse-glimmer` on HIP: a piece nobody samples from stops at the last layer's caches
+
+Only a prompt's last piece has its logits read. What an earlier piece's last
+layer leaves behind is its cache rows (and `qwen4exp`'s indexer keys); its
+attention read, its feed-forward and the head feed nothing. Both forwards
+leave them out (`Qwen4Pass::run_piece`, `MusePass::prefill`), and run the
+layer whole where something else reads its output: a live MTP block, or a
+drafter's tap, which on `muse-glimmer` is a prompt's last 2,048 positions.
+
+The last layer is an attention layer in both, so what is left out grows with
+depth: a full read and, in `qwen4exp`, one of its indexer selections. On the
+RX 9070, interleaved pairs against the forward that ran every piece whole, the
+last step's logits the same bits in each: `qwen4exp` 2.1–3.5% more prefill at
+8,192 (five pairs) and 5.0% at 200,704 (two, 119.0 s against 124.9);
+`muse-glimmer` 1.1–1.8% at 8,192 and 1.3–5.3% over 4,096 positions at a
+claimed 131,072 in q8_0 (three each), all in pieces of 512. A prompt of one
+piece gains nothing.
 
 ## `qwen4exp`: a QUASAR quant chooses a format a tensor, so every reader names it
 

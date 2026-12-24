@@ -1642,7 +1642,76 @@ drafting's tokens together against alone (`muse_dflash2.rs`).
 
 ---
 
-# Hy4.1-flash (`hy_v4_flash`): its text
+# Hy4.1-flash (`hy_v4_flash`)
+
+[`Xylolabs/Hy4.1-flash-GGUF`](https://huggingface.co/Xylolabs/Hy4.1-flash-GGUF),
+`general.architecture = hy_v4_flash`, in `IQ3_S`: two shards, 67.27 GiB of
+what a card needs and an n-gram table of 33.19 GiB that is read from host
+memory. No card here holds it, so it is served split over two
+([CLI.md](CLI.md)). It has its own forward
+(`llmcuda_engine::models::hy_v4_flash`), on CUDA alone, over kernels in
+`llmcuda_cuda::kernels::{hy4, hy4_trunk, moe_low}`. The arithmetic follows
+llama.cpp's `src/models/hy-v4-flash.cpp` at `79513e8`. **Qwen3.6 remains the
+engine's target.**
+
+## Structure
+
+| Property | Value |
+| --- | --- |
+| Layers | 42: twelve sparse-attention layers (0, 1, 5, 9, …, 41), thirty sliding-window layers |
+| Residual | four parallel streams of 3,072. A block reads one mixture of them and writes its output back to each by a weight, both from a gate over all four; the head reads a last mixture |
+| Attention | latent (MLA): a row caches 512 latent channels and a 64-channel rotary key, for all heads together. Queries through a rank of 1,024; query heads of 256, value heads of 256; a learned sink a head, which takes weight and gives nothing; the output gated by `sigmoid` of a projection of its own |
+| Sliding layers | 64 heads, a window of 512 positions, rotary base 10,000 |
+| Sparse layers | 32 heads, rotary base 10,000,000. Positions are pooled by four; an indexer of 16 heads of 128 scores every whole pool, and a row attends the best 511 and its own: 2,048 positions at most, whatever the length |
+| Rotary positions | three components (time, row, column), equal for text |
+| FFN | layer 0 dense, SwiGLU of 13,824. The others 512 experts of 1,536 in a latent space of 1,536, 16 a token, `sigmoid` routing with a bias for the choice alone, beside one shared expert of 1,536 in the model's own width |
+| N-gram embedding (Engram) | before layers 1, 11, 21 and 31: sixteen rows of 96 a layer, found by hashing a token with those before it, in a table of 660,006,416 rows |
+| Context | 1,048,576 trained |
+
+[`Hy4Config`](../crates/llmcuda-model/src/hy4.rs) has what of this the usual
+configuration has no field for.
+
+## Formats
+
+Attention's matrices, the shared expert and the token embedding are Q8_0,
+the head BF16, the router and the stream gates F32. The experts are IQ2_XXS,
+IQ2_S, IQ3_XXS, IQ3_S and IQ4_XS, a format a stack and a mix a layer; the
+n-gram table is IQ4_NL.
+
+A pass of up to eight rows contracts the Q8_0 matrices on integer dot
+products, several matrices of the same input in one launch; a wider one on
+the tensor cores in binary16 (`kernels::hgemm`). The experts have a narrow
+and a wide path of their own (`kernels::moe_low`). So a decode row's bits do
+not depend on the rows beside it, and a prefill row's do on its pass's
+width.
+
+## What is where
+
+Neither the token embedding nor the n-gram table is on a card. A pass
+gathers its rows of both on the host: 64 rows of 54 bytes a token of the
+second. `--engram` says where the table is read from: `host`, a copy in the
+process's memory; `mapped-preload`, the file cache, read in at load; or
+`mapped`, the file as it is asked for. `device` is refused: the table is
+larger than what a card has left.
+
+| | A layer split | A tensor split |
+| --- | --- | --- |
+| A card has | some of the layers whole | of every layer, a run of the query heads, of the inner width of the shared and the routed experts, and of the vocabulary |
+| Both have | nothing twice | the streams, the caches, the routing, the indexer |
+| They exchange | the four streams of a pass, once | a sum of 3,072 values a row, twice a layer |
+
+A sparse layer's caches grow with the sequence: 1,152 bytes a position of
+keys and values in fp16 (612 in q8_0) and 64 of pooled keys. Over the twelve
+that is 14.25 GiB for 1,048,576 positions, or 7.92. A sliding layer keeps a
+ring of its window and one pass's rows. A layer split has each layer's
+caches on one card, a tensor split all of them on every card.
+
+A checkpoint of a sequence, what prefix reuse resumes from, is the 512 rows
+behind it of each sliding layer: 16.9 MiB. The sparse layers' caches stay
+where they are, and going back in them is forgetting the rows past the
+position.
+
+## Text
 
 What the server does with this model's text: its tokenizer, template, tool
 calls and stop token. It was checked against llama.cpp at `79513e8` on the

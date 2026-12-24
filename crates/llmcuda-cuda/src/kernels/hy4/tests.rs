@@ -30,6 +30,8 @@ fn the_sources_constants_are_these() {
         ("HY_HEADS_WARPS", 8),
         ("HY_ATTN_WARPS", 9),
         ("HY_PICK_THREADS", 512),
+        ("HY_LIST_WORDS", select::LIST_WORDS),
+        ("HY_SAMPLED", select::SAMPLED),
     ] {
         assert_eq!(defined(name), value, "{name}");
     }

@@ -167,12 +167,7 @@ fn ties_go_to_the_earlier_pool_however_many_there_are() {
                 .all(|(a, b)| *a == b)
         );
         // Three hundred pools over an ocean of equals, and some under it.
-        let mut x = Inputs::random(&mut rng, 16, 2, 1.0);
-        x.index_w.fill(1.0);
-        x.index_q.fill(0.0);
-        for q in x.index_q.as_chunks_mut::<INDEX_DIM>().0.iter_mut() {
-            q[0] = 1.0;
-        }
+        let x = first_element(&mut rng, 2);
         let mut keys = vec![0.0f32; (pools + 1) * INDEX_DIM];
         let mut over = Vec::new();
         for p in 0..pools {
@@ -192,5 +187,48 @@ fn ties_go_to_the_earlier_pool_however_many_there_are() {
         expected.extend(&over);
         expected.sort_unstable();
         assert_eq!(picks[..PICKS], expected, "{pools} pools");
+    }
+}
+
+/// Inputs whose every row scores a pool by its key's first element alone.
+fn first_element(rng: &mut Xorshift64Star, rows: usize) -> Inputs {
+    let mut x = Inputs::random(rng, 16, rows, 1.0);
+    x.index_w.fill(1.0);
+    x.index_q.fill(0.0);
+    for q in x.index_q.as_chunks_mut::<INDEX_DIM>().0.iter_mut() {
+        q[0] = 1.0;
+    }
+    x
+}
+
+#[test]
+fn a_floor_guessed_wrong_costs_nothing_but_time() {
+    let Some(rig) = rig() else { return };
+    let mut rng = Xorshift64Star::new(48);
+    for (pools, rows) in [(60_000usize, 2usize), (262_100, 3), (60_000, 17)] {
+        let x = first_element(&mut rng, rows);
+        // The pools a long sequence's floor is a sample of: `hy_place_pool`.
+        {
+            let step = pools.div_ceil(8_192);
+            let sample = |p: usize| {
+                let hash = ((p / step) as u32).wrapping_mul(0x9E37_79B1) >> 16;
+                p / step * step + ((hash as usize * step) >> 16)
+            };
+            let mut keys = vec![0.0f32; (pools + rows) * INDEX_DIM];
+            let value = |p: usize| 0.25 + (p * 7_919 % 1_021) as f32 / 8_192.0;
+            // Every pool that is not sampled over all of those that are: a
+            // list many times too long.
+            for p in 0..pools {
+                keys[p * INDEX_DIM] = value(p) + if p != sample(p) { 0.5 } else { 0.0 };
+            }
+            select(&rig, &x, &keys, pools * POOL, rows);
+            // Four hundred over the rest, every one of them sampled: a list
+            // too short.
+            for p in 0..pools {
+                let over = p == sample(p) && p / step < 400;
+                keys[p * INDEX_DIM] = value(p) + if over { 0.5 } else { 0.0 };
+            }
+            select(&rig, &x, &keys, pools * POOL, rows);
+        }
     }
 }

@@ -2745,6 +2745,27 @@ between, in the order it was found (nsys, one kernel, 3.38 ms at first):
   1.13 ms, and 1.01 with registers held to three warps a scheduler and
   chunks of 2,048 pools.
 
+**A long sequence's scores are more than its keys.** A 2,048-row pass at a
+million positions wrote 2.1 GB of them a layer and read them back to pick.
+Past 8,192 pools none is kept: a sample of each row's pools gives it a floor
+that at least 511 of all of them reach (`hy4_floor`), the scoring walk lists
+only what reaches it (`hy4_scan`, about 1,700 of 262,144), and the pick is
+made from the list (`hy4_choose`). Two properties make a guess safe:
+
+- floors and picks are of one total order, the score and then the earlier
+  pool, so a row of nothing but equal scores lists no more than another;
+- a list that came out too long or too short is made again, from the 511th
+  best it holds or from no floor. The picks are exact either way
+  (`a_floor_guessed_wrong_costs_nothing_but_time`).
+
+The sample is jittered: at one beat it saw 512 distinct keys of a cache that
+repeated every 32,768 pools.
+
+**A selection block was counting its own warps.** A pass of the threshold's
+bisection had every thread read sixteen warps' three counts. They go through
+as one packed word a warp, and a bisection ends at the first level that
+exactly 511 reach: 744 → 475 us for 2,048 rows' picks from 8,192 pools.
+
 # WHY NOT
 
 Everything below was built or derived far enough to measure, and rejected. It is recorded so it is not re-attempted; several have been proposed twice.
@@ -3231,6 +3252,7 @@ Each row gives the decisive measurement and why it lost.
 
 | Attempt | Result |
 | --- | --- |
+| `hy_v4_flash` long-row selection (WHY) with a row's floor made by one block that scores the row's sample itself, in place of the scoring grid writing the sample and a block ranking it | nsys, a million positions: **3.18 ms** a layer at 2,048 rows, 8,192 pools sampled, against 1.20 for the sample's scores and 0.76 for the rank; **60 us** for one row at 4,096 against 11 and 25 at 8,192. One SM waits for each load of its row's sample where the grid has them all in flight, and it takes one row a warp. |
 | `qwen4exp` screened selection (WHY) with its floor taken from the whole row: each thread keeping the best eight keys of its chunk in registers, the block's 512th best of those the floor, in place of a level guessed from a sample and checked by a count | Slower than the guess at every depth, the same tokens. nsys at 200,000 positions, three sequences, one session each: `q4s_index_pick_settled` **8.26 ms** a launch against 6.09 with the sampled level (35.5 unscreened), `q4s_index_pick_seqs` **142 us** against 87 (282). `bench_qwen4`, 2,048-row passes: 2,445 tok/s against 2,502 from 131,072 to 200,000 positions and 2,332 against 2,405 from there to 259,000; three sequences decoding at 200,000, 157.4 against 162.4. A row's block is one multiprocessor and what it costs is its operations a key: holding the best eight is eight compare-exchanges for each of 50,000 keys before anything is counted, and the sample is 4,096 keys whatever the row's length. The exact floor stages fewer keys, and the selection over 5,632 staged keys was never the cost. |
 | `qwen4exp` masked prefill read with a pass's query rows regrouped into tiles of sixteen that chose alike, in place of sixteen adjacent rows | Counted on the selections of a prefill at 26,624 positions (2,048 rows, 7,168 blocks, layers 3, 19 and 39), blocks read by a tile's rows between them: **2,118, 1,799 and 1,901** adjacent; 3,589, 3,493 and 3,857 in random tiles; 2,619, 2,139 and 2,566 sorted by four min-hashes of a row's blocks; 2,729, 2,509 and 2,758 sorted along the selections' first principal component; **1,799, 1,559 and 1,740** built greedily, each tile taking in turn the row that adds the fewest blocks. Adjacent rows already share most of what any sixteen rows share, and the greedy 13% is a sequential pass over 2,048 rows a layer. The rows' blocks are a property of each row; a warp a row reads only its own (WHY). |
 | `qwen4exp` `q4_attn_rows` with the staged keys and values laid out a lane's operands consecutive, one 16-byte load for four steps of `Q K^T` and one for an output tile of `P V` | Kernel alone, 2,048 rows at 26,624 positions: **7.18 ms** a launch against 6.86 with a word a load. The loads were not what a window waited for; the eight words in flight were registers the accumulators had. The same of four steps' loads issued ahead of their `mma`s: 5.59–5.61 against 5.58. |

@@ -16,6 +16,7 @@ pub(super) const SRC: &str = concat!(
     include_str!("indexer.cuh"),
     include_str!("score.cuh"),
     include_str!("pick.cuh"),
+    include_str!("deep.cuh"),
     include_str!("attn.cuh"),
 );
 
@@ -67,6 +68,10 @@ pub struct Hy4Kernels {
     /// One row a warp, and two.
     pub(super) score: [CudaFunction; 2],
     pub(super) pick: CudaFunction,
+    pub(super) floor: CudaFunction,
+    /// One row a warp, and two.
+    pub(super) scan: [CudaFunction; 2],
+    pub(super) choose: CudaFunction,
     freqs: CudaSlice<f64>,
 }
 
@@ -110,6 +115,9 @@ impl Hy4Kernels {
             ring: kernel("hy4_ring")?,
             score: [kernel("hy4_score_r1")?, kernel("hy4_score_r2")?],
             pick: kernel("hy4_pick")?,
+            floor: kernel("hy4_floor")?,
+            scan: [kernel("hy4_scan_r1")?, kernel("hy4_scan_r2")?],
+            choose: kernel("hy4_choose")?,
             freqs: Cuda::upload(&Cuda::default_stream(ctx), &freqs)?,
         })
     }

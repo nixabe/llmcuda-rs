@@ -15,6 +15,24 @@ use crate::backend::Cuda;
 /// Threads of a selection block. Mirrors `HY_PICK_THREADS`.
 const PICK_THREADS: u32 = 512;
 
+/// Pools a row may see and have every score kept, to pick from in one
+/// block's registers: `HY_PICK_THREADS * HY_HELD`.
+pub(super) const KEPT_POOLS: usize = 8_192;
+
+/// Words of the list of a row that sees more. Mirrors `HY_LIST_WORDS`.
+pub(super) const LIST_WORDS: usize = 8_192;
+
+/// Pools of a row scored for its floor, at most. Mirrors `HY_SAMPLED`.
+pub(super) const SAMPLED: usize = 8_192;
+
+/// The rank in a sample, one pool of every `step`, that stands for at least
+/// 511 of all the pools: `r - 5 sqrt(r)` of the sample do, five deviations of
+/// a count whose mean is `r`.
+pub(super) fn floor_rank(step: usize) -> usize {
+    let root = (5.0 + (25.0 + 4.0 * PICKS as f64 / step as f64).sqrt()) / 2.0;
+    (root * root).ceil() as usize
+}
+
 /// Warps of a scoring block.
 const SCORE_WARPS: usize = 4;
 
@@ -120,6 +138,9 @@ impl Hy4Kernels {
     /// [`PassView::pools`] to the next multiple of eight. The scores of a
     /// row's own pool and later ones are not written, nor any of a row that
     /// sees no more than 511.
+    ///
+    /// The selection of a long sequence keeps no such thing; its scores are
+    /// these, to the bit.
     pub fn score_pools(
         &self,
         stream: &Arc<CudaStream>,
@@ -129,16 +150,33 @@ impl Hy4Kernels {
         run: Range<usize>,
         scores: &mut CudaSlice<f32>,
     ) -> Result<(), Hy4Error> {
+        let stride = score_stride(pass.pools);
+        self.score_places(stream, pass, caches, x, run, (1, stride), scores)
+    }
+
+    /// [`Self::score_pools`] at one pool of every `step`, `stride` a row.
+    #[allow(clippy::too_many_arguments)]
+    fn score_places(
+        &self,
+        stream: &Arc<CudaStream>,
+        pass: &PassView,
+        caches: &LayerCaches,
+        x: &IndexerInputs,
+        run: Range<usize>,
+        (step, stride): (usize, usize),
+        scores: &mut CudaSlice<f32>,
+    ) -> Result<(), Hy4Error> {
         Self::indexed(pass, x)?;
         need("pass rows", pass.rows, run.end)?;
-        let stride = score_stride(pass.pools);
         need("indexer scores", scores.len(), run.len() * stride)?;
-        if run.is_empty() || pass.pools == 0 {
+        let places = pass.pools / step;
+        if run.is_empty() || places == 0 {
             return Ok(());
         }
-        let grid = Grid::new(run.len(), pass.pools);
+        debug_assert!(places <= stride);
+        let grid = Grid::new(run.len(), places);
         let (row0, end) = (run.start as i32, run.end as i32);
-        let (chunk, stride) = (grid.chunk as i32, stride as i64);
+        let (chunk, step, stride) = (grid.chunk as i32, step as i32, stride as i64);
         let mut b = Cuda::launch(stream, &self.score[usize::from(grid.pairs)]);
         b.arg(x.queries)
             .arg(x.weights)
@@ -149,9 +187,10 @@ impl Hy4Kernels {
             .arg(&row0)
             .arg(&end)
             .arg(&chunk)
+            .arg(&step)
             .arg(&stride);
         // SAFETY: lengths checked; a warp writes its own rows' chunk.
-        unsafe { b.launch(grid.dims(pass.pools)) }?;
+        unsafe { b.launch(grid.dims(places)) }?;
         Ok(())
     }
 
@@ -178,6 +217,14 @@ impl Hy4Kernels {
         need("indexer picks", picks.len(), pass.rows * PICKS)?;
         let stride = score_stride(pass.pools);
         need("indexer scores", scores.len(), stride)?;
+        if pass.pools > KEPT_POOLS {
+            let slice = scores.len() / LIST_WORDS;
+            for from in (0..pass.rows).step_by(slice) {
+                let run = from..pass.rows.min(from + slice);
+                self.select_deep(stream, pass, caches, x, run, scores, picks)?;
+            }
+            return Ok(());
+        }
         // Whole blocks of pairs, where they fit.
         let fits = scores.len() / stride;
         let whole = fits / (2 * SCORE_WARPS) * (2 * SCORE_WARPS);
@@ -195,6 +242,64 @@ impl Hy4Kernels {
             // SAFETY: a block a row, writing that row's picks.
             unsafe { b.launch(dims((run.len(), 1, 1), PICK_THREADS)) }?;
         }
+        Ok(())
+    }
+
+    /// [`Self::select`] for the pass rows `run`, with a list of
+    /// [`LIST_WORDS`] a row in `lists` instead of its scores.
+    #[allow(clippy::too_many_arguments)]
+    fn select_deep(
+        &self,
+        stream: &Arc<CudaStream>,
+        pass: &PassView,
+        caches: &LayerCaches,
+        x: &IndexerInputs,
+        run: Range<usize>,
+        lists: &mut CudaSlice<f32>,
+        picks: &mut CudaSlice<i32>,
+    ) -> Result<(), Hy4Error> {
+        let grid = Grid::new(run.len(), pass.pools);
+        let (row0, end) = (run.start as i32, run.end as i32);
+        let chunk = grid.chunk as i32;
+        let a_row = dims((run.len(), 1, 1), PICK_THREADS);
+
+        let step = pass.pools.div_ceil(SAMPLED);
+        self.score_places(stream, pass, caches, x, run, (step, LIST_WORDS), lists)?;
+        let (step, rank) = (step as i32, floor_rank(step) as i32);
+        let mut b = Cuda::launch(stream, &self.floor);
+        b.arg(pass.table)
+            .arg(&mut *lists)
+            .arg(&row0)
+            .arg(&step)
+            .arg(&rank);
+        // SAFETY: a block reads its row's sample and writes its list's head.
+        unsafe { b.launch(a_row) }?;
+
+        let mut b = Cuda::launch(stream, &self.scan[usize::from(grid.pairs)]);
+        b.arg(x.queries)
+            .arg(x.weights)
+            .arg(pass.sparse_turns)
+            .arg(pass.table)
+            .arg(&caches.slots)
+            .arg(&mut *lists)
+            .arg(&row0)
+            .arg(&end)
+            .arg(&chunk);
+        // SAFETY: the callers check the lengths; a list's places are handed
+        // out by its count, and none is written past its end.
+        unsafe { b.launch(grid.dims(pass.pools)) }?;
+
+        let mut b = Cuda::launch(stream, &self.choose);
+        b.arg(x.queries)
+            .arg(x.weights)
+            .arg(pass.sparse_turns)
+            .arg(pass.table)
+            .arg(&caches.slots)
+            .arg(lists)
+            .arg(picks)
+            .arg(&row0);
+        // SAFETY: a block a row, writing that row's list and picks.
+        unsafe { b.launch(a_row) }?;
         Ok(())
     }
 }

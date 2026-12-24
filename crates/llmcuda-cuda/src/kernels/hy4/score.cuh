@@ -16,18 +16,25 @@
 #define HY_SCORE_BOUNDS __launch_bounds__(128, 3)
 #endif
 
-// Sixteen pools' keys, as a lane loads them: pool `g` of each octet. Past
-// the last pool it is the last again, for a caller that drops what it scores
-// there.
+// The pool at a place of a walk: one of every `step`, not at one beat, which
+// a text that repeats itself could keep.
+__device__ __forceinline__ int hy_place_pool(int place, int step) {
+    if (step == 1) return place;
+    return place * step + (int)(((((unsigned)place * 0x9E3779B1u) >> 16) * (unsigned)step) >> 16);
+}
+
+// Sixteen pools' keys, as a lane loads them: pool `g` of each octet of
+// places. Past the last place it is the last again, for a caller that drops
+// what it scores there.
 struct HyKeys {
     uint4 k[HY_OCTETS][4];
 
     __device__ __forceinline__ void load(
-        const unsigned char* pools, int from, int to, int g, int t
+        const unsigned char* pools, int place, int to, int step, int g, int t
     ) {
 #pragma unroll
         for (int o = 0; o < HY_OCTETS; ++o) {
-            const int pool = min(from + 8 * o + g, to - 1);
+            const int pool = hy_place_pool(min(place + 8 * o + g, to - 1), step);
             const uint4* p = (const uint4*)(pools + hy_pool_at(pool, 0, t));
 #pragma unroll
             for (int i = 0; i < 4; ++i) k[o][i] = p[i * 32];
@@ -122,34 +129,34 @@ struct HyQueries {
     }
 };
 
-// A warp's walk of pools `[from, to)`: `each(pool, scores)` a step.
+// A warp's walk of places `[from, to)`: `each(place, scores)` a step.
 template <int R, class Each>
 __device__ __forceinline__ void hy_score_walk(
-    const HyQueries<R>& q, const unsigned char* pools, int from, int to, Each each
+    const HyQueries<R>& q, const unsigned char* pools, int from, int to, int step, Each each
 ) {
     const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
     HyKeys now, next;
-    next.load(pools, from, to, g, t);
+    next.load(pools, from, to, step, g, t);
     for (int j = from; j < to; j += 8 * HY_OCTETS) {
         now = next;
-        next.load(pools, j + 8 * HY_OCTETS, to, g, t);
+        next.load(pools, j + 8 * HY_OCTETS, to, step, g, t);
         float2 s[R][HY_OCTETS];
         q.score(now, s);
         each(j, s);
     }
 }
 
-// A block's rows, R a warp from `row0`, down the chunk of pools blockIdx.y
-// names: `each(r, at, pool, seen, scores)` has the scores of `pool` and
-// `pool + 1` for the slice's row `at`, the warp's `r`-th; the caller drops
-// pools from `seen` on. A row that sees no more than HY_PICKS is not walked.
+// A block's rows, R a warp from `row0`, down the chunk of places blockIdx.y
+// names: `each(r, at, place, seen, scores)` has the scores at `place` and
+// `place + 1` for the slice's row `at`, the warp's `r`-th; the caller drops
+// places from `seen` on. A row that sees no more than HY_PICKS is not walked.
 //
 // Two rows a warp, where they are one sequence's; where a pair is not, it is
 // walked once a row.
 template <int R, class Each>
 __device__ __forceinline__ void hy_rows_walk(
     const float* index_q, const float* index_w, const float2* turns, const int4* rows,
-    const unsigned long long* slots, int row0, int end_row, int chunk, Each each
+    const unsigned long long* slots, int row0, int end_row, int chunk, int step, Each each
 ) {
     const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
     const int at = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * R;
@@ -161,7 +168,7 @@ __device__ __forceinline__ void hy_rows_walk(
         const int row = row0 + at + r;
         const int4 v = rows[min(row, end_row - 1)];
         sequence[r] = v.y;
-        seen[r] = row < end_row && (v.x >> 2) > HY_PICKS ? v.x >> 2 : 0;
+        seen[r] = row < end_row && (v.x >> 2) > HY_PICKS ? (v.x >> 2) / step : 0;
     }
     const bool together = R == 1 || sequence[R - 1] == sequence[0];
     for (int turn = 0; turn < (together ? 1 : R); ++turn) {
@@ -177,17 +184,17 @@ __device__ __forceinline__ void hy_rows_walk(
         if (most <= from) continue;
         const unsigned char* pools =
             (const unsigned char*)slots[(turn == 0 ? sequence[0] : sequence[R - 1]) * 3 + 1];
-        hy_score_walk(q, pools, from, min(from + chunk, most),
+        hy_score_walk(q, pools, from, min(from + chunk, most), step,
                       [&](int j, const float2 (&s)[R][HY_OCTETS]) {
             if (g >= HY_OCTETS) return;
-            const int pool = j + 8 * g + 2 * t;
+            const int place = j + 8 * g + 2 * t;
 #pragma unroll
-            for (int r = 0; r < R; ++r) each(r, at + r, pool, sees[r], g ? s[r][1] : s[r][0]);
+            for (int r = 0; r < R; ++r) each(r, at + r, place, sees[r], g ? s[r][1] : s[r][0]);
         });
     }
 }
 
-// Every score of a run of rows, `[rows][stride]`. A row's
+// The scores of a run of rows at every place, `[rows][stride]`. A row's
 // entries from its own pool on are not written, nor any of a row that sees no
 // more than HY_PICKS pools, which reads them all.
 //
@@ -197,13 +204,13 @@ __device__ __forceinline__ void hy_rows_walk(
     extern "C" __global__ void HY_SCORE_BOUNDS name(                                        \
         const float* index_q, const float* index_w, const float2* turns, const int4* rows,  \
         const unsigned long long* slots, float* scores, int row0, int end_row, int chunk,   \
-        long long stride                                                                    \
+        int step, long long stride                                                          \
     ) {                                                                                     \
-        hy_rows_walk<R>(index_q, index_w, turns, rows, slots, row0, end_row, chunk,         \
-                        [&](int, int at, int pool, int seen, float2 s) {                    \
-            float* out = scores + at * stride + pool;                                       \
-            if (pool + 1 < seen) *(float2*)out = s;                                         \
-            else if (pool < seen) *out = s.x;                                               \
+        hy_rows_walk<R>(index_q, index_w, turns, rows, slots, row0, end_row, chunk, step,   \
+                        [&](int, int at, int place, int seen, float2 s) {                   \
+            float* out = scores + at * stride + place;                                      \
+            if (place + 1 < seen) *(float2*)out = s;                                        \
+            else if (place < seen) *out = s.x;                                              \
         });                                                                                 \
     }
 HY_SCORE_ENTRY(hy4_score_r1, 1)

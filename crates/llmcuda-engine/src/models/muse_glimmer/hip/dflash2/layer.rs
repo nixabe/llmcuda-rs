@@ -130,7 +130,7 @@ impl MuseDflash2 {
             let (first, rows) = (block_rows.first, block_rows.rows);
             let ctx = &*block.context;
             for (r, &start) in starts.iter().enumerate().skip(first).take(rows) {
-                let first_key = start - ctx.base;
+                let first_key = start - ctx.held.base;
                 let (k_cache, v_cache) = &ctx.layers[li];
                 let keys = unsafe {
                     subslice(stream, k_cache, first_key * kv, (ctx.cap - first_key) * kv)

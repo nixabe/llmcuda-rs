@@ -98,33 +98,41 @@ impl ModelRuntime for MuseGlimmerRuntime {
             Some(vision) => vision.encode(&self.stream, &images, resumed)?,
             None => None,
         };
-        let (state, checkpoints) = match resume {
+        let (state, checkpoints, dflash) = match resume {
             Some(found) => {
                 let at = found.position;
-                let resident = self.residents.take(found, (&self.stream, &self.model))?;
+                let mut resident = self.residents.take(found, (&self.stream, &self.model))?;
                 log_resume("muse-glimmer", req.id, at, prompt.len());
-                (resident.state, resident.checkpoints)
+                // Its drafter's context goes back with it, which neither a
+                // checkpoint nor the rings hold. Over images too: a row is
+                // made of the tokens and the pictures up to its position,
+                // and the two sequences have the same of both up to here.
+                if let Some(context) = resident.drafter.as_mut() {
+                    context.resume(at);
+                }
+                (resident.state, resident.checkpoints, resident.drafter)
             }
             None => {
-                // A new sequence's caches take the place of the oldest kept.
+                // A new sequence's caches, its drafter's among them, take
+                // the place of the oldest kept.
                 self.residents.make_room(self.sequences.len());
                 // A kept sequence is made for a slot's whole share, so that
                 // a later, longer request can take it over.
                 let max_seq = self.residents.capacity(full);
                 // The one device allocation a request can cause, here at
-                // admission: its caches, and split workspace for a sequence
-                // deeper than any before it.
+                // admission: its caches, its drafter's, and split workspace
+                // for a sequence deeper than any before it.
                 self.pass.reserve(&self.stream, &self.model, max_seq)?;
                 let state = MuseState::new(&self.stream, &self.model, max_seq)?;
-                (state, self.residents.no_checkpoints())
+                let dflash = match &self.dflash {
+                    Some(dflash) => Some(dflash.new_context(&self.stream)?),
+                    None => None,
+                };
+                (state, self.residents.no_checkpoints(), dflash)
             }
         };
         let prefilled = state.position();
         let prompt_len = prompt.len();
-        let dflash = match &self.dflash {
-            Some(dflash) => Some(dflash.new_context(&self.stream)?),
-            None => None,
-        };
         let mut tokens = prompt;
         tokens.reserve(req.max_output_tokens as usize);
         self.sequences.insert(

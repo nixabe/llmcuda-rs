@@ -182,7 +182,7 @@ impl SequenceSave for Counter {
     }
 }
 
-fn store(width: usize, buffers: usize, in_place: Option<usize>) -> Residents<Counter> {
+fn store<D>(width: usize, buffers: usize, in_place: Option<usize>) -> Residents<Counter, D> {
     Residents::new(
         Retention {
             interval: 10,
@@ -267,6 +267,35 @@ fn taking_a_sequence_over_returns_what_lies_past_the_resume() {
     // Too short for the request: not found at all.
     run(&mut store, 0, 1, 45);
     assert_eq!(index.held(prompt(&tokens), 101), Held::default());
+}
+
+/// A drafter's context is a sequence's share of the card as its caches are:
+/// there are never more of them than the width, and one that gives way is
+/// gone before the sequence it makes room for has its own.
+#[test]
+fn a_drafter_context_is_taken_over_and_dropped_with_its_sequence() {
+    let mut store = store(2, 0, Some(50));
+    let context = Arc::new(());
+    let contexts = || Arc::strong_count(&context) - 1;
+    for token in [1, 2] {
+        let state = Counter {
+            at: 45,
+            broken: false,
+        };
+        let drafter = Some(Arc::clone(&context));
+        store.keep(0, state, vec![token; 45], Vec::new(), Vec::new(), drafter);
+    }
+    assert_eq!(contexts(), 2);
+    let found = store.find(prompt(&[1; 60]), 60).expect("shares 45");
+    let Ok(resident) = store.take(found, ()) else {
+        panic!("went back without an error");
+    };
+    assert!(resident.drafter.is_some(), "resumed without its context");
+    assert_eq!(contexts(), 2);
+    // The one resumed is live. A new sequence beside it takes the other's
+    // place.
+    assert!(store.make_room(1));
+    assert_eq!(contexts(), 1);
 }
 
 #[test]

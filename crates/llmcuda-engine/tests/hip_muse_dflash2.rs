@@ -9,6 +9,9 @@
 //!   trunk — its taps, the block's mask, its rotation, its selector — is
 //!   right enough for its drafts to be accepted.
 //! - **Batched drafting** does the same for three requests at once.
+//! - **A resumed request drafts as a cold one does.** A request that goes on
+//!   from one that ended takes over its drafter context with its caches; the
+//!   same request served with nothing kept is what its drafts are held to.
 //!
 //! Every test loads the model, so they take turns (`DEVICE`). Needs a
 //! device, the model (`LLMCUDA_MUSE_MODEL`) and the drafter
@@ -161,6 +164,131 @@ fn check(plain: &(Vec<Vec<i32>>, usize), drafted: &(Vec<Vec<i32>>, usize)) {
         "the drafter saved fewer than a quarter of the steps ({} against {})",
         drafted.1,
         plain.1
+    );
+}
+
+/// A request served alone.
+struct Turn {
+    tokens: Vec<i32>,
+    /// Steps after the one its first token came from: its verify passes.
+    steps: usize,
+    /// Where it resumed a kept sequence, or 0.
+    resumed: usize,
+}
+
+impl Turn {
+    /// Tokens a verify pass, the plain step's one among them.
+    fn rate(&self) -> f64 {
+        (self.tokens.len() - 1) as f64 / self.steps as f64
+    }
+}
+
+fn turn(engine: &mut Engine, id: u64, prompt: &[i32], output: u32) -> Turn {
+    let placed = engine
+        .place_tokens(
+            NewRequest {
+                id: RequestId(id),
+                prompt_tokens: prompt.len() as u32,
+                max_output_tokens: output,
+            },
+            prompt.to_vec(),
+            Vec::new(),
+            SamplingParams::GREEDY,
+            None,
+        )
+        .unwrap_or_else(|failure| panic!("request {id} was not placed: {failure}"));
+    let mut turn = Turn {
+        tokens: Vec::new(),
+        steps: 0,
+        resumed: placed.reusable_prefix_tokens as usize,
+    };
+    let (mut ran, mut done) = (0, false);
+    while !done {
+        ran += 1;
+        assert!(ran < 1000, "request {id} did not complete");
+        for (_, step) in engine.step_devices().expect("the step runs") {
+            turn.steps += usize::from(!turn.tokens.is_empty());
+            turn.tokens
+                .extend(step.generated.iter().map(|&(_, token)| token));
+            done |= !step.completed.is_empty();
+        }
+    }
+    turn
+}
+
+/// A prompt; then that prompt and its answer, which resumes the first
+/// request one token short of its end, so that all but a row of the
+/// drafter's context is the first one's; then, once a stranger has taken the
+/// one slot, the second request again with nothing to resume.
+///
+/// The plain engine is asked the same in the same order, since a resumed
+/// request's rows were decode steps that a cold prefill runs as one wide
+/// pass, and the two round differently.
+#[test]
+fn a_resumed_request_drafts_from_the_context_kept_for_it() {
+    let _device = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((model_path, model, drafter, prompt)) = served() else {
+        return;
+    };
+    // Without the BOS, it shares not even a first token with the others.
+    let stranger: Vec<i32> = (0..40).map(|i| 1234 + i * 977).collect();
+    let conversation = |drafter: Option<&Path>| {
+        let serving = ServingConfig {
+            // Room for a checkpoint, though these requests are too short to
+            // take one: without any, a sequence's caches are only as long
+            // as its own request needs, and a longer one cannot resume it.
+            snapshot_slots: SnapshotArenaSize::dense(1),
+            ..serving(drafter, false)
+        };
+        let mut engine = engine(&model_path, &model, serving, 1);
+        let first = turn(&mut engine, 1, &prompt, OUTPUT);
+        let mut next = prompt.clone();
+        next.extend(&first.tokens);
+        let resumed = turn(&mut engine, 2, &next, OUTPUT);
+        turn(&mut engine, 3, &stranger, 2);
+        let cold = turn(&mut engine, 4, &next, OUTPUT);
+        [first, resumed, cold]
+    };
+    let plain = conversation(None);
+    let drafted = conversation(Some(&drafter));
+
+    for (name, plain, drafted) in [
+        ("first", &plain[0], &drafted[0]),
+        ("resumed", &plain[1], &drafted[1]),
+        ("cold", &plain[2], &drafted[2]),
+    ] {
+        println!(
+            "{name}: resumed at {}, {} tokens in {} steps, {:.2} a step\nplain   {:?}\ndrafted {:?}",
+            drafted.resumed,
+            drafted.tokens.len(),
+            drafted.steps,
+            drafted.rate(),
+            plain.tokens,
+            drafted.tokens
+        );
+        assert_eq!(
+            drafted.tokens, plain.tokens,
+            "drafting changed the {name} request's tokens"
+        );
+        assert_eq!(drafted.resumed, plain.resumed, "the {name} request");
+    }
+    let [first, resumed, cold] = &drafted;
+    assert_eq!(first.resumed, 0);
+    assert_eq!(
+        resumed.resumed,
+        prompt.len() + first.tokens.len() - 1,
+        "the second request did not go on where the first ended"
+    );
+    assert_eq!(cold.resumed, 0, "the stranger left something to resume");
+    // Its text is not the first one's, so the cold request says how well
+    // that text can be drafted where it is the harder of the two.
+    let like = first.rate().min(cold.rate());
+    assert!(
+        resumed.rate() >= 0.75 * like,
+        "the resumed request kept {:.2} tokens a step, against {:.2} of the first and {:.2} cold",
+        resumed.rate(),
+        first.rate(),
+        cold.rate()
     );
 }
 

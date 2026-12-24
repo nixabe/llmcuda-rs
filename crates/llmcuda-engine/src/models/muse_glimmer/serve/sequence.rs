@@ -41,7 +41,7 @@ impl MuseGlimmerRuntime {
             seq.tokens,
             seq.images,
             seq.checkpoints,
-            None,
+            seq.dflash,
         );
     }
 
@@ -49,7 +49,7 @@ impl MuseGlimmerRuntime {
     pub(super) fn checkpoint(
         stream: &Arc<Stream>,
         model: &MuseModel,
-        residents: &mut Residents<MuseState>,
+        residents: &mut Residents<MuseState, MuseDraftContext>,
         seq: &mut Sequence,
     ) -> Result<(), RuntimeError> {
         residents.checkpoint(&seq.state, (stream, model), &mut seq.checkpoints)?;

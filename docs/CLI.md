@@ -691,14 +691,17 @@ llmcuda -m Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf --spec-type spec-dflash \
   request, and were plain decoding's on every prompt measured, but are
   not guaranteed to be where two tokens nearly tie. Three drafts is its
   setting: four were slower at three sequences.
-- A prefix snapshot does not hold the drafter's context. A request that
-  resumes a kept sequence starts the drafter's context where it resumes,
-  with nothing before it.
+- A request that resumes a kept sequence takes over that sequence's
+  drafter context too, and drafts from the positions before the one it
+  resumes at. A context holds about the last 2,048 positions of its
+  sequence, or more; a request that resumes further back than it holds
+  starts it over there, with nothing before it.
 - It costs 1.55 GiB of weights (the selector's two tables are read from
-  the file's mapping), 121 MiB a sequence, and a pass's tapped rows, 136
-  MiB at 2,048-row prefill pieces; preflight counts all three. Its layers'
-  windows slide over the last 2,048 positions, so the drafter costs the
-  same at any depth and only a prompt's last window is given to it.
+  the file's mapping), 121 MiB a slot, whose sequence is running or kept,
+  and a pass's tapped rows, 136 MiB at 2,048-row prefill pieces; preflight
+  counts all three. Its layers' windows slide over the last 2,048
+  positions, so the drafter costs the same at any depth and only a prompt's
+  last window is given to it.
 
 With it, one sequence decodes 1.29–1.78× as fast on the prompts measured,
 1.46–1.79× at 40,000 positions, and ahead of llama.cpp's DFlash2 at its

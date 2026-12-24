@@ -57,8 +57,10 @@
 //! restore: a checkpoint, or — within the rings' slack past the shared
 //! prefix — the sequence's own rings as they stand, which is a
 //! conversation's next turn when it repeats the last one whole. The linear
-//! caches never leave the device. It is per runtime, so with several
-//! workers a request finds its prefix only on the worker that served it.
+//! caches never leave the device. The sequence's drafter context is kept and
+//! taken over with them, back to the same point if it still reaches behind
+//! it. It is per runtime, so with several workers a request finds its prefix
+//! only on the worker that served it.
 //!
 //! Nothing is allocated per step: one pass's scratch is made at load, and a
 //! sequence's caches at its admission. A prefill piece never crosses a

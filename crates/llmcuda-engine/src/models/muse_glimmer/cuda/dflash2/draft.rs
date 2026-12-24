@@ -77,13 +77,13 @@ impl MuseDflash2 {
             let rows = at.rows;
             block.context.make_room(stream, block.position, rows, kv)?;
             self.host_positions[2 * a] = block.position as i32;
-            self.host_positions[2 * a + 1] = (block.position - block.context.base) as i32;
+            self.host_positions[2 * a + 1] = (block.position - block.context.held.base) as i32;
             for j in 0..rows {
                 let r = at.first + j;
                 starts[r] = block
                     .context
-                    .start
-                    .max(block.context.base)
+                    .held
+                    .first()
                     .max((block.position + j + 1).saturating_sub(window));
                 self.host_positions[2 * live.len() + r] =
                     (block.position + rows - 1 - starts[r]) as i32;

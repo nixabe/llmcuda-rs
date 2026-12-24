@@ -10,6 +10,7 @@ use super::super::{Input, MuseModel, Res, err, product, product_to};
 use super::load::MuseDflash2;
 use crate::device::hip::viewslice::subslice;
 use crate::drafting::Kept;
+use crate::drafting::dflash2::HeldPositions;
 
 /// One sequence's drafter state: every layer's keys and values over one
 /// run of positions.
@@ -20,42 +21,33 @@ pub struct MuseDraftContext {
     pub(super) cap: usize,
     /// Positions kept behind a write when the buffers slide.
     keep: usize,
-    /// The position of row 0.
-    pub(super) base: usize,
-    /// Positions `[start, end)` hold injected context.
-    pub(super) start: usize,
-    end: usize,
+    /// Which ones they are.
+    pub(super) held: HeldPositions,
 }
 
 impl MuseDraftContext {
     /// One past the last injected position.
     pub fn end(&self) -> usize {
-        self.end
+        self.held.end
     }
 
     /// Whether the context reaches `position` with something behind it: a
     /// block can be drafted there.
     pub fn reaches(&self, position: usize) -> bool {
-        self.end == position && self.end > self.start
+        self.held.reaches(position)
     }
 
     /// Forget everything and expect context from `position` on: what a
     /// sequence does whose earlier positions were not tapped.
     pub fn restart(&mut self, position: usize) {
-        self.base = position;
-        self.start = position;
-        self.end = position;
+        self.held.restart(position);
     }
 
-    /// Go back to `position`, keeping the context before it. False, and
-    /// nothing changed, when the context does not hold the positions before
-    /// `position`.
-    pub fn rewind(&mut self, position: usize) -> bool {
-        if position <= self.start.max(self.base) || position > self.end {
-            return false;
-        }
-        self.end = position;
-        true
+    /// Go on at `position` with a sequence that begins as this context's
+    /// did, up to there: with the context before it, or with none where that
+    /// is not held.
+    pub fn resume(&mut self, position: usize) {
+        self.held.resume(position);
     }
 
     /// Device bytes held.
@@ -77,7 +69,7 @@ impl MuseDraftContext {
         kv: usize,
     ) -> Res<()> {
         let rel = pos
-            .checked_sub(self.base)
+            .checked_sub(self.held.base)
             .ok_or_else(|| err("a drafter cache write behind its window"))?;
         if rel + rows <= self.cap {
             return Ok(());
@@ -102,7 +94,7 @@ impl MuseDraftContext {
                 moved += piece;
             }
         }
-        self.base += shift;
+        self.held.base += shift;
         Ok(())
     }
 }
@@ -131,9 +123,7 @@ impl MuseDflash2 {
             layers,
             cap,
             keep: self.config.sliding_window as usize - 1,
-            base: 0,
-            start: 0,
-            end: 0,
+            held: HeldPositions::default(),
         })
     }
 
@@ -202,7 +192,7 @@ impl MuseDflash2 {
         }
         if runs
             .iter()
-            .any(|r| r.rows > 0 && r.position != r.context.end)
+            .any(|r| r.rows > 0 && r.position != r.context.held.end)
         {
             return Err(err("drafter context is injected in order, without gaps"));
         }
@@ -221,7 +211,7 @@ impl MuseDflash2 {
             }
             r.context.make_room(stream, r.position, r.rows, kv)?;
             self.host_positions[2 * i] = r.position as i32;
-            self.host_positions[2 * i + 1] = (r.position - r.context.base) as i32;
+            self.host_positions[2 * i + 1] = (r.position - r.context.held.base) as i32;
         }
         Hip::copy_from_host(
             stream,
@@ -303,7 +293,7 @@ impl MuseDflash2 {
             }
         }
         for r in runs.iter_mut().filter(|r| r.rows > 0) {
-            r.context.end = r.position + r.rows;
+            r.context.held.end = r.position + r.rows;
         }
         Ok(())
     }

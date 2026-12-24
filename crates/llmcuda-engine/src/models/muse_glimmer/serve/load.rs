@@ -11,7 +11,7 @@ use llmcuda_sched::request::RequestId;
 use smallvec::SmallVec;
 
 use super::super::device::{Device, Stream};
-use super::super::dflash2::MuseDflash2;
+use super::super::dflash2::{MuseDflash2, MuseDraftContext};
 use super::super::images::MuseImages;
 use super::super::{
     MAX_BATCHED_DECODES, MAX_VERIFY_ROWS, MuseCheckpoint, MuseModel, MusePass, MuseState,
@@ -36,8 +36,9 @@ pub(crate) struct MuseGlimmerRuntime {
     pub(super) vocab: u32,
     /// Holds nothing: this runtime publishes no snapshots.
     pub(super) arena: SnapshotArena,
-    /// Ended sequences a request may resume, and their checkpoints.
-    pub(super) residents: Residents<MuseState>,
+    /// Ended sequences a request may resume, their checkpoints and, with a
+    /// drafter, its context of each.
+    pub(super) residents: Residents<MuseState, MuseDraftContext>,
     /// A DFlash2 drafter, the most tokens it drafts a step, the fewest
     /// worth a verify pass and the least probability a draft continues at.
     pub(super) dflash: Option<MuseDflash2>,

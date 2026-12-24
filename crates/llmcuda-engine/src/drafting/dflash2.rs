@@ -130,6 +130,51 @@ impl BlockLayout {
     }
 }
 
+/// Which positions a sequence's context caches hold: what a context is
+/// beside its buffers.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct HeldPositions {
+    /// The position of the buffers' first row, which goes up as they slide.
+    pub(crate) base: usize,
+    /// Where the context was started.
+    start: usize,
+    /// One past the last injected position.
+    pub(crate) end: usize,
+}
+
+impl HeldPositions {
+    /// The first position held: a row before it has slid out, or was never
+    /// this sequence's.
+    pub(crate) fn first(&self) -> usize {
+        self.start.max(self.base)
+    }
+
+    /// Whether the context reaches `position` with something behind it.
+    pub(crate) fn reaches(&self, position: usize) -> bool {
+        self.end == position && self.end > self.start
+    }
+
+    /// Hold nothing, and expect context from `position` on.
+    pub(crate) fn restart(&mut self, position: usize) {
+        self.base = position;
+        self.start = position;
+        self.end = position;
+    }
+
+    /// Go back to `position`, for a sequence that begins as the one that was
+    /// held did, up to there. Where nothing before `position` is held any
+    /// more, or it was never reached, the context starts over there: left
+    /// as it was it would still name rows past `position`, which are the
+    /// other sequence's, and a later resume could take them for its own.
+    pub(crate) fn resume(&mut self, position: usize) {
+        if self.first() < position && position <= self.end {
+            self.end = position;
+        } else {
+            self.restart(position);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -192,5 +237,153 @@ mod tests {
         assert!(lay(vec![wanted(1, 4, true), wanted(1, 3, true)]).is_err());
         assert!(lay(vec![wanted(10, 1, true)]).is_err());
         assert!(lay(vec![wanted(-1, 1, true)]).is_err());
+    }
+
+    const WINDOW: usize = 128;
+    const PIECE: usize = 32;
+    /// `Dflash2Config::cache_rows` for that window, pieces and a block of 8.
+    const CAP: usize = WINDOW + 2 * (PIECE + 8);
+
+    /// A context without its buffers: which token each position's row was
+    /// last made from. A sequence is its tokens, and two that share a prefix
+    /// have other tokens after it.
+    #[derive(Clone)]
+    struct Context {
+        held: HeldPositions,
+        rows: Vec<i32>,
+    }
+
+    impl Context {
+        /// A step's or a piece's rows given to it, as the serving runtime
+        /// does (`Drafter::keep`) and the buffers take them (`make_room`).
+        fn keep(&mut self, tokens: &[i32], from: usize, to: usize) {
+            if self.held.end != from {
+                self.held.restart(from);
+            }
+            if to - self.held.base > CAP {
+                self.held.base = from - (WINDOW - 1);
+            }
+            self.rows[from..to].copy_from_slice(&tokens[from..to]);
+            self.held.end = to;
+            self.check(tokens);
+        }
+
+        /// Prefill `tokens[from..to]` of the prompt `tokens`, whose last
+        /// window alone is given to the drafter.
+        fn prefill(&mut self, tokens: &[i32], from: usize, to: usize) {
+            let tapped = tokens.len().saturating_sub(WINDOW);
+            let mut at = from;
+            while at < to {
+                let end = (at + PIECE).min(to);
+                if tapped < end {
+                    self.keep(tokens, at.max(tapped), end);
+                }
+                at = end;
+            }
+        }
+
+        /// Every row that counts as context is `tokens`' own.
+        fn check(&self, tokens: &[i32]) {
+            let held = self.held.first()..self.held.end;
+            assert_eq!(self.rows[held.clone()], tokens[held.clone()], "{held:?}");
+        }
+    }
+
+    /// A sequence of a 600-token prompt and 400 decoded one a step, ended.
+    fn ended() -> Context {
+        let tokens = vec![1; 1000];
+        let mut context = Context {
+            held: HeldPositions::default(),
+            rows: vec![0; 4000],
+        };
+        context.prefill(&tokens[..600], 0, 600);
+        assert_eq!(context.held.first(), 600 - WINDOW);
+        for at in 600..1000 {
+            context.keep(&tokens, at, at + 1);
+        }
+        assert!(context.held.first() + WINDOW - 1 <= 999);
+        context
+    }
+
+    /// A prompt that shares `shared` tokens with the one before it and has
+    /// `new` of its own.
+    fn prompt(before: &[i32], shared: usize, new: usize) -> Vec<i32> {
+        let own = before.last().expect("not empty") + 1;
+        let mut tokens = before[..shared].to_vec();
+        tokens.resize(shared + new, own);
+        tokens
+    }
+
+    #[test]
+    fn a_resumed_sequence_drafts_from_the_context_before_it() {
+        let ended = ended();
+        let first = ended.held.first();
+        let resumed = |at: usize, new: usize| {
+            let tokens = prompt(&[1; 1000], at, new);
+            let mut context = ended.clone();
+            context.held.resume(at);
+            context.check(&tokens);
+            assert_eq!(context.held.reaches(at), at > first);
+            context.prefill(&tokens, at, tokens.len());
+            assert!(context.held.reaches(tokens.len()));
+            context.held.first()
+        };
+        // Where the sequence ended or a little before, and text within a
+        // window: rows from before it stay, and a window of them in all.
+        assert_eq!(resumed(1000, 1), first);
+        for (at, new) in [(1000, 1), (990, 40), (1000, WINDOW)] {
+            assert!(resumed(at, new) < at);
+            assert!(resumed(at, new) + WINDOW - 1 <= at + new);
+        }
+        // More text than a window: the prompt's last window alone, whose
+        // rows do not follow those behind it.
+        assert_eq!(resumed(1000, WINDOW + 1), 1001);
+        assert_eq!(resumed(990, 500), 1490 - WINDOW);
+        // Further back than the context holds: from there on, though the
+        // tapped window begin where the ended sequence's rows stop.
+        assert_eq!(resumed(400, 20), 400);
+        assert_eq!(resumed(first, 20), first);
+        assert_eq!(resumed(400, 600 + WINDOW), 1000);
+    }
+
+    /// A request resumed, cancelled `run` positions into its prefill, and
+    /// resumed itself: whatever the first was given, no row the second
+    /// counts as context is another sequence's.
+    #[test]
+    fn no_row_of_another_sequence_counts_as_context() {
+        let ended = ended();
+        for at in (1..=1000).step_by(37).chain([999, 1000]) {
+            for new in [1, 20, WINDOW, 300, 1000] {
+                let tokens = prompt(&[1; 1000], at, new);
+                for run in [0, 1, new / 2, new] {
+                    let mut cancelled = ended.clone();
+                    cancelled.held.resume(at);
+                    cancelled.prefill(&tokens, at, at + run);
+                    let reached = at + run;
+                    for back in [0, 1, 40, 200] {
+                        let again = reached.saturating_sub(back).max(1);
+                        for more in [1, WINDOW + 50] {
+                            let tokens = prompt(&tokens, again, more);
+                            let mut context = cancelled.clone();
+                            context.held.resume(again);
+                            context.check(&tokens);
+                            context.prefill(&tokens, again, tokens.len());
+                            assert!(context.held.reaches(tokens.len()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_context_never_given_a_row_reaches_nothing() {
+        let mut held = HeldPositions::default();
+        assert!(!held.reaches(0));
+        for at in [0, 700] {
+            held.resume(at);
+            assert!(!held.reaches(at));
+            assert_eq!((held.first(), held.end), (at, at));
+        }
     }
 }

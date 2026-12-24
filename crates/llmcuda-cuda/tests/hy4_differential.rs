@@ -26,11 +26,11 @@ mod rig;
 mod selection;
 
 use llmcuda_cuda::kernels::hy4::{
-    NARROW_ROWS, OPEN_RING, RowFormat, open_ring_reaches, window_ring,
+    NARROW_ROWS, OPEN_RING, RowFormat, open_ring_reaches, pool_key_place, window_ring,
 };
 use llmcuda_kernels::f16::from_f16_bits;
 use llmcuda_kernels::hy4 as reference;
-use llmcuda_kernels::hy4::{KEY, LATENT, SPARSE_BASE, WINDOW_BASE};
+use llmcuda_kernels::hy4::{INDEX_DIM, KEY, LATENT, SPARSE_BASE, WINDOW_BASE};
 use llmcuda_kernels::rng::Xorshift64Star;
 
 use gate::{Bound, HALF_ULP, LAYER, against_reference, errors, gate, stored_rows};
@@ -218,7 +218,9 @@ fn pool_keys_match_at_every_cut_of_the_sequence() {
         rig.down(&layer.pools[0])
     };
     let whole = run(&[n]);
-    let device: Vec<f32> = whole.iter().map(|&h| from_f16_bits(h)).collect();
+    let device: Vec<f32> = (0..host.len())
+        .map(|i| from_f16_bits(whole[pool_key_place(i / INDEX_DIM, i % INDEX_DIM)]))
+        .collect();
     let bound = Bound {
         worst: 6.0,
         typical: 1.0,

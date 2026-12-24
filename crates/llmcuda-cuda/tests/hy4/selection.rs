@@ -2,7 +2,9 @@
 
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
-use llmcuda_cuda::kernels::hy4::{LayerCaches, Pass, RowFormat, Segment};
+use llmcuda_cuda::kernels::hy4::{
+    LayerCaches, Pass, RowFormat, Segment, pool_key_bytes, pool_key_place,
+};
 use llmcuda_kernels::f16::{round_through_f16, to_f16_bits};
 use llmcuda_kernels::hy4 as reference;
 use llmcuda_kernels::hy4::{INDEX_DIM, PICKS, POOL};
@@ -16,7 +18,12 @@ use crate::rig::{DevicePass, Inputs, Rig, rig};
 ///
 /// Returns the picks, `[rows][511]`.
 fn select(rig: &Rig, x: &Inputs, keys: &[f32], start: usize, rows: usize) -> Vec<i32> {
-    let halves: Vec<u16> = keys.iter().map(|&v| to_f16_bits(v)).collect();
+    let mut halves = vec![0xffffu16; pool_key_bytes(keys.len() / INDEX_DIM * POOL) / 2];
+    for (p, key) in keys.as_chunks::<INDEX_DIM>().0.iter().enumerate() {
+        for (i, &v) in key.iter().enumerate() {
+            halves[pool_key_place(p, i)] = to_f16_bits(v);
+        }
+    }
     let pools = rig.up(&halves);
     let slots = rig.up(&[0u64, Cuda::address(&pools, &rig.stream).raw(), 0]);
     // The inputs hold only the rows that ask: they are the pass's rows
@@ -36,6 +43,17 @@ fn select(rig: &Rig, x: &Inputs, keys: &[f32], start: usize, rows: usize) -> Vec
     };
     let stride = pass.pass.pools().next_multiple_of(8);
     let mut scores = rig.up(&vec![f32::NAN; stride * rows.next_multiple_of(8)]);
+    let mut own = rig.up(&vec![f32::NAN; stride * rows]);
+    rig.kernels
+        .score_pools(
+            &rig.stream,
+            &pass.view(),
+            &caches,
+            &pass.indexer(),
+            0..rows,
+            &mut own,
+        )
+        .expect("scores");
     let mut picks = rig.up(&vec![-1i32; rows * PICKS]);
     rig.kernels
         .select(
@@ -47,7 +65,7 @@ fn select(rig: &Rig, x: &Inputs, keys: &[f32], start: usize, rows: usize) -> Vec
             &mut picks,
         )
         .expect("select");
-    let (scores, picks) = (rig.down(&scores), rig.down(&picks));
+    let (scores, picks) = (rig.down(&own), rig.down(&picks));
     for (r, picks) in picks.as_chunks::<PICKS>().0.iter().enumerate() {
         let visible = (start + r) / POOL;
         let own = &scores[r * stride..][..visible];

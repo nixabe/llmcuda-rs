@@ -1,9 +1,10 @@
 //! The indexer: a pass's pool keys, and which pools its rows read.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use cudarc::driver::{CudaSlice, CudaStream};
-use llmcuda_backend::{Backend, KernelLaunch, PushArg};
+use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
 
 use super::cache::OPEN_RING_ROWS;
 use super::kernels::{Hy4Kernels, dims};
@@ -14,16 +15,44 @@ use crate::backend::Cuda;
 /// Threads of a selection block. Mirrors `HY_PICK_THREADS`.
 const PICK_THREADS: u32 = 512;
 
-/// Rows a scoring block takes, a warp each.
-const SCORE_ROWS: usize = 8;
+/// Warps of a scoring block.
+const SCORE_WARPS: usize = 4;
 
-/// Pools a warp of the scoring walks: few enough that a narrow pass fills
-/// the card, enough that a wide one does not turn its queries for nothing.
-fn score_chunk(pools: usize, groups: usize) -> usize {
-    (pools * groups)
-        .div_ceil(288)
-        .next_multiple_of(8)
-        .clamp(64, 1024)
+/// The scoring kernels' grid over `rows` rows and `pools` pools.
+struct Grid {
+    /// Two rows a warp.
+    pairs: bool,
+    warps: usize,
+    groups: usize,
+    /// Pools a warp walks: few enough that a narrow pass fills the card,
+    /// enough that a wide one does not turn its queries for nothing.
+    chunk: usize,
+}
+
+impl Grid {
+    fn new(rows: usize, pools: usize) -> Self {
+        let pairs = rows > 2 * SCORE_WARPS;
+        let warps = SCORE_WARPS.min(rows);
+        let groups = rows.div_ceil(warps << usize::from(pairs));
+        let chunk = (pools * groups)
+            .div_ceil(288)
+            .min(pools.div_ceil(4))
+            .next_multiple_of(16)
+            .clamp(64, 4_096);
+        Self {
+            pairs,
+            warps,
+            groups,
+            chunk,
+        }
+    }
+
+    fn dims(&self, pools: usize) -> LaunchDims {
+        dims(
+            (self.groups, pools.div_ceil(self.chunk), 1),
+            self.warps as u32 * 32,
+        )
+    }
 }
 
 /// Entries a row of the scores takes for `pools` pools.
@@ -74,14 +103,65 @@ impl Hy4Kernels {
         Ok(())
     }
 
+    fn indexed(pass: &PassView, x: &IndexerInputs) -> Result<(), Hy4Error> {
+        need(
+            "indexer queries",
+            x.queries.len(),
+            pass.rows * INDEX_HEADS * INDEX_DIM,
+        )?;
+        need(
+            "indexer head weights",
+            x.weights.len(),
+            pass.rows * INDEX_HEADS,
+        )
+    }
+
+    /// Every score of the pass rows `run`, `[run][stride]`, `stride` being
+    /// [`PassView::pools`] to the next multiple of eight. The scores of a
+    /// row's own pool and later ones are not written, nor any of a row that
+    /// sees no more than 511.
+    pub fn score_pools(
+        &self,
+        stream: &Arc<CudaStream>,
+        pass: &PassView,
+        caches: &LayerCaches,
+        x: &IndexerInputs,
+        run: Range<usize>,
+        scores: &mut CudaSlice<f32>,
+    ) -> Result<(), Hy4Error> {
+        Self::indexed(pass, x)?;
+        need("pass rows", pass.rows, run.end)?;
+        let stride = score_stride(pass.pools);
+        need("indexer scores", scores.len(), run.len() * stride)?;
+        if run.is_empty() || pass.pools == 0 {
+            return Ok(());
+        }
+        let grid = Grid::new(run.len(), pass.pools);
+        let (row0, end) = (run.start as i32, run.end as i32);
+        let (chunk, stride) = (grid.chunk as i32, stride as i64);
+        let mut b = Cuda::launch(stream, &self.score[usize::from(grid.pairs)]);
+        b.arg(x.queries)
+            .arg(x.weights)
+            .arg(pass.sparse_turns)
+            .arg(pass.table)
+            .arg(&caches.slots)
+            .arg(scores)
+            .arg(&row0)
+            .arg(&end)
+            .arg(&chunk)
+            .arg(&stride);
+        // SAFETY: lengths checked; a warp writes its own rows' chunk.
+        unsafe { b.launch(grid.dims(pass.pools)) }?;
+        Ok(())
+    }
+
     /// The pools every row reads besides its own, `[rows][511]` ascending,
     /// exactly the best of the scores, ties to the earlier. A row that sees
     /// no more than 511 has nothing written, and nothing runs when none sees
     /// more.
     ///
-    /// `scores` is scratch: as many rows as it holds
-    /// [`PassView::pools`] scores for are done at a time, a multiple of
-    /// eight where it can be.
+    /// `scores` is scratch, for the scores of at least one row at
+    /// [`PassView::pools`]; as many rows as fit are done at a time.
     pub fn select(
         &self,
         stream: &Arc<CudaStream>,
@@ -94,59 +174,26 @@ impl Hy4Kernels {
         if pass.pools <= PICKS || pass.rows == 0 {
             return Ok(());
         }
-        need(
-            "indexer queries",
-            x.queries.len(),
-            pass.rows * INDEX_HEADS * INDEX_DIM,
-        )?;
-        need(
-            "indexer head weights",
-            x.weights.len(),
-            pass.rows * INDEX_HEADS,
-        )?;
+        Self::indexed(pass, x)?;
         need("indexer picks", picks.len(), pass.rows * PICKS)?;
         let stride = score_stride(pass.pools);
         need("indexer scores", scores.len(), stride)?;
+        // Whole blocks of pairs, where they fit.
         let fits = scores.len() / stride;
-        let slice = if fits >= SCORE_ROWS {
-            fits / SCORE_ROWS * SCORE_ROWS
-        } else {
-            fits
-        };
+        let whole = fits / (2 * SCORE_WARPS) * (2 * SCORE_WARPS);
+        let slice = if whole > 0 { whole } else { fits };
         for from in (0..pass.rows).step_by(slice) {
-            let rows = slice.min(pass.rows - from);
-            let warps = rows.min(SCORE_ROWS);
-            let groups = rows.div_ceil(warps);
-            let chunk = score_chunk(pass.pools, groups);
-            let (row0, end, chunk_i, stride_i) = (
-                from as i32,
-                (from + rows) as i32,
-                chunk as i32,
-                stride as i64,
-            );
-            let mut b = Cuda::launch(stream, &self.score);
-            b.arg(x.queries)
-                .arg(x.weights)
-                .arg(pass.sparse_turns)
-                .arg(pass.table)
-                .arg(&caches.slots)
-                .arg(&mut *scores)
-                .arg(&row0)
-                .arg(&end)
-                .arg(&chunk_i)
-                .arg(&stride_i);
-            let grid = (groups, pass.pools.div_ceil(chunk), 1);
-            // SAFETY: lengths checked; `rows` rows of `stride` fit the
-            // scores, and a warp writes its own row's chunk.
-            unsafe { b.launch(dims(grid, warps as u32 * 32)) }?;
+            let run = from..pass.rows.min(from + slice);
+            self.score_pools(stream, pass, caches, x, run.clone(), scores)?;
+            let (row0, stride) = (from as i32, stride as i64);
             let mut b = Cuda::launch(stream, &self.pick);
             b.arg(&*scores)
                 .arg(pass.table)
                 .arg(&mut *picks)
                 .arg(&row0)
-                .arg(&stride_i);
+                .arg(&stride);
             // SAFETY: a block a row, writing that row's picks.
-            unsafe { b.launch(dims((rows, 1, 1), PICK_THREADS)) }?;
+            unsafe { b.launch(dims((run.len(), 1, 1), PICK_THREADS)) }?;
         }
         Ok(())
     }

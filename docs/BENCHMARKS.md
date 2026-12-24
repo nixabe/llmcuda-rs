@@ -2721,6 +2721,30 @@ and a top-k of one block a row (0.9). A block is a row's
 sequence; a request that resumes a kept sequence starts it where it
 resumes, since a prefix snapshot does not hold it.
 
+## `hy_v4_flash`: choosing what a long context reads
+
+A sparse layer scores every complete pool of a sequence under 16 indexer
+heads for every row and reads the best 511. All numbers here are device time
+of one layer by the bench's timing events, `bench_hy4_attn` on one RTX 8000
+over synthetic keys and queries, not a model's.
+
+**Scoring waited for itself.** 2,048 rows over 8,192 pools ran at 10 T
+products/s. Every key in L1 changed nothing, nor did leaving the scores
+unwritten; the products alone, operands in registers, ran at 38 T. What lay
+between, in the order it was found (nsys, one kernel, 3.38 ms at first):
+
+- one chain of sixteen dependent `mma`s and one load in flight. Two rows a
+  warp over two octets of pools are four chains, and the next keys are asked
+  for before the current are scored: 2.08 ms;
+- a warp turns its queries at the start of each chunk, and a row that might
+  not be there made each of those loads a branch, thirty-two waits end to
+  end. Loading some row always, and weighting an absent one by zero, sends
+  them together: 1.40 ms;
+- a load took half of each of sixteen cache lines. Pool keys now lie eight
+  pools together, so a warp's load is 512 bytes in a row (`hy_pool_at`):
+  1.13 ms, and 1.01 with registers held to three warps a scheduler and
+  chunks of 2,048 pools.
+
 # WHY NOT
 
 Everything below was built or derived far enough to measure, and rejected. It is recorded so it is not re-attempted; several have been proposed twice.

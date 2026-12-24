@@ -48,7 +48,7 @@ mod tests;
 
 pub use cache::{
     HeadStack, OPEN_RING, OPEN_RING_BYTES, RowFormat, Slot, open_ring_reaches, pool_key_bytes,
-    slot_table, window_ring,
+    pool_key_place, slot_table, window_ring,
 };
 pub use kernels::{Hy4Kernels, NARROW_ROWS};
 pub use layer::{

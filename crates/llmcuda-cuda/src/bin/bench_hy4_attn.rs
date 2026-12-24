@@ -140,7 +140,15 @@ fn measure(stream: &Arc<CudaStream>, k: &Hy4Kernels, c: &Case) -> Result<[f64; 6
             block
         }
     };
-    let pool_block = halves(&rng.vec(65_536 / 2 * INDEX_DIM, 1.5));
+    // Pool keys do not repeat: a selection costs what its ties do.
+    let pool_block = halves(&rng.vec(
+        if c.sparse {
+            pool_key_bytes(positions) / 2
+        } else {
+            1
+        },
+        1.5,
+    ));
     let (mut latent, mut pools, mut open) = (Vec::new(), Vec::new(), Vec::new());
     for _ in 0..sequences {
         latent.push(tiled(stream, &latent_block, c.format.bytes(positions))?);

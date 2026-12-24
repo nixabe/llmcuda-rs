@@ -32,10 +32,25 @@ impl RowFormat {
     }
 }
 
+/// Pools whose keys lie together, in an order of the kernels' own
+/// (`hy_pool_at`).
+const KEY_POOLS: usize = 8;
+
 /// Bytes of the pool keys of a sequence of up to `positions`: 128 binary16
-/// a complete pool.
+/// a complete pool, whole eights of pools.
 pub const fn pool_key_bytes(positions: usize) -> usize {
-    positions / POOL * INDEX_DIM * 2
+    (positions / POOL).next_multiple_of(KEY_POOLS) * INDEX_DIM * 2
+}
+
+/// Where element `element` of pool `pool`'s key is among a sequence's pool
+/// keys, in binary16.
+pub const fn pool_key_place(pool: usize, element: usize) -> usize {
+    let (quarter, stretch) = (element / 32, element / 8 % 4);
+    pool / KEY_POOLS * KEY_POOLS * INDEX_DIM
+        + stretch * 256
+        + pool % KEY_POOLS * 32
+        + quarter * 8
+        + element % 8
 }
 
 /// Positions the ring of indexer members holds.

@@ -67,6 +67,14 @@ __device__ __forceinline__ void hy_q8x4(unsigned q, unsigned s2, unsigned& lo, u
     asm("mul.rn.f16x2 %0, %0, %1;" : "+r"(hi) : "r"(s2));
 }
 
+// Where a sequence's pool keys lie: eight pools together, `[4][8][4]` of 16
+// bytes — a stretch of the contraction, the pool, a lane quarter — so that a
+// warp's load is one run of 512 bytes. Pool by pool the same load was half of
+// each of sixteen lines, and the walk 18% slower with every key in L1.
+__device__ __forceinline__ long long hy_pool_at(int pool, int stretch, int quarter) {
+    return ((long long)(pool >> 3) << 11) + (stretch << 9) + ((pool & 7) << 6) + (quarter << 4);
+}
+
 // Two neighbours turned by one (cos, sin).
 __device__ __forceinline__ float2 hy_turn(float a, float b, float2 cs) {
     return make_float2(a * cs.x - b * cs.y, a * cs.y + b * cs.x);

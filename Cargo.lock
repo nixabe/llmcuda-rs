@@ -3618,6 +3618,7 @@ dependencies = [
  "llmcuda-model",
  "llmcuda-sched",
  "llmcuda-trt",
+ "memmap2",
  "parking_lot",
  "rustc-hash 2.1.3",
  "serde_json",

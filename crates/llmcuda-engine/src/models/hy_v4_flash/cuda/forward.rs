@@ -1,0 +1,250 @@
+//! One card's part of a pass.
+//!
+//! Every card of a model runs this same code. Under a layer split it runs
+//! the layers a card has, between taking the streams from the card before
+//! and giving them to the one after. Under a tensor split it runs every
+//! layer on a part of its heads and channels, and the cards sum their parts
+//! of a block's output, which is all they exchange: the sum has the same
+//! bits on each, so the streams, and with them the cache rows, the routing
+//! and the indexer's picks, are the same on each.
+
+use std::sync::Arc;
+
+use cudarc::driver::{CudaSlice, CudaStream};
+use llmcuda_backend::{Backend, Collective};
+use llmcuda_cuda::Cuda;
+use llmcuda_cuda::comm::Rank;
+use llmcuda_cuda::kernels::hy4::{LayerCaches, RowFormat};
+use llmcuda_cuda::kernels::hy4_trunk::Best;
+use llmcuda_gguf::GgufFile;
+use llmcuda_model::{Hy4Config, ModelConfig};
+
+use super::host::Input;
+use super::kernels::Kernels;
+use super::loader::Loader;
+use super::scratch::{MAX_OUTPUTS, Scratch};
+use super::share::Share;
+use super::state::{HyState, ring, row_format};
+use super::steps::{Card, Owed};
+use super::weights::{HeadWeights, LayerWeights};
+use super::{Limits, Res, err};
+
+/// An intermediate value of a pass, on one card.
+pub struct Seen<'a> {
+    pub rank: usize,
+    pub stream: &'a Arc<CudaStream>,
+    /// llama.cpp's name for it, where it has one.
+    pub name: &'a str,
+    pub layer: usize,
+    /// The value is its first `elements`.
+    pub buffer: &'a CudaSlice<f32>,
+    pub elements: usize,
+}
+
+/// Is shown a pass's intermediate values, from every card's thread. For the
+/// tests; a served pass has none.
+pub type Tap<'a> = dyn Fn(Seen<'_>) + Sync + 'a;
+
+/// One card's weights, kernels and buffers. Lives on its card's thread.
+pub(super) struct Part {
+    config: Arc<ModelConfig>,
+    hy: Arc<Hy4Config>,
+    share: Share,
+    kernels: Kernels,
+    layers: Vec<LayerWeights>,
+    head: Option<HeadWeights>,
+    scratch: Scratch,
+    /// Positions of a sliding layer's ring.
+    ring: usize,
+    format: RowFormat,
+}
+
+impl Part {
+    pub fn load(
+        rank: &Rank,
+        file: &GgufFile,
+        config: &Arc<ModelConfig>,
+        hy: &Arc<Hy4Config>,
+        share: Share,
+        limits: Limits,
+    ) -> Res<Self> {
+        let stream = &rank.stream;
+        let loader = Loader {
+            stream,
+            file,
+            config,
+            hy,
+            share: &share,
+        };
+        let routed = share
+            .layers
+            .clone()
+            .filter(|&l| l >= hy.leading_dense as usize);
+        let formats: Vec<_> = routed.map(|l| loader.formats(l)).collect::<Res<_>>()?;
+        let kernels = Kernels::new(&rank.device, stream, config, hy, &share, &formats)?;
+        let layers = loader.layers()?;
+        let head = match share.layers.end == config.num_layers as usize {
+            true => Some(loader.head()?),
+            false => None,
+        };
+        let (rows, positions) = (limits.pass_rows, limits.positions);
+        let scratch = Scratch::new(stream, &kernels, config, hy, &share, rows, positions)?;
+        Cuda::synchronize(stream).map_err(err)?;
+        Ok(Self {
+            config: Arc::clone(config),
+            hy: Arc::clone(hy),
+            kernels,
+            layers,
+            head,
+            scratch,
+            ring: ring(rows),
+            format: row_format(config.kv_cache.k)?,
+            share,
+        })
+    }
+
+    /// Device bytes of the weights.
+    pub fn weight_bytes(&self) -> usize {
+        let layers = self.layers.iter().map(LayerWeights::bytes);
+        layers.sum::<usize>() + self.head.as_ref().map_or(0, HeadWeights::bytes)
+    }
+
+    /// Submit the pass `input` over the caches of `states`, and the logits
+    /// of its last `outputs` rows.
+    pub fn run(
+        &mut self,
+        rank: &Rank,
+        input: &Input,
+        states: &[&HyState],
+        outputs: usize,
+        tap: Option<&Tap<'_>>,
+    ) -> Res<()> {
+        let stream = &rank.stream;
+        let rows = input.rows;
+        let pass = input.pass.as_ref().ok_or_else(|| err("an empty pass"))?;
+        if rows == 0 || rows > self.scratch.rows || outputs > MAX_OUTPUTS.min(rows) {
+            return Err(err(format!(
+                "a pass of {rows} rows, {outputs} of them output"
+            )));
+        }
+        let hidden = self.config.hidden_size as usize;
+        let streams = self.hy.streams as usize;
+        let state_len = rows * streams * hidden;
+        let up = &mut self.scratch;
+        Cuda::copy_from_host(stream, pass.table(), &mut up.table, 0).map_err(err)?;
+        Cuda::copy_from_host(stream, &input.positions, &mut up.positions, 0).map_err(err)?;
+        self.kernels
+            .attention
+            .turns(
+                stream,
+                &up.positions,
+                &mut up.sparse_turns,
+                &mut up.window_turns,
+                rows,
+            )
+            .map_err(err)?;
+        if self.share.layers.start == 0 {
+            Cuda::copy_from_host(stream, &input.tokens, &mut up.tokens, 0).map_err(err)?;
+            self.kernels
+                .trunk
+                .embed(stream, &up.tokens, &mut up.streams, hidden, streams, rows)
+                .map_err(err)?;
+        } else {
+            rank.comm.recv_prev(&mut up.streams, 0, state_len)?;
+        }
+        if self.layers.iter().any(|l| l.engram.is_some()) {
+            Cuda::copy_from_host(stream, &input.live, &mut up.live, 0).map_err(err)?;
+            for (to, from) in up.engram.iter_mut().zip(&input.engram) {
+                if to.len() >= from.len() {
+                    Cuda::copy_from_host(stream, from, to, 0).map_err(err)?;
+                }
+            }
+        }
+
+        let (slots, slots_each) = up.slots(stream, rank.comm.rank(), states)?;
+        let mut card = Card {
+            rank,
+            hy: &self.hy,
+            kernels: &self.kernels,
+            s: &mut self.scratch,
+            hidden,
+            rows,
+            eps: self.hy.rms_eps(),
+            partial: self.share.is_partial(),
+            tap,
+        };
+        if self.share.layers.start == 0 {
+            card.seen("hc_init", 0, |s| &s.streams, streams * hidden);
+        }
+        let mut owed: Owed<'_> = None;
+        for (i, w) in self.layers.iter().enumerate() {
+            let layer = self.share.layers.start + i;
+            if let Some(engram) = &w.engram {
+                card.end(owed.take(), layer)?;
+                card.engram(engram, layer)?;
+            }
+            let written = owed.is_some();
+            card.turn(owed.take(), Some((&w.attn_gate, &w.attn_norm)))?;
+            if written {
+                card.seen("l_out", layer - 1, |s| &s.streams, streams * hidden);
+            }
+            card.seen("attn_norm", layer, |s| &s.x.full, hidden);
+            let caches = LayerCaches {
+                slots: slots.byte_add(i * slots_each),
+                format: match w.attn.sliding {
+                    true => RowFormat::Half,
+                    false => self.format,
+                },
+                ring: if w.attn.sliding { self.ring } else { 0 },
+            };
+            card.attention(&w.attn, pass, &caches, layer)?;
+            card.turn(Some(&w.attn_post_norm), Some((&w.ffn_gate, &w.ffn_norm)))?;
+            card.seen("hc_attn_out", layer, |s| &s.streams, streams * hidden);
+            card.seen("ffn_norm", layer, |s| &s.x.full, hidden);
+            card.feed_forward(&w.ffn, layer)?;
+            owed = Some(&w.ffn_post_norm);
+        }
+        match &self.head {
+            None => {
+                card.end(owed, self.share.layers.end)?;
+                rank.comm.send_next(&self.scratch.streams, 0, state_len)?;
+            }
+            Some(head) => {
+                card.head_turn(owed, head)?;
+                let last = self.share.layers.end - 1;
+                card.seen("l_out", last, |s| &s.streams, streams * hidden);
+                card.seen("result_norm", 0, |s| &s.x.full, hidden);
+                if outputs > 0 {
+                    card.logits(head, outputs)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The largest logit of each of the last pass's `out.len()` output rows
+    /// among this card's tokens. Waits for the pass.
+    pub fn best(&mut self, rank: &Rank, out: &mut [Best]) -> Res<()> {
+        let Some(head) = &self.head else {
+            return Ok(());
+        };
+        let s = &mut self.scratch;
+        let (n, rows) = (head.vocab.len(), out.len());
+        let trunk = &self.kernels.trunk;
+        trunk
+            .best(&rank.stream, &s.vocabulary, &mut s.best, n, rows)
+            .map_err(err)?;
+        s.best.read(&rank.stream, out).map_err(err)?;
+        for best in out {
+            best.index += head.vocab.start as u32;
+        }
+        Ok(())
+    }
+
+    /// This card's logits of output row `row`, `into` being as many. Waits
+    /// for the pass.
+    pub fn logits(&self, rank: &Rank, row: usize, into: &mut [f32]) -> Res<()> {
+        let from = row * into.len();
+        Cuda::copy_to_host(&rank.stream, &self.scratch.vocabulary, from, into).map_err(err)
+    }
+}

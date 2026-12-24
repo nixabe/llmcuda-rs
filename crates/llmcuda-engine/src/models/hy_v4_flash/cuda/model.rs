@@ -1,0 +1,279 @@
+//! The model over its cards.
+
+use std::ops::Range;
+use std::sync::Arc;
+
+use cudarc::driver::CudaStream;
+use llmcuda_backend::{Backend, Collective};
+use llmcuda_cuda::Cuda;
+use llmcuda_cuda::comm::{CommConfig, Team};
+use llmcuda_cuda::kernels::hy4_trunk::Best;
+use llmcuda_gguf::GgufFile;
+use llmcuda_model::{Hy4Config, ModelConfig, SplitMode};
+use parking_lot::Mutex;
+
+use super::forward::{Part, Tap};
+use super::host::{HostRows, Input, Piece};
+use super::scratch::MAX_OUTPUTS;
+use super::share::Share;
+use super::state::{HyCheckpoint, HyState};
+use super::{Limits, MAX_SEQUENCES, Res, err};
+use crate::cache::buffer::Home;
+
+/// Passes a card of a layer split may be ahead of the next one by, each
+/// holding its streams in the next one's memory.
+const PASSES_AHEAD: usize = 2;
+
+/// A loaded model, on one card or split over several.
+pub struct HyModel {
+    /// A thread a card, each with its part.
+    team: Team<Part>,
+    /// Each card's stream and what it holds.
+    cards: Vec<(Arc<CudaStream>, Share)>,
+    host: HostRows,
+    input: Input,
+    config: Arc<ModelConfig>,
+    hy: Arc<Hy4Config>,
+    limits: Limits,
+    /// Rows the last pass has logits of.
+    outputs: usize,
+}
+
+/// Which layers each card has.
+type Ranges = Vec<Range<usize>>;
+
+/// How the cards of a split by `mode` are joined.
+pub(crate) fn joined_by(
+    config: &ModelConfig,
+    hy: &Hy4Config,
+    mode: SplitMode,
+    limits: Limits,
+) -> CommConfig {
+    let words = limits.pass_rows * (hy.streams * config.hidden_size) as usize;
+    match mode {
+        SplitMode::Layer => CommConfig::layer(words, PASSES_AHEAD),
+        SplitMode::None | SplitMode::Tensor => CommConfig::tensor(),
+    }
+}
+
+impl HyModel {
+    /// Load `file` onto the cards `ordinals`, split by `mode`; a layer split
+    /// gives each the layers `ranges` says.
+    pub fn load(
+        ordinals: &[usize],
+        mode: SplitMode,
+        ranges: &[Range<usize>],
+        file: &Arc<GgufFile>,
+        config: ModelConfig,
+        limits: Limits,
+    ) -> Res<Self> {
+        let hy = config
+            .get::<Hy4Config>()
+            .cloned()
+            .ok_or_else(|| err(format!("`{}` is not hy_v4_flash", config.architecture)))?;
+        super::check(&config, &hy)?;
+        let layers = config.num_layers as usize;
+        let ranges: Ranges = match mode {
+            SplitMode::Layer => ranges.to_vec(),
+            SplitMode::None | SplitMode::Tensor => vec![0..layers; ordinals.len()],
+        };
+        let whole = mode != SplitMode::Layer
+            || (ranges.first().is_some_and(|r| r.start == 0)
+                && ranges.last().is_some_and(|r| r.end == layers)
+                && ranges.windows(2).all(|w| w[0].end == w[1].start));
+        if ranges.len() != ordinals.len() || !whole || ranges.iter().any(Range::is_empty) {
+            return Err(err(format!(
+                "layers {ranges:?} over {} cards",
+                ordinals.len()
+            )));
+        }
+        if limits.pass_rows == 0 || limits.pass_rows > hy.serving_pass_rows as usize {
+            return Err(err(format!("a pass of {} rows", limits.pass_rows)));
+        }
+        let (config, hy) = (Arc::new(config), Arc::new(hy));
+        let host = HostRows::new(file, &config, &hy)?;
+        let comm = joined_by(&config, &hy, mode, limits);
+        let mut team = Team::new(ordinals, &comm, |rank| {
+            let share = Share::new(mode, rank.comm.rank(), &ranges);
+            Part::load(rank, file, &config, &hy, share, limits)
+        })?;
+        let streams = team.run(|rank, _| Res::Ok(Arc::clone(&rank.stream)))?;
+        let cards = streams.into_iter().enumerate();
+        let cards = cards.map(|(i, stream)| (stream, Share::new(mode, i, &ranges)));
+        Ok(Self {
+            team,
+            cards: cards.collect(),
+            host,
+            input: Input::default(),
+            config,
+            hy,
+            limits,
+            outputs: 0,
+        })
+    }
+
+    /// The model's configuration, its serving choices included.
+    pub fn config(&self) -> &ModelConfig {
+        &self.config
+    }
+
+    /// Rows of the widest pass.
+    pub fn pass_rows(&self) -> usize {
+        self.limits.pass_rows
+    }
+
+    /// Positions a sequence can go back in place, whatever it has written.
+    pub fn rows_back(&self) -> usize {
+        super::state::rows_back(self.limits.pass_rows)
+    }
+
+    /// Device bytes of the weights, a card each.
+    pub fn weight_bytes(&mut self) -> Res<Vec<usize>> {
+        Ok(self.team.run(|_, part| Res::Ok(part.weight_bytes()))?)
+    }
+
+    /// Caches for a sequence of up to `max_seq` positions.
+    pub fn new_state(&self, max_seq: usize) -> Res<HyState> {
+        if max_seq > self.limits.positions {
+            return Err(err(format!(
+                "a sequence of {max_seq} positions, where passes are made for {}",
+                self.limits.positions
+            )));
+        }
+        HyState::new(
+            &self.cards,
+            &self.config,
+            &self.hy,
+            max_seq,
+            self.limits.pass_rows,
+        )
+    }
+
+    /// Room for a checkpoint of one of this model's sequences.
+    pub fn new_checkpoint(&self, home: Home) -> Res<HyCheckpoint> {
+        HyCheckpoint::new(&self.cards, &self.hy, home)
+    }
+
+    /// Save what resuming at `state`'s position needs.
+    pub fn save(&self, state: &HyState, into: &mut HyCheckpoint) -> Res<()> {
+        state.save(&self.cards, into)
+    }
+
+    /// Take `state` back to where `from` was saved.
+    pub fn restore(&self, state: &mut HyState, from: &HyCheckpoint) -> Res<()> {
+        state.restore(&self.cards, from)
+    }
+
+    /// Read the tokens of each sequence that its state has not, in one
+    /// pass, and leave the logits of the pass's last `outputs` rows.
+    ///
+    /// `sequences` has each one's tokens from its first on. The pass is
+    /// submitted and may still be running when this returns.
+    pub fn forward(&mut self, sequences: &mut [(&[i32], &mut HyState)], outputs: usize) -> Res<()> {
+        self.forward_tapped(sequences, outputs, None)
+    }
+
+    /// As [`Self::forward`], with `tap` shown each card's intermediate
+    /// values.
+    pub fn forward_tapped(
+        &mut self,
+        sequences: &mut [(&[i32], &mut HyState)],
+        outputs: usize,
+        tap: Option<&Tap<'_>>,
+    ) -> Res<()> {
+        if sequences.is_empty() || sequences.len() > MAX_SEQUENCES {
+            return Err(err(format!("a pass of {} sequences", sequences.len())));
+        }
+        for (tokens, state) in sequences.iter() {
+            if tokens.len() <= state.position() || tokens.len() > state.max_seq() {
+                return Err(err(format!(
+                    "a pass up to {} of a sequence at {} of {}",
+                    tokens.len(),
+                    state.position(),
+                    state.max_seq()
+                )));
+            }
+        }
+        {
+            let pieces: Vec<Piece<'_>> = sequences
+                .iter()
+                .map(|(tokens, state)| Piece {
+                    tokens,
+                    start: state.position(),
+                })
+                .collect();
+            self.host.gather(&pieces, &mut self.input);
+            let states: Vec<&HyState> = sequences.iter().map(|(_, state)| &**state).collect();
+            let input = &self.input;
+            self.team
+                .run(|rank, part| part.run(rank, input, &states, outputs, tap))?;
+        }
+        for (tokens, state) in sequences.iter_mut() {
+            state.advance(tokens.len() - state.position());
+        }
+        self.outputs = outputs;
+        Ok(())
+    }
+
+    /// The likeliest token of each of the last pass's output rows, the
+    /// lowest of equals.
+    pub fn greedy(&mut self, out: &mut [i32]) -> Res<()> {
+        let rows = out.len();
+        if rows > self.outputs {
+            return Err(err("more rows than the pass has logits of"));
+        }
+        let none = Best {
+            value: f32::NEG_INFINITY,
+            index: u32::MAX,
+        };
+        let found = self.team.run(|rank, part| {
+            let mut best = [none; MAX_OUTPUTS];
+            part.best(rank, &mut best[..rows])?;
+            Res::Ok(best)
+        })?;
+        for (row, out) in out.iter_mut().enumerate() {
+            let better = |a: Best, b: Best| {
+                let other = b.value > a.value || (b.value == a.value && b.index < a.index);
+                if other { b } else { a }
+            };
+            *out = found.iter().map(|card| card[row]).fold(none, better).index as i32;
+        }
+        Ok(())
+    }
+
+    /// The logits of the last pass's output row `row`, a vocabulary long.
+    pub fn logits(&mut self, row: usize, into: &mut [f32]) -> Res<()> {
+        if row >= self.outputs || into.len() != self.config.vocab_size as usize {
+            return Err(err("logits of a row the pass did not output"));
+        }
+        // Each card fills in its own tokens'.
+        let mut rest = into;
+        let mut parts = Vec::with_capacity(self.cards.len());
+        for (_, share) in &self.cards {
+            let last = share.layers.end == self.config.num_layers as usize;
+            let own = match last {
+                true => share.vocab(self.config.vocab_size as usize).len(),
+                false => 0,
+            };
+            let (part, more) = rest.split_at_mut(own);
+            parts.push(Mutex::new(part));
+            rest = more;
+        }
+        self.team.run(|rank, part| {
+            let mut into = parts[rank.comm.rank()].lock();
+            match into.is_empty() {
+                true => Ok(()),
+                false => part.logits(rank, row, &mut into),
+            }
+        })?;
+        Ok(())
+    }
+
+    /// Wait for every card to finish what it was given.
+    pub fn synchronize(&self) -> Res<()> {
+        for (stream, _) in &self.cards {
+            Cuda::synchronize(stream).map_err(err)?;
+        }
+        Ok(())
+    }
+}

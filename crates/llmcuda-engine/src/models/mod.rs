@@ -7,6 +7,8 @@
 
 #[cfg(feature = "cuda")]
 pub mod clef;
+#[cfg(feature = "cuda")]
+pub mod hy_v4_flash;
 pub mod images;
 pub mod inkling2_loop;
 #[cfg(feature = "cuda")]

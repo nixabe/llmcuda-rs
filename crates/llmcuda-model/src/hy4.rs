@@ -29,10 +29,11 @@ use crate::ModelConfig;
 use crate::config::{
     AttentionConfig, DenseFfnConfig, FfnConfig, GdnConfig, KvCacheType, KvCacheTypes, MoeConfig,
 };
-use crate::features::{DeviceBackend, Features};
+use crate::features::{CacheFormats, DeviceBackend, Drafters, Features, PrefixReuse};
 use crate::gguf::{ConfigLoadError, Keys, check, invalid};
 use crate::qwen4::EngramStore;
 use crate::settings::{ModelSettings, Settings};
+use crate::split::SplitModes;
 
 /// The architecture string.
 pub const ARCHITECTURE: &str = "hy_v4_flash";
@@ -327,9 +328,24 @@ impl ModelSettings for Hy4Config {
     }
 }
 
-/// What it can be served with: nothing yet.
-pub(crate) fn features(_backend: DeviceBackend) -> Option<Features> {
-    None
+/// What it can be served with, on CUDA alone. The model is larger than one
+/// card of 48 GiB, so it is served split.
+pub(crate) fn features(backend: DeviceBackend) -> Option<Features> {
+    (backend == DeviceBackend::Cuda).then_some(Features {
+        images: false,
+        cache: CacheFormats::Alike,
+        ngram_table: true,
+        drafters: Drafters {
+            ngram: false,
+            mtp: false,
+            trained: false,
+        },
+        needs_template: true,
+        reuse: PrefixReuse::Checkpoints,
+        vram_checkpoints: true,
+        split: SplitModes::BOTH,
+        ..Features::QWEN35
+    })
 }
 
 pub(crate) fn load(file: &GgufFile) -> Result<ModelConfig, ConfigLoadError> {

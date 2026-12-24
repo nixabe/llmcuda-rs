@@ -6,5 +6,9 @@
 
 pub mod cuda;
 mod plan;
+mod serve;
+mod spec;
 
 pub use plan::layer_ranges;
+pub(super) use serve::HyFlashRuntime;
+pub(super) use spec::HyFlash;

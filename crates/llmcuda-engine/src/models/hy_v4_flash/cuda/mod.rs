@@ -39,8 +39,11 @@ use llmcuda_model::{Hy4Config, ModelConfig};
 
 pub use forward::{Seen, Tap};
 pub use model::HyModel;
+pub(super) use model::joined_by;
+pub(super) use scratch::scratch_bytes;
 pub use share::Share;
 pub use state::{HyCheckpoint, HyState};
+pub(super) use state::{cache_bytes, checkpoint_bytes};
 
 /// Most sequences one pass advances.
 pub const MAX_SEQUENCES: usize = 8;

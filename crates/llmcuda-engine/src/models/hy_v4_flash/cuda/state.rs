@@ -109,6 +109,22 @@ impl RankCaches {
     }
 }
 
+/// Device bytes of one sequence's caches on the card with `share`.
+pub(crate) fn cache_bytes(
+    config: &ModelConfig,
+    hy: &Hy4Config,
+    share: &Share,
+    max_seq: usize,
+    pass_rows: usize,
+) -> Res<usize> {
+    let format = row_format(config.kv_cache.k)?;
+    let of = |layer: usize| match hy.is_sliding(layer as u32) {
+        true => RowFormat::Half.bytes(ring(pass_rows)),
+        false => format.bytes(max_seq) + pool_key_bytes(max_seq).max(16) + OPEN_RING_BYTES,
+    };
+    Ok(share.layers.clone().map(of).sum())
+}
+
 /// One sequence's caches and how far it has read.
 ///
 /// The memory is the cards', each card's reached only by the thread that

@@ -14,7 +14,7 @@ use super::kernels::Kernels;
 use super::loader::COLUMNS;
 use super::share::Share;
 use super::state::HyState;
-use super::{MAX_SEQUENCES, Res, err};
+use super::{Limits, MAX_SEQUENCES, Res, err};
 
 /// Rows of a pass a head can be asked for: one a sequence.
 pub const MAX_OUTPUTS: usize = MAX_SEQUENCES;
@@ -312,4 +312,52 @@ impl Widths {
             (self.hidden, (2 * self.latent).next_multiple_of(COLUMNS)),
         ]
     }
+}
+
+/// What the tensor-core products' partial sums can take: a grid is split
+/// only while its blocks are under a wave and a quarter, in four at most.
+const PARTIAL_BYTES: usize = 32 << 20;
+
+/// Device bytes a card's [`Scratch`] takes: what a server plans for.
+pub(crate) fn scratch_bytes(
+    config: &ModelConfig,
+    hy: &Hy4Config,
+    share: &Share,
+    limits: Limits,
+) -> Res<usize> {
+    let w = Widths::new(config, hy, share);
+    let shape = super::experts_shape(config, hy, share)?;
+    let (rows, streams) = (limits.pass_rows, hy.streams as usize);
+    let indexer = (hy.indexer_heads * (hy.indexer_dim + 1) + hy.indexer_dim) as usize;
+    let table = hy.engram.as_ref();
+    let table = table.map_or(0, |e| e.layers.len() * e.width() * 18 / 32);
+    // fp32 values a row, then the binary16 copies the products read.
+    let full = (streams + 2) * w.hidden
+        + 2 * streams
+        + 2 * hy4::ROPE
+        + hy.q_rank as usize
+        + hy4::ROW
+        + w.wide
+        + 2 * w.heads
+        + indexer
+        + shape.num_experts
+        + 2 * shape.top_k
+        + 2 * w.latent;
+    let half = w.hidden + w.joined + hy.q_rank as usize;
+    let of_rows = rows * (4 * full + 2 * half + 4 * (4 + 3 + 1) + w.hidden / 32 * 34 + table);
+
+    // As `Hy4Scratch`: a slice's queries and outputs in the latent, the
+    // pools' scores and what they pick.
+    let slice = rows.min(Hy4Limits::SLICE);
+    let attention = 2 * 2 * slice * w.heads / hy4::VALUE * hy4::LATENT
+        + Hy4Limits::SCORE_BYTES.max(limits.positions / hy4::POOL * 4)
+        + 4 * rows * hy4::PICKS;
+    let experts = LowBuffers::bytes_for(&shape, rows).map_err(err)?;
+    let last = share.layers.end == config.num_layers as usize;
+    let vocab = match last {
+        true => share.vocab(config.vocab_size as usize).len(),
+        false => 0,
+    };
+    let head = 4 * MAX_OUTPUTS * (w.hidden + vocab);
+    Ok(of_rows + attention + experts + head + PARTIAL_BYTES)
 }

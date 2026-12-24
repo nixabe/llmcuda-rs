@@ -4,7 +4,9 @@
 use std::ops::Range;
 
 use llmcuda_gguf::GgufFile;
-use llmcuda_model::{Hy4Config, LayerCosts, ModelConfig, assign_layers, hy4};
+use llmcuda_model::{Hy4Config, LayerCosts, ModelConfig, SplitMode, assign_layers, hy4};
+
+use super::cuda::Share;
 
 /// Tensors a tensor split divides among its cards; every other is on each.
 const DIVIDED: [&str; 14] = [
@@ -79,4 +81,22 @@ pub fn layer_ranges(
         last: head,
     };
     assign_layers(costs, capacities)
+}
+
+/// What each card has of the model, split over them by `mode`.
+pub(super) fn shares(
+    file: &GgufFile,
+    config: &ModelConfig,
+    mode: SplitMode,
+    positions: u64,
+    capacities: &[u64],
+) -> Vec<Share> {
+    let ranges = match mode {
+        SplitMode::Layer => layer_ranges(file, config, positions, capacities),
+        SplitMode::None | SplitMode::Tensor => {
+            vec![0..config.num_layers as usize; capacities.len()]
+        }
+    };
+    let share = |rank| Share::new(mode, rank, &ranges);
+    (0..capacities.len()).map(share).collect()
 }

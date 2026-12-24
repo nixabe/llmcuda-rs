@@ -105,6 +105,11 @@ static MODELS: &[Model] = &[
         cuda: crate::models::inkling2_loop::cuda::serve::Inkling2LoopRuntime,
         hip: crate::models::inkling2_loop::hip::serve::Inkling2LoopRuntime,
     ),
+    #[cfg(feature = "cuda")]
+    model!(
+        hy_v4_flash::HyFlash,
+        cuda: crate::models::hy_v4_flash::HyFlashRuntime,
+    ),
 ];
 
 /// The model a file calls `architecture`, or why this build serves it on no

@@ -101,6 +101,8 @@ impl Section {
                     "alias",
                     "total_context",
                     "slots_per_worker",
+                    "split_mode",
+                    "split_cards",
                     "cache_type_k",
                     "cache_type_v",
                     "cache_type_swa",
@@ -171,6 +173,8 @@ fn label(id: &str, long: &str) -> String {
         "alias" => "Served model name",
         "total_context" => "Context size",
         "slots_per_worker" => "Slots per worker",
+        "split_mode" => "One model on several cards",
+        "split_cards" => "Cards per copy",
         "cache_type_k" => "K cache type",
         "cache_type_v" => "V cache type",
         "cache_type_swa" => "Sliding-window cache type",
@@ -304,6 +308,7 @@ impl Field {
             "engram_table" => |f| f.ngram_table_file,
             "host_expert_layers" | "host_expert_cache" => |f| f.host_experts,
             "decision_max_tokens" => |f| f.decisions,
+            "split_mode" | "split_cards" => |f| f.split.any(),
             "cache_ram" => |f| f.reuse != PrefixReuse::None,
             "cache_vram" => |f| f.vram_checkpoints,
             "no_jinja" => |f| !f.needs_template,
@@ -343,6 +348,14 @@ impl Field {
             ("spec_type", choice) if choice.contains("ngram") => (
                 |f| f.drafters.ngram,
                 "this model does not draft from its own n-grams",
+            ),
+            ("split_mode", "layer") => (
+                |f| f.split.layer,
+                "this model's layers cannot be on different cards",
+            ),
+            ("split_mode", "tensor") => (
+                |f| f.split.tensor,
+                "this model's layers cannot be spread over cards",
             ),
             ("cache_type_k" | "cache_type_v", "q8_0") => {
                 (|f| f.cache.quantized(), "this model reads its cache as f16")

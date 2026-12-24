@@ -1,0 +1,89 @@
+use super::kernels::SRC;
+use super::*;
+
+/// The value of a `#define` of the kernels' source.
+fn defined(name: &str) -> usize {
+    let line = SRC
+        .lines()
+        .find(|l| l.split_whitespace().nth(1) == Some(name))
+        .unwrap_or_else(|| panic!("the source defines {name}"));
+    let value = line.split_whitespace().nth(2).expect("a value");
+    value.parse().expect("a number")
+}
+
+#[test]
+fn the_sources_constants_are_these() {
+    for (name, value) in [
+        ("HY_NOPE", NOPE),
+        ("HY_ROPE", ROPE),
+        ("HY_QUERY", QUERY),
+        ("HY_LATENT", LATENT),
+        ("HY_KEY", ROW),
+        ("HY_VALUE", VALUE),
+        ("HY_POOL", POOL),
+        ("HY_PICKS", PICKS),
+        ("HY_IX_HEADS", INDEX_HEADS),
+        ("HY_IX_DIM", INDEX_DIM),
+        ("HY_OPEN", OPEN_RING),
+        ("HY_Q8_POOL", RowFormat::Q8_0.bytes(POOL)),
+        ("HY_Q8_SCALES", POOL * ROW),
+        ("HY_HEADS_WARPS", 8),
+        ("HY_ATTN_WARPS", 9),
+        ("HY_PICK_THREADS", 512),
+    ] {
+        assert_eq!(defined(name), value, "{name}");
+    }
+}
+
+#[test]
+fn a_q8_0_row_is_seventeen_thirty_seconds_of_a_binary16_one() {
+    let positions = 1 << 20;
+    let (half, q8) = (
+        RowFormat::Half.bytes(positions),
+        RowFormat::Q8_0.bytes(positions),
+    );
+    assert_eq!(half, 1_152 << 20);
+    assert_eq!(q8 * 32, half * 17);
+    assert_eq!(RowFormat::Q8_0.bytes(5), 2 * 2_448);
+    assert_eq!(RowFormat::Q8_0.bytes(POOL) % 16, 0);
+}
+
+#[test]
+fn a_pass_lists_its_rows_and_where_their_sequences_start_and_end() {
+    let segment = |sequence, start, rows| Segment {
+        sequence,
+        start,
+        rows,
+    };
+    let pass = Pass::new(&[segment(1, 7, 2), segment(0, 2_047, 1), segment(2, 0, 0)]);
+    assert_eq!(pass.table(), [7, 1, 0, 2, 8, 1, 0, 2, 2_047, 0, 2, 3]);
+    assert_eq!((pass.rows(), pass.pools(), pass.longest()), (3, 511, 2));
+    assert!(!pass.selects(), "511 pools are read whole");
+    assert!(Pass::new(&[segment(0, 2_048, 1)]).selects());
+}
+
+#[test]
+fn a_window_is_one_of_rotary_time() {
+    let text: Vec<u32> = (0..600).collect();
+    assert_eq!(window_starts(&text, 0, 2), [0, 0]);
+    assert_eq!(window_starts(&text, 510, 4), [0, 0, 1, 2]);
+    // Ten positions at one time: rows after them reach nine further back.
+    let mut image = vec![5u32; 15];
+    image[..5].copy_from_slice(&[0, 1, 2, 3, 4]);
+    image.extend(6..700);
+    assert_eq!(image[525], 516);
+    assert_eq!(window_starts(&image, 525, 2), [5, 15]);
+}
+
+#[test]
+fn a_ring_outlives_a_pass_and_what_it_undoes() {
+    for (rows, rollback) in [(1, 0), (1, 16), (2_048, 16), (17, 16), (64, 3)] {
+        let ring = window_ring(WINDOW, rows, rollback);
+        assert!(ring.is_multiple_of(POOL));
+        // Written to `length + rollback`, gone back, then `rows` more: the
+        // first of them reads from `length - 511`.
+        let length = 10_000;
+        let written = length + rows.max(rollback);
+        assert!(written - ring <= length - (WINDOW - 1));
+    }
+}

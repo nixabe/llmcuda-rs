@@ -535,6 +535,25 @@ the answer, and a tool call came back as `tool_calls` with its arguments
 typed, then its result fed back was answered from — one weather tool,
 greedy.
 
+## The latent-attention architecture (`hy_v4_flash`)
+
+Hy4.1-flash's attention kernels, ahead of its forward. The references are
+`llmcuda_kernels::hy4`; the differential tests live beside the kernels, in
+`llmcuda-cuda/tests/hy4_differential.rs`.
+
+| Test | What it asserts | Needs |
+| --- | --- | --- |
+| `llmcuda-kernels` `hy4` unit tests | The reference against what defines it: which rotary pair takes which position component; the absorbed query's scores equal to the decompressed keys'; a sink takes weight and gives nothing; a pool of equal gates is its values' mean; ties to the earlier pool; which positions each layer kind reads, by changing one and seeing whether the output moves | nothing |
+| `hy4_differential` (`a_window_layer_*`, `a_sparse_layer_*`) | A whole layer, from its projections' outputs to its output gate's input, at 1 to 512 rows, 16, 32 and 64 heads, lengths either side of 512, 2,048 and 2,052, every start modulo 4, two turns of a ring, and an image in the sequence. Two gates: over the cache rows and queries as the device rounds them, worst 8 and typical 0.6 half ulps of binary16; and against fp32 throughout, 48 and 3. Unwritten cache bytes are NaN | a device |
+| `hy4_differential` (`selection::*`) | The picks are exactly the best 511 of the device's own scores, ascending, ties to the earlier, at 512 to 262,143 pools, whole and in slices; against the reference's scores a pool is exchanged only for one within two half ulps; thousands of equal scores, and three hundred over an ocean of equals | a device |
+| `hy4_differential` (`cache_rows_*`, `pool_keys_*`) | A cache row in either format is the reference's to half a step; a pool's key has the same bits however its members were cut into passes | a device |
+| `hy4_differential` (`a_narrow_row_*`, `a_sequence_that_went_back_*`, `a_run_of_the_heads_*`) | Equality: a row alone and beside other sequences' rows; a sequence that drafted sixteen wrong rows and went back, and one that never did; each card's run of the heads and that run of the whole | a device |
+| `hy4_differential` (`the_gate_catches_*`) | The control: keys one position late, one key of 512 lost, and no sink each fail the looser gate | a device |
+| `hy4_differential` (`real::*`) | Layers 0 and 2 of the real file, over embedding rows through the layer's own norm and projections, in both cache formats | a device and the model; SKIPS without them |
+
+`LLMCUDA_HY4_MODEL` names the file's first shard (default:
+`models/Hy4.1-flash-GGUF/Hy4.1-flash-IQ3_S-00001-of-00002.gguf`).
+
 ## Serving acceptance status
 
 Stated plainly, because a gap you know about is manageable and one you assume

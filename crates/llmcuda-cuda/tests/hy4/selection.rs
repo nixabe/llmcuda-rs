@@ -1,0 +1,178 @@
+//! The indexer's scores and picks, from pool keys given outright.
+
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
+use llmcuda_cuda::kernels::hy4::{LayerCaches, Pass, RowFormat, Segment};
+use llmcuda_kernels::f16::{round_through_f16, to_f16_bits};
+use llmcuda_kernels::hy4 as reference;
+use llmcuda_kernels::hy4::{INDEX_DIM, PICKS, POOL};
+use llmcuda_kernels::rng::Xorshift64Star;
+
+use crate::gate::{HALF_ULP, exchanged, host_scores, rms};
+use crate::rig::{DevicePass, Inputs, Rig, rig};
+
+/// Selects for the last `rows` positions of a sequence whose pool keys are
+/// `keys`, and holds the pick to the device's own scores exactly.
+///
+/// Returns the picks, `[rows][511]`.
+fn select(rig: &Rig, x: &Inputs, keys: &[f32], start: usize, rows: usize) -> Vec<i32> {
+    let halves: Vec<u16> = keys.iter().map(|&v| to_f16_bits(v)).collect();
+    let pools = rig.up(&halves);
+    let slots = rig.up(&[0u64, Cuda::address(&pools, &rig.stream).raw(), 0]);
+    // The inputs hold only the rows that ask: they are the pass's rows
+    // 0.., at positions `start..`.
+    let segment = Segment {
+        sequence: 0,
+        start: start as u32,
+        rows: rows as u32,
+    };
+    let mut pass = DevicePass::new(rig, &[(x, 0, 0, rows)]);
+    pass.pass = Pass::new(&[segment]);
+    pass.table = rig.up(pass.pass.table());
+    let caches = LayerCaches {
+        slots: Cuda::address(&slots, &rig.stream),
+        format: RowFormat::Half,
+        ring: 0,
+    };
+    let stride = pass.pass.pools().next_multiple_of(8);
+    let mut scores = rig.up(&vec![f32::NAN; stride * rows.next_multiple_of(8)]);
+    let mut picks = rig.up(&vec![-1i32; rows * PICKS]);
+    rig.kernels
+        .select(
+            &rig.stream,
+            &pass.view(),
+            &caches,
+            &pass.indexer(),
+            &mut scores,
+            &mut picks,
+        )
+        .expect("select");
+    let (scores, picks) = (rig.down(&scores), rig.down(&picks));
+    for (r, picks) in picks.as_chunks::<PICKS>().0.iter().enumerate() {
+        let visible = (start + r) / POOL;
+        let own = &scores[r * stride..][..visible];
+        if visible <= PICKS {
+            assert!(picks.iter().all(|&p| p == -1));
+            continue;
+        }
+        let best: Vec<i32> = reference::best_pools(own, PICKS)
+            .iter()
+            .map(|&p| p as i32)
+            .collect();
+        assert_eq!(picks[..], best, "row {r} of its own scores");
+    }
+    // In slices of three rows, the same.
+    let mut few = rig.up(&vec![f32::NAN; stride * 3]);
+    let mut again = rig.up(&vec![-1i32; rows * PICKS]);
+    rig.kernels
+        .select(
+            &rig.stream,
+            &pass.view(),
+            &caches,
+            &pass.indexer(),
+            &mut few,
+            &mut again,
+        )
+        .expect("select in slices");
+    assert_eq!(rig.down(&again), picks);
+    picks
+}
+
+#[test]
+fn the_selection_is_the_references_at_every_length() {
+    let Some(rig) = rig() else { return };
+    let mut rng = Xorshift64Star::new(46);
+    // About the budget, each way a thread holds its share of a row, and the
+    // million-position end.
+    for (pools, rows) in [
+        (512, 9),
+        (2_048, 3),
+        (2_050, 16),
+        (8_190, 11),
+        (9_000, 7),
+        (65_540, 5),
+        (262_143, 9),
+    ] {
+        let start = pools * POOL - 2;
+        let x = Inputs::random(&mut rng, 16, rows, 1.0);
+        let keys = rng.vec_f32((pools + 4) * INDEX_DIM, -1.5, 1.5);
+        let picks = select(&rig, &x, &keys, start, rows);
+        let rounded: Vec<f32> = keys.iter().map(|&v| round_through_f16(v)).collect();
+        let mut moved = 0;
+        let mut chosen = 0;
+        std::thread::scope(|scope| {
+            let threads: Vec<_> = picks
+                .as_chunks::<PICKS>()
+                .0
+                .iter()
+                .enumerate()
+                .map(|(r, picks)| {
+                    let (x, rounded) = (&x, &rounded);
+                    scope.spawn(move || {
+                        let visible = (start + r) / POOL;
+                        if visible <= PICKS {
+                            return None;
+                        }
+                        let scores = host_scores(x, rounded, r, visible);
+                        // Two half ulps of a score's own size.
+                        Some(exchanged(picks, &scores, 2.0 * HALF_ULP * rms(&scores)))
+                    })
+                })
+                .collect();
+            for t in threads {
+                if let Some(m) = t.join().expect("the row agrees") {
+                    moved += m;
+                    chosen += PICKS;
+                }
+            }
+        });
+        println!("{pools} pools: {moved} of {chosen} picks exchanged within rounding");
+        assert!(chosen > 0 && moved * 50 <= chosen);
+    }
+}
+
+#[test]
+fn ties_go_to_the_earlier_pool_however_many_there_are() {
+    let Some(rig) = rig() else { return };
+    let mut rng = Xorshift64Star::new(47);
+    for pools in [600, 5_000, 20_000, 70_000] {
+        let mut x = Inputs::random(&mut rng, 16, 2, 1.0);
+        let start = pools * POOL;
+        // Every score zero: the first 511.
+        x.index_w.fill(0.0);
+        let keys = rng.vec_f32((pools + 1) * INDEX_DIM, -1.5, 1.5);
+        let picks = select(&rig, &x, &keys, start, 2);
+        assert!(
+            picks
+                .iter()
+                .zip((0..PICKS as i32).cycle())
+                .all(|(a, b)| *a == b)
+        );
+        // Three hundred pools over an ocean of equals, and some under it.
+        let mut x = Inputs::random(&mut rng, 16, 2, 1.0);
+        x.index_w.fill(1.0);
+        x.index_q.fill(0.0);
+        for q in x.index_q.as_chunks_mut::<INDEX_DIM>().0.iter_mut() {
+            q[0] = 1.0;
+        }
+        let mut keys = vec![0.0f32; (pools + 1) * INDEX_DIM];
+        let mut over = Vec::new();
+        for p in 0..pools {
+            keys[p * INDEX_DIM] = 0.5;
+            if p % 7 == 3 {
+                keys[p * INDEX_DIM] = 0.25;
+            } else if p > pools - 400 && over.len() < 300 {
+                keys[p * INDEX_DIM] = 0.75 + p as f32 / 65_536.0;
+                over.push(p as i32);
+            }
+        }
+        let picks = select(&rig, &x, &keys, start, 2);
+        let mut expected: Vec<i32> = (0..pools as i32)
+            .filter(|p| p % 7 != 3 && !over.contains(p))
+            .take(PICKS - 300)
+            .collect();
+        expected.extend(&over);
+        expected.sort_unstable();
+        assert_eq!(picks[..PICKS], expected, "{pools} pools");
+    }
+}

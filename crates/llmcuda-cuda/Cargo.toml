@@ -16,3 +16,9 @@ tracing.workspace = true
 llmcuda-log.workspace = true
 llmcuda-backend.workspace = true
 cudarc = { version = "0.19.9", features = ["driver", "nvrtc", "cublaslt", "f16", "fallback-dynamic-loading", "cuda-12040"] }
+
+[dev-dependencies]
+# The CPU references and the file reader of the kernel differential tests that
+# live beside the kernels.
+llmcuda-kernels.workspace = true
+llmcuda-gguf.workspace = true

@@ -24,32 +24,10 @@
 
 #define MUSE_IWARPS 4
 
-__device__ __forceinline__ int muse_dp4a_ss(unsigned int a, unsigned int b, int c) {
-    int v;
-    asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(v) : "r"(a), "r"(b), "r"(c));
-    return v;
-}
-__device__ __forceinline__ int muse_dp4a_su(unsigned int a, unsigned int b, int c) {
-    int v;
-    asm("dp4a.s32.u32 %0, %1, %2, %3;" : "=r"(v) : "r"(a), "r"(b), "r"(c));
-    return v;
-}
-
 // A small non-negative integer as a float without a conversion: it is the
 // mantissa of 2^23.
 __device__ __forceinline__ float muse_small(unsigned int v) {
     return __uint_as_float(0x4B000000u | v) - 8388608.0f;
-}
-
-// `x` `[rows][k]` into the planes (`muse_q22_put`), a warp a block of 32.
-// grid: (ceil(k / 256), rows); block: 256. The producers that feed a GEMV
-// write the planes themselves; this is for the rest.
-extern "C" __global__ void muse_quant22(const float* __restrict__ x, MUSE_Q22_PARAMS, int k) {
-    const long long row = blockIdx.y;
-    const int b = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
-    if (b >= (k >> 5)) return;
-    const long long at = row * k + b * 32 + (threadIdx.x & 31);
-    muse_q22_put(q_hi, q_mid, q_lo, q_d, q_sum, at, x[at]);
 }
 
 // y[r][n] = sum_k x[r][k] * w[n][k], `x` in the planes. grid:

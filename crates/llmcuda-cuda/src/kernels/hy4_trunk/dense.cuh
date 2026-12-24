@@ -1,0 +1,209 @@
+// out[t][n] = sum_k w[n][k] * x[t][k] over a split Q8_0 matrix (int8 rows,
+// binary16 scales a block of 32), for the passes a tensor-core GEMM is too
+// wide for: one to eight rows of activations.
+//
+// The body is `gdn_proj_split_rows` (llmcuda-engine's gdn/split.cuh), whose
+// header has why it looks as it does: sixteen quants a lane, `RT` adjacent
+// rows a warp fed from the same activation registers, and the next step's
+// weights prefetched into registers. The chain of additions for one output
+// depends on neither `TT` nor `RT`, so a row is the same bits whatever pass
+// it runs in.
+//
+// What is this model's is that the rows are several matrices', which read
+// the same activations: `H4Stack` has a run of rows for each, with its own
+// weights and its own output. One launch does all of an attention block's
+// inputs, where each alone would be a wave or less.
+
+struct H4Stack {
+    const signed char* wq[4];
+    const unsigned short* ws[4];
+    float* out[4];
+    // First row past run `i`; runs are multiples of eight rows.
+    int end[4];
+    // Elements between two positions' rows in run `i`'s output.
+    int stride[4];
+};
+
+template <int TT, int RT>
+__device__ __forceinline__ void h4_gemv_body(
+    const H4Stack& of, const float* __restrict__ x, int k_dim, int n_rows, int n_tokens) {
+    int n0 = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * RT;
+    int t0 = blockIdx.y * TT;
+    if (n0 >= n_rows || t0 >= n_tokens) return;
+    int lane = threadIdx.x & 31;
+    int run = 0;
+    while (run < 3 && n0 >= of.end[run]) ++run;
+    if (run) n0 -= of.end[run - 1];
+    const signed char* __restrict__ wq = of.wq[run];
+    const unsigned short* __restrict__ ws = of.ws[run];
+    const signed char* row[RT];
+    const unsigned short* sc[RT];
+    #pragma unroll
+    for (int r = 0; r < RT; ++r) {
+        row[r] = wq + (long long)(n0 + r) * k_dim;
+        sc[r] = ws + (long long)(n0 + r) * (k_dim >> 5);
+    }
+    float acc[RT][TT];
+    #pragma unroll
+    for (int r = 0; r < RT; ++r) {
+        #pragma unroll
+        for (int i = 0; i < TT; ++i) acc[r][i] = 0.0f;
+    }
+    int off = 16 * lane;
+    uint4 cur[RT];
+    float dcur[RT];
+    #pragma unroll
+    for (int r = 0; r < RT; ++r) {
+        cur[r] = *(const uint4*)(row[r] + off);
+        dcur[r] = h4_widen(sc[r][off >> 5]);
+    }
+    for (int c = 0; c < k_dim; c += 512) {
+        int cn = c + 512;
+        uint4 nxt[RT];
+        float dnxt[RT];
+        if (cn < k_dim) {
+            #pragma unroll
+            for (int r = 0; r < RT; ++r) {
+                nxt[r] = *(const uint4*)(row[r] + cn + off);
+                dnxt[r] = h4_widen(sc[r][(cn + off) >> 5]);
+            }
+        }
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            int e0 = c + off + 4 * u;
+            float4 xv[TT];
+            #pragma unroll
+            for (int i = 0; i < TT; ++i) {
+                xv[i] = (t0 + i < n_tokens) ? *(const float4*)(x + (long long)(t0 + i) * k_dim + e0)
+                                            : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            }
+            #pragma unroll
+            for (int r = 0; r < RT; ++r) {
+                unsigned int q = ((const unsigned int*)&cur[r])[u];
+                float d = dcur[r];
+                float w0 = (float)(signed char)(unsigned char)(q) * d;
+                float w1 = (float)(signed char)(unsigned char)(q >> 8) * d;
+                float w2 = (float)(signed char)(unsigned char)(q >> 16) * d;
+                float w3 = (float)(signed char)(unsigned char)(q >> 24) * d;
+                #pragma unroll
+                for (int i = 0; i < TT; ++i) {
+                    acc[r][i] += w0 * xv[i].x;
+                    acc[r][i] += w1 * xv[i].y;
+                    acc[r][i] += w2 * xv[i].z;
+                    acc[r][i] += w3 * xv[i].w;
+                }
+            }
+        }
+        if (cn < k_dim) {
+            #pragma unroll
+            for (int r = 0; r < RT; ++r) { cur[r] = nxt[r]; dcur[r] = dnxt[r]; }
+        }
+    }
+    float* __restrict__ out = of.out[run];
+    int stride = of.stride[run];
+    #pragma unroll
+    for (int r = 0; r < RT; ++r) {
+        #pragma unroll
+        for (int i = 0; i < TT; ++i) {
+            float sum = h4_warp_sum(acc[r][i]);
+            if (lane == 0 && t0 + i < n_tokens) {
+                out[(long long)(t0 + i) * stride + n0 + r] = sum;
+            }
+        }
+    }
+}
+
+#define H4_GEMV(NAME, TT, RT)                                                                  \
+extern "C" __global__ void NAME(const float* __restrict__ x,                                   \
+    const signed char* q0, const signed char* q1, const signed char* q2, const signed char* q3, \
+    const unsigned short* d0, const unsigned short* d1, const unsigned short* d2,              \
+    const unsigned short* d3, float* o0, float* o1, float* o2, float* o3,                      \
+    int e0, int e1, int e2, int e3, int s0, int s1, int s2, int s3,                            \
+    int k_dim, int n_rows, int n_tokens) {                                                     \
+    H4Stack of = { { q0, q1, q2, q3 }, { d0, d1, d2, d3 }, { o0, o1, o2, o3 },                 \
+                   { e0, e1, e2, e3 }, { s0, s1, s2, s3 } };                                   \
+    h4_gemv_body<TT, RT>(of, x, k_dim, n_rows, n_tokens);                                      \
+}
+H4_GEMV(h4_gemv_t1, 1, 4)
+H4_GEMV(h4_gemv_t2, 2, 4)
+H4_GEMV(h4_gemv_t4, 4, 4)
+H4_GEMV(h4_gemv_t8, 8, 2)
+
+// The same product over an fp32 matrix: the router's.
+#define H4_GEMV_F32(NAME, TT, RT)                                                              \
+extern "C" __global__ void NAME(const float* __restrict__ w, const float* __restrict__ x,      \
+    float* __restrict__ out, int k_dim, int n_rows, int n_tokens) {                            \
+    int n0 = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * RT;                       \
+    int t0 = blockIdx.y * TT;                                                                  \
+    if (n0 >= n_rows || t0 >= n_tokens) return;                                                \
+    int lane = threadIdx.x & 31;                                                               \
+    float acc[RT][TT];                                                                         \
+    for (int r = 0; r < RT; ++r) for (int i = 0; i < TT; ++i) acc[r][i] = 0.0f;                \
+    for (int c = 4 * lane; c < k_dim; c += 128) {                                              \
+        float4 wv[RT];                                                                         \
+        _Pragma("unroll")                                                                      \
+        for (int r = 0; r < RT; ++r) wv[r] = *(const float4*)(w + (long long)(n0 + r) * k_dim + c); \
+        _Pragma("unroll")                                                                      \
+        for (int i = 0; i < TT; ++i) {                                                         \
+            if (t0 + i >= n_tokens) break;                                                     \
+            float4 xv = *(const float4*)(x + (long long)(t0 + i) * k_dim + c);                 \
+            _Pragma("unroll")                                                                  \
+            for (int r = 0; r < RT; ++r) {                                                     \
+                acc[r][i] += wv[r].x * xv.x;                                                   \
+                acc[r][i] += wv[r].y * xv.y;                                                   \
+                acc[r][i] += wv[r].z * xv.z;                                                   \
+                acc[r][i] += wv[r].w * xv.w;                                                   \
+            }                                                                                  \
+        }                                                                                      \
+    }                                                                                          \
+    _Pragma("unroll")                                                                          \
+    for (int r = 0; r < RT; ++r) {                                                             \
+        _Pragma("unroll")                                                                      \
+        for (int i = 0; i < TT; ++i) {                                                         \
+            float sum = h4_warp_sum(acc[r][i]);                                                \
+            if (lane == 0 && t0 + i < n_tokens) out[(long long)(t0 + i) * n_rows + n0 + r] = sum; \
+        }                                                                                      \
+    }                                                                                          \
+}
+H4_GEMV_F32(h4_gemv_f32_t1, 1, 4)
+H4_GEMV_F32(h4_gemv_f32_t8, 8, 4)
+
+// Rows of raw Q8_0 blocks (34 bytes a 32: a binary16 scale, 32 quants) as
+// fp32, each written to all of `copies` streams: the embedding.
+extern "C" __global__ void h4_embed(const unsigned char* __restrict__ rows, float* __restrict__ out,
+                                    int n, int copies) {
+    int t = blockIdx.x;
+    const unsigned char* row = rows + (long long)t * (n / 32 * 34);
+    for (int j = threadIdx.x; j < n; j += blockDim.x) {
+        const unsigned char* b = row + j / 32 * 34;
+        float d = h4_widen((unsigned short)(b[0] | (b[1] << 8)));
+        float v = (float)(signed char)b[2 + (j & 31)] * d;
+        for (int s = 0; s < copies; ++s) out[((long long)t * copies + s) * n + j] = v;
+    }
+}
+
+// fp32 to binary16.
+extern "C" __global__ void h4_to_half(const float* __restrict__ x, unsigned short* __restrict__ out,
+                                      long long n) {
+    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += (long long)gridDim.x * blockDim.x) {
+        out[i] = h4_narrow(x[i]);
+    }
+}
+
+// y = x / rms(x) * weight, a block a row: the query residual's norm.
+extern "C" __global__ void h4_norm(const float* __restrict__ x, const float* __restrict__ weight,
+                                   float* __restrict__ out32, unsigned short* __restrict__ out16,
+                                   int n, float eps) {
+    __shared__ float sh[8];
+    const long long row = (long long)blockIdx.x * n;
+    float sq[1] = { 0.0f };
+    for (int j = threadIdx.x; j < n; j += blockDim.x) sq[0] += x[row + j] * x[row + j];
+    h4_block_sum<8, 1>(sq, sh);
+    float unit = 1.0f / sqrtf(sq[0] / n + eps);
+    for (int j = threadIdx.x; j < n; j += blockDim.x) {
+        float y = x[row + j] * unit * weight[j];
+        if (out32) out32[row + j] = y;
+        if (out16) out16[row + j] = h4_narrow(y);
+    }
+}

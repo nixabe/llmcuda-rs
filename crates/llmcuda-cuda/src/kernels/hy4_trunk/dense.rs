@@ -1,0 +1,271 @@
+//! Dense Q8_0 products, the router's fp32 one, and the embedding's rows.
+
+use std::sync::Arc;
+
+use llmcuda_backend::{Backend, KernelLaunch, PushArg};
+
+use super::{Activations, Res, TrunkError, TrunkKernels, elementwise, grid, need};
+use crate::backend::Cuda;
+use cudarc::driver::{CudaSlice, CudaStream};
+
+/// Most rows of activations [`TrunkKernels::gemv`] takes.
+pub const GEMV_MAX_ROWS: usize = 8;
+
+/// Most matrices one [`TrunkKernels::gemv`] multiplies by.
+pub const MAX_RUNS: usize = 4;
+
+/// A Q8_0 matrix on the device with its quants and scales apart: `[rows][k]`
+/// int8, `[rows][k / 32]` binary16. The bits are the file's.
+pub struct Dense {
+    pub quants: CudaSlice<i8>,
+    pub scales: CudaSlice<u16>,
+    pub rows: usize,
+    pub k: usize,
+}
+
+impl Dense {
+    /// Upload `rows` rows of `k`.
+    pub fn upload(
+        stream: &Arc<CudaStream>,
+        quants: &[i8],
+        scales: &[u16],
+        rows: usize,
+        k: usize,
+    ) -> Res<Self> {
+        if !k.is_multiple_of(512) || !rows.is_multiple_of(8) {
+            return Err(TrunkError::Shape(
+                "a dense matrix is whole eights of rows, k a multiple of 512",
+            ));
+        }
+        need("dense quants", rows * k, quants.len())?;
+        need("dense scales", rows * k / 32, scales.len())?;
+        Ok(Self {
+            quants: Cuda::upload(stream, &quants[..rows * k])?,
+            scales: Cuda::upload(stream, &scales[..rows * k / 32])?,
+            rows,
+            k,
+        })
+    }
+
+    /// Device bytes held.
+    pub fn bytes(&self) -> usize {
+        self.quants.len() + 2 * self.scales.len()
+    }
+}
+
+/// One matrix of a [`TrunkKernels::gemv`] and where its products go:
+/// `[positions][stride]` fp32, a position's from the start of its row.
+pub struct Run<'a> {
+    pub w: &'a Dense,
+    pub to: &'a mut CudaSlice<f32>,
+    pub stride: usize,
+}
+
+impl<'a> Run<'a> {
+    /// Rows of products without a gap between them.
+    pub fn new(w: &'a Dense, to: &'a mut CudaSlice<f32>) -> Self {
+        let stride = w.rows;
+        Self { w, to, stride }
+    }
+}
+
+impl TrunkKernels {
+    /// `runs[r].to[t][n] = sum_k runs[r].w[n][k] * x[t][k]` for up to
+    /// [`GEMV_MAX_ROWS`] positions: every matrix that reads `x`, in one
+    /// launch. A position's products are the same bits whatever positions
+    /// and matrices are beside it.
+    pub fn gemv(
+        &self,
+        stream: &Arc<CudaStream>,
+        x: &CudaSlice<f32>,
+        runs: &mut [Run<'_>],
+        positions: usize,
+    ) -> Res<()> {
+        if !(1..=MAX_RUNS).contains(&runs.len()) || !(1..=GEMV_MAX_ROWS).contains(&positions) {
+            return Err(TrunkError::Shape(
+                "one to four matrices, and one to eight positions",
+            ));
+        }
+        let k = runs[0].w.k;
+        need("gemv x", positions * k, x.len())?;
+        let (mut ends, mut strides) = ([i32::MAX; MAX_RUNS], [0i32; MAX_RUNS]);
+        let mut rows_all = 0;
+        for (i, r) in runs.iter().enumerate() {
+            if r.w.k != k || r.stride < r.w.rows {
+                return Err(TrunkError::Shape(
+                    "matrices of one k, a row of products no longer than its stride",
+                ));
+            }
+            rows_all += r.w.rows;
+            ends[i] = rows_all as i32;
+            strides[i] = r.stride as i32;
+            need(
+                "gemv out",
+                (positions - 1) * r.stride + r.w.rows,
+                r.to.len(),
+            )?;
+        }
+        // The narrowest kernel that takes them all, and its rows a warp.
+        let (kernel, tile, rows) = match positions {
+            1 => (0, 1, 4),
+            2 => (1, 2, 4),
+            3 | 4 => (2, 4, 4),
+            _ => (3, 8, 2),
+        };
+        let shape = [k as i32, rows_all as i32, positions as i32];
+        let missing = runs.len()..MAX_RUNS;
+        let mut l = Cuda::launch(stream, &self.gemv[kernel]);
+        l.arg(x);
+        for r in runs.iter() {
+            l.arg(&r.w.quants);
+        }
+        for _ in missing.clone() {
+            l.arg(&self.null);
+        }
+        for r in runs.iter() {
+            l.arg(&r.w.scales);
+        }
+        for _ in missing.clone() {
+            l.arg(&self.null);
+        }
+        for r in runs.iter_mut() {
+            l.arg(&mut *r.to);
+        }
+        for _ in missing {
+            l.arg(&self.null);
+        }
+        for v in ends.iter().chain(&strides).chain(&shape) {
+            l.arg(v);
+        }
+        // SAFETY: four warps of `rows` rows a block cover every matrix,
+        // whose length `upload` checked; one is whole eights of rows, so no
+        // warp has rows of two; the input and every output were checked
+        // against the launch above, and a missing matrix starts past the
+        // last row.
+        unsafe {
+            l.launch(grid(
+                rows_all.div_ceil(4 * rows),
+                positions.div_ceil(tile),
+                128,
+            ))
+        }?;
+        Ok(())
+    }
+
+    /// `out[t][n] = sum_k w[n][k] * x[t][k]` over an fp32 matrix of `rows`
+    /// by `k`, for any number of positions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_f32(
+        &self,
+        stream: &Arc<CudaStream>,
+        w: &CudaSlice<f32>,
+        x: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        rows: usize,
+        k: usize,
+        positions: usize,
+    ) -> Res<()> {
+        if !k.is_multiple_of(128) || !rows.is_multiple_of(4) {
+            return Err(TrunkError::Shape(
+                "an fp32 matrix of whole fours of rows, k a multiple of 128",
+            ));
+        }
+        need("gemv_f32 w", rows * k, w.len())?;
+        need("gemv_f32 x", positions * k, x.len())?;
+        need("gemv_f32 out", positions * rows, out.len())?;
+        if positions == 0 {
+            return Ok(());
+        }
+        let (kernel, tile) = if positions == 1 { (0, 1) } else { (1, 8) };
+        let (k_i, n_i, t_i) = (k as i32, rows as i32, positions as i32);
+        let mut l = Cuda::launch(stream, &self.gemv_f32[kernel]);
+        l.arg(w).arg(x).arg(out).arg(&k_i).arg(&n_i).arg(&t_i);
+        // SAFETY: four warps of four rows a block, inside the lengths
+        // checked above; positions past the last are skipped.
+        unsafe { l.launch(grid(rows.div_ceil(16), positions.div_ceil(tile), 128)) }?;
+        Ok(())
+    }
+
+    /// Rows of raw Q8_0 blocks, `n` elements each, as fp32 in `copies`
+    /// streams: `out[t][s] = dequantize(rows[t])`.
+    pub fn embed(
+        &self,
+        stream: &Arc<CudaStream>,
+        rows: &CudaSlice<u8>,
+        out: &mut CudaSlice<f32>,
+        n: usize,
+        copies: usize,
+        positions: usize,
+    ) -> Res<()> {
+        need("embed rows", positions * n / 32 * 34, rows.len())?;
+        need("embed out", positions * copies * n, out.len())?;
+        if positions == 0 {
+            return Ok(());
+        }
+        let (n_i, c_i) = (n as i32, copies as i32);
+        let mut l = Cuda::launch(stream, &self.embed);
+        l.arg(rows).arg(out).arg(&n_i).arg(&c_i);
+        // SAFETY: a block a position below `positions`, inside the lengths
+        // checked above.
+        unsafe { l.launch(grid(positions, 1, 512)) }?;
+        Ok(())
+    }
+
+    /// `out[t] = x[t] / rms(x[t]) * weight` over rows of `n`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn norm(
+        &self,
+        stream: &Arc<CudaStream>,
+        x: &CudaSlice<f32>,
+        weight: &CudaSlice<f32>,
+        out: Activations<'_>,
+        n: usize,
+        positions: usize,
+        eps: f32,
+    ) -> Res<()> {
+        need("norm x", positions * n, x.len())?;
+        need("norm weight", n, weight.len())?;
+        out.need("norm out", positions * n)?;
+        if positions == 0 {
+            return Ok(());
+        }
+        let n_i = n as i32;
+        let null = &self.null;
+        let mut l = Cuda::launch(stream, &self.norm);
+        l.arg(x).arg(weight);
+        match out.full {
+            Some(b) => l.arg(b),
+            None => l.arg(null),
+        };
+        match out.half {
+            Some(b) => l.arg(b),
+            None => l.arg(null),
+        };
+        l.arg(&n_i).arg(&eps);
+        // SAFETY: a block a position below `positions`, inside the lengths
+        // checked above; a missing output is null and not written.
+        unsafe { l.launch(grid(positions, 1, 256)) }?;
+        Ok(())
+    }
+
+    /// Round `n` values to binary16.
+    pub fn to_half(
+        &self,
+        stream: &Arc<CudaStream>,
+        x: &CudaSlice<f32>,
+        out: &mut CudaSlice<u16>,
+        n: usize,
+    ) -> Res<()> {
+        need("to_half x", n, x.len())?;
+        need("to_half out", n, out.len())?;
+        if n == 0 {
+            return Ok(());
+        }
+        let n_i = n as i64;
+        let mut l = Cuda::launch(stream, &self.to_half);
+        l.arg(x).arg(out).arg(&n_i);
+        // SAFETY: the grid-stride loop is bounded by `n`, checked above.
+        unsafe { l.launch(elementwise(n)) }?;
+        Ok(())
+    }
+}

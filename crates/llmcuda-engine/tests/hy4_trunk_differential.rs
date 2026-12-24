@@ -1,0 +1,611 @@
+//! Hy4.1's trunk kernels against their scalar references
+//! (`llmcuda_kernels::hy4`), at the model's own widths.
+//!
+//! With no device the tests SKIP with a printed message; a skipped test is
+//! not a passing one.
+#![cfg(feature = "cuda")]
+
+use std::sync::Arc;
+
+use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
+use llmcuda_cuda::kernels::hy4_trunk::{
+    Activations, Best, BestScratch, Dense, EngramOperands, Gate, Join, Read, Run, TrunkKernels,
+    Write,
+};
+use llmcuda_kernels::compare::{Tolerance, assert_matches, compare};
+use llmcuda_kernels::gemv::gemv;
+use llmcuda_kernels::hy4::{engram, experts, streams};
+use llmcuda_kernels::norm::{rms_norm, sigmoid, silu};
+use llmcuda_kernels::quant::{BlockQ8_0, dequantize_q8_0, dequantize_row_iq4_nl};
+use llmcuda_kernels::rng::Xorshift64Star as Rng;
+
+const N: usize = 3072;
+const S: usize = 4;
+const EPS: f32 = 1e-5;
+const GATE_EPS: f32 = 1e-6;
+
+struct Rig {
+    stream: Arc<CudaStream>,
+    kernels: TrunkKernels,
+}
+
+fn rig() -> Option<Rig> {
+    if !Cuda::available() || Cuda::device_count().unwrap_or(0) == 0 {
+        println!("SKIPPED: no CUDA device");
+        return None;
+    }
+    let ctx: Arc<CudaContext> = Cuda::open(0).expect("device 0 opens");
+    Some(Rig {
+        stream: Cuda::default_stream(&ctx),
+        kernels: TrunkKernels::new(&ctx).unwrap_or_else(|e| panic!("{e}")),
+    })
+}
+
+impl Rig {
+    fn up(&self, x: &[f32]) -> CudaSlice<f32> {
+        Cuda::upload(&self.stream, x).unwrap()
+    }
+
+    fn zeros(&self, n: usize) -> CudaSlice<f32> {
+        Cuda::alloc_zeros(&self.stream, n).unwrap()
+    }
+
+    fn down(&self, x: &CudaSlice<f32>) -> Vec<f32> {
+        Cuda::download(&self.stream, x).unwrap()
+    }
+}
+
+/// Sums of a few thousand terms, in another order than the reference's.
+///
+/// Held by the absolute error: outputs are of the order of one, and one that
+/// is a near cancellation of its terms has no bounded relative error.
+fn close() -> Tolerance {
+    Tolerance {
+        max_abs_error: 2e-4,
+        max_rel_error: f32::INFINITY,
+        min_cosine_similarity: 1.0 - 1e-6,
+        allow_non_finite: false,
+    }
+}
+
+/// A few terms of values already near: the streams.
+fn closer() -> Tolerance {
+    Tolerance {
+        max_abs_error: 2e-5,
+        ..close()
+    }
+}
+
+/// Raw Q8_0 blocks of random quants, with the split layout and the values.
+fn q8(rng: &mut Rng, elements: usize) -> (Vec<u8>, Vec<i8>, Vec<u16>, Vec<f32>) {
+    let (mut raw, mut quants, mut scales, mut values) = (vec![], vec![], vec![], vec![]);
+    for _ in 0..elements / 32 {
+        // Binary16 scales between 2^-9 and 2^-7.
+        let scale: u16 = 0x1800 + rng.next_u32_below(0x800) as u16;
+        raw.extend(scale.to_le_bytes());
+        scales.push(scale);
+        let block: Vec<i8> = (0..32)
+            .map(|_| rng.next_u32_below(255) as i32 - 127)
+            .map(|q| q as i8)
+            .collect();
+        raw.extend(block.iter().map(|&q| q as u8));
+        let at = raw.len() - 34;
+        values.extend(dequantize_q8_0(&BlockQ8_0::from_bytes(&raw[at..]).unwrap()));
+        quants.extend(block);
+    }
+    (raw, quants, scales, values)
+}
+
+#[test]
+fn one_launch_multiplies_by_every_matrix_of_an_input() {
+    let Some(r) = rig() else { return };
+    let mut rng = Rng::new(1);
+    // An attention block's inputs at a card's half of the heads, narrowed.
+    let rows = [1024, 576, 2048, 128];
+    for k in [512, 3072] {
+        let made: Vec<_> = rows.iter().map(|n| q8(&mut rng, n * k)).collect();
+        let w: Vec<Dense> = made
+            .iter()
+            .zip(rows)
+            .map(|((_, quants, scales, _), n)| {
+                Dense::upload(&r.stream, quants, scales, n, k).unwrap()
+            })
+            .collect();
+        let x = rng.vec_f32(8 * k, -2.0, 2.0);
+        let mut alone: Vec<Vec<f32>> = vec![];
+        for t in [1usize, 2, 3, 4, 5, 8] {
+            let xd = r.up(&x[..t * k]);
+            // A stride wider than the run leaves the gap untouched.
+            let mut out: Vec<_> = rows.iter().map(|n| r.zeros(t * (n + 8))).collect();
+            let mut runs: Vec<Run<'_>> = out
+                .iter_mut()
+                .zip(&w)
+                .map(|(to, w)| Run {
+                    w,
+                    to,
+                    stride: w.rows + 8,
+                })
+                .collect();
+            r.kernels.gemv(&r.stream, &xd, &mut runs, t).unwrap();
+            for (i, (out, n)) in out.iter().zip(rows).enumerate() {
+                let got = r.down(out);
+                for p in 0..t {
+                    let row = &got[p * (n + 8)..][..n + 8];
+                    let want = gemv(&made[i].3, n, k, &x[p * k..][..k]);
+                    assert_matches(&row[..n], &want, &close());
+                    assert!(row[n..].iter().all(|v| *v == 0.0), "past the run");
+                }
+                // The first position's bits do not depend on the pass.
+                if t == 1 {
+                    alone.push(got);
+                } else {
+                    assert_eq!(got[..n], alone[i][..n], "run {i} at {t} positions");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_router_product_matches_at_every_width() {
+    let Some(r) = rig() else { return };
+    let mut rng = Rng::new(2);
+    let (rows, k) = (512, N);
+    let w = rng.vec_f32(rows * k, -0.05, 0.05);
+    let wd = r.up(&w);
+    for t in [1usize, 7, 8, 33] {
+        let x = rng.vec_f32(t * k, -2.0, 2.0);
+        let mut out = r.zeros(t * rows);
+        r.kernels
+            .gemv_f32(&r.stream, &wd, &r.up(&x), &mut out, rows, k, t)
+            .unwrap();
+        let want: Vec<f32> = x.chunks(k).flat_map(|x| gemv(&w, rows, k, x)).collect();
+        assert_matches(&r.down(&out), &want, &close());
+    }
+}
+
+struct GateWeights {
+    mix: Vec<f32>,
+    base: Vec<f32>,
+    scale: Vec<f32>,
+}
+
+fn gate(rng: &mut Rng, halves: usize) -> GateWeights {
+    GateWeights {
+        mix: rng.vec_f32(halves * S * S * N, -0.02, 0.02),
+        base: rng.vec_f32(halves * S, -1.0, 1.0),
+        scale: rng.vec_f32(halves, 0.5, 1.5),
+    }
+}
+
+impl GateWeights {
+    fn device(&self, r: &Rig) -> Gate {
+        Gate {
+            mix: r.up(&self.mix),
+            base: r.up(&self.base),
+            scale: r.up(&self.scale),
+        }
+    }
+
+    fn reference(&self) -> streams::GateWeights<'_> {
+        streams::GateWeights {
+            mix: &self.mix,
+            base: &self.base,
+            scale: &self.scale,
+        }
+    }
+}
+
+/// A block's output written and the next block's input read, in one launch,
+/// against the reference's two steps; then the head's gate, which writes no
+/// weights.
+#[test]
+fn a_turn_is_a_write_then_a_read() {
+    let Some(r) = rig() else { return };
+    let mut rng = Rng::new(3);
+    let g = gate(&mut rng, 2);
+    let head = gate(&mut rng, 1);
+    let (post, pre) = (rng.vec_f32(N, 0.1, 2.0), rng.vec_f32(N, 0.1, 2.0));
+    for t in [1usize, 3, 70] {
+        let start = rng.vec_f32(t * S * N, -3.0, 3.0);
+        let output = rng.vec_f32(t * N, -5.0, 5.0);
+        let w_in = rng.vec_f32(t * S, 0.0, 2.0);
+        let mut st = r.up(&start);
+        let (mut x, mut w_out) = (r.zeros(t * N), r.zeros(t * S));
+        let mut half: CudaSlice<u16> = Cuda::alloc_zeros(&r.stream, t * N).unwrap();
+        r.kernels
+            .turn(
+                &r.stream,
+                &mut st,
+                Some(Write {
+                    output: &r.up(&output),
+                    norm: &r.up(&post),
+                    weights: &r.up(&w_in),
+                }),
+                Some(Read {
+                    gate: &g.device(&r),
+                    norm: &r.up(&pre),
+                    input: Activations {
+                        full: Some(&mut x),
+                        half: Some(&mut half),
+                    },
+                    weights: Some(&mut w_out),
+                    gate_eps: GATE_EPS,
+                    magnitude: 2.0,
+                }),
+                N,
+                t,
+                EPS,
+            )
+            .unwrap();
+        let mut want = start.clone();
+        let (mut want_x, mut want_w) = (vec![], vec![]);
+        for (p, st) in want.chunks_mut(S * N).enumerate() {
+            let o = rms_norm(&output[p * N..][..N], &post, EPS);
+            streams::write(st, &o, &w_in[p * S..][..S]);
+            let read = streams::read(st, N, g.reference(), EPS, GATE_EPS, 2.0);
+            want_x.extend(rms_norm(&read.input, &pre, EPS));
+            want_w.extend(read.write);
+        }
+        assert_matches(&r.down(&st), &want, &closer());
+        assert_matches(&r.down(&x), &want_x, &closer());
+        assert_matches(&r.down(&w_out), &want_w, &closer());
+        let half: Vec<f32> = Cuda::download(&r.stream, &half)
+            .unwrap()
+            .into_iter()
+            .map(llmcuda_kernels::f16::from_f16_bits)
+            .collect();
+        let rounding = Tolerance {
+            max_abs_error: 8e-3,
+            ..close()
+        };
+        assert_matches(&half, &want_x, &rounding);
+
+        // The head reads and leaves the streams alone.
+        let before = r.down(&st);
+        r.kernels
+            .turn(
+                &r.stream,
+                &mut st,
+                None,
+                Some(Read {
+                    gate: &head.device(&r),
+                    norm: &r.up(&pre),
+                    input: Activations {
+                        full: Some(&mut x),
+                        half: None,
+                    },
+                    weights: None,
+                    gate_eps: GATE_EPS,
+                    magnitude: 2.0,
+                }),
+                N,
+                t,
+                EPS,
+            )
+            .unwrap();
+        assert_eq!(before, r.down(&st));
+        let want: Vec<f32> = before
+            .chunks(S * N)
+            .flat_map(|st| {
+                let read = streams::read(st, N, head.reference(), EPS, GATE_EPS, 2.0);
+                rms_norm(&read.input, &pre, EPS)
+            })
+            .collect();
+        assert_matches(&r.down(&x), &want, &closer());
+
+        // A control: the gate's halves the wrong way round are not close.
+        let mut swapped = GateWeights {
+            mix: g.mix.clone(),
+            base: g.base.clone(),
+            scale: g.scale.clone(),
+        };
+        swapped.mix.rotate_left(S * S * N);
+        swapped.base.rotate_left(S);
+        let wrong: Vec<f32> = before
+            .chunks(S * N)
+            .flat_map(|st| {
+                let read = streams::read(st, N, swapped.reference(), EPS, GATE_EPS, 2.0);
+                rms_norm(&read.input, &pre, EPS)
+            })
+            .collect();
+        assert!(compare(&wrong, &want_x).max_abs_error > 0.1);
+    }
+}
+
+#[test]
+fn the_ngram_embedding_matches_and_skips_a_position_without_one() {
+    let Some(r) = rig() else { return };
+    let mut rng = Rng::new(4);
+    let (heads, dim) = (16usize, 96usize);
+    let t = 5;
+    let mut raw = vec![];
+    for _ in 0..t * heads * dim / 32 {
+        let scale: u16 = 0x3000 + rng.next_u32_below(0xc00) as u16;
+        raw.extend(scale.to_le_bytes());
+        raw.extend((0..16).map(|_| rng.next_u32_below(256) as u8));
+    }
+    let table = dequantize_row_iq4_nl(&raw).unwrap();
+    let row_norm = rng.vec_f32(heads * dim, 0.2, 1.5);
+    // Position 3 is an image's.
+    let live = [1, 1, 1, 0, 1];
+    let mut input = r.zeros(t * heads * dim);
+    let live_d = Cuda::upload(&r.stream, &live).unwrap();
+    r.kernels
+        .engram_rows(
+            &r.stream,
+            &Cuda::upload(&r.stream, &raw).unwrap(),
+            &live_d,
+            &r.up(&row_norm),
+            Activations {
+                full: Some(&mut input),
+                half: None,
+            },
+            heads,
+            dim,
+            t,
+            engram::EPS,
+        )
+        .unwrap();
+    let mut want: Vec<f32> = table
+        .chunks(heads * dim)
+        .flat_map(|rows| engram::normalize_rows(rows, dim, &row_norm))
+        .collect();
+    want[3 * heads * dim..4 * heads * dim].fill(0.0);
+    assert_matches(&r.down(&input), &want, &close());
+
+    // The projection is another kernel's: here its output is made up, and
+    // the reference is given it as a bias under a zero matrix.
+    let key_value = rng.vec_f32(t * (S + 1) * N, -1.0, 1.0);
+    let bias = rng.vec_f32((S + 1) * N, -0.5, 0.5);
+    let gate = rng.vec_f32(S * N, -1.0, 1.0);
+    let (value_scale, stream_scale) = (rng.vec_f32(N, -1.0, 1.0), rng.vec_f32(S * N, -1.0, 1.0));
+    let start = rng.vec_f32(t * S * N, -3.0, 3.0);
+    let mut st = r.up(&start);
+    let mut gates = r.zeros(t * S);
+    r.kernels
+        .engram_add(
+            &r.stream,
+            &mut st,
+            &r.up(&key_value),
+            EngramOperands {
+                bias: &r.up(&bias),
+                gate: &r.up(&gate),
+                value_scale: &r.up(&value_scale),
+                stream_scale: &r.up(&stream_scale),
+            },
+            &live_d,
+            Some(&mut gates),
+            N,
+            t,
+            engram::EPS,
+        )
+        .unwrap();
+    let (mut want, mut want_gates) = (start.clone(), vec![0.0; t * S]);
+    let zero = vec![0.0; (S + 1) * N];
+    for p in (0..t).filter(|&p| live[p] == 1) {
+        let sum: Vec<f32> = key_value[p * (S + 1) * N..][..(S + 1) * N]
+            .iter()
+            .zip(&bias)
+            .map(|(a, b)| a + b)
+            .collect();
+        let g = engram::add(
+            &mut want[p * S * N..][..S * N],
+            &[1.0],
+            1,
+            engram::EngramWeights {
+                key_value: &zero,
+                key_value_bias: &sum,
+                row_norm: &[1.0],
+                gate: &gate,
+                value_scale: &value_scale,
+                stream_scale: &stream_scale,
+            },
+        );
+        want_gates[p * S..][..S].copy_from_slice(&g);
+    }
+    assert_matches(&r.down(&gates), &want_gates, &close());
+    let got = r.down(&st);
+    assert_matches(&got, &want, &close());
+    assert_eq!(got[3 * S * N..4 * S * N], start[3 * S * N..4 * S * N]);
+}
+
+#[test]
+fn routing_picks_the_reference_experts_in_order() {
+    let Some(r) = rig() else { return };
+    let mut rng = Rng::new(5);
+    let (e, k, t) = (512, 16, 41);
+    let mut logits = rng.vec_f32(t * e, -6.0, 6.0);
+    // Ties: a position whose scores take four values.
+    for v in &mut logits[..e] {
+        *v = (*v / 3.0).round();
+    }
+    let mut bias = rng.vec_f32(e, -0.1, 0.1);
+    for (i, b) in bias.iter_mut().enumerate() {
+        if i % 3 != 0 {
+            *b = 0.0;
+        }
+    }
+    let mut ids: CudaSlice<i32> = Cuda::alloc_zeros(&r.stream, t * k).unwrap();
+    let mut weights = r.zeros(t * k);
+    r.kernels
+        .route(
+            &r.stream,
+            &r.up(&logits),
+            &r.up(&bias),
+            &mut ids,
+            &mut weights,
+            e,
+            k,
+            3.998,
+            t,
+        )
+        .unwrap();
+    let ids = Cuda::download(&r.stream, &ids).unwrap();
+    let weights = r.down(&weights);
+    // The device's expf and the host's differ in the last bit, so two keys
+    // may change places where they agree to within it.
+    for p in 0..t {
+        let row = &logits[p * e..][..e];
+        let (want, want_w) = experts::route(row, &bias, k, 3.998);
+        let key = |i: usize| sigmoid(row[i]) + bias[i];
+        for (pick, (&got, &want)) in ids[p * k..][..k].iter().zip(&want).enumerate() {
+            let (a, b) = (key(got as usize), key(want as usize));
+            assert!(
+                (a - b).abs() < 1e-6,
+                "position {p} pick {pick}: {got} for {want}"
+            );
+        }
+        assert_matches(&weights[p * k..][..k], &want_w, &close());
+    }
+    // Exact ties go to the lower index.
+    let mut flat: CudaSlice<i32> = Cuda::alloc_zeros(&r.stream, k).unwrap();
+    let mut w = r.zeros(k);
+    let (one, zero) = (r.up(&vec![1.0; e]), r.up(&vec![0.0; e]));
+    r.kernels
+        .route(&r.stream, &one, &zero, &mut flat, &mut w, e, k, 1.0, 1)
+        .unwrap();
+    let flat = Cuda::download(&r.stream, &flat).unwrap();
+    assert_eq!(flat, (0..k as i32).collect::<Vec<_>>());
+}
+
+#[test]
+fn the_steps_between_products_match() {
+    let Some(r) = rig() else { return };
+    let mut rng = Rng::new(6);
+    let t = 3;
+    let shape = Join {
+        hidden: 768,
+        latent: 1536,
+        stride: 2560,
+    };
+    let gate_up = rng.vec_f32(t * 2 * shape.hidden, -8.0, 8.0);
+    let routed = rng.vec_f32(t * shape.latent, -8.0, 8.0);
+    let mut out = r.zeros(t * shape.stride);
+    r.kernels
+        .join(
+            &r.stream,
+            &r.up(&gate_up),
+            Some(&r.up(&routed)),
+            Activations {
+                full: Some(&mut out),
+                half: None,
+            },
+            shape,
+            t,
+        )
+        .unwrap();
+    let mut want = vec![0.0; t * shape.stride];
+    for (p, row) in want.chunks_mut(shape.stride).enumerate() {
+        let gu = &gate_up[p * 2 * shape.hidden..][..2 * shape.hidden];
+        for j in 0..shape.hidden {
+            row[j] = silu(gu[j]) * gu[shape.hidden + j];
+        }
+        row[shape.hidden..][..shape.latent]
+            .copy_from_slice(&routed[p * shape.latent..][..shape.latent]);
+    }
+    assert_matches(&r.down(&out), &want, &close());
+
+    // The query residual's norm, both forms of it.
+    let (x, weight) = (
+        rng.vec_f32(t * 1024, -4.0, 4.0),
+        rng.vec_f32(1024, 0.2, 1.5),
+    );
+    let mut out = r.zeros(t * 1024);
+    let mut half: CudaSlice<u16> = Cuda::alloc_zeros(&r.stream, t * 1024).unwrap();
+    let to = Activations {
+        full: Some(&mut out),
+        half: Some(&mut half),
+    };
+    r.kernels
+        .norm(&r.stream, &r.up(&x), &r.up(&weight), to, 1024, t, EPS)
+        .unwrap();
+    let want: Vec<f32> = x
+        .chunks(1024)
+        .flat_map(|x| rms_norm(x, &weight, EPS))
+        .collect();
+    let got = r.down(&out);
+    assert_matches(&got, &want, &close());
+    let half = Cuda::download(&r.stream, &half).unwrap();
+    let rounded: Vec<u16> = got
+        .iter()
+        .map(|&v| llmcuda_kernels::f16::to_f16_bits(v))
+        .collect();
+    assert_eq!(half, rounded);
+
+    let n = 5000;
+    let (v, g) = (rng.vec_f32(n, -4.0, 4.0), rng.vec_f32(n, -9.0, 9.0));
+    let mut out = r.zeros(n);
+    let to = Activations {
+        full: Some(&mut out),
+        half: None,
+    };
+    r.kernels
+        .gate(&r.stream, &r.up(&v), &r.up(&g), to, n)
+        .unwrap();
+    let want: Vec<f32> = v.iter().zip(&g).map(|(v, g)| v * sigmoid(*g)).collect();
+    assert_matches(&r.down(&out), &want, &close());
+}
+
+#[test]
+fn embedding_rows_are_the_files_in_every_stream() {
+    let Some(r) = rig() else { return };
+    let mut rng = Rng::new(7);
+    let t = 6;
+    let (raw, _, _, values) = q8(&mut rng, t * N);
+    let mut out = r.zeros(t * S * N);
+    r.kernels
+        .embed(
+            &r.stream,
+            &Cuda::upload(&r.stream, &raw).unwrap(),
+            &mut out,
+            N,
+            S,
+            t,
+        )
+        .unwrap();
+    let want: Vec<f32> = values
+        .chunks(N)
+        .flat_map(|row| std::iter::repeat_n(row, S).flatten().copied())
+        .collect();
+    assert_eq!(r.down(&out), want);
+}
+
+#[test]
+fn the_best_logit_is_the_first_of_the_largest() {
+    let Some(r) = rig() else { return };
+    let mut rng = Rng::new(8);
+    // A whole vocabulary, a card's half of it, and fewer than the slices.
+    for n in [120_832usize, 60_416, 1000] {
+        let rows = 19;
+        let mut logits = rng.vec_f32(rows * n, -20.0, 20.0);
+        // Equals far apart, the first and the last of a row, all alike.
+        logits[7] = 30.0;
+        logits[n - 1] = 30.0;
+        logits[n] = 31.0;
+        logits[3 * n - 1] = 32.0;
+        logits[3 * n..4 * n].fill(-4.0);
+        let mut scratch = BestScratch::new(&r.stream, rows).unwrap();
+        let on_device = r.up(&logits);
+        r.kernels
+            .best(&r.stream, &on_device, &mut scratch, n, rows)
+            .unwrap();
+        let none = Best {
+            value: 0.0,
+            index: 0,
+        };
+        let mut got = vec![none; rows];
+        scratch.read(&r.stream, &mut got).unwrap();
+        for (row, got) in logits.chunks(n).zip(got) {
+            let mut want = 0;
+            for (i, v) in row.iter().enumerate() {
+                if *v > row[want] {
+                    want = i;
+                }
+            }
+            assert_eq!((got.index as usize, got.value), (want, row[want]));
+        }
+    }
+}

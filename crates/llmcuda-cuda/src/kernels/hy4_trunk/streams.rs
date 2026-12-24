@@ -1,0 +1,137 @@
+//! The residual streams between two blocks.
+
+use std::sync::Arc;
+
+use llmcuda_backend::{Backend, KernelLaunch, PushArg};
+
+use super::{
+    Activations, MAX_HIDDEN, ROW_THREADS, Res, STREAMS, TrunkError, TrunkKernels, grid, need,
+};
+use crate::backend::Cuda;
+use cudarc::driver::{CudaSlice, CudaStream};
+
+/// One gate over the streams: a block's, with a half for reading and a half
+/// for writing, or the head's, which only reads.
+pub struct Gate {
+    /// `[gates][STREAMS * n]`.
+    pub mix: CudaSlice<f32>,
+    /// `[gates]`.
+    pub base: CudaSlice<f32>,
+    /// One a half.
+    pub scale: CudaSlice<f32>,
+}
+
+/// A block's output on its way to the streams.
+pub struct Write<'a> {
+    /// `[positions][n]`.
+    pub output: &'a CudaSlice<f32>,
+    /// `[n]`: the weight of the norm it leaves the block through.
+    pub norm: &'a CudaSlice<f32>,
+    /// `[positions][STREAMS]`, from the block's own read.
+    pub weights: &'a CudaSlice<f32>,
+}
+
+/// What the next block reads.
+pub struct Read<'a> {
+    pub gate: &'a Gate,
+    /// `[n]`: the weight of the norm it enters the block through.
+    pub norm: &'a CudaSlice<f32>,
+    /// `[positions][n]`.
+    pub input: Activations<'a>,
+    /// `[positions][STREAMS]`: what the block's output is to be written
+    /// with. None for the head's gate.
+    pub weights: Option<&'a mut CudaSlice<f32>>,
+    /// Added to every gate, and the factor on the writing ones.
+    pub gate_eps: f32,
+    pub magnitude: f32,
+}
+
+impl TrunkKernels {
+    /// Write one block's output to the streams, `[positions][STREAMS][n]`,
+    /// and read the next one's input from them. Either may be left out.
+    ///
+    /// `eps` is the epsilon of all three norms.
+    #[allow(clippy::too_many_arguments)]
+    pub fn turn(
+        &self,
+        stream: &Arc<CudaStream>,
+        streams: &mut CudaSlice<f32>,
+        write: Option<Write<'_>>,
+        read: Option<Read<'_>>,
+        n: usize,
+        positions: usize,
+        eps: f32,
+    ) -> Res<()> {
+        if n > MAX_HIDDEN {
+            return Err(TrunkError::Shape("a hidden state of at most 4,096"));
+        }
+        need("turn streams", positions * STREAMS * n, streams.len())?;
+        if let Some(w) = &write {
+            need("turn output", positions * n, w.output.len())?;
+            need("turn output norm", n, w.norm.len())?;
+            need("turn write weights", positions * STREAMS, w.weights.len())?;
+        }
+        let gates = match &read {
+            None => 0,
+            Some(r) => {
+                let gates = if r.weights.is_some() { 2 } else { 1 } * STREAMS;
+                need("turn gate mix", gates * STREAMS * n, r.gate.mix.len())?;
+                need("turn gate base", gates, r.gate.base.len())?;
+                need("turn gate scale", gates / STREAMS, r.gate.scale.len())?;
+                need("turn input norm", n, r.norm.len())?;
+                r.input.need("turn input", positions * n)?;
+                if let Some(w) = &r.weights {
+                    need("turn read weights", positions * STREAMS, w.len())?;
+                }
+                gates
+            }
+        };
+        if positions == 0 {
+            return Ok(());
+        }
+        let (n_i, gates_i) = (n as i32, gates as i32);
+        let (gate_eps, magnitude) = read
+            .as_ref()
+            .map_or((0.0, 0.0), |r| (r.gate_eps, r.magnitude));
+        let null = &self.null;
+        let mut l = Cuda::launch(stream, &self.turn);
+        l.arg(streams);
+        match &write {
+            Some(w) => l.arg(w.output).arg(w.norm).arg(w.weights),
+            None => l.arg(null).arg(null).arg(null),
+        };
+        match read {
+            Some(r) => {
+                l.arg(&r.gate.mix).arg(&r.gate.base).arg(&r.gate.scale);
+                l.arg(r.norm);
+                match r.input.full {
+                    Some(b) => l.arg(b),
+                    None => l.arg(null),
+                };
+                match r.input.half {
+                    Some(b) => l.arg(b),
+                    None => l.arg(null),
+                };
+                match r.weights {
+                    Some(b) => l.arg(b),
+                    None => l.arg(null),
+                };
+            }
+            None => {
+                for _ in 0..7 {
+                    l.arg(null);
+                }
+            }
+        }
+        l.arg(&n_i)
+            .arg(&gates_i)
+            .arg(&eps)
+            .arg(&gate_eps)
+            .arg(&magnitude);
+        // SAFETY: a block a position below `positions`, inside the lengths
+        // checked above; the kernel leaves out what a null pointer stands
+        // for, and writes no weights for a gate of one half.
+        unsafe { l.launch(grid(positions, 1, ROW_THREADS)) }?;
+        Ok(())
+    }
+}

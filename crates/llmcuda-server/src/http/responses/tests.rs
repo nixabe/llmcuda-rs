@@ -455,3 +455,19 @@ fn a_truncated_response_says_so() {
     assert_eq!(status_of(&Finish::Length).0, "incomplete");
     assert_eq!(status_of(&Finish::EndOfTurn).0, "completed");
 }
+
+/// A template that finds a result's call by its id is given the ids.
+#[test]
+fn calls_and_results_keep_their_ids() {
+    let request: ResponsesRequest = serde_json::from_value(json!({ "input": [
+        { "type": "message", "role": "user", "content": "x" },
+        { "type": "function_call", "call_id": "a", "name": "f", "arguments": "{}" },
+        { "type": "function_call", "call_id": "b", "name": "f", "arguments": "{}" },
+        { "type": "function_call_output", "call_id": "b", "output": "rb" },
+        { "type": "function_call_output", "call_id": "a", "output": "ra" },
+    ] }))
+    .expect("a request");
+    let conversation = request.conversation().expect("a conversation");
+    assert_eq!(conversation.ids_of(1, 2), Some(vec!["a", "b"]));
+    assert_eq!(conversation.ids_of(2, 2), Some(vec!["b", "a"]));
+}

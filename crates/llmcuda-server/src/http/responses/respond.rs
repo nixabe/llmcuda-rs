@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::super::error::{ApiError, parse_body};
 use super::super::generate::{Chunk, Finish, Generation, GenerationSpec, resolve_sampling};
-use super::super::tools::{ParsedToolCall, ToolCallParser};
+use super::super::tools::ParsedToolCall;
 use super::super::{AppState, sse_named, unix_now, warn_unsupported};
 use super::agent::create_agent;
 use super::request::{DIALECT, ResponsesRequest};
@@ -166,13 +166,7 @@ pub(crate) async fn create(
         warn_unsupported(&offered);
         conversation.tools = offered.definitions;
     }
-    let tool_parser =
-        (!conversation.tools.is_empty()).then(|| ToolCallParser::new(&conversation.tools));
-    // Offering tools means constraining output to them, exactly as
-    // llama.cpp's server does: without this the model is free to invent a
-    // parameter name the schema does not declare, and does.
-    let constraint = super::super::tools::grammar(&conversation.tools, &state.grammar_vocab)
-        .map(|grammar| Box::new(llmcuda_grammar::ToolConstraint::new(grammar)));
+    let (tool_parser, constraint) = state.tool_calls(&conversation.tools, thinking);
     let prompt = state.render(&conversation, thinking, DIALECT)?;
     let prompt = encode_prompt(&state.tokenizer, &prompt)
         .map_err(|error| ApiError::bad_request(DIALECT, error.to_string()))?;

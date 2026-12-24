@@ -1,10 +1,12 @@
 //! A model's text into prose and calls, as it arrives.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
+use llmcuda_grammar::{ArgTags, CallSyntax};
 use llmcuda_server::sandbox::ToolCall as ParsedToolCall;
 
-use super::call::{parse_call, parse_ifm_call};
+use super::call::{parse_arg_tags_call, parse_call, parse_ifm_call};
 use super::definition::ToolDefinition;
 
 /// What the parser hands back for a piece of decoded output.
@@ -22,17 +24,79 @@ const CALL_OPEN: &str = "<tool_call>";
 
 const CALL_CLOSE: &str = "</tool_call>";
 
-pub(super) enum ParserState {
+/// One way a call is written.
+#[derive(Debug, Clone)]
+struct Form {
+    /// The opener, where it is markup; empty where it is part of the call's
+    /// own text.
+    prefix: String,
+    close: String,
+    body: Body,
+}
+
+/// What is between a call's opener and its closer.
+#[derive(Debug, Clone)]
+enum Body {
+    /// [`parse_call`].
+    Xml,
+    /// [`parse_ifm_call`].
+    Ifm,
+    /// [`parse_arg_tags_call`].
+    ArgTags(Arc<ArgTags>),
+}
+
+impl Form {
+    fn tagged(open: &str, close: &str, body: Body) -> Self {
+        Self {
+            prefix: open.to_owned(),
+            close: close.to_owned(),
+            body,
+        }
+    }
+
+    fn parse(
+        &self,
+        raw: &str,
+        schemas: &HashMap<String, HashMap<String, bool>>,
+    ) -> Option<ParsedToolCall> {
+        match &self.body {
+            Body::Xml => parse_call(raw, schemas),
+            Body::Ifm => parse_ifm_call(raw, schemas),
+            Body::ArgTags(tags) => parse_arg_tags_call(raw, tags, schemas),
+        }
+    }
+}
+
+/// Text that is not the answer's: it opens a call, or it is markup around
+/// several, which is dropped.
+struct Opener {
+    text: String,
+    call: Option<Form>,
+}
+
+impl Opener {
+    fn call(form: Form) -> Self {
+        Self {
+            text: form.prefix.clone(),
+            call: Some(form),
+        }
+    }
+
+    fn around(text: &str) -> Self {
+        Self {
+            text: text.to_owned(),
+            call: None,
+        }
+    }
+}
+
+enum ParserState {
     /// Emitting text, watching for a call opener.
     Text,
-    /// Between an opener and `</tool_call>`; `raw` holds everything consumed
-    /// since the opener so an unparseable block can be returned verbatim.
-    InCall {
-        raw: String,
-        prefix: &'static str,
-        close: &'static str,
-        ifm: bool,
-    },
+    /// Between an opener and the call's closer; `raw` holds everything
+    /// consumed since the opener so an unparseable block can be returned
+    /// verbatim.
+    InCall { raw: String, form: Form },
 }
 
 /// Incremental scanner over the answer span's text.
@@ -41,8 +105,9 @@ pub(super) enum ParserState {
 /// held back, exactly as the generation path holds back potential stop
 /// sequences, so an opener split across two chunks is never missed.
 pub(crate) struct ToolCallParser {
-    /// `<tool_call>`, plus one `<function=name>` opener per known tool.
-    openers: Vec<String>,
+    /// In the XML format `<tool_call>`, plus one `<function=name>` opener per
+    /// known tool.
+    openers: Vec<Opener>,
     /// Tool name → its parameters' string-ness, for value typing.
     pub(super) schemas: HashMap<String, HashMap<String, bool>>,
     pending: String,
@@ -52,14 +117,43 @@ pub(crate) struct ToolCallParser {
 }
 
 impl ToolCallParser {
+    /// A parser of [`CallSyntax::Xml`].
+    #[cfg(test)]
     pub(crate) fn new(tools: &[ToolDefinition]) -> Self {
-        let mut openers = vec![
-            CALL_OPEN.to_owned(),
-            "<ifm|tool_call>".to_owned(),
-            "<ifm|tool_calls>".to_owned(),
-            "</ifm|tool_calls>".to_owned(),
-        ];
-        openers.extend(tools.iter().map(|tool| format!("<function={}>", tool.name)));
+        Self::of(&CallSyntax::Xml, tools)
+    }
+
+    pub(crate) fn of(syntax: &CallSyntax, tools: &[ToolDefinition]) -> Self {
+        let openers = match syntax {
+            CallSyntax::Xml => {
+                let mut openers = vec![
+                    Opener::call(Form::tagged(CALL_OPEN, CALL_CLOSE, Body::Xml)),
+                    Opener::call(Form::tagged(
+                        "<ifm|tool_call>",
+                        "</ifm|tool_call>",
+                        Body::Ifm,
+                    )),
+                    Opener::around("<ifm|tool_calls>"),
+                    Opener::around("</ifm|tool_calls>"),
+                ];
+                // A bare `<function=...>` opener is part of the call body;
+                // the `<tool_call>` line is markup.
+                openers.extend(tools.iter().map(|tool| Opener {
+                    text: format!("<function={}>", tool.name),
+                    call: Some(Form::tagged("", CALL_CLOSE, Body::Xml)),
+                }));
+                openers
+            }
+            CallSyntax::ArgTags(tags) => vec![
+                Opener::call(Form::tagged(
+                    &tags.call.open,
+                    &tags.call.close,
+                    Body::ArgTags(Arc::clone(tags)),
+                )),
+                Opener::around(&tags.calls.open),
+                Opener::around(&tags.calls.close),
+            ],
+        };
         Self {
             openers,
             schemas: tools
@@ -72,13 +166,13 @@ impl ToolCallParser {
         }
     }
 
-    /// Feed decoded text; parsed events append to `events`.
     /// Each offered tool's parameters and whether each is a string: what a
     /// parser of another tool-call markup types values by.
     pub(crate) fn schemas(&self) -> &HashMap<String, HashMap<String, bool>> {
         &self.schemas
     }
 
+    /// Feed decoded text; parsed events append to `events`.
     pub(crate) fn push(&mut self, text: &str, events: &mut Vec<ToolEvent>) {
         self.pending.push_str(text);
         loop {
@@ -88,71 +182,43 @@ impl ToolCallParser {
                         .openers
                         .iter()
                         .filter_map(|opener| {
-                            self.pending.find(opener.as_str()).map(|at| (at, opener))
+                            self.pending
+                                .find(opener.text.as_str())
+                                .map(|at| (at, opener))
                         })
                         .min_by_key(|&(at, _)| at);
-                    match opener {
-                        Some((at, opener)) => {
-                            let opener = opener.clone();
-                            let text: String = self.pending.drain(..at).collect();
+                    let Some((at, opener)) = opener else {
+                        let openers = self.openers.iter().map(|opener| opener.text.as_str());
+                        let emit = self.pending.len() - held_back_len(&self.pending, openers);
+                        if emit > 0 {
+                            let text: String = self.pending.drain(..emit).collect();
                             self.emit_text(text, events);
-                            self.pending.drain(..opener.len());
-                            // A bare `<function=...>` opener is part of the
-                            // call body; the `<tool_call>` line is markup.
-                            if opener == "<ifm|tool_calls>" || opener == "</ifm|tool_calls>" {
-                                self.swallow_whitespace = true;
-                                continue;
-                            }
-                            let ifm = opener == "<ifm|tool_call>";
-                            let prefix = if ifm {
-                                "<ifm|tool_call>"
-                            } else if opener == CALL_OPEN {
-                                CALL_OPEN
-                            } else {
-                                ""
-                            };
-                            let close = if ifm { "</ifm|tool_call>" } else { CALL_CLOSE };
-                            let raw = if prefix.is_empty() {
-                                opener
-                            } else {
-                                String::new()
-                            };
-                            self.state = ParserState::InCall {
-                                raw,
-                                prefix,
-                                close,
-                                ifm,
-                            };
                         }
-                        None => {
-                            let held = held_back_len(&self.pending, &self.openers);
-                            let emit = self.pending.len() - held;
-                            if emit > 0 {
-                                let text: String = self.pending.drain(..emit).collect();
-                                self.emit_text(text, events);
-                            }
-                            return;
-                        }
-                    }
+                        return;
+                    };
+                    let (open, call) = (opener.text.clone(), opener.call.clone());
+                    let text: String = self.pending.drain(..at).collect();
+                    self.emit_text(text, events);
+                    self.pending.drain(..open.len());
+                    let Some(form) = call else {
+                        self.swallow_whitespace = true;
+                        continue;
+                    };
+                    let raw = if form.prefix.is_empty() {
+                        open
+                    } else {
+                        String::new()
+                    };
+                    self.state = ParserState::InCall { raw, form };
                 }
-                ParserState::InCall {
-                    raw,
-                    prefix,
-                    close,
-                    ifm,
-                } => {
-                    let (prefix, close, ifm) = (*prefix, *close, *ifm);
-                    match self.pending.find(close) {
+                ParserState::InCall { raw, form } => {
+                    match self.pending.find(form.close.as_str()) {
                         Some(at) => {
                             raw.push_str(&self.pending[..at]);
-                            self.pending.drain(..at + close.len());
-                            let raw = std::mem::take(raw);
+                            self.pending.drain(..at + form.close.len());
+                            let (raw, form) = (std::mem::take(raw), form.clone());
                             self.state = ParserState::Text;
-                            match if ifm {
-                                parse_ifm_call(&raw, &self.schemas)
-                            } else {
-                                parse_call(&raw, &self.schemas)
-                            } {
+                            match form.parse(&raw, &self.schemas) {
                                 Some(call) => {
                                     events.push(ToolEvent::Call(call));
                                     self.swallow_whitespace = true;
@@ -160,6 +226,7 @@ impl ToolCallParser {
                                 None => {
                                     // Reassemble what was consumed so the
                                     // caller sees the model's actual output.
+                                    let Form { prefix, close, .. } = form;
                                     self.emit_text(format!("{prefix}{raw}{close}"), events);
                                 }
                             }
@@ -167,14 +234,14 @@ impl ToolCallParser {
                         None => {
                             // No closer yet: move everything but a possible
                             // closer prefix into the call buffer and wait.
-                            let held = held_back_len(&self.pending, &[close.to_owned()]);
+                            let held = held_back_len(&self.pending, [form.close.as_str()]);
                             let take = self.pending.len() - held;
                             raw.push_str(&self.pending[..take]);
                             self.pending.drain(..take);
                             if raw.len() > MAX_CALL_BYTES {
-                                let raw = std::mem::take(raw);
+                                let text = format!("{}{raw}", form.prefix);
                                 self.state = ParserState::Text;
-                                self.emit_text(format!("{prefix}{raw}"), events);
+                                self.emit_text(text, events);
                             }
                             return;
                         }
@@ -188,8 +255,8 @@ impl ToolCallParser {
     pub(crate) fn finish(&mut self, events: &mut Vec<ToolEvent>) {
         let tail = match std::mem::replace(&mut self.state, ParserState::Text) {
             ParserState::Text => std::mem::take(&mut self.pending),
-            ParserState::InCall { raw, prefix, .. } => {
-                format!("{prefix}{raw}{}", std::mem::take(&mut self.pending))
+            ParserState::InCall { raw, form } => {
+                format!("{}{raw}{}", form.prefix, std::mem::take(&mut self.pending))
             }
         };
         self.emit_text(tail, events);
@@ -217,7 +284,7 @@ impl ToolCallParser {
 ///
 /// The same scheme `generate` uses for stop sequences, over byte-safe char
 /// boundaries.
-fn held_back_len(text: &str, needles: &[String]) -> usize {
+fn held_back_len<'a>(text: &str, needles: impl IntoIterator<Item = &'a str>) -> usize {
     let mut held = 0;
     for needle in needles {
         for (end, _) in needle.char_indices().skip(1) {

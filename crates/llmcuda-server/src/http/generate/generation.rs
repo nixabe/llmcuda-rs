@@ -6,13 +6,14 @@ use std::sync::atomic::Ordering;
 
 use axum::http::StatusCode;
 use llmcuda_engine::{Engine, SamplingParams};
+use llmcuda_grammar::CallSyntax;
 use llmcuda_sched::request::{NewRequest, RequestId};
 use tokio::sync::mpsc;
 use tracing::debug;
 
 use super::super::AppState;
 use super::super::error::{ApiError, Dialect};
-use super::super::markup::{BlockMarkup, HeaderMarkup};
+use super::super::markup::{BlockMarkup, HeaderMarkup, ReasoningEnd};
 use super::super::tools::{ParsedToolCall, ToolCallParser, ToolEvent, parse_atem_call};
 use super::events::{
     BlockState, Chunk, ClientEvent, Collected, EngineFinish, Finish, parse_block_call,
@@ -100,6 +101,8 @@ pub(crate) struct Generation {
     /// The token that closes the model's reasoning span, if the prompt opened
     /// one.
     think_close: Option<i32>,
+    /// The text that closes that span, where it is not written as the token.
+    reasoning_end: Arc<ReasoningEnd>,
     /// Set for a model that frames its reply in typed blocks; then the
     /// block tokens open and close the reasoning span, and are not text.
     blocks: Option<BlockMarkup>,
@@ -192,6 +195,9 @@ impl Generation {
                 "the prompt must not be empty",
             ));
         }
+        // These templates write nothing between the spans, so whitespace
+        // there is the model's own, and a replayed turn is what it wrote.
+        let trim_spans = spec.trim_spans && !matches!(*state.call_syntax, CallSyntax::ArgTags(_));
         let prompt_tokens = u32::try_from(spec.prompt.len()).map_err(|_| {
             ApiError::new(
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -211,17 +217,23 @@ impl Generation {
         // knows to stand aside rather than reacquire it the instant it
         // finishes a step.
         state.submit_waiters.fetch_add(1, Ordering::AcqRel);
-        let placement = state.engine.place_tokens(
-            NewRequest {
-                id,
-                prompt_tokens,
-                max_output_tokens: spec.max_tokens,
-            },
-            tokens,
-            spec.images,
-            spec.sampling,
-            spec.constraint,
-        );
+        let request = NewRequest {
+            id,
+            prompt_tokens,
+            max_output_tokens: spec.max_tokens,
+        };
+        #[cfg(not(test))]
+        let placement =
+            state
+                .engine
+                .place_tokens(request, tokens, spec.images, spec.sampling, spec.constraint);
+        // A worker checks a prompt against the model it is bound to, and a
+        // test has no device to bind one on: its request waits without one.
+        #[cfg(test)]
+        let placement = {
+            let _: (Vec<i32>, _) = (tokens, (spec.images, spec.sampling, spec.constraint));
+            state.engine.place(request, &[])
+        };
         // Cleared once the submission is through, not once a lock is held:
         // `place_tokens` takes each worker's lock in turn to score it and
         // then the chosen worker's to admit, so "queueing" spans the call.
@@ -260,6 +272,7 @@ impl Generation {
             stop: spec.stop,
             pending: String::new(),
             think_close: state.think_close_token,
+            reasoning_end: Arc::clone(&state.reasoning_end),
             blocks: state.block_markup,
             headers: state.header_markup,
             header_schemas,
@@ -277,8 +290,8 @@ impl Generation {
                 && state.header_markup.is_none()
                 && spec.thinking
                 && state.think_close_token.is_some(),
-            trim_spans: spec.trim_spans,
-            trim_span_start: spec.trim_spans,
+            trim_spans,
+            trim_span_start: trim_spans,
             prompt_tokens: spec.prompt.len(),
             completion_tokens: 0,
             finish: None,
@@ -561,7 +574,8 @@ impl Generation {
             }
 
             // The reasoning span closes on its special token, or on explicit
-            // delimiters (`</think>`, `<tool_call>`) appearing in output.
+            // delimiters (`</think>`, `<tool_call>`) appearing in output:
+            // `ReasoningEnd` has them.
             if self.reasoning_open && Some(token) == self.think_close {
                 let tail = std::mem::take(&mut self.pending);
                 let flushed = self.chunk(tail);
@@ -582,15 +596,8 @@ impl Generation {
             self.pending.push_str(&delta);
 
             if self.reasoning_open && self.headers.is_none() {
-                if let Some((pos, close_len)) = self
-                    .pending
-                    .find("</think>")
-                    .map(|p| (p, "</think>".len()))
-                    .or_else(|| {
-                        self.pending
-                            .find("</ifm|think>")
-                            .map(|p| (p, "</ifm|think>".len()))
-                    })
+                if let Some((pos, close_len)) =
+                    ReasoningEnd::find(&self.reasoning_end.close, &self.pending)
                 {
                     let before: String = self.pending[..pos].to_owned();
                     let rest = &self.pending[pos + close_len..];
@@ -604,11 +611,7 @@ impl Generation {
                     }
                     continue;
                 }
-                if let Some(pos) = self
-                    .pending
-                    .find("<tool_call>")
-                    .or_else(|| self.pending.find("<ifm|tool_calls>"))
-                    .or_else(|| self.pending.find("<ifm|tool_call>"))
+                if let Some((pos, _)) = ReasoningEnd::find(&self.reasoning_end.call, &self.pending)
                 {
                     let before: String = self.pending[..pos].to_owned();
                     let rest = self.pending[pos..].to_owned();
@@ -634,10 +637,10 @@ impl Generation {
             }
 
             let held = if self.reasoning_open && self.headers.is_none() {
-                held_back_len(&self.pending, &self.stop).max(held_back_len(
-                    &self.pending,
-                    &["</think>", "</ifm|think>", "<tool_call>", "<ifm|tool_call>"],
-                ))
+                let ends = &self.reasoning_end;
+                held_back_len(&self.pending, &self.stop)
+                    .max(held_back_len(&self.pending, &ends.close))
+                    .max(held_back_len(&self.pending, &ends.call))
             } else {
                 held_back_len(&self.pending, &self.stop)
             };

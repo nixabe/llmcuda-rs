@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use llmcuda_grammar::{CallSyntax, ToolGrammar, ToolSpec, Vocab, only_strings};
+use llmcuda_grammar::{CallSyntax, ToolConstraint, ToolGrammar, ToolSpec, Vocab, only_strings};
 use serde_json::{Map, Value, json};
 
 /// One tool the caller offered, in the shape the prompt and the parser need.
@@ -344,20 +344,36 @@ impl ToolDefinition {
     }
 }
 
-/// The grammar that keeps the model inside the tools it was offered.
+/// The grammar that keeps the model inside the tools it was offered, in the
+/// markup it writes calls in.
 ///
 /// llama.cpp attaches one to every request that carries `tools`
 /// (`common/chat.cpp`, `common_chat_session::apply_sampling`,
-/// `COMMON_GRAMMAR_TYPE_TOOL_CALLS`), and
-/// this is the same decision: tools offered means output constrained. A tool
-/// whose wrapper does not name a function is skipped rather than failing the
-/// request — it could not be called anyway.
-pub(crate) fn grammar(tools: &[ToolDefinition], vocab: &Arc<Vocab>) -> Option<Arc<ToolGrammar>> {
+/// `COMMON_GRAMMAR_TYPE_TOOL_CALLS`), and this is the same decision: tools
+/// offered means output constrained. Without it the model is free to invent a
+/// parameter name the schema does not declare, and does. A tool whose wrapper
+/// does not name a function is skipped rather than failing the request — it
+/// could not be called anyway.
+///
+/// `thinking` is whether the reply begins inside a reasoning span.
+pub(crate) fn constraint(
+    syntax: &CallSyntax,
+    tools: &[ToolDefinition],
+    thinking: bool,
+    vocab: &Arc<Vocab>,
+) -> Option<Box<ToolConstraint>> {
     let specs: Vec<ToolSpec> = tools
         .iter()
         .filter_map(|tool| ToolSpec::from_wrapper(&tool.wrapper))
         .collect();
     // Parallel calls: this model's template writes them and the parser reads
     // them, so the grammar admits them too.
-    ToolGrammar::new(&CallSyntax::Xml, &specs, true, Arc::clone(vocab)).map(Arc::new)
+    let grammar = ToolGrammar::new(syntax, &specs, true, Arc::clone(vocab))?;
+    let constraint = ToolConstraint::new(Arc::new(grammar));
+    Some(Box::new(match syntax {
+        // A call of these models' does not end their reasoning, so nothing
+        // in it opens one.
+        CallSyntax::ArgTags(tags) if thinking => constraint.after(&tags.think.close),
+        _ => constraint,
+    }))
 }

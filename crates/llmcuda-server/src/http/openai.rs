@@ -13,7 +13,8 @@ use super::chat::{
 };
 use super::error::{ApiError, Dialect, parse_body};
 use super::generate::{Chunk, Finish, Generation, GenerationSpec, resolve_sampling};
-use super::tools::{OfferedTools, ParsedToolCall, ToolCallParser};
+use super::jinja::NO_THINK;
+use super::tools::{OfferedTools, ParsedToolCall};
 use super::warn_unsupported;
 use super::{AppState, sse_json, unix_now};
 use crate::tokenizer::encode_prompt;
@@ -360,6 +361,9 @@ struct ChatMessage {
     /// Calls replayed from a previous assistant turn.
     #[serde(default)]
     tool_calls: Option<Vec<Value>>,
+    /// The call a `tool` message answers.
+    #[serde(default)]
+    tool_call_id: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -408,22 +412,25 @@ struct ChatRequest {
 ///
 /// `chat_template_kwargs.enable_thinking` decides whether, when it is
 /// there. Otherwise a named effort does: `none` or `off` is no thinking
-/// (llama.cpp's reading, `tools/server/server-common.cpp`), any other level
-/// is thinking, whatever the server's default. The effort is OpenAI's
-/// top-level field, or the template argument of the same name.
+/// (llama.cpp's reading, `tools/server/server-common.cpp`), and so is the
+/// level a template calls [`NO_THINK`]; any other level is thinking,
+/// whatever the server's default. The effort is OpenAI's top-level field, or
+/// the template argument of the same name.
 fn reasoning(
     kwargs: Option<&ChatTemplateKwargs>,
     effort: Option<String>,
     default: bool,
 ) -> (bool, Option<String>) {
     let effort = effort.or_else(|| kwargs.and_then(|kwargs| kwargs.reasoning_effort.clone()));
-    let off = matches!(effort.as_deref(), Some("none" | "off"));
+    let off = matches!(effort.as_deref(), Some("none" | "off" | NO_THINK));
     let thinking = kwargs
         .and_then(|kwargs| kwargs.enable_thinking)
         .unwrap_or(if effort.is_some() { !off } else { default });
-    // `none` is not a level of any template here; with thinking asked for
-    // beside it, `off` is left for the template to refuse.
-    (thinking, effort.filter(|level| level != "none"))
+    // `none` is not a level of any template here, and `no_think` with
+    // thinking asked for beside it would close a block the caller wants
+    // open; `off` is left for the template to refuse.
+    let named = |level: &String| level != "none" && level != NO_THINK;
+    (thinking, effort.filter(named))
 }
 
 /// Fold OpenAI chat messages into a conversation.
@@ -465,6 +472,11 @@ fn conversation(messages: Vec<ChatMessage>) -> Result<Conversation, ApiError> {
                 }
             }
             "assistant" => {
+                let ids = message.tool_calls.iter().flatten().map(|call| {
+                    let id = call.get("id").and_then(Value::as_str);
+                    id.map(str::to_owned)
+                });
+                let ids: Vec<_> = ids.chain(folded.call_ids).collect();
                 let mut tool_calls = replayed_tool_calls(message.tool_calls)?;
                 tool_calls.extend(folded.tool_calls);
                 conversation.turns.push(Turn::Assistant {
@@ -472,10 +484,12 @@ fn conversation(messages: Vec<ChatMessage>) -> Result<Conversation, ApiError> {
                     content: text,
                     tool_calls,
                 });
+                conversation.identify(ids);
             }
             "tool" => conversation.push_tool_result(ToolResult {
                 text,
                 images: folded.images,
+                call_id: message.tool_call_id,
             }),
             role => return Err(unsupported_role(DIALECT, role)),
         }
@@ -548,13 +562,7 @@ pub(crate) async fn chat_completions(
         warn_unsupported(&offered);
         conversation.tools = offered.definitions;
     }
-    let tool_parser =
-        (!conversation.tools.is_empty()).then(|| ToolCallParser::new(&conversation.tools));
-    // Offering tools means constraining output to them, exactly as
-    // llama.cpp's server does: without this the model is free to invent a
-    // parameter name the schema does not declare, and does.
-    let constraint = super::tools::grammar(&conversation.tools, &state.grammar_vocab)
-        .map(|grammar| Box::new(llmcuda_grammar::ToolConstraint::new(grammar)));
+    let (tool_parser, constraint) = state.tool_calls(&conversation.tools, thinking);
     let prompt = state.render_at(&conversation, thinking, effort.as_deref(), DIALECT)?;
     let prompt = encode_prompt(&state.tokenizer, &prompt)
         .map_err(|error| ApiError::bad_request(DIALECT, error.to_string()))?;
@@ -690,5 +698,7 @@ pub(crate) async fn chat_completions(
         .into_response())
 }
 
+#[cfg(test)]
+mod hy_v4_tests;
 #[cfg(test)]
 mod tests;

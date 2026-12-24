@@ -27,6 +27,10 @@ fn a_named_effort_decides_thinking_unless_the_switch_is_given() {
         reasoning(Some(&level_only), None, false),
         (true, level("xhigh"))
     );
+    // `no_think` is a level only by name: it says not to.
+    let no_think = kwargs(r#"{"reasoning_effort": "no_think"}"#);
+    assert_eq!(reasoning(Some(&no_think), None, true), (false, None));
+    assert_eq!(reasoning(None, level("no_think"), true), (false, None));
 }
 
 fn message(role: &str, content: &str) -> ChatMessage {
@@ -35,6 +39,7 @@ fn message(role: &str, content: &str) -> ChatMessage {
         content: Some(Content::Text(content.to_owned())),
         reasoning_content: None,
         tool_calls: None,
+        tool_call_id: None,
     }
 }
 
@@ -179,6 +184,7 @@ fn a_tool_message_may_carry_an_image_and_an_assistant_one_may_not() {
         content: Some(serde_json::from_str(&format!("[{image}]")).expect("an image part parses")),
         reasoning_content: None,
         tool_calls: None,
+        tool_call_id: None,
     };
     let folded = conversation(vec![message("user", "screenshot it"), tool])
         .expect("a tool message's image folds");
@@ -193,6 +199,7 @@ fn a_tool_message_may_carry_an_image_and_an_assistant_one_may_not() {
         content: Some(serde_json::from_str(&format!("[{image}]")).expect("an image part parses")),
         reasoning_content: None,
         tool_calls: None,
+        tool_call_id: None,
     };
     assert!(conversation(vec![message("user", "hi"), assistant]).is_err());
 }

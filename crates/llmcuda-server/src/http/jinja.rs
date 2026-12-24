@@ -42,7 +42,10 @@ use minijinja::{Environment, Error, ErrorKind, context};
 use serde_json::{Map, Value, json};
 use tracing::warn;
 
+use llmcuda_grammar::{ArgTags, CallSyntax};
+
 use super::chat::{Conversation, Turn};
+use super::tools::ParsedToolCall;
 pub(crate) use python::prompt_json;
 use python::{prompt_string, prompt_tojson, python_method};
 
@@ -50,11 +53,12 @@ use python::{prompt_string, prompt_tojson, python_method};
 pub(crate) struct ChatTemplate {
     env: Environment<'static>,
     /// The template has a `reasoning_effort` level and no `enable_thinking`
-    /// switch, so "thinking off" has to be said as an effort.
-    effort_is_the_switch: bool,
-    /// The template has both: `enable_thinking` and a named
-    /// `reasoning_effort` level beside it (`qwen4exp`'s `xhigh`, `high`,
-    /// `low`, `off`), which a request may choose.
+    /// switch, so "thinking off" has to be said as an effort: this one.
+    /// Inkling's is the number zero, `hy_v4`'s the name [`NO_THINK`].
+    effort_off: Option<JinjaValue>,
+    /// The template has named `reasoning_effort` levels a request may choose
+    /// between, beside an `enable_thinking` (`qwen4exp`'s `xhigh`, `high`,
+    /// `low`, `off`) or a level that is none.
     takes_effort_levels: bool,
     /// The template names its levels in a table and has no level that turns
     /// thinking off (Muse-Glimmer's `low` through `xhigh`): "thinking off"
@@ -68,6 +72,27 @@ pub(crate) struct ChatTemplate {
     /// (Inkling's `<|content_image|>` block), not from markup inside the
     /// message's text.
     image_parts: bool,
+    /// The markup the template writes a tool call in, which the output is
+    /// constrained to and parsed by.
+    call_syntax: Arc<CallSyntax>,
+}
+
+/// The effort level that is no thinking, in a template that names one.
+pub(crate) const NO_THINK: &str = "no_think";
+
+/// How a template wants the conversation it is given.
+#[derive(Clone, Copy, Default)]
+struct Shape {
+    /// [`ChatTemplate::names_tool_results`].
+    named_results: bool,
+    /// [`ChatTemplate::image_parts`].
+    image_parts: bool,
+    /// The text as the caller wrote it, and each call and its result under
+    /// the caller's id. `hy_v4`'s template trims nothing, so what is trimmed
+    /// here the model would not see, and puts results in the order of the
+    /// calls they answer. (K2's trims nothing either and is still given
+    /// trimmed text, which is how its prompts have been served.)
+    verbatim: bool,
 }
 
 impl std::fmt::Debug for ChatTemplate {
@@ -98,18 +123,26 @@ impl ChatTemplate {
         let least_effort = source
             .contains("reasoning_effort_map = {'low'")
             .then_some("low");
-        let effort_is_the_switch = source.contains("reasoning_effort")
+        let names_no_think = source.contains(&format!("'{NO_THINK}'"));
+        let effort_off = (source.contains("reasoning_effort")
             && !source.contains("enable_thinking")
-            && least_effort.is_none();
+            && least_effort.is_none())
+        .then(|| {
+            if names_no_think {
+                JinjaValue::from(NO_THINK)
+            } else {
+                JinjaValue::from(0.0)
+            }
+        });
         let takes_effort_levels = source.contains("reasoning_effort")
-            && (source.contains("enable_thinking") || least_effort.is_some());
+            && (source.contains("enable_thinking") || least_effort.is_some() || names_no_think);
         // Inkling's `<|message_tool|>NAME` and Muse-Glimmer's
         // `<|start|>tool NAME`, which refuses a result it cannot name.
         let names_tool_results =
             source.contains("<|message_tool|>") || source.contains("<|start|>tool ");
         // A template that renders an image part itself: Inkling's block,
-        // Muse-Glimmer's `<|patch|>`.
-        let image_parts = ["<|content_image|>", "<|patch|>"]
+        // Muse-Glimmer's `<|patch|>`, `hy_v4`'s pad between two tokens.
+        let image_parts = ["<|content_image|>", "<|patch|>", "<｜hy_image▁pad"]
             .iter()
             .any(|token| source.contains(token));
         let mut env = Environment::new();
@@ -144,14 +177,78 @@ impl ChatTemplate {
         );
         env.add_template_owned("chat", source)
             .map_err(|error| format!("chat template does not parse: {error:#}"))?;
-        Ok(Arc::new(Self {
+        let mut template = Self {
             env,
-            effort_is_the_switch,
+            effort_off,
             takes_effort_levels,
             least_effort,
             names_tool_results,
             image_parts,
-        }))
+            call_syntax: Arc::default(),
+        };
+        template.call_syntax = Arc::new(template.written_call_syntax());
+        Ok(Arc::new(template))
+    }
+
+    /// The markup the template writes a tool call in.
+    pub(crate) fn call_syntax(&self) -> &Arc<CallSyntax> {
+        &self.call_syntax
+    }
+
+    /// [`Self::call_syntax`], read off a call the template renders: as in
+    /// llama.cpp, which derives it the same way
+    /// (`common/chat-diff-analyzer.cpp`), neither the model's name nor how
+    /// the template's source spells the tags matters.
+    fn written_call_syntax(&self) -> CallSyntax {
+        let call = ParsedToolCall {
+            name: "probe".to_owned(),
+            arguments: Map::from_iter([("key".to_owned(), json!("value"))]),
+        };
+        let conversation = Conversation {
+            turns: vec![
+                Turn::User("x".to_owned()),
+                Turn::Assistant {
+                    reasoning: String::new(),
+                    content: String::new(),
+                    tool_calls: vec![call],
+                },
+            ],
+            ..Conversation::default()
+        };
+        let Ok(rendered) = self.render_at(&conversation, true, None) else {
+            return CallSyntax::Xml;
+        };
+        let suffix = rendered
+            .split_once("probe<arg_key")
+            .and_then(|(_, rest)| rest.split_once(">key<"))
+            .map_or("", |(suffix, _)| suffix);
+        let tags = ArgTags::new(suffix);
+        let ArgTags {
+            calls,
+            call,
+            key,
+            value,
+            think,
+        } = &tags;
+        let written = [
+            &*calls.open,
+            &call.open,
+            "probe",
+            &key.open,
+            "key",
+            &key.close,
+            &value.open,
+            "value",
+            &value.close,
+            &call.close,
+            &calls.close,
+        ]
+        .concat();
+        if rendered.contains(&written) && rendered.contains(&think.open) {
+            CallSyntax::ArgTags(Arc::new(tags))
+        } else {
+            CallSyntax::Xml
+        }
     }
 
     /// [`Self::render_at`] with no reasoning effort named.
@@ -204,56 +301,79 @@ impl ChatTemplate {
         thinking: bool,
         effort: Option<&str>,
     ) -> Result<String, String> {
-        // A system turn that is not one of the leading ones is dropped by
-        // this family of templates — their message loop skips every
-        // `system`/`developer` past the first two. llama.cpp inherits that
-        // silently, because it renders what the template says; the loss is
-        // said out loud here instead, because the caller wrote something that
-        // is not going to reach the model.
-        if conversation
-            .turns
-            .iter()
-            .any(|turn| matches!(turn, Turn::System(_)))
-        {
-            warn!(
-                "a system message after the start of the conversation is dropped by this \
-                 model's own chat template; --no-jinja renders it"
-            );
-        }
-        let messages = messages(conversation, self.names_tool_results, self.image_parts);
+        let shape = Shape {
+            named_results: self.names_tool_results,
+            image_parts: self.image_parts,
+            verbatim: matches!(*self.call_syntax, CallSyntax::ArgTags(_)),
+        };
+        let messages = messages(conversation, shape);
         let tools: Vec<&Value> = conversation
             .tools
             .iter()
             .map(|tool| &tool.wrapper)
             .collect();
+        let effort = if let (Some(off), false) = (&self.effort_off, thinking) {
+            // Left undefined otherwise: a template with string levels (K2's)
+            // takes a present `none` for a level and fails.
+            Some(off.clone())
+        } else if let (Some(least), false) = (self.least_effort, thinking) {
+            Some(least.into())
+        } else {
+            effort
+                .filter(|_| thinking && self.takes_effort_levels)
+                .map(JinjaValue::from)
+        };
         let template = self
             .env
             .get_template("chat")
             .expect("the template was added at construction");
-        template
-            .render(context! {
-                messages => JinjaValue::from_serialize(&messages),
-                // An empty list would still take the template's `# Tools`
-                // branch on some templates; absent is what "no tools" means.
-                tools => (!tools.is_empty()).then(|| JinjaValue::from_serialize(&tools)),
-                add_generation_prompt => true,
-                enable_thinking => thinking,
-                // Inkling's template has no switch, only an effort level
-                // (0.9 when undefined); zero is its "no thinking". It is
-                // left undefined otherwise: a template with string levels
-                // (K2's) takes a present `none` for a level and fails.
-                ..if self.effort_is_the_switch && !thinking {
-                    context! { reasoning_effort => 0.0 }
-                } else if let Some(least) = self.least_effort.filter(|_| !thinking) {
-                    context! { reasoning_effort => least }
-                } else if let Some(level) = effort.filter(|_| thinking && self.takes_effort_levels)
-                {
-                    context! { reasoning_effort => level }
-                } else {
-                    context! {}
-                }
-            })
-            .map_err(|error| format!("chat template failed to render: {error:#}"))
+        let render = |messages: &[Value], add_generation_prompt: bool| {
+            template
+                .render(context! {
+                    messages => JinjaValue::from_serialize(messages),
+                    // An empty list would still take the template's `# Tools`
+                    // branch on some templates; absent is what "no tools" means.
+                    tools => (!tools.is_empty()).then(|| JinjaValue::from_serialize(&tools)),
+                    add_generation_prompt,
+                    enable_thinking => thinking,
+                    ..match &effort {
+                        Some(effort) => context! { reasoning_effort => effort },
+                        None => context! {},
+                    }
+                })
+                .map_err(|error| format!("chat template failed to render: {error:#}"))
+        };
+        let mut prompt = render(&messages, true)?;
+        // `hy_v4`'s template opens no turn after one of the assistant's, for
+        // a caller that means to continue it. A reply here is always a turn
+        // of its own, so what the template would write to open one after the
+        // user's is written.
+        if matches!(conversation.turns.last(), Some(Turn::Assistant { .. }))
+            && render(&messages, false)? == prompt
+        {
+            let asked = [json!({ "role": "user", "content": "x" })];
+            let closed = render(&asked, false)?;
+            if let Some(opening) = render(&asked, true)?.strip_prefix(&closed) {
+                prompt.push_str(opening);
+            }
+        }
+        // A system turn that is not one of the leading ones is dropped by
+        // Qwen's family of templates — their message loop skips every
+        // `system`/`developer` past the first two. llama.cpp inherits that
+        // silently, because it renders what the template says; the loss is
+        // said out loud here instead, because the caller wrote something that
+        // is not going to reach the model.
+        let dropped = |turn: &Turn| match turn {
+            Turn::System(content) => !prompt.contains(content.trim()),
+            _ => false,
+        };
+        if conversation.turns.iter().any(dropped) {
+            warn!(
+                "a system message after the start of the conversation is dropped by this \
+                 model's own chat template; --no-jinja renders it"
+            );
+        }
+        Ok(prompt)
     }
 }
 
@@ -262,57 +382,77 @@ impl ChatTemplate {
 /// image or video into a list of text, image and video parts, in order.
 /// The request's images and videos were folded into the text as
 /// [`super::vision::IMAGE_MARKER`]s and [`super::video::VIDEO_MARKER`]s,
-/// one each.
-fn content_of(text: &str, image_parts: bool) -> Value {
+/// one each, on lines of their own.
+fn content_of(text: &str, shape: Shape) -> Value {
     use super::video::VIDEO_MARKER;
     use super::vision::IMAGE_MARKER;
-    if !image_parts || !(text.contains(IMAGE_MARKER) || text.contains(VIDEO_MARKER)) {
-        return json!(text.trim());
+    if !shape.image_parts || !(text.contains(IMAGE_MARKER) || text.contains(VIDEO_MARKER)) {
+        return json!(shape.text(text));
     }
     let mut parts = Vec::new();
     let mut rest = text;
+    let mut after_marker = false;
     loop {
         let next = [(IMAGE_MARKER, "image"), (VIDEO_MARKER, "video")]
             .into_iter()
             .filter_map(|(marker, kind)| rest.find(marker).map(|at| (at, marker, kind)))
             .min_by_key(|&(at, ..)| at);
-        let piece = next.map_or(rest, |(at, ..)| &rest[..at]);
-        if !piece.trim().is_empty() {
-            parts.push(json!({ "type": "text", "text": piece.trim() }));
+        let mut piece = next.map_or(rest, |(at, ..)| &rest[..at]);
+        // The folding put one newline between a marker and what is beside it.
+        if after_marker {
+            piece = piece.strip_prefix('\n').unwrap_or(piece);
+        }
+        if next.is_some() {
+            piece = piece.strip_suffix('\n').unwrap_or(piece);
+        }
+        let piece = shape.text(piece);
+        if !piece.is_empty() {
+            parts.push(json!({ "type": "text", "text": piece }));
         }
         let Some((at, marker, kind)) = next else {
             break;
         };
         parts.push(json!({ "type": kind }));
         rest = &rest[at + marker.len()..];
+        after_marker = true;
     }
     Value::Array(parts)
 }
 
+impl Shape {
+    /// `text` as this template is given it.
+    fn text(self, text: &str) -> &str {
+        if self.verbatim { text } else { text.trim() }
+    }
+}
+
 /// The conversation as the OpenAI message list a chat template expects.
 ///
-/// `name_results` puts on each tool result the name of the call it
+/// [`Shape::named_results`] puts on each tool result the name of the call it
 /// answers, by position in the assistant turn before it: a template whose
 /// tool message header carries the function's name reads it from there.
-fn messages(conversation: &Conversation, name_results: bool, image_parts: bool) -> Vec<Value> {
+fn messages(conversation: &Conversation, shape: Shape) -> Vec<Value> {
     let mut called: Vec<&str> = Vec::new();
     let mut messages = Vec::new();
     if let Some(system) = conversation
         .system
         .as_deref()
-        .map(str::trim)
+        .map(|system| shape.text(system))
         .filter(|system| !system.is_empty())
     {
         messages.push(json!({ "role": "system", "content": system }));
     }
-    for turn in &conversation.turns {
+    let ids_of = |turn: usize, count: usize| {
+        let ids = conversation.ids_of(turn, count);
+        ids.filter(|_| shape.verbatim)
+    };
+    for (index, turn) in conversation.turns.iter().enumerate() {
         match turn {
             Turn::User(content) => {
-                messages
-                    .push(json!({ "role": "user", "content": content_of(content, image_parts) }));
+                messages.push(json!({ "role": "user", "content": content_of(content, shape) }));
             }
             Turn::System(content) => {
-                messages.push(json!({ "role": "system", "content": content.trim() }));
+                messages.push(json!({ "role": "system", "content": shape.text(content) }));
             }
             Turn::Assistant {
                 reasoning,
@@ -323,44 +463,53 @@ fn messages(conversation: &Conversation, name_results: bool, image_parts: bool) 
                 message.insert("role".to_owned(), json!("assistant"));
                 // Never null: a template that concatenates `content` would
                 // fail on one. llama.cpp's `requires_non_null_content`.
-                message.insert("content".to_owned(), json!(content.trim()));
-                if !reasoning.trim().is_empty() {
-                    message.insert("reasoning_content".to_owned(), json!(reasoning.trim()));
+                message.insert("content".to_owned(), json!(shape.text(content)));
+                let reasoning = shape.text(reasoning);
+                if !reasoning.is_empty() {
+                    message.insert("reasoning_content".to_owned(), json!(reasoning));
                 }
                 called = tool_calls.iter().map(|call| call.name.as_str()).collect();
                 if !tool_calls.is_empty() {
-                    // Arguments as an object, not as the JSON string the wire
-                    // carries: the template tests `is mapping` and would
-                    // silently render no parameters at all for a string.
-                    // llama.cpp's `func_args_not_string`.
-                    message.insert(
-                        "tool_calls".to_owned(),
-                        Value::Array(
-                            tool_calls
-                                .iter()
-                                .map(|call| {
-                                    json!({
-                                        "type": "function",
-                                        "function": {
-                                            "name": call.name,
-                                            "arguments": Value::Object(call.arguments.clone()),
-                                        },
-                                    })
-                                })
-                                .collect(),
-                        ),
-                    );
+                    let ids = ids_of(index, tool_calls.len());
+                    let calls = tool_calls.iter().enumerate().map(|(at, call)| {
+                        // Arguments as an object, not as the JSON string the
+                        // wire carries: the template tests `is mapping` and
+                        // would silently render no parameters at all for a
+                        // string. llama.cpp's `func_args_not_string`.
+                        let mut wrapper = json!({
+                            "type": "function",
+                            "function": {
+                                "name": call.name,
+                                "arguments": Value::Object(call.arguments.clone()),
+                            },
+                        });
+                        if let Some(ids) = &ids {
+                            wrapper["id"] = json!(ids[at]);
+                        }
+                        wrapper
+                    });
+                    message.insert("tool_calls".to_owned(), calls.collect());
                 }
                 messages.push(Value::Object(message));
             }
             Turn::ToolResults(results) => {
-                for (index, result) in results.iter().enumerate() {
+                // The request's images follow the order its results came in,
+                // so results that carry any keep it.
+                let marked = |result: &String| {
+                    result.contains(super::vision::IMAGE_MARKER)
+                        || result.contains(super::video::VIDEO_MARKER)
+                };
+                let ids = ids_of(index, results.len()).filter(|_| !results.iter().any(marked));
+                for (at, result) in results.iter().enumerate() {
                     let mut message = Map::new();
                     message.insert("role".to_owned(), json!("tool"));
-                    if let (true, Some(name)) = (name_results, called.get(index)) {
+                    if let (true, Some(name)) = (shape.named_results, called.get(at)) {
                         message.insert("name".to_owned(), json!(name));
                     }
-                    message.insert("content".to_owned(), content_of(result, image_parts));
+                    if let Some(ids) = &ids {
+                        message.insert("tool_call_id".to_owned(), json!(ids[at]));
+                    }
+                    message.insert("content".to_owned(), content_of(result, shape));
                     messages.push(Value::Object(message));
                 }
             }
@@ -369,5 +518,7 @@ fn messages(conversation: &Conversation, name_results: bool, image_parts: bool) 
     messages
 }
 
+#[cfg(test)]
+pub(crate) mod arg_tags_tests;
 #[cfg(test)]
 mod tests;

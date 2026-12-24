@@ -1,3 +1,5 @@
+use llmcuda_grammar::CallSyntax;
+
 use super::*;
 
 #[test]
@@ -10,6 +12,61 @@ fn ifm_calls_survive_every_stream_split() {
             vec![call("get_weather", json!({"city":"台北","days":3}))],
             "split {split}"
         );
+    }
+}
+
+fn arg_tags() -> CallSyntax {
+    CallSyntax::arg_tags(":t")
+}
+
+/// All the text of a tagged reply that arrives in these pieces, and its
+/// calls.
+fn tagged(pieces: &[&str]) -> (String, Vec<ToolEvent>) {
+    let mut parser = ToolCallParser::of(&arg_tags(), &[weather_tool()]);
+    let mut text = String::new();
+    let mut calls = events(&mut parser, pieces);
+    calls.retain(|event| match event {
+        ToolEvent::Text(piece) => {
+            text.push_str(piece);
+            false
+        }
+        ToolEvent::Call(_) => true,
+    });
+    (text, calls)
+}
+
+#[test]
+fn tagged_calls_survive_every_stream_split() {
+    let raw = "Look.\n<tool_calls:t><tool_call:t>get_weather<arg_key:t>city</arg_key:t><arg_value:t> 台北\n</arg_value></arg_value:t><arg_key:t>days</arg_key:t><arg_value:t>3</arg_value:t></tool_call:t><tool_call:t>get_weather<arg_key:t>city</arg_key:t><arg_value:t>007</arg_value:t></tool_call:t></tool_calls:t>";
+    let expected = [
+        call(
+            "get_weather",
+            json!({ "city": " 台北\n</arg_value>", "days": 3 }),
+        ),
+        call("get_weather", json!({ "city": "007" })),
+    ];
+    for split in (0..=raw.len()).filter(|&at| raw.is_char_boundary(at)) {
+        let (text, calls) = tagged(&[&raw[..split], &raw[split..]]);
+        assert_eq!(text, "Look.\n", "split {split}");
+        assert_eq!(calls, expected, "split {split}");
+    }
+}
+
+/// What is not a call of an offered tool is the reply's text, its tags with
+/// it. Only the tag around several calls is dropped, as IFM's is.
+#[test]
+fn malformed_tagged_calls_remain_text() {
+    for raw in [
+        "<tool_call:t>unknown</tool_call:t>",
+        "<tool_call:t>get_weather<arg_key:t>city</arg_key:t></tool_call:t>",
+        "<tool_call:t>get_weather<arg_key:t>city</arg_key:t><arg_value:t>x",
+        "<tool_call>get_weather</tool_call>",
+        "<tool_call><function=get_weather></function></tool_call>",
+        "a <tool_calls:",
+    ] {
+        for around in ["", "<tool_calls:t>"] {
+            assert_eq!(tagged(&[around, raw]), (raw.to_owned(), Vec::new()));
+        }
     }
 }
 

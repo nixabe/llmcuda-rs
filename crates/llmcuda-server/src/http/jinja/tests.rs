@@ -4,15 +4,20 @@ use super::*;
 fn images_and_videos_become_parts_in_their_order() {
     use crate::http::video::VIDEO_MARKER;
     use crate::http::vision::IMAGE_MARKER;
+    const PARTS: Shape = Shape {
+        named_results: false,
+        image_parts: true,
+        verbatim: false,
+    };
     let text = format!("look {IMAGE_MARKER} then {VIDEO_MARKER}{IMAGE_MARKER} end");
-    let kinds: Vec<String> = content_of(&text, true)
+    let kinds: Vec<String> = content_of(&text, PARTS)
         .as_array()
         .expect("parts")
         .iter()
         .map(|p| p["type"].as_str().unwrap().to_owned())
         .collect();
     assert_eq!(kinds, ["text", "image", "text", "video", "image", "text"]);
-    assert_eq!(content_of(&text, false), json!(text.trim()));
+    assert_eq!(content_of(&text, Shape::default()), json!(text.trim()));
 }
 use crate::http::tools::{OfferedTools, ParsedToolCall};
 
@@ -497,7 +502,7 @@ fn the_model_template_matches_llama_cpp_when_requested() {
     for (name, conversation) in fixtures() {
         for thinking in [true, false] {
             let mut request = json!({
-                "messages": messages(&conversation, false, false),
+                "messages": messages(&conversation, Shape::default()),
                 "chat_template_kwargs": {"enable_thinking": thinking},
             });
             if !conversation.tools.is_empty() {

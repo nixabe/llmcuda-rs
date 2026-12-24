@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use super::super::chat::{Content, Conversation, Turn};
 use super::super::error::ApiError;
 use super::super::generate::{Finish, Generation, GenerationSpec, resolve_sampling};
-use super::super::tools::{OfferedTools, ToolCallParser};
+use super::super::tools::OfferedTools;
 use super::super::{AppState, sse_named, unix_now};
 use super::request::{DIALECT, ResponsesRequest};
 use super::respond::Envelope;
@@ -55,9 +55,9 @@ impl llmcuda_server::agent::Model for McpModel {
             &self.conversation.images,
         )
         .map_err(|e| e.payload().to_string())?;
-        let constraint =
-            super::super::tools::grammar(&self.conversation.tools, &self.state.grammar_vocab)
-                .map(|g| Box::new(llmcuda_grammar::ToolConstraint::new(g)));
+        let (tool_parser, constraint) = self
+            .state
+            .tool_calls(&self.conversation.tools, self.thinking);
         let mut generation = Generation::start(
             &self.state,
             GenerationSpec {
@@ -68,7 +68,7 @@ impl llmcuda_server::agent::Model for McpModel {
                 thinking: self.thinking,
                 trim_spans: true,
                 sampling: self.sampling,
-                tool_parser: Some(ToolCallParser::new(&self.conversation.tools)),
+                tool_parser,
                 constraint,
             },
             DIALECT,

@@ -31,6 +31,9 @@ pub(super) struct InputItem {
     namespace: Option<String>,
     #[serde(default)]
     pub(super) arguments: Option<String>,
+    /// The call a `function_call` is, or a `function_call_output` answers.
+    #[serde(default)]
+    call_id: Option<String>,
     #[serde(default)]
     pub(super) output: Option<Value>,
     /// A `reasoning` item's summary parts, which is where some producers put
@@ -137,9 +140,7 @@ impl ResponsesRequest {
     pub(super) fn conversation(&self) -> Result<Conversation, ApiError> {
         let mut conversation = Conversation {
             system: self.instructions.clone().or_else(|| self.system.clone()),
-            turns: Vec::new(),
-            tools: Vec::new(),
-            images: Vec::new(),
+            ..Conversation::default()
         };
         match &self.input {
             Input::Text(text) => conversation.turns.push(Turn::User(text.clone())),
@@ -198,6 +199,7 @@ impl ResponsesRequest {
                                     tool_calls: vec![call],
                                 });
                             }
+                            conversation.identify([item.call_id.clone()]);
                             continue;
                         }
                         Some("function_call_output") => {
@@ -218,7 +220,7 @@ impl ResponsesRequest {
                                     serde_json::to_string(other).expect("JSON values serialize"),
                                 ),
                             };
-                            conversation.push_tool_result(result);
+                            conversation.push_tool_result(result.answering(item.call_id.clone()));
                             continue;
                         }
                         // The model's own prior thinking, handed back. This is
@@ -344,6 +346,7 @@ impl ResponsesRequest {
                                     tool_calls: folded.tool_calls,
                                 });
                             }
+                            conversation.identify(folded.call_ids);
                         }
                         Some(role) => return Err(unsupported_role(DIALECT, role)),
                         None => {

@@ -13,7 +13,7 @@ use super::chat::{
 };
 use super::error::{ApiError, Dialect, parse_body};
 use super::generate::{Chunk, Collected, Finish, Generation, GenerationSpec, resolve_sampling};
-use super::tools::{OfferedTools, ToolCallParser};
+use super::tools::OfferedTools;
 use super::warn_unsupported;
 use super::{AppState, sse_named};
 use crate::tokenizer::encode_prompt;
@@ -119,8 +119,7 @@ impl MessagesRequest {
                 .transpose()
                 .map_err(|failure| ApiError::bad_request(DIALECT, failure))?,
             turns: Vec::with_capacity(self.messages.len()),
-            tools: Vec::new(),
-            images: Vec::new(),
+            ..Conversation::default()
         };
         for message in &self.messages {
             let folded = message
@@ -156,6 +155,7 @@ impl MessagesRequest {
                         content: folded.text,
                         tool_calls: folded.tool_calls,
                     });
+                    conversation.identify(folded.call_ids);
                 }
                 "tool" => {
                     for result in folded.tool_results {
@@ -168,6 +168,7 @@ impl MessagesRequest {
                         conversation.push_tool_result(ToolResult {
                             text: folded.text,
                             images: folded.images,
+                            call_id: None,
                         });
                     }
                 }
@@ -304,13 +305,7 @@ fn start(state: &AppState, request: &MessagesRequest) -> Result<Generation, ApiE
         warn_unsupported(&offered);
         conversation.tools = offered.definitions;
     }
-    let tool_parser =
-        (!conversation.tools.is_empty()).then(|| ToolCallParser::new(&conversation.tools));
-    // Offering tools means constraining output to them, exactly as
-    // llama.cpp's server does: without this the model is free to invent a
-    // parameter name the schema does not declare, and does.
-    let constraint = super::tools::grammar(&conversation.tools, &state.grammar_vocab)
-        .map(|grammar| Box::new(llmcuda_grammar::ToolConstraint::new(grammar)));
+    let (tool_parser, constraint) = state.tool_calls(&conversation.tools, thinking);
     let prompt = state.render(&conversation, thinking, DIALECT)?;
     let prompt = encode_prompt(&state.tokenizer, &prompt)
         .map_err(|error| ApiError::bad_request(DIALECT, error.to_string()))?;

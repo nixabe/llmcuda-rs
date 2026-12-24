@@ -50,13 +50,11 @@ pub use generate::SamplingDefaults;
 pub use vision::VisionServingConfig;
 
 use generate::{ClientEvent, EngineFinish};
-use markup::{BlockMarkup, HeaderMarkup};
+use llmcuda_grammar::{CallSyntax, ToolConstraint};
+use markup::{BlockMarkup, HeaderMarkup, ReasoningEnd};
 
 type ClientSender = mpsc::UnboundedSender<ClientEvent>;
 type ClientMap = Arc<Mutex<HashMap<RequestId, ClientSender>>>;
-
-/// The vocabulary entry that closes the model's reasoning span.
-const THINK_CLOSE: &str = "</think>";
 
 /// The serving defaults a request may override.
 #[derive(Debug, Clone)]
@@ -108,6 +106,10 @@ struct AppState {
     /// The id of `</think>`, looked up once so the generation path can close
     /// the reasoning span on a token comparison.
     think_close_token: Option<i32>,
+    /// The text that closes the reasoning span.
+    reasoning_end: Arc<ReasoningEnd>,
+    /// The markup the model writes tool calls in.
+    call_syntax: Arc<CallSyntax>,
     /// The block tokens of a model whose reply is a list of typed blocks
     /// (`inkling2_loop`), when the vocabulary has them.
     block_markup: Option<BlockMarkup>,
@@ -141,19 +143,36 @@ struct AppState {
 impl AppState {
     /// What serving `config` over an engine and its model's tokenizer needs.
     fn new(engine: Engine, tokenizer: Tokenizer, config: ServerConfig) -> Result<Self, String> {
-        let think_close_token = tokenizer
-            .token_to_id(THINK_CLOSE)
-            .or_else(|| tokenizer.token_to_id("</ifm|think>"))
-            .and_then(|id| i32::try_from(id).ok());
         let block_markup = BlockMarkup::from_tokenizer(&tokenizer);
         let header_markup =
             HeaderMarkup::from_template(&tokenizer, config.chat_template.as_deref());
+        // Compiled once, at startup: a template this engine cannot parse is a
+        // configuration error, not something to discover on the first request.
+        let chat_template = match config.chat_template.map(jinja::ChatTemplate::compile) {
+            None => None,
+            Some(Ok(template)) => Some(template),
+            Some(Err(failure)) if config.jinja_required => return Err(failure),
+            Some(Err(failure)) => {
+                warn!(
+                    "{failure} — rendering prompts with the built-in ChatML instead \
+                     (pass --jinja to make this a startup failure)"
+                );
+                None
+            }
+        };
+        let call_syntax = chat_template
+            .as_ref()
+            .map(|template| Arc::clone(template.call_syntax()))
+            .unwrap_or_default();
+        let reasoning_end = ReasoningEnd::of(&call_syntax);
+        let think_close_token = reasoning_end.token(&tokenizer);
         if think_close_token.is_none() && block_markup.is_none() && header_markup.is_none() {
             // Without it, everything the model emits is reported as answer text,
             // reasoning included. That is a visible quality difference, so it is
             // said out loud rather than discovered in the output.
             error!(
-                "tokenizer has no `{THINK_CLOSE}` token — reasoning will not be separated from answers"
+                "tokenizer has no `{}` token — reasoning will not be separated from answers",
+                reasoning_end.close[0]
             );
         }
         // Image expansion pivots on the pad token, and the rendered markers must
@@ -213,20 +232,6 @@ impl AppState {
                 }))
             })
             .transpose()?;
-        // Compiled once, at startup: a template this engine cannot parse is a
-        // configuration error, not something to discover on the first request.
-        let chat_template = match config.chat_template.map(jinja::ChatTemplate::compile) {
-            None => None,
-            Some(Ok(template)) => Some(template),
-            Some(Err(failure)) if config.jinja_required => return Err(failure),
-            Some(Err(failure)) => {
-                warn!(
-                    "{failure} — rendering prompts with the built-in ChatML instead \
-                     (pass --jinja to make this a startup failure)"
-                );
-                None
-            }
-        };
         let mcp = config
             .mcp_config
             .map(|path| {
@@ -248,6 +253,8 @@ impl AppState {
             submit_waiters: Arc::new(AtomicUsize::new(0)),
             api_key: config.api_key.map(Arc::from),
             think_close_token,
+            reasoning_end: Arc::new(reasoning_end),
+            call_syntax,
             block_markup,
             header_markup,
             model: Arc::from(config.model.as_str()),
@@ -266,6 +273,24 @@ impl AppState {
     /// server's own name.
     fn model_name(&self, requested: Option<String>) -> String {
         requested.unwrap_or_else(|| self.model.to_string())
+    }
+
+    /// What parses the calls of `tools` out of a reply, and what keeps the
+    /// model inside them; neither without tools. `thinking` is whether the
+    /// reply begins inside a reasoning span.
+    fn tool_calls(
+        &self,
+        tools: &[tools::ToolDefinition],
+        thinking: bool,
+    ) -> (Option<tools::ToolCallParser>, Option<Box<ToolConstraint>>) {
+        if tools.is_empty() {
+            return (None, None);
+        }
+        let syntax = &self.call_syntax;
+        (
+            Some(tools::ToolCallParser::of(syntax, tools)),
+            tools::constraint(syntax, tools, thinking, &self.grammar_vocab),
+        )
     }
 
     /// Render a conversation to the model's prompt.
@@ -612,3 +637,6 @@ pub async fn serve(
         .await
         .map_err(|error| error.to_string())
 }
+
+#[cfg(test)]
+mod tests;

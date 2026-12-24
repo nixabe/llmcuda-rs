@@ -69,9 +69,16 @@ pub(crate) enum KnownPart {
     #[serde(rename = "summary_text")]
     SummaryText { text: String },
     #[serde(rename = "tool_use")]
-    ToolUse { name: String, input: Value },
+    ToolUse {
+        #[serde(default)]
+        id: Option<String>,
+        name: String,
+        input: Value,
+    },
     #[serde(rename = "tool_result")]
     ToolResult {
+        #[serde(default)]
+        tool_use_id: Option<String>,
         #[serde(default)]
         content: Option<Value>,
     },
@@ -195,6 +202,8 @@ pub(crate) struct FoldedContent {
     pub(crate) text: String,
     pub(crate) thinking: String,
     pub(crate) tool_calls: Vec<ParsedToolCall>,
+    /// The id of each of `tool_calls`, where the block had one.
+    pub(crate) call_ids: Vec<Option<String>>,
     pub(crate) tool_results: Vec<ToolResult>,
     pub(crate) images: Vec<DecodedImage>,
 }
@@ -210,6 +219,8 @@ pub(crate) struct FoldedContent {
 pub(crate) struct ToolResult {
     pub(crate) text: String,
     pub(crate) images: Vec<DecodedImage>,
+    /// The id of the call it answers.
+    pub(crate) call_id: Option<String>,
 }
 
 impl ToolResult {
@@ -218,8 +229,14 @@ impl ToolResult {
     pub(crate) fn text(text: String) -> Self {
         Self {
             text,
-            images: Vec::new(),
+            ..Self::default()
         }
+    }
+
+    /// The same result, as the answer to the call with this id.
+    pub(crate) fn answering(mut self, call_id: Option<String>) -> Self {
+        self.call_id = call_id;
+        self
     }
 }
 
@@ -295,7 +312,7 @@ impl Content {
                 | KnownPart::ReasoningText { text: value }
                 | KnownPart::SummaryText { text: value },
             ) => (&mut folded.thinking, value.as_str()),
-            Part::Known(KnownPart::ToolUse { name, input }) => {
+            Part::Known(KnownPart::ToolUse { id, name, input }) => {
                 if name.is_empty() || name.contains(['<', '>', '\n']) {
                     return Err("tool_use needs a non-empty, renderable `name`".to_owned());
                 }
@@ -305,12 +322,17 @@ impl Content {
                     name: name.clone(),
                     arguments,
                 });
+                folded.call_ids.push(id.clone());
                 return Ok(());
             }
-            Part::Known(KnownPart::ToolResult { content }) => {
+            Part::Known(KnownPart::ToolResult {
+                tool_use_id,
+                content,
+            }) => {
+                let result = fold_tool_result(content.as_ref())?;
                 folded
                     .tool_results
-                    .push(fold_tool_result(content.as_ref())?);
+                    .push(result.answering(tool_use_id.clone()));
                 return Ok(());
             }
             Part::Known(KnownPart::ImageUrl { image_url }) => {
@@ -414,6 +436,7 @@ impl Content {
         Ok(ToolResult {
             text: folded.text,
             images: folded.images,
+            call_id: None,
         })
     }
 
@@ -475,6 +498,10 @@ pub(crate) struct Conversation {
     /// Decoded images, in the order their markers appear across the user
     /// turns — the order `expand_images` zips them back to their pads in.
     pub(crate) images: Vec<DecodedImage>,
+    /// The caller's ids of the calls of an assistant turn, and of the calls
+    /// that a turn of results answers, each beside the turn's index and in
+    /// the turn's order. See [`Self::ids_of`].
+    pub(crate) call_ids: Vec<(usize, Option<String>)>,
 }
 
 /// The template's tool-format instructions, verbatim from the GGUF's
@@ -638,6 +665,25 @@ impl Conversation {
         } else {
             self.turns.push(Turn::ToolResults(vec![result.text]));
         }
+        self.identify([result.call_id]);
+    }
+
+    /// Note the ids of the calls just added to the last turn.
+    pub(crate) fn identify(&mut self, ids: impl IntoIterator<Item = Option<String>>) {
+        let turn = self.turns.len().saturating_sub(1);
+        self.call_ids.extend(ids.into_iter().map(|id| (turn, id)));
+    }
+
+    /// The ids of turn `index`'s `count` calls or results, if the caller
+    /// gave every one of them.
+    pub(crate) fn ids_of(&self, index: usize, count: usize) -> Option<Vec<&str>> {
+        let ids: Option<Vec<&str>> = self
+            .call_ids
+            .iter()
+            .filter(|(turn, _)| *turn == index)
+            .map(|(_, id)| id.as_deref())
+            .collect();
+        ids.filter(|ids| ids.len() == count)
     }
 }
 

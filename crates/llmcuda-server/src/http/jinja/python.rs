@@ -204,6 +204,7 @@ pub(super) fn python_method(
             };
             Ok(JinjaValue::from(parts))
         }
+        "format" => format(text()?, args).map(JinjaValue::from),
         "items" if object.kind() == ValueKind::Map => {
             let mut pairs = Vec::new();
             for key in object.try_iter()? {
@@ -226,6 +227,36 @@ pub(super) fn python_method(
             format!("this engine has no `{other}` method for chat templates"),
         )),
     }
+}
+
+/// `str.format` with arguments by position: `{}` takes the next one. A field
+/// that names one or formats it is refused rather than left in the prompt.
+fn format(text: &str, args: &[JinjaValue]) -> Result<String, Error> {
+    let refuse = |what: String| Error::new(ErrorKind::InvalidOperation, what);
+    let mut args = args.iter();
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if !matches!(ch, '{' | '}') {
+            out.push(ch);
+            continue;
+        }
+        match (ch, chars.next()) {
+            (_, Some(next)) if next == ch => out.push(ch),
+            ('{', Some('}')) => {
+                let arg = args.next().ok_or_else(|| {
+                    refuse(format!("`format` has too few arguments for `{text}`"))
+                })?;
+                out.push_str(&prompt_string(arg.clone()));
+            }
+            _ => {
+                return Err(refuse(format!(
+                    "`format` takes only plain `{{}}` fields here, not those of `{text}`"
+                )));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Python's `strip` family: a set of characters to remove, or whitespace.

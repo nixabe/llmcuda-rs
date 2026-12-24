@@ -341,3 +341,27 @@ fn every_close_block_event_names_itself_in_type() {
         }
     }
 }
+
+/// A template that finds a result's call by its id is given the ids.
+#[test]
+fn calls_and_results_keep_their_ids() {
+    let request: MessagesRequest = serde_json::from_value(json!({
+        "max_tokens": 1,
+        "messages": [
+            { "role": "user", "content": "x" },
+            { "role": "assistant", "content": [
+                { "type": "text", "text": "Look." },
+                { "type": "tool_use", "id": "a", "name": "f", "input": {} },
+                { "type": "tool_use", "id": "b", "name": "f", "input": {} },
+            ] },
+            { "role": "user", "content": [
+                { "type": "tool_result", "tool_use_id": "b", "content": "rb" },
+                { "type": "tool_result", "tool_use_id": "a", "content": "ra" },
+            ] },
+        ],
+    }))
+    .expect("a request");
+    let conversation = request.conversation().expect("a conversation");
+    assert_eq!(conversation.ids_of(1, 2), Some(vec!["a", "b"]));
+    assert_eq!(conversation.ids_of(2, 2), Some(vec!["b", "a"]));
+}

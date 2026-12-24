@@ -1,11 +1,54 @@
 //! The markup of a model's reply: what separates its reasoning from its
-//! answer, for the models that say so in typed blocks or in messages.
+//! answer, for the models that say so in typed blocks, in messages, or with
+//! a closing tag.
 
+use llmcuda_grammar::CallSyntax;
 use tokenizers::Tokenizer;
 
 fn token_id(tokenizer: &Tokenizer, token: &str) -> Option<i32> {
     let id = tokenizer.token_to_id(token)?;
     i32::try_from(id).ok()
+}
+
+/// What ends the reasoning span of a model that writes it between tags.
+#[derive(Debug)]
+pub(crate) struct ReasoningEnd {
+    /// The closing tag, in every spelling it may have.
+    pub(crate) close: Vec<String>,
+    /// What opens a tool call, for a model whose reasoning a call ends too:
+    /// the call is not part of either span.
+    pub(crate) call: Vec<String>,
+}
+
+impl ReasoningEnd {
+    /// For a model that writes its calls this way. Qwen's and IFM's
+    /// reasoning ends at a call, as in llama.cpp's parser of that format;
+    /// that of the models with [`CallSyntax::ArgTags`] only at its closing
+    /// tag, as in llama.cpp's and vLLM's (`hy_v4_reasoning_parser.py`).
+    pub(crate) fn of(syntax: &CallSyntax) -> Self {
+        let own = |texts: &[&str]| texts.iter().map(|&text| text.to_owned()).collect();
+        match syntax {
+            CallSyntax::Xml => Self {
+                close: own(&["</think>", "</ifm|think>"]),
+                call: own(&["<tool_call>", "<ifm|tool_calls>", "<ifm|tool_call>"]),
+            },
+            CallSyntax::ArgTags(tags) => Self {
+                close: vec![tags.think.close.clone()],
+                call: Vec::new(),
+            },
+        }
+    }
+
+    /// The vocabulary entry of the closing tag.
+    pub(crate) fn token(&self, tokenizer: &Tokenizer) -> Option<i32> {
+        self.close.iter().find_map(|tag| token_id(tokenizer, tag))
+    }
+
+    /// Where the first of `ends` begins in `text`, and its length.
+    pub(crate) fn find(ends: &[String], text: &str) -> Option<(usize, usize)> {
+        ends.iter()
+            .find_map(|end| text.find(end.as_str()).map(|at| (at, end.len())))
+    }
 }
 
 /// The tokens that frame an Inkling reply. The model writes its own turn as

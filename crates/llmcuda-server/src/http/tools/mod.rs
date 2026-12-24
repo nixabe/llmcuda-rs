@@ -26,6 +26,9 @@
 //! occasionally omits the `<tool_call>` line. Matching only known names is
 //! what keeps prose like `#include <functional>` from being eaten.
 //!
+//! `hy_v4`'s template writes calls in other markup, which
+//! [`llmcuda_grammar::CallSyntax`] describes; the typing is the same.
+//!
 //! A block that does not parse is returned to the client as plain text
 //! rather than dropped: the caller can at least see what the model said.
 
@@ -41,6 +44,6 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 
 pub(crate) use call::parse_atem_call;
-pub(crate) use definition::{OfferedTools, ToolDefinition, grammar};
+pub(crate) use definition::{OfferedTools, ToolDefinition, constraint};
 pub(crate) use llmcuda_server::sandbox::ToolCall as ParsedToolCall;
 pub(crate) use parser::{ToolCallParser, ToolEvent};

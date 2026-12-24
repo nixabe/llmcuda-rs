@@ -54,6 +54,7 @@ fn a_single_question_renders_the_documented_chatml() {
         turns: vec![user("Hi")],
         tools: Vec::new(),
         images: Vec::new(),
+        call_ids: Vec::new(),
     };
     assert_eq!(
         conversation.render(true),
@@ -70,6 +71,7 @@ fn thinking_off_hands_back_a_closed_empty_think_block() {
         turns: vec![user("Hi")],
         tools: Vec::new(),
         images: Vec::new(),
+        call_ids: Vec::new(),
     };
     assert_eq!(
         conversation.render(false),
@@ -87,6 +89,7 @@ fn reasoning_before_the_last_question_is_dropped() {
         turns: vec![user("First"), assistant("pondering", "One"), user("Second")],
         tools: Vec::new(),
         images: Vec::new(),
+        call_ids: Vec::new(),
     };
     let rendered = conversation.render(true);
     assert!(
@@ -103,6 +106,7 @@ fn reasoning_after_the_last_question_is_replayed() {
         turns: vec![user("First"), assistant("pondering", "One")],
         tools: Vec::new(),
         images: Vec::new(),
+        call_ids: Vec::new(),
     };
     assert!(
         conversation
@@ -118,6 +122,7 @@ fn an_empty_system_message_adds_no_turn() {
         turns: vec![user("Hi")],
         tools: Vec::new(),
         images: Vec::new(),
+        call_ids: Vec::new(),
     };
     assert!(!conversation.render(true).contains("system"));
 }
@@ -174,6 +179,7 @@ fn tools_render_the_templates_system_section_with_the_system_text_after() {
         turns: vec![user("Hi")],
         tools: vec![weather_tool()],
         images: Vec::new(),
+        call_ids: Vec::new(),
     };
     let rendered = conversation.render(true);
     let expected_open = "<|im_start|>system\n# Tools\n\nYou have access to the following \
@@ -203,6 +209,7 @@ fn a_replayed_tool_call_renders_the_function_parameter_markup() {
         ],
         tools: vec![weather_tool()],
         images: Vec::new(),
+        call_ids: Vec::new(),
     };
     let rendered = conversation.render(true);
     // Empty content: the call follows the header with no blank line. The
@@ -236,6 +243,7 @@ fn a_call_after_content_gets_a_blank_line_and_parallel_calls_one_newline() {
         ],
         tools: Vec::new(),
         images: Vec::new(),
+        call_ids: Vec::new(),
     };
     let rendered = conversation.render(true);
     assert!(
@@ -259,6 +267,7 @@ fn consecutive_tool_results_share_one_user_turn() {
         ],
         tools: Vec::new(),
         images: Vec::new(),
+        call_ids: Vec::new(),
     };
     let rendered = conversation.render(true);
     assert!(
@@ -288,6 +297,7 @@ fn tool_results_do_not_count_as_the_last_query() {
         ],
         tools: Vec::new(),
         images: Vec::new(),
+        call_ids: Vec::new(),
     };
     assert!(
         conversation.render(true).contains("let me check"),
@@ -564,6 +574,7 @@ fn turn_system_renders_system_chatml() {
         ],
         tools: Vec::new(),
         images: Vec::new(),
+        call_ids: Vec::new(),
     };
     assert!(
         conv.render(true)

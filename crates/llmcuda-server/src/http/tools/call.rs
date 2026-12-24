@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use llmcuda_grammar::ArgTags;
 use llmcuda_server::sandbox::ToolCall as ParsedToolCall;
 use serde_json::{Map, Value};
 
@@ -148,25 +149,64 @@ pub(super) fn parse_ifm_call(
             arguments: value.get("arguments")?.as_object()?.clone(),
         });
     }
-    let end = raw.find('<').unwrap_or(raw.len());
+    let tags = KeyedTags {
+        key: ("<ifm|arg_key>", "</ifm|arg_key>"),
+        kind: Some(("<ifm|arg_type>", "</ifm|arg_type>")),
+        value: ("<ifm|arg_value>", "</ifm|arg_value>"),
+    };
+    parse_keyed_call(raw, tags, schemas)
+}
+
+/// The inside of one [`CallSyntax::ArgTags`](llmcuda_grammar::CallSyntax)
+/// call: `NAME<arg_key>KEY</arg_key><arg_value>VALUE</arg_value>..`.
+pub(super) fn parse_arg_tags_call(
+    raw: &str,
+    tags: &ArgTags,
+    schemas: &HashMap<String, HashMap<String, bool>>,
+) -> Option<ParsedToolCall> {
+    let tags = KeyedTags {
+        key: (&tags.key.open, &tags.key.close),
+        kind: None,
+        value: (&tags.value.open, &tags.value.close),
+    };
+    parse_keyed_call(raw, tags, schemas)
+}
+
+/// What is around a call's keys and values, `(open, close)` each.
+struct KeyedTags<'a> {
+    key: (&'a str, &'a str),
+    /// The type some models write between the two, which may be left out.
+    kind: Option<(&'a str, &'a str)>,
+    value: (&'a str, &'a str),
+}
+
+/// A name and its tagged keys and values, whitespace between the tags
+/// allowed. Values are typed as in [`parse_call`].
+fn parse_keyed_call(
+    raw: &str,
+    tags: KeyedTags<'_>,
+    schemas: &HashMap<String, HashMap<String, bool>>,
+) -> Option<ParsedToolCall> {
+    /// What is between a pair of tags `text` begins with, and what follows.
+    fn between<'a>(text: &'a str, (open, close): (&str, &str)) -> Option<(&'a str, &'a str)> {
+        text.trim_start().strip_prefix(open)?.split_once(close)
+    }
+    let end = raw.find(tags.key.0).unwrap_or(raw.len());
     let name = raw[..end].trim();
     let types = schemas.get(name)?;
     let mut rest = &raw[end..];
     let mut arguments = Map::new();
     while !rest.trim().is_empty() {
-        rest = rest.trim_start().strip_prefix("<ifm|arg_key>")?;
-        let end = rest.find("</ifm|arg_key>")?;
-        let key = rest[..end].trim().to_owned();
+        let (key, after) = between(rest, tags.key)?;
+        let key = key.trim().to_owned();
         if key.is_empty() {
             return None;
         }
-        rest = rest[end + "</ifm|arg_key>".len()..].trim_start();
-        if let Some(after) = rest.strip_prefix("<ifm|arg_type>") {
-            rest = &after[after.find("</ifm|arg_type>")? + "</ifm|arg_type>".len()..];
-        }
-        rest = rest.trim_start().strip_prefix("<ifm|arg_value>")?;
-        let end = rest.find("</ifm|arg_value>")?;
-        let value = &rest[..end];
+        let after = tags
+            .kind
+            .and_then(|kind| between(after, kind))
+            .map_or(after, |(_, after)| after);
+        let (value, after) = between(after, tags.value)?;
         let value = if types.get(&key) == Some(&true) {
             Value::String(value.to_owned())
         } else {
@@ -175,7 +215,7 @@ pub(super) fn parse_ifm_call(
         if arguments.insert(key, value).is_some() {
             return None;
         }
-        rest = &rest[end + "</ifm|arg_value>".len()..];
+        rest = after;
     }
     Some(ParsedToolCall {
         name: name.to_owned(),

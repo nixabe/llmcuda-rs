@@ -21,8 +21,8 @@
 //! Hugging Face chat templates are written against Python's Jinja, and call
 //! Python's own string methods — `startswith`, `endswith`, `split`, `strip`.
 //! Jinja proper has none of those, so they are supplied here through
-//! minijinja's unknown-method hook. llama.cpp's `common/jinja` implements
-//! them too, for the same reason.
+//! minijinja's unknown-method hook ([`python`]). llama.cpp's `common/jinja`
+//! implements them too, for the same reason.
 //!
 //! # What the template is given
 //!
@@ -33,14 +33,18 @@
 //! (`func_args_not_string`), and an assistant turn that only called tools
 //! still carries a `content` (`requires_non_null_content`).
 
+mod python;
+
 use std::sync::Arc;
 
-use minijinja::value::{Kwargs, Value as JinjaValue, ValueKind};
-use minijinja::{Environment, Error, ErrorKind, State, context};
+use minijinja::value::Value as JinjaValue;
+use minijinja::{Environment, Error, ErrorKind, context};
 use serde_json::{Map, Value, json};
 use tracing::warn;
 
 use super::chat::{Conversation, Turn};
+pub(crate) use python::prompt_json;
+use python::{prompt_string, prompt_tojson, python_method};
 
 /// A compiled `tokenizer.chat_template`, ready to render prompts.
 pub(crate) struct ChatTemplate {
@@ -253,142 +257,6 @@ impl ChatTemplate {
     }
 }
 
-struct PromptJsonFormatter;
-
-fn prompt_string(value: JinjaValue) -> String {
-    match value.kind() {
-        ValueKind::None => "None".to_owned(),
-        ValueKind::Bool => if value.is_true() { "True" } else { "False" }.to_owned(),
-        _ => value.to_string(),
-    }
-}
-
-impl serde_json::ser::Formatter for PromptJsonFormatter {
-    fn begin_array_value<W: std::io::Write + ?Sized>(
-        &mut self,
-        writer: &mut W,
-        first: bool,
-    ) -> std::io::Result<()> {
-        if first {
-            Ok(())
-        } else {
-            writer.write_all(b", ")
-        }
-    }
-
-    fn begin_object_key<W: std::io::Write + ?Sized>(
-        &mut self,
-        writer: &mut W,
-        first: bool,
-    ) -> std::io::Result<()> {
-        if first {
-            Ok(())
-        } else {
-            writer.write_all(b", ")
-        }
-    }
-
-    fn begin_object_value<W: std::io::Write + ?Sized>(
-        &mut self,
-        writer: &mut W,
-    ) -> std::io::Result<()> {
-        writer.write_all(b": ")
-    }
-}
-
-/// Default JSON spelling observed in llama.cpp's `/apply-template` output.
-pub(crate) fn prompt_json(value: &impl serde::Serialize) -> Result<String, serde_json::Error> {
-    let mut bytes = Vec::new();
-    value.serialize(&mut serde_json::Serializer::with_formatter(
-        &mut bytes,
-        PromptJsonFormatter,
-    ))?;
-    Ok(String::from_utf8(bytes).expect("JSON serialization emits UTF-8"))
-}
-
-fn prompt_tojson(
-    value: JinjaValue,
-    indent: Option<usize>,
-    kwargs: Kwargs,
-) -> Result<JinjaValue, Error> {
-    let indent = indent.or(kwargs.get("indent")?);
-    // Python's json.dumps keywords, as llama.cpp's `common/jinja` takes them.
-    let sort_keys: Option<bool> = kwargs.get("sort_keys")?;
-    let separators: Option<Vec<String>> = kwargs.get("separators")?;
-    let _ensure_ascii: Option<bool> = kwargs.get("ensure_ascii")?;
-    kwargs.assert_all_used()?;
-    if sort_keys == Some(true) || separators.is_some() {
-        let (item, key) = match separators.as_deref() {
-            Some([item, key]) => (item.as_str(), key.as_str()),
-            Some(_) => {
-                return Err(Error::new(
-                    ErrorKind::InvalidOperation,
-                    "tojson separators must be (item, key)",
-                ));
-            }
-            None => (", ", ": "),
-        };
-        let value = serde_json::to_value(&value).map_err(|error| {
-            Error::new(ErrorKind::InvalidOperation, "cannot serialize prompt JSON")
-                .with_source(error)
-        })?;
-        let mut out = String::new();
-        write_json(&value, sort_keys == Some(true), item, key, &mut out);
-        return Ok(JinjaValue::from_safe_string(out));
-    }
-    let encoded = if let Some(indent) = indent {
-        let mut bytes = Vec::new();
-        let spaces = " ".repeat(indent);
-        let mut serializer = serde_json::Serializer::with_formatter(
-            &mut bytes,
-            serde_json::ser::PrettyFormatter::with_indent(spaces.as_bytes()),
-        );
-        serde::Serialize::serialize(&value, &mut serializer)
-            .map(|()| String::from_utf8(bytes).expect("JSON serialization emits UTF-8"))
-    } else {
-        prompt_json(&value)
-    };
-    encoded.map(JinjaValue::from_safe_string).map_err(|error| {
-        Error::new(ErrorKind::InvalidOperation, "cannot serialize prompt JSON").with_source(error)
-    })
-}
-
-/// JSON with chosen separators and, when asked, every object's keys in
-/// byte order at every depth: `json.dumps(sort_keys=True, separators=..)`.
-/// Strings are escaped as serde_json escapes them, which leaves non-ASCII
-/// and HTML characters alone.
-fn write_json(value: &Value, sort: bool, item: &str, key: &str, out: &mut String) {
-    match value {
-        Value::Array(items) => {
-            out.push('[');
-            for (index, element) in items.iter().enumerate() {
-                if index > 0 {
-                    out.push_str(item);
-                }
-                write_json(element, sort, item, key, out);
-            }
-            out.push(']');
-        }
-        Value::Object(map) => {
-            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
-            if sort {
-                entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-            }
-            out.push('{');
-            for (index, (name, element)) in entries.into_iter().enumerate() {
-                if index > 0 {
-                    out.push_str(item);
-                }
-                out.push_str(&Value::String(name.clone()).to_string());
-                out.push_str(key);
-                write_json(element, sort, item, key, out);
-            }
-            out.push('}');
-        }
-        scalar => out.push_str(&scalar.to_string()),
-    }
-}
-
 /// A user or tool message's content for the template: its text, or - for a
 /// template that renders images from content parts - the text cut at each
 /// image or video into a list of text, image and video parts, in order.
@@ -499,99 +367,6 @@ fn messages(conversation: &Conversation, name_results: bool, image_parts: bool) 
         }
     }
     messages
-}
-
-/// Python's string and mapping methods, which Jinja itself does not define.
-fn python_method(
-    _state: &State,
-    object: &JinjaValue,
-    name: &str,
-    args: &[JinjaValue],
-) -> Result<JinjaValue, Error> {
-    let text = || -> Result<&str, Error> {
-        object.as_str().ok_or_else(|| {
-            Error::new(
-                ErrorKind::InvalidOperation,
-                format!("`{name}` called on a value that is not a string"),
-            )
-        })
-    };
-    let cut = |index: usize| args.get(index).and_then(JinjaValue::as_str);
-    let needle = |index: usize| -> Result<&str, Error> {
-        cut(index).ok_or_else(|| {
-            Error::new(
-                ErrorKind::InvalidOperation,
-                format!("`{name}` needs a string argument"),
-            )
-        })
-    };
-    match name {
-        "startswith" => Ok(JinjaValue::from(text()?.starts_with(needle(0)?))),
-        "endswith" => Ok(JinjaValue::from(text()?.ends_with(needle(0)?))),
-        "strip" => Ok(JinjaValue::from(trim(text()?, cut(0), true, true))),
-        "lstrip" => Ok(JinjaValue::from(trim(text()?, cut(0), true, false))),
-        "rstrip" => Ok(JinjaValue::from(trim(text()?, cut(0), false, true))),
-        "upper" => Ok(JinjaValue::from(text()?.to_uppercase())),
-        "lower" => Ok(JinjaValue::from(text()?.to_lowercase())),
-        "split" => {
-            let parts: Vec<JinjaValue> = match cut(0) {
-                Some(separator) => text()?
-                    .split(separator)
-                    .map(|part| JinjaValue::from(part.to_owned()))
-                    .collect(),
-                None => text()?
-                    .split_whitespace()
-                    .map(|part| JinjaValue::from(part.to_owned()))
-                    .collect(),
-            };
-            Ok(JinjaValue::from(parts))
-        }
-        "items" if object.kind() == ValueKind::Map => {
-            let mut pairs = Vec::new();
-            for key in object.try_iter()? {
-                let value = object.get_item(&key)?;
-                pairs.push(JinjaValue::from(vec![key, value]));
-            }
-            Ok(JinjaValue::from(pairs))
-        }
-        "get" if object.kind() == ValueKind::Map => {
-            let key = args.first().cloned().unwrap_or(JinjaValue::UNDEFINED);
-            let found = object.get_item(&key).unwrap_or(JinjaValue::UNDEFINED);
-            Ok(if found.is_undefined() {
-                args.get(1).cloned().unwrap_or(JinjaValue::from(()))
-            } else {
-                found
-            })
-        }
-        other => Err(Error::new(
-            ErrorKind::UnknownMethod,
-            format!("this engine has no `{other}` method for chat templates"),
-        )),
-    }
-}
-
-/// Python's `strip` family: a set of characters to remove, or whitespace.
-fn trim(text: &str, chars: Option<&str>, start: bool, end: bool) -> String {
-    let mut slice = text;
-    match chars {
-        Some(chars) => {
-            if start {
-                slice = slice.trim_start_matches(|ch| chars.contains(ch));
-            }
-            if end {
-                slice = slice.trim_end_matches(|ch| chars.contains(ch));
-            }
-        }
-        None => {
-            if start {
-                slice = slice.trim_start();
-            }
-            if end {
-                slice = slice.trim_end();
-            }
-        }
-    }
-    slice.to_owned()
 }
 
 #[cfg(test)]

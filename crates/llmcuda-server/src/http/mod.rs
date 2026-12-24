@@ -22,6 +22,7 @@ mod decide;
 mod error;
 mod generate;
 mod jinja;
+mod markup;
 mod mcp;
 mod openai;
 mod responses;
@@ -49,6 +50,7 @@ pub use generate::SamplingDefaults;
 pub use vision::VisionServingConfig;
 
 use generate::{ClientEvent, EngineFinish};
+use markup::{BlockMarkup, HeaderMarkup};
 
 type ClientSender = mpsc::UnboundedSender<ClientEvent>;
 type ClientMap = Arc<Mutex<HashMap<RequestId, ClientSender>>>;
@@ -137,6 +139,129 @@ struct AppState {
 }
 
 impl AppState {
+    /// What serving `config` over an engine and its model's tokenizer needs.
+    fn new(engine: Engine, tokenizer: Tokenizer, config: ServerConfig) -> Result<Self, String> {
+        let think_close_token = tokenizer
+            .token_to_id(THINK_CLOSE)
+            .or_else(|| tokenizer.token_to_id("</ifm|think>"))
+            .and_then(|id| i32::try_from(id).ok());
+        let block_markup = BlockMarkup::from_tokenizer(&tokenizer);
+        let header_markup =
+            HeaderMarkup::from_template(&tokenizer, config.chat_template.as_deref());
+        if think_close_token.is_none() && block_markup.is_none() && header_markup.is_none() {
+            // Without it, everything the model emits is reported as answer text,
+            // reasoning included. That is a visible quality difference, so it is
+            // said out loud rather than discovered in the output.
+            error!(
+                "tokenizer has no `{THINK_CLOSE}` token — reasoning will not be separated from answers"
+            );
+        }
+        // Image expansion pivots on the pad token, and the rendered markers must
+        // tokenize as the single ids the model was trained on — a vocabulary
+        // without them cannot serve images correctly, so that fails startup
+        // rather than every request.
+        let vision = config
+            .vision
+            .map(|serving| {
+                let markup = serving.images.markup();
+                let (around, pad) = (markup.around, markup.pad);
+                for spelling in around {
+                    if tokenizer.token_to_id(spelling).is_none() {
+                        return Err(format!(
+                            "--mmproj was given, but the tokenizer has no `{spelling}` token"
+                        ));
+                    }
+                }
+                let image_pad = tokenizer.token_to_id(pad).ok_or_else(|| {
+                    format!("--mmproj was given, but the tokenizer has no `{pad}` token")
+                })?;
+                let id = |spelling: &str| {
+                    tokenizer.token_to_id(spelling).ok_or_else(|| {
+                        format!("--mmproj was given, but the tokenizer has no `{spelling}` token")
+                    })
+                };
+                let wrap = match markup.wrap {
+                    Some((start, end)) => Some((id(start)?, id(end)?)),
+                    None => None,
+                };
+                // A video's markup must be the vocabulary's own tokens as
+                // images' is.
+                let video = match serving.images.video().map(|video| video.markup()) {
+                    Some(markup) => {
+                        id(markup.separator)?;
+                        let stamps = tokenizer.clone();
+                        Some(vision::VideoMarkup {
+                            pad: id(markup.pad)?,
+                            start: id(markup.start)?,
+                            end: id(markup.end)?,
+                            stamp: Arc::new(move |text: &str| {
+                                stamps
+                                    .encode(text, false)
+                                    .map(|e| e.get_ids().to_vec())
+                                    .unwrap_or_default()
+                            }),
+                        })
+                    }
+                    None => None,
+                };
+                Ok(Arc::new(vision::VisionServing {
+                    images: serving.images,
+                    max_tokens: serving.max_tokens,
+                    image_pad,
+                    wrap,
+                    video,
+                }))
+            })
+            .transpose()?;
+        // Compiled once, at startup: a template this engine cannot parse is a
+        // configuration error, not something to discover on the first request.
+        let chat_template = match config.chat_template.map(jinja::ChatTemplate::compile) {
+            None => None,
+            Some(Ok(template)) => Some(template),
+            Some(Err(failure)) if config.jinja_required => return Err(failure),
+            Some(Err(failure)) => {
+                warn!(
+                    "{failure} — rendering prompts with the built-in ChatML instead \
+                     (pass --jinja to make this a startup failure)"
+                );
+                None
+            }
+        };
+        let mcp = config
+            .mcp_config
+            .map(|path| {
+                if config.api_key.as_ref().is_none_or(|key| key.is_empty()) {
+                    return Err("MCP execution requires --api-key".to_owned());
+                }
+                let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+                let config =
+                    serde_json::from_slice(&bytes).map_err(|e| format!("MCP config: {e}"))?;
+                llmcuda_mcp::Registry::new(config).map_err(|e| e.to_string())
+            })
+            .transpose()?;
+        Ok(Self {
+            mcp,
+            engine: Arc::new(engine),
+            tokenizer: Arc::new(tokenizer),
+            clients: Arc::new(Mutex::new(HashMap::new())),
+            next_id: Arc::new(AtomicU64::new(1)),
+            submit_waiters: Arc::new(AtomicUsize::new(0)),
+            api_key: config.api_key.map(Arc::from),
+            think_close_token,
+            block_markup,
+            header_markup,
+            model: Arc::from(config.model.as_str()),
+            default_max_tokens: config.default_max_tokens,
+            default_reasoning: config.default_reasoning,
+            sampling_defaults: config.sampling_defaults,
+            vision,
+            grammar_vocab: config.grammar_vocab,
+            chat_template,
+            decisions: config.decisions,
+            decision_max_length: config.decision_max_length,
+        })
+    }
+
     /// The model name to echo back: whatever the caller asked for, or this
     /// server's own name.
     fn model_name(&self, requested: Option<String>) -> String {
@@ -411,88 +536,6 @@ fn worker_loop(state: AppState, worker: WorkerId) {
     }
 }
 
-/// The tokens that frame an Inkling reply. The model writes its own turn as
-/// blocks, each `<|message_model|>`, a content-type token, the content, and
-/// `<|end_message|>`:
-///
-/// ```text
-/// <|message_model|><|content_thinking|>...<|end_message|>
-/// <|message_model|><|content_text|>...<|end_message|>
-/// ```
-///
-/// so reasoning and answer are told apart by which block the text is in, not
-/// by a closing tag. (llama.cpp `common/parsers/inkling.cpp`,
-/// `common_chat_params_init_inkling`.)
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct BlockMarkup {
-    pub(crate) header: i32,
-    pub(crate) thinking: i32,
-    pub(crate) text: i32,
-    pub(crate) end: i32,
-    /// Opens a tool call's JSON body; the block's header carries the
-    /// function's name before it.
-    pub(crate) invoke: Option<i32>,
-}
-
-impl BlockMarkup {
-    fn from_tokenizer(tokenizer: &Tokenizer) -> Option<Self> {
-        let id = |token: &str| {
-            tokenizer
-                .token_to_id(token)
-                .and_then(|id| i32::try_from(id).ok())
-        };
-        Some(Self {
-            header: id("<|message_model|>")?,
-            thinking: id("<|content_thinking|>")?,
-            text: id("<|content_text|>")?,
-            end: id("<|end_message|>")?,
-            invoke: id("<|content_invoke_tool_json|>"),
-        })
-    }
-}
-
-/// The tokens that frame a `muse-glimmer` reply. The model writes its turn
-/// as messages, each a header naming a recipient, `<|message|>`, the
-/// content, and `<|eom|>` — or `<|eot|>`, which ends the turn:
-///
-/// ```text
-/// <|start|>assistant to=self<|message|>...<|eom|>
-/// <|start|>assistant to=user<|message|>...<|eot|>
-/// <|start|>assistant to=NAME<|message|><atem:function_calls>...<|eom|>
-/// ```
-///
-/// The generation prompt ends `<|start|>assistant`, so a reply begins
-/// inside its first header. `self` is reasoning, `user` (or none) the
-/// answer, and any other recipient a tool call. (llama.cpp
-/// `common/parsers/muse-glimmer.cpp`, `common_chat_params_init_muse_glimmer`.)
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct HeaderMarkup {
-    pub(crate) start: i32,
-    pub(crate) message: i32,
-    pub(crate) eom: i32,
-}
-
-impl HeaderMarkup {
-    /// The tokens, for a template that writes messages this way: chosen by
-    /// what the template renders, not by the model's name.
-    fn from_template(tokenizer: &Tokenizer, template: Option<&str>) -> Option<Self> {
-        let template = template?;
-        if !(template.contains("<|start|>assistant to=") && template.contains("<|eom|>")) {
-            return None;
-        }
-        let id = |token: &str| {
-            tokenizer
-                .token_to_id(token)
-                .and_then(|id| i32::try_from(id).ok())
-        };
-        Some(Self {
-            start: id("<|start|>")?,
-            message: id("<|message|>")?,
-            eom: id("<|eom|>")?,
-        })
-    }
-}
-
 /// Bring up the HTTP surface over an already-loaded engine.
 pub async fn serve(
     engine: Engine,
@@ -500,123 +543,7 @@ pub async fn serve(
     address: &str,
     config: ServerConfig,
 ) -> Result<(), String> {
-    let think_close_token = tokenizer
-        .token_to_id(THINK_CLOSE)
-        .or_else(|| tokenizer.token_to_id("</ifm|think>"))
-        .and_then(|id| i32::try_from(id).ok());
-    let block_markup = BlockMarkup::from_tokenizer(&tokenizer);
-    let header_markup = HeaderMarkup::from_template(&tokenizer, config.chat_template.as_deref());
-    if think_close_token.is_none() && block_markup.is_none() && header_markup.is_none() {
-        // Without it, everything the model emits is reported as answer text,
-        // reasoning included. That is a visible quality difference, so it is
-        // said out loud rather than discovered in the output.
-        error!(
-            "tokenizer has no `{THINK_CLOSE}` token — reasoning will not be separated from answers"
-        );
-    }
-    // Image expansion pivots on the pad token, and the rendered markers must
-    // tokenize as the single ids the model was trained on — a vocabulary
-    // without them cannot serve images correctly, so that fails startup
-    // rather than every request.
-    let vision = config
-        .vision
-        .map(|serving| {
-            let markup = serving.images.markup();
-            let (around, pad) = (markup.around, markup.pad);
-            for spelling in around {
-                if tokenizer.token_to_id(spelling).is_none() {
-                    return Err(format!(
-                        "--mmproj was given, but the tokenizer has no `{spelling}` token"
-                    ));
-                }
-            }
-            let image_pad = tokenizer.token_to_id(pad).ok_or_else(|| {
-                format!("--mmproj was given, but the tokenizer has no `{pad}` token")
-            })?;
-            let id = |spelling: &str| {
-                tokenizer.token_to_id(spelling).ok_or_else(|| {
-                    format!("--mmproj was given, but the tokenizer has no `{spelling}` token")
-                })
-            };
-            let wrap = match markup.wrap {
-                Some((start, end)) => Some((id(start)?, id(end)?)),
-                None => None,
-            };
-            // A video's markup must be the vocabulary's own tokens as
-            // images' is.
-            let video = match serving.images.video().map(|video| video.markup()) {
-                Some(markup) => {
-                    id(markup.separator)?;
-                    let stamps = tokenizer.clone();
-                    Some(vision::VideoMarkup {
-                        pad: id(markup.pad)?,
-                        start: id(markup.start)?,
-                        end: id(markup.end)?,
-                        stamp: Arc::new(move |text: &str| {
-                            stamps
-                                .encode(text, false)
-                                .map(|e| e.get_ids().to_vec())
-                                .unwrap_or_default()
-                        }),
-                    })
-                }
-                None => None,
-            };
-            Ok(Arc::new(vision::VisionServing {
-                images: serving.images,
-                max_tokens: serving.max_tokens,
-                image_pad,
-                wrap,
-                video,
-            }))
-        })
-        .transpose()?;
-    // Compiled once, at startup: a template this engine cannot parse is a
-    // configuration error, not something to discover on the first request.
-    let chat_template = match config.chat_template.map(jinja::ChatTemplate::compile) {
-        None => None,
-        Some(Ok(template)) => Some(template),
-        Some(Err(failure)) if config.jinja_required => return Err(failure),
-        Some(Err(failure)) => {
-            warn!(
-                "{failure} — rendering prompts with the built-in ChatML instead \
-                 (pass --jinja to make this a startup failure)"
-            );
-            None
-        }
-    };
-    let mcp = config
-        .mcp_config
-        .map(|path| {
-            if config.api_key.as_ref().is_none_or(|key| key.is_empty()) {
-                return Err("MCP execution requires --api-key".to_owned());
-            }
-            let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-            let config = serde_json::from_slice(&bytes).map_err(|e| format!("MCP config: {e}"))?;
-            llmcuda_mcp::Registry::new(config).map_err(|e| e.to_string())
-        })
-        .transpose()?;
-    let state = AppState {
-        mcp,
-        engine: Arc::new(engine),
-        tokenizer: Arc::new(tokenizer),
-        clients: Arc::new(Mutex::new(HashMap::new())),
-        next_id: Arc::new(AtomicU64::new(1)),
-        submit_waiters: Arc::new(AtomicUsize::new(0)),
-        api_key: config.api_key.map(Arc::from),
-        think_close_token,
-        block_markup,
-        header_markup,
-        model: Arc::from(config.model.as_str()),
-        default_max_tokens: config.default_max_tokens,
-        default_reasoning: config.default_reasoning,
-        sampling_defaults: config.sampling_defaults,
-        vision,
-        grammar_vocab: config.grammar_vocab,
-        chat_template,
-        decisions: config.decisions,
-        decision_max_length: config.decision_max_length,
-    };
+    let state = AppState::new(engine, tokenizer, config)?;
     // One driver thread per worker. They share nothing but the client map
     // and the engine's shared prefix cache, so a card that is prefilling
     // does not hold up a card that only has a decode token to emit.

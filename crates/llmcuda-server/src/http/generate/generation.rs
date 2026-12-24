@@ -12,6 +12,7 @@ use tracing::debug;
 
 use super::super::AppState;
 use super::super::error::{ApiError, Dialect};
+use super::super::markup::{BlockMarkup, HeaderMarkup};
 use super::super::tools::{ParsedToolCall, ToolCallParser, ToolEvent, parse_atem_call};
 use super::events::{
     BlockState, Chunk, ClientEvent, Collected, EngineFinish, Finish, parse_block_call,
@@ -101,11 +102,11 @@ pub(crate) struct Generation {
     think_close: Option<i32>,
     /// Set for a model that frames its reply in typed blocks; then the
     /// block tokens open and close the reasoning span, and are not text.
-    blocks: Option<super::super::BlockMarkup>,
+    blocks: Option<BlockMarkup>,
     /// Set for a model that frames its reply as messages to recipients;
     /// then the message tokens open and close spans, and a header names the
     /// span the message's text belongs to.
-    headers: Option<super::super::HeaderMarkup>,
+    headers: Option<HeaderMarkup>,
     /// With tools offered to a header model: each tool's parameters and
     /// whether each is a string, which its calls' values are typed by.
     header_schemas: Option<HashMap<String, HashMap<String, bool>>>,

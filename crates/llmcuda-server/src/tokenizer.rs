@@ -47,6 +47,12 @@ const HY_V4_PATTERN: &str = concat!(
     r"|\s+",
 );
 
+// `tekken-num3`: Mistral's tekken.json split, as llama.cpp's
+// LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3 reads it (src/llama-vocab.cpp). The words
+// of `inkling2` without a contraction, and numbers in groups of three counted
+// from the right: 1234567 is 1, 234, 567.
+const TEKKEN_NUM3_PATTERN: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
 #[derive(Debug)]
 pub enum TokenizerError {
     Gguf(llmcuda_gguf::GgufError),
@@ -211,8 +217,8 @@ pub fn chat_template_from_gguf(path: &Path) -> Result<Option<String>, TokenizerE
 }
 
 /// Load the GPT-2 byte-level BPE from a GGUF file, split by its
-/// `tokenizer.ggml.pre` (`qwen35`, `qwen4`, `k2-horizon`, `inkling2`, `llama4`
-/// or `hy_v4`).
+/// `tokenizer.ggml.pre` (`qwen35`, `qwen4`, `k2-horizon`, `inkling2`, `llama4`,
+/// `hy_v4` or `tekken-num3`).
 pub fn from_gguf(path: &Path) -> Result<Tokenizer, TokenizerError> {
     from_metadata(&GgufFile::open(path)?)
 }
@@ -236,6 +242,7 @@ fn from_metadata(gguf: &GgufFile) -> Result<Tokenizer, TokenizerError> {
         // write; llama.cpp reads it without `ignore_merges`.
         Some("llama4") => (INKLING2_PATTERN, false, false),
         Some("hy_v4") => (HY_V4_PATTERN, false, false),
+        Some("tekken-num3") => (TEKKEN_NUM3_PATTERN, false, true),
         _ => {
             return Err(TokenizerError::InvalidMetadata(
                 "unsupported GGUF pre-tokenizer".into(),

@@ -2824,6 +2824,50 @@ A head's weights are summed by tile, and the sink's added last. Summed by
 warp, a head's order depended on where in the block it stood, and a card's
 run of the heads was the whole's only as far as rounding hid it.
 
+## `moe_low`: a low-bit expert is its unpacking, so unpack into the operand
+
+`moe_low` runs routed experts in IQ2_XXS to IQ4_XS and Q4_K for shapes with
+512 experts; no model is on it yet, and these are layer times on random
+weights and an even routing (`bench_moe_low`, one RTX 8000), medians. "Hy"
+is 1,536 × 1,536 × 1,536 with a gate and 16 picks, IQ2_S gate and up and
+IQ3_S down; "Nemo" 768 × 4,096 × 768 without one and 10 picks, all IQ3_S.
+Its first wide path was `moe_kq`'s: 128 weight rows staged in shared memory
+as binary16, contracted by `mma.m16n8k8`. Without its `mma` it was at most
+a tenth faster, so it was never the arithmetic. What it was, in the order
+found:
+
+- **Weight rows in planes a whole expert long thrash the L2.** The Nemo down
+  projection took 23.4 ms at 512 tokens and 6.3 with every block reading one
+  expert: a warp's rows were 32 bytes each out of lines far apart, and six
+  blocks of an expert fetched the same lines at different times. With 32
+  rows side by side in the stack a load is whole lines that no other block
+  wants: 23.4 → 3.7 ms, nothing else changed.
+- **The codebook belongs in shared memory.** A weight word is a random read
+  of a 1–8 KB table. Through L1 those reads were a fifth of what was left:
+  3.03 → 2.35 ms for the same kernel.
+- **Where a bit is decides what it costs.** The stack keeps the file's bytes
+  in number, but its indices lie end to end (one shift, one mask each), a
+  sub-block's signs lie so that one shift puts four at the tops of four
+  bytes, and an implied sign's place holds the scale (`pack.rs`). A test
+  moves every bit of a tile and finds each in a place of its own.
+- **Decoded weights need not pass through shared memory.** With the above
+  the load-store pipe was the bound: 128 rows written, and read by two sets
+  of warps. `mma.m16n8k8` wants two adjacent columns of one weight row from a
+  thread, so a thread decodes a quarter of its row's superblock into those
+  registers, and the activations are written in the column order that makes
+  its columns adjacent. The weights are `mma`'s first operand, not its
+  second: that one is a register pair, which decoded values can be put in
+  and loaded ones have to be moved to. Against the same decoding staged as
+  binary16, three interleaved rounds: Hy 6.14 → 4.69 ms at 512 tokens and
+  12.04 → 10.54 at 2,048, Nemo 4.94 → 3.75 and 7.22 → 6.79.
+- **The activations do.** Eight warps want the same rows, and L1 does not
+  keep them for one another: with every pair reading one row a full block's
+  gate and up took half as long. A block with more than sixteen pairs loads
+  them once into shared memory, a step ahead: Hy 13.82 → 10.54 ms at 2,048,
+  Nemo 8.51 → 6.79. Under that the barriers cost what the loads do.
+
+What is left at 512 tokens is the weights themselves: every expert is
+reached, and streaming them is 2.1 of Hy's 4.7 ms and 2.3 of Nemo's 3.8.
 
 # WHY NOT
 
@@ -3313,6 +3357,8 @@ Each row gives the decisive measurement and why it lost.
 | --- | --- |
 | `hy_v4_flash` sparse read in a wide pass in the shape of the window's (WHY): chunks of 512 keys, scores in registers over the whole contraction, two barriers a chunk, the values read again from L2 | `bench_hy4_attn`, 2,048 rows, a layer's read against the step read's, the bench's share of the query that rows have in common in brackets: **8.25 ms** against 10.43 at 32,768 positions (0.8), 8.96–9.21 against 9.71 at a million (0.8), and **27.5** against 10.4 there with nothing in common (0). Seventy-two rows' chunks are 42 MB, so unless neighbours read alike the values come from memory twice. Chunks of 256 keys took 8.89 ms at 32,768 positions and 28.7 at a million with nothing in common, of 128 10.87 and 30.6: fewer keys a chunk load the queries more often. Worth another look once the picks of a real long prompt say how much neighbours share. |
 | `hy_v4_flash` long-row selection (WHY) with a row's floor made by one block that scores the row's sample itself, in place of the scoring grid writing the sample and a block ranking it | nsys, a million positions: **3.18 ms** a layer at 2,048 rows, 8,192 pools sampled, against 1.20 for the sample's scores and 0.76 for the rank; **60 us** for one row at 4,096 against 11 and 25 at 8,192. One SM waits for each load of its row's sample where the grid has them all in flight, and it takes one row a warp. |
+| `moe_low` codebooks as binary16 in shared memory, eight bytes for four weights, so that a lookup needs no widening | 18% fewer instructions and slower in both designs, three interleaved rounds, IQ3_S at 512 / 2,048 tokens: **3.75 → 4.61 / 6.79 → 7.56 ms** decoding into registers, 4.94 → 5.77 / 7.22 → 8.07 staging. 32 random reads of a word already collide in shared memory's 32 banks; of two words they have sixteen places to go. The lookups are bound by banks, not by what follows them. |
+| `moe_low` barriers to hold a block's eight warps to one step, so that L1 would serve seven of them what the first one loaded | Nothing at any interval: Hy at 2,048 tokens **12.88 ms** without, 12.76 / 12.82 / 12.79 / 12.86 with one every 8 / 4 / 2 / 1 steps (one run each, medians of five). The warps were not apart; L1 did not hold the lines. Loading them once into shared memory is what worked (WHY). |
 | `qwen4exp` screened selection (WHY) with its floor taken from the whole row: each thread keeping the best eight keys of its chunk in registers, the block's 512th best of those the floor, in place of a level guessed from a sample and checked by a count | Slower than the guess at every depth, the same tokens. nsys at 200,000 positions, three sequences, one session each: `q4s_index_pick_settled` **8.26 ms** a launch against 6.09 with the sampled level (35.5 unscreened), `q4s_index_pick_seqs` **142 us** against 87 (282). `bench_qwen4`, 2,048-row passes: 2,445 tok/s against 2,502 from 131,072 to 200,000 positions and 2,332 against 2,405 from there to 259,000; three sequences decoding at 200,000, 157.4 against 162.4. A row's block is one multiprocessor and what it costs is its operations a key: holding the best eight is eight compare-exchanges for each of 50,000 keys before anything is counted, and the sample is 4,096 keys whatever the row's length. The exact floor stages fewer keys, and the selection over 5,632 staged keys was never the cost. |
 | `qwen4exp` masked prefill read with a pass's query rows regrouped into tiles of sixteen that chose alike, in place of sixteen adjacent rows | Counted on the selections of a prefill at 26,624 positions (2,048 rows, 7,168 blocks, layers 3, 19 and 39), blocks read by a tile's rows between them: **2,118, 1,799 and 1,901** adjacent; 3,589, 3,493 and 3,857 in random tiles; 2,619, 2,139 and 2,566 sorted by four min-hashes of a row's blocks; 2,729, 2,509 and 2,758 sorted along the selections' first principal component; **1,799, 1,559 and 1,740** built greedily, each tile taking in turn the row that adds the fewest blocks. Adjacent rows already share most of what any sixteen rows share, and the greedy 13% is a sequential pass over 2,048 rows a layer. The rows' blocks are a property of each row; a warp a row reads only its own (WHY). |
 | `qwen4exp` `q4_attn_rows` with the staged keys and values laid out a lane's operands consecutive, one 16-byte load for four steps of `Q K^T` and one for an output tile of `P V` | Kernel alone, 2,048 rows at 26,624 positions: **7.18 ms** a launch against 6.86 with a word a load. The loads were not what a window waited for; the eight words in flight were registers the accumulators had. The same of four steps' loads issued ahead of their `mma`s: 5.59–5.61 against 5.58. |

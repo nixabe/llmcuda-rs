@@ -26,8 +26,8 @@
 //! # Bytes on the device
 //!
 //! A stack is as many bytes on the device as in the file, but not in the
-//! file's order: [`StackLayout`] takes each expert's superblocks apart into
-//! planes, so that every field is aligned. Every upload goes through it, a
+//! file's order: [`StackLayout`] sets 32 rows of an expert side by side and
+//! rearranges the bits of their superblocks. Every upload goes through it, a
 //! whole stack or an expert at a time.
 //!
 //! # Two paths
@@ -53,6 +53,7 @@ mod buffers;
 pub mod codebooks;
 mod format;
 mod kernels;
+mod pack;
 mod source;
 
 use std::fmt;
@@ -68,7 +69,8 @@ pub const NARROW_TOKENS: usize = 16;
 
 /// Widest pass on the tensor-core kernels; a longer one is run in equal
 /// parts. It bounds [`LowBuffers`], which holds an activation row and an
-/// output row a (token, expert) pair.
+/// output row a (token, expert) pair: at twice the width a pass reads the
+/// weights half as often a token, and the buffers are twice the size.
 pub const PASS_TOKENS: usize = 1024;
 
 /// The experts one card holds.

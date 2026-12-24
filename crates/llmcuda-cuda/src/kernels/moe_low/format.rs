@@ -3,6 +3,7 @@
 use std::ops::Range;
 
 use super::LowError;
+use super::pack::{TILE, pack_superblock};
 
 /// Weights in a superblock of every format here.
 pub(super) const SUPERBLOCK: usize = 256;
@@ -76,109 +77,18 @@ impl LowFormat {
     pub(super) const fn code(self) -> usize {
         self as usize
     }
-
-    /// Bytes a superblock has in each plane, widest alignment first.
-    /// Mirrors `ml_plane`.
-    const fn planes(self) -> &'static [usize] {
-        match self {
-            // Index bytes and sign words as the file interleaves them; d.
-            Self::Iq2Xxs => &[64, 2],
-            // An index word and a sign word a sub-block; high index bits
-            // and scales, a byte each a sub-block; d.
-            Self::Iq2S => &[64, 16, 2],
-            // Indices; signs and scale; d.
-            Self::Iq3Xxs => &[64, 32, 2],
-            // Indices; signs; high index bits; scales; d.
-            Self::Iq3S => &[64, 32, 8, 4, 2],
-            // Table indices, element `i` of a sub-block in nibble `i`; the
-            // file's eight header bytes.
-            Self::Iq4Xs => &[128, 8],
-            // Codes, elements `8 w + b` and `8 w + 4 + b` of a sub-block in
-            // the low and high nibble of byte `b` of word `w`; the file's
-            // sixteen header bytes.
-            Self::Q4K => &[128, 16],
-        }
-    }
-
-    /// One file superblock's bytes, dealt to `planes`.
-    fn deal(self, sb: &[u8], planes: [&mut [u8]; 5]) {
-        let [p0, p1, p2, p3, p4] = planes;
-        match self {
-            Self::Iq2Xxs => {
-                p0.copy_from_slice(&sb[2..66]);
-                p1.copy_from_slice(&sb[..2]);
-            }
-            Self::Iq2S => {
-                let (index, signs) = sb[2..66].split_at(32);
-                for j in 0..8 {
-                    p0[8 * j..8 * j + 4].copy_from_slice(&index[4 * j..4 * j + 4]);
-                    p0[8 * j + 4..8 * j + 8].copy_from_slice(&signs[4 * j..4 * j + 4]);
-                    p1[2 * j] = sb[66 + j];
-                    p1[2 * j + 1] = sb[74 + j];
-                }
-                p2.copy_from_slice(&sb[..2]);
-            }
-            Self::Iq3Xxs => {
-                p0.copy_from_slice(&sb[2..66]);
-                p1.copy_from_slice(&sb[66..98]);
-                p2.copy_from_slice(&sb[..2]);
-            }
-            Self::Iq3S => {
-                p0.copy_from_slice(&sb[2..66]);
-                p1.copy_from_slice(&sb[74..106]);
-                p2.copy_from_slice(&sb[66..74]);
-                p3.copy_from_slice(&sb[106..110]);
-                p4.copy_from_slice(&sb[..2]);
-            }
-            Self::Iq4Xs => {
-                // Byte `k` of a sub-block's sixteen holds elements `k` and
-                // `k + 16`.
-                for (src, dst) in sb[8..]
-                    .as_chunks::<16>()
-                    .0
-                    .iter()
-                    .zip(p0.as_chunks_mut::<16>().0)
-                {
-                    for k in 0..8 {
-                        dst[k] = (src[2 * k] & 15) | (src[2 * k + 1] << 4);
-                        dst[8 + k] = (src[2 * k] >> 4) | (src[2 * k + 1] & 0xF0);
-                    }
-                }
-                p1.copy_from_slice(&sb[..8]);
-            }
-            Self::Q4K => {
-                // Byte `i` of a pair's 32 holds element `i` of its first
-                // sub-block and of its second.
-                for (src, dst) in sb[16..]
-                    .as_chunks::<32>()
-                    .0
-                    .iter()
-                    .zip(p0.as_chunks_mut::<32>().0)
-                {
-                    for w in 0..4 {
-                        for b in 0..4 {
-                            let (lo, hi) = (src[8 * w + b], src[8 * w + 4 + b]);
-                            dst[4 * w + b] = (lo & 15) | (hi << 4);
-                            dst[16 + 4 * w + b] = (lo >> 4) | (hi & 0xF0);
-                        }
-                    }
-                }
-                p1.copy_from_slice(&sb[..16]);
-            }
-        }
-    }
 }
 
 /// The part of an expert stack one card holds, and its lay-out for the
 /// kernels.
 ///
 /// The file has a stack as `[experts][rows][cols]` weights, `cols` fastest,
-/// in superblocks of 256 `cols`. The device has the same bytes, an expert
-/// after another, with each expert's superblocks taken apart into planes:
-/// every expert's first plane, then its second. No field of a 66-, 82-, 98-
-/// or 110-byte superblock is aligned past two bytes in the file; in planes
-/// each is aligned to its own width, so a thread loads a sub-block's
-/// indices as one word where the file's order takes it five.
+/// in superblocks of 256 `cols`. The device has the same bytes as
+/// `[experts][rows / 32][cols / 256]` tiles: superblock `c` of 32 rows side
+/// by side, which are what a warp or four contract at a time, so a launch
+/// reads whole cache lines and leaves none half used for another block to
+/// fetch again. Inside a tile the superblocks are taken apart and their bits
+/// put where unpacking them takes the fewest instructions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StackLayout {
     /// Format of the stack.
@@ -222,7 +132,7 @@ impl StackLayout {
         if !whole(self.cols)
             || !whole(self.keep_cols.start)
             || !whole(self.keep_cols.end)
-            || !self.keep_rows.len().is_multiple_of(32)
+            || !self.keep_rows.len().is_multiple_of(TILE)
             || !inside(&self.keep_cols, self.cols)
             || !inside(&self.keep_rows, self.rows)
         {
@@ -243,29 +153,29 @@ impl StackLayout {
         }
         let sb_bytes = self.format.superblock_bytes();
         let row_bytes = self.cols / SUPERBLOCK * sb_bytes;
-        let kept = self.keep_rows.len() * (self.keep_cols.len() / SUPERBLOCK);
         let cut = self.keep_cols.start / SUPERBLOCK * sb_bytes
             ..self.keep_cols.end / SUPERBLOCK * sb_bytes;
 
-        let widths = self.format.planes();
-        let mut rest = device;
-        let mut planes: [&mut [u8]; 5] = Default::default();
-        for (plane, width) in planes.iter_mut().zip(widths) {
-            (*plane, rest) = rest.split_at_mut(kept * width);
-        }
-        let superblocks = file
+        let superblocks = cut.len() / sb_bytes;
+        for (tile, rows) in file
             .chunks_exact(row_bytes)
             .skip(self.keep_rows.start)
             .take(self.keep_rows.len())
-            .flat_map(|row| row[cut.clone()].chunks_exact(sb_bytes));
-        for (at, sb) in superblocks.enumerate() {
-            let mut p = 0;
-            let fields = planes.each_mut().map(|plane| {
-                let width = widths.get(p).copied().unwrap_or(0);
-                p += 1;
-                &mut plane[at * width..(at + 1) * width]
-            });
-            self.format.deal(sb, fields);
+            .collect::<Vec<_>>()
+            .chunks(TILE)
+            .enumerate()
+        {
+            let out = &mut device[tile * superblocks * TILE * sb_bytes..];
+            for (c, out) in out
+                .chunks_exact_mut(TILE * sb_bytes)
+                .take(superblocks)
+                .enumerate()
+            {
+                for (r, row) in rows.iter().enumerate() {
+                    let sb = &row[cut.start + c * sb_bytes..][..sb_bytes];
+                    pack_superblock(self.format, sb, r, out);
+                }
+            }
         }
         Ok(())
     }

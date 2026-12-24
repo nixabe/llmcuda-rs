@@ -11,7 +11,7 @@
 //! in binary16.
 //!
 //! **On several cards** ([`llmcuda_cuda::comm::Team`]) each has a thread
-//! that submits its part of the pass ([`forward`]). What a card holds is its
+//! that submits its part of the pass (`forward`). What a card holds is its
 //! [`Share`]. Splitting by layer divides the weights and the caches, and the
 //! cards take turns: a prompt's pieces follow one another through them, but
 //! a decoded token waits for each. Splitting by tensor divides the weights

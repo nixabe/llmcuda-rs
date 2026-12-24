@@ -23,7 +23,8 @@ use llmcuda_cuda::kernels::moe::{
     ExpertQuant, MoeGeometry, MoeKernels, QuantTensor, to_device_layout,
 };
 use llmcuda_cuda::kernels::moe_low::{
-    LowActivation, LowExperts, LowFormat, LowFormats, LowShape, NARROW_TOKENS,
+    LowActivation, LowBuffers, LowExperts, LowFormat, LowFormats, LowShape, NARROW_TOKENS,
+    PASS_TOKENS,
 };
 use llmcuda_kernels::compare::{Tolerance, assert_matches, compare};
 use llmcuda_kernels::moe::gemm::expert_mlp;
@@ -250,6 +251,38 @@ fn the_shares_of_the_width_sum_to_the_whole() {
             hold(&label, &sum, &want, bound);
         }
     }
+}
+
+/// A memory plan made from `bytes_for` is what the card then holds.
+#[test]
+fn the_planned_bytes_are_the_allocated_ones() {
+    let Some((ctx, stream)) = device() else {
+        return;
+    };
+    let formats = ungated(LowFormat::Iq3S, LowFormat::Iq3S);
+    let shape = LowShape {
+        hidden: 768,
+        intermediate: 2048,
+        output: 768,
+        num_experts: 512,
+        top_k: 10,
+    };
+    let relu = LowActivation::ReluSquared;
+    let experts = LowExperts::new(&ctx, &stream, shape, relu, &[formats]).expect("kernels");
+    for tokens in [
+        1,
+        3,
+        NARROW_TOKENS,
+        NARROW_TOKENS + 1,
+        700,
+        PASS_TOKENS,
+        4096,
+    ] {
+        let planned = LowBuffers::bytes_for(&shape, tokens).expect("a plan");
+        let held = experts.buffers(&stream, tokens).expect("buffers").bytes();
+        assert_eq!(planned, held, "at {tokens} tokens");
+    }
+    assert!(LowBuffers::bytes_for(&shape, 0).is_err());
 }
 
 /// A drafted token is verified, and a batched one decoded, in the bits it

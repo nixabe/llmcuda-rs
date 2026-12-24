@@ -68,13 +68,6 @@ pub(crate) fn refusal(
             has,
         );
     }
-    if args.split_mode.is_split() && args.cache_vram > 0 {
-        return refuse(
-            "cache",
-            "--cache-vram: checkpoints are kept in host memory where a model is split over cards"
-                .to_owned(),
-        );
-    }
     if args.mmproj.is_some() && !features.images {
         return only("vision", "--mmproj", "image input", |f| f.images);
     }
@@ -349,6 +342,11 @@ mod tests {
             ("qwen4exp", Hip, &["--host-expert-layers", "2"]),
             ("muse-glimmer", Cuda, &["--mmproj-on-demand"]),
             ("muse-glimmer", Cuda, &["--cache-vram", "12GiB"]),
+            (
+                "hy_v4_flash",
+                Cuda,
+                &["--split-mode", "layer", "--cache-vram", "1GiB"],
+            ),
             ("qwen4exp", Hip, &["--cache-vram", "1GiB"]),
             ("qwen35", Cuda, &["--spec-type", "ngram-map-k"]),
         ] {

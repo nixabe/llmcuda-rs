@@ -73,6 +73,10 @@ pub struct VramPlan {
     pub notes: Vec<String>,
     /// Whether `notes` account for the vision tower, counted or not.
     pub vision_noted: bool,
+    /// Bytes this card keeps of one checkpoint of a sequence, for a model
+    /// that takes them: all of it, or its part where cards share the model.
+    /// Not in `budget`, whose owner says how many there are.
+    pub checkpoint_bytes: u64,
 }
 
 /// One model, before it is loaded.

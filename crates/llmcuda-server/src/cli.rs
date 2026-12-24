@@ -326,7 +326,9 @@ pub struct Args {
     pub cache_ram: Option<u64>,
 
     /// Memory of each card for checkpoints of its sequences (e.g. 12GiB).
-    /// muse-glimmer and qwen4exp only. It counts in the VRAM budget. Given
+    /// muse-glimmer, qwen4exp and hy_v4_flash only. It counts in the VRAM
+    /// budget. Cards that share a model each keep their part of every
+    /// checkpoint, so that several hold more in the same memory each. Given
     /// with --cache-ram, host memory holds those the card has no room for;
     /// given alone, none are kept there. When both run out a sequence keeps
     /// its newest checkpoint and thins the earlier ones. 0, the default,

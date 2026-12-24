@@ -171,15 +171,15 @@ cache ram        {:.2} GiB — per worker, {} checkpoints of a sequence's recurr
 
 /// The prefix cache's arena of one of `workers`, with `total_context`
 /// positions, from `--cache-ram` or what the host can spare, beside `on_card`
-/// checkpoints in the card's memory. With `report`, the preflight's account
-/// of it.
+/// checkpoints in the card's memory, for a model that keeps those, each of
+/// `checkpoint` bytes. With `report`, the preflight's account of it.
 pub(crate) fn prefix_arena(
     args: &Args,
     served: &Served,
     total_context: u32,
     retention_interval: usize,
     workers: usize,
-    on_card: usize,
+    (on_card, checkpoint): (usize, usize),
     report: bool,
 ) -> SnapshotArenaSize {
     let decisions = served.features.decisions;
@@ -241,7 +241,7 @@ pub(crate) fn prefix_arena(
                     args.cache_ram,
                     host_available_bytes(),
                     workers,
-                    bytes_per_state,
+                    checkpoint,
                     boundaries.saturating_sub(on_card),
                 )
             },
@@ -269,7 +269,7 @@ pub(crate) fn prefix_arena(
             (on_card, arena.states),
             sequences,
             workers,
-            bytes_per_state,
+            checkpoint,
             per_slot_context,
             retention_interval,
         );

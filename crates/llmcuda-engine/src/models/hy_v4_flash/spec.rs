@@ -118,6 +118,7 @@ impl ModelSpec for HyFlash {
                 limits.pass_rows,
             ));
             plan.vision_noted = true;
+            plan.checkpoint_bytes = checkpoint_bytes(hy, share) as u64;
             plans.push(plan);
         }
         Ok(plans)

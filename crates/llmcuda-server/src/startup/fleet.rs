@@ -214,11 +214,12 @@ fn devices(backend: DeviceBackend) -> Checked<Result<Vec<Card>, Refusal>> {
     Ok(Ok(cards))
 }
 
-/// A worker's cards and the context it has.
+/// A worker's cards, the context it has and what each card holds of it.
 struct Sized<'a> {
     side: &'a Side,
     cards: &'a [Card],
     context: u32,
+    plans: Vec<VramPlan>,
 }
 
 /// `card 1`, or `cards 1 and 2`, by what the backend calls them.
@@ -320,6 +321,7 @@ pub(crate) fn workers(sides: &[Side]) -> Checked<Workers> {
             side,
             cards,
             context,
+            plans,
         });
     }
     Ok(bind(&sized))
@@ -361,12 +363,14 @@ fn bind(sized: &[Sized<'_>]) -> Workers {
         plans: Vec::with_capacity(count),
         serving: Vec::with_capacity(count),
     };
-    for &Sized {
+    for Sized {
         side,
         cards,
         context,
+        plans,
     } in sized
     {
+        let context = *context;
         let Side {
             backend,
             args,
@@ -376,7 +380,9 @@ fn bind(sized: &[Sized<'_>]) -> Workers {
             ..
         } = side;
         let first = !told.contains(&(*backend, context));
-        let vram_checkpoints = vram_checkpoints(side, context);
+        let vram_checkpoints = vram_checkpoints(side, plans, context);
+        // In host memory each card's part of a checkpoint is a copy of its own.
+        let each: u64 = plans.iter().map(|plan| plan.checkpoint_bytes).sum();
         told.push((*backend, context));
         let retention = cache.gdn_retention_interval() as usize;
         let arena = prefix_arena(
@@ -385,7 +391,7 @@ fn bind(sized: &[Sized<'_>]) -> Workers {
             context,
             retention,
             count,
-            vram_checkpoints,
+            (vram_checkpoints, each as usize),
             first,
         );
         workers.plans.push(WorkerPlan {
@@ -419,16 +425,16 @@ fn bind(sized: &[Sized<'_>]) -> Workers {
 fn vram_plan(side: &Side, cards: &[Card], context: u32) -> Result<Vec<VramPlan>, String> {
     let mut plans = plan_as(side, cards, side.split(), context)?;
     if side.args.cache_vram > 0 {
-        let checkpoints = vram_checkpoints(side, context);
-        let each = snapshot_bytes_per_state(&side.served.model) as u64;
+        let checkpoints = vram_checkpoints(side, &plans, context);
         if checkpoints == 0 {
+            let most = plans.iter().map(|plan| plan.checkpoint_bytes).max();
             return Err(format!(
                 "--cache-vram holds no checkpoint: one is {:.2} MiB",
-                each as f64 / (1024.0 * 1024.0)
+                most.unwrap_or(0) as f64 / (1024.0 * 1024.0)
             ));
         }
-        // A model split over several cards does not take the option.
         for plan in &mut plans {
+            let each = plan.checkpoint_bytes;
             plan.budget.compute_buffer_bytes += checkpoints as u64 * each;
             plan.notes.push(format!(
                 "checkpoints      {:.2} GiB on the card — {checkpoints} at {:.2} MiB, of the {} \
@@ -463,6 +469,7 @@ fn plan_as(
         ),
         notes: Vec::new(),
         vision_noted: false,
+        checkpoint_bytes: snapshot_bytes_per_state(&served.model) as u64,
     };
     let capacities: Vec<u64> = cards.iter().map(|card| card.total_memory).collect();
     let plans = served
@@ -487,11 +494,14 @@ fn boundaries(side: &Side, context: u32) -> usize {
     slots as usize * (context / slots).div_ceil(interval) as usize
 }
 
-/// Checkpoints `--cache-vram` buys on a card with `context` positions:
-/// no more than there are places to take one.
-fn vram_checkpoints(side: &Side, context: u32) -> usize {
-    let each = snapshot_bytes_per_state(&side.served.model).max(1) as u64;
-    let bought = side.args.cache_vram / each;
+/// Checkpoints `--cache-vram` buys a worker with `context` positions, whose
+/// cards hold what `plans` say: no more than there are places to take one.
+///
+/// The option is each card's memory. Cards that share a model each keep
+/// their part of every checkpoint, so the one with the largest part decides.
+fn vram_checkpoints(side: &Side, plans: &[VramPlan], context: u32) -> usize {
+    let each = plans.iter().map(|plan| plan.checkpoint_bytes).max();
+    let bought = side.args.cache_vram / each.unwrap_or(0).max(1);
     usize::try_from(bought)
         .unwrap_or(usize::MAX)
         .min(boundaries(side, context))
@@ -645,6 +655,10 @@ mod tests {
                 .map(|plans| plans[0].budget.total_bytes())
                 .unwrap()
         };
+        let vram_checkpoints = |side: &Side, context| {
+            let plans = plan_as(side, &side.cards, SplitMode::None, context).unwrap();
+            vram_checkpoints(side, &plans, context)
+        };
         let none = with(0);
         let each = snapshot_bytes_per_state(&none.served.model) as u64;
         assert_eq!(vram_checkpoints(&none, 393_216), 0);
@@ -723,6 +737,10 @@ mod tests {
                 // Every card has a part of each layer, and all of its cache.
                 if options.split != SplitMode::Tensor {
                     plan.budget.kv_pool_bytes /= cards;
+                    // The first has three times the last's of a checkpoint.
+                    if cards == 2 {
+                        plan.checkpoint_bytes = plan.checkpoint_bytes / 4 * (3 - 2 * card);
+                    }
                 }
             }
             Ok(plans)
@@ -789,6 +807,45 @@ mod tests {
         // A model that fits one card, with a card a copy, is not split.
         let whole = split_workers(splitting(20, &[48, 48], Layer, Some(1))).unwrap();
         assert_eq!(whole, [(vec![0], Whole, ALL), (vec![1], Whole, ALL)]);
+    }
+
+    #[test]
+    fn cards_that_share_a_model_each_hold_their_part_of_a_checkpoint() {
+        use SplitMode::{Layer, None as Whole, Tensor};
+        const ALL: u32 = 393_216;
+        let whole = snapshot_bytes_per_state(&on_cards(&[48]).served.model) as u64;
+        let with = |split, vram, ram| {
+            let mut side = splitting(20, &[48, 48], split, None);
+            side.served.features.reuse = PrefixReuse::Checkpoints;
+            side.args.cache_vram = vram;
+            side.args.cache_ram = ram;
+            side
+        };
+        let added = |split| {
+            let bytes = |vram| {
+                let side = with(split, vram, None);
+                let plans = vram_plan(&side, side.copies().next().unwrap(), ALL).unwrap();
+                plans.into_iter().map(|plan| plan.budget.total_bytes())
+            };
+            let pairs = bytes(9 * whole).zip(bytes(0));
+            pairs.map(|(some, none)| some - none).collect::<Vec<_>>()
+        };
+        // Three quarters of one are on the first card, so its memory for
+        // nine holds twelve; the other has a quarter of as many.
+        assert_eq!(added(Layer), [9 * whole, 3 * whole]);
+        assert_eq!(added(Tensor), [9 * whole; 2]);
+        assert_eq!(added(Whole), [9 * whole]);
+
+        // On the cards and in host memory.
+        let kept = |split, ram| {
+            let side = with(split, 9 * whole, ram);
+            let (_, serving) = workers(&[side]).unwrap().serving.remove(0);
+            (serving.vram_checkpoints, serving.snapshot_slots.states)
+        };
+        assert_eq!(kept(Layer, None), (12, 0));
+        assert_eq!(kept(Layer, Some(20 * whole)), (12, 20));
+        // Every card of a tensor split has a copy of its own to keep.
+        assert_eq!(kept(Tensor, Some(20 * whole)), (9, 10));
     }
 
     /// The last card has the head, so it is what decides.

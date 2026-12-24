@@ -304,6 +304,18 @@ impl ModelRuntime for HyFlashRuntime {
         Ok(self.model.synchronize()?)
     }
 
+    fn steps_ahead(&self) -> usize {
+        self.model.steps_ahead()
+    }
+
+    fn mark(&mut self, slot: usize) -> Result<(), RuntimeError> {
+        Ok(self.model.mark(slot)?)
+    }
+
+    fn reach(&self, slot: usize) -> Result<(), RuntimeError> {
+        Ok(self.model.reach(slot)?)
+    }
+
     fn execute(&mut self, scheduled: BatchDescription) -> Result<RuntimeStep, RuntimeError> {
         let mut generated = SmallVec::new();
         let mut stopped = SmallVec::new();

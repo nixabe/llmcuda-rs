@@ -143,22 +143,31 @@ impl Part {
                 rows,
             )
             .map_err(err)?;
-        if self.share.layers.start == 0 {
-            Cuda::copy_from_host(stream, &input.tokens, &mut up.tokens, 0).map_err(err)?;
+        // All of a card's uploads come before it waits for the one before
+        // it: they are done by the time the streams are here.
+        let first = self.share.layers.start == 0;
+        if first {
+            let bytes = rows * input.token_row;
+            Cuda::copy_from_pinned(stream, &input.tokens, 0, &mut up.tokens, 0, bytes)
+                .map_err(err)?;
+        }
+        if self.layers.iter().any(|l| l.engram.is_some()) {
+            Cuda::copy_from_host(stream, &input.live, &mut up.live, 0).map_err(err)?;
+            let bytes = rows * input.engram_row;
+            for (to, from) in up.engram.iter_mut().zip(&input.engram) {
+                if to.len() >= bytes {
+                    Cuda::copy_from_pinned(stream, from, 0, to, 0, bytes).map_err(err)?;
+                }
+            }
+        }
+        input.uploaded(rank.comm.rank(), stream)?;
+        if first {
             self.kernels
                 .trunk
                 .embed(stream, &up.tokens, &mut up.streams, hidden, streams, rows)
                 .map_err(err)?;
         } else {
             rank.comm.recv_prev(&mut up.streams, 0, state_len)?;
-        }
-        if self.layers.iter().any(|l| l.engram.is_some()) {
-            Cuda::copy_from_host(stream, &input.live, &mut up.live, 0).map_err(err)?;
-            for (to, from) in up.engram.iter_mut().zip(&input.engram) {
-                if to.len() >= from.len() {
-                    Cuda::copy_from_host(stream, from, to, 0).map_err(err)?;
-                }
-            }
         }
 
         let (slots, slots_each) = up.slots(stream, rank.comm.rank(), states)?;

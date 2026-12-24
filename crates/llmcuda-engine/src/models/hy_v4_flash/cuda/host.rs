@@ -7,6 +7,9 @@
 
 use std::sync::Arc;
 
+use cudarc::driver::{CudaEvent, CudaStream};
+use llmcuda_backend::{Backend, EventKind};
+use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::hy4::{Pass, Segment};
 use llmcuda_gguf::{GgmlType, GgufFile};
 use llmcuda_model::{EngramStore, Hy4Config, Hy4Engram, ModelConfig, hy4};
@@ -51,8 +54,15 @@ pub struct HostRows {
     engram: Option<(Hy4Engram, Table)>,
 }
 
+/// Page-locked host memory.
+type Locked = <Cuda as Backend>::HostBuffer<u8>;
+
 /// What the cards upload for one pass.
-#[derive(Default)]
+///
+/// The rows of the two tables are megabytes, and in page-locked memory: from
+/// any other a copy of that size waits for all its card was given before it.
+/// A card reads them when it gets there, so they are not written over until
+/// every card has.
 pub struct Input {
     /// Rows of the pass.
     pub rows: usize,
@@ -61,12 +71,31 @@ pub struct Input {
     pub pass: Option<Pass>,
     /// `[rows][3]`: every row's time, row and column.
     pub positions: Vec<i32>,
-    /// `[rows]` rows of the token embedding.
-    pub tokens: Vec<u8>,
-    /// `[rows][heads]` rows of the table, for each hashing layer.
-    pub engram: Vec<Vec<u8>>,
+    /// `[rows]` rows of the token embedding, of `token_row` bytes.
+    pub tokens: Locked,
+    pub token_row: usize,
+    /// `[rows][heads]` rows of the table, for each hashing layer, and the
+    /// bytes of a pass row's.
+    pub engram: Vec<Locked>,
+    pub engram_row: usize,
     /// Whether a row has an n-gram.
     pub live: Vec<i32>,
+    /// Behind each card's uploads of these.
+    uploaded: Vec<CudaEvent>,
+}
+
+impl Input {
+    /// Card `rank`, whose stream is `stream`, was given its uploads.
+    pub fn uploaded(&self, rank: usize, stream: &Arc<CudaStream>) -> Res<()> {
+        Cuda::record_event(&self.uploaded[rank], stream).map_err(err)
+    }
+
+    /// Wait until every card has what it uploads.
+    fn wait(&self) -> Res<()> {
+        self.uploaded
+            .iter()
+            .try_for_each(|event| Cuda::synchronize_event(event).map_err(err))
+    }
 }
 
 impl HostRows {
@@ -85,6 +114,34 @@ impl HostRows {
             file: Arc::clone(file),
             token_row: hidden / 32 * 34,
             engram,
+        })
+    }
+
+    /// Room for what the cards of `streams` upload for a pass of up to
+    /// `rows`.
+    pub fn input(&self, streams: &[Arc<CudaStream>], rows: usize) -> Res<Input> {
+        let locked = |bytes: usize| {
+            // SAFETY: any bits are a `u8`; a pass writes what it uploads.
+            unsafe { Cuda::alloc_host::<u8>(streams[0].context(), bytes) }.map_err(err)
+        };
+        let engram = self.engram.as_ref().map(|(engram, _)| engram);
+        let engram_row = engram.map_or(0, |e| e.heads() * Self::table_row(e));
+        let modules = engram.map_or(0, |e| e.layers.len());
+        let event = |stream: &Arc<CudaStream>| {
+            Cuda::new_event(stream.context(), EventKind::Marker).map_err(err)
+        };
+        Ok(Input {
+            rows: 0,
+            pass: None,
+            positions: Vec::with_capacity(rows * 3),
+            tokens: locked(rows * self.token_row)?,
+            token_row: self.token_row,
+            engram: (0..modules)
+                .map(|_| locked(rows * engram_row))
+                .collect::<Res<_>>()?,
+            engram_row,
+            live: Vec::with_capacity(rows),
+            uploaded: streams.iter().map(event).collect::<Res<_>>()?,
         })
     }
 
@@ -130,8 +187,9 @@ impl HostRows {
     }
 
     /// Everything the pass of `pieces` reads from the host, into `input`,
-    /// whose buffers are used again.
-    pub fn gather(&self, pieces: &[Piece<'_>], input: &mut Input) {
+    /// whose buffers are used again once the cards have what is there.
+    pub fn gather(&self, pieces: &[Piece<'_>], input: &mut Input) -> Res<()> {
+        input.wait()?;
         let segments: Vec<Segment> = pieces
             .iter()
             .enumerate()
@@ -156,18 +214,14 @@ impl HostRows {
 
         let embedding = self.file.tensor_bytes("token_embd.weight");
         let embedding = embedding.expect("checked at load");
-        input.tokens.clear();
-        for piece in pieces {
-            for &token in &piece.tokens[piece.start..] {
-                let at = token as usize * self.token_row;
-                input
-                    .tokens
-                    .extend_from_slice(&embedding[at..at + self.token_row]);
-            }
+        let tokens = pieces.iter().flat_map(|p| &p.tokens[p.start..]);
+        let to = Cuda::host_slice_mut(&mut input.tokens).map_err(err)?;
+        for (to, &token) in to.chunks_exact_mut(self.token_row).zip(tokens) {
+            to.copy_from_slice(&embedding[token as usize * self.token_row..][..self.token_row]);
         }
 
         let Some((engram, table)) = &self.engram else {
-            return;
+            return Ok(());
         };
         let (table, mapped) = match table {
             Table::Copied(copy) => (&copy[..], false),
@@ -182,13 +236,12 @@ impl HostRows {
             .enumerate()
             .flat_map(|(i, p)| (p.start..p.tokens.len()).map(move |at| (i, at)))
             .collect();
-        let modules = engram.layers.len();
         let (heads, row_bytes) = (engram.heads(), Self::table_row(engram));
         input.live.clear();
         input.live.resize(rows, 0);
-        input.engram.resize_with(modules, Vec::new);
         for (module, out) in input.engram.iter_mut().enumerate() {
-            out.resize(rows * heads * row_bytes, 0);
+            let out = Cuda::host_slice_mut(out).map_err(err)?;
+            let out = &mut out[..rows * heads * row_bytes];
             let part = match rows < PARALLEL_POSITIONS {
                 true => rows.max(1),
                 false => rows.div_ceil(THREADS),
@@ -228,5 +281,6 @@ impl HostRows {
                 });
             }
         }
+        Ok(())
     }
 }

@@ -482,6 +482,65 @@ fn a_decoded_row_is_the_same_bits_alone_together_and_again() {
     }
 }
 
+/// A prompt whose passes are given out before the last ones are done, with
+/// checkpoints saved behind them in each kind of memory, ends in the bits it
+/// has with every pass waited for, and so does one resumed at a checkpoint
+/// whose window the caches have since written over. Says as much on the
+/// model's first layers as on all.
+#[test]
+fn passes_given_ahead_and_checkpoints_behind_them_change_no_bit() {
+    let Some(mut setup) = setup() else {
+        return;
+    };
+    const PASSES: usize = 5;
+    let model = &mut setup.model;
+    // Few n-grams, whose rows are read from the file.
+    let tokens: Vec<i32> = (0..PASSES * PASS_ROWS + 1)
+        .map(|i| 1000 + (i % 7 * 311) as i32)
+        .collect();
+    let end = |model: &mut HyModel, state: &mut HyState| {
+        let mut rows = logits(model, 0);
+        model.forward(&mut [(&tokens, state)], 1).unwrap();
+        rows.extend(logits(model, 0));
+        rows
+    };
+
+    let mut state = model.new_state(tokens.len()).unwrap();
+    while state.position() < PASSES * PASS_ROWS {
+        let to = state.position() + PASS_ROWS;
+        model
+            .forward(&mut [(&tokens[..to], &mut state)], 1)
+            .unwrap();
+        model.synchronize().unwrap();
+    }
+    let want = end(model, &mut state);
+    drop(state);
+
+    for home in [Home::Host, Home::Locked, Home::Device] {
+        let mut saved: Vec<_> = (1..PASSES)
+            .map(|_| model.new_checkpoint(home).unwrap())
+            .collect();
+        let mut state = model.new_state(tokens.len()).unwrap();
+        for pass in 1..=PASSES {
+            let to = pass * PASS_ROWS;
+            model
+                .forward(&mut [(&tokens[..to], &mut state)], 1)
+                .unwrap();
+            if let Some(saved) = saved.get_mut(pass - 1) {
+                model.save(&state, saved).unwrap();
+            }
+        }
+        assert!(end(model, &mut state) == want, "{home:?}: given ahead");
+        for saved in saved.iter().rev() {
+            model.restore(&mut state, saved).unwrap();
+            let from = state.position();
+            read(model, &mut state, &tokens, PASSES * PASS_ROWS, PASS_ROWS);
+            assert!(end(model, &mut state) == want, "{home:?}: from {from}");
+        }
+        println!("{home:?}: the same bits ahead and from 4 checkpoints");
+    }
+}
+
 /// Under a tensor split the cards compute the streams each for itself, from
 /// sums they share: any difference would grow from there.
 #[test]

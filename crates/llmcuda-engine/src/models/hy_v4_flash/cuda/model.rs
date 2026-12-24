@@ -3,8 +3,8 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use cudarc::driver::CudaStream;
-use llmcuda_backend::{Backend, Collective};
+use cudarc::driver::{CudaEvent, CudaStream};
+use llmcuda_backend::{Backend, Collective, EventKind};
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::comm::{CommConfig, Team};
 use llmcuda_cuda::kernels::hy4_trunk::Best;
@@ -31,7 +31,11 @@ pub struct HyModel {
     /// Each card's stream and what it holds.
     cards: Vec<(Arc<CudaStream>, Share)>,
     host: HostRows,
-    input: Input,
+    /// What the last passes upload, and which of them is the oldest.
+    inputs: Vec<Input>,
+    oldest: usize,
+    /// How far every card has got, [`Self::steps_ahead`] times.
+    marks: Vec<Vec<CudaEvent>>,
     config: Arc<ModelConfig>,
     hy: Arc<Hy4Config>,
     limits: Limits,
@@ -53,6 +57,17 @@ pub(crate) fn joined_by(
     match mode {
         SplitMode::Layer => CommConfig::layer(words, PASSES_AHEAD),
         SplitMode::None | SplitMode::Tensor => CommConfig::tensor(),
+    }
+}
+
+/// The most prompt steps to have with `cards` cards at once. The cards of a
+/// layer split have a step each, and the first its next; those of a tensor
+/// split are all on the same one.
+fn steps_ahead(mode: SplitMode, cards: usize) -> usize {
+    match mode {
+        _ if cards < 2 => 0,
+        SplitMode::Layer => cards + 1,
+        SplitMode::None | SplitMode::Tensor => 2,
     }
 }
 
@@ -98,13 +113,24 @@ impl HyModel {
             Part::load(rank, file, &config, &hy, share, limits)
         })?;
         let streams = team.run(|rank, _| Res::Ok(Arc::clone(&rank.stream)))?;
+        let ahead = steps_ahead(mode, streams.len());
+        // One is written while the cards have yet to read another.
+        let inputs = (0..ahead.max(2)).map(|_| host.input(&streams, limits.pass_rows));
+        let inputs = inputs.collect::<Res<_>>()?;
+        let event = |stream: &Arc<CudaStream>| {
+            Cuda::new_event(stream.context(), EventKind::Marker).map_err(err)
+        };
+        let marks = (0..ahead).map(|_| streams.iter().map(event).collect());
+        let marks = marks.collect::<Res<_>>()?;
         let cards = streams.into_iter().enumerate();
         let cards = cards.map(|(i, stream)| (stream, Share::new(mode, i, &ranges)));
         Ok(Self {
             team,
             cards: cards.collect(),
             host,
-            input: Input::default(),
+            inputs,
+            oldest: 0,
+            marks,
             config,
             hy,
             limits,
@@ -202,9 +228,11 @@ impl HyModel {
                     start: state.position(),
                 })
                 .collect();
-            self.host.gather(&pieces, &mut self.input);
+            let at = self.oldest;
+            self.oldest = (at + 1) % self.inputs.len();
+            self.host.gather(&pieces, &mut self.inputs[at])?;
             let states: Vec<&HyState> = sequences.iter().map(|(_, state)| &**state).collect();
-            let input = &self.input;
+            let input = &self.inputs[at];
             self.team
                 .run(|rank, part| part.run(rank, input, &states, outputs, tap))?;
         }
@@ -267,6 +295,27 @@ impl HyModel {
             }
         })?;
         Ok(())
+    }
+
+    /// The most prompt steps to have with the cards at once, where there are
+    /// several.
+    pub fn steps_ahead(&self) -> usize {
+        self.marks.len()
+    }
+
+    /// Note how far the cards' work goes now as mark `slot`, one of
+    /// [`Self::steps_ahead`].
+    pub fn mark(&mut self, slot: usize) -> Res<()> {
+        let cards = self.cards.iter().zip(&self.marks[slot]);
+        cards
+            .map(|((stream, _), event)| Cuda::record_event(event, stream))
+            .try_for_each(|noted| noted.map_err(err))
+    }
+
+    /// Wait for every card to get as far as mark `slot` was noted at.
+    pub fn reach(&self, slot: usize) -> Res<()> {
+        let mut events = self.marks[slot].iter();
+        events.try_for_each(|event| Cuda::synchronize_event(event).map_err(err))
     }
 
     /// Wait for every card to finish what it was given.

@@ -45,9 +45,10 @@ pub const COMPUTE_BUFFER_BYTES: u64 = (11 * GIB) / 5; // 2.2 GiB
 /// Per-card VRAM segmentation for one worker replica.
 ///
 /// Each worker holds an independent full copy of the model — this project's
-/// three workers are three replicas sharing a host-side prefix cache, not a
-/// tensor-parallel split (see the README's architecture section) — so every
-/// field here is the footprint on *one* GPU, not summed across the fleet.
+/// three workers are three replicas sharing a host-side prefix cache — so
+/// every field here is the footprint on *one* GPU, not summed across the
+/// fleet. Of a model split over the cards of one worker
+/// ([`crate::split`]), each card has a budget of its own.
 ///
 /// Covers the text path and excludes the vision encoder (`mmproj-F16.gguf`).
 /// Serving images requires budgeting that separate allocation as well.

@@ -5,7 +5,7 @@
 //! list follows from the other. The server refuses by these what a model
 //! does not take, and the launcher greys it out by the same lists.
 
-use crate::{ARCHITECTURES, Architecture, KvCacheTypes};
+use crate::{ARCHITECTURES, Architecture, KvCacheTypes, SplitModes};
 
 /// What a device is driven through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -134,6 +134,8 @@ pub struct Features {
     pub vram_checkpoints: bool,
     /// The most sequences a worker can hold.
     pub max_slots: u32,
+    /// One copy of the model on several cards.
+    pub split: SplitModes,
 }
 
 impl Features {
@@ -160,6 +162,7 @@ impl Features {
         reuse: PrefixReuse::Snapshots,
         vram_checkpoints: false,
         max_slots: u32::MAX,
+        split: SplitModes::NONE,
     };
 
     pub(crate) fn qwen35(backend: DeviceBackend) -> Option<Self> {

@@ -6,6 +6,7 @@ use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
 
 use super::super::hgemm_library::Library;
 use super::error::{HgemmError, need};
+use super::low_bit::CODEBOOK_WORDS;
 use super::tiles::{HGEMM_BK, HGEMM_BM, IQ4_XS_BYTES, Q8_RECORD_ROWS, Q8_RECORDS};
 use super::weight::HalfWeight;
 use crate::dev::{Cuda, CudaContext, CudaFunction, CudaSlice, CudaStream};
@@ -18,6 +19,16 @@ const HGEMM_SRC: &str = concat!(
     "\n",
     include_str!("helpers.cuh"),
     include_str!("../iq4.cuh"),
+    include_str!("low_bit.cuh"),
+    include_str!("gemm.cuh"),
+);
+
+/// The same source, its entries the low-bit formats'.
+const LOW_BIT_SRC: &str = concat!(
+    "\n#define HG_LOW_BIT\n",
+    include_str!("helpers.cuh"),
+    include_str!("../iq4.cuh"),
+    include_str!("low_bit.cuh"),
     include_str!("gemm.cuh"),
 );
 
@@ -44,6 +55,8 @@ pub struct HgemmKernels {
     /// Raw GGUF K-quants and IQ4_XS, `[Q6_K, Q5_K, Q4_K, IQ4_XS][wide]`,
     /// where [`K_QUANTS`] is true.
     k_quants: Option<[[CudaFunction; 2]; 4]>,
+    /// The low-bit formats, `[LowBit][wide]`: see [`Self::enable_low_bit`].
+    low_bit: Option<[[CudaFunction; 2]; 4]>,
     /// Grouped entries, `[format][wide]`: Q8_0, bf16, NVFP4, IQ2_S, Q2_0.
     pub(super) grouped: [[CudaFunction; 2]; 5],
     to_half: CudaFunction,
@@ -104,6 +117,7 @@ impl HgemmKernels {
             } else {
                 None
             },
+            low_bit: None,
             grouped: [
                 [
                     Cuda::kernel(&module, "hg_q8_g128")?,
@@ -164,6 +178,33 @@ impl HgemmKernels {
         chunk: usize,
     ) -> Result<(), HgemmError> {
         self.library = Some(std::sync::Mutex::new(Library::open(stream, chunk)?));
+        Ok(())
+    }
+
+    /// Compile the entries that contract [`HalfWeight::LowBit`], where
+    /// [`K_QUANTS`] is true. A module of its own, since most models have no
+    /// weight of these formats and it takes seconds.
+    pub fn enable_low_bit(&mut self, ctx: &Arc<CudaContext>) -> Result<(), HgemmError> {
+        if !K_QUANTS {
+            return Err(HgemmError::Unsupported(
+                "low-bit hgemm is not contracted on this backend",
+            ));
+        }
+        let source = crate::dev::source("hgemm_low_bit", LOW_BIT_SRC);
+        let ptx = Cuda::compile(ctx, source, "hgemm_low_bit").map_err(HgemmError::Compile)?;
+        let module = Cuda::load(ctx, &ptx)?;
+        let pair = |f: &str| -> Result<[CudaFunction; 2], HgemmError> {
+            Ok([
+                Cuda::kernel(&module, &format!("hg_{f}_128"))?,
+                Cuda::kernel(&module, &format!("hg_{f}_256"))?,
+            ])
+        };
+        self.low_bit = Some([
+            pair("iq2xxs")?,
+            pair("iq2s")?,
+            pair("iq3xxs")?,
+            pair("iq3s")?,
+        ]);
         Ok(())
     }
 
@@ -436,6 +477,27 @@ impl HgemmKernels {
                 }
                 need("gemm q4_k weights", bytes.len(), n_rows * (k / 256) * 144)?;
             }
+            HalfWeight::LowBit {
+                format,
+                bytes,
+                codebooks,
+            } => {
+                if self.low_bit.is_none() {
+                    return Err(HgemmError::Unsupported(
+                        "low-bit weights before enable_low_bit",
+                    ));
+                }
+                if !k.is_multiple_of(256) {
+                    return Err(HgemmError::RaggedContraction { k });
+                }
+                let block = format.block_bytes();
+                need(
+                    "gemm low-bit weights",
+                    bytes.len(),
+                    n_rows * (k / 256) * block,
+                )?;
+                need("gemm codebooks", codebooks.len(), CODEBOOK_WORDS)?;
+            }
             HalfWeight::Iq4Xs { bytes } => {
                 if self.k_quants.is_none() {
                     return Err(HgemmError::Unsupported(
@@ -507,6 +569,10 @@ impl HgemmKernels {
                 Some(entries) => (&entries[3][usize::from(wide)], 0),
                 None => unreachable!("rejected above"),
             },
+            (HalfWeight::LowBit { format, .. }, wide) => match &self.low_bit {
+                Some(entries) => (&entries[format as usize][usize::from(wide)], 0),
+                None => unreachable!("rejected above"),
+            },
             (HalfWeight::Iq2S { .. } | HalfWeight::Q2_0 { .. }, _) => {
                 unreachable!("rejected above")
             }
@@ -527,6 +593,7 @@ impl HgemmKernels {
         let wscale = 2f32.powi(exponent);
         let alpha = match w {
             HalfWeight::Nvfp4 { scale, .. } => scale,
+            HalfWeight::LowBit { format, .. } => format.unit(),
             _ => 2f32.powi(-exponent),
         };
         {
@@ -535,6 +602,9 @@ impl HgemmKernels {
                 HalfWeight::Q8_0 { q, scales } | HalfWeight::Q8Records { q, scales } => {
                     b.arg(q).arg(scales)
                 }
+                HalfWeight::LowBit {
+                    bytes, codebooks, ..
+                } => b.arg(bytes).arg(codebooks),
                 // The bf16 entry points never read `ws`; any device pointer
                 // will do.
                 HalfWeight::Bf16 { bytes, .. }

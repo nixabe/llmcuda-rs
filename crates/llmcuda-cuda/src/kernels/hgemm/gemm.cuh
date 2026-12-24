@@ -9,7 +9,9 @@
 // Q6_K (210 B / 256), FMT 6 is raw GGUF Q5_K (176 B / 256), FMT 7 is raw GGUF
 // Q4_K (144 B / 256), each K a multiple of 256; FMT 8 is IQ4_XS (136 B /
 // 256) with its indices in sequence order (`iq4.cuh`), staged as Q8_0 is
-// from its table values and an fp16 step a sub-block. WN is the warp
+// from its table values and an fp16 step a sub-block; FMT 9..12 are the
+// low-bit codebook formats by field (`low_bit.cuh`), `ws` their codebooks.
+// WN is the warp
 // tile's weight rows (64 or 32); a block is 2 x 4 warps, 128 tokens by 4 * WN
 // rows. K must be a multiple of 32; M and N are masked.
 //
@@ -246,6 +248,11 @@ __device__ __forceinline__ void hg_gemm(
                     asm("cvt.rn.f16.f32 %0, %1;" : "=h"(sh_d) : "f"(d1));
                     asm("cvt.rn.f16.f32 %0, %1;" : "=h"(sh_m) : "f"(m1));
                     rs[i] = (unsigned)sh_d | ((unsigned)sh_m << 16);
+                } else if (FMT >= 9) {
+                    // The low-bit codebook formats by field (`low_bit.cuh`).
+                    // Looked up in `store()`, when the indices are here.
+                    const LbRaw r = lb_load<FMT - 9>(w, N, K, n, k0 >> 5, w_sub);
+                    rw[i] = make_uint4(r.idx, r.sgn, r.meta, r.d);
                 } else if (FMT == 8) {
                     // IQ4_XS in sequence order (`iq4.cuh`): a thread's
                     // sixteen adjacent weights are eight bytes of indices;
@@ -321,6 +328,27 @@ __device__ __forceinline__ void hg_gemm(
                 hg_dequant4_affine(unpack_k(rw[i].y, rsv[i].y), d2, m2, h0.z, h0.w);
                 hg_dequant4_affine(unpack_k(rw[i].z, rsv[i].z), d2, m2, h1.x, h1.y);
                 hg_dequant4_affine(unpack_k(rw[i].w, rsv[i].w), d2, m2, h1.z, h1.w);
+                *(uint4*)(&Ws[s][hg_sw(r, w_sub * 2)]) = h0;
+                *(uint4*)(&Ws[s][hg_sw(r, w_sub * 2 + 1)]) = h1;
+            } else if (FMT >= 9) {
+                // A magnitude times its odd multiplier is an integer below
+                // 2,048, exact in fp16; the product with `d` is the one
+                // rounding. The format's power of two is in `alpha`.
+                const LbRaw raw = {rw[i].x, rw[i].y, rw[i].z, rw[i].w};
+                unsigned c[4], mult;
+                lb_decode<FMT - 9>(raw, w_sub, (const unsigned char*)ws, c, mult);
+                unsigned short mh;
+                const float mf = (float)mult;
+                asm("cvt.rn.f16.f32 %0, %1;" : "=h"(mh) : "f"(mf));
+                const unsigned m2 = (unsigned)mh | ((unsigned)mh << 16);
+                const unsigned d2 = raw.d | (raw.d << 16);
+                uint4 h0, h1;
+                hg_dequant4(c[0], m2, h0.x, h0.y);
+                hg_dequant4(c[1], m2, h0.z, h0.w);
+                hg_dequant4(c[2], m2, h1.x, h1.y);
+                hg_dequant4(c[3], m2, h1.z, h1.w);
+                hg_scale4(h0, d2);
+                hg_scale4(h1, d2);
                 *(uint4*)(&Ws[s][hg_sw(r, w_sub * 2)]) = h0;
                 *(uint4*)(&Ws[s][hg_sw(r, w_sub * 2 + 1)]) = h1;
             } else if (FMT == 8) {
@@ -472,6 +500,17 @@ __device__ __forceinline__ void hg_gemm(
                                owners, escale, wstride, wsstride);                      \
     }
 
+// The low-bit formats are a module of their own: most models have none.
+#ifdef HG_LOW_BIT
+HG_ENTRY(hg_iq2xxs_256, 9, 64, 1)
+HG_ENTRY(hg_iq2xxs_128, 9, 32, 2)
+HG_ENTRY(hg_iq2s_256, 10, 64, 1)
+HG_ENTRY(hg_iq2s_128, 10, 32, 2)
+HG_ENTRY(hg_iq3xxs_256, 11, 64, 1)
+HG_ENTRY(hg_iq3xxs_128, 11, 32, 2)
+HG_ENTRY(hg_iq3s_256, 12, 64, 1)
+HG_ENTRY(hg_iq3s_128, 12, 32, 2)
+#else
 HG_ENTRY(hg_q8_256, 0, 64, 1)
 HG_ENTRY(hg_q8_128, 0, 32, 2)
 HG_ENTRY(hg_bf16_256, 1, 64, 1)
@@ -496,3 +535,4 @@ HG_ENTRY_G(hg_iq2s_g256, 3, 64, 1)
 HG_ENTRY_G(hg_iq2s_g128, 3, 32, 2)
 HG_ENTRY_G(hg_q2_g256, 4, 64, 1)
 HG_ENTRY_G(hg_q2_g128, 4, 32, 2)
+#endif

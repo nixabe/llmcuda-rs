@@ -34,7 +34,8 @@ fn dg_format(w: &HalfWeight<'_>, rows: usize, k: usize) -> (usize, f32, f32, i64
         HalfWeight::Q6K { .. }
         | HalfWeight::Q5K { .. }
         | HalfWeight::Q4K { .. }
-        | HalfWeight::Iq4Xs { .. } => (usize::MAX, 1.0, 1.0, 0, 0),
+        | HalfWeight::Iq4Xs { .. }
+        | HalfWeight::LowBit { .. } => (usize::MAX, 1.0, 1.0, 0, 0),
     }
 }
 
@@ -109,7 +110,8 @@ impl DecodeGemm {
             | HalfWeight::Q6K { bytes }
             | HalfWeight::Q5K { bytes }
             | HalfWeight::Q4K { bytes }
-            | HalfWeight::Iq4Xs { bytes } => b.arg(bytes).arg(x),
+            | HalfWeight::Iq4Xs { bytes }
+            | HalfWeight::LowBit { bytes, .. } => b.arg(bytes).arg(x),
         };
         b.arg(x).arg(&out);
         match ids {
@@ -185,7 +187,8 @@ impl DecodeGemm {
             | HalfWeight::Q6K { .. }
             | HalfWeight::Q5K { .. }
             | HalfWeight::Q4K { .. }
-            | HalfWeight::Iq4Xs { .. } => {
+            | HalfWeight::Iq4Xs { .. }
+            | HalfWeight::LowBit { .. } => {
                 return Err(InklingError::Shape(
                     "no dense decode GEMM for this weight format",
                 ));
@@ -214,7 +217,8 @@ impl DecodeGemm {
             | HalfWeight::Q6K { .. }
             | HalfWeight::Q5K { .. }
             | HalfWeight::Q4K { .. }
-            | HalfWeight::Iq4Xs { .. } => unreachable!("rejected above"),
+            | HalfWeight::Iq4Xs { .. }
+            | HalfWeight::LowBit { .. } => unreachable!("rejected above"),
         }
         let ptr = Cuda::address(out, stream).raw();
         self.launch(
@@ -425,7 +429,8 @@ impl DecodeGemm {
             HalfWeight::Q6K { .. }
             | HalfWeight::Q5K { .. }
             | HalfWeight::Q4K { .. }
-            | HalfWeight::Iq4Xs { .. } => Err(InklingError::Shape(
+            | HalfWeight::Iq4Xs { .. }
+            | HalfWeight::LowBit { .. } => Err(InklingError::Shape(
                 "no expert decode GEMM for K-quant weights",
             )),
         }

@@ -56,6 +56,8 @@ memmap2 = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokenizers = "0.22"
+# The server's tokenizer, which a test here includes, has tests that derive.
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 # Cargo cannot gate a binary from inside its source, so each says here which

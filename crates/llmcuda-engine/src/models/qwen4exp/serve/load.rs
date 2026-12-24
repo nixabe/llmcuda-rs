@@ -82,11 +82,11 @@ pub(crate) struct Qwen4ExpRuntime {
 
 impl Qwen4ExpRuntime {
     pub(crate) fn load(
-        device_ordinal: usize,
         model_path: &Path,
         mut config: ModelConfig,
         runtime: RuntimeConfig,
     ) -> Result<Self, RuntimeError> {
+        let device_ordinal = runtime.devices.first().ordinal;
         let refuse = |what: &str| {
             RuntimeError::Model(
                 llmcuda_model::qwen4::ARCHITECTURE,

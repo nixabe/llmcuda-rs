@@ -2,7 +2,9 @@
 
 use llmcuda_engine::models::{ModelSpec, ServingOptions};
 use llmcuda_engine::{Speculation, models};
-use llmcuda_model::{DeviceBackend, EngramStore, Features, KvCacheType, KvCacheTypes, ModelConfig};
+use llmcuda_model::{
+    DeviceBackend, EngramStore, Features, KvCacheType, KvCacheTypes, ModelConfig, SplitMode,
+};
 use llmcuda_server::cli::{Args, EngramHome};
 
 /// The model at a path: its settings, and what they are served with.
@@ -57,6 +59,7 @@ pub(crate) fn serving_options(
 ) -> ServingOptions {
     ServingOptions {
         backend,
+        split: SplitMode::None,
         model: args.model.clone(),
         slots: args.slots_per_worker,
         total_context: args.total_context,

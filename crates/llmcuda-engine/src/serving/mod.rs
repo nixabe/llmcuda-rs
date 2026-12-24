@@ -34,7 +34,6 @@ use crate::models;
 use crate::sampling::SamplingParams;
 use crate::serving::decision::DecisionSpans;
 use crate::serving::runtime::{RuntimeConfig, RuntimeError, RuntimeStep};
-use crate::serving::worker::DeviceId;
 
 /// Answer commands until the handle stops the thread or is gone.
 fn serve(runtime: &mut dyn ModelRuntime, commands: &Receiver<RuntimeCommand>) {
@@ -149,36 +148,40 @@ struct Ready {
 }
 
 impl DeviceRuntimeHandle {
-    /// Start the device's thread and load the model on it. Returns once the
-    /// model is loaded, or with why it could not be.
+    /// Start the thread of `runtime`'s device, or of the several a model is
+    /// split over, and load the model from it. Returns once the model is
+    /// loaded, or with why it could not be.
     pub fn spawn(
-        device: DeviceId,
         model_path: PathBuf,
         config: ModelConfig,
         runtime: RuntimeConfig,
     ) -> Result<Self, RuntimeError> {
         let load =
-            models::loader(config.architecture, device.backend).map_err(RuntimeError::Schema)?;
+            models::loader(config.architecture, &runtime.devices).map_err(RuntimeError::Schema)?;
+        let ordinals: Vec<String> = runtime
+            .devices
+            .ordinals()
+            .iter()
+            .map(usize::to_string)
+            .collect();
         let (commands, receiver) = sync_channel::<RuntimeCommand>(1);
         let (ready_tx, ready_rx) = sync_channel::<Result<Ready, RuntimeError>>(0);
         let thread = std::thread::Builder::new()
-            .name(format!("llmcuda-gpu-{}", device.ordinal))
-            .spawn(
-                move || match load(device.ordinal, &model_path, config, runtime) {
-                    Ok(mut runtime) => {
-                        let ready = Ready {
-                            slots: runtime.slots(),
-                            kept_here: runtime.kept_here(),
-                        };
-                        if ready_tx.send(Ok(ready)).is_ok() {
-                            serve(runtime.as_mut(), &receiver);
-                        }
+            .name(format!("llmcuda-gpu-{}", ordinals.join("+")))
+            .spawn(move || match load(&model_path, config, runtime) {
+                Ok(mut runtime) => {
+                    let ready = Ready {
+                        slots: runtime.slots(),
+                        kept_here: runtime.kept_here(),
+                    };
+                    if ready_tx.send(Ok(ready)).is_ok() {
+                        serve(runtime.as_mut(), &receiver);
                     }
-                    Err(error) => {
-                        let _ = ready_tx.send(Err(error));
-                    }
-                },
-            )
+                }
+                Err(error) => {
+                    let _ = ready_tx.send(Err(error));
+                }
+            })
             .map_err(|_| RuntimeError::RuntimeStopped)?;
         let Ready { slots, kept_here } = ready_rx
             .recv()

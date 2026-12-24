@@ -20,6 +20,7 @@ use crate::drafting::dflash::DFlashError;
 use crate::models::qwen35moe::block::mtp::MtpBlockError;
 #[cfg(feature = "cuda")]
 use crate::models::qwen35moe::forward::ForwardError;
+use crate::serving::worker::Devices;
 
 /// Pinned snapshot capacity per worker when no budget is given: this many
 /// attention intervals and a recurrent state for each. One such pair at the
@@ -47,6 +48,10 @@ pub const DEFAULT_DECISION_MAX_POSITIONS: usize = 16_384;
 /// would compile.
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
+    /// The device the model goes on, or the several it is split over, with
+    /// the first at rank 0. A model is given several only if its
+    /// [`llmcuda_model::Features::split`] takes them.
+    pub devices: Devices,
     /// Tokens per chunked-prefill step.
     pub prefill_chunk: usize,
     /// Widest decode batch this worker will be asked to run.
@@ -136,6 +141,9 @@ pub enum RuntimeError {
     Load(LoadError),
     #[cfg(feature = "cuda")]
     Forward(ForwardError),
+    /// The cards of a split model could not work together.
+    #[cfg(feature = "cuda")]
+    Team(String),
     State(StateError),
     ZeroPrefillChunk,
     ZeroBatchWidth,
@@ -195,6 +203,8 @@ impl core::fmt::Display for RuntimeError {
             Self::Load(e) => write!(f, "weight load failed: {e}"),
             #[cfg(feature = "cuda")]
             Self::Forward(e) => write!(f, "forward pass failed: {e}"),
+            #[cfg(feature = "cuda")]
+            Self::Team(e) => write!(f, "split over several cards: {e}"),
             Self::State(e) => write!(f, "sequence state failed: {e}"),
             Self::Speculation(e) => write!(f, "speculative decoding: {e}"),
             #[cfg(feature = "cuda")]
@@ -231,6 +241,25 @@ impl core::error::Error for RuntimeError {}
 impl From<crate::device::cuda::DeviceError> for RuntimeError {
     fn from(value: crate::device::cuda::DeviceError) -> Self {
         Self::Driver(Box::new(value))
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl From<llmcuda_cuda::CommError> for RuntimeError {
+    fn from(value: llmcuda_cuda::CommError) -> Self {
+        Self::Team(value.to_string())
+    }
+}
+
+/// What a rank's job returned is what went wrong; only where the team itself
+/// failed is there more to say.
+#[cfg(feature = "cuda")]
+impl From<llmcuda_cuda::TeamError<RuntimeError>> for RuntimeError {
+    fn from(value: llmcuda_cuda::TeamError<RuntimeError>) -> Self {
+        match value.cause {
+            llmcuda_cuda::comm::Cause::Failed(error) => error,
+            _ => Self::Team(value.to_string()),
+        }
     }
 }
 

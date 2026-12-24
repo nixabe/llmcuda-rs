@@ -262,7 +262,7 @@ fn bind(sized: &[Sized<'_>]) -> Workers {
             first,
         );
         workers.plans.push(WorkerPlan {
-            device: card.id,
+            devices: card.id.into(),
             card: card.name.clone(),
             cache: cache.clone(),
             sched: *sched,
@@ -437,7 +437,7 @@ mod tests {
         assert_eq!(workers.plans.len(), workers.serving.len());
         let context = |plan: &WorkerPlan| {
             let blocks = plan.attention_blocks * plan.cache.attention_block_size();
-            (plan.device.ordinal, blocks)
+            (plan.devices.first().ordinal, blocks)
         };
         Some(workers.plans.iter().map(context).collect())
     }

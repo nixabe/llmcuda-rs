@@ -55,7 +55,7 @@ fn run() -> Checked<()> {
         info!(
             "{:<16} worker {index} on {}, {} attention blocks",
             if index == 0 { "engine" } else { "" },
-            plan.device,
+            plan.devices,
             plan.attention_blocks
         );
     }

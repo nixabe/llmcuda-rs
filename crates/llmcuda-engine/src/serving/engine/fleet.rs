@@ -15,17 +15,18 @@ use crate::cache::prefix::SequenceChain;
 use crate::cache::shared::SharedPrefixes;
 use crate::serving::board::Board;
 use crate::serving::runtime::RuntimeError;
-use crate::serving::worker::{DeviceId, ServingConfig, Worker, WorkerId};
+use crate::serving::worker::{DeviceId, Devices, ServingConfig, Worker, WorkerId};
 
-/// One worker of an engine, before it has a device.
+/// One worker of an engine, before it has its device, or the several that
+/// share one copy of the model.
 ///
-/// Cards differ in memory, so each has its own sizes; what a prefix is named
-/// by, the block size, all of them share.
+/// Cards differ in memory, so each worker has its own sizes; what a prefix
+/// is named by, the block size, all of them share.
 #[derive(Debug, Clone)]
 pub struct WorkerPlan {
-    pub device: DeviceId,
-    /// The card's product name. Workers of one backend and name are taken to
-    /// be as fast as each other.
+    pub devices: Devices,
+    /// The card's product name. Workers of one backend and name, with as many
+    /// cards, are taken to be as fast as each other.
     pub card: String,
     pub cache: CacheConfig,
     pub sched: SchedulerConfig,
@@ -99,7 +100,7 @@ impl Engine {
         gdn_slots_per_worker: u32,
     ) -> Self {
         let plan = |&device: &DeviceId| WorkerPlan {
-            device,
+            devices: device.into(),
             card: String::new(),
             cache: cache.clone(),
             sched,
@@ -131,12 +132,12 @@ impl Engine {
         let group = plans
             .iter()
             .map(|plan| {
-                let backend = plan.device.backend;
+                let backend = plan.devices.backend;
                 let known = prefixes.iter().position(|(b, _)| *b == backend);
                 known.unwrap_or_else(|| {
                     let deepest = plans
                         .iter()
-                        .filter(|other| other.device.backend == backend)
+                        .filter(|other| other.devices.backend == backend)
                         .map(|other| other.attention_blocks)
                         .max();
                     prefixes.push((
@@ -155,7 +156,11 @@ impl Engine {
             .iter()
             .map(|plan| {
                 let same = |other: &WorkerPlan| {
-                    other.device.backend == plan.device.backend && other.card == plan.card
+                    let shape = |of: &WorkerPlan| {
+                        let devices = &of.devices;
+                        (devices.backend, devices.count(), devices.split())
+                    };
+                    shape(other) == shape(plan) && other.card == plan.card
                 };
                 plans.iter().position(same).expect("itself at least")
             })
@@ -166,7 +171,7 @@ impl Engine {
             .map(|(i, plan)| {
                 Worker::new(
                     WorkerId(i as u32),
-                    plan.device,
+                    plan.devices,
                     plan.cache,
                     plan.sched,
                     plan.attention_blocks,

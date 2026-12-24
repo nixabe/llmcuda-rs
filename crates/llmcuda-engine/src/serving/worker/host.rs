@@ -17,7 +17,7 @@ use llmcuda_sched::request::{BatchDescription, NewRequest, RequestId};
 use llmcuda_sched::scheduler::Scheduler;
 use llmcuda_sched::spec::SelfSpecConfig;
 
-use super::config::{DeviceId, ServingConfig, Speculation, WorkerId};
+use super::config::{Devices, ServingConfig, Speculation, WorkerId};
 use crate::cache::snapshots::SnapshotSlots;
 use crate::sampling::SamplingParams;
 use crate::serving::DeviceRuntimeHandle;
@@ -27,7 +27,7 @@ use crate::serving::runtime::{RuntimeConfig, RuntimeError};
 /// One worker's host-side state.
 pub struct Worker {
     pub(super) id: WorkerId,
-    pub(super) device: DeviceId,
+    pub(super) devices: Devices,
     pub(super) cache: CacheConfig,
     /// Attention KV blocks — the group that grows with sequence position.
     pub(super) attention_pool: BlockPool,
@@ -72,12 +72,13 @@ impl Worker {
     /// from `cache`. They are deliberately not derived from one another.
     pub fn new(
         id: WorkerId,
-        device: DeviceId,
+        devices: impl Into<Devices>,
         cache: CacheConfig,
         sched: SchedulerConfig,
         attention_blocks: u32,
         gdn_slots: u32,
     ) -> Self {
+        let devices = devices.into();
         let attention_pool =
             BlockPool::new("attention", cache.attention_page_bytes(), attention_blocks);
         let gdn_pool = BlockPool::new("gdn", cache.gdn_page_bytes(), gdn_slots);
@@ -91,12 +92,12 @@ impl Worker {
                 gdn: None,
             })
             .collect();
-        let board = Arc::new(Board::new(id, device, &scheduler));
+        let board = Arc::new(Board::new(id, devices.clone(), &scheduler));
         Self {
             board,
             prompt_run: None,
             id,
-            device,
+            devices,
             cache,
             attention_pool,
             gdn_pool,
@@ -238,10 +239,10 @@ impl Worker {
         };
         let vocab = model.vocab_size;
         self.runtime = Some(DeviceRuntimeHandle::spawn(
-            self.device,
             model_path.to_path_buf(),
             model,
             RuntimeConfig {
+                devices: self.devices.clone(),
                 prefill_chunk: serving.prefill_chunk,
                 max_batch,
                 spec,
@@ -295,7 +296,7 @@ impl core::fmt::Debug for Worker {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Worker")
             .field("id", &self.id)
-            .field("device", &self.device)
+            .field("devices", &self.devices)
             .field("kv_utilization", &self.kv_utilization())
             .field("waiting", &self.scheduler.waiting_len())
             .field("running", &self.scheduler.running_len())

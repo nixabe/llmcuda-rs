@@ -20,16 +20,18 @@ mod spec;
 
 use std::path::Path;
 
-use llmcuda_model::{DeviceBackend, ModelConfig};
+use llmcuda_model::{Architecture, DeviceBackend, ModelConfig};
 
 use crate::serving::ModelRuntime;
 use crate::serving::runtime::{RuntimeConfig, RuntimeError};
+use crate::serving::worker::Devices;
 
 pub use spec::{ModelSpec, ServingOptions, SnapshotLayout, VramPlan};
 
-/// Load a model onto a device, on the thread that will own it.
+/// Load a model onto [`RuntimeConfig::devices`], on the thread that will own
+/// it. A model split over several has a thread for each beside that one.
 pub(crate) type Load =
-    fn(usize, &Path, ModelConfig, RuntimeConfig) -> Result<Box<dyn ModelRuntime>, RuntimeError>;
+    fn(&Path, ModelConfig, RuntimeConfig) -> Result<Box<dyn ModelRuntime>, RuntimeError>;
 
 /// One registry entry: a model, and what serves it on each backend of this
 /// build that does.
@@ -56,14 +58,9 @@ macro_rules! model {
         }
     };
     (@load $runtime:path) => {
-        |device_ordinal, path, config, runtime| {
+        |path, config, runtime| {
             use $runtime as Runtime;
-            Ok(Box::new(Runtime::load(
-                device_ordinal,
-                path,
-                config,
-                runtime,
-            )?))
+            Ok(Box::new(Runtime::load(path, config, runtime)?))
         }
     };
 }
@@ -123,9 +120,17 @@ pub fn find(architecture: &str) -> Result<&'static dyn ModelSpec, String> {
         })
 }
 
-/// What loads the model a file calls `architecture` onto a `backend`
-/// device.
-pub(crate) fn loader(architecture: &str, backend: DeviceBackend) -> Result<Load, String> {
+/// What loads the model a file calls `architecture` onto `devices`.
+pub(crate) fn loader(architecture: &str, devices: &Devices) -> Result<Load, String> {
+    let backend = devices.backend;
+    let split = devices.split();
+    let features = Architecture::named(architecture).and_then(|a| a.features(backend));
+    if features.is_some_and(|f| !f.split.take(split)) {
+        return Err(format!(
+            "{architecture} is not split by {split} on {backend}: that is for {}",
+            Architecture::listing(backend, |f| f.split.take(split))
+        ));
+    }
     let on = |model: &Model| {
         let load = model.loads.iter().find(|(b, _)| *b == backend);
         load.map(|&(_, load)| load)
@@ -171,9 +176,10 @@ pub fn published_projector(kind: &str) -> Option<Box<dyn images::ImageInput>> {
 
 #[cfg(test)]
 mod tests {
-    use llmcuda_model::ARCHITECTURES;
+    use llmcuda_model::{ARCHITECTURES, SplitMode};
 
     use super::*;
+    use crate::serving::worker::DeviceId;
 
     /// The two lists, of what runs on a backend and of what this build has
     /// for it, are kept apart and must agree.
@@ -183,9 +189,13 @@ mod tests {
             (DeviceBackend::Cuda, cfg!(feature = "cuda")),
             (DeviceBackend::Hip, cfg!(feature = "hip")),
         ] {
+            let device = DeviceId {
+                backend,
+                ordinal: 0,
+            };
             for architecture in &ARCHITECTURES {
                 assert_eq!(
-                    loader(architecture.name, backend).is_ok(),
+                    loader(architecture.name, &device.into()).is_ok(),
                     built && architecture.features(backend).is_some(),
                     "{} on {backend}",
                     architecture.name
@@ -193,5 +203,24 @@ mod tests {
             }
         }
         assert!(find("llama").is_err_and(|why| why.contains("inkling2_loop")));
+    }
+
+    /// A runtime that knows one device is never given two.
+    #[test]
+    fn a_split_goes_only_to_a_model_that_takes_it() {
+        for architecture in &ARCHITECTURES {
+            for backend in DeviceBackend::ALL {
+                let Some(features) = architecture.features(backend) else {
+                    continue;
+                };
+                for split in [SplitMode::Layer, SplitMode::Tensor] {
+                    let devices = Devices::sharing(backend, [0, 1], split);
+                    if !features.split.take(split) {
+                        let why = loader(architecture.name, &devices).expect_err("refused");
+                        assert!(why.contains("is not split by"), "{why}");
+                    }
+                }
+            }
+        }
     }
 }

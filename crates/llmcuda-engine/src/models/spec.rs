@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 
 use llmcuda_gguf::GgufFile;
 use llmcuda_model::budget::VramBudget;
-use llmcuda_model::{DeviceBackend, EngramStore, KvCacheType, KvCacheTypes, ModelConfig};
+use llmcuda_model::{
+    DeviceBackend, EngramStore, KvCacheType, KvCacheTypes, ModelConfig, SplitMode,
+};
 
 use super::images::ImageInput;
 use crate::serving::worker::Speculation;
@@ -17,6 +19,8 @@ use crate::serving::worker::Speculation;
 #[derive(Debug, Clone)]
 pub struct ServingOptions {
     pub backend: DeviceBackend,
+    /// How the model lies on a worker's cards.
+    pub split: SplitMode,
     pub model: PathBuf,
     /// Sequences a worker holds at once.
     pub slots: u32,
@@ -110,6 +114,31 @@ pub trait ModelSpec: Sync {
         _plan: &mut VramPlan,
     ) -> Result<(), String> {
         Ok(())
+    }
+
+    /// Each card's budget for a worker on cards of `capacities` bytes, in the
+    /// order of its ranks, from the generic budget of the whole model.
+    ///
+    /// A model on one card has the one [`Self::plan_vram`] corrects. A model
+    /// that can be split says here what of it is on which card, by
+    /// [`ServingOptions::split`], and its loader must do the same:
+    /// [`llmcuda_model::assign_layers`] gives both the same layers from the
+    /// same numbers.
+    fn plan_cards(
+        &self,
+        config: &ModelConfig,
+        options: &ServingOptions,
+        capacities: &[u64],
+        mut whole: VramPlan,
+    ) -> Result<Vec<VramPlan>, String> {
+        if capacities.len() != 1 {
+            return Err(format!(
+                "{} has no plan for several cards",
+                config.architecture
+            ));
+        }
+        self.plan_vram(config, options, &mut whole)?;
+        Ok(vec![whole])
     }
 
     /// The image input of the projector in `file`, checked against the

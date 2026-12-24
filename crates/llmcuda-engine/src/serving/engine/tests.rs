@@ -229,8 +229,8 @@ fn cancellation_removes_a_waiting_request_from_its_worker() {
 fn uneven() -> Engine {
     let cache = CacheConfig::with_defaults(ModelConfig::qwen3_6_35b_a3b()).unwrap();
     let sched = SchedulerConfig::new(4096, cache.attention_block_size(), 2, 0.0, 0).unwrap();
-    let plan = |device, attention_blocks| WorkerPlan {
-        device,
+    let plan = |device: DeviceId, attention_blocks| WorkerPlan {
+        devices: device.into(),
         card: String::new(),
         cache: cache.clone(),
         sched,
@@ -331,7 +331,7 @@ fn cards_of_one_kind_are_as_fast_as_each_other() {
         let cache = CacheConfig::with_defaults(ModelConfig::qwen3_6_35b_a3b()).unwrap();
         let sched = SchedulerConfig::new(4096, cache.attention_block_size(), 3, 0.0, 0).unwrap();
         let plan = |(ordinal, card): (usize, &str)| WorkerPlan {
-            device: DeviceId::cuda(ordinal),
+            devices: DeviceId::cuda(ordinal).into(),
             card: card.to_owned(),
             cache: cache.clone(),
             sched,

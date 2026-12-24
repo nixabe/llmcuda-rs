@@ -3,7 +3,8 @@
 //! Three GPUs each hold a complete copy of the model, so any request can be
 //! served by any worker and the answer is identical. Workers never touch each
 //! other's device memory — no P2P, no NCCL, nothing crosses PCIe on the decode
-//! path.
+//! path. A model that can be split may instead be one copy over the several
+//! cards of a worker ([`serving::worker::Devices`]), which do.
 //!
 //! What makes them one engine rather than three servers lives entirely in this
 //! crate: one admission path ([`Engine::place`]), one scoring function
@@ -80,5 +81,5 @@ pub use serving::runtime::{
 };
 #[cfg(feature = "device")]
 pub use serving::worker::{
-    DeviceId, ServingConfig, Speculation, Worker, WorkerExecutionError, WorkerId,
+    DeviceId, Devices, ServingConfig, Speculation, Worker, WorkerExecutionError, WorkerId,
 };

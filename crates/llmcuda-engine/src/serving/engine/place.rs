@@ -85,7 +85,7 @@ impl Engine {
                 "request {} goes to {} ({}): {}",
                 req.id.0,
                 chosen.worker,
-                chosen.device,
+                chosen.devices,
                 explain(candidates, req.prompt_tokens)
             );
         }

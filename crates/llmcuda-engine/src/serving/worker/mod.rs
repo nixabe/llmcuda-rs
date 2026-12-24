@@ -1,12 +1,13 @@
-//! A single worker: one GPU, one cache pool, one scheduler.
+//! A single worker: one GPU, one cache pool, one scheduler. For a model split
+//! over several GPUs it is those, with still one of the others.
 //!
-//! Workers are symmetric. Each holds a complete copy of the model, so any
+//! Workers are symmetric. Each has a complete copy of the model, so any
 //! request can be served by any worker and the answer is identical. What
 //! differs between them is only cost — what they already have cached and how
 //! loaded they are — which is what [`crate::serving::router`] scores.
 //!
-//! Workers never touch each other's device memory. No P2P, no NCCL, nothing
-//! crosses PCIe on the decode path. What makes them one engine is the shared
+//! Workers never touch each other's device memory. Between them there is no
+//! P2P, no NCCL, and nothing crosses PCIe on the decode path. What makes them one engine is the shared
 //! prefix tree above them, not any device-level coupling.
 //!
 //! A worker is initially host-only so routing and admission tests need no GPU.
@@ -21,7 +22,7 @@ mod step;
 #[cfg(test)]
 mod tests;
 
-pub use config::{DeviceId, ServingConfig, Speculation, WorkerId};
+pub use config::{DeviceId, Devices, ServingConfig, Speculation, WorkerId};
 pub use error::WorkerExecutionError;
 pub use host::Worker;
 #[cfg(test)]

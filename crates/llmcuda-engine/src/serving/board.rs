@@ -16,7 +16,7 @@ use parking_lot::Mutex;
 
 use crate::cache::{Held, PrefixCache, Prompt};
 use crate::serving::router::{Candidate, Resume};
-use crate::serving::worker::{DeviceId, WorkerId};
+use crate::serving::worker::{Devices, WorkerId};
 
 /// How far one restore moves the estimate of what they take.
 const RESTORE_WEIGHT: f64 = 0.5;
@@ -56,7 +56,7 @@ impl Costs {
 /// One worker's board.
 pub(crate) struct Board {
     id: WorkerId,
-    device: DeviceId,
+    devices: Devices,
     posted: Mutex<Posted>,
     /// The prefixes its card alone can resume. Set once it has a model that
     /// keeps any.
@@ -75,10 +75,10 @@ struct Posted {
 }
 
 impl Board {
-    pub(crate) fn new(id: WorkerId, device: DeviceId, scheduler: &Scheduler) -> Self {
+    pub(crate) fn new(id: WorkerId, devices: Devices, scheduler: &Scheduler) -> Self {
         Self {
             id,
-            device,
+            devices,
             posted: Mutex::new(Posted {
                 outlook: Outlook::idle(scheduler.capacity()),
                 coming: Vec::new(),
@@ -182,7 +182,7 @@ impl Board {
         }
         Candidate {
             worker: self.id,
-            device: self.device,
+            devices: self.devices.clone(),
             resume: resume as u32,
             from,
             seconds,

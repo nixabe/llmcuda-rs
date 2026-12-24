@@ -1,10 +1,11 @@
 use super::*;
+use crate::serving::worker::DeviceId;
 
 /// An idle worker that would compute for `seconds`.
 fn candidate(id: u32, seconds: f64) -> Candidate {
     Candidate {
         worker: WorkerId(id),
-        device: DeviceId::cuda(id as usize),
+        devices: DeviceId::cuda(id as usize).into(),
         resume: 0,
         from: Resume::Kept,
         seconds,

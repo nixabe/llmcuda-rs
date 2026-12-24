@@ -101,12 +101,12 @@ impl Qwen35MoeRuntime {
     // nightlies this workspace is still built with.
     #[allow(unknown_lints, clippy::large_unopt_stack_frames)]
     pub fn load(
-        device_ordinal: usize,
         model_path: &Path,
         config: ModelConfig,
         runtime: RuntimeConfig,
     ) -> Result<Self, RuntimeError> {
         let RuntimeConfig {
+            devices,
             prefill_chunk,
             max_batch,
             spec,
@@ -126,6 +126,7 @@ impl Qwen35MoeRuntime {
             max_image_patches,
             decision_max_positions,
         } = runtime;
+        let device_ordinal = devices.first().ordinal;
         let load_started = Instant::now();
         if prefill_chunk == 0 {
             return Err(RuntimeError::ZeroPrefillChunk);

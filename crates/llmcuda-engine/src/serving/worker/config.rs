@@ -1,6 +1,7 @@
 //! How a worker serves, and what it is on.
 
-use llmcuda_model::DeviceBackend;
+use llmcuda_model::{DeviceBackend, SplitMode};
+use smallvec::{SmallVec, smallvec};
 
 /// Which speculative decoder a worker runs.
 ///
@@ -175,5 +176,124 @@ impl DeviceId {
 impl core::fmt::Display for DeviceId {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "{} device {}", self.backend, self.ordinal)
+    }
+}
+
+/// The devices of one worker, in the order of their ranks, and how its model
+/// lies on them.
+///
+/// Nearly always one, with the whole model: [`DeviceId`] converts to that.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Devices {
+    pub backend: DeviceBackend,
+    /// Never empty.
+    ordinals: SmallVec<[usize; 4]>,
+    split: SplitMode,
+}
+
+impl Devices {
+    /// The devices `ordinals` of `backend`, sharing one model by `split`.
+    /// One device has the whole of it, whatever `split` says.
+    ///
+    /// # Panics
+    ///
+    /// If there are none, one is there twice, or there are several and no
+    /// split.
+    pub fn sharing(
+        backend: DeviceBackend,
+        ordinals: impl IntoIterator<Item = usize>,
+        split: SplitMode,
+    ) -> Self {
+        let ordinals: SmallVec<[usize; 4]> = ordinals.into_iter().collect();
+        assert!(!ordinals.is_empty(), "a worker has a device");
+        let twice = |(i, ordinal)| ordinals[..i].contains(ordinal);
+        assert!(!ordinals.iter().enumerate().any(twice), "{ordinals:?}");
+        let split = if ordinals.len() == 1 {
+            SplitMode::None
+        } else {
+            assert!(split.is_split(), "{} devices, one model", ordinals.len());
+            split
+        };
+        Self {
+            backend,
+            ordinals,
+            split,
+        }
+    }
+
+    /// The backend's own numbers for them, in the order of the ranks.
+    pub fn ordinals(&self) -> &[usize] {
+        &self.ordinals
+    }
+
+    /// How many there are.
+    pub fn count(&self) -> usize {
+        self.ordinals.len()
+    }
+
+    /// The first, or only, of them.
+    pub fn first(&self) -> DeviceId {
+        DeviceId {
+            backend: self.backend,
+            ordinal: self.ordinals[0],
+        }
+    }
+
+    /// How the model lies on them: on one, whole.
+    pub fn split(&self) -> SplitMode {
+        self.split
+    }
+}
+
+impl From<DeviceId> for Devices {
+    fn from(device: DeviceId) -> Self {
+        Self {
+            backend: device.backend,
+            ordinals: smallvec![device.ordinal],
+            split: SplitMode::None,
+        }
+    }
+}
+
+impl core::fmt::Display for Devices {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let [ordinals @ .., last] = self.ordinals.as_slice() else {
+            return Ok(());
+        };
+        if ordinals.is_empty() {
+            return self.first().fmt(f);
+        }
+        write!(f, "{} devices ", self.backend)?;
+        for ordinal in ordinals {
+            write!(f, "{ordinal}+")?;
+        }
+        write!(f, "{last}, split by {}", self.split)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn devices_say_what_they_are() {
+        let one = Devices::from(DeviceId::cuda(2));
+        assert_eq!(one.to_string(), "CUDA device 2");
+        // Split over one card is not split.
+        let alone = Devices::sharing(DeviceBackend::Cuda, [2], SplitMode::Tensor);
+        assert_eq!(alone, one);
+        let two = Devices::sharing(DeviceBackend::Cuda, [2, 0], SplitMode::Layer);
+        assert_eq!(two.to_string(), "CUDA devices 2+0, split by layer");
+        assert_eq!((two.count(), two.first()), (2, DeviceId::cuda(2)));
+        assert_eq!(
+            (two.ordinals(), two.split()),
+            (&[2, 0][..], SplitMode::Layer)
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "2 devices, one model")]
+    fn several_devices_say_how_they_share() {
+        Devices::sharing(DeviceBackend::Cuda, [0, 1], SplitMode::None);
     }
 }

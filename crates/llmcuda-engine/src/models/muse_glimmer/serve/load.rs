@@ -56,11 +56,11 @@ pub(crate) struct MuseGlimmerRuntime {
 
 impl MuseGlimmerRuntime {
     pub(crate) fn load(
-        device_ordinal: usize,
         model_path: &Path,
         config: ModelConfig,
         runtime: RuntimeConfig,
     ) -> Result<Self, RuntimeError> {
+        let device_ordinal = runtime.devices.first().ordinal;
         let refuse = |what: &str| {
             RuntimeError::Model(
                 llmcuda_model::muse::ARCHITECTURE,

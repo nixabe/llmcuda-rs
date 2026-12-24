@@ -12,7 +12,7 @@
 
 use llmcuda_sched::error::AdmissionError;
 
-use crate::serving::worker::{DeviceId, WorkerId};
+use crate::serving::worker::{Devices, WorkerId};
 
 /// What a worker would resume a request from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,7 +29,7 @@ pub enum Resume {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Candidate {
     pub worker: WorkerId,
-    pub device: DeviceId,
+    pub devices: Devices,
     /// Prompt tokens it need not compute.
     pub resume: u32,
     /// Where they come from.

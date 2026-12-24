@@ -143,7 +143,7 @@ impl Worker {
         // serialized one was to infer it from client-side timings.
         if tracing::enabled!(tracing::Level::DEBUG) {
             debug!(
-                device = self.device.ordinal,
+                devices = ?self.devices.ordinals(),
                 decodes = decode_items,
                 prefills = prefill_items,
                 prefill_tokens,

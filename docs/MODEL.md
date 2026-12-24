@@ -1639,3 +1639,38 @@ Tested: the verify pass against decode steps; served tokens with the
 drafter against without, alone and three at once; the tensor-core verify
 pass of three sequences row for row against one-row passes; and batched
 drafting's tokens together against alone (`muse_dflash2.rs`).
+
+---
+
+# Hy4.1-flash (`hy_v4_flash`): its text
+
+What the server does with this model's text: its tokenizer, template, tool
+calls and stop token. It was checked against llama.cpp at `79513e8` on the
+file's metadata alone, with no forward behind it: no reply the model itself
+wrote has been through it.
+
+- **Tokenizer**: 120,832 tokens, GPT-2 BPE with the `hy_v4` pre-tokenizer.
+  The publisher's `tokenizer.json` and llama.cpp (`src/llama-vocab.cpp`,
+  `LLAMA_VOCAB_PRE_TYPE_HY_V4`) make three splits, each of every piece of
+  the one before: digits in threes, runs of kana and ideographs, then words,
+  punctuation and whitespace. The server makes them with one pattern. Ids
+  are llama.cpp's but for some characters new in Unicode 16, which the
+  regex library in `tokenizers` 0.22 does not know yet. No BOS is added:
+  the BOS token opens every turn, and the template writes it.
+  `<｜hy_end:opensource｜>` (120,025) is the only end of a turn.
+- **Template**: the file's, rendered by the server's Jinja. It has two
+  reasoning efforts, `high` and `no_think`. The reasoning of turns before
+  the last user message is kept only where tools are offered, and under
+  `no_think` none is. Tool results are put in the order of their calls by
+  the calls' ids.
+- **Calls and reasoning**: `<think:opensource>…</think:opensource>`, then the
+  answer, then tagged calls ([API.md](API.md#tool-calling)). The server
+  finds the format, the suffix included, by rendering a call and reading the
+  tags off it (`http::jinja`, `written_call_syntax`); the parser and the
+  grammar are built from what it read
+  (`llmcuda_grammar::CallSyntax::ArgTags`).
+- **Images**: the template writes
+  `<｜hy_image▁start:opensource｜><｜hy_image▁pad:opensource｜><｜hy_image▁end:opensource｜>`
+  for one, and the pad stands for its embeddings.
+
+What checks it is in [TESTING.md](TESTING.md#hy41-flashs-text).

@@ -130,19 +130,22 @@ over its output.
 
 A chat completion can also name how hard to think, where the model's
 template has levels for it (`qwen4exp`'s are `xhigh`, `high`, `low` and
-`off`, and `high` when a request names none):
+`off`, and `high` when a request names none; Hy4.1-flash's are `high` and
+`no_think`, and `high` when a request names none):
 
 ```jsonc
 {"reasoning_effort": "xhigh"}                           // OpenAI's field
 {"chat_template_kwargs": {"reasoning_effort": "xhigh"}} // vLLM's spelling
 ```
 
-`none` or `off` is no thinking, and any other level is thinking whatever
-`--no-reasoning` says, unless the request's `enable_thinking` says
+`none`, `off` or `no_think` is no thinking, and any other level is thinking
+whatever `--no-reasoning` says, unless the request's `enable_thinking` says
 otherwise. A level the template does not know — OpenAI's `medium`, say —
 is rendered at the template's default, with a warning in the log, so a
 client that sends OpenAI's levels to every model is not refused. A template
-with no named levels ignores the field. `/v1/messages` and `/v1/responses`
+with no named levels ignores the field. Where a template's way of not
+thinking is a level called `no_think`, every way of turning reasoning off
+above, in every dialect, renders that level. `/v1/messages` and `/v1/responses`
 do not pass a level through; there is no server-wide default level.
 
 The `thinking` blocks this server emits carry an empty `signature`. The real
@@ -294,12 +297,36 @@ request itself would render.
 
 The model emits calls in its template's XML form
 (`<tool_call><function=name><parameter=key>…`); the server parses that back
-out, typing each argument by its declared schema — a `string` parameter takes
-the text verbatim, everything else parses as JSON — the same rules llama.cpp
-applies to this format. A block that does not parse is returned as plain
+out, typing each argument by its declared schema: a parameter that admits
+only strings (or `null`) takes the text verbatim, everything else parses as
+JSON where it can. These are llama.cpp's rules for this format, except that
+one which admits a string beside something else, a number say, is always a
+string there. A block that does not parse is returned as plain
 text rather than dropped. Because a call only parses once its closing tag
 arrives, streamed calls arrive as one complete delta each, not
 token-by-token.
+
+Hy4.1-flash's template writes its calls another way, every tag ending in
+the same suffix:
+
+```
+<tool_calls:opensource><tool_call:opensource>NAME<arg_key:opensource>KEY</arg_key:opensource><arg_value:opensource>VALUE</arg_value:opensource></tool_call:opensource></tool_calls:opensource>
+```
+
+A server whose template renders a call in that shape, whatever the suffix,
+parses and constrains it instead; the model's name is not asked. Values are
+typed by the same rules. Three more things follow from such a template:
+
+- Reasoning ends at its own closing tag alone. A call written inside it is
+  reasoning, as llama.cpp and vLLM read it.
+- Text, reasoning and tool results reach the template, and the reply reaches
+  the client, with the whitespace they came with: the template trims
+  nothing.
+- The ids of calls and their results (`tool_call_id`, `tool_use_id`,
+  `call_id`) are passed on, because the template puts the results in the
+  order of the calls by them. They are left out for a turn where one is
+  missing or a result holds an image, and its results stay in the order
+  they were sent.
 
 **Offering tools constrains decoding.** A request that carries `tools` gets a
 grammar built from those tools' own schemas, and from the trigger onward the
@@ -317,15 +344,20 @@ turns the whole call back into prose.
 
 The grammar is *lazy*: nothing is masked until `<tool_call>` or a
 `<function=…>` for an offered tool appears in the output, so ordinary prose
-and reasoning cost nothing. While it is masking, a sequence picks its token on
-the host rather than from the on-device argmax, at roughly 50 µs a step over
-this model's 248K-token vocabulary.
+and reasoning cost nothing. For the tagged format above it is
+`<tool_calls…>`, or a bare `<tool_call…>`, after the reasoning has ended.
+While it is masking, a sequence picks its token on the host rather than from
+the on-device argmax, at roughly 50 µs a step over Qwen3.6's 248K-token
+vocabulary.
 
 One thing is constrained less than llama.cpp constrains it: a parameter whose
 schema is an object or an array is held to its surrounding markup but not
 inside its own value, where llama.cpp runs the parameter's full schema through
 `json_schema_to_grammar`. Scalars — strings, enums, booleans, numbers,
-`null` — are constrained the same.
+`null` — are constrained the same. In the tagged format the grammar takes
+required parameters in any order, where llama.cpp's wants them first and in
+the schema's order, and refuses to repeat an optional one, which llama.cpp's
+allows.
 
 `tool_choice` `"auto"` and `"none"` are honoured (`none` withholds the tools
 from the prompt while still rendering tool history). Forcing a call —

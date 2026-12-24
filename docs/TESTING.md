@@ -574,6 +574,19 @@ controls: IQ4_XS and Q4_K through `moe`'s kernels as well, and a reference
 with one scale nibble, one sign byte or one expert id wrong, which the
 gates must refuse.
 
+## Hy4.1-flash's text
+
+| Test | What it asserts | Needs |
+| --- | --- | --- |
+| `llmcuda-server` `tokenizer::hy_v4_tests` | The `hy_v4` pre-tokenizer cuts 86 texts where llama.cpp does, and 50,000 generated ones where the publisher's three splits do; 123 texts, 37 with special tokens in them, get llama.cpp's ids and decode to themselves; any corpus of texts beside llama.cpp's ids for it | nothing (the first two), the model (the third), and `LLMCUDA_HY4_TEXTS` with it (the last) |
+| `llmcuda-server` `the_models_template_renders_as_in_llama_cpp` | 30 requests render to llama.cpp's prompts, byte for byte: turns, both efforts, reasoning kept and dropped, tools, calls with arguments of every type, results in and out of order, images | the model |
+| `llmcuda-server` `http::jinja::arg_tags_tests`, `http::tests` | A stand-in template with the same constructs: the call syntax read off it, the efforts, verbatim text, ids; replies through each dialect's handler to its wire format, whole and streamed, 15 of them against what llama.cpp parses them to | nothing |
+| `llmcuda-grammar` `machine::arg_tags_tests` | The tagged grammar against llama.cpp's own verdict on 41 texts, six of which it is meant to differ on | nothing |
+
+`LLMCUDA_HY4_MODEL` is the first shard, of which only the metadata is read.
+`LLMCUDA_HY4_TEXTS` names files of JSON strings, one a line, with
+`X.llama.jsonl` beside `X.jsonl` holding `{"ids": [..]}` for each.
+
 ## Serving acceptance status
 
 Stated plainly, because a gap you know about is manageable and one you assume

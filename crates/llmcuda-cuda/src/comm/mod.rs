@@ -1,0 +1,381 @@
+//! Several cards working on one model.
+//!
+//! A [`Team`] is a thread a card, each with its own context and stream, and
+//! runs one job on all of them at a time. In a job each [`Rank`] has a
+//! [`Comm`], which is [`llmcuda_backend::Collective`]'s answer on CUDA: sums
+//! over the cards for a model whose every layer is spread over them, and
+//! passes to the next card for one whose layers are.
+//!
+//! ## How ranks meet
+//!
+//! On their cards, and not on the host. An operation is one kernel, which
+//! writes to the other ranks' mailboxes and then waits, on the device, for
+//! what they write to its own (`comm.cu`). So a submission never waits for
+//! another rank's, and a thread may be hundreds of launches ahead of one
+//! that is late. A mailbox is memory of the card that reads it, if the
+//! other can write there (`cuDeviceCanAccessPeer`: over NVLink, or PCIe
+//! where the host allows it), and page-locked host memory otherwise. The
+//! kernels are the same.
+//!
+//! ## When a rank fails
+//!
+//! A kernel waiting for a rank that will never send would wait for ever, and
+//! its rank's thread with it. So a waiting kernel also reads a word of host
+//! memory, which is set as soon as any rank's job returns an error or
+//! panics; and one that has waited for [`CommConfig::patience`] gives up by
+//! itself, which is what ranks that submitted different operations come to.
+//!
+//! ## What else can hold a rank
+//!
+//! A wait on the device ends once the other ranks have submitted what it
+//! waits for, so nothing may keep them from submitting it. Ranks on cards of
+//! their own share only the driver. Ranks that share a card, as a test may
+//! have them, share its context, and a copy from the device to ordinary host
+//! memory was found to block every other call on its context until it is
+//! done: such a rank synchronizes its stream first, which does not, and
+//! copies then.
+
+mod crew;
+mod kernels;
+mod mailbox;
+mod team;
+
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+
+use cudarc::driver::{CudaContext, CudaSlice, CudaStream, DevicePtr, DriverError};
+use llmcuda_backend::{Backend, Collective, Element};
+
+use crate::backend::Cuda;
+use kernels::{Exchange, Kernels};
+use mailbox::{Relay, Shared, Signal};
+pub use team::{Cause, Rank, Team, TeamError};
+
+/// Cards one team may have.
+pub const MAX_RANKS: usize = 8;
+
+/// Elements up to which an exchange goes a word at a time by default. That
+/// carries eight bytes for every four, and saves the fence and the count
+/// that a large exchange ends with.
+const WORD_LIMIT: usize = 16 * 1024;
+
+/// Which memory ranks may meet in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CommPath {
+    /// The card's own, between cards that can reach each other's, and the
+    /// host's between those that cannot.
+    #[default]
+    Auto,
+    /// The host's, whatever the cards can do.
+    Host,
+}
+
+/// How the ranks of a [`Team`] are joined.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CommConfig {
+    pub path: CommPath,
+    /// 32-bit words one [`Collective::send_next`] may leave with the next
+    /// rank before that has asked for them. Zero is a team that never
+    /// passes anything on, and has no memory for it.
+    pub relay_words: usize,
+    /// Sends the next rank may be behind by; taken up to a power of two.
+    pub relay_slots: usize,
+    /// How long a kernel waits for another rank before it gives up.
+    pub patience: Duration,
+    /// Elements up to which an exchange goes a word at a time.
+    pub word_limit: usize,
+}
+
+impl Default for CommConfig {
+    fn default() -> Self {
+        Self::tensor()
+    }
+}
+
+impl CommConfig {
+    /// For a model with every layer spread over the cards.
+    pub fn tensor() -> Self {
+        Self {
+            path: CommPath::Auto,
+            relay_words: 0,
+            relay_slots: 0,
+            patience: Duration::from_secs(120),
+            word_limit: WORD_LIMIT,
+        }
+    }
+
+    /// For a model with its layers spread over the cards, which passes on
+    /// up to `words` 32-bit words at a time. A longer pass works, and waits
+    /// for the next card to take its beginning.
+    ///
+    /// With `slots` passes held, a card can be that many pieces of a prompt
+    /// ahead of the next one.
+    pub fn layer(words: usize, slots: usize) -> Self {
+        Self {
+            relay_words: words,
+            relay_slots: slots,
+            ..Self::tensor()
+        }
+    }
+
+    fn relay(&self) -> Relay {
+        Relay::new(self.relay_words, self.relay_slots)
+    }
+
+    /// Bytes rank `rank` of `size` allocates to be joined to the others: of
+    /// its card, where they can write to it, else of the host.
+    pub fn mailbox_bytes(&self, rank: usize, size: usize) -> u64 {
+        (0..size)
+            .filter(|&from| from != rank)
+            .map(|from| mailbox::mailbox_bytes(from, rank, self.relay()) as u64)
+            .sum()
+    }
+}
+
+/// Why a rank could not work with the others.
+#[derive(Debug)]
+pub enum CommError {
+    Driver(DriverError),
+    /// `comm.cu` did not compile.
+    Compile(String),
+    /// Another rank has failed. Its error is the one to report.
+    Halted,
+    /// A kernel of this rank gave up waiting for another.
+    Late {
+        rank: usize,
+        waited_for: usize,
+    },
+    /// The team was not made for this.
+    Unsupported(String),
+}
+
+impl core::fmt::Display for CommError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Driver(e) => write!(f, "CUDA driver error: {e}"),
+            Self::Compile(e) => write!(f, "the collectives' kernels did not compile: {e}"),
+            Self::Halted => write!(f, "another card of the team has failed"),
+            Self::Late { rank, waited_for } => write!(
+                f,
+                "card {rank} of the team gave up waiting for card {waited_for}"
+            ),
+            Self::Unsupported(e) => f.write_str(e),
+        }
+    }
+}
+
+impl core::error::Error for CommError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Driver(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<DriverError> for CommError {
+    fn from(e: DriverError) -> Self {
+        Self::Driver(e)
+    }
+}
+
+/// One card's end of a [`Team`]. See [`Collective`] for what it does.
+///
+/// Cheap to clone, and confined to its rank's thread.
+#[derive(Clone)]
+pub struct Comm {
+    /// `None` for a card by itself.
+    joined: Option<Rc<Joined>>,
+}
+
+/// What a rank of more than one has.
+struct Joined {
+    rank: usize,
+    size: usize,
+    stream: Arc<CudaStream>,
+    kernels: Kernels,
+    /// `None` for a team that passes nothing on.
+    relay: Option<Relay>,
+    signal: Arc<Signal>,
+    /// The mailboxes this rank reads. Every other rank writes to one, so
+    /// they go only once all are idle, which the team sees to.
+    mailboxes: Vec<Shared>,
+    turns: CudaSlice<u32>,
+}
+
+impl Comm {
+    /// One card by itself, for which every operation is nothing to do.
+    pub fn solo() -> Self {
+        Self { joined: None }
+    }
+
+    /// Whether every other card writes straight to this one's memory.
+    pub fn is_direct(&self) -> bool {
+        self.joined
+            .as_ref()
+            .is_none_or(|j| j.mailboxes.iter().all(|m| !m.on_host()))
+    }
+
+    /// Whether the team still works, as far as is known without waiting.
+    pub fn check(&self) -> Result<(), CommError> {
+        let Some(joined) = &self.joined else {
+            return Ok(());
+        };
+        if let Some(waited_for) = joined.signal.late(joined.rank) {
+            return Err(CommError::Late {
+                rank: joined.rank,
+                waited_for,
+            });
+        }
+        if joined.signal.is_raised() {
+            return Err(CommError::Halted);
+        }
+        Ok(())
+    }
+
+    /// Submit `exchange` over `words` words at `x`.
+    ///
+    /// # Safety
+    /// As [`Kernels::exchange`].
+    unsafe fn exchange(&self, exchange: Exchange, x: u64, words: usize) -> Result<(), CommError> {
+        let Some(joined) = &self.joined else {
+            return Ok(());
+        };
+        self.check()?;
+        if words > 0 {
+            // SAFETY: the caller's contract, and this rank's own links.
+            unsafe { joined.kernels.exchange(exchange, x, words) }?;
+        }
+        Ok(())
+    }
+
+    /// Submit a pass of `words` words at `x`.
+    ///
+    /// # Safety
+    /// As [`Kernels::relay`], but for the neighbour, whose absence is
+    /// nothing to do.
+    unsafe fn relay(&self, sends: bool, x: u64, words: usize) -> Result<(), CommError> {
+        let Some(joined) = &self.joined else {
+            return Ok(());
+        };
+        if (sends && self.is_last()) || (!sends && self.is_first()) {
+            return Ok(());
+        }
+        self.check()?;
+        let relay = joined.relay.ok_or_else(|| {
+            CommError::Unsupported("this team was not made to pass anything on".to_owned())
+        })?;
+        if words > 0 {
+            // SAFETY: the caller's contract; the neighbour is there.
+            unsafe { joined.kernels.relay(relay, sends, x, words) }?;
+        }
+        Ok(())
+    }
+
+    /// Where `buffer[offset..]` is, with `len` elements checked to be there,
+    /// and the words they are.
+    #[track_caller]
+    fn words<T: Element>(&self, buffer: &CudaSlice<T>, offset: usize, len: usize) -> (u64, usize) {
+        assert!(
+            offset
+                .checked_add(len)
+                .is_some_and(|end| end <= buffer.len()),
+            "{len} elements at offset {offset} of a {}-element buffer",
+            buffer.len()
+        );
+        assert!(
+            size_of::<T>().is_multiple_of(size_of::<u32>()),
+            "elements of {} bytes are not whole words",
+            size_of::<T>()
+        );
+        let Some(joined) = &self.joined else {
+            return (0, 0);
+        };
+        let (address, _record) = buffer.device_ptr(&joined.stream);
+        (
+            address + (offset * size_of::<T>()) as u64,
+            len * (size_of::<T>() / size_of::<u32>()),
+        )
+    }
+}
+
+impl Collective<Cuda> for Comm {
+    type Error = CommError;
+
+    fn rank(&self) -> usize {
+        self.joined.as_ref().map_or(0, |j| j.rank)
+    }
+
+    fn size(&self) -> usize {
+        self.joined.as_ref().map_or(1, |j| j.size)
+    }
+
+    fn all_reduce_sum(
+        &self,
+        buffer: &mut CudaSlice<f32>,
+        offset: usize,
+        len: usize,
+    ) -> Result<(), CommError> {
+        let (x, words) = self.words(buffer, offset, len);
+        // SAFETY: the range is the buffer's own, borrowed exclusively, and
+        // a buffer frees itself in its stream's order.
+        unsafe { self.exchange(Exchange::Sum, x, words) }
+    }
+
+    fn all_gather<T: Element>(
+        &self,
+        buffer: &mut CudaSlice<T>,
+        offset: usize,
+        len: usize,
+    ) -> Result<(), CommError> {
+        let (x, all) = self.words(buffer, offset, len * self.size());
+        let words = all / self.size();
+        let each = u32::try_from(words)
+            .map_err(|_| CommError::Unsupported(format!("a gather of {words} words a card")))?;
+        // SAFETY: as above, of every rank's part.
+        unsafe { self.exchange(Exchange::Gather { each }, x, words) }
+    }
+
+    fn broadcast<T: Element>(
+        &self,
+        buffer: &mut CudaSlice<T>,
+        offset: usize,
+        len: usize,
+        root: usize,
+    ) -> Result<(), CommError> {
+        assert!(root < self.size(), "rank {root} of {}", self.size());
+        let (x, words) = self.words(buffer, offset, len);
+        // SAFETY: as above.
+        unsafe { self.exchange(Exchange::Root { root: root as u32 }, x, words) }
+    }
+
+    fn send_next<T: Element>(
+        &self,
+        buffer: &CudaSlice<T>,
+        offset: usize,
+        len: usize,
+    ) -> Result<(), CommError> {
+        let (x, words) = self.words(buffer, offset, len);
+        // SAFETY: as above; a send only reads.
+        unsafe { self.relay(true, x, words) }
+    }
+
+    fn recv_prev<T: Element>(
+        &self,
+        buffer: &mut CudaSlice<T>,
+        offset: usize,
+        len: usize,
+    ) -> Result<(), CommError> {
+        let (x, words) = self.words(buffer, offset, len);
+        // SAFETY: as above.
+        unsafe { self.relay(false, x, words) }
+    }
+}
+
+/// Open the card at `ordinal` for one rank.
+fn open(ordinal: usize) -> Result<(Arc<CudaContext>, Arc<CudaStream>), DriverError> {
+    let device = Cuda::open(ordinal)?;
+    let stream = Cuda::new_stream(&device)?;
+    Ok((device, stream))
+}

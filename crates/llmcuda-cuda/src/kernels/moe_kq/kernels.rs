@@ -57,13 +57,22 @@ const FP16_FFN_BN: u32 = 64;
 
 const FP16_DOWN_BN: u32 = 128;
 
+/// The parts of the source [`super::super::moe_low`]'s kernels are built from
+/// too: the 22-bit integer dot products, and the fp16 tensor-core loads and
+/// products.
+pub(crate) const INT_PRIMS_SRC: &str = include_str!("int_prims.cuh");
+
+pub(crate) const FP16_PRIMS_SRC: &str = include_str!("fp16_prims.cuh");
+
 pub(crate) const MOE_KQ_SRC: &str = concat!(
     "\n",
     include_str!("stage.cuh"),
     include_str!("wide.cuh"),
+    include_str!("fp16_prims.cuh"),
     include_str!("fp16.cuh"),
     include_str!("narrow.cuh"),
     include_str!("entries.cuh"),
+    include_str!("int_prims.cuh"),
     include_str!("narrow_int.cuh"),
 );
 

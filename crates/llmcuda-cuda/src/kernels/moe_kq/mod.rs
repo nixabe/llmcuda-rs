@@ -73,6 +73,6 @@ pub use format::KqFormat;
 pub(crate) use format::{KqActivations, KqDispatch, KqShape};
 #[cfg(test)]
 pub(crate) use gemv::SLOT_TILES;
-pub(crate) use kernels::{MIN_TOKENS, MoeKqKernels};
+pub(crate) use kernels::{FP16_PRIMS_SRC, INT_PRIMS_SRC, MIN_TOKENS, MoeKqKernels};
 #[cfg(test)]
 use kernels::{down_shared_bytes, ffn_shared_bytes};

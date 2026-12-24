@@ -5,7 +5,7 @@
 //! which model it is.
 
 use llmcuda_model::{
-    Architecture, DeviceBackend, Features, KvCacheType, KvCacheTypes, ModelConfig,
+    Architecture, DeviceBackend, Features, KvCacheType, KvCacheTypes, ModelConfig, SplitMode,
 };
 use llmcuda_server::cli::{Args, EngramHome, SpecType};
 
@@ -52,6 +52,27 @@ pub(crate) fn refusal(
                 "{name}: its decode step advances at most {0} sequences; use -s {0} or fewer",
                 features.max_slots
             ),
+        );
+    }
+    if !features.split.take(args.split_mode) {
+        let (what, has): (_, fn(&Features) -> bool) = match args.split_mode {
+            SplitMode::Layer => ("one model's layers spread over cards", |f| f.split.layer),
+            _ => ("one model's every layer spread over cards", |f| {
+                f.split.tensor
+            }),
+        };
+        return only(
+            "cards",
+            &format!("--split-mode {}", args.split_mode),
+            what,
+            has,
+        );
+    }
+    if args.split_mode.is_split() && args.cache_vram > 0 {
+        return refuse(
+            "cache",
+            "--cache-vram: checkpoints are kept in host memory where a model is split over cards"
+                .to_owned(),
         );
     }
     if args.mmproj.is_some() && !features.images {
@@ -223,6 +244,23 @@ mod tests {
     use clap::Parser;
 
     use super::*;
+
+    #[test]
+    fn a_split_is_refused_by_a_model_that_has_none() {
+        for (architecture, backend) in [
+            ("qwen35moe", DeviceBackend::Cuda),
+            ("inkling2_loop", DeviceBackend::Hip),
+        ] {
+            for mode in ["layer", "tensor"] {
+                let why = refused(architecture, backend, &["--split-mode", mode]).unwrap();
+                assert!(why.contains(mode) && why.contains(architecture), "{why}");
+            }
+            assert_eq!(
+                refused(architecture, backend, &["--split-mode", "none"]),
+                None
+            );
+        }
+    }
 
     fn refused(architecture: &str, backend: DeviceBackend, flags: &[&str]) -> Option<String> {
         let features = Architecture::named(architecture)

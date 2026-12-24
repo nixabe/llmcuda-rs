@@ -71,7 +71,7 @@ pub(super) fn unset_empty_env(
     })
 }
 
-/// Rewrite the two-letter shorts clap cannot express (`-pc`, `-tb`) into
+/// Rewrite the two-letter shorts clap cannot express (`-pc`, `-sm`) into
 /// their long forms before parsing. Both bare and `=value` forms are handled.
 pub(crate) fn expand_two_letter_shorts(args: Vec<String>) -> Vec<String> {
     args.into_iter()
@@ -83,6 +83,7 @@ pub(crate) fn expand_two_letter_shorts(args: Vec<String>) -> Vec<String> {
                 // as `-c tk`, the total context.
                 ("-ctk", "--cache-type-k"),
                 ("-ctv", "--cache-type-v"),
+                ("-sm", "--split-mode"),
             ] {
                 if arg == short {
                     return long.to_owned();

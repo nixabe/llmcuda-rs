@@ -77,6 +77,21 @@ pub(crate) fn arguments(args: &Args) -> Checked<()> {
         }
     }
 
+    match args.split_cards {
+        Some(0) => {
+            error!("cards            FAIL — --split-cards 0: a copy of the model needs a card");
+            return Err(ExitCode::FAILURE);
+        }
+        Some(cards) if !args.split_mode.is_split() => {
+            error!(
+                "cards            FAIL — --split-cards {cards} shares a copy of the model between \
+                 cards: say how with --split-mode layer or tensor"
+            );
+            return Err(ExitCode::FAILURE);
+        }
+        _ => {}
+    }
+
     // Vision serving. The projector file is only opened at worker bind; what
     // preflight can check is that the path exists and the token ceiling is
     // inside the model's own budget, so a typo fails here with the flag's

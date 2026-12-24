@@ -16,7 +16,7 @@
 )]
 
 use clap::{Parser, ValueEnum};
-use llmcuda_model::{DeviceBackend, KvCacheType};
+use llmcuda_model::{DeviceBackend, KvCacheType, SplitMode};
 use std::path::PathBuf;
 
 /// `--model` when it is not given, relative to the working directory.
@@ -86,6 +86,24 @@ pub struct Args {
     /// of the host that can run the model, NVIDIA's and AMD's together
     #[arg(long, env = "LLMCUDA_BACKEND", value_parser = backend_parser())]
     pub backend: Option<DeviceBackend>,
+
+    /// How the model lies on the cards (also -sm): `none`, a whole copy on
+    /// each, which answer requests of their own; `layer`, one copy with its
+    /// layers spread over them; `tensor`, one copy with every layer spread
+    /// over them. A model has to be made for the last two
+    #[arg(
+        long,
+        env = "LLMCUDA_SPLIT_MODE",
+        default_value = "none",
+        value_parser = split_mode_parser()
+    )]
+    pub split_mode: SplitMode,
+
+    /// With --split-mode layer or tensor: how many cards share one copy of
+    /// the model. More cards than that hold further copies. Defaults to all
+    /// of them, sharing one
+    #[arg(long, env = "LLMCUDA_SPLIT_CARDS", value_name = "N")]
+    pub split_cards: Option<usize>,
 
     /// Path to the multimodal projector GGUF (the `mmproj-*.gguf` shipped
     /// beside the model); enables image input
@@ -507,6 +525,13 @@ pub fn kv_cache_type_parser() -> impl clap::builder::TypedValueParser<Value = Kv
     use clap::builder::TypedValueParser as _;
     clap::builder::PossibleValuesParser::new(KvCacheType::ALL.map(KvCacheType::name))
         .map(|name| name.parse::<KvCacheType>().expect("listed by name"))
+}
+
+/// `--split-mode` values, by their llama.cpp names.
+fn split_mode_parser() -> impl clap::builder::TypedValueParser<Value = SplitMode> {
+    use clap::builder::TypedValueParser as _;
+    clap::builder::PossibleValuesParser::new(SplitMode::ALL.map(SplitMode::flag))
+        .map(|name| name.parse::<SplitMode>().expect("listed by name"))
 }
 
 /// `--backend` values.

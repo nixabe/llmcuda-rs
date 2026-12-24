@@ -1,5 +1,6 @@
-//! The cards that serve: one worker each, on every backend that runs the
-//! model, with the context each has room for.
+//! The cards that serve: one worker each, or one for as many as share a copy
+//! of the model, on every backend that runs it, with the context each has
+//! room for.
 
 use std::process::ExitCode;
 
@@ -7,8 +8,9 @@ use llmcuda_cache::config::CacheConfig;
 use llmcuda_engine::backends::{self, Card, Fleet};
 use llmcuda_engine::models::VramPlan;
 use llmcuda_engine::models::images::ImageInput;
-use llmcuda_engine::{ServingConfig, WorkerPlan, snapshot_bytes_per_state};
-use llmcuda_model::{DeviceBackend, ModelConfig, budget};
+use llmcuda_engine::{Devices, ServingConfig, WorkerPlan, snapshot_bytes_per_state};
+use llmcuda_model::split::MAX_CARDS;
+use llmcuda_model::{DeviceBackend, ModelConfig, SplitMode, budget};
 use llmcuda_sched::config::SchedulerConfig;
 use llmcuda_server::cli::Args;
 use llmcuda_server::size;
@@ -30,6 +32,43 @@ pub(crate) struct Side {
     cache: CacheConfig,
     sched: SchedulerConfig,
     cards: Vec<Card>,
+    /// Cards that share a copy of the model.
+    per_copy: usize,
+}
+
+impl Side {
+    /// The cards of each worker, in the order of its ranks.
+    fn copies(&self) -> impl Iterator<Item = &[Card]> {
+        self.cards.chunks_exact(self.per_copy)
+    }
+
+    /// How the model lies on the cards of one worker.
+    fn split(&self) -> SplitMode {
+        if self.per_copy > 1 {
+            self.args.split_mode
+        } else {
+            SplitMode::None
+        }
+    }
+}
+
+/// How many of `cards` cards share a copy of the model.
+fn cards_per_copy(args: &Args, cards: usize, backend: DeviceBackend) -> Result<usize, String> {
+    if !args.split_mode.is_split() {
+        return Ok(1);
+    }
+    let asked = args.split_cards.unwrap_or(cards.min(MAX_CARDS));
+    if asked > MAX_CARDS {
+        return Err(format!(
+            "--split-cards {asked}: at most {MAX_CARDS} cards share a copy of the model"
+        ));
+    }
+    if asked > cards {
+        return Err(format!(
+            "--split-cards {asked}: {backend} has {cards} to serve on"
+        ));
+    }
+    Ok(asked)
 }
 
 /// Every one of `asked` that serves the model `args` ask for as they ask for
@@ -84,6 +123,18 @@ fn side(mut args: Args, backend: DeviceBackend) -> Checked<Result<Side, Refusal>
         Ok(cards) => cards,
         Err(refusal) => return Ok(Err(refusal)),
     };
+    let per_copy = match cards_per_copy(&args, cards.len(), backend) {
+        Ok(per_copy) => per_copy,
+        Err(why) => {
+            return Ok(Err(Refusal {
+                section: "cards",
+                why,
+            }));
+        }
+    };
+    if args.split_mode.is_split() {
+        report_split(args.split_mode, &cards, per_copy);
+    }
     Ok(Ok(Side {
         backend,
         args,
@@ -92,7 +143,30 @@ fn side(mut args: Args, backend: DeviceBackend) -> Checked<Result<Side, Refusal>
         cache,
         sched,
         cards,
+        per_copy,
     }))
+}
+
+/// Which cards share a copy of the model.
+fn report_split(split: SplitMode, cards: &[Card], per_copy: usize) {
+    if per_copy == 1 {
+        warn!("                 --split-mode {split}: with one card a copy, each holds it whole");
+        return;
+    }
+    info!(
+        "                 {} of the model, split by {split} over {per_copy} cards{}",
+        match cards.len() / per_copy {
+            1 => "one copy".to_owned(),
+            copies => format!("{copies} copies"),
+        },
+        if cards.len() > per_copy { " each" } else { "" }
+    );
+    for card in &cards[cards.len() / per_copy * per_copy..] {
+        warn!(
+            "                 not used — {} ({}): too few cards are left for another copy",
+            card.id, card.name
+        );
+    }
 }
 
 /// The devices of a backend that can serve.
@@ -140,11 +214,23 @@ fn devices(backend: DeviceBackend) -> Checked<Result<Vec<Card>, Refusal>> {
     Ok(Ok(cards))
 }
 
-/// A card and the context its worker has.
+/// A worker's cards and the context it has.
 struct Sized<'a> {
     side: &'a Side,
-    card: &'a Card,
+    cards: &'a [Card],
     context: u32,
+}
+
+/// `card 1`, or `cards 1 and 2`, by what the backend calls them.
+fn names(cards: &[Card]) -> String {
+    let ids: Vec<String> = cards.iter().map(|card| card.id.to_string()).collect();
+    ids.join(" and ")
+}
+
+/// Whether every card has room for its plan.
+fn fits(plans: &[VramPlan], cards: &[Card]) -> bool {
+    let mut pairs = plans.iter().zip(cards);
+    pairs.all(|(plan, card)| plan.budget.headroom_bytes(card.total_memory) >= 0)
 }
 
 /// The workers, and what each binds its card with, in one order.
@@ -153,80 +239,121 @@ pub(crate) struct Workers {
     pub(crate) serving: Vec<(ModelConfig, ServingConfig)>,
 }
 
-/// Size a worker for every card of `sides`.
+/// Size a worker for every card of `sides`, or for all that share a copy of
+/// the model.
 ///
-/// Every card takes the context asked for where it fits. One it does not fit
-/// takes as much of it as does, beside another that takes it all: a request
-/// too long for the smaller goes to the larger. Where no card takes it all
-/// the preflight fails, as it does for one card alone.
+/// Every worker takes the context asked for where it fits. One it does not
+/// fit takes as much of it as does, beside another that takes it all: a
+/// request too long for the smaller goes to the larger. Where none takes it
+/// all the preflight fails, as it does for one card alone. Cards that share
+/// a copy have one context, which the fullest of them decides.
 pub(crate) fn workers(sides: &[Side]) -> Checked<Workers> {
-    let cards = || {
+    let copies = || {
         sides
             .iter()
-            .flat_map(|side| side.cards.iter().map(move |card| (side, card)))
+            .flat_map(|side| side.copies().map(move |cards| (side, cards)))
     };
-    let mut plans = Vec::new();
-    for (side, card) in cards() {
+    let mut planned = Vec::new();
+    for (side, cards) in copies() {
         let asked = side.args.total_context;
-        let plan = match vram_plan(side, asked) {
-            Ok(plan) => plan,
+        let plans = match vram_plan(side, cards, asked) {
+            Ok(plans) => plans,
             Err(e) => {
                 error!("vram             FAIL — {e}");
                 return Err(ExitCode::FAILURE);
             }
         };
-        let fits = plan.budget.headroom_bytes(card.total_memory) >= 0;
-        plans.push((side, card, plan, fits));
+        let fits = fits(&plans, cards);
+        planned.push((side, cards, plans, fits));
     }
-    if !plans.iter().any(|(.., fits)| *fits) {
-        for (side, card, plan, _) in &plans {
-            report(side, card, plan);
+    if !planned.iter().any(|(.., fits)| *fits) {
+        for (side, cards, plans, _) in &planned {
+            report(side, cards, plans);
         }
         error!("\nPreflight failed: this configuration does not fit in VRAM.");
+        for side in sides {
+            if let Some(advice) = split_that_fits(side) {
+                error!("{advice}");
+            }
+        }
         return Err(ExitCode::FAILURE);
     }
 
-    let mut sized: Vec<Sized<'_>> = Vec::with_capacity(plans.len());
-    let mut told: Vec<(&Side, &Card)> = Vec::new();
-    for (side, card, plan, fits) in plans {
-        let first = !told.iter().any(|(s, c)| {
-            s.backend == side.backend && c.name == card.name && c.total_memory == card.total_memory
+    let mut sized: Vec<Sized<'_>> = Vec::with_capacity(planned.len());
+    let mut told: Vec<(&Side, &[Card])> = Vec::new();
+    for (side, cards, plans, fits) in planned {
+        let first = !told.iter().any(|(s, others)| {
+            let mut pairs = others.iter().zip(cards);
+            s.backend == side.backend
+                && pairs.all(|(o, c)| c.name == o.name && c.total_memory == o.total_memory)
         });
-        told.push((side, card));
+        told.push((side, cards));
         let asked = side.args.total_context;
-        let (context, plan) = if fits {
-            (asked, plan)
-        } else if let Some(smaller) = largest_context(side, card) {
+        let (context, plans) = if fits {
+            (asked, plans)
+        } else if let Some(smaller) = largest_context(side, cards) {
             smaller
         } else {
+            let memory: Vec<String> = cards
+                .iter()
+                .map(|card| format!("{:.2} GiB", size::gib(card.total_memory)))
+                .collect();
             warn!(
-                "\n{} ({}) is left out: the model does not fit its {:.2} GiB",
-                card.id,
-                card.name,
-                size::gib(card.total_memory)
+                "\n{} ({}) is left out: the model does not fit its {}",
+                names(cards),
+                cards[0].name,
+                memory.join(" and ")
             );
             continue;
         };
         if first {
-            report(side, card, &plan);
+            report(side, cards, &plans);
         }
         if context < asked {
             warn!(
                 "                 {} has room for a context of {context}, not {asked}: longer \
                  requests go to the other cards",
-                card.id
+                names(cards)
             );
         }
         sized.push(Sized {
             side,
-            card,
+            cards,
             context,
         });
     }
     Ok(bind(&sized))
 }
 
-/// What each sized card's worker is made with.
+/// Where the model fits no card whole, the ways of splitting it over all of
+/// a backend's cards that would hold it as asked for.
+fn split_that_fits(side: &Side) -> Option<String> {
+    let cards = &side.cards[..side.cards.len().min(MAX_CARDS)];
+    if side.split().is_split() || cards.len() < 2 {
+        return None;
+    }
+    let holds = |&split: &SplitMode| {
+        split.is_split()
+            && side.served.features.split.take(split)
+            && plan_as(side, cards, split, side.args.total_context)
+                .is_ok_and(|plans| fits(&plans, cards))
+    };
+    let ways: Vec<String> = SplitMode::ALL
+        .iter()
+        .filter(|split| holds(split))
+        .map(|split| format!("--split-mode {split}"))
+        .collect();
+    (!ways.is_empty()).then(|| {
+        format!(
+            "It would fit as one copy over the {} cards of {}: {}.",
+            cards.len(),
+            side.backend,
+            ways.join(" or ")
+        )
+    })
+}
+
+/// What each worker is made with.
 fn bind(sized: &[Sized<'_>]) -> Workers {
     let count = sized.len();
     let mut told: Vec<(DeviceBackend, u32)> = Vec::new();
@@ -236,7 +363,7 @@ fn bind(sized: &[Sized<'_>]) -> Workers {
     };
     for &Sized {
         side,
-        card,
+        cards,
         context,
     } in sized
     {
@@ -262,8 +389,12 @@ fn bind(sized: &[Sized<'_>]) -> Workers {
             first,
         );
         workers.plans.push(WorkerPlan {
-            devices: card.id.into(),
-            card: card.name.clone(),
+            devices: Devices::sharing(
+                *backend,
+                cards.iter().map(|card| card.id.ordinal),
+                side.split(),
+            ),
+            card: cards[0].name.clone(),
             cache: cache.clone(),
             sched: *sched,
             attention_blocks: context / cache.attention_block_size(),
@@ -283,12 +414,47 @@ fn bind(sized: &[Sized<'_>]) -> Workers {
     workers
 }
 
-/// The VRAM budget of a worker with `context` positions.
-fn vram_plan(side: &Side, context: u32) -> Result<VramPlan, String> {
+/// The VRAM budget of each of `cards`, which are one worker with `context`
+/// positions.
+fn vram_plan(side: &Side, cards: &[Card], context: u32) -> Result<Vec<VramPlan>, String> {
+    let mut plans = plan_as(side, cards, side.split(), context)?;
+    if side.args.cache_vram > 0 {
+        let checkpoints = vram_checkpoints(side, context);
+        let each = snapshot_bytes_per_state(&side.served.model) as u64;
+        if checkpoints == 0 {
+            return Err(format!(
+                "--cache-vram holds no checkpoint: one is {:.2} MiB",
+                each as f64 / (1024.0 * 1024.0)
+            ));
+        }
+        // A model split over several cards does not take the option.
+        for plan in &mut plans {
+            plan.budget.compute_buffer_bytes += checkpoints as u64 * each;
+            plan.notes.push(format!(
+                "checkpoints      {:.2} GiB on the card — {checkpoints} at {:.2} MiB, of the {} \
+                 that cover every slot's context",
+                size::gib(checkpoints as u64 * each),
+                each as f64 / (1024.0 * 1024.0),
+                boundaries(side, context),
+            ));
+        }
+    }
+    Ok(plans)
+}
+
+/// What the model says each of `cards` would hold of it, split over them by
+/// `split`.
+fn plan_as(
+    side: &Side,
+    cards: &[Card],
+    split: SplitMode,
+    context: u32,
+) -> Result<Vec<VramPlan>, String> {
     let served = &side.served;
     let mut options = served.options.clone();
     options.total_context = context;
-    let mut plan = VramPlan {
+    options.split = split;
+    let whole = VramPlan {
         budget: budget::vram_budget(
             &served.model,
             u64::from(context),
@@ -298,26 +464,20 @@ fn vram_plan(side: &Side, context: u32) -> Result<VramPlan, String> {
         notes: Vec::new(),
         vision_noted: false,
     };
-    served.spec.plan_vram(&served.model, &options, &mut plan)?;
-    if side.args.cache_vram > 0 {
-        let checkpoints = vram_checkpoints(side, context);
-        let each = snapshot_bytes_per_state(&served.model) as u64;
-        if checkpoints == 0 {
-            return Err(format!(
-                "--cache-vram holds no checkpoint: one is {:.2} MiB",
-                each as f64 / (1024.0 * 1024.0)
-            ));
-        }
-        plan.budget.compute_buffer_bytes += checkpoints as u64 * each;
-        plan.notes.push(format!(
-            "checkpoints      {:.2} GiB on the card — {checkpoints} at {:.2} MiB, of the {} that \
-             cover every slot's context",
-            size::gib(checkpoints as u64 * each),
-            each as f64 / (1024.0 * 1024.0),
-            boundaries(side, context),
-        ));
+    let capacities: Vec<u64> = cards.iter().map(|card| card.total_memory).collect();
+    let plans = served
+        .spec
+        .plan_cards(&served.model, &options, &capacities, whole)?;
+    if plans.len() == cards.len() {
+        Ok(plans)
+    } else {
+        Err(format!(
+            "{} planned {} cards of {}",
+            served.model.architecture,
+            plans.len(),
+            cards.len()
+        ))
     }
-    Ok(plan)
 }
 
 /// Retention boundaries of every slot of a worker with `context` positions.
@@ -337,17 +497,17 @@ fn vram_checkpoints(side: &Side, context: u32) -> usize {
         .min(boundaries(side, context))
 }
 
-/// The most context under the one asked for that fits `card`, in whole
-/// retention intervals a slot, if any does.
-fn largest_context(side: &Side, card: &Card) -> Option<(u32, VramPlan)> {
+/// The most context under the one asked for that fits all of `cards`, in
+/// whole retention intervals a slot, if any does.
+fn largest_context(side: &Side, cards: &[Card]) -> Option<(u32, Vec<VramPlan>)> {
     let unit = side
         .cache
         .gdn_retention_interval()
         .max(side.cache.attention_block_size())
         .saturating_mul(side.args.slots_per_worker.max(1));
     let fitting = |units: u32| {
-        let plan = vram_plan(side, units * unit).ok()?;
-        (plan.budget.headroom_bytes(card.total_memory) >= 0).then_some((units * unit, plan))
+        let plans = vram_plan(side, cards, units * unit).ok()?;
+        fits(&plans, cards).then_some((units * unit, plans))
     };
     // `low` fits, `high` does not.
     let (mut low, mut high) = (0, side.args.total_context.div_ceil(unit));
@@ -365,18 +525,25 @@ fn largest_context(side: &Side, card: &Card) -> Option<(u32, VramPlan)> {
     best
 }
 
-/// A card's VRAM budget, against its measured memory.
-fn report(side: &Side, card: &Card, plan: &VramPlan) {
-    for note in &plan.notes {
-        info!("{note}");
+/// Each card's VRAM budget, against its measured memory.
+fn report(side: &Side, cards: &[Card], plans: &[VramPlan]) {
+    for (card, plan) in cards.iter().zip(plans) {
+        for note in &plan.notes {
+            info!("{note}");
+        }
+        let of = if cards.len() > 1 {
+            format!("{}: ", card.id)
+        } else {
+            String::new()
+        };
+        info!(
+            "\nvram             {of}{:.2} GiB of {:.2} GiB measured — {:.2} GiB headroom",
+            size::gib(plan.budget.total_bytes()),
+            size::gib(card.total_memory),
+            plan.budget.headroom_bytes(card.total_memory) as f64 / (1024.0 * 1024.0 * 1024.0)
+        );
     }
-    info!(
-        "\nvram             {:.2} GiB of {:.2} GiB measured — {:.2} GiB headroom",
-        size::gib(plan.budget.total_bytes()),
-        size::gib(card.total_memory),
-        plan.budget.headroom_bytes(card.total_memory) as f64 / (1024.0 * 1024.0 * 1024.0)
-    );
-    if plan.vision_noted {
+    if plans.iter().any(|plan| plan.vision_noted) {
         // Counted, or said not to be, above.
     } else if side.args.mmproj.is_some() {
         info!("                 (excludes the mmproj vision tower, loaded per worker)");
@@ -428,6 +595,7 @@ mod tests {
             cache,
             sched,
             cards: memory.iter().enumerate().map(card).collect(),
+            per_copy: 1,
         }
     }
 
@@ -459,8 +627,8 @@ mod tests {
         // It is the most that fits.
         let side = on_cards(&[36]);
         let fits = |context| {
-            let plan = vram_plan(&side, context).unwrap();
-            plan.budget.headroom_bytes(36 * GIB) >= 0
+            let plans = vram_plan(&side, &side.cards, context).unwrap();
+            plans[0].budget.headroom_bytes(36 * GIB) >= 0
         };
         assert!(fits(context) && !fits(context + 6144));
     }
@@ -473,8 +641,8 @@ mod tests {
             side
         };
         let bytes = |side: &Side| {
-            vram_plan(side, 393_216)
-                .map(|plan| plan.budget.total_bytes())
+            vram_plan(side, &side.cards, 393_216)
+                .map(|plans| plans[0].budget.total_bytes())
                 .unwrap()
         };
         let none = with(0);
@@ -488,7 +656,8 @@ mod tests {
         assert_eq!(vram_checkpoints(&all, 393_216), 192);
         assert_eq!(bytes(&all), bytes(&none) + 192 * each);
         // One that holds none is a mistake, not a way to keep none.
-        assert!(vram_plan(&with(each - 1), 393_216).is_err());
+        let mistaken = with(each - 1);
+        assert!(vram_plan(&mistaken, &mistaken.cards, 393_216).is_err());
     }
 
     #[test]
@@ -516,5 +685,174 @@ mod tests {
     #[test]
     fn a_context_no_card_holds_fails_the_preflight() {
         assert!(contexts(&[36, 24]).is_none());
+    }
+
+    /// A model that can be split, of as many equal layers as there are GiB of
+    /// weights, whose last card has the head beside them.
+    struct Splits;
+
+    impl models::ModelSpec for Splits {
+        fn architecture(&self) -> &'static str {
+            "splits"
+        }
+
+        fn weight_bytes(
+            &self,
+            _backend: DeviceBackend,
+            _path: &std::path::Path,
+            _file: &llmcuda_gguf::GgufFile,
+            _config: &ModelConfig,
+        ) -> Result<u64, String> {
+            unreachable!("given by the test")
+        }
+
+        fn plan_cards(
+            &self,
+            _config: &ModelConfig,
+            options: &models::ServingOptions,
+            capacities: &[u64],
+            whole: VramPlan,
+        ) -> Result<Vec<VramPlan>, String> {
+            assert_eq!(options.split.is_split(), capacities.len() > 1);
+            let cards = capacities.len() as u64;
+            let layers = whole.budget.weights_bytes / GIB;
+            let mut plans = vec![whole; capacities.len()];
+            for (card, plan) in (0u64..).zip(&mut plans) {
+                let head = if card + 1 == cards { GIB } else { 0 };
+                plan.budget.weights_bytes = layers / cards * GIB + head;
+                // Every card has a part of each layer, and all of its cache.
+                if options.split != SplitMode::Tensor {
+                    plan.budget.kv_pool_bytes /= cards;
+                }
+            }
+            Ok(plans)
+        }
+
+        fn image_input(
+            &self,
+            _backend: DeviceBackend,
+            _file: &llmcuda_gguf::GgufFile,
+            _config: &ModelConfig,
+        ) -> Result<Box<dyn ImageInput>, String> {
+            Err("none".to_owned())
+        }
+    }
+
+    /// A model of `weights` GiB that can be split, on cards of `memory` GiB,
+    /// shared by `split` over `cards`, or all of them.
+    fn splitting(weights: u64, memory: &[u64], split: SplitMode, cards: Option<usize>) -> Side {
+        let mut side = on_cards(memory);
+        side.served.spec = &Splits;
+        side.served.features.split = llmcuda_model::SplitModes::BOTH;
+        side.served.weight_bytes = weights * GIB;
+        side.args.split_mode = split;
+        side.args.split_cards = cards;
+        side.per_copy = cards_per_copy(&side.args, memory.len(), side.backend).unwrap();
+        side
+    }
+
+    /// The cards of each worker and its context, by what was planned.
+    fn split_workers(side: Side) -> Option<Vec<(Vec<usize>, SplitMode, u32)>> {
+        let workers = workers(&[side]).ok()?;
+        let each = workers.plans.iter().map(|plan| {
+            let context = plan.attention_blocks * plan.cache.attention_block_size();
+            (
+                plan.devices.ordinals().to_vec(),
+                plan.devices.split(),
+                context,
+            )
+        });
+        Some(each.collect())
+    }
+
+    #[test]
+    fn a_split_is_one_worker_for_as_many_cards_as_share_a_copy() {
+        use SplitMode::{Layer, None as Whole, Tensor};
+        const ALL: u32 = 393_216;
+        // 60 GiB, which no card of 48 holds.
+        let on = |memory: &[u64], split, cards| split_workers(splitting(60, memory, split, cards));
+        assert_eq!(on(&[48, 48], Whole, None), None);
+        assert_eq!(
+            on(&[48, 48], Layer, None).unwrap(),
+            [(vec![0, 1], Layer, ALL)]
+        );
+        assert_eq!(
+            on(&[48; 3], Tensor, None).unwrap(),
+            [(vec![0, 1, 2], Tensor, ALL)]
+        );
+        assert_eq!(
+            on(&[48; 4], Tensor, Some(2)).unwrap(),
+            [(vec![0, 1], Tensor, ALL), (vec![2, 3], Tensor, ALL)]
+        );
+        // The fifth is too few for a third copy.
+        assert_eq!(on(&[48; 5], Layer, Some(2)).unwrap().len(), 2);
+        // A model that fits one card, with a card a copy, is not split.
+        let whole = split_workers(splitting(20, &[48, 48], Layer, Some(1))).unwrap();
+        assert_eq!(whole, [(vec![0], Whole, ALL), (vec![1], Whole, ALL)]);
+    }
+
+    /// The last card has the head, so it is what decides.
+    #[test]
+    fn the_fullest_card_decides_the_context_of_all() {
+        let contexts = |memory: &[u64]| {
+            let side = splitting(60, memory, SplitMode::Tensor, Some(2));
+            split_workers(side)
+                .unwrap()
+                .into_iter()
+                .map(|w| w.2)
+                .collect::<Vec<_>>()
+        };
+        let sized = contexts(&[48, 36, 48, 48]);
+        assert!(sized[0] < 393_216 && sized[0] % 6144 == 0, "{sized:?}");
+        assert_eq!(sized[1], 393_216);
+        // It is the most the 36 GiB card holds, whichever place it has.
+        let side = splitting(60, &[48, 36], SplitMode::Tensor, None);
+        let holds = |context| {
+            fits(
+                &vram_plan(&side, &side.cards, context).unwrap(),
+                &side.cards,
+            )
+        };
+        assert!(holds(sized[0]) && !holds(sized[0] + 6144));
+        assert!(
+            contexts(&[36, 48, 48, 48])[0] > sized[0],
+            "it has no head there"
+        );
+    }
+
+    #[test]
+    fn a_model_too_large_for_a_card_says_how_it_would_fit() {
+        let advice = |weights, memory: &[u64]| {
+            split_that_fits(&splitting(weights, memory, SplitMode::None, None))
+        };
+        let both = advice(60, &[48, 48]).unwrap();
+        assert!(
+            both.contains("--split-mode layer or --split-mode tensor"),
+            "{both}"
+        );
+        // Where every card has the whole cache, there is room for less.
+        let layer = advice(80, &[48, 48]).unwrap();
+        assert!(
+            layer.contains("--split-mode layer") && !layer.contains("tensor"),
+            "{layer}"
+        );
+        assert_eq!(advice(200, &[48, 48]), None);
+        assert_eq!(advice(60, &[48]), None);
+        // A model that cannot be split is not said to be.
+        assert_eq!(split_that_fits(&on_cards(&[24, 24])), None);
+    }
+
+    #[test]
+    fn a_share_is_of_the_cards_there_are() {
+        let per_copy = |flags: &[&str], cards| {
+            cards_per_copy(&Args::parse_from(flags), cards, DeviceBackend::Cuda)
+        };
+        let split = "--split-mode=tensor";
+        assert_eq!(per_copy(&[], 3), Ok(1));
+        assert_eq!(per_copy(&[split], 3), Ok(3));
+        assert_eq!(per_copy(&[split], 20), Ok(MAX_CARDS));
+        assert_eq!(per_copy(&[split, "--split-cards", "2"], 3), Ok(2));
+        assert!(per_copy(&[split, "--split-cards", "4"], 3).is_err());
+        assert!(per_copy(&[split, "--split-cards", "9"], 20).is_err());
     }
 }

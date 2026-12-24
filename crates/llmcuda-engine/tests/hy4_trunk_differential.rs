@@ -12,7 +12,7 @@ use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::hy4_trunk::{
     Activations, Best, BestScratch, Dense, EngramOperands, Gate, Join, Read, Run, TrunkKernels,
-    Write,
+    TurnScratch, Write,
 };
 use llmcuda_kernels::compare::{Tolerance, assert_matches, compare};
 use llmcuda_kernels::gemv::gemv;
@@ -208,7 +208,8 @@ fn a_turn_is_a_write_then_a_read() {
     let g = gate(&mut rng, 2);
     let head = gate(&mut rng, 1);
     let (post, pre) = (rng.vec_f32(N, 0.1, 2.0), rng.vec_f32(N, 0.1, 2.0));
-    for t in [1usize, 3, 70] {
+    let mut scratch = TurnScratch::new(&r.stream, N).unwrap();
+    for t in [1usize, 3, 8, 9, 70] {
         let start = rng.vec_f32(t * S * N, -3.0, 3.0);
         let output = rng.vec_f32(t * N, -5.0, 5.0);
         let w_in = rng.vec_f32(t * S, 0.0, 2.0);
@@ -238,6 +239,7 @@ fn a_turn_is_a_write_then_a_read() {
                 N,
                 t,
                 EPS,
+                &mut scratch,
             )
             .unwrap();
         let mut want = start.clone();
@@ -284,6 +286,7 @@ fn a_turn_is_a_write_then_a_read() {
                 N,
                 t,
                 EPS,
+                &mut scratch,
             )
             .unwrap();
         assert_eq!(before, r.down(&st));
@@ -416,8 +419,8 @@ fn the_ngram_embedding_matches_and_skips_a_position_without_one() {
 fn routing_picks_the_reference_experts_in_order() {
     let Some(r) = rig() else { return };
     let mut rng = Rng::new(5);
-    let (e, k, t) = (512, 16, 41);
-    let mut logits = rng.vec_f32(t * e, -6.0, 6.0);
+    let (e, k, most) = (512, 16, 41);
+    let mut logits = rng.vec_f32(most * e, -6.0, 6.0);
     // Ties: a position whose scores take four values.
     for v in &mut logits[..e] {
         *v = (*v / 3.0).round();
@@ -428,47 +431,50 @@ fn routing_picks_the_reference_experts_in_order() {
             *b = 0.0;
         }
     }
-    let mut ids: CudaSlice<i32> = Cuda::alloc_zeros(&r.stream, t * k).unwrap();
-    let mut weights = r.zeros(t * k);
-    r.kernels
-        .route(
-            &r.stream,
-            &r.up(&logits),
-            &r.up(&bias),
-            &mut ids,
-            &mut weights,
-            e,
-            k,
-            3.998,
-            t,
-        )
-        .unwrap();
-    let ids = Cuda::download(&r.stream, &ids).unwrap();
-    let weights = r.down(&weights);
-    // The device's expf and the host's differ in the last bit, so two keys
-    // may change places where they agree to within it.
-    for p in 0..t {
-        let row = &logits[p * e..][..e];
-        let (want, want_w) = experts::route(row, &bias, k, 3.998);
-        let key = |i: usize| sigmoid(row[i]) + bias[i];
-        for (pick, (&got, &want)) in ids[p * k..][..k].iter().zip(&want).enumerate() {
-            let (a, b) = (key(got as usize), key(want as usize));
-            assert!(
-                (a - b).abs() < 1e-6,
-                "position {p} pick {pick}: {got} for {want}"
-            );
+    // A block a position, and a warp a position.
+    for t in [1, 8, most] {
+        let mut ids: CudaSlice<i32> = Cuda::alloc_zeros(&r.stream, t * k).unwrap();
+        let mut weights = r.zeros(t * k);
+        r.kernels
+            .route(
+                &r.stream,
+                &r.up(&logits[..t * e]),
+                &r.up(&bias),
+                &mut ids,
+                &mut weights,
+                e,
+                k,
+                3.998,
+                t,
+            )
+            .unwrap();
+        let ids = Cuda::download(&r.stream, &ids).unwrap();
+        let weights = r.down(&weights);
+        // The device's expf and the host's differ in the last bit, so two keys
+        // may change places where they agree to within it.
+        for p in 0..t {
+            let row = &logits[p * e..][..e];
+            let (want, want_w) = experts::route(row, &bias, k, 3.998);
+            let key = |i: usize| sigmoid(row[i]) + bias[i];
+            for (pick, (&got, &want)) in ids[p * k..][..k].iter().zip(&want).enumerate() {
+                let (a, b) = (key(got as usize), key(want as usize));
+                assert!(
+                    (a - b).abs() < 1e-6,
+                    "position {p} pick {pick}: {got} for {want}"
+                );
+            }
+            assert_matches(&weights[p * k..][..k], &want_w, &close());
         }
-        assert_matches(&weights[p * k..][..k], &want_w, &close());
+        // Exact ties go to the lower index.
+        let mut flat: CudaSlice<i32> = Cuda::alloc_zeros(&r.stream, k).unwrap();
+        let mut w = r.zeros(k);
+        let (one, zero) = (r.up(&vec![1.0; e]), r.up(&vec![0.0; e]));
+        r.kernels
+            .route(&r.stream, &one, &zero, &mut flat, &mut w, e, k, 1.0, 1)
+            .unwrap();
+        let flat = Cuda::download(&r.stream, &flat).unwrap();
+        assert_eq!(flat, (0..k as i32).collect::<Vec<_>>());
     }
-    // Exact ties go to the lower index.
-    let mut flat: CudaSlice<i32> = Cuda::alloc_zeros(&r.stream, k).unwrap();
-    let mut w = r.zeros(k);
-    let (one, zero) = (r.up(&vec![1.0; e]), r.up(&vec![0.0; e]));
-    r.kernels
-        .route(&r.stream, &one, &zero, &mut flat, &mut w, e, k, 1.0, 1)
-        .unwrap();
-    let flat = Cuda::download(&r.stream, &flat).unwrap();
-    assert_eq!(flat, (0..k as i32).collect::<Vec<_>>());
 }
 
 #[test]

@@ -100,6 +100,7 @@ impl Card<'_> {
                 self.hidden,
                 self.rows,
                 self.eps,
+                &mut s.turn,
             )
             .map_err(err)?;
         if reads {
@@ -135,6 +136,7 @@ impl Card<'_> {
                 self.hidden,
                 self.rows,
                 self.eps,
+                &mut s.turn,
             )
             .map_err(err)
     }

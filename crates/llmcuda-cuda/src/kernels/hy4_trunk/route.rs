@@ -13,6 +13,11 @@ use cudarc::driver::{CudaSlice, CudaStream};
 const MAX_EXPERTS: usize = 16 * 32;
 const MAX_PICKS: usize = 32;
 
+/// Most positions that get a block each, and its threads. Mirrors
+/// `H4_ROUTE_THREADS`.
+const FEW: usize = 8;
+const FEW_THREADS: u32 = 512;
+
 /// The widths of a feed-forward block's joined input.
 #[derive(Debug, Clone, Copy)]
 pub struct Join {
@@ -51,12 +56,19 @@ impl TrunkKernels {
             return Ok(());
         }
         let shape = [positions as i32, experts as i32, top_k as i32];
-        let mut l = Cuda::launch(stream, &self.route);
+        let few = positions <= FEW;
+        let kernel = if few { &self.route_few } else { &self.route };
+        let mut l = Cuda::launch(stream, kernel);
         l.arg(logits).arg(bias).arg(ids).arg(weights);
         l.arg(&shape[0]).arg(&shape[1]).arg(&shape[2]).arg(&scale);
-        // SAFETY: a warp a position below `positions`, inside the lengths
-        // checked above.
-        unsafe { l.launch(grid(positions.div_ceil(4), 1, 128)) }?;
+        let blocks = match few {
+            true => grid(positions, 1, FEW_THREADS),
+            false => grid(positions.div_ceil(4), 1, 128),
+        };
+        // SAFETY: a block, or a warp, a position below `positions`, inside
+        // the lengths checked above; picks are experts below `experts`, as
+        // the rest sort after them.
+        unsafe { l.launch(blocks) }?;
         Ok(())
     }
 

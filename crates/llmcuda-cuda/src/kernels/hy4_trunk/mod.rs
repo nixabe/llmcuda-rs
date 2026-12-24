@@ -10,8 +10,8 @@
 //! A decoded token goes through 42 layers of two blocks. Matrices that read
 //! the same activations share a launch ([`TrunkKernels::gemv`]), and what lies
 //! between two blocks — the output's norm, the write to the streams, the
-//! next gate, the read, the next norm — is one kernel
-//! ([`TrunkKernels::turn`]).
+//! next gate, the read, the next norm — is one launch, or two that spread
+//! over the card in a pass of a few rows ([`TrunkKernels::turn`]).
 //!
 //! # The same bits on every card
 //!
@@ -36,7 +36,7 @@ pub use best::{Best, BestScratch};
 pub use dense::{Dense, GEMV_MAX_ROWS, MAX_RUNS, Run};
 pub use engram::EngramOperands;
 pub use route::Join;
-pub use streams::{Gate, Read, Write};
+pub use streams::{Gate, Read, TurnScratch, Write};
 
 const SRC: &str = concat!(
     "\n",
@@ -132,9 +132,12 @@ pub struct TrunkKernels {
     norm: CudaFunction,
     to_half: CudaFunction,
     turn: CudaFunction,
+    turn_sums: CudaFunction,
+    turn_parts: CudaFunction,
     engram_rows: CudaFunction,
     engram_add: CudaFunction,
     route: CudaFunction,
+    route_few: CudaFunction,
     gate: CudaFunction,
     join: CudaFunction,
     /// Over the slices of a row, then over their bests.
@@ -156,9 +159,12 @@ impl TrunkKernels {
             norm: k("h4_norm")?,
             to_half: k("h4_to_half")?,
             turn: k("h4_turn")?,
+            turn_sums: k("h4_turn_sums")?,
+            turn_parts: k("h4_turn_parts")?,
             engram_rows: k("h4_engram_rows")?,
             engram_add: k("h4_engram_add")?,
             route: k("h4_route")?,
+            route_few: k("h4_route_few")?,
             gate: k("h4_gate")?,
             join: k("h4_join")?,
             best: [k("h4_best_slices")?, k("h4_best")?],

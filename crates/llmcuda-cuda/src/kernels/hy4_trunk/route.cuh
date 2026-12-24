@@ -60,6 +60,61 @@ extern "C" __global__ void h4_route(
     if (lane < top_k) weights[(long long)t * top_k + lane] = kept / sum * scale;
 }
 
+// The same picks for a pass of a few positions, a block a position: every
+// warp sorts its 32 experts, then half of the warps left hand their list to
+// the other half, which keep the better 32 of the two, until one is left.
+#define H4_ROUTE_THREADS 512
+#define H4_ROUTE_WARPS (H4_ROUTE_THREADS / 32)
+
+// The better of two for a lane whose partner `apart` lanes over keeps the
+// other: larger is better, and no two are alike.
+__device__ __forceinline__ unsigned long long h4_exchange(
+    unsigned long long mine, int apart, bool better) {
+    unsigned long long other = __shfl_xor_sync(0xffffffffu, mine, apart);
+    return (mine > other) == better ? mine : other;
+}
+
+extern "C" __global__ void h4_route_few(
+    const float* __restrict__ logits, const float* __restrict__ bias, int* __restrict__ ids,
+    float* __restrict__ weights, int positions, int experts, int top_k, float scale) {
+    __shared__ unsigned long long lists[H4_ROUTE_THREADS];
+    __shared__ float probs[H4_ROUTE_THREADS];
+    const int t = blockIdx.x, e = threadIdx.x, lane = e & 31, warp = e >> 5;
+    float p = e < experts ? h4_sigmoid(logits[(long long)t * experts + e]) : 0.0f;
+    float key = e < experts ? p + bias[e] : -H4_INF;
+    probs[e] = p;
+    // The key's order as an integer's, then the lower index first.
+    unsigned bits = __float_as_uint(key);
+    bits = bits & 0x80000000u ? ~bits : bits | 0x80000000u;
+    unsigned long long mine = ((unsigned long long)bits << 32) | (unsigned)(~e);
+    #pragma unroll
+    for (int size = 2; size <= 32; size <<= 1) {
+        mine = h4_exchange(mine, size - 1, !(lane & (size >> 1)));
+        #pragma unroll
+        for (int apart = size >> 2; apart > 0; apart >>= 1)
+            mine = h4_exchange(mine, apart, !(lane & apart));
+    }
+    #pragma unroll
+    for (int apart = 1; apart < H4_ROUTE_WARPS; apart <<= 1) {
+        if ((warp & (2 * apart - 1)) == apart) lists[e] = mine;
+        __syncthreads();
+        if ((warp & (2 * apart - 1)) == 0) {
+            unsigned long long other = lists[(warp + apart) * 32 + 31 - lane];
+            mine = mine > other ? mine : other;
+            #pragma unroll
+            for (int d = 16; d > 0; d >>= 1) mine = h4_exchange(mine, d, !(lane & d));
+        }
+    }
+    if (warp != 0) return;
+    const int pick = (int)~(unsigned)mine;
+    p = lane < top_k ? probs[pick] : 0.0f;
+    float sum = fmaxf(h4_warp_sum(p), 6.103515625e-5f);
+    if (lane < top_k) {
+        ids[(long long)t * top_k + lane] = pick;
+        weights[(long long)t * top_k + lane] = p / sum * scale;
+    }
+}
+
 // y = v * sigmoid(gate), elementwise: the attention output's gate.
 extern "C" __global__ void h4_gate(const float* __restrict__ v, const float* __restrict__ gate,
                                    float* __restrict__ out32, unsigned short* __restrict__ out16,

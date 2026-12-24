@@ -11,7 +11,8 @@
 //! shapes given. Every shape has several copies of its matrices, read in
 //! turn, so that no launch finds its weights in the cache. `step` is what the
 //! products of the model's 42 layers come to; the rate counts stored bytes.
-//! The first lines are a kernel that reads and does nothing else.
+//! The first lines are a kernel that reads and does nothing else, and the
+//! last what runs between the products.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -19,7 +20,9 @@ use std::time::{Duration, Instant};
 use cudarc::driver::{CudaSlice, CudaStream};
 use llmcuda_backend::{Backend, EventKind, KernelLaunch, LaunchDims, PushArg};
 use llmcuda_cuda::Cuda;
-use llmcuda_cuda::kernels::hy4_trunk::{Dense, Run, TrunkKernels};
+use llmcuda_cuda::kernels::hy4_trunk::{
+    Activations, Dense, Gate, Read, Run, STREAMS, TrunkKernels, TurnScratch, Write,
+};
 use tracing::{info, warn};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
@@ -34,6 +37,12 @@ const WARM: Duration = Duration::from_millis(400);
 const SLIDING: usize = 30;
 const SPARSE: usize = 12;
 const ROUTED: usize = 41;
+const LAYERS: usize = SLIDING + SPARSE;
+const EXPERTS: usize = 512;
+const PICKS: usize = 16;
+
+/// Times a launch, given which of a series it is, in microseconds.
+type Median<'a> = dyn Fn(&mut dyn FnMut(usize) -> Res<()>) -> Res<f64> + 'a;
 
 /// A read of `n` sixteen-byte words, a warp 512 bytes a step.
 const READ: &str = r#"
@@ -237,5 +246,80 @@ fn main() -> Res<()> {
             );
         }
     }
+    for rows in list(&args, "rows", "1") {
+        between(&stream, &kernels, rows, &median)?;
+    }
+    Ok(())
+}
+
+/// The launches between a step's products: the streams' turns and routing.
+fn between(
+    stream: &Arc<CudaStream>,
+    kernels: &TrunkKernels,
+    rows: usize,
+    median: &Median,
+) -> Res<()> {
+    let up = |n: usize| Cuda::upload(stream, &vec![0.01f32; n]);
+    // A gate a turn, as a step has: together they do not fit the cache.
+    let gates = (0..2 * LAYERS).map(|_| {
+        Ok(Gate {
+            mix: up(2 * STREAMS * STREAMS * HIDDEN)?,
+            base: up(2 * STREAMS)?,
+            scale: up(2)?,
+        })
+    });
+    let gates = gates.collect::<Res<Vec<Gate>>>()?;
+    let (norm, output) = (up(HIDDEN)?, up(rows * HIDDEN)?);
+    let (mut streams, mut x) = (up(rows * STREAMS * HIDDEN)?, up(rows * HIDDEN)?);
+    let mut weights = [up(rows * STREAMS)?, up(rows * STREAMS)?];
+    let mut scratch = TurnScratch::new(stream, HIDDEN)?;
+    let mut at = 0;
+    let turn = median(&mut |_| {
+        at = (at + 1) % gates.len();
+        let [from, to] = &mut weights;
+        let write = Write {
+            output: &output,
+            norm: &norm,
+            weights: from,
+        };
+        let read = Read {
+            gate: &gates[at],
+            norm: &norm,
+            input: Activations {
+                full: Some(&mut x),
+                half: None,
+            },
+            weights: Some(to),
+            gate_eps: 1e-6,
+            magnitude: 2.0,
+        };
+        let (streams, scratch) = (&mut streams, &mut scratch);
+        Ok(kernels.turn(
+            stream,
+            streams,
+            Some(write),
+            Some(read),
+            HIDDEN,
+            rows,
+            1e-6,
+            scratch,
+        )?)
+    })?;
+    let logits: Vec<f32> = (0..rows * EXPERTS)
+        .map(|i| (i * 37 % 509) as f32 * 0.01)
+        .collect();
+    let (logits, bias) = (Cuda::upload(stream, &logits)?, up(EXPERTS)?);
+    let mut ids: CudaSlice<i32> = Cuda::alloc_zeros(stream, rows * PICKS)?;
+    let mut shares = up(rows * PICKS)?;
+    let route = median(&mut |_| {
+        let (ids, shares) = (&mut ids, &mut shares);
+        Ok(kernels.route(
+            stream, &logits, &bias, ids, shares, EXPERTS, PICKS, 1.0, rows,
+        )?)
+    })?;
+    info!(
+        "{rows} positions: a turn {turn:.1} us, {} a step; routing {route:.1} us, {ROUTED} a step",
+        2 * LAYERS
+    );
     Ok(())
 }

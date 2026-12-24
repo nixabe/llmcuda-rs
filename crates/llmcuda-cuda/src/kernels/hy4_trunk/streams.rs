@@ -46,11 +46,36 @@ pub struct Read<'a> {
     pub magnitude: f32,
 }
 
+/// Most positions a turn spreads over the card. Above, a block a position
+/// covers more of it than the reads can fill.
+const SPREAD_ROWS: usize = 8;
+
+/// Channels a block of a spread turn. Mirrors `H4_PART`.
+const PART: usize = 256;
+
+/// Sums a block of a spread turn leaves. Mirrors the `H4_SUM_*` of
+/// `streams.cuh`.
+const PART_SUMS: usize = 32;
+
+/// What a spread turn's first launch leaves for its second.
+pub struct TurnScratch(CudaSlice<f32>);
+
+impl TurnScratch {
+    /// Room for hidden states of `n`.
+    pub fn new(stream: &Arc<CudaStream>, n: usize) -> Res<Self> {
+        let sums = SPREAD_ROWS * n.div_ceil(PART) * PART_SUMS;
+        Ok(Self(Cuda::alloc_zeros(stream, sums)?))
+    }
+}
+
 impl TrunkKernels {
     /// Write one block's output to the streams, `[positions][STREAMS][n]`,
     /// and read the next one's input from them. Either may be left out.
     ///
-    /// `eps` is the epsilon of all three norms.
+    /// `eps` is the epsilon of all three norms. A position's bits do not
+    /// depend on the others of its pass, as long as every pass is of
+    /// [`GEMV_MAX_ROWS`](super::GEMV_MAX_ROWS) positions or fewer, or of
+    /// more: the sums are taken in one order below it and another above.
     #[allow(clippy::too_many_arguments)]
     pub fn turn(
         &self,
@@ -61,6 +86,7 @@ impl TrunkKernels {
         n: usize,
         positions: usize,
         eps: f32,
+        scratch: &mut TurnScratch,
     ) -> Res<()> {
         if n > MAX_HIDDEN {
             return Err(TrunkError::Shape("a hidden state of at most 4,096"));
@@ -93,8 +119,29 @@ impl TrunkKernels {
         let (gate_eps, magnitude) = read
             .as_ref()
             .map_or((0.0, 0.0), |r| (r.gate_eps, r.magnitude));
+        let spread = positions <= SPREAD_ROWS && read.is_some();
         let null = &self.null;
-        let mut l = Cuda::launch(stream, &self.turn);
+        if spread {
+            let blocks = n.div_ceil(PART);
+            let sums = positions * blocks * PART_SUMS;
+            need("turn scratch", sums, scratch.0.len())?;
+            let mut l = Cuda::launch(stream, &self.turn_sums);
+            l.arg(&*streams);
+            match &write {
+                Some(w) => l.arg(w.output).arg(w.norm).arg(w.weights),
+                None => l.arg(null).arg(null).arg(null),
+            };
+            if let Some(r) = &read {
+                l.arg(&r.gate.mix);
+            }
+            l.arg(&mut scratch.0).arg(&n_i).arg(&gates_i);
+            // SAFETY: a row of blocks a position below `positions`, whose
+            // threads leave out channels past `n`, inside the lengths checked
+            // above; a null output is not read.
+            unsafe { l.launch(grid(blocks, positions, PART as u32)) }?;
+        }
+        let kernel = if spread { &self.turn_parts } else { &self.turn };
+        let mut l = Cuda::launch(stream, kernel);
         l.arg(streams);
         match &write {
             Some(w) => l.arg(w.output).arg(w.norm).arg(w.weights),
@@ -102,8 +149,10 @@ impl TrunkKernels {
         };
         match read {
             Some(r) => {
-                l.arg(&r.gate.mix).arg(&r.gate.base).arg(&r.gate.scale);
-                l.arg(r.norm);
+                if !spread {
+                    l.arg(&r.gate.mix);
+                }
+                l.arg(&r.gate.base).arg(&r.gate.scale).arg(r.norm);
                 match r.input.full {
                     Some(b) => l.arg(b),
                     None => l.arg(null),
@@ -123,15 +172,22 @@ impl TrunkKernels {
                 }
             }
         }
+        if spread {
+            l.arg(&scratch.0);
+        }
         l.arg(&n_i)
             .arg(&gates_i)
             .arg(&eps)
             .arg(&gate_eps)
             .arg(&magnitude);
-        // SAFETY: a block a position below `positions`, inside the lengths
+        let blocks = match spread {
+            true => grid(n.div_ceil(PART), positions, PART as u32),
+            false => grid(positions, 1, ROW_THREADS),
+        };
+        // SAFETY: a block, or a row of them, a position below `positions`, inside the lengths
         // checked above; the kernel leaves out what a null pointer stands
         // for, and writes no weights for a gate of one half.
-        unsafe { l.launch(grid(positions, 1, ROW_THREADS)) }?;
+        unsafe { l.launch(blocks) }?;
         Ok(())
     }
 }

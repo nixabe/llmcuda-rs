@@ -6,7 +6,7 @@ use cudarc::driver::{CudaSlice, CudaStream};
 use llmcuda_backend::{Backend, DeviceAddress, Element};
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::hy4::{self, Hy4Limits, Hy4Scratch, Slot};
-use llmcuda_cuda::kernels::hy4_trunk::{Activations, BestScratch, GEMV_MAX_ROWS};
+use llmcuda_cuda::kernels::hy4_trunk::{Activations, BestScratch, GEMV_MAX_ROWS, TurnScratch};
 use llmcuda_cuda::kernels::moe_low::LowBuffers;
 use llmcuda_model::{Hy4Config, ModelConfig};
 
@@ -137,6 +137,7 @@ pub(super) struct Scratch {
     /// `[rows][streams]`: what the block that runs is written back with,
     /// and the next one's, which take turns.
     pub gates: [CudaSlice<f32>; 2],
+    pub turn: TurnScratch,
     /// A block's input, and its output.
     pub x: Acts,
     pub out: CudaSlice<f32>,
@@ -216,6 +217,7 @@ impl Scratch {
             residents: Vec::with_capacity(MAX_SEQUENCES),
             streams: floats(streams * w.hidden)?,
             gates: [floats(streams)?, floats(streams)?],
+            turn: TurnScratch::new(stream, w.hidden).map_err(err)?,
             x: Acts::with_full(stream, rows, w.hidden)?,
             out: floats(w.hidden)?,
             y: Acts::new(stream, rows, w.joined)?,

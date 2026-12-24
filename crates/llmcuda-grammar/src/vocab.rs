@@ -13,7 +13,8 @@
 //! where every token is admissible and the walk would visit the whole thing.
 //! That case has its own shortcut; see [`Vocab::mask`].
 
-use crate::machine::{CLOSE, Cursor, Machine, StepScratch};
+use crate::machine::{Cursor, Machine, StepScratch};
+use crate::syntax::VALUE_CLOSE_STARTS;
 
 /// The token pieces a constraint masks over, indexed by token id.
 #[derive(Debug)]
@@ -24,12 +25,9 @@ pub struct Vocab {
     edge_target: Vec<u32>,
     /// The token that ends at each node, or `-1`.
     node_token: Vec<i32>,
-    /// Every token whose bytes contain the first byte of [`CLOSE`], paired
-    /// with those bytes. The free-text shortcut checks only these.
-    breaking: Vec<(u32, Vec<u8>)>,
-    /// Bitmask of the tokens the free-text shortcut admits outright: every
-    /// token that is neither end-of-generation nor in `breaking`.
-    free_text: Vec<u64>,
+    /// The free-text shortcut, for each byte of [`VALUE_CLOSE_STARTS`]: the
+    /// vocabulary is read before the model's call syntax is known.
+    free_text: [FreeText; VALUE_CLOSE_STARTS.len()],
     /// End-of-generation tokens, admissible only where the grammar is
     /// satisfied.
     eog: Vec<u32>,
@@ -39,6 +37,42 @@ pub struct Vocab {
     piece_bytes: Vec<u8>,
     piece_start: Vec<u32>,
     len: usize,
+}
+
+/// What a free-text value admits, where the delimiter that ends it begins
+/// with one certain byte.
+#[derive(Debug)]
+struct FreeText {
+    /// The delimiter's first byte.
+    start: u8,
+    /// Every token whose bytes contain `start`, paired with those bytes. The
+    /// shortcut checks only these.
+    breaking: Vec<(u32, Vec<u8>)>,
+    /// Bitmask of the tokens the shortcut admits outright: every token that
+    /// is neither end-of-generation nor in `breaking`.
+    free: Vec<u64>,
+}
+
+impl FreeText {
+    fn new(start: u8, pieces: &[Vec<u8>], eog: &[u32]) -> Self {
+        let mut breaking = Vec::new();
+        let mut free = vec![0u64; pieces.len().div_ceil(64)];
+        for (token, piece) in pieces.iter().enumerate() {
+            if piece.is_empty() || eog.contains(&(token as u32)) {
+                continue;
+            }
+            if piece.contains(&start) {
+                breaking.push((token as u32, piece.clone()));
+            } else {
+                free[token / 64] |= 1 << (token % 64);
+            }
+        }
+        Self {
+            start,
+            breaking,
+            free,
+        }
+    }
 }
 
 impl Vocab {
@@ -53,33 +87,13 @@ impl Vocab {
         let len = pieces.len();
         let mut children: Vec<Vec<(u8, u32)>> = vec![Vec::new()];
         let mut node_token: Vec<i32> = vec![-1];
-        let mut breaking = Vec::new();
         let mut piece_bytes = Vec::new();
         let mut piece_start = Vec::with_capacity(len + 1);
-        let mut free_text = vec![u64::MAX; len.div_ceil(64)];
-        // The tail of the last word holds bits past the vocabulary.
-        if !len.is_multiple_of(64) {
-            let last = free_text.len() - 1;
-            free_text[last] = (1u64 << (len % 64)) - 1;
-        }
-        let clear = |mask: &mut Vec<u64>, token: usize| {
-            mask[token / 64] &= !(1u64 << (token % 64));
-        };
-        for &token in eog {
-            if (token as usize) < len {
-                clear(&mut free_text, token as usize);
-            }
-        }
         for (token, piece) in pieces.iter().enumerate() {
             piece_start.push(piece_bytes.len() as u32);
             piece_bytes.extend_from_slice(piece);
             if piece.is_empty() || eog.contains(&(token as u32)) {
-                clear(&mut free_text, token);
                 continue;
-            }
-            if piece.contains(&CLOSE[0]) {
-                breaking.push((token as u32, piece.clone()));
-                clear(&mut free_text, token);
             }
             let mut node = 0usize;
             for &byte in piece {
@@ -114,8 +128,7 @@ impl Vocab {
             edge_byte,
             edge_target,
             node_token,
-            breaking,
-            free_text,
+            free_text: VALUE_CLOSE_STARTS.map(|start| FreeText::new(start, pieces, eog)),
             eog: eog.to_vec(),
             piece_bytes,
             piece_start,
@@ -159,12 +172,16 @@ impl Vocab {
     ) {
         scratch.allow.clear();
         scratch.allow.resize(self.len.div_ceil(64), 0);
-        if machine.is_free_text(cursors) {
+        let shortcut = self
+            .free_text
+            .iter()
+            .find(|shortcut| shortcut.start == machine.delimiter_start());
+        if let Some(shortcut) = shortcut.filter(|_| machine.is_free_text(cursors)) {
             // Nothing of the delimiter is matched, so a token that cannot
             // start matching it leaves the cursor set exactly as it is. Only
             // the ones that can need walking.
-            scratch.allow.copy_from_slice(&self.free_text);
-            for (token, piece) in &self.breaking {
+            scratch.allow.copy_from_slice(&shortcut.free);
+            for (token, piece) in &shortcut.breaking {
                 if self.survives(machine, cursors, piece, scratch) {
                     scratch.allow[*token as usize / 64] |= 1 << (*token % 64);
                 }

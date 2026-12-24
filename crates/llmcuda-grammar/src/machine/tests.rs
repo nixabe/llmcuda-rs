@@ -1,5 +1,5 @@
 use super::*;
-use crate::spec::ParamSpec;
+use crate::spec::{ParamSpec, ValueSpec};
 
 fn read_tool() -> ToolSpec {
     ToolSpec {
@@ -34,7 +34,7 @@ fn run(machine: &Machine, text: &str) -> Option<bool> {
 
 #[test]
 fn a_well_formed_call_runs_to_a_stopping_point() {
-    let machine = Machine::compile(&[read_tool()], true);
+    let machine = Machine::compile(&CallSyntax::Xml, &[read_tool()], true);
     assert_eq!(
         run(
             &machine,
@@ -46,7 +46,7 @@ fn a_well_formed_call_runs_to_a_stopping_point() {
 
 #[test]
 fn a_parameter_the_schema_does_not_declare_is_refused_at_its_first_wrong_byte() {
-    let machine = Machine::compile(&[read_tool()], true);
+    let machine = Machine::compile(&CallSyntax::Xml, &[read_tool()], true);
     // The reported failure: the model wrote `file_path` for a schema that
     // declares `filePath`. It cannot get past the `_`.
     assert_eq!(
@@ -61,13 +61,13 @@ fn a_parameter_the_schema_does_not_declare_is_refused_at_its_first_wrong_byte() 
 
 #[test]
 fn a_tool_that_was_not_offered_cannot_be_named() {
-    let machine = Machine::compile(&[read_tool()], true);
+    let machine = Machine::compile(&CallSyntax::Xml, &[read_tool()], true);
     assert_eq!(run(&machine, "<tool_call>\n<function=list_mcp"), None);
 }
 
 #[test]
 fn a_call_cannot_close_before_its_required_parameters_are_written() {
-    let machine = Machine::compile(&[read_tool()], true);
+    let machine = Machine::compile(&CallSyntax::Xml, &[read_tool()], true);
     // `</function>` is unreachable until `filePath` has been written.
     assert_eq!(run(&machine, "<tool_call>\n<function=read>\n</f"), None);
     assert_eq!(
@@ -81,7 +81,7 @@ fn a_call_cannot_close_before_its_required_parameters_are_written() {
 
 #[test]
 fn a_parameter_cannot_be_written_twice() {
-    let machine = Machine::compile(&[read_tool()], true);
+    let machine = Machine::compile(&CallSyntax::Xml, &[read_tool()], true);
     assert_eq!(
         run(
             &machine,
@@ -93,7 +93,7 @@ fn a_parameter_cannot_be_written_twice() {
 
 #[test]
 fn required_parameters_may_arrive_in_any_order() {
-    let machine = Machine::compile(&[read_tool()], true);
+    let machine = Machine::compile(&CallSyntax::Xml, &[read_tool()], true);
     assert_eq!(
         run(
             &machine,
@@ -106,7 +106,7 @@ fn required_parameters_may_arrive_in_any_order() {
 
 #[test]
 fn the_opening_line_is_optional_on_the_first_call_only() {
-    let machine = Machine::compile(&[read_tool()], true);
+    let machine = Machine::compile(&CallSyntax::Xml, &[read_tool()], true);
     let body = "<function=read>\n<parameter=filePath>\na\n</parameter>\n</function>\n</tool_call>";
     assert_eq!(run(&machine, body), Some(true));
     // A second call must open properly.
@@ -119,7 +119,7 @@ fn the_opening_line_is_optional_on_the_first_call_only() {
 
 #[test]
 fn one_call_is_all_a_serial_grammar_admits() {
-    let machine = Machine::compile(&[read_tool()], false);
+    let machine = Machine::compile(&CallSyntax::Xml, &[read_tool()], false);
     let body = "<function=read>\n<parameter=filePath>\na\n</parameter>\n</function>\n</tool_call>";
     assert_eq!(run(&machine, body), Some(true));
     assert_eq!(run(&machine, &format!("{body}\n<tool_call>\n")), None);
@@ -127,7 +127,7 @@ fn one_call_is_all_a_serial_grammar_admits() {
 
 #[test]
 fn a_typed_value_takes_its_own_shape() {
-    let machine = Machine::compile(&[read_tool()], true);
+    let machine = Machine::compile(&CallSyntax::Xml, &[read_tool()], true);
     let head = "<tool_call>\n<function=read>\n<parameter=filePath>\na\n</parameter>\n\
                     <parameter=limit>\n";
     assert!(run(&machine, &format!("{head}-12\n</parameter>\n")).is_some());
@@ -153,7 +153,7 @@ fn a_boolean_and_an_enum_take_only_their_own_spellings() {
             },
         ],
     };
-    let machine = Machine::compile(&[tool], true);
+    let machine = Machine::compile(&CallSyntax::Xml, &[tool], true);
     let head = "<tool_call>\n<function=edit>\n<parameter=mode>\n";
     assert!(run(&machine, &format!("{head}1\n</parameter>\n")).is_some());
     assert_eq!(run(&machine, &format!("{head}3")), None);
@@ -167,7 +167,7 @@ fn a_boolean_and_an_enum_take_only_their_own_spellings() {
 
 #[test]
 fn a_text_value_ends_at_its_first_delimiter() {
-    let machine = Machine::compile(&[read_tool()], true);
+    let machine = Machine::compile(&CallSyntax::Xml, &[read_tool()], true);
     let head = "<tool_call>\n<function=read>\n<parameter=filePath>\n";
     // Anything at all inside the value, including markup that is not the
     // delimiter.

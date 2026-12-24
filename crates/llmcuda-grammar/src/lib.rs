@@ -24,6 +24,8 @@
 //!
 //! The pieces:
 //!
+//! - [`CallSyntax`] is the markup the calls are written in, one of the two
+//!   this crate knows. The text above is about Qwen's.
 //! - [`ToolSpec`] reads the offered schemas — which parameters exist, which
 //!   are required, and which are written as raw text.
 //! - [`Machine`] compiles them into the byte-level grammar and runs it.
@@ -42,10 +44,12 @@
 
 mod machine;
 mod spec;
+mod syntax;
 mod vocab;
 
 pub use machine::Machine;
 pub use spec::{ParamSpec, ToolSpec, ValueSpec, only_strings};
+pub use syntax::{ArgTags, CallSyntax, Tag};
 pub use vocab::Vocab;
 
 use std::sync::Arc;
@@ -65,17 +69,23 @@ pub struct ToolGrammar {
 }
 
 impl ToolGrammar {
-    /// Compile the grammar for `tools`. `parallel` admits more than one call
-    /// in a turn, llama.cpp's `parallel_tool_calls`.
+    /// Compile the grammar for `tools`, called in the markup of `syntax`.
+    /// `parallel` admits more than one call in a turn, llama.cpp's
+    /// `parallel_tool_calls`.
     ///
     /// Returns `None` when there is nothing to constrain — no tools, so no
     /// call the model could get wrong.
-    pub fn new(tools: &[ToolSpec], parallel: bool, vocab: Arc<Vocab>) -> Option<Self> {
+    pub fn new(
+        syntax: &CallSyntax,
+        tools: &[ToolSpec],
+        parallel: bool,
+        vocab: Arc<Vocab>,
+    ) -> Option<Self> {
         if tools.is_empty() {
             return None;
         }
         Some(Self {
-            machine: Machine::compile(tools, parallel),
+            machine: Machine::compile(syntax, tools, parallel),
             vocab,
         })
     }
@@ -89,7 +99,10 @@ impl ToolGrammar {
 #[derive(Debug)]
 pub struct ToolConstraint {
     grammar: Arc<ToolGrammar>,
-    /// The tail of the output, long enough to hold the longest trigger.
+    /// What must appear in the output before a trigger counts.
+    after: Option<Vec<u8>>,
+    /// The tail of the output, long enough to hold the longest trigger, or
+    /// `after`.
     tail: Vec<u8>,
     cursors: Vec<Cursor>,
     armed: bool,
@@ -116,6 +129,7 @@ impl ToolConstraint {
             .unwrap_or(0);
         Self {
             grammar,
+            after: None,
             tail: Vec::with_capacity(longest_trigger),
             cursors: Vec::new(),
             armed: false,
@@ -125,6 +139,16 @@ impl ToolConstraint {
             piece: Vec::new(),
             longest_trigger,
         }
+    }
+
+    /// Look for a trigger only once `text` has appeared: the end of the
+    /// model's reasoning, for a format whose reasoning a call does not end.
+    /// llama.cpp keeps a lazy grammar out of the reasoning the same way
+    /// (`common/sampling.cpp`, `grammar_should_apply`).
+    #[must_use]
+    pub fn after(mut self, text: &str) -> Self {
+        self.after = Some(text.as_bytes().to_vec());
+        self
     }
 
     /// Whether the grammar is currently constraining output, and so whether
@@ -193,6 +217,14 @@ impl ToolConstraint {
         // Idle: keep just enough of the tail that a trigger split across
         // tokens is still seen whole.
         self.tail.extend_from_slice(piece);
+        if let Some(after) = &self.after {
+            let Some(at) = find(&self.tail, after) else {
+                self.keep(after.len() - 1);
+                return;
+            };
+            self.tail.drain(..at + after.len());
+            self.after = None;
+        }
         if let Some(at) = self.trigger_at() {
             let matched = self.tail[at..].to_vec();
             self.cursors = self.grammar.machine.start(&mut self.step);
@@ -201,10 +233,12 @@ impl ToolConstraint {
             self.observe_bytes(&matched);
             return;
         }
-        let keep = self.longest_trigger.saturating_sub(1);
-        if self.tail.len() > keep {
-            self.tail.drain(..self.tail.len() - keep);
-        }
+        self.keep(self.longest_trigger.saturating_sub(1));
+    }
+
+    /// Drop all of the tail but its last `bytes`.
+    fn keep(&mut self, bytes: usize) {
+        self.tail.drain(..self.tail.len().saturating_sub(bytes));
     }
 
     /// Where in the tail the earliest trigger starts.

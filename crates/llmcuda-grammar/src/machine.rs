@@ -32,6 +32,24 @@
 //! llama.cpp's `tool-call-first` rule, which exists because the model
 //! occasionally omits it.
 //!
+//! [`CallSyntax::ArgTags`] is the same grammar in other markup, which
+//! llama.cpp derives from the template (`common/chat-auto-parser-generator.cpp`,
+//! `build_tool_parser_tag_tagged`):
+//!
+//! ```text
+//! root        := "<tool_calls>"? call+ "</tool_calls>"
+//! call        := "<tool_call>" NAME args "</tool_call>"
+//! parameter   := "<arg_key>" PNAME "</arg_key><arg_value>" value
+//! value       := <raw text up to the first "</arg_value>">
+//!              | <literal> "</arg_value>"
+//! ```
+//!
+//! llama.cpp takes the required parameters in the schema's order and lets an
+//! optional one repeat; here they come in any order and once, as above. It
+//! also allows whitespace between the tags, which the template never writes
+//! and neither does this, and lets a turn end after a call that no
+//! `<tool_calls>` opened, where this has the closing tag written first.
+//!
 //! # How it runs
 //!
 //! States are bytes, not tokens: a cursor is a position in this machine plus
@@ -40,17 +58,13 @@
 //! exactly when feeding its bytes leaves at least one cursor alive. Turning
 //! that into a vocabulary mask is [`crate::vocab`]'s job.
 
+mod builder;
+
 use smallvec::SmallVec;
 
-use crate::spec::{ToolSpec, ValueSpec};
-
-/// The delimiter that closes every parameter value.
-///
-/// llama.cpp's `arg_close`, `p.literal("\n</parameter>\n")`. For a raw-text
-/// value it is also the terminator of the Aho-Corasick "including" grammar
-/// (`gbnf_including_grammar`), which stops at its *first* occurrence — so a
-/// text value cannot contain one.
-pub(crate) const CLOSE: &[u8] = b"\n</parameter>\n";
+use crate::spec::ToolSpec;
+use crate::syntax::CallSyntax;
+use builder::Builder;
 
 /// Parameters past this index lose their no-repeat and required-present
 /// guards, because the cursor tracks written parameters in one word.
@@ -72,7 +86,8 @@ enum State {
     Mark { param: u8, next: u32 },
     /// Epsilon: pass only once every required parameter has been written.
     RequireAll { next: u32 },
-    /// Free bytes, `k` of [`CLOSE`] matched so far, leaving on the last one.
+    /// Free bytes, `k` of the value's delimiter matched so far, leaving on
+    /// the last one.
     Until { k: u8, next: u32 },
     /// The grammar is satisfied; only end-of-generation may follow.
     Accept,
@@ -94,14 +109,21 @@ pub(crate) struct Cursor {
 pub struct Machine {
     states: Vec<State>,
     root: u32,
-    /// Per tool, the parameters that must be written before `</function>`.
+    /// Per tool, the parameters that must be written before the call closes.
     required: Vec<u64>,
-    /// KMP failure function over [`CLOSE`].
+    /// The delimiter that closes every parameter value
+    /// ([`CallSyntax::value_close`]). For a raw-text value it is also the
+    /// terminator of llama.cpp's Aho-Corasick "including" grammar
+    /// (`gbnf_including_grammar`), which stops at its *first* occurrence —
+    /// so a text value cannot contain one.
+    delimiter: Vec<u8>,
+    /// KMP failure function over `delimiter`.
     fallback: Vec<u8>,
-    /// `<tool_call>`, and `<function=NAME>` for each tool: the strings whose
-    /// appearance in the output arms the constraint. llama.cpp's
-    /// `grammar_triggers` for this format, and for the same reason — matching
-    /// a bare `<function` would eat prose like `#include <functional>`.
+    /// The strings whose appearance in the output arms the constraint:
+    /// what opens a call, and in the XML format, where the opening line is
+    /// at times left out, `<function=NAME>` for each tool. llama.cpp's
+    /// `grammar_triggers`, and for the same reason — matching a bare
+    /// `<function` would eat prose like `#include <functional>`.
     triggers: Vec<Vec<u8>>,
 }
 
@@ -114,27 +136,37 @@ pub(crate) struct StepScratch {
 }
 
 impl Machine {
-    /// Compile the grammar for the tools a request offered.
+    /// Compile the grammar for the tools a request offered, in the markup
+    /// the model writes calls in.
     ///
     /// `parallel` allows more than one call in a turn, which is llama.cpp's
     /// `parallel_tool_calls` — with it off, the grammar accepts exactly one.
-    pub fn compile(tools: &[ToolSpec], parallel: bool) -> Self {
-        let mut builder = Builder {
-            states: Vec::new(),
-            required: Vec::new(),
+    pub fn compile(syntax: &CallSyntax, tools: &[ToolSpec], parallel: bool) -> Self {
+        let delimiter = syntax.value_close().as_bytes().to_vec();
+        let mut builder = Builder::new(delimiter.clone());
+        let (root, triggers) = match syntax {
+            CallSyntax::Xml => {
+                let mut triggers = vec![b"<tool_call>".to_vec()];
+                triggers.extend(
+                    tools
+                        .iter()
+                        .map(|tool| format!("<function={}>", tool.name).into_bytes()),
+                );
+                (builder.xml(tools, parallel), triggers)
+            }
+            CallSyntax::ArgTags(tags) => (
+                builder.arg_tags(tags, tools, parallel),
+                [&tags.calls, &tags.call]
+                    .map(|tag| tag.open.clone().into_bytes())
+                    .to_vec(),
+            ),
         };
-        let root = builder.build(tools, parallel);
-        let mut triggers = vec![b"<tool_call>".to_vec()];
-        triggers.extend(
-            tools
-                .iter()
-                .map(|tool| format!("<function={}>", tool.name).into_bytes()),
-        );
         Self {
             states: builder.states,
             root,
             required: builder.required,
-            fallback: kmp_fallback(CLOSE),
+            fallback: kmp_fallback(&delimiter),
+            delimiter,
             triggers,
         }
     }
@@ -176,7 +208,7 @@ impl Machine {
                 }
                 State::Until { k, next } => {
                     let k = self.advance_close(*k, byte);
-                    let state = if k as usize == CLOSE.len() {
+                    let state = if k as usize == self.delimiter.len() {
                         *next
                     } else {
                         // `Until` states are laid out consecutively from
@@ -201,7 +233,7 @@ impl Machine {
             .any(|cursor| matches!(self.states[cursor.state as usize], State::Accept))
     }
 
-    /// Whether every cursor sits in free text with nothing of [`CLOSE`]
+    /// Whether every cursor sits in free text with nothing of the delimiter
     /// matched, which is the state a long parameter value spends most of its
     /// bytes in and the one worth a shortcut in the mask.
     pub(crate) fn is_free_text(&self, cursors: &[Cursor]) -> bool {
@@ -221,10 +253,15 @@ impl Machine {
         }
     }
 
-    /// One byte of the Aho-Corasick scan for [`CLOSE`].
+    /// The first byte of the delimiter that ends a free-text value.
+    pub(crate) fn delimiter_start(&self) -> u8 {
+        self.delimiter[0]
+    }
+
+    /// One byte of the Aho-Corasick scan for the delimiter.
     fn advance_close(&self, mut k: u8, byte: u8) -> u8 {
         loop {
-            if byte == CLOSE[k as usize] {
+            if byte == self.delimiter[k as usize] {
                 return k + 1;
             }
             if k == 0 {
@@ -312,208 +349,7 @@ fn kmp_fallback(needle: &[u8]) -> Vec<u8> {
     fallback
 }
 
-struct Builder {
-    states: Vec<State>,
-    required: Vec<u64>,
-}
-
-impl Builder {
-    fn add(&mut self, state: State) -> u32 {
-        self.states.push(state);
-        (self.states.len() - 1) as u32
-    }
-
-    /// A chain consuming `bytes`, ending at `next`. Built back to front.
-    fn literal(&mut self, bytes: &[u8], next: u32) -> u32 {
-        bytes
-            .iter()
-            .rev()
-            .fold(next, |next, &byte| self.add(State::Byte { byte, next }))
-    }
-
-    fn split(&mut self, alts: impl IntoIterator<Item = u32>) -> u32 {
-        self.add(State::Split {
-            alts: alts.into_iter().collect(),
-        })
-    }
-
-    /// The `Until` chain for a raw-text value, ending at `next`.
-    ///
-    /// One state per matched prefix of [`CLOSE`], laid out consecutively from
-    /// `k == 0` so `step` can address them by offset.
-    fn until(&mut self, next: u32) -> u32 {
-        let first = self.states.len() as u32;
-        for k in 0..CLOSE.len() {
-            self.add(State::Until { k: k as u8, next });
-        }
-        first
-    }
-
-    /// One JSON digit.
-    fn digit(&mut self, next: u32) -> u32 {
-        let alts: SmallVec<[u32; 4]> = (b'0'..=b'9')
-            .map(|byte| self.add(State::Byte { byte, next }))
-            .collect();
-        self.add(State::Split { alts })
-    }
-
-    /// One or more digits.
-    fn digits(&mut self, next: u32) -> u32 {
-        // `more` loops back through itself, so it is allocated first as a
-        // placeholder and patched once its successors exist.
-        let more = self.add(State::Split {
-            alts: SmallVec::new(),
-        });
-        let again = self.digit(more);
-        self.states[more as usize] = State::Split {
-            alts: SmallVec::from_slice(&[again, next]),
-        };
-        self.digit(more)
-    }
-
-    /// A JSON number: `-`? ( `0` | [1-9] digit* ) ( `.` digit+ )? exponent?
-    ///
-    /// `fractional` off leaves the integer grammar, which is what a schema
-    /// saying `integer` admits.
-    fn number(&mut self, next: u32, fractional: bool) -> u32 {
-        // Built back to front: exponent, then fraction, then magnitude.
-        let exponent_digits = self.digits(next);
-        let plus = self.add(State::Byte {
-            byte: b'+',
-            next: exponent_digits,
-        });
-        let minus_exponent = self.add(State::Byte {
-            byte: b'-',
-            next: exponent_digits,
-        });
-        let signed = self.split([plus, minus_exponent, exponent_digits]);
-        let lower = self.add(State::Byte {
-            byte: b'e',
-            next: signed,
-        });
-        let upper = self.add(State::Byte {
-            byte: b'E',
-            next: signed,
-        });
-        let exponent = self.split([lower, upper]);
-        let mut tail = self.split([next, exponent]);
-        if fractional {
-            let after_point = self.digits(tail);
-            let point = self.add(State::Byte {
-                byte: b'.',
-                next: after_point,
-            });
-            tail = self.split([tail, point]);
-        }
-        let zero = self.add(State::Byte {
-            byte: b'0',
-            next: tail,
-        });
-        let more = self.digits(tail);
-        let rest = self.split([tail, more]);
-        let leading: Vec<u32> = (b'1'..=b'9')
-            .map(|byte| self.add(State::Byte { byte, next: rest }))
-            .collect();
-        let magnitude = self.split(std::iter::once(zero).chain(leading));
-        let minus = self.add(State::Byte {
-            byte: b'-',
-            next: magnitude,
-        });
-        self.split([magnitude, minus])
-    }
-
-    /// The value of one parameter, ending back at its tool's argument loop.
-    fn value(&mut self, spec: &ValueSpec, args: u32) -> u32 {
-        match spec {
-            ValueSpec::Text => self.until(args),
-            other => {
-                let close = self.literal(CLOSE, args);
-                match other {
-                    ValueSpec::Literals(literals) => {
-                        let alts: Vec<u32> = literals
-                            .iter()
-                            .map(|literal| self.literal(literal.as_bytes(), close))
-                            .collect();
-                        self.split(alts)
-                    }
-                    ValueSpec::Boolean => {
-                        let yes = self.literal(b"true", close);
-                        let no = self.literal(b"false", close);
-                        self.split([yes, no])
-                    }
-                    ValueSpec::Null => self.literal(b"null", close),
-                    ValueSpec::Integer => self.number(close, false),
-                    ValueSpec::Number => self.number(close, true),
-                    ValueSpec::Text => unreachable!("handled above"),
-                }
-            }
-        }
-    }
-
-    fn build(&mut self, tools: &[ToolSpec], parallel: bool) -> u32 {
-        let accept = self.add(State::Accept);
-        // `after` and `entry` are mutually recursive when parallel calls are
-        // allowed, so both start as placeholders.
-        let after = self.add(State::Split {
-            alts: SmallVec::new(),
-        });
-        let entry = self.add(State::Split {
-            alts: SmallVec::new(),
-        });
-        let call_close = self.literal(b"</tool_call>", after);
-
-        let mut openers = SmallVec::<[u32; 4]>::new();
-        for (index, tool) in tools.iter().enumerate() {
-            let mut required = 0u64;
-            for (param, spec) in tool.params.iter().enumerate() {
-                if spec.required {
-                    required |= param_bit(param as u8);
-                }
-            }
-            self.required.push(required);
-
-            let args = self.add(State::Split {
-                alts: SmallVec::new(),
-            });
-            let mut alts = SmallVec::<[u32; 4]>::new();
-            for (param, spec) in tool.params.iter().enumerate() {
-                let value = self.value(&spec.value, args);
-                let open = self.literal(format!("<parameter={}>\n", spec.name).as_bytes(), value);
-                alts.push(self.add(State::Mark {
-                    param: param as u8,
-                    next: open,
-                }));
-            }
-            let closing = self.literal(b"</function>\n", call_close);
-            alts.push(self.add(State::RequireAll { next: closing }));
-            self.states[args as usize] = State::Split { alts };
-
-            let named = self.literal(format!("<function={}>\n", tool.name).as_bytes(), args);
-            openers.push(self.add(State::EnterTool {
-                tool: index as u16,
-                next: named,
-            }));
-        }
-        self.states[entry as usize] = State::Split { alts: openers };
-
-        // `p.space()` after `</tool_call>`: whitespace is markup between
-        // calls, and trailing whitespace does not un-satisfy the grammar.
-        let mut tail = SmallVec::<[u32; 4]>::from_slice(&[accept]);
-        for &byte in b" \t\n\r" {
-            tail.push(self.add(State::Byte { byte, next: after }));
-        }
-        if parallel {
-            let again = self.literal(b"<tool_call>\n", entry);
-            tail.push(again);
-        }
-        self.states[after as usize] = State::Split { alts: tail };
-
-        // The first call may omit its `<tool_call>` line; llama.cpp's
-        // `tool-call-first`.
-        let opened = self.literal(b"<tool_call>\n", entry);
-        self.split([opened, entry])
-    }
-}
-
+#[cfg(test)]
+mod arg_tags_tests;
 #[cfg(test)]
 mod tests;

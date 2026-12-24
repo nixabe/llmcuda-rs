@@ -27,7 +27,7 @@ fn grammar() -> Arc<ToolGrammar> {
         },
     }))
     .expect("a named function parses");
-    Arc::new(ToolGrammar::new(&[tool], true, vocab()).expect("one tool compiles"))
+    Arc::new(ToolGrammar::new(&CallSyntax::Xml, &[tool], true, vocab()).expect("one tool compiles"))
 }
 
 /// The token ids of the single-byte pieces spelling `text`.
@@ -120,4 +120,114 @@ fn a_constraint_that_is_forced_off_its_grammar_stands_down() {
     // A byte the mask excluded, emitted anyway.
     constraint.observe_bytes(&bytes("_"));
     assert!(!constraint.is_masking(), "no deadlock, just no constraint");
+}
+
+/// A vocabulary with the tags as tokens of their own, as `hy_v4`'s has them.
+fn tagged() -> (Arc<Vocab>, ArgTags) {
+    let tags = ArgTags::new(":x");
+    let mut pieces: Vec<Vec<u8>> = (0u8..=255).map(|byte| vec![byte]).collect();
+    for tag in [&tags.think, &tags.calls, &tags.call, &tags.key, &tags.value] {
+        pieces.push(tag.open.clone().into_bytes());
+        pieces.push(tag.close.clone().into_bytes());
+    }
+    // Text that begins, ends and steps over the delimiter.
+    for piece in [
+        "</",
+        "a<",
+        "</arg_value:x",
+        "x>",
+        "><",
+        "filePath",
+        "file_path",
+    ] {
+        pieces.push(piece.as_bytes().to_vec());
+    }
+    pieces.push(b"<end>".to_vec());
+    let end = pieces.len() as u32 - 1;
+    (Arc::new(Vocab::new(&pieces, &[end])), tags)
+}
+
+fn tagged_constraint() -> (ToolConstraint, ArgTags) {
+    let (vocab, tags) = tagged();
+    let tool = ToolSpec::from_wrapper(&json!({ "name": "read", "parameters": {
+        "properties": { "filePath": { "type": "string" }, "limit": { "type": "integer" } },
+        "required": ["filePath"],
+    }}))
+    .expect("a named function parses");
+    let syntax = CallSyntax::arg_tags(":x");
+    let grammar = ToolGrammar::new(&syntax, &[tool], true, vocab).expect("one tool compiles");
+    (ToolConstraint::new(Arc::new(grammar)), tags)
+}
+
+/// At every byte of two calls, a token is admitted exactly when the machine
+/// survives its bytes: the trie and the free-text shortcut are ways to find
+/// that out, for this delimiter as for the other.
+#[test]
+fn the_mask_admits_the_tokens_the_machine_survives() {
+    let (mut constraint, tags) = tagged_constraint();
+    let ArgTags {
+        calls,
+        call,
+        key,
+        value,
+        ..
+    } = &tags;
+    let arg = |name: &str, text: &str| {
+        [&key.open, name, &key.close, &value.open, text, &value.close].concat()
+    };
+    let text = [
+        &*calls.open,
+        &call.open,
+        "read",
+        &arg("filePath", "a</arg_<</arg_value b"),
+        &call.close,
+        &call.open,
+        "read",
+        &arg("limit", "-12"),
+        &arg("filePath", ""),
+        &call.close,
+        &calls.close,
+    ]
+    .concat();
+    let vocab = Arc::clone(&constraint.grammar.vocab);
+    let end = vocab.len() - 1;
+    let (first, rest) = text.split_at(calls.open.len());
+    constraint.observe_bytes(first.as_bytes());
+    for &byte in rest.as_bytes() {
+        let admitted = allowed(&mut constraint);
+        let machine = &constraint.grammar.machine;
+        for token in 0..end {
+            let mut cursors = constraint.cursors.clone();
+            let mut scratch = StepScratch::default();
+            let survives = vocab
+                .piece(token)
+                .iter()
+                .all(|&byte| machine.step(&mut cursors, byte, &mut scratch));
+            assert_eq!(admitted.contains(&token), survives, "token {token}");
+        }
+        assert!(!admitted.contains(&end), "the turn is not over");
+        assert!(admitted.contains(&(byte as usize)));
+        constraint.observe_bytes(&[byte]);
+        assert!(constraint.is_masking());
+    }
+    assert_eq!(allowed(&mut constraint), [end]);
+}
+
+/// Nothing in the reasoning opens a call, however much it looks like one.
+#[test]
+fn a_constraint_waits_for_the_end_of_the_reasoning() {
+    let (constraint, tags) = tagged_constraint();
+    let mut constraint = constraint.after(&tags.think.close);
+    let call = format!("{}{}write", tags.calls.open, tags.call.open);
+    constraint.observe_bytes(format!("I would write {call}").as_bytes());
+    assert!(!constraint.is_masking());
+    // The closing tag in two tokens, and the call in the same one.
+    let (begin, rest) = tags.think.close.split_at(5);
+    constraint.observe_bytes(begin.as_bytes());
+    assert!(!constraint.is_masking());
+    constraint.observe_bytes(format!("{rest}ok{}", tags.calls.open).as_bytes());
+    assert!(constraint.is_masking());
+    let first = tags.call.open.as_bytes()[0];
+    assert!(allowed(&mut constraint).contains(&(first as usize)));
+    assert!(!allowed(&mut constraint).contains(&(b'w' as usize)));
 }

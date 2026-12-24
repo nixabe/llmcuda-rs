@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use llmcuda_grammar::{ToolGrammar, ToolSpec, Vocab, only_strings};
+use llmcuda_grammar::{CallSyntax, ToolGrammar, ToolSpec, Vocab, only_strings};
 use serde_json::{Map, Value, json};
 
 /// One tool the caller offered, in the shape the prompt and the parser need.
@@ -359,5 +359,5 @@ pub(crate) fn grammar(tools: &[ToolDefinition], vocab: &Arc<Vocab>) -> Option<Ar
         .collect();
     // Parallel calls: this model's template writes them and the parser reads
     // them, so the grammar admits them too.
-    ToolGrammar::new(&specs, true, Arc::clone(vocab)).map(Arc::new)
+    ToolGrammar::new(&CallSyntax::Xml, &specs, true, Arc::clone(vocab)).map(Arc::new)
 }

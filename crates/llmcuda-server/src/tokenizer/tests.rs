@@ -153,7 +153,7 @@ fn special_tokens_follow_types_even_below_the_old_cutoff() {
 /// is not reachable.
 #[test]
 fn the_tool_grammar_masks_the_real_vocabulary() {
-    use llmcuda_grammar::{ToolConstraint, ToolGrammar, ToolSpec, Vocab};
+    use llmcuda_grammar::{CallSyntax, ToolConstraint, ToolGrammar, ToolSpec, Vocab};
     use std::sync::Arc;
 
     let path = std::env::var_os("LLMCUDA_MODEL")
@@ -200,7 +200,9 @@ fn the_tool_grammar_masks_the_real_vocabulary() {
     }))
     .expect("a named function parses");
     let vocab = Arc::new(Vocab::new(&pieces, &eog));
-    let grammar = Arc::new(ToolGrammar::new(&[tool], true, Arc::clone(&vocab)).expect("compiles"));
+    let grammar = Arc::new(
+        ToolGrammar::new(&CallSyntax::Xml, &[tool], true, Arc::clone(&vocab)).expect("compiles"),
+    );
 
     let mut constraint = ToolConstraint::new(Arc::clone(&grammar));
     let opening = "<tool_call>\n<function=read>\n<parameter=";

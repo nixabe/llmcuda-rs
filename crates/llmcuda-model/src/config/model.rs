@@ -351,6 +351,9 @@ impl ModelConfig {
     /// Only the caches that grow with the sequence: one of fixed size is
     /// counted per sequence by [`Self::gdn_state_bytes_per_sequence`].
     pub fn kv_cache_bytes_per_token(&self) -> u64 {
+        if let Some(bytes) = self.settings.model().cache_bytes_per_token(self) {
+            return bytes;
+        }
         let row = self.attention.kv_row();
         (self.kv_cache.k.row_bytes(row) + self.kv_cache.v.row_bytes(row))
             * u64::from(self.settings.model().growing_layers(self))

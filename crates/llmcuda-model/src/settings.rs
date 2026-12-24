@@ -34,6 +34,14 @@ pub trait ModelSettings: Any + Debug + Send + Sync + AsSettings {
         self.attention_layers(config)
     }
 
+    /// Bytes one more position takes in every cache that grows, for a model
+    /// whose caches are not a key and a value half of
+    /// [`AttentionConfig::kv_row`](crate::AttentionConfig::kv_row) elements
+    /// a layer; `None` for one whose are.
+    fn cache_bytes_per_token(&self, _config: &ModelConfig) -> Option<u64> {
+        None
+    }
+
     /// Recurrent layers.
     fn recurrent_layers(&self, config: &ModelConfig) -> u32 {
         config.num_layers - self.attention_layers(config)

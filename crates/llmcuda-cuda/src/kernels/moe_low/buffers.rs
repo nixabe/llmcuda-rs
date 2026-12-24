@@ -28,6 +28,11 @@ impl Planes {
     fn bytes(&self) -> usize {
         self.q.len() + self.d.len() * size_of::<f32>()
     }
+
+    /// What [`Self::bytes`] of [`Self::new`] would be.
+    const fn bytes_for(rows: usize, width: usize) -> usize {
+        3 * rows * width + 2 * rows * width / 32 * size_of::<f32>()
+    }
 }
 
 /// The tensor-core path's: binary16 input and activations, the dispatch
@@ -62,44 +67,87 @@ pub(super) fn block_capacity(shape: &LowShape, pairs: usize) -> usize {
     (pairs + reached * (BLOCK_PAIRS - 1)).div_ceil(BLOCK_PAIRS)
 }
 
+/// What a widest pass comes to: how many tokens each path takes at once,
+/// and of the wide one the pairs and dispatch blocks.
+struct Plan {
+    narrow: usize,
+    wide: Option<WidePlan>,
+}
+
+struct WidePlan {
+    tokens: usize,
+    pairs: usize,
+    blocks: usize,
+}
+
+impl Plan {
+    fn new(shape: &LowShape, max_tokens: usize) -> Result<Self, LowError> {
+        shape.check()?;
+        if max_tokens == 0 {
+            return Err(LowError::Shape(*shape, "a pass has at least one token"));
+        }
+        let wide = (max_tokens > NARROW_TOKENS).then(|| {
+            let tokens = max_tokens.min(PASS_TOKENS);
+            let pairs = tokens * shape.top_k;
+            WidePlan {
+                tokens,
+                pairs,
+                blocks: block_capacity(shape, pairs),
+            }
+        });
+        if wide.as_ref().is_some_and(|w| w.blocks > 65_535) {
+            return Err(LowError::Shape(
+                *shape,
+                "a pass's dispatch blocks pass the grid",
+            ));
+        }
+        Ok(Self {
+            narrow: max_tokens.min(NARROW_TOKENS),
+            wide,
+        })
+    }
+}
+
 impl LowBuffers {
     pub(super) fn new(
         stream: &Arc<CudaStream>,
         shape: LowShape,
         max_tokens: usize,
     ) -> Result<Self, LowError> {
-        if max_tokens == 0 {
-            return Err(LowError::Shape(shape, "a pass has at least one token"));
-        }
-        let narrow = max_tokens.min(NARROW_TOKENS);
-        let wide = if max_tokens > NARROW_TOKENS {
-            let tokens = max_tokens.min(PASS_TOKENS);
-            let pairs = tokens * shape.top_k;
-            let blocks = block_capacity(&shape, pairs);
-            if blocks > 65_535 {
-                return Err(LowError::Shape(
-                    shape,
-                    "a pass's dispatch blocks pass the grid",
-                ));
-            }
-            Some(Wide {
-                tokens,
-                x: Cuda::alloc_zeros(stream, tokens * shape.hidden)?,
-                inter: Cuda::alloc_zeros(stream, pairs * shape.intermediate)?,
-                partial: Cuda::alloc_zeros(stream, pairs * shape.output)?,
-                sorted: Cuda::alloc_zeros(stream, blocks * BLOCK_PAIRS)?,
-                expert_of: Cuda::alloc_zeros(stream, blocks)?,
-            })
-        } else {
-            None
+        let plan = Plan::new(&shape, max_tokens)?;
+        let wide = match plan.wide {
+            Some(w) => Some(Wide {
+                tokens: w.tokens,
+                x: Cuda::alloc_zeros(stream, w.tokens * shape.hidden)?,
+                inter: Cuda::alloc_zeros(stream, w.pairs * shape.intermediate)?,
+                partial: Cuda::alloc_zeros(stream, w.pairs * shape.output)?,
+                sorted: Cuda::alloc_zeros(stream, w.blocks * BLOCK_PAIRS)?,
+                expert_of: Cuda::alloc_zeros(stream, w.blocks)?,
+            }),
+            None => None,
         };
         Ok(Self {
             shape,
             max_tokens,
-            x: Planes::new(stream, narrow, shape.hidden)?,
-            inter: Planes::new(stream, narrow * shape.top_k, shape.intermediate)?,
+            x: Planes::new(stream, plan.narrow, shape.hidden)?,
+            inter: Planes::new(stream, plan.narrow * shape.top_k, shape.intermediate)?,
             wide,
         })
+    }
+
+    /// Device bytes the buffers for passes of up to `max_tokens` of `shape`
+    /// would hold: [`Self::bytes`] of them, without a device. What an
+    /// allocator rounds each up by is not in it.
+    pub fn bytes_for(shape: &LowShape, max_tokens: usize) -> Result<usize, LowError> {
+        let plan = Plan::new(shape, max_tokens)?;
+        let wide = plan.wide.map_or(0, |w| {
+            (w.tokens * shape.hidden + w.pairs * shape.intermediate) * size_of::<u16>()
+                + w.pairs * shape.output * size_of::<f32>()
+                + w.blocks * (BLOCK_PAIRS + 1) * size_of::<i32>()
+        });
+        Ok(Planes::bytes_for(plan.narrow, shape.hidden)
+            + Planes::bytes_for(plan.narrow * shape.top_k, shape.intermediate)
+            + wide)
     }
 
     /// Widest pass these hold.

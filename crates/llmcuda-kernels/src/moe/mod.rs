@@ -9,9 +9,11 @@
 pub mod cache;
 pub mod dispatch;
 pub mod gemm;
+pub mod low;
 pub mod router;
 
 pub use cache::ExpertCache;
 pub use dispatch::{MoeDispatch, moe_align_block_size};
 pub use gemm::{ExpertWeights, grouped_forward, naive_forward};
+pub use low::{ExpertActivation, routed_expert, routed_token};
 pub use router::{RoutingDecision, route_batch, route_token};

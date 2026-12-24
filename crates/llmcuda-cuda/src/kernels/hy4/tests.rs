@@ -28,7 +28,7 @@ fn the_sources_constants_are_these() {
         ("HY_Q8_POOL", RowFormat::Q8_0.bytes(POOL)),
         ("HY_Q8_SCALES", POOL * ROW),
         ("HY_HEADS_WARPS", 8),
-        ("HY_ATTN_WARPS", 9),
+        ("HY_ATTN_WARPS", 8),
         ("HY_WIDE_WARPS", 8),
         ("HY_WIDE_KEYS", WINDOW),
         ("HY_PICK_THREADS", 512),

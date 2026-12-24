@@ -24,7 +24,7 @@ pub(super) const SRC: &str = concat!(
 /// Threads of a per-head projection's block. Mirrors `HY_HEADS_WARPS`.
 const HEADS_THREADS: u32 = 256;
 /// Threads of an attention block. Mirrors `HY_ATTN_WARPS`.
-const ATTN_THREADS: u32 = 288;
+const ATTN_THREADS: u32 = 256;
 /// Threads of a wide window block. Mirrors `HY_WIDE_WARPS`.
 const WIDE_THREADS: u32 = 256;
 /// Floats of an attention partial.

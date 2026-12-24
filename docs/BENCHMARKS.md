@@ -2791,6 +2791,40 @@ is 8% faster.
 A block a row has a multiprocessor to itself, so the rows of a launch should
 fill whole waves: slices of 576 rows took 0.92 of the time of slices of 512.
 
+## `hy_v4_flash`: a read down a list was not its products
+
+The read that takes a list of any length goes down it 32 keys a step, each
+warp with a share of the contraction, its queries and sums in registers and
+three barriers a step. At 2,048 rows of a sparse layer it took 14.6 ms where
+the products are about 4. In one rewrite of it, removing every product left
+94% of the time and putting every key in L1 97%. What went was found by
+removing the rest a piece at a time (`bench_hy4_attn`, 32,768 positions):
+
+- **Eight warps, and the next step's keys.** Nine warps with 64 of a row's
+  elements put three on one scheduler of four; eight have 64 latent and 8
+  key elements each, and hold the keys of the next step in registers from
+  the step before: 10.4 ms, and one decoded row's read 51 → 36 us.
+- **Keys turn between lanes, not through memory.** The scores want elements
+  [16t, 16t + 16) of one key in a lane, the values elements [8g, 8g + 8) of
+  two. Reading the values again, or turning the keys through shared memory,
+  cost a quarter of the read; eight shuffles a tile do it, since a lane's
+  sixteen elements are two output columns' eight: 8.7 ms.
+- **What a position sees, once a block.** Twelve loads a step stood in 680
+  instructions of places, bounds and branches. A word a pool in shared
+  memory has its place in the cache and which of its members the row sees:
+  7.6 ms, 19 T products/s.
+
+Where the rows of a pass have no pool in common the bus is what is left: at
+a million positions such a pass reads at 565 GB/s, 8.5 ms a layer. A q8_0
+cache, 17/32 of the bytes, reads faster than a binary16 one already at
+32,768 positions with most of the pools shared: 5.7 to 5.9 ms against 6.7
+to 7.6.
+
+A head's weights are summed by tile, and the sink's added last. Summed by
+warp, a head's order depended on where in the block it stood, and a card's
+run of the heads was the whole's only as far as rounding hid it.
+
+
 # WHY NOT
 
 Everything below was built or derived far enough to measure, and rejected. It is recorded so it is not re-attempted; several have been proposed twice.
@@ -3277,6 +3311,7 @@ Each row gives the decisive measurement and why it lost.
 
 | Attempt | Result |
 | --- | --- |
+| `hy_v4_flash` sparse read in a wide pass in the shape of the window's (WHY): chunks of 512 keys, scores in registers over the whole contraction, two barriers a chunk, the values read again from L2 | `bench_hy4_attn`, 2,048 rows, a layer's read against the step read's, the bench's share of the query that rows have in common in brackets: **8.25 ms** against 10.43 at 32,768 positions (0.8), 8.96–9.21 against 9.71 at a million (0.8), and **27.5** against 10.4 there with nothing in common (0). Seventy-two rows' chunks are 42 MB, so unless neighbours read alike the values come from memory twice. Chunks of 256 keys took 8.89 ms at 32,768 positions and 28.7 at a million with nothing in common, of 128 10.87 and 30.6: fewer keys a chunk load the queries more often. Worth another look once the picks of a real long prompt say how much neighbours share. |
 | `hy_v4_flash` long-row selection (WHY) with a row's floor made by one block that scores the row's sample itself, in place of the scoring grid writing the sample and a block ranking it | nsys, a million positions: **3.18 ms** a layer at 2,048 rows, 8,192 pools sampled, against 1.20 for the sample's scores and 0.76 for the rank; **60 us** for one row at 4,096 against 11 and 25 at 8,192. One SM waits for each load of its row's sample where the grid has them all in flight, and it takes one row a warp. |
 | `qwen4exp` screened selection (WHY) with its floor taken from the whole row: each thread keeping the best eight keys of its chunk in registers, the block's 512th best of those the floor, in place of a level guessed from a sample and checked by a count | Slower than the guess at every depth, the same tokens. nsys at 200,000 positions, three sequences, one session each: `q4s_index_pick_settled` **8.26 ms** a launch against 6.09 with the sampled level (35.5 unscreened), `q4s_index_pick_seqs` **142 us** against 87 (282). `bench_qwen4`, 2,048-row passes: 2,445 tok/s against 2,502 from 131,072 to 200,000 positions and 2,332 against 2,405 from there to 259,000; three sequences decoding at 200,000, 157.4 against 162.4. A row's block is one multiprocessor and what it costs is its operations a key: holding the best eight is eight compare-exchanges for each of 50,000 keys before anything is counted, and the sample is 4,096 keys whatever the row's length. The exact floor stages fewer keys, and the selection over 5,632 staged keys was never the cost. |
 | `qwen4exp` masked prefill read with a pass's query rows regrouped into tiles of sixteen that chose alike, in place of sixteen adjacent rows | Counted on the selections of a prefill at 26,624 positions (2,048 rows, 7,168 blocks, layers 3, 19 and 39), blocks read by a tile's rows between them: **2,118, 1,799 and 1,901** adjacent; 3,589, 3,493 and 3,857 in random tiles; 2,619, 2,139 and 2,566 sorted by four min-hashes of a row's blocks; 2,729, 2,509 and 2,758 sorted along the selections' first principal component; **1,799, 1,559 and 1,740** built greedily, each tile taking in turn the row that adds the fewest blocks. Adjacent rows already share most of what any sixteen rows share, and the greedy 13% is a sequential pass over 2,048 rows a layer. The rows' blocks are a property of each row; a warp a row reads only its own (WHY). |

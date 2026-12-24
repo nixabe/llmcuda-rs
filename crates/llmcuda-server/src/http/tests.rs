@@ -36,7 +36,7 @@ fn state() -> AppState {
     let cache = CacheConfig::with_defaults(ModelConfig::qwen3_6_35b_a3b()).expect("a cache");
     let sched = SchedulerConfig::with_defaults(4096, cache.attention_block_size(), 3);
     let engine = Engine::with_workers(vec![WorkerPlan {
-        device: DeviceId::cuda(0),
+        devices: DeviceId::cuda(0).into(),
         card: String::new(),
         cache,
         sched: sched.expect("a scheduler"),

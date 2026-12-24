@@ -1,6 +1,6 @@
 //! `nemochonk`'s row kernels against the CPU reference: the residual
-//! streams, the activation, the router, the experts' sum and the recurrent
-//! layer, whole and in passes.
+//! streams, the activation, the router and the recurrent layer, whole and
+//! in passes.
 //!
 //! Skips without a device, and says so.
 
@@ -137,7 +137,7 @@ fn a_step_writes_the_streams_and_reads_the_next_inputs() {
 }
 
 #[test]
-fn the_activation_and_the_expert_sum_match() {
+fn the_activation_matches_and_halves_round_once() {
     let Some((stream, k)) = device() else {
         return;
     };
@@ -161,39 +161,6 @@ fn the_activation_and_the_expert_sum_match() {
     check("activation", &full, &want, 1e-6);
     let halves: Vec<u16> = full.iter().map(|&v| to_f16_bits(v)).collect();
     assert_eq!(down(&stream, &half), halves);
-
-    let (used, n) = (10, 1024);
-    let y = rng.vec_f32(rows * used * n, -3.0, 3.0);
-    let w = rng.vec_f32(rows * used, 0.0, 1.0);
-    let norm = rng.vec_f32(n, 0.0, 2.0);
-    let want: Vec<f32> = (0..rows)
-        .flat_map(|r| {
-            let sum: Vec<f32> = (0..n)
-                .map(|i| {
-                    (0..used)
-                        .map(|u| y[(r * used + u) * n + i] * w[r * used + u])
-                        .sum()
-                })
-                .collect();
-            rms_norm(&sum, &norm, 1e-5)
-        })
-        .collect();
-    let mut out = Cuda::alloc_zeros::<f32>(&stream, rows * n).unwrap();
-    let (y, w, norm) = (up(&stream, &y), up(&stream, &w), up(&stream, &norm));
-    k.combine(
-        &stream,
-        &y,
-        &w,
-        &norm,
-        None,
-        Some(&mut out),
-        rows,
-        used,
-        n,
-        1e-5,
-    )
-    .unwrap();
-    check("combine", &down(&stream, &out), &want, 2e-6);
 }
 
 #[test]

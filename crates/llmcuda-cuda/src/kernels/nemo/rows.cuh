@@ -171,23 +171,3 @@ extern "C" __global__ void __launch_bounds__(512) nemo_route(
         weights[row * used + t] = prob[e] / sum * scale;
     }
 }
-
-// The routed experts' outputs `[rows * used][n]` weighed and summed a row,
-// then rms_norm(.., norm, eps) into binary16 and/or fp32.
-extern "C" __global__ void __launch_bounds__(NEMO_THREADS) nemo_combine(
-    const float* __restrict__ y, const float* __restrict__ weights, const float* __restrict__ norm,
-    unsigned short* __restrict__ o16, float* __restrict__ o32, int used, int n, float eps) {
-    __shared__ float scratch[NEMO_WARPS];
-    const long long row = blockIdx.x;
-    const int e = threadIdx.x;
-    float v = 0.0f;
-    if (e < n) {
-        for (int u = 0; u < used; ++u) v += y[(row * used + u) * n + e] * weights[row * used + u];
-    }
-    const float scale = rsqrtf(nemo_block_sum(v * v, scratch) / (float)n + eps);
-    if (e < n) {
-        const float o = (v * scale) * norm[e];
-        if (o16) o16[row * n + e] = muse_f2h(o);
-        if (o32) o32[row * n + e] = o;
-    }
-}

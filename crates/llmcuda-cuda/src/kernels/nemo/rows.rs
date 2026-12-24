@@ -308,57 +308,6 @@ impl NemoKernels {
         Ok(())
     }
 
-    /// The routed experts' outputs `y` `[rows][used][n]` summed at
-    /// `weights`, then an RMS norm, into binary16 and/or fp32.
-    #[allow(clippy::too_many_arguments)]
-    pub fn combine(
-        &self,
-        stream: &Arc<CudaStream>,
-        y: &CudaSlice<f32>,
-        weights: &CudaSlice<f32>,
-        norm: &CudaSlice<f32>,
-        out16: Option<&mut CudaSlice<u16>>,
-        out32: Option<&mut CudaSlice<f32>>,
-        rows: usize,
-        used: usize,
-        n: usize,
-        eps: f32,
-    ) -> Result<(), InklingError> {
-        if n > ROW_THREADS as usize {
-            return Err(InklingError::Shape("a latent row of a thread a value"));
-        }
-        need("combine y", y.len(), rows * used * n)?;
-        need("combine weights", weights.len(), rows * used)?;
-        need("combine norm", norm.len(), n)?;
-        if let Some(o) = &out16 {
-            need("combine out16", o.len(), rows * n)?;
-        }
-        if let Some(o) = &out32 {
-            need("combine out32", o.len(), rows * n)?;
-        }
-        if rows == 0 {
-            return Ok(());
-        }
-        let (a16, a32) = (
-            address(out16.as_deref(), stream),
-            address(out32.as_deref(), stream),
-        );
-        let (used_i, n_i) = (used as i32, n as i32);
-        let mut l = Cuda::launch(stream, &self.combine);
-        l.arg(y)
-            .arg(weights)
-            .arg(norm)
-            .arg(&a16)
-            .arg(&a32)
-            .arg(&used_i)
-            .arg(&n_i)
-            .arg(&eps);
-        // SAFETY: a block a row, lengths checked above; the outputs are
-        // borrowed to here.
-        unsafe { l.launch(cfg((rows, 1, 1), ROW_THREADS, 0)) }?;
-        Ok(())
-    }
-
     /// The recurrent layer from its projections to its output projection's
     /// input, advancing one sequence's convolution history `[3][channels]`
     /// and state `[heads][64][128]`:

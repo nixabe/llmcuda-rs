@@ -134,68 +134,6 @@ impl NemoKernels {
         Ok(())
     }
 
-    /// The routed experts, a (token, expert) pair at a time:
-    /// `y[p][n] = sum_k x[p / share][k] w[ids[p]][n][k]` for `pairs` pairs,
-    /// `w` a stack of `count` matrices `[n_rows][k]` in a low-bit format,
-    /// sorted by field as one matrix of `count * n_rows` rows. `n_rows` is a
-    /// multiple of eight.
-    #[allow(clippy::too_many_arguments)]
-    pub fn pairs(
-        &self,
-        stream: &Arc<CudaStream>,
-        w: NemoWeight<'_>,
-        count: usize,
-        planes: &Act22,
-        ids: &CudaSlice<i32>,
-        y: &mut CudaSlice<f32>,
-        pairs: usize,
-        share: usize,
-        n_rows: usize,
-        k: usize,
-    ) -> Result<(), InklingError> {
-        let NemoWeight::LowBit {
-            format,
-            bytes,
-            codebooks,
-        } = w
-        else {
-            return Err(InklingError::Shape("experts in a low-bit format"));
-        };
-        if !k.is_multiple_of(256) || !n_rows.is_multiple_of(8) || share == 0 {
-            return Err(InklingError::Shape(
-                "whole superblocks, a multiple of eight of them",
-            ));
-        }
-        let size = count * n_rows * (k / 256) * format.block_bytes();
-        need("pairs weights", bytes.len(), size)?;
-        need("pairs codebooks", codebooks.len(), CODEBOOK_WORDS)?;
-        need("pairs planes", planes.elements, pairs.div_ceil(share) * k)?;
-        need("pairs ids", ids.len(), pairs)?;
-        need("pairs y", y.len(), pairs * n_rows)?;
-        if pairs == 0 {
-            return Ok(());
-        }
-        let (count_i, n_i, k_i, share_i) = (count as i32, n_rows as i32, k as i32, share as i32);
-        let mut l = Cuda::launch(stream, &self.pairs[format as usize]);
-        l.arg(bytes)
-            .arg(codebooks)
-            .arg(&planes.hi)
-            .arg(&planes.mid)
-            .arg(&planes.lo)
-            .arg(&planes.d)
-            .arg(ids)
-            .arg(&mut *y)
-            .arg(&count_i)
-            .arg(&n_i)
-            .arg(&k_i)
-            .arg(&share_i);
-        // SAFETY: a row of blocks a pair, a warp eight output rows; the
-        // router keeps `ids` below `count`, and every length is checked
-        // above.
-        unsafe { l.launch(cfg((n_rows.div_ceil(8 * WARPS), pairs, 1), 128, 0)) }?;
-        Ok(())
-    }
-
     /// `y[r][n] = sum_k x[r][k] w[n][k]` in fp32, `w` a bf16 matrix as the
     /// file stores it. `k` is a multiple of 128.
     #[allow(clippy::too_many_arguments)]

@@ -265,6 +265,9 @@ optimizations that were correct for the wrong bound and measured slower.
   means "appears by default". `llmcuda-log`'s `tests/layering.rs` scans the
   workspace and fails the build otherwise. Levels are documented in
   [CONTRIBUTING.md](CONTRIBUTING.md#console-output).
+- **Before delegating, read [.t3/instructions.md](.t3/instructions.md).** It
+  sets the per-model concurrency caps and provider routing rules for
+  `delegate_task` and for creating sub-agent threads.
 
 ## How to measure
 

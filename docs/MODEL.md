@@ -1491,7 +1491,9 @@ no off. The template writes the BOS itself.
   the file's mapping. The full layers' caches may be q8_0, both halves
   together (`--cache-type-k q8_0 --cache-type-v q8_0`), 7,072 bytes a
   position for the thirteen layers against binary16's 13,312; the rings
-  stay binary16. The DFlash2 drafter runs on the same products
+  stay binary16. A piece of a prompt before its last stops the last layer
+  once its keys and values are cached, nothing reading the rest, unless a
+  drafter taps the piece. The DFlash2 drafter runs on the same products
   (`muse_glimmer/hip/dflash2/`); a drafted sequence is the plain one where every
   matrix is Q4_K, Q5_K, IQ3_XXS or IQ3_S, as in UD-IQ3_M, and otherwise up
   to near-ties.

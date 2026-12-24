@@ -253,8 +253,9 @@ impl MusePass {
         Ok(())
     }
 
-    /// The logits of the last pass: one row after a prefill piece, a row a
-    /// sequence after a decode step. Scaled and soft-capped.
+    /// The logits of the last pass that made any: one row after a prefill
+    /// piece asked for them, a row a sequence after a decode step. Scaled
+    /// and soft-capped.
     pub fn logits(&self) -> &HipBuffer<f32> {
         &self.logits
     }

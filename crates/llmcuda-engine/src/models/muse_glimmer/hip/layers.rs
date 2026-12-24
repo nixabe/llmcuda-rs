@@ -16,6 +16,11 @@ impl MusePass {
     /// Every layer over `tokens`, a row each, the rows' segments and the
     /// table set: the body of every pass. Leaves the output norm's planes
     /// in `x` for the head.
+    ///
+    /// Without `logits` no head follows, and the last layer stops once its
+    /// keys and values are in the caches: nothing reads the rest of it. A
+    /// `tap` is shown every layer's stream, so with one every layer runs
+    /// whole.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn layers(
         &mut self,
@@ -25,6 +30,7 @@ impl MusePass {
         rows: &[(usize, &[f32])],
         segments: usize,
         spans: Spans,
+        logits: bool,
         mut tap: Option<Tap<'_>>,
     ) -> Res<()> {
         let n = tokens.len();
@@ -75,7 +81,9 @@ impl MusePass {
         let (q_off, k_off, v_off) = model.qkv_offsets();
         let gate_off = model.gate_offset();
         let last = model.layers.len() - 1;
+        let output_read = logits || tap.is_some();
         for (li, layer) in model.layers.iter().enumerate() {
+            let caches_only = li == last && !output_read;
             let copy = Span::of(&self.copy, stream);
             // A step's products read their inputs' q8_1, which the kernel
             // an input comes from writes with it: a pass to quantize it is
@@ -92,6 +100,11 @@ impl MusePass {
                 let input = Input::made(sp(&self.x), hd, hd, copy, made);
                 let out = sp(&self.qkvg);
                 for (w, at) in &layer.inputs {
+                    // A gate in a matrix of its own is read by the
+                    // attention alone.
+                    if caches_only && *at == gate_off {
+                        continue;
+                    }
                     product(gq, stream, w, &input, n, out.skip::<f32>(*at), stride)?;
                     let name = if *at == gate_off {
                         "attn_gate"
@@ -133,6 +146,9 @@ impl MusePass {
             }
             .map_err(err)?;
             self.mark(stream, "qk", None)?;
+            if caches_only {
+                break;
+            }
             // SAFETY: as above, and `qk` has written every row's keys.
             unsafe {
                 k.attention(

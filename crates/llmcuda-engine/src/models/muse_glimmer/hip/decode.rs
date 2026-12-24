@@ -168,6 +168,15 @@ impl MusePass {
                 most.min(self.rows)
             )));
         }
-        self.layers(stream, model, tokens, &[], segments, DECODE_SPANS, tap)
+        self.layers(
+            stream,
+            model,
+            tokens,
+            &[],
+            segments,
+            DECODE_SPANS,
+            true,
+            tap,
+        )
     }
 }

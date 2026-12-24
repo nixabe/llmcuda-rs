@@ -11,8 +11,10 @@ use super::state::MuseState;
 
 impl MusePass {
     /// Run `tokens` through `state` as one prefill piece; with `logits`, the
-    /// last row's logits into [`Self::logits`]. `tap`, if given, sees the
-    /// residual stream after each layer.
+    /// last row's logits into [`Self::logits`]. Without, as for every piece
+    /// of a prompt but its last, the state is left the same and the last
+    /// layer is run only as far as its caches. `tap`, if given, sees the
+    /// residual stream after each layer, the last among them.
     pub fn prefill(
         &mut self,
         stream: &Arc<HipStream>,
@@ -65,6 +67,7 @@ impl MusePass {
             rows,
             1,
             prefill_spans(self.width),
+            logits,
             tap,
         )?;
         state.advance(n);

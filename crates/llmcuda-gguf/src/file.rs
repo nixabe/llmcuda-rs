@@ -261,7 +261,7 @@ impl GgufFile {
 
     /// [`Self::preload`] for several ranges, one after another.
     ///
-    /// The next [`PRELOAD_AHEAD`] pieces are asked for while the first of
+    /// The next `PRELOAD_AHEAD` pieces are asked for while the first of
     /// them is waited for: enough at once that a disk is kept busy, and so
     /// few that whatever else uses it waits for these and no more.
     pub fn preload_all<'a>(&self, ranges: impl IntoIterator<Item = &'a [u8]>) {

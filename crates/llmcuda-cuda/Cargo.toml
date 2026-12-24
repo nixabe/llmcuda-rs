@@ -17,8 +17,8 @@ llmcuda-log.workspace = true
 llmcuda-backend.workspace = true
 cudarc = { version = "0.19.9", features = ["driver", "nvrtc", "cublaslt", "f16", "fallback-dynamic-loading", "cuda-12040"] }
 
+# The CPU references the differential tests hold kernels to, and the reader
+# of the real weights they run on. Neither depends on this crate.
 [dev-dependencies]
-# The CPU references and the file reader of the kernel differential tests that
-# live beside the kernels.
-llmcuda-kernels.workspace = true
 llmcuda-gguf.workspace = true
+llmcuda-kernels.workspace = true

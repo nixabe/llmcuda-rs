@@ -29,6 +29,7 @@ laptop, and must never be blocked on GPU access.
 | `moe::router` | Softmax + top-k over 256 experts, deterministic ties |
 | `moe::dispatch` | `moe_align_block_size` equivalent |
 | `moe::gemm` | Grouped MoE GEMM with SwiGLU and top-k reduction |
+| `moe::low` | Routed experts from ids and weights, clamped SwiGLU or squared ReLU, summed in fp64 |
 | `attention` | GQA 16:2, head dim 256, plus online-softmax form |
 | `rope` | Partial rotary — 64 of 256 dims |
 | `norm` | RMSNorm, SwiGLU, residual |
@@ -553,6 +554,25 @@ Hy4.1-flash's attention kernels, ahead of its forward. The references are
 
 `LLMCUDA_HY4_MODEL` names the file's first shard (default:
 `models/Hy4.1-flash-GGUF/Hy4.1-flash-IQ3_S-00001-of-00002.gguf`).
+
+## The low-bit routed experts (`moe_low`)
+
+The kernels are in `llmcuda-cuda` and so are their tests, which take the
+references and the GGUF reader as dev-dependencies: no model runs them yet.
+
+| Test | Holds |
+| --- | --- |
+| `llmcuda-cuda/tests/moe_low_host.rs` | the codebooks to the ported tables, a packed stack to the file's nibbles, a share of the width to a file of its weights alone; no device |
+| `llmcuda-cuda/tests/moe_low_differential.rs` | every format under both activations at 1 to 2,048 rows, the shipped mixes, both models' widths, shares summed to the whole, and a row's bits to its bits in any batch, over random bytes |
+| `llmcuda-cuda/tests/moe_low_real.rs` | one layer of each mix Hy4.1-flash IQ3_S has, on its own weights (`LLMCUDA_HY41_MODEL`; skips without the file) |
+
+Bounds are parts of the output's peak: 3e-6 to 16 rows, 2e-3 past them,
+where weights, input and activations are binary16. The first is what fp32
+summation costs: over six inputs at the model's widths the kernels were
+5.5e-6 from the fp64 sums where the scalar fp32 loop was 9.5e-6. The
+controls: IQ4_XS and Q4_K through `moe`'s kernels as well, and a reference
+with one scale nibble, one sign byte or one expert id wrong, which the
+gates must refuse.
 
 ## Serving acceptance status
 

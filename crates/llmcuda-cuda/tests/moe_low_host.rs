@@ -29,27 +29,68 @@ fn the_compact_codebooks_are_the_ported_ones() {
     assert_eq!(words[codebooks::IQ3_S_AT..][..512], IQ3S_GRID);
 }
 
-/// No byte is dropped or made up: at one superblock a lay-out is a
-/// rearrangement of nibbles, and the count of each nibble survives it.
+/// A lay-out moves bits and does nothing else: every bit of a tile has a
+/// place of its own, and what a tile packs to is its bits' images together.
 #[test]
-fn a_packed_stack_is_the_files_nibbles_rearranged() {
+fn a_packed_tile_is_the_files_bits_rearranged() {
     for format in LowFormat::ALL {
-        let layout = StackLayout::whole(format, 32, 512);
-        let file = random_bytes(3 * layout.file_expert_bytes(), 7);
+        let layout = StackLayout::whole(format, 32, 256);
+        let bytes = layout.file_expert_bytes();
+        let file = random_bytes(bytes, 7);
+        let mut images = vec![0u8; bytes];
+        let mut taken = vec![0u8; bytes];
+        let (mut one, mut packed) = (vec![0u8; bytes], vec![0u8; bytes]);
+        for bit in 0..8 * bytes {
+            one[bit / 8] = 1 << (bit % 8);
+            layout
+                .pack_expert(&one, &mut packed)
+                .expect("a whole expert");
+            one[bit / 8] = 0;
+            let at = packed.iter().position(|&b| b != 0).expect("a place");
+            assert_eq!(packed[at].count_ones(), 1, "{format:?}, bit {bit}");
+            assert!(
+                packed[at + 1..].iter().all(|&b| b == 0),
+                "{format:?}, bit {bit}"
+            );
+            assert_eq!(
+                taken[at] & packed[at],
+                0,
+                "{format:?}, bit {bit} on another"
+            );
+            taken[at] |= packed[at];
+            if file[bit / 8] >> (bit % 8) & 1 == 1 {
+                images[at] |= packed[at];
+            }
+        }
+        assert_eq!(
+            layout.pack(&file).expect("a whole expert"),
+            images,
+            "{format:?}"
+        );
+    }
+}
+
+/// Tiles, superblocks and experts keep the file's order.
+#[test]
+fn a_stack_packs_tile_by_tile() {
+    for format in LowFormat::ALL {
+        let layout = StackLayout::whole(format, 64, 512);
+        let (sb, expert) = (format.superblock_bytes(), layout.file_expert_bytes());
+        let file = random_bytes(3 * expert, 7);
         let packed = layout.pack(&file).expect("whole experts");
         assert_eq!(packed.len(), file.len(), "{format:?}");
-        let count = |bytes: &[u8]| {
-            let mut n = [0usize; 16];
-            for b in bytes {
-                n[usize::from(b & 15)] += 1;
-                n[usize::from(b >> 4)] += 1;
-            }
-            n
-        };
-        let expert = layout.file_expert_bytes();
-        for e in 0..3 {
-            let at = e * expert..(e + 1) * expert;
-            assert_eq!(count(&packed[at.clone()]), count(&file[at]), "{format:?}");
+        let one = StackLayout::whole(format, 32, 256);
+        for (i, tile) in packed.chunks_exact(32 * sb).enumerate() {
+            let (e, t, c) = (i / 4, i / 2 % 2, i % 2);
+            let rows: Vec<u8> = (0..32)
+                .flat_map(|r| &file[e * expert + ((32 * t + r) * 2 + c) * sb..][..sb])
+                .copied()
+                .collect();
+            assert_eq!(
+                one.pack(&rows).expect("a tile"),
+                tile,
+                "{format:?}, tile {i}"
+            );
         }
     }
 }

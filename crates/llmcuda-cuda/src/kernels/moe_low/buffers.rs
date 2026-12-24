@@ -54,6 +54,11 @@ pub struct LowBuffers {
     pub(super) max_tokens: usize,
     pub(super) x: Planes,
     pub(super) inter: Planes,
+    /// The narrow path's down projections, an output row a pair.
+    pub(super) weighted: CudaSlice<f32>,
+    /// Pairs of a token whose 16 rows of `weighted` are written, a count a
+    /// token and 16 rows; zero between launches.
+    pub(super) done: CudaSlice<i32>,
     pub(super) wide: Option<Wide>,
 }
 
@@ -131,6 +136,8 @@ impl LowBuffers {
             max_tokens,
             x: Planes::new(stream, plan.narrow, shape.hidden)?,
             inter: Planes::new(stream, plan.narrow * shape.top_k, shape.intermediate)?,
+            weighted: Cuda::alloc_zeros(stream, plan.narrow * shape.top_k * shape.output)?,
+            done: Cuda::alloc_zeros(stream, plan.narrow * shape.output / 16)?,
             wide,
         })
     }
@@ -147,6 +154,8 @@ impl LowBuffers {
         });
         Ok(Planes::bytes_for(plan.narrow, shape.hidden)
             + Planes::bytes_for(plan.narrow * shape.top_k, shape.intermediate)
+            + plan.narrow * shape.top_k * shape.output * size_of::<f32>()
+            + plan.narrow * shape.output / 16 * size_of::<i32>()
             + wide)
     }
 
@@ -162,6 +171,10 @@ impl LowBuffers {
                 + w.partial.len() * size_of::<f32>()
                 + (w.sorted.len() + w.expert_of.len()) * size_of::<i32>()
         });
-        self.x.bytes() + self.inter.bytes() + wide
+        self.x.bytes()
+            + self.inter.bytes()
+            + self.weighted.len() * size_of::<f32>()
+            + self.done.len() * size_of::<i32>()
+            + wide
     }
 }

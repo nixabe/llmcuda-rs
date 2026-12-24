@@ -5,18 +5,10 @@ use std::fmt::Write;
 use super::super::moe_kq::{FP16_PRIMS_SRC, INT_PRIMS_SRC};
 use super::{LowActivation, LowFormats, LowShape};
 
-/// Warps of a block of the narrow down projection. `ML_DN_WARPS`.
-pub(super) const DOWN_WARPS: usize = 4;
-
-/// Output rows a warp of it contracts: as many as fill its lanes with
-/// sub-blocks. `ML_DN_ROWS`; `ml_join` in `narrow.cuh`.
-pub(super) fn down_rows(contraction: usize) -> usize {
-    match contraction {
-        k if k.is_multiple_of(1024) => 1,
-        k if k.is_multiple_of(512) => 2,
-        _ => 4,
-    }
-}
+/// Warps that share a row group's superblocks in a block of the narrow
+/// projections: gate and up's, and down's. `ML_FN_DEAL`, `ML_DN_DEAL`.
+pub(super) const FFN_DEAL: usize = 1;
+pub(super) const DOWN_DEAL: usize = 2;
 
 /// The names of the kernels a layer runs: narrow and wide, of its gate and
 /// up, then of its down.
@@ -59,8 +51,8 @@ pub(super) fn source(shape: &LowShape, activation: LowActivation, layers: &[LowF
         ("ML_GATED", gated),
         ("ML_CLAMPED", usize::from(limit > 0.0)),
         ("ML_SUMS", usize::from(sums)),
-        ("ML_DN_WARPS", DOWN_WARPS),
-        ("ML_DN_ROWS", down_rows(shape.intermediate)),
+        ("ML_FN_DEAL", FFN_DEAL),
+        ("ML_DN_DEAL", DOWN_DEAL),
     ] {
         let _ = writeln!(src, "#define {name} {value}");
     }
@@ -71,7 +63,9 @@ pub(super) fn source(shape: &LowShape, activation: LowActivation, layers: &[LowF
         include_str!("prelude.cuh"),
         include_str!("decode.cuh"),
         include_str!("narrow.cuh"),
+        include_str!("stage.cuh"),
         include_str!("wide.cuh"),
+        include_str!("route.cuh"),
     ] {
         src.push_str(part);
     }

@@ -34,8 +34,8 @@ const SHAPE: LowShape = LowShape {
     top_k: 16,
 };
 
-/// Experts the rows are routed among, so that the reference dequantizes
-/// these and not a layer's fourteen gigabytes.
+/// Experts the rows are routed among, so that the test reads these from the
+/// file, and dequantizes them, and not a layer's fourteen gigabytes.
 const REACHED: usize = 40;
 
 /// A stack's format and bytes, if the file has it whole.
@@ -83,9 +83,19 @@ fn a_layer_of_every_combination_the_file_has() {
         let limit = 10.0;
         let clamp = LowActivation::SwigluClamp { limit };
         let experts = LowExperts::new(&ctx, &stream, SHAPE, clamp, &[formats]).expect("kernels");
+        // The first and the last of the 512, and others between.
+        let reached: Vec<usize> = (0..REACHED).map(|i| i * 511 / (REACHED - 1)).collect();
+        // Only theirs are read: a layer's stacks whole are over a gigabyte.
         let put = |matrix, (format, bytes): (LowFormat, &[u8])| {
             let layout = SHAPE.layout(matrix, format, SHAPE.intermediate, 0);
-            Cuda::upload(&stream, &layout.pack(bytes).expect("packs")).expect("uploads")
+            let (from, to) = (layout.file_expert_bytes(), layout.device_expert_bytes());
+            let mut packed = vec![0u8; SHAPE.num_experts * to];
+            for &e in &reached {
+                layout
+                    .pack_expert(&bytes[e * from..][..from], &mut packed[e * to..][..to])
+                    .expect("packs");
+            }
+            Cuda::upload(&stream, &packed).expect("uploads")
         };
         let uploaded = Uploaded {
             formats,
@@ -94,8 +104,6 @@ fn a_layer_of_every_combination_the_file_has() {
             down: put(LowMatrix::Down, down),
         };
 
-        // The first and the last of the 512, and others between.
-        let reached: Vec<usize> = (0..REACHED).map(|i| i * 511 / (REACHED - 1)).collect();
         let mut weights = vec![
             ExpertWeights {
                 gate: Vec::new(),

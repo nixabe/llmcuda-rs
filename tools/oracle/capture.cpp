@@ -16,17 +16,27 @@
 //     -Wl,-rpath,$LLAMA/build/bin
 //
 // Usage:
-//   capture <model.gguf> <out.bin> <prompt> <regex>[,<regex>...]
+//   capture <model.gguf> <out.bin> <prompt | @file> <regex>[,<regex>...]
+//
+// Environment:
+//   LLMCUDA_CAPTURE_NGL     layers on the device (default 99)
+//   LLMCUDA_CAPTURE_SPLIT   `layer` spreads the model over the visible cards
+//   LLMCUDA_CAPTURE_CTX     context and widest pass, in tokens (default 4096)
+//   LLMCUDA_CAPTURE_TAIL    keep only the last N positions of every tensor
+//                           that has one column a position (default: all)
 
 #include "llama.h"
 #include "ggml.h"
 #include "ggml-backend.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <cstdint>
+#include <fstream>
 #include <regex>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -93,7 +103,13 @@ struct cb_state {
     std::vector<float>   flat;
     int matched = 0;
     int n_tokens = 0;      // set before llama_decode
+    int tail = 0;          // positions kept of a per-position tensor, 0 for all
 };
+
+static int env_int(const char * name, int fallback) {
+    const char * v = getenv(name);
+    return v ? atoi(v) : fallback;
+}
 
 static float read_scalar(const uint8_t * d, ggml_type type, size_t off) {
     switch (type) {
@@ -136,7 +152,18 @@ static uint64_t flatten(cb_state * st, const struct ggml_tensor * t) {
 }
 
 static void emit(cb_state * st, const std::string & name, const char * type_name,
-                 const int64_t ne[4], const float * data, uint64_t n_elem) {
+                 const int64_t shape[4], const float * data, uint64_t n_elem) {
+    int64_t ne[4] = { shape[0], shape[1], shape[2], shape[3] };
+    // The outermost dimension that is not one is the position's, where a
+    // tensor has one: with a tail asked for, its first columns are dropped.
+    int outer = 3;
+    while (outer > 0 && ne[outer] == 1) outer--;
+    if (st->tail > 0 && outer > 0 && ne[outer] == st->n_tokens && st->n_tokens > st->tail) {
+        const uint64_t column = n_elem / (uint64_t) ne[outer];
+        data  += column * (uint64_t) (st->n_tokens - st->tail);
+        n_elem = column * (uint64_t) st->tail;
+        ne[outer] = st->tail;
+    }
     double sum = 0.0;
     for (uint64_t i = 0; i < n_elem; i++) sum += data[i];
     st->w->record(name, 0, ne, data, n_elem);
@@ -244,9 +271,18 @@ int main(int argc, char ** argv) {
     }
     const char * model_path = argv[1];
     const char * out_path   = argv[2];
-    const char * prompt     = argv[3];
+    std::string text        = argv[3];
+    if (!text.empty() && text[0] == '@') {
+        std::ifstream in(text.substr(1), std::ios::binary);
+        if (!in) { fprintf(stderr, "cannot read %s\n", argv[3] + 1); return 1; }
+        std::stringstream all;
+        all << in.rdbuf();
+        text = all.str();
+    }
+    const char * prompt     = text.c_str();
 
     cb_state st;
+    st.tail = env_int("LLMCUDA_CAPTURE_TAIL", 0);
     writer w;
     w.open(out_path);
     st.w = &w;
@@ -270,7 +306,9 @@ int main(int argc, char ** argv) {
     // quantized weight, which is ~1% of noise per projection.
     const char * ngl = getenv("LLMCUDA_CAPTURE_NGL");
     mp.n_gpu_layers = ngl ? atoi(ngl) : 99;
-    mp.split_mode   = LLAMA_SPLIT_MODE_NONE;
+    const char * split = getenv("LLMCUDA_CAPTURE_SPLIT");
+    mp.split_mode   = split && strcmp(split, "layer") == 0
+        ? LLAMA_SPLIT_MODE_LAYER : LLAMA_SPLIT_MODE_NONE;
     mp.main_gpu     = 0;   // relative to CUDA_VISIBLE_DEVICES
 
     llama_model * model = llama_model_load_from_file(model_path, mp);
@@ -279,9 +317,10 @@ int main(int argc, char ** argv) {
     const llama_vocab * vocab = llama_model_get_vocab(model);
 
     llama_context_params cp = llama_context_default_params();
-    cp.n_ctx             = 4096;
-    cp.n_batch           = 4096;
-    cp.n_ubatch          = 4096;
+    const int n_ctx      = env_int("LLMCUDA_CAPTURE_CTX", 4096);
+    cp.n_ctx             = n_ctx;
+    cp.n_batch           = n_ctx;
+    cp.n_ubatch          = n_ctx;
     cp.n_seq_max         = 1;
     cp.n_threads         = 4;
     cp.n_threads_batch   = 4;
@@ -315,7 +354,7 @@ int main(int argc, char ** argv) {
     tokens.resize(n);
 
     printf("add_bos=%d n_tokens=%d\n", (int) llama_vocab_get_add_bos(vocab), n);
-    for (int i = 0; i < n; i++) {
+    for (int i = 0; i < n && i < 64; i++) {
         char piece[256];
         int m = llama_token_to_piece(vocab, tokens[i], piece, sizeof(piece), 0, true);
         printf("  [%2d] %6d  '%.*s'\n", i, tokens[i], m > 0 ? m : 0, piece);
@@ -356,6 +395,25 @@ int main(int argc, char ** argv) {
         std::vector<int32_t> tk(tokens.begin(), tokens.end());
         const int64_t ne[4] = { n, 1, 1, 1 };
         w.record("api.tokens", 1, ne, tk.data(), (uint64_t) n);
+    }
+
+    // Every position's winner, and by how much: what a greedy comparison needs
+    // to tell a wrong token from a tie the two engines round apart.
+    {
+        std::vector<int32_t> top(n);
+        std::vector<float> margin(n);
+        for (int p = 0; p < n; p++) {
+            const float * row = llama_get_logits_ith(ctx, p);
+            float first = -INFINITY, second = -INFINITY;
+            for (int i = 0; i < n_vocab; i++) {
+                if (row[i] > first) { second = first; first = row[i]; top[p] = i; }
+                else if (row[i] > second) { second = row[i]; }
+            }
+            margin[p] = first - second;
+        }
+        const int64_t ne[4] = { n, 1, 1, 1 };
+        w.record("api.top1", 1, ne, top.data(), (uint64_t) n);
+        w.record("api.margin", 0, ne, margin.data(), (uint64_t) n);
     }
 
     int best = 0;

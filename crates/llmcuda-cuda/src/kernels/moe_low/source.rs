@@ -59,6 +59,7 @@ pub(super) fn source(shape: &LowShape, activation: LowActivation, layers: &[LowF
     let (gated, limit) = match activation {
         LowActivation::SwigluClamp { limit } => (1, limit),
         LowActivation::ReluSquared => (0, 0.0),
+        LowActivation::TanhReluSquared { limit } => (0, limit),
     };
     let sums = layers
         .iter()

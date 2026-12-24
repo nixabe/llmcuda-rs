@@ -221,7 +221,31 @@ fn at_the_second_models_widths() {
     };
     use LowFormat::{Iq2Xxs, Iq3S};
     let layers = [ungated(Iq2Xxs, Iq3S), ungated(Iq3S, Iq3S)];
-    check(shape, LowActivation::ReluSquared, &layers, &[1, 3, 17, 128]);
+    // NemoChonk's activation, which saturates.
+    let bent = LowActivation::TanhReluSquared { limit: 16.0 };
+    check(shape, bent, &layers, &[1, 3, 17, 128]);
+}
+
+/// The bend is no rounding: a kernel without it would miss the reference by
+/// far more than the bounds here allow.
+#[test]
+fn the_bent_relu_is_not_the_plain_one() {
+    let shape = LowShape {
+        hidden: 768,
+        intermediate: 1024,
+        output: 768,
+        ..SMALL
+    };
+    let formats = ungated(LowFormat::Iq3S, LowFormat::Iq3S);
+    let bent = LowActivation::TanhReluSquared { limit: 16.0 };
+    let [bent, plain] = [bent, LowActivation::ReluSquared].map(|activation| {
+        let layer = FileLayer::random(shape, activation, formats, 0x51);
+        let x = inputs(4, shape.hidden, 0xAC17);
+        layer.reference(&layer.weights(), &x, &Route::random(4, &shape, 0x0F17))
+    });
+    let peak = bent.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    let apart = bent.iter().zip(&plain).map(|(a, b)| (a - b).abs());
+    assert!(apart.fold(0.0, f32::max) > 0.05 * peak);
 }
 
 /// The parts of the width on several cards sum to the layer on one.

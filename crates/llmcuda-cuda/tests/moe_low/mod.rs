@@ -173,6 +173,7 @@ impl FileLayer {
         let activation = match self.activation {
             LowActivation::SwigluClamp { limit } => ExpertActivation::SwigluClamp { limit },
             LowActivation::ReluSquared => ExpertActivation::ReluSquared,
+            LowActivation::TanhReluSquared { limit } => ExpertActivation::TanhReluSquared { limit },
         };
         let (k, n) = (self.shape.hidden, self.shape.top_k);
         parallel(x.len() / k, |t| {

@@ -22,6 +22,11 @@ pub enum ExpertActivation {
     },
     /// `relu(up)^2`; the expert has no gate.
     ReluSquared,
+    /// `relu(limit * tanh(up / limit))^2`; no gate either.
+    TanhReluSquared {
+        /// The bound, positive.
+        limit: f32,
+    },
 }
 
 impl ExpertActivation {
@@ -36,6 +41,7 @@ impl ExpertActivation {
                 let u = up.max(0.0);
                 u * u
             }
+            Self::TanhReluSquared { limit } => crate::nemochonk::activation(up, limit),
         }
     }
 }
@@ -62,7 +68,9 @@ pub fn routed_expert(expert: &ExpertWeights, activation: ExpertActivation, x: &[
             .zip(&up)
             .map(|(&g, &u)| activation.apply(g, u))
             .collect(),
-        ExpertActivation::ReluSquared => up.iter().map(|&u| activation.apply(0.0, u)).collect(),
+        ExpertActivation::ReluSquared | ExpertActivation::TanhReluSquared { .. } => {
+            up.iter().map(|&u| activation.apply(0.0, u)).collect()
+        }
     };
     matvec(&expert.down, &inter)
 }

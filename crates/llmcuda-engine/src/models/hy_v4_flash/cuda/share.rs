@@ -91,7 +91,8 @@ mod tests {
             let shares: Vec<_> = (0..parts)
                 .map(|rank| Share::new(SplitMode::Tensor, rank, &ranges))
                 .collect();
-            let cuts: [(&str, usize, fn(&Share, usize) -> Range<usize>); 3] = [
+            type Cut = fn(&Share, usize) -> Range<usize>;
+            let cuts: [(&str, usize, Cut); 3] = [
                 ("heads", 64, Share::heads),
                 ("ff", 13_824, Share::ff),
                 ("vocab", 120_832, Share::vocab),

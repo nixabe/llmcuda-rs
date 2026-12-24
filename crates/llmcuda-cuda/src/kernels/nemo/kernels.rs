@@ -15,8 +15,9 @@ const SRC: &str = concat!(
     include_str!("gemv.cuh"),
     include_str!("rows.cuh"),
     include_str!("delta.cuh"),
-    include_str!("index.cuh"),
     include_str!("attn.cuh"),
+    include_str!("index.cuh"),
+    include_str!("select.cuh"),
 );
 
 /// The `nemochonk` kernel set.
@@ -37,7 +38,11 @@ pub struct NemoKernels {
     pub(super) layer_norm: CudaFunction,
     pub(super) put16: CudaFunction,
     pub(super) score: CudaFunction,
-    pub(super) select: CudaFunction,
+    pub(super) score_wide: CudaFunction,
+    pub(super) pick_digit: CudaFunction,
+    pub(super) pick_settle: CudaFunction,
+    pub(super) pick_count: CudaFunction,
+    pub(super) pick_write: CudaFunction,
     pub(super) attn: CudaFunction,
     pub(super) attn_combine: CudaFunction,
 }
@@ -81,7 +86,11 @@ impl NemoKernels {
             layer_norm: k("nemo_layer_norm")?,
             put16: k("nemo_put16")?,
             score: k("nemo_score")?,
-            select: k("nemo_select")?,
+            score_wide: k("nemo_score_wide")?,
+            pick_digit: k("nemo_pick_digit")?,
+            pick_settle: k("nemo_pick_settle")?,
+            pick_count: k("nemo_pick_count")?,
+            pick_write: k("nemo_pick_write")?,
             attn: k("nemo_attn")?,
             attn_combine: k("nemo_attn_combine")?,
         })

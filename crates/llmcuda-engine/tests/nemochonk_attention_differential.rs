@@ -10,7 +10,7 @@ use llmcuda_backend::{Backend, Element};
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::device::driver_available;
 use llmcuda_cuda::kernels::nemo::{
-    Attend, HEAD_DIM, INDEX_DIM, INDEX_HEADS, KeyValue, NemoKernels, Q_HEADS,
+    Attend, GEMV_MAX_ROWS, HEAD_DIM, INDEX_DIM, INDEX_HEADS, KeyValue, NemoKernels, Q_HEADS,
 };
 use llmcuda_kernels::f16::{from_f16_bits, to_f16_bits};
 use llmcuda_kernels::nemochonk::{indexer_score, layer_norm, sparse_selection};
@@ -135,6 +135,7 @@ fn the_picked_positions_are_the_reference_s() {
         (0, 40, 16, 8),
         (30, 7, 64, 1),
         (2040, 24, 2048, 5),
+        (20_000, 40, 2048, 34),
         (70_001, 3, 2048, 3),
     ] {
         for draw in [Draw::Spread, Draw::Near, Draw::Few, Draw::Zero] {
@@ -167,16 +168,33 @@ fn the_picked_positions_are_the_reference_s() {
             let keys = values(&halves(&keys));
             let mut sel = up(&stream, &vec![-1i32; rows * budget]);
             let mut scores = Cuda::alloc_zeros::<f32>(&stream, tile * total + total / 2).unwrap();
+            let work = NemoKernels::pick_workspace(tile.min(6));
+            let mut work = Cuda::alloc_zeros::<u32>(&stream, work).unwrap();
             let at = Attend {
                 first,
                 rows,
                 budget,
             };
             let (qd, wd) = (up(&stream, &q), up(&stream, &w));
+            let mut q16 = Cuda::alloc_zeros::<u16>(&stream, q.len()).unwrap();
+            if rows > GEMV_MAX_ROWS {
+                q = values(&halves(&q));
+            }
             // SAFETY: `index` holds `first + rows` rows of 128 halves.
             unsafe {
                 let index = address(&stream, &index);
-                k.select(&stream, &qd, &wd, index, &mut scores, &mut sel, at, scale)
+                k.select(
+                    &stream,
+                    &qd,
+                    &mut q16,
+                    &wd,
+                    index,
+                    &mut scores,
+                    &mut work,
+                    &mut sel,
+                    at,
+                    scale,
+                )
             }
             .unwrap();
             let sel = Cuda::download(&stream, &sel).unwrap();

@@ -1,7 +1,7 @@
 // The attention's indexer: a key a position, and for each query the
 // `budget` positions that answer it best. CPU references:
 // `llmcuda_kernels::nemochonk::{layer_norm, indexer_score,
-// sparse_selection}`.
+// sparse_selection}`. The pick itself is `select.cuh`'s.
 #define NI_DIM 128
 #define NI_HEADS 4
 
@@ -82,127 +82,89 @@ extern "C" __global__ void __launch_bounds__(256) nemo_score(
     scores[(long long)row * stride + j] = s;
 }
 
-// A score as an unsigned integer in the same order. Adding zero makes one
-// zero of the two.
-__device__ __forceinline__ unsigned ni_key(float x) {
-    const unsigned u = __float_as_uint(x + 0.0f);
-    return (u >> 31) ? ~u : u | 0x80000000u;
-}
-
-// The positions of the `budget` largest of row `r`'s first `visible + r`
-// scores, ascending, the earlier among equals; every row has more than
-// `budget`. A block a row.
+// The same for a wide pass, on the tensor cores: `q` in binary16, and every
+// key up to `stride` scored for every row, those past a row's own to be
+// left unread. A block takes 128 keys against 32 rows, sixteen warps of 32
+// keys by 8 rows, and the rows' blocks of the same keys run together, so
+// the keys are read from memory once a tile and not once a row.
 //
-// The least score kept is found exactly, a histogram of 1,024 bins at a
-// time over the scores' integer order: first over the range they span, then
-// over the one bin the budget runs out in, to a single value in at most
-// four. One more read in order writes what reaches it.
-#define NI_BINS 1024
-extern "C" __global__ void __launch_bounds__(1024) nemo_select(
-    const float* __restrict__ scores, int* __restrict__ sel, int visible, int stride, int budget) {
-    __shared__ unsigned hist[NI_BINS];
-    __shared__ unsigned red[2][32];
+// `na_mma`'s fragments: a lane has keys g and g + 8 against two heads of a
+// row, and its neighbour the row's other two.
+// grid: (ceil(rows / 32), ceil(stride / 128)).
+#define NW_KEYS 128
+#define NW_ROWS 32
+#define NW_THREADS 512
+#define NW_PART 32                      // dimensions staged at a time
+#define NW_STRIDE (NW_PART / 2 + 4)     // words of a staged row
+extern "C" __global__ void __launch_bounds__(NW_THREADS) nemo_score_wide(
+    const unsigned short* __restrict__ q, const float* __restrict__ w,
+    const unsigned short* __restrict__ keys, float* __restrict__ scores, int rows, int stride,
+    float scale) {
+    __shared__ __align__(16) unsigned ks[NW_KEYS * NW_STRIDE];
+    __shared__ __align__(16) unsigned qs[NW_ROWS * NI_HEADS * NW_STRIDE];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const int n = visible + (int)blockIdx.x;
-    const float* row = scores + (long long)blockIdx.x * stride;
-    int* out = sel + (long long)blockIdx.x * budget;
-
-    unsigned lo = 0xffffffffu, hi = 0u;
-    for (int i = tid; i < n; i += 1024) {
-        const unsigned k = ni_key(row[i]);
-        lo = min(lo, k);
-        hi = max(hi, k);
-    }
+    const int g = lane >> 2, tg = lane & 3;
+    const long long key0 = (long long)blockIdx.y * NW_KEYS;
+    const int row0 = blockIdx.x * NW_ROWS;
+    // A thread stages eight halves of a key and of a query head.
+    const int line = tid >> 2, quad = tid & 3;
+    const bool has_key = key0 + line < stride, has_q = row0 + line / NI_HEADS < rows;
+    const uint4* kp = (const uint4*)(keys + (key0 + line) * NI_DIM) + quad;
+    const uint4* qp = (const uint4*)(q + ((long long)row0 * NI_HEADS + line) * NI_DIM) + quad;
+    uint4 kr, qr;
+    auto load = [&](int part) {
+        kr = has_key ? kp[part * NW_PART / 8] : make_uint4(0u, 0u, 0u, 0u);
+        qr = has_q ? qp[part * NW_PART / 8] : make_uint4(0u, 0u, 0u, 0u);
+    };
+    // The warp's 32 keys by 8 rows: two by four of the instruction's.
+    const int wk = (warp >> 2) * 32, wq = (warp & 3) * 32;
+    float d[2][4][4];
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-        lo = min(lo, __shfl_xor_sync(0xffffffff, lo, o));
-        hi = max(hi, __shfl_xor_sync(0xffffffff, hi, o));
-    }
-    if (lane == 0) { red[0][warp] = lo; red[1][warp] = hi; }
-    __syncthreads();
+    for (int a = 0; a < 2; ++a)
 #pragma unroll
-    for (int w = 0; w < 32; ++w) {
-        lo = min(lo, red[0][w]);
-        hi = max(hi, red[1][w]);
-    }
-    // The scores still in question are `lo .. lo + span`.
-    unsigned span = hi - lo;
-    int shift = max(0, 32 - __clz(span) - 10);
-    unsigned need = (unsigned)budget, equal;
-    for (;;) {
-        hist[tid] = 0u;
-        __syncthreads();
-        for (int i = tid; i < n; i += 1024) {
-            const unsigned k = ni_key(row[i]);
-            if (k >= lo && k - lo <= span) atomicAdd(&hist[(k - lo) >> shift], 1u);
-        }
-        __syncthreads();
-        // The bin, from the top, in which the count reaches `need`: by the
-        // warps' totals, then within the warp.
-        unsigned c = hist[tid], run = c;
+        for (int b = 0; b < 4; ++b) d[a][b][0] = d[a][b][1] = d[a][b][2] = d[a][b][3] = 0.0f;
+    load(0);
 #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) run += __shfl_xor_sync(0xffffffff, run, o);
-        if (lane == 0) red[0][warp] = run;
+    for (int part = 0; part < NI_DIM / NW_PART; ++part) {
         __syncthreads();
-        unsigned above = 0u;
+        *(uint4*)(ks + line * NW_STRIDE + 4 * quad) = kr;
+        *(uint4*)(qs + line * NW_STRIDE + 4 * quad) = qr;
+        __syncthreads();
+        if (part + 1 < NI_DIM / NW_PART) load(part + 1);
 #pragma unroll
-        for (int w = 0; w < 32; ++w) above += w > warp ? red[0][w] : 0u;
-        // Within the warp, the lanes above this one.
-        unsigned up = c;
+        for (int i = 0; i < NW_PART / 8; ++i) {
+            unsigned a0[2], a1[2];
 #pragma unroll
-        for (int o = 1; o < 32; o <<= 1) {
-            const unsigned t = __shfl_down_sync(0xffffffff, up, o);
-            if (lane + o < 32) up += t;
-        }
-        above += up - c;
-        const bool here = above < need && above + c >= need;
-        __syncthreads();
-        if (here) {
-            red[0][0] = (unsigned)tid;
-            red[0][1] = above;
-            red[0][2] = c;
-        }
-        __syncthreads();
-        lo += red[0][0] << shift;
-        need -= red[0][1];
-        equal = red[0][2];
-        __syncthreads();
-        if (shift == 0) break;
-        span = (1u << shift) - 1u;
-        shift = max(0, shift - 10);
-    }
-    // `lo` is the least score kept, `need` of the `equal` that have it are.
-    unsigned done = 0u, ties = 0u;
-    const unsigned below = (1u << lane) - 1u;
-    for (int base = 0; base < n; base += 1024) {
-        const int i = base + tid;
-        const unsigned k = i < n ? ni_key(row[i]) : 0u;
-        bool take = i < n && k >= lo;
-        if (need < equal) {
-            const unsigned m = __ballot_sync(0xffffffff, i < n && k == lo);
-            if (lane == 0) red[1][warp] = (unsigned)__popc(m);
-            __syncthreads();
-            unsigned before = ties, total = 0u;
-#pragma unroll
-            for (int w = 0; w < 32; ++w) {
-                before += w < warp ? red[1][w] : 0u;
-                total += red[1][w];
+            for (int a = 0; a < 2; ++a) {
+                const unsigned* k = ks + (wk + 16 * a + g) * NW_STRIDE + 4 * i + tg;
+                a0[a] = k[0];
+                a1[a] = k[8 * NW_STRIDE];
             }
-            if (k == lo) take = take && before + (unsigned)__popc(m & below) < need;
-            ties += total;
-            __syncthreads();
-        }
-        const unsigned m = __ballot_sync(0xffffffff, take);
-        if (lane == 0) red[0][warp] = (unsigned)__popc(m);
-        __syncthreads();
-        unsigned at = done, total = 0u;
 #pragma unroll
-        for (int w = 0; w < 32; ++w) {
-            at += w < warp ? red[0][w] : 0u;
-            total += red[0][w];
+            for (int b = 0; b < 4; ++b) {
+                const unsigned b0 = qs[(wq + 8 * b + g) * NW_STRIDE + 4 * i + tg];
+#pragma unroll
+                for (int a = 0; a < 2; ++a) na_mma(d[a][b], a0[a], a1[a], b0);
+            }
         }
-        if (take) out[at + (unsigned)__popc(m & below)] = i;
-        done += total;
-        __syncthreads();
+    }
+    const int h = 2 * (tg & 1), side = tg >> 1;
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        const int row = row0 + (wq + 8 * b) / NI_HEADS + side;
+        const bool in = row < rows;
+        const float* wr = w + (long long)row * NI_HEADS + h;
+        const float w0 = in ? wr[0] * scale : 0.0f, w1 = in ? wr[1] * scale : 0.0f;
+#pragma unroll
+        for (int a = 0; a < 2; ++a) {
+            const float* e = d[a][b];
+            const float lo = fmaxf(e[0], 0.0f) * w0 + fmaxf(e[1], 0.0f) * w1;
+            const float hi = fmaxf(e[2], 0.0f) * w0 + fmaxf(e[3], 0.0f) * w1;
+            // The two lanes of a row split its two keys between them.
+            const float mine = (tg & 1) ? hi : lo, theirs = (tg & 1) ? lo : hi;
+            const float s = mine + __shfl_xor_sync(0xffffffff, theirs, 1);
+            const long long key = key0 + wk + 16 * a + g + 8 * (tg & 1);
+            if (in && key < stride) scores[(long long)row * stride + key] = s;
+        }
     }
 }

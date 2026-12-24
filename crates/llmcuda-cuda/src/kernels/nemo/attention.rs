@@ -6,6 +6,7 @@ use llmcuda_backend::{Backend, KernelLaunch, PushArg};
 
 use super::super::inkling::{InklingError, cfg, need};
 use super::kernels::NemoKernels;
+use super::products::GEMV_MAX_ROWS;
 use super::rows::MAX_ROW;
 use crate::dev::{Cuda, CudaSlice, CudaStream};
 
@@ -18,6 +19,17 @@ pub const INDEX_DIM: usize = 128;
 
 /// Keys a window of the attention kernel reads. Mirrors `NA_KEYS`.
 const WINDOW: usize = 16;
+
+/// The lowest bits of the digits a score is settled by, from the top.
+/// `select.cuh` has their width.
+const PICK_SHIFTS: [i32; 3] = [22, 11, 0];
+/// The most blocks a tile's scores are dealt to, a row's at the most.
+/// Mirrors `NS_SPLITS`.
+const PICK_SPLITS: usize = 288;
+/// The fewest scores worth a block.
+const PICK_SPLIT_LEAST: usize = 1024;
+/// Words a row is picked with. Mirrors `NS_STATE`.
+const PICK_WORDS: usize = 4 + (1 << 11) + 2 * PICK_SPLITS;
 
 /// One attention layer's caches for one sequence, as device addresses:
 /// binary16 rows by position, `[capacity][256]` of keys and of values and
@@ -128,8 +140,12 @@ impl NemoKernels {
     /// `nemochonk::indexer_score`); the rows before keep what `sel` had.
     ///
     /// `q` is `[rows][4][128]`, `w` `[rows][4]`, to be scaled by `scale`.
+    /// More than [`GEMV_MAX_ROWS`] rows are scored on the tensor cores, from
+    /// queries rounded to binary16 in `q16`, as long as `q`; fewer in fp32,
+    /// each row's scores the same whatever rows are beside it.
     /// The rows go through `scores` as many at a time as fit: it needs room
-    /// for one row of every position.
+    /// for one row of every position. `work` is [`Self::pick_workspace`]
+    /// words, zero before its first use and otherwise left alone.
     ///
     /// # Safety
     ///
@@ -140,9 +156,11 @@ impl NemoKernels {
         &self,
         stream: &Arc<CudaStream>,
         q: &CudaSlice<f32>,
+        q16: &mut CudaSlice<u16>,
         w: &CudaSlice<f32>,
         index: u64,
         scores: &mut CudaSlice<f32>,
+        work: &mut CudaSlice<u32>,
         sel: &mut CudaSlice<i32>,
         at: Attend,
         scale: f32,
@@ -156,40 +174,112 @@ impl NemoKernels {
             return Ok(());
         }
         need("select scores", scores.len(), stride)?;
-        let tile = scores.len() / stride;
-        let (stride_i, budget_i) = (stride as i32, at.budget as i32);
+        need("select work", work.len(), PICK_WORDS)?;
+        let tile = (scores.len() / stride).min(work.len() / PICK_WORDS);
+        let stride_i = stride as i32;
+        let wide = at.rows > GEMV_MAX_ROWS;
+        if wide {
+            let count = at.rows * INDEX_HEADS * INDEX_DIM;
+            need("select q16", q16.len(), count)?;
+            let to = Cuda::address(&*q16, stream).raw();
+            // SAFETY: `q16` has the room, and is this call's.
+            unsafe { self.put16(stream, q, to, count) }?;
+        }
         while row < at.rows {
             let rows = tile.min(at.rows - row);
             let visible = (at.first + row + 1) as i32;
-            let qa = Cuda::address(q, stream).raw() + (4 * row * INDEX_HEADS * INDEX_DIM) as u64;
+            let from = row * INDEX_HEADS * INDEX_DIM;
             let wa = Cuda::address(w, stream).raw() + (4 * row * INDEX_HEADS) as u64;
             let sa = Cuda::address(&*sel, stream).raw() + (4 * row * at.budget) as u64;
-            let mut l = Cuda::launch(stream, &self.score);
+            let (qa, kernel, counted, grid) = if wide {
+                let qa = Cuda::address(&*q16, stream).raw() + 2 * from as u64;
+                let grid = (rows.div_ceil(32), stride.div_ceil(128), 1);
+                (qa, &self.score_wide, rows as i32, cfg(grid, 512, 0))
+            } else {
+                let qa = Cuda::address(q, stream).raw() + 4 * from as u64;
+                let grid = (stride.div_ceil(256), rows, 1);
+                (qa, &self.score, visible, cfg(grid, 256, 0))
+            };
+            let mut l = Cuda::launch(stream, kernel);
             l.arg(&qa)
                 .arg(&wa)
                 .arg(&index)
                 .arg(&mut *scores)
-                .arg(&visible)
+                .arg(&counted)
                 .arg(&stride_i)
                 .arg(&scale);
-            // SAFETY: a thread a key below its row's own position, which
-            // the caller vouches `index` holds, and a score below `stride`
-            // of a row below `rows`; `q` and `w` hold the rows from `row`,
-            // checked above, and are borrowed to here.
-            unsafe { l.launch(cfg((stride.div_ceil(256), rows, 1), 256, 0)) }?;
-            let mut l = Cuda::launch(stream, &self.select);
-            l.arg(&*scores)
-                .arg(&sa)
-                .arg(&visible)
-                .arg(&stride_i)
-                .arg(&budget_i);
-            // SAFETY: a block a row, which writes `budget` positions of its
-            // own row of `sel`: it has more to pick from, being past the
-            // dense rows.
-            unsafe { l.launch(cfg((rows, 1, 1), 1024, 0)) }?;
+            // SAFETY: keys below `stride`, which the caller vouches `index`
+            // holds, and scores below it of rows below `rows`; the queries
+            // and weights hold the rows from `row`, checked above, and are
+            // borrowed to here.
+            unsafe { l.launch(grid) }?;
+            // SAFETY: `sel` holds `rows` rows of `budget` at `sa`, checked
+            // above, and `scores` a tile of `rows`.
+            unsafe { self.pick(stream, scores, work, sa, rows, visible, stride, at.budget) }?;
             row += rows;
         }
         Ok(())
+    }
+
+    /// The best `budget` of the first `visible + r` of each row `r` of
+    /// `scores` `[rows][stride]`, into `[rows][budget]` at `sel`.
+    ///
+    /// # Safety
+    ///
+    /// `sel` must have that room, `visible` must be past `budget`, and
+    /// `scores` and `work` must hold `rows` rows each.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn pick(
+        &self,
+        stream: &Arc<CudaStream>,
+        scores: &CudaSlice<f32>,
+        work: &mut CudaSlice<u32>,
+        sel: u64,
+        rows: usize,
+        visible: i32,
+        stride: usize,
+        budget: usize,
+    ) -> Result<(), InklingError> {
+        let splits = (PICK_SPLITS / rows).clamp(1, stride.div_ceil(PICK_SPLIT_LEAST));
+        let by_split = cfg((splits, rows, 1), 256, 0);
+        let (stride, budget) = (stride as i32, budget as i32);
+        for shift in PICK_SHIFTS {
+            let mut l = Cuda::launch(stream, &self.pick_digit);
+            l.arg(scores)
+                .arg(&mut *work)
+                .arg(&visible)
+                .arg(&stride)
+                .arg(&shift);
+            // SAFETY: a block a split of a row's scores, which reads those
+            // alone and counts into the row's own words; the caller vouches
+            // for the rows, here and below.
+            unsafe { l.launch(by_split) }?;
+            let mut l = Cuda::launch(stream, &self.pick_settle);
+            l.arg(&mut *work).arg(&budget).arg(&shift);
+            // SAFETY: a block a row, over the row's own words.
+            unsafe { l.launch(cfg((rows, 1, 1), 256, 0)) }?;
+        }
+        let mut l = Cuda::launch(stream, &self.pick_count);
+        l.arg(scores).arg(&mut *work).arg(&visible).arg(&stride);
+        // SAFETY: as the digits', two words a split.
+        unsafe { l.launch(by_split) }?;
+        let mut l = Cuda::launch(stream, &self.pick_write);
+        l.arg(scores)
+            .arg(&*work)
+            .arg(&sel)
+            .arg(&visible)
+            .arg(&stride)
+            .arg(&budget);
+        // SAFETY: the splits' counts, just made, put `budget` picks a row
+        // one after another.
+        unsafe { l.launch(by_split) }?;
+        Ok(())
+    }
+
+    /// Words [`Self::select`] works in to pick for up to `rows` rows at
+    /// once.
+    pub fn pick_workspace(rows: usize) -> usize {
+        rows * PICK_WORDS
     }
 
     /// Splits of a row's keys that fill the card, for `at`: one once a

@@ -562,6 +562,14 @@ impl GgufFile {
         }
     }
 
+    /// Fetch an `f32[]`-typed metadata value.
+    pub fn get_f32_array(&self, key: &str) -> Option<&[f32]> {
+        match self.metadata.get(key)? {
+            GgufValue::Array(GgufArray::F32(v)) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
     /// Fetch an `i32[]`-typed metadata value.
     pub fn get_i32_array(&self, key: &str) -> Option<&[i32]> {
         match self.metadata.get(key)? {

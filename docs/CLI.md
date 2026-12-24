@@ -692,10 +692,10 @@ llmcuda -m Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf --spec-type spec-dflash \
   not guaranteed to be where two tokens nearly tie. Three drafts is its
   setting: four were slower at three sequences.
 - A request that resumes a kept sequence takes over that sequence's
-  drafter context too, and drafts from the positions before the one it
-  resumes at. A context holds about the last 2,048 positions of its
-  sequence, or more; a request that resumes further back than it holds
-  starts it over there, with nothing before it.
+  drafter context too, and drafts from what it holds before the position
+  it resumes at. A context reaches back about 2,048 positions from where
+  its sequence ended; a request that resumes further back than that starts
+  it over there, with nothing before it.
 - It costs 1.55 GiB of weights (the selector's two tables are read from
   the file's mapping), 121 MiB a slot, whose sequence is running or kept,
   and a pass's tapped rows, 136 MiB at 2,048-row prefill pieces; preflight

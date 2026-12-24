@@ -105,7 +105,7 @@ impl HyFlashRuntime {
 
         let (on_card, in_host) = (runtime.vram_checkpoints, runtime.snapshot_slots.states);
         let buffers: Vec<HyCheckpoint> = Home::of_each(on_card, in_host)
-            .map(|home| model.new_checkpoint(home))
+            .map(|home| model.new_checkpoint(home.over(devices.count())))
             .collect::<Result<_, _>>()?;
         let residents = Residents::new(
             Retention {

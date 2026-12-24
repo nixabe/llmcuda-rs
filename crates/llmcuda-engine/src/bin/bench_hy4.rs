@@ -9,6 +9,16 @@
 //!
 //! * `LLMCUDA_BENCH_SPLIT` is `layer` (default) or `tensor`, over
 //!   `LLMCUDA_BENCH_CARDS` cards (default 2; `1` is no split).
+//! * `LLMCUDA_BENCH_AFTER` is what follows each pass of a prompt, or several
+//!   by commas, which every round then takes in turn: `nothing` (default);
+//!   `wait` for the cards, which leaves those of a layer split no pass to
+//!   overlap with; or a checkpoint, as a server saves one every retention
+//!   interval, in ordinary `host` memory, in `locked` memory, or on the
+//!   cards (`device`).
+//! * `LLMCUDA_BENCH_PERIOD` repeats the tokens after so many. The n-gram table
+//!   is read through the file's mapping, 256 rows of it a position: without
+//!   this, and the table not in memory, a prompt is half a million reads of
+//!   the disk for every pass.
 //! * `LLMCUDA_CACHE_TYPE_K` and `LLMCUDA_CACHE_TYPE_V` set the cache format.
 //! * `LLMCUDA_HY4_LAYERS` loads the first layers alone: a forward small
 //!   enough to compare two builds on, whose output says nothing.
@@ -21,7 +31,8 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use llmcuda_engine::models::hy_v4_flash::cuda::{HyModel, HyState, Limits};
+use llmcuda_engine::cache::buffer::Home;
+use llmcuda_engine::models::hy_v4_flash::cuda::{HyCheckpoint, HyModel, HyState, Limits};
 use llmcuda_engine::models::hy_v4_flash::layer_ranges;
 use llmcuda_gguf::GgufFile;
 use llmcuda_model::config::KvCacheTypes;
@@ -32,6 +43,44 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 fn number(name: &str, default: usize) -> Result<usize> {
     Ok(std::env::var(name).map_or(Ok(default), |v| v.parse())?)
+}
+
+/// What follows each pass of a prompt.
+enum After {
+    Nothing,
+    Wait,
+    /// A checkpoint, in one of two that take turns.
+    Save([HyCheckpoint; 2]),
+}
+
+impl After {
+    fn named(name: &str, model: &HyModel) -> Result<Self> {
+        let save = |home| {
+            Ok(Self::Save([
+                model.new_checkpoint(home)?,
+                model.new_checkpoint(home)?,
+            ]))
+        };
+        match name {
+            "nothing" => Ok(Self::Nothing),
+            "wait" => Ok(Self::Wait),
+            "host" => save(Home::Host),
+            "locked" => save(Home::Locked),
+            "device" => save(Home::Device),
+            _ => Err(format!("LLMCUDA_BENCH_AFTER={name}").into()),
+        }
+    }
+
+    fn pass(&mut self, model: &HyModel, state: &HyState) -> Result<()> {
+        match self {
+            Self::Nothing => Ok(()),
+            Self::Wait => Ok(model.synchronize()?),
+            Self::Save(turns) => {
+                turns.swap(0, 1);
+                Ok(model.save(state, &mut turns[0])?)
+            }
+        }
+    }
 }
 
 fn main() {
@@ -94,15 +143,24 @@ fn run(args: &[String]) -> Result<()> {
         gib(state.bytes()),
     );
 
+    let period = number("LLMCUDA_BENCH_PERIOD", limits.positions)?.max(1);
     let tokens: Vec<i32> = (0..limits.positions as u64)
+        .map(|i| i % period as u64)
         .map(|i| (((i * 2_654_435_761) >> 7) % (vocab as u64 - 1000)) as i32)
         .collect();
+    let after = std::env::var("LLMCUDA_BENCH_AFTER").unwrap_or("nothing".into());
+    let mut after = after
+        .split(',')
+        .map(|name| Ok((name, After::named(name, &model)?)))
+        .collect::<Result<Vec<_>>>()?;
     for (pp, depth) in shapes {
-        for round in 0..rounds {
+        for turn in 0..rounds * after.len() {
+            let (round, way) = (turn / after.len(), turn % after.len());
+            let (name, after) = &mut after[way];
             assert!(state.assume_position(depth), "past the caches");
-            let (prefill, decode) = measure(&mut model, &mut state, &tokens, pp, tg)?;
+            let (prefill, decode) = measure(&mut model, &mut state, &tokens, pp, tg, after)?;
             info!(
-                "{} depth {depth} PP {pp} TG {tg}: prefill {prefill:.3} s {:.1} tok/s | decode {:.2} ms/step {:.2} tok/s",
+                "{} depth {depth} PP {pp} TG {tg}, {name} after a pass: prefill {prefill:.3} s {:.1} tok/s | decode {:.2} ms/step {:.2} tok/s",
                 if round == 0 { "warm-up " } else { "measured" },
                 pp as f64 / prefill,
                 decode / tg as f64 * 1e3,
@@ -113,14 +171,15 @@ fn run(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Seconds a prompt of `pp` tokens takes from where `state` is, and `tg`
-/// steps after it.
+/// Seconds a prompt of `pp` tokens takes from where `state` is, with `after`
+/// behind each pass of it, and `tg` steps after it.
 fn measure(
     model: &mut HyModel,
     state: &mut HyState,
     tokens: &[i32],
     pp: usize,
     tg: usize,
+    after: &mut After,
 ) -> Result<(f64, f64)> {
     let (from, width) = (state.position(), model.pass_rows());
     let mut next = [0];
@@ -130,6 +189,7 @@ fn measure(
         let end = (state.position() + width).min(from + pp);
         let outputs = usize::from(end == from + pp);
         model.forward(&mut [(&tokens[..end], state)], outputs)?;
+        after.pass(model, state)?;
     }
     model.greedy(&mut next)?;
     model.synchronize()?;

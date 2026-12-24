@@ -28,7 +28,7 @@ use crate::serving::ModelRuntime;
 use crate::serving::runtime::{RuntimeConfig, RuntimeError};
 use crate::serving::worker::Devices;
 
-pub use spec::{ModelSpec, ServingOptions, SnapshotLayout, VramPlan};
+pub use spec::{FileSampling, ModelSpec, ServingOptions, SnapshotLayout, VramPlan};
 
 /// Load a model onto [`RuntimeConfig::devices`], on the thread that will own
 /// it. A model split over several has a thread for each beside that one.

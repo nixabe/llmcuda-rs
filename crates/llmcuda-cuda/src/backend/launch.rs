@@ -1,7 +1,8 @@
 //! One launch and its arguments.
 
 use cudarc::driver::{
-    CudaSlice, CudaView, CudaViewMut, DriverError, LaunchArgs, LaunchConfig, PushKernelArg,
+    CudaSlice, CudaView, CudaViewMut, DeviceRepr, DriverError, LaunchArgs, LaunchConfig,
+    PushKernelArg,
 };
 use llmcuda_backend::{
     DeviceAddress, Element, KernelLaunch, LaunchDims, PushArg, Scalar, ScalarRef,
@@ -14,6 +15,15 @@ use crate::comm::Joint;
 /// fed through the contract.
 pub struct CudaLaunch<'a> {
     pub(super) args: LaunchArgs<'a>,
+}
+
+impl<'a> CudaLaunch<'a> {
+    /// A kernel's struct parameter, by value: `T` is laid out as the
+    /// kernel's own.
+    pub(crate) fn value<T: DeviceRepr>(&mut self, value: &'a T) -> &mut Self {
+        self.args.arg(value);
+        self
+    }
 }
 
 impl<'a> KernelLaunch<'a, Cuda> for CudaLaunch<'a> {

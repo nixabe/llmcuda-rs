@@ -1,0 +1,99 @@
+//! The module and its entry points.
+
+use std::sync::Arc;
+
+use llmcuda_backend::Backend;
+
+use super::super::inkling::InklingError;
+use super::products::GEMV_MAX_ROWS;
+use crate::dev::{Cuda, CudaContext, CudaFunction};
+
+const SRC: &str = concat!(
+    "\n",
+    include_str!("../muse/planes.cuh"),
+    include_str!("../hgemm/low_bit.cuh"),
+    include_str!("gemv.cuh"),
+    include_str!("rows.cuh"),
+    include_str!("delta.cuh"),
+    include_str!("index.cuh"),
+    include_str!("attn.cuh"),
+);
+
+/// The `nemochonk` kernel set.
+pub struct NemoKernels {
+    pub(super) quant22: CudaFunction,
+    /// By format (the four of `LowBit`, then Q8_0), then by rows.
+    pub(super) gemv: [[CudaFunction; GEMV_MAX_ROWS]; 5],
+    pub(super) gemv_bf16: CudaFunction,
+    pub(super) gemv_f32: CudaFunction,
+    /// The routed experts' GEMV, by format.
+    pub(super) pairs: [CudaFunction; 4],
+    pub(super) fan_out: CudaFunction,
+    pub(super) step: CudaFunction,
+    pub(super) act: CudaFunction,
+    pub(super) route: CudaFunction,
+    pub(super) combine: CudaFunction,
+    pub(super) conv: CudaFunction,
+    pub(super) carry: CudaFunction,
+    pub(super) scan: CudaFunction,
+    pub(super) gated_norm: CudaFunction,
+    pub(super) layer_norm: CudaFunction,
+    pub(super) put16: CudaFunction,
+    pub(super) score: CudaFunction,
+    pub(super) select: CudaFunction,
+    pub(super) attn: CudaFunction,
+    pub(super) attn_combine: CudaFunction,
+}
+
+impl NemoKernels {
+    /// Compile and load.
+    pub fn new(ctx: &Arc<CudaContext>) -> Result<Self, InklingError> {
+        let ptx = Cuda::compile(ctx, SRC, "nemo").map_err(|why| {
+            tracing::error!("nemo kernels: {why}");
+            InklingError::Shape("the nemochonk kernels failed to compile")
+        })?;
+        let m = Cuda::load(ctx, &ptx)?;
+        let k = |name: &str| Cuda::kernel(&m, name);
+        let gemv = |f: &str| -> Result<[CudaFunction; GEMV_MAX_ROWS], InklingError> {
+            Ok([
+                k(&format!("nemo_gemv_{f}_r1"))?,
+                k(&format!("nemo_gemv_{f}_r2"))?,
+                k(&format!("nemo_gemv_{f}_r3"))?,
+                k(&format!("nemo_gemv_{f}_r4"))?,
+            ])
+        };
+        Ok(Self {
+            quant22: k("muse_quant22")?,
+            gemv: [
+                gemv("iq2xxs")?,
+                gemv("iq2s")?,
+                gemv("iq3xxs")?,
+                gemv("iq3s")?,
+                gemv("q8")?,
+            ],
+            gemv_bf16: k("nemo_gemv_bf16")?,
+            gemv_f32: k("nemo_gemv_f32")?,
+            pairs: [
+                k("nemo_pairs_iq2xxs")?,
+                k("nemo_pairs_iq2s")?,
+                k("nemo_pairs_iq3xxs")?,
+                k("nemo_pairs_iq3s")?,
+            ],
+            fan_out: k("nemo_fan_out")?,
+            step: k("nemo_step")?,
+            act: k("nemo_act")?,
+            route: k("nemo_route")?,
+            combine: k("nemo_combine")?,
+            conv: k("nemo_conv")?,
+            carry: k("nemo_carry")?,
+            scan: k("nemo_scan")?,
+            gated_norm: k("nemo_gated_norm")?,
+            layer_norm: k("nemo_layer_norm")?,
+            put16: k("nemo_put16")?,
+            score: k("nemo_score")?,
+            select: k("nemo_select")?,
+            attn: k("nemo_attn")?,
+            attn_combine: k("nemo_attn_combine")?,
+        })
+    }
+}

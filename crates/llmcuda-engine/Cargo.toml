@@ -451,6 +451,18 @@ name = "prefix_pass"
 required-features = ["cuda"]
 
 [[test]]
+name = "nemochonk_attention_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "nemochonk_products_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "nemochonk_rows_differential"
+required-features = ["cuda"]
+
+[[test]]
 name = "qwen4_cuda_kernels_differential"
 required-features = ["cuda"]
 

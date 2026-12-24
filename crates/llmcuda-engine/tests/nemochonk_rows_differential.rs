@@ -1,0 +1,459 @@
+//! `nemochonk`'s row kernels against the CPU reference: the residual
+//! streams, the activation, the router, the experts' sum and the recurrent
+//! layer, whole and in passes.
+//!
+//! Skips without a device, and says so.
+
+use std::sync::Arc;
+
+use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
+use llmcuda_backend::{Backend, Element};
+use llmcuda_cuda::Cuda;
+use llmcuda_cuda::device::driver_available;
+use llmcuda_cuda::kernels::nemo::{
+    DELTA_KEY, DELTA_RECORD, DELTA_STEPS, DELTA_VALUE, DeltaInputs, DeltaWeights, NemoKernels,
+    StreamRead, StreamWrite,
+};
+use llmcuda_kernels::conv::causal_depthwise_conv1d;
+use llmcuda_kernels::f16::{from_f16_bits, to_f16_bits};
+use llmcuda_kernels::nemochonk::{
+    DeltaInput, activation, delta_product, route, stream_read, stream_write,
+};
+use llmcuda_kernels::norm::{rms_norm, sigmoid, silu, softplus};
+use llmcuda_kernels::rng::Xorshift64Star;
+
+type Device = (Arc<CudaStream>, NemoKernels);
+
+fn device() -> Option<Device> {
+    if !driver_available() {
+        println!("SKIPPED: no CUDA driver on this host");
+        return None;
+    }
+    let ctx = CudaContext::new(0).expect("device 0 opens");
+    let stream = Cuda::default_stream(&ctx);
+    let kernels = NemoKernels::new(&ctx).expect("the kernels compile");
+    Some((stream, kernels))
+}
+
+fn up<T: Element>(stream: &Arc<CudaStream>, host: &[T]) -> CudaSlice<T> {
+    Cuda::upload(stream, host).unwrap()
+}
+
+fn down<T: Element>(stream: &Arc<CudaStream>, buffer: &CudaSlice<T>) -> Vec<T> {
+    Cuda::download(stream, buffer).unwrap()
+}
+
+/// Largest absolute difference over the reference's largest magnitude.
+fn error(got: &[f32], want: &[f32]) -> f32 {
+    assert_eq!(got.len(), want.len());
+    assert!(got.iter().all(|v| v.is_finite()));
+    let top = want.iter().fold(1e-30f32, |m, v| m.max(v.abs()));
+    let worst = got
+        .iter()
+        .zip(want)
+        .fold(0.0f32, |m, (g, w)| m.max((g - w).abs()));
+    worst / top
+}
+
+fn check(name: &str, got: &[f32], want: &[f32], bound: f32) {
+    let e = error(got, want);
+    println!("{name}: {e:.2e}");
+    assert!(e < bound, "{name}: {e}");
+}
+
+#[test]
+fn a_step_writes_the_streams_and_reads_the_next_inputs() {
+    let Some((stream, k)) = device() else {
+        return;
+    };
+    let mut rng = Xorshift64Star::new(51);
+    for (rows, n) in [(1, 3072), (7, 3072), (5, 1000), (3, 4096)] {
+        let x = rng.vec_f32(rows * n, -2.0, 2.0);
+        let mut h = Cuda::alloc_zeros::<f32>(&stream, 3 * rows * n).unwrap();
+        k.fan_out(&stream, &up(&stream, &x), &mut h, rows, n)
+            .unwrap();
+        let mut want: Vec<f32> = x.chunks(n).flat_map(|r| r.repeat(3)).collect();
+        assert_eq!(down(&stream, &h), want);
+        // Streams that differ, so a mix-up between them shows.
+        for v in &mut want {
+            *v += rng.next_f32_range(-1.0, 1.0);
+        }
+        let mut h = up(&stream, &want);
+        for (second, both) in [(false, true), (true, false)] {
+            let w = StreamWrite {
+                mix: rng.vec_f32(9, -1.0, 1.0).try_into().unwrap(),
+                weight: rng.vec_f32(3, -1.0, 1.0).try_into().unwrap(),
+            };
+            let (u, u2) = (
+                rng.vec_f32(rows * n, -4.0, 4.0),
+                rng.vec_f32(rows * n, -4.0, 4.0),
+            );
+            let sum: Vec<f32> = u
+                .iter()
+                .zip(&u2)
+                .map(|(a, b)| if second { a + b } else { *a })
+                .collect();
+            for (s, o) in want.chunks_mut(3 * n).zip(sum.chunks(n)) {
+                stream_write(s, &w.mix, &w.weight, o);
+            }
+            let reads = [rng.vec_f32(3, -1.0, 1.0), rng.vec_f32(3, -1.0, 1.0)];
+            let norms = [rng.vec_f32(n, 0.0, 2.0), rng.vec_f32(n, 0.0, 2.0)];
+            let on = norms.clone().map(|v| up(&stream, &v));
+            let mut half = Cuda::alloc_zeros::<u16>(&stream, rows * n).unwrap();
+            let mut full = Cuda::alloc_zeros::<f32>(&stream, rows * n).unwrap();
+            let mut other = Cuda::alloc_zeros::<f32>(&stream, rows * n).unwrap();
+            let weight = |i: usize| -> [f32; 3] { reads[i].clone().try_into().unwrap() };
+            let first = StreamRead {
+                weight: weight(0),
+                norm: &on[0],
+                out16: Some(&mut half),
+                out32: Some(&mut full),
+            };
+            let next = both.then_some(StreamRead {
+                weight: weight(1),
+                norm: &on[1],
+                out16: None,
+                out32: Some(&mut other),
+            });
+            let (u, u2) = (up(&stream, &u), up(&stream, &u2));
+            let write = Some((&w, &u, second.then_some(&u2)));
+            k.step(&stream, &mut h, write, [Some(first), next], rows, n, 1e-5)
+                .unwrap();
+            let read = |i: usize| -> Vec<f32> {
+                want.chunks(3 * n)
+                    .flat_map(|s| rms_norm(&stream_read(s, &reads[i]), &norms[i], 1e-5))
+                    .collect()
+            };
+            check("streams", &down(&stream, &h), &want, 1e-6);
+            let full = down(&stream, &full);
+            check("first read", &full, &read(0), 2e-6);
+            let halves: Vec<u16> = full.iter().map(|&v| to_f16_bits(v)).collect();
+            assert_eq!(down(&stream, &half), halves);
+            if both {
+                check("second read", &down(&stream, &other), &read(1), 2e-6);
+            }
+        }
+    }
+}
+
+#[test]
+fn the_activation_and_the_expert_sum_match() {
+    let Some((stream, k)) = device() else {
+        return;
+    };
+    let mut rng = Xorshift64Star::new(52);
+    let (rows, n) = (5, 3072);
+    let x = rng.vec_f32(rows * n, -40.0, 40.0);
+    let want: Vec<f32> = x.iter().map(|&v| activation(v, 16.0)).collect();
+    let mut full = Cuda::alloc_zeros::<f32>(&stream, rows * n).unwrap();
+    let mut half = Cuda::alloc_zeros::<u16>(&stream, rows * n).unwrap();
+    k.activate(
+        &stream,
+        &up(&stream, &x),
+        Some(&mut half),
+        Some(&mut full),
+        None,
+        rows,
+        n,
+    )
+    .unwrap();
+    let full = down(&stream, &full);
+    check("activation", &full, &want, 1e-6);
+    let halves: Vec<u16> = full.iter().map(|&v| to_f16_bits(v)).collect();
+    assert_eq!(down(&stream, &half), halves);
+
+    let (used, n) = (10, 1024);
+    let y = rng.vec_f32(rows * used * n, -3.0, 3.0);
+    let w = rng.vec_f32(rows * used, 0.0, 1.0);
+    let norm = rng.vec_f32(n, 0.0, 2.0);
+    let want: Vec<f32> = (0..rows)
+        .flat_map(|r| {
+            let sum: Vec<f32> = (0..n)
+                .map(|i| {
+                    (0..used)
+                        .map(|u| y[(r * used + u) * n + i] * w[r * used + u])
+                        .sum()
+                })
+                .collect();
+            rms_norm(&sum, &norm, 1e-5)
+        })
+        .collect();
+    let mut out = Cuda::alloc_zeros::<f32>(&stream, rows * n).unwrap();
+    let (y, w, norm) = (up(&stream, &y), up(&stream, &w), up(&stream, &norm));
+    k.combine(
+        &stream,
+        &y,
+        &w,
+        &norm,
+        None,
+        Some(&mut out),
+        rows,
+        used,
+        n,
+        1e-5,
+    )
+    .unwrap();
+    check("combine", &down(&stream, &out), &want, 2e-6);
+}
+
+#[test]
+fn the_router_picks_the_reference_s_experts() {
+    let Some((stream, k)) = device() else {
+        return;
+    };
+    let mut rng = Xorshift64Star::new(53);
+    let (rows, n, used, scale) = (64, 512, 10, 3.16);
+    let mut logits = rng.vec_f32(rows * n, -8.0, 4.0);
+    // Rows of few distinct logits, so ties decide; one all equal.
+    for v in &mut logits[..8 * n] {
+        *v = v.round();
+    }
+    logits[8 * n..9 * n].fill(0.5);
+    for (tied, on_logits) in [(false, false), (false, true), (true, false)] {
+        let bias = if tied {
+            vec![0.0; n]
+        } else {
+            rng.vec_f32(n, -0.1, 0.1)
+        };
+        let mut ids = Cuda::alloc_zeros::<i32>(&stream, rows * used).unwrap();
+        let mut weights = Cuda::alloc_zeros::<f32>(&stream, rows * used).unwrap();
+        let (l, b) = (up(&stream, &logits), up(&stream, &bias));
+        k.route(
+            &stream,
+            &l,
+            &b,
+            &mut ids,
+            &mut weights,
+            rows,
+            n,
+            used,
+            scale,
+            on_logits,
+        )
+        .unwrap();
+        let (ids, weights) = (down(&stream, &ids), down(&stream, &weights));
+        for r in 0..rows {
+            let want = route(&logits[r * n..][..n], &bias, used, scale, on_logits);
+            let got: Vec<u32> = ids[r * used..][..used].iter().map(|&i| i as u32).collect();
+            assert_eq!(got, want.experts, "row {r}, bias on logits: {on_logits}");
+            let e = error(&weights[r * used..][..used], &want.weights);
+            assert!(e < 1e-6, "row {r}: {e}");
+        }
+    }
+}
+
+/// One recurrent layer's inputs, over `rows` tokens.
+struct Recurrent {
+    heads: usize,
+    q: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    alpha: Vec<f32>,
+    beta: Vec<f32>,
+    conv: Vec<f32>,
+    dt: Vec<f32>,
+    a: Vec<f32>,
+}
+
+impl Recurrent {
+    fn new(rng: &mut Xorshift64Star, rows: usize, heads: usize) -> Self {
+        let r = DELTA_STEPS;
+        Self {
+            heads,
+            q: rng.vec_f32(rows * heads * DELTA_KEY, -2.0, 2.0),
+            k: rng.vec_f32(rows * r * heads * DELTA_KEY, -2.0, 2.0),
+            v: rng.vec_f32(rows * r * heads * DELTA_VALUE, -4.0, 4.0),
+            alpha: rng.vec_f32(rows * heads, -6.0, 2.0),
+            beta: rng.vec_f32(rows * r * heads, -4.0, 4.0),
+            conv: rng.vec_f32(heads * DELTA_RECORD * 4, -1.0, 1.0),
+            dt: rng.vec_f32(heads, -4.0, 0.0),
+            a: rng.vec_f32(heads, -1.0, -0.01),
+        }
+    }
+
+    /// The rule's output, the state after it and the convolution's history,
+    /// from the state and the history given.
+    fn reference(
+        &self,
+        rows: usize,
+        floor: f32,
+        hist: &[f32],
+        state: &mut [f32],
+    ) -> (Vec<f32>, Vec<f32>) {
+        let (h, d, v, r) = (self.heads, DELTA_KEY, DELTA_VALUE, DELTA_STEPS);
+        let channels = h * DELTA_RECORD;
+        let mut x = Vec::new();
+        for p in 0..rows {
+            x.extend_from_slice(&self.q[p * h * d..][..h * d]);
+            x.extend_from_slice(&self.k[p * r * h * d..][..r * h * d]);
+            x.extend_from_slice(&self.v[p * r * h * v..][..r * h * v]);
+        }
+        // The device keeps the history by row, the reference by channel.
+        let by_channel: Vec<f32> = (0..3 * channels)
+            .map(|i| hist[(i % 3) * channels + i / 3])
+            .collect();
+        let (mixed, next) = causal_depthwise_conv1d(&x, &self.conv, &by_channel, rows, channels, 4);
+        let next = (0..3 * channels)
+            .map(|i| next[(i % channels) * 3 + i / channels])
+            .collect();
+        let mixed: Vec<f32> = mixed.into_iter().map(silu).collect();
+        let mut out = vec![0.0; rows * h * v];
+        for (head, state) in state.chunks_mut(v * d).enumerate() {
+            for p in 0..rows {
+                let row = &mixed[p * channels..][..channels];
+                let steps = |at: usize, width: usize| -> Vec<f32> {
+                    (0..r)
+                        .flat_map(|s| row[at + (s * h + head) * width..][..width].to_vec())
+                        .collect()
+                };
+                let mut log_decay =
+                    softplus(self.alpha[p * h + head] + self.dt[head]) * self.a[head];
+                if floor < 0.0 {
+                    log_decay = log_decay.clamp(floor, 0.0);
+                }
+                let beta: Vec<f32> = (0..r)
+                    .map(|s| sigmoid(self.beta[(p * r + s) * h + head]))
+                    .collect();
+                let read = delta_product(
+                    state,
+                    DeltaInput {
+                        q: &row[head * d..][..d],
+                        k: &steps(h * d, d),
+                        v: &steps((1 + r) * h * d, v),
+                        beta: &beta,
+                        log_decay,
+                    },
+                    1e-6,
+                );
+                out[(p * h + head) * v..][..v].copy_from_slice(&read);
+            }
+        }
+        (out, next)
+    }
+
+    /// The same on the device, `passes` rows at a time.
+    fn device(
+        &self,
+        (stream, k): &Device,
+        passes: &[usize],
+        floor: f32,
+        hist: &[f32],
+        state: &[f32],
+    ) -> [Vec<f32>; 3] {
+        let h = self.heads;
+        let (conv, dt, a) = (
+            up(stream, &self.conv),
+            up(stream, &self.dt),
+            up(stream, &self.a),
+        );
+        let w = DeltaWeights {
+            conv: &conv,
+            dt: &dt,
+            a: &a,
+            decay_min: floor,
+        };
+        let (mut hist, mut state) = (up(stream, hist), up(stream, state));
+        let mut all = Vec::new();
+        let mut first = 0;
+        for &rows in passes {
+            let part = |x: &[f32], width: usize| up(stream, &x[first * width..][..rows * width]);
+            let (q, key, v) = (
+                part(&self.q, h * DELTA_KEY),
+                part(&self.k, h * DELTA_STEPS * DELTA_KEY),
+                part(&self.v, h * DELTA_STEPS * DELTA_VALUE),
+            );
+            let x = DeltaInputs {
+                q: &q,
+                k: &key,
+                v: &v,
+            };
+            let mut mixed = Cuda::alloc_zeros::<f32>(stream, rows * h * DELTA_RECORD).unwrap();
+            let mut out = Cuda::alloc_zeros::<f32>(stream, rows * h * DELTA_VALUE).unwrap();
+            k.delta(
+                stream,
+                x,
+                &part(&self.alpha, h),
+                &part(&self.beta, h * DELTA_STEPS),
+                w,
+                &mut hist,
+                &mut state,
+                &mut mixed,
+                &mut out,
+                rows,
+                h,
+            )
+            .unwrap();
+            all.extend(down(stream, &out));
+            first += rows;
+        }
+        [all, down(stream, &hist), down(stream, &state)]
+    }
+}
+
+#[test]
+fn the_recurrent_layer_matches_and_a_pass_resumes_another() {
+    let Some(device) = device() else {
+        return;
+    };
+    let mut rng = Xorshift64Star::new(54);
+    for (rows, heads, floor) in [(1, 24, 0.0), (2, 3, -0.05), (65, 24, 0.0)] {
+        let x = Recurrent::new(&mut rng, rows, heads);
+        let hist = rng.vec_f32(3 * heads * DELTA_RECORD, -2.0, 2.0);
+        let start = rng.vec_f32(heads * DELTA_KEY * DELTA_VALUE, -1.0, 1.0);
+        let mut state = start.clone();
+        let (out, next) = x.reference(rows, floor, &hist, &mut state);
+        let whole = x.device(&device, &[rows], floor, &hist, &start);
+        check("delta output", &whole[0], &out, 3e-6);
+        assert_eq!(whole[1], next, "the history is the inputs' own bits");
+        check("delta state", &whole[2], &state, 3e-6);
+        if rows == 65 {
+            // The same bits however the rows are cut, down to passes
+            // shorter than the convolution.
+            let parts = x.device(&device, &[1, 2, 1, 28, 33], floor, &hist, &start);
+            assert!(parts == whole, "a pass did not resume another");
+        }
+    }
+}
+
+#[test]
+fn the_gated_norm_matches() {
+    let Some((stream, k)) = device() else {
+        return;
+    };
+    let mut rng = Xorshift64Star::new(55);
+    let (rows, heads) = (9, 24);
+    let n = heads * DELTA_VALUE;
+    let x = rng.vec_f32(rows * n, -2.0, 2.0);
+    let gate = rng.vec_f32(rows * n, -5.0, 5.0);
+    let norm = rng.vec_f32(n, 0.0, 2.0);
+    let want: Vec<f32> = x
+        .chunks(DELTA_VALUE)
+        .zip(gate.chunks(DELTA_VALUE))
+        .zip(norm.chunks(DELTA_VALUE).cycle())
+        .flat_map(|((x, g), w)| {
+            let gated: Vec<f32> = x.iter().zip(g).map(|(x, g)| x * silu(*g)).collect();
+            rms_norm(&gated, w, 1e-5)
+        })
+        .collect();
+    let mut half = Cuda::alloc_zeros::<u16>(&stream, rows * n).unwrap();
+    let mut full = Cuda::alloc_zeros::<f32>(&stream, rows * n).unwrap();
+    let (x, gate, norm) = (up(&stream, &x), up(&stream, &gate), up(&stream, &norm));
+    k.gated_norm(
+        &stream,
+        &x,
+        &gate,
+        &norm,
+        Some(&mut half),
+        Some(&mut full),
+        None,
+        rows,
+        heads,
+        1e-5,
+    )
+    .unwrap();
+    let full = down(&stream, &full);
+    check("gated norm", &full, &want, 2e-6);
+    for (h, f) in down(&stream, &half).iter().zip(&full) {
+        assert_eq!(from_f16_bits(*h), from_f16_bits(to_f16_bits(*f)));
+    }
+}

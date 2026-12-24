@@ -29,3 +29,4 @@ pub use attention::{
 pub use kernels::{HEAD_DIM, MAX_ROW, MAX_TOP_K, MuseKernels, top_k_scratch};
 pub use products::{GEMV_MAX_ROWS, GEMV_ROWS, MMA_MAX_ROWS};
 pub use shape::{Act22, Act22Host, AttnShape, Gate, MuseWeight, QkShape, QkvLayout};
+pub(super) use shape::{need_planes, push_planes};

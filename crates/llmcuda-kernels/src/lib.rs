@@ -60,6 +60,7 @@ pub mod moe;
 pub mod mrope;
 pub mod muse;
 pub mod muse_vision;
+pub mod nemochonk;
 pub mod norm;
 pub mod quant;
 pub mod qwen4;

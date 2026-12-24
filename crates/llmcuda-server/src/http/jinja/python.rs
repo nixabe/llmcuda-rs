@@ -46,6 +46,23 @@ impl serde_json::ser::Formatter for PromptJsonFormatter {
     ) -> std::io::Result<()> {
         writer.write_all(b": ")
     }
+
+    fn write_f64<W: std::io::Write + ?Sized>(
+        &mut self,
+        writer: &mut W,
+        value: f64,
+    ) -> std::io::Result<()> {
+        writer.write_all(float(serde_json::json!(value).to_string()).as_bytes())
+    }
+}
+
+/// `text`, a number as serde_json writes it, with the exponent as Python and
+/// llama.cpp write it: two digits at least, `1e-07`.
+fn float(text: String) -> String {
+    match text.split_once("e-") {
+        Some((digits, exponent)) if exponent.len() == 1 => format!("{digits}e-0{exponent}"),
+        _ => text,
+    }
 }
 
 /// Default JSON spelling observed in llama.cpp's `/apply-template` output.
@@ -137,6 +154,7 @@ fn write_json(value: &Value, sort: bool, item: &str, key: &str, out: &mut String
             }
             out.push('}');
         }
+        Value::Number(number) => out.push_str(&float(number.to_string())),
         scalar => out.push_str(&scalar.to_string()),
     }
 }

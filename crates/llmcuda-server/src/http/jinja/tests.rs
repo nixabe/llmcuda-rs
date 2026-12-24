@@ -424,6 +424,15 @@ fn prompt_json_matches_minja_spacing_without_html_escaping() {
             .expect("renders"),
         r#"{"name": "read", "description": "台北 <tag> & a,b:c", "enum": ["a", "b"], "required": true}"#,
     );
+    // The exponent has two digits, with chosen separators too.
+    let source = "{{ [1e-7, 1e-10, 2.5] | tojson }}{{ [1e-7] | tojson(separators=(',', ':')) }}";
+    let template = ChatTemplate::compile(source.to_owned()).expect("compiles");
+    assert_eq!(
+        template
+            .render(&Conversation::default(), false)
+            .expect("renders"),
+        "[1e-07, 1e-10, 2.5][1e-07]",
+    );
     let template =
         ChatTemplate::compile("{{ {'a': 1} | tojson(indent=2) }}".to_owned()).expect("compiles");
     assert_eq!(

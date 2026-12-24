@@ -538,6 +538,25 @@ impl Qwen4Pass {
         Ok(())
     }
 
+    /// A piece of a prompt, by [`Self::run`] or, of several passes,
+    /// [`Self::run_group`]. `_logits` says whether its last position's
+    /// logits are read, and is ignored: the HIP forward leaves out what only
+    /// they read, and this one runs every piece whole.
+    pub fn run_piece(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &Qwen4Model,
+        state: &mut Qwen4State,
+        tokens: &[u32],
+        _logits: bool,
+    ) -> Result<(), Qwen4Error> {
+        if tokens.len() > self.tokens {
+            self.run_group(stream, model, state, tokens)
+        } else {
+            self.run(stream, model, state, tokens)
+        }
+    }
+
     /// Room for [`Self::run_group`]: nothing here, which runs a group one
     /// pass at a time.
     pub fn reserve_group(

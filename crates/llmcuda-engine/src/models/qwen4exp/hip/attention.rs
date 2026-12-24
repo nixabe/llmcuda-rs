@@ -10,11 +10,18 @@ use super::{AttnWeights, INDEX_SCORE_ROWS, Input, Qwen4Error, Qwen4State, Run, e
 impl Run<'_> {
     /// A gated attention layer from `mixed` into `block_out`, with its
     /// indexer.
+    ///
+    /// Without `output`, only what the sequence keeps of it: the indexer's
+    /// block keys and open block, and the keys' and values' cache rows.
+    /// The indexer's queries and selection, the attention's queries and
+    /// gates, the read and the output projection make `block_out` alone,
+    /// and it is left as it was.
     pub(super) fn attention(
         &mut self,
         w: &AttnWeights,
         state: &mut Qwen4State,
         slot: usize,
+        output: bool,
     ) -> Result<(), Qwen4Error> {
         let (t, m) = (self.t, self.m);
         let (ix, n) = (m.indexer, m.streams.hidden);
@@ -55,7 +62,7 @@ impl Run<'_> {
             )
             .map_err(err)?;
         let sparse = !ix.is_dense(pos + t - 1);
-        if sparse {
+        if sparse && output {
             let visible = ix.visible(pos + t - 1);
             if visible > self.s.index_stride {
                 return Err(err(format!(
@@ -120,7 +127,12 @@ impl Run<'_> {
         self.mark("indexer")?;
 
         // --- attention ------------------------------------------------------
-        self.product(&w.q, &input, t, self.a(&self.s.qfull))?;
+        // `qk_prep` launches a block a head: of no query heads, the cache
+        // rows' alone.
+        let query_heads = if output { qh } else { 0 };
+        if output {
+            self.product(&w.q, &input, t, self.a(&self.s.qfull))?;
+        }
         self.product(&w.k, &input, t, self.a(&self.s.kraw))?;
         self.product(&w.v, &input, t, self.a(&self.s.vraw))?;
         let (kc, vc) = &state.kv[slot];
@@ -137,7 +149,7 @@ impl Run<'_> {
                 self.a(kc),
                 self.a(vc),
                 t,
-                (qh, kvh, d),
+                (query_heads, kvh, d),
                 a.rope_dim as usize,
                 m.rope_theta,
                 m.eps,
@@ -147,8 +159,11 @@ impl Run<'_> {
                 rows_mrope,
             )
             .map_err(err)?;
-        let rows = if sparse { ix.max_rows_read() } else { pos + t };
         self.mark("attn proj")?;
+        if !output {
+            return Ok(());
+        }
+        let rows = if sparse { ix.max_rows_read() } else { pos + t };
         let splits = GqKernels::attention_splits(t, rows);
         self.k
             .gq

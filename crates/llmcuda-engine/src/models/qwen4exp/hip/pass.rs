@@ -9,8 +9,8 @@ use llmcuda_hip::{HipBuffer, HipDevice, HipStream};
 use llmcuda_model::config::LayerKind;
 
 use super::{
-    MAX_GROUP, MMA_MIN_EXPERT_POSITIONS, Profile, Qwen4Error, Qwen4Model, Qwen4Pass, Qwen4State,
-    Run, Scratch, Waypoint, err,
+    Logits, MAX_GROUP, MMA_MIN_EXPERT_POSITIONS, Profile, Qwen4Error, Qwen4Model, Qwen4Pass,
+    Qwen4State, Run, Scratch, Waypoint, err,
 };
 
 impl Qwen4Pass {
@@ -191,7 +191,7 @@ impl Qwen4Pass {
         Ok(state)
     }
 
-    /// The logits of the last position of the last pass.
+    /// The logits of the last position of the last run that made them.
     pub fn logits(&self) -> &HipBuffer<f32> {
         &self.logits
     }
@@ -206,7 +206,7 @@ impl Qwen4Pass {
         state: &mut Qwen4State,
         tokens: &[u32],
     ) -> Result<(), Qwen4Error> {
-        self.run_inner(stream, model, state, tokens, None, &mut |_, _, _| {}, true)
+        self.run_piece(stream, model, state, tokens, true)
     }
 
     /// Run `tokens` — a whole number of [`Self::tokens`], at most
@@ -226,18 +226,41 @@ impl Qwen4Pass {
         state: &mut Qwen4State,
         tokens: &[u32],
     ) -> Result<(), Qwen4Error> {
-        self.run_inner(stream, model, state, tokens, None, &mut |_, _, _| {}, true)
+        self.run_piece(stream, model, state, tokens, true)
     }
 
-    /// [`Self::run_group`], marking each stage's end in `profile`.
-    pub fn run_group_profiled(
+    /// A piece of a prompt, as [`Self::run`] takes it or, of several
+    /// passes, [`Self::run_group`]. With `logits`, those of its last
+    /// position are left in [`Self::logits`]. Without, as for every piece
+    /// but a prompt's last, [`Self::logits`] is left as it was, and what
+    /// only they read is not run: the head, and all of the last layer that
+    /// the sequence does not keep. The state is the same bits either way.
+    pub fn run_piece(
         &mut self,
         stream: &Arc<HipStream>,
         model: &Qwen4Model,
         state: &mut Qwen4State,
         tokens: &[u32],
+        logits: bool,
+    ) -> Result<(), Qwen4Error> {
+        self.run_piece_profiled(stream, model, state, tokens, logits, None)
+    }
+
+    /// [`Self::run_piece`], marking each stage's end in `profile`.
+    pub fn run_piece_profiled(
+        &mut self,
+        stream: &Arc<HipStream>,
+        model: &Qwen4Model,
+        state: &mut Qwen4State,
+        tokens: &[u32],
+        logits: bool,
         profile: Option<&mut Profile>,
     ) -> Result<(), Qwen4Error> {
+        let logits = if logits {
+            Logits::Last
+        } else {
+            Logits::Nothing
+        };
         self.run_inner(
             stream,
             model,
@@ -245,7 +268,7 @@ impl Qwen4Pass {
             tokens,
             profile,
             &mut |_, _, _| {},
-            true,
+            logits,
         )
     }
 
@@ -278,7 +301,7 @@ impl Qwen4Pass {
         tokens: &[u32],
         on: Waypoint<'_>,
     ) -> Result<(), Qwen4Error> {
-        self.run_inner(stream, model, state, tokens, None, on, true)
+        self.run_inner(stream, model, state, tokens, None, on, Logits::Last)
     }
 
     /// [`Self::run`], marking each stage's end in `profile` when given one.
@@ -290,20 +313,12 @@ impl Qwen4Pass {
         tokens: &[u32],
         profile: Option<&mut Profile>,
     ) -> Result<(), Qwen4Error> {
-        self.run_inner(
-            stream,
-            model,
-            state,
-            tokens,
-            profile,
-            &mut |_, _, _| {},
-            true,
-        )
+        self.run_piece_profiled(stream, model, state, tokens, true, profile)
     }
 
-    /// `kept` says the tokens are the sequence's for good: the MTP block is
-    /// then given them too. Without it every row's logits are left in
-    /// `row_logits`, which the caller has made.
+    /// Every run's body. For [`Logits::EveryRow`] the caller has made
+    /// `row_logits`; of any other the tokens are the sequence's for good,
+    /// and the MTP block is given them too.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run_inner(
         &mut self,
@@ -313,7 +328,7 @@ impl Qwen4Pass {
         tokens: &[u32],
         profile: Option<&mut Profile>,
         on: Waypoint<'_>,
-        kept: bool,
+        logits: Logits,
     ) -> Result<(), Qwen4Error> {
         let t = self.tokens;
         let group = tokens.len() / t;
@@ -360,8 +375,8 @@ impl Qwen4Pass {
             on,
         };
         run.mark("start")?;
-        run.forward(state, tokens, &mut self.logits, kept)?;
-        if !kept {
+        run.forward(state, tokens, &mut self.logits, logits)?;
+        if logits == Logits::EveryRow {
             let rows = self.row_logits.as_ref().expect("made by run_rows");
             run.head_rows(rows)?;
         }

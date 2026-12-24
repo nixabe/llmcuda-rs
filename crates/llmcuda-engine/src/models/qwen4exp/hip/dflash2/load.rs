@@ -36,6 +36,13 @@ impl Qwen4Model {
         self.taps.is_some()
     }
 
+    /// Whether the passes run now keep features of layer `l`.
+    pub(crate) fn taps_layer(&self, l: usize) -> bool {
+        self.taps
+            .as_ref()
+            .is_some_and(|t| t.wanted.get() && t.layers.contains(&l))
+    }
+
     /// Keep, or stop keeping, a feature row a position of the passes run
     /// from here on: what [`Dflash2::inject`] reads. Without a drafter
     /// there is nothing to keep.

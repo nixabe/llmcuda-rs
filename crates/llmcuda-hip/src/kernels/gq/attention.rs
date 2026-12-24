@@ -38,6 +38,8 @@ impl GqKernels {
     /// `qfull` is `[tokens][q_heads][2 * head_dim]`, `kraw` and `vraw`
     /// `[tokens][kv_heads][head_dim]`, the norms `head_dim`, `q`
     /// `[tokens][q_heads][head_dim]`; the caches hold `slot0 + tokens` rows.
+    /// With `q_heads` zero, `qfull` and `q` are not touched and the cache
+    /// rows are the same.
     #[allow(clippy::too_many_arguments)]
     pub fn qk_prep(
         &self,

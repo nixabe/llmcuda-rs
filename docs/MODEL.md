@@ -1186,7 +1186,10 @@ over that, so a step's attention does not grow with the context.
   of one pass, up to eight; a request generates the tokens it generates
   alone. The HIP build holds a pass at every power of two up to 512 rows,
   runs the widest in groups of up to four, layer by layer, and steps its
-  sequences one after another. Tokens are chosen on the host, greedy or
+  sequences one after another; there a piece of a prompt before its last
+  makes no logits and stops the last layer at what the sequence keeps of
+  it, its cache rows and its indexer's keys, unless the MTP block is to
+  read that layer's residual. Tokens are chosen on the host, greedy or
   sampled, grammar first. A sequence that drafts or has images steps alone.
 - **Prefix reuse** has two forms. A sequence that ends stays on the device,
   and what its state overwrites as it advances — each Gated DeltaNet

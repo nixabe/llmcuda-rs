@@ -93,7 +93,7 @@ impl Qwen4ExpRuntime {
 
     /// Run `tokens` through the pass built for exactly that many — or for a
     /// whole fraction of them, as a group — and when `choose`, pick the
-    /// token that follows them.
+    /// token that follows them. Without, no logits are asked of the pass.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn advance(
         stream: &Arc<Stream>,
@@ -108,11 +108,7 @@ impl Qwen4ExpRuntime {
     ) -> Result<Option<i32>, RuntimeError> {
         pass_tokens.clear();
         pass_tokens.extend(tokens.iter().map(|&t| t as u32));
-        if tokens.len() > pass.tokens() {
-            pass.run_group(stream, model, &mut seq.state, pass_tokens)?;
-        } else {
-            pass.run(stream, model, &mut seq.state, pass_tokens)?;
-        }
+        pass.run_piece(stream, model, &mut seq.state, pass_tokens, choose)?;
         if !choose {
             return Ok(None);
         }

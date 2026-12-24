@@ -9,10 +9,12 @@
 //! n-gram state are all on the path.
 //!
 //! Needs the model (`LLMCUDA_QWEN4_MODEL`, the first shard) and a HIP
-//! device; skips without either. The prompt is short, so every attention
-//! layer reads every earlier position: the indexer's block selection is not
-//! exercised here (`llmcuda-hip`'s `gq_differential` holds the sparse
-//! attention kernel to its reference).
+//! device; skips without either. The prompts held to the reference are
+//! short, so every attention layer reads every earlier position: the
+//! indexer's block selection is not held to it here (`llmcuda-hip`'s
+//! `gq_differential` holds the sparse attention kernel to its reference).
+//! The one test deep enough to read sparsely compares the forward with
+//! itself (`a_piece_without_logits_leaves_the_same_state`).
 //!
 //! ## What agreement means here
 //!
@@ -522,6 +524,132 @@ fn a_group_is_its_passes_one_after_another() {
             r.max_abs_error
         );
         assert_eq!(logits, same, "the logits after {at} positions differ");
+    }
+}
+
+/// A prompt prefilled as the server does it (`Qwen4Pass::run_piece`, logits
+/// asked of the last piece alone, whose others stop the last layer at what
+/// the sequence keeps) against one whose every piece was asked for them:
+/// the last piece's logits and the steps after it are the same bit for bit.
+///
+/// Deep enough that the later pieces, and every step, choose the blocks
+/// they read, by the keys the last layer's indexer was left. In groups, in
+/// passes alone and in passes narrow enough for the vector dots and the
+/// one-row recurrence. Then again with the MTP block loaded, which reads
+/// the residual the last layer leaves: a chain of its drafts is the same.
+#[test]
+fn a_piece_without_logits_leaves_the_same_state() {
+    let _device = DEVICE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(file) = qwen4_common::model() else {
+        return;
+    };
+    let Ok(ctx) = Hip::open(0) else {
+        println!("SKIPPED: no HIP device");
+        return;
+    };
+    let (file, stream) = (Arc::new(file), Hip::default_stream(&ctx));
+    let token = |i: usize| ((i * 7919 + 13) % 150_000) as u32;
+    for mtp in [false, true] {
+        let loaded =
+            Qwen4Model::load_serving(&ctx, &stream, &file, EngramPlacement::Mapped, None, 6, mtp);
+        let model = match loaded {
+            Ok(model) => model,
+            Err(error) if mtp => {
+                println!("SKIPPED with the MTP block, which does not load: {error}");
+                return;
+            }
+            Err(error) => panic!("the model loads: {error}"),
+        };
+        let vocab = model.config().vocab_size as usize;
+        let ix = model.indexer();
+        // Rows a pass, and passes a piece: groups past the last position
+        // that reads every one before it, then narrower and narrower.
+        let (wide, group) = (512usize, 4usize);
+        let mut cut = vec![(wide, group); ix.keep * ix.block / (wide * group) + 1];
+        cut.extend([(wide, 2), (wide, 1), (32, 1), (8, 1), (1, 1), (32, 1)]);
+        let depth: usize = cut.iter().map(|(rows, passes)| rows * passes).sum();
+        let steps = 4;
+        let max_seq = depth + steps;
+        assert!(!ix.is_dense(depth - 1), "the prompt ends reading sparsely");
+
+        let mut passes = [wide, 32, 8, 1].map(|rows| {
+            let pass = Qwen4Pass::new(&ctx, &stream, &model, rows).expect("a pass");
+            (rows, pass)
+        });
+        let widest = &mut passes[0].1;
+        widest
+            .reserve(&stream, &model, max_seq)
+            .expect("indexer scratch");
+        widest
+            .reserve_group(&stream, &model, group)
+            .expect("group room");
+        let read = |logits: &_| {
+            let mut got = vec![0.0f32; vocab];
+            Hip::copy_to_host(&stream, logits, 0, &mut got).expect("read back");
+            Hip::synchronize(&stream).expect("the device finishes");
+            assert!(got.iter().all(|v| v.is_finite()), "non-finite logits");
+            got
+        };
+        // The last piece's logits, two links' of a chain, a step's each.
+        let mut run = |every_piece: bool| {
+            let mut state = passes[0]
+                .1
+                .new_state(&stream, &model, max_seq)
+                .expect("a sequence");
+            assert_eq!(state.mtp_live(), mtp);
+            let mut out = Vec::new();
+            let mut at = 0;
+            for &(rows, group) in &cut {
+                let piece: Vec<u32> = (at..at + rows * group).map(token).collect();
+                at += piece.len();
+                let (_, pass) = passes
+                    .iter_mut()
+                    .find(|(width, _)| *width == rows)
+                    .expect("a pass of each width");
+                let last = at == depth;
+                pass.run_piece(&stream, &model, &mut state, &piece, every_piece || last)
+                    .expect("the piece runs");
+                if last {
+                    out.push(("the prompt's last position", read(pass.logits())));
+                }
+            }
+            let (_, step) = passes.last_mut().expect("the one-row pass");
+            if mtp {
+                for link in 0..2 {
+                    step.draft(&stream, &model, &mut state, token(depth + link), link)
+                        .expect("the link runs");
+                    out.push(("a draft", read(step.logits())));
+                }
+                step.end_draft(&stream, &mut state).expect("the chain ends");
+            }
+            for p in depth..max_seq {
+                step.run(&stream, &model, &mut state, &[token(p)])
+                    .expect("the step runs");
+                out.push(("a step", read(step.logits())));
+            }
+            out
+        };
+        let whole = run(true);
+        let skipped = run(false);
+        assert_eq!(whole.len(), skipped.len());
+        for (i, ((what, got), (_, want))) in skipped.iter().zip(&whole).enumerate() {
+            let differ = got
+                .iter()
+                .zip(want)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            assert_eq!(
+                differ, 0,
+                "output {i}, {what}: logits differ, MTP block {mtp}"
+            );
+        }
+        println!(
+            "{depth} positions in {} pieces, {} outputs after them, MTP block {mtp}: the same bits",
+            cut.len(),
+            whole.len()
+        );
     }
 }
 

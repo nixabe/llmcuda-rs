@@ -120,6 +120,54 @@ fn gated_attention_matches_the_reference() {
                 )
                 .unwrap();
         }
+        // Of no query heads, the same cache rows and no query: how a layer
+        // whose output nothing reads is run.
+        {
+            let kc_alone = Hip::alloc_zeros::<u8>(&stream, total * row_bytes).unwrap();
+            let vc_alone = Hip::alloc_zeros::<u8>(&stream, total * row_bytes).unwrap();
+            let untouched = Hip::alloc_zeros::<f32>(&stream, total * qh * d).unwrap();
+            let triples: Vec<i32> = (0..total)
+                .flat_map(|p| {
+                    let at = place(p, true);
+                    [at.t as i32, at.h as i32, at.w as i32]
+                })
+                .collect();
+            let d_triples = Hip::upload(&stream, &triples).unwrap();
+            kernels
+                .qk_prep(
+                    &stream,
+                    Span::of(&dqf, &stream),
+                    Span::of(&dkr, &stream),
+                    Span::of(&dvr, &stream),
+                    Span::of(&dqn, &stream),
+                    Span::of(&dkn, &stream),
+                    Span::of(&untouched, &stream),
+                    Span::of(&kc_alone, &stream),
+                    Span::of(&vc_alone, &stream),
+                    total,
+                    (0, kvh, d),
+                    rope_dim,
+                    theta,
+                    eps,
+                    0,
+                    0,
+                    q8,
+                    images.then(|| Mrope {
+                        triples: Span::of(&d_triples, &stream),
+                        sections: [11, 11, 10],
+                    }),
+                )
+                .unwrap();
+            for (what, alone, beside) in [("keys", &kc_alone, &kc), ("values", &vc_alone, &vc)] {
+                assert!(
+                    Hip::download(&stream, alone).unwrap()
+                        == Hip::download(&stream, beside).unwrap(),
+                    "cached {what} without the queries, {total} positions, q8 {q8}"
+                );
+            }
+            let queries = Hip::download(&stream, &untouched).unwrap();
+            assert!(queries.iter().all(|&v| v == 0.0), "no query is written");
+        }
         // The reference's rotated queries and keys, and the caches as stored.
         let mut q = vec![0f32; total * qh * d];
         let mut k = vec![0f32; total * kvh * d];

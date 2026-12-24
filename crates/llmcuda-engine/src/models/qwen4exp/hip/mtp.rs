@@ -40,7 +40,7 @@ use llmcuda_hip::Hip;
 use llmcuda_hip::{HipBuffer, HipStream};
 use llmcuda_model::weights::Role;
 
-use super::{Mat, MixerWeights, Qwen4Error, Qwen4Model, Qwen4Pass, Qwen4State, Run, err};
+use super::{Logits, Mat, MixerWeights, Qwen4Error, Qwen4Model, Qwen4Pass, Qwen4State, Run, err};
 
 /// What the block reads besides a layer's weights, which are held with the
 /// trunk's at index `num_layers`.
@@ -200,7 +200,15 @@ impl Qwen4Pass {
             return Err(err("a window is one pass"));
         }
         self.prepare_rows(stream, model)?;
-        self.run_inner(stream, model, state, tokens, None, &mut |_, _, _| {}, false)
+        self.run_inner(
+            stream,
+            model,
+            state,
+            tokens,
+            None,
+            &mut |_, _, _| {},
+            Logits::EveryRow,
+        )
     }
 
     /// Make [`Self::row_logits`], `tokens` rows of logits, if

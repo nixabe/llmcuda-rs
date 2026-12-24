@@ -9,8 +9,8 @@ use llmcuda_hip::kernels::qwen4::Streams;
 use llmcuda_model::weights::Role;
 
 use super::{
-    Copied, DOWN_PASSES, Input, MMA_MIN_COLUMNS, MMA_MIN_ROWS, Mat, Mixer, MixerWeights, NO_LAYER,
-    Qwen4Error, Qwen4Model, Qwen4State, Run, Scratch, err,
+    Copied, DOWN_PASSES, Input, Logits, MMA_MIN_COLUMNS, MMA_MIN_ROWS, Mat, Mixer, MixerWeights,
+    NO_LAYER, Qwen4Error, Qwen4Model, Qwen4State, Run, Scratch, err,
 };
 
 impl Run<'_> {
@@ -135,13 +135,17 @@ impl Run<'_> {
     /// caches, indexer keys, n-gram history), which a layer sees in pass
     /// order; what a group saves is the work done once a layer: its
     /// passes' routed experts run together (`ffn.rs`), and a host-memory
-    /// layer's experts are copied in once. The logits are the last pass's.
+    /// layer's experts are copied in once. [`Logits::Last`] are the last
+    /// pass's, into `out`.
+    ///
+    /// With [`Logits::Nothing`] the head is not run, nor of the last layer
+    /// anything but what the sequence keeps ([`Self::layer_block`]).
     pub(super) fn forward(
         &mut self,
         state: &mut Qwen4State,
         tokens: &[u32],
-        logits: &mut HipBuffer<f32>,
-        kept: bool,
+        out: &mut HipBuffer<f32>,
+        logits: Logits,
     ) -> Result<(), Qwen4Error> {
         let (t, m) = (self.t, self.m);
         let group = tokens.len() / t;
@@ -197,9 +201,17 @@ impl Run<'_> {
         // The n-gram window looks back past a pass's start: for a later
         // pass of the group, at the end of the pass before it.
         let keep = m.engram.as_ref().map_or(0, |e| e.config.ngram as usize - 1);
+        // The residual the last layer leaves is the head's, and a live MTP
+        // block's, which is given it for every row. A layer a drafter taps
+        // runs whole too, though its tap is taken before its block. One
+        // answer for all of a group: its passes' routed experts are one
+        // product.
+        let last_layer = m.config.num_layers as usize - 1;
+        let output_read = logits != Logits::Nothing || state.mtp_live() || m.taps_layer(last_layer);
         let (mut gdn_slot, mut attn_slot) = (0usize, 0usize);
         for layer in 0..m.config.num_layers {
             let l = layer as usize;
+            let state_only = l == last_layer && !output_read;
             // Every pass up to its routing, then the routed experts of the
             // passes together, then every pass's mixture.
             for g in 0..group {
@@ -211,9 +223,16 @@ impl Run<'_> {
                 }
                 swap(self.s, g);
                 let piece = &tokens[g * t..(g + 1) * t];
-                let ran = self.layer_first(state, piece, l, gdn_slot, attn_slot, g);
+                let ran = if state_only {
+                    self.layer_block(state, piece, l, gdn_slot, attn_slot, false)
+                } else {
+                    self.layer_first(state, piece, l, gdn_slot, attn_slot, g)
+                };
                 swap(self.s, g);
                 ran?;
+            }
+            if state_only {
+                break;
             }
             self.ffn_gate_up(&m.moe[l], l, group)?;
             for first in (0..group).step_by(DOWN_PASSES) {
@@ -235,16 +254,21 @@ impl Run<'_> {
         }
 
         // --- the head -----------------------------------------------------
-        let last = group - 1;
-        swap(self.s, last);
-        // A window's rows are all projected after this (`head_rows`), its
-        // last among them.
-        let head = self.head(kept.then_some(logits));
-        swap(self.s, last);
-        head?;
+        if logits == Logits::Nothing {
+            // The end of the last layer's combine, which the head marks.
+            self.mark("mixers")?;
+        } else {
+            let last = group - 1;
+            swap(self.s, last);
+            // A window's rows are all projected after this (`head_rows`),
+            // its last among them.
+            let head = self.head((logits == Logits::Last).then_some(out));
+            swap(self.s, last);
+            head?;
+        }
 
         // --- the MTP block, given what the trunk has just kept --------------
-        if kept && state.mtp_live() {
+        if logits != Logits::EveryRow && state.mtp_live() {
             for g in 0..group {
                 self.pass = g;
                 swap(self.s, g);
@@ -319,6 +343,36 @@ impl Run<'_> {
         at: usize,
     ) -> Result<(), Qwen4Error> {
         let m = self.m;
+        self.layer_block(state, tokens, l, gdn_slot, attn_slot, true)?;
+        // The block's output into the residual, in the launch that
+        // normalizes it for the second mixer.
+        self.mix(&m.mixers[l][1], true)?;
+        (self.on)("hc_combine", l, &self.s.residual);
+        (self.on)("hc_mixed", l, &self.s.mixed);
+        self.mark("mixers")?;
+        self.ffn_route(&m.moe[l], at)
+    }
+
+    /// Layer `l` up to its block's output: the n-gram embedding where it is
+    /// this layer's, the first mixer, a drafter's tap, and the block.
+    ///
+    /// Without `output` nothing past the block will read this layer, and it
+    /// is run for what the sequence keeps: the first mixer still, whose
+    /// `mixed` rows are what every projection of the block reads, and of an
+    /// attention block its cache rows and its indexer's keys
+    /// ([`Self::attention`]). A Gated DeltaNet block runs whole: only its
+    /// output norm and projection could go, and the model's last layer is
+    /// an attention layer.
+    fn layer_block(
+        &mut self,
+        state: &mut Qwen4State,
+        tokens: &[u32],
+        l: usize,
+        gdn_slot: usize,
+        attn_slot: usize,
+        output: bool,
+    ) -> Result<(), Qwen4Error> {
+        let m = self.m;
         if let Some(e) = m.engram.as_ref().filter(|e| e.config.layer as usize == l) {
             self.engram(e, state, tokens)?;
             self.mark("engram")?;
@@ -335,18 +389,14 @@ impl Run<'_> {
                 self.mark("gdn out")?;
             }
             Mixer::Attn(w) => {
-                self.attention(w, state, attn_slot)?;
-                (self.on)("attn_output", l, &self.s.block_out);
-                self.mark("attn out")?;
+                self.attention(w, state, attn_slot, output)?;
+                if output {
+                    (self.on)("attn_output", l, &self.s.block_out);
+                    self.mark("attn out")?;
+                }
             }
         }
-        // The block's output into the residual, in the launch that
-        // normalizes it for the second mixer.
-        self.mix(&m.mixers[l][1], true)?;
-        (self.on)("hc_combine", l, &self.s.residual);
-        (self.on)("hc_mixed", l, &self.s.mixed);
-        self.mark("mixers")?;
-        self.ffn_route(&m.moe[l], at)
+        Ok(())
     }
 
     /// The rest of layer `l` after its routed experts: the mixture, into

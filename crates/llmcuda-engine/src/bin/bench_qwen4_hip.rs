@@ -8,7 +8,10 @@
 //! ```
 //!
 //! Prefills `depth` positions in passes of `pass` (default 4096 in 512),
-//! then decodes `steps` single positions (default 64) after them. Token ids
+//! then decodes `steps` single positions (default 64) after them. The
+//! logits of the last pass, or group of them, are asked for and no
+//! other's, as the server asks for a prompt's (`Qwen4Pass::run_piece`), so
+//! a prefill in one piece is the last alone. Token ids
 //! are arbitrary but fixed by `--seed` (default 0): a run with a new seed
 //! reads n-gram table rows no earlier run read, so a mapped table is read
 //! cold. The sequence is allocated for `depth + 2 *
@@ -17,7 +20,7 @@
 //! server's option of that name, and so do `--host-expert-cache` (0 here
 //! unless given) and `--engram-table`. `--group N`
 //! runs the prefill's passes N at a time layer by layer
-//! (`Qwen4Pass::run_group`), as the server does with a grant of several;
+//! (`Qwen4Pass::run_group`'s way), as the server does with a grant of several;
 //! a line a group. The last step's logits are hashed by their bits at the
 //! end, so runs that must agree can be held to it. `--windows N` then times N
 //! passes of every width from 1 to 32 rows with a row of logits each
@@ -176,12 +179,10 @@ fn main() {
     for p in 0..depth / span {
         let ids: Vec<u32> = (p * span..(p + 1) * span).map(token).collect();
         profile.clear();
-        if group > 1 {
-            prefill.run_group_profiled(&stream, &model, &mut state, &ids, Some(&mut profile))
-        } else {
-            prefill.run_profiled(&stream, &model, &mut state, &ids, Some(&mut profile))
-        }
-        .expect("the pass runs");
+        let last = (p + 1) * span == depth;
+        prefill
+            .run_piece_profiled(&stream, &model, &mut state, &ids, last, Some(&mut profile))
+            .expect("the pass runs");
         let totals = profile.totals().expect("the events complete");
         let ms: f32 = totals.iter().map(|(_, ms)| ms).sum();
         info!(

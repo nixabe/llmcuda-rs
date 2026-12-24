@@ -660,6 +660,20 @@ pub type Waypoint<'a> = &'a mut dyn FnMut(&str, usize, &HipBuffer<f32>);
 
 const NO_LAYER: usize = usize::MAX;
 
+/// Which logits are read of the positions a run takes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Logits {
+    /// The last position's.
+    Last,
+    /// None: a piece of a prompt before its last, run for what the
+    /// sequence keeps of it.
+    Nothing,
+    /// Every position's, into `row_logits`: a window, whose tokens may not
+    /// all be the sequence's for good, so that the MTP block is not given
+    /// them yet.
+    EveryRow,
+}
+
 /// A pass over exactly `tokens` positions.
 pub struct Qwen4Pass {
     tokens: usize,

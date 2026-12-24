@@ -7,7 +7,7 @@ use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream};
 use llmcuda_backend::{Backend, DeviceAddress, KernelLaunch, LaunchDims, PushArg};
 
 use super::layer::{LayerCaches, PassView};
-use super::{HeadStack, Hy4Error, LATENT, NOPE, POOL, ROPE, ROW, RowFormat, VALUE, need};
+use super::{HeadStack, Hy4Error, LATENT, NOPE, POOL, ROPE, ROW, RowFormat, VALUE, WINDOW, need};
 use crate::backend::Cuda;
 
 pub(super) const SRC: &str = concat!(
@@ -18,12 +18,15 @@ pub(super) const SRC: &str = concat!(
     include_str!("pick.cuh"),
     include_str!("deep.cuh"),
     include_str!("attn.cuh"),
+    include_str!("wide.cuh"),
 );
 
 /// Threads of a per-head projection's block. Mirrors `HY_HEADS_WARPS`.
 const HEADS_THREADS: u32 = 256;
 /// Threads of an attention block. Mirrors `HY_ATTN_WARPS`.
 const ATTN_THREADS: u32 = 288;
+/// Threads of a wide window block. Mirrors `HY_WIDE_WARPS`.
+const WIDE_THREADS: u32 = 256;
 /// Floats of an attention partial.
 pub(super) const PARTIAL: usize = LATENT + 2;
 
@@ -62,6 +65,8 @@ pub struct Hy4Kernels {
     /// By [`RowFormat`], then sixteen heads a block or thirty-two.
     attn: [[CudaFunction; 2]; 2],
     merge: CudaFunction,
+    /// Thirty-two heads a block, and sixty-four.
+    wide: [CudaFunction; 2],
     pub(super) pools_and_ring: CudaFunction,
     pub(super) pools: CudaFunction,
     pub(super) ring: CudaFunction,
@@ -110,6 +115,7 @@ impl Hy4Kernels {
                 [kernel("hy4_attn_u1_q8")?, kernel("hy4_attn_u2_q8")?],
             ],
             merge: kernel("hy4_attn_merge")?,
+            wide: [kernel("hy4_wide_u2")?, kernel("hy4_wide_u4")?],
             pools_and_ring: kernel("hy4_pools_and_ring")?,
             pools: kernel("hy4_pools")?,
             ring: kernel("hy4_ring")?,
@@ -266,6 +272,13 @@ impl Hy4Kernels {
             let partials = a.rows * a.heads * splits;
             need("attention partials", part.len(), partials * PARTIAL)?;
         }
+        if a.pass_rows > NARROW_ROWS
+            && window == WINDOW
+            && caches.format == RowFormat::Half
+            && a.window_from == DeviceAddress::from_raw(0)
+        {
+            return self.attend_wide(stream, a, caches, sinks);
+        }
         let wide = usize::from(a.heads > 16);
         let (h, w, ring) = (a.heads as i32, window as i32, caches.ring as i32);
         let mut b = Cuda::launch(stream, &self.attn[format_index(caches.format)][wide]);
@@ -293,6 +306,35 @@ impl Hy4Kernels {
             // SAFETY: the partials were just written for this grid.
             unsafe { b.launch(dims((a.heads, a.rows, 1), 128)) }?;
         }
+        Ok(())
+    }
+
+    /// [`Self::attend_at`] for a window layer's rows in a wide pass: a row's
+    /// whole window at once.
+    fn attend_wide(
+        &self,
+        stream: &Arc<CudaStream>,
+        a: &AttendAt,
+        caches: &LayerCaches,
+        sinks: &CudaSlice<f32>,
+    ) -> Result<(), Hy4Error> {
+        let whole = usize::from(a.heads.is_multiple_of(64));
+        let (h, w, ring) = (a.heads as i32, WINDOW as i32, caches.ring as i32);
+        let mut b = Cuda::launch(stream, &self.wide[whole]);
+        b.arg(&a.absorbed)
+            .arg(&a.q)
+            .arg(&a.turns)
+            .arg(&a.table)
+            .arg(&caches.slots)
+            .arg(sinks)
+            .arg(&a.out)
+            .arg(&h)
+            .arg(&w)
+            .arg(&ring);
+        let grid = (a.heads.div_ceil(32 << whole), a.rows, 1);
+        // SAFETY: the callers hold `rows` rows at every address; a block
+        // writes its own row's heads.
+        unsafe { b.launch(dims(grid, WIDE_THREADS)) }?;
         Ok(())
     }
 }

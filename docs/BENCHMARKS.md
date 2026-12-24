@@ -2766,6 +2766,31 @@ bisection had every thread read sixteen warps' three counts. They go through
 as one packed word a warp, and a bisection ends at the first level that
 exactly 511 reach: 744 → 475 us for 2,048 rows' picks from 8,192 pools.
 
+## `hy_v4_flash`: a window is few enough keys to score at once
+
+Every head of a position reads the same cache rows, 512 of them in a window
+layer, and three layers in four are window layers. The read that takes any
+number of keys gives each of nine warps 64 of a row's 576 elements and goes
+down the keys 32 at a time, meeting at three barriers a step. In a wide pass
+it ran at 9 T products/s with one block a multiprocessor and nothing to
+cover a wait.
+
+A wide pass now reads a window as two products with one softmax between
+(`hy4_wide`). Each of eight warps has 64 of the 512 keys for 64 heads, the
+scores in registers over all 576 elements; then the weights, half of them at
+a time through shared memory; then each warp has 64 of the 512 output
+elements for the same heads. A warp has 32 products in flight and a block
+meets five times. 8.13–8.16 ms a layer became 2.7–2.8 at 2,048 rows (64
+heads, `bench_hy4_attn`), and the two product loops run at 29 and 34 T/s.
+
+What is left of it is mostly not products. By ablation, of 2.74 ms: 0.79
+stay with both loops empty, of which 0.22 are the output's stores, 0.13 the
+exponentials and 0.10 the block's first loads. With every key row in L1 it
+is 8% faster.
+
+A block a row has a multiprocessor to itself, so the rows of a launch should
+fill whole waves: slices of 576 rows took 0.92 of the time of slices of 512.
+
 # WHY NOT
 
 Everything below was built or derived far enough to measure, and rejected. It is recorded so it is not re-attempted; several have been proposed twice.

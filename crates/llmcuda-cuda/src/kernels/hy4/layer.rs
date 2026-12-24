@@ -125,9 +125,11 @@ pub struct Hy4Limits {
 }
 
 impl Hy4Limits {
-    /// A slice's default rows: 2 x 32 MiB of queries and outputs at 64
-    /// heads.
-    pub const SLICE: usize = 512;
+    /// A slice's default rows: 2 x 36 MiB of queries and outputs at 64
+    /// heads. Eight times the multiprocessors, since a wide window read is a
+    /// block a row and has the card to itself: at 512 its last wave is a
+    /// tenth full.
+    pub const SLICE: usize = 576;
     /// The default for the scores.
     pub const SCORE_BYTES: usize = 64 << 20;
 }

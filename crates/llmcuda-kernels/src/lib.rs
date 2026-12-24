@@ -36,6 +36,8 @@
 //! - [`compare`] — the differential-testing harness itself: metrics,
 //!   named tolerance presets with documented rationale, and
 //!   [`compare::assert_matches`], the API the GPU differential tests call.
+//! - [`hy4`] — Hy4.1-flash's latent attention: shared cache rows, sinks,
+//!   the sliding window, and the pooled indexer's selection.
 //! - [`rng`] — a small dependency-free deterministic RNG for reproducible
 //!   test inputs.
 

@@ -48,6 +48,7 @@ pub mod dspark;
 pub mod f16;
 pub mod gdn;
 pub mod gemv;
+pub mod hy4;
 pub mod inkling;
 pub mod inkling_vision;
 pub mod iq2s_grid;

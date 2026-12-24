@@ -1,0 +1,473 @@
+//! Differential test: `moe_low`, the routed experts in low-bit formats,
+//! against the scalar reference (`llmcuda_kernels::moe::low`) over the same
+//! file bytes, dequantized.
+//!
+//! The stacks are random bytes: every bit pattern of these formats is a
+//! weight, so random ones reach every codebook entry, sign and scale, where
+//! a quantizer would favour some. The real file's are in
+//! `moe_low_real.rs`.
+//!
+//! Two gates, one a path. Up to `NARROW_TOKENS` rows the kernels contract
+//! integers of 22 bits and are held as `moe_kq`'s narrow kernels are, to an
+//! fp32 bound. Past it they are binary16: weights, input and the activation
+//! are each rounded to eleven bits.
+//!
+//! SKIPS — reporting that it skipped — without a driver or a supported
+//! device.
+
+mod moe_low;
+
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
+use llmcuda_cuda::kernels::moe::{
+    ExpertQuant, MoeGeometry, MoeKernels, QuantTensor, to_device_layout,
+};
+use llmcuda_cuda::kernels::moe_low::{
+    LowActivation, LowExperts, LowFormat, LowFormats, LowShape, NARROW_TOKENS,
+};
+use llmcuda_kernels::compare::{Tolerance, assert_matches, compare};
+use llmcuda_kernels::moe::gemm::expert_mlp;
+use llmcuda_kernels::rng::Xorshift64Star;
+use moe_low::{FileLayer, Route, device, inputs, run};
+
+/// Bounds on the error as a part of the output's largest magnitude, and on
+/// the cosine.
+///
+/// The narrow path's is what fp32 summation leaves
+/// (`the_narrow_path_loses_no_more_than_a_scalar_fp32_sum`), the wide one's
+/// three roundings to binary16 between input and output.
+const NARROW: (f32, f32) = (3e-6, 1.0 - 1e-7);
+const WIDE: (f32, f32) = (2e-3, 1.0 - 1e-6);
+
+/// The bound over the scale of `want`. Relative error is not gated: outputs
+/// near zero are sums that cancel.
+fn gate((max_abs, cosine): (f32, f32), want: &[f32]) -> Tolerance {
+    let peak = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    Tolerance {
+        max_abs_error: max_abs * peak,
+        max_rel_error: f32::INFINITY,
+        min_cosine_similarity: cosine,
+        allow_non_finite: false,
+    }
+}
+
+fn path(tokens: usize) -> (&'static str, (f32, f32)) {
+    if tokens <= NARROW_TOKENS {
+        ("narrow", NARROW)
+    } else {
+        ("wide", WIDE)
+    }
+}
+
+/// Prints the comparison, then holds it to the gate.
+fn hold(label: &str, got: &[f32], want: &[f32], bound: (f32, f32)) {
+    let gate = gate(bound, want);
+    println!(
+        "{label}: {} of {:.1e}",
+        compare(got, want),
+        gate.max_abs_error
+    );
+    assert_matches(got, want, &gate);
+}
+
+const CLAMP: LowActivation = LowActivation::SwigluClamp { limit: 10.0 };
+
+fn gated(gate: LowFormat, up: LowFormat, down: LowFormat) -> LowFormats {
+    LowFormats {
+        gate: Some(gate),
+        up,
+        down,
+    }
+}
+
+fn ungated(up: LowFormat, down: LowFormat) -> LowFormats {
+    LowFormats {
+        gate: None,
+        up,
+        down,
+    }
+}
+
+/// Runs `layers` of one shape at each width against the reference.
+fn check(shape: LowShape, activation: LowActivation, layers: &[LowFormats], widths: &[usize]) {
+    let Some((ctx, stream)) = device() else {
+        return;
+    };
+    let experts = LowExperts::new(&ctx, &stream, shape, activation, layers).expect("kernels");
+    let widest = *widths.iter().max().expect("a width");
+    let mut buffers = experts.buffers(&stream, widest).expect("buffers");
+    for (i, &formats) in layers.iter().enumerate() {
+        let layer = FileLayer::random(shape, activation, formats, 0x10 + i as u64);
+        let weights = layer.weights();
+        let uploaded = layer.upload(&stream, &shape, 0);
+        for &tokens in widths {
+            let x = inputs(tokens, shape.hidden, 0xAC17 + tokens as u64);
+            let route = Route::random(tokens, &shape, 0x0F17 + tokens as u64);
+            let want = layer.reference(&weights, &x, &route);
+            let got = run(&stream, &experts, &mut buffers, &uploaded, &x, &route);
+            let (path, bound) = path(tokens);
+            hold(
+                &format!("{formats:?} T={tokens} {path}"),
+                &got,
+                &want,
+                bound,
+            );
+        }
+    }
+}
+
+const WIDTHS: [usize; 9] = [1, 2, 3, 5, 8, 16, 64, 512, 2048];
+
+const SMALL: LowShape = LowShape {
+    hidden: 512,
+    intermediate: 768,
+    output: 256,
+    num_experts: 20,
+    top_k: 4,
+};
+
+#[test]
+fn every_format_under_the_clamped_swiglu() {
+    let layers = LowFormat::ALL.map(|f| gated(f, f, f));
+    check(SMALL, CLAMP, &layers, &WIDTHS);
+}
+
+#[test]
+fn every_format_under_the_squared_relu() {
+    let shape = LowShape {
+        hidden: 768,
+        intermediate: 1024,
+        output: 768,
+        ..SMALL
+    };
+    let layers = LowFormat::ALL.map(|f| ungated(f, f));
+    check(shape, LowActivation::ReluSquared, &layers, &WIDTHS);
+}
+
+/// The layers `Hy4.1-flash-IQ3_S.gguf` has.
+#[test]
+fn a_format_a_matrix_as_the_file_mixes_them() {
+    use LowFormat::{Iq2S, Iq2Xxs, Iq3S, Iq3Xxs, Iq4Xs};
+    let layers = [
+        gated(Iq3S, Iq3S, Iq4Xs),
+        gated(Iq2S, Iq2S, Iq3S),
+        gated(Iq2Xxs, Iq2Xxs, Iq3Xxs),
+        gated(Iq3Xxs, Iq3Xxs, Iq3S),
+        gated(Iq2S, Iq2S, Iq3Xxs),
+        gated(Iq2S, Iq3Xxs, Iq3S),
+        // And two of unlike index widths, either way round.
+        gated(Iq4Xs, Iq2Xxs, Iq2S),
+        gated(LowFormat::Q4K, Iq3S, Iq2Xxs),
+    ];
+    check(SMALL, CLAMP, &layers, &[1, 3, 64]);
+}
+
+#[test]
+fn at_the_first_models_widths() {
+    let shape = LowShape {
+        hidden: 1536,
+        intermediate: 1536,
+        output: 1536,
+        num_experts: 24,
+        top_k: 16,
+    };
+    use LowFormat::{Iq2S, Iq3S, Iq3Xxs, Iq4Xs};
+    let layers = [gated(Iq2S, Iq3Xxs, Iq3S), gated(Iq3S, Iq3S, Iq4Xs)];
+    check(shape, CLAMP, &layers, &[1, 3, 17, 128]);
+}
+
+#[test]
+fn at_the_second_models_widths() {
+    let shape = LowShape {
+        hidden: 768,
+        intermediate: 4096,
+        output: 768,
+        num_experts: 24,
+        top_k: 10,
+    };
+    use LowFormat::{Iq2Xxs, Iq3S};
+    let layers = [ungated(Iq2Xxs, Iq3S), ungated(Iq3S, Iq3S)];
+    check(shape, LowActivation::ReluSquared, &layers, &[1, 3, 17, 128]);
+}
+
+/// The parts of the width on several cards sum to the layer on one.
+#[test]
+fn the_shares_of_the_width_sum_to_the_whole() {
+    let Some((ctx, stream)) = device() else {
+        return;
+    };
+    use LowFormat::{Iq2S, Iq2Xxs, Iq3S, Iq3Xxs};
+    let hy = LowShape {
+        hidden: 1536,
+        intermediate: 1536,
+        output: 1536,
+        num_experts: 20,
+        top_k: 8,
+    };
+    let nemo = LowShape {
+        hidden: 768,
+        intermediate: 4096,
+        output: 768,
+        ..hy
+    };
+    for (shape, activation, formats, parts) in [
+        (hy, CLAMP, gated(Iq2S, Iq3Xxs, Iq3S), 2),
+        (hy, CLAMP, gated(Iq2S, Iq3Xxs, Iq3S), 3),
+        (nemo, LowActivation::ReluSquared, ungated(Iq2Xxs, Iq3S), 2),
+    ] {
+        let layer = FileLayer::random(shape, activation, formats, 0x5A);
+        let reference = layer.weights();
+        let outputs = |parts: usize, x: &[f32], route: &Route| -> Vec<f32> {
+            let share = LowShape {
+                intermediate: shape.intermediate / parts,
+                ..shape
+            };
+            let experts =
+                LowExperts::new(&ctx, &stream, share, activation, &[formats]).expect("kernels");
+            let tokens = x.len() / shape.hidden;
+            let mut buffers = experts.buffers(&stream, tokens).expect("buffers");
+            let mut sum = vec![0.0f32; tokens * shape.output];
+            for part in 0..parts {
+                let uploaded = layer.upload(&stream, &share, part * share.intermediate);
+                let got = run(&stream, &experts, &mut buffers, &uploaded, x, route);
+                sum.iter_mut().zip(got).for_each(|(s, v)| *s += v);
+            }
+            sum
+        };
+        for tokens in [1, 5, 64] {
+            let x = inputs(tokens, shape.hidden, 0x77);
+            let route = Route::random(tokens, &shape, 0x78);
+            let whole = outputs(1, &x, &route);
+            let sum = outputs(parts, &x, &route);
+            let (path, bound) = path(tokens);
+            let label = format!("{parts} shares, {activation:?} T={tokens} {path}");
+            // A row's shares see the same input and weights rounded the same
+            // way, so the shares differ from the whole by summation alone,
+            // on the binary16 path too.
+            let summation = (1e-5, NARROW.1);
+            hold(&format!("{label}, to the whole"), &sum, &whole, summation);
+            let want = layer.reference(&reference, &x, &route);
+            hold(&label, &sum, &want, bound);
+        }
+    }
+}
+
+/// A drafted token is verified, and a batched one decoded, in the bits it
+/// has alone.
+#[test]
+fn a_tokens_bits_do_not_depend_on_the_batch() {
+    let Some((ctx, stream)) = device() else {
+        return;
+    };
+    let formats = gated(LowFormat::Iq2S, LowFormat::Iq3Xxs, LowFormat::Iq3S);
+    let experts = LowExperts::new(&ctx, &stream, SMALL, CLAMP, &[formats]).expect("kernels");
+    let mut buffers = experts.buffers(&stream, 300).expect("buffers");
+    let layer = FileLayer::random(SMALL, CLAMP, formats, 0x31).upload(&stream, &SMALL, 0);
+    let (k, top_k, n) = (SMALL.hidden, SMALL.top_k, SMALL.output);
+
+    let x = inputs(NARROW_TOKENS, k, 1);
+    let route = Route::random(NARROW_TOKENS, &SMALL, 2);
+    let batch = run(&stream, &experts, &mut buffers, &layer, &x, &route);
+    for width in [1usize, 3, 8] {
+        for (part, rows) in batch.chunks(width * n).enumerate() {
+            let t = part * width;
+            let to = (t + width).min(NARROW_TOKENS);
+            let alone = Route {
+                ids: route.ids[t * top_k..to * top_k].to_vec(),
+                weights: route.weights[t * top_k..to * top_k].to_vec(),
+            };
+            let got = run(
+                &stream,
+                &experts,
+                &mut buffers,
+                &layer,
+                &x[t * k..to * k],
+                &alone,
+            );
+            assert_eq!(
+                got, rows,
+                "rows {t}..{to} of {NARROW_TOKENS} at a width of {width}"
+            );
+        }
+    }
+
+    // The wide path deals an expert's pairs to slots in a race; nothing may
+    // show it.
+    let x = inputs(300, k, 3);
+    let route = Route::random(300, &SMALL, 4);
+    let first = run(&stream, &experts, &mut buffers, &layer, &x, &route);
+    for _ in 0..4 {
+        let again = run(&stream, &experts, &mut buffers, &layer, &x, &route);
+        assert_eq!(first, again, "the same wide pass twice");
+    }
+}
+
+/// What the narrow gate rests on: the same sums taken in fp32 by the scalar
+/// loop are as far from exact as the kernels' are.
+#[test]
+fn the_narrow_path_loses_no_more_than_a_scalar_fp32_sum() {
+    let Some((ctx, stream)) = device() else {
+        return;
+    };
+    let shape = LowShape {
+        hidden: 1536,
+        intermediate: 1536,
+        output: 1536,
+        num_experts: 18,
+        top_k: 16,
+    };
+    let formats = gated(LowFormat::Iq3S, LowFormat::Iq3S, LowFormat::Iq4Xs);
+    // No clamp, which `expert_mlp` has none of.
+    let open = LowActivation::SwigluClamp { limit: 0.0 };
+    let experts = LowExperts::new(&ctx, &stream, shape, open, &[formats]).expect("kernels");
+    let layer = FileLayer::random(shape, open, formats, 0x21);
+    let weights = layer.weights();
+    let mut buffers = experts.buffers(&stream, 1).expect("buffers");
+    let uploaded = layer.upload(&stream, &shape, 0);
+    let (mut ours, mut scalar) = (0.0f32, 0.0f32);
+    for seed in 0..6 {
+        let x = inputs(1, shape.hidden, 0x22 + seed);
+        let route = Route::random(1, &shape, 0x42 + seed);
+        let exact = layer.reference(&weights, &x, &route);
+        let mut fp32 = vec![0.0f32; shape.output];
+        for (&e, &w) in route.ids.iter().zip(&route.weights) {
+            let y = expert_mlp(&weights[e as usize], &x, shape.hidden, shape.intermediate);
+            fp32.iter_mut().zip(y).for_each(|(a, v)| *a += w * v);
+        }
+        let got = run(&stream, &experts, &mut buffers, &uploaded, &x, &route);
+        ours = ours.max(compare(&got, &exact).max_abs_error);
+        scalar = scalar.max(compare(&fp32, &exact).max_abs_error);
+    }
+    println!("max_abs from exact: kernels {ours:.2e}, scalar fp32 {scalar:.2e}");
+    assert!(ours <= 2.0 * scalar);
+}
+
+/// The known-good control. `moe`'s own kernels read IQ4_XS and Q4_K, under
+/// their own differential; both here must give what they give.
+#[test]
+fn agrees_with_the_kernels_the_shared_formats_already_have() {
+    let Some((ctx, stream)) = device() else {
+        return;
+    };
+    let shape = LowShape {
+        hidden: 512,
+        intermediate: 256,
+        output: 512,
+        num_experts: 16,
+        top_k: 4,
+    };
+    let open = LowActivation::SwigluClamp { limit: 0.0 };
+    for (format, quant) in [
+        (LowFormat::Iq4Xs, ExpertQuant::Iq4Xs),
+        (LowFormat::Q4K, ExpertQuant::Q4K),
+    ] {
+        let formats = gated(format, format, format);
+        let layer = FileLayer::random(shape, open, formats, 0x91);
+        let experts = LowExperts::new(&ctx, &stream, shape, open, &[formats]).expect("kernels");
+        let uploaded = layer.upload(&stream, &shape, 0);
+        for tokens in [1usize, 6] {
+            let moe = MoeKernels::new(
+                &ctx,
+                MoeGeometry {
+                    num_experts: shape.num_experts,
+                    experts_per_token: shape.top_k,
+                    hidden: shape.hidden,
+                    intermediate: shape.intermediate,
+                    block_size: 32,
+                    max_tokens: tokens,
+                },
+            )
+            .expect("moe kernels");
+            let mut moe_buffers = moe.buffers(&stream).expect("moe buffers");
+            let x = inputs(tokens, shape.hidden, 0x92);
+            let logits = Xorshift64Star::new(0x93).vec_f32(tokens * shape.num_experts, -1.0, 1.0);
+            let d_x = Cuda::upload(&stream, &x).expect("x");
+            let d_logits = Cuda::upload(&stream, &logits).expect("logits");
+            let [gate, up, down] = [&layer.gate, &layer.up, &layer.down].map(|file| {
+                Cuda::upload(&stream, &to_device_layout(quant, file)).expect("a stack")
+            });
+            moe.set_valid_tokens(&stream, &mut moe_buffers, tokens)
+                .expect("valid tokens");
+            moe.route_and_dispatch(&stream, &mut moe_buffers, &d_logits, [quant; 3])
+                .expect("route");
+            let mut out = Cuda::alloc_zeros::<f32>(&stream, tokens * shape.output).expect("out");
+            let tensor = |bytes| QuantTensor { bytes, quant };
+            moe.grouped_forward(
+                &stream,
+                &mut moe_buffers,
+                tensor(&gate),
+                tensor(&up),
+                tensor(&down),
+                &d_x,
+                &mut out,
+            )
+            .expect("moe forward");
+            let want = Cuda::download(&stream, &out).expect("out");
+            let route = Route {
+                ids: Cuda::download(&stream, moe_buffers.topk_ids()).expect("ids"),
+                weights: Cuda::download(&stream, moe_buffers.topk_weights()).expect("weights"),
+            };
+            let mut buffers = experts.buffers(&stream, tokens).expect("buffers");
+            let got = run(&stream, &experts, &mut buffers, &uploaded, &x, &route);
+            let label = format!("{format:?} against `moe` T={tokens}");
+            hold(&label, &got, &want, NARROW);
+        }
+    }
+}
+
+/// The known-bad control: each gate refuses the smallest faults it is there
+/// for — one sub-block's scale or one sign byte misread, in one expert of
+/// many, and at the wide gate one expert taken for its neighbour.
+#[test]
+fn the_gates_refuse_a_misread_weight() {
+    let Some((ctx, stream)) = device() else {
+        return;
+    };
+    let formats = gated(LowFormat::Iq3S, LowFormat::Iq2S, LowFormat::Iq3S);
+    let mut layer = FileLayer::random(SMALL, CLAMP, formats, 0x44);
+    let experts = LowExperts::new(&ctx, &stream, SMALL, CLAMP, &[formats]).expect("kernels");
+    let mut buffers = experts.buffers(&stream, 64).expect("buffers");
+    let uploaded = layer.upload(&stream, &SMALL, 0);
+    let good = layer.weights();
+    let run_at = |tokens: usize, buffers: &mut _| {
+        let x = inputs(tokens, SMALL.hidden, 5);
+        let route = Route::random(tokens, &SMALL, 6);
+        let got = run(&stream, &experts, buffers, &uploaded, &x, &route);
+        (x, route, got)
+    };
+    let refuses = |got: &[f32], want: &[f32], bound: (f32, f32), what: &str| {
+        let (r, gate) = (compare(got, want), gate(bound, want));
+        println!("{what}: {r} of {:.1e}", gate.max_abs_error);
+        assert!(
+            r.max_abs_error > gate.max_abs_error
+                || r.cosine_similarity < gate.min_cosine_similarity,
+            "{what} passes the gate: {r}"
+        );
+    };
+
+    let (x, route, got) = run_at(1, &mut buffers);
+    hold("sound", &got, &layer.reference(&good, &x, &route), NARROW);
+    // Expert 0 is every token's. Its down stack's first superblock: the
+    // scale nibble of sub-block 0, then the signs of its first eight.
+    for (byte, flip, what) in [(106, 0x01, "a scale nibble"), (74, 0xFF, "a sign byte")] {
+        layer.down[byte] ^= flip;
+        let want = layer.reference(&layer.weights(), &x, &route);
+        layer.down[byte] ^= flip;
+        refuses(&got, &want, NARROW, what);
+    }
+
+    let (x, route, got) = run_at(64, &mut buffers);
+    hold("sound", &got, &layer.reference(&good, &x, &route), WIDE);
+    let mut off = Route {
+        ids: route.ids.clone(),
+        weights: route.weights.clone(),
+    };
+    off.ids[9 * SMALL.top_k + 2] ^= 1;
+    let want = layer.reference(&good, &x, &off);
+    refuses(
+        &got,
+        &want,
+        WIDE,
+        "one pair of 256 given a neighbouring expert",
+    );
+}

@@ -34,6 +34,7 @@ pub mod lm_head;
 pub mod mma;
 pub mod moe;
 pub mod moe_kq;
+pub mod moe_low;
 pub mod muse;
 pub mod q8_repack;
 pub mod qwen4;

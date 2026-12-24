@@ -232,7 +232,7 @@ impl Hy4Config {
     /// Rows of a sliding layer's ring: the window and the widest pass, so
     /// that a pass never overwrites what its first row reads.
     pub const fn ring_rows(&self) -> u32 {
-        (self.sliding_window + self.serving_pass_rows).next_power_of_two()
+        self.sliding_window + self.serving_pass_rows
     }
 
     /// Pools an indexer picks besides the query's own.

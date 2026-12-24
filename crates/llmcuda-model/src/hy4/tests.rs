@@ -117,7 +117,7 @@ fn a_million_positions_take_fourteen_gibibytes() {
     c.kv_cache = KvCacheTypes { k: Q8_0, v: Q8_0 };
     assert_eq!(c.kv_cache_bytes_per_token(), 12 * (612 + 64));
     let h = settings(&c);
-    assert_eq!(h.ring_rows(), 4096);
+    assert_eq!(h.ring_rows(), 512 + 2048);
     assert_eq!(h.sparse_bytes_per_token(&c, F16), 1216);
     // The rings stay binary16.
     assert_eq!(c.gdn_state_bytes_per_sequence(), 30 * 4096 * 1152);

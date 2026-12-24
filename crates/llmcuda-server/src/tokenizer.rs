@@ -23,6 +23,30 @@ const K2_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?(?:\p{
 // numbers in chunks of three, and a slash allowed after punctuation.
 const INKLING2_PATTERN: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
+// `hy_v4`: the publisher's tokenizer.json, which is llama.cpp's
+// LLAMA_VOCAB_PRE_TYPE_HY_V4 (`llama_vocab_get_bpe_pre`, src/llama-vocab.cpp,
+// `num3`, `cjk_run`, `deepseek3`). Theirs are three splits, each applied to
+// every piece of the one before: numbers, then runs of kana and ideographs,
+// then words, signs and whitespace. This is the three as one, which takes
+// less time. No match crosses the edge of a number or of such a run, so
+// what the last split says of a character is said twice, for those outside
+// the runs and those in them, and whitespace before an edge is whitespace
+// at the end of a text. `tokenizer/hy_v4_tests.rs` holds it to the three.
+const HY_V4_PATTERN: &str = concat!(
+    r##"[!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+"##,
+    r"|[^\r\n\p{L}\p{P}\p{S}\p{N}\x{3040}-\x{30FF}]?[\p{L}\p{M}&&[^\x{3040}-\x{30FF}\x{4E00}-\x{9FA5}]]+",
+    r"|[\x{3040}-\x{30FF}&&[^\p{L}\p{P}\p{S}]]?[\p{L}\p{M}&&[\x{3040}-\x{30FF}\x{4E00}-\x{9FA5}]]+",
+    r"|[\p{P}\p{S}&&[\x{3040}-\x{30FF}]]+",
+    // The kana block's unassigned places, which no split matches: a piece
+    // that ends where the next match begins.
+    r"|[\x{3040}\x{3097}\x{3098}]+(?![\p{L}\p{M}&&[\x{3040}-\x{30FF}\x{4E00}-\x{9FA5}]])",
+    r"|\p{N}{1,3}",
+    r"| ?[\p{P}\p{S}&&[^\x{3040}-\x{30FF}]]+[\r\n]*",
+    r"|\s*[\r\n]+",
+    r"|\s+(?![^\s\p{N}\x{3040}-\x{30FF}\x{4E00}-\x{9FA5}])",
+    r"|\s+",
+);
+
 #[derive(Debug)]
 pub enum TokenizerError {
     Gguf(llmcuda_gguf::GgufError),
@@ -187,7 +211,8 @@ pub fn chat_template_from_gguf(path: &Path) -> Result<Option<String>, TokenizerE
 }
 
 /// Load the GPT-2 byte-level BPE from a GGUF file, split by its
-/// `tokenizer.ggml.pre` (`qwen35`, `qwen4`, `k2-horizon`, `inkling2` or `llama4`).
+/// `tokenizer.ggml.pre` (`qwen35`, `qwen4`, `k2-horizon`, `inkling2`, `llama4`
+/// or `hy_v4`).
 pub fn from_gguf(path: &Path) -> Result<Tokenizer, TokenizerError> {
     from_metadata(&GgufFile::open(path)?)
 }
@@ -210,6 +235,7 @@ fn from_metadata(gguf: &GgufFile) -> Result<Tokenizer, TokenizerError> {
         // The same split under the name other `muse-glimmer` converters
         // write; llama.cpp reads it without `ignore_merges`.
         Some("llama4") => (INKLING2_PATTERN, false, false),
+        Some("hy_v4") => (HY_V4_PATTERN, false, false),
         _ => {
             return Err(TokenizerError::InvalidMetadata(
                 "unsupported GGUF pre-tokenizer".into(),
@@ -381,4 +407,8 @@ mod tests;
 
 #[cfg(test)]
 #[path = "tokenizer/prompt_tests.rs"]
-mod prompt_tests;
+pub(crate) mod prompt_tests;
+
+#[cfg(test)]
+#[path = "tokenizer/hy_v4_tests.rs"]
+mod hy_v4_tests;

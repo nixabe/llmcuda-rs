@@ -64,7 +64,31 @@ fn small(pre: &str, special: &[&str], bos: bool) -> Tokenizer {
     tokens.extend(MERGES.iter().map(|merge| merge.replace(' ', "")));
     let normal = tokens.len();
     tokens.extend(special.iter().map(|&token| token.to_owned()));
+    of_vocabulary(pre, &tokens, normal, MERGES, bos)
+}
 
+/// A tokenizer of the 256 bytes and `special`, and what each token spells.
+pub(crate) fn of_bytes(pre: &str, special: &[String]) -> (Tokenizer, Vec<Vec<u8>>) {
+    let mut alphabet: Vec<(char, u8)> = byte_of_char().into_iter().collect();
+    alphabet.sort_unstable();
+    let mut tokens: Vec<String> = alphabet.iter().map(|(ch, _)| ch.to_string()).collect();
+    let mut pieces: Vec<Vec<u8>> = alphabet.iter().map(|&(_, byte)| vec![byte]).collect();
+    tokens.extend_from_slice(special);
+    pieces.extend(special.iter().map(|token| token.clone().into_bytes()));
+    let merges: [&str; 0] = [];
+    let tokenizer = of_vocabulary(pre, &tokens, alphabet.len(), &merges, false);
+    (tokenizer, pieces)
+}
+
+/// The tokenizer of a file that holds `tokens`, those from `normal` on
+/// special, and `merges`.
+fn of_vocabulary<S: AsRef<str>>(
+    pre: &str,
+    tokens: &[String],
+    normal: usize,
+    merges: &[S],
+    bos: bool,
+) -> Tokenizer {
     fn string(out: &mut Vec<u8>, text: &str) {
         out.extend((text.len() as u64).to_le_bytes());
         out.extend(text.as_bytes());
@@ -88,8 +112,8 @@ fn small(pre: &str, special: &[&str], bos: bool) -> Tokenizer {
     string(&mut out, "gpt2");
     key(&mut out, "pre", &[8]);
     string(&mut out, pre);
-    strings(&mut out, "tokens", &tokens);
-    strings(&mut out, "merges", MERGES);
+    strings(&mut out, "tokens", tokens);
+    strings(&mut out, "merges", merges);
     key(&mut out, "token_type", &[9, 5]);
     out.extend((tokens.len() as u64).to_le_bytes());
     for id in 0..tokens.len() {

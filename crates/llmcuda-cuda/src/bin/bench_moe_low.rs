@@ -19,6 +19,7 @@
 
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Instant;
 
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use llmcuda_backend::{Backend, EventKind, KernelLaunch, LaunchDims, PushArg};
@@ -274,7 +275,12 @@ fn run() -> Result<(), Error> {
                     })?;
                     Ok::<f64, Error>(ms * 1e3 / (rounds * routes.len()) as f64)
                 };
-                sample()?;
+                // The card's clocks take most of a second of work to rise, and
+                // a quarter of the time hangs on them.
+                let warm = Instant::now();
+                while warm.elapsed().as_millis() < 700 {
+                    sample()?;
+                }
                 let mut us = (0..5).map(|_| sample()).collect::<Result<Vec<_>, _>>()?;
                 us.sort_by(f64::total_cmp);
                 let floor = read as f64 / rate * 1e6;

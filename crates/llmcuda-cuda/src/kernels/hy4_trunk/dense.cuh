@@ -2,12 +2,17 @@
 // binary16 scales a block of 32), for the passes a tensor-core GEMM is too
 // wide for: one to eight rows of activations.
 //
-// The body is `gdn_proj_split_rows` (llmcuda-engine's gdn/split.cuh), whose
+// The step is `gdn_proj_split_rows`'s (llmcuda-engine's gdn/split.cuh), whose
 // header has why it looks as it does: sixteen quants a lane, `RT` adjacent
 // rows a warp fed from the same activation registers, and the next step's
 // weights prefetched into registers. The chain of additions for one output
 // depends on neither `TT` nor `RT`, so a row is the same bits whatever pass
 // it runs in.
+//
+// A warp goes on to further rows when it is through with its own, and has
+// their first weights on the way by then. Rows here are as short as two
+// steps, and a warp that ended with them would spend most of its time
+// starting.
 //
 // What is this model's is that the rows are several matrices', which read
 // the same activations: `H4Stack` has a run of rows for each, with its own
@@ -24,50 +29,81 @@ struct H4Stack {
     int stride[4];
 };
 
+// Where a warp is: some adjacent rows of one matrix.
+struct H4Rows {
+    const signed char* wq;
+    const unsigned short* ws;
+    float* out;
+    int stride;
+
+    // Each run is named by a constant: indexed by a variable, `of` would be
+    // a copy of every parameter in each thread's local memory, which cost a
+    // launch 5 us.
+    __device__ __forceinline__ void at(const H4Stack& of, int first, int k_dim) {
+        wq = of.wq[0];
+        ws = of.ws[0];
+        out = of.out[0];
+        stride = of.stride[0];
+        int n0 = first;
+        #pragma unroll
+        for (int i = 1; i < 4; ++i) {
+            if (first < of.end[i - 1]) continue;
+            wq = of.wq[i];
+            ws = of.ws[i];
+            out = of.out[i];
+            stride = of.stride[i];
+            n0 = first - of.end[i - 1];
+        }
+        wq += (long long)n0 * k_dim;
+        ws += (long long)n0 * (k_dim >> 5);
+        out += n0;
+    }
+
+    template <int RT>
+    __device__ __forceinline__ void read(int e, int k_dim, uint4 (&w)[RT], float (&d)[RT]) const {
+        #pragma unroll
+        for (int r = 0; r < RT; ++r) {
+            w[r] = *(const uint4*)(wq + e + r * k_dim);
+            d[r] = h4_widen(ws[(e >> 5) + r * (k_dim >> 5)]);
+        }
+    }
+};
+
 template <int TT, int RT>
 __device__ __forceinline__ void h4_gemv_body(
     const H4Stack& of, const float* __restrict__ x, int k_dim, int n_rows, int n_tokens) {
-    int n0 = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * RT;
+    const int warps = gridDim.x * (blockDim.x >> 5) * RT;
+    int first = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * RT;
     int t0 = blockIdx.y * TT;
-    if (n0 >= n_rows || t0 >= n_tokens) return;
+    if (first >= n_rows || t0 >= n_tokens) return;
     int lane = threadIdx.x & 31;
-    int run = 0;
-    while (run < 3 && n0 >= of.end[run]) ++run;
-    if (run) n0 -= of.end[run - 1];
-    const signed char* __restrict__ wq = of.wq[run];
-    const unsigned short* __restrict__ ws = of.ws[run];
-    const signed char* row[RT];
-    const unsigned short* sc[RT];
-    #pragma unroll
-    for (int r = 0; r < RT; ++r) {
-        row[r] = wq + (long long)(n0 + r) * k_dim;
-        sc[r] = ws + (long long)(n0 + r) * (k_dim >> 5);
-    }
+    int off = 16 * lane;
+    H4Rows at;
+    at.at(of, first, k_dim);
     float acc[RT][TT];
     #pragma unroll
     for (int r = 0; r < RT; ++r) {
         #pragma unroll
         for (int i = 0; i < TT; ++i) acc[r][i] = 0.0f;
     }
-    int off = 16 * lane;
     uint4 cur[RT];
     float dcur[RT];
-    #pragma unroll
-    for (int r = 0; r < RT; ++r) {
-        cur[r] = *(const uint4*)(row[r] + off);
-        dcur[r] = h4_widen(sc[r][off >> 5]);
-    }
-    for (int c = 0; c < k_dim; c += 512) {
+    at.read<RT>(off, k_dim, cur, dcur);
+    int c = 0;
+    while (true) {
+        // What follows this step, in these rows or in the warp's next: its
+        // weights are on their way while this step's are multiplied.
+        H4Rows next = at;
         int cn = c + 512;
+        if (cn == k_dim) {
+            cn = 0;
+            first += warps;
+            if (first < n_rows) next.at(of, first, k_dim);
+        }
+        const bool more = first < n_rows;
         uint4 nxt[RT];
         float dnxt[RT];
-        if (cn < k_dim) {
-            #pragma unroll
-            for (int r = 0; r < RT; ++r) {
-                nxt[r] = *(const uint4*)(row[r] + cn + off);
-                dnxt[r] = h4_widen(sc[r][(cn + off) >> 5]);
-            }
-        }
+        if (more) next.read<RT>(cn + off, k_dim, nxt, dnxt);
         #pragma unroll
         for (int u = 0; u < 4; ++u) {
             int e0 = c + off + 4 * u;
@@ -94,22 +130,24 @@ __device__ __forceinline__ void h4_gemv_body(
                 }
             }
         }
-        if (cn < k_dim) {
+        if (cn == 0) {
             #pragma unroll
-            for (int r = 0; r < RT; ++r) { cur[r] = nxt[r]; dcur[r] = dnxt[r]; }
-        }
-    }
-    float* __restrict__ out = of.out[run];
-    int stride = of.stride[run];
-    #pragma unroll
-    for (int r = 0; r < RT; ++r) {
-        #pragma unroll
-        for (int i = 0; i < TT; ++i) {
-            float sum = h4_warp_sum(acc[r][i]);
-            if (lane == 0 && t0 + i < n_tokens) {
-                out[(long long)(t0 + i) * stride + n0 + r] = sum;
+            for (int r = 0; r < RT; ++r) {
+                #pragma unroll
+                for (int i = 0; i < TT; ++i) {
+                    float sum = h4_warp_sum(acc[r][i]);
+                    if (lane == 0 && t0 + i < n_tokens) {
+                        at.out[(long long)(t0 + i) * at.stride + r] = sum;
+                    }
+                    acc[r][i] = 0.0f;
+                }
             }
         }
+        if (!more) return;
+        #pragma unroll
+        for (int r = 0; r < RT; ++r) { cur[r] = nxt[r]; dcur[r] = dnxt[r]; }
+        at = next;
+        c = cn;
     }
 }
 
@@ -124,10 +162,9 @@ extern "C" __global__ void NAME(const float* __restrict__ x,                    
                    { e0, e1, e2, e3 }, { s0, s1, s2, s3 } };                                   \
     h4_gemv_body<TT, RT>(of, x, k_dim, n_rows, n_tokens);                                      \
 }
-H4_GEMV(h4_gemv_t1, 1, 4)
+H4_GEMV(h4_gemv_t1, 1, 8)
 H4_GEMV(h4_gemv_t2, 2, 4)
 H4_GEMV(h4_gemv_t4, 4, 4)
-H4_GEMV(h4_gemv_t8, 8, 2)
 
 // The same product over an fp32 matrix: the router's.
 #define H4_GEMV_F32(NAME, TT, RT)                                                              \
@@ -207,3 +244,4 @@ extern "C" __global__ void h4_norm(const float* __restrict__ x, const float* __r
         if (out16) out16[row + j] = h4_narrow(y);
     }
 }
+

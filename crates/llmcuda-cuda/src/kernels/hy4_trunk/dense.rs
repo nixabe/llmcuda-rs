@@ -23,6 +23,20 @@ pub struct Dense {
     pub k: usize,
 }
 
+/// Warps of one matrix product, four a block and eight a processor. The
+/// weights a warp has read or is reading are 8 KB, and past what the
+/// processor's first cache holds of them more warps make it slower.
+const WARPS: usize = 576;
+const BLOCK_WARPS: usize = 4;
+
+/// Blocks for `groups` groups of rows, of which a warp takes one after
+/// another: no more than [`WARPS`], and so many that every warp has the
+/// same number or one less. One group over would be a round of its own.
+fn blocks(groups: usize) -> usize {
+    let rounds = groups.div_ceil(WARPS).max(1);
+    groups.div_ceil(rounds).div_ceil(BLOCK_WARPS)
+}
+
 impl Dense {
     /// Upload `rows` rows of `k`.
     pub fn upload(
@@ -105,12 +119,13 @@ impl TrunkKernels {
                 r.to.len(),
             )?;
         }
-        // The narrowest kernel that takes them all, and its rows a warp.
+        // The kernel, its positions and its rows a warp. More than four
+        // positions are two tiles: a warp that has eight positions' inputs
+        // to read reads little else.
         let (kernel, tile, rows) = match positions {
-            1 => (0, 1, 4),
+            1 => (0, 1, 8),
             2 => (1, 2, 4),
-            3 | 4 => (2, 4, 4),
-            _ => (3, 8, 2),
+            _ => (2, 4, 4),
         };
         let shape = [k as i32, rows_all as i32, positions as i32];
         let missing = runs.len()..MAX_RUNS;
@@ -144,9 +159,9 @@ impl TrunkKernels {
         // last row.
         unsafe {
             l.launch(grid(
-                rows_all.div_ceil(4 * rows),
+                blocks(rows_all / rows),
                 positions.div_ceil(tile),
-                128,
+                32 * BLOCK_WARPS as u32,
             ))
         }?;
         Ok(())

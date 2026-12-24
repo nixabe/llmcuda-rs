@@ -124,8 +124,8 @@ fn elementwise(n: usize) -> LaunchDims {
 
 /// The compiled kernels.
 pub struct TrunkKernels {
-    /// By rows of activations: up to one, two, four, eight.
-    gemv: [CudaFunction; 4],
+    /// By rows of activations: one, two, and up to four a tile.
+    gemv: [CudaFunction; 3],
     /// Up to one, and up to eight a tile.
     gemv_f32: [CudaFunction; 2],
     embed: CudaFunction,
@@ -150,12 +150,7 @@ impl TrunkKernels {
         let module = Cuda::load(ctx, &image)?;
         let k = |name: &str| Cuda::kernel(&module, name);
         Ok(Self {
-            gemv: [
-                k("h4_gemv_t1")?,
-                k("h4_gemv_t2")?,
-                k("h4_gemv_t4")?,
-                k("h4_gemv_t8")?,
-            ],
+            gemv: [k("h4_gemv_t1")?, k("h4_gemv_t2")?, k("h4_gemv_t4")?],
             gemv_f32: [k("h4_gemv_f32_t1")?, k("h4_gemv_f32_t8")?],
             embed: k("h4_embed")?,
             norm: k("h4_norm")?,

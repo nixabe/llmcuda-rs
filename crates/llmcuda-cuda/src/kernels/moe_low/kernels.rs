@@ -6,7 +6,7 @@ use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream};
 use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
 
 use super::buffers::{LowBuffers, block_capacity};
-use super::source::{DOWN_DEAL, FFN_DEAL, names, source};
+use super::source::{DOWN_WARPS, FFN_ROWS, names, source};
 use super::{LowActivation, LowError, LowFormats, LowMatrix, LowShape, NARROW_TOKENS, codebooks};
 use crate::backend::Cuda;
 
@@ -250,9 +250,15 @@ impl LowExperts {
             .arg(&inter.rows);
         // SAFETY: `check` held both stacks to the bytes the compiled shape
         // indexes for ids under `num_experts`, which is the caller's to
-        // keep; 32 rows a block and a grid of `intermediate / 32` stay
-        // inside a row of `inter`, which has a row a pair.
-        unsafe { launch.launch(dims(s.intermediate / 32, tokens * s.top_k, 128 * FFN_DEAL)) }?;
+        // keep; `FFN_ROWS` rows a block divide `intermediate`, a multiple of
+        // 256, and stay inside a row of `inter`, which has a row a pair.
+        unsafe {
+            launch.launch(dims(
+                s.intermediate / FFN_ROWS,
+                tokens * s.top_k,
+                2 * FFN_ROWS,
+            ))
+        }?;
 
         let mut launch = Cuda::launch(stream, &layer.down[0]);
         launch
@@ -269,7 +275,7 @@ impl LowExperts {
         // SAFETY: as above, reading the rows the launch before wrote and
         // writing `tokens` rows of `out`; `weighted` has a row a pair and
         // `done` a count a token and 16 rows, zero between launches.
-        unsafe { launch.launch(dims(s.output / 16, tokens * s.top_k, 64 * DOWN_DEAL)) }?;
+        unsafe { launch.launch(dims(s.output / 16, tokens * s.top_k, 32 * DOWN_WARPS)) }?;
         Ok(())
     }
 

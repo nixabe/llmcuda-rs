@@ -204,3 +204,32 @@ __device__ __forceinline__ unsigned ml_signed4(unsigned g, unsigned signs, int k
     asm("prmt.b32 %0, %1, %1, 47768;" : "=r"(m) : "r"(signs << k));
     return m * 0xFEFEFEFFu + (g ^ m);
 }
+
+// Codebooks in a block's shared memory, the device's bytes: one format's,
+// then another's.
+__host__ __device__ constexpr int ml_book_bytes(int f) {
+    return f == ML_IQ2XXS ? 2048 : f == ML_IQ2S ? 8192 : f == ML_IQ3XXS ? 1024 : f == ML_IQ3S ? 2048 : 0;
+}
+__host__ __device__ constexpr int ml_shared_book(int a, int b) {
+    return ml_book_bytes(a) + ml_book_bytes(b) == 0 ? 16
+         : ml_book_bytes(a) + (a == b ? 0 : ml_book_bytes(b));
+}
+
+// Fills them, all of a block's threads calling. Returns the second's.
+template<int FA, int FB>
+__device__ __forceinline__ unsigned char* ml_fill_books(
+    const unsigned char* __restrict__ cb, unsigned char* book
+) {
+    const int step = 16 * blockDim.x;
+    for (int at = 16 * threadIdx.x; at < ml_book_bytes(FA); at += step)
+        *(uint4*)(book + at) = kq_ldg16(cb + ml_book(FA) + at);
+    if (FA == FB) {
+        if (ml_book_bytes(FA) > 0) __syncthreads();
+        return book;
+    }
+    unsigned char* const second = book + ml_book_bytes(FA);
+    for (int at = 16 * threadIdx.x; at < ml_book_bytes(FB); at += step)
+        *(uint4*)(second + at) = kq_ldg16(cb + ml_book(FB) + at);
+    __syncthreads();
+    return second;
+}

@@ -110,10 +110,7 @@ __device__ __forceinline__ void ml_contract_wide(
     // times it stays in its register, and an instruction has room for one
     // immediate.
     const unsigned k = ML_K1024 * blockDim.y;
-    unsigned char* const book_b = book + (FA != FB ? ml_book_bytes(FA) : 0);
-    ml_fill_book<FA>(cb, book);
-    if (FA != FB) ml_fill_book<FB>(cb, book_b);
-    __syncthreads();
+    unsigned char* const book_b = ml_fill_books<FA, FB>(cb, book);
 
     // Pairs fill a dispatch block from its first slot. An empty slot in an
     // eight that is not takes the first one's activations, and nothing reads

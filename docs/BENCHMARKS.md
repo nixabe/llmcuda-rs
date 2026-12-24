@@ -2882,6 +2882,34 @@ found:
 What is left at 512 tokens is the weights themselves: every expert is
 reached, and streaming them is 2.1 of Hy's 4.7 ms and 2.3 of Nemo's 3.8.
 
+## `moe_low`: at one token nothing overlaps unless the kernel makes it
+
+The narrow path of the same kernels is three launches: the input quantized,
+gate and up, down. One token of Nemo's down projection is 960 warps, three
+a scheduler: all of them are resident at once, and what a warp waits for
+costs the launch in full. Ablated a cost at a time (Nemo, gate and up /
+down, us a launch, streaming the bytes alone 22.3 each): 42.7 / 46.5 as it
+stood; 27.2 / 28.6 without its codebook reads; 34.2 / 35.4 with its
+activations always cached; 39.1 / 41.6 with its weights always cached;
+13.1 / 13.6 with all three. The savings add up, which is what waiting for
+one thing after another looks like.
+
+- **The codebook in shared memory**, a copy a block, 42.5 → 33.2 and 46.1 →
+  35.0; Hy's IQ2_S gate and up 94.7 → 58.2.
+- **A block is as large as its codebook makes it.** IQ2_S's is 8 KB, seven
+  to an SM, where 32 rows a block wanted eleven. At 64 rows Hy's gate and up
+  are 59.8 → 56.0 and Nemo's 30.0 → 29.4.
+- **Two rows a lane, and the next superblock's weights and activations out
+  while this one's are contracted**: activations are three byte planes, six
+  loads for 32 of them, and a lane that uses them twice loads half as many.
+  With the block above, 33.0 → 29.4 and 34.8 → 30.0.
+
+The same launches with everything but their loads taken out are 25.6 and
+27.5 for Nemo, 46.5 and 33.7 for Hy, against 29.1, 30.1, 55.9 and 36.8: that
+is what is left, and most of it is the instructions of IQ2_S's gate and up,
+54.9 with the weights cached in blocks of 32 rows. The seams are little of
+it: 0.6 us between launches, 1.9 for the quantizing one.
+
 # WHY NOT
 
 Everything below was built or derived far enough to measure, and rejected. It is recorded so it is not re-attempted; several have been proposed twice.
@@ -3372,6 +3400,8 @@ Each row gives the decisive measurement and why it lost.
 | `hy_v4_flash` sparse read in a wide pass in the shape of the window's (WHY): chunks of 512 keys, scores in registers over the whole contraction, two barriers a chunk, the values read again from L2 | `bench_hy4_attn`, 2,048 rows, a layer's read, with 0.8 of the query common to the pass: **8.25 ms** at 32,768 positions against the step read's 7.58. With nothing in common, at a million: **27.5** against 8.5. Seventy-two rows' chunks are 42 MB, so unless neighbours read alike the values come from memory twice. Chunks of 256 keys took 8.89 and 28.7 ms, of 128 10.87 and 30.6: fewer keys a chunk load the queries more often. |
 | `hy_v4_flash` `k_b` and `v_b` of a wide pass with the operands changed about — rows the tensor cores' sixteen, weights their eight — so that outputs leave in 16-byte stores, and each stretch's weights and inputs asked for a stretch ahead | No faster: **0.86–0.88 and 1.12–1.22 ms** a window layer at 2,048 rows against 0.79 and 1.18 for `hy4_heads`. Blocks of four warps or eight, of 32 rows or 64, one to three a multiprocessor, and the input pulled into L1 at the start are all within 3% or worse. By ablation the products are 0.05 ms of either; the output's stores are 0.26 and 0.31, the input 0.11 and 0.25. Every block of a wave reads its input together, multiplies with the bus idle and writes together: cycle stamps give `k_b` 14,500 cycles for 48 KB of input, 16,500 for a loop that needs 12,300, and up to 7,400 for the output. |
 | `hy_v4_flash` long-row selection (WHY) with a row's floor made by one block that scores the row's sample itself, in place of the scoring grid writing the sample and a block ranking it | nsys, a million positions: **3.18 ms** a layer at 2,048 rows, 8,192 pools sampled, against 1.20 for the sample's scores and 0.76 for the rank; **60 us** for one row at 4,096 against 11 and 25 at 8,192. One SM waits for each load of its row's sample where the grid has them all in flight, and it takes one row a warp. |
+| `moe_low` narrow, shapes around the one shipped (one run each, medians of some 3,000 launches, us) | Prefetching the weights and not the activations, a row a lane: Nemo **33.0 → 33.7 / 34.8 → 36.0**, Hy 58.6 → 60.1 / 42.5 → 44.5: the wait moves to the activations. Twice the warps on half the superblocks each: down 30.1 → 31.8. Four rows a lane: nothing for IQ3_S, and Hy IQ4_XS a layer **117 → 169**, its records being 64 bytes and the registers gone. |
+| `moe_low` narrow, the input quantized inside gate and up's blocks | Not built: the launch is 1.9 us and its seam 0.5, of 62 (Nemo) to 97 (Hy) a layer, and every block of a token would quantize the whole row again. |
 | `moe_low` codebooks as binary16 in shared memory, eight bytes for four weights, so that a lookup needs no widening | 18% fewer instructions and slower in both designs, three interleaved rounds, IQ3_S at 512 / 2,048 tokens: **3.75 → 4.61 / 6.79 → 7.56 ms** decoding into registers, 4.94 → 5.77 / 7.22 → 8.07 staging. 32 random reads of a word already collide in shared memory's 32 banks; of two words they have sixteen places to go. The lookups are bound by banks, not by what follows them. |
 | `moe_low` barriers to hold a block's eight warps to one step, so that L1 would serve seven of them what the first one loaded | Nothing at any interval: Hy at 2,048 tokens **12.88 ms** without, 12.76 / 12.82 / 12.79 / 12.86 with one every 8 / 4 / 2 / 1 steps (one run each, medians of five). The warps were not apart; L1 did not hold the lines. Loading them once into shared memory is what worked (WHY). |
 | `qwen4exp` screened selection (WHY) with its floor taken from the whole row: each thread keeping the best eight keys of its chunk in registers, the block's 512th best of those the floor, in place of a level guessed from a sample and checked by a count | Slower than the guess at every depth, the same tokens. nsys at 200,000 positions, three sequences, one session each: `q4s_index_pick_settled` **8.26 ms** a launch against 6.09 with the sampled level (35.5 unscreened), `q4s_index_pick_seqs` **142 us** against 87 (282). `bench_qwen4`, 2,048-row passes: 2,445 tok/s against 2,502 from 131,072 to 200,000 positions and 2,332 against 2,405 from there to 259,000; three sequences decoding at 200,000, 157.4 against 162.4. A row's block is one multiprocessor and what it costs is its operations a key: holding the best eight is eight compare-exchanges for each of 50,000 keys before anything is counted, and the sample is 4,096 keys whatever the row's length. The exact floor stages fewer keys, and the selection over 5,632 staged keys was never the cost. |

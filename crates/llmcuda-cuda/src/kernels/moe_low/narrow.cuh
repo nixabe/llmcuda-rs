@@ -6,7 +6,12 @@
 // activations are integers of 22 bits a block of 32 in three byte planes,
 // three `dp4a` contract four weights, and the integer sums are exact. A
 // thread owns whole records, 64 weights of a row, so a warp's loads are
-// eight rows of four quarters, whole cache lines.
+// eight rows of four quarters, whole cache lines; and it owns the record
+// eight rows on, for the same activations.
+//
+// At one token every warp of a launch is resident at once, and what it waits
+// for it waits for alone: so its loads go out a superblock ahead, and the
+// codebook, two to eight kilobytes read at random, is in shared memory.
 //
 // Three launches a layer: the input quantized; gate, up and the activation,
 // written as the down projection's own quantized input; and the down
@@ -95,37 +100,50 @@ __device__ __forceinline__ float ml_dot(
     return v;
 }
 
-// Rows `r0 .. r0 + 8` of an expert's matrix, or of two of one shape, against
-// superblocks `from .. to` of a row of activations: a lane a record. A row's
-// part of the sums to `a` and `b`, on lanes 0 to 7.
+// Rows `r0 .. r0 + 16` of an expert's matrix, or of two of one shape,
+// against superblocks `from .. to` of a row of activations: a lane a record
+// of two rows eight apart, both in one tile. A row's part of the sums to
+// `a[g]` and `b[g]`, for row `r0 + 8 g + lane` on lanes 0 to 7.
 template<int FA, int FB, bool PAIR, int OUT, int KD>
 __device__ __forceinline__ void ml_contract(
     const unsigned char* __restrict__ wa, const unsigned char* __restrict__ wb,
-    int e, int r0, int from, int to, const MlActs& x, const unsigned char* __restrict__ cb,
-    float& a, float& b
+    int e, int r0, int from, int to, const MlActs& x, const unsigned char* book_a,
+    const unsigned char* book_b, float a[2], float b[2]
 ) {
     const int lane = threadIdx.x & 31, q = lane >> 3, r = r0 + (lane & 7);
     const unsigned char* ta = ml_tile<FA, OUT, KD>(wa, e, r);
     const unsigned char* tb = PAIR ? ml_tile<FB, OUT, KD>(wb, e, r) : ta;
-    a = 0.0f;
-    b = 0.0f;
-    for (int sb = from; sb < to; ++sb) {
-        MlRec ra, rb;
-        ml_rec<FA>(ta, sb, q, r & 31, ra);
-        if (PAIR) ml_rec<FB>(tb, sb, q, r & 31, rb);
+    // The next superblock's loads are out while this one's are used.
+    struct Step { MlRec a[2], b[PAIR ? 2 : 1]; MlAct x[2]; } now, next;
+    auto load = [&](int sb) {
         #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const int j = 2 * q + i;
-            const MlAct act = ml_act(x, 8 * sb + j);
-            a += ml_dot<FA>(ra, i, j, act, cb + ml_book(FA));
-            if (PAIR) b += ml_dot<FB>(rb, i, j, act, cb + ml_book(FB));
+        for (int g = 0; g < 2; ++g) {
+            ml_rec<FA>(ta, sb, q, (r & 31) + 8 * g, next.a[g]);
+            if (PAIR) ml_rec<FB>(tb, sb, q, (r & 31) + 8 * g, next.b[PAIR ? g : 0]);
         }
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) next.x[i] = ml_act(x, 8 * sb + 2 * q + i);
+    };
+    a[0] = a[1] = b[0] = b[1] = 0.0f;
+    load(from);
+    for (int sb = from; sb < to; ++sb) {
+        now = next;
+        if (sb + 1 < to) load(sb + 1);
+        #pragma unroll
+        for (int i = 0; i < 2; ++i)
+            #pragma unroll
+            for (int g = 0; g < 2; ++g) {
+                a[g] += ml_dot<FA>(now.a[g], i, 2 * q + i, now.x[i], book_a);
+                if (PAIR) b[g] += ml_dot<FB>(now.b[PAIR ? g : 0], i, 2 * q + i, now.x[i], book_b);
+            }
     }
     #pragma unroll
-    for (int off = 16; off > 4; off >>= 1) {
-        a += __shfl_xor_sync(0xffffffff, a, off);
-        if (PAIR) b += __shfl_xor_sync(0xffffffff, b, off);
-    }
+    for (int g = 0; g < 2; ++g)
+        #pragma unroll
+        for (int off = 16; off > 4; off >>= 1) {
+            a[g] += __shfl_xor_sync(0xffffffff, a[g], off);
+            if (PAIR) b[g] += __shfl_xor_sync(0xffffffff, b[g], off);
+        }
 }
 
 // The largest magnitude of a block of 32, a lane an element, as the scale
@@ -167,11 +185,11 @@ __device__ __forceinline__ void ml_store32(
     if (lane == 0) d[at] = dd;
 }
 
-// Gate, up and the activation of one pair, 32 rows a block, into the down
-// projection's planes. A warp takes eight rows' records of its part of the
-// superblocks.
+// Gate, up and the activation of one pair, ML_FN_ROWS rows a block, into the
+// down projection's planes: a warp sixteen rows, and then a warp a block of
+// 32 activations.
 //
-// grid: (ML_FF / 32, tokens * ML_TOPK), `128 * ML_FN_DEAL` threads.
+// grid: (ML_FF / ML_FN_ROWS, tokens * ML_TOPK), a warp sixteen rows.
 template<int FG, int FU>
 __device__ __forceinline__ void ml_ffn_narrow_impl(
     const unsigned char* __restrict__ gate, const unsigned char* __restrict__ up,
@@ -179,40 +197,32 @@ __device__ __forceinline__ void ml_ffn_narrow_impl(
     const float* __restrict__ xd, int xrows, const unsigned char* __restrict__ cb,
     unsigned char* __restrict__ iq, float* __restrict__ id, int irows
 ) {
-    __shared__ float part[2][ML_FN_DEAL][32];
+    __shared__ float y[ML_FN_ROWS];
+    __shared__ __align__(16) unsigned char book[ml_shared_book(FU, FG)];
     const int pair = blockIdx.y;
     const int e = ids[pair];
     if (e < 0) return;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int band = 8 * (warp & 3), deal = warp >> 2;
+    const int r0 = blockIdx.x * ML_FN_ROWS;
+    unsigned char* const book_g = ml_fill_books<FU, FG>(cb, book);
     const MlActs x = ml_acts<ML_K>(xq, xd, xrows, pair / ML_TOPK);
-    constexpr int SBS = ML_K / 256;
-    float u, g;
+    float u[2], g[2];
     ml_contract<FU, FG, ML_GATED, ML_FF, ML_K>(
-        up, gate, e, blockIdx.x * 32 + band, SBS * deal / ML_FN_DEAL,
-        SBS * (deal + 1) / ML_FN_DEAL, x, cb, u, g);
+        up, gate, e, r0 + warp * 16, 0, ML_K / 256, x, book, book_g, u, g);
     if (lane < 8) {
-        part[0][deal][band + lane] = u;
-        if (ML_GATED) part[1][deal][band + lane] = g;
+        y[warp * 16 + lane] = ml_activate(g[0], u[0]);
+        y[warp * 16 + 8 + lane] = ml_activate(g[1], u[1]);
     }
     __syncthreads();
-    if (warp == 0) {
-        u = part[0][0][lane];
-        g = ML_GATED ? part[1][0][lane] : 0.0f;
-        #pragma unroll
-        for (int i = 1; i < ML_FN_DEAL; ++i) {
-            u += part[0][i][lane];
-            if (ML_GATED) g += part[1][i][lane];
-        }
-        ml_store32<ML_FF>(ml_activate(g, u), iq, id, irows, pair, blockIdx.x);
-    }
+    if (warp < ML_FN_ROWS / 32)
+        ml_store32<ML_FF>(y[threadIdx.x], iq, id, irows, pair, r0 / 32 + warp);
 }
 
-// Sixteen output rows of one pair's down projection, weighted. The block
-// that is a token's last to finish with those rows sums them over its
-// experts, in the router's order.
+// Sixteen output rows of one pair's down projection, weighted; its warps
+// share the superblocks. The block that is a token's last to finish with
+// those rows sums them over its experts, in the router's order.
 //
-// grid: (ML_OUT / 16, tokens * ML_TOPK), `64 * ML_DN_DEAL` threads.
+// grid: (ML_OUT / 16, tokens * ML_TOPK), ML_DN_WARPS warps.
 template<int F>
 __device__ __forceinline__ void ml_down_narrow_impl(
     const unsigned char* __restrict__ down, const int* __restrict__ ids,
@@ -220,28 +230,31 @@ __device__ __forceinline__ void ml_down_narrow_impl(
     const float* __restrict__ id, int irows, const unsigned char* __restrict__ cb,
     volatile float* __restrict__ partial, int* __restrict__ done, float* __restrict__ out
 ) {
-    __shared__ float part[ML_DN_DEAL][16];
+    __shared__ float part[ML_DN_WARPS][16];
+    __shared__ __align__(16) unsigned char book[ml_shared_book(F, F)];
     const int pair = blockIdx.y, t = pair / ML_TOPK, e = ids[pair];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int band = 8 * (warp & 1), deal = warp >> 1;
     constexpr int SBS = ML_FF / 256;
-    float v = 0.0f;
+    float v[2] = {0.0f, 0.0f}, none[2];
     if (e >= 0) {
+        ml_fill_books<F, F>(cb, book);
         const MlActs x = ml_acts<ML_FF>(iq, id, irows, pair);
-        float none;
         ml_contract<F, F, false, ML_OUT, ML_FF>(
-            down, down, e, blockIdx.x * 16 + band, SBS * deal / ML_DN_DEAL,
-            SBS * (deal + 1) / ML_DN_DEAL, x, cb, v, none);
+            down, down, e, blockIdx.x * 16, SBS * warp / ML_DN_WARPS,
+            SBS * (warp + 1) / ML_DN_WARPS, x, book, book, v, none);
     }
-    if (lane < 8) part[deal][band + lane] = v;
+    if (lane < 8) {
+        part[warp][lane] = v[0];
+        part[warp][8 + lane] = v[1];
+    }
     __syncthreads();
     if (warp > 0) return;
     const int n = blockIdx.x * 16 + (lane & 15);
     if (lane < 16) {
-        v = part[0][lane];
+        float sum = part[0][lane];
         #pragma unroll
-        for (int i = 1; i < ML_DN_DEAL; ++i) v += part[i][lane];
-        partial[(long long)pair * ML_OUT + n] = e >= 0 ? weights[pair] * v : 0.0f;
+        for (int w = 1; w < ML_DN_WARPS; ++w) sum += part[w][lane];
+        partial[(long long)pair * ML_OUT + n] = e >= 0 ? weights[pair] * sum : 0.0f;
     }
     // Every lane's sums are out before the one count that says so.
     __threadfence();
@@ -253,10 +266,10 @@ __device__ __forceinline__ void ml_down_narrow_impl(
     __threadfence();
     if (lane == 0) done[t * (ML_OUT / 16) + blockIdx.x] = 0;
     if (lane < 16) {
-        v = 0.0f;
+        float sum = 0.0f;
         #pragma unroll
-        for (int k = 0; k < ML_TOPK; ++k) v += partial[((long long)t * ML_TOPK + k) * ML_OUT + n];
-        out[(long long)t * ML_OUT + n] = v;
+        for (int k = 0; k < ML_TOPK; ++k) sum += partial[((long long)t * ML_TOPK + k) * ML_OUT + n];
+        out[(long long)t * ML_OUT + n] = sum;
     }
 }
 

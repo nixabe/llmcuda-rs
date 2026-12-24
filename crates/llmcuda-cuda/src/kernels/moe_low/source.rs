@@ -5,10 +5,12 @@ use std::fmt::Write;
 use super::super::moe_kq::{FP16_PRIMS_SRC, INT_PRIMS_SRC};
 use super::{LowActivation, LowFormats, LowShape};
 
-/// Warps that share a row group's superblocks in a block of the narrow
-/// projections: gate and up's, and down's. `ML_FN_DEAL`, `ML_DN_DEAL`.
-pub(super) const FFN_DEAL: usize = 1;
-pub(super) const DOWN_DEAL: usize = 2;
+/// Rows of gate and up a block of the narrow path contracts, sixteen a warp.
+/// `ML_FN_ROWS`.
+pub(super) const FFN_ROWS: usize = 64;
+/// Warps that share the superblocks of a block's sixteen rows of its down
+/// projection. `ML_DN_WARPS`.
+pub(super) const DOWN_WARPS: usize = 2;
 
 /// The names of the kernels a layer runs: narrow and wide, of its gate and
 /// up, then of its down.
@@ -51,8 +53,8 @@ pub(super) fn source(shape: &LowShape, activation: LowActivation, layers: &[LowF
         ("ML_GATED", gated),
         ("ML_CLAMPED", usize::from(limit > 0.0)),
         ("ML_SUMS", usize::from(sums)),
-        ("ML_FN_DEAL", FFN_DEAL),
-        ("ML_DN_DEAL", DOWN_DEAL),
+        ("ML_FN_ROWS", FFN_ROWS),
+        ("ML_DN_WARPS", DOWN_WARPS),
     ] {
         let _ = writeln!(src, "#define {name} {value}");
     }

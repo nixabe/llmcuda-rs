@@ -16,20 +16,6 @@ __device__ __forceinline__ int ml_element(int p) {
     return (p & ~255) | ((p >> 2) & 0x38) | ((p & 0x18) << 3) | (p & 4) | ((p & 1) << 1) | ((p >> 1) & 1);
 }
 
-// A format's codebook in a block's shared memory, the device's bytes.
-__host__ __device__ constexpr int ml_book_bytes(int f) {
-    return f == ML_IQ2XXS ? 2048 : f == ML_IQ2S ? 8192 : f == ML_IQ3XXS ? 1024 : f == ML_IQ3S ? 2048 : 0;
-}
-__host__ __device__ constexpr int ml_shared_book(int a, int b) {
-    return ml_book_bytes(a) + ml_book_bytes(b) == 0 ? 16
-         : ml_book_bytes(a) + (a == b ? 0 : ml_book_bytes(b));
-}
-template<int F>
-__device__ __forceinline__ void ml_fill_book(const unsigned char* __restrict__ cb, unsigned char* book) {
-    for (int at = 16 * threadIdx.x; at < ml_book_bytes(F); at += 16 * blockDim.x)
-        *(uint4*)(book + at) = kq_ldg16(cb + ml_book(F) + at);
-}
-
 __device__ __forceinline__ unsigned ml_fma2(unsigned a, unsigned b, unsigned c) {
     unsigned v;
     asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(v) : "r"(a), "r"(b), "r"(c));

@@ -9,6 +9,7 @@ use tracing::debug;
 use super::error::WorkerExecutionError;
 use super::host::Worker;
 use crate::cache::snapshots::SequenceSnapshot;
+use crate::serving::Executed;
 use crate::serving::runtime::DeviceStep;
 
 impl Worker {
@@ -91,13 +92,14 @@ impl Worker {
         let batch = std::mem::take(&mut self.batch_scratch);
         let settle = self.scheduler.paces(&batch);
         let started = Instant::now();
-        let mut step = self
+        let Executed { mut step, behind } = self
             .runtime
             .as_ref()
             .expect("runtime was checked above")
             .execute(batch, settle)
             .map_err(WorkerExecutionError::Runtime)?;
-        let elapsed = started.elapsed();
+        // What this step took, and not those it was given behind.
+        let elapsed = started.elapsed().saturating_sub(behind);
         let prefill_tokens = step
             .scheduled
             .prefills

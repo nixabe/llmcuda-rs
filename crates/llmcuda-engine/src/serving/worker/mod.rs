@@ -15,6 +15,8 @@
 //! weights, fixed serving shapes and per-request sequence states.
 
 mod admission;
+#[cfg(test)]
+mod ahead_tests;
 mod config;
 mod error;
 mod host;

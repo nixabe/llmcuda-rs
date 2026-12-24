@@ -51,6 +51,15 @@ pub struct SnapshotSlots {
 }
 
 impl SnapshotSlots {
+    /// Of an arena that holds nothing.
+    #[cfg(test)]
+    pub(crate) fn none() -> Self {
+        Self {
+            intervals: LeasePool::new(Vec::new()),
+            states: ClaimPool::new(Vec::new()),
+        }
+    }
+
     /// Snapshots a live sequence could take right now: the scarcer of the
     /// two pools, counting a recurrent state another snapshot would give up
     /// on demand as free.

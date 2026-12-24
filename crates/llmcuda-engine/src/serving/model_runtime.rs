@@ -78,6 +78,25 @@ pub(crate) trait ModelRuntime {
     /// Wait for the device to finish what it was given.
     fn settle(&self) -> Result<(), RuntimeError>;
 
+    /// The most prompt steps to have with the device at once, for a model
+    /// split over cards that each work on a step of their own: one for every
+    /// card and one more, so that the first card has its next at hand. Zero,
+    /// for a model on one card, counts none and waits for none.
+    fn steps_ahead(&self) -> usize {
+        0
+    }
+
+    /// Note how far the device's work goes now as mark `slot`, one of
+    /// [`Self::steps_ahead`], in place of what was noted there before.
+    fn mark(&mut self, _slot: usize) -> Result<(), RuntimeError> {
+        Ok(())
+    }
+
+    /// Wait for the device to get as far as mark `slot` was noted at.
+    fn reach(&self, _slot: usize) -> Result<(), RuntimeError> {
+        Ok(())
+    }
+
     /// A snapshot of a live sequence where it stands. The engine asks for
     /// none itself: what a step passes a boundary with is in its
     /// [`RuntimeStep::retained`].

@@ -7,6 +7,7 @@
 //! touches it, or its device context.
 
 mod admission;
+mod ahead;
 pub(crate) mod board;
 pub mod decision;
 pub mod engine;
@@ -27,16 +28,18 @@ use llmcuda_sched::request::{BatchDescription, NewRequest, RequestId};
 pub(crate) use admission::check_prompt;
 pub(crate) use model_runtime::ModelRuntime;
 
+use self::ahead::{Ahead, Executed};
 use crate::cache::PrefixCache;
 use crate::cache::snapshots::{SequenceSnapshot, SnapshotSlots};
 use crate::image::SequenceImage;
 use crate::models;
 use crate::sampling::SamplingParams;
 use crate::serving::decision::DecisionSpans;
-use crate::serving::runtime::{RuntimeConfig, RuntimeError, RuntimeStep};
+use crate::serving::runtime::{RuntimeConfig, RuntimeError};
 
 /// Answer commands until the handle stops the thread or is gone.
 fn serve(runtime: &mut dyn ModelRuntime, commands: &Receiver<RuntimeCommand>) {
+    let mut ahead = Ahead::default();
     while let Ok(command) = commands.recv() {
         match command {
             RuntimeCommand::Admit {
@@ -81,11 +84,7 @@ fn serve(runtime: &mut dyn ModelRuntime, commands: &Receiver<RuntimeCommand>) {
                 settle,
                 reply,
             } => {
-                let mut step = runtime.execute(batch);
-                if settle && let Ok(Err(error)) = step.as_ref().map(|_| runtime.settle()) {
-                    step = Err(error);
-                }
-                let _ = reply.send(step);
+                let _ = reply.send(ahead.execute(runtime, batch, settle));
             }
             RuntimeCommand::Snapshot { id, reply } => {
                 let _ = reply.send(runtime.snapshot(id));
@@ -124,7 +123,7 @@ enum RuntimeCommand {
         batch: BatchDescription,
         /// Whether to answer only once the device is done with the step.
         settle: bool,
-        reply: SyncSender<Result<RuntimeStep, RuntimeError>>,
+        reply: SyncSender<Result<Executed, RuntimeError>>,
     },
     Snapshot {
         id: RequestId,
@@ -164,11 +163,21 @@ impl DeviceRuntimeHandle {
             .iter()
             .map(usize::to_string)
             .collect();
+        Self::start(ordinals.join("+"), move || {
+            load(&model_path, config, runtime)
+        })
+    }
+
+    /// Start the thread `name` of the runtime `load` makes on it.
+    fn start(
+        name: String,
+        load: impl FnOnce() -> Result<Box<dyn ModelRuntime>, RuntimeError> + Send + 'static,
+    ) -> Result<Self, RuntimeError> {
         let (commands, receiver) = sync_channel::<RuntimeCommand>(1);
         let (ready_tx, ready_rx) = sync_channel::<Result<Ready, RuntimeError>>(0);
         let thread = std::thread::Builder::new()
-            .name(format!("llmcuda-gpu-{}", ordinals.join("+")))
-            .spawn(move || match load(&model_path, config, runtime) {
+            .name(format!("llmcuda-gpu-{name}"))
+            .spawn(move || match load() {
                 Ok(mut runtime) => {
                     let ready = Ready {
                         slots: runtime.slots(),
@@ -293,7 +302,7 @@ impl DeviceRuntimeHandle {
         &self,
         batch: BatchDescription,
         settle: bool,
-    ) -> Result<RuntimeStep, RuntimeError> {
+    ) -> Result<Executed, RuntimeError> {
         self.request(|reply| RuntimeCommand::Execute {
             batch,
             settle,

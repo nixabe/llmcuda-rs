@@ -17,6 +17,10 @@
 //! - [`GraphCapture`] — record a stream and replay it.
 //! - [`Gemm`] — a vendor library matrix multiply.
 //!
+//! [`Collective`] is apart from both: what one device of several that share
+//! a model asks of the others. A backend without it serves a model whole on
+//! each device.
+//!
 //! Every handle is an associated type, and every operation an associated
 //! function taking the handles it needs. Code written against the contract is
 //! generic over `B: Backend` and monomorphized: no trait object and no
@@ -47,10 +51,12 @@
 //! backend. An implementation runs them on its own hardware; passing them is
 //! what "implements the contract" means.
 
+mod collective;
 pub mod conformance;
 mod traits;
 mod types;
 
+pub use collective::Collective;
 pub use traits::{Backend, Gemm, GraphCapture, KernelLaunch, PushArg};
 pub use types::{
     CaptureScope, DType, DeviceAddress, DeviceDescription, Element, EventKind, GemmOperand,

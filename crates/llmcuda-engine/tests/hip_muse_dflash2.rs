@@ -57,9 +57,23 @@ const TEXT: &str = "The capital of France is Paris. The capital of Germany is Be
     The capital of Italy is Rome. The capital of Spain is Madrid. The capital of \
     Portugal is Lisbon. The capital of Austria is Vienna. The capital of Japan is";
 
-/// The model, its configuration, the drafter and the prompt; None, having
-/// said why, without them.
-fn served() -> Option<(PathBuf, ModelConfig, PathBuf, Vec<i32>)> {
+/// Numbers in no order, all of them and then the first few again: the trunk
+/// goes on copying them. Nothing in the text says which comes next, so a
+/// drafter follows it only from a context that holds the first time through.
+fn numbers_begun_again() -> String {
+    let mut x = 12_345u32;
+    let numbers: Vec<String> = (0..120)
+        .map(|_| {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (100 + (x >> 16) % 900).to_string()
+        })
+        .collect();
+    format!("{}\n{}", numbers.join(" "), numbers[..12].join(" "))
+}
+
+/// The model, its configuration, the drafter and `text` as a prompt; None,
+/// having said why, without them.
+fn served(text: &str) -> Option<(PathBuf, ModelConfig, PathBuf, Vec<i32>)> {
     let model_path = path("LLMCUDA_MUSE_MODEL")?;
     let drafter = path("LLMCUDA_MUSE_DFLASH2")?;
     let file = GgufFile::open(&model_path).expect("the model parses");
@@ -68,7 +82,7 @@ fn served() -> Option<(PathBuf, ModelConfig, PathBuf, Vec<i32>)> {
         .get_u32("tokenizer.ggml.bos_token_id")
         .expect("the file names its BOS");
     let tok = tokenizer::from_gguf(&model_path).expect("the tokenizer builds");
-    let ids = tok.encode(TEXT, false).expect("the prompt tokenizes");
+    let ids = tok.encode(text, false).expect("the prompt tokenizes");
     let prompt = std::iter::once(bos)
         .chain(ids.get_ids().iter().copied())
         .map(|id| id as i32)
@@ -221,13 +235,19 @@ fn turn(engine: &mut Engine, id: u64, prompt: &[i32], output: u32) -> Turn {
 /// drafter's context is the first one's; then, once a stranger has taken the
 /// one slot, the second request again with nothing to resume.
 ///
+/// The text is numbers being copied, so a context that starts over where the
+/// request resumes cannot follow it. Measured on UD-IQ3_M: 7.88 tokens a
+/// step resumed, as cold; 2.10 with the context started over, as it was
+/// before it was kept. On the list of capitals the two were 4.20 and 3.50
+/// against 3.94 cold, too near each other to tell apart.
+///
 /// The plain engine is asked the same in the same order, since a resumed
 /// request's rows were decode steps that a cold prefill runs as one wide
 /// pass, and the two round differently.
 #[test]
 fn a_resumed_request_drafts_from_the_context_kept_for_it() {
     let _device = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some((model_path, model, drafter, prompt)) = served() else {
+    let Some((model_path, model, drafter, prompt)) = served(&numbers_begun_again()) else {
         return;
     };
     // Without the BOS, it shares not even a first token with the others.
@@ -295,7 +315,7 @@ fn a_resumed_request_drafts_from_the_context_kept_for_it() {
 #[test]
 fn a_drafter_keeps_the_tokens_and_saves_steps() {
     let _device = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some((model_path, model, drafter, prompt)) = served() else {
+    let Some((model_path, model, drafter, prompt)) = served(TEXT) else {
         return;
     };
     let requests = [(prompt, OUTPUT)];
@@ -313,7 +333,7 @@ fn a_drafter_keeps_the_tokens_and_saves_steps() {
 #[test]
 fn batched_drafting_keeps_three_requests_tokens_and_saves_steps() {
     let _device = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some((model_path, model, drafter, prompt)) = served() else {
+    let Some((model_path, model, drafter, prompt)) = served(TEXT) else {
         return;
     };
     // The prompt, and two of its tokens from other starting points after

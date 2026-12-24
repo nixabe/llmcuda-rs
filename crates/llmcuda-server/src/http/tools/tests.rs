@@ -13,6 +13,32 @@ fn ifm_calls_survive_every_stream_split() {
     }
 }
 
+/// A schema that admits only strings keeps a value's text, however it says
+/// so; the call's text decides where it admits more.
+#[test]
+fn values_are_typed_by_what_their_schema_admits() {
+    let tool = ToolDefinition::from_openai(&json!({ "function": {
+        "name": "f",
+        "parameters": {
+            "properties": {
+                "level": { "enum": ["1", "2"] },
+                "id": { "$ref": "#/$defs/id" },
+                "maybe": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+                "either": { "anyOf": [{ "type": "string" }, { "type": "integer" }] },
+            },
+            "$defs": { "id": { "type": "string" } },
+        },
+    }}))
+    .expect("a tool");
+    let raw = "<tool_call><function=f><parameter=level>1</parameter><parameter=id>7</parameter>\
+               <parameter=maybe>true</parameter><parameter=either>3</parameter></function></tool_call>";
+    let expected = json!({ "level": "1", "id": "7", "maybe": "true", "either": 3 });
+    assert_eq!(
+        events(&mut ToolCallParser::new(&[tool]), &[raw]),
+        [call("f", expected)]
+    );
+}
+
 #[test]
 fn sandbox_arguments_survive_every_stream_split() {
     let tool = ToolDefinition::from_anthropic(&json!({

@@ -240,6 +240,46 @@ fn resolves_to_string(root: &Value, schema: &Value, seen: &mut Vec<String>) -> b
     )
 }
 
+/// Whether a string is all the schema admits, `null` beside it aside: then
+/// a value is its text even where that reads as JSON, `1` or `true`.
+///
+/// Narrower than `resolves_to_string`, which one string branch satisfies.
+/// `root` is the schema that `schema`'s references are written against.
+pub fn only_strings(root: &Value, schema: &Value) -> bool {
+    fn all(root: &Value, schema: &Value, seen: &mut Vec<String>) -> bool {
+        if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
+            if seen.iter().any(|been| been == reference) {
+                return false;
+            }
+            seen.push(reference.to_owned());
+            let found = resolve(root, reference).is_some_and(|target| all(root, target, seen));
+            seen.pop();
+            return found;
+        }
+        match schema.get("type") {
+            Some(Value::String(kind)) => return kind == "string",
+            Some(Value::Array(kinds)) => {
+                return kinds.iter().all(|kind| kind == "string" || kind == "null");
+            }
+            _ => {}
+        }
+        let branches = |key: &str| schema.get(key).and_then(Value::as_array);
+        if let Some(alternatives) = branches("anyOf").or_else(|| branches("oneOf")) {
+            let null = |schema: &Value| schema_type(schema) == Some("null");
+            return !alternatives.iter().all(null)
+                && alternatives
+                    .iter()
+                    .all(|one| null(one) || all(root, one, seen));
+        }
+        if let Some(values) = branches("enum") {
+            return values.iter().any(Value::is_string)
+                && values.iter().all(|one| one.is_string() || one.is_null());
+        }
+        schema.get("const").is_some_and(Value::is_string)
+    }
+    all(root, schema, &mut Vec::new())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,6 +327,38 @@ mod tests {
             json!({ "format": "uri" }),
         ] {
             assert_eq!(value_spec(&json!({}), &schema), ValueSpec::Text, "{schema}");
+        }
+    }
+
+    #[test]
+    fn a_schema_of_strings_alone_is_told_from_one_with_a_string_branch() {
+        let root = json!({ "$defs": {
+            "name": { "type": "string" },
+            "loop": { "$ref": "#/$defs/loop" },
+        } });
+        for schema in [
+            json!({ "type": "string" }),
+            json!({ "type": ["string", "null"] }),
+            json!({ "enum": ["1", "2", null] }),
+            json!({ "const": "1" }),
+            json!({ "$ref": "#/$defs/name" }),
+            json!({ "anyOf": [{ "$ref": "#/$defs/name" }, { "type": "null" }] }),
+            json!({ "oneOf": [{ "const": "1" }, { "const": "2" }] }),
+        ] {
+            assert!(only_strings(&root, &schema), "{schema}");
+        }
+        for schema in [
+            json!({}),
+            json!({ "type": "integer" }),
+            json!({ "type": "null" }),
+            json!({ "enum": [1, "1"] }),
+            json!({ "enum": [null] }),
+            json!({ "anyOf": [{ "type": "integer" }, { "type": "string" }] }),
+            json!({ "anyOf": [{ "type": "null" }] }),
+            json!({ "$ref": "#/$defs/loop" }),
+            json!({ "$ref": "#/$defs/none" }),
+        ] {
+            assert!(!only_strings(&root, &schema), "{schema}");
         }
     }
 

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use llmcuda_grammar::{ToolGrammar, ToolSpec, Vocab};
+use llmcuda_grammar::{ToolGrammar, ToolSpec, Vocab, only_strings};
 use serde_json::{Map, Value, json};
 
 /// One tool the caller offered, in the shape the prompt and the parser need.
@@ -14,20 +14,9 @@ pub(crate) struct ToolDefinition {
     /// prompt's `<tools>` block, exactly as the template's `tool | tojson`
     /// renders whatever the caller passed.
     pub(crate) wrapper: Value,
-    /// Parameter name → whether its declared schema type is `string`, which
+    /// Parameter name → whether its schema admits only strings, which
     /// decides raw-text versus JSON parsing of the value.
     pub(super) string_params: HashMap<String, bool>,
-}
-
-/// Whether a JSON schema fragment declares a plain string.
-fn schema_is_string(schema: &Value) -> bool {
-    match schema.get("type") {
-        Some(Value::String(kind)) => kind == "string",
-        Some(Value::Array(kinds)) => kinds
-            .iter()
-            .all(|kind| matches!(kind, Value::String(k) if k == "string" || k == "null")),
-        _ => false,
-    }
 }
 
 /// The tools a request offered, after dropping the ones this server cannot
@@ -165,12 +154,11 @@ impl ToolDefinition {
             parameters.cloned().unwrap_or(json!({})),
         );
         let string_params = parameters
-            .and_then(|parameters| parameters.get("properties"))
-            .and_then(Value::as_object)
-            .map(|properties| {
+            .and_then(|root| Some((root, root.get("properties")?.as_object()?)))
+            .map(|(root, properties)| {
                 properties
                     .iter()
-                    .map(|(key, schema)| (key.clone(), schema_is_string(schema)))
+                    .map(|(key, schema)| (key.clone(), only_strings(root, schema)))
                     .collect()
             })
             .unwrap_or_default();

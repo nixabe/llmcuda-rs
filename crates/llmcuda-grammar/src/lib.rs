@@ -45,7 +45,7 @@ mod spec;
 mod vocab;
 
 pub use machine::Machine;
-pub use spec::{ParamSpec, ToolSpec, ValueSpec};
+pub use spec::{ParamSpec, ToolSpec, ValueSpec, only_strings};
 pub use vocab::Vocab;
 
 use std::sync::Arc;

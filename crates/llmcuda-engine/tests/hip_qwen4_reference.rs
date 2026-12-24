@@ -551,9 +551,23 @@ fn a_piece_without_logits_leaves_the_same_state() {
     };
     let (file, stream) = (Arc::new(file), Hip::default_stream(&ctx));
     let token = |i: usize| ((i * 7919 + 13) % 150_000) as u32;
-    for mtp in [false, true] {
-        let loaded =
-            Qwen4Model::load_serving(&ctx, &stream, &file, EngramPlacement::Mapped, None, 6, mtp);
+    // The last layer's experts on the device, and with every layer's in host
+    // memory, where a layer left out is not copied in either.
+    let cases = [
+        (false, 6, "the device"),
+        (false, usize::MAX, "the host"),
+        (true, 6, "the device"),
+    ];
+    for (mtp, host_layers, home) in cases {
+        let loaded = Qwen4Model::load_serving(
+            &ctx,
+            &stream,
+            &file,
+            EngramPlacement::Mapped,
+            None,
+            host_layers,
+            mtp,
+        );
         let model = match loaded {
             Ok(model) => model,
             Err(error) if mtp => {
@@ -642,11 +656,13 @@ fn a_piece_without_logits_leaves_the_same_state() {
                 .count();
             assert_eq!(
                 differ, 0,
-                "output {i}, {what}: logits differ, MTP block {mtp}"
+                "output {i}, {what}: logits differ, MTP block {mtp}, the last layer's experts \
+                 on {home}"
             );
         }
         println!(
-            "{depth} positions in {} pieces, {} outputs after them, MTP block {mtp}: the same bits",
+            "{depth} positions in {} pieces, {} outputs after them, MTP block {mtp}, the last \
+             layer's experts on {home}: the same bits",
             cut.len(),
             whole.len()
         );

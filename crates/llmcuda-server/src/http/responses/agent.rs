@@ -13,6 +13,7 @@ use super::super::tools::{OfferedTools, ToolCallParser};
 use super::super::{AppState, sse_named, unix_now};
 use super::request::{DIALECT, ResponsesRequest};
 use super::respond::Envelope;
+use crate::tokenizer::encode_prompt;
 
 /// The model adapter admits one inference request per loop turn. `generation`
 /// is fully consumed and dropped before the loop begins external tool work.
@@ -46,15 +47,11 @@ impl llmcuda_server::agent::Model for McpModel {
             .state
             .render(&self.conversation, self.thinking, DIALECT)
             .map_err(|e| e.payload().to_string())?;
-        let encoding = self
-            .state
-            .tokenizer
-            .encode(prompt, false)
-            .map_err(|e| e.to_string())?;
+        let prompt = encode_prompt(&self.state.tokenizer, &prompt).map_err(|e| e.to_string())?;
         let (prompt, images) = super::super::vision::expand_images(
             self.state.vision.as_deref(),
             DIALECT,
-            encoding.get_ids().to_vec(),
+            prompt,
             &self.conversation.images,
         )
         .map_err(|e| e.payload().to_string())?;

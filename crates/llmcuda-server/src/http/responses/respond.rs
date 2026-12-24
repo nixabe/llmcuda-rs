@@ -14,6 +14,7 @@ use super::super::tools::{ParsedToolCall, ToolCallParser};
 use super::super::{AppState, sse_named, unix_now, warn_unsupported};
 use super::agent::create_agent;
 use super::request::{DIALECT, ResponsesRequest};
+use crate::tokenizer::encode_prompt;
 
 /// The status a response carries, and the detail that explains a truncated
 /// one.
@@ -173,14 +174,12 @@ pub(crate) async fn create(
     let constraint = super::super::tools::grammar(&conversation.tools, &state.grammar_vocab)
         .map(|grammar| Box::new(llmcuda_grammar::ToolConstraint::new(grammar)));
     let prompt = state.render(&conversation, thinking, DIALECT)?;
-    let encoding = state
-        .tokenizer
-        .encode(prompt, false)
+    let prompt = encode_prompt(&state.tokenizer, &prompt)
         .map_err(|error| ApiError::bad_request(DIALECT, error.to_string()))?;
     let (prompt, images) = super::super::vision::expand_images(
         state.vision.as_deref(),
         DIALECT,
-        encoding.get_ids().to_vec(),
+        prompt,
         &conversation.images,
     )?;
     let spec = GenerationSpec {

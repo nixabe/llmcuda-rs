@@ -8,7 +8,9 @@ use tokenizers::models::bpe::{BPE, Vocab};
 use tokenizers::pre_tokenizers::byte_level::ByteLevel;
 use tokenizers::pre_tokenizers::sequence::Sequence;
 use tokenizers::pre_tokenizers::split::{Split, SplitPattern};
-use tokenizers::{AddedToken, SplitDelimiterBehavior, Tokenizer};
+use tokenizers::{
+    AddedToken, Encoding, OffsetReferential, OffsetType, SplitDelimiterBehavior, Tokenizer,
+};
 
 const QWEN35_PATTERN: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
@@ -187,11 +189,14 @@ pub fn chat_template_from_gguf(path: &Path) -> Result<Option<String>, TokenizerE
 /// Load the GPT-2 byte-level BPE from a GGUF file, split by its
 /// `tokenizer.ggml.pre` (`qwen35`, `qwen4`, `k2-horizon`, `inkling2` or `llama4`).
 pub fn from_gguf(path: &Path) -> Result<Tokenizer, TokenizerError> {
-    let gguf = GgufFile::open(path)?;
+    from_metadata(&GgufFile::open(path)?)
+}
+
+fn from_metadata(gguf: &GgufFile) -> Result<Tokenizer, TokenizerError> {
     let tokens = gguf
         .get_string_array("tokenizer.ggml.tokens")
         .ok_or(TokenizerError::Missing("tokenizer.ggml.tokens"))?;
-    let special = special_tokens(&gguf, tokens.len())?;
+    let special = special_tokens(gguf, tokens.len())?;
     // The third field: a piece that is itself a token is emitted whole,
     // whatever the merge table would do with it (llama.cpp's
     // `ignore_merges`).
@@ -282,6 +287,98 @@ pub fn from_gguf(path: &Path) -> Result<Tokenizer, TokenizerError> {
     Ok(tokenizer)
 }
 
+/// The least text [`encode_prompt`] makes a piece of. On 16 threads and
+/// prompts up to 64 KB, pieces of half or twice this came within a millisecond
+/// of it, those of twice mostly the slower. A prompt with less than two of
+/// them is encoded whole: that takes under a millisecond.
+const PIECE_BYTES: usize = 1024;
+
+/// How much text [`cut`] looks for special tokens in at a time. The search
+/// allocates 16 bytes for each of text, and over a megabyte at once it took
+/// about three times as long as in blocks of this size.
+const SCAN_BYTES: usize = 16 * 1024;
+
+/// The token ids of a rendered prompt: those of `encode(prompt, false)`, with
+/// the messages of a long prompt encoded in parallel.
+///
+/// Encoding cuts the text at its special tokens before anything else and
+/// treats what is between them separately, so a prompt cut at the same places
+/// gives the same ids. Text without a special token is one piece however long
+/// it is: a cut at a space or a newline could part what a token spans.
+///
+/// The threads are rayon's, through the `tokenizers` crate. With
+/// `TOKENIZERS_PARALLELISM=false` in the environment that crate starts none,
+/// and the pieces are encoded one after another on the caller's.
+pub fn encode_prompt(tokenizer: &Tokenizer, prompt: &str) -> Result<Vec<u32>, tokenizers::Error> {
+    let pieces = if prompt.len() < 2 * PIECE_BYTES {
+        vec![prompt]
+    } else {
+        cut(tokenizer, prompt, PIECE_BYTES, SCAN_BYTES)
+    };
+    // The `fast` calls leave out the offsets, which nothing here reads.
+    if let [whole] = pieces[..] {
+        return Ok(tokenizer.encode_fast(whole, false)?.get_ids().to_vec());
+    }
+    let encodings = tokenizer.encode_batch_fast(pieces, false)?;
+    let ids: Vec<&[u32]> = encodings.iter().map(Encoding::get_ids).collect();
+    Ok(ids.concat())
+}
+
+/// `prompt` in pieces of at least `piece` bytes, but for the last, each after
+/// the first beginning with a special token that encoding all of `prompt`
+/// would find there.
+///
+/// It is the tokenizer's own search that finds them, so which of two
+/// overlapping tokens counts is not decided again here: from the left, the
+/// earliest, and of those the longest. That search has no memory but where the
+/// last match ended. Resuming it there, or where no match has begun, gives
+/// the matches of one search over the whole, and so does cutting there. It
+/// would not for a token with `single_word` or a strip flag, which look at the
+/// text around them; [`from_gguf`] makes none.
+fn cut<'a>(tokenizer: &Tokenizer, prompt: &'a str, piece: usize, scan: usize) -> Vec<&'a str> {
+    let special = tokenizer.get_added_vocabulary();
+    let longest = special.get_vocab().keys().map(String::len).max();
+    // The first place from `at` on where the text may be sliced.
+    let boundary = |at: usize| {
+        (at..prompt.len())
+            .find(|&at| prompt.is_char_boundary(at))
+            .unwrap_or(prompt.len())
+    };
+    let mut pieces = Vec::new();
+    let (mut start, mut at) = (0, 0);
+    while at < prompt.len() {
+        // A block settles the tokens that begin before `settled`, and reads on
+        // far enough to hold the longest of them whole.
+        let settled = boundary(at + scan);
+        let end = boundary(settled + longest.unwrap_or(0));
+        let block = special.extract_and_normalize(tokenizer.get_normalizer(), &prompt[at..end]);
+        let mut next = settled;
+        for (_, (from, to), token) in
+            block.get_splits(OffsetReferential::Original, OffsetType::Byte)
+        {
+            let (from, to) = (at + from, at + to);
+            if from >= settled {
+                break;
+            }
+            if token.is_none() {
+                continue;
+            }
+            if from - start >= piece {
+                pieces.push(&prompt[start..from]);
+                start = from;
+            }
+            next = next.max(to);
+        }
+        at = next;
+    }
+    pieces.push(&prompt[start..]);
+    pieces
+}
+
 #[cfg(test)]
 #[path = "tokenizer/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tokenizer/prompt_tests.rs"]
+mod prompt_tests;

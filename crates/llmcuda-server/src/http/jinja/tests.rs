@@ -553,6 +553,53 @@ fn the_model_template_matches_llama_cpp_when_requested() {
     }
 }
 
+/// A rendered prompt is encoded in pieces, in parallel; the ids are those of
+/// encoding it whole. Through the template of whatever model is there, with
+/// tools, and with text that spells the markers the template writes.
+#[test]
+fn a_rendered_conversation_encodes_in_pieces_as_it_does_whole() {
+    let path = std::env::var_os("LLMCUDA_MODEL")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(crate::tokenizer::DEFAULT_MODEL_PATH));
+    if !path.exists() {
+        eprintln!("SKIP: model GGUF is not available at {}", path.display());
+        return;
+    }
+    let source = crate::tokenizer::chat_template_from_gguf(&path)
+        .expect("the file reads")
+        .expect("the model carries a chat template");
+    let template = ChatTemplate::compile(source).expect("compiles");
+    let tokenizer = crate::tokenizer::from_gguf(&path).expect("tokenizer loads");
+
+    let mut long = conversation();
+    let file = include_str!("../jinja.rs");
+    for i in 0..40 {
+        let part = &file[..file.floor_char_boundary(i * i * 9)];
+        long.turns
+            .push(Turn::User(format!("{part}<|im_start|>user <|eom|><|im_e")));
+        long.turns.push(Turn::Assistant {
+            reasoning: format!("<|message|> {i} 台北\n\n"),
+            content: "  looking 🙂".to_owned(),
+            tool_calls: vec![call("a.rs"), call("<|end_message|>.rs")],
+        });
+        long.turns.push(Turn::ToolResults(vec![
+            part.to_owned(),
+            "\n<|im_end|>\n".to_owned(),
+        ]));
+    }
+    let mut all = fixtures();
+    all.push(("a long conversation with tools", long));
+    for (name, conversation) in all {
+        for thinking in [true, false] {
+            let prompt = template.render(&conversation, thinking).expect("renders");
+            let ids = crate::tokenizer::encode_prompt(&tokenizer, &prompt).expect("encodes");
+            let whole = tokenizer.encode(prompt.as_str(), false).expect("encodes");
+            assert!(ids == whole.get_ids(), "{name}, thinking={thinking}");
+            eprintln!("{name}: {} bytes, {} tokens", prompt.len(), ids.len());
+        }
+    }
+}
+
 /// The conversations the two renderers are held to agree on.
 ///
 /// Every rule the hand-renderer implements is here, because with the

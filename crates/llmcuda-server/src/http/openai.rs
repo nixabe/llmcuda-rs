@@ -16,6 +16,7 @@ use super::generate::{Chunk, Finish, Generation, GenerationSpec, resolve_samplin
 use super::tools::{OfferedTools, ParsedToolCall, ToolCallParser};
 use super::warn_unsupported;
 use super::{AppState, sse_json, unix_now};
+use crate::tokenizer::encode_prompt;
 
 const DIALECT: Dialect = Dialect::OpenAi;
 
@@ -555,14 +556,12 @@ pub(crate) async fn chat_completions(
     let constraint = super::tools::grammar(&conversation.tools, &state.grammar_vocab)
         .map(|grammar| Box::new(llmcuda_grammar::ToolConstraint::new(grammar)));
     let prompt = state.render_at(&conversation, thinking, effort.as_deref(), DIALECT)?;
-    let encoding = state
-        .tokenizer
-        .encode(prompt, false)
+    let prompt = encode_prompt(&state.tokenizer, &prompt)
         .map_err(|error| ApiError::bad_request(DIALECT, error.to_string()))?;
     let (prompt, images) = super::vision::expand_images(
         state.vision.as_deref(),
         DIALECT,
-        encoding.get_ids().to_vec(),
+        prompt,
         &conversation.images,
     )?;
     let spec = GenerationSpec {

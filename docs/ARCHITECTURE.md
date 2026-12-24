@@ -25,6 +25,13 @@ One worker per GPU, each holding a complete copy of the model; the drawing is
 the target host, with three. Workers never touch each other's device memory: no
 P2P, no NCCL, and between workers nothing crosses PCIe on the decode path.
 
+That is `--split-mode none`, the default. A worker may also be **several
+cards with one copy between them**, for a model that supports it, which today
+is `hy_v4_flash` alone: see
+[One model on several cards](#one-model-on-several-cards). Between *workers*
+all of the above still holds. Inside such a worker it does not: its cards
+write to each other's memory on every step.
+
 What makes them one engine lives entirely above the device — one admission
 queue, one router, one radix tree.
 
@@ -84,8 +91,8 @@ llmcuda-backend ─┬> llmcuda-cuda ──────────────�
 | `llmcuda-cache` | Two-group pager, radix prefix tree | Scheduling policy |
 | `llmcuda-sched` | Chunked prefill, admission, preemption | Device memory |
 | `llmcuda-kernels` | CPU reference kernels, differential harness | CUDA |
-| `llmcuda-backend` | The device contract: device, stream, allocation, kernel launch, graph capture, library GEMM; conformance checks | Any driver |
-| `llmcuda-cuda` | Driver API, NVRTC, graphs, capability gate; the contract's CUDA implementation | Layers and experts |
+| `llmcuda-backend` | The device contract: device, stream, allocation, kernel launch, graph capture, library GEMM, collectives; conformance checks | Any driver |
+| `llmcuda-cuda` | Driver API, NVRTC, graphs, capability gate; the contract's CUDA implementation; teams of cards and their collectives | Layers and experts |
 | `llmcuda-hip` | HIP runtime, comgr compilation, the kernel dialect header; the contract's HIP implementation; the `inkling2_loop` kernel sets | Layers and experts |
 | `llmcuda-engine` | Worker lifecycle, router, orchestration | HTTP |
 | `llmcuda-server` | HTTP surface, admission queue | Everything below the engine |
@@ -198,6 +205,60 @@ Each worker owns one GPU and, on it:
 
 Any request that fits a worker can go to it; the router's job is only to pick
 the one that will answer soonest.
+
+### One model on several cards
+
+`--split-mode` says how the model lies on a worker's cards, and `--split-cards`
+how many those are ([CLI.md](CLI.md#one-model-on-several-cards)):
+
+| Mode | Each card has | They exchange |
+| --- | --- | --- |
+| `none` | the whole model, and is a worker by itself | nothing |
+| `layer` | some of the layers, one after the other | the hidden state, card to card |
+| `tensor` | a part of every layer | sums of what each made of a layer |
+
+Which modes a model takes on a backend is `llmcuda_model::Features::split`. A
+model that names none is refused the option at preflight, and so is every
+model on HIP. What the exchanges cost by themselves is in
+[BENCHMARKS.md](BENCHMARKS.md#cards-that-share-a-model-meet-on-the-device).
+
+Above the worker nothing changes. It has one scheduler, one set of slots and
+one place in the router, and `Devices`, its ordered list of cards, where
+others have one. Its context is what the fullest of its cards holds
+(`ModelSpec::plan_cards` gives a budget for each).
+
+Below, the runtime of a split model has a `Team` (`llmcuda-cuda::comm`): a
+thread for each card, with its own context and stream, all running the same
+code on their own part. One thread does not drive two cards, because
+submitting launches is a good part of a decode step. In that code a rank asks
+its `Comm` for `llmcuda_backend::Collective`'s operations, and for a model on
+one card those do nothing, so its forward is written once.
+
+An operation is one kernel, which sends this card's part to the others'
+mailboxes and waits on the device for theirs. The host threads never wait for
+each other. A mailbox is memory of the card that reads it where the other can
+write there, over NVLink or PCIe, and page-locked host memory where it cannot;
+the kernels are the same. Every rank adds the terms of a sum in one order, so
+what is computed from it on each card is the same to the bit. A rank whose job
+fails sets a word that every waiting kernel reads, so the others stop too, and
+the first error is the one reported.
+
+**A prompt goes through a layer split as a pipeline**, a piece on every card
+at once, if nothing on the way makes the host wait for one. The device thread
+gives the runtime its next prompt step while the last ones are unfinished, up
+to `ModelRuntime::steps_ahead` (one a card and one more), and waits for the
+oldest. A step that decodes is not given out ahead: what is before it is
+waited for first and left out of its time, or the pace that `--max-step-ms`
+sets would be learned from the wrong steps. The runtime must not wait either,
+so its checkpoints in host memory are page-locked: a copy to ordinary memory
+waits for all its card was given before, and one after every step made the
+cards take turns
+([BENCHMARKS.md](BENCHMARKS.md#a-layer-split-is-a-pipeline-while-the-host-waits-for-none-of-it)).
+On one card nothing is counted and nothing more is waited for: its next step
+could not start sooner.
+
+A decoded token has no such overlap: it passes through the cards one after
+the other.
 
 ### Why decode is one graph replay
 

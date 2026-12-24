@@ -69,6 +69,8 @@ does not quietly become "accept every caller".
 | --- | --- | --- | --- |
 | `-m, --model <PATH>` | `LLMCUDA_MODEL` | `models/Qwen3.6-35B-A3B-GGUF/Qwen3.6-35B-A3B-UD-Q6_K_XL.gguf`, relative to the working directory | GGUF model file to load. The architecture comes from the file's own `general.architecture`: `qwen35moe` (Qwen3.6-35B-A3B), `qwen35` (Qwen3.8-27B), `k2-horizon` (K2-Horizon-MoVA-36B-A4B, Q4_K_M or Q6_K) and `clef` (Clef-Flash, a decision model served on `/v1/systemone` only) are implemented, and anything else is refused at preflight by name rather than guessed at. Other quantizations of the two Qwen models are fine. |
 | `--backend <cuda\|hip>` | `LLMCUDA_BACKEND` | every card of the host that can run the model | Serve on the cards of one backend alone. One the build does not have is refused, with the ones it has. See [Which cards serve](#which-cards-serve). |
+| `-sm, --split-mode <none\|layer\|tensor>` | `LLMCUDA_SPLIT_MODE` | `none` | How the model lies on the cards: `none` puts a whole copy on each, `layer` and `tensor` share one copy between several. A model that cannot be split is refused. See [One model on several cards](#one-model-on-several-cards). |
+| `--split-cards <N>` | `LLMCUDA_SPLIT_CARDS` | every card | With `--split-mode layer` or `tensor`: how many cards share one copy. More cards than that hold further copies. |
 | `--mmproj <PATH>` | `LLMCUDA_MMPROJ` | none | Multimodal projector GGUF (the `mmproj-*.gguf` shipped beside the model). Loads the vision tower on every worker and enables image input; without it the server is text-only and image parts get a 400. See [API.md](API.md#image-input). `k2-horizon` takes none. With `muse-glimmer` on CUDA it enables video too. |
 | `--mmproj-on-demand` | `LLMCUDA_MMPROJ_ON_DEMAND` | off | `inkling2_loop`, `qwen4exp`, and `muse-glimmer` on CUDA: keep the vision tower's weights in host memory and put it on the device only while a request's images are encoded, giving it back after. For `qwen4exp` the projector file stays mapped and the tower is built for each request with images; the plan then leaves the tower out and says so, and its 0.84 GiB has to be free at that moment. The resident tower holds its weights and activations sized for `--image-max-tokens`: on a Radeon RX 9070 at the default 1,024, `inkling2_loop`'s server measured 0.84 GiB less loaded and idle on demand, and a request with a 512×512 image took 1.7 s either way. Rejected for other architectures. |
 | `--image-max-tokens <N>` | `LLMCUDA_IMAGE_MAX_TOKENS` | `1024` | Most prompt tokens one image may occupy; larger images are resized down to fit. Bounded by the model's own `[8, 4096]` budget. On `/v1/systemone` an image smaller than 64 tokens is grown to 64, as Clef's processor does, and the processor itself would keep up to 16,384. Note this is a *ceiling*; the llama.cpp baseline's `--image-min-tokens 1024` is a floor, so at defaults the two spend image tokens differently. |
@@ -97,7 +99,7 @@ opt-in Responses loop.
 | `--host-expert-layers <N>` | `LLMCUDA_HOST_EXPERT_LAYERS` | `0` | `qwen4exp` on the HIP build only: keep the routed experts of the first N layers in host memory (0.26 GiB a layer of a `UD-IQ2_S` file), where the device reads the experts a decode step selects across the bus and copies a layer's in for a wide pass — for a context whose cache does not fit beside every expert. llama.cpp's `--n-cpu-moe` keeps them off the card the same way, but runs them on the processor. Refused for other architectures and on the CUDA build. |
 | `--host-expert-cache <N>` | `LLMCUDA_HOST_EXPERT_CACHE` | `32` | With `--host-expert-layers`: how many of its 256 experts each of those layers also keeps on the device — the ones its decode steps selected last, which text selects again and again, so a step reads across the bus only what a layer has not used lately. A multiple of 32 up to 256, or `0` for none; 32 is an eighth of what the layer would take on the device, and the plan counts it. Nothing computed changes. Measured in [TOOLCHAIN.md](TOOLCHAIN.md#qwen4exp-on-this-card): at 200K, ten host layers 81–84 tokens/s without, 92–96 at 32, 97–102 at 64; every layer in host memory with 64 cached, 86–90 in 9.4 GiB. |
 | `--prefill-slice <N>` | `LLMCUDA_PREFILL_SLICE` | the GDN retention interval (2048); a decision model: the prefill chunk | Most prefill tokens one session is granted per step, so several sessions share a step; `0` gives the whole step to one session. A decision model keeps no snapshots, so nothing stops its pass at the retention interval. |
-| `--cache-vram <SIZE\|full>` | `LLMCUDA_CACHE_VRAM` | `0` (host memory) | Memory of each card for checkpoints of its sequences; `--cache-ram`, if given too, holds the rest. `muse-glimmer` and `qwen4exp` only. Counted in the VRAM budget. See [Checkpoints](#checkpoints). |
+| `--cache-vram <SIZE\|full>` | `LLMCUDA_CACHE_VRAM` | `0` (host memory) | Memory of each card for checkpoints of its sequences; `--cache-ram`, if given too, holds the rest. `muse-glimmer`, `qwen4exp` and `hy_v4_flash` only. Counted in the VRAM budget. See [Checkpoints](#checkpoints). |
 | `--max-step-ms <N>` | `LLMCUDA_MAX_STEP_MS` | `300` | Longest a step may take that loads a prompt while another session on the card is generating: the pause between two of that session's tokens. How much prompt fits is measured from the steps themselves, so the same limit suits any model and card, and is never less than one cache block (256 tokens). Shorter is smoother and loads the prompt slower; a prompt that loads with nobody generating is not affected. `0` sets no limit. See [SCHEDULER.md](SCHEDULER.md#the-step-limit). |
 | `--decision-max-tokens <N>` | `LLMCUDA_DECISION_MAX_TOKENS` | `16384` | Decision models only: the longest `/v1/systemone` prompt. A longer one is truncated to fit, as the model's reference encoder does; the decision head's workspace is sized for this many positions. |
 | `--cache-ram <SIZE\|full>` | `LLMCUDA_CACHE_RAM` | full coverage, capped at a quarter of the host's available memory | Host RAM the prefix cache may pin for retained snapshots, across all workers. See below. |
@@ -141,8 +143,8 @@ can set its own without every client having to.
 | `--min-p <P>` (alias `--min_p`) | `LLMCUDA_MIN_P` | `0` | Keep only tokens at least this likely relative to the most likely token, for a request that sets none; `0` disables the filter. |
 | `--top-k <N>` (alias `--top_k`) | `LLMCUDA_TOP_K` | `0` | Keep only this many top candidate tokens for a request that sets none; `0` disables the filter. |
 
-The two-letter shorts `-pc` and `-tb` are rewritten to their long forms before
-clap parses (clap itself only supports single-character shorts), so they accept
+The two-letter shorts `-pc`, `-tb` and `-sm`, and llama.cpp's `-ctk` and
+`-ctv`, are rewritten to their long forms before clap parses (clap itself only supports single-character shorts), so they accept
 a space-separated or `=`-joined value (`-pc 2048`, `-pc=2048`) but not the
 attached form single-character shorts allow (`-c393216` works, `-pc2048` does
 not).
@@ -730,6 +732,44 @@ long for it go to the others. Where no card holds it, startup fails, on one
 card as on several.
 
 Cards of different backends do not resume each other's prefixes.
+
+## One model on several cards
+
+By default every card has a whole copy of the model and answers requests of its
+own (`--split-mode none`). That is the mode to use when the model fits a card:
+three cards then answer three times as many requests, and one that is busy
+does not hold up another. The other two modes share one copy between cards, for
+a model that does not fit one:
+
+- `--split-mode layer`: each card has some of the layers, in order, as many as
+  its memory allows beside the embedding, the head and the caches. A token
+  passes through the cards one after the other.
+- `--split-mode tensor`: every card has a part of each layer, and the cards sum
+  their results as they go.
+
+The names are llama.cpp's. **A model has to be written for a mode.**
+`hy_v4_flash` is, for both, on CUDA. Every other model takes `none` alone, and
+preflight refuses the others by name, listing the models that do take them.
+
+`--split-cards N` sets how many cards share a copy; without it, all of them do.
+With more cards than that there are more copies, each a worker by itself: four
+cards and `--split-cards 2` are two workers of two cards. Cards are taken in
+the order `CUDA_VISIBLE_DEVICES` gives them, so list a pair joined by NVLink
+together. Cards left over are not used, with a warning.
+
+Preflight reports a budget for each card. Cards that share a copy have one
+context, so where the fullest of them has no room for `--ctx-size` the context
+is cut for all of them, or, if no other worker holds it whole, startup fails.
+Where a model fits no card whole and could be split, the failure names the
+modes that would hold it on the cards there are.
+
+`--cache-vram` is each card's memory here as well. Every card keeps its own
+part of each checkpoint, so the card with the largest part decides how many
+there are: two cards with half the layers each hold twice as many as one
+would. In host memory (`--cache-ram`) the parts add up to one checkpoint
+under `layer`, and are a copy a card under `tensor`. It is page-locked there
+and so taken whole at startup, for a copy to ordinary memory would hold up
+every card behind it.
 
 ## Validation happens at preflight, not at first request
 

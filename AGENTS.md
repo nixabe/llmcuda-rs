@@ -129,8 +129,8 @@ it runs.
 | `llmcuda-sched` | Chunked prefill, decode priority, admission control | `llmcuda-model`, `llmcuda-cache` |
 | `llmcuda-kernels` | CPU reference kernels, differential harness | `llmcuda-gguf`, `llmcuda-model` |
 | `llmcuda-grammar` | Tool-call grammar, vocabulary mask for constrained decoding | — |
-| `llmcuda-backend` | The device backend contract (device, stream, alloc, kernel launch, graph capture, library GEMM) and its conformance checks | — |
-| `llmcuda-cuda` | Driver API, streams, graphs, device probe; the CUDA implementation of the backend contract | `llmcuda-backend` |
+| `llmcuda-backend` | The device backend contract (device, stream, alloc, kernel launch, graph capture, library GEMM, collectives) and its conformance checks | — |
+| `llmcuda-cuda` | Driver API, streams, graphs, device probe; the CUDA implementation of the backend contract; teams of cards that share one model (`comm`) | `llmcuda-backend` |
 | `llmcuda-hip` | HIP runtime, comgr compilation, kernel dialect header; the HIP implementation of the backend contract, the `inkling2_loop` kernel sets on it, the ggml-format products (`gq`) `qwen4exp` and `muse-glimmer` run on, and `muse-glimmer`'s attention and row kernels (`gq::GqMuse`) and vision tower kernels (`gq::GqMuseVision`) | `llmcuda-backend` |
 | `llmcuda-engine` | Worker, cache-aware router, orchestration; the models, a folder each | all of the above |
 | `llmcuda-server` | HTTP surface, admission queue; its command line (`cli`, feature `cli`) for programs that launch it | `llmcuda-engine` |
@@ -154,6 +154,11 @@ is built.
   `DeviceId` says which it is on, and nothing above the device thread asks:
   it holds the model through `ModelRuntime`. Workers of the two backends do
   not share prefixes.
+- **A worker is one card, or several that share one copy of the model**
+  (`--split-mode`, CUDA only, and only for a model whose `Features::split`
+  says so). `Devices` lists them. Code above the runtime must not assume one;
+  a runtime that does is never given more. "Nothing crosses PCIe on the decode
+  path" is a rule between workers, not between the cards of one.
 - **A model has a module a backend**: `models/<model>/{cuda,hip}`, each
   importing its own kernel crate by its own name. A source both backends
   run — all of `inkling2_loop`, the serving runtimes of `muse-glimmer` and

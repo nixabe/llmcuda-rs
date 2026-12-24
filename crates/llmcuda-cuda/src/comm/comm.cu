@@ -124,6 +124,11 @@ __device__ __forceinline__ void words(u32* x, u32 n, u32 each, u32 root, u32 me,
 
 // ---- large exchanges: a block's share at a time, then a count ------------
 
+// Words of each rank a thread has on the way at a time.
+#ifndef AHEAD
+#define AHEAD 4
+#endif
+
 template <int OP>
 __device__ __forceinline__ void lanes(u32* x, u32 n, u32 each, u32 per, u32 root, u32 me,
                                       const Links& l)
@@ -157,18 +162,32 @@ __device__ __forceinline__ void lanes(u32* x, u32 n, u32 each, u32 per, u32 root
     __threadfence();
 
     if (OP == ROOT && me == root) return;
-    for (u32 i = t; i < count; i += THREADS) {
-        float sum = 0.0f;
+    for (u32 i = t; i < count; i += THREADS * AHEAD) {
+        // All are asked for before any is used: a word of host memory takes
+        // a trip over the bus, and a thread that waits for each has one
+        // word on the way at a time.
+        u32 got[RANKS][AHEAD];
         for (u32 p = 0; p < RANKS; ++p) {
-            if (OP == ROOT && p != root) continue;
-            if (OP == GATHER && p == me) continue;
-            const u32 value =
-                p == me ? x[begin + i] : ((const u32*)(l.in[p] + LANES_AT))[slot + i];
-            if (OP == SUM) sum = p == 0 ? __uint_as_float(value) : sum + __uint_as_float(value);
-            if (OP == GATHER) x[(size_t)p * each + begin + i] = value;
-            if (OP == ROOT) x[begin + i] = value;
+            if ((OP == ROOT && p != root) || (OP == GATHER && p == me)) continue;
+            const u32* from =
+                p == me ? x + begin + i : (const u32*)(l.in[p] + LANES_AT) + slot + i;
+            for (u32 k = 0; k < AHEAD; ++k)
+                if (i + k * THREADS < count) got[p][k] = from[k * THREADS];
         }
-        if (OP == SUM) x[begin + i] = __float_as_uint(sum);
+        for (u32 k = 0; k < AHEAD; ++k) {
+            const u32 at = begin + i + k * THREADS;
+            if (at >= begin + count) break;
+            if (OP == ROOT) x[at] = got[root][k];
+            float sum = 0.0f;
+            for (u32 p = 0; p < RANKS; ++p) {
+                if (OP == SUM) {
+                    const float value = __uint_as_float(got[p][k]);
+                    sum = p == 0 ? value : sum + value;
+                }
+                if (OP == GATHER && p != me) x[(size_t)p * each + at] = got[p][k];
+            }
+            if (OP == SUM) x[at] = __float_as_uint(sum);
+        }
     }
 }
 

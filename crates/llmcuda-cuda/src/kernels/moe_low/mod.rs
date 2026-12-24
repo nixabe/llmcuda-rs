@@ -71,7 +71,7 @@ pub const NARROW_TOKENS: usize = 16;
 /// parts. It bounds [`LowBuffers`], which holds an activation row and an
 /// output row a (token, expert) pair: at twice the width a pass reads the
 /// weights half as often a token, and the buffers are twice the size.
-pub const PASS_TOKENS: usize = 1024;
+pub const PASS_TOKENS: usize = 2048;
 
 /// The experts one card holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

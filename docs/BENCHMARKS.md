@@ -2865,6 +2865,11 @@ found:
   gate and up took half as long. A block with more than sixteen pairs loads
   them once into shared memory, a step ahead: Hy 13.82 → 10.54 ms at 2,048,
   Nemo 8.51 → 6.79. Under that the barriers cost what the loads do.
+- **A pass is 2,048 tokens.** 1,024 tokens on 512 experts leave a dispatch
+  block of 64 pairs half full at 16 picks, and a weight is decoded once a
+  block whatever is in it. A 4,096-token prompt over passes of 1,024 /
+  2,048 / 4,096: Hy 26.7 / 21.3 / 19.5 ms and 150 / 297 / 591 MiB of
+  buffers, Nemo 19.2 / 14.1 / 12.6 and 114 / 226 / 449 (two rounds).
 
 What is left at 512 tokens is the weights themselves: every expert is
 reached, and streaming them is 2.1 of Hy's 4.7 ms and 2.3 of Nemo's 3.8.

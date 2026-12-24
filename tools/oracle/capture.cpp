@@ -16,11 +16,16 @@
 //     -Wl,-rpath,$LLAMA/build/bin
 //
 // Usage:
-//   capture <model.gguf> <out.bin> <prompt | @file> <regex>[,<regex>...]
+//   capture <model.gguf> <out.bin> <prompt | @file> <regex>[,<regex>...] \
+//           [<out.bin> <prompt | @file>]...
+//
+// Every further pair is another capture with the same filters from the same
+// loaded model, its cache cleared before.
 //
 // Environment:
 //   LLMCUDA_CAPTURE_NGL     layers on the device (default 99)
 //   LLMCUDA_CAPTURE_SPLIT   `layer` spreads the model over the visible cards
+//   LLMCUDA_CAPTURE_LOAD    how the file is read, as llama.cpp's --load-mode
 //   LLMCUDA_CAPTURE_CTX     context and widest pass, in tokens (default 4096)
 //   LLMCUDA_CAPTURE_TAIL    keep only the last N positions of every tensor
 //                           that has one column a position (default: all)
@@ -264,75 +269,23 @@ static bool cb_eval(struct ggml_tensor * t, bool ask, void * user_data) {
     return true;
 }
 
-int main(int argc, char ** argv) {
-    if (argc < 5) {
-        fprintf(stderr, "usage: %s <model.gguf> <out.bin> <prompt> <regex>[,<regex>...]\n", argv[0]);
-        return 1;
-    }
-    const char * model_path = argv[1];
-    const char * out_path   = argv[2];
-    std::string text        = argv[3];
+// Capture one prompt into `out_path`.
+static int capture(llama_model * model, llama_context * ctx, cb_state & st,
+                   const char * out_path, std::string text) {
     if (!text.empty() && text[0] == '@') {
         std::ifstream in(text.substr(1), std::ios::binary);
-        if (!in) { fprintf(stderr, "cannot read %s\n", argv[3] + 1); return 1; }
+        if (!in) { fprintf(stderr, "cannot read %s\n", text.c_str() + 1); return 1; }
         std::stringstream all;
         all << in.rdbuf();
         text = all.str();
     }
-    const char * prompt     = text.c_str();
-
-    cb_state st;
-    st.tail = env_int("LLMCUDA_CAPTURE_TAIL", 0);
+    const char * prompt = text.c_str();
+    const llama_vocab * vocab = llama_model_get_vocab(model);
     writer w;
     w.open(out_path);
     st.w = &w;
-    {
-        std::string spec = argv[4];
-        size_t p = 0;
-        while (p <= spec.size()) {
-            size_t q = spec.find(',', p);
-            if (q == std::string::npos) q = spec.size();
-            std::string pat = spec.substr(p, q - p);
-            if (!pat.empty()) st.filters.emplace_back(pat, std::regex::optimize);
-            p = q + 1;
-        }
-    }
-
-    llama_backend_init();
-
-    llama_model_params mp = llama_model_default_params();
-    // LLMCUDA_CAPTURE_NGL=0 captures on the CPU backend, whose matmuls keep
-    // fp32 activations; the CUDA backend quantizes them to int8 against a
-    // quantized weight, which is ~1% of noise per projection.
-    const char * ngl = getenv("LLMCUDA_CAPTURE_NGL");
-    mp.n_gpu_layers = ngl ? atoi(ngl) : 99;
-    const char * split = getenv("LLMCUDA_CAPTURE_SPLIT");
-    mp.split_mode   = split && strcmp(split, "layer") == 0
-        ? LLAMA_SPLIT_MODE_LAYER : LLAMA_SPLIT_MODE_NONE;
-    mp.main_gpu     = 0;   // relative to CUDA_VISIBLE_DEVICES
-
-    llama_model * model = llama_model_load_from_file(model_path, mp);
-    if (!model) { fprintf(stderr, "failed to load model\n"); return 1; }
-
-    const llama_vocab * vocab = llama_model_get_vocab(model);
-
-    llama_context_params cp = llama_context_default_params();
-    const int n_ctx      = env_int("LLMCUDA_CAPTURE_CTX", 4096);
-    cp.n_ctx             = n_ctx;
-    cp.n_batch           = n_ctx;
-    cp.n_ubatch          = n_ctx;
-    cp.n_seq_max         = 1;
-    cp.n_threads         = 4;
-    cp.n_threads_batch   = 4;
-    cp.flash_attn_type   = LLAMA_FLASH_ATTN_TYPE_ENABLED;
-    cp.type_k            = GGML_TYPE_F16;
-    cp.type_v            = GGML_TYPE_F16;
-    cp.cb_eval           = cb_eval;
-    cp.cb_eval_user_data = &st;
-    cp.no_perf           = false;
-
-    llama_context * ctx = llama_init_from_model(model, cp);
-    if (!ctx) { fprintf(stderr, "failed to create context\n"); return 1; }
+    st.matched = 0;
+    llama_memory_clear(llama_get_memory(ctx), true);
 
     // Tokenize exactly as llama-cli/llama-debug do: add_special = model default.
     std::vector<llama_token> tokens(512);
@@ -347,8 +300,8 @@ int main(int argc, char ** argv) {
                            /*add_special =*/ true, /*parse_special =*/ true);
     }
     if (n < 0) { fprintf(stderr, "tokenize failed (%d)\n", n); return 1; }
-    if (n > (int32_t) cp.n_ctx) {
-        fprintf(stderr, "prompt is %d tokens, the capture context holds %u\n", n, cp.n_ctx);
+    if (n > (int32_t) llama_n_ctx(ctx)) {
+        fprintf(stderr, "prompt is %d tokens, the capture context holds %u\n", n, llama_n_ctx(ctx));
         return 1;
     }
     tokens.resize(n);
@@ -424,9 +377,74 @@ int main(int argc, char ** argv) {
     printf("records = %u (callback matched %d)\n", w.n_records, st.matched);
 
     w.close();
+    return 0;
+}
+
+int main(int argc, char ** argv) {
+    if (argc < 5 || argc % 2 == 0) {
+        fprintf(stderr, "usage: %s <model.gguf> <out.bin> <prompt> <regex>[,<regex>...] "
+                        "[<out.bin> <prompt>]...\n", argv[0]);
+        return 1;
+    }
+    const char * model_path = argv[1];
+
+    cb_state st;
+    st.tail = env_int("LLMCUDA_CAPTURE_TAIL", 0);
+    {
+        std::string spec = argv[4];
+        size_t p = 0;
+        while (p <= spec.size()) {
+            size_t q = spec.find(',', p);
+            if (q == std::string::npos) q = spec.size();
+            std::string pat = spec.substr(p, q - p);
+            if (!pat.empty()) st.filters.emplace_back(pat, std::regex::optimize);
+            p = q + 1;
+        }
+    }
+
+    llama_backend_init();
+
+    llama_model_params mp = llama_model_default_params();
+    // LLMCUDA_CAPTURE_NGL=0 captures on the CPU backend, whose matmuls keep
+    // fp32 activations; the CUDA backend quantizes them to int8 against a
+    // quantized weight, which is ~1% of noise per projection.
+    const char * ngl = getenv("LLMCUDA_CAPTURE_NGL");
+    mp.n_gpu_layers = ngl ? atoi(ngl) : 99;
+    const char * split = getenv("LLMCUDA_CAPTURE_SPLIT");
+    mp.split_mode   = split && strcmp(split, "layer") == 0
+        ? LLAMA_SPLIT_MODE_LAYER : LLAMA_SPLIT_MODE_NONE;
+    mp.main_gpu     = 0;   // relative to CUDA_VISIBLE_DEVICES
+    const char * load = getenv("LLMCUDA_CAPTURE_LOAD");
+    if (load) mp.load_mode = llama_load_mode_from_str(load);
+
+    llama_model * model = llama_model_load_from_file(model_path, mp);
+    if (!model) { fprintf(stderr, "failed to load model\n"); return 1; }
+
+    llama_context_params cp = llama_context_default_params();
+    const int n_ctx      = env_int("LLMCUDA_CAPTURE_CTX", 4096);
+    cp.n_ctx             = n_ctx;
+    cp.n_batch           = n_ctx;
+    cp.n_ubatch          = n_ctx;
+    cp.n_seq_max         = 1;
+    cp.n_threads         = 4;
+    cp.n_threads_batch   = 4;
+    cp.flash_attn_type   = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    cp.type_k            = GGML_TYPE_F16;
+    cp.type_v            = GGML_TYPE_F16;
+    cp.cb_eval           = cb_eval;
+    cp.cb_eval_user_data = &st;
+    cp.no_perf           = false;
+
+    llama_context * ctx = llama_init_from_model(model, cp);
+    if (!ctx) { fprintf(stderr, "failed to create context\n"); return 1; }
+
+    int failed = capture(model, ctx, st, argv[2], argv[3]);
+    for (int i = 5; !failed && i + 1 < argc; i += 2) {
+        failed = capture(model, ctx, st, argv[i], argv[i + 1]);
+    }
 
     llama_free(ctx);
     llama_model_free(model);
     llama_backend_free();
-    return 0;
+    return failed;
 }

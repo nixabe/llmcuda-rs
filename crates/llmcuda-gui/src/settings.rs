@@ -140,8 +140,25 @@ impl Settings {
             }),
             Err(_) => Self::default(),
         };
+        settings.respell();
         settings.keep_profile();
         settings
+    }
+
+    /// Put what the server's options were called before into the words they
+    /// are offered in now: the form drops a choice it does not know.
+    fn respell(&mut self) {
+        for profile in self.profiles.values_mut().chain([&mut self.launch]) {
+            let Some(engram) = profile.values.get_mut("engram") else {
+                continue;
+            };
+            if engram == "mapped-preload" {
+                profile.flags.insert("engram_preload".to_owned(), true);
+            }
+            if engram.starts_with("mapped") {
+                *engram = "mmap".to_owned();
+            }
+        }
     }
 
     /// Put the profile in use among the saved ones, as it is now.
@@ -300,6 +317,26 @@ mod tests {
         let again: Settings = serde_json::from_str(&text).unwrap();
         assert_eq!(again.launch, settings.launch);
         assert_eq!(again.profiles, settings.profiles);
+    }
+
+    #[test]
+    fn an_older_spelling_is_kept_by_its_meaning() {
+        let mut settings = with_model("a.gguf");
+        for (name, engram) in [("a", "mapped"), ("b", "mapped-preload"), ("c", "device")] {
+            settings.add_profile(name).unwrap();
+            let values = &mut settings.launch.values;
+            values.insert("engram".to_owned(), engram.to_owned());
+            settings.keep_profile();
+        }
+        settings.respell();
+        let of = |name: &str| {
+            let profile = &settings.profiles[name];
+            let preload = profile.flags.get("engram_preload").copied();
+            (profile.values["engram"].clone(), preload)
+        };
+        assert_eq!(of("a"), ("mmap".to_owned(), None));
+        assert_eq!(of("b"), ("mmap".to_owned(), Some(true)));
+        assert_eq!(of("c"), ("device".to_owned(), None));
     }
 
     #[test]

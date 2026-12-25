@@ -38,6 +38,7 @@
 //!
 //! CUDA C++, compiled at load.
 
+mod band;
 mod cache;
 mod front;
 mod kernels;
@@ -58,7 +59,7 @@ pub use layer::{
     AttentionOutput, Hy4Limits, Hy4Scratch, IndexerInputs, IndexerWeights, LayerCaches,
     LayerWeights, PassView, Reads,
 };
-pub use pass::{Pass, Segment, window_starts};
+pub use pass::{Pass, RUN_ROWS, Segment, window_starts};
 
 use crate::dev::DriverError;
 

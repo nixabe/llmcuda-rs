@@ -22,12 +22,14 @@ mod gate;
 mod real;
 #[path = "hy4/rig.rs"]
 mod rig;
+#[path = "hy4/runs.rs"]
+mod runs;
 #[path = "hy4/selection.rs"]
 mod selection;
 
 use llmcuda_cuda::kernels::hy4::{
-    AttentionOutput, NARROW_ROWS, OPEN_RING, RowFormat, open_ring_reaches, pool_key_place,
-    window_ring,
+    AttentionOutput, NARROW_ROWS, OPEN_RING, RUN_ROWS, RowFormat, open_ring_reaches,
+    pool_key_place, window_ring,
 };
 use llmcuda_cuda::kernels::hy4_trunk::Activations;
 use llmcuda_kernels::f16::from_f16_bits;
@@ -249,7 +251,7 @@ fn a_sink_that_takes_everything_or_nothing() {
     let Some(rig) = rig() else { return };
     let mut rng = Xorshift64Star::new(48);
     let mut w = HostWeights::random(&mut rng, 32);
-    let x = Inputs::random(&mut rng, 32, 700, 6.0);
+    let x = Inputs::text(&mut rng, 32, 700, 6.0);
     for (sink, sparse) in [
         (-60.0, false),
         (-60.0, true),
@@ -259,9 +261,13 @@ fn a_sink_that_takes_everything_or_nothing() {
         (30.0, true),
     ] {
         w.sinks.fill(sink);
-        let ring = if sparse { 0 } else { window_ring(REACH, 80, 0) };
-        for rows in [1, 80] {
-            let l = limits(80, 32, 700);
+        let ring = if sparse {
+            0
+        } else {
+            window_ring(REACH, RUN_ROWS, 0)
+        };
+        for rows in [1, 80, RUN_ROWS] {
+            let l = limits(RUN_ROWS, 32, 700);
             let mut layer = Layer::new(&rig, &w, sparse, RowFormat::Half, ring, 700, 1, l);
             let mut at = 0;
             while at < 700 - rows {
@@ -283,12 +289,16 @@ fn the_output_gate_is_applied_where_there_is_one() {
     let mut rng = Xorshift64Star::new(52);
     for (heads, sparse) in [(64, false), (32, true)] {
         let w = HostWeights::random(&mut rng, heads);
-        let x = Inputs::random(&mut rng, heads, 700, 6.0);
-        let ring = if sparse { 0 } else { window_ring(REACH, 80, 0) };
-        let l = limits(80, heads, 700);
-        let mut layer = Layer::new(&rig, &w, sparse, RowFormat::Half, ring, 700, 1, l);
+        let x = Inputs::random(&mut rng, heads, 1_100, 6.0);
+        let ring = if sparse {
+            0
+        } else {
+            window_ring(REACH, 450, 0)
+        };
+        let l = limits(450, heads, 1_100);
+        let mut layer = Layer::new(&rig, &w, sparse, RowFormat::Half, ring, 1_100, 1, l);
         fed(&rig, &mut layer, &x, 610, 80);
-        for rows in [1, 3, 40] {
+        for rows in [1, 3, 40, 450] {
             let takes = [(&x, 0, 610, rows)];
             let plain = layer.run(&rig, &takes);
             let logits = rng.vec_f32(plain.len(), -8.0, 8.0);
@@ -424,7 +434,12 @@ fn a_run_of_the_heads_is_that_run_of_the_whole() {
     // whole cache rows.
     let Some(rig) = rig() else { return };
     let mut rng = Xorshift64Star::new(51);
-    for (heads, cards, sparse) in [(64, 4, false), (32, 2, true), (32, 4, true)] {
+    for (heads, cards, sparse, at) in [
+        (64, 4, false, 2_090),
+        (64, 2, false, 1_600),
+        (32, 2, true, 2_090),
+        (32, 4, true, 2_090),
+    ] {
         let w = HostWeights::random(&mut rng, heads);
         let n = 2_110;
         let x = Inputs::random(&mut rng, heads, n, 6.0);
@@ -433,7 +448,6 @@ fn a_run_of_the_heads_is_that_run_of_the_whole() {
         } else {
             window_ring(REACH, 700, 0)
         };
-        let at = 2_090;
         let run = |w: &HostWeights, x: &Inputs| {
             let l = limits(700, w.heads, n);
             let mut layer = Layer::new(&rig, w, sparse, RowFormat::Half, ring, n, 1, l);
@@ -486,24 +500,28 @@ fn the_gate_catches_a_window_off_by_one_and_a_lost_key() {
     let ring = window_ring(REACH, 600, 0);
     let l = limits(600, 32, 0);
     let mut layer = Layer::new(&rig, &w, false, RowFormat::Half, ring, 0, 1, l);
-    fed(&rig, &mut layer, &x, 1_000, 600);
-    let device = layer.run(&rig, &[(&x, 0, 1_000, 100)]);
-    let host = |w: &HostWeights, x: &Inputs, n: usize| {
-        reference::layer_attention(&w.layer(false), &x.view(n), n - 100..n)
-    };
-    let passes = |host: &[f32]| errors(&device, host, LAYER).is_ok();
-    assert!(passes(&host(&w, &x, 1_100)), "the control's own case");
+    let n = 1_100;
+    fed(&rig, &mut layer, &x, n - 450, 600);
+    // As a long run is read, and as a short one is.
+    for rows in [450, 100] {
+        let device = layer.run(&rig, &[(&x, 0, n - rows, rows)]);
+        let host = |w: &HostWeights, x: &Inputs| {
+            reference::layer_attention(&w.layer(false), &x.view(n), n - rows..n)
+        };
+        let passes = |host: &[f32]| errors(&device, host, LAYER).is_ok();
+        assert!(passes(&host(&w, &x)), "the control's own case");
 
-    // Every key a position later, as an off-by-one in the cache would be.
-    let mut late = x.clone();
-    late.kv.rotate_right(KEY);
-    assert!(!passes(&host(&w, &late, 1_100)));
-    // One key of the 512 gone.
-    let mut lost = x.clone();
-    lost.kv[900 * KEY..901 * KEY].fill(0.0);
-    assert!(!passes(&host(&w, &lost, 1_100)));
-    // No sink.
-    let mut bare = HostWeights::random(&mut Xorshift64Star::new(52), 32);
-    bare.sinks.fill(-1e9);
-    assert!(!passes(&host(&bare, &x, 1_100)));
+        // Every key a position later, as an off-by-one in the cache would be.
+        let mut late = x.clone();
+        late.kv.rotate_right(KEY);
+        assert!(!passes(&host(&w, &late)));
+        // One key of the 512 gone.
+        let mut lost = x.clone();
+        lost.kv[850 * KEY..851 * KEY].fill(0.0);
+        assert!(!passes(&host(&w, &lost)));
+        // No sink.
+        let mut bare = HostWeights::random(&mut Xorshift64Star::new(52), 32);
+        bare.sinks.fill(-1e9);
+        assert!(!passes(&host(&bare, &x)));
+    }
 }

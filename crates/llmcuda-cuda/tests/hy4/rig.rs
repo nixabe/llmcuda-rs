@@ -199,8 +199,16 @@ impl Inputs {
         };
         let spans: &[_] = if n >= 40 + image.len() { &[image] } else { &[] };
         Self {
-            heads,
             positions: llmcuda_kernels::mrope::assign_positions(n, spans).0,
+            ..Self::text(rng, heads, n, q)
+        }
+    }
+
+    /// `n` positions of text.
+    pub fn text(rng: &mut Xorshift64Star, heads: usize, n: usize, q: f32) -> Self {
+        Self {
+            heads,
+            positions: (0..n as u32).map(MropePos::text).collect(),
             q: rng.vec_f32(n * heads * QUERY, -q, q),
             kv: rng.vec_f32(n * KEY, -2.0, 2.0),
             index_k: rng.vec_f32(n * INDEX_DIM, -1.0, 1.0),
@@ -306,10 +314,9 @@ impl DevicePass {
 
     pub fn view(&self) -> PassView<'_> {
         let turns = (&self.sparse_turns, &self.window_turns);
-        PassView {
-            window_from: self.window_from.as_ref(),
-            ..PassView::new(&self.pass, &self.table, turns.0, turns.1)
-        }
+        let mut view = PassView::new(&self.pass, &self.table, turns.0, turns.1);
+        view.window_from = self.window_from.as_ref();
+        view
     }
 
     pub fn indexer(&self) -> IndexerInputs<'_> {

@@ -6,8 +6,10 @@ use std::sync::Arc;
 use cudarc::driver::{CudaSlice, CudaStream};
 use llmcuda_backend::{Backend, DeviceAddress};
 
+use super::band::Unfolded;
 use super::front::{BOARD_WORDS, Chosen, FRONT_ROWS};
 use super::kernels::{ExpandAt, Hy4Kernels};
+use super::pass::{RUN_ROWS, Runs};
 use super::read::{AttendAt, splits};
 use super::select::score_stride;
 use super::{
@@ -36,6 +38,7 @@ pub struct PassView<'a> {
     /// ([`window_starts`](super::window_starts)); `None` where that is
     /// [`WINDOW`] positions back, as it is for text.
     pub window_from: Option<&'a CudaSlice<i32>>,
+    runs: Runs,
 }
 
 impl<'a> PassView<'a> {
@@ -54,6 +57,7 @@ impl<'a> PassView<'a> {
             pools: pass.pools(),
             longest: pass.longest(),
             window_from: None,
+            runs: pass.runs,
         }
     }
 
@@ -195,6 +199,9 @@ pub struct Hy4Scratch {
     /// What the blocks of a [front launch](super::front) count on, at zero
     /// between two of them.
     pub(super) board: CudaSlice<u32>,
+    /// The keys and values of a window layer's longest run, taken out of the
+    /// latent; empty where no pass has one.
+    pub(super) unfolded: CudaSlice<u16>,
     /// `[rows][511]`: what the last sparse layer's rows read.
     pub picks: CudaSlice<i32>,
 }
@@ -212,6 +219,11 @@ impl Hy4Scratch {
             * limits.heads;
         let stride = score_stride(limits.positions / POOL).max(8);
         let scores = (limits.score_bytes / 4).clamp(stride, stride * limits.rows.max(1));
+        let unfolded = if limits.rows >= RUN_ROWS {
+            Unfolded::new(limits.rows, limits.heads).elements()
+        } else {
+            0
+        };
         Ok(Self {
             limits,
             absorbed: Cuda::alloc_zeros(stream, slice * limits.heads * LATENT)?,
@@ -220,6 +232,7 @@ impl Hy4Scratch {
             tops: Cuda::alloc_zeros(stream, read * 4)?,
             scores: Cuda::alloc_zeros(stream, scores)?,
             board: Cuda::alloc_zeros(stream, limits.rows.min(FRONT_ROWS) * BOARD_WORDS)?,
+            unfolded: Cuda::alloc_zeros(stream, unfolded.max(1))?,
             picks: Cuda::alloc_zeros(stream, limits.rows * PICKS)?,
         })
     }
@@ -244,7 +257,7 @@ impl Hy4Scratch {
 
     /// Device bytes it holds.
     pub fn bytes(&self) -> usize {
-        (self.absorbed.len() + self.latent.len()) * 2
+        (self.absorbed.len() + self.latent.len() + self.unfolded.len()) * 2
             + (self.tops.len() + self.scores.len() + self.board.len() + self.picks.len()) * 4
     }
 }
@@ -279,8 +292,41 @@ impl Hy4Kernels {
             window: WINDOW,
             turns,
         };
+        // An image's window is longer than it is in positions.
+        let runs = match pass.window_from {
+            None => pass.runs,
+            Some(_) => Runs::default(),
+        };
+        let mut from = 0;
+        for run in runs.iter() {
+            self.read(
+                stream,
+                pass,
+                &reads,
+                caches,
+                w,
+                q,
+                scratch,
+                &mut out,
+                from..run.start,
+                narrow,
+                None,
+            )?;
+            from = run.end;
+            self.band(stream, pass, caches, w, q, scratch, &mut out, run)?;
+        }
         self.read(
-            stream, pass, &reads, caches, w, q, scratch, &mut out, narrow, None,
+            stream,
+            pass,
+            &reads,
+            caches,
+            w,
+            q,
+            scratch,
+            &mut out,
+            from..pass.rows,
+            narrow,
+            None,
         )
     }
 
@@ -326,8 +372,9 @@ impl Hy4Kernels {
             Chosen::Picks => {}
         }
         let reads = Reads { window: 0, turns };
+        let rows = 0..pass.rows;
         self.read(
-            stream, pass, &reads, caches, w, q, scratch, &mut out, narrow, closing,
+            stream, pass, &reads, caches, w, q, scratch, &mut out, rows, narrow, closing,
         )
     }
 
@@ -344,12 +391,13 @@ impl Hy4Kernels {
         q: &CudaSlice<f32>,
         scratch: &mut Hy4Scratch,
         out: &mut AttentionOutput,
+        rows: Range<usize>,
         absorbed: bool,
         closing: Option<(&IndexerWeights, &CudaSlice<f32>)>,
     ) -> Result<(), Hy4Error> {
         let slice = scratch.limits.slice;
-        for from in (0..pass.rows).step_by(slice) {
-            let run = from..pass.rows.min(from + slice);
+        for from in rows.clone().step_by(slice) {
+            let run = from..rows.end.min(from + slice);
             if !absorbed {
                 self.absorb(stream, w, q, scratch, run.clone())?;
             }

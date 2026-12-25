@@ -5,7 +5,7 @@ use llmcuda_kernels::f16::{from_f16_bits, round_through_f16};
 use llmcuda_kernels::hy4 as reference;
 use llmcuda_kernels::hy4::{INDEX_DIM, INDEX_HEADS, KEY, PICKS, POOL, SPARSE_BASE, WINDOW_BASE};
 
-use llmcuda_cuda::kernels::hy4::RowFormat;
+use llmcuda_cuda::kernels::hy4::{RUN_ROWS, RowFormat, WINDOW};
 
 use crate::rig::{HostWeights, Inputs, Layer, Rig};
 
@@ -76,6 +76,20 @@ pub fn errors(device: &[f32], host: &[f32], bound: Bound) -> Result<Bound, Strin
     }
 }
 
+/// `device` with the error of an element larger than the rms divided by how
+/// many times larger it is: what the worst element of an unfolded read is
+/// held by. Its typical error is held as any other's.
+///
+/// Where a head reads one key the output is that key's value, which is
+/// binary16 once it is taken out of the latent, and the device and the host
+/// may round it to neighbours: an ulp of its own size apart.
+fn sized(device: &[f32], host: &[f32]) -> Vec<f32> {
+    let size = rms(host);
+    let own = |h: f32| (h.abs() / size).max(1.0);
+    let pairs = device.iter().zip(host);
+    pairs.map(|(d, h)| h + (d - h) / own(*h)).collect()
+}
+
 pub fn gate(what: &str, device: &[f32], host: &[f32], bound: Bound) {
     match errors(device, host, bound) {
         Ok(e) => println!(
@@ -126,8 +140,33 @@ pub fn against_reference(
         false => reference::window_keys(&x.positions, p).collect(),
     };
     let (k_b, v_b) = (rounded(&w.k_b.1), rounded(&w.v_b.1));
+    // A long run of a window layer has its keys and values in binary16, not
+    // its absorbed queries nor what the heads read.
+    let text = |p: usize| keys(p).len() == WINDOW.min(p + 1);
+    let unfolds = !layer.sparse && rows >= RUN_ROWS && (start..n).all(text);
+    let first = (start + 1).saturating_sub(WINDOW);
+    let unfolded: Vec<reference::Unfolded> = if unfolds {
+        let row = |p: usize| if layer.ring > 0 { p % layer.ring } else { p };
+        let of = |p: usize| {
+            let mut x = reference::unfold_row(&stored[row(p) * KEY..][..KEY], &k_b, &v_b, heads);
+            x.keys = rounded(&x.keys);
+            x.values = rounded(&x.values);
+            x
+        };
+        each(first..n, of)
+    } else {
+        Vec::new()
+    };
     let seen = each_row(start..n, |p| {
         let turn = reference::turn(x.positions[p], base);
+        if unfolds {
+            let q = rounded(&reference::turned_query(
+                &x.q[p * heads * 256..][..heads * 256],
+                &turn,
+            ));
+            let seen = keys(p)[0] - first..p + 1 - first;
+            return reference::attend_unfolded(&q, unfolded[seen].iter(), &w.sinks);
+        }
         // `k_b`'s input is rounded; the rotated part only once it is turned.
         let mut q = x.q[p * heads * 256..][..heads * 256].to_vec();
         for q in q.as_chunks_mut::<256>().0.iter_mut() {
@@ -141,7 +180,15 @@ pub fn against_reference(
         let read = reference::attend(&q, &stored, &at, &w.sinks);
         reference::project_heads(&v_b, &rounded(&read), heads)
     });
-    gate(&format!("{what}, as stored"), &device, &seen, KERNEL);
+    let what_stored = format!("{what}, as stored");
+    if unfolds {
+        let (worst, typical) = (f32::INFINITY, f32::INFINITY);
+        gate(&what_stored, &device, &seen, Bound { worst, ..KERNEL });
+        let own = Bound { typical, ..KERNEL };
+        gate(&what_stored, &sized(&device, &seen), &seen, own);
+    } else {
+        gate(&what_stored, &device, &seen, KERNEL);
+    }
 
     if layer.format == RowFormat::Q8_0 {
         return;
@@ -175,6 +222,11 @@ pub fn against_reference(
 
 /// `f` of every row end to end, dealt to the host's threads.
 pub fn each_row(rows: std::ops::Range<usize>, f: impl Fn(usize) -> Vec<f32> + Sync) -> Vec<f32> {
+    each(rows, f).concat()
+}
+
+/// `f` of every row, dealt to the host's threads.
+pub fn each<T: Send>(rows: std::ops::Range<usize>, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
     let share = rows.len().div_ceil(12).max(1);
     let f = &f;
     std::thread::scope(|scope| {
@@ -183,7 +235,7 @@ pub fn each_row(rows: std::ops::Range<usize>, f: impl Fn(usize) -> Vec<f32> + Sy
             .step_by(share)
             .map(|from| {
                 let part = from..rows.end.min(from + share);
-                scope.spawn(move || part.flat_map(f).collect::<Vec<f32>>())
+                scope.spawn(move || part.map(f).collect::<Vec<T>>())
             })
             .collect();
         parts

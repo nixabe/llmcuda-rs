@@ -51,6 +51,12 @@ __device__ __forceinline__ unsigned short hy_f2h(float f) {
     return h;
 }
 
+__device__ __forceinline__ float hy_h2f(unsigned h) {
+    float f;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"((unsigned short)h));
+    return f;
+}
+
 __device__ __forceinline__ unsigned hy_pack(float lo, float hi) {
     return (unsigned)hy_f2h(lo) | ((unsigned)hy_f2h(hi) << 16);
 }

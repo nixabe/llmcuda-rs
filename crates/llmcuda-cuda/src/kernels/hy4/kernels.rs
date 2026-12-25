@@ -23,6 +23,7 @@ pub(super) const SRC: &str = concat!(
     include_str!("attn.cuh"),
     include_str!("once.cuh"),
     include_str!("wide.cuh"),
+    include_str!("band.cuh"),
 );
 
 /// Threads of a per-head projection's block. Mirrors `HY_HEADS_WARPS`.
@@ -54,6 +55,9 @@ pub struct Hy4Kernels {
     pub(super) once: [[CudaFunction; 2]; 2],
     /// Thirty-two heads a block, and sixty-four.
     pub(super) wide: [CudaFunction; 2],
+    /// `band.cuh`'s two, the first by [`RowFormat`].
+    pub(super) unfold: [CudaFunction; 2],
+    pub(super) band: CudaFunction,
     pub(super) pools_and_ring: CudaFunction,
     pub(super) pools: CudaFunction,
     pub(super) ring: CudaFunction,
@@ -123,6 +127,8 @@ impl Hy4Kernels {
                 [kernel("hy4_once_pools_half")?, kernel("hy4_once_pools_q8")?],
             ],
             wide: [kernel("hy4_wide_u2")?, kernel("hy4_wide_u4")?],
+            unfold: [kernel("hy4_unfold_half")?, kernel("hy4_unfold_q8")?],
+            band: kernel("hy4_band")?,
             pools_and_ring: kernel("hy4_pools_and_ring")?,
             pools: kernel("hy4_pools")?,
             ring: kernel("hy4_ring")?,

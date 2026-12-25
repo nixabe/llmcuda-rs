@@ -1,5 +1,7 @@
 //! What the rows of a launch are.
 
+use std::ops::Range;
+
 use super::{PICKS, POOL, WINDOW};
 
 /// Consecutive positions of one sequence.
@@ -30,10 +32,39 @@ pub fn window_starts(times: &[u32], start: usize, rows: usize) -> Vec<i32> {
         .collect()
 }
 
+/// Fewest rows of a sequence that a window layer reads out of the latent:
+/// they pay for the 512 keys before them as well. A pass with an image in a
+/// window has none that are.
+pub const RUN_ROWS: usize = 448;
+/// Most runs of a pass that are read so; its others are read as short ones.
+const RUNS: usize = 8;
+
+/// The pass rows of the segments that have [`RUN_ROWS`] or more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct Runs {
+    ends: [(usize, usize); RUNS],
+    count: usize,
+}
+
+impl Runs {
+    fn push(&mut self, run: Range<usize>) {
+        if run.len() >= RUN_ROWS && self.count < RUNS {
+            self.ends[self.count] = (run.start, run.end);
+            self.count += 1;
+        }
+    }
+
+    /// They, in order.
+    pub fn iter(&self) -> impl Iterator<Item = Range<usize>> {
+        self.ends[..self.count].iter().map(|r| r.0..r.1)
+    }
+}
+
 /// A pass: the segments' rows end to end.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pass {
     table: Vec<i32>,
+    pub(super) runs: Runs,
     pools: usize,
     longest: usize,
 }
@@ -43,10 +74,12 @@ impl Pass {
     /// rows. A sequence appears once.
     pub fn new(segments: &[Segment]) -> Self {
         let mut table = Vec::new();
+        let mut runs = Runs::default();
         let (mut pools, mut longest) = (0, 0);
         for s in segments {
             let first = table.len() / 4;
             let end = first + s.rows as usize;
+            runs.push(first..end);
             for i in 0..s.rows {
                 table.extend([
                     (s.start + i) as i32,
@@ -62,6 +95,7 @@ impl Pass {
         }
         Self {
             table,
+            runs,
             pools,
             longest,
         }

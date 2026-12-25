@@ -9,9 +9,9 @@
 //! tensor-core GEMM with both operands in binary16 ([`weights`]). The
 //! layers are one code for both.
 //!
-//! **Sequences.** Attention layers keep every position's key, value and
-//! index key in binary16, 10 KiB a position together; recurrent layers keep
-//! a fixed state ([`state`]).
+//! **Sequences.** Attention layers keep every position's key and value in
+//! binary16 or q8_0 and its index key in binary16, 10 or 6.25 KiB a
+//! position together; recurrent layers keep a fixed state ([`state`]).
 //!
 //! **Experts.** The routed experts run a (token, expert) pair at a time at
 //! every width ([`experts`]).

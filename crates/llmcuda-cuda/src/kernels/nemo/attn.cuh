@@ -52,13 +52,75 @@ __device__ __forceinline__ float na_softmax(float& a, float& b, bool la, bool lb
     return keep;
 }
 
+// Four int8 times one binary16 scale (both halves of `s2`), as two pairs of
+// binary16, rounded once.
+__device__ __forceinline__ void na_q8x4(unsigned q, unsigned s2, unsigned& lo, unsigned& hi) {
+    q ^= 0x80808080u;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(lo) : "r"(q), "r"(0x64646464u), "r"(0x5150u));
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(hi) : "r"(q), "r"(0x64646464u), "r"(0x5352u));
+    asm("sub.rn.f16x2 %0, %0, %1;" : "+r"(lo) : "r"(0x64806480u));
+    asm("sub.rn.f16x2 %0, %0, %1;" : "+r"(hi) : "r"(0x64806480u));
+    asm("mul.rn.f16x2 %0, %0, %1;" : "+r"(lo) : "r"(s2));
+    asm("mul.rn.f16x2 %0, %0, %1;" : "+r"(hi) : "r"(s2));
+}
+
+// A q8_0 cache row: the row's int8, then a binary16 scale for each 32.
+#define NA_Q8_ROW (NA_DIM + NA_DIM / 16)
+
+// Lane `lane`'s eight dimensions of a cache row, in binary16.
+template <bool Q8>
+__device__ __forceinline__ uint4 na_row(const void* cache, long long row, int lane) {
+    if (!Q8) return ((const uint4*)((const unsigned short*)cache + row * NA_DIM))[lane];
+    const unsigned char* base = (const unsigned char*)cache + row * NA_Q8_ROW;
+    const uint2 a = ((const uint2*)base)[lane];
+    unsigned s = ((const unsigned short*)(base + NA_DIM))[lane >> 2];
+    s |= s << 16;
+    uint4 r;
+    na_q8x4(a.x, s, r.x, r.y);
+    na_q8x4(a.y, s, r.z, r.w);
+    return r;
+}
+
+// Rows of fp32 keys or values into q8_0 cache rows: a block's scale is its
+// largest over 127, and a code the nearest of `x / scale`, as llama.cpp's
+// quantize_row_q8_0_ref. A thread a block of 32.
+extern "C" __global__ void __launch_bounds__(256) nemo_put_q8(
+    const float* __restrict__ x, unsigned char* __restrict__ to, int rows) {
+    const long long at = (long long)blockIdx.x * 256 + threadIdx.x;
+    const long long row = at / (NA_DIM / 32);
+    const int b = (int)(at % (NA_DIM / 32));
+    if (row >= rows) return;
+    const float4* v4 = (const float4*)(x + at * 32);
+    float v[32], top = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float4 f = v4[i];
+        v[4 * i] = f.x; v[4 * i + 1] = f.y; v[4 * i + 2] = f.z; v[4 * i + 3] = f.w;
+    }
+#pragma unroll
+    for (int i = 0; i < 32; ++i) top = fmaxf(top, fabsf(v[i]));
+    const float d = top / 127.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
+    unsigned w[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        w[i] = 0u;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) w[i] |= ((unsigned)(int)roundf(v[4 * i + j] * id) & 255u) << (8 * j);
+    }
+    unsigned char* out = to + row * NA_Q8_ROW;
+    ((uint4*)(out + 32 * b))[0] = make_uint4(w[0], w[1], w[2], w[3]);
+    ((uint4*)(out + 32 * b))[1] = make_uint4(w[4], w[5], w[6], w[7]);
+    ((unsigned short*)(out + NA_DIM))[b] = muse_f2h(d);
+}
+
 // `q` `[rows][NA_HEADS][NA_DIM]` and the caches `[position][NA_DIM]`,
-// binary16. Row `r` is at position `first + r`. `out` `[rows][NA_HEADS]
+// binary16, or the caches q8_0. Row `r` is at position `first + r`. `out` `[rows][NA_HEADS]
 // [NA_DIM]`, or with splits `part` `[rows][splits][NA_HEADS][NA_DIM + 2]`:
 // a head's sums, its maximum and its normalizer. grid: (splits, rows).
-extern "C" __global__ void __launch_bounds__(64) nemo_attn(
-    const unsigned short* __restrict__ q, const unsigned short* __restrict__ kc,
-    const unsigned short* __restrict__ vc, const int* __restrict__ sel, float* __restrict__ out,
+template <bool Q8>
+__device__ __forceinline__ void na_attn(
+    const unsigned short* __restrict__ q, const void* __restrict__ kc,
+    const void* __restrict__ vc, const int* __restrict__ sel, float* __restrict__ out,
     float* __restrict__ part, int first, int budget, float scale) {
     __shared__ __align__(16) unsigned ks[NA_KEYS * NA_KSTRIDE];
     __shared__ __align__(16) unsigned vs[NA_VROWS * NA_VSTRIDE];
@@ -99,8 +161,8 @@ extern "C" __global__ void __launch_bounds__(64) nemo_attn(
         for (int i = 0; i < 8; ++i) {
             kr[i] = vr[i] = make_uint4(0u, 0u, 0u, 0u);
             if (pr[i] >= 0) {
-                kr[i] = ((const uint4*)(kc + (long long)pr[i] * NA_DIM))[lane];
-                vr[i] = ((const uint4*)(vc + (long long)pr[i] * NA_DIM))[lane];
+                kr[i] = na_row<Q8>(kc, pr[i], lane);
+                vr[i] = na_row<Q8>(vc, pr[i], lane);
             }
         }
     };
@@ -197,6 +259,16 @@ extern "C" __global__ void __launch_bounds__(64) nemo_attn(
         }
     }
 }
+
+#define NA_ENTRY(name, q8)                                                                      \
+    extern "C" __global__ void __launch_bounds__(64) name(                                     \
+        const unsigned short* __restrict__ q, const void* __restrict__ kc,                     \
+        const void* __restrict__ vc, const int* __restrict__ sel, float* __restrict__ out,     \
+        float* __restrict__ part, int first, int budget, float scale) {                        \
+        na_attn<q8>(q, kc, vc, sel, out, part, first, budget, scale);                          \
+    }
+NA_ENTRY(nemo_attn, false)
+NA_ENTRY(nemo_attn_q8, true)
 
 // The splits of each row and head put together, in split order: a thread a
 // dimension. grid: (NA_HEADS, rows).

@@ -44,6 +44,8 @@ pub struct NemoKernels {
     pub(super) pick_count: CudaFunction,
     pub(super) pick_write: CudaFunction,
     pub(super) attn: CudaFunction,
+    pub(super) attn_q8: CudaFunction,
+    pub(super) put_q8: CudaFunction,
     pub(super) attn_combine: CudaFunction,
 }
 
@@ -92,6 +94,8 @@ impl NemoKernels {
             pick_count: k("nemo_pick_count")?,
             pick_write: k("nemo_pick_write")?,
             attn: k("nemo_attn")?,
+            attn_q8: k("nemo_attn_q8")?,
+            put_q8: k("nemo_put_q8")?,
             attn_combine: k("nemo_attn_combine")?,
         })
     }

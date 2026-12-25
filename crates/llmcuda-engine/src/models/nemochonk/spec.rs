@@ -8,7 +8,7 @@ use llmcuda_model::{DeviceBackend, ModelConfig, NemoConfig, nemochonk};
 use super::cuda::NemoPass;
 use crate::models::images::ImageInput;
 use crate::models::spec::gib;
-use crate::models::{FileSampling, ModelSpec, ServingOptions, VramPlan};
+use crate::models::{FileSampling, ModelSpec, ServingOptions, SnapshotLayout, VramPlan};
 
 /// Of the card the plan is made for, a TU102. How a few products are split,
 /// some megabytes of scratch, follows from it.
@@ -65,6 +65,21 @@ impl ModelSpec for NemoChonk {
             gib(keys)
         ));
         Ok(())
+    }
+
+    /// What a sequence resumes from: every recurrent layer's convolution
+    /// history and state. The attention caches stay with the sequence.
+    fn snapshot_layout(&self, config: &ModelConfig, interval: usize) -> SnapshotLayout {
+        let nemo: &NemoConfig = config.get().expect("a nemochonk configuration");
+        SnapshotLayout {
+            attention_layers: 0,
+            positions: interval,
+            k_row: 0,
+            v_row: 0,
+            gdn_layers: (config.num_layers - config.num_attention_layers()) as usize,
+            conv_elements: nemo.conv_elements(&config.gdn) as usize,
+            recurrent_elements: nemo.state_elements(&config.gdn) as usize,
+        }
     }
 
     fn sampling(&self, file: &GgufFile) -> FileSampling {

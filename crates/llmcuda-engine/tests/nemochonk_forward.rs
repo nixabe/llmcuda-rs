@@ -21,6 +21,7 @@ use llmcuda_cuda::device::driver_available;
 use llmcuda_engine::models::nemochonk::cuda::{NemoModel, NemoPass, NemoState};
 use llmcuda_gguf::GgufFile;
 use llmcuda_kernels::compare::compare;
+use llmcuda_model::KvCacheType;
 use nemochonk_common::golden::Golden;
 use nemochonk_common::planar;
 
@@ -46,7 +47,8 @@ impl Rig {
         let stream = Cuda::default_stream(&ctx);
         let model = NemoModel::load(&ctx, &stream, file).expect("the model loads");
         let pass = NemoPass::new(&stream, &model, WIDTH, capacity).expect("scratch");
-        let state = NemoState::new(&stream, &model, capacity).expect("a sequence");
+        let state =
+            NemoState::new(&stream, &model, capacity, KvCacheType::F16).expect("a sequence");
         Some(Self {
             stream,
             model,
@@ -178,7 +180,32 @@ fn a_prompt_past_the_attention_budget_matches_llama_cpp() {
         }
     }
 
-    // The whole model, every position's logits.
+    assert!(failures.is_empty(), "{failures:?}");
+    reads_as_llama_cpp(&mut rig, &golden);
+}
+
+/// The same prompt with its keys and values held in q8_0.
+#[test]
+fn a_q8_0_cache_reads_a_long_prompt_as_llama_cpps_binary16_one() {
+    let (Some(file), Some(golden)) = (nemochonk_common::model(), nemochonk_common::long()) else {
+        return;
+    };
+    let capacity = golden.tokens().len();
+    let Some(mut rig) = Rig::new(&file, capacity) else {
+        return;
+    };
+    let f16 = rig.state.bytes();
+    rig.state = NemoState::new(&rig.stream, &rig.model, capacity, KvCacheType::Q8_0).unwrap();
+    // 8 KiB a position of keys and values come to 17/32 of that.
+    assert_eq!(f16 - rig.state.bytes(), capacity * 8192 / 32 * 15);
+    reads_as_llama_cpp(&mut rig, &golden);
+}
+
+/// Every position's logits, the prompt read in passes: what each next token
+/// costs, and the likeliest one, against llama.cpp's.
+fn reads_as_llama_cpp(rig: &mut Rig, golden: &Golden) {
+    let prompt = tokens(golden);
+    let hidden = rig.model.config().hidden_size as usize;
     let mut nll = Vec::new();
     let mut agree = 0;
     let best = &golden.expect("api.best").i32_data;
@@ -205,7 +232,6 @@ fn a_prompt_past_the_attention_budget_matches_llama_cpp() {
         "{} positions: nll {ours:.5} against {theirs:.5}, the same likeliest token at {agree}",
         prompt.len()
     );
-    assert!(failures.is_empty(), "{failures:?}");
     assert!((ours - theirs).abs() < 0.02);
     assert!(agree * 100 >= prompt.len() * 95);
 }

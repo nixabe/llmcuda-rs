@@ -6,8 +6,10 @@ use cudarc::driver::{CudaSlice, CudaStream};
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::nemo::{
-    DELTA_KEY, DELTA_RECORD, DELTA_VALUE, HEAD_DIM, INDEX_DIM, KeyValue,
+    CacheRow, DELTA_KEY, DELTA_RECORD, DELTA_VALUE, INDEX_DIM, KeyValue,
 };
+
+use llmcuda_model::KvCacheType;
 
 use super::model::NemoModel;
 use super::{NemoError, Res, err};
@@ -16,10 +18,11 @@ use crate::cache::{Saved, SequenceSave};
 
 /// What one layer keeps of a sequence.
 pub(super) enum LayerState {
-    /// Every position's key, value and index key, binary16.
+    /// Every position's key and value, and its index key in binary16.
     Attention {
-        keys: CudaSlice<u16>,
-        values: CudaSlice<u16>,
+        row: CacheRow,
+        keys: CudaSlice<u8>,
+        values: CudaSlice<u8>,
         index: CudaSlice<u16>,
     },
     /// The convolution's last three inputs `[3][channels]`, and a state a
@@ -38,18 +41,30 @@ pub struct NemoState {
 }
 
 impl NemoState {
-    /// A sequence of at most `capacity` positions, at its start.
-    pub fn new(stream: &Arc<CudaStream>, model: &NemoModel, capacity: usize) -> Res<Self> {
-        let half = |width: usize| Cuda::alloc_zeros::<u16>(stream, capacity * width).map_err(err);
+    /// A sequence of at most `capacity` positions, at its start, its keys
+    /// and values held in `cache`.
+    pub fn new(
+        stream: &Arc<CudaStream>,
+        model: &NemoModel,
+        capacity: usize,
+        cache: KvCacheType,
+    ) -> Res<Self> {
+        let row = match cache {
+            KvCacheType::F16 => CacheRow::F16,
+            KvCacheType::Q8_0 => CacheRow::Q8_0,
+        };
+        let rows = || Cuda::alloc_zeros::<u8>(stream, capacity * row.bytes()).map_err(err);
         let full = |n: usize| Cuda::alloc_zeros::<f32>(stream, n).map_err(err);
         let h = model.heads();
         let layers = (0..model.layers.len())
             .map(|l| {
                 Ok(if model.nemo.is_attention(l as u32) {
                     LayerState::Attention {
-                        keys: half(HEAD_DIM)?,
-                        values: half(HEAD_DIM)?,
-                        index: half(INDEX_DIM)?,
+                        row,
+                        keys: rows()?,
+                        values: rows()?,
+                        index: Cuda::alloc_zeros::<u16>(stream, capacity * INDEX_DIM)
+                            .map_err(err)?,
                     }
                 } else {
                     LayerState::Recurrent {
@@ -83,7 +98,8 @@ impl NemoState {
                 keys,
                 values,
                 index,
-            } => 2 * (keys.len() + values.len() + index.len()),
+                ..
+            } => keys.len() + values.len() + 2 * index.len(),
             LayerState::Recurrent { history, state } => 4 * (history.len() + state.len()),
         };
         self.layers.iter().map(layer).sum()
@@ -216,14 +232,16 @@ impl Saved for NemoCheckpoint {
 /// An attention layer's caches as the kernels take them.
 pub(super) fn key_value(
     stream: &Arc<CudaStream>,
-    keys: &CudaSlice<u16>,
-    values: &CudaSlice<u16>,
+    row: CacheRow,
+    keys: &CudaSlice<u8>,
+    values: &CudaSlice<u8>,
     index: &CudaSlice<u16>,
 ) -> KeyValue {
     KeyValue {
+        row,
         keys: Cuda::address(keys, stream).raw(),
         values: Cuda::address(values, stream).raw(),
         index: Cuda::address(index, stream).raw(),
-        capacity: keys.len() / HEAD_DIM,
+        capacity: keys.len() / row.bytes(),
     }
 }

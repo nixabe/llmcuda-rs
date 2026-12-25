@@ -216,6 +216,7 @@ impl MixerPass {
         first: usize,
     ) -> Res<()> {
         let LayerState::Attention {
+            row,
             keys,
             values,
             index,
@@ -225,7 +226,7 @@ impl MixerPass {
         };
         let (stream, model, rows) = (p.stream, p.model, p.rows);
         let kernels = &model.nemo_kernels;
-        let kv = key_value(stream, keys, values, index);
+        let kv = key_value(stream, *row, keys, values, index);
         if first + rows > kv.capacity {
             return Err(err("a pass past the end of the caches"));
         }
@@ -236,14 +237,14 @@ impl MixerPass {
         p.run(&w.index_k, x, &to.index_k)?;
         let q16 = p.get(&to.q16);
         let q16_at = Cuda::address(&*q16, stream).raw();
-        let row = 2 * HEAD_DIM as u64 * first as u64;
+        let from = (first * row.bytes()) as u64;
         // SAFETY: `q16` holds a pass's queries, and the caches rows up to
         // `first + rows`, checked above; all three are borrowed for this
         // sequence alone, on the one stream.
         unsafe {
             kernels.put16(stream, &p.get(&to.q), q16_at, rows * OUT_WIDTH)?;
-            kernels.put16(stream, &p.get(&to.k), kv.keys + row, rows * HEAD_DIM)?;
-            kernels.put16(stream, &p.get(&to.v), kv.values + row, rows * HEAD_DIM)?;
+            kernels.append(stream, &p.get(&to.k), *row, kv.keys + from, rows)?;
+            kernels.append(stream, &p.get(&to.v), *row, kv.values + from, rows)?;
         }
         // SAFETY: rows of the cache below its capacity, checked above; the
         // view is gone before the cache is used again.

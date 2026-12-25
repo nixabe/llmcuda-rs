@@ -10,10 +10,12 @@ use llmcuda_backend::{Backend, Element};
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::device::driver_available;
 use llmcuda_cuda::kernels::nemo::{
-    Attend, GEMV_MAX_ROWS, HEAD_DIM, INDEX_DIM, INDEX_HEADS, KeyValue, NemoKernels, Q_HEADS,
+    Attend, CacheRow, GEMV_MAX_ROWS, HEAD_DIM, INDEX_DIM, INDEX_HEADS, KeyValue, NemoKernels,
+    Q_HEADS,
 };
 use llmcuda_kernels::f16::{from_f16_bits, to_f16_bits};
 use llmcuda_kernels::nemochonk::{indexer_score, layer_norm, sparse_selection};
+use llmcuda_kernels::quant::quantize_q8_0;
 use llmcuda_kernels::rng::Xorshift64Star;
 
 fn device() -> Option<(Arc<CudaStream>, NemoKernels)> {
@@ -225,8 +227,57 @@ fn the_picked_positions_are_the_reference_s() {
     }
 }
 
+/// Rows as a q8_0 cache holds them, and what those bytes read as.
+fn q8_rows(x: &[f32]) -> (Vec<u8>, Vec<f32>) {
+    let (mut bytes, mut read) = (Vec::new(), Vec::new());
+    for row in x.chunks(HEAD_DIM) {
+        let blocks: Vec<_> = row.as_chunks::<32>().0.iter().map(quantize_q8_0).collect();
+        bytes.extend(blocks.iter().flat_map(|b| b.qs.map(|q| q as u8)));
+        bytes.extend(blocks.iter().flat_map(|b| b.d.to_le_bytes()));
+        for b in &blocks {
+            // The code times the scale, rounded once to binary16.
+            let scale = b.d.to_f32();
+            read.extend(b.qs.map(|q| from_f16_bits(to_f16_bits(f32::from(q) * scale))));
+        }
+    }
+    (bytes, read)
+}
+
+#[test]
+fn a_q8_0_cache_holds_the_reference_s_bytes() {
+    let Some((stream, k)) = device() else {
+        return;
+    };
+    let mut rng = Xorshift64Star::new(64);
+    let rows = 37;
+    let mut x = rng.vec_f32(rows * HEAD_DIM, -3.0, 3.0);
+    x[HEAD_DIM..HEAD_DIM + 32].fill(0.0);
+    x[2 * HEAD_DIM + 40] = 900.0;
+    let row = CacheRow::Q8_0.bytes();
+    let to = Cuda::alloc_zeros::<u8>(&stream, (rows + 3) * row).unwrap();
+    let from = address(&stream, &to) + 2 * row as u64;
+    // SAFETY: `to` has room for the rows from its third on.
+    unsafe { k.append(&stream, &up(&stream, &x), CacheRow::Q8_0, from, rows) }.unwrap();
+    let got = Cuda::download(&stream, &to).unwrap();
+    assert!(
+        got[2 * row..(rows + 2) * row] == q8_rows(&x).0,
+        "the bytes differ"
+    );
+    let around = got[..2 * row].iter().chain(&got[(rows + 2) * row..]);
+    assert!(around.into_iter().all(|b| *b == 0), "written past the rows");
+}
+
 #[test]
 fn attention_reads_the_listed_positions() {
+    attention_reads(CacheRow::F16);
+}
+
+#[test]
+fn attention_reads_a_q8_0_cache() {
+    attention_reads(CacheRow::Q8_0);
+}
+
+fn attention_reads(row: CacheRow) {
     let Some((stream, k)) = device() else {
         return;
     };
@@ -261,9 +312,19 @@ fn attention_reads_the_listed_positions() {
                 }
             }
         }
-        let (kd, vd) = (up(&stream, &halves(&keys)), up(&stream, &halves(&vals)));
+        let held = |x: &[f32]| match row {
+            CacheRow::F16 => {
+                let half = halves(x);
+                let bytes = half.iter().flat_map(|h| h.to_le_bytes()).collect();
+                (bytes, values(&half))
+            }
+            CacheRow::Q8_0 => q8_rows(x),
+        };
+        let ((kb, keys), (vb, vals)) = (held(&keys), held(&vals));
+        let (kd, vd) = (up(&stream, &kb), up(&stream, &vb));
         let (qd, seld) = (up(&stream, &halves(&q)), up(&stream, &sel));
         let kv = KeyValue {
+            row,
             keys: address(&stream, &kd),
             values: address(&stream, &vd),
             index: 0,
@@ -280,11 +341,7 @@ fn attention_reads_the_listed_positions() {
         // SAFETY: the caches hold `total` positions, the lists earlier ones.
         unsafe { k.attend(&stream, &qd, kv, &seld, &mut out, &mut part, at, scale) }.unwrap();
         let got = Cuda::download(&stream, &out).unwrap();
-        let (q, keys, vals) = (
-            values(&halves(&q)),
-            values(&halves(&keys)),
-            values(&halves(&vals)),
-        );
+        let q = values(&halves(&q));
         let mut worst = 0.0f32;
         for (i, (got, q)) in got.chunks(d).zip(q.chunks(d)).enumerate() {
             let r = i / h;

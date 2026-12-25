@@ -8,7 +8,7 @@ use cudarc::driver::{CudaContext, CudaStream};
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_gguf::GgufFile;
-use llmcuda_model::ModelConfig;
+use llmcuda_model::{KvCacheType, ModelConfig};
 use llmcuda_sched::request::RequestId;
 use smallvec::SmallVec;
 
@@ -43,6 +43,8 @@ pub(crate) struct NemoRuntime {
     pub(super) pass_tokens: Vec<u32>,
     pub(super) eos: SmallVec<[i32; 2]>,
     pub(super) vocab: u32,
+    /// How a sequence's keys and values are held.
+    pub(super) cache: KvCacheType,
     /// Holds nothing: this runtime publishes no snapshots.
     pub(super) arena: SnapshotArena,
     /// Ended sequences a request may resume.
@@ -63,10 +65,10 @@ impl NemoRuntime {
             return Err(RuntimeError::ZeroBatchWidth);
         }
         let drafts = runtime.spec.is_some() || runtime.mtp_drafts > 0 || runtime.dflash.is_some();
-        if drafts || runtime.mmproj.is_some() || config.kv_cache.is_quantized() {
+        if drafts || runtime.mmproj.is_some() || config.kv_cache.k != config.kv_cache.v {
             return Err(RuntimeError::Model(
                 llmcuda_model::nemochonk::ARCHITECTURE,
-                "nemochonk serves no drafting, images or q8_0 cache".into(),
+                "nemochonk serves no drafting or images, and keeps keys and values alike".into(),
             ));
         }
         let ctx = CudaContext::new(device_ordinal)?;
@@ -127,6 +129,7 @@ impl NemoRuntime {
             scratch: Vec::with_capacity(vocab as usize),
             eos,
             vocab,
+            cache: config.kv_cache.k,
             arena,
             residents,
         })

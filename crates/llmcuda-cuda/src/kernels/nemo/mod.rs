@@ -15,7 +15,7 @@ mod kernels;
 mod products;
 mod rows;
 
-pub use attention::{Attend, HEAD_DIM, INDEX_DIM, INDEX_HEADS, KeyValue, Q_HEADS};
+pub use attention::{Attend, CacheRow, HEAD_DIM, INDEX_DIM, INDEX_HEADS, KeyValue, Q_HEADS};
 pub use kernels::NemoKernels;
 pub use products::{GEMV_MAX_ROWS, NemoWeight};
 pub use rows::{

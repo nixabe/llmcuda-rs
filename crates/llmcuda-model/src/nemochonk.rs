@@ -15,7 +15,7 @@
 use llmcuda_gguf::{GgufFile, GgufValue};
 
 use crate::config::{AttentionConfig, DenseFfnConfig, FfnConfig, GdnConfig, KvCacheTypes};
-use crate::features::{DeviceBackend, Drafters, Features, PrefixReuse};
+use crate::features::{CacheFormats, DeviceBackend, Drafters, Features, PrefixReuse};
 use crate::gguf::{ConfigLoadError, Keys, check, invalid};
 use crate::settings::{ModelSettings, Settings};
 use crate::{ModelConfig, MoeConfig};
@@ -169,7 +169,8 @@ impl ModelSettings for NemoConfig {
     }
 }
 
-/// What it can be served with: on CUDA alone, text without drafting.
+/// What it can be served with: on CUDA alone, text without drafting. The
+/// indexer's keys stay binary16 whatever the caches are.
 pub(crate) fn features(backend: DeviceBackend) -> Option<Features> {
     match backend {
         DeviceBackend::Cuda => Some(Features {
@@ -179,6 +180,7 @@ pub(crate) fn features(backend: DeviceBackend) -> Option<Features> {
                 mtp: false,
                 trained: false,
             },
+            cache: CacheFormats::Alike,
             needs_template: true,
             reuse: PrefixReuse::Checkpoints,
             vram_checkpoints: true,

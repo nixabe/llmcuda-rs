@@ -31,11 +31,31 @@ const PICK_SPLIT_LEAST: usize = 1024;
 /// Words a row is picked with. Mirrors `NS_STATE`.
 const PICK_WORDS: usize = 4 + (1 << 11) + 2 * PICK_SPLITS;
 
-/// One attention layer's caches for one sequence, as device addresses:
-/// binary16 rows by position, `[capacity][256]` of keys and of values and
-/// `[capacity][128]` of indexer keys.
+/// How a cache of keys or of values holds a row of [`HEAD_DIM`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheRow {
+    /// Binary16.
+    F16,
+    /// llama.cpp's q8_0: the row's codes, then a binary16 scale for each 32.
+    Q8_0,
+}
+
+impl CacheRow {
+    /// Bytes of a row.
+    pub const fn bytes(self) -> usize {
+        match self {
+            Self::F16 => 2 * HEAD_DIM,
+            Self::Q8_0 => HEAD_DIM + HEAD_DIM / 16,
+        }
+    }
+}
+
+/// One attention layer's caches for one sequence, as device addresses: a
+/// row a position, `[capacity]` of keys and of values in `row`, and
+/// `[capacity][128]` of indexer keys in binary16.
 #[derive(Debug, Clone, Copy)]
 pub struct KeyValue {
+    pub row: CacheRow,
     pub keys: u64,
     pub values: u64,
     pub index: u64,
@@ -132,6 +152,40 @@ impl NemoKernels {
         // SAFETY: a thread an element below `count`; the caller vouches for
         // `to`.
         unsafe { l.launch(cfg((count.div_ceil(256), 1, 1), 256, 0)) }?;
+        Ok(())
+    }
+
+    /// `rows` of `x` `[rows][256]` into cache rows from device address `to`
+    /// on.
+    ///
+    /// # Safety
+    ///
+    /// `to` must be 16-byte aligned, with room for `rows` rows of `row` on
+    /// `stream`'s device, which nothing else reads or writes before this
+    /// launch is done.
+    pub unsafe fn append(
+        &self,
+        stream: &Arc<CudaStream>,
+        x: &CudaSlice<f32>,
+        row: CacheRow,
+        to: u64,
+        rows: usize,
+    ) -> Result<(), InklingError> {
+        need("append x", x.len(), rows * HEAD_DIM)?;
+        if row == CacheRow::F16 {
+            // SAFETY: the caller's, a row being so many halves.
+            return unsafe { self.put16(stream, x, to, rows * HEAD_DIM) };
+        }
+        if rows == 0 {
+            return Ok(());
+        }
+        let rows_i = rows as i32;
+        let mut l = Cuda::launch(stream, &self.put_q8);
+        l.arg(x).arg(&to).arg(&rows_i);
+        let blocks = rows * HEAD_DIM / 32;
+        // SAFETY: a thread a block of the `rows` rows `x` has; the caller
+        // vouches for `to`.
+        unsafe { l.launch(cfg((blocks.div_ceil(256), 1, 1), 256, 0)) }?;
         Ok(())
     }
 
@@ -332,7 +386,11 @@ impl NemoKernels {
             need("attend workspace", part.len(), sums)?;
         }
         let (first, budget, splits_i) = (at.first as i32, at.budget as i32, splits as i32);
-        let mut l = Cuda::launch(stream, &self.attn);
+        let kernel = match kv.row {
+            CacheRow::F16 => &self.attn,
+            CacheRow::Q8_0 => &self.attn_q8,
+        };
+        let mut l = Cuda::launch(stream, kernel);
         l.arg(q)
             .arg(&kv.keys)
             .arg(&kv.values)

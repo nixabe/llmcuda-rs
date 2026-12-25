@@ -151,7 +151,7 @@ impl ModelRuntime for NemoRuntime {
                 // A kept sequence is made for a slot's whole share, so that
                 // a later, longer request can take it over.
                 let capacity = self.residents.capacity(full);
-                let state = NemoState::new(&self.stream, &self.model, capacity)?;
+                let state = NemoState::new(&self.stream, &self.model, capacity, self.cache)?;
                 (state, self.residents.no_checkpoints())
             }
         };

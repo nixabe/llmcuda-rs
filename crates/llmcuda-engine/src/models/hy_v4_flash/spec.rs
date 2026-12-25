@@ -5,7 +5,7 @@ use std::path::Path;
 use llmcuda_gguf::GgufFile;
 use llmcuda_model::{DeviceBackend, EngramStore, Hy4Config, ModelConfig, SplitMode, hy4};
 
-use super::cuda::{Limits, cache_bytes, checkpoint_bytes, joined_by, scratch_bytes};
+use super::cuda::{Limits, cache_bytes, checkpoint_bytes, drafter_bytes, joined_by, scratch_bytes};
 use super::plan;
 use crate::models::images::ImageInput;
 use crate::models::spec::{gib, open};
@@ -89,6 +89,13 @@ impl ModelSpec for HyFlash {
         let shares = plan::shares(&file, config, options.split, positions, capacities);
         let (layers, head) = plan::weight_bytes(&file, config, shares[0].parts as u64);
         let joined = joined_by(config, hy, options.split, limits);
+        let drafter = match options.trained_drafter() {
+            None => 0,
+            Some(path) => {
+                let bytes = drafter_bytes(&open(path)?, config, shares[0].parts);
+                bytes.map_err(|e| format!("{}: {e}", path.display()))? as u64
+            }
+        };
         let mut plans = Vec::with_capacity(shares.len());
         for (rank, share) in shares.iter().enumerate() {
             let text = |e: super::cuda::HyError| e.to_string();
@@ -117,6 +124,13 @@ impl ModelSpec for HyFlash {
                 gib(plan.budget.compute_buffer_bytes),
                 limits.pass_rows,
             ));
+            if last && drafter > 0 {
+                plan.budget.weights_bytes += drafter;
+                plan.notes.push(format!(
+                    "dfly             {:.2} GiB drafter on card {rank}, with the model's embeddings",
+                    gib(drafter)
+                ));
+            }
             plan.vision_noted = true;
             plan.checkpoint_bytes = checkpoint_bytes(hy, share) as u64;
             plans.push(plan);

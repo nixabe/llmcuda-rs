@@ -9,6 +9,7 @@ use std::sync::Arc;
 use cudarc::driver::{CudaEvent, CudaStream};
 use llmcuda_backend::{Backend, Element, EventKind};
 use llmcuda_cuda::Cuda;
+use llmcuda_cuda::kernels::hy4_dfly::Drafted;
 use llmcuda_cuda::kernels::hy4_trunk::Best;
 use parking_lot::Mutex;
 
@@ -19,7 +20,7 @@ type Locked<T> = <Cuda as Backend>::HostBuffer<T>;
 
 /// One card's results.
 pub(super) struct Found {
-    /// `[MAX_OUTPUTS]` pairs, as the search leaves them.
+    /// `[MAX_OUTPUTS]` pairs, as the search or a draft leaves them.
     pub best: Mutex<Locked<i32>>,
     /// One row's logits of the card's own tokens.
     pub logits: Mutex<Locked<f32>>,
@@ -54,6 +55,16 @@ impl Found {
         let raw = Cuda::host_slice(&raw).map_err(err)?;
         for (into, raw) in into.iter_mut().zip(raw[..rows * 2].as_chunks::<2>().0) {
             *into = Best::from_raw(*raw);
+        }
+        Ok(())
+    }
+
+    /// What the card drafted.
+    pub fn drafted(&self, into: &mut [Drafted]) -> Res<()> {
+        let raw = self.best.lock();
+        let raw = Cuda::host_slice(&raw).map_err(err)?;
+        for (into, raw) in into.iter_mut().zip(raw.as_chunks::<2>().0) {
+            *into = Drafted::from_raw(*raw);
         }
         Ok(())
     }

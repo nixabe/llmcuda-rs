@@ -21,6 +21,7 @@
 //! **Not on a card**: the token embedding and the n-gram table, of which a
 //! pass reads a few rows (`host`).
 
+pub mod dfly;
 mod extent;
 mod forward;
 mod found;
@@ -39,6 +40,7 @@ use llmcuda_cuda::kernels::{hy4, hy4_trunk, moe_low};
 use llmcuda_model::config::{FfnConfig, MoeConfig};
 use llmcuda_model::{Hy4Config, ModelConfig};
 
+pub(super) use dfly::planned_bytes as drafter_bytes;
 pub use forward::{Seen, Tap};
 pub use model::HyModel;
 pub(super) use model::joined_by;

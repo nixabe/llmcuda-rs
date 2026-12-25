@@ -7,10 +7,12 @@ use cudarc::driver::{CudaEvent, CudaStream};
 use llmcuda_backend::{Backend, Collective, EventKind};
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::comm::{CommConfig, Team};
+use llmcuda_cuda::kernels::hy4_dfly::Drafted;
 use llmcuda_cuda::kernels::hy4_trunk::Best;
 use llmcuda_gguf::GgufFile;
 use llmcuda_model::{Hy4Config, ModelConfig, SplitMode};
 
+use super::dfly::Drafting;
 use super::forward::{Part, Tap};
 use super::found::Found;
 use super::host::{HostRows, Input, Piece};
@@ -43,6 +45,7 @@ pub struct HyModel {
     outputs: usize,
     /// What each card found in them.
     found: Vec<Found>,
+    drafting: Option<Drafting>,
 }
 
 /// Which layers each card has.
@@ -143,6 +146,7 @@ impl HyModel {
             limits,
             outputs: 0,
             found,
+            drafting: None,
         })
     }
 
@@ -251,6 +255,9 @@ impl HyModel {
             )?;
             gathered?;
         }
+        if let Some(drafting) = &mut self.drafting {
+            drafting.keep(sequences);
+        }
         for (tokens, state) in sequences.iter_mut() {
             state.advance(tokens.len() - state.position());
         }
@@ -350,5 +357,52 @@ impl HyModel {
             Cuda::synchronize(stream).map_err(err)?;
         }
         Ok(())
+    }
+}
+
+impl HyModel {
+    /// Draft with the DFly drafter in `file` from here on; `target` is this
+    /// model's own file.
+    pub fn add_drafter(&mut self, file: &GgufFile, target: &GgufFile) -> Res<()> {
+        let config = llmcuda_model::DflyConfig::from_gguf(file, &self.config).map_err(err)?;
+        let embeddings = target.tensor_bytes("token_embd.weight");
+        let embeddings = embeddings.ok_or_else(|| err("the file has no token embedding"))?;
+        self.team
+            .run(|rank, part| part.add_drafter(rank, file, embeddings))?;
+        let found = self.cards.iter().map(|(stream, _)| Found::new(stream, 0));
+        self.drafting = Some(Drafting::new(found.collect::<Res<_>>()?, &config));
+        Ok(())
+    }
+
+    /// Device bytes of the drafter's weights, a card each.
+    pub fn drafter_bytes(&mut self) -> Res<Vec<usize>> {
+        Ok(self.team.run(|_, part| Res::Ok(part.drafter_bytes()))?)
+    }
+
+    /// The most tokens a draft has; none without a drafter.
+    pub fn max_draft_tokens(&self) -> usize {
+        self.drafting.as_ref().map_or(0, Drafting::most)
+    }
+
+    /// Draft `out.len()` tokens after `last`, the token that follows what
+    /// `state` has read. `false` where that cannot be: the last pass did not
+    /// have the state's last row among its last eight.
+    pub fn draft(&mut self, state: &HyState, last: i32, out: &mut [Drafted]) -> Res<bool> {
+        let Some(drafting) = &self.drafting else {
+            return Ok(false);
+        };
+        let Some(kept) = drafting.row_of(state) else {
+            return Ok(false);
+        };
+        if out.is_empty() {
+            return Ok(false);
+        }
+        self.team.run(|rank, part| {
+            let found = &drafting.found[rank.comm.rank()];
+            part.draft(rank, state, kept, last as u32, out.len(), found)
+        })?;
+        // Every card with the head has them all.
+        drafting.read(out)?;
+        Ok(true)
     }
 }

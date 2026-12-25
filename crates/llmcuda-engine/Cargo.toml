@@ -363,6 +363,10 @@ name = "int8_forward"
 required-features = ["cuda"]
 
 [[test]]
+name = "hy4_dfly"
+required-features = ["cuda"]
+
+[[test]]
 name = "hy4_forward"
 required-features = ["cuda"]
 

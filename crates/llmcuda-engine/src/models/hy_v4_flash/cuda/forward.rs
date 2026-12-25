@@ -17,7 +17,9 @@ use llmcuda_cuda::comm::Rank;
 use llmcuda_cuda::kernels::hy4::{LayerCaches, RowFormat};
 use llmcuda_gguf::GgufFile;
 use llmcuda_model::{Hy4Config, ModelConfig};
+use smallvec::SmallVec;
 
+use super::dfly::{Drafter, Job, Target};
 use super::found::Found;
 use super::host::Input;
 use super::kernels::Kernels;
@@ -54,6 +56,8 @@ pub(super) struct Part {
     layers: Vec<LayerWeights>,
     head: Option<HeadWeights>,
     scratch: Scratch,
+    /// On the cards with the head, where the server drafts with one.
+    drafter: Option<Drafter>,
     /// Positions of a sliding layer's ring.
     ring: usize,
     format: RowFormat,
@@ -106,6 +110,7 @@ impl Part {
             layers,
             head,
             scratch,
+            drafter: None,
             ring: ring(rows),
             format: row_format(config.kv_cache.k)?,
             share,
@@ -220,6 +225,11 @@ impl Part {
                 ring: if w.attn.sliding { self.ring } else { 0 },
             };
             card.attention(&w.attn, pass, &caches, layer)?;
+            if let Some(drafter) = &mut self.drafter
+                && pass.selects()
+            {
+                drafter.keep_picks(stream, layer, &card.s.hy.picks, rows)?;
+            }
             card.turn(Some(&w.attn_post_norm), Some((&w.ffn_gate, &w.ffn_norm)))?;
             card.seen("hc_attn_out", layer, |s| &s.streams, streams * hidden);
             card.seen("ffn_norm", layer, |s| &s.x.full, hidden);
@@ -236,6 +246,9 @@ impl Part {
                 let last = self.share.layers.end - 1;
                 card.seen("l_out", last, |s| &s.streams, streams * hidden);
                 card.seen("result_norm", 0, |s| &s.x.full, hidden);
+                if let Some(drafter) = &mut self.drafter {
+                    drafter.keep_hidden(stream, &card.s.x.full, rows)?;
+                }
                 if outputs > 0 {
                     card.logits(head, outputs)?;
                 }
@@ -269,6 +282,78 @@ impl Part {
         let len = head.vocab.len();
         let into = &mut found.logits.lock();
         Cuda::copy_to_pinned(stream, from, row * len, into, 0, len).map_err(err)?;
+        found.sent(stream)
+    }
+}
+
+impl Part {
+    /// Load the drafter `file`, on a card with the head: `embeddings` are the
+    /// target's. The cards of a tensor split divide its layers as they do the
+    /// target's.
+    pub fn add_drafter(&mut self, rank: &Rank, file: &GgufFile, embeddings: &[u8]) -> Res<()> {
+        let Some(head) = &self.head else {
+            return Ok(());
+        };
+        let (vocab, cards) = (head.vocab.clone(), self.share.parts);
+        let (config, share) = (&self.config, self.share.clone());
+        let drafter = Drafter::load(&rank.stream, file, config, embeddings, share, vocab, cards)?;
+        let here = |&&l: &&u32| self.share.layers.contains(&(l as usize));
+        if let Some(layer) = drafter.target_layers().iter().find(|l| !here(l)) {
+            return Err(err(format!(
+                "the drafter reads layer {layer}, and the card with the head has layers {:?}",
+                self.share.layers
+            )));
+        }
+        self.drafter = Some(drafter);
+        Ok(())
+    }
+
+    /// Device bytes of the drafter's weights.
+    pub fn drafter_bytes(&self) -> usize {
+        self.drafter.as_ref().map_or(0, Drafter::weight_bytes)
+    }
+
+    /// Submit a draft of `tokens` tokens after `last`, which follows the row
+    /// at `state`'s last position, the last pass's kept row `kept`, and send
+    /// them to `found`.
+    pub fn draft(
+        &mut self,
+        rank: &Rank,
+        state: &HyState,
+        kept: usize,
+        last: u32,
+        tokens: usize,
+        found: &Found,
+    ) -> Res<()> {
+        let (Some(head), Some(drafter)) = (&self.head, &mut self.drafter) else {
+            return Ok(());
+        };
+        let stream = &rank.stream;
+        let caches = state.ranks[rank.comm.rank()].lock();
+        let first = self.share.layers.start;
+        let latents = drafter.target_layers().iter().map(|&layer| {
+            let slot = caches.slots(stream).nth(layer as usize - first);
+            slot.expect("checked at load").latent
+        });
+        let latents: SmallVec<[_; 8]> = latents.collect();
+        let target = Target {
+            trunk: &self.kernels.trunk,
+            attention: &self.kernels.attention,
+            head: self.kernels.head.as_ref().expect("made with the head"),
+            output: &head.output,
+        };
+        let job = Job {
+            tokens,
+            last,
+            source: state.position() - 1,
+            kept,
+            sequence: state.id,
+            latents: &latents,
+            format: self.format,
+        };
+        drafter.draft(rank, &target, &job)?;
+        let into = &mut found.best.lock();
+        Cuda::copy_to_pinned(stream, drafter.drafted(), 0, into, 0, tokens * 2).map_err(err)?;
         found.sent(stream)
     }
 }

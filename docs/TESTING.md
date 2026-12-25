@@ -562,8 +562,11 @@ Hy4.1-flash's attention kernels, ahead of its forward. The references are
 | `llmcuda-model` `dfly` unit tests | The released drafter's metadata is read; one value away from it, each of eleven others is refused | nothing |
 | `llmcuda-kernels` `hy4::dfly` unit tests | A shorter block is the beginning of a longer one, bits included; the target's state is added to three rows, each by its own gate; a token depends on the one before it | nothing |
 | `llmcuda-kernels` `dfly_golden` | The reference, on the converted GGUF, against `tools/oracle/dfly.py`: the publisher's safetensors in fp64, written from vLLM's code, over a synthetic target. In bf16 every stage to 4e-6 of its peak and every token; in Q8_0 to 5e-2 | `LLMCUDA_DFLY_GOLDEN_DIR` and `LLMCUDA_HY4_DRAFTER`; SKIPS without them |
+| `llmcuda-cuda` `hy4_dfly_differential` | The drafter's own kernels over random weights: a block's attention at ten cuts of the target's history, 32 and 16 heads, both cache formats, NaN in what a draft must not see; the rows between products; seven tokens chosen one after another, over the whole vocabulary and over two halves | a device |
+| `llmcuda-engine` `hy4_dfly` | A whole draft with the published weights over a random target of the model's sizes: every token the reference's, shorter blocks the beginning of the longest to the bit; on one card, on two alike, and shared by two. `--ignored` times it | a device, two for the shared halves, and `LLMCUDA_HY4_DRAFTER` in Q8_0; SKIPS without them |
 
-The drafter's GGUF is made by `tools/convert/hy4_dfly.py`.
+The drafter's GGUF is made by `tools/convert/hy4_dfly.py`. None of these says
+that drafts are worth anything: the target in them is random.
 
 ## The low-bit routed experts (`moe_low`)
 

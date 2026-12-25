@@ -53,7 +53,7 @@ impl Split {
 }
 
 /// A Q8_0 matrix of the file, and the part of it wanted.
-struct Part<'a> {
+pub(super) struct Part<'a> {
     bytes: &'a [u8],
     columns: usize,
     rows: Range<usize>,
@@ -89,7 +89,7 @@ pub(super) struct Loader<'a> {
 impl<'a> Loader<'a> {
     /// The tensor `name`, which must be `ty` of exactly `dims`, the fastest
     /// dimension first.
-    fn tensor(&self, name: &str, ty: GgmlType, dims: &[usize]) -> Res<&'a [u8]> {
+    pub fn tensor(&self, name: &str, ty: GgmlType, dims: &[usize]) -> Res<&'a [u8]> {
         let info = self
             .file
             .tensor(name)
@@ -111,13 +111,13 @@ impl<'a> Loader<'a> {
             .ok_or_else(|| err(format!("`{name}` runs past the end of the file")))
     }
 
-    fn host_floats(&self, name: &str, dims: &[usize]) -> Res<Vec<f32>> {
+    pub fn host_floats(&self, name: &str, dims: &[usize]) -> Res<Vec<f32>> {
         let bytes = self.tensor(name, GgmlType::F32, dims)?;
         let floats = bytes.as_chunks::<4>().0;
         Ok(floats.iter().map(|&b| f32::from_le_bytes(b)).collect())
     }
 
-    fn floats(&self, name: &str, dims: &[usize]) -> Res<CudaSlice<f32>> {
+    pub fn floats(&self, name: &str, dims: &[usize]) -> Res<CudaSlice<f32>> {
         let floats = self.host_floats(name, dims)?;
         Cuda::upload(self.stream, &floats).map_err(err)
     }
@@ -127,7 +127,7 @@ impl<'a> Loader<'a> {
         Floats::upload(self.stream, &self.host_floats(name, dims)?).map_err(err)
     }
 
-    fn part(
+    pub fn part(
         &self,
         name: &str,
         [rows, columns]: [usize; 2],
@@ -143,7 +143,7 @@ impl<'a> Loader<'a> {
     }
 
     /// The matrix whose rows are the parts' one after another.
-    fn stacked(&self, parts: &[Part<'_>]) -> Res<Dense> {
+    pub fn stacked(&self, parts: &[Part<'_>]) -> Res<Dense> {
         let (mut split, mut rows) = (Split::default(), 0);
         for part in parts {
             part.rows.clone().for_each(|row| split.push(part.row(row)));
@@ -157,7 +157,7 @@ impl<'a> Loader<'a> {
 
     /// The matrix whose columns are the parts' side by side, then zeros up
     /// to a whole contraction.
-    fn joined(&self, parts: &[Part<'_>]) -> Res<Dense> {
+    pub fn joined(&self, parts: &[Part<'_>]) -> Res<Dense> {
         let wide: usize = parts.iter().map(|p| p.keep.len()).sum();
         let columns = wide.next_multiple_of(COLUMNS);
         let rows = parts[0].rows.clone();
@@ -184,7 +184,7 @@ impl<'a> Loader<'a> {
     }
 
     /// The matrix `name` whole.
-    fn dense(&self, name: &str, rows: usize, columns: usize) -> Res<Dense> {
+    pub fn dense(&self, name: &str, rows: usize, columns: usize) -> Res<Dense> {
         self.stacked(&[self.part(name, [rows, columns], 0..rows, 0..columns)?])
     }
 

@@ -107,6 +107,48 @@ pub fn hidden_states(c: &ModelConfig, w: &dyn Weights, tokens: &[u32], tap: Tap<
     head_input(c, w, &streams)
 }
 
+/// The MTP block in the file `w`, from position zero: a row `[n]` a position
+/// of the trunk's hidden state there, `trunk`, and of the embedding of the
+/// token after it, `embedded`. Gives the hidden states a head reads, whose
+/// logits are of the token after that one.
+///
+/// The block is one layer over one stream, whose router and routed experts
+/// read the stream before its attention (llama.cpp's `build_mtp`).
+pub fn mtp_hidden_states(
+    c: &ModelConfig,
+    w: &dyn Weights,
+    embedded: &[f32],
+    trunk: &[f32],
+    tap: Tap<'_>,
+) -> Vec<f32> {
+    let (nemo, n, l) = (nemo(c), c.hidden_size as usize, c.num_layers as usize);
+    let t = embedded.len() / n;
+    let run = Run { c, nemo, w, n, t };
+    let normed = |x: &[f32], name: &str| -> Vec<f32> {
+        let norm = run.weight(l, name);
+        let rows = x.chunks(n);
+        rows.flat_map(|x| rms_norm(x, &norm, nemo.rms_eps()))
+            .collect()
+    };
+    let (e, h) = (
+        normed(embedded, "nextn.enorm"),
+        normed(trunk, "nextn.hnorm"),
+    );
+    let pairs: Vec<f32> = e
+        .chunks(n)
+        .zip(h.chunks(n))
+        .flat_map(|(e, h)| [e, h].concat())
+        .collect();
+    let mut x = run.through(l, "nextn.eh_proj", &pairs, 2 * n);
+    let add = |x: &mut [f32], y: Vec<f32>| x.iter_mut().zip(y).for_each(|(x, y)| *x += y);
+    let routed = normed(&x, "ffn_pre_exp_norm");
+    let mixed = run.attention(l, &normed(&x, "attn_norm"), tap);
+    add(&mut x, mixed);
+    let out = run.experts(l, &normed(&x, "ffn_norm"), &routed, tap);
+    add(&mut x, out);
+    normed(&x, "nextn.shared_head_norm")
+}
+
 /// Logits of hidden states over the vocabulary.
 pub fn logits(c: &ModelConfig, w: &dyn Weights, hidden: &[f32]) -> Vec<f32> {
     project(&need(w, "output.weight"), c.hidden_size as usize, hidden)

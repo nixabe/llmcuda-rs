@@ -762,9 +762,10 @@ three cards then answer three times as many requests, and one that is busy
 does not hold up another. The other two modes share one copy between cards, for
 a model that does not fit one:
 
-- `--split-mode layer`: each card has some of the layers, in order, as many as
-  its memory allows beside the embedding, the head and the caches. A token
-  passes through the cards one after the other.
+- `--split-mode layer`: each card has some of the layers, in order: as many on
+  one as on another where each then keeps 6 GiB free, since a prompt goes at
+  the pace of the card with the most, and else as their memory divides them. A
+  token passes through the cards one after the other.
 - `--split-mode tensor`: every card has a part of each layer, and the cards sum
   their results as they go.
 

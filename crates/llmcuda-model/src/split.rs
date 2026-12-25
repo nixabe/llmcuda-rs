@@ -120,16 +120,47 @@ impl LayerCosts<'_> {
 /// # Panics
 /// If there are no cards.
 pub fn assign_layers(costs: LayerCosts<'_>, capacities: &[u64]) -> Vec<Range<usize>> {
-    let (cards, layers) = (capacities.len(), costs.layers.len());
-    assert!(cards > 0, "layers need a card to be on");
-    let least = usize::from(layers >= cards);
+    let cards = capacities.len();
     // How much more than its memory a card is asked for: the most negative
     // is the one with the most room.
-    let over = |card: usize, range: Range<usize>| {
+    divide(costs.layers.len(), cards, |card, range| {
         costs.card(card, cards, range) as i128 - capacities[card] as i128
+    })
+}
+
+/// The same for a prompt's speed: a pass follows the one before it by what
+/// the slowest card takes, so the cards have as equal a number of layers as
+/// leaves each of them `spare` bytes. [`assign_layers`]'s if none does.
+///
+/// # Panics
+/// If there are no cards.
+pub fn pace_layers(costs: LayerCosts<'_>, capacities: &[u64], spare: u64) -> Vec<Range<usize>> {
+    let cards = capacities.len();
+    let fits = |card: usize, range: Range<usize>| {
+        costs.card(card, cards, range) + spare <= capacities[card]
     };
-    // `best[end]`: the fullest of the cards so far, holding the layers before
-    // `end`, and where the last of them begins.
+    let ranges = divide(costs.layers.len(), cards, |card, range| {
+        let count = range.len() as i128;
+        // More than any number of layers.
+        count + if fits(card, range) { 0 } else { 1 << 32 }
+    });
+    match ranges.iter().cloned().enumerate().all(|(c, r)| fits(c, r)) {
+        true => ranges,
+        false => assign_layers(costs, capacities),
+    }
+}
+
+/// `layers` layers over `cards` cards in contiguous ranges, by the least of
+/// what `load` says of the most loaded card.
+fn divide(
+    layers: usize,
+    cards: usize,
+    load: impl Fn(usize, Range<usize>) -> i128,
+) -> Vec<Range<usize>> {
+    assert!(cards > 0, "layers need a card to be on");
+    let least = usize::from(layers >= cards);
+    // `best[end]`: the most loaded of the cards so far, holding the layers
+    // before `end`, and where the last of them begins.
     let mut best: Vec<Option<i128>> = vec![None; layers + 1];
     best[0] = Some(i128::MIN);
     let mut begins = vec![vec![0usize; layers + 1]; cards];
@@ -138,7 +169,7 @@ pub fn assign_layers(costs: LayerCosts<'_>, capacities: &[u64]) -> Vec<Range<usi
         for end in least..=layers {
             for (begin, before) in best[..=end - least].iter().enumerate() {
                 let Some(before) = *before else { continue };
-                let fullest = before.max(over(card, begin..end));
+                let fullest = before.max(load(card, begin..end));
                 if next[end].is_none_or(|other| fullest < other) {
                     next[end] = Some(fullest);
                     begins[end] = begin;
@@ -233,6 +264,25 @@ mod tests {
             }
         }
         assert_eq!(fullest(&assigned(&layers, first, last, &cards)), least);
+    }
+
+    #[test]
+    fn as_many_layers_a_card_as_memory_lets_it() {
+        // The later layers are the larger.
+        let layers: Vec<u64> = (0..42).map(|l| if l < 20 { 4 } else { 6 }).collect();
+        let costs = LayerCosts {
+            layers: &layers,
+            first: 0,
+            last: 2,
+        };
+        assert_eq!(assign_layers(costs, &[160; 2]), [0..24, 24..42]);
+        let of = |capacity| pace_layers(costs, &[capacity; 2], 10);
+        // Twenty-one each need 128 and the spare on the second.
+        assert_eq!(of(160), [0..21, 21..42]);
+        assert_eq!(of(138), [0..21, 21..42]);
+        assert_eq!(of(137), [0..22, 22..42]);
+        // With no room for the spare it is what fills them least.
+        assert_eq!(of(116), [0..24, 24..42]);
     }
 
     #[test]

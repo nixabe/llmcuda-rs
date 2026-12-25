@@ -59,7 +59,7 @@ pub use muse::MuseConfig;
 pub use muse_vision::MuseVisionConfig;
 pub use qwen4::{EngramConfig, EngramStore, Qwen4Config};
 pub use settings::{ModelSettings, Settings};
-pub use split::{LayerCosts, SplitMode, SplitModes, assign_layers};
+pub use split::{LayerCosts, SplitMode, SplitModes, assign_layers, pace_layers};
 pub use vision::VisionConfig;
 pub use weights::{Directory, Role, Section, TensorSpec, WeightError, WeightSchema};
 

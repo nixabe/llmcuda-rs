@@ -4,7 +4,7 @@
 use std::ops::Range;
 
 use llmcuda_gguf::GgufFile;
-use llmcuda_model::{Hy4Config, LayerCosts, ModelConfig, SplitMode, assign_layers, hy4};
+use llmcuda_model::{Hy4Config, LayerCosts, ModelConfig, SplitMode, hy4, pace_layers};
 
 use super::cuda::Share;
 
@@ -59,8 +59,14 @@ pub(super) fn weight_bytes(file: &GgufFile, config: &ModelConfig, parts: u64) ->
     (layers, head)
 }
 
+/// What a card of a layer split needs beside its layers and their caches: a
+/// pass's buffers, the drafter, what the driver takes.
+const SPARE: u64 = 6 << 30;
+
 /// The layers of each card of a layer split, for a worker that holds
-/// `positions` positions in all.
+/// `positions` positions in all: as many on each, since a pass takes about
+/// as long over any layer, or as the cards' memory divides them if that is
+/// short.
 pub fn layer_ranges(
     file: &GgufFile,
     config: &ModelConfig,
@@ -80,7 +86,7 @@ pub fn layer_ranges(
         first: 0,
         last: head,
     };
-    assign_layers(costs, capacities)
+    pace_layers(costs, capacities, SPARE)
 }
 
 /// What each card has of the model, split over them by `mode`.

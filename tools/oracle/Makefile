@@ -15,6 +15,8 @@ OUT   ?= capture
 BENCH_OUT ?= bench_decode
 VISION_OUT ?= capture_inkling2v
 MUSE_VISION_OUT ?= capture_muse_vision
+HY4_VISION_OUT ?= capture_hy4_vision
+WIDEN_OUT ?= widen_gguf
 
 $(OUT): capture.cpp
 	g++ -O2 -std=c++17 capture.cpp -o $(OUT) \
@@ -45,7 +47,20 @@ $(MUSE_VISION_OUT): capture_muse_vision.cpp
 	    -L$(LLAMA_BUILD)/bin -lmtmd -lllama -lggml-base -lggml \
 	    -Wl,-rpath,$(LLAMA_BUILD)/bin
 
+# The same for Hy4.1-flash's tower (`hy_v4_flash`).
+$(HY4_VISION_OUT): capture_hy4_vision.cpp
+	g++ -O2 -std=c++17 -Wno-deprecated-declarations capture_hy4_vision.cpp -o $(HY4_VISION_OUT) \
+	    -I$(LLAMA)/include -I$(LLAMA)/ggml/include -I$(LLAMA)/tools/mtmd \
+	    -L$(LLAMA_BUILD)/bin -lmtmd -lllama -lggml-base -lggml \
+	    -Wl,-rpath,$(LLAMA_BUILD)/bin
+
+$(WIDEN_OUT): widen_gguf.cpp
+	g++ -O2 -std=c++17 widen_gguf.cpp -o $(WIDEN_OUT) \
+	    -I$(LLAMA)/ggml/include \
+	    -L$(LLAMA_BUILD)/bin -lggml-base \
+	    -Wl,-rpath,$(LLAMA_BUILD)/bin
+
 clean:
-	rm -f $(OUT) $(BENCH_OUT) $(VISION_OUT) $(MUSE_VISION_OUT)
+	rm -f $(OUT) $(BENCH_OUT) $(VISION_OUT) $(MUSE_VISION_OUT) $(HY4_VISION_OUT) $(WIDEN_OUT)
 
 .PHONY: clean

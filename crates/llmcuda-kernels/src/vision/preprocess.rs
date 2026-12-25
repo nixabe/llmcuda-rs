@@ -174,7 +174,7 @@ pub fn preprocess_bounded(
 
 /// Scale to `[0, 1]`, normalize per channel, and patchify a `tw × th`
 /// interleaved RGB8 canvas into cell order.
-fn patchify(cfg: &VisionConfig, canvas: &[u8], tw: u32, th: u32) -> PreprocessedImage {
+pub(crate) fn patchify(cfg: &VisionConfig, canvas: &[u8], tw: u32, th: u32) -> PreprocessedImage {
     let patch = cfg.patch_size;
     let grid_w = tw / patch;
     let grid_h = th / patch;

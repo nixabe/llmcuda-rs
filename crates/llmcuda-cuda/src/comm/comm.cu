@@ -15,7 +15,25 @@
 // therefore sends before it waits, and no launch has more blocks than are on
 // a card at once.
 
-enum { SUM, GATHER, ROOT };
+enum { SUM, GATHER, ROOT, SUM_HALF };
+
+// Two floats as the two binary16 they round to, and back.
+__device__ __forceinline__ u32 as_halves(const u32* pair)
+{
+    const uint2 two = *(const uint2*)pair;
+    unsigned short low, high;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(low) : "f"(__uint_as_float(two.x)));
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(high) : "f"(__uint_as_float(two.y)));
+    return (u32)low | (u32)high << 16;
+}
+__device__ __forceinline__ float2 of_halves(u32 word)
+{
+    const unsigned short low = word, high = word >> 16;
+    float2 two;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(two.x) : "h"(low));
+    asm("cvt.f32.f16 %0, %1;" : "=f"(two.y) : "h"(high));
+    return two;
+}
 
 // Wait until the count at `at` has reached `turn`.
 __device__ __forceinline__ bool reach(const volatile u32* at, u32 turn, u32 peer, const Links& l)
@@ -79,6 +97,10 @@ __device__ __forceinline__ void words(u32* x, u32 n, u32 each, u32 root, u32 me,
 }
 
 // ---- large exchanges: a block's share at a time, then a count ------------
+//
+// SUM_HALF is a sum of floats whose words are two of them each, in binary16:
+// every rank adds what all have rounded, its own as well, so that all have
+// the same bits.
 
 // Words of each rank a thread has on the way at a time.
 #ifndef AHEAD
@@ -98,8 +120,9 @@ __device__ __forceinline__ void lanes(u32* x, u32 n, u32 each, u32 per, u32 root
 
     if (OP != ROOT || me == root) {
         const u32* own = (OP == GATHER ? x + (size_t)me * each : x) + begin;
+        if (OP == SUM_HALF) own += begin;
         for (u32 i = t; i < count; i += THREADS) {
-            const u32 value = own[i];
+            const u32 value = OP == SUM_HALF ? as_halves(own + 2 * i) : own[i];
             for (u32 p = 0; p < RANKS; ++p)
                 if (p != me) ((u32*)(l.out[p] + LANES_AT))[slot + i] = value;
         }
@@ -127,15 +150,25 @@ __device__ __forceinline__ void lanes(u32* x, u32 n, u32 each, u32 per, u32 root
             if ((OP == ROOT && p != root) || (OP == GATHER && p == me)) continue;
             const u32* from =
                 p == me ? x + begin + i : (const u32*)(l.in[p] + LANES_AT) + slot + i;
-            for (u32 k = 0; k < AHEAD; ++k)
-                if (i + k * THREADS < count) got[p][k] = from[k * THREADS];
+            for (u32 k = 0; k < AHEAD; ++k) {
+                if (i + k * THREADS >= count) break;
+                got[p][k] = OP == SUM_HALF && p == me
+                                ? as_halves(x + 2 * (begin + i + k * THREADS))
+                                : from[k * THREADS];
+            }
         }
         for (u32 k = 0; k < AHEAD; ++k) {
             const u32 at = begin + i + k * THREADS;
             if (at >= begin + count) break;
             if (OP == ROOT) x[at] = got[root][k];
             float sum = 0.0f;
+            float2 sums = make_float2(0.0f, 0.0f);
             for (u32 p = 0; p < RANKS; ++p) {
+                if (OP == SUM_HALF) {
+                    const float2 two = of_halves(got[p][k]);
+                    sums.x = p == 0 ? two.x : sums.x + two.x;
+                    sums.y = p == 0 ? two.y : sums.y + two.y;
+                }
                 if (OP == SUM) {
                     const float value = __uint_as_float(got[p][k]);
                     sum = p == 0 ? value : sum + value;
@@ -143,6 +176,7 @@ __device__ __forceinline__ void lanes(u32* x, u32 n, u32 each, u32 per, u32 root
                 if (OP == GATHER && p != me) x[(size_t)p * each + at] = got[p][k];
             }
             if (OP == SUM) x[at] = __float_as_uint(sum);
+            if (OP == SUM_HALF) ((float2*)x)[at] = sums;
         }
     }
 }
@@ -161,6 +195,12 @@ __device__ __forceinline__ void lanes(u32* x, u32 n, u32 each, u32 per, u32 root
 EXCHANGE(sum, SUM)
 EXCHANGE(gather, GATHER)
 EXCHANGE(root, ROOT)
+
+extern "C" __global__ void comm_lanes_sum_half(u32* x, u32 n, u32 each, u32 per, u32 root, u32 me,
+                                               Links l)
+{
+    lanes<SUM_HALF>(x, n, each, per, root, me, l);
+}
 
 // ---- from a rank to the next ---------------------------------------------
 

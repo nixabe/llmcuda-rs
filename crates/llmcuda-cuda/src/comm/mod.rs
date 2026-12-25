@@ -250,6 +250,29 @@ impl Comm {
         Ok(self.joined.as_ref().map(|j| j.kernels.joint()))
     }
 
+    /// As [`Collective::all_reduce_sum`], of an even number of elements that
+    /// each card rounds to binary16 first, its own as well: half as much on
+    /// the way, for values that have been through binary16 already. All cards
+    /// have the same bits; one by itself has nothing to do, and so rounds
+    /// nothing.
+    pub fn all_reduce_sum_half(
+        &self,
+        buffer: &mut CudaSlice<f32>,
+        offset: usize,
+        len: usize,
+    ) -> Result<(), CommError> {
+        if !len.is_multiple_of(2) {
+            return Err(CommError::Unsupported(format!("a half sum of {len}")));
+        }
+        let (x, words) = self.words(buffer, offset, len);
+        if !x.is_multiple_of(8) {
+            return Err(CommError::Unsupported(format!("a half sum from {offset}")));
+        }
+        // SAFETY: the range is the buffer's own, borrowed exclusively, and
+        // a buffer frees itself in its stream's order.
+        unsafe { self.exchange(Exchange::SumHalf, x, words / 2) }
+    }
+
     /// Submit `exchange` over `words` words at `x`.
     ///
     /// # Safety

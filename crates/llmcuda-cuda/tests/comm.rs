@@ -159,6 +159,49 @@ fn a_sum_is_the_hosts_to_the_bit_on_every_rank() {
     }
 }
 
+/// Of what each rank's elements round to in binary16, and by itself a card
+/// leaves its own alone.
+#[test]
+fn a_half_sum_is_that_of_the_rounded_on_every_rank() {
+    let Some((cards, _exclusive)) = cards() else {
+        return;
+    };
+    let sizes = [2, 256, 3072, 9 * 3072, 1024 * 1024 + 34, 2048 * 3072];
+    let parts: Vec<Vec<f32>> = (0..4).map(|r| floats(r, 2048 * 3072)).collect();
+    let round = |v: &Vec<f32>| -> Vec<f32> {
+        let round = |&v: &f32| half::f16::from_f32(v).to_f32();
+        v.iter().map(round).collect()
+    };
+    let rounded: Vec<Vec<f32>> = parts.iter().map(round).collect();
+    for path in PATHS {
+        for ranks in 1..=4 {
+            let want = match ranks {
+                1 => parts[0].clone(),
+                _ => sum(&rounded[..ranks]),
+            };
+            let mut team = team(ranks, cards, &on(path));
+            team.run(|rank, ()| {
+                let me = rank.comm.rank();
+                for len in sizes {
+                    let mut host = vec![7.0; 4];
+                    host.extend_from_slice(&parts[me][..len]);
+                    host.push(9.0);
+                    let mut x = Cuda::upload(&rank.stream, &host)?;
+                    rank.comm.all_reduce_sum_half(&mut x, 4, len)?;
+                    // Another kind of exchange takes the same mailboxes.
+                    rank.comm.all_reduce_sum(&mut x, 0, 2)?;
+                    let got = read(rank, &x)?;
+                    let wrong = differs(&got[4..4 + len], &want[..len]);
+                    assert_eq!(wrong, None, "{len} over {ranks}, {path:?}, on {me}");
+                    assert_eq!((&got[2..4], got[4 + len]), (&[7.0; 2][..], 9.0));
+                }
+                Ok::<_, CommError>(())
+            })
+            .unwrap_or_else(|e| panic!("{ranks} ranks, {path:?}: {e}"));
+        }
+    }
+}
+
 #[test]
 fn a_gather_and_a_broadcast_leave_the_same_everywhere() {
     let Some((cards, _exclusive)) = cards() else {

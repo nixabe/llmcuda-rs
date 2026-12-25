@@ -1352,6 +1352,13 @@ llmcuda -m Hy4.1-flash-IQ3_S-00001-of-00002.gguf --split-mode tensor --split-car
 
 One run each. The answers after the first resume from the prompt's end.
 
+The table's server was handed its weights by a process that already held them
+on the cards, a patch for measuring only. The release itself, which loads the
+file, was run once with the command above but for the lock (`--engram mmap
+--engram-preload`): ten of ten again, and 408.1 s to the first token, 57 s of
+which it was suspended, fifteen times, by a guard that spares this machine's
+shared disk. No clean time of the release is recorded.
+
 It takes 40 GiB of the host's memory: 33.2 of them the n-gram table, 4 the
 checkpoints that a changed prompt resumes from. Left alone `--cache-ram` is all
 that one slot of this length can have, a checkpoint every 2,048 tokens or 16.9

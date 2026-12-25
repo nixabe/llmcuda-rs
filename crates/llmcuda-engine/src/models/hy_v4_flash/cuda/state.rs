@@ -8,11 +8,12 @@ use cudarc::driver::{CudaSlice, CudaStream};
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::hy4::{
-    self, OPEN_RING_BYTES, RowFormat, Slot, open_ring_reaches, pool_key_bytes, window_ring,
+    self, OPEN_RING_BYTES, RowFormat, Slot, pool_key_bytes, window_ring,
 };
 use llmcuda_model::{Hy4Config, KvCacheType, ModelConfig};
 use parking_lot::Mutex;
 
+use super::extent::Extent;
 use super::share::Share;
 use super::{Res, err};
 use crate::cache::buffer::{Buffer, Home};
@@ -132,9 +133,7 @@ pub(crate) fn cache_bytes(
 pub struct HyState {
     /// Tells its caches from every other sequence's, past ones included.
     pub(super) id: u64,
-    position: usize,
-    /// The furthest any pass has written since the last restore.
-    written: usize,
+    extent: Extent,
     max_seq: usize,
     ring: usize,
     pub(super) ranks: Vec<Mutex<RankCaches>>,
@@ -158,8 +157,7 @@ impl HyState {
         });
         Ok(Self {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
-            position: 0,
-            written: 0,
+            extent: Extent::new(ring),
             max_seq,
             ring,
             ranks: ranks.collect::<Res<_>>()?,
@@ -168,7 +166,7 @@ impl HyState {
 
     /// Positions consumed.
     pub fn position(&self) -> usize {
-        self.position
+        self.extent.position()
     }
 
     /// The most positions this sequence holds.
@@ -183,8 +181,7 @@ impl HyState {
 
     /// `rows` positions read.
     pub(super) fn advance(&mut self, rows: usize) {
-        self.position += rows;
-        self.written = self.written.max(self.position);
+        self.extent.advance(rows);
     }
 
     /// Claim the first `position` tokens are cached without computing them:
@@ -196,8 +193,7 @@ impl HyState {
         if position > self.max_seq {
             return false;
         }
-        self.position = position;
-        self.written = position;
+        self.extent.assume(position);
         true
     }
 
@@ -205,19 +201,7 @@ impl HyState {
     /// checkpoint: possible while every ring still holds what a pass from
     /// there reads. `false`, and nothing changed, where it is not.
     pub fn rewind_in_place(&mut self, position: usize) -> bool {
-        let whole = position / hy4::POOL * hy4::POOL;
-        let window = hy4::WINDOW - 1;
-        let to = match open_ring_reaches(position, self.written) {
-            true => position,
-            false => whole,
-        };
-        if position > self.position || self.written - to > self.ring - window {
-            return false;
-        }
-        self.position = to;
-        // The rings still hold the rows past it, and a later pass from here
-        // writes over them: what was written stays the furthest.
-        true
+        self.extent.back(position)
     }
 }
 
@@ -306,11 +290,12 @@ impl HyState {
         cards: &[(Arc<CudaStream>, Share)],
         into: &mut HyCheckpoint,
     ) -> Res<()> {
-        if !self.position.is_multiple_of(hy4::POOL) {
+        let position = self.position();
+        if !position.is_multiple_of(hy4::POOL) {
             return Err(err("a checkpoint inside a pool"));
         }
-        self.copy(cards, into, self.position, &Way::Save)?;
-        into.position = self.position;
+        self.copy(cards, into, position, &Way::Save)?;
+        into.position = position;
         Ok(())
     }
 
@@ -329,8 +314,7 @@ impl HyState {
             )));
         }
         self.copy(cards, to, to.position, &Way::Restore)?;
-        self.position = to.position;
-        self.written = to.position;
+        self.extent.restored(to.position);
         Ok(())
     }
 }

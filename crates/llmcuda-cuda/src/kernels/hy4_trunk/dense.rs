@@ -26,8 +26,8 @@ pub struct Dense {
 /// Warps of one matrix product, four a block and eight a processor. The
 /// weights a warp has read or is reading are 8 KB, and past what the
 /// processor's first cache holds of them more warps make it slower.
-const WARPS: usize = 432;
-const BLOCK_WARPS: usize = 2;
+const WARPS: usize = 576;
+const BLOCK_WARPS: usize = 4;
 
 /// Blocks for `groups` groups of rows, of which a warp takes one after
 /// another: no more than [`WARPS`], and so many that every warp has the

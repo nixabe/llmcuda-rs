@@ -25,7 +25,7 @@ pub(super) const ROLLBACK: usize = 64;
 
 /// Positions of a sliding layer's ring, for passes of up to `rows`.
 pub(super) fn ring(rows: usize) -> usize {
-    window_ring(hy4::WINDOW, rows, ROLLBACK)
+    window_ring(rows, ROLLBACK)
 }
 
 /// Positions a sequence that never wrote past its end can go back in place,

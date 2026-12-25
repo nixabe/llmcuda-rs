@@ -78,7 +78,7 @@ fn a_pass_lists_its_rows_and_where_their_sequences_start_and_end() {
 #[test]
 fn a_ring_outlives_a_pass_and_what_it_undoes() {
     for (rows, rollback) in [(1, 0), (1, 16), (2_048, 16), (17, 16), (64, 3)] {
-        let ring = window_ring(WINDOW, rows, rollback);
+        let ring = window_ring(rows, rollback);
         assert!(ring.is_multiple_of(POOL));
         // Written to `length + rollback`, gone back, then `rows` more: the
         // first of them reads from `length - 511`.

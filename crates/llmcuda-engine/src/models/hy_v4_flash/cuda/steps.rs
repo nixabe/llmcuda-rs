@@ -8,7 +8,8 @@ use llmcuda_cuda::kernels::hy4::{
     IndexerInputs, IndexerWeights, LayerCaches, LayerWeights as AttentionWeights, Pass, PassView,
 };
 use llmcuda_cuda::kernels::hy4_trunk::{
-    Activations, EngramOperands, Gate, Input, Join, Output, Read, Run, SPREAD_ROWS, Write,
+    Activations, EngramOperands, GEMV_MAX_ROWS, Gate, Input, Join, Output, Read, Run, SPREAD_ROWS,
+    Write,
 };
 use llmcuda_cuda::kernels::lm_head::{HeadFormat, HeadTensor};
 use llmcuda_cuda::kernels::moe_low::LowStacks;
@@ -426,8 +427,13 @@ impl Card<'_> {
     /// it, unless it is.
     fn sum(&mut self) -> Res<()> {
         if std::mem::take(&mut self.apart) {
+            let (comm, out) = (&self.rank.comm, &mut self.s.out);
             let len = self.rows * self.hidden;
-            self.rank.comm.all_reduce_sum(&mut self.s.out, 0, len)?;
+            // A wide pass's products were of rows in binary16.
+            match self.rows > GEMV_MAX_ROWS {
+                true => comm.all_reduce_sum_half(out, 0, len)?,
+                false => comm.all_reduce_sum(out, 0, len)?,
+            }
         }
         Ok(())
     }

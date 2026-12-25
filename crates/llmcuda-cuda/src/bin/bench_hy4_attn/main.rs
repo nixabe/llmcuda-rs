@@ -3,7 +3,7 @@
 //! ```sh
 //! CUDA_VISIBLE_DEVICES=1 cargo run --release -p llmcuda-cuda --bin bench_hy4_attn \
 //!     [layers=window,sparse] [rows=1,3,512,2048] [context=2048,32768,262144,1048576] \
-//!     [cache=half,q8] [heads=0] [alike=0.8] [rounds=9] [whole=1] [gated=1] [real=<path>]
+//!     [cache=half,q8] [heads=0] [alike=0.8] [equal=1] [rounds=9] [whole=1] [gated=1] [real=<path>]
 //! ```
 //!
 //! Device time of every launch group by timing events, the median of the
@@ -12,7 +12,9 @@
 //! `attend` the read, `expand` `v_b`. Up to four rows are as many sequences,
 //! more are one. `alike` is the share of an indexer query that a pass's
 //! rows have in common, and so how much of what they pick is the same pools:
-//! at zero no two rows agree on anything, which text does not do.
+//! at zero no two rows agree on anything, which text does not do. With
+//! `equal=1` every pool has the same key and no row tells them apart, which is
+//! the worst a selection can be asked for, and what a cache of zeros asks.
 //!
 //! What a model's rows ask for is neither: with `real=<dir>/{}-<layer>.bin`
 //! the indexer's inputs are a captured pass's, little-endian: `queries`
@@ -190,6 +192,7 @@ fn main() -> Result<(), Failure> {
     let kernels = Hy4Kernels::new(&ctx)?;
     let heads = args.numbers("heads", "0")?[0];
     let alike: f32 = args.list("alike", "0.8")[0].parse()?;
+    let equal = args.numbers("equal", "0")?[0] > 0;
     let real = args.list("real", "");
     let real = match real[0].as_str() {
         "" => None,
@@ -226,6 +229,7 @@ fn main() -> Result<(), Failure> {
                             (n, _) => n,
                         },
                         alike,
+                        equal,
                         real: real.as_ref(),
                         rounds,
                         layers: if together { LAYERS } else { 1 },

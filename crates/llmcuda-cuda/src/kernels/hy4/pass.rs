@@ -36,10 +36,14 @@ pub fn window_starts(times: &[u32], start: usize, rows: usize) -> Vec<i32> {
 /// they pay for the 512 keys before them as well. A pass with an image in a
 /// window has none that are.
 pub const RUN_ROWS: usize = 448;
-/// Most runs of a pass that are read so; its others are read as short ones.
-const RUNS: usize = 8;
+/// Fewest rows of a sequence that a sparse layer of many pools picks for by
+/// way of int8: the pools are read and written once for them.
+pub(super) const SIFT_ROWS: usize = 64;
+/// Most runs of a pass that are known as such, all that 2,048 rows have; its
+/// others are taken for short ones.
+const RUNS: usize = 32;
 
-/// The pass rows of the segments that have [`RUN_ROWS`] or more.
+/// The pass rows of the segments that have [`SIFT_ROWS`] or more.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) struct Runs {
     ends: [(usize, usize); RUNS],
@@ -48,15 +52,16 @@ pub(super) struct Runs {
 
 impl Runs {
     fn push(&mut self, run: Range<usize>) {
-        if run.len() >= RUN_ROWS && self.count < RUNS {
+        if run.len() >= SIFT_ROWS && self.count < RUNS {
             self.ends[self.count] = (run.start, run.end);
             self.count += 1;
         }
     }
 
-    /// They, in order.
-    pub fn iter(&self) -> impl Iterator<Item = Range<usize>> {
-        self.ends[..self.count].iter().map(|r| r.0..r.1)
+    /// Those of `least` rows or more, in order.
+    pub fn of(&self, least: usize) -> impl Iterator<Item = Range<usize>> {
+        let runs = self.ends[..self.count].iter().map(|r| r.0..r.1);
+        runs.filter(move |r| r.len() >= least)
     }
 }
 

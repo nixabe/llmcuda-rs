@@ -46,6 +46,7 @@ mod layer;
 mod pass;
 mod read;
 mod select;
+mod sift;
 #[cfg(test)]
 mod tests;
 

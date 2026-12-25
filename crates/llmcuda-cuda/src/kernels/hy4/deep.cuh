@@ -77,15 +77,26 @@ __device__ __forceinline__ HyFloor hy_cut(
     return cut;
 }
 
+// The row of a block a row, of a run or of those that are named; under zero
+// where there is none.
+__device__ __forceinline__ int hy_row_of(const unsigned* named, int row0, int end) {
+    const HyRows<true> some = {named, row0, end};
+    const int at = blockIdx.x;
+    return !named ? row0 + at : some.has(at) ? some[at] : -1;
+}
+
 // `lists` holds the sample's scores, a row's where its list goes. A row whose
 // whole sample is no more than `rank` sees few enough pools to list them all.
 //
 // grid: (rows of the slice,). block: 512 threads.
 extern "C" __global__ void __launch_bounds__(HY_PICK_THREADS) hy4_floor(
-    const int4* __restrict__ rows, unsigned* __restrict__ lists, int row0, int step, int rank
+    const int4* __restrict__ rows, unsigned* __restrict__ lists, const unsigned* named, int row0,
+    int end, int step, int rank
 ) {
     __shared__ int3 warps[HY_PICK_WARPS];
-    const int tid = threadIdx.x, n = rows[row0 + blockIdx.x].x >> 2, sampled = n / step;
+    const int row = hy_row_of(named, row0, end);
+    if (row < 0) return;
+    const int tid = threadIdx.x, n = rows[row].x >> 2, sampled = n / step;
     if (n <= HY_PICKS) return;
     const HyList list(lists, blockIdx.x);
     HyFloor floor = {0u, 0x7fffffff};
@@ -111,17 +122,19 @@ extern "C" __global__ void __launch_bounds__(HY_PICK_THREADS) hy4_floor(
 // each lists its own.
 //
 // grid: as `hy4_score`'s.
-#define HY_SCAN_ENTRY(name, R)                                                              \
+#define HY_SCAN_ENTRY(name, R, NAMED)                                                       \
     extern "C" __global__ void HY_SCORE_BOUNDS name(                                        \
         const float* index_q, const float* index_w, const float2* turns, const int4* rows,  \
-        const unsigned long long* slots, unsigned* lists, int row0, int end_row, int chunk, \
-        int first                                                                           \
+        const unsigned long long* slots, unsigned* lists, const unsigned* named, int row0,  \
+        int end, int chunk, int first                                                       \
     ) {                                                                                     \
+        const HyRows<NAMED> which = {named, row0, end};                                     \
         HyFloor floors[R];                                                                  \
         const int own = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * R;          \
-        if (row0 + own >= end_row) return;                                                  \
+        const int beyond = which.beyond();                                                  \
+        if (row0 + own >= beyond) return;                                                   \
         for (int r = 0; r < R; ++r)                                                         \
-            floors[r] = HyList(lists, min(own + r, end_row - row0 - 1)).floor();            \
+            floors[r] = HyList(lists, min(own + r, beyond - row0 - 1)).floor();             \
         const auto list_two = [&](int r, int at, int pool, int visible, float2 s) {         \
             const unsigned x = hy_order(s.x), y = hy_order(s.y);                            \
             const HyFloor& floor = floors[r];                                               \
@@ -133,11 +146,12 @@ extern "C" __global__ void __launch_bounds__(HY_PICK_THREADS) hy4_floor(
             if (a) list.put(to++, x, pool);                                                 \
             if (b) list.put(to, y, pool + 1);                                               \
         };                                                                                  \
-        hy_rows_walk<R>(index_q, index_w, turns, rows, slots, row0, end_row,                \
+        hy_rows_walk<R>(index_q, index_w, turns, rows, slots, which,                        \
                         first + blockIdx.y, chunk, 1, list_two);                            \
     }
-HY_SCAN_ENTRY(hy4_scan_r1, 1)
-HY_SCAN_ENTRY(hy4_scan_r2, 2)
+HY_SCAN_ENTRY(hy4_scan_r1, 1, false)
+HY_SCAN_ENTRY(hy4_scan_r2, 2, false)
+HY_SCAN_ENTRY(hy4_scan_named, 2, true)
 
 // The block's values in order, ascending: a bitonic network, a value a
 // thread.
@@ -170,13 +184,14 @@ extern "C" __global__ void __launch_bounds__(HY_PICK_THREADS) hy4_choose(
     const float* __restrict__ index_q, const float* __restrict__ index_w,
     const float2* __restrict__ turns, const int4* __restrict__ rows,
     const unsigned long long* __restrict__ slots, unsigned* lists, int* __restrict__ picks,
-    int row0, int parts, int apart
+    const unsigned* named, int row0, int end, int parts, int apart
 ) {
     __shared__ int3 warps[HY_PICK_WARPS];
     __shared__ int line[HY_PICK_THREADS];
     __shared__ int listed;
     const int HELD = (HY_LIST + HY_PICK_THREADS - 1) / HY_PICK_THREADS;
-    const int row = row0 + blockIdx.x, tid = threadIdx.x;
+    const int row = hy_row_of(named, row0, end), tid = threadIdx.x;
+    if (row < 0) return;
     const int4 v = rows[row];
     const int n = v.x >> 2;
     if (n <= HY_PICKS) return;

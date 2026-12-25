@@ -2876,6 +2876,77 @@ made from the list (`hy4_choose`). Two properties make a guess safe:
 The sample is jittered: at one beat it saw 512 distinct keys of a cache that
 repeated every 32,768 pools.
 
+**A long run's picks are looked for in int8 and made in fp32.** The tensor
+cores take int8 at twice the rate of binary16 (140 T products/s against 70
+with operands in registers), and its keys are half the bytes. So 64 rows or
+more of a sequence scan codes of eight bits (`hy4_sift_list`), which say of a
+score where it lies to within a bound; only what may reach the floor is
+listed, and what of that may reach the row's 511th best is scored as before
+(`hy4_settle`). The picks are those of the fp32 scores, to the last one.
+
+- The bound is Cauchy–Schwarz over the heads together: the score is off by at
+  most the length of the worst subset's weighted query times that of what the
+  key's codes lost, and the same of the query's own codes. That is
+  two floats a row and two a pool. On text the worst error seen was a quarter
+  of it.
+- **Synthetic keys said a list of 4,088 was plenty; text overflowed it.** A
+  model's pool keys share a mean longer than their spread. Coded as they
+  were, 9,600 to 11,500 of 32,768 pools of a real pass came within the bound,
+  by the same arithmetic on the host.
+  The codes are of the keys less their mean, each element over the root of
+  its deviation, from 512 of the pools a pass (`hy4_sift_frame`): 2,300 to
+  3,500 a row, 5,600 at most, over three layers.
+- What the 511th best of the first thousand scored does is the level the rest
+  has to reach. The worst of the first 511 was used first, and one outlier
+  among them put 31% of layer 21's rows back to scanning alone.
+- A row's scores in units of its codes are read off an integer accumulator
+  by a saturating multiply-add, and the sum over the heads goes round the
+  lanes by halves, so that a lane ends with one score of 32 and few to look
+  at.
+- Four rows a warp and two blocks a multiprocessor, not eight and one: 1.38
+  against 2.09 ms at 131,072 positions. Two warps to a scheduler cover little
+  of each other's sums and counters, and beside the wide form every other
+  kernel of the bench ran a fifth slower too, as at a lower clock.
+- One pool of 16 is sampled at any depth, and past 262,144 positions a list
+  has room for 16,368: by thinning the text's pools a list grows some 15% for
+  twice as many.
+- **A row that did not fit was scanned for alone, and a cache of zeros is all
+  such rows.** One multiprocessor took all of its pools; with every key the
+  same no list has room, and a pass of a model at a claimed depth went from
+  2,448 to 1,567 tok/s at a million positions. The sample now says which
+  lists will not fit, by how many of it are as near under the floor as the
+  bound is wide. Those rows are left before they are listed, a warp of such
+  rows walks nothing, and all that are left, for whatever reason, go through
+  the binary16 sample, floor, scan and choice in one more pass over the card,
+  by a list of them made on the device. So the worst case is the old way and
+  the sample.
+- The scan that takes rows from a list is a kernel of its own. With both in
+  one the walk spilled more, and 8,191 pools took 993 us for 813.
+
+The bench takes a captured pass with `real=`: queries, weights and pool keys
+of 2,048 rows of text, here from position 131,072 for the first three depths
+and from 1,042,432 for the others, which are its first pools. `equal=1` gives
+every pool one key. The choice for 1,024 rows, a card's half, ms, three
+alternating pairs:
+
+| positions | layer 21, before | now | layer 41, before | now | all keys equal, before | now |
+| --- | --- | --- | --- | --- | --- | --- |
+| 33,280 | 1.48 | **0.90** | 1.47–1.48 | **0.85–0.86** | | |
+| 36,864 | | | | | 2.15–2.16 | 2.28 |
+| 65,536 | 2.20–2.43 | **1.18** | 2.42 | **1.09** | | |
+| 131,072 | 2.91–3.38 | **1.69** | 2.95–3.46 | **1.32–1.58** | 3.80–4.01 | 4.18 |
+| 262,144 | 5.60–5.61 | **2.69** | 5.59 | **2.52** | | |
+| 524,288 | 8.96–10.0 | **4.82** | 8.95–9.97 | **4.57** | 9.59–9.78 | 8.80–10.2 |
+| 1,044,480 | 16.6–16.8 | **7.67–8.60** | 16.8–17.0 | **7.65–8.51** | 15.4–15.6 | 16.1 |
+
+A server that read a prompt of 1,046,508 tokens of text and made every choice
+both ways, waiting for the card before and after each, took 57.9 s a card for
+the old and 34.0 for the new, before rows that are left were taken together;
+51 rows of a million were.
+
+The codes and lists live in the scratch the scores had (64 MiB a card), so
+nothing is held for them between layers.
+
 **Two cards of a tensor split made every pick twice.** They have the same
 pools and the same rows, so in a pass of 64 rows or more each picks for half
 of them and gathers the other's, 2 MB a layer each way for 2,048 rows. The
@@ -4074,7 +4145,6 @@ Each row gives the decisive measurement and why it lost.
 | Split-K in the LM head | 248,320 warps vs 2,304 resident (107×) | adds a launch, a `vocab × K` buffer and a split-dependent sum order for no occupancy gain; a unit test asserts it |
 | `hy_v4_flash` unfolded window (WHY) read otherwise: 64 rows a block in place of 128; blocks that stay and walk along the head, asking for the next rows' queries ahead, begun together or staggered | `hy4_band`, 32 heads, 2,048 rows: **947**, **1,040 to 1,051** and 947 us against 943. A block of 64 rows loads 576 keys for them where 128 rows load 640; one that stays saves the first loads and has the barriers of a pipeline instead. |
 | `hy_v4_flash` unfold (WHY) with `k_b` and `v_b` decoded once by a launch of their own; with a word pair's two rows side by side in the stage, so that the operand needs no moves; with the next loads written ahead | `hy4_unfold`, 32 heads, 2,048 rows: **735 + 64**, **899** and 728 us against 726 to 735. Decoding is hidden behind the products already. The moves went, 124 of them for 128 products, and the loads collided. |
-| `hy_v4_flash` pools screened by an int8 copy of their keys, and only those near the floor scored in binary16 | **An estimate, nothing was built.** 2,048 rows at a million positions: some 33 → 20 ms a sparse layer; one row's scan about half; 32 MiB more a sparse layer and sequence at that depth | A margin that keeps the picks exact by Cauchy–Schwarz leaves about 2.6% of the pools, 6,700 of 262,144, to be scored again and gains only about 1.35×. A margin drawn from the error's spread gains the rest and can lose a pick, and the picks are exact by test |
 | `mma.m16n8k16` | — | NVRTC emits PTX at `compute_75`, `ptxas` rejects it (sm_80+); hand-decompose to `m16n8k8` / `m8n8k16` |
 | `muse-glimmer`'s FFN gate and up at 3.44 bits (Q3_K or IQ3_S) to cut a decode step's bytes | 12% fewer bytes a step; measured in llama.cpp only ([Quantizations](#quantizations-of-the-weights)): decode **30.45** (Q3_K) and **26.31** (IQ3_S) against 33.77 for all Q4_K, KL from Q8_0 0.062 and 0.045 against a requantized Q4_K's 0.023 | on Turing these formats are bound by their unpacking, not their bytes: llama.cpp's kernels, which contract 8-bit activations in one `dp4a` per four weights, are slower than Q4_K's with 12% less to read. The engine's GEMV spends three `dp4a` per four weights on its 22-bit activations, so it has less room, not more. IQ4_XS (5% fewer bytes, KL 0.027) is the format that reads faster here, and in the engine fewer instructions too (WHY, "past one row a decode step is instructions") |
 

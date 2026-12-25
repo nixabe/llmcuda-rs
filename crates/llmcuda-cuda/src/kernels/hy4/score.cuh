@@ -166,6 +166,26 @@ __device__ __forceinline__ void hy_score_walk(
     }
 }
 
+// The rows of a launch: `row0` to `end` of the pass; or, of those that `named`
+// names, as many as its first word says and one behind the other from its
+// second on, the `row0`-th to the `end`-th. Which it is is known when it is
+// compiled: with both in one kernel the walk spilled more, and was a fifth
+// slower.
+template <bool NAMED>
+struct HyRows {
+    const unsigned* named;
+    int row0, end;
+
+    // Past the last there is.
+    __device__ __forceinline__ int beyond() const {
+        return NAMED ? min((int)named[0], end) : end;
+    }
+    __device__ __forceinline__ bool has(int at) const { return row0 + at < beyond(); }
+    __device__ __forceinline__ int operator[](int at) const {
+        return NAMED ? (int)named[1 + row0 + at] : row0 + at;
+    }
+};
+
 // A block's rows, R a warp from `row0`, down the chunk of places `piece`
 // names: `each(r, at, place, seen, scores)` has the scores at `place` and
 // `place + 1` for the slice's row `at`, the warp's `r`-th; the caller drops
@@ -173,23 +193,24 @@ __device__ __forceinline__ void hy_score_walk(
 //
 // Two rows a warp, where they are one sequence's; where a pair is not, it is
 // walked once a row.
-template <int R, class Each>
+template <int R, class Rows, class Each>
 __device__ __forceinline__ void hy_rows_walk(
     const float* index_q, const float* index_w, const float2* turns, const int4* rows,
-    const unsigned long long* slots, int row0, int end_row, int piece, int chunk, int step,
+    const unsigned long long* slots, const Rows& which, int piece, int chunk, int step,
     Each each
 ) {
     const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
     const int at = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * R;
-    if (row0 + at >= end_row) return;
+    const int beyond = which.beyond();
+    if (which.row0 + at >= beyond) return;
     const int from = piece * chunk;
     int sequence[R], seen[R];
 #pragma unroll
     for (int r = 0; r < R; ++r) {
-        const int row = row0 + at + r;
-        const int4 v = rows[min(row, end_row - 1)];
+        const int row = min(which.row0 + at + r, beyond - 1);
+        const int4 v = rows[which[row - which.row0]];
         sequence[r] = v.y;
-        seen[r] = row < end_row && (v.x >> 2) > HY_PICKS ? (v.x >> 2) / step : 0;
+        seen[r] = which.row0 + at + r < beyond && (v.x >> 2) > HY_PICKS ? (v.x >> 2) / step : 0;
     }
     const bool together = R == 1 || sequence[R - 1] == sequence[0];
     for (int turn = 0; turn < (together ? 1 : R); ++turn) {
@@ -200,7 +221,7 @@ __device__ __forceinline__ void hy_rows_walk(
             const bool live = seen[r] > from && (together || r == turn);
             sees[r] = live ? seen[r] : 0;
             most = max(most, sees[r]);
-            q.load(r, index_q, index_w, turns, row0 + at + (live ? r : 0), live);
+            q.load(r, index_q, index_w, turns, which[at + (live ? r : 0)], live);
         }
         if (most <= from) continue;
         const unsigned char* pools =
@@ -221,18 +242,20 @@ __device__ __forceinline__ void hy_rows_walk(
 //
 // grid: (ceil(rows / (R warps)), chunks), so that the blocks beside each
 // other read the same pools.
-#define HY_SCORE_ENTRY(name, R)                                                             \
+#define HY_SCORE_ENTRY(name, R, NAMED)                                                      \
     extern "C" __global__ void HY_SCORE_BOUNDS name(                                        \
         const float* index_q, const float* index_w, const float2* turns, const int4* rows,  \
-        const unsigned long long* slots, float* scores, int row0, int end_row, int chunk,   \
-        int step, long long stride                                                          \
+        const unsigned long long* slots, float* scores, const unsigned* named, int row0,    \
+        int end, int chunk, int step, long long stride                                      \
     ) {                                                                                     \
-        hy_rows_walk<R>(index_q, index_w, turns, rows, slots, row0, end_row, blockIdx.y,    \
-                        chunk, step, [&](int, int at, int place, int seen, float2 s) {                   \
+        const HyRows<NAMED> which = {named, row0, end};                                     \
+        hy_rows_walk<R>(index_q, index_w, turns, rows, slots, which, blockIdx.y, chunk,     \
+                        step, [&](int, int at, int place, int seen, float2 s) {                   \
             float* out = scores + at * stride + place;                                      \
             if (place + 1 < seen) *(float2*)out = s;                                        \
             else if (place < seen) *out = s.x;                                              \
         });                                                                                 \
     }
-HY_SCORE_ENTRY(hy4_score_r1, 1)
-HY_SCORE_ENTRY(hy4_score_r2, 2)
+HY_SCORE_ENTRY(hy4_score_r1, 1, false)
+HY_SCORE_ENTRY(hy4_score_r2, 2, false)
+HY_SCORE_ENTRY(hy4_score_named, 2, true)

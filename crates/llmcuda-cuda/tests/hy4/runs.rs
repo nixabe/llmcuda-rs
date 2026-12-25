@@ -35,14 +35,15 @@ fn a_long_run_matches_at_every_cut_and_past_its_ring() {
 }
 
 /// Runs of many sequences in a pass, short ones between them: a long run has
-/// the bits it has alone, up to as many as a pass reads so.
+/// the bits it has alone, however many others there are.
 #[test]
 fn long_and_short_runs_share_a_pass() {
     let Some(rig) = rig() else { return };
     let mut rng = Xorshift64Star::new(62);
     let heads = 16;
     let w = HostWeights::random(&mut rng, heads);
-    // `(start, rows)` of a sequence each. The last long one is the ninth.
+    // `(start, rows)` of a sequence each. Nine are long, and one a row short
+    // of it.
     let runs = [
         (3, 5),
         (0, 450),
@@ -84,7 +85,7 @@ fn long_and_short_runs_share_a_pass() {
             let beside = &together[at..][..alone.len()];
             at += alone.len();
             longs += usize::from(long(take.3));
-            if long(take.3) && longs <= 8 {
+            if long(take.3) {
                 assert!(beside == alone, "{format:?}, {} from {}", take.3, take.2);
             }
             let what = format!("{format:?}, {} rows from {}, not alone", take.3, take.2);

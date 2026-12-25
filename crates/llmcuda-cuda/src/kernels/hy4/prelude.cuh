@@ -61,6 +61,15 @@ __device__ __forceinline__ unsigned hy_pack(float lo, float hi) {
     return (unsigned)hy_f2h(lo) | ((unsigned)hy_f2h(hi) << 16);
 }
 
+// Sixteen bytes of device memory, loaded here and now.
+__device__ __forceinline__ uint4 hy_ask16(const void* p) {
+    uint4 v;
+    asm volatile("ld.global.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p));
+    return v;
+}
+
 // Two numbers within HY_FIXED of zero as sixteen bits each, to the nearest
 // whole one: what a split read, in steps of its largest element over
 // HY_FIXED. A split's mean is of fewer keys than the whole and so larger, and

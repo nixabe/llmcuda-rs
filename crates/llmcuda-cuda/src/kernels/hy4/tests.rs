@@ -40,6 +40,9 @@ fn the_sources_constants_are_these() {
         ("HY_LIST_WORDS", select::LIST_WORDS),
         ("HY_SAMPLED", select::SAMPLED),
         ("HY_BOARD_WORDS", front::BOARD_WORDS),
+        ("HY_SIFT_ROWS", sift::ROWS / 8),
+        ("HY_SIFT_WARPS", 8),
+        ("HY_SIFT_POOL_BITS", sift::NAMED.ilog2() as usize),
     ] {
         assert_eq!(defined(name), value, "{name}");
     }

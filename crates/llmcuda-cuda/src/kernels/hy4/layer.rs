@@ -38,7 +38,7 @@ pub struct PassView<'a> {
     /// ([`window_starts`](super::window_starts)); `None` where that is
     /// [`WINDOW`] positions back, as it is for text.
     pub window_from: Option<&'a CudaSlice<i32>>,
-    runs: Runs,
+    pub(super) runs: Runs,
 }
 
 impl<'a> PassView<'a> {
@@ -306,7 +306,7 @@ impl Hy4Kernels {
             Some(_) => Runs::default(),
         };
         let mut from = 0;
-        for run in runs.iter() {
+        for run in runs.of(RUN_ROWS) {
             self.read(
                 stream,
                 pass,
@@ -374,9 +374,15 @@ impl Hy4Kernels {
         let (scores, picks) = (&mut scratch.scores, &mut scratch.picks);
         match chosen {
             Chosen::Nothing => self.select(stream, pass, caches, x, scores, picks)?,
-            Chosen::Floors => {
-                self.select_listed(stream, pass, caches, x, 0..pass.rows, scores, picks)?
-            }
+            Chosen::Floors => self.select_listed(
+                stream,
+                pass,
+                caches,
+                x,
+                (0..pass.rows).into(),
+                scores,
+                picks,
+            )?,
             Chosen::Picks => {}
         }
         let reads = Reads { window: 0, turns };

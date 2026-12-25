@@ -19,6 +19,8 @@ pub(super) const SRC: &str = concat!(
     include_str!("pick.cuh"),
     include_str!("deep.cuh"),
     include_str!("choice.cuh"),
+    include_str!("sift.cuh"),
+    include_str!("settle.cuh"),
     include_str!("front.cuh"),
     include_str!("attn.cuh"),
     include_str!("once.cuh"),
@@ -61,13 +63,20 @@ pub struct Hy4Kernels {
     pub(super) pools_and_ring: CudaFunction,
     pub(super) pools: CudaFunction,
     pub(super) ring: CudaFunction,
-    /// One row a warp, and two.
-    pub(super) score: [CudaFunction; 2],
+    /// One row a warp, two, and two of those a list names.
+    pub(super) score: [CudaFunction; 3],
     pub(super) pick: CudaFunction,
     pub(super) floor: CudaFunction,
-    /// One row a warp, and two.
-    pub(super) scan: [CudaFunction; 2],
+    /// One row a warp, two, and two of those a list names.
+    pub(super) scan: [CudaFunction; 3],
     pub(super) choose: CudaFunction,
+    /// `sift.cuh`'s and `settle.cuh`'s; of `sift` the sample's, then the lists'.
+    pub(super) sift_frame: CudaFunction,
+    pub(super) thin_pools: CudaFunction,
+    pub(super) thin_rows: CudaFunction,
+    pub(super) sift: [CudaFunction; 2],
+    pub(super) sift_floor: CudaFunction,
+    pub(super) settle: CudaFunction,
     freqs: CudaSlice<f64>,
     /// The card's.
     pub(super) multiprocessors: usize,
@@ -132,11 +141,25 @@ impl Hy4Kernels {
             pools_and_ring: kernel("hy4_pools_and_ring")?,
             pools: kernel("hy4_pools")?,
             ring: kernel("hy4_ring")?,
-            score: [kernel("hy4_score_r1")?, kernel("hy4_score_r2")?],
+            score: [
+                kernel("hy4_score_r1")?,
+                kernel("hy4_score_r2")?,
+                kernel("hy4_score_named")?,
+            ],
             pick: kernel("hy4_pick")?,
             floor: kernel("hy4_floor")?,
-            scan: [kernel("hy4_scan_r1")?, kernel("hy4_scan_r2")?],
+            scan: [
+                kernel("hy4_scan_r1")?,
+                kernel("hy4_scan_r2")?,
+                kernel("hy4_scan_named")?,
+            ],
             choose: kernel("hy4_choose")?,
+            sift_frame: kernel("hy4_sift_frame")?,
+            thin_pools: kernel("hy4_thin_pools")?,
+            thin_rows: kernel("hy4_thin_rows")?,
+            sift: [kernel("hy4_sift_sample")?, kernel("hy4_sift_list")?],
+            sift_floor: kernel("hy4_sift_floor")?,
+            settle: kernel("hy4_settle")?,
             freqs: Cuda::upload(&Cuda::default_stream(ctx), &freqs)?,
             multiprocessors: ctx.attribute(CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize,
         })

@@ -4,8 +4,8 @@ use cudarc::driver::CudaSlice;
 use llmcuda_backend::{Backend, Collective};
 use llmcuda_cuda::device::driver_available;
 use llmcuda_cuda::kernels::hy4::{
-    Hy4Scratch, IndexerInputs, LayerCaches, OPEN_RING_BYTES, Pass, RowFormat, Segment, Slot,
-    pool_key_bytes, pool_key_place, slot_table,
+    Hy4Limits, Hy4Scratch, IndexerInputs, LayerCaches, OPEN_RING_BYTES, Pass, RowFormat, Segment,
+    Slot, pool_key_bytes, pool_key_place, slot_table,
 };
 use llmcuda_cuda::{Comm, CommConfig, CommError, Cuda, Rank, Team};
 use llmcuda_kernels::f16::{round_through_f16, to_f16_bits};
@@ -61,7 +61,10 @@ fn select(rig: &Rig, x: &Inputs, keys: &[f32], start: usize, rows: usize) -> Vec
         _held,
     } = asked(rig, x, keys, start, rows);
     let stride = pass.pass.pools().next_multiple_of(8);
-    let mut scores = rig.up(&vec![f32::NAN; stride * rows.next_multiple_of(8)]);
+    // As much as a forward has, where a long run of rows is picked for by way
+    // of int8.
+    let room = (stride * rows.next_multiple_of(8)).max(Hy4Limits::SCORE_BYTES / 4);
+    let mut scores = rig.up(&vec![f32::NAN; room]);
     let mut own = rig.up(&vec![f32::NAN; stride * rows]);
     rig.kernels
         .score_pools(
@@ -224,11 +227,18 @@ fn first_element(rng: &mut Xorshift64Star, rows: usize) -> Inputs {
 fn a_floor_guessed_wrong_costs_nothing_but_time() {
     let Some(rig) = rig() else { return };
     let mut rng = Xorshift64Star::new(48);
-    for (pools, rows) in [(60_000usize, 2usize), (262_100, 3), (60_000, 17)] {
+    for (pools, rows) in [
+        (60_000usize, 2usize),
+        (262_100, 3),
+        (60_000, 17),
+        (60_000, 70),
+        (262_100, 64),
+    ] {
         let x = first_element(&mut rng, rows);
         // The pools a long sequence's floor is a sample of: `hy_place_pool`.
         {
-            let step = pools.div_ceil(8_192);
+            // One of sixteen at least for a long run.
+            let step = pools.div_ceil(8_192).max(if rows < 64 { 1 } else { 16 });
             let sample = |p: usize| {
                 let hash = ((p / step) as u32).wrapping_mul(0x9E37_79B1) >> 16;
                 p / step * step + ((hash as usize * step) >> 16)
@@ -248,6 +258,94 @@ fn a_floor_guessed_wrong_costs_nothing_but_time() {
                 keys[p * INDEX_DIM] = value(p) + if over { 0.5 } else { 0.0 };
             }
             select(&rig, &x, &keys, pools * POOL, rows);
+        }
+    }
+}
+
+/// A long run of rows, whose pools are first looked through in int8: the
+/// picks are still those of the scores, to the last one, whatever the bound
+/// on what int8 loses has to allow for.
+#[test]
+fn a_wide_pass_picks_by_its_scores_and_not_by_their_int8() {
+    let Some(rig) = rig() else { return };
+    let mut rng = Xorshift64Star::new(54);
+    let bell = |rng: &mut Xorshift64Star, n: usize| -> Vec<f32> {
+        let mut sum = rng.vec_f32(n, -0.5, 0.5);
+        for _ in 0..7 {
+            let more = rng.vec_f32(n, -0.5, 0.5);
+            sum.iter_mut().zip(more).for_each(|(s, m)| *s += m);
+        }
+        sum
+    };
+    for (pools, rows) in [(8_193, 64), (9_000, 97), (40_001, 300), (262_100, 64)] {
+        let start = pools * POOL - 3;
+        let n = (pools + rows) * INDEX_DIM;
+        for case in 0..7 {
+            let mut x = Inputs::random(&mut rng, 16, rows, 1.0);
+            let mut keys = bell(&mut rng, n);
+            match case {
+                0 => {}
+                // Heads that point the same way, and some that count against.
+                1 => {
+                    for q in x.index_q.chunks_mut(16 * INDEX_DIM) {
+                        let first = q[..INDEX_DIM].to_vec();
+                        for (h, q) in q.as_chunks_mut::<INDEX_DIM>().0.iter_mut().enumerate() {
+                            let own = 0.1 * h as f32;
+                            q.iter_mut()
+                                .zip(&first)
+                                .for_each(|(q, f)| *q = f + own * *q);
+                        }
+                    }
+                    x.index_w.iter_mut().step_by(3).for_each(|w| *w = -*w);
+                }
+                // One element so large that a code is worth a tenth of the
+                // others, in keys and in queries.
+                2 => {
+                    keys.iter_mut().step_by(131).for_each(|k| *k *= 40.0);
+                    x.index_q.iter_mut().step_by(129).for_each(|q| *q *= 40.0);
+                }
+                // All pools one key and a little: scores closer to one
+                // another than int8 can tell.
+                3 => {
+                    let one = keys[..INDEX_DIM].to_vec();
+                    for key in keys.as_chunks_mut::<INDEX_DIM>().0 {
+                        key.iter_mut()
+                            .zip(&one)
+                            .for_each(|(k, o)| *k = o + 0.01 * *k);
+                    }
+                }
+                // Some thousand such pools over all others: a row has more to
+                // score than a block has room for, and at the greatest depth
+                // a list it takes in two parts.
+                4 => {
+                    let one: Vec<f32> = keys[..INDEX_DIM].iter().map(|k| 4.0 * k).collect();
+                    let alike = if pools > 65_536 { 12_000 } else { 6_000 };
+                    let keys = keys.as_chunks_mut::<INDEX_DIM>().0;
+                    for p in 0..alike {
+                        let key = &mut keys[p * pools / alike];
+                        key.iter_mut()
+                            .zip(&one)
+                            .for_each(|(k, o)| *k = o + 0.004 * *k);
+                    }
+                }
+                // All pools the same: no list has room for them, and the picks
+                // are the first.
+                5 => {
+                    let one = keys[..INDEX_DIM].to_vec();
+                    let keys = keys.as_chunks_mut::<INDEX_DIM>().0;
+                    keys.iter_mut().for_each(|key| key.copy_from_slice(&one));
+                }
+                // Queries of nothing, whose rows are left among others that
+                // are not, and pools of nothing.
+                _ => {
+                    x.index_q[..3 * 16 * INDEX_DIM].fill(0.0);
+                    for key in keys.as_chunks_mut::<INDEX_DIM>().0.iter_mut().step_by(5) {
+                        key.fill(0.0);
+                    }
+                }
+            }
+            println!("{pools} pools, {rows} rows, case {case}");
+            select(&rig, &x, &keys, start, rows);
         }
     }
 }

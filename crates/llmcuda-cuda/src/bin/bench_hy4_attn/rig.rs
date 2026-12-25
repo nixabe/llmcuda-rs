@@ -72,6 +72,8 @@ pub struct Case<'a> {
     pub format: RowFormat,
     pub heads: usize,
     pub alike: f32,
+    /// Whether all pools have one key.
+    pub equal: bool,
     pub real: Option<&'a Real>,
     pub rounds: usize,
     /// Layers with weights and caches of their own.
@@ -190,6 +192,7 @@ impl Rig {
         };
         let pool_block = match c.real {
             Some(real) if c.sparse => real.pools(positions.div_ceil(POOL)),
+            _ if c.equal => halves(&vec![0.5; pool_keys]),
             _ => halves(&rng.vec(pool_keys, 1.5)),
         };
         let apart = c.format.bytes(APART);

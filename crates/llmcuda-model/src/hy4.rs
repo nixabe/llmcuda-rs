@@ -342,7 +342,7 @@ pub(crate) fn features(backend: DeviceBackend) -> Option<Features> {
         drafters: Drafters {
             ngram: false,
             mtp: false,
-            trained: false,
+            trained: true,
         },
         needs_template: true,
         reuse: PrefixReuse::Checkpoints,

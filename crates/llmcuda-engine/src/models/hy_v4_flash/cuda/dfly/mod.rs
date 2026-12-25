@@ -149,6 +149,9 @@ pub struct Job<'a> {
     pub last: u32,
     /// The position of the one before it, the target's last row.
     pub source: usize,
+    /// The last token's rotary time, which is one more than that unless the
+    /// sequence has an image.
+    pub time: i32,
     /// Which of the kept rows that is.
     pub kept: usize,
     /// Tells the sequence's caches from every other's.

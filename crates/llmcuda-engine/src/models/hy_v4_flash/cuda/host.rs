@@ -1,8 +1,8 @@
 //! What a pass reads from host memory: the rows of the token embedding and
 //! of the n-gram table, gathered before it and uploaded as the file stores
-//! them.
+//! them, and those of its images.
 //!
-//! Neither is on a card. A pass reads one row of the first a position, and
+//! None is on a card. A pass reads one row of the first a position, and
 //! sixty-four of the second, which is a third of the file.
 
 use std::sync::Arc;
@@ -17,6 +17,7 @@ use memmap2::MmapMut;
 use parking_lot::{Mutex, MutexGuard};
 use smallvec::SmallVec;
 
+use super::images::HyImages;
 use super::{Res, err};
 
 /// Bytes a copy of the table takes at a time, its pages given back after.
@@ -46,11 +47,23 @@ pub struct Piece<'a> {
     pub tokens: &'a [i32],
     /// How many are before the pass.
     pub start: usize,
+    /// The sequence's images.
+    pub images: &'a HyImages,
+}
+
+/// Consecutive rows of the images of an [`Input`], and where in the pass
+/// they go in place of tokens'.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Placed {
+    pub from: usize,
+    pub at: usize,
+    pub count: usize,
 }
 
 /// The host's part of the model.
 pub struct HostRows {
     file: Arc<GgufFile>,
+    hidden: usize,
     /// Bytes of an embedded token's row.
     token_row: usize,
     engram: Option<(Hy4Engram, Table)>,
@@ -88,6 +101,10 @@ pub struct Input {
     pub engram_row: usize,
     /// Whether a row has an n-gram.
     pub live: Vec<i32>,
+    /// `[rows][hidden]` for a model that reads images: the pass's rows of
+    /// them, one after another, and where each run of them goes.
+    images: Option<<Cuda as Backend>::HostBuffer<f32>>,
+    pub placed: Vec<Placed>,
     /// Behind each card's uploads of these.
     uploaded: Vec<CudaEvent>,
 }
@@ -109,6 +126,22 @@ impl Input {
         let from = self.engram[module].lock();
         let bytes = self.rows * self.engram_row;
         Cuda::copy_from_pinned(stream, &from, 0, &mut to[module], 0, bytes).map_err(err)
+    }
+
+    /// Give a card, by its `stream`, the pass's rows of images, of `hidden`.
+    pub fn upload_images(
+        &self,
+        stream: &Arc<CudaStream>,
+        to: &mut CudaSlice<f32>,
+        hidden: usize,
+    ) -> Res<()> {
+        let rows: usize = self.placed.iter().map(|p| p.count).sum();
+        match &self.images {
+            Some(from) if rows > 0 => {
+                Cuda::copy_from_pinned(stream, from, 0, to, 0, rows * hidden).map_err(err)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Hold every hashing layer's rows, to write them.
@@ -138,6 +171,7 @@ impl HostRows {
         };
         Ok(Self {
             file: Arc::clone(file),
+            hidden,
             token_row: hidden / 32 * 34,
             engram,
         })
@@ -167,6 +201,8 @@ impl HostRows {
                 .collect::<Res<_>>()?,
             engram_row,
             live: Vec::with_capacity(rows),
+            images: None,
+            placed: Vec::new(),
             uploaded: streams.iter().map(event).collect::<Res<_>>()?,
         })
     }
@@ -238,14 +274,12 @@ impl HostRows {
         let rows = pass.rows();
         input.rows = rows;
         input.positions.clear();
-        let at = pass
-            .table()
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .flat_map(|row| [row[0]; 3]);
-        input.positions.extend(at);
+        for p in pieces {
+            p.images
+                .turns(p.start..p.tokens.len(), &mut input.positions);
+        }
         input.pass = Some(pass);
+        self.gather_images(pieces, input)?;
 
         let embedding = self.file.tensor_bytes("token_embd.weight");
         let embedding = embedding.expect("checked at load");
@@ -260,6 +294,38 @@ impl HostRows {
             let tokens = pieces.iter().flat_map(|p| &p.tokens[p.start..]);
             let live = tokens.map(|&token| i32::from(engram.hashes(token as u32)));
             input.live.extend(live);
+        }
+        Ok(())
+    }
+
+    /// Make room in `input` for the images' rows of a pass of up to `rows`.
+    pub fn read_images(&self, stream: &Arc<CudaStream>, input: &mut Input, rows: usize) -> Res<()> {
+        // SAFETY: any bits are an `f32`; a pass writes what it uploads.
+        let room = unsafe { Cuda::alloc_host::<f32>(stream.context(), rows * self.hidden) };
+        input.images = Some(room.map_err(err)?);
+        Ok(())
+    }
+
+    /// The rows of images among the pass of `pieces`, where there are any.
+    fn gather_images(&self, pieces: &[Piece<'_>], input: &mut Input) -> Res<()> {
+        input.placed.clear();
+        let (mut first, mut from) = (0, 0);
+        for p in pieces {
+            let positions = p.start..p.tokens.len();
+            for overlap in p.images.overlaps(&positions, self.hidden) {
+                let overlap = overlap.ok_or_else(|| err("an image whose rows are not here"))?;
+                let Some(room) = &mut input.images else {
+                    return Err(err("an image, and no projector was loaded"));
+                };
+                let room = Cuda::host_slice_mut(room).map_err(err)?;
+                let to = &mut room[from * self.hidden..][..overlap.rows.len()];
+                to.copy_from_slice(overlap.rows);
+                let count = overlap.rows.len() / self.hidden;
+                let at = first + overlap.at;
+                input.placed.push(Placed { from, at, count });
+                from += count;
+            }
+            first += positions.len();
         }
         Ok(())
     }

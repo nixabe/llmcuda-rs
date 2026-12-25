@@ -5,6 +5,7 @@
 //! [`llmcuda_model::hy4`] says what a layer is. It runs on CUDA alone.
 
 pub mod cuda;
+pub(super) mod input;
 mod plan;
 mod serve;
 mod spec;

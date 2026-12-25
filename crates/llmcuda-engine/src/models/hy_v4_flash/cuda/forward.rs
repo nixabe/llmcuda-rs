@@ -19,20 +19,23 @@ use llmcuda_cuda::comm::Rank;
 use llmcuda_cuda::kernels::hy4::{LayerCaches, RowFormat};
 use llmcuda_cuda::kernels::hy4_trunk::GEMV_MAX_ROWS;
 use llmcuda_gguf::GgufFile;
-use llmcuda_model::{Hy4Config, ModelConfig};
+use llmcuda_kernels::hy4_vision::Hy4VisionWeights;
+use llmcuda_kernels::vision::PreprocessedImage;
+use llmcuda_model::{Hy4Config, Hy4VisionConfig, ModelConfig};
 use smallvec::SmallVec;
 
 use super::dfly::{Drafter, Job, Target};
 use super::divided::Divided;
 use super::engram::Hashing;
 use super::found::Found;
-use super::host::Input;
+use super::host::{Input, Placed};
 use super::kernels::Kernels;
 use super::loader::Loader;
 use super::scratch::{MAX_OUTPUTS, Scratch};
 use super::share::Share;
 use super::state::{HyState, ring, row_format};
 use super::steps::{Card, Owed};
+use super::vision::HyVision;
 use super::weights::{HeadWeights, LayerWeights};
 use super::{Limits, Res, err};
 use crate::device::cuda::library;
@@ -64,6 +67,8 @@ pub(super) struct Part {
     scratch: Scratch,
     /// On the cards with the head, where the server drafts with one.
     drafter: Option<Drafter>,
+    /// On the first card, where the model reads images.
+    tower: Option<HyVision>,
     /// Positions of a sliding layer's ring.
     ring: usize,
     format: RowFormat,
@@ -119,6 +124,7 @@ impl Part {
             head,
             scratch,
             drafter: None,
+            tower: None,
             ring: ring(rows),
             format: row_format(config.kv_cache.k)?,
             share,
@@ -173,6 +179,9 @@ impl Part {
             let bytes = rows * input.token_row;
             Cuda::copy_from_pinned(stream, &input.tokens, 0, &mut up.tokens, 0, bytes)
                 .map_err(err)?;
+            if let Some(rows) = &mut up.images {
+                input.upload_images(stream, rows, hidden)?;
+            }
         }
         // The n-gram rows come later: they are being gathered.
         let module = |l: &LayerWeights| l.engram.as_ref().map(|e| e.module);
@@ -183,10 +192,27 @@ impl Part {
             input.uploaded(rank.comm.rank(), stream)?;
         }
         if first {
-            self.kernels
-                .trunk
+            let trunk = &self.kernels.trunk;
+            trunk
                 .embed(stream, &up.tokens, &mut up.streams, hidden, streams, rows)
                 .map_err(err)?;
+            for &Placed { from, at, count } in &input.placed {
+                let Some(rows) = &up.images else {
+                    return Err(err("an image, and no projector was loaded"));
+                };
+                trunk
+                    .place(
+                        stream,
+                        rows,
+                        from,
+                        &mut up.streams,
+                        at,
+                        hidden,
+                        streams,
+                        count,
+                    )
+                    .map_err(err)?;
+            }
         } else {
             rank.comm.recv_prev(&mut up.streams, 0, state_len)?;
         }
@@ -307,6 +333,33 @@ impl Part {
 }
 
 impl Part {
+    /// Make room for the images of a pass on a card that embeds, and load
+    /// the tower for images of up to `max_patches` onto the first.
+    pub fn add_vision(
+        &mut self,
+        rank: &Rank,
+        cfg: &Hy4VisionConfig,
+        weights: &Hy4VisionWeights,
+        max_patches: usize,
+    ) -> Res<()> {
+        let stream = &rank.stream;
+        if self.share.layers.start == 0 {
+            let room = self.scratch.rows * self.config.hidden_size as usize;
+            self.scratch.images = Some(Cuda::alloc_zeros(stream, room).map_err(err)?);
+        }
+        if rank.comm.rank() == 0 {
+            self.tower = Some(HyVision::new(stream, cfg, weights, max_patches)?);
+        }
+        Cuda::synchronize(stream).map_err(err)
+    }
+
+    /// The rows of an image, on the card with the tower.
+    pub fn encode(&mut self, image: &PreprocessedImage) -> Res<Option<Vec<f32>>> {
+        let trunk = &self.kernels.trunk;
+        let tower = self.tower.as_mut();
+        tower.map(|tower| tower.encode(trunk, image)).transpose()
+    }
+
     /// Load the drafter `file`, on a card with the head: `embeddings` are the
     /// target's. The cards of a tensor split divide its layers as they do the
     /// target's.
@@ -366,6 +419,7 @@ impl Part {
             tokens,
             last,
             source: state.position() - 1,
+            time: state.images.time(state.position()),
             kept,
             sequence: state.id,
             latents: &latents,

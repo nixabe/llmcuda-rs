@@ -184,6 +184,10 @@ pub fn published_projector(kind: &str) -> Option<Box<dyn images::ImageInput>> {
             llmcuda_model::MuseVisionConfig::muse_glimmer_1_5(),
             DeviceBackend::Cuda,
         ))),
+        #[cfg(feature = "cuda")]
+        "hy_v4_flash" => Some(Box::new(hy_v4_flash::input::HyImageInput(
+            llmcuda_model::Hy4VisionConfig::hy4_1_flash(),
+        ))),
         _ => None,
     }
 }

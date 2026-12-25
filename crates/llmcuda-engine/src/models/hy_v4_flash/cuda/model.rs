@@ -10,7 +10,9 @@ use llmcuda_cuda::comm::{CommConfig, Team};
 use llmcuda_cuda::kernels::hy4_dfly::Drafted;
 use llmcuda_cuda::kernels::hy4_trunk::Best;
 use llmcuda_gguf::GgufFile;
-use llmcuda_model::{Hy4Config, ModelConfig, SplitMode};
+use llmcuda_kernels::hy4_vision::Hy4VisionWeights;
+use llmcuda_kernels::vision::PreprocessedImage;
+use llmcuda_model::{Hy4Config, Hy4VisionConfig, ModelConfig, SplitMode};
 
 use super::dfly::Drafting;
 use super::forward::{Part, Tap};
@@ -252,6 +254,7 @@ impl HyModel {
                 .map(|(tokens, state)| Piece {
                     tokens,
                     start: state.position(),
+                    images: state.images(),
                 })
                 .collect();
             let at = self.oldest;
@@ -375,6 +378,30 @@ impl HyModel {
 }
 
 impl HyModel {
+    /// Read images from here on, with the projector in `file`, of up to
+    /// `max_patches` patches each. The tower goes onto the first card.
+    pub fn add_vision(&mut self, file: &GgufFile, max_patches: usize) -> Res<()> {
+        let cfg = Hy4VisionConfig::from_gguf(file, &self.config).map_err(err)?;
+        let weights = Hy4VisionWeights::from_gguf(file, &cfg).map_err(err)?;
+        self.team
+            .run(|rank, part| part.add_vision(rank, &cfg, &weights, max_patches))?;
+        let stream = &self.cards[0].0;
+        for input in &mut self.inputs {
+            self.host
+                .read_images(stream, input, self.limits.pass_rows)?;
+        }
+        Ok(())
+    }
+
+    /// The rows the model reads of `image`, `[tokens][hidden]`, a newline's
+    /// at the end of each line. For [`HyState::set_images`].
+    pub fn encode(&mut self, image: &PreprocessedImage) -> Res<Arc<[f32]>> {
+        let of_each = self.team.run(|_, part| part.encode(image))?;
+        let rows = of_each.into_iter().flatten().next();
+        rows.map(Arc::from)
+            .ok_or_else(|| err("an image, and no projector was loaded"))
+    }
+
     /// Draft with the DFly drafter in `file` from here on; `target` is this
     /// model's own file.
     pub fn add_drafter(&mut self, file: &GgufFile, target: &GgufFile) -> Res<()> {

@@ -35,8 +35,14 @@ pub trait ImageInput: Debug + Send + Sync {
     /// Patches along one edge of the cell that becomes one token.
     fn merge(&self) -> u32;
 
+    /// The rows and columns of tokens that a `grid_h × grid_w` patch grid
+    /// is in a prompt: its cells, and what a model reads besides them.
+    fn token_grid(&self, grid_h: u32, grid_w: u32) -> (u32, u32) {
+        (grid_h / self.merge(), grid_w / self.merge())
+    }
+
     /// Size and cut an image of interleaved RGB8 into at most `max_tokens`
-    /// tokens' patches.
+    /// cells' patches.
     fn preprocess(
         &self,
         rgb: &[u8],

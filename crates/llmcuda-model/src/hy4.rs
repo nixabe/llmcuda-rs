@@ -349,7 +349,6 @@ impl ModelSettings for Hy4Config {
 /// card of 48 GiB, so it is served split.
 pub(crate) fn features(backend: DeviceBackend) -> Option<Features> {
     (backend == DeviceBackend::Cuda).then_some(Features {
-        images: false,
         cache: CacheFormats::Alike,
         ngram_table: true,
         drafters: Drafters {

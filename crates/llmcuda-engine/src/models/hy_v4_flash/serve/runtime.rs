@@ -13,7 +13,7 @@ use crate::cache::residents::log_resume;
 use crate::cache::snapshots::SnapshotSlots;
 use crate::cache::{PrefixCache, Prompt, Saved, SequenceSave};
 use crate::drafting::DraftTally;
-use crate::image::SequenceImage;
+use crate::image::{ImagePlacement, SequenceImage};
 use crate::sampling::SamplingParams;
 use crate::sampling::picker::{Generated, Output, Stopped, TokenPicker};
 use crate::serving::runtime::{RuntimeError, RuntimeStep};
@@ -80,28 +80,31 @@ impl HyFlashRuntime {
     /// Keep an ended sequence for a request that begins as it did.
     fn retire(&mut self, id: RequestId, seq: Sequence) {
         seq.tally.log("hy_v4_flash", id);
+        let images = seq.state.images().places().to_vec();
         self.residents.keep(
             self.sequences.len(),
             seq.state,
             seq.tokens,
-            Vec::new(),
+            images,
             seq.checkpoints,
             None,
         );
     }
 
-    /// The caches of a kept sequence that `prompt` begins as, taken back to
+    /// The caches of a kept sequence that `prompt`, with its images where
+    /// `images` has them, begins as, taken back to
     /// where the two part.
     fn resume(
         &mut self,
         id: RequestId,
         prompt: &[i32],
+        images: &[ImagePlacement],
         full: usize,
     ) -> Option<(HyState, Vec<HyCheckpoint>)> {
         let found = self.residents.find(
             Prompt {
                 tokens: prompt,
-                images: &[],
+                images,
                 blocks: &[],
             },
             full,
@@ -261,13 +264,11 @@ impl ModelRuntime for HyFlashRuntime {
         if self.sequences.contains_key(&req.id) {
             return Err(RuntimeError::DuplicateRequest(req.id));
         }
-        if !images.is_empty() {
-            return Err(RuntimeError::VisionNotEnabled);
-        }
+        let places = self.place_images(&images, prompt.len())?;
         check_prompt(&req, &prompt, self.model.config().vocab_size)?;
         // The whole sequence's caches, reserved for its whole life.
         let full = req.full_seq_len() as usize;
-        let (state, checkpoints) = match self.resume(req.id, &prompt, full) {
+        let (mut state, checkpoints) = match self.resume(req.id, &prompt, &places, full) {
             Some(kept) => kept,
             None => {
                 // A new sequence's take the place of the oldest kept.
@@ -279,6 +280,7 @@ impl ModelRuntime for HyFlashRuntime {
             }
         };
         let resumed = state.position();
+        state.set_images(self.encode_images(&images, resumed)?);
         let prompt_len = prompt.len();
         let mut tokens = prompt;
         tokens.reserve(req.max_output_tokens as usize);

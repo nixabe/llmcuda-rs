@@ -6,7 +6,7 @@
 //! device thread has this runtime, and the runtime's
 //! [`HyModel`](super::cuda::HyModel) has a thread a card.
 //!
-//! What it does not do, each refused where it is asked for: images, drafts
+//! What it does not do, each refused where it is asked for: video, drafts
 //! but those of its published drafter, decision requests, and the shared
 //! prefix tree's snapshots.
 //!
@@ -25,13 +25,19 @@
 //! itself, so drafts change how many tokens a step yields and never which.
 //! Sequences beside one another decode without.
 //!
+//! **Images**, with a projector file, are encoded when their request is
+//! admitted, on the first card, and wait in host memory for the prompt's
+//! pieces to read them (`images`). Those that a kept sequence has read
+//! already are not encoded again.
+//!
 //! **Prefix reuse**, as `muse_glimmer`'s: a sequence that ends stays on the
 //! cards with checkpoints of its sliding layers' windows
 //! ([`HyCheckpoint`](super::cuda::HyCheckpoint)), and a request whose prompt
-//! begins as it did goes on from the furthest point the two share that can
+//! begins as it did, its images included, goes on from the furthest point the two share that can
 //! be restored. The caches that grow never leave the cards.
 
 mod drafted;
+mod images;
 mod length;
 mod load;
 mod runtime;

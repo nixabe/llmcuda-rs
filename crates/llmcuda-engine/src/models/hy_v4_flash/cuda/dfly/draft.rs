@@ -55,7 +55,7 @@ impl Drafter {
         }
         let mut positions = [0i32; 3 * BLOCK];
         for (row, planes) in positions.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-            planes.fill((job.source + 1 + row) as i32);
+            planes.fill(job.time + row as i32);
         }
         let positions = &positions[..3 * rows];
         Cuda::copy_from_host(stream, positions, &mut s.positions, 0).map_err(err)?;

@@ -14,6 +14,7 @@ use llmcuda_model::{Hy4Config, KvCacheType, ModelConfig};
 use parking_lot::Mutex;
 
 use super::extent::Extent;
+use super::images::HyImages;
 use super::share::Share;
 use super::{Res, err};
 use crate::cache::buffer::{Buffer, Home};
@@ -137,6 +138,7 @@ pub struct HyState {
     max_seq: usize,
     ring: usize,
     pub(super) ranks: Vec<Mutex<RankCaches>>,
+    pub(super) images: HyImages,
 }
 
 impl HyState {
@@ -161,7 +163,19 @@ impl HyState {
             max_seq,
             ring,
             ranks: ranks.collect::<Res<_>>()?,
+            images: HyImages::default(),
         })
+    }
+
+    /// Say what images the sequence has, those already read among them: its
+    /// positions depend on every one before them.
+    pub fn set_images(&mut self, images: HyImages) {
+        self.images = images;
+    }
+
+    /// The sequence's images.
+    pub fn images(&self) -> &HyImages {
+        &self.images
     }
 
     /// Positions consumed.
@@ -182,6 +196,7 @@ impl HyState {
     /// `rows` positions read.
     pub(super) fn advance(&mut self, rows: usize) {
         self.extent.advance(rows);
+        self.images.read(self.extent.position());
     }
 
     /// Claim the first `position` tokens are cached without computing them:

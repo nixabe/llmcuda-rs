@@ -19,7 +19,9 @@
 //! each query head reads all of a cache row.
 //!
 //! **Not on a card**: the token embedding and the n-gram table, of which a
-//! pass reads a few rows (`host`).
+//! pass reads a few rows (`host`), and the rows of the images it has still
+//! to read ([`HyImages`]), which the first card's tower makes
+//! ([`HyVision`]).
 
 mod beside;
 pub mod dfly;
@@ -29,6 +31,7 @@ mod extent;
 mod forward;
 mod found;
 mod host;
+mod images;
 mod kernels;
 mod loader;
 mod model;
@@ -36,6 +39,7 @@ mod scratch;
 mod share;
 mod state;
 mod steps;
+mod vision;
 mod weights;
 
 use llmcuda_cuda::comm::{CommError, TeamError};
@@ -45,12 +49,14 @@ use llmcuda_model::{Hy4Config, ModelConfig};
 
 pub(super) use dfly::planned_bytes as drafter_bytes;
 pub use forward::{Seen, Tap};
+pub use images::HyImages;
 pub use model::HyModel;
 pub(super) use model::joined_by;
 pub(super) use scratch::scratch_bytes;
 pub use share::Share;
 pub use state::{HyCheckpoint, HyState};
 pub(super) use state::{cache_bytes, checkpoint_bytes};
+pub use vision::HyVision;
 
 /// Most sequences one pass advances.
 pub const MAX_SEQUENCES: usize = 8;

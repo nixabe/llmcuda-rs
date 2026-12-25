@@ -54,6 +54,9 @@ fn other(e: impl std::fmt::Display) -> HyError {
 struct Case {
     source: usize,
     last: u32,
+    /// The last token's rotary time: of a longer sequence, one less by what
+    /// an image in it has more tokens than lines and columns.
+    time: u32,
     /// `[LAYERS][source + 1][KEY]` binary16.
     caches: Vec<Vec<u16>>,
     /// `[LAYERS][511]`
@@ -79,6 +82,10 @@ impl Case {
         });
         Self {
             source,
+            time: match source {
+                2_402 => 2_403 - 1_023,
+                text => text as u32 + 1,
+            },
             last: rng.next_u32_below(VOCAB as u32),
             caches,
             picks: picks.collect(),
@@ -137,8 +144,7 @@ impl Host {
             &w.fusion(),
             eps,
         );
-        let next = case.source as u32 + 1;
-        let at: Vec<_> = (next..).take(TOKENS).map(MropePos::text).collect();
+        let at: Vec<_> = (case.time..).take(TOKENS).map(MropePos::text).collect();
         for layer in 0..LAYERS {
             let cache: Vec<f32> = case.caches[layer]
                 .iter()
@@ -251,6 +257,7 @@ impl Card {
             tokens,
             last: case.last,
             source: case.source,
+            time: case.time as i32,
             kept: SOURCE_ROW - (PASS - BLOCK),
             sequence: case.source as u64 + 1,
             latents: &latents,

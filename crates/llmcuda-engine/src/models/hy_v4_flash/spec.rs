@@ -3,9 +3,13 @@
 use std::path::Path;
 
 use llmcuda_gguf::{GgufFile, may_lock};
-use llmcuda_model::{DeviceBackend, EngramStore, Hy4Config, ModelConfig, SplitMode, hy4};
+use llmcuda_model::{
+    DeviceBackend, EngramStore, Hy4Config, Hy4VisionConfig, ModelConfig, SplitMode, hy4,
+};
 
-use super::cuda::{Limits, cache_bytes, checkpoint_bytes, drafter_bytes, joined_by, scratch_bytes};
+use super::cuda::{
+    HyVision, Limits, cache_bytes, checkpoint_bytes, drafter_bytes, joined_by, scratch_bytes,
+};
 use super::plan;
 use crate::models::images::ImageInput;
 use crate::models::spec::{gib, open};
@@ -97,6 +101,18 @@ impl ModelSpec for HyFlash {
                 bytes.map_err(|e| format!("{}: {e}", path.display()))? as u64
             }
         };
+        // The tower for an image of the most cells the server takes, and its
+        // rows of a pass.
+        let tower = match &options.mmproj {
+            None => None,
+            Some(path) => {
+                let vision = Hy4VisionConfig::from_gguf(&open(path)?, config);
+                let vision = vision.map_err(|e| format!("{}: {e}", path.display()))?;
+                let patches = options.image_max_tokens * vision.tower.merge_factor();
+                Some(HyVision::planned_bytes(&vision, patches as usize))
+            }
+        };
+        let pass_images = 4 * limits.pass_rows as u64 * u64::from(config.hidden_size);
         let mut plans = Vec::with_capacity(shares.len());
         for (rank, share) in shares.iter().enumerate() {
             let text = |e: super::cuda::HyError| e.to_string();
@@ -132,6 +148,22 @@ impl ModelSpec for HyFlash {
                     gib(drafter)
                 ));
             }
+            if let Some((weights, room)) = tower {
+                if share.layers.start == 0 {
+                    plan.budget.compute_buffer_bytes += pass_images;
+                }
+                if rank == 0 {
+                    plan.budget.weights_bytes += weights as u64;
+                    plan.budget.compute_buffer_bytes += room as u64;
+                    plan.notes.push(format!(
+                        "vision           {:.2} GiB tower on card 0, {:.2} GiB for images of up \
+                         to {} cells",
+                        gib(weights as u64),
+                        gib(room as u64),
+                        options.image_max_tokens
+                    ));
+                }
+            }
             plan.vision_noted = true;
             plan.checkpoint_bytes = checkpoint_bytes(hy, share) as u64;
             plans.push(plan);
@@ -142,10 +174,10 @@ impl ModelSpec for HyFlash {
     fn image_input(
         &self,
         _backend: DeviceBackend,
-        _file: &GgufFile,
-        _config: &ModelConfig,
+        file: &GgufFile,
+        config: &ModelConfig,
     ) -> Result<Box<dyn ImageInput>, String> {
-        Err("images are not served for hy_v4_flash".into())
+        super::input::image_input(file, config)
     }
 
     /// The caches that grow stay on the cards; a checkpoint is every sliding

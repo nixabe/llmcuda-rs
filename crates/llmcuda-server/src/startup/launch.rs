@@ -4,14 +4,16 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use llmcuda_engine::models::FileSampling;
 use llmcuda_engine::models::images::ImageInput;
 use llmcuda_engine::{ServingConfig, SnapshotArenaSize};
 use llmcuda_grammar::Vocab;
 use llmcuda_server::cli::Args;
 use tokenizers::Tokenizer;
-use tracing::{error, warn};
+use tracing::{error, info, warn};
 
 use super::preflight::{Checked, Served};
+use crate::http::SamplingDefaults;
 use crate::tokenizer;
 
 /// How each worker serves.
@@ -69,6 +71,43 @@ pub(crate) fn vocabulary(model: &Path) -> Checked<(Tokenizer, Arc<Vocab>)> {
         }
     };
     Ok((tokenizer, grammar_vocab))
+}
+
+/// What a request that sets no sampling samples with: the flags given, then
+/// what the model takes from its own file, then the flags' defaults.
+pub(crate) fn sampling(args: &Args) -> SamplingDefaults {
+    let own = llmcuda_gguf::GgufFile::open(&args.model)
+        .ok()
+        .and_then(|file| {
+            let architecture = file.get_str("general.architecture")?;
+            let spec = llmcuda_engine::models::find(architecture).ok()?;
+            Some(spec.sampling(&file))
+        });
+    let chosen = sampling_over(args, own.unwrap_or_default());
+    if own.is_some_and(|own| own != FileSampling::default()) {
+        info!(
+            "sampling         temperature {}, top-p {}, min-p {}, top-k {} where a request sets \
+             none; the file's own where no flag says",
+            chosen.temperature, chosen.top_p, chosen.min_p, chosen.top_k
+        );
+    }
+    chosen
+}
+
+pub(super) fn sampling_over(args: &Args, own: FileSampling) -> SamplingDefaults {
+    fn pick<T>(given: bool, flag: T, own: Option<T>) -> T {
+        match own {
+            Some(own) if !given => own,
+            _ => flag,
+        }
+    }
+    let given = args.sampling_given;
+    SamplingDefaults {
+        temperature: pick(given.temperature, args.temperature, own.temperature),
+        top_p: pick(given.top_p, args.top_p, own.top_p),
+        min_p: pick(given.min_p, args.min_p, own.min_p),
+        top_k: pick(given.top_k, args.top_k, own.top_k),
+    }
 }
 
 /// The model's own chat template, unless it is not to be used.

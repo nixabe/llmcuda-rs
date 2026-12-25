@@ -231,3 +231,63 @@ fn a_constraint_waits_for_the_end_of_the_reasoning() {
     assert!(allowed(&mut constraint).contains(&(first as usize)));
     assert!(!allowed(&mut constraint).contains(&(b'w' as usize)));
 }
+
+/// Inside a JSON string the mask takes a shortcut past every token that
+/// breaks nothing. It must admit what feeding each token's bytes admits.
+#[test]
+fn the_mask_inside_a_json_string_is_each_tokens_own_answer() {
+    let pieces: Vec<Vec<u8>> = [
+        "a",
+        "\"",
+        "b\"",
+        "\",",
+        "\"}",
+        "\"]",
+        "\\",
+        "\\n",
+        "\\x",
+        "\\u00e9",
+        "\n",
+        "é",
+        "{",
+        "a\tb",
+        "\"}[TOOL_CALLS]",
+        "",
+        "</s>",
+    ]
+    .iter()
+    .map(|p| p.as_bytes().to_vec())
+    .collect();
+    let eog = pieces.len() as u32 - 1;
+    let vocab = Arc::new(Vocab::new(&pieces, &[eog]));
+    let tool = ToolSpec::from_wrapper(&serde_json::json!({
+        "name": "write",
+        "parameters": {
+            "properties": { "text": { "type": "string" }, "tags": { "type": "array" } },
+            "required": ["text"],
+        },
+    }))
+    .unwrap();
+    let grammar = ToolGrammar::new(&CallSyntax::Json, &[tool], true, vocab).unwrap();
+    let grammar = Arc::new(grammar);
+    for said in [
+        "[TOOL_CALLS]write[ARGS]{\"text\": \"",
+        "[TOOL_CALLS]write[ARGS]{\"tags\": [\"",
+        "[TOOL_CALLS]write[ARGS]{\"text\": \"a\", \"tags\": [{\"k",
+    ] {
+        let mut at = ToolConstraint::new(Arc::clone(&grammar));
+        at.observe_bytes(said.as_bytes());
+        assert!(at.is_masking() && grammar.machine.is_json_text(&at.cursors));
+        let mut logits = vec![0.0; pieces.len()];
+        at.mask(&mut logits);
+        for (piece, logit) in pieces.iter().zip(&logits) {
+            let mut cursors = at.cursors.clone();
+            let mut lives = !piece.is_empty() && piece != b"</s>";
+            for &byte in piece {
+                lives = lives && grammar.machine.step(&mut cursors, byte, &mut at.step);
+            }
+            let piece = String::from_utf8_lossy(piece);
+            assert_eq!(logit.is_finite(), lives, "{piece:?} after {said}");
+        }
+    }
+}

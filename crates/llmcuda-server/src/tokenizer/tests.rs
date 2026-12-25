@@ -135,6 +135,49 @@ fn qwen4_tokenizer_matches_llama_cpp() {
     );
 }
 
+/// Token ids llama.cpp 0fd7adf8e's `llama_tokenize` gave for a corpus:
+/// `LLMCUDA_NEMOCHONK_CORPUS`, its documents separated by U+001E, and beside
+/// it with the extension `ids` a count and that many ids a document, as
+/// `u32`. Without one, for a line of text.
+#[test]
+fn nemochonk_tokenizer_matches_llama_cpp() {
+    let Some(path) = std::env::var_os("LLMCUDA_NEMOCHONK_MODEL").map(PathBuf::from) else {
+        eprintln!("SKIPPED: set LLMCUDA_NEMOCHONK_MODEL");
+        return;
+    };
+    let tokenizer = from_gguf(&path).unwrap();
+    let encode = |text: &str| tokenizer.encode(text, false).unwrap().get_ids().to_vec();
+    let line = "[INST]It's 1234567 and 12, na\u{ef}ve\u{301} \u{65e5}\u{672c}\r\n\n  a//b[/INST]";
+    assert_eq!(
+        encode(line),
+        [
+            3, 8088, 2083, 1032, 1049, 16557, 28299, 1413, 1032, 1690, 1044, 191875, 1651, 6872,
+            72127, 1013, 1266, 1032, 1263, 1518, 1098, 4
+        ]
+    );
+    let Some(corpus) = std::env::var_os("LLMCUDA_NEMOCHONK_CORPUS").map(PathBuf::from) else {
+        eprintln!("SKIPPED the corpus: set LLMCUDA_NEMOCHONK_CORPUS");
+        return;
+    };
+    let text = std::fs::read_to_string(&corpus).unwrap();
+    let ids = std::fs::read(corpus.with_extension("ids")).unwrap();
+    let mut ids = ids
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&b| u32::from_le_bytes(b));
+    let mut tokens = 0;
+    for (i, document) in text.split('\u{1e}').enumerate() {
+        let count = ids.next().unwrap() as usize;
+        let want: Vec<u32> = ids.by_ref().take(count).collect();
+        assert!(encode(document) == want, "document {i}: {document:?}");
+        tokens += count;
+    }
+    println!("{tokens} tokens the same");
+    let (_, eog) = pieces_from_gguf(&path).unwrap();
+    assert_eq!(eog, [2]);
+}
+
 #[test]
 fn special_tokens_follow_types_even_below_the_old_cutoff() {
     assert_eq!(

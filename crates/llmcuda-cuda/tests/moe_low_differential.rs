@@ -26,6 +26,7 @@ use llmcuda_cuda::kernels::moe_low::{
     LowActivation, LowBuffers, LowExperts, LowFormat, LowFormats, LowShape, NARROW_TOKENS,
     PASS_TOKENS,
 };
+use llmcuda_cuda::kernels::nemo::NemoKernels;
 use llmcuda_kernels::compare::{Tolerance, assert_matches, compare};
 use llmcuda_kernels::moe::gemm::expert_mlp;
 use llmcuda_kernels::rng::Xorshift64Star;
@@ -221,7 +222,31 @@ fn at_the_second_models_widths() {
     };
     use LowFormat::{Iq2Xxs, Iq3S};
     let layers = [ungated(Iq2Xxs, Iq3S), ungated(Iq3S, Iq3S)];
-    check(shape, LowActivation::ReluSquared, &layers, &[1, 3, 17, 128]);
+    // NemoChonk's activation, which saturates.
+    let bent = LowActivation::TanhReluSquared { limit: 16.0 };
+    check(shape, bent, &layers, &[1, 3, 17, 128]);
+}
+
+/// The bend is no rounding: a kernel without it would miss the reference by
+/// far more than the bounds here allow.
+#[test]
+fn the_bent_relu_is_not_the_plain_one() {
+    let shape = LowShape {
+        hidden: 768,
+        intermediate: 1024,
+        output: 768,
+        ..SMALL
+    };
+    let formats = ungated(LowFormat::Iq3S, LowFormat::Iq3S);
+    let bent = LowActivation::TanhReluSquared { limit: 16.0 };
+    let [bent, plain] = [bent, LowActivation::ReluSquared].map(|activation| {
+        let layer = FileLayer::random(shape, activation, formats, 0x51);
+        let x = inputs(4, shape.hidden, 0xAC17);
+        layer.reference(&layer.weights(), &x, &Route::random(4, &shape, 0x0F17))
+    });
+    let peak = bent.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    let apart = bent.iter().zip(&plain).map(|(a, b)| (a - b).abs());
+    assert!(apart.fold(0.0, f32::max) > 0.05 * peak);
 }
 
 /// The parts of the width on several cards sum to the layer on one.
@@ -477,6 +502,75 @@ fn an_ungated_row_is_the_same_bits_whoever_shares_its_experts() {
 
 /// What the narrow gate rests on: the same sums taken in fp32 by the scalar
 /// loop are as far from exact as the kernels' are.
+/// `nemochonk`'s router quantizes the experts' rows in its own launch: its
+/// picks and the experts' sums are those of the two launches apart.
+#[test]
+fn rows_quantized_beside_a_router_give_the_same_bits() {
+    let Some((ctx, stream)) = device() else {
+        return;
+    };
+    let shape = LowShape {
+        hidden: 768,
+        intermediate: 512,
+        output: 768,
+        num_experts: 64,
+        top_k: 10,
+    };
+    let formats = ungated(LowFormat::Iq3S, LowFormat::Iq2S);
+    let activation = LowActivation::TanhReluSquared { limit: 16.0 };
+    let experts = LowExperts::new(&ctx, &stream, shape, activation, &[formats]).expect("kernels");
+    let nemo = NemoKernels::new(&ctx).expect("kernels");
+    let layer = FileLayer::random(shape, activation, formats, 91).upload(&stream, &shape, 0);
+    let mut rng = Xorshift64Star::new(92);
+    for tokens in 1..=4 {
+        let x = Cuda::upload(&stream, &inputs(tokens, shape.hidden, 93)).unwrap();
+        let logits = rng.vec_f32(tokens * shape.num_experts, -4.0, 4.0);
+        let bias = rng.vec_f32(shape.num_experts, -0.1, 0.1);
+        let (logits, bias) = (
+            Cuda::upload(&stream, &logits).unwrap(),
+            Cuda::upload(&stream, &bias).unwrap(),
+        );
+        let left = [true, false].map(|together| {
+            // Buffers of their own, so that neither finds the other's rows.
+            let mut buffers = experts.buffers(&stream, 4).unwrap();
+            let pairs = tokens * shape.top_k;
+            let mut ids = Cuda::alloc_zeros::<i32>(&stream, pairs).unwrap();
+            let mut weights = Cuda::alloc_zeros::<f32>(&stream, pairs).unwrap();
+            let mut out = Cuda::alloc_zeros::<f32>(&stream, tokens * shape.output).unwrap();
+            let beside = together.then(|| buffers.quantized(&stream, &x));
+            nemo.route(
+                &stream,
+                &logits,
+                &bias,
+                &mut ids,
+                &mut weights,
+                tokens,
+                shape.num_experts,
+                shape.top_k,
+                3.0,
+                false,
+                beside,
+            )
+            .unwrap();
+            let (s, b, stacks) = (&stream, &mut buffers, layer.stacks());
+            if together {
+                experts.forward_quantized(s, b, &ids, &weights, &stacks, &mut out, tokens)
+            } else {
+                experts.forward(s, b, &x, &ids, &weights, &stacks, &mut out, tokens)
+            }
+            .unwrap();
+            let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            (
+                Cuda::download(&stream, &ids).unwrap(),
+                bits(&Cuda::download(&stream, &weights).unwrap()),
+                bits(&Cuda::download(&stream, &out).unwrap()),
+            )
+        });
+        assert!(left[0].2.iter().any(|&b| b != 0));
+        assert!(left[0] == left[1], "{tokens} rows");
+    }
+}
+
 #[test]
 fn the_narrow_path_loses_no_more_than_a_scalar_fp32_sum() {
     let Some((ctx, stream)) = device() else {

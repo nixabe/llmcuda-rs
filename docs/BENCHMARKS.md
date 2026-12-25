@@ -1380,6 +1380,132 @@ What fits a pair of cards with 47.27 GiB free each, by the plan:
 
 Only the first was loaded and used at that length.
 
+## NemoChonk Nano 95B A7B (`nemochonk`)
+
+`NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf`, one sequence on a host
+with one Quadro RTX 8000. llama.cpp is `0fd7adf8e`.
+
+### Against llama.cpp
+
+The same text of documentation and source, read from empty, and 64 greedy
+steps after it, through each engine's library and not a server; tok/s, the
+range of the rounds. llama.cpp with every layer on the card, `-fa 1`, backend
+sampling and the best of `-ub 512`, `2048` and `4096` for each cell; this
+engine at `b81a4d9`, `--prefill-chunk 2048`. Both caches binary16. The two do
+not fit the card together, so they ran hours apart, three rounds each (two
+for llama.cpp at 131,072).
+
+| Prompt | llama.cpp prefill | llmcuda-rs prefill | llama.cpp decode | llmcuda-rs decode |
+| ---: | ---: | ---: | ---: | ---: |
+| 2,048 | 1,658–1,664 | **3,857–3,911** (2.3–2.4×) | 69.4–71.8 | **105.7** (1.5×) |
+| 32,768 | 1,505–1,538 | **3,675–3,729** (2.4–2.5×) | 65.0–66.0 | **104.3–105.5** (1.6×) |
+| 131,072 | 979–982 | **3,570–3,576** (3.6×) | 56.3–56.4 | **99.6–99.7** (1.8×) |
+| 262,144 | not measured | 3,466–3,496 | not measured | 94.5–95.0 |
+| 1,040,000 | not measured | 2,996, once | not measured | 73.1, once |
+
+llama.cpp at `-ub 512` is 1,195 and 1,033 at the first two depths, and its
+decode does not depend on `-ub`. Its q8_0 cache, at `-ub 4096`, is 1,652 and
+1,494, and 68.6 and 57.8 decoding.
+
+**llama.cpp holds the trained context too, in q8_0 at `-ub 512`**: the
+1,048,576 positions are made and a pass runs, in 44.4 GiB. At `-ub 1024` and
+over it runs out of memory. In binary16 the largest that was tried and ran is
+786,432, at `-ub 512`; 1,048,576 did not fit at 512, 2,048 or 4,096. How fast it is there was
+not measured.
+
+### One sequence of 1,048,576 on the card
+
+**One slot holds the trained context with 3.94 GiB of the card free, and a
+prompt of 1,046,851 tokens returns each of ten codes placed from 0.5% to 99%
+of the way in; its first token comes after 363 s and it decodes at 72 tok/s
+there.** The setting to serve with:
+
+```sh
+llmcuda -m <file> -c 1048576 -s 1 --prefill-chunk 2048 --cache-type-k q8_0 --cache-type-v q8_0
+```
+
+One request each, greedy, `reasoning_effort` low, the ten codes asked for
+together; `q8_0` at `b81a4d9`, binary16 at `a271b21`. The server ran as a
+library in the process that held the weights: reading 37 GiB at the rate that
+host's other services allow is 20 to 25 minutes.
+
+| | `q8_0` | binary16 |
+| --- | ---: | ---: |
+| Plan, of the 47.27 GiB the card has free | 43.33 | 47.08 |
+| `nvidia-smi` with the sequence on it | 43.2 GiB | 46.8 GiB |
+| To the first token, nothing reused | 363.2 s, 2,882 tok/s | 362.6 s, 2,887 tok/s |
+| Codes returned | 10 of 10 | 10 of 10 |
+| Decode | 72.1 tok/s | 71.9 tok/s |
+
+The loss of the next token on real text, over the 4,096 tokens that end at
+each depth, the caches filled by the same passes (`b81a4d9`):
+
+| Depth | `q8_0` | binary16 |
+| ---: | ---: | ---: |
+| 32,768 | 1.3394 | 1.3387 |
+| 131,072 | 1.7242 | 1.7248 |
+| 262,144 | 1.2860 | 1.2868 |
+
+So `q8_0` costs nothing that shows in the text or at a million positions, and
+2% of prefill and about 1% of decode up to 131,072 (below). Binary16 leaves
+0.19 GiB, less than another process on the card takes.
+
+What a conversation of that length does after its first answer, in binary16
+at `82ce288`, the release binary loading the file itself, on the eight
+passphrases of
+
+```sh
+python3 tools/serving/long_needles.py --port <port> --tokens 1006500 --needles 8 --long-tokens 6000
+```
+
+| Cell | |
+| --- | --- |
+| Prompt | 1,039,731 tokens |
+| Passphrases returned, asked one at a time | 8 of 8, the answer the passphrase alone |
+| The eight together and a story with them | 8 of 8, in order; 2,187 tokens at 72.4 tok/s |
+| The next turn of the conversation, three of them | resumed at 1,038,336; 0.65–0.66 s to its first token |
+| Another question in the same message | resumed there too; 2.7–3.2 s |
+| Host memory after it all | 11.1 GB, where 24 more requests left it: 6.8 of them 225 checkpoints, 1.6 the embedding table |
+
+A next turn finds the long message among the pieces the server has tokenized
+and reads the 1,400 tokens or so behind the last checkpoint. A message with
+another question at its end is another piece, and its 5 MB are tokenized
+again, which by the difference is the other 2.1 to 2.5 s.
+
+### The width of a prefill pass, and the cache's format
+
+A prompt read from empty and 64 greedy steps after it, the settings in turns
+on one load, three rounds, the order reversed in the second; the median and
+the range, tok/s. No server; `b81a4d9`.
+
+| `--prefill-chunk`, cache | Prefill, 32,768 | Decode | Prefill, 131,072 | Decode | Plan fits 1,048,576 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 512, binary16 | 2,611 (2,610–2,721) | 104.4 (104.2–106.3) | | | yes |
+| 1,024, binary16 | 3,238 (3,232–3,288) | 104.4 (104.2–106.0) | | | yes |
+| 2,048, binary16 | 3,690 (3,675–3,729) | 104.6 (104.3–105.5) | 3,571 (3,570–3,576) | 99.7 (99.6–99.7) | yes, 0.19 GiB free |
+| 4,096, binary16 | 3,762 (3,749–3,784) | 104.8 (104.1–105.1) | | | no |
+| **2,048, `q8_0`** | **3,630** (3,624–3,667) | **103.4** (103.2–103.6) | **3,503** (3,502–3,510) | **99.0** (98.4–99.4) | yes, 3.94 GiB free |
+| 4,096, `q8_0` | 3,705 (3,694–3,724) | 103.8 (103.5–103.9) | 3,588 (3,587–3,591) | 99.0 (99.0–99.1) | yes, 3.41 GiB free |
+
+The wider pass is worth 2% up to 131,072 and nothing at a million, where the
+server's first token came after 363.3 s with it (`a271b21`).
+
+### What a longer prompt costs
+
+A pass of 2,048 rows and a decode step on real text, binary16, `82ce288`,
+device time by kernel (events around every launch, which add to a step what its launches would have
+overlapped: without them a step at 32,768 is 9.6 ms):
+
+| Depth | Pass | recurrent | experts | attention | dense MLP | Step |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32,768 | 559 ms | 187 | 211 | 79 | 81 | 12.5 ms |
+| 262,144 | 626 ms | 191 | 218 | 135 | 82 | 13.5 ms |
+| 1,040,000 | 813 ms | 194 | 219 | 316 | 84 | 16.7 ms |
+
+The streams' reads and writes are counted with the block they follow. At a
+million positions the walk over the indexer's keys is 240 ms of the pass and
+4.0 of the step, whose floor is the 2 GB of keys it reads, 3.4 ms.
+
 ## Serving concurrent sessions
 
 End-to-end HTTP through `/v1/chat/completions`, streamed: **not comparable to
@@ -3313,10 +3439,99 @@ Over the fourteen greedy texts with a short prompt the harmonic mean of the
 medians is 112.8 tokens a second for 71.6, **1.58×**. All 62 pairs of answers
 in the table were the same text.
 
+## `nemochonk`: a pick at depth keeps no scores either
+
+Eight attention layers score every position for every row and read the best
+2,048. In a 2,048-row pass at a million positions that was 1.57 s of 2.34:
+the scores were written, 16 GB of them, and read back a digit at a time. The
+way out is `hy_v4_flash`'s (above): a sample gives each row a floor
+(`nemo_deep_floor`), the walk over the keys lists what reaches it
+(`nemo_deep_scan`, 2,800 to 4,800 of 262,144 on real text), and the pick is
+made from the list. The eight layers' picks on the inputs a real text of
+262,144 tokens gave them, taken from the running model: **304 → 79 ms**. Of
+16,384 rows' lists 18 differ from those before, each by one position whose
+score ties with the one it replaced within the rounding of two orders of
+summing.
+
+This indexer has four heads of 128 over a key a position, so its walk is
+bound by loads and not by products. A lane that took 64 adjacent bytes of a
+key had each load of a warp touch 32 cache lines and use half of each; with
+sixteen bytes from each quarter of the key it touches half as many, 11.1 →
+8.0 ms a layer at 262,144.
+
+## `nemochonk`: wide dense products are the library's, narrow ones go together
+
+Of a 2,048-row pass 250 ms were dense products on `hgemm`, which unpacks a
+low-bit matrix a tile at a time and runs this model's shapes at 20 to 30 T
+products/s, where cuBLASLt runs them at 41 to 54 over binary16. As for
+`muse-glimmer` (above), a matrix with both sides over 768 is turned into
+binary16 just before its product, 0.14 ms for 9,216 × 3,072, in a 57 MB
+scratch that the plan counts; `hgemm` keeps passes under 512 rows, the thin
+bf16 matrices and the experts. In the model at 32,768 tokens, three
+interleaved rounds: 3,001 → 3,542 tok/s.
+
+A decode step has the opposite trouble. It was 1,078 launches, most of them
+a layer's projections: matrices that read the same row, each too small to
+fill the card. Up to six are one launch now (`nemo_stack`), a block having
+rows of one of them and doing what that matrix's own launch did, to the bit:
+91.9 → 100.0 tok/s. Which matrix a block has is picked by comparing constants
+and not by indexing the parameters, for `hy4_trunk`'s reason: an index into
+them is a copy of them all in every thread's local memory.
+
+## `nemochonk`: a recurrent layer of 24 heads is short of warps, not of lanes
+
+The scan walks a pass's rows one after another with the state in registers,
+so 24 heads of 64 columns are a few hundred warps whatever the pass, one or
+two to a scheduler, and whatever a warp waits for is time. The layer's
+convolution, scan and history, 2,048 rows, made-up inputs, one RTX 8000: 4.70
+→ 1.75 ms, in this order:
+
+- **a token's record is asked for while the one before it is worked**, and
+  the convolution walks sixteen rows a block with the last three in
+  registers: 4.70 → 2.45, the same bits;
+- **one sum a token.** A token has three keys, each corrected against the
+  state its predecessors left, and then a query: four sums over the lanes,
+  each waiting for the last. But what a key sees of the correction before it
+  is that correction times the product of the two keys. With those products
+  taken once a row (`nemo_conv`) all four sums are of the state as the token
+  finds it, and go together. Alone this was worth little, 2.5 → 2.35,
+  because of the next point;
+- **a warp reads a key once.** Its four columns had eight lanes each, so
+  every key was read four times, and those reads were 0.7 to 0.9 ms of the
+  scan's 1.6 to 2.0 (loads taken out). Now a lane has the same rows of every
+  column, and a column's sums are folded into a team of lanes (as
+  `gdn_scan_prefill_fold`). Then eight columns a warp are better than four:
+  one warp a scheduler with twice the work, and nobody shares: 2.35 → 1.75.
+
+One row takes the same path in one launch and not four (`nemo_turn`): 14.1 →
+7.8 us a layer, the same bits. With the router below, a step at 32,768 tokens
+went from 99.6 to 103.6 tok/s.
+
+## `nemochonk`: a router picks once
+
+Ten experts of 512 were ten tournaments, one after another. The sixteen
+warps' best keys bound the tenth from below, and the few dozen experts that
+reach it are ranked against each other at once: 15.2 → 5.1 us for one row,
+271 → 54 for 2,048, the same picks and weights to the bit.
+
+## `nemochonk`: what a step of one row does between its products
+
+nsys, 32 steps in a row, binary16, the weights borrowed from another process
+(which costs decode a few per cent): of a step at 262,144 tokens 4.0% was
+time between launches and 16.7% launches under 10 us; at 1,040,000, 3.3% and
+12.8%. The host has little of it, 36 us between one step and the next. The
+largest group of short neighbours stood in the 28 expert layers, and two
+pairs there wait for the same launch: the norm and the quantizing of what it
+writes, the router and the quantizing of what the picked experts read. Each
+pair is one launch now (`nemo_norm`, `nemo_route_quant`): 661 → 605 launches
+a step, 0.9–1.6% more tok/s at 32,768 and 0.8–1.2% at 262,144 in three
+interleaved pairs each, the same bits. At 262,144 tokens 4.0% and 16.0% are
+left, the largest group 0.32 ms.
+
 ## `moe_low`: a low-bit expert is its unpacking, so unpack into the operand
 
 `moe_low` runs routed experts in IQ2_XXS to IQ4_XS and Q4_K for shapes with
-512 experts; no model is on it yet, and these are layer times on random
+512 experts, `nemochonk`'s among them, and these are layer times on random
 weights and an even routing (`bench_moe_low`, one RTX 8000), medians. "Hy"
 is 1,536 × 1,536 × 1,536 with a gate and 16 picks, IQ2_S gate and up and
 IQ3_S down; "Nemo" 768 × 4,096 × 768 without one and 10 picks, all IQ3_S.
@@ -3957,6 +4172,10 @@ Each row gives the decisive measurement and why it lost.
 
 | Attempt | Result |
 | --- | --- |
+| `nemochonk` scan (WHY) with the records touched 2, 4, 8 or 16 tokens ahead, a word a cache sector, so that they are in L1 when they are wanted | 2,048 rows, made-up inputs, one RTX 8000: **2.53 ms** a layer without, 2.60 / 2.25–2.57 / 2.57–2.59 / 2.40–2.57 with. One token ahead already hid the wait; what was left was how much the loads moved. |
+| `nemochonk` indexer keys laid eight positions together, so that a warp's load is 512 bytes in a row (what `hy_pool_at` does) | One layer's picks at 262,144 positions, a real text's keys, three runs: **9.70–9.76 ms** as they are, 9.5–10.2 laid together, the same picks. With every key in L1 the walk is no faster either (6.8–7.8 of 8.1–8.6 ms): a load of sixteen lines is as good as one of four. |
+| `nemochonk` scan with 2, 4 or 16 columns a warp in place of 8, and 1, 2 or 4 warps a block | Medians of three runs: 8 columns **1.73–1.98 ms** a layer; 2 columns 2.32–2.72; 4 columns 1.89–2.14; 16 columns 3.31–3.46, whose state spills; 8 columns with two warps a block 2.21, with four 1.72–1.81. All give the same bits. |
+| `nemochonk` indexer walk at depth with three or four row sets a warp in place of two | The walk alone, one layer at 262,144 positions, one run each: **8.05 ms** with two, 8.01 and 8.10 with three, 7.65 with four, whose picks as a whole took longer (10.2–10.7 against 9.6–9.9). |
 | `hy_v4_flash` narrow Q8_0 products (WHY) with a kernel compiled for each width of matrix, with the scales of eight rows side by side so that one load has them all, or with warps side by side over a row that walk down the columns | `bench_hy4_trunk`, the products of a step at half of each layer or whole: **12.20 ms** against 12.22 with widths known at run time; **12.11** against 12.20, for a seventeenth more memory; **14.5** against 14.0. The scale loads and the loop's arithmetic are not what a warp waits for. |
 | `hy_v4_flash` turn between two blocks in a wide pass (WHY) with two or three positions a block sharing one read of the gate, 393 KB a position from the second cache; with every load of a position asked for before any is waited on; with the gate in binary16 | `bench_hy4_trunk`, 2,048 positions, one RTX 8000: **650 us** as it is. Two and three positions a block of 256 threads **887** and **1,096**, and spilled at 512; all loads first **635–641**, which is not worth a second kernel; that with the gate in binary16 **709**, for the conversions. The same traffic with no arithmetic in it is 433–460. |
 | `hy_v4_flash` divided pass (WHY) with uneven shares, more rows for the card whose clock is higher | `bench_hy4`, 16,384 tokens, tok/s: halves 3,282–3,287, the slower card with 42% 3,316, 39% 3,305–3,309, 37% 3,291–3,316, 35% 3,305, 25% 3,240–3,250 | 0.8% at best, and flat from 35 to 42%: the turn is the one step that can be shifted, and a block waits at both ends of it. The share would have to follow the cards' clocks, which follow their temperature |
@@ -4189,6 +4408,8 @@ Each row gives the decisive measurement and why it lost.
 | Split-K in the LM head | 248,320 warps vs 2,304 resident (107×) | adds a launch, a `vocab × K` buffer and a split-dependent sum order for no occupancy gain; a unit test asserts it |
 | `hy_v4_flash` unfolded window (WHY) read otherwise: 64 rows a block in place of 128; blocks that stay and walk along the head, asking for the next rows' queries ahead, begun together or staggered | `hy4_band`, 32 heads, 2,048 rows: **947**, **1,040 to 1,051** and 947 us against 943. A block of 64 rows loads 576 keys for them where 128 rows load 640; one that stays saves the first loads and has the barriers of a pipeline instead. |
 | `hy_v4_flash` unfold (WHY) with `k_b` and `v_b` decoded once by a launch of their own; with a word pair's two rows side by side in the stage, so that the operand needs no moves; with the next loads written ahead | `hy4_unfold`, 32 heads, 2,048 rows: **735 + 64**, **899** and 728 us against 726 to 735. Decoding is hidden behind the products already. The moves went, 124 of them for 128 products, and the loads collided. |
+| `nemochonk` drafting with its MTP layer (`mtp-…-MXFP4.gguf`) | A step of one, two, three and four rows, all to the head, at 32,768 tokens: **9.57, 12.77, 15.46 and 18.81 ms**. A drafted token is a layer and a head of 0.86 GB in Q8_0, some 2 ms more by its bytes | The steps are measured, the rest is arithmetic: one draft a step breaks even when 54% of them are taken, and gains 4% at three in five and 10% at seven in ten. The model card's short test (a smaller build, up to three drafts a step) has 61% taken on mathematics, 44% on code, 37% on prose. The file is 3.3 GiB, which a binary16 cache of the trained context does not leave. Not measured: this engine does not read MXFP4 |
+| `nemochonk` keys read once for neighbouring rows of a pass; its router on the tensor cores in a wide pass | **Estimates, nothing was built**: about 2% and 1.5% of a pass | too little for two more kernels to keep |
 | `mma.m16n8k16` | — | NVRTC emits PTX at `compute_75`, `ptxas` rejects it (sm_80+); hand-decompose to `m16n8k8` / `m8n8k16` |
 | `muse-glimmer`'s FFN gate and up at 3.44 bits (Q3_K or IQ3_S) to cut a decode step's bytes | 12% fewer bytes a step; measured in llama.cpp only ([Quantizations](#quantizations-of-the-weights)): decode **30.45** (Q3_K) and **26.31** (IQ3_S) against 33.77 for all Q4_K, KL from Q8_0 0.062 and 0.045 against a requantized Q4_K's 0.023 | on Turing these formats are bound by their unpacking, not their bytes: llama.cpp's kernels, which contract 8-bit activations in one `dp4a` per four weights, are slower than Q4_K's with 12% less to read. The engine's GEMV spends three `dp4a` per four weights on its 22-bit activations, so it has less room, not more. IQ4_XS (5% fewer bytes, KL 0.027) is the format that reads faster here, and in the engine fewer instructions too (WHY, "past one row a decode step is instructions") |
 

@@ -6,6 +6,7 @@ use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
 
 use super::super::hgemm_library::Library;
 use super::error::{HgemmError, need};
+use super::low_bit::CODEBOOK_WORDS;
 use super::tiles::{HGEMM_BK, HGEMM_BM, IQ4_XS_BYTES, Q8_RECORD_ROWS, Q8_RECORDS};
 use super::weight::HalfWeight;
 use crate::dev::{Cuda, CudaContext, CudaFunction, CudaSlice, CudaStream};
@@ -18,6 +19,16 @@ const HGEMM_SRC: &str = concat!(
     "\n",
     include_str!("helpers.cuh"),
     include_str!("../iq4.cuh"),
+    include_str!("low_bit.cuh"),
+    include_str!("gemm.cuh"),
+);
+
+/// The same source, its entries the low-bit formats'.
+const LOW_BIT_SRC: &str = concat!(
+    "\n#define HG_LOW_BIT\n",
+    include_str!("helpers.cuh"),
+    include_str!("../iq4.cuh"),
+    include_str!("low_bit.cuh"),
     include_str!("gemm.cuh"),
 );
 
@@ -44,6 +55,8 @@ pub struct HgemmKernels {
     /// Raw GGUF K-quants and IQ4_XS, `[Q6_K, Q5_K, Q4_K, IQ4_XS][wide]`,
     /// where [`K_QUANTS`] is true.
     k_quants: Option<[[CudaFunction; 2]; 4]>,
+    /// The low-bit formats, `[LowBit][wide]`: see [`Self::enable_low_bit`].
+    low_bit: Option<[[CudaFunction; 2]; 4]>,
     /// Grouped entries, `[format][wide]`: Q8_0, bf16, NVFP4, IQ2_S, Q2_0.
     pub(super) grouped: [[CudaFunction; 2]; 5],
     to_half: CudaFunction,
@@ -104,6 +117,7 @@ impl HgemmKernels {
             } else {
                 None
             },
+            low_bit: None,
             grouped: [
                 [
                     Cuda::kernel(&module, "hg_q8_g128")?,
@@ -167,6 +181,33 @@ impl HgemmKernels {
         Ok(())
     }
 
+    /// Compile the entries that contract [`HalfWeight::LowBit`], where
+    /// [`K_QUANTS`] is true. A module of its own, since most models have no
+    /// weight of these formats and it takes seconds.
+    pub fn enable_low_bit(&mut self, ctx: &Arc<CudaContext>) -> Result<(), HgemmError> {
+        if !K_QUANTS {
+            return Err(HgemmError::Unsupported(
+                "low-bit hgemm is not contracted on this backend",
+            ));
+        }
+        let source = crate::dev::source("hgemm_low_bit", LOW_BIT_SRC);
+        let ptx = Cuda::compile(ctx, source, "hgemm_low_bit").map_err(HgemmError::Compile)?;
+        let module = Cuda::load(ctx, &ptx)?;
+        let pair = |f: &str| -> Result<[CudaFunction; 2], HgemmError> {
+            Ok([
+                Cuda::kernel(&module, &format!("hg_{f}_128"))?,
+                Cuda::kernel(&module, &format!("hg_{f}_256"))?,
+            ])
+        };
+        self.low_bit = Some([
+            pair("iq2xxs")?,
+            pair("iq2s")?,
+            pair("iq3xxs")?,
+            pair("iq3s")?,
+        ]);
+        Ok(())
+    }
+
     /// Bytes of fp16 weight copies this object reads so far. Copies are
     /// shared between objects given the same weight, so the sum over objects
     /// overstates what is resident.
@@ -222,12 +263,22 @@ impl HgemmKernels {
     /// 1.02 / 1.11 / 1.15 split 2 / 3 / 4). Below it the 27B's FFN down
     /// projection goes 1.87 -> 1.61 ms and its 1,024-row k/v 0.20 -> 0.13.
     pub fn plan(&self, tokens: usize, n_rows: usize, k: usize) -> HgemmPlan {
+        Self::plan_on(self.sms, tokens, n_rows, k)
+    }
+
+    /// Shader modules of the card these are for.
+    pub fn shader_modules(&self) -> usize {
+        self.sms
+    }
+
+    /// [`Self::plan`] for a card of `sms` shader modules.
+    fn plan_on(sms: usize, tokens: usize, n_rows: usize, k: usize) -> HgemmPlan {
         let m_tiles = tokens.div_ceil(HGEMM_BM);
-        let wide = 2 * n_rows.div_ceil(256) * m_tiles >= 5 * self.sms;
+        let wide = 2 * n_rows.div_ceil(256) * m_tiles >= 5 * sms;
         let (blocks, slots) = if wide {
-            (n_rows.div_ceil(256) * m_tiles, self.sms)
+            (n_rows.div_ceil(256) * m_tiles, sms)
         } else {
-            (n_rows.div_ceil(128) * m_tiles, 2 * self.sms)
+            (n_rows.div_ceil(128) * m_tiles, 2 * sms)
         };
         let kblocks = k / HGEMM_BK;
         // Splits start on a scale8 boundary and the partials are stored in
@@ -263,10 +314,16 @@ impl HgemmKernels {
     /// any `tokens <= max_tokens` launch of this shape: allocate it once at
     /// construction and the forward pass never has to.
     pub fn workspace_elems(&self, max_tokens: usize, n_rows: usize, k: usize) -> usize {
+        Self::workspace_elems_on(self.sms, max_tokens, n_rows, k)
+    }
+
+    /// [`Self::workspace_elems`] on a card of `sms` shader modules: for a
+    /// memory plan made before there is a device.
+    pub fn workspace_elems_on(sms: usize, max_tokens: usize, n_rows: usize, k: usize) -> usize {
         (1..=max_tokens.div_ceil(HGEMM_BM))
             .map(|m_tiles| {
                 let t = (m_tiles * HGEMM_BM).min(max_tokens);
-                let p = self.plan(t, n_rows, k);
+                let p = Self::plan_on(sms, t, n_rows, k);
                 if p.splits > 1 {
                     p.splits * t * n_rows
                 } else {
@@ -436,6 +493,27 @@ impl HgemmKernels {
                 }
                 need("gemm q4_k weights", bytes.len(), n_rows * (k / 256) * 144)?;
             }
+            HalfWeight::LowBit {
+                format,
+                bytes,
+                codebooks,
+            } => {
+                if self.low_bit.is_none() {
+                    return Err(HgemmError::Unsupported(
+                        "low-bit weights before enable_low_bit",
+                    ));
+                }
+                if !k.is_multiple_of(256) {
+                    return Err(HgemmError::RaggedContraction { k });
+                }
+                let block = format.block_bytes();
+                need(
+                    "gemm low-bit weights",
+                    bytes.len(),
+                    n_rows * (k / 256) * block,
+                )?;
+                need("gemm codebooks", codebooks.len(), CODEBOOK_WORDS)?;
+            }
             HalfWeight::Iq4Xs { bytes } => {
                 if self.k_quants.is_none() {
                     return Err(HgemmError::Unsupported(
@@ -507,6 +585,10 @@ impl HgemmKernels {
                 Some(entries) => (&entries[3][usize::from(wide)], 0),
                 None => unreachable!("rejected above"),
             },
+            (HalfWeight::LowBit { format, .. }, wide) => match &self.low_bit {
+                Some(entries) => (&entries[format as usize][usize::from(wide)], 0),
+                None => unreachable!("rejected above"),
+            },
             (HalfWeight::Iq2S { .. } | HalfWeight::Q2_0 { .. }, _) => {
                 unreachable!("rejected above")
             }
@@ -527,6 +609,7 @@ impl HgemmKernels {
         let wscale = 2f32.powi(exponent);
         let alpha = match w {
             HalfWeight::Nvfp4 { scale, .. } => scale,
+            HalfWeight::LowBit { format, .. } => format.unit(),
             _ => 2f32.powi(-exponent),
         };
         {
@@ -535,6 +618,9 @@ impl HgemmKernels {
                 HalfWeight::Q8_0 { q, scales } | HalfWeight::Q8Records { q, scales } => {
                     b.arg(q).arg(scales)
                 }
+                HalfWeight::LowBit {
+                    bytes, codebooks, ..
+                } => b.arg(bytes).arg(codebooks),
                 // The bf16 entry points never read `ws`; any device pointer
                 // will do.
                 HalfWeight::Bf16 { bytes, .. }

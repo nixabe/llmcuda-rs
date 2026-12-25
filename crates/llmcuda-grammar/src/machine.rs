@@ -59,6 +59,7 @@
 //! that into a vocabulary mask is [`crate::vocab`]'s job.
 
 mod builder;
+mod json;
 
 use smallvec::SmallVec;
 
@@ -89,6 +90,20 @@ enum State {
     /// Free bytes, `k` of the value's delimiter matched so far, leaving on
     /// the last one.
     Until { k: u8, next: u32 },
+    /// Consume one byte of `set`, a bit a byte below 128.
+    OneOf { set: u128, next: u32 },
+    /// Inside a JSON string: leaves on the quote, or to `escape` on a
+    /// backslash, and refuses a control byte.
+    Str { escape: u32, next: u32 },
+    /// Epsilon: enter an object or an array.
+    Push { object: bool, next: u32 },
+    /// Epsilon: leave the innermost one.
+    Pop { next: u32 },
+    /// Epsilon: go on by what the cursor is inside of, or, outside of
+    /// everything, to where its value ends.
+    Inside { object: u32, array: u32 },
+    /// Epsilon: read a JSON value at `value`, then go on at `then`.
+    Value { value: u32, then: u32 },
     /// The grammar is satisfied; only end-of-generation may follow.
     Accept,
 }
@@ -101,6 +116,12 @@ pub(crate) struct Cursor {
     tool: u16,
     /// Parameters already written, by index into that tool's list.
     written: u64,
+    /// The objects (a one) and arrays this cursor is inside of, innermost
+    /// lowest, and how many.
+    nesting: u64,
+    depth: u8,
+    /// Where the JSON value it is in ends.
+    then: u32,
 }
 
 /// A compiled tool-call grammar. Immutable, and shared by every request that
@@ -160,6 +181,7 @@ impl Machine {
                     .map(|tag| tag.open.clone().into_bytes())
                     .to_vec(),
             ),
+            CallSyntax::Json => (builder.json(tools, parallel), vec![json::CALL.to_vec()]),
         };
         Self {
             states: builder.states,
@@ -182,6 +204,9 @@ impl Machine {
             state: self.root,
             tool: u16::MAX,
             written: 0,
+            nesting: 0,
+            depth: 0,
+            then: 0,
         }];
         self.close(&mut cursors, scratch);
         cursors
@@ -217,6 +242,18 @@ impl Machine {
                     };
                     push_unique(&mut scratch.out, Cursor { state, ..*cursor });
                 }
+                State::OneOf { set, next } if byte < 128 && set >> byte & 1 == 1 => {
+                    let state = *next;
+                    push_unique(&mut scratch.out, Cursor { state, ..*cursor });
+                }
+                State::Str { escape, next } if byte >= 0x20 => {
+                    let state = match byte {
+                        b'"' => *next,
+                        b'\\' => *escape,
+                        _ => cursor.state,
+                    };
+                    push_unique(&mut scratch.out, Cursor { state, ..*cursor });
+                }
                 _ => {}
             }
         }
@@ -243,6 +280,14 @@ impl Machine {
                 State::Until { k: 0, .. }
             )
         })
+    }
+
+    /// Whether every cursor is inside a JSON string, the same shortcut's
+    /// case in the other syntax.
+    pub(crate) fn is_json_text(&self, cursors: &[Cursor]) -> bool {
+        cursors
+            .iter()
+            .all(|cursor| matches!(self.states[cursor.state as usize], State::Str { .. }))
     }
 
     /// The `k` of an `Until` state.
@@ -277,7 +322,11 @@ impl Machine {
         scratch.work.append(cursors);
         while let Some(cursor) = scratch.work.pop() {
             match &self.states[cursor.state as usize] {
-                State::Byte { .. } | State::Until { .. } | State::Accept => {
+                State::Byte { .. }
+                | State::OneOf { .. }
+                | State::Str { .. }
+                | State::Until { .. }
+                | State::Accept => {
                     push_unique(cursors, cursor);
                 }
                 State::Split { alts } => {
@@ -292,6 +341,37 @@ impl Machine {
                     state: *next,
                     tool: *tool,
                     written: 0,
+                    ..cursor
+                }),
+                State::Push { object, next } => {
+                    // Deeper than the word holds is refused, not guessed at.
+                    if u32::from(cursor.depth) < u64::BITS {
+                        scratch.work.push(Cursor {
+                            state: *next,
+                            nesting: cursor.nesting << 1 | u64::from(*object),
+                            depth: cursor.depth + 1,
+                            ..cursor
+                        });
+                    }
+                }
+                State::Pop { next } => scratch.work.push(Cursor {
+                    state: *next,
+                    nesting: cursor.nesting >> 1,
+                    depth: cursor.depth - 1,
+                    ..cursor
+                }),
+                State::Inside { object, array } => scratch.work.push(Cursor {
+                    state: match (cursor.depth, cursor.nesting & 1) {
+                        (0, _) => cursor.then,
+                        (_, 1) => *object,
+                        _ => *array,
+                    },
+                    ..cursor
+                }),
+                State::Value { value, then } => scratch.work.push(Cursor {
+                    state: *value,
+                    then: *then,
+                    ..cursor
                 }),
                 State::Mark { param, next } => {
                     let bit = param_bit(*param);

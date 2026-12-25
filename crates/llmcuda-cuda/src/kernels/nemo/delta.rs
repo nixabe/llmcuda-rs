@@ -1,0 +1,296 @@
+//! The recurrent layer: its launches for a wide pass, and the one for a
+//! narrow pass.
+
+use std::sync::Arc;
+
+use llmcuda_backend::{Backend, KernelLaunch, PushArg};
+
+use super::super::inkling::{InklingError, cfg, need};
+use super::super::muse::{Act22, need_planes, push_planes};
+use super::kernels::NemoKernels;
+use super::rows::address;
+use crate::dev::{Cuda, CudaSlice, CudaStream};
+
+/// The recurrent layer's weights that are not matrices.
+#[derive(Debug, Clone, Copy)]
+pub struct DeltaWeights<'a> {
+    /// `[channels][4]`, the current token's tap last.
+    pub conv: &'a CudaSlice<f32>,
+    /// `[heads]`: the offset and the factor of the log decay.
+    pub dt: &'a CudaSlice<f32>,
+    pub a: &'a CudaSlice<f32>,
+    /// Bounds the log decay from below when it is negative.
+    pub decay_min: f32,
+}
+
+/// What the rule's output goes through: the gate's projection
+/// `[rows][heads * 64]`, and the norm's weight `[heads * 64]`.
+#[derive(Debug, Clone, Copy)]
+pub struct DeltaGate<'a> {
+    pub gate: &'a CudaSlice<f32>,
+    pub norm: &'a CudaSlice<f32>,
+    pub eps: f32,
+}
+
+/// What a sequence keeps of a recurrent layer: the convolution's last three
+/// rows `[3][channels]`, and the state `[heads][64][128]`.
+pub struct DeltaCarried<'a> {
+    pub hist: &'a mut CudaSlice<f32>,
+    pub state: &'a mut CudaSlice<f32>,
+}
+
+/// A recurrent head's widths, which the kernels are built for: its keys,
+/// its values and the updates a token makes.
+pub const DELTA_KEY: usize = 128;
+pub const DELTA_VALUE: usize = 64;
+pub const DELTA_STEPS: usize = 3;
+/// Floats a token leaves a head after the convolution. Mirrors `ND_REC`.
+pub const DELTA_RECORD: usize = DELTA_KEY + DELTA_STEPS * (DELTA_KEY + DELTA_VALUE);
+/// What the scan has beside a record: `ND_GATE`.
+const DELTA_GATES: usize = 12;
+/// Columns of a head's state that a block of the scan has. Mirrors
+/// `ND_COLS`.
+const SCAN_COLS: usize = 8;
+/// Rows of a head that a block of the convolution walks down. Mirrors
+/// `ND_RUN`.
+const CONV_RUN: usize = 16;
+
+/// The three projections of a pass's rows, as computed: the queries
+/// `[rows][heads * 128]`, the keys and the values `[rows][3][heads][..]`.
+#[derive(Debug, Clone, Copy)]
+pub struct DeltaInputs<'a> {
+    pub q: &'a CudaSlice<f32>,
+    pub k: &'a CudaSlice<f32>,
+    pub v: &'a CudaSlice<f32>,
+}
+
+/// The decay's projection `[rows][heads]` and the rates' `[rows][3][heads]`.
+#[derive(Debug, Clone, Copy)]
+pub struct DeltaRates<'a> {
+    pub alpha: &'a CudaSlice<f32>,
+    pub beta: &'a CudaSlice<f32>,
+}
+
+impl DeltaInputs<'_> {
+    fn check(&self, heads: usize, rows: usize) -> Result<(), InklingError> {
+        need("delta q", self.q.len(), rows * heads * DELTA_KEY)?;
+        need(
+            "delta k",
+            self.k.len(),
+            rows * heads * DELTA_STEPS * DELTA_KEY,
+        )?;
+        need(
+            "delta v",
+            self.v.len(),
+            rows * heads * DELTA_STEPS * DELTA_VALUE,
+        )
+    }
+}
+
+impl DeltaGate<'_> {
+    fn check(&self, rows: usize, heads: usize) -> Result<(), InklingError> {
+        let n = heads * DELTA_VALUE;
+        need("delta gate", self.gate.len(), rows * n)?;
+        need("delta norm", self.norm.len(), n)
+    }
+}
+
+fn check(
+    x: DeltaInputs<'_>,
+    r: DeltaRates<'_>,
+    w: DeltaWeights<'_>,
+    of: &DeltaCarried<'_>,
+    rows: usize,
+    heads: usize,
+) -> Result<(), InklingError> {
+    let channels = heads * DELTA_RECORD;
+    x.check(heads, rows)?;
+    need("delta conv", w.conv.len(), 4 * channels)?;
+    need("delta dt", w.dt.len(), heads)?;
+    need("delta a", w.a.len(), heads)?;
+    need("delta alpha", r.alpha.len(), rows * heads)?;
+    need("delta beta", r.beta.len(), rows * heads * DELTA_STEPS)?;
+    need("delta history", of.hist.len(), 3 * channels)?;
+    need(
+        "delta state",
+        of.state.len(),
+        heads * DELTA_KEY * DELTA_VALUE,
+    )
+}
+
+impl NemoKernels {
+    /// Floats [`Self::delta`] works in for `rows` rows: a record a head of
+    /// each, and its gates and products of keys.
+    pub fn delta_workspace(rows: usize, heads: usize) -> usize {
+        rows * heads * (DELTA_RECORD + DELTA_GATES)
+    }
+
+    /// The recurrent layer from its projections to its output projection's
+    /// input, advancing one sequence's convolution history `[3][channels]`
+    /// and state `[heads][64][128]`:
+    /// `conv::causal_depthwise_conv1d`, SiLU, `nemochonk::delta_product` a
+    /// token, then the gated norm a head.
+    ///
+    /// `mixed` is scratch of [`Self::delta_workspace`] floats and `out` of
+    /// `rows * heads *` [`DELTA_VALUE`], which is left holding the rule's own
+    /// output.
+    #[allow(clippy::too_many_arguments)]
+    pub fn delta(
+        &self,
+        stream: &Arc<CudaStream>,
+        x: DeltaInputs<'_>,
+        r: DeltaRates<'_>,
+        w: DeltaWeights<'_>,
+        of: DeltaCarried<'_>,
+        mixed: &mut CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        rows: usize,
+        heads: usize,
+    ) -> Result<(), InklingError> {
+        let channels = heads * DELTA_RECORD;
+        check(x, r, w, &of, rows, heads)?;
+        let DeltaCarried { hist, state } = of;
+        need(
+            "delta mixed",
+            mixed.len(),
+            Self::delta_workspace(rows, heads),
+        )?;
+        need("delta out", out.len(), rows * heads * DELTA_VALUE)?;
+        if rows == 0 {
+            return Ok(());
+        }
+        let (heads_i, rows_i) = (heads as i32, rows as i32);
+        let gates = Cuda::address(&*mixed, stream).raw() + (4 * rows * channels) as u64;
+        let mut l = Cuda::launch(stream, &self.conv);
+        l.arg(x.q)
+            .arg(x.k)
+            .arg(x.v)
+            .arg(w.conv)
+            .arg(&*hist)
+            .arg(r.alpha)
+            .arg(r.beta)
+            .arg(w.dt)
+            .arg(w.a)
+            .arg(&mut *mixed)
+            .arg(&gates)
+            .arg(&heads_i)
+            .arg(&rows_i)
+            .arg(&w.decay_min);
+        // SAFETY: a block a run of rows of a head, and the gates behind the
+        // records in `mixed`, lengths checked above.
+        unsafe { l.launch(cfg((heads, rows.div_ceil(CONV_RUN), 1), 192, 0)) }?;
+        let mut l = Cuda::launch(stream, &self.carry);
+        l.arg(x.q)
+            .arg(x.k)
+            .arg(x.v)
+            .arg(&mut *hist)
+            .arg(&heads_i)
+            .arg(&rows_i);
+        // SAFETY: a thread a channel, after the convolution on `stream`.
+        unsafe { l.launch(cfg((channels.div_ceil(256), 1, 1), 256, 0)) }?;
+        let mut l = Cuda::launch(stream, &self.scan);
+        l.arg(&*mixed)
+            .arg(&gates)
+            .arg(&mut *state)
+            .arg(&mut *out)
+            .arg(&heads_i)
+            .arg(&rows_i);
+        // SAFETY: a block its own columns of the state; every length checked
+        // above.
+        unsafe { l.launch(cfg((heads, DELTA_VALUE / SCAN_COLS, 1), 32, 0)) }?;
+        Ok(())
+    }
+
+    /// `rms_norm(x * silu(gate), norm, eps)` a head of `[rows][heads][64]`,
+    /// into binary16 and/or the planes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gated_norm(
+        &self,
+        stream: &Arc<CudaStream>,
+        x: &CudaSlice<f32>,
+        g: DeltaGate<'_>,
+        out16: Option<&mut CudaSlice<u16>>,
+        out32: Option<&mut CudaSlice<f32>>,
+        planes: Option<&mut Act22>,
+        rows: usize,
+        heads: usize,
+    ) -> Result<(), InklingError> {
+        let n = heads * DELTA_VALUE;
+        need("gated norm x", x.len(), rows * n)?;
+        g.check(rows, heads)?;
+        if let Some(o) = &out16 {
+            need("gated norm out16", o.len(), rows * n)?;
+        }
+        if let Some(o) = &out32 {
+            need("gated norm out32", o.len(), rows * n)?;
+        }
+        need_planes(&planes, rows * n, n)?;
+        if rows == 0 {
+            return Ok(());
+        }
+        let (a16, a32) = (
+            address(out16.as_deref(), stream),
+            address(out32.as_deref(), stream),
+        );
+        let (heads_i, rows_i, null) = (heads as i32, rows as i32, 0u64);
+        let mut l = Cuda::launch(stream, &self.gated_norm);
+        l.arg(x).arg(g.gate).arg(g.norm).arg(&a16).arg(&a32);
+        push_planes(&mut l, &planes, &null);
+        l.arg(&heads_i).arg(&rows_i).arg(&g.eps);
+        // SAFETY: a warp a head of a row, lengths checked above; the
+        // outputs are borrowed to here.
+        unsafe { l.launch(cfg(((rows * heads).div_ceil(8), 1, 1), 256, 0)) }?;
+        Ok(())
+    }
+
+    /// [`Self::delta`] and [`Self::gated_norm`] in one launch, the same bits,
+    /// for a pass so narrow that each of their four is over before the next
+    /// has begun.
+    #[allow(clippy::too_many_arguments)]
+    pub fn delta_narrow(
+        &self,
+        stream: &Arc<CudaStream>,
+        x: DeltaInputs<'_>,
+        r: DeltaRates<'_>,
+        w: DeltaWeights<'_>,
+        g: DeltaGate<'_>,
+        of: DeltaCarried<'_>,
+        out32: Option<&mut CudaSlice<f32>>,
+        planes: Option<&mut Act22>,
+        rows: usize,
+        heads: usize,
+    ) -> Result<(), InklingError> {
+        check(x, r, w, &of, rows, heads)?;
+        g.check(rows, heads)?;
+        let n = heads * DELTA_VALUE;
+        if let Some(o) = &out32 {
+            need("delta out32", o.len(), rows * n)?;
+        }
+        need_planes(&planes, rows * n, n)?;
+        if rows == 0 {
+            return Ok(());
+        }
+        let a32 = address(out32.as_deref(), stream);
+        let (heads_i, rows_i, null) = (heads as i32, rows as i32, 0u64);
+        let mut l = Cuda::launch(stream, &self.turn);
+        l.arg(x.q)
+            .arg(x.k)
+            .arg(x.v)
+            .arg(w.conv)
+            .arg(of.hist)
+            .arg(r.alpha)
+            .arg(r.beta)
+            .arg(w.dt)
+            .arg(w.a)
+            .arg(of.state)
+            .arg(g.gate)
+            .arg(g.norm)
+            .arg(&a32);
+        push_planes(&mut l, &planes, &null);
+        l.arg(&heads_i).arg(&rows_i).arg(&w.decay_min).arg(&g.eps);
+        // SAFETY: a block a head, of the state, the history and every row;
+        // lengths checked above, and the outputs borrowed to here.
+        unsafe { l.launch(cfg((heads, 1, 1), 256, 0)) }?;
+        Ok(())
+    }
+}

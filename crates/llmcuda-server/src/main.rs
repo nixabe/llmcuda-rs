@@ -80,6 +80,7 @@ fn run() -> Checked<()> {
     let (tokenizer, grammar_vocab) = launch::vocabulary(&args.model)?;
     let jinja_required = args.jinja || needs_template;
     let chat_template = launch::chat_template(&args, jinja_required)?;
+    let sampling_defaults = launch::sampling(&args);
     let address = format!("{}:{}", args.host, args.port);
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime,
@@ -94,12 +95,7 @@ fn run() -> Checked<()> {
         model: name,
         default_max_tokens: args.max_tokens,
         default_reasoning: !args.no_reasoning,
-        sampling_defaults: http::SamplingDefaults {
-            temperature: args.temperature,
-            top_p: args.top_p,
-            min_p: args.min_p,
-            top_k: args.top_k,
-        },
+        sampling_defaults,
         vision: projector.map(|images| http::VisionServingConfig {
             images: images.into(),
             max_tokens: args.image_max_tokens,

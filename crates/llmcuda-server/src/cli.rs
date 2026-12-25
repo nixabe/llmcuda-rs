@@ -533,6 +533,20 @@ pub struct Args {
         default_value_t = 0
     )]
     pub top_k: u32,
+
+    /// Which of the four above were given, on the command line or in the
+    /// environment: the others may be the model file's to say.
+    #[arg(skip)]
+    pub sampling_given: SamplingGiven,
+}
+
+/// The sampling flags that were given a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SamplingGiven {
+    pub temperature: bool,
+    pub top_p: bool,
+    pub min_p: bool,
+    pub top_k: bool,
 }
 
 /// How the variable of a flag without a value is read: `1`, `true`, `yes` and

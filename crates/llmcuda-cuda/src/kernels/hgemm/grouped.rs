@@ -200,7 +200,8 @@ impl HgemmKernels {
             HalfWeight::Q6K { .. }
             | HalfWeight::Q5K { .. }
             | HalfWeight::Q4K { .. }
-            | HalfWeight::Iq4Xs { .. } => {
+            | HalfWeight::Iq4Xs { .. }
+            | HalfWeight::LowBit { .. } => {
                 return Err(HgemmError::Unsupported(
                     "K-quant and IQ4_XS weights have no grouped hgemm",
                 ));
@@ -234,7 +235,8 @@ impl HgemmKernels {
             | HalfWeight::Q6K { bytes }
             | HalfWeight::Q5K { bytes }
             | HalfWeight::Q4K { bytes }
-            | HalfWeight::Iq4Xs { bytes } => b.arg(bytes).arg(x),
+            | HalfWeight::Iq4Xs { bytes }
+            | HalfWeight::LowBit { bytes, .. } => b.arg(bytes).arg(x),
         };
         b.arg(x).arg(&mut *out).arg(owners);
         match scales {

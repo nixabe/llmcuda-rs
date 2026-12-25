@@ -652,6 +652,27 @@ the engine differs from itself by, when a prompt is cut elsewhere.
 
 ---
 
+## NemoChonk Nano
+
+Two captures, from one load of the model by a program built on
+`tools/oracle/capture.cpp`:
+
+| | |
+| --- | --- |
+| Model | `models/NemoChonk-Nano-95B-A7B-Preview-GGUF/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf`, sha256 `39f1a2f2c07d8279...` |
+| llama.cpp | `0fd7adf8e`; `src/models/nemochonk.cpp` |
+| Context | `n_ctx = n_batch = n_ubatch = 4096`, caches in f16, flash attention on, one Quadro RTX 8000 |
+| `.golden/nemochonk-iq3s-golden.bin` | 20 tokens: `attn_norm-N`, `kqv_out-N`, `ffn_moe_topk-N`, `ffn_moe_out-N`, `l_out-N` of every layer, `result_norm`, `result_output` |
+| `.golden/nemochonk-iq3s-long-golden.bin` | 2,600 tokens, past the 2,048 positions a sparse layer reads: `l_out` of layers 2, 3, 16, 17, 35, 36 and 39, `indexer_top_k-N` of every attention layer, `result_norm` |
+
+`l_out-N` is `[3, 3072 * n]`, the three streams interleaved: `planar` of
+`nemochonk_common` turns it into the engine's order. Both files also have, of
+every position, llama.cpp's likeliest token (`api.best`), its margin over the
+next (`api.gap`), and what the text's own next token cost it (`api.nll`), and
+the last position's logits.
+
+---
+
 ## Appendix A: `capture.cpp`
 
 Tracked at `tools/oracle/capture.cpp`; build it with `tools/oracle/Makefile`.

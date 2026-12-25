@@ -43,6 +43,7 @@
 mod error;
 mod grouped;
 mod kernels;
+mod low_bit;
 #[cfg(test)]
 mod tile_major_tests;
 mod tiles;
@@ -54,6 +55,7 @@ pub use error::HgemmError;
 pub(super) use error::need;
 pub use grouped::GROUPED_TILES;
 pub use kernels::{HgemmKernels, HgemmPlan, K_QUANTS};
+pub use low_bit::{CODEBOOK_WORDS, LowBit};
 pub use tiles::{
     HGEMM_BK, HGEMM_BM, IQ2S_BLOCK_BYTES, IQ4_XS_BYTES, Q2_0_BLOCK_BYTES, Q8_RECORD_ROWS,
     Q8_RECORDS, iq2s_tile_major, iq4xs_sequential, nv4_tile_major, nv4_tiles_fit, q2_0_tile_major,

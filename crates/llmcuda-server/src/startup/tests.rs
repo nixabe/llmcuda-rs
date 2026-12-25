@@ -6,7 +6,10 @@ use llmcuda_model::{DeviceBackend, EngramMapping, EngramStore};
 use llmcuda_server::cli::{Args, SpecType};
 use llmcuda_server::size;
 
-use super::arguments::{gate_mtp, read_earlier_env, resolve_speculation, unset_empty_env};
+use super::arguments::{
+    gate_mtp, read_earlier_env, resolve_speculation, sampling_given, unset_empty_env,
+};
+use super::launch::sampling_over;
 use super::memory::{checkpoints_for, default_arena, host_available_bytes};
 use super::model::serving_options;
 
@@ -302,4 +305,36 @@ fn draft_mtp_resolves_to_the_mtp_speculation() {
     let mut zero = args(SpecType::DraftMtp);
     zero.spec_draft_n_max = 0;
     assert!(resolve_speculation(&zero).is_err());
+}
+
+/// A flag given wins, whatever its value; else the file; else the flag's
+/// own default.
+#[test]
+fn the_files_sampling_fills_in_for_the_flags_not_given() {
+    use clap::FromArgMatches;
+    use llmcuda_engine::models::FileSampling;
+
+    let own = FileSampling {
+        temperature: Some(0.6),
+        min_p: Some(0.005),
+        ..FileSampling::default()
+    };
+    let defaults = |argv: &[&str]| {
+        let mut matches = Args::command().get_matches_from(argv);
+        let sampling_given = sampling_given(&matches);
+        let args = Args::from_arg_matches_mut(&mut matches).unwrap();
+        let args = Args {
+            sampling_given,
+            ..args
+        };
+        let s = sampling_over(&args, own);
+        (s.temperature, s.top_p, s.min_p, s.top_k)
+    };
+    assert_eq!(defaults(&[]), (0.6, 1.0, 0.005, 0));
+    // The flag's default, given.
+    assert_eq!(defaults(&["--temperature", "1"]), (1.0, 1.0, 0.005, 0));
+    assert_eq!(
+        defaults(&["--min-p", "0", "--top-k", "9"]),
+        (0.6, 1.0, 0.0, 9)
+    );
 }

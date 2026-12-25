@@ -30,12 +30,29 @@ pub enum ValueSpec {
     Null,
 }
 
+/// How a parameter's value is written where the arguments are JSON.
+#[derive(Debug, Clone, PartialEq)]
+pub enum JsonSpec {
+    /// Any JSON value: a schema that allows several kinds, or says nothing.
+    Any,
+    /// Any object, and any array: the schema's inside is not held to.
+    Object,
+    Array,
+    String,
+    Integer,
+    Number,
+    /// One of these spellings: an `enum`, a `const`, a boolean or `null`.
+    Literals(Vec<String>),
+}
+
 /// One parameter of one tool.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParamSpec {
     pub name: String,
     pub required: bool,
+    /// Its value in each [`CallSyntax`](crate::CallSyntax).
     pub value: ValueSpec,
+    pub json: JsonSpec,
 }
 
 /// One tool, in the order its parameters appear in `properties` — the order
@@ -98,6 +115,7 @@ fn parameters(function: &Value) -> Vec<ParamSpec> {
             name: name.clone(),
             required: required.iter().any(|needed| needed == name),
             value: value_spec(schema, property),
+            json: json_spec(schema, property, 0),
         })
         .collect()
 }
@@ -127,6 +145,31 @@ fn value_spec(root: &Value, schema: &Value) -> ValueSpec {
         Some("number") => ValueSpec::Number,
         Some("null") => ValueSpec::Null,
         _ => ValueSpec::Text,
+    }
+}
+
+/// What a parameter's schema admits as JSON.
+fn json_spec(root: &Value, schema: &Value, hops: u32) -> JsonSpec {
+    if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
+        // A chain this long is a cycle.
+        return match resolve(root, reference) {
+            Some(target) if hops < 16 => json_spec(root, target, hops + 1),
+            _ => JsonSpec::Any,
+        };
+    }
+    if let Some(literals) = literal_set(schema) {
+        return JsonSpec::Literals(literals);
+    }
+    let words = |words: &[&str]| JsonSpec::Literals(words.iter().map(|&w| w.into()).collect());
+    match schema_type(schema) {
+        Some("string") => JsonSpec::String,
+        Some("integer") => JsonSpec::Integer,
+        Some("number") => JsonSpec::Number,
+        Some("boolean") => words(&["false", "true"]),
+        Some("null") => words(&["null"]),
+        Some("object") => JsonSpec::Object,
+        Some("array") => JsonSpec::Array,
+        _ => JsonSpec::Any,
     }
 }
 

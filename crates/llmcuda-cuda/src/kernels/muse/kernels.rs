@@ -35,10 +35,12 @@ pub const fn top_k_scratch(rows: usize, n: usize, k: usize) -> usize {
 
 const SRC: &str = concat!(
     "\n",
+    include_str!("planes.cuh"),
     include_str!("ops.cuh"),
     include_str!("attn.cuh"),
     include_str!("../iq4.cuh"),
     include_str!("gemv.cuh"),
+    include_str!("gemv_entries.cuh"),
     include_str!("half.cuh"),
     include_str!("mma.cuh")
 );

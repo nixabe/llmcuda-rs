@@ -144,6 +144,9 @@ impl ToolCallParser {
                 }));
                 openers
             }
+            // Read off its tokens (`generate::spans`), which take the
+            // schemas from here and scan no text.
+            CallSyntax::Json => Vec::new(),
             CallSyntax::ArgTags(tags) => vec![
                 Opener::call(Form::tagged(
                     &tags.call.open,

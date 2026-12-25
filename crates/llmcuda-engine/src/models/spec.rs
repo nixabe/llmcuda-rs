@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use llmcuda_gguf::GgufFile;
+use llmcuda_gguf::{GgufFile, GgufValue};
 use llmcuda_model::budget::VramBudget;
 use llmcuda_model::{
     DeviceBackend, EngramStore, KvCacheType, KvCacheTypes, ModelConfig, SplitMode,
@@ -79,6 +79,36 @@ pub struct VramPlan {
     pub checkpoint_bytes: u64,
 }
 
+/// The sampling a file recommends, `general.sampling.*`: what a request that
+/// sets none and a server told of none samples with.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct FileSampling {
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub min_p: Option<f32>,
+    pub top_k: Option<u32>,
+}
+
+impl FileSampling {
+    // Read by `nemochonk` alone, which runs on CUDA.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) fn read(file: &GgufFile) -> Self {
+        let float = |name: &str| file.get_f32(&format!("general.sampling.{name}"));
+        Self {
+            temperature: float("temp"),
+            top_p: float("top_p"),
+            min_p: float("min_p"),
+            top_k: file
+                .get("general.sampling.top_k")
+                .and_then(|value| match value {
+                    GgufValue::I32(k) => u32::try_from(*k).ok(),
+                    GgufValue::U32(k) => Some(*k),
+                    _ => None,
+                }),
+        }
+    }
+}
+
 /// One model, before it is loaded.
 pub trait ModelSpec: Sync {
     /// The `general.architecture` its files declare.
@@ -143,6 +173,11 @@ pub trait ModelSpec: Sync {
         }
         self.plan_vram(config, options, &mut whole)?;
         Ok(vec![whole])
+    }
+
+    /// The sampling defaults of `file` the server takes for its own.
+    fn sampling(&self, _file: &GgufFile) -> FileSampling {
+        FileSampling::default()
     }
 
     /// The image input of the projector in `file`, checked against the

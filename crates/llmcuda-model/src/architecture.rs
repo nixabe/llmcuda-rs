@@ -19,7 +19,7 @@ pub struct Architecture {
 }
 
 /// Every architecture this engine reads.
-pub static ARCHITECTURES: [Architecture; 8] = [
+pub static ARCHITECTURES: [Architecture; 9] = [
     Architecture {
         name: "qwen35moe",
         load: crate::gguf::load_qwen35moe,
@@ -59,6 +59,11 @@ pub static ARCHITECTURES: [Architecture; 8] = [
         name: crate::hy4::ARCHITECTURE,
         load: crate::hy4::load,
         features: crate::hy4::features,
+    },
+    Architecture {
+        name: crate::nemochonk::ARCHITECTURE,
+        load: crate::nemochonk::load,
+        features: crate::nemochonk::features,
     },
 ];
 

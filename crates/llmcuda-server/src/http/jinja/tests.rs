@@ -218,6 +218,48 @@ fn muse_template_renders_tools_a_call_and_its_named_result() {
     assert_eq!(fallback, rendered);
 }
 
+/// The NemoChonk template from the file itself: tools and settings ahead of
+/// the first user message, reasoning and the call between their tokens, the
+/// result, and levels of its own with `low` for thinking off.
+#[test]
+fn nemochonk_template_renders_tools_a_call_and_its_result() {
+    let Some(path) = std::env::var_os("LLMCUDA_NEMOCHONK_MODEL") else {
+        eprintln!("SKIPPED: set LLMCUDA_NEMOCHONK_MODEL");
+        return;
+    };
+    let source = crate::tokenizer::chat_template_from_gguf(path.as_ref())
+        .unwrap()
+        .unwrap();
+    let template = ChatTemplate::compile(source).unwrap();
+    let rendered = template.render(&conversation(), true).unwrap();
+    println!("{rendered}");
+    assert!(rendered.starts_with("<s>[SYSTEM_PROMPT]  be terse  [/SYSTEM_PROMPT]"));
+    assert!(rendered.contains(concat!(
+        r#"[AVAILABLE_TOOLS][{"type": "function", "function": {"name": "read", "#,
+        r#""description": "", "parameters": {"type": "object", "#,
+        r#""properties": {"filePath": {"type": "string"}}}}}][/AVAILABLE_TOOLS]"#,
+        r#"[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]"#,
+    )));
+    assert!(rendered.contains(concat!(
+        "[THINK]thinking[/THINK]",
+        r#"[TOOL_CALLS]read[ARGS]{"filePath": "a.rs"}</s>"#,
+        "[TOOL_RESULTS]contents[/TOOL_RESULTS]",
+    )));
+    let low = template.render(&conversation(), false).unwrap();
+    assert_eq!(low, rendered.replace("\"high\"", "\"low\""));
+    let max = template.render_at(&conversation(), true, Some("max"));
+    assert_eq!(max.unwrap(), rendered.replace("\"high\"", "\"max\""));
+    assert_eq!(**template.call_syntax(), llmcuda_grammar::CallSyntax::Json);
+    // Text reaches it as it was sent.
+    let mut spaced = conversation();
+    spaced.turns = vec![Turn::User("  spaced \n".to_owned())];
+    let spaced = template.render(&spaced, true).unwrap();
+    assert!(spaced.ends_with("[INST]  spaced \n[/INST]"), "{spaced}");
+    // A level it does not have falls back to its default.
+    let fallback = template.render_at_or_default(&conversation(), true, Some("medium"));
+    assert_eq!(fallback.unwrap(), (rendered, true));
+}
+
 /// An image in a user turn reaches the Inkling template as a content
 /// part, which it renders as a block of its own holding the one
 /// placeholder token the server expands into the image's rows.

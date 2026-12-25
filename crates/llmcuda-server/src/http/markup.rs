@@ -32,6 +32,12 @@ impl ReasoningEnd {
                 close: own(&["</think>", "</ifm|think>"]),
                 call: own(&["<tool_call>", "<ifm|tool_calls>", "<ifm|tool_call>"]),
             },
+            // The tokens that set these spans off are routed before this is
+            // asked (`generate::SpanMarkup`).
+            CallSyntax::Json => Self {
+                close: own(&["[/THINK]"]),
+                call: own(&["[TOOL_CALLS]"]),
+            },
             CallSyntax::ArgTags(tags) => Self {
                 close: vec![tags.think.close.clone()],
                 call: Vec::new(),

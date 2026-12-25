@@ -50,7 +50,7 @@ use tracing::{error, info, warn};
 pub use generate::SamplingDefaults;
 pub use vision::VisionServingConfig;
 
-use generate::{ClientEvent, EngineFinish};
+use generate::{ClientEvent, EngineFinish, SpanMarkup};
 use llmcuda_grammar::{CallSyntax, ToolConstraint};
 use markup::{BlockMarkup, HeaderMarkup, ReasoningEnd};
 
@@ -118,6 +118,9 @@ struct AppState {
     /// The message tokens of a model whose reply is a list of messages to
     /// recipients (`muse-glimmer`), when its template writes them.
     header_markup: Option<HeaderMarkup>,
+    /// The tokens that set off a reply's reasoning and calls (`nemochonk`),
+    /// when its template writes them.
+    span_markup: Option<SpanMarkup>,
     model: Arc<str>,
     default_max_tokens: u32,
     default_reasoning: bool,
@@ -166,6 +169,10 @@ impl AppState {
             .as_ref()
             .map(|template| Arc::clone(template.call_syntax()))
             .unwrap_or_default();
+        let span_markup = match *call_syntax {
+            CallSyntax::Json => SpanMarkup::from_tokenizer(&tokenizer),
+            _ => None,
+        };
         let reasoning_end = ReasoningEnd::of(&call_syntax);
         let think_close_token = reasoning_end.token(&tokenizer);
         if think_close_token.is_none() && block_markup.is_none() && header_markup.is_none() {
@@ -261,6 +268,7 @@ impl AppState {
             call_syntax,
             block_markup,
             header_markup,
+            span_markup,
             model: Arc::from(config.model.as_str()),
             default_max_tokens: config.default_max_tokens,
             default_reasoning: config.default_reasoning,

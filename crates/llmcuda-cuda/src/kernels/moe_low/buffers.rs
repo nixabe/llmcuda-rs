@@ -35,6 +35,18 @@ impl Planes {
     }
 }
 
+/// Rows `[..][width]` that another module's launch quantizes for
+/// [`LowExperts::forward_quantized`](super::LowExperts::forward_quantized).
+pub struct Quantized<'a> {
+    pub x: &'a CudaSlice<f32>,
+    pub width: usize,
+    /// Rows there is room for.
+    pub rows: usize,
+    /// Where they go: the high, middle and low bytes `[rows][width]`, and a
+    /// scale and a sum a block of 32.
+    pub(in crate::kernels) planes: [u64; 5],
+}
+
 /// The tensor-core path's: binary16 input and activations, the dispatch
 /// table, and an output row a (token, expert) pair.
 pub(super) struct Wide {
@@ -157,6 +169,24 @@ impl LowBuffers {
             + plan.narrow * shape.top_k * shape.output * size_of::<f32>()
             + plan.narrow * shape.output / 16 * size_of::<i32>()
             + wide)
+    }
+
+    /// The narrow path's input, for a launch that quantizes `x` beside other
+    /// work.
+    pub fn quantized<'a>(&self, stream: &Arc<CudaStream>, x: &'a CudaSlice<f32>) -> Quantized<'a> {
+        let (width, rows) = (self.shape.hidden, self.x.rows as usize);
+        let q = Cuda::address(&self.x.q, stream).raw();
+        let d = Cuda::address(&self.x.d, stream).raw();
+        let (plane, sums) = (
+            (rows * width) as u64,
+            (rows * width / 32 * size_of::<f32>()) as u64,
+        );
+        Quantized {
+            x,
+            width,
+            rows,
+            planes: [q, q + plane, q + 2 * plane, d, d + sums],
+        }
     }
 
     /// Widest pass these hold.

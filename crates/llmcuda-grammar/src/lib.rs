@@ -40,7 +40,9 @@
 //! surrounding markup but not inside its own value; llama.cpp runs the
 //! parameter's full schema through `json_schema_to_grammar` and constrains
 //! the value too. Scalars — strings, enums, booleans, numbers, `null` — are
-//! constrained here as they are there. See [`spec::ValueSpec`].
+//! constrained here as they are there. See [`spec::ValueSpec`]. Where the
+//! arguments are one JSON object ([`CallSyntax::Json`]) such a value is held
+//! to be an object or an array of valid JSON, and no closer.
 
 mod machine;
 mod spec;
@@ -48,7 +50,7 @@ mod syntax;
 mod vocab;
 
 pub use machine::Machine;
-pub use spec::{ParamSpec, ToolSpec, ValueSpec, only_strings};
+pub use spec::{JsonSpec, ParamSpec, ToolSpec, ValueSpec, only_strings};
 pub use syntax::{ArgTags, CallSyntax, Tag};
 pub use vocab::Vocab;
 

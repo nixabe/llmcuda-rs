@@ -15,15 +15,23 @@ pub(super) const MMA_STAGE_ROW: usize = 3 * 288 + 64;
 /// Activations as [`MuseKernels::gemv`](super::kernels::MuseKernels::gemv) reads them: 22-bit integers in
 /// three byte planes, and each block of 32's scale and scaled sum.
 pub struct Act22 {
-    pub(super) hi: CudaSlice<u8>,
-    pub(super) mid: CudaSlice<u8>,
-    pub(super) lo: CudaSlice<u8>,
-    pub(super) d: CudaSlice<f32>,
-    pub(super) sum: CudaSlice<f32>,
-    pub(super) elements: usize,
+    pub(in crate::kernels) hi: CudaSlice<u8>,
+    pub(in crate::kernels) mid: CudaSlice<u8>,
+    pub(in crate::kernels) lo: CudaSlice<u8>,
+    pub(in crate::kernels) d: CudaSlice<f32>,
+    pub(in crate::kernels) sum: CudaSlice<f32>,
+    pub(in crate::kernels) elements: usize,
 }
 
 impl Act22 {
+    /// Its planes from the high one, its scales and its sums, on the device:
+    /// `MUSE_Q22_PARAMS`' order.
+    pub(in crate::kernels) fn addresses(&self, stream: &Arc<CudaStream>) -> [u64; 5] {
+        let planes = [&self.hi, &self.mid, &self.lo].map(|p| Cuda::address(p, stream).raw());
+        let [d, sum] = [&self.d, &self.sum].map(|p| Cuda::address(p, stream).raw());
+        [planes[0], planes[1], planes[2], d, sum]
+    }
+
     /// Room for `elements` activations, a multiple of 32.
     pub fn new(stream: &Arc<CudaStream>, elements: usize) -> Result<Self, InklingError> {
         let blocks = elements.div_ceil(32);
@@ -189,7 +197,7 @@ pub(super) enum OptArg<'a, T> {
 }
 
 /// The GEMV's planes as a producer's five arguments, or five nulls.
-pub(super) fn push_planes<'a>(
+pub(in crate::kernels) fn push_planes<'a>(
     l: &mut crate::backend::CudaLaunch<'a>,
     q: &'a Option<&mut Act22>,
     null: &'a u64,
@@ -208,7 +216,7 @@ pub(super) fn push_planes<'a>(
 
 /// Room in `q` for `elements` activations of rows `k` wide: `k` a multiple
 /// of 32, so a warp of a producer is a block of the planes.
-pub(super) fn need_planes(
+pub(in crate::kernels) fn need_planes(
     q: &Option<&mut Act22>,
     elements: usize,
     k: usize,

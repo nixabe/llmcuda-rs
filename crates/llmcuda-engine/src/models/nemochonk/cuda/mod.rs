@@ -1,0 +1,45 @@
+//! `nemochonk` on one CUDA device: the weights, a sequence's caches and
+//! states, and the passes that advance it.
+//!
+//! **Passes.** A pass is consecutive positions of one sequence: a piece of
+//! its prompt, or the few rows of a decode step. One of at most
+//! [`GEMV_MAX_ROWS`](llmcuda_cuda::kernels::nemo::GEMV_MAX_ROWS) rows
+//! contracts on GEMVs over the activations' 22-bit planes, whose result for
+//! a row does not depend on the rows beside it; a wider one on the
+//! tensor-core GEMM with both operands in binary16 (`weights`). The
+//! layers are one code for both.
+//!
+//! **Sequences.** Attention layers keep every position's key and value in
+//! binary16 or q8_0 and its index key in binary16, 10 or 6.25 KiB a
+//! position together; recurrent layers keep a fixed state (`state`).
+//!
+//! **Experts.** The routed experts run a (token, expert) pair at a time at
+//! every width (`experts`).
+//!
+//! **Host.** The embedding table stays in host memory: a pass reads a few
+//! megabytes of it, and it is as large as 150,000 positions of the caches.
+
+mod dims;
+mod experts;
+mod fp32;
+mod load;
+mod mixer;
+mod model;
+mod pass;
+mod scratch;
+pub mod serve;
+mod state;
+mod weights;
+
+pub use load::{Place, Upload};
+pub use model::NemoModel;
+pub use pass::{NemoPass, Tap};
+pub use state::{NemoCheckpoint, NemoState};
+
+use super::{NemoError, Res, err};
+
+impl From<llmcuda_cuda::kernels::inkling::InklingError> for NemoError {
+    fn from(e: llmcuda_cuda::kernels::inkling::InklingError) -> Self {
+        err(e)
+    }
+}

@@ -20,7 +20,7 @@ __device__ __forceinline__ float ml_half(unsigned short bits) {
 //
 // Gated: `ggml_compute_forward_swiglu_clamp_f32` (llama.cpp,
 // `ggml/src/ggml-cpu/ops.cpp`), or plain SwiGLU at no limit. Ungated:
-// `relu(up)^2`.
+// `relu(up)^2`, of `limit * tanh(up / limit)` where there is a limit.
 __device__ __forceinline__ float ml_activate(float g, float u) {
 #if ML_GATED
 #if ML_CLAMPED
@@ -29,6 +29,9 @@ __device__ __forceinline__ float ml_activate(float g, float u) {
 #endif
     return g / (1.0f + expf(-g)) * u;
 #else
+#if ML_CLAMPED
+    u = tanhf(u * (1.0f / ML_LIMIT)) * ML_LIMIT;
+#endif
     u = fmaxf(u, 0.0f);
     return u * u;
 #endif

@@ -2,8 +2,8 @@
 //! IQ3_S, IQ4_XS and Q4_K, each of a layer's stacks in a format of its own.
 //!
 //! [`LowExperts`] is one model's experts at one shape: gate, up and down
-//! under a clamped SwiGLU, or up and down under a squared ReLU, and nothing
-//! of the block around them. The caller routes; it hands over expert ids and
+//! under a clamped SwiGLU, or up and down under a squared ReLU, clamped or
+//! not, and nothing of the block around them. The caller routes; it hands over expert ids and
 //! weights, and gets each token's weighted sum.
 //!
 //! ```text
@@ -61,7 +61,7 @@ use std::fmt;
 
 use cudarc::driver::DriverError;
 
-pub use buffers::LowBuffers;
+pub use buffers::{LowBuffers, Quantized};
 pub use format::{LowFormat, StackLayout};
 pub use kernels::{LowExperts, LowStacks};
 
@@ -152,10 +152,16 @@ pub enum LowActivation {
     /// `relu(up)^2`, without a gate. Past [`NARROW_TOKENS`] tokens it is
     /// carried as binary16 over 256, so an `up` over 4,094 saturates.
     ReluSquared,
+    /// `relu(limit * tanh(up / limit))^2`, without a gate: llama.cpp's
+    /// `build_relu_clamp` (`src/llama-graph.cpp`) before the square.
+    TanhReluSquared {
+        /// The bound, positive.
+        limit: f32,
+    },
 }
 
-/// The formats of one layer's stacks. `gate` is `None` under
-/// [`LowActivation::ReluSquared`] and only there.
+/// The formats of one layer's stacks. `gate` is `None` under the squared
+/// ReLUs and only there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LowFormats {
     /// Of the gate stack.

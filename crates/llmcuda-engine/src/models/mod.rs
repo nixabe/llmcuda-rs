@@ -15,6 +15,8 @@ pub mod inkling2_loop;
 pub mod k2_horizon;
 pub mod muse_glimmer;
 #[cfg(feature = "cuda")]
+pub mod nemochonk;
+#[cfg(feature = "cuda")]
 mod qwen35;
 pub mod qwen35moe;
 pub mod qwen4exp;
@@ -28,7 +30,7 @@ use crate::serving::ModelRuntime;
 use crate::serving::runtime::{RuntimeConfig, RuntimeError};
 use crate::serving::worker::Devices;
 
-pub use spec::{ModelSpec, ServingOptions, SnapshotLayout, VramPlan};
+pub use spec::{FileSampling, ModelSpec, ServingOptions, SnapshotLayout, VramPlan};
 
 /// Load a model onto [`RuntimeConfig::devices`], on the thread that will own
 /// it. A model split over several has a thread for each beside that one.
@@ -99,6 +101,11 @@ static MODELS: &[Model] = &[
         muse_glimmer::spec::MuseGlimmer,
         cuda: crate::models::muse_glimmer::cuda::serve::MuseGlimmerRuntime,
         hip: crate::models::muse_glimmer::hip::serve::MuseGlimmerRuntime,
+    ),
+    #[cfg(feature = "cuda")]
+    model!(
+        nemochonk::spec::NemoChonk,
+        cuda: crate::models::nemochonk::cuda::serve::NemoRuntime,
     ),
     model!(
         inkling2_loop::spec::Inkling2Loop,

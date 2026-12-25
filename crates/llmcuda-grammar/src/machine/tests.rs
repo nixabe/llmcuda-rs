@@ -1,5 +1,5 @@
 use super::*;
-use crate::spec::{ParamSpec, ValueSpec};
+use crate::spec::{JsonSpec, ParamSpec, ValueSpec};
 
 fn read_tool() -> ToolSpec {
     ToolSpec {
@@ -9,11 +9,13 @@ fn read_tool() -> ToolSpec {
                 name: "filePath".to_owned(),
                 required: true,
                 value: ValueSpec::Text,
+                json: JsonSpec::String,
             },
             ParamSpec {
                 name: "limit".to_owned(),
                 required: false,
                 value: ValueSpec::Integer,
+                json: JsonSpec::Integer,
             },
         ],
     }
@@ -145,11 +147,13 @@ fn a_boolean_and_an_enum_take_only_their_own_spellings() {
                 name: "mode".to_owned(),
                 required: true,
                 value: ValueSpec::Literals(vec!["1".to_owned(), "2".to_owned()]),
+                json: JsonSpec::Any,
             },
             ParamSpec {
                 name: "replaceAll".to_owned(),
                 required: false,
                 value: ValueSpec::Boolean,
+                json: JsonSpec::Any,
             },
         ],
     };
@@ -181,4 +185,90 @@ fn a_text_value_ends_at_its_first_delimiter() {
     // But once the delimiter has been written the value is over, so more
     // value bytes have nowhere to go.
     assert_eq!(run(&machine, &format!("{head}a\n</parameter>\nmore")), None);
+}
+
+/// A tool with a parameter of every kind, called in the JSON syntax.
+fn json_machine(parallel: bool) -> Machine {
+    let tool = serde_json::json!({
+        "name": "edit",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": { "type": "string" },
+                "line": { "type": "integer" },
+                "mode": { "enum": ["add", "cut"] },
+                "all": { "type": "boolean" },
+                "meta": { "type": "object" },
+                "tags": { "type": "array" },
+                "note": { "type": ["string", "null"] },
+            },
+            "required": ["path", "mode"],
+        },
+    });
+    let edit = ToolSpec::from_wrapper(&tool).unwrap();
+    let now = ToolSpec::from_wrapper(&serde_json::json!({ "name": "now" })).unwrap();
+    Machine::compile(&CallSyntax::Json, &[edit, now], parallel)
+}
+
+#[test]
+fn json_arguments_are_held_to_the_schema() {
+    let machine = json_machine(true);
+    let call = |arguments: &str| run(&machine, &format!("[TOOL_CALLS]edit[ARGS]{arguments}"));
+    for whole in [
+        r#"{"path": "a", "mode": "cut"}"#,
+        r#"{"mode":"add","path":"a \"b\" \u00e9 \\ é"}"#,
+        "{\n    \"path\": \"a\",\n    \"line\": -12,\n    \"mode\": \"add\"\n}",
+        r#"{"path": "a", "mode": "cut", "all": true, "note": null}"#,
+        r#"{"path": "a", "mode": "cut", "meta": {"a": [1, {"b": []}, 2.5e3], "c": {}}}"#,
+        r#"{"path": "a", "tags": ["x", [true, false], {}], "mode": "cut"}"#,
+    ] {
+        assert_eq!(call(whole), Some(true), "{whole}");
+        assert!(serde_json::from_str::<serde_json::Value>(whole).is_ok());
+    }
+    for part in [
+        // Short of a required parameter, twice the same, an unknown one.
+        r#"{"path": "a"}"#,
+        r#"{"path": "a", "path"#,
+        r#"{"paths"#,
+        r#"{}"#,
+        // Of another type than the schema's.
+        r#"{"line": 1."#,
+        r#"{"mode": "keep"#,
+        r#"{"meta": ["#,
+        r#"{"tags": {"#,
+        // Not JSON.
+        r#"{"path": "a",}"#,
+        "{\"path\": \"a\nb",
+        r#"{"path": "\x"#,
+        r#"{"tags": [1}"#,
+        r#"{"meta": {"a": 1]"#,
+        r#"{"meta": {1"#,
+    ] {
+        assert_eq!(call(part), None, "{part}");
+    }
+    // Open still, and nowhere to stop.
+    assert_eq!(call(r#"{"path": "a", "mode": "cut""#), Some(false));
+}
+
+#[test]
+fn json_calls_follow_one_another_and_name_an_offered_tool() {
+    let two = "[TOOL_CALLS]now[ARGS]{}[TOOL_CALLS]now[ARGS]{\"any\": [1]}";
+    assert_eq!(run(&json_machine(true), two), Some(true));
+    assert_eq!(run(&json_machine(false), two), None);
+    assert_eq!(run(&json_machine(true), "[TOOL_CALLS]later"), None);
+    assert_eq!(run(&json_machine(true), "[TOOL_CALLS]now{"), None);
+}
+
+#[test]
+fn json_deeper_than_the_cursor_counts_is_refused() {
+    let machine = json_machine(true);
+    let nested = |depth: usize| {
+        let (open, close) = ("[".repeat(depth), "]".repeat(depth));
+        run(
+            &machine,
+            &format!("[TOOL_CALLS]now[ARGS]{{\"a\": {open}{close}}}"),
+        )
+    };
+    assert_eq!(nested(63), Some(true));
+    assert_eq!(nested(64), None);
 }

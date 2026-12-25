@@ -38,6 +38,14 @@ __device__ __forceinline__ void hg_dequant4(unsigned q, unsigned s2, unsigned& l
     asm("mul.rn.f16x2 %0, %0, %1;" : "+r"(hi) : "r"(s2));
 }
 
+// Eight fp16 values times one more scale (both halves of `s2`).
+__device__ __forceinline__ void hg_scale4(uint4& v, unsigned s2) {
+    asm("mul.rn.f16x2 %0, %0, %1;" : "+r"(v.x) : "r"(s2));
+    asm("mul.rn.f16x2 %0, %0, %1;" : "+r"(v.y) : "r"(s2));
+    asm("mul.rn.f16x2 %0, %0, %1;" : "+r"(v.z) : "r"(s2));
+    asm("mul.rn.f16x2 %0, %0, %1;" : "+r"(v.w) : "r"(s2));
+}
+
 // Four unsigned 6-bit codes in 0..63 to two fp16 pairs: `(u - 32) * s2`.
 // Splicing each byte under 0x64 gives 1024 + u exactly; subtracting 1056
 // (0x6420) leaves u - 32 in fp16; the multiply is the one rounding.

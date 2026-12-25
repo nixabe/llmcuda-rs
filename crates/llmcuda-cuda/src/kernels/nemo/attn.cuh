@@ -1,0 +1,292 @@
+// Attention of many query heads over one key and value head, each query row
+// over positions of its own: `sel[row]`, `budget` ascending positions, or
+// every one up to its own while there are no more than `budget`. CPU
+// reference: `llmcuda_kernels::nemochonk::forward`.
+//
+// A block is one row, its two warps eight heads each, and it reads sixteen
+// keys a window. The fragments are `qwen4_rows.cuh`'s, which has them drawn
+// out: `S[key][head] = K[key] . Q[head]` with the keys as the sixteen rows
+// of `mma.m16n8k8`, and `O[dim][head] = V^T P^T`. The two warps stage a
+// window's keys and values in shared memory together, the next window's
+// loads going to registers while this one is worked.
+//
+// With `splits` above one a row's windows are dealt to that many blocks,
+// whose sums `nemo_attn_combine` puts together: a decode step's one row
+// would leave the card idle otherwise.
+#define NA_DIM 256
+#define NA_HEADS 16
+#define NA_KEYS 16                     // keys a window
+#define NA_KSTRIDE (NA_DIM / 2 + 4)    // words of a staged key row
+#define NA_VSTRIDE 33
+#define NA_VROWS 64
+#define NA_PSTRIDE 12
+#define NA_OT (NA_DIM / 16)
+#define NA_NEG_INF __int_as_float(0xff800000)
+
+__device__ __forceinline__ void na_mma(float (&d)[4], unsigned a0, unsigned a1, unsigned b0) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(b0));
+}
+
+// One head's sixteen scores of a window into probabilities against the
+// running maximum, in place; the rescale of what the head has summed.
+__device__ __forceinline__ float na_softmax(float& a, float& b, bool la, bool lb, float& top,
+                                            float& norm) {
+    a = la ? a : NA_NEG_INF;
+    b = lb ? b : NA_NEG_INF;
+    float m = fmaxf(a, b);
+#pragma unroll
+    for (int o = 4; o < 32; o <<= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, o));
+    const float next = fmaxf(top, m);
+    const float keep = top == NA_NEG_INF ? 0.0f : expf(top - next);
+    a = la ? expf(a - next) : 0.0f;
+    b = lb ? expf(b - next) : 0.0f;
+    float s = a + b;
+#pragma unroll
+    for (int o = 4; o < 32; o <<= 1) s += __shfl_xor_sync(0xffffffff, s, o);
+    norm = __fmaf_rn(norm, keep, s);
+    top = next;
+    return keep;
+}
+
+// Four int8 times one binary16 scale (both halves of `s2`), as two pairs of
+// binary16, rounded once.
+__device__ __forceinline__ void na_q8x4(unsigned q, unsigned s2, unsigned& lo, unsigned& hi) {
+    q ^= 0x80808080u;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(lo) : "r"(q), "r"(0x64646464u), "r"(0x5150u));
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(hi) : "r"(q), "r"(0x64646464u), "r"(0x5352u));
+    asm("sub.rn.f16x2 %0, %0, %1;" : "+r"(lo) : "r"(0x64806480u));
+    asm("sub.rn.f16x2 %0, %0, %1;" : "+r"(hi) : "r"(0x64806480u));
+    asm("mul.rn.f16x2 %0, %0, %1;" : "+r"(lo) : "r"(s2));
+    asm("mul.rn.f16x2 %0, %0, %1;" : "+r"(hi) : "r"(s2));
+}
+
+// A q8_0 cache row: the row's int8, then a binary16 scale for each 32.
+#define NA_Q8_ROW (NA_DIM + NA_DIM / 16)
+
+// Lane `lane`'s eight dimensions of a cache row, in binary16.
+template <bool Q8>
+__device__ __forceinline__ uint4 na_row(const void* cache, long long row, int lane) {
+    if (!Q8) return ((const uint4*)((const unsigned short*)cache + row * NA_DIM))[lane];
+    const unsigned char* base = (const unsigned char*)cache + row * NA_Q8_ROW;
+    const uint2 a = ((const uint2*)base)[lane];
+    unsigned s = ((const unsigned short*)(base + NA_DIM))[lane >> 2];
+    s |= s << 16;
+    uint4 r;
+    na_q8x4(a.x, s, r.x, r.y);
+    na_q8x4(a.y, s, r.z, r.w);
+    return r;
+}
+
+// Rows of fp32 keys or values into q8_0 cache rows: a block's scale is its
+// largest over 127, and a code the nearest of `x / scale`, as llama.cpp's
+// quantize_row_q8_0_ref. A thread a block of 32.
+extern "C" __global__ void __launch_bounds__(256) nemo_put_q8(
+    const float* __restrict__ x, unsigned char* __restrict__ to, int rows) {
+    const long long at = (long long)blockIdx.x * 256 + threadIdx.x;
+    const long long row = at / (NA_DIM / 32);
+    const int b = (int)(at % (NA_DIM / 32));
+    if (row >= rows) return;
+    const float4* v4 = (const float4*)(x + at * 32);
+    float v[32], top = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float4 f = v4[i];
+        v[4 * i] = f.x; v[4 * i + 1] = f.y; v[4 * i + 2] = f.z; v[4 * i + 3] = f.w;
+    }
+#pragma unroll
+    for (int i = 0; i < 32; ++i) top = fmaxf(top, fabsf(v[i]));
+    const float d = top / 127.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
+    unsigned w[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        w[i] = 0u;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) w[i] |= ((unsigned)(int)roundf(v[4 * i + j] * id) & 255u) << (8 * j);
+    }
+    unsigned char* out = to + row * NA_Q8_ROW;
+    ((uint4*)(out + 32 * b))[0] = make_uint4(w[0], w[1], w[2], w[3]);
+    ((uint4*)(out + 32 * b))[1] = make_uint4(w[4], w[5], w[6], w[7]);
+    ((unsigned short*)(out + NA_DIM))[b] = muse_f2h(d);
+}
+
+// `q` `[rows][NA_HEADS][NA_DIM]` and the caches `[position][NA_DIM]`,
+// binary16, or the caches q8_0. Row `r` is at position `first + r`. `out` `[rows][NA_HEADS]
+// [NA_DIM]`, or with splits `part` `[rows][splits][NA_HEADS][NA_DIM + 2]`:
+// a head's sums, its maximum and its normalizer. grid: (splits, rows).
+template <bool Q8>
+__device__ __forceinline__ void na_attn(
+    const unsigned short* __restrict__ q, const void* __restrict__ kc,
+    const void* __restrict__ vc, const int* __restrict__ sel, float* __restrict__ out,
+    float* __restrict__ part, int first, int budget, float scale) {
+    __shared__ __align__(16) unsigned ks[NA_KEYS * NA_KSTRIDE];
+    __shared__ __align__(16) unsigned vs[NA_VROWS * NA_VSTRIDE];
+    __shared__ int pos[NA_KEYS];
+    __shared__ unsigned ps[2][8 * NA_PSTRIDE];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int g = lane >> 2, tg = lane & 3;
+    const int row = blockIdx.y, splits = gridDim.x;
+    const int visible = first + row + 1;
+    const bool listed = visible > budget;
+    const int count = listed ? budget : visible;
+    const int* list = sel + (long long)row * budget;
+    const int windows = (count + NA_KEYS - 1) / NA_KEYS;
+    const int per = (windows + splits - 1) / splits;
+    const int w0 = blockIdx.x * per, w1 = min(w0 + per, windows);
+
+    // Eight heads of the row, the B operand of `Q K^T`.
+    unsigned qb[NA_DIM / 8];
+    const unsigned* qp = (const unsigned*)(q + ((long long)row * NA_HEADS + warp * 8 + g) * NA_DIM);
+#pragma unroll
+    for (int s = 0; s < NA_DIM / 8; ++s) qb[s] = qp[4 * s + tg];
+    float o[NA_OT][4];
+#pragma unroll
+    for (int t = 0; t < NA_OT; ++t) o[t][0] = o[t][1] = o[t][2] = o[t][3] = 0.0f;
+    float top0 = NA_NEG_INF, top1 = NA_NEG_INF, norm0 = 0.0f, norm1 = 0.0f;
+
+    // A warp stages eight keys of a window: sixteen bytes of a key and of
+    // its value a lane.
+    uint4 kr[8], vr[8];
+    int pr[8];
+    auto load = [&](int w) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int slot = w * NA_KEYS + warp * 8 + i;
+            pr[i] = slot < count ? (listed ? list[slot] : slot) : -1;
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            kr[i] = vr[i] = make_uint4(0u, 0u, 0u, 0u);
+            if (pr[i] >= 0) {
+                kr[i] = na_row<Q8>(kc, pr[i], lane);
+                vr[i] = na_row<Q8>(vc, pr[i], lane);
+            }
+        }
+    };
+    auto store = [&]() {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int slot = warp * 8 + i;
+            *(uint4*)(ks + slot * NA_KSTRIDE + 4 * lane) = kr[i];
+            // Eight dimensions a lane, a binary16 each to its dimension's
+            // row, beside the other key of the pair.
+            unsigned short* vh =
+                (unsigned short*)(vs + ((slot >> 3) * 32 + ((slot >> 1) & 3) * 8) * NA_VSTRIDE +
+                                  lane) + (slot & 1);
+            const unsigned v[4] = {vr[i].x, vr[i].y, vr[i].z, vr[i].w};
+#pragma unroll
+            for (int d = 0; d < 4; ++d) {
+                vh[(2 * d) * 2 * NA_VSTRIDE] = (unsigned short)v[d];
+                vh[(2 * d + 1) * 2 * NA_VSTRIDE] = (unsigned short)(v[d] >> 16);
+            }
+        }
+        if (lane < 8) {
+            int p = pr[0];
+#pragma unroll
+            for (int i = 1; i < 8; ++i) p = lane == i ? pr[i] : p;
+            pos[warp * 8 + lane] = p;
+        }
+    };
+    if (w0 < w1) {
+        load(w0);
+        store();
+    }
+    __syncthreads();
+    for (int w = w0; w < w1; ++w) {
+        const bool more = w + 1 < w1;
+        if (more) load(w + 1);
+        float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int i = 0; i < NA_DIM / 8; ++i)
+            na_mma(s, ks[g * NA_KSTRIDE + 4 * i + tg], ks[(g + 8) * NA_KSTRIDE + 4 * i + tg], qb[i]);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) s[i] *= scale;
+        const bool l0 = pos[g] >= 0, l8 = pos[g + 8] >= 0;
+        const float c0 = na_softmax(s[0], s[2], l0, l8, top0, norm0);
+        const float c1 = na_softmax(s[1], s[3], l0, l8, top1, norm1);
+        // A lane holds two heads of keys g and g + 8; `P V` wants two keys
+        // of head g, twice.
+        unsigned short* ph = (unsigned short*)ps[warp];
+        ph[(2 * tg) * 2 * NA_PSTRIDE + g] = muse_f2h(s[0]);
+        ph[(2 * tg) * 2 * NA_PSTRIDE + g + 8] = muse_f2h(s[2]);
+        ph[(2 * tg + 1) * 2 * NA_PSTRIDE + g] = muse_f2h(s[1]);
+        ph[(2 * tg + 1) * 2 * NA_PSTRIDE + g + 8] = muse_f2h(s[3]);
+        __syncwarp();
+        const unsigned p0 = ps[warp][g * NA_PSTRIDE + tg];
+        const unsigned p1 = ps[warp][g * NA_PSTRIDE + 4 + tg];
+        __syncwarp();
+        const unsigned* v0 = vs + (tg * 8 + g) * NA_VSTRIDE;
+        const unsigned* v1 = v0 + 32 * NA_VSTRIDE;
+#pragma unroll
+        for (int t = 0; t < NA_OT; ++t) {
+            o[t][0] *= c0; o[t][1] *= c1; o[t][2] *= c0; o[t][3] *= c1;
+            na_mma(o[t], v0[2 * t], v0[2 * t + 1], p0);
+            na_mma(o[t], v1[2 * t], v1[2 * t + 1], p1);
+        }
+        __syncthreads();
+        if (more) store();
+        __syncthreads();
+    }
+    const int h0 = warp * 8 + 2 * tg;
+    if (splits == 1) {
+        const float i0 = 1.0f / norm0, i1 = 1.0f / norm1;
+        float* a = out + ((long long)row * NA_HEADS + h0) * NA_DIM;
+#pragma unroll
+        for (int t = 0; t < NA_OT; ++t) {
+            a[16 * t + g] = o[t][0] * i0;
+            a[NA_DIM + 16 * t + g] = o[t][1] * i1;
+            a[16 * t + g + 8] = o[t][2] * i0;
+            a[NA_DIM + 16 * t + g + 8] = o[t][3] * i1;
+        }
+    } else {
+        const int width = NA_DIM + 2;
+        float* a = part + (((long long)row * splits + blockIdx.x) * NA_HEADS + h0) * width;
+#pragma unroll
+        for (int t = 0; t < NA_OT; ++t) {
+            a[16 * t + g] = o[t][0];
+            a[width + 16 * t + g] = o[t][1];
+            a[16 * t + g + 8] = o[t][2];
+            a[width + 16 * t + g + 8] = o[t][3];
+        }
+        if (g == 0) {
+            a[NA_DIM] = top0;
+            a[NA_DIM + 1] = norm0;
+            a[width + NA_DIM] = top1;
+            a[width + NA_DIM + 1] = norm1;
+        }
+    }
+}
+
+#define NA_ENTRY(name, q8)                                                                      \
+    extern "C" __global__ void __launch_bounds__(64) name(                                     \
+        const unsigned short* __restrict__ q, const void* __restrict__ kc,                     \
+        const void* __restrict__ vc, const int* __restrict__ sel, float* __restrict__ out,     \
+        float* __restrict__ part, int first, int budget, float scale) {                        \
+        na_attn<q8>(q, kc, vc, sel, out, part, first, budget, scale);                          \
+    }
+NA_ENTRY(nemo_attn, false)
+NA_ENTRY(nemo_attn_q8, true)
+
+// The splits of each row and head put together, in split order: a thread a
+// dimension. grid: (NA_HEADS, rows).
+extern "C" __global__ void __launch_bounds__(NA_DIM) nemo_attn_combine(
+    const float* __restrict__ part, float* __restrict__ out, int splits) {
+    const long long row = blockIdx.y;
+    const int head = blockIdx.x, width = NA_DIM + 2;
+    const float* p = part + (row * splits * NA_HEADS + head) * width;
+    const long long step = (long long)NA_HEADS * width;
+    float top = NA_NEG_INF;
+    for (int s = 0; s < splits; ++s) top = fmaxf(top, p[s * step + NA_DIM]);
+    float sum = 0.0f, norm = 0.0f;
+    for (int s = 0; s < splits; ++s) {
+        const float m = p[s * step + NA_DIM];
+        if (m == NA_NEG_INF) continue;
+        const float c = expf(m - top);
+        sum += c * p[s * step + threadIdx.x];
+        norm += c * p[s * step + NA_DIM + 1];
+    }
+    out[(row * NA_HEADS + head) * NA_DIM + threadIdx.x] = sum / norm;
+}

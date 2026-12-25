@@ -120,8 +120,10 @@ impl ChatTemplate {
                 }
             }
         }
-        let least_effort = source
-            .contains("reasoning_effort_map = {'low'")
+        // Muse-Glimmer's table of levels, and Mistral's list of them.
+        let least_effort = ["reasoning_effort_map = {'low'", "effort not in ['low'"]
+            .iter()
+            .any(|levels| source.contains(levels))
             .then_some("low");
         let names_no_think = source.contains(&format!("'{NO_THINK}'"));
         let effort_off = (source.contains("reasoning_effort")
@@ -218,6 +220,9 @@ impl ChatTemplate {
         let Ok(rendered) = self.render_at(&conversation, true, None) else {
             return CallSyntax::Xml;
         };
+        if rendered.contains("[TOOL_CALLS]probe[ARGS]{") {
+            return CallSyntax::Json;
+        }
         let suffix = rendered
             .split_once("probe<arg_key")
             .and_then(|(_, rest)| rest.split_once(">key<"))
@@ -304,7 +309,7 @@ impl ChatTemplate {
         let shape = Shape {
             named_results: self.names_tool_results,
             image_parts: self.image_parts,
-            verbatim: matches!(*self.call_syntax, CallSyntax::ArgTags(_)),
+            verbatim: self.call_syntax.is_verbatim(),
         };
         let messages = messages(conversation, shape);
         let tools: Vec<&Value> = conversation

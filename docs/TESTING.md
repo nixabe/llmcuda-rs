@@ -592,6 +592,30 @@ tokens of a text, of which the last 256 of every 2,048 are read eight at a
 time and compared as distributions with a reference run. A run of the same
 build is 0.000 from its reference at every position.
 
+## Hy4.1-flash's images
+
+| Test | What it asserts | Needs |
+| --- | --- | --- |
+| `llmcuda-model` `hy4_vision` unit tests | The projector's metadata and all of its tensors, an image's tokens by its size, bounds that no size gets past | nothing, and the projector for the published file's |
+| `llmcuda-kernels` `hy4_vision` unit tests | Sizes, the position grid, the activation, the newline rows | nothing |
+| `llmcuda-kernels` `hy4_vision_golden` | The reference against llama.cpp on the same images: the grid of a sweep of sizes, exactly; the resized and normalized patches, bit for bit; with llama.cpp's activation, the embedding, every block and the projector on llama.cpp's own input to each | `LLMCUDA_HY4_VISION_GOLDEN_DIR` and `LLMCUDA_HY4_MMPROJ`; SKIPS without them |
+| `llmcuda-engine` `hy4_trunk_differential` (`an_image_s_rows_*`, `a_tower_s_rows_*`) | Rows put over the embeddings they stand for and nothing beside them; the projector's norm | a device |
+| `llmcuda-engine` `hy4_vision` | The tower on a device against the reference, on images of three shapes | a device and the projector; SKIPS without them |
+| `llmcuda-engine` `hy_v4_flash::images` unit tests | The publisher's positions worked out by hand; what a pass that cuts an image reads of it | nothing |
+| `llmcuda-server` `a_hy4_image_has_a_column_of_newlines` | The prompt has as many placeholders as the image has rows | nothing |
+| `llmcuda-engine` `hy4_serve` | With the texts [below](#hy41-flashs-drafter-dfly21), prompts with images: drafted as plain; another picture under the same tokens is not resumed; a second turn with a second picture resumes the first; on from a checkpoint inside a picture | as below, and the projector |
+
+llama.cpp's capture is made by `tools/oracle/capture_hy4_vision.cpp`, from the
+projector with its matrices widened to F32 (`tools/oracle/widen_gguf.cpp`).
+llama.cpp rounds the input of a Q8_0 product to eight bits, and that alone is
+1e-4 of cosine a block; on the widened file the blocks agree to 2.3e-6 of the
+largest value and the projector, whose convolution llama.cpp does in binary16,
+to 4.1e-3. The commands are in the test's module documentation.
+
+**No reference that runs here has the publisher's activation, window and
+n-grams with images**, so the whole model on an image is compared with nothing:
+its parts are, and its answers were read.
+
 ## Hy4.1-flash's drafter (DFly2.1)
 
 | Test | What it asserts | Needs |
@@ -602,7 +626,7 @@ build is 0.000 from its reference at every position.
 | `llmcuda-cuda` `hy4_dfly_differential` | The drafter's own kernels over random weights: a block's attention at ten cuts of the target's history, 32 and 16 heads, both cache formats, NaN in what a draft must not see; the rows between products; seven tokens chosen one after another, over the whole vocabulary and over two halves | a device |
 | `llmcuda-engine` `hy4_dfly` | A whole draft with the published weights over a random target of the model's sizes: every token the reference's, shorter blocks the beginning of the longest to the bit; on one card, on two alike, and shared by two. `--ignored` times it | a device, two for the shared halves, and `LLMCUDA_HY4_DRAFTER` in Q8_0; SKIPS without them |
 
-| `llmcuda-engine` `hy4_serve` | A drafted text is the plain one, greedy and drawn, after a resume, after going back, and over the position of a checkpoint, in fewer steps. One engine has both: a request drafts when it is served alone, and does not beside another. Both go on from a sequence that a request before them left, so that they read the prompt in the same passes; wide ones round otherwise than narrow ones | two devices, the model and the drafter; SKIPS without them |
+| `llmcuda-engine` `hy4_serve` | A drafted text is the plain one, greedy and drawn, with images and without, after a resume, after going back, and over the position of a checkpoint, in fewer steps. One engine has both: a request drafts when it is served alone, and does not beside another. Both go on from a sequence that a request before them left, so that they read the prompt in the same passes; wide ones round otherwise than narrow ones | two devices, the model, the drafter and the projector; SKIPS without them |
 
 The drafter's GGUF is made by `tools/convert/hy4_dfly.py`. How often a draft
 is kept is not a test's to say: `bench_hy4_dfly` measures it.

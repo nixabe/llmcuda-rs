@@ -348,7 +348,7 @@ code, `llmcuda_model::Features`; this is its outline, and
 | `inkling2_loop` | Inkling 2 Mini | text, images | text, images | snapshots |
 | `qwen4exp` | Qwen4-35B-A3B | text, images | text, images (not yet run there) | snapshots on CUDA, checkpoints on HIP |
 | `muse-glimmer` | Muse Glimmer 1.5 30B | text, images, video | text, images | checkpoints |
-| `hy_v4_flash` | Hy4.1-flash | text, over several cards | — | checkpoints |
+| `hy_v4_flash` | Hy4.1-flash | text, images, over several cards | — | checkpoints |
 | `nemochonk` | NemoChonk Nano 95B A7B | text | — | checkpoints |
 
 *Snapshots* are in host memory and any card of the backend can resume them;

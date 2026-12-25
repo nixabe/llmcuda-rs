@@ -44,7 +44,7 @@ speaks the OpenAI and Anthropic APIs.
 | [Qwen4-35B-A3B](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | `UD-Q4_K_M`; AMD: `UD-IQ2_S` | ✓ | ✓ |
 | [Muse Glimmer 1.5 30B](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) | `UD-Q4_K_XL`; AMD: `UD-IQ3_M` | ✓ | ✓ |
 | [Inkling 2 Mini](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) | `UD-Q4_K_XL`, `UD-Q8_K_XL`; AMD: [a 2-bit requant](docs/MODEL.md#fitting-256k-positions-in-16-gib) | ✓ | ✓ |
-| [Hy4.1-flash](https://huggingface.co/Xylolabs/Hy4.1-flash-GGUF) (text only, over two cards) | `IQ3_S` | ✓ | |
+| [Hy4.1-flash](https://huggingface.co/Xylolabs/Hy4.1-flash-GGUF) (over two cards) | `IQ3_S` | ✓ | |
 | [NemoChonk Nano 95B A7B](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF) (text only) | `IQ3_S` | ✓ | |
 | [Clef-Flash](https://huggingface.co/ggml-org/Clef-Flash-GGUF) (decision model, not chat) | `Q8_0` | ✓ | |
 
@@ -89,14 +89,14 @@ Common options are `-c` for the context each card holds, `-s` for how many
 requests share it, and `--mmproj` for image input. Every option can also be
 set by an environment variable; [docs/CLI.md](docs/CLI.md) has them all.
 
-The two largest models have settings of their own for one conversation of
-1,048,576 tokens. Hy4.1-flash needs two cards and some 40 GiB of host memory,
-NemoChonk one card:
+The two largest models have settings of their own for one long conversation:
+Hy4.1-flash with 614,400 tokens and images, on two cards and some 40 GiB of
+host memory, and NemoChonk with 1,048,576 on one card:
 
 ```sh
 llmcuda -m Hy4.1-flash-IQ3_S-00001-of-00002.gguf --split-mode tensor --split-cards 2 \
-  -c 1048576 -s 1 -ctk q8_0 -ctv q8_0 --cache-ram 4GiB \
-  --engram mmap --engram-preload --engram-lock
+  -c 614400 -s 1 --cache-ram 4GiB --engram mmap --engram-preload --engram-lock \
+  --mmproj mmproj-Hy4.1-flash-Q8_0.gguf
 
 llmcuda -m NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf \
   -c 1048576 -s 1 -ctk q8_0 -ctv q8_0 -pc 2048
@@ -105,7 +105,7 @@ llmcuda -m NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf \
 `--engram-lock` needs an unlimited `ulimit -l` (Docker: `--ulimit memlock=-1`);
 without it the table can be pushed out of memory by other programs.
 [docs/MODEL.md](docs/MODEL.md#hy41-flash-hy_v4_flash) says what each option is
-for, and how to add Hy4.1-flash's drafter.
+for, how to add Hy4.1-flash's drafter, and how to get its full 1,048,576 tokens.
 
 There is also a [container](docs/DOCKER.md) for NVIDIA hosts
 (`docker compose up --build`) and the [desktop app](docs/GUI.md)

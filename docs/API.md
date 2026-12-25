@@ -400,11 +400,12 @@ message's own content, and a `function_call_output` whose `output` is a list
 of content parts rather than a string. In a system or assistant message an
 image is refused rather than dropped.
 
-Each image renders into the prompt as the model's own
-`<|vision_start|><|image_pad|><|vision_end|>` markup at the position of its
-content part, and occupies up to `--image-max-tokens` prompt tokens
-(default 1024) once encoded — a 512×512 image costs 256. Those tokens count
-toward context and admission like any others, and
+Each image renders into the prompt as the model's own markup at the position
+of its content part (Qwen's is `<|vision_start|><|image_pad|><|vision_end|>`),
+and occupies up to `--image-max-tokens` prompt tokens (default 1024) once
+encoded — a 512×512 image costs 256, and 272 on `hy_v4_flash`, which ends
+each line of an image with a token of its own. Those tokens count toward
+context and admission like any others, and
 `/v1/messages/count_tokens` prices them without running the encoder.
 
 Without `--mmproj`, an image part is refused with a 400 that names the flag.

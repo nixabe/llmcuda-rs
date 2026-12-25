@@ -1723,33 +1723,39 @@ behind it of each sliding layer: 16.9 MiB. The sparse layers' caches stay
 where they are, and going back in them is forgetting the rows past the
 position.
 
-## One sequence of a million
+## One long conversation
 
-The trained context fits two cards of 48 GB under a tensor split, with q8_0
-caches and the drafter:
+One slot of 614,400 tokens on two cards of 48 GB, with images, the drafter and
+the caches as they are computed:
 
 ```sh
 llmcuda -m Hy4.1-flash-IQ3_S-00001-of-00002.gguf --split-mode tensor --split-cards 2 \
-  -c 1048576 -s 1 -ctk q8_0 -ctv q8_0 --cache-ram 4GiB \
-  --engram mmap --engram-preload --engram-lock \
+  -c 614400 -s 1 --cache-ram 4GiB --engram mmap --engram-preload --engram-lock \
+  --mmproj mmproj-Hy4.1-flash-Q8_0.gguf \
   --spec-type spec-dflash --spec-draft-model Hy4.1-flash-DFly2.1-Q8_0.gguf --spec-draft-n-max 7
 ```
 
 - `--split-mode tensor` decodes a token sooner, `layer` reads long prompts
   faster ([CLI.md](CLI.md#one-model-on-several-cards)).
-- The q8_0 caches are what makes room: binary16 ones do not fit this length
-  under a tensor split.
+- **The caches are in binary16**, the default. `-ctk q8_0 -ctv q8_0` is as fast
+  to 1% and a little less exact
+  ([BENCHMARKS.md](BENCHMARKS.md#binary16-caches-or-q8_0)): it is for lengths
+  that binary16 does not fit.
+- **All 1,048,576 positions it was trained for** fit with `-c 1048576 -ctk q8_0
+  -ctv q8_0`, images and drafter included. In binary16 the most is some
+  700,000 with both, and 850,000 with neither.
 - **The host needs some 40 GiB of memory to spare**, 33.2 of them the n-gram
   table. `--cache-ram 4GiB` bounds the checkpoints, which left alone take
-  16.9 GiB at this length.
+  9.9 GiB at this length and 16.9 at the longest.
 - `--engram-lock` needs a limit of locked memory that allows the table
   (`ulimit -l unlimited`, Docker's `--ulimit memlock=-1`). Without the option
   the server runs, and slows to the disk's pace when something else pushes the
   table out of the page cache.
-- The last line is the drafter, and may be left out.
+- The third line is for [images](#images) and the last is the
+  [drafter](#drafting-dfly21). Either may be left out.
 
-What a prompt that long takes and returns, and what other settings fit, is in
-[BENCHMARKS.md](BENCHMARKS.md#one-sequence-of-1048576).
+What prompts that long take and return, and what other settings fit, is in
+[BENCHMARKS.md](BENCHMARKS.md#one-long-sequence).
 
 ## Drafting (DFly2.1)
 
@@ -1807,6 +1813,44 @@ that was chosen is in
 Only a sequence decoding alone drafts. Tested: [the reference, the kernels,
 whole drafts and the served text](TESTING.md#hy41-flashs-drafter-dfly21).
 
+## Images
+
+`--mmproj mmproj-Hy4.1-flash-Q8_0.gguf`, the projector beside the weights,
+0.83 GiB on the first card and some 0.25 GiB of work beside it. The tower is
+Qwen3-VL's in form, 27 blocks of 1,152 in cells of 2 by 2 patches; behind it a
+convolution halves lines and columns, two matrices bring a cell to the model's
+3,072, and **every line ends in a learned newline row**. So an image of `w` by
+`h` patches is `(w / 2 + 1) * (h / 2)` tokens: one of 512 by 512 pixels is 272,
+one of 1,024 by 1,024 is 1,056. `--image-max-tokens` counts them without the
+newlines.
+
+**Where the publisher's code and llama.cpp part, the engine follows the
+publisher** (SGLang's `models/hunyuan_v4_flash.py`, `models/hunyuan_v4_vl.py`
+and `multimodal/processors/hy_v4_vl.py`). They part in four things, none of
+which text has:
+
+| | The publisher, and the engine | llama.cpp at `79513e8` |
+| --- | --- | --- |
+| A sliding layer's window | the last 512 tokens, an image's among them | 512 of rotary time, in which an image is as long as its longer side |
+| The n-grams of a token after an image | hash the token that the image stands under | hash the padding token |
+| The activation in the tower's blocks | GELU by the error function | its `tanh` form |
+| An image's size | 32 pixels a cell, half rounded to even, up to 4,096 cells | 2,116 cells unless told otherwise |
+
+Both agree on the rest. The image has rotary positions of a time, a line and a
+column, the newline one column past its line, and the text after it goes on
+from the larger of its lines and columns. An image's rows have no n-gram
+embedding.
+
+The tower runs when the request is admitted, and its rows wait in host memory:
+a pass gathers them there with its token embeddings and the n-gram rows, on
+every card. So a chunk may begin or end inside an image, and so may what a
+later turn resumes. A resident sequence remembers where its images stand and a
+digest of each, and only a prompt with the same ones goes on from behind them.
+Requests with images draft like any others; the drafter reads the model's
+caches and has no need to know.
+
+What was checked is in [TESTING.md](TESTING.md#hy41-flashs-images).
+
 ## Text
 
 What the server does with this model's text: its tokenizer, template, tool
@@ -1837,7 +1881,8 @@ turn; those were read, not compared with another server's.
   (`llmcuda_grammar::CallSyntax::ArgTags`).
 - **Images**: the template writes
   `<｜hy_image▁start:opensource｜><｜hy_image▁pad:opensource｜><｜hy_image▁end:opensource｜>`
-  for one, and the pad stands for its embeddings.
+  for one, and the pad stands for [its rows](#images), as many times as it has
+  them.
 
 What checks it is in [TESTING.md](TESTING.md#hy41-flashs-text).
 
@@ -1848,7 +1893,8 @@ What checks it is in [TESTING.md](TESTING.md#hy41-flashs-text).
 - **Serving**: chunked prefill, decode, drafting, and prefix reuse by
   checkpoints, as `muse-glimmer`'s; under a layer split a prompt's pieces go
   through the cards as a pipeline.
-- **Not done**: images (`--mmproj`), HIP, and any drafter but DFly2.1.
+- **Images**, by `--mmproj`, with drafting or without.
+- **Not done**: video, `--mmproj-on-demand`, HIP, and any drafter but DFly2.1.
 
 # NemoChonk Nano 95B A7B (`nemochonk`)
 

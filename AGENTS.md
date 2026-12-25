@@ -29,9 +29,9 @@ model at its expense is a regression. `docs/MODEL.md` has the delta.
 Nine architectures are served in all; `llmcuda_model::ARCHITECTURES` is the
 list and `Features` says what each takes on each backend. Besides those above
 they are `k2-horizon`, `clef` (a decision model, not chat) and two large
-low-bit mixtures, on CUDA alone and text only: `hy_v4_flash` (Hy4.1-flash, the
-one model split over several cards, with a 33 GiB n-gram table in host memory)
-and `nemochonk` (NemoChonk Nano 95B A7B, on one card). Those two have forwards
+low-bit mixtures, on CUDA alone: `hy_v4_flash` (Hy4.1-flash, the one model
+split over several cards, with a 33 GiB n-gram table in host memory) and
+`nemochonk` (NemoChonk Nano 95B A7B, on one card and text only). Those two have forwards
 of their own and share kernels with others: `moe_low` is both's, and `hgemm`
 most models'. Test a change to a shared kernel on every model that runs it.
 

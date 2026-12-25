@@ -195,3 +195,55 @@ fn the_decode_products_match_the_exact_ones() {
         }
     }
 }
+
+#[test]
+fn a_matrix_in_binary16_is_its_values_rounded_once() {
+    let Some((ctx, stream)) = device() else {
+        return;
+    };
+    let nemo = NemoKernels::new(&ctx).unwrap();
+    let grids = codebooks(&stream);
+    let mut rng = Xorshift64Star::new(47);
+    let (n, k) = (40, 768);
+    // All of it, some rows of its middle, and none.
+    for rows in [0..n, 11..30, 5..5] {
+        let check = |w: NemoWeight<'_>, values: &[f32], name: &str| {
+            let mut out = Cuda::alloc_zeros::<u16>(&stream, n * k).unwrap();
+            nemo.half(&stream, w, rows.clone(), &mut out, n, k).unwrap();
+            let got = Cuda::download(&stream, &out).unwrap();
+            let want = values[rows.start * k..rows.end * k].iter();
+            for (i, (g, v)) in got.iter().zip(want).enumerate() {
+                let (g, v) = (half::f16::from_bits(*g).to_f32(), round_through_f16(*v));
+                assert_eq!(g, v, "{name} {rows:?}: weight {i}");
+            }
+            assert!(got[rows.len() * k..].iter().all(|&v| v == 0), "{name}");
+        };
+        for format in LowBit::ALL {
+            let (bytes, values) = low_bit(format, n, k, &mut rng);
+            let planes = Cuda::upload(&stream, &format.planes(&bytes, n, k)).unwrap();
+            let w = NemoWeight::LowBit {
+                format,
+                bytes: &planes,
+                codebooks: &grids,
+            };
+            check(w, &values, &format!("{format:?}"));
+        }
+        let q: Vec<i8> = (0..n * k).map(|_| rng.next_u64() as i8).collect();
+        let scales: Vec<half::f16> = (0..n * k / 32)
+            .map(|_| half::f16::from_f32(rng.next_f32_range(1e-4, 1e-2)))
+            .collect();
+        let values: Vec<f32> = q
+            .iter()
+            .enumerate()
+            .map(|(i, q)| f32::from(*q) * scales[i / 32].to_f32())
+            .collect();
+        let bits: Vec<u16> = scales.iter().map(|s| s.to_bits()).collect();
+        let q = Cuda::upload(&stream, &q).unwrap();
+        let scales = Cuda::upload(&stream, &bits).unwrap();
+        let w = NemoWeight::Q8_0 {
+            q: &q,
+            scales: &scales,
+        };
+        check(w, &values, "Q8_0");
+    }
+}

@@ -185,6 +185,45 @@ NEMO_GEMV_SET(iq3xxs, LB_IQ3XXS)
 NEMO_GEMV_SET(iq3s, LB_IQ3S)
 NEMO_GEMV_SET(q8, NEMO_Q8)
 
+// Rows `row0 ..` of a matrix `[n_rows][k]` as binary16, `[..][k]`, for a
+// library GEMM to contract: a code times its step is exact in fp32, and is
+// rounded once, as `hgemm` rounds it (which leaves a format's power of two
+// to its sums). A thread sixteen adjacent weights of the `count` sixteens.
+// grid: (ceil(count / 256)).
+template <int F>
+__device__ __forceinline__ void nemo_half(const unsigned char* __restrict__ w,
+                                          const unsigned char* __restrict__ aux,
+                                          unsigned short* __restrict__ out, long long row0,
+                                          long long count, int n_rows, int k) {
+    const long long i = (long long)blockIdx.x * 256 + threadIdx.x;
+    if (i >= count) return;
+    const int per = k >> 4, at = (int)(i % per);
+    unsigned c[4];
+    float step;
+    nemo_codes<F>(w, aux, n_rows, k, row0 + i / per, at >> 1, at & 1, c, step);
+    unsigned h[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const unsigned v = c[j >> 1] >> (16 * (j & 1));
+        const unsigned lo = muse_f2h((float)(signed char)v * step);
+        h[j] = lo | (unsigned)muse_f2h((float)(signed char)(v >> 8) * step) << 16;
+    }
+    uint4* o = (uint4*)(out + 16 * i);
+    o[0] = make_uint4(h[0], h[1], h[2], h[3]);
+    o[1] = make_uint4(h[4], h[5], h[6], h[7]);
+}
+#define NEMO_HALF(NAME, F)                                                                    \
+    extern "C" __global__ void __launch_bounds__(256) nemo_half_##NAME(                       \
+        const unsigned char* w, const unsigned char* aux, unsigned short* out,                \
+        long long row0, long long count, int n_rows, int k) {                                 \
+        nemo_half<F>(w, aux, out, row0, count, n_rows, k);                                    \
+    }
+NEMO_HALF(iq2xxs, LB_IQ2XXS)
+NEMO_HALF(iq2s, LB_IQ2S)
+NEMO_HALF(iq3xxs, LB_IQ3XXS)
+NEMO_HALF(iq3s, LB_IQ3S)
+NEMO_HALF(q8, NEMO_Q8)
+
 // y[r][n] = sum_k x[r][k] * w[n][k] in fp32 for a float matrix: bf16 (BF) or
 // fp32. A warp an output row, a lane every thirty-second four adjacent
 // weights. `k % 128 == 0`. grid: (ceil(n_rows / 8), rows); block: eight

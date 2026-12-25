@@ -26,6 +26,8 @@ pub struct NemoKernels {
     pub(super) quant22: CudaFunction,
     /// By format (the four of `LowBit`, then Q8_0), then by rows.
     pub(super) gemv: [[CudaFunction; GEMV_MAX_ROWS]; 5],
+    /// By format, as `gemv`.
+    pub(super) half: [CudaFunction; 5],
     pub(super) gemv_bf16: CudaFunction,
     pub(super) gemv_f32: CudaFunction,
     pub(super) fan_out: CudaFunction,
@@ -80,6 +82,13 @@ impl NemoKernels {
                 gemv("iq3xxs")?,
                 gemv("iq3s")?,
                 gemv("q8")?,
+            ],
+            half: [
+                k("nemo_half_iq2xxs")?,
+                k("nemo_half_iq2s")?,
+                k("nemo_half_iq3xxs")?,
+                k("nemo_half_iq3s")?,
+                k("nemo_half_q8")?,
             ],
             gemv_bf16: k("nemo_gemv_bf16")?,
             gemv_f32: k("nemo_gemv_f32")?,

@@ -1,5 +1,6 @@
 //! A matrix times a few rows.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use llmcuda_backend::{Backend, KernelLaunch, PushArg};
@@ -33,6 +34,38 @@ pub enum NemoWeight<'a> {
         q: &'a CudaSlice<i8>,
         scales: &'a CudaSlice<u16>,
     },
+}
+
+impl<'a> NemoWeight<'a> {
+    /// The place of its kernels, once it is known to hold `[n_rows][k]`.
+    fn format(self, n_rows: usize, k: usize) -> Result<usize, InklingError> {
+        match self {
+            Self::LowBit {
+                format,
+                bytes,
+                codebooks,
+            } => {
+                let size = n_rows * (k / 256) * format.block_bytes();
+                need("low-bit weights", bytes.len(), size)?;
+                need("codebooks", codebooks.len(), CODEBOOK_WORDS)?;
+                Ok(format as usize)
+            }
+            Self::Q8_0 { q, scales } => {
+                need("q8_0 weights", q.len(), n_rows * k)?;
+                need("q8_0 scales", scales.len(), n_rows * k / 32)?;
+                Ok(4)
+            }
+        }
+    }
+
+    fn push(self, l: &mut <Cuda as Backend>::Launch<'a>) {
+        match self {
+            Self::LowBit {
+                bytes, codebooks, ..
+            } => l.arg(bytes).arg(codebooks),
+            Self::Q8_0 { q, scales } => l.arg(q).arg(scales),
+        };
+    }
 }
 
 impl NemoKernels {
@@ -91,34 +124,13 @@ impl NemoKernels {
         }
         need("gemv planes", planes.elements, rows * k)?;
         need("gemv y", y.len(), rows * n_rows)?;
-        let format = match w {
-            NemoWeight::LowBit {
-                format,
-                bytes,
-                codebooks,
-            } => {
-                let size = n_rows * (k / 256) * format.block_bytes();
-                need("gemv low-bit weights", bytes.len(), size)?;
-                need("gemv codebooks", codebooks.len(), CODEBOOK_WORDS)?;
-                format as usize
-            }
-            NemoWeight::Q8_0 { q, scales } => {
-                need("gemv q8_0 weights", q.len(), n_rows * k)?;
-                need("gemv q8_0 scales", scales.len(), n_rows * k / 32)?;
-                4
-            }
-        };
+        let format = w.format(n_rows, k)?;
         if rows == 0 || n_rows == 0 {
             return Ok(());
         }
         let (n_i, k_i) = (n_rows as i32, k as i32);
         let mut l = Cuda::launch(stream, &self.gemv[format][rows - 1]);
-        match w {
-            NemoWeight::LowBit {
-                bytes, codebooks, ..
-            } => l.arg(bytes).arg(codebooks),
-            NemoWeight::Q8_0 { q, scales } => l.arg(q).arg(scales),
-        };
+        w.push(&mut l);
         l.arg(&planes.hi)
             .arg(&planes.mid)
             .arg(&planes.lo)
@@ -131,6 +143,39 @@ impl NemoKernels {
         // of it; it reads those rows of `w` and every activation row, and
         // writes their columns of `y`, inside the lengths checked above.
         unsafe { l.launch(cfg((grid, 1, 1), 32 * WARPS as u32, 0)) }?;
+        Ok(())
+    }
+
+    /// Rows `rows` of a matrix `[n_rows][k]` as binary16, `[..][k]` from the
+    /// start of `out`, each weight rounded once, for a library GEMM to
+    /// contract. `k` is a multiple of 256.
+    pub fn half(
+        &self,
+        stream: &Arc<CudaStream>,
+        w: NemoWeight<'_>,
+        rows: Range<usize>,
+        out: &mut CudaSlice<u16>,
+        n_rows: usize,
+        k: usize,
+    ) -> Result<(), InklingError> {
+        if !k.is_multiple_of(256) || rows.end > n_rows {
+            return Err(InklingError::Shape("rows of whole superblocks it has"));
+        }
+        let format = w.format(n_rows, k)?;
+        need("half out", out.len(), rows.len() * k)?;
+        let count = rows.len() * k / 16;
+        if count == 0 {
+            return Ok(());
+        }
+        let (row0, count_i) = (rows.start as i64, count as i64);
+        let (n_i, k_i) = (n_rows as i32, k as i32);
+        let mut l = Cuda::launch(stream, &self.half[format]);
+        w.push(&mut l);
+        l.arg(&mut *out).arg(&row0).arg(&count_i);
+        l.arg(&n_i).arg(&k_i);
+        // SAFETY: a thread sixteen weights of the rows, which the matrix
+        // has, and as many of `out`, both checked above.
+        unsafe { l.launch(cfg((count.div_ceil(256), 1, 1), 256, 0)) }?;
         Ok(())
     }
 

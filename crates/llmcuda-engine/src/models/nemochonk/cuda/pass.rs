@@ -19,8 +19,9 @@ use super::mixer::{MixerPass, MixerPlan};
 use super::model::{Layer, Mixer, NemoModel, Read};
 use super::scratch::{Layout, Part, Scratch};
 use super::state::NemoState;
-use super::weights::{Input, InputPlan, Products, is_narrow};
+use super::weights::{Input, InputPlan, Products, by_library, is_narrow};
 use super::{NemoError, Res, err};
+use crate::device::cuda::library::LibraryGemm;
 
 /// What a pass shows of itself as it runs: a node's name, its layer, and
 /// its rows. `l_out` is the three streams after a layer, `[rows][3]
@@ -44,6 +45,8 @@ pub struct NemoPass {
     /// The head's input.
     last: Input,
     fp32: Fp32Gemm,
+    /// For passes wide enough for it.
+    library: Option<LibraryGemm>,
     embeddings: Vec<f32>,
 }
 
@@ -127,6 +130,11 @@ impl Plan {
     }
 }
 
+/// The matrices a wide pass contracts with through the library.
+fn library_shapes(dims: &Dims) -> Vec<(usize, usize, usize)> {
+    dims.matrices().filter_map(by_library).collect()
+}
+
 /// What follows a block's write to the streams.
 enum Then<'a> {
     /// The mixer of a layer, and its routed experts.
@@ -159,13 +167,14 @@ impl NemoPass {
             routed: plan.routed.make(stream)?,
             last: plan.last.make(stream)?,
             fp32: Fp32Gemm::new(stream, width, dims.experts.num_experts, dims.hidden)?,
+            library: LibraryGemm::new(stream, width, &library_shapes(&dims)).map_err(err)?,
             embeddings: Vec::with_capacity(width * dims.hidden),
         })
     }
 
     /// Device bytes such a pass takes, on a card of `sms` shader modules:
-    /// its scratch, the experts' buffers and the picked positions. A narrow
-    /// pass's planes, under a megabyte, are not counted.
+    /// its scratch, the experts' buffers, the picked positions and the
+    /// library's. A narrow pass's planes, under a megabyte, are not counted.
     pub(in crate::models::nemochonk) fn bytes_for(
         config: &ModelConfig,
         nemo: &NemoConfig,
@@ -176,7 +185,8 @@ impl NemoPass {
         let dims = Dims::new(config, nemo)?;
         let plan = Plan::new(&dims, width, capacity, sms);
         let experts = LowBuffers::bytes_for(&dims.experts, width).map_err(err)?;
-        Ok(plan.layout.bytes() + plan.mixer.own_bytes() + experts)
+        let library = LibraryGemm::bytes(width, &library_shapes(&dims));
+        Ok(plan.layout.bytes() + plan.mixer.own_bytes() + experts + library)
     }
 
     /// Rows of the widest pass.
@@ -328,6 +338,7 @@ impl NemoPass {
             model,
             scratch: &self.scratch,
             fp32: &mut self.fp32,
+            library: &mut self.library,
             workspace: &self.parts.workspace,
             rows,
         };
@@ -363,6 +374,7 @@ impl NemoPass {
             model,
             scratch: &self.scratch,
             fp32: &mut self.fp32,
+            library: &mut self.library,
             workspace: &self.parts.workspace,
             rows,
         };
@@ -388,6 +400,7 @@ impl NemoPass {
                 model,
                 scratch: &self.scratch,
                 fp32: &mut self.fp32,
+                library: &mut self.library,
                 workspace: &self.parts.workspace,
                 rows,
             };

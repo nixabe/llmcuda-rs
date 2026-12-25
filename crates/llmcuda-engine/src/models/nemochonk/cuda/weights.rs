@@ -1,6 +1,7 @@
 //! A matrix in the format its products read, and the products.
 
 use core::mem::ManuallyDrop;
+use core::ops::Range;
 use std::sync::Arc;
 
 use cudarc::driver::{CudaSlice, CudaStream};
@@ -13,6 +14,7 @@ use super::fp32::Fp32Gemm;
 use super::model::NemoModel;
 use super::scratch::{Layout, Part, Scratch};
 use super::{Res, err};
+use crate::device::cuda::library::{self, LibraryGemm};
 
 /// A matrix's elements on the device.
 pub(super) enum Format {
@@ -27,6 +29,30 @@ pub(super) enum Format {
     /// bf16, and the power of two that takes it into binary16.
     Bf16(CudaSlice<u8>, i32),
     F32(CudaSlice<f32>),
+}
+
+/// The elements of a matrix of a block format, as the kernels that contract
+/// with it alone take them.
+#[derive(Clone, Copy)]
+enum Blocks<'a> {
+    Nemo(NemoWeight<'a>),
+    Muse(MuseWeight<'a>),
+}
+
+impl Format {
+    fn blocks<'a>(&'a self, model: &'a NemoModel) -> Option<Blocks<'a>> {
+        Some(match self {
+            Self::LowBit(format, bytes) => Blocks::Nemo(NemoWeight::LowBit {
+                format: *format,
+                bytes,
+                codebooks: &model.codebooks,
+            }),
+            Self::Q8_0(q, scales) => Blocks::Nemo(NemoWeight::Q8_0 { q, scales }),
+            Self::Q4K(bytes) => Blocks::Muse(MuseWeight::Q4K(bytes)),
+            Self::Iq4Xs(bytes) => Blocks::Muse(MuseWeight::Iq4Xs(bytes)),
+            Self::Bf16(..) | Self::F32(_) => return None,
+        })
+    }
 }
 
 /// A matrix `[rows][k]`.
@@ -91,12 +117,26 @@ impl Input {
     }
 }
 
+/// Most weights that a wide product has in binary16 at a time.
+const HALVES: usize = 9216 * 3072;
+/// Narrowest side of a matrix that goes through the library: below it are
+/// the bf16 matrices, whose products are over before a conversion would be.
+const LEAST_SIDE: usize = 768;
+
+/// How a matrix goes through the library: rows, columns, and the stacks of
+/// rows it is converted in; `None` for one that does not.
+pub(super) fn by_library((rows, k): (usize, usize)) -> Option<(usize, usize, usize)> {
+    let parts = (rows * k).div_ceil(HALVES).next_power_of_two();
+    (rows.min(k) >= LEAST_SIDE).then_some((rows, k, parts))
+}
+
 /// Contracts a pass's rows with matrices, on the products its width takes.
 pub(super) struct Products<'a> {
     pub(super) stream: &'a Arc<CudaStream>,
     pub(super) model: &'a NemoModel,
     pub(super) scratch: &'a Scratch,
     pub(super) fp32: &'a mut Fp32Gemm,
+    pub(super) library: &'a mut Option<LibraryGemm>,
     /// The partial sums of a product split along its contraction.
     pub(super) workspace: &'a Part<f32>,
     pub(super) rows: usize,
@@ -124,40 +164,57 @@ impl Products<'_> {
             self.narrow(w, x, &mut out)
         } else {
             let half = self.get(&x.half);
+            if self.rows >= library::MIN_ROWS && self.halve(w, &half, &mut out)? {
+                return Ok(());
+            }
             self.wide(w, &half, &mut out)
         }
     }
 
     fn narrow(&self, w: &Matrix, x: &Input, out: &mut CudaSlice<f32>) -> Res<()> {
-        let (stream, nemo) = (self.stream, &self.model.nemo_kernels);
+        let (stream, model) = (self.stream, self.model);
+        let nemo = &model.nemo_kernels;
         let (r, n, k) = (self.rows, w.rows, w.k);
-        let low = match &w.format {
-            Format::LowBit(format, bytes) => NemoWeight::LowBit {
-                format: *format,
-                bytes,
-                codebooks: &self.model.codebooks,
-            },
-            Format::Q8_0(q, scales) => NemoWeight::Q8_0 { q, scales },
-            Format::Q4K(bytes) | Format::Iq4Xs(bytes) => {
-                let weight = if matches!(w.format, Format::Q4K(_)) {
-                    MuseWeight::Q4K(bytes)
-                } else {
-                    MuseWeight::Iq4Xs(bytes)
+        match w.format.blocks(model) {
+            Some(Blocks::Nemo(w)) => nemo.gemv(stream, w, &x.planes, out, r, n, k).map_err(err),
+            Some(Blocks::Muse(w)) => {
+                let muse = &model.muse_kernels;
+                muse.gemv(stream, w, &x.planes, out, r, n, k).map_err(err)
+            }
+            None => {
+                let Format::Bf16(bytes, _) = &w.format else {
+                    unreachable!("fp32 is taken by `run`")
                 };
-                let muse = &self.model.muse_kernels;
-                return muse
-                    .gemv(stream, weight, &x.planes, out, r, n, k)
-                    .map_err(err);
-            }
-            Format::Bf16(bytes, _) => {
                 let full = self.get(&x.full);
-                return nemo
-                    .gemv_bf16(stream, bytes, &full, out, r, n, k)
-                    .map_err(err);
+                nemo.gemv_bf16(stream, bytes, &full, out, r, n, k)
+                    .map_err(err)
             }
-            Format::F32(_) => unreachable!("taken by `run`"),
+        }
+    }
+
+    /// The product through the library, the matrix turned into binary16 on
+    /// the way, if it is one of its and the pass has it: whether it was.
+    fn halve(&mut self, w: &Matrix, x: &CudaSlice<u16>, out: &mut CudaSlice<f32>) -> Res<bool> {
+        let (stream, model) = (self.stream, self.model);
+        let (Some(library), Some(blocks), Some((n, k, parts))) = (
+            &mut *self.library,
+            w.format.blocks(model),
+            by_library((w.rows, w.k)),
+        ) else {
+            return Ok(false);
         };
-        nemo.gemv(stream, low, &x.planes, out, r, n, k).map_err(err)
+        let half = |some: Range<usize>, to: &mut CudaSlice<u16>| {
+            let done = match blocks {
+                Blocks::Nemo(w) => model.nemo_kernels.half(stream, w, some, to, n, k),
+                Blocks::Muse(w) => {
+                    let (from, rows) = (some.start, some.len());
+                    model.muse_kernels.half(stream, w, from, to, rows, k)
+                }
+            };
+            done.map_err(|e| e.to_string())
+        };
+        let done = library.project(stream, half, parts, x, out, self.rows, n, k);
+        done.map(|()| true).map_err(err)
     }
 
     fn wide(&mut self, w: &Matrix, x: &CudaSlice<u16>, out: &mut CudaSlice<f32>) -> Res<()> {

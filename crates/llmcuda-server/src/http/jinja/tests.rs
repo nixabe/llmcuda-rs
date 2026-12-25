@@ -233,7 +233,7 @@ fn nemochonk_template_renders_tools_a_call_and_its_result() {
     let template = ChatTemplate::compile(source).unwrap();
     let rendered = template.render(&conversation(), true).unwrap();
     println!("{rendered}");
-    assert!(rendered.starts_with("<s>[SYSTEM_PROMPT]be terse[/SYSTEM_PROMPT]"));
+    assert!(rendered.starts_with("<s>[SYSTEM_PROMPT]  be terse  [/SYSTEM_PROMPT]"));
     assert!(rendered.contains(concat!(
         r#"[AVAILABLE_TOOLS][{"type": "function", "function": {"name": "read", "#,
         r#""description": "", "parameters": {"type": "object", "#,
@@ -249,6 +249,12 @@ fn nemochonk_template_renders_tools_a_call_and_its_result() {
     assert_eq!(low, rendered.replace("\"high\"", "\"low\""));
     let max = template.render_at(&conversation(), true, Some("max"));
     assert_eq!(max.unwrap(), rendered.replace("\"high\"", "\"max\""));
+    assert_eq!(**template.call_syntax(), llmcuda_grammar::CallSyntax::Json);
+    // Text reaches it as it was sent.
+    let mut spaced = conversation();
+    spaced.turns = vec![Turn::User("  spaced \n".to_owned())];
+    let spaced = template.render(&spaced, true).unwrap();
+    assert!(spaced.ends_with("[INST]  spaced \n[/INST]"), "{spaced}");
     // A level it does not have falls back to its default.
     let fallback = template.render_at_or_default(&conversation(), true, Some("medium"));
     assert_eq!(fallback.unwrap(), (rendered, true));

@@ -6,7 +6,6 @@ use std::sync::atomic::Ordering;
 
 use axum::http::StatusCode;
 use llmcuda_engine::{Engine, SamplingParams};
-use llmcuda_grammar::CallSyntax;
 use llmcuda_sched::request::{NewRequest, RequestId};
 use tokio::sync::mpsc;
 use tracing::debug;
@@ -207,7 +206,7 @@ impl Generation {
         }
         // These templates write nothing between the spans, so whitespace
         // there is the model's own, and a replayed turn is what it wrote.
-        let trim_spans = spec.trim_spans && !matches!(*state.call_syntax, CallSyntax::ArgTags(_));
+        let trim_spans = spec.trim_spans && !state.call_syntax.is_verbatim();
         let prompt_tokens = u32::try_from(spec.prompt.len()).map_err(|_| {
             ApiError::new(
                 StatusCode::PAYLOAD_TOO_LARGE,

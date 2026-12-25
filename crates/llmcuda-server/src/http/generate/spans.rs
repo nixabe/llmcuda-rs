@@ -31,15 +31,9 @@ const CALL: &str = "[TOOL_CALLS]";
 const ARGS: &str = "[ARGS]";
 
 impl SpanMarkup {
-    /// The tokens, for a template that writes calls and reasoning this way:
-    /// chosen by what the template renders, not by the model's name.
-    pub(crate) fn from_template(tokenizer: &Tokenizer, template: Option<&str>) -> Option<Self> {
-        let template = template?;
-        let writes = |token: &&str| template.contains(*token);
-        // Older ones put an id between a call's name and its arguments.
-        if ![THINK, THINK_END, CALL, ARGS].iter().all(writes) || template.contains("[CALL_ID]") {
-            return None;
-        }
+    /// The tokens, for a model whose template writes its calls this way
+    /// (`CallSyntax::Json`).
+    pub(crate) fn from_tokenizer(tokenizer: &Tokenizer) -> Option<Self> {
         let id = |token: &str| {
             tokenizer
                 .token_to_id(token)
@@ -180,8 +174,7 @@ mod tests {
     }
 
     fn markup(tokenizer: &Tokenizer) -> SpanMarkup {
-        let template = "[THINK][/THINK][TOOL_CALLS][ARGS]";
-        SpanMarkup::from_template(tokenizer, Some(template)).unwrap()
+        SpanMarkup::from_tokenizer(tokenizer).unwrap()
     }
 
     /// Route a reply; what each token did, and what was left open.
@@ -257,17 +250,5 @@ mod tests {
         let (routed, left) = route(None, &[CALL, "now"]);
         assert_eq!(routed, [Routed::Text, Routed::Text]);
         assert_eq!(left, None);
-    }
-
-    #[test]
-    fn a_template_of_another_shape_has_no_such_spans() {
-        let tokenizer = tokenizer();
-        for template in [
-            None,
-            Some("<think></think>"),
-            Some("[THINK][/THINK][TOOL_CALLS][CALL_ID][ARGS]"),
-        ] {
-            assert!(SpanMarkup::from_template(&tokenizer, template).is_none());
-        }
     }
 }

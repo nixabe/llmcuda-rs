@@ -82,6 +82,13 @@ impl CallSyntax {
         Self::ArgTags(Arc::new(ArgTags::new(suffix)))
     }
 
+    /// Whether the template of this syntax writes text as it is given it and
+    /// nothing of its own between the spans: whitespace at a span's ends is
+    /// then its author's, in a prompt and in a reply.
+    pub const fn is_verbatim(&self) -> bool {
+        !matches!(self, Self::Xml)
+    }
+
     /// What ends a parameter's value: a value written as raw text runs to
     /// its first occurrence.
     pub(crate) fn value_close(&self) -> &str {

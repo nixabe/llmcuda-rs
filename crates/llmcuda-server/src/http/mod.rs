@@ -149,7 +149,6 @@ impl AppState {
         let block_markup = BlockMarkup::from_tokenizer(&tokenizer);
         let header_markup =
             HeaderMarkup::from_template(&tokenizer, config.chat_template.as_deref());
-        let span_markup = SpanMarkup::from_template(&tokenizer, config.chat_template.as_deref());
         // Compiled once, at startup: a template this engine cannot parse is a
         // configuration error, not something to discover on the first request.
         let chat_template = match config.chat_template.map(jinja::ChatTemplate::compile) {
@@ -168,9 +167,9 @@ impl AppState {
             .as_ref()
             .map(|template| Arc::clone(template.call_syntax()))
             .unwrap_or_default();
-        let call_syntax = match span_markup {
-            Some(_) => Arc::new(CallSyntax::Json),
-            None => call_syntax,
+        let span_markup = match *call_syntax {
+            CallSyntax::Json => SpanMarkup::from_tokenizer(&tokenizer),
+            _ => None,
         };
         let reasoning_end = ReasoningEnd::of(&call_syntax);
         let think_close_token = reasoning_end.token(&tokenizer);

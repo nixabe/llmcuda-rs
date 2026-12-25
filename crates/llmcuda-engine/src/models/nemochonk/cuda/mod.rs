@@ -26,6 +26,7 @@ mod load;
 mod mixer;
 mod model;
 mod pass;
+mod plan;
 mod scratch;
 pub mod serve;
 mod state;

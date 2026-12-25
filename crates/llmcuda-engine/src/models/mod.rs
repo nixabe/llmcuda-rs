@@ -15,6 +15,8 @@ pub mod inkling2_loop;
 pub mod k2_horizon;
 pub mod muse_glimmer;
 #[cfg(feature = "cuda")]
+pub mod nemochonk;
+#[cfg(feature = "cuda")]
 mod qwen35;
 pub mod qwen35moe;
 pub mod qwen4exp;

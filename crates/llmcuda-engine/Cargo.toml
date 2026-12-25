@@ -455,7 +455,15 @@ name = "nemochonk_attention_differential"
 required-features = ["cuda"]
 
 [[test]]
+name = "nemochonk_forward"
+required-features = ["cuda"]
+
+[[test]]
 name = "nemochonk_products_differential"
+required-features = ["cuda"]
+
+[[test]]
+name = "nemochonk_reference"
 required-features = ["cuda"]
 
 [[test]]

@@ -1,25 +1,28 @@
 //! The steps of a pass on one card, a block of a layer at a time.
 
-use cudarc::driver::CudaSlice;
+use std::sync::Arc;
+
+use cudarc::driver::{CudaSlice, CudaStream};
 use llmcuda_backend::{Backend, Collective};
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::comm::{Joint, Rank};
 use llmcuda_cuda::kernels::hy4::{
-    IndexerInputs, IndexerWeights, LayerCaches, LayerWeights as AttentionWeights, Pass, PassView,
+    IndexerInputs, IndexerWeights as IndexerTensors, LayerCaches, LayerWeights as AttentionWeights,
+    Pass, PassView,
 };
 use llmcuda_cuda::kernels::hy4_trunk::{
-    Activations, EngramOperands, GEMV_MAX_ROWS, Gate, Input, Join, Output, Read, Run, SPREAD_ROWS,
-    Write,
+    Activations, GEMV_MAX_ROWS, Gate, Input, Join, Output, Read, Run, SPREAD_ROWS, Write,
 };
 use llmcuda_cuda::kernels::lm_head::{HeadFormat, HeadTensor};
 use llmcuda_cuda::kernels::moe_low::LowStacks;
 use llmcuda_model::Hy4Config;
 use smallvec::{SmallVec, smallvec};
 
+use super::engram::Hashing;
 use super::forward::{Seen, Tap};
 use super::kernels::Kernels;
 use super::scratch::Scratch;
-use super::weights::{AttnWeights, EngramWeights, FfnWeights, HeadWeights};
+use super::weights::{AttnWeights, FfnWeights, HeadWeights, IndexerWeights, RoutedWeights};
 use super::{Res, err};
 
 /// A block's output waiting to be written to the streams: what it is
@@ -171,54 +174,6 @@ impl Card<'_> {
             .map_err(err)
     }
 
-    /// Add the n-gram embedding to the streams.
-    pub fn engram(&mut self, w: &EngramWeights, layer: usize) -> Res<()> {
-        let engram = self.hy.engram.as_ref().expect("a layer has its weights");
-        let (s, stream) = (&mut *self.s, &self.rank.stream);
-        let (trunk, eps) = (&self.kernels.trunk, Hy4Config::ENGRAM_EPS);
-        trunk
-            .engram_rows(
-                stream,
-                &s.engram[w.module],
-                &s.live,
-                &w.row_norm,
-                s.y.to(self.rows),
-                engram.heads(),
-                engram.row_dim as usize,
-                self.rows,
-                eps,
-            )
-            .map_err(err)?;
-        self.kernels.multiply(
-            stream,
-            &s.y,
-            &mut [Run::new(&w.key_value, &mut s.wide)],
-            &mut s.products,
-            self.rows,
-        )?;
-        trunk
-            .engram_add(
-                stream,
-                &mut s.streams,
-                &s.wide,
-                EngramOperands {
-                    bias: &w.bias,
-                    gate: &w.gate,
-                    value_scale: &w.value_scale,
-                    stream_scale: &w.stream_scale,
-                },
-                &s.live,
-                None,
-                self.hidden,
-                self.rows,
-                eps,
-            )
-            .map_err(err)?;
-        let width = self.hy.streams as usize * self.hidden;
-        self.seen("engram_out", layer, |s| &s.streams, width);
-        Ok(())
-    }
-
     /// An attention block, from its input to its output.
     pub fn attention(
         &mut self,
@@ -227,15 +182,20 @@ impl Card<'_> {
         caches: &LayerCaches,
         layer: usize,
     ) -> Res<()> {
-        let (s, stream, rows) = (&mut *self.s, &self.rank.stream, self.rows);
-        let (kernels, trunk) = (self.kernels, &self.kernels.trunk);
-        // A narrow pass's attention reads next to nothing, and the output
-        // gate's product is a third of what its layer reads.
-        let beside = rows <= GEMV_MAX_ROWS;
+        let (rank, rows, kernels) = (self.rank, self.rows, self.kernels);
+        let (stream, trunk) = (&rank.stream, &kernels.trunk);
+        // What of a narrow pass is one block's reading, or waits for few of
+        // the products before it, runs beside those that do not need it.
+        let beside = (rows <= GEMV_MAX_ROWS).then_some(&kernels.beside);
+        if let (Some(beside), Some(ix)) = (beside, &w.indexer) {
+            beside.fork(stream)?;
+            beside.run(|on| self.head_weights(on, ix))?;
+        }
+        let s = &mut *self.s;
         {
             let mut runs: SmallVec<[Run<'_>; 4]> =
                 smallvec![Run::new(&w.q_a, &mut s.q_a), Run::new(&w.kv_a, &mut s.kv),];
-            if !beside {
+            if beside.is_none() {
                 runs.push(Run::new(&w.gate, &mut s.gate));
             }
             if let Some(ix) = &w.indexer {
@@ -266,15 +226,27 @@ impl Card<'_> {
             }
         }
 
-        if beside {
-            // Behind the queries' products: beside them it would take from
-            // them what they stream by, and attention waits for them.
-            let (x, products) = (&s.x, &mut s.products);
-            let mut gate = [Run::new(&w.gate, &mut s.gate)];
-            let work = |to: &_| kernels.multiply(to, x, &mut gate, products, rows);
-            kernels.beside.run(stream, work)?;
+        match beside {
+            Some(beside) => {
+                if w.indexer.is_some() {
+                    beside.join(stream)?;
+                }
+                // The output gate's product is a third of what the layer
+                // reads, and attention next to nothing. Behind the queries'
+                // products: beside them it would take from them what they
+                // stream by, and attention waits for them.
+                beside.fork(stream)?;
+                let mut gate = [Run::new(&w.gate, &mut s.gate)];
+                beside.run(|on| kernels.multiply(on, &s.x, &mut gate, &mut s.products, rows))?;
+            }
+            None => {
+                if let Some(ix) = &w.indexer {
+                    self.head_weights(stream, ix)?;
+                }
+            }
         }
 
+        let s = &mut *self.s;
         let view = PassView::new(pass, &s.table, &s.sparse_turns, &s.window_turns);
         let weights = AttentionWeights {
             k_b: &w.k_b,
@@ -287,38 +259,26 @@ impl Card<'_> {
         let (q, kv, out) = (&s.wide, &s.kv, &mut s.attended);
         match &w.indexer {
             None => attention.window_layer(stream, &view, caches, &weights, q, kv, &mut s.hy, out),
-            Some(ix) => {
-                let heads = self.hy.indexer_heads as usize;
-                kernels.multiply_floats(
-                    stream,
-                    &ix.head_weights,
-                    &s.x,
-                    &mut s.index_weights,
-                    &mut s.products,
-                    (heads, self.hidden),
-                    rows,
-                )?;
-                attention.sparse_layer(
-                    stream,
-                    &view,
-                    caches,
-                    &weights,
-                    &IndexerWeights {
-                        tensors: &ix.keys,
-                        eps: self.eps,
-                    },
-                    q,
-                    kv,
-                    &IndexerInputs {
-                        keys: &s.index_keys,
-                        queries: &s.index_queries,
-                        weights: &s.index_weights,
-                        among: self.partial.then_some(&self.rank.comm),
-                    },
-                    &mut s.hy,
-                    out,
-                )
-            }
+            Some(ix) => attention.sparse_layer(
+                stream,
+                &view,
+                caches,
+                &weights,
+                &IndexerTensors {
+                    tensors: &ix.keys,
+                    eps: self.eps,
+                },
+                q,
+                kv,
+                &IndexerInputs {
+                    keys: &s.index_keys,
+                    queries: &s.index_queries,
+                    weights: &s.index_weights,
+                    among: self.partial.then_some(&rank.comm),
+                },
+                &mut s.hy,
+                out,
+            ),
         }
         .map_err(err)?;
         let width = w.gate.rows;
@@ -326,22 +286,73 @@ impl Card<'_> {
 
         let s = &mut *self.s;
         let to = s.y.to(rows);
-        if beside {
-            kernels.beside.join(stream)?;
+        if let Some(beside) = beside {
+            beside.join(stream)?;
         }
         trunk
             .gate(stream, &s.attended, &s.gate, to, rows * width)
             .map_err(err)?;
         let out = Run::new(&w.out, &mut s.out);
-        self.apart = kernels.finish(self.rank, &s.y, out, &mut s.products, rows, self.partial)?;
+        self.apart = kernels.finish(rank, &s.y, out, &mut s.products, rows, self.partial)?;
         self.seen_output("attn_out_raw", layer)?;
         Ok(())
     }
 
-    /// A feed-forward block, from its input to its output.
-    pub fn feed_forward(&mut self, w: &FfnWeights, layer: usize) -> Res<()> {
-        let (s, stream, rows) = (&mut *self.s, &self.rank.stream, self.rows);
-        let (kernels, trunk) = (self.kernels, &self.kernels.trunk);
+    /// What an indexer weighs its heads by in each row, from the block's
+    /// input.
+    fn head_weights(&mut self, on: &Arc<CudaStream>, w: &IndexerWeights) -> Res<()> {
+        let s = &mut *self.s;
+        self.kernels.multiply_floats(
+            on,
+            &w.head_weights,
+            &s.x,
+            &mut s.index_weights,
+            &mut s.products,
+            (self.hy.indexer_heads as usize, self.hidden),
+            self.rows,
+        )
+    }
+
+    /// The experts of each row and their weights, from the block's input.
+    fn route(&mut self, on: &Arc<CudaStream>, w: &RoutedWeights) -> Res<()> {
+        let (s, kernels) = (&mut *self.s, self.kernels);
+        let experts = kernels.experts.shape();
+        let (n, k) = (experts.num_experts, experts.top_k);
+        kernels.multiply_floats(
+            on,
+            &w.router,
+            &s.x,
+            &mut s.logits,
+            &mut s.products,
+            (n, self.hidden),
+            self.rows,
+        )?;
+        let scale = self.hy.route_scale();
+        let (ids, weights) = (&mut s.ids, &mut s.route);
+        let trunk = &kernels.trunk;
+        trunk
+            .route(on, &s.logits, &w.bias, ids, weights, n, k, scale, self.rows)
+            .map_err(err)
+    }
+
+    /// A feed-forward block, from its input to its output. `next` is what
+    /// the next layer hashes, if that is to be made meanwhile.
+    pub fn feed_forward(
+        &mut self,
+        w: &FfnWeights,
+        layer: usize,
+        next: Option<Hashing<'_>>,
+    ) -> Res<()> {
+        let (rank, rows, kernels) = (self.rank, self.rows, self.kernels);
+        let (stream, trunk) = (&rank.stream, &kernels.trunk);
+        let beside = (rows <= GEMV_MAX_ROWS).then_some(&kernels.beside);
+        if let Some(beside) = beside {
+            beside.fork(stream)?;
+            if let Some(r) = &w.routed {
+                beside.run(|on| self.route(on, r))?;
+            }
+        }
+        let s = &mut *self.s;
         {
             let mut runs: SmallVec<[Run<'_>; 2]> = smallvec![Run::new(&w.gate_up, &mut s.wide)];
             if let Some(r) = &w.routed {
@@ -349,33 +360,20 @@ impl Card<'_> {
             }
             kernels.multiply(stream, &s.x, &mut runs, &mut s.products, rows)?;
         }
+        if let Some(r) = &w.routed {
+            match beside {
+                Some(beside) => beside.join(stream)?,
+                None => self.route(stream, r)?,
+            }
+        }
+        if let Some(next) = next {
+            // The experts unpack more than they read.
+            kernels.beside.run(|on| self.hash(on, next))?;
+        }
+        let s = &mut *self.s;
         let latent = match &w.routed {
             None => 0,
             Some(r) => {
-                let experts = kernels.experts.shape();
-                let (n, k) = (experts.num_experts, experts.top_k);
-                kernels.multiply_floats(
-                    stream,
-                    &r.router,
-                    &s.x,
-                    &mut s.logits,
-                    &mut s.products,
-                    (n, self.hidden),
-                    rows,
-                )?;
-                trunk
-                    .route(
-                        stream,
-                        &s.logits,
-                        &r.bias,
-                        &mut s.ids,
-                        &mut s.route,
-                        n,
-                        k,
-                        self.hy.route_scale(),
-                        rows,
-                    )
-                    .map_err(err)?;
                 let stacks = LowStacks {
                     formats: r.formats,
                     gate: Some(&r.gate),
@@ -395,7 +393,7 @@ impl Card<'_> {
                         rows,
                     )
                     .map_err(err)?;
-                experts.output
+                kernels.experts.shape().output
             }
         };
         let mut out = Run::new(&w.down, &mut s.out);
@@ -419,8 +417,7 @@ impl Card<'_> {
             trunk
                 .join(stream, &s.wide, routed, s.y.to(rows), shape, rows)
                 .map_err(err)?;
-            self.apart =
-                kernels.finish(self.rank, &s.y, out, &mut s.products, rows, self.partial)?;
+            self.apart = kernels.finish(rank, &s.y, out, &mut s.products, rows, self.partial)?;
         }
         self.seen_output("ffn_out_raw", layer)?;
         Ok(())

@@ -30,15 +30,15 @@ impl Beside {
         })
     }
 
-    /// Give the second stream `work`, which it begins once `stream` has done
-    /// what it has been given so far.
-    pub fn run(
-        &self,
-        stream: &Arc<CudaStream>,
-        work: impl FnOnce(&Arc<CudaStream>) -> Res<()>,
-    ) -> Res<()> {
+    /// What the second stream is given from here on it begins once `stream`
+    /// has done what that has been given so far.
+    pub fn fork(&self, stream: &Arc<CudaStream>) -> Res<()> {
         Cuda::record_event(&self.forked, stream).map_err(err)?;
-        Cuda::wait_event(&self.stream, &self.forked).map_err(err)?;
+        Cuda::wait_event(&self.stream, &self.forked).map_err(err)
+    }
+
+    /// Give the second stream `work`.
+    pub fn run(&self, work: impl FnOnce(&Arc<CudaStream>) -> Res<()>) -> Res<()> {
         work(&self.stream)?;
         Cuda::record_event(&self.done, &self.stream).map_err(err)
     }

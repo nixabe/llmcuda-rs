@@ -15,11 +15,13 @@ use llmcuda_backend::{Backend, Collective};
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::comm::Rank;
 use llmcuda_cuda::kernels::hy4::{LayerCaches, RowFormat};
+use llmcuda_cuda::kernels::hy4_trunk::GEMV_MAX_ROWS;
 use llmcuda_gguf::GgufFile;
 use llmcuda_model::{Hy4Config, ModelConfig};
 use smallvec::SmallVec;
 
 use super::dfly::{Drafter, Job, Target};
+use super::engram::Hashing;
 use super::found::Found;
 use super::host::Input;
 use super::kernels::Kernels;
@@ -166,8 +168,8 @@ impl Part {
                 .map_err(err)?;
         }
         // The n-gram rows come later: they are being gathered.
-        let hashing = |l: &LayerWeights| l.engram.as_ref().map(|e| e.module);
-        let last_hashing = self.layers.iter().filter_map(hashing).next_back();
+        let module = |l: &LayerWeights| l.engram.as_ref().map(|e| e.module);
+        let last_hashing = self.layers.iter().filter_map(module).next_back();
         if last_hashing.is_some() {
             Cuda::copy_from_host(stream, &input.live, &mut up.live, 0).map_err(err)?;
         } else {
@@ -199,16 +201,18 @@ impl Part {
         if self.share.layers.start == 0 {
             card.seen("hc_init", 0, |s| &s.streams, streams * hidden);
         }
+        // Whether a layer's n-gram embedding is made in the layer before.
+        let ahead = rows <= GEMV_MAX_ROWS;
         let mut owed: Owed<'_> = None;
         for (i, w) in self.layers.iter().enumerate() {
             let layer = self.share.layers.start + i;
-            if let Some(engram) = &w.engram {
-                input.upload_ngrams(stream, engram.module, &mut card.s.engram)?;
-                if Some(engram.module) == last_hashing {
-                    input.uploaded(rank.comm.rank(), stream)?;
+            if let Some(engram) = Hashing::of(w, input, last_hashing) {
+                match ahead && i > 0 {
+                    true => self.kernels.beside.join(stream)?,
+                    false => card.hash(stream, engram)?,
                 }
                 card.end(owed.take(), layer)?;
-                card.engram(engram, layer)?;
+                card.engram(engram.weights, layer)?;
             }
             let written = owed.is_some();
             card.turn(owed.take(), Some((&w.attn_gate, &w.attn_norm)))?;
@@ -233,7 +237,9 @@ impl Part {
             card.turn(Some(&w.attn_post_norm), Some((&w.ffn_gate, &w.ffn_norm)))?;
             card.seen("hc_attn_out", layer, |s| &s.streams, streams * hidden);
             card.seen("ffn_norm", layer, |s| &s.x.full, hidden);
-            card.feed_forward(&w.ffn, layer)?;
+            let next = self.layers.get(i + 1).filter(|_| ahead);
+            let next = next.and_then(|w| Hashing::of(w, input, last_hashing));
+            card.feed_forward(&w.ffn, layer, next)?;
             owed = Some(&w.ffn_post_norm);
         }
         match &self.head {

@@ -23,6 +23,7 @@
 
 mod beside;
 pub mod dfly;
+mod engram;
 mod extent;
 mod forward;
 mod found;

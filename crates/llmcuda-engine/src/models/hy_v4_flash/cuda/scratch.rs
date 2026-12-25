@@ -73,6 +73,10 @@ struct Widths {
     /// Widest input of a block's last product.
     joined: usize,
     latent: usize,
+    /// A position's rows of a table of n-grams, and the keys and value they
+    /// are made into.
+    table: usize,
+    keys: usize,
 }
 
 impl Widths {
@@ -111,6 +115,8 @@ impl Widths {
             heads: heads * hy4::VALUE,
             joined: joined.into_iter().max().unwrap_or(0),
             latent,
+            table,
+            keys,
         }
     }
 }
@@ -144,6 +150,11 @@ pub(super) struct Scratch {
     pub out: CudaSlice<f32>,
     /// The input of a block's last product.
     pub y: Acts,
+
+    /// The next hashing layer's rows, and its keys and value, of a pass of
+    /// a few rows, which has them made beside another block.
+    pub hashed_rows: Acts,
+    pub hashed: CudaSlice<f32>,
 
     pub q_a: CudaSlice<f32>,
     pub q_r: Acts,
@@ -224,6 +235,8 @@ impl Scratch {
             x: Acts::with_full(stream, rows, w.hidden)?,
             out: floats(w.hidden)?,
             y: Acts::new(stream, rows, w.joined)?,
+            hashed_rows: Acts::new(stream, rows.min(GEMV_MAX_ROWS), w.table)?,
+            hashed: zeros(stream, rows.min(GEMV_MAX_ROWS) * w.keys)?,
             q_a: floats(hy.q_rank as usize)?,
             q_r: Acts::new(stream, rows, hy.q_rank as usize)?,
             kv: floats(hy4::ROW)?,
@@ -344,6 +357,7 @@ pub(crate) fn scratch_bytes(
     let indexer = (hy.indexer_heads * (hy.indexer_dim + 1) + hy.indexer_dim) as usize;
     let table = hy.engram.as_ref();
     let table = table.map_or(0, |e| e.layers.len() * e.width() * 18 / 32);
+    let hashed = rows.min(GEMV_MAX_ROWS) * (4 * (w.table + w.keys) + 2 * w.table);
     // fp32 values a row, then the binary16 copies the products read.
     let full = (streams + 2) * w.hidden
         + 2 * streams
@@ -377,5 +391,5 @@ pub(crate) fn scratch_bytes(
     // The planner has no layers to ask; these are no smaller than theirs.
     let widest = w.shapes(hy, 0).into_iter().map(|(n, k)| (n, k, 1));
     let library = LibraryGemm::bytes(rows, &widest.collect::<Vec<_>>());
-    Ok(of_rows + attention + experts + head + PARTIAL_BYTES + library)
+    Ok(of_rows + hashed + attention + experts + head + PARTIAL_BYTES + library)
 }

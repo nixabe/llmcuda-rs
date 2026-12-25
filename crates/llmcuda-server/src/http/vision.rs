@@ -277,14 +277,16 @@ pub(crate) fn expand_images_with(
         let preprocessed = preprocess(vision, image)
             .map_err(|e| ApiError::bad_request(dialect, format!("image {next}: {e}")))?;
         next += 1;
-        let merge = vision.images.merge();
+        let (grid_h, grid_w) = vision
+            .images
+            .token_grid(preprocessed.grid_h, preprocessed.grid_w);
         if let Some((start, _)) = vision.wrap {
             expanded.push(start);
         }
         let placement = ImagePlacement {
             start: expanded.len(),
-            grid_h: preprocessed.grid_h / merge,
-            grid_w: preprocessed.grid_w / merge,
+            grid_h,
+            grid_w,
             content_hash: content_hash(&preprocessed),
         };
         expanded.extend(std::iter::repeat_n(token, placement.tokens()));

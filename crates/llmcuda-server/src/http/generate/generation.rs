@@ -18,6 +18,7 @@ use super::super::tools::{ParsedToolCall, ToolCallParser, ToolEvent, parse_atem_
 use super::events::{
     BlockState, Chunk, ClientEvent, Collected, EngineFinish, Finish, parse_block_call,
 };
+use super::spans::{Ended, Routed, Spans};
 use super::text::{Detokenizer, earliest_stop, held_back_len};
 
 /// A prompt that has already been templated and tokenized.
@@ -110,6 +111,9 @@ pub(crate) struct Generation {
     /// then the message tokens open and close spans, and a header names the
     /// span the message's text belongs to.
     headers: Option<HeaderMarkup>,
+    /// Set for a model whose reasoning and calls are set off by single
+    /// tokens, which open and close the spans.
+    spans: Option<Spans>,
     /// With tools offered to a header model: each tool's parameters and
     /// whether each is a string, which its calls' values are typed by.
     header_schemas: Option<HashMap<String, HashMap<String, bool>>>,
@@ -168,6 +172,12 @@ impl Generation {
                 None
             }
         };
+        // Single tokens set such a model's calls off, and the grammar holds
+        // what is between them.
+        let spans = state.span_markup.map(|markup| {
+            let parser = spec.tool_parser.take();
+            Spans::new(markup, parser.map(|parser| parser.schemas().clone()))
+        });
         let block_tools = header_schemas.is_some()
             || match state.block_markup {
                 Some(blocks) if spec.tool_parser.is_some() => {
@@ -275,6 +285,7 @@ impl Generation {
             reasoning_end: Arc::clone(&state.reasoning_end),
             blocks: state.block_markup,
             headers: state.header_markup,
+            spans,
             header_schemas,
             block_tools,
             // A header model's reply begins inside its first header: the
@@ -288,6 +299,7 @@ impl Generation {
             // nothing is open until it does.
             reasoning_open: state.block_markup.is_none()
                 && state.header_markup.is_none()
+                && state.span_markup.is_none()
                 && spec.thinking
                 && state.think_close_token.is_some(),
             trim_spans,
@@ -420,6 +432,14 @@ impl Generation {
                     {
                         self.tool_calls += 1;
                         self.queued.push_back(Chunk::ToolCall(call));
+                    }
+                    match self.spans.as_mut().and_then(Spans::finish) {
+                        Some(Ended::Call(call)) => {
+                            self.tool_calls += 1;
+                            self.queued.push_back(Chunk::ToolCall(call));
+                        }
+                        Some(Ended::Text(raw)) => self.pending.push_str(&raw),
+                        None => {}
                     }
                     // A tool call cut short is not a call: what there is of
                     // it goes out as the text it was.
@@ -570,6 +590,35 @@ impl Generation {
                         continue;
                     }
                     BlockState::Content => {}
+                }
+            }
+
+            if let Some(spans) = self.spans.as_mut() {
+                match spans.route(token, &mut self.detokenizer) {
+                    Routed::Text => {}
+                    Routed::Held => continue,
+                    Routed::Turn { ended, reasoning } => {
+                        let call = match ended {
+                            Some(Ended::Call(call)) => Some(call),
+                            Some(Ended::Text(raw)) => {
+                                self.pending.push_str(&raw);
+                                None
+                            }
+                            None => None,
+                        };
+                        let tail = std::mem::take(&mut self.pending);
+                        let flushed = self.chunk(tail);
+                        self.reasoning_open = reasoning;
+                        self.trim_span_start = self.trim_spans;
+                        if let Some(call) = call {
+                            self.tool_calls += 1;
+                            self.queued.push_back(Chunk::ToolCall(call));
+                        }
+                        if let Some(chunk) = flushed.or_else(|| self.queued.pop_front()) {
+                            return Ok(Some(chunk));
+                        }
+                        continue;
+                    }
                 }
             }
 

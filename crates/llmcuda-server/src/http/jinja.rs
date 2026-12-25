@@ -120,8 +120,10 @@ impl ChatTemplate {
                 }
             }
         }
-        let least_effort = source
-            .contains("reasoning_effort_map = {'low'")
+        // Muse-Glimmer's table of levels, and Mistral's list of them.
+        let least_effort = ["reasoning_effort_map = {'low'", "effort not in ['low'"]
+            .iter()
+            .any(|levels| source.contains(levels))
             .then_some("low");
         let names_no_think = source.contains(&format!("'{NO_THINK}'"));
         let effort_off = (source.contains("reasoning_effort")

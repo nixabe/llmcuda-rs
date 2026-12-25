@@ -8,6 +8,7 @@
 mod events;
 mod generation;
 mod sampling;
+mod spans;
 #[cfg(test)]
 mod tests;
 mod text;
@@ -22,5 +23,6 @@ pub(crate) use generation::{Generation, GenerationSpec};
 use llmcuda_engine::SamplingParams;
 pub use sampling::SamplingDefaults;
 pub(crate) use sampling::resolve_sampling;
+pub(crate) use spans::SpanMarkup;
 #[cfg(test)]
 use text::{earliest_stop, held_back_len};

@@ -2,9 +2,10 @@
 
 use std::ffi::{OsStr, OsString};
 
-use clap::{CommandFactory, FromArgMatches};
+use clap::parser::ValueSource;
+use clap::{ArgMatches, CommandFactory, FromArgMatches};
 use llmcuda_engine::Speculation;
-use llmcuda_server::cli::{Args, SpecType};
+use llmcuda_server::cli::{Args, SamplingGiven, SpecType};
 use tracing::warn;
 
 /// Variables that had another name, `(now, earlier)`.
@@ -20,8 +21,27 @@ pub(crate) fn parse_args(argv: Vec<String>) -> Args {
     let var = |name: &OsStr| std::env::var_os(name);
     let command = unset_empty_env(read_earlier_env(Args::command(), var), var);
     let mut matches = command.get_matches_from(argv);
-    Args::from_arg_matches_mut(&mut matches)
-        .unwrap_or_else(|e| e.format(&mut Args::command()).exit())
+    let sampling_given = sampling_given(&matches);
+    let args = Args::from_arg_matches_mut(&mut matches)
+        .unwrap_or_else(|e| e.format(&mut Args::command()).exit());
+    Args {
+        sampling_given,
+        ..args
+    }
+}
+
+/// The sampling flags whose value is not their default's.
+pub(super) fn sampling_given(matches: &ArgMatches) -> SamplingGiven {
+    let given = |id: &str| {
+        let source = matches.value_source(id);
+        source.is_some_and(|source| source != ValueSource::DefaultValue)
+    };
+    SamplingGiven {
+        temperature: given("temperature"),
+        top_p: given("top_p"),
+        min_p: given("min_p"),
+        top_k: given("top_k"),
+    }
 }
 
 /// Attach a flag to its variable's earlier name where only that one is set.

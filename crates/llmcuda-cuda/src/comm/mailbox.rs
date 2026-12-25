@@ -22,13 +22,21 @@ pub(super) const LANE_WORDS: usize = 32 * 1024;
 pub(super) const LANE_SLOT: usize = LANES * LANE_WORDS;
 /// Bytes between two counts, so that none shares a line with another.
 pub(super) const COUNT_STRIDE: usize = 128;
+/// Blocks, and threads of each, of a kernel that sums on the way
+/// (`joint.cuh`). A block sends before it waits, and so many are on a card
+/// at once.
+pub const JOINT_BLOCKS: usize = 256;
+pub const JOINT_THREADS: usize = 128;
+/// Elements such a sum can carry.
+pub(super) const JOINT_SLOT: usize = JOINT_BLOCKS * JOINT_THREADS;
 /// Slots of the exchanges. See `comm.cu` for why two are enough.
 const SLOTS: usize = 2;
 
 const COUNTS: usize = LANES * COUNT_STRIDE;
 /// Where the parts of a mailbox begin, in bytes.
 pub(super) const WORDS_AT: usize = 0;
-pub(super) const LANE_COUNTS_AT: usize = WORDS_AT + SLOTS * WORD_SLOT * size_of::<u64>();
+pub(super) const JOINT_AT: usize = WORDS_AT + SLOTS * WORD_SLOT * size_of::<u64>();
+pub(super) const LANE_COUNTS_AT: usize = JOINT_AT + SLOTS * JOINT_SLOT * size_of::<u64>();
 pub(super) const RELAY_COUNTS_AT: usize = LANE_COUNTS_AT + COUNTS;
 pub(super) const TAKEN_AT: usize = RELAY_COUNTS_AT + COUNTS;
 pub(super) const LANES_AT: usize = TAKEN_AT + COUNTS;

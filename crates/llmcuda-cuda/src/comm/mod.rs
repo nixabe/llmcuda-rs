@@ -48,7 +48,9 @@ use cudarc::driver::{CudaContext, CudaSlice, CudaStream, DevicePtr, DriverError}
 use llmcuda_backend::{Backend, Collective, Element};
 
 use crate::backend::Cuda;
+pub use kernels::Joint;
 use kernels::{Exchange, Kernels};
+pub use mailbox::{JOINT_BLOCKS, JOINT_THREADS};
 use mailbox::{Relay, Shared, Signal};
 pub use team::{Cause, Rank, Team, TeamError};
 
@@ -232,6 +234,20 @@ impl Comm {
             return Err(CommError::Halted);
         }
         Ok(())
+    }
+
+    /// The source a kernel that sums over the cards on the way is compiled
+    /// behind, `joint.cuh`; none for a card by itself.
+    pub fn joint_source(&self) -> Option<String> {
+        let joined = self.joined.as_ref()?;
+        Some(kernels::joint_source(joined.size))
+    }
+
+    /// What such a kernel is launched with, on this card's stream. Every
+    /// card launches it alike, in its place among the other exchanges.
+    pub fn joint(&self) -> Result<Option<Joint>, CommError> {
+        self.check()?;
+        Ok(self.joined.as_ref().map(|j| j.kernels.joint()))
     }
 
     /// Submit `exchange` over `words` words at `x`.

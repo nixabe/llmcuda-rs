@@ -8,14 +8,16 @@ use cudarc::driver::{
 use llmcuda_backend::Backend;
 
 use super::mailbox::{
-    COUNT_STRIDE, LANE_COUNTS_AT, LANE_SLOT, LANE_WORDS, LANES, LANES_AT, RELAY_AT,
-    RELAY_COUNTS_AT, Relay, TAKEN_AT, THREADS, WORD_SLOT, WORDS_AT, WORDS_EACH,
+    COUNT_STRIDE, JOINT_AT, JOINT_BLOCKS, JOINT_SLOT, JOINT_THREADS, LANE_COUNTS_AT, LANE_SLOT,
+    LANE_WORDS, LANES, LANES_AT, RELAY_AT, RELAY_COUNTS_AT, Relay, TAKEN_AT, THREADS, WORD_SLOT,
+    WORDS_AT, WORDS_EACH,
 };
 use super::{CommError, MAX_RANKS};
 use crate::backend::Cuda;
 
 /// Counts of exchanges done, a word a block, for each kind of launch.
-pub(super) const TURNS: usize = 4 * LANES;
+pub(super) const TURNS: usize = TURNS_JOINT + JOINT_BLOCKS;
+const TURNS_JOINT: usize = 4 * LANES;
 
 /// The fewest words worth a block of their own in a launch by lanes.
 const LEAST_LANE: usize = 1024;
@@ -69,6 +71,39 @@ pub(super) struct Kernels {
     recv: CudaFunction,
 }
 
+/// What another kernel is given to sum on the way: `joint.cuh`'s `Joint`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct Joint {
+    links: Links,
+    me: u32,
+}
+
+// SAFETY: `repr(C)` of fields the kernels declare alike; the bytes behind
+// `me` are read by nobody.
+unsafe impl DeviceRepr for Joint {}
+
+/// `#define`s of sizes.
+fn defined(sizes: &[(&str, usize)]) -> String {
+    let line = |(name, value): &(&str, usize)| format!("#define {name} {value}\n");
+    sizes.iter().map(line).collect()
+}
+
+/// What a kernel that sums over `ranks` ranks on the way has compiled ahead
+/// of it.
+pub(super) fn joint_source(ranks: usize) -> String {
+    let sizes = [
+        ("RANKS", ranks),
+        ("MAX_RANKS", MAX_RANKS),
+        ("JOINT_THREADS", JOINT_THREADS),
+        ("JOINT_SLOT", JOINT_SLOT),
+        ("JOINT_AT", JOINT_AT),
+        ("TURNS_JOINT", TURNS_JOINT),
+    ];
+    let sources = [include_str!("links.cuh"), include_str!("joint.cuh")];
+    defined(&sizes) + &sources.concat()
+}
+
 /// The sizes `comm.cu` is compiled with.
 fn source(ranks: usize) -> String {
     let sizes = [
@@ -91,12 +126,7 @@ fn source(ranks: usize) -> String {
         ("TURNS_SEND", 2 * LANES),
         ("TURNS_RECV", 3 * LANES),
     ];
-    let mut source = String::new();
-    for (name, value) in sizes {
-        source.push_str(&format!("#define {name} {value}\n"));
-    }
-    source.push_str(include_str!("comm.cu"));
-    source
+    defined(&sizes) + include_str!("links.cuh") + include_str!("comm.cu")
 }
 
 fn grid(blocks: usize) -> LaunchConfig {
@@ -148,6 +178,14 @@ impl Kernels {
             send: entry("comm_send")?,
             recv: entry("comm_recv")?,
         })
+    }
+
+    /// What a kernel that sums on the way is launched with.
+    pub(super) fn joint(&self) -> Joint {
+        Joint {
+            links: self.links,
+            me: self.me,
+        }
     }
 
     /// Submit an exchange of `words` words at `x`.

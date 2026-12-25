@@ -724,4 +724,4 @@ fn engram(keys: &Keys<'_>, layers: u32, vocab: u32) -> Result<Option<Hy4Engram>,
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

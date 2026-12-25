@@ -22,6 +22,7 @@ pub mod clef;
 pub mod config;
 pub mod dflash;
 pub mod dflash2;
+pub mod dfly;
 pub mod dspark;
 pub mod features;
 pub mod gguf;
@@ -47,6 +48,7 @@ pub use config::{
 };
 pub use dflash::DFlashConfig;
 pub use dflash2::Dflash2Config;
+pub use dfly::DflyConfig;
 pub use dspark::DSparkConfig;
 pub use features::{CacheFormats, DeviceBackend, Drafters, Features, PrefixReuse};
 pub use hy4::{Hy4Config, Hy4Engram};

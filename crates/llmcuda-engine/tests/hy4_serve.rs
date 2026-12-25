@@ -302,6 +302,14 @@ fn images(engine: &mut Engine, next: &mut u64) {
     let (said, _) = the_same(engine, next, "a picture", &asked, greedy);
     the_same(engine, next, "a picture, drawn", &asked, drawn(9));
 
+    // A second turn has the first picture still, and one of its own. At once,
+    // for the engine keeps two sequences that ended.
+    let [end, user] = turn();
+    let second = asked.clone().and(&[&said, end, user]);
+    let second = second.picture(96, 480, 2).and(&[CODE, AFTER]);
+    let (_, read) = the_same(engine, next, "a second turn's picture", &second, greedy);
+    assert!(read.from > start + 77, "{read:?}: the first was read again");
+
     // The same tokens, and another picture under them: none of its rows are
     // the first's.
     let other = before.clone().picture(320, 224, 1).and(&[STORY, AFTER]);
@@ -309,13 +317,6 @@ fn images(engine: &mut Engine, next: &mut u64) {
     let (another, read) = the_same(engine, next, "another picture", &other, greedy);
     assert!(read.from <= start, "{read:?} is past the picture's start");
     assert_ne!(another, said, "the picture was read");
-
-    // A second turn has the first picture still, and one of its own.
-    let [end, user] = turn();
-    let second = asked.clone().and(&[&said, end, user]);
-    let second = second.picture(96, 480, 2).and(&[CODE, AFTER]);
-    let (_, read) = the_same(engine, next, "a second turn's picture", &second, greedy);
-    assert!(read.from > start + 77, "{read:?}: the first was read again");
 
     // One that a checkpoint is made inside of: 16 rows of 33 tokens over
     // it. Then far past it, and back to the prompt that ends with it, on

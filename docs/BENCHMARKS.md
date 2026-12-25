@@ -1250,6 +1250,75 @@ past the length asked for in two of six. The tasks are few and short: this
 says nothing of long agentic work or other languages. What fits with each
 file is in [TOOLCHAIN.md](TOOLCHAIN.md#muse-glimmer-on-this-card).
 
+## NemoChonk Nano 95B A7B (`nemochonk`)
+
+`NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf` on a host with one
+Quadro RTX 8000. **Not yet compared with llama.cpp in one sitting**: these
+are the engine's own figures.
+
+### One sequence of 1,048,576 on the card
+
+**One slot holds the trained context in binary16, and a prompt of 1,039,731
+tokens returns each of eight like passphrases placed from 2% to 98% of the
+way in; it decodes at 66 tok/s there.** Through the server at `8bde13a`,
+which had loaded the file itself:
+
+```sh
+llmcuda -m <file> -c 1048576 -s 1 --prefill-chunk 2048
+python3 tools/serving/long_needles.py --port <port> --tokens 1006500 --needles 8 --long-tokens 6000
+```
+
+The plan is 47.02 GiB of the 47.27 the card has free, and `nvidia-smi` shows
+46.7 GiB with the sequence on it. Greedy, `reasoning_effort` low:
+
+| Cell | |
+| --- | --- |
+| Prompt | 1,039,731 tokens, nothing reused |
+| Prefill, to the first token | 732 s, 1,420 tok/s on average |
+| Passphrases returned, asked one at a time, twice | 8 of 8 and 8 of 8, the answer the passphrase alone |
+| The eight together and a story with them | 8 of 8, in order; 2,818 tokens at 66.2 tok/s |
+| A later question | resumed at 1,038,336; 3.8–6.3 s to its first token |
+| Host memory after it all | 7.9 GB, 6.7 of them 212 checkpoints, and the embedding table's 1.6 |
+
+The last row is from a second run, at `85d91cb` and with weights lent by
+another process: every answer the same to the token, 736 s to the first, and
+64.0 tok/s for the long one. Whether the lending is what the decode lost was
+not separated.
+
+The cache's format, on another prompt: 1,046,965 tokens of documentation and
+source with ten codes from 0.5% to 99% of the way in, asked for together,
+once each. Here too the weights were lent by another process.
+
+| Cache | Plan | Right | To the first token | Decode |
+| --- | ---: | ---: | ---: | ---: |
+| binary16 | 47.02 GiB | 10 of 10 | 757 s | 63.8 tok/s |
+| `-ctk q8_0 -ctv q8_0` | 43.27 GiB | 10 of 10 | 763 s | 63.5 tok/s |
+
+So q8_0 buys 3.75 GiB and no context: the trained length fits without it.
+
+### The width of a prefill pass, and the cache's format
+
+One 32,768-token prompt from empty and 64 greedy steps after it, the six
+settings in turns on one load, three rounds, the order reversed in the
+second; the median and the range. No server; `85d91cb`.
+
+| `--prefill-chunk`, cache | Prefill, tok/s | Decode, tok/s | Plan fits 1,048,576 |
+| --- | ---: | ---: | --- |
+| 512, binary16 | 2,040 (2,039–2,112) | 87.9 (87.7–89.1) | yes |
+| 1,024, binary16 | 2,366 (2,365–2,415) | 87.9 (87.8–88.6) | yes |
+| **2,048, binary16** | **2,626** (2,626–2,654) | **87.9** (87.5–88.3) | yes, 0.25 GiB free |
+| 4,096, binary16 | 2,644 (2,643–2,657) | 87.6 (87.4–87.9) | no, 0.27 GiB short |
+| 2,048, q8_0 | 2,601 (2,599–2,611) | 87.4 (87.2–87.4) | yes, 4.00 GiB free |
+| 4,096, q8_0 | 2,617 (2,617–2,618) | 87.1 (87.0–87.2) | yes |
+
+Deeper, once each, before `85d91cb`:
+
+| `--prefill-chunk`, cache | 131,072 prefill, decode | 262,144 prefill, decode |
+| --- | ---: | ---: |
+| 2,048, binary16 | 2,506, 84.8 | 2,229, 80.7 |
+| 4,096, binary16 | 2,465, 84.3 | 2,242, 80.5 |
+| 4,096, q8_0 | 2,434, 83.7 | 2,217, 80.2 |
+
 ## Serving concurrent sessions
 
 End-to-end HTTP through `/v1/chat/completions`, streamed: **not comparable to

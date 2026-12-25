@@ -1863,6 +1863,9 @@ plans 47.02 GiB of the card's 47.27, 0.79 of them a pass's scratch. With
 scratch is one allocation in which blocks that never run together lie over
 each other (`nemochonk/cuda/scratch.rs`), laid out before there is a device,
 so the plan is what is allocated.
+A wider pass than 2,048 does not fit beside that many binary16 positions and
+gains nothing much; what a prompt that long costs and returns is in
+[BENCHMARKS.md](BENCHMARKS.md#nemochonk-nano-95b-a7b-nemochonk).
 
 ## Chat format
 

@@ -9,7 +9,7 @@ use llmcuda_backend::{Backend, Collective, KernelLaunch, LaunchDims, PushArg};
 use super::cache::OPEN_RING_ROWS;
 use super::kernels::{Hy4Kernels, dims};
 use super::layer::{IndexerInputs, IndexerWeights, LayerCaches, PassView};
-use super::{Hy4Error, INDEX_DIM, INDEX_HEADS, PICKS, need};
+use super::{Hy4Error, INDEX_DIM, PICKS, need};
 use crate::backend::Cuda;
 use crate::comm::Comm;
 
@@ -95,12 +95,7 @@ impl Hy4Kernels {
         ix: &IndexerWeights,
         raw: &CudaSlice<f32>,
     ) -> Result<(), Hy4Error> {
-        need("indexer keys", raw.len(), pass.rows * INDEX_DIM)?;
-        need(
-            "indexer weights",
-            ix.tensors.len(),
-            IndexerWeights::ELEMENTS,
-        )?;
+        ix.check(raw, pass.rows)?;
         if pass.rows == 0 {
             return Ok(());
         }
@@ -121,22 +116,9 @@ impl Hy4Kernels {
                 .arg(&ix.eps);
             // SAFETY: lengths checked; a block a row, and one a pool writes;
             // the slots' extents are the caller's contract.
-            unsafe { b.launch(dims((pass.rows, 1, 1), INDEX_DIM as u32)) }?;
+            unsafe { b.launch(dims((pass.rows, 1, 1), 2 * INDEX_DIM as u32)) }?;
         }
         Ok(())
-    }
-
-    fn indexed(pass: &PassView, x: &IndexerInputs) -> Result<(), Hy4Error> {
-        need(
-            "indexer queries",
-            x.queries.len(),
-            pass.rows * INDEX_HEADS * INDEX_DIM,
-        )?;
-        need(
-            "indexer head weights",
-            x.weights.len(),
-            pass.rows * INDEX_HEADS,
-        )
     }
 
     /// Every score of the pass rows `run`, `[run][stride]`, `stride` being
@@ -171,7 +153,7 @@ impl Hy4Kernels {
         (step, stride): (usize, usize),
         scores: &mut CudaSlice<f32>,
     ) -> Result<(), Hy4Error> {
-        Self::indexed(pass, x)?;
+        x.check(pass.rows)?;
         need("pass rows", pass.rows, run.end)?;
         need("indexer scores", scores.len(), run.len() * stride)?;
         let places = pass.pools / step;
@@ -222,7 +204,7 @@ impl Hy4Kernels {
         if pass.pools <= PICKS || pass.rows == 0 {
             return Ok(());
         }
-        Self::indexed(pass, x)?;
+        x.check(pass.rows)?;
         need("indexer picks", picks.len(), pass.rows * PICKS)?;
         let others = |comm: &&Comm| comm.size() > 1 && pass.rows >= SHARED_ROWS;
         let Some(comm) = x.among.filter(others) else {
@@ -292,14 +274,17 @@ impl Hy4Kernels {
         lists: &mut CudaSlice<f32>,
         picks: &mut CudaSlice<i32>,
     ) -> Result<(), Hy4Error> {
-        let grid = Grid::new(run.len(), pass.pools);
-        let (row0, end) = (run.start as i32, run.end as i32);
-        let chunk = grid.chunk as i32;
-        let a_row = dims((run.len(), 1, 1), PICK_THREADS);
-
         let step = pass.pools.div_ceil(SAMPLED);
-        self.score_places(stream, pass, caches, x, run, (step, LIST_WORDS), lists)?;
-        let (step, rank) = (step as i32, floor_rank(step) as i32);
+        self.score_places(
+            stream,
+            pass,
+            caches,
+            x,
+            run.clone(),
+            (step, LIST_WORDS),
+            lists,
+        )?;
+        let (row0, step, rank) = (run.start as i32, step as i32, floor_rank(step) as i32);
         let mut b = Cuda::launch(stream, &self.floor);
         b.arg(pass.table)
             .arg(&mut *lists)
@@ -307,8 +292,25 @@ impl Hy4Kernels {
             .arg(&step)
             .arg(&rank);
         // SAFETY: a block reads its row's sample and writes its list's head.
-        unsafe { b.launch(a_row) }?;
+        unsafe { b.launch(dims((run.len(), 1, 1), PICK_THREADS)) }?;
+        self.select_listed(stream, pass, caches, x, run, lists, picks)
+    }
 
+    /// The rest of it, for rows whose lists have their floors.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn select_listed(
+        &self,
+        stream: &Arc<CudaStream>,
+        pass: &PassView,
+        caches: &LayerCaches,
+        x: &IndexerInputs,
+        run: Range<usize>,
+        lists: &mut CudaSlice<f32>,
+        picks: &mut CudaSlice<i32>,
+    ) -> Result<(), Hy4Error> {
+        let grid = Grid::new(run.len(), pass.pools);
+        let (row0, end) = (run.start as i32, run.end as i32);
+        let chunk = grid.chunk as i32;
         let mut b = Cuda::launch(stream, &self.scan[usize::from(grid.pairs)]);
         b.arg(x.queries)
             .arg(x.weights)
@@ -333,7 +335,7 @@ impl Hy4Kernels {
             .arg(picks)
             .arg(&row0);
         // SAFETY: a block a row, writing that row's list and picks.
-        unsafe { b.launch(a_row) }?;
+        unsafe { b.launch(dims((run.len(), 1, 1), PICK_THREADS)) }?;
         Ok(())
     }
 }

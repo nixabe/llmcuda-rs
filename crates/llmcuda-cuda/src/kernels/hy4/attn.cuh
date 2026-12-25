@@ -140,6 +140,148 @@ __device__ __forceinline__ void hy_turn_keys(const HyShare& k, uint4& even, uint
     odd = mine ? x : y;
 }
 
+// The queries of heads h0 + 16u + g and h0 + 16u + 8 + g over a warp's share
+// of a cache row, a pair a word, the rotated last, and what their largest
+// score starts from: the sink has a weight and no value, and is in the first
+// split. A head past the last is the last again, and not written.
+template <int N>
+__device__ __forceinline__ void hy_queries(
+    const unsigned short* absorbed, const float* q, const float2* turns, const float* sinks,
+    int heads, int row, int h0, int split, unsigned (&qk)[N][9], float (&top)[N]
+) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
+    const long long at = (long long)row * heads;
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+        const int h = min(h0 + 8 * i + g, heads - 1);
+        const uint4* p = (const uint4*)(absorbed + (at + h) * HY_LATENT + warp * 64 + 16 * t);
+        const uint4 a = p[0], b = p[1];
+        qk[i][0] = a.x; qk[i][1] = a.y; qk[i][2] = a.z; qk[i][3] = a.w;
+        qk[i][4] = b.x; qk[i][5] = b.y; qk[i][6] = b.z; qk[i][7] = b.w;
+        const float2 v = *(const float2*)(q + (at + h) * HY_QUERY + HY_NOPE + warp * 8 + 2 * t);
+        const float2 o = hy_turn(v.x, v.y, turns[(long long)row * 32 + warp * 4 + t]);
+        qk[i][8] = hy_pack(o.x, o.y);
+        top[i] = split == 0 ? sinks[h] : HY_LOWEST;
+    }
+}
+
+// Four products' scores of keys n and n + 1, those from `to_n` on taken out.
+__device__ __forceinline__ void hy_masked(float4 sum, int n, int to_n, float (&sc)[4]) {
+    const bool x = n < to_n, y = n + 1 < to_n;
+    sc[0] = x ? sum.x * HY_SCALE : HY_LOWEST;
+    sc[1] = y ? sum.y * HY_SCALE : HY_LOWEST;
+    sc[2] = x ? sum.z * HY_SCALE : HY_LOWEST;
+    sc[3] = y ? sum.w * HY_SCALE : HY_LOWEST;
+}
+
+// A tile's largest scores of heads g and 8 + g of its sixteen, to `highest`.
+__device__ __forceinline__ void hy_highest(const float (&sc)[4], float* highest) {
+    const int lane = threadIdx.x & 31;
+    float a = fmaxf(sc[0], sc[1]), b = fmaxf(sc[2], sc[3]);
+#pragma unroll
+    for (int off = 2; off > 0; off >>= 1) {
+        a = fmaxf(a, __shfl_xor_sync(0xffffffff, a, off));
+        b = fmaxf(b, __shfl_xor_sync(0xffffffff, b, off));
+    }
+    if ((lane & 3) == 0) {
+        highest[lane >> 2] = a;
+        highest[8 + (lane >> 2)] = b;
+    }
+}
+
+// A tile's weights times its keys.
+template <int U>
+__device__ __forceinline__ void hy_values(
+    const HyShare& k, const uint2 (&a)[U], float (&acc)[U][8][4]
+) {
+    uint4 va, vb;
+    hy_turn_keys(k, va, vb);
+#pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        const unsigned x = m < 2 ? va.x : m < 4 ? va.y : m < 6 ? va.z : va.w;
+        const unsigned y = m < 2 ? vb.x : m < 4 ? vb.y : m < 6 ? vb.z : vb.w;
+        const unsigned b = m & 1 ? (x >> 16) | (y & 0xffff0000u) : (x & 0xffffu) | (y << 16);
+#pragma unroll
+        for (int u = 0; u < U; ++u) hy_mma(acc[u][m], a[u].x, a[u].y, b);
+    }
+}
+
+// What a block read, on its way out: `acc` a warp's share of it, `top` the
+// largest scores, and `total` the sums of the weights warp `weighed` made, by
+// tile and then sixteen heads, or none if it is negative. `sums` is shared
+// memory for (T + HY_ATTN_WARPS) 16 U floats. A block meets once.
+template <int U, int T>
+__device__ __forceinline__ void hy_leave(
+    const float (&acc)[U][8][4], const float (&top)[2 * U], const float (&total)[2], int weighed,
+    const float* sinks, unsigned short* out, float4* tops, int heads, int row, int h0, int split,
+    int splits, float* sums
+) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
+    const long long at = (long long)row * heads;
+    // The sum of a head's weights, tile by tile, and the size of the largest
+    // element of each warp's share of its output.
+    float* sizes = sums + T * 16 * U;
+    if (splits > 1)
+#pragma unroll
+        for (int i = 0; i < 2 * U; ++i) {
+            float most = 0.0f;
+#pragma unroll
+            for (int m = 0; m < 8; ++m)
+#pragma unroll
+                for (int j = 0; j < 2; ++j)
+                    most = fmaxf(most, fabsf(acc[i >> 1][m][2 * (i & 1) + j]));
+            most = fmaxf(most, __shfl_xor_sync(0xffffffff, most, 1));
+            most = fmaxf(most, __shfl_xor_sync(0xffffffff, most, 2));
+            if (t == 0) sizes[warp * 16 * U + 8 * i + g] = most;
+        }
+    if (weighed >= 0)
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            float s = total[i];
+            s += __shfl_xor_sync(0xffffffff, s, 1);
+            s += __shfl_xor_sync(0xffffffff, s, 2);
+            if (t == 0) sums[weighed * 16 + 8 * i + g] = s;
+        }
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < 2 * U; ++i) {
+        float s = sums[t * 16 * U + 8 * i + g];
+        if (T == 8) s += sums[(t + 4) * 16 * U + 8 * i + g];
+        s += __shfl_xor_sync(0xffffffff, s, 1);
+        s += __shfl_xor_sync(0xffffffff, s, 2);
+        const int h = h0 + 8 * i + g;
+        if (h >= heads) continue;
+        if (split == 0) s += __expf(sinks[h] - top[i]);
+        const int e = warp * 64 + 16 * t;
+        const float(*a)[4] = acc[i >> 1];
+        const int c = 2 * (i & 1);
+        uint4* o = (uint4*)(out + ((at + h) * splits + split) * HY_LATENT + e);
+        if (splits == 1) {
+            const float inv = 1.0f / s;
+#pragma unroll
+            for (int j = 0; j < 2; ++j)
+                o[j] = make_uint4(hy_pack(a[0][c + j] * inv, a[1][c + j] * inv),
+                                  hy_pack(a[2][c + j] * inv, a[3][c + j] * inv),
+                                  hy_pack(a[4][c + j] * inv, a[5][c + j] * inv),
+                                  hy_pack(a[6][c + j] * inv, a[7][c + j] * inv));
+        } else {
+            float most = 0.0f;
+#pragma unroll
+            for (int w = 0; w < HY_ATTN_WARPS; ++w)
+                most = fmaxf(most, sizes[w * 16 * U + 8 * i + g]);
+            const float step = most * (1.0f / HY_FIXED), inv = most > 0.0f ? 1.0f / step : 0.0f;
+            if (warp == 0 && t == 0)
+                tops[(at + h) * splits + split] = make_float4(top[i], s, step, 0.0f);
+#pragma unroll
+            for (int j = 0; j < 2; ++j)
+                o[j] = make_uint4(hy_fix(a[0][c + j] * inv, a[1][c + j] * inv),
+                                  hy_fix(a[2][c + j] * inv, a[3][c + j] * inv),
+                                  hy_fix(a[4][c + j] * inv, a[5][c + j] * inv),
+                                  hy_fix(a[6][c + j] * inv, a[7][c + j] * inv));
+        }
+    }
+}
+
 // `absorbed`: `[rows][heads][512]` binary16, `k_b`'s output. `q`:
 // `[rows][heads][256]` fp32, `q_b`'s, whose last 64 are turned here.
 //
@@ -174,24 +316,11 @@ __device__ __forceinline__ void hy4_attn(
     const unsigned char* cache = (const unsigned char*)slots[r.y * 3];
     const long long at = (long long)row * heads;
 
-    // Heads 16u + g and 16u + 8 + g of the block. One past the last is the
-    // last again, and not written.
+    // Heads 16u + g and 16u + 8 + g of the block.
     unsigned qk[2 * U][9];
     float top[2 * U];
     float acc[U][8][4];
-#pragma unroll
-    for (int i = 0; i < 2 * U; ++i) {
-        const int h = min(h0 + 8 * i + g, heads - 1);
-        const uint4* p = (const uint4*)(absorbed + (at + h) * HY_LATENT + warp * 64 + 16 * t);
-        const uint4 a = p[0], b = p[1];
-        qk[i][0] = a.x; qk[i][1] = a.y; qk[i][2] = a.z; qk[i][3] = a.w;
-        qk[i][4] = b.x; qk[i][5] = b.y; qk[i][6] = b.z; qk[i][7] = b.w;
-        const float2 v = *(const float2*)(q + (at + h) * HY_QUERY + HY_NOPE + warp * 8 + 2 * t);
-        const float2 o = hy_turn(v.x, v.y, turns[(long long)row * 32 + warp * 4 + t]);
-        qk[i][8] = hy_pack(o.x, o.y);
-        // The sink has a weight and no value.
-        top[i] = split == 0 ? sinks[h] : HY_LOWEST;
-    }
+    hy_queries(absorbed, q, turns, sinks, heads, row, h0, split, qk, top);
 #pragma unroll
     for (int u = 0; u < U; ++u)
 #pragma unroll
@@ -273,22 +402,8 @@ __device__ __forceinline__ void hy4_attn(
                 sum.z += part.z;
                 sum.w += part.w;
             }
-            const int n = (s0 + mi) * 8 + 2 * t;
-            const bool x = n < to_n, y = n + 1 < to_n;
-            sc[0] = x ? sum.x * HY_SCALE : HY_LOWEST;
-            sc[1] = y ? sum.y * HY_SCALE : HY_LOWEST;
-            sc[2] = x ? sum.z * HY_SCALE : HY_LOWEST;
-            sc[3] = y ? sum.w * HY_SCALE : HY_LOWEST;
-            float a = fmaxf(sc[0], sc[1]), b = fmaxf(sc[2], sc[3]);
-#pragma unroll
-            for (int off = 2; off > 0; off >>= 1) {
-                a = fmaxf(a, __shfl_xor_sync(0xffffffff, a, off));
-                b = fmaxf(b, __shfl_xor_sync(0xffffffff, b, off));
-            }
-            if (t == 0) {
-                highest[mi][16 * mu + g] = a;
-                highest[mi][16 * mu + 8 + g] = b;
-            }
+            hy_masked(sum, (s0 + mi) * 8 + 2 * t, to_n, sc);
+            hy_highest(sc, highest[mi] + 16 * mu);
         }
         __syncthreads();
 
@@ -332,86 +447,16 @@ __device__ __forceinline__ void hy4_attn(
         }
 #pragma unroll
         for (int i = 0; i < T; ++i) {
-            uint4 va, vb;
-            hy_turn_keys(k[i], va, vb);
             uint2 a[U];
 #pragma unroll
             for (int u = 0; u < U; ++u) a[u] = weights[i][u][lane];
-#pragma unroll
-            for (int m = 0; m < 8; ++m) {
-                const unsigned x = m < 2 ? va.x : m < 4 ? va.y : m < 6 ? va.z : va.w;
-                const unsigned y = m < 2 ? vb.x : m < 4 ? vb.y : m < 6 ? vb.z : vb.w;
-                const unsigned b = m & 1 ? (x >> 16) | (y & 0xffff0000u) : (x & 0xffffu) | (y << 16);
-#pragma unroll
-                for (int u = 0; u < U; ++u) hy_mma(acc[u][m], a[u].x, a[u].y, b);
-            }
+            hy_values(k[i], a, acc);
         }
     }
     __syncthreads();
 
-    // The sum of a head's weights, tile by tile, and the size of the largest
-    // element of each warp's share of its output.
-    float* sums = (float*)products;
-    float* sizes = sums + T * 16 * U;
-    if (splits > 1)
-#pragma unroll
-        for (int i = 0; i < 2 * U; ++i) {
-            float most = 0.0f;
-#pragma unroll
-            for (int m = 0; m < 8; ++m)
-#pragma unroll
-                for (int j = 0; j < 2; ++j)
-                    most = fmaxf(most, fabsf(acc[i >> 1][m][2 * (i & 1) + j]));
-            most = fmaxf(most, __shfl_xor_sync(0xffffffff, most, 1));
-            most = fmaxf(most, __shfl_xor_sync(0xffffffff, most, 2));
-            if (t == 0) sizes[warp * 16 * U + 8 * i + g] = most;
-        }
-    if (weighs)
-#pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            float s = total[i];
-            s += __shfl_xor_sync(0xffffffff, s, 1);
-            s += __shfl_xor_sync(0xffffffff, s, 2);
-            if (t == 0) sums[mi * 16 * U + 16 * mu + 8 * i + g] = s;
-        }
-    __syncthreads();
-#pragma unroll
-    for (int i = 0; i < 2 * U; ++i) {
-        float s = sums[t * 16 * U + 8 * i + g];
-        if (T == 8) s += sums[(t + 4) * 16 * U + 8 * i + g];
-        s += __shfl_xor_sync(0xffffffff, s, 1);
-        s += __shfl_xor_sync(0xffffffff, s, 2);
-        const int h = h0 + 8 * i + g;
-        if (h >= heads) continue;
-        if (split == 0) s += __expf(sinks[h] - top[i]);
-        const int e = warp * 64 + 16 * t;
-        const float(*a)[4] = acc[i >> 1];
-        const int c = 2 * (i & 1);
-        uint4* o = (uint4*)(out + ((at + h) * splits + split) * HY_LATENT + e);
-        if (splits == 1) {
-            const float inv = 1.0f / s;
-#pragma unroll
-            for (int j = 0; j < 2; ++j)
-                o[j] = make_uint4(hy_pack(a[0][c + j] * inv, a[1][c + j] * inv),
-                                  hy_pack(a[2][c + j] * inv, a[3][c + j] * inv),
-                                  hy_pack(a[4][c + j] * inv, a[5][c + j] * inv),
-                                  hy_pack(a[6][c + j] * inv, a[7][c + j] * inv));
-        } else {
-            float most = 0.0f;
-#pragma unroll
-            for (int w = 0; w < HY_ATTN_WARPS; ++w)
-                most = fmaxf(most, sizes[w * 16 * U + 8 * i + g]);
-            const float step = most * (1.0f / HY_FIXED), inv = most > 0.0f ? 1.0f / step : 0.0f;
-            if (warp == 0 && t == 0)
-                tops[(at + h) * splits + split] = make_float4(top[i], s, step, 0.0f);
-#pragma unroll
-            for (int j = 0; j < 2; ++j)
-                o[j] = make_uint4(hy_fix(a[0][c + j] * inv, a[1][c + j] * inv),
-                                  hy_fix(a[2][c + j] * inv, a[3][c + j] * inv),
-                                  hy_fix(a[4][c + j] * inv, a[5][c + j] * inv),
-                                  hy_fix(a[6][c + j] * inv, a[7][c + j] * inv));
-        }
-    }
+    hy_leave<U, T>(acc, top, total, weighs ? mi * U + mu : -1, sinks, out, tops, heads, row, h0,
+                   split, splits, (float*)products);
 }
 
 #define HY_ATTN_ENTRY(name, U, T, Q8)                                                       \

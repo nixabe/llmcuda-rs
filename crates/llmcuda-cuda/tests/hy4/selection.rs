@@ -5,17 +5,17 @@ use std::sync::Arc;
 use cudarc::driver::CudaSlice;
 use llmcuda_backend::{Backend, Collective};
 use llmcuda_cuda::kernels::hy4::{
-    Hy4Kernels, IndexerInputs, LayerCaches, Pass, RowFormat, Segment, pool_key_bytes,
-    pool_key_place,
+    Hy4Kernels, Hy4Scratch, IndexerInputs, LayerCaches, OPEN_RING_BYTES, Pass, RowFormat, Segment,
+    Slot, pool_key_bytes, pool_key_place, slot_table,
 };
 use llmcuda_cuda::{Comm, CommConfig, CommError, Cuda, Rank, Team};
 use llmcuda_kernels::f16::{round_through_f16, to_f16_bits};
 use llmcuda_kernels::hy4 as reference;
-use llmcuda_kernels::hy4::{INDEX_DIM, PICKS, POOL};
+use llmcuda_kernels::hy4::{INDEX_DIM, PICKS, POOL, VALUE};
 use llmcuda_kernels::rng::Xorshift64Star;
 
 use crate::gate::{HALF_ULP, exchanged, host_scores, rms};
-use crate::rig::{DevicePass, Inputs, Rig, rig};
+use crate::rig::{DevicePass, DeviceWeights, HostWeights, Inputs, Rig, limits, rig};
 
 /// The last `rows` positions of a sequence whose pool keys are given: a pass
 /// of them, and the caches it reads.
@@ -27,13 +27,7 @@ struct Asked {
 }
 
 fn asked(rig: &Rig, x: &Inputs, keys: &[f32], start: usize, rows: usize) -> Asked {
-    let mut halves = vec![0xffffu16; pool_key_bytes(keys.len() / INDEX_DIM * POOL) / 2];
-    for (p, key) in keys.as_chunks::<INDEX_DIM>().0.iter().enumerate() {
-        for (i, &v) in key.iter().enumerate() {
-            halves[pool_key_place(p, i)] = to_f16_bits(v);
-        }
-    }
-    let pools = rig.up(&halves);
+    let pools = placed(rig, keys);
     let slots = rig.up(&[0u64, Cuda::address(&pools, &rig.stream).raw(), 0]);
     // The inputs hold only the rows that ask: they are the pass's rows
     // 0.., at positions `start..`.
@@ -320,4 +314,119 @@ fn cards_that_share_a_selection_have_all_of_it() {
         Ok::<_, CommError>(())
     })
     .unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// Pool keys where the kernels look for them.
+fn placed(rig: &Rig, keys: &[f32]) -> CudaSlice<u16> {
+    let mut halves = vec![0xffffu16; pool_key_bytes(keys.len() / INDEX_DIM * POOL) / 2];
+    for (p, key) in keys.as_chunks::<INDEX_DIM>().0.iter().enumerate() {
+        for (i, &v) in key.iter().enumerate() {
+            halves[pool_key_place(p, i)] = to_f16_bits(v);
+        }
+    }
+    rig.up(&halves)
+}
+
+/// A decode step chooses in the launch its layer begins with, and picks what
+/// `Hy4Kernels::select` does: at both ends of what each keeps, in one row
+/// and eight, with scores all different, of seven values, and all the same.
+#[test]
+fn a_decode_step_picks_what_the_selection_does() {
+    let Some(rig) = rig() else { return };
+    let mut rng = Xorshift64Star::new(53);
+    let w = HostWeights::random(&mut rng, 16);
+    let weights = DeviceWeights::new(&rig, &w);
+    for (pools, sequences) in [
+        (513, 3),
+        (2_049, 8),
+        (8_192, 1),
+        (8_192, 8),
+        (8_193, 4),
+        (70_001, 8),
+        (262_140, 1),
+        (262_140, 3),
+    ] {
+        let latent = Cuda::alloc_zeros::<u8>(&rig.stream, RowFormat::Half.bytes(pools * POOL + 4))
+            .expect("latent cache");
+        let open: Vec<_> = (0..sequences)
+            .map(|_| rig.up(&vec![0.0f32; OPEN_RING_BYTES / 4]))
+            .collect();
+        for case in 0..3 {
+            let mut x = match case {
+                1 => first_element(&mut rng, sequences),
+                _ => Inputs::random(&mut rng, 16, sequences, 1.0),
+            };
+            let mut keys = rng.vec_f32((pools + 1) * INDEX_DIM, -1.5, 1.5);
+            if case == 1 {
+                for (p, key) in keys.as_chunks_mut::<INDEX_DIM>().0.iter_mut().enumerate() {
+                    key[0] = (p * 7_919 % 7) as f32 / 8.0;
+                }
+            } else if case == 2 {
+                x.index_w.fill(0.0);
+            }
+            // No row completes a pool, so all may share the keys; each sees
+            // one fewer than the one before.
+            let segments: Vec<Segment> = (0..sequences)
+                .map(|s| Segment {
+                    sequence: s as u32,
+                    start: ((pools - s) * POOL + s % 3) as u32,
+                    rows: 1,
+                })
+                .collect();
+            let mut pass = DevicePass::new(&rig, &[(&x, 0, 0, sequences)]);
+            pass.pass = Pass::new(&segments);
+            pass.table = rig.up(pass.pass.table());
+            let keys = placed(&rig, &keys);
+            let slots: Vec<Slot> = open
+                .iter()
+                .map(|open| Slot {
+                    latent: Cuda::address(&latent, &rig.stream),
+                    pools: Cuda::address(&keys, &rig.stream),
+                    open: Cuda::address(open, &rig.stream),
+                })
+                .collect();
+            let slots = rig.up(&slot_table(&slots));
+            let caches = LayerCaches {
+                slots: Cuda::address(&slots, &rig.stream),
+                format: RowFormat::Half,
+                ring: 0,
+            };
+            let limits = limits(sequences, 16, pools * POOL + 4);
+            let mut scratch = Hy4Scratch::new(&rig.stream, limits).expect("scratch");
+            let mut out = rig.up(&vec![0.0f32; sequences * 16 * VALUE]);
+            let mut scores = rig.up(&vec![
+                0.0f32;
+                sequences * pools.max(8_192).next_multiple_of(8)
+            ]);
+            let mut picks = rig.up(&vec![0i32; sequences * PICKS]);
+            let (stream, view, indexer) = (&rig.stream, pass.view(), pass.indexer());
+            // Twice: the first leaves the launch's counts as it found them.
+            for _ in 0..2 {
+                rig.kernels
+                    .sparse_layer(
+                        stream,
+                        &view,
+                        &caches,
+                        &weights.layer(),
+                        &weights.indexer(),
+                        &pass.q,
+                        &pass.kv,
+                        &indexer,
+                        &mut scratch,
+                        &mut out,
+                    )
+                    .expect("the layer runs");
+                rig.kernels
+                    .select(stream, &view, &caches, &indexer, &mut scores, &mut picks)
+                    .expect("select");
+                let (step, whole) = (rig.down(&scratch.picks), rig.down(&picks));
+                for (s, (a, b)) in step.chunks(PICKS).zip(whole.chunks(PICKS)).enumerate() {
+                    assert!(
+                        (pools - s) <= PICKS || a == b,
+                        "case {case}, {pools} pools, row {s} of {sequences}"
+                    );
+                }
+            }
+        }
+    }
 }

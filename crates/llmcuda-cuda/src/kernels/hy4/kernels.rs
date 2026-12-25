@@ -3,11 +3,12 @@
 
 use std::sync::Arc;
 
+use cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT;
 use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream};
 use llmcuda_backend::{Backend, DeviceAddress, KernelLaunch, LaunchDims, PushArg};
 
 use super::layer::{LayerCaches, PassView};
-use super::{HeadStack, Hy4Error, LATENT, NOPE, POOL, ROPE, ROW, RowFormat, VALUE, WINDOW, need};
+use super::{HeadStack, Hy4Error, LATENT, NOPE, POOL, ROPE, ROW, RowFormat, VALUE, need};
 use crate::backend::Cuda;
 
 pub(super) const SRC: &str = concat!(
@@ -17,16 +18,15 @@ pub(super) const SRC: &str = concat!(
     include_str!("score.cuh"),
     include_str!("pick.cuh"),
     include_str!("deep.cuh"),
+    include_str!("choice.cuh"),
+    include_str!("front.cuh"),
     include_str!("attn.cuh"),
+    include_str!("once.cuh"),
     include_str!("wide.cuh"),
 );
 
 /// Threads of a per-head projection's block. Mirrors `HY_HEADS_WARPS`.
-const HEADS_THREADS: u32 = 256;
-/// Threads of an attention block. Mirrors `HY_ATTN_WARPS`.
-const ATTN_THREADS: u32 = 256;
-/// Threads of a wide window block. Mirrors `HY_WIDE_WARPS`.
-const WIDE_THREADS: u32 = 256;
+pub(super) const HEADS_THREADS: u32 = 256;
 /// Rotary bases: the sparse layers' and the window layers'.
 const BASES: [f64; 2] = [1.0e7, 1.0e4];
 
@@ -35,21 +35,6 @@ const BASES: [f64; 2] = [1.0e7, 1.0e4];
 /// is verified in the arithmetic it would have been decoded in.
 pub const NARROW_ROWS: usize = 24;
 
-/// Runs a row's keys are cut into, a block each, in a pass of `rows` rows.
-///
-/// A narrow pass has only its keys to spread over the card; from a row a
-/// multiprocessor on, a row is a block's work whole and there is nothing to
-/// merge.
-pub(super) const fn splits(rows: usize, window: bool) -> usize {
-    match (rows, window) {
-        (..=NARROW_ROWS, true) => 8,
-        (..=NARROW_ROWS, false) => 32,
-        (..72, true) => 2,
-        (..72, false) => 4,
-        _ => 1,
-    }
-}
-
 /// The compiled kernels of one device.
 pub struct Hy4Kernels {
     turns: CudaFunction,
@@ -57,14 +42,18 @@ pub struct Hy4Kernels {
     append: [CudaFunction; 2],
     /// Sixty-four pass rows a block, and eight.
     absorb: [CudaFunction; 2],
+    /// `front.cuh`'s, by what else is in the launch and [`RowFormat`].
+    pub(super) front: [[CudaFunction; 2]; 3],
     /// Thirty-two, and eight.
-    expand: [CudaFunction; 2],
+    pub(super) expand: [CudaFunction; 2],
     /// Thirty-two that go through the output gate or to binary16.
     expand_gated: CudaFunction,
     /// By [`RowFormat`], then sixteen heads a block or thirty-two.
-    attn: [[CudaFunction; 2]; 2],
+    pub(super) attn: [[CudaFunction; 2]; 2],
+    /// `once.cuh`'s, without the pass's pools and with them.
+    pub(super) once: [[CudaFunction; 2]; 2],
     /// Thirty-two heads a block, and sixty-four.
-    wide: [CudaFunction; 2],
+    pub(super) wide: [CudaFunction; 2],
     pub(super) pools_and_ring: CudaFunction,
     pub(super) pools: CudaFunction,
     pub(super) ring: CudaFunction,
@@ -76,9 +65,11 @@ pub struct Hy4Kernels {
     pub(super) scan: [CudaFunction; 2],
     pub(super) choose: CudaFunction,
     freqs: CudaSlice<f64>,
+    /// The card's.
+    pub(super) multiprocessors: usize,
 }
 
-const fn format_index(format: RowFormat) -> usize {
+pub(super) const fn format_index(format: RowFormat) -> usize {
     match format {
         RowFormat::Half => 0,
         RowFormat::Q8_0 => 1,
@@ -107,11 +98,29 @@ impl Hy4Kernels {
             turns: kernel("hy4_turns")?,
             append: [kernel("hy4_append_half")?, kernel("hy4_append_q8")?],
             absorb: [kernel("hy4_absorb_n64")?, kernel("hy4_absorb_n8")?],
+            front: [
+                [
+                    kernel("hy4_front_plain_half")?,
+                    kernel("hy4_front_plain_q8")?,
+                ],
+                [
+                    kernel("hy4_front_pools_half")?,
+                    kernel("hy4_front_pools_q8")?,
+                ],
+                [
+                    kernel("hy4_front_choice_half")?,
+                    kernel("hy4_front_choice_q8")?,
+                ],
+            ],
             expand: [kernel("hy4_expand_n32")?, kernel("hy4_expand_n8")?],
             expand_gated: kernel("hy4_expand_n32_gated")?,
             attn: [
                 [kernel("hy4_attn_u1_half")?, kernel("hy4_attn_u2_half")?],
                 [kernel("hy4_attn_u1_q8")?, kernel("hy4_attn_u2_q8")?],
+            ],
+            once: [
+                [kernel("hy4_once_half")?, kernel("hy4_once_q8")?],
+                [kernel("hy4_once_pools_half")?, kernel("hy4_once_pools_q8")?],
             ],
             wide: [kernel("hy4_wide_u2")?, kernel("hy4_wide_u4")?],
             pools_and_ring: kernel("hy4_pools_and_ring")?,
@@ -123,6 +132,7 @@ impl Hy4Kernels {
             scan: [kernel("hy4_scan_r1")?, kernel("hy4_scan_r2")?],
             choose: kernel("hy4_choose")?,
             freqs: Cuda::upload(&Cuda::default_stream(ctx), &freqs)?,
+            multiprocessors: ctx.attribute(CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize,
         })
     }
 
@@ -251,82 +261,6 @@ impl Hy4Kernels {
         unsafe { b.launch(dims(grid, HEADS_THREADS)) }?;
         Ok(())
     }
-
-    /// What every head of a run of rows reads, and how many splits it is in:
-    /// `[rows][heads][splits][512]` of sixteen bits to `a.out`, and for more
-    /// than one four floats each to `a.tops`, for [`Self::expand_at`]. The
-    /// callers have room for the [`splits`] of the pass.
-    pub(super) fn attend_at(
-        &self,
-        stream: &Arc<CudaStream>,
-        a: &AttendAt,
-        caches: &LayerCaches,
-        sinks: &CudaSlice<f32>,
-        window: usize,
-    ) -> Result<usize, Hy4Error> {
-        need("sinks", sinks.len(), a.heads)?;
-        if a.pass_rows > NARROW_ROWS
-            && window == WINDOW
-            && caches.format == RowFormat::Half
-            && a.window_from == DeviceAddress::from_raw(0)
-        {
-            self.attend_wide(stream, a, caches, sinks)?;
-            return Ok(1);
-        }
-        let splits = splits(a.pass_rows, window > 0);
-        // Sixteen heads a block over twice the keys a step, where the card
-        // has multiprocessors to spare.
-        let wide = usize::from(a.heads > 16 && a.pass_rows > NARROW_ROWS);
-        let (h, w, ring) = (a.heads as i32, window as i32, caches.ring as i32);
-        let mut b = Cuda::launch(stream, &self.attn[format_index(caches.format)][wide]);
-        b.arg(&a.absorbed)
-            .arg(&a.q)
-            .arg(&a.turns)
-            .arg(&a.table)
-            .arg(&caches.slots)
-            .arg(&a.picks)
-            .arg(&a.window_from)
-            .arg(sinks)
-            .arg(&a.out)
-            .arg(&a.tops)
-            .arg(&h)
-            .arg(&w)
-            .arg(&ring);
-        let grid = (a.heads.div_ceil(16 << wide), a.rows, splits);
-        // SAFETY: the callers hold `rows` rows at every address; a block
-        // writes its own row's heads, or its own split's partials.
-        unsafe { b.launch(dims(grid, ATTN_THREADS)) }?;
-        Ok(splits)
-    }
-
-    /// [`Self::attend_at`] for a window layer's rows in a wide pass: a row's
-    /// whole window at once.
-    fn attend_wide(
-        &self,
-        stream: &Arc<CudaStream>,
-        a: &AttendAt,
-        caches: &LayerCaches,
-        sinks: &CudaSlice<f32>,
-    ) -> Result<(), Hy4Error> {
-        let whole = usize::from(a.heads.is_multiple_of(64));
-        let (h, w, ring) = (a.heads as i32, WINDOW as i32, caches.ring as i32);
-        let mut b = Cuda::launch(stream, &self.wide[whole]);
-        b.arg(&a.absorbed)
-            .arg(&a.q)
-            .arg(&a.turns)
-            .arg(&a.table)
-            .arg(&caches.slots)
-            .arg(sinks)
-            .arg(&a.out)
-            .arg(&h)
-            .arg(&w)
-            .arg(&ring);
-        let grid = (a.heads.div_ceil(32 << whole), a.rows, 1);
-        // SAFETY: the callers hold `rows` rows at every address; a block
-        // writes its own row's heads.
-        unsafe { b.launch(dims(grid, WIDE_THREADS)) }?;
-        Ok(())
-    }
 }
 
 /// The kernel of `[narrow's, wide's]` a run of `rows` rows takes through a
@@ -347,7 +281,7 @@ fn heads_grid(
 
 /// Blocks a head's matrix is cut into. A narrow pass is a block a head: cut
 /// in two, it fills the card.
-const fn parts_of(heads: usize, rows: usize) -> usize {
+pub(super) const fn parts_of(heads: usize, rows: usize) -> usize {
     if rows > 8 || heads > 36 { 1 } else { 2 }
 }
 
@@ -360,21 +294,4 @@ pub(in crate::kernels) struct ExpandAt {
     pub gate: DeviceAddress,
     pub full: DeviceAddress,
     pub half: DeviceAddress,
-}
-
-/// Where a run of a pass's rows has its inputs, and its output.
-pub(super) struct AttendAt {
-    pub absorbed: DeviceAddress,
-    pub q: DeviceAddress,
-    pub turns: DeviceAddress,
-    pub table: DeviceAddress,
-    pub picks: DeviceAddress,
-    /// Null without a table.
-    pub window_from: DeviceAddress,
-    pub out: DeviceAddress,
-    pub tops: DeviceAddress,
-    pub heads: usize,
-    /// Rows of the run, and of the pass it is part of.
-    pub rows: usize,
-    pub pass_rows: usize,
 }

@@ -128,15 +128,15 @@ extern "C" __global__ void hy4_turns(
 // Q8: the row as q8_0, llama.cpp's `quantize_row_q8_0_ref` a block of 32:
 // d = amax / 127, q = round(x / d). A block is eight threads.
 //
-// grid: (rows,). block: 160 threads, the first 144 with four elements each.
+// block: at least 160 threads, the first 144 with four elements each.
 template <bool Q8>
 __device__ __forceinline__ void hy4_append_row(
-    const float* __restrict__ kv, const float* __restrict__ norm,
+    int row, const float* __restrict__ kv, const float* __restrict__ norm,
     const float2* __restrict__ turns, const int4* __restrict__ rows,
     const unsigned long long* __restrict__ slots, float eps, int ring
 ) {
     __shared__ float sums[4];
-    const int row = blockIdx.x, i = threadIdx.x, warp = i >> 5;
+    const int i = threadIdx.x, warp = i >> 5;
     const bool live = i < HY_KEY / 4;
     float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     if (live) v = *(const float4*)(kv + (long long)row * HY_KEY + i * 4);
@@ -184,12 +184,12 @@ extern "C" __global__ void __launch_bounds__(160) hy4_append_half(
     const float* kv, const float* norm, const float2* turns, const int4* rows,
     const unsigned long long* slots, float eps, int ring
 ) {
-    hy4_append_row<false>(kv, norm, turns, rows, slots, eps, ring);
+    hy4_append_row<false>(blockIdx.x, kv, norm, turns, rows, slots, eps, ring);
 }
 
 extern "C" __global__ void __launch_bounds__(160) hy4_append_q8(
     const float* kv, const float* norm, const float2* turns, const int4* rows,
     const unsigned long long* slots, float eps, int ring
 ) {
-    hy4_append_row<true>(kv, norm, turns, rows, slots, eps, ring);
+    hy4_append_row<true>(blockIdx.x, kv, norm, turns, rows, slots, eps, ring);
 }

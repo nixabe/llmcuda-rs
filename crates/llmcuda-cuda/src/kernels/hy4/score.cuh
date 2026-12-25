@@ -12,6 +12,8 @@
 // The products of a row and an octet are summed in the same order whatever R
 // is, so a score has the same bits in every kernel here.
 #define HY_OCTETS 2
+// 1 / sqrt(128 * 16)
+#define HY_IX_SCALE 0.022097086912079608f
 #ifndef HY_SCORE_BOUNDS
 #define HY_SCORE_BOUNDS __launch_bounds__(128, 3)
 #endif
@@ -81,11 +83,29 @@ struct HyQueries {
             b[r][2 * s] = hy_pack(y0.x, y0.y);
             b[r][2 * s + 1] = hy_pack(y1.x, y1.y);
         }
-        // 1 / sqrt(128 * 16)
         const float* w = index_w + row * HY_IX_HEADS;
         const float wx = w[g], wy = w[8 + g];
-        wa[r] = live ? wx * 0.022097086912079608f : 0.0f;
-        wb[r] = live ? wy * 0.022097086912079608f : 0.0f;
+        wa[r] = live ? wx * HY_IX_SCALE : 0.0f;
+        wb[r] = live ? wy * HY_IX_SCALE : 0.0f;
+    }
+
+    // From a block's queries as `hy_score_row` stages them, turned.
+    __device__ __forceinline__ void staged(int r, const uint4* stage, float wx, float wy) {
+        const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint4 x = stage[g * 16 + 4 * t + l], y = stage[(8 + g) * 16 + 4 * t + l];
+            a[r][4 * l] = x.x;
+            a[r][4 * l + 1] = x.y;
+            a[r][4 * l + 2] = x.z;
+            a[r][4 * l + 3] = x.w;
+            b[r][4 * l] = y.x;
+            b[r][4 * l + 1] = y.y;
+            b[r][4 * l + 2] = y.z;
+            b[r][4 * l + 3] = y.w;
+        }
+        wa[r] = wx * HY_IX_SCALE;
+        wb[r] = wy * HY_IX_SCALE;
     }
 
     // Every lane of quarter t gets the scores of pools 2t and 2t + 1 of each

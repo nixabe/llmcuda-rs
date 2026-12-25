@@ -6,11 +6,13 @@ use std::sync::Arc;
 use cudarc::driver::{CudaSlice, CudaStream};
 use llmcuda_backend::{Backend, DeviceAddress};
 
-use super::kernels::{AttendAt, ExpandAt, Hy4Kernels, splits};
+use super::front::{BOARD_WORDS, Chosen, FRONT_ROWS};
+use super::kernels::{ExpandAt, Hy4Kernels};
+use super::read::{AttendAt, splits};
 use super::select::score_stride;
 use super::{
-    HeadStack, Hy4Error, INDEX_DIM, LATENT, PICKS, POOL, Pass, QUERY, ROPE, RowFormat, VALUE,
-    WINDOW, need,
+    HeadStack, Hy4Error, INDEX_DIM, INDEX_HEADS, LATENT, PICKS, POOL, Pass, QUERY, ROPE, RowFormat,
+    VALUE, WINDOW, need,
 };
 use crate::backend::Cuda;
 use crate::comm::Comm;
@@ -97,6 +99,12 @@ pub struct IndexerWeights<'a> {
 impl IndexerWeights<'_> {
     /// Floats [`Self::tensors`] holds.
     pub const ELEMENTS: usize = 2 * INDEX_DIM + 2 * INDEX_DIM * INDEX_DIM + POOL * INDEX_DIM;
+
+    /// Whether these and `rows` rows of `indexer_k`'s output are whole.
+    pub(super) fn check(&self, keys: &CudaSlice<f32>, rows: usize) -> Result<(), Hy4Error> {
+        need("indexer keys", keys.len(), rows * INDEX_DIM)?;
+        need("indexer weights", self.tensors.len(), Self::ELEMENTS)
+    }
 }
 
 /// The outputs of a sparse layer's indexer projections for a pass.
@@ -111,6 +119,19 @@ pub struct IndexerInputs<'a> {
     /// each picks for some of a wide pass's rows, and they give each other
     /// what they picked.
     pub among: Option<&'a Comm>,
+}
+
+impl IndexerInputs<'_> {
+    /// Whether the queries and their weights are those of `rows` rows.
+    pub(super) fn check(&self, rows: usize) -> Result<(), Hy4Error> {
+        let queries = rows * INDEX_HEADS * INDEX_DIM;
+        need("indexer queries", self.queries.len(), queries)?;
+        need(
+            "indexer head weights",
+            self.weights.len(),
+            rows * INDEX_HEADS,
+        )
+    }
 }
 
 /// Where a layer's attention goes, `[rows][heads][256]`: what `v_b` makes of
@@ -163,14 +184,17 @@ impl Hy4Limits {
 /// Everything the kernels write that no pass outlives. One a device.
 pub struct Hy4Scratch {
     limits: Hy4Limits,
-    absorbed: CudaSlice<u16>,
+    pub(super) absorbed: CudaSlice<u16>,
     /// `[rows][heads][splits][512]` of the last read, and how many splits it
     /// was in.
     latent: CudaSlice<u16>,
     splits: usize,
     /// `[rows][heads][splits][4]`, for more than one.
     tops: CudaSlice<f32>,
-    scores: CudaSlice<f32>,
+    pub(super) scores: CudaSlice<f32>,
+    /// What the blocks of a [front launch](super::front) count on, at zero
+    /// between two of them.
+    pub(super) board: CudaSlice<u32>,
     /// `[rows][511]`: what the last sparse layer's rows read.
     pub picks: CudaSlice<i32>,
 }
@@ -195,12 +219,18 @@ impl Hy4Scratch {
             splits: 1,
             tops: Cuda::alloc_zeros(stream, read * 4)?,
             scores: Cuda::alloc_zeros(stream, scores)?,
+            board: Cuda::alloc_zeros(stream, limits.rows.min(FRONT_ROWS) * BOARD_WORDS)?,
             picks: Cuda::alloc_zeros(stream, limits.rows * PICKS)?,
         })
     }
 
+    /// Whether a layer of the pass begins with one launch.
+    fn front(&self, pass: &PassView) -> bool {
+        pass.rows <= FRONT_ROWS.min(self.limits.slice)
+    }
+
     /// The layer's heads, where a run of its rows fits here.
-    fn fits(&self, w: &LayerWeights, run: &Range<usize>) -> Result<usize, Hy4Error> {
+    pub(super) fn fits(&self, w: &LayerWeights, run: &Range<usize>) -> Result<usize, Hy4Error> {
         let heads = w.k_b.heads();
         if heads != w.v_b.heads() {
             return Err(Hy4Error::Shape("k_b and v_b of one layer"));
@@ -215,7 +245,7 @@ impl Hy4Scratch {
     /// Device bytes it holds.
     pub fn bytes(&self) -> usize {
         (self.absorbed.len() + self.latent.len()) * 2
-            + (self.tops.len() + self.scores.len() + self.picks.len()) * 4
+            + (self.tops.len() + self.scores.len() + self.board.len() + self.picks.len()) * 4
     }
 }
 
@@ -239,8 +269,19 @@ impl Hy4Kernels {
     ) -> Result<(), Hy4Error> {
         let mut out = out.into();
         let turns = pass.window_turns;
-        self.append(stream, pass, turns, caches, kv, w.kv_norm, w.eps)?;
-        self.read(stream, pass, turns, caches, w, q, scratch, &mut out, WINDOW)
+        let narrow = scratch.front(pass);
+        if narrow {
+            self.front(stream, pass, turns, caches, w, q, kv, None, scratch)?;
+        } else {
+            self.append(stream, pass, turns, caches, kv, w.kv_norm, w.eps)?;
+        }
+        let reads = Reads {
+            window: WINDOW,
+            turns,
+        };
+        self.read(
+            stream, pass, &reads, caches, w, q, scratch, &mut out, narrow, None,
+        )
     }
 
     /// A sparse layer's: as [`Self::window_layer`], with the indexer's
@@ -261,33 +302,68 @@ impl Hy4Kernels {
     ) -> Result<(), Hy4Error> {
         let mut out = out.into();
         let turns = pass.sparse_turns;
-        self.append(stream, pass, turns, caches, kv, w.kv_norm, w.eps)?;
-        self.update_pools(stream, pass, caches, ix, x.keys)?;
+        let mut chosen = Chosen::Nothing;
+        let mut closing = None;
+        let narrow = scratch.front(pass);
+        if narrow {
+            // Where every row is a sequence's own, none scores the pool
+            // another completes, and the read's launch has time for them.
+            if pass.longest == 1 {
+                closing = Some((ix, x.keys));
+            }
+            let indexer = Some((ix, x));
+            chosen = self.front(stream, pass, turns, caches, w, q, kv, indexer, scratch)?;
+        } else {
+            self.append(stream, pass, turns, caches, kv, w.kv_norm, w.eps)?;
+            self.update_pools(stream, pass, caches, ix, x.keys)?;
+        }
         let (scores, picks) = (&mut scratch.scores, &mut scratch.picks);
-        self.select(stream, pass, caches, x, scores, picks)?;
-        self.read(stream, pass, turns, caches, w, q, scratch, &mut out, 0)
+        match chosen {
+            Chosen::Nothing => self.select(stream, pass, caches, x, scores, picks)?,
+            Chosen::Floors => {
+                self.select_listed(stream, pass, caches, x, 0..pass.rows, scores, picks)?
+            }
+            Chosen::Picks => {}
+        }
+        let reads = Reads { window: 0, turns };
+        self.read(
+            stream, pass, &reads, caches, w, q, scratch, &mut out, narrow, closing,
+        )
     }
 
-    /// Queries into the latent, the attention, and out of the latent.
+    /// Queries into the latent, unless they are there, the attention, and
+    /// out of the latent.
     #[allow(clippy::too_many_arguments)]
     fn read(
         &self,
         stream: &Arc<CudaStream>,
         pass: &PassView,
-        turns: &CudaSlice<f32>,
+        reads: &Reads,
         caches: &LayerCaches,
         w: &LayerWeights,
         q: &CudaSlice<f32>,
         scratch: &mut Hy4Scratch,
         out: &mut AttentionOutput,
-        window: usize,
+        absorbed: bool,
+        closing: Option<(&IndexerWeights, &CudaSlice<f32>)>,
     ) -> Result<(), Hy4Error> {
         let slice = scratch.limits.slice;
         for from in (0..pass.rows).step_by(slice) {
             let run = from..pass.rows.min(from + slice);
-            self.absorb(stream, w, q, scratch, run.clone())?;
-            let reads = Reads { window, turns };
-            self.attend(stream, pass, &reads, caches, w, q, scratch, run.clone())?;
+            if !absorbed {
+                self.absorb(stream, w, q, scratch, run.clone())?;
+            }
+            self.attend_closing(
+                stream,
+                pass,
+                reads,
+                caches,
+                w,
+                q,
+                scratch,
+                run.clone(),
+                closing,
+            )?;
             self.expand(stream, w, scratch, out, run)?;
         }
         Ok(())
@@ -325,12 +401,38 @@ impl Hy4Kernels {
         scratch: &mut Hy4Scratch,
         run: Range<usize>,
     ) -> Result<(), Hy4Error> {
+        self.attend_closing(stream, pass, reads, caches, w, q, scratch, run, None)
+    }
+
+    /// [`Self::attend`], and with it [`Self::update_pools`] of a narrow
+    /// sparse pass none of whose rows reads the pools it writes.
+    #[allow(clippy::too_many_arguments)]
+    fn attend_closing(
+        &self,
+        stream: &Arc<CudaStream>,
+        pass: &PassView,
+        reads: &Reads,
+        caches: &LayerCaches,
+        w: &LayerWeights,
+        q: &CudaSlice<f32>,
+        scratch: &mut Hy4Scratch,
+        run: Range<usize>,
+        closing: Option<(&IndexerWeights, &CudaSlice<f32>)>,
+    ) -> Result<(), Hy4Error> {
         let heads = scratch.fits(w, &run)?;
         pass.check(reads.turns)?;
         need("queries", q.len(), run.end * heads * QUERY)?;
         if run.end > pass.rows {
             return Err(Hy4Error::Shape("a run past its pass"));
         }
+        let closing = match closing {
+            Some((ix, keys)) => {
+                ix.check(keys, pass.rows)?;
+                let tensors = Cuda::address(ix.tensors, stream);
+                Some((Cuda::address(keys, stream), tensors, ix.eps))
+            }
+            None => None,
+        };
         let at = AttendAt {
             absorbed: Cuda::address(&scratch.absorbed, stream),
             q: Cuda::address(q, stream).element::<f32>(run.start * heads * QUERY),
@@ -349,6 +451,7 @@ impl Hy4Kernels {
             heads,
             rows: run.len(),
             pass_rows: pass.rows,
+            closing,
         };
         scratch.splits = self.attend_at(stream, &at, caches, w.sinks, reads.window)?;
         Ok(())

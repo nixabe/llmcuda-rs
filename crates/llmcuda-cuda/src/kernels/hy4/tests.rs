@@ -1,5 +1,10 @@
-use super::kernels::SRC;
+use cudarc::driver::CudaFunction;
+use llmcuda_backend::Backend;
+
+use super::kernels::{HEADS_THREADS, SRC};
 use super::*;
+use crate::Cuda;
+use crate::device::driver_available;
 
 /// The value of a `#define` of the kernels' source.
 fn defined(name: &str) -> usize {
@@ -34,6 +39,7 @@ fn the_sources_constants_are_these() {
         ("HY_PICK_THREADS", 512),
         ("HY_LIST_WORDS", select::LIST_WORDS),
         ("HY_SAMPLED", select::SAMPLED),
+        ("HY_BOARD_WORDS", front::BOARD_WORDS),
     ] {
         assert_eq!(defined(name), value, "{name}");
     }
@@ -90,4 +96,32 @@ fn a_ring_outlives_a_pass_and_what_it_undoes() {
         let written = length + rows.max(rollback);
         assert!(written - ring <= length - (WINDOW - 1));
     }
+}
+
+/// The next layer's launches start while a decode step's last blocks run, if
+/// those leave room: no more than half a multiprocessor's registers a block,
+/// and a quarter of its shared memory.
+///
+/// Two launches of a pass this narrow are not held to it: the read of a
+/// window with an image in it, and the pick past 32,768 positions.
+#[test]
+fn a_decode_steps_blocks_leave_room_beside_them() {
+    let ctx = match driver_available().then(|| Cuda::open(0)) {
+        Some(Ok(ctx)) => ctx,
+        _ => return println!("SKIPPED: no CUDA device"),
+    };
+    let k = Hy4Kernels::new(&ctx).expect("the kernels compile");
+    let check = |name: &str, f: &CudaFunction| {
+        let registers = f.num_regs().expect("registers") as u32 * HEADS_THREADS;
+        let shared = f.shared_size_bytes().expect("shared memory");
+        assert!(registers <= 32_768, "{name}: {registers} registers");
+        assert!(shared <= 24 << 10, "{name}: {shared} bytes shared");
+    };
+    for f in k.front.iter().flatten() {
+        check("front", f);
+    }
+    for f in k.once.iter().flatten() {
+        check("once", f);
+    }
+    check("expand", &k.expand[1]);
 }

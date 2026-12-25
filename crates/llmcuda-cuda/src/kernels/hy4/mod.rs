@@ -39,9 +39,11 @@
 //! CUDA C++, compiled at load.
 
 mod cache;
+mod front;
 mod kernels;
 mod layer;
 mod pass;
+mod read;
 mod select;
 #[cfg(test)]
 mod tests;

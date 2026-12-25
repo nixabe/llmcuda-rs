@@ -2,10 +2,32 @@
 //! them at once. Nothing here knows of a device.
 
 use std::any::Any;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Mutex;
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// How long a thread that is done with a job looks for the next before it
+/// sleeps. Waking takes some 60 us on a virtual machine, and a decode step
+/// starts with a wake while its cards have nothing to do; between two steps
+/// of a sequence a thread stays awake, as it did when it waited for the
+/// device itself.
+const AWAKE: Duration = Duration::from_millis(50);
+
+/// The next job, or `None` when there will be none.
+fn next<T>(inbox: &Receiver<T>) -> Option<T> {
+    let since = Instant::now();
+    while since.elapsed() < AWAKE {
+        match inbox.try_recv() {
+            Ok(job) => return Some(job),
+            Err(TryRecvError::Disconnected) => return None,
+            // Whatever else wants the processor goes first.
+            Err(TryRecvError::Empty) => std::thread::yield_now(),
+        }
+    }
+    inbox.recv().ok()
+}
 
 /// Threads that each own a `W`, made, used and dropped on that thread alone,
 /// so `W` need not be [`Send`].
@@ -75,13 +97,16 @@ impl<W: Default + 'static> Crew<W> {
                     .name(format!("{name}-{index}"))
                     .spawn(move || {
                         let mut w = W::default();
-                        for job in inbox {
+                        // Asleep until the first; then see `next`.
+                        let mut job = inbox.recv().ok();
+                        while let Some(Job { work, call }) = job {
                             // SAFETY: `run` sent it, and waits for the word
                             // sent below before it returns.
-                            unsafe { (job.call)(job.work, index, &mut w) };
+                            unsafe { call(work, index, &mut w) };
                             if done.send(()).is_err() {
                                 break;
                             }
+                            job = next(&inbox);
                         }
                     })?;
                 Ok(Hand {
@@ -99,6 +124,15 @@ impl<W: Default + 'static> Crew<W> {
         &mut self,
         f: impl Fn(usize, &mut W) -> T + Sync,
     ) -> Vec<Result<T, String>> {
+        self.run_beside(f, || ()).0
+    }
+
+    /// As [`Self::run`], with `beside` run on this thread at the same time.
+    pub(super) fn run_beside<T: Send, R>(
+        &mut self,
+        f: impl Fn(usize, &mut W) -> T + Sync,
+        beside: impl FnOnce() -> R,
+    ) -> (Vec<Result<T, String>>, R) {
         fn job<W, F, T>(work: &Work<'_, F, T>) -> Job<W>
         where
             F: Fn(usize, &mut W) -> T,
@@ -123,21 +157,25 @@ impl<W: Default + 'static> Crew<W> {
                 sent += 1;
             }
         }
+        // The threads use what is on this stack until they say they are done,
+        // so a panic here waits for them too.
+        let beside = catch_unwind(AssertUnwindSafe(beside));
         for _ in 0..sent {
             // An error is every thread gone, and none left to use `work`.
             if self.done.recv().is_err() {
                 break;
             }
         }
-        work.results
-            .into_iter()
-            .map(|slot| {
-                slot.into_inner()
-                    .ok()
-                    .flatten()
-                    .unwrap_or_else(|| Err("the thread is gone".to_owned()))
-            })
-            .collect()
+        let results = work.results.into_iter().map(|slot| {
+            slot.into_inner()
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| Err("the thread is gone".to_owned()))
+        });
+        match beside {
+            Ok(beside) => (results.collect(), beside),
+            Err(panic) => resume_unwind(panic),
+        }
     }
 }
 
@@ -183,6 +221,43 @@ mod tests {
         assert_eq!(results[0], Ok(0));
         assert_eq!(results[1], Err("not 1".to_owned()));
         assert_eq!(results[2], Ok(2));
+        assert!(crew.run(|_, ()| ()).iter().all(Result::is_ok));
+    }
+
+    #[test]
+    fn a_job_can_wait_for_what_runs_beside_it() {
+        let mut crew: Crew<()> = Crew::new("crew", 3).unwrap();
+        let shared = Mutex::new(0);
+        for round in 1..=100 {
+            let mut held = shared.lock().unwrap();
+            let (seen, beside) = crew.run_beside(
+                |_, ()| *shared.lock().unwrap(),
+                || {
+                    *held = round;
+                    drop(held);
+                    "beside"
+                },
+            );
+            assert_eq!(seen, vec![Ok(round); 3]);
+            assert_eq!(beside, "beside");
+        }
+    }
+
+    #[test]
+    fn a_panic_beside_the_threads_waits_for_them() {
+        let mut crew: Crew<()> = Crew::new("crew", 2).unwrap();
+        let ended = Mutex::new(0);
+        let caught = catch_unwind(AssertUnwindSafe(|| {
+            crew.run_beside(
+                |_, ()| {
+                    std::thread::sleep(Duration::from_millis(20));
+                    *ended.lock().unwrap() += 1;
+                },
+                || panic!("beside"),
+            )
+        }));
+        assert!(caught.is_err());
+        assert_eq!(*ended.lock().unwrap(), 2);
         assert!(crew.run(|_, ()| ()).iter().all(Result::is_ok));
     }
 }

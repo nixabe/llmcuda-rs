@@ -108,9 +108,9 @@ impl Hy4Engram {
     /// first, `ngram` long; `None` before the sequence, and for an image
     /// position.
     ///
-    /// Whether the position's rows count at all: an image position's do not,
-    /// and its embedding must be left out.
-    pub fn rows(&self, module: usize, window: &[Option<u32>], out: &mut [u32]) -> bool {
+    /// The rows of a position whose token is not hashed ([`Self::hashes`])
+    /// do not count, and its embedding must be left out.
+    pub fn rows(&self, module: usize, window: &[Option<u32>], out: &mut [u32]) {
         let (n, heads) = (self.ngram as usize, self.heads());
         assert_eq!(window.len(), n, "one window entry per n-gram position");
         assert_eq!(out.len(), heads, "one row per head");
@@ -128,7 +128,11 @@ impl Hy4Engram {
                 *row = (mixed % u64::from(moduli[h])) as u32 + offsets[h];
             }
         }
-        id(0).is_some()
+    }
+
+    /// Whether a position of `token` has an n-gram: an image's has none.
+    pub fn hashes(&self, token: u32) -> bool {
+        self.id(token).is_some()
     }
 }
 

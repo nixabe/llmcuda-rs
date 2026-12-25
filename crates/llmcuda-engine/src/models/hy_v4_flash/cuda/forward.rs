@@ -15,10 +15,10 @@ use llmcuda_backend::{Backend, Collective};
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::comm::Rank;
 use llmcuda_cuda::kernels::hy4::{LayerCaches, RowFormat};
-use llmcuda_cuda::kernels::hy4_trunk::Best;
 use llmcuda_gguf::GgufFile;
 use llmcuda_model::{Hy4Config, ModelConfig};
 
+use super::found::Found;
 use super::host::Input;
 use super::kernels::Kernels;
 use super::loader::Loader;
@@ -143,24 +143,22 @@ impl Part {
                 rows,
             )
             .map_err(err)?;
-        // All of a card's uploads come before it waits for the one before
-        // it: they are done by the time the streams are here.
+        // They come before a card waits for the one before it, and are done
+        // by the time the streams are here.
         let first = self.share.layers.start == 0;
         if first {
             let bytes = rows * input.token_row;
             Cuda::copy_from_pinned(stream, &input.tokens, 0, &mut up.tokens, 0, bytes)
                 .map_err(err)?;
         }
-        if self.layers.iter().any(|l| l.engram.is_some()) {
+        // The n-gram rows come later: they are being gathered.
+        let hashing = |l: &LayerWeights| l.engram.as_ref().map(|e| e.module);
+        let last_hashing = self.layers.iter().filter_map(hashing).last();
+        if last_hashing.is_some() {
             Cuda::copy_from_host(stream, &input.live, &mut up.live, 0).map_err(err)?;
-            let bytes = rows * input.engram_row;
-            for (to, from) in up.engram.iter_mut().zip(&input.engram) {
-                if to.len() >= bytes {
-                    Cuda::copy_from_pinned(stream, from, 0, to, 0, bytes).map_err(err)?;
-                }
-            }
+        } else {
+            input.uploaded(rank.comm.rank(), stream)?;
         }
-        input.uploaded(rank.comm.rank(), stream)?;
         if first {
             self.kernels
                 .trunk
@@ -189,6 +187,10 @@ impl Part {
         for (i, w) in self.layers.iter().enumerate() {
             let layer = self.share.layers.start + i;
             if let Some(engram) = &w.engram {
+                input.upload_ngrams(stream, engram.module, &mut card.s.engram)?;
+                if Some(engram.module) == last_hashing {
+                    input.uploaded(rank.comm.rank(), stream)?;
+                }
                 card.end(owed.take(), layer)?;
                 card.engram(engram, layer)?;
             }
@@ -231,29 +233,31 @@ impl Part {
         Ok(())
     }
 
-    /// The largest logit of each of the last pass's `out.len()` output rows
-    /// among this card's tokens. Waits for the pass.
-    pub fn best(&mut self, rank: &Rank, out: &mut [Best]) -> Res<()> {
+    /// Find the largest logit of each of the last pass's first `rows` output
+    /// rows among this card's tokens, and send them to `found`.
+    pub fn best(&mut self, rank: &Rank, rows: usize, found: &Found) -> Res<()> {
         let Some(head) = &self.head else {
             return Ok(());
         };
-        let s = &mut self.scratch;
-        let (n, rows) = (head.vocab.len(), out.len());
+        let (s, stream) = (&mut self.scratch, &rank.stream);
         let trunk = &self.kernels.trunk;
         trunk
-            .best(&rank.stream, &s.vocabulary, &mut s.best, n, rows)
+            .best(stream, &s.vocabulary, &mut s.best, head.vocab.len(), rows)
             .map_err(err)?;
-        s.best.read(&rank.stream, out).map_err(err)?;
-        for best in out {
-            best.index += head.vocab.start as u32;
-        }
-        Ok(())
+        let into = &mut found.best.lock();
+        s.best.send(stream, rows, into).map_err(err)?;
+        found.sent(stream)
     }
 
-    /// This card's logits of output row `row`, `into` being as many. Waits
-    /// for the pass.
-    pub fn logits(&self, rank: &Rank, row: usize, into: &mut [f32]) -> Res<()> {
-        let from = row * into.len();
-        Cuda::copy_to_host(&rank.stream, &self.scratch.vocabulary, from, into).map_err(err)
+    /// Send this card's logits of output row `row` to `found`.
+    pub fn logits(&self, rank: &Rank, row: usize, found: &Found) -> Res<()> {
+        let Some(head) = &self.head else {
+            return Ok(());
+        };
+        let (from, stream) = (&self.scratch.vocabulary, &rank.stream);
+        let len = head.vocab.len();
+        let into = &mut found.logits.lock();
+        Cuda::copy_to_pinned(stream, from, row * len, into, 0, len).map_err(err)?;
+        found.sent(stream)
     }
 }

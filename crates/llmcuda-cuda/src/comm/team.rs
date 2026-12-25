@@ -157,14 +157,31 @@ impl<S: 'static> Team<S> {
     where
         E: From<CommError> + Send,
     {
-        self.each(|_, member| {
-            let (Some(rank), Some(state)) = (&member.rank, &mut member.state) else {
-                return Err(E::from(CommError::Unsupported(
-                    "the rank was never made".to_owned(),
-                )));
-            };
-            job(rank, state)
-        })
+        self.run_beside(job, || ())
+    }
+
+    /// As [`Self::run`], with `beside` run on the caller's thread at the
+    /// same time: work of the host's that a job only comes to wait for, by
+    /// a lock that `beside` holds, when it is under way.
+    pub fn run_beside<T: Send, E>(
+        &mut self,
+        job: impl Fn(&Rank, &mut S) -> Result<T, E> + Sync,
+        beside: impl FnOnce(),
+    ) -> Result<Vec<T>, TeamError<E>>
+    where
+        E: From<CommError> + Send,
+    {
+        self.each_beside(
+            |_, member| {
+                let (Some(rank), Some(state)) = (&member.rank, &mut member.state) else {
+                    return Err(E::from(CommError::Unsupported(
+                        "the rank was never made".to_owned(),
+                    )));
+                };
+                job(rank, state)
+            },
+            beside,
+        )
     }
 
     /// Run `f` on every thread; on a failure, release the others at once and
@@ -176,6 +193,17 @@ impl<S: 'static> Team<S> {
     where
         E: From<CommError> + Send,
     {
+        self.each_beside(f, || ())
+    }
+
+    fn each_beside<T: Send, E>(
+        &mut self,
+        f: impl Fn(usize, &mut Member<S>) -> Result<T, E> + Sync,
+        beside: impl FnOnce(),
+    ) -> Result<Vec<T>, TeamError<E>>
+    where
+        E: From<CommError> + Send,
+    {
         if self.stopped {
             return Err(TeamError {
                 rank: 0,
@@ -183,7 +211,7 @@ impl<S: 'static> Team<S> {
             });
         }
         let signal = self.signal.clone();
-        let results = self.crew.run(|index, member| {
+        let work = |index: usize, member: &mut Member<S>| {
             let guard = Guard {
                 signal: signal.as_deref(),
                 rank: index,
@@ -198,7 +226,8 @@ impl<S: 'static> Team<S> {
                 core::mem::forget(guard);
             }
             result
-        });
+        };
+        let (results, ()) = self.crew.run_beside(work, beside);
         if results.iter().all(|r| matches!(r, Ok(Ok(_)))) {
             return Ok(results.into_iter().flatten().flatten().collect());
         }

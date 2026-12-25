@@ -10,9 +10,9 @@ use llmcuda_cuda::comm::{CommConfig, Team};
 use llmcuda_cuda::kernels::hy4_trunk::Best;
 use llmcuda_gguf::GgufFile;
 use llmcuda_model::{Hy4Config, ModelConfig, SplitMode};
-use parking_lot::Mutex;
 
 use super::forward::{Part, Tap};
+use super::found::Found;
 use super::host::{HostRows, Input, Piece};
 use super::scratch::MAX_OUTPUTS;
 use super::share::Share;
@@ -41,6 +41,8 @@ pub struct HyModel {
     limits: Limits,
     /// Rows the last pass has logits of.
     outputs: usize,
+    /// What each card found in them.
+    found: Vec<Found>,
 }
 
 /// Which layers each card has.
@@ -122,6 +124,11 @@ impl HyModel {
         };
         let marks = (0..ahead).map(|_| streams.iter().map(event).collect());
         let marks = marks.collect::<Res<_>>()?;
+        let found = streams.iter().enumerate().map(|(i, stream)| {
+            let share = Share::new(mode, i, &ranges);
+            Found::new(stream, share.vocab(config.vocab_size as usize).len())
+        });
+        let found = found.collect::<Res<_>>()?;
         let cards = streams.into_iter().enumerate();
         let cards = cards.map(|(i, stream)| (stream, Share::new(mode, i, &ranges)));
         Ok(Self {
@@ -135,6 +142,7 @@ impl HyModel {
             hy,
             limits,
             outputs: 0,
+            found,
         })
     }
 
@@ -233,8 +241,15 @@ impl HyModel {
             self.host.gather(&pieces, &mut self.inputs[at])?;
             let states: Vec<&HyState> = sequences.iter().map(|(_, state)| &**state).collect();
             let input = &self.inputs[at];
-            self.team
-                .run(|rank, part| part.run(rank, input, &states, outputs, tap))?;
+            // The cards start on the layers before the first that hashes,
+            // and wait where one reads rows that are still held.
+            let held = input.hold();
+            let (host, mut gathered) = (&self.host, Ok(()));
+            self.team.run_beside(
+                |rank, part| part.run(rank, input, &states, outputs, tap),
+                || gathered = host.gather_ngrams(&pieces, held),
+            )?;
+            gathered?;
         }
         for (tokens, state) in sequences.iter_mut() {
             state.advance(tokens.len() - state.position());
@@ -250,21 +265,30 @@ impl HyModel {
         if rows > self.outputs {
             return Err(err("more rows than the pass has logits of"));
         }
+        let found = &self.found;
+        self.team
+            .run(|rank, part| part.best(rank, rows, &found[rank.comm.rank()]))?;
         let none = Best {
             value: f32::NEG_INFINITY,
             index: u32::MAX,
         };
-        let found = self.team.run(|rank, part| {
-            let mut best = [none; MAX_OUTPUTS];
-            part.best(rank, &mut best[..rows])?;
-            Res::Ok(best)
-        })?;
-        for (row, out) in out.iter_mut().enumerate() {
-            let better = |a: Best, b: Best| {
-                let other = b.value > a.value || (b.value == a.value && b.index < a.index);
-                if other { b } else { a }
-            };
-            *out = found.iter().map(|card| card[row]).fold(none, better).index as i32;
+        let mut best = [none; MAX_OUTPUTS];
+        for (tokens, found) in self.own_tokens().zip(&self.found) {
+            if tokens.is_empty() {
+                continue;
+            }
+            found.wait()?;
+            let mut own = [none; MAX_OUTPUTS];
+            found.best(rows, &mut own[..rows])?;
+            for (best, own) in best.iter_mut().zip(&own[..rows]) {
+                let index = own.index + tokens.start as u32;
+                if own.value > best.value || (own.value == best.value && index < best.index) {
+                    *best = Best { index, ..*own };
+                }
+            }
+        }
+        for (out, best) in out.iter_mut().zip(best) {
+            *out = best.index as i32;
         }
         Ok(())
     }
@@ -274,27 +298,29 @@ impl HyModel {
         if row >= self.outputs || into.len() != self.config.vocab_size as usize {
             return Err(err("logits of a row the pass did not output"));
         }
-        // Each card fills in its own tokens'.
-        let mut rest = into;
-        let mut parts = Vec::with_capacity(self.cards.len());
-        for (_, share) in &self.cards {
-            let last = share.layers.end == self.config.num_layers as usize;
-            let own = match last {
-                true => share.vocab(self.config.vocab_size as usize).len(),
-                false => 0,
-            };
-            let (part, more) = rest.split_at_mut(own);
-            parts.push(Mutex::new(part));
-            rest = more;
-        }
-        self.team.run(|rank, part| {
-            let mut into = parts[rank.comm.rank()].lock();
-            match into.is_empty() {
-                true => Ok(()),
-                false => part.logits(rank, row, &mut into),
+        let found = &self.found;
+        self.team
+            .run(|rank, part| part.logits(rank, row, &found[rank.comm.rank()]))?;
+        for (tokens, found) in self.own_tokens().zip(&self.found) {
+            if !tokens.is_empty() {
+                found.wait()?;
+                found.logits(&mut into[tokens])?;
             }
-        })?;
+        }
         Ok(())
+    }
+
+    /// The tokens each card has the logits of: none without the head.
+    fn own_tokens(&self) -> impl Iterator<Item = Range<usize>> {
+        let (layers, vocab) = (self.config.num_layers, self.config.vocab_size);
+        self.cards.iter().map(move |(_, share)| {
+            let last = share.layers.end == layers as usize;
+            if last {
+                share.vocab(vocab as usize)
+            } else {
+                0..0
+            }
+        })
     }
 
     /// The most prompt steps to have with the cards at once, where there are

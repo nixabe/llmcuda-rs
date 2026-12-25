@@ -7,13 +7,15 @@
 
 use std::sync::Arc;
 
-use cudarc::driver::{CudaEvent, CudaStream};
+use cudarc::driver::{CudaEvent, CudaSlice, CudaStream};
 use llmcuda_backend::{Backend, EventKind};
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::hy4::{Pass, Segment};
 use llmcuda_gguf::{GgmlType, GgufFile};
 use llmcuda_model::{EngramStore, Hy4Config, Hy4Engram, ModelConfig, hy4};
 use memmap2::MmapMut;
+use parking_lot::{Mutex, MutexGuard};
+use smallvec::SmallVec;
 
 use super::{Res, err};
 
@@ -57,12 +59,18 @@ pub struct HostRows {
 /// Page-locked host memory.
 type Locked = <Cuda as Backend>::HostBuffer<u8>;
 
+/// The n-gram rows of an [`Input`], held by who writes them.
+pub type Ngrams<'a> = SmallVec<[MutexGuard<'a, Locked>; 4]>;
+
 /// What the cards upload for one pass.
 ///
 /// The rows of the two tables are megabytes, and in page-locked memory: from
 /// any other a copy of that size waits for all its card was given before it.
 /// A card reads them when it gets there, so they are not written over until
 /// every card has.
+///
+/// The rows of the n-gram table come after the rest, while the cards are at
+/// the layers before the first that hashes ([`HostRows::gather_ngrams`]).
 pub struct Input {
     /// Rows of the pass.
     pub rows: usize,
@@ -75,8 +83,8 @@ pub struct Input {
     pub tokens: Locked,
     pub token_row: usize,
     /// `[rows][heads]` rows of the table, for each hashing layer, and the
-    /// bytes of a pass row's.
-    pub engram: Vec<Locked>,
+    /// bytes of a pass row's. One that is being gathered is held.
+    pub engram: Vec<Mutex<Locked>>,
     pub engram_row: usize,
     /// Whether a row has an n-gram.
     pub live: Vec<i32>,
@@ -88,6 +96,24 @@ impl Input {
     /// Card `rank`, whose stream is `stream`, was given its uploads.
     pub fn uploaded(&self, rank: usize, stream: &Arc<CudaStream>) -> Res<()> {
         Cuda::record_event(&self.uploaded[rank], stream).map_err(err)
+    }
+
+    /// Give a card, by its `stream`, the rows of hashing layer `module`, once
+    /// they are gathered.
+    pub fn upload_ngrams(
+        &self,
+        stream: &Arc<CudaStream>,
+        module: usize,
+        to: &mut [CudaSlice<u8>],
+    ) -> Res<()> {
+        let from = self.engram[module].lock();
+        let bytes = self.rows * self.engram_row;
+        Cuda::copy_from_pinned(stream, &from, 0, &mut to[module], 0, bytes).map_err(err)
+    }
+
+    /// Hold every hashing layer's rows, to write them.
+    pub fn hold(&self) -> Ngrams<'_> {
+        self.engram.iter().map(Mutex::lock).collect()
     }
 
     /// Wait until every card has what it uploads.
@@ -137,7 +163,7 @@ impl HostRows {
             tokens: locked(rows * self.token_row)?,
             token_row: self.token_row,
             engram: (0..modules)
-                .map(|_| locked(rows * engram_row))
+                .map(|_| locked(rows * engram_row).map(Mutex::new))
                 .collect::<Res<_>>()?,
             engram_row,
             live: Vec::with_capacity(rows),
@@ -186,8 +212,9 @@ impl HostRows {
         engram.row_dim as usize / 32 * 18
     }
 
-    /// Everything the pass of `pieces` reads from the host, into `input`,
-    /// whose buffers are used again once the cards have what is there.
+    /// What the pass of `pieces` reads from the host, but for the n-gram
+    /// table's rows, into `input`, whose buffers are used again once the
+    /// cards have what is there.
     pub fn gather(&self, pieces: &[Piece<'_>], input: &mut Input) -> Res<()> {
         input.wait()?;
         let segments: Vec<Segment> = pieces
@@ -220,6 +247,18 @@ impl HostRows {
             to.copy_from_slice(&embedding[token as usize * self.token_row..][..self.token_row]);
         }
 
+        input.live.clear();
+        if let Some((engram, _)) = &self.engram {
+            let tokens = pieces.iter().flat_map(|p| &p.tokens[p.start..]);
+            let live = tokens.map(|&token| i32::from(engram.hashes(token as u32)));
+            input.live.extend(live);
+        }
+        Ok(())
+    }
+
+    /// The n-gram table's rows for the pass of `pieces` into `held`, each
+    /// hashing layer's given up as soon as it is whole.
+    pub fn gather_ngrams(&self, pieces: &[Piece<'_>], held: Ngrams<'_>) -> Res<()> {
         let Some((engram, table)) = &self.engram else {
             return Ok(());
         };
@@ -236,28 +275,25 @@ impl HostRows {
             .enumerate()
             .flat_map(|(i, p)| (p.start..p.tokens.len()).map(move |at| (i, at)))
             .collect();
+        let rows = of_row.len();
         let (heads, row_bytes) = (engram.heads(), Self::table_row(engram));
-        input.live.clear();
-        input.live.resize(rows, 0);
-        for (module, out) in input.engram.iter_mut().enumerate() {
-            let out = Cuda::host_slice_mut(out).map_err(err)?;
+        for (module, mut held) in held.into_iter().enumerate() {
+            let out = Cuda::host_slice_mut(&mut held).map_err(err)?;
             let out = &mut out[..rows * heads * row_bytes];
             let part = match rows < PARALLEL_POSITIONS {
                 true => rows.max(1),
                 false => rows.div_ceil(THREADS),
             };
-            let fill = |of_row: &[(usize, usize)], out: &mut [u8], live: &mut [i32]| {
+            let fill = |of_row: &[(usize, usize)], out: &mut [u8]| {
                 let mut window = [None; 8];
                 let window = &mut window[..engram.ngram as usize];
                 let mut ids = vec![0u32; heads * of_row.len()];
-                for ((&(piece, at), ids), live) in
-                    of_row.iter().zip(ids.chunks_mut(heads)).zip(live)
-                {
+                for (&(piece, at), ids) in of_row.iter().zip(ids.chunks_mut(heads)) {
                     let tokens = pieces[piece].tokens;
                     for (back, slot) in window.iter_mut().enumerate() {
                         *slot = at.checked_sub(back).map(|at| tokens[at] as u32);
                     }
-                    *live = i32::from(engram.rows(module, window, ids));
+                    engram.rows(module, window, ids);
                 }
                 let row = |&id: &u32| &table[id as usize * row_bytes..][..row_bytes];
                 if mapped {
@@ -269,14 +305,13 @@ impl HostRows {
             };
             let parts = of_row
                 .chunks(part)
-                .zip(out.chunks_mut(part * heads * row_bytes))
-                .zip(input.live.chunks_mut(part));
+                .zip(out.chunks_mut(part * heads * row_bytes));
             if rows < PARALLEL_POSITIONS {
-                parts.for_each(|((of_row, out), live)| fill(of_row, out, live));
+                parts.for_each(|(of_row, out)| fill(of_row, out));
             } else {
                 std::thread::scope(|scope| {
-                    for ((of_row, out), live) in parts {
-                        scope.spawn(move || fill(of_row, out, live));
+                    for (of_row, out) in parts {
+                        scope.spawn(move || fill(of_row, out));
                     }
                 });
             }

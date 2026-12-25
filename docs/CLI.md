@@ -770,7 +770,7 @@ a model that does not fit one:
   their results as they go.
 
 For `hy_v4_flash` on two cards `tensor` decodes a token in 13 ms where `layer`
-takes 20, and `layer` reads a long prompt about a fifth faster
+takes 20, and `layer` reads a long prompt about a sixth faster
 ([BENCHMARKS.md](BENCHMARKS.md#hy41-flash-hy_v4_flash)): `tensor`, unless the
 answers are short and the prompts long and new.
 

@@ -1277,17 +1277,17 @@ bench_hy4 2048@0,16384@0,2048@32768 40   # LLMCUDA_BENCH_SPLIT, LLMCUDA_CACHE_TY
 
 | Cell | tensor split, q8_0 | layer split, q8_0 | llama.cpp's best | ratio |
 | --- | ---: | ---: | ---: | ---: |
-| Prefill 2,048, tok/s | 3,506–3,519 | 2,049–2,060 | 800–813 | 4.3 |
-| Prefill 16,384 | 3,278–3,282 | 3,398–3,399 | 466–467 | 7.0 |
-| Prefill 2,048 at 32,768 | 3,226–3,236 | — | 143 | 23 |
+| Prefill 2,048, tok/s | 3,506–3,519 | 2,072–2,076 | 800–813 | 4.3 |
+| Prefill 16,384 | 3,278–3,282 | 3,431–3,440 | 466–467 | 7.0 |
+| Prefill 2,048 at 32,768 | 3,226–3,236 | 1,925–1,928 | 143 | 23 |
 | A decoded token after 2,048, ms | 12.95–12.98 | 20.3 | 29.8 | 2.3 |
 | after 16,384 | 13.0–13.6 | 20.4 | 38.6–38.7 | 2.8–3.0 |
-| after 34,816 | 13.35–13.42 | — | 49.6–49.7 | 3.7 |
+| after 34,816 | 13.35–13.42 | 20.7 | 49.6–49.7 | 3.7 |
 
 - The ratio is the tensor split's. A layer split reads long prompts faster, its
   cards having a pass each and nothing to exchange within one: through the
-  server a prompt of 194,737 tokens of text at 3,558 tok/s where the tensor
-  split does 3,112–3,116. It decodes a token in the time of both cards
+  server a prompt of 194,737 tokens of text at 3,636–3,639 tok/s where the
+  tensor split does 3,112–3,116. It decodes a token in the time of both cards
   one after the other. `--split-mode tensor` is the setting for one slot that is
   waited for as it writes, `layer` for reading much and writing little.
 - llama.cpp's 2,048 tokens at 32,768 are behind a real prefill of those; the

@@ -1703,8 +1703,8 @@ for. `device` is refused: the table is larger than what a card has left.
 | | A layer split | A tensor split |
 | --- | --- | --- |
 | A card has | some of the layers whole | of every layer, a run of the query heads, of the inner width of the shared and the routed experts, and of the vocabulary |
-| Both have | nothing twice | the streams, the caches, the routing; a decode step's indexer, where each picks for half the rows of a prompt's pass |
-| They exchange | the four streams of a pass, once | a sum of 3,072 values a row, twice a layer; the indexer's 511 picks a row of a prompt, in the twelve sparse layers |
+| Both have | nothing twice | the caches, the routing; the streams and the indexer of a decode step, where of a prompt's pass each of two cards has the streams of half the rows and picks for half |
+| They exchange | the four streams of a pass, once | 3,072 values a row, twice a layer: their parts of a block's output, or of a prompt's pass half as many of those and as many of the next block's input; the indexer's 511 picks a row of a prompt, in the twelve sparse layers |
 
 A sparse layer's caches grow with the sequence: 1,152 bytes a position of
 keys and values in fp16 (612 in q8_0) and 64 of pooled keys. Over the twelve

@@ -403,7 +403,9 @@ image is refused rather than dropped.
 Each image renders into the prompt as the model's own
 `<|vision_start|><|image_pad|><|vision_end|>` markup at the position of its
 content part, and occupies up to `--image-max-tokens` prompt tokens
-(default 1024) once encoded — a 512×512 image costs 256. Those tokens count
+(default 1024) once encoded — a 512×512 image costs 256. NemoChonk's cells
+are smaller, 28 pixels, and each row of them ends in a token of its own beside
+that bound: a 512×512 image costs 380, one of 640×480 432. Those tokens count
 toward context and admission like any others, and
 `/v1/messages/count_tokens` prices them without running the encoder.
 

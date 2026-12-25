@@ -45,7 +45,7 @@ speaks the OpenAI and Anthropic APIs.
 | [Muse Glimmer 1.5 30B](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) | `UD-Q4_K_XL`; AMD: `UD-IQ3_M` | ✓ | ✓ |
 | [Inkling 2 Mini](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) | `UD-Q4_K_XL`, `UD-Q8_K_XL`; AMD: [a 2-bit requant](docs/MODEL.md#fitting-256k-positions-in-16-gib) | ✓ | ✓ |
 | [Hy4.1-flash](https://huggingface.co/Xylolabs/Hy4.1-flash-GGUF) (text only, over two cards) | `IQ3_S` | ✓ | |
-| [NemoChonk Nano 95B A7B](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF) (text only) | `IQ3_S` | ✓ | |
+| [NemoChonk Nano 95B A7B](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF) | `IQ3_S` | ✓ | |
 | [Clef-Flash](https://huggingface.co/ggml-org/Clef-Flash-GGUF) (decision model, not chat) | `Q8_0` | ✓ | |
 
 Qwen3.6-35B-A3B is the model the engine is tuned for. Other architectures are
@@ -89,9 +89,9 @@ Common options are `-c` for the context each card holds, `-s` for how many
 requests share it, and `--mmproj` for image input. Every option can also be
 set by an environment variable; [docs/CLI.md](docs/CLI.md) has them all.
 
-The two largest models have settings of their own for one conversation of
-1,048,576 tokens. Hy4.1-flash needs two cards and some 40 GiB of host memory,
-NemoChonk one card:
+The two largest models have settings of their own for one long conversation:
+1,048,576 tokens on Hy4.1-flash, which needs two cards and some 40 GiB of host
+memory, and 614,400 with images on NemoChonk, on one card:
 
 ```sh
 llmcuda -m Hy4.1-flash-IQ3_S-00001-of-00002.gguf --split-mode tensor --split-cards 2 \
@@ -99,7 +99,8 @@ llmcuda -m Hy4.1-flash-IQ3_S-00001-of-00002.gguf --split-mode tensor --split-car
   --engram mmap --engram-preload --engram-lock
 
 llmcuda -m NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf \
-  -c 1048576 -s 1 -ctk q8_0 -ctv q8_0 -pc 2048
+  --mmproj mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf \
+  -c 614400 -s 1 -ctk q8_0 -ctv q8_0 -pc 2048
 ```
 
 `--engram-lock` needs an unlimited `ulimit -l` (Docker: `--ulimit memlock=-1`);

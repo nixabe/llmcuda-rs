@@ -62,6 +62,7 @@ pub mod muse;
 pub mod muse_vision;
 pub mod nemochonk;
 pub mod norm;
+pub mod pixtral_vision;
 pub mod quant;
 pub mod qwen4;
 pub mod rng;

@@ -1852,22 +1852,26 @@ The embedding table, 1.5 GiB, stays in host memory.
 
 ## One sequence of a million
 
-A position is 8 KiB of keys and values and 2 KiB of indexer keys over the
-eight layers, and a sequence 30.2 MiB of recurrent state whatever its
-length. So the trained context fits one Quadro RTX 8000 in binary16:
+A position is 2 KiB of indexer keys and, of keys and values over the eight
+layers, 8 KiB in binary16 or 4.25 in `q8_0`; a sequence is 30.2 MiB of
+recurrent state besides, whatever its length. The trained context fits one
+Quadro RTX 8000 in either format. For one slot:
 
 ```sh
-llmcuda -m NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf -c 1048576 -s 1 --prefill-chunk 2048
+llmcuda -m NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf -c 1048576 -s 1 --prefill-chunk 2048 \
+  --cache-type-k q8_0 --cache-type-v q8_0
 ```
 
-plans 47.08 GiB of the card's 47.27, 0.85 of them a pass's scratch. With
-`-ctk q8_0 -ctv q8_0` a position is 6.25 KiB and the plan 43.3 GiB. The
-scratch is one allocation in which blocks that never run together lie over
-each other (`nemochonk/cuda/scratch.rs`), laid out before there is a device,
-so the plan is what is allocated.
-A wider pass than 2,048 does not fit beside that many binary16 positions and
-gains 2%; what a prompt that long costs and returns is in
+plans 43.33 GiB of the card's 47.27 and leaves 3.94. Binary16, the default
+without the last two flags, plans 47.08 and leaves 0.19: it runs, on a card
+that nothing else touches, and is at most 2% faster. A pass of 4,096 rows
+beside `q8_0` takes 0.52 GiB more and is no faster at a million positions.
+The figures, and what a prompt that long returns, are in
 [BENCHMARKS.md](BENCHMARKS.md#nemochonk-nano-95b-a7b-nemochonk).
+
+Of the plan 0.85 GiB is a pass's scratch: one allocation in which blocks that
+never run together lie over each other (`nemochonk/cuda/scratch.rs`), laid
+out before there is a device, so the plan is what is allocated.
 
 ## Chat format
 

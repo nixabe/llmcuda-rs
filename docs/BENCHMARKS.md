@@ -1261,17 +1261,17 @@ The same text of documentation and source, read from empty, and 64 greedy
 steps after it, through each engine's library and not a server; tok/s, the
 range of the rounds. llama.cpp with every layer on the card, `-fa 1`, backend
 sampling and the best of `-ub 512`, `2048` and `4096` for each cell; this
-engine at `82ce288`, `--prefill-chunk 2048`. Both caches binary16. The two do
-not fit the card together, so they ran some three hours apart, three rounds each (two
+engine at `b81a4d9`, `--prefill-chunk 2048`. Both caches binary16. The two do
+not fit the card together, so they ran hours apart, three rounds each (two
 for llama.cpp at 131,072).
 
 | Prompt | llama.cpp prefill | llmcuda-rs prefill | llama.cpp decode | llmcuda-rs decode |
 | ---: | ---: | ---: | ---: | ---: |
-| 2,048 | 1,658–1,664 | **3,875–3,987** (2.3–2.4×) | 69.4–71.8 | **104.8–105.9** (1.5×) |
-| 32,768 | 1,505–1,538 | **3,682–3,702** (2.4–2.5×) | 65.0–66.0 | **103.0–103.2** (1.6×) |
-| 131,072 | 979–982 | **3,591–3,602** (3.7×) | 56.3–56.4 | **98.5–99.2** (1.7–1.8×) |
-| 262,144 | not measured | 3,480–3,503 | not measured | 93.7–94.5 |
-| 1,040,000 | not measured | 3,004, once | not measured | 72.7, once |
+| 2,048 | 1,658–1,664 | **3,857–3,911** (2.3–2.4×) | 69.4–71.8 | **105.7** (1.5×) |
+| 32,768 | 1,505–1,538 | **3,675–3,729** (2.4–2.5×) | 65.0–66.0 | **104.3–105.5** (1.6×) |
+| 131,072 | 979–982 | **3,570–3,576** (3.6×) | 56.3–56.4 | **99.6–99.7** (1.8×) |
+| 262,144 | not measured | 3,466–3,496 | not measured | 94.5–95.0 |
+| 1,040,000 | not measured | 2,996, once | not measured | 73.1, once |
 
 llama.cpp at `-ub 512` is 1,195 and 1,033 at the first two depths, and its
 decode does not depend on `-ub`. Its q8_0 cache, at `-ub 4096`, is 1,652 and
@@ -1285,23 +1285,52 @@ not measured.
 
 ### One sequence of 1,048,576 on the card
 
-**One slot holds the trained context in binary16, and a prompt of 1,039,731
-tokens returns each of eight like passphrases placed from 2% to 98% of the
-way in; its first token comes after 349 s and it decodes at 72 tok/s there.**
-Through the server at `82ce288`, which loaded the file itself:
+**One slot holds the trained context with 3.94 GiB of the card free, and a
+prompt of 1,046,851 tokens returns each of ten codes placed from 0.5% to 99%
+of the way in; its first token comes after 363 s and it decodes at 72 tok/s
+there.** The setting to serve with:
 
 ```sh
-llmcuda -m <file> -c 1048576 -s 1 --prefill-chunk 2048
+llmcuda -m <file> -c 1048576 -s 1 --prefill-chunk 2048 --cache-type-k q8_0 --cache-type-v q8_0
+```
+
+One request each, greedy, `reasoning_effort` low, the ten codes asked for
+together; `q8_0` at `b81a4d9`, binary16 at `a271b21`. The server ran as a
+library in the process that held the weights: reading 37 GiB at the rate that
+host's other services allow is 20 to 25 minutes.
+
+| | `q8_0` | binary16 |
+| --- | ---: | ---: |
+| Plan, of the 47.27 GiB the card has free | 43.33 | 47.08 |
+| `nvidia-smi` with the sequence on it | 43.2 GiB | 46.8 GiB |
+| To the first token, nothing reused | 363.2 s, 2,882 tok/s | 362.6 s, 2,887 tok/s |
+| Codes returned | 10 of 10 | 10 of 10 |
+| Decode | 72.1 tok/s | 71.9 tok/s |
+
+The loss of the next token on real text, over the 4,096 tokens that end at
+each depth, the caches filled by the same passes (`b81a4d9`):
+
+| Depth | `q8_0` | binary16 |
+| ---: | ---: | ---: |
+| 32,768 | 1.3394 | 1.3387 |
+| 131,072 | 1.7242 | 1.7248 |
+| 262,144 | 1.2860 | 1.2868 |
+
+So `q8_0` costs nothing that shows in the text or at a million positions, and
+2% of prefill and about 1% of decode up to 131,072 (below). Binary16 leaves
+0.19 GiB, less than another process on the card takes.
+
+What a conversation of that length does after its first answer, in binary16
+at `82ce288`, the release binary loading the file itself, on the eight
+passphrases of
+
+```sh
 python3 tools/serving/long_needles.py --port <port> --tokens 1006500 --needles 8 --long-tokens 6000
 ```
 
-The plan is 47.08 GiB of the 47.27 the card has free, and `nvidia-smi` shows
-46.8 GiB with the sequence on it. Greedy, `reasoning_effort` low:
-
 | Cell | |
 | --- | --- |
-| Prompt | 1,039,731 tokens, nothing reused |
-| Prefill, to the first token | 349 s, 2,977 tok/s on average |
+| Prompt | 1,039,731 tokens |
 | Passphrases returned, asked one at a time | 8 of 8, the answer the passphrase alone |
 | The eight together and a story with them | 8 of 8, in order; 2,187 tokens at 72.4 tok/s |
 | The next turn of the conversation, three of them | resumed at 1,038,336; 0.65–0.66 s to its first token |
@@ -1313,35 +1342,28 @@ and reads the 1,400 tokens or so behind the last checkpoint. A message with
 another question at its end is another piece, and its 5 MB are tokenized
 again, which by the difference is the other 2.1 to 2.5 s.
 
-The cache's format, on another prompt: 1,046,965 tokens of documentation and
-source with ten codes from 0.5% to 99% of the way in, asked for together, both
-formats returned **10 of 10** (at `85d91cb`; not repeated since). The plan is 47.08 GiB in binary16 and 43.3 with
-`-ctk q8_0 -ctv q8_0`, so q8_0 buys 3.75 GiB and no context: the trained
-length fits without it.
-
 ### The width of a prefill pass, and the cache's format
 
-One 32,768-token prompt from empty and 64 greedy steps after it, the six
-settings in turns on one load, three rounds, the order reversed in the
-second; the median and the range. No server; `82ce288`.
+A prompt read from empty and 64 greedy steps after it, the settings in turns
+on one load, three rounds, the order reversed in the second; the median and
+the range, tok/s. No server; `b81a4d9`.
 
-| `--prefill-chunk`, cache | Prefill, tok/s | Decode, tok/s | Plan fits 1,048,576 |
-| --- | ---: | ---: | --- |
-| 512, binary16 | 2,615 (2,614–2,698) | 103.4 (103.3–104.9) | yes |
-| 1,024, binary16 | 3,238 (3,237–3,285) | 103.5 (103.4–104.4) | yes |
-| **2,048, binary16** | **3,699** (3,687–3,738) | **103.2** (103.1–103.6) | yes, 0.19 GiB free |
-| 4,096, binary16 | 3,758 (3,745–3,800) | 103.1 (103.0–104.0) | no |
-| 2,048, q8_0 | 3,635 (3,629–3,640) | 102.5 (101.4–103.0) | yes |
-| 4,096, q8_0 | 3,713 (3,697–3,713) | 102.5 (102.3–102.5) | yes |
+| `--prefill-chunk`, cache | Prefill, 32,768 | Decode | Prefill, 131,072 | Decode | Plan fits 1,048,576 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 512, binary16 | 2,611 (2,610–2,721) | 104.4 (104.2–106.3) | | | yes |
+| 1,024, binary16 | 3,238 (3,232–3,288) | 104.4 (104.2–106.0) | | | yes |
+| 2,048, binary16 | 3,690 (3,675–3,729) | 104.6 (104.3–105.5) | 3,571 (3,570–3,576) | 99.7 (99.6–99.7) | yes, 0.19 GiB free |
+| 4,096, binary16 | 3,762 (3,749–3,784) | 104.8 (104.1–105.1) | | | no |
+| **2,048, `q8_0`** | **3,630** (3,624–3,667) | **103.4** (103.2–103.6) | **3,503** (3,502–3,510) | **99.0** (98.4–99.4) | yes, 3.94 GiB free |
+| 4,096, `q8_0` | 3,705 (3,694–3,724) | 103.8 (103.5–103.9) | 3,588 (3,587–3,591) | 99.0 (99.0–99.1) | yes, 3.41 GiB free |
 
-At 131,072 tokens 4,096 rows are 3,669 (3,667–3,669) against 3,595
-(3,591–3,602) for 2,048. So the wider pass is worth 2%, for a context that
-leaves room for it.
+The wider pass is worth 2% up to 131,072 and nothing at a million, where the
+server's first token came after 363.3 s with it (`a271b21`).
 
 ### What a longer prompt costs
 
-A pass of 2,048 rows and a decode step on real text, device time by kernel
-(events around every launch, which add to a step what its launches would have
+A pass of 2,048 rows and a decode step on real text, binary16, `82ce288`,
+device time by kernel (events around every launch, which add to a step what its launches would have
 overlapped: without them a step at 32,768 is 9.6 ms):
 
 | Depth | Pass | recurrent | experts | attention | dense MLP | Step |
@@ -3210,10 +3232,24 @@ warps' best keys bound the tenth from below, and the few dozen experts that
 reach it are ranked against each other at once: 15.2 → 5.1 us for one row,
 271 → 54 for 2,048, the same picks and weights to the bit.
 
+## `nemochonk`: what a step of one row does between its products
+
+nsys, 32 steps in a row, binary16, the weights borrowed from another process
+(which costs decode a few per cent): of a step at 262,144 tokens 4.0% was
+time between launches and 16.7% launches under 10 us; at 1,040,000, 3.3% and
+12.8%. The host has little of it, 36 us between one step and the next. The
+largest group of short neighbours stood in the 28 expert layers, and two
+pairs there wait for the same launch: the norm and the quantizing of what it
+writes, the router and the quantizing of what the picked experts read. Each
+pair is one launch now (`nemo_norm`, `nemo_route_quant`): 661 → 605 launches
+a step, 0.9–1.6% more tok/s at 32,768 and 0.8–1.2% at 262,144 in three
+interleaved pairs each, the same bits. At 262,144 tokens 4.0% and 16.0% are
+left, the largest group 0.32 ms.
+
 ## `moe_low`: a low-bit expert is its unpacking, so unpack into the operand
 
 `moe_low` runs routed experts in IQ2_XXS to IQ4_XS and Q4_K for shapes with
-512 experts; no model is on it yet, and these are layer times on random
+512 experts, `nemochonk`'s among them, and these are layer times on random
 weights and an even routing (`bench_moe_low`, one RTX 8000), medians. "Hy"
 is 1,536 × 1,536 × 1,536 with a gate and 16 picks, IQ2_S gate and up and
 IQ3_S down; "Nemo" 768 × 4,096 × 768 without one and 10 picks, all IQ3_S.
@@ -4083,7 +4119,8 @@ Each row gives the decisive measurement and why it lost.
 | Overlapping the two halves of a large sum through host memory, one block of it going up while the last comes down | 3.1 → at most **5.3 GB/s** on this box, whose cards share a link that carries 10.6 GB/s each way at once | 1.7× on a path that only cards without peer access take, for a count and a slot more a block; four loads a thread on the way at a time in place of one, worth 8% over NVLink, left it at 3.0–3.1 |
 | Shared-memory double-buffering in the MoE MMA kernels | `3 × 21,760 = 65,280` of 65,536 B | any double buffer admits one block per SM, the register prefetch's lost trade 3× worse |
 | Split-K in the LM head | 248,320 warps vs 2,304 resident (107×) | adds a launch, a `vocab × K` buffer and a split-dependent sum order for no occupancy gain; a unit test asserts it |
-| `nemochonk` drafting with its MTP layer (`mtp-…-MXFP4.gguf`) | A step of one, two, three and four rows, all to the head, at 32,768 tokens: **9.57, 12.77, 15.46 and 18.81 ms**. A drafted token is a layer and a head of 0.86 GB in Q8_0, some 2 ms more by its bytes | One draft a step breaks even when 54% of them are taken, and gains 4% at three in five and 10% at seven in ten. The model card's short test (a smaller build, up to three drafts a step) has 61% taken on mathematics, 44% on code, 37% on prose. The file is 3.3 GiB, which a binary16 cache of the trained context does not leave. Not measured: this engine does not read MXFP4 |
+| `nemochonk` drafting with its MTP layer (`mtp-…-MXFP4.gguf`) | A step of one, two, three and four rows, all to the head, at 32,768 tokens: **9.57, 12.77, 15.46 and 18.81 ms**. A drafted token is a layer and a head of 0.86 GB in Q8_0, some 2 ms more by its bytes | The steps are measured, the rest is arithmetic: one draft a step breaks even when 54% of them are taken, and gains 4% at three in five and 10% at seven in ten. The model card's short test (a smaller build, up to three drafts a step) has 61% taken on mathematics, 44% on code, 37% on prose. The file is 3.3 GiB, which a binary16 cache of the trained context does not leave. Not measured: this engine does not read MXFP4 |
+| `nemochonk` keys read once for neighbouring rows of a pass; its router on the tensor cores in a wide pass | **Estimates, nothing was built**: about 2% and 1.5% of a pass | too little for two more kernels to keep |
 | `hy_v4_flash` pools screened by an int8 copy of their keys, and only those near the floor scored in binary16 | **An estimate, nothing was built.** 2,048 rows at a million positions: some 33 → 20 ms a sparse layer; one row's scan about half; 32 MiB more a sparse layer and sequence at that depth | A margin that keeps the picks exact by Cauchy–Schwarz leaves about 2.6% of the pools, 6,700 of 262,144, to be scored again and gains only about 1.35×. A margin drawn from the error's spread gains the rest and can lose a pick, and the picks are exact by test |
 | `mma.m16n8k16` | — | NVRTC emits PTX at `compute_75`, `ptxas` rejects it (sm_80+); hand-decompose to `m16n8k8` / `m8n8k16` |
 | `muse-glimmer`'s FFN gate and up at 3.44 bits (Q3_K or IQ3_S) to cut a decode step's bytes | 12% fewer bytes a step; measured in llama.cpp only ([Quantizations](#quantizations-of-the-weights)): decode **30.45** (Q3_K) and **26.31** (IQ3_S) against 33.77 for all Q4_K, KL from Q8_0 0.062 and 0.045 against a requantized Q4_K's 0.023 | on Turing these formats are bound by their unpacking, not their bytes: llama.cpp's kernels, which contract 8-bit activations in one `dp4a` per four weights, are slower than Q4_K's with 12% less to read. The engine's GEMV spends three `dp4a` per four weights on its 22-bit activations, so it has less room, not more. IQ4_XS (5% fewer bytes, KL 0.027) is the format that reads faster here, and in the engine fewer instructions too (WHY, "past one row a decode step is instructions") |

@@ -27,12 +27,13 @@ feed-forward block and in every width:
 | KV per token, f16 | 20 KiB (10 layers) | 64 KiB (16 layers) |
 | GDN state per sequence | ~60 MiB (30 layers) | ~144 MiB (48 layers) |
 
-`ModelConfig::from_gguf` selects semantics from `general.architecture`
-(`qwen35moe`, `qwen35` or `k2-horizon`) and reads geometry from architecture-scoped GGUF
-metadata: layer count minus MTP blocks, hidden width, attention and GDN heads,
-rotary width, hybrid interval, FFN dimensions, and native context. Vocabulary
-size comes from `tokenizer.ggml.tokens`. Tensor shapes are then checked by
-`WeightSchema`; they do not select the architecture.
+`ModelConfig::from_gguf` selects semantics from `general.architecture`, one of
+[`ARCHITECTURES`](../crates/llmcuda-model/src/architecture.rs), and reads
+geometry from architecture-scoped GGUF metadata. For these two that is layer
+count minus MTP blocks, hidden width, attention and GDN heads, rotary width,
+hybrid interval, FFN dimensions, and native context. Vocabulary size comes from
+`tokenizer.ggml.tokens`. Tensor shapes are then checked by `WeightSchema`; they
+do not select the architecture.
 
 The named constructors and `for_architecture` remain reference presets for
 tests and budget examples. Loading does not use their dimensions or marketing
@@ -1722,6 +1723,34 @@ behind it of each sliding layer: 16.9 MiB. The sparse layers' caches stay
 where they are, and going back in them is forgetting the rows past the
 position.
 
+## One sequence of a million
+
+The trained context fits two cards of 48 GB under a tensor split, with q8_0
+caches and the drafter:
+
+```sh
+llmcuda -m Hy4.1-flash-IQ3_S-00001-of-00002.gguf --split-mode tensor --split-cards 2 \
+  -c 1048576 -s 1 -ctk q8_0 -ctv q8_0 --cache-ram 4GiB \
+  --engram mmap --engram-preload --engram-lock \
+  --spec-type spec-dflash --spec-draft-model Hy4.1-flash-DFly2.1-Q8_0.gguf --spec-draft-n-max 7
+```
+
+- `--split-mode tensor` decodes a token sooner, `layer` reads long prompts
+  faster ([CLI.md](CLI.md#one-model-on-several-cards)).
+- The q8_0 caches are what makes room: binary16 ones do not fit this length
+  under a tensor split.
+- **The host needs some 40 GiB of memory to spare**, 33.2 of them the n-gram
+  table. `--cache-ram 4GiB` bounds the checkpoints, which left alone take
+  16.9 GiB at this length.
+- `--engram-lock` needs a limit of locked memory that allows the table
+  (`ulimit -l unlimited`, Docker's `--ulimit memlock=-1`). Without the option
+  the server runs, and slows to the disk's pace when something else pushes the
+  table out of the page cache.
+- The last line is the drafter, and may be left out.
+
+What a prompt that long takes and returns, and what other settings fit, is in
+[BENCHMARKS.md](BENCHMARKS.md#one-sequence-of-1048576).
+
 ## Drafting (DFly2.1)
 
 `Hy4.1-flash-DFly2.1` is the publisher's drafter for this model
@@ -1811,6 +1840,15 @@ turn; those were read, not compared with another server's.
   for one, and the pad stands for its embeddings.
 
 What checks it is in [TESTING.md](TESTING.md#hy41-flashs-text).
+
+## What exists, and what does not
+
+- **Forward**: `HyModel`, `HyState` and `HyCheckpoint`, written once for one card
+  and for several, whose exchanges do nothing on one.
+- **Serving**: chunked prefill, decode, drafting, and prefix reuse by
+  checkpoints, as `muse-glimmer`'s; under a layer split a prompt's pieces go
+  through the cards as a pipeline.
+- **Not done**: images (`--mmproj`), HIP, and any drafter but DFly2.1.
 
 # NemoChonk Nano 95B A7B (`nemochonk`)
 

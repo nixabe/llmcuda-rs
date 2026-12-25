@@ -15,6 +15,7 @@ behind it, and two durable lists: **WHY** and **WHY NOT**.
 | Third model | `Inkling-2-Mini-UD-Q4_K_XL.gguf` (`inkling2_loop`) — its own section below |
 | Fourth model | `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` (`muse-glimmer`, dense) — 14.60 GiB, its own section below |
 | Fifth model | `Hy4.1-flash-IQ3_S` (`hy_v4_flash`, over two cards) — 67 GiB and a 33 GiB n-gram table, its own section below |
+| Sixth model | `NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf` (`nemochonk`) — 37.2 GiB, measured on another host with one Quadro RTX 8000, its own section below |
 
 llama.cpp at its own best settings, three parallel sequences, one card:
 

@@ -131,7 +131,8 @@ over its output.
 A chat completion can also name how hard to think, where the model's
 template has levels for it (`qwen4exp`'s are `xhigh`, `high`, `low` and
 `off`, and `high` when a request names none; Hy4.1-flash's are `high` and
-`no_think`, and `high` when a request names none):
+`no_think`, and `high` when a request names none; NemoChonk's are `low`,
+`high` and `max`, and `high` when a request names none):
 
 ```jsonc
 {"reasoning_effort": "xhigh"}                           // OpenAI's field
@@ -327,6 +328,18 @@ typed by the same rules. Three more things follow from such a template:
   order of the calls by them. They are left out for a turn where one is
   missing or a result holds an image, and its results stay in the order
   they were sent.
+
+NemoChonk's template is Mistral's, and its calls hold one JSON object:
+
+```
+[TOOL_CALLS]NAME[ARGS]{"KEY": VALUE}
+```
+
+Reasoning, `[THINK]…[/THINK]`, and calls are told apart by those tokens, not
+by their spelling in the text. The grammar holds a call to an offered name, its
+declared parameters and each one's own type; what is inside an object or an
+array has to be valid JSON and is not held to the schema. Such a template too
+gets text and gives it with the whitespace it came with.
 
 **Offering tools constrains decoding.** A request that carries `tools` gets a
 grammar built from those tools' own schemas, and from the trigger onward the

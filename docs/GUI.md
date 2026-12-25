@@ -97,13 +97,15 @@ the SDK for.
 - **Incompatible settings.** The Launch page reads the model file's
   architecture and knows which build it will run, and a setting the server
   would refuse or pass over for that pair is greyed out, tagged
-  `incompatible` with the reason beside it, and out of reach: Inkling's
-  host embeddings, ring cache type and drafter context for any other
-  model, and its on-demand projector for any but qwen4exp; the n-gram table's placement, its replacement,
-  the host expert layers and how many experts each of them caches on the
-  device for anything but qwen4exp (the last three on the HIP build
-  only); for qwen4exp every decoder but `draft-mtp` and, on the HIP
-  build, `spec-dflash` with its DFlash2 drafter file;
+  `incompatible` with the reason beside it, and out of reach: Inkling's host
+  embeddings, ring cache type and drafter context for any other model; the
+  projector for a model that takes no images; sharing a copy between cards
+  for any but hy_v4_flash; the n-gram table's placement, its preload and its
+  lock for anything but qwen4exp and hy_v4_flash; its replacement, the host
+  expert layers and how many experts each of them caches on the device for
+  anything but qwen4exp on the HIP build; for qwen4exp every decoder but
+  `draft-mtp` and, on the HIP build, `spec-dflash` with its DFlash2 drafter
+  file;
   `--no-jinja` for a model that needs its template. One value of a choice
   can be greyed on its own — `draft-mtp` for a file with no MTP head,
   `q8_0` for a model that reads its cache as f16. What such a setting was

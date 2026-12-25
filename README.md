@@ -2,13 +2,14 @@
 
 An LLM inference server written in Rust. One process serves a GGUF model from
 every GPU in the machine, and the cards share what they have already computed:
-a prompt that one card has read does not have to be read again by the next.
+a prompt that one card has read does not have to be read again by the next. A
+model too large for one card can be split over several.
 
 It runs on NVIDIA GPUs (CUDA, Turing or newer) and on AMD GPUs (HIP), and
 speaks the OpenAI and Anthropic APIs.
 
 > **Experimental.** This project was built entirely by AI agents. It has been
-> tested on two machines, one with NVIDIA cards and one with an AMD card, and
+> tested on three machines, two with NVIDIA cards and one with an AMD card, and
 > is not production-ready. Expect bugs.
 
 ## Features
@@ -18,6 +19,10 @@ speaks the OpenAI and Anthropic APIs.
   memory; some models can also keep it in VRAM.
 - **Requests go where they start soonest.** The router weighs what each card
   has cached, how fast it is and how busy it is.
+- **One model over several cards**, by layers or by tensors, for models written
+  for it: today Hy4.1-flash.
+- **Up to a million tokens in one conversation** on Muse Glimmer, Hy4.1-flash
+  and NemoChonk, on the cards below.
 - **Long prompts do not freeze other chats.** While someone is generating, a
   new prompt is loaded in short steps between their tokens.
 - **Works with existing clients.** Chat completions, completions, responses
@@ -51,7 +56,7 @@ model and which formats it reads.
 
 | | NVIDIA | AMD |
 | --- | --- | --- |
-| Tested on | 3× Quadro RTX 8000 (48 GB, Turing), Linux | 1× Radeon RX 9070 (16 GB, RDNA 4), Windows 11 |
+| Tested on | 3× and 1× Quadro RTX 8000 (48 GB, Turing), Linux | 1× Radeon RX 9070 (16 GB, RDNA 4), Windows 11 |
 | Needs | NVIDIA driver, and NVRTC from CUDA 12.4 | Radeon display driver |
 
 One binary covers both. It looks for cards when it starts, not when it is
@@ -84,6 +89,24 @@ Common options are `-c` for the context each card holds, `-s` for how many
 requests share it, and `--mmproj` for image input. Every option can also be
 set by an environment variable; [docs/CLI.md](docs/CLI.md) has them all.
 
+The two largest models have settings of their own for one conversation of
+1,048,576 tokens. Hy4.1-flash needs two cards and some 40 GiB of host memory,
+NemoChonk one card:
+
+```sh
+llmcuda -m Hy4.1-flash-IQ3_S-00001-of-00002.gguf --split-mode tensor --split-cards 2 \
+  -c 1048576 -s 1 -ctk q8_0 -ctv q8_0 --cache-ram 4GiB \
+  --engram mmap --engram-preload --engram-lock
+
+llmcuda -m NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf \
+  -c 1048576 -s 1 -ctk q8_0 -ctv q8_0 -pc 2048
+```
+
+`--engram-lock` needs an unlimited `ulimit -l` (Docker: `--ulimit memlock=-1`);
+without it the table can be pushed out of memory by other programs.
+[docs/MODEL.md](docs/MODEL.md#hy41-flash-hy_v4_flash) says what each option is
+for, and how to add Hy4.1-flash's drafter.
+
 There is also a [container](docs/DOCKER.md) for NVIDIA hosts
 (`docker compose up --build`) and the [desktop app](docs/GUI.md)
 (`cargo build --release -p llmcuda-gui`).
@@ -104,16 +127,19 @@ There is also a [container](docs/DOCKER.md) for NVIDIA hosts
 ```
 
 Each card runs on its own and never waits for another while generating: the
-model is replicated, not split, so it has to fit on one card. The exception is
-Hy4.1-flash, which is made to be [shared by
-several](docs/CLI.md#one-model-on-several-cards). Running one
+model is replicated, not split, so it has to fit on one card. Running one
 server per GPU would work the same way, except that each would keep a private
 cache and compute every shared prompt again. That is the reason for a single
 process.
 
-Two limits: cards of different vendors do not share a cache, and Muse Glimmer
-and NemoChonk (on AMD, Qwen4 too) resume a conversation only on the card that
-ran it.
+`--split-mode layer` or `tensor` shares one copy between cards instead, and
+those cards then work as one. It is for a model that fits no card whole, and
+the model has to be written for it, as Hy4.1-flash is
+([docs/CLI.md](docs/CLI.md#one-model-on-several-cards)).
+
+Two limits: cards of different vendors do not share a cache, and Muse Glimmer,
+Hy4.1-flash and NemoChonk (on AMD, Qwen4 too) resume a conversation only on
+the card, or the cards, that ran it.
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) goes further.
 
 ## Performance and accuracy

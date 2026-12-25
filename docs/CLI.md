@@ -44,7 +44,7 @@ The order is:
 
 1. the flag on the command line,
 2. the environment variable,
-3. the built-in default.
+3. the built-in default, or for `nemochonk`'s sampling the model file's own.
 
 A variable that is set but empty counts as unset, so `LLMCUDA_MMPROJ=""`
 serves text only and `LLMCUDA_TEMPERATURE=""` takes the default.
@@ -67,7 +67,7 @@ does not quietly become "accept every caller".
 
 | Flag | Env | Default | Meaning |
 | --- | --- | --- | --- |
-| `-m, --model <PATH>` | `LLMCUDA_MODEL` | `models/Qwen3.6-35B-A3B-GGUF/Qwen3.6-35B-A3B-UD-Q6_K_XL.gguf`, relative to the working directory | GGUF model file to load. The architecture comes from the file's own `general.architecture`: `qwen35moe` (Qwen3.6-35B-A3B), `qwen35` (Qwen3.8-27B), `k2-horizon` (K2-Horizon-MoVA-36B-A4B, Q4_K_M or Q6_K) and `clef` (Clef-Flash, a decision model served on `/v1/systemone` only) are implemented, and anything else is refused at preflight by name rather than guessed at. Other quantizations of the two Qwen models are fine. |
+| `-m, --model <PATH>` | `LLMCUDA_MODEL` | `models/Qwen3.6-35B-A3B-GGUF/Qwen3.6-35B-A3B-UD-Q6_K_XL.gguf`, relative to the working directory | GGUF model file to load. The architecture comes from the file's own `general.architecture`: `qwen35moe` (Qwen3.6-35B-A3B), `qwen35` (Qwen3.8-27B), `k2-horizon` (K2-Horizon-MoVA-36B-A4B, Q4_K_M or Q6_K), `qwen4exp` (Qwen4-35B-A3B), `muse-glimmer` (Muse Glimmer 1.5 30B), `inkling2_loop` (Inkling 2 Mini), `hy_v4_flash` (Hy4.1-flash), `nemochonk` (NemoChonk Nano 95B A7B) and `clef` (Clef-Flash, a decision model served on `/v1/systemone` only) are implemented, and anything else is refused at preflight by name rather than guessed at. Of a file in several parts, name the first. Other quantizations of the two Qwen models are fine. |
 | `--backend <cuda\|hip>` | `LLMCUDA_BACKEND` | every card of the host that can run the model | Serve on the cards of one backend alone. One the build does not have is refused, with the ones it has. See [Which cards serve](#which-cards-serve). |
 | `-sm, --split-mode <none\|layer\|tensor>` | `LLMCUDA_SPLIT_MODE` | `none` | How the model lies on the cards: `none` puts a whole copy on each, `layer` and `tensor` share one copy between several. A model that cannot be split is refused. See [One model on several cards](#one-model-on-several-cards). |
 | `--split-cards <N>` | `LLMCUDA_SPLIT_CARDS` | every card | With `--split-mode layer` or `tensor`: how many cards share one copy. More cards than that hold further copies. |
@@ -90,7 +90,7 @@ opt-in Responses loop.
 | `-tb, --token-budget <N>` | `LLMCUDA_TOKEN_BUDGET` | `4096`; a decision model: slots × prefill chunk | Per-step token budget for the scheduler. Must exceed `block_size + max_concurrent_decodes`; see below. A decision model serves no decodes, so its default holds every slot's whole prompt in one step. |
 | `-s, --slots-per-worker <N>` | `LLMCUDA_SLOTS_PER_WORKER` | `3` | Concurrent request slots per worker. The default matches the llama.cpp baseline's `-np 3` (see [DEVELOPMENT.md](DEVELOPMENT.md)). |
 | `-c, --ctx-size <N>` | `LLMCUDA_CTX_SIZE` | `393216` | Total context tokens across all slots, used to size the KV pool and the VRAM budget. The default matches the baseline's `-c 393216`. |
-| `-ctk, --cache-type-k <TYPE>` | `LLMCUDA_CACHE_TYPE_K` | `f16` | KV cache format for keys: `f16`, or `q8_0` — llama.cpp's `block_q8_0` arithmetic (32 int8 codes sharing one binary16 scale), 17/32 of `f16`'s bytes. `q8_0` is implemented for `k2-horizon`, for `inkling2_loop` (whose full-attention caches take it, both halves together), for `nemochonk` (both halves together; its indexer's keys stay `f16`), and in the HIP build for `qwen4exp` and `muse-glimmer` (whose full-attention layers' caches take it, both halves together; its sliding layers' rings stay `f16`), and refused at preflight for any other architecture. The VRAM budget, the attention page size and prefix-snapshot sizes all follow it; preflight prints the resulting bytes per token. What it costs in model output and speed is measured in [BENCHMARKS.md](BENCHMARKS.md#kv-cache-q8_0-is-capacity-not-a-default). |
+| `-ctk, --cache-type-k <TYPE>` | `LLMCUDA_CACHE_TYPE_K` | `f16` | KV cache format for keys: `f16`, or `q8_0` — llama.cpp's `block_q8_0` arithmetic (32 int8 codes sharing one binary16 scale), 17/32 of `f16`'s bytes. `q8_0` is implemented for `k2-horizon`, for `inkling2_loop` (whose full-attention caches take it, both halves together), for `hy_v4_flash` and `nemochonk` (both halves together; their indexers' keys stay `f16`), and in the HIP build for `qwen4exp` and `muse-glimmer` (whose full-attention layers' caches take it, both halves together; its sliding layers' rings stay `f16`), and refused at preflight for any other architecture. The VRAM budget, the attention page size and prefix-snapshot sizes all follow it; preflight prints the resulting bytes per token. What it costs in model output and speed is measured in [BENCHMARKS.md](BENCHMARKS.md#kv-cache-q8_0-is-capacity-not-a-default). |
 | `-ctv, --cache-type-v <TYPE>` | `LLMCUDA_CACHE_TYPE_V` | `f16` | The same for values, chosen independently of keys. |
 | `--cache-type-swa <TYPE>` | `LLMCUDA_CACHE_TYPE_SWA` | `f16` | `inkling2_loop` only: format of the sliding-window layers' ring caches, `f16` or `q8_0`, independent of `--cache-type-k`/`-v` (which set the full-attention caches). `q8_0` is 17/32 the bytes: 150 MiB less a sequence at prefill passes of up to 1,024 rows. On the IQ2_S file it adds about 0.002 to the mean KL divergence against binary16 caches and costs about 1% of prefill and decode speed ([MODEL.md](MODEL.md#fitting-256k-positions-in-16-gib)). Refused for other architectures. |
 | `-pc, --prefill-chunk <N>` | `LLMCUDA_PREFILL_CHUNK` | `4096` | Widest prefill pass, in tokens. A pass never straddles a snapshot retention boundary, so outside a decision model a value above the retention interval (2048) changes nothing and builds no wider pass; preflight says so. A decision model runs each prompt whole and uses the full width. |
@@ -133,7 +133,9 @@ opt-in Responses loop.
 ### Serving defaults
 
 Each of these is a default a request may override; they exist so a deployment
-can set its own without every client having to.
+can set its own without every client having to. For `nemochonk` the sampling a
+file recommends (`general.sampling.*`) takes the place of the built-in default
+of each of the four sampling flags that is not given.
 
 | Flag | Env | Default | Meaning |
 | --- | --- | --- | --- |
@@ -248,7 +250,8 @@ has given way to others, is restored from the snapshot whole
 
 ### Checkpoints
 
-`muse-glimmer`, and `qwen4exp` on the HIP build, publish no snapshots. Their
+`muse-glimmer`, `hy_v4_flash`, `nemochonk`, and `qwen4exp` on the HIP build,
+publish no snapshots. Their
 sequences stay on the device when they end, and what `--cache-ram` buys is
 *checkpoints* of what a sequence's caches do not hold, in ordinary host
 memory, one for each retention boundary a sequence passes;

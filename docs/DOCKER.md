@@ -127,7 +127,7 @@ Set these on the host or in a `.env` file beside `docker-compose.yml`.
 | `LLMCUDA_CACHE_VRAM` | `0` (host memory) | Memory of each card for checkpoints of its sequences, e.g. `12GiB`, for the models that take them; `LLMCUDA_CACHE_RAM` holds the rest. See [CLI.md](CLI.md#checkpoints). |
 | `LLMCUDA_MAX_STEP_MS` | `300` | Longest pause, in milliseconds, that loading one session's prompt may put between another's tokens; `0` for no limit. See [CLI.md](CLI.md). |
 | `LLMCUDA_SPEC_DRAFT_MODEL` | unset | Path *inside the container* to a DFlash drafter GGUF. |
-| `LLMCUDA_CACHE_TYPE_K`, `LLMCUDA_CACHE_TYPE_V` | unset (`f16`) | KV cache formats, `f16` or `q8_0`; `q8_0` is K2-Horizon only. Passed through from `.env` like the key; see [CLI.md](CLI.md#capacity-and-scheduling). |
+| `LLMCUDA_CACHE_TYPE_K`, `LLMCUDA_CACHE_TYPE_V` | unset (`f16`) | KV cache formats, `f16` or `q8_0`; `q8_0` is for the models [CLI.md](CLI.md#capacity-and-scheduling) names. Passed through from `.env` like the key. |
 
 `LLMCUDA_API_KEY` is passed through by `env_file` rather than named with a
 default in `environment:`, and the distinction matters: an empty value is not

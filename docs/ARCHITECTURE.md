@@ -93,7 +93,7 @@ llmcuda-backend ─┬> llmcuda-cuda ──────────────�
 | `llmcuda-kernels` | CPU reference kernels, differential harness | CUDA |
 | `llmcuda-backend` | The device contract: device, stream, allocation, kernel launch, graph capture, library GEMM, collectives; conformance checks | Any driver |
 | `llmcuda-cuda` | Driver API, NVRTC, graphs, capability gate; the contract's CUDA implementation; teams of cards and their collectives | Layers and experts |
-| `llmcuda-hip` | HIP runtime, comgr compilation, the kernel dialect header; the contract's HIP implementation; the `inkling2_loop` kernel sets | Layers and experts |
+| `llmcuda-hip` | HIP runtime, comgr compilation, the kernel dialect header; the contract's HIP implementation; the kernel sets of the models that run there | Layers and experts |
 | `llmcuda-engine` | Worker lifecycle, router, orchestration | HTTP |
 | `llmcuda-server` | HTTP surface, admission queue | Everything below the engine |
 | `llmcuda-log` | `tracing` setup, `--log-level` parsing, output format | Every other crate |
@@ -296,7 +296,8 @@ sum of
 
 - **the part of the prompt it would compute**, at the speed its card has been
   computing prompts. What it need not compute it either has itself, in a
-  sequence it still keeps (`qwen4exp`, `muse-glimmer`), or restores from the
+  sequence it still keeps (`qwen4exp`, `muse-glimmer`, `hy_v4_flash`,
+  `nemochonk`), or restores from the
   tree every card of its backend shares; the runtime of a model says which
   through `PrefixCache`, and the router asks no model by name;
 - **the work already there**: the prompts it is loading, each for no more than
@@ -333,7 +334,7 @@ board already, so requests that arrive together see each other.
 
 ## Scope
 
-**Seven model architectures**, chosen at startup from the file's own
+**Nine model architectures**, chosen at startup from the file's own
 `general.architecture`. What each takes on each backend is one table in the
 code, `llmcuda_model::Features`; this is its outline, and
 [MODEL.md](MODEL.md) has the detail.
@@ -347,6 +348,7 @@ code, `llmcuda_model::Features`; this is its outline, and
 | `inkling2_loop` | Inkling 2 Mini | text, images | text, images | snapshots |
 | `qwen4exp` | Qwen4-35B-A3B | text, images | text, images (not yet run there) | snapshots on CUDA, checkpoints on HIP |
 | `muse-glimmer` | Muse Glimmer 1.5 30B | text, images, video | text, images | checkpoints |
+| `hy_v4_flash` | Hy4.1-flash | text, over several cards | — | checkpoints |
 | `nemochonk` | NemoChonk Nano 95B A7B | text | — | checkpoints |
 
 *Snapshots* are in host memory and any card of the backend can resume them;

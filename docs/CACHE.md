@@ -257,7 +257,13 @@ happen, and that is what the router reckons with.
 
 ### A card that still has the sequence
 
-`qwen4exp` keeps ended sequences on the card, as `muse-glimmer` does, and on
+`muse-glimmer`, `hy_v4_flash` and `nemochonk` keep ended sequences on the card
+and file no snapshots: a request resumes one of those sequences where it is,
+from a checkpoint of what its caches do not hold, 16.9 MiB for `hy_v4_flash`
+and 30.2 for `nemochonk` ([CLI.md](CLI.md#checkpoints)). Where cards share one
+copy of the model, each keeps its part of both.
+
+`qwen4exp` keeps them too, and on
 CUDA files snapshots in the tree as well (`models/qwen4exp/share.rs`). A
 snapshot's per-interval half is each attention layer's keys and values and the
 indexer's block keys behind them, the MTP block's layer included when it is
@@ -314,7 +320,7 @@ Stated rather than discovered later:
   sequence held past the shared part. One that shares only a system prompt with
   a long conversation ends that conversation's stay on the card. With
   snapshots the conversation comes back from host memory; with checkpoints
-  alone (`muse-glimmer`) it is computed again.
+  alone (`muse-glimmer`, `hy_v4_flash`, `nemochonk`) it is computed again.
 - **A chat turn's reply is not on the next turn's path**, and no amount of
   prefix caching changes that. It is a property of this model's chat template,
   not of this cache. Turn one's sequence runs

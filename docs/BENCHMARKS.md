@@ -2965,7 +2965,11 @@ row's list is the same entries in parts, and so are its picks
 step over two RTX 8000, 200 layers back to back, three rounds that agree to
 0.5 us but for the first: at 65,536 pools and one row **103 to 92–97 us**, at
 131,072 **119 to 97**, at 262,140 **173 to 125**; three rows there **191 to
-147** and eight **294 to 229**. Three rows at 65,536 gain nothing (105).
+147** and eight **294 to 229**. Three rows at 65,536 gain nothing (105). A
+step of the whole model at a million positions went from **14.68 to 14.15 ms**
+over three pairs. The layers are timed with the core clock up: a process that
+has just started runs its first 0.2 s of them at 1,395 MHz and not 1,905, and
+reads 188 to 140 us at 262,140 pools.
 
 **A selection block was counting its own warps.** A pass of the threshold's
 bisection had every thread read sixteen warps' three counts. They go through
@@ -3164,7 +3168,8 @@ on a warm card). What stood between was not work:
 
 What is left of a window layer is 28 to 29 us of weights and three launches.
 Past 32,768 positions a sparse layer adds the scan of its pool keys, which is
-the bus alone: 117 of some 180 us at a million.
+the bus alone: at a million 117 of some 180 us on one card, and 61 of 124
+where two share it.
 
 ## `hy_v4_flash`: a draft is checked as far as its next row pays
 
@@ -3941,6 +3946,8 @@ Each row gives the decisive measurement and why it lost.
 | `hy_v4_flash` narrow `v_b` asked for ahead: into L2 by the read's launch, or two and four stretches ahead in its own | From the read's launch, us a window layer: **49.15 → 49.47** at one row, **67.5 → 73.0** at four; the read waits for its keys on the same bus. In its own launch one stretch ahead is as good as two or four. |
 | `hy_v4_flash` narrow read's partials in binary16 | As fast as fixed point, and a layer's typical error is **0.72** half ulps against the tests' bound of 0.6; in steps of the split's maximum over 32767 it is 0.45, as in fp32. |
 | `hy_v4_flash` decode choice with `k_b`'s blocks held back until every scoring block has asked for its keys, and also with its last candidates kept in registers in place of shared memory | A sparse layer at 32,768 positions, three rounds: one row **48.4–48.5** and **48.8–49.7 us** against 48.5–48.6 with neither; four rows 94.2–94.7 and 94.3–95.5 against 93.2–93.3. The bus carries the same bytes in either order. |
+| `hy_v4_flash` decode scan over int8 codes of the pool keys, kept from pass to pass instead of the binary16 keys | **An estimate, nothing was built.** One row at 262,140 pools over two cards spends 61 us of a 124 us sparse layer in its scan (nsys): 33.5 MB a card, at 550 GB/s. A key's codes and its bound are some 136 bytes for 256, so about 33 us, and some 26 us a layer less once the few pools the bound leaves are scored again: 0.3 ms of a step of 14.2 at a million positions, half that at half the depth. | Some 36 MB a sparse layer and sequence at that depth, 0.4 GiB a card, and more state to keep: a frame fixed for the sequence, codes written as its pools complete, all of them made again after a prefix is restored. `hy4_settle` could not serve it either: it takes a multiprocessor some 80 us a row, so every scanning block would have to score its own candidates. |
+| `hy_v4_flash` decode choice from the listed scores by two histograms, one of the keys for the bin that holds the 511th and one of the picks' pools to put them in order, in place of the threshold's bisection and the sort | The same picks. A sparse layer at 262,140 pools over two cards, four pairs: one row **122.3–123.0 against 124.0–124.5 us**, eight 217.9–218.4 against 221.8–223.2. | `hy4_choose` itself goes from 12.8 to 11.2 us at one row and from 15.8 to 10.6 at eight (nsys); what is left at one row was not taken apart. 0.02 ms of a step is not worth a second way to choose, as the first has to stay for a list that is not whole and for scores that share a bin. Nor were shorter lists for the exchange built: it takes 5.6 us at one row, so one that cost nothing would not save more than that. |
 | `moe_low` codebooks as binary16 in shared memory, eight bytes for four weights, so that a lookup needs no widening | 18% fewer instructions and slower in both designs, three interleaved rounds, IQ3_S at 512 / 2,048 tokens: **3.75 → 4.61 / 6.79 → 7.56 ms** decoding into registers, 4.94 → 5.77 / 7.22 → 8.07 staging. 32 random reads of a word already collide in shared memory's 32 banks; of two words they have sixteen places to go. The lookups are bound by banks, not by what follows them. |
 | `moe_low` barriers to hold a block's eight warps to one step, so that L1 would serve seven of them what the first one loaded | Nothing at any interval: Hy at 2,048 tokens **12.88 ms** without, 12.76 / 12.82 / 12.79 / 12.86 with one every 8 / 4 / 2 / 1 steps (one run each, medians of five). The warps were not apart; L1 did not hold the lines. Loading them once into shared memory is what worked (WHY). |
 | `qwen4exp` screened selection (WHY) with its floor taken from the whole row: each thread keeping the best eight keys of its chunk in registers, the block's 512th best of those the floor, in place of a level guessed from a sample and checked by a count | Slower than the guess at every depth, the same tokens. nsys at 200,000 positions, three sequences, one session each: `q4s_index_pick_settled` **8.26 ms** a launch against 6.09 with the sampled level (35.5 unscreened), `q4s_index_pick_seqs` **142 us** against 87 (282). `bench_qwen4`, 2,048-row passes: 2,445 tok/s against 2,502 from 131,072 to 200,000 positions and 2,332 against 2,405 from there to 259,000; three sequences decoding at 200,000, 157.4 against 162.4. A row's block is one multiprocessor and what it costs is its operations a key: holding the best eight is eight compare-exchanges for each of 50,000 keys before anything is counted, and the sample is 4,096 keys whatever the row's length. The exact floor stages fewer keys, and the selection over 5,632 staged keys was never the cost. |

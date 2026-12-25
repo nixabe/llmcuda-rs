@@ -7,8 +7,8 @@ use llmcuda_backend::{Backend, Collective};
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::comm::{Joint, Rank};
 use llmcuda_cuda::kernels::hy4::{
-    IndexerInputs, IndexerWeights as IndexerTensors, LayerCaches, LayerWeights as AttentionWeights,
-    Pass, PassView,
+    AttentionOutput, IndexerInputs, IndexerWeights as IndexerTensors, LayerCaches,
+    LayerWeights as AttentionWeights, Pass, PassView,
 };
 use llmcuda_cuda::kernels::hy4_trunk::{
     Activations, GEMV_MAX_ROWS, Gate, Input, Join, Output, Read, Run, SPREAD_ROWS, Write,
@@ -255,7 +255,16 @@ impl Card<'_> {
             eps: self.eps,
         };
         let attention = &kernels.attention;
-        let (q, kv, out) = (&s.wide, &s.kv, &mut s.attended);
+        // A wide pass has its gate's product by now, and is written through it.
+        let gated = beside.is_none() && self.tap.is_none();
+        let out = match gated {
+            true => AttentionOutput {
+                gate: Some(&s.gate),
+                to: s.y.to(rows),
+            },
+            false => (&mut s.attended).into(),
+        };
+        let (q, kv) = (&s.wide, &s.kv);
         match &w.indexer {
             None => attention.window_layer(stream, &view, caches, &weights, q, kv, &mut s.hy, out),
             Some(ix) => attention.sparse_layer(
@@ -284,13 +293,14 @@ impl Card<'_> {
         self.seen("attn_kqv", layer, |s| &s.attended, width);
 
         let s = &mut *self.s;
-        let to = s.y.to(rows);
         if let Some(beside) = beside {
             beside.join(stream)?;
         }
-        trunk
-            .gate(stream, &s.attended, &s.gate, to, rows * width)
-            .map_err(err)?;
+        if !gated {
+            trunk
+                .gate(stream, &s.attended, &s.gate, s.y.to(rows), rows * width)
+                .map_err(err)?;
+        }
         let out = Run::new(&w.out, &mut s.out);
         self.apart = kernels.finish(rank, &s.y, out, &mut s.products, rows, self.partial)?;
         self.seen_output("attn_out_raw", layer)?;

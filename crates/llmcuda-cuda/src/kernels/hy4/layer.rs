@@ -219,11 +219,7 @@ impl Hy4Scratch {
             * limits.heads;
         let stride = score_stride(limits.positions / POOL).max(8);
         let scores = (limits.score_bytes / 4).clamp(stride, stride * limits.rows.max(1));
-        let unfolded = if limits.rows >= RUN_ROWS {
-            Unfolded::new(limits.rows, limits.heads).elements()
-        } else {
-            0
-        };
+        let unfolded = Self::unfolded(&limits);
         Ok(Self {
             limits,
             absorbed: Cuda::alloc_zeros(stream, slice * limits.heads * LATENT)?,
@@ -259,6 +255,17 @@ impl Hy4Scratch {
     pub fn bytes(&self) -> usize {
         (self.absorbed.len() + self.latent.len() + self.unfolded.len()) * 2
             + (self.tops.len() + self.scores.len() + self.board.len() + self.picks.len()) * 4
+    }
+}
+
+impl Hy4Scratch {
+    /// Binary16 elements of the keys and values of a window layer's longest
+    /// run, where a pass may have one.
+    pub fn unfolded(limits: &Hy4Limits) -> usize {
+        match limits.rows >= RUN_ROWS {
+            true => Unfolded::new(limits.rows, limits.heads).elements(),
+            false => 0,
+        }
     }
 }
 

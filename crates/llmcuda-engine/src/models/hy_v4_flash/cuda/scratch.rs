@@ -378,7 +378,14 @@ pub(crate) fn scratch_bytes(
     // As `Hy4Scratch`: a slice's queries and outputs in the latent, the
     // pools' scores and what they pick.
     let slice = rows.min(Hy4Limits::SLICE);
-    let attention = 2 * 2 * slice * w.heads / hy4::VALUE * hy4::LATENT
+    let unfolded = Hy4Scratch::unfolded(&Hy4Limits {
+        rows,
+        heads: w.heads / hy4::VALUE,
+        slice,
+        positions: limits.positions,
+        score_bytes: Hy4Limits::SCORE_BYTES,
+    });
+    let attention = 2 * (2 * slice * w.heads / hy4::VALUE * hy4::LATENT + unfolded)
         + Hy4Limits::SCORE_BYTES.max(limits.positions / hy4::POOL * 4)
         + 4 * rows * hy4::PICKS;
     let experts = LowBuffers::bytes_for(&shape, rows).map_err(err)?;

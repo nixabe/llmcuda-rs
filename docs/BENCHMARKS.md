@@ -2891,7 +2891,8 @@ A decoded token of Hy4.1-flash goes through 84 blocks, and its largest launch bu
   | the step, before | 14.69 | 17.31 | 21.25 | 25.42 | 32.08 | 36.03 | 43.53 |
   | now | 14.62 | 17.12 | 20.10 | 23.55 | 27.57 | 30.84 | 38.03 |
   | attention read in one step, and an expert read once for the rows that share it (`moe_low`, below) | 13.97 | 16.13 | 18.20 | 20.74 | 24.28 | 26.75 | 32.40 |
-  | attention in three launches (next section), and a product beside it (below) | **13.41** | 15.73 | | **20.21** | | | 31.55 |
+  | attention in three launches (next section), and a product beside it (below) | 13.41 | 15.73 | | 20.21 | | | 31.55 |
+  | three more products beside others (below), and the turn in one launch | **12.99** | **15.43** | **17.40** | **19.76** | **22.95** | **24.91** | **31.02** |
 - **What makes a product's input**, a norm or a join of 5 to 7 us that are nearly all a launch's edges, is done by every block of the product for itself while its first weights are on their way (`staged.cuh`). Three interleaved pairs: 14.53, 14.62, 14.67 to **14.39, 14.42, 14.51 ms** a step.
 - **The output gate's product runs beside attention**, on a second stream. It is 26.7 MB of a window layer's 70, and needs only the block's input. Three things had to be so before it gained anything. It begins *behind* the queries' products: begun first, it took the bus from them, and the 5 MB that attention waits for went from 15 us to 45. It fits: the read had 229 registers a thread and 256 threads a block, most of a processor, so none of its blocks was placed until the product had ended; the kernels of the next section have half of that. And it was a large part: on kernels in five launches the chain had 47 us, of which two of its own products are now most. Four interleaved rounds in one process: 13.56–14.03 to **13.34–13.49 ms** a step of one row, 1% at two and four rows, nothing at eight.
 - **So do three products that wait for little.** The indexer's head weights are 98 KB in one block, 26 us of a sparse layer that the queries' products cover. The router and the choice of experts need the feed-forward block's input alone, as its first products do. The n-gram embedding's keys and value, 25 MB, come from the pass's tokens and not from any layer, so they are made beside the experts of the layer before, which unpack more than they read. Five interleaved rounds in one process, ms a step of one row: 13.26–13.34 without, 13.20–13.29 with the first, 13.16–13.23 with the second, 13.05–13.10 with both and **12.94–13.01** with all three; of four rows 19.70–19.94 to **19.12–19.33**.
@@ -2907,7 +2908,8 @@ A prefill pass of 2,048 rows under the tensor split took 852 ms, by nsys, and th
 | every dense matrix turned into binary16 whole and contracted by cuBLASLt, as `muse-glimmer` does (above), in place of `hgemm`'s 51 TFLOP/s | 6.01, 6.02 | 2,724 |
 | the parts of a block's output summed over the cards in binary16: 25 MB a sum at the link's 37 GB/s becomes half that | 5.83–5.89 | 2,797 |
 | the experts' codebook formats at 32 rows of weights a warp (`moe_low`, below) | 5.69, 5.71 | 2,874 |
-| the last product of a block in runs of 512 rows, and a run's sum on its way while the next is computed (below); four interleaved pairs in one process, 2,823–2,862 without | 5.52–5.58 | **2,948** |
+| the last product of a block in runs of 512 rows, and a run's sum on its way while the next is computed (below); four interleaved pairs in one process, 2,823–2,862 without | 5.52–5.58 | 2,948 |
+| the windows read out of the latent, and the output's gate where they are (above); q8_0 caches, 3,012–3,022 without | 5.19–5.21 | **3,146–3,155** |
 
 Each rounds a little more, or in another order, so each was measured by what it leaves in the caches (`hy4_quality`: 2,048 positions of this repository's text, all on the decode path, behind prompts read this way, against the same behind passes of eight rows):
 
@@ -2918,6 +2920,7 @@ Each rounds a little more, or in another order, so each was measured by what it 
 | library | | 0.0023 / 0.0023 | 0.027 / 0.029 | 1,958 / 1,963 |
 | sum | | 0.0026 / 0.0023 | 0.040 / 0.024 | 1,941 / 1,945 |
 | by runs | | 0.0025 / — | 0.033 / — | 1,953 / — |
+| windows out of the latent | | 0.0025 / 0.0025 | 0.028 / 0.032 | 1,933 / 1,944 |
 
 The experts' change is not in the table: it gives the same values. None of the others can be told from a prompt cut elsewhere. The means are a few positions in the same three passages every time, up to 14 nats at one: this model's sparse picks turn on little there, whichever way the prompt was read.
 

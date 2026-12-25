@@ -139,7 +139,7 @@ pub(crate) fn model(args: &mut Args, backend: DeviceBackend) -> Result<Served, R
     if let Some(refusal) = checks::refusal(args, &model, &features, backend) {
         return Err(refusal);
     }
-    gate_mtp(args, has_mtp);
+    gate_mtp(args, has_mtp || features.mtp_file);
     let (draft_tokens, speculation) = match resolve_speculation(args) {
         Ok(resolved) => resolved,
         Err(failure) => return refuse("speculation", failure),

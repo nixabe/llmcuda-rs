@@ -1,6 +1,7 @@
 //! The command line, and what it asks of drafting.
 
 use std::ffi::{OsStr, OsString};
+use std::path::Path;
 
 use clap::parser::ValueSource;
 use clap::{ArgMatches, CommandFactory, FromArgMatches};
@@ -265,6 +266,8 @@ pub(crate) fn resolve_speculation(args: &Args) -> Result<(u32, Speculation), Str
                         .to_owned(),
                 );
             }
+            // For a model whose block is a file of its own.
+            is_file(args.spec_dflash.as_deref())?;
             Ok((args.spec_draft_n_max, Speculation::Mtp))
         }
         SpecType::SpecDflash => {
@@ -280,14 +283,20 @@ pub(crate) fn resolve_speculation(args: &Args) -> Result<(u32, Speculation), Str
                         .to_owned(),
                 );
             };
-            if !path.is_file() {
-                return Err(format!(
-                    "--spec-draft-model {} is not a file",
-                    path.display()
-                ));
-            }
+            is_file(Some(path))?;
             Ok((args.spec_draft_n_max, Speculation::DFlash))
         }
+    }
+}
+
+/// That the drafter given is a file, if one is.
+fn is_file(drafter: Option<&Path>) -> Result<(), String> {
+    match drafter {
+        Some(path) if !path.is_file() => Err(format!(
+            "--spec-draft-model {} is not a file",
+            path.display()
+        )),
+        _ => Ok(()),
     }
 }
 

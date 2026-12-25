@@ -110,7 +110,8 @@ pub struct Args {
     #[arg(long, env = "LLMCUDA_MMPROJ")]
     pub mmproj: Option<PathBuf>,
 
-    /// Path to the DFlash drafter GGUF; required by --spec-type spec-dflash
+    /// Path to the drafter's GGUF: required by --spec-type spec-dflash, and
+    /// for nemochonk by draft-mtp, its MTP block being a file of its own
     #[arg(
         long = "spec-draft-model",
         value_name = "GGUF",

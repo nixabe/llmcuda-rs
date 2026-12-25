@@ -121,6 +121,10 @@ fn a_choice_can_be_incompatible_on_its_own() {
         spec.choice_incompatible("draft-mtp", &target("qwen35moe", false))
             .is_none()
     );
+    // Its block is a file of its own, so the model's need not have one.
+    let nemochonk = target("nemochonk", false);
+    assert!(spec.choice_incompatible("draft-mtp", &nemochonk).is_none());
+    assert!(field("spec_dflash").incompatible(&nemochonk).is_none());
     assert!(
         spec.choice_incompatible("ngram", &target("inkling2_loop", true))
             .is_none()
@@ -186,6 +190,7 @@ fn speculative_fields_follow_the_spec_type() {
     let fields = fields();
     let get = |id: &str| fields.iter().find(|f| f.id == id).unwrap();
     assert!(get("spec_dflash").applies("spec-dflash"));
+    assert!(get("spec_dflash").applies("draft-mtp"));
     assert!(!get("spec_dflash").applies("ngram"));
     assert!(get("spec_ngram_map_k4v_size_n").applies("ngram-map-k4v"));
     assert!(!get("spec_ngram_map_k4v_size_n").applies("ngram-map-k"));

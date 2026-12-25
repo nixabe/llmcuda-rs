@@ -3,7 +3,7 @@
 //! drafter for `--spec-draft-model`. The file's name is never consulted.
 
 use llmcuda_gguf::GgufFile;
-use llmcuda_model::{FfnConfig, ModelConfig};
+use llmcuda_model::{Architecture, DeviceBackend, FfnConfig, ModelConfig};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,7 +12,7 @@ pub enum Role {
     Model { supported: bool },
     /// A multimodal projector (`clip`), for `--mmproj`.
     Projector,
-    /// A DFlash or DSpark drafter, for `--spec-draft-model`.
+    /// A DFlash or DSpark drafter, or an MTP block, for `--spec-draft-model`.
     Drafter,
     /// Not a GGUF this reader could open.
     Unreadable,
@@ -27,7 +27,8 @@ pub struct ModelFile {
     pub role: Role,
     /// One line on the shape, or on why it cannot be served.
     pub details: String,
-    /// Has a complete multi-token-prediction head (`--spec-type draft-mtp`).
+    /// Has a complete multi-token-prediction head, or is one
+    /// (`--spec-type draft-mtp`).
     pub mtp: bool,
 }
 
@@ -102,6 +103,12 @@ pub fn describe(path: &Path) -> ModelFile {
         out.details = format!("{kind} drafter — use with --spec-type spec-dflash");
         return out;
     }
+    if is_mtp_file(&file, &architecture) {
+        out.role = Role::Drafter;
+        out.mtp = true;
+        out.details = "MTP block — use with --spec-type draft-mtp".to_owned();
+        return out;
+    }
     match ModelConfig::from_gguf(&file) {
         Ok(config) => {
             out.mtp = config.mtp_available(&file);
@@ -123,6 +130,15 @@ pub fn describe(path: &Path) -> ModelFile {
         }
     }
     out
+}
+
+/// Whether `file` holds a model's MTP block and no more of it, for a model
+/// that drafts with such a file.
+fn is_mtp_file(file: &GgufFile, architecture: &str) -> bool {
+    let drafts_with_one = Architecture::named(architecture)
+        .and_then(|known| known.features(DeviceBackend::Cuda))
+        .is_some_and(|features| features.mtp_file);
+    drafts_with_one && !file.tensors().iter().any(|t| t.name.starts_with("blk.0."))
 }
 
 pub fn human_bytes(bytes: u64) -> String {

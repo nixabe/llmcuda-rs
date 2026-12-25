@@ -147,10 +147,22 @@ fn drafting(args: &Args, features: &Features, name: &str, only: Only<'_>) -> Opt
         | SpecType::NgramMapK
         | SpecType::NgramMapK4v => drafters.ngram,
     };
+    if features.mtp_file && args.spec_type == SpecType::DraftMtp && args.spec_dflash.is_none() {
+        return Some(Refusal {
+            section: "speculation",
+            why: format!(
+                "{name}'s MTP block is a file of its own: --spec-type draft-mtp needs \
+                 --spec-draft-model <mtp-*.gguf>"
+            ),
+        });
+    }
     if !taken {
         let mut kinds = Vec::new();
         if drafters.mtp {
             kinds.push("its MTP block (--spec-type draft-mtp)");
+        }
+        if features.mtp_file {
+            kinds.push("its MTP block's file (--spec-type draft-mtp --spec-draft-model)");
         }
         if drafters.trained {
             kinds.push("a trained drafter (--spec-type spec-dflash)");

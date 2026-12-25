@@ -296,7 +296,8 @@ impl Workspace {
             Role::Projector => form.set_text("mmproj", path, cx),
             Role::Drafter => {
                 form.set_text("spec_dflash", path, cx);
-                form.set_choice("spec_type", "spec-dflash".to_owned(), cx);
+                let decoder = if file.mtp { "draft-mtp" } else { "spec-dflash" };
+                form.set_choice("spec_type", decoder.to_owned(), cx);
             }
             _ => form.set_text("model", path, cx),
         });

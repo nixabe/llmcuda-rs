@@ -273,7 +273,8 @@ impl Field {
         let id = self.id.as_str();
         Some(match id {
             "spec_type" => return None,
-            "spec_dflash" | "spec_dflash_batched" | "ctx_size_draft" => &["spec-dflash"],
+            "spec_dflash" => &["spec-dflash", "draft-mtp"],
+            "spec_dflash_batched" | "ctx_size_draft" => &["spec-dflash"],
             "spec_draft_n_max" | "spec_draft_p_min" => &["draft-mtp", "spec-dflash"],
             "spec_draft_n_min" | "spec_draft_p_split" => DRAFTING,
             _ if id.starts_with("spec_ngram_simple_") => &["ngram-simple"],
@@ -317,7 +318,7 @@ impl Field {
             "cache_vram" => |f| f.vram_checkpoints,
             "no_jinja" => |f| !f.needs_template,
             "spec_dflash_batched" => |f| f.batched_drafts,
-            "spec_dflash" => |f| f.drafters.trained,
+            "spec_dflash" => |f| f.drafters.trained || f.mtp_file,
             _ if id.starts_with("spec_ngram_") => |f| f.drafters.ngram,
             _ => |_| true,
         };
@@ -343,7 +344,8 @@ impl Field {
         let known = target.architecture()?;
         let (takes, why): (fn(&Features) -> bool, _) = match (self.id.as_str(), choice) {
             ("spec_type", "draft-mtp") => {
-                return (!target.mtp).then_some("this model has no MTP head");
+                let has = target.mtp || target.takes(known, |f| f.mtp_file);
+                return (!has).then_some("this model has no MTP head");
             }
             ("spec_type", "spec-dflash") => (
                 |f| f.drafters.trained,

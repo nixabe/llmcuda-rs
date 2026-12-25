@@ -3,17 +3,54 @@
 //!
 //! A token's weight is one `exp`, and called one at a time they were most of
 //! what sampling cost, over a millisecond a token at 120,832. Written without
-//! a branch or a call, the loops below are the compiler's to vectorize.
+//! a branch or a call, the loops below are the compiler's to vectorize, once
+//! for the processors every build runs on and once for those with AVX2. The
+//! arithmetic is the same in both, and so are the bits.
 
 use super::{finite_or_floor, top_k_into};
 
 /// Logits summed together. A draw finds its run by the runs' sums, and only
 /// then its token.
 const RUN: usize = 512;
-const LANES: usize = 8;
 
-/// The largest finite logit, or negative infinity.
-pub(super) fn max(logits: &[f32]) -> f32 {
+/// Accumulators of a loop. With fewer the compiler unrolls it whole before it
+/// looks for vectors, and finds none.
+const LANES: usize = 32;
+
+/// `$name` as `$body`, compiled for AVX2 beside the baseline and chosen when
+/// it is called.
+macro_rules! vectorized {
+    ($(#[$doc:meta])* $vis:vis fn $name:ident($($arg:ident: $ty:ty),*) $(-> $ret:ty)? = $body:ident) => {
+        $(#[$doc])*
+        $vis fn $name($($arg: $ty),*) $(-> $ret)? {
+            #[cfg(target_arch = "x86_64")]
+            {
+                #[target_feature(enable = "avx2")]
+                fn wide($($arg: $ty),*) $(-> $ret)? {
+                    $body($($arg),*)
+                }
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    // SAFETY: the processor has AVX2.
+                    return unsafe { wide($($arg),*) };
+                }
+            }
+            $body($($arg),*)
+        }
+    };
+}
+
+vectorized! {
+    /// The largest finite logit, or negative infinity.
+    pub(super) fn max(logits: &[f32]) -> f32 = max_of
+}
+
+vectorized! {
+    /// The sum of a run's weights, for every run of the vocabulary.
+    fn run_masses(logits: &[f32], max: f32, inv_t: f32, into: &mut Vec<(f32, u32)>) = masses_of
+}
+
+#[inline(always)]
+fn max_of(logits: &[f32]) -> f32 {
     let mut lanes = [f32::NEG_INFINITY; LANES];
     let (whole, rest) = logits.as_chunks::<LANES>();
     for chunk in whole {
@@ -58,7 +95,17 @@ fn weight(logit: f32, max: f32, inv_t: f32) -> f32 {
     exp((finite_or_floor(logit) - max) * inv_t)
 }
 
+#[inline(always)]
+fn masses_of(logits: &[f32], max: f32, inv_t: f32, into: &mut Vec<(f32, u32)>) {
+    into.clear();
+    // Not by `extend`, which is a function of its own and the baseline's.
+    for (i, run) in logits.chunks(RUN).enumerate() {
+        into.push((run_mass(run, max, inv_t), i as u32));
+    }
+}
+
 /// The sum of a run's weights.
+#[inline(always)]
 fn run_mass(run: &[f32], max: f32, inv_t: f32) -> f32 {
     let mut lanes = [0.0f32; LANES];
     let (whole, rest) = run.as_chunks::<LANES>();
@@ -71,10 +118,11 @@ fn run_mass(run: &[f32], max: f32, inv_t: f32) -> f32 {
     lanes.iter().sum::<f32>() + rest
 }
 
-/// The sum of every token's weight, the most likely one's being 1.
-pub(super) fn mass(logits: &[f32], max: f32, inv_t: f32) -> f64 {
-    let runs = logits.chunks(RUN);
-    runs.map(|run| f64::from(run_mass(run, max, inv_t))).sum()
+/// The sum of every token's weight, the most likely one's being 1. `scratch`
+/// is written over.
+pub(super) fn mass(logits: &[f32], max: f32, inv_t: f32, scratch: &mut Vec<(f32, u32)>) -> f64 {
+    run_masses(logits, max, inv_t, scratch);
+    scratch.iter().map(|run| f64::from(run.0)).sum()
 }
 
 /// The `k` largest logits and their tokens, in no particular order.
@@ -96,10 +144,7 @@ pub(super) fn draw(
     uniform: f64,
     scratch: &mut Vec<(f32, u32)>,
 ) -> usize {
-    scratch.clear();
-    let runs = logits.chunks(RUN).enumerate();
-    scratch.extend(runs.map(|(i, run)| (run_mass(run, max, inv_t), i as u32)));
-    let total: f64 = scratch.iter().map(|run| f64::from(run.0)).sum();
+    let total = mass(logits, max, inv_t, scratch);
     let mut left = uniform * total;
     // Rounding may push the draw past the last step: the last token of any
     // weight is the one it was converging on.
@@ -178,7 +223,7 @@ mod tests {
             for inv_t in [1.0f32, 1.0 / 0.9, 0.5] {
                 let weigh = |l: f32| (f64::from(l - max) * f64::from(inv_t)).exp();
                 let total: f64 = logits.iter().map(|&l| weigh(l)).sum();
-                let sum = mass(&logits, max, inv_t);
+                let sum = mass(&logits, max, inv_t, &mut vec![]);
                 assert!((sum - total).abs() < 1e-6 * total, "{sum} for {total}");
                 for i in 0..40 {
                     // Clear of a token's edges by more than the sums differ.

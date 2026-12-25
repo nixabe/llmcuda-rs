@@ -197,7 +197,7 @@ impl Sampler {
             // The mass the cut must reach is measured against *all* current
             // candidates, so it is summed before any of them are dropped.
             let total: f64 = if every {
-                whole::mass(logits, max, 1.0)
+                whole::mass(logits, max, 1.0, scratch)
             } else {
                 scratch.iter().map(|&(logit, _)| weight(logit)).sum()
             };
@@ -268,6 +268,7 @@ impl Sampler {
 }
 
 /// A non-finite logit can never be chosen: it sorts below every real one.
+#[inline(always)]
 fn finite_or_floor(logit: f32) -> f32 {
     if logit.is_finite() {
         logit

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use cudarc::driver::{CudaSlice, CudaStream};
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
+use llmcuda_cuda::kernels::moe_low::LowExperts;
 use llmcuda_cuda::kernels::muse::Act22;
 use llmcuda_cuda::kernels::nemo::{GEMV_MAX_ROWS, StreamRead, StreamWrite};
 
@@ -15,7 +16,8 @@ use super::mixer::MixerPass;
 use super::model::{Experts, FeedForward, Layer, Mixer, NemoModel, Read};
 use super::plan::Kept;
 use super::scratch::Scratch;
-use super::state::NemoState;
+use super::state::{LayerState, NemoState};
+use super::verify::DraftParts;
 use super::weights::{Input, Products, is_narrow};
 use super::{NemoError, Res, err};
 use crate::device::cuda::library::LibraryGemm;
@@ -53,16 +55,32 @@ pub struct NemoPass {
     /// For passes wide enough for it.
     pub(super) library: Option<LibraryGemm>,
     pub(super) embeddings: Vec<f32>,
+    /// For a pass that drafts and verifies.
+    pub(super) drafts: Option<DraftParts>,
 }
 
 /// What follows a block's write to the streams.
-enum Then<'a> {
+pub(super) enum Then<'a> {
     /// The mixer of a layer, and its routed experts.
     Layer(&'a Layer),
     /// The feed-forward block.
     Block(&'a FeedForward),
     /// The head.
     Head(&'a Read),
+}
+
+/// A layer to run: its weights, what it keeps of the sequence, and what
+/// comes after it.
+pub(super) struct Run<'a> {
+    pub(super) layer: &'a Layer,
+    pub(super) experts: &'a LowExperts,
+    pub(super) state: &'a mut LayerState,
+    pub(super) then: Then<'a>,
+    /// Which one it is, for a tap.
+    pub(super) l: usize,
+    /// Where among the kept states ([`DraftParts::kept`]) a recurrent layer
+    /// leaves its own after each row.
+    pub(super) kept: Option<usize>,
 }
 
 impl<'a> Then<'a> {
@@ -79,6 +97,23 @@ impl<'a> Then<'a> {
             Self::Block(f) => ((&f.read, f.up.in_fp32()), None),
             // The head has the last rows only, and takes them from fp32.
             Self::Head(read) => ((read, true), None),
+        }
+    }
+}
+
+impl<'a> Run<'a> {
+    /// Layer `l` of the trunk.
+    fn of(model: &'a NemoModel, state: &'a mut LayerState, l: usize, kept: Option<usize>) -> Self {
+        Self {
+            layer: &model.layers[l],
+            experts: &model.experts,
+            state,
+            then: match model.layers.get(l + 1) {
+                Some(next) => Then::Layer(next),
+                None => Then::Head(&model.head),
+            },
+            l,
+            kept,
         }
     }
 }
@@ -119,7 +154,22 @@ impl NemoPass {
         tokens: &[u32],
         given: &[Given<'_>],
         logits: usize,
+        tap: Option<Tap<'_>>,
+    ) -> Res<()> {
+        self.advance(stream, model, state, tokens, given, logits, tap, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn advance(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &NemoModel,
+        state: &mut NemoState,
+        tokens: &[u32],
+        given: &[Given<'_>],
+        logits: usize,
         mut tap: Option<Tap<'_>>,
+        keep: bool,
     ) -> Res<()> {
         let (rows, n) = (tokens.len(), model.hidden());
         if rows == 0 || rows > self.width || logits > rows.min(GEMV_MAX_ROWS) {
@@ -154,8 +204,12 @@ impl NemoPass {
         let k = &model.nemo_kernels;
         k.fan_out(stream, &embedded, &mut h, rows, n).map_err(err)?;
         self.enter(stream, model, 0, rows)?;
-        for l in 0..model.layers.len() {
-            self.layer(stream, model, state, l, state.position, rows, &mut tap)?;
+        let (first, mut at) = (state.position, 0);
+        for (l, own) in state.layers.iter_mut().enumerate() {
+            let floats = own.recurrent_floats();
+            let run = Run::of(model, own, l, keep.then_some(at));
+            at += floats;
+            self.layer(stream, model, run, first, rows, &mut tap)?;
         }
         state.position += rows;
         if logits > 0 {
@@ -218,7 +272,8 @@ impl NemoPass {
         let mut h = self.scratch.get(stream, &self.parts.h);
         Cuda::copy_from_host(stream, streams, &mut h, 0).map_err(err)?;
         self.enter(stream, model, l, rows)?;
-        self.layer(stream, model, state, l, first, rows, &mut tap)?;
+        let run = Run::of(model, &mut state.layers[l], l, None);
+        self.layer(stream, model, run, first, rows, &mut tap)?;
         let mut after = vec![0.0; streams.len()];
         Cuda::copy_to_host(stream, &h, 0, &mut after).map_err(err)?;
         Ok(after)
@@ -252,7 +307,12 @@ impl NemoPass {
     }
 
     /// The logits of the first `rows` rows of `self.last`.
-    fn head(&mut self, stream: &Arc<CudaStream>, model: &NemoModel, rows: usize) -> Res<()> {
+    pub(super) fn head(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &NemoModel,
+        rows: usize,
+    ) -> Res<()> {
         self.last
             .quantize(stream, model, &self.scratch, rows, model.hidden())?;
         let mut p = Products {
@@ -278,19 +338,24 @@ impl NemoPass {
         self.step(stream, model, None, Then::Layer(&model.layers[l]), rows)
     }
 
-    /// Layer `l`, whose inputs are read, and the inputs of what follows it.
-    #[allow(clippy::too_many_arguments)]
-    fn layer(
+    /// A layer whose inputs are read, and the inputs of what follows it.
+    pub(super) fn layer(
         &mut self,
         stream: &Arc<CudaStream>,
         model: &NemoModel,
-        state: &mut NemoState,
-        l: usize,
+        run: Run<'_>,
         first: usize,
         rows: usize,
         tap: &mut Option<Tap<'_>>,
     ) -> Res<()> {
-        let layer = &model.layers[l];
+        let Run {
+            layer,
+            experts,
+            state: own,
+            then: next,
+            l,
+            kept,
+        } = run;
         let mut p = Products {
             stream,
             model,
@@ -300,9 +365,13 @@ impl NemoPass {
             workspace: &self.parts.workspace,
             rows,
         };
-        let (own, x, out) = (&mut state.layers[l], &self.x, &self.parts.out);
+        let (x, out) = (&self.x, &self.parts.out);
         match &layer.mixer {
-            Mixer::Recurrent(w) => self.mixer.recurrent(&mut p, w, own, x, out)?,
+            Mixer::Recurrent(w) => {
+                let parts = self.drafts.as_mut().zip(kept);
+                let kept = parts.map(|(parts, at)| parts.kept_at(at));
+                self.mixer.recurrent(&mut p, w, own, x, out, kept)?;
+            }
             Mixer::Attention(w) => {
                 self.mixer.attention(&mut p, w, own, x, out, first)?;
             }
@@ -310,10 +379,6 @@ impl NemoPass {
         if let Some(tap) = tap {
             tap("read", l, &self.scratch.get(stream, &self.mixer.read))?;
         }
-        let next = match model.layers.get(l + 1) {
-            Some(next) => Then::Layer(next),
-            None => Then::Head(&model.head),
-        };
         if let Some(f) = &layer.ffn {
             let mixed = Some((&layer.write, false));
             self.step(stream, model, mixed, Then::Block(f), rows)?;
@@ -328,7 +393,7 @@ impl NemoPass {
             };
             if let Some(e) = &f.experts {
                 self.experts
-                    .run(&mut p, e, &self.routed, &self.parts.out2)?;
+                    .run(&mut p, (e, experts), &self.routed, &self.parts.out2)?;
             }
             p.run(&f.up, &self.x, &self.parts.up)?;
             let narrow = is_narrow(rows);
@@ -359,7 +424,7 @@ impl NemoPass {
 
     /// Write a block's output to the streams, with the routed experts'
     /// where it says so, and read what comes next.
-    fn step(
+    pub(super) fn step(
         &mut self,
         stream: &Arc<CudaStream>,
         model: &NemoModel,
@@ -367,9 +432,21 @@ impl NemoPass {
         then: Then<'_>,
         rows: usize,
     ) -> Res<()> {
+        self.exchange(stream, model, write, then.reads(), rows)
+    }
+
+    /// [`Self::step`], with what is read next into `x` and `routed`, and
+    /// whether each is wanted in fp32 of a wide pass too.
+    pub(super) fn exchange(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &NemoModel,
+        write: Option<(&StreamWrite, bool)>,
+        (first, second): ((&Read, bool), Option<(&Read, bool)>),
+        rows: usize,
+    ) -> Res<()> {
         let n = model.hidden();
         let narrow = is_narrow(rows);
-        let (first, second) = then.reads();
         let get = |part| self.scratch.get(stream, part);
         let (mut h, out, out2) = (
             get(&self.parts.h),

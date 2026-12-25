@@ -45,7 +45,8 @@ impl Dims {
     }
 
     /// `[rows][k]` of every matrix a wide pass contracts with on the
-    /// tensor cores, but the head and the experts.
+    /// tensor cores, but the head and the experts; the last is the MTP
+    /// block's own.
     pub(super) fn matrices(&self) -> impl Iterator<Item = (usize, usize)> {
         let (n, h, latent) = (self.hidden, self.heads, self.experts.hidden);
         let read_out = [h * DELTA_VALUE, Q_HEADS * HEAD_DIM];
@@ -66,6 +67,7 @@ impl Dims {
         ];
         let to_hidden = [self.dense, self.shared, latent];
         let down = read_out.into_iter().chain(to_hidden).map(move |k| (n, k));
-        from_hidden.map(|rows| (rows, n)).into_iter().chain(down)
+        let all = from_hidden.map(|rows| (rows, n)).into_iter().chain(down);
+        all.chain([(n, n)])
     }
 }

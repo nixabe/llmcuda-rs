@@ -1,0 +1,279 @@
+//! `nemochonk`'s MTP block, which drafts, and the passes that verify what it
+//! drafts.
+//!
+//! A drafted text has to be the text written without drafts, so what is held
+//! to the bit is the trunk: a row of a pass of up to four has the logits it
+//! has alone, wherever the pass lies, and after a pass whose last rows are
+//! taken back the sequence is where it was. What the block drafts can only
+//! be good or bad. It is held to its CPU reference and to how much of the
+//! model's own text it foresees.
+//!
+//! One test, because it loads the model. Needs a device, the model, the
+//! block's file and the long capture's text (`docs/ORACLE.md`); skips
+//! without, and says so.
+#[allow(dead_code)]
+mod nemochonk_common;
+
+use std::sync::Arc;
+
+use cudarc::driver::CudaStream;
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
+use llmcuda_cuda::device::driver_available;
+use llmcuda_engine::cache::buffer::Home;
+use llmcuda_engine::models::nemochonk::cuda::{
+    NemoCheckpoint, NemoModel, NemoMtp, NemoPass, NemoState,
+};
+use llmcuda_gguf::GgufFile;
+use llmcuda_kernels::compare::compare;
+use llmcuda_kernels::nemochonk::forward::mtp_hidden_states;
+use llmcuda_model::KvCacheType;
+use nemochonk_common::FileWeights;
+
+const CAPACITY: usize = 2600;
+/// Greedy tokens decoded where the bits are compared.
+const TOKENS: usize = 90;
+
+struct Rig {
+    stream: Arc<CudaStream>,
+    model: NemoModel,
+    mtp: NemoMtp,
+    pass: NemoPass,
+    state: NemoState,
+}
+
+impl Rig {
+    fn new(file: &GgufFile, block: &GgufFile) -> Self {
+        let ctx = Cuda::open(0).expect("device 0 opens");
+        let stream = Cuda::default_stream(&ctx);
+        let model = NemoModel::load(&ctx, &stream, file).expect("the model loads");
+        let mtp = NemoMtp::load(&ctx, &stream, block, &model).expect("the block loads");
+        let pass = NemoPass::new(&stream, &model, 2048, CAPACITY)
+            .and_then(|pass| pass.with_drafts(&stream, &model))
+            .expect("scratch");
+        let state = NemoState::new(&stream, &model, CAPACITY, KvCacheType::Q8_0)
+            .and_then(|state| state.drafted(&stream, &model))
+            .expect("a sequence");
+        Self {
+            stream,
+            model,
+            mtp,
+            pass,
+            state,
+        }
+    }
+
+    /// Read `prompt` in passes of `piece`, the block behind the trunk, and
+    /// give the token after it.
+    fn enter(&mut self, prompt: &[u32], piece: usize) -> u32 {
+        let (stream, model, state) = (&self.stream, &self.model, &mut self.state);
+        state.reset(stream).unwrap();
+        let mut next = 0;
+        for tokens in prompt.chunks(piece) {
+            self.pass
+                .run(stream, model, state, tokens, 1, None)
+                .unwrap();
+            next = self.pass.greedy(stream, model, 1).unwrap()[0] as u32;
+            self.pass
+                .follow(stream, model, &self.mtp, state, tokens.len())
+                .unwrap();
+        }
+        next
+    }
+
+    fn logits(&self, rows: usize) -> Vec<f32> {
+        let mut logits = vec![0.0; rows * self.model.vocab()];
+        Cuda::copy_to_host(
+            &self.stream,
+            &self.pass.logits(&self.stream),
+            0,
+            &mut logits,
+        )
+        .unwrap();
+        logits
+    }
+
+    fn checkpoint(&self) -> NemoCheckpoint {
+        let mut at = NemoCheckpoint::new(&self.stream, &self.model, Home::Device, true).unwrap();
+        self.state.save(&self.stream, &mut at).unwrap();
+        at
+    }
+
+    /// Up to three tokens after `text`, whose last the state has not read.
+    fn draft(&mut self, text: &[u32]) -> Vec<(u32, f32)> {
+        let unread = &text[self.state.position() + 1 - self.state.unread()..];
+        let mut drafted = Vec::new();
+        let more = |so_far: &[(u32, f32)]| so_far.len() < 3;
+        self.pass
+            .draft(
+                &self.stream,
+                &self.model,
+                &self.mtp,
+                &mut self.state,
+                unread,
+                more,
+                &mut drafted,
+            )
+            .unwrap();
+        drafted
+    }
+
+    /// The block's rows of a prompt against its reference's, from the trunk
+    /// rows the device made.
+    fn the_block_matches_its_reference(&mut self, block: &GgufFile, prompt: &[u32]) {
+        let n = self.model.config().hidden_size as usize;
+        self.state.reset(&self.stream).unwrap();
+        let (stream, model, state) = (&self.stream, &self.model, &mut self.state);
+        self.pass
+            .run(stream, model, state, prompt, 0, None)
+            .unwrap();
+        let trunk = Cuda::download(stream, &self.pass.hidden(stream)).unwrap();
+        self.pass
+            .follow(stream, model, &self.mtp, state, prompt.len())
+            .unwrap();
+        // The last row waits for its token.
+        let rows = prompt.len() - 1;
+        let got = Cuda::download(stream, &self.pass.hidden(stream)).unwrap();
+        let mut embedded = Vec::new();
+        for &token in &prompt[1..] {
+            model.embedding(token, &mut embedded);
+        }
+        let weights = FileWeights::new(block);
+        let (config, trunk) = (model.config(), &trunk[..rows * n]);
+        let want = mtp_hidden_states(config, &weights, &embedded, trunk, &mut |_, _, _| {});
+        let r = compare(&got[..rows * n], &want);
+        println!(
+            "the block over {rows} rows: max_abs {:.3e} cos {:.7}",
+            r.max_abs_error, r.cosine_similarity
+        );
+        assert!(r.cosine_similarity > 0.9995, "{}", r.cosine_similarity);
+    }
+
+    /// A greedy text after `prompt` a row at a time, and then in passes of
+    /// one to four rows, the last of which are wrong now and then: every row
+    /// that stands has its bits.
+    fn a_row_of_a_window_has_the_bits_it_has_alone(&mut self, prompt: &[u32]) {
+        let mut text = prompt.to_vec();
+        text.push(self.enter(prompt, 2048));
+        let entered = self.checkpoint();
+        let mut alone = Vec::new();
+        for _ in 0..TOKENS {
+            let (stream, model, state) = (&self.stream, &self.model, &mut self.state);
+            let last = &text[text.len() - 1..];
+            self.pass.run(stream, model, state, last, 1, None).unwrap();
+            text.push(self.pass.greedy(stream, model, 1).unwrap()[0] as u32);
+            alone.push(self.logits(1));
+        }
+        self.state.restore(&self.stream, &entered).unwrap();
+        let (mut at, mut step) = (0, 0);
+        while at + 4 < TOKENS {
+            let rows = 1 + step % 4;
+            let right = 1 + step / 4 % rows;
+            let mut window = text[prompt.len() + at..][..rows].to_vec();
+            for token in &mut window[right..] {
+                *token = 1000 + 7 * step as u32;
+            }
+            let (stream, model, state) = (&self.stream, &self.model, &mut self.state);
+            if state.unread() > NemoPass::UNREAD {
+                let read = state.position() + 1;
+                let unread = &text[read - state.unread()..read];
+                self.pass
+                    .catch_up(stream, model, &self.mtp, state, unread)
+                    .unwrap();
+            }
+            self.pass.verify(stream, model, state, &window).unwrap();
+            let logits = self.logits(rows);
+            for (r, row) in logits.chunks(self.model.vocab()).take(right).enumerate() {
+                let same = row.iter().zip(&alone[at + r]);
+                let same = same.filter(|(a, b)| a.to_bits() == b.to_bits()).count();
+                let place = prompt.len() + at;
+                assert_eq!(same, row.len(), "row {r} of {rows} from position {place}");
+            }
+            let state = &mut self.state;
+            self.pass.note(&self.stream, state, right).unwrap();
+            self.pass.stand(&self.stream, state, rows, right).unwrap();
+            assert_eq!(state.position(), prompt.len() + at + right);
+            at += right;
+            step += 1;
+        }
+        println!(
+            "from {}: {at} rows in {step} passes, the bits they have alone",
+            prompt.len()
+        );
+    }
+
+    /// The same drafts from a checkpoint as from where it was taken.
+    fn a_checkpoint_holds_what_the_block_has_not_read(&mut self, prompt: &[u32]) {
+        let mut text = prompt.to_vec();
+        text.push(self.enter(prompt, 700));
+        // Some of the trunk's rows unread.
+        for _ in 0..5 {
+            let (stream, model, state) = (&self.stream, &self.model, &mut self.state);
+            let last = &text[text.len() - 1..];
+            self.pass.run(stream, model, state, last, 1, None).unwrap();
+            text.push(self.pass.greedy(stream, model, 1).unwrap()[0] as u32);
+            self.pass.note(stream, state, 1).unwrap();
+        }
+        assert_eq!(self.state.unread(), 6);
+        let at = self.checkpoint();
+        let drafted = self.draft(&text);
+        // Elsewhere, and back.
+        self.enter(&prompt[..40], 40);
+        self.enter(prompt, 700);
+        self.state.restore(&self.stream, &at).unwrap();
+        assert_eq!(self.draft(&text), drafted);
+        println!("a checkpoint with 6 rows unread drafts the same: {drafted:?}");
+    }
+
+    /// Of a greedy text after `prompt`, how many tokens of three drafted at
+    /// each place are the text's.
+    fn foreseen(&mut self, prompt: &[u32]) -> f64 {
+        let mut text = prompt.to_vec();
+        text.push(self.enter(prompt, 2048));
+        let mut drafts = Vec::new();
+        for _ in 0..TOKENS {
+            drafts.push(self.draft(&text));
+            let (stream, model, state) = (&self.stream, &self.model, &mut self.state);
+            let last = &text[text.len() - 1..];
+            self.pass.run(stream, model, state, last, 1, None).unwrap();
+            text.push(self.pass.greedy(stream, model, 1).unwrap()[0] as u32);
+            self.pass.note(stream, state, 1).unwrap();
+        }
+        let text = &text[prompt.len() + 1..];
+        let kept = |(at, drafted): (usize, &Vec<(u32, f32)>)| {
+            let right = drafted.iter().zip(&text[at..]);
+            right.take_while(|(d, t)| d.0 == **t).count()
+        };
+        let known = TOKENS - 2;
+        let all: usize = drafts[..known].iter().enumerate().map(kept).sum();
+        all as f64 / known as f64
+    }
+}
+
+#[test]
+fn drafts_are_good_and_leave_no_trace() {
+    let (Some(file), Some(block), Some(golden)) = (
+        nemochonk_common::model(),
+        nemochonk_common::mtp(),
+        nemochonk_common::long(),
+    ) else {
+        return;
+    };
+    if !driver_available() {
+        println!("SKIPPED: no CUDA driver on this host");
+        return;
+    }
+    let block = GgufFile::open(&block).expect("the block's file parses");
+    let mut rig = Rig::new(&file, &block);
+    let text: Vec<u32> = golden.tokens().iter().map(|&t| t as u32).collect();
+    rig.the_block_matches_its_reference(&block, &text[..24]);
+    // Over the first splits of a row's keys, and over the position from which
+    // a row chooses what it reads.
+    for prompt in [40, 1000, 2000] {
+        rig.a_row_of_a_window_has_the_bits_it_has_alone(&text[..prompt]);
+    }
+    rig.a_checkpoint_holds_what_the_block_has_not_read(&text[..1500]);
+    let foreseen = [40, 1000, 2000].map(|prompt| rig.foreseen(&text[..prompt]));
+    println!("of three tokens drafted the text's were {foreseen:.2?}");
+    assert!(foreseen.iter().sum::<f64>() > 3.0, "{foreseen:?}");
+}

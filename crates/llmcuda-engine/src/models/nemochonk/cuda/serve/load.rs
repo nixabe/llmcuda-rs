@@ -123,7 +123,7 @@ impl NemoRuntime {
         let after_pass = used()?;
         let (on_card, in_host) = (runtime.vram_checkpoints, runtime.snapshot_slots.states);
         let buffers = Home::of_each(on_card, in_host)
-            .map(|home| NemoCheckpoint::new(&stream, &model, home))
+            .map(|home| NemoCheckpoint::new(&stream, &model, home, false))
             .collect::<Result<_, _>>()?;
         let residents = Residents::new(
             Retention {

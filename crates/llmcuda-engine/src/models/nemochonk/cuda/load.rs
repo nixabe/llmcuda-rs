@@ -101,14 +101,25 @@ fn expert_format(ty: GgmlType) -> Option<LowFormat> {
         GgmlType::Iq3S => Some(LowFormat::Iq3S),
         GgmlType::Iq4Xs => Some(LowFormat::Iq4Xs),
         GgmlType::Q4K => Some(LowFormat::Q4K),
+        GgmlType::Mxfp4 => Some(LowFormat::Mxfp4),
         _ => None,
     }
 }
 
-struct Loader<'a, P> {
-    file: &'a GgufFile,
-    stream: &'a Arc<CudaStream>,
-    to: &'a mut P,
+/// The reads and the write of a block with one residual stream and not three:
+/// the MTP block's, whose layer is a trunk's otherwise.
+pub(super) const ALONE: [f32; 3] = [1.0, 0.0, 0.0];
+const ADDS: StreamWrite = StreamWrite {
+    mix: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+    weight: ALONE,
+};
+
+pub(super) struct Loader<'a, P> {
+    pub(super) file: &'a GgufFile,
+    pub(super) stream: &'a Arc<CudaStream>,
+    pub(super) to: &'a mut P,
+    /// Whether its layers have the one stream.
+    pub(super) alone: bool,
 }
 
 impl<'a, P: Place> Loader<'a, P> {
@@ -146,7 +157,7 @@ impl<'a, P: Place> Loader<'a, P> {
         }
     }
 
-    fn floats(&mut self, name: &str, elements: usize) -> Res<CudaSlice<f32>> {
+    pub(super) fn floats(&mut self, name: &str, elements: usize) -> Res<CudaSlice<f32>> {
         let bytes = self.fp32_bytes(name, elements)?;
         self.place(name, elements, || fp32(bytes))
     }
@@ -156,7 +167,7 @@ impl<'a, P: Place> Loader<'a, P> {
         Ok(values.try_into().expect("N elements"))
     }
 
-    fn matrix(&mut self, name: &str, rows: usize, k: usize) -> Res<Matrix> {
+    pub(super) fn matrix(&mut self, name: &str, rows: usize, k: usize) -> Res<Matrix> {
         let (ty, bytes) = self.tensor(name, rows * k)?;
         let format = match ty {
             GgmlType::Q8_0 => {
@@ -185,6 +196,28 @@ impl<'a, P: Place> Loader<'a, P> {
         };
         self.file.release_range(bytes);
         Ok(Matrix { format, rows, k })
+    }
+
+    /// A Q8_0 matrix over two inputs of `k` end to end, as one of each.
+    pub(super) fn halves(&mut self, name: &str, rows: usize, k: usize) -> Res<[Matrix; 2]> {
+        let (ty, bytes) = self.tensor(name, 2 * rows * k)?;
+        if ty != GgmlType::Q8_0 {
+            return Err(err(format!("{name} is {ty:?}, not Q8_0")));
+        }
+        let mut half = |i: usize| -> Res<Matrix> {
+            let part: Vec<u8> = bytes
+                .chunks_exact(k / 32 * 34)
+                .skip(i)
+                .step_by(2)
+                .flatten()
+                .copied()
+                .collect();
+            let q = self.place(&format!("{name}#q{i}"), rows * k, || q8_codes(&part))?;
+            let d = self.place(&format!("{name}#d{i}"), rows * k / 32, || q8_scales(&part))?;
+            let format = Format::Q8_0(q, d);
+            Ok(Matrix { format, rows, k })
+        };
+        Ok([half(0)?, half(1)?])
     }
 
     /// The routed experts' stacks of one of their matrices, packed.
@@ -219,21 +252,35 @@ impl<'a, P: Place> Loader<'a, P> {
 
     fn read(&mut self, weight: &str, norm: &str, n: usize) -> Res<Read> {
         Ok(Read {
-            weight: self.array(weight)?,
+            weight: match self.alone {
+                true => ALONE,
+                false => self.array(weight)?,
+            },
             norm: self.floats(norm, n)?,
         })
     }
 
-    fn layer(&mut self, c: &ModelConfig, nemo: &NemoConfig, l: usize) -> Res<Layer> {
+    /// Block `l`, whose mixer is attention if it `attends`.
+    pub(super) fn layer(
+        &mut self,
+        c: &ModelConfig,
+        nemo: &NemoConfig,
+        l: usize,
+        attends: bool,
+        ffn: NemoFfn,
+    ) -> Res<Layer> {
         let n = c.hidden_size as usize;
         let name = |s: &str| format!("blk.{l}.{s}.weight");
         let write = |this: &Self, block: &str| -> Res<StreamWrite> {
+            if this.alone {
+                return Ok(ADDS);
+            }
             Ok(StreamWrite {
                 mix: this.array(&name(&format!("hc_{block}_mix")))?,
                 weight: this.array(&name(&format!("hc_{block}_write")))?,
             })
         };
-        let mixer = if nemo.is_attention(l as u32) {
+        let mixer = if attends {
             let q = Q_HEADS * HEAD_DIM;
             Mixer::Attention(Box::new(Attention {
                 q: self.matrix(&name("attn_q"), q, n)?,
@@ -262,7 +309,7 @@ impl<'a, P: Place> Loader<'a, P> {
                 norm: self.floats(&name("ssm_norm"), h * DELTA_VALUE)?,
             }))
         };
-        let ffn = match nemo.ffn(l as u32) {
+        let ffn = match ffn {
             NemoFfn::None => None,
             NemoFfn::Dense => {
                 let f = nemo.dense_intermediate as usize;
@@ -362,7 +409,12 @@ impl NemoModel {
         let (n, vocab) = (config.hidden_size as usize, config.vocab_size as usize);
         let mut hgemm = HgemmKernels::new(ctx).map_err(err)?;
         hgemm.enable_low_bit(ctx).map_err(err)?;
-        let mut loader = Loader { file, stream, to };
+        let mut loader = Loader {
+            file,
+            stream,
+            to,
+            alone: false,
+        };
         // In the file's order: a cold disk reads it front to back.
         let output = loader.matrix("output.weight", vocab, n)?;
         let head = loader.read("hc_head_read.weight", "output_norm.weight", n)?;
@@ -373,7 +425,10 @@ impl NemoModel {
         let embed = loader.to.table("token_embd.weight", bytes);
         file.release_range(bytes);
         let layers = (0..config.num_layers as usize)
-            .map(|l| loader.layer(&config, &nemo, l))
+            .map(|l| {
+                let (attends, ffn) = (nemo.is_attention(l as u32), nemo.ffn(l as u32));
+                loader.layer(&config, &nemo, l, attends, ffn)
+            })
             .collect::<Res<Vec<_>>>()?;
         let formats: Vec<LowFormats> = layers
             .iter()

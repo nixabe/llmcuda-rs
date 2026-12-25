@@ -1,0 +1,353 @@
+//! The publisher's MTP block, which drafts: one more layer over the trunk's
+//! last rows, in a file of its own.
+//!
+//! The block's row at a position is made of the trunk's row there, as the
+//! head reads it, and the embedding of the token after it, each through a
+//! norm and one matrix over both; and its logits are of the token after
+//! that. The layer is an attention layer with routed experts like the
+//! trunk's, but over one residual stream, which here is the first of three
+//! whose others are never read. To draft further it reads its own last row
+//! in the trunk's place.
+//!
+//! Its file repeats the model's embedding and head, in Q8_0. The model's own
+//! are used for both: the head's drafts are kept as often
+//! (docs/BENCHMARKS.md), and it is 0.8 GiB that are on the card already.
+//!
+//! So that it reads what it was trained on, its cache is kept to the
+//! trunk's rows: those a draft left are written over as the trunk's own
+//! come ([`DraftState`](super::state::DraftState) has those it has not read
+//! yet), and a prompt goes through it whole.
+//!
+//! Ported from llama.cpp at 0fd7adf8e: `build_mtp` in
+//! `src/models/nemochonk.cpp`.
+
+use std::sync::Arc;
+
+use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
+use llmcuda_cuda::kernels::moe_low::{LowActivation, LowExperts};
+use llmcuda_cuda::kernels::nemo::{GEMV_MAX_ROWS, StreamWrite};
+use llmcuda_gguf::GgufFile;
+use llmcuda_model::{ModelConfig, NemoConfig, NemoFfn};
+
+use super::dims::Dims;
+use super::load::{ALONE, Loader, Place, Upload};
+use super::model::{Layer, NemoModel, Read};
+use super::pass::{NemoPass, Run, Then};
+use super::state::{LayerState, NemoState, UNREAD_ROWS};
+use super::weights::{Matrix, Products};
+use super::{Res, err};
+
+/// The streams after the input projection: its two halves' sum alone.
+const ENTER: StreamWrite = StreamWrite {
+    mix: [0.0; 9],
+    weight: ALONE,
+};
+
+/// The block's weights on the device.
+pub struct NemoMtp {
+    /// What it reads of the token's embedding, the first stream, and of the
+    /// trunk's row, the second.
+    token: (Read, Matrix),
+    trunk: (Read, Matrix),
+    layer: Layer,
+    experts: LowExperts,
+    head: Read,
+}
+
+impl NemoMtp {
+    /// Read the block in `file` for `model`.
+    pub fn load(
+        ctx: &Arc<CudaContext>,
+        stream: &Arc<CudaStream>,
+        file: &GgufFile,
+        model: &NemoModel,
+    ) -> Res<Self> {
+        Self::load_with(ctx, stream, file, model, &mut Upload)
+    }
+
+    /// [`Self::load`], the weights put on the device by `to`.
+    pub fn load_with(
+        ctx: &Arc<CudaContext>,
+        stream: &Arc<CudaStream>,
+        file: &GgufFile,
+        model: &NemoModel,
+        to: &mut impl Place,
+    ) -> Res<Self> {
+        let (c, nemo) = (&model.config, &model.nemo);
+        check(file, c)?;
+        let (n, l) = (c.hidden_size as usize, c.num_layers as usize);
+        let name = |s: &str| format!("blk.{l}.nextn.{s}.weight");
+        let mut loader = Loader {
+            file,
+            stream,
+            to,
+            alone: true,
+        };
+        let [of_token, of_trunk] = loader.halves(&name("eh_proj"), n, n)?;
+        let layer = loader.layer(c, nemo, l, true, NemoFfn::Moe)?;
+        let formats = layer.experts().ok_or_else(|| err("no experts"))?.formats;
+        let activation = LowActivation::TanhReluSquared {
+            limit: NemoConfig::RELU_LIMIT,
+        };
+        let shape = Dims::new(c, nemo)?.experts;
+        let mut read = |weight, norm: &str| -> Res<Read> {
+            Ok(Read {
+                weight,
+                norm: loader.floats(&name(norm), n)?,
+            })
+        };
+        Ok(Self {
+            token: (read(ALONE, "enorm")?, of_token),
+            trunk: (read([0.0, 1.0, 0.0], "hnorm")?, of_trunk),
+            head: read(ALONE, "shared_head_norm")?,
+            layer,
+            experts: LowExperts::new(ctx, stream, shape, activation, &[formats]).map_err(err)?,
+        })
+    }
+
+    /// Bytes on the card of the block in `file`.
+    pub(in crate::models::nemochonk) fn bytes_for(file: &GgufFile) -> u64 {
+        let tensors = file.tensors().iter();
+        let on_card =
+            tensors.filter(|t| !matches!(&t.name[..], "token_embd.weight" | "output.weight"));
+        on_card.map(|t| t.n_bytes).sum()
+    }
+}
+
+/// Whether `file` is of a model like the one it drafts for.
+fn check(file: &GgufFile, model: &ModelConfig) -> Res<()> {
+    let drafter = ModelConfig::from_gguf(file).map_err(err)?;
+    if !drafter.has_mtp {
+        return Err(err("the drafter's file declares no MTP block"));
+    }
+    let same = [
+        ("layers", drafter.num_layers, model.num_layers),
+        ("hidden width", drafter.hidden_size, model.hidden_size),
+        ("vocabulary", drafter.vocab_size, model.vocab_size),
+    ];
+    match same.iter().find(|(_, a, b)| a != b) {
+        Some((what, a, b)) => Err(err(format!("the drafter's {what} is {a}, the model's {b}"))),
+        None => Ok(()),
+    }
+}
+
+/// The trunk's rows the block reads: some of one buffer, then of another.
+struct Trunk<'a> {
+    first: &'a CudaSlice<f32>,
+    of_first: usize,
+    rest: Option<&'a CudaSlice<f32>>,
+}
+
+impl NemoPass {
+    /// See [`Self::note`]: a pass of drafts still fits after that many.
+    pub const UNREAD: usize = UNREAD_ROWS - GEMV_MAX_ROWS;
+
+    /// The block over `rows` positions from `first` on, whose tokens'
+    /// embeddings are `embeddings`; leaves the head's input of each.
+    fn block(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &NemoModel,
+        mtp: &NemoMtp,
+        cache: &mut LayerState,
+        first: usize,
+        rows: usize,
+    ) -> Res<()> {
+        let reads = ((&mtp.token.0, false), Some((&mtp.trunk.0, false)));
+        self.exchange(stream, model, None, reads, rows)?;
+        let mut p = Products {
+            stream,
+            model,
+            scratch: &self.scratch,
+            fp32: &mut self.fp32,
+            library: &mut self.library,
+            workspace: &self.parts.workspace,
+            rows,
+        };
+        p.run(&mtp.token.1, &self.x, &self.parts.out)?;
+        p.run(&mtp.trunk.1, &self.routed, &self.parts.out2)?;
+        let enter = Some((&ENTER, true));
+        self.step(stream, model, enter, Then::Layer(&mtp.layer), rows)?;
+        let run = Run {
+            layer: &mtp.layer,
+            experts: &mtp.experts,
+            state: cache,
+            then: Then::Head(&mtp.head),
+            l: model.layers.len(),
+            kept: None,
+        };
+        self.layer(stream, model, run, first, rows, &mut None)
+    }
+
+    /// The streams the block enters with.
+    fn pair(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &NemoModel,
+        embeddings: &[f32],
+        trunk: Trunk<'_>,
+    ) -> Res<()> {
+        let n = model.hidden();
+        let mut embedded = self.scratch.get(stream, &self.parts.embedded);
+        Cuda::copy_from_host(stream, embeddings, &mut embedded, 0).map_err(err)?;
+        let mut h = self.scratch.get(stream, &self.parts.h);
+        let (first, k, rest) = (trunk.first, trunk.of_first, trunk.rest);
+        let rows = embeddings.len() / n;
+        let kernels = &model.nemo_kernels;
+        kernels.pair(stream, &embedded, first, rest, &mut h, k, rows, n)?;
+        Ok(())
+    }
+
+    /// Take the block over the prompt's piece of `rows` tokens that the last
+    /// pass took the trunk over: all of it but the trunk's last row, which
+    /// waits for its token.
+    pub fn follow(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &NemoModel,
+        mtp: &NemoMtp,
+        state: &mut NemoState,
+        rows: usize,
+    ) -> Res<()> {
+        let n = model.hidden();
+        let position = state.position;
+        let draft = state.draft.as_mut().ok_or_else(|| err("no draft state"))?;
+        draft.whole(position - rows)?;
+        let before = draft.unread;
+        if before > 1 {
+            return Err(err(format!("{before} rows unread before a prompt's piece")));
+        }
+        let count = rows - 1 + before;
+        let hidden = self.scratch.get(stream, &self.x.full);
+        if count > 0 {
+            let embeddings = core::mem::take(&mut self.embeddings);
+            let trunk = Trunk {
+                first: &draft.trunk,
+                of_first: before,
+                rest: Some(&hidden),
+            };
+            let paired = self.pair(stream, model, &embeddings[(1 - before) * n..], trunk);
+            self.embeddings = embeddings;
+            paired?;
+        }
+        let last = (rows - 1) * n;
+        Cuda::copy(stream, &hidden, last, &mut draft.trunk, 0, n).map_err(err)?;
+        let first = draft.read;
+        (draft.read, draft.unread) = (first + count, 1);
+        if count == 0 {
+            return Ok(());
+        }
+        self.block(stream, model, mtp, &mut draft.cache, first, count)
+    }
+
+    /// Leave the first `rows` rows of the last pass, a narrow one, for the
+    /// block to read. With [`NemoState::unread`] at [`Self::UNREAD`] or more
+    /// it has first to [`Self::catch_up`].
+    pub fn note(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        state: &mut NemoState,
+        rows: usize,
+    ) -> Res<()> {
+        let hidden = self.scratch.get(stream, &self.x.full);
+        let draft = state.draft.as_mut().ok_or_else(|| err("no draft state"))?;
+        let n = draft.trunk.len() / UNREAD_ROWS;
+        if draft.unread + rows > UNREAD_ROWS {
+            return Err(err("more rows unread than are kept"));
+        }
+        let at = draft.unread * n;
+        Cuda::copy(stream, &hidden, 0, &mut draft.trunk, at, rows * n).map_err(err)?;
+        draft.unread += rows;
+        Ok(())
+    }
+
+    /// Take the block over the trunk's rows it has not read: `tokens` are
+    /// those after each.
+    pub fn catch_up(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &NemoModel,
+        mtp: &NemoMtp,
+        state: &mut NemoState,
+        tokens: &[u32],
+    ) -> Res<()> {
+        let rows = tokens.len();
+        let n = model.hidden();
+        let draft = state.draft.as_mut().ok_or_else(|| err("no draft state"))?;
+        draft.whole(state.position)?;
+        if rows != draft.unread {
+            return Err(err(format!(
+                "{rows} tokens for {} rows unread",
+                draft.unread
+            )));
+        }
+        if rows == 0 {
+            return Ok(());
+        }
+        let mut embeddings = Vec::with_capacity(rows * n);
+        for &t in tokens {
+            model.embedding(t, &mut embeddings);
+        }
+        let trunk = Trunk {
+            first: &draft.trunk,
+            of_first: rows,
+            rest: None,
+        };
+        self.pair(stream, model, &embeddings, trunk)?;
+        let first = draft.read;
+        (draft.read, draft.unread) = (first + rows, 0);
+        self.block(stream, model, mtp, &mut draft.cache, first, rows)
+    }
+
+    /// Draft what follows `tokens`, the ones after each of the trunk's rows
+    /// that the block has not read: a token at a time, each with how likely
+    /// the block has it, while `more` of those so far says to.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &NemoModel,
+        mtp: &NemoMtp,
+        state: &mut NemoState,
+        tokens: &[u32],
+        mut more: impl FnMut(&[(u32, f32)]) -> bool,
+        drafted: &mut Vec<(u32, f32)>,
+    ) -> Res<()> {
+        drafted.clear();
+        if !more(drafted) {
+            return Ok(());
+        }
+        if tokens.is_empty() {
+            return Err(err("no row to draft from"));
+        }
+        let n = model.hidden();
+        self.catch_up(stream, model, mtp, state, tokens)?;
+        let mut rows = tokens.len();
+        loop {
+            // The head's input is also what the next token's row reads.
+            let hidden = self.scratch.get(stream, &self.x.full);
+            let mut last = self.scratch.get(stream, &self.last.full);
+            let from = (rows - 1) * n;
+            Cuda::copy(stream, &hidden, from, &mut last, 0, n).map_err(err)?;
+            self.head(stream, model, 1)?;
+            drafted.push(self.surest(stream, model)?);
+            let at = state.position + drafted.len() - 1;
+            if at >= state.capacity || !more(drafted) {
+                return Ok(());
+            }
+            let mut embedding = Vec::with_capacity(n);
+            model.embedding(drafted[drafted.len() - 1].0, &mut embedding);
+            let trunk = Trunk {
+                first: &last,
+                of_first: 1,
+                rest: None,
+            };
+            self.pair(stream, model, &embedding, trunk)?;
+            rows = 1;
+            let draft = state.draft.as_mut().ok_or_else(|| err("no draft state"))?;
+            self.block(stream, model, mtp, &mut draft.cache, at, 1)?;
+        }
+    }
+}

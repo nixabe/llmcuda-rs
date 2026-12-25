@@ -150,7 +150,7 @@ impl NemoModel {
     }
 
     /// The embedding of `token`, appended to `out`.
-    pub(super) fn embedding(&self, token: u32, out: &mut Vec<f32>) {
+    pub fn embedding(&self, token: u32, out: &mut Vec<f32>) {
         let row = 2 * self.hidden();
         let table: &[u8] = (*self.embed).as_ref();
         let bytes = table[token as usize * row..][..row].as_chunks::<2>().0;

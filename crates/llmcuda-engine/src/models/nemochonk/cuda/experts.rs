@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use cudarc::driver::CudaStream;
-use llmcuda_cuda::kernels::moe_low::{LowBuffers, LowShape, LowStacks};
+use llmcuda_cuda::kernels::moe_low::{LowBuffers, LowExperts, LowShape, LowStacks};
 use llmcuda_cuda::kernels::nemo::GEMV_MAX_ROWS;
 
 use super::model::{Experts, NemoModel};
@@ -66,16 +66,16 @@ impl ExpertPlan {
 
 impl ExpertPass {
     /// The routed experts' part of a block's output, from the rows `x` the
-    /// experts read, into `out` `[rows][hidden]`.
+    /// experts read, into `out` `[rows][hidden]`, on kernels of their formats.
     pub(super) fn run(
         &mut self,
         p: &mut Products<'_>,
-        e: &Experts,
+        (e, experts): (&Experts, &LowExperts),
         x: &Input,
         out: &Part<f32>,
     ) -> Res<()> {
         let (stream, model, rows) = (p.stream, p.model, p.rows);
-        let s = model.experts.shape();
+        let s = experts.shape();
         p.run_all(x, &[(&e.router, &self.logits), (&e.narrow, &self.latent)])?;
         let narrow = is_narrow(rows);
         let latent = p.get(&self.latent);
@@ -102,7 +102,7 @@ impl ExpertPass {
             up: &e.up,
             down: &e.down,
         };
-        let (experts, buffers) = (&model.experts, &mut self.buffers);
+        let buffers = &mut self.buffers;
         let eps = model.nemo.rms_eps();
         if narrow {
             experts

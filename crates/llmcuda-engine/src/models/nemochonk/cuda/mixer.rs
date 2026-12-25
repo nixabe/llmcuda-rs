@@ -7,8 +7,8 @@ use cudarc::driver::{CudaSlice, CudaStream};
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::nemo::{
-    Attend, DELTA_KEY, DELTA_STEPS, DELTA_VALUE, DeltaCarried, DeltaGate, DeltaInputs, DeltaRates,
-    DeltaWeights, HEAD_DIM, INDEX_DIM, INDEX_HEADS, NemoKernels, Q_HEADS,
+    Attend, DELTA_KEY, DELTA_STEPS, DELTA_VALUE, DeltaCarried, DeltaGate, DeltaInputs, DeltaKept,
+    DeltaRates, DeltaWeights, HEAD_DIM, INDEX_DIM, INDEX_HEADS, NemoKernels, Q_HEADS,
 };
 
 use super::dims::Dims;
@@ -149,6 +149,7 @@ impl MixerPass {
         state: &mut LayerState,
         x: &Input,
         u: &Part<f32>,
+        kept: Option<DeltaKept<'_>>,
     ) -> Res<()> {
         let LayerState::Recurrent { history, state } = state else {
             return Err(err("a recurrent layer without its state"));
@@ -197,7 +198,7 @@ impl MixerPass {
         if is_narrow(rows) {
             let planes = Some(&mut self.out.planes);
             k.delta_narrow(
-                stream, projected, rates, weights, gate, carried, None, None, planes, rows, heads,
+                stream, projected, rates, weights, gate, carried, kept, None, planes, rows, heads,
             )
             .map_err(err)?;
         } else {

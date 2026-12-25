@@ -140,6 +140,7 @@ impl NemoPass {
             fp32: Fp32Gemm::new(stream, width, dims.experts.num_experts, dims.hidden)?,
             library: LibraryGemm::new(stream, width, &library_shapes(&dims)).map_err(err)?,
             embeddings: Vec::with_capacity(width * dims.hidden),
+            drafts: None,
         })
     }
 

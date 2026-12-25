@@ -555,6 +555,37 @@ Hy4.1-flash's attention kernels, ahead of its forward. The references are
 `LLMCUDA_HY4_MODEL` names the file's first shard (default:
 `models/Hy4.1-flash-GGUF/Hy4.1-flash-IQ3_S-00001-of-00002.gguf`).
 
+## Hy4.1-flash's trunk and forward
+
+| Test | What it asserts | Needs |
+| --- | --- | --- |
+| `llmcuda-engine` `hy4_trunk_differential` | What is between attention and the experts against `llmcuda_kernels::hy4`, at the model's widths: several Q8_0 matrices of one input in a launch, whole or cut for a card, a row's bits the same in any batch up to eight; a launch that makes its own input, bit for bit the input made before it; binary16 products each rounded once; the router; a turn between two blocks, its sum over the cards inside it included; the n-gram embedding; the experts picked, in the reference's order; the likeliest token, first of equals | a device, two for the sums |
+| `llmcuda-cuda` `comm` | The sums over two cards: every width, in fp32 and binary16, launched alone and inside a turn | two devices |
+| `llmcuda-engine` `hy4_forward` | The whole forward, below | two devices, the model and the captures; SKIPS without them |
+| `llmcuda-model` `real_hy4_config` | The configuration read from the file | the model's first shard |
+
+`hy4_forward` runs under a layer split, or a tensor split with
+`LLMCUDA_HY4_SPLIT=tensor`; run both. Against llama.cpp's captures
+([ORACLE.md](ORACLE.md#hy41-flash)) every layer's streams, norms, attention
+and n-gram output are compared, over a prompt of 19 tokens and one of 3,371,
+past the sparse layers' budget: cosine 0.9998 over the first five layers and
+0.995 at any depth and of the logits. The winner of the last 259 positions is
+llama.cpp's, unless the two are nearly tied: what one row puts between the
+two tokens and what the other does add up to less than 1.0. Measured, 248
+were alike, and the other eleven at most 0.51 apart. The rest is equality of
+bits: a decoded row alone, beside another sequence and from a checkpoint;
+passes given out before the last are done; both cards' streams under a
+tensor split.
+
+A look at the output is part of the test: a missing capture prints `SKIPPED`
+and the test then passes.
+
+None of this says what a faster kernel costs in quality, since the bounds
+allow what rounding does. The `hy4_quality` binary measures that: 16,384
+tokens of a text, of which the last 256 of every 2,048 are read eight at a
+time and compared as distributions with a reference run. A run of the same
+build is 0.000 from its reference at every position.
+
 ## Hy4.1-flash's drafter (DFly2.1)
 
 | Test | What it asserts | Needs |
@@ -571,7 +602,7 @@ that drafts are worth anything: the target in them is random.
 ## The low-bit routed experts (`moe_low`)
 
 The kernels are in `llmcuda-cuda` and so are their tests, which take the
-references and the GGUF reader as dev-dependencies: no model runs them yet.
+references and the GGUF reader as dev-dependencies.
 
 | Test | Holds |
 | --- | --- |

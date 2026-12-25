@@ -22,20 +22,20 @@ impl Builder {
         }
     }
 
-    fn add(&mut self, state: State) -> u32 {
+    pub(super) fn add(&mut self, state: State) -> u32 {
         self.states.push(state);
         (self.states.len() - 1) as u32
     }
 
     /// A chain consuming `bytes`, ending at `next`. Built back to front.
-    fn literal(&mut self, bytes: &[u8], next: u32) -> u32 {
+    pub(super) fn literal(&mut self, bytes: &[u8], next: u32) -> u32 {
         bytes
             .iter()
             .rev()
             .fold(next, |next, &byte| self.add(State::Byte { byte, next }))
     }
 
-    fn split(&mut self, alts: impl IntoIterator<Item = u32>) -> u32 {
+    pub(super) fn split(&mut self, alts: impl IntoIterator<Item = u32>) -> u32 {
         self.add(State::Split {
             alts: alts.into_iter().collect(),
         })
@@ -55,10 +55,13 @@ impl Builder {
 
     /// One JSON digit.
     fn digit(&mut self, next: u32) -> u32 {
-        let alts: SmallVec<[u32; 4]> = (b'0'..=b'9')
-            .map(|byte| self.add(State::Byte { byte, next }))
-            .collect();
-        self.add(State::Split { alts })
+        self.one_of(b"0123456789", next)
+    }
+
+    /// One of these ASCII bytes.
+    pub(super) fn one_of(&mut self, bytes: &[u8], next: u32) -> u32 {
+        let set = bytes.iter().fold(0u128, |set, &byte| set | 1 << byte);
+        self.add(State::OneOf { set, next })
     }
 
     /// One or more digits.
@@ -79,7 +82,7 @@ impl Builder {
     ///
     /// `fractional` off leaves the integer grammar, which is what a schema
     /// saying `integer` admits.
-    fn number(&mut self, next: u32, fractional: bool) -> u32 {
+    pub(super) fn number(&mut self, next: u32, fractional: bool) -> u32 {
         // Built back to front: exponent, then fraction, then magnitude.
         let exponent_digits = self.digits(next);
         let plus = self.add(State::Byte {
@@ -115,10 +118,8 @@ impl Builder {
         });
         let more = self.digits(tail);
         let rest = self.split([tail, more]);
-        let leading: Vec<u32> = (b'1'..=b'9')
-            .map(|byte| self.add(State::Byte { byte, next: rest }))
-            .collect();
-        let magnitude = self.split(std::iter::once(zero).chain(leading));
+        let leading = self.one_of(b"123456789", rest);
+        let magnitude = self.split([zero, leading]);
         let minus = self.add(State::Byte {
             byte: b'-',
             next: magnitude,
@@ -155,12 +156,12 @@ impl Builder {
     }
 
     /// A state to branch from whose successors are not built yet.
-    fn later(&mut self) -> u32 {
+    pub(super) fn later(&mut self) -> u32 {
         self.split([])
     }
 
     /// Give a state of [`Self::later`] its successors.
-    fn branch(&mut self, state: u32, alts: impl IntoIterator<Item = u32>) {
+    pub(super) fn branch(&mut self, state: u32, alts: impl IntoIterator<Item = u32>) {
         self.states[state as usize] = State::Split {
             alts: alts.into_iter().collect(),
         };

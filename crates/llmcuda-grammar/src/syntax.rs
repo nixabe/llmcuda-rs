@@ -22,6 +22,12 @@ pub enum CallSyntax {
     Xml,
     /// Hunyuan's keys and values, `hy_v4`'s with nothing between the tags.
     ArgTags(Arc<ArgTags>),
+    /// Mistral's, the arguments one JSON object, and one such run a call:
+    ///
+    /// ```text
+    /// [TOOL_CALLS]NAME[ARGS]{"KEY": VALUE, ..}
+    /// ```
+    Json,
 }
 
 /// One pair of tags.
@@ -80,7 +86,8 @@ impl CallSyntax {
     /// its first occurrence.
     pub(crate) fn value_close(&self) -> &str {
         match self {
-            Self::Xml => XML_VALUE_CLOSE,
+            // No value of JSON arguments is raw text, so none runs to it.
+            Self::Xml | Self::Json => XML_VALUE_CLOSE,
             Self::ArgTags(tags) => &tags.value.close,
         }
     }
@@ -101,7 +108,7 @@ mod tests {
     /// alone; a syntax whose delimiter began with another would lose it.
     #[test]
     fn every_delimiter_begins_with_a_byte_the_vocabulary_knows() {
-        for syntax in [CallSyntax::Xml, CallSyntax::arg_tags("")] {
+        for syntax in [CallSyntax::Xml, CallSyntax::Json, CallSyntax::arg_tags("")] {
             assert!(VALUE_CLOSE_STARTS.contains(&syntax.value_close().as_bytes()[0]));
         }
     }

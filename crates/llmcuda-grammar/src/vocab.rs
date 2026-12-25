@@ -16,18 +16,74 @@
 use crate::machine::{Cursor, Machine, StepScratch};
 use crate::syntax::VALUE_CLOSE_STARTS;
 
-/// The token pieces a constraint masks over, indexed by token id.
+/// Tokens by their bytes.
 #[derive(Debug)]
-pub struct Vocab {
+struct Trie {
     /// Node ranges into the edge arrays; one more entry than there are nodes.
     edge_start: Vec<u32>,
     edge_byte: Vec<u8>,
     edge_target: Vec<u32>,
     /// The token that ends at each node, or `-1`.
     node_token: Vec<i32>,
+}
+
+impl Trie {
+    fn new<'a>(pieces: impl Iterator<Item = (usize, &'a [u8])>) -> Self {
+        let mut children: Vec<Vec<(u8, u32)>> = vec![Vec::new()];
+        let mut node_token: Vec<i32> = vec![-1];
+        for (token, piece) in pieces {
+            let mut node = 0usize;
+            for &byte in piece {
+                node = match children[node].iter().find(|(edge, _)| *edge == byte) {
+                    Some((_, next)) => *next as usize,
+                    None => {
+                        children.push(Vec::new());
+                        node_token.push(-1);
+                        let next = children.len() - 1;
+                        children[node].push((byte, next as u32));
+                        next
+                    }
+                };
+            }
+            node_token[node] = token as i32;
+        }
+        let mut edge_start = Vec::with_capacity(children.len() + 1);
+        let mut edge_byte = Vec::new();
+        let mut edge_target = Vec::new();
+        for edges in &mut children {
+            edge_start.push(edge_byte.len() as u32);
+            edges.sort_unstable_by_key(|(byte, _)| *byte);
+            for &(byte, target) in edges.iter() {
+                edge_byte.push(byte);
+                edge_target.push(target);
+            }
+        }
+        edge_start.push(edge_byte.len() as u32);
+        Self {
+            edge_start,
+            edge_byte,
+            edge_target,
+            node_token,
+        }
+    }
+}
+
+/// Whether a byte ends a JSON string, or may not be in one as it is.
+fn breaks_json_text(byte: u8) -> bool {
+    byte < 0x20 || byte == b'"' || byte == b'\\'
+}
+
+/// The token pieces a constraint masks over, indexed by token id.
+#[derive(Debug)]
+pub struct Vocab {
+    trie: Trie,
     /// The free-text shortcut, for each byte of [`VALUE_CLOSE_STARTS`]: the
     /// vocabulary is read before the model's call syntax is known.
     free_text: [FreeText; VALUE_CLOSE_STARTS.len()],
+    /// The shortcut inside a JSON string: a bitmask of the tokens with
+    /// nothing in them that [`breaks_json_text`], and the others.
+    json_text: Vec<u64>,
+    json_breaking: Trie,
     /// End-of-generation tokens, admissible only where the grammar is
     /// satisfied.
     eog: Vec<u32>,
@@ -85,50 +141,27 @@ impl Vocab {
     /// they end the response, they do not extend it.
     pub fn new(pieces: &[Vec<u8>], eog: &[u32]) -> Self {
         let len = pieces.len();
-        let mut children: Vec<Vec<(u8, u32)>> = vec![Vec::new()];
-        let mut node_token: Vec<i32> = vec![-1];
         let mut piece_bytes = Vec::new();
         let mut piece_start = Vec::with_capacity(len + 1);
-        for (token, piece) in pieces.iter().enumerate() {
+        for piece in pieces {
             piece_start.push(piece_bytes.len() as u32);
             piece_bytes.extend_from_slice(piece);
-            if piece.is_empty() || eog.contains(&(token as u32)) {
-                continue;
-            }
-            let mut node = 0usize;
-            for &byte in piece {
-                node = match children[node].iter().find(|(edge, _)| *edge == byte) {
-                    Some((_, next)) => *next as usize,
-                    None => {
-                        children.push(Vec::new());
-                        node_token.push(-1);
-                        let next = children.len() - 1;
-                        children[node].push((byte, next as u32));
-                        next
-                    }
-                };
-            }
-            node_token[node] = token as i32;
         }
         piece_start.push(piece_bytes.len() as u32);
-        let mut edge_start = Vec::with_capacity(children.len() + 1);
-        let mut edge_byte = Vec::new();
-        let mut edge_target = Vec::new();
-        for edges in &mut children {
-            edge_start.push(edge_byte.len() as u32);
-            edges.sort_unstable_by_key(|(byte, _)| *byte);
-            for &(byte, target) in edges.iter() {
-                edge_byte.push(byte);
-                edge_target.push(target);
-            }
+        let spelled = || {
+            let every = pieces.iter().map(Vec::as_slice).enumerate();
+            every.filter(|&(token, piece)| !piece.is_empty() && !eog.contains(&(token as u32)))
+        };
+        let breaks = |piece: &[u8]| piece.iter().any(|&byte| breaks_json_text(byte));
+        let mut json_text = vec![0u64; len.div_ceil(64)];
+        for (token, _) in spelled().filter(|(_, piece)| !breaks(piece)) {
+            json_text[token / 64] |= 1 << (token % 64);
         }
-        edge_start.push(edge_byte.len() as u32);
         Self {
-            edge_start,
-            edge_byte,
-            edge_target,
-            node_token,
+            trie: Trie::new(spelled()),
             free_text: VALUE_CLOSE_STARTS.map(|start| FreeText::new(start, pieces, eog)),
+            json_text,
+            json_breaking: Trie::new(spelled().filter(|(_, piece)| breaks(piece))),
             eog: eog.to_vec(),
             piece_bytes,
             piece_start,
@@ -186,8 +219,13 @@ impl Vocab {
                     scratch.allow[*token as usize / 64] |= 1 << (*token % 64);
                 }
             }
+        } else if machine.is_json_text(cursors) {
+            // As above: a token without a quote, a backslash or a control
+            // byte leaves every cursor where it is.
+            scratch.allow.copy_from_slice(&self.json_text);
+            walk(&self.json_breaking, machine, cursors, scratch);
         } else {
-            self.walk(machine, cursors, scratch);
+            walk(&self.trie, machine, cursors, scratch);
         }
         if machine.accepts_end(cursors) {
             for &token in &self.eog {
@@ -237,58 +275,58 @@ impl Vocab {
             .iter()
             .all(|&byte| machine.step(&mut scratch.probe, byte, &mut scratch.step))
     }
+}
 
-    /// Depth-first over the trie, carrying the cursor set down each edge and
-    /// abandoning a subtree the moment the machine dies on it.
-    fn walk(&self, machine: &Machine, cursors: &[Cursor], scratch: &mut MaskScratch) {
-        let MaskScratch {
-            allow,
-            levels,
-            frames,
-            step,
-            ..
-        } = scratch;
-        if levels.is_empty() {
+/// Depth-first over the trie, carrying the cursor set down each edge and
+/// abandoning a subtree the moment the machine dies on it.
+fn walk(trie: &Trie, machine: &Machine, cursors: &[Cursor], scratch: &mut MaskScratch) {
+    let MaskScratch {
+        allow,
+        levels,
+        frames,
+        step,
+        ..
+    } = scratch;
+    if levels.is_empty() {
+        levels.push(Vec::new());
+    }
+    levels[0].clear();
+    levels[0].extend_from_slice(cursors);
+    frames.clear();
+    frames.push(Frame {
+        node: 0,
+        edge: trie.edge_start[0],
+        depth: 0,
+    });
+    while let Some(frame) = frames.last_mut() {
+        let node = frame.node as usize;
+        if frame.edge >= trie.edge_start[node + 1] {
+            frames.pop();
+            continue;
+        }
+        let edge = frame.edge as usize;
+        let depth = frame.depth;
+        frame.edge += 1;
+        let byte = trie.edge_byte[edge];
+        let target = trie.edge_target[edge];
+        if levels.len() <= depth + 1 {
             levels.push(Vec::new());
         }
-        levels[0].clear();
-        levels[0].extend_from_slice(cursors);
-        frames.clear();
-        frames.push(Frame {
-            node: 0,
-            edge: self.edge_start[0],
-            depth: 0,
-        });
-        while let Some(frame) = frames.last_mut() {
-            let node = frame.node as usize;
-            if frame.edge >= self.edge_start[node + 1] {
-                frames.pop();
-                continue;
-            }
-            let edge = frame.edge as usize;
-            let depth = frame.depth;
-            frame.edge += 1;
-            let byte = self.edge_byte[edge];
-            let target = self.edge_target[edge];
-            if levels.len() <= depth + 1 {
-                levels.push(Vec::new());
-            }
-            let (upper, lower) = levels.split_at_mut(depth + 1);
-            lower[0].clear();
-            lower[0].extend_from_slice(&upper[depth]);
-            if !machine.step(&mut lower[0], byte, step) {
-                continue;
-            }
-            let token = self.node_token[target as usize];
-            if token >= 0 {
-                allow[token as usize / 64] |= 1 << (token as usize % 64);
-            }
-            frames.push(Frame {
-                node: target,
-                edge: self.edge_start[target as usize],
-                depth: depth + 1,
-            });
+        let (upper, lower) = levels.split_at_mut(depth + 1);
+        lower[0].clear();
+        lower[0].extend_from_slice(&upper[depth]);
+        if !machine.step(&mut lower[0], byte, step) {
+            continue;
         }
+        let token = trie.node_token[target as usize];
+        if token >= 0 {
+            allow[token as usize / 64] |= 1 << (token as usize % 64);
+        }
+        frames.push(Frame {
+            node: target,
+            edge: trie.edge_start[target as usize],
+            depth: depth + 1,
+        });
     }
 }
 

@@ -5,7 +5,7 @@
 //! own. A draft goes on from one row of the target, the last it consumed,
 //! and needs of it, besides the caches it is in, the pools its indexer
 //! picked at the five layers the drafter reads and its hidden state behind
-//! the final norm. A pass overwrites both, so [`Kept`] copies those of its
+//! the final norm. A pass overwrites both, so `Kept` copies those of its
 //! last [`BLOCK`] rows: after a verification the source is whichever row was
 //! accepted last.
 //!

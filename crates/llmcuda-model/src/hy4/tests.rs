@@ -65,6 +65,7 @@ fn first_two_modules() -> Hy4Engram {
         row_dim: 96,
         table_rows: 660_006_416,
         pad_token: 120_002,
+        visual_tokens: Arc::new([120_120, 120_124]),
         token_map: (0..120_832).collect(),
         multipliers: Arc::new([
             81_853_575_799_317,
@@ -141,17 +142,25 @@ fn rows_are_the_reference_hash() {
     assert_eq!(rows, padded);
 }
 
-/// An image position hashes as the pad and says that its rows do not count;
-/// a neighbour of one hashes the pad in its place and counts.
+/// The rows of an image's and of a padding token's position do not count. A
+/// token after an image hashes what the image stands under, and counts.
 #[test]
 fn an_image_position_has_no_rows_of_its_own() {
     let c = flash();
     let e = settings(&c).engram.as_ref().unwrap();
-    let (mut image, mut pad) = ([0; 16], [0; 16]);
-    e.rows(0, &[None, Some(5), Some(6)], &mut image);
-    e.rows(0, &[Some(120_002), Some(5), Some(6)], &mut pad);
-    assert_eq!(image, pad);
-    assert!(e.hashes(120_002) && !e.hashes(120_832));
+    for token in [120_002, 120_120, 120_124, 120_832] {
+        assert!(!e.hashes(token), "{token}");
+    }
+    // Those that open and close it are tokens like any other.
+    assert!([5, 120_118, 120_119, 120_121].iter().all(|&t| e.hashes(t)));
+    let (mut after, mut pad) = ([0; 16], [0; 16]);
+    e.rows(
+        0,
+        &[Some(120_119), Some(120_120), Some(120_120)],
+        &mut after,
+    );
+    e.rows(0, &[Some(120_119), Some(120_002), Some(120_002)], &mut pad);
+    assert_ne!(after, pad);
     assert_eq!(
         (e.module(1), e.module(11), e.module(2)),
         (Some(0), Some(1), None)

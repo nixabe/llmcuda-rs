@@ -106,13 +106,13 @@ impl HyFlashRuntime {
             },
             full,
         )?;
-        match self.residents.take(found, &self.model) {
+        match self.residents.take_near(found, &self.model) {
             Ok(kept) => {
                 log_resume("hy_v4_flash", id, kept.state.position(), prompt.len());
                 Some((kept.state, kept.checkpoints))
             }
-            // The rings were written past what the sequence kept of itself:
-            // the prompt is read from its start.
+            // The rings were written past what goes back in place, and there
+            // is no checkpoint before it: the prompt is read from its start.
             Err(e) => {
                 tracing::debug!("hy_v4_flash: request {} does not resume: {e}", id.0);
                 None

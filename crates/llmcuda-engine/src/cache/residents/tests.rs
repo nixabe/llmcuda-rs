@@ -151,6 +151,8 @@ impl Saved for Mark {
 struct Counter {
     at: usize,
     broken: bool,
+    /// The least it goes back to in place.
+    from: usize,
 }
 
 impl SequenceSave for Counter {
@@ -177,6 +179,9 @@ impl SequenceSave for Counter {
     }
 
     fn go_back(&mut self, (): (), position: usize) -> Result<(), ()> {
+        if position < self.from {
+            return Err(());
+        }
         self.at = position;
         Ok(())
     }
@@ -203,6 +208,7 @@ fn run(store: &mut Residents<Counter>, live: usize, token: i32, len: usize) {
     let mut state = Counter {
         at: 0,
         broken: token < 0,
+        from: 0,
     };
     for at in 1..=len {
         state.at = at;
@@ -281,6 +287,7 @@ fn a_drafter_context_is_taken_over_and_dropped_with_its_sequence() {
         let state = Counter {
             at: 45,
             broken: false,
+            from: 0,
         };
         let drafter = Some(Arc::clone(&context));
         store.keep(0, state, vec![token; 45], Vec::new(), Vec::new(), drafter);
@@ -307,6 +314,43 @@ fn a_state_that_cannot_be_restored_is_dropped_and_its_buffers_kept() {
     assert!(store.take(found, ()).is_err());
     assert!(store.find(prompt(&tokens), 90).is_none());
     assert_eq!(store.spare.len(), 8);
+}
+
+#[test]
+fn a_state_that_does_not_go_back_in_place_resumes_a_checkpoint_before() {
+    // Forty-five tokens in, it is thought to go back anywhere and goes no
+    // further than to `from`.
+    let kept = |from: usize, buffers: usize| {
+        let mut store = store::<()>(1, buffers, Some(50));
+        let mut own = store.no_checkpoints();
+        let mut state = Counter {
+            at: 0,
+            broken: false,
+            from,
+        };
+        for at in 1..=45 {
+            state.at = at;
+            store.checkpoint(&state, (), &mut own).unwrap();
+        }
+        store.keep(0, state, vec![1; 45], Vec::new(), own, None);
+        store
+    };
+    let mut asked = vec![1; 90];
+    asked[37] = 9;
+    let near = |store: &mut Residents<Counter, ()>| {
+        let found = store.find(prompt(&asked), 90).expect("shares 37");
+        assert_eq!(found.position, 37);
+        store.take_near(found, ()).ok()
+    };
+    let mut store = kept(30, 8);
+    assert_eq!(near(&mut store).expect("goes back").state.at, 37);
+    let mut store = kept(40, 8);
+    let resident = near(&mut store).expect("has a checkpoint");
+    assert_eq!(resident.state.at, 30);
+    assert_eq!(resident.checkpoints, [Mark(10), Mark(20), Mark(30)]);
+    assert_eq!(store.spare.len(), 5);
+    // With no checkpoint there is nothing to resume.
+    assert!(near(&mut kept(40, 0)).is_none());
 }
 
 #[test]

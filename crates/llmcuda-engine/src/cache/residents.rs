@@ -318,6 +318,40 @@ impl<S: SequenceSave, D> Residents<S, D> {
         found: Found,
         with: S::With<'_>,
     ) -> Result<Resident<S, D>, S::Error> {
+        self.take_back(found, |resident| match found.checkpoint {
+            Some(index) => resident.state.restore(with, &resident.checkpoints[index]),
+            None => resident.state.go_back(with, found.position),
+        })
+    }
+
+    /// [`Self::take`], or from the last checkpoint before `found.position`
+    /// where the state turns out not to go back that far in place: that much
+    /// of the prompt is read again and not all of it. The state's own
+    /// position says where it is.
+    pub(crate) fn take_near(
+        &mut self,
+        found: Found,
+        with: S::With<'_>,
+    ) -> Result<Resident<S, D>, S::Error> {
+        if found.checkpoint.is_some() {
+            return self.take(found, with);
+        }
+        self.take_back(found, |resident| {
+            let refused = resident.state.go_back(with, found.position);
+            match (refused, resident.checkpoints.last()) {
+                (Err(_), Some(last)) => resident.state.restore(with, last),
+                (went, _) => went,
+            }
+        })
+    }
+
+    /// Take over the resident `found` names, with the checkpoints it has up
+    /// to there and its state where `back` puts it.
+    fn take_back(
+        &mut self,
+        found: Found,
+        back: impl FnOnce(&mut Resident<S, D>) -> Result<(), S::Error>,
+    ) -> Result<Resident<S, D>, S::Error> {
         let mut resident = self.kept.swap_remove(found.resident);
         self.reindex();
         let keep = resident
@@ -326,11 +360,7 @@ impl<S: SequenceSave, D> Residents<S, D> {
             .take_while(|c| c.position() <= found.position)
             .count();
         self.spare.extend(resident.checkpoints.drain(keep..));
-        let restored = match found.checkpoint {
-            Some(index) => resident.state.restore(with, &resident.checkpoints[index]),
-            None => resident.state.go_back(with, found.position),
-        };
-        match restored {
+        match back(&mut resident) {
             Ok(()) => Ok(resident),
             Err(error) => {
                 self.spare.append(&mut resident.checkpoints);

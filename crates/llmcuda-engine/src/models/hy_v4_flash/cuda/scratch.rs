@@ -10,11 +10,12 @@ use llmcuda_cuda::kernels::hy4_trunk::{Activations, BestScratch, GEMV_MAX_ROWS, 
 use llmcuda_cuda::kernels::moe_low::LowBuffers;
 use llmcuda_model::{Hy4Config, ModelConfig};
 
-use super::kernels::Kernels;
+use super::kernels::{Kernels, Products};
 use super::loader::COLUMNS;
 use super::share::Share;
 use super::state::HyState;
 use super::{Limits, MAX_SEQUENCES, Res, err};
+use crate::device::cuda::library::LibraryGemm;
 
 /// Rows of a pass a head can be asked for: one a sequence.
 pub const MAX_OUTPUTS: usize = MAX_SEQUENCES;
@@ -162,8 +163,7 @@ pub(super) struct Scratch {
     pub routed: CudaSlice<f32>,
     pub low: LowBuffers,
 
-    /// Partial sums of the tensor-core products.
-    pub partial: CudaSlice<f32>,
+    pub products: Products,
 
     /// The rows the head is asked for, and what it gives.
     pub outputs: CudaSlice<f32>,
@@ -172,7 +172,9 @@ pub(super) struct Scratch {
 }
 
 impl Scratch {
-    /// For passes of up to `rows` rows over sequences of up to `positions`.
+    /// For passes of up to `rows` rows over sequences of up to `positions`,
+    /// through layers with Q8_0 matrices of the shapes `dense`.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         stream: &Arc<CudaStream>,
         kernels: &Kernels,
@@ -181,6 +183,7 @@ impl Scratch {
         share: &Share,
         rows: usize,
         positions: usize,
+        dense: &[(usize, usize)],
     ) -> Res<Self> {
         let w = Widths::new(config, hy, share);
         let streams = hy.streams as usize;
@@ -247,7 +250,10 @@ impl Scratch {
             latent: floats(w.latent)?,
             routed: floats(w.latent)?,
             low: kernels.experts.buffers(stream, rows).map_err(err)?,
-            partial: zeros(stream, kernels.partial_sums(rows, &w.shapes(hy, experts)))?,
+            products: {
+                let partial = kernels.partial_sums(rows, &w.shapes(hy, experts));
+                Products::new(stream, partial, rows, dense)?
+            },
             outputs: zeros(stream, MAX_OUTPUTS * w.hidden)?,
             vocabulary: zeros(stream, MAX_OUTPUTS * vocab)?,
             best: BestScratch::new(stream, MAX_OUTPUTS).map_err(err)?,
@@ -363,5 +369,8 @@ pub(crate) fn scratch_bytes(
         false => 0,
     };
     let head = 4 * MAX_OUTPUTS * (w.hidden + vocab);
-    Ok(of_rows + attention + experts + head + PARTIAL_BYTES)
+    // The planner has no layers to ask; these are no smaller than theirs.
+    let widest = w.shapes(hy, 0).into_iter().map(|(n, k)| (n, k, 1));
+    let library = LibraryGemm::bytes(rows, &widest.collect::<Vec<_>>());
+    Ok(of_rows + attention + experts + head + PARTIAL_BYTES + library)
 }

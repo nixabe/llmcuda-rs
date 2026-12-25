@@ -1,5 +1,6 @@
 //! Dense Q8_0 products, the router's in floats, and the embedding's rows.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use llmcuda_backend::{Backend, KernelLaunch, PushArg};
@@ -291,6 +292,33 @@ impl TrunkKernels {
                 32 * BLOCK_WARPS as u32,
             ))
         }?;
+        Ok(())
+    }
+
+    /// The rows `some` of `w` as binary16 `[rows][k]` from the start of
+    /// `out`: the values the tensor-core GEMM stages them as, for a library
+    /// GEMM to contract.
+    pub fn dense_half(
+        &self,
+        stream: &Arc<CudaStream>,
+        w: &Dense,
+        some: Range<usize>,
+        out: &mut CudaSlice<u16>,
+    ) -> Res<()> {
+        if some.end > w.rows || some.is_empty() {
+            return Err(TrunkError::Shape("some of a matrix's rows"));
+        }
+        let (from, len) = (some.start * w.k, some.len() * w.k);
+        need("dense half", len, out.len())?;
+        let q = Cuda::address(&w.quants, stream).element::<i8>(from);
+        let d = Cuda::address(&w.scales, stream).element::<u16>(from / 32);
+        let words = (len / 16) as i64;
+        let mut l = Cuda::launch(stream, &self.dense_half);
+        l.arg(&q).arg(&d).arg(out).arg(&words);
+        // SAFETY: a thread sixteen codes of the rows, which `upload` checked
+        // are there, their scale, and as many of `out`, checked above; `k` is
+        // whole thirty-twos, so every address is as aligned as a buffer.
+        unsafe { l.launch(grid(len.div_ceil(16 * 256), 1, 256)) }?;
         Ok(())
     }
 

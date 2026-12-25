@@ -192,7 +192,7 @@ impl Card<'_> {
             stream,
             &s.y,
             &mut [Run::new(&w.key_value, &mut s.wide)],
-            &mut s.partial,
+            &mut s.products,
             self.rows,
         )?;
         trunk
@@ -237,7 +237,7 @@ impl Card<'_> {
             if let Some(ix) = &w.indexer {
                 runs.push(Run::new(&ix.k, &mut s.index_keys));
             }
-            kernels.multiply(stream, &s.x, &mut runs, &mut s.partial, rows)?;
+            kernels.multiply(stream, &s.x, &mut runs, &mut s.products, rows)?;
         }
         {
             let mut runs: SmallVec<[Run<'_>; 4]> = smallvec![Run::new(&w.q_b, &mut s.wide)];
@@ -258,7 +258,7 @@ impl Card<'_> {
                 trunk
                     .norm(stream, &s.q_a, weight, to, rank, rows, eps)
                     .map_err(err)?;
-                kernels.multiply(stream, &s.q_r, &mut runs, &mut s.partial, rows)?;
+                kernels.multiply(stream, &s.q_r, &mut runs, &mut s.products, rows)?;
             }
         }
 
@@ -281,7 +281,7 @@ impl Card<'_> {
                     &ix.head_weights,
                     &s.x,
                     &mut s.index_weights,
-                    &mut s.partial,
+                    &mut s.products,
                     (heads, self.hidden),
                     rows,
                 )?;
@@ -319,7 +319,7 @@ impl Card<'_> {
             stream,
             &s.y,
             &mut [Run::new(&w.out, &mut s.out)],
-            &mut s.partial,
+            &mut s.products,
             rows,
         )?;
         self.apart = self.partial;
@@ -336,7 +336,7 @@ impl Card<'_> {
             if let Some(r) = &w.routed {
                 runs.push(Run::new(&r.into_latent, &mut s.latent));
             }
-            kernels.multiply(stream, &s.x, &mut runs, &mut s.partial, rows)?;
+            kernels.multiply(stream, &s.x, &mut runs, &mut s.products, rows)?;
         }
         let latent = match &w.routed {
             None => 0,
@@ -348,7 +348,7 @@ impl Card<'_> {
                     &r.router,
                     &s.x,
                     &mut s.logits,
-                    &mut s.partial,
+                    &mut s.products,
                     (n, self.hidden),
                     rows,
                 )?;
@@ -406,7 +406,7 @@ impl Card<'_> {
             trunk
                 .join(stream, &s.wide, routed, s.y.to(rows), shape, rows)
                 .map_err(err)?;
-            kernels.multiply(stream, &s.y, &mut runs, &mut s.partial, rows)?;
+            kernels.multiply(stream, &s.y, &mut runs, &mut s.products, rows)?;
         }
         self.apart = self.partial;
         self.seen_output("ffn_out_raw", layer)?;

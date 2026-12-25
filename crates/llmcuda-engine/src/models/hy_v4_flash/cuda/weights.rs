@@ -113,6 +113,20 @@ impl LayerWeights {
         both.any(|w| matches!(w, Floats::Full(_)))
     }
 
+    /// The matrices a pass multiplies its rows by, but for the attention's
+    /// and the experts'.
+    pub fn products(&self) -> impl Iterator<Item = &Dense> {
+        let (a, f) = (&self.attn, &self.ffn);
+        let indexer = a.indexer.as_ref().map(|ix| [&ix.k, &ix.q_b]);
+        [
+            &a.q_a, &a.kv_a, &a.gate, &a.q_b, &a.out, &f.gate_up, &f.down,
+        ]
+        .into_iter()
+        .chain(indexer.into_iter().flatten())
+        .chain(self.engram.as_ref().map(|e| &e.key_value))
+        .chain(f.routed.as_ref().map(|r| &r.into_latent))
+    }
+
     /// Device bytes held.
     pub fn bytes(&self) -> usize {
         let a = &self.attn;

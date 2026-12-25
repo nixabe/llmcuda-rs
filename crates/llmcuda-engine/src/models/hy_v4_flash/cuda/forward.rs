@@ -90,7 +90,13 @@ impl Part {
             false => None,
         };
         let (rows, positions) = (limits.pass_rows, limits.positions);
-        let scratch = Scratch::new(stream, &kernels, config, hy, &share, rows, positions)?;
+        let dense = layers.iter().flat_map(LayerWeights::products);
+        let mut dense: Vec<_> = dense.map(|w| (w.rows, w.k)).collect();
+        dense.sort_unstable();
+        dense.dedup();
+        let scratch = Scratch::new(
+            stream, &kernels, config, hy, &share, rows, positions, &dense,
+        )?;
         Cuda::synchronize(stream).map_err(err)?;
         Ok(Self {
             config: Arc::clone(config),

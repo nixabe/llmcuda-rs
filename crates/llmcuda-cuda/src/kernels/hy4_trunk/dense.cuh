@@ -284,6 +284,28 @@ extern "C" __global__ void h4_embed(const unsigned char* __restrict__ rows, floa
     }
 }
 
+// Rows of a matrix as binary16, `code * scale` rounded once, which is what
+// the tensor-core GEMM (`hgemm`) stages a tile of them as: sixteen codes a
+// thread, a warp sixteen blocks of 32.
+extern "C" __global__ void h4_dense_half(
+    const signed char* __restrict__ q, const unsigned short* __restrict__ d,
+    unsigned short* __restrict__ out, long long words) {
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= words) return;
+    const uint4 codes = ((const uint4*)q)[i];
+    const float scale = h4_widen(d[i >> 1]);
+    uint4 to[2];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const unsigned int four = ((const unsigned int*)&codes)[j >> 1] >> (j & 1 ? 16 : 0);
+        const unsigned int low = h4_narrow((float)(signed char)four * scale);
+        const unsigned int high = h4_narrow((float)(signed char)(four >> 8) * scale);
+        ((unsigned int*)to)[j] = low | high << 16;
+    }
+    ((uint4*)out)[2 * i] = to[0];
+    ((uint4*)out)[2 * i + 1] = to[1];
+}
+
 // fp32 to binary16.
 extern "C" __global__ void h4_to_half(const float* __restrict__ x, unsigned short* __restrict__ out,
                                       long long n) {

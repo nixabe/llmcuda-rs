@@ -16,6 +16,7 @@ use llmcuda_cuda::kernels::hy4_trunk::{
     Run, TrunkKernels, TurnScratch, Write,
 };
 use llmcuda_kernels::compare::{Tolerance, assert_matches, compare};
+use llmcuda_kernels::f16::to_f16_bits;
 use llmcuda_kernels::gemv::gemv;
 use llmcuda_kernels::hy4::{engram, experts, streams};
 use llmcuda_kernels::norm::{rms_norm, sigmoid, silu};
@@ -222,6 +223,27 @@ fn a_row_made_in_the_launch_is_the_row_made_before_it() {
             products(joined, &w) == products(Input::Rows(&row), &w),
             "joined, {stride}"
         );
+    }
+}
+
+/// Some of a matrix's rows in binary16: each code times its scale, rounded
+/// once.
+#[test]
+fn a_matrix_in_binary16_is_each_product_rounded_once() {
+    let Some(r) = rig() else { return };
+    let mut rng = Rng::new(10);
+    let (rows, k) = (40, 1024);
+    let (_, quants, scales, values) = q8(&mut rng, rows * k);
+    let w = Dense::upload(&r.stream, &quants, &scales, rows, k).unwrap();
+    for some in [0..rows, 7..23] {
+        let mut out: CudaSlice<u16> = Cuda::alloc_zeros(&r.stream, some.len() * k).unwrap();
+        r.kernels
+            .dense_half(&r.stream, &w, some.clone(), &mut out)
+            .unwrap();
+        let got = Cuda::download(&r.stream, &out).unwrap();
+        let want = &values[some.start * k..some.end * k];
+        let want: Vec<u16> = want.iter().map(|&v| to_f16_bits(v)).collect();
+        assert!(got == want, "rows {some:?}");
     }
 }
 

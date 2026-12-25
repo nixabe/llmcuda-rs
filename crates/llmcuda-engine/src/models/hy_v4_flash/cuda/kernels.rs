@@ -1,8 +1,11 @@
 //! The kernels of one card, and a product by several matrices at once.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use cudarc::driver::{CudaSlice, CudaStream};
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use llmcuda_cuda::comm::Rank;
 use llmcuda_cuda::kernels::hgemm::{HalfWeight, HgemmKernels};
 use llmcuda_cuda::kernels::hy4::Hy4Kernels;
@@ -14,6 +17,7 @@ use llmcuda_model::{Hy4Config, ModelConfig};
 use super::scratch::{Acts, MAX_OUTPUTS};
 use super::share::Share;
 use super::{Res, err, experts_shape};
+use crate::device::cuda::library::{self, LibraryGemm};
 
 pub(super) struct Kernels {
     pub trunk: TrunkKernels,
@@ -22,6 +26,31 @@ pub(super) struct Kernels {
     gemm: HgemmKernels,
     /// On the card with the last layer.
     pub head: Option<LmHeadKernels>,
+}
+
+/// What the tensor-core products of a pass need beside their operands.
+pub(super) struct Products {
+    /// Partial sums.
+    partial: CudaSlice<f32>,
+    /// `None` where no pass is wide enough for it.
+    library: Option<LibraryGemm>,
+}
+
+impl Products {
+    /// For passes of up to `rows` rows: `partial` floats of partial sums, and
+    /// `dense` the shapes, rows by columns, of the Q8_0 matrices.
+    pub fn new(
+        stream: &Arc<CudaStream>,
+        partial: usize,
+        rows: usize,
+        dense: &[(usize, usize)],
+    ) -> Res<Self> {
+        let projections: Vec<_> = dense.iter().map(|&(n, k)| (n, k, 1)).collect();
+        Ok(Self {
+            partial: Cuda::alloc_zeros(stream, partial.max(1)).map_err(err)?,
+            library: LibraryGemm::new(stream, rows, &projections).map_err(err)?,
+        })
+    }
 }
 
 impl Kernels {
@@ -69,13 +98,13 @@ impl Kernels {
 
     /// The products of a pass's `x` by every matrix of `runs`: on the GEMV,
     /// all in one launch, for a pass of a few rows, and on the tensor cores,
-    /// a launch each, for a wider one.
+    /// one after another, for a wider one: by the library if it is wide.
     pub fn multiply(
         &self,
         stream: &Arc<CudaStream>,
         x: &Acts,
         runs: &mut [Run<'_>],
-        partial: &mut CudaSlice<f32>,
+        products: &mut Products,
         rows: usize,
     ) -> Res<()> {
         if rows <= GEMV_MAX_ROWS {
@@ -83,6 +112,19 @@ impl Kernels {
             return done.map_err(err);
         }
         for run in runs {
+            if let Some(library) = &mut products.library
+                && rows >= library::MIN_ROWS
+            {
+                let (w, k) = (run.w, run.w.k);
+                let half = |some: Range<usize>, to: &mut CudaSlice<u16>| {
+                    let done = self.trunk.dense_half(stream, w, some, to);
+                    done.map_err(|e| e.to_string())
+                };
+                library
+                    .project(stream, half, 1, &x.half, run.to, rows, w.rows, k)
+                    .map_err(err)?;
+                continue;
+            }
             let weight = HalfWeight::Q8_0 {
                 q: &run.w.quants,
                 scales: &run.w.scales,
@@ -93,7 +135,7 @@ impl Kernels {
                     weight,
                     &x.half,
                     run.to,
-                    Some(partial),
+                    Some(&mut products.partial),
                     rows,
                     run.w.rows,
                     run.w.k,
@@ -115,7 +157,7 @@ impl Kernels {
         w: &Floats,
         x: &Acts,
         to: &mut CudaSlice<f32>,
-        partial: &mut CudaSlice<f32>,
+        products: &mut Products,
         (n, k): (usize, usize),
         rows: usize,
     ) -> Res<()> {
@@ -125,7 +167,7 @@ impl Kernels {
                 exponent,
             } if rows > GEMV_MAX_ROWS => {
                 let weight = HalfWeight::Bf16 { bytes, exponent };
-                let partial = Some(partial);
+                let partial = Some(&mut products.partial);
                 self.gemm
                     .gemm(stream, weight, &x.half, to, partial, rows, n, k, n, false)
                     .map_err(err)

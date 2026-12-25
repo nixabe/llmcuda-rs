@@ -50,10 +50,11 @@ pub use cache::{
     HeadStack, OPEN_RING, OPEN_RING_BYTES, RowFormat, Slot, open_ring_reaches, pool_key_bytes,
     pool_key_place, slot_table, window_ring,
 };
+pub(in crate::kernels) use kernels::ExpandAt;
 pub use kernels::{Hy4Kernels, NARROW_ROWS};
 pub use layer::{
-    Hy4Limits, Hy4Scratch, IndexerInputs, IndexerWeights, LayerCaches, LayerWeights, PassView,
-    Reads,
+    AttentionOutput, Hy4Limits, Hy4Scratch, IndexerInputs, IndexerWeights, LayerCaches,
+    LayerWeights, PassView, Reads,
 };
 pub use pass::{Pass, Segment, window_starts};
 

@@ -26,14 +26,16 @@ mod rig;
 mod selection;
 
 use llmcuda_cuda::kernels::hy4::{
-    NARROW_ROWS, OPEN_RING, RowFormat, open_ring_reaches, pool_key_place, window_ring,
+    AttentionOutput, NARROW_ROWS, OPEN_RING, RowFormat, open_ring_reaches, pool_key_place,
+    window_ring,
 };
+use llmcuda_cuda::kernels::hy4_trunk::Activations;
 use llmcuda_kernels::f16::from_f16_bits;
 use llmcuda_kernels::hy4 as reference;
 use llmcuda_kernels::hy4::{INDEX_DIM, KEY, LATENT, SPARSE_BASE, WINDOW_BASE};
 use llmcuda_kernels::rng::Xorshift64Star;
 
-use gate::{Bound, HALF_ULP, LAYER, against_reference, errors, gate, stored_rows};
+use gate::{Bound, HALF_ULP, KERNEL, LAYER, against_reference, errors, gate, stored_rows};
 use rig::{EPS, HostWeights, Inputs, Layer, REACH, Rig, limits, rig};
 
 #[test]
@@ -269,6 +271,58 @@ fn a_sink_that_takes_everything_or_nothing() {
             }
             let what = format!("sink {sink}, sparse {sparse}");
             against_reference(&rig, &mut layer, &w, &x, at, rows, &what);
+        }
+    }
+}
+
+/// The output gate where the layer is given one, against the same pass
+/// without: in fp32, in binary16 and in both.
+#[test]
+fn the_output_gate_is_applied_where_there_is_one() {
+    let Some(rig) = rig() else { return };
+    let mut rng = Xorshift64Star::new(52);
+    for (heads, sparse) in [(64, false), (32, true)] {
+        let w = HostWeights::random(&mut rng, heads);
+        let x = Inputs::random(&mut rng, heads, 700, 6.0);
+        let ring = if sparse { 0 } else { window_ring(REACH, 80, 0) };
+        let l = limits(80, heads, 700);
+        let mut layer = Layer::new(&rig, &w, sparse, RowFormat::Half, ring, 700, 1, l);
+        fed(&rig, &mut layer, &x, 610, 80);
+        for rows in [1, 3, 40] {
+            let takes = [(&x, 0, 610, rows)];
+            let plain = layer.run(&rig, &takes);
+            let logits = rng.vec_f32(plain.len(), -8.0, 8.0);
+            let want: Vec<f32> = plain
+                .iter()
+                .zip(&logits)
+                .map(|(v, g)| v / (1.0 + (-g).exp()))
+                .collect();
+            let logits = rig.up(&logits);
+            let mut full = rig.up(&vec![f32::NAN; want.len()]);
+            let mut half = rig.up(&vec![0xffffu16; want.len()]);
+            for (to_full, to_half) in [(true, false), (false, true), (true, true)] {
+                let to = Activations {
+                    full: to_full.then_some(&mut full),
+                    half: to_half.then_some(&mut half),
+                };
+                let logits = Some(&logits);
+                layer.run_to(&rig, &takes, AttentionOutput { gate: logits, to });
+                let what = format!("{rows} gated rows, sparse {sparse}");
+                if to_full {
+                    // The sigmoid's own fp32 rounding.
+                    let bound = Bound {
+                        worst: 0.01,
+                        typical: 0.001,
+                    };
+                    gate(&what, &rig.down(&full), &want, bound);
+                }
+                if to_half {
+                    let got: Vec<f32> = rig.down(&half).into_iter().map(from_f16_bits).collect();
+                    gate(&format!("{what}, binary16"), &got, &want, KERNEL);
+                }
+                full = rig.up(&vec![f32::NAN; want.len()]);
+                half = rig.up(&vec![0xffffu16; want.len()]);
+            }
         }
     }
 }

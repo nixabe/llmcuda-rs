@@ -7,9 +7,9 @@ use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::device::{DeviceInfo, driver_available};
 use llmcuda_cuda::kernels::hy4::{
-    HeadStack, Hy4Kernels, Hy4Limits, Hy4Scratch, IndexerInputs, IndexerWeights, LayerCaches,
-    LayerWeights, OPEN_RING_BYTES, Pass, PassView, RowFormat, Segment, Slot, pool_key_bytes,
-    slot_table, window_starts,
+    AttentionOutput, HeadStack, Hy4Kernels, Hy4Limits, Hy4Scratch, IndexerInputs, IndexerWeights,
+    LayerCaches, LayerWeights, OPEN_RING_BYTES, Pass, PassView, RowFormat, Segment, Slot, WINDOW,
+    pool_key_bytes, slot_table, window_starts,
 };
 use llmcuda_kernels::hy4 as reference;
 use llmcuda_kernels::hy4::{INDEX_DIM, INDEX_HEADS, KEY, LATENT, NOPE, POOL, QUERY, VALUE};
@@ -234,7 +234,8 @@ pub struct DevicePass {
     pub q: CudaSlice<f32>,
     pub kv: CudaSlice<f32>,
     pub index: [CudaSlice<f32>; 3],
-    pub window_from: CudaSlice<i32>,
+    /// Where a window's start is not its length back, as past an image.
+    pub window_from: Option<CudaSlice<i32>>,
 }
 
 impl DevicePass {
@@ -271,6 +272,10 @@ impl DevicePass {
                 window_starts(&times, start, rows)
             })
             .collect();
+        let plain = takes.iter().flat_map(|&(_, _, start, rows)| {
+            (start..start + rows).map(|p| (p + 1).saturating_sub(WINDOW) as i32)
+        });
+        let plain = plain.eq(window_from.iter().copied());
         let rows = pass.rows();
         let turns = || Cuda::alloc_zeros::<f32>(&rig.stream, rows * 64).expect("turns");
         let (mut sparse_turns, mut window_turns) = (turns(), turns());
@@ -285,7 +290,7 @@ impl DevicePass {
             .expect("turns");
         Self {
             table: rig.up(pass.table()),
-            window_from: rig.up(&window_from),
+            window_from: (!plain).then(|| rig.up(&window_from)),
             pass,
             sparse_turns,
             window_turns,
@@ -302,7 +307,7 @@ impl DevicePass {
     pub fn view(&self) -> PassView<'_> {
         let turns = (&self.sparse_turns, &self.window_turns);
         PassView {
-            window_from: Some(&self.window_from),
+            window_from: self.window_from.as_ref(),
             ..PassView::new(&self.pass, &self.table, turns.0, turns.1)
         }
     }
@@ -386,9 +391,19 @@ impl Layer {
 
     /// The layer over a pass: `[rows][heads * 256]`.
     pub fn run(&mut self, rig: &Rig, takes: &[Take]) -> Vec<f32> {
+        let mut out = rig.up(&vec![f32::NAN; self.outputs(takes)]);
+        self.run_to(rig, takes, &mut out);
+        rig.down(&out)
+    }
+
+    /// Elements of a pass's output.
+    pub fn outputs(&self, takes: &[Take]) -> usize {
+        takes.iter().map(|t| t.3).sum::<usize>() * self.heads * VALUE
+    }
+
+    /// The layer over a pass, to `out`.
+    pub fn run_to<'a>(&mut self, rig: &Rig, takes: &[Take], out: impl Into<AttentionOutput<'a>>) {
         let x = DevicePass::new(rig, takes);
-        let len = x.pass.rows() * self.heads * VALUE;
-        let mut out = rig.up(&vec![f32::NAN; len]);
         let caches = self.caches(rig);
         let (pass, w) = (x.view(), self.weights.layer());
         let (stream, scratch) = (&rig.stream, &mut self.scratch);
@@ -403,14 +418,13 @@ impl Layer {
                 &x.kv,
                 &x.indexer(),
                 scratch,
-                &mut out,
+                out,
             )
         } else {
             rig.kernels
-                .window_layer(stream, &pass, &caches, &w, &x.q, &x.kv, scratch, &mut out)
+                .window_layer(stream, &pass, &caches, &w, &x.q, &x.kv, scratch, out)
         }
         .expect("the layer runs");
-        rig.down(&out)
     }
 
     /// Caches alone, as a pass whose output nobody reads would leave them.

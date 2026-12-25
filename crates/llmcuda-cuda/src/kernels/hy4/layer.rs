@@ -6,13 +6,14 @@ use std::sync::Arc;
 use cudarc::driver::{CudaSlice, CudaStream};
 use llmcuda_backend::{Backend, DeviceAddress};
 
-use super::kernels::{AttendAt, Hy4Kernels, PARTIAL, splits};
+use super::kernels::{AttendAt, ExpandAt, Hy4Kernels, splits};
 use super::select::score_stride;
 use super::{
     HeadStack, Hy4Error, INDEX_DIM, LATENT, PICKS, POOL, Pass, QUERY, ROPE, RowFormat, VALUE,
     WINDOW, need,
 };
 use crate::backend::Cuda;
+use crate::kernels::hy4_trunk::Activations;
 
 /// A pass on the device. Every layer reads the same one.
 pub struct PassView<'a> {
@@ -107,6 +108,26 @@ pub struct IndexerInputs<'a> {
     pub weights: &'a CudaSlice<f32>,
 }
 
+/// Where a layer's attention goes, `[rows][heads][256]`: what `v_b` makes of
+/// it, or that through the output gate.
+pub struct AttentionOutput<'a> {
+    /// The gate's projection, `[rows][heads][256]`; the output is multiplied
+    /// by its sigmoid.
+    pub gate: Option<&'a CudaSlice<f32>>,
+    pub to: Activations<'a>,
+}
+
+/// In fp32, and not gated.
+impl<'a> From<&'a mut CudaSlice<f32>> for AttentionOutput<'a> {
+    fn from(out: &'a mut CudaSlice<f32>) -> Self {
+        let to = Activations {
+            full: Some(out),
+            half: None,
+        };
+        Self { gate: None, to }
+    }
+}
+
 /// What a device's scratch is sized for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Hy4Limits {
@@ -138,8 +159,12 @@ impl Hy4Limits {
 pub struct Hy4Scratch {
     limits: Hy4Limits,
     absorbed: CudaSlice<u16>,
+    /// `[rows][heads][splits][512]` of the last read, and how many splits it
+    /// was in.
     latent: CudaSlice<u16>,
-    part: CudaSlice<f32>,
+    splits: usize,
+    /// `[rows][heads][splits][4]`, for more than one.
+    tops: CudaSlice<f32>,
     scores: CudaSlice<f32>,
     /// `[rows][511]`: what the last sparse layer's rows read.
     pub picks: CudaSlice<i32>,
@@ -150,20 +175,20 @@ impl Hy4Scratch {
     pub fn new(stream: &Arc<CudaStream>, limits: Hy4Limits) -> Result<Self, Hy4Error> {
         let slice = limits.slice.min(limits.rows).max(1);
         let limits = Hy4Limits { slice, ..limits };
-        let wide = slice * limits.heads * LATENT;
-        let part = (1..=limits.rows.min(72))
-            .flat_map(|rows| [true, false].map(|w| (rows, splits(rows, w))))
-            .filter(|&(_, splits)| splits > 1)
-            .map(|(rows, splits)| rows.min(slice) * limits.heads * splits * PARTIAL)
+        // The most splits any run is in, over a layer's heads.
+        let read = (1..=limits.rows.min(72))
+            .map(|rows| rows.min(slice) * splits(rows, false).max(splits(rows, true)))
             .max()
-            .unwrap_or(1);
+            .map_or(slice, |splits| splits.max(slice))
+            * limits.heads;
         let stride = score_stride(limits.positions / POOL).max(8);
         let scores = (limits.score_bytes / 4).clamp(stride, stride * limits.rows.max(1));
         Ok(Self {
             limits,
-            absorbed: Cuda::alloc_zeros(stream, wide)?,
-            latent: Cuda::alloc_zeros(stream, wide)?,
-            part: Cuda::alloc_zeros(stream, part)?,
+            absorbed: Cuda::alloc_zeros(stream, slice * limits.heads * LATENT)?,
+            latent: Cuda::alloc_zeros(stream, read * LATENT)?,
+            splits: 1,
+            tops: Cuda::alloc_zeros(stream, read * 4)?,
             scores: Cuda::alloc_zeros(stream, scores)?,
             picks: Cuda::alloc_zeros(stream, limits.rows * PICKS)?,
         })
@@ -185,18 +210,18 @@ impl Hy4Scratch {
     /// Device bytes it holds.
     pub fn bytes(&self) -> usize {
         (self.absorbed.len() + self.latent.len()) * 2
-            + (self.part.len() + self.scores.len() + self.picks.len()) * 4
+            + (self.tops.len() + self.scores.len() + self.picks.len()) * 4
     }
 }
 
 impl Hy4Kernels {
     /// A window layer's attention: append the pass's cache rows, then
-    /// `[rows][heads][256]` to `out`, what the output gate multiplies.
+    /// `[rows][heads][256]` to `out`.
     ///
     /// `q` is `q_b`'s output, `[rows][heads][256]`, `kv` `kv_a`'s,
     /// `[rows][576]`; neither is rotated or normalized.
     #[allow(clippy::too_many_arguments)]
-    pub fn window_layer(
+    pub fn window_layer<'a>(
         &self,
         stream: &Arc<CudaStream>,
         pass: &PassView,
@@ -205,17 +230,18 @@ impl Hy4Kernels {
         q: &CudaSlice<f32>,
         kv: &CudaSlice<f32>,
         scratch: &mut Hy4Scratch,
-        out: &mut CudaSlice<f32>,
+        out: impl Into<AttentionOutput<'a>>,
     ) -> Result<(), Hy4Error> {
+        let mut out = out.into();
         let turns = pass.window_turns;
         self.append(stream, pass, turns, caches, kv, w.kv_norm, w.eps)?;
-        self.read(stream, pass, turns, caches, w, q, scratch, out, WINDOW)
+        self.read(stream, pass, turns, caches, w, q, scratch, &mut out, WINDOW)
     }
 
     /// A sparse layer's: as [`Self::window_layer`], with the indexer's
     /// update and selection before the read.
     #[allow(clippy::too_many_arguments)]
-    pub fn sparse_layer(
+    pub fn sparse_layer<'a>(
         &self,
         stream: &Arc<CudaStream>,
         pass: &PassView,
@@ -226,14 +252,15 @@ impl Hy4Kernels {
         kv: &CudaSlice<f32>,
         x: &IndexerInputs,
         scratch: &mut Hy4Scratch,
-        out: &mut CudaSlice<f32>,
+        out: impl Into<AttentionOutput<'a>>,
     ) -> Result<(), Hy4Error> {
+        let mut out = out.into();
         let turns = pass.sparse_turns;
         self.append(stream, pass, turns, caches, kv, w.kv_norm, w.eps)?;
         self.update_pools(stream, pass, caches, ix, x.keys)?;
         let (scores, picks) = (&mut scratch.scores, &mut scratch.picks);
         self.select(stream, pass, caches, x, scores, picks)?;
-        self.read(stream, pass, turns, caches, w, q, scratch, out, 0)
+        self.read(stream, pass, turns, caches, w, q, scratch, &mut out, 0)
     }
 
     /// Queries into the latent, the attention, and out of the latent.
@@ -247,7 +274,7 @@ impl Hy4Kernels {
         w: &LayerWeights,
         q: &CudaSlice<f32>,
         scratch: &mut Hy4Scratch,
-        out: &mut CudaSlice<f32>,
+        out: &mut AttentionOutput,
         window: usize,
     ) -> Result<(), Hy4Error> {
         let slice = scratch.limits.slice;
@@ -313,34 +340,47 @@ impl Hy4Kernels {
                 None => DeviceAddress::from_raw(0),
             },
             out: Cuda::address(&scratch.latent, stream),
+            tops: Cuda::address(&scratch.tops, stream),
             heads,
             rows: run.len(),
             pass_rows: pass.rows,
         };
-        self.attend_at(
-            stream,
-            &at,
-            caches,
-            w.sinks,
-            &mut scratch.part,
-            reads.window,
-        )
+        scratch.splits = self.attend_at(stream, &at, caches, w.sinks, reads.window)?;
+        Ok(())
     }
 
-    /// Its last: `v_b` over what the heads read.
+    /// Its last: `v_b` over what the heads read, and the output gate.
     pub fn expand(
         &self,
         stream: &Arc<CudaStream>,
         w: &LayerWeights,
         scratch: &Hy4Scratch,
-        out: &mut CudaSlice<f32>,
+        out: &mut AttentionOutput,
         run: Range<usize>,
     ) -> Result<(), Hy4Error> {
         let heads = scratch.fits(w, &run)?;
-        need("attention output", out.len(), run.end * heads * VALUE)?;
-        let from = Cuda::address(&scratch.latent, stream);
-        let to = Cuda::address(out, stream).element::<f32>(run.start * heads * VALUE);
-        self.expand_at(stream, w.v_b, from, to, run.len())
+        let (from, to) = (run.start * heads * VALUE, run.end * heads * VALUE);
+        let mut at = ExpandAt {
+            latent: Cuda::address(&scratch.latent, stream),
+            tops: Cuda::address(&scratch.tops, stream),
+            splits: scratch.splits,
+            gate: DeviceAddress::from_raw(0),
+            full: DeviceAddress::from_raw(0),
+            half: DeviceAddress::from_raw(0),
+        };
+        if let Some(gate) = out.gate {
+            need("output gate", gate.len(), to)?;
+            at.gate = Cuda::address(gate, stream).element::<f32>(from);
+        }
+        if let Some(full) = &out.to.full {
+            need("attention output", full.len(), to)?;
+            at.full = Cuda::address(full, stream).element::<f32>(from);
+        }
+        if let Some(half) = &out.to.half {
+            need("attention output in binary16", half.len(), to)?;
+            at.half = Cuda::address(half, stream).element::<u16>(from);
+        }
+        self.expand_at(stream, w.v_b, &at, run.len())
     }
 }
 

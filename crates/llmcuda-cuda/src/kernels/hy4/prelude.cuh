@@ -55,6 +55,20 @@ __device__ __forceinline__ unsigned hy_pack(float lo, float hi) {
     return (unsigned)hy_f2h(lo) | ((unsigned)hy_f2h(hi) << 16);
 }
 
+// Two numbers within HY_FIXED of zero as sixteen bits each, to the nearest
+// whole one: what a split read, in steps of its largest element over
+// HY_FIXED. A split's mean is of fewer keys than the whole and so larger, and
+// in binary16 their rounding was more than all other of a layer's together.
+#define HY_FIXED 32767.0f
+#define HY_FIXED_ZERO 8421376.0f
+__device__ __forceinline__ unsigned hy_fix(float a, float b) {
+    const unsigned x = __float_as_uint(a + HY_FIXED_ZERO), y = __float_as_uint(b + HY_FIXED_ZERO);
+    return (x & 0xffffu) | (y << 16);
+}
+__device__ __forceinline__ float hy_unfix(unsigned half) {
+    return __uint_as_float(0x4b000000u | half) - HY_FIXED_ZERO;
+}
+
 // Four int8 to two binary16 pairs times the binary16 scale in both halves of
 // `s2`: `hg_dequant4` of the fp16 GEMM, the one rounding that of q * d.
 __device__ __forceinline__ void hy_q8x4(unsigned q, unsigned s2, unsigned& lo, unsigned& hi) {

@@ -6,11 +6,12 @@ use cudarc::driver::{CudaSlice, CudaStream};
 use llmcuda_backend::{Backend, Element};
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::hy4::{
-    HeadStack, Hy4Error, Hy4Kernels, Hy4Limits, Hy4Scratch, INDEX_DIM, INDEX_HEADS, IndexerInputs,
-    IndexerWeights, LATENT, LayerCaches, LayerWeights, NOPE, OPEN_RING_BYTES, POOL, Pass, PassView,
-    QUERY, ROPE, ROW, RowFormat, Segment, Slot, VALUE, WINDOW, pool_key_bytes, slot_table,
-    window_ring,
+    AttentionOutput, HeadStack, Hy4Error, Hy4Kernels, Hy4Limits, Hy4Scratch, INDEX_DIM,
+    INDEX_HEADS, IndexerInputs, IndexerWeights, LATENT, LayerCaches, LayerWeights, NARROW_ROWS,
+    NOPE, OPEN_RING_BYTES, POOL, Pass, PassView, QUERY, ROPE, ROW, RowFormat, Segment, Slot, VALUE,
+    WINDOW, pool_key_bytes, slot_table, window_ring,
 };
+use llmcuda_cuda::kernels::hy4_trunk::Activations;
 
 use super::Failure;
 
@@ -59,6 +60,9 @@ pub struct Case {
     pub rounds: usize,
     /// Layers with weights and caches of their own.
     pub layers: usize,
+    /// Whether the output goes through a gate, and in a pass of more than
+    /// [`NARROW_ROWS`] rows to binary16, as in a forward.
+    pub gated: bool,
 }
 
 /// Positions, and pools, between where two layers' caches of a sequence
@@ -100,7 +104,26 @@ pub struct Rig {
 pub struct Outputs {
     pub scratch: Hy4Scratch,
     pub scores: CudaSlice<f32>,
-    pub out: CudaSlice<f32>,
+    pub out: Written,
+}
+
+/// A layer's output and its gate.
+pub struct Written {
+    full: Option<CudaSlice<f32>>,
+    half: Option<CudaSlice<u16>>,
+    gate: Option<CudaSlice<f32>>,
+}
+
+impl Written {
+    pub fn to(&mut self) -> AttentionOutput<'_> {
+        AttentionOutput {
+            gate: self.gate.as_ref(),
+            to: Activations {
+                full: self.full.as_mut(),
+                half: self.half.as_mut(),
+            },
+        }
+    }
 }
 
 impl Rig {
@@ -255,7 +278,20 @@ impl Rig {
         Ok(Outputs {
             scratch: Hy4Scratch::new(stream, limits)?,
             scores: Cuda::alloc_zeros(stream, scores)?,
-            out: Cuda::alloc_zeros(stream, c.rows * c.heads * VALUE)?,
+            out: {
+                let len = c.rows * c.heads * VALUE;
+                let half = c.gated && c.rows > NARROW_ROWS;
+                Written {
+                    full: (!half)
+                        .then(|| Cuda::alloc_zeros(stream, len))
+                        .transpose()?,
+                    half: half.then(|| Cuda::alloc_zeros(stream, len)).transpose()?,
+                    gate: c
+                        .gated
+                        .then(|| Cuda::alloc_zeros(stream, len))
+                        .transpose()?,
+                }
+            },
         })
     }
 
@@ -310,7 +346,7 @@ impl Rig {
         to: &mut Outputs,
     ) -> Result<(), Hy4Error> {
         let (view, caches, w) = (self.view(), self.caches(stream, layer), self.weights(layer));
-        let (q, kv, scratch, out) = (&self.q, &self.kv, &mut to.scratch, &mut to.out);
+        let (q, kv, scratch, out) = (&self.q, &self.kv, &mut to.scratch, to.out.to());
         if self.sparse {
             let (ix, x) = self.indexer(layer);
             k.sparse_layer(stream, &view, &caches, &w, &ix, q, kv, &x, scratch, out)

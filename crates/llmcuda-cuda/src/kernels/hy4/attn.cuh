@@ -5,16 +5,15 @@
 // and a cache row is loaded once for all of them. A block is one position,
 // U sixteens of its heads, and a run of what it reads.
 //
-// What a position reads is a list of pools — four consecutive cache rows —
-// and a mask at its ends. A window is a run of them whose first is cut at
-// the window's edge, `window` positions back or where `from` says; a sparse
-// layer's is its picks and then its own pool;
-// both are cut after the position itself. A tile is two pools, eight rows.
+// What a position reads is a list of cache rows cut after the position
+// itself: a window's are consecutive, from `window` positions back or where
+// `from` says; a sparse layer's are its picks', four a pool, and then its own
+// pool's. A tile is eight rows of the list.
 //
 // Eight warps, each owning 64 of a row's 512 latent elements and 8 of its 64
 // key ones for the whole walk: its share of the queries and of the output
 // sums stay in registers, and so do the keys of a step, which it loaded
-// during the step before. A step is HY_ATTN_TILES tiles:
+// during the step before. A step is T tiles, for U sixteens of heads:
 //
 //   products   each warp's part of `Q K^T`, left in shared memory;
 //   weights    a warp a (tile, sixteen heads): the eight parts summed, the
@@ -27,43 +26,35 @@
 //
 // Scores, their softmax and every sum are fp32; queries, cache rows and the
 // weights enter the products as binary16.
+//
+// Eight warps weigh T U = 8 tiles of products a step: four for each of 32
+// heads where a pass has rows enough to fill the card, eight for 16 heads
+// where it has not, which is a narrow pass's whole split in one step.
 #define HY_ATTN_WARPS 8
-#define HY_ATTN_TILES 4
 
-// The pools a row reads.
+// The cache rows a pass row reads: `count` from `first`, or its picks' and
+// then its own pool's.
 struct HyReads {
     const int* picks;
-    int first, count, own, lowest, last;
+    int first, count, last;
 
-    __device__ __forceinline__ int pool(int n) const {
-        if (!picks) return first + n;
-        return n < count - 1 ? picks[n] : own;
-    }
-    // Whether the row sees a member of its n-th pool. The pools of a list
-    // are whole, but for its own.
-    __device__ __forceinline__ bool sees(int n, int member) const {
-        if (n >= count) return false;
-        const int j = (picks ? 0 : (first + n) * 4) + member;
-        return n < count - 1 ? picks || j >= lowest
-                             : own * 4 + member <= last && own * 4 + member >= lowest;
-    }
+    // The pool of the list's n-th four.
+    __device__ __forceinline__ int pool(int n) const { return n < HY_PICKS ? picks[n] : last >> 2; }
 };
 
 // `from`, where there is one, is the first position a window layer's row
 // reads.
 __device__ __forceinline__ HyReads hy_reads(int p, int window, const int* from, const int* picks) {
     HyReads k;
-    k.own = p >> 2;
     k.last = p;
-    k.lowest = window > 0 && p + 1 > window ? p + 1 - window : 0;
-    if (window > 0 && from) k.lowest = *from;
-    k.first = k.lowest >> 2;
     k.picks = 0;
-    k.count = k.own - k.first + 1;
+    k.first = window > 0 && p + 1 > window ? p + 1 - window : 0;
+    if (window > 0 && from) k.first = *from;
+    k.count = p + 1 - k.first;
     // A row that sees no more pools than it may keep reads them all.
-    if (window == 0 && k.own > HY_PICKS) {
+    if (window == 0 && (p >> 2) > HY_PICKS) {
         k.picks = picks;
-        k.count = HY_PICKS + 1;
+        k.count = HY_PICKS * 4 + (p & 3) + 1;
     }
     return k;
 }
@@ -91,10 +82,8 @@ template <>
 struct HyLoaded<false> {
     HyShare v;
 
-    __device__ __forceinline__ void load(
-        const unsigned char* cache, long long pool, int member, int warp, int t
-    ) {
-        const unsigned char* row = cache + (pool * 4 + member) * (HY_KEY * 2);
+    __device__ __forceinline__ void load(const unsigned char* cache, int at, int warp, int t) {
+        const unsigned char* row = cache + (long long)at * (HY_KEY * 2);
         const uint4* p = (const uint4*)(row + warp * 128 + 32 * t);
         v.a = p[0];
         v.b = p[1];
@@ -108,10 +97,9 @@ struct HyLoaded<true> {
     uint4 q;
     unsigned scale, key, key_scale;
 
-    __device__ __forceinline__ void load(
-        const unsigned char* cache, long long pool, int member, int warp, int t
-    ) {
-        const unsigned char* base = cache + pool * HY_Q8_POOL;
+    __device__ __forceinline__ void load(const unsigned char* cache, int at, int warp, int t) {
+        const int member = at & 3;
+        const unsigned char* base = cache + (long long)(at >> 2) * HY_Q8_POOL;
         const unsigned short* scales = (const unsigned short*)(base + HY_Q8_SCALES);
         q = *(const uint4*)(base + member * HY_KEY + warp * 64 + 16 * t);
         scale = scales[(warp * 2 + (t >> 1)) * 4 + member];
@@ -155,26 +143,27 @@ __device__ __forceinline__ void hy_turn_keys(const HyShare& k, uint4& even, uint
 // `absorbed`: `[rows][heads][512]` binary16, `k_b`'s output. `q`:
 // `[rows][heads][256]` fp32, `q_b`'s, whose last 64 are turned here.
 //
-// With one split `out` is `[rows][heads][512]` binary16, normalized. With
-// more, `part` is `[rows][heads][splits][514]` fp32: a split's maximum, its
-// sum of weights and its unnormalized output, for `hy4_attn_merge`. The sink
-// is in the first split's.
+// `out` is `[rows][heads][splits][512]`: what each split of a row's keys
+// reads, in binary16 where there is one. Where there are more they are
+// `hy_fix`'s, not normalized, for `hy4_expand` to put together, and `tops`
+// `[rows][heads][splits]` has a split's largest score, its sum of weights and
+// the size of a step. The sink is in the first split's.
 //
 // grid: (ceil(heads / 16U), rows, splits). block: 256 threads.
-template <int U, bool Q8>
+template <int U, int T, bool Q8>
 __device__ __forceinline__ void hy4_attn(
     const unsigned short* __restrict__ absorbed, const float* __restrict__ q,
     const float2* __restrict__ turns, const int4* __restrict__ rows,
     const unsigned long long* __restrict__ slots, const int* __restrict__ picks,
     const int* __restrict__ from, const float* __restrict__ sinks,
-    unsigned short* __restrict__ out, float* __restrict__ part, int heads, int window, int ring
+    unsigned short* __restrict__ out, float4* __restrict__ tops,
+    int heads, int window, int ring
 ) {
-    __shared__ float4 products[HY_ATTN_WARPS][HY_ATTN_TILES][U][32];
-    __shared__ uint2 weights[HY_ATTN_TILES][U][32];
-    __shared__ float tops[HY_ATTN_TILES][16 * U];
-    // The pools of the run: a place in the cache, and in the top four bits
-    // the members the row sees.
-    __shared__ unsigned listed[HY_PICKS + 1 + 2 * HY_ATTN_TILES];
+    __shared__ float4 products[HY_ATTN_WARPS][T][U][32];
+    __shared__ uint2 weights[T][U][32];
+    __shared__ float highest[T][16 * U];
+    // The pools of a run of picks.
+    __shared__ int listed[HY_PICKS + 1];
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int g = lane >> 2, t = lane & 3;
     const int row = blockIdx.y, split = blockIdx.z, splits = gridDim.z;
@@ -183,7 +172,6 @@ __device__ __forceinline__ void hy4_attn(
     const HyReads reads =
         hy_reads(r.x, window, from ? from + row : 0, picks + (long long)row * HY_PICKS);
     const unsigned char* cache = (const unsigned char*)slots[r.y * 3];
-    const int size = ring >> 2;
     const long long at = (long long)row * heads;
 
     // Heads 16u + g and 16u + 8 + g of the block. One past the last is the
@@ -215,46 +203,47 @@ __device__ __forceinline__ void hy4_attn(
     // `total` is their weights over the steps, by tile and not by warp, so
     // that a head's have one order of summation in any block.
     const int mi = warp / U, mu = warp % U;
-    const bool weighs = warp < HY_ATTN_TILES * U;
+    const bool weighs = warp < T * U;
     float total[2] = {0.0f, 0.0f};
 
-    const int tiles = (reads.count + 1) >> 1;
+    const int tiles = (reads.count + 7) >> 3;
     const int share = (tiles + splits - 1) / splits;
     const int end = min(tiles, (split + 1) * share);
-    // Past the end of the list, and for a member the row does not see, a lane
-    // has the row's own: it is there, and gets no weight.
-    const int from_n = 2 * split * share, held = 2 * (end - split * share);
+    // The run, `[from_n, to_n)` of the list; none where the row has less.
+    const int from_n = split * share * 8, to_n = min(end * 8, reads.count);
+    if (reads.picks) {
 #pragma unroll
-    for (int j = 0; j < 3; ++j) {
-        const int e = threadIdx.x + j * HY_ATTN_WARPS * 32, n = from_n + e;
-        if (e >= HY_PICKS + 1 + 2 * HY_ATTN_TILES || e >= held + 2 * HY_ATTN_TILES) break;
-        const bool live = e < held && n < reads.count;
-        const int pool = live ? reads.pool(n) : reads.own;
-        unsigned seen = 0u;
-#pragma unroll
-        for (int m = 0; m < 4; ++m) seen |= (unsigned)(live && reads.sees(n, m)) << m;
-        listed[e] = (unsigned)(size > 0 ? pool % size : pool) | (seen << 28);
+        for (int j = 0; j < 2; ++j) {
+            const int e = threadIdx.x + j * HY_ATTN_WARPS * 32, n = (from_n >> 2) + e;
+            if (n * 4 < to_n) listed[e] = reads.pool(n);
+        }
+        __syncthreads();
     }
-    __syncthreads();
-    const auto load = [&](HyLoaded<Q8>& k, int e) {
-        const unsigned p = listed[e + (g >> 2)];
-        const bool seen = (p >> (28 + (g & 3))) & 1u;
-        k.load(cache, p & 0x0fffffffu, seen ? g & 3 : reads.last & 3, warp, t);
+    // Where the ring has the row's first; the rest are less than a turn on.
+    const int start = ring > 0 ? reads.first % ring : reads.first;
+    const auto load = [&](HyLoaded<Q8>& k, int tile) {
+        // Past the end of the run a lane has its last again: it is there, and
+        // gets no weight.
+        const int n = min(tile * 8 + g, to_n - 1);
+        int at = start + n;
+        if (reads.picks) at = listed[(n - from_n) >> 2] * 4 + (n & 3);
+        else if (ring > 0 && at >= ring) at -= ring;
+        k.load(cache, at, warp, t);
     };
-    HyLoaded<Q8> next[HY_ATTN_TILES];
+    HyLoaded<Q8> next[T];
+    if (from_n < to_n)
 #pragma unroll
-    for (int i = 0; i < HY_ATTN_TILES; ++i) load(next[i], 2 * i);
-    for (int s0 = split * share; s0 < end; s0 += HY_ATTN_TILES) {
-        HyShare k[HY_ATTN_TILES];
+        for (int i = 0; i < T; ++i) load(next[i], split * share + i);
+    for (int s0 = split * share; s0 < end; s0 += T) {
+        HyShare k[T];
 #pragma unroll
-        for (int i = 0; i < HY_ATTN_TILES; ++i) k[i] = next[i].share();
-        const int e0 = 2 * s0 - from_n;
-        if (s0 + HY_ATTN_TILES < end)
+        for (int i = 0; i < T; ++i) k[i] = next[i].share();
+        if (s0 + T < end)
 #pragma unroll
-            for (int i = 0; i < HY_ATTN_TILES; ++i) load(next[i], e0 + 2 * (HY_ATTN_TILES + i));
-        float d[HY_ATTN_TILES][U][4];
+            for (int i = 0; i < T; ++i) load(next[i], s0 + T + i);
+        float d[T][U][4];
 #pragma unroll
-        for (int i = 0; i < HY_ATTN_TILES; ++i)
+        for (int i = 0; i < T; ++i)
 #pragma unroll
             for (int u = 0; u < U; ++u)
 #pragma unroll
@@ -262,12 +251,12 @@ __device__ __forceinline__ void hy4_attn(
 #pragma unroll
         for (int s = 0; s < 9; ++s)
 #pragma unroll
-            for (int i = 0; i < HY_ATTN_TILES; ++i)
+            for (int i = 0; i < T; ++i)
 #pragma unroll
                 for (int u = 0; u < U; ++u)
                     hy_mma(d[i][u], qk[2 * u][s], qk[2 * u + 1][s], k[i].pair(s));
 #pragma unroll
-        for (int i = 0; i < HY_ATTN_TILES; ++i)
+        for (int i = 0; i < T; ++i)
 #pragma unroll
             for (int u = 0; u < U; ++u)
                 products[warp][i][u][lane] = make_float4(d[i][u][0], d[i][u][1], d[i][u][2], d[i][u][3]);
@@ -284,8 +273,8 @@ __device__ __forceinline__ void hy4_attn(
                 sum.z += part.z;
                 sum.w += part.w;
             }
-            const unsigned seen = listed[e0 + 2 * mi + (t >> 1)] >> (28 + ((2 * t) & 3));
-            const bool x = seen & 1u, y = seen & 2u;
+            const int n = (s0 + mi) * 8 + 2 * t;
+            const bool x = n < to_n, y = n + 1 < to_n;
             sc[0] = x ? sum.x * HY_SCALE : HY_LOWEST;
             sc[1] = y ? sum.y * HY_SCALE : HY_LOWEST;
             sc[2] = x ? sum.z * HY_SCALE : HY_LOWEST;
@@ -297,8 +286,8 @@ __device__ __forceinline__ void hy4_attn(
                 b = fmaxf(b, __shfl_xor_sync(0xffffffff, b, off));
             }
             if (t == 0) {
-                tops[mi][16 * mu + g] = a;
-                tops[mi][16 * mu + 8 + g] = b;
+                highest[mi][16 * mu + g] = a;
+                highest[mi][16 * mu + 8 + g] = b;
             }
         }
         __syncthreads();
@@ -309,7 +298,7 @@ __device__ __forceinline__ void hy4_attn(
         for (int i = 0; i < 2 * U; ++i) {
             float now = top[i];
 #pragma unroll
-            for (int n = 0; n < HY_ATTN_TILES; ++n) now = fmaxf(now, tops[n][8 * i + g]);
+            for (int n = 0; n < T; ++n) now = fmaxf(now, highest[n][8 * i + g]);
             raised |= now > top[i];
             fade[i] = __expf(top[i] - now);
             top[i] = now;
@@ -342,7 +331,7 @@ __device__ __forceinline__ void hy4_attn(
                 }
         }
 #pragma unroll
-        for (int i = 0; i < HY_ATTN_TILES; ++i) {
+        for (int i = 0; i < T; ++i) {
             uint4 va, vb;
             hy_turn_keys(k[i], va, vb);
             uint2 a[U];
@@ -360,7 +349,23 @@ __device__ __forceinline__ void hy4_attn(
     }
     __syncthreads();
 
+    // The sum of a head's weights, tile by tile, and the size of the largest
+    // element of each warp's share of its output.
     float* sums = (float*)products;
+    float* sizes = sums + T * 16 * U;
+    if (splits > 1)
+#pragma unroll
+        for (int i = 0; i < 2 * U; ++i) {
+            float most = 0.0f;
+#pragma unroll
+            for (int m = 0; m < 8; ++m)
+#pragma unroll
+                for (int j = 0; j < 2; ++j)
+                    most = fmaxf(most, fabsf(acc[i >> 1][m][2 * (i & 1) + j]));
+            most = fmaxf(most, __shfl_xor_sync(0xffffffff, most, 1));
+            most = fmaxf(most, __shfl_xor_sync(0xffffffff, most, 2));
+            if (t == 0) sizes[warp * 16 * U + 8 * i + g] = most;
+        }
     if (weighs)
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
@@ -373,6 +378,7 @@ __device__ __forceinline__ void hy4_attn(
 #pragma unroll
     for (int i = 0; i < 2 * U; ++i) {
         float s = sums[t * 16 * U + 8 * i + g];
+        if (T == 8) s += sums[(t + 4) * 16 * U + 8 * i + g];
         s += __shfl_xor_sync(0xffffffff, s, 1);
         s += __shfl_xor_sync(0xffffffff, s, 2);
         const int h = h0 + 8 * i + g;
@@ -381,9 +387,9 @@ __device__ __forceinline__ void hy4_attn(
         const int e = warp * 64 + 16 * t;
         const float(*a)[4] = acc[i >> 1];
         const int c = 2 * (i & 1);
+        uint4* o = (uint4*)(out + ((at + h) * splits + split) * HY_LATENT + e);
         if (splits == 1) {
             const float inv = 1.0f / s;
-            uint4* o = (uint4*)(out + (at + h) * HY_LATENT + e);
 #pragma unroll
             for (int j = 0; j < 2; ++j)
                 o[j] = make_uint4(hy_pack(a[0][c + j] * inv, a[1][c + j] * inv),
@@ -391,62 +397,34 @@ __device__ __forceinline__ void hy4_attn(
                                   hy_pack(a[4][c + j] * inv, a[5][c + j] * inv),
                                   hy_pack(a[6][c + j] * inv, a[7][c + j] * inv));
         } else {
-            float* o = part + ((at + h) * splits + split) * (HY_LATENT + 2);
-            if (warp == 0 && t == 0) {
-                o[0] = top[i];
-                o[1] = s;
-            }
+            float most = 0.0f;
 #pragma unroll
-            for (int m = 0; m < 8; m += 2) {
-                // Two past a multiple of sixteen bytes.
-                *(float2*)(o + 2 + e + m) = make_float2(a[m][c], a[m + 1][c]);
-                *(float2*)(o + 10 + e + m) = make_float2(a[m][c + 1], a[m + 1][c + 1]);
-            }
+            for (int w = 0; w < HY_ATTN_WARPS; ++w)
+                most = fmaxf(most, sizes[w * 16 * U + 8 * i + g]);
+            const float step = most * (1.0f / HY_FIXED), inv = most > 0.0f ? 1.0f / step : 0.0f;
+            if (warp == 0 && t == 0)
+                tops[(at + h) * splits + split] = make_float4(top[i], s, step, 0.0f);
+#pragma unroll
+            for (int j = 0; j < 2; ++j)
+                o[j] = make_uint4(hy_fix(a[0][c + j] * inv, a[1][c + j] * inv),
+                                  hy_fix(a[2][c + j] * inv, a[3][c + j] * inv),
+                                  hy_fix(a[4][c + j] * inv, a[5][c + j] * inv),
+                                  hy_fix(a[6][c + j] * inv, a[7][c + j] * inv));
         }
     }
 }
 
-#define HY_ATTN_ENTRY(name, U, Q8)                                                          \
+#define HY_ATTN_ENTRY(name, U, T, Q8)                                                       \
     extern "C" __global__ void __launch_bounds__(HY_ATTN_WARPS * 32) name(                  \
         const unsigned short* absorbed, const float* q, const float2* turns,                \
         const int4* rows, const unsigned long long* slots, const int* picks,                \
-        const int* from, const float* sinks, unsigned short* out, float* part, int heads,   \
-        int window, int ring                                                                \
+        const int* from, const float* sinks, unsigned short* out, float4* tops,             \
+        int heads, int window, int ring                                                     \
     ) {                                                                                     \
-        hy4_attn<U, Q8>(absorbed, q, turns, rows, slots, picks, from, sinks, out, part,     \
-                        heads, window, ring);                                               \
+        hy4_attn<U, T, Q8>(absorbed, q, turns, rows, slots, picks, from, sinks, out, tops,  \
+                           heads, window, ring);                                            \
     }
-HY_ATTN_ENTRY(hy4_attn_u1_half, 1, false)
-HY_ATTN_ENTRY(hy4_attn_u2_half, 2, false)
-HY_ATTN_ENTRY(hy4_attn_u1_q8, 1, true)
-HY_ATTN_ENTRY(hy4_attn_u2_q8, 2, true)
-
-// The splits of a (row, head) put together: each partial scaled to the
-// largest of their maxima, summed, and divided by the sum of the weights.
-//
-// grid: (heads, rows). block: 128 threads, four elements each.
-extern "C" __global__ void __launch_bounds__(128) hy4_attn_merge(
-    const float* __restrict__ part, unsigned short* __restrict__ out, int heads, int splits
-) {
-    const int c = threadIdx.x;
-    const long long at = (long long)blockIdx.y * heads + blockIdx.x;
-    const float* p = part + at * splits * (HY_LATENT + 2);
-    float top = HY_LOWEST;
-    for (int z = 0; z < splits; ++z) top = fmaxf(top, p[(long long)z * (HY_LATENT + 2)]);
-    float total = 0.0f;
-    float a[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (int z = 0; z < splits; ++z) {
-        const float* q = p + (long long)z * (HY_LATENT + 2);
-        const float weight = __expf(q[0] - top);
-        total += weight * q[1];
-        // Two past a multiple of sixteen bytes: a pair at a time.
-        const float2 u = *(const float2*)(q + 2 + 4 * c), v = *(const float2*)(q + 4 + 4 * c);
-        a[0] += weight * u.x;
-        a[1] += weight * u.y;
-        a[2] += weight * v.x;
-        a[3] += weight * v.y;
-    }
-    const float inv = 1.0f / total;
-    *(uint2*)(out + at * HY_LATENT + 4 * c) =
-        make_uint2(hy_pack(a[0] * inv, a[1] * inv), hy_pack(a[2] * inv, a[3] * inv));
-}
+HY_ATTN_ENTRY(hy4_attn_u1_half, 1, 8, false)
+HY_ATTN_ENTRY(hy4_attn_u2_half, 2, 4, false)
+HY_ATTN_ENTRY(hy4_attn_u1_q8, 1, 8, true)
+HY_ATTN_ENTRY(hy4_attn_u2_q8, 2, 4, true)

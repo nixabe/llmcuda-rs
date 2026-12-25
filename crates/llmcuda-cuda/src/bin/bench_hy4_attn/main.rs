@@ -3,7 +3,7 @@
 //! ```sh
 //! CUDA_VISIBLE_DEVICES=1 cargo run --release -p llmcuda-cuda --bin bench_hy4_attn \
 //!     [layers=window,sparse] [rows=1,3,512,2048] [context=2048,32768,262144,1048576] \
-//!     [cache=half,q8] [heads=0] [alike=0.8] [rounds=9] [whole=1]
+//!     [cache=half,q8] [heads=0] [alike=0.8] [rounds=9] [whole=1] [gated=1]
 //! ```
 //!
 //! Device time of every launch group by timing events, the median of the
@@ -20,7 +20,8 @@
 //!
 //! With `whole=1`, what a decode step pays instead: `window_layer` or
 //! `sparse_layer` whole, [`TOGETHER`] back to back on a warm card, over
-//! layers that each have their own weights and caches.
+//! layers that each have their own weights and caches. With `gated=1` the
+//! output goes through the layer's output gate as well.
 
 mod rig;
 
@@ -121,7 +122,7 @@ fn measure(stream: &Arc<CudaStream>, k: &Hy4Kernels, c: &Case) -> Result<[f64; 6
                 Ok(k.attend(stream, &view, &reads, &caches, &w, q, scratch, run)?)
             })?;
             span(5, &mut || {
-                Ok(k.expand(stream, &w, scratch, &mut to.out, run.clone())?)
+                Ok(k.expand(stream, &w, scratch, &mut to.out.to(), run.clone())?)
             })?;
         }
         Cuda::synchronize(stream)?;
@@ -182,6 +183,7 @@ fn main() -> Result<(), Failure> {
     let heads = args.numbers("heads", "0")?[0];
     let alike: f32 = args.list("alike", "0.8")[0].parse()?;
     let together = args.numbers("whole", "0")?[0] > 0;
+    let gated = args.numbers("gated", "0")?[0] > 0;
     let rounds = args.numbers("rounds", if together { "101" } else { "9" })?[0];
     let stages = STAGES.map(|s| format!("{s:>9}")).concat();
     if together {
@@ -213,6 +215,7 @@ fn main() -> Result<(), Failure> {
                         alike,
                         rounds,
                         layers: if together { LAYERS } else { 1 },
+                        gated,
                     };
                     if together {
                         let us = whole(&stream, &kernels, &case)?;

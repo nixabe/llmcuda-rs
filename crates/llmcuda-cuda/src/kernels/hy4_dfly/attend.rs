@@ -9,8 +9,8 @@ use llmcuda_backend::{Backend, DeviceAddress, KernelLaunch, PushArg};
 use super::{BLOCK, DflyKernels, HISTORY, KEYS, grid, need};
 use crate::backend::Cuda;
 use crate::kernels::hy4::{
-    Hy4Error, Hy4Kernels, LATENT, LayerCaches, LayerWeights, PICKS, POOL, QUERY, ROPE, ROW,
-    RowFormat, Slot, VALUE, slot_table,
+    ExpandAt, Hy4Error, Hy4Kernels, LATENT, LayerCaches, LayerWeights, PICKS, POOL, QUERY, ROPE,
+    ROW, RowFormat, Slot, VALUE, slot_table,
 };
 
 /// Queries a block of threads of the products has. Mirrors `DF_QUERIES`.
@@ -234,12 +234,15 @@ impl DflyKernels {
             .arg(&reads_i);
         // SAFETY: as above; a block writes 64 elements of its own queries.
         unsafe { l.launch(grid(LATENT / 64, groups, 256)) }?;
-        target.expand_at(
-            stream,
-            w.v_b,
-            at(&s.latent),
-            Cuda::address(&*out, stream),
-            rows,
-        )
+        let none = DeviceAddress::from_raw(0);
+        let at = ExpandAt {
+            latent: at(&s.latent),
+            tops: none,
+            splits: 1,
+            gate: none,
+            full: Cuda::address(&*out, stream),
+            half: none,
+        };
+        target.expand_at(stream, w.v_b, &at, rows)
     }
 }

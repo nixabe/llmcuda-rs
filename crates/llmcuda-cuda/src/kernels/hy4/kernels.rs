@@ -27,9 +27,6 @@ const HEADS_THREADS: u32 = 256;
 const ATTN_THREADS: u32 = 256;
 /// Threads of a wide window block. Mirrors `HY_WIDE_WARPS`.
 const WIDE_THREADS: u32 = 256;
-/// Floats of an attention partial.
-pub(super) const PARTIAL: usize = LATENT + 2;
-
 /// Rotary bases: the sparse layers' and the window layers'.
 const BASES: [f64; 2] = [1.0e7, 1.0e4];
 
@@ -62,9 +59,10 @@ pub struct Hy4Kernels {
     absorb: [CudaFunction; 2],
     /// Thirty-two, and eight.
     expand: [CudaFunction; 2],
+    /// Thirty-two that go through the output gate or to binary16.
+    expand_gated: CudaFunction,
     /// By [`RowFormat`], then sixteen heads a block or thirty-two.
     attn: [[CudaFunction; 2]; 2],
-    merge: CudaFunction,
     /// Thirty-two heads a block, and sixty-four.
     wide: [CudaFunction; 2],
     pub(super) pools_and_ring: CudaFunction,
@@ -110,11 +108,11 @@ impl Hy4Kernels {
             append: [kernel("hy4_append_half")?, kernel("hy4_append_q8")?],
             absorb: [kernel("hy4_absorb_n64")?, kernel("hy4_absorb_n8")?],
             expand: [kernel("hy4_expand_n32")?, kernel("hy4_expand_n8")?],
+            expand_gated: kernel("hy4_expand_n32_gated")?,
             attn: [
                 [kernel("hy4_attn_u1_half")?, kernel("hy4_attn_u2_half")?],
                 [kernel("hy4_attn_u1_q8")?, kernel("hy4_attn_u2_q8")?],
             ],
-            merge: kernel("hy4_attn_merge")?,
             wide: [kernel("hy4_wide_u2")?, kernel("hy4_wide_u4")?],
             pools_and_ring: kernel("hy4_pools_and_ring")?,
             pools: kernel("hy4_pools")?,
@@ -204,82 +202,81 @@ impl Hy4Kernels {
         if (k_b.output, k_b.input) != (LATENT, NOPE) {
             return Err(Hy4Error::Shape("k_b is 192 by 512 a head"));
         }
-        self.project_heads(stream, &self.absorb, 64, k_b, q, out, rows)
-    }
-
-    /// `v_b` over what every head read: `[rows][heads][256]` fp32 from
-    /// `[rows][heads][512]` binary16.
-    pub(in crate::kernels) fn expand_at(
-        &self,
-        stream: &Arc<CudaStream>,
-        v_b: &HeadStack,
-        latent: DeviceAddress,
-        out: DeviceAddress,
-        rows: usize,
-    ) -> Result<(), Hy4Error> {
-        if (v_b.output, v_b.input) != (VALUE, LATENT) {
-            return Err(Hy4Error::Shape("v_b is 512 by 256 a head"));
-        }
-        self.project_heads(stream, &self.expand, 32, v_b, latent, out, rows)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn project_heads(
-        &self,
-        stream: &Arc<CudaStream>,
-        kernels: &[CudaFunction; 2],
-        wide: usize,
-        w: &HeadStack,
-        x: DeviceAddress,
-        out: DeviceAddress,
-        rows: usize,
-    ) -> Result<(), Hy4Error> {
-        let (kernel, tile) = if rows > 8 {
-            (&kernels[0], wide)
-        } else {
-            (&kernels[1], 8)
-        };
-        // A narrow pass is a block a head: cut in two, it fills the card.
-        let parts = if rows > 8 || w.heads > 36 { 1 } else { 2 };
-        let (heads, count) = (w.heads as i32, rows as i32);
+        let (kernel, grid) = heads_grid(&self.absorb, 64, k_b.heads, rows);
+        let (heads, count) = (k_b.heads as i32, rows as i32);
         let mut b = Cuda::launch(stream, kernel);
-        b.arg(&w.quants)
-            .arg(&w.scales)
-            .arg(&x)
+        b.arg(&k_b.quants)
+            .arg(&k_b.scales)
+            .arg(&q)
             .arg(&out)
             .arg(&heads)
             .arg(&count);
         // SAFETY: the callers hold `rows` rows of the stack's shapes at the
         // addresses; a block writes its own head and rows.
-        unsafe { b.launch(dims((rows.div_ceil(tile), w.heads, parts), HEADS_THREADS)) }?;
+        unsafe { b.launch(dims(grid, HEADS_THREADS)) }?;
         Ok(())
     }
 
-    /// What every head of a run of rows reads: `[rows][heads][512]`
-    /// binary16.
+    /// `v_b` over what every head read, and the output gate where there is
+    /// one: `[rows][heads][256]` from what [`Self::attend_at`] left.
+    pub(in crate::kernels) fn expand_at(
+        &self,
+        stream: &Arc<CudaStream>,
+        v_b: &HeadStack,
+        a: &ExpandAt,
+        rows: usize,
+    ) -> Result<(), Hy4Error> {
+        if (v_b.output, v_b.input) != (VALUE, LATENT) {
+            return Err(Hy4Error::Shape("v_b is 512 by 256 a head"));
+        }
+        let (mut kernel, grid) = heads_grid(&self.expand, 32, v_b.heads, rows);
+        let null = DeviceAddress::from_raw(0);
+        if rows > 8 && (a.gate != null || a.half != null) {
+            kernel = &self.expand_gated;
+        }
+        let (heads, count, splits) = (v_b.heads as i32, rows as i32, a.splits as i32);
+        let mut b = Cuda::launch(stream, kernel);
+        b.arg(&v_b.quants)
+            .arg(&v_b.scales)
+            .arg(&a.latent)
+            .arg(&a.tops)
+            .arg(&a.gate)
+            .arg(&a.full)
+            .arg(&a.half)
+            .arg(&heads)
+            .arg(&count)
+            .arg(&splits);
+        // SAFETY: the callers hold `rows` rows at every address that is not
+        // null; a block writes its own head and rows.
+        unsafe { b.launch(dims(grid, HEADS_THREADS)) }?;
+        Ok(())
+    }
+
+    /// What every head of a run of rows reads, and how many splits it is in:
+    /// `[rows][heads][splits][512]` of sixteen bits to `a.out`, and for more
+    /// than one four floats each to `a.tops`, for [`Self::expand_at`]. The
+    /// callers have room for the [`splits`] of the pass.
     pub(super) fn attend_at(
         &self,
         stream: &Arc<CudaStream>,
         a: &AttendAt,
         caches: &LayerCaches,
         sinks: &CudaSlice<f32>,
-        part: &mut CudaSlice<f32>,
         window: usize,
-    ) -> Result<(), Hy4Error> {
+    ) -> Result<usize, Hy4Error> {
         need("sinks", sinks.len(), a.heads)?;
-        let splits = splits(a.pass_rows, window > 0);
-        if splits > 1 {
-            let partials = a.rows * a.heads * splits;
-            need("attention partials", part.len(), partials * PARTIAL)?;
-        }
         if a.pass_rows > NARROW_ROWS
             && window == WINDOW
             && caches.format == RowFormat::Half
             && a.window_from == DeviceAddress::from_raw(0)
         {
-            return self.attend_wide(stream, a, caches, sinks);
+            self.attend_wide(stream, a, caches, sinks)?;
+            return Ok(1);
         }
-        let wide = usize::from(a.heads > 16);
+        let splits = splits(a.pass_rows, window > 0);
+        // Sixteen heads a block over twice the keys a step, where the card
+        // has multiprocessors to spare.
+        let wide = usize::from(a.heads > 16 && a.pass_rows > NARROW_ROWS);
         let (h, w, ring) = (a.heads as i32, window as i32, caches.ring as i32);
         let mut b = Cuda::launch(stream, &self.attn[format_index(caches.format)][wide]);
         b.arg(&a.absorbed)
@@ -291,7 +288,7 @@ impl Hy4Kernels {
             .arg(&a.window_from)
             .arg(sinks)
             .arg(&a.out)
-            .arg(&mut *part)
+            .arg(&a.tops)
             .arg(&h)
             .arg(&w)
             .arg(&ring);
@@ -299,14 +296,7 @@ impl Hy4Kernels {
         // SAFETY: the callers hold `rows` rows at every address; a block
         // writes its own row's heads, or its own split's partials.
         unsafe { b.launch(dims(grid, ATTN_THREADS)) }?;
-        if splits > 1 {
-            let z = splits as i32;
-            let mut b = Cuda::launch(stream, &self.merge);
-            b.arg(&*part).arg(&a.out).arg(&h).arg(&z);
-            // SAFETY: the partials were just written for this grid.
-            unsafe { b.launch(dims((a.heads, a.rows, 1), 128)) }?;
-        }
-        Ok(())
+        Ok(splits)
     }
 
     /// [`Self::attend_at`] for a window layer's rows in a wide pass: a row's
@@ -339,6 +329,39 @@ impl Hy4Kernels {
     }
 }
 
+/// The kernel of `[narrow's, wide's]` a run of `rows` rows takes through a
+/// matrix a head, and its grid; the wide one stages `wide` rows a block.
+fn heads_grid(
+    kernels: &[CudaFunction; 2],
+    wide: usize,
+    heads: usize,
+    rows: usize,
+) -> (&CudaFunction, (usize, usize, usize)) {
+    let (kernel, tile) = if rows > 8 {
+        (&kernels[0], wide)
+    } else {
+        (&kernels[1], 8)
+    };
+    (kernel, (rows.div_ceil(tile), heads, parts_of(heads, rows)))
+}
+
+/// Blocks a head's matrix is cut into. A narrow pass is a block a head: cut
+/// in two, it fills the card.
+const fn parts_of(heads: usize, rows: usize) -> usize {
+    if rows > 8 || heads > 36 { 1 } else { 2 }
+}
+
+/// Where a run of rows has what its heads read, and where it goes. Null for
+/// what there is not.
+pub(in crate::kernels) struct ExpandAt {
+    pub latent: DeviceAddress,
+    pub tops: DeviceAddress,
+    pub splits: usize,
+    pub gate: DeviceAddress,
+    pub full: DeviceAddress,
+    pub half: DeviceAddress,
+}
+
 /// Where a run of a pass's rows has its inputs, and its output.
 pub(super) struct AttendAt {
     pub absorbed: DeviceAddress,
@@ -349,6 +372,7 @@ pub(super) struct AttendAt {
     /// Null without a table.
     pub window_from: DeviceAddress,
     pub out: DeviceAddress,
+    pub tops: DeviceAddress,
     pub heads: usize,
     /// Rows of the run, and of the pass it is part of.
     pub rows: usize,

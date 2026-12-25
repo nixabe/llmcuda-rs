@@ -424,9 +424,10 @@ fn a_range_locked_as_it_is_read_holds_what_was_read() {
         return;
     }
     f.lock(table, LockWhen::AsRead).unwrap();
-    // The OS maps some pages around one that is read.
+    // Opening the file read its header, and the OS maps what it caches in one
+    // piece with that: some pages, or with large folios up to 2 MiB.
     let few = locked(table.as_ptr() as usize);
-    assert!(few < KIB / 4, "{few} KiB of a table nobody read");
+    assert!(few <= KIB / 2, "{few} KiB of a table nobody read");
     let sum: usize = table.iter().step_by(4096).map(|&b| b as usize).sum();
     assert!(sum > 0);
     let all = locked(table.as_ptr() as usize);

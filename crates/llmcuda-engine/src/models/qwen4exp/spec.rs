@@ -212,21 +212,19 @@ fn plan_table(
                 .map(<[u8]>::len)
         })
         .unwrap_or(0) as u64;
-    if store == EngramStore::MappedLock {
-        may_lock(table).map_err(|e| format!("--engram mapped-lock: {e}"))?;
-    }
+    let held = match store {
+        EngramStore::Mapped(mapping) => {
+            if mapping.lock {
+                may_lock(table).map_err(|e| format!("--engram-lock: {e}"))?;
+            }
+            mapping.describe()
+        }
+        EngramStore::Device | EngramStore::Host => "held in host memory",
+    };
     plan.budget.weights_bytes = plan.budget.weights_bytes.saturating_sub(table);
     plan.notes.push(format!(
-        "\nengram           {:.2} GiB n-gram table {}",
+        "\nengram           {:.2} GiB n-gram table {held}",
         gib(table),
-        match store {
-            EngramStore::MappedPreload =>
-                "read through the file mapping, read into the page cache at load",
-            EngramStore::MappedLock =>
-                "read through the file mapping, read into the page cache at load and locked there",
-            EngramStore::Mapped => "read through the file mapping",
-            EngramStore::Device | EngramStore::Host => "held in host memory",
-        }
     ));
     Ok(())
 }

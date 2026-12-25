@@ -69,7 +69,7 @@ fn open() -> Option<Setup> {
     let file = Arc::new(GgufFile::open(&path).expect("the model opens"));
     let mut config = ModelConfig::from_gguf(&file).expect("its configuration reads");
     let hy: &mut Hy4Config = config.get_mut().expect("it is hy_v4_flash");
-    hy.engram_store = EngramStore::Mapped;
+    hy.engram_store = EngramStore::Mapped(Default::default());
     let layers = std::env::var("LLMCUDA_HY4_LAYERS").ok();
     let layers = layers.map(|n| n.parse().expect("a number of layers"));
     let whole = layers.is_none_or(|n| n >= config.num_layers);

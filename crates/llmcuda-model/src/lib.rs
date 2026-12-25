@@ -57,7 +57,7 @@ pub use inkling_vision::InklingVisionConfig;
 pub use k2::K2Config;
 pub use muse::MuseConfig;
 pub use muse_vision::MuseVisionConfig;
-pub use qwen4::{EngramConfig, EngramStore, Qwen4Config};
+pub use qwen4::{EngramConfig, EngramMapping, EngramStore, Qwen4Config};
 pub use settings::{ModelSettings, Settings};
 pub use split::{LayerCosts, SplitMode, SplitModes, assign_layers, pace_layers};
 pub use vision::VisionConfig;

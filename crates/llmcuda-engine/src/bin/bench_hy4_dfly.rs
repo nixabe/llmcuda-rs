@@ -131,7 +131,7 @@ fn run(prompts: &[String]) -> Result<()> {
     let mut config = ModelConfig::from_gguf(&file)?;
     config.kv_cache = KvCacheTypes::from_env()?;
     let hy: &mut Hy4Config = config.get_mut().ok_or("not hy_v4_flash")?;
-    hy.engram_store = EngramStore::Mapped;
+    hy.engram_store = EngramStore::Mapped(Default::default());
     let ends: Vec<i32> = ["tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id"]
         .iter()
         .filter_map(|key| file.get_u32(key))

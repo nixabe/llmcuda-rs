@@ -32,7 +32,7 @@ use std::sync::Mutex;
 
 use memmap2::Mmap;
 
-pub use self::lock::may_lock;
+pub use self::lock::{LockWhen, may_lock};
 
 #[cfg(windows)]
 use self::prefetch::{MemoryRange, PREFETCH_BATCH, prefetch_ranges};

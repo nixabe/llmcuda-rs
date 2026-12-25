@@ -129,7 +129,7 @@ fn run(args: &[String]) -> Result<()> {
     config.kv_cache = KvCacheTypes::from_env()?;
     let vocab = config.vocab_size as usize;
     let hy: &mut Hy4Config = config.get_mut().ok_or("not hy_v4_flash")?;
-    hy.engram_store = EngramStore::Mapped;
+    hy.engram_store = EngramStore::Mapped(Default::default());
     let ranges = layer_ranges(
         &file,
         &config,

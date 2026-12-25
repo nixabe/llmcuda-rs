@@ -5,8 +5,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use llmcuda_backend::Backend;
-use llmcuda_gguf::GgufFile;
-use llmcuda_model::{EngramStore, ModelConfig};
+use llmcuda_gguf::{GgufFile, LockWhen};
+use llmcuda_model::{EngramMapping, EngramStore, ModelConfig};
 use llmcuda_sched::request::RequestId;
 use smallvec::SmallVec;
 
@@ -117,9 +117,7 @@ impl Qwen4ExpRuntime {
         let placement = match store {
             EngramStore::Device => EngramPlacement::Device,
             EngramStore::Host => EngramPlacement::Host,
-            EngramStore::Mapped | EngramStore::MappedPreload | EngramStore::MappedLock => {
-                EngramPlacement::Mapped
-            }
+            EngramStore::Mapped(_) => EngramPlacement::Mapped,
         };
 
         if let Some(q4) = config.get_mut::<llmcuda_model::Qwen4Config>() {
@@ -149,18 +147,25 @@ impl Qwen4ExpRuntime {
             runtime.mtp_drafts > 0,
         )?;
         model.cache_host_experts(&stream, runtime.host_expert_cache)?;
-        if store.preloads() {
+        if let EngramStore::Mapped(mapping) = store
+            && mapping != EngramMapping::default()
+        {
             let started = std::time::Instant::now();
-            let bytes = model.preload_engram();
-            let locked = store == EngramStore::MappedLock;
-            if locked {
-                model.lock_engram()?;
+            let read = if mapping.preload {
+                model.preload_engram()
+            } else {
+                0
+            };
+            if mapping.lock {
+                model.lock_engram(match mapping.preload {
+                    true => LockWhen::Now,
+                    false => LockWhen::AsRead,
+                })?;
             }
             tracing::info!(
-                "device {device_ordinal} qwen4exp: n-gram table read into the page cache{}, \
-                 {:.2} GiB in {:.1} s",
-                if locked { " and locked there" } else { "" },
-                bytes as f64 / (1u64 << 30) as f64,
+                "device {device_ordinal} qwen4exp: n-gram table {}: {:.2} GiB in {:.1} s",
+                mapping.describe(),
+                read as f64 / (1u64 << 30) as f64,
                 started.elapsed().as_secs_f64(),
             );
         }

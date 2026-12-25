@@ -2,7 +2,9 @@
 
 use llmcuda_engine::models::{ModelSpec, ServingOptions};
 use llmcuda_engine::{Speculation, models};
-use llmcuda_model::{DeviceBackend, EngramStore, Features, KvCacheType, KvCacheTypes, ModelConfig};
+use llmcuda_model::{
+    DeviceBackend, EngramMapping, EngramStore, Features, KvCacheType, KvCacheTypes, ModelConfig,
+};
 use llmcuda_server::cli::{Args, EngramHome};
 
 /// The model at a path: its settings, and what they are served with.
@@ -74,9 +76,10 @@ pub(crate) fn serving_options(
         ngram_table: match args.engram {
             EngramHome::Device => EngramStore::Device,
             EngramHome::Host => EngramStore::Host,
-            EngramHome::Mapped => EngramStore::Mapped,
-            EngramHome::MappedPreload => EngramStore::MappedPreload,
-            EngramHome::MappedLock => EngramStore::MappedLock,
+            EngramHome::Mmap | EngramHome::MappedPreload => EngramStore::Mapped(EngramMapping {
+                preload: args.engram_preload || args.engram == EngramHome::MappedPreload,
+                lock: args.engram_lock,
+            }),
         },
         ngram_table_file: args.engram_table.clone(),
         host_expert_layers: args.host_expert_layers,

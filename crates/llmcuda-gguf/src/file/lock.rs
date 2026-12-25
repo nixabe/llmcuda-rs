@@ -5,24 +5,34 @@ use std::io;
 use super::{Backing, GgufFile};
 use crate::error::GgufError;
 
+/// When the pages of a locked range are held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockWhen {
+    /// All of them by the time [`GgufFile::lock`] returns.
+    Now,
+    /// Each from when it is first read. Linux's alone: elsewhere it is
+    /// [`Self::Now`].
+    AsRead,
+}
+
 impl GgufFile {
-    /// Keep `range` of the file in memory until this file is dropped: its
-    /// pages are read in, and the OS may not drop them again (`mlock`).
+    /// Keep `range` of the file in memory until this file is dropped: the OS
+    /// may not drop its pages again once they are read (`mlock`).
     ///
     /// Without it a table read a few rows at a time through the mapping is
     /// the first thing to go when another process reads a large file, and
     /// each row then waits for the disk. The pages stay the file cache's, one
-    /// copy for all who map the file. Reads a page at a time: for a range
-    /// that is not cached yet, [`Self::preload`] it first.
+    /// copy for all who map the file. [`LockWhen::Now`] reads those that are
+    /// not there a page at a time: [`Self::preload`] the range first.
     ///
     /// The bytes count against the process's limit of locked memory
     /// ([`may_lock`]). A file parsed from memory has nothing to hold.
-    pub fn lock(&self, range: &[u8]) -> Result<(), GgufError> {
+    pub fn lock(&self, range: &[u8], when: LockWhen) -> Result<(), GgufError> {
         let of = |b: &Backing| matches!(b, Backing::Mmap(_)) && b.offset_of(range).is_some();
         if range.is_empty() || !self.shards.iter().any(of) {
             return Ok(());
         }
-        lock_pages(range).map_err(|cause| GgufError::Lock {
+        lock_pages(range, when).map_err(|cause| GgufError::Lock {
             bytes: range.len() as u64,
             cause,
         })
@@ -37,10 +47,18 @@ pub fn may_lock(bytes: u64) -> Result<(), GgufError> {
 }
 
 #[cfg(unix)]
-fn lock_pages(range: &[u8]) -> io::Result<()> {
+fn lock_pages(range: &[u8], when: LockWhen) -> io::Result<()> {
+    let (at, len) = (range.as_ptr().cast(), range.len());
     // SAFETY: the range is live memory of this process for as long as it is
     // borrowed. Locking changes no byte of it, and ends with the mapping.
-    match unsafe { libc::mlock(range.as_ptr().cast(), range.len()) } {
+    let locked = unsafe {
+        match when {
+            #[cfg(target_os = "linux")]
+            LockWhen::AsRead => libc::mlock2(at, len, libc::MLOCK_ONFAULT as _),
+            _ => libc::mlock(at, len),
+        }
+    };
+    match locked {
         0 => Ok(()),
         _ => Err(io::Error::last_os_error()),
     }
@@ -84,7 +102,7 @@ fn probe(_: u64) -> io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn lock_pages(_: &[u8]) -> io::Result<()> {
+fn lock_pages(_: &[u8], _: LockWhen) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 

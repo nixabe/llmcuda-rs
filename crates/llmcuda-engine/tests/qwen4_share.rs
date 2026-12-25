@@ -52,7 +52,7 @@ fn model() -> Option<(PathBuf, ModelConfig)> {
     model
         .get_mut::<llmcuda_model::Qwen4Config>()
         .expect("qwen4exp")
-        .engram_store = llmcuda_model::EngramStore::Mapped;
+        .engram_store = llmcuda_model::EngramStore::Mapped(Default::default());
     Some((path, model))
 }
 

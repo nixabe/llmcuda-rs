@@ -92,6 +92,24 @@ pub(crate) fn refusal(
             f.ngram_table
         });
     }
+    for (flag, given) in [
+        ("--engram-preload", args.engram_preload),
+        ("--engram-lock", args.engram_lock),
+    ] {
+        if !given {
+            continue;
+        }
+        if !features.ngram_table {
+            let what = "holding a mapped n-gram table in memory";
+            return only("model", flag, what, |f| f.ngram_table);
+        }
+        let instead = match args.engram {
+            EngramHome::Mmap | EngramHome::MappedPreload => continue,
+            EngramHome::Host => "`host` reads the table at startup into a locked copy of its own",
+            EngramHome::Device => "`device` has the table in VRAM",
+        };
+        return refuse("model", format!("{flag} is for --engram mmap: {instead}"));
+    }
     if args.engram_table.is_some() && !features.ngram_table_file {
         return only(
             "model",
@@ -297,6 +315,14 @@ mod tests {
                 "inkling2_loop",
             ),
             ("qwen35", Cuda, &["--engram", "device"], "qwen4exp"),
+            ("qwen35", Cuda, &["--engram-lock"], "qwen4exp"),
+            ("qwen4exp", Cuda, &["--engram-lock"], "--engram mmap"),
+            (
+                "hy_v4_flash",
+                Cuda,
+                &["--engram", "device", "--engram-preload"],
+                "--engram mmap",
+            ),
             ("k2-horizon", Cuda, &["--no-jinja"], "its own template"),
             ("inkling2_loop", Cuda, &["-s", "9"], "at most 8"),
             (

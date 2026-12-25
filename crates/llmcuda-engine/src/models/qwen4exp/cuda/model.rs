@@ -9,7 +9,7 @@ use llmcuda_cuda::kernels::hgemm::{HalfWeight, bf16_half_exponent};
 use llmcuda_cuda::kernels::lm_head::HeadFormat;
 use llmcuda_cuda::kernels::qwen4::{EngramShape, Indexer, Streams};
 use llmcuda_cuda::kernels::qwen4_step::SplitMatrix;
-use llmcuda_gguf::{GgmlType, GgufFile};
+use llmcuda_gguf::{GgmlType, GgufFile, LockWhen};
 use llmcuda_kernels::quant;
 use llmcuda_model::weights::Role;
 use llmcuda_model::{EngramConfig, ModelConfig};
@@ -323,9 +323,9 @@ impl Qwen4Model {
     }
 
     /// Keep that table in memory while the model lives (`GgufFile::lock`).
-    pub fn lock_engram(&self) -> Result<(), Qwen4Error> {
+    pub fn lock_engram(&self, when: LockWhen) -> Result<(), Qwen4Error> {
         self.mapped_engram()
-            .map_or(Ok(()), |(file, table)| file.lock(table).map_err(err))
+            .map_or(Ok(()), |(file, table)| file.lock(table, when).map_err(err))
     }
 
     /// The n-gram table that is read through its file's mapping, and the

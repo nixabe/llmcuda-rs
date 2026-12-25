@@ -60,7 +60,7 @@ use std::cell::RefCell;
 use std::sync::Arc;
 
 use llmcuda_backend::{Backend, DeviceAddress};
-use llmcuda_gguf::{GgmlType, GgufFile};
+use llmcuda_gguf::{GgmlType, GgufFile, LockWhen};
 use llmcuda_hip::Hip;
 use llmcuda_hip::kernels::gdn::{GdnKernels, GdnScratch};
 use llmcuda_hip::kernels::gdn_chunked::{GdnChunkedKernels, GdnChunkedScratch};
@@ -390,9 +390,9 @@ impl Qwen4Model {
     }
 
     /// Keep that table in memory while the model lives (`GgufFile::lock`).
-    pub fn lock_engram(&self) -> Result<(), Qwen4Error> {
+    pub fn lock_engram(&self, when: LockWhen) -> Result<(), Qwen4Error> {
         self.mapped_engram()
-            .map_or(Ok(()), |(file, table)| file.lock(table).map_err(err))
+            .map_or(Ok(()), |(file, table)| file.lock(table, when).map_err(err))
     }
 
     /// The n-gram table that is read through its file's mapping, and the

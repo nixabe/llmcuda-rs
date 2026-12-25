@@ -76,7 +76,7 @@ fn engine() -> Option<Engine> {
     let file = GgufFile::open(&path).expect("the model parses");
     let mut model = ModelConfig::from_gguf(&file).expect("the configuration reads");
     let hy: &mut Hy4Config = model.get_mut().expect("hy_v4_flash");
-    hy.engram_store = EngramStore::Mapped;
+    hy.engram_store = EngramStore::Mapped(Default::default());
     let split = match std::env::var("LLMCUDA_HY4_SPLIT").as_deref() {
         Ok("layer") => SplitMode::Layer,
         _ => SplitMode::Tensor,

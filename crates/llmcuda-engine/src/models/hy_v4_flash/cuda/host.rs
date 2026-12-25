@@ -11,8 +11,8 @@ use cudarc::driver::{CudaEvent, CudaSlice, CudaStream};
 use llmcuda_backend::{Backend, EventKind};
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::hy4::{Pass, Segment};
-use llmcuda_gguf::{GgmlType, GgufFile};
-use llmcuda_model::{EngramStore, Hy4Config, Hy4Engram, ModelConfig, hy4};
+use llmcuda_gguf::{GgmlType, GgufFile, LockWhen};
+use llmcuda_model::{EngramMapping, EngramStore, Hy4Config, Hy4Engram, ModelConfig, hy4};
 use memmap2::MmapMut;
 use parking_lot::{Mutex, MutexGuard};
 use smallvec::SmallVec;
@@ -180,11 +180,16 @@ impl HostRows {
         }
         match store {
             EngramStore::Device => Err(err("the n-gram table is not kept on a card")),
-            EngramStore::Mapped => Ok(Table::Mapped),
-            EngramStore::MappedPreload | EngramStore::MappedLock => {
-                file.preload(bytes);
-                if store == EngramStore::MappedLock {
-                    file.lock(bytes).map_err(err)?;
+            EngramStore::Mapped(EngramMapping { preload, lock }) => {
+                if preload {
+                    file.preload(bytes);
+                }
+                if lock {
+                    let when = match preload {
+                        true => LockWhen::Now,
+                        false => LockWhen::AsRead,
+                    };
+                    file.lock(bytes, when).map_err(err)?;
                 }
                 Ok(Table::Mapped)
             }

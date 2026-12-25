@@ -2,11 +2,13 @@ use std::ffi::{OsStr, OsString};
 
 use clap::{CommandFactory, Parser};
 use llmcuda_engine::{DEFAULT_SNAPSHOT_SLOTS_PER_WORKER, SnapshotArenaSize, Speculation};
+use llmcuda_model::{DeviceBackend, EngramMapping, EngramStore};
 use llmcuda_server::cli::{Args, SpecType};
 use llmcuda_server::size;
 
 use super::arguments::{gate_mtp, read_earlier_env, resolve_speculation, unset_empty_env};
 use super::memory::{checkpoints_for, default_arena, host_available_bytes};
+use super::model::serving_options;
 
 const MIB: usize = 1024 * 1024;
 
@@ -149,6 +151,31 @@ fn a_flag_without_a_value_is_switched_by_its_variable() {
             assert_eq!(read(value), Some(on), "{}={value}", arg.get_id());
         }
     }
+}
+
+/// Where the table lives and what is done for it to be in memory are asked
+/// for apart, and the switches together or alone.
+#[test]
+fn the_n_gram_tables_place_and_its_hold_are_asked_for_apart() {
+    let store = |flags: &[&str]| {
+        let args = Args::parse_from(flags);
+        serving_options(&args, DeviceBackend::Cuda, Speculation::None).ngram_table
+    };
+    let mapped = |preload, lock| EngramStore::Mapped(EngramMapping { preload, lock });
+    assert_eq!(store(&[]), EngramStore::Host);
+    let mmap = ["--engram", "mmap", "--engram-preload", "--engram-lock"];
+    assert_eq!(store(&mmap[..2]), mapped(false, false));
+    assert_eq!(store(&mmap[..3]), mapped(true, false));
+    assert_eq!(store(&mmap), mapped(true, true));
+    assert_eq!(
+        store(&["--engram", "mmap", "--engram-lock"]),
+        mapped(false, true)
+    );
+    // What they were called before.
+    assert_eq!(store(&["--engram", "mapped"]), mapped(false, false));
+    let preload = ["--engram", "mapped-preload", "--engram-lock"];
+    assert_eq!(store(&preload[..2]), mapped(true, false));
+    assert_eq!(store(&preload), mapped(true, true));
 }
 
 #[test]

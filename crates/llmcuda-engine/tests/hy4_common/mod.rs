@@ -57,7 +57,7 @@ pub fn flash() -> ModelConfig {
         pool: 4,
         sparse_budget: 2048,
         engram: None,
-        engram_store: EngramStore::Mapped,
+        engram_store: EngramStore::Mapped(Default::default()),
         serving_pass_rows: Hy4Config::SERVING_PASS_ROWS,
     });
     c

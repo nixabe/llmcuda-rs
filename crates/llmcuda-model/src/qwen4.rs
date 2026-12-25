@@ -168,21 +168,31 @@ pub enum EngramStore {
     /// Read through the file's memory mapping: from the page cache, or from
     /// the disk on a miss. Costs no memory of its own, so a table larger
     /// than the host's free memory can serve from an SSD.
-    Mapped,
-    /// As [`Self::Mapped`], with the whole table read into the page cache
-    /// at load rather than a page at a time by the first requests. The page
-    /// cache is shared, so every worker and process that maps the same
-    /// file reads one copy; the OS may still drop it under memory pressure.
-    MappedPreload,
-    /// As [`Self::MappedPreload`], and locked: the OS may not drop it while
-    /// the model is served. Still the one copy all share.
-    MappedLock,
+    Mapped(EngramMapping),
 }
 
-impl EngramStore {
-    /// Whether the whole table is read into the page cache at load.
-    pub const fn preloads(self) -> bool {
-        matches!(self, Self::MappedPreload | Self::MappedLock)
+/// What is done for a mapped n-gram table to be in memory when it is read:
+/// nothing, either of these, or both. The page cache's copy is the only one,
+/// shared by every worker and process that maps the same file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EngramMapping {
+    /// The whole table is read into the page cache at load, rather than a
+    /// page at a time by the first requests.
+    pub preload: bool,
+    /// What has been read stays: the OS may not drop it under memory
+    /// pressure while the model is served.
+    pub lock: bool,
+}
+
+impl EngramMapping {
+    /// For a preflight's or a log's line on the table.
+    pub const fn describe(self) -> &'static str {
+        match (self.preload, self.lock) {
+            (false, false) => "read from the file as asked for",
+            (true, false) => "read into the page cache at load",
+            (false, true) => "read from the file as asked for, and locked in memory from then on",
+            (true, true) => "read into the page cache at load and locked there",
+        }
     }
 }
 

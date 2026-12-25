@@ -31,14 +31,11 @@ pub enum EngramHome {
     Host,
     /// Read through the model file's memory mapping: from the page cache,
     /// or the disk on a miss. Needs neither VRAM nor RAM of its own.
-    Mapped,
-    /// As `mapped`, with the whole table read into the page cache at
-    /// startup instead of by the first requests. Every worker and process
-    /// mapping the same file shares that one copy.
+    #[value(alias = "mapped")]
+    Mmap,
+    /// The older way to say `mmap` with `--engram-preload`.
+    #[value(hide = true)]
     MappedPreload,
-    /// As `mapped-preload`, with the table locked in RAM, so that the OS
-    /// cannot drop it while the server runs.
-    MappedLock,
 }
 
 /// Which speculative decoder to run.
@@ -226,25 +223,37 @@ pub struct Args {
     /// which a position reads sixteen rows of 72 bytes, and 33.2 GiB of
     /// Hy4.1-flash's, of which it reads 64 of 54 bytes. `host` copies it into page-locked RAM at
     /// load and uploads each position's rows; `device` holds it in VRAM and
-    /// gathers rows with a kernel; `mapped` reads the rows through the
+    /// gathers rows with a kernel; `mmap` reads the rows through the
     /// file's memory mapping, from the page cache or the disk — for a host
-    /// with too little free memory to copy the table, and a fast SSD;
-    /// `mapped-preload` is `mapped` with the whole table read into the page
-    /// cache at startup, so that the first requests do not wait on the disk
-    /// — one copy in RAM, shared by every worker and process that maps the
-    /// same file, which the OS may drop again under memory pressure;
-    /// `mapped-lock` is `mapped-preload` with that copy locked, so that it
-    /// may not: the limit of locked memory (`ulimit -l`) has to allow the
-    /// table, or the server does not start.
+    /// with too little free memory to copy the table, and a fast SSD, or
+    /// with --engram-preload and --engram-lock one copy in RAM that every
+    /// worker and process shares that maps the same file.
     /// `host` and `device` read nothing from the disk while serving and
     /// measured the same speed on the CUDA build, so the default is the one
     /// that leaves the VRAM free. The HIP build has no room for the table on
     /// its card and holds `device` in host memory, as `host`. No card has it
     /// for Hy4.1-flash, for which `device` is refused, and whose rows have to
-    /// come from RAM: `mapped` from a slow disk took some 230 ms a token
+    /// come from RAM: `mmap` from a slow disk took some 230 ms a token
     /// until the file cache had the table.
     #[arg(long, env = "LLMCUDA_ENGRAM", value_enum, default_value_t = EngramHome::Host)]
     pub engram: EngramHome,
+
+    /// With --engram mmap: read the whole table into the page cache at
+    /// startup, so that the first requests do not wait on the disk. The OS
+    /// may drop it again under memory pressure, unless --engram-lock is
+    /// given too.
+    #[arg(long, env = "LLMCUDA_ENGRAM_PRELOAD", value_parser = switch())]
+    pub engram_preload: bool,
+
+    /// With --engram mmap: keep in RAM what has been read of the table for
+    /// as long as the server runs — all of it with --engram-preload, and
+    /// without it each part from the first request that reads it. For a host
+    /// where something else reads large files, which would push the table out
+    /// of the page cache. The limit of locked memory (`ulimit -l`, Docker's
+    /// `--ulimit memlock=-1`) has to allow the whole table, or the server
+    /// does not start. Not on Windows.
+    #[arg(long, env = "LLMCUDA_ENGRAM_LOCK", value_parser = switch())]
+    pub engram_lock: bool,
 
     /// qwen4exp only: a GGUF holding the n-gram table to serve in place of
     /// the model file's own — one of the tables published beside a quant in

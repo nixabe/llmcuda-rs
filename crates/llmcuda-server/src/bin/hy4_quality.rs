@@ -84,7 +84,7 @@ fn run(width: usize, windows: usize) -> Result<()> {
     config.kv_cache = KvCacheTypes::from_env()?;
     let (caches, vocab) = (config.kv_cache, config.vocab_size as usize);
     let hy: &mut Hy4Config = config.get_mut().ok_or("not hy_v4_flash")?;
-    hy.engram_store = EngramStore::Mapped;
+    hy.engram_store = EngramStore::Mapped(Default::default());
     let mode = match std::env::var("LLMCUDA_HY4_SPLIT").as_deref() {
         Ok("tensor") => SplitMode::Tensor,
         _ => SplitMode::Layer,

@@ -17,7 +17,7 @@ use super::dims::Dims;
 use super::experts::{ExpertPass, ExpertPlan};
 use super::fp32::Fp32Gemm;
 use super::mixer::{MixerPass, MixerPlan};
-use super::model::{Layer, Mixer, NemoModel, Read};
+use super::model::{Experts, FeedForward, Layer, Mixer, NemoModel, Read};
 use super::scratch::{Layout, Part, Scratch};
 use super::state::NemoState;
 use super::weights::{Input, InputPlan, Products, by_library, is_narrow};
@@ -141,9 +141,27 @@ enum Then<'a> {
     /// The mixer of a layer, and its routed experts.
     Layer(&'a Layer),
     /// The feed-forward block.
-    Block(&'a Read),
+    Block(&'a FeedForward),
     /// The head.
     Head(&'a Read),
+}
+
+impl<'a> Then<'a> {
+    /// The inputs it reads, and whether a wide pass wants each in fp32 too.
+    fn reads(&self) -> ((&'a Read, bool), Option<(&'a Read, bool)>) {
+        match *self {
+            Self::Layer(l) => {
+                let routed = |e: &'a Experts| {
+                    let fp32 = e.router.in_fp32() || e.narrow.in_fp32();
+                    (&e.read, fp32)
+                };
+                ((&l.read, l.mixer.reads_fp32()), l.experts().map(routed))
+            }
+            Self::Block(f) => ((&f.read, f.up.in_fp32()), None),
+            // The head has the last rows only, and takes them from fp32.
+            Self::Head(read) => ((read, true), None),
+        }
+    }
 }
 
 impl NemoPass {
@@ -395,7 +413,7 @@ impl NemoPass {
         };
         if let Some(f) = &layer.ffn {
             let mixed = Some((&layer.write, false));
-            self.step(stream, model, mixed, Then::Block(&f.read), rows)?;
+            self.step(stream, model, mixed, Then::Block(f), rows)?;
             let mut p = Products {
                 stream,
                 model,
@@ -448,10 +466,7 @@ impl NemoPass {
     ) -> Res<()> {
         let n = model.hidden();
         let narrow = is_narrow(rows);
-        let (first, second) = match then {
-            Then::Layer(l) => (&l.read, l.experts().map(|e| &e.read)),
-            Then::Block(read) | Then::Head(read) => (read, None),
-        };
+        let (first, second) = then.reads();
         let get = |part| self.scratch.get(stream, part);
         let (mut h, out, out2) = (
             get(&self.parts.h),
@@ -478,7 +493,7 @@ impl NemoPass {
 }
 
 fn read_into<'a>(
-    read: &'a Read,
+    (read, fp32): (&'a Read, bool),
     half: &'a mut CudaSlice<u16>,
     full: &'a mut CudaSlice<f32>,
     planes: &'a mut Act22,
@@ -488,7 +503,7 @@ fn read_into<'a>(
         weight: read.weight,
         norm: &read.norm,
         out16: (!narrow).then_some(half),
-        out32: Some(full),
+        out32: (narrow || fp32).then_some(full),
         planes: narrow.then_some(planes),
     }
 }

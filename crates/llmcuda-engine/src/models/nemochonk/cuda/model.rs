@@ -54,6 +54,22 @@ pub(super) enum Mixer {
     Attention(Box<Attention>),
 }
 
+impl Mixer {
+    /// Whether a matrix that reads the mixer's input is fp32.
+    pub(super) fn reads_fp32(&self) -> bool {
+        match self {
+            Self::Recurrent(w) => {
+                let all = [&w.q, &w.k, &w.v, &w.gate, &w.alpha, &w.beta];
+                all.iter().any(|m| m.in_fp32())
+            }
+            Self::Attention(w) => {
+                let all = [&w.q, &w.k, &w.v, &w.index_k, &w.index_weight];
+                all.iter().any(|m| m.in_fp32())
+            }
+        }
+    }
+}
+
 /// The routed experts and what is around them.
 pub(super) struct Experts {
     /// Reads the streams as they are before the layer's mixer.

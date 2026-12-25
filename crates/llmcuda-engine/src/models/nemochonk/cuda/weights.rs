@@ -77,6 +77,13 @@ pub(super) struct Matrix {
     pub(super) k: usize,
 }
 
+impl Matrix {
+    /// Whether a wide pass contracts with it in fp32, not binary16.
+    pub(super) fn in_fp32(&self) -> bool {
+        matches!(self.format, Format::F32(_))
+    }
+}
+
 /// A pass's rows as its products read them: `half` for a wide pass or
 /// `planes` for a narrow one, and `full` for the bf16 and fp32 matrices.
 pub(super) struct Input {

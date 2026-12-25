@@ -8,7 +8,7 @@ use llmcuda_cuda::kernels::hy4::{
     IndexerInputs, IndexerWeights, LayerCaches, LayerWeights as AttentionWeights, Pass, PassView,
 };
 use llmcuda_cuda::kernels::hy4_trunk::{
-    Activations, EngramOperands, Gate, Join, Output, Read, Run, SPREAD_ROWS, Write,
+    Activations, EngramOperands, Gate, Input, Join, Output, Read, Run, SPREAD_ROWS, Write,
 };
 use llmcuda_cuda::kernels::lm_head::{HeadFormat, HeadTensor};
 use llmcuda_cuda::kernels::moe_low::LowStacks;
@@ -239,24 +239,27 @@ impl Card<'_> {
             }
             kernels.multiply(stream, &s.x, &mut runs, &mut s.partial, rows)?;
         }
-        let rank = self.hy.q_rank as usize;
-        trunk
-            .norm(
-                stream,
-                &s.q_a,
-                &w.q_a_norm,
-                s.q_r.to(rows),
-                rank,
-                rows,
-                self.eps,
-            )
-            .map_err(err)?;
         {
             let mut runs: SmallVec<[Run<'_>; 4]> = smallvec![Run::new(&w.q_b, &mut s.wide)];
             if let Some(ix) = &w.indexer {
                 runs.push(Run::new(&ix.q_b, &mut s.index_queries));
             }
-            kernels.multiply(stream, &s.q_r, &mut runs, &mut s.partial, rows)?;
+            let (weight, eps) = (&w.q_a_norm, self.eps);
+            if rows == 1 {
+                let x = Input::Normed {
+                    x: &s.q_a,
+                    weight,
+                    eps,
+                };
+                trunk.gemv(stream, x, &mut runs, rows).map_err(err)?;
+            } else {
+                let to = s.q_r.to(rows);
+                let rank = self.hy.q_rank as usize;
+                trunk
+                    .norm(stream, &s.q_a, weight, to, rank, rows, eps)
+                    .map_err(err)?;
+                kernels.multiply(stream, &s.q_r, &mut runs, &mut s.partial, rows)?;
+            }
         }
 
         let view = PassView::new(pass, &s.table, &s.sparse_turns, &s.window_turns);
@@ -388,22 +391,27 @@ impl Card<'_> {
                 experts.output
             }
         };
-        let shape = Join {
-            hidden: w.width,
-            latent,
-            stride: w.down.k,
-        };
-        let routed = w.routed.is_some().then_some(&s.routed);
-        trunk
-            .join(stream, &s.wide, routed, s.y.to(rows), shape, rows)
-            .map_err(err)?;
-        kernels.multiply(
-            stream,
-            &s.y,
-            &mut [Run::new(&w.down, &mut s.out)],
-            &mut s.partial,
-            rows,
-        )?;
+        let mut runs = [Run::new(&w.down, &mut s.out)];
+        if rows == 1 && w.routed.is_some() {
+            let x = Input::Joined {
+                gate_up: &s.wide,
+                routed: &s.routed,
+                hidden: w.width,
+                latent,
+            };
+            trunk.gemv(stream, x, &mut runs, rows).map_err(err)?;
+        } else {
+            let shape = Join {
+                hidden: w.width,
+                latent,
+                stride: w.down.k,
+            };
+            let routed = w.routed.is_some().then_some(&s.routed);
+            trunk
+                .join(stream, &s.wide, routed, s.y.to(rows), shape, rows)
+                .map_err(err)?;
+            kernels.multiply(stream, &s.y, &mut runs, &mut s.partial, rows)?;
+        }
         self.apart = self.partial;
         self.seen_output("ffn_out_raw", layer)?;
         Ok(())

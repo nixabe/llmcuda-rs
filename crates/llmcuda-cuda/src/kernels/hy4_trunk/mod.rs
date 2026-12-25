@@ -34,7 +34,7 @@ use crate::comm::Comm;
 use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, DriverError};
 
 pub use best::{Best, BestScratch};
-pub use dense::{Dense, Floats, GEMV_MAX_ROWS, MAX_RUNS, Run};
+pub use dense::{Dense, Floats, GEMV_MAX_ROWS, Input, MAX_RUNS, Run};
 pub use engram::EngramOperands;
 pub use route::Join;
 pub use streams::{Gate, Output, Read, SPREAD_ROWS, TurnScratch, Write};
@@ -47,6 +47,7 @@ const SRC: &str = concat!(
     include_str!("turn.cuh"),
     include_str!("engram.cuh"),
     include_str!("route.cuh"),
+    include_str!("staged.cuh"),
     include_str!("best.cuh")
 );
 
@@ -136,6 +137,9 @@ fn elementwise(n: usize) -> LaunchDims {
 pub struct TrunkKernels {
     /// By rows of activations: one, two, and up to four a tile.
     gemv: [CudaFunction; 3],
+    /// One row, made of what came before in the same launch.
+    gemv_normed: CudaFunction,
+    gemv_joined: CudaFunction,
     /// Up to one, and up to eight a tile.
     gemv_f32: [CudaFunction; 2],
     gemv_bf16: [CudaFunction; 2],
@@ -179,6 +183,8 @@ impl TrunkKernels {
         let k = |name: &str| Cuda::kernel(&module, name);
         Ok(Self {
             gemv: [k("h4_gemv_t1")?, k("h4_gemv_t2")?, k("h4_gemv_t4")?],
+            gemv_normed: k("h4_gemv_normed")?,
+            gemv_joined: k("h4_gemv_joined")?,
             gemv_f32: [k("h4_gemv_f32_t1")?, k("h4_gemv_f32_t8")?],
             gemv_bf16: [k("h4_gemv_bf16_t1")?, k("h4_gemv_bf16_t8")?],
             embed: k("h4_embed")?,

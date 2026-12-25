@@ -125,6 +125,61 @@ impl<'a> Run<'a> {
     }
 }
 
+/// The activations of a [`TrunkKernels::gemv`]: `[positions][k]`, or one
+/// position's from what they are made of, which saves the launch that makes
+/// them. The bits are the same.
+#[derive(Clone, Copy)]
+pub enum Input<'a> {
+    Rows(&'a CudaSlice<f32>),
+    /// As [`TrunkKernels::norm`] makes them.
+    Normed {
+        x: &'a CudaSlice<f32>,
+        weight: &'a CudaSlice<f32>,
+        eps: f32,
+    },
+    /// As [`TrunkKernels::join`] does; `k` is its stride.
+    Joined {
+        gate_up: &'a CudaSlice<f32>,
+        routed: &'a CudaSlice<f32>,
+        hidden: usize,
+        latent: usize,
+    },
+}
+
+/// Most columns of a row made in the launch. Mirrors `H4_STAGED_MOST`.
+const STAGED_MOST: usize = 3072;
+
+impl Input<'_> {
+    fn check(&self, positions: usize, k: usize) -> Res<()> {
+        if !matches!(self, Self::Rows(_)) && (positions != 1 || k > STAGED_MOST) {
+            return Err(TrunkError::Shape(
+                "one position of up to 3,072 columns, made in the launch",
+            ));
+        }
+        if let Self::Joined { hidden, latent, .. } = self
+            && !(hidden.is_multiple_of(4) && latent.is_multiple_of(4) && hidden + latent <= k)
+        {
+            return Err(TrunkError::Shape("a joined row of whole fours, within k"));
+        }
+        match self {
+            Self::Rows(x) => need("gemv x", positions * k, x.len()),
+            Self::Normed { x, weight, .. } => {
+                need("gemv x", k, x.len())?;
+                need("gemv x's norm", k, weight.len())
+            }
+            Self::Joined {
+                gate_up,
+                routed,
+                hidden,
+                latent,
+            } => {
+                need("gemv x's gate and up", 2 * hidden, gate_up.len())?;
+                need("gemv x's routed", *latent, routed.len())
+            }
+        }
+    }
+}
+
 impl TrunkKernels {
     /// `runs[r].to[t][n] = sum_k runs[r].w[n][k] * x[t][k]` for up to
     /// [`GEMV_MAX_ROWS`] positions: every matrix that reads `x`, in one
@@ -133,7 +188,7 @@ impl TrunkKernels {
     pub fn gemv(
         &self,
         stream: &Arc<CudaStream>,
-        x: &CudaSlice<f32>,
+        x: Input<'_>,
         runs: &mut [Run<'_>],
         positions: usize,
     ) -> Res<()> {
@@ -143,7 +198,7 @@ impl TrunkKernels {
             ));
         }
         let k = runs[0].w.k;
-        need("gemv x", positions * k, x.len())?;
+        x.check(positions, k)?;
         let (mut ends, mut strides) = ([i32::MAX; MAX_RUNS], [0i32; MAX_RUNS]);
         let mut rows_all = 0;
         for (i, r) in runs.iter().enumerate() {
@@ -171,8 +226,28 @@ impl TrunkKernels {
         };
         let shape = [k as i32, rows_all as i32, positions as i32];
         let missing = runs.len()..MAX_RUNS;
-        let mut l = Cuda::launch(stream, &self.gemv[kernel]);
-        l.arg(x);
+        let widths = match x {
+            Input::Joined { hidden, latent, .. } => [hidden as i32, latent as i32],
+            _ => [0; 2],
+        };
+        let mut l = Cuda::launch(
+            stream,
+            match x {
+                Input::Rows(_) => &self.gemv[kernel],
+                Input::Normed { .. } => &self.gemv_normed,
+                Input::Joined { .. } => &self.gemv_joined,
+            },
+        );
+        match &x {
+            Input::Rows(x) => l.arg(*x),
+            Input::Normed { x, weight, eps } => l.arg(*x).arg(*weight).arg(eps),
+            Input::Joined {
+                gate_up, routed, ..
+            } => {
+                l.arg(*gate_up).arg(*routed);
+                l.arg(&widths[0]).arg(&widths[1])
+            }
+        };
         for r in runs.iter() {
             l.arg(&r.w.quants);
         }

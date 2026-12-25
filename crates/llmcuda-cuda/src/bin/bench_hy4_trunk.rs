@@ -21,7 +21,7 @@ use cudarc::driver::{CudaSlice, CudaStream};
 use llmcuda_backend::{Backend, EventKind, KernelLaunch, LaunchDims, PushArg};
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::hy4_trunk::{
-    Activations, Dense, Gate, Output, Read, Run, STREAMS, TrunkKernels, TurnScratch, Write,
+    Activations, Dense, Gate, Input, Output, Read, Run, STREAMS, TrunkKernels, TurnScratch, Write,
 };
 use tracing::{info, warn};
 
@@ -222,7 +222,7 @@ fn main() -> Res<()> {
                     let held = held[round % COPIES].iter();
                     let mut runs: Vec<Run<'_>> =
                         held.zip(&mut outs).map(|(w, to)| Run::new(w, to)).collect();
-                    Ok(kernels.gemv(&stream, &x, &mut runs, rows)?)
+                    Ok(kernels.gemv(&stream, Input::Rows(&x), &mut runs, rows)?)
                 })?;
                 let elements = launch.rows.iter().sum::<usize>() * launch.k;
                 let bytes = elements as f64 * 34.0 / 32.0;

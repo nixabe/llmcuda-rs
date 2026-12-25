@@ -6,7 +6,7 @@ use cudarc::driver::{CudaSlice, CudaStream};
 use llmcuda_cuda::comm::Rank;
 use llmcuda_cuda::kernels::hgemm::{HalfWeight, HgemmKernels};
 use llmcuda_cuda::kernels::hy4::Hy4Kernels;
-use llmcuda_cuda::kernels::hy4_trunk::{GEMV_MAX_ROWS, Run, TrunkKernels};
+use llmcuda_cuda::kernels::hy4_trunk::{GEMV_MAX_ROWS, Input, Run, TrunkKernels};
 use llmcuda_cuda::kernels::lm_head::{LmHeadGeometry, LmHeadKernels};
 use llmcuda_cuda::kernels::moe_low::{LowActivation, LowExperts, LowFormats};
 use llmcuda_model::{Hy4Config, ModelConfig};
@@ -79,7 +79,7 @@ impl Kernels {
         rows: usize,
     ) -> Res<()> {
         if rows <= GEMV_MAX_ROWS {
-            let done = self.trunk.gemv(stream, &x.full, runs, rows);
+            let done = self.trunk.gemv(stream, Input::Rows(&x.full), runs, rows);
             return done.map_err(err);
         }
         for run in runs {

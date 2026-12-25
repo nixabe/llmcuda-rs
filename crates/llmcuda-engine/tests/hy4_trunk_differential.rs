@@ -12,8 +12,8 @@ use llmcuda_backend::{Backend, Collective};
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::comm::{CommConfig, CommError, Joint, Team};
 use llmcuda_cuda::kernels::hy4_trunk::{
-    Activations, Best, BestScratch, Dense, EngramOperands, Floats, Gate, Join, Output, Read, Run,
-    TrunkKernels, TurnScratch, Write,
+    Activations, Best, BestScratch, Dense, EngramOperands, Floats, Gate, Input, Join, Output, Read,
+    Run, TrunkKernels, TurnScratch, Write,
 };
 use llmcuda_kernels::compare::{Tolerance, assert_matches, compare};
 use llmcuda_kernels::gemv::gemv;
@@ -129,7 +129,9 @@ fn one_launch_multiplies_by_every_matrix_of_an_input() {
                     stride: w.rows + 8,
                 })
                 .collect();
-            r.kernels.gemv(&r.stream, &xd, &mut runs, t).unwrap();
+            r.kernels
+                .gemv(&r.stream, Input::Rows(&xd), &mut runs, t)
+                .unwrap();
             for (i, (out, n)) in out.iter().zip(rows).enumerate() {
                 let got = r.down(out);
                 for p in 0..t {
@@ -146,6 +148,80 @@ fn one_launch_multiplies_by_every_matrix_of_an_input() {
                 }
             }
         }
+    }
+}
+
+/// A row normed or joined in the launch that multiplies by it, against the
+/// row the separate launch makes: the same bits.
+#[test]
+fn a_row_made_in_the_launch_is_the_row_made_before_it() {
+    let Some(r) = rig() else { return };
+    let mut rng = Rng::new(8);
+    let matrix = |rng: &mut Rng, rows: usize, k: usize| {
+        let (_, quants, scales, _) = q8(rng, rows * k);
+        Dense::upload(&r.stream, &quants, &scales, rows, k).unwrap()
+    };
+    let products = |x: Input<'_>, w: &[Dense]| {
+        let mut out: Vec<_> = w.iter().map(|w| r.zeros(w.rows)).collect();
+        let mut runs: Vec<_> = w
+            .iter()
+            .zip(&mut out)
+            .map(|(w, to)| Run::new(w, to))
+            .collect();
+        r.kernels.gemv(&r.stream, x, &mut runs, 1).unwrap();
+        out.iter().map(|o| r.down(o)).collect::<Vec<_>>()
+    };
+
+    let k = 1024;
+    let w = [matrix(&mut rng, 4096, k), matrix(&mut rng, 2048, k)];
+    let (x, weight) = (
+        r.up(&rng.vec_f32(k, -4.0, 4.0)),
+        r.up(&rng.vec_f32(k, 0.2, 1.5)),
+    );
+    let mut row = r.zeros(k);
+    let to = Activations {
+        full: Some(&mut row),
+        half: None,
+    };
+    r.kernels
+        .norm(&r.stream, &x, &weight, to, k, 1, EPS)
+        .unwrap();
+    let (x, weight, eps) = (&x, &weight, EPS);
+    let got = products(Input::Normed { x, weight, eps }, &w);
+    assert!(got == products(Input::Rows(&row), &w), "normed");
+    assert!(got[0].iter().any(|v| *v != 0.0));
+
+    // A card's half of the shared expert, padded, and the whole of it.
+    for (hidden, stride) in [(768, 2560), (1536, 3072)] {
+        let latent = 1536;
+        let w = [matrix(&mut rng, 3072, stride)];
+        let gate_up = r.up(&rng.vec_f32(2 * hidden, -8.0, 8.0));
+        let routed = r.up(&rng.vec_f32(latent, -8.0, 8.0));
+        let mut row = r.zeros(stride);
+        let to = Activations {
+            full: Some(&mut row),
+            half: None,
+        };
+        let shape = Join {
+            hidden,
+            latent,
+            stride,
+        };
+        let from = Some(&routed);
+        r.kernels
+            .join(&r.stream, &gate_up, from, to, shape, 1)
+            .unwrap();
+        let (gate_up, routed) = (&gate_up, &routed);
+        let joined = Input::Joined {
+            gate_up,
+            routed,
+            hidden,
+            latent,
+        };
+        assert!(
+            products(joined, &w) == products(Input::Rows(&row), &w),
+            "joined, {stride}"
+        );
     }
 }
 

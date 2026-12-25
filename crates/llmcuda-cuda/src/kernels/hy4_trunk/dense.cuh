@@ -69,9 +69,19 @@ struct H4Rows {
     }
 };
 
-template <int TT, int RT>
+// The activations of a pass, where the launch before left them.
+struct H4Rows32 {
+    const float* x;
+    int k_dim;
+    __device__ __forceinline__ void stage() const {}
+    __device__ __forceinline__ float4 at(int t, int e) const {
+        return *(const float4*)(x + (long long)t * k_dim + e);
+    }
+};
+
+template <int TT, int RT, class X>
 __device__ __forceinline__ void h4_gemv_body(
-    const H4Stack& of, const float* __restrict__ x, int k_dim, int n_rows, int n_tokens) {
+    const H4Stack& of, const X& x, int k_dim, int n_rows, int n_tokens) {
     const int warps = gridDim.x * (blockDim.x >> 5) * RT;
     int first = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * RT;
     int t0 = blockIdx.y * TT;
@@ -89,6 +99,8 @@ __device__ __forceinline__ void h4_gemv_body(
     uint4 cur[RT];
     float dcur[RT];
     at.read<RT>(off, k_dim, cur, dcur);
+    // Behind the first weights: they are on their way meanwhile.
+    x.stage();
     int c = 0;
     while (true) {
         // What follows this step, in these rows or in the warp's next: its
@@ -110,7 +122,7 @@ __device__ __forceinline__ void h4_gemv_body(
             float4 xv[TT];
             #pragma unroll
             for (int i = 0; i < TT; ++i) {
-                xv[i] = (t0 + i < n_tokens) ? *(const float4*)(x + (long long)(t0 + i) * k_dim + e0)
+                xv[i] = (t0 + i < n_tokens) ? x.at(t0 + i, e0)
                                             : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             }
             #pragma unroll
@@ -151,16 +163,22 @@ __device__ __forceinline__ void h4_gemv_body(
     }
 }
 
-#define H4_GEMV(NAME, TT, RT)                                                                  \
-extern "C" __global__ void NAME(const float* __restrict__ x,                                   \
+// What every form of the product is launched with.
+#define H4_GEMV_ARGS                                                                           \
     const signed char* q0, const signed char* q1, const signed char* q2, const signed char* q3, \
     const unsigned short* d0, const unsigned short* d1, const unsigned short* d2,              \
     const unsigned short* d3, float* o0, float* o1, float* o2, float* o3,                      \
     int e0, int e1, int e2, int e3, int s0, int s1, int s2, int s3,                            \
-    int k_dim, int n_rows, int n_tokens) {                                                     \
-    H4Stack of = { { q0, q1, q2, q3 }, { d0, d1, d2, d3 }, { o0, o1, o2, o3 },                 \
-                   { e0, e1, e2, e3 }, { s0, s1, s2, s3 } };                                   \
-    h4_gemv_body<TT, RT>(of, x, k_dim, n_rows, n_tokens);                                      \
+    int k_dim, int n_rows, int n_tokens
+#define H4_GEMV_STACK                                                                          \
+    { { q0, q1, q2, q3 }, { d0, d1, d2, d3 }, { o0, o1, o2, o3 }, { e0, e1, e2, e3 },          \
+      { s0, s1, s2, s3 } }
+
+#define H4_GEMV(NAME, TT, RT)                                                                  \
+extern "C" __global__ void NAME(const float* __restrict__ x, H4_GEMV_ARGS) {                   \
+    const H4Stack of = H4_GEMV_STACK;                                                          \
+    const H4Rows32 rows = { x, k_dim };                                                        \
+    h4_gemv_body<TT, RT>(of, rows, k_dim, n_rows, n_tokens);                                   \
 }
 H4_GEMV(h4_gemv_t1, 1, 8)
 H4_GEMV(h4_gemv_t2, 2, 4)

@@ -275,9 +275,8 @@ impl Card {
 /// The drafter's file and as many of the visible cards as there are, or why
 /// there is nothing to run.
 fn fixtures() -> Option<(GgufFile, usize)> {
-    llmcuda_log::init(llmcuda_log::LogLevel::Info, false);
     let Some(path) = std::env::var_os("LLMCUDA_HY4_DRAFTER") else {
-        tracing::warn!("SKIPPED: LLMCUDA_HY4_DRAFTER is not set");
+        println!("SKIPPED: LLMCUDA_HY4_DRAFTER is not set");
         return None;
     };
     let cards = match Cuda::available() {
@@ -285,7 +284,7 @@ fn fixtures() -> Option<(GgufFile, usize)> {
         false => 0,
     };
     if cards == 0 {
-        tracing::warn!("SKIPPED: no CUDA device");
+        println!("SKIPPED: no CUDA device");
         return None;
     }
     let file = GgufFile::open(path).expect("the drafter's GGUF");
@@ -317,7 +316,7 @@ fn arrangements(cards: usize) -> Vec<(&'static str, usize, bool)> {
     ];
     let missing = all.iter().filter(|a| a.1 > cards).count();
     if missing > 0 {
-        tracing::warn!("SKIPPED: {missing} of 3 arrangements want a second card");
+        println!("SKIPPED: {missing} of 3 arrangements want a second card");
     }
     all.into_iter().filter(|a| a.1 <= cards).collect()
 }
@@ -396,7 +395,7 @@ fn hold(what: &str, source: usize, states: &[f32], drafted: &[Drafted], expected
         .fold(0f32, f32::max);
     let tokens: Vec<u32> = drafted.iter().map(|d| d.token).collect();
     let wanted: Vec<u32> = expected.drafted.iter().map(|d| d.token).collect();
-    tracing::info!(
+    println!(
         "{what}, source {source}: states {:.2e} of the peak off, confidences {sure:.2e}, {tokens:?}",
         off / peak
     );
@@ -457,7 +456,7 @@ fn how_long_a_draft_takes() {
                 of[ROUNDS / 2]
             };
             let line: Vec<String> = (0..TOKENS).map(|t| format!("{:.2}", median(t))).collect();
-            tracing::info!(
+            println!(
                 "round {round}, {what}: 1 to {TOKENS} tokens {} ms",
                 line.join(" ")
             );

@@ -95,7 +95,7 @@ fn fixtures() -> Option<(PathBuf, PathBuf)> {
     let path = |name: &str| std::env::var_os(name).map(PathBuf::from);
     let found = path("LLMCUDA_DFLY_GOLDEN_DIR").zip(path("LLMCUDA_HY4_DRAFTER"));
     if found.is_none() {
-        tracing::warn!("SKIPPED: LLMCUDA_DFLY_GOLDEN_DIR and LLMCUDA_HY4_DRAFTER are not both set");
+        println!("SKIPPED: LLMCUDA_DFLY_GOLDEN_DIR and LLMCUDA_HY4_DRAFTER are not both set");
     }
     found
 }
@@ -129,7 +129,6 @@ fn hold(
 
 #[test]
 fn a_draft_pass_is_the_publishers() {
-    llmcuda_log::init(llmcuda_log::LogLevel::Info, false);
     let Some((goldens, drafter)) = fixtures() else {
         return;
     };
@@ -201,7 +200,7 @@ fn a_draft_pass_is_the_publishers() {
                 layer.forward(&mut short, &read[..read.len() - KEY], &positions, eps);
                 let off = compare(&short, after).max_abs_error;
                 let peak = after.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-                tracing::info!("{case}: the control is {:.2e} of the peak off", off / peak);
+                println!("{case}: the control is {:.2e} of the peak off", off / peak);
                 assert!(off / peak > 4.0 * output.peak, "{case}: the control passes");
             }
             layer.forward(&mut x, &read, &positions, eps);
@@ -263,7 +262,7 @@ fn a_draft_pass_is_the_publishers() {
         }
     }
     for (what, (peak, cosine)) in worst {
-        tracing::info!("{what}: worst {peak:.2e} of the peak, 1 - cosine {cosine:.2e}");
+        println!("{what}: worst {peak:.2e} of the peak, 1 - cosine {cosine:.2e}");
     }
-    tracing::info!("{agreed} of {proposed} tokens before a first difference");
+    println!("{agreed} of {proposed} tokens before a first difference");
 }

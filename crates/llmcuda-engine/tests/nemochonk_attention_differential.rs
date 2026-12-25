@@ -285,7 +285,8 @@ fn attention_reads(row: CacheRow) {
     let (h, d) = (Q_HEADS, HEAD_DIM);
     let scale = 1.0 / (d as f32).sqrt();
     // Dense only, dense into sparse, sparse only; one row (many splits), a
-    // few, and a pass.
+    // few, and a pass. The narrow ones among them lie over the positions at
+    // which a row takes a split more.
     for (first, rows, budget) in [
         (0, 1, 2048),
         (0, 37, 2048),
@@ -295,6 +296,10 @@ fn attention_reads(row: CacheRow) {
         (5000, 1, 2048),
         (5000, 5, 2048),
         (300, 33, 40),
+        (62, 4, 2048),
+        (126, 3, 2048),
+        (1021, 4, 2048),
+        (2046, 4, 2048),
     ] {
         let total = first + rows;
         // Keys and queries large enough that the softmax is not flat.
@@ -341,7 +346,8 @@ fn attention_reads(row: CacheRow) {
         // SAFETY: the caches hold `total` positions, the lists earlier ones.
         unsafe { k.attend(&stream, &qd, kv, &seld, &mut out, &mut part, at, scale) }.unwrap();
         let got = Cuda::download(&stream, &out).unwrap();
-        let q = values(&halves(&q));
+        let q_all = q;
+        let q = values(&halves(&q_all));
         let mut worst = 0.0f32;
         for (i, (got, q)) in got.chunks(d).zip(q.chunks(d)).enumerate() {
             let r = i / h;
@@ -377,6 +383,26 @@ fn attention_reads(row: CacheRow) {
             for (g, w) in got.iter().zip(&want) {
                 worst = worst.max((f64::from(*g) - w).abs() as f32);
             }
+        }
+        // A drafted step is a step a row: a row of a narrow pass has the bits
+        // it has alone.
+        for r in 0..rows * usize::from(rows <= GEMV_MAX_ROWS) {
+            let (qd, seld) = (
+                up(&stream, &halves(&q_all[r * h * d..][..h * d])),
+                up(&stream, &sel[r * budget..][..budget]),
+            );
+            let mut out = Cuda::alloc_zeros::<f32>(&stream, h * d).unwrap();
+            let at = Attend {
+                first: first + r,
+                rows: 1,
+                budget,
+            };
+            // SAFETY: as above.
+            unsafe { k.attend(&stream, &qd, kv, &seld, &mut out, &mut part, at, scale) }.unwrap();
+            let alone = Cuda::download(&stream, &out).unwrap();
+            let same = alone.iter().zip(&got[r * h * d..][..h * d]);
+            let same = same.filter(|(a, b)| a.to_bits() == b.to_bits()).count();
+            assert_eq!(same, h * d, "{at:?} beside {rows} rows from {first}");
         }
         let splits = NemoKernels::attention_splits(at);
         println!("{at:?}, {splits} splits: {worst:.2e}");

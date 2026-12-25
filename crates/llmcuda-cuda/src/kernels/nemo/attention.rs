@@ -341,10 +341,12 @@ impl NemoKernels {
     }
 
     /// Splits of a row's keys that fill the card, for `at`: one once a
-    /// pass has rows enough of its own, or keys too few to deal.
+    /// pass has rows enough of its own, or keys too few to deal. In a pass of
+    /// at most [`GEMV_MAX_ROWS`] these are the last row's, and a row before
+    /// it takes no more than it would alone.
     pub fn attention_splits(at: Attend) -> usize {
         let keys = (at.first + at.rows).min(at.budget);
-        (144 / at.rows.max(1)).clamp(1, keys.div_ceil(WINDOW).div_ceil(4).max(1))
+        (144 / at.rows.max(GEMV_MAX_ROWS)).clamp(1, keys.div_ceil(WINDOW).div_ceil(4).max(1))
     }
 
     /// Floats of the splits' sums that [`Self::attend`] needs for up to
@@ -356,7 +358,9 @@ impl NemoKernels {
 
     /// `softmax(q k^T * scale) v` for `at.rows` rows of [`Q_HEADS`] queries
     /// `[rows][16][256]`, binary16, over the positions `sel` lists (every
-    /// one for the rows within the budget), into `out` `[rows][16][256]`.
+    /// one for the rows within the budget), into `out` `[rows][16][256]`. In
+    /// a pass of at most [`GEMV_MAX_ROWS`] a row's bits are those of a pass
+    /// of that row alone.
     ///
     /// # Safety
     ///
@@ -390,6 +394,7 @@ impl NemoKernels {
             need("attend workspace", part.len(), sums)?;
         }
         let (first, budget, splits_i) = (at.first as i32, at.budget as i32, splits as i32);
+        let alone = i32::from(at.rows <= GEMV_MAX_ROWS);
         let kernel = match kv.row {
             CacheRow::F16 => &self.attn,
             CacheRow::Q8_0 => &self.attn_q8,
@@ -403,13 +408,15 @@ impl NemoKernels {
             .arg(&mut *part)
             .arg(&first)
             .arg(&budget)
-            .arg(&scale);
+            .arg(&scale)
+            .arg(&alone);
         // SAFETY: a block a split of a row; the caller vouches for the
         // caches and the lists, and the rest is checked above.
         unsafe { l.launch(cfg((splits, at.rows, 1), 64, 0)) }?;
         if splits > 1 {
             let mut l = Cuda::launch(stream, &self.attn_combine);
             l.arg(&*part).arg(&mut *out).arg(&splits_i);
+            l.arg(&first).arg(&budget).arg(&alone);
             // SAFETY: a block a head of a row over the sums just launched.
             unsafe { l.launch(cfg((Q_HEADS, at.rows, 1), HEAD_DIM as u32, 0)) }?;
         }

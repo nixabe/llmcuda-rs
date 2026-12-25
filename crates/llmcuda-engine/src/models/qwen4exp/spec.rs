@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use llmcuda_gguf::GgufFile;
+use llmcuda_gguf::{GgufFile, may_lock};
 use llmcuda_model::{DeviceBackend, EngramStore, KvCacheType, ModelConfig, Qwen4Config, qwen4};
 
 use crate::models::images::ImageInput;
@@ -96,7 +96,7 @@ impl ModelSpec for Qwen4Exp {
         plan: &mut VramPlan,
     ) -> Result<(), String> {
         let q4: &Qwen4Config = config.get().expect("a qwen4exp configuration");
-        plan_table(q4.engram_store, options, plan);
+        plan_table(q4.engram_store, options, plan)?;
         plan_experts(config, options, plan);
         // The sparse-attention indexer: a key a block and attention layer
         // for every position served, and a score a block for each of the
@@ -188,13 +188,17 @@ fn check_table(path: &Path, want: Option<[u64; 2]>) -> Result<&'static str, Stri
 }
 
 /// The n-gram table, taken off the card where it is held elsewhere.
-fn plan_table(store: EngramStore, options: &ServingOptions, plan: &mut VramPlan) {
+fn plan_table(
+    store: EngramStore,
+    options: &ServingOptions,
+    plan: &mut VramPlan,
+) -> Result<(), String> {
     // The HIP forward holds a `device` table in host memory: its card has no
     // room for it.
     if store == EngramStore::Device && options.backend == DeviceBackend::Cuda {
         plan.notes
             .push("\nengram           n-gram table held on the device".to_owned());
-        return;
+        return Ok(());
     }
     let file = options.ngram_table_file.as_ref().unwrap_or(&options.model);
     let table = GgufFile::open(file)
@@ -208,6 +212,9 @@ fn plan_table(store: EngramStore, options: &ServingOptions, plan: &mut VramPlan)
                 .map(<[u8]>::len)
         })
         .unwrap_or(0) as u64;
+    if store == EngramStore::MappedLock {
+        may_lock(table).map_err(|e| format!("--engram mapped-lock: {e}"))?;
+    }
     plan.budget.weights_bytes = plan.budget.weights_bytes.saturating_sub(table);
     plan.notes.push(format!(
         "\nengram           {:.2} GiB n-gram table {}",
@@ -215,10 +222,13 @@ fn plan_table(store: EngramStore, options: &ServingOptions, plan: &mut VramPlan)
         match store {
             EngramStore::MappedPreload =>
                 "read through the file mapping, read into the page cache at load",
+            EngramStore::MappedLock =>
+                "read through the file mapping, read into the page cache at load and locked there",
             EngramStore::Mapped => "read through the file mapping",
             EngramStore::Device | EngramStore::Host => "held in host memory",
         }
     ));
+    Ok(())
 }
 
 /// The routed expert stacks of the first layers, in host memory.

@@ -1109,7 +1109,13 @@ held while serving:
   the disk. The page cache is the OS's and shared: every worker and every
   server process that maps the same file reads one copy, where `host` pins
   one a worker. It is not locked — under memory pressure the OS may drop
-  pages again, and a row read after that comes from the disk.
+  pages again, and a row read after that comes from the disk. That pressure
+  need not be the server's: another process reading a large file is enough.
+- `mapped-lock`: `mapped-preload`, and then locked in memory for as long as
+  the model is served (`GgufFile::lock`, `mlock`). Still the page cache's one
+  copy, which now cannot be dropped. Preflight asks the OS whether the
+  process may lock that much before anything is loaded; each worker's
+  mapping counts against the limit by itself.
 
 `host` is the default because it costs nothing that was measured: every
 cell of the CUDA head-to-head came out the same with the table on the host
@@ -1690,8 +1696,9 @@ beside it, and a prefill row's do on its pass's width.
 Neither the token embedding nor the n-gram table is on a card. A pass
 gathers its rows of both on the host: 64 rows of 54 bytes a token of the
 second. `--engram` says where the table is read from: `host`, a copy in the
-process's memory; `mapped-preload`, the file cache, read in at load; or
-`mapped`, the file as it is asked for. `device` is refused: the table is
+process's memory; `mapped-preload`, the file cache, read in at load;
+`mapped-lock`, the same, locked there; or `mapped`, the file as it is asked
+for. `device` is refused: the table is
 larger than what a card has left.
 
 | | A layer split | A tensor split |

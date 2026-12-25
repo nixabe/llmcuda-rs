@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use llmcuda_gguf::GgufFile;
+use llmcuda_gguf::{GgufFile, may_lock};
 use llmcuda_model::{DeviceBackend, EngramStore, Hy4Config, ModelConfig, SplitMode, hy4};
 
 use super::cuda::{Limits, cache_bytes, checkpoint_bytes, drafter_bytes, joined_by, scratch_bytes};
@@ -53,12 +53,16 @@ impl ModelSpec for HyFlash {
         hy.engram_store = options.ngram_table;
         if let Some(engram) = &hy.engram {
             let bytes = engram.table_rows * u64::from(engram.row_dim) / 32 * 18;
+            if hy.engram_store == EngramStore::MappedLock {
+                may_lock(bytes).map_err(|e| format!("--engram mapped-lock: {e}"))?;
+            }
             notes.push(format!(
                 "engram table     {:.2} GiB, {}",
                 gib(bytes),
                 match hy.engram_store {
                     EngramStore::Host => "copied into host memory",
                     EngramStore::MappedPreload => "in the page cache, read at load",
+                    EngramStore::MappedLock => "in the page cache, read at load and locked",
                     EngramStore::Mapped | EngramStore::Device => "read from the file as asked for",
                 }
             ));

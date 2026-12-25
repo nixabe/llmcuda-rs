@@ -315,14 +315,27 @@ impl Qwen4Model {
     /// (`GgufFile::preload`). Returns the bytes read: none for a table held
     /// any other way, or a model without one.
     pub fn preload_engram(&self) -> u64 {
-        let Some(EngramTable::Mapped(file)) = self.engram.as_ref().map(|e| &e.table) else {
+        let Some((file, table)) = self.mapped_engram() else {
             return 0;
         };
-        let table = file
-            .tensor_bytes(Role::EngramTable.suffix())
-            .expect("checked at load");
         file.preload(table);
         table.len() as u64
+    }
+
+    /// Keep that table in memory while the model lives (`GgufFile::lock`).
+    pub fn lock_engram(&self) -> Result<(), Qwen4Error> {
+        self.mapped_engram()
+            .map_or(Ok(()), |(file, table)| file.lock(table).map_err(err))
+    }
+
+    /// The n-gram table that is read through its file's mapping, and the
+    /// file.
+    fn mapped_engram(&self) -> Option<(&GgufFile, &[u8])> {
+        let EngramTable::Mapped(file) = &self.engram.as_ref()?.table else {
+            return None;
+        };
+        let table = file.tensor_bytes(Role::EngramTable.suffix());
+        Some((file, table.expect("checked at load")))
     }
 
     /// One position's gathered n-gram embedding rows, dequantized on the

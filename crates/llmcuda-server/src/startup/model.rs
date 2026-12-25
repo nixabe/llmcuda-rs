@@ -76,6 +76,7 @@ pub(crate) fn serving_options(
             EngramHome::Host => EngramStore::Host,
             EngramHome::Mapped => EngramStore::Mapped,
             EngramHome::MappedPreload => EngramStore::MappedPreload,
+            EngramHome::MappedLock => EngramStore::MappedLock,
         },
         ngram_table_file: args.engram_table.clone(),
         host_expert_layers: args.host_expert_layers,

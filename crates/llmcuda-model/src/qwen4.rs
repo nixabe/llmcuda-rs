@@ -174,6 +174,16 @@ pub enum EngramStore {
     /// cache is shared, so every worker and process that maps the same
     /// file reads one copy; the OS may still drop it under memory pressure.
     MappedPreload,
+    /// As [`Self::MappedPreload`], and locked: the OS may not drop it while
+    /// the model is served. Still the one copy all share.
+    MappedLock,
+}
+
+impl EngramStore {
+    /// Whether the whole table is read into the page cache at load.
+    pub const fn preloads(self) -> bool {
+        matches!(self, Self::MappedPreload | Self::MappedLock)
+    }
 }
 
 impl Qwen4Config {

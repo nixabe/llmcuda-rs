@@ -110,13 +110,16 @@ impl Qwen4ExpRuntime {
         if runtime.mmproj.is_some() && !Qwen4Model::SERVES_IMAGES {
             return Err(refuse("images in this build"));
         }
-        let placement = match config.get::<llmcuda_model::Qwen4Config>().copied() {
-            Some(q4) => match q4.engram_store {
-                EngramStore::Device => EngramPlacement::Device,
-                EngramStore::Host => EngramPlacement::Host,
-                EngramStore::Mapped | EngramStore::MappedPreload => EngramPlacement::Mapped,
-            },
-            None => return Err(refuse("a model that is not qwen4exp")),
+        let Some(q4) = config.get::<llmcuda_model::Qwen4Config>() else {
+            return Err(refuse("a model that is not qwen4exp"));
+        };
+        let store = q4.engram_store;
+        let placement = match store {
+            EngramStore::Device => EngramPlacement::Device,
+            EngramStore::Host => EngramPlacement::Host,
+            EngramStore::Mapped | EngramStore::MappedPreload | EngramStore::MappedLock => {
+                EngramPlacement::Mapped
+            }
         };
 
         if let Some(q4) = config.get_mut::<llmcuda_model::Qwen4Config>() {
@@ -146,16 +149,17 @@ impl Qwen4ExpRuntime {
             runtime.mtp_drafts > 0,
         )?;
         model.cache_host_experts(&stream, runtime.host_expert_cache)?;
-        if config
-            .get::<llmcuda_model::Qwen4Config>()
-            .copied()
-            .is_some_and(|q4| q4.engram_store == EngramStore::MappedPreload)
-        {
+        if store.preloads() {
             let started = std::time::Instant::now();
             let bytes = model.preload_engram();
+            let locked = store == EngramStore::MappedLock;
+            if locked {
+                model.lock_engram()?;
+            }
             tracing::info!(
-                "device {device_ordinal} qwen4exp: n-gram table read into the page cache, \
+                "device {device_ordinal} qwen4exp: n-gram table read into the page cache{}, \
                  {:.2} GiB in {:.1} s",
+                if locked { " and locked there" } else { "" },
                 bytes as f64 / (1u64 << 30) as f64,
                 started.elapsed().as_secs_f64(),
             );

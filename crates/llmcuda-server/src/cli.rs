@@ -36,6 +36,9 @@ pub enum EngramHome {
     /// startup instead of by the first requests. Every worker and process
     /// mapping the same file shares that one copy.
     MappedPreload,
+    /// As `mapped-preload`, with the table locked in RAM, so that the OS
+    /// cannot drop it while the server runs.
+    MappedLock,
 }
 
 /// Which speculative decoder to run.
@@ -229,7 +232,10 @@ pub struct Args {
     /// `mapped-preload` is `mapped` with the whole table read into the page
     /// cache at startup, so that the first requests do not wait on the disk
     /// — one copy in RAM, shared by every worker and process that maps the
-    /// same file, which the OS may drop again under memory pressure.
+    /// same file, which the OS may drop again under memory pressure;
+    /// `mapped-lock` is `mapped-preload` with that copy locked, so that it
+    /// may not: the limit of locked memory (`ulimit -l`) has to allow the
+    /// table, or the server does not start.
     /// `host` and `device` read nothing from the disk while serving and
     /// measured the same speed on the CUDA build, so the default is the one
     /// that leaves the VRAM free. The HIP build has no room for the table on

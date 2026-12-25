@@ -181,8 +181,11 @@ impl HostRows {
         match store {
             EngramStore::Device => Err(err("the n-gram table is not kept on a card")),
             EngramStore::Mapped => Ok(Table::Mapped),
-            EngramStore::MappedPreload => {
+            EngramStore::MappedPreload | EngramStore::MappedLock => {
                 file.preload(bytes);
+                if store == EngramStore::MappedLock {
+                    file.lock(bytes).map_err(err)?;
+                }
                 Ok(Table::Mapped)
             }
             EngramStore::Host => {

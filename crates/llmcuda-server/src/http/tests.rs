@@ -178,6 +178,27 @@ async fn a_chat_completion_splits_reasoning_text_and_calls() {
     assert_eq!(last["choices"][0]["finish_reason"], "tool_calls");
 }
 
+/// Counting a request's tokens needs no `max_tokens`, as Anthropic's does not;
+/// answering it does.
+#[tokio::test]
+async fn tokens_are_counted_without_a_limit_on_the_answer() {
+    let state = state();
+    let mut body = json!({ "messages": [{ "role": "user", "content": "look" }] });
+    let bytes = |body: &Value| Bytes::from(body.to_string());
+    let count = async |body: &Value| {
+        let counted = anthropic::count_tokens(State(state.clone()), bytes(body)).await;
+        let counted = counted.unwrap_or_else(|e| panic!("{}", e.payload()));
+        serde_json::to_value(counted.0).expect("JSON")["input_tokens"].clone()
+    };
+    let without = count(&body).await;
+    let refused = anthropic::messages(State(state.clone()), bytes(&body)).await;
+    let refused = refused.err().expect("an answer needs a limit");
+    assert!(refused.payload().to_string().contains("max_tokens"));
+    body["max_tokens"] = json!(16);
+    assert_eq!(without, count(&body).await);
+    assert!(without.as_u64().is_some_and(|tokens| tokens > 0));
+}
+
 #[tokio::test]
 async fn a_message_splits_reasoning_text_and_calls() {
     let state = state();

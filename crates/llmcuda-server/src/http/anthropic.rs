@@ -35,7 +35,10 @@ struct Message {
 #[derive(Debug, Deserialize)]
 struct MessagesRequest {
     messages: Vec<Message>,
-    max_tokens: u32,
+    /// Every request to `/v1/messages` has it, and one to count its tokens
+    /// need not.
+    #[serde(default)]
+    max_tokens: Option<u32>,
     #[serde(default)]
     system: Option<Content>,
     #[serde(default)]
@@ -297,6 +300,9 @@ fn stop_sequence(finish: &Finish) -> serde_json::Value {
 /// Turn a request into an admitted generation, shared by the streaming and
 /// non-streaming paths so they cannot drift.
 fn start(state: &AppState, request: &MessagesRequest) -> Result<Generation, ApiError> {
+    let max_tokens = request
+        .max_tokens
+        .ok_or_else(|| ApiError::bad_request(DIALECT, "max_tokens: field required"))?;
     let thinking = request.thinking_enabled(state.default_reasoning);
     let mut conversation = request.conversation()?;
     if request.tools_offered()? {
@@ -319,7 +325,7 @@ fn start(state: &AppState, request: &MessagesRequest) -> Result<Generation, ApiE
     let spec = GenerationSpec {
         prompt,
         images,
-        max_tokens: request.max_tokens,
+        max_tokens,
         stop: request
             .stop_sequences
             .iter()

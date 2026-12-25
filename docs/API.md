@@ -501,7 +501,7 @@ the end-of-turn token.
 
 `POST /v1/messages/count_tokens` returns `{"input_tokens": N}` for a request
 body, doing the same templating and tokenization the request itself would do
-and nothing else.
+and nothing else. It needs no `max_tokens`.
 
 ## Model name
 

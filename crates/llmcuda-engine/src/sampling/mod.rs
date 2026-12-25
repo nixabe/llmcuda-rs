@@ -43,6 +43,7 @@
 
 #[cfg(feature = "device")]
 pub(crate) mod picker;
+mod whole;
 
 /// What a request asked the sampler to do.
 ///
@@ -175,25 +176,16 @@ impl Sampler {
             "cannot sample from an empty logit vector"
         );
         let top_k = self.params.top_k as usize;
-        if top_k > 0 && top_k < logits.len() {
-            top_k_into(logits, top_k, scratch);
+        let every = top_k == 0 || top_k >= logits.len();
+        let max = if every {
+            whole::max(logits)
         } else {
-            scratch.clear();
-            scratch.extend(
-                logits
-                    .iter()
-                    .enumerate()
-                    .map(|(index, &logit)| (finite_or_floor(logit), index as u32)),
-            );
-        }
-
+            top_k_into(logits, top_k, scratch);
+            scratch.iter().fold(f32::NEG_INFINITY, |m, c| m.max(c.0))
+        };
         // Every survivor at -inf means every logit was non-finite; sampling
         // weights would be NaN. Answer index 0, the same token the device
         // argmax answers for an all-NaN vector.
-        let max = scratch
-            .iter()
-            .map(|&(logit, _)| logit)
-            .fold(f32::NEG_INFINITY, f32::max);
         if !max.is_finite() {
             return 0;
         }
@@ -204,14 +196,19 @@ impl Sampler {
             let target = f64::from(self.params.top_p.max(0.0));
             // The mass the cut must reach is measured against *all* current
             // candidates, so it is summed before any of them are dropped.
-            let total: f64 = scratch.iter().map(|&(logit, _)| weight(logit)).sum();
+            let total: f64 = if every {
+                whole::mass(logits, max, 1.0)
+            } else {
+                scratch.iter().map(|&(logit, _)| weight(logit)).sum()
+            };
+            let candidates = if every { logits.len() } else { scratch.len() };
             for cap in TOP_P_LADDER {
-                let sorted = cap.min(scratch.len());
-                if sorted < scratch.len() {
-                    // Partition the `sorted` largest to the front, then order
-                    // just that prefix: `select_nth` alone leaves the prefix
-                    // unordered, and the nucleus is defined by a *descending*
-                    // cumulative scan.
+                let sorted = cap.min(candidates);
+                // The `sorted` largest to the front, and in order: the
+                // nucleus is defined by a *descending* cumulative scan.
+                if every {
+                    whole::largest(logits, sorted, scratch);
+                } else if sorted < candidates {
                     scratch.select_nth_unstable_by(sorted - 1, |a, b| b.0.total_cmp(&a.0));
                 }
                 scratch[..sorted].sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
@@ -232,10 +229,16 @@ impl Sampler {
                     // The scan covered every candidate without reaching the
                     // target — floating-point shortfall at `top_p` ~ 1. Keep
                     // everything; that is what the target asked for.
-                    None if sorted == scratch.len() => break,
+                    None if sorted == candidates => break,
                     None => {}
                 }
             }
+        } else if every && self.params.min_p > 0.0 {
+            whole::largest(logits, logits.len(), scratch);
+        } else if every {
+            // Nothing cuts the vocabulary, so nothing has to list it.
+            let inv_t = self.params.temperature.recip();
+            return whole::draw(logits, max, inv_t, self.rng.next_f64(), scratch) as i32;
         }
 
         if self.params.min_p > 0.0 {

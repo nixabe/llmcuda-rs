@@ -13,7 +13,9 @@ pub struct ImagePlacement {
     pub start: usize,
     /// Merged grid height — rows of language-model tokens.
     pub grid_h: u32,
-    /// Merged grid width.
+    /// Merged grid width. A projector whose rows end in a token of their own
+    /// ([`ImageMarkup::row_ends`](crate::models::images::ImageMarkup)) has it
+    /// as a last column.
     pub grid_w: u32,
     /// Hash of the *preprocessed* image content (patches and grid), not the
     /// container bytes: two files that decode and resize identically are

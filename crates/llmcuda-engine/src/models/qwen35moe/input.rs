@@ -27,6 +27,7 @@ impl ImageInput for QwenImages {
             pad: "<|image_pad|>",
             around: &["<|vision_start|>", "<|vision_end|>"],
             wrap: None,
+            row_ends: None,
         }
     }
 

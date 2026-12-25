@@ -6,6 +6,7 @@
 //! draws a layer out. It runs on CUDA only.
 
 pub mod cuda;
+pub(super) mod input;
 pub(super) mod spec;
 
 /// Something the `nemochonk` forward could not do.

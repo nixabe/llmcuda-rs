@@ -184,6 +184,10 @@ pub fn published_projector(kind: &str) -> Option<Box<dyn images::ImageInput>> {
             llmcuda_model::MuseVisionConfig::muse_glimmer_1_5(),
             DeviceBackend::Cuda,
         ))),
+        #[cfg(feature = "cuda")]
+        "pixtral" => Some(Box::new(nemochonk::input::PixtralImages(
+            llmcuda_model::PixtralConfig::nemochonk(),
+        ))),
         _ => None,
     }
 }

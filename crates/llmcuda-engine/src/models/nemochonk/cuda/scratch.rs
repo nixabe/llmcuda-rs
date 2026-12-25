@@ -69,7 +69,14 @@ pub(super) struct Scratch {
 }
 
 impl Scratch {
+    /// Refuses a context that tracks events, which `Cuda::open` does not
+    /// make: a slice made there has two events of its own, and
+    /// [`Self::get`]'s handles, never dropped, would leave them behind,
+    /// some 2 MB of host memory a decoded token.
     pub(super) fn new(stream: &Arc<CudaStream>, layout: &Layout) -> Res<Self> {
+        if stream.context().is_event_tracking() {
+            return Err(err("a pass needs a device that `Cuda::open` opened"));
+        }
         Ok(Self {
             memory: Cuda::alloc_zeros::<u8>(stream, layout.bytes().max(ALIGN)).map_err(err)?,
         })

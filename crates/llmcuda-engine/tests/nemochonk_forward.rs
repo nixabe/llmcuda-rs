@@ -14,7 +14,7 @@ mod nemochonk_common;
 
 use std::sync::Arc;
 
-use cudarc::driver::{CudaContext, CudaStream};
+use cudarc::driver::CudaStream;
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::device::driver_available;
@@ -43,7 +43,7 @@ impl Rig {
             println!("SKIPPED: no CUDA driver on this host");
             return None;
         }
-        let ctx = CudaContext::new(0).expect("device 0 opens");
+        let ctx = Cuda::open(0).expect("device 0 opens");
         let stream = Cuda::default_stream(&ctx);
         let model = NemoModel::load(&ctx, &stream, file).expect("the model loads");
         let pass = NemoPass::new(&stream, &model, WIDTH, capacity).expect("scratch");

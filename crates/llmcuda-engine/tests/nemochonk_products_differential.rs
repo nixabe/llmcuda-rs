@@ -25,7 +25,7 @@ fn device() -> Option<(Arc<CudaContext>, Arc<CudaStream>)> {
         println!("SKIPPED: no CUDA driver on this host");
         return None;
     }
-    let ctx = CudaContext::new(0).expect("device 0 opens");
+    let ctx = Cuda::open(0).expect("device 0 opens");
     let stream = Cuda::default_stream(&ctx);
     Some((ctx, stream))
 }

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use cudarc::driver::{CudaContext, CudaStream};
+use cudarc::driver::CudaStream;
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_gguf::GgufFile;
@@ -71,7 +71,7 @@ impl NemoRuntime {
                 "nemochonk serves no drafting or images, and keeps keys and values alike".into(),
             ));
         }
-        let ctx = CudaContext::new(device_ordinal)?;
+        let ctx = Cuda::open(device_ordinal)?;
         let stream = Cuda::default_stream(&ctx);
         let used = || -> Result<u64, RuntimeError> {
             let memory = Cuda::memory_info(&ctx)?;

@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
+use cudarc::driver::{CudaSlice, CudaStream};
 use llmcuda_backend::{Backend, Element};
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::device::driver_available;
@@ -23,7 +23,7 @@ fn device() -> Option<(Arc<CudaStream>, NemoKernels)> {
         println!("SKIPPED: no CUDA driver on this host");
         return None;
     }
-    let ctx = CudaContext::new(0).expect("device 0 opens");
+    let ctx = Cuda::open(0).expect("device 0 opens");
     let stream = Cuda::default_stream(&ctx);
     let kernels = NemoKernels::new(&ctx).expect("the kernels compile");
     Some((stream, kernels))

@@ -25,6 +25,10 @@
 //!   up to itself, and the [`PICKS`] complete pools before it that an indexer
 //!   scores best ([`sparse_keys`], [`best_pools`]).
 //!
+//! Many consecutive rows read almost the same window, and then it is less
+//! work to take each cache row out of the latent once a head
+//! ([`unfold_row`], [`attend_unfolded`]). The two forms are one function.
+//!
 //! The softmax of both carries one learned logit a head whose value is zero,
 //! the sink.
 //!
@@ -52,6 +56,7 @@ mod rope;
 pub mod streams;
 #[cfg(test)]
 mod tests;
+mod unfold;
 
 pub use attend::{attend, sparse_keys, window_keys};
 pub use indexer::{
@@ -60,6 +65,7 @@ pub use indexer::{
 pub use latent::{absorbed_query, latent_row, project_heads};
 pub use layer::{LayerInputs, LayerWeights, layer_attention, layer_picks};
 pub use rope::{Turn, rotate, rotate_tail, turn};
+pub use unfold::{Unfolded, attend_unfolded, turned_query, unfold_row};
 
 /// Width of the part of a query head that is not rotated, `k_b`'s input.
 pub const NOPE: usize = 192;

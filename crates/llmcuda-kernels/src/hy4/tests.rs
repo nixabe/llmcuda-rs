@@ -136,6 +136,30 @@ fn absorbing_the_key_matrix_leaves_the_scores_alone() {
 }
 
 #[test]
+fn a_window_read_out_of_the_latent_is_the_one_read_in_it() {
+    let (heads, n, mut rng) = (3, 20, Xorshift64Star::new(12));
+    let w = Weights::new(&mut rng, heads);
+    let at = |p: usize| turn(MropePos::text(p as u32), WINDOW_BASE);
+    let cache: Vec<Vec<f32>> = (0..n)
+        .map(|p| latent_row(&rng.vec_f32(KEY, -1.0, 1.0), &w.kv_norm, 1e-5, &at(p)))
+        .collect();
+    let rows: Vec<Unfolded> = cache
+        .iter()
+        .map(|row| unfold_row(row, &w.k_b, &w.v_b, heads))
+        .collect();
+    let q = rng.vec_f32(heads * QUERY, -4.0, 4.0);
+    let (keys, sinks) = ((3..n).collect::<Vec<_>>(), [0.5, -30.0, 2.0]);
+    let absorbed = absorbed_query(&q, &w.k_b, heads, &at(n - 1));
+    let read = attend(&absorbed, &cache.concat(), &keys, &sinks);
+    let folded = project_heads(&w.v_b, &read, heads);
+    let unfolded = attend_unfolded(&turned_query(&q, &at(n - 1)), rows[3..].iter(), &sinks);
+    assert!(folded.iter().any(|v| v.abs() > 1e-2));
+    for (a, b) in folded.iter().zip(&unfolded) {
+        assert!((a - b).abs() < 2e-5, "{a} against {b}");
+    }
+}
+
+#[test]
 fn a_sink_takes_weight_and_gives_nothing() {
     let mut rng = Xorshift64Star::new(5);
     let q = rng.vec_f32(3 * KEY, -1.0, 1.0);

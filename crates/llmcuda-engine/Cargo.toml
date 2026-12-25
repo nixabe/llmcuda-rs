@@ -371,6 +371,10 @@ name = "hy4_forward"
 required-features = ["cuda"]
 
 [[test]]
+name = "hy4_serve"
+required-features = ["cuda"]
+
+[[test]]
 name = "hy4_trunk_differential"
 required-features = ["cuda"]
 

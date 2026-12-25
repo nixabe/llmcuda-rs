@@ -127,7 +127,10 @@ pub const DELTA_STEPS: usize = 3;
 /// Floats a token leaves a head after the convolution. Mirrors `ND_REC`.
 pub const DELTA_RECORD: usize = DELTA_KEY + DELTA_STEPS * (DELTA_KEY + DELTA_VALUE);
 /// Warps a block of the scan; four columns a warp.
-const SCAN_WARPS: usize = 4;
+const SCAN_WARPS: usize = 2;
+/// Rows of a head that a block of the convolution walks down. Mirrors
+/// `ND_RUN`.
+const CONV_RUN: usize = 16;
 
 /// The three projections of a pass's rows, as computed: the queries
 /// `[rows][heads * 128]`, the keys and the values `[rows][3][heads][..]`.
@@ -308,15 +311,21 @@ impl NemoKernels {
         Ok(())
     }
 
+    /// Floats [`Self::delta`] works in for `rows` rows: a record and four
+    /// gates a head of each.
+    pub fn delta_workspace(rows: usize, heads: usize) -> usize {
+        rows * heads * (DELTA_RECORD + 4)
+    }
+
     /// The recurrent layer from its projections to its output projection's
     /// input, advancing one sequence's convolution history `[3][channels]`
     /// and state `[heads][64][128]`:
     /// `conv::causal_depthwise_conv1d`, SiLU, `nemochonk::delta_product` a
     /// token, then the gated norm a head.
     ///
-    /// `mixed` is scratch of `rows * heads *` [`DELTA_RECORD`] and `out` of
-    /// `rows * heads *` [`DELTA_VALUE`] floats, which is left holding the
-    /// rule's own output.
+    /// `mixed` is scratch of [`Self::delta_workspace`] floats and `out` of
+    /// `rows * heads *` [`DELTA_VALUE`], which is left holding the rule's own
+    /// output.
     #[allow(clippy::too_many_arguments)]
     pub fn delta(
         &self,
@@ -341,23 +350,35 @@ impl NemoKernels {
         need("delta beta", beta.len(), rows * heads * DELTA_STEPS)?;
         need("delta history", hist.len(), 3 * channels)?;
         need("delta state", state.len(), heads * DELTA_KEY * DELTA_VALUE)?;
-        need("delta mixed", mixed.len(), rows * channels)?;
+        need(
+            "delta mixed",
+            mixed.len(),
+            Self::delta_workspace(rows, heads),
+        )?;
         need("delta out", out.len(), rows * heads * DELTA_VALUE)?;
         if rows == 0 {
             return Ok(());
         }
         let (heads_i, rows_i) = (heads as i32, rows as i32);
+        let gates = Cuda::address(&*mixed, stream).raw() + (4 * rows * channels) as u64;
         let mut l = Cuda::launch(stream, &self.conv);
         l.arg(x.q)
             .arg(x.k)
             .arg(x.v)
             .arg(w.conv)
             .arg(&*hist)
+            .arg(alpha)
+            .arg(beta)
+            .arg(w.dt)
+            .arg(w.a)
             .arg(&mut *mixed)
+            .arg(&gates)
             .arg(&heads_i)
-            .arg(&rows_i);
-        // SAFETY: a block a head of a row, lengths checked above.
-        unsafe { l.launch(cfg((heads, rows, 1), 192, 0)) }?;
+            .arg(&rows_i)
+            .arg(&w.decay_min);
+        // SAFETY: a block a run of rows of a head, and the gates behind the
+        // records in `mixed`, lengths checked above.
+        unsafe { l.launch(cfg((heads, rows.div_ceil(CONV_RUN), 1), 192, 0)) }?;
         let mut l = Cuda::launch(stream, &self.carry);
         l.arg(x.q)
             .arg(x.k)
@@ -369,15 +390,11 @@ impl NemoKernels {
         unsafe { l.launch(cfg((channels.div_ceil(256), 1, 1), 256, 0)) }?;
         let mut l = Cuda::launch(stream, &self.scan);
         l.arg(&*mixed)
-            .arg(alpha)
-            .arg(beta)
-            .arg(w.dt)
-            .arg(w.a)
+            .arg(&gates)
             .arg(&mut *state)
             .arg(&mut *out)
             .arg(&heads_i)
-            .arg(&rows_i)
-            .arg(&w.decay_min);
+            .arg(&rows_i);
         let blocks = DELTA_VALUE / (4 * SCAN_WARPS);
         // SAFETY: a lane its own rows of a column of the state; every
         // length checked above.

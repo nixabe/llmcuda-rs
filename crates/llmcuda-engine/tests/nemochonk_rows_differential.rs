@@ -334,7 +334,8 @@ impl Recurrent {
                 k: &key,
                 v: &v,
             };
-            let mut mixed = Cuda::alloc_zeros::<f32>(stream, rows * h * DELTA_RECORD).unwrap();
+            let mixed = NemoKernels::delta_workspace(rows, h);
+            let mut mixed = Cuda::alloc_zeros::<f32>(stream, mixed).unwrap();
             let mut out = Cuda::alloc_zeros::<f32>(stream, rows * h * DELTA_VALUE).unwrap();
             k.delta(
                 stream,

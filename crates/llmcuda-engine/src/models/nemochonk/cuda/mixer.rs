@@ -7,8 +7,8 @@ use cudarc::driver::{CudaSlice, CudaStream};
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::nemo::{
-    Attend, DELTA_KEY, DELTA_RECORD, DELTA_STEPS, DELTA_VALUE, DeltaInputs, DeltaWeights, HEAD_DIM,
-    INDEX_DIM, INDEX_HEADS, NemoKernels, Q_HEADS,
+    Attend, DELTA_KEY, DELTA_STEPS, DELTA_VALUE, DeltaInputs, DeltaWeights, HEAD_DIM, INDEX_DIM,
+    INDEX_HEADS, NemoKernels, Q_HEADS,
 };
 
 use super::dims::Dims;
@@ -94,7 +94,7 @@ impl MixerPlan {
             gate: to.part(width * h * DELTA_VALUE),
             alpha: to.part(width * h),
             beta: to.part(width * h * DELTA_STEPS),
-            mixed: to.part(width * h * DELTA_RECORD),
+            mixed: to.part(NemoKernels::delta_workspace(width, h)),
         });
         let (attention, index_in) = to.over(|to| {
             let parts = AttentionParts {

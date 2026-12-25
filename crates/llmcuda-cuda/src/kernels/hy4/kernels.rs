@@ -193,7 +193,7 @@ impl Hy4Kernels {
 
     /// `k_b` over the unrotated part of every query head: `[rows][heads]
     /// [512]` binary16 from `[rows][heads][256]`.
-    pub(super) fn absorb_at(
+    pub(in crate::kernels) fn absorb_at(
         &self,
         stream: &Arc<CudaStream>,
         k_b: &HeadStack,
@@ -209,7 +209,7 @@ impl Hy4Kernels {
 
     /// `v_b` over what every head read: `[rows][heads][256]` fp32 from
     /// `[rows][heads][512]` binary16.
-    pub(super) fn expand_at(
+    pub(in crate::kernels) fn expand_at(
         &self,
         stream: &Arc<CudaStream>,
         v_b: &HeadStack,

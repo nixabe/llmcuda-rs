@@ -27,6 +27,7 @@ pub mod gdn_chunked;
 pub mod hgemm;
 mod hgemm_library;
 pub mod hy4;
+pub mod hy4_dfly;
 pub mod hy4_trunk;
 pub mod inkling;
 pub mod k2_gemm;

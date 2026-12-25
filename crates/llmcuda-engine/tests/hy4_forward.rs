@@ -166,8 +166,9 @@ fn against(
         if seen.name == "result_norm" && !whole {
             return;
         }
-        // Under a tensor split the first card's stand for both.
-        if parted && seen.rank > 0 {
+        // Under a tensor split the first card's stand for both, but for the
+        // heads' outputs, of which a card has its own.
+        if parted && (seen.rank > 0 || seen.name == "attn_kqv") {
             return;
         }
         let key = match seen.name {

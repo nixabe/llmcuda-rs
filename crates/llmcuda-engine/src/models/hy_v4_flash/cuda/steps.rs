@@ -229,12 +229,15 @@ impl Card<'_> {
     ) -> Res<()> {
         let (s, stream, rows) = (&mut *self.s, &self.rank.stream, self.rows);
         let (kernels, trunk) = (self.kernels, &self.kernels.trunk);
+        // A narrow pass's attention reads next to nothing, and the output
+        // gate's product is a third of what its layer reads.
+        let beside = rows <= GEMV_MAX_ROWS;
         {
-            let mut runs: SmallVec<[Run<'_>; 4]> = smallvec![
-                Run::new(&w.q_a, &mut s.q_a),
-                Run::new(&w.kv_a, &mut s.kv),
-                Run::new(&w.gate, &mut s.gate),
-            ];
+            let mut runs: SmallVec<[Run<'_>; 4]> =
+                smallvec![Run::new(&w.q_a, &mut s.q_a), Run::new(&w.kv_a, &mut s.kv),];
+            if !beside {
+                runs.push(Run::new(&w.gate, &mut s.gate));
+            }
             if let Some(ix) = &w.indexer {
                 runs.push(Run::new(&ix.k, &mut s.index_keys));
             }
@@ -261,6 +264,15 @@ impl Card<'_> {
                     .map_err(err)?;
                 kernels.multiply(stream, &s.q_r, &mut runs, &mut s.products, rows)?;
             }
+        }
+
+        if beside {
+            // Behind the queries' products: beside them it would take from
+            // them what they stream by, and attention waits for them.
+            let (x, products) = (&s.x, &mut s.products);
+            let mut gate = [Run::new(&w.gate, &mut s.gate)];
+            let work = |to: &_| kernels.multiply(to, x, &mut gate, products, rows);
+            kernels.beside.run(stream, work)?;
         }
 
         let view = PassView::new(pass, &s.table, &s.sparse_turns, &s.window_turns);
@@ -314,6 +326,9 @@ impl Card<'_> {
 
         let s = &mut *self.s;
         let to = s.y.to(rows);
+        if beside {
+            kernels.beside.join(stream)?;
+        }
         trunk
             .gate(stream, &s.attended, &s.gate, to, rows * width)
             .map_err(err)?;

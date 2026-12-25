@@ -15,12 +15,14 @@ use llmcuda_cuda::kernels::lm_head::{LmHeadGeometry, LmHeadKernels};
 use llmcuda_cuda::kernels::moe_low::{LowActivation, LowExperts, LowFormats};
 use llmcuda_model::{Hy4Config, ModelConfig};
 
+use super::beside::Beside;
 use super::scratch::{Acts, MAX_OUTPUTS};
 use super::share::Share;
 use super::{Res, err, experts_shape};
 use crate::device::cuda::library::{self, LibraryGemm};
 
 pub(super) struct Kernels {
+    pub beside: Beside,
     pub trunk: TrunkKernels,
     pub attention: Hy4Kernels,
     pub experts: LowExperts,
@@ -94,6 +96,7 @@ impl Kernels {
         };
         let last = share.layers.end == config.num_layers as usize;
         Ok(Self {
+            beside: Beside::new(ctx)?,
             trunk: trunk.map_err(err)?,
             attention: Hy4Kernels::new(ctx).map_err(err)?,
             experts: LowExperts::new(ctx, stream, shape, activation, formats).map_err(err)?,

@@ -575,10 +575,10 @@ past the sparse layers' budget: cosine 0.9998 over the first five layers and
 is: in one build the short prompt's logits come to 0.9947 to 0.9983 by how the
 prompt is cut into passes, an expert changing on a near tie somewhere. The winner of the last 259 positions is
 llama.cpp's, unless the two are nearly tied: what one row puts between the
-two tokens and what the other does add up to less than 1.0. Measured, 248
-were alike, and the other eleven at most 0.51 apart. The rest is equality of
-bits: a decoded row alone, beside another sequence and from a checkpoint;
-passes given out before the last are done; both cards' streams under a
+two tokens and what the other does add up to less than 1.0. In the builds so
+far 246 to 250 were alike, and the others at most 0.62 apart. The rest is equality of
+bits: a decoded row alone, beside another sequence, from a checkpoint, and
+with drafts behind it, right or wrong; passes given out before the last are done; both cards' streams under a
 tensor split.
 
 A look at the output is part of the test: a missing capture prints `SKIPPED`

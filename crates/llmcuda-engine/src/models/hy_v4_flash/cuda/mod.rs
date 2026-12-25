@@ -21,7 +21,8 @@
 //! **Not on a card**: the token embedding and the n-gram table, of which a
 //! pass reads a few rows (`host`).
 
-pub mod dfly;
+pub mod beside;
+mod dfly;
 mod extent;
 mod forward;
 mod found;

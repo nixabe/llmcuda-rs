@@ -343,7 +343,14 @@ fn the_two_paths_agree_as_far_as_rounding_lets_them() {
     }
 }
 
-/// Every position's winner, on the decode path, where llama.cpp's is clear.
+/// How far apart the engines may put two tokens that each prefers one of:
+/// one's margin and the other's, added. The logits of a single row differ by
+/// up to 1.2 (the tests above), which is llama.cpp's rounding of activations
+/// to eight bits and what the layers behind make of it.
+const APART: f32 = 1.0;
+
+/// Every position's winner, on the decode path, but where the two are nearly
+/// tied.
 #[test]
 fn every_position_has_llama_cpps_winner() {
     let Some(mut setup) = setup_whole() else {
@@ -361,7 +368,7 @@ fn every_position_has_llama_cpps_winner() {
         // The long one's last positions alone: the rest as a prompt.
         let from = tokens.len().saturating_sub(256) / 8 * 8;
         read(model, &mut state, &tokens, from, PASS_ROWS);
-        let (mut same, mut close, mut wrong) = (0, 0, vec![]);
+        let (mut same, mut apart) = (0, vec![]);
         while state.position() < tokens.len() {
             let at = state.position();
             let rows = 8.min(tokens.len() - at);
@@ -371,17 +378,22 @@ fn every_position_has_llama_cpps_winner() {
             let mut got = vec![0; rows];
             model.greedy(&mut got).unwrap();
             for (i, got) in got.into_iter().enumerate() {
-                match (got == top[at + i], margin[at + i]) {
-                    (true, _) => same += 1,
-                    (false, m) if m < 0.5 => close += 1,
-                    (false, m) => wrong.push((at + i, got, top[at + i], m)),
+                let want = top[at + i];
+                if got == want {
+                    same += 1;
+                    continue;
                 }
+                let row = logits(model, i);
+                let own = row[got as usize] - row[want as usize];
+                apart.push((own + margin[at + i], at + i, got, want));
             }
         }
+        apart.sort_by(|a, b| b.0.total_cmp(&a.0));
         println!(
-            "{name}: {same} alike, {close} nearly tied, {} not: {wrong:?}",
-            wrong.len()
+            "{name}: {same} alike, {} not, apart by: {apart:.2?}",
+            apart.len()
         );
+        let wrong: Vec<_> = apart.iter().filter(|a| a.0 >= APART).collect();
         assert!(wrong.is_empty(), "{wrong:?}");
     }
 }

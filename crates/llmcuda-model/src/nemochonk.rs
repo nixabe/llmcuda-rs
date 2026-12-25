@@ -82,6 +82,9 @@ pub struct NemoConfig {
     /// through the card as an image is encoded. A serving choice, not in the
     /// file.
     pub vision_on_demand: bool,
+    /// Whether an MTP block drafts, which keeps some of a sequence too. As
+    /// much a serving choice.
+    pub drafted: bool,
 }
 
 impl NemoConfig {
@@ -173,7 +176,7 @@ impl ModelSettings for NemoConfig {
     }
 }
 
-/// What it can be served with: on CUDA alone, without drafting. The
+/// What it can be served with, on CUDA alone. The
 /// indexer's keys stay binary16 whatever the caches are.
 pub(crate) fn features(backend: DeviceBackend) -> Option<Features> {
     match backend {
@@ -185,6 +188,7 @@ pub(crate) fn features(backend: DeviceBackend) -> Option<Features> {
                 mtp: false,
                 trained: false,
             },
+            mtp_file: true,
             cache: CacheFormats::Alike,
             needs_template: true,
             reuse: PrefixReuse::Checkpoints,
@@ -303,6 +307,7 @@ pub(crate) fn load(file: &GgufFile) -> Result<ModelConfig, ConfigLoadError> {
         layer_norm_eps_bits: float("attention.layer_norm_epsilon")?.to_bits(),
         decay_min_bits: decay_min.min(0.0).to_bits(),
         vision_on_demand: false,
+        drafted: false,
     };
     // The drafter's file has no tokenizer of its own.
     let vocab_size = required("vocab_size")?;

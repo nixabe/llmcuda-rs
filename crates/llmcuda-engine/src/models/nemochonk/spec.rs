@@ -5,8 +5,8 @@ use std::path::Path;
 use llmcuda_gguf::GgufFile;
 use llmcuda_model::{DeviceBackend, ModelConfig, NemoConfig, PixtralConfig, nemochonk};
 
-use super::cuda::NemoPass;
 use super::cuda::vision::NemoVision;
+use super::cuda::{NemoMtp, NemoPass, UNREAD_ROWS};
 use super::input::PixtralImages;
 use crate::models::images::ImageInput;
 use crate::models::spec::{gib, open};
@@ -47,12 +47,13 @@ impl ModelSpec for NemoChonk {
     ) -> Result<(), String> {
         let nemo: &mut NemoConfig = config.get_mut().expect("a nemochonk configuration");
         nemo.vision_on_demand = options.vision_on_demand;
+        nemo.drafted = options.mtp_file().is_some();
         Ok(())
     }
 
     /// The forward's own scratch in place of the generic allowance, the
-    /// indexer's keys beside the keys and values, and the vision tower, which
-    /// works in the forward's scratch.
+    /// indexer's keys beside the keys and values, the vision tower, which
+    /// works in the forward's scratch, and the MTP block.
     fn plan_vram(
         &self,
         config: &ModelConfig,
@@ -75,6 +76,7 @@ impl ModelSpec for NemoChonk {
         let keys = u64::from(options.total_context) * layers * 2 * u64::from(nemo.indexer_head_dim);
         plan.budget.compute_buffer_bytes = pass;
         plan.budget.kv_pool_bytes += keys;
+        plan_drafter(config, nemo, options, layers, plan)?;
         plan.notes.push(format!(
             "pass scratch     {:.2} GiB, indexer keys {:.2} GiB",
             gib(pass),
@@ -87,13 +89,19 @@ impl ModelSpec for NemoChonk {
     /// history and state. The attention caches stay with the sequence.
     fn snapshot_layout(&self, config: &ModelConfig, interval: usize) -> SnapshotLayout {
         let nemo: &NemoConfig = config.get().expect("a nemochonk configuration");
+        let recurrent_layers = (config.num_layers - config.num_attention_layers()) as usize;
+        // Drafted for, the trunk's rows that the MTP block has not read too.
+        let unread = match nemo.drafted {
+            true => (UNREAD_ROWS * config.hidden_size as usize).div_ceil(recurrent_layers),
+            false => 0,
+        };
         SnapshotLayout {
             attention_layers: 0,
             positions: interval,
             k_row: 0,
             v_row: 0,
-            gdn_layers: (config.num_layers - config.num_attention_layers()) as usize,
-            conv_elements: nemo.conv_elements(&config.gdn) as usize,
+            gdn_layers: recurrent_layers,
+            conv_elements: nemo.conv_elements(&config.gdn) as usize + unread,
             recurrent_elements: nemo.state_elements(&config.gdn) as usize,
         }
     }
@@ -111,6 +119,37 @@ impl ModelSpec for NemoChonk {
         let tower = PixtralConfig::from_gguf(file, config.hidden_size);
         Ok(Box::new(PixtralImages(tower.map_err(|e| e.to_string())?)))
     }
+}
+
+/// Count the MTP block: its weights, a layer more of the caches there are for
+/// `layers`, and what taking drafts back needs.
+fn plan_drafter(
+    config: &ModelConfig,
+    nemo: &NemoConfig,
+    options: &ServingOptions,
+    layers: u64,
+    plan: &mut VramPlan,
+) -> Result<(), String> {
+    let Some(path) = options.mtp_file() else {
+        return Ok(());
+    };
+    let weights = NemoMtp::bytes_for(&open(path)?);
+    let caches = plan.budget.kv_pool_bytes / layers;
+    let recurrent = u64::from(config.num_layers) - layers;
+    let state = nemo.conv_elements(&config.gdn) + nemo.state_elements(&config.gdn);
+    let unread = 4 * UNREAD_ROWS as u64 * u64::from(config.hidden_size);
+    let kept = NemoPass::drafts_bytes((recurrent * u64::from(state)) as usize) as u64
+        + unread * options.slots();
+    plan.budget.weights_bytes += weights;
+    plan.budget.kv_pool_bytes += caches;
+    plan.budget.compute_buffer_bytes += kept;
+    plan.notes.push(format!(
+        "drafter          {:.2} GiB MTP block, {:.2} GiB of its cache, {:.2} GiB to take drafts back",
+        gib(weights),
+        gib(caches),
+        gib(kept)
+    ));
+    Ok(())
 }
 
 /// Count the vision tower's weights, and give the scratch its encodes need.

@@ -24,11 +24,29 @@
 //! a resumed sequence has read left out: a kept sequence is taken over only
 //! as far as its pictures are the request's.
 //!
-//! What it does not do, each refused where it is asked for: drafting,
+//! **Drafts.** With the publisher's MTP block
+//! ([`NemoMtp`](super::NemoMtp)) a decode step runs a sequence's token and
+//! what is drafted after it as the rows of one pass (`drafted`). Each row
+//! chooses what it would have chosen by itself, so drafts change how many
+//! tokens a step yields and never which. As sequences run one after another
+//! anyway, each drafts whatever is beside it.
+//!
+//! What it does not do, each refused where it is asked for: other drafters,
 //! decision requests, and the shared prefix tree's snapshots.
 
+mod drafted;
 mod images;
 mod load;
 mod runtime;
 
+pub use drafted::DRAFTS;
 pub(crate) use load::NemoRuntime;
+
+use crate::serving::runtime::RuntimeError;
+
+fn refuse(what: &str) -> RuntimeError {
+    RuntimeError::Model(
+        llmcuda_model::nemochonk::ARCHITECTURE,
+        format!("nemochonk does not serve {what}"),
+    )
+}

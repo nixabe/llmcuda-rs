@@ -121,6 +121,10 @@ name = "bench_hy4_dfly"
 required-features = ["cuda"]
 
 [[bin]]
+name = "bench_nemo_mtp"
+required-features = ["cuda"]
+
+[[bin]]
 name = "bench_muse"
 required-features = ["device"]
 

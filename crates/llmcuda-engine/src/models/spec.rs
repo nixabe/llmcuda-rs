@@ -62,6 +62,17 @@ impl ServingOptions {
             _ => None,
         }
     }
+
+    /// The MTP block's file, when the server drafts with one that has a file
+    /// of its own.
+    // Asked by `nemochonk` alone, which runs on CUDA.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) fn mtp_file(&self) -> Option<&PathBuf> {
+        match self.speculation {
+            Speculation::Mtp => self.drafter.as_ref(),
+            _ => None,
+        }
+    }
 }
 
 /// A card's memory as a server plans it.

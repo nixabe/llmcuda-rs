@@ -41,6 +41,7 @@ pub use model::NemoModel;
 pub use mtp::NemoMtp;
 pub(super) use pass::Given;
 pub use pass::{NemoPass, Tap};
+pub(super) use state::UNREAD_ROWS;
 pub use state::{NemoCheckpoint, NemoState};
 
 use super::{NemoError, Res, err};

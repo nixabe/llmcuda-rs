@@ -111,6 +111,7 @@ impl Qwen35MoeRuntime {
             max_batch,
             spec,
             mtp_drafts,
+            mtp_gguf: _,
             dflash: dflash_serving,
             draft_n_min,
             draft_p_min,

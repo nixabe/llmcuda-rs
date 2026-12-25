@@ -14,10 +14,14 @@ use smallvec::SmallVec;
 
 use super::super::vision::NemoVision;
 use super::super::{NemoCheckpoint, NemoModel, NemoPass, NemoState};
+use super::drafted::Drafting;
 use super::images::ImageRows;
+use super::refuse;
 use crate::cache::buffer::Home;
 use crate::cache::residents::{Residents, Retention};
 use crate::cache::snapshots::{SnapshotArena, SnapshotArenaSize};
+use crate::drafting::DraftTally;
+use crate::drafting::length::Lengths;
 use crate::image::ImagePlacement;
 use crate::sampling::picker::{Output, TokenPicker, end_tokens};
 use crate::serving::runtime::{RuntimeConfig, RuntimeError};
@@ -36,6 +40,9 @@ pub(super) struct Sequence {
     /// Where the prompt's images are, and the rows of those still unread.
     pub(super) images: Vec<ImagePlacement>,
     pub(super) image_rows: ImageRows,
+    /// How long this text's drafts are worth being, and what they did.
+    pub(super) lengths: Lengths,
+    pub(super) tally: DraftTally,
 }
 
 /// One card's `nemochonk` model, its pass, and live sequences.
@@ -44,6 +51,7 @@ pub(crate) struct NemoRuntime {
     pub(super) model: NemoModel,
     pub(super) pass: NemoPass,
     pub(super) tower: Option<NemoVision>,
+    pub(super) drafting: Option<Drafting>,
     pub(super) sequences: HashMap<RequestId, Sequence>,
     pub(super) host_logits: Vec<f32>,
     pub(super) scratch: Vec<(f32, u32)>,
@@ -71,12 +79,16 @@ impl NemoRuntime {
         if runtime.max_batch == 0 {
             return Err(RuntimeError::ZeroBatchWidth);
         }
-        let drafts = runtime.spec.is_some() || runtime.mtp_drafts > 0 || runtime.dflash.is_some();
-        if drafts || config.kv_cache.k != config.kv_cache.v {
-            return Err(RuntimeError::Model(
-                llmcuda_model::nemochonk::ARCHITECTURE,
-                "nemochonk serves no drafting, and keeps keys and values alike".into(),
-            ));
+        let mtp = match &runtime.mtp_gguf {
+            Some(path) if runtime.mtp_drafts > 0 => Some(path),
+            _ => None,
+        };
+        let others = runtime.spec.is_some() || runtime.dflash.is_some();
+        if others || mtp.is_some() != (runtime.mtp_drafts > 0) {
+            return Err(refuse("drafts but those of its MTP block's file"));
+        }
+        if config.kv_cache.k != config.kv_cache.v {
+            return Err(refuse("keys and values in two formats"));
         }
         let ctx = Cuda::open(device_ordinal)?;
         let stream = Cuda::default_stream(&ctx);
@@ -85,6 +97,8 @@ impl NemoRuntime {
             Ok(memory.total - memory.free)
         };
         let mib = |bytes: u64| bytes as f64 / (1u64 << 20) as f64;
+        // Another process may free some meanwhile.
+        let between = |from: u64, to: u64| mib(to.saturating_sub(from));
         let at_start = used()?;
         let file = GgufFile::open(model_path)?;
         let model = NemoModel::load(&ctx, &stream, &file)?;
@@ -104,7 +118,7 @@ impl NemoRuntime {
                 tracing::info!(
                     "device {device_ordinal} vision tower: images of up to {cells} tokens, \
                      {:.0} MiB on the card{}",
-                    mib(used()? - after_weights),
+                    between(after_weights, used()?),
                     if on_demand {
                         ", its blocks in host memory"
                     } else {
@@ -116,14 +130,30 @@ impl NemoRuntime {
             None => None,
         };
         let after_tower = used()?;
+        let drafting = match mtp {
+            Some(path) => {
+                let drafting = Drafting::load(&ctx, &stream, path, &model, &runtime)?;
+                Cuda::synchronize(&stream)?;
+                tracing::info!(
+                    "device {device_ordinal} nemochonk drafts with its MTP block, {:.0} MiB",
+                    between(after_tower, used()?)
+                );
+                Some(drafting)
+            }
+            None => None,
+        };
+        let after_drafter = used()?;
         let ceiling = runtime.sequence_ceiling.max(1);
         let beside = tower.as_ref().map_or(0, NemoVision::scratch_bytes);
-        let pass = NemoPass::beside(&stream, &model, runtime.prefill_chunk, ceiling, beside)?;
+        let mut pass = NemoPass::beside(&stream, &model, runtime.prefill_chunk, ceiling, beside)?;
+        if drafting.is_some() {
+            pass = pass.with_drafts(&stream, &model)?;
+        }
         Cuda::synchronize(&stream)?;
         let after_pass = used()?;
         let (on_card, in_host) = (runtime.vram_checkpoints, runtime.snapshot_slots.states);
         let buffers = Home::of_each(on_card, in_host)
-            .map(|home| NemoCheckpoint::new(&stream, &model, home, false))
+            .map(|home| NemoCheckpoint::new(&stream, &model, home, drafting.is_some()))
             .collect::<Result<_, _>>()?;
         let residents = Residents::new(
             Retention {
@@ -138,10 +168,10 @@ impl NemoRuntime {
         tracing::info!(
             "device {device_ordinal} nemochonk: weights {:.0} MiB, a pass of {} rows {:.0} MiB; \
              checkpoints of {:.1} MiB, {}, one every {} tokens",
-            mib(after_weights - at_start),
+            between(at_start, after_weights),
             pass.width(),
-            mib(after_pass - after_tower),
-            mib(4 * NemoCheckpoint::floats(&model) as u64),
+            between(after_drafter, after_pass),
+            mib(NemoCheckpoint::bytes(&model, drafting.is_some())),
             Home::describe(on_card, in_host),
             runtime.retention_interval.max(1),
         );
@@ -159,6 +189,7 @@ impl NemoRuntime {
             model,
             pass,
             tower,
+            drafting,
             sequences: HashMap::with_capacity(runtime.max_batch * 4),
             host_logits: vec![0.0; vocab as usize],
             scratch: Vec::with_capacity(vocab as usize),

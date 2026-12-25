@@ -82,8 +82,9 @@ pub struct ServingConfig {
     pub vram_checkpoints: usize,
     /// Which speculative decoder to run.
     pub speculation: Speculation,
-    /// DFlash drafter GGUF; required by [`Speculation::DFlash`], ignored
-    /// otherwise.
+    /// The drafter's GGUF: required by [`Speculation::DFlash`], and by
+    /// [`Speculation::Mtp`] for a model whose MTP block is a file of its own
+    /// (`nemochonk`); ignored otherwise.
     pub dflash_gguf: Option<std::path::PathBuf>,
     /// Drop any draft shorter than this. Zero keeps every draft.
     pub draft_n_min: usize,

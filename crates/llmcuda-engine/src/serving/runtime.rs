@@ -62,6 +62,8 @@ pub struct RuntimeConfig {
     /// Mutually exclusive with `spec`; `crate::serving::worker` enforces that by
     /// construction from the single `Speculation` enum.
     pub mtp_drafts: usize,
+    /// The file that MTP head is in, for a model whose own does not have it.
+    pub mtp_gguf: Option<PathBuf>,
     /// DFlash drafter serving, or `None`. Mutually exclusive with the
     /// other drafters, enforced the same way.
     pub dflash: Option<DFlashServing>,

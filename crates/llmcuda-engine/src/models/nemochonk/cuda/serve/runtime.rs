@@ -9,11 +9,15 @@ use llmcuda_sched::request::{BatchDescription, NewRequest, RequestId};
 use smallvec::SmallVec;
 
 use super::super::NemoState;
+use super::drafted::DRAFTS;
 use super::images::ImageRows;
 use super::load::{NemoRuntime, Sequence};
+use super::refuse;
 use crate::cache::residents::log_resume;
 use crate::cache::snapshots::SnapshotSlots;
 use crate::cache::{PrefixCache, Prompt};
+use crate::drafting::DraftTally;
+use crate::drafting::length::Lengths;
 use crate::image::{ImagePlacement, SequenceImage, validate_placements};
 use crate::sampling::SamplingParams;
 use crate::sampling::picker::{Generated, Output, Stopped, TokenPicker};
@@ -22,8 +26,11 @@ use crate::serving::{ModelRuntime, check_prompt};
 
 impl NemoRuntime {
     /// Run `self.pass_tokens` through `seq`, and with `pick` choose the
-    /// token after them.
+    /// token after them. The MTP block, if there is one, goes behind.
     fn pass(&mut self, seq: &mut Sequence, pick: bool) -> Result<Option<i32>, RuntimeError> {
+        // More than one row is unread where a sequence is resumed amid what
+        // it had written.
+        self.catch_up(seq, 1)?;
         let (stream, model) = (&self.stream, &self.model);
         let (tokens, rows, state) = (&self.pass_tokens, usize::from(pick), &mut seq.state);
         let (from, hidden) = (state.position(), model.hidden());
@@ -32,17 +39,22 @@ impl NemoRuntime {
             .run_given(stream, model, state, tokens, &given, rows, None)?;
         drop(given);
         seq.image_rows.keep_from(from + tokens.len(), hidden);
-        self.residents
-            .checkpoint(&seq.state, stream, &mut seq.checkpoints)?;
-        if !pick {
-            return Ok(None);
-        }
-        Ok(Some(if seq.picker.greedy() {
-            self.pass.greedy(stream, model, 1)?[0]
+        let chosen = if !pick {
+            None
+        } else if seq.picker.greedy() {
+            Some(self.pass.greedy(stream, model, 1)?[0])
         } else {
             Cuda::copy_to_host(stream, &self.pass.logits(stream), 0, &mut self.host_logits)?;
-            seq.picker.pick(&mut self.host_logits, &mut self.scratch)
-        }))
+            Some(seq.picker.pick(&mut self.host_logits, &mut self.scratch))
+        };
+        if let Some(drafting) = &self.drafting {
+            let (mtp, state) = (&drafting.mtp, &mut seq.state);
+            self.pass
+                .follow(stream, model, mtp, state, self.pass_tokens.len())?;
+        }
+        self.residents
+            .checkpoint(&seq.state, stream, &mut seq.checkpoints)?;
+        Ok(chosen)
     }
 
     /// One token of a decoding sequence, after `token`.
@@ -54,6 +66,9 @@ impl NemoRuntime {
         generated: &mut Generated,
         stopped: &mut Stopped,
     ) -> Result<(), RuntimeError> {
+        if self.drafting.is_some() {
+            return self.decode_drafted(id, token, seq, generated, stopped);
+        }
         self.pass_tokens.clear();
         self.pass_tokens.push(token as u32);
         let chosen = self.pass(seq, true)?;
@@ -94,7 +109,8 @@ impl NemoRuntime {
     }
 
     /// Keep an ended sequence for a request that begins as it did.
-    fn retire(&mut self, seq: Sequence) {
+    fn retire(&mut self, id: RequestId, seq: Sequence) {
+        seq.tally.log("nemochonk", id);
         self.residents.keep(
             self.sequences.len(),
             seq.state,
@@ -108,10 +124,7 @@ impl NemoRuntime {
 
 impl ModelRuntime for NemoRuntime {
     fn refuse(&self, what: &str) -> RuntimeError {
-        RuntimeError::Model(
-            llmcuda_model::nemochonk::ARCHITECTURE,
-            format!("nemochonk does not serve {what}"),
-        )
+        refuse(what)
     }
 
     fn slots(&self) -> SnapshotSlots {
@@ -169,7 +182,10 @@ impl ModelRuntime for NemoRuntime {
                 // A kept sequence is made for a slot's whole share, so that
                 // a later, longer request can take it over.
                 let capacity = self.residents.capacity(full);
-                let state = NemoState::new(&self.stream, &self.model, capacity, self.cache)?;
+                let mut state = NemoState::new(&self.stream, &self.model, capacity, self.cache)?;
+                if self.drafting.is_some() {
+                    state = state.drafted(&self.stream, &self.model)?;
+                }
                 (state, self.residents.no_checkpoints())
             }
         };
@@ -189,6 +205,8 @@ impl ModelRuntime for NemoRuntime {
                 checkpoints,
                 images: placements,
                 image_rows,
+                lengths: Lengths::new(&DRAFTS),
+                tally: DraftTally::default(),
             },
         );
         Ok(prefilled as u32)
@@ -197,7 +215,7 @@ impl ModelRuntime for NemoRuntime {
     fn remove(&mut self, id: RequestId) -> bool {
         match self.sequences.remove(&id) {
             Some(seq) => {
-                self.retire(seq);
+                self.retire(id, seq);
                 true
             }
             None => false,
@@ -246,9 +264,9 @@ impl ModelRuntime for NemoRuntime {
                 (seq.prefilled == seq.prompt_len && seq.output.finished()).then_some(id)
             })
             .collect();
-        for id in &completed {
-            if let Some(seq) = self.sequences.remove(id) {
-                self.retire(seq);
+        for &id in &completed {
+            if let Some(seq) = self.sequences.remove(&id) {
+                self.retire(id, seq);
             }
         }
         Ok(RuntimeStep {

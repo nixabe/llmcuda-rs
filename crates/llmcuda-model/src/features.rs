@@ -121,6 +121,9 @@ pub struct Features {
     /// Routed experts of some layers in host memory.
     pub host_experts: bool,
     pub drafters: Drafters,
+    /// An MTP block to draft with, in a file of its own. [`Drafters::mtp`]
+    /// is one in the model's.
+    pub mtp_file: bool,
     /// Every sequence's drafts verified in one pass.
     pub batched_drafts: bool,
     /// A bound on the positions a trained drafter keeps.
@@ -155,6 +158,7 @@ impl Features {
             mtp: true,
             trained: true,
         },
+        mtp_file: false,
         batched_drafts: false,
         draft_context: false,
         needs_template: false,

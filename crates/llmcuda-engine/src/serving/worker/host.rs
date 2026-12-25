@@ -225,6 +225,10 @@ impl Worker {
             Speculation::Mtp => drafts,
             _ => 0,
         };
+        let mtp_gguf = match serving.speculation {
+            Speculation::Mtp => serving.dflash_gguf.clone(),
+            _ => None,
+        };
         let dflash = match serving.speculation {
             Speculation::DFlash if drafts > 0 => Some(crate::serving::runtime::DFlashServing {
                 gguf: serving.dflash_gguf.clone().ok_or_else(|| {
@@ -247,6 +251,7 @@ impl Worker {
                 max_batch,
                 spec,
                 mtp_drafts,
+                mtp_gguf,
                 dflash,
                 draft_n_min: serving.draft_n_min,
                 draft_p_min: serving.draft_p_min,

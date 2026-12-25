@@ -18,6 +18,7 @@
 //!
 //! **Host.** The embedding table stays in host memory: a pass reads a few
 //! megabytes of it, and it is as large as 150,000 positions of the caches.
+//! An image's rows, which take the place of embeddings, are there too.
 
 mod dims;
 mod experts;
@@ -30,10 +31,12 @@ mod plan;
 mod scratch;
 pub mod serve;
 mod state;
+pub mod vision;
 mod weights;
 
 pub use load::{Place, Upload};
 pub use model::NemoModel;
+pub(super) use pass::Given;
 pub use pass::{NemoPass, Tap};
 pub use state::{NemoCheckpoint, NemoState};
 

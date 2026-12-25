@@ -9,11 +9,12 @@ use llmcuda_sched::request::{BatchDescription, NewRequest, RequestId};
 use smallvec::SmallVec;
 
 use super::super::NemoState;
+use super::images::ImageRows;
 use super::load::{NemoRuntime, Sequence};
 use crate::cache::residents::log_resume;
 use crate::cache::snapshots::SnapshotSlots;
 use crate::cache::{PrefixCache, Prompt};
-use crate::image::SequenceImage;
+use crate::image::{ImagePlacement, SequenceImage, validate_placements};
 use crate::sampling::SamplingParams;
 use crate::sampling::picker::{Generated, Output, Stopped, TokenPicker};
 use crate::serving::runtime::{RuntimeError, RuntimeStep};
@@ -24,9 +25,13 @@ impl NemoRuntime {
     /// token after them.
     fn pass(&mut self, seq: &mut Sequence, pick: bool) -> Result<Option<i32>, RuntimeError> {
         let (stream, model) = (&self.stream, &self.model);
-        let rows = usize::from(pick);
+        let (tokens, rows, state) = (&self.pass_tokens, usize::from(pick), &mut seq.state);
+        let (from, hidden) = (state.position(), model.hidden());
+        let given = seq.image_rows.within(from, tokens.len(), hidden);
         self.pass
-            .run(stream, model, &mut seq.state, &self.pass_tokens, rows, None)?;
+            .run_given(stream, model, state, tokens, &given, rows, None)?;
+        drop(given);
+        seq.image_rows.keep_from(from + tokens.len(), hidden);
         self.residents
             .checkpoint(&seq.state, stream, &mut seq.checkpoints)?;
         if !pick {
@@ -94,7 +99,7 @@ impl NemoRuntime {
             self.sequences.len(),
             seq.state,
             seq.tokens,
-            Vec::new(),
+            seq.images,
             seq.checkpoints,
             None,
         );
@@ -128,18 +133,31 @@ impl ModelRuntime for NemoRuntime {
         if self.sequences.contains_key(&req.id) {
             return Err(RuntimeError::DuplicateRequest(req.id));
         }
-        if !images.is_empty() {
+        if !images.is_empty() && self.tower.is_none() {
             return Err(RuntimeError::VisionNotEnabled);
         }
         check_prompt(&req, &prompt, self.vocab)?;
+        let placements: Vec<ImagePlacement> = images.iter().map(|i| i.placement).collect();
+        validate_placements(&placements, prompt.len()).map_err(RuntimeError::ImagePlacement)?;
         // The whole sequence's caches, reserved for its whole life.
         let full = req.full_seq_len() as usize;
         let asked = Prompt {
             tokens: &prompt,
-            images: &[],
+            images: &placements,
             blocks: &[],
         };
-        let (state, checkpoints) = match self.residents.find(asked, full) {
+        let resume = self.residents.find(asked, full);
+        // Before any cache is taken or made: a refusal here has nothing to
+        // undo.
+        let resumed = resume.map_or(0, |found| found.position);
+        let image_rows = match &mut self.tower {
+            Some(tower) => {
+                let (stream, model) = (&self.stream, &self.model);
+                ImageRows::encode(tower, stream, model, &self.pass, &images, resumed)?
+            }
+            None => ImageRows::default(),
+        };
+        let (state, checkpoints) = match resume {
             Some(found) => {
                 let at = found.position;
                 let resident = self.residents.take(found, &self.stream)?;
@@ -169,6 +187,8 @@ impl ModelRuntime for NemoRuntime {
                 output: Output::new(req.max_output_tokens),
                 picker: TokenPicker::new(sampling, constraint),
                 checkpoints,
+                images: placements,
+                image_rows,
             },
         );
         Ok(prefilled as u32)

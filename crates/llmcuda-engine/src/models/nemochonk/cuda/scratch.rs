@@ -63,7 +63,8 @@ impl Layout {
     }
 }
 
-/// The memory behind a [`Layout`].
+/// The memory behind a [`Layout`], or behind several that are never in use
+/// at once.
 pub(super) struct Scratch {
     memory: CudaSlice<u8>,
 }
@@ -73,13 +74,17 @@ impl Scratch {
     /// make: a slice made there has two events of its own, and
     /// [`Self::get`]'s handles, never dropped, would leave them behind,
     /// some 2 MB of host memory a decoded token.
-    pub(super) fn new(stream: &Arc<CudaStream>, layout: &Layout) -> Res<Self> {
+    pub(super) fn new(stream: &Arc<CudaStream>, bytes: usize) -> Res<Self> {
         if stream.context().is_event_tracking() {
             return Err(err("a pass needs a device that `Cuda::open` opened"));
         }
         Ok(Self {
-            memory: Cuda::alloc_zeros::<u8>(stream, layout.bytes().max(ALIGN)).map_err(err)?,
+            memory: Cuda::alloc_zeros::<u8>(stream, bytes.max(ALIGN)).map_err(err)?,
         })
+    }
+
+    pub(super) fn bytes(&self) -> usize {
+        self.memory.len()
     }
 
     /// The buffer `part` names, as a handle that owns nothing. It is good

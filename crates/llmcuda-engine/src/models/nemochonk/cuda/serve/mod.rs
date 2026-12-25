@@ -20,9 +20,14 @@
 //! sequence's caches at its admission. A prefill piece never crosses a
 //! retention boundary.
 //!
-//! What it does not do, each refused where it is asked for: images,
-//! drafting, decision requests, and the shared prefix tree's snapshots.
+//! **Images** are encoded when their request is admitted (`images`), those
+//! a resumed sequence has read left out: a kept sequence is taken over only
+//! as far as its pictures are the request's.
+//!
+//! What it does not do, each refused where it is asked for: drafting,
+//! decision requests, and the shared prefix tree's snapshots.
 
+mod images;
 mod load;
 mod runtime;
 

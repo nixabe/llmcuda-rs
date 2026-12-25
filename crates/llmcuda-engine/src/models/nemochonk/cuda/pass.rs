@@ -26,6 +26,14 @@ use crate::device::cuda::library::LibraryGemm;
 /// projection.
 pub type Tap<'a> = &'a mut dyn FnMut(&str, usize, &CudaSlice<f32>) -> Result<(), NemoError>;
 
+/// Rows that take the place of a pass's tokens' embeddings from row `at` on,
+/// `[..][hidden]`: an image's.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::models::nemochonk) struct Given<'a> {
+    pub(in crate::models::nemochonk) at: usize,
+    pub(in crate::models::nemochonk) rows: &'a [f32],
+}
+
 /// The memory of passes of up to a width, and the last one's results.
 pub struct NemoPass {
     pub(super) width: usize,
@@ -81,6 +89,12 @@ impl NemoPass {
         self.width
     }
 
+    /// The memory a pass works in. Between passes it is anyone's, and what
+    /// the last one left there, its logits among it, is gone then.
+    pub(super) fn scratch(&self) -> &Scratch {
+        &self.scratch
+    }
+
     /// Run `tokens` at `state`'s next positions, and leave the logits of
     /// the last `logits` of them, at most [`GEMV_MAX_ROWS`].
     pub fn run(
@@ -89,6 +103,21 @@ impl NemoPass {
         model: &NemoModel,
         state: &mut NemoState,
         tokens: &[u32],
+        logits: usize,
+        tap: Option<Tap<'_>>,
+    ) -> Res<()> {
+        self.run_given(stream, model, state, tokens, &[], logits, tap)
+    }
+
+    /// [`Self::run`] with some rows' embeddings `given`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_given(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &NemoModel,
+        state: &mut NemoState,
+        tokens: &[u32],
+        given: &[Given<'_>],
         logits: usize,
         mut tap: Option<Tap<'_>>,
     ) -> Res<()> {
@@ -112,6 +141,12 @@ impl NemoPass {
         self.embeddings.clear();
         for &t in tokens {
             model.embedding(t, &mut self.embeddings);
+        }
+        for some in given {
+            let from = some.at * n;
+            let place = self.embeddings.get_mut(from..from + some.rows.len());
+            let place = place.ok_or_else(|| err("given rows past the pass"))?;
+            place.copy_from_slice(some.rows);
         }
         let mut embedded = self.scratch.get(stream, &self.parts.embedded);
         Cuda::copy_from_host(stream, &self.embeddings, &mut embedded, 0).map_err(err)?;

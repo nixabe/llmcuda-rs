@@ -113,11 +113,23 @@ impl NemoPass {
         width: usize,
         capacity: usize,
     ) -> Res<Self> {
+        Self::beside(stream, model, width, capacity, 0)
+    }
+
+    /// [`Self::new`] with a scratch of at least `least` bytes, for what else
+    /// works in it between passes ([`Self::scratch`]).
+    pub(super) fn beside(
+        stream: &Arc<CudaStream>,
+        model: &NemoModel,
+        width: usize,
+        capacity: usize,
+        least: usize,
+    ) -> Res<Self> {
         let dims = Dims::new(&model.config, &model.nemo)?;
         let plan = Plan::new(&dims, width, capacity, model.hgemm.shader_modules());
         Ok(Self {
             width,
-            scratch: Scratch::new(stream, &plan.layout)?,
+            scratch: Scratch::new(stream, plan.layout.bytes().max(least))?,
             parts: plan.parts,
             mixer: plan.mixer.make(stream)?,
             experts: plan.experts.make(stream, model, width)?,
@@ -132,8 +144,8 @@ impl NemoPass {
     }
 
     /// Device bytes such a pass takes, on a card of `sms` shader modules:
-    /// its scratch, the experts' buffers, the picked positions and the
-    /// library's. A narrow pass's planes, under a megabyte,
+    /// its scratch, at least `least` bytes, the experts' buffers, the picked
+    /// positions and the library's. A narrow pass's planes, under a megabyte,
     /// are not counted.
     pub(in crate::models::nemochonk) fn bytes_for(
         config: &ModelConfig,
@@ -141,11 +153,12 @@ impl NemoPass {
         width: usize,
         capacity: usize,
         sms: usize,
+        least: usize,
     ) -> Res<usize> {
         let dims = Dims::new(config, nemo)?;
         let plan = Plan::new(&dims, width, capacity, sms);
         let experts = LowBuffers::bytes_for(&dims.experts, width).map_err(err)?;
         let library = LibraryGemm::bytes(width, &library_shapes(&dims));
-        Ok(plan.layout.bytes() + plan.mixer.own_bytes() + experts + library)
+        Ok(plan.layout.bytes().max(least) + plan.mixer.own_bytes() + experts + library)
     }
 }

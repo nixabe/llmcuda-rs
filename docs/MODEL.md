@@ -1845,7 +1845,9 @@ The experts are `moe_low`'s, packed at load. A pass of up to four rows
 contracts everything else on GEMVs against activations rounded to 22 bits a
 block of 32, and a row's bits do not depend on the rows beside it. A wider
 pass is on the tensor cores in binary16 with fp32 sums (`hgemm`, which reads
-the codebook formats inside its loop), its router in fp32 through cuBLASLt.
+the codebook formats inside its loop; from 512 rows cuBLASLt for the wide
+matrices, each turned into binary16 just before), its router in fp32 through
+cuBLASLt.
 The embedding table, 1.5 GiB, stays in host memory.
 
 ## One sequence of a million
@@ -1858,13 +1860,13 @@ length. So the trained context fits one Quadro RTX 8000 in binary16:
 llmcuda -m NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf -c 1048576 -s 1 --prefill-chunk 2048
 ```
 
-plans 47.02 GiB of the card's 47.27, 0.79 of them a pass's scratch. With
-`-ctk q8_0 -ctv q8_0` a position is 6.25 KiB and the plan 43.27 GiB. The
+plans 47.08 GiB of the card's 47.27, 0.85 of them a pass's scratch. With
+`-ctk q8_0 -ctv q8_0` a position is 6.25 KiB and the plan 43.3 GiB. The
 scratch is one allocation in which blocks that never run together lie over
 each other (`nemochonk/cuda/scratch.rs`), laid out before there is a device,
 so the plan is what is allocated.
 A wider pass than 2,048 does not fit beside that many binary16 positions and
-gains nothing much; what a prompt that long costs and returns is in
+gains 2%; what a prompt that long costs and returns is in
 [BENCHMARKS.md](BENCHMARKS.md#nemochonk-nano-95b-a7b-nemochonk).
 
 ## Chat format

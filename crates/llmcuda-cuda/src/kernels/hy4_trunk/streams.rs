@@ -1,5 +1,6 @@
 //! The residual streams between two blocks.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use llmcuda_backend::{Backend, KernelLaunch, PushArg};
@@ -97,13 +98,31 @@ impl TrunkKernels {
         &self,
         stream: &Arc<CudaStream>,
         streams: &mut CudaSlice<f32>,
-        mut write: Option<Write<'_>>,
+        write: Option<Write<'_>>,
         read: Option<Read<'_>>,
         n: usize,
         positions: usize,
         eps: f32,
         scratch: &mut TurnScratch,
     ) -> Res<()> {
+        self.turn_rows(stream, streams, write, read, n, 0..positions, eps, scratch)
+    }
+
+    /// [`Self::turn`] for some of a pass's positions, which start past its
+    /// first only where they end past [`SPREAD_ROWS`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn turn_rows(
+        &self,
+        stream: &Arc<CudaStream>,
+        streams: &mut CudaSlice<f32>,
+        mut write: Option<Write<'_>>,
+        read: Option<Read<'_>>,
+        n: usize,
+        rows: Range<usize>,
+        eps: f32,
+        scratch: &mut TurnScratch,
+    ) -> Res<()> {
+        let positions = rows.end;
         if n > MAX_HIDDEN {
             return Err(TrunkError::Shape("a hidden state of at most 4,096"));
         }
@@ -132,7 +151,7 @@ impl TrunkKernels {
                 gates
             }
         };
-        if positions == 0 {
+        if rows.is_empty() {
             return Ok(());
         }
         let (n_i, gates_i) = (n as i32, gates as i32);
@@ -140,6 +159,10 @@ impl TrunkKernels {
             .as_ref()
             .map_or((0.0, 0.0), |r| (r.gate_eps, r.magnitude));
         let spread = positions <= SPREAD_ROWS;
+        if spread && rows.start > 0 {
+            return Err(TrunkError::Shape("a spread turn from the first position"));
+        }
+        let first = rows.start as i32;
         let null = &self.null;
         let blocks = n.div_ceil(PART);
         let mut joint = None;
@@ -212,9 +235,12 @@ impl TrunkKernels {
         if let Some(joint) = &joint {
             l.arg(joint);
         }
+        if !spread {
+            l.arg(&first);
+        }
         let blocks = match spread {
             true => grid(blocks, positions, PART as u32),
-            false => grid(positions, 1, ROW_THREADS),
+            false => grid(rows.len(), 1, ROW_THREADS),
         };
         // SAFETY: a block, or a row of them, a position below `positions`,
         // whose threads leave out channels past `n`, inside the lengths

@@ -11,14 +11,15 @@
 
 // `o` null: nothing is written to the streams. `norm` null: nothing is read.
 // `gates` is 2 * streams, or streams for the head, which writes no `w_out`.
+// The first block's position is `first`.
 extern "C" __global__ void h4_turn(
     float* __restrict__ streams, const float* __restrict__ o, const float* __restrict__ o_norm,
     const float* __restrict__ w_in, const float* __restrict__ mix, const float* __restrict__ base,
     const float* __restrict__ scale, const float* __restrict__ norm, float* __restrict__ out32,
     unsigned short* __restrict__ out16, float* __restrict__ w_out,
-    int n, int gates, float eps, float gate_eps, float magnitude) {
+    int n, int gates, float eps, float gate_eps, float magnitude, int first) {
     __shared__ float sh[9 * H4_WARPS];
-    const int t = blockIdx.x, me = threadIdx.x;
+    const int t = first + blockIdx.x, me = threadIdx.x;
     float* st = streams + (long long)t * H4_STREAMS * n;
     const int mine = me < n ? (n - me + H4_THREADS - 1) / H4_THREADS : 0;
     float r[H4_STREAMS][H4_PER_THREAD];

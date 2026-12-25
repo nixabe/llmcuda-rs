@@ -3,8 +3,9 @@
 //! reference over the same bytes.
 //!
 //! `LLMCUDA_HY41_MODEL` names the first shard; without it the test looks
-//! where this host keeps the file. SKIPS, saying so, without the file whole
-//! or without a device.
+//! where this host keeps the file. `LLMCUDA_HY41_LAYER` has it run that layer
+//! alone, seconds of a shared card and not two minutes. SKIPS, saying so,
+//! without the file whole or without a device.
 
 // Its stacks are the file's: what builds random ones goes unused.
 #[allow(dead_code)]
@@ -60,11 +61,21 @@ fn a_layer_of_every_combination_the_file_has() {
     let Some((ctx, stream)) = device() else {
         return;
     };
-    let mut seen: Vec<LowFormats> = Vec::new();
-    for layer in 0..file
+    let count = file
         .get_u32("hy_v4_flash.block_count")
-        .expect("a layer count") as usize
-    {
+        .expect("a layer count") as usize;
+    let layers = match std::env::var("LLMCUDA_HY41_LAYER") {
+        Ok(layer) => {
+            let layer: usize = layer
+                .parse()
+                .expect("LLMCUDA_HY41_LAYER is a layer's number");
+            assert!(layer < count, "the file has {count} layers");
+            layer..layer + 1
+        }
+        Err(_) => 0..count,
+    };
+    let mut seen: Vec<LowFormats> = Vec::new();
+    for layer in layers {
         let [Some(gate), Some(up), Some(down)] =
             ["gate", "up", "down"].map(|name| stack(&file, layer, name))
         else {

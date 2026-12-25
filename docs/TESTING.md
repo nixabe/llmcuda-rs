@@ -564,7 +564,7 @@ references and the GGUF reader as dev-dependencies: no model runs them yet.
 | --- | --- |
 | `llmcuda-cuda/tests/moe_low_host.rs` | the codebooks to the ported tables, a packed tile to the file's bits, each in a place of its own, a share of the width to a file of its weights alone; no device |
 | `llmcuda-cuda/tests/moe_low_differential.rs` | every format under both activations at 1 to 2,048 rows, the shipped mixes, both models' widths, shares summed to the whole, and a row's bits to its bits in any batch, over random bytes |
-| `llmcuda-cuda/tests/moe_low_real.rs` | one layer of each mix Hy4.1-flash IQ3_S has, on forty experts' own weights (`LLMCUDA_HY41_MODEL`; skips without the file) |
+| `llmcuda-cuda/tests/moe_low_real.rs` | one layer of each mix Hy4.1-flash IQ3_S has, on forty experts' own weights (`LLMCUDA_HY41_MODEL`, and `LLMCUDA_HY41_LAYER` for one layer; skips without the file) |
 
 Bounds are parts of the output's peak: 3e-6 to 16 rows, 2e-3 past them,
 where weights, input and activations are binary16. The first is what fp32

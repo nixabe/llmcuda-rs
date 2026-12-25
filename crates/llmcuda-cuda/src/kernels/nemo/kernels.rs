@@ -18,6 +18,7 @@ const SRC: &str = concat!(
     include_str!("attn.cuh"),
     include_str!("index.cuh"),
     include_str!("select.cuh"),
+    include_str!("deep.cuh"),
 );
 
 /// The `nemochonk` kernel set.
@@ -43,6 +44,11 @@ pub struct NemoKernels {
     pub(super) pick_settle: CudaFunction,
     pub(super) pick_count: CudaFunction,
     pub(super) pick_write: CudaFunction,
+    pub(super) deep_sample: CudaFunction,
+    /// For a sample of any length, and of up to half the longest.
+    pub(super) deep_floor: [CudaFunction; 2],
+    pub(super) deep_scan: CudaFunction,
+    pub(super) deep_choose: CudaFunction,
     pub(super) attn: CudaFunction,
     pub(super) attn_q8: CudaFunction,
     pub(super) put_q8: CudaFunction,
@@ -93,6 +99,10 @@ impl NemoKernels {
             pick_settle: k("nemo_pick_settle")?,
             pick_count: k("nemo_pick_count")?,
             pick_write: k("nemo_pick_write")?,
+            deep_sample: k("nemo_deep_sample")?,
+            deep_floor: [k("nemo_deep_floor")?, k("nemo_deep_floor_half")?],
+            deep_scan: k("nemo_deep_scan")?,
+            deep_choose: k("nemo_deep_choose")?,
             attn: k("nemo_attn")?,
             attn_q8: k("nemo_attn_q8")?,
             put_q8: k("nemo_put_q8")?,

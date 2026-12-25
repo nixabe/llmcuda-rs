@@ -238,6 +238,10 @@ impl NemoKernels {
             let to = Cuda::address(&*q16, stream).raw();
             // SAFETY: `q16` has the room, and is this call's.
             unsafe { self.put16(stream, q, to, count) }?;
+            if Self::is_deep(at) && scores.len() >= Self::DEEP_LIST {
+                // SAFETY: the caller's, for `index`.
+                return unsafe { self.select_deep(stream, q16, w, index, scores, sel, at, scale) };
+            }
         }
         while row < at.rows {
             let rows = tile.min(at.rows - row);

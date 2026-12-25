@@ -69,6 +69,29 @@ impl Rig {
         all[..self.model.vocab()].to_vec()
     }
 
+    /// A pass that leaves the logits of four rows, against the head on one
+    /// at a time.
+    fn four_rows_of_logits_are_each_rows_own(&mut self, tokens: &[u32]) {
+        let (stream, model) = (self.stream.clone(), &self.model);
+        let (first, last) = tokens.split_at(tokens.len() - 4);
+        self.state.reset(&stream).unwrap();
+        for (t, logits) in [(first, 0), (last, 4)] {
+            self.pass
+                .run(&stream, model, &mut self.state, t, logits, None)
+                .unwrap();
+        }
+        let all = Cuda::download(&stream, &self.pass.logits(&stream)).unwrap();
+        let hidden = Cuda::download(&stream, &self.pass.hidden(&stream)).unwrap();
+        let width = model.config().hidden_size as usize;
+        for (row, h) in all
+            .chunks(model.vocab())
+            .zip(hidden.chunks(width))
+            .take(last.len())
+        {
+            assert!(self.pass.head_of(&stream, model, h).unwrap() == row);
+        }
+    }
+
     /// Layer `l` alone over `streams`, from the start.
     fn layer(&mut self, l: usize, streams: &[f32]) -> Vec<f32> {
         self.state.reset(&self.stream).unwrap();
@@ -131,6 +154,7 @@ fn a_short_prompt_matches_llama_cpp_layer_by_layer_and_in_its_logits() {
         assert_eq!(argmax(&logits), argmax(golden.logits()));
         assert!(r.cosine_similarity > 0.99);
     }
+    rig.four_rows_of_logits_are_each_rows_own(&prompt);
     assert!(failures.is_empty(), "{failures:?}");
 }
 

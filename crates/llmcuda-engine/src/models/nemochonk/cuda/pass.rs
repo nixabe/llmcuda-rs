@@ -92,7 +92,7 @@ impl Plan {
         let to = &mut layout;
         let x = InputPlan::new(to, wide, wide, n);
         let routed = InputPlan::new(to, wide, wide, n);
-        let last = InputPlan::new(to, 1, GEMV_MAX_ROWS, n);
+        let last = InputPlan::new(to, GEMV_MAX_ROWS, GEMV_MAX_ROWS, n);
         let (h, out, out2) = (
             to.part(3 * width * n),
             to.part(width * n),

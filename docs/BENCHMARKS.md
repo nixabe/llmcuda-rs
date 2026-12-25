@@ -2851,7 +2851,8 @@ A prefill pass of 2,048 rows under the tensor split took 852 ms, by nsys, and th
 | before | 6.79, 6.83 | 2,405 |
 | the router and the indexer's head weights on `hgemm`, whose bf16 weights become binary16 exactly, in place of the GEMV for floats: 52 ms of the pass, for 6 GFLOP a layer | 6.47, 6.50 | 2,526 |
 | every dense matrix turned into binary16 whole and contracted by cuBLASLt, as `muse-glimmer` does (above), in place of `hgemm`'s 51 TFLOP/s | 6.01, 6.02 | 2,724 |
-| the parts of a block's output summed over the cards in binary16: 25 MB a sum at the link's 37 GB/s becomes half that | 5.83–5.89 | **2,797** |
+| the parts of a block's output summed over the cards in binary16: 25 MB a sum at the link's 37 GB/s becomes half that | 5.83–5.89 | 2,797 |
+| the experts' codebook formats at 32 rows of weights a warp (`moe_low`, below) | 5.69, 5.71 | **2,874** |
 
 Each rounds a little more, or in another order, so each was measured by what it leaves in the caches (`hy4_quality`: 2,048 positions of this repository's text, all on the decode path, behind prompts read this way, against the same behind passes of eight rows):
 
@@ -2862,7 +2863,9 @@ Each rounds a little more, or in another order, so each was measured by what it 
 | library | | 0.0023 / 0.0023 | 0.027 / 0.029 | 1,958 / 1,963 |
 | sum | | 0.0026 / 0.0023 | 0.040 / 0.024 | 1,941 / 1,945 |
 
-None can be told from a prompt cut elsewhere. The means are a few positions in the same three passages every time, up to 14 nats at one: this model's sparse picks turn on little there, whichever way the prompt was read.
+The experts' change is not in the table: it gives the same values. None of the others can be told from a prompt cut elsewhere. The means are a few positions in the same three passages every time, up to 14 nats at one: this model's sparse picks turn on little there, whichever way the prompt was read.
+
+Of the 710 ms a pass takes now, by nsys: the experts 225, the dense products 184 (19 of it turning them into binary16), attention 160, the turns 66, the sums 48. Two cards under one power limit do not run at one clock: the one here is 6% behind the other on every kernel, which then waits.
 
 ## `moe_low`: a low-bit expert is its unpacking, so unpack into the operand
 

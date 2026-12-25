@@ -2,6 +2,10 @@
 
 use llmcuda_cuda::kernels::hy4::{self, open_ring_reaches};
 
+/// Fewer rows than this taken back are a pass's drafts. The open pool's ring
+/// has room for as many beside those of the next pass.
+const FEW: usize = 8;
+
 /// A sliding layer's ring has the last `ring` rows written, and a sparse
 /// layer's the members of the last few pools, whichever text they were of. A
 /// sequence that went back writes over the rows it left behind, one by one
@@ -13,9 +17,9 @@ pub(super) struct Extent {
     position: usize,
     /// The furthest any pass has written.
     furthest: usize,
-    /// Where the sequence last went back to, and the furthest it has written
-    /// since. The rings held what `from` needs, and every row past it that
-    /// is before `position` was written after.
+    /// Where the sequence last went back to by more than a pass's drafts, and
+    /// the furthest it has written since. The rings held what `from` needs,
+    /// and every row past it that is before `position` was written after.
     from: usize,
     since: usize,
     ring: usize,
@@ -78,8 +82,13 @@ impl Extent {
             return false;
         }
         self.position = to;
-        self.from = to;
-        self.since = to;
+        // Drafts are taken back every few tokens. What is known from `from`
+        // on stays true of a place after it, and is what a later request
+        // that goes back to its prompt's end needs.
+        if to < self.from || self.since - to >= FEW {
+            self.from = to;
+            self.since = to;
+        }
         true
     }
 }
@@ -221,5 +230,22 @@ mod tests {
         // Past the open pool's ring, to the start of the pool.
         assert!(extent.back(1_001));
         assert_eq!(extent.position(), 1_000);
+    }
+
+    /// A sequence that took over a longer one's rings and drafted goes back
+    /// as far as one that did not draft.
+    #[test]
+    fn drafts_taken_back_leave_the_way_back_open() {
+        let mut extent = Extent::new(RING);
+        extent.advance(2_000);
+        extent.restored(1_000);
+        extent.advance(40);
+        for _ in 0..10 {
+            extent.advance(8);
+            assert!(extent.back(extent.position() - 5));
+        }
+        assert_eq!(extent.position(), 1_070);
+        assert!(extent.back(1_036));
+        assert_eq!(extent.position(), 1_036);
     }
 }

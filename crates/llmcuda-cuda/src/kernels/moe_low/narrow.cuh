@@ -11,7 +11,7 @@
 //
 // At one token every warp of a launch is resident at once, and what it waits
 // for it waits for alone: so its loads go out a superblock ahead, and the
-// codebook, two to eight kilobytes read at random, is in shared memory.
+// codebook, one to four kilobytes read at random, is in shared memory.
 //
 // Three launches a layer: the input quantized; gate, up and the activation,
 // written as the down projection's own quantized input; and the down
@@ -76,9 +76,22 @@ __device__ __forceinline__ float ml_dot(
     // IQ4_XS, against 2^21. IQ2_S has a scale a half.
     constexpr int SPAN = F == ML_IQ4XS ? 2 : F == ML_IQ3S || F == ML_Q4K ? 8 : 4;
     unsigned g[8];
-    #pragma unroll
-    for (int m = 0; m < 4; ++m) ml_values<F>(w, i, m, book, g + 2 * m);
-    if constexpr (ml_coded(F)) {
+    if constexpr (ml_iq2(F)) {
+        // A code and its sign over it select among six signed magnitudes.
+        const unsigned signs = ml_signs<F>(w, i);
+        #pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            const unsigned codes = *(const unsigned*)(book + ml_code<F, 2>(w, 4 * i + m));
+            const unsigned over = m < 2 ? signs << (2 - m) : signs >> (m - 2);
+            const unsigned at = codes | (over & 0x44444444u);
+            g[2 * m] = __byte_perm(0x002B1908u, 0x00D5E7F8u, at);
+            g[2 * m + 1] = __byte_perm(0x002B1908u, 0x00D5E7F8u, at >> 16);
+        }
+    } else {
+        #pragma unroll
+        for (int m = 0; m < 4; ++m) ml_values<F>(w, i, m, book, g + 2 * m);
+    }
+    if constexpr (ml_coded(F) && !ml_iq2(F)) {
         const unsigned signs = ml_signs<F>(w, i);
         #pragma unroll
         for (int n = 0; n < 8; ++n) g[n] = ml_signed4(g[n], signs, n);
@@ -198,13 +211,13 @@ __device__ __forceinline__ void ml_ffn_narrow_impl(
     unsigned char* __restrict__ iq, float* __restrict__ id, int irows
 ) {
     __shared__ float y[ML_FN_ROWS];
-    __shared__ __align__(16) unsigned char book[ml_shared_book(FU, FG)];
+    __shared__ __align__(16) unsigned char book[ml_shared_book(FU, FG, true)];
     const int pair = blockIdx.y;
     const int e = ids[pair];
     if (e < 0) return;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int r0 = blockIdx.x * ML_FN_ROWS;
-    unsigned char* const book_g = ml_fill_books<FU, FG>(cb, book);
+    unsigned char* const book_g = ml_fill_books<FU, FG, true>(cb, book);
     const MlActs x = ml_acts<ML_K>(xq, xd, xrows, pair / ML_TOPK);
     float u[2], g[2];
     ml_contract<FU, FG, ML_GATED, ML_FF, ML_K>(
@@ -231,13 +244,13 @@ __device__ __forceinline__ void ml_down_narrow_impl(
     volatile float* __restrict__ partial, int* __restrict__ done, float* __restrict__ out
 ) {
     __shared__ float part[ML_DN_WARPS][16];
-    __shared__ __align__(16) unsigned char book[ml_shared_book(F, F)];
+    __shared__ __align__(16) unsigned char book[ml_shared_book(F, F, true)];
     const int pair = blockIdx.y, t = pair / ML_TOPK, e = ids[pair];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     constexpr int SBS = ML_FF / 256;
     float v[2] = {0.0f, 0.0f}, none[2];
     if (e >= 0) {
-        ml_fill_books<F, F>(cb, book);
+        ml_fill_books<F, F, true>(cb, book);
         const MlActs x = ml_acts<ML_FF>(iq, id, irows, pair);
         ml_contract<F, F, false, ML_OUT, ML_FF>(
             down, down, e, blockIdx.x * 16, SBS * warp / ML_DN_WARPS,

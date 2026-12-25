@@ -104,13 +104,21 @@ __device__ __forceinline__ unsigned ml_code(const MlRec& w, int n) {
     return __funnelshift_r(w.c[i], w.c[i + 1], b - SHIFT) & mask;
 }
 
-// The sign word of sub-block `i`: element `4 k + b` at bit `8 b + 7 - k`. A
-// format of seven signs in eight keeps its scale in the eighth's places,
-// which the others' parity fills.
+// IQ2's codebooks have three magnitudes, 8, 25 and 43.
+__host__ __device__ constexpr bool ml_iq2(int f) { return f == ML_IQ2XXS || f == ML_IQ2S; }
+
+// The sign word of sub-block `i`: IQ2's element `8 m + b` at bit `4 b + m`,
+// IQ3's `4 k + b` at bit `8 b + 7 - k`. A format of seven signs in eight
+// keeps its scale in the eighth's places, which the others' parity fills.
 template<int F>
 __device__ __forceinline__ unsigned ml_signs(const MlRec& w, int i) {
     const unsigned s = w.s[i];
-    if constexpr (F == ML_IQ2XXS || F == ML_IQ3XXS) {
+    if constexpr (F == ML_IQ2XXS) {
+        const unsigned kept = s & 0x0FFFFFFFu;
+        unsigned x = kept ^ (kept >> 16);
+        x ^= x >> 8;
+        return kept | ((x ^ (x >> 4)) << 28);
+    } else if constexpr (F == ML_IQ3XXS) {
         const unsigned kept = s & 0xAAFFFFFFu;
         unsigned x = kept ^ (kept >> 16);
         x ^= x >> 8;
@@ -124,7 +132,9 @@ __device__ __forceinline__ unsigned ml_signs(const MlRec& w, int i) {
 // codebook; the step is one more. IQ2_S has a scale a half.
 template<int F>
 __device__ __forceinline__ unsigned ml_scale2(const MlRec& w, int i, int n) {
-    if constexpr (F == ML_IQ2XXS || F == ML_IQ3XXS) {
+    if constexpr (F == ML_IQ2XXS) {
+        return (w.s[i] >> 27) & 30u;
+    } else if constexpr (F == ML_IQ3XXS) {
         // Bits 0, 2, 1 and 3 of it stand two apart: nine times them has the
         // four together.
         return ((((w.s[i] >> 24) & 0x55u) * 9u) >> 2) & 30u;
@@ -205,31 +215,49 @@ __device__ __forceinline__ unsigned ml_signed4(unsigned g, unsigned signs, int k
     return m * 0xFEFEFEFFu + (g ^ m);
 }
 
-// Codebooks in a block's shared memory, the device's bytes: one format's,
-// then another's.
+// Codebooks in a block's shared memory, one format's, then another's: the
+// device's bytes; or, as `codes`, an IQ2 entry in a word of eight of four
+// bits. Its magnitudes are 0, 1 and 2 over their fourth bit, and half the
+// bytes to read are half to collide in the banks.
 __host__ __device__ constexpr int ml_book_bytes(int f) {
     return f == ML_IQ2XXS ? 2048 : f == ML_IQ2S ? 8192 : f == ML_IQ3XXS ? 1024 : f == ML_IQ3S ? 2048 : 0;
 }
-__host__ __device__ constexpr int ml_shared_book(int a, int b) {
-    return ml_book_bytes(a) + ml_book_bytes(b) == 0 ? 16
-         : ml_book_bytes(a) + (a == b ? 0 : ml_book_bytes(b));
+__host__ __device__ constexpr int ml_held_bytes(int f, bool codes) {
+    return ml_book_bytes(f) / (codes && ml_iq2(f) ? 2 : 1);
+}
+__host__ __device__ constexpr int ml_shared_book(int a, int b, bool codes) {
+    const int bytes = ml_held_bytes(a, codes) + (a == b ? 0 : ml_held_bytes(b, codes));
+    return bytes == 0 ? 16 : bytes;
+}
+
+// Four bytes of an IQ2 entry as codes.
+__device__ __forceinline__ unsigned ml_codes4(unsigned g) {
+    g = (g >> 4) & 0x03030303u;
+    g = (g | (g >> 4)) & 0x00FF00FFu;
+    return (g | (g >> 8)) & 0xFFFFu;
+}
+
+template<int F, bool CODES>
+__device__ __forceinline__ void ml_fill_book(const unsigned char* __restrict__ cb, unsigned char* book) {
+    for (int at = threadIdx.x; at < ml_book_bytes(F) / 16; at += blockDim.x) {
+        const uint4 g = kq_ldg16(cb + ml_book(F) + 16 * at);
+        if constexpr (CODES && ml_iq2(F)) {
+            ((uint2*)book)[at] = make_uint2(ml_codes4(g.x) | ml_codes4(g.y) << 16,
+                                            ml_codes4(g.z) | ml_codes4(g.w) << 16);
+        } else {
+            ((uint4*)book)[at] = g;
+        }
+    }
 }
 
 // Fills them, all of a block's threads calling. Returns the second's.
-template<int FA, int FB>
+template<int FA, int FB, bool CODES>
 __device__ __forceinline__ unsigned char* ml_fill_books(
     const unsigned char* __restrict__ cb, unsigned char* book
 ) {
-    const int step = 16 * blockDim.x;
-    for (int at = 16 * threadIdx.x; at < ml_book_bytes(FA); at += step)
-        *(uint4*)(book + at) = kq_ldg16(cb + ml_book(FA) + at);
-    if (FA == FB) {
-        if (ml_book_bytes(FA) > 0) __syncthreads();
-        return book;
-    }
-    unsigned char* const second = book + ml_book_bytes(FA);
-    for (int at = 16 * threadIdx.x; at < ml_book_bytes(FB); at += step)
-        *(uint4*)(second + at) = kq_ldg16(cb + ml_book(FB) + at);
-    __syncthreads();
+    unsigned char* const second = book + (FA == FB ? 0 : ml_held_bytes(FA, CODES));
+    ml_fill_book<FA, CODES>(cb, book);
+    if (FA != FB) ml_fill_book<FB, CODES>(cb, second);
+    if (ml_coded(FA) || ml_coded(FB)) __syncthreads();
     return second;
 }

@@ -110,7 +110,7 @@ __device__ __forceinline__ void ml_contract_wide(
     // times it stays in its register, and an instruction has room for one
     // immediate.
     const unsigned k = ML_K1024 * blockDim.y;
-    unsigned char* const book_b = ml_fill_books<FA, FB>(cb, book);
+    unsigned char* const book_b = ml_fill_books<FA, FB, false>(cb, book);
 
     // Pairs fill a dispatch block from its first slot. An empty slot in an
     // eight that is not takes the first one's activations, and nothing reads
@@ -161,7 +161,7 @@ __device__ __forceinline__ void ml_ffn_wide_impl(
     unsigned short* __restrict__ ih
 ) {
     __shared__ uint4 staged[2][256];
-    __shared__ __align__(16) unsigned char book[ml_shared_book(FG, FU)];
+    __shared__ __align__(16) unsigned char book[ml_shared_book(FG, FU, false)];
     const int e = expert_of[blockIdx.y];
     if (e < 0) return;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -200,7 +200,7 @@ __device__ __forceinline__ void ml_down_wide_impl(
     float* __restrict__ partial
 ) {
     __shared__ uint4 staged[2][256];
-    __shared__ __align__(16) unsigned char book[ml_shared_book(F, F)];
+    __shared__ __align__(16) unsigned char book[ml_shared_book(F, F, false)];
     const int e = expert_of[blockIdx.y];
     if (e < 0) return;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;

@@ -10,13 +10,14 @@
 //!   (`wide.cuh`).
 //! - **Indices are end to end.** IQ2_S and IQ3_S keep the top bits of an
 //!   index apart from its byte; joined, an index is one shift and one mask.
-//! - **Signs are four apart.** Bit `8 b + 7 - k` is the sign of element
-//!   `4 k + b`, so one shift puts the signs of any four neighbours at the
-//!   tops of four bytes, and of any two a pair apart at the tops of two
-//!   halves.
+//! - **Signs are where they are used.** IQ3's bit `8 b + 7 - k` is the sign
+//!   of element `4 k + b`: one shift puts the signs of any four neighbours at
+//!   the tops of four bytes, and of any two a pair apart at the tops of two
+//!   halves. IQ2's bit `4 b + m` is that of element `8 m + b`: one shift
+//!   puts an index's eight signs over the eight codes it reads (`ml_dot`).
 //! - **A scale where a sign is implied.** IQ2_XXS and IQ3_XXS store seven
-//!   signs of eight; the scale takes the eighth's four places, in the order
-//!   one multiplication joins.
+//!   signs of eight; the scale takes the eighth's four places, IQ2's a
+//!   nibble, IQ3's in the order one multiplication joins.
 //!
 //! Nothing is added or dropped: a superblock is the file's bytes in number,
 //! and each step can be undone.
@@ -26,35 +27,55 @@ use super::LowFormat;
 /// Rows a tile holds side by side. Mirrors `ML_TILE`.
 pub(super) const TILE: usize = 32;
 
-/// Eight signs, elements `8 g ..`, as they stand in a sign word before the
-/// shift by `2 g`.
-const SPREAD: [u32; 256] = {
+/// Bit `b` of a byte at bit `at[b]`.
+const fn spread(at: [u32; 8]) -> [u32; 256] {
     let mut table = [0u32; 256];
-    let mut signs = 0;
-    while signs < 256 {
+    let mut byte = 0;
+    while byte < 256 {
         let mut b = 0;
-        while b < 4 {
-            table[signs] |= (((signs >> b) & 1) as u32) << (8 * b + 7);
-            table[signs] |= (((signs >> (b + 4)) & 1) as u32) << (8 * b + 6);
+        while b < 8 {
+            table[byte] |= ((byte >> b) as u32 & 1) << at[b];
             b += 1;
         }
-        signs += 1;
+        byte += 1;
     }
     table
-};
-
-fn sign_word(bytes: [u8; 4]) -> u32 {
-    (0..4).fold(0, |w, g| w | SPREAD[usize::from(bytes[g])] >> (2 * g))
 }
 
-/// Seven signs a group and a four-bit scale, as the file has them in a word.
-fn sign_word_with_scale(aux: u32) -> u32 {
-    let signs = sign_word(core::array::from_fn(|g| ((aux >> (7 * g)) & 127) as u8));
-    let scale = aux >> 28;
+/// Eight signs, elements `8 g ..`, as they stand in a sign word before the
+/// shift that makes room for the other groups': by `g` up in IQ2's, by
+/// `2 g` down in IQ3's.
+const IQ2_SIGNS: [u32; 256] = spread([0, 4, 8, 12, 16, 20, 24, 28]);
+const IQ3_SIGNS: [u32; 256] = spread([7, 15, 23, 31, 6, 14, 22, 30]);
+
+fn iq2_signs(bytes: [u8; 4]) -> u32 {
+    (0..4).fold(0, |w, g| w | IQ2_SIGNS[usize::from(bytes[g])] << g)
+}
+
+fn iq3_signs(bytes: [u8; 4]) -> u32 {
+    (0..4).fold(0, |w, g| w | IQ3_SIGNS[usize::from(bytes[g])] >> (2 * g))
+}
+
+/// Seven signs a group and a four-bit scale, as the files have them in a
+/// word: the signs a byte a group, and the scale.
+fn signs_and_scale(aux: u32) -> ([u8; 4], u32) {
+    (
+        core::array::from_fn(|g| ((aux >> (7 * g)) & 127) as u8),
+        aux >> 28,
+    )
+}
+
+fn iq2_signs_with_scale(aux: u32) -> u32 {
+    let (signs, scale) = signs_and_scale(aux);
+    iq2_signs(signs) | scale << 28
+}
+
+fn iq3_signs_with_scale(aux: u32) -> u32 {
+    let (signs, scale) = signs_and_scale(aux);
     [24, 28, 26, 30]
         .into_iter()
         .enumerate()
-        .fold(signs, |w, (i, at)| w | ((scale >> i) & 1) << at)
+        .fold(iq3_signs(signs), |w, (i, at)| w | ((scale >> i) & 1) << at)
 }
 
 /// Indices of `bits` bits, end to end from the foot of the first word.
@@ -128,7 +149,7 @@ pub(super) fn pack_superblock(format: LowFormat, sb: &[u8], row: usize, out: &mu
             // Two words a sub-block: four indices, then signs and a scale.
             let body = |i| word(&sb[2..66], i);
             planes.words::<4, 16>(|q| {
-                let signs = |i: usize| sign_word_with_scale(body(4 * q + 2 * i + 1));
+                let signs = |i: usize| iq2_signs_with_scale(body(4 * q + 2 * i + 1));
                 [body(4 * q), body(4 * q + 2), signs(0), signs(1)]
             });
             planes.rows(&sb[..2]);
@@ -144,7 +165,7 @@ pub(super) fn pack_superblock(format: LowFormat, sb: &[u8], row: usize, out: &mu
                 stream.words
             });
             planes.words::<4, 16>(|q| {
-                let signs = |i: usize| sign_word(word(signs, 2 * q + i).to_le_bytes());
+                let signs = |i: usize| iq2_signs(word(signs, 2 * q + i).to_le_bytes());
                 [streams[q][0], streams[q][1], signs(0), signs(1)]
             });
             planes.words::<1, 4>(|q| {
@@ -156,7 +177,7 @@ pub(super) fn pack_superblock(format: LowFormat, sb: &[u8], row: usize, out: &mu
         LowFormat::Iq3Xxs => {
             planes.words::<4, 16>(|q| core::array::from_fn(|i| word(&sb[2..66], 4 * q + i)));
             planes.words::<2, 8>(|q| {
-                core::array::from_fn(|i| sign_word_with_scale(word(&sb[66..98], 2 * q + i)))
+                core::array::from_fn(|i| iq3_signs_with_scale(word(&sb[66..98], 2 * q + i)))
             });
             planes.rows(&sb[..2]);
         }
@@ -172,7 +193,7 @@ pub(super) fn pack_superblock(format: LowFormat, sb: &[u8], row: usize, out: &mu
             });
             planes.words::<4, 16>(|q| core::array::from_fn(|i| streams[q][i]));
             planes.words::<2, 8>(|q| {
-                core::array::from_fn(|i| sign_word(word(signs, 2 * q + i).to_le_bytes()))
+                core::array::from_fn(|i| iq3_signs(word(signs, 2 * q + i).to_le_bytes()))
             });
             planes.records(|q| (streams[q][4] as u16).to_le_bytes());
             planes.records(|q| [scales[q]]);

@@ -127,22 +127,55 @@ const SMALL: LowShape = LowShape {
     top_k: 4,
 };
 
-#[test]
-fn every_format_under_the_clamped_swiglu() {
-    let layers = LowFormat::ALL.map(|f| gated(f, f, f));
-    check(SMALL, CLAMP, &layers, &WIDTHS);
+// Every format is in one of these, and a test has few enough for its
+// kernels to compile in seconds, which a shared card is held for.
+const IQ2: [LowFormat; 2] = [LowFormat::Iq2Xxs, LowFormat::Iq2S];
+const IQ3: [LowFormat; 2] = [LowFormat::Iq3Xxs, LowFormat::Iq3S];
+const FOUR_BITS: [LowFormat; 2] = [LowFormat::Iq4Xs, LowFormat::Q4K];
+
+fn clamped_swiglu(formats: [LowFormat; 2]) {
+    check(SMALL, CLAMP, &formats.map(|f| gated(f, f, f)), &WIDTHS);
 }
 
-#[test]
-fn every_format_under_the_squared_relu() {
+fn squared_relu(formats: [LowFormat; 2]) {
     let shape = LowShape {
         hidden: 768,
         intermediate: 1024,
         output: 768,
         ..SMALL
     };
-    let layers = LowFormat::ALL.map(|f| ungated(f, f));
+    let layers = formats.map(|f| ungated(f, f));
     check(shape, LowActivation::ReluSquared, &layers, &WIDTHS);
+}
+
+#[test]
+fn iq2_under_the_clamped_swiglu() {
+    clamped_swiglu(IQ2);
+}
+
+#[test]
+fn iq3_under_the_clamped_swiglu() {
+    clamped_swiglu(IQ3);
+}
+
+#[test]
+fn four_bits_under_the_clamped_swiglu() {
+    clamped_swiglu(FOUR_BITS);
+}
+
+#[test]
+fn iq2_under_the_squared_relu() {
+    squared_relu(IQ2);
+}
+
+#[test]
+fn iq3_under_the_squared_relu() {
+    squared_relu(IQ3);
+}
+
+#[test]
+fn four_bits_under_the_squared_relu() {
+    squared_relu(FOUR_BITS);
 }
 
 /// The layers `Hy4.1-flash-IQ3_S.gguf` has.

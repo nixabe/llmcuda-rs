@@ -192,7 +192,7 @@ async fn tokens_are_counted_without_a_limit_on_the_answer() {
     };
     let without = count(&body).await;
     let refused = anthropic::messages(State(state.clone()), bytes(&body)).await;
-    let refused = refused.err().expect("an answer needs a limit");
+    let refused = refused.expect_err("an answer needs a limit");
     assert!(refused.payload().to_string().contains("max_tokens"));
     body["max_tokens"] = json!(16);
     assert_eq!(without, count(&body).await);

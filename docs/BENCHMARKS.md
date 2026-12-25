@@ -2839,7 +2839,8 @@ A decoded token of Hy4.1-flash goes through 84 blocks, and its largest launch bu
   | products alone, one card, before | | 6.79 | 7.99 | 9.00 | 12.91 | 13.93 | 16.09 |
   | now | | 6.62 | 7.16 | 7.66 | | 9.31 | 11.26 |
   | the step, before | 14.69 | 17.31 | 21.25 | 25.42 | 32.08 | 36.03 | 43.53 |
-  | now | 14.62 | 17.12 | 20.10 | **23.55** | 27.57 | **30.84** | 38.03 |
+  | now | 14.62 | 17.12 | 20.10 | 23.55 | 27.57 | 30.84 | 38.03 |
+  | attention read in one step, and an expert read once for the rows that share it (`moe_low`, below) | 13.97 | 16.13 | 18.20 | **20.74** | 24.28 | **26.75** | 32.40 |
 - **What makes a product's input**, a norm or a join of 5 to 7 us that are nearly all a launch's edges, is done by every block of the product for itself while its first weights are on their way (`staged.cuh`). Three interleaved pairs: 14.53, 14.62, 14.67 to **14.39, 14.42, 14.51 ms** a step.
 
 ## `hy_v4_flash`: a wide pass is matrices again, so give each to the tensor cores whole
@@ -2852,7 +2853,8 @@ A prefill pass of 2,048 rows under the tensor split took 852 ms, by nsys, and th
 | the router and the indexer's head weights on `hgemm`, whose bf16 weights become binary16 exactly, in place of the GEMV for floats: 52 ms of the pass, for 6 GFLOP a layer | 6.47, 6.50 | 2,526 |
 | every dense matrix turned into binary16 whole and contracted by cuBLASLt, as `muse-glimmer` does (above), in place of `hgemm`'s 51 TFLOP/s | 6.01, 6.02 | 2,724 |
 | the parts of a block's output summed over the cards in binary16: 25 MB a sum at the link's 37 GB/s becomes half that | 5.83–5.89 | 2,797 |
-| the experts' codebook formats at 32 rows of weights a warp (`moe_low`, below) | 5.69, 5.71 | **2,874** |
+| the experts' codebook formats at 32 rows of weights a warp (`moe_low`, below) | 5.69, 5.71 | 2,874 |
+| the last product of a block in runs of 512 rows, and a run's sum on its way while the next is computed (below); four interleaved pairs in one process, 2,823–2,862 without | 5.52–5.58 | **2,948** |
 
 Each rounds a little more, or in another order, so each was measured by what it leaves in the caches (`hy4_quality`: 2,048 positions of this repository's text, all on the decode path, behind prompts read this way, against the same behind passes of eight rows):
 
@@ -2862,10 +2864,15 @@ Each rounds a little more, or in another order, so each was measured by what it 
 | router | | 0.0027 / 0.0027 | 0.037 / 0.033 | 1,948 / 1,939 |
 | library | | 0.0023 / 0.0023 | 0.027 / 0.029 | 1,958 / 1,963 |
 | sum | | 0.0026 / 0.0023 | 0.040 / 0.024 | 1,941 / 1,945 |
+| by runs | | 0.0025 / — | 0.033 / — | 1,953 / — |
 
 The experts' change is not in the table: it gives the same values. None of the others can be told from a prompt cut elsewhere. The means are a few positions in the same three passages every time, up to 14 nats at one: this model's sparse picks turn on little there, whichever way the prompt was read.
 
-Of the 710 ms a pass takes now, by nsys: the experts 225, the dense products 184 (19 of it turning them into binary16), attention 160, the turns 66, the sums 48. Two cards under one power limit do not run at one clock: the one here is 6% behind the other on every kernel, which then waits.
+Caches in q8_0 cost no more than that: behind passes of eight rows the median is 0.0035 with 1,948 alike and a perplexity of 17.51 where the reference has 17.39, behind 2,048 rows 0.0033, 1,938 and 17.38. The same run twice is 0.000 at every position.
+
+Of the 710 ms a pass took before the last line, by nsys: the experts 225, the dense products 184 (19 of it turning them into binary16), attention 160, the turns 66, the sums 48. Two cards under one power limit do not run at one clock: the one here is 6% behind the other on every kernel, which then waits.
+
+**A sum over the cards that is to run beside a product cannot be a kernel.** The sums' 48 ms were processors waiting for a link. Given to a second stream, a run of rows behind the product of the next, they came to **0.5%**: a tensor-core product fills the processors, and the exchange and it wait for each other's blocks. So the product writes binary16, which is what the cards exchange; a copy engine takes a run of it to the other card, and a word behind it that says which run it was; and one kernel, once it sees the word, adds the two (`comm/runs.rs`). What is left of a sum on the processors is reading 12.6 MB twice and writing it once in fp32, and the last run's way: **3.8%** of prefill.
 
 ## `moe_low`: a low-bit expert is its unpacking, so unpack into the operand
 

@@ -12,7 +12,6 @@ use llmcuda_cuda::kernels::hy4_trunk::Best;
 use llmcuda_gguf::GgufFile;
 use llmcuda_model::{Hy4Config, ModelConfig, SplitMode};
 
-use crate::device::cuda::library;
 use super::dfly::Drafting;
 use super::forward::{Part, Tap};
 use super::found::Found;
@@ -22,6 +21,7 @@ use super::share::Share;
 use super::state::{HyCheckpoint, HyState};
 use super::{Limits, MAX_SEQUENCES, Res, err};
 use crate::cache::buffer::Home;
+use crate::device::cuda::library;
 
 /// Passes a card of a layer split may be ahead of the next one by, each
 /// holding its streams in the next one's memory.

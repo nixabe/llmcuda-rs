@@ -316,14 +316,8 @@ impl Card<'_> {
         trunk
             .gate(stream, &s.attended, &s.gate, to, rows * width)
             .map_err(err)?;
-        kernels.multiply(
-            stream,
-            &s.y,
-            &mut [Run::new(&w.out, &mut s.out)],
-            &mut s.products,
-            rows,
-        )?;
-        self.apart = self.partial;
+        let out = Run::new(&w.out, &mut s.out);
+        self.apart = kernels.finish(self.rank, &s.y, out, &mut s.products, rows, self.partial)?;
         self.seen_output("attn_out_raw", layer)?;
         Ok(())
     }
@@ -388,7 +382,8 @@ impl Card<'_> {
                 experts.output
             }
         };
-        let mut runs = [Run::new(&w.down, &mut s.out)];
+        let mut out = Run::new(&w.down, &mut s.out);
+        self.apart = self.partial;
         if rows == 1 && w.routed.is_some() {
             let x = Input::Joined {
                 gate_up: &s.wide,
@@ -396,7 +391,8 @@ impl Card<'_> {
                 hidden: w.width,
                 latent,
             };
-            trunk.gemv(stream, x, &mut runs, rows).map_err(err)?;
+            let done = trunk.gemv(stream, x, core::slice::from_mut(&mut out), rows);
+            done.map_err(err)?;
         } else {
             let shape = Join {
                 hidden: w.width,
@@ -407,9 +403,9 @@ impl Card<'_> {
             trunk
                 .join(stream, &s.wide, routed, s.y.to(rows), shape, rows)
                 .map_err(err)?;
-            kernels.multiply(stream, &s.y, &mut runs, &mut s.products, rows)?;
+            self.apart =
+                kernels.finish(self.rank, &s.y, out, &mut s.products, rows, self.partial)?;
         }
-        self.apart = self.partial;
         self.seen_output("ffn_out_raw", layer)?;
         Ok(())
     }

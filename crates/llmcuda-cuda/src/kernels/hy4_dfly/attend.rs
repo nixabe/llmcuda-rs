@@ -232,8 +232,8 @@ impl DflyKernels {
             .arg(&mut s.latent)
             .arg(&queries_i)
             .arg(&reads_i);
-        // SAFETY: as above; a block writes 64 elements of its own queries.
-        unsafe { l.launch(grid(LATENT / 64, groups, 256)) }?;
+        // SAFETY: as above; a block writes 32 elements of its own queries.
+        unsafe { l.launch(grid(LATENT / 32, groups, 256)) }?;
         let none = DeviceAddress::from_raw(0);
         let at = ExpandAt {
             latent: at(&s.latent),

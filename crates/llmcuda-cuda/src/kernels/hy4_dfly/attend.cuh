@@ -209,42 +209,47 @@ extern "C" __global__ void dfly_weigh(
 // What each query reads of the latent: `[queries][512]` binary16, the
 // weighted sum of the keys' first 512 elements over its total.
 //
-// A block has 32 queries and 64 of the elements, eight a warp, and stages
-// those of 64 keys at a time.
+// A block has 32 queries and 32 of the elements, eight a warp, and stages
+// those of 128 keys at a time: 64 for each half of its warps, whose sums are
+// added at the end. A draft has few queries, so there are few blocks, and
+// with all the keys to one warp they were half as many and twice as long.
 //
-// grid: (8, ceil(queries / 32)). block: 256 threads.
+// grid: (16, ceil(queries / 32)). block: 256 threads.
 extern "C" __global__ void __launch_bounds__(256) dfly_read(
     const unsigned short* __restrict__ weights, const float* __restrict__ totals,
     const unsigned short* __restrict__ keys, unsigned short* __restrict__ out, int queries,
     int reads
 ) {
-    __shared__ uint4 staged[64 * 8];
+    __shared__ uint4 staged[128 * 4];
+    __shared__ float4 other[DF_QUERIES / 16][128];
     const unsigned short* stage = (const unsigned short*)staged;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int g = lane >> 2, t = lane & 3;
-    const int first = blockIdx.y * DF_QUERIES, column = blockIdx.x * 64;
+    const int side = warp >> 2, eight = warp & 3;
+    const int first = blockIdx.y * DF_QUERIES, column = blockIdx.x * 32;
     const int written = (reads + 7) & ~7;
     float d[DF_QUERIES / 16][4];
 #pragma unroll
     for (int m = 0; m < DF_QUERIES / 16; ++m)
 #pragma unroll
         for (int i = 0; i < 4; ++i) d[m][i] = 0.0f;
-    for (int from = 0; from < reads; from += 64) {
+    for (int from = 0; from < reads; from += 128) {
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
-            const int i = tid + 256 * j, key = from + (i >> 3);
+            const int i = tid + 256 * j, key = from + (i >> 2);
             uint4 v = make_uint4(0u, 0u, 0u, 0u);
             if (key < reads)
-                v = *(const uint4*)(keys + (long long)key * HY_KEY + column + (i & 7) * 8);
+                v = *(const uint4*)(keys + (long long)key * HY_KEY + column + (i & 3) * 8);
             staged[i] = v;
         }
         __syncthreads();
-        // Keys 16t to 16t + 15 of the 64, of this warp's element g.
+        // Keys 16t to 16t + 15 of this side's 64, of this warp's element g.
+        const int own = 64 * side + 16 * t;
         unsigned b[8];
 #pragma unroll
         for (int s = 0; s < 8; ++s) {
-            const unsigned short* v = stage + (16 * t + 2 * s) * 64 + warp * 8 + g;
-            b[s] = (unsigned)v[0] | ((unsigned)v[64] << 16);
+            const unsigned short* v = stage + (own + 2 * s) * 32 + eight * 8 + g;
+            b[s] = (unsigned)v[0] | ((unsigned)v[32] << 16);
         }
 #pragma unroll
         for (int m = 0; m < DF_QUERIES / 16; ++m) {
@@ -252,11 +257,11 @@ extern "C" __global__ void __launch_bounds__(256) dfly_read(
 #pragma unroll
             for (int half = 0; half < 2; ++half) {
                 const int query = first + 16 * m + 8 * half + g;
-                const uint4* w = (const uint4*)(weights + (long long)query * DF_KEYS + from + 16 * t);
+                const uint4* w = (const uint4*)(weights + (long long)query * DF_KEYS + from + own);
 #pragma unroll
                 for (int j = 0; j < 2; ++j) {
                     uint4 v = make_uint4(0u, 0u, 0u, 0u);
-                    if (query < queries && from + 16 * t + 8 * j < written) v = w[j];
+                    if (query < queries && from + own + 8 * j < written) v = w[j];
                     a[half][4 * j] = v.x;
                     a[half][4 * j + 1] = v.y;
                     a[half][4 * j + 2] = v.z;
@@ -268,14 +273,24 @@ extern "C" __global__ void __launch_bounds__(256) dfly_read(
         }
         __syncthreads();
     }
+    const int pair = eight * 32 + lane;
+    if (side == 1)
 #pragma unroll
-    for (int m = 0; m < DF_QUERIES / 16; ++m)
+        for (int m = 0; m < DF_QUERIES / 16; ++m)
+            other[m][pair] = make_float4(d[m][0], d[m][1], d[m][2], d[m][3]);
+    __syncthreads();
+    if (side == 1) return;
+#pragma unroll
+    for (int m = 0; m < DF_QUERIES / 16; ++m) {
+        const float4 o = other[m][pair];
+        const float sum[4] = {d[m][0] + o.x, d[m][1] + o.y, d[m][2] + o.z, d[m][3] + o.w};
 #pragma unroll
         for (int half = 0; half < 2; ++half) {
             const int query = first + 16 * m + 8 * half + g;
             if (query >= queries) continue;
             const float inv = 1.0f / totals[query];
-            *(unsigned*)(out + (long long)query * HY_LATENT + column + warp * 8 + 2 * t) =
-                hy_pack(d[m][2 * half] * inv, d[m][2 * half + 1] * inv);
+            *(unsigned*)(out + (long long)query * HY_LATENT + column + eight * 8 + 2 * t) =
+                hy_pack(sum[2 * half] * inv, sum[2 * half + 1] * inv);
         }
+    }
 }

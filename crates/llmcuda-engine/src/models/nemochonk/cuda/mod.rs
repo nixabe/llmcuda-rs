@@ -6,15 +6,15 @@
 //! [`GEMV_MAX_ROWS`](llmcuda_cuda::kernels::nemo::GEMV_MAX_ROWS) rows
 //! contracts on GEMVs over the activations' 22-bit planes, whose result for
 //! a row does not depend on the rows beside it; a wider one on the
-//! tensor-core GEMM with both operands in binary16 ([`weights`]). The
+//! tensor-core GEMM with both operands in binary16 (`weights`). The
 //! layers are one code for both.
 //!
 //! **Sequences.** Attention layers keep every position's key and value in
 //! binary16 or q8_0 and its index key in binary16, 10 or 6.25 KiB a
-//! position together; recurrent layers keep a fixed state ([`state`]).
+//! position together; recurrent layers keep a fixed state (`state`).
 //!
 //! **Experts.** The routed experts run a (token, expert) pair at a time at
-//! every width ([`experts`]).
+//! every width (`experts`).
 //!
 //! **Host.** The embedding table stays in host memory: a pass reads a few
 //! megabytes of it, and it is as large as 150,000 positions of the caches.

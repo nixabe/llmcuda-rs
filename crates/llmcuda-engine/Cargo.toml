@@ -467,6 +467,10 @@ name = "nemochonk_reference"
 required-features = ["cuda"]
 
 [[test]]
+name = "nemochonk_serve"
+required-features = ["cuda"]
+
+[[test]]
 name = "nemochonk_rows_differential"
 required-features = ["cuda"]
 

@@ -1799,3 +1799,91 @@ wrote has been through it.
   for one, and the pad stands for its embeddings.
 
 What checks it is in [TESTING.md](TESTING.md#hy41-flashs-text).
+
+# NemoChonk Nano 95B A7B (`nemochonk`)
+
+[`ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF`](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF),
+`general.architecture = nemochonk`, in `IQ3_S` (37.2 GiB of tensors). A
+hybrid: most layers are recurrent, eight attend sparsely, and the routed
+experts work in a narrow latent space. It has its own forward
+(`llmcuda_engine::models::nemochonk`), kernels (`llmcuda_cuda::kernels::nemo`,
+and `moe_low` for the experts), and serving runtime, on CUDA alone. The
+arithmetic follows llama.cpp's `src/models/nemochonk.cpp` at `0fd7adf8e`;
+the CPU reference, whose module page draws a layer, is
+`llmcuda_kernels::nemochonk`. **Qwen3.6 remains the engine's target.**
+
+## Structure
+
+| Property | Value |
+| --- | --- |
+| Layers | 40, not periodic: lists in the file say which attend (3, 7, 12, 17, 22, 27, 32, 36), which have a dense MLP (0, 1, 38, 39), which have none (2, 6, 11, 16, 21, 26, 31, 35) and which have experts (the other 28) |
+| Hidden | 3,072, in three residual streams: a block reads a weighted sum of them and writes back to all three through a 3x3 mix |
+| Recurrent layers | 32: 24 heads with 128-wide keys and 64-wide values, a causal convolution of 4 taps, and **three** delta-rule updates a token |
+| Attention layers | 8: 16 query heads of 256 over **one** key and value head, no position embedding. Past 2,048 positions a row reads the 2,048 its indexer scores best: 4 query heads of 128 over one key |
+| Experts | 512, 10 a token, 768 -> 4,096 -> 768 between two latent projections, beside a shared expert of 4,096. Router by sigmoid; the bias is added to the scores that pick, not to the weights, which are normalized over the ten and scaled by 3.16 |
+| Order | the router and the routed experts read the streams from **before** the layer's mixer, the shared expert from after it |
+| Activation | `relu(16 tanh(x / 16))^2` in every MLP. The bound is in llama.cpp's code, not in the file |
+| Dense MLP | 12,288, ungated |
+| Context | 1,048,576 trained |
+| Vocabulary | 262,144; BOS 1, end of turn 2 |
+
+`ModelConfig::from_gguf` returns the usual configuration with
+[`NemoConfig`](../crates/llmcuda-model/src/nemochonk.rs) among its settings.
+
+## Formats
+
+| Tensors | Format |
+| --- | --- |
+| routed experts, up and down | IQ2_XXS, IQ2_S, IQ3_XXS or IQ3_S, by layer and stack |
+| recurrent projections, shared expert | IQ2_XXS to IQ4_XS and Q4_K, by tensor |
+| attention's query and output, the latent projections, the dense MLPs | Q8_0 |
+| attention's key and value, the indexer's, the decays' and rates', the embedding | BF16 |
+| the router, the indexer's weights, the convolutions, norms and stream weights | F32 |
+| the head | Q4_K |
+
+The experts are `moe_low`'s, packed at load. A pass of up to four rows
+contracts everything else on GEMVs against activations rounded to 22 bits a
+block of 32, and a row's bits do not depend on the rows beside it. A wider
+pass is on the tensor cores in binary16 with fp32 sums (`hgemm`, which reads
+the codebook formats inside its loop), its router in fp32 through cuBLASLt.
+The embedding table, 1.5 GiB, stays in host memory.
+
+## One sequence of a million
+
+A position is 8 KiB of keys and values and 2 KiB of indexer keys over the
+eight layers, and a sequence 30.2 MiB of recurrent state whatever its
+length. So the trained context fits one Quadro RTX 8000 in binary16:
+
+```sh
+llmcuda -m NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf -c 1048576 -s 1 --prefill-chunk 2048
+```
+
+plans 47.02 GiB of the card's 47.27, 0.79 of them a pass's scratch. With
+`-ctk q8_0 -ctv q8_0` a position is 6.25 KiB and the plan 43.27 GiB. The
+scratch is one allocation in which blocks that never run together lie over
+each other (`nemochonk/cuda/scratch.rs`), laid out before there is a device,
+so the plan is what is allocated.
+
+## Chat format
+
+Mistral's: `[SYSTEM_PROMPT]`, `[AVAILABLE_TOOLS]`, `[MODEL_SETTINGS]` with the
+reasoning effort, `[INST]`. The model writes `[THINK]..[/THINK]` itself, and a
+call as `[TOOL_CALLS]NAME[ARGS]{..}`, its arguments one JSON object. The
+server tells the spans apart by those tokens (`http::generate::spans`), and
+with tools offered holds a call to an offered name and its declared
+parameters (`llmcuda_grammar::CallSyntax::Json`). Efforts are `low`, `high`
+(the default) and `max`; thinking off is `low`, the least the template has.
+The pre-tokenizer is `tekken-num3`, which groups digits in threes from the
+right. The file recommends a sampling (temperature 1, min-p 0.005), and a
+flag or a request that names none gets it.
+
+## What exists, and what does not
+
+- **Forward**: `NemoModel`, `NemoPass`, `NemoState`. A pass is one
+  sequence's consecutive positions; several sequences decode one after
+  another.
+- **Serving**: chunked prefill, decode, and prefix reuse by checkpoints of
+  the recurrent states, as `muse-glimmer`'s.
+- **Not done**: drafting with the publisher's MTP block (its experts are
+  MXFP4, which nothing here reads), images (`--mmproj`), HIP, and a model
+  over several cards.

@@ -23,13 +23,19 @@ const GOLDENS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.golden/");
 /// `LLMCUDA_NEMOCHONK_MODEL`, by default the in-tree file, or `None` with a
 /// `SKIPPED` line.
 pub fn model() -> Option<GgufFile> {
+    model_at().map(|(_, file)| file)
+}
+
+/// The same, and where it is.
+pub fn model_at() -> Option<(PathBuf, GgufFile)> {
     let path = std::env::var_os("LLMCUDA_NEMOCHONK_MODEL")
         .map_or_else(|| PathBuf::from(DEFAULT_MODEL), PathBuf::from);
     if !path.exists() {
         println!("SKIPPED: no nemochonk model at {}", path.display());
         return None;
     }
-    Some(GgufFile::open(&path).expect("the model parses"))
+    let file = GgufFile::open(&path).expect("the model parses");
+    Some((path, file))
 }
 
 /// The capture `variable` names, by default `file` in `.golden`, or `None`

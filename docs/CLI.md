@@ -769,6 +769,11 @@ a model that does not fit one:
 - `--split-mode tensor`: every card has a part of each layer, and the cards sum
   their results as they go.
 
+For `hy_v4_flash` on two cards `tensor` decodes a token in 13 ms where `layer`
+takes 20, and `layer` reads a long prompt about a fifth faster
+([BENCHMARKS.md](BENCHMARKS.md#hy41-flash-hy_v4_flash)): `tensor`, unless the
+answers are short and the prompts long and new.
+
 The names are llama.cpp's. **A model has to be written for a mode.**
 `hy_v4_flash` is, for both, on CUDA. Every other model takes `none` alone, and
 preflight refuses the others by name, listing the models that do take them.

@@ -3,12 +3,18 @@
 // -------------------------------------------------------------------------
 //
 // A dispatch block holds up to 64 of one expert's (token, expert) pairs. A
-// warp contracts sixteen weight rows with them by `mma.m16n8k8`, the weights
+// warp contracts 16 or 32 weight rows with them by `mma.m16n8k8`, the weights
 // its first operand. No weight passes through shared memory: `mma` wants two
 // columns of one row from a thread, so a thread decodes a quarter of its
 // rows' superblocks (`stage.cuh`) and hands over a pair of columns a step
 // from the register it decoded them to. The codebook is in shared memory,
 // and so are the activations of all but the emptiest blocks.
+//
+// 32 rows where weights come from a codebook: reading activations is then
+// what holds `mma` up, and a read serves every row a warp has. They take the
+// registers of an SM for eight warps: two blocks of four, so that one can
+// multiply while the other waits at its barrier. A four-bit weight costs
+// instructions instead, and does better with sixteen warps of 16 rows.
 //
 // Binary16 loses a weight under 6e-5 to subnormals, and squared activations
 // can pass its top, so weights are taken times 64 and `relu(up)^2` is kept
@@ -24,52 +30,70 @@
 // Eights of pairs from which a block stages its activations.
 #define ML_STAGE_NT 3
 
-// The products of sixteen weight rows, eight of each of two matrices, with
-// the first `NT` eights of a dispatch block's pairs. `ta` and `tb` are the
-// tiles of this lane's rows `ra` and `rb`; `at[nt]` is the byte its
-// activations start at in `act`, and `own` where the ones it stages do. To
-// `acc[nt]`, as `mma` leaves them.
+// Sixteens of rows a warp has, eight of each of two matrices; a block has
+// 256 threads over it. `wide_threads`, `source.rs`.
+__host__ __device__ constexpr int ml_sets(int fa, int fb) { return ml_coded(fa) && ml_coded(fb) ? 2 : 1; }
+
+// A block's activations for one step, in sixteen-byte pieces, a thread as
+// many as its warp has sets of rows; in two buffers it takes in turns.
+typedef uint4 MlStaged[2][256];
+
+// The products of a warp's rows with the first `NT` eights of a dispatch
+// block's pairs. `ta[w]` and `tb[w]` are the tiles of this lane's rows
+// `ra[w]` and `rb[w]`; `at[nt]` is the byte its activations start at in
+// `act`, and `own` where the ones it stages do. To `acc[w][nt]`, as `mma`
+// leaves them.
 //
-// Eight warps want the same activations, and L1 does not keep them for one
-// another: from ML_STAGE_NT on a block loads them once, into two buffers it
-// takes in turns. Under that the traffic is small and the barriers are not,
-// and a warp loads its own. Either way a load is a step ahead of its use.
-template<int FA, int FB, int KD, int NT>
+// Every warp of a block wants the same activations, and L1 does not keep
+// them for one another: from ML_STAGE_NT on a block loads them once. Under
+// that the traffic is small and the barriers are not, and a warp loads its
+// own. Either way a load is a step ahead of its use.
+template<int FA, int FB, int KD, int NT, int SETS>
 __device__ __forceinline__ void ml_products(
-    const unsigned char* __restrict__ ta, const unsigned char* __restrict__ tb, int ra, int rb,
-    const char* __restrict__ act, const unsigned at[8], unsigned own, uint4 (*staged)[256],
-    const unsigned char* book_a, const unsigned char* book_b, unsigned k, float acc[8][4]
+    const unsigned char* const ta[SETS], const unsigned char* const tb[SETS],
+    const int ra[SETS], const int rb[SETS], const char* __restrict__ act,
+    const unsigned at[8], const unsigned own[SETS], MlStaged staged, const unsigned char* book_a,
+    const unsigned char* book_b, unsigned k, float acc[SETS][8][4]
 ) {
     constexpr bool STAGED = NT >= ML_STAGE_NT;
-    constexpr int SBS = KD / 256, LOADS = STAGED ? 1 : NT;
+    constexpr int SBS = KD / 256, LOADS = STAGED ? SETS : NT;
     const int tid = threadIdx.x, lane = tid & 31, q = tid & 3;
-    const bool loads = !STAGED || tid < NT * 32;
     uint4 ahead[LOADS];
+    // Whether piece `i` of this thread's is of a pair there is.
+    auto wanted = [&](int i) { return tid + i * (256 / SETS) < NT * 32; };
     auto load = [&](const char* step) {
-        if (!loads) return;
         #pragma unroll
         for (int i = 0; i < LOADS; ++i)
-            ahead[i] = kq_ldg16(step + (unsigned long long)(STAGED ? own : at[i]));
+            if (!STAGED || wanted(i))
+                ahead[i] = kq_ldg16(step + (unsigned long long)(STAGED ? own[STAGED ? i : 0] : at[i]));
     };
     auto hand_over = [&](int buffer) {
-        if (loads) staged[buffer][tid] = ahead[0];
+        #pragma unroll
+        for (int i = 0; i < SETS; ++i)
+            if (wanted(i)) staged[buffer][tid + i * (256 / SETS)] = ahead[STAGED ? i : 0];
         __syncthreads();
     };
 
-    MlSide a, b;
-    MlRec next_a, next_b;
-    ml_rec<FA>(ta, 0, q, ra & 31, next_a);
-    ml_rec<FB>(tb, 0, q, rb & 31, next_b);
+    MlSide a[SETS], b[SETS];
+    MlRec next_a[SETS], next_b[SETS];
+    auto load_weights = [&](int sb) {
+        #pragma unroll
+        for (int w = 0; w < SETS; ++w) {
+            ml_rec<FA>(ta[w], sb, q, ra[w] & 31, next_a[w]);
+            ml_rec<FB>(tb[w], sb, q, rb[w] & 31, next_b[w]);
+        }
+    };
+    load_weights(0);
     load(act);
     if (STAGED) hand_over(0);
     for (int sb = 0; sb < SBS; ++sb) {
         const bool last = sb + 1 == SBS;
-        ml_enter<FA>(a, next_a);
-        ml_enter<FB>(b, next_b);
-        if (!last) {
-            ml_rec<FA>(ta, sb + 1, q, ra & 31, next_a);
-            ml_rec<FB>(tb, sb + 1, q, rb & 31, next_b);
+        #pragma unroll
+        for (int w = 0; w < SETS; ++w) {
+            ml_enter<FA>(a[w], next_a[w]);
+            ml_enter<FB>(b[w], next_b[w]);
         }
+        if (!last) load_weights(sb + 1);
         #pragma unroll
         for (int c = 0; c < 8; ++c) {
             uint4 x[LOADS];
@@ -78,16 +102,22 @@ __device__ __forceinline__ void ml_products(
                 for (int i = 0; i < LOADS; ++i) x[i] = ahead[i];
             }
             if (c < 7 || !last) load(act + sb * 512 + c * 64 + 64);
-            unsigned ha[4], hb[4];
-            ml_stage<FA>(a, q, c, book_a, k, ha);
-            ml_stage<FB>(b, q, c, book_b, k, hb);
+            unsigned ha[SETS][4], hb[SETS][4];
+            #pragma unroll
+            for (int w = 0; w < SETS; ++w) {
+                ml_stage<FA>(a[w], q, c, book_a, k, ha[w]);
+                ml_stage<FB>(b[w], q, c, book_b, k, hb[w]);
+            }
             #pragma unroll
             for (int nt = 0; nt < NT; ++nt) {
                 const uint4 v = STAGED ? staged[c & 1][nt * 32 + lane] : x[STAGED ? 0 : nt];
-                kq_mma_f16(acc[nt], ha[0], hb[0], v.x);
-                kq_mma_f16(acc[nt], ha[1], hb[1], v.y);
-                kq_mma_f16(acc[nt], ha[2], hb[2], v.z);
-                kq_mma_f16(acc[nt], ha[3], hb[3], v.w);
+                #pragma unroll
+                for (int w = 0; w < SETS; ++w) {
+                    kq_mma_f16(acc[w][nt], ha[w][0], hb[w][0], v.x);
+                    kq_mma_f16(acc[w][nt], ha[w][1], hb[w][1], v.y);
+                    kq_mma_f16(acc[w][nt], ha[w][2], hb[w][2], v.z);
+                    kq_mma_f16(acc[w][nt], ha[w][3], hb[w][3], v.w);
+                }
             }
             if (STAGED) hand_over(~c & 1);
         }
@@ -96,14 +126,14 @@ __device__ __forceinline__ void ml_products(
 
 // A warp's products: rows `ra` of expert `e` of `wa` and `rb` of `wb`, a
 // lane its own, with the pairs `slots`, `TOPK` of them a row of activations.
-// `acc[nt][0..2]` are row `ra`'s with pairs `8 nt + 2 (lane & 3)` and the
-// next, `acc[nt][2..4]` row `rb`'s.
-template<int FA, int FB, int OUT, int KD, int TOPK>
+// `acc[w][nt][0..2]` are row `ra[w]`'s with pairs `8 nt + 2 (lane & 3)` and
+// the next, `acc[w][nt][2..4]` row `rb[w]`'s.
+template<int FA, int FB, int OUT, int KD, int TOPK, int SETS>
 __device__ __forceinline__ void ml_contract_wide(
     const unsigned char* __restrict__ wa, const unsigned char* __restrict__ wb,
-    int e, int ra, int rb, const unsigned short* __restrict__ act, const int* __restrict__ slots,
-    const unsigned char* __restrict__ cb, unsigned char* book, uint4 (*staged)[256],
-    float acc[8][4]
+    int e, const int ra[SETS], const int rb[SETS], const unsigned short* __restrict__ act,
+    const int* __restrict__ slots, const unsigned char* __restrict__ cb, unsigned char* book,
+    MlStaged staged, float acc[SETS][8][4]
 ) {
     const int tid = threadIdx.x, lane = tid & 31;
     // A block has one row of threads, which ptxas cannot know: a constant
@@ -125,14 +155,20 @@ __device__ __forceinline__ void ml_contract_wide(
     for (int nt = 0; nt < 8; ++nt) {
         full += slots[nt * 8] >= 0;
         at[nt] = start(nt * 8 + (lane >> 2));
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) acc[nt][i] = 0.0f;
     }
-    const unsigned own = start(tid >> 2);
-    const unsigned char* ta = ml_tile<FA, OUT, KD>(wa, e, ra);
-    const unsigned char* tb = ml_tile<FB, OUT, KD>(wb, e, rb);
+    unsigned own[SETS];
+    #pragma unroll
+    for (int i = 0; i < SETS; ++i) own[i] = start((tid + i * (256 / SETS)) >> 2);
+    const unsigned char *ta[SETS], *tb[SETS];
+    #pragma unroll
+    for (int w = 0; w < SETS; ++w) {
+        ta[w] = ml_tile<FA, OUT, KD>(wa, e, ra[w]);
+        tb[w] = ml_tile<FB, OUT, KD>(wb, e, rb[w]);
+        #pragma unroll
+        for (int i = 0; i < 32; ++i) acc[w][i >> 2][i & 3] = 0.0f;
+    }
 #define ML_PRODUCTS(NT) \
-    ml_products<FA, FB, KD, NT>(ta, tb, ra, rb, (const char*)act, at, own, staged, book, book_b, k, acc)
+    ml_products<FA, FB, KD, NT, SETS>(ta, tb, ra, rb, (const char*)act, at, own, staged, book, book_b, k, acc)
     if (full <= 1) ML_PRODUCTS(1);
     else if (full == 2) ML_PRODUCTS(2);
     else if (full == 3) ML_PRODUCTS(3);
@@ -152,7 +188,7 @@ __device__ __forceinline__ unsigned short ml_kept(float v) {
 // Gate, up and the activation of one dispatch block's pairs, a binary16 row
 // of `ih` a pair in `ml_position`'s order.
 //
-// grid: (ML_FF / (ML_GATED ? 64 : 128), dispatch blocks), 256 threads.
+// grid: (ML_FF / (ML_GATED ? 64 : 128), dispatch blocks), 256 / SETS threads.
 template<int FG, int FU>
 __device__ __forceinline__ void ml_ffn_wide_impl(
     const unsigned char* __restrict__ gate, const unsigned char* __restrict__ up,
@@ -160,38 +196,47 @@ __device__ __forceinline__ void ml_ffn_wide_impl(
     const int* __restrict__ expert_of, const unsigned char* __restrict__ cb,
     unsigned short* __restrict__ ih
 ) {
-    __shared__ uint4 staged[2][256];
+    __shared__ MlStaged staged;
     __shared__ __align__(16) unsigned char book[ml_shared_book(FG, FU, false)];
     const int e = expert_of[blockIdx.y];
     if (e < 0) return;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int* slots = sorted + (long long)blockIdx.y * ML_M;
-    constexpr int ROWS = ML_GATED ? 8 : 16;
-    const int p0 = (blockIdx.x * 8 + warp) * ROWS, g = lane >> 2;
-    float acc[8][4];
-    ml_contract_wide<FG, FU, ML_FF, ML_K, ML_TOPK>(
-        gate, up, e, ml_element(p0 + g), ml_element(p0 + g + ROWS - 8), xh, slots, cb, book, staged, acc);
+    // A set is a warp's eight rows of gate and of up, or sixteen of up.
+    constexpr int ROWS = ML_GATED ? 8 : 16, SETS = ml_sets(FG, FU);
+    const int p0 = (blockIdx.x * 8 + warp * SETS) * ROWS, g = lane >> 2;
+    float acc[SETS][8][4];
+    int ra[SETS], rb[SETS];
+    #pragma unroll
+    for (int w = 0; w < SETS; ++w) {
+        ra[w] = ml_element(p0 + w * ROWS + g);
+        rb[w] = ml_element(p0 + w * ROWS + g + ROWS - 8);
+    }
+    ml_contract_wide<FG, FU, ML_FF, ML_K, ML_TOPK, SETS>(gate, up, e, ra, rb, xh, slots, cb, book, staged, acc);
     #pragma unroll
     for (int nt = 0; nt < 8; ++nt)
         #pragma unroll
         for (int i = 0; i < 2; ++i) {
             const int p = slots[nt * 8 + (lane & 3) * 2 + i];
             if (p < 0) continue;
-            unsigned short* to = ih + (long long)p * ML_FF + p0 + g;
-            const float a = acc[nt][i] * (1.0f / ML_WSCALE), b = acc[nt][2 + i] * (1.0f / ML_WSCALE);
+            #pragma unroll
+            for (int w = 0; w < SETS; ++w) {
+                unsigned short* to = ih + (long long)p * ML_FF + p0 + w * ROWS + g;
+                const float a = acc[w][nt][i] * (1.0f / ML_WSCALE), b = acc[w][nt][2 + i] * (1.0f / ML_WSCALE);
 #if ML_GATED
-            to[0] = ml_kept(ml_activate(a, b));
+                to[0] = ml_kept(ml_activate(a, b));
 #else
-            to[0] = ml_kept(ml_activate(a, a));
-            to[8] = ml_kept(ml_activate(b, b));
+                to[0] = ml_kept(ml_activate(a, a));
+                to[8] = ml_kept(ml_activate(b, b));
 #endif
+            }
         }
 }
 
 // The down projection of one dispatch block's pairs, each weighted into its
 // row of `partial`.
 //
-// grid: (ML_OUT / 128, dispatch blocks), 256 threads.
+// grid: (ML_OUT / 128, dispatch blocks), 256 / SETS threads.
 template<int F>
 __device__ __forceinline__ void ml_down_wide_impl(
     const unsigned char* __restrict__ down, const unsigned short* __restrict__ ih,
@@ -199,15 +244,22 @@ __device__ __forceinline__ void ml_down_wide_impl(
     const int* __restrict__ expert_of, const unsigned char* __restrict__ cb,
     float* __restrict__ partial
 ) {
-    __shared__ uint4 staged[2][256];
+    __shared__ MlStaged staged;
     __shared__ __align__(16) unsigned char book[ml_shared_book(F, F, false)];
     const int e = expert_of[blockIdx.y];
     if (e < 0) return;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int* slots = sorted + (long long)blockIdx.y * ML_M;
-    const int r0 = (blockIdx.x * 8 + warp) * 16, g = lane >> 2;
-    float acc[8][4];
-    ml_contract_wide<F, F, ML_OUT, ML_FF, 1>(down, down, e, r0 + g, r0 + g + 8, ih, slots, cb, book, staged, acc);
+    constexpr int SETS = ml_sets(F, F);
+    const int r0 = (blockIdx.x * 8 + warp * SETS) * 16, g = lane >> 2;
+    float acc[SETS][8][4];
+    int ra[SETS], rb[SETS];
+    #pragma unroll
+    for (int w = 0; w < SETS; ++w) {
+        ra[w] = r0 + w * 16 + g;
+        rb[w] = ra[w] + 8;
+    }
+    ml_contract_wide<F, F, ML_OUT, ML_FF, 1, SETS>(down, down, e, ra, rb, ih, slots, cb, book, staged, acc);
     #pragma unroll
     for (int nt = 0; nt < 8; ++nt)
         #pragma unroll
@@ -215,14 +267,17 @@ __device__ __forceinline__ void ml_down_wide_impl(
             const int p = slots[nt * 8 + (lane & 3) * 2 + i];
             if (p < 0) continue;
             const float wt = weights[pair0 + p] * (ML_ISCALE / ML_WSCALE);
-            float* to = partial + (long long)p * ML_OUT + r0 + g;
-            to[0] = wt * acc[nt][i];
-            to[8] = wt * acc[nt][2 + i];
+            #pragma unroll
+            for (int w = 0; w < SETS; ++w) {
+                float* to = partial + (long long)p * ML_OUT + r0 + w * 16 + g;
+                to[0] = wt * acc[w][nt][i];
+                to[8] = wt * acc[w][nt][2 + i];
+            }
         }
 }
 
 #define ML_FFN_WIDE(NAME, FG, FU) \
-    extern "C" __global__ void __launch_bounds__(256, 2) NAME( \
+    extern "C" __global__ void __launch_bounds__(256 / ml_sets(FG, FU), 2) NAME( \
         const unsigned char* __restrict__ gate, const unsigned char* __restrict__ up, \
         const unsigned short* __restrict__ xh, const int* __restrict__ sorted, \
         const int* __restrict__ expert_of, const unsigned char* __restrict__ cb, \
@@ -230,7 +285,7 @@ __device__ __forceinline__ void ml_down_wide_impl(
     ) { ml_ffn_wide_impl<FG, FU>(gate, up, xh, sorted, expert_of, cb, ih); }
 
 #define ML_DOWN_WIDE(NAME, F) \
-    extern "C" __global__ void __launch_bounds__(256, 2) NAME( \
+    extern "C" __global__ void __launch_bounds__(256 / ml_sets(F, F), 2) NAME( \
         const unsigned char* __restrict__ down, const unsigned short* __restrict__ ih, \
         const float* __restrict__ weights, int pair0, const int* __restrict__ sorted, \
         const int* __restrict__ expert_of, const unsigned char* __restrict__ cb, \

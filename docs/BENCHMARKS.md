@@ -2873,14 +2873,23 @@ found:
   gate and up took half as long. A block with more than sixteen pairs loads
   them once into shared memory, a step ahead: Hy 13.82 → 10.54 ms at 2,048,
   Nemo 8.51 → 6.79. Under that the barriers cost what the loads do.
+- **32 rows a warp where weights come out of a codebook.** A read of
+  activations then serves twice the rows, and eight warps of 32 rows take an
+  SM's registers as sixteen of 16 did: as two blocks of four, so that one
+  can multiply while the other waits at its barrier. Medians of three
+  interleaved pairs: Hy 4.66 → 4.25 ms at 512 tokens and 10.46 → 8.96 at
+  2,048, Nemo 3.73 → 3.45 and 6.78 → 5.62; 16 tokens stay within 1%. A
+  four-bit weight costs instructions instead, and lost by it: IQ4_XS 4.50 →
+  5.05 ms at 512 (one pair), so those formats keep sixteen warps.
 - **A pass is 2,048 tokens.** 1,024 tokens on 512 experts leave a dispatch
   block of 64 pairs half full at 16 picks, and a weight is decoded once a
   block whatever is in it. A 4,096-token prompt over passes of 1,024 /
   2,048 / 4,096: Hy 26.7 / 21.3 / 19.5 ms and 150 / 297 / 591 MiB of
-  buffers, Nemo 19.2 / 14.1 / 12.6 and 114 / 226 / 449 (two rounds).
+  buffers, Nemo 19.2 / 14.1 / 12.6 and 114 / 226 / 449 (two rounds, 16 rows
+  a warp).
 
 What is left at 512 tokens is the weights themselves: every expert is
-reached, and streaming them is 2.1 of Hy's 4.7 ms and 2.3 of Nemo's 3.8.
+reached, and streaming them is 2.1 of Hy's 4.3 ms and 2.3 of Nemo's 3.5.
 
 ## `moe_low`: at one token nothing overlaps unless the kernel makes it
 

@@ -3,7 +3,7 @@
 use std::fmt::Write;
 
 use super::super::moe_kq::{FP16_PRIMS_SRC, INT_PRIMS_SRC};
-use super::{LowActivation, LowFormats, LowShape};
+use super::{LowActivation, LowFormat, LowFormats, LowShape};
 
 /// Rows of gate and up a block of the narrow path contracts, sixteen a warp.
 /// `ML_FN_ROWS`.
@@ -11,6 +11,17 @@ pub(super) const FFN_ROWS: usize = 64;
 /// Warps that share the superblocks of a block's sixteen rows of its down
 /// projection. `ML_DN_WARPS`.
 pub(super) const DOWN_WARPS: usize = 2;
+
+/// Threads of a block of the wide path's launch over weights of `a` and `b`:
+/// 256 over the sixteens of rows a warp has. Mirrors `ml_sets`, `wide.cuh`,
+/// which has why.
+pub(super) fn wide_threads(a: LowFormat, b: LowFormat) -> usize {
+    if a.has_codebook() && b.has_codebook() {
+        128
+    } else {
+        256
+    }
+}
 
 /// The names of the kernels a layer runs: narrow and wide, of its gate and
 /// up, then of its down.
@@ -42,7 +53,7 @@ pub(super) fn source(shape: &LowShape, activation: LowActivation, layers: &[LowF
     let sums = layers
         .iter()
         .flat_map(|l| [l.gate, Some(l.up), Some(l.down)])
-        .any(|f| f == Some(super::LowFormat::Q4K));
+        .any(|f| f == Some(LowFormat::Q4K));
     let mut src = String::from("\n");
     for (name, value) in [
         ("ML_K", shape.hidden),

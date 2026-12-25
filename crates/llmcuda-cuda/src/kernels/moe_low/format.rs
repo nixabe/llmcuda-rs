@@ -73,6 +73,11 @@ impl LowFormat {
         experts * rows * (cols / SUPERBLOCK) * self.superblock_bytes()
     }
 
+    /// Whether its weights are read out of a table. Mirrors `ml_coded`.
+    pub(super) const fn has_codebook(self) -> bool {
+        !matches!(self, Self::Iq4Xs | Self::Q4K)
+    }
+
     /// The kernels' code for it. Mirrors `ML_IQ2XXS` and the rest.
     pub(super) const fn code(self) -> usize {
         self as usize

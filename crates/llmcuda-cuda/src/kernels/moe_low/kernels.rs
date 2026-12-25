@@ -6,7 +6,7 @@ use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream};
 use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
 
 use super::buffers::{LowBuffers, block_capacity};
-use super::source::{DOWN_WARPS, FFN_ROWS, names, source};
+use super::source::{DOWN_WARPS, FFN_ROWS, names, source, wide_threads};
 use super::{LowActivation, LowError, LowFormats, LowMatrix, LowShape, NARROW_TOKENS, codebooks};
 use crate::backend::Cuda;
 
@@ -299,6 +299,7 @@ impl LowExperts {
             .wide
             .as_mut()
             .expect("buffers past the narrow path's width hold the wide path's");
+        let f = &stacks.formats;
         let pairs = tokens * s.top_k;
         let blocks = block_capacity(s, pairs);
         let (row, pair) = (row as i32, (row * s.top_k) as i32);
@@ -336,7 +337,13 @@ impl LowExperts {
         // SAFETY: the stacks as in `narrow`; a block past the live ones
         // returns on its expert, and a pair writes its own row of `inter`,
         // which holds `pairs`.
-        unsafe { launch.launch(dims(s.intermediate / rows, blocks, 256)) }?;
+        unsafe {
+            launch.launch(dims(
+                s.intermediate / rows,
+                blocks,
+                wide_threads(f.gate.unwrap_or(f.up), f.up),
+            ))
+        }?;
 
         let mut launch = Cuda::launch(stream, &layer.down[1]);
         launch
@@ -349,7 +356,7 @@ impl LowExperts {
             .arg(&self.codebooks)
             .arg(&mut w.partial);
         // SAFETY: as above, a pair writing its own row of `partial`.
-        unsafe { launch.launch(dims(s.output / 128, blocks, 256)) }?;
+        unsafe { launch.launch(dims(s.output / 128, blocks, wide_threads(f.down, f.down))) }?;
 
         let mut launch = Cuda::launch(stream, &self.sum);
         launch.arg(&w.partial).arg(ids).arg(&row).arg(out);

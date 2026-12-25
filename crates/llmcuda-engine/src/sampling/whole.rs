@@ -174,7 +174,7 @@ pub(super) fn draw(
     }
     let run = logits[last..].iter().take(RUN);
     let weighs = |&(_, &logit): &(usize, &f32)| weight(logit, max, inv_t) > 0.0;
-    last + run.enumerate().filter(weighs).last().map_or(0, |(i, _)| i)
+    last + run.enumerate().rfind(weighs).map_or(0, |(i, _)| i)
 }
 
 #[cfg(test)]

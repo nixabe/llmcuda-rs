@@ -263,12 +263,22 @@ impl HgemmKernels {
     /// 1.02 / 1.11 / 1.15 split 2 / 3 / 4). Below it the 27B's FFN down
     /// projection goes 1.87 -> 1.61 ms and its 1,024-row k/v 0.20 -> 0.13.
     pub fn plan(&self, tokens: usize, n_rows: usize, k: usize) -> HgemmPlan {
+        Self::plan_on(self.sms, tokens, n_rows, k)
+    }
+
+    /// Shader modules of the card these are for.
+    pub fn shader_modules(&self) -> usize {
+        self.sms
+    }
+
+    /// [`Self::plan`] for a card of `sms` shader modules.
+    fn plan_on(sms: usize, tokens: usize, n_rows: usize, k: usize) -> HgemmPlan {
         let m_tiles = tokens.div_ceil(HGEMM_BM);
-        let wide = 2 * n_rows.div_ceil(256) * m_tiles >= 5 * self.sms;
+        let wide = 2 * n_rows.div_ceil(256) * m_tiles >= 5 * sms;
         let (blocks, slots) = if wide {
-            (n_rows.div_ceil(256) * m_tiles, self.sms)
+            (n_rows.div_ceil(256) * m_tiles, sms)
         } else {
-            (n_rows.div_ceil(128) * m_tiles, 2 * self.sms)
+            (n_rows.div_ceil(128) * m_tiles, 2 * sms)
         };
         let kblocks = k / HGEMM_BK;
         // Splits start on a scale8 boundary and the partials are stored in
@@ -304,10 +314,16 @@ impl HgemmKernels {
     /// any `tokens <= max_tokens` launch of this shape: allocate it once at
     /// construction and the forward pass never has to.
     pub fn workspace_elems(&self, max_tokens: usize, n_rows: usize, k: usize) -> usize {
+        Self::workspace_elems_on(self.sms, max_tokens, n_rows, k)
+    }
+
+    /// [`Self::workspace_elems`] on a card of `sms` shader modules: for a
+    /// memory plan made before there is a device.
+    pub fn workspace_elems_on(sms: usize, max_tokens: usize, n_rows: usize, k: usize) -> usize {
         (1..=max_tokens.div_ceil(HGEMM_BM))
             .map(|m_tiles| {
                 let t = (m_tiles * HGEMM_BM).min(max_tokens);
-                let p = self.plan(t, n_rows, k);
+                let p = Self::plan_on(sms, t, n_rows, k);
                 if p.splits > 1 {
                     p.splits * t * n_rows
                 } else {

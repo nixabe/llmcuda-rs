@@ -34,6 +34,14 @@
 //! memory was found to block every other call on its context until it is
 //! done: such a rank synchronizes its stream first, which does not, and
 //! copies then.
+//!
+//! Loading a kernel holds them too, by whichever thread it is done: until all
+//! that runs in the context has ended, a module's load and its unload block
+//! every call on that, a kernel's first lookup (the driver loads it no sooner)
+//! holds what is launched after it, and so does a launch that wants more
+//! stack than any before. Each was found to last until the waiting kernel
+//! gave up. Such ranks load and look up what they run, and run it once,
+//! before they meet, and nobody beside them loads anything meanwhile.
 
 mod crew;
 mod kernels;

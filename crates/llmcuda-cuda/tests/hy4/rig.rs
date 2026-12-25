@@ -1,16 +1,16 @@
 //! A device, a sequence's random projections, and its caches at one layer.
 
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use llmcuda_backend::Backend;
-use llmcuda_cuda::Cuda;
 use llmcuda_cuda::device::{DeviceInfo, driver_available};
 use llmcuda_cuda::kernels::hy4::{
     AttentionOutput, HeadStack, Hy4Kernels, Hy4Limits, Hy4Scratch, IndexerInputs, IndexerWeights,
     LayerCaches, LayerWeights, OPEN_RING_BYTES, Pass, PassView, RowFormat, Segment, Slot, WINDOW,
     pool_key_bytes, slot_table, window_starts,
 };
+use llmcuda_cuda::{Cuda, Rank};
 use llmcuda_kernels::hy4 as reference;
 use llmcuda_kernels::hy4::{INDEX_DIM, INDEX_HEADS, KEY, LATENT, NOPE, POOL, QUERY, VALUE};
 use llmcuda_kernels::mrope::MropePos;
@@ -22,6 +22,22 @@ pub const EPS: f32 = 1e-5;
 pub struct Rig {
     pub stream: Arc<CudaStream>,
     pub kernels: Hy4Kernels,
+    /// `None` for a rank's: the test that made the ranks has [`alone`].
+    _beside: Option<RwLockReadGuard<'static, ()>>,
+}
+
+/// Read by every test with a rig, and written by one whose ranks may share a
+/// card.
+static CARD: RwLock<()> = RwLock::new(());
+
+/// The card for one test by itself, for one whose ranks may share it. Another
+/// that loaded its kernels while one rank waits for the other would keep both
+/// from ever going on ([`llmcuda_cuda::comm`] says how), until the one gives
+/// up, two minutes later, with nothing written.
+///
+/// The ranks must not load any then either: they do before they meet.
+pub fn alone() -> RwLockWriteGuard<'static, ()> {
+    CARD.write().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// A device and its kernels, or a reported skip.
@@ -30,6 +46,8 @@ pub fn rig() -> Option<Rig> {
         println!("SKIPPED: no CUDA driver present");
         return None;
     }
+    // Before anything is loaded.
+    let beside = CARD.read().unwrap_or_else(PoisonError::into_inner);
     let ctx: Arc<CudaContext> = match Cuda::open(0) {
         Ok(c) => c,
         Err(e) => {
@@ -46,15 +64,30 @@ pub fn rig() -> Option<Rig> {
     Some(Rig {
         stream: Cuda::default_stream(&ctx),
         kernels,
+        _beside: Some(beside),
     })
 }
 
 impl Rig {
+    /// A rank's, on its own thread.
+    pub fn of(rank: &Rank) -> Self {
+        Self {
+            stream: Arc::clone(&rank.stream),
+            kernels: Hy4Kernels::new(&rank.device).expect("the hy4 kernels compile"),
+            _beside: None,
+        }
+    }
+
     pub fn up<T: llmcuda_backend::Element>(&self, x: &[T]) -> CudaSlice<T> {
         Cuda::upload(&self.stream, x).expect("upload")
     }
 
+    /// Ranks that share a card share its context, and a copy to the host keeps
+    /// every other call off that until the stream comes to it. The rank this
+    /// one waits for could then never send, so the stream is waited for first,
+    /// which keeps nobody off.
     pub fn down<T: llmcuda_backend::Element + Default>(&self, x: &CudaSlice<T>) -> Vec<T> {
+        self.stream.synchronize().expect("idle");
         let mut out = vec![T::default(); x.len()];
         Cuda::copy_to_host(&self.stream, x, 0, &mut out).expect("read back");
         out

@@ -1,12 +1,11 @@
 //! The indexer's scores and picks, from pool keys given outright.
 
-use std::sync::Arc;
-
 use cudarc::driver::CudaSlice;
 use llmcuda_backend::{Backend, Collective};
+use llmcuda_cuda::device::driver_available;
 use llmcuda_cuda::kernels::hy4::{
-    Hy4Kernels, Hy4Scratch, IndexerInputs, LayerCaches, OPEN_RING_BYTES, Pass, RowFormat, Segment,
-    Slot, pool_key_bytes, pool_key_place, slot_table,
+    Hy4Scratch, IndexerInputs, LayerCaches, OPEN_RING_BYTES, Pass, RowFormat, Segment, Slot,
+    pool_key_bytes, pool_key_place, slot_table,
 };
 use llmcuda_cuda::{Comm, CommConfig, CommError, Cuda, Rank, Team};
 use llmcuda_kernels::f16::{round_through_f16, to_f16_bits};
@@ -15,7 +14,7 @@ use llmcuda_kernels::hy4::{INDEX_DIM, PICKS, POOL, VALUE};
 use llmcuda_kernels::rng::Xorshift64Star;
 
 use crate::gate::{HALF_ULP, exchanged, host_scores, rms};
-use crate::rig::{DevicePass, DeviceWeights, HostWeights, Inputs, Rig, limits, rig};
+use crate::rig::{DevicePass, DeviceWeights, HostWeights, Inputs, Rig, alone, limits, rig};
 
 /// The last `rows` positions of a sequence whose pool keys are given: a pass
 /// of them, and the caches it reads.
@@ -253,13 +252,50 @@ fn a_floor_guessed_wrong_costs_nothing_but_time() {
     }
 }
 
+/// What a rank of [`cards_that_share_a_selection_have_all_of_it`] has ready
+/// before it meets the other: each pass on its card, and its picks alone.
+struct Ready {
+    rig: Rig,
+    asked: Vec<(Asked, usize)>,
+    scores: CudaSlice<f32>,
+    alone: Vec<Vec<i32>>,
+}
+
+impl Ready {
+    /// The picks of case `case`, with whoever is `among`.
+    fn pick(&mut self, case: usize, among: Option<&Comm>) -> Vec<i32> {
+        let (rig, (a, rows)) = (&self.rig, &self.asked[case]);
+        let mut picks = rig.up(&vec![-1i32; (rows + 1) * PICKS]);
+        let own = a.pass.indexer();
+        let (view, x) = (a.pass.view(), IndexerInputs { among, ..own });
+        rig.kernels
+            .select(
+                &rig.stream,
+                &view,
+                &a.caches,
+                &x,
+                &mut self.scores,
+                &mut picks,
+            )
+            .expect("select");
+        rig.down(&picks)
+    }
+}
+
 /// Two cards that share a pass's selection each pick for half of its rows,
 /// and both have what one alone has: of a row more than halves divide too,
 /// kept whole and by lists, and with rows that see too few pools to pick.
+///
+/// For some rounds, so that each exchange finds in the mailboxes what others
+/// of other shapes have left there.
 #[test]
 fn cards_that_share_a_selection_have_all_of_it() {
-    let Some(rig) = rig() else { return };
-    drop(rig);
+    const ROUNDS: usize = 40;
+    let _card = alone();
+    if !driver_available() {
+        println!("SKIPPED: no CUDA driver present");
+        return;
+    }
     let cards = Cuda::device_count().expect("counted");
     let mut rng = Xorshift64Star::new(49);
     let cases: Vec<_> = [
@@ -276,39 +312,40 @@ fn cards_that_share_a_selection_have_all_of_it() {
         (x, keys, pools * POOL, rows)
     })
     .collect();
-    let ordinals = [0, 1 % cards];
-    let made = |_: &Rank| Ok::<_, CommError>(());
-    let mut team = Team::new(&ordinals, &CommConfig::tensor(), made).expect("the cards join");
-    team.run(|rank, ()| {
-        let rig = Rig {
-            stream: Arc::clone(&rank.stream),
-            kernels: Hy4Kernels::new(&rank.device).expect("the hy4 kernels compile"),
+    // Kernels are loaded, and run a first time, before the ranks meet: see
+    // `alone`.
+    let made = |rank: &Rank| {
+        let rig = Rig::of(rank);
+        let on_card = |(x, keys, start, rows): &(Inputs, Vec<f32>, usize, usize)| {
+            (asked(&rig, x, keys, *start, *rows), *rows)
         };
-        for (x, keys, start, rows) in &cases {
-            let a = asked(&rig, x, keys, *start, *rows);
-            let mut scores = rig.up(&vec![f32::NAN; 40 * 8_192]);
-            let mut pick = |among: Option<&Comm>| {
-                let mut picks = rig.up(&vec![-1i32; (rows + 1) * PICKS]);
-                let own = a.pass.indexer();
-                let (view, x) = (a.pass.view(), IndexerInputs { among, ..own });
-                rig.kernels
-                    .select(&rig.stream, &view, &a.caches, &x, &mut scores, &mut picks)
-                    .expect("select");
-                // Ranks on one card wait for each other through it.
-                rig.stream.synchronize().expect("idle");
-                rig.down(&picks)
-            };
-            let alone = pick(None);
-            let shared = pick(Some(&rank.comm));
+        let mut ready = Ready {
+            asked: cases.iter().map(on_card).collect(),
+            scores: rig.up(&vec![f32::NAN; 40 * 8_192]),
+            alone: Vec::new(),
+            rig,
+        };
+        for case in 0..cases.len() {
+            let alone = ready.pick(case, None);
+            ready.alone.push(alone);
+        }
+        Ok::<_, CommError>(ready)
+    };
+    let mut team = Team::new(&[0, 1 % cards], &CommConfig::tensor(), made).expect("the cards join");
+    team.run(|rank, ready| {
+        for (round, case) in (0..ROUNDS).flat_map(|r| (0..cases.len()).map(move |c| (r, c))) {
+            let shared = ready.pick(case, Some(&rank.comm));
+            // A rank that gave the other up has written nothing.
+            rank.comm.check()?;
+            let (_, _, start, rows) = &cases[case];
             let row = (0..*rows).find(|r| {
                 let row = r * PICKS..(r + 1) * PICKS;
-                alone[row.clone()] != shared[row]
+                ready.alone[case][row.clone()] != shared[row]
             });
+            let me = rank.comm.rank();
             assert_eq!(
-                row,
-                None,
-                "{rows} rows from {start}, on {}",
-                rank.comm.rank()
+                row, None,
+                "round {round}, {rows} rows from {start}, on {me}"
             );
         }
         Ok::<_, CommError>(())

@@ -1698,8 +1698,7 @@ gathers its rows of both on the host: 64 rows of 54 bytes a token of the
 second. `--engram` says where the table is read from: `host`, a copy in the
 process's memory; `mapped-preload`, the file cache, read in at load;
 `mapped-lock`, the same, locked there; or `mapped`, the file as it is asked
-for. `device` is refused: the table is
-larger than what a card has left.
+for. `device` is refused: the table is larger than what a card has left.
 
 | | A layer split | A tensor split |
 | --- | --- | --- |
@@ -1778,8 +1777,9 @@ whole drafts and the served text](TESTING.md#hy41-flashs-drafter-dfly21).
 
 What the server does with this model's text: its tokenizer, template, tool
 calls and stop token. It was checked against llama.cpp at `79513e8` on the
-file's metadata alone, with no forward behind it: no reply the model itself
-wrote has been through it.
+file's metadata alone. Replies the model itself wrote have been through it
+since, streamed and whole, with reasoning and with two tool calls in one
+turn; those were read, not compared with another server's.
 
 - **Tokenizer**: 120,832 tokens, GPT-2 BPE with the `hy_v4` pre-tokenizer.
   The publisher's `tokenizer.json` and llama.cpp (`src/llama-vocab.cpp`,

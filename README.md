@@ -39,6 +39,7 @@ speaks the OpenAI and Anthropic APIs.
 | [Qwen4-35B-A3B](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | `UD-Q4_K_M`; AMD: `UD-IQ2_S` | ✓ | ✓ |
 | [Muse Glimmer 1.5 30B](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) | `UD-Q4_K_XL`; AMD: `UD-IQ3_M` | ✓ | ✓ |
 | [Inkling 2 Mini](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) | `UD-Q4_K_XL`, `UD-Q8_K_XL`; AMD: [a 2-bit requant](docs/MODEL.md#fitting-256k-positions-in-16-gib) | ✓ | ✓ |
+| [Hy4.1-flash](https://huggingface.co/Xylolabs/Hy4.1-flash-GGUF) (text only, over two cards) | `IQ3_S` | ✓ | |
 | [Clef-Flash](https://huggingface.co/ggml-org/Clef-Flash-GGUF) (decision model, not chat) | `Q8_0` | ✓ | |
 
 Qwen3.6-35B-A3B is the model the engine is tuned for. Other architectures are
@@ -102,7 +103,9 @@ There is also a [container](docs/DOCKER.md) for NVIDIA hosts
 ```
 
 Each card runs on its own and never waits for another while generating: the
-model is replicated, not split, so it has to fit on one card. Running one
+model is replicated, not split, so it has to fit on one card. The exception is
+Hy4.1-flash, which is made to be [shared by
+several](docs/CLI.md#one-model-on-several-cards). Running one
 server per GPU would work the same way, except that each would keep a private
 cache and compute every shared prompt again. That is the reason for a single
 process.

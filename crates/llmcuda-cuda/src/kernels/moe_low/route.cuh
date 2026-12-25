@@ -70,10 +70,19 @@ __global__ void ml_sum(
     float* __restrict__ out
 ) {
     const int t = blockIdx.x, n = blockIdx.y * 256 + threadIdx.x;
+    // Every load is out before the first of them is waited for.
+    float part[ML_TOPK];
+    bool there[ML_TOPK];
+    #pragma unroll
+    for (int k = 0; k < ML_TOPK; ++k) {
+        part[k] = partial[((long long)t * ML_TOPK + k) * ML_OUT + n];
+        there[k] = ids[(row0 + t) * ML_TOPK + k] >= 0;
+    }
+    __syncwarp();
     float v = 0.0f;
+    #pragma unroll
     for (int k = 0; k < ML_TOPK; ++k)
-        if (ids[(row0 + t) * ML_TOPK + k] >= 0)
-            v += partial[((long long)t * ML_TOPK + k) * ML_OUT + n];
+        if (there[k]) v += part[k];
     out[(long long)(row0 + t) * ML_OUT + n] = v;
 }
 

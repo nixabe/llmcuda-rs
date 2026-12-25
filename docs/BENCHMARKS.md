@@ -2950,15 +2950,80 @@ one thing after another looks like.
   no negation: gate and up in IQ2_S 55.5 → 51.5. A layer over three
   interleaved rounds: Hy 94.1 / 94.3 / 96.5 → 90.0 / 90.1 / 90.9 us, the
   same bits.
-- **Two rows a lane, and the next superblock's weights and activations out
-  while this one's are contracted**: activations are three byte planes, six
-  loads for 32 of them, and a lane that uses them twice loads half as many.
-  With the block above, 33.0 → 29.4 and 34.8 → 30.0.
+- **Two rows a lane**: activations are three byte planes, six loads for 32 of
+  them, and a lane that uses them twice loads half as many. With the block
+  above, 33.0 → 29.4 and 34.8 → 30.0.
+- **Nothing is kept that is not wanted.** The next superblock's loads stood
+  under a condition, and what a register holds where the condition fails is
+  its old value: a step copied its registers. Declared anew each step they
+  need not be. Half of Hy's width, as one of two cards has it, 57.3 → 52.6
+  us a layer.
+- **The codebook is asked for before the expert is known**, and the first
+  weights before the codebook is there: one wait where there were three.
+  52.6 → 51.0.
+- **A warp of the down projection has whole rows.** Two warps shared a
+  row's superblocks, and half of Hy's width has three: 50.7 → 49.1.
 
-The same launches with everything but their loads taken out are 25.6 and
-27.5 for Nemo, 46.5 and 33.7 for Hy, against 29.1, 30.1, 51.5 and 36.8: that
-is what is left. The seams are little of it: 0.6 us between launches, 1.9
-for the quantizing one.
+The loads for the next superblock are written ahead of this one's work and
+do not go out ahead of it: ptxas puts them behind, right before what waits
+for them, and at one token that is the better place (WHY NOT). Before the
+last three points the launches with everything but their loads taken out
+were 25.6 and 27.5 for Nemo, 46.5 and 33.7 for Hy, against 29.1, 30.1, 51.5
+and 36.8 whole. The seams are 0.6 us between launches, 1.9 for the
+quantizing one.
+
+## `moe_low`: a few tokens read an expert once
+
+The rows of a speculative pass are neighbours in a sequence, and neighbours
+pick the same experts: over the last 24 tokens of one prompt and six layers
+of Hy4.1-flash, 0.82 of the picks of two rows are distinct, 0.68 of four's
+and 0.55 of eight's. Half of Hy's width, IQ2_S gate and up and IQ3_S down,
+us a layer, medians of three interleaved pairs, against the kernels before,
+which read a (token, expert) pair at a time:
+
+| Rows | Nothing shared | 0.7 distinct | That router's picks |
+| --- | --- | --- | --- |
+| 2 | 92.9 → 94.5 | 92.6 → 78.8 | 92.9 → 83.0 |
+| 3 | 131.6 → 132.6 | 131.9 → 103.7 | 131.4 → 109.5 |
+| 4 | 175.1 → 169.9 | 176.0 → 131.5 | 174.9 → 131.6 |
+| 6 | 250.1 → 244.0 | 249.6 → 184.5 | 249.8 → 176.2 |
+| 8 | 328.0 → 318.2 | 327.8 → 241.8 | 327.9 → 217.4 |
+
+One row is 56.4 → 49.5 us, by the points of the section before. Other
+formats gain less, two pairs each, one row and then four at 0.7 distinct:
+IQ2_XXS / IQ3_XXS 46.0 → 44.4 and 143.7 → 118.2, IQ3_S / IQ4_XS 67.7 → 64.6
+and 205 → 168, IQ4_XS throughout 66.5 → 65.4 and 218 → 186. The whole of
+Hy's width is 92.1 → 87.6 and 319 → 236, Nemo 62.4 → 60.6 and 211 → 165.
+
+- **A block finds its own group.** It reads the pass's ids along with its
+  own, 256 at the most, takes its expert for up to four pairs if its pair is
+  the first of them, and is done if not. There is no launch before it, no
+  table, and nothing of the routing in a grid. With the ids read and nothing
+  shared the layer took what it took without: 92.0 against 91.5 us at two
+  rows, 169.5 against 169.4 at four.
+- **A row more costs its activations.** Four rows on the same experts were
+  47.4 us of gate and up where one was 27; with one row's activations for
+  all four, 30.2. Each warp loaded them for itself. A block now loads a
+  row's once, a superblock ahead, into two buffers of shared memory that it
+  takes in turns.
+- **One loop for however many rows.** A lane's sums are in shared memory
+  too, so the rows are a loop of 150 instructions and not a path a count. In
+  a kernel that had such paths the blocks of one row were slower as well,
+  103.0 against 92.0 us at two rows with nothing shared, though they ran the
+  code of the kernel for one.
+- **Registers are blocks.** The next weights are loaded into the registers of
+  those just unpacked, and a kernel is compiled for how many of its blocks
+  have to fit an SM. With paths a count yet, two blocks of gate and up
+  becoming three was 226 → 199 us at four rows with nothing shared.
+- **The sum over the experts is a launch.** At one token the last block to
+  finish takes it; to know that it is the last a block waits for a fence and
+  a count with its registers held, and at four rows others want them: down
+  83.3 → 75.4, and 2.9 for the launch.
+
+A row's bits are those it has alone, whoever it shares with and wherever it
+stands: a sum never crosses rows, both kernels take it in one order, and
+every rounding is spelled out, since the compiler may fuse a product and a
+sum in one of them and not in the other.
 
 # WHY NOT
 
@@ -3454,9 +3519,12 @@ Each row gives the decisive measurement and why it lost.
 | `hy_v4_flash` `k_b` and `v_b` of a wide pass with the operands changed about — rows the tensor cores' sixteen, weights their eight — so that outputs leave in 16-byte stores, and each stretch's weights and inputs asked for a stretch ahead | No faster: **0.86–0.88 and 1.12–1.22 ms** a window layer at 2,048 rows against 0.79 and 1.18 for `hy4_heads`. Blocks of four warps or eight, of 32 rows or 64, one to three a multiprocessor, and the input pulled into L1 at the start are all within 3% or worse. By ablation the products are 0.05 ms of either; the output's stores are 0.26 and 0.31, the input 0.11 and 0.25. Every block of a wave reads its input together, multiplies with the bus idle and writes together: cycle stamps give `k_b` 14,500 cycles for 48 KB of input, 16,500 for a loop that needs 12,300, and up to 7,400 for the output. |
 | `hy_v4_flash` long-row selection (WHY) with a row's floor made by one block that scores the row's sample itself, in place of the scoring grid writing the sample and a block ranking it | nsys, a million positions: **3.18 ms** a layer at 2,048 rows, 8,192 pools sampled, against 1.20 for the sample's scores and 0.76 for the rank; **60 us** for one row at 4,096 against 11 and 25 at 8,192. One SM waits for each load of its row's sample where the grid has them all in flight, and it takes one row a warp. |
 | `hy_v4_flash`'s drafter with its layers computed on both cards of a tensor split alike, in place of a card half of the heads and channels each: no exchange between the cards but for each token | `hy4_dfly`'s timing, the published weights over a random target, 1 to 7 tokens drafted, two rounds that agree to 2%: **2.77 2.94 3.26 3.85 5.19 5.86 6.45 ms** against 2.10 2.28 2.49 2.88 3.65 4.13 4.54 shared. One card without the other's half of the head takes 3.44 to 7.84. Ten sums of at most 86 KB cost less than half of the 780 MB of weights. |
-| `moe_low` narrow, shapes around the one shipped (one run each, medians of some 3,000 launches, us) | Prefetching the weights and not the activations, a row a lane: Nemo **33.0 → 33.7 / 34.8 → 36.0**, Hy 58.6 → 60.1 / 42.5 → 44.5: the wait moves to the activations. Twice the warps on half the superblocks each: down 30.1 → 31.8. Four rows a lane: nothing for IQ3_S, and Hy IQ4_XS a layer **117 → 169**, its records being 64 bytes and the registers gone. |
+| `moe_low` narrow, shapes around the one shipped (one run each, medians of some 3,000 launches, us) | The weights written ahead and not the activations, a row a lane: Nemo **33.0 → 33.7 / 34.8 → 36.0**, Hy 58.6 → 60.1 / 42.5 → 44.5. Twice the warps on half the superblocks each: down 30.1 → 31.8. Four rows a lane: nothing for IQ3_S, and Hy IQ4_XS a layer **117 → 169**, its records being 64 bytes and the registers gone. |
 | `moe_low` narrow, blocks that stay and take the launch's work in turn, so that a codebook is copied once a block and not once a 64 rows | Three to six blocks an SM, one run each: Hy's gate and up **56.0 → 56.5–61.3 us** and down 36.9 → 35.3–36.9; with the best of each a layer is 95.4 → 97.2 at one token and 252 → 266 at three. The copies were already overlapped by the blocks beside them. |
-| `moe_low` narrow, gate and up's activations staged once a block in shared memory (one run each) | **51.5 → 52.8 us** a launch, Hy. Its rows share them eight at a time already, and the copy waits at a barrier for loads that the prefetch had overlapped. |
+| `moe_low` narrow, gate and up's activations staged once a block in shared memory (one run each) | **51.5 → 52.8 us** a launch, Hy. Its rows share them eight at a time already, and the copy waits at a barrier. For several rows it is what works (WHY). |
+| `moe_low` narrow, one token, the next superblock's loads held a step ahead by a warp barrier behind them (half of Hy's width, us a layer, one run each) | **50.7 → 53.9** in 144 registers, activations half a step ahead, and 58.1 in 202, where two blocks fit an SM and not three. Every load then has 300 to 800 instructions to arrive in, and it is slower all the same; why was not found. With several rows, whose activations are staged, the same barrier gains: 178.8 → 176.8 and 140.0 → 137.8 at four. |
+| `moe_low` narrow, several rows by a path a count (1, 2 and 4) in one kernel (same shape, nothing shared / 0.7 distinct, us) | At four rows **169 → 226 / 181**, and 190 / 158 with registers bounded and every wait overlapped that could be, where one loop over staged activations was 179 / 140 at once. Compiled together the paths take 228 registers, alone 158, 166 and 178. |
+| `moe_low` narrow, 96 and 128 rows a block of gate and up for several rows, so that activations are loaded for more warps (same shape, one run each, us) | Two rows, nothing shared and 0.7 distinct, then four: **95.3 / 79.3 / 170.5 / 131.7** at 64, 95.6 / 81.4 / 171.5 / 134.9 at 96, 102.6 / 77.2 / 172.5 / 133.4 at 128. An SM holds as many warps either way, in fewer blocks that wait for more. |
 | `moe_low` narrow, 32 rows a block again, now that IQ2_S's codebook is 4 KB (one run each) | **51.5 → 54.1 us** for Hy's gate and up: twice the copies, and nothing was waiting for a block. |
 | `moe_low` narrow, the input quantized inside gate and up's blocks | Not built: the launch is 1.9 us and its seam 0.5, of 62 (Nemo) to 97 (Hy) a layer, and every block of a token would quantize the whole row again. |
 | `moe_low` codebooks as binary16 in shared memory, eight bytes for four weights, so that a lookup needs no widening | 18% fewer instructions and slower in both designs, three interleaved rounds, IQ3_S at 512 / 2,048 tokens: **3.75 → 4.61 / 6.79 → 7.56 ms** decoding into registers, 4.94 → 5.77 / 7.22 → 8.07 staging. 32 random reads of a word already collide in shared memory's 32 banks; of two words they have sixteen places to go. The lookups are bound by banks, not by what follows them. |

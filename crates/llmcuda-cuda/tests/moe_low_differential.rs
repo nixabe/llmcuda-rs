@@ -368,6 +368,113 @@ fn a_tokens_bits_do_not_depend_on_the_batch() {
     }
 }
 
+/// What the rows of a pass have in common, and the four experts of 64 that
+/// row `t` takes.
+type Sharing = (&'static str, fn(usize) -> [i32; 4]);
+
+const SHARINGS: [Sharing; 4] = [
+    ("no expert", |t| {
+        let e = 4 * t as i32;
+        [e + 3, e, e + 2, e + 1]
+    }),
+    // One of every row and one of two neighbours, in places that move.
+    ("some experts", |t| {
+        let e = t as i32;
+        let mut row = [63, 32 + e / 2, e, 16 + e];
+        row.rotate_right(t % 4);
+        row
+    }),
+    ("every expert", |t| {
+        let mut row = [5, 0, 63, 40];
+        row.rotate_left(t % 4);
+        row
+    }),
+    // Twice in a row, and a pair without one.
+    ("one expert", |t| [7, if t % 3 == 1 { -1 } else { 7 }, 7, 7]),
+];
+
+/// The kernels read an expert once for the rows that share it. A row's
+/// output is what it is alone, to the bit, wherever in the pass it is.
+///
+/// The layers have launches with a codebook and without one: a block's warps
+/// wait for one another on account of either that or the activations.
+fn rows_in_company(intermediate: usize, activation: LowActivation, layers: &[LowFormats]) {
+    let Some((ctx, stream)) = device() else {
+        return;
+    };
+    let shape = LowShape {
+        intermediate,
+        num_experts: 64,
+        ..SMALL
+    };
+    let (k, n) = (shape.hidden, shape.output);
+    let experts = LowExperts::new(&ctx, &stream, shape, activation, layers).expect("kernels");
+    let mut buffers = experts.buffers(&stream, NARROW_TOKENS).expect("buffers");
+    let x = inputs(NARROW_TOKENS, k, 0x51);
+    let weights = Xorshift64Star::new(0x52).vec_f32(NARROW_TOKENS * 4, 0.0, 1.0);
+    for (i, &formats) in layers.iter().enumerate() {
+        let layer = FileLayer::random(shape, activation, formats, 0x53 + i as u64);
+        let reference = layer.weights();
+        let uploaded = layer.upload(&stream, &shape, 0);
+        for (sharing, experts_of) in SHARINGS {
+            // Rows of `x` in the order `rows`.
+            let pass = |rows: &[usize]| {
+                let x = rows.iter().flat_map(|&t| &x[t * k..][..k]).copied();
+                let route = Route {
+                    ids: rows.iter().flat_map(|&t| experts_of(t)).collect(),
+                    weights: rows
+                        .iter()
+                        .flat_map(|&t| &weights[4 * t..][..4])
+                        .copied()
+                        .collect(),
+                };
+                (x.collect::<Vec<f32>>(), route)
+            };
+            let mut out = |rows: &[usize]| {
+                let (x, route) = pass(rows);
+                run(&stream, &experts, &mut buffers, &uploaded, &x, &route)
+            };
+            let alone: Vec<Vec<f32>> = (0..NARROW_TOKENS).map(|t| out(&[t])).collect();
+            // Or a row in another's place would pass.
+            assert_ne!(alone[0], alone[1], "two rows of one output");
+            for tokens in [2, 3, 4, 5, 6, 8, NARROW_TOKENS] {
+                let forward: Vec<usize> = (0..tokens).collect();
+                let backward: Vec<usize> = (0..tokens).rev().collect();
+                for rows in [forward, backward] {
+                    let got = out(&rows);
+                    for (&t, got) in rows.iter().zip(got.chunks(n)) {
+                        assert_eq!(got, alone[t], "{formats:?}: row {t} of {rows:?}, {sharing}");
+                    }
+                }
+            }
+            let (x, route) = pass(&(0..NARROW_TOKENS).collect::<Vec<_>>());
+            let want = layer.reference(&reference, &x, &route);
+            hold(
+                &format!("{formats:?} {sharing}"),
+                &alone.concat(),
+                &want,
+                NARROW,
+            );
+        }
+    }
+}
+
+#[test]
+fn a_gated_row_is_the_same_bits_whoever_shares_its_experts() {
+    use LowFormat::{Iq2S, Iq2Xxs, Iq3S, Iq3Xxs, Iq4Xs, Q4K};
+    rows_in_company(
+        768,
+        CLAMP,
+        &[gated(Iq2Xxs, Iq2S, Iq3Xxs), gated(Iq4Xs, Q4K, Iq3S)],
+    );
+}
+
+#[test]
+fn an_ungated_row_is_the_same_bits_whoever_shares_its_experts() {
+    use LowFormat::{Iq3S, Iq4Xs};
+    rows_in_company(1280, LowActivation::ReluSquared, &[ungated(Iq3S, Iq4Xs)]);
+}
+
 /// What the narrow gate rests on: the same sums taken in fp32 by the scalar
 /// loop are as far from exact as the kernels' are.
 #[test]

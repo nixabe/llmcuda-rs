@@ -27,6 +27,7 @@ struct MlRec {
     unsigned s[2];
     unsigned scales;
     uint4 h;
+    unsigned half;
     float d;
 };
 
@@ -62,9 +63,7 @@ __device__ __forceinline__ void ml_rec(
     }
     x += PLANE * 16;
     if constexpr (F == ML_IQ2S) {
-        const unsigned more = *(const unsigned*)(x + at * 4);
-        w.c[2] = more;
-        w.scales = more >> 16;
+        w.c[2] = *(const unsigned*)(x + at * 4);
         x += PLANE * 4;
     } else if constexpr (F == ML_IQ3XXS || F == ML_IQ3S) {
         const uint2 s = kq_ldg8_a8(x + at * 8);
@@ -87,8 +86,17 @@ __device__ __forceinline__ void ml_rec(
     } else if constexpr (F == ML_Q4K) {
         w.h = kq_ldg16(x + row * 16);
     } else {
-        w.d = ml_half((unsigned short)kq_ldg2((const unsigned short*)(x + row * 2)));
+        w.half = kq_ldg2((const unsigned short*)(x + row * 2));
     }
+}
+
+// What of a record is not as it was loaded. Apart from the loading, because
+// a record is loaded a step before its use and the first instruction to read
+// it waits for it.
+template<int F>
+__device__ __forceinline__ void ml_settle(MlRec& w) {
+    if constexpr (F == ML_IQ2S) w.scales = w.c[2] >> 16;
+    if constexpr (ml_coded(F)) w.d = ml_half((unsigned short)w.half);
 }
 
 // Index `n` of a record as a byte offset into a table of `1 << SHIFT` bytes
@@ -261,3 +269,47 @@ __device__ __forceinline__ unsigned char* ml_fill_books(
     if (ml_coded(FA) || ml_coded(FB)) __syncthreads();
     return second;
 }
+
+// A thread's part of two formats' books, asked for before it is known what
+// they are needed for, and put in shared memory once something else has been
+// asked for as well.
+template<int FA, int FB, int THREADS>
+struct MlBooks {
+    __host__ __device__ static constexpr int per(int f) { return (ml_book_bytes(f) / 16 + THREADS - 1) / THREADS; }
+    static constexpr int NA = per(FA), NB = FA == FB ? 0 : per(FB);
+    // Whether there is any: the block synchronizes behind `store` then.
+    static constexpr bool HELD = NA + NB > 0;
+    uint4 a[NA + 1], b[NB + 1];
+
+    __device__ __forceinline__ void load(const unsigned char* __restrict__ cb) {
+        #pragma unroll
+        for (int i = 0; i < NA; ++i) {
+            const int at = threadIdx.x + i * THREADS;
+            if (at < ml_book_bytes(FA) / 16) a[i] = kq_ldg16(cb + ml_book(FA) + 16 * at);
+        }
+        #pragma unroll
+        for (int i = 0; i < NB; ++i) {
+            const int at = threadIdx.x + i * THREADS;
+            if (at < ml_book_bytes(FB) / 16) b[i] = kq_ldg16(cb + ml_book(FB) + 16 * at);
+        }
+    }
+    template<int F>
+    __device__ __forceinline__ void put(const uint4& g, int at, unsigned char* book) const {
+        if (at >= ml_book_bytes(F) / 16) return;
+        if constexpr (ml_iq2(F)) {
+            ((uint2*)book)[at] = make_uint2(ml_codes4(g.x) | ml_codes4(g.y) << 16,
+                                            ml_codes4(g.z) | ml_codes4(g.w) << 16);
+        } else {
+            ((uint4*)book)[at] = g;
+        }
+    }
+    __device__ __forceinline__ void store(unsigned char* book) const {
+        #pragma unroll
+        for (int i = 0; i < NA; ++i) put<FA>(a[i], threadIdx.x + i * THREADS, book);
+        #pragma unroll
+        for (int i = 0; i < NB; ++i) put<FB>(b[i], threadIdx.x + i * THREADS, second(book));
+    }
+    __device__ __forceinline__ static unsigned char* second(unsigned char* book) {
+        return book + (FA == FB ? 0 : ml_held_bytes(FA, true));
+    }
+};

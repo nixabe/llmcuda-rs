@@ -34,14 +34,15 @@
 //!
 //! | Tokens | Kernels | Activations |
 //! | --- | --- | --- |
-//! | up to [`NARROW_TOKENS`] | a (token, expert) pair at a time, `dp4a` | integers of 22 bits a block of 32 |
+//! | up to [`NARROW_TOKENS`] | an expert for up to four of the rows that share it, `dp4a` | integers of 22 bits a block of 32 |
 //! | more | an expert's pairs together, `mma.m16n8k8` | binary16 |
 //!
 //! The narrow path is [`super::moe_kq`]'s integer form and as accurate: its
 //! sums are exact, and an activation is rounded at 2^-21 of its block's
 //! largest. Its output for a token is the same bits whatever else is in the
-//! batch. The wide path is `moe_kq`'s binary16 form: weights, input and the
-//! activation's output are rounded to eleven bits.
+//! batch, whichever rows its experts are read with. The wide path is
+//! `moe_kq`'s binary16 form: weights, input and the activation's output are
+//! rounded to eleven bits.
 //!
 //! # Launch shapes
 //!

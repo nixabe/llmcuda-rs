@@ -6,15 +6,17 @@ use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream};
 use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
 
 use super::buffers::{LowBuffers, block_capacity};
-use super::source::{DOWN_WARPS, FFN_ROWS, names, source, wide_threads};
+use super::source::{
+    DOWN_ROWS, FFN_ROWS, SHARED_DOWN_ROWS, SHARED_FFN_ROWS, names, source, wide_threads,
+};
 use super::{LowActivation, LowError, LowFormats, LowMatrix, LowShape, NARROW_TOKENS, codebooks};
 use crate::backend::Cuda;
 
-/// The kernels of one layer's formats, narrow then wide.
+/// The kernels of one layer's formats, as `Names` has them.
 struct Layer {
     formats: LowFormats,
-    ffn: [CudaFunction; 2],
-    down: [CudaFunction; 2],
+    ffn: [CudaFunction; 3],
+    down: [CudaFunction; 3],
 }
 
 /// One model's routed experts: kernels compiled for its shape, its
@@ -75,13 +77,14 @@ impl LowExperts {
                 continue;
             }
             let names = names(&formats);
-            let pair = |[narrow, wide]: &[String; 2]| -> Result<_, LowError> {
-                Ok([Cuda::kernel(&module, narrow)?, Cuda::kernel(&module, wide)?])
+            let of = |[one, several, wide]: &[String; 3]| -> Result<_, LowError> {
+                let kernel = |name| Cuda::kernel(&module, name);
+                Ok([kernel(one)?, kernel(several)?, kernel(wide)?])
             };
             loaded.push(Layer {
                 formats,
-                ffn: pair(&names.ffn)?,
-                down: pair(&names.down)?,
+                ffn: of(&names.ffn)?,
+                down: of(&names.down)?,
             });
         }
         Ok(Self {
@@ -213,6 +216,9 @@ impl LowExperts {
         Ok(layer)
     }
 
+    /// Up to [`NARROW_TOKENS`] rows. One has kernels of its own; of several
+    /// an expert is read once for the rows that share it. A row's bits are
+    /// the same from both.
     #[allow(clippy::too_many_arguments)]
     fn narrow(
         &self,
@@ -228,6 +234,8 @@ impl LowExperts {
     ) -> Result<(), LowError> {
         let s = &self.shape;
         let (xs, inter) = (&mut buffers.x, &mut buffers.inter);
+        let (pairs, one) = (tokens * s.top_k, tokens == 1);
+        let count = pairs as i32;
 
         let mut launch = Cuda::launch(stream, &self.quant);
         launch.arg(x).arg(&mut xs.q).arg(&mut xs.d).arg(&xs.rows);
@@ -236,11 +244,15 @@ impl LowExperts {
         // path's and at most `max_tokens`.
         unsafe { launch.launch(dims(tokens, s.hidden / 256, 256)) }?;
 
-        let mut launch = Cuda::launch(stream, &layer.ffn[0]);
+        let mut launch = Cuda::launch(stream, &layer.ffn[usize::from(!one)]);
         launch
             .arg(stacks.gate.unwrap_or(stacks.up))
             .arg(stacks.up)
-            .arg(ids)
+            .arg(ids);
+        if !one {
+            launch.arg(&count);
+        }
+        launch
             .arg(&xs.q)
             .arg(&xs.d)
             .arg(&xs.rows)
@@ -248,34 +260,47 @@ impl LowExperts {
             .arg(&mut inter.q)
             .arg(&mut inter.d)
             .arg(&inter.rows);
+        let (rows, threads) = match (one, stacks.gate) {
+            (true, _) => (FFN_ROWS, 2 * FFN_ROWS),
+            (false, Some(_)) => (SHARED_FFN_ROWS, 2 * SHARED_FFN_ROWS),
+            (false, None) => (SHARED_FFN_ROWS, SHARED_FFN_ROWS),
+        };
         // SAFETY: `check` held both stacks to the bytes the compiled shape
         // indexes for ids under `num_experts`, which is the caller's to
-        // keep; `FFN_ROWS` rows a block divide `intermediate`, a multiple of
-        // 256, and stay inside a row of `inter`, which has a row a pair.
-        unsafe {
-            launch.launch(dims(
-                s.intermediate / FFN_ROWS,
-                tokens * s.top_k,
-                2 * FFN_ROWS,
-            ))
-        }?;
+        // keep, and `ids` to `pairs`; `rows` rows a block divide
+        // `intermediate`, a multiple of 256, and stay inside a row of
+        // `inter`, which has a row a pair.
+        unsafe { launch.launch(dims(s.intermediate / rows, pairs, threads)) }?;
 
-        let mut launch = Cuda::launch(stream, &layer.down[0]);
+        let mut launch = Cuda::launch(stream, &layer.down[usize::from(!one)]);
+        launch.arg(stacks.down).arg(ids);
+        if !one {
+            launch.arg(&count);
+        }
         launch
-            .arg(stacks.down)
-            .arg(ids)
             .arg(weights)
             .arg(&inter.q)
             .arg(&inter.d)
             .arg(&inter.rows)
             .arg(&self.codebooks)
-            .arg(&mut buffers.weighted)
-            .arg(&mut buffers.done)
-            .arg(out);
-        // SAFETY: as above, reading the rows the launch before wrote and
-        // writing `tokens` rows of `out`; `weighted` has a row a pair and
-        // `done` a count a token and 16 rows, zero between launches.
-        unsafe { launch.launch(dims(s.output / 16, tokens * s.top_k, 32 * DOWN_WARPS)) }?;
+            .arg(&mut buffers.weighted);
+        if one {
+            launch.arg(&mut buffers.done).arg(out);
+            let threads = 2 * DOWN_ROWS;
+            // SAFETY: as above, reading the rows the launch before wrote and
+            // writing one row of `out`; `weighted` has a row a pair and
+            // `done` a count a token and 16 rows, zero between launches.
+            unsafe { launch.launch(dims(s.output / DOWN_ROWS, pairs, threads)) }?;
+            return Ok(());
+        }
+        // SAFETY: as above, writing the rows of `weighted` of the pairs that
+        // have an expert.
+        unsafe { launch.launch(dims(s.output / SHARED_DOWN_ROWS, pairs, SHARED_DOWN_ROWS)) }?;
+
+        let mut launch = Cuda::launch(stream, &self.sum);
+        launch.arg(&buffers.weighted).arg(ids).arg(&0i32).arg(out);
+        // SAFETY: reads the rows just written and writes `tokens` of `out`.
+        unsafe { launch.launch(dims(tokens, s.output / 256, 256)) }?;
         Ok(())
     }
 
@@ -324,7 +349,7 @@ impl LowExperts {
         // and both tables hold.
         unsafe { launch.launch(dims(1, 1, 1024)) }?;
 
-        let mut launch = Cuda::launch(stream, &layer.ffn[1]);
+        let mut launch = Cuda::launch(stream, &layer.ffn[2]);
         launch
             .arg(stacks.gate.unwrap_or(stacks.up))
             .arg(stacks.up)
@@ -345,7 +370,7 @@ impl LowExperts {
             ))
         }?;
 
-        let mut launch = Cuda::launch(stream, &layer.down[1]);
+        let mut launch = Cuda::launch(stream, &layer.down[2]);
         launch
             .arg(stacks.down)
             .arg(&w.inter)

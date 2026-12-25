@@ -47,7 +47,8 @@ struct MlSide {
 
 // The next superblock's.
 template<int F>
-__device__ __forceinline__ void ml_enter(MlSide& t, const MlRec& w) {
+__device__ __forceinline__ void ml_enter(MlSide& t, MlRec w) {
+    ml_settle<F>(w);
     t.w = w;
     if constexpr (ml_coded(F)) {
         constexpr float UNIT = ML_WSCALE * (F == ML_IQ2XXS || F == ML_IQ2S ? 0.125f : F == ML_IQ3XXS ? 0.25f : 1.0f);

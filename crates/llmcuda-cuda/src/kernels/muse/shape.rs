@@ -24,6 +24,14 @@ pub struct Act22 {
 }
 
 impl Act22 {
+    /// Its planes from the high one, its scales and its sums, on the device:
+    /// `MUSE_Q22_PARAMS`' order.
+    pub(in crate::kernels) fn addresses(&self, stream: &Arc<CudaStream>) -> [u64; 5] {
+        let planes = [&self.hi, &self.mid, &self.lo].map(|p| Cuda::address(p, stream).raw());
+        let [d, sum] = [&self.d, &self.sum].map(|p| Cuda::address(p, stream).raw());
+        [planes[0], planes[1], planes[2], d, sum]
+    }
+
     /// Room for `elements` activations, a multiple of 32.
     pub fn new(stream: &Arc<CudaStream>, elements: usize) -> Result<Self, InklingError> {
         let blocks = elements.div_ceil(32);

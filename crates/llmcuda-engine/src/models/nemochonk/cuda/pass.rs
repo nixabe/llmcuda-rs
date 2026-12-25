@@ -8,6 +8,7 @@ use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::hgemm::HgemmKernels;
 use llmcuda_cuda::kernels::moe_low::LowBuffers;
+use llmcuda_cuda::kernels::muse::Act22;
 use llmcuda_cuda::kernels::nemo::{GEMV_MAX_ROWS, StreamRead, StreamWrite};
 
 use llmcuda_model::{ModelConfig, NemoConfig};
@@ -458,26 +459,21 @@ impl NemoPass {
             get(&self.parts.out2),
         );
         let write = write.map(|(w, both)| (w, &*out, both.then_some(&*out2)));
-        let halves = |x: &Input| self.scratch.get(stream, &x.half);
-        let (mut x16, mut x32) = (halves(&self.x), get(&self.x.full));
-        let (mut routed16, mut routed32) = (halves(&self.routed), get(&self.routed.full));
+        let floats = |x: &Input| {
+            let half = self.scratch.get(stream, &x.half);
+            (half, self.scratch.get(stream, &x.full))
+        };
+        let (mut to, mut routed) = (floats(&self.x), floats(&self.routed));
+        let (planes, routed_planes) = (&mut self.x.planes, &mut self.routed.planes);
         let reads = [
-            Some(read_into(first, &mut x16, &mut x32, narrow)),
-            second.map(|r| read_into(r, &mut routed16, &mut routed32, narrow)),
+            Some(read_into(first, &mut to.0, &mut to.1, planes, narrow)),
+            second.map(|r| read_into(r, &mut routed.0, &mut routed.1, routed_planes, narrow)),
         ];
         let eps = model.nemo.rms_eps();
         model
             .nemo_kernels
             .step(stream, &mut h, write, reads, rows, n, eps)
-            .map_err(err)?;
-        if narrow {
-            self.x.quantize(stream, model, &self.scratch, rows, n)?;
-            if second.is_some() {
-                self.routed
-                    .quantize(stream, model, &self.scratch, rows, n)?;
-            }
-        }
-        Ok(())
+            .map_err(err)
     }
 }
 
@@ -485,6 +481,7 @@ fn read_into<'a>(
     read: &'a Read,
     half: &'a mut CudaSlice<u16>,
     full: &'a mut CudaSlice<f32>,
+    planes: &'a mut Act22,
     narrow: bool,
 ) -> StreamRead<'a> {
     StreamRead {
@@ -492,5 +489,6 @@ fn read_into<'a>(
         norm: &read.norm,
         out16: (!narrow).then_some(half),
         out32: Some(full),
+        planes: narrow.then_some(planes),
     }
 }

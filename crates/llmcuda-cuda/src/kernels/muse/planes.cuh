@@ -1,6 +1,9 @@
 // Activations as 22-bit integers in three byte planes, and what meets
 // them. Shared by `muse` and `nemo` (both concatenate it into their source).
 
+// A Q4_K superblock of 256 weights.
+#define Q4K_BYTES 144
+
 __device__ __forceinline__ unsigned short muse_f2h(float x) {
     unsigned short r;
     asm("cvt.rn.f16.f32 %0, %1;" : "=h"(r) : "f"(x));

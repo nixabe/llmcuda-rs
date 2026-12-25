@@ -40,6 +40,7 @@ const SRC: &str = concat!(
     include_str!("attn.cuh"),
     include_str!("../iq4.cuh"),
     include_str!("gemv.cuh"),
+    include_str!("gemv_entries.cuh"),
     include_str!("half.cuh"),
     include_str!("mma.cuh")
 );

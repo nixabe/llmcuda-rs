@@ -10,6 +10,7 @@ use cudarc::driver::{CudaSlice, CudaStream};
 use llmcuda_backend::{Backend, Element};
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::device::driver_available;
+use llmcuda_cuda::kernels::muse::Act22;
 use llmcuda_cuda::kernels::nemo::{
     DELTA_KEY, DELTA_RECORD, DELTA_STEPS, DELTA_VALUE, DeltaInputs, DeltaWeights, NemoKernels,
     StreamRead, StreamWrite,
@@ -102,18 +103,24 @@ fn a_step_writes_the_streams_and_reads_the_next_inputs() {
             let mut half = Cuda::alloc_zeros::<u16>(&stream, rows * n).unwrap();
             let mut full = Cuda::alloc_zeros::<f32>(&stream, rows * n).unwrap();
             let mut other = Cuda::alloc_zeros::<f32>(&stream, rows * n).unwrap();
+            let make = || Act22::new(&stream, rows * n).unwrap();
+            let (mut planes, mut next_planes, mut alone) = (make(), make(), make());
+            // A plane's block is 32 wide.
+            let blocks = n.is_multiple_of(32);
             let weight = |i: usize| -> [f32; 3] { reads[i].clone().try_into().unwrap() };
             let first = StreamRead {
                 weight: weight(0),
                 norm: &on[0],
                 out16: Some(&mut half),
                 out32: Some(&mut full),
+                planes: blocks.then_some(&mut planes),
             };
             let next = both.then_some(StreamRead {
                 weight: weight(1),
                 norm: &on[1],
                 out16: None,
                 out32: Some(&mut other),
+                planes: blocks.then_some(&mut next_planes),
             });
             let (u, u2) = (up(&stream, &u), up(&stream, &u2));
             let write = Some((&w, &u, second.then_some(&u2)));
@@ -125,6 +132,18 @@ fn a_step_writes_the_streams_and_reads_the_next_inputs() {
                     .collect()
             };
             check("streams", &down(&stream, &h), &want, 1e-6);
+            // The planes are those of the floats beside them.
+            let mut same = |x: &CudaSlice<f32>, planes: &Act22| {
+                k.quantize(&stream, x, &mut alone, rows, n).unwrap();
+                let host = |p: &Act22| p.download(&stream, rows * n).unwrap();
+                assert!(host(planes) == host(&alone), "the planes of a read");
+            };
+            if blocks {
+                same(&full, &planes);
+            }
+            if blocks && both {
+                same(&other, &next_planes);
+            }
             let full = down(&stream, &full);
             check("first read", &full, &read(0), 2e-6);
             let halves: Vec<u16> = full.iter().map(|&v| to_f16_bits(v)).collect();

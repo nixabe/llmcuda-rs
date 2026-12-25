@@ -17,8 +17,6 @@
 #define MUSE_PER_THREAD 8
 #define MUSE_NEG_INF __int_as_float(0xff800000)
 
-#define Q4K_BYTES 144
-
 // Sum over the block, the same tree in every block. `scratch` holds
 // MUSE_WARPS floats; every thread gets the total.
 __device__ __forceinline__ float muse_block_sum(float v, float* scratch) {

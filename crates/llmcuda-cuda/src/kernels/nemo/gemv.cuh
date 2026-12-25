@@ -67,9 +67,9 @@ __device__ __forceinline__ void nemo_gemv(
     const unsigned char* __restrict__ w, const unsigned char* __restrict__ aux,
     const signed char* __restrict__ xh, const unsigned char* __restrict__ xm,
     const unsigned char* __restrict__ xl, const float* __restrict__ xd, float* __restrict__ y,
-    int n_rows, int k) {
+    int n_rows, int k, int block) {
     const int lane = threadIdx.x & 31;
-    const int n0 = (blockIdx.x * NEMO_GWARPS + (threadIdx.x >> 5)) * RPW;
+    const int n0 = (block * NEMO_GWARPS + (threadIdx.x >> 5)) * RPW;
     if (n0 >= n_rows) return;
     const int nsb = k >> 8, nb = k >> 5;
     const int j = (lane & 15) >> 1, hh = lane & 1;
@@ -106,13 +106,13 @@ __device__ __forceinline__ void nemo_gemv(
 #define NEMO_XLOADS (NEMO_XTRIP / 16)
 template <int F, int RPW>
 __device__ __forceinline__ void nemo_gemv_staged(
+    unsigned char (*sx)[NEMO_XTRIP],
     const unsigned char* __restrict__ w, const unsigned char* __restrict__ aux,
     const signed char* __restrict__ xh, const unsigned char* __restrict__ xm,
     const unsigned char* __restrict__ xl, const float* __restrict__ xd, float* __restrict__ y,
-    int n_rows, int k) {
-    __shared__ __align__(16) unsigned char sx[2][NEMO_XTRIP];
+    int n_rows, int k, int block) {
     const int tid = threadIdx.x, lane = tid & 31;
-    const int n0 = (blockIdx.x * NEMO_GWARPS + (tid >> 5)) * RPW;
+    const int n0 = (block * NEMO_GWARPS + (tid >> 5)) * RPW;
     const bool active = n0 < n_rows;
     const int nsb = k >> 8, trips = (nsb + 1) >> 1;
     const int j = (lane & 15) >> 1, hh = lane & 1;
@@ -165,19 +165,20 @@ __device__ __forceinline__ void nemo_gemv_staged(
 #define NEMO_GEMV_SET(NAME, F)                                                                   \
     extern "C" __global__ void __launch_bounds__(NEMO_GWARPS * 32) nemo_gemv_##NAME##_r1(        \
         NEMO_GEMV_ARGS) {                                                                        \
-        nemo_gemv_staged<F, 4>(w, aux, xh, xm, xl, xd, y, n_rows, k);                            \
+        __shared__ __align__(16) unsigned char sx[2][NEMO_XTRIP];                                \
+        nemo_gemv_staged<F, 4>(sx, w, aux, xh, xm, xl, xd, y, n_rows, k, blockIdx.x);            \
     }                                                                                            \
     extern "C" __global__ void __launch_bounds__(NEMO_GWARPS * 32) nemo_gemv_##NAME##_r2(        \
         NEMO_GEMV_ARGS) {                                                                        \
-        nemo_gemv<F, 2, 8>(w, aux, xh, xm, xl, xd, y, n_rows, k);                                \
+        nemo_gemv<F, 2, 8>(w, aux, xh, xm, xl, xd, y, n_rows, k, blockIdx.x);                    \
     }                                                                                            \
     extern "C" __global__ void __launch_bounds__(NEMO_GWARPS * 32) nemo_gemv_##NAME##_r3(        \
         NEMO_GEMV_ARGS) {                                                                        \
-        nemo_gemv<F, 3, 8>(w, aux, xh, xm, xl, xd, y, n_rows, k);                                \
+        nemo_gemv<F, 3, 8>(w, aux, xh, xm, xl, xd, y, n_rows, k, blockIdx.x);                    \
     }                                                                                            \
     extern "C" __global__ void __launch_bounds__(NEMO_GWARPS * 32) nemo_gemv_##NAME##_r4(        \
         NEMO_GEMV_ARGS) {                                                                        \
-        nemo_gemv<F, 4, 8>(w, aux, xh, xm, xl, xd, y, n_rows, k);                                \
+        nemo_gemv<F, 4, 8>(w, aux, xh, xm, xl, xd, y, n_rows, k, blockIdx.x);                    \
     }
 NEMO_GEMV_SET(iq2xxs, LB_IQ2XXS)
 NEMO_GEMV_SET(iq2s, LB_IQ2S)
@@ -229,12 +230,11 @@ NEMO_HALF(q8, NEMO_Q8)
 // weights. `k % 128 == 0`. grid: (ceil(n_rows / 8), rows); block: eight
 // warps.
 template <bool BF>
-__device__ __forceinline__ void nemo_float_gemv(const void* __restrict__ w,
-                                                const float* __restrict__ x, float* __restrict__ y,
-                                                int n_rows, int k) {
-    const int lane = threadIdx.x & 31, n = blockIdx.x * 8 + (threadIdx.x >> 5);
-    if (n >= n_rows) return;
-    const float* xr = x + (long long)blockIdx.y * k;
+__device__ __forceinline__ void nemo_float_row(const void* __restrict__ w,
+                                               const float* __restrict__ x, float* __restrict__ y,
+                                               int n_rows, int k, int row, int n) {
+    const int lane = threadIdx.x & 31;
+    const float* xr = x + (long long)row * k;
     float acc = 0.0f;
     for (int e = 4 * lane; e < k; e += 128) {
         const float4 a = *(const float4*)(xr + e);
@@ -255,7 +255,13 @@ __device__ __forceinline__ void nemo_float_gemv(const void* __restrict__ w,
     }
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffff, acc, o);
-    if (lane == 0) y[(long long)blockIdx.y * n_rows + n] = acc;
+    if (lane == 0) y[(long long)row * n_rows + n] = acc;
+}
+template <bool BF>
+__device__ __forceinline__ void nemo_float_gemv(const void* w, const float* x, float* y,
+                                                int n_rows, int k) {
+    const int n = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (n < n_rows) nemo_float_row<BF>(w, x, y, n_rows, k, blockIdx.y, n);
 }
 extern "C" __global__ void __launch_bounds__(256) nemo_gemv_bf16(const void* w, const float* x,
                                                                  float* y, int n_rows, int k) {

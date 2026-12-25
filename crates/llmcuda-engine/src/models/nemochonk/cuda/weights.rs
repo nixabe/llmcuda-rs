@@ -8,7 +8,8 @@ use cudarc::driver::{CudaSlice, CudaStream};
 use llmcuda_backend::Element;
 use llmcuda_cuda::kernels::hgemm::{HalfWeight, LowBit};
 use llmcuda_cuda::kernels::muse::{Act22, MuseWeight};
-use llmcuda_cuda::kernels::nemo::{GEMV_MAX_ROWS, NemoWeight};
+use llmcuda_cuda::kernels::nemo::{GEMV_MAX_ROWS, NemoWeight, STACK_RUNS, StackRun, StackWeight};
+use smallvec::SmallVec;
 
 use super::fp32::Fp32Gemm;
 use super::model::NemoModel;
@@ -52,6 +53,20 @@ impl Format {
             Self::Iq4Xs(bytes) => Blocks::Muse(MuseWeight::Iq4Xs(bytes)),
             Self::Bf16(..) | Self::F32(_) => return None,
         })
+    }
+
+    /// The same for a stack, which takes them all.
+    fn in_stack<'a>(&'a self, model: &'a NemoModel) -> StackWeight<'a> {
+        match self {
+            Self::Q4K(bytes) => StackWeight::Q4K(bytes),
+            Self::Iq4Xs(bytes) => StackWeight::Iq4Xs(bytes),
+            Self::Bf16(bytes, _) => StackWeight::Bf16(bytes),
+            Self::F32(values) => StackWeight::F32(values),
+            Self::LowBit(..) | Self::Q8_0(..) => match self.blocks(model) {
+                Some(Blocks::Nemo(w)) => StackWeight::Nemo(w),
+                _ => unreachable!("both are `nemo`'s"),
+            },
+        }
     }
 }
 
@@ -169,6 +184,36 @@ impl Products<'_> {
             }
             self.wide(w, &half, &mut out)
         }
+    }
+
+    /// [`Self::run`] for every matrix that reads `x`, at most
+    /// [`STACK_RUNS`] of them: one launch for a narrow pass.
+    pub(super) fn run_all(&mut self, x: &Input, all: &[(&Matrix, &Part<f32>)]) -> Res<()> {
+        if !is_narrow(self.rows) {
+            return all.iter().try_for_each(|(w, out)| self.run(w, x, out));
+        }
+        let Some((first, _)) = all.first() else {
+            return Ok(());
+        };
+        let (stream, model, k) = (self.stream, self.model, first.k);
+        if all.iter().any(|(w, _)| w.k != k) {
+            return Err(err("matrices of one input"));
+        }
+        let mut outs: SmallVec<[_; STACK_RUNS]> = all.iter().map(|(_, o)| self.get(o)).collect();
+        let mut runs: SmallVec<[_; STACK_RUNS]> = all
+            .iter()
+            .zip(&mut outs)
+            .map(|((w, _), out)| StackRun {
+                w: w.format.in_stack(model),
+                out,
+                rows: w.rows,
+            })
+            .collect();
+        let full = self.get(&x.full);
+        model
+            .nemo_kernels
+            .stack(stream, &x.planes, &full, &mut runs, self.rows, k)
+            .map_err(err)
     }
 
     fn narrow(&self, w: &Matrix, x: &Input, out: &mut CudaSlice<f32>) -> Res<()> {

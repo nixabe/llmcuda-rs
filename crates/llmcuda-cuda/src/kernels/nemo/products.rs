@@ -16,8 +16,8 @@ pub const GEMV_MAX_ROWS: usize = 4;
 
 /// Output rows a warp takes, by rows of activations, and warps a block:
 /// what `gemv.cuh` instantiates.
-const TILES: [usize; GEMV_MAX_ROWS] = [4, 8, 8, 8];
-const WARPS: usize = 4;
+pub(super) const TILES: [usize; GEMV_MAX_ROWS] = [4, 8, 8, 8];
+pub(super) const WARPS: usize = 4;
 
 /// A matrix `[n_rows][k]` the decode products read.
 #[derive(Debug, Clone, Copy)]
@@ -38,7 +38,7 @@ pub enum NemoWeight<'a> {
 
 impl<'a> NemoWeight<'a> {
     /// The place of its kernels, once it is known to hold `[n_rows][k]`.
-    fn format(self, n_rows: usize, k: usize) -> Result<usize, InklingError> {
+    pub(super) fn format(self, n_rows: usize, k: usize) -> Result<usize, InklingError> {
         match self {
             Self::LowBit {
                 format,
@@ -55,6 +55,22 @@ impl<'a> NemoWeight<'a> {
                 need("q8_0 scales", scales.len(), n_rows * k / 32)?;
                 Ok(4)
             }
+        }
+    }
+
+    /// Its elements and what goes with them, on the device.
+    pub(super) fn addresses(self, stream: &Arc<CudaStream>) -> [u64; 2] {
+        match self {
+            Self::LowBit {
+                bytes, codebooks, ..
+            } => [
+                Cuda::address(bytes, stream).raw(),
+                Cuda::address(codebooks, stream).raw(),
+            ],
+            Self::Q8_0 { q, scales } => [
+                Cuda::address(q, stream).raw(),
+                Cuda::address(scales, stream).raw(),
+            ],
         }
     }
 

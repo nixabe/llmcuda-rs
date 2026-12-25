@@ -11,8 +11,8 @@ use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::device::driver_available;
 use llmcuda_cuda::kernels::hgemm::{HalfWeight, HgemmKernels, HgemmPlan, LowBit};
-use llmcuda_cuda::kernels::muse::Act22;
-use llmcuda_cuda::kernels::nemo::{NemoKernels, NemoWeight};
+use llmcuda_cuda::kernels::muse::{Act22, MuseKernels, MuseWeight};
+use llmcuda_cuda::kernels::nemo::{NemoKernels, NemoWeight, StackRun, StackWeight};
 use llmcuda_gguf::GgmlType;
 use llmcuda_kernels::f16::round_through_f16;
 use llmcuda_kernels::iq_grids::{IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID};
@@ -245,5 +245,121 @@ fn a_matrix_in_binary16_is_its_values_rounded_once() {
             scales: &scales,
         };
         check(w, &values, "Q8_0");
+    }
+}
+
+/// A matrix of blocks of `bytes` for 256 weights whose first `scales`
+/// binary16 are its scales, and the rest any bits.
+fn blocks(rows: usize, k: usize, bytes: usize, scales: usize, rng: &mut Xorshift64Star) -> Vec<u8> {
+    let mut all = Vec::new();
+    for _ in 0..rows * k / 256 {
+        for _ in 0..scales {
+            let d = half::f16::from_f32(rng.next_f32_range(1e-4, 1e-2));
+            all.extend_from_slice(&d.to_le_bytes());
+        }
+        all.extend((2 * scales..bytes).map(|_| rng.next_u64() as u8));
+    }
+    all
+}
+
+#[test]
+fn a_stack_of_matrices_has_each_ones_own_bits() {
+    let Some((ctx, stream)) = device() else {
+        return;
+    };
+    let nemo = NemoKernels::new(&ctx).unwrap();
+    let muse = MuseKernels::new(&ctx).unwrap();
+    let grids = codebooks(&stream);
+    let mut rng = Xorshift64Star::new(53);
+    let k = 1536;
+    // Rows by format, every one, with runs shorter than a block and odd
+    // ones of the float formats.
+    let sizes = [40, 8, 72, 256, 24, 104, 136, 72, 4];
+    let low: Vec<_> = LowBit::ALL
+        .iter()
+        .zip(sizes)
+        .map(|(&format, n)| {
+            let (bytes, _) = low_bit(format, n, k, &mut rng);
+            Cuda::upload(&stream, &format.planes(&bytes, n, k)).unwrap()
+        })
+        .collect();
+    let q: Vec<i8> = (0..sizes[4] * k).map(|_| rng.next_u64() as i8).collect();
+    let d: Vec<u16> = (0..sizes[4] * k / 32)
+        .map(|_| half::f16::from_f32(rng.next_f32_range(1e-4, 1e-2)).to_bits())
+        .collect();
+    let (q, d) = (
+        Cuda::upload(&stream, &q).unwrap(),
+        Cuda::upload(&stream, &d).unwrap(),
+    );
+    let upload = |bytes: Vec<u8>| Cuda::upload(&stream, &bytes).unwrap();
+    let q4 = upload(blocks(sizes[5], k, 144, 2, &mut rng));
+    let iq4 = upload(blocks(sizes[6], k, 136, 1, &mut rng));
+    let brain: Vec<u8> = rng
+        .vec_f32(sizes[7] * k, -0.1, 0.1)
+        .iter()
+        .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
+        .collect();
+    let brain = upload(brain);
+    let full = Cuda::upload(&stream, &rng.vec_f32(sizes[8] * k, -0.1, 0.1)).unwrap();
+    let weight = |i: usize| match i {
+        0..4 => StackWeight::Nemo(NemoWeight::LowBit {
+            format: LowBit::ALL[i],
+            bytes: &low[i],
+            codebooks: &grids,
+        }),
+        4 => StackWeight::Nemo(NemoWeight::Q8_0 { q: &q, scales: &d }),
+        5 => StackWeight::Q4K(&q4),
+        6 => StackWeight::Iq4Xs(&iq4),
+        7 => StackWeight::Bf16(&brain),
+        _ => StackWeight::F32(&full),
+    };
+    for rows in 1..=4 {
+        let x = Cuda::upload(&stream, &rng.vec_f32(rows * k, -3.0, 3.0)).unwrap();
+        let mut planes = Act22::new(&stream, rows * k).unwrap();
+        nemo.quantize(&stream, &x, &mut planes, rows, k).unwrap();
+        for picked in [
+            &[0, 1, 2, 3, 4, 5][..],
+            &[8, 6, 7],
+            &[7, 5, 6, 0, 8, 3],
+            &[2],
+        ] {
+            let make = |&i: &usize| Cuda::alloc_zeros::<f32>(&stream, rows * sizes[i]).unwrap();
+            let mut outs: Vec<_> = picked.iter().map(make).collect();
+            let mut runs: Vec<_> = picked
+                .iter()
+                .zip(&mut outs)
+                .map(|(&i, out)| StackRun {
+                    w: weight(i),
+                    out,
+                    rows: sizes[i],
+                })
+                .collect();
+            nemo.stack(&stream, &planes, &x, &mut runs, rows, k)
+                .unwrap();
+            for (i, out) in picked.iter().zip(&outs) {
+                let n = sizes[*i];
+                let mut alone = make(i);
+                let y = &mut alone;
+                match weight(*i) {
+                    StackWeight::Nemo(w) => nemo.gemv(&stream, w, &planes, y, rows, n, k),
+                    StackWeight::Q4K(b) => {
+                        muse.gemv(&stream, MuseWeight::Q4K(b), &planes, y, rows, n, k)
+                    }
+                    StackWeight::Iq4Xs(b) => {
+                        muse.gemv(&stream, MuseWeight::Iq4Xs(b), &planes, y, rows, n, k)
+                    }
+                    StackWeight::Bf16(b) => nemo.gemv_bf16(&stream, b, &x, y, rows, n, k),
+                    StackWeight::F32(w) => nemo.gemv_f32(&stream, w, &x, y, rows, n, k),
+                }
+                .unwrap();
+                let bits = |b: &CudaSlice<f32>| -> Vec<u32> {
+                    let values = Cuda::download(&stream, b).unwrap();
+                    values.iter().map(|v| v.to_bits()).collect()
+                };
+                let alone = bits(&alone);
+                assert!(alone.iter().any(|&b| b != 0), "format {i} made nothing");
+                assert!(bits(out) == alone, "{rows} rows, format {i} of {picked:?}");
+            }
+        }
     }
 }

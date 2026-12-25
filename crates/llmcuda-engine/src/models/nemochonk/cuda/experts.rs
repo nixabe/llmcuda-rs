@@ -76,7 +76,7 @@ impl ExpertPass {
     ) -> Res<()> {
         let (stream, model, rows) = (p.stream, p.model, p.rows);
         let s = model.experts.shape();
-        p.run(&e.router, x, &self.logits)?;
+        p.run_all(x, &[(&e.router, &self.logits), (&e.narrow, &self.latent)])?;
         let (mut ids, mut weights) = (p.get(&self.ids), p.get(&self.weights));
         model.nemo_kernels.route(
             stream,
@@ -90,7 +90,6 @@ impl ExpertPass {
             model.nemo.route_scale(),
             model.nemo.bias_on_logits,
         )?;
-        p.run(&e.narrow, x, &self.latent)?;
         let mut sum = p.get(&self.sum);
         let stacks = LowStacks {
             formats: e.formats,

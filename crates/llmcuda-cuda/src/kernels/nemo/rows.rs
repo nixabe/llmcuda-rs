@@ -43,6 +43,7 @@ pub struct StreamRead<'a> {
     pub norm: &'a CudaSlice<f32>,
     pub out16: Option<&'a mut CudaSlice<u16>>,
     pub out32: Option<&'a mut CudaSlice<f32>>,
+    pub planes: Option<&'a mut Act22>,
 }
 
 /// `NemoRead` of `rows.cuh`.
@@ -54,6 +55,7 @@ struct ReadArg {
     norm: u64,
     out16: u64,
     out32: u64,
+    planes: [u64; 5],
 }
 
 // SAFETY: `repr(C)`, with the field order and sizes of `rows.cuh`'s
@@ -69,6 +71,7 @@ impl ReadArg {
         norm: 0,
         out16: 0,
         out32: 0,
+        planes: [0; 5],
     };
 
     fn of(
@@ -87,6 +90,7 @@ impl ReadArg {
         };
         address(r.out16.as_ref().map(|o| o.len()))?;
         address(r.out32.as_ref().map(|o| o.len()))?;
+        need_planes(&r.planes, rows * n, n)?;
         Ok(Self {
             weight: r.weight,
             pad: 0,
@@ -99,6 +103,7 @@ impl ReadArg {
                 .out32
                 .as_ref()
                 .map_or(0, |o| Cuda::address(&**o, stream).raw()),
+            planes: r.planes.as_ref().map_or([0; 5], |p| p.addresses(stream)),
         })
     }
 }

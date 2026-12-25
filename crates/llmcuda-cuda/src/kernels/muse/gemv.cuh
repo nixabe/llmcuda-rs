@@ -30,17 +30,18 @@ __device__ __forceinline__ float muse_small(unsigned int v) {
     return __uint_as_float(0x4B000000u | v) - 8388608.0f;
 }
 
-// y[r][n] = sum_k x[r][k] * w[n][k], `x` in the planes. grid:
-// (n_rows / (MUSE_IWARPS * RPW)); block: MUSE_IWARPS warps.
-// `n_rows % RPW == 0`.
+// y[r][n] = sum_k x[r][k] * w[n][k], `x` in the planes, for the rows that
+// are the `block`-th block's of n_rows / (MUSE_IWARPS * RPW). Block:
+// MUSE_IWARPS warps. `n_rows % RPW == 0`. The entries are in
+// `gemv_entries.cuh`; `nemo/stack.cuh` has others.
 template <int R, int RPW>
 __device__ __forceinline__ void muse_gemv_q4k_impl(
     const unsigned char* __restrict__ w, const signed char* __restrict__ xh,
     const unsigned char* __restrict__ xm, const unsigned char* __restrict__ xl,
     const float* __restrict__ xd, const float* __restrict__ xs, float* __restrict__ y, int n_rows,
-    int k) {
+    int k, int block) {
     const int lane = threadIdx.x & 31;
-    const int n0 = (blockIdx.x * MUSE_IWARPS + (threadIdx.x >> 5)) * RPW;
+    const int n0 = (block * MUSE_IWARPS + (threadIdx.x >> 5)) * RPW;
     if (n0 >= n_rows) return;
     const int nsb = k >> 8, nb = k >> 5;
     // Sub-blocks `2 j4` and the next; of each, elements `4 c ..` and the
@@ -173,13 +174,13 @@ __device__ __forceinline__ void muse_stage_store(const uint4 (&st)[MuseStage<R>:
 
 template <int R, int RPW>
 __device__ __forceinline__ void muse_gemv_q4k_staged_impl(
+    unsigned char (*sx)[R * MUSE_XROW],
     const unsigned char* __restrict__ w, const signed char* __restrict__ xh,
     const unsigned char* __restrict__ xm, const unsigned char* __restrict__ xl,
     const float* __restrict__ xd, const float* __restrict__ xs, float* __restrict__ y, int n_rows,
-    int k) {
-    __shared__ __align__(16) unsigned char sx[2][R * MUSE_XROW];
+    int k, int block) {
     const int lane = threadIdx.x & 31;
-    const int n0 = (blockIdx.x * MUSE_IWARPS + (threadIdx.x >> 5)) * RPW;
+    const int n0 = (block * MUSE_IWARPS + (threadIdx.x >> 5)) * RPW;
     // Every warp takes the barriers, whether or not it has rows.
     const bool active = n0 < n_rows;
     const int nsb = k >> 8, trips = k >> 9;
@@ -268,36 +269,6 @@ __device__ __forceinline__ void muse_gemv_q4k_staged_impl(
         }
 }
 
-// `R` rows of activations, `RPW` output rows a warp; the launcher's
-// `GEMV_TILES` names the pairs. A wider tile shares a trip's activation
-// loads among more rows and holds more weights in flight: at one row four
-// is fastest (30.1 ms a step, against 33.5 at two and 32.6 at eight), past
-// it eight (37.3 ms a step at three rows, against 51.0 at four).
-#define MUSE_GEMV_I22(R, RPW)                                                                    \
-    extern "C" __global__ void __launch_bounds__(MUSE_IWARPS * 32)                               \
-        muse_gemv_q4k_r##R##_w##RPW(const unsigned char* w, const signed char* xh,               \
-                                    const unsigned char* xm, const unsigned char* xl,            \
-                                    const float* xd, const float* xs, float* y, int n_rows,      \
-                                    int k) {                                                     \
-        muse_gemv_q4k_impl<R, RPW>(w, xh, xm, xl, xd, xs, y, n_rows, k);                         \
-    }
-#define MUSE_GEMV_STAGED(R, RPW)                                                                 \
-    extern "C" __global__ void __launch_bounds__(MUSE_IWARPS * 32)                               \
-        muse_gemv_q4k_r##R##_w##RPW##_staged(const unsigned char* w, const signed char* xh,      \
-                                             const unsigned char* xm, const unsigned char* xl,   \
-                                             const float* xd, const float* xs, float* y,         \
-                                             int n_rows, int k) {                                \
-        muse_gemv_q4k_staged_impl<R, RPW>(w, xh, xm, xl, xd, xs, y, n_rows, k);                  \
-    }
-MUSE_GEMV_STAGED(1, 4)
-MUSE_GEMV_I22(2, 8)
-MUSE_GEMV_I22(3, 8)
-MUSE_GEMV_I22(4, 8)
-MUSE_GEMV_I22(5, 8)
-MUSE_GEMV_I22(6, 8)
-MUSE_GEMV_I22(7, 8)
-MUSE_GEMV_I22(8, 8)
-
 // ---------------------------------------------------------------------------
 // The same product over IQ4_XS, its indices in sequence order (`iq4.cuh`).
 //
@@ -342,9 +313,9 @@ template <int R, int RPW>
 __device__ __forceinline__ void muse_gemv_iq4_impl(
     const unsigned char* __restrict__ w, const signed char* __restrict__ xh,
     const unsigned char* __restrict__ xm, const unsigned char* __restrict__ xl,
-    const float* __restrict__ xd, float* __restrict__ y, int n_rows, int k) {
+    const float* __restrict__ xd, float* __restrict__ y, int n_rows, int k, int block) {
     const int lane = threadIdx.x & 31;
-    const int n0 = (blockIdx.x * MUSE_IWARPS + (threadIdx.x >> 5)) * RPW;
+    const int n0 = (block * MUSE_IWARPS + (threadIdx.x >> 5)) * RPW;
     if (n0 >= n_rows) return;
     const int nsb = k >> 8, nb = k >> 5;
     const int j = (lane & 15) >> 1, hh = lane & 1;
@@ -387,13 +358,13 @@ __device__ __forceinline__ void muse_gemv_iq4_impl(
 // them (the sums too, unread). `k % 512 == 0`.
 template <int R, int RPW>
 __device__ __forceinline__ void muse_gemv_iq4_staged_impl(
+    unsigned char (*sx)[R * MUSE_XROW],
     const unsigned char* __restrict__ w, const signed char* __restrict__ xh,
     const unsigned char* __restrict__ xm, const unsigned char* __restrict__ xl,
     const float* __restrict__ xd, const float* __restrict__ xs, float* __restrict__ y, int n_rows,
-    int k) {
-    __shared__ __align__(16) unsigned char sx[2][R * MUSE_XROW];
+    int k, int block) {
     const int lane = threadIdx.x & 31;
-    const int n0 = (blockIdx.x * MUSE_IWARPS + (threadIdx.x >> 5)) * RPW;
+    const int n0 = (block * MUSE_IWARPS + (threadIdx.x >> 5)) * RPW;
     const bool active = n0 < n_rows;
     const int nsb = k >> 8, trips = k >> 9;
     const int j = (lane & 15) >> 1, hh = lane & 1;
@@ -443,29 +414,3 @@ __device__ __forceinline__ void muse_gemv_iq4_staged_impl(
             if (lane == 0) y[(long long)r * n_rows + n0 + a] = v;
         }
 }
-
-// The Q4_K entries' arguments, the sums unread.
-#define MUSE_GEMV_IQ4(R, RPW)                                                                    \
-    extern "C" __global__ void __launch_bounds__(MUSE_IWARPS * 32)                               \
-        muse_gemv_iq4_r##R##_w##RPW(const unsigned char* w, const signed char* xh,               \
-                                    const unsigned char* xm, const unsigned char* xl,            \
-                                    const float* xd, const float* xs, float* y, int n_rows,      \
-                                    int k) {                                                     \
-        muse_gemv_iq4_impl<R, RPW>(w, xh, xm, xl, xd, y, n_rows, k);                             \
-    }
-#define MUSE_GEMV_IQ4_STAGED(R, RPW)                                                             \
-    extern "C" __global__ void __launch_bounds__(MUSE_IWARPS * 32)                               \
-        muse_gemv_iq4_r##R##_w##RPW##_staged(const unsigned char* w, const signed char* xh,      \
-                                             const unsigned char* xm, const unsigned char* xl,   \
-                                             const float* xd, const float* xs, float* y,         \
-                                             int n_rows, int k) {                                \
-        muse_gemv_iq4_staged_impl<R, RPW>(w, xh, xm, xl, xd, xs, y, n_rows, k);                  \
-    }
-MUSE_GEMV_IQ4_STAGED(1, 4)
-MUSE_GEMV_IQ4(2, 8)
-MUSE_GEMV_IQ4(3, 8)
-MUSE_GEMV_IQ4(4, 8)
-MUSE_GEMV_IQ4(5, 8)
-MUSE_GEMV_IQ4(6, 8)
-MUSE_GEMV_IQ4(7, 8)
-MUSE_GEMV_IQ4(8, 8)

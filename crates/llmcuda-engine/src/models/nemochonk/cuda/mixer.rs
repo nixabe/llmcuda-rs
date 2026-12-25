@@ -155,12 +155,17 @@ impl MixerPass {
         };
         let (stream, model, rows) = (p.stream, p.model, p.rows);
         let to = &self.recurrent;
-        p.run(&w.q, x, &to.q)?;
-        p.run(&w.k, x, &to.k)?;
-        p.run(&w.v, x, &to.v)?;
-        p.run(&w.gate, x, &to.gate)?;
-        p.run(&w.alpha, x, &to.alpha)?;
-        p.run(&w.beta, x, &to.beta)?;
+        p.run_all(
+            x,
+            &[
+                (&w.q, &to.q),
+                (&w.k, &to.k),
+                (&w.v, &to.v),
+                (&w.gate, &to.gate),
+                (&w.alpha, &to.alpha),
+                (&w.beta, &to.beta),
+            ],
+        )?;
         let k = &model.nemo_kernels;
         let mut read = p.get(&self.read);
         k.delta(
@@ -231,10 +236,16 @@ impl MixerPass {
             return Err(err("a pass past the end of the caches"));
         }
         let to = &self.attention;
-        p.run(&w.q, x, &to.q)?;
-        p.run(&w.k, x, &to.k)?;
-        p.run(&w.v, x, &to.v)?;
-        p.run(&w.index_k, x, &to.index_k)?;
+        p.run_all(
+            x,
+            &[
+                (&w.q, &to.q),
+                (&w.k, &to.k),
+                (&w.v, &to.v),
+                (&w.index_k, &to.index_k),
+                (&w.index_weight, &to.index_weight),
+            ],
+        )?;
         let q16 = p.get(&to.q16);
         let q16_at = Cuda::address(&*q16, stream).raw();
         let from = (first * row.bytes()) as u64;
@@ -327,7 +338,6 @@ impl MixerPass {
         }
         let to = &self.attention;
         p.run(&w.index_q, &self.index_in, &to.index_q)?;
-        p.run(&w.index_weight, x, &to.index_weight)?;
         let scale = 1.0 / ((INDEX_HEADS * INDEX_DIM) as f32).sqrt();
         // SAFETY: `index` is this sequence's index keys, written up to
         // `at.first + at.rows` by the caller.

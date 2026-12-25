@@ -25,8 +25,16 @@ struct NemoRead {
     float w[3];
     int pad;
     const float* norm;    // null for no read
-    unsigned short* o16;  // either may be null
+    unsigned short* o16;  // each may be null
     float* o32;
+    signed char* q_hi;  // the GEMV's planes (`muse_q22_put`), all or none
+    unsigned char *q_mid, *q_lo;
+    float *q_d, *q_sum;
+    __device__ __forceinline__ void put(long long at, float y) const {
+        if (o16) o16[at] = muse_f2h(y);
+        if (o32) o32[at] = y;
+        MUSE_Q22_PUT(at, y);
+    }
 };
 struct NemoWrite {
     float mix[9];
@@ -37,7 +45,8 @@ struct NemoWrite {
 // residual streams `h` `[rows][3][n]`:
 //   h[s] = sum_t mix[s][t] h[t] + w[s] (u + u2)
 // and then, for each of two readers, rms_norm(sum_s r[s] h[s], norm, eps)
-// into binary16 and/or fp32. `u2` may be null; so may `u`, for no write.
+// into binary16, fp32 and/or the GEMV's planes, for which `n` is a multiple
+// of 32. `u2` may be null; so may `u`, for no write.
 extern "C" __global__ void __launch_bounds__(NEMO_THREADS) nemo_step(
     float* __restrict__ h, const float* __restrict__ u, const float* __restrict__ u2,
     const NemoWrite wr, const NemoRead r0, const NemoRead r1, int n, float eps) {
@@ -74,9 +83,7 @@ extern "C" __global__ void __launch_bounds__(NEMO_THREADS) nemo_step(
         for (int i = 0; i < NEMO_PER; ++i) {
             const int e = threadIdx.x + i * NEMO_THREADS;
             if (e >= n) continue;
-            const float y = (a[i] * scale) * r0.norm[e];
-            if (r0.o16) r0.o16[base + e] = muse_f2h(y);
-            if (r0.o32) r0.o32[base + e] = y;
+            r0.put(base + e, (a[i] * scale) * r0.norm[e]);
         }
     }
     if (r1.norm) {
@@ -86,9 +93,7 @@ extern "C" __global__ void __launch_bounds__(NEMO_THREADS) nemo_step(
         for (int i = 0; i < NEMO_PER; ++i) {
             const int e = threadIdx.x + i * NEMO_THREADS;
             if (e >= n) continue;
-            const float y = (b[i] * scale) * r1.norm[e];
-            if (r1.o16) r1.o16[base + e] = muse_f2h(y);
-            if (r1.o32) r1.o32[base + e] = y;
+            r1.put(base + e, (b[i] * scale) * r1.norm[e]);
         }
     }
 }

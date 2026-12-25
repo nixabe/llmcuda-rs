@@ -108,6 +108,9 @@ pub enum GgmlType {
     Iq1M = 29,
     /// Brain float 16: truncated fp32 mantissa. Block size 1.
     Bf16 = 30,
+    /// MXFP4: 32-element blocks of 4-bit E2M1 values under one E8M0 byte, a
+    /// power of two (ggml's `block_mxfp4`).
+    Mxfp4 = 39,
     /// NVFP4: 64-element blocks of 4-bit E2M1 values, with one unsigned
     /// E4M3 scale byte per 16-element sub-block (ggml's `block_nvfp4`).
     Nvfp4 = 40,
@@ -121,7 +124,13 @@ impl GgmlType {
     pub const fn block_size(self) -> u64 {
         match self {
             Self::F32 | Self::F16 | Self::Bf16 => 1,
-            Self::Q4_0 | Self::Q4_1 | Self::Q5_0 | Self::Q5_1 | Self::Q8_0 | Self::Iq4Nl => 32,
+            Self::Q4_0
+            | Self::Q4_1
+            | Self::Q5_0
+            | Self::Q5_1
+            | Self::Q8_0
+            | Self::Iq4Nl
+            | Self::Mxfp4 => 32,
             Self::Q2K
             | Self::Q3K
             | Self::Q4K
@@ -164,6 +173,7 @@ impl GgmlType {
             Self::Iq2S => 82,
             Self::Iq4Nl => 18,
             Self::Iq4Xs => 136,
+            Self::Mxfp4 => 17,
             Self::Nvfp4 => 36,
             Self::Q2_0 => 18,
         }
@@ -194,6 +204,7 @@ impl GgmlType {
             Self::Iq4Nl => "iq4_nl",
             Self::Iq4Xs => "iq4_xs",
             Self::Bf16 => "bf16",
+            Self::Mxfp4 => "mxfp4",
             Self::Nvfp4 => "nvfp4",
             Self::Q2_0 => "q2_0",
         }
@@ -246,6 +257,7 @@ impl TryFrom<i32> for GgmlType {
             23 => Ok(Self::Iq4Xs),
             29 => Ok(Self::Iq1M),
             30 => Ok(Self::Bf16),
+            39 => Ok(Self::Mxfp4),
             40 => Ok(Self::Nvfp4),
             42 => Ok(Self::Q2_0),
             other => Err(GgufError::UnsupportedGgmlType(other)),

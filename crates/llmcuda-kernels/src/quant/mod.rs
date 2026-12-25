@@ -80,7 +80,8 @@ pub use low_bit::{
     dequantize_row_q5_0, dequantize_row_q5_1, half_row_iq2_s, iq2_s_codes, q3_k_scales,
 };
 pub use nvfp4::{
-    BLOCK_NVFP4_BYTES, NVFP4_VALUES, QK_NVFP4, QK_NVFP4_SUB, dequantize_row_nvfp4, nvfp4_scale,
+    BLOCK_MXFP4_BYTES, BLOCK_NVFP4_BYTES, NVFP4_VALUES, QK_MXFP4, QK_NVFP4, QK_NVFP4_SUB,
+    dequantize_row_mxfp4, dequantize_row_nvfp4, mxfp4_scale, nvfp4_scale,
 };
 pub use quantize_k::{quantize_q4_k, quantize_q5_k, quantize_q6_k};
 pub use rows::{

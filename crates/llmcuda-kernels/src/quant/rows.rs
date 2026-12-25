@@ -17,7 +17,7 @@ use super::low_bit::{
     dequantize_row_q2_k, dequantize_row_q3_k, dequantize_row_q4_1, dequantize_row_q5_0,
     dequantize_row_q5_1,
 };
-use super::nvfp4::dequantize_row_nvfp4;
+use super::nvfp4::{dequantize_row_mxfp4, dequantize_row_nvfp4};
 
 /// A block's bytes were the wrong length for its format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,6 +219,7 @@ pub fn dequantize_tensor(
         GgmlType::Q4K => dequantize_row_q4_k(bytes),
         GgmlType::Q5K => dequantize_row_q5_k(bytes),
         GgmlType::Q6K => dequantize_row_q6_k(bytes),
+        GgmlType::Mxfp4 => dequantize_row_mxfp4(bytes),
         GgmlType::Nvfp4 => dequantize_row_nvfp4(bytes),
         GgmlType::Iq2S => dequantize_row_iq2_s(bytes),
         GgmlType::Q2_0 => dequantize_row_q2_0(bytes),

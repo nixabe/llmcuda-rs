@@ -188,14 +188,30 @@ fn the_router_picks_the_reference_s_experts() {
         return;
     };
     let mut rng = Xorshift64Star::new(53);
-    let (rows, n, used, scale) = (64, 512, 10, 3.16);
+    let (rows, n, scale) = (64, 512, 3.16);
     let mut logits = rng.vec_f32(rows * n, -8.0, 4.0);
     // Rows of few distinct logits, so ties decide; one all equal.
     for v in &mut logits[..8 * n] {
         *v = v.round();
     }
     logits[8 * n..9 * n].fill(0.5);
-    for (tied, on_logits) in [(false, false), (false, true), (true, false)] {
+    // Rows whose best are side by side, and rows of a slope.
+    for (r, row) in logits[9 * n..13 * n].chunks_mut(n).enumerate() {
+        row[100 * r..][..40].iter_mut().for_each(|v| *v += 12.0);
+    }
+    for (i, v) in logits[13 * n..15 * n].iter_mut().enumerate() {
+        let i = i as f32 / n as f32;
+        *v = if i < 1.0 { i } else { 2.0 - i };
+    }
+    let cases = [
+        (10, false, false),
+        (10, false, true),
+        (10, true, false),
+        (1, false, false),
+        (16, true, true),
+        (32, false, false),
+    ];
+    for (used, tied, on_logits) in cases {
         let bias = if tied {
             vec![0.0; n]
         } else {

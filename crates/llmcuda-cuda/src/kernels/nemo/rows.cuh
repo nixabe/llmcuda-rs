@@ -127,52 +127,73 @@ extern "C" __global__ void nemo_act(const float* __restrict__ x, unsigned short*
 // logit + bias), best first, the lower index among equals; each weighed by
 // its unbiased sigmoid over their sum, times `scale`. A block a row, a
 // thread an expert.
-extern "C" __global__ void __launch_bounds__(512) nemo_route(
+//
+// As many warps as there are places each have an expert no worse than the
+// last of those warps' best, so what is worse than that is not among the
+// picks: only the rest, a few dozen, are ranked against each other.
+#define NR_WARPS 16
+extern "C" __global__ void __launch_bounds__(NR_WARPS * 32) nemo_route(
     const float* __restrict__ logits, const float* __restrict__ bias, int* __restrict__ ids,
     float* __restrict__ weights, int n, int used, float scale, int on_logits) {
-    __shared__ float key[512];
-    __shared__ int best[16];
-    __shared__ float prob[512];
+    __shared__ float key[NR_WARPS * 32], prob[NR_WARPS * 32], best[NR_WARPS], floor_;
+    __shared__ short id[NR_WARPS * 32];
+    __shared__ int count[NR_WARPS];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const long long row = blockIdx.x;
-    float mine = __int_as_float(0xff800000);
+    const float none = __int_as_float(0xff800000);
+    float mine = none, p = 0.0f;
     if (t < n) {
         const float x = logits[row * n + t];
-        const float p = 1.0f / (1.0f + expf(-x));
-        prob[t] = p;
+        p = 1.0f / (1.0f + expf(-x));
         mine = (on_logits ? x : p) + bias[t];
     }
-    key[t] = mine;
-    __syncthreads();
-    float sum = 0.0f;
-    for (int u = 0; u < used; ++u) {
-        // The warp's best, then the block's, comparing (key, -index).
-        float bk = mine;
-        int bi = t;
+    float top = mine;
 #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) {
-            const float ok = __shfl_xor_sync(0xffffffff, bk, o);
-            const int oi = __shfl_xor_sync(0xffffffff, bi, o);
-            if (ok > bk || (ok == bk && oi < bi)) { bk = ok; bi = oi; }
-        }
-        if (lane == 0) best[warp] = bi;
-        __syncthreads();
-        int top = best[0];
-#pragma unroll
-        for (int w = 1; w < 16; ++w)
-            if (key[best[w]] > key[top]) top = best[w];
-        __syncthreads();
-        if (t == top) {
-            mine = __int_as_float(0xff800000);
-            key[t] = mine;
-        }
-        sum += prob[top];
-        if (t == 0) ids[row * used + u] = top;
-        __syncthreads();
-    }
-    sum = fmaxf(sum, 6.103515625e-5f);
+    for (int o = 16; o > 0; o >>= 1) top = fmaxf(top, __shfl_xor_sync(0xffffffff, top, o));
+    if (lane == 0) best[warp] = top;
+    if (t == 0) floor_ = none;
+    // A NaN is never picked: what it leaves unpicked is still an expert.
     if (t < used) {
-        const int e = ids[row * used + t];
-        weights[row * used + t] = prob[e] / sum * scale;
+        ids[row * used + t] = t;
+        prob[t] = 0.0f;
+    }
+    __syncthreads();
+    if (t < NR_WARPS) {
+        const float b = best[t];
+        int over = 0;
+#pragma unroll
+        for (int w = 0; w < NR_WARPS; ++w) over += best[w] > b || (best[w] == b && w < t);
+        if (over == used - 1) floor_ = b;
+    }
+    __syncthreads();
+    const bool in = t < n && mine >= floor_;
+    const unsigned ins = __ballot_sync(0xffffffff, in);
+    if (lane == 0) count[warp] = __popc(ins);
+    __syncthreads();
+    int at = __popc(ins & ((1u << lane) - 1)), all = 0;
+#pragma unroll
+    for (int w = 0; w < NR_WARPS; ++w) {
+        if (w < warp) at += count[w];
+        all += count[w];
+    }
+    if (in) {
+        key[at] = mine;
+        id[at] = (short)t;
+    }
+    __syncthreads();
+    if (in) {
+        int rank = 0;
+        for (int i = 0; i < all && rank < used; ++i)
+            rank += key[i] > mine || (key[i] == mine && id[i] < t);
+        if (rank < used) {
+            ids[row * used + rank] = t;
+            prob[rank] = p;
+        }
+    }
+    __syncthreads();
+    if (t < used) {
+        float sum = 0.0f;
+        for (int u = 0; u < used; ++u) sum += prob[u];
+        weights[row * used + t] = prob[t] / fmaxf(sum, 6.103515625e-5f) * scale;
     }
 }

@@ -238,16 +238,18 @@ pub(crate) fn cache(model: &ModelConfig) -> Checked<CacheConfig> {
         model.kv_cache.v,
         model.kv_cache_bytes_per_token() as f64 / 1024.0
     );
-    info!(
-        "                 GDN retention R = {} tokens → {:.2} MiB/snapshot",
-        cache.gdn_retention_interval(),
-        cache.gdn_page_bytes() as f64 / (1024.0 * 1024.0)
-    );
-    info!(
-        "                 snapshot:KV ratio {:.2} over one retention interval",
-        cache.snapshot_to_kv_ratio()
-    );
-    info!("                 (capacity is reported per group and never summed)");
+    if model.num_gdn_layers() > 0 {
+        info!(
+            "                 GDN retention R = {} tokens → {:.2} MiB/snapshot",
+            cache.gdn_retention_interval(),
+            cache.gdn_page_bytes() as f64 / (1024.0 * 1024.0)
+        );
+        info!(
+            "                 snapshot:KV ratio {:.2} over one retention interval",
+            cache.snapshot_to_kv_ratio()
+        );
+        info!("                 (capacity is reported per group and never summed)");
+    }
     Ok(cache)
 }
 

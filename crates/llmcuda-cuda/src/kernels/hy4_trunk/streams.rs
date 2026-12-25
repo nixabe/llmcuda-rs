@@ -26,8 +26,8 @@ pub struct Gate {
 pub enum Output<'a> {
     Whole(&'a CudaSlice<f32>),
     /// This card's part of it: the turn sums it over the cards first, and
-    /// leaves the sum there. For up to [`SPREAD_ROWS`] positions whose next
-    /// block is read, by [`TrunkKernels::joined`].
+    /// leaves the sum there. For up to [`SPREAD_ROWS`] positions, by
+    /// [`TrunkKernels::joined`].
     Part(&'a mut CudaSlice<f32>, Joint),
 }
 
@@ -66,14 +66,21 @@ const PART: usize = 128;
 /// `streams.cuh`.
 const PART_SUMS: usize = 32;
 
-/// What a spread turn's first launch leaves for its second.
-pub struct TurnScratch(CudaSlice<f32>);
+/// Where the blocks of a spread turn leave their sums for one another, and
+/// the number of the last launch that did, which its sums carry.
+pub struct TurnScratch {
+    sums: CudaSlice<u64>,
+    number: u32,
+}
 
 impl TurnScratch {
     /// Room for hidden states of `n`.
     pub fn new(stream: &Arc<CudaStream>, n: usize) -> Res<Self> {
         let sums = SPREAD_ROWS * n.div_ceil(PART) * PART_SUMS;
-        Ok(Self(Cuda::alloc_zeros(stream, sums)?))
+        Ok(Self {
+            sums: Cuda::alloc_zeros(stream, sums)?,
+            number: 0,
+        })
     }
 }
 
@@ -90,7 +97,7 @@ impl TrunkKernels {
         &self,
         stream: &Arc<CudaStream>,
         streams: &mut CudaSlice<f32>,
-        write: Option<Write<'_>>,
+        mut write: Option<Write<'_>>,
         read: Option<Read<'_>>,
         n: usize,
         positions: usize,
@@ -132,66 +139,40 @@ impl TrunkKernels {
         let (gate_eps, magnitude) = read
             .as_ref()
             .map_or((0.0, 0.0), |r| (r.gate_eps, r.magnitude));
-        let spread = positions <= SPREAD_ROWS && read.is_some();
+        let spread = positions <= SPREAD_ROWS;
         let null = &self.null;
-        let mut write = write;
-        if let (true, Some(r)) = (spread, &read) {
-            let blocks = n.div_ceil(PART);
-            let sums = positions * blocks * PART_SUMS;
-            need("turn scratch", sums, scratch.0.len())?;
-            let mut joint = None;
-            let kernel = match &write {
-                Some(Write {
-                    output: Output::Part(_, j),
-                    ..
-                }) => {
-                    joint = Some(*j);
-                    if PART != JOINT_THREADS || positions * blocks > JOINT_BLOCKS {
-                        return Err(TrunkError::Shape("an output in parts of fewer blocks"));
-                    }
-                    let kernel = self.turn_sums_joint.as_ref();
-                    kernel.ok_or(TrunkError::Shape("kernels made without the other cards"))?
-                }
-                _ => &self.turn_sums,
-            };
-            let mut l = Cuda::launch(stream, kernel);
-            l.arg(&*streams);
-            match &mut write {
-                Some(w) => {
-                    match &mut w.output {
-                        Output::Whole(o) => l.arg(*o),
-                        Output::Part(o, _) => l.arg(&mut **o),
-                    };
-                    l.arg(w.norm).arg(w.weights)
-                }
-                None => l.arg(null).arg(null).arg(null),
-            };
-            l.arg(&r.gate.mix).arg(&mut scratch.0);
-            l.arg(&n_i).arg(&gates_i);
-            if let Some(joint) = &joint {
-                l.arg(joint);
-            }
-            // SAFETY: a row of blocks a position below `positions`, whose
-            // threads leave out channels past `n`, inside the lengths checked
-            // above; a null output is not read. An output in parts has as
-            // many blocks as `joint.cuh` allows, and the caller launches the
-            // same turn on every card.
-            unsafe { l.launch(grid(blocks, positions, PART as u32)) }?;
-        } else if let Some(Write {
-            output: Output::Part(..),
+        let blocks = n.div_ceil(PART);
+        let mut joint = None;
+        if let Some(Write {
+            output: Output::Part(_, j),
             ..
         }) = &write
         {
-            return Err(TrunkError::Shape("an output in parts in a spread turn"));
+            if !spread || PART != JOINT_THREADS || positions * blocks > JOINT_BLOCKS {
+                return Err(TrunkError::Shape(
+                    "an output in parts in a spread turn of few blocks",
+                ));
+            }
+            joint = Some(*j);
         }
-        let kernel = if spread { &self.turn_parts } else { &self.turn };
+        if spread {
+            let sums = positions * blocks * PART_SUMS;
+            need("turn scratch", sums, scratch.sums.len())?;
+            scratch.number = scratch.number.wrapping_add(1);
+        }
+        let missing = TrunkError::Shape("kernels made without the other cards");
+        let kernel = match (spread, joint) {
+            (false, _) => &self.turn,
+            (true, None) => &self.turn_spread,
+            (true, Some(_)) => self.turn_joint.as_ref().ok_or(missing)?,
+        };
         let mut l = Cuda::launch(stream, kernel);
         l.arg(streams);
-        match &write {
+        match &mut write {
             Some(w) => {
-                match &w.output {
+                match &mut w.output {
                     Output::Whole(o) => l.arg(*o),
-                    Output::Part(o, _) => l.arg(&**o),
+                    Output::Part(o, _) => l.arg(&mut **o),
                 };
                 l.arg(w.norm).arg(w.weights)
             }
@@ -199,10 +180,8 @@ impl TrunkKernels {
         };
         match read {
             Some(r) => {
-                if !spread {
-                    l.arg(&r.gate.mix);
-                }
-                l.arg(&r.gate.base).arg(&r.gate.scale).arg(r.norm);
+                l.arg(&r.gate.mix).arg(&r.gate.base);
+                l.arg(&r.gate.scale).arg(r.norm);
                 match r.input.full {
                     Some(b) => l.arg(b),
                     None => l.arg(null),
@@ -223,20 +202,28 @@ impl TrunkKernels {
             }
         }
         if spread {
-            l.arg(&scratch.0);
+            l.arg(&mut scratch.sums).arg(&scratch.number);
         }
         l.arg(&n_i)
             .arg(&gates_i)
             .arg(&eps)
             .arg(&gate_eps)
             .arg(&magnitude);
+        if let Some(joint) = &joint {
+            l.arg(joint);
+        }
         let blocks = match spread {
-            true => grid(n.div_ceil(PART), positions, PART as u32),
+            true => grid(blocks, positions, PART as u32),
             false => grid(positions, 1, ROW_THREADS),
         };
-        // SAFETY: a block, or a row of them, a position below `positions`, inside the lengths
+        // SAFETY: a block, or a row of them, a position below `positions`,
+        // whose threads leave out channels past `n`, inside the lengths
         // checked above; the kernel leaves out what a null pointer stands
-        // for, and writes no weights for a gate of one half.
+        // for, and writes no weights for a gate of one half. A spread turn's
+        // blocks wait for one another, and a processor has room for several
+        // times as many. An output in parts has as many blocks as
+        // `joint.cuh` allows, and the caller launches the same turn on every
+        // card.
         unsafe { l.launch(blocks) }?;
         Ok(())
     }

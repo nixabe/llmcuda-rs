@@ -70,7 +70,6 @@ impl Card<'_> {
     /// nothing read from them yet.
     pub fn end(&mut self, owed: Owed<'_>, layer: usize) -> Res<()> {
         let written = owed.is_some();
-        self.sum()?;
         self.turn(owed, None)?;
         if written {
             let width = self.hy.streams as usize * self.hidden;
@@ -85,7 +84,7 @@ impl Card<'_> {
         if owed.is_none() && next.is_none() {
             return Ok(());
         }
-        let joint = self.joint(next.is_some())?;
+        let joint = self.joint()?;
         let s = &mut *self.s;
         let [current, following] = &mut s.gates;
         let reads = next.is_some();
@@ -121,7 +120,7 @@ impl Card<'_> {
 
     /// The last write, and the head's read.
     pub fn head_turn(&mut self, owed: Owed<'_>, head: &HeadWeights) -> Res<()> {
-        let joint = self.joint(true)?;
+        let joint = self.joint()?;
         let s = &mut *self.s;
         self.kernels
             .trunk
@@ -448,9 +447,9 @@ impl Card<'_> {
     }
 
     /// What the next turn sums the output with if it is still in parts. A
-    /// turn that cannot has it summed here.
-    fn joint(&mut self, reads: bool) -> Res<Option<Joint>> {
-        if self.apart && reads && self.rows <= SPREAD_ROWS {
+    /// wide pass has it summed here.
+    fn joint(&mut self) -> Res<Option<Joint>> {
+        if self.apart && self.rows <= SPREAD_ROWS {
             self.apart = false;
             return Ok(self.rank.comm.joint()?);
         }

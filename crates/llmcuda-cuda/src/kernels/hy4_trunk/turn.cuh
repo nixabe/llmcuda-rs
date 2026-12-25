@@ -14,11 +14,17 @@
 //   |sum_s g_s (x_s + u w_s p)|^2
 //       = sum_st g_s g_t (x_s . x_t + 2 u w_s (x_t . p) + u^2 w_s w_t p . p)
 //
-// `h4_turn_sums` takes those sums, a row of them a block, and `h4_turn_parts`
-// adds the rows up, in one fixed order, and writes.
+// A block takes those sums over its channels and leaves a row of them for the
+// others, adds everybody's rows up, in one fixed order, and writes: it has
+// the streams in its registers still. A row is there once its words carry the
+// launch's number, which is how long a block waits. So every block has to be
+// on the card at once: SPREAD_ROWS rows of 24 blocks of 128 threads are a few
+// a processor.
 
 #define H4_PART 128  // channels, and threads, a block
 #define H4_PART_WARPS (H4_PART / 32)
+// Rows of a position's sums a warp adds up: of up to 4,096 channels.
+#define H4_PART_ROWS (4096 / H4_PART / H4_PART_WARPS)
 // Sums a block: `mix . x` by gate, `mix . w p` by gate, `x_s . x_t` for
 // s <= t, `x_s . p`, `p . p`, and the output with itself.
 #define H4_SUM_X 0
@@ -44,7 +50,7 @@ __device__ __forceinline__ float h4_warp_sums(float (&v)[32]) {
     return v[0];
 }
 
-// Where the first launch has the output from: `o`, or the sum of every card's
+// Where a turn has the output from: `o`, or the sum of every card's
 // `o`, which it does on the way (`joint.cuh`) and leaves there.
 struct H4Whole {
     typedef const float* output;
@@ -65,11 +71,15 @@ struct H4Joint {
 #endif
 
 template <class FROM>
-__device__ __forceinline__ void h4_turn_sums_body(
-    const FROM& from, const float* __restrict__ streams, typename FROM::output o,
+__device__ __forceinline__ void h4_turn_spread_body(
+    const FROM& from, float* __restrict__ streams, typename FROM::output o,
     const float* __restrict__ o_norm, const float* __restrict__ w_in,
-    const float* __restrict__ mix, float* __restrict__ sums, int n, int gates) {
-    __shared__ float sh[H4_PART_WARPS * 32];
+    const float* __restrict__ mix, const float* __restrict__ base,
+    const float* __restrict__ scale, const float* __restrict__ norm, float* __restrict__ out32,
+    unsigned short* __restrict__ out16, float* __restrict__ w_out,
+    volatile unsigned long long* sums, unsigned int number, int n, int gates, float eps,
+    float gate_eps, float magnitude) {
+    __shared__ float sh[(H4_PART_WARPS + 1) * 32];
     const int t = blockIdx.y, c = blockIdx.x * H4_PART + threadIdx.x;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const bool in = c < n;
@@ -77,30 +87,37 @@ __device__ __forceinline__ void h4_turn_sums_body(
     const float mine = in && o ? o[at_o] : 0.0f;
     from.send(mine);
     // All that is read is on its way before anything is waited for.
-    float x[H4_STREAMS], w[H4_STREAMS], v[32], m[2 * H4_STREAMS][H4_STREAMS];
+    float x[H4_STREAMS], w0[H4_STREAMS], v[32], m[2 * H4_STREAMS][H4_STREAMS];
     #pragma unroll
     for (int s = 0; s < H4_STREAMS; ++s) {
         x[s] = in ? streams[((long long)t * H4_STREAMS + s) * n + c] : 0.0f;
-        w[s] = o ? w_in[t * H4_STREAMS + s] : 0.0f;
+        w0[s] = o ? w_in[t * H4_STREAMS + s] : 0.0f;
     }
-    const float norm = in && o ? o_norm[c] : 0.0f;
+    const float weight = in && o ? o_norm[c] : 0.0f, weight_in = in && norm ? norm[c] : 0.0f;
     #pragma unroll
     for (int g = 0; g < 2 * H4_STREAMS; ++g) {
         #pragma unroll
         for (int s = 0; s < H4_STREAMS; ++s)
             m[g][s] = in && g < gates ? mix[((long long)g * H4_STREAMS + s) * n + c] : 0.0f;
     }
+    float bases[2 * H4_STREAMS], scales[2];
+    #pragma unroll
+    for (int g = 0; g < 2 * H4_STREAMS; ++g) bases[g] = g < gates ? base[g] : 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) scales[i] = i * H4_STREAMS < gates ? scale[i] : 0.0f;
     float raw;
-    if (!from.take(mine, &raw)) return;
+    // Without the others' parts the pass has failed, and the card's other
+    // blocks wait for this one all the same.
+    if (!from.take(mine, &raw)) raw = mine;
     if (in && o) from.keep(o, at_o, raw);
-    const float p = raw * norm;
+    const float p = raw * weight;
     #pragma unroll
     for (int g = 0; g < 2 * H4_STREAMS; ++g) {
         float with_x = 0.0f, with_w = 0.0f;
         #pragma unroll
         for (int s = 0; s < H4_STREAMS; ++s) {
             with_x += m[g][s] * x[s];
-            with_w += m[g][s] * w[s];
+            with_w += m[g][s] * w0[s];
         }
         v[H4_SUM_X + g] = with_x;
         v[H4_SUM_P + g] = with_w * p;
@@ -117,43 +134,34 @@ __device__ __forceinline__ void h4_turn_sums_body(
     sh[warp * 32 + lane] = h4_warp_sums(v);
     __syncthreads();
     from.done();
+    const int blocks = gridDim.x, mine_at = t * blocks + blockIdx.x;
     if (warp == 0) {
         float sum = 0.0f;
         #pragma unroll
         for (int i = 0; i < H4_PART_WARPS; ++i) sum += sh[i * 32 + lane];
-        sums[((long long)t * gridDim.x + blockIdx.x) * 32 + lane] = sum;
+        sums[(long long)mine_at * 32 + lane] =
+            (unsigned long long)number << 32 | __float_as_uint(sum);
     }
-}
 
-#ifdef H4_JOINT
-extern "C" __global__ void h4_turn_sums_joint(
-    const float* __restrict__ streams, float* __restrict__ o, const float* __restrict__ o_norm,
-    const float* __restrict__ w_in, const float* __restrict__ mix, float* __restrict__ sums,
-    int n, int gates, Joint joint) {
-    const H4Joint from = { JointSum(joint, blockIdx.y * gridDim.x + blockIdx.x) };
-    h4_turn_sums_body(from, streams, o, o_norm, w_in, mix, sums, n, gates);
-}
-#else
-extern "C" __global__ void h4_turn_sums(
-    const float* __restrict__ streams, const float* __restrict__ o,
-    const float* __restrict__ o_norm, const float* __restrict__ w_in,
-    const float* __restrict__ mix, float* __restrict__ sums, int n, int gates) {
-    h4_turn_sums_body(H4Whole(), streams, o, o_norm, w_in, mix, sums, n, gates);
-}
-
-extern "C" __global__ void h4_turn_parts(
-    float* __restrict__ streams, const float* __restrict__ o, const float* __restrict__ o_norm,
-    const float* __restrict__ w_in, const float* __restrict__ base,
-    const float* __restrict__ scale, const float* __restrict__ norm, float* __restrict__ out32,
-    unsigned short* __restrict__ out16, float* __restrict__ w_out,
-    const float* __restrict__ sums, int n, int gates, float eps, float gate_eps,
-    float magnitude) {
-    __shared__ float sh[(H4_PART_WARPS + 1) * 32];
-    const int t = blockIdx.y, c = blockIdx.x * H4_PART + threadIdx.x;
-    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    // A warp takes every fourth block's row, and asks for all of them before
+    // it looks at one.
+    unsigned long long word[H4_PART_ROWS];
+    bool here;
+    do {
+        #pragma unroll
+        for (int i = 0; i < H4_PART_ROWS; ++i) {
+            const int row = warp + i * H4_PART_WARPS;
+            word[i] = row < blocks ? sums[(long long)(t * blocks + row) * 32 + lane]
+                                   : (unsigned long long)number << 32;
+        }
+        here = true;
+        #pragma unroll
+        for (int i = 0; i < H4_PART_ROWS; ++i) here = here && (unsigned int)(word[i] >> 32) == number;
+    } while (!here);
     float sum = 0.0f;
-    for (int i = warp; i < (int)gridDim.x; i += H4_PART_WARPS)
-        sum += sums[((long long)t * gridDim.x + i) * 32 + lane];
+    #pragma unroll
+    for (int i = 0; i < H4_PART_ROWS; ++i) sum += __uint_as_float((unsigned int)word[i]);
+    __syncthreads();
     sh[(warp + 1) * 32 + lane] = sum;
     __syncthreads();
     if (warp == 0) {
@@ -166,11 +174,11 @@ extern "C" __global__ void h4_turn_parts(
     float w[H4_STREAMS], xp[H4_STREAMS], xx[H4_STREAMS][H4_STREAMS];
     const float u = o ? 1.0f / sqrtf(sh[H4_SUM_OO] / n + eps) : 0.0f;
     const float pp = sh[H4_SUM_PP];
-    int at = H4_SUM_XX;
+    at = H4_SUM_XX;
     #pragma unroll
     for (int a = 0; a < H4_STREAMS; ++a) {
         // The weight of `p` in stream `a`.
-        w[a] = o ? u * w_in[t * H4_STREAMS + a] : 0.0f;
+        w[a] = o ? u * w0[a] : 0.0f;
         xp[a] = sh[H4_SUM_XP + a];
         #pragma unroll
         for (int b = a; b < H4_STREAMS; ++b) xx[a][b] = xx[b][a] = sh[at++];
@@ -191,12 +199,12 @@ extern "C" __global__ void h4_turn_parts(
     #pragma unroll
     for (int s = 0; s < H4_STREAMS; ++s) {
         float dot = sh[H4_SUM_X + s] + u * sh[H4_SUM_P + s];
-        g[s] = h4_sigmoid(dot * unit * scale[0] + base[s]) + gate_eps;
+        g[s] = h4_sigmoid(dot * unit * scales[0] + bases[s]) + gate_eps;
     }
     if (gates > H4_STREAMS && blockIdx.x == 0 && threadIdx.x < H4_STREAMS) {
         const int s = threadIdx.x, i = H4_STREAMS + s;
         float dot = sh[H4_SUM_X + i] + u * sh[H4_SUM_P + i];
-        float o_gate = h4_sigmoid(dot * unit * scale[1] + base[i]);
+        float o_gate = h4_sigmoid(dot * unit * scales[1] + bases[i]);
         w_out[t * H4_STREAMS + s] = o_gate * magnitude + gate_eps;
     }
     float square = 0.0f;
@@ -208,18 +216,38 @@ extern "C" __global__ void h4_turn_parts(
     }
     const float inv = 1.0f / sqrtf(fmaxf(square, 0.0f) / n + eps);
 
-    if (c >= n) return;
-    const float p = o ? o[(long long)t * n + c] * o_norm[c] : 0.0f;
+    if (!in) return;
     float y = 0.0f;
     #pragma unroll
     for (int s = 0; s < H4_STREAMS; ++s) {
-        float* x = streams + ((long long)t * H4_STREAMS + s) * n + c;
-        float to = *x;
-        if (o) { to += p * w[s]; *x = to; }
+        float to = x[s];
+        if (o) { to += p * w[s]; streams[((long long)t * H4_STREAMS + s) * n + c] = to; }
         y += to * g[s];
     }
-    y *= inv * norm[c];
+    y *= inv * weight_in;
     if (out32) out32[(long long)t * n + c] = y;
     if (out16) out16[(long long)t * n + c] = h4_narrow(y);
+}
+
+#define H4_TURN_ARGS(OUTPUT)                                                                   \
+    float* __restrict__ streams, OUTPUT o, const float* __restrict__ o_norm,                   \
+    const float* __restrict__ w_in, const float* __restrict__ mix,                             \
+    const float* __restrict__ base, const float* __restrict__ scale,                           \
+    const float* __restrict__ norm, float* __restrict__ out32,                                 \
+    unsigned short* __restrict__ out16, float* __restrict__ w_out,                             \
+    unsigned long long* sums, unsigned int number, int n, int gates, float eps,                \
+    float gate_eps, float magnitude
+#define H4_TURN_WITH(FROM)                                                                     \
+    h4_turn_spread_body(FROM, streams, o, o_norm, w_in, mix, base, scale, norm, out32, out16,  \
+                        w_out, sums, number, n, gates, eps, gate_eps, magnitude)
+
+#ifdef H4_JOINT
+extern "C" __global__ void h4_turn_joint(H4_TURN_ARGS(H4Joint::output), Joint joint) {
+    const H4Joint from = { JointSum(joint, blockIdx.y * gridDim.x + blockIdx.x) };
+    H4_TURN_WITH(from);
+}
+#else
+extern "C" __global__ void h4_turn_spread(H4_TURN_ARGS(H4Whole::output)) {
+    H4_TURN_WITH(H4Whole());
 }
 #endif

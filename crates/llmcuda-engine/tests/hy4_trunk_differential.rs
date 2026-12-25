@@ -371,8 +371,29 @@ fn a_turn_is_a_write_then_a_read() {
         };
         assert_matches(&half, &want_x, &rounding);
 
-        // The head reads and leaves the streams alone.
+        // A write alone leaves the streams with the bits it leaves them with
+        // behind a read.
         let before = r.down(&st);
+        let mut alone = r.up(&start);
+        r.kernels
+            .turn(
+                &r.stream,
+                &mut alone,
+                Some(Write {
+                    output: Output::Whole(&r.up(&output)),
+                    norm: &r.up(&post),
+                    weights: &r.up(&w_in),
+                }),
+                None,
+                N,
+                t,
+                EPS,
+                &mut scratch,
+            )
+            .unwrap();
+        assert_eq!(before, r.down(&alone));
+
+        // The head reads and leaves the streams alone.
         r.kernels
             .turn(
                 &r.stream,
@@ -448,7 +469,7 @@ fn a_turn_sums_an_output_in_parts_on_the_way() {
         let parts = [0, 1].map(|_| rng.vec_f32(t * N, -5.0, 5.0));
         let whole: Vec<f32> = parts[0].iter().zip(&parts[1]).map(|(a, b)| a + b).collect();
         let w_in = rng.vec_f32(t * S, 0.0, 2.0);
-        let turn = |rig: &Rig, output: &mut CudaSlice<f32>, joint: Option<Joint>| {
+        let turn = |rig: &Rig, output: &mut CudaSlice<f32>, joint: Option<Joint>, reads: bool| {
             let mut st = rig.up(&start);
             let (mut x, mut w_out) = (rig.zeros(t * N), rig.zeros(t * S));
             let mut scratch = TurnScratch::new(&rig.stream, N).unwrap();
@@ -471,22 +492,24 @@ fn a_turn_sums_an_output_in_parts_on_the_way() {
                 gate_eps: GATE_EPS,
                 magnitude: 2.0,
             };
-            let (write, read) = (Some(write), Some(read));
+            let (write, read) = (Some(write), reads.then_some(read));
             rig.kernels
                 .turn(&rig.stream, &mut st, write, read, N, t, EPS, &mut scratch)
                 .unwrap();
             [rig.down(&st), rig.down(&x), rig.down(&w_out)]
         };
-        let want = turn(&r, &mut r.up(&whole), None);
-        let got = team.run(|rank, rig| {
-            let mut output = rig.up(&parts[rank.comm.rank()]);
-            let joint = rank.comm.joint()?.expect("two cards");
-            let got = turn(rig, &mut output, Some(joint));
-            Ok::<_, CommError>((got, rig.down(&output)))
-        });
-        for (got, summed) in got.unwrap() {
-            assert!(got == want, "{t} positions");
-            assert!(summed == whole, "{t} positions: the sum");
+        for reads in [true, false] {
+            let want = turn(&r, &mut r.up(&whole), None, reads);
+            let got = team.run(|rank, rig| {
+                let mut output = rig.up(&parts[rank.comm.rank()]);
+                let joint = rank.comm.joint()?.expect("two cards");
+                let got = turn(rig, &mut output, Some(joint), reads);
+                Ok::<_, CommError>((got, rig.down(&output)))
+            });
+            for (got, summed) in got.unwrap() {
+                assert!(got == want, "{t} positions, read {reads}");
+                assert!(summed == whole, "{t} positions, read {reads}: the sum");
+            }
         }
     }
 }

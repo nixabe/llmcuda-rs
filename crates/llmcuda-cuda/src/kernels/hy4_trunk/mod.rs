@@ -148,10 +148,9 @@ pub struct TrunkKernels {
     norm: CudaFunction,
     to_half: CudaFunction,
     turn: CudaFunction,
-    turn_sums: CudaFunction,
-    turn_parts: CudaFunction,
-    /// The first of a spread turn's two, for an output in parts.
-    turn_sums_joint: Option<CudaFunction>,
+    turn_spread: CudaFunction,
+    /// The same for an output in parts.
+    turn_joint: Option<CudaFunction>,
     engram_rows: CudaFunction,
     engram_add: CudaFunction,
     route: CudaFunction,
@@ -172,7 +171,7 @@ impl TrunkKernels {
         if let Some(source) = comm.joint_source() {
             let image = Cuda::compile(ctx, &(source + JOINT), "hy4_trunk_joint");
             let module = Cuda::load(ctx, &image.map_err(TrunkError::Compile)?)?;
-            kernels.turn_sums_joint = Some(Cuda::kernel(&module, "h4_turn_sums_joint")?);
+            kernels.turn_joint = Some(Cuda::kernel(&module, "h4_turn_joint")?);
         }
         Ok(kernels)
     }
@@ -210,9 +209,8 @@ impl TrunkKernels {
             norm: k("h4_norm")?,
             to_half: k("h4_to_half")?,
             turn: k("h4_turn")?,
-            turn_sums: k("h4_turn_sums")?,
-            turn_parts: k("h4_turn_parts")?,
-            turn_sums_joint: None,
+            turn_spread: k("h4_turn_spread")?,
+            turn_joint: None,
             engram_rows: k("h4_engram_rows")?,
             engram_add: k("h4_engram_add")?,
             route: k("h4_route")?,

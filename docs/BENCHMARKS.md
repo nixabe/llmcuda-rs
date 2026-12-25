@@ -2882,6 +2882,44 @@ Of the 710 ms a pass took before the last line, by nsys: the experts 225, the de
 
 **A sum over the cards that is to run beside a product cannot be a kernel.** The sums' 48 ms were processors waiting for a link. Given to a second stream, a run of rows behind the product of the next, they came to **0.5%**: a tensor-core product fills the processors, and the exchange and it wait for each other's blocks. So the product writes binary16, which is what the cards exchange; a copy engine takes a run of it to the other card, and a word behind it that says which run it was; and one kernel, once it sees the word, adds the two (`comm/runs.rs`). What is left of a sum on the processors is reading 12.6 MB twice and writing it once in fp32, and the last run's way: **3.8%** of prefill.
 
+## `hy_v4_flash`: a decoded row is short of launches and round trips, not of products
+
+One row's `k_b` and `v_b` are 16 MB a window layer, 28 to 29 us of the bus at
+what one launch gets of it, and its read is a few hundred kilobytes and next
+to no products. Yet the layer took 59 us in five launches, and a sparse one
+at 32,768 positions 87 (`bench_hy4_attn whole=1`, whole layers back to back
+on a warm card). What stood between was not work:
+
+- **A launch is what waits, not what is a step.** One costs 2.5 to 3.3 us
+  whatever it does. `k_b`, the cache rows, and what a sparse layer makes of
+  its indexer's outputs need nothing of one another, so they are one launch
+  (`front.cuh`); the splits of a read are added up by the kernel that reads
+  them, as it stages them. Three launches are left.
+- **What passes between two launches goes over the bus twice.** A read's
+  partials were 1 MB a row in fp32, 2 in a sparse layer, and a megabyte left
+  dirty costs 2.9 us. They are sixteen bits now, in steps of a split's
+  largest element over 32767: binary16, the same bytes, took a layer's
+  typical error from 0.45 to 0.72 half ulps, past the tests' 0.6.
+- **A load that waits for a load is 2 to 4 thousand cycles on a busy bus.**
+  So a narrow read has one step: a block asks for all 64 keys of its split
+  together (`once.cuh`). The kernels hold 128 registers or fewer, two blocks
+  a multiprocessor, which also leaves room for another kernel beside them.
+- **The choice can be made while the scores are.** Up to 32,768 positions a
+  scoring block counts its scores by their top twelve bits on a board; the
+  block that chooses waits for the boards, not for the launch, and finds the
+  511th among the few scores in one bin (`choice.cuh`). It must be resident
+  with those it waits for, so the launch is cooperative. That is allowed only
+  where every row is a sequence's own, since such a row scores no pool that
+  its pass completes; the pools are then written by the read's launch.
+- **A role that does not run still costs.** With the pools' or the choice's
+  code in the same kernel, `k_b` and the read ran 2 to 2.6 us slower where
+  neither was used, and marking the code `noinline` was worse. So there is a
+  kernel for each set of roles.
+
+What is left of a window layer is 28 to 29 us of weights and three launches.
+Past 32,768 positions a sparse layer adds the scan of its pool keys, which is
+the bus alone: 117 of some 180 us at a million.
+
 ## `moe_low`: a low-bit expert is its unpacking, so unpack into the operand
 
 `moe_low` runs routed experts in IQ2_XXS to IQ4_XS and Q4_K for shapes with
@@ -3542,6 +3580,10 @@ Each row gives the decisive measurement and why it lost.
 | `moe_low` narrow, 96 and 128 rows a block of gate and up for several rows, so that activations are loaded for more warps (same shape, one run each, us) | Two rows, nothing shared and 0.7 distinct, then four: **95.3 / 79.3 / 170.5 / 131.7** at 64, 95.6 / 81.4 / 171.5 / 134.9 at 96, 102.6 / 77.2 / 172.5 / 133.4 at 128. An SM holds as many warps either way, in fewer blocks that wait for more. |
 | `moe_low` narrow, 32 rows a block again, now that IQ2_S's codebook is 4 KB (one run each) | **51.5 → 54.1 us** for Hy's gate and up: twice the copies, and nothing was waiting for a block. |
 | `moe_low` narrow, the input quantized inside gate and up's blocks | Not built: the launch is 1.9 us and its seam 0.5, of 62 (Nemo) to 97 (Hy) a layer, and every block of a token would quantize the whole row again. |
+| `hy_v4_flash` narrow layer as one cooperative launch: `k_b`, read, `v_b` and gate as blocks that wait for each other's counts | `bench_hy4_attn whole=1`, one row, the best of five shapes: **46.5 us** a window layer and **52.4** a sparse one at 2,048 positions, against 44.8–44.9 and 36.9–38.0 for three launches (WHY). Two launches fewer should be 5 to 6 us. All roles' code is in one kernel, which costs `k_b` and the read 2 to 2.6 (WHY); where the rest goes was not separated. |
+| `hy_v4_flash` narrow `v_b` asked for ahead: into L2 by the read's launch, or two and four stretches ahead in its own | From the read's launch, us a window layer: **49.15 → 49.47** at one row, **67.5 → 73.0** at four; the read waits for its keys on the same bus. In its own launch one stretch ahead is as good as two or four. |
+| `hy_v4_flash` narrow read's partials in binary16 | As fast as fixed point, and a layer's typical error is **0.72** half ulps against the tests' bound of 0.6; in steps of the split's maximum over 32767 it is 0.45, as in fp32. |
+| `hy_v4_flash` decode choice with `k_b`'s blocks held back until every scoring block has asked for its keys, and also with its last candidates kept in registers in place of shared memory | A sparse layer at 32,768 positions, three rounds: one row **48.4–48.5** and **48.8–49.7 us** against 48.5–48.6 with neither; four rows 94.2–94.7 and 94.3–95.5 against 93.2–93.3. The bus carries the same bytes in either order. |
 | `moe_low` codebooks as binary16 in shared memory, eight bytes for four weights, so that a lookup needs no widening | 18% fewer instructions and slower in both designs, three interleaved rounds, IQ3_S at 512 / 2,048 tokens: **3.75 → 4.61 / 6.79 → 7.56 ms** decoding into registers, 4.94 → 5.77 / 7.22 → 8.07 staging. 32 random reads of a word already collide in shared memory's 32 banks; of two words they have sixteen places to go. The lookups are bound by banks, not by what follows them. |
 | `moe_low` barriers to hold a block's eight warps to one step, so that L1 would serve seven of them what the first one loaded | Nothing at any interval: Hy at 2,048 tokens **12.88 ms** without, 12.76 / 12.82 / 12.79 / 12.86 with one every 8 / 4 / 2 / 1 steps (one run each, medians of five). The warps were not apart; L1 did not hold the lines. Loading them once into shared memory is what worked (WHY). |
 | `qwen4exp` screened selection (WHY) with its floor taken from the whole row: each thread keeping the best eight keys of its chunk in registers, the block's 512th best of those the floor, in place of a level guessed from a sample and checked by a count | Slower than the guess at every depth, the same tokens. nsys at 200,000 positions, three sequences, one session each: `q4s_index_pick_settled` **8.26 ms** a launch against 6.09 with the sampled level (35.5 unscreened), `q4s_index_pick_seqs` **142 us** against 87 (282). `bench_qwen4`, 2,048-row passes: 2,445 tok/s against 2,502 from 131,072 to 200,000 positions and 2,332 against 2,405 from there to 259,000; three sequences decoding at 200,000, 157.4 against 162.4. A row's block is one multiprocessor and what it costs is its operations a key: holding the best eight is eight compare-exchanges for each of 50,000 keys before anything is counted, and the sample is 4,096 keys whatever the row's length. The exact floor stages fewer keys, and the selection over 5,632 staged keys was never the cost. |
@@ -3745,6 +3787,7 @@ Each row gives the decisive measurement and why it lost.
 | Overlapping the two halves of a large sum through host memory, one block of it going up while the last comes down | 3.1 → at most **5.3 GB/s** on this box, whose cards share a link that carries 10.6 GB/s each way at once | 1.7× on a path that only cards without peer access take, for a count and a slot more a block; four loads a thread on the way at a time in place of one, worth 8% over NVLink, left it at 3.0–3.1 |
 | Shared-memory double-buffering in the MoE MMA kernels | `3 × 21,760 = 65,280` of 65,536 B | any double buffer admits one block per SM, the register prefetch's lost trade 3× worse |
 | Split-K in the LM head | 248,320 warps vs 2,304 resident (107×) | adds a launch, a `vocab × K` buffer and a split-dependent sum order for no occupancy gain; a unit test asserts it |
+| `hy_v4_flash` pools screened by an int8 copy of their keys, and only those near the floor scored in binary16 | **An estimate, nothing was built.** 2,048 rows at a million positions: some 33 → 20 ms a sparse layer; one row's scan about half; 32 MiB more a sparse layer and sequence at that depth | A margin that keeps the picks exact by Cauchy–Schwarz leaves about 2.6% of the pools, 6,700 of 262,144, to be scored again and gains only about 1.35×. A margin drawn from the error's spread gains the rest and can lose a pick, and the picks are exact by test |
 | `mma.m16n8k16` | — | NVRTC emits PTX at `compute_75`, `ptxas` rejects it (sm_80+); hand-decompose to `m16n8k8` / `m8n8k16` |
 | `muse-glimmer`'s FFN gate and up at 3.44 bits (Q3_K or IQ3_S) to cut a decode step's bytes | 12% fewer bytes a step; measured in llama.cpp only ([Quantizations](#quantizations-of-the-weights)): decode **30.45** (Q3_K) and **26.31** (IQ3_S) against 33.77 for all Q4_K, KL from Q8_0 0.062 and 0.045 against a requantized Q4_K's 0.023 | on Turing these formats are bound by their unpacking, not their bytes: llama.cpp's kernels, which contract 8-bit activations in one `dp4a` per four weights, are slower than Q4_K's with 12% less to read. The engine's GEMV spends three `dp4a` per four weights on its 22-bit activations, so it has less room, not more. IQ4_XS (5% fewer bytes, KL 0.027) is the format that reads faster here, and in the engine fewer instructions too (WHY, "past one row a decode step is instructions") |
 

@@ -106,6 +106,15 @@ pub enum GgufError {
     #[error("split GGUF: {0}")]
     Split(String),
 
+    /// The OS would not hold a part of the file in memory.
+    #[error(
+        "cannot lock {:.2} GiB in memory: {cause}; the limit of locked memory has to allow it \
+         (`ulimit -l unlimited`, Docker's `--ulimit memlock=-1`, systemd's \
+         `LimitMEMLOCK=infinity`)",
+        *bytes as f64 / (1u64 << 30) as f64
+    )]
+    Lock { bytes: u64, cause: std::io::Error },
+
     /// Underlying I/O failure opening or mapping the file.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),

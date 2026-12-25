@@ -13,6 +13,9 @@ llmcuda-log.workspace = true
 memmap2.workspace = true
 thiserror.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [[bin]]
 name = "gguf-info"
 path = "src/bin/gguf_info.rs"

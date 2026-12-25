@@ -21,7 +21,7 @@ mod types;
 mod value;
 
 pub use error::GgufError;
-pub use file::GgufFile;
+pub use file::{GgufFile, may_lock};
 pub use tensor::TensorInfo;
 pub use types::GgmlType;
 pub use value::{GgufArray, GgufValue};

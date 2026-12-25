@@ -23,6 +23,7 @@
 //!    in `gguf.h`). Each tensor's absolute file offset is
 //!    `data_section_start + info.offset`.
 
+mod lock;
 mod prefetch;
 
 use std::collections::HashMap;
@@ -30,6 +31,8 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use memmap2::Mmap;
+
+pub use self::lock::may_lock;
 
 #[cfg(windows)]
 use self::prefetch::{MemoryRange, PREFETCH_BATCH, prefetch_ranges};

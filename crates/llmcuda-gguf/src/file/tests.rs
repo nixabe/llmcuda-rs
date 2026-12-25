@@ -389,6 +389,55 @@ fn prefetch_and_release_find_their_shard_and_keep_the_bytes() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn a_locked_range_is_held_until_its_file_is_dropped() {
+    let dir = split_dir("lock", 1);
+    let f = GgufFile::open(dir.join("m-00001-of-00002.gguf")).expect("opens");
+    let table = f.tensor_bytes("per_layer_token_embd.weight").unwrap();
+    // What the OS says of the mapping that `table` lies in, in KiB.
+    let locked = |at: usize| -> usize {
+        let maps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let mut inside = false;
+        for line in maps.lines() {
+            let word = line.split(' ').next().unwrap();
+            if let Some((from, to)) = word.split_once('-') {
+                let of = |s| usize::from_str_radix(s, 16);
+                if let (Ok(from), Ok(to)) = (of(from), of(to)) {
+                    inside = (from..to).contains(&at);
+                }
+            } else if inside && word == "Locked:" {
+                return line.split_whitespace().nth(1).unwrap().parse().unwrap();
+            }
+        }
+        0
+    };
+    let at = table.as_ptr() as usize;
+    assert_eq!(locked(at), 0);
+    f.lock(table).expect("a page or two may be locked");
+    assert!(locked(at) > 0);
+    // Letting go of the pages does not: they are read as they were.
+    f.release_range(table);
+    assert!(locked(at) > 0);
+    assert!(table.iter().all(|&b| b == 0xAB));
+    // Nothing to hold, and nothing wrong with it.
+    f.lock(&[]).unwrap();
+    f.lock(&[0u8; 18]).unwrap();
+    drop(f);
+    assert_eq!(locked(at), 0);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn whether_memory_may_be_locked_is_asked_without_using_any() {
+    may_lock(0).unwrap();
+    may_lock(4096).expect("a page may be locked");
+    // More than an address space holds is refused by any limit.
+    let refused = may_lock(1 << 60).unwrap_err().to_string();
+    assert!(refused.contains("memlock"), "{refused}");
+}
+
+#[test]
 fn a_split_set_whose_shards_disagree_is_refused() {
     let dir = split_dir("bad", 0);
     let f = GgufFile::open(dir.join("m-00001-of-00002.gguf"));

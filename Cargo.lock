@@ -3632,6 +3632,7 @@ dependencies = [
 name = "llmcuda-gguf"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "llmcuda-log",
  "memmap2",
  "thiserror 2.0.20",

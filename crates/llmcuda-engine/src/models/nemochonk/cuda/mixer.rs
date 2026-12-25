@@ -7,8 +7,8 @@ use cudarc::driver::{CudaSlice, CudaStream};
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::nemo::{
-    Attend, DELTA_KEY, DELTA_STEPS, DELTA_VALUE, DeltaInputs, DeltaWeights, HEAD_DIM, INDEX_DIM,
-    INDEX_HEADS, NemoKernels, Q_HEADS,
+    Attend, DELTA_KEY, DELTA_STEPS, DELTA_VALUE, DeltaCarried, DeltaGate, DeltaInputs, DeltaRates,
+    DeltaWeights, HEAD_DIM, INDEX_DIM, INDEX_HEADS, NemoKernels, Q_HEADS,
 };
 
 use super::dims::Dims;
@@ -167,45 +167,58 @@ impl MixerPass {
             ],
         )?;
         let k = &model.nemo_kernels;
-        let mut read = p.get(&self.read);
-        k.delta(
-            stream,
-            DeltaInputs {
-                q: &p.get(&to.q),
-                k: &p.get(&to.k),
-                v: &p.get(&to.v),
-            },
-            &p.get(&to.alpha),
-            &p.get(&to.beta),
-            DeltaWeights {
-                conv: &w.conv,
-                dt: &w.dt,
-                a: &w.a,
-                decay_min: model.nemo.decay_min(),
-            },
-            history,
+        let (q, keys, v) = (p.get(&to.q), p.get(&to.k), p.get(&to.v));
+        let projected = DeltaInputs {
+            q: &q,
+            k: &keys,
+            v: &v,
+        };
+        let (alpha, beta, gate) = (p.get(&to.alpha), p.get(&to.beta), p.get(&to.gate));
+        let rates = DeltaRates {
+            alpha: &alpha,
+            beta: &beta,
+        };
+        let weights = DeltaWeights {
+            conv: &w.conv,
+            dt: &w.dt,
+            a: &w.a,
+            decay_min: model.nemo.decay_min(),
+        };
+        let gate = DeltaGate {
+            gate: &gate,
+            norm: &w.norm,
+            eps: model.nemo.rms_eps(),
+        };
+        let carried = DeltaCarried {
+            hist: history,
             state,
-            &mut p.get(&to.mixed),
-            &mut read,
-            rows,
-            model.heads(),
-        )
-        .map_err(err)?;
-        let narrow = is_narrow(rows);
-        let mut half = p.get(&self.out.half);
-        k.gated_norm(
-            stream,
-            &read,
-            &p.get(&to.gate),
-            &w.norm,
-            (!narrow).then_some(&mut *half),
-            None,
-            narrow.then_some(&mut self.out.planes),
-            rows,
-            model.heads(),
-            model.nemo.rms_eps(),
-        )
-        .map_err(err)?;
+        };
+        let heads = model.heads();
+        if is_narrow(rows) {
+            let planes = Some(&mut self.out.planes);
+            k.delta_narrow(
+                stream, projected, rates, weights, gate, carried, None, planes, rows, heads,
+            )
+            .map_err(err)?;
+        } else {
+            let (mut mixed, mut read) = (p.get(&to.mixed), p.get(&self.read));
+            k.delta(
+                stream, projected, rates, weights, carried, &mut mixed, &mut read, rows, heads,
+            )
+            .map_err(err)?;
+            let mut half = p.get(&self.out.half);
+            k.gated_norm(
+                stream,
+                &read,
+                gate,
+                Some(&mut half),
+                None,
+                None,
+                rows,
+                heads,
+            )
+            .map_err(err)?;
+        }
         p.run(&w.out, &self.out, u)
     }
 

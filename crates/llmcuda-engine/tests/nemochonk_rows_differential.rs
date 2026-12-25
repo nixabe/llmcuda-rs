@@ -12,8 +12,8 @@ use llmcuda_cuda::Cuda;
 use llmcuda_cuda::device::driver_available;
 use llmcuda_cuda::kernels::muse::Act22;
 use llmcuda_cuda::kernels::nemo::{
-    DELTA_KEY, DELTA_RECORD, DELTA_STEPS, DELTA_VALUE, DeltaInputs, DeltaWeights, NemoKernels,
-    StreamRead, StreamWrite,
+    DELTA_KEY, DELTA_RECORD, DELTA_STEPS, DELTA_VALUE, DeltaCarried, DeltaGate, DeltaInputs,
+    DeltaRates, DeltaWeights, NemoKernels, StreamRead, StreamWrite,
 };
 use llmcuda_kernels::conv::causal_depthwise_conv1d;
 use llmcuda_kernels::f16::{from_f16_bits, to_f16_bits};
@@ -255,6 +255,18 @@ struct Recurrent {
     conv: Vec<f32>,
     dt: Vec<f32>,
     a: Vec<f32>,
+    gate: Vec<f32>,
+    norm: Vec<f32>,
+}
+
+/// What a pass of the recurrent layer leaves: the rule's own output, if it
+/// is to be had, the norm's, the history and the state.
+#[derive(PartialEq)]
+struct Left {
+    rule: Vec<f32>,
+    out: Vec<f32>,
+    hist: Vec<f32>,
+    state: Vec<f32>,
 }
 
 impl Recurrent {
@@ -270,6 +282,8 @@ impl Recurrent {
             conv: rng.vec_f32(heads * DELTA_RECORD * 4, -1.0, 1.0),
             dt: rng.vec_f32(heads, -4.0, 0.0),
             a: rng.vec_f32(heads, -1.0, -0.01),
+            gate: rng.vec_f32(rows * heads * DELTA_VALUE, -5.0, 5.0),
+            norm: rng.vec_f32(heads * DELTA_VALUE, 0.0, 2.0),
         }
     }
 
@@ -333,15 +347,16 @@ impl Recurrent {
         (out, next)
     }
 
-    /// The same on the device, `passes` rows at a time.
+    /// The same on the device, `passes` rows at a time, in the launches of a
+    /// wide pass or the one of a narrow pass.
     fn device(
         &self,
         (stream, k): &Device,
-        passes: &[usize],
+        (passes, narrow): (&[usize], bool),
         floor: f32,
         hist: &[f32],
         state: &[f32],
-    ) -> [Vec<f32>; 3] {
+    ) -> Left {
         let h = self.heads;
         let (conv, dt, a) = (
             up(stream, &self.conv),
@@ -355,7 +370,8 @@ impl Recurrent {
             decay_min: floor,
         };
         let (mut hist, mut state) = (up(stream, hist), up(stream, state));
-        let mut all = Vec::new();
+        let norm = up(stream, &self.norm);
+        let (mut rule, mut normed) = (Vec::new(), Vec::new());
         let mut first = 0;
         for &rows in passes {
             let part = |x: &[f32], width: usize| up(stream, &x[first * width..][..rows * width]);
@@ -369,27 +385,51 @@ impl Recurrent {
                 k: &key,
                 v: &v,
             };
-            let mixed = NemoKernels::delta_workspace(rows, h);
-            let mut mixed = Cuda::alloc_zeros::<f32>(stream, mixed).unwrap();
-            let mut out = Cuda::alloc_zeros::<f32>(stream, rows * h * DELTA_VALUE).unwrap();
-            k.delta(
-                stream,
-                x,
-                &part(&self.alpha, h),
-                &part(&self.beta, h * DELTA_STEPS),
-                w,
-                &mut hist,
-                &mut state,
-                &mut mixed,
-                &mut out,
-                rows,
-                h,
-            )
-            .unwrap();
-            all.extend(down(stream, &out));
+            let n = h * DELTA_VALUE;
+            let (alpha, beta) = (part(&self.alpha, h), part(&self.beta, h * DELTA_STEPS));
+            let gate = part(&self.gate, n);
+            let rates = DeltaRates {
+                alpha: &alpha,
+                beta: &beta,
+            };
+            let g = DeltaGate {
+                gate: &gate,
+                norm: &norm,
+                eps: 1e-5,
+            };
+            let of = DeltaCarried {
+                hist: &mut hist,
+                state: &mut state,
+            };
+            let mut out = Cuda::alloc_zeros::<f32>(stream, rows * n).unwrap();
+            let mut planes = Act22::new(stream, rows * n).unwrap();
+            let (o, to) = (Some(&mut out), Some(&mut planes));
+            if narrow {
+                k.delta_narrow(stream, x, rates, w, g, of, o, to, rows, h)
+                    .unwrap();
+            } else {
+                let mixed = NemoKernels::delta_workspace(rows, h);
+                let mut mixed = Cuda::alloc_zeros::<f32>(stream, mixed).unwrap();
+                let mut read = Cuda::alloc_zeros::<f32>(stream, rows * n).unwrap();
+                k.delta(stream, x, rates, w, of, &mut mixed, &mut read, rows, h)
+                    .unwrap();
+                k.gated_norm(stream, &read, g, None, o, to, rows, h)
+                    .unwrap();
+                rule.extend(down(stream, &read));
+            }
+            let mut alone = Act22::new(stream, rows * n).unwrap();
+            k.quantize(stream, &out, &mut alone, rows, n).unwrap();
+            let host = |p: &Act22| p.download(stream, rows * n).unwrap();
+            assert!(host(&planes) == host(&alone), "the planes of the output");
+            normed.extend(down(stream, &out));
             first += rows;
         }
-        [all, down(stream, &hist), down(stream, &state)]
+        Left {
+            rule,
+            out: normed,
+            hist: down(stream, &hist),
+            state: down(stream, &state),
+        }
     }
 }
 
@@ -405,16 +445,24 @@ fn the_recurrent_layer_matches_and_a_pass_resumes_another() {
         let start = rng.vec_f32(heads * DELTA_KEY * DELTA_VALUE, -1.0, 1.0);
         let mut state = start.clone();
         let (out, next) = x.reference(rows, floor, &hist, &mut state);
-        let whole = x.device(&device, &[rows], floor, &hist, &start);
-        check("delta output", &whole[0], &out, 3e-6);
-        assert_eq!(whole[1], next, "the history is the inputs' own bits");
-        check("delta state", &whole[2], &state, 3e-6);
+        let whole = x.device(&device, (&[rows], false), floor, &hist, &start);
+        check("delta output", &whole.rule, &out, 3e-6);
+        assert_eq!(whole.hist, next, "the history is the inputs' own bits");
+        check("delta state", &whole.state, &state, 3e-6);
         if rows == 65 {
             // The same bits however the rows are cut, down to passes
             // shorter than the convolution.
-            let parts = x.device(&device, &[1, 2, 1, 28, 33], floor, &hist, &start);
+            let parts = x.device(&device, (&[1, 2, 1, 28, 33], false), floor, &hist, &start);
             assert!(parts == whole, "a pass did not resume another");
         }
+        // And in one launch a pass: a row at a time, a few, or all.
+        let few: &[usize] = match rows {
+            65 => &[1, 4, 1, 3, 2, 30, 24],
+            _ => &[rows],
+        };
+        let mut one = x.device(&device, (few, true), floor, &hist, &start);
+        one.rule.clone_from(&whole.rule);
+        assert!(one == whole, "the one launch is not the four");
     }
 }
 
@@ -441,19 +489,14 @@ fn the_gated_norm_matches() {
     let mut half = Cuda::alloc_zeros::<u16>(&stream, rows * n).unwrap();
     let mut full = Cuda::alloc_zeros::<f32>(&stream, rows * n).unwrap();
     let (x, gate, norm) = (up(&stream, &x), up(&stream, &gate), up(&stream, &norm));
-    k.gated_norm(
-        &stream,
-        &x,
-        &gate,
-        &norm,
-        Some(&mut half),
-        Some(&mut full),
-        None,
-        rows,
-        heads,
-        1e-5,
-    )
-    .unwrap();
+    let g = DeltaGate {
+        gate: &gate,
+        norm: &norm,
+        eps: 1e-5,
+    };
+    let (to16, to32) = (Some(&mut half), Some(&mut full));
+    k.gated_norm(&stream, &x, g, to16, to32, None, rows, heads)
+        .unwrap();
     let full = down(&stream, &full);
     check("gated norm", &full, &want, 2e-6);
     for (h, f) in down(&stream, &half).iter().zip(&full) {

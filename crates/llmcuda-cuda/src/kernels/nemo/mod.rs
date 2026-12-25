@@ -12,16 +12,18 @@
 
 mod attention;
 mod deep;
+mod delta;
 mod kernels;
 mod products;
 mod rows;
 mod stack;
 
 pub use attention::{Attend, CacheRow, HEAD_DIM, INDEX_DIM, INDEX_HEADS, KeyValue, Q_HEADS};
+pub use delta::{
+    DELTA_KEY, DELTA_RECORD, DELTA_STEPS, DELTA_VALUE, DeltaCarried, DeltaGate, DeltaInputs,
+    DeltaRates, DeltaWeights,
+};
 pub use kernels::NemoKernels;
 pub use products::{GEMV_MAX_ROWS, NemoWeight};
-pub use rows::{
-    BlockOutput, DELTA_KEY, DELTA_RECORD, DELTA_STEPS, DELTA_VALUE, DeltaInputs, DeltaWeights,
-    MAX_ROW, StreamRead, StreamWrite,
-};
+pub use rows::{BlockOutput, MAX_ROW, StreamRead, StreamWrite};
 pub use stack::{STACK_RUNS, StackRun, StackWeight};

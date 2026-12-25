@@ -2831,6 +2831,30 @@ A decoded token of Hy4.1-flash goes through 84 blocks, and its largest launch bu
 - **The products** (`h4_gemv`; 5.77 GB a step at Q8_0). Every matrix that reads the same activations is in one launch, a block's three or four inputs each a wave or less alone. A warp that is through with its rows goes on to further ones, whose first weights are already on their way: rows here are as short as two steps, and a warp that ended with them would mostly be starting. 576 warps, eight rows at a time; more are slower, since what a processor's warps are reading no longer fits L1. And no launch parameter is indexed by a variable: that puts a copy of all 31 in every thread's local memory, **5 us a launch**. Together, three interleaved pairs: **14.9 to 10.8 ms** a step with whole layers and **8.9 to 6.5** with half of each.
 - **The turn between two blocks** (norm of the output, write to four streams, the gate's eight products with them, the read, its norm) reads 432 KiB a row, which one processor takes 21 us over. The write and both later norms follow from 32 sums over the streams as they were, so one launch of 24 blocks takes the sums and a second one writes: **9.5 us**, 84 a step. Past eight rows a block a row fills the card and stays.
 - **Routing**, 16 of 512, by sixteen warps that sort 32 each and merge, in place of sixteen maxima one after another: **12.8 to 3.6 us**, 41 a step.
+- **The sum over the cards of a tensor split**, twice a layer, is inside the turn (`comm/joint.cuh`): each block of the turn's first launch sends its share of the output, reads the streams and the gate meanwhile, and takes the other card's when the reads are out. As a launch of its own it was some 19 us with its wait, and 7.7 with the turn's sums. `bench_hy4`, two cards: **15.15 to 14.6–14.9 ms** a step.
+- **What makes a product's input**, a norm or a join of 5 to 7 us that are nearly all a launch's edges, is done by every block of the product for itself while its first weights are on their way (`staged.cuh`). Three interleaved pairs: 14.53, 14.62, 14.67 to **14.39, 14.42, 14.51 ms** a step.
+
+## `hy_v4_flash`: a wide pass is matrices again, so give each to the tensor cores whole
+
+A prefill pass of 2,048 rows under the tensor split took 852 ms, by nsys, and three of its parts were not at the card's rate for want of the right kernel. `bench_hy4`, two RTX 8000, 16,384 tokens in passes of 2,048, two rounds a build:
+
+| | s | tok/s |
+| :--- | ---: | ---: |
+| before | 6.79, 6.83 | 2,405 |
+| the router and the indexer's head weights on `hgemm`, whose bf16 weights become binary16 exactly, in place of the GEMV for floats: 52 ms of the pass, for 6 GFLOP a layer | 6.47, 6.50 | 2,526 |
+| every dense matrix turned into binary16 whole and contracted by cuBLASLt, as `muse-glimmer` does (above), in place of `hgemm`'s 51 TFLOP/s | 6.01, 6.02 | 2,724 |
+| the parts of a block's output summed over the cards in binary16: 25 MB a sum at the link's 37 GB/s becomes half that | 5.83–5.89 | **2,797** |
+
+Each rounds a little more, or in another order, so each was measured by what it leaves in the caches (`hy4_quality`: 2,048 positions of this repository's text, all on the decode path, behind prompts read this way, against the same behind passes of eight rows):
+
+| | passes of | KL median | mean | likeliest token alike |
+| :--- | ---: | ---: | ---: | ---: |
+| before | 2,048 / 1,000 | 0.0026 / 0.0027 | 0.027 / 0.044 | 1,943 / 1,944 |
+| router | | 0.0027 / 0.0027 | 0.037 / 0.033 | 1,948 / 1,939 |
+| library | | 0.0023 / 0.0023 | 0.027 / 0.029 | 1,958 / 1,963 |
+| sum | | 0.0026 / 0.0023 | 0.040 / 0.024 | 1,941 / 1,945 |
+
+None can be told from a prompt cut elsewhere. The means are a few positions in the same three passages every time, up to 14 nats at one: this model's sparse picks turn on little there, whichever way the prompt was read.
 
 ## `moe_low`: a low-bit expert is its unpacking, so unpack into the operand
 
@@ -3412,6 +3436,8 @@ Each row gives the decisive measurement and why it lost.
 | Attempt | Result |
 | --- | --- |
 | `hy_v4_flash` narrow Q8_0 products (WHY) with a kernel compiled for each width of matrix, with the scales of eight rows side by side so that one load has them all, or with warps side by side over a row that walk down the columns | `bench_hy4_trunk`, the products of a step at half of each layer or whole: **12.20 ms** against 12.22 with widths known at run time; **12.11** against 12.20, for a seventeenth more memory; **14.5** against 14.0. The scale loads and the loop's arithmetic are not what a warp waits for. |
+| `hy_v4_flash` turn between two blocks in a wide pass (WHY) with two or three positions a block sharing one read of the gate, 393 KB a position from the second cache; with every load of a position asked for before any is waited on; with the gate in binary16 | `bench_hy4_trunk`, 2,048 positions, one RTX 8000: **650 us** as it is. Two and three positions a block of 256 threads **887** and **1,096**, and spilled at 512; all loads first **635–641**, which is not worth a second kernel; that with the gate in binary16 **709**, for the conversions. The same traffic with no arithmetic in it is 433–460. |
+| `hy_v4_flash` prefill in passes of 4,096 or 8,192 rows in place of 2,048 | `bench_hy4`, 16,384 tokens, tensor split: 2,795 tok/s at 2,048, **2,904** at 4,096, 2,767–2,967 at 8,192. Twice the scratch for 3.8%, and a server's passes end at every retention boundary, 2,048 by default. 2,520 at 1,024. |
 | `hy_v4_flash` sparse read in a wide pass in the shape of the window's (WHY): chunks of 512 keys, scores in registers over the whole contraction, two barriers a chunk, the values read again from L2 | `bench_hy4_attn`, 2,048 rows, a layer's read, with 0.8 of the query common to the pass: **8.25 ms** at 32,768 positions against the step read's 7.58. With nothing in common, at a million: **27.5** against 8.5. Seventy-two rows' chunks are 42 MB, so unless neighbours read alike the values come from memory twice. Chunks of 256 keys took 8.89 and 28.7 ms, of 128 10.87 and 30.6: fewer keys a chunk load the queries more often. |
 | `hy_v4_flash` `k_b` and `v_b` of a wide pass with the operands changed about — rows the tensor cores' sixteen, weights their eight — so that outputs leave in 16-byte stores, and each stretch's weights and inputs asked for a stretch ahead | No faster: **0.86–0.88 and 1.12–1.22 ms** a window layer at 2,048 rows against 0.79 and 1.18 for `hy4_heads`. Blocks of four warps or eight, of 32 rows or 64, one to three a multiprocessor, and the input pulled into L1 at the start are all within 3% or worse. By ablation the products are 0.05 ms of either; the output's stores are 0.26 and 0.31, the input 0.11 and 0.25. Every block of a wave reads its input together, multiplies with the bus idle and writes together: cycle stamps give `k_b` 14,500 cycles for 48 KB of input, 16,500 for a loop that needs 12,300, and up to 7,400 for the output. |
 | `hy_v4_flash` long-row selection (WHY) with a row's floor made by one block that scores the row's sample itself, in place of the scoring grid writing the sample and a block ranking it | nsys, a million positions: **3.18 ms** a layer at 2,048 rows, 8,192 pools sampled, against 1.20 for the sample's scores and 0.76 for the rank; **60 us** for one row at 4,096 against 11 and 25 at 8,192. One SM waits for each load of its row's sample where the grid has them all in flight, and it takes one row a warp. |

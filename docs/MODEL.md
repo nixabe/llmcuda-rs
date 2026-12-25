@@ -1678,12 +1678,12 @@ the head BF16, the router and the stream gates F32. The experts are IQ2_XXS,
 IQ2_S, IQ3_XXS, IQ3_S and IQ4_XS, a format a stack and a mix a layer; the
 n-gram table is IQ4_NL.
 
-A pass of up to eight rows contracts the Q8_0 matrices on integer dot
-products, several matrices of the same input in one launch; a wider one on
-the tensor cores in binary16 (`kernels::hgemm`). The experts have a narrow
-and a wide path of their own (`kernels::moe_low`). So a decode row's bits do
-not depend on the rows beside it, and a prefill row's do on its pass's
-width.
+A pass of up to eight rows contracts the Q8_0 matrices by a GEMV in fp32,
+several matrices of the same input in one launch; a wider one on the tensor
+cores in binary16, by `kernels::hgemm` and from 512 rows by cuBLASLt. The
+router goes with them. The experts have a narrow and a wide path of their
+own (`kernels::moe_low`). So a decode row's bits do not depend on the rows
+beside it, and a prefill row's do on its pass's width.
 
 ## What is where
 

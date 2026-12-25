@@ -16,6 +16,10 @@ path = "src/main.rs"
 required-features = ["serve"]
 
 [[bin]]
+name = "hy4_quality"
+required-features = ["cuda"]
+
+[[bin]]
 name = "inkling_quality"
 required-features = ["serve"]
 

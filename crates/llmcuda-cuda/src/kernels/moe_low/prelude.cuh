@@ -9,6 +9,7 @@
 #define ML_IQ3S   3
 #define ML_IQ4XS  4
 #define ML_Q4K    5
+#define ML_MXFP4  6
 
 __device__ __forceinline__ float ml_half(unsigned short bits) {
     float f;

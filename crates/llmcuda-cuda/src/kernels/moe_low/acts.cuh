@@ -77,9 +77,9 @@ __device__ __forceinline__ void ml_unpack(
 template<int F>
 __device__ __forceinline__ float ml_add(const MlUnit& w, const MlAct& a, float sum) {
     // Words of four weights whose sum stays inside an int: the largest
-    // weight is 43 in IQ2, 62 in IQ3_XXS, 15 in IQ3_S and Q4_K, 127 in
-    // IQ4_XS, against 2^21. IQ2_S has a scale a half.
-    constexpr int SPAN = F == ML_IQ4XS ? 2 : F == ML_IQ3S || F == ML_Q4K ? 8 : 4;
+    // weight is 43 in IQ2, 62 in IQ3_XXS, 15 in IQ3_S and Q4_K, 12 in MXFP4
+    // and 127 in IQ4_XS, against 2^21. IQ2_S has a scale a half.
+    constexpr int SPAN = F == ML_IQ4XS ? 2 : F == ML_IQ3S || F == ML_Q4K || F == ML_MXFP4 ? 8 : 4;
     float part[2] = {0.0f, 0.0f};
     #pragma unroll
     for (int n = 0; n < 8; n += SPAN) {

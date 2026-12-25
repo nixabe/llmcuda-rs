@@ -133,12 +133,13 @@ const SMALL: LowShape = LowShape {
 const IQ2: [LowFormat; 2] = [LowFormat::Iq2Xxs, LowFormat::Iq2S];
 const IQ3: [LowFormat; 2] = [LowFormat::Iq3Xxs, LowFormat::Iq3S];
 const FOUR_BITS: [LowFormat; 2] = [LowFormat::Iq4Xs, LowFormat::Q4K];
+const MXFP4: [LowFormat; 1] = [LowFormat::Mxfp4];
 
-fn clamped_swiglu(formats: [LowFormat; 2]) {
+fn clamped_swiglu<const N: usize>(formats: [LowFormat; N]) {
     check(SMALL, CLAMP, &formats.map(|f| gated(f, f, f)), &WIDTHS);
 }
 
-fn squared_relu(formats: [LowFormat; 2]) {
+fn squared_relu<const N: usize>(formats: [LowFormat; N]) {
     let shape = LowShape {
         hidden: 768,
         intermediate: 1024,
@@ -177,6 +178,12 @@ fn iq3_under_the_squared_relu() {
 #[test]
 fn four_bits_under_the_squared_relu() {
     squared_relu(FOUR_BITS);
+}
+
+#[test]
+fn mxfp4_under_either_activation() {
+    clamped_swiglu(MXFP4);
+    squared_relu(MXFP4);
 }
 
 /// The layers `Hy4.1-flash-IQ3_S.gguf` has.

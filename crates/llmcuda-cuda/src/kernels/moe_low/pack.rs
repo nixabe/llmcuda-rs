@@ -199,11 +199,15 @@ pub(super) fn pack_superblock(format: LowFormat, sb: &[u8], row: usize, out: &mu
             planes.records(|q| [scales[q]]);
             planes.rows(&sb[..2]);
         }
-        LowFormat::Iq4Xs => {
+        LowFormat::Iq4Xs | LowFormat::Mxfp4 => {
             // Byte `k` of a sub-block's sixteen holds elements `k` and
-            // `k + 16`; here element `i` is nibble `i`.
+            // `k + 16`; here element `i` is nibble `i`. IQ4_XS has eight
+            // bytes of scales before the eight sub-blocks, MXFP4 a byte of
+            // its own before each.
+            let mx = format == LowFormat::Mxfp4;
+            let first = |j: usize| if mx { 17 * j + 1 } else { 8 + 16 * j };
             let nibble =
-                |j: usize, i: usize| u32::from(sb[8 + 16 * j + i % 16] >> (4 * (i / 16)) & 15);
+                |j: usize, i: usize| u32::from(sb[first(j) + i % 16] >> (4 * (i / 16)) & 15);
             for i in 0..2 {
                 planes.words::<4, 16>(|q| {
                     core::array::from_fn(|w| {
@@ -211,7 +215,8 @@ pub(super) fn pack_superblock(format: LowFormat, sb: &[u8], row: usize, out: &mu
                     })
                 });
             }
-            planes.rows(&sb[..8]);
+            let scales: [u8; 8] = core::array::from_fn(|j| sb[if mx { 17 * j } else { j }]);
+            planes.rows(&scales);
         }
         LowFormat::Q4K => {
             // Byte `n` of a quarter's 32 holds element `n` of its first

@@ -44,6 +44,7 @@ pub fn dequantize(format: LowFormat, bytes: &[u8]) -> Vec<f32> {
         LowFormat::Iq3S => quant::dequantize_row_iq3_s(bytes),
         LowFormat::Iq4Xs => quant::dequantize_row_iq4_xs(bytes),
         LowFormat::Q4K => quant::dequantize_row_q4_k(bytes),
+        LowFormat::Mxfp4 => quant::dequantize_row_mxfp4(bytes),
     }
     .expect("whole superblocks")
 }
@@ -71,6 +72,7 @@ pub fn random_stack(
         LowFormat::Iq3S => 31.0 * 15.0,
         LowFormat::Iq4Xs => 32.0 * 127.0,
         LowFormat::Q4K => 63.0 * 15.0,
+        LowFormat::Mxfp4 => 12.0,
     };
     for (i, block) in bytes.chunks_exact_mut(sb).enumerate() {
         for chunk in block.chunks_mut(8) {
@@ -79,6 +81,13 @@ pub fn random_stack(
         }
         let e = i / per_expert;
         let d = largest * (0.5 + 0.5 * (e % 5) as f32 / 4.0) * rng.next_f32_range(0.5, 1.0) / reach;
+        if format == LowFormat::Mxfp4 {
+            // Its scales are powers of two, one every 32 weights.
+            for (j, sub) in block.as_chunks_mut::<17>().0.iter_mut().enumerate() {
+                sub[0] = (128.0 + d.log2().floor()) as u8 - (j % 3) as u8;
+            }
+            continue;
+        }
         block[..2].copy_from_slice(&half::f16::from_f32(d).to_bits().to_le_bytes());
         if format == LowFormat::Q4K {
             // Minimums of half the range centre the weights on zero.

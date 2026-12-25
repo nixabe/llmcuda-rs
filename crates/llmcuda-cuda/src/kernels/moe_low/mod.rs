@@ -1,5 +1,6 @@
 //! Routed experts in the low-bit ggml formats: IQ2_XXS, IQ2_S, IQ3_XXS,
-//! IQ3_S, IQ4_XS and Q4_K, each of a layer's stacks in a format of its own.
+//! IQ3_S, IQ4_XS, Q4_K and MXFP4, each of a layer's stacks in a format of
+//! its own.
 //!
 //! [`LowExperts`] is one model's experts at one shape: gate, up and down
 //! under a clamped SwiGLU, or up and down under a squared ReLU, clamped or

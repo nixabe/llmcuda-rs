@@ -23,17 +23,20 @@ pub enum LowFormat {
     Iq4Xs,
     /// Q4_K, 4.5 bits.
     Q4K,
+    /// MXFP4, 4.25 bits: E2M1 values, a power of two for every 32.
+    Mxfp4,
 }
 
 impl LowFormat {
     /// Every format, in the order of the kernels' format codes.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Iq2Xxs,
         Self::Iq2S,
         Self::Iq3Xxs,
         Self::Iq3S,
         Self::Iq4Xs,
         Self::Q4K,
+        Self::Mxfp4,
     ];
 
     /// The format of a ggml tensor type name as GGUF tools print it
@@ -53,6 +56,7 @@ impl LowFormat {
             Self::Iq3S => "IQ3_S",
             Self::Iq4Xs => "IQ4_XS",
             Self::Q4K => "Q4_K",
+            Self::Mxfp4 => "MXFP4",
         }
     }
 
@@ -63,7 +67,7 @@ impl LowFormat {
             Self::Iq2S => 82,
             Self::Iq3Xxs => 98,
             Self::Iq3S => 110,
-            Self::Iq4Xs => 136,
+            Self::Iq4Xs | Self::Mxfp4 => 136,
             Self::Q4K => 144,
         }
     }
@@ -75,7 +79,7 @@ impl LowFormat {
 
     /// Whether its weights are read out of a table. Mirrors `ml_coded`.
     pub(super) const fn has_codebook(self) -> bool {
-        !matches!(self, Self::Iq4Xs | Self::Q4K)
+        !matches!(self, Self::Iq4Xs | Self::Q4K | Self::Mxfp4)
     }
 
     /// The kernels' code for it. Mirrors `ML_IQ2XXS` and the rest.

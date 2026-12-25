@@ -7,17 +7,17 @@
 // by quarter: record `(q, row)` has elements `64 q ..` of the row's 256, two
 // sub-blocks of 32, and is what one thread loads. A weight of every IQ
 // format is `d * step * v` with `v` a signed codebook value, and of Q4_K
-// `d * step * v - dmin * m`.
+// `d * step * v - dmin * m`; of MXFP4 a power of two times `v`.
 
 #define ML_TILE 32
 
 __host__ __device__ constexpr int ml_superblock(int f) {
     return f == ML_IQ2XXS ? 66 : f == ML_IQ2S ? 82 : f == ML_IQ3XXS ? 98
-         : f == ML_IQ3S ? 110 : f == ML_IQ4XS ? 136 : 144;
+         : f == ML_IQ3S ? 110 : f == ML_Q4K ? 144 : 136;
 }
 
 // Whether a format's weights come out of a codebook, by sign and magnitude.
-__host__ __device__ constexpr bool ml_coded(int f) { return f != ML_IQ4XS && f != ML_Q4K; }
+__host__ __device__ constexpr bool ml_coded(int f) { return f < ML_IQ4XS; }
 
 // A record as loaded: the codebook indices end to end (`ml_code`) or the
 // nibbles, a sign word a sub-block, scales, and `d`; `h` is the header of a
@@ -80,7 +80,7 @@ __device__ __forceinline__ void ml_rec(
         w.c[4] = u.x; w.c[5] = u.y; w.c[6] = u.z; w.c[7] = u.w;
         x += PLANE * 16;
     }
-    if constexpr (F == ML_IQ4XS) {
+    if constexpr (F == ML_IQ4XS || F == ML_MXFP4) {
         const uint2 h = kq_ldg8_a8(x + row * 8);
         w.h = make_uint4(h.x, h.y, 0, 0);
     } else if constexpr (F == ML_Q4K) {
@@ -162,6 +162,11 @@ __device__ __forceinline__ void ml_steps(
     if constexpr (F == ML_IQ4XS) {
         const unsigned ls = ((w.h.y >> (4 * j)) & 15u) | (((w.h.x >> (16 + 2 * j)) & 3u) << 4);
         step[0] = step[1] = ml_half((unsigned short)w.h.x) * scale * (kq_small(ls) - 32.0f);
+    } else if constexpr (F == ML_MXFP4) {
+        // `GGML_E8M0_TO_FP32_HALF` (`ggml-impl.h`): the table's values are
+        // twice the format's.
+        const int e = ((j < 4 ? w.h.x : w.h.y) >> (8 * (j & 3))) & 255;
+        step[0] = step[1] = __int_as_float(e < 2 ? 0x00200000 << e : (e - 1) << 23) * scale;
     } else if constexpr (F == ML_Q4K) {
         // `get_scale_min_k4` (`ggml-quants.c`).
         const int sh = 8 * (j & 3);
@@ -184,7 +189,8 @@ __host__ __device__ constexpr int ml_book(int f) {
 }
 
 // Words `2 m` and `2 m + 1` of sub-block `i`, eight weights before their
-// signs, a byte each: codebook magnitudes, IQ4_XS's signed table values, or
+// signs, a byte each: codebook magnitudes, the signed table values of IQ4_XS
+// and MXFP4, or
 // Q4_K's codes. `book` is the format's codebook.
 template<int F>
 __device__ __forceinline__ void ml_values(
@@ -201,8 +207,10 @@ __device__ __forceinline__ void ml_values(
         const unsigned c = w.c[4 * i + m];
         #pragma unroll
         for (int n = 0; n < 2; ++n) {
-            if constexpr (F == ML_IQ4XS) {
-                const unsigned T0 = 0xBFAD9881u, T1 = 0xF6EADDCFu, T2 = 0x26190D01u, T3 = 0x71594535u;
+            if constexpr (F != ML_Q4K) {
+                constexpr bool MX = F == ML_MXFP4;
+                const unsigned T0 = MX ? 0x03020100u : 0xBFAD9881u, T1 = MX ? 0x0C080604u : 0xF6EADDCFu;
+                const unsigned T2 = MX ? 0xFDFEFF00u : 0x26190D01u, T3 = MX ? 0xF4F8FAFCu : 0x71594535u;
                 const unsigned x = (c >> (16 * n)) & 0xFFFFu;
                 g[n] = __byte_perm(__byte_perm(T0, T1, x & 0x7777u), __byte_perm(T2, T3, x & 0x7777u),
                                    0x3210u | ((x & 0x8888u) >> 1));

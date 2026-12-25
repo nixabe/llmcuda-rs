@@ -29,6 +29,7 @@ pub(crate) mod cuda {
     pub(crate) use llmcuda_cuda::{Cuda as Device, kernels, memory_info};
     pub(crate) const BACKEND: llmcuda_model::DeviceBackend = llmcuda_model::DeviceBackend::Cuda;
 
+    pub(crate) mod library;
     pub(crate) mod viewslice;
 }
 

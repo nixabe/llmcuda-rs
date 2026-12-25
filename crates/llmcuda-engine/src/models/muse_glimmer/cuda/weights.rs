@@ -1,5 +1,6 @@
 //! A matrix, stacked and in the format its products read.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use cudarc::driver::{CudaSlice, CudaStream};
@@ -10,7 +11,7 @@ use llmcuda_cuda::kernels::muse::{Act22, MuseKernels, MuseWeight};
 use llmcuda_gguf::{GgmlType, GgufFile};
 
 use super::super::{Res, err};
-use super::library;
+use crate::device::cuda::library;
 
 /// Which product a pass of a few rows contracts on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -224,7 +225,12 @@ pub(super) fn project(
 ) -> Res<()> {
     match lib {
         Some(lib) if n >= library::MIN_ROWS => {
-            lib.project(stream, kernels, w.weight(), parts, x, out, n, rows, k)
+            let half = |some: Range<usize>, to: &mut CudaSlice<u16>| {
+                let done = kernels.half(stream, w.weight(), some.start, to, some.len(), k);
+                done.map_err(|e| e.to_string())
+            };
+            let done = lib.project(stream, half, parts, x, out, n, rows, k);
+            done.map_err(err)
         }
         _ => hg
             .gemm(

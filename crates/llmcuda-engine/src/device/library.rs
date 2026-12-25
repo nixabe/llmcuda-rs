@@ -1,36 +1,42 @@
 //! A wide prefill piece's projections through the vendor library GEMM.
 //!
 //! `hgemm` turns each weight tile into binary16 inside its own tensor-core
-//! loop. On this model's shapes cuBLASLt contracts binary16 weights faster
-//! than that loop does, by more than turning a whole matrix into binary16
-//! first costs (`docs/BENCHMARKS.md`, WHY). So a piece of at least
-//! [`MIN_ROWS`] rows has each weight turned into binary16 in one scratch —
-//! the values `hgemm` stages, bit for bit (`MuseKernels::half`) — and
-//! contracted there: fp16 operands, fp32 sums and output, as `hgemm`'s.
+//! loop. cuBLASLt contracts binary16 weights faster than that loop does, by
+//! more than turning a whole matrix into binary16 first costs
+//! (`docs/BENCHMARKS.md`, WHY). So a piece of at least [`MIN_ROWS`] rows has
+//! each weight turned into binary16 in one scratch — by the model, whose
+//! format it is, to the values `hgemm` stages, bit for bit — and contracted
+//! there: fp16 operands, fp32 sums and output, as `hgemm`'s.
 //!
-//! The scratch holds the largest matrix but the feed-forward's gate and up,
-//! which go through it as their two halves. Every plan is made with the
-//! pass, for every width a piece is padded to — a multiple of [`PAD`] rows,
-//! the rows past the piece computed and never read — so nothing is planned
-//! or allocated while a pass runs. The library chooses its summation order
-//! by shape, so a row's sums depend on the width it is padded to; a prompt
-//! cut into the same pieces gives the same bits.
+//! The scratch holds the largest matrix, or a part of it for one that goes
+//! through in several stacks of its rows. Every plan is made ahead, for
+//! every width a piece is padded to — a multiple of [`PAD`] rows, the rows
+//! past the piece computed and never read — so nothing is planned or
+//! allocated while a pass runs. The library chooses its summation order by
+//! shape, so a row's sums depend on the width it is padded to; a prompt cut
+//! into the same pieces gives the same bits.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 use cudarc::driver::{CudaSlice, CudaStream};
 use llmcuda_backend::{Backend, DType, Gemm, GemmOperand, GemmSpec};
 use llmcuda_cuda::Cuda;
-use llmcuda_cuda::kernels::muse::{MuseKernels, MuseWeight};
 
-use super::{Res, err};
+/// Its errors are the driver's and the library's, or a shape that was not
+/// planned, all for the log.
+type Res<T> = Result<T, String>;
+
+fn err(e: impl core::fmt::Display) -> String {
+    e.to_string()
+}
 
 /// Rows a piece is padded to a multiple of.
-pub(super) const PAD: usize = 64;
+const PAD: usize = 64;
 /// Fewest rows a piece takes the library for; a narrower one stays with
 /// `hgemm`.
-pub(super) const MIN_ROWS: usize = 512;
+pub(crate) const MIN_ROWS: usize = 512;
 /// Scratch offered to the library.
 const WORKSPACE_BYTES: usize = 4 << 20;
 
@@ -46,7 +52,7 @@ struct Shape {
 type Plan = <Cuda as Gemm>::GemmPlan;
 
 /// The library, its binary16 scratch, and its plans.
-pub(super) struct LibraryGemm {
+pub(crate) struct LibraryGemm {
     lt: <Cuda as Gemm>::GemmLibrary,
     w16: CudaSlice<u16>,
     plans: HashMap<(Shape, usize), Plan>,
@@ -57,7 +63,7 @@ impl LibraryGemm {
     /// For pieces of up to `width` rows through `projections`, each `(rows,
     /// k, parts)`: a matrix `[rows][k]` contracted as `parts` equal
     /// stacks of rows. `None` when no piece is wide enough to take it.
-    pub(super) fn new(
+    pub(crate) fn new(
         stream: &Arc<CudaStream>,
         width: usize,
         projections: &[(usize, usize, usize)],
@@ -85,6 +91,9 @@ impl LibraryGemm {
             };
             scratch = scratch.max(shape.rows * k);
             for &t in &widths {
+                if plans.contains_key(&(shape, t)) {
+                    continue;
+                }
                 // The binary16 weight `[rows][k]` row-major is a
                 // column-major k x rows matrix: transposed, the left
                 // operand. The activations `[t][k]` are k x t the same
@@ -113,16 +122,26 @@ impl LibraryGemm {
         }))
     }
 
+    /// Device bytes [`Self::new`] takes for these.
+    pub(crate) fn bytes(width: usize, projections: &[(usize, usize, usize)]) -> usize {
+        let of = |&(rows, k, parts): &(usize, usize, usize)| 2 * rows / parts * k;
+        match projections.iter().map(of).max() {
+            Some(scratch) if width >= MIN_ROWS => scratch + WORKSPACE_BYTES,
+            _ => 0,
+        }
+    }
+
     /// `out[t][..rows] = x[t] w^T` for a piece of `n` rows (at least
     /// [`MIN_ROWS`]), `w` `[rows][k]` in `parts` stacks, as planned.
-    /// The rows past `n` up to the padded width are computed too, from
-    /// whatever `x` holds there: `x` and `out` must reach them.
+    /// `half` submits the turning of some of `w`'s rows into binary16, one
+    /// after another from the start of the slice it is given. The rows past
+    /// `n` up to the padded width are computed too, from whatever `x` holds
+    /// there: `x` and `out` must reach them.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn project(
+    pub(crate) fn project(
         &mut self,
         stream: &Arc<CudaStream>,
-        kernels: &MuseKernels,
-        w: MuseWeight<'_>,
+        mut half: impl FnMut(Range<usize>, &mut CudaSlice<u16>) -> Res<()>,
         parts: usize,
         x: &CudaSlice<u16>,
         out: &mut CudaSlice<f32>,
@@ -148,9 +167,7 @@ impl LibraryGemm {
             .get(&(shape, t))
             .ok_or_else(|| err(format!("no plan for {shape:?} at {t} rows")))?;
         for part in 0..parts {
-            kernels
-                .half(stream, w, part * shape.rows, w16, shape.rows, k)
-                .map_err(err)?;
+            half(part * shape.rows..(part + 1) * shape.rows, w16)?;
             let a = Cuda::address(&*w16, stream);
             let b = Cuda::address(x, stream);
             let c = Cuda::address(&*out, stream).element::<f32>(part * shape.rows);

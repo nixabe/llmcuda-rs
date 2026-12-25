@@ -12,10 +12,10 @@ use llmcuda_cuda::kernels::muse::{
 use llmcuda_model::MuseConfig;
 
 use super::super::{MuseError, Res, err};
-use super::library;
 use super::model::MuseModel;
 use super::state::MuseState;
 use super::weights::Product;
+use crate::device::cuda::library;
 
 /// Rows of the widest prefill piece.
 pub const SERVING_PASS_ROWS: usize = MuseConfig::SERVING_PASS_ROWS as usize;
@@ -156,7 +156,8 @@ impl MusePass {
                     (2 * ffn, hd, 2),
                     (hd, ffn, 1),
                 ],
-            )?,
+            )
+            .map_err(err)?,
             attn_ws: a(decode_workspace(b, model.kv_heads, splits))?,
             attn_splits: splits,
             attn_runs: a(prefill_workspace(width, model.q_heads))?,

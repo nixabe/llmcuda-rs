@@ -38,7 +38,6 @@
 mod decode;
 pub mod dflash2;
 pub(crate) mod images;
-mod library;
 mod model;
 mod pass;
 mod prefill;

@@ -2,7 +2,8 @@
 
 use std::sync::Arc;
 
-use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
+use cudarc::driver::{CudaSlice, CudaStream};
+use llmcuda_cuda::comm::Rank;
 use llmcuda_cuda::kernels::hgemm::{HalfWeight, HgemmKernels};
 use llmcuda_cuda::kernels::hy4::Hy4Kernels;
 use llmcuda_cuda::kernels::hy4_trunk::{GEMV_MAX_ROWS, Run, TrunkKernels};
@@ -26,13 +27,17 @@ pub(super) struct Kernels {
 impl Kernels {
     /// `formats` are those of the card's routed layers.
     pub fn new(
-        ctx: &Arc<CudaContext>,
-        stream: &Arc<CudaStream>,
+        rank: &Rank,
         config: &ModelConfig,
         hy: &Hy4Config,
         share: &Share,
         formats: &[LowFormats],
     ) -> Res<Self> {
+        let (ctx, stream) = (&rank.device, &rank.stream);
+        let trunk = match share.is_partial() {
+            true => TrunkKernels::joined(ctx, &rank.comm),
+            false => TrunkKernels::new(ctx),
+        };
         let activation = LowActivation::SwigluClamp {
             limit: hy.expert_clamp(),
         };
@@ -44,7 +49,7 @@ impl Kernels {
         };
         let last = share.layers.end == config.num_layers as usize;
         Ok(Self {
-            trunk: TrunkKernels::new(ctx).map_err(err)?,
+            trunk: trunk.map_err(err)?,
             attention: Hy4Kernels::new(ctx).map_err(err)?,
             experts: LowExperts::new(ctx, stream, shape, activation, formats).map_err(err)?,
             gemm: HgemmKernels::new(ctx).map_err(err)?,

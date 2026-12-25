@@ -8,6 +8,7 @@ use llmcuda_backend::{
 };
 
 use super::driver::Cuda;
+use crate::comm::Joint;
 
 /// A CUDA kernel launch being assembled: the driver wrapper's own builder,
 /// fed through the contract.
@@ -98,6 +99,15 @@ impl<'a, 'b: 'a, T> PushArg<&'b CudaSlice<T>> for CudaLaunch<'a> {
 impl<'a, 'b: 'a, T> PushArg<&'b mut CudaSlice<T>> for CudaLaunch<'a> {
     #[inline(always)]
     fn arg(&mut self, arg: &'b mut CudaSlice<T>) -> &mut Self {
+        self.args.arg(arg);
+        self
+    }
+}
+
+/// The other cards, for a kernel that sums over them on its way.
+impl<'a, 'b: 'a> PushArg<&'b Joint> for CudaLaunch<'a> {
+    #[inline(always)]
+    fn arg(&mut self, arg: &'b Joint) -> &mut Self {
         self.args.arg(arg);
         self
     }

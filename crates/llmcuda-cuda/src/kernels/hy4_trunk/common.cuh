@@ -4,6 +4,9 @@
 
 #define H4_INF (__int_as_float(0x7f800000))
 
+// Residual streams.
+#define H4_STREAMS 4
+
 __device__ __forceinline__ float h4_widen(unsigned short h) {
     float f;
     asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h));

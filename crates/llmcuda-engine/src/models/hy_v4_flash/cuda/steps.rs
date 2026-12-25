@@ -3,11 +3,13 @@
 use cudarc::driver::CudaSlice;
 use llmcuda_backend::{Backend, Collective};
 use llmcuda_cuda::Cuda;
-use llmcuda_cuda::comm::Rank;
+use llmcuda_cuda::comm::{Joint, Rank};
 use llmcuda_cuda::kernels::hy4::{
     IndexerInputs, IndexerWeights, LayerCaches, LayerWeights as AttentionWeights, Pass, PassView,
 };
-use llmcuda_cuda::kernels::hy4_trunk::{Activations, EngramOperands, Gate, Join, Read, Run, Write};
+use llmcuda_cuda::kernels::hy4_trunk::{
+    Activations, EngramOperands, Gate, Join, Output, Read, Run, SPREAD_ROWS, Write,
+};
 use llmcuda_cuda::kernels::lm_head::{HeadFormat, HeadTensor};
 use llmcuda_cuda::kernels::moe_low::LowStacks;
 use llmcuda_model::Hy4Config;
@@ -34,6 +36,8 @@ pub(super) struct Card<'a> {
     pub eps: f32,
     /// Whether a block's output is a part of it, to be summed.
     pub partial: bool,
+    /// Whether the last block's still is.
+    pub apart: bool,
     pub tap: Option<&'a Tap<'a>>,
 }
 
@@ -62,6 +66,7 @@ impl Card<'_> {
     /// nothing read from them yet.
     pub fn end(&mut self, owed: Owed<'_>, layer: usize) -> Res<()> {
         let written = owed.is_some();
+        self.sum()?;
         self.turn(owed, None)?;
         if written {
             let width = self.hy.streams as usize * self.hidden;
@@ -76,6 +81,7 @@ impl Card<'_> {
         if owed.is_none() && next.is_none() {
             return Ok(());
         }
+        let joint = self.joint(next.is_some())?;
         let s = &mut *self.s;
         let [current, following] = &mut s.gates;
         let reads = next.is_some();
@@ -85,7 +91,7 @@ impl Card<'_> {
                 &self.rank.stream,
                 &mut s.streams,
                 owed.map(|norm| Write {
-                    output: &s.out,
+                    output: output(&mut s.out, joint),
                     norm,
                     weights: current,
                 }),
@@ -111,6 +117,7 @@ impl Card<'_> {
 
     /// The last write, and the head's read.
     pub fn head_turn(&mut self, owed: Owed<'_>, head: &HeadWeights) -> Res<()> {
+        let joint = self.joint(true)?;
         let s = &mut *self.s;
         self.kernels
             .trunk
@@ -118,7 +125,7 @@ impl Card<'_> {
                 &self.rank.stream,
                 &mut s.streams,
                 owed.map(|norm| Write {
-                    output: &s.out,
+                    output: output(&mut s.out, joint),
                     norm,
                     weights: &s.gates[0],
                 }),
@@ -314,8 +321,8 @@ impl Card<'_> {
             &mut s.partial,
             rows,
         )?;
-        self.sum()?;
-        self.seen("attn_out_raw", layer, |s| &s.out, self.hidden);
+        self.apart = self.partial;
+        self.seen_output("attn_out_raw", layer)?;
         Ok(())
     }
 
@@ -397,17 +404,46 @@ impl Card<'_> {
             &mut s.partial,
             rows,
         )?;
-        self.sum()?;
-        self.seen("ffn_out_raw", layer, |s| &s.out, self.hidden);
+        self.apart = self.partial;
+        self.seen_output("ffn_out_raw", layer)?;
         Ok(())
     }
 
-    /// Make a block's output whole on every card that has a part of it.
+    /// Show the tap, if there is one, a block's output, which it needs whole.
+    fn seen_output(&mut self, name: &str, layer: usize) -> Res<()> {
+        if self.tap.is_some() {
+            self.sum()?;
+            self.seen(name, layer, |s| &s.out, self.hidden);
+        }
+        Ok(())
+    }
+
+    /// Make the last block's output whole on every card that has a part of
+    /// it, unless it is.
     fn sum(&mut self) -> Res<()> {
-        if self.partial {
+        if std::mem::take(&mut self.apart) {
             let len = self.rows * self.hidden;
             self.rank.comm.all_reduce_sum(&mut self.s.out, 0, len)?;
         }
         Ok(())
+    }
+
+    /// What the next turn sums the output with if it is still in parts. A
+    /// turn that cannot has it summed here.
+    fn joint(&mut self, reads: bool) -> Res<Option<Joint>> {
+        if self.apart && reads && self.rows <= SPREAD_ROWS {
+            self.apart = false;
+            return Ok(self.rank.comm.joint()?);
+        }
+        self.sum()?;
+        Ok(None)
+    }
+}
+
+/// A block's output as a turn takes it.
+fn output(out: &mut CudaSlice<f32>, joint: Option<Joint>) -> Output<'_> {
+    match joint {
+        Some(joint) => Output::Part(out, joint),
+        None => Output::Whole(out),
     }
 }

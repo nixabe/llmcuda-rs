@@ -30,22 +30,32 @@ use std::sync::Arc;
 use llmcuda_backend::{Backend, LaunchDims};
 
 use crate::backend::Cuda;
+use crate::comm::Comm;
 use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, DriverError};
 
 pub use best::{Best, BestScratch};
 pub use dense::{Dense, Floats, GEMV_MAX_ROWS, MAX_RUNS, Run};
 pub use engram::EngramOperands;
 pub use route::Join;
-pub use streams::{Gate, Read, TurnScratch, Write};
+pub use streams::{Gate, Output, Read, SPREAD_ROWS, TurnScratch, Write};
 
 const SRC: &str = concat!(
     "\n",
     include_str!("common.cuh"),
     include_str!("dense.cuh"),
     include_str!("streams.cuh"),
+    include_str!("turn.cuh"),
     include_str!("engram.cuh"),
     include_str!("route.cuh"),
     include_str!("best.cuh")
+);
+
+/// The one kernel that sums over the cards on its way, behind
+/// [`Comm::joint_source`](crate::comm::Comm::joint_source).
+const JOINT: &str = concat!(
+    "\n#define H4_JOINT\n",
+    include_str!("common.cuh"),
+    include_str!("turn.cuh")
 );
 
 /// Residual streams the kernels are built for. Mirrors `H4_STREAMS`.
@@ -135,6 +145,8 @@ pub struct TrunkKernels {
     turn: CudaFunction,
     turn_sums: CudaFunction,
     turn_parts: CudaFunction,
+    /// The first of a spread turn's two, for an output in parts.
+    turn_sums_joint: Option<CudaFunction>,
     engram_rows: CudaFunction,
     engram_add: CudaFunction,
     route: CudaFunction,
@@ -148,7 +160,19 @@ pub struct TrunkKernels {
 }
 
 impl TrunkKernels {
-    /// Compile and load.
+    /// Compile and load, for a card that shares its layers with the others
+    /// of `comm` or has them whole.
+    pub fn joined(ctx: &Arc<CudaContext>, comm: &Comm) -> Res<Self> {
+        let mut kernels = Self::new(ctx)?;
+        if let Some(source) = comm.joint_source() {
+            let image = Cuda::compile(ctx, &(source + JOINT), "hy4_trunk_joint");
+            let module = Cuda::load(ctx, &image.map_err(TrunkError::Compile)?)?;
+            kernels.turn_sums_joint = Some(Cuda::kernel(&module, "h4_turn_sums_joint")?);
+        }
+        Ok(kernels)
+    }
+
+    /// Compile and load, for a card by itself.
     pub fn new(ctx: &Arc<CudaContext>) -> Res<Self> {
         let image = Cuda::compile(ctx, SRC, "hy4_trunk").map_err(TrunkError::Compile)?;
         let module = Cuda::load(ctx, &image)?;
@@ -163,6 +187,7 @@ impl TrunkKernels {
             turn: k("h4_turn")?,
             turn_sums: k("h4_turn_sums")?,
             turn_parts: k("h4_turn_parts")?,
+            turn_sums_joint: None,
             engram_rows: k("h4_engram_rows")?,
             engram_add: k("h4_engram_add")?,
             route: k("h4_route")?,

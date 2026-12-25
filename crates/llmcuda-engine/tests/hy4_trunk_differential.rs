@@ -8,10 +8,11 @@
 use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
-use llmcuda_backend::Backend;
+use llmcuda_backend::{Backend, Collective};
 use llmcuda_cuda::Cuda;
+use llmcuda_cuda::comm::{CommConfig, CommError, Joint, Team};
 use llmcuda_cuda::kernels::hy4_trunk::{
-    Activations, Best, BestScratch, Dense, EngramOperands, Floats, Gate, Join, Read, Run,
+    Activations, Best, BestScratch, Dense, EngramOperands, Floats, Gate, Join, Output, Read, Run,
     TrunkKernels, TurnScratch, Write,
 };
 use llmcuda_kernels::compare::{Tolerance, assert_matches, compare};
@@ -228,7 +229,7 @@ fn a_turn_is_a_write_then_a_read() {
                 &r.stream,
                 &mut st,
                 Some(Write {
-                    output: &r.up(&output),
+                    output: Output::Whole(&r.up(&output)),
                     norm: &r.up(&post),
                     weights: &r.up(&w_in),
                 }),
@@ -322,6 +323,73 @@ fn a_turn_is_a_write_then_a_read() {
             })
             .collect();
         assert!(compare(&wrong, &want_x).max_abs_error > 0.1);
+    }
+}
+
+/// Two cards with a part each of a block's output turn it as one does that
+/// has their sum: the same bits, everywhere, and the sum left on both. Both
+/// may be the same card.
+#[test]
+fn a_turn_sums_an_output_in_parts_on_the_way() {
+    let Some(r) = rig() else { return };
+    let mut rng = Rng::new(9);
+    let g = gate(&mut rng, 2);
+    let (post, pre) = (rng.vec_f32(N, 0.1, 2.0), rng.vec_f32(N, 0.1, 2.0));
+    let cards = Cuda::device_count().unwrap().min(2);
+    let mut team = Team::new(&[0, 1 % cards], &CommConfig::tensor(), |rank| {
+        let kernels = TrunkKernels::joined(&rank.device, &rank.comm);
+        Ok::<_, CommError>(Rig {
+            stream: Arc::clone(&rank.stream),
+            kernels: kernels.map_err(|e| CommError::Compile(e.to_string()))?,
+        })
+    })
+    .unwrap();
+    // Widths that share blocks and their counts, in turn.
+    for t in [1usize, 8, 1, 3, 1, 1, 8] {
+        let start = rng.vec_f32(t * S * N, -3.0, 3.0);
+        let parts = [0, 1].map(|_| rng.vec_f32(t * N, -5.0, 5.0));
+        let whole: Vec<f32> = parts[0].iter().zip(&parts[1]).map(|(a, b)| a + b).collect();
+        let w_in = rng.vec_f32(t * S, 0.0, 2.0);
+        let turn = |rig: &Rig, output: &mut CudaSlice<f32>, joint: Option<Joint>| {
+            let mut st = rig.up(&start);
+            let (mut x, mut w_out) = (rig.zeros(t * N), rig.zeros(t * S));
+            let mut scratch = TurnScratch::new(&rig.stream, N).unwrap();
+            let write = Write {
+                output: match joint {
+                    Some(joint) => Output::Part(output, joint),
+                    None => Output::Whole(output),
+                },
+                norm: &rig.up(&post),
+                weights: &rig.up(&w_in),
+            };
+            let read = Read {
+                gate: &g.device(rig),
+                norm: &rig.up(&pre),
+                input: Activations {
+                    full: Some(&mut x),
+                    half: None,
+                },
+                weights: Some(&mut w_out),
+                gate_eps: GATE_EPS,
+                magnitude: 2.0,
+            };
+            let (write, read) = (Some(write), Some(read));
+            rig.kernels
+                .turn(&rig.stream, &mut st, write, read, N, t, EPS, &mut scratch)
+                .unwrap();
+            [rig.down(&st), rig.down(&x), rig.down(&w_out)]
+        };
+        let want = turn(&r, &mut r.up(&whole), None);
+        let got = team.run(|rank, rig| {
+            let mut output = rig.up(&parts[rank.comm.rank()]);
+            let joint = rank.comm.joint()?.expect("two cards");
+            let got = turn(rig, &mut output, Some(joint));
+            Ok::<_, CommError>((got, rig.down(&output)))
+        });
+        for (got, summed) in got.unwrap() {
+            assert!(got == want, "{t} positions");
+            assert!(summed == whole, "{t} positions: the sum");
+        }
     }
 }
 

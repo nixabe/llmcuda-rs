@@ -81,7 +81,7 @@ impl Part {
             .clone()
             .filter(|&l| l >= hy.leading_dense as usize);
         let formats: Vec<_> = routed.map(|l| loader.formats(l)).collect::<Res<_>>()?;
-        let kernels = Kernels::new(&rank.device, stream, config, hy, &share, &formats)?;
+        let kernels = Kernels::new(rank, config, hy, &share, &formats)?;
         let layers = loader.layers()?;
         let head = match share.layers.end == config.num_layers as usize {
             true => Some(loader.head()?),
@@ -153,7 +153,7 @@ impl Part {
         }
         // The n-gram rows come later: they are being gathered.
         let hashing = |l: &LayerWeights| l.engram.as_ref().map(|e| e.module);
-        let last_hashing = self.layers.iter().filter_map(hashing).last();
+        let last_hashing = self.layers.iter().filter_map(hashing).next_back();
         if last_hashing.is_some() {
             Cuda::copy_from_host(stream, &input.live, &mut up.live, 0).map_err(err)?;
         } else {
@@ -178,6 +178,7 @@ impl Part {
             rows,
             eps: self.hy.rms_eps(),
             partial: self.share.is_partial(),
+            apart: false,
             tap,
         };
         if self.share.layers.start == 0 {

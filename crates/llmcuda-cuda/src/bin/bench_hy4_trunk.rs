@@ -21,7 +21,7 @@ use cudarc::driver::{CudaSlice, CudaStream};
 use llmcuda_backend::{Backend, EventKind, KernelLaunch, LaunchDims, PushArg};
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::hy4_trunk::{
-    Activations, Dense, Gate, Read, Run, STREAMS, TrunkKernels, TurnScratch, Write,
+    Activations, Dense, Gate, Output, Read, Run, STREAMS, TrunkKernels, TurnScratch, Write,
 };
 use tracing::{info, warn};
 
@@ -278,7 +278,7 @@ fn between(
         at = (at + 1) % gates.len();
         let [from, to] = &mut weights;
         let write = Write {
-            output: &output,
+            output: Output::Whole(&output),
             norm: &norm,
             weights: from,
         };

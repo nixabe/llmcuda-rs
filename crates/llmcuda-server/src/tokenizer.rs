@@ -313,10 +313,10 @@ fn from_metadata(gguf: &GgufFile) -> Result<Tokenizer, TokenizerError> {
     Ok(tokenizer)
 }
 
-/// The least text [`encode_prompt`] makes a piece of. On 16 threads and
-/// prompts up to 64 KB, pieces of half or twice this came within a millisecond
-/// of it, those of twice mostly the slower. A prompt with less than two of
-/// them is encoded whole: that takes under a millisecond.
+/// The least text [`pieces`] makes a piece of. On 16 threads and prompts up to
+/// 64 KB, pieces of half or twice this came within a millisecond of it, those
+/// of twice mostly the slower. A prompt with less than two of them is encoded
+/// whole: that takes under a millisecond.
 const PIECE_BYTES: usize = 1024;
 
 /// How much text [`cut`] looks for special tokens in at a time. The search
@@ -324,28 +324,42 @@ const PIECE_BYTES: usize = 1024;
 /// about three times as long as in blocks of this size.
 const SCAN_BYTES: usize = 16 * 1024;
 
-/// The token ids of a rendered prompt: those of `encode(prompt, false)`, with
-/// the messages of a long prompt encoded in parallel.
+/// A rendered prompt in pieces whose token ids ([`encode_pieces`]), one after
+/// another, are those of `encode(prompt, false)`.
 ///
 /// Encoding cuts the text at its special tokens before anything else and
 /// treats what is between them separately, so a prompt cut at the same places
 /// gives the same ids. Text without a special token is one piece however long
-/// it is: a cut at a space or a newline could part what a token spans.
+/// it is: a cut at a space or a newline could part what a token spans. Prompts
+/// that begin alike are cut alike as far as they do, but for the last piece.
+pub fn pieces<'a>(tokenizer: &Tokenizer, prompt: &'a str) -> Vec<&'a str> {
+    if prompt.len() < 2 * PIECE_BYTES {
+        vec![prompt]
+    } else {
+        cut(tokenizer, prompt, PIECE_BYTES, SCAN_BYTES)
+    }
+}
+
+/// Each piece's encoding by itself, several in parallel.
 ///
 /// The threads are rayon's, through the `tokenizers` crate. With
 /// `TOKENIZERS_PARALLELISM=false` in the environment that crate starts none,
 /// and the pieces are encoded one after another on the caller's.
-pub fn encode_prompt(tokenizer: &Tokenizer, prompt: &str) -> Result<Vec<u32>, tokenizers::Error> {
-    let pieces = if prompt.len() < 2 * PIECE_BYTES {
-        vec![prompt]
-    } else {
-        cut(tokenizer, prompt, PIECE_BYTES, SCAN_BYTES)
-    };
+pub fn encode_pieces(
+    tokenizer: &Tokenizer,
+    pieces: Vec<&str>,
+) -> Result<Vec<Encoding>, tokenizers::Error> {
     // The `fast` calls leave out the offsets, which nothing here reads.
     if let [whole] = pieces[..] {
-        return Ok(tokenizer.encode_fast(whole, false)?.get_ids().to_vec());
+        return Ok(vec![tokenizer.encode_fast(whole, false)?]);
     }
-    let encodings = tokenizer.encode_batch_fast(pieces, false)?;
+    tokenizer.encode_batch_fast(pieces, false)
+}
+
+/// The token ids of a rendered prompt.
+#[cfg(test)]
+pub fn encode_prompt(tokenizer: &Tokenizer, prompt: &str) -> Result<Vec<u32>, tokenizers::Error> {
+    let encodings = encode_pieces(tokenizer, pieces(tokenizer, prompt))?;
     let ids: Vec<&[u32]> = encodings.iter().map(Encoding::get_ids).collect();
     Ok(ids.concat())
 }

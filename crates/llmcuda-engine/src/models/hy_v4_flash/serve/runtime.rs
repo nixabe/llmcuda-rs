@@ -7,10 +7,12 @@ use llmcuda_sched::request::{BatchDescription, NewRequest, RequestId};
 use smallvec::SmallVec;
 
 use super::super::cuda::{HyCheckpoint, HyError, HyModel, HyState, MAX_SEQUENCES};
+use super::length::Lengths;
 use super::load::{HyFlashRuntime, refuse};
 use crate::cache::residents::log_resume;
 use crate::cache::snapshots::SnapshotSlots;
 use crate::cache::{PrefixCache, Prompt, Saved, SequenceSave};
+use crate::drafting::DraftTally;
 use crate::image::SequenceImage;
 use crate::sampling::SamplingParams;
 use crate::sampling::picker::{Generated, Output, Stopped, TokenPicker};
@@ -19,14 +21,17 @@ use crate::serving::{ModelRuntime, check_prompt};
 
 /// What the runtime keeps of a sequence.
 pub(super) struct Sequence {
-    state: HyState,
+    pub(super) state: HyState,
     /// The prompt, then every decoded token the state has consumed.
-    tokens: Vec<i32>,
+    pub(super) tokens: Vec<i32>,
     prompt_len: usize,
-    output: Output,
-    picker: TokenPicker,
+    pub(super) output: Output,
+    pub(super) picker: TokenPicker,
     /// Where this sequence can be resumed, ascending.
-    checkpoints: Vec<HyCheckpoint>,
+    pub(super) checkpoints: Vec<HyCheckpoint>,
+    pub(super) tally: DraftTally,
+    /// How its drafts go.
+    pub(super) lengths: Lengths,
 }
 
 impl SequenceSave for HyState {
@@ -73,7 +78,8 @@ impl From<HyError> for RuntimeError {
 
 impl HyFlashRuntime {
     /// Keep an ended sequence for a request that begins as it did.
-    fn retire(&mut self, seq: Sequence) {
+    fn retire(&mut self, id: RequestId, seq: Sequence) {
+        seq.tally.log("hy_v4_flash", id);
         self.residents.keep(
             self.sequences.len(),
             seq.state,
@@ -285,6 +291,8 @@ impl ModelRuntime for HyFlashRuntime {
                 output: Output::new(req.max_output_tokens),
                 picker: TokenPicker::new(sampling, constraint),
                 checkpoints,
+                tally: DraftTally::default(),
+                lengths: Lengths::default(),
             },
         );
         Ok(resumed as u32)
@@ -293,7 +301,7 @@ impl ModelRuntime for HyFlashRuntime {
     fn remove(&mut self, id: RequestId) -> bool {
         match self.sequences.remove(&id) {
             Some(seq) => {
-                self.retire(seq);
+                self.retire(id, seq);
                 true
             }
             None => false,
@@ -331,8 +339,14 @@ impl ModelRuntime for HyFlashRuntime {
                 live.push((item.id, token));
             }
         }
-        for group in live.chunks(MAX_SEQUENCES) {
-            self.decode(group, &mut generated, &mut stopped)?;
+        // Sequences beside one another share a pass a row each; one alone
+        // has the pass's other rows for drafts.
+        if let ([(id, token)], true) = (&live[..], self.drafts > 0) {
+            self.decode_drafted(*id, *token, &mut generated, &mut stopped)?;
+        } else {
+            for group in live.chunks(MAX_SEQUENCES) {
+                self.decode(group, &mut generated, &mut stopped)?;
+            }
         }
         for item in &scheduled.prefills {
             self.prefill(item.id, item.tokens as usize, &mut generated, &mut stopped)?;
@@ -344,9 +358,9 @@ impl ModelRuntime for HyFlashRuntime {
             .iter()
             .filter_map(|(&id, seq)| done(seq).then_some(id))
             .collect();
-        for id in &completed {
-            if let Some(seq) = self.sequences.remove(id) {
-                self.retire(seq);
+        for &id in &completed {
+            if let Some(seq) = self.sequences.remove(&id) {
+                self.retire(id, seq);
             }
         }
         Ok(RuntimeStep {

@@ -6,8 +6,9 @@
 //! device thread has this runtime, and the runtime's
 //! [`HyModel`](super::cuda::HyModel) has a thread a card.
 //!
-//! What it does not do, each refused where it is asked for: images,
-//! drafting, decision requests, and the shared prefix tree's snapshots.
+//! What it does not do, each refused where it is asked for: images, drafts
+//! but those of its published drafter, decision requests, and the shared
+//! prefix tree's snapshots.
 //!
 //! **Prefill.** A prompt's piece is submitted and not waited for, so under a
 //! layer split its pieces follow one another through the cards. A piece ends
@@ -18,13 +19,22 @@
 //! row's arithmetic does not depend on the rows beside it, so a request
 //! generates the tokens it generates alone.
 //!
+//! **Drafts.** With a [`dfly`](super::cuda::dfly) file, a sequence that
+//! decodes alone runs its token and what is drafted after it as the rows of
+//! one pass (`drafted`). Each row chooses what it would have chosen by
+//! itself, so drafts change how many tokens a step yields and never which.
+//! Sequences beside one another decode without.
+//!
 //! **Prefix reuse**, as `muse_glimmer`'s: a sequence that ends stays on the
 //! cards with checkpoints of its sliding layers' windows
 //! ([`HyCheckpoint`](super::cuda::HyCheckpoint)), and a request whose prompt
 //! begins as it did goes on from the furthest point the two share that can
 //! be restored. The caches that grow never leave the cards.
 
+mod drafted;
+mod length;
 mod load;
 mod runtime;
 
+pub use length::{Costs, Lengths, Step};
 pub(crate) use load::HyFlashRuntime;

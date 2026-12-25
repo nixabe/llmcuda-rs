@@ -16,7 +16,6 @@ use super::generate::{Chunk, Collected, Finish, Generation, GenerationSpec, reso
 use super::tools::OfferedTools;
 use super::warn_unsupported;
 use super::{AppState, sse_named};
-use crate::tokenizer::encode_prompt;
 
 const DIALECT: Dialect = Dialect::Anthropic;
 
@@ -307,7 +306,9 @@ fn start(state: &AppState, request: &MessagesRequest) -> Result<Generation, ApiE
     }
     let (tool_parser, constraint) = state.tool_calls(&conversation.tools, thinking);
     let prompt = state.render(&conversation, thinking, DIALECT)?;
-    let prompt = encode_prompt(&state.tokenizer, &prompt)
+    let prompt = state
+        .prompts
+        .encode(&prompt)
         .map_err(|error| ApiError::bad_request(DIALECT, error.to_string()))?;
     let (prompt, images) = super::vision::expand_images(
         state.vision.as_deref(),
@@ -516,7 +517,9 @@ pub(crate) async fn count_tokens(
         request.thinking_enabled(state.default_reasoning),
         DIALECT,
     )?;
-    let prompt = encode_prompt(&state.tokenizer, &prompt)
+    let prompt = state
+        .prompts
+        .encode(&prompt)
         .map_err(|error| ApiError::bad_request(DIALECT, error.to_string()))?;
     Ok(axum::Json(TokenCount {
         input_tokens: super::vision::expanded_token_count(

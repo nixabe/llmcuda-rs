@@ -25,6 +25,7 @@ mod jinja;
 mod markup;
 mod mcp;
 mod openai;
+mod prompts;
 mod responses;
 mod systemone;
 mod tools;
@@ -100,6 +101,7 @@ struct AppState {
     mcp: Option<Arc<llmcuda_mcp::Registry>>,
     engine: Arc<Engine>,
     tokenizer: Arc<Tokenizer>,
+    prompts: Arc<prompts::Prompts>,
     clients: ClientMap,
     next_id: Arc<AtomicU64>,
     api_key: Option<Arc<str>>,
@@ -251,10 +253,12 @@ impl AppState {
                 llmcuda_mcp::Registry::new(config).map_err(|e| e.to_string())
             })
             .transpose()?;
+        let tokenizer = Arc::new(tokenizer);
         Ok(Self {
             mcp,
             engine: Arc::new(engine),
-            tokenizer: Arc::new(tokenizer),
+            prompts: Arc::new(prompts::Prompts::new(tokenizer.clone())),
+            tokenizer,
             clients: Arc::new(Mutex::new(HashMap::new())),
             next_id: Arc::new(AtomicU64::new(1)),
             submit_waiters: Arc::new(AtomicUsize::new(0)),

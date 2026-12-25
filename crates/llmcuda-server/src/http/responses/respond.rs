@@ -14,7 +14,6 @@ use super::super::tools::ParsedToolCall;
 use super::super::{AppState, sse_named, unix_now, warn_unsupported};
 use super::agent::create_agent;
 use super::request::{DIALECT, ResponsesRequest};
-use crate::tokenizer::encode_prompt;
 
 /// The status a response carries, and the detail that explains a truncated
 /// one.
@@ -168,7 +167,9 @@ pub(crate) async fn create(
     }
     let (tool_parser, constraint) = state.tool_calls(&conversation.tools, thinking);
     let prompt = state.render(&conversation, thinking, DIALECT)?;
-    let prompt = encode_prompt(&state.tokenizer, &prompt)
+    let prompt = state
+        .prompts
+        .encode(&prompt)
         .map_err(|error| ApiError::bad_request(DIALECT, error.to_string()))?;
     let (prompt, images) = super::super::vision::expand_images(
         state.vision.as_deref(),

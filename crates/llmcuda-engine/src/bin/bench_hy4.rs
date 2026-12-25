@@ -15,10 +15,13 @@
 //!   overlap with; or a checkpoint, as a server saves one every retention
 //!   interval, in ordinary `host` memory, in `locked` memory, or on the
 //!   cards (`device`).
+//! * `LLMCUDA_BENCH_STEP_ROWS` is the rows of a decode step (default 1), or
+//!   several by commas, each for `tg` steps: up to eight take the narrow
+//!   path, as a step that checks drafts does, with every row's logits.
 //! * `LLMCUDA_BENCH_PERIOD` repeats the tokens after so many. The n-gram table
-//!   is read through the file's mapping, 256 rows of it a position: without
-//!   this, and the table not in memory, a prompt is half a million reads of
-//!   the disk for every pass.
+//!   is read through the file's mapping, 64 rows of it a position: without
+//!   this, and the table not in memory, every pass of a prompt is over a
+//!   hundred thousand reads of the disk.
 //! * `LLMCUDA_CACHE_TYPE_K` and `LLMCUDA_CACHE_TYPE_V` set the cache format.
 //! * `LLMCUDA_HY4_LAYERS` loads the first layers alone: a forward small
 //!   enough to compare two builds on, whose output says nothing.
@@ -109,7 +112,12 @@ fn run(args: &[String]) -> Result<()> {
         Ok("tensor") => SplitMode::Tensor,
         _ => SplitMode::Layer,
     };
-    let positions = shapes.iter().map(|(pp, depth)| pp + depth + tg + 1).max();
+    let step_rows = std::env::var("LLMCUDA_BENCH_STEP_ROWS").unwrap_or("1".into());
+    let step_rows = step_rows.split(',').map(str::parse);
+    let step_rows = step_rows.collect::<std::result::Result<Vec<usize>, _>>()?;
+    let steps = tg * step_rows.iter().sum::<usize>();
+    let positions = shapes.iter().map(|(pp, depth)| pp + depth + steps + 1);
+    let positions = positions.max();
     let limits = Limits {
         pass_rows: number("LLMCUDA_BENCH_CHUNK", 2048)?,
         positions: positions.unwrap_or(1).next_multiple_of(4),
@@ -158,31 +166,43 @@ fn run(args: &[String]) -> Result<()> {
             let (round, way) = (turn / after.len(), turn % after.len());
             let (name, after) = &mut after[way];
             assert!(state.assume_position(depth), "past the caches");
-            let (prefill, decode) = measure(&mut model, &mut state, &tokens, pp, tg, after)?;
-            info!(
-                "{} depth {depth} PP {pp} TG {tg}, {name} after a pass: prefill {prefill:.3} s {:.1} tok/s | decode {:.2} ms/step {:.2} tok/s",
-                if round == 0 { "warm-up " } else { "measured" },
-                pp as f64 / prefill,
-                decode / tg as f64 * 1e3,
-                tg as f64 / decode,
-            );
+            let prefill = prefill(&mut model, &mut state, &tokens, pp, after)?;
+            let kind = if round == 0 { "warm-up " } else { "measured" };
+            for (i, &rows) in step_rows.iter().enumerate() {
+                let decode = decode(&mut model, &mut state, &tokens, tg, rows)?;
+                let what = match i {
+                    0 => format!(
+                        "PP {pp} TG {tg}, {name} after a pass: prefill {prefill:.3} s {:.1} tok/s |",
+                        pp as f64 / prefill
+                    ),
+                    _ => format!("PP {pp} TG {tg}:"),
+                };
+                let of = if rows == 1 {
+                    String::new()
+                } else {
+                    format!(" of {rows} rows")
+                };
+                info!(
+                    "{kind} depth {depth} {what} decode {:.2} ms/step{of} {:.2} tok/s",
+                    decode / tg as f64 * 1e3,
+                    (tg * rows) as f64 / decode,
+                );
+            }
         }
     }
     Ok(())
 }
 
 /// Seconds a prompt of `pp` tokens takes from where `state` is, with `after`
-/// behind each pass of it, and `tg` steps after it.
-fn measure(
+/// behind each pass of it.
+fn prefill(
     model: &mut HyModel,
     state: &mut HyState,
     tokens: &[i32],
     pp: usize,
-    tg: usize,
     after: &mut After,
-) -> Result<(f64, f64)> {
+) -> Result<f64> {
     let (from, width) = (state.position(), model.pass_rows());
-    let mut next = [0];
     model.synchronize()?;
     let started = Instant::now();
     while state.position() < from + pp {
@@ -191,15 +211,27 @@ fn measure(
         model.forward(&mut [(&tokens[..end], state)], outputs)?;
         after.pass(model, state)?;
     }
-    model.greedy(&mut next)?;
+    model.greedy(&mut [0])?;
     model.synchronize()?;
-    let prefill = started.elapsed().as_secs_f64();
+    Ok(started.elapsed().as_secs_f64())
+}
+
+/// Seconds `steps` steps of `rows` rows take, each row's choice on the host
+/// before the next.
+fn decode(
+    model: &mut HyModel,
+    state: &mut HyState,
+    tokens: &[i32],
+    steps: usize,
+    rows: usize,
+) -> Result<f64> {
+    let mut next = vec![0; rows];
     let started = Instant::now();
-    for _ in 0..tg {
-        let end = state.position() + 1;
-        model.forward(&mut [(&tokens[..end], state)], 1)?;
+    for _ in 0..steps {
+        let end = state.position() + rows;
+        model.forward(&mut [(&tokens[..end], state)], rows)?;
         model.greedy(&mut next)?;
     }
     model.synchronize()?;
-    Ok((prefill, started.elapsed().as_secs_f64()))
+    Ok(started.elapsed().as_secs_f64())
 }

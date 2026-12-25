@@ -1254,8 +1254,8 @@ file is in [TOOLCHAIN.md](TOOLCHAIN.md#muse-glimmer-on-this-card).
 ## Hy4.1-flash (`hy_v4_flash`)
 
 **Ahead of llama.cpp in every cell measured, and by more the longer the
-context: prefill 4.0–21×, decode 2.3–3.7×. One slot holds the trained 1,048,576
-tokens on two cards; a prompt of 1,046,508 of them is read in 409 s, and each of
+context: prefill 4.3–23×, decode 2.3–3.7×. One slot holds the trained 1,048,576
+tokens on two cards; a prompt of 1,046,508 of them is read in 360 s, and each of
 ten facts in it is found.** Another model, over two cards, so nothing here is
 comparable to the standing table.
 
@@ -1277,9 +1277,9 @@ bench_hy4 2048@0,16384@0,2048@32768 40   # LLMCUDA_BENCH_SPLIT, LLMCUDA_CACHE_TY
 
 | Cell | tensor split, q8_0 | layer split, q8_0 | llama.cpp's best | ratio |
 | --- | ---: | ---: | ---: | ---: |
-| Prefill 2,048, tok/s | 3,255–3,285 | 2,049–2,060 | 800–813 | 4.0 |
-| Prefill 16,384 | 3,075–3,155 | 3,398–3,399 | 466–467 | 6.7 |
-| Prefill 2,048 at 32,768 | 2,956–3,063 | — | 143 | 21 |
+| Prefill 2,048, tok/s | 3,506–3,519 | 2,049–2,060 | 800–813 | 4.3 |
+| Prefill 16,384 | 3,278–3,282 | 3,398–3,399 | 466–467 | 7.0 |
+| Prefill 2,048 at 32,768 | 3,226–3,236 | — | 143 | 23 |
 | A decoded token after 2,048, ms | 12.95–12.98 | 20.3 | 29.8 | 2.3 |
 | after 16,384 | 13.0–13.6 | 20.4 | 38.6–38.7 | 2.8–3.0 |
 | after 34,816 | 13.35–13.42 | — | 49.6–49.7 | 3.7 |
@@ -1287,7 +1287,7 @@ bench_hy4 2048@0,16384@0,2048@32768 40   # LLMCUDA_BENCH_SPLIT, LLMCUDA_CACHE_TY
 - The ratio is the tensor split's. A layer split reads long prompts faster, its
   cards having a pass each and nothing to exchange within one: through the
   server a prompt of 194,737 tokens of text at 3,558 tok/s where the tensor
-  split does 2,910, one run each. It decodes a token in the time of both cards
+  split does 3,112–3,116. It decodes a token in the time of both cards
   one after the other. `--split-mode tensor` is the setting for one slot that is
   waited for as it writes, `layer` for reading much and writing little.
 - llama.cpp's 2,048 tokens at 32,768 are behind a real prefill of those; the
@@ -1316,16 +1316,15 @@ checked:
 
 | Depth | prefill, tok/s | a step of 1 row, ms | 2 rows | 4 | 8 |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 0 | 3,124–3,178 | 13.0 | 15.4 | 19.7 | 30.6 |
-| 32,768 | 3,061 | 13.4 | 15.9 | 20.3 | 31.7 |
-| 131,072 | 2,961–3,012 | 13.5 | 16.1 | 20.7 | 32.1 |
-| 262,144 | 2,862 | 13.9 | 16.3 | 20.8 | 32.2 |
-| 524,288 | 2,673–2,735 | 14.0 | 16.4 | 20.9 | 32.3 |
-| 1,000,000 | 2,415–2,458 | 14.2 | 16.7 | 21.2 | 32.9 |
+| 0 | 3,323–3,334 | 13.0 | 15.4 | 19.7 | 30.6 |
+| 32,768 | 3,208–3,212 | 13.4 | 15.9 | 20.3 | 31.7 |
+| 131,072 | 3,138–3,145 | 13.5 | 16.1 | 20.7 | 32.1 |
+| 262,144 | 3,053–3,058 | 13.9 | 16.3 | 20.8 | 32.2 |
+| 524,288 | 2,896–2,902 | 14.0 | 16.4 | 20.9 | 32.3 |
+| 1,000,000 | 2,664–2,671 | 14.2 | 16.7 | 21.2 | 32.9 |
 
-The keys at a claimed depth are zeros. A real prompt's rows pick other keys
-each, which costs more: the million tokens below took 409 s where these rates
-add up to some 390.
+The keys at a claimed depth are zeros, and a real prompt costs as much: the
+million tokens below took 360 s, which is what these rates add up to.
 
 ### Drafting
 
@@ -1344,11 +1343,11 @@ llmcuda -m Hy4.1-flash-IQ3_S-00001-of-00002.gguf --split-mode tensor --split-car
 | Cell | |
 | --- | --- |
 | Prompt | 1,046,508 tokens of source and documents, nothing reused |
-| To the first token | 408.5 s, 2,562 tok/s |
+| To the first token | 359.7 s, 2,909 tok/s |
 | Facts asked for, a seven-digit code each at 1% to 98.5% of the way in | 10 of 10 |
-| That answer, 1,292 tokens with the reasoning, drafted | 139 tok/s, 902 of 1,028 drafts kept |
-| Two further questions, 700 tokens each | 114 and 113 tok/s |
-| Their first tokens | 0.25 and 0.15 s (2.6 and 2.3 before the server kept what it had tokenized) |
+| That answer, 1,292 tokens with the reasoning, drafted | 140 tok/s, 902 of 1,028 drafts kept |
+| Two further questions, 700 tokens each | 114 tok/s both |
+| Their first tokens | 0.26 and 0.16 s (2.6 and 2.3 before the server kept what it had tokenized) |
 
 One run each. The answers after the first resume from the prompt's end.
 
@@ -2913,7 +2912,7 @@ listed, and what of that may reach the row's 511th best is scored as before
 - **A row that did not fit was scanned for alone, and a cache of zeros is all
   such rows.** One multiprocessor took all of its pools; with every key the
   same no list has room, and a pass of a model at a claimed depth went from
-  2,448 to 1,567 tok/s at a million positions. The sample now says which
+  2,448 to 1,567 tok/s at a million positions, and is at 2,565–2,575 now. The sample now says which
   lists will not fit, by how many of it are as near under the floor as the
   bound is wide. Those rows are left before they are listed, a warp of such
   rows walks nothing, and all that are left, for whatever reason, go through
@@ -2939,10 +2938,10 @@ alternating pairs:
 | 524,288 | 8.96–10.0 | **4.82** | 8.95–9.97 | **4.57** | 9.59–9.78 | 8.80–10.2 |
 | 1,044,480 | 16.6–16.8 | **7.67–8.60** | 16.8–17.0 | **7.65–8.51** | 15.4–15.6 | 16.1 |
 
-A server that read a prompt of 1,046,508 tokens of text and made every choice
-both ways, waiting for the card before and after each, took 57.9 s a card for
-the old and 34.0 for the new, before rows that are left were taken together;
-51 rows of a million were.
+A server reads 1,046,508 tokens of text in 373.7 and 374.2 s, and 406.0 and
+408.5 without. One that made every choice both ways, waiting for the card
+before and after each, took 57.9 s a card for the old and 34.0 for the new,
+before rows that are left were taken together; 51 rows of a million were.
 
 The codes and lists live in the scratch the scores had (64 MiB a card), so
 nothing is held for them between layers.
@@ -3131,6 +3130,25 @@ Caches in q8_0 cost no more than that: behind passes of eight rows the median is
 Of the 710 ms a pass took before the last line, by nsys: the experts 225, the dense products 184 (19 of it turning them into binary16), attention 160, the turns 66, the sums 48. Two cards under one power limit do not run at one clock: the one here is 6% behind the other on every kernel, which then waits.
 
 **A sum over the cards that is to run beside a product cannot be a kernel.** The sums' 48 ms were processors waiting for a link. Given to a second stream, a run of rows behind the product of the next, they came to **0.5%**: a tensor-core product fills the processors, and the exchange and it wait for each other's blocks. So the product writes binary16, which is what the cards exchange; a copy engine takes a run of it to the other card, and a word behind it that says which run it was; and one kernel, once it sees the word, adds the two (`comm/runs.rs`). What is left of a sum on the processors is reading 12.6 MB twice and writing it once in fp32, and the last run's way: **3.8%** of prefill.
+
+## `hy_v4_flash`: both cards of a tensor split had every row's streams
+
+What lies between two blocks, the output's norm, its write to the four streams, the gate's products with them and the read, is of one row at a time and has no heads or channels to divide. So both cards did it for all 2,048 rows, 67 ms of a pass of 669 on each, and exchanged a block's output whole to be able to. Now each has the streams of half the rows (`divided.rs`). Of a block's output it makes the other's rows first and sends them while it makes its own, adds up its own alone, turns those, and sends the other the rows of the next block's input: as many bytes each way as before. A pass is 643 ms by nsys, with 39 and 42 ms of turns: more than half, for a launch of 341 or 683 rows leaves more of the card idle at its end than one of 2,048.
+
+`bench_hy4`, tensor split, q8_0, 8,192 tokens a depth, three alternating pairs of two rounds, tok/s:
+
+| Depth | both all | each half | |
+| ---: | ---: | ---: | ---: |
+| 0 | 3,170–3,175 | 3,323–3,334 | +4.9% |
+| 32,768 | 3,063–3,067 | 3,208–3,212 | +4.7% |
+| 131,072 | 3,000–3,006 | 3,138–3,145 | +4.6% |
+| 262,144 | 2,917–2,926 | 3,053–3,058 | +4.6% |
+| 524,288 | 2,777–2,779 | 2,896–2,902 | +4.3% |
+| 1,000,000 | 2,565–2,574 | 2,664–2,671 | +3.8% |
+
+2,048 tokens alone go from 3,298–3,336 to 3,506–3,519 (+5.6%). No bit changes: a turn's row knows nothing of the others, and the products are cut into the same runs (`streams_divided_between_two_cards_change_no_bit`). A server reads 194,737 tokens of text in 62.5 and 62.6 s for 65.3 twice, and 1,046,508 in 359.7 for 373.7 and 374.2.
+
+A card waits less, but still waits: the two run at 1,500 and 1,600 MHz under one power limit, and the faster has 41 ms of a pass in which it waits for the other's part, 45 before. A decode step is not divided: its rows are few, and each of its turns is spread over the card already.
 
 ## `hy_v4_flash`: a decoded row is short of launches and round trips, not of products
 
@@ -3925,6 +3943,8 @@ Each row gives the decisive measurement and why it lost.
 | --- | --- |
 | `hy_v4_flash` narrow Q8_0 products (WHY) with a kernel compiled for each width of matrix, with the scales of eight rows side by side so that one load has them all, or with warps side by side over a row that walk down the columns | `bench_hy4_trunk`, the products of a step at half of each layer or whole: **12.20 ms** against 12.22 with widths known at run time; **12.11** against 12.20, for a seventeenth more memory; **14.5** against 14.0. The scale loads and the loop's arithmetic are not what a warp waits for. |
 | `hy_v4_flash` turn between two blocks in a wide pass (WHY) with two or three positions a block sharing one read of the gate, 393 KB a position from the second cache; with every load of a position asked for before any is waited on; with the gate in binary16 | `bench_hy4_trunk`, 2,048 positions, one RTX 8000: **650 us** as it is. Two and three positions a block of 256 threads **887** and **1,096**, and spilled at 512; all loads first **635–641**, which is not worth a second kernel; that with the gate in binary16 **709**, for the conversions. The same traffic with no arithmetic in it is 433–460. |
+| `hy_v4_flash` divided pass (WHY) with uneven shares, more rows for the card whose clock is higher | `bench_hy4`, 16,384 tokens, tok/s: halves 3,282–3,287, the slower card with 42% 3,316, 39% 3,305–3,309, 37% 3,291–3,316, 35% 3,305, 25% 3,240–3,250 | 0.8% at best, and flat from 35 to 42%: the turn is the one step that can be shifted, and a block waits at both ends of it. The share would have to follow the cards' clocks, which follow their temperature |
+| `hy_v4_flash` divided pass (WHY) that turns the next block's first matrix into binary16 while the last rows of its input cross; its turns cut into whole waves of 72 rows, one a processor | Ahead: two pairs, **+0.13%** and **+0.05%**. Waves of 72: 3,305–3,316 tok/s against 3,316 cut anywhere | What crosses last is 60 us of a block's 7 ms |
 | `hy_v4_flash` narrow products (WHY) with sixteen rows of weights a warp in place of eight, so that a read of the activations serves twice the weights | `bench_hy4_trunk`, half of each layer, one RTX 8000, ms a step with 576 warps of eight, 288 of sixteen, 576 of sixteen: at one row **6.50**, 8.32, 8.23; at four **7.71**, 9.83, 10.15; at six **9.28**, 16.59, 16.31. |
 | `hy_v4_flash` shared expert's first product on a second stream beside the routed experts, which unpack more than they read | `bench_hy4`, four interleaved rounds in one process, ms a step of one row: 14.40–14.55 without, 14.27–14.43 with it in one build, 13.78–14.23 against 13.67–13.82 with attention's beside it in the next, which attention's alone explains. At four rows and more nothing. The product is 8 us and an event costs one or two. Behind the router on that stream, which is there anyway: 13.02–13.09 against 13.05–13.10. |
 | `hy_v4_flash` prefill in passes of 4,096 or 8,192 rows in place of 2,048 | `bench_hy4`, 16,384 tokens, tensor split: 2,795 tok/s at 2,048, **2,904** at 4,096, 2,767–2,967 at 8,192. Twice the scratch for 3.8%, and a server's passes end at every retention boundary, 2,048 by default. 2,520 at 1,024. |

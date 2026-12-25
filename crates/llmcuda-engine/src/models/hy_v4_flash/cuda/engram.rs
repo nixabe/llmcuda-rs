@@ -73,7 +73,8 @@ impl Card<'_> {
         self.kernels.multiply(on, table, &mut run, products, rows)
     }
 
-    /// Add the embedding that [`Self::hash`] made to the streams.
+    /// Add the embedding that [`Self::hash`] made to the streams. Of a
+    /// divided pass that is to rows nobody reads as well.
     pub fn engram(&mut self, w: &EngramWeights, layer: usize) -> Res<()> {
         let (s, stream, rows) = (&mut *self.s, &self.rank.stream, self.rows);
         let keys = match rows <= GEMV_MAX_ROWS {

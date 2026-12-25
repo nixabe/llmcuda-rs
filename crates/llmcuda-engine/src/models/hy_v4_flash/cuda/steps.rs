@@ -18,9 +18,10 @@ use llmcuda_cuda::kernels::moe_low::LowStacks;
 use llmcuda_model::Hy4Config;
 use smallvec::{SmallVec, smallvec};
 
+use super::divided::Divided;
 use super::engram::Hashing;
 use super::forward::{Seen, Tap};
-use super::kernels::Kernels;
+use super::kernels::{Kept, Kernels};
 use super::scratch::Scratch;
 use super::weights::{AttnWeights, FfnWeights, HeadWeights, IndexerWeights, RoutedWeights};
 use super::{Res, err};
@@ -43,6 +44,8 @@ pub(super) struct Card<'a> {
     /// Whether the last block's still is.
     pub apart: bool,
     pub tap: Option<&'a Tap<'a>>,
+    /// Which rows' streams this card has, if not all.
+    pub divided: Option<Divided>,
 }
 
 impl Card<'_> {
@@ -84,6 +87,9 @@ impl Card<'_> {
         if owed.is_none() && next.is_none() {
             return Ok(());
         }
+        if let Some(divided) = self.divided.clone() {
+            return self.turn_divided(&divided, owed, next);
+        }
         let joint = self.joint()?;
         let s = &mut *self.s;
         let [current, following] = &mut s.gates;
@@ -120,6 +126,9 @@ impl Card<'_> {
 
     /// The last write, and the head's read.
     pub fn head_turn(&mut self, owed: Owed<'_>, head: &HeadWeights) -> Res<()> {
+        if let Some(divided) = self.divided.clone() {
+            return self.head_turn_divided(&divided, owed, head);
+        }
         let joint = self.joint()?;
         let s = &mut *self.s;
         self.kernels
@@ -302,7 +311,9 @@ impl Card<'_> {
                 .map_err(err)?;
         }
         let out = Run::new(&w.out, &mut s.out);
-        self.apart = kernels.finish(rank, &s.y, out, &mut s.products, rows, self.partial)?;
+        let kept = kept(self.partial, &self.divided);
+        let has = kernels.finish(rank, &s.y, out, &mut s.products, rows, kept)?;
+        self.apart = matches!(has, Kept::Part);
         self.seen_output("attn_out_raw", layer)?;
         Ok(())
     }
@@ -426,7 +437,9 @@ impl Card<'_> {
             trunk
                 .join(stream, &s.wide, routed, s.y.to(rows), shape, rows)
                 .map_err(err)?;
-            self.apart = kernels.finish(rank, &s.y, out, &mut s.products, rows, self.partial)?;
+            let kept = kept(self.partial, &self.divided);
+            let has = kernels.finish(rank, &s.y, out, &mut s.products, rows, kept)?;
+            self.apart = matches!(has, Kept::Part);
         }
         self.seen_output("ffn_out_raw", layer)?;
         Ok(())
@@ -465,6 +478,15 @@ impl Card<'_> {
         }
         self.sum()?;
         Ok(None)
+    }
+}
+
+/// What a card is to have of a block's output.
+fn kept(partial: bool, divided: &Option<Divided>) -> Kept<'_> {
+    match divided {
+        Some(divided) => Kept::Rows(divided),
+        None if partial => Kept::Part,
+        None => Kept::Whole,
     }
 }
 

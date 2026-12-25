@@ -6,7 +6,9 @@
 //! layer on a part of its heads and channels, and the cards sum their parts
 //! of a block's output, which is all they exchange: the sum has the same
 //! bits on each, so the streams, and with them the cache rows, the routing
-//! and the indexer's picks, are the same on each.
+//! and the indexer's picks, are the same on each. Two cards divide the
+//! streams of a wide pass by its rows and exchange the blocks' inputs too
+//! ([`Divided`]).
 
 use std::sync::Arc;
 
@@ -21,6 +23,7 @@ use llmcuda_model::{Hy4Config, ModelConfig};
 use smallvec::SmallVec;
 
 use super::dfly::{Drafter, Job, Target};
+use super::divided::Divided;
 use super::engram::Hashing;
 use super::found::Found;
 use super::host::Input;
@@ -32,6 +35,7 @@ use super::state::{HyState, ring, row_format};
 use super::steps::{Card, Owed};
 use super::weights::{HeadWeights, LayerWeights};
 use super::{Limits, Res, err};
+use crate::device::cuda::library;
 
 /// An intermediate value of a pass, on one card.
 pub struct Seen<'a> {
@@ -65,6 +69,8 @@ pub(super) struct Part {
     format: RowFormat,
     /// Whether a layer has a matrix in fp32.
     floats32: bool,
+    /// Whether a wide pass's streams are divided between two cards.
+    pub divides: bool,
 }
 
 impl Part {
@@ -116,6 +122,7 @@ impl Part {
             ring: ring(rows),
             format: row_format(config.kv_cache.k)?,
             share,
+            divides: true,
         })
     }
 
@@ -186,6 +193,12 @@ impl Part {
 
         up.x.always_full = self.floats32 || tap.is_some();
         let (slots, slots_each) = up.slots(stream, rank.comm.rank(), states)?;
+        let divided = self.divides
+            && tap.is_none()
+            && !up.x.always_full
+            && rows >= library::RUNS_FROM
+            && up.products.by_runs().is_some();
+        let divided = divided.then(|| Divided::new(&rank.comm, rows)).flatten();
         let mut card = Card {
             rank,
             hy: &self.hy,
@@ -197,6 +210,7 @@ impl Part {
             partial: self.share.is_partial(),
             apart: false,
             tap,
+            divided,
         };
         if self.share.layers.start == 0 {
             card.seen("hc_init", 0, |s| &s.streams, streams * hidden);

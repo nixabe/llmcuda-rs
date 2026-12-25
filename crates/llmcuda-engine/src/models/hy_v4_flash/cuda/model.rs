@@ -159,6 +159,16 @@ impl HyModel {
         &self.config
     }
 
+    /// Whether two cards of a tensor split divide a wide pass's streams
+    /// between them, as they do unless told not to. It changes no bit.
+    pub fn divide_streams(&mut self, divide: bool) -> Res<()> {
+        self.team.run(|_, part| {
+            part.divides = divide;
+            Res::Ok(())
+        })?;
+        Ok(())
+    }
+
     /// Rows of the widest pass.
     pub fn pass_rows(&self) -> usize {
         self.limits.pass_rows

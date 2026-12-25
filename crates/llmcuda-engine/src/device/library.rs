@@ -71,6 +71,13 @@ fn run_rows(n: usize) -> usize {
     n.div_ceil(runs).next_multiple_of(PAD)
 }
 
+/// The runs of a pass of `n` rows, which are the same for every such pass.
+pub(crate) fn runs_of(n: usize) -> impl DoubleEndedIterator<Item = Range<usize>> {
+    let each = run_rows(n);
+    let runs = (0..n.div_ceil(each)).map(move |i| i * each);
+    runs.map(move |from| from..n.min(from + each))
+}
+
 /// The most rows of a run of a pass of up to `width`, or none where no pass
 /// is long enough for two.
 pub(crate) fn most_run_rows(width: usize) -> usize {
@@ -169,7 +176,7 @@ impl LibraryGemm {
 
     /// As [`Self::project`] of a whole matrix, to binary16 and a run of the
     /// pass's rows at a time: `done` is told of each once it is submitted.
-    /// The runs are the same for every pass of `n` rows.
+    /// `each` are those of [`runs_of`] the pass's rows, in any order.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn project_runs(
         &mut self,
@@ -177,15 +184,14 @@ impl LibraryGemm {
         half: impl FnOnce(Range<usize>, &mut CudaSlice<u16>) -> Res<()>,
         x: &CudaSlice<u16>,
         out: &mut CudaSlice<u16>,
-        n: usize,
+        each: impl IntoIterator<Item = Range<usize>>,
         (rows, k): (usize, usize),
         mut done: impl FnMut(&CudaSlice<u16>, Range<usize>) -> Res<()>,
     ) -> Res<()> {
         let Self { lt, w16, runs, .. } = self;
         half(0..rows, w16)?;
-        for from in (0..n).step_by(run_rows(n)) {
-            let run = from..n.min(from + run_rows(n));
-            let t = run.len().next_multiple_of(PAD);
+        for run in each {
+            let (from, t) = (run.start, run.len().next_multiple_of(PAD));
             if x.len() < (from + t) * k || out.len() < (from + t) * rows {
                 return Err(format!(
                     "rows {run:?} padded to {t}: x {} out {}",

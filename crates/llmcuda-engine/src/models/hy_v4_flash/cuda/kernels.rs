@@ -7,7 +7,7 @@ use std::sync::Arc;
 use cudarc::driver::{CudaSlice, CudaStream};
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
-use llmcuda_cuda::comm::{RUNS_AHEAD, Rank};
+use llmcuda_cuda::comm::Rank;
 use llmcuda_cuda::kernels::hgemm::{HalfWeight, HgemmKernels};
 use llmcuda_cuda::kernels::hy4::Hy4Kernels;
 use llmcuda_cuda::kernels::hy4_trunk::{Floats, GEMV_MAX_ROWS, Input, Run, TrunkKernels};
@@ -16,10 +16,24 @@ use llmcuda_cuda::kernels::moe_low::{LowActivation, LowExperts, LowFormats};
 use llmcuda_model::{Hy4Config, ModelConfig};
 
 use super::beside::Beside;
+use super::divided::Divided;
 use super::scratch::{Acts, MAX_OUTPUTS};
 use super::share::Share;
 use super::{Res, err, experts_shape};
 use crate::device::cuda::library::{self, LibraryGemm};
+
+/// Runs of a sum on their way while the next is computed.
+const AHEAD: usize = 2;
+
+/// What a card has of a block's output.
+#[derive(Clone, Copy)]
+pub(super) enum Kept<'a> {
+    Whole,
+    /// Its part of each value, to be summed over the cards.
+    Part,
+    /// Its own rows whole, and of the others nothing.
+    Rows(&'a Divided),
+}
 
 pub(super) struct Kernels {
     pub beside: Beside,
@@ -68,6 +82,11 @@ impl Products {
             library,
             parts,
         })
+    }
+
+    /// What it takes to sum a block's output by runs, if there is such.
+    pub(super) fn by_runs(&mut self) -> Option<(&mut LibraryGemm, &mut CudaSlice<u16>)> {
+        Some((self.library.as_mut()?, self.parts.as_mut()?))
     }
 }
 
@@ -166,30 +185,35 @@ impl Kernels {
         Ok(())
     }
 
-    /// A block's last product, whose rows are its output: on one card of a
-    /// `partial` model its part of it. Whether it is that still.
+    /// A block's last product, whose rows are its output, of which the card
+    /// is to have `kept`. What it has.
     ///
     /// A long pass's is summed on the way, a run of rows at a time: the parts
     /// of one go to the other cards while the next is computed.
-    pub fn finish(
+    pub fn finish<'a>(
         &self,
         rank: &Rank,
         x: &Acts,
         mut run: Run<'_>,
         products: &mut Products,
         rows: usize,
-        partial: bool,
-    ) -> Res<bool> {
-        if partial
-            && rows >= library::RUNS_FROM
-            && let Some(library) = &mut products.library
-            && let Some(parts) = &mut products.parts
-        {
-            self.multiply_by_runs(rank, x, &mut run, (library, parts), rows)?;
-            return Ok(false);
+        kept: Kept<'a>,
+    ) -> Res<Kept<'a>> {
+        match kept {
+            Kept::Rows(divided) => {
+                self.multiply_divided(rank, x, run, products, divided)?;
+                return Ok(kept);
+            }
+            Kept::Part if rows >= library::RUNS_FROM => {
+                if let Some(by_runs) = products.by_runs() {
+                    self.multiply_by_runs(rank, x, &mut run, by_runs, rows)?;
+                    return Ok(Kept::Whole);
+                }
+            }
+            Kept::Part | Kept::Whole => {}
         }
         self.multiply(&rank.stream, x, &mut [run], products, rows)?;
-        Ok(partial)
+        Ok(kept)
     }
 
     fn multiply_by_runs(
@@ -211,17 +235,17 @@ impl Kernels {
             let done = self.trunk.dense_half(stream, w, some, to);
             done.map_err(|e| e.to_string())
         };
-        let mut sent = VecDeque::with_capacity(RUNS_AHEAD as usize);
+        let mut sent = VecDeque::with_capacity(AHEAD);
         library
             .project_runs(
                 stream,
                 half,
                 &x.half,
                 parts,
-                rows,
+                library::runs_of(rows),
                 (n, w.k),
                 |parts, some| {
-                    if sent.len() == RUNS_AHEAD as usize
+                    if sent.len() == AHEAD
                         && let Some(first) = sent.pop_front()
                     {
                         take(parts, first)?;

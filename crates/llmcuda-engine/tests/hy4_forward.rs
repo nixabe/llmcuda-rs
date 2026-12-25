@@ -655,3 +655,42 @@ fn the_cards_of_a_tensor_split_hold_the_same_streams() {
     println!("{compared} values the same bits on both cards");
     assert!(compared > 0);
 }
+
+/// Two cards that divide a wide pass's streams between them, each with those
+/// of its own rows, end a prompt and decode behind it in the bits of cards
+/// that both have all: with the halves meeting between two runs of the
+/// products, and within one.
+#[test]
+fn streams_divided_between_two_cards_change_no_bit() {
+    let Some(mut setup) = setup() else {
+        return;
+    };
+    if setup.mode != SplitMode::Tensor {
+        println!("SKIPPED: not a tensor split");
+        return;
+    }
+    let model = &mut setup.model;
+    let tokens: Vec<i32> = (0..3 * PASS_ROWS + 4)
+        .map(|i| 1000 + (i % 11 * 311 + i % 5) as i32)
+        .collect();
+    let prompt = tokens.len() - 3;
+    let mut ends = |divide: bool, width: usize| {
+        model.divide_streams(divide).unwrap();
+        let mut state = model.new_state(tokens.len()).unwrap();
+        read(model, &mut state, &tokens, prompt, width);
+        let mut rows = logits(model, 0);
+        // What the caches hold of the prompt's rows.
+        for to in prompt + 1..=tokens.len() {
+            read(model, &mut state, &tokens, to, 1);
+            rows.extend(logits(model, 0));
+        }
+        rows
+    };
+    for width in [PASS_ROWS, 1100, 1025] {
+        let whole = ends(false, width);
+        assert!(whole.iter().all(|v| v.is_finite()));
+        assert!(ends(true, width) == whole, "passes of {width}");
+        println!("the same bits in passes of {width}");
+    }
+    assert!(ends(true, PASS_ROWS) != ends(true, 1025), "says nothing");
+}

@@ -600,6 +600,58 @@ round-off on a 155,648-element tensor.
 
 ---
 
+## Hy4.1-flash
+
+Everything above is the Qwen3.6 capture's. Hy4.1-flash has two, from one load
+of the model over two cards by the same program:
+
+| | |
+| --- | --- |
+| Model | `models/Hy4.1-flash-GGUF/Hy4.1-flash-IQ3_S-00001-of-00002.gguf`, with its second shard, the n-gram table |
+| llama.cpp | `79513e8`, `b13499`; `src/models/hy-v4-flash.cpp` |
+| Context | `n_ctx = n_batch = n_ubatch = 4096`, caches in f16, flash attention on, `split_mode = LAYER` over two Quadro RTX 8000 |
+| `.golden/hy4-short.bin` | the 19 tokens of section 1's prompt |
+| `.golden/hy4-long.bin` | 3,371 tokens, the first 13,500 bytes of [ARCHITECTURE.md](ARCHITECTURE.md) as it was in December 2026: past the 2,048 positions a sparse layer reads, so its indexer has to choose |
+
+```sh
+export CUDA_VISIBLE_DEVICES=1,2 LLMCUDA_CAPTURE_SPLIT=layer LLMCUDA_CAPTURE_TAIL=32
+tools/oracle/capture "$MODEL" \
+  .golden/hy4-short.bin @short.txt \
+  'hc_init,engram_out-[0-9]+,attn_norm-[0-9]+,attn_kqv-[0-9]+,hc_attn_out-[0-9]+,ffn_norm-[0-9]+,l_out-[0-9]+,result_norm,result_output' \
+  .golden/hy4-long.bin @long.txt
+```
+
+`LLMCUDA_CAPTURE_TAIL` keeps the last 32 positions of every tensor. The rows
+before them are in what those attend. `api.tokens` has every token, which is
+what the test feeds the engine, so the prompts' files are not needed again;
+`api.top1` and `api.margin` have every position's likeliest token and how far
+the next one is behind it.
+
+What is in them, by llama.cpp's own names, `N` a layer:
+
+| Tensor | Shape | |
+| --- | --- | --- |
+| `hc_init` | `[3072, 4, n]` | the four streams before layer 0 |
+| `engram_out-N` | `[3072, 4, n]` | the streams with the n-gram embedding added, layers 1, 11, 21 and 31 |
+| `attn_norm-N`, `ffn_norm-N` | `[3072, n]` | what a block reads from the streams, normalized |
+| `attn_kqv-N` | `[heads * 256, n]` | the heads' outputs, before the output gate |
+| `hc_attn_out-N`, `l_out-N` | `[3072, 4, n]` | the streams behind attention, and behind the layer |
+| `h_nextn` | `[3072, n]` | the head's input |
+| `result_norm`, `result_output` | `[3072]`, `[120832]` | the last position's, and its logits |
+
+**The model has to be read whole.** Its table is 33 GiB in memory and its
+weights 67 GiB on the cards; llama.cpp maps both shards, and a host that is
+short of page cache for the table faults a page a lookup.
+
+**Agreement is not to a bit, nor could it be.** llama.cpp contracts Q8_0 by
+rounding the activations to eight bits a block of 32, and the engine does
+not. Up to layer 5 the two agree to a cosine of 0.9998. Further on an expert
+or a pool that is chosen on a near tie changes what follows. The bounds in
+[TESTING.md](TESTING.md#hy41-flashs-trunk-and-forward) are what one build of
+the engine differs from itself by, when a prompt is cut elsewhere.
+
+---
+
 ## Appendix A: `capture.cpp`
 
 Tracked at `tools/oracle/capture.cpp`; build it with `tools/oracle/Makefile`.

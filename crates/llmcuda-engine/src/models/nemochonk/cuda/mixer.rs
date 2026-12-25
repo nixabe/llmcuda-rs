@@ -197,7 +197,7 @@ impl MixerPass {
         if is_narrow(rows) {
             let planes = Some(&mut self.out.planes);
             k.delta_narrow(
-                stream, projected, rates, weights, gate, carried, None, planes, rows, heads,
+                stream, projected, rates, weights, gate, carried, None, None, planes, rows, heads,
             )
             .map_err(err)?;
         } else {

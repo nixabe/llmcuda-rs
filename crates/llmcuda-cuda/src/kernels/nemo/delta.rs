@@ -39,6 +39,15 @@ pub struct DeltaCarried<'a> {
     pub state: &'a mut CudaSlice<f32>,
 }
 
+/// Where a narrow pass leaves what is carried as it is after each row but the
+/// last: the history and then the state of row `r` at `at + r * apart` of
+/// `floats`.
+pub struct DeltaKept<'a> {
+    pub floats: &'a mut CudaSlice<f32>,
+    pub at: usize,
+    pub apart: usize,
+}
+
 /// A recurrent head's widths, which the kernels are built for: its keys,
 /// its values and the updates a token makes.
 pub const DELTA_KEY: usize = 128;
@@ -245,7 +254,7 @@ impl NemoKernels {
 
     /// [`Self::delta`] and [`Self::gated_norm`] in one launch, the same bits,
     /// for a pass so narrow that each of their four is over before the next
-    /// has begun.
+    /// has begun; and `kept`, what it carries after each row.
     #[allow(clippy::too_many_arguments)]
     pub fn delta_narrow(
         &self,
@@ -255,6 +264,7 @@ impl NemoKernels {
         w: DeltaWeights<'_>,
         g: DeltaGate<'_>,
         of: DeltaCarried<'_>,
+        kept: Option<DeltaKept<'_>>,
         out32: Option<&mut CudaSlice<f32>>,
         planes: Option<&mut Act22>,
         rows: usize,
@@ -262,6 +272,19 @@ impl NemoKernels {
     ) -> Result<(), InklingError> {
         check(x, r, w, &of, rows, heads)?;
         g.check(rows, heads)?;
+        let (mut kept_at, mut apart) = (0u64, 0i64);
+        if let Some(k) = &kept
+            && rows > 1
+        {
+            let one = heads * (3 * DELTA_RECORD + DELTA_VALUE * DELTA_KEY);
+            if rows > 2 && k.apart < one {
+                return Err(InklingError::Shape("kept rows apart from each other"));
+            }
+            let end = k.at + (rows - 2) * k.apart + one;
+            need("delta kept", k.floats.len(), end)?;
+            let floats = Cuda::address(&*k.floats, stream);
+            (kept_at, apart) = (floats.element::<f32>(k.at).raw(), k.apart as i64);
+        }
         let n = heads * DELTA_VALUE;
         if let Some(o) = &out32 {
             need("delta out32", o.len(), rows * n)?;
@@ -288,8 +311,10 @@ impl NemoKernels {
             .arg(&a32);
         push_planes(&mut l, &planes, &null);
         l.arg(&heads_i).arg(&rows_i).arg(&w.decay_min).arg(&g.eps);
-        // SAFETY: a block a head, of the state, the history and every row;
-        // lengths checked above, and the outputs borrowed to here.
+        l.arg(&kept_at).arg(&apart);
+        // SAFETY: a block a head, of the state, the history and every row,
+        // and of what is kept of each; lengths checked above, and the outputs
+        // borrowed to here.
         unsafe { l.launch(cfg((heads, 1, 1), 256, 0)) }?;
         Ok(())
     }

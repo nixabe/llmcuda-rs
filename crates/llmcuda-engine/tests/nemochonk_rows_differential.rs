@@ -13,7 +13,7 @@ use llmcuda_cuda::device::driver_available;
 use llmcuda_cuda::kernels::muse::Act22;
 use llmcuda_cuda::kernels::nemo::{
     DELTA_KEY, DELTA_RECORD, DELTA_STEPS, DELTA_VALUE, DeltaCarried, DeltaGate, DeltaInputs,
-    DeltaRates, DeltaWeights, NemoKernels, StreamRead, StreamWrite,
+    DeltaKept, DeltaRates, DeltaWeights, NemoKernels, SURE_PART, StreamRead, StreamWrite, surest,
 };
 use llmcuda_kernels::conv::causal_depthwise_conv1d;
 use llmcuda_kernels::f16::{from_f16_bits, to_f16_bits};
@@ -352,11 +352,25 @@ impl Recurrent {
     /// wide pass or the one of a narrow pass.
     fn device(
         &self,
+        device: &Device,
+        passes: (&[usize], bool),
+        floor: f32,
+        hist: &[f32],
+        state: &[f32],
+    ) -> Left {
+        self.device_keeping(device, passes, floor, hist, state, None)
+    }
+
+    /// [`Self::device`] of one narrow pass that leaves what is carried after
+    /// each row in `kept`, a history and a state a row.
+    fn device_keeping(
+        &self,
         (stream, k): &Device,
         (passes, narrow): (&[usize], bool),
         floor: f32,
         hist: &[f32],
         state: &[f32],
+        mut kept: Option<&mut CudaSlice<f32>>,
     ) -> Left {
         let h = self.heads;
         let (conv, dt, a) = (
@@ -406,7 +420,12 @@ impl Recurrent {
             let mut planes = Act22::new(stream, rows * n).unwrap();
             let (o, to) = (Some(&mut out), Some(&mut planes));
             if narrow {
-                k.delta_narrow(stream, x, rates, w, g, of, o, to, rows, h)
+                let kept = kept.as_deref_mut().map(|floats| DeltaKept {
+                    floats,
+                    at: 0,
+                    apart: 3 * h * DELTA_RECORD + n * DELTA_KEY,
+                });
+                k.delta_narrow(stream, x, rates, w, g, of, kept, o, to, rows, h)
                     .unwrap();
             } else {
                 let mixed = NemoKernels::delta_workspace(rows, h);
@@ -464,6 +483,98 @@ fn the_recurrent_layer_matches_and_a_pass_resumes_another() {
         let mut one = x.device(&device, (few, true), floor, &hist, &start);
         one.rule.clone_from(&whole.rule);
         assert!(one == whole, "the one launch is not the four");
+    }
+}
+
+/// What a pass over drafts leaves of a row that stands is what a pass that
+/// ends at that row leaves, and keeping it changes nothing.
+#[test]
+fn a_narrow_pass_keeps_what_is_carried_after_each_row() {
+    let Some(device) = device() else {
+        return;
+    };
+    let mut rng = Xorshift64Star::new(55);
+    for (rows, heads) in [(4, 24), (2, 24), (1, 24), (3, 5)] {
+        let x = Recurrent::new(&mut rng, rows, heads);
+        let hist = rng.vec_f32(3 * heads * DELTA_RECORD, -2.0, 2.0);
+        let start = rng.vec_f32(heads * DELTA_KEY * DELTA_VALUE, -1.0, 1.0);
+        let ends = |rows: usize| x.device(&device, (&[rows], true), 0.0, &hist, &start);
+        let one = hist.len() + start.len();
+        let nothing = vec![7.0; rows * one];
+        let mut kept = up(&device.0, &nothing);
+        let passes: (&[usize], bool) = (&[rows], true);
+        let whole = x.device_keeping(&device, passes, 0.0, &hist, &start, Some(&mut kept));
+        assert!(whole == ends(rows), "keeping rows changed the pass");
+        let kept = down(&device.0, &kept);
+        for (r, kept) in kept.chunks(one).enumerate() {
+            if r + 1 == rows {
+                assert!(kept == &nothing[..one], "the last row is not kept apart");
+                continue;
+            }
+            let alone = ends(r + 1);
+            assert!(kept[..hist.len()] == alone.hist, "history after row {r}");
+            assert!(kept[hist.len()..] == alone.state, "state after row {r}");
+        }
+    }
+}
+
+/// The MTP block's inputs as streams, and how sure it is of its choice.
+#[test]
+fn a_draft_s_inputs_are_paired_and_its_certainty_is_the_softmax() {
+    let Some((stream, k)) = device() else {
+        return;
+    };
+    let mut rng = Xorshift64Star::new(56);
+    let n = 3072;
+    for (rows, before) in [(1, 1), (5, 1), (4, 4), (3, 0)] {
+        let x = rng.vec_f32(rows * n, -1.0, 1.0);
+        let (first, rest) = (
+            rng.vec_f32(4 * n, -9.0, 9.0),
+            rng.vec_f32(rows * n, -9.0, 9.0),
+        );
+        let mut h = up(&stream, &vec![5.0; 3 * rows * n]);
+        let on = [&x, &first, &rest].map(|v| up(&stream, v));
+        k.pair(
+            &stream,
+            &on[0],
+            &on[1],
+            Some(&on[2]),
+            &mut h,
+            before,
+            rows,
+            n,
+        )
+        .unwrap();
+        let trunk = [&first[..before * n], &rest[..(rows - before) * n]].concat();
+        let rows_of = x.chunks(n).zip(trunk.chunks(n));
+        let want: Vec<f32> = rows_of
+            .flat_map(|(x, t)| [x, t, &vec![0.0; n]].concat())
+            .collect();
+        assert!(
+            down(&stream, &h) == want,
+            "{rows} rows, {before} from before"
+        );
+    }
+
+    // A vocabulary that ends inside a part, a tie across parts, and one
+    // logit above all.
+    for (n, spread) in [(262_144, 12.0), (5_000, 3.0), (2_048, 60.0)] {
+        let mut x = rng.vec_f32(2 * n, -spread, 0.0);
+        (x[n - 3], x[7]) = (0.5, 0.5);
+        x[n + n / 2] = 40.0;
+        let mut parts = Cuda::alloc_zeros::<u32>(&stream, 8 * n.div_ceil(SURE_PART)).unwrap();
+        k.sure(&stream, &up(&stream, &x), &mut parts, 2, n).unwrap();
+        let parts = down(&stream, &parts);
+        let rows = parts.as_chunks().0.chunks(n.div_ceil(SURE_PART));
+        for (row, (parts, x)) in rows.zip(x.chunks(n)).enumerate() {
+            let (token, sure) = surest(parts);
+            let sum: f64 = x.iter().map(|&v| f64::from(v).exp()).sum();
+            assert_eq!(token as usize, [7, n / 2][row], "the first of the largest");
+            let want = f64::from(x[token as usize]).exp() / sum;
+            let off = (f64::from(sure) / want - 1.0).abs();
+            println!("{n} logits, row {row}: {sure:.4}, off by {off:.1e}");
+            assert!(off < 1e-5, "{sure} for {want}");
+        }
     }
 }
 

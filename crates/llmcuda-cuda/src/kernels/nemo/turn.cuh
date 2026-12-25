@@ -9,6 +9,10 @@
 // the state, which it holds from the first row to the last, and takes the
 // keys' products for itself rather than wait for another's. The first warp
 // norms what the query read.
+//
+// `kept`, if any, takes the history and then the state as they are after each
+// row but the last, `apart` floats from one row's to the next: where a drafted
+// row may turn out not to stand.
 // `gate` `[rows][heads][ND_V]`, `norm` `[heads][ND_V]`; the output as
 // `nemo_gated_norm`'s. grid: (heads).
 extern "C" __global__ void __launch_bounds__(256) nemo_turn(
@@ -16,7 +20,8 @@ extern "C" __global__ void __launch_bounds__(256) nemo_turn(
     const float* __restrict__ weight, float* __restrict__ hist, const float* __restrict__ alpha,
     const float* __restrict__ beta, const float* __restrict__ dt, const float* __restrict__ a,
     float* __restrict__ state, const float* __restrict__ gate, const float* __restrict__ norm,
-    float* __restrict__ o32, MUSE_Q22_PARAMS, int heads, int rows, float floor, float eps) {
+    float* __restrict__ o32, MUSE_Q22_PARAMS, int heads, int rows, float floor, float eps,
+    float* __restrict__ kept, long long apart) {
     __shared__ __align__(16) float rec[ND_REC];
     __shared__ __align__(16) float4 rates;
     __shared__ float seen[ND_V];
@@ -76,6 +81,19 @@ extern "C" __global__ void __launch_bounds__(256) nemo_turn(
                 if (o32) o32[at + 32 * j] = y[j];
                 MUSE_Q22_PUT(at + 32 * j, y[j]);
             }
+        }
+        if (kept && r + 1 < rows) {
+            float* after = kept + (long long)r * apart;
+            if (taps) {
+                float4* h = (float4*)(after + my.ch);
+                h[0] = x0;
+                h[row] = x1;
+                h[2 * row] = x2;
+            }
+            after += 3 * heads * ND_REC + ((long long)head * ND_V + first) * ND_K;
+#pragma unroll
+            for (int c = 0; c < ND_COLS; ++c)
+                ((float4*)after)[(c ^ team) * (ND_K / 4) + lane] = s[c];
         }
     }
 #pragma unroll

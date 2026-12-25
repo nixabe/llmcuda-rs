@@ -13,6 +13,7 @@
 mod attention;
 mod deep;
 mod delta;
+mod draft;
 mod kernels;
 mod products;
 mod rows;
@@ -21,8 +22,9 @@ mod stack;
 pub use attention::{Attend, CacheRow, HEAD_DIM, INDEX_DIM, INDEX_HEADS, KeyValue, Q_HEADS};
 pub use delta::{
     DELTA_KEY, DELTA_RECORD, DELTA_STEPS, DELTA_VALUE, DeltaCarried, DeltaGate, DeltaInputs,
-    DeltaRates, DeltaWeights,
+    DeltaKept, DeltaRates, DeltaWeights,
 };
+pub use draft::{SURE_PART, SurePart, surest};
 pub use kernels::NemoKernels;
 pub use products::{GEMV_MAX_ROWS, NemoWeight};
 pub use rows::{BlockOutput, MAX_ROW, StreamRead, StreamWrite};

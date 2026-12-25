@@ -23,6 +23,7 @@ const SRC: &str = concat!(
     include_str!("index.cuh"),
     include_str!("select.cuh"),
     include_str!("deep.cuh"),
+    include_str!("draft.cuh"),
 );
 
 /// The `nemochonk` kernel set.
@@ -64,6 +65,8 @@ pub struct NemoKernels {
     pub(super) attn_q8: CudaFunction,
     pub(super) put_q8: CudaFunction,
     pub(super) attn_combine: CudaFunction,
+    pub(super) pair: CudaFunction,
+    pub(super) sure: CudaFunction,
 }
 
 impl NemoKernels {
@@ -134,6 +137,8 @@ impl NemoKernels {
             attn_q8: k("nemo_attn_q8")?,
             put_q8: k("nemo_put_q8")?,
             attn_combine: k("nemo_attn_combine")?,
+            pair: k("nemo_pair")?,
+            sure: k("nemo_sure")?,
         })
     }
 }

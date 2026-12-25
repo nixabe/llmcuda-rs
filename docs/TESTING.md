@@ -601,8 +601,10 @@ build is 0.000 from its reference at every position.
 | `llmcuda-cuda` `hy4_dfly_differential` | The drafter's own kernels over random weights: a block's attention at ten cuts of the target's history, 32 and 16 heads, both cache formats, NaN in what a draft must not see; the rows between products; seven tokens chosen one after another, over the whole vocabulary and over two halves | a device |
 | `llmcuda-engine` `hy4_dfly` | A whole draft with the published weights over a random target of the model's sizes: every token the reference's, shorter blocks the beginning of the longest to the bit; on one card, on two alike, and shared by two. `--ignored` times it | a device, two for the shared halves, and `LLMCUDA_HY4_DRAFTER` in Q8_0; SKIPS without them |
 
-The drafter's GGUF is made by `tools/convert/hy4_dfly.py`. None of these says
-that drafts are worth anything: the target in them is random.
+| `llmcuda-engine` `hy4_serve` | A drafted text is the plain one, greedy and drawn, after a resume, after going back, and over the position of a checkpoint, in fewer steps. One engine has both: a request drafts when it is served alone, and does not beside another. Both go on from a sequence that a request before them left, so that they read the prompt in the same passes; wide ones round otherwise than narrow ones | two devices, the model and the drafter; SKIPS without them |
+
+The drafter's GGUF is made by `tools/convert/hy4_dfly.py`. How often a draft
+is kept is not a test's to say: `bench_hy4_dfly` measures it.
 
 ## The low-bit routed experts (`moe_low`)
 

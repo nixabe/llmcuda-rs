@@ -2923,6 +2923,114 @@ What is left of a window layer is 28 to 29 us of weights and three launches.
 Past 32,768 positions a sparse layer adds the scan of its pool keys, which is
 the bus alone: 117 of some 180 us at a million.
 
+## `hy_v4_flash`: a draft is checked as far as its next row pays
+
+A verify pass is dear here. Each row routes to experts that the others only
+partly share, so eight rows cost two passes of one and more. And how much of a
+draft the model keeps differs by the text more than any fixed length can
+serve. `bench_hy4_dfly` with `LLMCUDA_BENCH_TRACE`, DFly2.1 at Q8_0 against
+IQ3_S, greedy, 250 positions a text (the tool calls 88); the chance that each
+place is kept, given those before it were:
+
+| Text | 1st | 2nd | 3rd | 4th | 5th | 6th | 7th |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| tool calls | 0.98 | 0.99 | 0.96 | 0.95 | 0.97 | 0.96 | 0.99 |
+| code, Python | 0.89 | 0.90 | 0.86 | 0.84 | 0.81 | 0.81 | 0.81 |
+| SQL, explained | 0.94 | 0.89 | 0.86 | 0.87 | 0.85 | 0.81 | 0.77 |
+| reasoning | 0.86 | 0.80 | 0.76 | 0.69 | 0.70 | 0.73 | 0.62 |
+| reasoning, another | 0.90 | 0.80 | 0.76 | 0.73 | 0.80 | 0.72 | 0.70 |
+| code, Rust | 0.88 | 0.80 | 0.74 | 0.71 | 0.76 | 0.77 | 0.73 |
+| JSON | 0.84 | 0.83 | 0.82 | 0.83 | 0.84 | 0.82 | 0.79 |
+| a file reviewed, 2,802 tokens in | 0.81 | 0.81 | 0.79 | 0.75 | 0.76 | 0.73 | 0.72 |
+| explanation, Chinese | 0.78 | 0.75 | 0.71 | 0.70 | 0.67 | 0.71 | 0.71 |
+| explanation, English | 0.71 | 0.63 | 0.48 | 0.47 | 0.56 | 0.57 |  |
+| translation into French | 0.66 | 0.60 | 0.60 | 0.68 | 0.70 | 0.75 | 0.67 |
+| an email | 0.62 | 0.53 | 0.48 | 0.56 | 0.55 | 0.58 |  |
+| a story, English | 0.44 | 0.21 | 0.22 |  |  |  |  |
+| a story, Chinese | 0.38 | 0.25 | 0.17 |  |  |  |  |
+
+The drafter says how sure it is of each token, and says too much: over the
+first seven texts (4,502 of 6,029 tokens it gave 0.9 or more), 0.98 said was
+0.90 kept, 0.85 was 0.58, 0.75 was 0.48 and 0.55 was 0.38. In bf16 it is the
+same, so that is not its own quantization. `sigmoid(0.81 logit - 1.0)` puts
+it right, and does on a text that was left out of the fit.
+
+And it can be wrong about a whole text. Of eleven drawn from the model, at
+temperatures of 0.7 to 1.5, it gave the first token of a list of random words
+0.44 on average, of which 0.04 was kept, and of a story at 1.5 0.53 and 0.03.
+At 0.7 to 0.9 it is off by little more than greedily: by 0.24 over seven
+prompts, against 0.20. With the fixed correction alone those two were served
+at 0.82 and 0.80 of plain decoding.
+What gives them away costs nothing: a step says what the model chose at the
+first token, whether or not that was checked.
+
+A pass of one to eight rows, each one's choice on the host, takes 14.0, 16.6,
+18.4, 20.1, 22.8, 25.1, 27.7 and 30.0 ms, and a draft of one to seven tokens
+1.94, 2.07, 2.23, 2.55, 2.93, 3.26 and 3.83 (two RTX 8000, a tensor split,
+medians). What each way of choosing would have made of the traces at those
+prices; tokens a second, the harmonic mean over the fourteen texts above and
+the eleven drawn ones, by the most tokens a step may draft, where plain
+decoding is 71.4:
+
+| | At most | 1 | 2 | 3 | 4 | 5 | 6 | 7 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| greedy | fixed | 93.6 | 107.0 | 110.5 | 103.3 | 97.5 | 91.4 | 84.5 |
+| | by confidence | 93.4 | 108.0 | 114.5 | 114.1 | 113.1 | 112.6 | 110.5 |
+| | the rule | 93.4 | 107.6 | 113.7 | 114.5 | 114.7 | 114.9 | 115.1 |
+| drawn | fixed | 76.9 | 77.9 | 74.1 | 66.3 | 60.9 | 55.4 | 50.7 |
+| | by confidence | 77.4 | 81.2 | 81.1 | 79.8 | 78.6 | 77.3 | 75.0 |
+| | the rule | 81.1 | 85.3 | 85.5 | 85.6 | 85.8 | 85.7 | 85.8 |
+
+- **Fixed** drafts and checks that many.
+- **By confidence** drafts that many, and checks a row while the chance that
+  it is kept, by the corrected confidence, is worth more than its time, at the
+  rate the text has run at.
+- **The rule** (`hy_v4_flash::Lengths`) drafts one more than was worth checking
+  of the last draft, so that a high limit costs nothing and no setting has to
+  follow when a pass gets cheaper. It believes the confidence less where the
+  first tokens of this text's drafts have done worse than a fifth below it,
+  and where drafts have lately cost a tenth of a token a step more than they
+  brought, goes twelve steps without one. The worst of the twenty-five is
+  0.96 of plain decoding, where it would be 0.77. Both limits have slack for
+  the texts that go well: without the fifth, a few misses by chance took code
+  from 136 to 130 tokens a second, and with half the tenth a story went from
+  77 to 73.
+
+Served, a plain and a drafting server over the same weights on the cards and
+asked in turn, the first changing: `llmcuda` with one slot, a tensor split over
+two RTX 8000, at most seven drafts, 200 tokens an answer (the tool calls 94)
+from the first streamed to the last, three rounds, medians and in brackets the
+range where there is one. The other users of the machine were not stopped; one
+round of "reasoning, another" met one. Greedy but where a temperature is given:
+
+| Text | plain, tok/s | drafted | ratio |
+| --- | ---: | ---: | ---: |
+| tool calls | 70.2 (69.4–71.0) | 182.4 (180.0–183.8) | 2.59 (2.56–2.63) |
+| code, Python | 72.3 (72.0–72.3) | 152.0 (151.1–152.4) | 2.10 (2.10–2.11) |
+| SQL, explained | 71.6 (71.5–71.7) | 154.7 (153.4–154.8) | 2.16 (2.14–2.17) |
+| reasoning | 71.8 (71.7–72.6) | 130.8 (130.7–131.9) | 1.82 |
+| reasoning, another | 71.5 (71.0–71.8) | 132.9 (92.6–137.9) | 1.86 (1.30–1.92) |
+| code, Rust | 72.2 (70.9–72.6) | 128.6 (123.7–133.5) | 1.78 (1.74–1.84) |
+| JSON | 71.7 (71.7–72.4) | 119.7 (119.2–120.9) | 1.67 (1.66–1.67) |
+| a file reviewed, 2,802 tokens in | 70.9 (70.8–71.1) | 117.4 (115.4–118.0) | 1.66 (1.62–1.67) |
+| explanation, Chinese | 72.2 (72.1–72.2) | 113.9 (113.8–114.7) | 1.58 (1.58–1.59) |
+| explanation, English | 71.9 (71.5–72.2) | 106.9 (106.7–107.0) | 1.49 (1.48–1.49) |
+| translation into French | 70.0 (69.1–72.3) | 100.3 (97.9–105.0) | 1.43 (1.42–1.45) |
+| an email | 71.9 (71.0–72.1) | 88.9 (86.3–89.0) | 1.23 (1.21–1.24) |
+| a story, English | 72.1 | 78.5 (78.4–78.6) | 1.09 |
+| a story, Chinese | 72.1 (70.0–72.5) | 73.0 (68.0–76.4) | 1.01 (0.97–1.05) |
+| explanation, English, 26,011 tokens in | 70.3 (70.3–70.5) | 97.5 (97.5–97.7) | 1.39 |
+| code, Python, at 0.7 (two rounds) | 68.9 (67.5–70.3) | 143.9 | 2.09 (2.05–2.13) |
+| explanation, Chinese, at 0.8 | 69.7 (69.6–70.3) | 109.1 (105.7–109.3) | 1.56 (1.52–1.56) |
+| a story, English, at 0.9 | 69.7 (67.9–70.7) | 79.4 (78.9–79.6) | 1.14 (1.12–1.16) |
+| random hexadecimal, at 1.0 | 70.3 (69.8–70.4) | 86.7 (86.7–86.8) | 1.23 (1.23–1.24) |
+| random words, at 1.2 | 70.0 (69.9–70.3) | 67.4 (67.3–67.6) | 0.96 (0.96–0.97) |
+| a story, Chinese, at 1.5 | 70.6 (70.4–71.1) | 67.6 (67.2–67.7) | 0.95 (0.95–0.96) |
+
+Over the fourteen greedy texts with a short prompt the harmonic mean of the
+medians is 112.8 tokens a second for 71.6, **1.58×**. All 62 pairs of answers
+in the table were the same text.
+
 ## `moe_low`: a low-bit expert is its unpacking, so unpack into the operand
 
 `moe_low` runs routed experts in IQ2_XXS to IQ4_XS and Q4_K for shapes with

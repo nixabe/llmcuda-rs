@@ -1711,6 +1711,62 @@ behind it of each sliding layer: 16.9 MiB. The sparse layers' caches stay
 where they are, and going back in them is forgetting the rows past the
 position.
 
+## Drafting (DFly2.1)
+
+`Hy4.1-flash-DFly2.1` is the publisher's drafter for this model
+(`llmcuda_model::dfly`; the GGUF is made by `tools/convert/hy4_dfly.py`):
+five layers, 0.85 B weights and a block of eight rows, so seven tokens at
+most. It has no embedding and no head of its own, and no caches.
+
+- **Its layers read the target's.** Each is one of the model's sparse layers
+  in form, paired with one of them (25, 29, 33, 37, 41), and attends that
+  layer's own cache rows: the positions the target picked for the last row it
+  ran and that row's pool, then the block's rows up to the one that reads.
+  So it costs the same at any length, and going back in a sequence is
+  nothing to it. A pass leaves the picks and the final hidden state of its
+  last eight rows on the cards; a sequence whose last row is no longer among
+  them, because another's pass came between, takes one plain step first.
+- **The block** is the last token and seven masks. The target's hidden state,
+  joined to the last token's embedding, is added to its first three rows by a
+  learned gate each. Every row sees those before it alone, so a shorter
+  block is the beginning of a longer one, to the bit.
+- **Its tokens are chosen one after another.** Row `i`'s logits have a
+  correction of rank 128 from the token chosen before it. A sigmoid over the
+  row and that same state says how likely the target is to agree, given it
+  did so far.
+
+A tensor split shares the drafter as it does the model: a card has a half of
+each layer's heads and channels and of the vocabulary. The file is Q8_0. In
+bf16 (its layers and `fuse012`, not `k_b`, `v_b` and the correction's
+output) it kept 2.992 of 7 tokens a position in place of 2.991, over 1,588
+positions of seven texts.
+
+**The model checks a draft in one pass** of `[last token, drafts]`, eight
+rows at most, whose rows have the bits of steps of their own. So the text is
+the one it writes without drafts, sampled text too: a row's token is chosen
+or drawn as in a step, and the draft is kept where it is that token. The rows
+after the first miss are taken back in place. They have been written, though,
+up to seven past an answer's end, so a request that resumes some 20 to 30 rows
+before that end can start up to three rows earlier than after a plain answer,
+and reads its prompt's rest cut as from there.
+
+**How many are drafted and checked is decided a step at a time**
+(`hy_v4_flash::Lengths`). A row more costs a sixth of a pass or so, since
+it reads experts that the others do not. So a draft is checked as far as the chance that
+its next token is kept is worth more than the time its row takes, at the rate
+the steps so far have run at. The chance is the product of the drafter's
+confidences, each corrected first, for they are too high: where it says 0.75
+the target agrees 0.48 of the time. What passes cost by their rows is a table
+that the server's own steps correct as they run. The next draft is one token
+longer than was worth checking of the last. What the drafter says counts only
+as far as the first tokens of this text's drafts were right, which every step
+shows, and a text whose drafts lose is given one every thirteenth step. How
+that was chosen is in
+[BENCHMARKS.md](BENCHMARKS.md#hy_v4_flash-a-draft-is-checked-as-far-as-its-next-row-pays).
+
+Only a sequence decoding alone drafts. Tested: [the reference, the kernels,
+whole drafts and the served text](TESTING.md#hy41-flashs-drafter-dfly21).
+
 ## Text
 
 What the server does with this model's text: its tokenizer, template, tool

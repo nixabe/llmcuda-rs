@@ -307,7 +307,7 @@ weight-read pass. It ships as `none`.
 | `ngram-map-k` | llama.cpp's key-n-gram map, drafting from the newest key match | works; see below |
 | `ngram-map-k4v` | as `ngram-map-k`, but tracking four continuations per key and drafting only a dominant one | works; see below |
 | `draft-mtp` | the model's own multi-token-prediction head | works; see below |
-| `spec-dflash` | a trained block drafter in a separate GGUF (`--spec-draft-model`): DFlash for `qwen35moe`, DSpark for `inkling2_loop`, DFlash2 for `qwen4exp` (HIP build) and `muse-glimmer` | works; see below |
+| `spec-dflash` | a trained block drafter in a separate GGUF (`--spec-draft-model`): DFlash for `qwen35moe`, DSpark for `inkling2_loop`, DFlash2 for `qwen4exp` (HIP build) and `muse-glimmer`, DFly2.1 for `hy_v4_flash` | works; see below |
 
 Whatever the type, **the output is the same**. A drafted token is accepted
 only if it equals the token the target model itself chose there — its argmax
@@ -708,6 +708,27 @@ llmcuda -m Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf --spec-type spec-dflash \
 With it, one sequence decodes 1.29–1.78× as fast on the prompts measured,
 1.46–1.79× at 40,000 positions, and ahead of llama.cpp's DFlash2 at its
 best draft count: [BENCHMARKS.md](BENCHMARKS.md#dflash2-at-one-sequence).
+
+**On `hy_v4_flash` the drafter is DFly2.1**, the publisher's
+(`tools/convert/hy4_dfly.py` makes the GGUF from its release). It is the only
+decoder this model takes. [MODEL.md](MODEL.md#drafting-dfly21) describes it.
+
+```sh
+llmcuda -m Hy4.1-flash-IQ3_S-00001-of-00002.gguf --split-mode tensor --split-cards 2 \
+  --spec-type spec-dflash --spec-draft-model Hy4.1-flash-DFly2.1-Q8_0.gguf --spec-draft-n-max 7
+```
+
+- `--spec-draft-n-max` is the most it drafts a step, 7 at most. How many it
+  does draft and how many of those are checked follows the text and what the
+  passes of this server take, down to none. **Seven is the setting**: it is
+  the default of 3's equal on most texts and 8% ahead on tool calls.
+- `--spec-draft-p-min` ends a draft before the first token of a lower
+  confidence, before that decision. It is not needed.
+- **It changes no token**, greedy or sampled.
+- **A sequence drafts only while it decodes alone.** Sequences decoding
+  together step as without a drafter.
+- It costs 850 MiB on each of two cards that share the model by tensor, and
+  nothing a sequence or a position. Preflight counts it.
 
 ## Which cards serve
 

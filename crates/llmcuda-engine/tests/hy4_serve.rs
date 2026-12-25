@@ -1,5 +1,6 @@
-//! `hy_v4_flash` through the serving path with its drafter, DFly2.1:
-//! **drafting changes no token.**
+//! `hy_v4_flash` through the serving path with its drafter, DFly2.1, and its
+//! projector: **drafting changes no token**, of a text or of one with
+//! images; and what is resumed is a prompt's own images and no other's.
 //!
 //! A sequence drafts only while it decodes alone, so one engine has both
 //! texts of a request: the drafted one, served alone, and the plain one,
@@ -13,8 +14,9 @@
 //! at, leaves the sequence that both go on from.
 //!
 //! Needs two devices, for the model is larger than one, the model
-//! (`LLMCUDA_HY4_MODEL`, its first shard) and the drafter
-//! (`LLMCUDA_HY4_DRAFTER`); SKIPS without them. `LLMCUDA_HY4_SPLIT=layer`
+//! (`LLMCUDA_HY4_MODEL`, its first shard), the drafter
+//! (`LLMCUDA_HY4_DRAFTER`) and the projector (`LLMCUDA_HY4_MMPROJ`); SKIPS
+//! without them. `LLMCUDA_HY4_SPLIT=layer`
 //! serves a layer split instead of a tensor split. One test, for the load is
 //! the long part.
 #![cfg(feature = "cuda")]
@@ -25,9 +27,13 @@ use std::path::PathBuf;
 use llmcuda_backend::Backend;
 use llmcuda_cache::CacheConfig;
 use llmcuda_cuda::Cuda;
+use llmcuda_engine::image::{ImagePlacement, SequenceImage};
 use llmcuda_engine::{Devices, Engine, SamplingParams, ServingConfig, Speculation, WorkerPlan};
 use llmcuda_gguf::GgufFile;
-use llmcuda_model::{DeviceBackend, EngramStore, Hy4Config, ModelConfig, SplitMode};
+use llmcuda_kernels::hy4_vision::preprocess;
+use llmcuda_model::{
+    DeviceBackend, EngramStore, Hy4Config, Hy4VisionConfig, ModelConfig, SplitMode,
+};
 use llmcuda_sched::SchedulerConfig;
 use llmcuda_sched::request::{NewRequest, RequestId};
 
@@ -52,6 +58,8 @@ const STORY: &[i32] = &[
     15434, 259, 4153, 6809, 11, 1201, 220, 4674, 5305, 11, 1201, 259, 321, 94715, 110200, 1491,
     20399, 259, 10684, 20384, 302, 269, 4456, 110200, 13,
 ];
+/// What stands before, for and after an image's rows.
+const IMAGE: [i32; 3] = [120_118, 120_120, 120_119];
 /// A long and full answer to either goes on past this.
 const OUTPUT: u32 = 120;
 /// Where checkpoints are made, by default.
@@ -73,6 +81,7 @@ fn engine() -> Option<Engine> {
     }
     let path = found("LLMCUDA_HY4_MODEL", "Hy4.1-flash-IQ3_S-00001-of-00002.gguf")?;
     let drafter = found("LLMCUDA_HY4_DRAFTER", "Hy4.1-flash-DFly2.1-Q8_0.gguf")?;
+    let projector = found("LLMCUDA_HY4_MMPROJ", "mmproj-Hy4.1-flash-Q8_0.gguf")?;
     let file = GgufFile::open(&path).expect("the model parses");
     let mut model = ModelConfig::from_gguf(&file).expect("the configuration reads");
     let hy: &mut Hy4Config = model.get_mut().expect("hy_v4_flash");
@@ -100,12 +109,60 @@ fn engine() -> Option<Engine> {
     let serving = ServingConfig {
         speculation: Speculation::DFlash,
         dflash_gguf: Some(drafter),
+        mmproj: Some(projector),
         ..ServingConfig::new(RETENTION)
     };
     engine
         .bind_devices(&path, model, serving)
         .unwrap_or_else(|(worker, failure)| panic!("{worker} failed to bind: {failure}"));
     Some(engine)
+}
+
+/// A prompt, with its images.
+#[derive(Clone, Default)]
+struct Prompt {
+    tokens: Vec<i32>,
+    images: Vec<SequenceImage>,
+}
+
+impl Prompt {
+    fn text(parts: &[&[i32]]) -> Self {
+        Self::default().and(parts)
+    }
+
+    /// With `parts` after it.
+    fn and(mut self, parts: &[&[i32]]) -> Self {
+        self.tokens.extend(parts.iter().copied().flatten());
+        self
+    }
+
+    /// With a picture of `w` by `h` pixels after it: bands of colour that
+    /// lean by `slope`.
+    fn picture(mut self, w: u32, h: u32, slope: u32) -> Self {
+        let cfg = Hy4VisionConfig::hy4_1_flash();
+        let pixels = (0..h).flat_map(|y| (0..w).map(move |x| (x + y * slope) / 40 % 3));
+        let rgb: Vec<u8> = pixels
+            .flat_map(|band| [[210, 40, 30], [240, 240, 230], [20, 60, 190]][band as usize])
+            .collect();
+        let image = preprocess(&cfg, &rgb, w, h, 1024).expect("served");
+        let (grid_h, grid_w) = cfg.token_grid(image.grid_h, image.grid_w);
+        self.tokens.push(IMAGE[0]);
+        let placement = ImagePlacement {
+            start: self.tokens.len(),
+            grid_h,
+            grid_w,
+            content_hash: u64::from(w) << 40 | u64::from(h) << 20 | u64::from(slope),
+        };
+        let rows = std::iter::repeat_n(IMAGE[1], placement.tokens());
+        self.tokens.extend(rows);
+        self.tokens.push(IMAGE[2]);
+        self.images.push(SequenceImage {
+            placement,
+            image,
+            video: false,
+        });
+        self
+    }
 }
 
 /// What became of a request.
@@ -120,17 +177,23 @@ struct Told {
 }
 
 /// Serve `asked` at once and to the end.
-fn served(engine: &mut Engine, next: &mut u64, asked: &[(&[i32], SamplingParams)]) -> Vec<Told> {
+fn served(engine: &mut Engine, next: &mut u64, asked: &[(&Prompt, SamplingParams)]) -> Vec<Told> {
     let mut told: BTreeMap<u64, Told> = BTreeMap::new();
     for (prompt, sampling) in asked {
         *next += 1;
         let request = NewRequest {
             id: RequestId(*next),
-            prompt_tokens: prompt.len() as u32,
+            prompt_tokens: prompt.tokens.len() as u32,
             max_output_tokens: OUTPUT,
         };
         let placed = engine
-            .place_tokens(request, prompt.to_vec(), Vec::new(), *sampling, None)
+            .place_tokens(
+                request,
+                prompt.tokens.clone(),
+                prompt.images.clone(),
+                *sampling,
+                None,
+            )
             .unwrap_or_else(|failure| panic!("not placed: {failure}"));
         let resumed = placed.reusable_prefix_tokens;
         told.insert(
@@ -163,27 +226,39 @@ fn served(engine: &mut Engine, next: &mut u64, asked: &[(&[i32], SamplingParams)
     panic!("the requests did not complete");
 }
 
-/// The text of `prompt`, the same drafted and plain, and in which step the
-/// request before those two had read it.
+/// How a prompt was read: on from which of its tokens, and in which step the
+/// last of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Read {
+    from: usize,
+    steps: usize,
+}
+
+/// The text of `prompt`, the same drafted and plain, and how the request
+/// before those two read it.
 fn the_same(
     engine: &mut Engine,
     next: &mut u64,
     name: &str,
-    prompt: &[i32],
+    prompt: &Prompt,
     sampling: SamplingParams,
-) -> (Vec<i32>, usize) {
-    let read = served(engine, next, &[(prompt, sampling)]).remove(0).first;
+) -> (Vec<i32>, Read) {
+    let read = served(engine, next, &[(prompt, sampling)]).remove(0);
+    let read = Read {
+        from: read.resumed as usize,
+        steps: read.first,
+    };
     let drafted = served(engine, next, &[(prompt, sampling)]).remove(0);
-    let other: Vec<i32> = [BEFORE, CODE, STORY, AFTER].concat();
-    let beside = [(prompt, sampling), (&other[..], SamplingParams::GREEDY)];
+    let other = Prompt::text(&[BEFORE, CODE, STORY, AFTER]);
+    let beside = [(prompt, sampling), (&other, SamplingParams::GREEDY)];
     let plain = served(engine, next, &beside).remove(0);
     let tokens = drafted.text.len();
     println!(
-        "{name}: {tokens} tokens in {} steps drafted, {} plain, on from {} of {} read in {read}",
+        "{name}: {tokens} tokens in {} steps drafted, {} plain, on from {} of {}; {read:?}",
         drafted.steps,
         plain.steps,
         drafted.resumed,
-        prompt.len()
+        prompt.tokens.len()
     );
     assert_eq!(drafted.resumed, plain.resumed, "{name}: not read alike");
     assert_eq!(drafted.first, plain.first, "{name}: not read alike");
@@ -199,15 +274,73 @@ fn the_same(
 fn drafts_change_no_token() {
     let Some(mut engine) = engine() else { return };
     let (engine, next) = (&mut engine, &mut 0);
-    let code = [BEFORE, CODE, AFTER].concat();
-    let story = [BEFORE, STORY, AFTER].concat();
-    let greedy = SamplingParams::GREEDY;
-    let drawn = |seed| SamplingParams {
+    texts(engine, next);
+    images(engine, next);
+}
+
+fn drawn(seed: u64) -> SamplingParams {
+    SamplingParams {
         temperature: 0.9,
         top_p: 0.95,
         seed,
-        ..greedy
-    };
+        ..SamplingParams::GREEDY
+    }
+}
+
+/// The turn after an answer, up to what is asked.
+fn turn() -> [&'static [i32]; 2] {
+    [&[120025], &BEFORE[14..]]
+}
+
+fn images(engine: &mut Engine, next: &mut u64) {
+    let greedy = SamplingParams::GREEDY;
+    let before = Prompt::text(&[BEFORE]);
+    // 10 by 7 cells, so 7 rows of 11 tokens.
+    let start = BEFORE.len() + 1;
+    let asked = before.clone().picture(320, 224, 0).and(&[STORY, AFTER]);
+    assert_eq!(asked.images[0].placement.end(), start + 77);
+    let (said, _) = the_same(engine, next, "a picture", &asked, greedy);
+    the_same(engine, next, "a picture, drawn", &asked, drawn(9));
+
+    // The same tokens, and another picture under them: none of its rows are
+    // the first's.
+    let other = before.clone().picture(320, 224, 1).and(&[STORY, AFTER]);
+    assert_eq!(other.tokens, asked.tokens);
+    let (another, read) = the_same(engine, next, "another picture", &other, greedy);
+    assert!(read.from <= start, "{read:?} is past the picture's start");
+    assert_ne!(another, said, "the picture was read");
+
+    // A second turn has the first picture still, and one of its own.
+    let [end, user] = turn();
+    let second = asked.clone().and(&[&said, end, user]);
+    let second = second.picture(96, 480, 2).and(&[CODE, AFTER]);
+    let (_, read) = the_same(engine, next, "a second turn's picture", &second, greedy);
+    assert!(read.from > start + 77, "{read:?}: the first was read again");
+
+    // One that a checkpoint is made inside of: 16 rows of 33 tokens over
+    // it. Then far past it, and back to the prompt that ends with it, on
+    // from the checkpoint: the picture's last rows are read again.
+    let filler: Vec<i32> = CODE
+        .iter()
+        .chain(STORY)
+        .copied()
+        .cycle()
+        .take(3 * RETENTION)
+        .collect();
+    let over = Prompt::text(&[BEFORE, &filler[..RETENTION - 200]]).picture(1024, 512, 0);
+    let place = over.images[0].placement;
+    assert!(place.start < RETENTION && RETENTION + 200 < place.end());
+    let far = over.clone().and(&[&filler[..2 * RETENTION], CODE, AFTER]);
+    the_same(engine, next, "far past a picture", &far, greedy);
+    let back = over.and(&[STORY, AFTER]);
+    let (_, read) = the_same(engine, next, "on from inside a picture", &back, greedy);
+    assert_eq!(read.from, RETENTION, "not on from the checkpoint");
+}
+
+fn texts(engine: &mut Engine, next: &mut u64) {
+    let code = Prompt::text(&[BEFORE, CODE, AFTER]);
+    let story = Prompt::text(&[BEFORE, STORY, AFTER]);
+    let greedy = SamplingParams::GREEDY;
 
     let (said, _) = the_same(engine, next, "code", &code, greedy);
     let (first, _) = the_same(engine, next, "a story, drawn", &story, drawn(7));
@@ -215,25 +348,27 @@ fn drafts_change_no_token() {
     assert_ne!(first, second, "the draws are used");
 
     // On from what was said.
-    let turn = [&code, &said[..], &[120025], &BEFORE[14..], STORY, AFTER].concat();
-    the_same(engine, next, "a second turn", &turn, greedy);
+    let [end, user] = turn();
+    let second = code.clone().and(&[&said, end, user, STORY, AFTER]);
+    the_same(engine, next, "a second turn", &second, greedy);
     // And back to the middle of it.
-    let part = [&code, &said[..said.len() / 2], AFTER].concat();
+    let part = code.clone().and(&[&said[..said.len() / 2], AFTER]);
     the_same(engine, next, "a part of it", &part, greedy);
 
     // Over the position a checkpoint is made at.
     let filler = CODE.iter().chain(STORY).copied().cycle();
     let filler: Vec<i32> = filler.take(3 * RETENTION).collect();
-    let long = [BEFORE, &filler[..RETENTION - 40 - code.len()], CODE, AFTER].concat();
-    assert_eq!(long.len(), RETENTION - 40);
+    let short = &filler[..RETENTION - 40 - code.tokens.len()];
+    let long = Prompt::text(&[BEFORE, short, CODE, AFTER]);
+    assert_eq!(long.tokens.len(), RETENTION - 40);
     the_same(engine, next, "over a checkpoint", &long, greedy);
 
     // Far past one, and then back to just behind it: further than the rings
     // go back, so on from the checkpoint. A prompt this long takes two steps
     // to read, and what is behind the checkpoint one.
-    let far = [BEFORE, &filler, CODE, AFTER].concat();
+    let far = Prompt::text(&[BEFORE, &filler, CODE, AFTER]);
     the_same(engine, next, "far past a checkpoint", &far, greedy);
-    let back = [&far[..RETENTION + 200], CODE, AFTER].concat();
+    let back = Prompt::text(&[&far.tokens[..RETENTION + 200], CODE, AFTER]);
     let (_, read) = the_same(engine, next, "on from a checkpoint", &back, greedy);
-    assert_eq!(read, 1, "it was read from the start");
+    assert_eq!(read.steps, 1, "it was read from the start");
 }

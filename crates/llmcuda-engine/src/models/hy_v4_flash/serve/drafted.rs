@@ -6,14 +6,29 @@ use llmcuda_sched::request::RequestId;
 use smallvec::SmallVec;
 
 use super::super::cuda::{HyError, HyModel, HyState, MAX_SEQUENCES};
-use super::length::{Costs, Lengths, Step};
 use super::load::HyFlashRuntime;
 use super::runtime::Sequence;
+use crate::drafting::length::{Costs, Lengths, Prior, Step};
 use crate::drafting::{Drafter, Kept, Wanted, rows_kept};
 use crate::sampling::picker::{Generated, Stopped};
 use crate::serving::runtime::RuntimeError;
 
 use llmcuda_cuda::kernels::hy4_dfly::{BLOCK, Drafted};
+
+/// Before a step has been timed: `bench_hy4_dfly` on two Quadro RTX 8000, a
+/// tensor split, after a short prompt.
+///
+/// The drafter claims too much: of the tokens it gives 0.75, the model chose
+/// 0.48. It learned its confidence on the model as published and drafts here
+/// for one of three bits. The line is a logistic fit of 6,000 tokens of
+/// seven texts traced by `bench_hy4_dfly`, and holds about as well for a text
+/// left out of it.
+pub const DRAFTS: Prior = Prior {
+    passes: &[14.0, 16.6, 18.4, 20.1, 22.8, 25.1, 27.7, 30.0],
+    drafts: &[1.94, 2.07, 2.23, 2.55, 2.93, 3.26, 3.83],
+    slope: 0.81,
+    shift: -1.0,
+};
 
 /// The model with the drafter it was given, for one step. That drafter keeps
 /// nothing of its own, and reads the caches of the sequence it drafts for.

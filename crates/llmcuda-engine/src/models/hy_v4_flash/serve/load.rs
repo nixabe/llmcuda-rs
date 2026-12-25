@@ -13,11 +13,12 @@ use smallvec::SmallVec;
 
 use super::super::cuda::{HyCheckpoint, HyModel, HyState, Limits, MAX_SEQUENCES};
 use super::super::plan;
-use super::length::Costs;
+use super::drafted::DRAFTS;
 use super::runtime::Sequence;
 use crate::cache::buffer::Home;
 use crate::cache::residents::{Residents, Retention};
 use crate::cache::snapshots::{SnapshotArena, SnapshotArenaSize};
+use crate::drafting::length::Costs;
 use crate::sampling::picker::end_tokens;
 use crate::serving::runtime::{DFlashServing, RuntimeConfig, RuntimeError};
 
@@ -180,7 +181,7 @@ impl HyFlashRuntime {
             draft_n_min: runtime.draft_n_min,
             draft_p_min: runtime.draft_p_min,
             drafted: Vec::with_capacity(MAX_SEQUENCES),
-            costs: Costs::default(),
+            costs: Costs::new(DRAFTS),
             arena,
         })
     }

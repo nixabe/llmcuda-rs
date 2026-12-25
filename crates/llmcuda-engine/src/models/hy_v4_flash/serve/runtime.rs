@@ -7,12 +7,13 @@ use llmcuda_sched::request::{BatchDescription, NewRequest, RequestId};
 use smallvec::SmallVec;
 
 use super::super::cuda::{HyCheckpoint, HyError, HyModel, HyState, MAX_SEQUENCES};
-use super::length::Lengths;
+use super::drafted::DRAFTS;
 use super::load::{HyFlashRuntime, refuse};
 use crate::cache::residents::log_resume;
 use crate::cache::snapshots::SnapshotSlots;
 use crate::cache::{PrefixCache, Prompt, Saved, SequenceSave};
 use crate::drafting::DraftTally;
+use crate::drafting::length::Lengths;
 use crate::image::SequenceImage;
 use crate::sampling::SamplingParams;
 use crate::sampling::picker::{Generated, Output, Stopped, TokenPicker};
@@ -292,7 +293,7 @@ impl ModelRuntime for HyFlashRuntime {
                 picker: TokenPicker::new(sampling, constraint),
                 checkpoints,
                 tally: DraftTally::default(),
-                lengths: Lengths::default(),
+                lengths: Lengths::new(&DRAFTS),
             },
         );
         Ok(resumed as u32)

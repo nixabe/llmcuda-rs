@@ -24,10 +24,30 @@
 //! What passes and drafts cost is taken from the server's own steps, since
 //! it is the machine's and grows with the sequence.
 
-use super::super::cuda::MAX_SEQUENCES;
+use smallvec::SmallVec;
 
-/// Rows of the widest pass, and so one more than the longest draft.
-const ROWS: usize = MAX_SEQUENCES;
+/// What is known of a model and its drafter before a step has been timed.
+#[derive(Debug, Clone, Copy)]
+pub struct Prior {
+    /// Milliseconds of a pass by its rows from one on, each row's choice on
+    /// the host. The widest is one row more than the longest draft.
+    pub passes: &'static [f32],
+    /// Milliseconds of a draft by its tokens from one on.
+    pub drafts: &'static [f32],
+    /// The chance that the model agrees with a token: its logit is this much
+    /// of the logit of what the drafter says, and that much more.
+    pub slope: f32,
+    pub shift: f32,
+}
+
+impl Prior {
+    fn agrees(&self, said: f32) -> f32 {
+        /// Past this a drafter's logits say no more.
+        const MOST: f32 = 5.0;
+        let logit = (said / (1.0 - said)).ln().clamp(-MOST, MOST);
+        1.0 / (1.0 + (-(self.slope * logit + self.shift)).exp())
+    }
+}
 
 /// Milliseconds by a count from one on: a shape, and how the last ones
 /// compare with it.
@@ -37,7 +57,7 @@ const ROWS: usize = MAX_SEQUENCES;
 /// own count's place in the shape more slowly.
 #[derive(Debug, Clone)]
 struct Prices {
-    shape: [f32; ROWS],
+    shape: SmallVec<[f32; 8]>,
     scale: f32,
 }
 
@@ -48,6 +68,13 @@ impl Prices {
     /// The most one time counts for, as a logarithm: a step that waited for
     /// a page or another process says nothing about the next.
     const MOST: f32 = 0.3;
+
+    fn new(shape: &[f32]) -> Self {
+        Self {
+            shape: shape.into(),
+            scale: 1.0,
+        }
+    }
 
     fn of(&self, count: usize) -> f32 {
         match count {
@@ -66,44 +93,48 @@ impl Prices {
     }
 }
 
-/// The chance that the model agrees with a token, given what the drafter
-/// says of it.
-///
-/// The drafter claims too much: of the tokens it gives 0.75, the model chose
-/// 0.48. It learned its confidence on the model as published and drafts here
-/// for one of three bits. The line is a logistic fit of 6,000 tokens of
-/// seven texts traced by `bench_hy4_dfly`, and holds about as well for a text
-/// left out of it.
-fn agrees(said: f32) -> f32 {
-    const SLOPE: f32 = 0.81;
-    const SHIFT: f32 = -1.0;
-    /// Past this the drafter's logits say no more.
-    const MOST: f32 = 5.0;
-    let logit = (said / (1.0 - said)).ln().clamp(-MOST, MOST);
-    1.0 / (1.0 + (-(SLOPE * logit + SHIFT)).exp())
-}
-
 /// What passes and drafts cost here.
 #[derive(Debug, Clone)]
 pub struct Costs {
+    prior: Prior,
     /// A pass by its rows, each one's choice on the host.
     passes: Prices,
     /// A draft by its tokens.
     drafts: Prices,
 }
 
-impl Default for Costs {
-    /// Before a step has been timed: `bench_hy4_dfly` on two Quadro RTX 8000,
-    /// a tensor split, after a short prompt.
-    fn default() -> Self {
-        let passes = [14.0, 16.6, 18.4, 20.1, 22.8, 25.1, 27.7, 30.0];
-        let drafts = [1.94, 2.07, 2.23, 2.55, 2.93, 3.26, 3.83, 4.4];
-        let prices = |shape| Prices { shape, scale: 1.0 };
+impl Costs {
+    /// What `prior` has them at, until steps are timed.
+    pub fn new(prior: Prior) -> Self {
         Self {
-            passes: prices(passes),
-            drafts: prices(drafts),
+            passes: Prices::new(prior.passes),
+            drafts: Prices::new(prior.drafts),
+            prior,
         }
     }
+
+    /// Tokens of the longest draft a pass verifies.
+    fn longest(&self) -> usize {
+        self.passes.shape.len() - 1
+    }
+
+    /// Milliseconds the row of a draft's `nth` token adds to a pass.
+    fn row(&self, nth: usize) -> f32 {
+        self.passes.of(nth + 1) - self.passes.of(nth)
+    }
+}
+
+/// What a draft is expected to bring, by its tokens so far.
+#[derive(Default)]
+struct Judged {
+    count: usize,
+    /// The chance that the model keeps them all.
+    kept: f32,
+    /// Tokens they bring beyond what the time of their rows would have.
+    worth: f32,
+    /// The most that a stretch from the first is worth, if anything, and its
+    /// tokens.
+    best: (f32, usize),
 }
 
 /// What a decode step did.
@@ -141,13 +172,13 @@ pub struct Lengths {
     rest: usize,
 }
 
-impl Default for Lengths {
-    fn default() -> Self {
-        let costs = Costs::default();
+impl Lengths {
+    /// A text's of whose steps none has run.
+    pub fn new(prior: &Prior) -> Self {
         Self {
             // Some steps of two tokens, so that the first few do not decide.
             tokens: 20.0,
-            ms: 10.0 * (costs.passes.of(3) + costs.drafts.of(2)),
+            ms: 10.0 * (prior.passes[2] + prior.drafts[1]),
             last: 2,
             claimed: 2.0,
             agreed: 2.0,
@@ -179,23 +210,50 @@ impl Lengths {
         self.tokens / self.ms
     }
 
+    /// How much of what the drafter says counts.
+    fn trust(&self) -> f32 {
+        (Self::SLACK * self.agreed / self.claimed).min(1.0)
+    }
+
+    /// What the tokens the drafter is so `sure` of are expected to bring.
+    fn judged(&self, costs: &Costs, sure: impl IntoIterator<Item = f32>) -> Judged {
+        let trust = self.trust();
+        let mut judged = Judged {
+            kept: 1.0,
+            ..Judged::default()
+        };
+        for sure in sure.into_iter().take(costs.longest()) {
+            judged.count += 1;
+            judged.kept *= trust * costs.prior.agrees(sure);
+            judged.worth += judged.kept - self.rate() * costs.row(judged.count);
+            // One whose price jumps may be made up for by the next.
+            if judged.worth > judged.best.0 {
+                judged.best = (judged.worth, judged.count);
+            }
+        }
+        judged
+    }
+
     /// How many tokens of a draft to verify, given how sure the drafter is
     /// of each.
     pub fn verified(&self, costs: &Costs, sure: impl IntoIterator<Item = f32>) -> usize {
-        let trust = (Self::SLACK * self.agreed / self.claimed).min(1.0);
-        let (mut kept, mut worth) = (1.0f32, 0.0f32);
-        let mut best = (0.0f32, 0usize);
-        for (i, sure) in sure.into_iter().take(ROWS - 1).enumerate() {
-            kept *= trust * agrees(sure);
-            // Row `i + 2`. One whose price jumps may be made up for by the
-            // next.
-            let price = costs.passes.of(i + 2) - costs.passes.of(i + 1);
-            worth += kept - self.rate() * price;
-            if worth > best.0 {
-                best = (worth, i + 1);
-            }
+        self.judged(costs, sure).best.1
+    }
+
+    /// Whether another token is worth drafting after those the drafter is so
+    /// `sure` of, where it makes them one at a time: whether the draft would
+    /// be worth more with it, for all it costs to make, were the drafter
+    /// certain of it. The first always is, for what it says of the text.
+    pub fn goes_on(&self, costs: &Costs, sure: impl IntoIterator<Item = f32>) -> bool {
+        let so_far = self.judged(costs, sure);
+        let count = so_far.count;
+        if count == 0 || count >= costs.longest() {
+            return count == 0;
         }
-        best.1
+        let kept = so_far.kept * self.trust() * costs.prior.agrees(1.0);
+        let token = costs.drafts.of(count + 1) - costs.drafts.of(count);
+        let worth = so_far.worth + kept - self.rate() * (costs.row(count + 1) + token);
+        worth > so_far.best.0
     }
 
     /// Learn from a step of this text.
@@ -218,7 +276,7 @@ impl Lengths {
             self.rest = self.rest.saturating_sub(1);
         }
         if let Some((sure, chosen)) = step.first {
-            self.claimed = self.claimed * Self::KEPT + agrees(sure);
+            self.claimed = self.claimed * Self::KEPT + costs.prior.agrees(sure);
             self.agreed = self.agreed * Self::KEPT + f32::from(u8::from(chosen));
         }
         self.tokens = self.tokens * Self::RATE_KEPT + step.tokens as f32;
@@ -230,8 +288,16 @@ impl Lengths {
 mod tests {
     use super::*;
 
+    const PRIOR: Prior = Prior {
+        passes: &[14.0, 16.6, 18.4, 20.1, 22.8, 25.1, 27.7, 30.0],
+        drafts: &[1.94, 2.07, 2.23, 2.55, 2.93, 3.26, 3.83],
+        slope: 0.81,
+        shift: -1.0,
+    };
+    const ROWS: usize = PRIOR.passes.len();
+
     fn verified(sure: &[f32]) -> usize {
-        Lengths::default().verified(&Costs::default(), sure.iter().copied())
+        Lengths::new(&PRIOR).verified(&Costs::new(PRIOR), sure.iter().copied())
     }
 
     #[test]
@@ -247,16 +313,29 @@ mod tests {
         assert!(all.is_sorted() && all[0] == 0 && all[20] == 7, "{all:?}");
     }
 
+    /// A token at a time, the drafter goes on while the next could pay.
+    #[test]
+    fn a_drafter_goes_on_while_it_is_sure() {
+        let (costs, lengths) = (Costs::new(PRIOR), Lengths::new(&PRIOR));
+        let on = |sure: &[f32]| lengths.goes_on(&costs, sure.iter().copied());
+        assert!(on(&[]) && on(&[0.99]) && on(&[0.99; 6]));
+        assert!(!on(&[0.05]) && !on(&[0.99, 0.05]) && !on(&[0.99; 7]));
+        // What it goes on from is worth verifying as far as it was sure.
+        for sure in (1..100).map(|i| i as f32 / 100.0) {
+            assert!(!on(&[sure]) || verified(&[sure, 1.0]) == 2, "{sure}");
+        }
+    }
+
     /// A row that does not pay by itself is verified for the sake of the
     /// ones after it.
     #[test]
     fn a_dear_row_is_made_up_for() {
-        let mut costs = Costs::default();
-        costs.passes.shape = [10.0, 11.0, 30.0, 30.5, 31.0, 31.5, 32.0, 32.5];
+        let mut costs = Costs::new(PRIOR);
+        costs.passes.shape = [10.0, 11.0, 30.0, 30.5, 31.0, 31.5, 32.0, 32.5].into();
         let lengths = Lengths {
             tokens: 1.0,
             ms: 10.0,
-            ..Lengths::default()
+            ..Lengths::new(&PRIOR)
         };
         assert_eq!(lengths.verified(&costs, [1.0; 2]), 1);
         assert_eq!(lengths.verified(&costs, [1.0; 7]), 7);
@@ -266,7 +345,7 @@ mod tests {
     /// after one that was not. A step without one says nothing.
     #[test]
     fn a_draft_is_one_longer_than_the_last_was_worth() {
-        let (mut costs, mut lengths) = (Costs::default(), Lengths::default());
+        let (mut costs, mut lengths) = (Costs::new(PRIOR), Lengths::new(&PRIOR));
         assert_eq!(lengths.drafted(), 3);
         for (drafted, verified, next) in [(3, 3, 4), (4, 4, 5), (5, 1, 2), (0, 0, 2), (2, 0, 1)] {
             let step = Step {
@@ -286,7 +365,7 @@ mod tests {
     /// and the model keeps every `one_in`th draft whole, the others not at
     /// all. How fast the last hundred went, plain decoding being one.
     fn speed(lengths: &mut Lengths, steps: usize, sure: f32, one_in: usize) -> f32 {
-        let mut costs = Costs::default();
+        let mut costs = Costs::new(PRIOR);
         let (mut tokens, mut ms) = (0, 0.0);
         for at in 0..steps {
             let drafted = lengths.drafted().min(ROWS - 1);
@@ -313,7 +392,7 @@ mod tests {
     /// right again it is soon believed.
     #[test]
     fn a_drafter_that_is_wrong_about_itself_costs_little() {
-        let mut lengths = Lengths::default();
+        let mut lengths = Lengths::new(&PRIOR);
         let right = speed(&mut lengths, 200, 0.95, 1);
         assert!(right > 1.5, "{right}");
         let wrong = speed(&mut lengths, 300, 0.95, 1000);
@@ -321,7 +400,7 @@ mod tests {
         let again = speed(&mut lengths, 200, 0.95, 1);
         assert!(again > 0.95 * right, "{again} of {right}");
         // From the start of a text too.
-        let wrong = speed(&mut Lengths::default(), 300, 0.95, 1000);
+        let wrong = speed(&mut Lengths::new(&PRIOR), 300, 0.95, 1000);
         assert!(wrong > 0.97, "{wrong}");
     }
 
@@ -329,8 +408,8 @@ mod tests {
     /// the counts that are not.
     #[test]
     fn prices_follow_the_steps() {
-        let (mut costs, mut lengths) = (Costs::default(), Lengths::default());
-        let true_price = |rows: usize| 1.6 * Costs::default().passes.of(rows);
+        let (mut costs, mut lengths) = (Costs::new(PRIOR), Lengths::new(&PRIOR));
+        let true_price = |rows: usize| 1.6 * Costs::new(PRIOR).passes.of(rows);
         let step = |rows: usize, passing: f32| Step {
             drafted: 3,
             drafting: 4.0,

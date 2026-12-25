@@ -32,8 +32,9 @@ use std::time::Instant;
 
 use llmcuda_cuda::kernels::hy4::POOL;
 use llmcuda_cuda::kernels::hy4_dfly::Drafted;
+use llmcuda_engine::drafting::length::{Costs, Lengths, Step};
 use llmcuda_engine::models::hy_v4_flash::cuda::{HyModel, HyState, Limits};
-use llmcuda_engine::models::hy_v4_flash::{Costs, Lengths, Step, layer_ranges};
+use llmcuda_engine::models::hy_v4_flash::{DRAFTS, layer_ranges};
 use llmcuda_gguf::GgufFile;
 use llmcuda_model::config::KvCacheTypes;
 use llmcuda_model::{EngramStore, Hy4Config, ModelConfig, SplitMode};
@@ -174,7 +175,7 @@ fn run(prompts: &[String]) -> Result<()> {
     prices(model, &mut state, &texts[0].1)?;
     let mut all = vec![(0usize, 0f64); ways.len() + 1];
     // As a server's, from one text to the next.
-    let mut costs = vec![Costs::default(); ways.len()];
+    let mut costs = vec![Costs::new(DRAFTS); ways.len()];
     for (name, prompt, _) in &texts {
         enter(model, &mut state, prompt)?;
         let mut runs: Vec<Vec<Run>> = (0..=ways.len()).map(|_| Vec::new()).collect();
@@ -296,7 +297,7 @@ fn decode(
     again(model, state, prompt)?;
     let mut text = prompt.to_vec();
     let mut run = Run::default();
-    let mut lengths = Lengths::default();
+    let mut lengths = Lengths::new(&DRAFTS);
     let started = Instant::now();
     'text: while text.len() < prompt.len() + tokens {
         let at = state.position();

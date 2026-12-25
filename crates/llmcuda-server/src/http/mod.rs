@@ -208,10 +208,11 @@ impl AppState {
                         format!("--mmproj was given, but the tokenizer has no `{spelling}` token")
                     })
                 };
-                let wrap = match markup.wrap {
-                    Some((start, end)) => Some((id(start)?, id(end)?)),
-                    None => None,
+                let pair = |of: Option<(&str, &str)>| match of {
+                    Some((a, b)) => Ok::<_, String>(Some((id(a)?, id(b)?))),
+                    None => Ok(None),
                 };
+                let (wrap, row_ends) = (pair(markup.wrap)?, pair(markup.row_ends)?);
                 // A video's markup must be the vocabulary's own tokens as
                 // images' is.
                 let video = match serving.images.video().map(|video| video.markup()) {
@@ -237,6 +238,7 @@ impl AppState {
                     max_tokens: serving.max_tokens,
                     image_pad,
                     wrap,
+                    row_ends,
                     video,
                 }))
             })

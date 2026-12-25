@@ -258,6 +258,19 @@ fn nemochonk_template_renders_tools_a_call_and_its_result() {
     // A level it does not have falls back to its default.
     let fallback = template.render_at_or_default(&conversation(), true, Some("medium"));
     assert_eq!(fallback.unwrap(), (rendered, true));
+
+    // A picture stands where it was sent, in a user's words and in a tool's
+    // result alike, as the one placeholder the server expands into its rows.
+    let marker = crate::http::vision::IMAGE_MARKER;
+    let mut pictures = conversation();
+    pictures.turns = vec![Turn::User(format!("a{marker}b{marker}c"))];
+    let shown = template.render(&pictures, true).unwrap();
+    assert!(shown.ends_with("[INST]a[IMG]b[IMG]c[/INST]"), "{shown}");
+    let mut called = conversation();
+    called.turns[2] = Turn::ToolResults(vec![format!("screen:{marker}")]);
+    let shown = template.render(&called, true).unwrap();
+    let result = "[TOOL_RESULTS]screen:[IMG][/TOOL_RESULTS]";
+    assert!(shown.contains(result), "{shown}");
 }
 
 /// An image in a user turn reaches the Inkling template as a content

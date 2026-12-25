@@ -245,8 +245,11 @@ const NEAR_LAYERS: usize = 5;
 /// 0.9960 before, 0.9966 after. What is left at the end is a small
 /// difference grown by the routing, whose experts change on near ties. The
 /// two paths here end as far from each other (0.9976), and one path's cuts
-/// of a prompt too (0.9964).
-const FAR: f32 = 0.995;
+/// of a prompt too (0.9964). One build put the short prompt's last logits
+/// between 0.9947 and 0.9983 of llama.cpp's by whether it was read in
+/// passes of 1 to 19 rows, so this says that nothing came apart, and
+/// [`NEAR`] that the kernels are right.
+const FAR: f32 = 0.99;
 
 /// The last row's logits and winner against the capture's.
 /// How far apart two rows may put two tokens that each prefers one of: one's

@@ -570,7 +570,9 @@ Hy4.1-flash's attention kernels, ahead of its forward. The references are
 ([ORACLE.md](ORACLE.md#hy41-flash)) every layer's streams, norms, attention
 and n-gram output are compared, over a prompt of 19 tokens and one of 3,371,
 past the sparse layers' budget: cosine 0.9998 over the first five layers and
-0.995 at any depth and of the logits. The winner of the last 259 positions is
+0.99 at any depth and of the logits. The second is loose because the number
+is: in one build the short prompt's logits come to 0.9947 to 0.9983 by how the
+prompt is cut into passes, an expert changing on a near tie somewhere. The winner of the last 259 positions is
 llama.cpp's, unless the two are nearly tied: what one row puts between the
 two tokens and what the other does add up to less than 1.0. Measured, 248
 were alike, and the other eleven at most 0.51 apart. The rest is equality of

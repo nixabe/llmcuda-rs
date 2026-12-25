@@ -508,6 +508,55 @@ fn a_decoded_row_is_the_same_bits_alone_together_and_again() {
     }
 }
 
+/// A pass that checks drafted tokens: what its rows give is what they give
+/// alone, whatever comes behind them in the pass, right or wrong, and the
+/// sequence goes on from any of them as if the rest had never been.
+#[test]
+fn a_row_is_the_same_bits_whatever_is_drafted_behind_it() {
+    let (Some(golden), Some(mut setup)) = (capture(LONG), setup_whole()) else {
+        return;
+    };
+    let tokens = golden.expect("api.tokens").i32_data.clone();
+    let model = &mut setup.model;
+    let from = 2560;
+    let mut state = model.new_state(from + 256).unwrap();
+    read(model, &mut state, &tokens, from, 1024);
+    let mut saved = model.new_checkpoint(Home::Host).unwrap();
+    model.save(&state, &mut saved).unwrap();
+    let mut alone = vec![];
+    for i in 0..48 {
+        let end = from + i + 1;
+        let pass = &mut [(&tokens[..end], &mut state)];
+        model.forward(pass, 1).unwrap();
+        alone.push(logits(model, 0));
+    }
+    model.restore(&mut state, &saved).unwrap();
+    // Every width at every place in a pool, with one to all of its drafts
+    // wrong.
+    let mut wrong = vec![];
+    for (i, want) in alone.iter().enumerate() {
+        let (at, rows) = (from + i, 2 + i % 7);
+        let right = 1 + i / 7 % rows;
+        let mut drafted = tokens[..at + rows].to_vec();
+        for t in &mut drafted[at + right..] {
+            *t = (*t + 1000) % 100_000;
+        }
+        model.forward(&mut [(&drafted, &mut state)], rows).unwrap();
+        for r in 0..right.min(alone.len() - i) {
+            if logits(model, r) != alone[i + r] {
+                wrong.push((i, rows, right, r));
+            }
+        }
+        assert!(state.rewind_in_place(at));
+        let pass = &mut [(&tokens[..at + 1], &mut state)];
+        model.forward(pass, 1).unwrap();
+        if logits(model, 0) != *want {
+            wrong.push((i, rows, right, 100));
+        }
+    }
+    assert!(wrong.is_empty(), "step, rows, right ones, row: {wrong:?}");
+}
+
 /// A prompt whose passes are given out before the last ones are done, with
 /// checkpoints saved behind them in each kind of memory, ends in the bits it
 /// has with every pass waited for, and so does one resumed at a checkpoint

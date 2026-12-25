@@ -170,7 +170,7 @@ linked against a newer glibc than the runtime stage has, and would not start.
 `ulimits.memlock: -1` is not boilerplate either. The prefix cache's snapshot
 arenas are page-locked host memory, several GiB of it, pre-allocated at
 startup because allocating on the hot path is forbidden (AGENTS.md rule 6).
-Against a default memlock limit `cuMemHostAlloc` fails. `--engram mapped-lock`
+Against a default memlock limit `cuMemHostAlloc` fails. `--engram-lock`
 ([CLI.md](CLI.md)) needs it as well.
 
 ## First start is slow, and that is expected

@@ -836,7 +836,7 @@ sequence), RX 9070 driving the desktop as well:
 | Prefill, 129,024 positions, `--group 4`, the 131K configuration | 1,769–1,770 positions/s by the wall clock, 72.9–73.0 s, two runs |
 | Decode a step after 129,024, the 131K configuration | 11.6–11.8 ms by the host clock, unprofiled (85–86 tok/s), two runs |
 | The server in the 131K configuration (`-c 131072 -s 1 --prefill-chunk 2048 --cache-ram 8GiB`), a 118,743-token prompt streamed | first token 79.3–79.5 s (1,494–1,498 tokens/s), then 90.1–90.6 tokens/s, three runs; the same prompt with another ending resumed at 116,736, first token 2.1 s |
-| The server at 200K (`-c 200704 -s 1 --cache-type-k q8_0 --cache-type-v q8_0 --engram mapped --host-expert-layers 10`), a 199,847-token prompt streamed three times | without `--host-expert-cache` 81–84 tokens/s after a first token at 146 s; 32 experts a layer cached 92–96; 64 cached 97–102; all 40 layers in host memory with 64 cached 86–90, 9.37 GiB planned against 14.81 |
+| The server at 200K (`-c 200704 -s 1 --cache-type-k q8_0 --cache-type-v q8_0 --engram mmap --host-expert-layers 10`), a 199,847-token prompt streamed three times | without `--host-expert-cache` 81–84 tokens/s after a first token at 146 s; 32 experts a layer cached 92–96; 64 cached 97–102; all 40 layers in host memory with 64 cached 86–90, 9.37 GiB planned against 14.81 |
 
 The 200K configuration is what fits beside the desktop: q8_0 attention
 caches, `--engram host`, and the first 11 layers' routed experts in host
@@ -1336,7 +1336,8 @@ calls, and no token changes ([below](#hy_v4_flash-a-draft-is-checked-as-far-as-i
 
 ```sh
 llmcuda -m Hy4.1-flash-IQ3_S-00001-of-00002.gguf --split-mode tensor --split-cards 2 \
-  -c 1048576 -s 1 -ctk q8_0 -ctv q8_0 --engram mapped-lock \
+  -c 1048576 -s 1 -ctk q8_0 -ctv q8_0 --cache-ram 4GiB \
+  --engram mmap --engram-preload --engram-lock \
   --spec-type spec-dflash --spec-draft-model Hy4.1-flash-DFly2.1-Q8_0.gguf --spec-draft-n-max 7
 ```
 
@@ -1350,6 +1351,14 @@ llmcuda -m Hy4.1-flash-IQ3_S-00001-of-00002.gguf --split-mode tensor --split-car
 | Their first tokens | 0.26 and 0.16 s (2.6 and 2.3 before the server kept what it had tokenized) |
 
 One run each. The answers after the first resume from the prompt's end.
+
+It takes 40 GiB of the host's memory: 33.2 of them the n-gram table, 4 the
+checkpoints that a changed prompt resumes from. Left alone `--cache-ram` is all
+that one slot of this length can have, a checkpoint every 2,048 tokens or 16.9
+GiB; with less they lie further apart, at 4 GiB some 8,700 tokens. **Memory it
+does not get costs everything**: with the table in the page cache and less room
+than it needs (preloaded and not locked, under a limit of 46 GiB, 16.9 of
+them checkpoints), the same prompt was not read in an hour and a half, for the disk.
 
 What fits a pair of cards with 47.27 GiB free each, by the plan:
 

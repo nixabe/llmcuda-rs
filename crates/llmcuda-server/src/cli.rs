@@ -22,7 +22,7 @@ use std::path::PathBuf;
 /// `--model` when it is not given, relative to the working directory.
 pub const DEFAULT_MODEL_PATH: &str = "models/Qwen3.6-35B-A3B-GGUF/Qwen3.6-35B-A3B-UD-Q6_K_XL.gguf";
 
-/// Where a `qwen4exp` model's n-gram embedding table is held.
+/// Where an n-gram embedding table (`qwen4exp`'s, `hy_v4_flash`'s) is held.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum EngramHome {
     /// In VRAM, with the rest of the weights.
@@ -218,9 +218,10 @@ pub struct Args {
     #[arg(long, env = "LLMCUDA_HOST_EMBEDDINGS", value_parser = switch())]
     pub host_embeddings: bool,
 
-    /// qwen4exp only: where the n-gram embedding table (Engram) is held. It
-    /// is a third of the file — 10.7 GiB at IQ4_NL — and a position reads
-    /// sixteen 72-byte rows of it. `host` copies it into page-locked RAM at
+    /// qwen4exp and hy_v4_flash: where the n-gram embedding table (Engram) is
+    /// held. It is a third of the file: 10.7 GiB of qwen4exp's at IQ4_NL, of
+    /// which a position reads sixteen rows of 72 bytes, and 33.2 GiB of
+    /// Hy4.1-flash's, of which it reads 64 of 54 bytes. `host` copies it into page-locked RAM at
     /// load and uploads each position's rows; `device` holds it in VRAM and
     /// gathers rows with a kernel; `mapped` reads the rows through the
     /// file's memory mapping, from the page cache or the disk — for a host
@@ -232,7 +233,10 @@ pub struct Args {
     /// `host` and `device` read nothing from the disk while serving and
     /// measured the same speed on the CUDA build, so the default is the one
     /// that leaves the VRAM free. The HIP build has no room for the table on
-    /// its card and holds `device` in host memory, as `host`.
+    /// its card and holds `device` in host memory, as `host`. No card has it
+    /// for Hy4.1-flash, for which `device` is refused, and whose rows have to
+    /// come from RAM: `mapped` from a slow disk took some 230 ms a token
+    /// until the file cache had the table.
     #[arg(long, env = "LLMCUDA_ENGRAM", value_enum, default_value_t = EngramHome::Host)]
     pub engram: EngramHome,
 

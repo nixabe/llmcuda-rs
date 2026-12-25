@@ -14,6 +14,7 @@ behind it, and two durable lists: **WHY** and **WHY NOT**.
 | Second model | `Qwen3.8-27B-UD-Q8_K_XL.gguf` (`qwen35`, dense) — 29.30 GiB, 26.90 B params |
 | Third model | `Inkling-2-Mini-UD-Q4_K_XL.gguf` (`inkling2_loop`) — its own section below |
 | Fourth model | `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` (`muse-glimmer`, dense) — 14.60 GiB, its own section below |
+| Fifth model | `Hy4.1-flash-IQ3_S` (`hy_v4_flash`, over two cards) — 67 GiB and a 33 GiB n-gram table, its own section below |
 
 llama.cpp at its own best settings, three parallel sequences, one card:
 
@@ -1249,6 +1250,120 @@ number; IQ2_S's got one fact wrong (which ironclads fought first) and ran
 past the length asked for in two of six. The tasks are few and short: this
 says nothing of long agentic work or other languages. What fits with each
 file is in [TOOLCHAIN.md](TOOLCHAIN.md#muse-glimmer-on-this-card).
+
+## Hy4.1-flash (`hy_v4_flash`)
+
+**Ahead of llama.cpp in every cell measured, and by more the longer the
+context: prefill 4.0–21×, decode 2.3–3.7×. One slot holds the trained 1,048,576
+tokens on two cards; a prompt of 1,046,508 of them is read in 440 s, and each of
+ten facts in it is found.** Another model, over two cards, so nothing here is
+comparable to the standing table.
+
+`Hy4.1-flash-IQ3_S` (67 GiB of weights and a 33 GiB n-gram table that stays in
+host memory), GPUs 1 and 2 of the three, a server in use on GPU 0. llama.cpp
+`79513e8` built for sm_75. The model does not fit the cards twice and takes a
+quarter of an hour to load from this disk, so **the two sides were not
+alternated**: each is one load's rounds, taken within four hours of each other,
+and the margins are far outside what that can hide.
+
+llama.cpp splits this model by layer alone (`-sm tensor` is refused); flash
+attention on, everything on the cards, sampling greedily on the device. Its best
+of `-ub` 512, 1,024, 2,048 and 4,096 and of f16 and q8_0 caches is quoted a cell.
+The engine has a tensor split and q8_0 caches, the settings to use:
+
+```sh
+bench_hy4 2048@0,16384@0,2048@32768 40   # LLMCUDA_BENCH_SPLIT, LLMCUDA_CACHE_TYPE_K/V=q8_0
+```
+
+| Cell | tensor split, q8_0 | layer split, q8_0 | llama.cpp's best | ratio |
+| --- | ---: | ---: | ---: | ---: |
+| Prefill 2,048, tok/s | 3,255–3,285 | 2,049–2,060 | 800–813 | 4.0 |
+| Prefill 16,384 | 3,075–3,155 | 3,398–3,399 | 466–467 | 6.7 |
+| Prefill 2,048 at 32,768 | 2,956–3,063 | — | 143 | 21 |
+| A decoded token after 2,048, ms | 12.95–12.98 | 20.3 | 29.8 | 2.3 |
+| after 16,384 | 13.0–13.6 | 20.4 | 38.6–38.7 | 2.8–3.0 |
+| after 34,816 | 13.35–13.42 | — | 49.6–49.7 | 3.7 |
+
+- The ratio is the tensor split's. A layer split reads long prompts faster, its
+  cards having a pass each and nothing to exchange within one: through the
+  server a prompt of 194,737 tokens of text at 3,558 tok/s where the tensor
+  split does 2,910, one run each. It decodes a token in the time of both cards
+  one after the other. `--split-mode tensor` is the setting for one slot that is
+  waited for as it writes, `layer` for reading much and writing little.
+- llama.cpp's 2,048 tokens at 32,768 are behind a real prefill of those; the
+  engine claims the depth. That row of llama.cpp's is `-ub 2048` in f16 alone.
+  Deeper cells of llama.cpp's were given up: at its rate
+  it reads up to 131,072 in half an hour.
+- Its caches cost it nothing in q8_0 (813 and 467 tok/s, 30.0 and 40.5 ms).
+
+**The texts agree as far as one engine agrees with itself.** Over 2,048
+positions of this repository's text (`hy4_quality`; prompts read in passes, the
+positions compared eight rows at a time), KL a position, median, and the
+likeliest token alike:
+
+| | median | alike |
+| --- | ---: | ---: |
+| llama.cpp at `-ub 2048` from the engine | 0.0052 | 1,904 |
+| llama.cpp at `-ub 512` from the engine | 0.0048 | 1,905 |
+| llama.cpp at 512 from llama.cpp at 2,048 | 0.0057 | 1,896 |
+| the engine in passes of 2,048 from itself in passes of 8 | 0.0025 | 1,933 |
+
+### By depth, rows and split
+
+`bench_hy4`, 8,192 tokens at a claimed depth, tensor split, q8_0, the ranges
+over two rounds or more; a step's rows are one sequence's, as when drafts are
+checked:
+
+| Depth | prefill, tok/s | a step of 1 row, ms | 2 rows | 4 | 8 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 3,124–3,178 | 13.0 | 15.4 | 19.7 | 30.6 |
+| 32,768 | 3,061 | 13.4 | 15.9 | 20.3 | 31.7 |
+| 131,072 | 2,961–3,012 | 13.5 | 16.1 | 20.7 | 32.1 |
+| 262,144 | 2,862 | 13.9 | 16.3 | 20.8 | 32.2 |
+| 524,288 | 2,673–2,735 | 14.1 | 16.6 | 21.3 | 33.1 |
+| 1,000,000 | 2,427–2,458 | 14.7 | 17.2 | 21.9 | 33.8 |
+
+The keys at a claimed depth are zeros. A real prompt's rows pick other keys
+each, which costs more: the million tokens below took 440 s where these rates
+add up to some 390.
+
+### Drafting
+
+With DFly2.1 the answers of fourteen texts come at 1.58× plain decoding's rate
+in the harmonic mean, from 1.01× for a story in Chinese to 2.59× for tool
+calls, and no token changes ([below](#hy_v4_flash-a-draft-is-checked-as-far-as-its-next-row-pays)).
+
+### One sequence of 1,048,576
+
+```sh
+llmcuda -m Hy4.1-flash-IQ3_S-00001-of-00002.gguf --split-mode tensor --split-cards 2 \
+  -c 1048576 -s 1 -ctk q8_0 -ctv q8_0 --engram mapped-lock \
+  --spec-type spec-dflash --spec-draft-model Hy4.1-flash-DFly2.1-Q8_0.gguf --spec-draft-n-max 7
+```
+
+| Cell | |
+| --- | --- |
+| Prompt | 1,046,508 tokens of source and documents, nothing reused |
+| To the first token | 439.8 s, 2,379 tok/s |
+| Facts asked for, a seven-digit code each at 1% to 98.5% of the way in | 10 of 10 |
+| That answer, 1,292 tokens with the reasoning, drafted | 137 tok/s, 904 of 1,033 drafts kept |
+| Two further questions, 700 tokens each | 111 and 112 tok/s |
+| Their first tokens | 0.28 and 0.16 s (2.6 and 2.3 before the server kept what it had tokenized) |
+
+One run each. The answers after the first resume from the prompt's end.
+
+What fits a pair of cards with 47.27 GiB free each, by the plan:
+
+| Split | Caches | Drafter | Positions | A card, GiB |
+| --- | --- | --- | ---: | ---: |
+| tensor | q8_0 | yes | 1,048,576 | 44.38 |
+| tensor | q8_0 | no | 1,048,576 | 43.35 |
+| tensor | f16 | no | 850,000 | 47.10 |
+| tensor | f16 | no | 1,048,576 | 49.80, refused |
+| layer | f16 | no | 1,048,576 | 43.00 and 42.32, 24 layers and 18 |
+| layer | q8_0 | yes | 1,048,576 | 35.85 and 44.38, 22 layers and 20 |
+
+Only the first was loaded and used at that length.
 
 ## Serving concurrent sessions
 

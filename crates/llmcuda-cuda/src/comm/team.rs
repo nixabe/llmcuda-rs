@@ -359,8 +359,8 @@ impl<S: 'static> Team<S> {
             };
             let mailboxes = made[index].lock().ok().and_then(|mut m| m.take());
             let kernels = Kernels::new(&rank.stream, links, index, size, config.word_limit)?;
-            let runs = (config.run() > 0)
-                .then(|| Runs::new(&rank.stream, kernels.take_run.clone(), links, config.run()));
+            let runs =
+                (config.run() > 0).then(|| Runs::new(&rank.stream, &kernels, links, config.run()));
             let joined = Joined {
                 rank: index,
                 size,

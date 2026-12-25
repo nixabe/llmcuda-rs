@@ -74,6 +74,7 @@ pub(super) struct Kernels {
     recv: CudaFunction,
     /// For [`super::runs::Runs`].
     pub(super) take_run: CudaFunction,
+    pub(super) take_rows: CudaFunction,
 }
 
 /// What another kernel is given to sum on the way: `joint.cuh`'s `Joint`.
@@ -184,6 +185,7 @@ impl Kernels {
             send: entry("comm_send")?,
             recv: entry("comm_recv")?,
             take_run: entry("comm_take_run")?,
+            take_rows: entry("comm_take_rows")?,
         })
     }
 

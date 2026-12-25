@@ -272,6 +272,81 @@ fn a_sum_by_runs_is_that_of_the_rounded_on_every_rank() {
     }
 }
 
+/// Two cards that each need the sum of their own rows alone send each other
+/// those, of different lengths, and rows they have made: as many runs each
+/// way, some of nothing, with a card that is late now and then.
+#[test]
+fn two_cards_sum_their_own_rows_and_swap_them() {
+    let Some((cards, _exclusive)) = cards() else {
+        return;
+    };
+    const ROW: usize = 3072;
+    // What the first card has, in the order the second sends its parts of
+    // it, and what the second has.
+    const SHARES: [[(usize, usize); 4]; 2] = [
+        [(0, 512), (512, 256), (0, 0), (0, 0)],
+        [(1536, 512), (1024, 512), (768, 256), (0, 0)],
+    ];
+    let whole = 2048 * ROW;
+    let parts: Vec<Vec<half::f16>> = (0..2)
+        .map(|r| {
+            let of = floats(r, whole);
+            of.iter().map(|&v| half::f16::from_f32(v)).collect()
+        })
+        .collect();
+    let want: Vec<f32> = (0..whole)
+        .map(|i| parts[0][i].to_f32() + parts[1][i].to_f32())
+        .collect();
+    for path in PATHS {
+        let config = on(path).with_runs(768 * ROW);
+        let mut team = team(2, cards, &config);
+        team.run(|rank, ()| {
+            let (me, comm) = (rank.comm.rank(), &rank.comm);
+            let mine: Vec<u16> = parts[me].iter().map(|v| v.to_bits()).collect();
+            let part = Cuda::upload(&rank.stream, &mine)?;
+            for round in 0..5 {
+                let mut out = Cuda::upload(&rank.stream, &vec![7.0f32; whole])?;
+                if (me + round) % 2 == 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(3));
+                }
+                for (at, len) in SHARES[1 - me] {
+                    comm.send_run(&part, at * ROW, len * ROW)?;
+                }
+                assert!(comm.send_run(&part, 0, 0).is_err(), "over one not taken");
+                for (at, len) in SHARES[me] {
+                    comm.take_run(&part, at * ROW, &mut out, at * ROW, len * ROW)?;
+                }
+                let got = read(rank, &out)?;
+                let own = [0..768 * ROW, 768 * ROW..whole][me].clone();
+                assert_eq!(
+                    differs(&got[own.clone()], &want[own]),
+                    None,
+                    "{path:?} on {me}"
+                );
+                let other = [768 * ROW..whole, 0..768 * ROW][me].clone();
+                assert!(got[other].iter().all(|&v| v == 7.0), "{path:?} on {me}");
+                // Then the sums, by halves of a run: a row in fp32 is twice
+                // as long.
+                let half = |(at, len): (usize, usize), second: bool| match second {
+                    true => ((at + len / 2) * ROW, len / 2 * ROW),
+                    false => (at * ROW, len / 2 * ROW),
+                };
+                for (mine, other) in SHARES[me].into_iter().zip(SHARES[1 - me]) {
+                    for second in [false, true] {
+                        let ((from, len), (to, other)) = (half(mine, second), half(other, second));
+                        comm.send_rows(&out, from, len)?;
+                        comm.take_rows(&mut out, to, other)?;
+                    }
+                }
+                let got = read(rank, &out)?;
+                assert_eq!(differs(&got, &want), None, "{path:?} on {me}");
+            }
+            Ok::<_, CommError>(())
+        })
+        .unwrap_or_else(|e| panic!("{path:?}: {e}"));
+    }
+}
+
 #[test]
 fn a_gather_and_a_broadcast_leave_the_same_everywhere() {
     let Some((cards, _exclusive)) = cards() else {

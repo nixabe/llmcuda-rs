@@ -210,23 +210,29 @@ struct Eights {
     uint4 of[RANKS];
 };
 
+// Wait until rank `p` has sent what goes with the word `label_at`: false if
+// it is not to come.
+__device__ __forceinline__ bool sent(u32 p, u64 label_at, u32 label, const Links& l)
+{
+    const volatile u32* said = (const volatile u32*)(l.in[p] + label_at);
+    long long since = 0;
+    for (u32 spins = 1; *said != label; ++spins) {
+        if (spins % SPINS == 0) {
+            if (since == 0) since = clock64();
+            if (give_up(l.halt, l.late, l.patience, since, p)) return false;
+        }
+    }
+    return true;
+}
+
 // `out[i]` is the sum of every rank's `i`th of `n` binary16 values: this
 // rank's own at `own`, another's `at` bytes into its mailbox, where they are
 // once its word `label_at` says `label`.
 extern "C" __global__ void comm_take_run(const uint4* own, float4* out, u32 n, u32 per, u64 at,
                                          u64 label_at, u32 label, u32 me, Links l)
 {
-    for (u32 p = 0; p < RANKS; ++p) {
-        if (p == me) continue;
-        const volatile u32* said = (const volatile u32*)(l.in[p] + label_at);
-        long long since = 0;
-        for (u32 spins = 1; *said != label; ++spins) {
-            if (spins % SPINS == 0) {
-                if (since == 0) since = clock64();
-                if (give_up(l.halt, l.late, l.patience, since, p)) return;
-            }
-        }
-    }
+    for (u32 p = 0; p < RANKS; ++p)
+        if (p != me && !sent(p, label_at, label, l)) return;
     __threadfence();
     // In sixteens of bytes, eight elements each.
     const u32 first = blockIdx.x * (per / 8), all = n / 8;
@@ -255,6 +261,25 @@ extern "C" __global__ void comm_take_run(const uint4* own, float4* out, u32 n, u
             out[2 * j] = make_float4(sums[0].x, sums[0].y, sums[1].x, sums[1].y);
             out[2 * j + 1] = make_float4(sums[2].x, sums[2].y, sums[3].x, sums[3].y);
         }
+    }
+}
+
+// The `n` halves of rank `from`'s that are `at` bytes into its mailbox, to
+// `out`, once its word `label_at` says `label`.
+extern "C" __global__ void comm_take_rows(uint4* out, u32 n, u32 per, u64 at, u64 label_at,
+                                          u32 label, u32 from, Links l)
+{
+    if (!sent(from, label_at, label, l)) return;
+    __threadfence();
+    const uint4* in = (const uint4*)(l.in[from] + at);
+    const u32 first = blockIdx.x * (per / 8), all = n / 8;
+    const u32 end = min(first + per / 8, all);
+    for (u32 i = first + threadIdx.x; i < end; i += THREADS * AHEAD) {
+        uint4 got[AHEAD];
+        for (u32 k = 0; k < AHEAD; ++k)
+            if (i + k * THREADS < end) got[k] = in[i + k * THREADS];
+        for (u32 k = 0; k < AHEAD; ++k)
+            if (i + k * THREADS < end) out[i + k * THREADS] = got[k];
     }
 }
 

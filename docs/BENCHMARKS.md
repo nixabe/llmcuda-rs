@@ -2761,6 +2761,14 @@ made from the list (`hy4_choose`). Two properties make a guess safe:
 The sample is jittered: at one beat it saw 512 distinct keys of a cache that
 repeated every 32,768 pools.
 
+**Two cards of a tensor split made every pick twice.** They have the same
+pools and the same rows, so in a pass of 64 rows or more each picks for half
+of them and gathers the other's, 2 MB a layer each way for 2,048 rows. The
+picks are the same to the last one (`cards_that_share_a_selection_have_all_of_it`).
+`bench_hy4`, 8,192 tokens at a depth, q8_0 caches, tok/s: at 262,144
+**2,557 to 2,753**, at 524,288 **2,285 to 2,589**, at 1,000,000 **1,922 to
+2,324**.
+
 **A selection block was counting its own warps.** A pass of the threshold's
 bisection had every thread read sixteen warps' three counts. They go through
 as one packed word a warp, and a bisection ends at the first level that

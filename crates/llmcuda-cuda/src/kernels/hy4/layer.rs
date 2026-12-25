@@ -13,6 +13,7 @@ use super::{
     WINDOW, need,
 };
 use crate::backend::Cuda;
+use crate::comm::Comm;
 use crate::kernels::hy4_trunk::Activations;
 
 /// A pass on the device. Every layer reads the same one.
@@ -106,6 +107,10 @@ pub struct IndexerInputs<'a> {
     pub queries: &'a CudaSlice<f32>,
     /// `indexer_proj`'s, `[rows][16]`.
     pub weights: &'a CudaSlice<f32>,
+    /// The cards that have the same pass and pools, if there are others:
+    /// each picks for some of a wide pass's rows, and they give each other
+    /// what they picked.
+    pub among: Option<&'a Comm>,
 }
 
 /// Where a layer's attention goes, `[rows][heads][256]`: what `v_b` makes of

@@ -4,13 +4,14 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use cudarc::driver::{CudaSlice, CudaStream};
-use llmcuda_backend::{Backend, KernelLaunch, LaunchDims, PushArg};
+use llmcuda_backend::{Backend, Collective, KernelLaunch, LaunchDims, PushArg};
 
 use super::cache::OPEN_RING_ROWS;
 use super::kernels::{Hy4Kernels, dims};
 use super::layer::{IndexerInputs, IndexerWeights, LayerCaches, PassView};
 use super::{Hy4Error, INDEX_DIM, INDEX_HEADS, PICKS, need};
 use crate::backend::Cuda;
+use crate::comm::Comm;
 
 /// Threads of a selection block. Mirrors `HY_PICK_THREADS`.
 const PICK_THREADS: u32 = 512;
@@ -32,6 +33,10 @@ pub(super) fn floor_rank(step: usize) -> usize {
     let root = (5.0 + (25.0 + 4.0 * PICKS as f64 / step as f64).sqrt()) / 2.0;
     (root * root).ceil() as usize
 }
+
+/// Fewest rows of a pass whose selection cards share: fewer are over before
+/// the picks have crossed.
+const SHARED_ROWS: usize = 64;
 
 /// Warps of a scoring block.
 const SCORE_WARPS: usize = 4;
@@ -201,6 +206,10 @@ impl Hy4Kernels {
     ///
     /// `scores` is scratch, for the scores of at least one row at
     /// [`PassView::pools`]; as many rows as fit are done at a time.
+    ///
+    /// Cards that share it ([`IndexerInputs::among`]) all call it alike and
+    /// all have every row's picks; `picks` then has room for as many rows as
+    /// the cards have in equal parts.
     pub fn select(
         &self,
         stream: &Arc<CudaStream>,
@@ -215,12 +224,37 @@ impl Hy4Kernels {
         }
         Self::indexed(pass, x)?;
         need("indexer picks", picks.len(), pass.rows * PICKS)?;
+        let others = |comm: &&Comm| comm.size() > 1 && pass.rows >= SHARED_ROWS;
+        let Some(comm) = x.among.filter(others) else {
+            return self.select_rows(stream, pass, caches, x, 0..pass.rows, scores, picks);
+        };
+        let each = pass.rows.div_ceil(comm.size());
+        need("indexer picks", picks.len(), each * comm.size() * PICKS)?;
+        let part = |rank: usize| (rank * each).min(pass.rows);
+        let own = part(comm.rank())..part(comm.rank() + 1);
+        self.select_rows(stream, pass, caches, x, own, scores, picks)?;
+        comm.all_gather(picks, 0, each * PICKS)
+            .map_err(|e| Hy4Error::Exchange(e.to_string()))
+    }
+
+    /// [`Self::select`] for the pass rows `rows`.
+    #[allow(clippy::too_many_arguments)]
+    fn select_rows(
+        &self,
+        stream: &Arc<CudaStream>,
+        pass: &PassView,
+        caches: &LayerCaches,
+        x: &IndexerInputs,
+        rows: Range<usize>,
+        scores: &mut CudaSlice<f32>,
+        picks: &mut CudaSlice<i32>,
+    ) -> Result<(), Hy4Error> {
         let stride = score_stride(pass.pools);
         need("indexer scores", scores.len(), stride)?;
         if pass.pools > KEPT_POOLS {
             let slice = scores.len() / LIST_WORDS;
-            for from in (0..pass.rows).step_by(slice) {
-                let run = from..pass.rows.min(from + slice);
+            for from in rows.clone().step_by(slice) {
+                let run = from..rows.end.min(from + slice);
                 self.select_deep(stream, pass, caches, x, run, scores, picks)?;
             }
             return Ok(());
@@ -229,8 +263,8 @@ impl Hy4Kernels {
         let fits = scores.len() / stride;
         let whole = fits / (2 * SCORE_WARPS) * (2 * SCORE_WARPS);
         let slice = if whole > 0 { whole } else { fits };
-        for from in (0..pass.rows).step_by(slice) {
-            let run = from..pass.rows.min(from + slice);
+        for from in rows.clone().step_by(slice) {
+            let run = from..rows.end.min(from + slice);
             self.score_pools(stream, pass, caches, x, run.clone(), scores)?;
             let (row0, stride) = (from as i32, stride as i64);
             let mut b = Cuda::launch(stream, &self.pick);

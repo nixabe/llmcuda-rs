@@ -333,6 +333,7 @@ impl Rig {
                 keys: &self.keys,
                 queries: &self.queries,
                 weights: &self.weights,
+                among: None,
             },
         )
     }

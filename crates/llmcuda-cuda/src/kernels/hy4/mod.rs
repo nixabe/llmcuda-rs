@@ -90,6 +90,8 @@ pub enum Hy4Error {
     Driver(DriverError),
     /// The kernels did not compile.
     Compile(String),
+    /// Another card did not have its part of the picks.
+    Exchange(String),
     /// A shape the kernels cannot service.
     Shape(&'static str),
     /// A buffer is shorter than the pass requires.
@@ -105,6 +107,7 @@ impl std::fmt::Display for Hy4Error {
         match self {
             Self::Driver(e) => write!(f, "CUDA driver error: {e}"),
             Self::Compile(e) => write!(f, "hy4 kernels did not compile: {e}"),
+            Self::Exchange(e) => write!(f, "sharing the picks: {e}"),
             Self::Shape(what) => write!(f, "unsupported shape: {what}"),
             Self::TooShort { what, needed, got } => {
                 write!(f, "{what} must hold {needed} elements, holds {got}")

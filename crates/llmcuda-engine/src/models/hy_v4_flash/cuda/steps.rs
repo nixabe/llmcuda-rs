@@ -301,6 +301,7 @@ impl Card<'_> {
                         keys: &s.index_keys,
                         queries: &s.index_queries,
                         weights: &s.index_weights,
+                        among: self.partial.then_some(&self.rank.comm),
                     },
                     &mut s.hy,
                     out,

@@ -317,6 +317,7 @@ impl DevicePass {
             keys: &self.index[0],
             queries: &self.index[1],
             weights: &self.index[2],
+            among: None,
         }
     }
 }

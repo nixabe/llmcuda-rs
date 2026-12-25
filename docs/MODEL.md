@@ -1697,8 +1697,8 @@ larger than what a card has left.
 | | A layer split | A tensor split |
 | --- | --- | --- |
 | A card has | some of the layers whole | of every layer, a run of the query heads, of the inner width of the shared and the routed experts, and of the vocabulary |
-| Both have | nothing twice | the streams, the caches, the routing, the indexer |
-| They exchange | the four streams of a pass, once | a sum of 3,072 values a row, twice a layer |
+| Both have | nothing twice | the streams, the caches, the routing; a decode step's indexer, where each picks for half the rows of a prompt's pass |
+| They exchange | the four streams of a pass, once | a sum of 3,072 values a row, twice a layer; the indexer's 511 picks a row of a prompt, in the twelve sparse layers |
 
 A sparse layer's caches grow with the sequence: 1,152 bytes a position of
 keys and values in fp16 (612 in q8_0) and 64 of pooled keys. Over the twelve

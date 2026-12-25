@@ -1,10 +1,14 @@
 //! The indexer's scores and picks, from pool keys given outright.
 
-use llmcuda_backend::Backend;
-use llmcuda_cuda::Cuda;
+use std::sync::Arc;
+
+use cudarc::driver::CudaSlice;
+use llmcuda_backend::{Backend, Collective};
 use llmcuda_cuda::kernels::hy4::{
-    LayerCaches, Pass, RowFormat, Segment, pool_key_bytes, pool_key_place,
+    Hy4Kernels, IndexerInputs, LayerCaches, Pass, RowFormat, Segment, pool_key_bytes,
+    pool_key_place,
 };
+use llmcuda_cuda::{Comm, CommConfig, CommError, Cuda, Rank, Team};
 use llmcuda_kernels::f16::{round_through_f16, to_f16_bits};
 use llmcuda_kernels::hy4 as reference;
 use llmcuda_kernels::hy4::{INDEX_DIM, PICKS, POOL};
@@ -13,11 +17,16 @@ use llmcuda_kernels::rng::Xorshift64Star;
 use crate::gate::{HALF_ULP, exchanged, host_scores, rms};
 use crate::rig::{DevicePass, Inputs, Rig, rig};
 
-/// Selects for the last `rows` positions of a sequence whose pool keys are
-/// `keys`, and holds the pick to the device's own scores exactly.
-///
-/// Returns the picks, `[rows][511]`.
-fn select(rig: &Rig, x: &Inputs, keys: &[f32], start: usize, rows: usize) -> Vec<i32> {
+/// The last `rows` positions of a sequence whose pool keys are given: a pass
+/// of them, and the caches it reads.
+struct Asked {
+    pass: DevicePass,
+    caches: LayerCaches,
+    /// What the caches point to.
+    _held: (CudaSlice<u16>, CudaSlice<u64>),
+}
+
+fn asked(rig: &Rig, x: &Inputs, keys: &[f32], start: usize, rows: usize) -> Asked {
     let mut halves = vec![0xffffu16; pool_key_bytes(keys.len() / INDEX_DIM * POOL) / 2];
     for (p, key) in keys.as_chunks::<INDEX_DIM>().0.iter().enumerate() {
         for (i, &v) in key.iter().enumerate() {
@@ -41,6 +50,23 @@ fn select(rig: &Rig, x: &Inputs, keys: &[f32], start: usize, rows: usize) -> Vec
         format: RowFormat::Half,
         ring: 0,
     };
+    Asked {
+        pass,
+        caches,
+        _held: (pools, slots),
+    }
+}
+
+/// Selects for the last `rows` positions of a sequence whose pool keys are
+/// `keys`, and holds the pick to the device's own scores exactly.
+///
+/// Returns the picks, `[rows][511]`.
+fn select(rig: &Rig, x: &Inputs, keys: &[f32], start: usize, rows: usize) -> Vec<i32> {
+    let Asked {
+        pass,
+        caches,
+        _held,
+    } = asked(rig, x, keys, start, rows);
     let stride = pass.pass.pools().next_multiple_of(8);
     let mut scores = rig.up(&vec![f32::NAN; stride * rows.next_multiple_of(8)]);
     let mut own = rig.up(&vec![f32::NAN; stride * rows]);
@@ -231,4 +257,67 @@ fn a_floor_guessed_wrong_costs_nothing_but_time() {
             select(&rig, &x, &keys, pools * POOL, rows);
         }
     }
+}
+
+/// Two cards that share a pass's selection each pick for half of its rows,
+/// and both have what one alone has: of a row more than halves divide too,
+/// kept whole and by lists, and with rows that see too few pools to pick.
+#[test]
+fn cards_that_share_a_selection_have_all_of_it() {
+    let Some(rig) = rig() else { return };
+    drop(rig);
+    let cards = Cuda::device_count().expect("counted");
+    let mut rng = Xorshift64Star::new(49);
+    let cases: Vec<_> = [
+        (500, 90),
+        (600, 64),
+        (9_000, 65),
+        (60_000, 201),
+        (3_000, 63),
+    ]
+    .into_iter()
+    .map(|(pools, rows)| {
+        let x = Inputs::random(&mut rng, 16, rows, 1.0);
+        let keys = rng.vec_f32((pools + rows) * INDEX_DIM, -1.5, 1.5);
+        (x, keys, pools * POOL, rows)
+    })
+    .collect();
+    let ordinals = [0, 1 % cards];
+    let made = |_: &Rank| Ok::<_, CommError>(());
+    let mut team = Team::new(&ordinals, &CommConfig::tensor(), made).expect("the cards join");
+    team.run(|rank, ()| {
+        let rig = Rig {
+            stream: Arc::clone(&rank.stream),
+            kernels: Hy4Kernels::new(&rank.device).expect("the hy4 kernels compile"),
+        };
+        for (x, keys, start, rows) in &cases {
+            let a = asked(&rig, x, keys, *start, *rows);
+            let mut scores = rig.up(&vec![f32::NAN; 40 * 8_192]);
+            let mut pick = |among: Option<&Comm>| {
+                let mut picks = rig.up(&vec![-1i32; (rows + 1) * PICKS]);
+                let own = a.pass.indexer();
+                let (view, x) = (a.pass.view(), IndexerInputs { among, ..own });
+                rig.kernels
+                    .select(&rig.stream, &view, &a.caches, &x, &mut scores, &mut picks)
+                    .expect("select");
+                // Ranks on one card wait for each other through it.
+                rig.stream.synchronize().expect("idle");
+                rig.down(&picks)
+            };
+            let alone = pick(None);
+            let shared = pick(Some(&rank.comm));
+            let row = (0..*rows).find(|r| {
+                let row = r * PICKS..(r + 1) * PICKS;
+                alone[row.clone()] != shared[row]
+            });
+            assert_eq!(
+                row,
+                None,
+                "{rows} rows from {start}, on {}",
+                rank.comm.rank()
+            );
+        }
+        Ok::<_, CommError>(())
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
 }

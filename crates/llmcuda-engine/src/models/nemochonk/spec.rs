@@ -3,11 +3,13 @@
 use std::path::Path;
 
 use llmcuda_gguf::GgufFile;
-use llmcuda_model::{DeviceBackend, ModelConfig, NemoConfig, nemochonk};
+use llmcuda_model::{DeviceBackend, ModelConfig, NemoConfig, PixtralConfig, nemochonk};
 
 use super::cuda::NemoPass;
+use super::cuda::vision::NemoVision;
+use super::input::PixtralImages;
 use crate::models::images::ImageInput;
-use crate::models::spec::gib;
+use crate::models::spec::{gib, open};
 use crate::models::{FileSampling, ModelSpec, ServingOptions, SnapshotLayout, VramPlan};
 
 /// Of the card the plan is made for, a TU102. How a few products are split,
@@ -37,8 +39,20 @@ impl ModelSpec for NemoChonk {
         Ok(on_card.map(|t| t.n_bytes).sum())
     }
 
-    /// The forward's own scratch in place of the generic allowance, and the
-    /// indexer's keys beside the keys and values.
+    fn configure(
+        &self,
+        config: &mut ModelConfig,
+        options: &ServingOptions,
+        _notes: &mut Vec<String>,
+    ) -> Result<(), String> {
+        let nemo: &mut NemoConfig = config.get_mut().expect("a nemochonk configuration");
+        nemo.vision_on_demand = options.vision_on_demand;
+        Ok(())
+    }
+
+    /// The forward's own scratch in place of the generic allowance, the
+    /// indexer's keys beside the keys and values, and the vision tower, which
+    /// works in the forward's scratch.
     fn plan_vram(
         &self,
         config: &ModelConfig,
@@ -47,12 +61,14 @@ impl ModelSpec for NemoChonk {
     ) -> Result<(), String> {
         let nemo: &NemoConfig = config.get().expect("a nemochonk configuration");
         let slot = u64::from(options.total_context) / options.slots();
+        let tower = plan_tower(config, options, plan)?;
         let pass = NemoPass::bytes_for(
             config,
             nemo,
             options.prefill_chunk,
             slot as usize,
             SHADER_MODULES,
+            tower,
         );
         let pass = pass.map_err(|why| why.to_string())? as u64;
         let layers = u64::from(config.num_attention_layers());
@@ -89,9 +105,47 @@ impl ModelSpec for NemoChonk {
     fn image_input(
         &self,
         _backend: DeviceBackend,
-        _file: &GgufFile,
-        _config: &ModelConfig,
+        file: &GgufFile,
+        config: &ModelConfig,
     ) -> Result<Box<dyn ImageInput>, String> {
-        Err("nemochonk serves no images".into())
+        let tower = PixtralConfig::from_gguf(file, config.hidden_size);
+        Ok(Box::new(PixtralImages(tower.map_err(|e| e.to_string())?)))
     }
+}
+
+/// Count the vision tower's weights, and give the scratch its encodes need.
+fn plan_tower(
+    config: &ModelConfig,
+    options: &ServingOptions,
+    plan: &mut VramPlan,
+) -> Result<usize, String> {
+    plan.vision_noted = true;
+    let Some(path) = &options.mmproj else {
+        return Ok(0);
+    };
+    let file = open(path)?;
+    let cfg = PixtralConfig::from_gguf(&file, config.hidden_size).map_err(|e| e.to_string())?;
+    let bytes = NemoVision::bytes_for(&file, &cfg, options.image_max_tokens as usize)
+        .map_err(|e| e.to_string())?;
+    let host = if options.vision_on_demand {
+        bytes.blocks as u64
+    } else {
+        0
+    };
+    let here = bytes.weights as u64 - host;
+    plan.budget.weights_bytes += here;
+    plan.notes.push(if options.vision_on_demand {
+        format!(
+            "vision           {:.2} GiB of the tower on the device; {:.2} GiB in locked host \
+             memory, through the pass's scratch as an image is encoded",
+            gib(here),
+            gib(host)
+        )
+    } else {
+        format!(
+            "vision           {:.2} GiB tower on the device; it works in the pass's scratch",
+            gib(here)
+        )
+    });
+    Ok(bytes.scratch[usize::from(options.vision_on_demand)])
 }

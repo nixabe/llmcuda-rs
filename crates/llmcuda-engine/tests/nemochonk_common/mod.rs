@@ -18,6 +18,11 @@ const DEFAULT_MODEL: &str = concat!(
     "/../../models/NemoChonk-Nano-95B-A7B-Preview-GGUF/\
      NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf"
 );
+const DEFAULT_PROJECTOR: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../models/NemoChonk-Nano-95B-A7B-Preview-GGUF/\
+     mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf"
+);
 const GOLDENS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.golden/");
 
 /// `LLMCUDA_NEMOCHONK_MODEL`, by default the in-tree file, or `None` with a
@@ -36,6 +41,18 @@ pub fn model_at() -> Option<(PathBuf, GgufFile)> {
     }
     let file = GgufFile::open(&path).expect("the model parses");
     Some((path, file))
+}
+
+/// The image projector, `LLMCUDA_NEMOCHONK_MMPROJ` or the in-tree one, or
+/// `None` with a `SKIPPED` line.
+pub fn projector() -> Option<PathBuf> {
+    let path = std::env::var_os("LLMCUDA_NEMOCHONK_MMPROJ")
+        .map_or_else(|| PathBuf::from(DEFAULT_PROJECTOR), PathBuf::from);
+    if !path.exists() {
+        println!("SKIPPED: no mmproj at {}", path.display());
+        return None;
+    }
+    Some(path)
 }
 
 /// The capture `variable` names, by default `file` in `.golden`, or `None`

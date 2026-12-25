@@ -63,6 +63,7 @@ fn images_sit_between_the_prefix_and_the_state() {
         max_tokens: 1024,
         image_pad: id(IMAGE_PAD) as u32,
         wrap: None,
+        row_ends: None,
         video: None,
     };
     // The processor's 64-token floor grows both: 96x96 -> 256x256, 8x8

@@ -12,6 +12,7 @@ fn serving() -> VisionServing {
         max_tokens: 1024,
         image_pad: 7,
         wrap: None,
+        row_ends: None,
         video: None,
     }
 }
@@ -23,6 +24,7 @@ fn muse() -> VisionServing {
         max_tokens: 1024,
         image_pad: 7,
         wrap: Some((100, 101)),
+        row_ends: None,
         video: None,
     }
 }
@@ -95,6 +97,39 @@ fn a_hy4_image_has_a_column_of_newlines() {
         (32, 33)
     );
     assert_eq!(tokens.len(), 32 * 33);
+}
+
+#[test]
+fn a_pixtral_image_ends_each_row_of_its_grid() {
+    // 80 x 56 is 3 x 2 cells of 28 pixels.
+    let serving = VisionServing {
+        images: projector("pixtral"),
+        max_tokens: 1024,
+        image_pad: 7,
+        wrap: None,
+        row_ends: Some((8, 9)),
+        video: None,
+    };
+    let image = gray(80, 56);
+    let (tokens, images) = expand_images(
+        Some(&serving),
+        Dialect::OpenAi,
+        vec![1, 7, 2, 7],
+        &[image.clone(), image.clone()],
+    )
+    .expect("expands");
+    let grid = [7, 7, 7, 8, 7, 7, 7, 9];
+    assert_eq!(tokens, [&[1], &grid[..], &[2], &grid[..]].concat());
+    for (at, image) in [1, 10].into_iter().zip(&images) {
+        let placement = image.placement;
+        assert_eq!((placement.start, placement.tokens()), (at, 8));
+        assert_eq!((placement.grid_w, placement.grid_h), (4, 2));
+        assert_eq!((image.image.grid_w, image.image.grid_h), (6, 4));
+    }
+    assert_eq!(
+        expanded_token_count(Some(&serving), Dialect::OpenAi, 3, &[image]).unwrap(),
+        3 - 1 + 8
+    );
 }
 
 fn gray(width: u32, height: u32) -> DecodedImage {

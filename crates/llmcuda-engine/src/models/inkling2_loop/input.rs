@@ -15,6 +15,7 @@ impl ImageInput for InklingImages {
             pad: "<|unused_200054|>",
             around: &["<|content_image|>"],
             wrap: None,
+            row_ends: None,
         }
     }
 

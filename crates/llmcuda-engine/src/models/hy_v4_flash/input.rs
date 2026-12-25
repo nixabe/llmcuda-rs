@@ -29,6 +29,8 @@ impl ImageInput for HyImageInput {
                 "<｜hy_image▁end:opensource｜>",
             ],
             wrap: None,
+            // A newline's row stands under the pad, as an image's others do.
+            row_ends: None,
         }
     }
 

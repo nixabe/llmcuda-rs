@@ -143,10 +143,16 @@ impl ChatTemplate {
         let names_tool_results =
             source.contains("<|message_tool|>") || source.contains("<|start|>tool ");
         // A template that renders an image part itself: Inkling's block,
-        // Muse-Glimmer's `<|patch|>`, `hy_v4`'s pad between two tokens.
-        let image_parts = ["<|content_image|>", "<|patch|>", "<｜hy_image▁pad"]
-            .iter()
-            .any(|token| source.contains(token));
+        // Muse-Glimmer's `<|patch|>`, `hy_v4`'s pad between two tokens,
+        // NemoChonk's `[IMG]`.
+        let image_parts = [
+            "<|content_image|>",
+            "<|patch|>",
+            "<｜hy_image▁pad",
+            "'[IMG]'",
+        ]
+        .iter()
+        .any(|token| source.contains(token));
         let mut env = Environment::new();
         env.set_unknown_method_callback(python_method);
         // This is a model prompt, not HTML. Minijinja's built-in emits

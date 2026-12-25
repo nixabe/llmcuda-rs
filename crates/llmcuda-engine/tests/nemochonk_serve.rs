@@ -5,10 +5,11 @@
 //! is the layer above it: requests prefill in pieces, decode beside each
 //! other and end; what one generates does not depend on its company; and a
 //! request that begins as an ended sequence did resumes it, at a checkpoint
-//! or where it stands.
+//! or where it stands. With the image projector's file there too, a resumed
+//! prompt's images are its own and no other's.
 //!
 //! One test, because it loads the model. Needs a device and the model;
-//! SKIPS without them.
+//! SKIPS without them, and the images without the projector.
 #[allow(dead_code)]
 mod nemochonk_common;
 
@@ -16,12 +17,17 @@ use std::collections::BTreeMap;
 
 use llmcuda_cache::CacheConfig;
 use llmcuda_cuda::device::driver_available;
+use llmcuda_engine::image::{ImagePlacement, SequenceImage};
 use llmcuda_engine::{DeviceId, Engine, SamplingParams, ServingConfig, SnapshotArenaSize};
-use llmcuda_model::ModelConfig;
+use llmcuda_kernels::pixtral_vision::preprocess;
+use llmcuda_model::{ModelConfig, PixtralConfig};
 use llmcuda_sched::SchedulerConfig;
 use llmcuda_sched::request::{NewRequest, RequestId};
 
 const SLOTS: u32 = 2;
+
+/// A prompt and its images.
+type Asked<'a> = (&'a [i32], &'a [SequenceImage]);
 
 /// An engine and the ids it has given out.
 struct Served {
@@ -30,7 +36,7 @@ struct Served {
 }
 
 impl Served {
-    fn place(&mut self, prompt: &[i32], output: u32) -> u64 {
+    fn place(&mut self, (prompt, images): Asked<'_>, output: u32) -> u64 {
         self.next += 1;
         let request = NewRequest {
             id: RequestId(self.next),
@@ -40,7 +46,7 @@ impl Served {
         let placed = self.engine.place_tokens(
             request,
             prompt.to_vec(),
-            Vec::new(),
+            images.to_vec(),
             SamplingParams::GREEDY,
             None,
         );
@@ -51,7 +57,12 @@ impl Served {
     /// Serve `prompts` together: the tokens of each, and the steps until the
     /// first of them.
     fn serve(&mut self, prompts: &[&[i32]], output: u32) -> (Vec<Vec<i32>>, usize) {
-        let ids: Vec<u64> = prompts.iter().map(|p| self.place(p, output)).collect();
+        let asked: Vec<Asked<'_>> = prompts.iter().map(|p| (*p, &[][..])).collect();
+        self.serve_asked(&asked, output)
+    }
+
+    fn serve_asked(&mut self, asked: &[Asked<'_>], output: u32) -> (Vec<Vec<i32>>, usize) {
+        let ids: Vec<u64> = asked.iter().map(|a| self.place(*a, output)).collect();
         let mut tokens: BTreeMap<u64, Vec<i32>> = BTreeMap::new();
         let (mut steps, mut first, mut done) = (0, 0, 0);
         while done < ids.len() {
@@ -84,6 +95,90 @@ fn prompt(seed: usize, len: usize) -> Vec<i32> {
         .collect()
 }
 
+/// Red, blue, green and yellow.
+const COLOURS: [[u8; 3]; 4] = [[220, 20, 20], [20, 40, 220], [20, 170, 40], [240, 220, 20]];
+
+/// Put a picture of `w × h` pixels, all of one of [`COLOURS`], at the end of
+/// `prompt`: a row of `[IMG]` for each of its cells' rows, which `[IMG_BREAK]`
+/// ends, and the last `[IMG_END]`.
+fn picture(prompt: &mut Vec<i32>, images: &mut Vec<SequenceImage>, colour: usize, w: u32, h: u32) {
+    let rgb = COLOURS[colour].repeat((w * h) as usize);
+    let image = preprocess(&PixtralConfig::nemochonk(), &rgb, w, h, 1024).expect("a picture");
+    let placement = ImagePlacement {
+        start: prompt.len(),
+        grid_h: image.grid_h / 2,
+        grid_w: image.grid_w / 2 + 1,
+        content_hash: colour as u64,
+    };
+    for _ in 0..placement.grid_h {
+        prompt.extend((1..placement.grid_w).map(|_| 10));
+        prompt.push(12);
+    }
+    *prompt.last_mut().expect("rows") = 13;
+    images.push(SequenceImage {
+        placement,
+        image,
+        video: false,
+    });
+}
+
+/// What asks for the colours of picture `first`, before the checkpoint at
+/// 2,048, and picture `second`, after it: the settings of a low effort and
+/// `[INST]`, a sentence over and over between the two, and "What colour is
+/// each of the two pictures?[/INST]The first picture is".
+fn pictures(first: usize, second: usize) -> (Vec<i32>, Vec<SequenceImage>) {
+    const OPENS: [i32; 14] = [
+        1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 2358, 23665, 37, 3,
+    ];
+    const SENTENCE: [i32; 23] = [
+        1879, 62880, 52917, 1722, 44327, 1413, 133124, 1722, 14331, 1044, 1413, 1517, 115488, 2992,
+        3223, 1460, 1263, 88722, 13766, 1398, 1327, 38240, 1046,
+    ];
+    const ASKS: [i32; 14] = [
+        14603, 43949, 1460, 4091, 1398, 1327, 4195, 38930, 1063, 4, 2599, 3682, 24193, 1460,
+    ];
+    let (mut tokens, mut images) = (OPENS.to_vec(), Vec::new());
+    picture(&mut tokens, &mut images, first, 300, 200);
+    let between = SENTENCE.iter().cycle().take(2100 - tokens.len());
+    tokens.extend(between);
+    picture(&mut tokens, &mut images, second, 200, 340);
+    tokens.extend(ASKS);
+    (tokens, images)
+}
+
+/// A prompt with images resumes only as far as its images are the kept
+/// sequence's, and says what it says cold.
+fn images(s: &mut Served) {
+    let cold = |s: &mut Served, (first, second)| {
+        s.forget();
+        let (tokens, images) = pictures(first, second);
+        let (said, steps) = s.serve_asked(&[(&tokens, &images)], 12);
+        assert!(steps > 1, "{} tokens prefilled in one step", tokens.len());
+        said
+    };
+    let asks = [(0, 1), (0, 2), (3, 1)];
+    let said = asks.map(|ask| cold(s, ask));
+    assert!(said[0] != said[1] && said[0] != said[2], "{said:?}");
+    for (ask, (want, resumes)) in asks.iter().zip(said.iter().zip([true, true, false])) {
+        s.forget();
+        let (tokens, images) = pictures(0, 1);
+        s.serve_asked(&[(&tokens, &images)], 4);
+        let (tokens, images) = pictures(ask.0, ask.1);
+        let (again, steps) = s.serve_asked(&[(&tokens, &images)], 12);
+        assert_eq!(steps == 1, resumes, "pictures {ask:?} after (0, 1)");
+        assert_eq!(&again, want, "pictures {ask:?} after (0, 1)");
+    }
+    // Beside a text, which says what it says alone.
+    let (text, (tokens, images)) = (prompt(6, 500), pictures(0, 2));
+    s.forget();
+    let (alone, _) = s.serve(&[&text], 12);
+    s.forget();
+    let (both, _) = s.serve_asked(&[(&text, &[]), (&tokens, &images)], 12);
+    assert_eq!(both, [alone[0].clone(), said[1][0].clone()]);
+    println!("{said:?}");
+    println!("pictures alone, resumed, exchanged and beside a text: the same tokens");
+}
+
 #[test]
 fn company_and_resuming_change_no_token() {
     if !driver_available() {
@@ -101,9 +196,11 @@ fn company_and_resuming_change_no_token() {
         .expect("scheduler configuration")
         .with_prefill_slice(cache.gdn_retention_interval());
     let engine = Engine::new(&[DeviceId::cuda(0)], cache, sched, 16_384 / block, SLOTS);
+    let projector = nemochonk_common::projector();
     let serving = ServingConfig {
         snapshot_slots: SnapshotArenaSize::dense(5),
         vram_checkpoints: 1,
+        mmproj: projector.clone(),
         ..ServingConfig::new(2048)
     };
     engine
@@ -147,4 +244,7 @@ fn company_and_resuming_change_no_token() {
     assert_eq!(steps, 1, "the next turn did not resume in place");
     assert_eq!(on[0][0], said[0][10], "it went on another way");
     println!("alone, together, at a checkpoint and in place: the same tokens");
+    if projector.is_some() {
+        images(&mut s);
+    }
 }

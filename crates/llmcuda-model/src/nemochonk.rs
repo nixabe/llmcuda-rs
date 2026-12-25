@@ -78,6 +78,10 @@ pub struct NemoConfig {
     /// Bits of the least log decay of the recurrent state; zero for no
     /// bound.
     pub decay_min_bits: u32,
+    /// Whether the vision tower's blocks stay in host memory and pass
+    /// through the card as an image is encoded. A serving choice, not in the
+    /// file.
+    pub vision_on_demand: bool,
 }
 
 impl NemoConfig {
@@ -169,12 +173,13 @@ impl ModelSettings for NemoConfig {
     }
 }
 
-/// What it can be served with: on CUDA alone, text without drafting. The
+/// What it can be served with: on CUDA alone, without drafting. The
 /// indexer's keys stay binary16 whatever the caches are.
 pub(crate) fn features(backend: DeviceBackend) -> Option<Features> {
     match backend {
         DeviceBackend::Cuda => Some(Features {
-            images: false,
+            images: true,
+            vision_on_demand: true,
             drafters: Drafters {
                 ngram: false,
                 mtp: false,
@@ -297,6 +302,7 @@ pub(crate) fn load(file: &GgufFile) -> Result<ModelConfig, ConfigLoadError> {
         rms_eps_bits: float("attention.layer_norm_rms_epsilon")?.to_bits(),
         layer_norm_eps_bits: float("attention.layer_norm_epsilon")?.to_bits(),
         decay_min_bits: decay_min.min(0.0).to_bits(),
+        vision_on_demand: false,
     };
     // The drafter's file has no tokenizer of its own.
     let vocab_size = required("vocab_size")?;

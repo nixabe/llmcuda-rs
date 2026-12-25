@@ -39,6 +39,7 @@ impl ImageInput for MuseImages {
             pad: "<|patch|>",
             around: &["<|image_start|>", "<|image_end|>"],
             wrap: Some(("<|image_start|>", "<|image_end|>")),
+            row_ends: None,
         }
     }
 

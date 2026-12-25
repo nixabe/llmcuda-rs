@@ -1456,7 +1456,9 @@ not measured.
 **One slot holds the trained context with 3.94 GiB of the card free, and a
 prompt of 1,046,851 tokens returns each of ten codes placed from 0.5% to 99%
 of the way in; its first token comes after 363 s and it decodes at 72 tok/s
-there.** The setting to serve with:
+there.** That is what the model can do; the setting to serve with is 614,400,
+which leaves room for the image tower
+([MODEL.md](MODEL.md#one-long-sequence)). The command measured here:
 
 ```sh
 llmcuda -m <file> -c 1048576 -s 1 --prefill-chunk 2048 --cache-type-k q8_0 --cache-type-v q8_0
@@ -1527,6 +1529,23 @@ the range, tok/s. No server; `b81a4d9`.
 
 The wider pass is worth 2% up to 131,072 and nothing at a million, where the
 server's first token came after 363.3 s with it (`a271b21`).
+
+### Images
+
+The tower of `mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`, one image from
+its patches to its rows in host memory, the second time in a process (the
+first is up to 1.5 s, the library's plans being made):
+
+| Patches | Prompt tokens | Resident | `--mmproj-on-demand` |
+| ---: | ---: | ---: | ---: |
+| 384 (24×16) | 104 | 42 ms | 185 ms |
+| 3,168 (72×44) | 814 | 296 ms | 417 ms |
+
+Resident it holds 1,664 MiB of the card, on demand 66 MiB and 1.62 GiB of
+page-locked host memory. A request with an image is read at the rate of its
+tokens besides. Twelve answers of 400 tokens each, code, prose, maths, tool
+calls, Chinese and an edit, greedy and drawn from a seed, are the same tokens
+with the projector loaded and without.
 
 ### What a longer prompt costs
 

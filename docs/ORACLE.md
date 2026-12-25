@@ -671,6 +671,34 @@ every position, llama.cpp's likeliest token (`api.best`), its margin over the
 next (`api.gap`), and what the text's own next token cost it (`api.nll`), and
 the last position's logits.
 
+### Its image tower
+
+`tools/oracle/capture_pixtral.cpp` runs libmtmd on the CPU over five synthetic
+images, 6×4 to 110×28 patches, and writes for each its pixels, the
+preprocessed input, the nodes of the graph by llama.cpp's names (every one of
+the small images', a few of the large ones') and the output; and the tokens
+that 104 sizes of image become, `sizes.txt`.
+
+**Capture a widened copy of the projector.** llama.cpp rounds what it
+multiplies a Q8_0 matrix with to eight bits, 32 values to a scale. Over this
+tower's 30 blocks that alone turns the output by 1e-4 to 1.6e-2 of `1 - cosine`,
+the synthetic gradients the most, and hides anything else. Against captures of
+the same matrices in F16 the engine is 2.4e-7 to 8.5e-5 from it. In F32
+nothing would be rounded, but the copy takes 6.7 GB and llama.cpp as much
+again.
+
+```sh
+cd tools/oracle
+export LD_LIBRARY_PATH=$HOME/cuda-12.8/lib LLAMA=<llama.cpp at 0fd7adf8e>
+make widen_gguf capture_pixtral
+./widen_gguf <mmproj-NemoChonk-*-Q8_0.gguf> /dev/shm/mmproj-f16.gguf f16
+CUDA_VISIBLE_DEVICES= ./capture_pixtral <NemoChonk-*.gguf> /dev/shm/mmproj-f16.gguf \
+  $LLMCUDA_PIXTRAL_GOLDEN_DIR
+```
+
+Of the model only the vocabulary is read. The captures are 0.6 GB and took 27
+minutes on 12 busy cores, nearly all of it the two largest images.
+
 ---
 
 ## Appendix A: `capture.cpp`

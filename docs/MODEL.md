@@ -1946,28 +1946,79 @@ matrices, each turned into binary16 just before), its router in fp32 through
 cuBLASLt.
 The embedding table, 1.5 GiB, stays in host memory.
 
-## One sequence of a million
+## One long sequence
 
 A position is 2 KiB of indexer keys and, of keys and values over the eight
 layers, 8 KiB in binary16 or 4.25 in `q8_0`; a sequence is 30.2 MiB of
-recurrent state besides, whatever its length. The trained context fits one
-Quadro RTX 8000 in either format. For one slot:
+recurrent state besides, whatever its length. To serve one conversation of
+614,400 tokens with images on one Quadro RTX 8000:
 
 ```sh
-llmcuda -m NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf -c 1048576 -s 1 --prefill-chunk 2048 \
-  --cache-type-k q8_0 --cache-type-v q8_0
+llmcuda -m NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf \
+  --mmproj mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf \
+  -c 614400 -s 1 --prefill-chunk 2048 --cache-type-k q8_0 --cache-type-v q8_0
 ```
 
-plans 43.33 GiB of the card's 47.27 and leaves 3.94. Binary16, the default
-without the last two flags, plans 47.08 and leaves 0.19: it runs, on a card
-that nothing else touches, and is at most 2% faster. A pass of 4,096 rows
-beside `q8_0` takes 0.52 GiB more and is no faster at a million positions.
-The figures, and what a prompt that long returns, are in
+What the server plans of the card's 47.27 GiB, and what that leaves:
+
+| One slot of | Cache | Text only | With the image tower |
+| ---: | --- | ---: | ---: |
+| 614,400 | `q8_0` | 40.74, 6.53 free | 42.42, 4.84 free |
+| 614,400 | binary16 | 42.94, 4.33 free | 44.62, 2.65 free |
+| 1,048,576 | `q8_0` | 43.33, 3.94 free | 45.01, 2.26 free |
+| 1,048,576 | binary16 | 47.08, 0.19 free | does not fit |
+
+1,048,576 is the trained context. Binary16, the default without the
+two cache flags, is at most 2% faster; with a million positions it runs on a
+card that nothing else touches. A pass of 4,096 rows beside `q8_0` takes 0.52
+GiB more and is no faster at a million positions. The figures, and what a
+prompt that long returns, are in
 [BENCHMARKS.md](BENCHMARKS.md#nemochonk-nano-95b-a7b-nemochonk).
 
 Of the plan 0.85 GiB is a pass's scratch: one allocation in which blocks that
 never run together lie over each other (`nemochonk/cuda/scratch.rs`), laid
 out before there is a device, so the plan is what is allocated.
+
+## Images (`--mmproj`)
+
+`mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf` (`clip.projector_type =
+pixtral`, `llmcuda_model::PixtralConfig`) is a ViT of 30 blocks, 2,048 wide
+with 16 heads of 128 and a gated SiLU MLP of 6,144, no biases and every norm
+an RMS norm, ported from llama.cpp's `tools/mtmd/models/pixtral.cpp` at
+`0fd7adf8e`. Its Q8_0 and BF16 files are read; the second is not on the host
+this was written on, and has not been run.
+
+- **Preprocessing** is llama.cpp's to the bit: OpenCV's bicubic resize to a
+  grid of 28-pixel cells, sides rounded up, within 1,540 pixels a side and
+  `--image-max-tokens` cells (default 1,024), in 14-pixel patches.
+- **Blocks** attend over the whole image. The rotary turns a head's first half
+  by the patch's row and its second by the column.
+- **Out**: the four patches of a 2×2 cell through one matrix, and a two-matrix
+  GELU adapter to the trunk's 3,072.
+- **In the prompt**: an `[IMG]` a cell, `[IMG_BREAK]` after each row of them
+  and `[IMG_END]` after the last, where the template renders `[IMG]` alone. So
+  an image is `(columns + 1) * rows` tokens: 380 for 512×512, 432 for 640×480,
+  at most 1,024 cells and their rows' ends. The tower's rows take the place of
+  the `[IMG]` embeddings; the other two are ordinary tokens (the projector's
+  `v.token_embd.img_break` is the model's own embedding of `[IMG_BREAK]`, bit
+  for bit).
+
+The device's tower (`nemochonk/cuda/vision`) contracts in binary16 with sums
+in fp32 and keeps its residual in fp32. It holds 1.68 GiB, its matrices in the
+file's Q8_0, each turned into binary16 where it is used, and works in the
+scratch of a forward pass, which no pass uses while a request is admitted. So
+nothing is reserved for it but its weights; with `--mmproj-on-demand` not even
+those, but 0.06 GiB, the blocks passing through that scratch from page-locked
+host memory. Either way gives the same bits. The last blocks carry activations
+of up to 76,000 and amplify any difference in arithmetic: the residual stays
+within 8.2e-6 of `1 - cosine` of an fp32 reference and the output within
+2.5e-4, where llama.cpp's eight-bit rounding turns it by up to 1.6e-2
+([ORACLE.md](ORACLE.md#its-image-tower)).
+
+A request's images are encoded at its admission and wait in host memory, where
+the embeddings of its tokens are too. A kept sequence knows an image by its
+content, so a request resumes only as far as its images are the same, and
+those it resumes past are not encoded again.
 
 ## Chat format
 
@@ -1990,5 +2041,4 @@ flag or a request that names none gets it.
 - **Serving**: chunked prefill, decode, and prefix reuse by checkpoints of
   the recurrent states, as `muse-glimmer`'s.
 - **Not done**: drafting with the publisher's MTP block (its experts are
-  MXFP4, which nothing here reads), images (`--mmproj`), HIP, and a model
-  over several cards.
+  MXFP4, which nothing here reads), HIP, and a model over several cards.

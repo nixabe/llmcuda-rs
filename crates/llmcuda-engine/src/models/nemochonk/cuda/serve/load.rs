@@ -8,14 +8,17 @@ use cudarc::driver::CudaStream;
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_gguf::GgufFile;
-use llmcuda_model::{KvCacheType, ModelConfig};
+use llmcuda_model::{KvCacheType, ModelConfig, NemoConfig, PixtralConfig};
 use llmcuda_sched::request::RequestId;
 use smallvec::SmallVec;
 
+use super::super::vision::NemoVision;
 use super::super::{NemoCheckpoint, NemoModel, NemoPass, NemoState};
+use super::images::ImageRows;
 use crate::cache::buffer::Home;
 use crate::cache::residents::{Residents, Retention};
 use crate::cache::snapshots::{SnapshotArena, SnapshotArenaSize};
+use crate::image::ImagePlacement;
 use crate::sampling::picker::{Output, TokenPicker, end_tokens};
 use crate::serving::runtime::{RuntimeConfig, RuntimeError};
 
@@ -30,6 +33,9 @@ pub(super) struct Sequence {
     pub(super) picker: TokenPicker,
     /// Where this sequence can be resumed, ascending.
     pub(super) checkpoints: Vec<NemoCheckpoint>,
+    /// Where the prompt's images are, and the rows of those still unread.
+    pub(super) images: Vec<ImagePlacement>,
+    pub(super) image_rows: ImageRows,
 }
 
 /// One card's `nemochonk` model, its pass, and live sequences.
@@ -37,6 +43,7 @@ pub(crate) struct NemoRuntime {
     pub(super) stream: Arc<CudaStream>,
     pub(super) model: NemoModel,
     pub(super) pass: NemoPass,
+    pub(super) tower: Option<NemoVision>,
     pub(super) sequences: HashMap<RequestId, Sequence>,
     pub(super) host_logits: Vec<f32>,
     pub(super) scratch: Vec<(f32, u32)>,
@@ -65,10 +72,10 @@ impl NemoRuntime {
             return Err(RuntimeError::ZeroBatchWidth);
         }
         let drafts = runtime.spec.is_some() || runtime.mtp_drafts > 0 || runtime.dflash.is_some();
-        if drafts || runtime.mmproj.is_some() || config.kv_cache.k != config.kv_cache.v {
+        if drafts || config.kv_cache.k != config.kv_cache.v {
             return Err(RuntimeError::Model(
                 llmcuda_model::nemochonk::ARCHITECTURE,
-                "nemochonk serves no drafting or images, and keeps keys and values alike".into(),
+                "nemochonk serves no drafting, and keeps keys and values alike".into(),
             ));
         }
         let ctx = Cuda::open(device_ordinal)?;
@@ -83,8 +90,35 @@ impl NemoRuntime {
         let model = NemoModel::load(&ctx, &stream, &file)?;
         Cuda::synchronize(&stream)?;
         let after_weights = used()?;
+        let tower = match &runtime.mmproj {
+            Some(path) => {
+                let on_demand = config
+                    .get::<NemoConfig>()
+                    .is_some_and(|n| n.vision_on_demand);
+                let file = GgufFile::open(path)?;
+                let cfg = PixtralConfig::from_gguf(&file, config.hidden_size)
+                    .map_err(|why| RuntimeError::Vision(why.to_string()))?;
+                let cells = runtime.max_image_patches.div_ceil(4);
+                let tower = NemoVision::load(&ctx, &stream, &file, &cfg, cells, on_demand)?;
+                Cuda::synchronize(&stream)?;
+                tracing::info!(
+                    "device {device_ordinal} vision tower: images of up to {cells} tokens, \
+                     {:.0} MiB on the card{}",
+                    mib(used()? - after_weights),
+                    if on_demand {
+                        ", its blocks in host memory"
+                    } else {
+                        ""
+                    }
+                );
+                Some(tower)
+            }
+            None => None,
+        };
+        let after_tower = used()?;
         let ceiling = runtime.sequence_ceiling.max(1);
-        let pass = NemoPass::new(&stream, &model, runtime.prefill_chunk, ceiling)?;
+        let beside = tower.as_ref().map_or(0, NemoVision::scratch_bytes);
+        let pass = NemoPass::beside(&stream, &model, runtime.prefill_chunk, ceiling, beside)?;
         Cuda::synchronize(&stream)?;
         let after_pass = used()?;
         let (on_card, in_host) = (runtime.vram_checkpoints, runtime.snapshot_slots.states);
@@ -106,7 +140,7 @@ impl NemoRuntime {
              checkpoints of {:.1} MiB, {}, one every {} tokens",
             mib(after_weights - at_start),
             pass.width(),
-            mib(after_pass - after_weights),
+            mib(after_pass - after_tower),
             mib(4 * NemoCheckpoint::floats(&model) as u64),
             Home::describe(on_card, in_host),
             runtime.retention_interval.max(1),
@@ -124,6 +158,7 @@ impl NemoRuntime {
             pass_tokens: Vec::with_capacity(pass.width()),
             model,
             pass,
+            tower,
             sequences: HashMap::with_capacity(runtime.max_batch * 4),
             host_logits: vec![0.0; vocab as usize],
             scratch: Vec::with_capacity(vocab as usize),

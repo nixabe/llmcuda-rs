@@ -81,6 +81,9 @@ pub(crate) struct VisionServing {
     /// Tokens the expansion puts before and after an image's pads, for a
     /// tower whose template renders the pad alone.
     pub(crate) wrap: Option<(u32, u32)>,
+    /// Tokens that end a row of the image's grid: every one but the last,
+    /// and the last.
+    pub(crate) row_ends: Option<(u32, u32)>,
     /// For a tower that takes video.
     pub(crate) video: Option<VideoMarkup>,
 }
@@ -290,6 +293,13 @@ pub(crate) fn expand_images_with(
             content_hash: content_hash(&preprocessed),
         };
         expanded.extend(std::iter::repeat_n(token, placement.tokens()));
+        if let Some((between, end)) = vision.row_ends {
+            let rows = expanded[placement.start..].chunks_exact_mut(placement.grid_w as usize);
+            for row in rows {
+                row[placement.grid_w as usize - 1] = between;
+            }
+            expanded[placement.end() - 1] = end;
+        }
         if let Some((_, end)) = vision.wrap {
             expanded.push(end);
         }

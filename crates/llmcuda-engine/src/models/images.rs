@@ -15,6 +15,9 @@ pub struct ImageMarkup {
     /// The two that the expansion puts before and after the rows, for a
     /// template that renders the pad alone.
     pub wrap: Option<(&'static str, &'static str)>,
+    /// The two that end a row of the image's grid: every row but the last,
+    /// and the last. They are the last column of [`ImageInput::token_grid`].
+    pub row_ends: Option<(&'static str, &'static str)>,
 }
 
 /// The tokens a video expands into.

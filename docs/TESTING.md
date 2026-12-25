@@ -661,7 +661,10 @@ gates must refuse.
 | `llmcuda-engine` `nemochonk_rows_differential` | What is between the products; a recurrent pass of 65 rows cut into 1, 2, 1, 28 and 33 is the same bits, and so are the narrow pass's one launch and the wide one's four; the router's picks among ties, side by side and on a slope, 1 to 32 of them | a device |
 | `llmcuda-engine` `nemochonk_attention_differential` | The indexer's norm; the positions it picks, on scores that are spread, close together, few and all zero, in tiles and in one; a q8_0 cache's bytes; attention over a binary16 and a q8_0 cache, within 6e-4 | a device |
 | `llmcuda-engine` `nemochonk_forward` | Below | a device, the model and both captures |
-| `llmcuda-engine` `nemochonk_serve` | Through `Engine`: two requests together say what each says alone; a prompt that shares 2,100 tokens with a longer one resumes at 2,048 and says what a cold one does; a next turn resumes in place | a device, the model |
+| `llmcuda-engine` `nemochonk_serve` | Through `Engine`: two requests together say what each says alone; a prompt that shares 2,100 tokens with a longer one resumes at 2,048 and says what a cold one does; a next turn resumes in place. With pictures of one colour each and a question for the colours: cold, resumed past the first picture, with the second or the first exchanged, and beside a text, the tokens are the same, and an exchanged picture is never resumed past | a device, the model; the projector for the pictures |
+| `llmcuda-model` `pixtral_vision` unit tests | The projector's configuration and its tensors, from the published file | the projector |
+| `llmcuda-kernels` `pixtral_vision` unit tests, `pixtral_vision_golden` | The CPU reference of the image tower against llama.cpp's capture: the tokens of 104 image sizes, the preprocessed pixels to the bit, every node of a block fed llama.cpp's own input, and the tower whole. CPU alone, and minutes | the projector and its captures |
+| `llmcuda-engine` `nemochonk_vision` | The tower on the device: Q8_0 to binary16 exactly, the rotary, the residual after 0 to 30 blocks and the output rows against the reference (`1 - cosine` 1e-4 and 1e-3; the build that added it had 8.2e-6 and 2.5e-4 at worst), against llama.cpp's captures (5e-4; it had 8.5e-5 at worst), and on demand to the resident tower's bits | a device, the projector; for one, the captures |
 
 `nemochonk_forward` runs each of layers 1 to 39 from llama.cpp's own input
 (cosine at least 0.999; the build that added it had 0.99994 or better) and the
@@ -676,7 +679,9 @@ other way.
 
 `LLMCUDA_NEMOCHONK_MODEL`, `LLMCUDA_NEMOCHONK_GOLDEN` and
 `LLMCUDA_NEMOCHONK_LONG_GOLDEN` name the files, by absolute paths
-([ORACLE.md](ORACLE.md#nemochonk-nano)). The tokenizer's test compares ids with
+([ORACLE.md](ORACLE.md#nemochonk-nano)), and `LLMCUDA_NEMOCHONK_MMPROJ` and
+`LLMCUDA_PIXTRAL_GOLDEN_DIR` the projector and its captures
+([ORACLE.md](ORACLE.md#its-image-tower)). The tokenizer's test compares ids with
 llama.cpp's over the documents of `LLMCUDA_NEMOCHONK_CORPUS`.
 
 ## Hy4.1-flash's text

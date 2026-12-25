@@ -2799,6 +2799,48 @@ is 8% faster.
 A block a row has a multiprocessor to itself, so the rows of a launch should
 fill whole waves: slices of 576 rows took 0.92 of the time of slices of 512.
 
+## `hy_v4_flash`: many rows of one sequence read their window out of the latent
+
+In the latent a row's product with a key is 576 numbers a head and with its
+value 512, and every row pays `k_b` and `v_b` besides. The rows of a prompt
+read nearly the same 512 keys: 2,048 of them no more than 2,559. So from 448
+rows of one sequence on, a window layer takes those keys and values through
+`k_b` and `v_b` once a head (`hy4_unfold`) and reads them at 256 numbers each
+(`hy4_band`), which also writes the gated output; nothing is absorbed or
+expanded. Whole layers back to back, `bench_hy4_attn whole=1`, one RTX 8000,
+2,048 rows, medians of three interleaved pairs, us:
+
+| Heads | Cache | In the latent | Out of it |
+| --- | --- | --- | --- |
+| 32, a card of two | binary16 | 2,590 | 1,712 |
+| 32 | q8_0 | 2,816 | 1,739 |
+| 32, output gate too | q8_0 | 2,939 | 1,981 |
+| 64 | binary16 | 4,257 | 3,363 |
+| 64 | q8_0 | 5,558 | 3,465 |
+
+A run pays for the 512 keys before it, so a short one loses: at 384 rows of
+32 heads 529 to 558, at 448 605 to 594 and in q8_0 648 to 584, at 128 rows
+175 to 316. It takes 36 KB of scratch a key at 32 heads, 73 MB for 2,048
+rows. What made the two kernels, by ablation:
+
+- **One pass over the keys for 128 rows.** A block is 128 rows of a head;
+  its warps hold 16 rows' queries and sums each, and 640 keys go by once for
+  all of them by way of shared memory, sixteen a trip. Half of the warps run
+  half a trip behind, so that a scheduler has one warp's products to cover the
+  other's softmax: 975 us to 943.
+- **The softmax was more than the products.** A row's weights are relative to
+  a reference that follows its largest score only when that is ten powers of
+  two ahead, so the sums are seldom rescaled, and the exponential is one
+  `ex2.approx`: 1,099 us to 947.
+- **Blocks that run together should want the same keys.** A block's trips
+  begin at a tile's place modulo 64, not at the block's first.
+- **Rows of 1,024 bytes in shared memory share their banks.** `k_b` and `v_b`
+  are decoded for a block's 128 keys into a stage whose rows were 256 words
+  apart; four words of padding a row took the unfold from 914 us to 735.
+- **The card is at its power limit.** Both kernels run at 1.5 to 1.7 GHz, not
+  1.9, so what is not done counts for more than what is hidden behind
+  something else.
+
 ## `hy_v4_flash`: a read down a list was not its products
 
 The read that takes a list of any length goes down it 32 keys a step, each
@@ -3900,6 +3942,8 @@ Each row gives the decisive measurement and why it lost.
 | Overlapping the two halves of a large sum through host memory, one block of it going up while the last comes down | 3.1 → at most **5.3 GB/s** on this box, whose cards share a link that carries 10.6 GB/s each way at once | 1.7× on a path that only cards without peer access take, for a count and a slot more a block; four loads a thread on the way at a time in place of one, worth 8% over NVLink, left it at 3.0–3.1 |
 | Shared-memory double-buffering in the MoE MMA kernels | `3 × 21,760 = 65,280` of 65,536 B | any double buffer admits one block per SM, the register prefetch's lost trade 3× worse |
 | Split-K in the LM head | 248,320 warps vs 2,304 resident (107×) | adds a launch, a `vocab × K` buffer and a split-dependent sum order for no occupancy gain; a unit test asserts it |
+| `hy_v4_flash` unfolded window (WHY) read otherwise: 64 rows a block in place of 128; blocks that stay and walk along the head, asking for the next rows' queries ahead, begun together or staggered | `hy4_band`, 32 heads, 2,048 rows: **947**, **1,040 to 1,051** and 947 us against 943. A block of 64 rows loads 576 keys for them where 128 rows load 640; one that stays saves the first loads and has the barriers of a pipeline instead. |
+| `hy_v4_flash` unfold (WHY) with `k_b` and `v_b` decoded once by a launch of their own; with a word pair's two rows side by side in the stage, so that the operand needs no moves; with the next loads written ahead | `hy4_unfold`, 32 heads, 2,048 rows: **735 + 64**, **899** and 728 us against 726 to 735. Decoding is hidden behind the products already. The moves went, 124 of them for 128 products, and the loads collided. |
 | `hy_v4_flash` pools screened by an int8 copy of their keys, and only those near the floor scored in binary16 | **An estimate, nothing was built.** 2,048 rows at a million positions: some 33 → 20 ms a sparse layer; one row's scan about half; 32 MiB more a sparse layer and sequence at that depth | A margin that keeps the picks exact by Cauchy–Schwarz leaves about 2.6% of the pools, 6,700 of 262,144, to be scored again and gains only about 1.35×. A margin drawn from the error's spread gains the rest and can lose a pick, and the picks are exact by test |
 | `mma.m16n8k16` | — | NVRTC emits PTX at `compute_75`, `ptxas` rejects it (sm_80+); hand-decompose to `m16n8k8` / `m8n8k16` |
 | `muse-glimmer`'s FFN gate and up at 3.44 bits (Q3_K or IQ3_S) to cut a decode step's bytes | 12% fewer bytes a step; measured in llama.cpp only ([Quantizations](#quantizations-of-the-weights)): decode **30.45** (Q3_K) and **26.31** (IQ3_S) against 33.77 for all Q4_K, KL from Q8_0 0.062 and 0.045 against a requantized Q4_K's 0.023 | on Turing these formats are bound by their unpacking, not their bytes: llama.cpp's kernels, which contract 8-bit activations in one `dp4a` per four weights, are slower than Q4_K's with 12% less to read. The engine's GEMV spends three `dp4a` per four weights on its 22-bit activations, so it has less room, not more. IQ4_XS (5% fewer bytes, KL 0.027) is the format that reads faster here, and in the engine fewer instructions too (WHY, "past one row a decode step is instructions") |

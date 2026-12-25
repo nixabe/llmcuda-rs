@@ -181,8 +181,11 @@ extern "C" __global__ void NAME(const float* __restrict__ x, H4_GEMV_ARGS) {    
     h4_gemv_body<TT, RT>(of, rows, k_dim, n_rows, n_tokens);                                   \
 }
 H4_GEMV(h4_gemv_t1, 1, 8)
-H4_GEMV(h4_gemv_t2, 2, 4)
-H4_GEMV(h4_gemv_t4, 4, 4)
+H4_GEMV(h4_gemv_t2, 2, 8)
+H4_GEMV(h4_gemv_t3, 3, 8)
+H4_GEMV(h4_gemv_t4, 4, 8)
+H4_GEMV(h4_gemv_t5, 5, 8)
+H4_GEMV(h4_gemv_t6, 6, 8)
 
 // The same product over a matrix of floats: the router's and the indexer's
 // head weights. `H4Floats` reads sixteen bytes a row and a lane, and says how
@@ -266,8 +269,12 @@ extern "C" __global__ void NAME(const F::word* __restrict__ w, const float* __re
     h4_gemv_float_body<F, TT, RT>(w, x, out, k_dim, n_rows, n_tokens);                         \
 }
 H4_GEMV_FLOAT(h4_gemv_f32_t1, H4Full, 1, 4)
+H4_GEMV_FLOAT(h4_gemv_f32_t2, H4Full, 2, 4)
+H4_GEMV_FLOAT(h4_gemv_f32_t4, H4Full, 4, 4)
 H4_GEMV_FLOAT(h4_gemv_f32_t8, H4Full, 8, 4)
 H4_GEMV_FLOAT(h4_gemv_bf16_t1, H4Brain, 1, 4)
+H4_GEMV_FLOAT(h4_gemv_bf16_t2, H4Brain, 2, 4)
+H4_GEMV_FLOAT(h4_gemv_bf16_t4, H4Brain, 4, 4)
 H4_GEMV_FLOAT(h4_gemv_bf16_t8, H4Brain, 8, 4)
 
 // Rows of raw Q8_0 blocks (34 bytes a 32: a binary16 scale, 32 quants) as

@@ -2832,6 +2832,14 @@ A decoded token of Hy4.1-flash goes through 84 blocks, and its largest launch bu
 - **The turn between two blocks** (norm of the output, write to four streams, the gate's eight products with them, the read, its norm) reads 432 KiB a row, which one processor takes 21 us over. The write and both later norms follow from 32 sums over the streams as they were, so one launch of 24 blocks takes the sums and a second one writes: **9.5 us**, 84 a step. Past eight rows a block a row fills the card and stays.
 - **Routing**, 16 of 512, by sixteen warps that sort 32 each and merge, in place of sixteen maxima one after another: **12.8 to 3.6 us**, 41 a step.
 - **The sum over the cards of a tensor split**, twice a layer, is inside the turn (`comm/joint.cuh`): each block of the turn's first launch sends its share of the output, reads the streams and the gate meanwhile, and takes the other card's when the reads are out. As a launch of its own it was some 19 us with its wait, and 7.7 with the turn's sums. `bench_hy4`, two cards: **15.15 to 14.6–14.9 ms** a step.
+- **A step of several rows**, as one that checks drafts is, reads the same weights for all of them, and took 9.0 ms over what one row takes 6.5 for: a warp had four weight rows at a time in place of eight, so half as much on its way, and five rows were two tiles, each of which read everything. A warp now always has eight, and up to six rows are one tile of exactly as many; eight in one tile take what two of four do. The router's product had tiles of one and of eight, and has two and four. A step on two cards, ms by rows:
+
+  | rows | 1 | 2 | 3 | 4 | 5 | 6 | 8 |
+  | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+  | products alone, one card, before | | 6.79 | 7.99 | 9.00 | 12.91 | 13.93 | 16.09 |
+  | now | | 6.62 | 7.16 | 7.66 | | 9.31 | 11.26 |
+  | the step, before | 14.69 | 17.31 | 21.25 | 25.42 | 32.08 | 36.03 | 43.53 |
+  | now | 14.62 | 17.12 | 20.10 | **23.55** | 27.57 | **30.84** | 38.03 |
 - **What makes a product's input**, a norm or a join of 5 to 7 us that are nearly all a launch's edges, is done by every block of the product for itself while its first weights are on their way (`staged.cuh`). Three interleaved pairs: 14.53, 14.62, 14.67 to **14.39, 14.42, 14.51 ms** a step.
 
 ## `hy_v4_flash`: a wide pass is matrices again, so give each to the tensor cores whole

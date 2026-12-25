@@ -117,7 +117,7 @@ fn one_launch_multiplies_by_every_matrix_of_an_input() {
             .collect();
         let x = rng.vec_f32(8 * k, -2.0, 2.0);
         let mut alone: Vec<Vec<f32>> = vec![];
-        for t in [1usize, 2, 3, 4, 5, 8] {
+        for t in 1..=8 {
             let xd = r.up(&x[..t * k]);
             // A stride wider than the run leaves the gap untouched.
             let mut out: Vec<_> = rows.iter().map(|n| r.zeros(t * (n + 8))).collect();
@@ -260,7 +260,7 @@ fn the_router_product_matches_at_every_width() {
         let wd = Floats::upload(&r.stream, &w).unwrap();
         assert_eq!(matches!(wd, Floats::Brain { .. }), is_brain);
         assert_eq!(wd.bytes(), w.len() * if is_brain { 2 } else { 4 });
-        for t in [1usize, 7, 8, 33] {
+        for t in [1usize, 2, 3, 4, 7, 8, 33] {
             let x = rng.vec_f32(t * k, -2.0, 2.0);
             let mut out = r.zeros(t * rows);
             r.kernels

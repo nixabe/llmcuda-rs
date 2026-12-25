@@ -135,14 +135,14 @@ fn elementwise(n: usize) -> LaunchDims {
 
 /// The compiled kernels.
 pub struct TrunkKernels {
-    /// By rows of activations: one, two, and up to four a tile.
-    gemv: [CudaFunction; 3],
+    /// By rows of activations a tile, from one.
+    gemv: [CudaFunction; 6],
     /// One row, made of what came before in the same launch.
     gemv_normed: CudaFunction,
     gemv_joined: CudaFunction,
-    /// Up to one, and up to eight a tile.
-    gemv_f32: [CudaFunction; 2],
-    gemv_bf16: [CudaFunction; 2],
+    /// Up to one, two, four and eight a tile.
+    gemv_f32: [CudaFunction; 4],
+    gemv_bf16: [CudaFunction; 4],
     embed: CudaFunction,
     dense_half: CudaFunction,
     norm: CudaFunction,
@@ -183,11 +183,28 @@ impl TrunkKernels {
         let module = Cuda::load(ctx, &image)?;
         let k = |name: &str| Cuda::kernel(&module, name);
         Ok(Self {
-            gemv: [k("h4_gemv_t1")?, k("h4_gemv_t2")?, k("h4_gemv_t4")?],
+            gemv: [
+                k("h4_gemv_t1")?,
+                k("h4_gemv_t2")?,
+                k("h4_gemv_t3")?,
+                k("h4_gemv_t4")?,
+                k("h4_gemv_t5")?,
+                k("h4_gemv_t6")?,
+            ],
             gemv_normed: k("h4_gemv_normed")?,
             gemv_joined: k("h4_gemv_joined")?,
-            gemv_f32: [k("h4_gemv_f32_t1")?, k("h4_gemv_f32_t8")?],
-            gemv_bf16: [k("h4_gemv_bf16_t1")?, k("h4_gemv_bf16_t8")?],
+            gemv_f32: [
+                k("h4_gemv_f32_t1")?,
+                k("h4_gemv_f32_t2")?,
+                k("h4_gemv_f32_t4")?,
+                k("h4_gemv_f32_t8")?,
+            ],
+            gemv_bf16: [
+                k("h4_gemv_bf16_t1")?,
+                k("h4_gemv_bf16_t2")?,
+                k("h4_gemv_bf16_t4")?,
+                k("h4_gemv_bf16_t8")?,
+            ],
             embed: k("h4_embed")?,
             dense_half: k("h4_dense_half")?,
             norm: k("h4_norm")?,

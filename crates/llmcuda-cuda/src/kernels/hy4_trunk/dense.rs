@@ -29,6 +29,8 @@ pub struct Dense {
 /// weights a warp has read or is reading are 8 KB, and past what the
 /// processor's first cache holds of them more warps make it slower.
 const WARPS: usize = 576;
+/// Rows of a matrix a warp has at a time.
+const ROWS_WARP: usize = 8;
 const BLOCK_WARPS: usize = 4;
 
 /// Blocks for `groups` groups of rows, of which a warp takes one after
@@ -227,14 +229,11 @@ impl TrunkKernels {
                 r.to.len(),
             )?;
         }
-        // The kernel, its positions and its rows a warp. More than four
-        // positions are two tiles: a warp that has eight positions' inputs
-        // to read reads little else.
-        let (kernel, tile, rows) = match positions {
-            1 => (0, 1, 8),
-            2 => (1, 2, 4),
-            _ => (2, 4, 4),
-        };
+        // Up to six positions share a read of the weights. More are two
+        // tiles, each with half of them: eight in one take as long, for a
+        // warp that has as many inputs to read reads little else.
+        let tiles = positions.div_ceil(self.gemv.len());
+        let tile = positions.div_ceil(tiles);
         let shape = [k as i32, rows_all as i32, positions as i32];
         let missing = runs.len()..MAX_RUNS;
         let widths = match x {
@@ -244,7 +243,7 @@ impl TrunkKernels {
         let mut l = Cuda::launch(
             stream,
             match x {
-                Input::Rows(_) => &self.gemv[kernel],
+                Input::Rows(_) => &self.gemv[tile - 1],
                 Input::Normed { .. } => &self.gemv_normed,
                 Input::Joined { .. } => &self.gemv_joined,
             },
@@ -280,15 +279,15 @@ impl TrunkKernels {
         for v in ends.iter().chain(&strides).chain(&shape) {
             l.arg(v);
         }
-        // SAFETY: four warps of `rows` rows a block cover every matrix,
+        // SAFETY: four warps of eight rows a block cover every matrix,
         // whose length `upload` checked; one is whole eights of rows, so no
         // warp has rows of two; the input and every output were checked
         // against the launch above, and a missing matrix starts past the
         // last row.
         unsafe {
             l.launch(grid(
-                blocks(rows_all / rows),
-                positions.div_ceil(tile),
+                blocks(rows_all / ROWS_WARP),
+                tiles,
                 32 * BLOCK_WARPS as u32,
             ))
         }?;
@@ -346,7 +345,12 @@ impl TrunkKernels {
         if positions == 0 {
             return Ok(());
         }
-        let (kernel, tile) = if positions == 1 { (0, 1) } else { (1, 8) };
+        let (kernel, tile) = match positions {
+            1 => (0, 1),
+            2 => (1, 2),
+            3..=4 => (2, 4),
+            _ => (3, 8),
+        };
         let kernels = match w {
             Floats::Full(_) => &self.gemv_f32,
             Floats::Brain { .. } => &self.gemv_bf16,

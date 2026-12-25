@@ -166,7 +166,7 @@ __device__ __forceinline__ void hy_score_walk(
     }
 }
 
-// A block's rows, R a warp from `row0`, down the chunk of places blockIdx.y
+// A block's rows, R a warp from `row0`, down the chunk of places `piece`
 // names: `each(r, at, place, seen, scores)` has the scores at `place` and
 // `place + 1` for the slice's row `at`, the warp's `r`-th; the caller drops
 // places from `seen` on. A row that sees no more than HY_PICKS is not walked.
@@ -176,12 +176,13 @@ __device__ __forceinline__ void hy_score_walk(
 template <int R, class Each>
 __device__ __forceinline__ void hy_rows_walk(
     const float* index_q, const float* index_w, const float2* turns, const int4* rows,
-    const unsigned long long* slots, int row0, int end_row, int chunk, int step, Each each
+    const unsigned long long* slots, int row0, int end_row, int piece, int chunk, int step,
+    Each each
 ) {
     const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
     const int at = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * R;
     if (row0 + at >= end_row) return;
-    const int from = blockIdx.y * chunk;
+    const int from = piece * chunk;
     int sequence[R], seen[R];
 #pragma unroll
     for (int r = 0; r < R; ++r) {
@@ -226,8 +227,8 @@ __device__ __forceinline__ void hy_rows_walk(
         const unsigned long long* slots, float* scores, int row0, int end_row, int chunk,   \
         int step, long long stride                                                          \
     ) {                                                                                     \
-        hy_rows_walk<R>(index_q, index_w, turns, rows, slots, row0, end_row, chunk, step,   \
-                        [&](int, int at, int place, int seen, float2 s) {                   \
+        hy_rows_walk<R>(index_q, index_w, turns, rows, slots, row0, end_row, blockIdx.y,    \
+                        chunk, step, [&](int, int at, int place, int seen, float2 s) {                   \
             float* out = scores + at * stride + place;                                      \
             if (place + 1 < seen) *(float2*)out = s;                                        \
             else if (place < seen) *out = s.x;                                              \

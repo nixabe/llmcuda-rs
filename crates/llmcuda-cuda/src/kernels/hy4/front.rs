@@ -9,7 +9,7 @@ use super::kernels::{HEADS_THREADS, Hy4Kernels, format_index, parts_of};
 use super::layer::{
     Hy4Scratch, IndexerInputs, IndexerWeights, LayerCaches, LayerWeights, PassView,
 };
-use super::select::{KEPT_POOLS, LIST_WORDS, SAMPLED, floor_rank, score_stride};
+use super::select::{ByPools, KEPT_POOLS, LIST_WORDS, SAMPLED, floor_rank, score_stride};
 use super::{Hy4Error, LATENT, NOPE, PICKS, POOL, QUERY, ROW, need};
 use crate::backend::Cuda;
 
@@ -228,10 +228,11 @@ impl Hy4Kernels {
         let room = (RESIDENT * self.multiprocessors).saturating_sub(blocks + pass.rows);
         let scorers = (room / pass.rows).min(places.div_ceil(WARPS * CHUNK));
         let fits = scorers > 0 && scratch.scores.len() >= pass.rows * stride;
+        let at = ByPools::new(pass, x, scratch.scores.len()).map_or(0, |by| by.own());
         (pass.pools > PICKS && fits).then(|| Choice {
             index_q: Cuda::address(x.queries, stream),
             index_w: Cuda::address(x.weights, stream),
-            scores: Cuda::address(&scratch.scores, stream),
+            scores: Cuda::address(&scratch.scores, stream).element::<f32>(at),
             board: Cuda::address(&scratch.board, stream),
             picks: Cuda::address(&scratch.picks, stream),
             stride: stride as i64,

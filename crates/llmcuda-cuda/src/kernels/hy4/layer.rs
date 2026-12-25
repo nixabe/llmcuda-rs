@@ -121,7 +121,8 @@ pub struct IndexerInputs<'a> {
     pub weights: &'a CudaSlice<f32>,
     /// The cards that have the same pass and pools, if there are others:
     /// each picks for some of a wide pass's rows, and they give each other
-    /// what they picked.
+    /// what they picked; of a narrow pass's pools, where they are many, each
+    /// looks through some.
     pub among: Option<&'a Comm>,
 }
 

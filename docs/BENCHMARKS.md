@@ -2884,6 +2884,18 @@ picks are the same to the last one (`cards_that_share_a_selection_have_all_of_it
 **2,557 to 2,753**, at 524,288 **2,285 to 2,589**, at 1,000,000 **1,922 to
 2,324**.
 
+**A decode step's cards looked through the same pools.** A pass of fewer rows
+than 64 is over before its picks could cross, but past 65,536 pools its scan
+is not: 67 MB a layer at a million positions, which is the bus. So each card
+lists what reaches the floor in its own run of the pools, the cards give each
+other the lists, 32 KB a row and card, and both choose from all of them. A
+row's list is the same entries in parts, and so are its picks
+(`cards_that_share_a_decode_steps_scan_pick_the_same`). A sparse layer of a
+step over two RTX 8000, 200 layers back to back, three rounds that agree to
+0.5 us but for the first: at 65,536 pools and one row **103 to 92–97 us**, at
+131,072 **119 to 97**, at 262,140 **173 to 125**; three rows there **191 to
+147** and eight **294 to 229**. Three rows at 65,536 gain nothing (105).
+
 **A selection block was counting its own warps.** A pass of the threshold's
 bisection had every thread read sixteen warps' three counts. They go through
 as one packed word a warp, and a bisection ends at the first level that

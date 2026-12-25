@@ -38,6 +38,11 @@ pub(super) fn floor_rank(step: usize) -> usize {
 /// the picks have crossed.
 const SHARED_ROWS: usize = 64;
 
+/// Fewest pools a row of such a pass sees for the cards to share its scan, a
+/// run of the pools each: here a row by itself gains a tenth of its layer, and
+/// three rows as much as their lists take to cross.
+const SHARED_POOLS: usize = 65_536;
+
 /// Warps of a scoring block.
 const SCORE_WARPS: usize = 4;
 
@@ -75,6 +80,35 @@ impl Grid {
             (self.groups, pools.div_ceil(self.chunk), 1),
             self.warps as u32 * 32,
         )
+    }
+}
+
+/// The cards that each list a run of the pools for the rows of a pass, a
+/// card's lists behind those of the ranks before it.
+pub(super) struct ByPools<'a> {
+    comm: &'a Comm,
+    /// Words of a card's lists.
+    each: usize,
+}
+
+impl<'a> ByPools<'a> {
+    /// `None` where each lists all of them. `lists` is the words there are.
+    pub(super) fn new(pass: &PassView, x: &IndexerInputs<'a>, lists: usize) -> Option<Self> {
+        let comm = x.among.filter(|comm| comm.size() > 1)?;
+        let each = pass.rows * LIST_WORDS;
+        let fits = each * comm.size() <= lists;
+        (fits && pass.rows < SHARED_ROWS && pass.pools >= SHARED_POOLS)
+            .then_some(Self { comm, each })
+    }
+
+    /// Where this card's lists begin.
+    pub(super) fn own(&self) -> usize {
+        self.comm.rank() * self.each
+    }
+
+    /// This card's rank, and how many there are.
+    fn cards(&self) -> (usize, usize) {
+        (self.comm.rank(), self.comm.size())
     }
 }
 
@@ -138,10 +172,11 @@ impl Hy4Kernels {
         scores: &mut CudaSlice<f32>,
     ) -> Result<(), Hy4Error> {
         let stride = score_stride(pass.pools);
-        self.score_places(stream, pass, caches, x, run, (1, stride), scores)
+        self.score_places(stream, pass, caches, x, run, (1, stride), scores, 0)
     }
 
-    /// [`Self::score_pools`] at one pool of every `step`, `stride` a row.
+    /// [`Self::score_pools`] at one pool of every `step`, `stride` a row from
+    /// `at` on.
     #[allow(clippy::too_many_arguments)]
     fn score_places(
         &self,
@@ -152,10 +187,11 @@ impl Hy4Kernels {
         run: Range<usize>,
         (step, stride): (usize, usize),
         scores: &mut CudaSlice<f32>,
+        at: usize,
     ) -> Result<(), Hy4Error> {
         x.check(pass.rows)?;
         need("pass rows", pass.rows, run.end)?;
-        need("indexer scores", scores.len(), run.len() * stride)?;
+        need("indexer scores", scores.len(), at + run.len() * stride)?;
         let places = pass.pools / step;
         if run.is_empty() || places == 0 {
             return Ok(());
@@ -164,13 +200,14 @@ impl Hy4Kernels {
         let grid = Grid::new(run.len(), places);
         let (row0, end) = (run.start as i32, run.end as i32);
         let (chunk, step, stride) = (grid.chunk as i32, step as i32, stride as i64);
+        let scores = Cuda::address(scores, stream).element::<f32>(at);
         let mut b = Cuda::launch(stream, &self.score[usize::from(grid.pairs)]);
         b.arg(x.queries)
             .arg(x.weights)
             .arg(pass.sparse_turns)
             .arg(pass.table)
             .arg(&caches.slots)
-            .arg(scores)
+            .arg(&scores)
             .arg(&row0)
             .arg(&end)
             .arg(&chunk)
@@ -275,6 +312,7 @@ impl Hy4Kernels {
         picks: &mut CudaSlice<i32>,
     ) -> Result<(), Hy4Error> {
         let step = pass.pools.div_ceil(SAMPLED);
+        let at = ByPools::new(pass, x, lists.len()).map_or(0, |by| by.own());
         self.score_places(
             stream,
             pass,
@@ -283,20 +321,20 @@ impl Hy4Kernels {
             run.clone(),
             (step, LIST_WORDS),
             lists,
+            at,
         )?;
         let (row0, step, rank) = (run.start as i32, step as i32, floor_rank(step) as i32);
+        let own = Cuda::address(lists, stream).element::<f32>(at);
         let mut b = Cuda::launch(stream, &self.floor);
-        b.arg(pass.table)
-            .arg(&mut *lists)
-            .arg(&row0)
-            .arg(&step)
-            .arg(&rank);
+        b.arg(pass.table).arg(&own).arg(&row0).arg(&step).arg(&rank);
         // SAFETY: a block reads its row's sample and writes its list's head.
         unsafe { b.launch(dims((run.len(), 1, 1), PICK_THREADS)) }?;
         self.select_listed(stream, pass, caches, x, run, lists, picks)
     }
 
-    /// The rest of it, for rows whose lists have their floors.
+    /// The rest of it, for rows whose lists have their floors. Cards that
+    /// share the scan ([`ByPools`]) list some of the pools each and give each
+    /// other the lists.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn select_listed(
         &self,
@@ -308,23 +346,38 @@ impl Hy4Kernels {
         lists: &mut CudaSlice<f32>,
         picks: &mut CudaSlice<i32>,
     ) -> Result<(), Hy4Error> {
-        let grid = Grid::new(run.len(), pass.pools);
+        let by = ByPools::new(pass, x, lists.len());
+        let (rank, cards) = by.as_ref().map_or((0, 1), ByPools::cards);
+        let grid = Grid::new(run.len(), pass.pools.div_ceil(cards));
+        let chunks = pass.pools.div_ceil(grid.chunk);
+        let part = |rank: usize| (rank * chunks.div_ceil(cards)).min(chunks);
+        let (first, beyond) = (part(rank), part(rank + 1));
+        let own = Cuda::address(lists, stream).element::<f32>(by.as_ref().map_or(0, ByPools::own));
         let (row0, end) = (run.start as i32, run.end as i32);
-        let chunk = grid.chunk as i32;
+        let (chunk, first_chunk) = (grid.chunk as i32, first as i32);
         let mut b = Cuda::launch(stream, &self.scan[usize::from(grid.pairs)]);
         b.arg(x.queries)
             .arg(x.weights)
             .arg(pass.sparse_turns)
             .arg(pass.table)
             .arg(&caches.slots)
-            .arg(&mut *lists)
+            .arg(&own)
             .arg(&row0)
             .arg(&end)
-            .arg(&chunk);
-        // SAFETY: the callers check the lengths; a list's places are handed
-        // out by its count, and none is written past its end.
-        unsafe { b.launch(grid.dims(pass.pools)) }?;
+            .arg(&chunk)
+            .arg(&first_chunk);
+        if beyond > first {
+            // SAFETY: the callers check the lengths; a list's places are
+            // handed out by its count, and none is written past its end.
+            unsafe { b.launch(grid.dims((beyond - first) * grid.chunk)) }?;
+        }
+        if let Some(by) = &by {
+            by.comm
+                .all_gather(lists, 0, by.each)
+                .map_err(|e| Hy4Error::Exchange(e.to_string()))?;
+        }
 
+        let (parts, apart) = (cards as i32, run.len() as i32);
         let mut b = Cuda::launch(stream, &self.choose);
         b.arg(x.queries)
             .arg(x.weights)
@@ -333,7 +386,9 @@ impl Hy4Kernels {
             .arg(&caches.slots)
             .arg(lists)
             .arg(picks)
-            .arg(&row0);
+            .arg(&row0)
+            .arg(&parts)
+            .arg(&apart);
         // SAFETY: a block a row, writing that row's list and picks.
         unsafe { b.launch(dims((run.len(), 1, 1), PICK_THREADS)) }?;
         Ok(())

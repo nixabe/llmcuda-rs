@@ -107,19 +107,22 @@ extern "C" __global__ void __launch_bounds__(HY_PICK_THREADS) hy4_floor(
     }
 }
 
+// `first` is the chunk the grid begins at: of cards that share a row's pools
+// each lists its own.
+//
 // grid: as `hy4_score`'s.
 #define HY_SCAN_ENTRY(name, R)                                                              \
     extern "C" __global__ void HY_SCORE_BOUNDS name(                                        \
         const float* index_q, const float* index_w, const float2* turns, const int4* rows,  \
-        const unsigned long long* slots, unsigned* lists, int row0, int end_row, int chunk  \
+        const unsigned long long* slots, unsigned* lists, int row0, int end_row, int chunk, \
+        int first                                                                           \
     ) {                                                                                     \
         HyFloor floors[R];                                                                  \
-        const int first = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * R;        \
-        if (row0 + first >= end_row) return;                                                \
+        const int own = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * R;          \
+        if (row0 + own >= end_row) return;                                                  \
         for (int r = 0; r < R; ++r)                                                         \
-            floors[r] = HyList(lists, min(first + r, end_row - row0 - 1)).floor();          \
-        hy_rows_walk<R>(index_q, index_w, turns, rows, slots, row0, end_row, chunk, 1,      \
-                        [&](int r, int at, int pool, int visible, float2 s) {               \
+            floors[r] = HyList(lists, min(own + r, end_row - row0 - 1)).floor();            \
+        const auto list_two = [&](int r, int at, int pool, int visible, float2 s) {         \
             const unsigned x = hy_order(s.x), y = hy_order(s.y);                            \
             const HyFloor& floor = floors[r];                                               \
             const bool a = pool < visible && floor.under(x, pool);                          \
@@ -129,7 +132,9 @@ extern "C" __global__ void __launch_bounds__(HY_PICK_THREADS) hy4_floor(
             int to = (int)atomicAdd(list.count(), (unsigned)a + (unsigned)b);               \
             if (a) list.put(to++, x, pool);                                                 \
             if (b) list.put(to, y, pool + 1);                                               \
-        });                                                                                 \
+        };                                                                                  \
+        hy_rows_walk<R>(index_q, index_w, turns, rows, slots, row0, end_row,                \
+                        first + blockIdx.y, chunk, 1, list_two);                            \
     }
 HY_SCAN_ENTRY(hy4_scan_r1, 1)
 HY_SCAN_ENTRY(hy4_scan_r2, 2)
@@ -157,14 +162,15 @@ __device__ __forceinline__ int hy_sorted(int v, int* line) {
 }
 
 // `picks`: `[rows][HY_PICKS]`, ascending. A row that sees no more pools than
-// that has nothing written.
+// that has nothing written. A row's list is in `parts`, `apart` lists from one
+// another, each of other pools.
 //
 // grid: (rows of the slice,). block: 512 threads.
 extern "C" __global__ void __launch_bounds__(HY_PICK_THREADS) hy4_choose(
     const float* __restrict__ index_q, const float* __restrict__ index_w,
     const float2* __restrict__ turns, const int4* __restrict__ rows,
     const unsigned long long* __restrict__ slots, unsigned* lists, int* __restrict__ picks,
-    int row0
+    int row0, int parts, int apart
 ) {
     __shared__ int3 warps[HY_PICK_WARPS];
     __shared__ int line[HY_PICK_THREADS];
@@ -175,16 +181,26 @@ extern "C" __global__ void __launch_bounds__(HY_PICK_THREADS) hy4_choose(
     const int n = v.x >> 2;
     if (n <= HY_PICKS) return;
     const HyList list(lists, blockIdx.x);
-    int count = (int)*list.count();
+    int count = 0;
+    for (int p = 0; p < parts; ++p)
+        count += (int)*HyList(lists, blockIdx.x + p * apart).count();
     unsigned keys[HELD];
     int pools[HELD];
     for (;;) {
 #pragma unroll
         for (int i = 0; i < HELD; ++i) {
-            const int at = tid + i * HY_PICK_THREADS;
-            const bool live = at < min(count, HY_LIST);
-            keys[i] = live ? list.keys()[at] : 0u;
-            pools[i] = live ? list.pools()[at] : -1;
+            int at = tid + i * HY_PICK_THREADS, p = 0;
+            keys[i] = 0u;
+            pools[i] = -1;
+            if (at >= min(count, HY_LIST)) continue;
+            for (; p < parts - 1; ++p) {
+                const int in = min((int)*HyList(lists, blockIdx.x + p * apart).count(), HY_LIST);
+                if (at < in) break;
+                at -= in;
+            }
+            const HyList from(lists, blockIdx.x + p * apart);
+            keys[i] = from.keys()[at];
+            pools[i] = from.pools()[at];
         }
         HyFloor cut = {0u, 0x7fffffff};
         if (count >= HY_PICKS) cut = hy_cut(keys, pools, HY_PICKS, warps);
@@ -225,6 +241,7 @@ extern "C" __global__ void __launch_bounds__(HY_PICK_THREADS) hy4_choose(
         }
         __syncthreads();
         count = listed;
+        parts = 1;
         __syncthreads();
     }
 }

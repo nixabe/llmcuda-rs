@@ -282,9 +282,11 @@ impl Ready {
     }
 }
 
-/// Two cards that share a pass's selection each pick for half of its rows,
-/// and both have what one alone has: of a row more than halves divide too,
-/// kept whole and by lists, and with rows that see too few pools to pick.
+/// Two cards that share a pass's selection each pick for half of its rows, or
+/// each look through half of the pools for all of a few, and both have what
+/// one alone has: of a row more than halves divide too, kept whole and by
+/// lists, with rows that see too few pools to pick, and where the lists of
+/// both have no room.
 ///
 /// For some rounds, so that each exchange finds in the mailboxes what others
 /// of other shapes have left there.
@@ -304,6 +306,9 @@ fn cards_that_share_a_selection_have_all_of_it() {
         (9_000, 65),
         (60_000, 201),
         (3_000, 63),
+        (65_537, 1),
+        (70_001, 20),
+        (66_000, 33),
     ]
     .into_iter()
     .map(|(pools, rows)| {
@@ -370,10 +375,7 @@ fn placed(rig: &Rig, keys: &[f32]) -> CudaSlice<u16> {
 #[test]
 fn a_decode_step_picks_what_the_selection_does() {
     let Some(rig) = rig() else { return };
-    let mut rng = Xorshift64Star::new(53);
-    let w = HostWeights::random(&mut rng, 16);
-    let weights = DeviceWeights::new(&rig, &w);
-    for (pools, sequences) in [
+    let cases = [
         (513, 3),
         (2_049, 8),
         (8_192, 1),
@@ -382,7 +384,37 @@ fn a_decode_step_picks_what_the_selection_does() {
         (70_001, 8),
         (262_140, 1),
         (262_140, 3),
-    ] {
+    ];
+    decode_steps_pick(&rig, None, &cases);
+}
+
+/// The same where two cards each look through half of the pools: both pick
+/// what one that looks through all of them does.
+#[test]
+fn cards_that_share_a_decode_steps_scan_pick_the_same() {
+    let _card = alone();
+    if !driver_available() {
+        println!("SKIPPED: no CUDA driver present");
+        return;
+    }
+    let ordinals = [0, 1 % Cuda::device_count().expect("counted")];
+    let made = |rank: &Rank| Ok::<_, CommError>(Rig::of(rank));
+    let mut team = Team::new(&ordinals, &CommConfig::tensor(), made).expect("the cards join");
+    team.run(|rank, rig| {
+        let cases = [(8_193, 2), (65_536, 1), (70_001, 8), (262_140, 3)];
+        decode_steps_pick(rig, Some(&rank.comm), &cases);
+        Ok::<_, CommError>(())
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// Layers of one row a sequence, for `cases` of pools and sequences, against
+/// the selection of one card.
+fn decode_steps_pick(rig: &Rig, among: Option<&Comm>, cases: &[(usize, usize)]) {
+    let mut rng = Xorshift64Star::new(53);
+    let w = HostWeights::random(&mut rng, 16);
+    let weights = DeviceWeights::new(rig, &w);
+    for &(pools, sequences) in cases {
         let latent = Cuda::alloc_zeros::<u8>(&rig.stream, RowFormat::Half.bytes(pools * POOL + 4))
             .expect("latent cache");
         let open: Vec<_> = (0..sequences)
@@ -410,10 +442,10 @@ fn a_decode_step_picks_what_the_selection_does() {
                     rows: 1,
                 })
                 .collect();
-            let mut pass = DevicePass::new(&rig, &[(&x, 0, 0, sequences)]);
+            let mut pass = DevicePass::new(rig, &[(&x, 0, 0, sequences)]);
             pass.pass = Pass::new(&segments);
             pass.table = rig.up(pass.pass.table());
-            let keys = placed(&rig, &keys);
+            let keys = placed(rig, &keys);
             let slots: Vec<Slot> = open
                 .iter()
                 .map(|open| Slot {
@@ -437,6 +469,10 @@ fn a_decode_step_picks_what_the_selection_does() {
             ]);
             let mut picks = rig.up(&vec![0i32; sequences * PICKS]);
             let (stream, view, indexer) = (&rig.stream, pass.view(), pass.indexer());
+            let shared = IndexerInputs {
+                among,
+                ..pass.indexer()
+            };
             // Twice: the first leaves the launch's counts as it found them.
             for _ in 0..2 {
                 rig.kernels
@@ -448,15 +484,19 @@ fn a_decode_step_picks_what_the_selection_does() {
                         &weights.indexer(),
                         &pass.q,
                         &pass.kv,
-                        &indexer,
+                        &shared,
                         &mut scratch,
                         &mut out,
                     )
                     .expect("the layer runs");
+                let step = rig.down(&scratch.picks);
+                if let Some(comm) = among {
+                    comm.check().expect("the cards met");
+                }
                 rig.kernels
                     .select(stream, &view, &caches, &indexer, &mut scores, &mut picks)
                     .expect("select");
-                let (step, whole) = (rig.down(&scratch.picks), rig.down(&picks));
+                let whole = rig.down(&picks);
                 for (s, (a, b)) in step.chunks(PICKS).zip(whole.chunks(PICKS)).enumerate() {
                     assert!(
                         (pools - s) <= PICKS || a == b,

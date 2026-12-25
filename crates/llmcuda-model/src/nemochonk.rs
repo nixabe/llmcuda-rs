@@ -15,7 +15,7 @@
 use llmcuda_gguf::{GgufFile, GgufValue};
 
 use crate::config::{AttentionConfig, DenseFfnConfig, FfnConfig, GdnConfig, KvCacheTypes};
-use crate::features::{DeviceBackend, Features};
+use crate::features::{DeviceBackend, Drafters, Features, PrefixReuse};
 use crate::gguf::{ConfigLoadError, Keys, check, invalid};
 use crate::settings::{ModelSettings, Settings};
 use crate::{ModelConfig, MoeConfig};
@@ -169,9 +169,23 @@ impl ModelSettings for NemoConfig {
     }
 }
 
-/// What it can be served with: nothing yet.
-pub(crate) fn features(_backend: DeviceBackend) -> Option<Features> {
-    None
+/// What it can be served with: on CUDA alone, text without drafting.
+pub(crate) fn features(backend: DeviceBackend) -> Option<Features> {
+    match backend {
+        DeviceBackend::Cuda => Some(Features {
+            images: false,
+            drafters: Drafters {
+                ngram: false,
+                mtp: false,
+                trained: false,
+            },
+            needs_template: true,
+            reuse: PrefixReuse::Checkpoints,
+            vram_checkpoints: true,
+            ..Features::QWEN35
+        }),
+        DeviceBackend::Hip => None,
+    }
 }
 
 pub(crate) fn load(file: &GgufFile) -> Result<ModelConfig, ConfigLoadError> {

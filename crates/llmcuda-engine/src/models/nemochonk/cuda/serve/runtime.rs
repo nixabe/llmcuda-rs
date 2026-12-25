@@ -1,0 +1,243 @@
+//! What the device thread asks of it: admission and steps.
+
+use std::sync::Arc;
+
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
+use llmcuda_grammar::ToolConstraint;
+use llmcuda_sched::request::{BatchDescription, NewRequest, RequestId};
+use smallvec::SmallVec;
+
+use super::super::NemoState;
+use super::load::{NemoRuntime, Sequence};
+use crate::cache::residents::log_resume;
+use crate::cache::snapshots::SnapshotSlots;
+use crate::cache::{PrefixCache, Prompt};
+use crate::image::SequenceImage;
+use crate::sampling::SamplingParams;
+use crate::sampling::picker::{Generated, Output, Stopped, TokenPicker};
+use crate::serving::runtime::{RuntimeError, RuntimeStep};
+use crate::serving::{ModelRuntime, check_prompt};
+
+impl NemoRuntime {
+    /// Run `self.pass_tokens` through `seq`, and with `pick` choose the
+    /// token after them.
+    fn pass(&mut self, seq: &mut Sequence, pick: bool) -> Result<Option<i32>, RuntimeError> {
+        let (stream, model) = (&self.stream, &self.model);
+        let rows = usize::from(pick);
+        self.pass
+            .run(stream, model, &mut seq.state, &self.pass_tokens, rows, None)?;
+        self.residents
+            .checkpoint(&seq.state, stream, &mut seq.checkpoints)?;
+        if !pick {
+            return Ok(None);
+        }
+        Ok(Some(if seq.picker.greedy() {
+            self.pass.greedy(stream, model, 1)?[0]
+        } else {
+            Cuda::copy_to_host(stream, &self.pass.logits(stream), 0, &mut self.host_logits)?;
+            seq.picker.pick(&mut self.host_logits, &mut self.scratch)
+        }))
+    }
+
+    /// One token of a decoding sequence, after `token`.
+    fn decode(
+        &mut self,
+        id: RequestId,
+        token: i32,
+        seq: &mut Sequence,
+        generated: &mut Generated,
+        stopped: &mut Stopped,
+    ) -> Result<(), RuntimeError> {
+        self.pass_tokens.clear();
+        self.pass_tokens.push(token as u32);
+        let chosen = self.pass(seq, true)?;
+        seq.tokens.push(token);
+        if let Some(chosen) = chosen {
+            seq.output.emit(&self.eos, id, chosen, generated, stopped);
+        }
+        Ok(())
+    }
+
+    /// `left` tokens more of a prompt, in pieces that end at retention
+    /// boundaries: the state there is what a checkpoint holds.
+    fn prefill(
+        &mut self,
+        id: RequestId,
+        mut left: usize,
+        seq: &mut Sequence,
+        generated: &mut Generated,
+        stopped: &mut Stopped,
+    ) -> Result<(), RuntimeError> {
+        while left > 0 {
+            let fit = self.residents.before_boundary(seq.prefilled, left);
+            let rows = fit.min(self.pass.width());
+            let end = seq.prefilled + rows;
+            self.pass_tokens.clear();
+            let piece = &seq.tokens[seq.prefilled..end];
+            self.pass_tokens.extend(piece.iter().map(|&t| t as u32));
+            // The prompt's last row yields the first output token.
+            let first = end == seq.prompt_len && seq.output.wanted();
+            let chosen = self.pass(seq, first)?;
+            seq.prefilled = end;
+            left -= rows;
+            if let Some(chosen) = chosen {
+                seq.output.emit(&self.eos, id, chosen, generated, stopped);
+            }
+        }
+        Ok(())
+    }
+
+    /// Keep an ended sequence for a request that begins as it did.
+    fn retire(&mut self, seq: Sequence) {
+        self.residents.keep(
+            self.sequences.len(),
+            seq.state,
+            seq.tokens,
+            Vec::new(),
+            seq.checkpoints,
+            None,
+        );
+    }
+}
+
+impl ModelRuntime for NemoRuntime {
+    fn refuse(&self, what: &str) -> RuntimeError {
+        RuntimeError::Model(
+            llmcuda_model::nemochonk::ARCHITECTURE,
+            format!("nemochonk does not serve {what}"),
+        )
+    }
+
+    fn slots(&self) -> SnapshotSlots {
+        self.arena.slots()
+    }
+
+    fn kept_here(&self) -> Option<Arc<dyn PrefixCache + Send + Sync>> {
+        Some(self.residents.index())
+    }
+
+    fn admit(
+        &mut self,
+        req: NewRequest,
+        prompt: Vec<i32>,
+        images: Vec<SequenceImage>,
+        sampling: SamplingParams,
+        constraint: Option<Box<ToolConstraint>>,
+    ) -> Result<u32, RuntimeError> {
+        if self.sequences.contains_key(&req.id) {
+            return Err(RuntimeError::DuplicateRequest(req.id));
+        }
+        if !images.is_empty() {
+            return Err(RuntimeError::VisionNotEnabled);
+        }
+        check_prompt(&req, &prompt, self.vocab)?;
+        // The whole sequence's caches, reserved for its whole life.
+        let full = req.full_seq_len() as usize;
+        let asked = Prompt {
+            tokens: &prompt,
+            images: &[],
+            blocks: &[],
+        };
+        let (state, checkpoints) = match self.residents.find(asked, full) {
+            Some(found) => {
+                let at = found.position;
+                let resident = self.residents.take(found, &self.stream)?;
+                log_resume("nemochonk", req.id, at, prompt.len());
+                (resident.state, resident.checkpoints)
+            }
+            None => {
+                self.residents.make_room(self.sequences.len());
+                // A kept sequence is made for a slot's whole share, so that
+                // a later, longer request can take it over.
+                let capacity = self.residents.capacity(full);
+                let state = NemoState::new(&self.stream, &self.model, capacity)?;
+                (state, self.residents.no_checkpoints())
+            }
+        };
+        let prefilled = state.position();
+        let prompt_len = prompt.len();
+        let mut tokens = prompt;
+        tokens.reserve(req.max_output_tokens as usize);
+        self.sequences.insert(
+            req.id,
+            Sequence {
+                state,
+                tokens,
+                prompt_len,
+                prefilled,
+                output: Output::new(req.max_output_tokens),
+                picker: TokenPicker::new(sampling, constraint),
+                checkpoints,
+            },
+        );
+        Ok(prefilled as u32)
+    }
+
+    fn remove(&mut self, id: RequestId) -> bool {
+        match self.sequences.remove(&id) {
+            Some(seq) => {
+                self.retire(seq);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn settle(&self) -> Result<(), RuntimeError> {
+        Ok(Cuda::synchronize(&self.stream)?)
+    }
+
+    fn execute(&mut self, scheduled: BatchDescription) -> Result<RuntimeStep, RuntimeError> {
+        let mut generated = SmallVec::new();
+        let mut stopped = SmallVec::new();
+        // A sequence leaves the table for its pass, and returns to it
+        // whether or not that ran.
+        for item in &scheduled.decodes {
+            let id = item.id;
+            let mut seq = self
+                .sequences
+                .remove(&id)
+                .ok_or(RuntimeError::UnknownRequest(id))?;
+            // Without a token to feed the request is finished, and this
+            // step's sweep will collect it.
+            let ran = match seq.output.next_token() {
+                Some(token) => self.decode(id, token, &mut seq, &mut generated, &mut stopped),
+                None => Ok(()),
+            };
+            self.sequences.insert(id, seq);
+            ran?;
+        }
+        for item in &scheduled.prefills {
+            let id = item.id;
+            let mut seq = self
+                .sequences
+                .remove(&id)
+                .ok_or(RuntimeError::UnknownRequest(id))?;
+            let left = (item.tokens as usize).min(seq.prompt_len - seq.prefilled);
+            let ran = self.prefill(id, left, &mut seq, &mut generated, &mut stopped);
+            self.sequences.insert(id, seq);
+            ran?;
+        }
+        let completed: SmallVec<[RequestId; 3]> = self
+            .sequences
+            .iter()
+            .filter_map(|(&id, seq)| {
+                (seq.prefilled == seq.prompt_len && seq.output.finished()).then_some(id)
+            })
+            .collect();
+        for id in &completed {
+            if let Some(seq) = self.sequences.remove(id) {
+                self.retire(seq);
+            }
+        }
+        Ok(RuntimeStep {
+            scheduled,
+            generated,
+            completed,
+            stopped,
+            retained: SmallVec::new(),
+            decisions: SmallVec::new(),
+        })
+    }
+}

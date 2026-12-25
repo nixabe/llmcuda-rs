@@ -6,6 +6,7 @@
 //! draws a layer out. It runs on CUDA only.
 
 pub mod cuda;
+pub(super) mod spec;
 
 /// Something the `nemochonk` forward could not do.
 #[derive(Debug)]
@@ -18,6 +19,12 @@ impl core::fmt::Display for NemoError {
 }
 
 impl core::error::Error for NemoError {}
+
+impl From<NemoError> for crate::serving::runtime::RuntimeError {
+    fn from(error: NemoError) -> Self {
+        Self::Model(llmcuda_model::nemochonk::ARCHITECTURE, error.0)
+    }
+}
 
 fn err(e: impl core::fmt::Display) -> NemoError {
     NemoError(e.to_string())

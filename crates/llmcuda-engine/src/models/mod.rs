@@ -102,6 +102,11 @@ static MODELS: &[Model] = &[
         cuda: crate::models::muse_glimmer::cuda::serve::MuseGlimmerRuntime,
         hip: crate::models::muse_glimmer::hip::serve::MuseGlimmerRuntime,
     ),
+    #[cfg(feature = "cuda")]
+    model!(
+        nemochonk::spec::NemoChonk,
+        cuda: crate::models::nemochonk::cuda::serve::NemoRuntime,
+    ),
     model!(
         inkling2_loop::spec::Inkling2Loop,
         cuda: crate::models::inkling2_loop::cuda::serve::Inkling2LoopRuntime,

@@ -234,11 +234,10 @@ fn the_router_bias_and_the_decay_bound_are_read() {
 
 /// Nothing serves it yet; the engine's registry must agree with this.
 #[test]
-fn no_backend_claims_it() {
+fn cuda_alone_serves_it() {
     let c = load(&published(40)).unwrap();
-    for backend in DeviceBackend::ALL {
-        assert_eq!(c.features(backend), None);
-    }
+    assert!(c.features(DeviceBackend::Cuda).is_some());
+    assert_eq!(c.features(DeviceBackend::Hip), None);
 }
 
 fn open() -> Option<GgufFile> {

@@ -27,6 +27,7 @@ mod mixer;
 mod model;
 mod pass;
 mod scratch;
+pub mod serve;
 mod state;
 mod weights;
 

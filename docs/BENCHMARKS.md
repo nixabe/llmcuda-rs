@@ -1255,7 +1255,7 @@ file is in [TOOLCHAIN.md](TOOLCHAIN.md#muse-glimmer-on-this-card).
 
 **Ahead of llama.cpp in every cell measured, and by more the longer the
 context: prefill 4.0–21×, decode 2.3–3.7×. One slot holds the trained 1,048,576
-tokens on two cards; a prompt of 1,046,508 of them is read in 440 s, and each of
+tokens on two cards; a prompt of 1,046,508 of them is read in 409 s, and each of
 ten facts in it is found.** Another model, over two cards, so nothing here is
 comparable to the standing table.
 
@@ -1320,11 +1320,11 @@ checked:
 | 32,768 | 3,061 | 13.4 | 15.9 | 20.3 | 31.7 |
 | 131,072 | 2,961–3,012 | 13.5 | 16.1 | 20.7 | 32.1 |
 | 262,144 | 2,862 | 13.9 | 16.3 | 20.8 | 32.2 |
-| 524,288 | 2,673–2,735 | 14.1 | 16.6 | 21.3 | 33.1 |
-| 1,000,000 | 2,427–2,458 | 14.7 | 17.2 | 21.9 | 33.8 |
+| 524,288 | 2,673–2,735 | 14.0 | 16.4 | 20.9 | 32.3 |
+| 1,000,000 | 2,415–2,458 | 14.2 | 16.7 | 21.2 | 32.9 |
 
 The keys at a claimed depth are zeros. A real prompt's rows pick other keys
-each, which costs more: the million tokens below took 440 s where these rates
+each, which costs more: the million tokens below took 409 s where these rates
 add up to some 390.
 
 ### Drafting
@@ -1344,11 +1344,11 @@ llmcuda -m Hy4.1-flash-IQ3_S-00001-of-00002.gguf --split-mode tensor --split-car
 | Cell | |
 | --- | --- |
 | Prompt | 1,046,508 tokens of source and documents, nothing reused |
-| To the first token | 439.8 s, 2,379 tok/s |
+| To the first token | 408.5 s, 2,562 tok/s |
 | Facts asked for, a seven-digit code each at 1% to 98.5% of the way in | 10 of 10 |
-| That answer, 1,292 tokens with the reasoning, drafted | 137 tok/s, 904 of 1,033 drafts kept |
-| Two further questions, 700 tokens each | 111 and 112 tok/s |
-| Their first tokens | 0.28 and 0.16 s (2.6 and 2.3 before the server kept what it had tokenized) |
+| That answer, 1,292 tokens with the reasoning, drafted | 139 tok/s, 902 of 1,028 drafts kept |
+| Two further questions, 700 tokens each | 114 and 113 tok/s |
+| Their first tokens | 0.25 and 0.15 s (2.6 and 2.3 before the server kept what it had tokenized) |
 
 One run each. The answers after the first resume from the prompt's end.
 

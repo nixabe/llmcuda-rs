@@ -3,7 +3,7 @@
 //! ```sh
 //! CUDA_VISIBLE_DEVICES=1 cargo run --release -p llmcuda-cuda --bin bench_hy4_attn \
 //!     [layers=window,sparse] [rows=1,3,512,2048] [context=2048,32768,262144,1048576] \
-//!     [cache=half,q8] [heads=0] [alike=0.8] [rounds=9] [whole=1] [gated=1]
+//!     [cache=half,q8] [heads=0] [alike=0.8] [rounds=9] [whole=1] [gated=1] [real=<path>]
 //! ```
 //!
 //! Device time of every launch group by timing events, the median of the
@@ -14,6 +14,12 @@
 //! rows have in common, and so how much of what they pick is the same pools:
 //! at zero no two rows agree on anything, which text does not do.
 //!
+//! What a model's rows ask for is neither: with `real=<dir>/{}-<layer>.bin`
+//! the indexer's inputs are a captured pass's, little-endian: `queries`
+//! `[rows][16][128]`, `weights` `[rows][16]` and `turns` `[rows][64]` in fp32,
+//! and `pools`, the sequence's pool keys as they lie on the device. Where the
+//! context is longer, the pools past those have their mean and their spread.
+//!
 //! The rates beside `attend` count each row's own reads: its products
 //! (heads x keys x (576 + 512)) and its bytes (keys x a cache row), and
 //! beside `select` the indexer's products (rows x pools x 16 x 128).
@@ -23,6 +29,7 @@
 //! layers that each have their own weights and caches. With `gated=1` the
 //! output goes through the layer's output gate as well.
 
+mod real;
 mod rig;
 
 use std::sync::Arc;
@@ -36,6 +43,7 @@ use llmcuda_cuda::kernels::hy4::{
 };
 use tracing::info;
 
+use real::Real;
 use rig::{Case, Rig};
 
 type Failure = Box<dyn std::error::Error>;
@@ -182,6 +190,11 @@ fn main() -> Result<(), Failure> {
     let kernels = Hy4Kernels::new(&ctx)?;
     let heads = args.numbers("heads", "0")?[0];
     let alike: f32 = args.list("alike", "0.8")[0].parse()?;
+    let real = args.list("real", "");
+    let real = match real[0].as_str() {
+        "" => None,
+        path => Some(Real::read(path)?),
+    };
     let together = args.numbers("whole", "0")?[0] > 0;
     let gated = args.numbers("gated", "0")?[0] > 0;
     let rounds = args.numbers("rounds", if together { "101" } else { "9" })?[0];
@@ -213,6 +226,7 @@ fn main() -> Result<(), Failure> {
                             (n, _) => n,
                         },
                         alike,
+                        real: real.as_ref(),
                         rounds,
                         layers: if together { LAYERS } else { 1 },
                         gated,

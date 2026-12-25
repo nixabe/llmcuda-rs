@@ -14,6 +14,7 @@ use llmcuda_cuda::kernels::hy4::{
 use llmcuda_cuda::kernels::hy4_trunk::Activations;
 
 use super::Failure;
+use super::real::{Real, first};
 
 struct Rng(u64);
 
@@ -50,13 +51,28 @@ fn halves(x: &[f32]) -> Vec<u16> {
         .collect()
 }
 
-pub struct Case {
+/// Indexer queries that have the share `alike` in common.
+fn alike(rng: &mut Rng, rows: usize, alike: f32) -> Vec<f32> {
+    let shared = rng.vec(INDEX_HEADS * INDEX_DIM, alike);
+    (0..rows)
+        .flat_map(|_| {
+            let own = rng.vec(INDEX_HEADS * INDEX_DIM, 1.0 - alike);
+            own.iter()
+                .zip(&shared)
+                .map(|(a, b)| a + b)
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+pub struct Case<'a> {
     pub sparse: bool,
     pub rows: usize,
     pub context: usize,
     pub format: RowFormat,
     pub heads: usize,
     pub alike: f32,
+    pub real: Option<&'a Real>,
     pub rounds: usize,
     /// Layers with weights and caches of their own.
     pub layers: usize,
@@ -172,7 +188,10 @@ impl Rig {
         } else {
             (1, 0)
         };
-        let pool_block = halves(&rng.vec(pool_keys, 1.5));
+        let pool_block = match c.real {
+            Some(real) if c.sparse => real.pools(positions.div_ceil(POOL)),
+            _ => halves(&rng.vec(pool_keys, 1.5)),
+        };
         let apart = c.format.bytes(APART);
         let mut held = Vec::new();
         for _ in 0..sequences {
@@ -236,18 +255,21 @@ impl Rig {
         let mut sparse_turns = Cuda::alloc_zeros::<f32>(stream, c.rows * ROPE)?;
         let mut window_turns = Cuda::alloc_zeros::<f32>(stream, c.rows * ROPE)?;
         k.turns(stream, &at, &mut sparse_turns, &mut window_turns, c.rows)?;
+        if let Some(real) = c.real {
+            sparse_turns = Cuda::upload(stream, first(&real.turns, c.rows * ROPE)?)?;
+        }
         let q = Cuda::upload(stream, &rng.vec(c.rows * c.heads * QUERY, 4.0))?;
         let kv = Cuda::upload(stream, &rng.vec(c.rows * ROW, 1.0))?;
-        let shared = rng.vec(INDEX_HEADS * INDEX_DIM, c.alike);
-        let queries: Vec<f32> = (0..c.rows)
-            .flat_map(|_| {
-                let own = rng.vec(INDEX_HEADS * INDEX_DIM, 1.0 - c.alike);
-                own.iter()
-                    .zip(&shared)
-                    .map(|(a, b)| a + b)
-                    .collect::<Vec<_>>()
-            })
-            .collect();
+        let (queries, weights) = match c.real {
+            Some(real) => (
+                real.queries(c.rows)?.to_vec(),
+                first(&real.weights, c.rows * INDEX_HEADS)?.to_vec(),
+            ),
+            None => (
+                alike(&mut rng, c.rows, c.alike),
+                vec![0.5f32; c.rows * INDEX_HEADS],
+            ),
+        };
         Ok(Self {
             ring,
             format: c.format,
@@ -260,7 +282,7 @@ impl Rig {
             kv,
             keys: Cuda::upload(stream, &rng.vec(c.rows * INDEX_DIM, 1.0))?,
             queries: Cuda::upload(stream, &queries)?,
-            weights: Cuda::upload(stream, &vec![0.5f32; c.rows * INDEX_HEADS])?,
+            weights: Cuda::upload(stream, &weights)?,
             pass,
             _held: held,
         })

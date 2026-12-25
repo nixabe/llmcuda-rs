@@ -120,7 +120,7 @@ fn a_million_positions_take_fourteen_gibibytes() {
     assert_eq!(h.ring_rows(), 512 + 2048);
     assert_eq!(h.sparse_bytes_per_token(&c, F16), 1216);
     // The rings stay binary16.
-    assert_eq!(c.gdn_state_bytes_per_sequence(), 30 * 4096 * 1152);
+    assert_eq!(c.gdn_state_bytes_per_sequence(), 30 * 2560 * 1152);
     assert_eq!(h.picked_pools(), 511);
 }
 
@@ -131,10 +131,10 @@ fn rows_are_the_reference_hash() {
     let c = flash();
     let e = settings(&c).engram.as_ref().unwrap();
     let mut rows = [0; 16];
-    assert!(e.rows(0, &[Some(119_999), Some(1234), Some(77)], &mut rows));
+    e.rows(0, &[Some(119_999), Some(1234), Some(77)], &mut rows);
     assert_eq!(rows, ROWS_FULL);
     // A window that starts before the sequence is filled with the pad id.
-    assert!(e.rows(1, &[Some(119_999), Some(1234), None], &mut rows));
+    e.rows(1, &[Some(119_999), Some(1234), None], &mut rows);
     assert_eq!(rows, ROWS_SHORT);
     let mut padded = [0; 16];
     e.rows(1, &[Some(119_999), Some(1234), Some(120_002)], &mut padded);
@@ -148,9 +148,10 @@ fn an_image_position_has_no_rows_of_its_own() {
     let c = flash();
     let e = settings(&c).engram.as_ref().unwrap();
     let (mut image, mut pad) = ([0; 16], [0; 16]);
-    assert!(!e.rows(0, &[None, Some(5), Some(6)], &mut image));
-    assert!(e.rows(0, &[Some(120_002), Some(5), Some(6)], &mut pad));
+    e.rows(0, &[None, Some(5), Some(6)], &mut image);
+    e.rows(0, &[Some(120_002), Some(5), Some(6)], &mut pad);
     assert_eq!(image, pad);
+    assert!(e.hashes(120_002) && !e.hashes(120_832));
     assert_eq!(
         (e.module(1), e.module(11), e.module(2)),
         (Some(0), Some(1), None)

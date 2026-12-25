@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use cudarc::driver::CudaSlice;
 use llmcuda_cuda::kernels::hy4::HeadStack;
-use llmcuda_cuda::kernels::hy4_trunk::{Dense, Gate};
+use llmcuda_cuda::kernels::hy4_trunk::{Dense, Floats, Gate};
 use llmcuda_cuda::kernels::moe_low::LowFormats;
 
 /// A layer on one card. What is a part of the layer's under a tensor split
@@ -60,7 +60,7 @@ pub(super) struct IndexerWeights {
     pub k: Dense,
     pub q_b: Dense,
     /// `[heads][hidden]` fp32.
-    pub head_weights: CudaSlice<f32>,
+    pub head_weights: Floats,
     /// The key side's small tensors end to end
     /// ([`llmcuda_cuda::kernels::hy4::IndexerWeights`]).
     pub keys: CudaSlice<f32>,
@@ -80,7 +80,7 @@ pub(super) struct FfnWeights {
 
 pub(super) struct RoutedWeights {
     /// `[experts][hidden]` fp32.
-    pub router: CudaSlice<f32>,
+    pub router: Floats,
     pub bias: CudaSlice<f32>,
     /// The hidden width to the experts' latent one.
     pub into_latent: Dense,
@@ -122,7 +122,7 @@ impl LayerWeights {
         bytes += dense.iter().map(|d| d.bytes()).sum::<usize>();
         bytes += a.k_b.bytes() + a.v_b.bytes();
         if let Some(ix) = &a.indexer {
-            bytes += ix.k.bytes() + ix.q_b.bytes() + 4 * (ix.head_weights.len() + ix.keys.len());
+            bytes += ix.k.bytes() + ix.q_b.bytes() + ix.head_weights.bytes() + 4 * ix.keys.len();
         }
         if let Some(e) = &self.engram {
             let small = [
@@ -136,7 +136,7 @@ impl LayerWeights {
         }
         bytes += self.ffn.gate_up.bytes() + self.ffn.down.bytes();
         if let Some(r) = &self.ffn.routed {
-            bytes += 4 * (r.router.len() + r.bias.len()) + r.into_latent.bytes();
+            bytes += r.router.bytes() + 4 * r.bias.len() + r.into_latent.bytes();
             bytes += r.gate.len() + r.up.len() + r.down.len();
         }
         bytes

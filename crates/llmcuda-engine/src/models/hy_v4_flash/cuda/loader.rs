@@ -7,7 +7,7 @@ use cudarc::driver::{CudaSlice, CudaStream};
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::hy4::HeadStack;
-use llmcuda_cuda::kernels::hy4_trunk::{Dense, Gate};
+use llmcuda_cuda::kernels::hy4_trunk::{Dense, Floats, Gate};
 use llmcuda_cuda::kernels::moe_low::{LowFormat, LowFormats, LowMatrix, LowShape};
 use llmcuda_gguf::{GgmlType, GgufFile};
 use llmcuda_model::{Hy4Config, ModelConfig};
@@ -120,6 +120,11 @@ impl<'a> Loader<'a> {
     fn floats(&self, name: &str, dims: &[usize]) -> Res<CudaSlice<f32>> {
         let floats = self.host_floats(name, dims)?;
         Cuda::upload(self.stream, &floats).map_err(err)
+    }
+
+    /// A matrix of floats, in 16 bits each where that is all they have.
+    fn matrix(&self, name: &str, dims: &[usize]) -> Res<Floats> {
+        Floats::upload(self.stream, &self.host_floats(name, dims)?).map_err(err)
     }
 
     fn part(
@@ -336,7 +341,7 @@ impl<'a> Loader<'a> {
         Ok(IndexerWeights {
             k: self.dense(&name("indexer.attn_k"), dim, hidden)?,
             q_b: self.dense(&name("indexer.attn_q_b"), heads * dim, hy.q_rank as usize)?,
-            head_weights: self.floats(&name("indexer.proj"), &[hidden, heads])?,
+            head_weights: self.matrix(&name("indexer.proj"), &[hidden, heads])?,
             keys: Cuda::upload(self.stream, &keys).map_err(err)?,
         })
     }
@@ -431,7 +436,7 @@ impl<'a> Loader<'a> {
         };
         let gate = formats.gate.expect("made with one");
         Ok(RoutedWeights {
-            router: self.floats(&name("ffn_gate_inp.weight"), &[hidden, experts])?,
+            router: self.matrix(&name("ffn_gate_inp.weight"), &[hidden, experts])?,
             bias: self.floats(&name("exp_probs_b.bias"), &[experts])?,
             into_latent: self.dense(&name("ffn_routed_down.weight"), latent, hidden)?,
             gate: stack("ffn_gate_exps.weight", LowMatrix::Gate, gate)?,

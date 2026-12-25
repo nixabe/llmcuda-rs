@@ -33,7 +33,7 @@ use crate::backend::Cuda;
 use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, DriverError};
 
 pub use best::{Best, BestScratch};
-pub use dense::{Dense, GEMV_MAX_ROWS, MAX_RUNS, Run};
+pub use dense::{Dense, Floats, GEMV_MAX_ROWS, MAX_RUNS, Run};
 pub use engram::EngramOperands;
 pub use route::Join;
 pub use streams::{Gate, Read, TurnScratch, Write};
@@ -128,6 +128,7 @@ pub struct TrunkKernels {
     gemv: [CudaFunction; 3],
     /// Up to one, and up to eight a tile.
     gemv_f32: [CudaFunction; 2],
+    gemv_bf16: [CudaFunction; 2],
     embed: CudaFunction,
     norm: CudaFunction,
     to_half: CudaFunction,
@@ -155,6 +156,7 @@ impl TrunkKernels {
         Ok(Self {
             gemv: [k("h4_gemv_t1")?, k("h4_gemv_t2")?, k("h4_gemv_t4")?],
             gemv_f32: [k("h4_gemv_f32_t1")?, k("h4_gemv_f32_t8")?],
+            gemv_bf16: [k("h4_gemv_bf16_t1")?, k("h4_gemv_bf16_t8")?],
             embed: k("h4_embed")?,
             norm: k("h4_norm")?,
             to_half: k("h4_to_half")?,

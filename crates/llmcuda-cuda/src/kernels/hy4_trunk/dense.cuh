@@ -166,44 +166,91 @@ H4_GEMV(h4_gemv_t1, 1, 8)
 H4_GEMV(h4_gemv_t2, 2, 4)
 H4_GEMV(h4_gemv_t4, 4, 4)
 
-// The same product over an fp32 matrix: the router's.
-#define H4_GEMV_F32(NAME, TT, RT)                                                              \
-extern "C" __global__ void NAME(const float* __restrict__ w, const float* __restrict__ x,      \
-    float* __restrict__ out, int k_dim, int n_rows, int n_tokens) {                            \
-    int n0 = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * RT;                       \
-    int t0 = blockIdx.y * TT;                                                                  \
-    if (n0 >= n_rows || t0 >= n_tokens) return;                                                \
-    int lane = threadIdx.x & 31;                                                               \
-    float acc[RT][TT];                                                                         \
-    for (int r = 0; r < RT; ++r) for (int i = 0; i < TT; ++i) acc[r][i] = 0.0f;                \
-    for (int c = 4 * lane; c < k_dim; c += 128) {                                              \
-        float4 wv[RT];                                                                         \
-        _Pragma("unroll")                                                                      \
-        for (int r = 0; r < RT; ++r) wv[r] = *(const float4*)(w + (long long)(n0 + r) * k_dim + c); \
-        _Pragma("unroll")                                                                      \
-        for (int i = 0; i < TT; ++i) {                                                         \
-            if (t0 + i >= n_tokens) break;                                                     \
-            float4 xv = *(const float4*)(x + (long long)(t0 + i) * k_dim + c);                 \
-            _Pragma("unroll")                                                                  \
-            for (int r = 0; r < RT; ++r) {                                                     \
-                acc[r][i] += wv[r].x * xv.x;                                                   \
-                acc[r][i] += wv[r].y * xv.y;                                                   \
-                acc[r][i] += wv[r].z * xv.z;                                                   \
-                acc[r][i] += wv[r].w * xv.w;                                                   \
-            }                                                                                  \
-        }                                                                                      \
-    }                                                                                          \
-    _Pragma("unroll")                                                                          \
-    for (int r = 0; r < RT; ++r) {                                                             \
-        _Pragma("unroll")                                                                      \
-        for (int i = 0; i < TT; ++i) {                                                         \
-            float sum = h4_warp_sum(acc[r][i]);                                                \
-            if (lane == 0 && t0 + i < n_tokens) out[(long long)(t0 + i) * n_rows + n0 + r] = sum; \
-        }                                                                                      \
-    }                                                                                          \
+// The same product over a matrix of floats: the router's and the indexer's
+// head weights. `H4Floats` reads sixteen bytes a row and a lane, and says how
+// many columns those are.
+struct H4Full {
+    typedef float word;
+    static const int columns = 4;
+    __device__ __forceinline__ static float at(const uint4& w, int i) {
+        return __uint_as_float(((const unsigned int*)&w)[i]);
+    }
+};
+// bf16: the upper half of a float.
+struct H4Brain {
+    typedef unsigned short word;
+    static const int columns = 8;
+    __device__ __forceinline__ static float at(const uint4& w, int i) {
+        unsigned int pair = ((const unsigned int*)&w)[i >> 1];
+        return __uint_as_float(i & 1 ? pair & 0xffff0000u : pair << 16);
+    }
+};
+
+template <class F, int TT, int RT>
+__device__ __forceinline__ void h4_gemv_float_body(
+    const typename F::word* __restrict__ w, const float* __restrict__ x,
+    float* __restrict__ out, int k_dim, int n_rows, int n_tokens) {
+    // The weights of a step are asked for a step ahead.
+    const int step = 32 * F::columns;
+    const int n0 = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * RT;
+    const int t0 = blockIdx.y * TT;
+    if (n0 >= n_rows || t0 >= n_tokens) return;
+    const int lane = threadIdx.x & 31;
+    const typename F::word* from = w + (long long)n0 * k_dim + lane * F::columns;
+    float acc[RT][TT];
+    uint4 cur[RT];
+    #pragma unroll
+    for (int r = 0; r < RT; ++r) {
+        cur[r] = *(const uint4*)(from + (long long)r * k_dim);
+        #pragma unroll
+        for (int i = 0; i < TT; ++i) acc[r][i] = 0.0f;
+    }
+    for (int c = 0; c < k_dim; c += step) {
+        uint4 nxt[RT];
+        if (c + step < k_dim) {
+            #pragma unroll
+            for (int r = 0; r < RT; ++r)
+                nxt[r] = *(const uint4*)(from + (long long)r * k_dim + c + step);
+        }
+        #pragma unroll
+        for (int i = 0; i < TT; ++i) {
+            if (t0 + i >= n_tokens) break;
+            #pragma unroll
+            for (int u = 0; u < F::columns; u += 4) {
+                float4 xv = *(const float4*)(x + (long long)(t0 + i) * k_dim + c
+                                             + lane * F::columns + u);
+                #pragma unroll
+                for (int r = 0; r < RT; ++r) {
+                    acc[r][i] += F::at(cur[r], u) * xv.x;
+                    acc[r][i] += F::at(cur[r], u + 1) * xv.y;
+                    acc[r][i] += F::at(cur[r], u + 2) * xv.z;
+                    acc[r][i] += F::at(cur[r], u + 3) * xv.w;
+                }
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < RT; ++r) cur[r] = nxt[r];
+    }
+    #pragma unroll
+    for (int r = 0; r < RT; ++r) {
+        #pragma unroll
+        for (int i = 0; i < TT; ++i) {
+            float sum = h4_warp_sum(acc[r][i]);
+            if (lane == 0 && t0 + i < n_tokens)
+                out[(long long)(t0 + i) * n_rows + n0 + r] = sum;
+        }
+    }
 }
-H4_GEMV_F32(h4_gemv_f32_t1, 1, 4)
-H4_GEMV_F32(h4_gemv_f32_t8, 8, 4)
+
+#define H4_GEMV_FLOAT(NAME, F, TT, RT)                                                         \
+extern "C" __global__ void NAME(const F::word* __restrict__ w, const float* __restrict__ x,    \
+    float* __restrict__ out, int k_dim, int n_rows, int n_tokens) {                            \
+    h4_gemv_float_body<F, TT, RT>(w, x, out, k_dim, n_rows, n_tokens);                         \
+}
+H4_GEMV_FLOAT(h4_gemv_f32_t1, H4Full, 1, 4)
+H4_GEMV_FLOAT(h4_gemv_f32_t8, H4Full, 8, 4)
+H4_GEMV_FLOAT(h4_gemv_bf16_t1, H4Brain, 1, 4)
+H4_GEMV_FLOAT(h4_gemv_bf16_t8, H4Brain, 8, 4)
 
 // Rows of raw Q8_0 blocks (34 bytes a 32: a binary16 scale, 32 quants) as
 // fp32, each written to all of `copies` streams: the embedding.

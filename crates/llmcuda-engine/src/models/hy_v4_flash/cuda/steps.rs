@@ -267,7 +267,7 @@ impl Card<'_> {
             Some(ix) => {
                 let heads = self.hy.indexer_heads as usize;
                 trunk
-                    .gemv_f32(
+                    .gemv_float(
                         stream,
                         &ix.head_weights,
                         &s.x.full,
@@ -336,7 +336,7 @@ impl Card<'_> {
                 let experts = kernels.experts.shape();
                 let (n, k) = (experts.num_experts, experts.top_k);
                 trunk
-                    .gemv_f32(
+                    .gemv_float(
                         stream,
                         &r.router,
                         &s.x.full,

@@ -1,4 +1,4 @@
-//! Dense Q8_0 products, the router's fp32 one, and the embedding's rows.
+//! Dense Q8_0 products, the router's in floats, and the embedding's rows.
 
 use std::sync::Arc;
 
@@ -26,8 +26,8 @@ pub struct Dense {
 /// Warps of one matrix product, four a block and eight a processor. The
 /// weights a warp has read or is reading are 8 KB, and past what the
 /// processor's first cache holds of them more warps make it slower.
-const WARPS: usize = 576;
-const BLOCK_WARPS: usize = 4;
+const WARPS: usize = 432;
+const BLOCK_WARPS: usize = 2;
 
 /// Blocks for `groups` groups of rows, of which a warp takes one after
 /// another: no more than [`WARPS`], and so many that every warp has the
@@ -64,6 +64,48 @@ impl Dense {
     /// Device bytes held.
     pub fn bytes(&self) -> usize {
         self.quants.len() + 2 * self.scales.len()
+    }
+}
+
+/// A matrix of floats on the device.
+pub enum Floats {
+    /// As the file has them.
+    Full(CudaSlice<f32>),
+    /// bf16, where that loses nothing. A converter writes a matrix that was
+    /// trained in it as fp32, and half of what is then read is zeros.
+    Brain(CudaSlice<u16>),
+}
+
+impl Floats {
+    /// Upload `values` in the smaller form that has every one of them.
+    pub fn upload(stream: &Arc<CudaStream>, values: &[f32]) -> Res<Self> {
+        Ok(if values.iter().all(|v| v.to_bits() & 0xffff == 0) {
+            let upper: Vec<u16> = values.iter().map(|v| (v.to_bits() >> 16) as u16).collect();
+            Self::Brain(Cuda::upload(stream, &upper)?)
+        } else {
+            Self::Full(Cuda::upload(stream, values)?)
+        })
+    }
+
+    /// Values held.
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Full(b) => b.len(),
+            Self::Brain(b) => b.len(),
+        }
+    }
+
+    /// Whether there are none.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Device bytes held.
+    pub fn bytes(&self) -> usize {
+        match self {
+            Self::Full(b) => 4 * b.len(),
+            Self::Brain(b) => 2 * b.len(),
+        }
     }
 }
 
@@ -167,34 +209,42 @@ impl TrunkKernels {
         Ok(())
     }
 
-    /// `out[t][n] = sum_k w[n][k] * x[t][k]` over an fp32 matrix of `rows`
+    /// `out[t][n] = sum_k w[n][k] * x[t][k]` over a matrix of floats, `rows`
     /// by `k`, for any number of positions.
     #[allow(clippy::too_many_arguments)]
-    pub fn gemv_f32(
+    pub fn gemv_float(
         &self,
         stream: &Arc<CudaStream>,
-        w: &CudaSlice<f32>,
+        w: &Floats,
         x: &CudaSlice<f32>,
         out: &mut CudaSlice<f32>,
         rows: usize,
         k: usize,
         positions: usize,
     ) -> Res<()> {
-        if !k.is_multiple_of(128) || !rows.is_multiple_of(4) {
+        if !k.is_multiple_of(256) || !rows.is_multiple_of(4) {
             return Err(TrunkError::Shape(
-                "an fp32 matrix of whole fours of rows, k a multiple of 128",
+                "a matrix of floats of whole fours of rows, k a multiple of 256",
             ));
         }
-        need("gemv_f32 w", rows * k, w.len())?;
-        need("gemv_f32 x", positions * k, x.len())?;
-        need("gemv_f32 out", positions * rows, out.len())?;
+        need("gemv_float w", rows * k, w.len())?;
+        need("gemv_float x", positions * k, x.len())?;
+        need("gemv_float out", positions * rows, out.len())?;
         if positions == 0 {
             return Ok(());
         }
         let (kernel, tile) = if positions == 1 { (0, 1) } else { (1, 8) };
+        let kernels = match w {
+            Floats::Full(_) => &self.gemv_f32,
+            Floats::Brain(_) => &self.gemv_bf16,
+        };
         let (k_i, n_i, t_i) = (k as i32, rows as i32, positions as i32);
-        let mut l = Cuda::launch(stream, &self.gemv_f32[kernel]);
-        l.arg(w).arg(x).arg(out).arg(&k_i).arg(&n_i).arg(&t_i);
+        let mut l = Cuda::launch(stream, &kernels[kernel]);
+        match w {
+            Floats::Full(b) => l.arg(b),
+            Floats::Brain(b) => l.arg(b),
+        };
+        l.arg(x).arg(out).arg(&k_i).arg(&n_i).arg(&t_i);
         // SAFETY: four warps of four rows a block, inside the lengths
         // checked above; positions past the last are skipped.
         unsafe { l.launch(grid(rows.div_ceil(16), positions.div_ceil(tile), 128)) }?;

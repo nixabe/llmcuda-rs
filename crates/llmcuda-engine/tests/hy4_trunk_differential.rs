@@ -11,8 +11,8 @@ use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::hy4_trunk::{
-    Activations, Best, BestScratch, Dense, EngramOperands, Gate, Join, Read, Run, TrunkKernels,
-    TurnScratch, Write,
+    Activations, Best, BestScratch, Dense, EngramOperands, Floats, Gate, Join, Read, Run,
+    TrunkKernels, TurnScratch, Write,
 };
 use llmcuda_kernels::compare::{Tolerance, assert_matches, compare};
 use llmcuda_kernels::gemv::gemv;
@@ -148,21 +148,28 @@ fn one_launch_multiplies_by_every_matrix_of_an_input() {
     }
 }
 
+/// In fp32, and in bf16 where the values are bf16's.
 #[test]
 fn the_router_product_matches_at_every_width() {
     let Some(r) = rig() else { return };
     let mut rng = Rng::new(2);
     let (rows, k) = (512, N);
-    let w = rng.vec_f32(rows * k, -0.05, 0.05);
-    let wd = r.up(&w);
-    for t in [1usize, 7, 8, 33] {
-        let x = rng.vec_f32(t * k, -2.0, 2.0);
-        let mut out = r.zeros(t * rows);
-        r.kernels
-            .gemv_f32(&r.stream, &wd, &r.up(&x), &mut out, rows, k, t)
-            .unwrap();
-        let want: Vec<f32> = x.chunks(k).flat_map(|x| gemv(&w, rows, k, x)).collect();
-        assert_matches(&r.down(&out), &want, &close());
+    let full = rng.vec_f32(rows * k, -0.05, 0.05);
+    let upper = |v: &f32| f32::from_bits(v.to_bits() & 0xffff_0000);
+    let brain: Vec<f32> = full.iter().map(upper).collect();
+    for (w, is_brain) in [(full, false), (brain, true)] {
+        let wd = Floats::upload(&r.stream, &w).unwrap();
+        assert_eq!(matches!(wd, Floats::Brain(_)), is_brain);
+        assert_eq!(wd.bytes(), w.len() * if is_brain { 2 } else { 4 });
+        for t in [1usize, 7, 8, 33] {
+            let x = rng.vec_f32(t * k, -2.0, 2.0);
+            let mut out = r.zeros(t * rows);
+            r.kernels
+                .gemv_float(&r.stream, &wd, &r.up(&x), &mut out, rows, k, t)
+                .unwrap();
+            let want: Vec<f32> = x.chunks(k).flat_map(|x| gemv(&w, rows, k, x)).collect();
+            assert_matches(&r.down(&out), &want, &close());
+        }
     }
 }
 

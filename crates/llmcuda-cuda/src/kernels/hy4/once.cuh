@@ -45,7 +45,7 @@ __device__ __forceinline__ void hy4_attn_once(
 
     // The run, `[from, to)` of what the row reads; none where it has less.
     const int4 r = a.rows[row];
-    const HyReads reads = hy_reads(r.x, a.window, 0, a.picks + (long long)row * HY_PICKS);
+    const HyReads reads = hy_reads(r.x, a.window, a.picks + (long long)row * HY_PICKS);
     const int tiles = (reads.count + 7) >> 3, share = (tiles + splits - 1) / splits;
     const int from = split * share * 8, to = min(from + share * 8, reads.count);
     float acc[1][8][4], total[2] = {0.0f, 0.0f};

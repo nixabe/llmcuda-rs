@@ -3,18 +3,17 @@
 use std::ops::RangeInclusive;
 
 use super::{KEY, LATENT, POOL, SCORE_SCALE, WINDOW, dot};
-use crate::mrope::MropePos;
 
-/// The positions a window layer's query at position `p` reads: those whose
-/// rotary time is less than [`WINDOW`] before its own.
+/// The positions a window layer's query at position `p` reads: the last
+/// [`WINDOW`], its own included.
 ///
-/// For text that is the last [`WINDOW`] positions. The tokens of an image
-/// share one time (`llama_hparams::is_masked_swa` over the cells' first
-/// position plane), so a window over an image holds more.
-pub fn window_keys(positions: &[MropePos], p: usize) -> RangeInclusive<usize> {
-    let now = positions[p].t as usize;
-    let from = positions[..=p].partition_point(|at| at.t as usize + WINDOW <= now);
-    from..=p
+/// An image's tokens count as any others do, as they do for the publisher
+/// (SGLang, `models/hunyuan_v4_flash.py`, whose window is of cache
+/// positions). llama.cpp counts rotary time, which stands still over an
+/// image (`llama_hparams::is_masked_swa` over the cells' first position
+/// plane), so its window reaches further back there.
+pub fn window_keys(p: usize) -> RangeInclusive<usize> {
+    (p + 1).saturating_sub(WINDOW)..=p
 }
 
 /// The positions a sparse layer's query at position `p` reads: the members

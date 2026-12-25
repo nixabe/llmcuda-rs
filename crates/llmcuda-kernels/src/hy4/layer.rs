@@ -82,7 +82,7 @@ pub fn layer_attention(w: &LayerWeights, x: &LayerInputs, rows: Range<usize>) ->
         let q = absorbed_query(q, w.k_b, w.heads, &turn(x.positions[p], base));
         let keys = match &picks {
             Some(picks) => sparse_keys(p, &picks[p - first]),
-            None => window_keys(x.positions, p).collect(),
+            None => window_keys(p).collect(),
         };
         project_heads(w.v_b, &attend(&q, &cache, &keys, w.sinks), w.heads)
     });

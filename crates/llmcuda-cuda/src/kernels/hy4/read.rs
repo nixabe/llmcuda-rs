@@ -37,8 +37,6 @@ pub(super) struct AttendAt {
     pub turns: DeviceAddress,
     pub table: DeviceAddress,
     pub picks: DeviceAddress,
-    /// Null without a table.
-    pub window_from: DeviceAddress,
     pub out: DeviceAddress,
     pub tops: DeviceAddress,
     pub heads: usize,
@@ -91,23 +89,17 @@ impl Hy4Kernels {
         window: usize,
     ) -> Result<usize, Hy4Error> {
         need("sinks", sinks.len(), a.heads)?;
-        if a.pass_rows > NARROW_ROWS
-            && window == WINDOW
-            && caches.format == RowFormat::Half
-            && a.window_from == DeviceAddress::from_raw(0)
-        {
+        if a.pass_rows > NARROW_ROWS && window == WINDOW && caches.format == RowFormat::Half {
             self.attend_wide(stream, a, caches, sinks)?;
             return Ok(1);
         }
         let splits = splits(a.pass_rows, window > 0);
-        // How many keys an image's window has is on the device.
-        let known = window == 0 || a.window_from == DeviceAddress::from_raw(0);
         let longest = if window > 0 {
             window
         } else {
             (PICKS + 1) * POOL
         };
-        if a.pass_rows <= NARROW_ROWS && known && longest <= splits * ONCE_KEYS {
+        if a.pass_rows <= NARROW_ROWS && longest <= splits * ONCE_KEYS {
             self.attend_once(stream, a, caches, sinks, window, splits)?;
             return Ok(splits);
         }
@@ -123,7 +115,6 @@ impl Hy4Kernels {
             .arg(&a.table)
             .arg(&caches.slots)
             .arg(&a.picks)
-            .arg(&a.window_from)
             .arg(sinks)
             .arg(&a.out)
             .arg(&a.tops)

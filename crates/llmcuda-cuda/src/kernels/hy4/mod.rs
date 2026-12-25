@@ -3,10 +3,10 @@
 //!
 //! Every layer keeps one row a position, [`ROW`] wide, that all query heads
 //! read for their keys and their values. A window layer reads the last
-//! [`WINDOW`] positions, of rotary time ([`window_starts`]); a sparse one its own pool of [`POOL`] and the
-//! [`PICKS`] complete pools before it that an indexer scores best. The
-//! references are `llmcuda_kernels::hy4`, whose module documentation has the
-//! model.
+//! [`WINDOW`] positions, an image's among them like any others; a sparse one
+//! its own pool of [`POOL`] and the [`PICKS`] complete pools before it that an
+//! indexer scores best. The references are `llmcuda_kernels::hy4`, whose
+//! module documentation has the model.
 //!
 //! What a caller holds:
 //!
@@ -60,7 +60,7 @@ pub use layer::{
     AttentionOutput, Hy4Limits, Hy4Scratch, IndexerInputs, IndexerWeights, LayerCaches,
     LayerWeights, PassView, Reads,
 };
-pub use pass::{Pass, RUN_ROWS, Segment, window_starts};
+pub use pass::{Pass, RUN_ROWS, Segment};
 
 use crate::dev::DriverError;
 

@@ -7,8 +7,8 @@ use llmcuda_backend::Backend;
 use llmcuda_cuda::device::{DeviceInfo, driver_available};
 use llmcuda_cuda::kernels::hy4::{
     AttentionOutput, HeadStack, Hy4Kernels, Hy4Limits, Hy4Scratch, IndexerInputs, IndexerWeights,
-    LayerCaches, LayerWeights, OPEN_RING_BYTES, Pass, PassView, RowFormat, Segment, Slot, WINDOW,
-    pool_key_bytes, slot_table, window_starts,
+    LayerCaches, LayerWeights, OPEN_RING_BYTES, Pass, PassView, RowFormat, Segment, Slot,
+    pool_key_bytes, slot_table,
 };
 use llmcuda_cuda::{Cuda, Rank};
 use llmcuda_kernels::hy4 as reference;
@@ -275,8 +275,6 @@ pub struct DevicePass {
     pub q: CudaSlice<f32>,
     pub kv: CudaSlice<f32>,
     pub index: [CudaSlice<f32>; 3],
-    /// Where a window's start is not its length back, as past an image.
-    pub window_from: Option<CudaSlice<i32>>,
 }
 
 impl DevicePass {
@@ -306,17 +304,6 @@ impl DevicePass {
             .flat_map(|&(x, _, start, rows)| &x.positions[start..start + rows])
             .flat_map(|p| [p.t as i32, p.h as i32, p.w as i32])
             .collect();
-        let window_from: Vec<i32> = takes
-            .iter()
-            .flat_map(|&(x, _, start, rows)| {
-                let times: Vec<u32> = x.positions.iter().map(|p| p.t).collect();
-                window_starts(&times, start, rows)
-            })
-            .collect();
-        let plain = takes.iter().flat_map(|&(_, _, start, rows)| {
-            (start..start + rows).map(|p| (p + 1).saturating_sub(WINDOW) as i32)
-        });
-        let plain = plain.eq(window_from.iter().copied());
         let rows = pass.rows();
         let turns = || Cuda::alloc_zeros::<f32>(&rig.stream, rows * 64).expect("turns");
         let (mut sparse_turns, mut window_turns) = (turns(), turns());
@@ -331,7 +318,6 @@ impl DevicePass {
             .expect("turns");
         Self {
             table: rig.up(pass.table()),
-            window_from: (!plain).then(|| rig.up(&window_from)),
             pass,
             sparse_turns,
             window_turns,
@@ -347,9 +333,7 @@ impl DevicePass {
 
     pub fn view(&self) -> PassView<'_> {
         let turns = (&self.sparse_turns, &self.window_turns);
-        let mut view = PassView::new(&self.pass, &self.table, turns.0, turns.1);
-        view.window_from = self.window_from.as_ref();
-        view
+        PassView::new(&self.pass, &self.table, turns.0, turns.1)
     }
 
     pub fn indexer(&self) -> IndexerInputs<'_> {
@@ -488,10 +472,6 @@ impl Layer {
         }
     }
 }
-
-/// Most positions a window layer's row of these inputs reads: an image of 42
-/// tokens lies in seven of rotary time.
-pub const REACH: usize = 512 + 42 - 7;
 
 pub fn limits(rows: usize, heads: usize, positions: usize) -> Hy4Limits {
     Hy4Limits {

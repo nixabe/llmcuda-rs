@@ -34,10 +34,6 @@ pub struct PassView<'a> {
     pub pools: usize,
     /// [`Pass::longest`].
     pub longest: usize,
-    /// `[rows]`, the first position a window layer reads
-    /// ([`window_starts`](super::window_starts)); `None` where that is
-    /// [`WINDOW`] positions back, as it is for text.
-    pub window_from: Option<&'a CudaSlice<i32>>,
     pub(super) runs: Runs,
 }
 
@@ -56,7 +52,6 @@ impl<'a> PassView<'a> {
             window_turns,
             pools: pass.pools(),
             longest: pass.longest(),
-            window_from: None,
             runs: pass.runs,
         }
     }
@@ -300,13 +295,8 @@ impl Hy4Kernels {
             window: WINDOW,
             turns,
         };
-        // An image's window is longer than it is in positions.
-        let runs = match pass.window_from {
-            None => pass.runs,
-            Some(_) => Runs::default(),
-        };
         let mut from = 0;
-        for run in runs.of(RUN_ROWS) {
+        for run in pass.runs.of(RUN_ROWS) {
             self.read(
                 stream,
                 pass,
@@ -501,13 +491,6 @@ impl Hy4Kernels {
             turns: Cuda::address(reads.turns, stream).element::<f32>(run.start * ROPE),
             table: Cuda::address(pass.table, stream).element::<i32>(run.start * 4),
             picks: Cuda::address(&scratch.picks, stream).element::<i32>(run.start * PICKS),
-            window_from: match pass.window_from {
-                Some(from) => {
-                    need("window starts", from.len(), pass.rows)?;
-                    Cuda::address(from, stream).element::<i32>(run.start)
-                }
-                None => DeviceAddress::from_raw(0),
-            },
             out: Cuda::address(&scratch.latent, stream),
             tops: Cuda::address(&scratch.tops, stream),
             heads,

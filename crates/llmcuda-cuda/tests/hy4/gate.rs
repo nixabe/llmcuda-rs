@@ -137,13 +137,12 @@ pub fn against_reference(
         .collect();
     let keys = |p: usize| match layer.sparse {
         true => reference::sparse_keys(p, &picks[p - start]),
-        false => reference::window_keys(&x.positions, p).collect(),
+        false => reference::window_keys(p).collect(),
     };
     let (k_b, v_b) = (rounded(&w.k_b.1), rounded(&w.v_b.1));
     // A long run of a window layer has its keys and values in binary16, not
     // its absorbed queries nor what the heads read.
-    let text = |p: usize| keys(p).len() == WINDOW.min(p + 1);
-    let unfolds = !layer.sparse && rows >= RUN_ROWS && (start..n).all(text);
+    let unfolds = !layer.sparse && rows >= RUN_ROWS;
     let first = (start + 1).saturating_sub(WINDOW);
     let unfolded: Vec<reference::Unfolded> = if unfolds {
         let row = |p: usize| if layer.ring > 0 { p % layer.ring } else { p };

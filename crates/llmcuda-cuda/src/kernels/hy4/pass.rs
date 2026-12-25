@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use super::{PICKS, POOL, WINDOW};
+use super::{PICKS, POOL};
 
 /// Consecutive positions of one sequence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,26 +15,8 @@ pub struct Segment {
     pub rows: u32,
 }
 
-/// The first position each of `rows` rows from `start` reads in a window
-/// layer, from the rotary times of the sequence's positions up to the last of
-/// them.
-///
-/// The window is one of rotary time: a row reads what lies less than
-/// [`WINDOW`] before it. For text that is as many positions. An image's
-/// tokens share one time, and the time after it is the larger of its sides
-/// on, so a window over an image reaches further back
-/// (`llama_hparams::is_masked_swa` over the cells' first position plane).
-pub fn window_starts(times: &[u32], start: usize, rows: usize) -> Vec<i32> {
-    let times = &times[..start + rows];
-    times[start..]
-        .iter()
-        .map(|&at| times.partition_point(|&t| t as usize + WINDOW <= at as usize) as i32)
-        .collect()
-}
-
 /// Fewest rows of a sequence that a window layer reads out of the latent:
-/// they pay for the 512 keys before them as well. A pass with an image in a
-/// window has none that are.
+/// they pay for the 512 keys before them as well.
 pub const RUN_ROWS: usize = 448;
 /// Fewest rows of a sequence that a sparse layer of many pools picks for by
 /// way of int8: the pools are read and written once for them.

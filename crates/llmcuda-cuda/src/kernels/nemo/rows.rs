@@ -131,8 +131,11 @@ pub const DELTA_VALUE: usize = 64;
 pub const DELTA_STEPS: usize = 3;
 /// Floats a token leaves a head after the convolution. Mirrors `ND_REC`.
 pub const DELTA_RECORD: usize = DELTA_KEY + DELTA_STEPS * (DELTA_KEY + DELTA_VALUE);
-/// Warps a block of the scan; four columns a warp.
-const SCAN_WARPS: usize = 2;
+/// What the scan has beside a record: `ND_GATE`.
+const DELTA_GATES: usize = 12;
+/// Columns of a head's state that a block of the scan has. Mirrors
+/// `ND_COLS`.
+const SCAN_COLS: usize = 8;
 /// Rows of a head that a block of the convolution walks down. Mirrors
 /// `ND_RUN`.
 const CONV_RUN: usize = 16;
@@ -316,10 +319,10 @@ impl NemoKernels {
         Ok(())
     }
 
-    /// Floats [`Self::delta`] works in for `rows` rows: a record and four
-    /// gates a head of each.
+    /// Floats [`Self::delta`] works in for `rows` rows: a record a head of
+    /// each, and its gates and products of keys.
     pub fn delta_workspace(rows: usize, heads: usize) -> usize {
-        rows * heads * (DELTA_RECORD + 4)
+        rows * heads * (DELTA_RECORD + DELTA_GATES)
     }
 
     /// The recurrent layer from its projections to its output projection's
@@ -400,10 +403,9 @@ impl NemoKernels {
             .arg(&mut *out)
             .arg(&heads_i)
             .arg(&rows_i);
-        let blocks = DELTA_VALUE / (4 * SCAN_WARPS);
-        // SAFETY: a lane its own rows of a column of the state; every
-        // length checked above.
-        unsafe { l.launch(cfg((heads, blocks, 1), 32 * SCAN_WARPS as u32, 0)) }?;
+        // SAFETY: a block its own columns of the state; every length checked
+        // above.
+        unsafe { l.launch(cfg((heads, DELTA_VALUE / SCAN_COLS, 1), 32, 0)) }?;
         Ok(())
     }
 

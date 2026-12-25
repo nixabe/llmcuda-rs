@@ -8,13 +8,16 @@
 #define ND_V 64
 #define ND_R 3
 #define ND_REC (ND_K + ND_R * (ND_K + ND_V))  // a head's floats a token
+#define ND_GATE 12                            // and what the scan has beside them
 
 // silu(conv(x)) for every channel of one head, its query and keys
 // L2-normalized, as the scan reads them: `mixed[head][row]` holds the query,
-// the keys by step, the values by step. And what the scan scales by, once a
-// head of a row: `gates[head][row]` is the state's decay
-// `exp(softplus(alpha + dt) * a)` and each step's rate `sigmoid(beta)`.
-// `floor` bounds the log decay when it is negative.
+// the keys by step, the values by step. And what every column of the scan
+// wants alike, in `gates[head][row]`, three fours: the state's decay
+// `exp(softplus(alpha + dt) * a)` and each step's rate `sigmoid(beta)`; the
+// products of the first key and the second, the first and the third, the
+// second and the third; those of the query and each key. `floor` bounds the
+// log decay when it is negative.
 //
 // The projections come apart as they were computed: `q` `[rows][heads *
 // ND_K]`, `k` `[rows][ND_R * heads * ND_K]` and `v` alike, a step's heads
@@ -24,8 +27,9 @@
 //
 // A block walks down ND_RUN rows with the last three in registers, so that a
 // row is loaded once and the weights once a run; the next row is on its way
-// while one is worked. grid: (heads, ceil(rows / ND_RUN)); block: six warps,
-// the query, a key each, two values, one value.
+// while one is worked. The query and the keys meet in shared memory, a row at
+// a time in two buffers by turns. grid: (heads, ceil(rows / ND_RUN)); block:
+// six warps, the query, a key each, two values, one value.
 #define ND_RUN 16
 extern "C" __global__ void __launch_bounds__(192) nemo_conv(
     const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
@@ -33,6 +37,7 @@ extern "C" __global__ void __launch_bounds__(192) nemo_conv(
     const float* __restrict__ alpha, const float* __restrict__ beta, const float* __restrict__ dt,
     const float* __restrict__ a, float* __restrict__ mixed, float* __restrict__ gates, int heads,
     int rows, float floor) {
+    __shared__ __align__(16) float4 unit[2][1 + ND_R][32];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int head = blockIdx.x, first = blockIdx.y * ND_RUN, end = min(first + ND_RUN, rows);
     const int qn = heads * ND_K, kn = ND_R * heads * ND_K, vn = ND_R * heads * ND_V;
@@ -59,7 +64,7 @@ extern "C" __global__ void __launch_bounds__(192) nemo_conv(
 #pragma unroll
                 for (int i = 0; i < ND_R; ++i)
                     rate[i] = 1.0f / (1.0f + expf(-beta[((long long)r * ND_R + i) * heads + head]));
-                ((float4*)gates)[(long long)head * rows + r] =
+                *(float4*)(gates + ((long long)head * rows + r) * ND_GATE) =
                     make_float4(expf(g), rate[0], rate[1], rate[2]);
             }
             return;
@@ -99,6 +104,32 @@ extern "C" __global__ void __launch_bounds__(192) nemo_conv(
             for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffff, sq, o);
             const float scale = rsqrtf(sq + 1e-6f);
             y = make_float4(y.x * scale, y.y * scale, y.z * scale, y.w * scale);
+            unit[r & 1][warp][lane] = y;
+        }
+        // A buffer is written again only past the next row's barrier, which
+        // is behind what reads it here.
+        __syncthreads();
+        if (warp < ND_R) {
+            float p[ND_R] = {};
+#pragma unroll
+            for (int j = 1; j <= ND_R; ++j) {
+                if (j <= warp) continue;
+                const float4 o = unit[r & 1][j][lane];
+                float v = __fmul_rn(y.x, o.x);
+                v = __fmaf_rn(y.y, o.y, v);
+                v = __fmaf_rn(y.z, o.z, v);
+                p[j - 1] = __fmaf_rn(y.w, o.w, v);
+            }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1)
+#pragma unroll
+                for (int j = 0; j < ND_R; ++j) p[j] += __shfl_xor_sync(0xffffffff, p[j], o);
+            if (lane == 0) {
+                float* to = gates + ((long long)head * rows + r) * ND_GATE;
+                if (warp == 0) *(float4*)(to + 8) = make_float4(p[0], p[1], p[2], 0.0f);
+                if (warp == 1) *(float2*)(to + 4) = make_float2(p[1], p[2]);
+                if (warp == 2) *(float2*)(to + 6) = make_float2(p[2], 0.0f);
+            }
         }
         *out = y;
         out += ND_REC / 4;
@@ -135,101 +166,120 @@ extern "C" __global__ void nemo_carry(const float* __restrict__ q, const float* 
 // step's rate, and is read by the query after the last.
 //
 // `state` is `[heads][ND_V][ND_K]`: a column of values never meets another,
-// so a warp carries four of them in registers, eight lanes each, through
-// the whole pass (llama.cpp's `gated_delta_net_cuda`, `ggml-cuda/
-// gated_delta_net.cu`, whose columns are 128 and whose tokens are steps).
-// `mixed` and `gates` are `nemo_conv`'s, `out` `[rows][heads][ND_V]`.
+// so a warp carries ND_COLS of them in registers through the whole pass
+// (llama.cpp's `gated_delta_net_cuda`, `ggml-cuda/gated_delta_net.cu`, whose
+// columns are 128 and whose tokens are steps). `mixed` and `gates` are
+// `nemo_conv`'s, `out` `[rows][heads][ND_V]`.
 //
-// What a token reads depends on nothing before it, and its steps on each
-// other: a token's record is asked for while the one before it is worked,
-// or every step would wait for memory with nothing to do.
-// grid: (heads, ND_V / (4 * warps)).
-#define ND_COLS 4                  // columns a warp
-#define ND_LANES (32 / ND_COLS)    // lanes a column
-#define ND_PER (ND_K / ND_LANES)   // rows of a column a lane holds
-__device__ __forceinline__ float nd_col_sum(float v) {
-#pragma unroll
-    for (int o = ND_LANES / 2; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o);
-    return v;
-}
-// What a lane reads of a token: its rows of the query and the keys, its
-// column's values, and the gates.
+// A step's product is with the state its predecessors left, which is the
+// decayed one and their corrections along their keys. So a token takes its
+// three keys' products, and its query's, with the state as it finds it, all
+// at once, and puts the corrections in through the products of the keys
+// themselves: one sum over the lanes to wait for where there were four, one
+// after another. There are fewer warps than would hide a wait.
+//
+// What a token reads depends on nothing before it: a token's record is asked
+// for while the one before it is worked. A lane holds the same
+// four rows of every column its warp has, so a warp reads a token's keys once
+// and not once a column. Slot `c` of lane `l` is column `c ^ (l / ND_TEAM)`:
+// what a lane sends to be summed is then what the other one keeps, and a
+// column's sums end in a team of its own.
+// grid: (heads, ND_V / ND_COLS); block: a warp.
+#define ND_COLS 8                // columns a warp
+#define ND_TEAM (32 / ND_COLS)   // lanes that correct one of them
+// What a lane reads of a token: its rows of the keys and, behind them, the
+// query, the values of its team's column, and the gates.
 struct NdToken {
-    float4 q[ND_PER / 4], k[ND_R][ND_PER / 4], gate;
+    float4 x[ND_R + 1], gate, keys, read;
     float v[ND_R];
-    __device__ __forceinline__ void load(const float* rec, const float* g, int l, int col) {
-        const float4* at = (const float4*)rec + l;
+    __device__ __forceinline__ void load(const float* rec, const float* g, int lane, int col) {
 #pragma unroll
-        for (int i = 0; i < ND_PER / 4; ++i) q[i] = at[8 * i];
+        for (int s = 0; s <= ND_R; ++s)
+            x[s] = ((const float4*)rec)[(s < ND_R ? 1 + s : 0) * (ND_K / 4) + lane];
 #pragma unroll
-        for (int s = 0; s < ND_R; ++s) {
-#pragma unroll
-            for (int i = 0; i < ND_PER / 4; ++i) k[s][i] = at[ND_K / 4 * (1 + s) + 8 * i];
-            v[s] = rec[ND_K * (1 + ND_R) + s * ND_V + col];
-        }
-        gate = *(const float4*)g;
+        for (int s = 0; s < ND_R; ++s) v[s] = rec[ND_K * (1 + ND_R) + s * ND_V + col];
+        gate = ((const float4*)g)[0];
+        keys = ((const float4*)g)[1];
+        read = ((const float4*)g)[2];
     }
 };
-extern "C" __global__ void __launch_bounds__(128) nemo_scan(
+extern "C" __global__ void __launch_bounds__(256) nemo_scan(
     const float* __restrict__ mixed, const float* __restrict__ gates, float* __restrict__ state,
     float* __restrict__ out, int heads, int rows) {
-    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    const int head = blockIdx.x;
-    const int col = (blockIdx.y * (blockDim.x >> 5) + warp) * ND_COLS + lane / ND_LANES;
-    const int l = lane % ND_LANES;
-    // A lane's rows are its fours of every 32: whole float4 loads.
-    float4* st = (float4*)(state + ((long long)head * ND_V + col) * ND_K) + l;
-    float4 s[ND_PER / 4];
+    const int lane = threadIdx.x, head = blockIdx.x, team = lane / ND_TEAM;
+    const int first = blockIdx.y * ND_COLS, col = first + team;
+    float4* st = (float4*)(state + ((long long)head * ND_V + first) * ND_K) + lane;
+    float4 s[ND_COLS];
 #pragma unroll
-    for (int i = 0; i < ND_PER / 4; ++i) s[i] = st[8 * i];
+    for (int c = 0; c < ND_COLS; ++c) s[c] = st[(c ^ team) * (ND_K / 4)];
     const float* rec = mixed + (long long)head * rows * ND_REC;
-    const float* gate = gates + (long long)head * rows * 4;
+    const float* gate = gates + (long long)head * rows * ND_GATE;
     const float unit = 1.0f / sqrtf((float)ND_K);
     NdToken now, next;
-    next.load(rec, gate, l, col);
+    next.load(rec, gate, lane, col);
     for (int t = 0; t < rows; ++t) {
         now = next;
         rec += ND_REC;
-        gate += 4;
-        if (t + 1 < rows) next.load(rec, gate, l, col);
+        gate += ND_GATE;
+        if (t + 1 < rows) next.load(rec, gate, lane, col);
+        // The products with each key, and the query's.
+        float p[ND_COLS][ND_R + 1];
 #pragma unroll
-        for (int step = 0; step < ND_R; ++step) {
-            const float4(&k)[ND_PER / 4] = now.k[step];
-            const float rate = step == 0 ? now.gate.y : step == 1 ? now.gate.z : now.gate.w;
-            float dot = 0.0f;
+        for (int c = 0; c < ND_COLS; ++c)
 #pragma unroll
-            for (int i = 0; i < ND_PER / 4; ++i) {
-                dot = __fmaf_rn(s[i].x, k[i].x, dot);
-                dot = __fmaf_rn(s[i].y, k[i].y, dot);
-                dot = __fmaf_rn(s[i].z, k[i].z, dot);
-                dot = __fmaf_rn(s[i].w, k[i].w, dot);
-            }
-            dot = nd_col_sum(dot);
-            // The first step's correction is of the decayed state.
-            const float g = now.gate.x;
-            const float delta = (now.v[step] - (step == 0 ? g * dot : dot)) * rate;
+            for (int j = 0; j <= ND_R; ++j) p[c][j] = __fmul_rn(s[c].x, now.x[j].x);
 #pragma unroll
-            for (int i = 0; i < ND_PER / 4; ++i) {
-                if (step == 0) s[i] = make_float4(g * s[i].x, g * s[i].y, g * s[i].z, g * s[i].w);
-                s[i].x = __fmaf_rn(k[i].x, delta, s[i].x);
-                s[i].y = __fmaf_rn(k[i].y, delta, s[i].y);
-                s[i].z = __fmaf_rn(k[i].z, delta, s[i].z);
-                s[i].w = __fmaf_rn(k[i].w, delta, s[i].w);
-            }
-        }
-        float o = 0.0f;
+        for (int c = 0; c < ND_COLS; ++c)
 #pragma unroll
-        for (int i = 0; i < ND_PER / 4; ++i) {
-            o = __fmaf_rn(s[i].x, now.q[i].x, o);
-            o = __fmaf_rn(s[i].y, now.q[i].y, o);
-            o = __fmaf_rn(s[i].z, now.q[i].z, o);
-            o = __fmaf_rn(s[i].w, now.q[i].w, o);
-        }
-        o = nd_col_sum(o);
-        if (l == 0) out[((long long)t * heads + head) * ND_V + col] = o * unit;
+            for (int j = 0; j <= ND_R; ++j) p[c][j] = __fmaf_rn(s[c].y, now.x[j].y, p[c][j]);
+#pragma unroll
+        for (int c = 0; c < ND_COLS; ++c)
+#pragma unroll
+            for (int j = 0; j <= ND_R; ++j) p[c][j] = __fmaf_rn(s[c].z, now.x[j].z, p[c][j]);
+#pragma unroll
+        for (int c = 0; c < ND_COLS; ++c)
+#pragma unroll
+            for (int j = 0; j <= ND_R; ++j) p[c][j] = __fmaf_rn(s[c].w, now.x[j].w, p[c][j]);
+#pragma unroll
+        for (int n = ND_COLS / 2; n > 0; n >>= 1)
+#pragma unroll
+            for (int c = 0; c < n; ++c)
+#pragma unroll
+                for (int j = 0; j <= ND_R; ++j)
+                    p[c][j] += __shfl_xor_sync(0xffffffff, p[n + c][j], n * ND_TEAM);
+#pragma unroll
+        for (int o = ND_TEAM / 2; o > 0; o >>= 1)
+#pragma unroll
+            for (int j = 0; j <= ND_R; ++j) p[0][j] += __shfl_xor_sync(0xffffffff, p[0][j], o);
+        const float g = now.gate.x;
+        float d[ND_COLS][ND_R];
+        d[0][0] = (now.v[0] - g * p[0][0]) * now.gate.y;
+        d[0][1] = (now.v[1] - __fmaf_rn(now.keys.x, d[0][0], g * p[0][1])) * now.gate.z;
+        const float seen =
+            __fmaf_rn(now.keys.z, d[0][1], __fmaf_rn(now.keys.y, d[0][0], g * p[0][2]));
+        d[0][2] = (now.v[2] - seen) * now.gate.w;
+        float o = __fmaf_rn(now.read.x, d[0][0], g * p[0][3]);
+        o = __fmaf_rn(now.read.y, d[0][1], o);
+        o = __fmaf_rn(now.read.z, d[0][2], o);
+        if (lane % ND_TEAM == 0) out[((long long)t * heads + head) * ND_V + col] = o * unit;
+#pragma unroll
+        for (int c = 1; c < ND_COLS; ++c)
+#pragma unroll
+            for (int j = 0; j < ND_R; ++j)
+                d[c][j] = __shfl_xor_sync(0xffffffff, d[0][j], c * ND_TEAM);
+#pragma unroll
+        for (int c = 0; c < ND_COLS; ++c)
+            s[c] = make_float4(g * s[c].x, g * s[c].y, g * s[c].z, g * s[c].w);
+#pragma unroll
+        for (int j = 0; j < ND_R; ++j)
+#pragma unroll
+            for (int c = 0; c < ND_COLS; ++c)
+                s[c] = make_float4(
+                    __fmaf_rn(now.x[j].x, d[c][j], s[c].x), __fmaf_rn(now.x[j].y, d[c][j], s[c].y),
+                    __fmaf_rn(now.x[j].z, d[c][j], s[c].z), __fmaf_rn(now.x[j].w, d[c][j], s[c].w));
     }
 #pragma unroll
-    for (int i = 0; i < ND_PER / 4; ++i) st[8 * i] = s[i];
+    for (int c = 0; c < ND_COLS; ++c) st[(c ^ team) * (ND_K / 4)] = s[c];
 }
 
 // rms_norm(out * silu(gate), norm, eps) a head: the output projection's

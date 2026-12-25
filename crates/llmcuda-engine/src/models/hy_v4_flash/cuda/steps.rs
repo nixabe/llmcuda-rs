@@ -276,17 +276,15 @@ impl Card<'_> {
             None => attention.window_layer(stream, &view, caches, &weights, q, kv, &mut s.hy, out),
             Some(ix) => {
                 let heads = self.hy.indexer_heads as usize;
-                trunk
-                    .gemv_float(
-                        stream,
-                        &ix.head_weights,
-                        &s.x.full,
-                        &mut s.index_weights,
-                        heads,
-                        self.hidden,
-                        rows,
-                    )
-                    .map_err(err)?;
+                kernels.multiply_floats(
+                    stream,
+                    &ix.head_weights,
+                    &s.x,
+                    &mut s.index_weights,
+                    &mut s.partial,
+                    (heads, self.hidden),
+                    rows,
+                )?;
                 attention.sparse_layer(
                     stream,
                     &view,
@@ -345,17 +343,15 @@ impl Card<'_> {
             Some(r) => {
                 let experts = kernels.experts.shape();
                 let (n, k) = (experts.num_experts, experts.top_k);
-                trunk
-                    .gemv_float(
-                        stream,
-                        &r.router,
-                        &s.x.full,
-                        &mut s.logits,
-                        n,
-                        self.hidden,
-                        rows,
-                    )
-                    .map_err(err)?;
+                kernels.multiply_floats(
+                    stream,
+                    &r.router,
+                    &s.x,
+                    &mut s.logits,
+                    &mut s.partial,
+                    (n, self.hidden),
+                    rows,
+                )?;
                 trunk
                     .route(
                         stream,

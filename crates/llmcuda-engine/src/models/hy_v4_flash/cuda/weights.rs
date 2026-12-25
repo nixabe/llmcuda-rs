@@ -59,7 +59,7 @@ pub(super) struct AttnWeights {
 pub(super) struct IndexerWeights {
     pub k: Dense,
     pub q_b: Dense,
-    /// `[heads][hidden]` fp32.
+    /// `[heads][hidden]`.
     pub head_weights: Floats,
     /// The key side's small tensors end to end
     /// ([`llmcuda_cuda::kernels::hy4::IndexerWeights`]).
@@ -79,7 +79,7 @@ pub(super) struct FfnWeights {
 }
 
 pub(super) struct RoutedWeights {
-    /// `[experts][hidden]` fp32.
+    /// `[experts][hidden]`.
     pub router: Floats,
     pub bias: CudaSlice<f32>,
     /// The hidden width to the experts' latent one.
@@ -104,6 +104,15 @@ fn gate_bytes(gate: &Gate) -> usize {
 }
 
 impl LayerWeights {
+    /// Whether one of the matrices of floats is in fp32, whose products are
+    /// the GEMV's at any width.
+    pub fn has_fp32_matrix(&self) -> bool {
+        let head_weights = self.attn.indexer.as_ref().map(|ix| &ix.head_weights);
+        let router = self.ffn.routed.as_ref().map(|r| &r.router);
+        let mut both = head_weights.into_iter().chain(router);
+        both.any(|w| matches!(w, Floats::Full(_)))
+    }
+
     /// Device bytes held.
     pub fn bytes(&self) -> usize {
         let a = &self.attn;

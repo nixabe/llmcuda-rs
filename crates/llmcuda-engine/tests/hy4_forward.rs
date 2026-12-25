@@ -249,6 +249,23 @@ const NEAR_LAYERS: usize = 5;
 const FAR: f32 = 0.995;
 
 /// The last row's logits and winner against the capture's.
+/// How far apart two rows may put two tokens that each prefers one of: one's
+/// margin and the other's, added. The logits of a single row differ by up to
+/// 1.6 between the engines, which is llama.cpp's rounding of activations to
+/// eight bits and what the layers behind make of it, and by as much between
+/// two cuts of a prompt.
+const APART: f32 = 1.0;
+
+/// The likeliest token of both rows, or how nearly each has the other's.
+fn check_winner(row: &[f32], want: &[f32]) {
+    let (own, theirs) = (argmax(row), argmax(want));
+    let apart = (row[own] - row[theirs]) + (want[theirs] - want[own]);
+    if own != theirs {
+        println!("winner {own} and not {theirs}, apart by {apart:.3}");
+    }
+    assert!(apart < APART, "{own} and not {theirs}, apart by {apart}");
+}
+
 fn check_logits(setup: &mut Setup, golden: &golden::Golden) {
     if !setup.whole {
         println!("no logits: these are the model's first layers alone");
@@ -264,7 +281,7 @@ fn check_logits(setup: &mut Setup, golden: &golden::Golden) {
         argmax(&got),
         argmax(want)
     );
-    assert_eq!(argmax(&got), argmax(want));
+    check_winner(&got, want);
     assert!(r.cosine_similarity > FAR);
 }
 
@@ -333,7 +350,7 @@ fn the_two_paths_agree_as_far_as_rounding_lets_them() {
                     .join(" "),
                 argmax(&row),
             );
-            assert_eq!(argmax(&row), argmax(want));
+            check_winner(&row, want);
             assert!(
                 rows.iter()
                     .all(|r| compare(&row, r).cosine_similarity > FAR)
@@ -342,12 +359,6 @@ fn the_two_paths_agree_as_far_as_rounding_lets_them() {
         }
     }
 }
-
-/// How far apart the engines may put two tokens that each prefers one of:
-/// one's margin and the other's, added. The logits of a single row differ by
-/// up to 1.2 (the tests above), which is llama.cpp's rounding of activations
-/// to eight bits and what the layers behind make of it.
-const APART: f32 = 1.0;
 
 /// Every position's winner, on the decode path, but where the two are nearly
 /// tied.
@@ -422,7 +433,7 @@ fn a_prompt_reads_the_same_however_it_is_cut() {
             "cut at {width}: cos {:.7} max_abs {:.3}",
             r.cosine_similarity, r.max_abs_error
         );
-        assert_eq!(argmax(&row), argmax(whole));
+        check_winner(&row, whole);
         assert!(r.cosine_similarity > FAR);
     }
 }

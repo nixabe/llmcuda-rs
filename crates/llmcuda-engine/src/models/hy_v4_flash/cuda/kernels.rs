@@ -6,7 +6,7 @@ use cudarc::driver::{CudaSlice, CudaStream};
 use llmcuda_cuda::comm::Rank;
 use llmcuda_cuda::kernels::hgemm::{HalfWeight, HgemmKernels};
 use llmcuda_cuda::kernels::hy4::Hy4Kernels;
-use llmcuda_cuda::kernels::hy4_trunk::{GEMV_MAX_ROWS, Input, Run, TrunkKernels};
+use llmcuda_cuda::kernels::hy4_trunk::{Floats, GEMV_MAX_ROWS, Input, Run, TrunkKernels};
 use llmcuda_cuda::kernels::lm_head::{LmHeadGeometry, LmHeadKernels};
 use llmcuda_cuda::kernels::moe_low::{LowActivation, LowExperts, LowFormats};
 use llmcuda_model::{Hy4Config, ModelConfig};
@@ -103,5 +103,37 @@ impl Kernels {
                 .map_err(err)?;
         }
         Ok(())
+    }
+
+    /// `to[row] = w x[row]` of a matrix of floats, `n` by `k`: on the GEMV
+    /// for a pass of a few rows, and for one in fp32; on the tensor cores for
+    /// a wider pass by one in bf16, whose values binary16 has.
+    #[allow(clippy::too_many_arguments)]
+    pub fn multiply_floats(
+        &self,
+        stream: &Arc<CudaStream>,
+        w: &Floats,
+        x: &Acts,
+        to: &mut CudaSlice<f32>,
+        partial: &mut CudaSlice<f32>,
+        (n, k): (usize, usize),
+        rows: usize,
+    ) -> Res<()> {
+        match *w {
+            Floats::Brain {
+                ref bytes,
+                exponent,
+            } if rows > GEMV_MAX_ROWS => {
+                let weight = HalfWeight::Bf16 { bytes, exponent };
+                let partial = Some(partial);
+                self.gemm
+                    .gemm(stream, weight, &x.half, to, partial, rows, n, k, n, false)
+                    .map_err(err)
+            }
+            _ => {
+                let done = self.trunk.gemv_float(stream, w, &x.full, to, n, k, rows);
+                done.map_err(err)
+            }
+        }
     }
 }

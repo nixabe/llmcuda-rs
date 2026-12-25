@@ -236,7 +236,7 @@ fn the_router_product_matches_at_every_width() {
     let brain: Vec<f32> = full.iter().map(upper).collect();
     for (w, is_brain) in [(full, false), (brain, true)] {
         let wd = Floats::upload(&r.stream, &w).unwrap();
-        assert_eq!(matches!(wd, Floats::Brain(_)), is_brain);
+        assert_eq!(matches!(wd, Floats::Brain { .. }), is_brain);
         assert_eq!(wd.bytes(), w.len() * if is_brain { 2 } else { 4 });
         for t in [1usize, 7, 8, 33] {
             let x = rng.vec_f32(t * k, -2.0, 2.0);

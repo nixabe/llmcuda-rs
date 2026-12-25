@@ -57,6 +57,8 @@ pub(super) struct Part {
     /// Positions of a sliding layer's ring.
     ring: usize,
     format: RowFormat,
+    /// Whether a layer has a matrix in fp32.
+    floats32: bool,
 }
 
 impl Part {
@@ -94,6 +96,7 @@ impl Part {
             config: Arc::clone(config),
             hy: Arc::clone(hy),
             kernels,
+            floats32: layers.iter().any(LayerWeights::has_fp32_matrix),
             layers,
             head,
             scratch,
@@ -168,6 +171,7 @@ impl Part {
             rank.comm.recv_prev(&mut up.streams, 0, state_len)?;
         }
 
+        up.x.always_full = self.floats32 || tap.is_some();
         let (slots, slots_each) = up.slots(stream, rank.comm.rank(), states)?;
         let mut card = Card {
             rank,

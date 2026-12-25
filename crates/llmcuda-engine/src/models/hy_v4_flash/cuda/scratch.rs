@@ -23,8 +23,8 @@ pub const MAX_OUTPUTS: usize = MAX_SEQUENCES;
 pub(super) struct Acts {
     pub full: CudaSlice<f32>,
     pub half: CudaSlice<u16>,
-    /// Whether `full` is for passes of every width, or only for narrow ones.
-    always_full: bool,
+    /// Whether a wide pass has `full` too, which has to have been made for it.
+    pub always_full: bool,
 }
 
 impl Acts {
@@ -37,7 +37,7 @@ impl Acts {
         })
     }
 
-    /// As [`Self::new`], with fp32 rows at any width for other readers.
+    /// As [`Self::new`], with room for fp32 rows at any width.
     fn with_full(stream: &Arc<CudaStream>, rows: usize, width: usize) -> Res<Self> {
         Ok(Self {
             full: zeros(stream, rows * width)?,
@@ -247,7 +247,7 @@ impl Scratch {
             latent: floats(w.latent)?,
             routed: floats(w.latent)?,
             low: kernels.experts.buffers(stream, rows).map_err(err)?,
-            partial: zeros(stream, kernels.partial_sums(rows, &w.shapes(hy)))?,
+            partial: zeros(stream, kernels.partial_sums(rows, &w.shapes(hy, experts)))?,
             outputs: zeros(stream, MAX_OUTPUTS * w.hidden)?,
             vocabulary: zeros(stream, MAX_OUTPUTS * vocab)?,
             best: BestScratch::new(stream, MAX_OUTPUTS).map_err(err)?,
@@ -298,7 +298,7 @@ impl Scratch {
 impl Widths {
     /// Rows and columns of the products a pass makes, for their partial
     /// sums.
-    fn shapes(&self, hy: &Hy4Config) -> Vec<(usize, usize)> {
+    fn shapes(&self, hy: &Hy4Config, experts: usize) -> Vec<(usize, usize)> {
         let q_rank = hy.q_rank as usize;
         vec![
             (q_rank, self.hidden),
@@ -312,6 +312,8 @@ impl Widths {
             (self.hidden, self.heads),
             (self.hidden, self.joined),
             (self.hidden, (2 * self.latent).next_multiple_of(COLUMNS)),
+            (experts, self.hidden),
+            (hy.indexer_heads as usize, self.hidden),
         ]
     }
 }

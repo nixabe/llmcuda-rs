@@ -6,6 +6,7 @@ use llmcuda_backend::{Backend, KernelLaunch, PushArg};
 
 use super::{Activations, Res, TrunkError, TrunkKernels, elementwise, grid, need};
 use crate::backend::Cuda;
+use crate::kernels::hgemm::bf16_half_exponent;
 use cudarc::driver::{CudaSlice, CudaStream};
 
 /// Most rows of activations [`TrunkKernels::gemv`] takes.
@@ -73,15 +74,24 @@ pub enum Floats {
     Full(CudaSlice<f32>),
     /// bf16, where that loses nothing. A converter writes a matrix that was
     /// trained in it as fp32, and half of what is then read is zeros.
-    Brain(CudaSlice<u16>),
+    Brain {
+        bytes: CudaSlice<u8>,
+        /// The power of two that brings the values into binary16's range
+        /// ([`bf16_half_exponent`]).
+        exponent: i32,
+    },
 }
 
 impl Floats {
     /// Upload `values` in the smaller form that has every one of them.
     pub fn upload(stream: &Arc<CudaStream>, values: &[f32]) -> Res<Self> {
         Ok(if values.iter().all(|v| v.to_bits() & 0xffff == 0) {
-            let upper: Vec<u16> = values.iter().map(|v| (v.to_bits() >> 16) as u16).collect();
-            Self::Brain(Cuda::upload(stream, &upper)?)
+            let upper = |v: &f32| ((v.to_bits() >> 16) as u16).to_le_bytes();
+            let bytes: Vec<u8> = values.iter().flat_map(upper).collect();
+            Self::Brain {
+                exponent: bf16_half_exponent(&bytes),
+                bytes: Cuda::upload(stream, &bytes)?,
+            }
         } else {
             Self::Full(Cuda::upload(stream, values)?)
         })
@@ -91,7 +101,7 @@ impl Floats {
     pub fn len(&self) -> usize {
         match self {
             Self::Full(b) => b.len(),
-            Self::Brain(b) => b.len(),
+            Self::Brain { bytes, .. } => bytes.len() / 2,
         }
     }
 
@@ -104,7 +114,7 @@ impl Floats {
     pub fn bytes(&self) -> usize {
         match self {
             Self::Full(b) => 4 * b.len(),
-            Self::Brain(b) => 2 * b.len(),
+            Self::Brain { bytes, .. } => bytes.len(),
         }
     }
 }
@@ -311,13 +321,13 @@ impl TrunkKernels {
         let (kernel, tile) = if positions == 1 { (0, 1) } else { (1, 8) };
         let kernels = match w {
             Floats::Full(_) => &self.gemv_f32,
-            Floats::Brain(_) => &self.gemv_bf16,
+            Floats::Brain { .. } => &self.gemv_bf16,
         };
         let (k_i, n_i, t_i) = (k as i32, rows as i32, positions as i32);
         let mut l = Cuda::launch(stream, &kernels[kernel]);
         match w {
             Floats::Full(b) => l.arg(b),
-            Floats::Brain(b) => l.arg(b),
+            Floats::Brain { bytes, .. } => l.arg(bytes),
         };
         l.arg(x).arg(out).arg(&k_i).arg(&n_i).arg(&t_i);
         // SAFETY: four warps of four rows a block, inside the lengths

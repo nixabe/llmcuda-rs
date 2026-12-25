@@ -555,6 +555,16 @@ Hy4.1-flash's attention kernels, ahead of its forward. The references are
 `LLMCUDA_HY4_MODEL` names the file's first shard (default:
 `models/Hy4.1-flash-GGUF/Hy4.1-flash-IQ3_S-00001-of-00002.gguf`).
 
+## Hy4.1-flash's drafter (DFly2.1)
+
+| Test | What it asserts | Needs |
+| --- | --- | --- |
+| `llmcuda-model` `dfly` unit tests | The released drafter's metadata is read; one value away from it, each of eleven others is refused | nothing |
+| `llmcuda-kernels` `hy4::dfly` unit tests | A shorter block is the beginning of a longer one, bits included; the target's state is added to three rows, each by its own gate; a token depends on the one before it | nothing |
+| `llmcuda-kernels` `dfly_golden` | The reference, on the converted GGUF, against `tools/oracle/dfly.py`: the publisher's safetensors in fp64, written from vLLM's code, over a synthetic target. In bf16 every stage to 4e-6 of its peak and every token; in Q8_0 to 5e-2 | `LLMCUDA_DFLY_GOLDEN_DIR` and `LLMCUDA_HY4_DRAFTER`; SKIPS without them |
+
+The drafter's GGUF is made by `tools/convert/hy4_dfly.py`.
+
 ## The low-bit routed experts (`moe_low`)
 
 The kernels are in `llmcuda-cuda` and so are their tests, which take the

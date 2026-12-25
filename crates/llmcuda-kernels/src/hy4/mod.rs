@@ -2,8 +2,9 @@
 //! device kernels are held to.
 //!
 //! Attention is here, and described below. The residual streams and their
-//! gates are [`streams`], the n-gram embedding [`engram`], and routing and
-//! the routed experts [`experts`]. Everything is fp32 over plain slices, one
+//! gates are [`streams`], the n-gram embedding [`engram`], routing and the
+//! routed experts [`experts`], and the drafter published with the model
+//! [`dfly`]. Everything is fp32 over plain slices, one
 //! position at a time, and each function names what of llama.cpp's graph it
 //! follows.
 //!
@@ -41,6 +42,7 @@
 //! sequence holds an image.
 
 mod attend;
+pub mod dfly;
 pub mod engram;
 pub mod experts;
 mod indexer;

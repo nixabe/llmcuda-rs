@@ -76,7 +76,7 @@ impl DflyConfig {
     /// Read the drafter and check it against the target it will draft for.
     pub fn from_gguf(file: &GgufFile, target: &ModelConfig) -> Result<Self, ConfigLoadError> {
         let m = Metadata(file);
-        m.text("general.architecture", ARCHITECTURE)?;
+        let c = Self::read(file)?;
         m.text("dfly.target_architecture", target.architecture)?;
         let Some(hy) = target.get::<Hy4Config>() else {
             return Err(Metadata::error(
@@ -84,48 +84,13 @@ impl DflyConfig {
                 "DFly drafts here for an hy_v4_flash target",
             ));
         };
-        m.text("dfly.fusion", "fuse012")?;
-        if !matches!(
-            file.get("dfly.sample_from_anchor"),
-            Some(GgufValue::Bool(true))
-        ) {
+        let sparse = |&l: &u32| l < target.num_layers && !hy.is_sliding(l);
+        if !c.target_layers.iter().all(sparse) {
             return Err(Metadata::error(
-                "dfly.sample_from_anchor",
-                "a block whose first row proposes nothing has no path here",
+                "dfly.target_layers",
+                "must be sparse layers of the target",
             ));
         }
-        let layers = file.get_i32_array("dfly.target_layers").ok_or_else(|| {
-            Metadata::error(
-                "dfly.target_layers",
-                "required i32 array missing or malformed",
-            )
-        })?;
-        let mut target_layers = Vec::with_capacity(layers.len());
-        for &layer in layers {
-            let of_target = u32::try_from(layer).ok().filter(|&l| {
-                l < target.num_layers && !hy.is_sliding(l) && !target_layers.contains(&l)
-            });
-            target_layers.push(of_target.ok_or_else(|| {
-                Metadata::error(
-                    "dfly.target_layers",
-                    "must be different sparse layers of the target",
-                )
-            })?);
-        }
-        let c = Self {
-            num_layers: m.positive("dfly.block_count")?,
-            hidden_size: m.positive("dfly.embedding_length")?,
-            heads: m.positive("dfly.attention.head_count")?,
-            q_rank: m.positive("dfly.attention.q_lora_rank")?,
-            ffn_size: m.positive("dfly.feed_forward_length")?,
-            rms_eps: m.float("dfly.attention.layer_norm_rms_epsilon")?,
-            target_layers,
-            block_size: m.positive("dfly.block_size")?,
-            correction_rank: m.positive("dfly.logit_correction.rank")?,
-            correction_ffn: m.positive("dfly.logit_correction.feed_forward_length")?,
-            mask_token: m.uint("tokenizer.ggml.mask_token_id")?,
-            vocab_size: m.positive("dfly.vocab_size")?,
-        };
         // It reads the target's cache rows with the target's rotations, so
         // these are not its own to choose.
         let attention = &target.attention;
@@ -151,6 +116,51 @@ impl DflyConfig {
                 "must be that of the target's sparse layers",
             ));
         }
+        Ok(c)
+    }
+
+    /// Read the drafter, whatever it drafts for.
+    pub fn read(file: &GgufFile) -> Result<Self, ConfigLoadError> {
+        let m = Metadata(file);
+        m.text("general.architecture", ARCHITECTURE)?;
+        m.text("dfly.fusion", "fuse012")?;
+        if !matches!(
+            file.get("dfly.sample_from_anchor"),
+            Some(GgufValue::Bool(true))
+        ) {
+            return Err(Metadata::error(
+                "dfly.sample_from_anchor",
+                "a block whose first row proposes nothing has no path here",
+            ));
+        }
+        let layers = file.get_i32_array("dfly.target_layers").ok_or_else(|| {
+            Metadata::error(
+                "dfly.target_layers",
+                "required i32 array missing or malformed",
+            )
+        })?;
+        let mut target_layers = Vec::with_capacity(layers.len());
+        for &layer in layers {
+            let new = u32::try_from(layer).ok();
+            let new = new.filter(|l| !target_layers.contains(l));
+            target_layers.push(
+                new.ok_or_else(|| Metadata::error("dfly.target_layers", "must be all different"))?,
+            );
+        }
+        let c = Self {
+            num_layers: m.positive("dfly.block_count")?,
+            hidden_size: m.positive("dfly.embedding_length")?,
+            heads: m.positive("dfly.attention.head_count")?,
+            q_rank: m.positive("dfly.attention.q_lora_rank")?,
+            ffn_size: m.positive("dfly.feed_forward_length")?,
+            rms_eps: m.float("dfly.attention.layer_norm_rms_epsilon")?,
+            target_layers,
+            block_size: m.positive("dfly.block_size")?,
+            correction_rank: m.positive("dfly.logit_correction.rank")?,
+            correction_ffn: m.positive("dfly.logit_correction.feed_forward_length")?,
+            mask_token: m.uint("tokenizer.ggml.mask_token_id")?,
+            vocab_size: m.positive("dfly.vocab_size")?,
+        };
         if c.target_layers.len() != c.num_layers as usize
             || c.block_size < 2
             || m.uint("dfly.logit_correction.slots")? != c.max_draft_tokens()

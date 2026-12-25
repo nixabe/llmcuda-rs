@@ -40,6 +40,7 @@ pub mod moe_kq;
 pub mod moe_low;
 pub mod muse;
 pub mod nemo;
+pub mod pixtral;
 pub mod q8_repack;
 pub mod qwen4;
 pub mod qwen4_attn;

@@ -328,6 +328,7 @@ impl<S: SequenceSave, D> Residents<S, D> {
     /// where the state turns out not to go back that far in place: that much
     /// of the prompt is read again and not all of it. The state's own
     /// position says where it is.
+    #[cfg(any(feature = "cuda", test))]
     pub(crate) fn take_near(
         &mut self,
         found: Found,

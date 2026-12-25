@@ -561,7 +561,7 @@ Hy4.1-flash's attention kernels, ahead of its forward. The references are
 | Test | What it asserts | Needs |
 | --- | --- | --- |
 | `llmcuda-engine` `hy4_trunk_differential` | What is between attention and the experts against `llmcuda_kernels::hy4`, at the model's widths: several Q8_0 matrices of one input in a launch, whole or cut for a card, a row's bits the same in any batch up to eight; a launch that makes its own input, bit for bit the input made before it; binary16 products each rounded once; the router; a turn between two blocks, its sum over the cards inside it included; the n-gram embedding; the experts picked, in the reference's order; the likeliest token, first of equals | a device, two for the sums |
-| `llmcuda-cuda` `comm` | The sums over two cards: every width, in fp32 and binary16, launched alone and inside a turn | two devices |
+| `llmcuda-cuda` `comm` | The exchanges between cards, over their link and through the host, two to four ranks: sums of every width in fp32 and binary16, alone, inside another kernel, and by runs that copy engines carry | two devices |
 | `llmcuda-engine` `hy4_forward` | The whole forward, below | two devices, the model and the captures; SKIPS without them |
 | `llmcuda-model` `real_hy4_config` | The configuration read from the file | the model's first shard |
 

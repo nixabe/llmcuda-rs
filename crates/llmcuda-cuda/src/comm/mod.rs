@@ -38,6 +38,7 @@
 mod crew;
 mod kernels;
 mod mailbox;
+mod runs;
 mod team;
 
 use std::rc::Rc;
@@ -52,6 +53,8 @@ pub use kernels::Joint;
 use kernels::{Exchange, Kernels};
 pub use mailbox::{JOINT_BLOCKS, JOINT_THREADS};
 use mailbox::{Relay, Shared, Signal};
+pub use runs::AHEAD as RUNS_AHEAD;
+use runs::Runs;
 pub use team::{Cause, Rank, Team, TeamError};
 
 /// Cards one team may have.
@@ -83,6 +86,9 @@ pub struct CommConfig {
     pub relay_words: usize,
     /// Sends the next rank may be behind by; taken up to a power of two.
     pub relay_slots: usize,
+    /// Elements one run of a sum may have ([`Comm::send_run`]). Zero is a
+    /// team that does not sum so, and so is one that passes anything on.
+    pub run_elements: usize,
     /// How long a kernel waits for another rank before it gives up.
     pub patience: Duration,
     /// Elements up to which an exchange goes a word at a time.
@@ -102,6 +108,7 @@ impl CommConfig {
             path: CommPath::Auto,
             relay_words: 0,
             relay_slots: 0,
+            run_elements: 0,
             patience: Duration::from_secs(120),
             word_limit: WORD_LIMIT,
         }
@@ -121,6 +128,22 @@ impl CommConfig {
         }
     }
 
+    /// With room for sums by runs of up to `elements`.
+    pub fn with_runs(self, elements: usize) -> Self {
+        Self {
+            run_elements: elements,
+            ..self
+        }
+    }
+
+    /// Elements of a run its mailboxes have room for.
+    fn run(&self) -> usize {
+        match self.relay_words {
+            0 => self.run_elements.next_multiple_of(64),
+            _ => 0,
+        }
+    }
+
     fn relay(&self) -> Relay {
         Relay::new(self.relay_words, self.relay_slots)
     }
@@ -130,7 +153,7 @@ impl CommConfig {
     pub fn mailbox_bytes(&self, rank: usize, size: usize) -> u64 {
         (0..size)
             .filter(|&from| from != rank)
-            .map(|from| mailbox::mailbox_bytes(from, rank, self.relay()) as u64)
+            .map(|from| mailbox::mailbox_bytes(from, rank, self.relay(), self.run()) as u64)
             .sum()
     }
 }
@@ -199,6 +222,8 @@ struct Joined {
     kernels: Kernels,
     /// `None` for a team that passes nothing on.
     relay: Option<Relay>,
+    /// `None` for a team that sums nothing by runs.
+    runs: Option<Runs>,
     signal: Arc<Signal>,
     /// The mailboxes this rank reads. Every other rank writes to one, so
     /// they go only once all are idle, which the team sees to.

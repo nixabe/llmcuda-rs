@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use llmcuda_backend::{Backend, CaptureScope, Collective, Element, GraphCapture};
-use llmcuda_cuda::comm::Cause;
+use llmcuda_cuda::comm::{Cause, RUNS_AHEAD};
 use llmcuda_cuda::{Comm, CommConfig, CommError, CommPath, Cuda, Rank, Team};
 
 /// A kernel that waits holds its card, and teams of other tests with it.
@@ -194,6 +194,76 @@ fn a_half_sum_is_that_of_the_rounded_on_every_rank() {
                     let wrong = differs(&got[4..4 + len], &want[..len]);
                     assert_eq!(wrong, None, "{len} over {ranks}, {path:?}, on {me}");
                     assert_eq!((&got[2..4], got[4 + len]), (&[7.0; 2][..], 9.0));
+                }
+                Ok::<_, CommError>(())
+            })
+            .unwrap_or_else(|e| panic!("{ranks} ranks, {path:?}: {e}"));
+        }
+    }
+}
+
+/// Runs of a sum that copy engines carry, two on the way at a time: what
+/// [`a_half_sum_is_that_of_the_rounded_on_every_rank`] asks, more runs than
+/// the mailboxes have slots, and each card at its own speed.
+#[test]
+fn a_sum_by_runs_is_that_of_the_rounded_on_every_rank() {
+    let Some((cards, _exclusive)) = cards() else {
+        return;
+    };
+    const RUNS: [usize; 7] = [3072, 768 * 3072, 8, 512 * 3072, 512 * 3072, 24, 129 * 3072];
+    let whole: usize = RUNS.iter().sum();
+    let parts: Vec<Vec<half::f16>> = (0..4)
+        .map(|r| {
+            let of = floats(r, whole);
+            of.iter().map(|&v| half::f16::from_f32(v)).collect()
+        })
+        .collect();
+    let rounded: Vec<Vec<f32>> = parts
+        .iter()
+        .map(|part| part.iter().map(|v| v.to_f32()).collect())
+        .collect();
+    for path in PATHS {
+        for ranks in 2..=4 {
+            let want = sum(&rounded[..ranks]);
+            let config = on(path).with_runs(768 * 3072);
+            let mut team = team(ranks, cards, &config);
+            team.run(|rank, ()| {
+                let (me, comm) = (rank.comm.rank(), &rank.comm);
+                assert_eq!(comm.run_room(), 768 * 3072);
+                let mine: Vec<u16> = parts[me].iter().map(|v| v.to_bits()).collect();
+                let part = Cuda::upload(&rank.stream, &mine)?;
+                for round in 0..3 {
+                    let mut out = Cuda::upload(&rank.stream, &vec![7.0f32; whole + 8])?;
+                    let mut taken = 0;
+                    let take = |out: &mut _, i: usize| {
+                        let at = RUNS[..i].iter().sum::<usize>();
+                        comm.take_run(&part, at, out, at, RUNS[i])
+                    };
+                    let mut at = 0;
+                    for (i, len) in RUNS.into_iter().enumerate() {
+                        if i - taken == RUNS_AHEAD as usize {
+                            take(&mut out, taken)?;
+                            taken += 1;
+                        }
+                        if (me + round) % 2 == 0 {
+                            std::thread::sleep(std::time::Duration::from_millis(3));
+                        }
+                        comm.send_run(&part, at, len)?;
+                        at += len;
+                    }
+                    // One more would be written over what is not taken.
+                    assert!(comm.send_run(&part, 0, 8).is_err());
+                    (taken..RUNS.len()).try_for_each(|i| take(&mut out, i))?;
+                    assert!(take(&mut out, 0).is_err(), "nothing is left to take");
+                    // Another kind of exchange takes the same mailboxes.
+                    comm.all_reduce_sum(&mut out, whole, 2)?;
+                    let got = read(rank, &out)?;
+                    let wrong = differs(&got[..whole], &want);
+                    assert_eq!(wrong, None, "{ranks} ranks, {path:?}, on {me}");
+                    assert_eq!(
+                        got[whole..whole + 3],
+                        [7.0 * ranks as f32, 7.0 * ranks as f32, 7.0]
+                    );
                 }
                 Ok::<_, CommError>(())
             })

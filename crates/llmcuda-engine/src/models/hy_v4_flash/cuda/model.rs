@@ -12,6 +12,7 @@ use llmcuda_cuda::kernels::hy4_trunk::Best;
 use llmcuda_gguf::GgufFile;
 use llmcuda_model::{Hy4Config, ModelConfig, SplitMode};
 
+use crate::device::cuda::library;
 use super::dfly::Drafting;
 use super::forward::{Part, Tap};
 use super::found::Found;
@@ -61,7 +62,10 @@ pub(crate) fn joined_by(
     let words = limits.pass_rows * (hy.streams * config.hidden_size) as usize;
     match mode {
         SplitMode::Layer => CommConfig::layer(words, PASSES_AHEAD),
-        SplitMode::None | SplitMode::Tensor => CommConfig::tensor(),
+        SplitMode::None | SplitMode::Tensor => {
+            let run = library::most_run_rows(limits.pass_rows);
+            CommConfig::tensor().with_runs(run * config.hidden_size as usize)
+        }
     }
 }
 

@@ -15,7 +15,7 @@ use super::loader::COLUMNS;
 use super::share::Share;
 use super::state::HyState;
 use super::{Limits, MAX_SEQUENCES, Res, err};
-use crate::device::cuda::library::LibraryGemm;
+use crate::device::cuda::library::{self, LibraryGemm};
 
 /// Rows of a pass a head can be asked for: one a sequence.
 pub const MAX_OUTPUTS: usize = MAX_SEQUENCES;
@@ -252,7 +252,10 @@ impl Scratch {
             low: kernels.experts.buffers(stream, rows).map_err(err)?,
             products: {
                 let partial = kernels.partial_sums(rows, &w.shapes(hy, experts));
-                Products::new(stream, partial, rows, dense)?
+                {
+                    let summed = share.is_partial().then_some(w.hidden);
+                    Products::new(stream, partial, rows, dense, summed)?
+                }
             },
             outputs: zeros(stream, MAX_OUTPUTS * w.hidden)?,
             vocabulary: zeros(stream, MAX_OUTPUTS * vocab)?,
@@ -353,7 +356,9 @@ pub(crate) fn scratch_bytes(
         + shape.num_experts
         + 2 * shape.top_k
         + 2 * w.latent;
-    let half = w.hidden + w.joined + hy.q_rank as usize;
+    let parts = share.is_partial() && rows >= library::RUNS_FROM;
+    let parts = if parts { w.hidden } else { 0 };
+    let half = w.hidden + w.joined + hy.q_rank as usize + parts;
     let of_rows = rows * (4 * full + 2 * half + 4 * (4 + 3 + 1) + w.hidden / 32 * 34 + table);
 
     // As `Hy4Scratch`: a slice's queries and outputs in the latent, the

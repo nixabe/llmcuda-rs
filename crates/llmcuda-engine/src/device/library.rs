@@ -37,6 +37,8 @@ const PAD: usize = 64;
 /// Fewest rows a piece takes the library for; a narrower one stays with
 /// `hgemm`.
 pub(crate) const MIN_ROWS: usize = 512;
+/// Fewest rows of a pass that is worth cutting into runs.
+pub(crate) const RUNS_FROM: usize = 2 * MIN_ROWS;
 /// Scratch offered to the library.
 const WORKSPACE_BYTES: usize = 4 << 20;
 
@@ -56,7 +58,26 @@ pub(crate) struct LibraryGemm {
     lt: <Cuda as Gemm>::GemmLibrary,
     w16: CudaSlice<u16>,
     plans: HashMap<(Shape, usize), Plan>,
+    /// Whole matrices by runs of a pass's rows, to binary16: rows, columns
+    /// and the run's own.
+    runs: HashMap<[usize; 3], Plan>,
     width: usize,
+}
+
+/// Rows of the runs a pass of `n` is cut into, and how many are no fewer
+/// than [`MIN_ROWS`] each but for the last, which may have some less.
+fn run_rows(n: usize) -> usize {
+    let runs = (n / MIN_ROWS).max(1);
+    n.div_ceil(runs).next_multiple_of(PAD)
+}
+
+/// The most rows of a run of a pass of up to `width`, or none where no pass
+/// is long enough for two.
+pub(crate) fn most_run_rows(width: usize) -> usize {
+    match width >= RUNS_FROM {
+        true => 3 * MIN_ROWS / 2,
+        false => 0,
+    }
 }
 
 impl LibraryGemm {
@@ -118,8 +139,71 @@ impl LibraryGemm {
             lt,
             w16,
             plans,
+            runs: HashMap::new(),
             width,
         }))
+    }
+
+    /// Plan [`Self::project_runs`] for whole matrices of these rows and
+    /// columns, of those [`Self::new`] was given.
+    pub(crate) fn plan_runs(&mut self, projections: &[(usize, usize)]) -> Res<()> {
+        for &(rows, k) in projections {
+            for t in (PAD..=most_run_rows(self.width)).step_by(PAD) {
+                let spec = GemmSpec {
+                    m: rows,
+                    n: t,
+                    k,
+                    a: GemmOperand::dense(DType::F16, true, k),
+                    b: GemmOperand::dense(DType::F16, false, k),
+                    c_dtype: DType::F16,
+                    c_leading_dim: rows,
+                    alpha: 1.0,
+                    beta: 0.0,
+                };
+                let plan = Cuda::gemm_plan(&self.lt, &spec).map_err(err)?;
+                self.runs.insert([rows, k, t], plan);
+            }
+        }
+        Ok(())
+    }
+
+    /// As [`Self::project`] of a whole matrix, to binary16 and a run of the
+    /// pass's rows at a time: `done` is told of each once it is submitted.
+    /// The runs are the same for every pass of `n` rows.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn project_runs(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        half: impl FnOnce(Range<usize>, &mut CudaSlice<u16>) -> Res<()>,
+        x: &CudaSlice<u16>,
+        out: &mut CudaSlice<u16>,
+        n: usize,
+        (rows, k): (usize, usize),
+        mut done: impl FnMut(&CudaSlice<u16>, Range<usize>) -> Res<()>,
+    ) -> Res<()> {
+        let Self { lt, w16, runs, .. } = self;
+        half(0..rows, w16)?;
+        for from in (0..n).step_by(run_rows(n)) {
+            let run = from..n.min(from + run_rows(n));
+            let t = run.len().next_multiple_of(PAD);
+            if x.len() < (from + t) * k || out.len() < (from + t) * rows {
+                return Err(format!(
+                    "rows {run:?} padded to {t}: x {} out {}",
+                    x.len(),
+                    out.len()
+                ));
+            }
+            let plan = runs.get(&[rows, k, t]);
+            let plan = plan.ok_or_else(|| format!("no plan for {rows} by {k} at {t} rows"))?;
+            let a = Cuda::address(&*w16, stream);
+            let b = Cuda::address(x, stream).element::<u16>(from * k);
+            let c = Cuda::address(&*out, stream).element::<u16>(from * rows);
+            // SAFETY: as `project`'s, of the run's rows, which were checked
+            // above to be in both buffers with their padding.
+            unsafe { Cuda::gemm(lt, plan, stream, a, b, c) }.map_err(err)?;
+            done(out, run)?;
+        }
+        Ok(())
     }
 
     /// Device bytes [`Self::new`] takes for these.

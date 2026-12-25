@@ -72,6 +72,8 @@ pub(super) struct Kernels {
     root: Pair,
     send: CudaFunction,
     recv: CudaFunction,
+    /// For [`super::runs::Runs`].
+    pub(super) take_run: CudaFunction,
 }
 
 /// What another kernel is given to sum on the way: `joint.cuh`'s `Joint`.
@@ -132,7 +134,7 @@ fn source(ranks: usize) -> String {
     defined(&sizes) + include_str!("links.cuh") + include_str!("comm.cu")
 }
 
-fn grid(blocks: usize) -> LaunchConfig {
+pub(super) fn grid(blocks: usize) -> LaunchConfig {
     LaunchConfig {
         grid_dim: (blocks as u32, 1, 1),
         block_dim: (THREADS as u32, 1, 1),
@@ -141,7 +143,7 @@ fn grid(blocks: usize) -> LaunchConfig {
 }
 
 /// How many blocks share `words`, and the words of each but the last.
-fn share(words: usize, most: usize) -> (usize, u32) {
+pub(super) fn share(words: usize, most: usize) -> (usize, u32) {
     let per = words
         .div_ceil(LANES)
         .max(LEAST_LANE)
@@ -181,6 +183,7 @@ impl Kernels {
             root: pair("root")?,
             send: entry("comm_send")?,
             recv: entry("comm_recv")?,
+            take_run: entry("comm_take_run")?,
         })
     }
 

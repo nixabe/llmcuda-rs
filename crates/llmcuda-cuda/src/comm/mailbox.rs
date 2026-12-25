@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use cudarc::driver::{CudaContext, CudaStream, DriverError, result, sys};
 
 use super::CommPath;
+use super::runs::RUN_SLOTS;
 
 /// Blocks of a launch, at most: all of them must be on a card at once, with
 /// room for as many of another rank sharing it.
@@ -39,7 +40,10 @@ pub(super) const JOINT_AT: usize = WORDS_AT + SLOTS * WORD_SLOT * size_of::<u64>
 pub(super) const LANE_COUNTS_AT: usize = JOINT_AT + SLOTS * JOINT_SLOT * size_of::<u64>();
 pub(super) const RELAY_COUNTS_AT: usize = LANE_COUNTS_AT + COUNTS;
 pub(super) const TAKEN_AT: usize = RELAY_COUNTS_AT + COUNTS;
-pub(super) const LANES_AT: usize = TAKEN_AT + COUNTS;
+/// The labels behind the runs of `runs.rs`.
+pub(super) const RUN_LABELS_AT: usize = TAKEN_AT + COUNTS;
+pub(super) const LANES_AT: usize = RUN_LABELS_AT + RUN_SLOTS * COUNT_STRIDE;
+/// What a team passes on, or the runs it sums by: never both.
 pub(super) const RELAY_AT: usize = LANES_AT + SLOTS * LANE_SLOT * size_of::<u32>();
 
 /// How much [`send_next`](llmcuda_backend::Collective::send_next) may leave
@@ -67,14 +71,15 @@ impl Relay {
     }
 }
 
-/// Bytes of the mailbox `to` reads from `from`.
-pub(super) fn mailbox_bytes(from: usize, to: usize, relay: Relay) -> usize {
+/// Bytes of the mailbox `to` reads from `from`, with room for runs of `run`
+/// elements.
+pub(super) fn mailbox_bytes(from: usize, to: usize, relay: Relay, run: usize) -> usize {
     let relayed = if to == from + 1 {
         relay.slots * relay.capacity() * size_of::<u32>()
     } else {
         0
     };
-    RELAY_AT + relayed
+    RELAY_AT + relayed.max(RUN_SLOTS * run * size_of::<u16>())
 }
 
 /// Whether kernels of `from` can write to the memory of `to`, having asked
@@ -281,8 +286,11 @@ mod tests {
         }
         // Only to the next rank.
         let relay = Relay::new(1 << 20, 2);
-        assert_eq!(mailbox_bytes(1, 0, relay), RELAY_AT);
-        assert_eq!(mailbox_bytes(0, 2, relay), RELAY_AT);
-        assert_eq!(mailbox_bytes(1, 2, relay), RELAY_AT + (2 << 22));
+        assert_eq!(mailbox_bytes(1, 0, relay, 0), RELAY_AT);
+        assert_eq!(mailbox_bytes(0, 2, relay, 0), RELAY_AT);
+        assert_eq!(mailbox_bytes(1, 2, relay, 0), RELAY_AT + (2 << 22));
+        // Runs come from every other rank.
+        let runs = mailbox_bytes(1, 0, Relay::new(0, 0), 1024);
+        assert_eq!(runs, RELAY_AT + RUN_SLOTS * 2048);
     }
 }

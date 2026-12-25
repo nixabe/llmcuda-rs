@@ -9,6 +9,7 @@ use llmcuda_backend::Backend;
 use super::crew::Crew;
 use super::kernels::{Kernels, Links, TURNS};
 use super::mailbox::{self, Shared, Signal, open_path};
+use super::runs::Runs;
 use super::{Comm, CommConfig, CommError, Joined, MAX_RANKS, open};
 use crate::backend::Cuda;
 
@@ -30,6 +31,14 @@ impl Rank {
             stream,
             comm: Comm::solo(),
         })
+    }
+
+    /// Wait until the card has done all the rank has given it.
+    fn synchronize(&self) -> Result<(), CommError> {
+        self.stream.synchronize()?;
+        let joined = self.comm.joined.as_ref();
+        let runs = joined.and_then(|j| j.runs.as_ref());
+        runs.map_or(Ok(()), Runs::synchronize)
     }
 }
 
@@ -258,12 +267,10 @@ impl<S: 'static> Team<S> {
         };
         let rested = |done: Vec<Result<bool, String>>| done.into_iter().all(|r| r == Ok(true));
         // All of them idle before any mailbox is emptied.
-        rested(self.crew.run(|_, member| {
-            member
-                .rank
-                .as_ref()
-                .is_none_or(|r| r.stream.synchronize().is_ok())
-        })) && rested(self.crew.run(|_, member| {
+        rested(
+            self.crew
+                .run(|_, member| member.rank.as_ref().is_none_or(|r| r.synchronize().is_ok())),
+        ) && rested(self.crew.run(|_, member| {
             member.rank.as_mut().is_none_or(|r| {
                 let joined = r.comm.joined.as_ref();
                 joined.is_none_or(|j| j.clear().is_ok())
@@ -310,7 +317,7 @@ impl<S: 'static> Team<S> {
             (0..size)
                 .filter(|&from| from != index)
                 .map(|from| {
-                    let bytes = mailbox::mailbox_bytes(from, index, relay);
+                    let bytes = mailbox::mailbox_bytes(from, index, relay, config.run());
                     Ok(Shared::new(&opened[index], bytes, !reach[from][index])?)
                 })
                 .collect::<Result<Vec<Shared>, CommError>>()
@@ -351,10 +358,14 @@ impl<S: 'static> Team<S> {
                 patience: (config.patience.as_secs_f64() * f64::from(clock) * 1e3) as u64,
             };
             let mailboxes = made[index].lock().ok().and_then(|mut m| m.take());
+            let kernels = Kernels::new(&rank.stream, links, index, size, config.word_limit)?;
+            let runs = (config.run() > 0)
+                .then(|| Runs::new(&rank.stream, kernels.take_run.clone(), links, config.run()));
             let joined = Joined {
                 rank: index,
                 size,
-                kernels: Kernels::new(&rank.stream, links, index, size, config.word_limit)?,
+                kernels,
+                runs: runs.transpose()?,
                 stream: Arc::clone(&rank.stream),
                 relay: (config.relay_words > 0).then_some(relay),
                 signal: Arc::clone(&signal),
@@ -404,6 +415,9 @@ impl Joined {
             )
         }?;
         self.stream.synchronize()?;
+        if let Some(runs) = &self.runs {
+            runs.clear();
+        }
         Ok(())
     }
 }
@@ -416,7 +430,7 @@ impl<S: 'static> Drop for Team<S> {
         }
         self.crew.run(|_, member| {
             if let Some(rank) = &member.rank {
-                let _ = rank.stream.synchronize();
+                let _ = rank.synchronize();
             }
         });
     }

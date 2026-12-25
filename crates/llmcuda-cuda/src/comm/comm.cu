@@ -202,6 +202,62 @@ extern "C" __global__ void comm_lanes_sum_half(u32* x, u32 n, u32 each, u32 per,
     lanes<SUM_HALF>(x, n, each, per, root, me, l);
 }
 
+// ---- a sum whose parts the copy engines bring (`runs.rs`) ----------------
+
+// Two words of two binary16 each at a time a rank, in a thread's sixteen
+// bytes.
+struct Eights {
+    uint4 of[RANKS];
+};
+
+// `out[i]` is the sum of every rank's `i`th of `n` binary16 values: this
+// rank's own at `own`, another's `at` bytes into its mailbox, where they are
+// once its word `label_at` says `label`.
+extern "C" __global__ void comm_take_run(const uint4* own, float4* out, u32 n, u32 per, u64 at,
+                                         u64 label_at, u32 label, u32 me, Links l)
+{
+    for (u32 p = 0; p < RANKS; ++p) {
+        if (p == me) continue;
+        const volatile u32* said = (const volatile u32*)(l.in[p] + label_at);
+        long long since = 0;
+        for (u32 spins = 1; *said != label; ++spins) {
+            if (spins % SPINS == 0) {
+                if (since == 0) since = clock64();
+                if (give_up(l.halt, l.late, l.patience, since, p)) return;
+            }
+        }
+    }
+    __threadfence();
+    // In sixteens of bytes, eight elements each.
+    const u32 first = blockIdx.x * (per / 8), all = n / 8;
+    const u32 end = min(first + per / 8, all);
+    for (u32 i = first + threadIdx.x; i < end; i += THREADS * AHEAD) {
+        Eights got[AHEAD];
+        for (u32 k = 0; k < AHEAD; ++k) {
+            const u32 j = i + k * THREADS;
+            if (j >= end) break;
+            for (u32 p = 0; p < RANKS; ++p)
+                got[k].of[p] = p == me ? own[j] : ((const uint4*)(l.in[p] + at))[j];
+        }
+        for (u32 k = 0; k < AHEAD; ++k) {
+            const u32 j = i + k * THREADS;
+            if (j >= end) break;
+            float2 sums[4];
+            for (u32 p = 0; p < RANKS; ++p) {
+                const u32 words[4] = {got[k].of[p].x, got[k].of[p].y, got[k].of[p].z,
+                                      got[k].of[p].w};
+                for (u32 w = 0; w < 4; ++w) {
+                    const float2 two = of_halves(words[w]);
+                    sums[w].x = p == 0 ? two.x : sums[w].x + two.x;
+                    sums[w].y = p == 0 ? two.y : sums[w].y + two.y;
+                }
+            }
+            out[2 * j] = make_float4(sums[0].x, sums[0].y, sums[1].x, sums[1].y);
+            out[2 * j + 1] = make_float4(sums[2].x, sums[2].y, sums[3].x, sums[3].y);
+        }
+    }
+}
+
 // ---- from a rank to the next ---------------------------------------------
 
 // Leave `n` words for the next rank in a slot of its mailbox, once it has

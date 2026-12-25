@@ -231,6 +231,7 @@ fn the_router_picks_the_reference_s_experts() {
             used,
             scale,
             on_logits,
+            None,
         )
         .unwrap();
         let (ids, weights) = (down(&stream, &ids), down(&stream, &weights));
@@ -463,6 +464,29 @@ fn the_recurrent_layer_matches_and_a_pass_resumes_another() {
         let mut one = x.device(&device, (few, true), floor, &hist, &start);
         one.rule.clone_from(&whole.rule);
         assert!(one == whole, "the one launch is not the four");
+    }
+}
+
+#[test]
+fn a_norm_matches_and_writes_its_planes() {
+    let Some((stream, k)) = device() else {
+        return;
+    };
+    let mut rng = Xorshift64Star::new(56);
+    for (rows, n) in [(1, 768), (4, 768), (2, 4096)] {
+        let x = rng.vec_f32(rows * n, -3.0, 3.0);
+        let w = rng.vec_f32(n, 0.0, 2.0);
+        let want: Vec<f32> = x.chunks(n).flat_map(|x| rms_norm(x, &w, 1e-5)).collect();
+        let (x, w) = (up(&stream, &x), up(&stream, &w));
+        let mut out = Cuda::alloc_zeros::<f32>(&stream, rows * n).unwrap();
+        let make = || Act22::new(&stream, rows * n).unwrap();
+        let (mut planes, mut alone) = (make(), make());
+        k.norm(&stream, &x, &w, &mut out, &mut planes, rows, n, 1e-5)
+            .unwrap();
+        check("norm", &down(&stream, &out), &want, 2e-6);
+        k.quantize(&stream, &out, &mut alone, rows, n).unwrap();
+        let host = |p: &Act22| p.download(&stream, rows * n).unwrap();
+        assert!(host(&planes) == host(&alone), "the planes of the norm");
     }
 }
 

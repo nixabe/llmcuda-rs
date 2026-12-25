@@ -6,6 +6,7 @@ use cudarc::driver::DeviceRepr;
 use llmcuda_backend::{Backend, Element, KernelLaunch, PushArg};
 
 use super::super::inkling::{InklingError, cfg, need};
+use super::super::moe_low::Quantized;
 use super::super::muse::{Act22, need_planes, push_planes};
 use super::kernels::NemoKernels;
 use crate::dev::{Cuda, CudaSlice, CudaStream};
@@ -224,8 +225,44 @@ impl NemoKernels {
         Ok(())
     }
 
+    /// `rms_norm(x, w, eps)` a row of `n`, a multiple of 32, in fp32 and in
+    /// the planes [`Self::gemv`] reads.
+    #[allow(clippy::too_many_arguments)]
+    pub fn norm(
+        &self,
+        stream: &Arc<CudaStream>,
+        x: &CudaSlice<f32>,
+        w: &CudaSlice<f32>,
+        out32: &mut CudaSlice<f32>,
+        planes: &mut Act22,
+        rows: usize,
+        n: usize,
+        eps: f32,
+    ) -> Result<(), InklingError> {
+        if n > MAX_ROW {
+            return Err(InklingError::Shape("a norm of at most 4,096 values"));
+        }
+        need("norm x", x.len(), rows * n)?;
+        need("norm weight", w.len(), n)?;
+        need("norm out32", out32.len(), rows * n)?;
+        let planes = Some(planes);
+        need_planes(&planes, rows * n, n)?;
+        if rows == 0 {
+            return Ok(());
+        }
+        let (n_i, null) = (n as i32, 0u64);
+        let mut l = Cuda::launch(stream, &self.norm);
+        l.arg(x).arg(w).arg(out32);
+        push_planes(&mut l, &planes, &null);
+        l.arg(&n_i).arg(&eps);
+        // SAFETY: a block a row, lengths checked above.
+        unsafe { l.launch(cfg((rows, 1, 1), ROW_THREADS, 0)) }?;
+        Ok(())
+    }
+
     /// Route `rows` rows of `logits` `[rows][n]`: `used` experts each into
-    /// `ids` and their weights, best first (`nemochonk::route`).
+    /// `ids` and their weights, best first (`nemochonk::route`). `beside` is
+    /// quantized in the same launch: a narrow pass's rows for the experts.
     #[allow(clippy::too_many_arguments)]
     pub fn route(
         &self,
@@ -239,6 +276,7 @@ impl NemoKernels {
         used: usize,
         scale: f32,
         bias_on_logits: bool,
+        beside: Option<Quantized<'_>>,
     ) -> Result<(), InklingError> {
         if n > MAX_EXPERTS || used > MAX_USED.min(n) {
             return Err(InklingError::Shape("at most 512 experts, 32 of them used"));
@@ -251,7 +289,12 @@ impl NemoKernels {
             return Ok(());
         }
         let (n_i, used_i, on) = (n as i32, used as i32, i32::from(bias_on_logits));
-        let mut l = Cuda::launch(stream, &self.route);
+        let kernel = if beside.is_some() {
+            &self.route_quant
+        } else {
+            &self.route
+        };
+        let mut l = Cuda::launch(stream, kernel);
         l.arg(logits)
             .arg(bias)
             .arg(&mut *ids)
@@ -260,8 +303,26 @@ impl NemoKernels {
             .arg(&used_i)
             .arg(&scale)
             .arg(&on);
-        // SAFETY: a block a row, lengths checked above.
-        unsafe { l.launch(cfg((rows, 1, 1), MAX_EXPERTS as u32, 0)) }?;
+        let Some(q) = &beside else {
+            // SAFETY: a block a row, lengths checked above.
+            unsafe { l.launch(cfg((rows, 1, 1), MAX_EXPERTS as u32, 0)) }?;
+            return Ok(());
+        };
+        need("route x", q.x.len(), rows * q.width)?;
+        if !q.width.is_multiple_of(32) || q.rows < rows {
+            return Err(InklingError::Shape("planes of whole blocks for every row"));
+        }
+        let k_i = q.width as i32;
+        l.arg(q.x);
+        q.planes.iter().for_each(|p| {
+            l.arg(p);
+        });
+        l.arg(&k_i);
+        let blocks = 1 + q.width.div_ceil(MAX_EXPERTS);
+        // SAFETY: a block a row for the router and the rest for the planes,
+        // which have the rows, as `Quantized`'s maker vouches; lengths
+        // checked above.
+        unsafe { l.launch(cfg((blocks, rows, 1), MAX_EXPERTS as u32, 0)) }?;
         Ok(())
     }
 }

@@ -132,14 +132,14 @@ extern "C" __global__ void nemo_act(const float* __restrict__ x, unsigned short*
 // last of those warps' best, so what is worse than that is not among the
 // picks: only the rest, a few dozen, are ranked against each other.
 #define NR_WARPS 16
-extern "C" __global__ void __launch_bounds__(NR_WARPS * 32) nemo_route(
-    const float* __restrict__ logits, const float* __restrict__ bias, int* __restrict__ ids,
-    float* __restrict__ weights, int n, int used, float scale, int on_logits) {
+__device__ __forceinline__ void nr_route(const float* __restrict__ logits,
+                                         const float* __restrict__ bias, int* __restrict__ ids,
+                                         float* __restrict__ weights, int n, int used,
+                                         float scale, int on_logits, long long row) {
     __shared__ float key[NR_WARPS * 32], prob[NR_WARPS * 32], best[NR_WARPS], floor_;
     __shared__ short id[NR_WARPS * 32];
     __shared__ int count[NR_WARPS];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
-    const long long row = blockIdx.x;
     const float none = __int_as_float(0xff800000);
     float mine = none, p = 0.0f;
     if (t < n) {
@@ -195,5 +195,52 @@ extern "C" __global__ void __launch_bounds__(NR_WARPS * 32) nemo_route(
         float sum = 0.0f;
         for (int u = 0; u < used; ++u) sum += prob[u];
         weights[row * used + t] = prob[t] / fmaxf(sum, 6.103515625e-5f) * scale;
+    }
+}
+extern "C" __global__ void __launch_bounds__(NR_WARPS * 32) nemo_route(
+    const float* __restrict__ logits, const float* __restrict__ bias, int* __restrict__ ids,
+    float* __restrict__ weights, int n, int used, float scale, int on_logits) {
+    nr_route(logits, bias, ids, weights, n, used, scale, on_logits, blockIdx.x);
+}
+
+// The same, and beside it `x` `[rows][k]` into the planes, which is what the
+// picked experts read: two launches of a narrow pass that wait for the same
+// one. grid: (1 + ceil(k / 512), rows), the first block a row the router's.
+extern "C" __global__ void __launch_bounds__(NR_WARPS * 32) nemo_route_quant(
+    const float* __restrict__ logits, const float* __restrict__ bias, int* __restrict__ ids,
+    float* __restrict__ weights, int n, int used, float scale, int on_logits,
+    const float* __restrict__ x, MUSE_Q22_PARAMS, int k) {
+    if (blockIdx.x == 0) {
+        nr_route(logits, bias, ids, weights, n, used, scale, on_logits, blockIdx.y);
+        return;
+    }
+    const int e = (blockIdx.x - 1) * (NR_WARPS * 32) + threadIdx.x;
+    if (e >= k) return;
+    const long long at = (long long)blockIdx.y * k + e;
+    muse_q22_put(q_hi, q_mid, q_lo, q_d, q_sum, at, x[at]);
+}
+
+// rms_norm(x, w, eps) a row, in fp32 and into the planes. `n` is a multiple
+// of 32.
+extern "C" __global__ void __launch_bounds__(NEMO_THREADS) nemo_norm(
+    const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ o32,
+    MUSE_Q22_PARAMS, int n, float eps) {
+    __shared__ float scratch[NEMO_WARPS];
+    const long long base = (long long)blockIdx.x * n;
+    float v[NEMO_PER], sq = 0.0f;
+#pragma unroll
+    for (int i = 0; i < NEMO_PER; ++i) {
+        const int e = threadIdx.x + i * NEMO_THREADS;
+        v[i] = e < n ? x[base + e] : 0.0f;
+        sq += v[i] * v[i];
+    }
+    const float scale = rsqrtf(nemo_block_sum(sq, scratch) / (float)n + eps);
+#pragma unroll
+    for (int i = 0; i < NEMO_PER; ++i) {
+        const int e = threadIdx.x + i * NEMO_THREADS;
+        if (e >= n) continue;
+        const float y = (v[i] * scale) * w[e];
+        o32[base + e] = y;
+        MUSE_Q22_PUT(base + e, y);
     }
 }

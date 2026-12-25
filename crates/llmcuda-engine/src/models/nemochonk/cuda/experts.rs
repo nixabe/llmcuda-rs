@@ -77,6 +77,10 @@ impl ExpertPass {
         let (stream, model, rows) = (p.stream, p.model, p.rows);
         let s = model.experts.shape();
         p.run_all(x, &[(&e.router, &self.logits), (&e.narrow, &self.latent)])?;
+        let narrow = is_narrow(rows);
+        let latent = p.get(&self.latent);
+        // A narrow pass quantizes the experts' rows beside the router.
+        let beside = narrow.then(|| self.buffers.quantized(stream, &latent));
         let (mut ids, mut weights) = (p.get(&self.ids), p.get(&self.weights));
         model.nemo_kernels.route(
             stream,
@@ -89,6 +93,7 @@ impl ExpertPass {
             s.top_k,
             model.nemo.route_scale(),
             model.nemo.bias_on_logits,
+            beside,
         )?;
         let mut sum = p.get(&self.sum);
         let stacks = LowStacks {
@@ -97,34 +102,27 @@ impl ExpertPass {
             up: &e.up,
             down: &e.down,
         };
-        model
-            .experts
-            .forward(
-                stream,
-                &mut self.buffers,
-                &p.get(&self.latent),
-                &ids,
-                &weights,
-                &stacks,
-                &mut sum,
-                rows,
-            )
-            .map_err(err)?;
-        let narrow = is_narrow(rows);
-        let (mut half, mut full) = (p.get(&self.normed.half), p.get(&self.normed.full));
-        model.muse_kernels.norm(
-            stream,
-            &sum,
-            &e.norm,
-            (!narrow).then_some(&mut *half),
-            narrow.then_some(&mut *full),
-            rows,
-            s.output,
-            model.nemo.rms_eps(),
-        )?;
+        let (experts, buffers) = (&model.experts, &mut self.buffers);
+        let eps = model.nemo.rms_eps();
         if narrow {
-            self.normed
-                .quantize(stream, model, p.scratch, rows, s.output)?;
+            experts
+                .forward_quantized(stream, buffers, &ids, &weights, &stacks, &mut sum, rows)
+                .map_err(err)?;
+            let mut full = p.get(&self.normed.full);
+            let planes = &mut self.normed.planes;
+            let k = &model.nemo_kernels;
+            k.norm(
+                stream, &sum, &e.norm, &mut full, planes, rows, s.output, eps,
+            )?;
+        } else {
+            experts
+                .forward(
+                    stream, buffers, &latent, &ids, &weights, &stacks, &mut sum, rows,
+                )
+                .map_err(err)?;
+            let mut half = p.get(&self.normed.half);
+            let (k, half) = (&model.muse_kernels, Some(&mut *half));
+            k.norm(stream, &sum, &e.norm, half, None, rows, s.output, eps)?;
         }
         p.run(&e.widen, &self.normed, out)
     }

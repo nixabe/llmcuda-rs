@@ -131,12 +131,22 @@ impl LowExperts {
         out: &mut CudaSlice<f32>,
         tokens: usize,
     ) -> Result<(), LowError> {
-        let layer = self.check(buffers, x, ids, weights, stacks, out, tokens)?;
+        let layer = self.check(buffers, Some(x), ids, weights, stacks, out, tokens)?;
         if tokens == 0 {
             return Ok(());
         }
         if tokens <= NARROW_TOKENS {
-            return self.narrow(stream, layer, buffers, x, ids, weights, stacks, out, tokens);
+            return self.narrow(
+                stream,
+                layer,
+                buffers,
+                Some(x),
+                ids,
+                weights,
+                stacks,
+                out,
+                tokens,
+            );
         }
         let pass = buffers.wide.as_ref().map_or(tokens, |w| w.tokens);
         let parts = tokens.div_ceil(pass);
@@ -160,11 +170,36 @@ impl LowExperts {
         Ok(())
     }
 
+    /// [`Self::forward`] for up to [`NARROW_TOKENS`] rows whose input is in
+    /// the buffers already ([`LowBuffers::quantized`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_quantized(
+        &self,
+        stream: &Arc<CudaStream>,
+        buffers: &mut LowBuffers,
+        ids: &CudaSlice<i32>,
+        weights: &CudaSlice<f32>,
+        stacks: &LowStacks<'_>,
+        out: &mut CudaSlice<f32>,
+        tokens: usize,
+    ) -> Result<(), LowError> {
+        let layer = self.check(buffers, None, ids, weights, stacks, out, tokens)?;
+        if tokens > NARROW_TOKENS {
+            return Err(LowError::Shape(self.shape, "quantized rows are a few"));
+        }
+        if tokens == 0 {
+            return Ok(());
+        }
+        self.narrow(
+            stream, layer, buffers, None, ids, weights, stacks, out, tokens,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn check(
         &self,
         buffers: &LowBuffers,
-        x: &CudaSlice<f32>,
+        x: Option<&CudaSlice<f32>>,
         ids: &CudaSlice<i32>,
         weights: &CudaSlice<f32>,
         stacks: &LowStacks<'_>,
@@ -183,7 +218,7 @@ impl LowExperts {
         let pairs = tokens * s.top_k;
         for (name, expected, found) in [
             ("buffers", tokens, buffers.max_tokens),
-            ("x", tokens * s.hidden, x.len()),
+            ("x", tokens * s.hidden, x.map_or(usize::MAX, |x| x.len())),
             ("ids", pairs, ids.len()),
             ("weights", pairs, weights.len()),
             ("out", tokens * s.output, out.len()),
@@ -218,14 +253,14 @@ impl LowExperts {
 
     /// Up to [`NARROW_TOKENS`] rows. One has kernels of its own; of several
     /// an expert is read once for the rows that share it. A row's bits are
-    /// the same from both.
+    /// the same from both. Without `x` its planes are made already.
     #[allow(clippy::too_many_arguments)]
     fn narrow(
         &self,
         stream: &Arc<CudaStream>,
         layer: &Layer,
         buffers: &mut LowBuffers,
-        x: &CudaSlice<f32>,
+        x: Option<&CudaSlice<f32>>,
         ids: &CudaSlice<i32>,
         weights: &CudaSlice<f32>,
         stacks: &LowStacks<'_>,
@@ -237,12 +272,14 @@ impl LowExperts {
         let (pairs, one) = (tokens * s.top_k, tokens == 1);
         let count = pairs as i32;
 
-        let mut launch = Cuda::launch(stream, &self.quant);
-        launch.arg(x).arg(&mut xs.q).arg(&mut xs.d).arg(&xs.rows);
-        // SAFETY: a block a superblock of a row, `tokens` of them inside `x`
-        // (`check`) and inside `xs`, whose rows are at least the narrow
-        // path's and at most `max_tokens`.
-        unsafe { launch.launch(dims(tokens, s.hidden / 256, 256)) }?;
+        if let Some(x) = x {
+            let mut launch = Cuda::launch(stream, &self.quant);
+            launch.arg(x).arg(&mut xs.q).arg(&mut xs.d).arg(&xs.rows);
+            // SAFETY: a block a superblock of a row, `tokens` of them inside
+            // `x` (`check`) and inside `xs`, whose rows are at least the
+            // narrow path's and at most `max_tokens`.
+            unsafe { launch.launch(dims(tokens, s.hidden / 256, 256)) }?;
+        }
 
         let mut launch = Cuda::launch(stream, &layer.ffn[usize::from(!one)]);
         launch

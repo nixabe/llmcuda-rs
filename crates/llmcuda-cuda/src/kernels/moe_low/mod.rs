@@ -61,7 +61,7 @@ use std::fmt;
 
 use cudarc::driver::DriverError;
 
-pub use buffers::LowBuffers;
+pub use buffers::{LowBuffers, Quantized};
 pub use format::{LowFormat, StackLayout};
 pub use kernels::{LowExperts, LowStacks};
 

@@ -1982,6 +1982,28 @@ GiB more and is no faster at a million positions. The figures, and what a
 prompt that long returns, are in
 [BENCHMARKS.md](BENCHMARKS.md#nemochonk-nano-95b-a7b-nemochonk).
 
+**Two and four conversations** take the same command with other slots. Two of
+614,400 tokens, images and drafts included, want `--mmproj-on-demand` and leave
+0.09 GiB, so nothing else can use the card; four of 307,200 leave as much, with
+the drafter and without images:
+
+```sh
+llmcuda -m NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf \
+  --mmproj mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf --mmproj-on-demand \
+  --spec-type draft-mtp --spec-draft-model mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+  -c 1228800 -s 2 --prefill-chunk 2048 --cache-type-k q8_0 --cache-type-v q8_0
+
+llmcuda -m NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf \
+  --spec-type draft-mtp --spec-draft-model mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+  -c 1228800 -s 4 --prefill-chunk 2048 --cache-type-k q8_0 --cache-type-v q8_0
+```
+
+Two that write at once have 84 to 92 tok/s each at 2,300 tokens and 56 to 62 at
+592,000, four have 53 and, at 299,000, 41; while one reads a long prompt the
+others nearly stop ([BENCHMARKS.md](BENCHMARKS.md#two-and-four-slots)). For
+four with images, `-c 1048576 -s 4` with the first command's options is planned
+with 1.24 GiB left.
+
 Of the plan 0.85 GiB is a pass's scratch: one allocation in which blocks that
 never run together lie over each other (`nemochonk/cuda/scratch.rs`), laid
 out before there is a device, so the plan is what is allocated.
@@ -2065,15 +2087,21 @@ is expected to pay at the rate the text is running at, down to none. What
 passes cost is taken from the server's own steps. `--spec-draft-n-max` is the
 most, 3 at most, which is the default and the setting.
 
-Sequences decode one after another in any case, so each drafts, however many
-there are. The file repeats the model's embedding and head in Q8_0. They are
-not loaded: the model's own serve the block as well, and that is 0.8 GiB less.
-What the block costs is 1.68 GiB of weights, one more layer of caches (0.46
-GiB at 614,400 positions in `q8_0`) and 0.09 GiB for taking back.
-[BENCHMARKS.md](BENCHMARKS.md#drafts) has what it brings: more on maths, code
-and edits than on prose, and least on Chinese. From half a million tokens on a
-story is written 2 to 3% slower with it and code still 1.2 to 1.3 times as
-fast, so leave its two options out for long prose alone.
+A sequence that decodes alone is drafted for so. Two that share a pass are
+drafted for together, in one pass of the block, a token each at most, where
+the row that verifies it is worth its time. Three or four are not: there a row
+of the pass costs more than a draft brings
+([BENCHMARKS.md](BENCHMARKS.md#nemochonk-sequences-that-decode-together-read-the-weights-once)),
+and the block goes over the rows it has missed some 30 at a time, so that it
+can draft again once the others are done. The file repeats the model's
+embedding and head in Q8_0. They are not loaded: the model's own serve the
+block as well, and that is 0.8 GiB less. What the block costs is 1.68 GiB of
+weights, one more layer of caches (0.46 GiB at 614,400 positions in `q8_0`)
+and 0.09 GiB for taking back. [BENCHMARKS.md](BENCHMARKS.md#drafts) has what
+it brings: more on maths, code and edits than on prose, and least on Chinese.
+From half a million tokens on a story is written 2 to 3% slower with it and
+code still 1.2 to 1.3 times as fast, so leave its two options out for long
+prose alone.
 
 ## Chat format
 
@@ -2091,9 +2119,12 @@ flag or a request that names none gets it.
 ## What exists, and what does not
 
 - **Forward**: `NemoModel`, `NemoPass`, `NemoState`. A pass is one
-  sequence's consecutive positions; several sequences decode one after
-  another.
-- **Serving**: chunked prefill, decode, plain or drafted, and prefix reuse by
-  checkpoints of the recurrent states, as `muse-glimmer`'s.
-- **Not done**: several sequences in one decode pass, HIP, and a model over
-  several cards.
+  sequence's consecutive positions, or the next token of each of up to four
+  sequences (`run_together`), or that of two with a draft behind each
+  (`verify_together`): a row then reads and writes its own sequence's caches
+  and states, whose addresses go with the launch, and the weights are read
+  once for all.
+- **Serving**: chunked prefill, decode, plain or drafted, a pass for up to
+  four sequences together, and prefix reuse by checkpoints of the recurrent
+  states, as `muse-glimmer`'s.
+- **Not done**: HIP, and a model over several cards.

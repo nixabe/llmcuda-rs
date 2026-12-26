@@ -1470,8 +1470,8 @@ beside it, a sequence that had written 131 tok/s wrote 4.2, a token every
 
 ## NemoChonk Nano 95B A7B (`nemochonk`)
 
-`NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf`, one sequence on a host
-with one Quadro RTX 8000. llama.cpp is `0fd7adf8e`.
+`NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf` on a host with one Quadro
+RTX 8000, one sequence where nothing else is said. llama.cpp is `0fd7adf8e`.
 
 ### Against llama.cpp
 
@@ -1553,6 +1553,55 @@ same text, no server and no drafter, in turns on one load, three rounds:
 What `q8_0` changes is of the size of what another cut of the prompt changes,
 and it is what leaves room for both. Binary16 leaves 2.65 GiB with the tower
 alone and 1.83 with the block alone.
+
+### Two and four slots
+
+Sequences that decode together share a pass, a row each, up to four; one alone
+drafts up to three tokens, two one each, three or four none
+([below](#nemochonk-sequences-that-decode-together-read-the-weights-once)). The
+release at `91fda9f`, `q8_0`, the drafter loaded, `-c 1228800` in two slots with
+the tower on demand and in four without it: each sequence's own text was read
+first, then all were asked at once for 500 greedy tokens, in code and in prose;
+tok/s while all of them write, and what the first of them writes alone,
+drafting. One run each.
+
+| Tokens in each | Two: each, in all | Four: each, in all | One alone |
+| ---: | ---: | ---: | ---: |
+| 2,327, code | 89–92, **181** | 53, **211** | 126–131 |
+| prose | 84, **168** | 53, **212** | 112–114 |
+| 34,612, code | 80–87, **167** | 50, **200** | 124–125 |
+| prose | 81–82, **163** | 51, **203** | 114–115 |
+| 135,438, code | 77–83, **159** | 47, **188** | 112–114 |
+| prose | 74–77, **151** | 47, **188** | 110–111 |
+| 299,487, code | 73–77, **150** | 41, **165** | 115–119 |
+| prose | 68, **136** | 42, **168** | 98–99 |
+| 592,355, code | 61–62, **123** | | 98 |
+| prose | 56–57, **113** | | 87 |
+
+**Two slots of 614,400 fit**, with the drafter and the tower on demand
+(`-c 1228800 -s 2 --mmproj-on-demand`): planned at 47.18 GiB, 48,018 MiB in use
+with both read to 592,000 tokens and 385 free. The server's own memory on the
+host was then 11.7 GiB. Four of 307,200 fit with the drafter alone: 47.17 GiB,
+47,984 MiB and 419, and 8.3 GiB on the host. Four of 262,144 with the tower on
+demand as well are planned at 46.03 GiB, and were not loaded.
+
+**A long prompt all but stops the others.** While 122,545 tokens were read
+beside it, a sequence that had written 130 tok/s wrote 6.3, a token every 271
+ms and once 293, on two slots, and 6.8 on four: a step carries one token of it
+and as much prompt as [`--max-step-ms`](SCHEDULER.md#the-step-limit) allows.
+The prompt took 51 s, 2,415 tok/s in place of 3,150. That limit cuts a prompt
+by the time its pieces take, and another cut changes the last bits of a
+prompt's rows, so an answer begun beside others can take another word at a
+near tie from one run to the next. With `--max-step-ms 0` every text after
+2,300 and 34,600 tokens was the same in three runs, alone and beside another.
+
+**A prompt over a slot's share is served where the card has room for it.** On
+the two slots, while one sequence wrote 6,000 tokens: a prompt of 638,855
+tokens was answered after 303 s, and one of 699,022 failed after 1.6 s, status
+500, `out of memory`. The one that wrote had all its tokens both times, its
+longest pause 308 and 40 ms, and the next request was served. But a sequence
+kept on the card had made room for the prompt that failed: the next turn of
+that conversation, 58,333 tokens, took 23.3 s in place of 0.5.
 
 ### One sequence of 1,048,576 on the card
 
@@ -3753,6 +3802,53 @@ would still pay. Replayed over the traces of those six texts at the prices
 above, against plain decoding: the rule 1.17, the best fixed way (one token,
 verified when it is given 0.4) 1.16, two whatever they are given 1.04.
 
+## `nemochonk`: sequences that decode together read the weights once
+
+A step of one row is mostly weights read for that one row. Four rows of one
+text, which drafting made cheap, take 1.9 times one row's time and not four,
+and nothing in a product, a norm or a router asks whose a row is. What asks is
+the recurrent layers, whose state is a sequence's, and the attention, whose
+keys and values are. So a narrow pass takes the next token of each of up to
+four sequences: a recurrent layer runs a block a head of each sequence, and a
+row of attention scores, picks and reads the cache it names. Two sequences
+write 1.22 to 1.45 times as much in all as when they took turns, each with its
+own drafts, and four 1.44 to 1.82 times.
+
+What three more rows cost at 2,048 tokens, by nsys: 9.50 ms of kernels in a
+pass of one row and 18.54 in one of four sequences. Of the 9.0 between them
+3.7 are routed experts, which each row picks for itself (1.6 → 5.3), and 4.7
+the products of the projections and the head, which read a matrix once but
+unpack it into more sums. Recurrent layers and attention are 0.5. Four rows of
+one text are 17.75, for they pick more of the same experts. At depth it is the
+indexer: a row scores every position of its own cache, so a second sequence
+costs 3.1 ms at 2,048 tokens and 5.5 at 590,000.
+
+**A row has the bits it has alone**, for the reason a drafted row has them
+(above): its sums are split as its own position says, not the pass's. So a
+sequence's tokens are the same whoever joins or leaves.
+
+**An address in a struct costs more than the pointer it stands for.** The
+caches' addresses go with the launch, one a row, so nothing is written to the
+card for a step. The first form made one sequence alone 1% slower at 2,048
+tokens and more at depth, for two reasons that show only in the PTX: an
+address that is an integer until it is cast gives generic loads (`ld` for
+`ld.global.nc`), and picking a row's entry with an index known at run time
+copies the struct to every thread's stack. The addresses are offsets now from a
+pointer argument that is null, and the entry is picked by comparing constants.
+The loads are what they were, and so is the time.
+
+**Beside one other sequence a draft still pays, beside two it does not.** A
+pass of one to four sequences takes 9.32, 12.41, 15.18 and 19.3 ms at 2,048
+tokens: the third row is the cheapest and the fourth the dearest. Two
+sequences leave two rows, and the MTP block drafts for both at once for a
+fifth more than for one. Replayed over the traces of four texts, one draft
+each, verified when it is given 0.7: 1.083 of the undrafted pass at 2,048
+tokens and 1.046 at 600,000. Two servers with it and without, in turns: 1.07
+to 1.15 for code from 2,300 to 592,000 tokens, and for a story 1.09 at 2,300,
+1.07 at 34,600, 1.03 at 299,000 and 0.99 at 592,000. In the server the likeliest draft has the
+first free row, and each has one only while it is expected to bring more than
+its time does at the rate that both texts run at.
+
 ## `moe_low`: a low-bit expert is its unpacking, so unpack into the operand
 
 `moe_low` runs routed experts in IQ2_XXS to IQ4_XS and Q4_K for shapes with
@@ -4635,6 +4731,7 @@ Each row gives the decisive measurement and why it lost.
 | Split-K in the LM head | 248,320 warps vs 2,304 resident (107×) | adds a launch, a `vocab × K` buffer and a split-dependent sum order for no occupancy gain; a unit test asserts it |
 | `hy_v4_flash` unfolded window (WHY) read otherwise: 64 rows a block in place of 128; blocks that stay and walk along the head, asking for the next rows' queries ahead, begun together or staggered | `hy4_band`, 32 heads, 2,048 rows: **947**, **1,040 to 1,051** and 947 us against 943. A block of 64 rows loads 576 keys for them where 128 rows load 640; one that stays saves the first loads and has the barriers of a pipeline instead. |
 | `hy_v4_flash` unfold (WHY) with `k_b` and `v_b` decoded once by a launch of their own; with a word pair's two rows side by side in the stage, so that the operand needs no moves; with the next loads written ahead | `hy4_unfold`, 32 heads, 2,048 rows: **735 + 64**, **899** and 728 us against 726 to 735. Decoding is hidden behind the products already. The moves went, 124 of them for 128 products, and the loads collided. |
+| `nemochonk` drafts in the one row that three sequences leave free (WHY has two sequences) | Replayed over the traces of four texts at the measured prices, the likeliest of three drafts verified when it is given 0.7, the best of the fixed bounds: **0.950** of the undrafted pass at 2,048 tokens and **0.975** at 600,000 | the fourth row of a pass is its dearest, 4.1 ms, and drafting for three is paid for by one token |
 | `nemochonk` keys read once for neighbouring rows of a pass; its router on the tensor cores in a wide pass | **Estimates, nothing was built**: about 2% and 1.5% of a pass | too little for two more kernels to keep |
 | `mma.m16n8k16` | — | NVRTC emits PTX at `compute_75`, `ptxas` rejects it (sm_80+); hand-decompose to `m16n8k8` / `m8n8k16` |
 | `muse-glimmer`'s FFN gate and up at 3.44 bits (Q3_K or IQ3_S) to cut a decode step's bytes | 12% fewer bytes a step; measured in llama.cpp only ([Quantizations](#quantizations-of-the-weights)): decode **30.45** (Q3_K) and **26.31** (IQ3_S) against 33.77 for all Q4_K, KL from Q8_0 0.062 and 0.045 against a requantized Q4_K's 0.023 | on Turing these formats are bound by their unpacking, not their bytes: llama.cpp's kernels, which contract 8-bit activations in one `dp4a` per four weights, are slower than Q4_K's with 12% less to read. The engine's GEMV spends three `dp4a` per four weights on its 22-bit activations, so it has less room, not more. IQ4_XS (5% fewer bytes, KL 0.027) is the format that reads faster here, and in the engine fewer instructions too (WHY, "past one row a decode step is instructions") |

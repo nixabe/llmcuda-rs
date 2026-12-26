@@ -4,7 +4,9 @@
 //! A drafted text has to be the text written without drafts, so what is held
 //! to the bit is the trunk: a row of a pass of up to four has the logits it
 //! has alone, wherever the pass lies, and after a pass whose last rows are
-//! taken back the sequence is where it was. What the block drafts can only
+//! taken back the sequence is where it was. The same holds where the rows are
+//! those of several sequences, which come and go, and what the block drafts
+//! for one of them after is what it would have without the others. What the block drafts can only
 //! be good or bad. It is held to its CPU reference and to how much of the
 //! model's own text it foresees.
 //!
@@ -43,6 +45,12 @@ struct Rig {
 }
 
 impl Rig {
+    fn new_state(&self, cache: KvCacheType) -> NemoState {
+        NemoState::new(&self.stream, &self.model, CAPACITY, cache)
+            .and_then(|state| state.drafted(&self.stream, &self.model))
+            .expect("a sequence")
+    }
+
     fn new(file: &GgufFile, block: &GgufFile) -> Self {
         let ctx = Cuda::open(0).expect("device 0 opens");
         let stream = Cuda::default_stream(&ctx);
@@ -173,14 +181,8 @@ impl Rig {
             for token in &mut window[right..] {
                 *token = 1000 + 7 * step as u32;
             }
+            self.catch_up(&text[..prompt.len() + at + 1]);
             let (stream, model, state) = (&self.stream, &self.model, &mut self.state);
-            if state.unread() > NemoPass::UNREAD {
-                let read = state.position() + 1;
-                let unread = &text[read - state.unread()..read];
-                self.pass
-                    .catch_up(stream, model, &self.mtp, state, unread)
-                    .unwrap();
-            }
             self.pass.verify(stream, model, state, &window).unwrap();
             let logits = self.logits(rows);
             for (r, row) in logits.chunks(self.model.vocab()).take(right).enumerate() {
@@ -200,6 +202,116 @@ impl Rig {
             "from {}: {at} rows in {step} passes, the bits they have alone",
             prompt.len()
         );
+    }
+
+    /// Greedy texts after `prompts` by themselves, and then in passes of a
+    /// row each while others join them and leave: the bits of every row, and
+    /// what is drafted after the last, are the ones without company.
+    fn a_row_among_sequences_has_the_bits_it_has_alone(
+        &mut self,
+        prompts: &[&[u32]],
+        cache: KvCacheType,
+    ) {
+        const STEPS: usize = 36;
+        let vocab = self.model.vocab();
+        let mut texts = Vec::new();
+        let mut alone = Vec::new();
+        let mut states = Vec::new();
+        for prompt in prompts {
+            self.state = self.new_state(cache);
+            let mut text = prompt.to_vec();
+            text.push(self.enter(prompt, 2048));
+            let mut rows = Vec::new();
+            for _ in 0..STEPS {
+                self.catch_up(&text);
+                let (stream, model, state) = (&self.stream, &self.model, &mut self.state);
+                let last = &text[text.len() - 1..];
+                self.pass.run(stream, model, state, last, 1, None).unwrap();
+                text.push(self.pass.greedy(stream, model, 1).unwrap()[0] as u32);
+                rows.push(self.logits(1));
+                let state = &mut self.state;
+                self.pass.note(&self.stream, state, 0, 1).unwrap();
+            }
+            let drafted = self.draft(&text);
+            alone.push((rows, drafted));
+            texts.push(text);
+            self.state = self.new_state(cache);
+            self.enter(prompt, 2048);
+            let entered = self.new_state(cache);
+            states.push(core::mem::replace(&mut self.state, entered));
+        }
+        // The steps each has taken. The last joins late, and the second takes
+        // turns off, so that the rows are of other sequences now and then.
+        let mut done = vec![0; prompts.len()];
+        let (mut step, mut passes) = (0, 0);
+        while done.iter().any(|&d| d < STEPS) {
+            let mut on: Vec<usize> = (0..prompts.len())
+                .filter(|&i| done[i] < STEPS && (i + 1 < prompts.len() || step >= 5))
+                .filter(|&i| i != 1 || step % 3 != 2)
+                .collect();
+            step += 1;
+            let shift = step % on.len().max(1);
+            on.rotate_left(shift);
+            on.truncate(NemoPass::TOGETHER);
+            if on.is_empty() {
+                continue;
+            }
+            for &i in &on {
+                core::mem::swap(&mut self.state, &mut states[i]);
+                self.catch_up(&texts[i][..prompts[i].len() + done[i] + 1]);
+                core::mem::swap(&mut self.state, &mut states[i]);
+            }
+            let tokens: Vec<u32> = on
+                .iter()
+                .map(|&i| texts[i][prompts[i].len() + done[i]])
+                .collect();
+            let mut each: Vec<Option<&mut NemoState>> = states.iter_mut().map(Some).collect();
+            let mut each: Vec<&mut NemoState> =
+                on.iter().map(|&i| each[i].take().expect("once")).collect();
+            let (stream, model) = (&self.stream, &self.model);
+            self.pass
+                .run_together(stream, model, &mut each, &tokens)
+                .unwrap();
+            for (row, state) in each.iter_mut().enumerate() {
+                self.pass.note(stream, state, row, 1).unwrap();
+            }
+            let logits = self.logits(on.len());
+            for (row, &i) in logits.chunks(vocab).zip(&on) {
+                let same = row.iter().zip(&alone[i].0[done[i]]);
+                let same = same.filter(|(a, b)| a.to_bits() == b.to_bits()).count();
+                let at = prompts[i].len() + done[i];
+                assert_eq!(same, vocab, "position {at} beside {on:?}, {cache:?}");
+                done[i] += 1;
+            }
+            passes += 1;
+        }
+        for (i, state) in states.into_iter().enumerate() {
+            self.state = state;
+            assert_eq!(
+                self.draft(&texts[i]),
+                alone[i].1,
+                "drafts of {i}, {cache:?}"
+            );
+        }
+        println!(
+            "{} sequences from {:?}, {cache:?}: {} rows in {passes} passes, the bits they \
+             have alone",
+            prompts.len(),
+            prompts.iter().map(|p| p.len()).collect::<Vec<_>>(),
+            STEPS * prompts.len(),
+        );
+    }
+
+    /// Take the block over `text`'s rows it has not read, if a step might
+    /// leave it more than are kept.
+    fn catch_up(&mut self, text: &[u32]) {
+        let (stream, model, state) = (&self.stream, &self.model, &mut self.state);
+        if state.unread() > NemoPass::UNREAD {
+            let unread = &text[state.position() + 1 - state.unread()..];
+            self.pass
+                .catch_up(stream, model, &self.mtp, state, unread)
+                .unwrap();
+        }
     }
 
     /// The same drafts from a checkpoint as from where it was taken.
@@ -272,6 +384,19 @@ fn drafts_are_good_and_leave_no_trace() {
     for prompt in [40, 1000, 2000] {
         rig.a_row_of_a_window_has_the_bits_it_has_alone(&text[..prompt]);
     }
+    // One that every pass reads whole, one that comes to the budget and one
+    // past it, and a fourth and a fifth.
+    let prompts = [
+        &text[..40],
+        &text[..2100],
+        &text[..2040],
+        &text[..700],
+        &text[..1300],
+    ];
+    for cache in [KvCacheType::Q8_0, KvCacheType::F16] {
+        rig.a_row_among_sequences_has_the_bits_it_has_alone(&prompts, cache);
+    }
+    rig.state = rig.new_state(KvCacheType::Q8_0);
     rig.a_checkpoint_holds_what_the_block_has_not_read(&text[..1500]);
     let foreseen = [40, 1000, 2000].map(|prompt| rig.foreseen(&text[..prompt]));
     println!("of three tokens drafted the text's were {foreseen:.2?}");

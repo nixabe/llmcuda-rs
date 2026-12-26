@@ -3,7 +3,8 @@
 //!
 //! The forward is held to llama.cpp elsewhere (`nemochonk_forward.rs`). This
 //! is the layer above it: requests prefill in pieces, decode beside each
-//! other and end; what one generates does not depend on its company; and a
+//! other in one pass and end; what one generates does not depend on its
+//! company, whoever joins or leaves and whichever steps it drafts in; and a
 //! request that begins as an ended sequence did resumes it, at a checkpoint
 //! or where it stands. With the image projector's file there too, a resumed
 //! prompt's images are its own and no other's. With the MTP block's, all of
@@ -25,15 +26,26 @@ use llmcuda_engine::{
     DeviceId, Engine, SamplingParams, ServingConfig, SnapshotArenaSize, Speculation,
 };
 use llmcuda_kernels::pixtral_vision::preprocess;
-use llmcuda_model::{ModelConfig, PixtralConfig};
+use llmcuda_model::{KvCacheType, ModelConfig, PixtralConfig};
 use llmcuda_sched::SchedulerConfig;
 use llmcuda_sched::config::DEFAULT_WATERMARK_FRACTION;
 use llmcuda_sched::request::{NewRequest, RequestId};
 
-const SLOTS: u32 = 2;
+/// More than one pass takes together.
+const SLOTS: u32 = 5;
+/// Positions of all of them.
+const POSITIONS: u32 = SLOTS * 8192;
 
 /// A prompt and its images.
 type Asked<'a> = (&'a [i32], &'a [SequenceImage]);
+
+/// A request that comes after some steps of the others'.
+struct Guest<'a> {
+    asked: Asked<'a>,
+    output: u32,
+    sampling: SamplingParams,
+    after: usize,
+}
 
 /// An engine and the ids it has given out.
 struct Served {
@@ -61,9 +73,10 @@ impl Served {
         let sched = SchedulerConfig::new(4096, page, SLOTS, watermark, drafts)
             .expect("scheduler configuration")
             .with_prefill_slice(cache.gdn_retention_interval());
-        let engine = Engine::new(&[DeviceId::cuda(0)], cache, sched, 16_384 / page, SLOTS);
+        let engine = Engine::new(&[DeviceId::cuda(0)], cache, sched, POSITIONS / page, SLOTS);
         let serving = ServingConfig {
-            snapshot_slots: SnapshotArenaSize::dense(5),
+            // Three a slot, with the one on the card.
+            snapshot_slots: SnapshotArenaSize::dense(3 * SLOTS as usize - 1),
             vram_checkpoints: 1,
             speculation: match block {
                 Some(_) => Speculation::Mtp,
@@ -110,12 +123,29 @@ impl Served {
     }
 
     fn serve_asked(&mut self, asked: &[Asked<'_>], output: u32) -> (Vec<Vec<i32>>, usize) {
-        let ids: Vec<u64> = asked.iter().map(|a| self.place(*a, output)).collect();
+        let guest = |&asked| Guest {
+            asked,
+            output,
+            sampling: self.sampling,
+            after: 0,
+        };
+        let guests: Vec<Guest<'_>> = asked.iter().map(guest).collect();
+        self.serve_guests(&guests)
+    }
+
+    fn serve_guests(&mut self, guests: &[Guest<'_>]) -> (Vec<Vec<i32>>, usize) {
+        let mut ids = vec![0; guests.len()];
         let mut tokens: BTreeMap<u64, Vec<i32>> = BTreeMap::new();
         let (mut steps, mut first, mut done) = (0, 0, 0);
         while done < ids.len() {
+            for (id, guest) in ids.iter_mut().zip(guests) {
+                if guest.after == steps {
+                    self.sampling = guest.sampling;
+                    *id = self.place(guest.asked, guest.output);
+                }
+            }
             steps += 1;
-            assert!(steps < 200, "the requests did not complete");
+            assert!(steps < 300, "the requests did not complete");
             for (_, step) in self.engine.step_devices().expect("the step runs") {
                 for (id, token) in step.generated {
                     if first == 0 {
@@ -266,6 +296,62 @@ fn texts(s: &mut Served, pictured: bool) -> (Vec<Vec<i32>>, usize) {
     (said, s.steps - before)
 }
 
+/// Requests of every kind beside each other: one that reads all of its
+/// positions, one that comes to the budget and a retention boundary as it
+/// decodes, one past them, one of two pictures; one ends early and two come
+/// late, one of them to a fifth place. The first drafts, if anything does,
+/// before the others are there and after they have gone. Each says what it
+/// says alone, which is returned.
+fn guests(s: &mut Served, pictured: bool) -> Vec<Vec<i32>> {
+    let told = |sentences: usize| {
+        let told = SENTENCE.iter().cycle().take(23 * sentences);
+        let asked = OPENS.iter().chain(told).chain(&ASKS[..10]);
+        asked.copied().collect::<Vec<i32>>()
+    };
+    let (short, long, edge, late) = (told(2), told(95), prompt(8, 2030), told(5));
+    let (tokens, images) = pictures(0, 1);
+    let drawn = |seed| SamplingParams {
+        temperature: 1.0,
+        min_p: 0.005,
+        seed,
+        ..SamplingParams::GREEDY
+    };
+    let guest = |asked, output, sampling, after| Guest {
+        asked,
+        output,
+        sampling,
+        after,
+    };
+    let greedy = SamplingParams::GREEDY;
+    let mut guests = vec![
+        guest((&short[..], &[][..]), 100, greedy, 0),
+        guest((&edge, &[]), 45, greedy, 4),
+        guest((&long, &[]), 9, drawn(3), 4),
+        guest((&late, &[]), 30, drawn(5), 16),
+        guest((&short, &[]), 25, drawn(7), 18),
+    ];
+    if pictured {
+        guests[4] = guest((&tokens, &images), 25, greedy, 18);
+    }
+    let alone: Vec<Vec<i32>> = guests
+        .iter()
+        .map(|g| {
+            s.forget();
+            let by_itself = guest(g.asked, g.output, g.sampling, 0);
+            let (said, _) = s.serve_guests(&[by_itself]);
+            said[0].clone()
+        })
+        .collect();
+    s.forget();
+    let (together, _) = s.serve_guests(&guests);
+    for (index, (together, alone)) in together.iter().zip(&alone).enumerate() {
+        assert_eq!(together, alone, "guest {index} among others");
+    }
+    s.sampling = greedy;
+    println!("five that come and go: the tokens each says alone");
+    alone
+}
+
 #[test]
 fn company_resuming_and_drafts_change_no_token() {
     if !driver_available() {
@@ -275,19 +361,22 @@ fn company_resuming_and_drafts_change_no_token() {
     let Some((path, file)) = nemochonk_common::model_at() else {
         return;
     };
-    let model = ModelConfig::from_gguf(&file).expect("the configuration reads");
+    let mut model = ModelConfig::from_gguf(&file).expect("the configuration reads");
     drop(file);
     let projector = nemochonk_common::projector();
     let mut plain = Served::load(&path, &model, projector.clone(), None);
     company_and_resuming(&mut plain, projector.is_some());
+    let by_itself = guests(&mut plain, projector.is_some());
     let Some(block) = nemochonk_common::mtp() else {
         return;
     };
     let (want, steps) = texts(&mut plain, projector.is_some());
     drop(plain);
 
-    let mut drafting = Served::load(&path, &model, projector.clone(), Some(block));
+    let mut drafting = Served::load(&path, &model, projector.clone(), Some(block.clone()));
     company_and_resuming(&mut drafting, projector.is_some());
+    let drafted = guests(&mut drafting, projector.is_some());
+    assert_eq!(drafted, by_itself, "drafts changed a guest's text");
     let (got, fewer) = texts(&mut drafting, projector.is_some());
     for (index, (got, want)) in got.iter().zip(&want).enumerate() {
         assert_eq!(got, want, "drafts changed text {index}");
@@ -297,6 +386,11 @@ fn company_resuming_and_drafts_change_no_token() {
         want.len()
     );
     assert!(fewer < steps, "no draft was kept");
+    drop(drafting);
+
+    (model.kv_cache.k, model.kv_cache.v) = (KvCacheType::Q8_0, KvCacheType::Q8_0);
+    let mut narrow = Served::load(&path, &model, projector.clone(), Some(block));
+    guests(&mut narrow, projector.is_some());
 }
 
 /// What a sequence says depends neither on its company nor on where it

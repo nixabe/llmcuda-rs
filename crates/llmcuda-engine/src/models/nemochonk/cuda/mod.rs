@@ -1,8 +1,9 @@
 //! `nemochonk` on one CUDA device: the weights, a sequence's caches and
 //! states, and the passes that advance it.
 //!
-//! **Passes.** A pass is consecutive positions of one sequence: a piece of
-//! its prompt, or the few rows of a decode step. One of at most
+//! **Passes.** A pass is consecutive positions of one sequence, a piece of
+//! its prompt or a token and what is drafted after it (`verify`), or the next
+//! token of each of a few sequences (`together`). One of at most
 //! [`GEMV_MAX_ROWS`](llmcuda_cuda::kernels::nemo::GEMV_MAX_ROWS) rows
 //! contracts on GEMVs over the activations' 22-bit planes, whose result for
 //! a row does not depend on the rows beside it; a wider one on the
@@ -32,6 +33,7 @@ mod plan;
 mod scratch;
 pub mod serve;
 mod state;
+mod together;
 mod verify;
 pub mod vision;
 mod weights;

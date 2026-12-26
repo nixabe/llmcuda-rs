@@ -5,9 +5,9 @@
 //! sequence, on the host for a sampled or constrained one, grammar applied
 //! first.
 //!
-//! **Decode.** A step runs its sequences one after another, a pass of one
-//! row each: this forward's passes are one sequence's. A sequence's tokens
-//! do not depend on what else is served.
+//! **Decode.** Sequences that decode beside each other share a pass, a row
+//! each, up to four; more go four at a time (`together`). A row has the bits
+//! it has alone, so a sequence's tokens do not depend on what else is served.
 //!
 //! **Prefix reuse.** A sequence that ends stays on the device, a resident,
 //! with copies of its recurrent states at the retention boundaries it
@@ -28,8 +28,9 @@
 //! ([`NemoMtp`](super::NemoMtp)) a decode step runs a sequence's token and
 //! what is drafted after it as the rows of one pass (`drafted`). Each row
 //! chooses what it would have chosen by itself, so drafts change how many
-//! tokens a step yields and never which. As sequences run one after another
-//! anyway, each drafts whatever is beside it.
+//! tokens a step yields and never which. Only a sequence that decodes alone
+//! drafts: beside others the pass's rows are theirs, and the block goes over
+//! what it has missed, some 30 rows at a time.
 //!
 //! What it does not do, each refused where it is asked for: other drafters,
 //! decision requests, and the shared prefix tree's snapshots.
@@ -38,6 +39,7 @@ mod drafted;
 mod images;
 mod load;
 mod runtime;
+mod together;
 
 pub use drafted::DRAFTS;
 pub(crate) use load::NemoRuntime;

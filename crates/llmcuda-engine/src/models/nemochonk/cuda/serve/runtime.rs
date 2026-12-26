@@ -8,7 +8,7 @@ use llmcuda_grammar::ToolConstraint;
 use llmcuda_sched::request::{BatchDescription, NewRequest, RequestId};
 use smallvec::SmallVec;
 
-use super::super::NemoState;
+use super::super::{NemoPass, NemoState};
 use super::drafted::DRAFTS;
 use super::images::ImageRows;
 use super::load::{NemoRuntime, Sequence};
@@ -57,8 +57,23 @@ impl NemoRuntime {
         Ok(chosen)
     }
 
-    /// One token of a decoding sequence, after `token`.
+    /// One token of a sequence that decodes by itself, after `token`, or
+    /// more where it drafts.
     fn decode(
+        &mut self,
+        id: RequestId,
+        token: i32,
+        generated: &mut Generated,
+        stopped: &mut Stopped,
+    ) -> Result<(), RuntimeError> {
+        let seq = self.sequences.remove(&id);
+        let mut seq = seq.ok_or(RuntimeError::UnknownRequest(id))?;
+        let ran = self.decode_alone(id, token, &mut seq, generated, stopped);
+        self.sequences.insert(id, seq);
+        ran
+    }
+
+    fn decode_alone(
         &mut self,
         id: RequestId,
         token: i32,
@@ -233,23 +248,25 @@ impl ModelRuntime for NemoRuntime {
     fn execute(&mut self, scheduled: BatchDescription) -> Result<RuntimeStep, RuntimeError> {
         let mut generated = SmallVec::new();
         let mut stopped = SmallVec::new();
-        // A sequence leaves the table for its pass, and returns to it
-        // whether or not that ran.
+        let mut live: SmallVec<[(RequestId, i32); 8]> = SmallVec::new();
         for item in &scheduled.decodes {
-            let id = item.id;
-            let mut seq = self
-                .sequences
-                .remove(&id)
-                .ok_or(RuntimeError::UnknownRequest(id))?;
+            let seq = self.sequences.get(&item.id);
+            let seq = seq.ok_or(RuntimeError::UnknownRequest(item.id))?;
             // Without a token to feed the request is finished, and this
             // step's sweep will collect it.
-            let ran = match seq.output.next_token() {
-                Some(token) => self.decode(id, token, &mut seq, &mut generated, &mut stopped),
-                None => Ok(()),
-            };
-            self.sequences.insert(id, seq);
-            ran?;
+            if let Some(token) = seq.output.next_token() {
+                live.push((item.id, token));
+            }
         }
+        // One that is left over, or alone, has the rows for drafts.
+        for group in live.chunks(NemoPass::TOGETHER) {
+            match *group {
+                [(id, token)] => self.decode(id, token, &mut generated, &mut stopped)?,
+                _ => self.decode_together(group, &mut generated, &mut stopped)?,
+            }
+        }
+        // A sequence leaves the table for its pass, and returns to it
+        // whether or not that ran.
         for item in &scheduled.prefills {
             let id = item.id;
             let mut seq = self

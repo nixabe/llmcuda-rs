@@ -107,7 +107,8 @@ the SDK for.
   `draft-mtp` and, on the HIP build, `spec-dflash` with its DFlash2 drafter
   file;
   `--no-jinja` for a model that needs its template. One value of a choice
-  can be greyed on its own — `draft-mtp` for a file with no MTP head,
+  can be greyed on its own — `draft-mtp` for a file with no MTP head
+  (NemoChonk's is a second file, so there it stays and asks for that one),
   `q8_0` for a model that reads its cache as f16. What such a setting was
   set to stays in the profile and is left off the command line, so a
   profile made for one model starts another. Until the file is read
@@ -142,8 +143,9 @@ the SDK for.
 - **Models** — scans a folder (four levels deep) for `.gguf` files and says
   what each one is from its own `general.architecture`: a model the engine
   serves, an unsupported model, a vision projector (`clip`) for `--mmproj`, or
-  a DFlash/DSpark drafter for `--spec-draft-model`. "Use" puts the path in the
-  right field, and for a drafter also selects `--spec-type spec-dflash`.
+  a drafter for `--spec-draft-model`: DFlash, DSpark or an MTP block in a file
+  of its own. "Use" puts the path in the right field, and for a drafter also
+  selects `--spec-type spec-dflash`, or `draft-mtp` for an MTP block.
 - **Console** — the server's output, colour-coded by level, with the GUI's
   own lines (the command, the exit status) in blue. Keeps the last 100,000
   lines. Text selects as in a terminal: drag across lines, double-click for

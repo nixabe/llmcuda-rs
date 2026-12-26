@@ -91,7 +91,7 @@ set by an environment variable; [docs/CLI.md](docs/CLI.md) has them all.
 
 The two largest models have settings of their own for one long conversation:
 1,048,576 tokens on Hy4.1-flash, which needs two cards and some 40 GiB of host
-memory, and 614,400 with images on NemoChonk, on one card:
+memory, and 614,400 with images and drafting on NemoChonk, on one card:
 
 ```sh
 llmcuda -m Hy4.1-flash-IQ3_S-00001-of-00002.gguf --split-mode tensor --split-cards 2 \
@@ -100,6 +100,7 @@ llmcuda -m Hy4.1-flash-IQ3_S-00001-of-00002.gguf --split-mode tensor --split-car
 
 llmcuda -m NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf \
   --mmproj mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf \
+  --spec-type draft-mtp --spec-draft-model mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
   -c 614400 -s 1 -ctk q8_0 -ctv q8_0 -pc 2048
 ```
 

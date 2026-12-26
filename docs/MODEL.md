@@ -1905,22 +1905,23 @@ The embedding table, 1.5 GiB, stays in host memory.
 A position is 2 KiB of indexer keys and, of keys and values over the eight
 layers, 8 KiB in binary16 or 4.25 in `q8_0`; a sequence is 30.2 MiB of
 recurrent state besides, whatever its length. To serve one conversation of
-614,400 tokens with images on one Quadro RTX 8000:
+614,400 tokens with images and drafts on one Quadro RTX 8000:
 
 ```sh
 llmcuda -m NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf \
   --mmproj mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf \
+  --spec-type draft-mtp --spec-draft-model mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
   -c 614400 -s 1 --prefill-chunk 2048 --cache-type-k q8_0 --cache-type-v q8_0
 ```
 
-What the server plans of the card's 47.27 GiB, and what that leaves:
+What the server plans of the card's 47.27 GiB leaves of it, in GiB:
 
-| One slot of | Cache | Text only | With the image tower |
-| ---: | --- | ---: | ---: |
-| 614,400 | `q8_0` | 40.74, 6.53 free | 42.42, 4.84 free |
-| 614,400 | binary16 | 42.94, 4.33 free | 44.62, 2.65 free |
-| 1,048,576 | `q8_0` | 43.33, 3.94 free | 45.01, 2.26 free |
-| 1,048,576 | binary16 | 47.08, 0.19 free | does not fit |
+| One slot of | Cache | Text only | Image tower | MTP block | Both |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 614,400 | `q8_0` | 6.53 | 4.84 | 4.30 | **2.62** |
+| 614,400 | binary16 | 4.33 | 2.65 | 1.83 | 0.15 |
+| 1,048,576 | `q8_0` | 3.94 | 2.26 | 1.39 | does not fit; 1.33 with the tower on demand |
+| 1,048,576 | binary16 | 0.19 | does not fit | does not fit | does not fit |
 
 1,048,576 is the trained context. Binary16, the default without the
 two cache flags, is at most 2% faster; with a million positions it runs on a
@@ -1974,6 +1975,51 @@ the embeddings of its tokens are too. A kept sequence knows an image by its
 content, so a request resumes only as far as its images are the same, and
 those it resumes past are not encoded again.
 
+## Drafting (`--spec-type draft-mtp`)
+
+`mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` is the publisher's MTP block,
+one more layer in a file of its own (`nemochonk/cuda/mtp.rs`, ported from
+llama.cpp's `build_mtp`). Its row at a position is made of the trunk's last
+row there and the embedding of the token after it, and its logits are of the
+token after that; to draft further it reads its own last row in the trunk's
+place. The layer attends as the trunk's sparse ones do, over one residual
+stream, and has 512 routed experts in MXFP4: a block is 32 four-bit floats
+under a power of two, which `moe_low` packs at load without changing a weight.
+
+**No token changes**, whether it is chosen greedily or drawn from a seed. A
+drafted token is verified in the decode step's own arithmetic, in which a
+row's bits do not depend on the rows beside it, so the row after a draft that
+was kept is the row plain decoding has. What a draft that was not kept leaves
+behind is taken back:
+
+- **Recurrent layers** carry 30.2 MiB from token to token. A pass that
+  verifies drafts keeps what is carried after each of its rows, and the state
+  becomes that of the last row that stands.
+- **Caches**, the indexer's keys and the block's own among them, are written
+  over from the first position that did not stand.
+- **The block reads only the trunk's rows.** What it wrote while drafting is
+  its own guess and is written over once the trunk's rows are there; a prompt
+  goes through it a pass behind the trunk, and an image's rows with it.
+- **A checkpoint** has the trunk's rows that the block has not read yet
+  beside the recurrent state, 30.6 MiB in all, so a resumed sequence drafts
+  what it would have.
+
+How long a draft is follows the text (`drafting/length.rs`, which Hy4.1-flash
+uses too). A row more in a pass costs a third of a step, for it reads experts
+of its own. The block says how likely each token is, and it goes on while
+another would pay for itself; of what it drafted, as much is verified as is
+expected to pay at the rate the text is running at, down to none. What passes
+cost is taken from the server's own steps. `--spec-draft-n-max` is the most,
+3 at most, which is the default and the setting.
+
+Sequences decode one after another in any case, so each drafts, however many
+there are. The file repeats the model's embedding and head in Q8_0. They are
+not loaded: the model's own serve the block as well, and that is 0.8 GiB less.
+What the block costs is 1.68 GiB of weights, one more layer of caches (0.46
+GiB at 614,400 positions in `q8_0`) and 0.09 GiB for taking back.
+[BENCHMARKS.md](BENCHMARKS.md#drafts) has what it brings: more on maths, code
+and edits than on prose, and least on Chinese.
+
 ## Chat format
 
 Mistral's: `[SYSTEM_PROMPT]`, `[AVAILABLE_TOOLS]`, `[MODEL_SETTINGS]` with the
@@ -1992,7 +2038,7 @@ flag or a request that names none gets it.
 - **Forward**: `NemoModel`, `NemoPass`, `NemoState`. A pass is one
   sequence's consecutive positions; several sequences decode one after
   another.
-- **Serving**: chunked prefill, decode, and prefix reuse by checkpoints of
-  the recurrent states, as `muse-glimmer`'s.
-- **Not done**: drafting with the publisher's MTP block (its experts are
-  MXFP4, which nothing here reads), HIP, and a model over several cards.
+- **Serving**: chunked prefill, decode, plain or drafted, and prefix reuse by
+  checkpoints of the recurrent states, as `muse-glimmer`'s.
+- **Not done**: several sequences in one decode pass, HIP, and a model over
+  several cards.

@@ -1510,6 +1510,25 @@ tokens besides. Twelve answers of 400 tokens each, code, prose, maths, tool
 calls, Chinese and an edit, greedy and drawn from a seed, are the same tokens
 with the projector loaded and without.
 
+### Drafts
+
+`bench_nemo_mtp`, the publisher's MTP block at most three tokens ahead, 200
+greedy tokens after a short prompt (434 tokens in for the edit), q8_0 caches,
+plain and drafted in turns on one load, three rounds, the median; tok/s:
+
+| Text | Plain | Drafted | | Tokens a pass | Kept, of those verified |
+| --- | ---: | ---: | ---: | ---: | --- |
+| maths | 110.2 | 136.4 | **1.24×** | 2.27 | 0.82, 0.70, 0.82 |
+| an edit to code | 111.5 | 133.9 | **1.20×** | 1.87 | 0.83, 0.77, 0.86 |
+| code | 110.8 | 129.9 | **1.17×** | 1.72 | 0.86, 0.78, 0.86 |
+| prose | 110.5 | 128.7 | **1.17×** | 1.77 | 0.76, 0.96, 0.86 |
+| tool calls | 109.7 | 126.5 | **1.15×** | 1.77 | 0.81, 0.58, 1.00 |
+| Chinese | 110.0 | 113.0 | **1.03×** | 1.39 | 0.66, 0.75, 1.00 |
+
+Together 127.6 for 110.5, 1.155×; the ranges are within 1% of a median. The
+last column is by a token's place in its draft. Every drafted text is the
+plain one, token for token.
+
 ### What a longer prompt costs
 
 A pass of 2,048 rows and a decode step on real text, binary16, `82ce288`,
@@ -3413,7 +3432,7 @@ decoding is 71.4:
 - **By confidence** drafts that many, and checks a row while the chance that
   it is kept, by the corrected confidence, is worth more than its time, at the
   rate the text has run at.
-- **The rule** (`hy_v4_flash::Lengths`) drafts one more than was worth checking
+- **The rule** (`drafting::length::Lengths`) drafts one more than was worth checking
   of the last draft, so that a high limit costs nothing and no setting has to
   follow when a pass gets cheaper. It believes the confidence less where the
   first tokens of this text's drafts have done worse than a fifth below it,
@@ -3547,6 +3566,52 @@ pair is one launch now (`nemo_norm`, `nemo_route_quant`): 661 → 605 launches
 a step, 0.9–1.6% more tok/s at 32,768 and 0.8–1.2% at 262,144 in three
 interleaved pairs each, the same bits. At 262,144 tokens 4.0% and 16.0% are
 left, the largest group 0.32 ms.
+
+## `nemochonk`: a drafted row needs a step's own bits, down to how its sum is split
+
+A pass of one to four rows takes 8.92, 11.70, 14.30 and 16.95 ms, each row's
+choice on the host, and a draft of one to three tokens 1.13, 2.24 and 3.36
+(434 tokens in, medians of 25, one RTX 8000). So a step with one draft pays
+when the model keeps 44% of them, and each further token when the draft is kept
+that far as often. Four rows are the widest pass in a step's own arithmetic.
+
+**The rows of a pass were not the rows of its steps.** The experts, the
+products and the recurrent layers of a narrow pass give each row the bits it
+has alone. Attention did not: a decoded row's 2,048 positions are dealt to up
+to 32 blocks, a warp's sums added at the end, and into how many was chosen from
+the pass's last position. A row in front of a multiple of 64 positions, with
+one behind it, was cut another way than by itself, and its sum came in another
+order. The logits differed in the last bits, and four of twelve answers of 400
+tokens took another word at a near tie. A row is now dealt as it would be
+alone, whatever is beside it, and the short ones leave their share of the
+launch idle. A decode step's bits and time are what they were, and over the
+seven runs since then of 300 to 400 rows, drafts right and wrong, none
+differs.
+
+**What a draft leaves is taken back by keeping, not by copying.** A pass that
+verifies writes each recurrent layer's state after every one of its rows,
+because the scan has it in registers there, and the state of the last row that
+stands becomes the sequence's. Copying 30 MiB before a pass and running the
+kept rows again, which is what a state like this usually costs, would be a
+second pass wherever a draft misses.
+
+**The model's own head and embedding serve the block.** Its file repeats both
+in Q8_0. Of three tokens drafted at each of 197 places of a greedy text, those
+that were the text's:
+
+| | code | prose | maths | tool calls | Chinese | an edit |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| the file's head | 1.54 | 1.13 | 1.73 | 1.21 | 0.66 | 1.38 |
+| the model's, in Q4_K | 1.55 | 1.16 | 1.73 | 1.18 | 0.67 | 1.41 |
+
+**How long a draft is** is the rule that Hy4.1-flash's drafts go by
+([above](#hy_v4_flash-a-draft-is-checked-as-far-as-its-next-row-pays)), with
+this block's prices and correction, `sigmoid(0.75 logit - 0.51)`: of the tokens
+it gives 0.75 the model chose 0.55, and of those it gives 0.95 or more 0.93. The
+block drafts a token at a time, so it is also asked after each whether another
+would still pay. Replayed over the traces of those six texts at the prices
+above, against plain decoding: the rule 1.17, the best fixed way (one token,
+verified when it is given 0.4) 1.16, two whatever they are given 1.04.
 
 ## `moe_low`: a low-bit expert is its unpacking, so unpack into the operand
 
@@ -4196,6 +4261,8 @@ Each row gives the decisive measurement and why it lost.
 | `nemochonk` indexer keys laid eight positions together, so that a warp's load is 512 bytes in a row (what `hy_pool_at` does) | One layer's picks at 262,144 positions, a real text's keys, three runs: **9.70–9.76 ms** as they are, 9.5–10.2 laid together, the same picks. With every key in L1 the walk is no faster either (6.8–7.8 of 8.1–8.6 ms): a load of sixteen lines is as good as one of four. |
 | `nemochonk` scan with 2, 4 or 16 columns a warp in place of 8, and 1, 2 or 4 warps a block | Medians of three runs: 8 columns **1.73–1.98 ms** a layer; 2 columns 2.32–2.72; 4 columns 1.89–2.14; 16 columns 3.31–3.46, whose state spills; 8 columns with two warps a block 2.21, with four 1.72–1.81. All give the same bits. |
 | `nemochonk` indexer walk at depth with three or four row sets a warp in place of two | The walk alone, one layer at 262,144 positions, one run each: **8.05 ms** with two, 8.01 and 8.10 with three, 7.65 with four, whose picks as a whole took longer (10.2–10.7 against 9.6–9.9). |
+| `nemochonk` drafts verified from a fixed confidence on, 0.6 and at most two, in place of the rule | Three alternating rounds of 200 tokens, six greedy texts: **1.137** of plain decoding against the rule's 1.155 at three and 1.148 at two; behind on five of the six and level on maths | a fixed bound verifies rows that the text's rate does not pay for, and drafts one token more than it uses |
+| `nemochonk`'s MTP block with the head in its own file, Q8_0, in place of the model's Q4_K | The table in WHY: kept as often, within 0.03 of a token of three either way | 0.8 GiB for nothing |
 | `hy_v4_flash` narrow Q8_0 products (WHY) with a kernel compiled for each width of matrix, with the scales of eight rows side by side so that one load has them all, or with warps side by side over a row that walk down the columns | `bench_hy4_trunk`, the products of a step at half of each layer or whole: **12.20 ms** against 12.22 with widths known at run time; **12.11** against 12.20, for a seventeenth more memory; **14.5** against 14.0. The scale loads and the loop's arithmetic are not what a warp waits for. |
 | `hy_v4_flash` turn between two blocks in a wide pass (WHY) with two or three positions a block sharing one read of the gate, 393 KB a position from the second cache; with every load of a position asked for before any is waited on; with the gate in binary16 | `bench_hy4_trunk`, 2,048 positions, one RTX 8000: **650 us** as it is. Two and three positions a block of 256 threads **887** and **1,096**, and spilled at 512; all loads first **635–641**, which is not worth a second kernel; that with the gate in binary16 **709**, for the conversions. The same traffic with no arithmetic in it is 433–460. |
 | `hy_v4_flash` divided pass (WHY) with uneven shares, more rows for the card whose clock is higher | `bench_hy4`, 16,384 tokens, tok/s: halves 3,282–3,287, the slower card with 42% 3,316, 39% 3,305–3,309, 37% 3,291–3,316, 35% 3,305, 25% 3,240–3,250 | 0.8% at best, and flat from 35 to 42%: the turn is the one step that can be shifted, and a block waits at both ends of it. The share would have to follow the cards' clocks, which follow their temperature |
@@ -4428,7 +4495,6 @@ Each row gives the decisive measurement and why it lost.
 | Split-K in the LM head | 248,320 warps vs 2,304 resident (107×) | adds a launch, a `vocab × K` buffer and a split-dependent sum order for no occupancy gain; a unit test asserts it |
 | `hy_v4_flash` unfolded window (WHY) read otherwise: 64 rows a block in place of 128; blocks that stay and walk along the head, asking for the next rows' queries ahead, begun together or staggered | `hy4_band`, 32 heads, 2,048 rows: **947**, **1,040 to 1,051** and 947 us against 943. A block of 64 rows loads 576 keys for them where 128 rows load 640; one that stays saves the first loads and has the barriers of a pipeline instead. |
 | `hy_v4_flash` unfold (WHY) with `k_b` and `v_b` decoded once by a launch of their own; with a word pair's two rows side by side in the stage, so that the operand needs no moves; with the next loads written ahead | `hy4_unfold`, 32 heads, 2,048 rows: **735 + 64**, **899** and 728 us against 726 to 735. Decoding is hidden behind the products already. The moves went, 124 of them for 128 products, and the loads collided. |
-| `nemochonk` drafting with its MTP layer (`mtp-…-MXFP4.gguf`) | A step of one, two, three and four rows, all to the head, at 32,768 tokens: **9.57, 12.77, 15.46 and 18.81 ms**. A drafted token is a layer and a head of 0.86 GB in Q8_0, some 2 ms more by its bytes | The steps are measured, the rest is arithmetic: one draft a step breaks even when 54% of them are taken, and gains 4% at three in five and 10% at seven in ten. The model card's short test (a smaller build, up to three drafts a step) has 61% taken on mathematics, 44% on code, 37% on prose. The file is 3.3 GiB, which a binary16 cache of the trained context does not leave. Not measured: this engine does not read MXFP4 |
 | `nemochonk` keys read once for neighbouring rows of a pass; its router on the tensor cores in a wide pass | **Estimates, nothing was built**: about 2% and 1.5% of a pass | too little for two more kernels to keep |
 | `mma.m16n8k16` | — | NVRTC emits PTX at `compute_75`, `ptxas` rejects it (sm_80+); hand-decompose to `m16n8k8` / `m8n8k16` |
 | `muse-glimmer`'s FFN gate and up at 3.44 bits (Q3_K or IQ3_S) to cut a decode step's bytes | 12% fewer bytes a step; measured in llama.cpp only ([Quantizations](#quantizations-of-the-weights)): decode **30.45** (Q3_K) and **26.31** (IQ3_S) against 33.77 for all Q4_K, KL from Q8_0 0.062 and 0.045 against a requantized Q4_K's 0.023 | on Turing these formats are bound by their unpacking, not their bytes: llama.cpp's kernels, which contract 8-bit activations in one `dp4a` per four weights, are slower than Q4_K's with 12% less to read. The engine's GEMV spends three `dp4a` per four weights on its 22-bit activations, so it has less room, not more. IQ4_XS (5% fewer bytes, KL 0.027) is the format that reads faster here, and in the engine fewer instructions too (WHY, "past one row a decode step is instructions") |

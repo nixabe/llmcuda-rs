@@ -260,7 +260,7 @@ happen, and that is what the router reckons with.
 `muse-glimmer`, `hy_v4_flash` and `nemochonk` keep ended sequences on the card
 and file no snapshots: a request resumes one of those sequences where it is,
 from a checkpoint of what its caches do not hold, 16.9 MiB for `hy_v4_flash`
-and 30.2 for `nemochonk` ([CLI.md](CLI.md#checkpoints)). Where cards share one
+and 30.2 for `nemochonk` (30.6 when it drafts) ([CLI.md](CLI.md#checkpoints)). Where cards share one
 copy of the model, each keeps its part of both.
 
 `qwen4exp` keeps them too, and on

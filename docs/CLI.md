@@ -125,7 +125,7 @@ opt-in Responses loop.
 | `--spec-draft-n-min <N>` | `LLMCUDA_SPEC_DRAFT_N_MIN` | `0` | Drop any draft that comes out shorter than this; `0` keeps every draft. |
 | `--spec-draft-p-min <P>` | `LLMCUDA_SPEC_DRAFT_P_MIN` | `0` | `draft-mtp`/`spec-dflash`: stop drafting at the first token whose probability under the drafter's own head falls below this; `0` disables the gate. |
 | `--spec-draft-p-split <P>` | `LLMCUDA_SPEC_DRAFT_P_SPLIT` | `0.1` | Accepted for llama.cpp flag compatibility; no current speculative decoder uses a split probability (llama.cpp's ignore it too). |
-| `--spec-draft-model <PATH>` | `LLMCUDA_SPEC_DRAFT_MODEL` | — | `spec-dflash`: the trained drafter GGUF. Required by that type. |
+| `--spec-draft-model <PATH>` | `LLMCUDA_SPEC_DRAFT_MODEL` | — | The drafter's GGUF. `spec-dflash`: the trained drafter, required by that type. `draft-mtp`: only for `nemochonk`, and required there, for its MTP block is a file of its own. |
 | `--spec-draft-batched` | `LLMCUDA_SPEC_DRAFT_BATCHED` | off | `muse-glimmer` with `spec-dflash` only: every decoding sequence drafts, and all their drafts are checked in one pass on the integer tensor cores. A request's tokens are that product's: the same at any concurrency, not guaranteed to be plain decoding's. See [below](#spec-dflash). |
 | `-cd, --ctx-size-draft <N>` | `LLMCUDA_CTX_SIZE_DRAFT` | `0` | `inkling2_loop` with `spec-dflash` only: positions of context the DSpark drafter's full-attention layer keeps for a sequence; `0` keeps every position (4 KiB each, 1 GiB at 262,144). Fewer truncates what that one drafter layer sees, which changes how many drafts are accepted and never what is generated. Fewer is also less to read every step: at 188,518 tokens on a 16 GiB Radeon RX 9070, 8,192 decoded at 56.1 tok/s and 32,768 at 30.5 ([TOOLCHAIN.md](TOOLCHAIN.md#200k-context-with-the-drafter-and-the-vision-tower)). |
 | `--watermark <F>` | `LLMCUDA_WATERMARK` | `0.01` | Fraction of the KV pool held back as admission headroom, in `[0, 1)`. Raise it if admission thrashes under load. |
@@ -311,7 +311,7 @@ weight-read pass. It ships as `none`.
 | `ngram-mod` | llama.cpp's n-gram → next-token table, shared across the worker's sequences | works; see below |
 | `ngram-map-k` | llama.cpp's key-n-gram map, drafting from the newest key match | works; see below |
 | `ngram-map-k4v` | as `ngram-map-k`, but tracking four continuations per key and drafting only a dominant one | works; see below |
-| `draft-mtp` | the model's own multi-token-prediction head | works; see below |
+| `draft-mtp` | the model's own multi-token-prediction head, which for `nemochonk` is a file of its own (`--spec-draft-model`) | works; see below |
 | `spec-dflash` | a trained block drafter in a separate GGUF (`--spec-draft-model`): DFlash for `qwen35moe`, DSpark for `inkling2_loop`, DFlash2 for `qwen4exp` (HIP build) and `muse-glimmer`, DFly2.1 for `hy_v4_flash` | works; see below |
 
 Whatever the type, **the output is the same**. A drafted token is accepted
@@ -558,6 +558,31 @@ again: by the windows counted and the rates above, a two-row window is
 about 14 ms against a step's 10, and a draft not kept about 11 more. A drafting sequence steps alone, so this is for
 one request at a time — three requests decoding together without drafting
 are faster than three drafting in turn.
+
+#### `nemochonk`
+
+The publisher's MTP block, `mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf`,
+is the only decoder this model takes:
+
+```sh
+llmcuda -m NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf -ctk q8_0 -ctv q8_0 \
+  --spec-type draft-mtp --spec-draft-model mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf
+```
+
+- **It changes no token**, greedy or sampled, with images or without.
+- `--spec-draft-n-max` is the most it drafts a step, 3 at most. How many it
+  does draft and how many of those are verified follows the text and what the
+  passes of this server take, down to none. The default of 3 is the setting.
+  `--spec-draft-p-min` ends a draft before the first token of a lower
+  confidence, before that decision. It is not needed.
+- **Every sequence drafts**, however many there are and whether it resumed a
+  kept one or not: they decode one after another with a drafter or without.
+- It costs 1.68 GiB, a layer more of a sequence's caches, and 0.09 GiB.
+  Preflight counts them and prints them as `drafter`. A checkpoint is 30.6 MiB
+  instead of 30.2.
+
+[MODEL.md](MODEL.md#drafting---spec-type-draft-mtp) describes it and
+[BENCHMARKS.md](BENCHMARKS.md#drafts) has what it brings.
 
 ### `spec-dflash`
 

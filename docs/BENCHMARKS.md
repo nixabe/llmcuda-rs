@@ -1462,11 +1462,17 @@ full. The server's memory on the host was then 43.6 GiB, 33.2 of them the
 n-gram table and 8 the checkpoints. In binary16 the two would need 16.9 GiB of
 caches a card, and do not fit.
 
-**A long prompt all but stops the others.** While 110,615 tokens were read
-beside it, a sequence that had written 131 tok/s wrote 4.2, a token every
-258 ms and once 950: a step carries one token of it and as much prompt as
-[`--max-step-ms`](SCHEDULER.md#the-step-limit) allows. The prompt took 57.5 s,
-1,925 tok/s in place of 3,120.
+**Beside a long prompt the others keep half of their time**
+([`--decode-share`](SCHEDULER.md#the-decode-share), 50 here by default). While
+106,161 tokens were read beside it, a sequence that had written 114 tok/s wrote
+47.5, its longest pause 288 ms, and the prompt was read at 1,032 tok/s. With
+`--decode-share 0` it wrote 4.2, a turn a piece of the prompt and none between,
+and the prompt was read at 1,977; read with nobody writing, at some 3,100. One
+run each, two slots. On four slots, prompts of some 28,000 tokens each, one run each: three writers
+have 57 tok/s each and 28 beside one prompt, two have 66 and 33 beside two, and
+one has 96 and 47 beside three. The prompts are read at 1,030 to 1,310 tok/s in
+all, and the longest pause is 283 ms beside one prompt, 363 beside two and 417
+beside three: each has a pass of its own in the step.
 
 ## NemoChonk Nano 95B A7B (`nemochonk`)
 
@@ -1585,13 +1591,18 @@ host was then 11.7 GiB. Four of 307,200 fit with the drafter alone: 47.17 GiB,
 47,984 MiB and 419, and 8.3 GiB on the host. Four of 262,144 with the tower on
 demand as well are planned at 46.03 GiB, and were not loaded.
 
-**A long prompt all but stops the others.** While 122,545 tokens were read
-beside it, a sequence that had written 130 tok/s wrote 6.3, a token every 271
-ms and once 293, on two slots, and 6.8 on four: a step carries one token of it
-and as much prompt as [`--max-step-ms`](SCHEDULER.md#the-step-limit) allows.
-The prompt took 51 s, 2,415 tok/s in place of 3,150. That limit cuts a prompt
-by the time its pieces take, and another cut changes the last bits of a
-prompt's rows, so an answer begun beside others can take another word at a
+**Beside a long prompt the others keep half of their time**
+([`--decode-share`](SCHEDULER.md#the-decode-share), 50 here by default).
+While 246,000 tokens were read beside it, a sequence that wrote 129 tok/s
+before wrote 56, its longest pause 310 ms, and the prompt took 200 to 204 s.
+With `--decode-share 0` it wrote 5.7 and the prompt took 106 to 109 s, with 33
+it wrote 38 and that took 150 to 152. A sequence 250,000 tokens in itself went
+from 107 tok/s to 49 beside a prompt of 30,000, and to 7.4 without a share.
+Medians of two or three runs, two slots.
+
+[`--max-step-ms`](SCHEDULER.md#the-step-limit) cuts a prompt beside others by
+the time its pieces take, and another cut changes the last bits of a prompt's
+rows, so an answer begun beside others can take another word at a
 near tie from one run to the next. With `--max-step-ms 0` every text after
 2,300 and 34,600 tokens was the same in three runs, alone and beside another.
 
@@ -4493,6 +4504,7 @@ Each row gives the decisive measurement and why it lost.
 
 | Attempt | Result |
 | --- | --- |
+| A step limit under 300 ms for `hy_v4_flash` and `nemochonk`, so that a session beside a long prompt writes more evenly ([the decode share](SCHEDULER.md#the-decode-share) at 50 in all of these) | A prompt of some 30,000 tokens beside one writer, three rounds in turns, at 300, 200, 150 and 100 ms: `hy_v4_flash` writes 45.6, 45.1, 45.1 and 44.6 tok/s and reads **1,040**, 837, 835 and 836; `nemochonk` 56.4, 55.3, 56.0 and 56.3, and reads **1,310**, 925, 896 and 899. The pauses do get shorter, 167 and 151 ms at the least. But a piece of prompt costs some 75 to 90 ms however short it is, for a wide pass reads nearly every expert once, so a piece of 256 tokens, which is the least there is, takes twice the time a token of one of 2,048 does. |
 | `nemochonk` scan (WHY) with the records touched 2, 4, 8 or 16 tokens ahead, a word a cache sector, so that they are in L1 when they are wanted | 2,048 rows, made-up inputs, one RTX 8000: **2.53 ms** a layer without, 2.60 / 2.25–2.57 / 2.57–2.59 / 2.40–2.57 with. One token ahead already hid the wait; what was left was how much the loads moved. |
 | `nemochonk` indexer keys laid eight positions together, so that a warp's load is 512 bytes in a row (what `hy_pool_at` does) | One layer's picks at 262,144 positions, a real text's keys, three runs: **9.70–9.76 ms** as they are, 9.5–10.2 laid together, the same picks. With every key in L1 the walk is no faster either (6.8–7.8 of 8.1–8.6 ms): a load of sixteen lines is as good as one of four. |
 | `nemochonk` scan with 2, 4 or 16 columns a warp in place of 8, and 1, 2 or 4 warps a block | Medians of three runs: 8 columns **1.73–1.98 ms** a layer; 2 columns 2.32–2.72; 4 columns 1.89–2.14; 16 columns 3.31–3.46, whose state spills; 8 columns with two warps a block 2.21, with four 1.72–1.81. All give the same bits. |

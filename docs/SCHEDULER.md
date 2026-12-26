@@ -80,6 +80,10 @@ The limit is a target, not a guarantee: a step is not cut short once it runs,
 and one that carries a prompt deeper or a decode wider than the last few goes
 over by what they did not show.
 
+A short step is a short pause and not yet a speed: a session has one turn a
+step, so beside a long prompt it writes three or four times a second however
+fast it is alone. What gives it a speed is the next section.
+
 What the default buys and costs, on one RTX 8000: one session generates while
 another loads a prompt of 24,000–29,000 tokens, median of three.
 
@@ -93,6 +97,56 @@ another loads a prompt of 24,000–29,000 tokens, median of three.
 Muse and Inkling run at the floor: one block takes them longer than the
 limit. With nobody generating a prompt loads as fast with the limit as
 without.
+
+### The decode share
+
+`--decode-share` is the part of the time, in percent, that sessions which are
+generating keep while there is prompt to compute beside them.
+
+A step that carries prompt beside decodes is paid for: what its prompt took is
+timed, and the steps after it only decode until they have taken
+`share / (100 − share)` of that. Then the next piece goes. At 50 a session so
+writes at about half the speed it has without the prompt, in runs between the
+pauses, and the prompt loads at about half of what the step limit leaves it.
+
+- **It is paid afterwards.** A prompt that fits one step is loaded at once,
+  whoever is generating, and only a second piece waits.
+- **A prompt is never held for good.** What is owed is a multiple of the time
+  prompts took and every step pays some of it, so at a share of `s` a prompt
+  takes at most `100 / (100 − s)` times as long, and 90 is the most that can be
+  asked for. When the last session that was decoding ends, so does the wait.
+- **Nothing is saved up.** Decoding with no prompt about earns nothing against
+  one that comes later.
+- **New requests wait as running prompts do**, for one share at most: a
+  request's first piece is prompt like any other.
+- **The router counts it.** A worker whose sessions keep a share is expected to
+  answer later than one whose do not ([`outlook`](../crates/llmcuda-sched/src/outlook.rs)).
+
+It is 50 for `hy_v4_flash` and `nemochonk`, whose prompts are the longest
+served, and 0 for every other model: a session then has its turns in the steps
+that carry the prompt and none between them.
+
+One session writes a story while another's prompt of about 30,000 tokens is
+read beside it, two slots of 614,400, the drafters loaded, medians of three
+rounds in turns:
+
+| | Share | Writer alone | beside the prompt | Longest pause | Prompt loads |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `hy_v4_flash`, two cards | 0 | 118 tok/s | 4.4 tok/s | 0.29 s | 1,984 tok/s |
+| | 33 | 114 | 31 | 0.28 s | 1,394 |
+| | **50** | 121 | **46** | 0.30 s | **1,040** |
+| `nemochonk` | 0 | 129 | 6.3 | 0.29 s | 2,504 |
+| | 33 | 129 | 37 | 0.28 s | 1,723 |
+| | **50** | 130 | **56** | 0.29 s | **1,310** |
+
+A story gets harder to draft as it goes on, and "alone" is its beginning. The
+same stretch of it that was written beside the prompt at 45 and 56 tok/s is
+written at 89 and 113 without one: half, on both. Sessions that share a pass
+keep half as well: three on `hy_v4_flash` had 57 tok/s each and 28 beside a
+prompt. A short prompt waits little: on `hy_v4_flash`, beside
+a session that writes, the first token came after 0.19 s for 300 tokens of
+prompt, as with no share, 0.72 s in place of 0.50 for 1,070, and 1.75 in place
+of 0.97 for 2,100.
 
 ## Rule 3: the budget-versus-block trap
 

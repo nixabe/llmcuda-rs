@@ -1756,8 +1756,10 @@ llmcuda -m Hy4.1-flash-IQ3_S-00001-of-00002.gguf --split-mode tensor --split-car
 
 - **Two such conversations** fit with `-c 1228800 -s 2 -ctk q8_0 -ctv q8_0`,
   images and drafter included. Both writing, each has some 60 to 66 tok/s and
-  neither drafts, and while one reads a long prompt the other nearly stops
-  ([BENCHMARKS.md](BENCHMARKS.md#several-slots)).
+  neither drafts. While one reads a long prompt the other writes at about half
+  of its speed, and the prompt takes twice as long for it
+  ([BENCHMARKS.md](BENCHMARKS.md#several-slots));
+  [`--decode-share`](SCHEDULER.md#the-decode-share) moves that balance.
 
 What prompts that long take and return, and what other settings fit, is in
 [BENCHMARKS.md](BENCHMARKS.md#one-long-sequence).
@@ -1999,9 +2001,11 @@ llmcuda -m NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf \
 ```
 
 Two that write at once have 84 to 92 tok/s each at 2,300 tokens and 56 to 62 at
-592,000, four have 53 and, at 299,000, 41; while one reads a long prompt the
-others nearly stop ([BENCHMARKS.md](BENCHMARKS.md#two-and-four-slots)). For
-four with images, `-c 1048576 -s 4` with the first command's options is planned
+592,000, four have 53 and, at 299,000, 41
+([BENCHMARKS.md](BENCHMARKS.md#two-and-four-slots)). While one reads a long
+prompt the others write at about half of their speed, and the prompt takes
+twice as long for it; [`--decode-share`](SCHEDULER.md#the-decode-share) moves
+that balance. For four with images, `-c 1048576 -s 4` with the first command's options is planned
 with 1.24 GiB left.
 
 Of the plan 0.85 GiB is a pass's scratch: one allocation in which blocks that

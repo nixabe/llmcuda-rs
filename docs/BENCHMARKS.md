@@ -1468,13 +1468,66 @@ over it runs out of memory. In binary16 the largest that was tried and ran is
 786,432, at `-ub 512`; 1,048,576 did not fit at 512, 2,048 or 4,096. How fast it is there was
 not measured.
 
+### One slot of 614,400, with images and drafts
+
+```sh
+llmcuda -m NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf \
+  --mmproj mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf \
+  --spec-type draft-mtp --spec-draft-model mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+  -c 614400 -s 1 --prefill-chunk 2048 --cache-type-k q8_0 --cache-type-v q8_0
+```
+
+is the setting to serve with, and leaves 2.6 GiB of the card. Through that
+server, and the same without its two drafting options (4.9 GiB left): a real
+text of documentation and source to each length, nothing of it reused, then an
+answer in code or in prose, greedy, 500 tokens or to its end; streamed tokens,
+tok/s. Three rounds plain and two drafting, the ranges; the first token is the
+median's:
+
+| Prompt | First token, drafting | plain | Prefill, drafting | plain | Code, drafting | plain | Prose, drafting | plain |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2,048 | 0.57 s | 0.56 s | 3,574–3,621 | 3,673–3,753 | 138–142 | 105 | 111–112 | 104–105 |
+| 8,192 | 2.35 s | 2.24 s | 3,455–3,513 | 3,643–3,651 | 141–142 | 104–105 | 109–114 | 104 |
+| 32,768 | 9.6 s | 9.2 s | 3,386–3,407 | 3,540–3,545 | 120–121 | 102–103 | 110–111 | 101–103 |
+| 131,072 | 39.8 s | 38.1 s | 3,292–3,295 | 3,415–3,447 | 113–123 | 98 | 105–106 | 98 |
+| 262,144 | 82.6 s | 78.8 s | 3,170–3,176 | 3,296–3,334 | 107–111 | 93 | 96 | 93 |
+| 524,288 | 175.5 s | 166.6 s | 2,974–3,001 | 3,131–3,155 | 108–109 | 84–85 | 82 | 84–85 |
+| 600,000 | 203.3 s | 192.7 s | 2,948–2,956 | 3,099–3,114 | 102–103 | 82–83 | 81–83 | 82–83 |
+
+Drafting costs 2 to 6% of the time to the first token, for the block reads the
+prompt too. What it brings is the text's more than the length's. On the
+fourteen answers that both servers gave to the same prompts, code came 1.15 to
+1.36 times as fast at every length, and the story 1.03 to 1.10 times as fast up
+to 262,144 tokens and **0.97 and 0.98 at 524,288 and 600,000**. Every row of a
+pass scores every position, so at 600,000 a pass of one to four rows takes
+12.03, 17.54, 22.82 and 28.45 ms and a draft of one to three tokens 1.49, 2.96
+and 4.44: one draft pays when 58% are kept, and near the start of a text when
+44% are. All fourteen answers are the plain text, token for token, at 600,000
+tokens too.
+
+`q8_0` against binary16 for that slot, the last 2,048 of 614,000 tokens of the
+same text, no server and no drafter, in turns on one load, three rounds:
+
+| | `q8_0` | binary16 | binary16, read 1,024 at a time |
+| --- | ---: | ---: | ---: |
+| Prefill, tok/s | 3,183–3,188 | 3,241–3,246 | 2,904, once |
+| Decode, tok/s | 83.2–83.3 | 83.6–83.8 | |
+| Loss of the next token | 0.80732 | 0.80729 | 0.80728 |
+| Divergence from binary16's choice, mean, nats | 5.3e-4 | | 3.5e-4 |
+| Likeliest token the same | 2,037 | | 2,041 |
+| Left of the card, with tower and block | 2.62 GiB | 0.15 GiB | |
+
+What `q8_0` changes is of the size of what another cut of the prompt changes,
+and it is what leaves room for both. Binary16 leaves 2.65 GiB with the tower
+alone and 1.83 with the block alone.
+
 ### One sequence of 1,048,576 on the card
 
 **One slot holds the trained context with 3.94 GiB of the card free, and a
 prompt of 1,046,851 tokens returns each of ten codes placed from 0.5% to 99%
 of the way in; its first token comes after 363 s and it decodes at 72 tok/s
-there.** That is what the model can do; the setting to serve with is 614,400,
-which leaves room for the image tower
+there.** That is what the model can do; the setting to serve with is the one
+above, which leaves room for the image tower and the drafter
 ([MODEL.md](MODEL.md#one-long-sequence)). The command measured here:
 
 ```sh

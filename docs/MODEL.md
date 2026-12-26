@@ -1970,8 +1970,9 @@ What the server plans of the card's 47.27 GiB leaves of it, in GiB:
 | 1,048,576 | binary16 | 0.19 | does not fit | does not fit | does not fit |
 
 1,048,576 is the trained context. Binary16, the default without the
-two cache flags, is at most 2% faster; with a million positions it runs on a
-card that nothing else touches. A pass of 4,096 rows beside `q8_0` takes 0.52
+two cache flags, is at most 2% faster and predicts a text no better at
+614,000 tokens; with a million positions it runs on a card that nothing else
+touches. A pass of 4,096 rows beside `q8_0` takes 0.52
 GiB more and is no faster at a million positions. The figures, and what a
 prompt that long returns, are in
 [BENCHMARKS.md](BENCHMARKS.md#nemochonk-nano-95b-a7b-nemochonk).
@@ -2052,11 +2053,12 @@ behind is taken back:
 
 How long a draft is follows the text (`drafting/length.rs`, which Hy4.1-flash
 uses too). A row more in a pass costs a third of a step, for it reads experts
-of its own. The block says how likely each token is, and it goes on while
-another would pay for itself; of what it drafted, as much is verified as is
-expected to pay at the rate the text is running at, down to none. What passes
-cost is taken from the server's own steps. `--spec-draft-n-max` is the most,
-3 at most, which is the default and the setting.
+of its own, and nearly half of one 600,000 tokens in, where it scores as many
+positions for itself. The block says how likely each token is, and it goes on
+while another would pay for itself; of what it drafted, as much is verified as
+is expected to pay at the rate the text is running at, down to none. What
+passes cost is taken from the server's own steps. `--spec-draft-n-max` is the
+most, 3 at most, which is the default and the setting.
 
 Sequences decode one after another in any case, so each drafts, however many
 there are. The file repeats the model's embedding and head in Q8_0. They are
@@ -2064,7 +2066,9 @@ not loaded: the model's own serve the block as well, and that is 0.8 GiB less.
 What the block costs is 1.68 GiB of weights, one more layer of caches (0.46
 GiB at 614,400 positions in `q8_0`) and 0.09 GiB for taking back.
 [BENCHMARKS.md](BENCHMARKS.md#drafts) has what it brings: more on maths, code
-and edits than on prose, and least on Chinese.
+and edits than on prose, and least on Chinese. From half a million tokens on a
+story is written 2 to 3% slower with it and code still 1.2 to 1.3 times as
+fast, so leave its two options out for long prose alone.
 
 ## Chat format
 

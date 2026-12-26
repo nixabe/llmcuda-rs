@@ -674,8 +674,8 @@ short prompt whole, a token at a time and three at a time: the same argmax,
 logits at 0.99995, and the last two the same bits. On the 2,600-token prompt
 three attention layers list 99.997% of llama.cpp's positions, and over every
 position the mean cost of the next token is held to 0.02 of llama.cpp's
-(1.85882 against 1.85936; 1.85820 with a q8_0 cache) and the likeliest token
-to 95% (2,540 and 2,537 of 2,600). llama.cpp rounds activations to eight bits
+(1.85653 against 1.85936; 1.85688 with a q8_0 cache) and the likeliest token
+to 95% (2,542 and 2,550 of 2,600). llama.cpp rounds activations to eight bits
 for the quantized products and the engine does not, so a near tie can go the
 other way.
 

@@ -579,7 +579,9 @@ llmcuda -m NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf -ctk q8_0 -ctv q8_0
   kept one or not: they decode one after another with a drafter or without.
 - It costs 1.68 GiB, a layer more of a sequence's caches, and 0.09 GiB.
   Preflight counts them and prints them as `drafter`. A checkpoint is 30.6 MiB
-  instead of 30.2.
+  instead of 30.2, and a prompt takes 2 to 6% longer to read.
+- From half a million tokens on it no longer pays for prose (0.97), and still
+  does for code (1.2 to 1.3 times plain decoding).
 
 [MODEL.md](MODEL.md#drafting---spec-type-draft-mtp) describes it and
 [BENCHMARKS.md](BENCHMARKS.md#drafts) has what it brings.

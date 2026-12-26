@@ -4,8 +4,30 @@
 use std::sync::Arc;
 
 use super::device::Stream;
+use super::dflash2::MuseDraftContext;
 use super::{MuseCheckpoint, MuseError, MuseModel, MuseState, err};
+use crate::cache::residents::Footprint;
 use crate::cache::{Saved, SequenceSave};
+
+impl Footprint for MuseState {
+    fn per_position(&self) -> usize {
+        self.position_bytes()
+    }
+
+    fn besides(&self) -> usize {
+        self.bytes() - self.position_bytes() * MuseState::max_seq(self)
+    }
+}
+
+impl Footprint for MuseDraftContext {
+    fn per_position(&self) -> usize {
+        0
+    }
+
+    fn besides(&self) -> usize {
+        self.bytes()
+    }
+}
 
 impl SequenceSave for MuseState {
     type With<'a> = (&'a Arc<Stream>, &'a MuseModel);

@@ -298,9 +298,12 @@ takes one over only if it fits there: **a conversation longer than a
 slot's share is prefilled whole each turn.** A prompt that needs more than
 a share is given caches of exactly its own length, and the next turn,
 which is longer, cannot use them. `hy_v4_flash` takes no prompt that needs
-more than a share: it is answered with status 400 and both lengths. Where a
-model would take one and the card has no room for its caches beside the
-others', that request fails alone, with 500, and the sessions beside it go on.
+more than a share: it is answered with status 400 and both lengths. For the
+other three the longest-ended of the kept sequences are freed for it, as many
+as its caches need. Where all of them would not be enough beside the sessions
+that are running, none is: the request fails alone, with 500 and `out of
+memory`, the sessions beside it go on, and what is kept can be resumed as
+before.
 
 ## Speculative decoding
 

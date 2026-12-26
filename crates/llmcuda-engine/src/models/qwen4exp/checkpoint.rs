@@ -16,12 +16,14 @@ use std::sync::Arc;
 
 use super::device::Device;
 use super::device::Stream;
+use llmcuda_backend::Backend;
 use llmcuda_model::config::LayerKind;
 
 use crate::cache::buffer::{Buffer, Home};
+use crate::cache::residents::Footprint;
 use crate::cache::{Saved, SequenceSave};
 
-use super::{Qwen4Error, Qwen4Model, Qwen4State, err};
+use super::{Dflash2Context, Qwen4Error, Qwen4Model, Qwen4State, err};
 
 /// One position's carried state. Allocated once, for a
 /// model, and written over as often as it is given a new position.
@@ -144,6 +146,37 @@ impl Qwen4State {
         self.recent.clear();
         self.recent.extend_from_slice(&to.recent);
         Ok(())
+    }
+}
+
+impl Footprint for Qwen4State {
+    fn per_position(&self) -> usize {
+        (0..self.cache_layers())
+            .map(|layer| {
+                let [k, v, _] = self.row_bytes(layer);
+                k + v + self.block_key_bytes(layer) / Qwen4State::max_seq(self).max(1)
+            })
+            .sum()
+    }
+
+    fn besides(&self) -> usize {
+        let mut floats = 0;
+        self.each_carried(&mut |buffer| {
+            floats += Device::buffer_len(buffer);
+            Ok(())
+        })
+        .expect("counting does not fail");
+        size_of::<f32>() * floats
+    }
+}
+
+impl Footprint for Dflash2Context {
+    fn per_position(&self) -> usize {
+        0
+    }
+
+    fn besides(&self) -> usize {
+        self.bytes()
     }
 }
 

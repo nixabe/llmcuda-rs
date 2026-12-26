@@ -19,6 +19,7 @@ pub struct MuseState {
     /// positions.
     written: usize,
     pub(super) max_seq: usize,
+    position_bytes: usize,
     /// A layer's key and value caches: a ring on a sliding layer, the whole
     /// length on a full one.
     pub(super) caches: Vec<(CudaSlice<u16>, CudaSlice<u16>)>,
@@ -30,10 +31,12 @@ impl MuseState {
         let row = model.kv_row();
         let ring = model.muse.ring_rows() as usize;
         let mut caches = Vec::with_capacity(model.layer_count());
+        let mut position_bytes = 0;
         for layer in 0..model.layer_count() {
             let slots = if model.muse.is_sliding(layer as u32) {
                 ring
             } else {
+                position_bytes += 2 * size_of::<u16>() * row;
                 max_seq.max(1)
             };
             caches.push((
@@ -45,6 +48,7 @@ impl MuseState {
             position: 0,
             written: 0,
             max_seq,
+            position_bytes,
             caches,
         })
     }
@@ -57,6 +61,12 @@ impl MuseState {
     /// The most positions this sequence holds.
     pub fn max_seq(&self) -> usize {
         self.max_seq
+    }
+
+    /// Bytes of the caches for a position: the full layers', for a ring is as
+    /// long whatever the sequence.
+    pub fn position_bytes(&self) -> usize {
+        self.position_bytes
     }
 
     /// Device bytes of the caches.

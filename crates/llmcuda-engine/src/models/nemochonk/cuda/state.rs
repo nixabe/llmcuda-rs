@@ -14,6 +14,7 @@ use llmcuda_model::KvCacheType;
 use super::model::NemoModel;
 use super::{NemoError, Res, err};
 use crate::cache::buffer::{Buffer, Home};
+use crate::cache::residents::Footprint;
 use crate::cache::{Saved, SequenceSave};
 
 /// What one layer keeps of a sequence.
@@ -181,6 +182,14 @@ impl LayerState {
         }
     }
 
+    /// Bytes an attention layer's caches have for a position.
+    fn position_bytes(&self) -> usize {
+        match self {
+            Self::Attention { row, .. } => 2 * row.bytes() + 2 * INDEX_DIM,
+            Self::Recurrent { .. } => 0,
+        }
+    }
+
     /// An attention layer's caches as the kernels take them.
     pub(super) fn key_value(&self, stream: &Arc<CudaStream>) -> Res<KeyValue> {
         let Self::Attention {
@@ -337,6 +346,18 @@ impl NemoState {
         }
         self.position = to.position;
         Ok(())
+    }
+}
+
+impl Footprint for NemoState {
+    fn per_position(&self) -> usize {
+        let draft = self.draft.as_ref().map(|d| &d.cache);
+        let layers = self.layers.iter().chain(draft);
+        layers.map(LayerState::position_bytes).sum()
+    }
+
+    fn besides(&self) -> usize {
+        self.bytes() - self.per_position() * self.capacity
     }
 }
 

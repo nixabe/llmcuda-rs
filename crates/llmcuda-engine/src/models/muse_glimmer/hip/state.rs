@@ -17,6 +17,7 @@ pub struct MuseState {
     /// [`Self::position`] after a verify pass whose last rows were not kept.
     written: usize,
     pub(super) max_seq: usize,
+    position_bytes: usize,
     /// A layer's key and value caches: a binary16 ring on a sliding layer,
     /// the whole length on a full one, binary16 or q8_0.
     pub(super) caches: Vec<(HipBuffer<u8>, HipBuffer<u8>)>,
@@ -28,14 +29,17 @@ impl MuseState {
     pub fn new(stream: &Arc<HipStream>, model: &MuseModel, max_seq: usize) -> Res<Self> {
         let ring = model.muse.ring_rows() as usize;
         let mut caches = Vec::with_capacity(model.layer_count());
+        let mut position_bytes = 0;
         for layer in 0..model.layer_count() {
             let attn = model.attn(layer);
+            let row = muse_cache_row_bytes(model.kv_heads, attn.q8);
             let slots = if model.is_sliding(layer) {
                 ring
             } else {
+                position_bytes += 2 * row;
                 max_seq.max(1)
             };
-            let bytes = slots * muse_cache_row_bytes(model.kv_heads, attn.q8);
+            let bytes = slots * row;
             caches.push((
                 Hip::alloc_zeros::<u8>(stream, bytes).map_err(err)?,
                 Hip::alloc_zeros::<u8>(stream, bytes).map_err(err)?,
@@ -45,6 +49,7 @@ impl MuseState {
             position: 0,
             written: 0,
             max_seq,
+            position_bytes,
             caches,
         })
     }
@@ -57,6 +62,12 @@ impl MuseState {
     /// The most positions this sequence holds.
     pub fn max_seq(&self) -> usize {
         self.max_seq
+    }
+
+    /// Bytes of the caches for a position: the full layers', for a ring is as
+    /// long whatever the sequence.
+    pub fn position_bytes(&self) -> usize {
+        self.position_bytes
     }
 
     /// Device bytes of the caches.

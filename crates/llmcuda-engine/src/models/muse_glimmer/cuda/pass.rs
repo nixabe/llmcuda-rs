@@ -208,6 +208,16 @@ impl MusePass {
         Ok(())
     }
 
+    /// Bytes that [`Self::reserve`] would ask the device for.
+    pub fn growth(&self, model: &MuseModel, max_seq: usize) -> usize {
+        match decode_splits(max_seq.max(1)) {
+            splits if splits > self.attn_splits => {
+                size_of::<f32>() * decode_workspace(self.rows, model.kv_heads, splits)
+            }
+            _ => 0,
+        }
+    }
+
     /// The logits of the last pass: one row after a prefill piece, a row a
     /// sequence after a decode step. Scaled and soft-capped.
     pub fn logits(&self) -> &CudaSlice<f32> {

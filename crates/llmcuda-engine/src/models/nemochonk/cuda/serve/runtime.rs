@@ -13,9 +13,10 @@ use super::drafted::DRAFTS;
 use super::images::ImageRows;
 use super::load::{NemoRuntime, Sequence};
 use super::refuse;
-use crate::cache::residents::log_resume;
+use crate::cache::residents::{NoRoom, log_resume};
 use crate::cache::snapshots::SnapshotSlots;
 use crate::cache::{PrefixCache, Prompt};
+use crate::device::room::has_free;
 use crate::drafting::DraftTally;
 use crate::drafting::length::{Costs, Lengths};
 use crate::image::{ImagePlacement, SequenceImage, validate_placements};
@@ -193,10 +194,13 @@ impl ModelRuntime for NemoRuntime {
                 (resident.state, resident.checkpoints)
             }
             None => {
-                self.residents.make_room(self.sequences.len());
                 // A kept sequence is made for a slot's whole share, so that
                 // a later, longer request can take it over.
                 let capacity = self.residents.capacity(full);
+                let live = self.sequences.values().map(|seq| seq.state.capacity());
+                let has = |bytes| has_free::<Cuda>(&self.stream, bytes);
+                (self.residents.make_room_for(capacity, live, has))
+                    .map_err(|NoRoom| RuntimeError::NoRoom { positions: full })?;
                 let mut state = NemoState::new(&self.stream, &self.model, capacity, self.cache)?;
                 if self.drafting.is_some() {
                     state = state.drafted(&self.stream, &self.model)?;

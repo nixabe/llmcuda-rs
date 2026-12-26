@@ -253,6 +253,11 @@ impl MusePass {
         Ok(())
     }
 
+    /// Bytes that [`Self::reserve`] would ask the device for: none.
+    pub fn growth(&self, _model: &MuseModel, _max_seq: usize) -> usize {
+        0
+    }
+
     /// The logits of the last pass that made any: one row after a prefill
     /// piece asked for them, a row a sequence after a decode step. Scaled
     /// and soft-capped.

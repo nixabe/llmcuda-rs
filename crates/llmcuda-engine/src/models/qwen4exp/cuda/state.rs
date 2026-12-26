@@ -71,6 +71,11 @@ impl Qwen4State {
         ]
     }
 
+    /// Bytes of `layer`'s block key cache.
+    pub(crate) fn block_key_bytes(&self, layer: usize) -> usize {
+        size_of::<f32>() * self.index[layer].0.len()
+    }
+
     /// Where those caches start.
     pub(crate) fn caches(&self, layer: usize, stream: &Arc<CudaStream>) -> [DeviceAddress; 3] {
         let kv = &self.kv[layer];

@@ -9,13 +9,14 @@ use smallvec::SmallVec;
 
 use super::super::device::Device;
 use super::super::share::Shared;
-use super::super::{GROUP_MIN_ROWS, Qwen4State, SERVING_GROUP_PASSES, next_piece};
+use super::super::{GROUP_MIN_ROWS, Qwen4Pass, Qwen4State, SERVING_GROUP_PASSES, next_piece};
 use super::load::{PIECE_ROWS, Qwen4ExpRuntime};
 use super::sequence::{Retained, Sequence};
-use crate::cache::residents::log_resume;
+use crate::cache::residents::{NoRoom, log_resume};
 use crate::cache::snapshots::{SequenceSnapshot, SnapshotSlots};
 use crate::cache::trail::Trail;
 use crate::cache::{PrefixCache, Prompt, SequenceSave};
+use crate::device::room::has_free;
 use crate::drafting::DraftTally;
 use crate::image::{ImagePlacement, SequenceImage, validate_placements};
 use crate::sampling::SamplingParams;
@@ -115,10 +116,15 @@ impl Qwen4ExpRuntime {
             }
             None => {
                 // A new sequence's caches take the place of the oldest kept.
-                self.residents.make_room(self.sequences.len());
                 // A kept sequence is made for a slot's whole share, so that
                 // a later, longer request can take it over.
                 let max_seq = self.residents.capacity(full);
+                let live = self.sequences.values().map(|seq| seq.state.max_seq());
+                let passes = self.passes.iter().map(|(_, pass)| pass);
+                let growth = Qwen4Pass::growth(passes.chain(&self.batches), &self.model, max_seq);
+                let has = |bytes| has_free::<Device>(&self.stream, bytes + growth);
+                (self.residents.make_room_for(max_seq, live, has))
+                    .map_err(|NoRoom| RuntimeError::NoRoom { positions: full })?;
                 // The one device allocation a request can cause, here at
                 // admission: its caches, and score scratch for a sequence
                 // longer than any before it.

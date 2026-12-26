@@ -153,6 +153,8 @@ struct Counter {
     broken: bool,
     /// The least it goes back to in place.
     from: usize,
+    /// Positions it is made for.
+    made: usize,
 }
 
 impl SequenceSave for Counter {
@@ -165,7 +167,7 @@ impl SequenceSave for Counter {
     }
 
     fn max_seq(&self) -> usize {
-        100
+        self.made
     }
 
     fn save(&self, (): (), into: &mut Mark) -> Result<(), ()> {
@@ -209,6 +211,7 @@ fn run(store: &mut Residents<Counter>, live: usize, token: i32, len: usize) {
         at: 0,
         broken: token < 0,
         from: 0,
+        made: 100,
     };
     for at in 1..=len {
         state.at = at;
@@ -288,6 +291,7 @@ fn a_drafter_context_is_taken_over_and_dropped_with_its_sequence() {
             at: 45,
             broken: false,
             from: 0,
+            made: 100,
         };
         let drafter = Some(Arc::clone(&context));
         store.keep(0, state, vec![token; 45], Vec::new(), Vec::new(), drafter);
@@ -327,6 +331,7 @@ fn a_state_that_does_not_go_back_in_place_resumes_a_checkpoint_before() {
             at: 0,
             broken: false,
             from,
+            made: 100,
         };
         for at in 1..=45 {
             state.at = at;
@@ -369,4 +374,131 @@ fn a_sequence_nothing_could_resume_is_not_kept() {
     );
     assert_eq!(short.before_boundary(13, 64), 7);
     assert_eq!((rings.capacity(7), short.capacity(7)), (7, 100));
+}
+
+/// Ten bytes a position and a hundred besides.
+impl Footprint for Counter {
+    fn per_position(&self) -> usize {
+        10
+    }
+
+    fn besides(&self) -> usize {
+        100
+    }
+}
+
+/// A drafter's context of fifty.
+impl Footprint for Arc<()> {
+    fn per_position(&self) -> usize {
+        0
+    }
+
+    fn besides(&self) -> usize {
+        50
+    }
+}
+
+/// `width` slots of a hundred positions, and an ended sequence made for each
+/// of `made`, the first ended first, of tokens that say which it is.
+fn ended(width: usize, made: &[usize]) -> Residents<Counter> {
+    let mut store = store(width, 0, Some(50));
+    for (token, &made) in made.iter().enumerate() {
+        let state = Counter {
+            at: 45,
+            broken: false,
+            from: 0,
+            made,
+        };
+        let tokens = vec![token as i32 + 1; 45];
+        store.keep(0, state, tokens, Vec::new(), Vec::new(), None);
+    }
+    store
+}
+
+/// Make room in `store` for one made for `positions` beside those `live`,
+/// with `free` bytes on the device: whether there is, which of the ended are
+/// left, and how much was asked for.
+fn room(
+    store: &mut Residents<Counter>,
+    positions: usize,
+    live: &[usize],
+    free: usize,
+) -> (Result<(), NoRoom>, Vec<i32>, Vec<usize>) {
+    let mut asked = Vec::new();
+    let made = store.make_room_for(positions, live.iter().copied(), |bytes| {
+        asked.push(bytes);
+        bytes <= free
+    });
+    let mut left: Vec<i32> = store.kept.iter().map(|r| r.name.tokens[0]).collect();
+    left.sort_unstable();
+    (made, left, asked)
+}
+
+#[test]
+fn a_request_there_is_no_room_for_costs_nobody_what_is_kept() {
+    // One runs and one ended, on two slots, and a request for two and a half
+    // shares: 2,600 bytes, of which the ended one gives back 1,100.
+    let ask = |free| room(&mut ended(2, &[100]), 250, &[100], free);
+    assert_eq!(ask(1499), (Err(NoRoom), vec![1], vec![1500]));
+    assert_eq!(ask(1500), (Ok(()), vec![], vec![1500]));
+    // With four slots none has to go for the number, so it is asked first
+    // whether there is room as it is.
+    let (made, left, asked) = room(&mut ended(4, &[100, 100, 100]), 500, &[], 1000);
+    assert_eq!((made, left), (Err(NoRoom), vec![1, 2, 3]));
+    assert_eq!(asked, [5100, 4000, 2900, 1800]);
+}
+
+#[test]
+fn as_many_go_as_a_long_request_needs_and_the_oldest_first() {
+    let left = |free| room(&mut ended(4, &[100, 100, 100]), 250, &[], free).1;
+    assert_eq!(left(2600), [1, 2, 3]);
+    assert_eq!(left(1500), [2, 3]);
+    assert_eq!(left(400), [3]);
+    // Three give back 3,300, which is more than it takes.
+    assert!(left(0).is_empty());
+}
+
+#[test]
+fn a_long_sequence_that_is_kept_or_runs_is_reckoned_with() {
+    // Two slots, one ended that was made for two shares: a free slot and no
+    // room for a share, until it goes.
+    let (made, left, _) = room(&mut ended(2, &[200]), 100, &[], 300);
+    assert_eq!((made, left), (Ok(()), vec![]));
+    // The same while it runs, and one of a share ended.
+    let (made, left, _) = room(&mut ended(3, &[100]), 100, &[200], 300);
+    assert_eq!((made, left), (Ok(()), vec![]));
+}
+
+/// Where every sequence is of a slot's share there is room by the plan, and
+/// the device is not asked.
+#[test]
+fn a_share_takes_the_place_of_a_share_unasked() {
+    let (made, left, asked) = room(&mut ended(2, &[100, 100]), 100, &[], 0);
+    assert_eq!((made, left, asked), (Ok(()), vec![2], vec![]));
+    let (made, left, asked) = room(&mut ended(3, &[100]), 100, &[100], 0);
+    assert_eq!((made, left, asked), (Ok(()), vec![1], vec![]));
+    // Nobody ended: nothing to lose by trying.
+    assert_eq!(
+        room(&mut ended(2, &[]), 500, &[], 0),
+        (Ok(()), vec![], vec![])
+    );
+}
+
+#[test]
+fn a_drafter_context_counts_on_both_sides() {
+    let mut store: Residents<Counter, Arc<()>> = store(2, 0, Some(50));
+    let state = Counter {
+        at: 45,
+        broken: false,
+        from: 0,
+        made: 100,
+    };
+    let drafter = Some(Arc::new(()));
+    store.keep(0, state, vec![1; 45], Vec::new(), Vec::new(), drafter);
+    let mut asked = Vec::new();
+    let made = store.make_room_for(150, [100].into_iter(), |bytes| {
+        asked.push(bytes);
+        true
+    });
+    assert_eq!((made, asked), (Ok(()), vec![500]));
 }

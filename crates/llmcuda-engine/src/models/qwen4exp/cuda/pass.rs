@@ -490,6 +490,32 @@ impl Qwen4Pass {
         Ok(())
     }
 
+    /// Bytes that [`Self::reserve`] of each of `passes` would ask the device
+    /// for.
+    pub fn growth<'a>(
+        passes: impl Iterator<Item = &'a Self>,
+        model: &Qwen4Model,
+        max_seq: usize,
+    ) -> usize {
+        let ix = model.indexer;
+        let blocks = max_seq / ix.block;
+        let of = |pass: &Self| {
+            if max_seq <= pass.max_positions || blocks <= ix.keep {
+                return 0;
+            }
+            let half = match Qwen4SelectKernels::settles(ix, pass.tokens) {
+                true => Qwen4SelectKernels::half_len(ix, blocks),
+                false => 0,
+            };
+            let mask = pass.masked.as_ref().map_or(0, |_| {
+                let words = MaskedAttention::mask_words(ix, max_seq);
+                MaskedAttention::mask_len(ix, pass.tokens, words)
+            });
+            size_of::<f32>() * (pass.tokens * blocks + half + mask)
+        };
+        passes.map(of).sum()
+    }
+
     /// The logits of the last position of the last pass.
     pub fn logits(&self) -> &CudaSlice<f32> {
         &self.logits

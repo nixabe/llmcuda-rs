@@ -162,6 +162,36 @@ pub(crate) struct Retention {
     pub snapshots: bool,
 }
 
+/// What a sequence takes of its device's memory, so that room for one more is
+/// made only where there can be enough.
+pub(crate) trait Footprint {
+    /// Bytes for each position it is made for.
+    fn per_position(&self) -> usize;
+
+    /// Bytes besides, whatever its length.
+    fn besides(&self) -> usize;
+
+    /// Bytes of one like it made for `positions`.
+    fn made_for(&self, positions: usize) -> usize {
+        self.besides() + self.per_position() * positions
+    }
+}
+
+/// No drafter.
+impl Footprint for () {
+    fn per_position(&self) -> usize {
+        0
+    }
+
+    fn besides(&self) -> usize {
+        0
+    }
+}
+
+/// The device has no room for a sequence, whichever of the kept ones went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NoRoom;
+
 /// A card's ended sequences and its checkpoint buffers.
 ///
 /// With the live sequences, which the runtime holds, never more than
@@ -404,14 +434,22 @@ impl<S: SequenceSave, D> Residents<S, D> {
     /// fits. Whether it does.
     pub(crate) fn make_room(&mut self, live: usize) -> bool {
         while live + self.kept.len() >= self.retention.width {
-            let oldest = (0..self.kept.len()).min_by_key(|&index| self.kept[index].retired);
-            let Some(index) = oldest else {
+            if !self.free_oldest() {
                 return false;
-            };
-            let mut resident = self.kept.swap_remove(index);
-            self.reindex();
-            self.spare.append(&mut resident.checkpoints);
+            }
         }
+        true
+    }
+
+    /// Free the resident that ended first, if there is one.
+    fn free_oldest(&mut self) -> bool {
+        let oldest = (0..self.kept.len()).min_by_key(|&index| self.kept[index].retired);
+        let Some(index) = oldest else {
+            return false;
+        };
+        let mut resident = self.kept.swap_remove(index);
+        self.reindex();
+        self.spare.append(&mut resident.checkpoints);
         true
     }
 
@@ -502,6 +540,64 @@ pub(crate) fn log_resume(model: &str, id: RequestId, position: usize, prompt: us
         "{model}: request {} resumes at {position} of its {prompt} prompt tokens",
         id.0,
     );
+}
+
+impl<S: SequenceSave + Footprint, D: Footprint> Residents<S, D> {
+    /// Free as many of the oldest residents as a new sequence made for
+    /// `positions` needs to fit beside the `live` ones, given by the
+    /// positions each is made for: in number and in bytes. Where all of them
+    /// would not be enough none is freed.
+    ///
+    /// The device was planned for a width of sequences of a slot's share
+    /// each, so among those one that ended leaves the room one that begins
+    /// needs. A request longer than a share breaks that, while it runs and
+    /// for as long as it is kept: then `has` is asked whether the device has
+    /// so many bytes free as it stands, those the new sequence takes beyond
+    /// what the residents to go give back.
+    pub(crate) fn make_room_for(
+        &mut self,
+        positions: usize,
+        live: impl ExactSizeIterator<Item = usize>,
+        mut has: impl FnMut(usize) -> bool,
+    ) -> Result<(), NoRoom> {
+        let running = live.len();
+        let share = self.retention.ceiling;
+        let kept = self.kept.iter().map(|resident| resident.state.max_seq());
+        let planned = live.chain(kept).chain([positions]).all(|own| own <= share);
+        if planned || self.kept.is_empty() {
+            self.make_room(running);
+            return Ok(());
+        }
+        let needs = {
+            let like = &self.kept[0];
+            let drafter = like.drafter.as_ref().map_or(0, Footprint::besides);
+            like.state.made_for(positions) + drafter
+        };
+        let mut oldest: Vec<&Resident<S, D>> = self.kept.iter().collect();
+        oldest.sort_by_key(|resident| resident.retired);
+        let least = (running + 1 + oldest.len()).saturating_sub(self.retention.width);
+        let mut back = 0;
+        let mut enough = None;
+        for go in 0..=oldest.len() {
+            if go >= least && (back >= needs || has(needs - back)) {
+                enough = Some(go);
+                break;
+            }
+            back += oldest.get(go).map_or(0, |resident| resident.bytes());
+        }
+        for _ in 0..enough.ok_or(NoRoom)? {
+            self.free_oldest();
+        }
+        Ok(())
+    }
+}
+
+impl<S: SequenceSave + Footprint, D: Footprint> Resident<S, D> {
+    /// What the device gets back when it goes.
+    fn bytes(&self) -> usize {
+        let drafter = self.drafter.as_ref().map_or(0, Footprint::besides);
+        self.state.made_for(self.state.max_seq()) + drafter
+    }
 }
 
 #[cfg(test)]

@@ -494,6 +494,11 @@ impl Qwen4State {
         [row(k.len()), row(v.len()), open.len() * size_of::<f32>()]
     }
 
+    /// Bytes of `layer`'s block key cache.
+    pub(super) fn block_key_bytes(&self, layer: usize) -> usize {
+        size_of::<f32>() * self.index[layer].0.len()
+    }
+
     /// Where those caches start.
     pub(super) fn caches(&self, layer: usize, stream: &Arc<HipStream>) -> [DeviceAddress; 3] {
         let (k, v) = &self.kv[layer];

@@ -18,6 +18,8 @@
 //! `Buffer`, a `Stream`, a `Context`, its handles; `kernels`, its kernel
 //! sets. A source for one backend alone names that backend's crate instead.
 
+pub(crate) mod room;
+
 /// What CUDA answers to these names.
 #[cfg(feature = "cuda")]
 #[path = "."]

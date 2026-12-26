@@ -121,6 +121,23 @@ impl Qwen4Pass {
         Ok(())
     }
 
+    /// Bytes that [`Self::reserve`] of each of `passes` would ask the device
+    /// for: they share one scratch, which the first grows.
+    pub fn growth<'a>(
+        _passes: impl Iterator<Item = &'a Self>,
+        model: &Qwen4Model,
+        max_seq: usize,
+    ) -> usize {
+        let ix = model.indexer;
+        let blocks = max_seq / ix.block;
+        let slot = model.scratch.borrow();
+        let s = slot.as_ref().expect("a pass was built");
+        if blocks <= ix.keep || blocks <= s.index_stride {
+            return 0;
+        }
+        size_of::<f32>() * s.tokens.min(super::INDEX_SCORE_ROWS) * blocks
+    }
+
     /// A fresh sequence of up to `max_seq` positions.
     pub fn new_state(
         &self,

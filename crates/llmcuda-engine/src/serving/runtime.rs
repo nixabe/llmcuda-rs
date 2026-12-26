@@ -174,6 +174,12 @@ pub enum RuntimeError {
         needs: usize,
         holds: usize,
     },
+    /// The device has no memory for the caches of a sequence of this many
+    /// positions beside those that are running. What it keeps of ended
+    /// sequences is still there.
+    NoRoom {
+        positions: usize,
+    },
     Speculation(NgramConfigError),
     /// Building or running the MTP draft head failed.
     #[cfg(feature = "cuda")]
@@ -243,6 +249,11 @@ impl core::fmt::Display for RuntimeError {
                 f,
                 "the prompt and its answer need {needs} tokens, and a slot has {holds}, \
                  its share of the context"
+            ),
+            Self::NoRoom { positions } => write!(
+                f,
+                "out of memory: no room on the device for a sequence of {positions} tokens \
+                 beside those that are running"
             ),
             Self::RuntimeStopped => write!(f, "device runtime thread stopped"),
         }

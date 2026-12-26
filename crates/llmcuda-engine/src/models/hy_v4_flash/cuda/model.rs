@@ -176,6 +176,11 @@ impl HyModel {
         self.limits.pass_rows
     }
 
+    /// Positions of the longest sequence.
+    pub fn positions(&self) -> usize {
+        self.limits.positions
+    }
+
     /// Positions a sequence can go back in place, whatever it has written.
     pub fn rows_back(&self) -> usize {
         super::state::rows_back(self.limits.pass_rows)

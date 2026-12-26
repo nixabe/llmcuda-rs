@@ -296,7 +296,10 @@ fn decode(
     again(model, state, prompt)?;
     let mut text = prompt.to_vec();
     let mut run = Run::default();
-    let mut lengths = Lengths::default();
+    let mut lengths = way.as_ref().map_or_else(
+        || Lengths::new(&Costs::default()),
+        |(_, costs)| Lengths::new(costs),
+    );
     let started = Instant::now();
     'text: while text.len() < prompt.len() + tokens {
         let at = state.position();

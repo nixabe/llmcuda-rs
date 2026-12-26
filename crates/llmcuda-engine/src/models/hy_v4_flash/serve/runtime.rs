@@ -294,7 +294,7 @@ impl ModelRuntime for HyFlashRuntime {
                 picker: TokenPicker::new(sampling, constraint),
                 checkpoints,
                 tally: DraftTally::default(),
-                lengths: Lengths::default(),
+                lengths: Lengths::new(&self.costs),
             },
         );
         Ok(resumed as u32)

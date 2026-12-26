@@ -141,22 +141,6 @@ pub struct Lengths {
     rest: usize,
 }
 
-impl Default for Lengths {
-    fn default() -> Self {
-        let costs = Costs::default();
-        Self {
-            // Some steps of two tokens, so that the first few do not decide.
-            tokens: 20.0,
-            ms: 10.0 * (costs.passes.of(3) + costs.drafts.of(2)),
-            last: 2,
-            claimed: 2.0,
-            agreed: 2.0,
-            gain: 0.3,
-            rest: 0,
-        }
-    }
-}
-
 impl Lengths {
     /// How much of the steps before is kept at each.
     const RATE_KEPT: f32 = 0.97;
@@ -168,6 +152,24 @@ impl Lengths {
     /// Half as much is within the bad luck of a text whose drafts just pay.
     const LOSS: f32 = -0.1;
     const REST: usize = 12;
+
+    /// Those of a new text, where passes and drafts cost what `costs` says.
+    ///
+    /// A row is worth its price at the rate the text runs at, so a text that
+    /// began at another machine's rate would misjudge its first drafts, and
+    /// a short one is over before that is made up for.
+    pub fn new(costs: &Costs) -> Self {
+        Self {
+            // Some steps of two tokens, so that the first few do not decide.
+            tokens: 20.0,
+            ms: 10.0 * (costs.passes.of(3) + costs.drafts.of(2)),
+            last: 2,
+            claimed: 2.0,
+            agreed: 2.0,
+            gain: 0.3,
+            rest: 0,
+        }
+    }
 
     /// How many tokens to draft next, at most.
     pub fn drafted(&self) -> usize {
@@ -230,8 +232,13 @@ impl Lengths {
 mod tests {
     use super::*;
 
+    /// A text's before anything was timed.
+    fn fresh() -> Lengths {
+        Lengths::new(&Costs::default())
+    }
+
     fn verified(sure: &[f32]) -> usize {
-        Lengths::default().verified(&Costs::default(), sure.iter().copied())
+        fresh().verified(&Costs::default(), sure.iter().copied())
     }
 
     #[test]
@@ -256,7 +263,7 @@ mod tests {
         let lengths = Lengths {
             tokens: 1.0,
             ms: 10.0,
-            ..Lengths::default()
+            ..fresh()
         };
         assert_eq!(lengths.verified(&costs, [1.0; 2]), 1);
         assert_eq!(lengths.verified(&costs, [1.0; 7]), 7);
@@ -266,7 +273,7 @@ mod tests {
     /// after one that was not. A step without one says nothing.
     #[test]
     fn a_draft_is_one_longer_than_the_last_was_worth() {
-        let (mut costs, mut lengths) = (Costs::default(), Lengths::default());
+        let (mut costs, mut lengths) = (Costs::default(), fresh());
         assert_eq!(lengths.drafted(), 3);
         for (drafted, verified, next) in [(3, 3, 4), (4, 4, 5), (5, 1, 2), (0, 0, 2), (2, 0, 1)] {
             let step = Step {
@@ -313,7 +320,7 @@ mod tests {
     /// right again it is soon believed.
     #[test]
     fn a_drafter_that_is_wrong_about_itself_costs_little() {
-        let mut lengths = Lengths::default();
+        let mut lengths = fresh();
         let right = speed(&mut lengths, 200, 0.95, 1);
         assert!(right > 1.5, "{right}");
         let wrong = speed(&mut lengths, 300, 0.95, 1000);
@@ -321,15 +328,30 @@ mod tests {
         let again = speed(&mut lengths, 200, 0.95, 1);
         assert!(again > 0.95 * right, "{again} of {right}");
         // From the start of a text too.
-        let wrong = speed(&mut Lengths::default(), 300, 0.95, 1000);
+        let wrong = speed(&mut fresh(), 300, 0.95, 1000);
         assert!(wrong > 0.97, "{wrong}");
+    }
+
+    /// A new text is judged alike on a machine that is slower at all of it:
+    /// what drafts are worth is a matter of what costs compare as.
+    #[test]
+    fn a_text_begins_at_the_pace_of_its_machine() {
+        let mut slow = Costs::default();
+        slow.passes.scale = 1.5;
+        slow.drafts.scale = 1.5;
+        for sure in [0.3, 0.45, 0.6, 0.7, 0.8, 0.9] {
+            let worth = |costs: &Costs| Lengths::new(costs).verified(costs, [sure; 7]);
+            assert_eq!(worth(&slow), worth(&Costs::default()), "{sure}");
+        }
+        // Which one that began at the other's pace is not.
+        assert!(fresh().verified(&slow, [0.7; 7]) < fresh().verified(&Costs::default(), [0.7; 7]));
     }
 
     /// Prices follow the steps that are run, and through the scale those of
     /// the counts that are not.
     #[test]
     fn prices_follow_the_steps() {
-        let (mut costs, mut lengths) = (Costs::default(), Lengths::default());
+        let (mut costs, mut lengths) = (Costs::default(), fresh());
         let true_price = |rows: usize| 1.6 * Costs::default().passes.of(rows);
         let step = |rows: usize, passing: f32| Step {
             drafted: 3,

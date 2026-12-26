@@ -1435,6 +1435,39 @@ takes some 0.3 GiB a card beside it:
 
 The first and the seventh were loaded and used at that length.
 
+### Several slots
+
+Sequences that decode together share a pass, a row each, up to eight; only one
+that decodes alone drafts. So more slots write more in all and less each. The
+release at `8dd7083`, tensor split, `-c 1228800` in `q8_0`, the drafter loaded,
+and the tower except on the server of eight slots: each sequence's own text was
+read first, then all were asked at once for 500 greedy tokens, in code and in
+prose; tok/s while all of them write, and what the first of them writes alone,
+drafting. One run each.
+
+| Tokens in each | Two: each, in all | Four | Eight | One alone |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,576 | 66, 132 | 50, 199 | 32, 253 | 109–128 |
+| 32,867 | 64, 128 | 48, 193 | 31, 246 | 107–113 |
+| 97,776 | | 46, 183–186 | 30, 239–240 | 112–119 |
+| 119,698 | 63, 126 | | | 103–107 |
+| 221,108 | | 46, 183–184 | | 108–110 |
+| 274,654 | 61, 123–124 | | | 107–111 |
+| 578,249 | 60, 120–121 | | | 104–112 |
+
+**Two slots of 614,400 fit in `q8_0`**, with the tower and the drafter
+(`-c 1228800 -s 2 -ctk q8_0 -ctv q8_0 --cache-ram 8GiB`): 9.45 GiB of caches a
+card, planned at 46.95 and 45.87 GiB, 47,706 and 46,586 MiB in use with both
+full. The server's memory on the host was then 43.6 GiB, 33.2 of them the
+n-gram table and 8 the checkpoints. In binary16 the two would need 16.9 GiB of
+caches a card, and do not fit.
+
+**A long prompt all but stops the others.** While 110,615 tokens were read
+beside it, a sequence that had written 131 tok/s wrote 4.2, a token every
+258 ms and once 950: a step carries one token of it and as much prompt as
+[`--max-step-ms`](SCHEDULER.md#the-step-limit) allows. The prompt took 57.5 s,
+1,925 tok/s in place of 3,120.
+
 ## NemoChonk Nano 95B A7B (`nemochonk`)
 
 `NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf`, one sequence on a host

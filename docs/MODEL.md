@@ -1754,6 +1754,11 @@ llmcuda -m Hy4.1-flash-IQ3_S-00001-of-00002.gguf --split-mode tensor --split-car
 - The third line is for [images](#images) and the last is the
   [drafter](#drafting-dfly21). Either may be left out.
 
+- **Two such conversations** fit with `-c 1228800 -s 2 -ctk q8_0 -ctv q8_0`,
+  images and drafter included. Both writing, each has some 60 to 66 tok/s and
+  neither drafts, and while one reads a long prompt the other nearly stops
+  ([BENCHMARKS.md](BENCHMARKS.md#several-slots)).
+
 What prompts that long take and return, and what other settings fit, is in
 [BENCHMARKS.md](BENCHMARKS.md#one-long-sequence).
 

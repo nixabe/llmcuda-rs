@@ -76,22 +76,9 @@ fn a_pass_lists_its_rows_and_where_their_sequences_start_and_end() {
 }
 
 #[test]
-fn a_window_is_one_of_rotary_time() {
-    let text: Vec<u32> = (0..600).collect();
-    assert_eq!(window_starts(&text, 0, 2), [0, 0]);
-    assert_eq!(window_starts(&text, 510, 4), [0, 0, 1, 2]);
-    // Ten positions at one time: rows after them reach nine further back.
-    let mut image = vec![5u32; 15];
-    image[..5].copy_from_slice(&[0, 1, 2, 3, 4]);
-    image.extend(6..700);
-    assert_eq!(image[525], 516);
-    assert_eq!(window_starts(&image, 525, 2), [5, 15]);
-}
-
-#[test]
 fn a_ring_outlives_a_pass_and_what_it_undoes() {
     for (rows, rollback) in [(1, 0), (1, 16), (2_048, 16), (17, 16), (64, 3)] {
-        let ring = window_ring(WINDOW, rows, rollback);
+        let ring = window_ring(rows, rollback);
         assert!(ring.is_multiple_of(POOL));
         // Written to `length + rollback`, gone back, then `rows` more: the
         // first of them reads from `length - 511`.

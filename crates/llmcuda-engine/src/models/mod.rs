@@ -185,6 +185,10 @@ pub fn published_projector(kind: &str) -> Option<Box<dyn images::ImageInput>> {
             DeviceBackend::Cuda,
         ))),
         #[cfg(feature = "cuda")]
+        "hy_v4_flash" => Some(Box::new(hy_v4_flash::input::HyImageInput(
+            llmcuda_model::Hy4VisionConfig::hy4_1_flash(),
+        ))),
+        #[cfg(feature = "cuda")]
         "pixtral" => Some(Box::new(nemochonk::input::PixtralImages(
             llmcuda_model::PixtralConfig::nemochonk(),
         ))),

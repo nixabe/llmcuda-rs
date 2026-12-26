@@ -28,5 +28,6 @@
 /tools/oracle/bench_decode
 /tools/oracle/capture_inkling2v
 /tools/oracle/capture_muse_vision
+/tools/oracle/capture_hy4_vision
 /tools/oracle/capture_pixtral
 /tools/oracle/widen_gguf

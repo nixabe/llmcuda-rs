@@ -1,7 +1,7 @@
 //! Device-resident vision tower: encodes preprocessed images into
 //! language-model embedding rows.
 //!
-//! Orchestrates [`super::device::kernels::vision::VisionKernels`] into the full
+//! Orchestrates [`VisionBlocks`] and their kernels into the full
 //! `qwen3vl_merger` pipeline whose reference and provenance live in
 //! [`llmcuda_kernels::vision`]. One instance per worker device, constructed at
 //! startup with every device and host buffer pre-allocated for
@@ -20,7 +20,8 @@ use std::sync::Arc;
 use super::device::{Buffer, Context, Stream};
 use half::f16;
 
-use super::device::kernels::vision::{VisionError, VisionKernels};
+use super::blocks::{Activation, VisionBlocks, upload_half};
+use super::device::kernels::vision::VisionError;
 use llmcuda_gguf::GgufFile;
 use llmcuda_kernels::quant::{QK8_0, dequantize_row_q8_0};
 use llmcuda_kernels::vision::tower::{VisionBlockWeights, VisionWeights, resized_pos_embed};
@@ -167,36 +168,16 @@ impl From<super::device::DeviceError> for VisionForwardError {
     }
 }
 
-/// One block's device weights, f16.
-struct DeviceBlock {
-    ln1_w: Buffer<f16>,
-    ln1_b: Buffer<f16>,
-    qkv_w: Buffer<f16>,
-    qkv_b: Buffer<f16>,
-    out_w: Buffer<f16>,
-    out_b: Buffer<f16>,
-    ln2_w: Buffer<f16>,
-    ln2_b: Buffer<f16>,
-    up_w: Buffer<f16>,
-    up_b: Buffer<f16>,
-    down_w: Buffer<f16>,
-    down_b: Buffer<f16>,
-}
-
 /// The vision tower resident on one device.
 pub struct VisionForward {
-    kernels: VisionKernels,
+    blocks: VisionBlocks,
     stream: Arc<Stream>,
     cfg: VisionConfig,
     max_patches: usize,
-    /// Heads whose score matrices are materialized at once; bounds the
-    /// `heads_chunk * max_patches^2` score workspace.
-    head_chunk: usize,
 
     // Weights, f16.
     patch_embed: Buffer<f16>,
     patch_bias: Buffer<f16>,
-    blocks: Vec<DeviceBlock>,
     post_ln_w: Buffer<f16>,
     post_ln_b: Buffer<f16>,
     fc1_w: Buffer<f16>,
@@ -208,12 +189,6 @@ pub struct VisionForward {
 
     // Activations, pre-sized to `max_patches`.
     patches_in: Buffer<f16>,
-    x: Buffer<f16>,
-    normed: Buffer<f16>,
-    qkv: Buffer<f16>,
-    attn: Buffer<f16>,
-    ffn: Buffer<f16>,
-    scores: Buffer<f16>,
     pos_embed_img: Buffer<f16>,
     positions: Buffer<i32>,
     merged_mid: Buffer<f16>,
@@ -224,10 +199,6 @@ pub struct VisionForward {
     stage_f16: Vec<f16>,
     stage_pos: Vec<i32>,
     stage_f32: Vec<f32>,
-}
-
-fn to_f16(v: &[f32]) -> Vec<f16> {
-    v.iter().map(|&x| f16::from_f32(x)).collect()
 }
 
 impl VisionForward {
@@ -241,11 +212,9 @@ impl VisionForward {
         max_patches: usize,
     ) -> Result<Self, VisionForwardError> {
         let hidden = cfg.hidden_size as usize;
-        let ffn = cfg.ffn_size as usize;
         let patch_len = (cfg.patch_elems() / cfg.temporal_patch_size) as usize;
         let merged = cfg.merger_input_dim() as usize;
         let proj = cfg.projection_dim as usize;
-        let heads = cfg.num_heads as usize;
         let merge = cfg.merge_factor() as usize;
         assert!(
             max_patches.is_multiple_of(merge) && max_patches > 0,
@@ -264,42 +233,13 @@ impl VisionForward {
             let edge = cfg.pos_grid_edge() as usize;
             edge * edge * hidden
         })?;
-        check("blocks", weights.blocks.len(), cfg.num_layers as usize)?;
-
-        let kernels = VisionKernels::new(ctx, stream.clone())?;
-        let up = |v: &[f32]| -> Result<Buffer<f16>, VisionForwardError> {
-            Ok(Device::upload(&stream, &to_f16(v))?)
-        };
-
-        let blocks = weights
-            .blocks
-            .iter()
-            .map(|b| {
-                Ok(DeviceBlock {
-                    ln1_w: up(&b.ln1_w)?,
-                    ln1_b: up(&b.ln1_b)?,
-                    qkv_w: up(&b.qkv_w)?,
-                    qkv_b: up(&b.qkv_b)?,
-                    out_w: up(&b.out_w)?,
-                    out_b: up(&b.out_b)?,
-                    ln2_w: up(&b.ln2_w)?,
-                    ln2_b: up(&b.ln2_b)?,
-                    up_w: up(&b.up_w)?,
-                    up_b: up(&b.up_b)?,
-                    down_w: up(&b.down_w)?,
-                    down_b: up(&b.down_b)?,
-                })
-            })
-            .collect::<Result<Vec<_>, VisionForwardError>>()?;
-
-        // 4 heads of f16 scores at the largest grid; 4 × max_patches² × 2 B.
-        let head_chunk = heads.min(4);
+        let up = |v: &[f32]| upload_half(&stream, v);
         let max_tokens = max_patches / merge;
 
         Ok(Self {
             patch_embed: up(&weights.patch_embed)?,
             patch_bias: up(&weights.patch_bias)?,
-            blocks,
+            blocks: VisionBlocks::new(ctx, &stream, cfg, &weights.blocks, max_patches)?,
             post_ln_w: up(&weights.post_ln_w)?,
             post_ln_b: up(&weights.post_ln_b)?,
             fc1_w: up(&weights.fc1_w)?,
@@ -308,12 +248,6 @@ impl VisionForward {
             fc2_b: up(&weights.fc2_b)?,
             pos_embed_host: weights.pos_embed.clone(),
             patches_in: Device::alloc_zeros(&stream, max_patches * patch_len)?,
-            x: Device::alloc_zeros(&stream, max_patches * hidden)?,
-            normed: Device::alloc_zeros(&stream, max_patches * hidden)?,
-            qkv: Device::alloc_zeros(&stream, max_patches * 3 * hidden)?,
-            attn: Device::alloc_zeros(&stream, max_patches * hidden)?,
-            ffn: Device::alloc_zeros(&stream, max_patches * ffn)?,
-            scores: Device::alloc_zeros(&stream, head_chunk * max_patches * max_patches)?,
             pos_embed_img: Device::alloc_zeros(&stream, max_patches * hidden)?,
             positions: Device::alloc_zeros(&stream, 2 * max_patches)?,
             merged_mid: Device::alloc_zeros(&stream, max_tokens * merged)?,
@@ -322,11 +256,9 @@ impl VisionForward {
             stage_f16: Vec::with_capacity(max_patches * patch_len),
             stage_pos: Vec::with_capacity(2 * max_patches),
             stage_f32: Vec::with_capacity(max_tokens * proj),
-            kernels,
             stream,
             cfg: *cfg,
             max_patches,
-            head_chunk,
         })
     }
 
@@ -352,9 +284,6 @@ impl VisionForward {
     ) -> Result<&Buffer<f32>, VisionForwardError> {
         let cfg = self.cfg;
         let hidden = cfg.hidden_size as usize;
-        let heads = cfg.num_heads as usize;
-        let d_head = cfg.head_dim() as usize;
-        let ffn = cfg.ffn_size as usize;
         let patch_len = (cfg.patch_elems() / cfg.temporal_patch_size) as usize;
         let (gh, gw) = (image.grid_h, image.grid_w);
         let n = (gh * gw) as usize;
@@ -397,133 +326,27 @@ impl VisionForward {
         Device::copy_from_host(stream, &self.stage_pos, &mut self.positions, 0)?;
 
         // Patch embedding + position embedding.
-        self.kernels.proj(
+        let rows = &mut self.blocks;
+        rows.kernels.proj(
             &self.patches_in,
             &self.patch_embed,
             Some(&self.patch_bias),
-            &mut self.x,
+            &mut rows.x,
             n,
             patch_len,
             hidden,
             0.0,
         )?;
-        self.kernels
-            .add_assign(stream, &mut self.x, &self.pos_embed_img, n * hidden)?;
-
-        let scale = 1.0 / (d_head as f32).sqrt();
-        for blk in &self.blocks {
-            // Attention.
-            self.kernels.layer_norm(
-                stream,
-                &self.x,
-                &mut self.normed,
-                &blk.ln1_w,
-                &blk.ln1_b,
-                n,
-                hidden,
-                cfg.ln_eps,
-            )?;
-            self.kernels.proj(
-                &self.normed,
-                &blk.qkv_w,
-                Some(&blk.qkv_b),
-                &mut self.qkv,
-                n,
-                hidden,
-                3 * hidden,
-                0.0,
-            )?;
-            self.kernels.rope_qk(
-                stream,
-                &mut self.qkv,
-                &self.positions,
-                n,
-                hidden,
-                d_head,
-                cfg.rope_theta,
-            )?;
-            let mut h0 = 0usize;
-            while h0 < heads {
-                let chunk = self.head_chunk.min(heads - h0);
-                self.kernels.attn_scores(
-                    &self.qkv,
-                    h0 * d_head,
-                    hidden + h0 * d_head,
-                    &mut self.scores,
-                    n,
-                    3 * hidden,
-                    d_head,
-                    chunk,
-                    scale,
-                )?;
-                self.kernels
-                    .softmax_rows(stream, &mut self.scores, chunk * n, n)?;
-                self.kernels.attn_output(
-                    &self.scores,
-                    &self.qkv,
-                    2 * hidden + h0 * d_head,
-                    &mut self.attn,
-                    h0 * d_head,
-                    n,
-                    3 * hidden,
-                    hidden,
-                    d_head,
-                    chunk,
-                )?;
-                h0 += chunk;
-            }
-            // Output projection accumulates onto the residual stream.
-            self.kernels.proj(
-                &self.attn,
-                &blk.out_w,
-                Some(&blk.out_b),
-                &mut self.x,
-                n,
-                hidden,
-                hidden,
-                1.0,
-            )?;
-
-            // MLP.
-            self.kernels.layer_norm(
-                stream,
-                &self.x,
-                &mut self.normed,
-                &blk.ln2_w,
-                &blk.ln2_b,
-                n,
-                hidden,
-                cfg.ln_eps,
-            )?;
-            self.kernels.proj(
-                &self.normed,
-                &blk.up_w,
-                Some(&blk.up_b),
-                &mut self.ffn,
-                n,
-                hidden,
-                ffn,
-                0.0,
-            )?;
-            self.kernels.gelu(stream, &mut self.ffn, n * ffn)?;
-            self.kernels.proj(
-                &self.ffn,
-                &blk.down_w,
-                Some(&blk.down_b),
-                &mut self.x,
-                n,
-                ffn,
-                hidden,
-                1.0,
-            )?;
-        }
+        rows.kernels
+            .add_assign(stream, &mut rows.x, &self.pos_embed_img, n * hidden)?;
+        rows.run(n, Some(&self.positions), Activation::Tanh)?;
 
         // Post-LN, then the 2×2 merge is a free reinterpretation: four
         // consecutive `hidden`-wide rows are one `4*hidden`-wide row.
-        self.kernels.layer_norm(
+        rows.kernels.layer_norm(
             stream,
-            &self.x,
-            &mut self.normed,
+            &rows.x,
+            &mut rows.normed,
             &self.post_ln_w,
             &self.post_ln_b,
             n,
@@ -534,8 +357,8 @@ impl VisionForward {
         let merged_dim = cfg.merger_input_dim() as usize;
         let proj_dim = cfg.projection_dim as usize;
         let tokens = n / merge;
-        self.kernels.proj(
-            &self.normed,
+        rows.kernels.proj(
+            &rows.normed,
             &self.fc1_w,
             Some(&self.fc1_b),
             &mut self.merged_mid,
@@ -544,9 +367,9 @@ impl VisionForward {
             merged_dim,
             0.0,
         )?;
-        self.kernels
+        rows.kernels
             .gelu(stream, &mut self.merged_mid, tokens * merged_dim)?;
-        self.kernels.proj(
+        rows.kernels.proj(
             &self.merged_mid,
             &self.fc2_w,
             Some(&self.fc2_b),
@@ -556,7 +379,7 @@ impl VisionForward {
             proj_dim,
             0.0,
         )?;
-        self.kernels
+        rows.kernels
             .to_f32(stream, &self.out_f16, &mut self.out_f32, tokens * proj_dim)?;
         Device::synchronize(stream)?;
         Ok(&self.out_f32)

@@ -134,6 +134,9 @@ pub(super) struct Scratch {
     /// A buffer a hashing layer.
     pub engram: Vec<CudaSlice<u8>>,
     pub live: CudaSlice<i32>,
+    /// `[rows][hidden]`, a pass's rows of images, on a card that embeds for
+    /// a model that reads them.
+    pub images: Option<CudaSlice<f32>>,
 
     /// `[layers][MAX_SEQUENCES]` slots, and whose they are.
     slots: CudaSlice<u64>,
@@ -227,6 +230,7 @@ impl Scratch {
                 .map(|m| zeros(stream, if here(m) { rows * engram_bytes } else { 0 }))
                 .collect::<Res<_>>()?,
             live: zeros(stream, rows)?,
+            images: None,
             slots: zeros(stream, share.layers.len() * MAX_SEQUENCES * 3)?,
             residents: Vec::with_capacity(MAX_SEQUENCES),
             streams: floats(streams * w.hidden)?,

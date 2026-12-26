@@ -20,7 +20,7 @@ fn a_long_run_matches_at_every_cut_and_past_its_ring() {
     ] {
         let w = HostWeights::random(&mut rng, heads);
         let x = Inputs::text(&mut rng, heads, 2_010, 6.0);
-        let ring = window_ring(WINDOW, 600, 0);
+        let ring = window_ring(600, 0);
         let l = limits(600, heads, 0);
         let mut layer = Layer::new(&rig, &w, false, format, ring, 0, 1, l);
         let mut at = 0;
@@ -66,7 +66,7 @@ fn long_and_short_runs_share_a_pass() {
         .collect();
     let l = limits(runs.iter().map(|r| r.1).sum(), heads, 0);
     for format in [RowFormat::Half, RowFormat::Q8_0] {
-        let ring = window_ring(WINDOW, 500, 0);
+        let ring = window_ring(500, 0);
         let mut layer = Layer::new(&rig, &w, false, format, ring, 0, runs.len(), l);
         let takes: Vec<_> = runs
             .iter()

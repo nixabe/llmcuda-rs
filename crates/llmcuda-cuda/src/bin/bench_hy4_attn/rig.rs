@@ -9,7 +9,7 @@ use llmcuda_cuda::kernels::hy4::{
     AttentionOutput, HeadStack, Hy4Error, Hy4Kernels, Hy4Limits, Hy4Scratch, INDEX_DIM,
     INDEX_HEADS, IndexerInputs, IndexerWeights, LATENT, LayerCaches, LayerWeights, NARROW_ROWS,
     NOPE, OPEN_RING_BYTES, POOL, Pass, PassView, QUERY, ROPE, ROW, RowFormat, Segment, Slot, VALUE,
-    WINDOW, pool_key_bytes, slot_table, window_ring,
+    pool_key_bytes, slot_table, window_ring,
 };
 use llmcuda_cuda::kernels::hy4_trunk::Activations;
 
@@ -157,11 +157,7 @@ impl Rig {
             })
             .collect();
         let pass = Pass::new(&segments);
-        let ring = if c.sparse {
-            0
-        } else {
-            window_ring(WINDOW, each, 16)
-        };
+        let ring = if c.sparse { 0 } else { window_ring(each, 16) };
         let positions = if c.sparse { c.context } else { ring };
 
         // Caches: a stretch of random rows, over and over. A q8_0 cache is

@@ -173,8 +173,12 @@ pub struct Lengths {
 }
 
 impl Lengths {
-    /// A text's of whose steps none has run, where they cost what `costs`
-    /// has them at by now.
+    /// Those of a new text, where passes and drafts cost what `costs` says by
+    /// now.
+    ///
+    /// A row is worth its price at the rate the text runs at, so a text that
+    /// began at another machine's rate would misjudge its first drafts, and
+    /// a short one is over before that is made up for.
     pub fn new(costs: &Costs) -> Self {
         Self {
             // Some steps of two tokens, so that the first few do not decide.

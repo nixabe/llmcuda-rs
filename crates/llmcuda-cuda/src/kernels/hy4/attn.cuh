@@ -6,9 +6,8 @@
 // U sixteens of its heads, and a run of what it reads.
 //
 // What a position reads is a list of cache rows cut after the position
-// itself: a window's are consecutive, from `window` positions back or where
-// `from` says; a sparse layer's are its picks', four a pool, and then its own
-// pool's. A tile is eight rows of the list.
+// itself: a window's are the last `window`; a sparse layer's are its picks',
+// four a pool, and then its own pool's. A tile is eight rows of the list.
 //
 // Eight warps, each owning 64 of a row's 512 latent elements and 8 of its 64
 // key ones for the whole walk: its share of the queries and of the output
@@ -42,14 +41,11 @@ struct HyReads {
     __device__ __forceinline__ int pool(int n) const { return n < HY_PICKS ? picks[n] : last >> 2; }
 };
 
-// `from`, where there is one, is the first position a window layer's row
-// reads.
-__device__ __forceinline__ HyReads hy_reads(int p, int window, const int* from, const int* picks) {
+__device__ __forceinline__ HyReads hy_reads(int p, int window, const int* picks) {
     HyReads k;
     k.last = p;
     k.picks = 0;
     k.first = window > 0 && p + 1 > window ? p + 1 - window : 0;
-    if (window > 0 && from) k.first = *from;
     k.count = p + 1 - k.first;
     // A row that sees no more pools than it may keep reads them all.
     if (window == 0 && (p >> 2) > HY_PICKS) {
@@ -297,8 +293,7 @@ __device__ __forceinline__ void hy4_attn(
     const unsigned short* __restrict__ absorbed, const float* __restrict__ q,
     const float2* __restrict__ turns, const int4* __restrict__ rows,
     const unsigned long long* __restrict__ slots, const int* __restrict__ picks,
-    const int* __restrict__ from, const float* __restrict__ sinks,
-    unsigned short* __restrict__ out, float4* __restrict__ tops,
+    const float* __restrict__ sinks, unsigned short* __restrict__ out, float4* __restrict__ tops,
     int heads, int window, int ring
 ) {
     __shared__ float4 products[HY_ATTN_WARPS][T][U][32];
@@ -311,8 +306,7 @@ __device__ __forceinline__ void hy4_attn(
     const int row = blockIdx.y, split = blockIdx.z, splits = gridDim.z;
     const int h0 = blockIdx.x * 16 * U;
     const int4 r = rows[row];
-    const HyReads reads =
-        hy_reads(r.x, window, from ? from + row : 0, picks + (long long)row * HY_PICKS);
+    const HyReads reads = hy_reads(r.x, window, picks + (long long)row * HY_PICKS);
     const unsigned char* cache = (const unsigned char*)slots[r.y * 3];
     const long long at = (long long)row * heads;
 
@@ -463,10 +457,10 @@ __device__ __forceinline__ void hy4_attn(
     extern "C" __global__ void __launch_bounds__(HY_ATTN_WARPS * 32) name(                  \
         const unsigned short* absorbed, const float* q, const float2* turns,                \
         const int4* rows, const unsigned long long* slots, const int* picks,                \
-        const int* from, const float* sinks, unsigned short* out, float4* tops,             \
+        const float* sinks, unsigned short* out, float4* tops,                              \
         int heads, int window, int ring                                                     \
     ) {                                                                                     \
-        hy4_attn<U, T, Q8>(absorbed, q, turns, rows, slots, picks, from, sinks, out, tops,  \
+        hy4_attn<U, T, Q8>(absorbed, q, turns, rows, slots, picks, sinks, out, tops,        \
                            heads, window, ring);                                            \
     }
 HY_ATTN_ENTRY(hy4_attn_u1_half, 1, 8, false)

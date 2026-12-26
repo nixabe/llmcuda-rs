@@ -8,6 +8,7 @@
 use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
+use half::f16;
 use llmcuda_backend::{Backend, Collective};
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::comm::{CommConfig, CommError, Joint, Team};
@@ -773,6 +774,81 @@ fn embedding_rows_are_the_files_in_every_stream() {
         .flat_map(|row| std::iter::repeat_n(row, S).flatten().copied())
         .collect();
     assert_eq!(r.down(&out), want);
+}
+
+/// An image's rows go where their tokens are, and nowhere else.
+#[test]
+fn an_image_s_rows_replace_embeddings_in_every_stream() {
+    let Some(r) = rig() else { return };
+    let mut rng = Rng::new(17);
+    let (held, positions) = (rng.vec_f32(9 * N, -1.0, 1.0), 12);
+    let mut out = r.up(&vec![7.0; positions * S * N]);
+    let rows = r.up(&held);
+    // The last three of the rows held, and two of the first.
+    for (from, at, count) in [(6, 9, 3), (1, 2, 2), (0, 0, 0)] {
+        r.kernels
+            .place(&r.stream, &rows, from, &mut out, at, N, S, count)
+            .unwrap();
+    }
+    let mut want = vec![7.0; positions * S * N];
+    for (row, at) in [(6, 9), (7, 10), (8, 11), (1, 2), (2, 3)] {
+        for s in 0..S {
+            want[(at * S + s) * N..][..N].copy_from_slice(&held[row * N..][..N]);
+        }
+    }
+    assert_eq!(r.down(&out), want);
+    let past = r
+        .kernels
+        .place(&r.stream, &rows, 7, &mut out, 0, N, S, 3)
+        .unwrap_err();
+    assert!(past.to_string().contains("placed rows"), "{past}");
+}
+
+#[test]
+fn a_tower_s_rows_are_normed_in_binary16() {
+    let Some(r) = rig() else { return };
+    let mut rng = Rng::new(18);
+    let (rows, n) = (5, 1152);
+    let mut x: Vec<f16> = rng
+        .vec_f32(rows * n, -3.0, 3.0)
+        .into_iter()
+        .map(f16::from_f32)
+        .collect();
+    // Its square is past what binary16 holds.
+    x[n + 514] = f16::from_f32(-740.0);
+    let weight = rng.vec_f32(n, 0.2, 2.0);
+    // Longer than what is normed, as a tower's buffers are.
+    let mut out: CudaSlice<f16> = Cuda::alloc_zeros(&r.stream, (rows + 2) * n).unwrap();
+    r.kernels
+        .norm_half(
+            &r.stream,
+            &Cuda::upload(&r.stream, &x).unwrap(),
+            &r.up(&weight),
+            &mut out,
+            n,
+            rows,
+            EPS,
+        )
+        .unwrap();
+    let got: Vec<f32> = Cuda::download(&r.stream, &out)
+        .unwrap()
+        .iter()
+        .map(|v: &f16| v.to_f32())
+        .collect();
+    let want: Vec<f32> = x
+        .chunks(n)
+        .flat_map(|row| {
+            let row: Vec<f32> = row.iter().map(|v| v.to_f32()).collect();
+            rms_norm(&row, &weight, EPS)
+        })
+        .collect();
+    // Half a unit of binary16 at the largest, and the sum's order.
+    let bound = Tolerance {
+        max_abs_error: 2f32.powi(-7),
+        ..close()
+    };
+    assert_matches(&got[..rows * n], &want, &bound);
+    assert!(got[rows * n..].iter().all(|&v| v == 0.0));
 }
 
 #[test]

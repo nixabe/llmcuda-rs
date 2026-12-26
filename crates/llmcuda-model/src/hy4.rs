@@ -41,6 +41,11 @@ pub const ARCHITECTURE: &str = "hy_v4_flash";
 /// The n-gram table's tensor.
 pub const ENGRAM_TABLE: &str = "per_layer_token_embd.weight";
 
+/// What each row of an image stands under in a prompt, the newline rows that
+/// end its lines among them, and what a video's would.
+pub const IMAGE_TOKEN: &str = "<｜hy_image▁pad:opensource｜>";
+pub const VIDEO_TOKEN: &str = "<｜hy_video▁pad:opensource｜>";
+
 /// The most layers a file may hold: the layer kinds are a bit mask.
 pub const MAX_LAYERS: u32 = 64;
 
@@ -69,9 +74,11 @@ pub struct Hy4Engram {
     pub row_dim: u32,
     /// Rows the file's table holds.
     pub table_rows: u64,
-    /// What a position before the sequence, or an image's, hashes as: a
-    /// token, looked up in `token_map`.
+    /// What a position before the sequence hashes as: a token, looked up in
+    /// `token_map`.
     pub pad_token: u32,
+    /// The tokens an image's and a video's rows stand under in a prompt.
+    pub visual_tokens: Arc<[u32]>,
     /// The hashed id of every token.
     pub token_map: Arc<[u32]>,
     /// `[layer of layers][ngram]`, newest token first.
@@ -105,8 +112,8 @@ impl Hy4Engram {
 
     /// The rows one position gathers for hashing layer `module`, in head
     /// order. `window` is the position's token and its predecessors, newest
-    /// first, `ngram` long; `None` before the sequence, and for an image
-    /// position.
+    /// first, `ngram` long; `None` before the sequence. An image's rows are
+    /// among a later token's predecessors, as the token they stand under.
     ///
     /// The rows of a position whose token is not hashed ([`Self::hashes`])
     /// do not count, and its embedding must be left out.
@@ -130,9 +137,15 @@ impl Hy4Engram {
         }
     }
 
-    /// Whether a position of `token` has an n-gram: an image's has none.
+    /// Whether a position of `token` has an n-gram: an image's and a
+    /// padding token's have none.
+    ///
+    /// The publisher's rule, `no_hash` in `FlashEngramHasher::forward`
+    /// (SGLang, `models/hunyuan_v4_flash.py`). llama.cpp's is another: there
+    /// an image's rows are no tokens at all, and the ones after them hash
+    /// the padding token in their place.
     pub fn hashes(&self, token: u32) -> bool {
-        self.id(token).is_some()
+        token != self.pad_token && !self.visual_tokens.contains(&token) && self.id(token).is_some()
     }
 }
 
@@ -336,7 +349,6 @@ impl ModelSettings for Hy4Config {
 /// card of 48 GiB, so it is served split.
 pub(crate) fn features(backend: DeviceBackend) -> Option<Features> {
     (backend == DeviceBackend::Cuda).then_some(Features {
-        images: false,
         cache: CacheFormats::Alike,
         ngram_table: true,
         drafters: Drafters {
@@ -704,6 +716,12 @@ fn engram(keys: &Keys<'_>, layers: u32, vocab: u32) -> Result<Option<Hy4Engram>,
             "must hold an id for every token, the padding token's among them",
         ));
     }
+    // A vocabulary without them is one that no image can be put in.
+    let vocabulary = keys.file.get_string_array("tokenizer.ggml.tokens");
+    let visual_tokens = [IMAGE_TOKEN, VIDEO_TOKEN].iter().filter_map(|name| {
+        let at = vocabulary?.iter().position(|token| token == name)?;
+        u32::try_from(at).ok()
+    });
     let narrow = |v: Vec<u64>, suffix: &str| -> Result<Arc<[u32]>, ConfigLoadError> {
         v.into_iter()
             .map(|x| u32::try_from(x).map_err(|_| invalid(&keys.key(suffix), "exceeds u32")))
@@ -716,6 +734,7 @@ fn engram(keys: &Keys<'_>, layers: u32, vocab: u32) -> Result<Option<Hy4Engram>,
         row_dim,
         table_rows,
         pad_token,
+        visual_tokens: visual_tokens.collect(),
         token_map: narrow(token_map, "engram.token_map")?,
         multipliers: multipliers.into(),
         head_offsets: narrow(offsets, "ple.head_offsets")?,

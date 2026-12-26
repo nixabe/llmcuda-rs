@@ -38,7 +38,7 @@ use llmcuda_kernels::hy4::{INDEX_DIM, KEY, LATENT, SPARSE_BASE, WINDOW_BASE};
 use llmcuda_kernels::rng::Xorshift64Star;
 
 use gate::{Bound, HALF_ULP, KERNEL, LAYER, against_reference, errors, gate, stored_rows};
-use rig::{EPS, HostWeights, Inputs, Layer, REACH, Rig, limits, rig};
+use rig::{EPS, HostWeights, Inputs, Layer, Rig, limits, rig};
 
 #[test]
 fn a_window_layer_matches_at_every_width_and_past_its_ring() {
@@ -48,8 +48,8 @@ fn a_window_layer_matches_at_every_width_and_past_its_ring() {
         let w = HostWeights::random(&mut rng, heads);
         let x = Inputs::random(&mut rng, heads, 1_400, 6.0);
         // A ring the passes below go round twice.
-        let ring = window_ring(REACH, 64, 16);
-        assert_eq!(ring, 612);
+        let ring = window_ring(64, 16);
+        assert_eq!(ring, 576);
         let mut layer = Layer::new(
             &rig,
             &w,
@@ -87,7 +87,7 @@ fn a_window_layer_matches_in_wide_passes() {
     let mut rng = Xorshift64Star::new(42);
     let w = HostWeights::random(&mut rng, 64);
     let x = Inputs::random(&mut rng, 64, 1_537, 6.0);
-    let ring = window_ring(REACH, 512, 0);
+    let ring = window_ring(512, 0);
     let mut layer = Layer::new(
         &rig,
         &w,
@@ -261,11 +261,7 @@ fn a_sink_that_takes_everything_or_nothing() {
         (30.0, true),
     ] {
         w.sinks.fill(sink);
-        let ring = if sparse {
-            0
-        } else {
-            window_ring(REACH, RUN_ROWS, 0)
-        };
+        let ring = if sparse { 0 } else { window_ring(RUN_ROWS, 0) };
         for rows in [1, 80, RUN_ROWS] {
             let l = limits(RUN_ROWS, 32, 700);
             let mut layer = Layer::new(&rig, &w, sparse, RowFormat::Half, ring, 700, 1, l);
@@ -290,11 +286,7 @@ fn the_output_gate_is_applied_where_there_is_one() {
     for (heads, sparse) in [(64, false), (32, true)] {
         let w = HostWeights::random(&mut rng, heads);
         let x = Inputs::random(&mut rng, heads, 1_100, 6.0);
-        let ring = if sparse {
-            0
-        } else {
-            window_ring(REACH, 450, 0)
-        };
+        let ring = if sparse { 0 } else { window_ring(450, 0) };
         let l = limits(450, heads, 1_100);
         let mut layer = Layer::new(&rig, &w, sparse, RowFormat::Half, ring, 1_100, 1, l);
         fed(&rig, &mut layer, &x, 610, 80);
@@ -349,11 +341,7 @@ fn a_narrow_row_has_the_same_bits_alone_and_beside_others() {
             Inputs::random(&mut rng, heads, n, 6.0),
             Inputs::random(&mut rng, heads, n, 6.0),
         ];
-        let ring = if sparse {
-            0
-        } else {
-            window_ring(REACH, 200, 24)
-        };
+        let ring = if sparse { 0 } else { window_ring(200, 24) };
         let l = limits(200, heads, n);
         let mut layer = Layer::new(&rig, &w, sparse, RowFormat::Half, ring, n, 3, l);
         let feed = |layer: &mut Layer, s: usize, to: usize| {
@@ -394,11 +382,7 @@ fn a_sequence_that_went_back_is_one_that_never_left() {
         let x = Inputs::random(&mut rng, heads, n, 6.0);
         // What was drafted and thrown away.
         let wrong = Inputs::random(&mut rng, heads, n, 6.0);
-        let ring = if sparse {
-            0
-        } else {
-            window_ring(REACH, 17, 16)
-        };
+        let ring = if sparse { 0 } else { window_ring(17, 16) };
         let l = limits(700, heads, n);
         let run = |drafts: bool| {
             // The straight ring needs room for its feeds alone.
@@ -443,11 +427,7 @@ fn a_run_of_the_heads_is_that_run_of_the_whole() {
         let w = HostWeights::random(&mut rng, heads);
         let n = 2_110;
         let x = Inputs::random(&mut rng, heads, n, 6.0);
-        let ring = if sparse {
-            0
-        } else {
-            window_ring(REACH, 700, 0)
-        };
+        let ring = if sparse { 0 } else { window_ring(700, 0) };
         let run = |w: &HostWeights, x: &Inputs| {
             let l = limits(700, w.heads, n);
             let mut layer = Layer::new(&rig, w, sparse, RowFormat::Half, ring, n, 1, l);
@@ -497,7 +477,7 @@ fn the_gate_catches_a_window_off_by_one_and_a_lost_key() {
     let mut rng = Xorshift64Star::new(52);
     let w = HostWeights::random(&mut rng, 32);
     let x = Inputs::random(&mut rng, 32, 1_100, 6.0);
-    let ring = window_ring(REACH, 600, 0);
+    let ring = window_ring(600, 0);
     let l = limits(600, 32, 0);
     let mut layer = Layer::new(&rig, &w, false, RowFormat::Half, ring, 0, 1, l);
     let n = 1_100;

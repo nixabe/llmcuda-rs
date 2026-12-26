@@ -6,7 +6,7 @@ use std::sync::Arc;
 use cudarc::driver::{CudaSlice, CudaStream};
 use llmcuda_backend::{Backend, DeviceAddress};
 
-use super::{Hy4Error, INDEX_DIM, POOL, ROPE, ROW};
+use super::{Hy4Error, INDEX_DIM, POOL, ROPE, ROW, WINDOW};
 use crate::backend::Cuda;
 
 /// How a latent cache stores its rows.
@@ -79,16 +79,13 @@ pub const fn open_ring_reaches(length: usize, most: usize) -> bool {
 /// rows a sequence, going back up to `rollback` rows: the window of the
 /// first row of a pass must outlive the pass's own writes, and that of a
 /// rolled-back length the writes it undoes.
-///
-/// `reach` is the most positions a row reads: [`WINDOW`](super::WINDOW) for
-/// text, more over images (see [`window_starts`](super::window_starts)).
-pub const fn window_ring(reach: usize, pass_rows: usize, rollback: usize) -> usize {
+pub const fn window_ring(pass_rows: usize, rollback: usize) -> usize {
     let past = if pass_rows > rollback {
         pass_rows
     } else {
         rollback
     };
-    (reach - 1 + past).next_multiple_of(POOL)
+    (WINDOW - 1 + past).next_multiple_of(POOL)
 }
 
 /// One sequence's caches at one layer. A window layer has only the first.

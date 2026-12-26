@@ -80,7 +80,7 @@ pub const LATENT: usize = 512;
 pub const KEY: usize = LATENT + ROPE;
 /// Width of a value head after `v_b`.
 pub const VALUE: usize = 256;
-/// Positions of rotary time a window layer reads, the query's own included.
+/// Positions a window layer reads, the query's own included.
 pub const WINDOW: usize = 512;
 /// Consecutive positions a pool holds.
 pub const POOL: usize = 4;

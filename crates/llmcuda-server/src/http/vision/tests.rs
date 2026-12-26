@@ -57,6 +57,48 @@ fn a_muse_image_is_its_rows_between_its_start_and_end() {
     );
 }
 
+/// Hy4.1's template writes the start and the end itself, and each row of
+/// cells has a newline's token after it.
+#[cfg(feature = "cuda")]
+#[test]
+fn a_hy4_image_has_a_column_of_newlines() {
+    let serving = VisionServing {
+        images: projector("hy_v4_flash"),
+        ..serving()
+    };
+    // 640 x 420 is 13 x 20 cells of 32 pixels.
+    let image = gray(640, 420);
+    let (tokens, images) = expand_images(
+        Some(&serving),
+        Dialect::OpenAi,
+        vec![1, 7, 2],
+        std::slice::from_ref(&image),
+    )
+    .expect("expands");
+    let placement = images[0].placement;
+    assert_eq!((placement.grid_h, placement.grid_w), (13, 21));
+    assert_eq!((images[0].image.grid_h, images[0].image.grid_w), (26, 40));
+    assert_eq!(tokens.len(), 2 + 13 * 21);
+    assert!(tokens[1..=13 * 21].iter().all(|&t| t == 7));
+    assert_eq!(
+        expanded_token_count(Some(&serving), Dialect::OpenAi, 3, &[image]).unwrap(),
+        tokens.len()
+    );
+    // The server's bound is on cells: 1,024, and a newline for each row.
+    let (tokens, images) = expand_images(
+        Some(&serving),
+        Dialect::OpenAi,
+        vec![7],
+        &[gray(2000, 2000)],
+    )
+    .unwrap();
+    assert_eq!(
+        (images[0].placement.grid_h, images[0].placement.grid_w),
+        (32, 33)
+    );
+    assert_eq!(tokens.len(), 32 * 33);
+}
+
 #[test]
 fn a_pixtral_image_ends_each_row_of_its_grid() {
     // 80 x 56 is 3 x 2 cells of 28 pixels.

@@ -10,7 +10,7 @@
 
 use std::path::PathBuf;
 
-use llmcuda_cuda::kernels::hy4::{RowFormat, WINDOW, window_ring};
+use llmcuda_cuda::kernels::hy4::{RowFormat, window_ring};
 use llmcuda_gguf::{GgmlType, GgufFile};
 use llmcuda_kernels::hy4::{INDEX_DIM, KEY, QUERY};
 use llmcuda_kernels::mrope::MropePos;
@@ -152,11 +152,7 @@ fn against_the_file(blk: usize, sparse: bool, n: usize, passes: &[(usize, usize)
     assert_eq!(inputs.kv.len(), n * KEY);
 
     let widest = passes.iter().map(|p| p.1).max().expect("a pass").max(700);
-    let ring = if sparse {
-        0
-    } else {
-        window_ring(WINDOW, widest, 0)
-    };
+    let ring = if sparse { 0 } else { window_ring(widest, 0) };
     for format in [RowFormat::Half, RowFormat::Q8_0] {
         let l = limits(widest, heads, n);
         let mut layer = Layer::new(&rig, &w, sparse, format, ring, n, 1, l);

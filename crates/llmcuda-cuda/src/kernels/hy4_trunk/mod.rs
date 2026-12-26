@@ -22,6 +22,7 @@
 mod best;
 mod dense;
 mod engram;
+mod image;
 mod route;
 mod streams;
 
@@ -48,7 +49,8 @@ const SRC: &str = concat!(
     include_str!("engram.cuh"),
     include_str!("route.cuh"),
     include_str!("staged.cuh"),
-    include_str!("best.cuh")
+    include_str!("best.cuh"),
+    include_str!("image.cuh")
 );
 
 /// The one kernel that sums over the cards on its way, behind
@@ -147,6 +149,8 @@ pub struct TrunkKernels {
     dense_half: CudaFunction,
     norm: CudaFunction,
     to_half: CudaFunction,
+    place: CudaFunction,
+    norm_half: CudaFunction,
     turn: CudaFunction,
     turn_spread: CudaFunction,
     /// The same for an output in parts.
@@ -208,6 +212,8 @@ impl TrunkKernels {
             dense_half: k("h4_dense_half")?,
             norm: k("h4_norm")?,
             to_half: k("h4_to_half")?,
+            place: k("h4_place")?,
+            norm_half: k("h4_norm_half")?,
             turn: k("h4_turn")?,
             turn_spread: k("h4_turn_spread")?,
             turn_joint: None,

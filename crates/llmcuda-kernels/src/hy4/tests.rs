@@ -230,16 +230,9 @@ fn a_query_sees_whole_pools_before_its_own_and_its_own_up_to_itself() {
     assert_eq!(sparse_keys(9, &[0]), [0, 1, 2, 3, 8, 9]);
     assert_eq!(sparse_keys(3, &[]), [0, 1, 2, 3]);
     assert_eq!(sparse_keys(4, &[0]), [0, 1, 2, 3, 4]);
-    let mut positions: Vec<_> = (0..600).map(MropePos::text).collect();
-    assert_eq!(window_keys(&positions, 3), 0..=3);
-    assert_eq!(window_keys(&positions, 511), 0..=511);
-    assert_eq!(window_keys(&positions, 512), 1..=512);
-    // Four positions, 8 to 11, of one time.
-    for (i, at) in positions.iter_mut().enumerate().skip(8) {
-        at.t = (i as u32 - 3).max(8);
-    }
-    assert_eq!(window_keys(&positions, 522), 8..=522);
-    assert_eq!(window_keys(&positions, 523), 12..=523);
+    assert_eq!(window_keys(3), 0..=3);
+    assert_eq!(window_keys(511), 0..=511);
+    assert_eq!(window_keys(512), 1..=512);
 }
 
 /// A sequence's projections.

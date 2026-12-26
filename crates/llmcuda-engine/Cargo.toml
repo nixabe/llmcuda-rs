@@ -387,6 +387,10 @@ name = "hy4_trunk_differential"
 required-features = ["cuda"]
 
 [[test]]
+name = "hy4_vision"
+required-features = ["cuda"]
+
+[[test]]
 name = "k2_differential"
 required-features = ["cuda"]
 

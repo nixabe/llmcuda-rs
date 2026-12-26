@@ -1270,7 +1270,8 @@ and the margins are far outside what that can hide.
 llama.cpp splits this model by layer alone (`-sm tensor` is refused); flash
 attention on, everything on the cards, sampling greedily on the device. Its best
 of `-ub` 512, 1,024, 2,048 and 4,096 and of f16 and q8_0 caches is quoted a cell.
-The engine has a tensor split and q8_0 caches, the settings to use:
+The engine has a tensor split and q8_0 caches, which are as fast as
+[binary16 ones](#binary16-caches-or-q8_0):
 
 ```sh
 bench_hy4 2048@0,16384@0,2048@32768 40   # LLMCUDA_BENCH_SPLIT, LLMCUDA_CACHE_TYPE_K/V=q8_0
@@ -1333,7 +1334,29 @@ With DFly2.1 the answers of fourteen texts come at 1.58× plain decoding's rate
 in the harmonic mean, from 1.01× for a story in Chinese to 2.59× for tool
 calls, and no token changes ([below](#hy_v4_flash-a-draft-is-checked-as-far-as-its-next-row-pays)).
 
-### One sequence of 1,048,576
+### Binary16 caches or q8_0
+
+As fast, and binary16 is nearer to the reference, so it is the format to use
+where it fits. `bench_hy4`, tensor split, 8,192 tokens at a claimed depth, the
+ranges of three alternating pairs; and `hy4_quality` over 2,048 positions of
+text, from the binary16 caches read in passes of eight rows:
+
+| | binary16 | q8_0 |
+| --- | ---: | ---: |
+| Prefill at 0, tok/s | 3,285–3,286 | 3,305–3,307 |
+| at 131,072 | 3,084–3,097 | 3,111–3,119 |
+| at 524,288 | 2,848–2,853 | 2,868–2,873 |
+| A step of 1 row at 0, ms | 12.95–13.02 | 12.98–13.09 |
+| at 131,072 | 13.53–13.71 | 13.51–13.57 |
+| at 524,288 | 13.84–13.89 | 13.87–13.95 |
+| Perplexity, passes of 8 | 17.054 (the reference) | 17.341 |
+| passes of 2,048, as a server's | 17.059 | 17.458 |
+| KL a position there, median | 0.0026 | 0.0034 |
+| The likeliest token alike there | 1,927 | 1,936 |
+
+### One long sequence
+
+At its full length, with the drafter and without images:
 
 ```sh
 llmcuda -m Hy4.1-flash-IQ3_S-00001-of-00002.gguf --split-mode tensor --split-cards 2 \
@@ -1368,18 +1391,32 @@ does not get costs everything**: with the table in the page cache and less room
 than it needs (preloaded and not locked, under a limit of 46 GiB, 16.9 of
 them checkpoints), the same prompt was not read in an hour and a half, for the disk.
 
-What fits a pair of cards with 47.27 GiB free each, by the plan:
+**614,400 positions, binary16 caches, images and the drafter** is the setting
+for one slot ([MODEL.md](MODEL.md#one-long-conversation)). The release, which
+loaded the model from its file, was given a prompt of 598,305 tokens with ten
+codes at 1% to 98.5% of the way in and three pictures at 5%, 50% and 97%. It
+gave all ten codes, the total of the pictured invoice, the wettest month of the
+chart, and the number in the small print of a picture of 3,000 by 2,000 pixels.
+The cards had 46,640 and 45,552 MiB in use.
 
-| Split | Caches | Drafter | Positions | A card, GiB |
-| --- | --- | --- | ---: | ---: |
-| tensor | q8_0 | yes | 1,048,576 | 44.38 |
-| tensor | q8_0 | no | 1,048,576 | 43.35 |
-| tensor | f16 | no | 850,000 | 47.10 |
-| tensor | f16 | no | 1,048,576 | 49.80, refused |
-| layer | f16 | no | 1,048,576 | 43.00 and 42.32, 24 layers and 18 |
-| layer | q8_0 | yes | 1,048,576 | 35.85 and 44.38, 22 layers and 20 |
+What fits a pair of cards with 47.27 GiB free each, by the plan. The driver
+takes some 0.3 GiB a card beside it:
 
-Only the first was loaded and used at that length.
+| Split | Caches | Drafter | Images | Positions | A card, GiB |
+| --- | --- | --- | --- | ---: | ---: |
+| tensor | f16 | yes | yes | 614,400 | 45.93 and 44.85 |
+| tensor | f16 | yes | yes | 700,000 | 47.10 and 46.01 |
+| tensor | f16 | no | no | 850,000 | 47.10 |
+| tensor | f16 | no | no | 1,048,576 | 49.80, refused |
+| tensor | q8_0 | yes | yes | 614,400 | 42.23 and 41.14 |
+| tensor | q8_0 | yes | yes | 1,048,576 | 45.51 and 44.42 |
+| tensor | q8_0 | yes | no | 1,048,576 | 44.38 |
+| tensor | q8_0 | no | no | 1,048,576 | 43.35 |
+| layer | f16 | yes | yes | 614,400 | 37.21 and 44.56, 22 layers and 20 |
+| layer | f16 | no | no | 1,048,576 | 43.00 and 42.32, 24 layers and 18 |
+| layer | q8_0 | yes | no | 1,048,576 | 35.85 and 44.38, 22 layers and 20 |
+
+The first and the seventh were loaded and used at that length.
 
 ## NemoChonk Nano 95B A7B (`nemochonk`)
 

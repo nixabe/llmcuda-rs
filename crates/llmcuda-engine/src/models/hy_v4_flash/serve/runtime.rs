@@ -268,6 +268,10 @@ impl ModelRuntime for HyFlashRuntime {
         check_prompt(&req, &prompt, self.model.config().vocab_size)?;
         // The whole sequence's caches, reserved for its whole life.
         let full = req.full_seq_len() as usize;
+        let holds = self.model.positions();
+        if full > holds {
+            return Err(RuntimeError::TooLong { needs: full, holds });
+        }
         let (mut state, checkpoints) = match self.resume(req.id, &prompt, &places, full) {
             Some(kept) => kept,
             None => {

@@ -162,7 +162,8 @@ impl Engine {
                 self.install_snapshot(worker, snapshot, &chain)?;
             }
         }
-        for request in &step.completed {
+        let refused = step.refused.iter().map(|(request, _)| request);
+        for request in step.completed.iter().chain(refused) {
             self.request_chains.lock().remove(&(worker, *request));
             let hashes = self.request_refs.lock().remove(&(worker, *request));
             if let Some(hashes) = hashes {

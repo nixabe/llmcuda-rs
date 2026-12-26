@@ -452,6 +452,10 @@ impl Generation {
                     self.drained = true;
                     return Err(ApiError::internal(self.dialect, message));
                 }
+                Some(ClientEvent::Refused(message)) => {
+                    self.drained = true;
+                    return Err(ApiError::bad_request(self.dialect, message));
+                }
                 Some(ClientEvent::Decision(_)) => {
                     self.drained = true;
                     return Err(ApiError::internal(

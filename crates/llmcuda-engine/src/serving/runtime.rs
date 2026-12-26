@@ -167,6 +167,13 @@ pub enum RuntimeError {
         snapshot: usize,
         prompt: usize,
     },
+    /// A prompt and its answer longer than this model's sequences can be
+    /// here. The one failure that is the request's own doing and that no
+    /// other try would mend.
+    TooLong {
+        needs: usize,
+        holds: usize,
+    },
     Speculation(NgramConfigError),
     /// Building or running the MTP draft head failed.
     #[cfg(feature = "cuda")]
@@ -231,6 +238,11 @@ impl core::fmt::Display for RuntimeError {
             Self::SnapshotPrefix { snapshot, prompt } => write!(
                 f,
                 "snapshot covers {snapshot} tokens but prompt contains {prompt}"
+            ),
+            Self::TooLong { needs, holds } => write!(
+                f,
+                "the prompt and its answer need {needs} tokens, and a slot has {holds}, \
+                 its share of the context"
             ),
             Self::RuntimeStopped => write!(f, "device runtime thread stopped"),
         }
@@ -324,6 +336,9 @@ pub struct DeviceStep {
     /// in the order of their [`crate::DecisionSpans::options`]. Each is also in
     /// `completed`.
     pub decisions: SmallVec<[(RequestId, Vec<f32>); 2]>,
+    /// Requests the runtime would not take, each with why. The worker holds
+    /// nothing of them any more, and the step ran without them.
+    pub refused: SmallVec<[(RequestId, RuntimeError); 1]>,
 }
 
 pub(crate) struct RuntimeStep {

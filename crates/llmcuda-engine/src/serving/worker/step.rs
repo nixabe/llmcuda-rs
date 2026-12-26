@@ -4,13 +4,14 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use llmcuda_sched::request::{BatchDescription, RequestId};
+use smallvec::SmallVec;
 use tracing::debug;
 
 use super::error::WorkerExecutionError;
-use super::host::Worker;
+use super::host::{PendingSequence, Worker};
 use crate::cache::snapshots::SequenceSnapshot;
 use crate::serving::Executed;
-use crate::serving::runtime::DeviceStep;
+use crate::serving::runtime::{DeviceStep, RuntimeError};
 
 impl Worker {
     pub fn snapshot(&self, id: RequestId) -> Result<Arc<SequenceSnapshot>, WorkerExecutionError> {
@@ -36,58 +37,36 @@ impl Worker {
         }
         // Granted for prompt the runtime then said it already had.
         let mut not_run = 0;
-        for index in 0..self.batch_scratch.prefills.len() {
-            let id = self.batch_scratch.prefills[index].id;
+        let mut refused = SmallVec::new();
+        let mut index = 0;
+        while let Some(item) = self.batch_scratch.prefills.get(index) {
+            let (id, granted) = (item.id, item.tokens);
             if self.pending.contains_key(&id) {
                 self.reserve_cache(id)?;
-                let pending = self
-                    .pending
-                    .remove(&id)
-                    .expect("pending request was checked above");
-                let runtime = self.runtime.as_ref().expect("runtime was checked above");
+                let pending = self.pending.remove(&id).expect("it was just seen");
                 let prompt_tokens = pending.request.prompt_tokens;
-                match pending.snapshot {
-                    _ if pending.decision.is_some() => runtime.admit_decision(
-                        pending.request,
-                        pending.prompt,
-                        pending.images,
-                        pending.decision.expect("guarded by the arm"),
-                    )?,
-                    Some(hold) => {
-                        let started = Instant::now();
-                        let copied = runtime.admit_restored(
-                            pending.request,
-                            pending.prompt,
-                            pending.images,
-                            Arc::clone(hold.snapshot()),
-                            pending.sampling,
-                            pending.constraint,
-                        )?;
-                        if copied {
-                            let seconds = started.elapsed().as_secs_f64();
-                            self.board.restored(hold.snapshot().position(), seconds);
-                        }
+                match self.hand_over(pending) {
+                    // A runtime that resumed a sequence of its own: the
+                    // scheduler learns of it only now, its first grant
+                    // already made, and counts the prefix from here.
+                    Ok(computed) if computed > 0 => {
+                        self.scheduler.credit_prefix(id, computed);
+                        not_run += granted.saturating_sub(prompt_tokens.saturating_sub(computed));
                     }
-                    None => {
-                        let computed = runtime.admit(
-                            pending.request,
-                            pending.prompt,
-                            pending.images,
-                            pending.sampling,
-                            pending.constraint,
-                        )?;
-                        // A runtime that resumed a sequence of its own: the
-                        // scheduler learns of it only now, its first grant
-                        // already made, and counts the prefix from here.
-                        if computed > 0 {
-                            self.scheduler.credit_prefix(id, computed);
-                            let granted = self.batch_scratch.prefills[index].tokens;
-                            not_run +=
-                                granted.saturating_sub(prompt_tokens.saturating_sub(computed));
-                        }
+                    Ok(_) => {}
+                    // Without its thread the worker serves nobody.
+                    Err(error @ RuntimeError::RuntimeStopped) => return Err(error.into()),
+                    // Too long for the model's passes, or no room for its
+                    // caches: that is this request's end, and nobody else's.
+                    Err(error) => {
+                        self.cancel(id);
+                        self.batch_scratch.prefills.remove(index);
+                        refused.push((id, error));
+                        continue;
                     }
                 }
             }
+            index += 1;
         }
         let batch = std::mem::take(&mut self.batch_scratch);
         let settle = self.scheduler.paces(&batch);
@@ -171,6 +150,36 @@ impl Worker {
             stopped: step.stopped,
             retained: step.retained,
             decisions: step.decisions,
+            refused,
         })
+    }
+
+    /// Give the runtime a request that begins. Returns how many of its
+    /// prompt's tokens the runtime already had computed.
+    fn hand_over(&mut self, pending: PendingSequence) -> Result<u32, RuntimeError> {
+        let runtime = self.runtime.as_ref().ok_or(RuntimeError::RuntimeStopped)?;
+        let PendingSequence {
+            request,
+            prompt,
+            images,
+            snapshot,
+            sampling,
+            constraint,
+            decision,
+        } = pending;
+        if let Some(spans) = decision {
+            runtime.admit_decision(request, prompt, images, spans)?;
+            return Ok(0);
+        }
+        let Some(hold) = snapshot else {
+            return runtime.admit(request, prompt, images, sampling, constraint);
+        };
+        let started = Instant::now();
+        let held = Arc::clone(hold.snapshot());
+        if runtime.admit_restored(request, prompt, images, held, sampling, constraint)? {
+            let seconds = started.elapsed().as_secs_f64();
+            self.board.restored(hold.snapshot().position(), seconds);
+        }
+        Ok(0)
     }
 }

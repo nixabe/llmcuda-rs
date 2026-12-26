@@ -22,6 +22,8 @@ const PIECE: u32 = 1024;
 /// How long the stand-in takes to get as far as a mark.
 const REACHING: Duration = Duration::from_millis(20);
 const BLOCKS: u32 = 256;
+/// The longest prompt the stand-in takes.
+const LONGEST: u32 = 32 * PIECE;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Asked {
@@ -72,6 +74,9 @@ impl ModelRuntime for StandIn {
         _sampling: SamplingParams,
         _constraint: Option<Box<ToolConstraint>>,
     ) -> Result<u32, RuntimeError> {
+        if req.prompt_tokens > LONGEST {
+            return Err(self.refuse("so long a prompt"));
+        }
         let live = Live {
             prompt: req.prompt_tokens,
             read: 0,
@@ -306,4 +311,40 @@ fn a_session_that_decodes_comes_first_and_is_not_charged_for_the_steps_before() 
     let beside = &pieces[pieces.len() - 6..];
     assert_eq!(beside[1] - beside[0], block);
     assert!(beside.windows(2).all(|w| w[1] > w[0]));
+}
+
+#[test]
+fn a_request_the_model_does_not_take_ends_alone() {
+    let (mut worker, log) = worker(0);
+    let writes = ask(&mut worker, 1, PIECE, 8);
+    assert_eq!(worker.step_device().unwrap().generated.len(), 1);
+    let free = worker.capacity().attention_free_blocks;
+
+    let block = worker.cache.attention_block_size();
+    let long = ask(&mut worker, 2, LONGEST + block, 1);
+    let step = worker.step_device().unwrap();
+    let refused: Vec<RequestId> = step.refused.iter().map(|(id, _)| *id).collect();
+    assert_eq!(refused, [long]);
+    assert!(step.refused[0].1.to_string().contains("so long a prompt"));
+    // The one beside it has its token of that very step, and the worker is as
+    // it was before the other came.
+    assert_eq!(step.generated.as_slice(), [(writes, 1)]);
+    assert_eq!(worker.capacity().attention_free_blocks, free);
+    assert!(!worker.scheduler.is_running(long) && !worker.scheduler.is_waiting(long));
+
+    // Its slot is the next one's.
+    let next = ask(&mut worker, 3, block, 1);
+    let mut completed = Vec::new();
+    for _ in 0..8 {
+        let step = worker.step_device().unwrap();
+        assert!(step.refused.is_empty());
+        completed.extend(step.completed);
+    }
+    completed.sort_by_key(|id| id.0);
+    assert_eq!(completed, [writes, next]);
+    let log = log.lock().unwrap();
+    assert!(
+        !log.iter()
+            .any(|a| matches!(a, Asked::Prompt(id, ..) if *id == long))
+    );
 }

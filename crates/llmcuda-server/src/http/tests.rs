@@ -65,6 +65,17 @@ fn state() -> AppState {
     AppState::new(engine, tokenizer, config).expect("a state")
 }
 
+/// The way to the next request that waits for the engine.
+async fn client_of(state: &AppState) -> mpsc::UnboundedSender<ClientEvent> {
+    loop {
+        let client = state.clients.lock().expect("clients").drain().next();
+        if let Some((_, client)) = client {
+            return client;
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
 /// What `handler` answers `body` when the model writes `reply`: a JSON
 /// object, or the data of a stream's events.
 async fn answer<F>(
@@ -83,13 +94,7 @@ where
         String::from_utf8(bytes.expect("a body").to_vec()).expect("text")
     };
     let written = async {
-        let client = loop {
-            let client = state.clients.lock().expect("clients").drain().next();
-            if let Some((_, client)) = client {
-                break client;
-            }
-            tokio::task::yield_now().await;
-        };
+        let client = client_of(state).await;
         let tokens = state.tokenizer.encode(reply, false).expect("encodes");
         for &token in tokens.get_ids() {
             client.send(ClientEvent::Token(token as i32)).expect("open");
@@ -176,6 +181,31 @@ async fn a_chat_completion_splits_reasoning_text_and_calls() {
     assert_eq!(streamed, expected);
     let last = events.last().expect("events");
     assert_eq!(last["choices"][0]["finish_reason"], "tool_calls");
+}
+
+/// A client tries again after a server's error, and what is too long stays so.
+#[tokio::test]
+async fn a_refused_request_is_the_callers_error_and_a_failed_one_the_servers() {
+    let state = state();
+    let body = json!({ "max_tokens": 16, "messages": [{ "role": "user", "content": "look" }] });
+    let bytes = || Bytes::from(body.to_string());
+    let long = || ClientEvent::Refused("too long".to_owned());
+    let failed = || ClientEvent::Error("a card is gone".to_owned());
+    for (event, kind) in [
+        (long(), "invalid_request_error"),
+        (failed(), "server_error"),
+    ] {
+        let told = async { client_of(&state).await.send(event).expect("open") };
+        let asked = openai::chat_completions(State(state.clone()), bytes());
+        let (answered, ()) = tokio::join!(asked, told);
+        let error = answered.expect_err("no answer").payload();
+        assert_eq!(error["error"]["type"], kind);
+    }
+    let told = async { client_of(&state).await.send(long()).expect("open") };
+    let (answered, ()) = tokio::join!(anthropic::messages(State(state.clone()), bytes()), told);
+    let error = answered.expect_err("no answer").payload();
+    assert_eq!(error["error"]["type"], "invalid_request_error");
+    assert_eq!(error["error"]["message"], "too long");
 }
 
 /// Counting a request's tokens needs no `max_tokens`, as Anthropic's does not;

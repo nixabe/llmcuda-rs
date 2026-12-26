@@ -9,6 +9,8 @@ pub(crate) enum ClientEvent {
     Decision(Vec<f32>),
     Done(EngineFinish),
     Error(String),
+    /// The request asks for more than this server can ever give it.
+    Refused(String),
 }
 
 /// Why the engine stopped generating. The engine knows about two reasons; a

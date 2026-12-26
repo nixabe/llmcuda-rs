@@ -40,7 +40,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use axum::Router;
 use axum::response::sse::Event;
 use axum::routing::{get, post};
-use llmcuda_engine::{Engine, WorkerId};
+use llmcuda_engine::{Engine, RuntimeError, WorkerId};
 use llmcuda_sched::request::RequestId;
 use serde::Serialize;
 use tokenizers::Tokenizer;
@@ -545,6 +545,17 @@ fn worker_loop(state: AppState, worker: WorkerId) {
                             EngineFinish::Length
                         };
                         let _ = client.send(ClientEvent::Done(reason));
+                    }
+                }
+                // Nothing of these runs: what each asked for is why, and the
+                // worker's other sessions go on.
+                for (id, why) in step.refused {
+                    warn!(worker = worker.0, "request {} is refused: {why}", id.0);
+                    if let Some(client) = clients.remove(&id) {
+                        let _ = client.send(match why {
+                            RuntimeError::TooLong { .. } => ClientEvent::Refused(why.to_string()),
+                            _ => ClientEvent::Error(why.to_string()),
+                        });
                     }
                 }
                 drop(clients);

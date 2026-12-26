@@ -1392,12 +1392,29 @@ than it needs (preloaded and not locked, under a limit of 46 GiB, 16.9 of
 them checkpoints), the same prompt was not read in an hour and a half, for the disk.
 
 **614,400 positions, binary16 caches, images and the drafter** is the setting
-for one slot ([MODEL.md](MODEL.md#one-long-conversation)). The release, which
-loaded the model from its file, was given a prompt of 598,305 tokens with ten
-codes at 1% to 98.5% of the way in and three pictures at 5%, 50% and 97%. It
-gave all ten codes, the total of the pictured invoice, the wettest month of the
-chart, and the number in the small print of a picture of 3,000 by 2,000 pixels.
-The cards had 46,640 and 45,552 MiB in use.
+for one slot ([MODEL.md](MODEL.md#one-long-conversation)). At `5104c1d` the
+release, which loaded the model from its file, was asked over HTTP for a Python
+module and for a short story after a fresh prompt of each length, 500 greedy
+tokens of either:
+
+| Prompt | To the first token | Prompt, tok/s | Code, tok/s | Story, tok/s |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,824 | 0.56 s | 3,235 | 127 | 102 |
+| 7,592 | 2.38 s | 3,194 | 116 | 110 |
+| 29,758 | 9.39 s | 3,167 | 120 | 111 |
+| 117,642 | 37.7 s | 3,121 | 111 | 105 |
+| 240,608 | 78.3 s | 3,073 | 112 | 113 |
+| 509,491 | 168.7 s | 3,021 | 120 | 140 |
+| 598,305, with pictures | 199.5 s | 3,000 | | |
+
+One run each, reasoning included in the 500. What the drafter keeps depends on
+the text, and moves the last two columns more than the length does.
+
+The longest prompt had ten codes at 1% to 98.5% of the way in and three
+pictures at 5%, 50% and 97%. The answer, 1,651 tokens at 153 tok/s, gave all ten
+codes, the total of the pictured invoice, the wettest month of the chart, and
+the number in the small print of a picture of 3,000 by 2,000 pixels; the next
+question's first token took 0.48 s. The cards had 46,640 and 45,552 MiB in use.
 
 What fits a pair of cards with 47.27 GiB free each, by the plan. The driver
 takes some 0.3 GiB a card beside it:

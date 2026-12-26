@@ -99,6 +99,7 @@ fn a_hy4_image_has_a_column_of_newlines() {
     assert_eq!(tokens.len(), 32 * 33);
 }
 
+#[cfg(feature = "cuda")]
 #[test]
 fn a_pixtral_image_ends_each_row_of_its_grid() {
     // 80 x 56 is 3 x 2 cells of 28 pixels.

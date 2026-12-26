@@ -193,6 +193,7 @@ pub(crate) fn features(backend: DeviceBackend) -> Option<Features> {
             needs_template: true,
             reuse: PrefixReuse::Checkpoints,
             vram_checkpoints: true,
+            decode_share: 50,
             ..Features::QWEN35
         }),
         DeviceBackend::Hip => None,

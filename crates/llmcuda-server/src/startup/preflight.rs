@@ -303,7 +303,9 @@ pub(crate) fn scheduler(
             cache.gdn_retention_interval()
         }
     }));
-    let sched = sched.with_max_step(Duration::from_millis(args.max_step_ms.into()));
+    let sched = sched
+        .with_max_step(Duration::from_millis(args.max_step_ms.into()))
+        .with_decode_share(args.decode_share.unwrap_or(served.features.decode_share));
     info!(
         "\nscheduler        token budget {} > block {} + decodes {} — accepted",
         sched.token_budget(),
@@ -337,6 +339,12 @@ pub(crate) fn scheduler(
             info!(
                 "                 a step that loads a prompt beside decodes is kept near {} ms",
                 sched.max_step().as_millis()
+            );
+        }
+        if sched.decode_share() > 0 {
+            info!(
+                "                 decodes keep {}% of the time beside a prompt",
+                sched.decode_share()
             );
         }
     }

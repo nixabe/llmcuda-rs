@@ -139,6 +139,9 @@ pub struct Features {
     pub max_slots: u32,
     /// One copy of the model on several cards.
     pub split: SplitModes,
+    /// The part of the time, in percent, that generating sessions keep beside
+    /// a prompt that is loading, where the user does not say.
+    pub decode_share: u32,
 }
 
 impl Features {
@@ -167,6 +170,7 @@ impl Features {
         vram_checkpoints: false,
         max_slots: u32::MAX,
         split: SplitModes::NONE,
+        decode_share: 0,
     };
 
     pub(crate) fn qwen35(backend: DeviceBackend) -> Option<Self> {
@@ -237,6 +241,10 @@ mod tests {
         assert_eq!(
             Architecture::listing(DeviceBackend::Cuda, |f| f.host_experts),
             "no model"
+        );
+        assert_eq!(
+            Architecture::listing(DeviceBackend::Cuda, |f| f.decode_share > 0),
+            "hy_v4_flash and nemochonk"
         );
     }
 }

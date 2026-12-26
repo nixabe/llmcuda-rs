@@ -338,3 +338,15 @@ fn the_files_sampling_fills_in_for_the_flags_not_given() {
         (0.6, 1.0, 0.0, 9)
     );
 }
+
+/// A prompt has to get somewhere, whatever is kept for the sessions beside it.
+#[test]
+fn a_decode_share_leaves_the_prompt_some_of_the_time() {
+    let share = |asked: &[&str]| Args::try_parse_from(asked).map(|args| args.decode_share);
+    assert_eq!(share(&[]).unwrap(), None, "the model's own");
+    assert_eq!(share(&["--decode-share", "0"]).unwrap(), Some(0));
+    assert_eq!(share(&["--decode-share", "90"]).unwrap(), Some(90));
+    for refused in ["91", "100", "-1", "half"] {
+        assert!(share(&["--decode-share", refused]).is_err(), "{refused}");
+    }
+}

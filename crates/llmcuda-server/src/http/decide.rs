@@ -118,6 +118,9 @@ pub(crate) async fn decide(
                 });
             }
             Some(ClientEvent::Error(message)) => return Err(ApiError::internal(DIALECT, message)),
+            Some(ClientEvent::Refused(message)) => {
+                return Err(ApiError::bad_request(DIALECT, message));
+            }
             Some(ClientEvent::Token(_)) => {
                 return Err(ApiError::internal(
                     DIALECT,

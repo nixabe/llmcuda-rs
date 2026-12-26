@@ -30,13 +30,14 @@ use llmcuda_cuda::kernels::moe_low::{LowActivation, LowExperts};
 use llmcuda_cuda::kernels::nemo::{GEMV_MAX_ROWS, StreamWrite};
 use llmcuda_gguf::GgufFile;
 use llmcuda_model::{ModelConfig, NemoConfig, NemoFfn};
-use smallvec::smallvec;
+use smallvec::{SmallVec, smallvec};
 
 use super::dims::Dims;
 use super::load::{ALONE, Loader, Place, Upload};
 use super::model::{Layer, NemoModel, Read};
-use super::pass::{NemoPass, Run, Share, Then};
-use super::state::{LayerState, NemoState, UNREAD_ROWS};
+use super::pass::{NemoPass, Run, Share, Shares, Then};
+use super::state::{DraftState, LayerState, NemoState, UNREAD_ROWS};
+use super::verify::DRAFTED_TOGETHER;
 use super::weights::{Matrix, Products};
 use super::{Res, err};
 
@@ -145,17 +146,16 @@ impl NemoPass {
     /// See [`Self::note`]: a pass of drafts still fits after that many.
     pub const UNREAD: usize = UNREAD_ROWS - GEMV_MAX_ROWS;
 
-    /// The block over `rows` positions from `first` on, whose tokens'
-    /// embeddings are `embeddings`; leaves the head's input of each.
-    fn block(
+    /// The block over the rows [`Self::pair`] made the streams of, those of
+    /// `shares`; leaves the head's input of each.
+    fn block<'a>(
         &mut self,
         stream: &Arc<CudaStream>,
         model: &NemoModel,
-        mtp: &NemoMtp,
-        cache: &mut LayerState,
-        first: usize,
-        rows: usize,
+        mtp: &'a NemoMtp,
+        shares: Shares<'a>,
     ) -> Res<()> {
+        let rows = shares.iter().map(|share| share.rows).sum();
         let reads = ((&mtp.token.0, false), Some((&mtp.trunk.0, false)));
         self.exchange(stream, model, None, reads, rows)?;
         let mut p = Products {
@@ -174,11 +174,7 @@ impl NemoPass {
         let run = Run {
             layer: &mtp.layer,
             experts: &mtp.experts,
-            shares: smallvec![Share {
-                state: cache,
-                first,
-                rows,
-            }],
+            shares,
             then: Then::Head(&mtp.head),
             l: model.layers.len(),
             kept: None,
@@ -244,7 +240,8 @@ impl NemoPass {
         if count == 0 {
             return Ok(());
         }
-        self.block(stream, model, mtp, &mut draft.cache, first, count)
+        let shares = alone(&mut draft.cache, first, count);
+        self.block(stream, model, mtp, shares)
     }
 
     /// Leave `rows` rows of the last pass, a narrow one, from its row `from`
@@ -269,8 +266,9 @@ impl NemoPass {
         Ok(())
     }
 
-    /// Take the block over the trunk's rows it has not read: `tokens` are
-    /// those after each.
+    /// Take the block over the trunk's rows it has not read, the first of
+    /// them that `tokens` are the ones after. The rest, at most
+    /// [`GEMV_MAX_ROWS`], stay to be read.
     pub fn catch_up(
         &mut self,
         stream: &Arc<CudaStream>,
@@ -283,12 +281,12 @@ impl NemoPass {
         let n = model.hidden();
         let draft = state.draft.as_mut().ok_or_else(|| err("no draft state"))?;
         draft.whole(state.position)?;
-        if rows != draft.unread {
-            return Err(err(format!(
-                "{rows} tokens for {} rows unread",
-                draft.unread
-            )));
-        }
+        let left = draft.unread.checked_sub(rows);
+        let left = left.filter(|&left| left <= GEMV_MAX_ROWS);
+        let left = left.ok_or_else(|| {
+            let unread = draft.unread;
+            err(format!("{rows} tokens for {unread} rows unread"))
+        })?;
         if rows == 0 {
             return Ok(());
         }
@@ -303,8 +301,15 @@ impl NemoPass {
         };
         self.pair(stream, model, &embeddings, trunk)?;
         let first = draft.read;
-        (draft.read, draft.unread) = (first + rows, 0);
-        self.block(stream, model, mtp, &mut draft.cache, first, rows)
+        (draft.read, draft.unread) = (first + rows, left);
+        if left > 0 {
+            // To the front, by way of a buffer nothing holds now.
+            let mut aside = self.scratch.get(stream, &self.last.full);
+            let (trunk, len) = (&mut draft.trunk, left * n);
+            Cuda::copy(stream, trunk, rows * n, &mut aside, 0, len).map_err(err)?;
+            Cuda::copy(stream, &aside, 0, trunk, 0, len).map_err(err)?;
+        }
+        self.block(stream, model, mtp, alone(&mut draft.cache, first, rows))
     }
 
     /// Draft what follows `tokens`, the ones after each of the trunk's rows
@@ -338,7 +343,7 @@ impl NemoPass {
             let from = (rows - 1) * n;
             Cuda::copy(stream, &hidden, from, &mut last, 0, n).map_err(err)?;
             self.head(stream, model, 1)?;
-            drafted.push(self.surest(stream, model)?);
+            drafted.push(self.surest(stream, model, 1)?[0]);
             let at = state.position + drafted.len() - 1;
             if at >= state.capacity || !more(drafted) {
                 return Ok(());
@@ -353,7 +358,77 @@ impl NemoPass {
             self.pair(stream, model, &embedding, trunk)?;
             rows = 1;
             let draft = state.draft.as_mut().ok_or_else(|| err("no draft state"))?;
-            self.block(stream, model, mtp, &mut draft.cache, at, 1)?;
+            self.block(stream, model, mtp, alone(&mut draft.cache, at, 1))?;
         }
     }
+
+    /// Draft the next token of one or two sequences in one pass of the block,
+    /// each with how likely it has it: `tokens` are the ones after each of
+    /// their rows it has not read, at most [`GEMV_MAX_ROWS`] together.
+    pub fn draft_together(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        model: &NemoModel,
+        mtp: &NemoMtp,
+        states: &mut [&mut NemoState],
+        tokens: &[&[u32]],
+    ) -> Res<SmallVec<[(u32, f32); DRAFTED_TOGETHER]>> {
+        let rows: usize = tokens.iter().map(|t| t.len()).sum();
+        if states.len() != tokens.len() || rows > GEMV_MAX_ROWS {
+            return Err(err(format!("{rows} rows to draft from together")));
+        }
+        let n = model.hidden();
+        let mut drafts: SmallVec<[&mut DraftState; DRAFTED_TOGETHER]> = SmallVec::new();
+        let mut embeddings = core::mem::take(&mut self.embeddings);
+        embeddings.clear();
+        for (state, tokens) in states.iter_mut().zip(tokens) {
+            let position = state.position;
+            let draft = state.draft.as_mut().ok_or_else(|| err("no draft state"))?;
+            draft.whole(position)?;
+            if tokens.is_empty() || tokens.len() != draft.unread {
+                return Err(err("not every row a sequence is drafted from"));
+            }
+            for &t in *tokens {
+                model.embedding(t, &mut embeddings);
+            }
+            drafts.push(draft);
+        }
+        let (first, rest) = match &drafts[..] {
+            [first] => (first, None),
+            [first, second] => (first, Some(&second.trunk)),
+            _ => return Err(err("one or two sequences are drafted for together")),
+        };
+        let trunk = Trunk {
+            first: &first.trunk,
+            of_first: first.unread,
+            rest,
+        };
+        let paired = self.pair(stream, model, &embeddings, trunk);
+        self.embeddings = embeddings;
+        paired?;
+        let shares = drafts.iter_mut().map(|draft| {
+            let (first, rows) = (draft.read, draft.unread);
+            (draft.read, draft.unread) = (first + rows, 0);
+            Share {
+                state: &mut draft.cache,
+                first,
+                rows,
+            }
+        });
+        self.block(stream, model, mtp, shares.collect())?;
+        let hidden = self.scratch.get(stream, &self.x.full);
+        let mut last = self.scratch.get(stream, &self.last.full);
+        let mut end = 0;
+        for (i, tokens) in tokens.iter().enumerate() {
+            end += tokens.len();
+            Cuda::copy(stream, &hidden, (end - 1) * n, &mut last, i * n, n).map_err(err)?;
+        }
+        self.head(stream, model, tokens.len())?;
+        self.surest(stream, model, tokens.len())
+    }
+}
+
+/// The rows of a pass that is one sequence's.
+fn alone(state: &mut LayerState, first: usize, rows: usize) -> Shares<'_> {
+    smallvec![Share { state, first, rows }]
 }

@@ -118,6 +118,23 @@ impl Costs {
         self.passes.shape.len() - 1
     }
 
+    /// Milliseconds of a pass of `rows`, and of a draft of `tokens`.
+    pub(super) fn pass(&self, rows: usize) -> f32 {
+        self.passes.of(rows)
+    }
+
+    pub(super) fn draft(&self, tokens: usize) -> f32 {
+        self.drafts.of(tokens)
+    }
+
+    pub(super) fn observe_pass(&mut self, rows: usize, ms: f32) {
+        self.passes.observe(rows, ms);
+    }
+
+    pub(super) fn observe_draft(&mut self, tokens: usize, ms: f32) {
+        self.drafts.observe(tokens, ms);
+    }
+
     /// Milliseconds the row of a draft's `nth` token adds to a pass.
     fn row(&self, nth: usize) -> f32 {
         self.passes.of(nth + 1) - self.passes.of(nth)
@@ -220,6 +237,12 @@ impl Lengths {
         (Self::SLACK * self.agreed / self.claimed).min(1.0)
     }
 
+    /// The chance that the model agrees with a draft's first token, of which
+    /// the drafter is so `sure`.
+    pub fn agrees(&self, costs: &Costs, sure: f32) -> f32 {
+        self.trust() * costs.prior.agrees(sure)
+    }
+
     /// What the tokens the drafter is so `sure` of are expected to bring.
     fn judged(&self, costs: &Costs, sure: impl IntoIterator<Item = f32>) -> Judged {
         let trust = self.trust();
@@ -270,22 +293,44 @@ impl Lengths {
         if step.drafted > 0 {
             let brought = (step.tokens - 1) as f32;
             let lost = self.rate() * (ms - costs.passes.of(1));
-            self.gain = self.gain * Self::KEPT + (1.0 - Self::KEPT) * (brought - lost);
+            self.gained(brought - lost);
             self.last = step.rows - 1;
-            self.rest = if self.gain < Self::LOSS {
-                Self::REST
-            } else {
-                0
-            };
         } else {
             self.rest = self.rest.saturating_sub(1);
         }
         if let Some((sure, chosen)) = step.first {
-            self.claimed = self.claimed * Self::KEPT + costs.prior.agrees(sure);
-            self.agreed = self.agreed * Self::KEPT + f32::from(u8::from(chosen));
+            self.believe(costs, sure, chosen);
         }
         self.tokens = self.tokens * Self::RATE_KEPT + step.tokens as f32;
         self.ms = self.ms * Self::RATE_KEPT + ms;
+    }
+
+    /// Learn from a step that this text shared with another
+    /// ([`together`](super::together)): of the token drafted for it, if one
+    /// was, how sure the drafter was and whether the model chose it, and the
+    /// tokens it brought beyond what its time would have.
+    pub fn observe_shared(&mut self, costs: &Costs, first: Option<(f32, bool)>, gain: f32) {
+        match first {
+            Some((sure, chosen)) => {
+                self.gained(gain);
+                self.believe(costs, sure, chosen);
+            }
+            None => self.rest = self.rest.saturating_sub(1),
+        }
+    }
+
+    fn gained(&mut self, tokens: f32) {
+        self.gain = self.gain * Self::KEPT + (1.0 - Self::KEPT) * tokens;
+        self.rest = if self.gain < Self::LOSS {
+            Self::REST
+        } else {
+            0
+        };
+    }
+
+    fn believe(&mut self, costs: &Costs, sure: f32, chosen: bool) {
+        self.claimed = self.claimed * Self::KEPT + costs.prior.agrees(sure);
+        self.agreed = self.agreed * Self::KEPT + f32::from(u8::from(chosen));
     }
 }
 

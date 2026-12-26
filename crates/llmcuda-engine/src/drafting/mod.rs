@@ -8,6 +8,8 @@ mod drafter;
 pub mod length;
 #[cfg(feature = "cuda")]
 pub mod speculative;
+#[cfg(feature = "cuda")]
+pub mod together;
 
 pub(crate) use drafter::{DraftTally, Drafter, rows_kept};
 pub use drafter::{Kept, Wanted};

@@ -193,7 +193,9 @@ impl Rig {
             }
             let state = &mut self.state;
             self.pass.note(&self.stream, state, 0, right).unwrap();
-            self.pass.stand(&self.stream, state, rows, right).unwrap();
+            self.pass
+                .stand(&self.stream, state, 0, rows, right)
+                .unwrap();
             assert_eq!(state.position(), prompt.len() + at + right);
             at += right;
             step += 1;
@@ -302,6 +304,115 @@ impl Rig {
         );
     }
 
+    /// Two greedy texts by themselves, and then in passes of one to three rows
+    /// of each, the last of which are wrong now and then, after one pass of
+    /// the block drafted for both: the drafts are those of each alone, and
+    /// every row that stands has the bits it has alone.
+    fn two_sequences_draft_and_verify_in_one_pass(
+        &mut self,
+        prompts: [&[u32]; 2],
+        cache: KvCacheType,
+    ) {
+        const WINDOWS: [[usize; 2]; 7] = [[2, 2], [1, 2], [2, 1], [1, 1], [3, 1], [2, 2], [1, 3]];
+        let mut texts = Vec::new();
+        let mut alone = Vec::new();
+        let mut states = Vec::new();
+        for prompt in prompts {
+            self.state = self.new_state(cache);
+            let mut text = prompt.to_vec();
+            text.push(self.enter(prompt, 2048));
+            let entered = self.checkpoint();
+            let mut rows = Vec::new();
+            for _ in 0..TOKENS {
+                let (stream, model, state) = (&self.stream, &self.model, &mut self.state);
+                let last = &text[text.len() - 1..];
+                self.pass.run(stream, model, state, last, 1, None).unwrap();
+                text.push(self.pass.greedy(stream, model, 1).unwrap()[0] as u32);
+                rows.push(self.logits(1));
+            }
+            self.state.restore(&self.stream, &entered).unwrap();
+            let next = self.new_state(cache);
+            states.push(core::mem::replace(&mut self.state, next));
+            texts.push(text);
+            alone.push(rows);
+        }
+        let vocab = self.model.vocab();
+        let (mut at, mut step) = ([0; 2], 0);
+        while at.iter().all(|&at| at + 4 < TOKENS) {
+            let rows = WINDOWS[step % WINDOWS.len()];
+            let right = [1 + step % rows[0], 1 + step / 2 % rows[1]];
+            let upto = |i: usize| prompts[i].len() + at[i] + 1;
+            // Each by itself first, and back.
+            let mut own = Vec::new();
+            for i in 0..2 {
+                core::mem::swap(&mut self.state, &mut states[i]);
+                let before = self.checkpoint();
+                own.push(self.draft(&texts[i][..upto(i)])[0]);
+                self.state.restore(&self.stream, &before).unwrap();
+                core::mem::swap(&mut self.state, &mut states[i]);
+            }
+            // Three rows stood of one now and then: the block reads all but
+            // its last before.
+            for i in 0..2 {
+                let (stream, model) = (&self.stream, &self.model);
+                let unread = states[i].unread();
+                if unread > 2 {
+                    let unread = &texts[i][upto(i) - unread..upto(i) - 1];
+                    self.pass
+                        .catch_up(stream, model, &self.mtp, &mut states[i], unread)
+                        .unwrap();
+                    assert_eq!(states[i].unread(), 1);
+                }
+            }
+            let unread = [0, 1].map(|i| &texts[i][upto(i) - states[i].unread()..upto(i)]);
+            let [first, second] = &mut states[..] else {
+                unreachable!()
+            };
+            let (stream, model) = (&self.stream, &self.model);
+            let both = &mut [first, second];
+            let drafted = self
+                .pass
+                .draft_together(stream, model, &self.mtp, both, &unread)
+                .unwrap();
+            assert_eq!(drafted[..], own, "drafted together at {at:?}, {cache:?}");
+
+            let mut windows = Vec::new();
+            for i in 0..2 {
+                let from = prompts[i].len() + at[i];
+                windows.extend_from_slice(&texts[i][from..][..right[i]]);
+                windows.extend((right[i]..rows[i]).map(|r| 1000 + (7 * step + r) as u32));
+            }
+            self.pass
+                .verify_together(stream, model, both, &rows, &windows)
+                .unwrap();
+            let logits = self.logits(rows[0] + rows[1]);
+            let mut from = 0;
+            for i in 0..2 {
+                let own = logits[from * vocab..].chunks(vocab).take(right[i]);
+                for (r, row) in own.enumerate() {
+                    let same = row.iter().zip(&alone[i][at[i] + r]);
+                    let same = same.filter(|(a, b)| a.to_bits() == b.to_bits()).count();
+                    let place = prompts[i].len() + at[i];
+                    assert_eq!(same, vocab, "row {r} of {rows:?} at {place}, {cache:?}");
+                }
+                let (stream, state) = (&self.stream, &mut states[i]);
+                self.pass.note(stream, state, from, right[i]).unwrap();
+                self.pass
+                    .stand(stream, state, from, rows[i], right[i])
+                    .unwrap();
+                from += rows[i];
+                at[i] += right[i];
+                assert_eq!(states[i].position(), prompts[i].len() + at[i]);
+            }
+            step += 1;
+        }
+        println!(
+            "two sequences from {:?}, {cache:?}: {at:?} rows in {step} passes, drafted for \
+             together, the bits and the drafts they have alone",
+            prompts.map(<[u32]>::len),
+        );
+    }
+
     /// Take the block over `text`'s rows it has not read, if a step might
     /// leave it more than are kept.
     fn catch_up(&mut self, text: &[u32]) {
@@ -395,6 +506,7 @@ fn drafts_are_good_and_leave_no_trace() {
     ];
     for cache in [KvCacheType::Q8_0, KvCacheType::F16] {
         rig.a_row_among_sequences_has_the_bits_it_has_alone(&prompts, cache);
+        rig.two_sequences_draft_and_verify_in_one_pass([&text[..40], &text[..2020]], cache);
     }
     rig.state = rig.new_state(KvCacheType::Q8_0);
     rig.a_checkpoint_holds_what_the_block_has_not_read(&text[..1500]);

@@ -327,7 +327,7 @@ impl Rig {
             if let Some((_, costs)) = &mut way {
                 self.pass.note(&self.stream, &mut self.state, 0, 1 + kept)?;
                 self.pass
-                    .stand(&self.stream, &mut self.state, rows, 1 + kept)?;
+                    .stand(&self.stream, &mut self.state, 0, rows, 1 + kept)?;
                 let step = Step {
                     drafted: drafted.len(),
                     drafting: drafting as f32 * 1e3,

@@ -313,13 +313,15 @@ impl Recurrent {
 
     /// One narrow pass over all the rows, `runs` of them of each sequence,
     /// each from its own history and state: the output, and what each
-    /// sequence carries after.
+    /// sequence carries after. What it does after every row but its last is
+    /// left in `kept`, a history and a state for each row of the pass.
     fn together(
         &self,
         stream: &Arc<CudaStream>,
         k: &NemoKernels,
         runs: &[usize],
         starts: &[Carry],
+        kept: &mut CudaSlice<f32>,
     ) -> (Vec<f32>, Vec<Carry>) {
         let on = |x: &[f32]| up(stream, x);
         let (q, key, v) = (on(&self.q), on(&self.k), on(&self.v));
@@ -335,6 +337,12 @@ impl Recurrent {
             })
             .collect();
         let mut out = Cuda::alloc_zeros::<f32>(stream, self.gate.len()).unwrap();
+        let apart = self.heads * (3 * DELTA_RECORD + DELTA_KEY * DELTA_VALUE);
+        let kept = DeltaKept {
+            floats: kept,
+            at: 0,
+            apart,
+        };
         k.delta_narrow(
             stream,
             DeltaInputs {
@@ -358,7 +366,7 @@ impl Recurrent {
                 eps: 1e-5,
             },
             &mut of,
-            None,
+            Some(kept),
             Some(&mut out),
             None,
             self.heads,
@@ -612,12 +620,13 @@ fn sequences_of_a_narrow_pass_do_not_meet() {
     let (stream, k) = &device;
     let mut rng = Xorshift64Star::new(57);
     let heads = 24;
-    let cases: [&[usize]; 6] = [
+    let cases: [&[usize]; 7] = [
         &[1, 1, 1, 1],
         &[1, 1],
         &[1, 1, 1],
         &[2, 1, 1],
         &[1, 3],
+        &[2, 2],
         &[4],
     ];
     for runs in cases {
@@ -631,7 +640,10 @@ fn sequences_of_a_narrow_pass_do_not_meet() {
                 (hist, state)
             })
             .collect();
-        let (out, carried) = x.together(stream, k, runs, &starts);
+        let one = heads * (3 * DELTA_RECORD + DELTA_KEY * DELTA_VALUE);
+        let mut kept = up(stream, &vec![7.0; rows * one]);
+        let (out, carried) = x.together(stream, k, runs, &starts, &mut kept);
+        let kept = down(stream, &kept);
         let (n, mut first, mut worst) = (heads * DELTA_VALUE, 0, 0.0f32);
         for ((&rows, (hist, state)), carried) in runs.iter().zip(&starts).zip(&carried) {
             let own = x.part(first, rows);
@@ -640,6 +652,18 @@ fn sequences_of_a_narrow_pass_do_not_meet() {
             assert!(out == alone.out, "output in {runs:?}");
             assert!(carried.0 == alone.hist, "history in {runs:?}");
             assert!(carried.1 == alone.state, "state in {runs:?}");
+            for r in 0..rows {
+                let kept = &kept[(first + r) * one..][..one];
+                if r + 1 == rows {
+                    assert!(kept.iter().all(|&v| v == 7.0), "a last row is not kept");
+                    continue;
+                }
+                let ends = own.device(&device, (&[r + 1], true), -4.0, hist, state);
+                assert!(
+                    kept == [ends.hist, ends.state].concat(),
+                    "row {r} in {runs:?}"
+                );
+            }
             let mut after = state.clone();
             let (rule, next) = own.reference(rows, -4.0, hist, &mut after);
             let gated: Vec<f32> = rule

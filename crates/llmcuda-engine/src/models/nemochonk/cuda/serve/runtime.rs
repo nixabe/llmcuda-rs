@@ -30,7 +30,7 @@ impl NemoRuntime {
     fn pass(&mut self, seq: &mut Sequence, pick: bool) -> Result<Option<i32>, RuntimeError> {
         // More than one row is unread where a sequence is resumed amid what
         // it had written.
-        self.catch_up(seq, 1)?;
+        self.catch_up(seq, 1, 0)?;
         let (stream, model) = (&self.stream, &self.model);
         let (tokens, rows, state) = (&self.pass_tokens, usize::from(pick), &mut seq.state);
         let (from, hidden) = (state.position(), model.hidden());

@@ -28,9 +28,12 @@
 //! ([`NemoMtp`](super::NemoMtp)) a decode step runs a sequence's token and
 //! what is drafted after it as the rows of one pass (`drafted`). Each row
 //! chooses what it would have chosen by itself, so drafts change how many
-//! tokens a step yields and never which. Only a sequence that decodes alone
-//! drafts: beside others the pass's rows are theirs, and the block goes over
-//! what it has missed, some 30 rows at a time.
+//! tokens a step yields and never which. Two sequences that share a pass are
+//! both drafted for in one pass of the block, a token each at most
+//! (`together`). With three or four no row is left that is worth its time:
+//! they decode undrafted, and the block goes over what it has missed, some 30
+//! rows at a time, so that a sequence can draft again when the others are
+//! done.
 //!
 //! What it does not do, each refused where it is asked for: other drafters,
 //! decision requests, and the shared prefix tree's snapshots.

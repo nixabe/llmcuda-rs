@@ -343,9 +343,9 @@ fn the_files_sampling_fills_in_for_the_flags_not_given() {
 #[test]
 fn a_decode_share_leaves_the_prompt_some_of_the_time() {
     let share = |asked: &[&str]| Args::try_parse_from(asked).map(|args| args.decode_share);
-    assert_eq!(share(&[]).unwrap(), None, "the model's own");
-    assert_eq!(share(&["--decode-share", "0"]).unwrap(), Some(0));
-    assert_eq!(share(&["--decode-share", "90"]).unwrap(), Some(90));
+    assert_eq!(share(&[]).unwrap(), 50);
+    assert_eq!(share(&["--decode-share", "0"]).unwrap(), 0);
+    assert_eq!(share(&["--decode-share", "90"]).unwrap(), 90);
     for refused in ["91", "100", "-1", "half"] {
         assert!(share(&["--decode-share", refused]).is_err(), "{refused}");
     }

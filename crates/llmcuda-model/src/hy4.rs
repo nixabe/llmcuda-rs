@@ -360,7 +360,6 @@ pub(crate) fn features(backend: DeviceBackend) -> Option<Features> {
         reuse: PrefixReuse::Checkpoints,
         vram_checkpoints: true,
         split: SplitModes::BOTH,
-        decode_share: 50,
         ..Features::QWEN35
     })
 }

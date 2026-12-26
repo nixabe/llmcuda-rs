@@ -21,6 +21,10 @@ use crate::config::SchedulerConfig;
 /// The step limit when none is given.
 pub const DEFAULT_MAX_STEP: Duration = Duration::from_millis(300);
 
+/// The part of the time, in percent, that sessions which are decoding keep
+/// beside a prompt when none is given.
+pub const DEFAULT_DECODE_SHARE: u32 = 50;
+
 /// The most of the time, in percent, that can be kept for decoding beside a
 /// prompt: the prompt has to get somewhere.
 pub const MAX_DECODE_SHARE: u32 = 90;

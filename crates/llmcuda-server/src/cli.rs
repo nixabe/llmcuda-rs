@@ -341,15 +341,15 @@ pub struct Args {
     /// while a prompt loads beside them on the card: at 50 they write at about
     /// half their speed and the prompt loads at about half of its own. 0 keeps
     /// none, so they get a token with every piece of the prompt, a few a
-    /// second. A prompt loading with nobody generating is not affected.
-    /// Defaults to 50 for hy_v4_flash and nemochonk, and to 0 for the others
+    /// second. A prompt loading with nobody generating is not affected
     #[arg(
         long,
         env = "LLMCUDA_DECODE_SHARE",
         value_name = "PERCENT",
+        default_value_t = llmcuda_sched::pace::DEFAULT_DECODE_SHARE,
         value_parser = clap::value_parser!(u32).range(0..=llmcuda_sched::pace::MAX_DECODE_SHARE as i64)
     )]
-    pub decode_share: Option<u32>,
+    pub decode_share: u32,
 
     /// Host RAM for the prefix cache's pinned snapshots, across all workers
     /// (e.g. 8GiB); `full` sizes it so every slot can restore anywhere in its

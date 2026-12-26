@@ -305,7 +305,7 @@ pub(crate) fn scheduler(
     }));
     let sched = sched
         .with_max_step(Duration::from_millis(args.max_step_ms.into()))
-        .with_decode_share(args.decode_share.unwrap_or(served.features.decode_share));
+        .with_decode_share(args.decode_share);
     info!(
         "\nscheduler        token budget {} > block {} + decodes {} — accepted",
         sched.token_budget(),

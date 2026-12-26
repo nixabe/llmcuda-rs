@@ -42,7 +42,7 @@ pub(super) struct Drafting {
     /// How sure of a token the block has to be for it to be verified.
     p_min: f32,
     drafted: Vec<(u32, f32)>,
-    costs: Costs,
+    pub(super) costs: Costs,
 }
 
 impl Drafting {

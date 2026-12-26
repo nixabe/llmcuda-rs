@@ -253,7 +253,10 @@ impl Rig {
         let mut text = prompt.to_vec();
         text.push(self.first);
         let mut run = Run::default();
-        let mut lengths = Lengths::new(&DRAFTS);
+        let mut lengths = match &way {
+            Some((_, costs)) => Lengths::new(costs),
+            None => Lengths::new(&Costs::new(DRAFTS)),
+        };
         let mut drafted = Vec::with_capacity(MOST);
         let started = Instant::now();
         'text: while text.len() < prompt.len() + tokens {

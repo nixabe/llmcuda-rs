@@ -17,7 +17,7 @@ use crate::cache::residents::log_resume;
 use crate::cache::snapshots::SnapshotSlots;
 use crate::cache::{PrefixCache, Prompt};
 use crate::drafting::DraftTally;
-use crate::drafting::length::Lengths;
+use crate::drafting::length::{Costs, Lengths};
 use crate::image::{ImagePlacement, SequenceImage, validate_placements};
 use crate::sampling::SamplingParams;
 use crate::sampling::picker::{Generated, Output, Stopped, TokenPicker};
@@ -193,6 +193,10 @@ impl ModelRuntime for NemoRuntime {
         let prompt_len = prompt.len();
         let mut tokens = prompt;
         tokens.reserve(req.max_output_tokens as usize);
+        let lengths = match &self.drafting {
+            Some(drafting) => Lengths::new(&drafting.costs),
+            None => Lengths::new(&Costs::new(DRAFTS)),
+        };
         self.sequences.insert(
             req.id,
             Sequence {
@@ -205,7 +209,7 @@ impl ModelRuntime for NemoRuntime {
                 checkpoints,
                 images: placements,
                 image_rows,
-                lengths: Lengths::new(&DRAFTS),
+                lengths,
                 tally: DraftTally::default(),
             },
         );

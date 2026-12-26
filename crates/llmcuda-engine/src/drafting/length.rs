@@ -173,12 +173,13 @@ pub struct Lengths {
 }
 
 impl Lengths {
-    /// A text's of whose steps none has run.
-    pub fn new(prior: &Prior) -> Self {
+    /// A text's of whose steps none has run, where they cost what `costs`
+    /// has them at by now.
+    pub fn new(costs: &Costs) -> Self {
         Self {
             // Some steps of two tokens, so that the first few do not decide.
             tokens: 20.0,
-            ms: 10.0 * (prior.passes[2] + prior.drafts[1]),
+            ms: 10.0 * (costs.passes.of(3) + costs.drafts.of(2)),
             last: 2,
             claimed: 2.0,
             agreed: 2.0,
@@ -296,8 +297,12 @@ mod tests {
     };
     const ROWS: usize = PRIOR.passes.len();
 
+    fn begun() -> Lengths {
+        Lengths::new(&Costs::new(PRIOR))
+    }
+
     fn verified(sure: &[f32]) -> usize {
-        Lengths::new(&PRIOR).verified(&Costs::new(PRIOR), sure.iter().copied())
+        begun().verified(&Costs::new(PRIOR), sure.iter().copied())
     }
 
     #[test]
@@ -313,10 +318,22 @@ mod tests {
         assert!(all.is_sorted() && all[0] == 0 && all[20] == 7, "{all:?}");
     }
 
+    /// Where every step takes half as long again, a new text's drafts are as
+    /// long as elsewhere.
+    #[test]
+    fn a_text_begins_at_the_pace_of_its_machine() {
+        let mut slow = Costs::new(PRIOR);
+        (slow.passes.scale, slow.drafts.scale) = (1.5, 1.5);
+        let lengths = Lengths::new(&slow);
+        for sure in (0..=20).map(|i| [i as f32 / 20.0; 7]) {
+            assert_eq!(lengths.verified(&slow, sure), verified(&sure), "{sure:?}");
+        }
+    }
+
     /// A token at a time, the drafter goes on while the next could pay.
     #[test]
     fn a_drafter_goes_on_while_it_is_sure() {
-        let (costs, lengths) = (Costs::new(PRIOR), Lengths::new(&PRIOR));
+        let (costs, lengths) = (Costs::new(PRIOR), begun());
         let on = |sure: &[f32]| lengths.goes_on(&costs, sure.iter().copied());
         assert!(on(&[]) && on(&[0.99]) && on(&[0.99; 6]));
         assert!(!on(&[0.05]) && !on(&[0.99, 0.05]) && !on(&[0.99; 7]));
@@ -335,7 +352,7 @@ mod tests {
         let lengths = Lengths {
             tokens: 1.0,
             ms: 10.0,
-            ..Lengths::new(&PRIOR)
+            ..begun()
         };
         assert_eq!(lengths.verified(&costs, [1.0; 2]), 1);
         assert_eq!(lengths.verified(&costs, [1.0; 7]), 7);
@@ -345,7 +362,7 @@ mod tests {
     /// after one that was not. A step without one says nothing.
     #[test]
     fn a_draft_is_one_longer_than_the_last_was_worth() {
-        let (mut costs, mut lengths) = (Costs::new(PRIOR), Lengths::new(&PRIOR));
+        let (mut costs, mut lengths) = (Costs::new(PRIOR), begun());
         assert_eq!(lengths.drafted(), 3);
         for (drafted, verified, next) in [(3, 3, 4), (4, 4, 5), (5, 1, 2), (0, 0, 2), (2, 0, 1)] {
             let step = Step {
@@ -392,7 +409,7 @@ mod tests {
     /// right again it is soon believed.
     #[test]
     fn a_drafter_that_is_wrong_about_itself_costs_little() {
-        let mut lengths = Lengths::new(&PRIOR);
+        let mut lengths = begun();
         let right = speed(&mut lengths, 200, 0.95, 1);
         assert!(right > 1.5, "{right}");
         let wrong = speed(&mut lengths, 300, 0.95, 1000);
@@ -400,7 +417,7 @@ mod tests {
         let again = speed(&mut lengths, 200, 0.95, 1);
         assert!(again > 0.95 * right, "{again} of {right}");
         // From the start of a text too.
-        let wrong = speed(&mut Lengths::new(&PRIOR), 300, 0.95, 1000);
+        let wrong = speed(&mut begun(), 300, 0.95, 1000);
         assert!(wrong > 0.97, "{wrong}");
     }
 
@@ -408,7 +425,7 @@ mod tests {
     /// the counts that are not.
     #[test]
     fn prices_follow_the_steps() {
-        let (mut costs, mut lengths) = (Costs::new(PRIOR), Lengths::new(&PRIOR));
+        let (mut costs, mut lengths) = (Costs::new(PRIOR), begun());
         let true_price = |rows: usize| 1.6 * Costs::new(PRIOR).passes.of(rows);
         let step = |rows: usize, passing: f32| Step {
             drafted: 3,

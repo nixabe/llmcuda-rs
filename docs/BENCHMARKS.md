@@ -1598,7 +1598,10 @@ before wrote 56, its longest pause 310 ms, and the prompt took 200 to 204 s.
 With `--decode-share 0` it wrote 5.7 and the prompt took 106 to 109 s, with 33
 it wrote 38 and that took 150 to 152. A sequence 250,000 tokens in itself went
 from 107 tok/s to 49 beside a prompt of 30,000, and to 7.4 without a share.
-Medians of two or three runs, two slots.
+Medians of two or three runs, two slots. On four slots three sequences that
+wrote 67 tok/s each write 33 beside a prompt of 30,000, 98 in all, and it is
+read at 1,320 tok/s; without a share they write 4.1 each and it is read at
+2,454. Medians of three.
 
 [`--max-step-ms`](SCHEDULER.md#the-step-limit) cuts a prompt beside others by
 the time its pieces take, and another cut changes the last bits of a prompt's
@@ -1606,13 +1609,19 @@ rows, so an answer begun beside others can take another word at a
 near tie from one run to the next. With `--max-step-ms 0` every text after
 2,300 and 34,600 tokens was the same in three runs, alone and beside another.
 
-**A prompt over a slot's share is served where the card has room for it.** On
-the two slots, while one sequence wrote 6,000 tokens: a prompt of 638,855
-tokens was answered after 303 s, and one of 699,022 failed after 1.6 s, status
-500, `out of memory`. The one that wrote had all its tokens both times, its
-longest pause 308 and 40 ms, and the next request was served. But a sequence
-kept on the card had made room for the prompt that failed: the next turn of
-that conversation, 58,333 tokens, took 23.3 s in place of 0.5.
+**A prompt over a slot's share is served where the card has room for it, and
+one that is refused costs nobody anything.** On the two slots, beside a
+conversation of 53,680 tokens kept on the card and a sequence that wrote 6,000
+tokens, at `24e5348`: a prompt of 699,022 tokens failed after 0.1 s, status
+500, `out of memory`; the one that wrote had all its tokens, its longest pause
+50 ms, and the kept conversation's next turn had its first token after 0.05 s.
+A prompt of 638,855 was answered after 283 s: the kept conversation was given
+up for it, its next turn read again in 16.1 s, and the longest pause of the one
+that wrote was 327 ms. With nobody writing the prompt of 699,022 is served too,
+after 240 s, and three new conversations after it in 0.9 to 1.1 s each. While
+one of that length is being read, though, a new conversation finds no room and
+fails, however short: its caches are made for a slot's whole share. One run
+each.
 
 ### One sequence of 1,048,576 on the card
 

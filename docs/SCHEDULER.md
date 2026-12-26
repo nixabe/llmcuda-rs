@@ -85,7 +85,8 @@ step, so beside a long prompt it writes three or four times a second however
 fast it is alone. What gives it a speed is the next section.
 
 What the default buys and costs, on one RTX 8000: one session generates while
-another loads a prompt of 24,000–29,000 tokens, median of three.
+another loads a prompt of 24,000–29,000 tokens, median of three, with no
+decode share (the next section), which halves what the prompt has left.
 
 | Model | Pause between tokens, no limit | at 300 ms | Prompt loads, no limit | at 300 ms |
 | --- | --- | --- | --- | --- |
@@ -122,13 +123,14 @@ pauses, and the prompt loads at about half of what the step limit leaves it.
 - **The router counts it.** A worker whose sessions keep a share is expected to
   answer later than one whose do not ([`outlook`](../crates/llmcuda-sched/src/outlook.rs)).
 
-It is 50 for `hy_v4_flash` and `nemochonk`, whose prompts are the longest
-served, and 0 for every other model: a session then has its turns in the steps
-that carry the prompt and none between them.
+It is 50 for every model. At 0 a session has its turns in the steps that carry
+the prompt and none between them, and the prompt loads as fast as it can beside
+one.
 
-One session writes a story while another's prompt of about 30,000 tokens is
-read beside it, two slots of 614,400, the drafters loaded, medians of three
-rounds in turns:
+One session writes a story while another's prompt is read beside it, medians of
+three rounds in turns, two slots each. The prompt has about 30,000 tokens, for
+`muse-glimmer` and `qwen35` 15,000; `hy_v4_flash`, `nemochonk` and
+`muse-glimmer` have their drafters loaded:
 
 | | Share | Writer alone | beside the prompt | Longest pause | Prompt loads |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -138,15 +140,33 @@ rounds in turns:
 | `nemochonk` | 0 | 129 | 6.3 | 0.29 s | 2,504 |
 | | 33 | 129 | 37 | 0.28 s | 1,723 |
 | | **50** | 130 | **56** | 0.29 s | **1,310** |
+| `qwen4exp`, QUASAR Q4_K_M | 0 | 100 | 4.2 | 0.30 s | 1,982 |
+| | **50** | 99 | **49** | 0.30 s | **1,026** |
+| `qwen35moe`, Q6_K_XL | 0 | 118 | 4.0 | 0.31 s | 1,438 |
+| | **50** | 119 | **58** | 0.31 s | **743** |
+| `muse-glimmer`, IQ4_XS | 0 | 69 | 6.1 | 0.48 s | 714 |
+| | **50** | 69 | **23** | 0.43 s | **390** |
+| `qwen35`, Q8_K_XL | 0 | 18 | 1.5 | 1.05 s | 389 |
+| | **50** | 18 | **9.1** | 0.98 s | **206** |
+
+The share never changed the session's text on the last four. `k2-horizon` and
+`inkling2_loop` were not measured, nor any model on HIP. The prompt pays for
+it: at these rates 30,000 tokens beside a session that writes take `qwen35moe`
+40 s in place of 21. With nobody writing nothing is held back.
+
+What a share buys is an answer that keeps coming, and an earlier end only for
+one that ends while the prompt is still being read. One that goes on after it
+ends when it would have: on `muse-glimmer` 1,800 tokens beside a prompt of
+8,391 took 47 s at 0 and at 50, and the prompt 12 s and 21.
 
 A story gets harder to draft as it goes on, and "alone" is its beginning. The
-same stretch of it that was written beside the prompt at 45 and 56 tok/s is
-written at 89 and 113 without one: half, on both. Sessions that share a pass
-keep half as well: three on `hy_v4_flash` had 57 tok/s each and 28 beside a
-prompt. A short prompt waits little: on `hy_v4_flash`, beside
-a session that writes, the first token came after 0.19 s for 300 tokens of
-prompt, as with no share, 0.72 s in place of 0.50 for 1,070, and 1.75 in place
-of 0.97 for 2,100.
+same stretch of it that `hy_v4_flash`, `nemochonk` and `muse-glimmer` wrote
+beside a prompt at 45, 56 and 25 tok/s they write at 89, 113 and 50 without
+one: half, on all three. Sessions that share a pass keep half as well: three on
+`hy_v4_flash` had 57 tok/s each and 28 beside a prompt, three on `nemochonk` 67
+and 33. A short prompt waits little: on `hy_v4_flash`, beside a session that
+writes, the first token came after 0.19 s for 300 tokens of prompt, as with no
+share, 0.72 s in place of 0.50 for 1,070, and 1.75 in place of 0.97 for 2,100.
 
 ## Rule 3: the budget-versus-block trap
 

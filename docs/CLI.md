@@ -303,7 +303,8 @@ other three the longest-ended of the kept sequences are freed for it, as many
 as its caches need. Where all of them would not be enough beside the sessions
 that are running, none is: the request fails alone, with 500 and `out of
 memory`, the sessions beside it go on, and what is kept can be resumed as
-before.
+before. While a prompt that long is being served, a new conversation can fail
+the same way: its caches are a whole share however short it is.
 
 ## Speculative decoding
 

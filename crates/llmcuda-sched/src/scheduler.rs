@@ -177,9 +177,11 @@ impl Scheduler {
     }
 
     /// Whether the time of a step is worth waiting for the device to know:
-    /// one that carries prompt beside decodes, under a step limit.
+    /// one that carries prompt beside decodes, under a step limit or paid for
+    /// with a share of the time.
     pub fn paces(&self, batch: &BatchDescription) -> bool {
-        !self.config.max_step().is_zero() && !batch.decodes.is_empty() && batch.has_prefill()
+        let timed = !self.config.max_step().is_zero() || self.config.decode_share() > 0;
+        timed && !batch.decodes.is_empty() && batch.has_prefill()
     }
 
     /// Learn what a step cost, `prompt_tokens` of prompt actually run beside
@@ -461,6 +463,14 @@ impl Scheduler {
             });
             req.computed_tokens += 1;
             budget -= cost;
+        }
+
+        // The sessions just scheduled have a share of the time, and the last
+        // prompt beside them took more than its own: this step is theirs, and
+        // running prompts and new requests alike have the next that is not.
+        if self.pace.holds_prompt(batch.decodes.len()) {
+            batch.paced = false;
+            return;
         }
 
         // What is left is prompt's, and the sessions just scheduled wait for

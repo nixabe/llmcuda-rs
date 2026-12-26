@@ -904,3 +904,67 @@ fn a_step_over_its_limit_still_carries_a_block() {
         assert_eq!(timed_step(&mut s), (2, 256));
     }
 }
+
+/// With a share of the time kept for it, a session that decodes goes on
+/// beside a long prompt at that part of its speed, the prompt takes the rest,
+/// and is alone again once nobody decodes.
+#[test]
+fn a_session_keeps_its_share_beside_a_long_prompt() {
+    let config = SchedulerConfig::new(4096, 256, 3, 0.0, 0)
+        .unwrap()
+        .with_prefill_slice(2048)
+        .with_max_step(Duration::from_millis(300))
+        .with_decode_share(50);
+    let mut s = Scheduler::new(config, 10_000);
+    let of = |id, prompt_tokens, max_output_tokens| NewRequest {
+        id: RequestId(id),
+        prompt_tokens,
+        max_output_tokens,
+    };
+    s.admit(of(1, 100, 4000)).unwrap();
+    timed_step(&mut s);
+    timed_step(&mut s);
+    s.admit(of(2, 60_000, 16)).unwrap();
+    let (mut decoded, mut prompt, mut run, mut longest) = (0, 0, 0, 0);
+    while prompt < 50_000 {
+        let (decodes, tokens) = timed_step(&mut s);
+        decoded += decodes;
+        prompt += tokens;
+        run = if tokens == 0 { run + 1 } else { 0 };
+        longest = longest.max(run);
+    }
+    // The prompt has 25 s of a token's 0.5 ms, and so has the decoding, in
+    // steps of 20 ms.
+    assert!((1180..=1280).contains(&decoded), "{decoded}");
+    // No prompt waits longer than the step before it took.
+    assert!(longest <= 300 / 20, "{longest}");
+    assert!(s.finish_request(RequestId(1)));
+    assert!(timed_step(&mut s).1 > 0);
+    assert!(timed_step(&mut s).1 > 512);
+}
+
+/// A request that comes in while the time is the decoding sessions' waits for
+/// its share to begin and no longer.
+#[test]
+fn a_new_request_starts_when_the_share_is_paid() {
+    let config = SchedulerConfig::new(4096, 256, 3, 0.0, 0)
+        .unwrap()
+        .with_max_step(Duration::from_millis(300))
+        .with_decode_share(50);
+    let mut s = Scheduler::new(config, 10_000);
+    let of = |id, prompt_tokens| NewRequest {
+        id: RequestId(id),
+        prompt_tokens,
+        max_output_tokens: 400,
+    };
+    s.admit(of(1, 100)).unwrap();
+    timed_step(&mut s);
+    timed_step(&mut s);
+    s.admit(of(2, 256)).unwrap();
+    // The first piece of a prompt is not waited for: what it takes is paid
+    // for after it. 128 ms, of which this step's own 20.
+    assert_eq!(timed_step(&mut s), (1, 256));
+    s.admit(of(3, 256)).unwrap();
+    let waited = (0..).find(|_| timed_step(&mut s).1 > 0).unwrap();
+    assert_eq!(waited, 6);
+}

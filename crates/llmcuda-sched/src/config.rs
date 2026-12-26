@@ -67,6 +67,10 @@ pub struct SchedulerConfig {
     /// session, which waits for its next token until the step ends. Zero
     /// means no limit. See [`crate::pace`].
     max_step: Duration,
+    /// The part of the time, in percent, that decoding sessions have while
+    /// there is prompt to compute beside them. Zero keeps none for them: they
+    /// decode in the steps that carry the prompt.
+    decode_share: u32,
 }
 
 impl SchedulerConfig {
@@ -113,6 +117,7 @@ impl SchedulerConfig {
                 .saturating_mul(DEFAULT_WAITING_REQUESTS_MULTIPLIER),
             prefill_slice: 0,
             max_step: Duration::ZERO,
+            decode_share: 0,
         })
     }
 
@@ -156,6 +161,21 @@ impl SchedulerConfig {
     #[must_use]
     pub fn with_max_step(mut self, max_step: Duration) -> Self {
         self.max_step = max_step;
+        self
+    }
+
+    /// The part of the time, in percent, kept for decoding beside a prompt.
+    pub fn decode_share(&self) -> u32 {
+        self.decode_share
+    }
+
+    /// Keep `percent` of the time, at most [`MAX_DECODE_SHARE`], for sessions
+    /// that decode while a prompt is computed beside them.
+    ///
+    /// [`MAX_DECODE_SHARE`]: crate::pace::MAX_DECODE_SHARE
+    #[must_use]
+    pub fn with_decode_share(mut self, percent: u32) -> Self {
+        self.decode_share = percent.min(crate::pace::MAX_DECODE_SHARE);
         self
     }
 

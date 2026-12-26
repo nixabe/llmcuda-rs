@@ -7,6 +7,11 @@
 //! prompt costs is the model's, the card's and the depth's, and is measured
 //! here from the steps themselves.
 //!
+//! Short steps are not enough: with prompt in every one of them, a session
+//! that decodes has a token a step, however fast it is by itself. So a step
+//! with prompt is paid for with time: steps that only decode follow it until
+//! the decoding sessions have had their share.
+//!
 //! A step with nobody decoding is not limited: there is nobody to pause.
 
 use std::time::Duration;
@@ -15,6 +20,10 @@ use crate::config::SchedulerConfig;
 
 /// The step limit when none is given.
 pub const DEFAULT_MAX_STEP: Duration = Duration::from_millis(300);
+
+/// The most of the time, in percent, that can be kept for decoding beside a
+/// prompt: the prompt has to get somewhere.
+pub const MAX_DECODE_SHARE: u32 = 90;
 
 /// Prompt tokens beside decodes are a multiple of this. The passes the
 /// models prebuild for the end of a prompt are powers of two, and a piece of
@@ -34,6 +43,10 @@ pub struct Pace {
     max_step: Duration,
     /// The least prompt a step is given, however long its decodes take.
     floor: u32,
+    /// Seconds of decoding that a second of prompt beside it is paid for with.
+    price: f64,
+    /// Seconds of decoding still to come before the next prompt.
+    owed: f64,
     /// Seconds of a step that decodes and nothing else, by how many decode:
     /// `[n - 1]`.
     decode: Vec<Option<f64>>,
@@ -62,6 +75,8 @@ impl Pace {
         Self {
             max_step,
             floor,
+            price: 0.0,
+            owed: 0.0,
             decode: vec![None; widest as usize],
             prompt: PromptCost::default(),
         }
@@ -74,6 +89,16 @@ impl Pace {
             config.block_size(),
             config.max_concurrent_decodes(),
         )
+        .with_decode_share(config.decode_share())
+    }
+
+    /// Leave sessions that decode `percent` of the time while there is prompt
+    /// to compute beside them.
+    #[must_use]
+    pub fn with_decode_share(mut self, percent: u32) -> Self {
+        let share = f64::from(percent.min(MAX_DECODE_SHARE)) / 100.0;
+        self.price = share / (1.0 - share);
+        self
     }
 
     /// Become a copy of `other`, whose widths are the same, in place.
@@ -81,10 +106,13 @@ impl Pace {
         let Self {
             max_step,
             floor,
+            price,
+            owed,
             decode,
             prompt,
         } = self;
         (*max_step, *floor) = (other.max_step, other.floor);
+        (*price, *owed) = (other.price, other.owed);
         *prompt = other.prompt;
         decode.clone_from(&other.decode);
     }
@@ -120,7 +148,19 @@ impl Pace {
             Some(limit) => (tokens / f64::from(limit)).max(1.0),
             None => 1.0,
         };
-        tokens * self.prompt.beside.unwrap_or(alone) + steps * self.decode_step_seconds(decodes)
+        let prompt = tokens * self.prompt.beside.unwrap_or(alone);
+        let decode = steps * self.decode_step_seconds(decodes);
+        prompt + decode.max(prompt * self.price)
+    }
+
+    /// Whether the next step is for the `decodes` sessions that decode, and
+    /// prompt waits: they have not had their share of the time since the last
+    /// step that carried some.
+    ///
+    /// Only time that a prompt took is owed, and every step pays, so a prompt
+    /// is held up in proportion to what it has had and never for good.
+    pub fn holds_prompt(&self, decodes: usize) -> bool {
+        decodes > 0 && self.owed > 0.0
     }
 
     /// Learn from `tokens` of prompt that took `elapsed` in steps that
@@ -169,9 +209,17 @@ impl Pace {
     /// Learn from a step that took `elapsed`, its device work waited for.
     pub fn observe(&mut self, decodes: usize, prompt_tokens: u32, elapsed: Duration) {
         if decodes == 0 || self.decode.is_empty() {
+            // Nobody waited for it.
+            self.owed = 0.0;
             return;
         }
         let seconds = elapsed.as_secs_f64();
+        let decoding = match prompt_tokens {
+            0 => seconds,
+            _ => self.decode_seconds(decodes).unwrap_or(0.0).min(seconds),
+        };
+        // Decoding with no prompt about is not saved up against one to come.
+        self.owed = (self.owed + self.price * (seconds - decoding) - decoding).max(0.0);
         if prompt_tokens == 0 {
             let width = decodes.min(self.decode.len());
             learn(&mut self.decode[width - 1], seconds, WEIGHT);
@@ -254,6 +302,82 @@ mod tests {
         assert_eq!(pace.prompt_limit(3), Some(256));
         pace.observe(1, 0, Duration::from_secs(1));
         assert_eq!(pace.prompt_limit(1), Some(256));
+    }
+
+    /// Steps of one session that decodes beside a prompt without end: the part
+    /// of the time that went to decoding, and the longest step.
+    fn share_of(percent: u32, per_token: f64) -> (f64, f64) {
+        let mut pace = Pace::new(DEFAULT_MAX_STEP, 256, 3).with_decode_share(percent);
+        step(&mut pace, 1, 0, 0.0);
+        let (mut decoding, mut all, mut longest) = (0.0, 0.0, 0.0f64);
+        for _ in 0..4000 {
+            let prompt = match pace.holds_prompt(1) {
+                true => 0,
+                false => pace.prompt_limit(1).unwrap(),
+            };
+            let ms = step(&mut pace, 1, prompt, per_token);
+            decoding += ms - per_token * f64::from(prompt);
+            all += ms;
+            longest = longest.max(ms);
+        }
+        (decoding / all, longest)
+    }
+
+    #[test]
+    fn decoding_has_its_share_of_the_time_beside_a_prompt() {
+        for percent in [25, 50, 75, 90] {
+            for per_token in [0.3, 0.7, 3.0] {
+                let (share, _) = share_of(percent, per_token);
+                let wanted = f64::from(percent) / 100.0;
+                assert!(
+                    (share - wanted).abs() < 0.03,
+                    "{percent}, {per_token}: {share}"
+                );
+            }
+        }
+        // With none kept for it, what a step's one token takes: 12 of 300 ms.
+        let (share, longest) = share_of(0, 0.3);
+        assert!(share < 0.06, "{share}");
+        assert!(longest <= 300.0);
+    }
+
+    #[test]
+    fn a_prompt_is_never_held_for_good() {
+        let mut pace = Pace::new(DEFAULT_MAX_STEP, 256, 3).with_decode_share(100);
+        step(&mut pace, 1, 0, 0.0);
+        step(&mut pace, 1, 256, 1.0);
+        let held = (0..).find(|_| {
+            let held = pace.holds_prompt(1);
+            step(&mut pace, 1, 0, 0.0);
+            !held
+        });
+        // Nine times 256 ms, less the 12 it had, in steps of 12.
+        assert_eq!(held, Some(191));
+    }
+
+    #[test]
+    fn nothing_is_owed_to_who_is_gone_nor_saved_up_before() {
+        let mut pace = Pace::new(DEFAULT_MAX_STEP, 256, 3).with_decode_share(50);
+        for _ in 0..100 {
+            step(&mut pace, 1, 0, 0.0);
+        }
+        step(&mut pace, 1, 256, 1.0);
+        assert!(pace.holds_prompt(1), "earlier steps do not count");
+        assert!(!pace.holds_prompt(0), "nobody waits");
+        pace.observe(0, 2048, Duration::from_millis(600));
+        assert!(!pace.holds_prompt(1), "a new session is owed nothing");
+    }
+
+    #[test]
+    fn a_prompt_is_expected_to_take_as_long_as_it_will() {
+        let mut pace = Pace::new(DEFAULT_MAX_STEP, 256, 3);
+        step(&mut pace, 1, 0, 0.0);
+        step(&mut pace, 1, 256, 0.5);
+        let alone = pace.prompt_seconds(10_000, 1);
+        let shared = pace.clone().with_decode_share(50);
+        let seconds = shared.prompt_seconds(10_000, 1);
+        assert!((seconds - 10.0).abs() < 0.1, "{seconds}");
+        assert!(alone < 5.5, "{alone}");
     }
 
     #[test]

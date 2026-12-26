@@ -190,7 +190,7 @@ impl Rig {
                 assert_eq!(same, row.len(), "row {r} of {rows} from position {place}");
             }
             let state = &mut self.state;
-            self.pass.note(&self.stream, state, right).unwrap();
+            self.pass.note(&self.stream, state, 0, right).unwrap();
             self.pass.stand(&self.stream, state, rows, right).unwrap();
             assert_eq!(state.position(), prompt.len() + at + right);
             at += right;
@@ -212,7 +212,7 @@ impl Rig {
             let last = &text[text.len() - 1..];
             self.pass.run(stream, model, state, last, 1, None).unwrap();
             text.push(self.pass.greedy(stream, model, 1).unwrap()[0] as u32);
-            self.pass.note(stream, state, 1).unwrap();
+            self.pass.note(stream, state, 0, 1).unwrap();
         }
         assert_eq!(self.state.unread(), 6);
         let at = self.checkpoint();
@@ -237,7 +237,7 @@ impl Rig {
             let last = &text[text.len() - 1..];
             self.pass.run(stream, model, state, last, 1, None).unwrap();
             text.push(self.pass.greedy(stream, model, 1).unwrap()[0] as u32);
-            self.pass.note(stream, state, 1).unwrap();
+            self.pass.note(stream, state, 0, 1).unwrap();
         }
         let text = &text[prompt.len() + 1..];
         let kept = |(at, drafted): (usize, &Vec<(u32, f32)>)| {

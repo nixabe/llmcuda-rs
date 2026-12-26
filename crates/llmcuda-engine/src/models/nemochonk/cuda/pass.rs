@@ -1,4 +1,5 @@
-//! A pass over consecutive positions of one sequence.
+//! A pass over consecutive positions of one sequence, or a narrow one over a
+//! few of each of several.
 
 use core::ops::Deref;
 use std::sync::Arc;
@@ -9,6 +10,7 @@ use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::moe_low::LowExperts;
 use llmcuda_cuda::kernels::muse::Act22;
 use llmcuda_cuda::kernels::nemo::{GEMV_MAX_ROWS, StreamRead, StreamWrite};
+use smallvec::{SmallVec, smallvec};
 
 use super::experts::ExpertPass;
 use super::fp32::Fp32Gemm;
@@ -69,12 +71,29 @@ pub(super) enum Then<'a> {
     Head(&'a Read),
 }
 
-/// A layer to run: its weights, what it keeps of the sequence, and what
+/// A sequence, and how many of a pass's rows are its next.
+pub(super) struct Turn<'a> {
+    pub(super) state: &'a mut NemoState,
+    pub(super) rows: usize,
+}
+
+/// The same of one layer: what it keeps of the sequence, and the position of
+/// the first of the rows.
+pub(super) struct Share<'a> {
+    pub(super) state: &'a mut LayerState,
+    pub(super) first: usize,
+    pub(super) rows: usize,
+}
+
+/// A pass's rows, one sequence's after another's. A wide pass has one.
+pub(super) type Shares<'a> = SmallVec<[Share<'a>; GEMV_MAX_ROWS]>;
+
+/// A layer to run: its weights, what it keeps of the sequences, and what
 /// comes after it.
 pub(super) struct Run<'a> {
     pub(super) layer: &'a Layer,
     pub(super) experts: &'a LowExperts,
-    pub(super) state: &'a mut LayerState,
+    pub(super) shares: Shares<'a>,
     pub(super) then: Then<'a>,
     /// Which one it is, for a tap.
     pub(super) l: usize,
@@ -103,11 +122,11 @@ impl<'a> Then<'a> {
 
 impl<'a> Run<'a> {
     /// Layer `l` of the trunk.
-    fn of(model: &'a NemoModel, state: &'a mut LayerState, l: usize, kept: Option<usize>) -> Self {
+    fn of(model: &'a NemoModel, shares: Shares<'a>, l: usize, kept: Option<usize>) -> Self {
         Self {
             layer: &model.layers[l],
             experts: &model.experts,
-            state,
+            shares,
             then: match model.layers.get(l + 1) {
                 Some(next) => Then::Layer(next),
                 None => Then::Head(&model.head),
@@ -156,15 +175,19 @@ impl NemoPass {
         logits: usize,
         tap: Option<Tap<'_>>,
     ) -> Res<()> {
-        self.advance(stream, model, state, tokens, given, logits, tap, false)
+        let rows = tokens.len();
+        let turns = &mut [Turn { state, rows }];
+        self.advance(stream, model, turns, tokens, given, logits, tap, false)
     }
 
+    /// Run `tokens`, those of `turns` one's after another's, each at its
+    /// sequence's next positions.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn advance(
         &mut self,
         stream: &Arc<CudaStream>,
         model: &NemoModel,
-        state: &mut NemoState,
+        turns: &mut [Turn<'_>],
         tokens: &[u32],
         given: &[Given<'_>],
         logits: usize,
@@ -178,12 +201,17 @@ impl NemoPass {
                 self.width
             )));
         }
-        if state.position + rows > state.capacity {
-            return Err(err(format!(
-                "{} positions past a sequence of {}",
-                state.position + rows,
-                state.capacity
-            )));
+        let shared = turns.len() > 1;
+        if shared && rows > GEMV_MAX_ROWS || turns.iter().map(|t| t.rows).sum::<usize>() != rows {
+            return Err(err(format!("{rows} rows of {} sequences", turns.len())));
+        }
+        for Turn { state, rows } in &*turns {
+            if *rows == 0 || state.position + rows > state.capacity {
+                return Err(err(format!(
+                    "{rows} rows from {} of a sequence of {}",
+                    state.position, state.capacity
+                )));
+            }
         }
         if let Some(t) = tokens.iter().find(|&&t| t as usize >= model.vocab()) {
             return Err(err(format!("token {t} is outside the vocabulary")));
@@ -204,14 +232,22 @@ impl NemoPass {
         let k = &model.nemo_kernels;
         k.fan_out(stream, &embedded, &mut h, rows, n).map_err(err)?;
         self.enter(stream, model, 0, rows)?;
-        let (first, mut at) = (state.position, 0);
-        for (l, own) in state.layers.iter_mut().enumerate() {
-            let floats = own.recurrent_floats();
-            let run = Run::of(model, own, l, keep.then_some(at));
+        let mut at = 0;
+        for l in 0..model.layers.len() {
+            let shares = turns.iter_mut().map(|turn| Share {
+                first: turn.state.position,
+                state: &mut turn.state.layers[l],
+                rows: turn.rows,
+            });
+            let shares: Shares<'_> = shares.collect();
+            let floats = shares[0].state.recurrent_floats();
+            let run = Run::of(model, shares, l, keep.then_some(at));
             at += floats;
-            self.layer(stream, model, run, first, rows, &mut tap)?;
+            self.layer(stream, model, run, rows, &mut tap)?;
         }
-        state.position += rows;
+        for turn in turns {
+            turn.state.position += turn.rows;
+        }
         if logits > 0 {
             let from = (rows - logits) * n;
             let hidden = self.scratch.get(stream, &self.x.full);
@@ -272,8 +308,13 @@ impl NemoPass {
         let mut h = self.scratch.get(stream, &self.parts.h);
         Cuda::copy_from_host(stream, streams, &mut h, 0).map_err(err)?;
         self.enter(stream, model, l, rows)?;
-        let run = Run::of(model, &mut state.layers[l], l, None);
-        self.layer(stream, model, run, first, rows, &mut tap)?;
+        let shares = smallvec![Share {
+            state: &mut state.layers[l],
+            first,
+            rows,
+        }];
+        let run = Run::of(model, shares, l, None);
+        self.layer(stream, model, run, rows, &mut tap)?;
         let mut after = vec![0.0; streams.len()];
         Cuda::copy_to_host(stream, &h, 0, &mut after).map_err(err)?;
         Ok(after)
@@ -344,14 +385,13 @@ impl NemoPass {
         stream: &Arc<CudaStream>,
         model: &NemoModel,
         run: Run<'_>,
-        first: usize,
         rows: usize,
         tap: &mut Option<Tap<'_>>,
     ) -> Res<()> {
         let Run {
             layer,
             experts,
-            state: own,
+            mut shares,
             then: next,
             l,
             kept,
@@ -370,10 +410,10 @@ impl NemoPass {
             Mixer::Recurrent(w) => {
                 let parts = self.drafts.as_mut().zip(kept);
                 let kept = parts.map(|(parts, at)| parts.kept_at(at));
-                self.mixer.recurrent(&mut p, w, own, x, out, kept)?;
+                self.mixer.recurrent(&mut p, w, &mut shares, x, out, kept)?;
             }
             Mixer::Attention(w) => {
-                self.mixer.attention(&mut p, w, own, x, out, first)?;
+                self.mixer.attention(&mut p, w, &mut shares, x, out)?;
             }
         }
         if let Some(tap) = tap {

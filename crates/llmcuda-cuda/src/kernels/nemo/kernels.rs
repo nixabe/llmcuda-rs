@@ -65,6 +65,13 @@ pub struct NemoKernels {
     pub(super) attn_q8: CudaFunction,
     pub(super) put_q8: CudaFunction,
     pub(super) attn_combine: CudaFunction,
+    /// The same for a narrow pass, whose rows name their caches.
+    pub(super) put_each: CudaFunction,
+    pub(super) put_q8_each: CudaFunction,
+    pub(super) index_each: CudaFunction,
+    pub(super) attn_each: CudaFunction,
+    pub(super) attn_q8_each: CudaFunction,
+    pub(super) attn_combine_each: CudaFunction,
     pub(super) pair: CudaFunction,
     pub(super) sure: CudaFunction,
 }
@@ -137,6 +144,12 @@ impl NemoKernels {
             attn_q8: k("nemo_attn_q8")?,
             put_q8: k("nemo_put_q8")?,
             attn_combine: k("nemo_attn_combine")?,
+            put_each: k("nemo_put_each")?,
+            put_q8_each: k("nemo_put_q8_each")?,
+            index_each: k("nemo_index_each")?,
+            attn_each: k("nemo_attn_each")?,
+            attn_q8_each: k("nemo_attn_q8_each")?,
+            attn_combine_each: k("nemo_attn_combine_each")?,
             pair: k("nemo_pair")?,
             sure: k("nemo_sure")?,
         })

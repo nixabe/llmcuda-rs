@@ -13,7 +13,8 @@ use llmcuda_cuda::device::driver_available;
 use llmcuda_cuda::kernels::muse::Act22;
 use llmcuda_cuda::kernels::nemo::{
     DELTA_KEY, DELTA_RECORD, DELTA_STEPS, DELTA_VALUE, DeltaCarried, DeltaGate, DeltaInputs,
-    DeltaKept, DeltaRates, DeltaWeights, NemoKernels, SURE_PART, StreamRead, StreamWrite, surest,
+    DeltaKept, DeltaRates, DeltaRun, DeltaWeights, NemoKernels, SURE_PART, StreamRead, StreamWrite,
+    surest,
 };
 use llmcuda_kernels::conv::causal_depthwise_conv1d;
 use llmcuda_kernels::f16::{from_f16_bits, to_f16_bits};
@@ -270,6 +271,9 @@ struct Left {
     state: Vec<f32>,
 }
 
+/// A history and a state.
+type Carry = (Vec<f32>, Vec<f32>);
+
 impl Recurrent {
     fn new(rng: &mut Xorshift64Star, rows: usize, heads: usize) -> Self {
         let r = DELTA_STEPS;
@@ -286,6 +290,84 @@ impl Recurrent {
             gate: rng.vec_f32(rows * heads * DELTA_VALUE, -5.0, 5.0),
             norm: rng.vec_f32(heads * DELTA_VALUE, 0.0, 2.0),
         }
+    }
+
+    /// `rows` of the rows from `first` on.
+    fn part(&self, first: usize, rows: usize) -> Self {
+        let h = self.heads;
+        let of = |x: &[f32], width: usize| x[first * width..][..rows * width].to_vec();
+        Self {
+            heads: h,
+            q: of(&self.q, h * DELTA_KEY),
+            k: of(&self.k, h * DELTA_STEPS * DELTA_KEY),
+            v: of(&self.v, h * DELTA_STEPS * DELTA_VALUE),
+            alpha: of(&self.alpha, h),
+            beta: of(&self.beta, h * DELTA_STEPS),
+            conv: self.conv.clone(),
+            dt: self.dt.clone(),
+            a: self.a.clone(),
+            gate: of(&self.gate, h * DELTA_VALUE),
+            norm: self.norm.clone(),
+        }
+    }
+
+    /// One narrow pass over all the rows, `runs` of them of each sequence,
+    /// each from its own history and state: the output, and what each
+    /// sequence carries after.
+    fn together(
+        &self,
+        stream: &Arc<CudaStream>,
+        k: &NemoKernels,
+        runs: &[usize],
+        starts: &[Carry],
+    ) -> (Vec<f32>, Vec<Carry>) {
+        let on = |x: &[f32]| up(stream, x);
+        let (q, key, v) = (on(&self.q), on(&self.k), on(&self.v));
+        let (alpha, beta, gate) = (on(&self.alpha), on(&self.beta), on(&self.gate));
+        let (conv, dt, a, norm) = (on(&self.conv), on(&self.dt), on(&self.a), on(&self.norm));
+        let mut carried: Vec<_> = starts.iter().map(|(h, s)| (on(h), on(s))).collect();
+        let mut of: Vec<DeltaRun<'_>> = carried
+            .iter_mut()
+            .zip(runs)
+            .map(|((hist, state), &rows)| DeltaRun {
+                of: DeltaCarried { hist, state },
+                rows,
+            })
+            .collect();
+        let mut out = Cuda::alloc_zeros::<f32>(stream, self.gate.len()).unwrap();
+        k.delta_narrow(
+            stream,
+            DeltaInputs {
+                q: &q,
+                k: &key,
+                v: &v,
+            },
+            DeltaRates {
+                alpha: &alpha,
+                beta: &beta,
+            },
+            DeltaWeights {
+                conv: &conv,
+                dt: &dt,
+                a: &a,
+                decay_min: -4.0,
+            },
+            DeltaGate {
+                gate: &gate,
+                norm: &norm,
+                eps: 1e-5,
+            },
+            &mut of,
+            None,
+            Some(&mut out),
+            None,
+            self.heads,
+        )
+        .unwrap();
+        let after = carried
+            .iter()
+            .map(|(h, s)| (down(stream, h), down(stream, s)));
+        (down(stream, &out), after.collect())
     }
 
     /// The rule's output, the state after it and the convolution's history,
@@ -425,7 +507,8 @@ impl Recurrent {
                     at: 0,
                     apart: 3 * h * DELTA_RECORD + n * DELTA_KEY,
                 });
-                k.delta_narrow(stream, x, rates, w, g, of, kept, o, to, rows, h)
+                let runs = &mut [DeltaRun { of, rows }];
+                k.delta_narrow(stream, x, rates, w, g, runs, kept, o, to, h)
                     .unwrap();
             } else {
                 let mixed = NemoKernels::delta_workspace(rows, h);
@@ -515,6 +598,69 @@ fn a_narrow_pass_keeps_what_is_carried_after_each_row() {
             assert!(kept[..hist.len()] == alone.hist, "history after row {r}");
             assert!(kept[hist.len()..] == alone.state, "state after row {r}");
         }
+    }
+}
+
+/// A narrow pass over a few rows of each of several sequences: each one's
+/// output, history and state are the reference's, and to the bit those of a
+/// pass over its rows alone.
+#[test]
+fn sequences_of_a_narrow_pass_do_not_meet() {
+    let Some(device) = device() else {
+        return;
+    };
+    let (stream, k) = &device;
+    let mut rng = Xorshift64Star::new(57);
+    let heads = 24;
+    let cases: [&[usize]; 6] = [
+        &[1, 1, 1, 1],
+        &[1, 1],
+        &[1, 1, 1],
+        &[2, 1, 1],
+        &[1, 3],
+        &[4],
+    ];
+    for runs in cases {
+        let rows = runs.iter().sum::<usize>();
+        let x = Recurrent::new(&mut rng, rows, heads);
+        let starts: Vec<Carry> = runs
+            .iter()
+            .map(|_| {
+                let hist = rng.vec_f32(3 * heads * DELTA_RECORD, -2.0, 2.0);
+                let state = rng.vec_f32(heads * DELTA_KEY * DELTA_VALUE, -1.0, 1.0);
+                (hist, state)
+            })
+            .collect();
+        let (out, carried) = x.together(stream, k, runs, &starts);
+        let (n, mut first, mut worst) = (heads * DELTA_VALUE, 0, 0.0f32);
+        for ((&rows, (hist, state)), carried) in runs.iter().zip(&starts).zip(&carried) {
+            let own = x.part(first, rows);
+            let out = &out[first * n..][..rows * n];
+            let alone = own.device(&device, (&[rows], true), -4.0, hist, state);
+            assert!(out == alone.out, "output in {runs:?}");
+            assert!(carried.0 == alone.hist, "history in {runs:?}");
+            assert!(carried.1 == alone.state, "state in {runs:?}");
+            let mut after = state.clone();
+            let (rule, next) = own.reference(rows, -4.0, hist, &mut after);
+            let gated: Vec<f32> = rule
+                .iter()
+                .zip(&own.gate)
+                .map(|(x, g)| x * silu(*g))
+                .collect();
+            let want: Vec<f32> = gated
+                .chunks(DELTA_VALUE)
+                .enumerate()
+                .flat_map(|(i, x)| {
+                    let w = &own.norm[i % heads * DELTA_VALUE..][..DELTA_VALUE];
+                    rms_norm(x, w, 1e-5)
+                })
+                .collect();
+            assert!(carried.0 == next, "the history is the last three rows");
+            worst = worst.max(error(out, &want)).max(error(&carried.1, &after));
+            first += rows;
+        }
+        println!("rows {runs:?} of {} sequences: {worst:.2e}", runs.len());
+        assert!(worst < 3e-6, "{runs:?}: {worst}");
     }
 }
 

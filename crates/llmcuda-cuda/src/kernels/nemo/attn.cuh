@@ -10,11 +10,14 @@
 // window's keys and values in shared memory together, the next window's
 // loads going to registers while this one is worked.
 //
+// A wide pass's rows are at consecutive positions of one sequence (`NaPass`).
+// Each of the at most four of a narrow one names its own (`NemoRows`).
+//
 // With `splits` above one a row's windows are dealt to that many blocks,
 // whose sums `nemo_attn_combine` puts together: a decode step's one row
 // would leave the card idle otherwise. A sum in fp32 depends on how it is
-// cut, so with `alone` a row takes as many of them as a pass of that row
-// alone has, whatever rows are beside it.
+// cut, so a row of a narrow pass takes as many of them as a pass of that row
+// alone has, whatever rows are beside it and whoever's they are.
 #define NA_DIM 256
 #define NA_HEADS 16
 #define NA_KEYS 16                     // keys a window
@@ -33,17 +36,44 @@ __device__ __forceinline__ void na_mma(float (&d)[4], unsigned a0, unsigned a1, 
         : "r"(a0), "r"(a1), "r"(b0));
 }
 
-// How many positions row `row` of a pass reads, and the blocks they are dealt
-// to: at least four windows each, as `NemoKernels::attention_splits` has it.
-__device__ __forceinline__ int na_count(int first, int row, int budget) {
-    const int visible = first + row + 1;
-    return visible > budget ? budget : visible;
-}
-__device__ __forceinline__ int na_dealt(int count, int splits, int alone) {
-    if (!alone) return splits;
-    const int windows = (count + NA_KEYS - 1) / NA_KEYS;
-    return min(splits, max(1, (windows + 3) / 4));
-}
+// The caches a row reads, how many positions of them it has behind it with
+// its own, and the blocks that `count` of them are dealt to, of the pass's
+// `splits`.
+struct NaPass {
+    const void *kc, *vc;
+    int first;
+    __device__ __forceinline__ const void* keys_of(int) const { return kc; }
+    __device__ __forceinline__ const void* values_of(int) const { return vc; }
+    __device__ __forceinline__ int seen_by(int row) const { return first + row + 1; }
+    __device__ __forceinline__ int dealt(int, int splits) const { return splits; }
+};
+// Rows of a pass of at most four: addresses, and how many positions each has
+// behind it with its own. Mirrors `RowsArg` of `each.rs`.
+//
+// A pointer made of an address could be to any memory, as far as the compiler
+// knows, and its loads are slower for it. So a kernel that takes addresses
+// takes a null pointer too, `mem`, and adds them to that: what is reached
+// from a kernel's pointer is global memory.
+struct NemoRows {
+    unsigned long long keys[4], values[4], index[4];
+    int seen[4];
+};
+struct NaEach {
+    const char* mem;
+    const NemoRows& of;
+    __device__ __forceinline__ const void* keys_of(int row) const {
+        return mem + nemo_of(of.keys, row);
+    }
+    __device__ __forceinline__ const void* values_of(int row) const {
+        return mem + nemo_of(of.values, row);
+    }
+    __device__ __forceinline__ int seen_by(int row) const { return nemo_of(of.seen, row); }
+    // At least four windows each, as `NemoKernels::attention_splits` has it.
+    __device__ __forceinline__ int dealt(int count, int splits) const {
+        const int windows = (count + NA_KEYS - 1) / NA_KEYS;
+        return min(splits, max(1, (windows + 3) / 4));
+    }
+};
 
 // One head's sixteen scores of a window into probabilities against the
 // running maximum, in place; the rescale of what the head has summed.
@@ -95,16 +125,11 @@ __device__ __forceinline__ uint4 na_row(const void* cache, long long row, int la
     return r;
 }
 
-// Rows of fp32 keys or values into q8_0 cache rows: a block's scale is its
-// largest over 127, and a code the nearest of `x / scale`, as llama.cpp's
-// quantize_row_q8_0_ref. A thread a block of 32.
-extern "C" __global__ void __launch_bounds__(256) nemo_put_q8(
-    const float* __restrict__ x, unsigned char* __restrict__ to, int rows) {
-    const long long at = (long long)blockIdx.x * 256 + threadIdx.x;
-    const long long row = at / (NA_DIM / 32);
-    const int b = (int)(at % (NA_DIM / 32));
-    if (row >= rows) return;
-    const float4* v4 = (const float4*)(x + at * 32);
+// Block `b` of 32 of a row `x` of fp32 keys or values into the q8_0 cache row
+// `out`: its scale is its largest over 127, and a code the nearest of
+// `x / scale`, as llama.cpp's quantize_row_q8_0_ref.
+__device__ __forceinline__ void na_put_q8(const float* x, unsigned char* out, int b) {
+    const float4* v4 = (const float4*)(x + 32 * b);
     float v[32], top = 0.0f;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
@@ -121,21 +146,48 @@ extern "C" __global__ void __launch_bounds__(256) nemo_put_q8(
 #pragma unroll
         for (int j = 0; j < 4; ++j) w[i] |= ((unsigned)(int)roundf(v[4 * i + j] * id) & 255u) << (8 * j);
     }
-    unsigned char* out = to + row * NA_Q8_ROW;
     ((uint4*)(out + 32 * b))[0] = make_uint4(w[0], w[1], w[2], w[3]);
     ((uint4*)(out + 32 * b))[1] = make_uint4(w[4], w[5], w[6], w[7]);
     ((unsigned short*)(out + NA_DIM))[b] = muse_f2h(d);
 }
+// Consecutive rows, a thread a block.
+extern "C" __global__ void __launch_bounds__(256) nemo_put_q8(
+    const float* __restrict__ x, unsigned char* __restrict__ to, int rows) {
+    const long long at = (long long)blockIdx.x * 256 + threadIdx.x;
+    const long long row = at / (NA_DIM / 32);
+    if (row < rows) na_put_q8(x + row * NA_DIM, to + row * NA_Q8_ROW, (int)(at % (NA_DIM / 32)));
+}
+// The key and the value of each row of a narrow pass at the end of its own
+// caches. grid: (rows); a thread two halves, or a block of 32.
+extern "C" __global__ void __launch_bounds__(NA_DIM) nemo_put_each(
+    const float* __restrict__ k, const float* __restrict__ v, char* __restrict__ mem,
+    NemoRows of) {
+    const long long row = blockIdx.x, at = nemo_of(of.seen, row) - 1;
+    const long long from = row * NA_DIM + threadIdx.x, to = at * NA_DIM + threadIdx.x;
+    ((unsigned short*)(mem + nemo_of(of.keys, row)))[to] = muse_f2h(k[from]);
+    ((unsigned short*)(mem + nemo_of(of.values, row)))[to] = muse_f2h(v[from]);
+}
+extern "C" __global__ void __launch_bounds__(32) nemo_put_q8_each(
+    const float* __restrict__ k, const float* __restrict__ v, char* __restrict__ mem,
+    NemoRows of) {
+    const long long row = blockIdx.x, at = nemo_of(of.seen, row) - 1;
+    const int b = threadIdx.x, blocks = NA_DIM / 32;
+    unsigned char* to = (unsigned char*)mem + at * NA_Q8_ROW;
+    if (b < blocks) {
+        na_put_q8(k + row * NA_DIM, to + nemo_of(of.keys, row), b);
+    } else if (b < 2 * blocks) {
+        na_put_q8(v + row * NA_DIM, to + nemo_of(of.values, row), b - blocks);
+    }
+}
 
 // `q` `[rows][NA_HEADS][NA_DIM]` and the caches `[position][NA_DIM]`,
-// binary16, or the caches q8_0. Row `r` is at position `first + r`. `out` `[rows][NA_HEADS]
+// binary16, or the caches q8_0, of whom `of` says. `out` `[rows][NA_HEADS]
 // [NA_DIM]`, or with splits `part` `[rows][splits][NA_HEADS][NA_DIM + 2]`:
 // a head's sums, its maximum and its normalizer. grid: (splits, rows).
-template <bool Q8>
+template <bool Q8, class Of>
 __device__ __forceinline__ void na_attn(
-    const unsigned short* __restrict__ q, const void* __restrict__ kc,
-    const void* __restrict__ vc, const int* __restrict__ sel, float* __restrict__ out,
-    float* __restrict__ part, int first, int budget, float scale, int alone) {
+    const unsigned short* __restrict__ q, const Of& of, const int* __restrict__ sel,
+    float* __restrict__ out, float* __restrict__ part, int budget, float scale) {
     __shared__ __align__(16) unsigned ks[NA_KEYS * NA_KSTRIDE];
     __shared__ __align__(16) unsigned vs[NA_VROWS * NA_VSTRIDE];
     __shared__ int pos[NA_KEYS];
@@ -143,11 +195,13 @@ __device__ __forceinline__ void na_attn(
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int g = lane >> 2, tg = lane & 3;
     const int row = blockIdx.y, splits = gridDim.x;
-    const bool listed = first + row + 1 > budget;
-    const int count = na_count(first, row, budget);
+    const void* __restrict__ kc = of.keys_of(row);
+    const void* __restrict__ vc = of.values_of(row);
+    const bool listed = of.seen_by(row) > budget;
+    const int count = listed ? budget : of.seen_by(row);
     const int* list = sel + (long long)row * budget;
     const int windows = (count + NA_KEYS - 1) / NA_KEYS;
-    const int dealt = na_dealt(count, splits, alone);
+    const int dealt = of.dealt(count, splits);
     // A row that one block reads whole has no sums to put together.
     if (dealt == 1 && blockIdx.x > 0) return;
     const int per = (windows + dealt - 1) / dealt;
@@ -280,19 +334,23 @@ __device__ __forceinline__ void na_attn(
     extern "C" __global__ void __launch_bounds__(64) name(                                     \
         const unsigned short* __restrict__ q, const void* __restrict__ kc,                     \
         const void* __restrict__ vc, const int* __restrict__ sel, float* __restrict__ out,     \
-        float* __restrict__ part, int first, int budget, float scale, int alone) {             \
-        na_attn<q8>(q, kc, vc, sel, out, part, first, budget, scale, alone);                   \
+        float* __restrict__ part, int first, int budget, float scale) {                        \
+        na_attn<q8>(q, NaPass{kc, vc, first}, sel, out, part, budget, scale);                  \
+    }                                                                                          \
+    extern "C" __global__ void __launch_bounds__(64) name##_each(                              \
+        const unsigned short* __restrict__ q, const char* __restrict__ mem, NemoRows of,       \
+        const int* __restrict__ sel, float* __restrict__ out, float* __restrict__ part,        \
+        int budget, float scale) {                                                             \
+        na_attn<q8>(q, NaEach{mem, of}, sel, out, part, budget, scale);                        \
     }
 NA_ENTRY(nemo_attn, false)
 NA_ENTRY(nemo_attn_q8, true)
 
 // The splits of each row and head put together, in split order: a thread a
 // dimension. grid: (NA_HEADS, rows).
-extern "C" __global__ void __launch_bounds__(NA_DIM) nemo_attn_combine(
-    const float* __restrict__ part, float* __restrict__ out, int splits, int first, int budget,
-    int alone) {
+__device__ __forceinline__ void na_combine(const float* __restrict__ part,
+                                           float* __restrict__ out, int splits) {
     const long long row = blockIdx.y;
-    if (na_dealt(na_count(first, blockIdx.y, budget), splits, alone) == 1) return;
     const int head = blockIdx.x, width = NA_DIM + 2;
     const float* p = part + (row * splits * NA_HEADS + head) * width;
     const long long step = (long long)NA_HEADS * width;
@@ -307,4 +365,15 @@ extern "C" __global__ void __launch_bounds__(NA_DIM) nemo_attn_combine(
         norm += c * p[s * step + NA_DIM + 1];
     }
     out[(row * NA_HEADS + head) * NA_DIM + threadIdx.x] = sum / norm;
+}
+extern "C" __global__ void __launch_bounds__(NA_DIM) nemo_attn_combine(
+    const float* __restrict__ part, float* __restrict__ out, int splits) {
+    na_combine(part, out, splits);
+}
+// Of a narrow pass, the rows that more than one block read.
+extern "C" __global__ void __launch_bounds__(NA_DIM) nemo_attn_combine_each(
+    const float* __restrict__ part, float* __restrict__ out, int splits, NemoRows of, int budget) {
+    const NaEach rows = {0, of};
+    const int count = min(rows.seen_by(blockIdx.y), budget);
+    if (rows.dealt(count, splits) > 1) na_combine(part, out, splits);
 }

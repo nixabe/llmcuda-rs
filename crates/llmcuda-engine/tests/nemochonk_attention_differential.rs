@@ -11,7 +11,7 @@ use llmcuda_cuda::Cuda;
 use llmcuda_cuda::device::driver_available;
 use llmcuda_cuda::kernels::nemo::{
     Attend, CacheRow, GEMV_MAX_ROWS, HEAD_DIM, INDEX_DIM, INDEX_HEADS, KeyValue, NemoKernels,
-    Q_HEADS,
+    Q_HEADS, RowAt,
 };
 use llmcuda_kernels::f16::{from_f16_bits, to_f16_bits};
 use llmcuda_kernels::nemochonk::{indexer_score, layer_norm, sparse_selection};
@@ -184,13 +184,19 @@ fn the_picked_positions_are_the_reference_s() {
             }
             // SAFETY: `index` holds `first + rows` rows of 128 halves.
             unsafe {
-                let index = address(&stream, &index);
+                let kv = KeyValue {
+                    row: CacheRow::F16,
+                    keys: 0,
+                    values: 0,
+                    index: address(&stream, &index),
+                    capacity: total,
+                };
                 k.select(
                     &stream,
                     &qd,
                     &mut q16,
                     &wd,
-                    index,
+                    kv,
                     &mut scores,
                     &mut work,
                     &mut sel,
@@ -241,6 +247,46 @@ fn q8_rows(x: &[f32]) -> (Vec<u8>, Vec<f32>) {
         }
     }
     (bytes, read)
+}
+
+/// Rows as a cache of `row` holds them, and what those bytes read as.
+fn held(row: CacheRow, x: &[f32]) -> (Vec<u8>, Vec<f32>) {
+    match row {
+        CacheRow::F16 => {
+            let half = halves(x);
+            let bytes = half.iter().flat_map(|h| h.to_le_bytes()).collect();
+            (bytes, values(&half))
+        }
+        CacheRow::Q8_0 => q8_rows(x),
+    }
+}
+
+/// How far `got`, a row's heads of attention with the queries `q` over the
+/// positions `read`, is from the sums in fp64.
+fn off_by(got: &[f32], q: &[f32], keys: &[f32], vals: &[f32], read: &[usize], scale: f32) -> f32 {
+    let d = HEAD_DIM;
+    let mut worst = 0.0f64;
+    for (got, q) in got.chunks(d).zip(q.chunks(d)) {
+        let score = |&j: &usize| {
+            let pairs = q.iter().zip(&keys[j * d..][..d]);
+            let dot: f64 = pairs.map(|(a, b)| f64::from(*a) * f64::from(*b)).sum();
+            dot * f64::from(scale)
+        };
+        let scores: Vec<f64> = read.iter().map(score).collect();
+        let top = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let weights: Vec<f64> = scores.iter().map(|s| (s - top).exp()).collect();
+        let sum: f64 = weights.iter().sum();
+        let mut want = vec![0.0f64; d];
+        for (&j, w) in read.iter().zip(&weights) {
+            for (o, v) in want.iter_mut().zip(&vals[j * d..][..d]) {
+                *o += w / sum * f64::from(*v);
+            }
+        }
+        for (g, w) in got.iter().zip(&want) {
+            worst = worst.max((f64::from(*g) - w).abs());
+        }
+    }
+    worst as f32
 }
 
 #[test]
@@ -317,15 +363,7 @@ fn attention_reads(row: CacheRow) {
                 }
             }
         }
-        let held = |x: &[f32]| match row {
-            CacheRow::F16 => {
-                let half = halves(x);
-                let bytes = half.iter().flat_map(|h| h.to_le_bytes()).collect();
-                (bytes, values(&half))
-            }
-            CacheRow::Q8_0 => q8_rows(x),
-        };
-        let ((kb, keys), (vb, vals)) = (held(&keys), held(&vals));
+        let ((kb, keys), (vb, vals)) = (held(row, &keys), held(row, &vals));
         let (kd, vd) = (up(&stream, &kb), up(&stream, &vb));
         let (qd, seld) = (up(&stream, &halves(&q)), up(&stream, &sel));
         let kv = KeyValue {
@@ -349,8 +387,7 @@ fn attention_reads(row: CacheRow) {
         let q_all = q;
         let q = values(&halves(&q_all));
         let mut worst = 0.0f32;
-        for (i, (got, q)) in got.chunks(d).zip(q.chunks(d)).enumerate() {
-            let r = i / h;
+        for (r, (got, q)) in got.chunks(h * d).zip(q.chunks(h * d)).enumerate() {
             let visible = first + r + 1;
             let read: Vec<usize> = if visible > budget {
                 sel[r * budget..][..budget]
@@ -360,29 +397,7 @@ fn attention_reads(row: CacheRow) {
             } else {
                 (0..visible).collect()
             };
-            let scores: Vec<f64> = read
-                .iter()
-                .map(|&j| {
-                    let dot: f64 = q
-                        .iter()
-                        .zip(&keys[j * d..][..d])
-                        .map(|(a, b)| f64::from(*a) * f64::from(*b))
-                        .sum();
-                    dot * f64::from(scale)
-                })
-                .collect();
-            let top = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            let weights: Vec<f64> = scores.iter().map(|s| (s - top).exp()).collect();
-            let sum: f64 = weights.iter().sum();
-            let mut want = vec![0.0f64; d];
-            for (&j, w) in read.iter().zip(&weights) {
-                for (o, v) in want.iter_mut().zip(&vals[j * d..][..d]) {
-                    *o += w / sum * f64::from(*v);
-                }
-            }
-            for (g, w) in got.iter().zip(&want) {
-                worst = worst.max((f64::from(*g) - w).abs() as f32);
-            }
+            worst = worst.max(off_by(got, q, &keys, &vals, &read, scale));
         }
         // A drafted step is a step a row: a row of a narrow pass has the bits
         // it has alone.
@@ -408,5 +423,218 @@ fn attention_reads(row: CacheRow) {
         println!("{at:?}, {splits} splits: {worst:.2e}");
         // The probabilities are binary16: 2^-11 of each at most.
         assert!(worst < 6e-4, "{at:?}: {worst}");
+    }
+}
+
+/// One sequence of a pass of several: its caches, on the host up to the
+/// position before the pass's row, and what that row brings.
+struct Own {
+    at: usize,
+    /// `[at + 1][..]`, the pass's row last.
+    keys: Vec<f32>,
+    vals: Vec<f32>,
+    index: Vec<f32>,
+    /// The row's index key before its norm.
+    raw: Vec<f32>,
+    on: [CudaSlice<u8>; 2],
+    index_on: CudaSlice<u16>,
+    kv: KeyValue,
+}
+
+/// Positions of a cache after the row's own, which nothing may write.
+const AFTER: usize = 2;
+
+impl Own {
+    fn new(stream: &Arc<CudaStream>, rng: &mut Xorshift64Star, row: CacheRow, at: usize) -> Self {
+        let (d, capacity) = (HEAD_DIM, at + 1 + AFTER);
+        let keys = rng.vec_f32((at + 1) * d, -2.0, 2.0);
+        let vals = rng.vec_f32((at + 1) * d, -1.0, 1.0);
+        let index = rng.vec_f32(at * INDEX_DIM, -1.0, 1.0);
+        let before = |x: &[f32]| {
+            let mut bytes = held(row, &x[..at * d]).0;
+            bytes.resize(capacity * row.bytes(), 0);
+            up(stream, &bytes)
+        };
+        let on = [before(&keys), before(&vals)];
+        let mut halves = halves(&index);
+        halves.resize(capacity * INDEX_DIM, 0);
+        let index_on = up(stream, &halves);
+        let kv = KeyValue {
+            row,
+            keys: address(stream, &on[0]),
+            values: address(stream, &on[1]),
+            index: address(stream, &index_on),
+            capacity,
+        };
+        Self {
+            at,
+            keys,
+            vals,
+            index,
+            raw: rng.vec_f32(INDEX_DIM, -1.0, 3.0),
+            on,
+            index_on,
+            kv,
+        }
+    }
+}
+
+/// A pass of a row each of several sequences, some within the budget and some
+/// past it: every row's caches, picks and output are the reference's, and to
+/// the bit what a pass of that row alone gives.
+#[test]
+fn rows_of_several_sequences_keep_to_their_own_caches() {
+    let Some((stream, k)) = device() else {
+        return;
+    };
+    let mut rng = Xorshift64Star::new(65);
+    const BUDGET: usize = 2048;
+    let (h, d) = (Q_HEADS, HEAD_DIM);
+    let (norm, bias) = (
+        rng.vec_f32(INDEX_DIM, 0.0, 2.0),
+        rng.vec_f32(INDEX_DIM, -1.0, 1.0),
+    );
+    let (norm_on, bias_on) = (up(&stream, &norm), up(&stream, &bias));
+    let cases: [&[usize]; 5] = [
+        &[3, 2047, 2048, 9000],
+        &[20_000, 100],
+        &[0, 6000, 0],
+        &[2046, 2047],
+        &[5000, 4999, 5001, 300],
+    ];
+    for (case, row) in cases
+        .into_iter()
+        .flat_map(|c| [CacheRow::F16, CacheRow::Q8_0].map(|row| (c, row)))
+    {
+        let n = case.len();
+        let own: Vec<Own> = case
+            .iter()
+            .map(|&at| Own::new(&stream, &mut rng, row, at))
+            .collect();
+        let rows: Vec<RowAt> = own.iter().map(|o| RowAt { kv: o.kv, at: o.at }).collect();
+        let last = |of: fn(&Own) -> &Vec<f32>, width: usize| -> Vec<f32> {
+            own.iter()
+                .flat_map(|o| of(o)[of(o).len() - width..].to_vec())
+                .collect()
+        };
+        // What each row brings to its own caches, and nothing beside it.
+        let (new_k, new_v) = (last(|o| &o.keys, d), last(|o| &o.vals, d));
+        let raw = up(&stream, &last(|o| &o.raw, INDEX_DIM));
+        // SAFETY: each row's caches hold its position, and are its own.
+        unsafe {
+            let (new_k, new_v) = (up(&stream, &new_k), up(&stream, &new_v));
+            k.append_each(&stream, &new_k, &new_v, &rows).unwrap();
+            k.index_each(&stream, &raw, &norm_on, &bias_on, &rows, 1e-6)
+                .unwrap();
+        }
+        let mut normed = Cuda::alloc_zeros::<u16>(&stream, n * INDEX_DIM).unwrap();
+        let to = Some(&mut normed);
+        k.layer_norm(
+            &stream, &raw, &norm_on, &bias_on, to, None, n, INDEX_DIM, 1e-6,
+        )
+        .unwrap();
+        let normed = Cuda::download(&stream, &normed).unwrap();
+        let mut keys_of = Vec::new();
+        for (o, normed) in own.iter().zip(normed.chunks(INDEX_DIM)) {
+            for (on, x) in o.on.iter().zip([&o.keys, &o.vals]) {
+                let mut want = held(row, x).0;
+                want.resize((o.at + 1 + AFTER) * row.bytes(), 0);
+                let got = Cuda::download(&stream, on).unwrap();
+                assert!(got == want, "a cache of {row:?} at {} in {case:?}", o.at);
+            }
+            let mut want = halves(&o.index);
+            want.extend(normed);
+            want.resize((o.at + 1 + AFTER) * INDEX_DIM, 0);
+            let got = Cuda::download(&stream, &o.index_on).unwrap();
+            assert!(got == want, "index keys at {} in {case:?}", o.at);
+            let reference = layer_norm(&o.raw, &norm, &bias, 1e-6);
+            let near = values(normed);
+            let near = near.iter().zip(&reference);
+            assert!(near.fold(0.0f32, |m, (a, b)| m.max((a - b).abs())) < 4e-3);
+            keys_of.push(values(&got[..(o.at + 1) * INDEX_DIM]));
+        }
+
+        // The picks, with room for the scores of two rows at a time.
+        let index_scale = 1.0 / ((INDEX_HEADS * INDEX_DIM) as f32).sqrt();
+        let iq = rng.vec_f32(n * INDEX_HEADS * INDEX_DIM, -1.0, 1.0);
+        let w = rng.vec_f32(n * INDEX_HEADS, -0.5, 2.0);
+        let most = case.iter().max().unwrap() + 1;
+        let mut scores = Cuda::alloc_zeros::<f32>(&stream, 2 * most).unwrap();
+        let work = NemoKernels::pick_workspace(4);
+        let mut work = Cuda::alloc_zeros::<u32>(&stream, work).unwrap();
+        let mut picks = |rows: &[RowAt], from: usize| {
+            let mut sel = up(&stream, &vec![-1i32; rows.len() * BUDGET]);
+            let (q, w) = (
+                up(&stream, &iq[from * INDEX_HEADS * INDEX_DIM..]),
+                up(&stream, &w[from * INDEX_HEADS..]),
+            );
+            // SAFETY: the index keys were just written, up to each row's own.
+            unsafe {
+                let (scores, work, sel) = (&mut scores, &mut work, &mut sel);
+                k.select_each(
+                    &stream,
+                    &q,
+                    &w,
+                    rows,
+                    scores,
+                    work,
+                    sel,
+                    BUDGET,
+                    index_scale,
+                )
+            }
+            .unwrap();
+            sel
+        };
+        let sel_on = picks(&rows, 0);
+        let sel = Cuda::download(&stream, &sel_on).unwrap();
+        for (r, keys) in keys_of.iter().enumerate() {
+            let got = &sel[r * BUDGET..][..BUDGET];
+            let alone = Cuda::download(&stream, &picks(&rows[r..=r], r)).unwrap();
+            assert_eq!(got, alone, "picks of row {r} of {case:?}");
+            if case[r] < BUDGET {
+                assert!(got.iter().all(|&p| p == -1), "row {r} needs no list");
+                continue;
+            }
+            let q = &iq[r * INDEX_HEADS * INDEX_DIM..][..INDEX_HEADS * INDEX_DIM];
+            let w = w[r * INDEX_HEADS..][..INDEX_HEADS].iter();
+            let w: Vec<f32> = w.map(|w| w * index_scale).collect();
+            let scores = keys.chunks(INDEX_DIM).map(|k| indexer_score(q, k, &w));
+            pick_is_as_good(got, &scores.collect::<Vec<f32>>(), BUDGET, 2e-6);
+        }
+
+        // The attention over them.
+        let scale = 1.0 / (d as f32).sqrt();
+        let q = rng.vec_f32(n * h * d, -2.0, 2.0);
+        let sums = NemoKernels::attention_workspace(n);
+        let mut part = Cuda::alloc_zeros::<f32>(&stream, sums).unwrap();
+        let mut attend = |rows: &[RowAt], from: usize, sel: &CudaSlice<i32>| {
+            let q = up(&stream, &halves(&q[from * h * d..][..rows.len() * h * d]));
+            let mut out = Cuda::alloc_zeros::<f32>(&stream, rows.len() * h * d).unwrap();
+            // SAFETY: the caches hold each row's position, the lists earlier
+            // ones or its own.
+            unsafe { k.attend_each(&stream, &q, rows, sel, &mut out, &mut part, BUDGET, scale) }
+                .unwrap();
+            Cuda::download(&stream, &out).unwrap()
+        };
+        let got = attend(&rows, 0, &sel_on);
+        let mut worst = 0.0f32;
+        for (r, o) in own.iter().enumerate() {
+            let own_sel = &sel[r * BUDGET..][..BUDGET];
+            let got = &got[r * h * d..][..h * d];
+            let alone = attend(&rows[r..=r], r, &up(&stream, own_sel));
+            let same = alone.iter().zip(got);
+            let same = same.filter(|(a, b)| a.to_bits() == b.to_bits()).count();
+            assert_eq!(same, h * d, "row {r} of {case:?} alone");
+            let read: Vec<usize> = match o.at < BUDGET {
+                true => (0..=o.at).collect(),
+                false => own_sel.iter().map(|&p| p as usize).collect(),
+            };
+            let q = values(&halves(&q[r * h * d..][..h * d]));
+            let (keys, vals) = (held(row, &o.keys).1, held(row, &o.vals).1);
+            worst = worst.max(off_by(got, &q, &keys, &vals, &read, scale));
+        }
+        println!("rows at {case:?}, {row:?}: {worst:.2e}");
+        assert!(worst < 6e-4, "{case:?}: {worst}");
     }
 }

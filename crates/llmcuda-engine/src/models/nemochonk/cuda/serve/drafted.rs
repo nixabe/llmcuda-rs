@@ -198,7 +198,7 @@ impl NemoRuntime {
             first: first.map(|(token, sure)| (sure, Some(token as i32) == next)),
         };
         // The rows that stand, before the pass's scratch is written over.
-        self.pass.note(stream, &mut seq.state, kept)?;
+        self.pass.note(stream, &mut seq.state, 0, kept)?;
         self.pass.stand(stream, &mut seq.state, rows, kept)?;
         seq.tokens.extend_from_slice(&window[1..kept]);
         let drafting = self.drafting.as_mut().expect("as above");

@@ -30,11 +30,12 @@ use llmcuda_cuda::kernels::moe_low::{LowActivation, LowExperts};
 use llmcuda_cuda::kernels::nemo::{GEMV_MAX_ROWS, StreamWrite};
 use llmcuda_gguf::GgufFile;
 use llmcuda_model::{ModelConfig, NemoConfig, NemoFfn};
+use smallvec::smallvec;
 
 use super::dims::Dims;
 use super::load::{ALONE, Loader, Place, Upload};
 use super::model::{Layer, NemoModel, Read};
-use super::pass::{NemoPass, Run, Then};
+use super::pass::{NemoPass, Run, Share, Then};
 use super::state::{LayerState, NemoState, UNREAD_ROWS};
 use super::weights::{Matrix, Products};
 use super::{Res, err};
@@ -173,12 +174,16 @@ impl NemoPass {
         let run = Run {
             layer: &mtp.layer,
             experts: &mtp.experts,
-            state: cache,
+            shares: smallvec![Share {
+                state: cache,
+                first,
+                rows,
+            }],
             then: Then::Head(&mtp.head),
             l: model.layers.len(),
             kept: None,
         };
-        self.layer(stream, model, run, first, rows, &mut None)
+        self.layer(stream, model, run, rows, &mut None)
     }
 
     /// The streams the block enters with.
@@ -242,13 +247,14 @@ impl NemoPass {
         self.block(stream, model, mtp, &mut draft.cache, first, count)
     }
 
-    /// Leave the first `rows` rows of the last pass, a narrow one, for the
-    /// block to read. With [`NemoState::unread`] at [`Self::UNREAD`] or more
+    /// Leave `rows` rows of the last pass, a narrow one, from its row `from`
+    /// on, for the block to read: `state`'s own. With [`NemoState::unread`] at [`Self::UNREAD`] or more
     /// it has first to [`Self::catch_up`].
     pub fn note(
         &mut self,
         stream: &Arc<CudaStream>,
         state: &mut NemoState,
+        from: usize,
         rows: usize,
     ) -> Res<()> {
         let hidden = self.scratch.get(stream, &self.x.full);
@@ -258,7 +264,7 @@ impl NemoPass {
             return Err(err("more rows unread than are kept"));
         }
         let at = draft.unread * n;
-        Cuda::copy(stream, &hidden, 0, &mut draft.trunk, at, rows * n).map_err(err)?;
+        Cuda::copy(stream, &hidden, from * n, &mut draft.trunk, at, rows * n).map_err(err)?;
         draft.unread += rows;
         Ok(())
     }

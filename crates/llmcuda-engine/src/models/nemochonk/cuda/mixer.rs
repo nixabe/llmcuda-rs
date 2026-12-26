@@ -8,13 +8,16 @@ use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::nemo::{
     Attend, DELTA_KEY, DELTA_STEPS, DELTA_VALUE, DeltaCarried, DeltaGate, DeltaInputs, DeltaKept,
-    DeltaRates, DeltaWeights, HEAD_DIM, INDEX_DIM, INDEX_HEADS, NemoKernels, Q_HEADS,
+    DeltaRates, DeltaRun, DeltaWeights, GEMV_MAX_ROWS, HEAD_DIM, INDEX_DIM, INDEX_HEADS, KeyValue,
+    NemoKernels, Q_HEADS, RowAt,
 };
+use smallvec::SmallVec;
 
 use super::dims::Dims;
 use super::model::{Attention, Recurrent};
+use super::pass::Share;
 use super::scratch::{Layout, Part};
-use super::state::{LayerState, key_value};
+use super::state::LayerState;
 use super::weights::{Input, InputPlan, Products, is_narrow};
 use super::{Res, err};
 use crate::device::cuda::viewslice::subslice;
@@ -141,19 +144,28 @@ impl MixerPlan {
 }
 
 impl MixerPass {
-    /// The recurrence over the pass's rows `x`, from and into `state`.
+    /// The recurrence over the pass's rows `x`, from and into the states of
+    /// `shares`.
     pub(super) fn recurrent(
         &mut self,
         p: &mut Products<'_>,
         w: &Recurrent,
-        state: &mut LayerState,
+        shares: &mut [Share<'_>],
         x: &Input,
         u: &Part<f32>,
         kept: Option<DeltaKept<'_>>,
     ) -> Res<()> {
-        let LayerState::Recurrent { history, state } = state else {
-            return Err(err("a recurrent layer without its state"));
-        };
+        let runs = shares.iter_mut().map(|share| match share.state {
+            LayerState::Recurrent { history, state } => Ok(DeltaRun {
+                of: DeltaCarried {
+                    hist: history,
+                    state,
+                },
+                rows: share.rows,
+            }),
+            LayerState::Attention { .. } => Err(err("a recurrent layer without its state")),
+        });
+        let mut runs: SmallVec<[DeltaRun<'_>; GEMV_MAX_ROWS]> = runs.collect::<Res<_>>()?;
         let (stream, model, rows) = (p.stream, p.model, p.rows);
         let to = &self.recurrent;
         p.run_all(
@@ -190,18 +202,18 @@ impl MixerPass {
             norm: &w.norm,
             eps: model.nemo.rms_eps(),
         };
-        let carried = DeltaCarried {
-            hist: history,
-            state,
-        };
         let heads = model.heads();
         if is_narrow(rows) {
             let planes = Some(&mut self.out.planes);
             k.delta_narrow(
-                stream, projected, rates, weights, gate, carried, kept, None, planes, rows, heads,
+                stream, projected, rates, weights, gate, &mut runs, kept, None, planes, heads,
             )
             .map_err(err)?;
         } else {
+            let alone = runs.pop().filter(|_| runs.is_empty());
+            let carried = alone
+                .ok_or_else(|| err("a wide pass of several sequences"))?
+                .of;
             let (mut mixed, mut read) = (p.get(&to.mixed), p.get(&self.read));
             k.delta(
                 stream, projected, rates, weights, carried, &mut mixed, &mut read, rows, heads,
@@ -223,32 +235,18 @@ impl MixerPass {
         p.run(&w.out, &self.out, u)
     }
 
-    /// Attention of the pass's rows `x`, the first at position `first`,
-    /// which it appends to the caches in `state`.
+    /// Attention of the pass's rows `x`, which it appends to the caches of
+    /// `shares`.
     pub(super) fn attention(
         &mut self,
         p: &mut Products<'_>,
         w: &Attention,
-        state: &mut LayerState,
+        shares: &mut [Share<'_>],
         x: &Input,
         u: &Part<f32>,
-        first: usize,
     ) -> Res<()> {
-        let LayerState::Attention {
-            row,
-            keys,
-            values,
-            index,
-        } = state
-        else {
-            return Err(err("an attention layer without its caches"));
-        };
         let (stream, model, rows) = (p.stream, p.model, p.rows);
         let kernels = &model.nemo_kernels;
-        let kv = key_value(stream, *row, keys, values, index);
-        if first + rows > kv.capacity {
-            return Err(err("a pass past the end of the caches"));
-        }
         let to = &self.attention;
         p.run_all(
             x,
@@ -262,75 +260,44 @@ impl MixerPass {
         )?;
         let q16 = p.get(&to.q16);
         let q16_at = Cuda::address(&*q16, stream).raw();
-        let from = (first * row.bytes()) as u64;
-        // SAFETY: `q16` holds a pass's queries, and the caches rows up to
-        // `first + rows`, checked above; all three are borrowed for this
-        // sequence alone, on the one stream.
-        unsafe {
-            kernels.put16(stream, &p.get(&to.q), q16_at, rows * OUT_WIDTH)?;
-            kernels.append(stream, &p.get(&to.k), *row, kv.keys + from, rows)?;
-            kernels.append(stream, &p.get(&to.v), *row, kv.values + from, rows)?;
-        }
-        // SAFETY: rows of the cache below its capacity, checked above; the
-        // view is gone before the cache is used again.
-        let mut into = unsafe { subslice(stream, index, first * INDEX_DIM, rows * INDEX_DIM) };
-        let eps = model.nemo.layer_norm_eps();
-        let norm = &w.index_k_norm;
-        kernels.layer_norm(
-            stream,
-            &p.get(&to.index_k),
-            &norm.weight,
-            &norm.bias,
-            Some(&mut into),
-            None,
-            rows,
-            INDEX_DIM,
-            eps,
-        )?;
-        let at = Attend {
-            first,
-            rows,
-            budget: model.budget(),
-        };
-        if at.dense_rows() < rows {
-            self.select(p, w, x, kv.index, at)?;
+        // SAFETY: `q16` holds a pass's queries, and is borrowed to its last
+        // use below.
+        unsafe { kernels.put16(stream, &p.get(&to.q), q16_at, rows * OUT_WIDTH) }?;
+        let read = Reads::append(p, w, shares, to)?;
+        let budget = model.budget();
+        if read.listed(budget) {
+            self.select(p, w, x, &read)?;
         }
         let scale = 1.0 / (HEAD_DIM as f32).sqrt();
-        let mut read = p.get(&self.read);
-        // SAFETY: the caches hold `first + rows` positions, just written,
-        // and `select` lists positions before each row's own.
+        let mut out = p.get(&self.read);
+        let mut splits = p.get(&self.attention.splits);
+        let sel = &self.selected;
+        // SAFETY: the caches hold every row's position and those before it,
+        // the pass's own just written, and `select` lists positions before
+        // each row's own.
         unsafe {
-            kernels.attend(
-                stream,
-                &q16,
-                kv,
-                &self.selected,
-                &mut read,
-                &mut p.get(&self.attention.splits),
-                at,
-                scale,
-            )
+            match &read {
+                Reads::One(kv, at) => {
+                    kernels.attend(stream, &q16, *kv, sel, &mut out, &mut splits, *at, scale)
+                }
+                Reads::Each(of) => {
+                    kernels.attend_each(stream, &q16, of, sel, &mut out, &mut splits, budget, scale)
+                }
+            }
         }?;
         if is_narrow(rows) {
-            kernels.quantize(stream, &read, &mut self.out.planes, rows, OUT_WIDTH)?;
+            kernels.quantize(stream, &out, &mut self.out.planes, rows, OUT_WIDTH)?;
         } else {
             let to = Cuda::address(&*p.get(&self.out.half), stream).raw();
             // SAFETY: `out` holds a pass of such rows, and nothing else
             // uses it until the product below.
-            unsafe { kernels.put16(stream, &read, to, rows * OUT_WIDTH) }?;
+            unsafe { kernels.put16(stream, &out, to, rows * OUT_WIDTH) }?;
         }
         p.run(&w.out, &self.out, u)
     }
 
     /// The positions each row past the budget reads.
-    fn select(
-        &mut self,
-        p: &mut Products<'_>,
-        w: &Attention,
-        x: &Input,
-        index: u64,
-        at: Attend,
-    ) -> Res<()> {
+    fn select(&mut self, p: &mut Products<'_>, w: &Attention, x: &Input, read: &Reads) -> Res<()> {
         let (stream, model, rows) = (p.stream, p.model, p.rows);
         let kernels = &model.nemo_kernels;
         let norm = &w.index_q_norm;
@@ -353,23 +320,107 @@ impl MixerPass {
         let to = &self.attention;
         p.run(&w.index_q, &self.index_in, &to.index_q)?;
         let scale = 1.0 / ((INDEX_HEADS * INDEX_DIM) as f32).sqrt();
-        // SAFETY: `index` is this sequence's index keys, written up to
-        // `at.first + at.rows` by the caller.
+        let (q, weight, mut scores) = (
+            p.get(&to.index_q),
+            p.get(&to.index_weight),
+            p.get(&to.scores),
+        );
+        let (scores, pick, sel) = (&mut scores, &mut self.pick, &mut self.selected);
+        // SAFETY: every row's sequence has its index keys up to the row's
+        // own, which the caller wrote.
         unsafe {
-            kernels.select(
-                stream,
-                &p.get(&to.index_q),
-                // The indexer's input, which its product has read.
-                &mut half,
-                &p.get(&to.index_weight),
-                index,
-                &mut p.get(&to.scores),
-                &mut self.pick,
-                &mut self.selected,
-                at,
-                scale,
-            )
+            match read {
+                Reads::One(kv, at) => {
+                    // The indexer's input, which its product has read.
+                    let q16 = &mut half;
+                    kernels.select(stream, &q, q16, &weight, *kv, scores, pick, sel, *at, scale)
+                }
+                Reads::Each(of) => {
+                    let budget = model.budget();
+                    kernels.select_each(stream, &q, &weight, of, scores, pick, sel, budget, scale)
+                }
+            }
         }
         .map_err(err)
+    }
+}
+
+/// The caches an attention reads, the pass's own rows in them.
+enum Reads {
+    /// Of a wide pass: one sequence's.
+    One(KeyValue, Attend),
+    /// Of a narrow one: each row's.
+    Each(SmallVec<[RowAt; GEMV_MAX_ROWS]>),
+}
+
+impl Reads {
+    /// Write the keys, the values and the index keys of a pass, which `from`
+    /// has, at the ends of the caches of `shares`.
+    fn append(
+        p: &Products<'_>,
+        w: &Attention,
+        shares: &mut [Share<'_>],
+        from: &AttentionParts,
+    ) -> Res<Self> {
+        let (stream, model, rows) = (p.stream, p.model, p.rows);
+        let kernels = &model.nemo_kernels;
+        let (k, v, index_k) = (p.get(&from.k), p.get(&from.v), p.get(&from.index_k));
+        let (norm, eps) = (&w.index_k_norm, model.nemo.layer_norm_eps());
+        if is_narrow(rows) {
+            let mut each = SmallVec::new();
+            for share in shares {
+                let kv = share.state.key_value(stream)?;
+                each.extend((share.first..share.first + share.rows).map(|at| RowAt { kv, at }));
+            }
+            // SAFETY: the caches are the shares' own, borrowed for this
+            // sequence of launches on the one stream; the kernels check each
+            // position against its cache's capacity.
+            unsafe {
+                kernels.append_each(stream, &k, &v, &each)?;
+                kernels.index_each(stream, &index_k, &norm.weight, &norm.bias, &each, eps)?;
+            }
+            return Ok(Self::Each(each));
+        }
+        let [Share { state, first, .. }] = shares else {
+            return Err(err("a wide pass of several sequences"));
+        };
+        let (kv, first) = (state.key_value(stream)?, *first);
+        if first + rows > kv.capacity {
+            return Err(err("a pass past the end of the caches"));
+        }
+        let at = (first * kv.row.bytes()) as u64;
+        // SAFETY: the caches hold rows up to `first + rows`, checked above,
+        // and are borrowed for this sequence of launches on the one stream.
+        unsafe {
+            kernels.append(stream, &k, kv.row, kv.keys + at, rows)?;
+            kernels.append(stream, &v, kv.row, kv.values + at, rows)?;
+        }
+        let LayerState::Attention { index, .. } = &mut **state else {
+            return Err(err("an attention layer without its caches"));
+        };
+        // SAFETY: rows of the cache below its capacity, checked above; the
+        // view is gone before the cache is used again.
+        let mut into = unsafe { subslice(stream, index, first * INDEX_DIM, rows * INDEX_DIM) };
+        let (weight, bias, to) = (&norm.weight, &norm.bias, Some(&mut *into));
+        kernels.layer_norm(
+            stream, &index_k, weight, bias, to, None, rows, INDEX_DIM, eps,
+        )?;
+        let budget = model.budget();
+        Ok(Self::One(
+            kv,
+            Attend {
+                first,
+                rows,
+                budget,
+            },
+        ))
+    }
+
+    /// Whether a row has more than `budget` positions to read.
+    fn listed(&self, budget: usize) -> bool {
+        match self {
+            Self::One(_, at) => at.dense_rows() < at.rows,
+            Self::Each(rows) => rows.iter().any(|row| row.at + 1 > budget),
+        }
     }
 }

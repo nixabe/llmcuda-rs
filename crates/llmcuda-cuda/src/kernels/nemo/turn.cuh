@@ -4,29 +4,46 @@
 // same order of every sum: the state, the history and the output are their
 // bits.
 //
-// A block has a head. Its first six warps convolve a row, and leave it in
+// A pass's rows are one sequence's, or those of up to four, one's after the
+// other's: a block has a head of one sequence, and walks down its rows alone.
+// So sequences run beside each other, and a row's bits are the ones it has
+// without the others.
+//
+// The first six warps of a block convolve a row, and leave it in
 // shared memory, where all eight read it: each corrects ND_COLS columns of
 // the state, which it holds from the first row to the last, and takes the
 // keys' products for itself rather than wait for another's. The first warp
 // norms what the query read.
 //
 // `kept`, if any, takes the history and then the state as they are after each
-// row but the last, `apart` floats from one row's to the next: where a drafted
-// row may turn out not to stand.
+// row but a sequence's last, `apart` floats from one row's of the pass to the
+// next: where a drafted row may turn out not to stand.
 // `gate` `[rows][heads][ND_V]`, `norm` `[heads][ND_V]`; the output as
-// `nemo_gated_norm`'s. grid: (heads).
+// `nemo_gated_norm`'s. grid: (heads, sequences).
+//
+// What each sequence of a pass carries, as addresses to add to a null `mem`
+// (`NemoRows` says why), and the row its own end before. Mirrors `RunsArg` of
+// `delta.rs`.
+struct NdRuns {
+    unsigned long long hist[4], state[4];
+    int end[4];
+};
 extern "C" __global__ void __launch_bounds__(256) nemo_turn(
     const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
-    const float* __restrict__ weight, float* __restrict__ hist, const float* __restrict__ alpha,
-    const float* __restrict__ beta, const float* __restrict__ dt, const float* __restrict__ a,
-    float* __restrict__ state, const float* __restrict__ gate, const float* __restrict__ norm,
-    float* __restrict__ o32, MUSE_Q22_PARAMS, int heads, int rows, float floor, float eps,
-    float* __restrict__ kept, long long apart) {
+    const float* __restrict__ weight, char* __restrict__ mem, NdRuns of,
+    const float* __restrict__ alpha, const float* __restrict__ beta,
+    const float* __restrict__ dt, const float* __restrict__ a, const float* __restrict__ gate,
+    const float* __restrict__ norm, float* __restrict__ o32, MUSE_Q22_PARAMS, int heads,
+    float floor, float eps, float* __restrict__ kept, long long apart) {
     __shared__ __align__(16) float rec[ND_REC];
     __shared__ __align__(16) float4 rates;
     __shared__ float seen[ND_V];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, head = blockIdx.x;
     const int team = lane / ND_TEAM, first = warp * ND_COLS, col = first + team;
+    const int run = blockIdx.y, from = run ? nemo_of(of.end, run - 1) : 0;
+    const int end = nemo_of(of.end, run);
+    float* hist = (float*)(mem + nemo_of(of.hist, run));
+    float* state = (float*)(mem + nemo_of(of.state, run));
     NdLane my;
     const bool taps = warp <= 5 && my.of(q, k, v, heads, head, warp, lane);
     float4 w0, w1, w2, w3, x0, x1, x2;
@@ -41,7 +58,7 @@ extern "C" __global__ void __launch_bounds__(256) nemo_turn(
     float4 s[ND_COLS];
 #pragma unroll
     for (int c = 0; c < ND_COLS; ++c) s[c] = st[(c ^ team) * (ND_K / 4)];
-    for (int r = 0; r < rows; ++r) {
+    for (int r = from; r < end; ++r) {
         if (taps) {
             const float4 x3 = *(const float4*)(my.src + (long long)r * my.width + my.c);
             float4 y =
@@ -82,7 +99,7 @@ extern "C" __global__ void __launch_bounds__(256) nemo_turn(
                 MUSE_Q22_PUT(at + 32 * j, y[j]);
             }
         }
-        if (kept && r + 1 < rows) {
+        if (kept && r + 1 < end) {
             float* after = kept + (long long)r * apart;
             if (taps) {
                 float4* h = (float4*)(after + my.ch);

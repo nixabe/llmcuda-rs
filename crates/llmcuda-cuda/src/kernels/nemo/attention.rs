@@ -2,9 +2,11 @@
 
 use std::sync::Arc;
 
+use cudarc::driver::DeviceRepr;
 use llmcuda_backend::{Backend, KernelLaunch, PushArg};
 
 use super::super::inkling::{InklingError, cfg, need};
+use super::each::RowAt;
 use super::kernels::NemoKernels;
 use super::products::GEMV_MAX_ROWS;
 use super::rows::MAX_ROW;
@@ -29,7 +31,7 @@ const PICK_SPLITS: usize = 288;
 /// The fewest scores worth a block.
 const PICK_SPLIT_LEAST: usize = 1024;
 /// Words a row is picked with. Mirrors `NS_STATE`.
-const PICK_WORDS: usize = 4 + (1 << 11) + 2 * PICK_SPLITS;
+pub(super) const PICK_WORDS: usize = 4 + (1 << 11) + 2 * PICK_SPLITS;
 
 /// How a cache of keys or of values holds a row of [`HEAD_DIM`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +80,19 @@ impl Attend {
         self.budget.saturating_sub(self.first).min(self.rows)
     }
 }
+
+/// How many scores each row of a tile picks among: `first` the first row's
+/// and one more each after it, or `own` where that is zero. `NsSeen` of
+/// `select.cuh`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Seen {
+    pub(super) first: i32,
+    pub(super) own: [i32; GEMV_MAX_ROWS],
+}
+
+// SAFETY: `repr(C)`, with the field order and sizes of `select.cuh`'s.
+unsafe impl DeviceRepr for Seen {}
 
 impl NemoKernels {
     /// `(x - mean) / sqrt(var + eps) * w + b` a row of `[rows][n]`, into
@@ -195,16 +210,17 @@ impl NemoKernels {
     ///
     /// `q` is `[rows][4][128]`, `w` `[rows][4]`, to be scaled by `scale`.
     /// More than [`GEMV_MAX_ROWS`] rows are scored on the tensor cores, from
-    /// queries rounded to binary16 in `q16`, as long as `q`; fewer in fp32,
-    /// each row's scores the same whatever rows are beside it.
+    /// queries rounded to binary16 in `q16`, as long as `q`; fewer as
+    /// [`Self::select_each`] does, each row's scores the same whatever rows
+    /// are beside it.
     /// The rows go through `scores` as many at a time as fit: it needs room
     /// for one row of every position. `work` is [`Self::pick_workspace`]
     /// words, zero before its first use and otherwise left alone.
     ///
     /// # Safety
     ///
-    /// `index` must be the address of `at.first + at.rows` binary16 rows of
-    /// 128 on `stream`'s device.
+    /// `kv.index` must be the address of `at.first + at.rows` binary16 rows
+    /// of 128 on `stream`'s device.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn select(
         &self,
@@ -212,13 +228,31 @@ impl NemoKernels {
         q: &CudaSlice<f32>,
         q16: &mut CudaSlice<u16>,
         w: &CudaSlice<f32>,
-        index: u64,
+        kv: KeyValue,
         scores: &mut CudaSlice<f32>,
         work: &mut CudaSlice<u32>,
         sel: &mut CudaSlice<i32>,
         at: Attend,
         scale: f32,
     ) -> Result<(), InklingError> {
+        if at.rows <= GEMV_MAX_ROWS {
+            let rows = RowAt::of(kv, at);
+            let budget = at.budget;
+            // SAFETY: the caller's, for each row.
+            return unsafe {
+                self.select_each(
+                    stream,
+                    q,
+                    w,
+                    &rows[..at.rows],
+                    scores,
+                    work,
+                    sel,
+                    budget,
+                    scale,
+                )
+            };
+        }
         need("select q", q.len(), at.rows * INDEX_HEADS * INDEX_DIM)?;
         need("select w", w.len(), at.rows * INDEX_HEADS)?;
         need("select sel", sel.len(), at.rows * at.budget)?;
@@ -231,70 +265,65 @@ impl NemoKernels {
         need("select work", work.len(), PICK_WORDS)?;
         let tile = (scores.len() / stride).min(work.len() / PICK_WORDS);
         let stride_i = stride as i32;
-        let wide = at.rows > GEMV_MAX_ROWS;
-        if wide {
-            let count = at.rows * INDEX_HEADS * INDEX_DIM;
-            need("select q16", q16.len(), count)?;
-            let to = Cuda::address(&*q16, stream).raw();
-            // SAFETY: `q16` has the room, and is this call's.
-            unsafe { self.put16(stream, q, to, count) }?;
-            if Self::is_deep(at) && scores.len() >= Self::DEEP_LIST {
-                // SAFETY: the caller's, for `index`.
-                return unsafe { self.select_deep(stream, q16, w, index, scores, sel, at, scale) };
-            }
+        let count = at.rows * INDEX_HEADS * INDEX_DIM;
+        need("select q16", q16.len(), count)?;
+        let to = Cuda::address(&*q16, stream).raw();
+        // SAFETY: `q16` has the room, and is this call's.
+        unsafe { self.put16(stream, q, to, count) }?;
+        let index = kv.index;
+        if Self::is_deep(at) && scores.len() >= Self::DEEP_LIST {
+            // SAFETY: the caller's, for `index`.
+            return unsafe { self.select_deep(stream, q16, w, index, scores, sel, at, scale) };
         }
         while row < at.rows {
             let rows = tile.min(at.rows - row);
-            let visible = (at.first + row + 1) as i32;
-            let from = row * INDEX_HEADS * INDEX_DIM;
+            let seen = Seen {
+                first: (at.first + row + 1) as i32,
+                own: [0; GEMV_MAX_ROWS],
+            };
+            let rows_i = rows as i32;
+            let qa = to + (2 * row * INDEX_HEADS * INDEX_DIM) as u64;
             let wa = Cuda::address(w, stream).raw() + (4 * row * INDEX_HEADS) as u64;
             let sa = Cuda::address(&*sel, stream).raw() + (4 * row * at.budget) as u64;
-            let (qa, kernel, counted, grid) = if wide {
-                let qa = Cuda::address(&*q16, stream).raw() + 2 * from as u64;
-                let grid = (rows.div_ceil(32), stride.div_ceil(128), 1);
-                (qa, &self.score_wide, rows as i32, cfg(grid, 512, 0))
-            } else {
-                let qa = Cuda::address(q, stream).raw() + 4 * from as u64;
-                let grid = (stride.div_ceil(256), rows, 1);
-                (qa, &self.score, visible, cfg(grid, 256, 0))
-            };
-            let mut l = Cuda::launch(stream, kernel);
+            let grid = (rows.div_ceil(32), stride.div_ceil(128), 1);
+            let mut l = Cuda::launch(stream, &self.score_wide);
             l.arg(&qa)
                 .arg(&wa)
                 .arg(&index)
                 .arg(&mut *scores)
-                .arg(&counted)
+                .arg(&rows_i)
                 .arg(&stride_i)
                 .arg(&scale);
             // SAFETY: keys below `stride`, which the caller vouches `index`
             // holds, and scores below it of rows below `rows`; the queries
             // and weights hold the rows from `row`, checked above, and are
             // borrowed to here.
-            unsafe { l.launch(grid) }?;
+            unsafe { l.launch(cfg(grid, 512, 0)) }?;
             // SAFETY: `sel` holds `rows` rows of `budget` at `sa`, checked
             // above, and `scores` a tile of `rows`.
-            unsafe { self.pick(stream, scores, work, sa, rows, visible, stride, at.budget) }?;
+            unsafe { self.pick(stream, scores, work, sa, rows, seen, stride, at.budget) }?;
             row += rows;
         }
         Ok(())
     }
 
-    /// The best `budget` of the first `visible + r` of each row `r` of
-    /// `scores` `[rows][stride]`, into `[rows][budget]` at `sel`.
+    /// The best `budget` of the first scores of each row of `scores`
+    /// `[rows][stride]`, as many as `seen` says, into `[rows][budget]` at
+    /// `sel`. A row that sees none keeps what it has there.
     ///
     /// # Safety
     ///
-    /// `sel` must have that room, `visible` must be past `budget`, and
-    /// `scores` and `work` must hold `rows` rows each.
+    /// `sel` must have that room, a row must see more than `budget` or none,
+    /// and `scores` and `work` must hold `rows` rows each.
     #[allow(clippy::too_many_arguments)]
-    unsafe fn pick(
+    pub(super) unsafe fn pick(
         &self,
         stream: &Arc<CudaStream>,
         scores: &CudaSlice<f32>,
         work: &mut CudaSlice<u32>,
         sel: u64,
         rows: usize,
-        visible: i32,
+        seen: Seen,
         stride: usize,
         budget: usize,
     ) -> Result<(), InklingError> {
@@ -305,7 +334,7 @@ impl NemoKernels {
             let mut l = Cuda::launch(stream, &self.pick_digit);
             l.arg(scores)
                 .arg(&mut *work)
-                .arg(&visible)
+                .value(&seen)
                 .arg(&stride)
                 .arg(&shift);
             // SAFETY: a block a split of a row's scores, which reads those
@@ -318,14 +347,14 @@ impl NemoKernels {
             unsafe { l.launch(cfg((rows, 1, 1), 256, 0)) }?;
         }
         let mut l = Cuda::launch(stream, &self.pick_count);
-        l.arg(scores).arg(&mut *work).arg(&visible).arg(&stride);
+        l.arg(scores).arg(&mut *work).value(&seen).arg(&stride);
         // SAFETY: as the digits', two words a split.
         unsafe { l.launch(by_split) }?;
         let mut l = Cuda::launch(stream, &self.pick_write);
         l.arg(scores)
             .arg(&*work)
             .arg(&sel)
-            .arg(&visible)
+            .value(&seen)
             .arg(&stride)
             .arg(&budget);
         // SAFETY: the splits' counts, just made, put `budget` picks a row
@@ -345,8 +374,13 @@ impl NemoKernels {
     /// at most [`GEMV_MAX_ROWS`] these are the last row's, and a row before
     /// it takes no more than it would alone.
     pub fn attention_splits(at: Attend) -> usize {
-        let keys = (at.first + at.rows).min(at.budget);
-        (144 / at.rows.max(GEMV_MAX_ROWS)).clamp(1, keys.div_ceil(WINDOW).div_ceil(4).max(1))
+        Self::splits_for((at.first + at.rows).min(at.budget), at.rows)
+    }
+
+    /// The same for a pass of `rows` rows of which none reads more than
+    /// `keys`.
+    pub(super) fn splits_for(keys: usize, rows: usize) -> usize {
+        (144 / rows.max(GEMV_MAX_ROWS)).clamp(1, keys.div_ceil(WINDOW).div_ceil(4).max(1))
     }
 
     /// Floats of the splits' sums that [`Self::attend`] needs for up to
@@ -359,8 +393,9 @@ impl NemoKernels {
     /// `softmax(q k^T * scale) v` for `at.rows` rows of [`Q_HEADS`] queries
     /// `[rows][16][256]`, binary16, over the positions `sel` lists (every
     /// one for the rows within the budget), into `out` `[rows][16][256]`. In
-    /// a pass of at most [`GEMV_MAX_ROWS`] a row's bits are those of a pass
-    /// of that row alone.
+    /// a pass of at most [`GEMV_MAX_ROWS`], which goes through
+    /// [`Self::attend_each`], a row's bits are those of a pass of that row
+    /// alone.
     ///
     /// # Safety
     ///
@@ -378,6 +413,14 @@ impl NemoKernels {
         at: Attend,
         scale: f32,
     ) -> Result<(), InklingError> {
+        if (1..=GEMV_MAX_ROWS).contains(&at.rows) {
+            let rows = RowAt::of(kv, at);
+            let budget = at.budget;
+            // SAFETY: the caller's, for each row.
+            return unsafe {
+                self.attend_each(stream, q, &rows[..at.rows], sel, out, part, budget, scale)
+            };
+        }
         let row = Q_HEADS * HEAD_DIM;
         need("attend q", q.len(), at.rows * row)?;
         need("attend out", out.len(), at.rows * row)?;
@@ -394,7 +437,6 @@ impl NemoKernels {
             need("attend workspace", part.len(), sums)?;
         }
         let (first, budget, splits_i) = (at.first as i32, at.budget as i32, splits as i32);
-        let alone = i32::from(at.rows <= GEMV_MAX_ROWS);
         let kernel = match kv.row {
             CacheRow::F16 => &self.attn,
             CacheRow::Q8_0 => &self.attn_q8,
@@ -408,15 +450,13 @@ impl NemoKernels {
             .arg(&mut *part)
             .arg(&first)
             .arg(&budget)
-            .arg(&scale)
-            .arg(&alone);
+            .arg(&scale);
         // SAFETY: a block a split of a row; the caller vouches for the
         // caches and the lists, and the rest is checked above.
         unsafe { l.launch(cfg((splits, at.rows, 1), 64, 0)) }?;
         if splits > 1 {
             let mut l = Cuda::launch(stream, &self.attn_combine);
             l.arg(&*part).arg(&mut *out).arg(&splits_i);
-            l.arg(&first).arg(&budget).arg(&alone);
             // SAFETY: a block a head of a row over the sums just launched.
             unsafe { l.launch(cfg((Q_HEADS, at.rows, 1), HEAD_DIM as u32, 0)) }?;
         }

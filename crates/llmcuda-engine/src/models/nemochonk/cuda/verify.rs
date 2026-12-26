@@ -14,7 +14,7 @@ use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::nemo::{DeltaKept, GEMV_MAX_ROWS, SURE_PART, SurePart, surest};
 
 use super::model::NemoModel;
-use super::pass::NemoPass;
+use super::pass::{NemoPass, Turn};
 use super::state::{NemoCheckpoint, NemoState};
 use super::weights::is_narrow;
 use super::{Res, err};
@@ -76,7 +76,9 @@ impl NemoPass {
         if self.drafts.is_none() || !is_narrow(tokens.len()) {
             return Err(err("a pass that keeps no rows' states"));
         }
-        self.advance(stream, model, state, tokens, &[], tokens.len(), None, true)
+        let rows = tokens.len();
+        let turns = &mut [Turn { state, rows }];
+        self.advance(stream, model, turns, tokens, &[], rows, None, true)
     }
 
     /// Of the `rows` of the last pass, a [`Self::verify`] of `state`, only

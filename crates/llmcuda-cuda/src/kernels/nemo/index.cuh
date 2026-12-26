@@ -5,18 +5,20 @@
 #define NI_DIM 128
 #define NI_HEADS 4
 
-// (x - mean) / sqrt(var + eps) * w + b a row, into binary16 and/or fp32.
-extern "C" __global__ void __launch_bounds__(NEMO_THREADS) nemo_layer_norm(
-    const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ b,
-    unsigned short* __restrict__ o16, float* __restrict__ o32, int n, float eps) {
-    __shared__ float scratch[NEMO_WARPS];
-    const long long base = (long long)blockIdx.x * n;
+// (x - mean) / sqrt(var + eps) * w + b of a block's row `x`, into binary16
+// and/or fp32.
+__device__ __forceinline__ void ni_layer_norm(const float* __restrict__ x,
+                                              const float* __restrict__ w,
+                                              const float* __restrict__ b,
+                                              unsigned short* __restrict__ o16,
+                                              float* __restrict__ o32, int n, float eps,
+                                              float* scratch) {
     float v[NEMO_PER];
     float s = 0.0f;
 #pragma unroll
     for (int i = 0; i < NEMO_PER; ++i) {
         const int e = threadIdx.x + i * NEMO_THREADS;
-        v[i] = e < n ? x[base + e] : 0.0f;
+        v[i] = e < n ? x[e] : 0.0f;
         s += v[i];
     }
     const float mean = nemo_block_sum(s, scratch) / (float)n;
@@ -33,9 +35,27 @@ extern "C" __global__ void __launch_bounds__(NEMO_THREADS) nemo_layer_norm(
         const int e = threadIdx.x + i * NEMO_THREADS;
         if (e >= n) continue;
         const float y = v[i] * scale * w[e] + b[e];
-        if (o16) o16[base + e] = muse_f2h(y);
-        if (o32) o32[base + e] = y;
+        if (o16) o16[e] = muse_f2h(y);
+        if (o32) o32[e] = y;
     }
+}
+extern "C" __global__ void __launch_bounds__(NEMO_THREADS) nemo_layer_norm(
+    const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ b,
+    unsigned short* __restrict__ o16, float* __restrict__ o32, int n, float eps) {
+    __shared__ float scratch[NEMO_WARPS];
+    const long long at = (long long)blockIdx.x * n;
+    ni_layer_norm(x + at, w, b, o16 ? o16 + at : o16, o32 ? o32 + at : o32, n, eps, scratch);
+}
+// The index key of each row of a narrow pass at the end of its own cache.
+extern "C" __global__ void __launch_bounds__(NEMO_THREADS) nemo_index_each(
+    const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ b,
+    char* __restrict__ mem, NemoRows of, float eps) {
+    __shared__ float scratch[NEMO_WARPS];
+    const int row = blockIdx.x;
+    unsigned short* to =
+        (unsigned short*)(mem + nemo_of(of.index, row)) +
+        (long long)(nemo_of(of.seen, row) - 1) * NI_DIM;
+    ni_layer_norm(x + row * NI_DIM, w, b, to, 0, NI_DIM, eps, scratch);
 }
 
 // `y = half(x)`: rows into a cache, or a contraction's operand.
@@ -46,20 +66,22 @@ extern "C" __global__ void nemo_put16(const float* __restrict__ x, unsigned shor
 }
 
 // scores[r][j] = sum_h max(q[r][h] . keys[j], 0) * w[r][h] * scale for the
-// positions `j < visible + r` row `r` may read. `q` is `[rows][NI_HEADS]
-// [NI_DIM]`, `keys` `[..][NI_DIM]` binary16, a row of scores `stride` long.
-// A thread a key. grid: (ceil((visible + rows - 1) / 256), rows).
+// rows `r` of a narrow pass and the positions `j < of.seen[r]` of its own
+// `[..][NI_DIM]` binary16 keys: none for a row that reads every position.
+// `q` is `[rows][NI_HEADS][NI_DIM]`, a row of scores `stride` long.
+// A thread a key. grid: (ceil(stride / 256), rows).
 extern "C" __global__ void __launch_bounds__(256) nemo_score(
-    const float* __restrict__ q, const float* __restrict__ w,
-    const unsigned short* __restrict__ keys, float* __restrict__ scores, int visible, int stride,
-    float scale) {
+    const float* __restrict__ q, const float* __restrict__ w, const char* __restrict__ mem,
+    NemoRows of, float* __restrict__ scores, int stride, float scale) {
     __shared__ __align__(16) float qs[NI_HEADS * NI_DIM];
     const int row = blockIdx.y, tid = threadIdx.x;
     const long long j = (long long)blockIdx.x * 256 + tid;
     const float* qr = q + (long long)row * NI_HEADS * NI_DIM;
     if (tid < NI_HEADS * NI_DIM / 4) ((float4*)qs)[tid] = ((const float4*)qr)[tid];
     __syncthreads();
-    if (j >= visible + row) return;
+    if (j >= nemo_of(of.seen, row)) return;
+    const unsigned short* __restrict__ keys =
+        (const unsigned short*)(mem + nemo_of(of.index, row));
     float dot[NI_HEADS] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (int d = 0; d < NI_DIM; d += 8) {
         const uint4 v = *(const uint4*)(keys + j * NI_DIM + d);

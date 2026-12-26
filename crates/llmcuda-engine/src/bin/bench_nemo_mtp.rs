@@ -325,7 +325,7 @@ impl Rig {
             let right = text[at + 1..].iter().zip(&chosen);
             let kept = right.take_while(|(a, b)| a == b).count();
             if let Some((_, costs)) = &mut way {
-                self.pass.note(&self.stream, &mut self.state, 1 + kept)?;
+                self.pass.note(&self.stream, &mut self.state, 0, 1 + kept)?;
                 self.pass
                     .stand(&self.stream, &mut self.state, rows, 1 + kept)?;
                 let step = Step {
@@ -383,7 +383,7 @@ impl Rig {
             let last = &text[text.len() - 1..];
             self.pass.run(stream, model, state, last, 1, None)?;
             let next = self.pass.greedy(stream, model, 1)?[0] as u32;
-            self.pass.note(stream, state, 1)?;
+            self.pass.note(stream, state, 0, 1)?;
             text.push(*given.get(text.len() - prompt.len()).unwrap_or(&next));
         }
         // The first token of the text is the prompt's last pass's, and the

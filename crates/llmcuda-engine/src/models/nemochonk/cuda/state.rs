@@ -181,6 +181,26 @@ impl LayerState {
         }
     }
 
+    /// An attention layer's caches as the kernels take them.
+    pub(super) fn key_value(&self, stream: &Arc<CudaStream>) -> Res<KeyValue> {
+        let Self::Attention {
+            row,
+            keys,
+            values,
+            index,
+        } = self
+        else {
+            return Err(err("an attention layer without its caches"));
+        };
+        Ok(KeyValue {
+            row: *row,
+            keys: Cuda::address(keys, stream).raw(),
+            values: Cuda::address(values, stream).raw(),
+            index: Cuda::address(index, stream).raw(),
+            capacity: keys.len() / row.bytes(),
+        })
+    }
+
     fn attention(stream: &Arc<CudaStream>, row: CacheRow, capacity: usize) -> Res<Self> {
         let rows = || Cuda::alloc_zeros::<u8>(stream, capacity * row.bytes()).map_err(err);
         Ok(Self::Attention {
@@ -354,22 +374,5 @@ impl SequenceSave for NemoState {
 impl Saved for NemoCheckpoint {
     fn position(&self) -> usize {
         self.position
-    }
-}
-
-/// An attention layer's caches as the kernels take them.
-pub(super) fn key_value(
-    stream: &Arc<CudaStream>,
-    row: CacheRow,
-    keys: &CudaSlice<u8>,
-    values: &CudaSlice<u8>,
-    index: &CudaSlice<u16>,
-) -> KeyValue {
-    KeyValue {
-        row,
-        keys: Cuda::address(keys, stream).raw(),
-        values: Cuda::address(values, stream).raw(),
-        index: Cuda::address(index, stream).raw(),
-        capacity: keys.len() / row.bytes(),
     }
 }

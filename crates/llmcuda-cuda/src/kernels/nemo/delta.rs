@@ -3,11 +3,14 @@
 
 use std::sync::Arc;
 
+use cudarc::driver::DeviceRepr;
 use llmcuda_backend::{Backend, KernelLaunch, PushArg};
 
 use super::super::inkling::{InklingError, cfg, need};
 use super::super::muse::{Act22, need_planes, push_planes};
+use super::each::NOWHERE;
 use super::kernels::NemoKernels;
+use super::products::GEMV_MAX_ROWS;
 use super::rows::address;
 use crate::dev::{Cuda, CudaSlice, CudaStream};
 
@@ -39,8 +42,28 @@ pub struct DeltaCarried<'a> {
     pub state: &'a mut CudaSlice<f32>,
 }
 
-/// Where a narrow pass leaves what is carried as it is after each row but the
-/// last: the history and then the state of row `r` at `at + r * apart` of
+/// One sequence's rows of a narrow pass, which follow each other, and what it
+/// carries from one to the next.
+pub struct DeltaRun<'a> {
+    pub of: DeltaCarried<'a>,
+    pub rows: usize,
+}
+
+/// `NdRuns` of `turn.cuh`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct RunsArg {
+    hist: [u64; GEMV_MAX_ROWS],
+    state: [u64; GEMV_MAX_ROWS],
+    end: [i32; GEMV_MAX_ROWS],
+}
+
+// SAFETY: `repr(C)`, with the field order and sizes of `turn.cuh`'s
+// `NdRuns`, whose addresses are 64-bit.
+unsafe impl DeviceRepr for RunsArg {}
+
+/// Where a narrow pass leaves what is carried as it is after each row but a
+/// sequence's last: the history and then the state of row `r` at `at + r * apart` of
 /// `floats`.
 pub struct DeltaKept<'a> {
     pub floats: &'a mut CudaSlice<f32>,
@@ -104,11 +127,18 @@ impl DeltaGate<'_> {
     }
 }
 
+impl DeltaCarried<'_> {
+    fn check(&self, heads: usize) -> Result<(), InklingError> {
+        need("delta history", self.hist.len(), 3 * heads * DELTA_RECORD)?;
+        let state = heads * DELTA_KEY * DELTA_VALUE;
+        need("delta state", self.state.len(), state)
+    }
+}
+
 fn check(
     x: DeltaInputs<'_>,
     r: DeltaRates<'_>,
     w: DeltaWeights<'_>,
-    of: &DeltaCarried<'_>,
     rows: usize,
     heads: usize,
 ) -> Result<(), InklingError> {
@@ -118,13 +148,7 @@ fn check(
     need("delta dt", w.dt.len(), heads)?;
     need("delta a", w.a.len(), heads)?;
     need("delta alpha", r.alpha.len(), rows * heads)?;
-    need("delta beta", r.beta.len(), rows * heads * DELTA_STEPS)?;
-    need("delta history", of.hist.len(), 3 * channels)?;
-    need(
-        "delta state",
-        of.state.len(),
-        heads * DELTA_KEY * DELTA_VALUE,
-    )
+    need("delta beta", r.beta.len(), rows * heads * DELTA_STEPS)
 }
 
 impl NemoKernels {
@@ -157,7 +181,8 @@ impl NemoKernels {
         heads: usize,
     ) -> Result<(), InklingError> {
         let channels = heads * DELTA_RECORD;
-        check(x, r, w, &of, rows, heads)?;
+        check(x, r, w, rows, heads)?;
+        of.check(heads)?;
         let DeltaCarried { hist, state } = of;
         need(
             "delta mixed",
@@ -254,7 +279,8 @@ impl NemoKernels {
 
     /// [`Self::delta`] and [`Self::gated_norm`] in one launch, the same bits,
     /// for a pass so narrow that each of their four is over before the next
-    /// has begun; and `kept`, what it carries after each row.
+    /// has begun, of the rows of one sequence or of several, `runs`, one's
+    /// after the other's; and `kept`, what is carried after each row.
     #[allow(clippy::too_many_arguments)]
     pub fn delta_narrow(
         &self,
@@ -263,14 +289,24 @@ impl NemoKernels {
         r: DeltaRates<'_>,
         w: DeltaWeights<'_>,
         g: DeltaGate<'_>,
-        of: DeltaCarried<'_>,
+        runs: &mut [DeltaRun<'_>],
         kept: Option<DeltaKept<'_>>,
         out32: Option<&mut CudaSlice<f32>>,
         planes: Option<&mut Act22>,
-        rows: usize,
         heads: usize,
     ) -> Result<(), InklingError> {
-        check(x, r, w, &of, rows, heads)?;
+        if runs.is_empty() || runs.len() > GEMV_MAX_ROWS {
+            return Err(InklingError::Shape("the rows of one to four sequences"));
+        }
+        let (mut arg, mut rows) = (RunsArg::default(), 0);
+        for (i, run) in runs.iter_mut().enumerate() {
+            run.of.check(heads)?;
+            rows += run.rows;
+            arg.hist[i] = Cuda::address(&*run.of.hist, stream).raw();
+            arg.state[i] = Cuda::address(&*run.of.state, stream).raw();
+            arg.end[i] = rows as i32;
+        }
+        check(x, r, w, rows, heads)?;
         g.check(rows, heads)?;
         let (mut kept_at, mut apart) = (0u64, 0i64);
         if let Some(k) = &kept
@@ -294,28 +330,29 @@ impl NemoKernels {
             return Ok(());
         }
         let a32 = address(out32.as_deref(), stream);
-        let (heads_i, rows_i, null) = (heads as i32, rows as i32, 0u64);
+        let (heads_i, null) = (heads as i32, 0u64);
         let mut l = Cuda::launch(stream, &self.turn);
         l.arg(x.q)
             .arg(x.k)
             .arg(x.v)
             .arg(w.conv)
-            .arg(of.hist)
+            .arg(&NOWHERE)
+            .value(&arg)
             .arg(r.alpha)
             .arg(r.beta)
             .arg(w.dt)
             .arg(w.a)
-            .arg(of.state)
             .arg(g.gate)
             .arg(g.norm)
             .arg(&a32);
         push_planes(&mut l, &planes, &null);
-        l.arg(&heads_i).arg(&rows_i).arg(&w.decay_min).arg(&g.eps);
+        l.arg(&heads_i).arg(&w.decay_min).arg(&g.eps);
         l.arg(&kept_at).arg(&apart);
-        // SAFETY: a block a head, of the state, the history and every row,
-        // and of what is kept of each; lengths checked above, and the outputs
-        // borrowed to here.
-        unsafe { l.launch(cfg((heads, 1, 1), 256, 0)) }?;
+        // SAFETY: a block a head of a sequence, of its state, its history and
+        // its rows, and of what is kept of each; the sequences' are not each
+        // other's, being borrowed apart. Lengths checked above, and the
+        // outputs borrowed to here.
+        unsafe { l.launch(cfg((heads, runs.len(), 1), 256, 0)) }?;
         Ok(())
     }
 }

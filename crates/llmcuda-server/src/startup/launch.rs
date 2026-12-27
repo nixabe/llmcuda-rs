@@ -110,7 +110,8 @@ pub(super) fn sampling_over(args: &Args, own: FileSampling) -> SamplingDefaults 
     }
 }
 
-/// The model's own chat template, unless it is not to be used.
+/// The chat template to render prompts with: the one in
+/// `--chat-template-file`, or the model's own, unless none is to be used.
 ///
 /// It renders every prompt, as llama.cpp does by default. Read here, so a
 /// template this engine cannot use is known at startup rather than on the
@@ -119,12 +120,23 @@ pub(super) fn sampling_over(args: &Args, own: FileSampling) -> SamplingDefaults 
 /// What happens when it cannot be used depends on who asked. `--jinja` on
 /// the command line is a requirement, as it is for the architectures this
 /// server has no hand-written markup for, and an unusable template fails the
-/// process. On the default it is a preference: the hand-written ChatML
+/// process; so does a file that was asked for and cannot be read. On the default it is a preference: the hand-written ChatML
 /// serves instead, and the reason is said out loud rather than left to be
 /// inferred from the output.
 pub(crate) fn chat_template(args: &Args, required: bool) -> Checked<Option<String>> {
     if args.no_jinja {
         return Ok(None);
+    }
+    if let Some(path) = &args.chat_template_file {
+        let source = std::fs::read_to_string(path).map_err(|failure| failure.to_string());
+        let template = source.and_then(|source| {
+            let bound = tokenizer::chat_template_for(&args.model, &source);
+            bound.map_err(|failure| failure.to_string())
+        });
+        return template.map(Some).map_err(|failure| {
+            error!("chat template    FAIL — {}: {failure}", path.display());
+            ExitCode::FAILURE
+        });
     }
     match tokenizer::chat_template_from_gguf(&args.model) {
         Ok(Some(template)) => Ok(Some(template)),

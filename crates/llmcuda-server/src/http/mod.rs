@@ -165,6 +165,12 @@ impl AppState {
                 None
             }
         };
+        if chat_template.as_ref().is_some_and(|t| t.drops_calls()) {
+            warn!(
+                "the chat template has no place for tools: a request's tools and calls do not \
+                 reach the model (--chat-template-file takes a template that has one)"
+            );
+        }
         let call_syntax = chat_template
             .as_ref()
             .map(|template| Arc::clone(template.call_syntax()))

@@ -190,9 +190,20 @@ pub fn pieces_from_gguf(path: &Path) -> Result<(Vec<Vec<u8>>, Vec<u32>), Tokeniz
 /// startup failure rather than a per-request one.
 pub fn chat_template_from_gguf(path: &Path) -> Result<Option<String>, TokenizerError> {
     let gguf = GgufFile::open(path)?;
-    let Some(source) = gguf.get_str("tokenizer.chat_template") else {
-        return Ok(None);
-    };
+    let source = gguf.get_str("tokenizer.chat_template");
+    source
+        .map(|source| naming_its_tokens(&gguf, source))
+        .transpose()
+}
+
+/// The chat template `source` for the model at `path`, in the place of its
+/// own.
+pub fn chat_template_for(path: &Path, source: &str) -> Result<String, TokenizerError> {
+    naming_its_tokens(&GgufFile::open(path)?, source)
+}
+
+/// `source`, with `bos_token` and `eos_token` bound to the file's.
+fn naming_its_tokens(gguf: &GgufFile, source: &str) -> Result<String, TokenizerError> {
     let tokens = gguf
         .get_string_array("tokenizer.ggml.tokens")
         .ok_or(TokenizerError::Missing("tokenizer.ggml.tokens"))?;
@@ -213,7 +224,7 @@ pub fn chat_template_from_gguf(path: &Path) -> Result<Option<String>, TokenizerE
             ));
         }
     }
-    Ok(Some(prefix + source))
+    Ok(prefix + source)
 }
 
 /// Load the GPT-2 byte-level BPE from a GGUF file, split by its

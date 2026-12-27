@@ -218,7 +218,8 @@ fn muse_template_renders_tools_a_call_and_its_named_result() {
     assert_eq!(fallback, rendered);
 }
 
-/// The NemoChonk template from the file itself: tools and settings ahead of
+/// The NemoChonk template from the file itself, or for one that has another
+/// from the file `LLMCUDA_NEMOCHONK_TEMPLATE` names: tools and settings ahead of
 /// the first user message, reasoning and the call between their tokens, the
 /// result, and levels of its own with `low` for thinking off.
 #[test]
@@ -227,10 +228,21 @@ fn nemochonk_template_renders_tools_a_call_and_its_result() {
         eprintln!("SKIPPED: set LLMCUDA_NEMOCHONK_MODEL");
         return;
     };
-    let source = crate::tokenizer::chat_template_from_gguf(path.as_ref())
-        .unwrap()
-        .unwrap();
+    let path = std::path::Path::new(&path);
+    let source = match std::env::var_os("LLMCUDA_NEMOCHONK_TEMPLATE") {
+        Some(file) => {
+            let source = std::fs::read_to_string(file).unwrap();
+            crate::tokenizer::chat_template_for(path, &source).unwrap()
+        }
+        None => crate::tokenizer::chat_template_from_gguf(path)
+            .unwrap()
+            .unwrap(),
+    };
     let template = ChatTemplate::compile(source).unwrap();
+    if template.drops_calls() {
+        eprintln!("SKIPPED: the file's template is cut down to text");
+        return;
+    }
     let rendered = template.render(&conversation(), true).unwrap();
     println!("{rendered}");
     assert!(rendered.starts_with("<s>[SYSTEM_PROMPT]  be terse  [/SYSTEM_PROMPT]"));
@@ -271,6 +283,76 @@ fn nemochonk_template_renders_tools_a_call_and_its_result() {
     let shown = template.render(&called, true).unwrap();
     let result = "[TOOL_RESULTS]screen:[IMG][/TOOL_RESULTS]";
     assert!(shown.contains(result), "{shown}");
+}
+
+/// The template some requantized NemoChonk files carry in the place of the
+/// publisher's: text alone, with a level that falls back and is not refused.
+const NEMOCHONK_TEXT: &str = r#"{% set bos_token = "<s>" %}{% set eos_token = "</s>" %}{{- bos_token -}}
+{%- if messages[0]['role'] == 'system' -%}
+    {{- '[SYSTEM_PROMPT]' + messages[0]['content'] + '[/SYSTEM_PROMPT]' -}}
+{%- endif -%}
+{%- set effort = reasoning_effort if reasoning_effort is defined and reasoning_effort in ['low', 'high', 'max'] else 'low' -%}
+{{- '[MODEL_SETTINGS]{"reasoning_effort": "' + effort + '"}[/MODEL_SETTINGS]' -}}
+{%- for message in messages -%}
+    {%- if message['role'] == 'user' -%}
+        {{- '[INST]' + message['content'] + '[/INST]' -}}
+    {%- elif message['role'] == 'assistant' -%}
+        {{- message['content'] + eos_token -}}
+    {%- elif not (loop.first and message['role'] == 'system') -%}
+        {{- raise_exception('Expected text messages with user, assistant or initial system role') -}}
+    {%- endif -%}
+{%- endfor -%}"#;
+
+/// The model answers it as it does the publisher's: its reasoning is between
+/// the same tokens, and a request's effort is one of the same levels.
+#[test]
+fn a_template_cut_down_to_text_is_read_as_the_models_own() {
+    use llmcuda_grammar::CallSyntax;
+    let template = ChatTemplate::compile(NEMOCHONK_TEXT.to_owned()).unwrap();
+    assert_eq!(**template.call_syntax(), CallSyntax::Json);
+    assert!(template.drops_calls());
+    let mut asked = Conversation::default();
+    asked.turns.push(Turn::User(" why? ".to_owned()));
+    let at = |effort: Option<&str>, thinking| template.render_at(&asked, thinking, effort).unwrap();
+    let want = |level: &str| {
+        format!(
+            "[MODEL_SETTINGS]{{\"reasoning_effort\": \"{level}\"}}[/MODEL_SETTINGS][INST] why? [/INST]"
+        )
+    };
+    for (effort, thinking, level) in [
+        (None, true, "low"),
+        (None, false, "low"),
+        (Some("high"), true, "high"),
+        (Some("max"), true, "max"),
+        (Some("medium"), true, "low"),
+    ] {
+        let prompt = at(effort, thinking);
+        assert!(prompt.ends_with(&want(level)), "{effort:?}: {prompt}");
+    }
+
+    // A turn that was answered goes back as it was said, and closed.
+    let mut on = asked;
+    on.turns.push(Turn::Assistant {
+        reasoning: "hm".to_owned(),
+        content: "Because.".to_owned(),
+        tool_calls: Vec::new(),
+    });
+    on.turns.push(Turn::User("so?".to_owned()));
+    let on = template.render_at(&on, true, None).unwrap();
+    assert!(on.starts_with("<s>[MODEL_SETTINGS]"), "{on}");
+    assert!(
+        on.ends_with("[INST] why? [/INST]Because.</s>[INST]so?[/INST]"),
+        "{on}"
+    );
+
+    // One that has calls says so, and a ChatML one without them is no
+    // Mistral's.
+    let whole = ChatTemplate::compile(TEMPLATE.to_owned()).unwrap();
+    assert!(!whole.drops_calls());
+    let plain = "{% for m in messages %}<|im_start|>{{ m.content }}<|im_end|>{% endfor %}";
+    let plain = ChatTemplate::compile(plain.to_owned()).unwrap();
+    assert_eq!(**plain.call_syntax(), CallSyntax::Xml);
+    assert!(plain.drops_calls());
 }
 
 /// An image in a user turn reaches the Inkling template as a content

@@ -512,6 +512,19 @@ pub struct Args {
     #[arg(long, overrides_with = "jinja", env = "LLMCUDA_NO_JINJA", value_parser = switch())]
     pub no_jinja: bool,
 
+    /// Render prompts with the chat template in this file, not the model's own
+    ///
+    /// For a model file with none, or one cut down to plain text: a
+    /// requantized file may have lost the tools, the images or the reasoning
+    /// of the publisher's.
+    #[arg(
+        long,
+        env = "LLMCUDA_CHAT_TEMPLATE_FILE",
+        value_name = "PATH",
+        conflicts_with = "no_jinja"
+    )]
+    pub chat_template_file: Option<PathBuf>,
+
     /// Sampling temperature for requests that do not set one; 0 is greedy
     #[arg(
         long,

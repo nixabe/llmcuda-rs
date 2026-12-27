@@ -484,9 +484,9 @@ version of this document said such a message was refused with `400`; it has
 not been since late system turns were accepted.)
 
 The prompt is rendered with the model's own `tokenizer.chat_template`, as
-llama.cpp does by default; `--no-jinja` (see
-[CLI.md](CLI.md#model-and-network)) switches to the hand-written renderer
-described below, which is a copy of that template. A test renders the same
+llama.cpp does by default, or with the one `--chat-template-file` names;
+`--no-jinja` (see [CLI.md](CLI.md#model-and-network)) switches to the
+hand-written renderer described below, which is a copy of that template. A test renders the same
 conversation both ways against the served model's own template and requires
 them byte-identical.
 

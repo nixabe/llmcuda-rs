@@ -152,7 +152,10 @@ impl Section {
                     "decision_max_tokens",
                 ],
             ),
-            (Section::Templates, &["jinja", "no_jinja"]),
+            (
+                Section::Templates,
+                &["jinja", "no_jinja", "chat_template_file"],
+            ),
             (Section::Integrations, &["mcp_servers_config"]),
         ];
         for (section, ids) in PLACED {
@@ -214,6 +217,7 @@ fn label(id: &str, long: &str) -> String {
         "decision_max_tokens" => "Decision prompt length",
         "jinja" => "Model's chat template",
         "no_jinja" => "Built-in ChatML",
+        "chat_template_file" => "Chat template from a file",
         "mcp_servers_config" => "MCP servers",
         _ => "",
     };

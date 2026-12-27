@@ -75,6 +75,8 @@ pub(crate) struct ChatTemplate {
     /// The markup the template writes a tool call in, which the output is
     /// constrained to and parsed by.
     call_syntax: Arc<CallSyntax>,
+    /// It writes none: what a request says of tools never reaches the model.
+    drops_calls: bool,
 }
 
 /// The effort level that is no thinking, in a template that names one.
@@ -120,11 +122,16 @@ impl ChatTemplate {
                 }
             }
         }
-        // Muse-Glimmer's table of levels, and Mistral's list of them.
-        let least_effort = ["reasoning_effort_map = {'low'", "effort not in ['low'"]
-            .iter()
-            .any(|levels| source.contains(levels))
-            .then_some("low");
+        // Muse-Glimmer's table of levels, and Mistral's list of them, by
+        // which its template refuses a level or falls back from it.
+        let least_effort = [
+            "reasoning_effort_map = {'low'",
+            "effort not in ['low'",
+            "effort in ['low'",
+        ]
+        .iter()
+        .any(|levels| source.contains(levels))
+        .then_some("low");
         let names_no_think = source.contains(&format!("'{NO_THINK}'"));
         let effort_off = (source.contains("reasoning_effort")
             && !source.contains("enable_thinking")
@@ -193,8 +200,10 @@ impl ChatTemplate {
             names_tool_results,
             image_parts,
             call_syntax: Arc::default(),
+            drops_calls: false,
         };
-        template.call_syntax = Arc::new(template.written_call_syntax());
+        let (syntax, written) = template.written_call_syntax();
+        (template.call_syntax, template.drops_calls) = (Arc::new(syntax), !written);
         Ok(Arc::new(template))
     }
 
@@ -203,11 +212,19 @@ impl ChatTemplate {
         &self.call_syntax
     }
 
+    /// Whether the template leaves tool calls out of a prompt.
+    pub(crate) fn drops_calls(&self) -> bool {
+        self.drops_calls
+    }
+
     /// [`Self::call_syntax`], read off a call the template renders: as in
     /// llama.cpp, which derives it the same way
     /// (`common/chat-diff-analyzer.cpp`), neither the model's name nor how
-    /// the template's source spells the tags matters.
-    fn written_call_syntax(&self) -> CallSyntax {
+    /// the template's source spells the tags matters. And whether it rendered
+    /// one: a template for text alone, as some requantized files carry, is
+    /// told by the rest of what it writes, for the model's replies are the
+    /// same whichever of its templates asked for them.
+    fn written_call_syntax(&self) -> (CallSyntax, bool) {
         let call = ParsedToolCall {
             name: "probe".to_owned(),
             arguments: Map::from_iter([("key".to_owned(), json!("value"))]),
@@ -224,10 +241,17 @@ impl ChatTemplate {
             ..Conversation::default()
         };
         let Ok(rendered) = self.render_at(&conversation, true, None) else {
-            return CallSyntax::Xml;
+            return (CallSyntax::Xml, true);
         };
         if rendered.contains("[TOOL_CALLS]probe[ARGS]{") {
-            return CallSyntax::Json;
+            return (CallSyntax::Json, true);
+        }
+        if !rendered.contains("probe") {
+            let syntax = match rendered.contains("[MODEL_SETTINGS]") {
+                true => CallSyntax::Json,
+                false => CallSyntax::Xml,
+            };
+            return (syntax, false);
         }
         let suffix = rendered
             .split_once("probe<arg_key")
@@ -255,11 +279,12 @@ impl ChatTemplate {
             &calls.close,
         ]
         .concat();
-        if rendered.contains(&written) && rendered.contains(&think.open) {
+        let syntax = if rendered.contains(&written) && rendered.contains(&think.open) {
             CallSyntax::ArgTags(Arc::new(tags))
         } else {
             CallSyntax::Xml
-        }
+        };
+        (syntax, true)
     }
 
     /// [`Self::render_at`] with no reasoning effort named.

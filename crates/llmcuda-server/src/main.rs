@@ -78,7 +78,7 @@ fn run() -> Checked<()> {
         .filter_map(|side| side.projector)
         .min_by_key(|projector| projector.video().is_some());
     let (tokenizer, grammar_vocab) = launch::vocabulary(&args.model)?;
-    let jinja_required = args.jinja || needs_template;
+    let jinja_required = args.jinja || needs_template || args.chat_template_file.is_some();
     let chat_template = launch::chat_template(&args, jinja_required)?;
     let sampling_defaults = launch::sampling(&args);
     let address = format!("{}:{}", args.host, args.port);

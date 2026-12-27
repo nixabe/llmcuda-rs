@@ -370,17 +370,18 @@ fn resumes(arena: SnapshotArenaSize, vram_checkpoints: usize, cold: Option<Cold>
         got[0], want_short[10],
         "a resumed sequence does not go on as the one it resumed did"
     );
-    // And past the next boundary, where a resumed sequence is saved again and
-    // a later request finds it.
-    let on = |tokens: usize| {
-        let more = (0..tokens).map(|i| token(8, i));
-        sibling.iter().copied().chain(more).collect::<Vec<_>>()
-    };
-    run_counting(&mut engine, 15, &on(2100), LONG_OUTPUT);
-    let (_, steps) = run_counting(&mut engine, 16, &on(3000), LONG_OUTPUT);
+    // And past the next boundary, where the resumed sequence is saved again.
+    // The first of these is new, so that it leaves its checkpoint on the card
+    // by getting there, and is still kept when the second resumes it.
+    let growing: Vec<i32> = (0..5250).map(|i| token(8, i)).collect();
+    let steps = [2250, 4350, 5250].map(|tokens| {
+        let id = 1000 + tokens as u64;
+        run_counting(&mut engine, id, &growing[..tokens], LONG_OUTPUT).1
+    });
     assert_eq!(
-        steps, 1,
-        "a resumed sequence left nothing to resume at 4,096"
+        steps,
+        [2, 2, 1],
+        "a growing conversation did not resume where it was last saved"
     );
     println!(
         "resumed mid-prompt: tokens unchanged; resumed a decode-time checkpoint: {} of {} tokens \

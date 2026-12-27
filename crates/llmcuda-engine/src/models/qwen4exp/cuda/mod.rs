@@ -79,7 +79,7 @@ use model::{Matrix, MixerWeights};
 use pass::NO_LAYER;
 pub use pass::{Qwen4Pass, Waypoint};
 pub use state::Qwen4State;
-pub(crate) use widths::{GROUP_MIN_ROWS, serving_widths};
+pub(crate) use widths::{GROUP_MIN_ROWS, serving_choosing_bytes, serving_widths};
 pub use widths::{
     MAX_BATCHED_DECODES, MIN_PARTIAL_ROWS, SERVING_GROUP_PASSES, SERVING_PASS_ROWS, next_piece,
 };

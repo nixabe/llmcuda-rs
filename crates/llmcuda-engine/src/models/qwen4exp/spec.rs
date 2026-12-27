@@ -99,13 +99,12 @@ impl ModelSpec for Qwen4Exp {
         plan_table(q4.engram_store, options, plan)?;
         plan_experts(config, options, plan);
         // The sparse-attention indexer: a key a block and attention layer
-        // for every position served, and a score a block for each of the
-        // 64 queries chosen for at once, at the deepest slot.
+        // for every position served, and what the passes score the blocks of
+        // the deepest slot in.
         let blocks = u64::from(options.total_context / q4.sparse_block.max(1));
-        let per_slot = blocks / options.slots();
         let keys =
             blocks * u64::from(config.num_attention_layers()) * u64::from(q4.indexer_head_dim) * 4;
-        let scores = per_slot * 64 * 4;
+        let scores = scores(config, q4, options);
         plan.budget.compute_buffer_bytes += keys + scores;
         plan.notes.push(format!(
             "indexer          {:.2} GiB of block keys and score scratch",
@@ -260,6 +259,27 @@ fn plan_experts(config: &ModelConfig, options: &ServingOptions, plan: &mut VramP
             options.host_expert_cache
         ));
     }
+}
+
+/// What the backend's passes choose the blocks of a slot's sequence in.
+#[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
+fn scores(config: &ModelConfig, q4: &Qwen4Config, options: &ServingOptions) -> u64 {
+    let slots = options.slots();
+    let per_slot = u64::from(options.total_context) / slots;
+    #[cfg(feature = "cuda")]
+    if options.backend == DeviceBackend::Cuda {
+        let widest = options.prefill_chunk;
+        let bytes = super::cuda::serving_choosing_bytes(
+            config,
+            q4,
+            widest,
+            slots as usize,
+            per_slot as usize,
+        );
+        return bytes as u64;
+    }
+    // A score a block for each of the 64 queries chosen for at once.
+    per_slot / u64::from(q4.sparse_block.max(1)) * 64 * 4
 }
 
 /// The widest prefill pass `backend`'s runtime builds, in rows.

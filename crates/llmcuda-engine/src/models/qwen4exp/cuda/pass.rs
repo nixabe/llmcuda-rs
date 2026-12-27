@@ -17,7 +17,7 @@ use super::super::{Qwen4Error, err};
 use super::batch::{BatchHead, Greedy};
 use super::model::Qwen4Model;
 use super::state::Qwen4State;
-use super::widths::MIN_PARTIAL_ROWS;
+use super::widths::{MIN_PARTIAL_ROWS, choosing_bytes};
 use crate::models::qwen35moe::block::attention::{
     AttentionKernelSet, AttnScratch, GatedAttentionBlock, KvCache,
 };
@@ -497,23 +497,10 @@ impl Qwen4Pass {
         model: &Qwen4Model,
         max_seq: usize,
     ) -> usize {
-        let ix = model.indexer;
-        let blocks = max_seq / ix.block;
-        let of = |pass: &Self| {
-            if max_seq <= pass.max_positions || blocks <= ix.keep {
-                return 0;
-            }
-            let half = match Qwen4SelectKernels::settles(ix, pass.tokens) {
-                true => Qwen4SelectKernels::half_len(ix, blocks),
-                false => 0,
-            };
-            let mask = pass.masked.as_ref().map_or(0, |_| {
-                let words = MaskedAttention::mask_words(ix, max_seq);
-                MaskedAttention::mask_len(ix, pass.tokens, words)
-            });
-            size_of::<f32>() * (pass.tokens * blocks + half + mask)
-        };
-        passes.map(of).sum()
+        passes
+            .filter(|pass| max_seq > pass.max_positions)
+            .map(|pass| choosing_bytes(model.indexer, pass.tokens, pass.masked.is_some(), max_seq))
+            .sum()
     }
 
     /// The logits of the last position of the last pass.

@@ -8,7 +8,7 @@ use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::hgemm::bf16_half_exponent;
 use llmcuda_cuda::kernels::lm_head::HeadFormat;
-use llmcuda_cuda::kernels::qwen4::{EngramShape, Indexer, Streams};
+use llmcuda_cuda::kernels::qwen4::{EngramShape, Streams};
 use llmcuda_gguf::{GgmlType, GgufFile};
 use llmcuda_kernels::quant;
 use llmcuda_model::ModelConfig;
@@ -20,7 +20,7 @@ use super::model::{
     EngramTable, EngramWeights, IndexerWeights, Matrix, MixerWeights, Proj, Qwen4Model, Split,
 };
 use super::mtp;
-use super::widths::WIDE_PASS;
+use super::widths::{WIDE_PASS, indexer};
 use crate::models::qwen35moe::block::attention::{AttentionKernelSet, GatedAttentionBlock};
 use crate::models::qwen35moe::block::gdn::{
     GdnBlock, GdnGeometry, GdnLayerInt8, GdnLayerWeights, ProjQuant,
@@ -141,15 +141,7 @@ impl Qwen4Model {
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut gdn_int8 = Vec::new();
         let mut indexers = Vec::new();
-        let indexer = Indexer {
-            heads: q4.indexer_heads as usize,
-            dim: q4.indexer_head_dim as usize,
-            block: q4.sparse_block as usize,
-            keep: (q4.sparse_budget / q4.sparse_block) as usize,
-            rope_dim: config.attention.rope_dim as usize,
-            theta: rope_theta,
-            eps,
-        };
+        let indexer = indexer(&config, &q4, rope_theta, eps);
         // The MTP block's own layer follows the trunk's: an attention layer.
         for layer in 0..config.num_layers + u32::from(with_mtp) {
             let l = Some(layer);

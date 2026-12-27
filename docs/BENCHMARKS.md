@@ -15,7 +15,7 @@ behind it, and two durable lists: **WHY** and **WHY NOT**.
 | Third model | `Inkling-2-Mini-UD-Q4_K_XL.gguf` (`inkling2_loop`) — its own section below |
 | Fourth model | `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` (`muse-glimmer`, dense) — 14.60 GiB, its own section below |
 | Fifth model | `Hy4.1-flash-IQ3_S` (`hy_v4_flash`, over two cards) — 67 GiB and a 33 GiB n-gram table, its own section below |
-| Sixth model | `NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf` (`nemochonk`) — 37.2 GiB, measured on another host with one Quadro RTX 8000, its own section below |
+| Sixth model | `NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf` (`nemochonk`) — 37.2 GiB, measured on another host with one Quadro RTX 8000, its own section below, and a `Q4_K_M` of it over two cards of this one |
 
 llama.cpp at its own best settings, three parallel sequences, one card:
 
@@ -1478,6 +1478,8 @@ beside three: each has a pass of its own in the step.
 
 `NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf` on a host with one Quadro
 RTX 8000, one sequence where nothing else is said. llama.cpp is `0fd7adf8e`.
+The larger `Q4_K_M`, over two cards of another host, is
+[further down](#q4_k_m-over-two-cards).
 
 ### Against llama.cpp
 
@@ -1506,6 +1508,58 @@ decode does not depend on `-ub`. Its q8_0 cache, at `-ub 4096`, is 1,652 and
 over it runs out of memory. In binary16 the largest that was tried and ran is
 786,432, at `-ub 512`; 1,048,576 did not fit at 512, 2,048 or 4,096. How fast it is there was
 not measured.
+
+### `Q4_K_M` over two cards
+
+`NemoChonk-Nano-95B-A7B-Preview-Uncensored-Q4_K_M` (55 GiB in two files,
+[`AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF`](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF))
+on two of three Quadro RTX 8000 that NVLink joins, layers 0–19 and 20–39. Both
+engines through their servers, one sequence, caches in binary16: a text of
+documentation and source to each length, nothing of it reused, and 300 greedy
+tokens after it; streamed tokens, tok/s. In turns, each engine loaded twice,
+two rounds a load (llama.cpp at 144,000: one); the ranges. llama.cpp is
+`79513e8`, `-sm layer -ts 1,1 -fa on -bs -b 16384 -ub 4096`: of `-ub 1024`,
+`2048` and `4096`, one run each, the last read 30,000 tokens fastest, and only
+the second length went better with another (1,531 at `2048`). Its decode does
+not depend on it, and it has no `-sm tensor` for this model. This engine
+with `--split-mode layer --prefill-chunk 2048 -c 614400`, and with the
+publisher's MTP block (`--spec-type draft-mtp`):
+
+| Prompt | llama.cpp prefill | llmcuda-rs prefill | drafting | llama.cpp decode | llmcuda-rs decode | drafting |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,823 | 1,287–1,370 | **3,264–3,674** (2.5–2.7×) | 3,021–3,367 | 81.2–81.7 | **102.8–103.1** (1.26×) | 122–132 |
+| 6,990 | 1,469–1,475 | **5,611–5,630** (3.7–3.8×) | 5,292–5,332 | 77.9–78.1 | **100.0–100.5** (1.28×) | 126–134 |
+| 30,000 | 1,606–1,615 | **6,712–6,825** (4.2×) | 6,336–6,352 | 73.5–74.6 | **98.7–99.7** (1.34×) | 113–128 |
+| 143,940 | 1,090–1,094 | **6,788–6,824** (6.2×) | 6,529–6,567 | 61.4–61.7 | **94.2–94.6** (1.53×) | 103–111 |
+
+The low end of the first row's prefill is each load's first request. A prompt
+of one pass is on one card at a time and longer ones on both
+([below](#a-layer-split-is-a-pipeline-while-the-host-waits-for-none-of-it)):
+`nvidia-smi` has the two at 98 to 100% while one is read. A token goes through
+one card after the other, so two decode as one would that held it all, and
+what is gained there is the drafter's. The stacked products have changed since
+([below](#nemochonk-wide-dense-products-are-the-librarys-narrow-ones-go-together)),
+for 0.6 to 0.8% more than the plain decode column says. llama.cpp drafts with
+the same file too (`--spec-type draft-mtp`), and is slower with it than
+without: 32, 55 and 37 tok/s at the first three lengths, one run.
+
+A prompt of 589,161 tokens in that slot had its first token after 95.5 s
+(6,168 tok/s) and returned each of eight passphrases asked for one at a time,
+the later ones 1.5 to 1.8 s after they were asked; it wrote 87 to 97 tok/s
+there, drafting (`tools/serving/long_needles.py --tokens 570000 --needles 8`).
+The caches, the drafter and the image tower leave 12.9 GiB of either card.
+Loading takes a minute when the file is in the page cache.
+
+Several slots, with the drafter and the image tower on the cards. Each
+conversation's own text was read first, then all were asked at once for 300
+greedy tokens; tok/s while all of them write, one run each:
+
+| Slots | Tokens in each | Each | In all | In use, MiB |
+| --- | ---: | ---: | ---: | ---: |
+| 2 of 1,048,576 | 6,976 and 8,091 | 81–84 | **164** | 42,210 and 44,010 |
+| | 35,000 to 36,000 | 76–80 | **155** | |
+| 4 of 614,400 | 7,000 to 8,600 | 48 | **192** | 44,002 and 46,218 |
+| | 32,000 to 36,000 | 47 | **187** | |
 
 ### One slot of 614,400, with images and drafts
 
@@ -2568,7 +2622,7 @@ Cards that cannot reach each other's memory use the same kernels on a mailbox in
 
 ## A layer split is a pipeline while the host waits for none of it
 
-The cards of a layer split each compute a pass of their own if the next pass is with the first card when it is done with the last. A checkpoint was in the way: the copy to ordinary host memory that a prompt makes at every retention interval waits for all its card was given before, so each pass went through every card before the next began. Saved to page-locked memory, or on the cards, it is only submitted. `bench_hy4`, 16,384 tokens in passes of 2,048 through the first six layers of Hy4.1-flash IQ3_S, four on one RTX 8000 and two and the head on another, what follows a pass taking turns, five rounds in one sitting and eight in another: **2.14–2.16 s** with a checkpoint in ordinary memory, the same as waiting for the cards (2.13–2.19); **1.31–1.35 s** in page-locked memory, **1.32–1.35 s** on the cards, and 1.29–1.35 with none. One pass alone takes 0.26 s in every case. The whole model was not measured, and how much there is to gain is how evenly its layers divide.
+The cards of a layer split each compute a pass of their own if the next pass is with the first card when it is done with the last. A checkpoint was in the way: the copy to ordinary host memory that a prompt makes at every retention interval waits for all its card was given before, so each pass went through every card before the next began. Saved to page-locked memory, or on the cards, it is only submitted. `bench_hy4`, 16,384 tokens in passes of 2,048 through the first six layers of Hy4.1-flash IQ3_S, four on one RTX 8000 and two and the head on another, what follows a pass taking turns, five rounds in one sitting and eight in another: **2.14–2.16 s** with a checkpoint in ordinary memory, the same as waiting for the cards (2.13–2.19); **1.31–1.35 s** in page-locked memory, **1.32–1.35 s** on the cards, and 1.29–1.35 with none. One pass alone takes 0.26 s in every case. How much there is to gain is how evenly a model's layers divide. All of Hy4.1-flash was not measured; NemoChonk's `Q4_K_M`, 20 layers a card, reads a prompt of one pass at 3,650 tok/s and one of 30,000 tokens at 6,700 to 6,800 ([above](#q4_k_m-over-two-cards)).
 
 Two more things make a host wait, found by timing calls behind a 200 ms kernel: uploads from ordinary memory once 2 to 4 MiB of them are pending, and the 1,022nd launch on a stream. Neither undoes the overlap by itself: the wait ends when that card is free, and what is lost is the time to submit the next pass (1.30–1.34 s before the uploads were page-locked too, 1.29–1.33 after, in separate sittings).
 
@@ -3725,6 +3779,12 @@ rows of one of them and doing what that matrix's own launch did, to the bit:
 91.9 → 100.0 tok/s. Which matrix a block has is picked by comparing constants
 and not by indexing the parameters, for `hy4_trunk`'s reason: an index into
 them is a copy of them all in every thread's local memory.
+
+Q6_K, which only llama.cpp's own mixes put there, has kernels of its own
+without the codebook formats. With all in one the kernel for one row takes
+128 registers and not 96, and `Q4_K_M` over two cards decoded 0.6 to 0.8%
+slower: the medians of three rounds at three lengths, in both of two
+interleaved pairs.
 
 ## `nemochonk`: a recurrent layer of 24 heads is short of warps, not of lanes
 

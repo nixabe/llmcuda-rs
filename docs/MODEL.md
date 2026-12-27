@@ -1906,7 +1906,9 @@ What checks it is in [TESTING.md](TESTING.md#hy41-flashs-text).
 # NemoChonk Nano 95B A7B (`nemochonk`)
 
 [`ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF`](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF),
-`general.architecture = nemochonk`, in `IQ3_S` (37.2 GiB of tensors). A
+`general.architecture = nemochonk`, in `IQ3_S` (37.2 GiB of tensors), which one
+card holds, and in llama.cpp's `Q4_K_M` (55 GiB), which takes two
+([below](#q4_k_m-over-two-cards)). A
 hybrid: most layers are recurrent, eight attend sparsely, and the routed
 experts work in a narrow latent space. It has its own forward
 (`llmcuda_engine::models::nemochonk`), kernels (`llmcuda_cuda::kernels::nemo`,
@@ -1944,6 +1946,12 @@ the CPU reference, whose module page draws a layer, is
 | the router, the indexer's weights, the convolutions, norms and stream weights | F32 |
 | the head | Q4_K |
 
+Those are the `IQ3_S` file's. A file of llama.cpp's own mix, `Q4_K_M`, has Q4_K
+nearly throughout, the embedding with it, and Q6_K for the head and for some of
+the value projections and of the matrices that write back; its stream mixes are
+F16. The four rows of the indexer's weights are Q4_K there and are widened to
+F32 at load, for the products over blocks take eight rows at a time.
+
 The experts are `moe_low`'s, packed at load. A pass of up to four rows
 contracts everything else on GEMVs against activations rounded to 22 bits a
 block of 32, and a row's bits do not depend on the rows beside it. A wider
@@ -1951,7 +1959,7 @@ pass is on the tensor cores in binary16 with fp32 sums (`hgemm`, which reads
 the codebook formats inside its loop; from 512 rows cuBLASLt for the wide
 matrices, each turned into binary16 just before), its router in fp32 through
 cuBLASLt.
-The embedding table, 1.5 GiB, stays in host memory.
+The embedding table, 1.5 GiB in BF16 and 0.42 in Q4_K, stays in host memory.
 
 ## One long sequence
 
@@ -2012,14 +2020,67 @@ Of the plan 0.85 GiB is a pass's scratch: one allocation in which blocks that
 never run together lie over each other (`nemochonk/cuda/scratch.rs`), laid
 out before there is a device, so the plan is what is allocated.
 
+## `Q4_K_M` over two cards
+
+[`AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF`](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF)
+is an edit of the model's weights, in llama.cpp's `Q4_K_M`: 55 GiB in two
+files, which a card of 48 GB does not hold and two do, split by layer. With
+images, drafts and one conversation of 614,400 tokens:
+
+```sh
+M=NemoChonk-Nano-95B-A7B-Preview
+hf download AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF \
+  --include '*Q4_K_M/*.gguf' --include 'mmproj-*.gguf' --local-dir models
+hf download ISTA-DASLab/$M-GSQ-RCO-GGUF mtp-$M-MXFP4.gguf --local-dir models
+curl -O https://raw.githubusercontent.com/ggml-org/llama.cpp/master/models/templates/mistralai-NemoChonk.jinja
+
+CUDA_VISIBLE_DEVICES=1,2 llmcuda \
+  -m models/$M-Uncensored-Q4_K_M/$M-Uncensored-Q4_K_M-00001-of-00002.gguf \
+  --split-mode layer --split-cards 2 --chat-template-file mistralai-NemoChonk.jinja \
+  --mmproj models/mmproj-$M-BF16.gguf \
+  --spec-type draft-mtp --spec-draft-model models/mtp-$M-MXFP4.gguf \
+  -c 614400 -s 1 --prefill-chunk 2048
+```
+
+- **The cards** are the two that NVLink joins; `nvidia-smi topo -m` names them.
+  They need not be: what crosses is 72 MiB for a pass of 2,048 rows and 36 KiB
+  for a token, over PCIe or by way of the host where there is no other way.
+- **The template** is not optional for tools and images: the file's own is cut
+  down to text ([below](#chat-format)).
+- **The drafter** is the publisher's, made for the weights before the edit. It
+  changes no token, and it brings about as much here.
+
+The first card has layers 0 to 19 and the image tower, the second 20 to 39,
+the head and the MTP block. What the server plans leaves of their 47.27 GiB
+each, in GiB, with the tower and the block loaded:
+
+| Slots | Cache | First card | Second |
+| --- | --- | ---: | ---: |
+| 1 of 614,400 | binary16 | 12.85 | 12.87 |
+| 1 of 1,048,576 | binary16 | 10.78 | 10.28 |
+| 2 of 1,048,576 | binary16 | 5.77 | 4.01 |
+| 4 of 614,400 | binary16 | 4.02 | 1.83 |
+| 4 of 1,048,576 | `q8_0` | 3.24 | 0.86 |
+
+So nothing has to be given up for two conversations of the trained context.
+The first, third and fourth of these have been loaded and used, with prompts
+of up to 589,000, 36,000 and 36,000 tokens, and took no more than was planned.
+
+**A prompt is read by both cards at once**, the next pass on the first while
+the last is on the second, at 6,800 tok/s from 30,000 tokens on. **A token is
+decoded by one after the other**, at the pace of one card that would hold it
+all: 94 to 103 tok/s, and 103 to 134 with drafts
+([BENCHMARKS.md](BENCHMARKS.md#q4_k_m-over-two-cards)). A split by tensor,
+which would have both work on each token, is not written for this model.
+
 ## Images (`--mmproj`)
 
 `mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf` (`clip.projector_type =
 pixtral`, `llmcuda_model::PixtralConfig`) is a ViT of 30 blocks, 2,048 wide
 with 16 heads of 128 and a gated SiLU MLP of 6,144, no biases and every norm
 an RMS norm, ported from llama.cpp's `tools/mtmd/models/pixtral.cpp` at
-`0fd7adf8e`. Its Q8_0 and BF16 files are read; the second is not on the host
-this was written on, and has not been run.
+`0fd7adf8e`. Its Q8_0 and BF16 files are read. The numbers here are the Q8_0
+file's; the BF16 one has been run on the `Q4_K_M` model, over two cards.
 
 - **Preprocessing** is llama.cpp's to the bit: OpenCV's bicubic resize to a
   grid of 28-pixel cells, sides rounded up, within 1,540 pixels a side and
@@ -2038,8 +2099,8 @@ this was written on, and has not been run.
 
 The device's tower (`nemochonk/cuda/vision`) contracts in binary16 with sums
 in fp32 and keeps its residual in fp32. It holds 1.68 GiB, its matrices in the
-file's Q8_0, each turned into binary16 where it is used, and works in the
-scratch of a forward pass, which no pass uses while a request is admitted. So
+file's Q8_0, each turned into binary16 where it is used (3.1 GiB of a BF16
+file), and works in the scratch of a forward pass, which no pass uses while a request is admitted. So
 nothing is reserved for it but its weights; with `--mmproj-on-demand` not even
 those, but 0.06 GiB, the blocks passing through that scratch from page-locked
 host memory. Either way gives the same bits. The last blocks carry activations
@@ -2120,6 +2181,12 @@ The pre-tokenizer is `tekken-num3`, which groups digits in threes from the
 right. The file recommends a sampling (temperature 1, min-p 0.005), and a
 flag or a request that names none gets it.
 
+Some requantized files have the template cut down to its text: it renders
+turns and the effort, and drops tools, calls and images without a word. The
+server warns at startup when a template drops calls.
+`--chat-template-file` gives it a whole one: the publisher's file has it, and
+so does llama.cpp, as `models/templates/mistralai-NemoChonk.jinja`.
+
 ## What exists, and what does not
 
 - **Forward**: `NemoModel`, `NemoPass`, `NemoState`. A pass is one
@@ -2131,4 +2198,7 @@ flag or a request that names none gets it.
 - **Serving**: chunked prefill, decode, plain or drafted, a pass for up to
   four sequences together, and prefix reuse by checkpoints of the recurrent
   states, as `muse-glimmer`'s.
-- **Not done**: HIP, and a model over several cards.
+- **Several cards**: split by layer (`cuda/cards.rs`), with everything above.
+  What a split computes is what one card does, to the bit
+  (`tests/nemochonk_split.rs`).
+- **Not done**: HIP, and a split by tensor.

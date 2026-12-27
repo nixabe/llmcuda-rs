@@ -597,7 +597,9 @@ llmcuda -m NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf -ctk q8_0 -ctv q8_0
   does for code (1.2 to 1.3 times plain decoding).
 
 [MODEL.md](MODEL.md#drafting---spec-type-draft-mtp) describes it and
-[BENCHMARKS.md](BENCHMARKS.md#drafts) has what it brings.
+[BENCHMARKS.md](BENCHMARKS.md#drafts) has what it brings. Over two cards
+(`--split-mode layer`) the block is on the last one, and all of this holds
+there too.
 
 ### `spec-dflash`
 
@@ -817,11 +819,14 @@ a model that does not fit one:
 For `hy_v4_flash` on two cards `tensor` decodes a token in 13 ms where `layer`
 takes 20, and `layer` reads a long prompt about a sixth faster
 ([BENCHMARKS.md](BENCHMARKS.md#hy41-flash-hy_v4_flash)): `tensor`, unless the
-answers are short and the prompts long and new.
+answers are short and the prompts long and new. `nemochonk` takes `layer`
+alone: it reads a prompt with both cards at once and decodes at about one
+card's pace ([MODEL.md](MODEL.md#q4_k_m-over-two-cards)).
 
 The names are llama.cpp's. **A model has to be written for a mode.**
-`hy_v4_flash` is, for both, on CUDA. Every other model takes `none` alone, and
-preflight refuses the others by name, listing the models that do take them.
+`hy_v4_flash` is, for both, and `nemochonk` for `layer`, on CUDA. Every other
+model takes `none` alone, and preflight refuses the others by name, listing the
+models that do take them.
 
 `--split-cards N` sets how many cards share a copy; without it, all of them do.
 With more cards than that there are more copies, each a worker by itself: four

@@ -168,11 +168,13 @@ impl Board {
         };
         let own = after(kept.resume);
         let (mut resume, mut from, mut seconds) = (kept.resume, Resume::Kept, own.seconds);
-        if shared.resume > kept.resume {
-            // A snapshot goes further. This card may still have the caches
-            // it was taken of, and then needs next to nothing of it; else
-            // they are copied here, where that is sooner than computing them.
-            let here = kept.matched >= shared.resume;
+        // This card may still have the caches a snapshot was taken of, and
+        // then needs next to nothing of it.
+        let here = shared.resume > 0 && kept.matched >= shared.resume;
+        // One that goes further is taken, its caches copied here where that
+        // is sooner than computing them. So is one that goes as far where the
+        // caches are: the snapshots this sequence leaves then go on from it.
+        if shared.resume > kept.resume || (here && shared.resume == kept.resume) {
             let copy = shared.resume as f64 * costs.restore_token.unwrap_or(0.0);
             let restored = after(shared.resume).seconds + if here { 0.0 } else { copy };
             if here || restored < seconds {

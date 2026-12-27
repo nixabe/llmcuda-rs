@@ -13,6 +13,8 @@ use llmcuda_sched::scheduler::Scheduler;
 use super::*;
 use crate::cache::prefix::SequenceChain;
 use crate::cache::{Held, PrefixCache, Prompt};
+use crate::serving::board::Costs;
+use crate::serving::router::Resume;
 use crate::serving::worker::{DeviceId, Worker, WorkerId};
 
 /// A small pool, so capacity limits are reachable in a test.
@@ -310,6 +312,34 @@ fn a_conversation_goes_back_to_the_card_that_holds_it() {
     // Again, though the others are idle: behind one more short prompt it is
     // still sooner than computing 20,000 tokens.
     assert_eq!(routed(&e, 2), (WorkerId(1), 19_000));
+}
+
+/// With both to resume from the snapshot is taken unless the card goes
+/// further: what the sequence saves next is chained to it.
+#[test]
+fn a_card_that_resumes_as_far_as_a_snapshot_does_so_from_the_snapshot() {
+    let e = engine(1024);
+    e.boards[1].set_kept_here(Arc::new(Keeps(18_432)));
+    let tokens = vec![1; 20_000];
+    let prompt = Prompt {
+        tokens: &tokens,
+        images: &[],
+        blocks: &[],
+    };
+    let from = |board: usize, resume| {
+        let shared = Held {
+            matched: resume,
+            resume,
+        };
+        let costs = Costs::default();
+        let chosen = e.boards[board].candidate(prompt, shared, &req(1, 20_000, 256), costs);
+        (chosen.resume, chosen.from)
+    };
+    let in_place = Resume::Snapshot { copied: false };
+    assert_eq!(from(1, 18_432), (18_432, in_place));
+    assert_eq!(from(1, 16_384), (18_432, Resume::Kept));
+    assert_eq!(from(1, 0), (18_432, Resume::Kept));
+    assert_eq!(from(0, 0), (0, Resume::Kept));
 }
 
 #[test]

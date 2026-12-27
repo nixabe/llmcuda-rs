@@ -155,6 +155,8 @@ impl Qwen4ExpRuntime {
                 first = snapshot.next_token();
             }
             trail.resume(snapshot);
+        } else if state.position() > 0 {
+            trail.stop();
         }
         match image_rows {
             Some(rows) => state.set_images(

@@ -194,7 +194,7 @@ impl Engine {
             .into_iter()
             .nth(group)
             .flatten()
-            // Not where the card resumes as far by itself, or computes the
+            // Not where the card resumes further by itself, or computes the
             // prompt sooner than it copies it.
             .filter(|_| matches!(chosen.from, Resume::Snapshot { .. }));
         // Where the attention match outruns the resume point, this sequence

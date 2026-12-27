@@ -47,8 +47,11 @@ impl Trail {
         self.stopped = false;
     }
 
-    /// Retain nothing more: a decision request, which nothing resumes.
-    #[cfg(feature = "cuda")]
+    /// Retain nothing more: a decision request, which nothing resumes, or a
+    /// sequence that resumes where there is no snapshot. The next one holds
+    /// the rows of its own interval alone, and those before it would be in
+    /// none.
+    #[cfg(any(feature = "cuda", feature = "hip"))]
     pub(crate) fn stop(&mut self) {
         self.stopped = true;
     }
@@ -145,7 +148,7 @@ mod tests {
         assert_eq!(trail.before_boundary(130, 500), 70);
         assert_eq!(trail.before_boundary(130, 20), 20);
         assert_eq!(trail.before_boundary(200, 500), 100);
-        trail.stopped = true;
+        trail.stop();
         assert!(!trail.due(100));
         assert_eq!(trail.before_boundary(130, 500), 500);
         let none = Trail::new(0, 250);

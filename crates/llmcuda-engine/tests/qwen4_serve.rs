@@ -370,6 +370,18 @@ fn resumes(arena: SnapshotArenaSize, vram_checkpoints: usize, cold: Option<Cold>
         got[0], want_short[10],
         "a resumed sequence does not go on as the one it resumed did"
     );
+    // And past the next boundary, where a resumed sequence is saved again and
+    // a later request finds it.
+    let on = |tokens: usize| {
+        let more = (0..tokens).map(|i| token(8, i));
+        sibling.iter().copied().chain(more).collect::<Vec<_>>()
+    };
+    run_counting(&mut engine, 15, &on(2100), LONG_OUTPUT);
+    let (_, steps) = run_counting(&mut engine, 16, &on(3000), LONG_OUTPUT);
+    assert_eq!(
+        steps, 1,
+        "a resumed sequence left nothing to resume at 4,096"
+    );
     println!(
         "resumed mid-prompt: tokens unchanged; resumed a decode-time checkpoint: {} of {} tokens \
          are a cold prefill's ({got:?} against {want_continued:?})",

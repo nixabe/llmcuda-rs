@@ -22,8 +22,8 @@ pub(super) const WARPS: usize = 4;
 /// A matrix `[n_rows][k]` the decode products read.
 #[derive(Debug, Clone, Copy)]
 pub enum NemoWeight<'a> {
-    /// A codebook format, sorted by field ([`LowBit::planes`]), and the
-    /// codebooks ([`LowBit::codebooks`]).
+    /// A codebook format or Q6_K, sorted by field ([`LowBit::planes`]), and
+    /// the codebooks ([`LowBit::codebooks`]).
     LowBit {
         format: LowBit,
         bytes: &'a CudaSlice<u8>,
@@ -53,7 +53,7 @@ impl<'a> NemoWeight<'a> {
             Self::Q8_0 { q, scales } => {
                 need("q8_0 weights", q.len(), n_rows * k)?;
                 need("q8_0 scales", scales.len(), n_rows * k / 32)?;
-                Ok(4)
+                Ok(LowBit::ALL.len())
             }
         }
     }

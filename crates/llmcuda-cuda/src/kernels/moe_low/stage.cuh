@@ -97,10 +97,10 @@ __device__ __forceinline__ void ml_stage(
             b[2 * n + 1] = ml_fma2(hi, t.s2, t.c2) ^ ml_sign2<F>(t.signs, m, 2 * n + 1);
         }
     } else {
-        if (m == 0) {
+        if (m == 0 || (F == ML_Q6K && m == 2)) {
             float step[2], low;
             ml_steps<F>(t.w, i, 2 * q + i, ML_WSCALE, step, low);
-            t.s2 = kq_pack_f16x2(step[0], step[0]);
+            t.s2 = kq_pack_f16x2(step[m >> 1], step[m >> 1]);
             t.c2 = F == ML_Q4K ? kq_pack_f16x2(-low, -low) : 0u;
         }
         #pragma unroll

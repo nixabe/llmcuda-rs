@@ -1,6 +1,6 @@
 //! `nemochonk`'s matrix products against the CPU reference: the low-bit
-//! codebook formats on the prefill GEMM and the decode GEMV, and the decode
-//! products over Q8_0, bf16 and fp32.
+//! codebook formats and Q6_K on the prefill GEMM and the decode GEMV, and the
+//! decode products over Q4_K, IQ4_XS, Q8_0, bf16 and fp32.
 //!
 //! Skips without a device, and says so.
 
@@ -10,14 +10,14 @@ use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::device::driver_available;
-use llmcuda_cuda::kernels::hgemm::{HalfWeight, HgemmKernels, HgemmPlan, LowBit};
+use llmcuda_cuda::kernels::hgemm::{HalfWeight, HgemmKernels, HgemmPlan, LowBit, iq4xs_sequential};
 use llmcuda_cuda::kernels::muse::{Act22, MuseKernels, MuseWeight};
 use llmcuda_cuda::kernels::nemo::{NemoKernels, NemoWeight, StackRun, StackWeight};
 use llmcuda_gguf::GgmlType;
 use llmcuda_kernels::f16::round_through_f16;
 use llmcuda_kernels::iq_grids::{IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID};
 use llmcuda_kernels::iq2s_grid::IQ2S_GRID;
-use llmcuda_kernels::quant::dequantize_tensor;
+use llmcuda_kernels::quant::{dequantize_tensor, half_row_iq4_xs, half_row_q4_k};
 use llmcuda_kernels::rng::Xorshift64Star;
 
 fn device() -> Option<(Arc<CudaContext>, Arc<CudaStream>)> {
@@ -36,6 +36,7 @@ fn ggml(format: LowBit) -> GgmlType {
         LowBit::Iq2S => GgmlType::Iq2S,
         LowBit::Iq3Xxs => GgmlType::Iq3Xxs,
         LowBit::Iq3S => GgmlType::Iq3S,
+        LowBit::Q6K => GgmlType::Q6K,
     }
 }
 
@@ -45,11 +46,36 @@ fn low_bit(format: LowBit, rows: usize, k: usize, rng: &mut Xorshift64Star) -> (
     let mut bytes = Vec::new();
     for _ in 0..rows * k / 256 {
         let d = half::f16::from_f32(rng.next_f32_range(1e-4, 1e-2));
-        bytes.extend_from_slice(&d.to_le_bytes());
-        bytes.extend((2..format.block_bytes()).map(|_| rng.next_u64() as u8));
+        let from = bytes.len();
+        bytes.extend((0..format.block_bytes()).map(|_| rng.next_u64() as u8));
+        bytes[from + format.scale_at()..][..2].copy_from_slice(&d.to_le_bytes());
     }
     let values = dequantize_tensor(ggml(format), &bytes).unwrap();
     (bytes, values)
+}
+
+/// `values` of a matrix `bytes` as the wide GEMM stages them, less the
+/// format's power of two: rounded to binary16 once, but for Q6_K, whose step
+/// is rounded before its product with the code is.
+fn staged(format: LowBit, bytes: &[u8], values: &[f32]) -> Vec<f32> {
+    let unit = format.unit();
+    if format != LowBit::Q6K {
+        let once = |&v: &f32| round_through_f16(v / unit) * unit;
+        return values.iter().map(once).collect();
+    }
+    let step = |i: usize| {
+        let block = &bytes[i / 256 * 210..][..210];
+        let d = half::f16::from_le_bytes([block[208], block[209]]).to_f32();
+        d * f32::from(block[192 + i % 256 / 16] as i8)
+    };
+    let twice = |(i, &v): (usize, &f32)| match step(i) {
+        0.0 => 0.0,
+        step => {
+            let code = 4.0 * (v / step).round();
+            round_through_f16(code * round_through_f16(16.0 * step)) * unit
+        }
+    };
+    values.iter().enumerate().map(twice).collect()
 }
 
 fn codebooks(stream: &Arc<CudaStream>) -> CudaSlice<u64> {
@@ -110,14 +136,10 @@ fn the_low_bit_gemm_matches_its_rounding_contract() {
             hg.gemm_with_plan(&stream, w, &xh, &mut out, ws, tokens, n, k, n, false, plan)
                 .unwrap();
             let got = Cuda::download(&stream, &out).unwrap();
-            // Both operands in binary16, each rounded once; the weight's
-            // power of two is outside its rounding.
-            let unit = format.unit();
+            // Both operands in binary16; the weight's power of two is
+            // outside its rounding.
             let x16: Vec<f32> = x.iter().map(|&v| round_through_f16(v)).collect();
-            let w16: Vec<f32> = values
-                .iter()
-                .map(|&v| round_through_f16(v / unit) * unit)
-                .collect();
+            let w16 = staged(format, &bytes, &values);
             let error = worst(&got, &x16, &w16, tokens, n, k);
             println!("{format:?} {tokens} x {n} x {k} {plan:?}: {error:.2e}");
             assert!(error < 2e-6, "{format:?}: {error}");
@@ -131,6 +153,7 @@ fn the_decode_products_match_the_exact_ones() {
         return;
     };
     let nemo = NemoKernels::new(&ctx).unwrap();
+    let muse = MuseKernels::new(&ctx).unwrap();
     let grids = codebooks(&stream);
     let mut rng = Xorshift64Star::new(43);
     // An odd count of superblocks (768) and the model's widths.
@@ -158,6 +181,25 @@ fn the_decode_products_match_the_exact_ones() {
                 nemo.gemv(&stream, w, &planes, &mut y, rows, n, k).unwrap();
                 check(&format!("{format:?}"), &y, &values);
             }
+
+            // As the file has it, and an odd count of superblocks too.
+            let bytes = blocks(n, k, 144, 2, &mut rng);
+            let values = dequantize_tensor(GgmlType::Q4K, &bytes).unwrap();
+            let bytes = Cuda::upload(&stream, &bytes).unwrap();
+            let w = MuseWeight::Q4K(&bytes);
+            muse.gemv(&stream, w, &planes, &mut y, rows, n, k).unwrap();
+            // Its minimums' sum is of its codes' size, and cancels with it.
+            let got = Cuda::download(&stream, &y).unwrap();
+            let error = worst(&got, &x, &values, rows, n, k);
+            println!("Q4_K {rows} x {n} x {k}: {error:.2e}");
+            assert!(error < 2e-6, "Q4_K {rows} x {n} x {k}: {error}");
+            let mut bytes = blocks(n, k, 136, 1, &mut rng);
+            let values = dequantize_tensor(GgmlType::Iq4Xs, &bytes).unwrap();
+            iq4xs_sequential(&mut bytes);
+            let bytes = Cuda::upload(&stream, &bytes).unwrap();
+            let w = MuseWeight::Iq4Xs(&bytes);
+            muse.gemv(&stream, w, &planes, &mut y, rows, n, k).unwrap();
+            check("IQ4_XS", &y, &values);
 
             let q: Vec<i8> = (0..n * k).map(|_| (rng.next_u64() % 255) as i8).collect();
             let steps: Vec<half::f16> = (0..n * k / 32)
@@ -248,6 +290,67 @@ fn a_matrix_in_binary16_is_its_values_rounded_once() {
     }
 }
 
+/// The two four-bit formats of a wide pass at an odd count of superblocks,
+/// which the latent space's 768 is, and at the model's width: turned into
+/// binary16 as their reference is, bit for bit, and in the GEMM's own loop.
+#[test]
+fn the_four_bit_formats_of_a_wide_pass_match_their_staged_values() {
+    let Some((ctx, stream)) = device() else {
+        return;
+    };
+    let muse = MuseKernels::new(&ctx).unwrap();
+    let hg = HgemmKernels::new(&ctx).unwrap();
+    let mut rng = Xorshift64Star::new(59);
+    for (n, k) in [(264, 768), (72, 3072)] {
+        for q4 in [true, false] {
+            let name = if q4 { "Q4_K" } else { "IQ4_XS" };
+            let (bytes, staged) = if q4 {
+                let bytes = blocks(n, k, 144, 2, &mut rng);
+                let staged = half_row_q4_k(&bytes).unwrap();
+                (bytes, staged)
+            } else {
+                let mut bytes = blocks(n, k, 136, 1, &mut rng);
+                let staged = half_row_iq4_xs(&bytes).unwrap();
+                iq4xs_sequential(&mut bytes);
+                (bytes, staged)
+            };
+            let bytes = Cuda::upload(&stream, &bytes).unwrap();
+            let mut half = Cuda::alloc_zeros::<u16>(&stream, n * k).unwrap();
+            let w = match q4 {
+                true => MuseWeight::Q4K(&bytes),
+                false => MuseWeight::Iq4Xs(&bytes),
+            };
+            muse.half(&stream, w, 0, &mut half, n, k).unwrap();
+            let got = Cuda::download(&stream, &half).unwrap();
+            for (i, (got, want)) in got.iter().zip(&staged).enumerate() {
+                let got = half::f16::from_bits(*got).to_f32();
+                assert_eq!(got, *want, "{name} {n} x {k}: weight {i}");
+            }
+            for tokens in [9, 200] {
+                let x = rng.vec_f32(tokens * k, -3.0, 3.0);
+                let xd = Cuda::upload(&stream, &x).unwrap();
+                let mut xh = Cuda::alloc_zeros::<u16>(&stream, tokens * k).unwrap();
+                hg.to_half(&stream, &xd, &mut xh, tokens * k).unwrap();
+                let mut out = Cuda::alloc_zeros::<f32>(&stream, tokens * n).unwrap();
+                let room = hg.workspace_elems(tokens, n, k).max(1);
+                let mut ws = Cuda::alloc_zeros::<f32>(&stream, room).unwrap();
+                let w = match q4 {
+                    true => HalfWeight::Q4K { bytes: &bytes },
+                    false => HalfWeight::Iq4Xs { bytes: &bytes },
+                };
+                let ws = Some(&mut ws);
+                hg.gemm(&stream, w, &xh, &mut out, ws, tokens, n, k, n, false)
+                    .unwrap();
+                let got = Cuda::download(&stream, &out).unwrap();
+                let x16: Vec<f32> = x.iter().map(|&v| round_through_f16(v)).collect();
+                let error = worst(&got, &x16, &staged, tokens, n, k);
+                println!("{name} {tokens} x {n} x {k}: {error:.2e}");
+                assert!(error < 2e-6, "{name} {tokens} x {n} x {k}: {error}");
+            }
+        }
+    }
+}
+
 /// A matrix of blocks of `bytes` for 256 weights whose first `scales`
 /// binary16 are its scales, and the rest any bits.
 fn blocks(rows: usize, k: usize, bytes: usize, scales: usize, rng: &mut Xorshift64Star) -> Vec<u8> {
@@ -274,7 +377,7 @@ fn a_stack_of_matrices_has_each_ones_own_bits() {
     let k = 1536;
     // Rows by format, every one, with runs shorter than a block and odd
     // ones of the float formats.
-    let sizes = [40, 8, 72, 256, 24, 104, 136, 72, 4];
+    let sizes = [40, 8, 72, 256, 48, 24, 104, 136, 72, 4];
     let low: Vec<_> = LowBit::ALL
         .iter()
         .zip(sizes)
@@ -283,8 +386,8 @@ fn a_stack_of_matrices_has_each_ones_own_bits() {
             Cuda::upload(&stream, &format.planes(&bytes, n, k)).unwrap()
         })
         .collect();
-    let q: Vec<i8> = (0..sizes[4] * k).map(|_| rng.next_u64() as i8).collect();
-    let d: Vec<u16> = (0..sizes[4] * k / 32)
+    let q: Vec<i8> = (0..sizes[5] * k).map(|_| rng.next_u64() as i8).collect();
+    let d: Vec<u16> = (0..sizes[5] * k / 32)
         .map(|_| half::f16::from_f32(rng.next_f32_range(1e-4, 1e-2)).to_bits())
         .collect();
     let (q, d) = (
@@ -292,25 +395,25 @@ fn a_stack_of_matrices_has_each_ones_own_bits() {
         Cuda::upload(&stream, &d).unwrap(),
     );
     let upload = |bytes: Vec<u8>| Cuda::upload(&stream, &bytes).unwrap();
-    let q4 = upload(blocks(sizes[5], k, 144, 2, &mut rng));
-    let iq4 = upload(blocks(sizes[6], k, 136, 1, &mut rng));
+    let q4 = upload(blocks(sizes[6], k, 144, 2, &mut rng));
+    let iq4 = upload(blocks(sizes[7], k, 136, 1, &mut rng));
     let brain: Vec<u8> = rng
-        .vec_f32(sizes[7] * k, -0.1, 0.1)
+        .vec_f32(sizes[8] * k, -0.1, 0.1)
         .iter()
         .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
         .collect();
     let brain = upload(brain);
-    let full = Cuda::upload(&stream, &rng.vec_f32(sizes[8] * k, -0.1, 0.1)).unwrap();
+    let full = Cuda::upload(&stream, &rng.vec_f32(sizes[9] * k, -0.1, 0.1)).unwrap();
     let weight = |i: usize| match i {
-        0..4 => StackWeight::Nemo(NemoWeight::LowBit {
+        0..5 => StackWeight::Nemo(NemoWeight::LowBit {
             format: LowBit::ALL[i],
             bytes: &low[i],
             codebooks: &grids,
         }),
-        4 => StackWeight::Nemo(NemoWeight::Q8_0 { q: &q, scales: &d }),
-        5 => StackWeight::Q4K(&q4),
-        6 => StackWeight::Iq4Xs(&iq4),
-        7 => StackWeight::Bf16(&brain),
+        5 => StackWeight::Nemo(NemoWeight::Q8_0 { q: &q, scales: &d }),
+        6 => StackWeight::Q4K(&q4),
+        7 => StackWeight::Iq4Xs(&iq4),
+        8 => StackWeight::Bf16(&brain),
         _ => StackWeight::F32(&full),
     };
     for rows in 1..=4 {
@@ -319,8 +422,9 @@ fn a_stack_of_matrices_has_each_ones_own_bits() {
         nemo.quantize(&stream, &x, &mut planes, rows, k).unwrap();
         for picked in [
             &[0, 1, 2, 3, 4, 5][..],
-            &[8, 6, 7],
-            &[7, 5, 6, 0, 8, 3],
+            &[9, 7, 8, 6],
+            &[8, 6, 7, 0, 9, 3],
+            &[4, 6, 6, 4, 6, 6],
             &[2],
         ] {
             let make = |&i: &usize| Cuda::alloc_zeros::<f32>(&stream, rows * sizes[i]).unwrap();

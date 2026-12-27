@@ -19,6 +19,10 @@
 //!   signs of eight; the scale takes the eighth's four places, IQ2's a
 //!   nibble, IQ3's in the order one multiplication joins.
 //!
+//! - **A code that is signed as it is taken out.** Q6_K's six bits less 32
+//!   are their own two's complement with the upper bit turned over; in the
+//!   top of a byte there is no sign to extend (`ml_values`).
+//!
 //! Nothing is added or dropped: a superblock is the file's bytes in number,
 //! and each step can be undone.
 
@@ -136,6 +140,15 @@ impl Planes<'_> {
     }
 }
 
+/// Code `i` of a Q6_K superblock less 32, as six bits of two's complement
+/// (`dequantize_row_q6_K`, `ggml-quants.c`).
+fn q6_signed(sb: &[u8], i: usize) -> u32 {
+    let (half, group, at) = (i / 128, i / 32 % 4, i % 32);
+    let low = sb[64 * half + 32 * (group % 2) + at] >> (4 * (group / 2)) & 15;
+    let high = sb[128 + 32 * half + at] >> (2 * group) & 3;
+    u32::from(low | (high ^ 2) << 4)
+}
+
 fn word(bytes: &[u8], i: usize) -> u32 {
     u32::from_le_bytes(core::array::from_fn(|b| bytes[4 * i + b]))
 }
@@ -234,6 +247,30 @@ pub(super) fn pack_superblock(format: LowFormat, sb: &[u8], row: usize, out: &mu
                 });
             }
             planes.rows(&sb[..16]);
+        }
+        LowFormat::Q6K => {
+            // The low nibbles as Q4_K's codes; then byte `b` of word `w` of
+            // the high bits has elements `16 w + 4 f + b`, two bits each.
+            let codes: [u32; 256] = core::array::from_fn(|i| q6_signed(sb, i));
+            for i in 0..2 {
+                planes.words::<4, 16>(|q| {
+                    let low = |n: usize| codes[64 * q + 32 * i + n] & 15;
+                    core::array::from_fn(|w| {
+                        (0..4).fold(0, |x, b| {
+                            x | (low(8 * w + b) | low(8 * w + 4 + b) << 4) << (8 * b)
+                        })
+                    })
+                });
+            }
+            planes.words::<4, 16>(|q| {
+                core::array::from_fn(|w| {
+                    (0..16).fold(0, |x, n| {
+                        x | (codes[64 * q + 16 * w + n] >> 4) << (8 * (n % 4) + 2 * (n / 4))
+                    })
+                })
+            });
+            planes.records::<4>(|q| core::array::from_fn(|i| sb[192 + 4 * q + i]));
+            planes.rows(&sb[208..]);
         }
     }
 }

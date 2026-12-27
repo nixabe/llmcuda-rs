@@ -134,6 +134,7 @@ const IQ2: [LowFormat; 2] = [LowFormat::Iq2Xxs, LowFormat::Iq2S];
 const IQ3: [LowFormat; 2] = [LowFormat::Iq3Xxs, LowFormat::Iq3S];
 const FOUR_BITS: [LowFormat; 2] = [LowFormat::Iq4Xs, LowFormat::Q4K];
 const MXFP4: [LowFormat; 1] = [LowFormat::Mxfp4];
+const Q6: [LowFormat; 1] = [LowFormat::Q6K];
 
 fn clamped_swiglu<const N: usize>(formats: [LowFormat; N]) {
     check(SMALL, CLAMP, &formats.map(|f| gated(f, f, f)), &WIDTHS);
@@ -186,6 +187,12 @@ fn mxfp4_under_either_activation() {
     squared_relu(MXFP4);
 }
 
+#[test]
+fn q6_k_under_either_activation() {
+    clamped_swiglu(Q6);
+    squared_relu(Q6);
+}
+
 /// The layers `Hy4.1-flash-IQ3_S.gguf` has.
 #[test]
 fn a_format_a_matrix_as_the_file_mixes_them() {
@@ -227,11 +234,14 @@ fn at_the_second_models_widths() {
         num_experts: 24,
         top_k: 10,
     };
-    use LowFormat::{Iq2Xxs, Iq3S};
+    use LowFormat::{Iq2Xxs, Iq3S, Q4K, Q6K};
     let layers = [ungated(Iq2Xxs, Iq3S), ungated(Iq3S, Iq3S)];
     // NemoChonk's activation, which saturates.
     let bent = LowActivation::TanhReluSquared { limit: 16.0 };
     check(shape, bent, &layers, &[1, 3, 17, 128]);
+    // Those of its Q4_K_M file.
+    let layers = [ungated(Q4K, Q4K), ungated(Q4K, Q6K)];
+    check(shape, bent, &layers, &[1, 2, 3, 4, 17, 128, 2048]);
 }
 
 /// The bend is no rounding: a kernel without it would miss the reference by

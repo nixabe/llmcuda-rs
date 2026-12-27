@@ -89,11 +89,12 @@ pub enum HalfWeight<'a> {
     /// sub-block's `d * (ls - 32)`. Dense launches only, on backends where
     /// [`K_QUANTS`](super::kernels::K_QUANTS) is true.
     Iq4Xs { bytes: &'a CudaSlice<u8> },
-    /// IQ2_XXS, IQ2_S, IQ3_XXS or IQ3_S `[N][K]`, sorted by field
+    /// IQ2_XXS, IQ2_S, IQ3_XXS, IQ3_S or Q6_K `[N][K]`, sorted by field
     /// ([`LowBit::planes`], `K % 256 == 0`), with the codebooks of
     /// [`LowBit::codebooks`]. The staged weights are the correctly rounded
     /// fp16 of the stored value less its power of two
-    /// ([`LowBit::unit`]), which multiplies the fp32 result. Dense launches
+    /// ([`LowBit::unit`]), which multiplies the fp32 result; Q6_K's are
+    /// rounded twice, the step first, as [`Self::Q6K`]'s. Dense launches
     /// only, on backends where [`K_QUANTS`](super::kernels::K_QUANTS) is
     /// true.
     LowBit {

@@ -24,6 +24,8 @@
         muse_gemv_q4k_staged_impl<R, RPW>(sx, w, xh, xm, xl, xd, xs, y, n_rows, k, blockIdx.x);  \
     }
 MUSE_GEMV_STAGED(1, 4)
+// For an odd count of superblocks, which has no whole last trip to stage.
+MUSE_GEMV_I22(1, 4)
 MUSE_GEMV_I22(2, 8)
 MUSE_GEMV_I22(3, 8)
 MUSE_GEMV_I22(4, 8)
@@ -51,6 +53,7 @@ MUSE_GEMV_I22(8, 8)
         muse_gemv_iq4_staged_impl<R, RPW>(sx, w, xh, xm, xl, xd, xs, y, n_rows, k, blockIdx.x);  \
     }
 MUSE_GEMV_IQ4_STAGED(1, 4)
+MUSE_GEMV_IQ4(1, 4)
 MUSE_GEMV_IQ4(2, 8)
 MUSE_GEMV_IQ4(3, 8)
 MUSE_GEMV_IQ4(4, 8)

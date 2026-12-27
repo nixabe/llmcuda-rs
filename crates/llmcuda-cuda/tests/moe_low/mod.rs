@@ -45,6 +45,7 @@ pub fn dequantize(format: LowFormat, bytes: &[u8]) -> Vec<f32> {
         LowFormat::Iq4Xs => quant::dequantize_row_iq4_xs(bytes),
         LowFormat::Q4K => quant::dequantize_row_q4_k(bytes),
         LowFormat::Mxfp4 => quant::dequantize_row_mxfp4(bytes),
+        LowFormat::Q6K => quant::dequantize_row_q6_k(bytes),
     }
     .expect("whole superblocks")
 }
@@ -73,6 +74,7 @@ pub fn random_stack(
         LowFormat::Iq4Xs => 32.0 * 127.0,
         LowFormat::Q4K => 63.0 * 15.0,
         LowFormat::Mxfp4 => 12.0,
+        LowFormat::Q6K => 128.0 * 32.0,
     };
     for (i, block) in bytes.chunks_exact_mut(sb).enumerate() {
         for chunk in block.chunks_mut(8) {
@@ -88,7 +90,8 @@ pub fn random_stack(
             }
             continue;
         }
-        block[..2].copy_from_slice(&half::f16::from_f32(d).to_bits().to_le_bytes());
+        let at = if format == LowFormat::Q6K { 208 } else { 0 };
+        block[at..at + 2].copy_from_slice(&half::f16::from_f32(d).to_bits().to_le_bytes());
         if format == LowFormat::Q4K {
             // Minimums of half the range centre the weights on zero.
             let m = half::f16::from_f32(d * 7.5).to_bits().to_le_bytes();

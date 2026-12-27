@@ -11,9 +11,9 @@
 // their step come from.
 //
 // F 0..3 are the low-bit codebook formats by field (`low_bit.cuh`), `aux`
-// their codebooks; F 4 is Q8_0 split, `aux` its fp16 scales
-// `[n_rows][k / 32]`. `k % 256 == 0`, `n_rows % RPW == 0`.
-#define NEMO_Q8 4
+// their codebooks, and F 4 is Q6_K by field; F 5 is Q8_0 split, `aux` its
+// fp16 scales `[n_rows][k / 32]`. `k % 256 == 0`, `n_rows % RPW == 0`.
+#define NEMO_Q8 5
 #define NEMO_GWARPS 4
 
 template <int F>
@@ -27,6 +27,10 @@ __device__ __forceinline__ void nemo_codes(const unsigned char* __restrict__ w,
         c[2] = v.z;
         c[3] = v.w;
         ds = muse_h2f(((const unsigned short*)aux)[n * (k >> 5) + g]);
+    } else if (F == LB_Q6K) {
+        const LbRaw r = lb_load<LB_Q6K>(w, n_rows, k, n, g, hh);
+        lb_q6_codes(r, c);
+        ds = lb_q6_step(r, muse_h2f((unsigned short)r.d)) * 0.25f;
     } else {
         const LbRaw r = lb_load<F>(w, n_rows, k, n, g, hh);
         unsigned mult;
@@ -184,6 +188,7 @@ NEMO_GEMV_SET(iq2xxs, LB_IQ2XXS)
 NEMO_GEMV_SET(iq2s, LB_IQ2S)
 NEMO_GEMV_SET(iq3xxs, LB_IQ3XXS)
 NEMO_GEMV_SET(iq3s, LB_IQ3S)
+NEMO_GEMV_SET(q6k, LB_Q6K)
 NEMO_GEMV_SET(q8, NEMO_Q8)
 
 // Rows `row0 ..` of a matrix `[n_rows][k]` as binary16, `[..][k]`, for a
@@ -223,6 +228,7 @@ NEMO_HALF(iq2xxs, LB_IQ2XXS)
 NEMO_HALF(iq2s, LB_IQ2S)
 NEMO_HALF(iq3xxs, LB_IQ3XXS)
 NEMO_HALF(iq3s, LB_IQ3S)
+NEMO_HALF(q6k, LB_Q6K)
 NEMO_HALF(q8, NEMO_Q8)
 
 // y[r][n] = sum_k x[r][k] * w[n][k] in fp32 for a float matrix: bf16 (BF) or

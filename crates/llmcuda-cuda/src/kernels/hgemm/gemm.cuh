@@ -10,7 +10,8 @@
 // Q4_K (144 B / 256), each K a multiple of 256; FMT 8 is IQ4_XS (136 B /
 // 256) with its indices in sequence order (`iq4.cuh`), staged as Q8_0 is
 // from its table values and an fp16 step a sub-block; FMT 9..12 are the
-// low-bit codebook formats by field (`low_bit.cuh`), `ws` their codebooks.
+// low-bit codebook formats by field (`low_bit.cuh`), `ws` their codebooks,
+// and FMT 13 is Q6_K by field, staged as FMT 5 is but for a factor of 64.
 // WN is the warp
 // tile's weight rows (64 or 32); a block is 2 x 4 warps, 128 tokens by 4 * WN
 // rows. K must be a multiple of 32; M and N are masked.
@@ -330,6 +331,22 @@ __device__ __forceinline__ void hg_gemm(
                 hg_dequant4_affine(unpack_k(rw[i].w, rsv[i].w), d2, m2, h1.z, h1.w);
                 *(uint4*)(&Ws[s][hg_sw(r, w_sub * 2)]) = h0;
                 *(uint4*)(&Ws[s][hg_sw(r, w_sub * 2 + 1)]) = h1;
+            } else if (FMT == 13) {
+                // The step rounded to fp16, then each weight: 4 q * 16 step.
+                const LbRaw raw = {rw[i].x, rw[i].y, rw[i].z, rw[i].w};
+                unsigned c[4];
+                lb_q6_codes(raw, c);
+                const float step = lb_q6_step(raw, hg_half_to_float((unsigned short)raw.d) * 16.0f);
+                unsigned short sh;
+                asm("cvt.rn.f16.f32 %0, %1;" : "=h"(sh) : "f"(step));
+                const unsigned s2 = (unsigned)sh | ((unsigned)sh << 16);
+                uint4 h0, h1;
+                hg_dequant4(c[0], s2, h0.x, h0.y);
+                hg_dequant4(c[1], s2, h0.z, h0.w);
+                hg_dequant4(c[2], s2, h1.x, h1.y);
+                hg_dequant4(c[3], s2, h1.z, h1.w);
+                *(uint4*)(&Ws[s][hg_sw(r, w_sub * 2)]) = h0;
+                *(uint4*)(&Ws[s][hg_sw(r, w_sub * 2 + 1)]) = h1;
             } else if (FMT >= 9) {
                 // A magnitude times its odd multiplier is an integer below
                 // 2,048, exact in fp16; the product with `d` is the one
@@ -510,6 +527,8 @@ HG_ENTRY(hg_iq3xxs_256, 11, 64, 1)
 HG_ENTRY(hg_iq3xxs_128, 11, 32, 2)
 HG_ENTRY(hg_iq3s_256, 12, 64, 1)
 HG_ENTRY(hg_iq3s_128, 12, 32, 2)
+HG_ENTRY(hg_q6k_field_256, 13, 64, 1)
+HG_ENTRY(hg_q6k_field_128, 13, 32, 2)
 #else
 HG_ENTRY(hg_q8_256, 0, 64, 1)
 HG_ENTRY(hg_q8_128, 0, 32, 2)

@@ -29,8 +29,9 @@ fn the_compact_codebooks_are_the_ported_ones() {
     assert_eq!(words[codebooks::IQ3_S_AT..][..512], IQ3S_GRID);
 }
 
-/// A lay-out moves bits and does nothing else: every bit of a tile has a
-/// place of its own, and what a tile packs to is its bits' images together.
+/// A lay-out moves bits, and turns some of Q6_K's over, and does nothing
+/// else: every bit of a tile has a place of its own, and what a tile packs to
+/// differs from what zeros do by its bits' images together.
 #[test]
 fn a_packed_tile_is_the_files_bits_rearranged() {
     for format in LowFormat::ALL {
@@ -40,12 +41,18 @@ fn a_packed_tile_is_the_files_bits_rearranged() {
         let mut images = vec![0u8; bytes];
         let mut taken = vec![0u8; bytes];
         let (mut one, mut packed) = (vec![0u8; bytes], vec![0u8; bytes]);
+        let zeros = layout.pack(&one).expect("a whole expert");
+        assert!(
+            format == LowFormat::Q6K || zeros.iter().all(|&b| b == 0),
+            "{format:?}"
+        );
         for bit in 0..8 * bytes {
             one[bit / 8] = 1 << (bit % 8);
             layout
                 .pack_expert(&one, &mut packed)
                 .expect("a whole expert");
             one[bit / 8] = 0;
+            packed.iter_mut().zip(&zeros).for_each(|(p, z)| *p ^= z);
             let at = packed.iter().position(|&b| b != 0).expect("a place");
             assert_eq!(packed[at].count_ones(), 1, "{format:?}, bit {bit}");
             assert!(
@@ -62,6 +69,7 @@ fn a_packed_tile_is_the_files_bits_rearranged() {
                 images[at] |= packed[at];
             }
         }
+        images.iter_mut().zip(&zeros).for_each(|(i, z)| *i ^= z);
         assert_eq!(
             layout.pack(&file).expect("a whole expert"),
             images,

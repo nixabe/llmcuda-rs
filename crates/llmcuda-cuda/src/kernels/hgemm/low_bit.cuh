@@ -1,4 +1,4 @@
-// The codebook formats of two and three bits, sorted by field
+// The codebook formats of two and three bits, and Q6_K, sorted by field
 // (`hgemm::LowBit::planes`, which has the layout), sixteen adjacent weights
 // at a time: half of a group of 32, `hh` 0 or 1.
 //
@@ -7,6 +7,7 @@
 #define LB_IQ2S   1
 #define LB_IQ3XXS 2
 #define LB_IQ3S   3
+#define LB_Q6K    4
 
 // Byte offsets of the codebooks (`LowBit::codebooks`).
 #define LB_GRID_IQ2S   0
@@ -19,6 +20,8 @@ struct LbRaw {
     unsigned sgn;   // sixteen sign bits, or the group's signs and scale
     unsigned meta;  // high index bits | scale << 8
     unsigned d;     // fp16 bits
+    // Of Q6_K: the low nibbles of eight weights and of eight more, the high
+    // bits of all, and `d | scale << 16`.
 };
 
 // The fields of weights [32 g + 16 hh, .. + 16) of row `n` of a matrix
@@ -29,6 +32,20 @@ __device__ __forceinline__ LbRaw lb_load(const unsigned char* __restrict__ w, lo
     LbRaw r;
     const long long NK = N * K, nk = n * K;
     r.meta = 0;
+    if (F == LB_Q6K) {
+        const int s = 2 * g + hh;  // the row's sixteen
+        const unsigned char* h = w + NK / 2;
+        const unsigned char* c = h + NK / 4;
+        uint2 q;
+        asm volatile("ld.global.nc.L2::128B.v2.u32 {%0, %1}, [%2];"
+                     : "=r"(q.x), "=r"(q.y) : "l"(w + nk / 2 + 8 * s));
+        r.idx = q.x;
+        r.sgn = q.y;
+        r.meta = *(const unsigned*)(h + nk / 4 + 4 * s);
+        r.d = *(const unsigned short*)(c + NK / 16 + nk / 128 + 2 * (s >> 4)) |
+              (unsigned)c[nk / 16 + s] << 16;
+        return r;
+    }
     if (F == LB_IQ3S || F == LB_IQ3XXS) {
         asm volatile("ld.global.nc.L2::128B.u32 %0, [%1];"
                      : "=r"(r.idx) : "l"(w + nk / 4 + 8 * g + 4 * hh));
@@ -64,6 +81,22 @@ __device__ __forceinline__ LbRaw lb_load(const unsigned char* __restrict__ w, lo
         r.d = *(const unsigned short*)(s + NK / 8 + nk / 128 + 2 * (g >> 3));
     }
     return r;
+}
+
+// Q6_K's sixteen codes less 32, each times four: a two's complement of six
+// bits in the top of its byte is that, with no sign to extend. And its
+// step, `d` times a signed scale, which is so four times too large.
+__device__ __forceinline__ void lb_q6_codes(const LbRaw& r, unsigned (&c)[4]) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const unsigned q = i < 2 ? r.idx : r.sgn;
+        const unsigned low = i & 1 ? q >> 2 : q << 2;
+        const unsigned high = i < 3 ? r.meta << (6 - 2 * i) : r.meta;
+        c[i] = (low & 0x3C3C3C3Cu) | (high & 0xC0C0C0C0u);
+    }
+}
+__device__ __forceinline__ float lb_q6_step(const LbRaw& r, float d) {
+    return d * (float)(int)(signed char)(r.d >> 16);
 }
 
 // Four sign bits to four byte masks, and four magnitudes (none is zero, so

@@ -7,21 +7,24 @@
 // by quarter: record `(q, row)` has elements `64 q ..` of the row's 256, two
 // sub-blocks of 32, and is what one thread loads. A weight of every IQ
 // format is `d * step * v` with `v` a signed codebook value, and of Q4_K
-// `d * step * v - dmin * m`; of MXFP4 a power of two times `v`.
+// `d * step * v - dmin * m`; of MXFP4 a power of two times `v`; of Q6_K
+// `d * step * v` with a `v` of six bits and a signed step for every sixteen.
 
 #define ML_TILE 32
 
 __host__ __device__ constexpr int ml_superblock(int f) {
     return f == ML_IQ2XXS ? 66 : f == ML_IQ2S ? 82 : f == ML_IQ3XXS ? 98
-         : f == ML_IQ3S ? 110 : f == ML_Q4K ? 144 : 136;
+         : f == ML_IQ3S ? 110 : f == ML_Q4K ? 144 : f == ML_Q6K ? 210 : 136;
 }
 
 // Whether a format's weights come out of a codebook, by sign and magnitude.
 __host__ __device__ constexpr bool ml_coded(int f) { return f < ML_IQ4XS; }
+// Whether the halves of a sub-block have a scale each.
+__host__ __device__ constexpr bool ml_halved(int f) { return f == ML_IQ2S || f == ML_Q6K; }
 
 // A record as loaded: the codebook indices end to end (`ml_code`) or the
 // nibbles, a sign word a sub-block, scales, and `d`; `h` is the header of a
-// four-bit format.
+// four-bit format, or Q6_K's high bits.
 struct MlRec {
     unsigned c[8];
     unsigned s[2];
@@ -85,6 +88,11 @@ __device__ __forceinline__ void ml_rec(
         w.h = make_uint4(h.x, h.y, 0, 0);
     } else if constexpr (F == ML_Q4K) {
         w.h = kq_ldg16(x + row * 16);
+    } else if constexpr (F == ML_Q6K) {
+        w.h = kq_ldg16(x + at * 16);
+        x += PLANE * 16;
+        w.scales = *(const unsigned*)(x + at * 4);
+        w.half = kq_ldg2((const unsigned short*)(x + PLANE * 4 + row * 2));
     } else {
         w.half = kq_ldg2((const unsigned short*)(x + row * 2));
     }
@@ -96,7 +104,7 @@ __device__ __forceinline__ void ml_rec(
 template<int F>
 __device__ __forceinline__ void ml_settle(MlRec& w) {
     if constexpr (F == ML_IQ2S) w.scales = w.c[2] >> 16;
-    if constexpr (ml_coded(F)) w.d = ml_half((unsigned short)w.half);
+    if constexpr (ml_coded(F) || F == ML_Q6K) w.d = ml_half((unsigned short)w.half);
 }
 
 // Index `n` of a record as a byte offset into a table of `1 << SHIFT` bytes
@@ -175,6 +183,12 @@ __device__ __forceinline__ void ml_steps(
         const unsigned mn = j < 4 ? (b1 & 63u) : ((b2 >> 4) | ((b1 >> 6) << 4));
         step[0] = step[1] = ml_half((unsigned short)w.h.x) * scale * kq_small(sc);
         low = ml_half((unsigned short)(w.h.x >> 16)) * scale * kq_small(mn);
+    } else if constexpr (F == ML_Q6K) {
+        // `ml_values` has four times the weight's code.
+        const float d = w.d * (scale * 0.25f);
+        #pragma unroll
+        for (int n = 0; n < 2; ++n)
+            step[n] = d * (float)(int)(signed char)(w.scales >> (16 * i + 8 * n));
     } else {
         constexpr float UNIT = F == ML_IQ2XXS || F == ML_IQ2S ? 0.125f : F == ML_IQ3XXS ? 0.25f : 1.0f;
         const float d = w.d * (scale * UNIT);
@@ -190,8 +204,8 @@ __host__ __device__ constexpr int ml_book(int f) {
 
 // Words `2 m` and `2 m + 1` of sub-block `i`, eight weights before their
 // signs, a byte each: codebook magnitudes, the signed table values of IQ4_XS
-// and MXFP4, or
-// Q4_K's codes. `book` is the format's codebook.
+// and MXFP4, Q4_K's codes, or Q6_K's less 32 times four, signed: six bits of
+// two's complement in the top of their byte. `book` is the format's codebook.
 template<int F>
 __device__ __forceinline__ void ml_values(
     const MlRec& w, int i, int m, const unsigned char* book, unsigned g[2]
@@ -203,6 +217,14 @@ __device__ __forceinline__ void ml_values(
     } else if constexpr (ml_coded(F)) {
         g[0] = *(const unsigned*)(book + ml_code<F>(w, 8 * i + 2 * m));
         g[1] = *(const unsigned*)(book + ml_code<F>(w, 8 * i + 2 * m + 1));
+    } else if constexpr (F == ML_Q6K) {
+        const unsigned c = w.c[4 * i + m];
+        const unsigned h = i == 0 ? (m < 2 ? w.h.x : w.h.y) : (m < 2 ? w.h.z : w.h.w);
+        #pragma unroll
+        for (int n = 0; n < 2; ++n) {
+            const int up = 6 - 2 * (2 * (m & 1) + n);
+            g[n] = ((n == 0 ? c << 2 : c >> 2) & 0x3C3C3C3Cu) | ((h << up) & 0xC0C0C0C0u);
+        }
     } else {
         const unsigned c = w.c[4 * i + m];
         #pragma unroll

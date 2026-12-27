@@ -78,18 +78,19 @@ template<int F>
 __device__ __forceinline__ float ml_add(const MlUnit& w, const MlAct& a, float sum) {
     // Words of four weights whose sum stays inside an int: the largest
     // weight is 43 in IQ2, 62 in IQ3_XXS, 15 in IQ3_S and Q4_K, 12 in MXFP4
-    // and 127 in IQ4_XS, against 2^21. IQ2_S has a scale a half.
-    constexpr int SPAN = F == ML_IQ4XS ? 2 : F == ML_IQ3S || F == ML_Q4K || F == ML_MXFP4 ? 8 : 4;
+    // and 127 in IQ4_XS, and 128 in Q6_K, against 2^21. IQ2_S and Q6_K have
+    // a scale a half.
+    constexpr int SPAN = F == ML_IQ4XS || F == ML_Q6K ? 2 : F == ML_IQ3S || F == ML_Q4K || F == ML_MXFP4 ? 8 : 4;
     float part[2] = {0.0f, 0.0f};
     #pragma unroll
     for (int n = 0; n < 8; n += SPAN) {
         KqSum s = {0, 0, 0};
         #pragma unroll
         for (int m = n; m < n + SPAN; ++m) s = kq_dot4(w.g[m], a.h[m], a.m[m], a.l[m], s);
-        part[F == ML_IQ2S ? n >> 2 : 0] += kq_value(s);
+        part[ml_halved(F) ? n >> 2 : 0] += kq_value(s);
     }
     float v = __fmul_rn(part[0], w.step[0]);
-    if constexpr (F == ML_IQ2S) v = __fmaf_rn(part[1], w.step[1], v);
+    if constexpr (ml_halved(F)) v = __fmaf_rn(part[1], w.step[1], v);
     if constexpr (F == ML_Q4K) return sum + __fmaf_rn(-w.low, a.sum, __fmul_rn(v, a.d));
     return __fmaf_rn(v, a.d, sum);
 }

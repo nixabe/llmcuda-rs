@@ -5,11 +5,12 @@ use std::sync::Arc;
 use cudarc::driver::DeviceRepr;
 use llmcuda_backend::{Backend, KernelLaunch, PushArg};
 
+use super::super::hgemm::LowBit;
 use super::super::inkling::{InklingError, cfg, need};
 use super::super::muse::Act22;
 use super::kernels::NemoKernels;
 use super::products::{GEMV_MAX_ROWS, NemoWeight, TILES, WARPS};
-use crate::dev::{Cuda, CudaSlice, CudaStream};
+use crate::dev::{Cuda, CudaFunction, CudaSlice, CudaStream};
 
 /// Most matrices a launch multiplies by. Mirrors `NK_RUNS`.
 pub const STACK_RUNS: usize = 6;
@@ -36,6 +37,14 @@ impl StackWeight<'_> {
         !matches!(self, Self::Bf16(_) | Self::F32(_))
     }
 
+    fn is_low_bit(self, q6k: bool) -> bool {
+        let format = match self {
+            Self::Nemo(NemoWeight::LowBit { format, .. }) => format,
+            _ => return false,
+        };
+        (format == LowBit::Q6K) == q6k
+    }
+
     /// The kernel's name for the format, and where the elements and what
     /// goes with them are, once it is known to hold `[rows][k]`.
     fn parts(
@@ -51,12 +60,12 @@ impl StackWeight<'_> {
         };
         Ok(match self {
             Self::Nemo(w) => (w.format(rows, k)? as i32, w.addresses(stream)),
-            Self::Q4K(b) => (5, of(b, blocks * Q4K_BYTES)?),
-            Self::Iq4Xs(b) => (6, of(b, blocks * IQ4XS_BYTES)?),
-            Self::Bf16(b) => (7, of(b, 2 * rows * k)?),
+            Self::Q4K(b) => (6, of(b, blocks * Q4K_BYTES)?),
+            Self::Iq4Xs(b) => (7, of(b, blocks * IQ4XS_BYTES)?),
+            Self::Bf16(b) => (8, of(b, 2 * rows * k)?),
             Self::F32(w) => {
                 need("stack weights", w.len(), rows * k)?;
-                (8, [Cuda::address(w, stream).raw(), 0])
+                (9, [Cuda::address(w, stream).raw(), 0])
             }
         })
     }
@@ -122,40 +131,65 @@ impl NemoKernels {
         if runs.iter().any(|r| !r.w.is_blocks()) {
             need("stack x", x.len(), positions * k)?;
         }
-        let block = WARPS * TILES[positions - 1];
-        let mut of = StackArg {
-            w: [0; STACK_RUNS],
-            aux: [0; STACK_RUNS],
-            out: [0; STACK_RUNS],
-            format: [0; STACK_RUNS],
-            rows: [0; STACK_RUNS],
-            end: [i32::MAX; STACK_RUNS],
-        };
-        let mut blocks = 0;
-        for (i, run) in runs.iter().enumerate() {
-            need("stack out", run.out.len(), positions * run.rows)?;
-            let (format, [w, aux]) = run.w.parts(stream, run.rows, k)?;
-            blocks += run.rows.div_ceil(block);
-            (of.w[i], of.aux[i], of.format[i]) = (w, aux, format);
-            of.out[i] = Cuda::address(&*run.out, stream).raw();
-            of.rows[i] = run.rows as i32;
-            of.end[i] = blocks as i32;
+        // No kernel has Q6_K and the codebook formats, so a stack with both
+        // is two launches.
+        let q6k = runs.iter().any(|r| r.w.is_low_bit(true));
+        for (with_q6k, kernels) in [false, true].into_iter().zip(&self.stack) {
+            let here = |r: &&StackRun<'_>| (q6k && !r.w.is_low_bit(false)) == with_q6k;
+            let here = runs.iter().filter(here);
+            let kernel = &kernels[positions - 1];
+            launch(kernel, stream, planes, x, here, positions, k)?;
         }
-        // A block past the last run is none.
-        let k_i = k as i32;
-        let mut l = Cuda::launch(stream, &self.stack[positions - 1]);
-        l.value(&of)
-            .arg(&planes.hi)
-            .arg(&planes.mid)
-            .arg(&planes.lo)
-            .arg(&planes.d)
-            .arg(&planes.sum)
-            .arg(x)
-            .arg(&k_i);
-        // SAFETY: a warp its rows of one run, all inside the lengths checked
-        // above; the runs' matrices and outputs, reached by address, are
-        // borrowed until the launch is on `stream`, which orders it.
-        unsafe { l.launch(cfg((blocks, 1, 1), 32 * WARPS as u32, 0)) }?;
         Ok(())
     }
+}
+
+/// One launch of `kernel` over `runs`, if there are any, in formats it has.
+fn launch<'a, 'b: 'a>(
+    kernel: &CudaFunction,
+    stream: &Arc<CudaStream>,
+    planes: &Act22,
+    x: &CudaSlice<f32>,
+    runs: impl Iterator<Item = &'a StackRun<'b>>,
+    positions: usize,
+    k: usize,
+) -> Result<(), InklingError> {
+    let block = WARPS * TILES[positions - 1];
+    let mut of = StackArg {
+        w: [0; STACK_RUNS],
+        aux: [0; STACK_RUNS],
+        out: [0; STACK_RUNS],
+        format: [0; STACK_RUNS],
+        rows: [0; STACK_RUNS],
+        end: [i32::MAX; STACK_RUNS],
+    };
+    let mut blocks = 0;
+    for (i, run) in runs.enumerate() {
+        need("stack out", run.out.len(), positions * run.rows)?;
+        let (format, [w, aux]) = run.w.parts(stream, run.rows, k)?;
+        blocks += run.rows.div_ceil(block);
+        (of.w[i], of.aux[i], of.format[i]) = (w, aux, format);
+        of.out[i] = Cuda::address(&*run.out, stream).raw();
+        of.rows[i] = run.rows as i32;
+        of.end[i] = blocks as i32;
+    }
+    if blocks == 0 {
+        return Ok(());
+    }
+    // A block past the last run is none.
+    let k_i = k as i32;
+    let mut l = Cuda::launch(stream, kernel);
+    l.value(&of)
+        .arg(&planes.hi)
+        .arg(&planes.mid)
+        .arg(&planes.lo)
+        .arg(&planes.d)
+        .arg(&planes.sum)
+        .arg(x)
+        .arg(&k_i);
+    // SAFETY: a warp its rows of one run, all inside the lengths checked here
+    // and by the caller; the runs' matrices and outputs, reached by address,
+    // are borrowed until the launch is on `stream`, which orders it.
+    unsafe { l.launch(cfg((blocks, 1, 1), 32 * WARPS as u32, 0)) }?;
+    Ok(())
 }

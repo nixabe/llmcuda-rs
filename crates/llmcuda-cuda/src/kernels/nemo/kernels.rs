@@ -29,14 +29,15 @@ const SRC: &str = concat!(
 /// The `nemochonk` kernel set.
 pub struct NemoKernels {
     pub(super) quant22: CudaFunction,
-    /// By format (the four of `LowBit`, then Q8_0), then by rows.
-    pub(super) gemv: [[CudaFunction; GEMV_MAX_ROWS]; 5],
+    /// By format (those of `LowBit`, then Q8_0), then by rows.
+    pub(super) gemv: [[CudaFunction; GEMV_MAX_ROWS]; 6],
     /// By format, as `gemv`.
-    pub(super) half: [CudaFunction; 5],
+    pub(super) half: [CudaFunction; 6],
     pub(super) gemv_bf16: CudaFunction,
     pub(super) gemv_f32: CudaFunction,
-    /// By rows of activations.
-    pub(super) stack: [CudaFunction; GEMV_MAX_ROWS],
+    /// By rows of activations: of matrices in any format but Q6_K, and in
+    /// any but the codebook ones.
+    pub(super) stack: [[CudaFunction; GEMV_MAX_ROWS]; 2],
     pub(super) fan_out: CudaFunction,
     pub(super) step: CudaFunction,
     pub(super) act: CudaFunction,
@@ -85,14 +86,15 @@ impl NemoKernels {
         })?;
         let m = Cuda::load(ctx, &ptx)?;
         let k = |name: &str| Cuda::kernel(&m, name);
-        let gemv = |f: &str| -> Result<[CudaFunction; GEMV_MAX_ROWS], InklingError> {
+        let by_rows = |name: &str| -> Result<[CudaFunction; GEMV_MAX_ROWS], InklingError> {
             Ok([
-                k(&format!("nemo_gemv_{f}_r1"))?,
-                k(&format!("nemo_gemv_{f}_r2"))?,
-                k(&format!("nemo_gemv_{f}_r3"))?,
-                k(&format!("nemo_gemv_{f}_r4"))?,
+                k(&format!("{name}_r1"))?,
+                k(&format!("{name}_r2"))?,
+                k(&format!("{name}_r3"))?,
+                k(&format!("{name}_r4"))?,
             ])
         };
+        let gemv = |f: &str| by_rows(&format!("nemo_gemv_{f}"));
         Ok(Self {
             quant22: k("muse_quant22")?,
             gemv: [
@@ -100,6 +102,7 @@ impl NemoKernels {
                 gemv("iq2s")?,
                 gemv("iq3xxs")?,
                 gemv("iq3s")?,
+                gemv("q6k")?,
                 gemv("q8")?,
             ],
             half: [
@@ -107,16 +110,12 @@ impl NemoKernels {
                 k("nemo_half_iq2s")?,
                 k("nemo_half_iq3xxs")?,
                 k("nemo_half_iq3s")?,
+                k("nemo_half_q6k")?,
                 k("nemo_half_q8")?,
             ],
             gemv_bf16: k("nemo_gemv_bf16")?,
             gemv_f32: k("nemo_gemv_f32")?,
-            stack: [
-                k("nemo_stack_r1")?,
-                k("nemo_stack_r2")?,
-                k("nemo_stack_r3")?,
-                k("nemo_stack_r4")?,
-            ],
+            stack: [by_rows("nemo_stack")?, by_rows("nemo_stack_q6k")?],
             fan_out: k("nemo_fan_out")?,
             step: k("nemo_step")?,
             act: k("nemo_act")?,

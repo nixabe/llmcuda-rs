@@ -56,7 +56,7 @@ pub struct HgemmKernels {
     /// where [`K_QUANTS`] is true.
     k_quants: Option<[[CudaFunction; 2]; 4]>,
     /// The low-bit formats, `[LowBit][wide]`: see [`Self::enable_low_bit`].
-    low_bit: Option<[[CudaFunction; 2]; 4]>,
+    low_bit: Option<[[CudaFunction; 2]; 5]>,
     /// Grouped entries, `[format][wide]`: Q8_0, bf16, NVFP4, IQ2_S, Q2_0.
     pub(super) grouped: [[CudaFunction; 2]; 5],
     to_half: CudaFunction,
@@ -204,6 +204,7 @@ impl HgemmKernels {
             pair("iq2s")?,
             pair("iq3xxs")?,
             pair("iq3s")?,
+            pair("q6k_field")?,
         ]);
         Ok(())
     }

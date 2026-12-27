@@ -42,7 +42,7 @@ impl MuseKernels {
     /// [`Self::quantize`]'s), and a matrix `w` `[n_rows][k]`, contracted on
     /// integer dot products (`gemv.cuh`). A row's result does not depend on
     /// the rows beside it. `n_rows` is a multiple of [`GEMV_ROWS`], and `k`
-    /// of 512 (a trip's two superblocks).
+    /// of 256.
     #[allow(clippy::too_many_arguments)]
     pub fn gemv<'a>(
         &self,
@@ -55,9 +55,9 @@ impl MuseKernels {
         k: usize,
     ) -> Result<(), InklingError> {
         let (w, format, block) = w.into().parts();
-        if rows > GEMV_MAX_ROWS || !k.is_multiple_of(512) || !n_rows.is_multiple_of(GEMV_ROWS) {
+        if rows > GEMV_MAX_ROWS || !k.is_multiple_of(256) || !n_rows.is_multiple_of(GEMV_ROWS) {
             return Err(InklingError::Shape(
-                "at most eight rows against pairs of superblocks, a multiple of eight of them",
+                "at most eight rows against whole superblocks, a multiple of eight of them",
             ));
         }
         need("gemv w", w.len(), n_rows * (k / 256) * block)?;
@@ -68,6 +68,11 @@ impl MuseKernels {
         }
         let (n_i, k_i) = (n_rows as i32, k as i32);
         let (f, rpw) = &self.gemv[format][rows - 1];
+        // A staged trip is two superblocks.
+        let f = match rows == 1 && !k.is_multiple_of(512) {
+            true => &self.gemv_odd[format],
+            false => f,
+        };
         let mut l = Cuda::launch(stream, f);
         l.arg(w)
             .arg(&planes.hi)

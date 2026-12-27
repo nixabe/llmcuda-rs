@@ -351,10 +351,12 @@ static int capture(llama_model * model, llama_context * ctx, cb_state & st,
     }
 
     // Every position's winner, and by how much: what a greedy comparison needs
-    // to tell a wrong token from a tie the two engines round apart.
+    // to tell a wrong token from a tie the two engines round apart. And what
+    // the prompt's own next token cost, zero after its last.
     {
         std::vector<int32_t> top(n);
         std::vector<float> margin(n);
+        std::vector<float> nll(n);
         for (int p = 0; p < n; p++) {
             const float * row = llama_get_logits_ith(ctx, p);
             float first = -INFINITY, second = -INFINITY;
@@ -363,10 +365,16 @@ static int capture(llama_model * model, llama_context * ctx, cb_state & st,
                 else if (row[i] > second) { second = row[i]; }
             }
             margin[p] = first - second;
+            if (p + 1 < n) {
+                double sum = 0.0;
+                for (int i = 0; i < n_vocab; i++) { sum += std::exp((double) row[i] - first); }
+                nll[p] = (float) (std::log(sum) + first - row[tokens[p + 1]]);
+            }
         }
         const int64_t ne[4] = { n, 1, 1, 1 };
         w.record("api.top1", 1, ne, top.data(), (uint64_t) n);
         w.record("api.margin", 0, ne, margin.data(), (uint64_t) n);
+        w.record("api.nll", 0, ne, nll.data(), (uint64_t) n);
     }
 
     int best = 0;

@@ -654,8 +654,8 @@ the engine differs from itself by, when a prompt is cut elsewhere.
 
 ## NemoChonk Nano
 
-Two captures, from one load of the model by a program built on
-`tools/oracle/capture.cpp`:
+Two captures of each file, from one load of the model. The `IQ3_S` file's are by
+a program built on `tools/oracle/capture.cpp`:
 
 | | |
 | --- | --- |
@@ -670,6 +670,21 @@ Two captures, from one load of the model by a program built on
 every position, llama.cpp's likeliest token (`api.best`), its margin over the
 next (`api.gap`), and what the text's own next token cost it (`api.nll`), and
 the last position's logits.
+
+`capture.cpp` itself records all three too, the first two as `api.top1` and
+`api.margin`. It made the captures of the `Q4_K_M` file, which are 14 and 3,231
+tokens, by llama.cpp `79513e8` with its layers over two Quadro RTX 8000:
+
+```sh
+cd tools/oracle && make
+LLMCUDA_CAPTURE_SPLIT=layer LLMCUDA_CAPTURE_LOAD=mmap ./capture <model> \
+  nemochonk-q4km-golden.bin "The capital of France is Paris, and the capital of Japan is" \
+  'l_out-[0-9]+,indexer_top_k-[0-9]+,result_norm' \
+  nemochonk-q4km-long-golden.bin @long.txt
+```
+
+The second is 4.8 GB as written. The test reads `l_out` of the layers named
+above, `indexer_top_k` and what is of every position, 0.76 GB of it.
 
 ### Its image tower
 

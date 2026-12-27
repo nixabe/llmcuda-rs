@@ -6,7 +6,7 @@ use cudarc::driver::{CudaSlice, CudaStream};
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::muse::{
-    Act22, GEMV_MAX_ROWS, HEAD_DIM, MMA_MAX_ROWS, decode_splits, decode_workspace,
+    Act22, GEMV_MAX_ROWS, HEAD_DIM, MMA_MAX_ROWS, decode_splits_within, decode_workspace,
     prefill_workspace,
 };
 use llmcuda_model::MuseConfig;
@@ -131,7 +131,7 @@ impl MusePass {
         .into_iter()
         .max()
         .unwrap_or(0);
-        let splits = decode_splits(max_seq.max(1));
+        let splits = decode_splits_within(max_seq.max(1));
         let segments = rows;
         Ok(Self {
             width,
@@ -196,7 +196,7 @@ impl MusePass {
         model: &MuseModel,
         max_seq: usize,
     ) -> Res<()> {
-        let splits = decode_splits(max_seq.max(1));
+        let splits = decode_splits_within(max_seq.max(1));
         if splits > self.attn_splits {
             self.attn_ws = Cuda::alloc_zeros::<f32>(
                 stream,
@@ -210,7 +210,7 @@ impl MusePass {
 
     /// Bytes that [`Self::reserve`] would ask the device for.
     pub fn growth(&self, model: &MuseModel, max_seq: usize) -> usize {
-        match decode_splits(max_seq.max(1)) {
+        match decode_splits_within(max_seq.max(1)) {
             splits if splits > self.attn_splits => {
                 size_of::<f32>() * decode_workspace(self.rows, model.kv_heads, splits)
             }

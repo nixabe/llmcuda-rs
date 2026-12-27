@@ -156,7 +156,7 @@ impl NemoPass {
         shares: Shares<'a>,
     ) -> Res<()> {
         let rows = shares.iter().map(|share| share.rows).sum();
-        let reads = ((&mtp.token.0, false), Some((&mtp.trunk.0, false)));
+        let reads = [Some((&mtp.token.0, false)), Some((&mtp.trunk.0, false))];
         self.exchange(stream, model, None, reads, rows)?;
         let mut p = Products {
             stream,
@@ -176,7 +176,7 @@ impl NemoPass {
             experts: &mtp.experts,
             shares,
             then: Then::Head(&mtp.head),
-            l: model.layers.len(),
+            l: model.first + model.layers.len(),
             kept: None,
         };
         self.layer(stream, model, run, rows, &mut None)
@@ -192,7 +192,7 @@ impl NemoPass {
     ) -> Res<()> {
         let n = model.hidden();
         let mut embedded = self.scratch.get(stream, &self.parts.embedded);
-        Cuda::copy_from_host(stream, embeddings, &mut embedded, 0).map_err(err)?;
+        self.upload(stream, embeddings, &mut embedded)?;
         let mut h = self.scratch.get(stream, &self.parts.h);
         let (first, k, rest) = (trunk.first, trunk.of_first, trunk.rest);
         let rows = embeddings.len() / n;

@@ -1,5 +1,7 @@
 //! The model's weights on the device.
 
+use std::sync::Arc;
+
 use cudarc::driver::CudaSlice;
 use llmcuda_cuda::kernels::hgemm::HgemmKernels;
 use llmcuda_cuda::kernels::moe_low::{LowExperts, LowFormats};
@@ -7,6 +9,7 @@ use llmcuda_cuda::kernels::muse::MuseKernels;
 use llmcuda_cuda::kernels::nemo::{NemoKernels, StreamWrite};
 use llmcuda_model::{ModelConfig, NemoConfig};
 
+use super::embed::Embeddings;
 use super::weights::Matrix;
 
 /// What a block reads: a weight a stream, and the norm after.
@@ -108,7 +111,15 @@ impl Layer {
     }
 }
 
-/// The model's weights on one device, and the kernels that run it.
+/// What follows the last layer.
+pub(super) struct Head {
+    pub(super) read: Read,
+    pub(super) output: Matrix,
+}
+
+/// The model's weights on one device, and the kernels that run it: all of
+/// them, or those of some layers one after another where several devices have
+/// one model.
 pub struct NemoModel {
     pub(super) config: ModelConfig,
     pub(super) nemo: NemoConfig,
@@ -117,11 +128,14 @@ pub struct NemoModel {
     pub(super) hgemm: HgemmKernels,
     pub(super) experts: LowExperts,
     pub(super) codebooks: CudaSlice<u64>,
-    /// The embedding table, bf16 `[vocab][hidden]`, in host memory.
-    pub(super) embed: Box<dyn AsRef<[u8]> + Send + Sync>,
+    /// The one table of every device's part: the first reads the tokens'
+    /// embeddings, and the last those its MTP block takes.
+    pub(super) embed: Arc<Embeddings>,
+    /// Which of the model's layers the first of `layers` is.
+    pub(super) first: usize,
     pub(super) layers: Vec<Layer>,
-    pub(super) head: Read,
-    pub(super) output: Matrix,
+    /// With the last of them.
+    pub(super) head: Option<Head>,
 }
 
 impl NemoModel {
@@ -132,7 +146,7 @@ impl NemoModel {
 
     /// Vocabulary rows of the head.
     pub fn vocab(&self) -> usize {
-        self.output.rows
+        self.config.vocab_size as usize
     }
 
     pub(super) fn hidden(&self) -> usize {
@@ -149,15 +163,13 @@ impl NemoModel {
         self.nemo.sparse_budget as usize
     }
 
+    /// Whether layer `l` of those here attends.
+    pub(super) fn attends(&self, l: usize) -> bool {
+        self.nemo.is_attention((self.first + l) as u32)
+    }
+
     /// The embedding of `token`, appended to `out`.
     pub fn embedding(&self, token: u32, out: &mut Vec<f32>) {
-        let row = 2 * self.hidden();
-        let table: &[u8] = (*self.embed).as_ref();
-        let bytes = table[token as usize * row..][..row].as_chunks::<2>().0;
-        out.extend(
-            bytes
-                .iter()
-                .map(|&b| f32::from_bits(u32::from(u16::from_le_bytes(b)) << 16)),
-        );
+        self.embed.read(token, out);
     }
 }

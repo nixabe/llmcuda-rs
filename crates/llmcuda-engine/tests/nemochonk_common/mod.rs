@@ -4,6 +4,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use llmcuda_backend::Backend;
+use llmcuda_cuda::Cuda;
 use llmcuda_gguf::GgufFile;
 use llmcuda_kernels::nemochonk::forward::Weights;
 use llmcuda_kernels::quant;
@@ -46,6 +48,33 @@ pub fn model_at() -> Option<(PathBuf, GgufFile)> {
     }
     let file = GgufFile::open(&path).expect("the model parses");
     Some((path, file))
+}
+
+/// The cards to run the model in `file` on: `LLMCUDA_NEMOCHONK_CARDS`, or as
+/// few of those there are as hold its weights with 10 GiB each to spare. Where
+/// there are not enough, `None` with a `SKIPPED` line.
+pub fn cards(file: &GgufFile) -> Option<Vec<usize>> {
+    if !Cuda::available() {
+        println!("SKIPPED: no CUDA driver on this host");
+        return None;
+    }
+    let there = Cuda::device_count().expect("the driver counts its devices");
+    let asked = std::env::var("LLMCUDA_NEMOCHONK_CARDS");
+    let cards = match asked.as_deref().map(str::parse::<usize>) {
+        Ok(cards) => cards.expect("a number of cards"),
+        Err(_) if there == 0 => 1,
+        Err(_) => {
+            let card = Cuda::open(0).expect("device 0 opens");
+            let room = Cuda::memory_info(&card).expect("its memory").total - (10 << 30);
+            let weights = file.tensors().iter().map(|t| t.n_bytes);
+            weights.sum::<u64>().div_ceil(room) as usize
+        }
+    };
+    if cards > there {
+        println!("SKIPPED: the model takes {cards} cards, and {there} are visible");
+        return None;
+    }
+    Some((0..cards).collect())
 }
 
 /// The MTP block, `LLMCUDA_NEMOCHONK_MTP` or the in-tree one, or `None` with

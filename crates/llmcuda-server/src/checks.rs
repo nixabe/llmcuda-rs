@@ -283,6 +283,11 @@ mod tests {
                 None
             );
         }
+        // And a mode that a model is not written for by one that has another.
+        let nemochonk = |mode| refused("nemochonk", DeviceBackend::Cuda, &["--split-mode", mode]);
+        assert_eq!(nemochonk("layer"), None);
+        let why = nemochonk("tensor").unwrap();
+        assert!(why.contains("hy_v4_flash"), "{why}");
     }
 
     fn refused(architecture: &str, backend: DeviceBackend, flags: &[&str]) -> Option<String> {

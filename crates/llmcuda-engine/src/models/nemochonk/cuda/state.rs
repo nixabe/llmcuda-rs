@@ -12,10 +12,9 @@ use llmcuda_cuda::kernels::nemo::{
 use llmcuda_model::KvCacheType;
 
 use super::model::NemoModel;
-use super::{NemoError, Res, err};
+use super::{Res, err};
 use crate::cache::buffer::{Buffer, Home};
 use crate::cache::residents::Footprint;
-use crate::cache::{Saved, SequenceSave};
 
 /// What one layer keeps of a sequence.
 pub(super) enum LayerState {
@@ -64,10 +63,11 @@ impl DraftState {
     }
 }
 
-/// One sequence: its layers' states and how far it has read.
+/// One sequence: the states of one device's layers and how far it has read.
 pub struct NemoState {
     pub(super) position: usize,
     pub(super) capacity: usize,
+    row: CacheRow,
     pub(super) layers: Vec<LayerState>,
     /// Of a sequence that is drafted for.
     pub(super) draft: Option<DraftState>,
@@ -90,7 +90,7 @@ impl NemoState {
         let h = model.heads();
         let layers = (0..model.layers.len())
             .map(|l| {
-                Ok(if model.nemo.is_attention(l as u32) {
+                Ok(if model.attends(l) {
                     LayerState::attention(stream, row, capacity)?
                 } else {
                     LayerState::Recurrent {
@@ -103,6 +103,7 @@ impl NemoState {
         Ok(Self {
             position: 0,
             capacity,
+            row,
             layers,
             draft: None,
         })
@@ -110,14 +111,9 @@ impl NemoState {
 
     /// The same sequence, not begun, with what an MTP block keeps.
     pub fn drafted(mut self, stream: &Arc<CudaStream>, model: &NemoModel) -> Res<Self> {
-        let row = self.layers.iter().find_map(|l| match l {
-            LayerState::Attention { row, .. } => Some(*row),
-            LayerState::Recurrent { .. } => None,
-        });
-        let row = row.ok_or_else(|| err("no layer attends"))?;
         let trunk = UNREAD_ROWS * model.hidden();
         self.draft = Some(DraftState {
-            cache: LayerState::attention(stream, row, self.capacity)?,
+            cache: LayerState::attention(stream, self.row, self.capacity)?,
             read: 0,
             trunk: Cuda::alloc_zeros::<f32>(stream, trunk).map_err(err)?,
             unread: 0,
@@ -258,7 +254,7 @@ impl NemoCheckpoint {
     /// Floats of the recurrent layers' in one.
     pub fn floats(model: &NemoModel) -> usize {
         let h = model.heads();
-        let recurrent = |l: &usize| !model.nemo.is_attention(*l as u32);
+        let recurrent = |l: &usize| !model.attends(*l);
         let layers = (0..model.layers.len()).filter(recurrent).count();
         layers * h * (3 * DELTA_RECORD + DELTA_VALUE * DELTA_KEY)
     }
@@ -358,42 +354,5 @@ impl Footprint for NemoState {
 
     fn besides(&self) -> usize {
         self.bytes() - self.per_position() * self.capacity
-    }
-}
-
-impl SequenceSave for NemoState {
-    type With<'a> = &'a Arc<CudaStream>;
-    type Saved = NemoCheckpoint;
-    type Error = NemoError;
-
-    fn position(&self) -> usize {
-        self.position
-    }
-
-    fn max_seq(&self) -> usize {
-        self.capacity
-    }
-
-    fn save(&self, stream: Self::With<'_>, into: &mut NemoCheckpoint) -> Res<()> {
-        Self::save(self, stream, into)
-    }
-
-    fn restore(&mut self, stream: Self::With<'_>, from: &NemoCheckpoint) -> Res<()> {
-        Self::restore(self, stream, from)
-    }
-
-    /// Only to where it stands: the recurrence keeps no earlier position.
-    fn go_back(&mut self, _: Self::With<'_>, position: usize) -> Res<()> {
-        if position == self.position {
-            Ok(())
-        } else {
-            Err(err("a recurrent state cannot go back without a checkpoint"))
-        }
-    }
-}
-
-impl Saved for NemoCheckpoint {
-    fn position(&self) -> usize {
-        self.position
     }
 }

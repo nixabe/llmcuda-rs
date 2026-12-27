@@ -3,10 +3,12 @@
 //! routed experts in a narrow latent space, over three residual streams.
 //!
 //! The CPU reference is `llmcuda_kernels::nemochonk`, whose module page
-//! draws a layer out. It runs on CUDA only.
+//! draws a layer out. It runs on CUDA only, on one card or split by layer
+//! over several.
 
 pub mod cuda;
 pub(super) mod input;
+mod layers;
 pub(super) mod spec;
 
 /// Something the `nemochonk` forward could not do.

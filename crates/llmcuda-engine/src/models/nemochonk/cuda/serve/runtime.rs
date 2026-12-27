@@ -2,13 +2,11 @@
 
 use std::sync::Arc;
 
-use llmcuda_backend::Backend;
-use llmcuda_cuda::Cuda;
 use llmcuda_grammar::ToolConstraint;
 use llmcuda_sched::request::{BatchDescription, NewRequest, RequestId};
 use smallvec::SmallVec;
 
-use super::super::{NemoPass, NemoState};
+use super::super::NemoPass;
 use super::drafted::DRAFTS;
 use super::images::ImageRows;
 use super::load::{NemoRuntime, Sequence};
@@ -16,7 +14,6 @@ use super::refuse;
 use crate::cache::residents::{NoRoom, log_resume};
 use crate::cache::snapshots::SnapshotSlots;
 use crate::cache::{PrefixCache, Prompt};
-use crate::device::room::has_free;
 use crate::drafting::DraftTally;
 use crate::drafting::length::{Costs, Lengths};
 use crate::image::{ImagePlacement, SequenceImage, validate_placements};
@@ -32,29 +29,26 @@ impl NemoRuntime {
         // More than one row is unread where a sequence is resumed amid what
         // it had written.
         self.catch_up(seq, 1, 0)?;
-        let (stream, model) = (&self.stream, &self.model);
         let (tokens, rows, state) = (&self.pass_tokens, usize::from(pick), &mut seq.state);
-        let (from, hidden) = (state.position(), model.hidden());
+        let (from, hidden) = (state.position(), self.cards.hidden());
         let given = seq.image_rows.within(from, tokens.len(), hidden);
-        self.pass
-            .run_given(stream, model, state, tokens, &given, rows, None)?;
+        self.cards.run_given(state, tokens, &given, rows, None)?;
         drop(given);
         seq.image_rows.keep_from(from + tokens.len(), hidden);
         let chosen = if !pick {
             None
         } else if seq.picker.greedy() {
-            Some(self.pass.greedy(stream, model, 1)?[0])
+            Some(self.cards.greedy(1)?[0])
         } else {
-            Cuda::copy_to_host(stream, &self.pass.logits(stream), 0, &mut self.host_logits)?;
+            self.cards.logits(0, &mut self.host_logits)?;
             Some(seq.picker.pick(&mut self.host_logits, &mut self.scratch))
         };
         if let Some(drafting) = &self.drafting {
-            let (mtp, state) = (&drafting.mtp, &mut seq.state);
-            self.pass
-                .follow(stream, model, mtp, state, self.pass_tokens.len())?;
+            let rows = self.pass_tokens.len();
+            self.cards.follow(&drafting.mtp, &mut seq.state, rows)?;
         }
         self.residents
-            .checkpoint(&seq.state, stream, &mut seq.checkpoints)?;
+            .checkpoint(&seq.state, &self.cards, &mut seq.checkpoints)?;
         Ok(chosen)
     }
 
@@ -107,7 +101,7 @@ impl NemoRuntime {
     ) -> Result<(), RuntimeError> {
         while left > 0 {
             let fit = self.residents.before_boundary(seq.prefilled, left);
-            let rows = fit.min(self.pass.width());
+            let rows = fit.min(self.cards.width());
             let end = seq.prefilled + rows;
             self.pass_tokens.clear();
             let piece = &seq.tokens[seq.prefilled..end];
@@ -180,16 +174,13 @@ impl ModelRuntime for NemoRuntime {
         // undo.
         let resumed = resume.map_or(0, |found| found.position);
         let image_rows = match &mut self.tower {
-            Some(tower) => {
-                let (stream, model) = (&self.stream, &self.model);
-                ImageRows::encode(tower, stream, model, &self.pass, &images, resumed)?
-            }
+            Some(tower) => ImageRows::encode(tower, &self.cards, &images, resumed)?,
             None => ImageRows::default(),
         };
         let (state, checkpoints) = match resume {
             Some(found) => {
                 let at = found.position;
-                let resident = self.residents.take(found, &self.stream)?;
+                let resident = self.residents.take(found, &self.cards)?;
                 log_resume("nemochonk", req.id, at, prompt.len());
                 (resident.state, resident.checkpoints)
             }
@@ -198,13 +189,11 @@ impl ModelRuntime for NemoRuntime {
                 // a later, longer request can take it over.
                 let capacity = self.residents.capacity(full);
                 let live = self.sequences.values().map(|seq| seq.state.capacity());
-                let has = |bytes| has_free::<Cuda>(&self.stream, bytes);
+                let has = |bytes| self.cards.have_free(bytes);
                 (self.residents.make_room_for(capacity, live, has))
                     .map_err(|NoRoom| RuntimeError::NoRoom { positions: full })?;
-                let mut state = NemoState::new(&self.stream, &self.model, capacity, self.cache)?;
-                if self.drafting.is_some() {
-                    state = state.drafted(&self.stream, &self.model)?;
-                }
+                let drafted = self.drafting.is_some();
+                let state = self.cards.sequence(capacity, self.cache, drafted)?;
                 (state, self.residents.no_checkpoints())
             }
         };
@@ -246,7 +235,19 @@ impl ModelRuntime for NemoRuntime {
     }
 
     fn settle(&self) -> Result<(), RuntimeError> {
-        Ok(Cuda::synchronize(&self.stream)?)
+        Ok(self.cards.synchronize()?)
+    }
+
+    fn steps_ahead(&self) -> usize {
+        self.cards.steps_ahead()
+    }
+
+    fn mark(&mut self, slot: usize) -> Result<(), RuntimeError> {
+        Ok(self.cards.mark(slot)?)
+    }
+
+    fn reach(&self, slot: usize) -> Result<(), RuntimeError> {
+        Ok(self.cards.reach(slot)?)
     }
 
     fn execute(&mut self, scheduled: BatchDescription) -> Result<RuntimeStep, RuntimeError> {

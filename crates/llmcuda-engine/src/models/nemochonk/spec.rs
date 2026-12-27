@@ -1,5 +1,6 @@
 //! What the server asks of it before it is loaded.
 
+use core::ops::Range;
 use std::path::Path;
 
 use llmcuda_gguf::GgufFile;
@@ -8,6 +9,7 @@ use llmcuda_model::{DeviceBackend, ModelConfig, NemoConfig, PixtralConfig, nemoc
 use super::cuda::vision::NemoVision;
 use super::cuda::{NemoMtp, NemoPass, UNREAD_ROWS};
 use super::input::PixtralImages;
+use super::layers;
 use crate::models::images::ImageInput;
 use crate::models::spec::{gib, open};
 use crate::models::{FileSampling, ModelSpec, ServingOptions, SnapshotLayout, VramPlan};
@@ -51,38 +53,108 @@ impl ModelSpec for NemoChonk {
         Ok(())
     }
 
-    /// The forward's own scratch in place of the generic allowance, the
-    /// indexer's keys beside the keys and values, the vision tower, which
-    /// works in the forward's scratch, and the MTP block.
-    fn plan_vram(
+    /// Each card's layers with their caches and states, and in place of the
+    /// generic allowance the forward's own scratch. The first card has the
+    /// vision tower, which works in that, and the last the head and the MTP
+    /// block.
+    fn plan_cards(
         &self,
         config: &ModelConfig,
         options: &ServingOptions,
-        plan: &mut VramPlan,
-    ) -> Result<(), String> {
+        capacities: &[u64],
+        whole: VramPlan,
+    ) -> Result<Vec<VramPlan>, String> {
         let nemo: &NemoConfig = config.get().expect("a nemochonk configuration");
-        let slot = u64::from(options.total_context) / options.slots();
-        let tower = plan_tower(config, options, plan)?;
-        let pass = NemoPass::bytes_for(
-            config,
-            nemo,
-            options.prefill_chunk,
-            slot as usize,
-            SHADER_MODULES,
-            tower,
-        );
-        let pass = pass.map_err(|why| why.to_string())? as u64;
-        let layers = u64::from(config.num_attention_layers());
-        let keys = u64::from(options.total_context) * layers * 2 * u64::from(nemo.indexer_head_dim);
-        plan.budget.compute_buffer_bytes = pass;
-        plan.budget.kv_pool_bytes += keys;
-        plan_drafter(config, nemo, options, layers, plan)?;
-        plan.notes.push(format!(
-            "pass scratch     {:.2} GiB, indexer keys {:.2} GiB",
-            gib(pass),
-            gib(keys)
-        ));
-        Ok(())
+        let file = open(&options.model)?;
+        let positions = u64::from(options.total_context);
+        let ranges = layers::ranges(&file, config, positions, capacities);
+        let (weights, head) = layers::weight_bytes(&file, config);
+        let tower = plan_tower(config, options)?;
+        let drafter = match options.mtp_file() {
+            Some(path) => Some(NemoMtp::bytes_for(&open(path)?)),
+            None => None,
+        };
+        let count = ranges.len();
+        let plan = |(card, range): (usize, &Range<usize>)| {
+            let (first, last) = (card == 0, card + 1 == count);
+            let mut plan = whole.clone();
+            plan.vision_noted = true;
+            let attend = range.clone().filter(|&l| nemo.is_attention(l as u32));
+            let attend = attend.count() as u64;
+            let states = (range.len() as u64 - attend) * recurrent_bytes(config, nemo);
+            let caches = positions * layers::position_bytes(config, nemo);
+            let budget = &mut plan.budget;
+            budget.weights_bytes = weights[range.clone()].iter().sum();
+            budget.weights_bytes += if last { head } else { 0 };
+            budget.kv_pool_bytes = attend * caches;
+            budget.gdn_state_bytes = options.slots() * states;
+            let least = tower.as_ref().filter(|_| first).map_or(0, |t| t.scratch);
+            let pass = NemoPass::bytes_for(
+                config,
+                nemo,
+                options.prefill_chunk,
+                (positions / options.slots()) as usize,
+                SHADER_MODULES,
+                least,
+            );
+            let pass = pass.map_err(|why| why.to_string())? as u64;
+            // What the card before leaves its streams in.
+            let streams = u64::from(nemo.streams) * u64::from(config.hidden_size);
+            let inbox = if first {
+                0
+            } else {
+                4 * streams * options.prefill_chunk as u64
+            };
+            budget.compute_buffer_bytes = pass + inbox;
+            plan.checkpoint_bytes = states;
+            if count > 1 {
+                plan.notes.push(format!(
+                    "card {card}           layers {}-{}, {:.2} GiB of weights, {:.2} GiB of caches",
+                    range.start,
+                    range.end - 1,
+                    gib(plan.budget.weights_bytes),
+                    gib(plan.budget.kv_pool_bytes),
+                ));
+            }
+            if let Some(tower) = tower.as_ref().filter(|_| first) {
+                plan.budget.weights_bytes += tower.here;
+                plan.notes.push(tower.note.clone());
+            }
+            if let Some(block) = drafter {
+                // Every card takes its own states back, and the last has the
+                // block, its cache and the trunk's rows it has not read.
+                let unread = 4 * UNREAD_ROWS as u64 * u64::from(config.hidden_size);
+                let (block, caches, unread) = if last {
+                    (block, caches, unread)
+                } else {
+                    (0, 0, 0)
+                };
+                let kept = NemoPass::drafts_bytes((states / 4) as usize) as u64;
+                let kept = kept + unread * options.slots();
+                plan.checkpoint_bytes += unread;
+                plan.budget.weights_bytes += block;
+                plan.budget.kv_pool_bytes += caches;
+                plan.budget.compute_buffer_bytes += kept;
+                plan.notes.push(match last {
+                    true => format!(
+                        "drafter          {:.2} GiB MTP block, {:.2} GiB of its cache, {:.2} GiB \
+                         to take drafts back",
+                        gib(block),
+                        gib(caches),
+                        gib(kept)
+                    ),
+                    false => format!("drafter          {:.2} GiB to take drafts back", gib(kept)),
+                });
+            }
+            let keys = positions * attend * 2 * u64::from(nemo.indexer_head_dim);
+            plan.notes.push(format!(
+                "pass scratch     {:.2} GiB, indexer keys {:.2} GiB",
+                gib(pass + inbox),
+                gib(keys)
+            ));
+            Ok(plan)
+        };
+        ranges.iter().enumerate().map(plan).collect()
     }
 
     /// What a sequence resumes from: every recurrent layer's convolution
@@ -121,46 +193,23 @@ impl ModelSpec for NemoChonk {
     }
 }
 
-/// Count the MTP block: its weights, a layer more of the caches there are for
-/// `layers`, and what taking drafts back needs.
-fn plan_drafter(
-    config: &ModelConfig,
-    nemo: &NemoConfig,
-    options: &ServingOptions,
-    layers: u64,
-    plan: &mut VramPlan,
-) -> Result<(), String> {
-    let Some(path) = options.mtp_file() else {
-        return Ok(());
-    };
-    let weights = NemoMtp::bytes_for(&open(path)?);
-    let caches = plan.budget.kv_pool_bytes / layers;
-    let recurrent = u64::from(config.num_layers) - layers;
-    let state = nemo.conv_elements(&config.gdn) + nemo.state_elements(&config.gdn);
-    let unread = 4 * UNREAD_ROWS as u64 * u64::from(config.hidden_size);
-    let kept = NemoPass::drafts_bytes((recurrent * u64::from(state)) as usize) as u64
-        + unread * options.slots();
-    plan.budget.weights_bytes += weights;
-    plan.budget.kv_pool_bytes += caches;
-    plan.budget.compute_buffer_bytes += kept;
-    plan.notes.push(format!(
-        "drafter          {:.2} GiB MTP block, {:.2} GiB of its cache, {:.2} GiB to take drafts back",
-        gib(weights),
-        gib(caches),
-        gib(kept)
-    ));
-    Ok(())
+/// Bytes of a recurrent layer's convolution history and state.
+fn recurrent_bytes(config: &ModelConfig, nemo: &NemoConfig) -> u64 {
+    4 * u64::from(nemo.conv_elements(&config.gdn) + nemo.state_elements(&config.gdn))
 }
 
-/// Count the vision tower's weights, and give the scratch its encodes need.
-fn plan_tower(
-    config: &ModelConfig,
-    options: &ServingOptions,
-    plan: &mut VramPlan,
-) -> Result<usize, String> {
-    plan.vision_noted = true;
+/// What the vision tower takes of its card.
+struct Tower {
+    /// Its weights there.
+    here: u64,
+    /// The scratch its encodes need.
+    scratch: usize,
+    note: String,
+}
+
+fn plan_tower(config: &ModelConfig, options: &ServingOptions) -> Result<Option<Tower>, String> {
     let Some(path) = &options.mmproj else {
-        return Ok(0);
+        return Ok(None);
     };
     let file = open(path)?;
     let cfg = PixtralConfig::from_gguf(&file, config.hidden_size).map_err(|e| e.to_string())?;
@@ -172,8 +221,7 @@ fn plan_tower(
         0
     };
     let here = bytes.weights as u64 - host;
-    plan.budget.weights_bytes += here;
-    plan.notes.push(if options.vision_on_demand {
+    let note = if options.vision_on_demand {
         format!(
             "vision           {:.2} GiB of the tower on the device; {:.2} GiB in locked host \
              memory, through the pass's scratch as an image is encoded",
@@ -185,6 +233,10 @@ fn plan_tower(
             "vision           {:.2} GiB tower on the device; it works in the pass's scratch",
             gib(here)
         )
-    });
-    Ok(bytes.scratch[usize::from(options.vision_on_demand)])
+    };
+    Ok(Some(Tower {
+        here,
+        scratch: bytes.scratch[usize::from(options.vision_on_demand)],
+        note,
+    }))
 }

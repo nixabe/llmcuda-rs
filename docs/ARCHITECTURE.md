@@ -227,10 +227,11 @@ one place in the router, and `Devices`, its ordered list of cards, where
 others have one. Its context is what the fullest of its cards holds
 (`ModelSpec::plan_cards` gives a budget for each).
 
-Below, the runtime of a split model has a `Team` (`llmcuda-cuda::comm`): a
+Below, the runtime of `hy_v4_flash` has a `Team` (`llmcuda-cuda::comm`): a
 thread for each card, with its own context and stream, all running the same
-code on their own part. One thread does not drive two cards, because
-submitting launches is a good part of a decode step. In that code a rank asks
+code on their own part. One thread does not drive two cards that work on a
+layer together, because submitting launches is a good part of a decode step
+and they would wait for it in turn. In that code a rank asks
 its `Comm` for `llmcuda_backend::Collective`'s operations, and for a model on
 one card those do nothing, so its forward is written once.
 
@@ -243,6 +244,16 @@ what is computed from it on each card is the same to the bit. A rank whose job
 fails sets a word that every waiting kernel reads, so the others stop too, and
 the first error is the one reported.
 
+**`nemochonk` is split by layer alone, and one thread drives its cards**
+(`nemochonk/cuda/cards.rs`). They take turns at a pass, so what is submitted to
+the second is submitted while the first computes, and costs no time that a
+thread of its own would save. Each card has a pass and its part of a sequence's
+state, as the only card of an unsplit model has; between two of them is a
+`Link` (`llmcuda-cuda::comm::link`), an inbox on the second card's memory. The
+first copies its hidden states there on its own stream, over NVLink or PCIe or
+by way of the host, the second waits for that on its own, and an event each way
+keeps them in order.
+
 **A prompt goes through a layer split as a pipeline**, a piece on every card
 at once, if nothing on the way makes the host wait for one. The device thread
 gives the runtime its next prompt step while the last ones are unfinished, up
@@ -250,7 +261,8 @@ to `ModelRuntime::steps_ahead` (one a card and one more), and waits for the
 oldest. A step that decodes is not given out ahead: what is before it is
 waited for first and left out of its time, or the pace that `--max-step-ms`
 sets would be learned from the wrong steps. The runtime must not wait either,
-so its checkpoints in host memory are page-locked: a copy to ordinary memory
+so its checkpoints in host memory are page-locked, and so are the embeddings
+of a prompt on their way to a card: a copy to or from ordinary memory
 waits for all its card was given before, and one after every step made the
 cards take turns
 ([BENCHMARKS.md](BENCHMARKS.md#a-layer-split-is-a-pipeline-while-the-host-waits-for-none-of-it)).

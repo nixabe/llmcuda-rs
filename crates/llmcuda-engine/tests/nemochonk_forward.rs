@@ -7,18 +7,15 @@
 //! llama.cpp's own input to it, which is where a wrong layer shows; the
 //! CPU reference is held to the same captures by `nemochonk_reference`.
 //!
-//! Needs a device, the model and the captures (`docs/ORACLE.md`); skips
-//! without, and says so.
+//! A model that one card does not hold runs over as many as do, split by
+//! layer. Needs the devices, the model and its captures (`docs/ORACLE.md`);
+//! skips without, and says so.
 #[allow(dead_code)]
 mod nemochonk_common;
 
-use std::sync::Arc;
-
-use cudarc::driver::CudaStream;
 use llmcuda_backend::Backend;
 use llmcuda_cuda::Cuda;
-use llmcuda_cuda::device::driver_available;
-use llmcuda_engine::models::nemochonk::cuda::{NemoModel, NemoPass, NemoState};
+use llmcuda_engine::models::nemochonk::cuda::{NemoCards, NemoSequence};
 use llmcuda_gguf::GgufFile;
 use llmcuda_kernels::compare::compare;
 use llmcuda_model::KvCacheType;
@@ -31,78 +28,68 @@ const WIDTH: usize = 2048;
 const LAYER_COSINE: f32 = 0.999;
 
 struct Rig {
-    stream: Arc<CudaStream>,
-    model: NemoModel,
-    pass: NemoPass,
-    state: NemoState,
+    cards: NemoCards,
+    sequence: NemoSequence,
 }
 
 impl Rig {
     fn new(file: &GgufFile, capacity: usize) -> Option<Self> {
-        if !driver_available() {
-            println!("SKIPPED: no CUDA driver on this host");
-            return None;
-        }
-        let ctx = Cuda::open(0).expect("device 0 opens");
-        let stream = Cuda::default_stream(&ctx);
-        let model = NemoModel::load(&ctx, &stream, file).expect("the model loads");
-        let pass = NemoPass::new(&stream, &model, WIDTH, capacity).expect("scratch");
-        let state =
-            NemoState::new(&stream, &model, capacity, KvCacheType::F16).expect("a sequence");
-        Some(Self {
-            stream,
-            model,
-            pass,
-            state,
-        })
+        let cards = nemochonk_common::cards(file)?;
+        let open = |&ordinal| Cuda::default_stream(&Cuda::open(ordinal).expect("the device opens"));
+        let streams: Vec<_> = cards.iter().map(open).collect();
+        let layers = file.get_u32("nemochonk.block_count").expect("its layers") as usize;
+        let from = |card| layers * card / cards.len();
+        let ranges: Vec<_> = cards.iter().map(|&c| from(c)..from(c + 1)).collect();
+        println!("layers {ranges:?} on cards {cards:?}");
+        let cards =
+            NemoCards::load(&streams, file, &ranges, WIDTH, capacity, false).expect("it loads");
+        let sequence = (cards.sequence(capacity, KvCacheType::F16, false)).expect("a sequence");
+        Some(Self { cards, sequence })
     }
 
     /// `tokens` from the start in passes of `piece`; the logits of the last.
     fn run(&mut self, tokens: &[u32], piece: usize) -> Vec<f32> {
-        self.state.reset(&self.stream).unwrap();
+        self.sequence.reset(&self.cards).unwrap();
         for t in tokens.chunks(piece) {
-            self.pass
-                .run(&self.stream, &self.model, &mut self.state, t, 1, None)
-                .unwrap();
+            self.cards.run(&mut self.sequence, t, 1, None).unwrap();
         }
-        let all = Cuda::download(&self.stream, &self.pass.logits(&self.stream)).unwrap();
-        all[..self.model.vocab()].to_vec()
+        self.logits(0)
+    }
+
+    /// Row `row` of the last pass's.
+    fn logits(&self, row: usize) -> Vec<f32> {
+        let mut logits = vec![0.0; self.cards.vocab()];
+        self.cards.logits(row, &mut logits).unwrap();
+        logits
     }
 
     /// A pass that leaves the logits of four rows, against the head on one
     /// at a time.
     fn four_rows_of_logits_are_each_rows_own(&mut self, tokens: &[u32]) {
-        let (stream, model) = (self.stream.clone(), &self.model);
         let (first, last) = tokens.split_at(tokens.len() - 4);
-        self.state.reset(&stream).unwrap();
+        self.sequence.reset(&self.cards).unwrap();
         for (t, logits) in [(first, 0), (last, 4)] {
-            self.pass
-                .run(&stream, model, &mut self.state, t, logits, None)
-                .unwrap();
+            self.cards.run(&mut self.sequence, t, logits, None).unwrap();
         }
-        let all = Cuda::download(&stream, &self.pass.logits(&stream)).unwrap();
-        let hidden = Cuda::download(&stream, &self.pass.hidden(&stream)).unwrap();
-        let width = model.config().hidden_size as usize;
-        for (row, h) in all
-            .chunks(model.vocab())
-            .zip(hidden.chunks(width))
-            .take(last.len())
-        {
-            assert!(self.pass.head_of(&stream, model, h).unwrap() == row);
+        let all: Vec<_> = (0..4).map(|row| self.logits(row)).collect();
+        let hidden = self.cards.hidden_rows().unwrap();
+        let width = self.cards.config().hidden_size as usize;
+        for (row, h) in all.iter().zip(hidden.chunks(width)) {
+            assert!(self.cards.head_of(h).unwrap() == *row);
         }
     }
 
     /// Layer `l` alone over `streams`, from the start.
     fn layer(&mut self, l: usize, streams: &[f32]) -> Vec<f32> {
-        self.state.reset(&self.stream).unwrap();
+        self.sequence.reset(&self.cards).unwrap();
         self.layer_at(l, streams, 0)
     }
 
     /// The same at position `first`, after the passes before it.
     fn layer_at(&mut self, l: usize, streams: &[f32], first: usize) -> Vec<f32> {
-        let state = &mut self.state;
-        self.pass
-            .layer_from(&self.stream, &self.model, state, l, streams, first, None)
+        let sequence = &mut self.sequence;
+        self.cards
+            .layer_from(sequence, l, streams, first, None)
             .unwrap()
     }
 }
@@ -128,7 +115,7 @@ fn a_short_prompt_matches_llama_cpp_layer_by_layer_and_in_its_logits() {
         return;
     };
     let mut failures = Vec::new();
-    for l in 1..rig.model.config().num_layers as usize {
+    for l in 1..rig.cards.config().num_layers as usize {
         let got = rig.layer(l, &streams(&golden, l - 1));
         let r = compare(&got, &streams(&golden, l));
         println!(
@@ -167,7 +154,7 @@ fn a_prompt_past_the_attention_budget_matches_llama_cpp() {
     let Some(mut rig) = Rig::new(&file, prompt.len()) else {
         return;
     };
-    let hidden = rig.model.config().hidden_size as usize;
+    let hidden = rig.cards.config().hidden_size as usize;
     let budget = 2048;
     // Three attention layers from llama.cpp's own input, and what they
     // read. The rows go through in passes, so the later ones attend to
@@ -175,14 +162,14 @@ fn a_prompt_past_the_attention_budget_matches_llama_cpp() {
     let mut failures = Vec::new();
     for l in [3, 17, 36] {
         let input = streams(&golden, l - 1);
-        rig.state.reset(&rig.stream).unwrap();
+        rig.sequence.reset(&rig.cards).unwrap();
         let mut got = Vec::new();
         let (mut same, mut listed) = (0, 0);
         let picks = &golden.expect(&format!("indexer_top_k-{l}")).f32_data;
         for (i, piece) in input.chunks(WIDTH * 3 * hidden).enumerate() {
             let first = i * WIDTH;
             got.extend(rig.layer_at(l, piece, first));
-            let selected = Cuda::download(&rig.stream, rig.pass.selected()).unwrap();
+            let selected = rig.cards.selected(l).unwrap();
             for r in (first..first + piece.len() / (3 * hidden)).filter(|r| *r >= budget) {
                 let mut theirs = vec![false; prompt.len()];
                 for &p in &picks[r * budget..][..budget] {
@@ -218,10 +205,11 @@ fn a_q8_0_cache_reads_a_long_prompt_as_llama_cpps_binary16_one() {
     let Some(mut rig) = Rig::new(&file, capacity) else {
         return;
     };
-    let f16 = rig.state.bytes();
-    rig.state = NemoState::new(&rig.stream, &rig.model, capacity, KvCacheType::Q8_0).unwrap();
+    let f16 = rig.sequence.bytes();
+    let narrow = rig.cards.sequence(capacity, KvCacheType::Q8_0, false);
+    rig.sequence = narrow.unwrap();
     // 8 KiB a position of keys and values come to 17/32 of that.
-    assert_eq!(f16 - rig.state.bytes(), capacity * 8192 / 32 * 15);
+    assert_eq!(f16 - rig.sequence.bytes(), capacity * 8192 / 32 * 15);
     reads_as_llama_cpp(&mut rig, &golden);
 }
 
@@ -229,19 +217,19 @@ fn a_q8_0_cache_reads_a_long_prompt_as_llama_cpps_binary16_one() {
 /// costs, and the likeliest one, against llama.cpp's.
 fn reads_as_llama_cpp(rig: &mut Rig, golden: &Golden) {
     let prompt = tokens(golden);
-    let hidden = rig.model.config().hidden_size as usize;
+    let hidden = rig.cards.config().hidden_size as usize;
     let mut nll = Vec::new();
     let mut agree = 0;
-    let best = &golden.expect("api.best").i32_data;
-    rig.state.reset(&rig.stream).unwrap();
+    // The `IQ3_S` captures are older than `tools/oracle`'s name for it.
+    let best = golden.get("api.best");
+    let best = &best.unwrap_or_else(|| golden.expect("api.top1")).i32_data;
+    rig.sequence.reset(&rig.cards).unwrap();
     for piece in prompt.chunks(1100) {
-        let first = rig.state.position();
-        rig.pass
-            .run(&rig.stream, &rig.model, &mut rig.state, piece, 0, None)
-            .unwrap();
-        let rows = Cuda::download(&rig.stream, &rig.pass.hidden(&rig.stream)).unwrap();
+        let first = rig.sequence.position();
+        (rig.cards.run(&mut rig.sequence, piece, 0, None)).unwrap();
+        let rows = rig.cards.hidden_rows().unwrap();
         for (i, h) in rows.chunks(hidden).take(piece.len()).enumerate() {
-            let logits = rig.pass.head_of(&rig.stream, &rig.model, h).unwrap();
+            let logits = rig.cards.head_of(h).unwrap();
             let p = first + i;
             agree += usize::from(argmax(&logits) as i32 == best[p]);
             if let Some(&next) = prompt.get(p + 1) {

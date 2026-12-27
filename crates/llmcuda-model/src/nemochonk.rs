@@ -18,6 +18,7 @@ use crate::config::{AttentionConfig, DenseFfnConfig, FfnConfig, GdnConfig, KvCac
 use crate::features::{CacheFormats, DeviceBackend, Drafters, Features, PrefixReuse};
 use crate::gguf::{ConfigLoadError, Keys, check, invalid};
 use crate::settings::{ModelSettings, Settings};
+use crate::split::SplitModes;
 use crate::{ModelConfig, MoeConfig};
 
 /// The architecture string.
@@ -193,6 +194,10 @@ pub(crate) fn features(backend: DeviceBackend) -> Option<Features> {
             needs_template: true,
             reuse: PrefixReuse::Checkpoints,
             vram_checkpoints: true,
+            split: SplitModes {
+                layer: true,
+                tensor: false,
+            },
             ..Features::QWEN35
         }),
         DeviceBackend::Hip => None,

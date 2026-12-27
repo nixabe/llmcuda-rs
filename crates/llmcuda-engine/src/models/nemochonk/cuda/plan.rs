@@ -9,6 +9,7 @@ use llmcuda_cuda::kernels::nemo::GEMV_MAX_ROWS;
 use llmcuda_model::{ModelConfig, NemoConfig};
 
 use super::dims::Dims;
+use super::ends::Ends;
 use super::experts::ExpertPlan;
 use super::fp32::Fp32Gemm;
 use super::mixer::MixerPlan;
@@ -140,6 +141,8 @@ impl NemoPass {
             fp32: Fp32Gemm::new(stream, width, dims.experts.num_experts, dims.hidden)?,
             library: LibraryGemm::new(stream, width, &library_shapes(&dims)).map_err(err)?,
             embeddings: Vec::with_capacity(width * dims.hidden),
+            hidden: dims.hidden,
+            ends: Ends::default(),
             drafts: None,
         })
     }

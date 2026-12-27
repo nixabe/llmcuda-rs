@@ -12,6 +12,7 @@ use llmcuda_cuda::kernels::muse::Act22;
 use llmcuda_cuda::kernels::nemo::{GEMV_MAX_ROWS, StreamRead, StreamWrite};
 use smallvec::{SmallVec, smallvec};
 
+use super::ends::Ends;
 use super::experts::ExpertPass;
 use super::fp32::Fp32Gemm;
 use super::mixer::MixerPass;
@@ -56,7 +57,11 @@ pub struct NemoPass {
     pub(super) fp32: Fp32Gemm,
     /// For passes wide enough for it.
     pub(super) library: Option<LibraryGemm>,
+    /// Those of the last pass's tokens, `[rows][hidden]`.
     pub(super) embeddings: Vec<f32>,
+    pub(super) hidden: usize,
+    /// For a pass that goes on over another card's layers.
+    pub(super) ends: Ends,
     /// For a pass that drafts and verifies.
     pub(super) drafts: Option<DraftParts>,
 }
@@ -69,7 +74,13 @@ pub(super) enum Then<'a> {
     Block(&'a FeedForward),
     /// The head.
     Head(&'a Read),
+    /// The card after this one.
+    Leave,
 }
+
+/// What is read of the streams into `x` and `routed`, and whether each is
+/// wanted in fp32 of a wide pass too.
+pub(super) type Reads<'a> = [Option<(&'a Read, bool)>; 2];
 
 /// A sequence, and how many of a pass's rows are its next.
 pub(super) struct Turn<'a> {
@@ -104,24 +115,26 @@ pub(super) struct Run<'a> {
 
 impl<'a> Then<'a> {
     /// The inputs it reads, and whether a wide pass wants each in fp32 too.
-    fn reads(&self) -> ((&'a Read, bool), Option<(&'a Read, bool)>) {
+    fn reads(&self) -> Reads<'a> {
         match *self {
             Self::Layer(l) => {
                 let routed = |e: &'a Experts| {
                     let fp32 = e.router.in_fp32() || e.narrow.in_fp32();
                     (&e.read, fp32)
                 };
-                ((&l.read, l.mixer.reads_fp32()), l.experts().map(routed))
+                let mixer = (&l.read, l.mixer.reads_fp32());
+                [Some(mixer), l.experts().map(routed)]
             }
-            Self::Block(f) => ((&f.read, f.up.in_fp32()), None),
+            Self::Block(f) => [Some((&f.read, f.up.in_fp32())), None],
             // The head has the last rows only, and takes them from fp32.
-            Self::Head(read) => ((read, true), None),
+            Self::Head(read) => [Some((read, true)), None],
+            Self::Leave => [None, None],
         }
     }
 }
 
 impl<'a> Run<'a> {
-    /// Layer `l` of the trunk.
+    /// Layer `l` of those of the trunk that are here.
     fn of(model: &'a NemoModel, shares: Shares<'a>, l: usize, kept: Option<usize>) -> Self {
         Self {
             layer: &model.layers[l],
@@ -129,9 +142,12 @@ impl<'a> Run<'a> {
             shares,
             then: match model.layers.get(l + 1) {
                 Some(next) => Then::Layer(next),
-                None => Then::Head(&model.head),
+                None => match &model.head {
+                    Some(head) => Then::Head(&head.read),
+                    None => Then::Leave,
+                },
             },
-            l,
+            l: model.first + l,
             kept,
         }
     }
@@ -181,7 +197,8 @@ impl NemoPass {
     }
 
     /// Run `tokens`, those of `turns` one's after another's, each at its
-    /// sequence's next positions.
+    /// sequence's next positions, over the layers of `model`. Of tokens whose
+    /// rows come from the card before only the number matters.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn advance(
         &mut self,
@@ -194,7 +211,7 @@ impl NemoPass {
         mut tap: Option<Tap<'_>>,
         keep: bool,
     ) -> Res<()> {
-        let (rows, n) = (tokens.len(), model.hidden());
+        let rows = tokens.len();
         if rows == 0 || rows > self.width || logits > rows.min(GEMV_MAX_ROWS) {
             return Err(err(format!(
                 "a pass of {rows} rows, {logits} of them to the head, in one of {}",
@@ -216,21 +233,7 @@ impl NemoPass {
         if let Some(t) = tokens.iter().find(|&&t| t as usize >= model.vocab()) {
             return Err(err(format!("token {t} is outside the vocabulary")));
         }
-        self.embeddings.clear();
-        for &t in tokens {
-            model.embedding(t, &mut self.embeddings);
-        }
-        for some in given {
-            let from = some.at * n;
-            let place = self.embeddings.get_mut(from..from + some.rows.len());
-            let place = place.ok_or_else(|| err("given rows past the pass"))?;
-            place.copy_from_slice(some.rows);
-        }
-        let mut embedded = self.scratch.get(stream, &self.parts.embedded);
-        Cuda::copy_from_host(stream, &self.embeddings, &mut embedded, 0).map_err(err)?;
-        let mut h = self.scratch.get(stream, &self.parts.h);
-        let k = &model.nemo_kernels;
-        k.fan_out(stream, &embedded, &mut h, rows, n).map_err(err)?;
+        self.begin(stream, model, tokens, given)?;
         self.enter(stream, model, 0, rows)?;
         let mut at = 0;
         for l in 0..model.layers.len() {
@@ -248,14 +251,7 @@ impl NemoPass {
         for turn in turns {
             turn.state.position += turn.rows;
         }
-        if logits > 0 {
-            let from = (rows - logits) * n;
-            let hidden = self.scratch.get(stream, &self.x.full);
-            let mut last = self.scratch.get(stream, &self.last.full);
-            Cuda::copy(stream, &hidden, from, &mut last, 0, logits * n).map_err(err)?;
-            self.head(stream, model, logits)?;
-        }
-        Ok(())
+        self.end(stream, model, rows, logits)
     }
 
     /// The head's input of every row of the last pass, `[rows][hidden]`.
@@ -286,7 +282,7 @@ impl NemoPass {
         Ok(host)
     }
 
-    /// Run one layer alone over `streams` `[rows][3][hidden]` at positions
+    /// Run layer `l` of those here alone over `streams` `[rows][3][hidden]` at positions
     /// `first ..`, and return the streams after it: what a test holds to
     /// another implementation's layer, from that one's own input. `state`
     /// does not move.
@@ -354,6 +350,8 @@ impl NemoPass {
         model: &NemoModel,
         rows: usize,
     ) -> Res<()> {
+        let head = model.head.as_ref();
+        let head = head.ok_or_else(|| err("the head is on another card"))?;
         self.last
             .quantize(stream, model, &self.scratch, rows, model.hidden())?;
         let mut p = Products {
@@ -365,7 +363,7 @@ impl NemoPass {
             workspace: &self.parts.workspace,
             rows,
         };
-        p.run(&model.output, &self.last, &self.parts.logits)
+        p.run(&head.output, &self.last, &self.parts.logits)
     }
 
     /// What layer `l` reads of the streams as they stand.
@@ -475,14 +473,13 @@ impl NemoPass {
         self.exchange(stream, model, write, then.reads(), rows)
     }
 
-    /// [`Self::step`], with what is read next into `x` and `routed`, and
-    /// whether each is wanted in fp32 of a wide pass too.
+    /// [`Self::step`], with what is read next.
     pub(super) fn exchange(
         &mut self,
         stream: &Arc<CudaStream>,
         model: &NemoModel,
         write: Option<(&StreamWrite, bool)>,
-        (first, second): ((&Read, bool), Option<(&Read, bool)>),
+        [first, second]: Reads<'_>,
         rows: usize,
     ) -> Res<()> {
         let n = model.hidden();
@@ -501,7 +498,7 @@ impl NemoPass {
         let (mut to, mut routed) = (floats(&self.x), floats(&self.routed));
         let (planes, routed_planes) = (&mut self.x.planes, &mut self.routed.planes);
         let reads = [
-            Some(read_into(first, &mut to.0, &mut to.1, planes, narrow)),
+            first.map(|r| read_into(r, &mut to.0, &mut to.1, planes, narrow)),
             second.map(|r| read_into(r, &mut routed.0, &mut routed.1, routed_planes, narrow)),
         ];
         let eps = model.nemo.rms_eps();

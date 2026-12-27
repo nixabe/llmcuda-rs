@@ -8,7 +8,7 @@ use llmcuda_cuda::kernels::nemo::GEMV_MAX_ROWS;
 use llmcuda_sched::request::RequestId;
 use smallvec::SmallVec;
 
-use super::super::{NemoPass, NemoState};
+use super::super::{NemoPass, NemoSequence};
 use super::drafted::since;
 use super::load::{NemoRuntime, Sequence};
 use crate::drafting::together::{Pace, SharedStep};
@@ -84,20 +84,19 @@ impl NemoRuntime {
         let tokens = windows.iter().flatten().map(|&t| t as u32);
         self.pass_tokens.extend(tokens);
         let rows = self.pass_tokens.len();
-        let (stream, model, tokens) = (&self.stream, &self.model, &self.pass_tokens);
+        let tokens = &self.pass_tokens;
         let states = taken.iter_mut().map(|(_, seq)| &mut seq.state);
-        let mut states: SmallVec<[&mut NemoState; NemoPass::TOGETHER]> = states.collect();
+        let mut states: SmallVec<[&mut NemoSequence; NemoPass::TOGETHER]> = states.collect();
         if rows == states.len() {
-            self.pass.run_together(stream, model, &mut states, tokens)?;
+            self.cards.run_together(&mut states, tokens)?;
         } else {
             let each: SmallVec<[usize; NemoPass::TOGETHER]> =
                 windows.iter().map(|w| w.len()).collect();
-            self.pass
-                .verify_together(stream, model, &mut states, &each, tokens)?;
+            self.cards.verify(&mut states, &each, tokens)?;
         }
         drop(states);
         let greedy = match taken.iter().any(|(_, seq)| seq.picker.greedy()) {
-            true => self.pass.greedy(stream, model, rows)?,
+            true => self.cards.greedy(rows)?,
             false => Vec::new(),
         };
         let mut from = 0;
@@ -153,15 +152,12 @@ impl NemoRuntime {
         let tokens: SmallVec<[_; Pace::TEXTS]> = of().map(|i| unread(&taken[i].1)).collect();
         let tokens: SmallVec<[&[u32]; Pace::TEXTS]> = tokens.iter().map(|t| &t[..]).collect();
         let states = taken.iter_mut().zip(&wanted).filter(|(_, w)| **w);
-        let mut states: SmallVec<[&mut NemoState; Pace::TEXTS]> =
+        let mut states: SmallVec<[&mut NemoSequence; Pace::TEXTS]> =
             states.map(|((_, seq), _)| &mut seq.state).collect();
         let Some(drafting) = &self.drafting else {
             return Ok(drafted);
         };
-        let (stream, model, mtp) = (&self.stream, &self.model, &drafting.mtp);
-        let said = self
-            .pass
-            .draft_together(stream, model, mtp, &mut states, &tokens)?;
+        let said = (self.cards).draft_together(&drafting.mtp, &mut states, &tokens)?;
         for (i, said) in of().zip(said) {
             drafted[i] = Some(said);
         }

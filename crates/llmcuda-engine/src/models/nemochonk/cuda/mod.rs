@@ -1,5 +1,5 @@
-//! `nemochonk` on one CUDA device: the weights, a sequence's caches and
-//! states, and the passes that advance it.
+//! `nemochonk` on CUDA: the weights, a sequence's caches and states, and
+//! the passes that advance it.
 //!
 //! **Passes.** A pass is consecutive positions of one sequence, a piece of
 //! its prompt or a token and what is drafted after it (`verify`), or the next
@@ -17,20 +17,28 @@
 //! **Experts.** The routed experts run a (token, expert) pair at a time at
 //! every width (`experts`).
 //!
+//! **Cards.** Everything named so far is one card's: all of the model's
+//! layers, or some of them where several cards have one model (`cards`).
+//!
 //! **Host.** The embedding table stays in host memory: a pass reads a few
 //! megabytes of it, and it is as large as 150,000 positions of the caches.
 //! An image's rows, which take the place of embeddings, are there too.
 
+mod cards;
 mod dims;
+mod embed;
+mod ends;
 mod experts;
 mod fp32;
 mod load;
 mod mixer;
 mod model;
 mod mtp;
+mod parts;
 mod pass;
 mod plan;
 mod scratch;
+mod sequence;
 pub mod serve;
 mod state;
 mod together;
@@ -38,11 +46,13 @@ mod verify;
 pub mod vision;
 mod weights;
 
+pub use cards::NemoCards;
 pub use load::{Place, Upload};
 pub use model::NemoModel;
 pub use mtp::NemoMtp;
 pub(super) use pass::Given;
 pub use pass::{NemoPass, Tap};
+pub use sequence::{NemoSave, NemoSequence};
 pub(super) use state::UNREAD_ROWS;
 pub use state::{NemoCheckpoint, NemoState};
 

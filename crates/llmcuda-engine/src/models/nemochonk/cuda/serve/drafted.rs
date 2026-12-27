@@ -1,18 +1,14 @@
 //! A decode step of one sequence over what the MTP block drafts.
 
 use std::path::Path;
-use std::sync::Arc;
 use std::time::Instant;
 
-use cudarc::driver::{CudaContext, CudaStream};
-use llmcuda_backend::Backend;
-use llmcuda_cuda::Cuda;
 use llmcuda_cuda::kernels::nemo::GEMV_MAX_ROWS;
 use llmcuda_gguf::GgufFile;
 use llmcuda_sched::request::RequestId;
 use smallvec::SmallVec;
 
-use super::super::{NemoModel, NemoMtp, NemoPass, NemoState};
+use super::super::{NemoCards, NemoMtp, NemoPass, NemoSequence};
 use super::load::{NemoRuntime, Sequence};
 use crate::cache::residents::Residents;
 use crate::drafting::length::{Costs, Prior, Step};
@@ -51,16 +47,14 @@ pub(super) struct Drafting {
 impl Drafting {
     /// Load the block in the file at `path`, to draft as `runtime` says.
     pub(super) fn load(
-        ctx: &Arc<CudaContext>,
-        stream: &Arc<CudaStream>,
         path: &Path,
-        model: &NemoModel,
+        cards: &NemoCards,
         runtime: &RuntimeConfig,
     ) -> Result<Self, RuntimeError> {
         let file = GgufFile::open(path)?;
         let costs = Costs::new(DRAFTS);
         Ok(Self {
-            mtp: NemoMtp::load(ctx, stream, &file, model)?,
+            mtp: cards.load_mtp(&file)?,
             most: runtime.mtp_drafts.min(GEMV_MAX_ROWS - 1),
             least: runtime.draft_n_min,
             p_min: runtime.draft_p_min,
@@ -73,7 +67,7 @@ impl Drafting {
     /// The most tokens to draft for `seq` now: as many as its text has been
     /// worth, short of the request's last token, of the next retention
     /// boundary, which a pass never crosses, and of the sequence's end.
-    pub(super) fn room(&self, residents: &Residents<NemoState>, seq: &Sequence) -> usize {
+    pub(super) fn room(&self, residents: &Residents<NemoSequence>, seq: &Sequence) -> usize {
         let at = seq.state.position();
         let room = (self.most)
             .min(seq.lengths.drafted())
@@ -111,10 +105,8 @@ impl NemoRuntime {
         }
         let tokens = seq.tokens[at + 1 - unread..=at - leave].iter();
         let tokens: SmallVec<[u32; 32]> = tokens.map(|&t| t as u32).collect();
-        let (stream, model, mtp) = (&self.stream, &self.model, &drafting.mtp);
-        self.pass
-            .catch_up(stream, model, mtp, &mut seq.state, &tokens)?;
-        Ok(())
+        let caught_up = (self.cards).catch_up(&drafting.mtp, &mut seq.state, &tokens);
+        Ok(caught_up?)
     }
 
     /// One decode step of `seq`: `token` and what is drafted after it in one
@@ -135,7 +127,6 @@ impl NemoRuntime {
         seq.tokens.push(token);
         let drafting = self.drafting.as_mut().expect("the caller has seen it");
         let most = drafting.room(&self.residents, seq);
-        let (stream, model) = (&self.stream, &self.model);
         let began = Instant::now();
         drafting.drafted.clear();
         if most > 0 {
@@ -148,16 +139,9 @@ impl NemoRuntime {
                     && so_far.last().is_none_or(|d| d.1 >= p_min)
                     && lengths.goes_on(costs, so_far.iter().map(|d| d.1))
             };
-            let (tokens, drafted) = (&self.pass_tokens, &mut drafting.drafted);
-            self.pass.draft(
-                stream,
-                model,
-                &drafting.mtp,
-                &mut seq.state,
-                tokens,
-                more,
-                drafted,
-            )?;
+            let (mtp, drafted) = (&drafting.mtp, &mut drafting.drafted);
+            self.cards
+                .draft(mtp, &mut seq.state, &self.pass_tokens, more, drafted)?;
         }
         let said = drafting.drafted.iter().map(|d| d.1);
         let sure = said.take_while(|&said| said >= drafting.p_min);
@@ -174,14 +158,13 @@ impl NemoRuntime {
         let drafting_ms = since(began);
 
         let rows = window.len();
-        let (stream, model) = (&self.stream, &self.model);
         let began = Instant::now();
         self.pass_tokens.clear();
         self.pass_tokens.extend(window.iter().map(|&t| t as u32));
-        self.pass
-            .verify(stream, model, &mut seq.state, &self.pass_tokens)?;
+        self.cards
+            .verify(&mut [&mut seq.state], &[rows], &self.pass_tokens)?;
         let greedy = match seq.picker.greedy() {
-            true => self.pass.greedy(stream, model, rows)?,
+            true => self.cards.greedy(rows)?,
             false => Vec::new(),
         };
         let (kept, next) = self.choose(id, seq, &window, 0, &greedy, generated, stopped)?;
@@ -221,9 +204,7 @@ impl NemoRuntime {
             let chosen = if seq.picker.greedy() {
                 greedy[from + row]
             } else {
-                let at = (from + row) * self.host_logits.len();
-                let logits = self.pass.logits(&self.stream);
-                Cuda::copy_to_host(&self.stream, &logits, at, &mut self.host_logits)?;
+                self.cards.logits(from + row, &mut self.host_logits)?;
                 seq.picker.pick(&mut self.host_logits, &mut self.scratch)
             };
             next.get_or_insert(chosen);
@@ -243,18 +224,17 @@ impl NemoRuntime {
         from: usize,
         kept: usize,
     ) -> Result<(), RuntimeError> {
-        let stream = &self.stream;
         if self.drafting.is_some() {
-            self.pass.note(stream, &mut seq.state, from, kept)?;
+            self.cards.note(&mut seq.state, from, kept)?;
         }
         if kept < window.len() {
             let rows = window.len();
-            self.pass.stand(stream, &mut seq.state, from, rows, kept)?;
+            self.cards.stand(&mut seq.state, from, rows, kept)?;
         }
         seq.tokens.extend_from_slice(&window[1..kept]);
         seq.tally.add(window.len(), kept);
         self.residents
-            .checkpoint(&seq.state, stream, &mut seq.checkpoints)?;
+            .checkpoint(&seq.state, &self.cards, &mut seq.checkpoints)?;
         Ok(())
     }
 }

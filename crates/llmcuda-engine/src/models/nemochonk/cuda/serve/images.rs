@@ -4,8 +4,8 @@
 use smallvec::SmallVec;
 
 use super::super::Given;
+use super::super::NemoCards;
 use super::super::vision::NemoVision;
-use super::super::{NemoModel, NemoPass};
 use crate::image::SequenceImage;
 use crate::serving::runtime::RuntimeError;
 
@@ -33,12 +33,13 @@ impl ImageRows {
     /// what the last pass left in its scratch.
     pub(super) fn encode(
         tower: &mut NemoVision,
-        stream: &std::sync::Arc<cudarc::driver::CudaStream>,
-        model: &NemoModel,
-        pass: &NemoPass,
+        cards: &NemoCards,
         images: &[SequenceImage],
         prefilled: usize,
     ) -> Result<Self, RuntimeError> {
+        // The tower is on the card its rows enter by.
+        let card = cards.first();
+        let (stream, kernels) = (&card.stream, &card.model.muse_kernels);
         let needed = images.iter().filter(|i| i.placement.end() > prefilled);
         let encoded = needed.map(|image| {
             let (at, grid) = (&image.placement, &image.image);
@@ -48,7 +49,7 @@ impl ImageRows {
                     at.grid_h, at.grid_w, grid.grid_w, grid.grid_h
                 )));
             }
-            let rows = tower.encode(stream, &model.muse_kernels, pass.scratch(), grid);
+            let rows = tower.encode(stream, kernels, card.pass.scratch(), grid);
             Ok(Encoded {
                 start: at.start,
                 columns: at.grid_w as usize - 1,

@@ -1,30 +1,22 @@
-//! From the file onto the device.
+//! From the file onto a device, a tensor or a layer at a time.
 
 use std::sync::Arc;
 
-use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
+use cudarc::driver::{CudaSlice, CudaStream};
 use llmcuda_backend::{Backend, Element};
 use llmcuda_cuda::Cuda;
-use llmcuda_cuda::kernels::hgemm::{
-    HgemmKernels, IQ4_XS_BYTES, LowBit, bf16_half_exponent, iq4xs_sequential,
-};
-use llmcuda_cuda::kernels::moe_low::{
-    LowActivation, LowExperts, LowFormat, LowFormats, LowMatrix, LowShape,
-};
-use llmcuda_cuda::kernels::muse::MuseKernels;
+use llmcuda_cuda::kernels::hgemm::{IQ4_XS_BYTES, LowBit, bf16_half_exponent, iq4xs_sequential};
+use llmcuda_cuda::kernels::moe_low::{LowFormat, LowFormats, LowMatrix, LowShape};
 use llmcuda_cuda::kernels::nemo::{
-    DELTA_KEY, DELTA_RECORD, DELTA_STEPS, DELTA_VALUE, HEAD_DIM, INDEX_DIM, INDEX_HEADS,
-    NemoKernels, Q_HEADS, StreamWrite,
+    DELTA_KEY, DELTA_RECORD, DELTA_STEPS, DELTA_VALUE, HEAD_DIM, INDEX_DIM, INDEX_HEADS, Q_HEADS,
+    StreamWrite,
 };
 use llmcuda_gguf::{GgmlType, GgufFile};
-use llmcuda_kernels::iq_grids::{IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID};
-use llmcuda_kernels::iq2s_grid::IQ2S_GRID;
+use llmcuda_kernels::quant::dequantize_tensor;
 use llmcuda_model::{ModelConfig, NemoConfig, NemoFfn};
 
 use super::dims::Dims;
-use super::model::{
-    Attention, Experts, FeedForward, Layer, LayerNorm, Mixer, NemoModel, Read, Recurrent,
-};
+use super::model::{Attention, Experts, FeedForward, Layer, LayerNorm, Mixer, Read, Recurrent};
 use super::weights::{Format, Matrix};
 use super::{Res, err};
 
@@ -89,6 +81,7 @@ fn low_bit(ty: GgmlType) -> Option<LowBit> {
         GgmlType::Iq2S => Some(LowBit::Iq2S),
         GgmlType::Iq3Xxs => Some(LowBit::Iq3Xxs),
         GgmlType::Iq3S => Some(LowBit::Iq3S),
+        GgmlType::Q6K => Some(LowBit::Q6K),
         _ => None,
     }
 }
@@ -101,10 +94,14 @@ fn expert_format(ty: GgmlType) -> Option<LowFormat> {
         GgmlType::Iq3S => Some(LowFormat::Iq3S),
         GgmlType::Iq4Xs => Some(LowFormat::Iq4Xs),
         GgmlType::Q4K => Some(LowFormat::Q4K),
+        GgmlType::Q6K => Some(LowFormat::Q6K),
         GgmlType::Mxfp4 => Some(LowFormat::Mxfp4),
         _ => None,
     }
 }
+
+/// Rows of a matrix of blocks that its products take at a time.
+const ROWS_AT_ONCE: usize = 8;
 
 /// The reads and the write of a block with one residual stream and not three:
 /// the MTP block's, whose layer is a trunk's otherwise.
@@ -162,14 +159,24 @@ impl<'a, P: Place> Loader<'a, P> {
         self.place(name, elements, || fp32(bytes))
     }
 
+    /// A few values, in either width a file has them.
     fn array<const N: usize>(&self, name: &str) -> Res<[f32; N]> {
-        let values = fp32(self.fp32_bytes(name, N)?);
-        Ok(values.try_into().expect("N elements"))
+        let values = match self.tensor(name, N)? {
+            (ty @ (GgmlType::F32 | GgmlType::F16), bytes) => dequantize_tensor(ty, bytes),
+            (ty, _) => return Err(err(format!("{name} is {ty:?}, not F32 or F16"))),
+        };
+        Ok(values.map_err(err)?.try_into().expect("N elements"))
     }
 
     pub(super) fn matrix(&mut self, name: &str, rows: usize, k: usize) -> Res<Matrix> {
         let (ty, bytes) = self.tensor(name, rows * k)?;
+        let blocks = !matches!(ty, GgmlType::F32 | GgmlType::Bf16);
         let format = match ty {
+            // Too few rows for those of its format, and few enough for fp32.
+            _ if blocks && !rows.is_multiple_of(ROWS_AT_ONCE) => {
+                let values = dequantize_tensor(ty, bytes).map_err(err)?;
+                Format::F32(self.place(name, rows * k, || values)?)
+            }
             GgmlType::Q8_0 => {
                 let q = self.place(&format!("{name}#q"), rows * k, || q8_codes(bytes))?;
                 let d = self.place(&format!("{name}#d"), rows * k / 32, || q8_scales(bytes))?;
@@ -250,7 +257,7 @@ impl<'a, P: Place> Loader<'a, P> {
         })
     }
 
-    fn read(&mut self, weight: &str, norm: &str, n: usize) -> Res<Read> {
+    pub(super) fn read(&mut self, weight: &str, norm: &str, n: usize) -> Res<Read> {
         Ok(Read {
             weight: match self.alone {
                 true => ALONE,
@@ -357,102 +364,6 @@ impl<'a, P: Place> Loader<'a, P> {
             mixer,
             write: write(self, "attn")?,
             ffn,
-        })
-    }
-}
-
-/// The widths the kernels are built for.
-fn check(c: &ModelConfig, nemo: &NemoConfig) -> Res<()> {
-    let a = &c.attention;
-    let same = [
-        ("query heads", a.q_heads as usize, Q_HEADS),
-        ("key heads", a.kv_heads as usize, 1),
-        ("head width", a.head_dim as usize, HEAD_DIM),
-        ("indexer heads", nemo.indexer_heads as usize, INDEX_HEADS),
-        ("indexer width", nemo.indexer_head_dim as usize, INDEX_DIM),
-        ("recurrent key width", c.gdn.head_dim as usize, DELTA_KEY),
-        (
-            "recurrent value width",
-            nemo.value_dim as usize,
-            DELTA_VALUE,
-        ),
-        ("convolution taps", c.gdn.conv_kernel as usize, 4),
-        ("residual streams", nemo.streams as usize, 3),
-        ("delta updates", NemoConfig::STEPS as usize, DELTA_STEPS),
-    ];
-    match same.iter().find(|(_, got, built)| got != built) {
-        Some((what, got, built)) => Err(err(format!(
-            "{got} {what}; the kernels are built for {built}"
-        ))),
-        None => Ok(()),
-    }
-}
-
-impl NemoModel {
-    /// Read the model's weights onto the device `stream` is on.
-    pub fn load(ctx: &Arc<CudaContext>, stream: &Arc<CudaStream>, file: &GgufFile) -> Res<Self> {
-        Self::load_with(ctx, stream, file, &mut Upload)
-    }
-
-    /// [`Self::load`], the weights put on the device by `to`.
-    pub fn load_with(
-        ctx: &Arc<CudaContext>,
-        stream: &Arc<CudaStream>,
-        file: &GgufFile,
-        to: &mut impl Place,
-    ) -> Res<Self> {
-        let config = ModelConfig::from_gguf(file).map_err(err)?;
-        let nemo: NemoConfig = *config
-            .get()
-            .ok_or_else(|| err("the file is not nemochonk"))?;
-        check(&config, &nemo)?;
-        let (n, vocab) = (config.hidden_size as usize, config.vocab_size as usize);
-        let mut hgemm = HgemmKernels::new(ctx).map_err(err)?;
-        hgemm.enable_low_bit(ctx).map_err(err)?;
-        let mut loader = Loader {
-            file,
-            stream,
-            to,
-            alone: false,
-        };
-        // In the file's order: a cold disk reads it front to back.
-        let output = loader.matrix("output.weight", vocab, n)?;
-        let head = loader.read("hc_head_read.weight", "output_norm.weight", n)?;
-        let (ty, bytes) = loader.tensor("token_embd.weight", vocab * n)?;
-        if ty != GgmlType::Bf16 {
-            return Err(err(format!("token_embd.weight is {ty:?}, not Bf16")));
-        }
-        let embed = loader.to.table("token_embd.weight", bytes);
-        file.release_range(bytes);
-        let layers = (0..config.num_layers as usize)
-            .map(|l| {
-                let (attends, ffn) = (nemo.is_attention(l as u32), nemo.ffn(l as u32));
-                loader.layer(&config, &nemo, l, attends, ffn)
-            })
-            .collect::<Res<Vec<_>>>()?;
-        let formats: Vec<LowFormats> = layers
-            .iter()
-            .filter_map(Layer::experts)
-            .map(|e| e.formats)
-            .collect();
-        let shape = Dims::new(&config, &nemo)?.experts;
-        let activation = LowActivation::TanhReluSquared {
-            limit: NemoConfig::RELU_LIMIT,
-        };
-        let experts = LowExperts::new(ctx, stream, shape, activation, &formats).map_err(err)?;
-        let words = LowBit::codebooks(&IQ2S_GRID, &IQ2XXS_GRID, &IQ3S_GRID, &IQ3XXS_GRID);
-        Ok(Self {
-            nemo_kernels: NemoKernels::new(ctx).map_err(err)?,
-            muse_kernels: MuseKernels::new(ctx).map_err(err)?,
-            hgemm,
-            experts,
-            codebooks: Cuda::upload(stream, &words).map_err(err)?,
-            config,
-            nemo,
-            embed,
-            layers,
-            head,
-            output,
         })
     }
 }

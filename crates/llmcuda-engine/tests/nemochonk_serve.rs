@@ -10,8 +10,8 @@
 //! prompt's images are its own and no other's. With the MTP block's, all of
 //! it again with drafts, and the texts are those written without.
 //!
-//! One test, because it loads the model. Needs a device and the model;
-//! SKIPS without them, the images without the projector and the drafts
+//! One test, because it loads the model, over several cards where one does not
+//! hold it. Needs the devices and the model; SKIPS without them, the images without the projector and the drafts
 //! without the block.
 #[allow(dead_code)]
 mod nemochonk_common;
@@ -20,13 +20,12 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use llmcuda_cache::CacheConfig;
-use llmcuda_cuda::device::driver_available;
 use llmcuda_engine::image::{ImagePlacement, SequenceImage};
 use llmcuda_engine::{
-    DeviceId, Engine, SamplingParams, ServingConfig, SnapshotArenaSize, Speculation,
+    Devices, Engine, SamplingParams, ServingConfig, SnapshotArenaSize, Speculation, WorkerPlan,
 };
 use llmcuda_kernels::pixtral_vision::preprocess;
-use llmcuda_model::{KvCacheType, ModelConfig, PixtralConfig};
+use llmcuda_model::{DeviceBackend, KvCacheType, ModelConfig, PixtralConfig, SplitMode};
 use llmcuda_sched::SchedulerConfig;
 use llmcuda_sched::config::DEFAULT_WATERMARK_FRACTION;
 use llmcuda_sched::request::{NewRequest, RequestId};
@@ -62,6 +61,7 @@ impl Served {
     fn load(
         path: &Path,
         model: &ModelConfig,
+        cards: &[usize],
         mmproj: Option<PathBuf>,
         block: Option<PathBuf>,
     ) -> Self {
@@ -73,7 +73,20 @@ impl Served {
         let sched = SchedulerConfig::new(4096, page, SLOTS, watermark, drafts)
             .expect("scheduler configuration")
             .with_prefill_slice(cache.gdn_retention_interval());
-        let engine = Engine::new(&[DeviceId::cuda(0)], cache, sched, POSITIONS / page, SLOTS);
+        let split = if cards.len() > 1 {
+            SplitMode::Layer
+        } else {
+            SplitMode::None
+        };
+        let devices = Devices::sharing(DeviceBackend::Cuda, cards.iter().copied(), split);
+        let engine = Engine::with_workers(vec![WorkerPlan {
+            devices,
+            card: String::new(),
+            cache,
+            sched,
+            attention_blocks: POSITIONS / page,
+            gdn_slots: SLOTS,
+        }]);
         let serving = ServingConfig {
             // Three a slot, with the one on the card.
             snapshot_slots: SnapshotArenaSize::dense(3 * SLOTS as usize - 1),
@@ -358,17 +371,16 @@ fn guests(s: &mut Served, pictured: bool) -> Vec<Vec<i32>> {
 
 #[test]
 fn company_resuming_and_drafts_change_no_token() {
-    if !driver_available() {
-        println!("SKIPPED: no CUDA driver on this host");
-        return;
-    }
     let Some((path, file)) = nemochonk_common::model_at() else {
         return;
     };
     let mut model = ModelConfig::from_gguf(&file).expect("the configuration reads");
+    let Some(cards) = nemochonk_common::cards(&file) else {
+        return;
+    };
     drop(file);
     let projector = nemochonk_common::projector();
-    let mut plain = Served::load(&path, &model, projector.clone(), None);
+    let mut plain = Served::load(&path, &model, &cards, projector.clone(), None);
     company_and_resuming(&mut plain, projector.is_some());
     let by_itself = guests(&mut plain, projector.is_some());
     let Some(block) = nemochonk_common::mtp() else {
@@ -377,7 +389,13 @@ fn company_resuming_and_drafts_change_no_token() {
     let (want, steps) = texts(&mut plain, projector.is_some());
     drop(plain);
 
-    let mut drafting = Served::load(&path, &model, projector.clone(), Some(block.clone()));
+    let mut drafting = Served::load(
+        &path,
+        &model,
+        &cards,
+        projector.clone(),
+        Some(block.clone()),
+    );
     company_and_resuming(&mut drafting, projector.is_some());
     let drafted = guests(&mut drafting, projector.is_some());
     assert_eq!(drafted, by_itself, "drafts changed a guest's text");
@@ -393,7 +411,7 @@ fn company_resuming_and_drafts_change_no_token() {
     drop(drafting);
 
     (model.kv_cache.k, model.kv_cache.v) = (KvCacheType::Q8_0, KvCacheType::Q8_0);
-    let mut narrow = Served::load(&path, &model, projector.clone(), Some(block));
+    let mut narrow = Served::load(&path, &model, &cards, projector.clone(), Some(block));
     guests(&mut narrow, projector.is_some());
 }
 
